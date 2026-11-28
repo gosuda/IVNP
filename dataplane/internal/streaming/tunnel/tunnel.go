@@ -1494,7 +1494,11 @@ func (c *tunnelConn) paceDue(now time.Time) time.Time {
 func (c *tunnelConn) advancePace(now time.Time) {
 	c.mu.Lock()
 	window := time.Duration(c.congestion.Window())
-	interval := c.rto.RTO() / (window * 8)
+	rtt := c.rto.SRTT()
+	if rtt <= 0 {
+		rtt = c.rto.RTO()
+	}
+	interval := rtt / (window * 8)
 	if interval < 250*time.Microsecond {
 		interval = 250 * time.Microsecond
 	} else if interval > 10*time.Millisecond {
@@ -1571,14 +1575,18 @@ func (c *tunnelConn) handle(ctx context.Context, delivery Delivery, packet Packe
 	var establishedFeedback HandshakeFeedback
 	retryChanged := packet.Flags&FlagNoACK == 0
 	if retryChanged {
+		now := time.Now()
 		if !containsNACK(packet.NACKs, 0) {
+			if len(c.synchronize) != 0 && c.syncRetries == 1 && !c.syncSent.IsZero() {
+				c.rto.Observe(now.Sub(c.syncSent))
+			}
 			c.releaseSynchronizeLocked()
 			if c.handshakeFeedback != nil {
 				establishedFeedback = c.handshakeFeedback
 				c.handshakeFeedback = nil
 			}
 		}
-		fastRetransmit = c.acknowledgeLocked(packet.AckThrough, packet.NACKs, time.Now())
+		fastRetransmit = c.acknowledgeLocked(packet.AckThrough, packet.NACKs, now)
 	}
 	if packet.Sequence != 0 {
 		sendACK, sendReset = c.handleSequenceLocked(packet)
@@ -1885,6 +1893,9 @@ func (c *tunnelConn) sendSynchronize(ctx context.Context, originator bool) error
 // +checklocksexclude:c.network.mu
 // +checklocksexclude:c.network.outboundMu
 func (c *tunnelConn) releaseSynchronizeLocked() {
+	if len(c.synchronize) != 0 {
+		c.nextPaced = time.Time{}
+	}
 	c.synchronizeLease.release()
 	c.synchronize = nil
 	c.synchronizeLease = nil

@@ -40,6 +40,7 @@ const (
 	minimumSSU2IPv6Peers           = 30
 	minimumIntroducers             = 5
 	transportSessionAttemptTimeout = 10 * time.Second
+	transportFallbackStagger       = 250 * time.Millisecond
 )
 
 type transportCapabilities struct {
@@ -61,8 +62,9 @@ type TransportMuxConfig struct {
 
 // TransportMux reuses an authenticated session before opening another
 // transport. For an unestablished direct peer, Java-compatible transport bids
-// select one handshake; an alternate is attempted only after a retryable
-// pre-delivery failure.
+// select a primary handshake; if the primary fails with a retryable pre-delivery
+// error or does not complete within transportFallbackStagger, the alternate
+// transport races concurrently and the first established session wins.
 type TransportMux struct {
 	database *controlplanenetdb.Database
 	ntcp2    dataplane.RouterTransportManager
@@ -281,22 +283,103 @@ func (m *TransportMux) PrepareSession(ctx context.Context, peer foundation.Hash)
 		// the alternate transport instead of burning the attempt budget.
 		primary, alternate = alternate, nil
 	}
-	attempts := 1
-	if alternate != nil {
-		attempts++
-	}
-	err := ensureTransportSession(ctx, primary, peer, attempts)
-	if err == nil {
+	if alternate == nil {
+		if err := ensureTransportSession(ctx, primary, peer, 1); err != nil {
+			return nil, err
+		}
 		return m.prepareTransportSession(primary, peer)
 	}
-	retryable := IsRetryableTransportError(err)
-	if alternate == nil || !retryable || ctx.Err() != nil {
-		return nil, err
+	return m.prepareSessionWithFallback(ctx, peer, primary, alternate)
+}
+
+// prepareSessionWithFallback starts the primary transport immediately and, if
+// it remains pending past transportFallbackStagger, starts the alternate
+// transport concurrently (Happy Eyeballs). The first transport to establish a
+// session wins and cancels the other attempt.
+func (m *TransportMux) prepareSessionWithFallback(ctx context.Context, peer foundation.Hash, primary, alternate dataplane.RouterTransportManager) (dataplane.RouterSessionSender, error) {
+	primaryCtx, primaryCancel := context.WithCancel(ctx)
+	primaryCh := make(chan error, 1)
+	go func() {
+		primaryCh <- ensureTransportSession(primaryCtx, primary, peer, 1)
+	}()
+
+	stagger := time.NewTimer(transportFallbackStagger)
+	defer stagger.Stop()
+
+	select {
+	case primaryErr := <-primaryCh:
+		primaryCancel()
+		if primaryErr == nil {
+			return m.prepareTransportSession(primary, peer)
+		}
+		if !IsRetryableTransportError(primaryErr) || ctx.Err() != nil {
+			return nil, primaryErr
+		}
+		if alternateErr := ensureTransportSession(ctx, alternate, peer, 1); alternateErr != nil {
+			return nil, errors.Join(primaryErr, alternateErr)
+		}
+		return m.prepareTransportSession(alternate, peer)
+	case <-ctx.Done():
+		primaryCancel()
+		<-primaryCh
+		return nil, ctx.Err()
+	case <-stagger.C:
 	}
-	if alternateErr := ensureTransportSession(ctx, alternate, peer, 1); alternateErr != nil {
-		return nil, errors.Join(err, alternateErr)
+
+	altCtx, altCancel := context.WithCancel(ctx)
+	altCh := make(chan error, 1)
+	go func() {
+		altCh <- ensureTransportSession(altCtx, alternate, peer, 1)
+	}()
+
+	select {
+	case primaryErr := <-primaryCh:
+		primaryCancel()
+		if primaryErr == nil {
+			altCancel()
+			<-altCh
+			return m.prepareTransportSession(primary, peer)
+		}
+		if !IsRetryableTransportError(primaryErr) || ctx.Err() != nil {
+			altCancel()
+			<-altCh
+			return nil, primaryErr
+		}
+		altErr := <-altCh
+		altCancel()
+		if altErr == nil {
+			return m.prepareTransportSession(alternate, peer)
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, errors.Join(primaryErr, altErr)
+	case altErr := <-altCh:
+		altCancel()
+		if altErr == nil {
+			primaryCancel()
+			<-primaryCh
+			return m.prepareTransportSession(alternate, peer)
+		}
+		primaryErr := <-primaryCh
+		primaryCancel()
+		if primaryErr == nil {
+			return m.prepareTransportSession(primary, peer)
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if !IsRetryableTransportError(primaryErr) {
+			return nil, primaryErr
+		}
+		return nil, errors.Join(primaryErr, altErr)
+	case <-ctx.Done():
+		primaryCancel()
+		altCancel()
+		<-primaryCh
+		<-altCh
+		return nil, ctx.Err()
 	}
-	return m.prepareTransportSession(alternate, peer)
 }
 
 func (m *TransportMux) prepareTransportSession(manager dataplane.RouterTransportManager, peer foundation.Hash) (dataplane.RouterSessionSender, error) {
