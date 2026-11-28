@@ -1575,18 +1575,14 @@ func (c *tunnelConn) handle(ctx context.Context, delivery Delivery, packet Packe
 	var establishedFeedback HandshakeFeedback
 	retryChanged := packet.Flags&FlagNoACK == 0
 	if retryChanged {
-		now := time.Now()
 		if !containsNACK(packet.NACKs, 0) {
-			if len(c.synchronize) != 0 && c.syncRetries == 1 && !c.syncSent.IsZero() {
-				c.rto.Observe(now.Sub(c.syncSent))
-			}
 			c.releaseSynchronizeLocked()
 			if c.handshakeFeedback != nil {
 				establishedFeedback = c.handshakeFeedback
 				c.handshakeFeedback = nil
 			}
 		}
-		fastRetransmit = c.acknowledgeLocked(packet.AckThrough, packet.NACKs, now)
+		fastRetransmit = c.acknowledgeLocked(packet.AckThrough, packet.NACKs, time.Now())
 	}
 	if packet.Sequence != 0 {
 		sendACK, sendReset = c.handleSequenceLocked(packet)

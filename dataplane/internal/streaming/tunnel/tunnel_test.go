@@ -1151,7 +1151,7 @@ func (f *streamFabric) SendTunnel(ctx context.Context, delivery Delivery) error 
 }
 
 // +checklocksignore
-func TestTunnelHandshakeCalibratesRTOAndClearsPreRTTPacing(t *testing.T) {
+func TestTunnelHandshakeClearsPreRTTPacingAndPacesFromSRTT(t *testing.T) {
 	network := &TunnelNetwork{retransmit: time.Second, maxRetries: 4, readCapacity: 1}
 	connection := network.newConn(1, 2, foundation.Hash{1}, foundation.Identity{}, 1, 2, true)
 	now := time.Now()
