@@ -182,7 +182,7 @@ func (m *PairedPoolMaintainer) maintainActive(ctx context.Context, hooks []Maint
 		target := min(m.inboundTarget, limit)
 		claimCap := target
 		if m.builder.stats != nil {
-			claimCap = max(target, limit)
+			claimCap = min(limit, max(target, target*2))
 		}
 		reserve(Inbound, target, claimCap, limit, now)
 	case !haveOutbound:
@@ -191,7 +191,7 @@ func (m *PairedPoolMaintainer) maintainActive(ctx context.Context, hooks []Maint
 			target := min(m.outboundTarget, limit)
 			claimCap := target
 			if m.builder.stats != nil {
-				claimCap = max(target, limit)
+				claimCap = min(limit, max(target, target*2))
 			}
 			reserve(Outbound, target, claimCap, limit, now)
 		}
