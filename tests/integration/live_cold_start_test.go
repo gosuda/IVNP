@@ -73,7 +73,9 @@ func runLiveI2PColdStart(t *testing.T, hops int) {
 			defer wg.Done()
 			// Poll reseed metric until first reseed succeeds or router becomes ready.
 			stopPoll := make(chan struct{})
+			pollDone := make(chan struct{})
 			go func() {
+				defer close(pollDone)
 				ticker := time.NewTicker(25 * time.Millisecond)
 				defer ticker.Stop()
 				for {
@@ -93,6 +95,7 @@ func runLiveI2PColdStart(t *testing.T, hops int) {
 			}()
 			err := router.WaitReady(ctx)
 			close(stopPoll)
+			<-pollDone
 			readyDur[idx] = time.Since(t0)
 			if err != nil {
 				errMu.Lock()
@@ -157,11 +160,21 @@ func runLiveI2PColdStart(t *testing.T, hops int) {
 		t.Fatalf("listen: %v", err)
 	}
 	defer ln.Close()
-	accepted := make(chan net.Conn, 1)
+	accepted := make(chan net.Conn, 8)
+	stopAccept := make(chan struct{})
+	defer close(stopAccept)
 	go func() {
-		conn, acceptErr := ln.Accept()
-		if acceptErr == nil {
-			accepted <- conn
+		for {
+			conn, acceptErr := ln.Accept()
+			if acceptErr != nil {
+				return
+			}
+			select {
+			case accepted <- conn:
+			case <-stopAccept:
+				_ = conn.Close()
+				return
+			}
 		}
 	}()
 
@@ -169,6 +182,10 @@ func runLiveI2PColdStart(t *testing.T, hops int) {
 	var dialErr error
 	tDialStart := time.Now()
 	for attempt := 1; attempt <= 3; attempt++ {
+		for len(accepted) > 0 {
+			stale := <-accepted
+			_ = stale.Close()
+		}
 		attemptCtx, attemptCancel := context.WithTimeout(ctx, 45*time.Second)
 		outbound, dialErr = dB.d.DialContext(attemptCtx, "i2p", net.JoinHostPort(dA.d.B32(), "8080"))
 		attemptCancel()
@@ -185,10 +202,19 @@ func runLiveI2PColdStart(t *testing.T, hops int) {
 	tDial := time.Now()
 
 	var inbound net.Conn
-	select {
-	case inbound = <-accepted:
-	case <-time.After(30 * time.Second):
-		t.Fatal("accept timed out")
+	acceptDeadline := time.NewTimer(30 * time.Second)
+	defer acceptDeadline.Stop()
+	for inbound == nil {
+		select {
+		case conn := <-accepted:
+			if conn.RemoteAddr().String() == outbound.LocalAddr().String() {
+				inbound = conn
+			} else {
+				_ = conn.Close()
+			}
+		case <-acceptDeadline.C:
+			t.Fatal("accept timed out")
+		}
 	}
 	defer inbound.Close()
 

@@ -65,8 +65,9 @@ type TransportMuxConfig struct {
 // TransportMux reuses an authenticated session before opening another
 // transport. For an unestablished direct peer, Java-compatible transport bids
 // select a primary handshake; if the primary fails with a retryable pre-delivery
-// error or does not complete within transportFallbackStagger, the alternate
-// transport races concurrently and the first established session wins.
+// error or does not complete within fallbackStagger (transportLocalFallbackStagger
+// for local/test peers, transportPublicFallbackStagger for public WAN peers), the
+// alternate transport races concurrently and the first established session wins.
 type TransportMux struct {
 	database *controlplanenetdb.Database
 	ntcp2    dataplane.RouterTransportManager
@@ -295,9 +296,10 @@ func (m *TransportMux) PrepareSession(ctx context.Context, peer foundation.Hash)
 }
 
 // prepareSessionWithFallback starts the primary transport immediately and, if
-// it remains pending past transportFallbackStagger, starts the alternate
-// transport concurrently (Happy Eyeballs). The first transport to establish a
-// session wins and cancels the other attempt.
+// it remains pending past fallbackStagger (capped to half the remaining caller
+// deadline), starts the alternate transport concurrently (Happy Eyeballs). The
+// first transport to establish a session wins, cancels the other attempt, and
+// drops any redundant session if both complete concurrently.
 func (m *TransportMux) prepareSessionWithFallback(ctx context.Context, peer foundation.Hash, primary, alternate dataplane.RouterTransportManager) (dataplane.RouterSessionSender, error) {
 	primaryCtx, primaryCancel := context.WithCancel(ctx)
 	primaryCh := make(chan error, 1)
@@ -305,7 +307,13 @@ func (m *TransportMux) prepareSessionWithFallback(ctx context.Context, peer foun
 		primaryCh <- ensureTransportSession(primaryCtx, primary, peer, 1)
 	}()
 
-	stagger := time.NewTimer(m.fallbackStagger(peer))
+	staggerDur := m.fallbackStagger(peer)
+	if deadline, ok := ctx.Deadline(); ok {
+		if half := time.Until(deadline) / 2; half > 0 && half < staggerDur {
+			staggerDur = half
+		}
+	}
+	stagger := time.NewTimer(staggerDur)
 	defer stagger.Stop()
 
 	select {
@@ -339,12 +347,16 @@ func (m *TransportMux) prepareSessionWithFallback(ctx context.Context, peer foun
 		primaryCancel()
 		if primaryErr == nil {
 			altCancel()
-			<-altCh
+			if altErr := <-altCh; altErr == nil {
+				dropTransportSession(alternate, peer)
+			}
 			return m.prepareTransportSession(primary, peer)
 		}
 		if !IsRetryableTransportError(primaryErr) || ctx.Err() != nil {
 			altCancel()
-			<-altCh
+			if altErr := <-altCh; altErr == nil {
+				dropTransportSession(alternate, peer)
+			}
 			return nil, primaryErr
 		}
 		altErr := <-altCh
@@ -360,7 +372,10 @@ func (m *TransportMux) prepareSessionWithFallback(ctx context.Context, peer foun
 		altCancel()
 		if altErr == nil {
 			primaryCancel()
-			<-primaryCh
+			if primaryErr := <-primaryCh; primaryErr == nil {
+				dropTransportSession(alternate, peer)
+				return m.prepareTransportSession(primary, peer)
+			}
 			return m.prepareTransportSession(alternate, peer)
 		}
 		primaryErr := <-primaryCh
@@ -384,6 +399,12 @@ func (m *TransportMux) prepareSessionWithFallback(ctx context.Context, peer foun
 	}
 }
 
+func dropTransportSession(manager dataplane.RouterTransportManager, peer foundation.Hash) {
+	if preferred, ok := manager.(preferredSessionManager); ok {
+		preferred.DropSession(peer)
+	}
+}
+
 // fallbackStagger selects a short Happy Eyeballs stagger for local/private/test
 // peers (low RTT) and a conservative WAN stagger for global unicast peers so
 // healthy intercontinental handshakes finish without duplicate dialing.
@@ -395,6 +416,7 @@ func (m *TransportMux) fallbackStagger(peer foundation.Hash) time.Duration {
 	if !ok {
 		return transportPublicFallbackStagger
 	}
+	sawHost := false
 	addresses := ref.Info.Addresses()
 	for {
 		address, hasNext, err := addresses.Next()
@@ -411,10 +433,17 @@ func (m *TransportMux) fallbackStagger(peer foundation.Hash) time.Duration {
 				continue
 			}
 			ip, parseErr := netip.ParseAddr(string(value))
-			if parseErr == nil && isLocalOrTestAddr(ip) {
-				return transportLocalFallbackStagger
+			if parseErr != nil {
+				continue
+			}
+			sawHost = true
+			if !isLocalOrTestAddr(ip) {
+				return transportPublicFallbackStagger
 			}
 		}
+	}
+	if sawHost {
+		return transportLocalFallbackStagger
 	}
 	return transportPublicFallbackStagger
 }

@@ -155,6 +155,8 @@ type confirmedPublication struct {
 	// +checklocks:mu
 	confirmed int
 	// +checklocks:mu
+	everConfirmed bool
+	// +checklocks:mu
 	nextRetry uint64
 	// dispatched counts stores handed to the sender from the current target
 	// snapshot. Only a dispatched store may arm the confirmation backoff.
@@ -429,6 +431,7 @@ func (p *confirmedPublication) confirm(token uint32, generation uint64) bool {
 	if _, alreadyConfirmed := p.confirmedTargets[attempt.target.Hash]; !alreadyConfirmed {
 		p.confirmedTargets[attempt.target.Hash] = struct{}{}
 		p.confirmed++
+		p.everConfirmed = true
 	}
 	onConfirmed := p.onConfirmed
 	p.mu.Unlock()
@@ -475,4 +478,13 @@ func (p *confirmedPublication) confirmationCount() int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.confirmed
+}
+
+func (p *confirmedPublication) wasEverConfirmed() bool {
+	if p == nil {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.everConfirmed
 }

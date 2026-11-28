@@ -1766,7 +1766,7 @@ func (d *Controller) requestDestinationPublication(runtime *destinationRuntime) 
 	if d == nil || runtime == nil || !runtime.active() || d.destinationPublishWake == nil {
 		return
 	}
-	if runtime.publisher != nil && !runtime.publisher.Confirmed() {
+	if runtime.publisher != nil && runtime.publisher.NeedsInitialConfirmation() {
 		d.enqueueDestinationPublication(runtime)
 		return
 	}
@@ -1805,14 +1805,14 @@ func (d *Controller) enqueueDestinationPublication(runtime *destinationRuntime) 
 
 func (d *Controller) maintainDestinationPublication(runtime *destinationRuntime) {
 	var err error
+	runtime.publishDirty.Store(false)
 	if runtime.active() && runtime.publisher != nil {
-		runtime.publishDirty.Store(false)
 		publicationContext, cancel := context.WithTimeout(d.ctx, 30*time.Second)
 		_, err = runtime.publisher.Maintain(publicationContext)
 		cancel()
 	}
 	runtime.publishQueued.Store(destinationMaintenanceIdle)
-	if runtime.active() && runtime.publishDirty.Load() {
+	if runtime.active() && runtime.publisher != nil && runtime.publishDirty.Load() {
 		d.enqueueDestinationPublication(runtime)
 	}
 	d.recordMaintenanceError(err)

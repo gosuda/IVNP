@@ -255,6 +255,17 @@ func (p *LeaseSetPublisher) Confirmed() bool {
 	return !p.closed && p.confirmed != nil && p.confirmed.confirmationCount() > 0
 }
 
+// NeedsInitialConfirmation reports whether confirmed publication is configured
+// and has not yet received its first floodfill acknowledgment since creation.
+func (p *LeaseSetPublisher) NeedsInitialConfirmation() bool {
+	if p == nil {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return !p.closed && p.confirmed != nil && !p.confirmed.wasEverConfirmed()
+}
+
 // Close retires outstanding publication tokens and releases all copied
 // signing/encryption material and any owned encrypted LeaseSet policy.
 func (p *LeaseSetPublisher) Close() {
