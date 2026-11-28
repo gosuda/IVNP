@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"net/netip"
 	"sync"
 	"time"
 
@@ -40,7 +41,8 @@ const (
 	minimumSSU2IPv6Peers           = 30
 	minimumIntroducers             = 5
 	transportSessionAttemptTimeout = 10 * time.Second
-	transportFallbackStagger       = 250 * time.Millisecond
+	transportLocalFallbackStagger  = 250 * time.Millisecond
+	transportPublicFallbackStagger = 2 * time.Second
 )
 
 type transportCapabilities struct {
@@ -303,7 +305,7 @@ func (m *TransportMux) prepareSessionWithFallback(ctx context.Context, peer foun
 		primaryCh <- ensureTransportSession(primaryCtx, primary, peer, 1)
 	}()
 
-	stagger := time.NewTimer(transportFallbackStagger)
+	stagger := time.NewTimer(m.fallbackStagger(peer))
 	defer stagger.Stop()
 
 	select {
@@ -379,6 +381,59 @@ func (m *TransportMux) prepareSessionWithFallback(ctx context.Context, peer foun
 		<-primaryCh
 		<-altCh
 		return nil, ctx.Err()
+	}
+}
+
+// fallbackStagger selects a short Happy Eyeballs stagger for local/private/test
+// peers (low RTT) and a conservative WAN stagger for global unicast peers so
+// healthy intercontinental handshakes finish without duplicate dialing.
+func (m *TransportMux) fallbackStagger(peer foundation.Hash) time.Duration {
+	if m == nil || m.database == nil {
+		return transportPublicFallbackStagger
+	}
+	ref, ok := m.database.Routers().Get(peer)
+	if !ok {
+		return transportPublicFallbackStagger
+	}
+	addresses := ref.Info.Addresses()
+	for {
+		address, hasNext, err := addresses.Next()
+		if err != nil || !hasNext {
+			break
+		}
+		options := address.Options.Iterator()
+		for {
+			key, value, hasOpt, optErr := options.Next()
+			if optErr != nil || !hasOpt {
+				break
+			}
+			if string(key) != "host" {
+				continue
+			}
+			ip, parseErr := netip.ParseAddr(string(value))
+			if parseErr == nil && isLocalOrTestAddr(ip) {
+				return transportLocalFallbackStagger
+			}
+		}
+	}
+	return transportPublicFallbackStagger
+}
+
+func isLocalOrTestAddr(ip netip.Addr) bool {
+	ip = ip.Unmap()
+	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() {
+		return true
+	}
+	if !ip.Is4() {
+		return false
+	}
+	b := ip.As4()
+	// RFC 5737 TEST-NET-1/2/3 (used by loopback/test fixtures).
+	switch [3]byte{b[0], b[1], b[2]} {
+	case [3]byte{192, 0, 2}, [3]byte{198, 51, 100}, [3]byte{203, 0, 113}:
+		return true
+	default:
+		return false
 	}
 }
 

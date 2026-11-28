@@ -2014,6 +2014,12 @@ func (d *Controller) recordReseedOutcome(err error) {
 	if err == nil {
 		d.registry.IncReseedSuccesses()
 		d.requestAllTunnelMaintenance()
+		if d.publicationWake != nil {
+			select {
+			case d.publicationWake <- struct{}{}:
+			default:
+			}
+		}
 		return
 	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {

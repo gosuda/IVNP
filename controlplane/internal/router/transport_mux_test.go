@@ -6,6 +6,7 @@ import (
 	"crypto/ecdh"
 	"errors"
 	"net"
+	"net/netip"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -1008,7 +1009,7 @@ func TestTransportMuxStaggeredFallbackRacesAlternateAfterStagger(t *testing.T) {
 		}()
 
 		<-ntcp2.ensureStarted
-		<-time.After(transportFallbackStagger - time.Millisecond)
+		<-time.After(transportLocalFallbackStagger - time.Millisecond)
 		synctest.Wait()
 		select {
 		case <-ssu2.ensureStarted:
@@ -1022,8 +1023,8 @@ func TestTransportMuxStaggeredFallbackRacesAlternateAfterStagger(t *testing.T) {
 		if err := <-done; err != nil {
 			t.Fatalf("Send via staggered alternate = %v", err)
 		}
-		if elapsed := time.Since(started); elapsed != transportFallbackStagger {
-			t.Fatalf("staggered fallback elapsed = %v, want %v", elapsed, transportFallbackStagger)
+		if elapsed := time.Since(started); elapsed != transportLocalFallbackStagger {
+			t.Fatalf("staggered fallback elapsed = %v, want %v", elapsed, transportLocalFallbackStagger)
 		}
 		_, _, _, primaryWrites := ntcp2.counts()
 		_, _, _, alternateWrites := ssu2.counts()
@@ -1048,7 +1049,7 @@ func TestTransportMuxStaggeredFallbackPrimaryWinsAfterStagger(t *testing.T) {
 		}()
 
 		<-ntcp2.ensureStarted
-		<-time.After(transportFallbackStagger)
+		<-time.After(transportLocalFallbackStagger)
 		<-ssu2.ensureStarted
 		ntcp2.ensureRelease <- nil
 		if err := <-done; err != nil {
@@ -1060,4 +1061,26 @@ func TestTransportMuxStaggeredFallbackPrimaryWinsAfterStagger(t *testing.T) {
 			t.Fatalf("writes = primary %d, alternate %d; want 1, 0", primaryWrites, alternateWrites)
 		}
 	})
+}
+
+func TestTransportMuxLocalityAwareFallbackStagger(t *testing.T) {
+	cases := []struct {
+		addr string
+		want bool
+	}{
+		{"127.0.0.1", true},
+		{"10.0.0.5", true},
+		{"192.168.1.10", true},
+		{"192.0.2.10", true},
+		{"198.51.100.1", true},
+		{"203.0.113.5", true},
+		{"8.8.8.8", false},
+		{"1.1.1.1", false},
+		{"2001:4860:4860::8888", false},
+	}
+	for _, tc := range cases {
+		if got := isLocalOrTestAddr(netip.MustParseAddr(tc.addr)); got != tc.want {
+			t.Fatalf("isLocalOrTestAddr(%s) = %t, want %t", tc.addr, got, tc.want)
+		}
+	}
 }
