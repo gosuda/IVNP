@@ -3444,6 +3444,8 @@ func newStaticAddressPublisher(cfg state.ConfigurationOperating, bundle state.Se
 				router.MappingOption{Key: "host", Value: cfg.NTCP2.Advertised.Host},
 				router.MappingOption{Key: "port", Value: fmt.Sprint(cfg.NTCP2.Advertised.Port)},
 			)
+		} else {
+			options = append(options, router.MappingOption{Key: "caps", Value: unpublishedAddressCaps(cfg.NTCP2, cfg.Network)})
 		}
 		addresses = append(addresses, router.PublishedAddress{Transport: "NTCP2", Options: options})
 	}
@@ -3455,10 +3457,38 @@ func newStaticAddressPublisher(cfg state.ConfigurationOperating, bundle state.Se
 		options := []router.MappingOption{{Key: "i", Value: foundation.EncodeI2PBase64(bundle.SSU2IntroKey)}, {Key: "s", Value: foundation.EncodeI2PBase64(private.PublicKey().Bytes())}, {Key: "v", Value: "2"}}
 		if !cfg.SSU2.OutboundOnly && cfg.SSU2.Advertised.Host != "" && cfg.SSU2.Advertised.Port != 0 {
 			options = append(options, router.MappingOption{Key: "host", Value: cfg.SSU2.Advertised.Host}, router.MappingOption{Key: "port", Value: fmt.Sprint(cfg.SSU2.Advertised.Port)})
+		} else {
+			options = append(options, router.MappingOption{Key: "caps", Value: unpublishedAddressCaps(cfg.SSU2, cfg.Network)})
 		}
-		addresses = append(addresses, router.PublishedAddress{Transport: "SSU", Options: options})
+		addresses = append(addresses, router.PublishedAddress{Transport: "SSU2", Options: options})
 	}
 	return staticAddressPublisher(addresses), nil
+}
+
+// unpublishedAddressCaps returns the I2P address-family capability string
+// ("4", "6", or "46") required on unpublished NTCP2 and SSU2 RouterAddresses
+// so remote Java I2P and i2pd peers can match the session's IP family during
+// SessionConfirmed validation.
+func unpublishedAddressCaps(transport state.ConfigurationTransport, network state.ConfigurationNetwork) string {
+	if !transport.OutboundOnly && transport.Bind.Host != "" {
+		if address, err := netip.ParseAddr(transport.Bind.Host); err == nil {
+			address = address.Unmap()
+			if address.Is4() {
+				return "4"
+			}
+			if address.Is6() && !address.IsUnspecified() {
+				return "6"
+			}
+		}
+	}
+	switch {
+	case network.IPv4 && network.IPv6:
+		return "46"
+	case network.IPv6:
+		return "6"
+	default:
+		return "4"
+	}
 }
 
 func automaticTransportConfig(transport state.ConfigurationTransport) autoTransportConfig {

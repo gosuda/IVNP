@@ -197,7 +197,7 @@ func (p *natMappingPublisher) AddressesForSockets(ctx context.Context, ntcp2 net
 		}
 	}
 	if p.config.ssu2.enabled && p.config.ssu2.automatic && ssu2 != nil {
-		if spec, err := p.specForSocket("SSU", "UDP", ssu2.LocalAddr(), p.config.ssu2.publicHint); err == nil {
+		if spec, err := p.specForSocket("SSU2", "UDP", ssu2.LocalAddr(), p.config.ssu2.publicHint); err == nil {
 			specs = append(specs, spec)
 		} else {
 			p.logger.Warn("automatic SSU2 mapping disabled", "error", err)
@@ -240,7 +240,7 @@ func (p *natMappingPublisher) specForSocket(transport, protocol string, address 
 	}
 	index := -1
 	for i := range p.base {
-		if p.base[i].Transport == transport {
+		if p.base[i].Transport == transport || (transport == "SSU2" && p.base[i].Transport == "SSU") {
 			index = i
 			break
 		}
@@ -713,15 +713,42 @@ func (p *natMappingPublisher) addressesLocked() []router.PublishedAddress {
 	addresses := make([]router.PublishedAddress, len(p.base))
 	for i := range p.base {
 		addresses[i] = p.base[i]
-		addresses[i].Options = append([]router.MappingOption(nil), p.base[i].Options...)
 		if mapping := p.active[i]; mapping != nil {
-			addresses[i].Options = append(addresses[i].Options,
-				router.MappingOption{Key: "host", Value: mapping.public.String()},
-				router.MappingOption{Key: "port", Value: strconv.Itoa(int(mapping.externalPort))},
-			)
+			addresses[i].Options = mappedAddressOptions(p.base[i].Options, mapping)
+		} else {
+			addresses[i].Options = append([]router.MappingOption(nil), p.base[i].Options...)
 		}
 	}
 	return addresses
+}
+
+func mappedAddressOptions(base []router.MappingOption, mapping *activeNATMapping) []router.MappingOption {
+	options := make([]router.MappingOption, 0, len(base)+2)
+	for _, option := range base {
+		if option.Key != "caps" {
+			options = append(options, option)
+			continue
+		}
+		// Published addresses infer IP family from host; strip unpublished
+		// family caps ("4"/"6") while NAT-mapped.
+		if trimmed := stripAddressFamilyCaps(option.Value); trimmed != "" {
+			options = append(options, router.MappingOption{Key: "caps", Value: trimmed})
+		}
+	}
+	return append(options,
+		router.MappingOption{Key: "host", Value: mapping.public.String()},
+		router.MappingOption{Key: "port", Value: strconv.Itoa(int(mapping.externalPort))},
+	)
+}
+
+func stripAddressFamilyCaps(caps string) string {
+	var b strings.Builder
+	for i := range len(caps) {
+		if caps[i] != '4' && caps[i] != '6' {
+			b.WriteByte(caps[i])
+		}
+	}
+	return b.String()
 }
 
 // +checklocks:p.mu
