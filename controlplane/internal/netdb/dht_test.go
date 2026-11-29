@@ -320,6 +320,72 @@ func TestTableBandSubnetsConsistentAcrossMutationsAndSplits(t *testing.T) {
 	assertBandSubnetsConsistent(t, table)
 }
 
+func TestTableBandSubnetsConsistentOnTerminalSplitDrops(t *testing.T) {
+	var local foundation.Hash
+	table := NewTable(local, 5)
+	// Find 8 distinct routers that all hash into the exact same terminal
+	// kademliaRange so splitting triggers RejectTrimmer drops during redistribute.
+	var targetRange = -1
+	var matched []foundation.NetworkDatabaseRouterInfo
+	for seed := 0; seed < 4096 && len(matched) < 8; seed++ {
+		encoded := legacyIdentity()
+		encoded[0] = byte(seed)
+		encoded[1] = byte(seed >> 8)
+		identity, _, err := foundation.ParseIdentity(encoded)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := kademliaRange(local, identity.Hash())
+		if r < 2040 {
+			continue
+		}
+		if targetRange == -1 {
+			targetRange = r
+		}
+		if r != targetRange {
+			continue
+		}
+		entries := []foundation.MappingEntry{
+			{Key: []byte("host"), Value: []byte(fmt.Sprintf("198.%d.1.1", 10+len(matched)))},
+			{Key: []byte("port"), Value: []byte("12345")},
+		}
+		optLen, err := foundation.MappingEncodedLen(entries)
+		if err != nil {
+			t.Fatal(err)
+		}
+		optRaw := make([]byte, optLen)
+		if _, err := foundation.MarshalMappingTo(optRaw, entries); err != nil {
+			t.Fatal(err)
+		}
+		wire := make([]byte, 0, 512)
+		wire = append(wire, identity.Bytes()...)
+		var header [9]byte
+		header[8] = 1
+		wire = append(wire, header[:]...)
+		var addrHeader [9]byte
+		addrHeader[0] = 5
+		wire = append(wire, addrHeader[:]...)
+		wire = append(wire, byte(len("NTCP2")))
+		wire = append(wire, "NTCP2"...)
+		wire = append(wire, optRaw...)
+		wire = append(wire, 0, 0, 0)
+		wire = append(wire, make([]byte, 40)...)
+		parsed, err := foundation.NetworkDatabaseParseRouterInfo(wire)
+		if err != nil {
+			t.Fatal(err)
+		}
+		parsed.Published = 100
+		matched = append(matched, parsed)
+	}
+	if len(matched) < 8 {
+		t.Fatalf("found only %d routers in range %d, want 8", len(matched), targetRange)
+	}
+	for _, info := range matched {
+		table.StoreVerified(info, false, 100)
+		assertBandSubnetsConsistent(t, table)
+	}
+}
+
 func BenchmarkTableStoreVerifiedSubnetQuota(b *testing.B) {
 	var local foundation.Hash
 	routers := make([]foundation.NetworkDatabaseRouterInfo, 256)

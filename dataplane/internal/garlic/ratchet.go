@@ -34,10 +34,6 @@ var (
 	RatchetEncryptBufferSizes = dataplanegarlicecies.RatchetEncryptBufferSizes
 )
 
-// RatchetManager coordinates sharded ECIES ratchet sessions across worker routines.
-//
-// Lock hierarchy: routeMu -> shards[i].mu -> tagShards[j].mu.
-// tagShards[j].mu is never held while acquiring routeMu or any shard mutex.
 const ratchetTagShardCount = 64
 
 type ratchetTagShard struct {
@@ -49,6 +45,10 @@ type ratchetTagShard struct {
 	collisions map[dataplanegarlicecies.SessionTag]map[int]struct{}
 }
 
+// RatchetManager coordinates sharded ECIES ratchet sessions across worker routines.
+//
+// Lock hierarchy: routeMu -> shards[i].mu -> tagShards[j].mu.
+// tagShards[j].mu is never held while acquiring routeMu or any shard mutex.
 type RatchetManager struct {
 	routeMu   sync.RWMutex
 	tagShards [ratchetTagShardCount]ratchetTagShard

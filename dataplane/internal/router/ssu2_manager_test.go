@@ -2584,3 +2584,43 @@ func TestSSU2OutboundWaiterCancelCleansUpPending(t *testing.T) {
 		}
 	})
 }
+
+func TestSSU2OutboundHandshakeSucceedsOnHighLatencyLinkOver500msRTT(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		net_ := newSSU2SimNetwork(t)
+		aliceConn := newSSU2SimConn(t, net_, "alice")
+		bobConn := newSSU2SimConn(t, net_, "bob")
+		alice, aliceStatic, aliceIntro := newSSU2TestLocal(t, aliceConn.LocalAddr().String())
+		bob, bobStatic, bobIntro := newSSU2TestLocal(t, bobConn.LocalAddr().String())
+		aliceDB := newTransportTestPeers()
+		bobDB := newTransportTestPeers()
+		now := uint64(time.Now().UnixMilli())
+		if err := aliceDB.AdmitRouterInfo(bob.Snapshot(), now); err != nil {
+			t.Fatal(err)
+		}
+		if err := bobDB.AdmitRouterInfo(alice.Snapshot(), now); err != nil {
+			t.Fatal(err)
+		}
+		aliceManager := newSSU2LiveManager(t, aliceDB, aliceStatic, aliceIntro, 15*time.Second, time.Minute)
+		bobManager := newSSU2LiveManager(t, bobDB, bobStatic, bobIntro, 15*time.Second, time.Minute)
+		ctx := t.Context()
+		startSSU2SimManager(t, ctx, aliceManager, aliceConn, alice, nil)
+		startSSU2SimManager(t, ctx, bobManager, bobConn, bob, nil)
+		t.Cleanup(func() {
+			closeSSU2LiveManager(t, aliceManager)
+			closeSSU2LiveManager(t, bobManager)
+		})
+
+		// 650ms RTT exceeds the 500ms outbound TokenRequest retransmit timer,
+		// so Bob emits a duplicate Retry while Alice is awaiting SessionCreated.
+		net_.SetLink(net_.Host("alice").Addr(), net_.Host("bob").Addr(), simnet.LinkConfig{Latency: 325 * time.Millisecond})
+		net_.SetLink(net_.Host("bob").Addr(), net_.Host("alice").Addr(), simnet.LinkConfig{Latency: 325 * time.Millisecond})
+
+		if err := aliceManager.EnsureSession(ctx, bob.Hash()); err != nil {
+			t.Fatalf("high-latency (>500ms RTT) SSU2 handshake failed: %v", err)
+		}
+		if !aliceManager.HasSession(bob.Hash()) {
+			t.Fatal("high-latency SSU2 session not established")
+		}
+	})
+}

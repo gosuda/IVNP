@@ -12,7 +12,8 @@ const sessionReadBufferSize = 64 * 1024
 //
 // Lock hierarchy: lifecycle -> writeMu.
 type Session struct {
-	conn   net.Conn
+	conn net.Conn
+	// +checklocks:lifecycle
 	reader *bufio.Reader
 	// +checklocks:lifecycle
 	// +checklocks:writeMu
@@ -77,6 +78,7 @@ func (s *Session) Close() error {
 			s.receive.ReleaseSensitive()
 			s.receive = nil
 		}
+		s.reader = nil
 		s.lifecycle.Unlock()
 	})
 	return err

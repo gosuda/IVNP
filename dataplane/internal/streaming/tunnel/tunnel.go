@@ -55,7 +55,7 @@ const (
 	tunnelRetryUpdateIdle     = false
 	tunnelRetryUpdatePending  = true
 	// maxInboundStreamsPerPeer bounds the live inbound streams one remote
-	// destination can hold. Each stream may buffer about 580 KB (read queue
+	// destination can hold. Each stream may buffer about 1.18 MB (read queue
 	// plus reorder window), so the cap also bounds per-peer buffered bytes.
 	maxInboundStreamsPerPeer = 32
 	// silentHandshakeEvidenceRetries counts the initial SYN send, so 2 means
@@ -433,7 +433,8 @@ func (n *TunnelNetwork) dialStream(ctx context.Context, address string, localPor
 		if feedback != nil {
 			feedback.Established()
 		}
-		if err = connection.sendACK(); err != nil {
+		if err = connection.sendACK(); err != nil && !errors.Is(err, ErrTunnelBackpressure) {
+			connection.abort(false)
 			return nil, err
 		}
 		return connection, nil
@@ -1636,7 +1637,7 @@ func (c *tunnelConn) handle(ctx context.Context, delivery Delivery, packet Packe
 		}
 	}
 	if sendACK {
-		if err := c.sendACK(); err != nil {
+		if err := c.sendACK(); err != nil && !errors.Is(err, ErrTunnelBackpressure) {
 			return err
 		}
 	}
@@ -2205,12 +2206,12 @@ func (c *tunnelConn) Write(src []byte) (int, error) {
 		if err := c.waitForWindow(); err != nil {
 			return written, err
 		}
-		chunkLen := len(src)
 		c.mu.Lock()
 		if c.remoteID == 0 || c.isDoneLocked() || c.peerClosedOK || c.localWriteClosed {
 			c.mu.Unlock()
 			return written, net.ErrClosed
 		}
+		chunkLen := min(len(src), c.peerMaxPayloadSize)
 		through, nacks := c.acknowledgmentsLocked()
 		if len(nacks) > 0 && chunkLen+len(nacks) > c.peerMaxPayloadSize {
 			if c.peerMaxPayloadSize > len(nacks) {
@@ -2218,15 +2219,13 @@ func (c *tunnelConn) Write(src []byte) (int, error) {
 			} else {
 				through, nacks = c.expect-1, nil
 			}
-		} else if chunkLen > c.peerMaxPayloadSize {
-			chunkLen = c.peerMaxPayloadSize
 		}
 		chunk := src[:chunkLen]
 		sequence := c.nextSequence
-		c.nextSequence++
 		packet := Packet{SendStreamID: c.remoteID, ReceiveStreamID: c.localID, Sequence: sequence, AckThrough: through, NACKs: nacks, Payload: chunk}
 		wire, lease, err := marshalPacketLeased(packet)
 		if err == nil {
+			c.nextSequence++
 			c.pending[sequence] = pendingPacket{wire: wire, lease: lease, sent: time.Now()}
 			lease.retain()
 		}

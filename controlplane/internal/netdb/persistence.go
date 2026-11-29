@@ -200,7 +200,7 @@ func (s *RouterInfoStore) loadLocked(data []byte, nowMillis uint64) (RouterInfoL
 				return verifiedSnapshotRecord{}
 			}
 		}
-		if routerInfoFresh(info, seenAt, ReseedRouterInfoMaxAgeMillis) != nil {
+		if routerInfoFresh(info, nowMillis, ReseedRouterInfoMaxAgeMillis) != nil || routerInfoFresh(info, seenAt, ReseedRouterInfoMaxAgeMillis) != nil {
 			return verifiedSnapshotRecord{}
 		}
 		valid, verifyErr := info.Verify()

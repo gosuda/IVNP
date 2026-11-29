@@ -69,14 +69,17 @@ func NewEmbeddedRouterNetworks(ctx context.Context, specs []NetworkSpec, def str
 	seen := make(map[string]struct{}, len(specs))
 	for _, spec := range specs {
 		if spec.Name == "" {
+			stop()
 			return nil, errors.Join(errors.New("node: network spec name is required"), router.Close())
 		}
 		if _, dup := seen[spec.Name]; dup {
+			stop()
 			return nil, errors.Join(fmt.Errorf("node: duplicate network name %q", spec.Name), router.Close())
 		}
 		seen[spec.Name] = struct{}{}
 	}
 	if _, ok := seen[def]; !ok {
+		stop()
 		return nil, errors.Join(fmt.Errorf("node: default network %q is not a configured network", def), router.Close())
 	}
 	controllers := make([]*controlplane.Controller, len(specs))
@@ -94,8 +97,13 @@ func NewEmbeddedRouterNetworks(ctx context.Context, specs []NetworkSpec, def str
 			errs[index] = fmt.Errorf("node: network %q: %w", spec.Name, err)
 		}
 	}
+	var (
+		rootErrOnce sync.Once
+		firstErr    error
+	)
 	if len(specs) == 1 {
 		startSpec(0, specs[0])
+		firstErr = errs[0]
 	} else {
 		var wg sync.WaitGroup
 		wg.Add(len(specs))
@@ -104,13 +112,13 @@ func NewEmbeddedRouterNetworks(ctx context.Context, specs []NetworkSpec, def str
 				defer wg.Done()
 				startSpec(idx, s)
 				if errs[idx] != nil {
+					rootErrOnce.Do(func() { firstErr = errs[idx] })
 					cancel()
 				}
 			}(index, spec)
 		}
 		wg.Wait()
 	}
-	var firstErr error
 	for index, spec := range specs {
 		if controllers[index] != nil {
 			router.contexts[spec.Name] = controllers[index]
@@ -121,6 +129,7 @@ func NewEmbeddedRouterNetworks(ctx context.Context, specs []NetworkSpec, def str
 		}
 	}
 	if firstErr != nil {
+		stop()
 		return nil, errors.Join(firstErr, router.Close())
 	}
 	stopped := stop()

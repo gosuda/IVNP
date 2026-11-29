@@ -634,5 +634,38 @@ func TestParallelNATPMPProbingFindsResponsiveGatewayAndCachesFailureAcrossSpecs(
 		if calls != 1 {
 			t.Fatalf("NAT-PMP public probes = %d, want 1 (negative cached for second spec)", calls)
 		}
+
+		// Verify a positive PublicAddress probe followed by a per-protocol TCP
+		// Map failure does NOT poison the negative cache for the UDP spec.
+		partial := newNATMappingPublisher(
+			base,
+			autoTransportConfig{enabled: true, automatic: true},
+			autoTransportConfig{enabled: true, automatic: true},
+			netip.MustParseAddrPort("10.2.0.1:5351"),
+			"",
+			local,
+			discardNATLogger(),
+		).(*natMappingPublisher)
+		partial.route = func(context.Context, string, uint16) (netip.Addr, error) {
+			return netip.MustParseAddr("10.2.0.2"), nil
+		}
+		mapFailClient := &fakeNATPMPClient{
+			gateway:  netip.MustParseAddr("10.2.0.1"),
+			public:   netip.MustParseAddr("198.51.100.77"),
+			mapErr:   errors.New("tcp port refused"),
+			external: 44445,
+			lifetime: time.Minute,
+		}
+		partial.newNATPMP = func(netip.AddrPort) natPMPClient { return mapFailClient }
+		if _, err := partial.attemptNATPMP(context.Background(), spec, 0); err == nil {
+			t.Fatal("first TCP map failure unexpectedly succeeded")
+		}
+		mapFailClient.mu.Lock()
+		mapFailClient.mapErr = nil
+		mapFailClient.mu.Unlock()
+		udpMapping, err := partial.attemptNATPMP(context.Background(), specUDP, 0)
+		if err != nil || udpMapping.externalPort != 44445 {
+			t.Fatalf("UDP mapping after TCP Map error = %#v, %v; want port 44445", udpMapping, err)
+		}
 	})
 }

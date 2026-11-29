@@ -955,7 +955,7 @@ func (m *RequestManager) send(work sendWork) {
 	m.promoteFallbackLocked(req)
 	req.inFlight = false
 	next, terminal := m.prepareSendLocked(work.key, req)
-	if next == nil && terminal == nil {
+	if next == nil && (terminal == nil || errors.Is(terminal, ErrNoFloodfill)) {
 		terminal = err
 	}
 	if terminal != nil {

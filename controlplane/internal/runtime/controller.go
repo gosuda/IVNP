@@ -1349,6 +1349,7 @@ func verifyUniqueDecodedDestinations(encoded map[string][]byte, decoded map[stri
 		}
 		hash := destination.Hash()
 		if !retain {
+			delete(decoded, name)
 			destination.ReleaseSensitive()
 		}
 		if previous, exists := seen[hash]; exists {
@@ -1681,17 +1682,10 @@ func (d *Controller) explorationLoop() {
 		timer := time.NewTimer(delay)
 		select {
 		case <-d.ctx.Done():
-			if !timer.Stop() {
-				<-timer.C
-			}
+			timer.Stop()
 			return
 		case <-d.explorationWake:
-			if !timer.Stop() {
-				select {
-				case <-timer.C:
-				default:
-				}
-			}
+			timer.Stop()
 		case <-timer.C:
 		}
 	}

@@ -1141,3 +1141,46 @@ func TestSeedLeaseGatewayAllowsConcurrentDistinctPairs(t *testing.T) {
 	close(releaseA)
 	<-doneA
 }
+
+func TestSeedLeaseGatewayCanceledLeaderDoesNotPoisonBackoff(t *testing.T) {
+	sender, _, _ := routeControlFixture(t, nil)
+	leaderStarted := make(chan struct{})
+	var calls atomic.Int32
+	gw := foundation.Hash{7}
+	sender.seedRouterInfo = func(ctx context.Context, _ foundation.Hash, _ foundation.Hash) error {
+		attempt := calls.Add(1)
+		if attempt == 1 {
+			close(leaderStarted)
+			<-ctx.Done()
+			return ctx.Err()
+		}
+		return nil
+	}
+
+	outbound := controlplanetunnel.Entry{
+		HopCount: 1,
+		Hops:     [foundation.I2NPMaxVariableBuildRecords]foundation.Hash{{9}},
+		Expires:  50_000,
+	}
+	leaderCtx, cancelLeader := context.WithCancel(t.Context())
+	leaderDone := make(chan struct{})
+	go func() {
+		defer close(leaderDone)
+		sender.seedLeaseGateway(leaderCtx, outbound, gw)
+	}()
+	<-leaderStarted
+
+	followerDone := make(chan struct{})
+	go func() {
+		defer close(followerDone)
+		sender.seedLeaseGateway(t.Context(), outbound, gw)
+	}()
+
+	cancelLeader()
+	<-leaderDone
+	<-followerDone
+
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("seedRouterInfo calls = %d, want 2 (follower must retry after leader cancel without 10s backoff)", got)
+	}
+}

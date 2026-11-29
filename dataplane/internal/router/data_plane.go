@@ -86,8 +86,6 @@ type GarlicReceiver struct {
 	metrics        *observability.Registry
 	logger         *slog.Logger
 	// +checklocks:lifecycleMu
-	staticPrivate [32]byte
-	// +checklocks:lifecycleMu
 	staticKey *ecdh.PrivateKey
 	// +checklocks:lifecycleMu
 	staticPublic [32]byte
@@ -200,11 +198,9 @@ func NewGarlicReceiver(config GarlicReceiverConfig) (*GarlicReceiver, error) {
 		replyKeys: config.ReplyKeys, now: config.Now, metrics: config.Metrics, logger: config.Logger, hasStatic: len(config.StaticPrivate) == 32,
 		replyScratch: new(sync.Pool),
 	}
-	copy(receiver.staticPrivate[:], config.StaticPrivate)
 	if receiver.hasStatic {
-		key, keyErr := ecdh.X25519().NewPrivateKey(receiver.staticPrivate[:])
+		key, keyErr := ecdh.X25519().NewPrivateKey(config.StaticPrivate)
 		if keyErr != nil {
-			clear(receiver.staticPrivate[:])
 			return nil, ErrDataPlaneConfig
 		}
 		receiver.staticKey = key
@@ -281,7 +277,6 @@ func (r *GarlicReceiver) ReleaseSensitive() {
 		delete(r.destinations, hash)
 	}
 	r.destinationsMu.Unlock()
-	clear(r.staticPrivate[:])
 	clear(r.staticPublic[:])
 	r.staticKey = nil
 	// Every acquire path below clears its reply buffer before returning it to
@@ -402,9 +397,7 @@ func (r *GarlicReceiver) HandleGarlicFrom(source I2NPSource, message foundation.
 			result, receiveErr := destination.Ratchet.Receive(scratch.plaintext[:plainCap], scratch.reply[:], outer.Encrypted, now)
 			if receiveErr != nil {
 				clear(scratch.plaintext[:plainCap])
-				if len(result.Reply) > 0 {
-					clear(scratch.reply[:len(result.Reply)])
-				}
+				clear(scratch.reply[:])
 				destination.scratch.Put(scratch)
 				break
 			}

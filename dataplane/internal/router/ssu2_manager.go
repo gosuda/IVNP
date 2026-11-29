@@ -793,6 +793,8 @@ type ssu2OutboundPending struct {
 	destinationID uint64
 	sourceID      uint64
 	tokenSent     bool
+	retryAccepted bool
+	introduced    bool
 	confirming    bool
 	phase         string
 	parseMu       sync.Mutex
@@ -1902,7 +1904,7 @@ func (m *SSU2Manager) Introduce(ctx context.Context, introducer, target foundati
 			if relay.err != nil {
 				return relay.err
 			}
-			_, returnErr := m.establish(ctx, target)
+			_, returnErr := m.establishWithClaim(ctx, target, true)
 			return returnErr
 		case <-retry.C:
 			if err = m.sendSessionData(introducerSession, payload, false); err != nil {
@@ -1924,6 +1926,10 @@ func (m *SSU2Manager) Introduce(ctx context.Context, introducer, target foundati
 	}
 }
 func (m *SSU2Manager) establish(ctx context.Context, peer foundation.Hash) (*ssu2TransportSession, error) {
+	return m.establishWithClaim(ctx, peer, false)
+}
+
+func (m *SSU2Manager) establishWithClaim(ctx context.Context, peer foundation.Hash, claimIntroduced bool) (*ssu2TransportSession, error) {
 	var stale *ssu2TransportSession
 	m.mu.Lock()
 	if !m.runningLocked() {
@@ -1994,6 +2000,9 @@ func (m *SSU2Manager) establish(ctx context.Context, peer foundation.Hash) (*ssu
 	if sendToken {
 		pending.tokenSent = true
 	}
+	if claimIntroduced && pending.introduced {
+		pending.introduced = false
+	}
 	pending.waiters++
 	ready := pending.ready
 	m.mu.Unlock()
@@ -2026,7 +2035,7 @@ func (m *SSU2Manager) establish(ctx context.Context, peer foundation.Hash) (*ssu
 		m.mu.Lock()
 		pending.waiters--
 		session := m.sessionsByPeer[peer]
-		if pending.waiters == 0 && m.outbound[peer] == pending && !pending.confirming {
+		if pending.waiters == 0 && !pending.introduced && m.outbound[peer] == pending && !pending.confirming {
 			if m.finishOutboundLocked(pending, ctx.Err()) {
 				canceled = pending
 			}
@@ -2147,21 +2156,22 @@ func (m *SSU2Manager) sendTokenRequest(pending *ssu2OutboundPending) error {
 	if err = m.writeTo(packet, pending.remote); err != nil {
 		return err
 	}
-	m.scheduleOutboundRetransmit(pending, packet)
+	m.scheduleOutboundRetransmit(pending, packet, "token_request")
 	if m.logger != nil {
 		m.logger.Debug("public transport handshake phase", "transport", "SSU2", "peer", routerHashDiagnostic(pending.peer), "endpoint", pending.remote.String(), "phase", "token_request_sent")
 	}
 	return nil
 }
 
-func (m *SSU2Manager) scheduleOutboundRetransmit(pending *ssu2OutboundPending, packet []byte) {
+func (m *SSU2Manager) scheduleOutboundRetransmit(pending *ssu2OutboundPending, packet []byte, expectedPhase string) {
 	if len(packet) == 0 {
 		return
 	}
 	wire := append([]byte(nil), packet...)
 	delays := [...]time.Duration{500 * time.Millisecond, time.Second, 2 * time.Second}
 	m.mu.Lock()
-	if m.outbound[pending.peer] != pending || pending.confirming || !m.runningLocked() {
+	phaseMismatch := pending.phase != expectedPhase || (expectedPhase == "token_request" && pending.initiator != nil)
+	if m.outbound[pending.peer] != pending || pending.confirming || !m.runningLocked() || phaseMismatch {
 		m.mu.Unlock()
 		clear(wire)
 		return
@@ -2180,18 +2190,18 @@ func (m *SSU2Manager) scheduleOutboundRetransmit(pending *ssu2OutboundPending, p
 		}
 		pending.retransmitTimer = time.AfterFunc(delays[attempt], func() {
 			m.mu.RLock()
-			active := m.outbound[pending.peer] == pending && !pending.confirming && pending.retransmitGen == gen && m.runningLocked()
+			active := m.outbound[pending.peer] == pending && !pending.confirming && pending.phase == expectedPhase && pending.retransmitGen == gen && m.runningLocked()
 			m.mu.RUnlock()
 			if !active {
 				clear(wire)
 				return
 			}
-			if m.writeTo(wire, pending.remote) != nil {
+			if m.writeToQueued(wire, pending.remote) != nil {
 				clear(wire)
 				return
 			}
 			m.mu.Lock()
-			if m.outbound[pending.peer] == pending && !pending.confirming && pending.retransmitGen == gen && m.runningLocked() {
+			if m.outbound[pending.peer] == pending && !pending.confirming && pending.phase == expectedPhase && pending.retransmitGen == gen && m.runningLocked() {
 				armLocked(attempt + 1)
 				m.mu.Unlock()
 				return
@@ -2615,8 +2625,16 @@ func (m *SSU2Manager) handleOutbound(packet []byte, pending *ssu2OutboundPending
 			return true
 		}
 		m.mu.Lock()
-		if m.outbound[pending.peer] == pending {
-			pending.phase = "session_request"
+		if m.outbound[pending.peer] != pending || pending.confirming || pending.retryAccepted {
+			m.mu.Unlock()
+			return true
+		}
+		pending.retryAccepted = true
+		pending.phase = "session_request"
+		pending.retransmitGen++
+		if pending.retransmitTimer != nil {
+			pending.retransmitTimer.Stop()
+			pending.retransmitTimer = nil
 		}
 		m.mu.Unlock()
 		m.sendSessionRequestLocked(pending, header.Token)
@@ -2641,6 +2659,11 @@ func (m *SSU2Manager) handleOutbound(packet []byte, pending *ssu2OutboundPending
 		}
 		pending.confirming = true
 		pending.phase = "session_confirmed"
+		pending.retransmitGen++
+		if pending.retransmitTimer != nil {
+			pending.retransmitTimer.Stop()
+			pending.retransmitTimer = nil
+		}
 		m.mu.Unlock()
 		m.sendSessionConfirmed(pending)
 		if m.logger != nil {
@@ -3193,6 +3216,11 @@ func (m *SSU2Manager) sendSessionRequestLocked(pending *ssu2OutboundPending, tok
 	}
 	pending.initiator = initiator
 	pending.phase = "session_request"
+	pending.retransmitGen++
+	if pending.retransmitTimer != nil {
+		pending.retransmitTimer.Stop()
+		pending.retransmitTimer = nil
+	}
 	m.mu.Unlock()
 	if previous != nil {
 		previous.ReleaseSensitive()
@@ -3209,7 +3237,7 @@ func (m *SSU2Manager) sendSessionRequestLocked(pending *ssu2OutboundPending, tok
 			} else {
 				err = m.writeTo(packet, pending.remote)
 				if err == nil {
-					m.scheduleOutboundRetransmit(pending, packet)
+					m.scheduleOutboundRetransmit(pending, packet, "session_request")
 				}
 			}
 			if err == nil && m.logger != nil {

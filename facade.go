@@ -205,12 +205,17 @@ func (r *Router) NewDestination(ctx context.Context, cfg DestinationConfig) (*De
 		err      error
 	}
 	results := make([]destinationBindResult, len(nets))
+	var (
+		rootErrOnce sync.Once
+		rootErr     error
+	)
 	if len(nets) == 1 {
 		endpoint, bindErr := r.core.NewDestinationOn(setup, nets[0], spec)
 		if bindErr == nil {
 			bindErr = setup.Err()
 		}
 		results[0] = destinationBindResult{endpoint: endpoint, err: bindErr}
+		rootErr = bindErr
 	} else {
 		var wg sync.WaitGroup
 		wg.Add(len(nets))
@@ -222,6 +227,7 @@ func (r *Router) NewDestination(ctx context.Context, cfg DestinationConfig) (*De
 					bindErr = setup.Err()
 				}
 				if bindErr != nil {
+					rootErrOnce.Do(func() { rootErr = bindErr })
 					cancel()
 				}
 				results[idx] = destinationBindResult{endpoint: endpoint, err: bindErr}
@@ -229,10 +235,13 @@ func (r *Router) NewDestination(ctx context.Context, cfg DestinationConfig) (*De
 		}
 		wg.Wait()
 	}
-	var bindErr error
-	for _, result := range results {
-		if result.err != nil && bindErr == nil {
-			bindErr = result.err
+	bindErr := rootErr
+	if bindErr == nil {
+		for _, result := range results {
+			if result.err != nil {
+				bindErr = result.err
+				break
+			}
 		}
 	}
 	if bindErr != nil {

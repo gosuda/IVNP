@@ -132,6 +132,13 @@ func TestRouterInfoStoreParallelLoadPreservesReseedFreshAndRejectsExpired(t *tes
 	if err := first.AdmitReseedRouterInfo(reseedFresh, now); err != nil {
 		t.Fatal(err)
 	}
+	// Published 25h before now, saved with seenAt 23h before now: seenAt is
+	// within 24h of now and Published is within 24h of seenAt, but total age
+	// exceeds 24h and must be rejected on warm Load.
+	staleCumulative := signedPersistenceRouter(t, now-ReseedRouterInfoMaxAgeMillis-60*60*1000)
+	if err := first.AdmitReseedRouterInfo(staleCumulative, now-ReseedRouterInfoMaxAgeMillis+60*60*1000); err != nil {
+		t.Fatal(err)
+	}
 	expired := signedPersistenceRouter(t, now-ReseedRouterInfoMaxAgeMillis-60_000)
 	if err := first.AdmitRouterInfo(expired, false, now-ReseedRouterInfoMaxAgeMillis-60_000); err != nil {
 		t.Fatal(err)
@@ -154,14 +161,17 @@ func TestRouterInfoStoreParallelLoadPreservesReseedFreshAndRejectsExpired(t *tes
 	if err != nil {
 		t.Fatalf("Load() error = %v", err)
 	}
-	if result.Loaded != 2 || result.Rejected != 1 {
-		t.Fatalf("Load() = %#v, want Loaded=2 Rejected=1", result)
+	if result.Loaded != 2 || result.Rejected != 2 {
+		t.Fatalf("Load() = %#v, want Loaded=2 Rejected=2", result)
 	}
 	if _, ok := restored.Routers().Get(fresh.Hash()); !ok {
 		t.Fatal("fresh RouterInfo missing after Load")
 	}
 	if _, ok := restored.Routers().Get(reseedFresh.Hash()); !ok {
 		t.Fatal("reseed-fresh RouterInfo dropped on warm Load")
+	}
+	if _, ok := restored.Routers().Get(staleCumulative.Hash()); ok {
+		t.Fatal("cumulatively >24h stale RouterInfo restored on Load")
 	}
 	if _, ok := restored.Routers().Get(expired.Hash()); ok {
 		t.Fatal("expired RouterInfo restored on Load")

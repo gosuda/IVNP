@@ -131,12 +131,7 @@ func (e *Explorer) Maintain(ctx context.Context) error {
 				e.cursor = bucket
 				return nil
 			}
-			if occupancy[bucket] >= minimum {
-				e.failures[bucket] = 0
-				e.nextAt[bucket] = now
-			} else {
-				e.deferBucket(bucket, now)
-			}
+			e.deferBucket(bucket, now)
 			continue
 		default:
 		}

@@ -173,6 +173,9 @@ func xorHeaderMask(dst, key, nonce []byte) error {
 // xorHeaderBlock XORs len(dst) (<= 64) bytes of RFC 8439 ChaCha20 keystream at
 // counter=1 into dst using stack state only, avoiding per-packet heap ciphers.
 func xorHeaderBlock(dst, key, nonce []byte) {
+	if len(dst) > 64 {
+		panic("ssu2: header protection slice exceeds one ChaCha20 block")
+	}
 	const (
 		c0 = 0x61707865
 		c1 = 0x3320646e
@@ -300,6 +303,7 @@ func xorHeaderBlock(dst, key, nonce []byte) {
 	for i := range dst {
 		dst[i] ^= block[i]
 	}
+	clear(block[:])
 }
 
 // DataCipher owns one SSU2 data-direction AEAD and its two header keys. Its
