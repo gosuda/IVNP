@@ -482,3 +482,62 @@ func TestDestinationHealthStateAndRotationAreIndependent(t *testing.T) {
 		t.Fatalf("second failure profile = %#v, %t", profile, ok)
 	}
 }
+
+func TestHealthMinProbeIntervalThrottlesHealthyCircuitAndClearsOnFailure(t *testing.T) {
+	now := uint64(10_000)
+	sender := new(buildCaptureSender)
+	runtime := dataplane.TunnelNewRuntime(dataplane.TunnelRuntimeConfig{Sender: sender, Now: func() uint64 { return now }})
+	pool := NewPool(4)
+	if _, err := runtime.RegisterOutbound(dataplane.TunnelOutboundCircuit{ID: 1, FirstHop: foundation.Hash{1}, NextTunnelID: 10, ExpiresAt: now + 100_000}); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.Add(Entry{Circuit: buildCircuitToken(t, runtime, 1), ID: 1, Direction: Outbound, Expires: now + 100_000}, now); err != nil {
+		t.Fatal(err)
+	}
+	builder, err := NewBuildManager(BuildManagerConfig{
+		Runtime: runtime, Pool: pool, Sender: sender, ReplyKeys: newBuildReplyRegistry(), Now: func() uint64 { return now }, Random: new(buildCounterReader),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rotator, err := NewRotator(RotatorConfig{Pool: pool, Runtime: runtime, Builder: builder, Source: &rotationSource{err: errRotationSource}, Now: func() uint64 { return now }, Target: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	profiles := NewPeerProfiles(PeerProfilesConfig{Window: 4})
+	health, err := NewHealth(HealthConfig{
+		Runtime: runtime, Pool: pool, Maintainer: rotator, Profiles: profiles,
+		Now: func() uint64 { return now }, Timeout: 100, MinProbeInterval: 1_000, MaxPending: 4, FailureThreshold: 2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pair := CircuitPair{OutboundID: 1, InboundID: 21, ReplyRouter: foundation.Hash{31}}
+	peer := foundation.Hash{11}
+
+	probeID, err := health.Probe(context.Background(), pair, peer)
+	if err != nil {
+		t.Fatalf("first probe: %v", err)
+	}
+	now += 10
+	if !health.HandleDeliveryStatus(foundation.I2NPDeliveryStatusMessage{MessageID: probeID, Timestamp: 10_000}) {
+		t.Fatal("first probe reply was not accepted")
+	}
+	now += 500
+	if _, err := health.Probe(context.Background(), pair, peer); !errors.Is(err, ErrProbePending) {
+		t.Fatalf("probe inside cooldown = %v, want %v", err, ErrProbePending)
+	}
+	now += 600
+	probeID2, err := health.Probe(context.Background(), pair, peer)
+	if err != nil || probeID2 == 0 {
+		t.Fatalf("probe after cooldown = %d, %v", probeID2, err)
+	}
+	// Let probe 2 expire (1st failure of threshold 2): cooldown must clear so confirmation runs promptly.
+	now += 100
+	if expired, err := health.Expire(context.Background()); expired != 1 || err != nil {
+		t.Fatalf("expire probe 2 = %d, %v", expired, err)
+	}
+	if _, err := health.Probe(context.Background(), pair, peer); err != nil {
+		t.Fatalf("confirming probe after failure was blocked by cooldown: %v", err)
+	}
+}

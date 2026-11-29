@@ -544,3 +544,88 @@ func TestNetworkPresetsAndOptions(t *testing.T) {
 		t.Fatalf("unexpected DirectDestinationConfig: %+v", directDest.Tunnels)
 	}
 }
+
+func TestNewRouterConfigAndLoopbackAdvertisedByProfile(t *testing.T) {
+	loopback := netip.MustParseAddrPort("127.0.0.1:41000")
+
+	// NewRouterConfig avoids legacy top-level field conflicts.
+	cfg := NewRouterConfig(
+		NewDirectNetwork("lan", 77,
+			WithListenAddress(loopback, loopback),
+			WithAdvertisedAddress(loopback, loopback),
+			WithBucketSubnetQuota(0),
+		),
+		NewDedicatedNetwork("corp", 78,
+			WithListenAddress(loopback, loopback),
+			WithAdvertisedAddress(loopback, loopback),
+			WithBucketSubnetQuota(12),
+		),
+	)
+	specs, def, err := networkSpecs(cfg)
+	if err != nil {
+		t.Fatalf("direct/dedicated loopback advertised failed: %v", err)
+	}
+	if def != "lan" || len(specs) != 2 {
+		t.Fatalf("unexpected networkSpecs result: def=%q len=%d", def, len(specs))
+	}
+	if !specs[0].Operating.NetDB.DisableBucketSubnetQuota || specs[0].Operating.NetDB.BucketSubnetQuota != 0 {
+		t.Fatalf("WithBucketSubnetQuota(0) did not disable quota: %+v", specs[0].Operating.NetDB)
+	}
+	if specs[1].Operating.NetDB.DisableBucketSubnetQuota || specs[1].Operating.NetDB.BucketSubnetQuota != 12 {
+		t.Fatalf("WithBucketSubnetQuota(12) = %+v", specs[1].Operating.NetDB)
+	}
+
+	// Default NewRouterConfig() with no args produces a valid public i2p router config.
+	if _, defPublic, err := networkSpecs(NewRouterConfig()); err != nil || defPublic != "i2p" {
+		t.Fatalf("NewRouterConfig() = def %q err %v", defPublic, err)
+	}
+
+	// Public profile must continue rejecting loopback Advertised addresses.
+	pub := DefaultI2PNetwork()
+	pub.NTCP2.Advertised = loopback
+	if _, _, err := networkSpecs(NewRouterConfig(pub)); err == nil {
+		t.Fatal("public profile accepted loopback Advertised address")
+	}
+}
+
+func TestIdentityHelpersRoundTrip(t *testing.T) {
+	id, err := GenerateIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer id.ReleaseSensitive()
+	raw, err := ExportIdentity(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restored, err := ImportIdentity(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer restored.ReleaseSensitive()
+	if restored.Hash() != id.Hash() {
+		t.Fatalf("restored identity hash = %x, want %x", restored.Hash(), id.Hash())
+	}
+
+	enc, err := GenerateEncryptedIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer enc.ReleaseSensitive()
+	encRaw, err := ExportIdentity(enc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encRestored, err := ImportIdentity(encRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer encRestored.ReleaseSensitive()
+	if encRestored.Hash() != enc.Hash() {
+		t.Fatalf("restored encrypted identity hash = %x, want %x", encRestored.Hash(), enc.Hash())
+	}
+
+	if _, err := ExportIdentity(nil); !errors.Is(err, ErrUnsupportedIdentity) {
+		t.Fatalf("ExportIdentity(nil) = %v, want %v", err, ErrUnsupportedIdentity)
+	}
+}

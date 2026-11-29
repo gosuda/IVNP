@@ -419,10 +419,10 @@ if err != nil {
 defer dest.Close()
 
 // Merged listener accepts streams arriving from either "lan" or "i2p":
-ln, err := dest.ListenContext(ctx, "i2p", ":8080")
+ln, err := dest.ListenContext(ctx, "stream", ":8080")
 
-// Unqualified "i2p" dial starts "lan" at t=0ms and staggers "i2p" by 250ms:
-conn, err := dest.DialContext(ctx, "i2p", net.JoinHostPort(remoteB32, "8080"))
+// Multi-network dial starts "lan" at t=0ms and staggers "i2p" by 250ms:
+conn, err := dest.DialStream(ctx, net.JoinHostPort(remoteB32, "8080"))
 if err == nil {
 	// Inspect whether "lan" or "i2p" won the race:
 	winningNet := ivnp.ConnectionNetwork(conn)

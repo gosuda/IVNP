@@ -57,12 +57,15 @@ type healthMaintainer interface {
 // maintenance/configuration error cannot tear down the last usable path. All
 // work is driven by Probe and Expire; the health checker starts no goroutines.
 type HealthConfig struct {
-	Runtime             dataplane.TunnelCircuitRuntime
-	Pool                *Pool
-	Maintainer          healthMaintainer
-	Profiles            *PeerProfiles
-	Now                 func() uint64
-	Timeout             uint64
+	Runtime    dataplane.TunnelCircuitRuntime
+	Pool       *Pool
+	Maintainer healthMaintainer
+	Profiles   *PeerProfiles
+	Now        func() uint64
+	Timeout    uint64
+	// MinProbeInterval throttles repeat probes on a healthy circuit token (in
+	// milliseconds). Zero disables cooldown throttling.
+	MinProbeInterval    uint64
 	MaxPending          int
 	FailureThreshold    uint8
 	ProbeBeforeActivity bool
@@ -73,12 +76,13 @@ type HealthConfig struct {
 //
 // Lock order: lifecycleMu -> mu.
 type Health struct {
-	runtime    dataplane.TunnelCircuitRuntime
-	pool       *Pool
-	maintainer healthMaintainer
-	profiles   *PeerProfiles
-	now        func() uint64
-	timeout    uint64
+	runtime          dataplane.TunnelCircuitRuntime
+	pool             *Pool
+	maintainer       healthMaintainer
+	profiles         *PeerProfiles
+	now              func() uint64
+	timeout          uint64
+	minProbeInterval uint64
 	// +checklocks:mu
 	max int
 	// +checklocks:mu
@@ -93,8 +97,10 @@ type Health struct {
 	pending map[uint32]pendingProbe
 	// +checklocks:mu
 	failures map[dataplane.TunnelCircuitToken]uint8
-	ctx      context.Context
-	cancel   context.CancelFunc
+	// +checklocks:mu
+	lastProbe map[dataplane.TunnelCircuitToken]uint64
+	ctx       context.Context
+	cancel    context.CancelFunc
 	// +checklocks:lifecycleMu
 	closed bool
 }
@@ -130,10 +136,12 @@ func NewHealth(config HealthConfig) (*Health, error) {
 	health := &Health{
 		runtime: config.Runtime, pool: config.Pool, maintainer: config.Maintainer,
 		profiles: config.Profiles, now: config.Now, timeout: config.Timeout,
-		max: config.MaxPending, failureThreshold: config.FailureThreshold,
+		minProbeInterval: config.MinProbeInterval,
+		max:              config.MaxPending, failureThreshold: config.FailureThreshold,
 		requireActivity: owner != (foundation.Hash{}) && !config.ProbeBeforeActivity,
 		pending:         make(map[uint32]pendingProbe), failures: make(map[dataplane.TunnelCircuitToken]uint8),
-		ctx: lifecycle, cancel: cancel,
+		lastProbe: make(map[dataplane.TunnelCircuitToken]uint64),
+		ctx:       lifecycle, cancel: cancel,
 	}
 	for offset := 0; offset < len(owner); offset += 4 {
 		health.nextID ^= binary.BigEndian.Uint32(owner[offset : offset+4])
@@ -199,6 +207,23 @@ func (h *Health) probeActive(ctx context.Context, pair CircuitPair, peer foundat
 			h.mu.Unlock()
 			return 0, ErrProbePending
 		}
+	}
+	if h.minProbeInterval > 0 {
+		if last, ok := h.lastProbe[info.Token]; ok && now >= last && now-last < h.minProbeInterval {
+			h.mu.Unlock()
+			return 0, ErrProbePending
+		}
+		if len(h.lastProbe) >= max(h.max*4, 256) {
+			for token, ts := range h.lastProbe {
+				if now >= ts && now-ts >= h.minProbeInterval {
+					delete(h.lastProbe, token)
+				}
+			}
+			if len(h.lastProbe) >= max(h.max*4, 256) {
+				clear(h.lastProbe)
+			}
+		}
+		h.lastProbe[info.Token] = now
 	}
 	id := h.nextPendingIDLocked()
 	probe := pendingProbe{outboundID: pair.OutboundID, circuit: info.Token, inboundLocalID: pair.InboundLocalID, sentAt: now, deadline: deadline}
@@ -296,6 +321,9 @@ func (h *Health) handleDeliveryStatusActive(status foundation.I2NPDeliveryStatus
 		return false
 	}
 	delete(h.pending, status.MessageID)
+	if h.minProbeInterval > 0 {
+		h.lastProbe[probe.circuit] = now
+	}
 	h.mu.Unlock()
 	h.clearFailures(probe.circuit)
 	if probe.inboundCircuit != (dataplane.TunnelCircuitToken{}) {
@@ -403,6 +431,7 @@ func (h *Health) Close() error {
 		h.mu.Lock()
 		clear(h.pending)
 		clear(h.failures)
+		clear(h.lastProbe)
 		h.mu.Unlock()
 	}
 	h.lifecycleMu.Unlock()
@@ -438,6 +467,7 @@ func (h *Health) fail(ctx context.Context, probe pendingProbe) error {
 func (h *Health) failExplicit(ctx context.Context, probe pendingProbe, outIncrement, inIncrement uint8) error {
 	h.record(probe, false, 0)
 	h.mu.Lock()
+	delete(h.lastProbe, probe.circuit)
 	outFailures := h.failures[probe.circuit] + outIncrement
 	h.failures[probe.circuit] = outFailures
 	var inFailures uint8

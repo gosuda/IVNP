@@ -139,3 +139,55 @@ func TestExplorerAppliesBackoffWhenFloodfillSendFails(t *testing.T) {
 		t.Fatalf("send failure did not apply backoff to bucket 0: failures=%d nextAt=%d now=%d", explorer.failures[0], explorer.nextAt[0], now)
 	}
 }
+
+func TestExplorerQuiescesAfterDryCompletionsAndWakesOnInterval(t *testing.T) {
+	database := NewDatabase(foundation.Hash{}, DefaultBucketCapacity)
+	addRequestTestFloodfill(database, requestTestHash(0x80))
+	sender := &requestTestSender{err: errors.New("no new peers")}
+	now := uint64(1_000)
+	requests, err := NewRequestManager(database, sender, requestTestRoute{gateway: requestTestHash(0x81), tunnel: 7, viaTunnel: true}, RequestManagerConfig{
+		Capacity: 16, MaxCandidates: 1, TimeoutMillis: 1000, Now: func() uint64 { return now },
+		Rand: bytes.NewReader(bytes.Repeat([]byte{1}, 256)),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer requests.Close()
+	explorer, err := NewExplorer(ExplorerConfig{
+		Table: database.Routers(), Requests: requests, Now: func() uint64 { return now },
+		Rand:              bytes.NewReader(bytes.Repeat([]byte{2}, 32*foundation.HashLength)),
+		IdleRouterTarget:  1,
+		IdleCheckInterval: 60_000,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Two full steady windows (8 dry completions) put explorer into quiescence.
+	for range 2 {
+		if err = explorer.Maintain(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		requests.active.Wait()
+	}
+	if err = explorer.Maintain(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	beforeQuiescent := len(sender.snapshot())
+	now += 30_000
+	if err = explorer.Maintain(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	requests.active.Wait()
+	if got := len(sender.snapshot()); got != beforeQuiescent {
+		t.Fatalf("quiescent explorer sent %d lookups, want 0 new (total %d)", got-beforeQuiescent, beforeQuiescent)
+	}
+	// After IdleCheckInterval elapses, explorer wakes for another sweep.
+	now += 31_000
+	if err = explorer.Maintain(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	requests.active.Wait()
+	if got := len(sender.snapshot()); got <= beforeQuiescent {
+		t.Fatalf("explorer did not wake after idle interval: total=%d before=%d", got, beforeQuiescent)
+	}
+}

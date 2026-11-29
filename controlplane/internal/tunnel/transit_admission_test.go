@@ -178,3 +178,19 @@ func TestTransitParticipatingLimitRejectsAndForwards(t *testing.T) {
 		t.Fatalf("build after participating tunnels expired: %v", err)
 	}
 }
+
+func TestTransitDropRejectedDoesNotForwardToNextRouter(t *testing.T) {
+	h := newTransitHarness(t, func(config *BuildManagerConfig) {
+		config.Admission = func(ShortBuildRequest) bool { return false }
+		config.DropRejectedTransit = true
+	})
+	if err := h.handle(foundation.Hash{0x30}, h.build(400, 400, "never-dial", 0)); !errors.Is(err, ErrBuildRejected) {
+		t.Fatalf("rejected drop build error = %v, want %v", err, ErrBuildRejected)
+	}
+	if _, installed := h.runtime.InspectCircuit(400); installed {
+		t.Fatal("rejected drop build installed a circuit")
+	}
+	if sent := h.sender.take(); len(sent) != 0 {
+		t.Fatalf("DropRejectedTransit forwarded %d messages, want 0", len(sent))
+	}
+}

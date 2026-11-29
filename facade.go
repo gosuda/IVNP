@@ -23,9 +23,43 @@ import (
 
 type (
 	Hash              = foundation.Hash
+	Identity          = foundation.LocalDestination
 	DestinationPolicy = controlplane.DestinationPolicy
 	DestinationKind   = controlplane.DestinationPolicyKind
 )
+
+// GenerateIdentity creates a new Ed25519 + X25519 destination identity suitable
+// for public LeaseSet2 services on both public I2P and dedicated networks.
+func GenerateIdentity() (*Identity, error) {
+	return foundation.GenerateLegacyLocalDestination()
+}
+
+// GenerateEncryptedIdentity creates a new Red25519 + X25519 destination
+// identity suitable for EncryptedLeaseSet2 services.
+func GenerateEncryptedIdentity() (*Identity, error) {
+	return foundation.GenerateEncryptedLocalDestination()
+}
+
+// ImportIdentity validates and reconstructs an Identity from serialized private
+// key bytes previously produced by ExportIdentity.
+func ImportIdentity(raw []byte) (*Identity, error) {
+	return foundation.ImportLocalDestination(raw)
+}
+
+// ExportIdentity serializes an Identity into private key bytes suitable for
+// durable storage and later restoration with ImportIdentity.
+func ExportIdentity(id *Identity) ([]byte, error) {
+	if id == nil {
+		return nil, ErrUnsupportedIdentity
+	}
+	buf := make([]byte, id.PrivateEncodedLen())
+	n, err := id.MarshalPrivateTo(buf)
+	if err != nil {
+		clear(buf)
+		return nil, err
+	}
+	return buf[:n], nil
+}
 
 const (
 	DestinationPublicLS2     = controlplane.DestinationPublicLS2
@@ -129,9 +163,46 @@ func (r *Router) Node() *node.EmbeddedRouter {
 	return r.core
 }
 
+// ExportLocalRouterInfo returns a copy of this router's signed RouterInfo wire
+// bytes on the named network context. An empty name selects the default network.
+func (r *Router) ExportLocalRouterInfo(network string) ([]byte, error) {
+	if r == nil {
+		return nil, net.ErrClosed
+	}
+	r.mu.Lock()
+	closed := r.closed
+	r.mu.Unlock()
+	if closed {
+		return nil, net.ErrClosed
+	}
+	return r.core.ExportLocalRouterInfo(network)
+}
+
+// ImportRouterInfo validates, verifies, and installs one signed RouterInfo wire
+// record into the named network context's NetDB. An empty name selects the
+// default network.
+func (r *Router) ImportRouterInfo(ctx context.Context, network string, wire []byte) (Hash, error) {
+	if err := ctx.Err(); err != nil {
+		return Hash{}, err
+	}
+	if r == nil {
+		return Hash{}, net.ErrClosed
+	}
+	r.mu.Lock()
+	closed := r.closed
+	r.mu.Unlock()
+	if closed {
+		return Hash{}, net.ErrClosed
+	}
+	return r.core.ImportRouterInfo(ctx, network, wire)
+}
+
 func (r *Router) WaitReady(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if r == nil {
+		return net.ErrClosed
 	}
 	r.mu.Lock()
 	closed := r.closed
@@ -140,6 +211,41 @@ func (r *Router) WaitReady(ctx context.Context) error {
 		return net.ErrClosed
 	}
 	return r.core.WaitReady(ctx)
+}
+
+// WaitReadyNetwork blocks until the named network context is ready. An empty
+// name selects the default network.
+func (r *Router) WaitReadyNetwork(ctx context.Context, network string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if r == nil {
+		return net.ErrClosed
+	}
+	r.mu.Lock()
+	closed := r.closed
+	r.mu.Unlock()
+	if closed {
+		return net.ErrClosed
+	}
+	return r.core.WaitReadyNetwork(ctx, network)
+}
+
+// WaitReadyAll blocks until every configured network context is ready.
+func (r *Router) WaitReadyAll(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if r == nil {
+		return net.ErrClosed
+	}
+	r.mu.Lock()
+	closed := r.closed
+	r.mu.Unlock()
+	if closed {
+		return net.ErrClosed
+	}
+	return r.core.WaitReadyAll(ctx)
 }
 
 // NewDestination owns its cloned keys until Close. Successful construction

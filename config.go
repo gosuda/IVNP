@@ -92,7 +92,7 @@ type RouterLimits struct {
 }
 
 type DestinationConfig struct {
-	Identity     *foundation.LocalDestination
+	Identity     *Identity
 	Policy       DestinationPolicy
 	Tunnels      TunnelPoolConfig
 	PacketQueue  PacketQueueConfig
@@ -190,7 +190,7 @@ func validateTunnelPool(field string, pool TunnelPoolConfig) error {
 	return nil
 }
 
-func validateTransport(field string, transport TransportConfig) error {
+func validateTransport(field string, transport TransportConfig, profile NetworkProfile) error {
 	if !transport.Enabled {
 		if transport != (TransportConfig{}) {
 			return invalidConfig(field)
@@ -204,7 +204,9 @@ func validateTransport(field string, transport TransportConfig) error {
 	if transport.Advertised != (netip.AddrPort{}) {
 		advertised := transport.Advertised.Addr()
 		validEndpoint := transport.Advertised.IsValid() && transport.Advertised.Port() != 0
-		validAddress := !advertised.Is4In6() && advertised.IsGlobalUnicast() && advertised.Zone() == ""
+		allowLoopback := profile == NetworkProfileDirect || profile == NetworkProfileDedicated
+		validAddress := !advertised.Is4In6() && advertised.Zone() == "" &&
+			(advertised.IsGlobalUnicast() || (allowLoopback && advertised.IsLoopback()))
 		if !validEndpoint || !validAddress || advertised.Is4() != bind.Is4() {
 			return invalidConfig(field + ".Advertised")
 		}

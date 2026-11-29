@@ -174,6 +174,15 @@ type SSU2ManagerConfig struct {
 	// RequirePublicPeerAddresses refuses to send handshakes to RouterInfo or
 	// relay-introduced endpoints that are not globally routable unicast.
 	RequirePublicPeerAddresses bool
+	// DisableIntroducers prevents background RelayTagRequest solicitation and
+	// renewal of advertised SSU2 introducers.
+	DisableIntroducers bool
+	// DisableRelayGrants refuses inbound RelayTagRequest messages so this
+	// router does not act as an SSU2 introducer for other peers.
+	DisableRelayGrants bool
+	// DisablePeerTestHelper refuses inbound PeerTest Bob/Charlie helper roles
+	// so this router does not send out-of-session probes to third-party IPs.
+	DisablePeerTestHelper bool
 }
 
 type ssu2BatchConnection interface {
@@ -199,6 +208,9 @@ type SSU2Manager struct {
 	idleTimeout           time.Duration
 	maxSessions           int
 	maxPending            int
+	disableIntroducers    bool
+	disableRelayGrants    bool
+	disablePeerTestHelper bool
 	onPeerTest            func(dataplanessu2.PeerTestBlock, net.Addr)
 	onPeerTestResult      func(PeerTestResult)
 	publishPeerTestResult func(context.Context, PeerTestResult)
@@ -1010,6 +1022,9 @@ func NewSSU2Manager(config SSU2ManagerConfig) (*SSU2Manager, error) {
 		idleTimeout:           config.IdleTimeout,
 		maxSessions:           config.MaxSessions,
 		maxPending:            config.MaxPending,
+		disableIntroducers:    config.DisableIntroducers,
+		disableRelayGrants:    config.DisableRelayGrants,
+		disablePeerTestHelper: config.DisablePeerTestHelper,
 		signControl:           config.SignControl,
 		introductionEndpoint:  config.IntroductionEndpoint,
 		onPeerTestResult:      config.OnPeerTestResult,
@@ -1325,6 +1340,9 @@ func (m *SSU2Manager) ActiveSessionCount() int {
 	return count
 }
 func (m *SSU2Manager) introducersRequired(_ bool) bool {
+	if m.disableIntroducers {
+		return false
+	}
 	bindings := m.currentBindings()
 	if bindings.LocalInfo == nil {
 		return false
@@ -1534,6 +1552,9 @@ func (m *SSU2Manager) RegisterIntroducer(relayTag uint32, charlie foundation.Has
 }
 
 func (m *SSU2Manager) handleRelayTagRequest(session *ssu2TransportSession) {
+	if m.disableRelayGrants {
+		return
+	}
 	now := m.now()
 	m.mu.Lock()
 	lease, exists := m.relayGrants[session.peer]
@@ -1757,6 +1778,7 @@ func (m *SSU2Manager) relayPublicationLoop() {
 }
 func (m *SSU2Manager) maintainIntroducers() {
 	now := m.now()
+	solicit := !m.disableIntroducers && m.introducersRequired(false)
 	type candidate struct {
 		peer    foundation.Hash
 		session *ssu2TransportSession
@@ -1765,13 +1787,13 @@ func (m *SSU2Manager) maintainIntroducers() {
 	changed := false
 	m.mu.Lock()
 	for peer, lease := range m.advertisedRelays {
-		if !lease.expires.After(now) {
+		if m.disableIntroducers || !lease.expires.After(now) {
 			delete(m.advertisedRelays, peer)
 			changed = true
 		}
 	}
 	for peer, until := range m.relayTagPending {
-		if !until.After(now) {
+		if m.disableIntroducers || !until.After(now) {
 			delete(m.relayTagPending, peer)
 		}
 	}
@@ -1784,7 +1806,10 @@ func (m *SSU2Manager) maintainIntroducers() {
 			pendingNew++
 		}
 	}
-	needed := ssu2RelayTarget - len(m.advertisedRelays) - pendingNew
+	needed := 0
+	if solicit {
+		needed = ssu2RelayTarget - len(m.advertisedRelays) - pendingNew
+	}
 	if needed > 0 {
 		for peer, session := range m.sessionsByPeer {
 			if _, exists := m.advertisedRelays[peer]; exists {
@@ -2726,6 +2751,10 @@ func (m *SSU2Manager) handleSessionPeerTest(session *ssu2TransportSession, test 
 }
 
 func (m *SSU2Manager) handlePeerTestOne(alice *ssu2TransportSession, test dataplanessu2.PeerTestBlock) {
+	if m.disablePeerTestHelper {
+		m.sendPeerTestReject(alice, test, 1)
+		return
+	}
 	bindings := m.currentBindings()
 	if bindings.LocalInfo == nil || !peerTestEndpointMatches(alice.remoteAddr(), test.Address) ||
 		!m.verifyPeerTest(alice.peer, bindings.LocalInfo.Hash(), foundation.Hash{}, test) {
@@ -2759,6 +2788,9 @@ func (m *SSU2Manager) handlePeerTestOne(alice *ssu2TransportSession, test datapl
 }
 
 func (m *SSU2Manager) handlePeerTestTwo(bob *ssu2TransportSession, test dataplanessu2.PeerTestBlock) {
+	if m.disablePeerTestHelper {
+		return
+	}
 	if !test.HasHash || !m.verifyPeerTest(test.Hash, bob.peer, foundation.Hash{}, test) {
 		return
 	}
@@ -4577,13 +4609,13 @@ func (m *SSU2Manager) expireExtensions(now time.Time) {
 		delete(m.relayGrants, peer)
 	}
 	for peer, lease := range m.advertisedRelays {
-		if !lease.expires.After(now) {
+		if m.disableIntroducers || !lease.expires.After(now) {
 			delete(m.advertisedRelays, peer)
 			delete(m.relayTagPending, peer)
 			publishChanged = true
 			continue
 		}
-		if !lease.renewing && lease.expires.Sub(now) <= m.tokenLifetime/3 {
+		if !m.disableIntroducers && !lease.renewing && lease.expires.Sub(now) <= m.tokenLifetime/3 {
 			if session := m.sessionsByPeer[peer]; session != nil {
 				lease.renewing = true
 				m.advertisedRelays[peer] = lease

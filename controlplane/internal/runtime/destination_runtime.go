@@ -525,8 +525,9 @@ func (f *destinationRuntimeFactory) create(name string, local *foundation.LocalD
 	}()
 	health, err := tunnel.NewHealth(tunnel.HealthConfig{
 		Runtime: f.tunnels, Pool: pool, Maintainer: maintainer, Profiles: profiles, Now: f.now,
-		Timeout: healthProbeTimeout(f.cfg), MaxPending: buildPending, FailureThreshold: healthProbeFailureThreshold(f.cfg),
-		ProbeBeforeActivity: true,
+		Timeout: healthProbeTimeout(f.cfg), MinProbeInterval: healthProbeMinInterval(f.cfg),
+		MaxPending: buildPending, FailureThreshold: healthProbeFailureThreshold(f.cfg),
+		ProbeBeforeActivity: f.cfg.Router.Transit,
 	})
 	if err != nil {
 		return nil, err

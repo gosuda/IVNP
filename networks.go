@@ -337,6 +337,20 @@ func WithNetDBConfig(cfg NetDBConfig) NetworkOption {
 	return func(c *NetworkConfig) { c.NetDB = cfg }
 }
 
+// WithBucketSubnetQuota sets the per-subnet NetDB bucket admission cap. Zero
+// disables subnet quota enforcement (mirroring WithIPRestriction(0)).
+func WithBucketSubnetQuota(quota int) NetworkOption {
+	return func(c *NetworkConfig) {
+		if quota == 0 {
+			c.NetDB.BucketSubnetQuota = 0
+			c.NetDB.DisableBucketSubnetQuota = true
+			return
+		}
+		c.NetDB.BucketSubnetQuota = quota
+		c.NetDB.DisableBucketSubnetQuota = false
+	}
+}
+
 // WithTunnelTiming overrides tunnel maintenance and health probe intervals.
 func WithTunnelTiming(maintenanceInterval, probeTimeout time.Duration, failureThreshold int) NetworkOption {
 	return func(c *NetworkConfig) {
@@ -458,6 +472,19 @@ func NewDirectNetwork(name string, netID uint32, opts ...NetworkOption) NetworkC
 	return cfg
 }
 
+// NewRouterConfig constructs a RouterConfig backed by the supplied network
+// contexts without populating legacy single-network fields. Calling
+// NewRouterConfig with no entries defaults to DefaultI2PNetwork().
+func NewRouterConfig(entries ...NetworkConfig) RouterConfig {
+	if len(entries) == 0 {
+		entries = []NetworkConfig{DefaultI2PNetwork()}
+	}
+	return RouterConfig{
+		Networks: append([]NetworkConfig(nil), entries...),
+		Limits:   RouterLimits{MaxDestinations: 64, PacketQueueBytes: 64 << 20, MaxPendingPacketWrites: 64},
+	}
+}
+
 // SetNetworks selects the multi-network form, clearing the legacy
 // single-network fields so they cannot conflict with Networks.
 func (c *RouterConfig) SetNetworks(entries ...NetworkConfig) {
@@ -510,10 +537,10 @@ func networkPlan(cfg RouterConfig) ([]NetworkConfig, string, error) {
 		if !networks[i].NTCP2.Enabled && !networks[i].SSU2.Enabled {
 			return nil, "", invalidConfig(field + ".NTCP2.Enabled")
 		}
-		if err := validateTransport(field+".NTCP2", networks[i].NTCP2); err != nil {
+		if err := validateTransport(field+".NTCP2", networks[i].NTCP2, networks[i].Profile); err != nil {
 			return nil, "", err
 		}
-		if err := validateTransport(field+".SSU2", networks[i].SSU2); err != nil {
+		if err := validateTransport(field+".SSU2", networks[i].SSU2, networks[i].Profile); err != nil {
 			return nil, "", err
 		}
 		if err := validateTunnelPool(field+".Exploratory", networks[i].Exploratory); err != nil {

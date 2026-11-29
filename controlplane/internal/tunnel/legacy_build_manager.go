@@ -221,6 +221,9 @@ func (m *BuildManager) handleVariableTransit(ctx context.Context, source BuildSo
 			participating = false
 		}
 	}
+	if !accept && m.dropRejectedTransit {
+		return ErrBuildRejected
+	}
 	if accept {
 		record := records.Records[int(slot)*VariableBuildRecordSize : (int(slot)+1)*VariableBuildRecordSize]
 		if err = sealVariableBuildReply(record, keys, m.random, 0); err != nil {

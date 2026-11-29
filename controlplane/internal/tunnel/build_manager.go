@@ -208,30 +208,31 @@ type BuildScheduleFunc func(time.Duration, func()) func()
 //
 // Lock order: lifecycleMu -> mu -> {creatorBudget.mu, pool.mu}.
 type BuildManager struct {
-	runtime          dataplane.TunnelCircuitRuntime
-	pool             *Pool
-	sender           dataplane.TunnelSender
-	replyKeys        dataplane.GarlicReplyKeyRegistryContract
-	replySender      BuildReplySender
-	local            foundation.Hash
-	staticPrivateKey *ecdh.PrivateKey
-	legacyPrivate    cryptography.ElGamalPrivateKey
-	legacyEnabled    bool
-	admit            BuildAdmission
-	bandwidth        BuildBandwidth
-	staticKeyLookup  BuildStaticKeyLookup
-	localDelivery    func(foundation.I2NPMessage) error
-	now              func() uint64
-	random           io.Reader
-	profiles         *PeerProfiles
-	maxPending       int
-	maxParticipating int
-	logger           *slog.Logger
-	metrics          *observability.Registry
-	onBuildEvent     func()
-	schedule         BuildScheduleFunc
-	creatorBudget    *CreatorBudget
-	stats            *BuildStatistics
+	runtime             dataplane.TunnelCircuitRuntime
+	pool                *Pool
+	sender              dataplane.TunnelSender
+	replyKeys           dataplane.GarlicReplyKeyRegistryContract
+	replySender         BuildReplySender
+	local               foundation.Hash
+	staticPrivateKey    *ecdh.PrivateKey
+	legacyPrivate       cryptography.ElGamalPrivateKey
+	legacyEnabled       bool
+	admit               BuildAdmission
+	bandwidth           BuildBandwidth
+	staticKeyLookup     BuildStaticKeyLookup
+	localDelivery       func(foundation.I2NPMessage) error
+	now                 func() uint64
+	random              io.Reader
+	profiles            *PeerProfiles
+	maxPending          int
+	maxParticipating    int
+	dropRejectedTransit bool
+	logger              *slog.Logger
+	metrics             *observability.Registry
+	onBuildEvent        func()
+	schedule            BuildScheduleFunc
+	creatorBudget       *CreatorBudget
+	stats               *BuildStatistics
 	// +checklocks:mu
 	creators map[*creatorAttempt]struct{}
 	// +checklocks:mu
@@ -359,6 +360,9 @@ type BuildManagerConfig struct {
 	// MaxParticipating bounds concurrently installed transit tunnels; zero
 	// selects defaultMaxParticipating.
 	MaxParticipating int
+	// DropRejectedTransit stops rejected inbound transit builds locally instead
+	// of forwarding rejection replies to request.NextRouter.
+	DropRejectedTransit bool
 }
 
 func NewBuildManager(config BuildManagerConfig) (*BuildManager, error) {
@@ -416,7 +420,8 @@ func NewBuildManager(config BuildManagerConfig) (*BuildManager, error) {
 		ctx: lifecycle, cancel: cancel,
 		creatorBudget: config.CreatorBudget, creators: make(map[*creatorAttempt]struct{}), claims: make(map[*creatorClaim]struct{}),
 		stats: config.Stats, transitSources: make(map[foundation.Hash]int), participating: make(map[uint32]uint64),
-		maxParticipating: config.MaxParticipating,
+		maxParticipating:    config.MaxParticipating,
+		dropRejectedTransit: config.DropRejectedTransit,
 	}
 	if !manager.creatorBudget.register(manager) {
 		cancel()
@@ -1252,6 +1257,9 @@ func (m *BuildManager) handleTransit(ctx context.Context, source BuildSource, me
 			m.releaseParticipating(request.ReceiveTunnelID)
 			participating = false
 		}
+	}
+	if !accept && m.dropRejectedTransit {
+		return ErrBuildRejected
 	}
 	replyCode := byte(30)
 	if accept {

@@ -51,6 +51,9 @@ var (
 const (
 	daemonHealthProbeTimeoutMillis            = uint64(time.Minute / time.Millisecond)
 	daemonHealthFailureThreshold              = 2
+	daemonRouterInfoRefreshIntervalMillis     = uint64((30 * time.Minute) / time.Millisecond)
+	daemonExplorerPublicIdleTarget            = 500
+	daemonExplorerIdleCheckIntervalMillis     = uint64((10 * time.Minute) / time.Millisecond)
 	daemonNetDBLookupTimeoutMillis            = uint64((30 * time.Second) / time.Millisecond)
 	daemonDestinationNetDBLookupTimeoutMillis = uint64((2 * time.Minute) / time.Millisecond)
 	daemonNetDBLookupCandidates               = 32
@@ -64,6 +67,26 @@ const (
 func healthProbeTimeout(cfg state.ConfigurationOperating) uint64 {
 	timeout := uint64(cfg.Tunnel.ProbeTimeout / time.Millisecond)
 	return cmp.Or(timeout, daemonHealthProbeTimeoutMillis)
+}
+
+func healthProbeMinInterval(cfg state.ConfigurationOperating) uint64 {
+	switch cfg.Network.Profile {
+	case state.ConfigurationNetworkProfileDirect:
+		return uint64((10 * time.Second) / time.Millisecond)
+	case state.ConfigurationNetworkProfileDedicated:
+		return uint64((15 * time.Second) / time.Millisecond)
+	default:
+		return uint64((30 * time.Second) / time.Millisecond)
+	}
+}
+
+func explorerIdleTarget(cfg state.ConfigurationOperating) int {
+	switch cfg.Network.Profile {
+	case state.ConfigurationNetworkProfileDirect, state.ConfigurationNetworkProfileDedicated:
+		return max(cfg.NetDB.MinRouters, 1)
+	default:
+		return daemonExplorerPublicIdleTarget
+	}
 }
 
 func healthProbeFailureThreshold(cfg state.ConfigurationOperating) uint8 {
@@ -909,6 +932,9 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 			NetworkID: uint8(cfg.Network.ID), IdleTimeout: cfg.SSU2.IdleTimeout, MaxSessions: cfg.SSU2.MaxSessions, PanicReporter: reporter, Metrics: registry, Logger: logger,
 			AdmitPeer:                  options.PeerAdmission,
 			RequirePublicPeerAddresses: requirePublicPeerAddresses(cfg.Network.Profile),
+			DisableIntroducers:         !cfg.Router.Transit,
+			DisableRelayGrants:         !cfg.Router.Transit,
+			DisablePeerTestHelper:      !cfg.Router.Transit,
 			SignControl:                func(message []byte) ([]byte, error) { return ed25519.Sign(bundle.Router.SigningPrivate, message), nil },
 			PublishPeerTestResult: func(ctx context.Context, result dataplane.RouterPeerTestResult) {
 				if err := router.PublishPeerTestResult(ctx, localInfo, result); err != nil && ctx.Err() == nil {
@@ -1102,9 +1128,10 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 			Bandwidth: func(tunnel.ShortBuildRequest) uint32 {
 				return uint32(cfg.Tunnel.BandwidthRateBytesPerSecond / 1024)
 			},
-			Admission:     transitAdmission(cfg),
-			LocalDelivery: func(message foundation.I2NPMessage) error { return service.HandleI2NP(message, now(), false) },
-			Now:           now, MaxPending: cfg.Tunnel.BuildPendingCapacity, Profiles: profiles, Logger: logger, Metrics: registry,
+			Admission:           transitAdmission(cfg),
+			DropRejectedTransit: !cfg.Router.Transit,
+			LocalDelivery:       func(message foundation.I2NPMessage) error { return service.HandleI2NP(message, now(), false) },
+			Now:                 now, MaxPending: cfg.Tunnel.BuildPendingCapacity, Profiles: profiles, Logger: logger, Metrics: registry,
 			CreatorBudget: creatorBudget, Stats: tunnel.NewBuildStatistics(),
 			OnBuildEvent: func() {
 				if d != nil {
@@ -1149,7 +1176,8 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 		}
 		health, err = tunnel.NewHealth(tunnel.HealthConfig{
 			Runtime: tunnels, Pool: pool, Maintainer: maintainer, Profiles: profiles, Now: now,
-			Timeout: healthProbeTimeout(cfg), MaxPending: cfg.Tunnel.BuildPendingCapacity, FailureThreshold: healthProbeFailureThreshold(cfg),
+			Timeout: healthProbeTimeout(cfg), MinProbeInterval: healthProbeMinInterval(cfg),
+			MaxPending: cfg.Tunnel.BuildPendingCapacity, FailureThreshold: healthProbeFailureThreshold(cfg),
 		})
 		if err != nil {
 			return nil, err
@@ -1167,7 +1195,9 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 		}
 		explorer, err = netdb.NewExplorer(netdb.ExplorerConfig{
 			Table: database.Routers(), Requests: requests, Now: now,
-			Aggressive: func() bool { return registry.BootstrapStage() < 3 },
+			Aggressive:        func() bool { return registry.BootstrapStage() < 3 },
+			IdleRouterTarget:  explorerIdleTarget(cfg),
+			IdleCheckInterval: daemonExplorerIdleCheckIntervalMillis,
 		})
 		if err != nil {
 			return nil, err
@@ -1253,13 +1283,9 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 	if health != nil {
 		tunnelTest = health
 	}
-	publicationRefresh := uint64(cfg.Tunnel.MaintenanceInterval / time.Millisecond)
-
-	publicationRefresh = cmp.Or(publicationRefresh, uint64(time.Minute/time.Millisecond))
-
 	publication, err = router.NewPublicationMaintenance(router.PublicationMaintenanceConfig{
 		RouterInfo: localInfo, NetworkRouterInfo: routerPublisher, LeaseSet: destinationPublishers,
-		Now: now, RouterInfoRefresh: publicationRefresh,
+		Now: now, RouterInfoRefresh: daemonRouterInfoRefreshIntervalMillis,
 	})
 
 	if err != nil {

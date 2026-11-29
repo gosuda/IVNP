@@ -975,3 +975,29 @@ func TestSSU2StartRejectsBlockingLegacyDispatchBinding(t *testing.T) {
 		}
 	})
 }
+
+func TestSSU2DisabledIntroducersAndRelayGrantsSuppressBackgroundChatter(t *testing.T) {
+	now := time.Now()
+	manager, _ := newSSU2ConfiguredManager(t, nil)
+	manager.started = true
+	manager.ctx = context.Background()
+	manager.disableIntroducers = true
+	manager.disableRelayGrants = true
+	manager.disablePeerTestHelper = true
+	manager.bindings = TransportBindings{Clock: transportTestClock{now: now}}
+
+	peer := foundation.Hash{0x42}
+	manager.sessionsByPeer[peer] = &ssu2TransportSession{peer: peer}
+
+	manager.handleRelayTagRequest(&ssu2TransportSession{peer: peer})
+	if len(manager.relayGrants) != 0 || len(manager.introducers) != 0 {
+		t.Fatalf("DisableRelayGrants still granted relay tag: grants=%d introducers=%d", len(manager.relayGrants), len(manager.introducers))
+	}
+	manager.maintainIntroducers()
+	if len(manager.relayTagPending) != 0 || len(manager.advertisedRelays) != 0 {
+		t.Fatalf("DisableIntroducers still solicited introducers: pending=%d advertised=%d", len(manager.relayTagPending), len(manager.advertisedRelays))
+	}
+	if manager.introducersRequired(false) {
+		t.Fatal("introducersRequired returned true when DisableIntroducers is set")
+	}
+}
