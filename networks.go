@@ -319,6 +319,10 @@ type NetworkConfig struct {
 	// TransitLimits bounds concurrent transit tunnels and aggregate transit
 	// bandwidth when transit routing is enabled.
 	TransitLimits TransitLimits
+	// Bandwidth overrides per-destination TX/RX byte shaping for destinations
+	// created on this network context. Zero value inherits Profile defaults
+	// (1 MiB/s on public netId 2; unlimited on dedicated, direct, and client).
+	Bandwidth BandwidthLimit
 	// AdmitPeer gates transport sessions for this context. When non-nil it
 	// runs after the peer RouterInfo is cryptographically verified and
 	// netId-matched, before the session is installed: inbound denial closes
@@ -368,6 +372,26 @@ func WithPublicParticipation(p PublicParticipation) NetworkOption {
 // WithTransitLimits configures concurrent transit tunnel and bandwidth caps.
 func WithTransitLimits(limits TransitLimits) NetworkOption {
 	return func(c *NetworkConfig) { c.TransitLimits = limits }
+}
+
+// WithDestinationBandwidth sets explicit per-destination TX/RX rate and burst
+// shaping (bytes/sec and burst bytes) for destinations bound to this network.
+// Setting burstBytes to 0 defaults to 2x rateBytesPerSec (clamped to [1 KiB, 1 GiB]).
+func WithDestinationBandwidth(rateBytesPerSec, burstBytes uint64) NetworkOption {
+	return func(c *NetworkConfig) {
+		c.Bandwidth = BandwidthLimit{
+			RateBytesPerSecond: rateBytesPerSec,
+			BurstBytes:         burstBytes,
+		}
+	}
+}
+
+// WithUnlimitedDestinationBandwidth disables per-destination rate shaping on
+// this network context.
+func WithUnlimitedDestinationBandwidth() NetworkOption {
+	return func(c *NetworkConfig) {
+		c.Bandwidth = BandwidthLimit{Unlimited: true}
+	}
 }
 
 // WithOutboundOnly disables inbound listening sockets on enabled transports,
@@ -647,6 +671,7 @@ func DefaultIVNPNetwork(opts ...NetworkOption) NetworkConfig {
 		SharePort:     true,
 		Exploratory:   TunnelPoolConfig{Inbound: direction, Outbound: direction, RenewBefore: 180 * time.Second},
 		Participation: ParticipationContributor,
+		Bandwidth:     BandwidthLimit{Unlimited: true},
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -757,6 +782,7 @@ func NewDedicatedNetwork(name string, netID uint32, opts ...NetworkOption) Netwo
 		SSU2:          defaults.SSU2,
 		Exploratory:   TunnelPoolConfig{Inbound: direction, Outbound: direction, RenewBefore: 180 * time.Second},
 		Participation: ParticipationContributor,
+		Bandwidth:     BandwidthLimit{Unlimited: true},
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -781,6 +807,7 @@ func NewDirectNetwork(name string, netID uint32, opts ...NetworkOption) NetworkC
 		SSU2:          defaults.SSU2,
 		Exploratory:   TunnelPoolConfig{Inbound: direction, Outbound: direction, RenewBefore: 180 * time.Second},
 		Participation: ParticipationContributor,
+		Bandwidth:     BandwidthLimit{Unlimited: true},
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -820,6 +847,7 @@ func NewClientNetwork(name string, netID uint32, opts ...NetworkOption) NetworkC
 			RenewBefore: 180 * time.Second,
 		},
 		Participation: ParticipationClient,
+		Bandwidth:     BandwidthLimit{Unlimited: true},
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -930,6 +958,9 @@ func networkPlan(cfg RouterConfig) ([]NetworkConfig, string, error) {
 		if networks[i].TransitLimits.MaxBandwidthBytesS < 0 || networks[i].TransitLimits.MaxBandwidthBytesS > 1<<30 {
 			return nil, "", invalidConfig(field + ".TransitLimits.MaxBandwidthBytesS")
 		}
+		if err := validateBandwidthLimit(field+".Bandwidth", networks[i].Bandwidth); err != nil {
+			return nil, "", err
+		}
 		if err := validateBootstrap(field+".Bootstrap", networks[i].Bootstrap, networks[i].NetworkID); err != nil {
 			return nil, "", err
 		}
@@ -988,6 +1019,25 @@ func validateTunnelPolicyConfig(field string, cfg TunnelPolicyConfig) error {
 	}
 	if cfg.ProbeFailureThreshold < 0 || cfg.ProbeFailureThreshold > 16 {
 		return invalidConfig(field + ".ProbeFailureThreshold")
+	}
+	return nil
+}
+
+func validateBandwidthLimit(field string, limit BandwidthLimit) error {
+	if limit.Unlimited {
+		if limit.RateBytesPerSecond != 0 || limit.BurstBytes != 0 {
+			return invalidConfig(field)
+		}
+		return nil
+	}
+	if limit.RateBytesPerSecond == 0 && limit.BurstBytes == 0 {
+		return nil
+	}
+	if limit.RateBytesPerSecond < 1<<10 || limit.RateBytesPerSecond > 1<<30 {
+		return invalidConfig(field + ".RateBytesPerSecond")
+	}
+	if limit.BurstBytes != 0 && (limit.BurstBytes < 1<<10 || limit.BurstBytes > 1<<30) {
+		return invalidConfig(field + ".BurstBytes")
 	}
 	return nil
 }
@@ -1315,5 +1365,15 @@ func applyNetworkConfigOverrides(operating *state.ConfigurationOperating, nc Net
 	}
 	if nc.TunnelPolicy.ProbeFailureThreshold > 0 {
 		operating.Tunnel.ProbeFailureThreshold = nc.TunnelPolicy.ProbeFailureThreshold
+	}
+	if nc.Bandwidth.Unlimited {
+		operating.Tunnel.DisableBandwidthLimit = true
+		operating.Tunnel.BandwidthRateBytesPerSecond = 0
+		operating.Tunnel.BandwidthBurstBytes = 0
+	} else if nc.Bandwidth.RateBytesPerSecond > 0 {
+		operating.Tunnel.DisableBandwidthLimit = false
+		operating.Tunnel.BandwidthRateBytesPerSecond = int(nc.Bandwidth.RateBytesPerSecond)
+		burst := cmp.Or(nc.Bandwidth.BurstBytes, min(max(nc.Bandwidth.RateBytesPerSecond*2, uint64(1<<10)), uint64(1<<30)))
+		operating.Tunnel.BandwidthBurstBytes = int(burst)
 	}
 }

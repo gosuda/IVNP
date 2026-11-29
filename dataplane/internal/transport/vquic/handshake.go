@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"hash"
+	"runtime"
 	"strings"
 	"time"
 
@@ -328,7 +329,11 @@ func buildServerFlight(clientDCID, clientSCID, chMsg []byte, parsedCH veil.Parse
 	var serverEphBytes [32]byte
 	copy(serverEphBytes[:], serverEph.PublicKey().Bytes())
 
-	shMsg := veil.BuildServerHello(serverRandom, nil, veil.CipherSuiteChaCha20Poly1305, serverEphBytes)
+	cipherSuite := selectVQUICCipherSuite(parsedCH)
+	if cipherSuite == 0 {
+		return nil, nil, parsedCH.SNI, ErrFallbackProbe
+	}
+	shMsg := veil.BuildServerHello(serverRandom, nil, cipherSuite, serverEphBytes)
 	transcript := sha256.New()
 	_, _ = transcript.Write(chMsg)
 	_, _ = transcript.Write(shMsg)
@@ -342,13 +347,13 @@ func buildServerFlight(clientDCID, clientSCID, chMsg []byte, parsedCH veil.Parse
 	defer clear(hsSecret[:])
 	defer clear(serverHS[:])
 
-	serverHSCipher, err := NewChaChaPacketCipher(serverHS, false)
+	serverHSCipher, err := NewPacketCipher(cipherSuite, serverHS, false)
 	if err != nil {
 		clear(clientHS[:])
 		return nil, nil, parsedCH.SNI, err
 	}
 	defer serverHSCipher.Wipe()
-	clientHSCipher, err := NewChaChaPacketCipher(clientHS, false)
+	clientHSCipher, err := NewPacketCipher(cipherSuite, clientHS, false)
 	if err != nil {
 		clear(clientHS[:])
 		return nil, nil, parsedCH.SNI, err
@@ -397,13 +402,13 @@ func buildServerFlight(clientDCID, clientSCID, chMsg []byte, parsedCH veil.Parse
 	defer clear(clientApp[:])
 	defer clear(serverApp[:])
 
-	client1RTT, err := NewChaChaPacketCipher(clientApp, false)
+	client1RTT, err := NewPacketCipher(cipherSuite, clientApp, false)
 	if err != nil {
 		clientHSCipher.Wipe()
 		clear(clientHS[:])
 		return nil, nil, parsedCH.SNI, err
 	}
-	server1RTT, err := NewChaChaPacketCipher(serverApp, false)
+	server1RTT, err := NewPacketCipher(cipherSuite, serverApp, false)
 	if err != nil {
 		client1RTT.Wipe()
 		clientHSCipher.Wipe()
@@ -473,7 +478,8 @@ func (c *ClientHandshakeState) ProcessServerFlight(datagram []byte) (clientFinis
 		return nil, nil, nil, peerDCID, ErrHandshake
 	}
 	parsedSH, err := veil.ParseServerHello(shMsg)
-	if err != nil || !parsedSH.SelectedTLS13 || !parsedSH.HasKeyShare || parsedSH.CipherSuite != veil.CipherSuiteChaCha20Poly1305 {
+	validSuite := parsedSH.CipherSuite == veil.CipherSuiteAES128GCM || parsedSH.CipherSuite == veil.CipherSuiteChaCha20Poly1305
+	if err != nil || !parsedSH.SelectedTLS13 || !parsedSH.HasKeyShare || !validSuite {
 		return nil, nil, nil, peerDCID, ErrHandshake
 	}
 	_, _ = c.transcript.Write(shMsg)
@@ -498,12 +504,12 @@ func (c *ClientHandshakeState) ProcessServerFlight(datagram []byte) (clientFinis
 	defer clear(clientHS[:])
 	defer clear(serverHS[:])
 
-	serverHSCipher, err := NewChaChaPacketCipher(serverHS, false)
+	serverHSCipher, err := NewPacketCipher(parsedSH.CipherSuite, serverHS, false)
 	if err != nil {
 		return nil, nil, nil, peerDCID, err
 	}
 	defer serverHSCipher.Wipe()
-	clientHSCipher, err := NewChaChaPacketCipher(clientHS, false)
+	clientHSCipher, err := NewPacketCipher(parsedSH.CipherSuite, clientHS, false)
 	if err != nil {
 		return nil, nil, nil, peerDCID, err
 	}
@@ -530,11 +536,11 @@ func (c *ClientHandshakeState) ProcessServerFlight(datagram []byte) (clientFinis
 	defer clear(clientApp[:])
 	defer clear(serverApp[:])
 
-	client1RTT, err = NewChaChaPacketCipher(clientApp, false)
+	client1RTT, err = NewPacketCipher(parsedSH.CipherSuite, clientApp, false)
 	if err != nil {
 		return nil, nil, nil, peerDCID, err
 	}
-	server1RTT, err = NewChaChaPacketCipher(serverApp, false)
+	server1RTT, err = NewPacketCipher(parsedSH.CipherSuite, serverApp, false)
 	if err != nil {
 		client1RTT.Wipe()
 		return nil, nil, nil, peerDCID, err
@@ -600,13 +606,27 @@ func (s *ServerHandshakeState) ProcessClientFinished(datagram []byte) (server1RT
 	if err != nil || len(frames.RouterInfos) == 0 {
 		return nil, nil, ErrHandshake
 	}
-	replyPayload := AppendACKFrame(nil, pn, 0)
+	replyPayload := AppendACKSingle(nil, pn, 0)
 	replyPayload = AppendRouterInfoFrame(replyPayload, s.localRouterInfo)
 	replyPkt, err := BuildShortHeaderPacket(s.ClientSCID, 0, false, replyPayload, s.Server1RTT)
 	if err != nil {
 		return nil, nil, err
 	}
 	return replyPkt, frames.RouterInfos[0], nil
+}
+
+func selectVQUICCipherSuite(ch veil.ParsedClientHello) uint16 {
+	preferAES := runtime.GOARCH == "amd64" || runtime.GOARCH == "arm64"
+	if preferAES && ch.SupportsAES128GCM {
+		return veil.CipherSuiteAES128GCM
+	}
+	if ch.SupportsChaCha20 {
+		return veil.CipherSuiteChaCha20Poly1305
+	}
+	if ch.SupportsAES128GCM {
+		return veil.CipherSuiteAES128GCM
+	}
+	return 0
 }
 
 func verifyQUICServerHandshakeFlight(stream []byte, serverHS [32]byte, authKey [32]byte, transcript hash.Hash) error {

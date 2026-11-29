@@ -124,6 +124,42 @@ type RouteFailureObserver interface {
 	ReportRouteSilent(foundation.Hash)
 }
 
+// StreamingProfile tunes wire-compatible I2P Streaming (protocol 6) parameters
+// such as advertised MSS, congestion window bounds, queue depths, and ACK
+// coalescing. The zero value preserves conservative public I2P defaults.
+type StreamingProfile struct {
+	MaxPacketSize       int
+	InitialWindow       uint16
+	MaxWindow           uint16
+	ReadQueue           int
+	SendQueue           int
+	DelayedACKPackets   int
+	DelayedACKTimeout   time.Duration
+	DisableMinPaceFloor bool
+	GentleBackoff       bool
+	MinRTO              time.Duration
+	SoftBackpressure    bool
+}
+
+// DedicatedStreamingProfile returns the high-throughput, wire-compatible
+// Streaming profile used by dedicated IVNP networks. Peers advertising a
+// smaller FlagMaxPacketSize automatically negotiate down to min(local, peer).
+func DedicatedStreamingProfile() StreamingProfile {
+	return StreamingProfile{
+		MaxPacketSize:       dataplanestreaming.MaxExtendedPacketSize,
+		InitialWindow:       16,
+		MaxWindow:           512,
+		ReadQueue:           1024,
+		SendQueue:           512,
+		DelayedACKPackets:   8,
+		DelayedACKTimeout:   2 * time.Millisecond,
+		DisableMinPaceFloor: true,
+		GentleBackoff:       true,
+		MinRTO:              50 * time.Millisecond,
+		SoftBackpressure:    true,
+	}
+}
+
 // TunnelNetworkConfig configures a local tunnel-backed streaming network.
 type TunnelNetworkConfig struct {
 	Destination     *foundation.LocalDestination
@@ -135,6 +171,7 @@ type TunnelNetworkConfig struct {
 	// Nonpositive HandshakeTimeout selects DefaultHandshakeTimeout.
 	HandshakeTimeout  time.Duration
 	HandshakeObserver HandshakeObserver
+	Profile           StreamingProfile
 }
 
 // TunnelNetwork manages streaming connections routed over I2P tunnels.
@@ -160,6 +197,15 @@ type TunnelNetwork struct {
 	handshakeTimeout     time.Duration
 	handshakeObserver    HandshakeObserver
 	routeFailureObserver RouteFailureObserver
+	maxPacketSize        int
+	initialWindow        uint16
+	maxWindow            uint16
+	delayedACKPackets    int
+	delayedACKTimeout    time.Duration
+	disableMinPaceFloor  bool
+	gentleBackoff        bool
+	minRTO               time.Duration
+	softBackpressure     bool
 
 	mu sync.RWMutex
 	// +checklocks:mu
@@ -244,11 +290,41 @@ func NewTunnelNetwork(config TunnelNetworkConfig) (*TunnelNetwork, error) {
 		}
 		copy(offlineAuthorization[written:], offline.Signature)
 	}
+	profile := config.Profile
+	maxPacketSize := profile.MaxPacketSize
+	if maxPacketSize <= 0 {
+		maxPacketSize = MaxPacketSize
+	}
+	if maxPacketSize < HeaderLen+minPeerMaxPayloadSize {
+		maxPacketSize = HeaderLen + minPeerMaxPayloadSize
+	} else if maxPacketSize > dataplanestreaming.MaxExtendedPacketSize {
+		maxPacketSize = dataplanestreaming.MaxExtendedPacketSize
+	}
+	initialWindow := cmp.Or(profile.InitialWindow, InitialWindow)
+	maxWindow := cmp.Or(profile.MaxWindow, MaxWindow)
+	initialWindow = min(initialWindow, maxWindow)
+	delayedACKPackets := max(1, profile.DelayedACKPackets)
+	delayedACKTimeout := profile.DelayedACKTimeout
+	if delayedACKPackets > 1 && delayedACKTimeout <= 0 {
+		delayedACKTimeout = 2 * time.Millisecond
+	}
+	minRTO := profile.MinRTO
+	if minRTO <= 0 {
+		minRTO = dataplanestreaming.MinRTO
+	}
+	sendQueue := profile.SendQueue
+	if sendQueue <= 0 {
+		sendQueue = DefaultTunnelSendQueue
+	}
 	if config.AcceptQueue <= 0 {
 		config.AcceptQueue = DefaultTunnelAcceptQueue
 	}
 	if config.ReadQueue <= 0 {
-		config.ReadQueue = DefaultTunnelReadQueue
+		if profile.ReadQueue > 0 {
+			config.ReadQueue = profile.ReadQueue
+		} else {
+			config.ReadQueue = DefaultTunnelReadQueue
+		}
 	}
 	if config.RetransmitAfter <= 0 {
 		config.RetransmitAfter = DefaultRetransmitAfter
@@ -260,8 +336,13 @@ func NewTunnelNetwork(config TunnelNetworkConfig) (*TunnelNetwork, error) {
 		config.HandshakeTimeout = DefaultHandshakeTimeout
 	}
 	lifetime, cancel := context.WithCancel(context.Background())
-	deliveryWorkers := parallelism.Workers(DefaultTunnelSendQueue)
-	deliveryCapacity := max(1, (DefaultTunnelSendQueue+deliveryWorkers-1)/deliveryWorkers)
+	deliveryWorkers := parallelism.Workers(sendQueue)
+	deliveryCapacity := max(1, (sendQueue+deliveryWorkers-1)/deliveryWorkers)
+	if profile.SendQueue > 0 {
+		// All sends to one peer hash to one delivery shard; give dedicated
+		// shards enough depth for a full single-peer burst.
+		deliveryCapacity = max(sendQueue, 1024)
+	}
 	var routeFailureObserver RouteFailureObserver
 	if observer, ok := config.Sender.(RouteFailureObserver); ok {
 		routeFailureObserver = observer
@@ -283,6 +364,15 @@ func NewTunnelNetwork(config TunnelNetworkConfig) (*TunnelNetwork, error) {
 		handshakeTimeout:     config.HandshakeTimeout,
 		handshakeObserver:    config.HandshakeObserver,
 		routeFailureObserver: routeFailureObserver,
+		maxPacketSize:        maxPacketSize,
+		initialWindow:        initialWindow,
+		maxWindow:            maxWindow,
+		delayedACKPackets:    delayedACKPackets,
+		delayedACKTimeout:    delayedACKTimeout,
+		disableMinPaceFloor:  profile.DisableMinPaceFloor,
+		gentleBackoff:        profile.GentleBackoff,
+		minRTO:               minRTO,
+		softBackpressure:     profile.SoftBackpressure,
 		listeners:            make(map[uint16]*tunnelListener),
 		byID:                 make(map[uint32]*tunnelConn),
 		outboundPorts:        make(map[uint16]int),
@@ -294,8 +384,8 @@ func NewTunnelNetwork(config TunnelNetworkConfig) (*TunnelNetwork, error) {
 		ctx:                  lifetime,
 		cancel:               cancel,
 		done:                 make(chan struct{}),
-		outbound:             make(chan sendRequest, DefaultTunnelSendQueue),
-		retryUpdates:         make(chan *tunnelConn, DefaultTunnelSendQueue),
+		outbound:             make(chan sendRequest, sendQueue),
+		retryUpdates:         make(chan *tunnelConn, sendQueue),
 		cleanup:              make(chan struct{}, 1),
 		deliveryQueues:       make([]chan sendRequest, deliveryWorkers),
 	}
@@ -548,7 +638,7 @@ func (n *TunnelNetwork) HandleDelivery(ctx context.Context, delivery Delivery) e
 	if delivery.To != n.localHash {
 		return ErrTunnelDestination
 	}
-	packet, err := dataplanestreaming.Parse(delivery.Payload)
+	packet, err := dataplanestreaming.ParseWithLimit(delivery.Payload, n.effectiveMaxPacketSize())
 	if err != nil {
 		return err
 	}
@@ -729,7 +819,7 @@ func (n *TunnelNetwork) runInboundSYN(ctx context.Context, key inboundKey, prep 
 		n.synRunning--
 		n.mu.Unlock()
 	}()
-	packet, err := dataplanestreaming.Parse(delivery.Payload)
+	packet, err := dataplanestreaming.ParseWithLimit(delivery.Payload, n.effectiveMaxPacketSize())
 	if err != nil {
 		return
 	}
@@ -785,6 +875,56 @@ func (n *TunnelNetwork) finishSynchronize(ctx context.Context, delivery Delivery
 	}
 }
 
+func (n *TunnelNetwork) effectiveMaxPacketSize() int {
+	if n == nil || n.maxPacketSize <= 0 {
+		return MaxPacketSize
+	}
+	return n.maxPacketSize
+}
+
+func (n *TunnelNetwork) effectiveLocalMaxPayloadSize() int {
+	return n.effectiveMaxPacketSize() - HeaderLen
+}
+
+func (n *TunnelNetwork) effectiveInitialWindow() uint16 {
+	if n == nil || n.initialWindow == 0 {
+		return InitialWindow
+	}
+	return n.initialWindow
+}
+
+func (n *TunnelNetwork) effectiveMaxWindow() uint16 {
+	if n == nil || n.maxWindow == 0 {
+		return MaxWindow
+	}
+	return n.maxWindow
+}
+
+func (n *TunnelNetwork) effectiveMaxNACKs() int {
+	return min(int(n.effectiveMaxWindow()), 255)
+}
+
+func (n *TunnelNetwork) effectiveDelayedACKPackets() int {
+	if n == nil || n.delayedACKPackets <= 1 {
+		return 1
+	}
+	return n.delayedACKPackets
+}
+
+func (n *TunnelNetwork) effectiveMinRTO() time.Duration {
+	if n == nil || n.minRTO <= 0 {
+		return dataplanestreaming.MinRTO
+	}
+	return n.minRTO
+}
+
+func (n *TunnelNetwork) effectiveReadCapacity() int {
+	if n == nil || n.readCapacity <= 0 {
+		return DefaultTunnelReadQueue
+	}
+	return n.readCapacity
+}
+
 func (n *TunnelNetwork) newConn(localID, remoteID uint32, peer foundation.Hash, peerIdentity foundation.Identity, localPort, remotePort uint16, outbound bool) *tunnelConn {
 	connection := &tunnelConn{
 		network:            n,
@@ -800,7 +940,7 @@ func (n *TunnelNetwork) newConn(localID, remoteID uint32, peer foundation.Hash, 
 		expect:             1,
 		pending:            make(map[uint32]pendingPacket),
 		reordered:          make(map[uint32]receivedPacket),
-		reads:              make(chan []byte, n.readCapacity),
+		reads:              make(chan readChunk, n.effectiveReadCapacity()),
 		established:        make(chan struct{}),
 		peerClosed:         make(chan struct{}),
 		done:               make(chan struct{}),
@@ -808,8 +948,12 @@ func (n *TunnelNetwork) newConn(localID, remoteID uint32, peer foundation.Hash, 
 		wake:               make(chan struct{}, 1),
 		readLimit:          newConnDeadline(),
 		writeLimit:         newConnDeadline(),
-		rto:                dataplanestreaming.NewRTOEstimator(n.retransmit),
-		congestion:         dataplanestreaming.NewCongestionWindow(dataplanestreaming.InitialWindow),
+		rto:                dataplanestreaming.NewRTOEstimatorWithMin(n.retransmit, n.effectiveMinRTO()),
+		congestion: dataplanestreaming.NewCongestionWindowWithConfig(dataplanestreaming.CongestionWindowConfig{
+			InitialWindow: n.effectiveInitialWindow(),
+			MaxWindow:     n.effectiveMaxWindow(),
+			GentleBackoff: n != nil && n.gentleBackoff,
+		}),
 	}
 	if remoteID != 0 {
 		connection.markEstablished()
@@ -1452,6 +1596,10 @@ type tunnelConn struct {
 	// +checklocks:mu
 	congestion dataplanestreaming.CongestionWindow
 	// +checklocks:mu
+	inRecovery bool
+	// +checklocks:mu
+	recoverySeq uint32
+	// +checklocks:mu
 	peerMaxPayloadSize int
 	retryUpdateQueued  atomic.Bool
 	// +checklocks:mu
@@ -1464,12 +1612,21 @@ type tunnelConn struct {
 	localCloseSequence uint32
 	// +checklocks:mu
 	reset bool
+	// +checklocks:mu
+	unackedInOrder int
+	// +checklocks:mu
+	ackPending bool
+	// +checklocks:mu
+	ackTimer         *time.Timer
+	reorderedPending atomic.Bool
 
-	reads chan []byte
+	reads chan readChunk
 	// +checklocks:readMu
 	readCurrent []byte
-	readMu      sync.Mutex
-	peerClosed  chan struct{}
+	// +checklocks:readMu
+	readCurrentLease *pool.Lease
+	readMu           sync.Mutex
+	peerClosed       chan struct{}
 	// +checklocks:mu
 	peerOnce        sync.Once
 	established     chan struct{}
@@ -1513,6 +1670,11 @@ type receivedPacket struct {
 	close   bool
 }
 
+type readChunk struct {
+	data  []byte
+	lease *pool.Lease
+}
+
 func (c *tunnelConn) paceDue(now time.Time) time.Time {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -1530,12 +1692,23 @@ func (c *tunnelConn) advancePace(now time.Time) {
 		rtt = c.rto.RTO()
 	}
 	interval := rtt / (window * 8)
-	if interval < 25*time.Microsecond {
+	if c.network != nil && c.network.disableMinPaceFloor {
+		if rtt < 2*time.Millisecond {
+			interval = 0
+		}
+	} else if interval < 25*time.Microsecond {
 		interval = 25 * time.Microsecond
-	} else if interval > 10*time.Millisecond {
+	}
+	if interval > 10*time.Millisecond {
 		interval = 10 * time.Millisecond
 	}
-	c.nextPaced = now.Add(interval)
+	if interval == 0 {
+		if !c.nextPaced.After(now) {
+			c.nextPaced = time.Time{}
+		}
+	} else if next := now.Add(interval); next.After(c.nextPaced) {
+		c.nextPaced = next
+	}
 	c.mu.Unlock()
 }
 
@@ -1572,8 +1745,10 @@ func (c *tunnelConn) handle(ctx context.Context, delivery Delivery, packet Packe
 	}
 
 	var sendACK, sendReset, finishClose, startCloseTimer bool
+	var throttleDelayMs uint16
 	var fastRetransmit []leasedSend
 	var deferred []deferredDelivery
+	now := time.Now()
 	c.mu.Lock()
 	if c.isDoneLocked() || c.handshakeFailed {
 		c.mu.Unlock()
@@ -1600,6 +1775,22 @@ func (c *tunnelConn) handle(ctx context.Context, delivery Delivery, packet Packe
 		c.network.mu.Unlock()
 		return ErrTunnelReset
 	}
+	if packet.Flags&FlagDelayRequested != 0 {
+		if len(packet.Options) < 2 {
+			c.mu.Unlock()
+			return invalidTunnelPacket("truncated delay option", packet)
+		}
+		delayMs := binary.BigEndian.Uint16(packet.Options[:2])
+		if delayMs > 0 {
+			pauseMs := min(uint32(delayMs), 200)
+			if delayUntil := now.Add(time.Duration(pauseMs) * time.Millisecond); delayUntil.After(c.nextPaced) {
+				c.nextPaced = delayUntil
+			}
+			if delayMs >= 60000 {
+				c.congestion.FastRecovery()
+			}
+		}
+	}
 	if c.remoteID != 0 && len(c.preSynchronize) != 0 {
 		deferred, c.preSynchronize = c.preSynchronize, nil
 	}
@@ -1607,16 +1798,25 @@ func (c *tunnelConn) handle(ctx context.Context, delivery Delivery, packet Packe
 	retryChanged := packet.Flags&FlagNoACK == 0
 	if retryChanged {
 		if !containsNACK(packet.NACKs, 0) {
+			c.observeSynchronizeRTTLocked(now)
 			c.releaseSynchronizeLocked()
 			if c.handshakeFeedback != nil {
 				establishedFeedback = c.handshakeFeedback
 				c.handshakeFeedback = nil
 			}
 		}
-		fastRetransmit = c.acknowledgeLocked(packet.AckThrough, packet.NACKs, time.Now())
+		fastRetransmit = c.acknowledgeLocked(packet.AckThrough, packet.NACKs, now)
 	}
 	if packet.Sequence != 0 {
-		sendACK, sendReset = c.handleSequenceLocked(packet)
+		var needACK, immediateACK bool
+		needACK, sendReset, immediateACK, throttleDelayMs = c.handleSequenceLocked(packet)
+		if needACK {
+			if immediateACK || sendACK || c.network.effectiveDelayedACKPackets() <= 1 {
+				sendACK = true
+			} else {
+				c.scheduleDelayedACKLocked()
+			}
+		}
 		if c.handshakeFeedback != nil {
 			establishedFeedback = c.handshakeFeedback
 			c.handshakeFeedback = nil
@@ -1628,6 +1828,9 @@ func (c *tunnelConn) handle(ctx context.Context, delivery Delivery, packet Packe
 			finishClose = c.peerClosedOK
 			startCloseTimer = !finishClose
 		}
+	}
+	if finishClose && c.ackPending {
+		sendACK = true
 	}
 	c.mu.Unlock()
 	if establishedFeedback != nil {
@@ -1654,7 +1857,7 @@ func (c *tunnelConn) handle(ctx context.Context, delivery Delivery, packet Packe
 	if sendACK {
 		// When finishClose tears down the connection immediately below, allow
 		// the queued final ACK to drain out so the peer's Close completes.
-		if err := c.sendACK(finishClose); err != nil && !errors.Is(err, ErrTunnelBackpressure) {
+		if err := c.sendACKWithDelay(finishClose, throttleDelayMs); err != nil && !errors.Is(err, ErrTunnelBackpressure) {
 			return err
 		}
 	}
@@ -1714,6 +1917,7 @@ func (c *tunnelConn) preparePeerLocked(delivery Delivery, packet Packet) error {
 	c.setPeerControlLocked(peer)
 	c.updatePeerMaxPayloadSizeLocked(peerMaxPayloadSize)
 	c.remoteID = packet.ReceiveStreamID
+	c.observeSynchronizeRTTLocked(time.Now())
 	c.releaseSynchronizeLocked()
 	c.markEstablished()
 	return nil
@@ -1730,7 +1934,8 @@ type deferredDelivery struct {
 // +checklocksexclude:c.network.mu
 // +checklocksexclude:c.network.outboundMu
 func (c *tunnelConn) queuePreSynchronizeLocked(delivery Delivery, packet Packet) error {
-	if packet.SendStreamID != c.localID || packet.ReceiveStreamID == 0 || packet.Sequence >= uint32(InitialWindow) {
+	initialWindow := int(c.network.effectiveInitialWindow())
+	if packet.SendStreamID != c.localID || packet.ReceiveStreamID == 0 || packet.Sequence >= uint32(initialWindow) {
 		return invalidTunnelPacket("invalid packet before SYN reply", packet)
 	}
 	retained := deferredDelivery{sequence: packet.Sequence, flags: packet.Flags, delivery: delivery}
@@ -1742,7 +1947,7 @@ func (c *tunnelConn) queuePreSynchronizeLocked(delivery Delivery, packet Packet)
 			return nil
 		}
 	}
-	if len(c.preSynchronize) >= InitialWindow {
+	if len(c.preSynchronize) >= initialWindow {
 		return ErrTunnelBackpressure
 	}
 	c.preSynchronize = append(c.preSynchronize, retained)
@@ -1753,45 +1958,96 @@ func (c *tunnelConn) queuePreSynchronizeLocked(delivery Delivery, packet Packet)
 // +checklocksexclude:c.readMu
 // +checklocksexclude:c.network.mu
 // +checklocksexclude:c.network.outboundMu
-func (c *tunnelConn) handleSequenceLocked(packet Packet) (bool, bool) {
+func (c *tunnelConn) handleSequenceLocked(packet Packet) (needACK, sendReset, immediateACK bool, throttleDelayMs uint16) {
+	soft := c.network != nil && c.network.softBackpressure
 	received := receivedPacket{payload: packet.Payload, close: packet.Flags&FlagClose != 0}
 	if packet.Sequence == c.expect {
-		sendReset := !c.enqueueExpectedLocked(received)
-		return !sendReset, sendReset
+		if soft {
+			if _, buffered := c.reordered[c.expect]; buffered {
+				c.drainReorderedLocked()
+				return true, false, true, 50
+			}
+		}
+		hadReordered := len(c.reordered) != 0
+		delivered, ok := c.enqueueExpectedLocked(received, soft)
+		if !ok {
+			if soft {
+				return true, false, true, 50
+			}
+			return false, true, false, 0
+		}
+		c.unackedInOrder += delivered
+		if soft && cap(c.reads) >= 4 && len(c.reads) >= (3*cap(c.reads))/4 {
+			throttleDelayMs = 15
+		}
+		immediateACK = hadReordered || len(c.reordered) != 0 || received.close || throttleDelayMs != 0 ||
+			c.unackedInOrder >= c.network.effectiveDelayedACKPackets()
+		return true, false, immediateACK, throttleDelayMs
 	}
 	if !sequenceAfter(packet.Sequence, c.expect) {
-		return true, false
+		return true, false, true, 0
 	}
-	if len(c.reordered) >= MaxWindow {
-		return false, true
+	if len(c.reordered) >= int(c.network.effectiveMaxWindow()) {
+		if soft {
+			return true, false, true, 50
+		}
+		return false, true, false, 0
 	}
 	if _, exists := c.reordered[packet.Sequence]; !exists {
 		received.payload = append([]byte(nil), received.payload...)
 		c.reordered[packet.Sequence] = received
 	}
-	return true, false
+	if soft && cap(c.reads) >= 4 && len(c.reads) >= (3*cap(c.reads))/4 {
+		return true, false, true, 25
+	}
+	return true, false, true, 0
 }
 
 // +checklocks:c.mu
 // +checklocksexclude:c.readMu
 // +checklocksexclude:c.network.mu
 // +checklocksexclude:c.network.outboundMu
-func (c *tunnelConn) enqueueExpectedLocked(received receivedPacket) bool {
+func (c *tunnelConn) enqueueExpectedLocked(received receivedPacket, soft bool) (int, bool) {
 	if !c.enqueueReceivedLocked(received) {
-		return false
+		return 0, false
 	}
 	c.expect++
+	delivered, complete := c.drainReorderedLocked()
+	return 1 + delivered, complete || soft
+}
+
+// drainReorderedLocked moves contiguous entries from c.reordered into c.reads
+// starting at c.expect. Under softBackpressure, any remaining contiguous entry
+// stays parked in c.reordered until Read drains c.reads so already-ACKed
+// packets are never discarded.
+//
+// +checklocks:c.mu
+// +checklocksexclude:c.network.mu
+// +checklocksexclude:c.network.outboundMu
+func (c *tunnelConn) drainReorderedLocked() (int, bool) {
+	delivered := 0
 	for {
 		reordered, exists := c.reordered[c.expect]
 		if !exists {
-			return true
+			c.reorderedPending.Store(false)
+			return delivered, true
 		}
 		if !c.enqueueReceivedLocked(reordered) {
-			return false
+			c.reorderedPending.Store(true)
+			return delivered, false
 		}
 		delete(c.reordered, c.expect)
 		c.expect++
+		delivered++
 	}
+}
+
+func (c *tunnelConn) drainReordered() {
+	c.mu.Lock()
+	if !c.isDoneLocked() {
+		c.drainReorderedLocked()
+	}
+	c.mu.Unlock()
 }
 
 // +checklocks:c.mu
@@ -1799,7 +2055,7 @@ func (c *tunnelConn) enqueueExpectedLocked(received receivedPacket) bool {
 // +checklocksexclude:c.network.mu
 // +checklocksexclude:c.network.outboundMu
 func (c *tunnelConn) acknowledgeLocked(through uint32, nacks []byte, now time.Time) []leasedSend {
-	if len(nacks)%4 != 0 || len(nacks) > 4*MaxWindow {
+	if len(nacks)%4 != 0 || len(nacks) > 4*c.network.effectiveMaxNACKs() {
 		return nil
 	}
 	var acknowledged uint16
@@ -1834,11 +2090,19 @@ func (c *tunnelConn) acknowledgeLocked(through uint32, nacks []byte, now time.Ti
 		c.pending[sequence] = pending
 	}
 	if acknowledged != 0 {
+		if c.inRecovery && sequenceBeforeOrEqual(c.recoverySeq, through) {
+			c.inRecovery = false
+		}
 		c.congestion.Acknowledge(acknowledged)
 		c.signalWakeLocked()
 	}
 	if len(resend) != 0 {
-		c.congestion.FastRecovery()
+		// RFC 6582: reduce the congestion window at most once per recovery flight.
+		if !c.inRecovery {
+			c.inRecovery = true
+			c.recoverySeq = c.nextSequence - 1
+			c.congestion.FastRecovery()
+		}
 		if len(c.pending) < int(c.congestion.Window()) {
 			c.signalWakeLocked()
 		}
@@ -1847,7 +2111,6 @@ func (c *tunnelConn) acknowledgeLocked(through uint32, nacks []byte, now time.Ti
 }
 
 // +checklocks:c.mu
-// +checklocksexclude:c.readMu
 // +checklocksexclude:c.network.mu
 // +checklocksexclude:c.network.outboundMu
 func (c *tunnelConn) enqueueReceivedLocked(packet receivedPacket) bool {
@@ -1862,18 +2125,27 @@ func (c *tunnelConn) enqueueReceivedLocked(packet receivedPacket) bool {
 }
 
 // +checklocks:c.mu
-// +checklocksexclude:c.readMu
 // +checklocksexclude:c.network.mu
 // +checklocksexclude:c.network.outboundMu
 func (c *tunnelConn) enqueuePayloadLocked(payload []byte) bool {
 	if len(payload) == 0 {
 		return true
 	}
-	copyPayload := append([]byte(nil), payload...)
+	lease, ok := pool.AcquireLease(len(payload))
+	if !ok {
+		return false
+	}
+	copyPayload, ok := lease.Bytes(len(payload))
+	if !ok {
+		lease.Release()
+		return false
+	}
+	copy(copyPayload, payload)
 	select {
-	case c.reads <- copyPayload:
+	case c.reads <- readChunk{data: copyPayload, lease: lease}:
 		return true
 	default:
+		lease.Release()
 		return false
 	}
 }
@@ -1921,6 +2193,19 @@ func (c *tunnelConn) sendSynchronize(ctx context.Context, originator bool) error
 // +checklocksexclude:c.readMu
 // +checklocksexclude:c.network.mu
 // +checklocksexclude:c.network.outboundMu
+func (c *tunnelConn) observeSynchronizeRTTLocked(now time.Time) {
+	if len(c.synchronize) == 0 || c.syncRetries != 1 || c.syncSent.IsZero() || c.rto.SRTT() > 0 {
+		return
+	}
+	if sample := now.Sub(c.syncSent); sample > 0 {
+		c.rto.Observe(sample)
+	}
+}
+
+// +checklocks:c.mu
+// +checklocksexclude:c.readMu
+// +checklocksexclude:c.network.mu
+// +checklocksexclude:c.network.outboundMu
 func (c *tunnelConn) releaseSynchronizeLocked() {
 	if len(c.synchronize) != 0 {
 		c.nextPaced = time.Time{}
@@ -1930,20 +2215,78 @@ func (c *tunnelConn) releaseSynchronizeLocked() {
 	c.synchronizeLease = nil
 }
 
+// +checklocks:c.mu
+// +checklocksexclude:c.readMu
+// +checklocksexclude:c.network.mu
+// +checklocksexclude:c.network.outboundMu
+func (c *tunnelConn) clearPendingACKLocked() {
+	c.unackedInOrder = 0
+	c.ackPending = false
+	if c.ackTimer != nil {
+		c.ackTimer.Stop()
+	}
+}
+
+// +checklocks:c.mu
+// +checklocksexclude:c.readMu
+// +checklocksexclude:c.network.mu
+// +checklocksexclude:c.network.outboundMu
+func (c *tunnelConn) scheduleDelayedACKLocked() {
+	timeout := c.network.delayedACKTimeout
+	if timeout <= 0 {
+		timeout = 2 * time.Millisecond
+	}
+	c.ackPending = true
+	if c.ackTimer == nil {
+		c.ackTimer = time.AfterFunc(timeout, c.flushDelayedACK)
+	} else {
+		c.ackTimer.Reset(timeout)
+	}
+}
+
+// +checklocksexclude:c.mu
+// +checklocksexclude:c.readMu
+// +checklocksexclude:c.network.mu
+// +checklocksexclude:c.network.outboundMu
+func (c *tunnelConn) flushDelayedACK() {
+	c.mu.Lock()
+	if !c.ackPending || c.remoteID == 0 || c.isDoneLocked() {
+		c.mu.Unlock()
+		return
+	}
+	c.mu.Unlock()
+	_ = c.sendACK(false)
+}
+
 // +checklocksexclude:c.mu
 // +checklocksexclude:c.readMu
 // +checklocksexclude:c.network.mu
 // +checklocksexclude:c.network.outboundMu
 func (c *tunnelConn) sendACK(allowClosed bool) error {
+	return c.sendACKWithDelay(allowClosed, 0)
+}
+
+// +checklocksexclude:c.mu
+// +checklocksexclude:c.readMu
+// +checklocksexclude:c.network.mu
+// +checklocksexclude:c.network.outboundMu
+func (c *tunnelConn) sendACKWithDelay(allowClosed bool, delayMs uint16) error {
 	c.mu.Lock()
 	if c.remoteID == 0 || c.isDoneLocked() {
 		c.mu.Unlock()
 		return net.ErrClosed
 	}
+	c.clearPendingACKLocked()
 	through, nacks := c.acknowledgmentsLocked()
 	packet := Packet{SendStreamID: c.remoteID, ReceiveStreamID: c.localID, AckThrough: through, NACKs: nacks}
+	var delayOpt [2]byte
+	if delayMs > 0 {
+		binary.BigEndian.PutUint16(delayOpt[:], delayMs)
+		packet.Flags |= FlagDelayRequested
+		packet.Options = delayOpt[:]
+	}
 
-	wire, lease, err := marshalPacketLeased(packet)
+	wire, lease, err := c.network.marshalPacketLeased(packet)
 	c.mu.Unlock()
 	if err != nil {
 		return err
@@ -1973,14 +2316,15 @@ func (c *tunnelConn) acknowledgmentsLocked() (uint32, []byte) {
 	if highest == c.expect-1 {
 		return highest, nil
 	}
-	nacks := make([]byte, 0, min(int(MaxWindow), int(highest-c.expect))*4)
+	maxNACKs := c.network.effectiveMaxNACKs()
+	nacks := make([]byte, 0, min(maxNACKs, int(highest-c.expect))*4)
 	through, nackBytes := c.expect-1, 0
 	for sequence := c.expect; sequenceBeforeOrEqual(sequence, highest); sequence++ {
 		if _, received := c.reordered[sequence]; received {
 			through, nackBytes = sequence, len(nacks)
 			continue
 		}
-		if len(nacks) == 4*MaxWindow {
+		if len(nacks) == 4*maxNACKs {
 			// Stop at the last received packet whose holes fit in the NACK list.
 			break
 		}
@@ -2178,6 +2522,11 @@ func (c *tunnelConn) Read(dst []byte) (int, error) {
 	defer c.readMu.Unlock()
 	for {
 		if c.applicationClosed.Load() {
+			if c.readCurrentLease != nil {
+				c.readCurrentLease.Release()
+				c.readCurrentLease = nil
+				c.readCurrent = nil
+			}
 			return 0, net.ErrClosed
 		}
 		if err := c.readLimit.Err(); err != nil {
@@ -2186,11 +2535,22 @@ func (c *tunnelConn) Read(dst []byte) (int, error) {
 		if len(c.readCurrent) != 0 {
 			n := copy(dst, c.readCurrent)
 			c.readCurrent = c.readCurrent[n:]
+			if len(c.readCurrent) == 0 && c.readCurrentLease != nil {
+				c.readCurrentLease.Release()
+				c.readCurrentLease = nil
+			}
 			return n, nil
 		}
+		if c.reorderedPending.Load() {
+			c.drainReordered()
+		}
 		select {
-		case payload := <-c.reads:
-			c.readCurrent = payload
+		case chunk := <-c.reads:
+			c.readCurrent = chunk.data
+			c.readCurrentLease = chunk.lease
+			if c.reorderedPending.Load() {
+				c.drainReordered()
+			}
 			continue
 		default:
 		}
@@ -2207,8 +2567,12 @@ func (c *tunnelConn) Read(dst []byte) (int, error) {
 			return 0, net.ErrClosed
 		}
 		select {
-		case payload := <-c.reads:
-			c.readCurrent = payload
+		case chunk := <-c.reads:
+			c.readCurrent = chunk.data
+			c.readCurrentLease = chunk.lease
+			if c.reorderedPending.Load() {
+				c.drainReordered()
+			}
 		case <-c.done:
 			continue
 		case <-c.applicationDone:
@@ -2250,8 +2614,9 @@ func (c *tunnelConn) Write(src []byte) (int, error) {
 		chunk := src[:chunkLen]
 		sequence := c.nextSequence
 		packet := Packet{SendStreamID: c.remoteID, ReceiveStreamID: c.localID, Sequence: sequence, AckThrough: through, NACKs: nacks, Payload: chunk}
-		wire, lease, err := marshalPacketLeased(packet)
+		wire, lease, err := c.network.marshalPacketLeased(packet)
 		if err == nil {
+			c.clearPendingACKLocked()
 			c.nextSequence++
 			c.pending[sequence] = pendingPacket{wire: wire, lease: lease, sent: time.Now()}
 			lease.retain()
@@ -2414,6 +2779,8 @@ func (c *tunnelConn) abort(sendReset bool) {
 			delete(c.pending, sequence)
 		}
 		c.releaseSynchronizeLocked()
+		c.clearPendingACKLocked()
+		c.ackTimer = nil
 		c.preSynchronize = nil
 		clear(c.reordered)
 		c.mu.Unlock()
@@ -2480,6 +2847,7 @@ func (c *tunnelConn) initiateClose() error {
 		wire, err := c.network.signedControl(packet, controlOptions{})
 		var lease *wireLease
 		if err == nil {
+			c.clearPendingACKLocked()
 			wire, lease = leaseWire(wire)
 			c.nextSequence++
 			c.localWriteClosed = true
@@ -2648,8 +3016,9 @@ func (n *TunnelNetwork) signedControl(packet Packet, options controlOptions) ([]
 		packet.Options = append(packet.Options, n.localRaw...)
 	}
 	if options.includeMax {
+		maxPayload := n.effectiveLocalMaxPayloadSize()
 		packet.Flags |= FlagMaxPacketSize
-		packet.Options = append(packet.Options, byte(localMaxPayloadSize>>8), byte(localMaxPayloadSize&0xff))
+		packet.Options = append(packet.Options, byte(maxPayload>>8), byte(maxPayload&0xff))
 	}
 	if options.includeFrom && len(n.offlineAuthorization) != 0 {
 		packet.Flags |= FlagOfflineSignature
@@ -2657,7 +3026,7 @@ func (n *TunnelNetwork) signedControl(packet Packet, options controlOptions) ([]
 	}
 	packet.Flags |= FlagSignatureIncluded
 	packet.Options = append(packet.Options, make([]byte, streamingSignatureSize)...)
-	wire, err := marshalPacket(packet)
+	wire, err := n.marshalPacket(packet)
 	if err != nil {
 		return nil, err
 	}
@@ -2798,21 +3167,30 @@ func (c *tunnelConn) updatePeerMaxPayloadSizeLocked(advertised int) {
 	if advertised < 0 {
 		return
 	}
+	maxLocal := c.network.effectiveLocalMaxPayloadSize()
 	if advertised < minPeerMaxPayloadSize {
 		advertised = minPeerMaxPayloadSize
-	} else if advertised > localMaxPayloadSize {
-		advertised = localMaxPayloadSize
+	} else if advertised > maxLocal {
+		advertised = maxLocal
 	}
 	c.peerMaxPayloadSize = advertised
 }
 
+func (n *TunnelNetwork) marshalPacket(packet Packet) ([]byte, error) {
+	return marshalPacketWithLimit(packet, n.effectiveMaxPacketSize())
+}
+
 func marshalPacket(packet Packet) ([]byte, error) {
-	encodedLen := packet.EncodedLen()
+	return marshalPacketWithLimit(packet, MaxPacketSize)
+}
+
+func marshalPacketWithLimit(packet Packet, maxPacketSize int) ([]byte, error) {
+	encodedLen := packet.EncodedLenWithLimit(maxPacketSize)
 	if encodedLen < HeaderLen {
 		return nil, ErrTunnelPacket
 	}
 	wire := make([]byte, encodedLen)
-	if _, err := packet.MarshalTo(wire); err != nil {
+	if _, err := packet.MarshalToWithLimit(wire, maxPacketSize); err != nil {
 		return nil, err
 	}
 	return wire, nil
@@ -2864,8 +3242,16 @@ func (l *wireLease) release() {
 	wireLeasePool.Put(l)
 }
 
+func (n *TunnelNetwork) marshalPacketLeased(packet Packet) ([]byte, *wireLease, error) {
+	return marshalPacketLeasedWithLimit(packet, n.effectiveMaxPacketSize())
+}
+
 func marshalPacketLeased(packet Packet) ([]byte, *wireLease, error) {
-	encodedLen := packet.EncodedLen()
+	return marshalPacketLeasedWithLimit(packet, MaxPacketSize)
+}
+
+func marshalPacketLeasedWithLimit(packet Packet, maxPacketSize int) ([]byte, *wireLease, error) {
+	encodedLen := packet.EncodedLenWithLimit(maxPacketSize)
 	if encodedLen < HeaderLen {
 		return nil, nil, ErrTunnelPacket
 	}
@@ -2873,7 +3259,7 @@ func marshalPacketLeased(packet Packet) ([]byte, *wireLease, error) {
 	if !ok {
 		return nil, nil, ErrTunnelBackpressure
 	}
-	if _, err := packet.MarshalTo(wire); err != nil {
+	if _, err := packet.MarshalToWithLimit(wire, maxPacketSize); err != nil {
 		lease.release()
 		return nil, nil, err
 	}

@@ -2,8 +2,11 @@
 package router
 
 import (
+	"cmp"
 	"context"
+	"encoding/binary"
 	"errors"
+	"math/bits"
 	"sync"
 
 	dataplanegarlic "gosuda.org/ivnp/dataplane/internal/garlic"
@@ -22,30 +25,51 @@ var (
 )
 
 const (
-	i2npMessageClockSkewMillis uint64 = 60_000
-	i2npMessageMaxFutureMillis        = 3 * i2npMessageClockSkewMillis
-	replayBucketDurationMillis        = i2npMessageClockSkewMillis
-	replayBucketCount                 = 5
-	replayFilterBits                  = 1 << 18
-	replayFilterWords                 = replayFilterBits / 64
-	replayFilterHashes                = 4
+	i2npMessageClockSkewMillis  uint64 = 60_000
+	i2npMessageMaxFutureMillis         = 3 * i2npMessageClockSkewMillis
+	replayBucketDurationMillis         = i2npMessageClockSkewMillis
+	replayBucketCount                  = 5
+	replaySetWays                      = 8
+	replayDefaultControlEntries        = 65_536
+	replayDefaultBulkEntries           = 65_536
+	replayTagBits                      = 48
+	replayTagMask               uint64 = (uint64(1) << replayTagBits) - 1
 )
+
+// ServiceConfig configures optional replay-filter sizing for Service.
+// Zero values use safe public defaults.
+type ServiceConfig struct {
+	ControlReplayEntries       int
+	BulkReplayEntries          int
+	ReplayWindowBuckets        int
+	ReplayBucketDurationMillis uint64
+}
+
+type replaySet struct {
+	entries [replaySetWays]uint64
+}
 
 type replayShard struct {
 	mu sync.Mutex
 	// +checklocks:mu
-	buckets [replayBucketCount][]uint64
+	sets []replaySet
 	// +checklocks:mu
-	epoch uint64
+	maxEpoch uint64
 	// +checklocks:mu
-	current uint8
+	evictCursor uint8
 	// +checklocks:mu
 	started bool
 }
 
 type replayFilter struct {
-	once   sync.Once
-	shards []replayShard
+	once                 sync.Once
+	entries              int
+	bucketDurationMillis uint64
+	windowBuckets        uint64
+	shards               []replayShard
+	shardMask            uint64
+	shardShift           uint
+	setMask              uint64
 }
 
 // I2NPSource tracks the origin peer and transport connection type for a received message.
@@ -66,8 +90,9 @@ type Sinks struct {
 
 // Service provides I2NP message admission, replay filtering, and dispatch.
 type Service struct {
-	sinks  Sinks
-	replay replayFilter
+	sinks      Sinks
+	replay     replayFilter
+	bulkReplay replayFilter
 }
 
 type replayScope uint64
@@ -76,6 +101,7 @@ const (
 	replayI2NP replayScope = iota
 	replayGarlicSet
 	replayGarlicClove
+	replayTunnelData
 )
 
 type preparedI2NP struct {
@@ -83,7 +109,38 @@ type preparedI2NP struct {
 }
 
 func NewService(sinks Sinks) *Service {
-	return &Service{sinks: sinks}
+	return NewServiceWithConfig(sinks, ServiceConfig{})
+}
+
+// NewServiceWithConfig creates an I2NP dispatch Service with explicit replay
+// cache capacities (isolated control vs bulk data-plane replay caches).
+func NewServiceWithConfig(sinks Sinks, cfg ServiceConfig) *Service {
+	controlEntries := cfg.ControlReplayEntries
+	if controlEntries <= 0 {
+		controlEntries = replayDefaultControlEntries
+	}
+	bulkEntries := cfg.BulkReplayEntries
+	if bulkEntries <= 0 {
+		bulkEntries = replayDefaultBulkEntries
+	}
+	windowBuckets := cfg.ReplayWindowBuckets
+	if windowBuckets <= 0 {
+		windowBuckets = replayBucketCount
+	}
+	bucketMillis := cmp.Or(cfg.ReplayBucketDurationMillis, replayBucketDurationMillis)
+	return &Service{
+		sinks: sinks,
+		replay: replayFilter{
+			entries:              controlEntries,
+			bucketDurationMillis: bucketMillis,
+			windowBuckets:        uint64(windowBuckets),
+		},
+		bulkReplay: replayFilter{
+			entries:              bulkEntries,
+			bucketDurationMillis: bucketMillis,
+			windowBuckets:        uint64(windowBuckets),
+		},
+	}
 }
 
 // SetControlIngress installs the nonblocking control handoff before ingress starts.
@@ -154,10 +211,23 @@ func (s *Service) handleI2NP(message foundation.I2NPMessage, nowMillis uint64, f
 	if err != nil {
 		return err
 	}
-	if s.seen(replayI2NP, message.Header.ID, message.Header.Expiration, nowMillis) {
+	if s.seenI2NP(message, nowMillis) {
 		return ErrDuplicate
 	}
 	return s.dispatchPreparedI2NP(source, message, prepared, nowMillis, fromFloodfill)
+}
+
+func (s *Service) seenI2NP(message foundation.I2NPMessage, nowMillis uint64) bool {
+	switch message.Header.Type {
+	case foundation.I2NPTunnelData:
+		first, second := replayTunnelDataHashes(message.Header.ID, message.Header.Expiration, message.Payload)
+		return s.bulkReplay.seen(first, second, nowMillis)
+	case foundation.I2NPTunnelGateway, foundation.I2NPGarlic:
+		first, second := replayHashes(replayI2NP, message.Header.ID, message.Header.Expiration)
+		return s.bulkReplay.seen(first, second, nowMillis)
+	default:
+		return s.seen(replayI2NP, message.Header.ID, message.Header.Expiration, nowMillis)
+	}
 }
 
 func (s *Service) prepareI2NP(message foundation.I2NPMessage, nowMillis uint64, requireSink bool) (preparedI2NP, error) {
@@ -370,6 +440,18 @@ func bundledLeaseSetStore(payload []byte) bool {
 // dispatchDestinationClove confines, admits and dispatches one clove of Garlic
 // decrypted with local Destination destination's keys.
 func (s *Service) dispatchDestinationClove(destination, source foundation.Hash, delivery dataplanegarlic.Delivery, message foundation.I2NPMessage, nowMillis uint64) error {
+	return s.dispatchDestinationCloveInternal(destination, source, delivery, message, nowMillis, false)
+}
+
+// dispatchAuthenticatedDestinationClove dispatches a clove unwrapped from an
+// ECIES ExistingSession packet whose single-use SessionTag was already consumed
+// atomically by RatchetManager, skipping redundant global I2NP replay tracking
+// for I2NPData payloads.
+func (s *Service) dispatchAuthenticatedDestinationClove(destination, source foundation.Hash, delivery dataplanegarlic.Delivery, message foundation.I2NPMessage, nowMillis uint64) error {
+	return s.dispatchDestinationCloveInternal(destination, source, delivery, message, nowMillis, true)
+}
+
+func (s *Service) dispatchDestinationCloveInternal(destination, source foundation.Hash, delivery dataplanegarlic.Delivery, message foundation.I2NPMessage, nowMillis uint64, authenticatedUnique bool) error {
 	delivery, err := destinationCloveDelivery(destination, delivery, message)
 	if err != nil {
 		if errors.Is(err, errDestinationCloveDropped) {
@@ -380,8 +462,10 @@ func (s *Service) dispatchDestinationClove(destination, source foundation.Hash, 
 	if _, err = s.prepareClove(delivery, message, nowMillis); err != nil {
 		return err
 	}
-	if s.seen(replayI2NP, message.Header.ID, message.Header.Expiration, nowMillis) {
-		return ErrDuplicate
+	if !authenticatedUnique || message.Header.Type != foundation.I2NPData {
+		if s.seen(replayI2NP, message.Header.ID, message.Header.Expiration, nowMillis) {
+			return ErrDuplicate
+		}
 	}
 	return s.dispatchPreparedDestinationClove(source, delivery, message, nowMillis)
 }
@@ -480,64 +564,127 @@ func futureI2NP(expiration, nowMillis uint64) bool {
 }
 
 func (s *Service) seen(scope replayScope, id uint32, expiration, nowMillis uint64) bool {
-	first, step := replayHashes(scope, id, expiration)
-	s.replay.once.Do(s.replay.initialize)
-	shard := &s.replay.shards[first%uint64(len(s.replay.shards))]
+	first, second := replayHashes(scope, id, expiration)
+	return s.replay.seen(first, second, nowMillis)
+}
+
+func (filter *replayFilter) seen(first, second, nowMillis uint64) bool {
+	filter.once.Do(filter.initialize)
+	shard := &filter.shards[first&filter.shardMask]
+	setIdx := (first >> filter.shardShift) & filter.setMask
+	tag := cmp.Or(second&replayTagMask, uint64(1))
+
 	shard.mu.Lock()
 	defer shard.mu.Unlock()
 
-	shard.advance(nowMillis)
-	for index := range shard.buckets {
-		if replayBucketContains(shard.buckets[index], first, step) {
+	curEpoch := nowMillis / filter.bucketDurationMillis
+	if !shard.started {
+		shard.maxEpoch = curEpoch
+		shard.started = true
+	} else if curEpoch > shard.maxEpoch {
+		if curEpoch-shard.maxEpoch >= filter.windowBuckets {
+			clear(shard.sets)
+		}
+		shard.maxEpoch = curEpoch
+	}
+
+	effectiveEpoch16 := uint16(shard.maxEpoch)
+	window := uint16(filter.windowBuckets)
+	set := &shard.sets[setIdx]
+	emptyIdx := -1
+	oldestIdx := 0
+	oldestAge := uint16(0)
+	for i := range replaySetWays {
+		entry := set.entries[i]
+		if entry == 0 {
+			if emptyIdx < 0 {
+				emptyIdx = i
+			}
+			continue
+		}
+		age := effectiveEpoch16 - uint16(entry>>replayTagBits)
+		if age >= window {
+			set.entries[i] = 0
+			if emptyIdx < 0 {
+				emptyIdx = i
+			}
+			continue
+		}
+		if entry&replayTagMask == tag {
 			return true
 		}
+		if age > oldestAge {
+			oldestAge = age
+			oldestIdx = i
+		}
 	}
-	replayBucketAdd(shard.buckets[shard.current], first, step)
+
+	packed := (uint64(effectiveEpoch16) << replayTagBits) | tag
+	switch {
+	case emptyIdx >= 0:
+		set.entries[emptyIdx] = packed
+	case oldestAge > 0:
+		set.entries[oldestIdx] = packed
+	default:
+		set.entries[shard.evictCursor&(replaySetWays-1)] = packed
+		shard.evictCursor++
+	}
 	return false
 }
 
 // +checklocksignore
 func (filter *replayFilter) initialize() {
-	shardCount := parallelism.Workers(replayFilterWords)
-	wordsPerShard := (replayFilterWords + shardCount - 1) / shardCount
-	filter.shards = make([]replayShard, shardCount)
-	for shardIndex := range filter.shards {
-		for bucketIndex := range filter.shards[shardIndex].buckets {
-			filter.shards[shardIndex].buckets[bucketIndex] = make([]uint64, wordsPerShard)
-		}
+	if filter.entries <= 0 {
+		filter.entries = replayDefaultControlEntries
 	}
+	if filter.bucketDurationMillis == 0 {
+		filter.bucketDurationMillis = replayBucketDurationMillis
+	}
+	if filter.windowBuckets == 0 {
+		filter.windowBuckets = replayBucketCount
+	}
+	totalSets := nextPowerOfTwo(max(filter.entries/replaySetWays, 1))
+	shardCount := nextPowerOfTwo(max(parallelism.Workers(totalSets), 1))
+	if shardCount > totalSets {
+		shardCount = totalSets
+	}
+	setsPerShard := nextPowerOfTwo(max(totalSets/shardCount, 1))
+	filter.shards = make([]replayShard, shardCount)
+	for i := range filter.shards {
+		filter.shards[i].sets = make([]replaySet, setsPerShard)
+	}
+	filter.shardMask = uint64(shardCount - 1)
+	filter.shardShift = uint(bits.TrailingZeros64(uint64(shardCount)))
+	filter.setMask = uint64(setsPerShard - 1)
 }
 
-// +checklocks:shard.mu
-func (shard *replayShard) advance(nowMillis uint64) {
-	epoch := nowMillis / replayBucketDurationMillis
-	if !shard.started {
-		shard.epoch = epoch
-		shard.current = uint8(epoch % replayBucketCount)
-		shard.started = true
-		return
+func nextPowerOfTwo(v int) int {
+	if v <= 1 {
+		return 1
 	}
-	if epoch <= shard.epoch {
-		return
-	}
-
-	elapsed := epoch - shard.epoch
-	if elapsed >= replayBucketCount {
-		for index := range shard.buckets {
-			clear(shard.buckets[index])
-		}
-	} else {
-		for step := uint64(1); step <= elapsed; step++ {
-			clear(shard.buckets[(shard.epoch+step)%replayBucketCount])
-		}
-	}
-	shard.epoch = epoch
-	shard.current = uint8(epoch % replayBucketCount)
+	return 1 << bits.Len(uint(v-1))
 }
 
 func replayHashes(scope replayScope, id uint32, expiration uint64) (uint64, uint64) {
 	first := replayMix(expiration ^ uint64(id)*0x9e3779b97f4a7c15 ^ uint64(scope)*0x94d049bb133111eb)
-	return first, replayMix(first^0xd1b54a32d192ed03) | 1
+	second := replayMix(first ^ uint64(id)<<32 ^ 0xd1b54a32d192ed03)
+	return first, second
+}
+
+func replayTunnelDataHashes(id uint32, expiration uint64, payload []byte) (uint64, uint64) {
+	const tunnelDataDomain uint64 = 0x2545f4914f6cdd1d
+	acc := expiration ^ uint64(id)*0x9e3779b97f4a7c15 ^ tunnelDataDomain
+	if len(payload) >= 20 {
+		tunnelID := uint64(binary.BigEndian.Uint32(payload[0:4]))
+		ivLo := binary.BigEndian.Uint64(payload[4:12])
+		ivHi := binary.BigEndian.Uint64(payload[12:20])
+		acc ^= replayMix(tunnelID ^ ivLo)
+		first := replayMix(acc)
+		second := replayMix(first ^ ivHi ^ uint64(id)<<32 ^ 0xd1b54a32d192ed03)
+		return first, second
+	}
+	first := replayMix(acc)
+	return first, replayMix(first ^ 0xd1b54a32d192ed03)
 }
 
 func replayMix(value uint64) uint64 {
@@ -546,23 +693,4 @@ func replayMix(value uint64) uint64 {
 	value ^= value >> 27
 	value *= 0x94d049bb133111eb
 	return value ^ value>>31
-}
-
-func replayBucketContains(bucket []uint64, first, step uint64) bool {
-	bits := uint64(len(bucket) * 64)
-	for index := range uint64(replayFilterHashes) {
-		bit := (first + index*step) % bits
-		if bucket[bit/64]&(uint64(1)<<(bit&63)) == 0 {
-			return false
-		}
-	}
-	return true
-}
-
-func replayBucketAdd(bucket []uint64, first, step uint64) {
-	bits := uint64(len(bucket) * 64)
-	for index := range uint64(replayFilterHashes) {
-		bit := (first + index*step) % bits
-		bucket[bit/64] |= uint64(1) << (bit & 63)
-	}
 }

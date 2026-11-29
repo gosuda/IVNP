@@ -117,6 +117,7 @@ type BootstrapConfig struct {
 
 type TunnelPoolConfig = destination.TunnelPoolConfig
 type TunnelDirectionConfig = destination.TunnelDirectionConfig
+type BandwidthLimit = destination.BandwidthLimit
 type RemoteAuthKind = destination.RemoteAuthKind
 type RemoteLeaseSetAccess = destination.RemoteLeaseSetAccess
 
@@ -162,8 +163,11 @@ type DestinationConfig struct {
 	Tunnels TunnelPoolConfig
 	// NetworkTunnels overrides Tunnels for specific bound network names.
 	NetworkTunnels map[string]TunnelPoolConfig
-	PacketQueue    PacketQueueConfig
-	RemoteAccess   []RemoteLeaseSetAccess
+	// Bandwidth overrides per-destination TX/RX shaping. Nil inherits each
+	// bound network's Bandwidth policy.
+	Bandwidth    *BandwidthLimit
+	PacketQueue  PacketQueueConfig
+	RemoteAccess []RemoteLeaseSetAccess
 	// Networks names the RouterConfig.Networks entries this destination binds;
 	// each bound network gets its own endpoint over the same identity, so one
 	// destination address is reachable on every bound network. Empty binds the
@@ -446,6 +450,11 @@ func destinationSpec(cfg DestinationConfig) (destination.DestinationSpec, error)
 			return destination.DestinationSpec{}, err
 		}
 	}
+	if cfg.Bandwidth != nil {
+		if err := validateBandwidthLimit("Bandwidth", *cfg.Bandwidth); err != nil {
+			return destination.DestinationSpec{}, err
+		}
+	}
 	pq := cfg.PacketQueue
 	if pq == (PacketQueueConfig{}) {
 		pq = PacketQueueConfig{MaxPackets: 64, MaxBytes: 1 << 20}
@@ -512,7 +521,12 @@ func destinationSpec(cfg DestinationConfig) (destination.DestinationSpec, error)
 		}
 	}
 	pool := cfg.Tunnels
-	spec := destination.DestinationSpec{Local: cfg.Identity, Tunnels: &pool, Policy: destination.LeaseSetPolicy{Encrypted: cfg.Policy.Kind != DestinationPublicLS2, DialOnly: cfg.DialOnly, Secret: append([]byte(nil), cfg.Policy.Secret...), DHClients: append([][32]byte(nil), cfg.Policy.DHClients...), PSKClients: append([][32]byte(nil), cfg.Policy.PSKClients...)}, RemoteAccess: make([]RemoteLeaseSetAccess, len(cfg.RemoteAccess))}
+	var bandwidth *destination.BandwidthLimit
+	if cfg.Bandwidth != nil {
+		copied := *cfg.Bandwidth
+		bandwidth = &copied
+	}
+	spec := destination.DestinationSpec{Local: cfg.Identity, Tunnels: &pool, Bandwidth: bandwidth, Policy: destination.LeaseSetPolicy{Encrypted: cfg.Policy.Kind != DestinationPublicLS2, DialOnly: cfg.DialOnly, Secret: append([]byte(nil), cfg.Policy.Secret...), DHClients: append([][32]byte(nil), cfg.Policy.DHClients...), PSKClients: append([][32]byte(nil), cfg.Policy.PSKClients...)}, RemoteAccess: make([]RemoteLeaseSetAccess, len(cfg.RemoteAccess))}
 	for i, access := range cfg.RemoteAccess {
 		spec.RemoteAccess[i] = access
 		spec.RemoteAccess[i].Identity = append([]byte(nil), access.Identity...)

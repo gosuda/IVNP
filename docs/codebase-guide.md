@@ -160,7 +160,7 @@ L0 packages have zero internal dependencies and rely only on the Go standard lib
 - **`dataplane/internal/datagram/`**:
   - `datagram.go` & `modern.go`: `Raw` (18), `V1` (17), replay-resistant target-bound `V2` (19), and `V3` (20) codecs and verifiers.
 - **`dataplane/internal/router/`**:
-  - `router.go`, `network.go`, `control_queue.go`: I2NP expiration check, 64-shard time-bucketed Bloom `replayFilter`, `SocketRuntime` (`NativeSocketRuntime`), and two-tier bounded `ControlQueue`.
+  - `router.go`, `network.go`, `control_queue.go`: I2NP expiration check, isolated control and bulk 64-shard 8-way set-associative epoch-tagged replay caches, `SocketRuntime` (`NativeSocketRuntime`), and two-tier bounded `ControlQueue`.
   - `data_plane.go`, `destination.go`, `destination_bandwidth.go`, `prepared_routes.go`, `prepared_sender.go`: `DataPlane` coordinator, `GarlicReceiver` (including I2CP 10-byte gzip payload framing, zero-allocation stored-block fast path, and pooled `flate.Resetter` fallback), `DestinationSession`, token-bucket bandwidth limiter, and `PreparedRouteSender`.
   - `ntcp2_manager.go` & `ssu2_manager.go` (+ `ssu2_introduction.go`, `ssu2_setup_queue.go`, `ssu2_send_mutex.go`): Full transport connection managers, crossed-connection tie-breaking, SSU2 `setupQueue` vs. `authQueue` isolation, sub-second RTO deadline timer (`retransmitAndNextDue`), introducer relay management, and Fisher-Yates relay packet shuffling.
   - `session_sender.go`, `established_sender.go`, `delivery_forwarder.go`: Control-capable vs. established-only packet senders.

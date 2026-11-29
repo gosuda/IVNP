@@ -7,14 +7,23 @@ import (
 )
 
 // EncodedLen returns the size of p's streaming protocol wire representation.
-// It returns -1 when p cannot be represented on the wire.
+// It returns -1 when p cannot be represented on the wire within MaxPacketSize.
 func (p Packet) EncodedLen() int {
+	return p.EncodedLenWithLimit(MaxPacketSize)
+}
+
+// EncodedLenWithLimit returns the wire size of p bounded by maxPacketSize.
+// Nonpositive maxPacketSize defaults to MaxPacketSize.
+func (p Packet) EncodedLenWithLimit(maxPacketSize int) int {
+	if maxPacketSize <= 0 {
+		maxPacketSize = MaxPacketSize
+	}
 	nacksLen := len(p.NACKs)
 	if nacksLen%4 != 0 || nacksLen/4 > 255 || len(p.Options) > 0xffff {
 		return -1
 	}
 	encodedLen := HeaderLen + nacksLen + len(p.Options) + len(p.Payload)
-	if encodedLen > MaxPacketSize {
+	if encodedLen > maxPacketSize {
 		return -1
 	}
 	return encodedLen
@@ -23,7 +32,13 @@ func (p Packet) EncodedLen() int {
 // MarshalTo serializes p into dst using the i2pd streaming packet layout.
 // dst remains caller-owned, and the method does not allocate.
 func (p Packet) MarshalTo(dst []byte) (int, error) {
-	encodedLen := p.EncodedLen()
+	return p.MarshalToWithLimit(dst, MaxPacketSize)
+}
+
+// MarshalToWithLimit serializes p into dst bounded by maxPacketSize.
+// dst remains caller-owned, and the method does not allocate.
+func (p Packet) MarshalToWithLimit(dst []byte, maxPacketSize int) (int, error) {
+	encodedLen := p.EncodedLenWithLimit(maxPacketSize)
 	if encodedLen < HeaderLen {
 		return 0, ErrPacket
 	}

@@ -150,3 +150,69 @@ func testTunnelDataPayload() []byte {
 	payload[3] = 1
 	return payload
 }
+
+func TestServiceHighThroughputTunnelDataZeroFalsePositivesAndControlIsolation(t *testing.T) {
+	controlCount := 0
+	tunnelCount := 0
+	service := NewServiceWithConfig(Sinks{
+		TunnelData: func(foundation.I2NPMessage) error {
+			tunnelCount++
+			return nil
+		},
+		Control: testControlIngress(func(ControlMessage) error {
+			controlCount++
+			return nil
+		}),
+	}, ServiceConfig{ControlReplayEntries: 8192, BulkReplayEntries: 65536})
+
+	now := uint64(1_000_000)
+	controlPayload := make([]byte, 12)
+	controlMsg := foundation.I2NPMessage{
+		Header:  foundation.I2NPHeader{Type: foundation.I2NPDeliveryStatus, ID: 999, Expiration: now + 60_000},
+		Payload: controlPayload,
+	}
+	if err := service.HandleI2NP(controlMsg, now, false); err != nil {
+		t.Fatalf("initial control message: %v", err)
+	}
+
+	// Send 150,000 unique TunnelData messages (150 MiB equivalent) in the same
+	// timestamp bucket: must produce zero false-positive ErrDuplicate and must
+	// not evict the control replay entry.
+	payload := testTunnelDataPayload()
+	for i := uint32(1); i <= 150_000; i++ {
+		payload[4] = byte(i)
+		payload[5] = byte(i >> 8)
+		payload[6] = byte(i >> 16)
+		payload[7] = byte(i >> 24)
+		msg := foundation.I2NPMessage{
+			Header:  foundation.I2NPHeader{Type: foundation.I2NPTunnelData, ID: i, Expiration: now + 60_000},
+			Payload: payload,
+		}
+		if err := service.HandleI2NP(msg, now, false); err != nil {
+			t.Fatalf("TunnelData %d rejected: %v", i, err)
+		}
+	}
+	if tunnelCount != 150_000 {
+		t.Fatalf("tunnelCount = %d, want 150000", tunnelCount)
+	}
+	// Replaying the very last TunnelData message must still be caught.
+	lastMsg := foundation.I2NPMessage{
+		Header:  foundation.I2NPHeader{Type: foundation.I2NPTunnelData, ID: 150_000, Expiration: now + 60_000},
+		Payload: payload,
+	}
+	if err := service.HandleI2NP(lastMsg, now, false); !errors.Is(err, ErrDuplicate) {
+		t.Fatalf("replayed recent TunnelData = %v, want ErrDuplicate", err)
+	}
+	// Replaying the initial control message after 150k bulk packets must still be caught!
+	if err := service.HandleI2NP(controlMsg, now, false); !errors.Is(err, ErrDuplicate) {
+		t.Fatalf("replayed control message after bulk churn = %v, want ErrDuplicate", err)
+	}
+	if controlCount != 1 {
+		t.Fatalf("controlCount = %d, want 1", controlCount)
+	}
+}
+
+type testControlIngress func(ControlMessage) error
+
+func (f testControlIngress) Accepts(foundation.I2NPMessage) bool { return true }
+func (f testControlIngress) Enqueue(msg ControlMessage) error    { return f(msg) }

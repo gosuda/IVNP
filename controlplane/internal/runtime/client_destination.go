@@ -137,7 +137,7 @@ func (c clientDestinationController) CreateDestination(ctx context.Context, spec
 		}()
 	}
 
-	runtime, err := d.destinationFactory.create(name, local, durable, remotePolicies, spec.Policy.CryptoTypes, spec.Tunnels, spec.Policy.DialOnly)
+	runtime, err := d.destinationFactory.create(name, local, durable, remotePolicies, spec.Policy.CryptoTypes, spec.Tunnels, spec.Bandwidth, spec.Policy.DialOnly)
 	if err != nil {
 		return nil, err
 	}

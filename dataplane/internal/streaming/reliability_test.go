@@ -62,4 +62,26 @@ func TestCongestionWindowSlowStartAvoidanceAndLoss(t *testing.T) {
 	if got, want := fast.SlowStartThreshold(), uint16(8); got != want {
 		t.Fatalf("fast recovery ssthresh = %d, want %d", got, want)
 	}
+
+	gentle := NewCongestionWindowWithConfig(CongestionWindowConfig{
+		InitialWindow: 16,
+		MaxWindow:     512,
+		GentleBackoff: true,
+	})
+	gentle.Acknowledge(100)
+	if got := gentle.Window(); got != 116 {
+		t.Fatalf("gentle slow-start window = %d, want 116", got)
+	}
+	gentle.FastRecovery()
+	if got, want := gentle.Window(), uint16((116*7)/10); got != want {
+		t.Fatalf("gentle fast recovery window = %d, want %d", got, want)
+	}
+
+	steady := NewRTOEstimatorWithMin(time.Second, 50*time.Millisecond)
+	for range 64 {
+		steady.Observe(50 * time.Millisecond)
+	}
+	if got, minWant := steady.RTO(), 62*time.Millisecond; got < minWant {
+		t.Fatalf("steady-state 50ms RTO = %v, want >= %v to avoid spurious timeouts", got, minWant)
+	}
 }

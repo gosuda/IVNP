@@ -400,7 +400,16 @@ func (p destinationRequestPath) SendBlock(ctx context.Context, id uint32, block 
 	return p.tunnels.SendBlockPrepared(ctx, entry.Circuit, block)
 }
 
-func (f *destinationRuntimeFactory) create(name string, local *foundation.LocalDestination, policy *state.SecureStateEncryptedLeaseSetPolicy, remotePolicies []state.SecureStateRemoteELSAuthorization, requestedCrypto []uint16, requestedTunnels *destination.TunnelPoolConfig, dialOnly bool) (*destinationRuntime, error) {
+const unlimitedAdvertisedBandwidthBPS = 100 << 20 // 100 MiB/s ('X' router bandwidth tier)
+
+func effectiveAdvertisedBandwidth(cfg state.ConfigurationTunnel) int {
+	if cfg.DisableBandwidthLimit {
+		return unlimitedAdvertisedBandwidthBPS
+	}
+	return cmp.Or(cfg.BandwidthRateBytesPerSecond, 1<<20)
+}
+
+func (f *destinationRuntimeFactory) create(name string, local *foundation.LocalDestination, policy *state.SecureStateEncryptedLeaseSetPolicy, remotePolicies []state.SecureStateRemoteELSAuthorization, requestedCrypto []uint16, requestedTunnels *destination.TunnelPoolConfig, requestedBandwidth *destination.BandwidthLimit, dialOnly bool) (*destinationRuntime, error) {
 	createSelected := f == nil || local == nil || f.database == nil || f.service == nil || f.tunnels == nil || f.destinations == nil || f.replyKeys == nil || f.replySender == nil || f.transport == nil || f.profiles == nil || f.now == nil || f.clockNow == nil || f.garlicReceiver == nil || f.status == nil || f.buildReplies == nil || f.requests == nil
 	if !createSelected {
 		createSelected = f.publishers == nil
@@ -470,7 +479,7 @@ func (f *destinationRuntimeFactory) create(name string, local *foundation.LocalD
 		LocalRouter: f.localRouter, StaticPrivate: f.staticPrivate,
 		StaticKeyLookup: tunnel.NewNetDBBuildStaticKeyLookup(f.database.Routers()),
 		Bandwidth: func(tunnel.ShortBuildRequest) uint32 {
-			return uint32(f.cfg.Tunnel.BandwidthRateBytesPerSecond / 1024)
+			return uint32(effectiveAdvertisedBandwidth(f.cfg.Tunnel) / 1024)
 		},
 		LocalDelivery: func(message foundation.I2NPMessage) error { return f.service.HandleI2NP(message, f.now(), false) },
 		Now:           f.now, MaxPending: buildPending, Profiles: profiles, Logger: f.logger, Metrics: f.metrics,
@@ -570,23 +579,40 @@ func (f *destinationRuntimeFactory) create(name string, local *foundation.LocalD
 		return nil, err
 	}
 	defer releaseRemoteELSContexts(remoteELS)
-	rate, burst := f.cfg.Tunnel.BandwidthRateBytesPerSecond, f.cfg.Tunnel.BandwidthBurstBytes
-
-	rate = cmp.Or(rate, 1<<20)
-
-	burst = cmp.Or(burst, 2<<20)
-
-	bandwidth, err := dataplane.RouterNewDestinationBandwidthLimiter(dataplane.RouterDestinationBandwidthConfig{
-		RateBytesPerSecond: uint64(rate), BurstBytes: uint64(burst), Now: f.clockNow,
-	})
-	if err != nil {
-		return nil, err
+	var txBandwidth, rxBandwidth *dataplane.RouterDestinationBandwidthLimiter
+	unlimited := f.cfg.Tunnel.DisableBandwidthLimit
+	rate := uint64(max(f.cfg.Tunnel.BandwidthRateBytesPerSecond, 0))
+	burst := uint64(max(f.cfg.Tunnel.BandwidthBurstBytes, 0))
+	if requestedBandwidth != nil {
+		if requestedBandwidth.Unlimited {
+			unlimited = true
+		} else if requestedBandwidth.RateBytesPerSecond > 0 {
+			unlimited = false
+			rate = requestedBandwidth.RateBytesPerSecond
+			burst = requestedBandwidth.BurstBytes
+		}
+	}
+	if !unlimited {
+		rate = cmp.Or(rate, uint64(1<<20))
+		burst = cmp.Or(burst, min(max(rate*2, uint64(1<<10)), uint64(1<<30)))
+		txBandwidth, err = dataplane.RouterNewDestinationBandwidthLimiter(dataplane.RouterDestinationBandwidthConfig{
+			RateBytesPerSecond: rate, BurstBytes: burst, Now: f.clockNow,
+		})
+		if err != nil {
+			return nil, err
+		}
+		rxBandwidth, err = dataplane.RouterNewDestinationBandwidthLimiter(dataplane.RouterDestinationBandwidthConfig{
+			RateBytesPerSecond: rate, BurstBytes: burst, Now: f.clockNow,
+		})
+		if err != nil {
+			return nil, err
+		}
 	}
 	sender, err := router.NewStreamingTunnelSender(router.StreamingTunnelSenderConfig{
 		Owner: owner, LocalRouter: f.localRouter, PrepareTunnel: f.prepareTunnel, AwaitControl: f.awaitControl,
 		Database: f.database, Requests: requests, Ratchet: ratchet, RemoteELS: remoteELS,
 		Tunnels: f.tunnels, Pool: pool, SeedRouterInfo: f.seedRouterInfo,
-		Now: f.now, NextID: randomMessageID, Limiter: bandwidth, Metrics: f.metrics, Logger: f.logger,
+		Now: f.now, NextID: randomMessageID, Limiter: txBandwidth, Metrics: f.metrics, Logger: f.logger,
 	})
 	if err != nil {
 		return nil, err
@@ -645,7 +671,7 @@ func (f *destinationRuntimeFactory) create(name string, local *foundation.LocalD
 		},
 	}
 
-	runtime = &destinationRuntime{name: name, local: local, ratchet: ratchet, pool: pool, profiles: profiles, build: build, maintainer: maintainer, health: health, requests: requests, publisher: published, tunnels: f.tunnels, sender: sender, bandwidth: bandwidth, now: f.now}
+	runtime = &destinationRuntime{name: name, local: local, ratchet: ratchet, pool: pool, profiles: profiles, build: build, maintainer: maintainer, health: health, requests: requests, publisher: published, tunnels: f.tunnels, sender: sender, bandwidth: txBandwidth, rxBandwidth: rxBandwidth, now: f.now}
 	runtime.requestPath = requestPath
 	runtime.unregister = append(runtime.unregister,
 		f.buildReplies.register(build),
@@ -654,15 +680,23 @@ func (f *destinationRuntimeFactory) create(name string, local *foundation.LocalD
 		f.status.Register(published),
 		f.publishers.register(published),
 	)
-	removeGarlic, registerErr := f.garlicReceiver.RegisterDestination(owner, dataplane.RouterGarlicDestination{Ratchet: ratchet, ReserveRatchetReply: sender.ReserveRatchetReply, Limiter: bandwidth})
+	removeGarlic, registerErr := f.garlicReceiver.RegisterDestination(owner, dataplane.RouterGarlicDestination{Ratchet: ratchet, ReserveRatchetReply: sender.ReserveRatchetReply, Limiter: rxBandwidth})
 	if registerErr != nil {
 		runtime.release()
 		releaseDestination, releaseRatchet = false, false
 		return nil, registerErr
 	}
 	runtime.unregister = append(runtime.unregister, removeGarlic)
+	streamingCfg := dataplane.StreamingTunnelTunnelNetworkConfig{
+		Destination:       local,
+		Sender:            sender,
+		HandshakeObserver: sender,
+	}
+	if !requirePublicPeerAddresses(f.cfg.Network) {
+		streamingCfg.Profile = dataplane.StreamingTunnelDedicatedProfile()
+	}
 	session, createErr := f.destinations.Create(dataplane.RouterDestinationSessionConfig{
-		Streaming: dataplane.StreamingTunnelTunnelNetworkConfig{Destination: local, Sender: sender, HandshakeObserver: sender}, Default: name == "default", Release: runtime.release,
+		Streaming: streamingCfg, Default: name == "default", Release: runtime.release,
 	})
 	if createErr != nil {
 		runtime.release()
@@ -768,7 +802,7 @@ func (d *Controller) CreateDestination(ctx context.Context, name string, policy 
 	d.mu.Unlock()
 	clear(encoded)
 
-	runtime, err := d.destinationFactory.create(name, destination, durable, nil, nil, nil, false)
+	runtime, err := d.destinationFactory.create(name, destination, durable, nil, nil, nil, nil, false)
 	if err != nil {
 		d.mu.Lock()
 		rollbackErr := d.store.Save(previous)

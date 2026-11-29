@@ -137,6 +137,7 @@ type Tunnel struct {
 	ProbeFailureThreshold       int
 	BandwidthRateBytesPerSecond int
 	BandwidthBurstBytes         int
+	DisableBandwidthLimit       bool
 }
 
 // State sets storage limits for persistent destination state.
@@ -553,6 +554,9 @@ func applyNetworkProfile(operating *Operating, profile NetworkProfile) error {
 		operating.Tunnel.MaintenanceInterval = 5 * time.Second
 		operating.Tunnel.ProbeTimeout = 10 * time.Second
 		operating.Tunnel.ProbeFailureThreshold = 2
+		operating.Tunnel.BandwidthRateBytesPerSecond = 0
+		operating.Tunnel.BandwidthBurstBytes = 0
+		operating.Tunnel.DisableBandwidthLimit = true
 		operating.Reseed.Enabled = false
 		operating.Reseed.PriorityEndpoints = nil
 		operating.Reseed.Endpoints = nil
@@ -586,6 +590,9 @@ func applyNetworkProfile(operating *Operating, profile NetworkProfile) error {
 		operating.Tunnel.MaintenanceInterval = 3 * time.Second
 		operating.Tunnel.ProbeTimeout = 5 * time.Second
 		operating.Tunnel.ProbeFailureThreshold = 2
+		operating.Tunnel.BandwidthRateBytesPerSecond = 0
+		operating.Tunnel.BandwidthBurstBytes = 0
+		operating.Tunnel.DisableBandwidthLimit = true
 		operating.Reseed.Enabled = false
 		operating.Reseed.PriorityEndpoints = nil
 		operating.Reseed.Endpoints = nil
@@ -625,6 +632,9 @@ func applyNetworkProfile(operating *Operating, profile NetworkProfile) error {
 		operating.Tunnel.MaintenanceInterval = 5 * time.Second
 		operating.Tunnel.ProbeTimeout = 10 * time.Second
 		operating.Tunnel.ProbeFailureThreshold = 2
+		operating.Tunnel.BandwidthRateBytesPerSecond = 0
+		operating.Tunnel.BandwidthBurstBytes = 0
+		operating.Tunnel.DisableBandwidthLimit = true
 		operating.Reseed.Enabled = false
 		operating.Reseed.PriorityEndpoints = nil
 		operating.Reseed.Endpoints = nil
@@ -981,8 +991,6 @@ func applyTunnel(operating *Operating, values map[entryKey]string) error {
 		{"client_outbound_target", &tunnel.ClientOutboundTarget, 1, 16},
 		{"client_pool_capacity", &tunnel.ClientPoolCapacity, 2, 64},
 		{"build_pending_capacity", &tunnel.BuildPendingCapacity, 1, 256},
-		{"bandwidth_rate_bytes_per_second", &tunnel.BandwidthRateBytesPerSecond, 1 << 10, 1 << 30},
-		{"bandwidth_burst_bytes", &tunnel.BandwidthBurstBytes, 1 << 10, 1 << 30},
 		{"probe_failure_threshold", &tunnel.ProbeFailureThreshold, 1, 255},
 	} {
 		if value, ok := valueOf(values, "tunnel", setting.key); ok {
@@ -992,6 +1000,39 @@ func applyTunnel(operating *Operating, values map[entryKey]string) error {
 			}
 			*setting.dst = int(parsed)
 		}
+	}
+	if value, ok := valueOf(values, "tunnel", "bandwidth_rate_bytes_per_second"); ok {
+		trimmed := strings.ToLower(strings.TrimSpace(value))
+		if trimmed == "0" || trimmed == "unlimited" {
+			tunnel.DisableBandwidthLimit = true
+			tunnel.BandwidthRateBytesPerSecond = 0
+			tunnel.BandwidthBurstBytes = 0
+		} else {
+			parsed, err := parseUint(value, 1<<10, 1<<30)
+			if err != nil {
+				return invalid("tunnel", "bandwidth_rate_bytes_per_second")
+			}
+			tunnel.DisableBandwidthLimit = false
+			tunnel.BandwidthRateBytesPerSecond = int(parsed)
+		}
+	}
+	if value, ok := valueOf(values, "tunnel", "bandwidth_burst_bytes"); ok {
+		trimmed := strings.ToLower(strings.TrimSpace(value))
+		if trimmed == "0" || trimmed == "unlimited" {
+			if !tunnel.DisableBandwidthLimit {
+				return invalid("tunnel", "bandwidth_burst_bytes")
+			}
+			tunnel.BandwidthBurstBytes = 0
+		} else {
+			parsed, err := parseUint(value, 1<<10, 1<<30)
+			if err != nil {
+				return invalid("tunnel", "bandwidth_burst_bytes")
+			}
+			tunnel.BandwidthBurstBytes = int(parsed)
+		}
+	}
+	if !tunnel.DisableBandwidthLimit && tunnel.BandwidthRateBytesPerSecond > 0 && tunnel.BandwidthBurstBytes == 0 {
+		tunnel.BandwidthBurstBytes = min(max(tunnel.BandwidthRateBytesPerSecond*2, 1<<10), 1<<30)
 	}
 	for _, setting := range []struct {
 		key string

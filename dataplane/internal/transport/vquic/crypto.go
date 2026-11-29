@@ -52,13 +52,17 @@ const (
 
 // PacketCipher protects one QUIC packet number space (Initial, Handshake, or 1-RTT)
 // using RFC 9001 AEAD packet protection and RFC 9001 Section 5.4 header protection.
+// A PacketCipher instance is not safe for concurrent use without external locking.
 type PacketCipher struct {
 	kind     hpKind
 	secret   [32]byte
 	aead     cipher.AEAD
 	iv       [12]byte
+	nonce    [12]byte
 	hpBlock  cipher.Block
 	hpKey    [32]byte
+	hpIn     [16]byte
+	hpOut    [16]byte
 	keyPhase bool
 }
 
@@ -85,11 +89,11 @@ func DeriveInitialCiphers(dcid []byte) (clientCipher, serverCipher *PacketCipher
 	var cSec, sSec [32]byte
 	copy(cSec[:], clientSecret)
 	copy(sSec[:], serverSecret)
-	clientCipher, err = newAESInitialCipher(cSec)
+	clientCipher, err = NewAESPacketCipher(cSec, false)
 	if err != nil {
 		return nil, nil, err
 	}
-	serverCipher, err = newAESInitialCipher(sSec)
+	serverCipher, err = NewAESPacketCipher(sSec, false)
 	if err != nil {
 		clientCipher.Wipe()
 		return nil, nil, err
@@ -97,43 +101,61 @@ func DeriveInitialCiphers(dcid []byte) (clientCipher, serverCipher *PacketCipher
 	return clientCipher, serverCipher, nil
 }
 
-func newAESInitialCipher(secret [32]byte) (*PacketCipher, error) {
-	key, err := veil.HKDFExpandLabel(secret[:], "quic key", nil, 16)
-	if err != nil {
-		return nil, err
+// NewPacketCipher creates a Handshake or 1-RTT PacketCipher matching suite
+// (TLS_AES_128_GCM_SHA256 or TLS_CHACHA20_POLY1305_SHA256).
+func NewPacketCipher(suite uint16, secret [32]byte, keyPhase bool) (*PacketCipher, error) {
+	if suite == veil.CipherSuiteAES128GCM {
+		return NewAESPacketCipher(secret, keyPhase)
 	}
-	defer clear(key)
-	iv, err := veil.HKDFExpandLabel(secret[:], "quic iv", nil, 12)
-	if err != nil {
-		return nil, err
-	}
-	defer clear(iv)
+	return NewChaChaPacketCipher(secret, keyPhase)
+}
+
+// NewAESPacketCipher creates an RFC 9001 AES-128-GCM + AES-128-ECB HP cipher
+// for Initial, Handshake, or 1-RTT packet protection.
+func NewAESPacketCipher(secret [32]byte, keyPhase bool) (*PacketCipher, error) {
+	c := &PacketCipher{kind: hpAESECB, keyPhase: keyPhase}
 	hp, err := veil.HKDFExpandLabel(secret[:], "quic hp", nil, 16)
 	if err != nil {
 		return nil, err
 	}
-	defer clear(hp)
+	copy(c.hpKey[:16], hp)
+	clear(hp)
+	hpBlock, err := aes.NewCipher(c.hpKey[:16])
+	if err != nil {
+		clear(c.hpKey[:])
+		return nil, err
+	}
+	c.hpBlock = hpBlock
+	if err = c.installAESPacketKey(secret); err != nil {
+		clear(c.hpKey[:])
+		return nil, err
+	}
+	return c, nil
+}
 
+func (c *PacketCipher) installAESPacketKey(secret [32]byte) error {
+	key, err := veil.HKDFExpandLabel(secret[:], "quic key", nil, 16)
+	if err != nil {
+		return err
+	}
+	defer clear(key)
+	iv, err := veil.HKDFExpandLabel(secret[:], "quic iv", nil, 12)
+	if err != nil {
+		return err
+	}
+	defer clear(iv)
 	block, err := aes.NewCipher(key)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	aead, err := cipher.NewGCM(block)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	hpBlock, err := aes.NewCipher(hp)
-	if err != nil {
-		return nil, err
-	}
-	c := &PacketCipher{
-		kind:    hpAESECB,
-		secret:  secret,
-		aead:    aead,
-		hpBlock: hpBlock,
-	}
+	c.secret = secret
+	c.aead = aead
 	copy(c.iv[:], iv)
-	return c, nil
+	return nil
 }
 
 // NewChaChaPacketCipher creates an RFC 9001 ChaCha20-Poly1305 + ChaCha20 HP cipher
@@ -177,7 +199,7 @@ func (c *PacketCipher) installChaChaPacketKey(secret [32]byte) error {
 // NextKeyPhase derives the next RFC 9001 Section 6.1 1-RTT cipher with flipped
 // Key Phase bit while keeping the fixed header protection key unchanged.
 func (c *PacketCipher) NextKeyPhase() (*PacketCipher, error) {
-	if c == nil || c.kind != hpChaCha20 {
+	if c == nil || (c.kind != hpChaCha20 && c.kind != hpAESECB) {
 		return nil, ErrDecryptFailed
 	}
 	nextBytes, err := veil.HKDFExpandLabel(c.secret[:], "quic ku", nil, 32)
@@ -188,9 +210,17 @@ func (c *PacketCipher) NextKeyPhase() (*PacketCipher, error) {
 	var nextSecret [32]byte
 	copy(nextSecret[:], nextBytes)
 	next := &PacketCipher{
-		kind:     hpChaCha20,
+		kind:     c.kind,
+		hpBlock:  c.hpBlock,
 		hpKey:    c.hpKey,
 		keyPhase: !c.keyPhase,
+	}
+	if c.kind == hpAESECB {
+		if err = next.installAESPacketKey(nextSecret); err != nil {
+			clear(next.hpKey[:])
+			return nil, err
+		}
+		return next, nil
 	}
 	if err = next.installChaChaPacketKey(nextSecret); err != nil {
 		clear(next.hpKey[:])
@@ -212,9 +242,9 @@ func (c *PacketCipher) HeaderMask(sample [HeaderSampleBytes]byte) ([5]byte, erro
 		if c.hpBlock == nil {
 			return mask, ErrClosed
 		}
-		var block [16]byte
-		c.hpBlock.Encrypt(block[:], sample[:])
-		copy(mask[:], block[:5])
+		c.hpIn = sample
+		c.hpBlock.Encrypt(c.hpOut[:], c.hpIn[:])
+		copy(mask[:], c.hpOut[:5])
 		return mask, nil
 	}
 	counter := binary.LittleEndian.Uint32(sample[0:4])
@@ -227,21 +257,23 @@ func (c *PacketCipher) HeaderMask(sample [HeaderSampleBytes]byte) ([5]byte, erro
 	return mask, nil
 }
 
-func (c *PacketCipher) packetNonce(pn uint64) [12]byte {
-	var nonce [12]byte
-	copy(nonce[:], c.iv[:])
-	var pnBuf [8]byte
-	binary.BigEndian.PutUint64(pnBuf[:], pn)
-	for i := range 8 {
-		nonce[4+i] ^= pnBuf[i]
-	}
-	return nonce
+func (c *PacketCipher) fillPacketNonce(pn uint64) []byte {
+	copy(c.nonce[:], c.iv[:])
+	c.nonce[4] ^= byte(pn >> 56)
+	c.nonce[5] ^= byte(pn >> 48)
+	c.nonce[6] ^= byte(pn >> 40)
+	c.nonce[7] ^= byte(pn >> 32)
+	c.nonce[8] ^= byte(pn >> 24)
+	c.nonce[9] ^= byte(pn >> 16)
+	c.nonce[10] ^= byte(pn >> 8)
+	c.nonce[11] ^= byte(pn)
+	return c.nonce[:]
 }
 
 // SealPayload seals plaintext into dst under pn with aad as associated data.
 func (c *PacketCipher) SealPayload(dst []byte, pn uint64, aad, plaintext []byte) []byte {
-	nonce := c.packetNonce(pn)
-	return c.aead.Seal(dst, nonce[:], plaintext, aad)
+	nonce := c.fillPacketNonce(pn)
+	return c.aead.Seal(dst, nonce, plaintext, aad)
 }
 
 // OpenPayload opens ciphertext into dst under pn with aad as associated data.
@@ -249,8 +281,8 @@ func (c *PacketCipher) OpenPayload(dst []byte, pn uint64, aad, ciphertext []byte
 	if c == nil || c.aead == nil {
 		return nil, ErrClosed
 	}
-	nonce := c.packetNonce(pn)
-	opened, err := c.aead.Open(dst, nonce[:], ciphertext, aad)
+	nonce := c.fillPacketNonce(pn)
+	opened, err := c.aead.Open(dst, nonce, ciphertext, aad)
 	if err != nil {
 		return nil, ErrDecryptFailed
 	}
@@ -264,5 +296,8 @@ func (c *PacketCipher) Wipe() {
 	}
 	clear(c.secret[:])
 	clear(c.iv[:])
+	clear(c.nonce[:])
 	clear(c.hpKey[:])
+	clear(c.hpIn[:])
+	clear(c.hpOut[:])
 }

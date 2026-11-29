@@ -1241,3 +1241,266 @@ func TestWriteClampsPayloadWhenNACKsReachPeerMaxPayloadSize(t *testing.T) {
 		}
 	}
 }
+
+func newProfileTunnelNetwork(t *testing.T, fabric TunnelSender, profile StreamingProfile) *TunnelNetwork {
+	t.Helper()
+	dest, err := foundation.GenerateLegacyLocalDestination()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(dest.ReleaseSensitive)
+	netw, err := NewTunnelNetwork(TunnelNetworkConfig{
+		Destination:     dest,
+		Sender:          fabric,
+		RetransmitAfter: 200 * time.Millisecond,
+		MaxRetries:      8,
+		Profile:         profile,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = netw.Close() })
+	return netw
+}
+
+type profileFabric struct {
+	mu              sync.Mutex
+	networks        map[foundation.Hash]*TunnelNetwork
+	maxPacketBytes  int
+	maxPayloadBytes int
+	dataPackets     int
+	bareACKs        int
+	delayReqCount   int
+	delaySeen       chan struct{}
+}
+
+func (f *profileFabric) SendTunnel(ctx context.Context, delivery Delivery) error {
+	pkt, err := dataplanestreaming.ParseWithLimit(delivery.Payload, dataplanestreaming.MaxExtendedPacketSize)
+	if err != nil {
+		return err
+	}
+	f.mu.Lock()
+	if len(delivery.Payload) > f.maxPacketBytes {
+		f.maxPacketBytes = len(delivery.Payload)
+	}
+	if pkt.Sequence != 0 && len(pkt.Payload) > 0 {
+		f.dataPackets++
+		if len(pkt.Payload) > f.maxPayloadBytes {
+			f.maxPayloadBytes = len(pkt.Payload)
+		}
+	}
+	if pkt.Sequence == 0 && len(pkt.Payload) == 0 && pkt.Flags&FlagSynchronize == 0 {
+		f.bareACKs++
+	}
+	if pkt.Flags&FlagDelayRequested != 0 {
+		f.delayReqCount++
+		if f.delaySeen != nil {
+			select {
+			case f.delaySeen <- struct{}{}:
+			default:
+			}
+		}
+	}
+	target := f.networks[delivery.To]
+	f.mu.Unlock()
+	if target == nil {
+		return ErrTunnelDestination
+	}
+	return target.HandleDelivery(ctx, delivery)
+}
+
+func TestDedicatedStreamingProfileNegotiates15KiBMSSAndCoalescesACKs(t *testing.T) {
+	fabric := &profileFabric{networks: make(map[foundation.Hash]*TunnelNetwork)}
+	client := newProfileTunnelNetwork(t, fabric, DedicatedStreamingProfile())
+	server := newProfileTunnelNetwork(t, fabric, DedicatedStreamingProfile())
+	fabric.networks[client.localHash] = client
+	fabric.networks[server.localHash] = server
+
+	listener, err := server.ListenI2P(context.Background(), ":8080")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		conn, acceptErr := listener.Accept()
+		if acceptErr == nil {
+			accepted <- conn
+		}
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	outConn, err := client.DialI2P(ctx, server.B32()+":8080")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer outConn.Close()
+	inConn := <-accepted
+	defer inConn.Close()
+
+	want := bytes.Repeat([]byte("ivnp-dedicated-15k-mss-"), 24*1024)
+	done := make(chan error, 1)
+	go func() {
+		_, writeErr := outConn.Write(want)
+		done <- writeErr
+	}()
+
+	got := make([]byte, len(want))
+	if _, err := io.ReadFull(inConn, got); err != nil {
+		t.Fatalf("ReadFull: %v", err)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatal("payload mismatch")
+	}
+
+	fabric.mu.Lock()
+	defer fabric.mu.Unlock()
+	wantPayload := dataplanestreaming.MaxExtendedPacketSize - HeaderLen
+	if fabric.maxPayloadBytes != wantPayload {
+		t.Fatalf("negotiated dedicated payload MSS = %d, want %d", fabric.maxPayloadBytes, wantPayload)
+	}
+	if fabric.maxPacketBytes != dataplanestreaming.MaxExtendedPacketSize {
+		t.Fatalf("max wire packet = %d, want %d", fabric.maxPacketBytes, dataplanestreaming.MaxExtendedPacketSize)
+	}
+	if fabric.bareACKs >= fabric.dataPackets/2 {
+		t.Fatalf("delayed ACK did not coalesce: bareACKs=%d dataPackets=%d", fabric.bareACKs, fabric.dataPackets)
+	}
+}
+
+func TestDedicatedStreamingProfileInteropsWithPublic3KiBPeer(t *testing.T) {
+	fabric := &profileFabric{networks: make(map[foundation.Hash]*TunnelNetwork)}
+	dedicated := newProfileTunnelNetwork(t, fabric, DedicatedStreamingProfile())
+	public := newProfileTunnelNetwork(t, fabric, StreamingProfile{})
+	fabric.networks[dedicated.localHash] = dedicated
+	fabric.networks[public.localHash] = public
+
+	listener, err := public.ListenI2P(context.Background(), ":8081")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		conn, acceptErr := listener.Accept()
+		if acceptErr == nil {
+			accepted <- conn
+		}
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	outConn, err := dedicated.DialI2P(ctx, public.B32()+":8081")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer outConn.Close()
+	inConn := <-accepted
+	defer inConn.Close()
+
+	want := bytes.Repeat([]byte("public-interop-"), 4096)
+	done := make(chan error, 1)
+	go func() {
+		_, writeErr := outConn.Write(want)
+		done <- writeErr
+	}()
+
+	got := make([]byte, len(want))
+	if _, err := io.ReadFull(inConn, got); err != nil {
+		t.Fatalf("ReadFull: %v", err)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatal("payload mismatch")
+	}
+
+	fabric.mu.Lock()
+	defer fabric.mu.Unlock()
+	if fabric.maxPacketBytes > MaxPacketSize {
+		t.Fatalf("dedicated->public exceeded public MaxPacketSize: got %d, want <= %d", fabric.maxPacketBytes, MaxPacketSize)
+	}
+	if fabric.maxPayloadBytes != localMaxPayloadSize {
+		t.Fatalf("dedicated->public negotiated payload MSS = %d, want %d", fabric.maxPayloadBytes, localMaxPayloadSize)
+	}
+}
+
+func TestDedicatedStreamingProfileSoftBackpressureAvoidsReset(t *testing.T) {
+	fabric := &profileFabric{
+		networks:  make(map[foundation.Hash]*TunnelNetwork),
+		delaySeen: make(chan struct{}, 1),
+	}
+	senderProfile := DedicatedStreamingProfile()
+	senderProfile.MinRTO = 10 * time.Millisecond
+	receiverProfile := DedicatedStreamingProfile()
+	receiverProfile.ReadQueue = 4
+
+	client := newProfileTunnelNetwork(t, fabric, senderProfile)
+	server := newProfileTunnelNetwork(t, fabric, receiverProfile)
+	fabric.networks[client.localHash] = client
+	fabric.networks[server.localHash] = server
+
+	listener, err := server.ListenI2P(context.Background(), ":8082")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		conn, acceptErr := listener.Accept()
+		if acceptErr == nil {
+			accepted <- conn
+		}
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	outConn, err := client.DialI2P(ctx, server.B32()+":8082")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer outConn.Close()
+	inConn := <-accepted
+	defer inConn.Close()
+
+	// Write enough packets to fill the 4-slot ReadQueue before the reader starts
+	// draining; SoftBackpressure must emit FlagDelayRequested instead of tearing
+	// down the stream with RESET.
+	want := bytes.Repeat([]byte("soft-backpressure-"), 12*1024)
+	done := make(chan error, 1)
+	go func() {
+		_, writeErr := outConn.Write(want)
+		done <- writeErr
+	}()
+
+	select {
+	case <-fabric.delaySeen:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for FlagDelayRequested backpressure signal")
+	}
+
+	got := make([]byte, len(want))
+	if _, readErr := io.ReadFull(inConn, got); readErr != nil {
+		t.Fatalf("ReadFull failed after backpressure (soft backpressure should avoid RESET): %v", readErr)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatal("payload mismatch under soft backpressure")
+	}
+
+	fabric.mu.Lock()
+	delayReqs := fabric.delayReqCount
+	fabric.mu.Unlock()
+	if delayReqs == 0 {
+		t.Fatal("expected at least one FlagDelayRequested backpressure signal")
+	}
+}

@@ -16,10 +16,10 @@ import (
 const (
 	tlsRecordHeaderLen  = 5
 	maxRecordPlaintext  = 16384
+	maxAppRecordPayload = maxRecordPlaintext - 1 // 16383 bytes plaintext + 1 byte inner content type
 	maxRecordCiphertext = maxRecordPlaintext + 256
 	aeadTagLen          = 16
-	frameHeaderLen      = 4
-	maxFrameChunk       = 15872
+	frameHeaderLen      = 3 // Type(1B) || Len(2B, BE)
 	maxAssembledFrame   = 65535
 )
 
@@ -28,8 +28,6 @@ const (
 	FrameRouterInfo uint8 = 0x02
 	FrameKeepalive  uint8 = 0x03
 	FrameClose      uint8 = 0x04
-
-	frameFlagMore uint8 = 0x01
 )
 
 var (
@@ -47,6 +45,7 @@ type TrafficCipher struct {
 	secret [32]byte
 	aead   cipher.AEAD
 	iv     [12]byte
+	nonce  [12]byte
 	seq    uint64
 }
 
@@ -105,22 +104,27 @@ func (c *TrafficCipher) Wipe() {
 	}
 	clear(c.secret[:])
 	clear(c.iv[:])
+	clear(c.nonce[:])
 	c.seq = 0
 }
 
-func (c *TrafficCipher) nextNonce() [12]byte {
-	var nonce [12]byte
-	copy(nonce[:], c.iv[:])
-	var seqBuf [8]byte
-	binary.BigEndian.PutUint64(seqBuf[:], c.seq)
-	for i := range 8 {
-		nonce[4+i] ^= seqBuf[i]
-	}
+func (c *TrafficCipher) fillNextNonce() []byte {
+	copy(c.nonce[:], c.iv[:])
+	seq := c.seq
 	c.seq++
-	return nonce
+	c.nonce[4] ^= byte(seq >> 56)
+	c.nonce[5] ^= byte(seq >> 48)
+	c.nonce[6] ^= byte(seq >> 40)
+	c.nonce[7] ^= byte(seq >> 32)
+	c.nonce[8] ^= byte(seq >> 24)
+	c.nonce[9] ^= byte(seq >> 16)
+	c.nonce[10] ^= byte(seq >> 8)
+	c.nonce[11] ^= byte(seq)
+	return c.nonce[:]
 }
 
-// SealRecord appends a complete encrypted TLS 1.3 ApplicationData record to dst.
+// SealRecord appends a complete encrypted TLS 1.3 ApplicationData record to dst
+// using in-place AEAD encryption with zero heap allocations when dst has capacity.
 func (c *TrafficCipher) SealRecord(dst []byte, innerType uint8, plaintext []byte, padLen int) ([]byte, error) {
 	if c == nil || c.aead == nil {
 		return nil, ErrClosed
@@ -130,17 +134,62 @@ func (c *TrafficCipher) SealRecord(dst []byte, innerType uint8, plaintext []byte
 		return nil, ErrRecord
 	}
 	cipherLen := innerLen + aeadTagLen
+	need := tlsRecordHeaderLen + cipherLen
 	start := len(dst)
-	dst = append(dst, veil.TLSRecordApplicationData, 0x03, 0x03, byte(cipherLen>>8), byte(cipherLen))
-	var header [tlsRecordHeaderLen]byte
-	copy(header[:], dst[start:start+tlsRecordHeaderLen])
+	if cap(dst)-start < need {
+		grown := make([]byte, start+need)
+		copy(grown, dst)
+		dst = grown
+	} else {
+		dst = dst[:start+need]
+	}
+	hdr := dst[start : start+tlsRecordHeaderLen]
+	hdr[0] = veil.TLSRecordApplicationData
+	hdr[1] = 0x03
+	hdr[2] = 0x03
+	hdr[3] = byte(cipherLen >> 8)
+	hdr[4] = byte(cipherLen)
 
-	inner := make([]byte, innerLen)
-	copy(inner, plaintext)
-	inner[len(plaintext)] = innerType
-	nonce := c.nextNonce()
-	dst = c.aead.Seal(dst, nonce[:], inner, header[:])
+	body := dst[start+tlsRecordHeaderLen : start+tlsRecordHeaderLen+innerLen]
+	copy(body, plaintext)
+	body[len(plaintext)] = innerType
+	if padLen > 0 {
+		clear(body[len(plaintext)+1:])
+	}
+	nonce := c.fillNextNonce()
+	c.aead.Seal(body[:0], nonce, body, hdr)
 	return dst, nil
+}
+
+// SealRecordInPlace seals plaintext already placed at buf[tlsRecordHeaderLen : tlsRecordHeaderLen+plainLen]
+// directly in place, writing the 5-byte TLS 1.3 record header at buf[0:5] and the
+// 1-byte inner content type + 16-byte AEAD tag immediately following the plaintext.
+func (c *TrafficCipher) SealRecordInPlace(buf []byte, plainLen int, innerType uint8) ([]byte, error) {
+	if c == nil || c.aead == nil {
+		return nil, ErrClosed
+	}
+	innerLen := plainLen + 1
+	if plainLen < 0 || innerLen > maxRecordPlaintext {
+		return nil, ErrRecord
+	}
+	cipherLen := innerLen + aeadTagLen
+	total := tlsRecordHeaderLen + cipherLen
+	if cap(buf) < total {
+		return nil, ErrRecord
+	}
+	rec := buf[:total]
+	hdr := rec[:tlsRecordHeaderLen]
+	hdr[0] = veil.TLSRecordApplicationData
+	hdr[1] = 0x03
+	hdr[2] = 0x03
+	hdr[3] = byte(cipherLen >> 8)
+	hdr[4] = byte(cipherLen)
+
+	body := rec[tlsRecordHeaderLen : tlsRecordHeaderLen+innerLen]
+	body[plainLen] = innerType
+	nonce := c.fillNextNonce()
+	c.aead.Seal(body[:0], nonce, body, hdr)
+	return rec, nil
 }
 
 // OpenRecord decrypts a TLS 1.3 ApplicationData record and strips inner zero padding.
@@ -151,8 +200,8 @@ func (c *TrafficCipher) OpenRecord(header [tlsRecordHeaderLen]byte, ciphertext [
 	if header[0] != veil.TLSRecordApplicationData || len(ciphertext) < aeadTagLen+1 || len(ciphertext) > maxRecordCiphertext {
 		return 0, nil, ErrRecord
 	}
-	nonce := c.nextNonce()
-	opened, err := c.aead.Open(ciphertext[:0], nonce[:], ciphertext, header[:])
+	nonce := c.fillNextNonce()
+	opened, err := c.aead.Open(ciphertext[:0], nonce, ciphertext, header[:])
 	if err != nil {
 		return 0, nil, ErrRecord
 	}

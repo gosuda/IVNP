@@ -12,6 +12,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"runtime"
 	"strings"
 	"time"
 
@@ -41,6 +42,7 @@ type ServerConfig struct {
 	FallbackAddr    string
 	FallbackDial    func(context.Context, string) (net.Conn, error)
 	FallbackLimiter *veil.FallbackLimiter
+	WrapEstablished func(net.Conn) net.Conn
 	Replay          *veil.ReplayRing
 	Clock           func() time.Time
 }
@@ -191,7 +193,7 @@ func ClientHandshake(ctx context.Context, conn net.Conn, cfg ClientConfig) (*Ses
 	if err != nil {
 		return nil, nil, err
 	}
-	if err = session.WriteFrame(FrameRouterInfo, cfg.LocalRouterInfo); err != nil {
+	if err = session.WriteFrameSync(ctx, FrameRouterInfo, cfg.LocalRouterInfo); err != nil {
 		_ = session.Close()
 		return nil, nil, err
 	}
@@ -225,6 +227,9 @@ func ServerHandshake(ctx context.Context, conn net.Conn, cfg ServerConfig) (*Ses
 	header, payload, err := readTLSRecord(conn, nil)
 	if err != nil {
 		return nil, nil, err
+	}
+	if unwrapper, ok := conn.(interface{ UnwrapIfDrained() net.Conn }); ok {
+		conn = unwrapper.UnwrapIfDrained()
 	}
 	rawPeek := make([]byte, tlsRecordHeaderLen+len(payload))
 	copy(rawPeek[:tlsRecordHeaderLen], header[:])
@@ -310,7 +315,11 @@ func ServerHandshake(ctx context.Context, conn net.Conn, cfg ServerConfig) (*Ses
 		return nil, nil, err
 	}
 
-	session, err := newSession(conn, cipherSuite, serverApp, clientApp)
+	established := conn
+	if cfg.WrapEstablished != nil {
+		established = cfg.WrapEstablished(conn)
+	}
+	session, err := newSession(established, cipherSuite, serverApp, clientApp)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -322,7 +331,7 @@ func ServerHandshake(ctx context.Context, conn net.Conn, cfg ServerConfig) (*Ses
 		}
 		return nil, nil, ErrHandshake
 	}
-	if err = session.WriteFrame(FrameRouterInfo, cfg.LocalRouterInfo); err != nil {
+	if err = session.WriteFrameSync(ctx, FrameRouterInfo, cfg.LocalRouterInfo); err != nil {
 		_ = session.Close()
 		return nil, nil, err
 	}
@@ -530,6 +539,10 @@ func verifyClientFinished(conn net.Conn, clientHSCipher *TrafficCipher, clientHS
 }
 
 func selectCipherSuite(ch veil.ParsedClientHello) uint16 {
+	preferAES := runtime.GOARCH == "amd64" || runtime.GOARCH == "arm64"
+	if preferAES && ch.SupportsAES128GCM {
+		return veil.CipherSuiteAES128GCM
+	}
 	if ch.SupportsChaCha20 {
 		return veil.CipherSuiteChaCha20Poly1305
 	}

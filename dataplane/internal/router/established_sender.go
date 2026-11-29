@@ -4,8 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
+	"sync/atomic"
 
 	"gosuda.org/ivnp/foundation"
+)
+
+const (
+	establishedCacheShards      = 16
+	establishedCacheMaxPerShard = 256
 )
 
 type EstablishedSessionRegistry interface {
@@ -13,30 +20,104 @@ type EstablishedSessionRegistry interface {
 	Send(context.Context, foundation.Hash, foundation.I2NPMessage) error
 }
 
+type sessionCountChecker interface {
+	HasAnySession() bool
+}
+
+type preparedViableSessionProvider interface {
+	PreparedViableSession(foundation.Hash) (sender SessionSender, exists bool, viable bool)
+}
+
+type cachedSenderViabilityChecker interface {
+	isViable() bool
+}
+
+type establishedCacheEntry struct {
+	sender SessionSender
+	regIdx uint8
+	gen    uint64
+}
+
+type establishedCacheShard struct {
+	mu sync.RWMutex
+	// +checklocks:mu
+	entries map[foundation.Hash]establishedCacheEntry
+}
+
 // EstablishedSender borrows manager-owned registries, not setup capabilities.
 // It preserves fixed transport preference order among viable sessions and only
 // falls back to degraded sessions when no viable session succeeds.
 type EstablishedSender struct {
 	registries []EstablishedSessionRegistry
+	cacheGen   atomic.Uint64
+	cache      [establishedCacheShards]establishedCacheShard
 }
 
 func NewEstablishedSender(registries ...EstablishedSessionRegistry) *EstablishedSender {
-	return &EstablishedSender{registries: append([]EstablishedSessionRegistry(nil), registries...)}
+	s := &EstablishedSender{registries: append([]EstablishedSessionRegistry(nil), registries...)}
+	for i := range s.cache {
+		s.cache[i].entries = make(map[foundation.Hash]establishedCacheEntry, 16)
+	}
+	return s
 }
 
 func (s *EstablishedSender) Send(ctx context.Context, peer foundation.Hash, message foundation.I2NPMessage) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	// Fast path: 16-shard cached viable SessionSender avoids redundant per-packet
+	// manager locks and map lookups while strictly preserving transport priority.
+	if cached, ok := s.lookupCache(peer); ok {
+		if int(cached.regIdx) < len(s.registries) && !s.hasHigherPrioritySession(peer, int(cached.regIdx)) && cachedSenderViable(cached.sender) {
+			err := cached.sender.Send(ctx, message)
+			if err == nil {
+				return nil
+			}
+			if !isPreDeliverySessionError(err) {
+				return err
+			}
+		}
+		s.evictCache(peer, cached)
+	}
+
 	var degradedScratch [4]EstablishedSessionRegistry
+	var degradedSenders [4]SessionSender
 	degraded := degradedScratch[:0]
+	degradedSent := degradedSenders[:0]
 	var lastErr error
-	for _, registry := range s.registries {
+	for idx, registry := range s.registries {
+		if counter, ok := registry.(sessionCountChecker); ok && !counter.HasAnySession() {
+			continue
+		}
+		if provider, ok := registry.(preparedViableSessionProvider); ok {
+			sender, exists, viable := provider.PreparedViableSession(peer)
+			if !exists {
+				continue
+			}
+			if !viable {
+				degraded = append(degraded, registry)
+				degradedSent = append(degradedSent, sender)
+				continue
+			}
+			err := sender.Send(ctx, message)
+			if err == nil {
+				if idx <= 255 {
+					s.storeCache(peer, establishedCacheEntry{sender: sender, regIdx: uint8(idx)})
+				}
+				return nil
+			}
+			if !isPreDeliverySessionError(err) {
+				return err
+			}
+			lastErr = err
+			continue
+		}
 		if !registry.HasSession(peer) {
 			continue
 		}
 		if !establishedSessionViable(registry, peer) {
 			degraded = append(degraded, registry)
+			degradedSent = append(degradedSent, nil)
 			continue
 		}
 		err := registry.Send(ctx, peer, message)
@@ -51,8 +132,13 @@ func (s *EstablishedSender) Send(ctx context.Context, peer foundation.Hash, mess
 		}
 		lastErr = err
 	}
-	for _, registry := range degraded {
-		err := registry.Send(ctx, peer, message)
+	for i, registry := range degraded {
+		var err error
+		if degradedSent[i] != nil {
+			err = degradedSent[i].Send(ctx, message)
+		} else {
+			err = registry.Send(ctx, peer, message)
+		}
 		if err == nil {
 			return nil
 		}
@@ -65,6 +151,54 @@ func (s *EstablishedSender) Send(ctx context.Context, peer foundation.Hash, mess
 		return lastErr
 	}
 	return fmt.Errorf("%w: %s", ErrSessionUnavailable, foundation.EncodeI2PBase64(peer[:]))
+}
+
+func (s *EstablishedSender) hasHigherPrioritySession(peer foundation.Hash, regIdx int) bool {
+	for i := range regIdx {
+		reg := s.registries[i]
+		if counter, ok := reg.(sessionCountChecker); ok && !counter.HasAnySession() {
+			continue
+		}
+		if reg.HasSession(peer) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *EstablishedSender) lookupCache(peer foundation.Hash) (establishedCacheEntry, bool) {
+	shard := &s.cache[peer[0]&(establishedCacheShards-1)]
+	shard.mu.RLock()
+	entry, ok := shard.entries[peer]
+	shard.mu.RUnlock()
+	return entry, ok
+}
+
+func (s *EstablishedSender) storeCache(peer foundation.Hash, entry establishedCacheEntry) {
+	entry.gen = s.cacheGen.Add(1)
+	shard := &s.cache[peer[0]&(establishedCacheShards-1)]
+	shard.mu.Lock()
+	if len(shard.entries) >= establishedCacheMaxPerShard {
+		clear(shard.entries)
+	}
+	shard.entries[peer] = entry
+	shard.mu.Unlock()
+}
+
+func (s *EstablishedSender) evictCache(peer foundation.Hash, expected establishedCacheEntry) {
+	shard := &s.cache[peer[0]&(establishedCacheShards-1)]
+	shard.mu.Lock()
+	if current, ok := shard.entries[peer]; ok && current.gen == expected.gen {
+		delete(shard.entries, peer)
+	}
+	shard.mu.Unlock()
+}
+
+func cachedSenderViable(sender SessionSender) bool {
+	if checker, ok := sender.(cachedSenderViabilityChecker); ok {
+		return checker.isViable()
+	}
+	return true
 }
 
 type sessionViabilityChecker interface {

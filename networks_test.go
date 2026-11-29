@@ -784,3 +784,45 @@ func TestWaitDestinationReadinessModes(t *testing.T) {
 		<-corpCanceled
 	})
 }
+
+func TestBandwidthLimitConfigAndLowering(t *testing.T) {
+	specs, _, err := networkSpecs(DefaultIVNPRouterConfig())
+	if err != nil {
+		t.Fatalf("networkSpecs(DefaultIVNPRouterConfig): %v", err)
+	}
+	if len(specs) != 2 {
+		t.Fatalf("specs len = %d, want 2", len(specs))
+	}
+	if !specs[0].Operating.Tunnel.DisableBandwidthLimit || specs[0].Operating.Tunnel.BandwidthRateBytesPerSecond != 0 {
+		t.Fatalf("ivnp_net bandwidth = %+v, want unlimited", specs[0].Operating.Tunnel)
+	}
+	if specs[1].Operating.Tunnel.DisableBandwidthLimit || specs[1].Operating.Tunnel.BandwidthRateBytesPerSecond != 1<<20 {
+		t.Fatalf("public i2p bandwidth = %+v, want 1 MiB/s", specs[1].Operating.Tunnel)
+	}
+
+	cappedSpecs, _, err := networkSpecs(NewRouterConfig(DefaultIVNPNetwork(WithDestinationBandwidth(8<<20, 0))))
+	if err != nil {
+		t.Fatalf("WithDestinationBandwidth failed: %v", err)
+	}
+	if cappedSpecs[0].Operating.Tunnel.DisableBandwidthLimit || cappedSpecs[0].Operating.Tunnel.BandwidthRateBytesPerSecond != 8<<20 || cappedSpecs[0].Operating.Tunnel.BandwidthBurstBytes != 16<<20 {
+		t.Fatalf("capped ivnp_net bandwidth = %+v", cappedSpecs[0].Operating.Tunnel)
+	}
+
+	if _, _, err := networkSpecs(NewRouterConfig(DefaultIVNPNetwork(func(c *NetworkConfig) {
+		c.Bandwidth = BandwidthLimit{Unlimited: true, RateBytesPerSecond: 1 << 20}
+	}))); err == nil {
+		t.Fatal("accepted contradictory BandwidthLimit{Unlimited: true, Rate > 0}")
+	}
+
+	destSpec, err := destinationSpec(DestinationConfig{
+		Bandwidth: &BandwidthLimit{RateBytesPerSecond: 4 << 20},
+	})
+	if err != nil || destSpec.Bandwidth == nil || destSpec.Bandwidth.RateBytesPerSecond != 4<<20 {
+		t.Fatalf("destinationSpec Bandwidth = %+v, err=%v", destSpec.Bandwidth, err)
+	}
+	if _, err := destinationSpec(DestinationConfig{
+		Bandwidth: &BandwidthLimit{RateBytesPerSecond: 128},
+	}); err == nil {
+		t.Fatal("accepted sub-1KiB destination BandwidthLimit")
+	}
+}

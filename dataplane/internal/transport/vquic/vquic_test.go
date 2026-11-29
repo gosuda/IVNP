@@ -137,12 +137,7 @@ func TestVQUICInitialRFC9001ComplianceAndFullHandshakeWithKeyPhase(t *testing.T)
 	}
 	defer nextServerRecv.Wipe()
 
-	payload := AppendI2NPFrame(nil, I2NPChunk{
-		MsgID:    42,
-		TotalLen: 15,
-		Offset:   0,
-		Data:     []byte("vquic-key-phase"),
-	})
+	payload := AppendI2NPSingleFrame(nil, []byte("vquic-key-phase"))
 	pkt1, err := BuildShortHeaderPacket(peerDCID, 1, true, payload, nextClientSend)
 	if err != nil {
 		t.Fatal(err)
@@ -157,7 +152,7 @@ func TestVQUICInitialRFC9001ComplianceAndFullHandshakeWithKeyPhase(t *testing.T)
 		t.Fatalf("KeyPhase 1-RTT open: dcidMatch=%t pn=%d kp=%t err=%v", gotDCID == peerDCID, gotPN, gotKP, err)
 	}
 	frames, err := ParseFrames(gotPlain)
-	if err != nil || len(frames.I2NPChunks) != 1 || string(frames.I2NPChunks[0].Data) != "vquic-key-phase" {
+	if err != nil || len(frames.I2NPSingles) != 1 || string(frames.I2NPSingles[0]) != "vquic-key-phase" {
 		t.Fatalf("KeyPhase I2NP frames = %+v err=%v", frames, err)
 	}
 }
@@ -372,28 +367,103 @@ func TestVQUICProbeClientInitialAndFallbackAntiAmplification(t *testing.T) {
 	}
 }
 
-func BenchmarkVQUICShortHeaderSeal(b *testing.B) {
+func TestVQUICRangeACKAdaptivePNAndMultiFramePacking(t *testing.T) {
 	var secret [32]byte
-	for i := range secret {
-		secret[i] = byte(i + 1)
-	}
-	cipher, err := NewChaChaPacketCipher(secret, false)
+	_, _ = rand.Read(secret[:])
+	cSend, err := NewAESPacketCipher(secret, false)
 	if err != nil {
-		b.Fatal(err)
+		t.Fatal(err)
 	}
-	defer cipher.Wipe()
+	defer cSend.Wipe()
+	cRecv, err := NewAESPacketCipher(secret, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cRecv.Wipe()
+
 	var dcid [ConnIDLen]byte
-	payload := AppendI2NPFrame(nil, I2NPChunk{
-		MsgID:    7,
-		TotalLen: 1024,
+	_, _ = rand.Read(dcid[:])
+
+	ranges := []ACKRange{
+		{Start: 500, End: 540},
+		{Start: 420, End: 498},
+		{Start: 100, End: 100},
+	}
+	var payload []byte
+	payload = AppendACKRanges(payload, 1200, ranges)
+	payload = AppendI2NPSingleFrame(payload, []byte("single-a"))
+	payload = AppendI2NPSingleFrame(payload, []byte("single-b"))
+	payload = AppendI2NPFragFrame(payload, I2NPChunk{
+		MsgID:    99,
+		TotalLen: 2000,
 		Offset:   0,
-		Data:     make([]byte, 1024),
+		Data:     bytes.Repeat([]byte("F"), 64),
 	})
-	b.ReportAllocs()
-	b.ResetTimer()
-	for i := range b.N {
-		if _, err := BuildShortHeaderPacket(dcid, uint64(i), false, payload, cipher); err != nil {
-			b.Fatal(err)
+
+	// Test 4-byte PN encoding for large PN windows.
+	pn := uint64(0x00123456)
+	if pnLen := ChoosePNLen(pn, 0); pnLen != 4 {
+		t.Fatalf("ChoosePNLen = %d, want 4", pnLen)
+	}
+	wire := make([]byte, 0, 1500)
+	wire, err = BuildShortHeaderPacketTo(wire, dcid, pn, 4, true, payload, cSend)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotDCID, gotPN, _, opened, err := OpenShortHeaderPacketInPlace(wire, cRecv, func(bool) *PacketCipher { return cRecv }, pn-20_000)
+	if err != nil || gotDCID != dcid || gotPN != pn {
+		t.Fatalf("OpenShortHeaderPacketInPlace: dcidMatch=%t pn=%#x want=%#x err=%v", gotDCID == dcid, gotPN, pn, err)
+	}
+	var parsed ParsedFrames
+	if err := ParseFramesInto(opened, &parsed, false); err != nil {
+		t.Fatal(err)
+	}
+	if !parsed.HasACK || parsed.ACKLargest != 540 || parsed.ACKDelayMicros != 1200 || len(parsed.ACKRanges) != 3 {
+		t.Fatalf("ACK parsed = %+v", parsed)
+	}
+	for i, want := range ranges {
+		if parsed.ACKRanges[i] != want {
+			t.Fatalf("ACKRange[%d] = %+v, want %+v", i, parsed.ACKRanges[i], want)
 		}
+	}
+	if len(parsed.I2NPSingles) != 2 || string(parsed.I2NPSingles[0]) != "single-a" || string(parsed.I2NPSingles[1]) != "single-b" {
+		t.Fatalf("I2NPSingles = %q", parsed.I2NPSingles)
+	}
+	if len(parsed.I2NPChunks) != 1 || parsed.I2NPChunks[0].MsgID != 99 || len(parsed.I2NPChunks[0].Data) != 64 {
+		t.Fatalf("I2NPChunks = %+v", parsed.I2NPChunks)
+	}
+}
+
+func BenchmarkVQUICShortHeaderSeal(b *testing.B) {
+	for _, tc := range []struct {
+		name  string
+		suite uint16
+	}{
+		{name: "AES128GCM", suite: veil.CipherSuiteAES128GCM},
+		{name: "ChaCha20Poly1305", suite: veil.CipherSuiteChaCha20Poly1305},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			var secret [32]byte
+			for i := range secret {
+				secret[i] = byte(i + 1)
+			}
+			cipher, err := NewPacketCipher(tc.suite, secret, false)
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer cipher.Wipe()
+			var dcid [ConnIDLen]byte
+			payload := AppendI2NPSingleFrame(nil, make([]byte, 1024))
+			dst := make([]byte, 0, 1500)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := range b.N {
+				var sealErr error
+				dst, sealErr = BuildShortHeaderPacketTo(dst[:0], dcid, uint64(i), 2, false, payload, cipher)
+				if sealErr != nil {
+					b.Fatal(sealErr)
+				}
+			}
+		})
 	}
 }

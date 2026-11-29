@@ -1203,7 +1203,7 @@ func (m *BuildManager) handleInboundReply(message foundation.I2NPMessage) error 
 	if m.pool != nil {
 		owner = m.pool.Owner()
 	}
-	circuit := dataplane.TunnelInboundCircuit{ID: pending.build.CircuitID, Owner: owner, Transforms: transforms, Endpoint: dataplane.TunnelNewEndpoint(128, 0), Local: m.inboundLocalDelivery, ExpiresAt: pending.build.ExpiresAt}
+	circuit := dataplane.TunnelInboundCircuit{ID: pending.build.CircuitID, Owner: owner, Transforms: transforms, Endpoint: dataplane.TunnelNewEndpoint(256, 0), Local: m.inboundLocalDelivery, ExpiresAt: pending.build.ExpiresAt}
 	entry := Entry{
 		ID: circuit.ID, Direction: Inbound, Expires: circuit.ExpiresAt, Owner: owner,
 		Gateway: pending.build.Hops[0].Router, GatewayTunnelID: pending.build.Hops[0].ReceiveTunnelID,
@@ -1434,7 +1434,7 @@ func (m *BuildManager) installTransitCircuit(request ShortBuildRequest, keys Sho
 	circuit := dataplane.TunnelInboundCircuit{ID: request.ReceiveTunnelID, Transforms: []dataplane.TunnelLayerCipher{encryptor}, ExpiresAt: expiresAt, Participating: true}
 	if request.Endpoint {
 		// OBEP terminates the outbound tunnel and delivers decrypted blocks.
-		circuit.Endpoint = dataplane.TunnelNewEndpoint(128, 0)
+		circuit.Endpoint = dataplane.TunnelNewEndpoint(256, 0)
 		circuit.Local = m.localDelivery
 	} else {
 		// Intermediate hops peel one layer and forward.
