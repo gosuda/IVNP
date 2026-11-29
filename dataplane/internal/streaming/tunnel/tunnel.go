@@ -117,6 +117,13 @@ type HandshakeObserver interface {
 	PrepareHandshake(context.Context, foundation.Hash) (HandshakeFeedback, error)
 }
 
+// RouteFailureObserver lets an established stream notify its sender after
+// consecutive unanswered RTO retransmissions so the control plane can rotate
+// away from a silently broken outbound circuit or retired remote inbound lease.
+type RouteFailureObserver interface {
+	ReportRouteSilent(foundation.Hash)
+}
+
 // TunnelNetworkConfig configures a local tunnel-backed streaming network.
 type TunnelNetworkConfig struct {
 	Destination     *foundation.LocalDestination
@@ -152,6 +159,7 @@ type TunnelNetwork struct {
 	maxRetries           int
 	handshakeTimeout     time.Duration
 	handshakeObserver    HandshakeObserver
+	routeFailureObserver RouteFailureObserver
 
 	mu sync.RWMutex
 	// +checklocks:mu
@@ -254,6 +262,12 @@ func NewTunnelNetwork(config TunnelNetworkConfig) (*TunnelNetwork, error) {
 	lifetime, cancel := context.WithCancel(context.Background())
 	deliveryWorkers := parallelism.Workers(DefaultTunnelSendQueue)
 	deliveryCapacity := max(1, (DefaultTunnelSendQueue+deliveryWorkers-1)/deliveryWorkers)
+	var routeFailureObserver RouteFailureObserver
+	if observer, ok := config.Sender.(RouteFailureObserver); ok {
+		routeFailureObserver = observer
+	} else if observer, ok := config.HandshakeObserver.(RouteFailureObserver); ok {
+		routeFailureObserver = observer
+	}
 	network := &TunnelNetwork{
 		localHash:            localHash,
 		localIdentity:        identity,
@@ -268,6 +282,7 @@ func NewTunnelNetwork(config TunnelNetworkConfig) (*TunnelNetwork, error) {
 		maxRetries:           config.MaxRetries,
 		handshakeTimeout:     config.HandshakeTimeout,
 		handshakeObserver:    config.HandshakeObserver,
+		routeFailureObserver: routeFailureObserver,
 		listeners:            make(map[uint16]*tunnelListener),
 		byID:                 make(map[uint32]*tunnelConn),
 		outboundPorts:        make(map[uint16]int),
@@ -433,7 +448,7 @@ func (n *TunnelNetwork) dialStream(ctx context.Context, address string, localPor
 		if feedback != nil {
 			feedback.Established()
 		}
-		if err = connection.sendACK(); err != nil && !errors.Is(err, ErrTunnelBackpressure) {
+		if err = connection.sendACK(false); err != nil && !errors.Is(err, ErrTunnelBackpressure) {
 			connection.abort(false)
 			return nil, err
 		}
@@ -1637,7 +1652,9 @@ func (c *tunnelConn) handle(ctx context.Context, delivery Delivery, packet Packe
 		}
 	}
 	if sendACK {
-		if err := c.sendACK(); err != nil && !errors.Is(err, ErrTunnelBackpressure) {
+		// When finishClose tears down the connection immediately below, allow
+		// the queued final ACK to drain out so the peer's Close completes.
+		if err := c.sendACK(finishClose); err != nil && !errors.Is(err, ErrTunnelBackpressure) {
 			return err
 		}
 	}
@@ -1917,7 +1934,7 @@ func (c *tunnelConn) releaseSynchronizeLocked() {
 // +checklocksexclude:c.readMu
 // +checklocksexclude:c.network.mu
 // +checklocksexclude:c.network.outboundMu
-func (c *tunnelConn) sendACK() error {
+func (c *tunnelConn) sendACK(allowClosed bool) error {
 	c.mu.Lock()
 	if c.remoteID == 0 || c.isDoneLocked() {
 		c.mu.Unlock()
@@ -1932,12 +1949,13 @@ func (c *tunnelConn) sendACK() error {
 		return err
 	}
 	return c.queueProtocolRequest(sendRequest{
-		connection: c,
-		wire:       wire,
-		lease:      lease,
-		ctx:        c.network.ctx,
-		unpaced:    true,
-		expendable: true,
+		connection:  c,
+		wire:        wire,
+		lease:       lease,
+		ctx:         c.network.ctx,
+		allowClosed: allowClosed,
+		unpaced:     true,
+		expendable:  true,
 	})
 }
 
@@ -2092,6 +2110,7 @@ func (c *tunnelConn) sendWireOwned(ctx context.Context, wire []byte, lease *wire
 func (c *tunnelConn) retry(now time.Time) []leasedSend {
 	var resend []leasedSend
 	closeConnection := false
+	reportSilent := false
 	c.mu.Lock()
 	if c.isDoneLocked() {
 		c.mu.Unlock()
@@ -2108,6 +2127,9 @@ func (c *tunnelConn) retry(now time.Time) []leasedSend {
 			c.rto.Backoff()
 			c.synchronizeLease.retain()
 			resend = append(resend, leasedSend{wire: c.synchronize, lease: c.synchronizeLease})
+			if c.remoteID != 0 && c.syncRetries >= 2 {
+				reportSilent = true
+			}
 		}
 	}
 	lost := false
@@ -2128,6 +2150,9 @@ func (c *tunnelConn) retry(now time.Time) []leasedSend {
 		pending.lease.retain()
 		resend = append(resend, leasedSend{wire: pending.wire, lease: pending.lease})
 		lost = true
+		if pending.retries >= 2 && !(c.localWriteClosed && sequence == c.localCloseSequence) {
+			reportSilent = true
+		}
 	}
 	if lost {
 		c.congestion.Loss()
@@ -2136,6 +2161,8 @@ func (c *tunnelConn) retry(now time.Time) []leasedSend {
 	c.mu.Unlock()
 	if closeConnection {
 		c.abort(true)
+	} else if reportSilent && c.network.routeFailureObserver != nil {
+		c.network.routeFailureObserver.ReportRouteSilent(c.peer)
 	}
 	return resend
 }

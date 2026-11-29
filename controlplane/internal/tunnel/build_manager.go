@@ -40,9 +40,6 @@ const (
 	// timestamp window. ShortTunnelBuild records instead stay in the replay
 	// table until their own request timestamp stops being accepted.
 	variableBuildReplayLifetime = 10 * 60_000
-	// variableTransitLifetime is the installed lifetime of a VariableTunnelBuild
-	// transit tunnel.
-	variableTransitLifetime = 660_000
 	// transitReplayCapacity bounds the transit build records remembered for
 	// replay detection across all previous hops. It is independent of the
 	// creator-side pending build capacity.

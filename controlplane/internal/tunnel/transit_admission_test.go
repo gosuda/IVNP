@@ -1,6 +1,7 @@
 package tunnel
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdh"
 	"crypto/sha256"
@@ -192,5 +193,79 @@ func TestTransitDropRejectedDoesNotForwardToNextRouter(t *testing.T) {
 	}
 	if sent := h.sender.take(); len(sent) != 0 {
 		t.Fatalf("DropRejectedTransit forwarded %d messages, want 0", len(sent))
+	}
+}
+
+func TestVariableTransitExplicitlyRejectsWithoutInstallingCircuit(t *testing.T) {
+	buildVariable := func(t *testing.T, h *transitHarness, receiveID uint32, nextName string, gateway bool) (foundation.I2NPMessage, VariableBuildKeys) {
+		t.Helper()
+		next := sha256.Sum256([]byte(nextName))
+		req := VariableBuildRequest{
+			ReceiveTunnelID: receiveID,
+			NextTunnelID:    receiveID + 1,
+			NextRouter:      next,
+			Gateway:         gateway,
+			RequestMinutes:  uint32(h.now / 60_000),
+			LifetimeSeconds: legacyBuildLifetimeSeconds,
+			NextMessageID:   receiveID + 2,
+		}
+		for i := range req.LayerKey {
+			req.LayerKey[i] = byte(i + 1)
+			req.IVKey[i] = byte(i + 33)
+			req.ReplyKey[i] = byte(i + 65)
+		}
+		for i := range req.ReplyIV {
+			req.ReplyIV[i] = byte(i + 97)
+		}
+		var plain [LongBuildRequestPlainSize]byte
+		if err := MarshalLongECIESBuildRequest(plain[:], req); err != nil {
+			t.Fatal(err)
+		}
+		payload := make([]byte, 1+VariableBuildRecordSize)
+		payload[0] = 1
+		keys, err := encryptLongECIESBuildRequest(payload[1:], h.local, h.public, plain[:], bytes.NewReader(bytes.Repeat([]byte{0x55}, 32)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return foundation.I2NPMessage{
+			Header:  foundation.I2NPHeader{Type: foundation.I2NPVariableTunnelBuild, ID: receiveID + 10},
+			Payload: payload,
+		}, keys
+	}
+
+	// Normal transit router: must explicitly reject (code 30), forward along chain, and install 0 circuits.
+	h := newTransitHarness(t, nil)
+	msg, keys := buildVariable(t, h, 700, "legacy-next", true)
+	if err := h.handle(foundation.Hash{0x41}, msg); !errors.Is(err, ErrBuildRejected) {
+		t.Fatalf("variable transit error = %v, want %v", err, ErrBuildRejected)
+	}
+	if _, installed := h.runtime.InspectCircuit(700); installed {
+		t.Fatal("legacy VariableTunnelBuild installed a circuit")
+	}
+	sent := h.sender.take()
+	if len(sent) != 1 || sent[0].peer != sha256.Sum256([]byte("legacy-next")) || sent[0].message.Header.Type != foundation.I2NPVariableTunnelBuild {
+		t.Fatalf("expected forwarded rejection, got %#v", sent)
+	}
+	replies := make([]byte, LongBuildResponsePlainSize)
+	if err := OpenVariableBuildReplies(sent[0].message.Payload[1:], []VariableBuildKeys{keys}, []uint8{0}, replies); err != nil {
+		t.Fatalf("OpenVariableBuildReplies on forwarded rejection: %v", err)
+	}
+	if code := replies[LongBuildResponsePlainSize-1]; code != 30 {
+		t.Fatalf("forwarded legacy build reply code = %d, want 30 (rejected)", code)
+	}
+
+	// Client-only / DropRejectedTransit router: must drop locally with zero outbound messages.
+	dropHarness := newTransitHarness(t, func(config *BuildManagerConfig) {
+		config.DropRejectedTransit = true
+	})
+	dropMsg, _ := buildVariable(t, dropHarness, 800, "legacy-drop", false)
+	if err := dropHarness.handle(foundation.Hash{0x42}, dropMsg); !errors.Is(err, ErrBuildRejected) {
+		t.Fatalf("drop variable transit error = %v, want %v", err, ErrBuildRejected)
+	}
+	if _, installed := dropHarness.runtime.InspectCircuit(800); installed {
+		t.Fatal("dropped legacy VariableTunnelBuild installed a circuit")
+	}
+	if sent := dropHarness.sender.take(); len(sent) != 0 {
+		t.Fatalf("DropRejectedTransit forwarded %d legacy messages, want 0", len(sent))
 	}
 }

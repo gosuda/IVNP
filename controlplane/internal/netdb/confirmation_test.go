@@ -317,3 +317,27 @@ func TestConfirmedPublicationDoesNotResendToAlreadyConfirmedTargets(t *testing.T
 		t.Fatalf("new publication target = %x, want %x", sender.targets[len(sender.targets)-1], secondFloodfill)
 	}
 }
+
+func TestFailedSendPublicationUsesShortSendRetryDelay(t *testing.T) {
+	now := uint64(1_000)
+	key := foundation.Hash{9}
+	database := NewDatabase(foundation.Hash{1}, DefaultBucketCapacity)
+	addRequestTestFloodfill(database, requestTestHash(3))
+	sender := new(failingOncePublicationSender)
+	publication := newConfirmedPublication(database, sender, publicationTestRoute{gateway: foundation.Hash{2}}, nil,
+		func() uint64 { return now }, func() uint32 { return 23 }, key, foundation.I2NPStoreLeaseSet2, nil, PublicationFloodfillK, nil)
+	t.Cleanup(publication.close)
+	publication.replace([]byte{1})
+
+	if sent, err := publication.maintain(t.Context(), false); err == nil || sent != 0 {
+		t.Fatalf("initial failed publication = %d, %v", sent, err)
+	}
+	now += PublicationSendRetryDelay - 1
+	if sent, err := publication.maintain(t.Context(), false); err != nil || sent != 0 {
+		t.Fatalf("periodic publication retried before PublicationSendRetryDelay: %d, %v", sent, err)
+	}
+	now++
+	if sent, err := publication.maintain(t.Context(), false); err != nil || sent != 1 {
+		t.Fatalf("periodic publication after PublicationSendRetryDelay = %d, %v", sent, err)
+	}
+}

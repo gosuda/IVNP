@@ -260,6 +260,26 @@ func (f *streamingHandshakeFeedback) NoResponse() {
 	s.retireSilentRoute(f.receipt)
 }
 
+// ReportRouteSilent retires the currently installed route for remote after
+// repeated unanswered streaming RTO retransmissions so subsequent retries
+// rotate outbound circuits, exclude a dead remote lease, and refresh the
+// remote LeaseSet when cached leases are exhausted.
+func (s *StreamingTunnelSender) ReportRouteSilent(remote foundation.Hash) {
+	if s == nil {
+		return
+	}
+	s.lifecycleMu.RLock()
+	defer s.lifecycleMu.RUnlock()
+	if s.released {
+		return
+	}
+	receipt, ok := s.execution.RouteReceipt(remote)
+	if !ok {
+		return
+	}
+	s.retireSilentRoute(receipt)
+}
+
 // sendFailureMarkMillis bounds the exclusion recorded for a send error:
 // transport failures can be transient, so the mark only needs to outlive the
 // immediate re-resolution that follows the failed send.

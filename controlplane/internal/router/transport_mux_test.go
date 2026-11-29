@@ -122,6 +122,7 @@ type muxSessionTransport struct {
 	ensureRelease chan error
 	session       bool
 	drops         int
+	ensures       int
 }
 
 func newMuxSessionTransport() *muxSessionTransport {
@@ -133,6 +134,9 @@ func newMuxSessionTransport() *muxSessionTransport {
 }
 
 func (m *muxSessionTransport) EnsureSession(ctx context.Context, _ foundation.Hash) error {
+	m.mu.Lock()
+	m.ensures++
+	m.mu.Unlock()
 	m.ensureStarted <- struct{}{}
 	select {
 	case <-ctx.Done():
@@ -1225,6 +1229,70 @@ func TestTransportMuxDropsDuplicateSessionWhenLoserSucceedsAtCancel(t *testing.T
 		ssu2.mu.Unlock()
 		if drops != 1 {
 			t.Fatalf("alternate DropSession calls = %d, want 1", drops)
+		}
+	})
+}
+
+func TestTransportMuxCoalescesConcurrentPrepareSessionForSamePeer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		database, peer := muxTestPeer(t, true, true)
+		ntcp2, ssu2 := newMuxSessionTransport(), newMuxSessionTransport()
+		mux, err := NewTransportMux(TransportMuxConfig{Database: database, NTCP2: ntcp2, SSU2: ssu2})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		err1 := make(chan error, 1)
+		err2 := make(chan error, 1)
+		go func() { err1 <- mux.EnsureSession(t.Context(), peer) }()
+		<-ntcp2.ensureStarted
+		go func() { err2 <- mux.EnsureSession(t.Context(), peer) }()
+		synctest.Wait()
+
+		ntcp2.ensureRelease <- nil
+		if err := <-err1; err != nil {
+			t.Fatalf("caller 1 EnsureSession = %v", err)
+		}
+		if err := <-err2; err != nil {
+			t.Fatalf("caller 2 EnsureSession = %v", err)
+		}
+
+		ntcp2.mu.Lock()
+		ntcp2Ensures := ntcp2.ensures
+		ntcp2.mu.Unlock()
+		ssu2.mu.Lock()
+		ssu2Ensures := ssu2.ensures
+		ssu2.mu.Unlock()
+		if ntcp2Ensures != 1 || ssu2Ensures != 0 {
+			t.Fatalf("concurrent PrepareSession issued duplicate bids: ntcp2=%d ssu2=%d, want (1, 0)", ntcp2Ensures, ssu2Ensures)
+		}
+	})
+}
+
+func TestTransportMuxCloseCancelsInFlightCoalescedSetupWithoutSpinning(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		database, peer := muxTestPeer(t, true, true)
+		ntcp2, ssu2 := newMuxSessionTransport(), newMuxSessionTransport()
+		mux, err := NewTransportMux(TransportMuxConfig{Database: database, NTCP2: ntcp2, SSU2: ssu2})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		errCh := make(chan error, 1)
+		go func() { errCh <- mux.EnsureSession(t.Context(), peer) }()
+		<-ntcp2.ensureStarted
+
+		if err := mux.Close(); err != nil {
+			t.Fatalf("Close = %v", err)
+		}
+		if err := <-errCh; err == nil {
+			t.Fatal("EnsureSession succeeded after mux.Close")
+		}
+		if err := mux.Wait(); err != nil {
+			t.Fatalf("Wait = %v", err)
+		}
+		if err := mux.EnsureSession(t.Context(), peer); !errors.Is(err, ErrTransportUnavailable) {
+			t.Fatalf("EnsureSession after Close = %v, want ErrTransportUnavailable", err)
 		}
 	})
 }

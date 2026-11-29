@@ -165,13 +165,22 @@ func fillVariableRequest(record []byte, hop VariableBuildHop, request VariableBu
 	}
 }
 
-func (m *BuildManager) handleVariableTransit(ctx context.Context, source BuildSource, message foundation.I2NPMessage) (result error) {
+// handleVariableTransit explicitly rejects historical 528-byte
+// VariableTunnelBuild transit requests without installing any circuit. Modern
+// I2P routers use 218-byte ShortTunnelBuild (Proposal 157); unless the router
+// is configured to silently drop rejected transit requests, a valid request
+// receives an authenticated rejection reply (code 30) forwarded along the build
+// chain so the creator fails fast rather than waiting for a build timeout.
+func (m *BuildManager) handleVariableTransit(ctx context.Context, source BuildSource, message foundation.I2NPMessage) error {
 	if m.local == (foundation.Hash{}) {
 		return ErrBuildConfig
 	}
 	records, err := foundation.I2NPParseBuildRecords(foundation.I2NPVariableTunnelBuild, message.Payload)
 	if err != nil {
 		return err
+	}
+	if m.dropRejectedTransit {
+		return ErrBuildRejected
 	}
 	kind := VariableBuildLongECIES
 	if m.legacyEnabled {
@@ -189,46 +198,19 @@ func (m *BuildManager) handleVariableTransit(ctx context.Context, source BuildSo
 		staticPrivate = m.staticPrivateKey.Bytes()
 	}
 	var plaintext [LongBuildRequestPlainSize]byte
-	request, keys, slot, err := ProcessVariableBuildRecords(records.Records, plaintext[:], m.local, kind, staticPrivate, m.legacyPrivate, false, m.random)
+	// accept=false seals this router's slot with reply code 30 (rejected) and
+	// transforms sibling records so downstream hops can deliver the rejection.
+	request, keys, _, err := ProcessVariableBuildRecords(records.Records, plaintext[:], m.local, kind, staticPrivate, m.legacyPrivate, false, m.random)
 	clear(plaintext[:])
 	if err != nil {
-		// Nothing was installed or forwarded, so an undecryptable message must
-		// not keep replay capacity from its sender.
+		// Nothing was forwarded, so an undecryptable message must not keep
+		// replay capacity from its sender.
 		m.releaseTransit(message.Header.ID, replayHash)
 		return err
 	}
 	defer clearVariableBuildKey(&keys)
-	accept := m.validVariableTransitRequest(request, kind, now)
-	if accept && m.admit != nil {
-		accept = m.admit(shortRequestFromVariable(request))
-	}
-	participating := accept && m.reserveParticipating(request.ReceiveTunnelID, now+variableTransitLifetime)
-	accept = participating
-	var installed dataplane.TunnelCircuitToken
-	defer func() {
-		if result != nil {
-			m.runtime.RemoveCircuit(installed)
-			if participating {
-				m.releaseParticipating(request.ReceiveTunnelID)
-			}
-		}
-	}()
-	if accept {
-		installed, err = m.installVariableTransitCircuit(request, now)
-		accept = err == nil
-		if !accept {
-			m.releaseParticipating(request.ReceiveTunnelID)
-			participating = false
-		}
-	}
-	if !accept && m.dropRejectedTransit {
+	if !m.validVariableTransitRequest(request, kind, now) {
 		return ErrBuildRejected
-	}
-	if accept {
-		record := records.Records[int(slot)*VariableBuildRecordSize : (int(slot)+1)*VariableBuildRecordSize]
-		if err = sealVariableBuildReply(record, keys, m.random, 0); err != nil {
-			return err
-		}
 	}
 	if request.Endpoint {
 		if request.NextRouter == (foundation.Hash{}) || request.NextRouter == m.local || request.NextTunnelID == 0 {
@@ -237,19 +219,13 @@ func (m *BuildManager) handleVariableTransit(ctx context.Context, source BuildSo
 		if err = m.sendVariableReply(ctx, request, message.Payload, now); err != nil {
 			return err
 		}
-		if !accept {
-			return ErrBuildRejected
-		}
-		return nil
+		return ErrBuildRejected
 	}
 	forward := foundation.I2NPMessage{Header: foundation.I2NPHeader{Type: foundation.I2NPVariableTunnelBuild, ID: request.NextMessageID, Expiration: saturatingDeadline(now, nextHopSendTimeout)}, Payload: message.Payload}
 	if err = m.sender.Send(ctx, request.NextRouter, forward); err != nil {
 		return err
 	}
-	if !accept {
-		return ErrBuildRejected
-	}
-	return nil
+	return ErrBuildRejected
 }
 
 func (m *BuildManager) sendVariableReply(ctx context.Context, request VariableBuildRequest, records []byte, now uint64) error {
@@ -350,22 +326,6 @@ func (m *BuildManager) validVariableTransitRequest(request VariableBuildRequest,
 	}
 	time := uint64(request.RequestMinutes) * 60_000
 	return request.LifetimeSeconds == legacyBuildLifetimeSeconds && time <= now+60_000 && now <= time+60_000
-}
-func (m *BuildManager) installVariableTransitCircuit(request VariableBuildRequest, now uint64) (dataplane.TunnelCircuitToken, error) {
-	decryptor, err := dataplane.TunnelNewLayerDecryptor(request.LayerKey[:], request.IVKey[:])
-	if err != nil {
-		return dataplane.TunnelCircuitToken{}, err
-	}
-	circuit := dataplane.TunnelInboundCircuit{ID: request.ReceiveTunnelID, Transforms: []dataplane.TunnelLayerCipher{decryptor}, ExpiresAt: now + variableTransitLifetime}
-	if request.Endpoint {
-		circuit.Endpoint, circuit.Local = dataplane.TunnelNewEndpoint(128, 0), m.localDelivery
-	} else {
-		circuit.Forward = &dataplane.TunnelForward{Peer: request.NextRouter, TunnelID: request.NextTunnelID}
-	}
-	return m.runtime.RegisterInbound(circuit)
-}
-func shortRequestFromVariable(request VariableBuildRequest) ShortBuildRequest {
-	return ShortBuildRequest{ReceiveTunnelID: request.ReceiveTunnelID, NextTunnelID: request.NextTunnelID, NextRouter: request.NextRouter, Gateway: request.Gateway, Endpoint: request.Endpoint, RequestMinutes: request.RequestMinutes, LifetimeSeconds: request.LifetimeSeconds, NextMessageID: request.NextMessageID}
 }
 func validVariableHops(hops []VariableBuildHop) bool {
 	for index, hop := range hops {

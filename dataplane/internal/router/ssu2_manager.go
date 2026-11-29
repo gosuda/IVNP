@@ -1416,6 +1416,7 @@ func (m *SSU2Manager) DropSession(peer foundation.Hash) bool {
 	}
 	m.mu.Lock()
 	session := m.sessionsByPeer[peer]
+	conn := m.conn
 	var remote netip.AddrPort
 	var hasRemote bool
 	if session != nil {
@@ -1426,11 +1427,39 @@ func (m *SSU2Manager) DropSession(peer foundation.Hash) bool {
 	if session == nil {
 		return false
 	}
+	if hasRemote {
+		m.sendSessionTermination(session, conn, remote)
+	}
 	session.ReleaseSensitive()
 	if hasRemote {
 		m.dropPeerSocketIfUnused(remote)
 	}
 	return true
+}
+
+func (m *SSU2Manager) sendSessionTermination(session *ssu2TransportSession, conn UDPSocket, remote netip.AddrPort) {
+	if session == nil || conn == nil || !remote.IsValid() {
+		return
+	}
+	session.lifetimeMu.RLock()
+	session.packetMu.Lock()
+	session.sendMu.Lock()
+	var wire [dataplanessu2.ShortHeaderLen + 12 + dataplanessu2.PacketTagLen]byte
+	var packet []byte
+	if !session.closing && session.send != nil && session.nextPacket != 0 {
+		// SSU2 Termination block: type=6, len=9 (8B valid data count + 1B reason=0 normal close).
+		var term = [12]byte{dataplanessu2.BlockTermination, 0, 9}
+		if sealed, err := session.send.SealDataTo(wire[:], ssu2DataHeader(session.sendID, session.nextPacket, false), term[:]); err == nil {
+			session.nextPacket++
+			packet = sealed
+		}
+	}
+	session.sendMu.Unlock()
+	session.packetMu.Unlock()
+	session.lifetimeMu.RUnlock()
+	if len(packet) > 0 {
+		_, _ = conn.WriteToUDP(packet, net.UDPAddrFromAddrPort(remote))
+	}
 }
 
 // Send consumes an installed authenticated session without initiating setup.

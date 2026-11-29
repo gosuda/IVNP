@@ -12,6 +12,7 @@ import (
 
 const (
 	PublicationConfirmTimeout       uint64 = 30_000
+	PublicationSendRetryDelay       uint64 = 2_000
 	publicationRecentLifetime       uint64 = 10 * 60_000
 	publicationTargetSnapshot              = 12
 	PublicationFloodfillK                  = 3
@@ -281,10 +282,11 @@ func (p *confirmedPublication) maintain(ctx context.Context, force bool) (int, e
 			if p.confirmed+len(p.attempts) >= p.targetK || p.nextTarget >= len(p.targets) {
 				// A snapshot that dispatched nothing (no eligible floodfill
 				// yet, or no reply path) has nothing awaiting confirmation;
-				// leave the next pass free to re-snapshot.
-				if p.dispatched > 0 {
-					p.nextRetry = saturatingAdd(now, PublicationConfirmTimeout)
-				}
+				// leave the next pass free to re-snapshot. When every send in
+				// the pass failed synchronously (for example a crossed-dial
+				// reset), use a short send-retry backoff rather than locking
+				// out publication for the full confirmation timeout.
+				p.armBackoffLocked(now)
 				p.mu.Unlock()
 				break
 			}
@@ -379,6 +381,18 @@ func (p *confirmedPublication) maintain(ctx context.Context, force bool) (int, e
 		}
 	}
 	return sent, first
+}
+
+// +checklocks:p.mu
+func (p *confirmedPublication) armBackoffLocked(now uint64) {
+	if p.dispatched == 0 {
+		return
+	}
+	retryDelay := PublicationConfirmTimeout
+	if len(p.attempts) == 0 && p.confirmed == 0 {
+		retryDelay = PublicationSendRetryDelay
+	}
+	p.nextRetry = saturatingAdd(now, retryDelay)
 }
 
 // +checklocks:p.mu

@@ -267,10 +267,67 @@ func TestSSU2OutboundOnlyConnectedUDPHandshakeKeepaliveAndDropInbound(t *testing
 		return serverMetrics.Snapshot().Transport.ReceivedBytes > beforeBytes
 	}, "SSU2 keepalive did not transmit during idle window")
 
-	// Dropping the session must reclaim the connected UDP socket.
+	// Dropping the session must send BlockTermination to the server and reclaim
+	// the connected UDP socket.
 	clientMgr.DropSession(serverLocal.Hash())
 	if clientSock.PeerCount() != 0 {
 		t.Fatalf("PeerCount after DropSession = %d, want 0", clientSock.PeerCount())
+	}
+	waitForCondition(t, 2*time.Second, func() bool {
+		return !serverMgr.HasSession(clientLocal.Hash())
+	}, "server retained zombie SSU2 session after client DropSession")
+}
+
+type stubViableRegistry struct {
+	peer       foundation.Hash
+	hasSession bool
+	viable     bool
+	sends      int
+}
+
+func (r *stubViableRegistry) HasSession(peer foundation.Hash) bool {
+	return r.hasSession && peer == r.peer
+}
+
+func (r *stubViableRegistry) SessionViable(peer foundation.Hash) bool {
+	return r.hasSession && r.viable && peer == r.peer
+}
+
+func (r *stubViableRegistry) Send(_ context.Context, _ foundation.Hash, _ foundation.I2NPMessage) error {
+	r.sends++
+	return nil
+}
+
+func TestEstablishedSenderPrefersViableSessionOverDegraded(t *testing.T) {
+	peer := foundation.Hash{0x42}
+	first := &stubViableRegistry{peer: peer, hasSession: true, viable: false}
+	second := &stubViableRegistry{peer: peer, hasSession: true, viable: true}
+	sender := NewEstablishedSender(first, second)
+
+	if err := sender.Send(t.Context(), peer, foundation.I2NPMessage{}); err != nil {
+		t.Fatalf("Send with degraded primary and viable secondary: %v", err)
+	}
+	if first.sends != 0 || second.sends != 1 {
+		t.Fatalf("sends = (first=%d, second=%d), want (0, 1)", first.sends, second.sends)
+	}
+
+	// Once both transports are viable, fixed registry order (first before second) applies.
+	first.viable = true
+	if err := sender.Send(t.Context(), peer, foundation.I2NPMessage{}); err != nil {
+		t.Fatalf("Send with both viable: %v", err)
+	}
+	if first.sends != 1 || second.sends != 1 {
+		t.Fatalf("sends = (first=%d, second=%d), want (1, 1)", first.sends, second.sends)
+	}
+
+	// If only a degraded session exists, it is still attempted as a fallback.
+	second.hasSession = false
+	first.viable = false
+	if err := sender.Send(t.Context(), peer, foundation.I2NPMessage{}); err != nil {
+		t.Fatalf("Send with only degraded session: %v", err)
+	}
+	if first.sends != 2 || second.sends != 1 {
+		t.Fatalf("sends = (first=%d, second=%d), want (2, 1)", first.sends, second.sends)
 	}
 }
 
