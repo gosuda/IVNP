@@ -239,6 +239,7 @@ type destinationRuntime struct {
 	// +checklocks:maintenanceMu
 	ratchet  *dataplane.GarlicRatchetManager
 	pool     *tunnel.Pool
+	direct   *directCircuitPair
 	profiles *tunnel.PeerProfiles
 	// +checklocks:maintenanceMu
 	build *tunnel.BuildManager
@@ -318,6 +319,9 @@ func (r *destinationRuntime) release() {
 		if r.pool != nil {
 			r.pool.Clear()
 		}
+		if r.direct != nil {
+			r.direct.Close()
+		}
 		if r.tunnels != nil && r.local != nil {
 			r.tunnels.RemoveOwner(r.local.Hash())
 		}
@@ -368,6 +372,9 @@ func (r *destinationRuntime) maintain(ctx context.Context, now uint64) error {
 		return nil
 	}
 	var result error
+	if r.direct != nil {
+		result = errors.Join(result, r.direct.Ensure(now))
+	}
 	if r.maintainer != nil {
 		_, err := r.maintainer.Maintain(ctx)
 		result = errors.Join(result, err)
@@ -402,6 +409,9 @@ func (r *destinationRuntime) maintainTunnels(ctx context.Context) (int, error) {
 	defer r.notifyChanged()
 	if r.released.Load() || r.maintainer == nil {
 		return 0, nil
+	}
+	if r.direct != nil && r.now != nil {
+		_ = r.direct.Ensure(r.now())
 	}
 	return r.maintainer.Maintain(ctx)
 }
@@ -2830,6 +2840,22 @@ func (d *Controller) ExportLocalRouterInfo() ([]byte, error) {
 	return append([]byte(nil), raw...), nil
 }
 
+// StoredLeaseSet2 returns a stored LeaseSet2 record from this context's NetDB
+// if present.
+func (d *Controller) StoredLeaseSet2(hash foundation.Hash) (foundation.NetworkDatabaseLeaseSet2, bool) {
+	if d == nil {
+		return foundation.NetworkDatabaseLeaseSet2{}, false
+	}
+	d.mu.Lock()
+	running := d.started && !d.closed
+	db := d.database
+	d.mu.Unlock()
+	if !running || db == nil {
+		return foundation.NetworkDatabaseLeaseSet2{}, false
+	}
+	return db.LeaseSet2(hash)
+}
+
 // ExportPeerRouterInfo returns a copy of the signed RouterInfo wire bytes for the
 // given peer from this context's NetDB, if known.
 func (d *Controller) ExportPeerRouterInfo(peer foundation.Hash) ([]byte, bool) {
@@ -3448,22 +3474,41 @@ func (r daemonReplyRoute) NetDBReplyPath() (foundation.Hash, uint32, bool) {
 	return gateway, tunnelID, true
 }
 
-type inboundLeaseSource struct{ pool *tunnel.Pool }
+type inboundLeaseSource struct {
+	pool   *tunnel.Pool
+	direct *directCircuitPair
+}
 
 func (s inboundLeaseSource) CurrentInboundLeases(now uint64) []foundation.NetworkDatabaseLease {
 	if s.pool == nil {
 		return nil
 	}
 	entries := s.pool.PublishableInbound(now)
-	leases := make([]foundation.NetworkDatabaseLease, 0, len(entries))
+	relayed := make([]foundation.NetworkDatabaseLease, 0, len(entries))
 	for _, entry := range entries {
 		if entry.Direction == tunnel.Inbound && entry.Gateway != (foundation.Hash{}) && entry.GatewayTunnelID != 0 && entry.Expires > now {
-			leases = append(leases, foundation.NetworkDatabaseLease{Gateway: entry.Gateway, TunnelID: entry.GatewayTunnelID, EndDate: entry.Expires})
-			if len(leases) == 16 {
+			relayed = append(relayed, foundation.NetworkDatabaseLease{Gateway: entry.Gateway, TunnelID: entry.GatewayTunnelID, EndDate: entry.Expires})
+			if len(relayed) == 16 {
 				break
 			}
 		}
 	}
+	if len(relayed) == 0 {
+		return nil
+	}
+	if s.direct == nil {
+		return relayed
+	}
+	directLease, ok := s.direct.InboundLease(now)
+	if !ok {
+		return relayed
+	}
+	if len(relayed) == 16 {
+		relayed = relayed[:15]
+	}
+	leases := make([]foundation.NetworkDatabaseLease, 0, 1+len(relayed))
+	leases = append(leases, directLease)
+	leases = append(leases, relayed...)
 	return leases
 }
 

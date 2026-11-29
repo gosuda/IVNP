@@ -153,7 +153,10 @@ In the embedded Go API, `RouterConfig` controls router-level exploratory tunnels
 | `Policy.Kind` | `DestinationPublicLS2` | `DestinationPublicLS2` | `DestinationPublicLS2` | `DestinationPublicLS2` | `DestinationPublicLS2`, `DestinationEncryptedLS2` |
 | `Tunnels.Inbound` | `Hops: 3`, `Count: 2` | `Hops: 1`, `Count: 2` | `ZeroHop: true`, `Count: 1, Backup: 1` | `Hops: 1`, `Count: 1, Backup: 1` | `Hops: 0..7` (`ZeroHop: true` for `0`), `Count + Backup <= 16` |
 | `Tunnels.Outbound` | `Hops: 3`, `Count: 2` | `Hops: 1`, `Count: 2` | `ZeroHop: true`, `Count: 1, Backup: 1` | `ZeroHop: true`, `Count: 1, Backup: 1` | `Hops: 0..7` (`ZeroHop: true` for `0`), `Count + Backup <= 16` |
+| `Tunnels.Path` | `PathRelayed` | `PathRelayed` | `PathRelayed` | `PathRelayed` | `PathRelayed`, `PathDirectFirst`, `PathDirectOutbound` (`Inbound.ZeroHop == false`; `FallbackDelay <= 30s`, `FailureTTL <= 1h`) |
 | `Tunnels.RenewBefore` | `210s` (`3m30s`) | `180s` (`3m00s`) | `180s` (`3m00s`) | `180s` (`3m00s`) | `1s..9m59s` |
+
+All destination presets accept variadic `DestinationOption` modifiers (`WithHops(1, 0)` for single-relay asymmetric routing without exposing router IPs in `LeaseSet2`, `WithDirectOutbound` to keep `LeaseSet2` relay-only while attempting 0-hop direct dials, and `WithDirectFirst` / `WithDirectFirstOn(network, delay...)` for bidirectional 0-hop direct-first Happy Eyeballs with automatic relayed fallback). `DefaultIVNPNetwork()` defaults to `OfficialIVNPReseedURL` (`https://hotseed.gosuda.org/i2pseeds.su3?netid=105`); pass `WithDisableReseed()` for offline or statically seeded meshes.
 | `ReadyMode` | `ReadyAnyNetwork` | `ReadyAnyNetwork` | `ReadyAnyNetwork` | `ReadyAnyNetwork` | `ReadyAnyNetwork`, `ReadyBlocking`, `ReadyAsync` |
 | `PacketQueue` | `64` pkts / `1 MiB` | `64` pkts / `1 MiB` | `64` pkts / `1 MiB` | `64` pkts / `1 MiB` | `MaxPackets > 0`, `MaxBytes >= MaxReceiveDatagramSize` |
 | `Bandwidth` | `nil` (inherits `1 MiB/s` / `2 MiB` on `public`) | `nil` (inherits Unlimited) | `nil` (inherits Unlimited) | `nil` (inherits Unlimited) | `BandwidthLimit{Unlimited: true}` or `1 KiB..1 GiB` per-direction TX/RX token buckets |
@@ -220,13 +223,14 @@ Every preset applies its baseline values first (`DefaultOperatingForProfile`), a
 
 Private networks never contact public I2P reseed servers unless explicitly configured. You can seed a private network using three methods:
 
-1. **In-Memory / Programmatic Peer Seeds (`WithPeerSeeds` or `Router.ImportRouterInfo`)**:
+1. **In-Memory / Programmatic Peer Seeds (`WithPeerSeeds`, `Router.ImportRouterInfo`, and HTTP Management APIs)**:
    - Export a node's signed `RouterInfo` wire bytes at runtime via `router.ExportLocalRouterInfo("mesh")` and import them into peers via `WithPeerSeeds(riBytes...)` at startup or `router.ImportRouterInfo(ctx, "mesh", riBytes)` dynamically (for example, after discovering a peer over mDNS, Bluetooth LE, QR code, or a coordination API).
+   - On standalone `ivnpd` nodes, extract `RouterInfo` bytes via `GET /router-info` (Control API) or `GET /api/router-info` (WebUI API) and register peers live via `POST /peers/import` or `POST /api/peers/import` without restarting the daemon.
 2. **Static `RouterInfo` Files on Disk (`[netdb] bootstrap_router_info_files`)**:
    - In `ivnp.conf`, list up to 64 comma-separated paths to `.dat` `RouterInfo` files. On startup, the control plane verifies each file's cryptographic signature and `netId` before admitting it into the NetDB.
 3. **Private `ivnp-reseed` HTTPS Server (`WithReseedURLs` + `WithTrustedReseedCerts`)**:
-   - For larger `dedicated` deployments (`10+` nodes), run `cmd/ivnp-reseed` configured with your private `netId` and a dedicated RSA-4096 signing certificate.
-   - Configure nodes with `WithReseedURLs([]string{"https://reseed.internal.example/i2pseeds.su3?netid=42"})` and `WithTrustedReseedCerts(privateRootCertPEM)`. Note that every reseed URL **must** include the exact `?netid=<NetworkID>` query string (`networks.go:validateBootstrap`), preventing accidental cross-network seeding.
+   - For larger `dedicated` deployments (`10+` nodes), run `cmd/ivnp-reseed` configured with `-dedicated-netids <id>` (which runs an isolated dedicated floodfill crawler sharing `-router-port` when `-dedicated-crawl` is enabled, plus an optional `-admin-listen` API for manual `POST /admin/peers/import` and `GET /admin/router-info`).
+   - Configure nodes with `WithReseedURLs([]string{"https://reseed.internal.example/i2pseeds.su3?netid=42"})` and `WithTrustedReseedCerts(privateRootCertPEM)`. Every reseed URL must include the exact `?netid=<NetworkID>` query string (`networks.go:validateBootstrap`), preventing accidental cross-network seeding.
 
 ---
 

@@ -16,6 +16,7 @@ import (
 	"gosuda.org/ivnp/cryptography"
 	"gosuda.org/ivnp/dataplane"
 	"gosuda.org/ivnp/foundation"
+	"gosuda.org/ivnp/interfaces/destination"
 	"gosuda.org/ivnp/observability"
 )
 
@@ -50,6 +51,10 @@ type StreamingTunnelSenderConfig struct {
 	PreparationCapacity int
 	WaiterCapacity      int
 	PreparationTimeout  time.Duration
+	PathPolicy          destination.PathPolicy
+	DirectOutbound      func(uint64) (controlplanetunnel.Entry, bool)
+	HasSession          func(foundation.Hash) bool
+	DirectByDefault     bool
 }
 
 // RemoteELSContext supplies the unblinded identity, blinding secret, and
@@ -124,7 +129,13 @@ type StreamingTunnelSender struct {
 	// +checklocks:remoteMu
 	failedLeases map[failedLeasePath]failedLeaseEvidence
 	// +checklocks:remoteMu
+	directFailed map[foundation.Hash]uint64
+	// +checklocks:remoteMu
 	failedRouteCapacity int
+	pathPolicy          destination.PathPolicy
+	directOutbound      func(uint64) (controlplanetunnel.Entry, bool)
+	hasSession          func(foundation.Hash) bool
+	directByDefault     bool
 }
 
 type routePreparationKey struct {
@@ -184,6 +195,19 @@ func (s *StreamingTunnelSender) PrepareHandshake(ctx context.Context, remote fou
 			s.execution.RetireUnresponsiveRoute(receipt)
 		}
 	}
+	if s.pathPolicy.Mode != destination.PathRelayed && s.directOutbound != nil {
+		s.lifecycleMu.RLock()
+		released := s.released
+		var directReply dataplane.StreamingTunnelHandshakeFeedback
+		var ok bool
+		if !released {
+			directReply, ok = s.tryPrepareConnectedDirectReply(ctx, remote)
+		}
+		s.lifecycleMu.RUnlock()
+		if ok {
+			return directReply, nil
+		}
+	}
 	if err := s.PrepareDestination(ctx, remote); err != nil {
 		return nil, err
 	}
@@ -192,6 +216,13 @@ func (s *StreamingTunnelSender) PrepareHandshake(ctx context.Context, remote fou
 		return nil, dataplane.RouterErrPreparedRouteMissing
 	}
 	return &streamingHandshakeFeedback{sender: s, receipt: receipt}, nil
+}
+
+func (f *streamingHandshakeFeedback) ConnectionPath() destination.ConnectionPath {
+	if f.receipt.Direct {
+		return destination.ConnectionPathDirect
+	}
+	return destination.ConnectionPathRelayed
 }
 
 func (f *streamingHandshakeFeedback) SendTunnel(ctx context.Context, delivery dataplane.StreamingTunnelDelivery) error {
@@ -418,7 +449,9 @@ func NewStreamingTunnelSender(config StreamingTunnelSenderConfig) (*StreamingTun
 		tunnels: config.Tunnels, prepareTunnel: config.PrepareTunnel, replySlots: make(chan struct{}, config.PreparationCapacity), logger: config.Logger,
 		awaitControl: config.AwaitControl,
 		replyGates:   make(map[foundation.Hash]*ratchetReplyGate), replyGateCapacity: config.RouteCapacity,
-		failedRoutes: make(map[failedRoutePath]uint64), failedLeases: make(map[failedLeasePath]failedLeaseEvidence), failedRouteCapacity: config.RouteCapacity,
+		failedRoutes: make(map[failedRoutePath]uint64), failedLeases: make(map[failedLeasePath]failedLeaseEvidence),
+		directFailed: make(map[foundation.Hash]uint64), failedRouteCapacity: config.RouteCapacity,
+		pathPolicy: config.PathPolicy, directOutbound: config.DirectOutbound, hasSession: config.HasSession, directByDefault: config.DirectByDefault,
 		seedRouterInfo: config.SeedRouterInfo, now: config.Now, remoteELS: policies, generation: 1, policyGeneration: 1,
 		localPublication: publication, localPublicationType: publicationType,
 		pending: make(map[routePreparationKey]*routePreparation), pendingCapacity: config.PreparationCapacity,
@@ -531,6 +564,7 @@ func (s *StreamingTunnelSender) ReleaseSensitive() {
 	clear(s.replyGates)
 	clear(s.failedRoutes)
 	clear(s.failedLeases)
+	clear(s.directFailed)
 	s.remoteMu.Unlock()
 	s.seedMu.Lock()
 	clear(s.seedCache[:])
@@ -745,8 +779,11 @@ func (s *StreamingTunnelSender) resolveRoute(ctx context.Context, remote foundat
 				return route, keyErr
 			}
 			route.KeyType, route.KeyData = key.Type, append([]byte(nil), key.Data...)
-			lease, err = selectLease2(*set2, now, pick)
 			leaseCount = set2.LeaseCount()
+			if s.shouldDeferDirectLease0(*set2, remote, now, leaseCount) && pick%uint64(leaseCount) == 0 {
+				pick++
+			}
+			lease, err = selectLease2(*set2, now, pick)
 			route.Expires = leaseSet2Deadline(*set2)
 			if encrypted {
 				route.Expires = min(route.Expires, encryptedExpires)
@@ -858,6 +895,7 @@ func (s *StreamingTunnelSender) resolveRoute(ctx context.Context, remote foundat
 		route.Expires = min(route.Expires, circuit.ExpiresAt)
 	}
 	route.Gateway, route.TunnelID, route.Circuit = lease.Gateway, lease.TunnelID, outbound.Circuit
+	route.Direct = s.directByDefault
 	route.Expires = min(route.Expires, lease.EndDate, outbound.Expires)
 	if storeType, stored, ok := s.database.StoredLeaseSet(s.owner); ok {
 		if route.Legacy || storeType == foundation.I2NPStoreLeaseSet2 {
@@ -1181,6 +1219,15 @@ func (s *StreamingTunnelSender) routeStillUsable(receipt dataplane.RouterPrepare
 				if candidate.ExpiresAt == 0 || candidate.ExpiresAt > now {
 					circuitValid = true
 					break
+				}
+			}
+		}
+	}
+	if !circuitValid && s.directOutbound != nil {
+		if entry, ok := s.directOutbound(now); ok && entry.Circuit == receipt.Circuit {
+			if candidate, ok := s.tunnels.InspectCircuit(entry.ID); ok && candidate.Token == entry.Circuit && candidate.Owner == s.owner {
+				if candidate.ExpiresAt == 0 || candidate.ExpiresAt > now {
+					circuitValid = true
 				}
 			}
 		}

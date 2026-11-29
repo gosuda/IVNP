@@ -159,6 +159,17 @@ Usage of ivnp-reseed:
         Directory containing per-network net-<id>/*.dat (or *.info) signed
         RouterInfo seed files for dedicated IVNP networks
         (default "<data-dir>/dedicated-seeds", env RESEED_DEDICATED_SEED_DIR)
+  -dedicated-crawl
+        Run isolated embedded floodfill crawler router(s) for -dedicated-netids
+        sharing -router-port via SharedPortMux (default true, env RESEED_DEDICATED_CRAWL;
+        disabled when -no-router is set)
+  -admin-listen string
+        Separate authenticated HTTP admin listener for manual peer import and
+        RouterInfo export (for example 127.0.0.1:8081; disabled when empty,
+        env RESEED_ADMIN_LISTEN)
+  -admin-token string
+        Bearer token for -admin-listen (required >= 16 bytes when bound to a
+        non-loopback address, env RESEED_ADMIN_TOKEN)
   -signer-id string
         SU3 signer common name (default "reseed@ivnp.network", env RESEED_SIGNER_ID)
   -seed-phrase string
@@ -204,14 +215,32 @@ Usage of ivnp-reseed:
 | `RESEED_SEED_KDF` | `-seed-kdf` | Versioned seed phrase derivation, `hkdf-sha512` (default) or `argon2id-v2`. See [Seed Phrase Derivation Versions](#seed-phrase-derivation-versions). |
 | `RESEED_DEDICATED_NETIDS` | `-dedicated-netids` | Comma-separated dedicated IVNP network IDs co-served alongside the primary public network (`1..255`, excluding `2`). |
 | `RESEED_DEDICATED_SEED_DIR` | `-dedicated-seed-dir` | Root directory containing `net-<id>/*.dat` signed `RouterInfo` files for dedicated IVNP networks. |
+| `RESEED_DEDICATED_CRAWL` | `-dedicated-crawl` | Enable isolated embedded floodfill crawler routers for `-dedicated-netids` sharing `-router-port` (`true` by default unless `-no-router` is set). |
+| `RESEED_ADMIN_LISTEN` | `-admin-listen` | Separate HTTP admin listener for manual peer import and `RouterInfo` export (disabled when empty). |
+| `RESEED_ADMIN_TOKEN` | `-admin-token` | Bearer token for `-admin-listen` (mandatory `>= 16` bytes for non-loopback binds). |
 
-### Dedicated IVNP Network Co-Serving & Zero Public Leakage
+### Dedicated IVNP Network Co-Serving, Live Crawling & Manual Bootstrap Admin API
 
 `ivnp-reseed` can serve signed SU3 archives for one or more dedicated IVNP networks (for example, the official IVNP dedicated network `netId = 105` or testnet `106`, including peers advertising `VTLS`, `VQUIC`, `NTCP2`, or `SSU2` addresses) from the same server instance while maintaining strict isolation from public I2P (`netId = 2`):
 
-1. Place verified signed `RouterInfo` files (`.dat` or `.info`) under `<dedicated-seed-dir>/net-<id>/` (for example, `<dedicated-seed-dir>/net-105/*.dat`) and pass `-dedicated-netids 105`.
-2. On startup and every `-interval` pass, `BuildDedicatedPackageFromDir` verifies each `RouterInfo` signature and checks exact `netId` equality, rejects foreign or malformed files, deduplicates by router hash, signs `<data-dir>/i2pseeds-net<id>.su3`, and publishes it on `/i2pseeds.su3?netid=<id>` and `/net/<id>/i2pseeds.su3` with `Cache-Control: private`.
-3. The primary public store (`NewPeerStoreForNetwork(2)`) rejects any `RouterInfo` with `netId != 2` or any `VTLS`/`VQUIC` address. Public endpoints (`/`, `/stats`, `/health`, and `/i2pseeds.su3?netid=2`) never expose dedicated `netId`s, peer counts, IP addresses, SNI bitsets, or ShortIDs.
+1. **Isolated Dedicated Floodfill Crawler (`-dedicated-crawl=true`)**: When `-dedicated-netids 105` runs alongside the embedded router, `DedicatedNetworkRunner` launches an isolated floodfill `node.Subsystem` per dedicated `netId` sharing the same `-router-port` TCP/UDP port via `SharedPortMux` (with `VTLS`, `VQUIC`, `NTCP2`, and `SSU2` enabled on the dedicated context and strictly `NTCP2`/`SSU2` on public `netId = 2`). Each runner preloads `<dedicated-seed-dir>/net-<id>/*.dat`, harvests newly discovered verified NetDB peers on every crawl tick, and self-anchors its own signed `RouterInfo` when `-router-advertise-host` is set.
+2. **SU3 Packaging & Zero Public Leakage**: On startup, on every `-interval` pass, and immediately after a manual admin import, `DedicatedNetworkRunner.Refresh` verifies signatures and exact `netId` equality, deduplicates by router hash, signs `<data-dir>/i2pseeds-net<id>.su3`, and publishes it on `/i2pseeds.su3?netid=<id>` and `/net/<id>/i2pseeds.su3` with `Cache-Control: private`. The primary public store (`NewPeerStoreForNetwork(2)`) rejects any `RouterInfo` with `netId != 2` or any `VTLS`/`VQUIC` address. Public endpoints (`/`, `/stats`, `/health`, and `/i2pseeds.su3?netid=2`) never expose dedicated `netId`s, peer counts, IP addresses, SNI bitsets, or ShortIDs.
+3. **Separate Admin Listener (`-admin-listen`) for Initial Network Bootstrap**: Bind `-admin-listen 127.0.0.1:8081` (or a non-loopback address with `-admin-token` of at least `16` bytes) to manually extract signed `RouterInfo` records or register bootstrap nodes without touching the public reseed listener:
+
+| Method & Endpoint | Description |
+| :--- | :--- |
+| `GET /admin/router-info` | Exports the embedded router's signed `RouterInfo` as raw `.dat` bytes or JSON (`?format=json`). Optional `?netid=<id>` selects a dedicated crawler (omitted uses primary `-netid`); optional `?hash=<i2p-b64\|hex\|b32>` exports a known peer |
+| `GET /admin/peers` | Lists indexed peers (`hash`, `b32`, `floodfill`, `transports`, `published_at`, `reachable`) for the primary or `?netid=<id>` dedicated network |
+| `POST /admin/peers/import`, `POST /admin/router-info` | Manually registers one raw `.dat` `RouterInfo` or up to `64` JSON base64 entries (`{"router_info_base64":"..."}` or `{"router_infos_base64":[...]}`). Auto-routes by the signed `RouterInfo`'s `netId` (or validates against `?netid=<id>`), persists dedicated peers under `<dedicated-seed-dir>/net-<id>/`, imports into the live NetDB, and immediately republishes `i2pseeds-net<id>.su3` |
+| `POST /admin/refresh` | Triggers an immediate repackage for `?netid=<id>` (or all configured networks when omitted) |
+
+```sh
+# Extract the reseed node's own netId=105 RouterInfo:
+curl -fsS "http://127.0.0.1:8081/admin/router-info?netid=105" -o reseed-net105.dat
+
+# Register a newly launched ivnpd node into netId=105 and republish i2pseeds-net105.su3 immediately:
+curl -fsS -X POST --data-binary @node1.dat "http://127.0.0.1:8081/admin/peers/import?netid=105"
+```
 
 When `RESEED_SEED_PHRASE` is set, `ivnp-reseed` reproduces the exact same RSA-4096 private key and X.509 certificate in memory on every restart; no private key file is ever written to disk. If no seed phrase is provided, `ivnp-reseed` generates an ephemeral keypair at startup.
 

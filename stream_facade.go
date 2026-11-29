@@ -419,7 +419,24 @@ type streamConn struct {
 	err     error
 }
 
+// ConnectionPathOf reports whether conn was established directly (0-hop) or
+// through a relayed tunnel path. Connections that do not expose path metadata
+// return ConnectionPathUnknown.
+func ConnectionPathOf(conn net.Conn) ConnectionPath {
+	if p, ok := conn.(interface{ ConnectionPath() ConnectionPath }); ok {
+		return p.ConnectionPath()
+	}
+	return ConnectionPathUnknown
+}
+
 func (c *streamConn) NetworkContext() string { return c.netName }
+
+func (c *streamConn) ConnectionPath() ConnectionPath {
+	if c == nil || c.Conn == nil {
+		return ConnectionPathUnknown
+	}
+	return ConnectionPathOf(c.Conn)
+}
 
 func (d *Destination) wrapStream(connection net.Conn, network, netName string) (net.Conn, error) {
 	local, err := ParseAddr(connection.LocalAddr().String())

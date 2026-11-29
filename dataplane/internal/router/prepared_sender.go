@@ -57,6 +57,8 @@ type PreparedRouteSender struct {
 	// +checklocks:routesMu
 	routes map[foundation.Hash]*preparedRouteEntry
 	// +checklocks:routesMu
+	probes map[uint64]*preparedRouteEntry
+	// +checklocks:routesMu
 	retiring map[*preparedRouteEntry]struct{}
 	// +checklocks:routesMu
 	generation    uint64
@@ -81,7 +83,7 @@ func NewPreparedRouteSender(config PreparedRouteSenderConfig) (*PreparedRouteSen
 		owner: config.Owner, garlic: config.Garlic, ratchet: config.Ratchet, tunnels: config.Tunnels,
 		now: config.Now, nextID: config.NextID, limiter: config.Limiter, metrics: config.Metrics, logger: config.Logger,
 		scratch: make(chan *streamingSenderScratch, slots), scratchSlots: slots,
-		routes: make(map[foundation.Hash]*preparedRouteEntry, config.RouteCapacity), routeCapacity: config.RouteCapacity, generation: 1,
+		routes: make(map[foundation.Hash]*preparedRouteEntry, config.RouteCapacity), probes: make(map[uint64]*preparedRouteEntry, config.RouteCapacity), routeCapacity: config.RouteCapacity, generation: 1,
 		retiring: make(map[*preparedRouteEntry]struct{}, config.RouteCapacity),
 	}
 	for range slots {
@@ -105,11 +107,16 @@ func (s *PreparedRouteSender) ReleaseSensitive() {
 	s.routesMu.Lock()
 	routes := s.routes
 	s.routes = nil
+	probes := s.probes
+	s.probes = nil
 	retiring := s.retiring
 	s.retiring = nil
 	s.routesMu.Unlock()
 	for _, route := range routes {
 		route.retire()
+	}
+	for _, probe := range probes {
+		probe.retire()
 	}
 	for route := range retiring {
 		route.retire()
@@ -264,7 +271,16 @@ func (s *PreparedRouteSender) sendTunnel(ctx context.Context, delivery dataplane
 	if len(delivery.Payload) > foundation.I2NPI2PDMaxPayload-4-destinationDataHeaderLen {
 		return foundation.I2NPErrPayloadTooLarge
 	}
-	entry, err := s.acquireRoute(delivery.To)
+	var entry *preparedRouteEntry
+	var err error
+	if receipt != nil && receipt.probe {
+		if receipt.Remote != delivery.To {
+			return ErrPreparedRouteMissing
+		}
+		entry, err = s.acquireProbeRoute(*receipt)
+	} else {
+		entry, err = s.acquireRoute(delivery.To)
+	}
 	if err != nil {
 		return err
 	}

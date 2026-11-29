@@ -50,7 +50,7 @@ ivnpd -memory
 | **HTTP Proxy** | `127.0.0.1:4444` | `.i2p` eepsite proxy and clearnet outproxy forwarding (`HTTP` and `CONNECT`) |
 | **SOCKS5 Proxy** | `127.0.0.1:4447` | SOCKS5 `CONNECT` proxy for `.b32.i2p` and base64 destinations (enable with `-socks5`) |
 | **SAM v3.3 Bridge** | `127.0.0.1:7656` (TCP) / `7655` (UDP) | Simple Anonymous Messaging v3.1-v3.3 control and datagram sockets |
-| **Control API** | `127.0.0.1:7650` | Bearer-authenticated JSON status and readiness endpoints (`/readyz`, `/status`, `/destinations`; opt-in) |
+| **Control API** | `127.0.0.1:7650` | Bearer-authenticated status, readiness, destination catalog, `RouterInfo` extraction, and manual peer import endpoints (`/readyz`, `/status`, `/destinations`, `GET /router-info`, `POST /peers/import`; opt-in) |
 | **Metrics & Probes** | `127.0.0.1:9090` | Dedicated Prometheus `/metrics` and `/healthz`, `/livez`, `/readyz` listener (opt-in; `/healthz`, `/livez`, `/readyz`, `/varz` are also served on `:7070`, where `/varz` requires the WebUI token when one is set) |
 
 ### Daemon Configuration & Flags
@@ -159,13 +159,12 @@ func runService(ctx context.Context) error {
 
 ### Official Dual-Homed IVNP Preset (`netId = 105` + Public `i2p`) and Happy Eyeballs
 
-`DefaultIVNPRouterConfig` runs the official IVNP dedicated network (`ivnp_net`, `netId = 105`, with `VQUIC`, `VTLS`, `NTCP2`, and `SSU2` plus automatic SNI class pinning) alongside public I2P (`i2p`, `netId = 2`, `NTCP2` and `SSU2` only) over one shared TCP port and one shared UDP port (`SharedPorts = true`). Pairing it with `IVNPDestinationConfig` binds a single `.b32.i2p` address across both overlays while keeping routing tables and `RouterInfo` records isolated:
+`DefaultIVNPRouterConfig` runs the official IVNP dedicated network (`ivnp_net`, `netId = 105`, with `VQUIC`, `VTLS`, `NTCP2`, and `SSU2`, automatic SNI class pinning, and the default reseed endpoint `https://hotseed.gosuda.org/i2pseeds.su3?netid=105`, disableable with `WithDisableReseed()`) alongside public I2P (`i2p`, `netId = 2`, `NTCP2` and `SSU2` only) over one shared TCP port and one shared UDP port (`SharedPorts = true`). Pairing it with `IVNPDestinationConfig` binds a single `.b32.i2p` address across both overlays while keeping routing tables and `RouterInfo` records isolated:
 
 ```go
 bind := netip.MustParseAddrPort("0.0.0.0:443")
 cfg := ivnp.DefaultIVNPRouterConfig(
 	ivnp.WithListenAddress(bind, bind),
-	ivnp.WithPeerSeeds(ivnpSeedRouterInfos...),
 )
 
 router, err := ivnp.NewRouter(ctx, cfg)
@@ -176,7 +175,11 @@ defer router.Close()
 
 // Shares one .b32.i2p identity across ivnp_net (1-hop) and public i2p (3-hop).
 // ReadyAnyNetwork returns as soon as the fastest bound network converges.
-dest, err := router.NewDestination(ctx, ivnp.IVNPDestinationConfig())
+// Opt-in DestinationOptions tune per-network hops and 0-hop direct-first Happy Eyeballs.
+dest, err := router.NewDestination(ctx, ivnp.IVNPDestinationConfig(
+	ivnp.WithNetworkHops(ivnp.NetworkNameIVNP, 1, 0),
+	ivnp.WithDirectFirstOn(ivnp.NetworkNameIVNP, 200*time.Millisecond),
+))
 if err != nil {
 	return err
 }
@@ -184,9 +187,14 @@ defer dest.Close()
 
 // "ivnp" (or DialStream) runs Happy Eyeballs: ivnp_net first, i2p hedged after 250ms.
 conn, err := dest.DialContext(ctx, "ivnp", net.JoinHostPort(remoteB32, "8080"))
+if err != nil {
+	return err
+}
+defer conn.Close()
+fmt.Println("network:", ivnp.ConnectionNetwork(conn), "path:", ivnp.ConnectionPathOf(conn))
 ```
 
-Custom overlays can also be composed directly with `NewRouterConfig`, `NewDedicatedNetwork`, `NewDirectNetwork` (`0-hop` low-latency meshes), and `NewClientNetwork` (zero-listener outbound-only `0-hop out / 1-hop in` clients). Calling `dest.DialNetwork(ctx, "ivnp_net", addr)` targets a single named network, and `dest.ListenContext(ctx, "ivnp", ":8080")` returns a merged listener accepting connections from any bound network.
+All destination presets (`DefaultDestinationConfig`, `DedicatedDestinationConfig`, `IVNPDestinationConfig`, `DirectDestinationConfig`, and `ClientDestinationConfig`) accept variadic `DestinationOption` modifiers while keeping existing defaults unchanged (`1-hop` on `ivnp_net`, `3-hop` on `i2p`). Use `WithHops(1, 0)` for single-relay asymmetric routing without exposing router IPs in `LeaseSet2`, `WithDirectOutbound` to keep `LeaseSet2` relay-only while attempting 0-hop direct outbound connections, or `WithDirectFirst` to publish a 0-hop direct lease ahead of relayed backups with Happy Eyeballs fallback. Custom overlays can also be composed directly with `NewRouterConfig`, `NewDedicatedNetwork`, `NewDirectNetwork` (`0-hop` low-latency meshes), and `NewClientNetwork` (zero-listener outbound-only `0-hop out / 1-hop in` clients). Calling `dest.DialNetwork(ctx, "ivnp_net", addr)` targets a single named network, and `dest.ListenContext(ctx, "ivnp", ":8080")` returns a merged listener accepting connections from any bound network.
 
 ### Authenticated vs. Unauthenticated Datagrams
 

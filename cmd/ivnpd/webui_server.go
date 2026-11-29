@@ -318,6 +318,8 @@ func (s *WebUIServer) Start(parent context.Context) error {
 	mux.HandleFunc("/api/tunnels", s.withNode(s.handleTunnels))
 	mux.HandleFunc("/api/netdb", s.withNode(s.handleNetDB))
 	mux.HandleFunc("/api/peers", s.withNode(s.handlePeers))
+	mux.HandleFunc("/api/peers/import", s.withNode(s.handlePeerImport))
+	mux.HandleFunc("/api/router-info", s.withNode(s.handleRouterInfo))
 	mux.HandleFunc("/api/destinations", s.withNode(s.handleDestinations))
 	mux.HandleFunc("/api/config", s.handleConfig)
 	mux.HandleFunc("/api/config/rollback", s.withNode(s.handleConfigRollback))

@@ -2,30 +2,41 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/rsa"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
+	"gosuda.org/ivnp/controlplane"
+	"gosuda.org/ivnp/dataplane"
 	"gosuda.org/ivnp/foundation"
+	"gosuda.org/ivnp/node"
+	"gosuda.org/ivnp/state"
 )
 
 const (
 	maxDedicatedSeedFiles     = 4000
 	maxDedicatedSeedFileBytes = 64 << 10
+	sharedReseedPortGroup     = "reseed-router"
 )
 
 var (
-	errInvalidDedicatedNetID = errors.New("reseed: invalid dedicated network ID (must be 1..255 and != 2 and != primary)")
-	errNoDedicatedSeeds      = errors.New("reseed: no verified RouterInfos found for dedicated network")
+	errInvalidDedicatedNetID    = errors.New("reseed: invalid dedicated network ID (must be 1..255 and != 2 and != primary)")
+	errNoDedicatedSeeds         = errors.New("reseed: no verified RouterInfos found for dedicated network")
+	errRouterInfoInvalid        = errors.New("reseed: invalid or unverified RouterInfo")
+	errRouterInfoNetMismatch    = errors.New("reseed: RouterInfo netId does not match target network")
+	errDedicatedCrawlerInactive = errors.New("reseed: dedicated crawler router is not running for this network")
 )
 
 func parseDedicatedNetIDs(raw string, primary uint8) ([]uint8, error) {
@@ -56,17 +67,64 @@ func parseDedicatedNetIDs(raw string, primary uint8) ([]uint8, error) {
 	return out, nil
 }
 
-// BuildDedicatedPackageFromDir scans <seedDir>/net-<netID>/ for verified
-// RouterInfo files (.dat or .info) matching exact netID, deduplicates by hash
-// keeping the newest published entry, and signs an SU3 archive with privKey.
-func BuildDedicatedPackageFromDir(seedDir string, netID uint8, signerID string, privKey *rsa.PrivateKey, now time.Time) (ReseedPackage, error) {
-	if netID == 0 || netID == 2 {
-		return ReseedPackage{}, errInvalidDedicatedNetID
+func parseAndVerifyRouterInfoForNet(raw []byte, expectedNetID uint8) (PeerRecord, foundation.NetworkDatabaseRouterInfo, error) {
+	if len(raw) == 0 || len(raw) > maxDedicatedSeedFileBytes {
+		return PeerRecord{}, foundation.NetworkDatabaseRouterInfo{}, errRouterInfoInvalid
 	}
+	ri, err := foundation.NetworkDatabaseParseRouterInfo(raw)
+	if err != nil {
+		return PeerRecord{}, foundation.NetworkDatabaseRouterInfo{}, fmt.Errorf("%w: %w", errRouterInfoInvalid, err)
+	}
+	riNetID, ok := routerInfoNetID(ri)
+	if !ok || riNetID != expectedNetID {
+		return PeerRecord{}, foundation.NetworkDatabaseRouterInfo{}, errRouterInfoNetMismatch
+	}
+	if expectedNetID == 2 && routerInfoHasVeilAddress(ri) {
+		return PeerRecord{}, foundation.NetworkDatabaseRouterInfo{}, errRouterInfoInvalid
+	}
+	valid, verifyErr := ri.Verify()
+	if verifyErr != nil || !valid {
+		return PeerRecord{}, foundation.NetworkDatabaseRouterInfo{}, errRouterInfoInvalid
+	}
+	return peerRecordFromRouterInfo(ri, raw), ri, nil
+}
+
+func peerRecordFromRouterInfo(ri foundation.NetworkDatabaseRouterInfo, raw []byte) PeerRecord {
+	contact := extractRouterAddresses(ri)
+	now := time.Now()
+	return PeerRecord{
+		Hash:        ri.Hash(),
+		Raw:         bytes.Clone(raw),
+		PublishedAt: time.UnixMilli(int64(ri.Published)),
+		IsFloodfill: foundation.NetworkDatabaseIsFloodfill(ri),
+		Family:      contact.family,
+		IPv4:        contact.ipv4,
+		IPv6:        contact.ipv6,
+		Ports:       contact.ports,
+		TCPPorts:    contact.tcpPorts,
+		UDPPorts:    contact.udpPorts,
+		HasNTCP2:    contact.ntcp2,
+		HasSSU2:     contact.ssu2,
+		HasVTLS:     contact.vtls,
+		HasVQUIC:    contact.vquic,
+		Stats: PeerStats{
+			FirstSeen:   now,
+			LastSeen:    now,
+			IsReachable: true,
+		},
+	}
+}
+
+func routerInfoHasRoutableAddress(ri foundation.NetworkDatabaseRouterInfo) bool {
+	contact := extractRouterAddresses(ri)
+	return (len(contact.ipv4) > 0 || len(contact.ipv6) > 0) && len(contact.ports) > 0
+}
+
+func loadVerifiedSeedDir(seedDir string, netID uint8) (map[foundation.Hash]PeerRecord, error) {
 	dir := filepath.Join(seedDir, fmt.Sprintf("net-%d", netID))
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return ReseedPackage{}, err
+		return nil, err
 	}
 	byHash := make(map[foundation.Hash]PeerRecord)
 	processed := 0
@@ -90,41 +148,19 @@ func BuildDedicatedPackageFromDir(seedDir string, netID uint8, signerID string, 
 		if readErr != nil {
 			continue
 		}
-		ri, parseErr := foundation.NetworkDatabaseParseRouterInfo(raw)
+		rec, _, parseErr := parseAndVerifyRouterInfoForNet(raw, netID)
 		if parseErr != nil {
 			continue
 		}
-		riNetID, ok := routerInfoNetID(ri)
-		if !ok || riNetID != netID {
+		if prev, exists := byHash[rec.Hash]; exists && !rec.PublishedAt.After(prev.PublishedAt) {
 			continue
 		}
-		valid, verifyErr := ri.Verify()
-		if verifyErr != nil || !valid {
-			continue
-		}
-		hash := ri.Hash()
-		published := time.UnixMilli(int64(ri.Published))
-		if prev, exists := byHash[hash]; exists && !published.After(prev.PublishedAt) {
-			continue
-		}
-		contact := extractRouterAddresses(ri)
-		byHash[hash] = PeerRecord{
-			Hash:        hash,
-			Raw:         bytes.Clone(raw),
-			PublishedAt: published,
-			IsFloodfill: foundation.NetworkDatabaseIsFloodfill(ri),
-			Family:      contact.family,
-			IPv4:        contact.ipv4,
-			IPv6:        contact.ipv6,
-			Ports:       contact.ports,
-			TCPPorts:    contact.tcpPorts,
-			UDPPorts:    contact.udpPorts,
-			HasNTCP2:    contact.ntcp2,
-			HasSSU2:     contact.ssu2,
-			HasVTLS:     contact.vtls,
-			HasVQUIC:    contact.vquic,
-		}
+		byHash[rec.Hash] = rec
 	}
+	return byHash, nil
+}
+
+func packageDedicatedPeerMap(byHash map[foundation.Hash]PeerRecord, signerID string, privKey *rsa.PrivateKey, now time.Time) (ReseedPackage, error) {
 	if len(byHash) == 0 {
 		return ReseedPackage{}, errNoDedicatedSeeds
 	}
@@ -154,6 +190,20 @@ func BuildDedicatedPackageFromDir(seedDir string, netID uint8, signerID string, 
 	}, nil
 }
 
+// BuildDedicatedPackageFromDir scans <seedDir>/net-<netID>/ for verified
+// RouterInfo files (.dat or .info) matching exact netID, deduplicates by hash
+// keeping the newest published entry, and signs an SU3 archive with privKey.
+func BuildDedicatedPackageFromDir(seedDir string, netID uint8, signerID string, privKey *rsa.PrivateKey, now time.Time) (ReseedPackage, error) {
+	if netID == 0 || netID == 2 {
+		return ReseedPackage{}, errInvalidDedicatedNetID
+	}
+	byHash, err := loadVerifiedSeedDir(seedDir, netID)
+	if err != nil {
+		return ReseedPackage{}, err
+	}
+	return packageDedicatedPeerMap(byHash, signerID, privKey, now)
+}
+
 func refreshDedicatedNetworks(dataDir, seedDir string, netIDs []uint8, signerID string, privKey *rsa.PrivateKey, server *ReseedServer, logger *slog.Logger) {
 	if len(netIDs) == 0 || privKey == nil || server == nil {
 		return
@@ -180,8 +230,10 @@ func refreshOneDedicatedNetwork(dataDir, seedDir string, id uint8, signerID stri
 }
 
 func publishDedicatedPackage(id uint8, su3Path string, pkg ReseedPackage, server *ReseedServer, logger *slog.Logger) {
-	if writeErr := writeFileAtomic(su3Path, pkg.SU3Data, 0644); writeErr != nil && logger != nil {
-		logger.Warn("failed to persist dedicated reseed archive", "netid", id, "path", su3Path, "error", writeErr)
+	if su3Path != "" {
+		if writeErr := writeFileAtomic(su3Path, pkg.SU3Data, 0o644); writeErr != nil && logger != nil {
+			logger.Warn("failed to persist dedicated reseed archive", "netid", id, "path", su3Path, "error", writeErr)
+		}
 	}
 	if regErr := server.RegisterDedicatedPackage(id, pkg); regErr != nil {
 		if logger != nil {
@@ -209,4 +261,379 @@ func loadPersistedDedicatedPackage(id uint8, su3Path string, server *ReseedServe
 		SU3Data:        su3Data,
 		ETag:           etag,
 	})
+}
+
+// DedicatedRunnerConfig configures one isolated dedicated-network reseed
+// runner (and optional live embedded floodfill crawler).
+type DedicatedRunnerConfig struct {
+	NetID          uint8
+	DataDir        string
+	TempDir        string
+	SeedDir        string
+	SignerID       string
+	PrivKey        *rsa.PrivateKey
+	Server         *ReseedServer
+	Logger         *slog.Logger
+	CrawlEnabled   bool
+	RouterPort     int
+	AdvertisedHost string
+	AdvertisedPort int
+	SocketRuntime  dataplane.RouterSocketRuntime
+	SharePortGroup string
+}
+
+// DedicatedNetworkRunner manages peer collection, optional live floodfill
+// crawling, manual peer import/export, and isolated SU3 packaging for one
+// dedicated IVNP network ID (for example netId 105).
+type DedicatedNetworkRunner struct {
+	cfg     DedicatedRunnerConfig
+	su3Path string
+
+	mu sync.Mutex
+	// +checklocks:mu
+	peers map[foundation.Hash]PeerRecord
+	// +checklocks:mu
+	subsystem *node.Subsystem
+}
+
+func NewDedicatedNetworkRunner(cfg DedicatedRunnerConfig) (*DedicatedNetworkRunner, error) {
+	if cfg.NetID == 0 || cfg.NetID == 2 {
+		return nil, errInvalidDedicatedNetID
+	}
+	su3Path := ""
+	if cfg.DataDir != "" {
+		su3Path = filepath.Join(cfg.DataDir, fmt.Sprintf("i2pseeds-net%d.su3", cfg.NetID))
+	}
+	r := &DedicatedNetworkRunner{
+		cfg:     cfg,
+		su3Path: su3Path,
+		peers:   make(map[foundation.Hash]PeerRecord),
+	}
+	if cfg.SeedDir != "" {
+		if seedPeers, err := loadVerifiedSeedDir(cfg.SeedDir, cfg.NetID); err == nil {
+			for h, rec := range seedPeers {
+				r.peers[h] = rec
+			}
+		}
+	}
+	return r, nil
+}
+
+func configureDedicatedCrawlerRouter(cfg DedicatedRunnerConfig) state.ConfigurationOperating {
+	op := state.ConfigurationDefaultOperating()
+	op.DataDir = filepath.Join(cfg.DataDir, fmt.Sprintf("router-net-%d", cfg.NetID))
+	op.StateDir = filepath.Join(op.DataDir, "state")
+	op.StatePath = filepath.Join(op.StateDir, "router.state")
+	op.KeyPath = filepath.Join(op.StateDir, "router.keys")
+	if cfg.TempDir != "" {
+		op.TempDir = cfg.TempDir
+	}
+	op.State.TaintedCopy = true
+	op.State.MaxDestinations = 1
+	op.Network.ID = uint32(cfg.NetID)
+	op.Network.Profile = state.ConfigurationNetworkProfileDedicated
+	op.Router.Floodfill = true
+	op.Router.Transit = false
+
+	port := uint16(0)
+	if cfg.RouterPort > 0 && cfg.RouterPort <= 65535 {
+		port = uint16(cfg.RouterPort)
+	}
+	advertised := state.ConfigurationEndpoint{}
+	if cfg.AdvertisedHost != "" && port > 0 {
+		advertised = state.ConfigurationEndpoint{Host: cfg.AdvertisedHost, Port: uint16(cfg.AdvertisedPort)}
+	}
+	bind := state.ConfigurationEndpoint{Host: "0.0.0.0", Port: port}
+	shareGroup := cfg.SharePortGroup
+	sharePort := shareGroup != ""
+
+	configureTransport := func(dst *state.ConfigurationTransport) {
+		dst.Enabled = true
+		dst.Bind = bind
+		dst.Advertised = advertised
+		dst.SharePort = sharePort
+		dst.ShareGroup = shareGroup
+		dst.MaxSessions = 256
+		dst.IdleTimeout = 10 * time.Minute
+	}
+	configureTransport(&op.NTCP2)
+	configureTransport(&op.SSU2)
+	configureTransport(&op.VTLS)
+	configureTransport(&op.VQUIC)
+	op.NAT.UPnPEndpoint = ""
+	op.NAT.NATPMPEndpoint = netip.AddrPort{}
+
+	op.Reseed.Endpoints = nil
+	op.Reseed.PriorityEndpoints = nil
+
+	op.SAM.Enabled = false
+	op.HTTPProxy.Enabled = false
+	op.SOCKS5.Enabled = false
+	op.Control.Enabled = false
+	op.Metrics.Enabled = false
+	op.AddressBook.Enabled = false
+
+	op.Tunnel.Hops = 1
+	op.Tunnel.ExploratoryInboundTarget = 2
+	op.Tunnel.ExploratoryOutboundTarget = 2
+	op.Tunnel.ExploratoryPoolCapacity = 8
+	op.Tunnel.BuildPendingCapacity = 24
+	op.Tunnel.MaintenanceInterval = 10 * time.Second
+	op.Tunnel.DisableIPRestriction = true
+	op.NetDB.DisableBucketSubnetQuota = true
+	op.NetDB.MinRouters = 1
+	op.NetDB.BucketCapacity = 32
+	op.NetDB.LookupCapacity = 48
+	return op
+}
+
+// Start launches the isolated dedicated floodfill crawler router when
+// CrawlEnabled is true and performs an initial refresh pass.
+func (r *DedicatedNetworkRunner) Start(ctx context.Context) error {
+	r.mu.Lock()
+	if !r.cfg.CrawlEnabled {
+		r.mu.Unlock()
+		r.Refresh(ctx)
+		return nil
+	}
+	bootstrapRIs := make([][]byte, 0, len(r.peers))
+	for _, rec := range r.peers {
+		bootstrapRIs = append(bootstrapRIs, bytes.Clone(rec.Raw))
+	}
+	r.mu.Unlock()
+
+	routerCfg := configureDedicatedCrawlerRouter(r.cfg)
+	sub, err := node.NewSubsystem(routerCfg, node.Options{
+		SocketRuntime:             r.cfg.SocketRuntime,
+		Logger:                    r.cfg.Logger,
+		TaintedCopy:               true,
+		DisableClientDestinations: true,
+		RouterLimit:               maxDedicatedSeedFiles,
+	})
+	if err != nil {
+		return fmt.Errorf("init dedicated crawler netId=%d: %w", r.cfg.NetID, err)
+	}
+	if err := sub.Start(ctx); err != nil {
+		_ = sub.Close()
+		return fmt.Errorf("start dedicated crawler netId=%d: %w", r.cfg.NetID, err)
+	}
+	for _, raw := range bootstrapRIs {
+		if _, importErr := sub.ImportRouterInfo(ctx, raw); importErr != nil && r.cfg.Logger != nil {
+			r.cfg.Logger.Debug("skipped dedicated seed RouterInfo during crawler startup", "netid", r.cfg.NetID, "error", importErr)
+		}
+	}
+	r.mu.Lock()
+	r.subsystem = sub
+	r.mu.Unlock()
+	if r.cfg.Logger != nil {
+		localHash := sub.Hash()
+		r.cfg.Logger.Info("dedicated floodfill crawler started", "netid", r.cfg.NetID, "router_hash", foundation.EncodeI2PBase64(localHash[:]))
+	}
+	r.Refresh(ctx)
+	return nil
+}
+
+// Close shuts down the dedicated embedded router if running.
+func (r *DedicatedNetworkRunner) Close() error {
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	sub := r.subsystem
+	r.subsystem = nil
+	r.mu.Unlock()
+	if sub == nil {
+		return nil
+	}
+	return sub.Close()
+}
+
+// CrawlStep harvests newly discovered peers from the live dedicated NetDB and
+// triggers tunnel probing without rewriting the SU3 archive on every tick.
+func (r *DedicatedNetworkRunner) CrawlStep(ctx context.Context) int {
+	if r == nil {
+		return 0
+	}
+	r.mu.Lock()
+	sub := r.subsystem
+	r.mu.Unlock()
+	if sub == nil {
+		return 0
+	}
+	added := r.harvestFromSubsystem(sub)
+	_ = sub.TriggerTunnelProbe(ctx)
+	return added
+}
+
+func (r *DedicatedNetworkRunner) harvestFromSubsystem(sub *node.Subsystem) int {
+	if sub == nil {
+		return 0
+	}
+	localHash := sub.Hash()
+	var harvested []PeerRecord
+	sub.NetDBVisitRouters(func(ref controlplane.NetworkDatabaseRouterRef) bool {
+		raw := ref.Info.Bytes()
+		if len(raw) == 0 {
+			return true
+		}
+		rec, _, err := parseAndVerifyRouterInfoForNet(raw, r.cfg.NetID)
+		if err != nil || rec.Hash == localHash {
+			return true
+		}
+		harvested = append(harvested, rec)
+		return true
+	})
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	added := 0
+	for _, rec := range harvested {
+		if r.mergePeerLocked(rec) {
+			added++
+		}
+	}
+	return added
+}
+
+// +checklocks:r.mu
+func (r *DedicatedNetworkRunner) mergePeerLocked(rec PeerRecord) bool {
+	if prev, exists := r.peers[rec.Hash]; exists {
+		if !rec.PublishedAt.After(prev.PublishedAt) {
+			return false
+		}
+		r.peers[rec.Hash] = rec
+		return false
+	}
+	if len(r.peers) >= maxDedicatedSeedFiles {
+		return false
+	}
+	r.peers[rec.Hash] = rec
+	return true
+}
+
+// Refresh reloads seed files, harvests live NetDB peers, optionally includes
+// the local advertised floodfill router as a bootstrap anchor, and signs and
+// publishes the dedicated SU3 archive.
+func (r *DedicatedNetworkRunner) Refresh(ctx context.Context) {
+	if r == nil || r.cfg.PrivKey == nil || r.cfg.Server == nil {
+		return
+	}
+	if r.cfg.SeedDir != "" {
+		if seedPeers, err := loadVerifiedSeedDir(r.cfg.SeedDir, r.cfg.NetID); err == nil {
+			r.mu.Lock()
+			for _, rec := range seedPeers {
+				r.mergePeerLocked(rec)
+			}
+			r.mu.Unlock()
+		}
+	}
+	r.mu.Lock()
+	sub := r.subsystem
+	r.mu.Unlock()
+	if sub != nil {
+		r.harvestFromSubsystem(sub)
+	}
+
+	now := time.Now()
+	r.mu.Lock()
+	snapshot := make(map[foundation.Hash]PeerRecord, len(r.peers)+1)
+	for h, rec := range r.peers {
+		snapshot[h] = rec
+	}
+	r.mu.Unlock()
+
+	if sub != nil {
+		if localRaw, err := sub.ExportLocalRouterInfo(); err == nil && len(localRaw) > 0 {
+			if rec, ri, parseErr := parseAndVerifyRouterInfoForNet(localRaw, r.cfg.NetID); parseErr == nil && routerInfoHasRoutableAddress(ri) {
+				snapshot[rec.Hash] = rec
+			}
+		}
+	}
+
+	if len(snapshot) == 0 {
+		if r.su3Path != "" {
+			loadPersistedDedicatedPackage(r.cfg.NetID, r.su3Path, r.cfg.Server, now)
+		}
+		return
+	}
+	pkg, err := packageDedicatedPeerMap(snapshot, r.cfg.SignerID, r.cfg.PrivKey, now)
+	if err != nil {
+		if r.cfg.Logger != nil {
+			r.cfg.Logger.Warn("failed to package dedicated reseed archive", "netid", r.cfg.NetID, "error", err)
+		}
+		return
+	}
+	publishDedicatedPackage(r.cfg.NetID, r.su3Path, pkg, r.cfg.Server, r.cfg.Logger)
+	_ = ctx
+}
+
+// ImportRouterInfo verifies raw against this runner's netID, persists it into
+// <seedDir>/net-<netID>/, admits it into the live dedicated NetDB (if running),
+// and immediately republishes the signed dedicated SU3 archive.
+func (r *DedicatedNetworkRunner) ImportRouterInfo(ctx context.Context, raw []byte) (foundation.Hash, error) {
+	rec, _, err := parseAndVerifyRouterInfoForNet(raw, r.cfg.NetID)
+	if err != nil {
+		return foundation.Hash{}, err
+	}
+	if r.cfg.SeedDir != "" {
+		dir := filepath.Join(r.cfg.SeedDir, fmt.Sprintf("net-%d", r.cfg.NetID))
+		if mkErr := os.MkdirAll(dir, 0o755); mkErr != nil {
+			return foundation.Hash{}, fmt.Errorf("create dedicated seed dir: %w", mkErr)
+		}
+		fileName := "routerInfo-" + foundation.EncodeI2PBase64(rec.Hash[:]) + ".dat"
+		if writeErr := writeFileAtomic(filepath.Join(dir, fileName), raw, 0o600); writeErr != nil {
+			return foundation.Hash{}, fmt.Errorf("persist dedicated seed file: %w", writeErr)
+		}
+	}
+	r.mu.Lock()
+	r.mergePeerLocked(rec)
+	sub := r.subsystem
+	r.mu.Unlock()
+	if sub != nil {
+		if _, importErr := sub.ImportRouterInfo(ctx, raw); importErr != nil {
+			return foundation.Hash{}, importErr
+		}
+	}
+	r.Refresh(ctx)
+	return rec.Hash, nil
+}
+
+// ExportLocalRouterInfo returns the signed RouterInfo of this dedicated
+// network's embedded floodfill router, if crawling is active.
+func (r *DedicatedNetworkRunner) ExportLocalRouterInfo() ([]byte, error) {
+	r.mu.Lock()
+	sub := r.subsystem
+	r.mu.Unlock()
+	if sub == nil {
+		return nil, errDedicatedCrawlerInactive
+	}
+	return sub.ExportLocalRouterInfo()
+}
+
+// ExportPeerRouterInfo returns a copy of a known dedicated peer's RouterInfo.
+func (r *DedicatedNetworkRunner) ExportPeerRouterInfo(hash foundation.Hash) ([]byte, bool) {
+	r.mu.Lock()
+	rec, ok := r.peers[hash]
+	sub := r.subsystem
+	r.mu.Unlock()
+	if ok && len(rec.Raw) > 0 {
+		return bytes.Clone(rec.Raw), true
+	}
+	if sub != nil {
+		return sub.ExportPeerRouterInfo(hash)
+	}
+	return nil, false
+}
+
+// PeerSnapshot returns all currently indexed dedicated peers sorted by hash.
+func (r *DedicatedNetworkRunner) PeerSnapshot() []PeerRecord {
+	r.mu.Lock()
+	out := make([]PeerRecord, 0, len(r.peers))
+	for _, rec := range r.peers {
+		out = append(out, rec)
+	}
+	r.mu.Unlock()
+	slices.SortFunc(out, func(a, b PeerRecord) int {
+		return bytes.Compare(a.Hash[:], b.Hash[:])
+	})
+	return out
 }

@@ -34,6 +34,10 @@ const (
 	// (netId 105). Generic dials with network "ivnp" race all bound networks with
 	// Happy Eyeballs (preferring ivnp_net and hedging public i2p).
 	NetworkNameIVNP = "ivnp_net"
+
+	// OfficialIVNPReseedURL is the default SU3 reseed endpoint for the official
+	// IVNP dedicated overlay network (netId 105).
+	OfficialIVNPReseedURL = "https://hotseed.gosuda.org/i2pseeds.su3?netid=105"
 )
 
 // networkNativeName is the canonical handle of the netId=2 entry.
@@ -491,9 +495,30 @@ func WithSharedPort() NetworkOption {
 	return func(c *NetworkConfig) { c.SharePort = true }
 }
 
-// WithReseedURLs configures the standard reseed URLs.
+// WithReseedURLs configures the standard reseed URLs. Passing nil or an empty
+// slice clears both standard and priority reseed URLs for offline or statically
+// seeded networks.
 func WithReseedURLs(urls []string) NetworkOption {
-	return func(c *NetworkConfig) { c.Bootstrap.ReseedURLs = append([]string(nil), urls...) }
+	return func(c *NetworkConfig) {
+		if len(urls) == 0 {
+			c.Bootstrap.ReseedURLs = nil
+			c.Bootstrap.PriorityReseedURLs = nil
+			return
+		}
+		c.Bootstrap.ReseedURLs = append([]string(nil), urls...)
+	}
+}
+
+// WithDisableReseed disables HTTP SU3 reseeding on this network context,
+// clearing both standard and priority reseed endpoints while preserving any
+// literal RouterInfo seeds configured via WithBootstrapRouterInfos.
+func WithDisableReseed() NetworkOption {
+	return func(c *NetworkConfig) {
+		c.Bootstrap.PriorityReseedURLs = nil
+		c.Bootstrap.PriorityReseedTimeout = 0
+		c.Bootstrap.ReseedURLs = nil
+		c.Bootstrap.ReseedTimeout = 0
+	}
 }
 
 // WithPriorityReseedURLs configures high-priority reseed URLs.
@@ -661,14 +686,20 @@ func DefaultIVNPNetwork(opts ...NetworkOption) NetworkConfig {
 	direction := TunnelDirectionConfig{Hops: 1, Count: 2}
 	veilBase := VeilTransportConfig{TransportConfig: defaults.NTCP2}
 	cfg := NetworkConfig{
-		Name:          NetworkNameIVNP,
-		NetworkID:     NetworkIDIVNP,
-		Profile:       NetworkProfileDedicated,
-		NTCP2:         defaults.NTCP2,
-		SSU2:          defaults.SSU2,
-		VTLS:          veilBase,
-		VQUIC:         veilBase,
-		SharePort:     true,
+		Name:      NetworkNameIVNP,
+		NetworkID: NetworkIDIVNP,
+		Profile:   NetworkProfileDedicated,
+		NTCP2:     defaults.NTCP2,
+		SSU2:      defaults.SSU2,
+		VTLS:      veilBase,
+		VQUIC:     veilBase,
+		SharePort: true,
+		Bootstrap: BootstrapConfig{
+			PriorityReseedURLs:    []string{OfficialIVNPReseedURL},
+			PriorityReseedTimeout: 2 * time.Second,
+			ReseedURLs:            []string{OfficialIVNPReseedURL},
+			ReseedTimeout:         defaults.Bootstrap.ReseedTimeout,
+		},
 		Exploratory:   TunnelPoolConfig{Inbound: direction, Outbound: direction, RenewBefore: 180 * time.Second},
 		Participation: ParticipationContributor,
 		Bandwidth:     BandwidthLimit{Unlimited: true},
@@ -935,6 +966,9 @@ func networkPlan(cfg RouterConfig) ([]NetworkConfig, string, error) {
 		}
 		if err := validateVeilTransport(field+".VQUIC", networks[i].VQUIC, networks[i].Profile, isPublic); err != nil {
 			return nil, "", err
+		}
+		if networks[i].Exploratory.Path != (PathPolicy{}) {
+			return nil, "", invalidConfig(field + ".Exploratory.Path")
 		}
 		if err := validateTunnelPool(field+".Exploratory", networks[i].Exploratory); err != nil {
 			return nil, "", err
