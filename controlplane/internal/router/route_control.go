@@ -937,6 +937,8 @@ type streamingSeedCacheEntry struct {
 	gateway    foundation.Hash
 	expires    uint64
 	retryAfter uint64
+	inFlight   bool
+	done       chan struct{}
 }
 
 func ValidateRemoteELSContexts(policies map[foundation.Hash]RemoteELSContext) error {
@@ -1002,6 +1004,15 @@ func (s *StreamingTunnelSender) seedLeaseGateway(ctx context.Context, outbound c
 	for index := range s.seedCache {
 		entry := s.seedCache[index]
 		if entry.endpoint == endpoint && entry.gateway == gateway {
+			if entry.inFlight {
+				done := entry.done
+				s.seedMu.Unlock()
+				select {
+				case <-done:
+				case <-ctx.Done():
+				}
+				return
+			}
 			if entry.expires > now || entry.retryAfter > now {
 				s.seedMu.Unlock()
 				return
@@ -1009,24 +1020,52 @@ func (s *StreamingTunnelSender) seedLeaseGateway(ctx context.Context, outbound c
 			slot = index
 			break
 		}
-		if slot == -1 && entry.expires <= now && entry.retryAfter <= now {
+		if slot == -1 && !entry.inFlight && entry.expires <= now && entry.retryAfter <= now {
 			slot = index
 		}
 	}
 	if slot == -1 {
-		slot = int(s.seedNext) % len(s.seedCache)
-		s.seedNext = uint8((slot + 1) % len(s.seedCache))
-	}
-	entry := streamingSeedCacheEntry{endpoint: endpoint, gateway: gateway}
-	if err := s.seedRouterInfo(ctx, endpoint, gateway); err != nil {
-		entry.retryAfter = routeDeadline(now, streamingSeedFailureBackoff)
-	} else {
-		entry.expires = outbound.Expires
-		if entry.expires <= now {
-			entry.expires = routeDeadline(now, streamingSeedFailureBackoff)
+		for offset := range len(s.seedCache) {
+			candidate := (int(s.seedNext) + offset) % len(s.seedCache)
+			if !s.seedCache[candidate].inFlight {
+				slot = candidate
+				s.seedNext = uint8((candidate + 1) % len(s.seedCache))
+				break
+			}
 		}
 	}
-	s.seedCache[slot] = entry
+	if slot == -1 {
+		// Every cache slot is actively seeding; run directly without holding seedMu.
+		s.seedMu.Unlock()
+		_ = s.seedRouterInfo(ctx, endpoint, gateway)
+		return
+	}
+	done := make(chan struct{})
+	s.seedCache[slot] = streamingSeedCacheEntry{
+		endpoint: endpoint,
+		gateway:  gateway,
+		inFlight: true,
+		done:     done,
+	}
+	s.seedMu.Unlock()
+
+	defer close(done)
+	err := s.seedRouterInfo(ctx, endpoint, gateway)
+
+	completedAt := s.now()
+	entry := streamingSeedCacheEntry{endpoint: endpoint, gateway: gateway}
+	if err != nil {
+		entry.retryAfter = routeDeadline(completedAt, streamingSeedFailureBackoff)
+	} else {
+		entry.expires = outbound.Expires
+		if entry.expires <= completedAt {
+			entry.expires = routeDeadline(completedAt, streamingSeedFailureBackoff)
+		}
+	}
+	s.seedMu.Lock()
+	if s.seedCache[slot].done == done {
+		s.seedCache[slot] = entry
+	}
 	s.seedMu.Unlock()
 }
 

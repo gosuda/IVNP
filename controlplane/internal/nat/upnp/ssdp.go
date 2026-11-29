@@ -18,6 +18,7 @@ import (
 const (
 	SSDPMulticastAddress  = "239.255.255.250:1900"
 	InternetGatewayDevice = "urn:schemas-upnp-org:device:InternetGatewayDevice:1"
+	ssdpPostResponseGrace = 200 * time.Millisecond
 )
 
 var ErrInvalidSSDPResponse = errors.New("upnp: invalid SSDP response")
@@ -175,6 +176,11 @@ func (c *Client) DiscoverWithConn(ctx context.Context, conn net.PacketConn, dest
 		}
 		seen[key] = struct{}{}
 		responses = append(responses, response)
+		if len(responses) == 1 {
+			if early := time.Now().Add(ssdpPostResponseGrace); early.Before(finish) {
+				finish = early
+			}
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err

@@ -70,3 +70,39 @@ func TestExplorerFillsConfiguredWindowInOneMaintenancePass(t *testing.T) {
 		})
 	}
 }
+
+func TestExplorerDoesNotBackoffBucketOnNoFloodfill(t *testing.T) {
+	database := NewDatabase(foundation.Hash{}, DefaultBucketCapacity)
+	sender := new(requestTestSender)
+	now := uint64(100)
+	requests, err := NewRequestManager(database, sender, requestTestRoute{gateway: requestTestHash(0x81), tunnel: 7, viaTunnel: true}, RequestManagerConfig{
+		Capacity: 16, MaxCandidates: 1, TimeoutMillis: 1000, Now: func() uint64 { return now },
+		Rand: bytes.NewReader(bytes.Repeat([]byte{1}, 128)),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer requests.Close()
+	explorer, err := NewExplorer(ExplorerConfig{
+		Table: database.Routers(), Requests: requests, Now: func() uint64 { return now },
+		Rand: bytes.NewReader(bytes.Repeat([]byte{2}, 2*explorerBootstrapMaxInflight*foundation.HashLength)),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Empty NetDB: Maintain returns nil without deferring bucket 0.
+	if err = explorer.Maintain(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if explorer.failures[0] != 0 || explorer.nextAt[0] != 0 || explorer.cursor != 0 {
+		t.Fatalf("empty-table Maintain penalized bucket 0: failures=%d nextAt=%d cursor=%d", explorer.failures[0], explorer.nextAt[0], explorer.cursor)
+	}
+	// As soon as a floodfill arrives at the same timestamp, bucket 0 is explored immediately.
+	addRequestTestFloodfill(database, requestTestHash(0x80))
+	if err = explorer.Maintain(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if explorer.pending[0].done == nil || explorer.Inflight() != explorerSteadyMaxInflight {
+		t.Fatalf("bucket 0 not explored immediately after floodfill arrived: pending0=%v inflight=%d", explorer.pending[0].done != nil, explorer.Inflight())
+	}
+}

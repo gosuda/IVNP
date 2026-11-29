@@ -18,6 +18,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	controlplanenetdb "gosuda.org/ivnp/controlplane/internal/netdb"
@@ -274,6 +276,9 @@ func (c Client) fetchCandidates(ctx context.Context, endpoint string, seenAt uin
 	if int64(len(archive)) > maxArchive {
 		return nil, ErrArchiveTooLarge
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	payload := archive
 	if len(archive) >= 7 && bytes.Equal(archive[:7], []byte{'I', '2', 'P', 's', 'u', '3', 0}) {
 		now := time.Now()
@@ -320,6 +325,9 @@ func (c Client) fetchCandidates(ctx context.Context, endpoint string, seenAt uin
 	var candidates []reseedCandidate
 	seen := make(map[foundation.Hash]struct{}, len(files))
 	for _, file := range files {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if file.UncompressedSize64 == 0 || file.UncompressedSize64 > uint64(foundation.NetworkDatabaseMaxRouterInfoBytes) {
 			continue
 		}
@@ -454,7 +462,7 @@ func newIngressGuard(subnetQuota, bucketLimit, sourceQuota int) *ingressGuard {
 	}
 }
 
-func (g *ingressGuard) claim(bucket, source int, subnets []ingressSubnet) bool {
+func (g *ingressGuard) canClaim(bucket, source int, subnets []ingressSubnet) bool {
 	if bucket < 0 || bucket >= len(g.bucketUse) || g.bucketUse[bucket] >= g.bucketLimit {
 		return false
 	}
@@ -468,11 +476,20 @@ func (g *ingressGuard) claim(bucket, source int, subnets []ingressSubnet) bool {
 				return false
 			}
 		}
+	}
+	return true
+}
+
+func (g *ingressGuard) claim(bucket, source int, subnets []ingressSubnet) bool {
+	if !g.canClaim(bucket, source, subnets) {
+		return false
+	}
+	if g.subnetQuota > 0 {
 		for _, subnet := range subnets {
 			g.subnetUse[ingressKey{bucket: uint16(bucket), subnet: subnet}]++
 		}
 	}
-	g.sourceUse[perSource]++
+	g.sourceUse[sourceKey{bucket: uint16(bucket), source: source}]++
 	g.bucketUse[bucket]++
 	return true
 }
@@ -688,6 +705,21 @@ func orderByLocalBuckets(slots map[foundation.Hash]*dedupSlot, local foundation.
 // at most an even share of every local bucket. Floodfill
 // anchors closest to the local hash are retained for post-reseed connectivity
 // checks.
+type pendingVerification struct {
+	hash    foundation.Hash
+	bucket  int
+	slot    *dedupSlot
+	subnets []ingressSubnet // precomputed when len(slot.candidates) == 1
+}
+
+type verifiedIngressCandidate struct {
+	hash      foundation.Hash
+	bucket    int
+	candidate reseedCandidate
+	subnets   []ingressSubnet
+	valid     bool
+}
+
 func (c Client) ingestCandidates(slots map[foundation.Hash]*dedupSlot, database *controlplanenetdb.Database, seenAt uint64) ReseedResult {
 	local := database.Routers().Local()
 	ordered := orderByLocalBuckets(slots, local, c.bucketAdmitLimit())
@@ -696,6 +728,95 @@ func (c Client) ingestCandidates(slots map[foundation.Hash]*dedupSlot, database 
 	anchorLimit := c.verifyAnchorCount()
 	var anchors []foundation.Hash
 	admitted := 0
+
+	workers := parallelism.Workers(len(ordered))
+	batchSize := max(1, workers*4)
+	batch := make([]pendingVerification, 0, batchSize)
+	verified := make([]verifiedIngressCandidate, batchSize)
+
+	verifyBatch := func(items []pendingVerification) []verifiedIngressCandidate {
+		out := verified[:len(items)]
+		if workers <= 1 || len(items) == 1 {
+			for i, item := range items {
+				cand, ok := item.slot.verified()
+				if !ok {
+					out[i] = verifiedIngressCandidate{}
+					continue
+				}
+				subnets := item.subnets
+				if subnets == nil {
+					subnets = ingressSubnetsOf(cand.info)
+				}
+				out[i] = verifiedIngressCandidate{
+					hash:      item.hash,
+					bucket:    item.bucket,
+					candidate: cand,
+					subnets:   subnets,
+					valid:     true,
+				}
+			}
+			return out
+		}
+		var next atomic.Uint64
+		var wg sync.WaitGroup
+		workerCount := min(workers, len(items))
+		wg.Add(workerCount)
+		for range workerCount {
+			go func() {
+				defer wg.Done()
+				for {
+					i := int(next.Add(1) - 1)
+					if i >= len(items) {
+						return
+					}
+					item := items[i]
+					cand, ok := item.slot.verified()
+					if !ok {
+						out[i] = verifiedIngressCandidate{}
+						continue
+					}
+					subnets := item.subnets
+					if subnets == nil {
+						subnets = ingressSubnetsOf(cand.info)
+					}
+					out[i] = verifiedIngressCandidate{
+						hash:      item.hash,
+						bucket:    item.bucket,
+						candidate: cand,
+						subnets:   subnets,
+						valid:     true,
+					}
+				}
+			}()
+		}
+		wg.Wait()
+		return out
+	}
+
+	commitBatch := func() {
+		if len(batch) == 0 {
+			return
+		}
+		results := verifyBatch(batch)
+		for _, item := range results {
+			if !item.valid {
+				continue
+			}
+			if !guard.claim(item.bucket, item.candidate.source, item.subnets) {
+				continue
+			}
+			if database.AdmitVerifiedReseedRouterInfo(item.candidate.info, seenAt) != nil {
+				continue
+			}
+			admitted++
+			if foundation.NetworkDatabaseIsFloodfill(item.candidate.info) {
+				anchors = insertAnchor(anchors, local, item.hash, anchorLimit)
+			}
+		}
+		clear(batch)
+		batch = batch[:0]
+	}
+
 	for _, candidate := range ordered {
 		hash := candidate.info.Hash()
 		bucket := leadingZerosXOR(local, hash)
@@ -706,21 +827,24 @@ func (c Client) ingestCandidates(slots map[foundation.Hash]*dedupSlot, database 
 		if slot == nil {
 			continue
 		}
-		candidate, ok := slot.verified()
-		if !ok {
-			continue
+		var precomputedSubnets []ingressSubnet
+		if len(slot.candidates) == 1 {
+			precomputedSubnets = ingressSubnetsOf(slot.candidates[0].info)
+			if !guard.canClaim(bucket, slot.candidates[0].source, precomputedSubnets) {
+				continue // quota already exhausted for this source/subnet: skip signature verification
+			}
 		}
-		if !guard.claim(bucket, candidate.source, ingressSubnetsOf(candidate.info)) {
-			continue
-		}
-		if database.AdmitVerifiedReseedRouterInfo(candidate.info, seenAt) != nil {
-			continue
-		}
-		admitted++
-		if foundation.NetworkDatabaseIsFloodfill(candidate.info) {
-			anchors = insertAnchor(anchors, local, hash, anchorLimit)
+		batch = append(batch, pendingVerification{
+			hash:    hash,
+			bucket:  bucket,
+			slot:    slot,
+			subnets: precomputedSubnets,
+		})
+		if len(batch) == batchSize {
+			commitBatch()
 		}
 	}
+	commitBatch()
 	return ReseedResult{Admitted: admitted, Anchors: anchors}
 }
 
@@ -881,7 +1005,7 @@ func (c Client) FetchAny(ctx context.Context, endpoints []string, database *cont
 	child, cancel := context.WithCancel(ctx)
 	defer cancel()
 	target := c.targetRouterInfos()
-	limit := max(DefaultParallelFetches, parallelism.Workers(len(ordered)))
+	limit := min(len(ordered), max(DefaultParallelFetches*2, len(priority), parallelism.Workers(len(ordered))))
 	state := fetchAnyState{
 		client:          c,
 		ctx:             child,
@@ -917,11 +1041,11 @@ func (c Client) FetchAny(ctx context.Context, endpoints []string, database *cont
 	for range initialParallel {
 		state.launch()
 	}
-	hedgeDelay := time.Second
+	hedgeDelay := 750 * time.Millisecond
 	if hasPriority {
-		hedgeDelay = 2 * time.Second
+		hedgeDelay = 1500 * time.Millisecond
 	} else if c.HTTPClient != nil && c.HTTPClient.Timeout > 0 {
-		hedgeDelay = max(time.Millisecond, c.HTTPClient.Timeout/time.Duration(len(ordered)))
+		hedgeDelay = min(750*time.Millisecond, max(time.Millisecond, c.HTTPClient.Timeout/time.Duration(len(ordered))))
 	}
 	timer := time.NewTimer(hedgeDelay)
 	defer timer.Stop()

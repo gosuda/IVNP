@@ -28,7 +28,10 @@ const (
 	natPMPProbeTimeout   = 500 * time.Millisecond
 )
 
-var errUPnPDiscoveryUnavailable = errors.New("daemon: no UPnP Internet Gateway Device found")
+var (
+	errUPnPDiscoveryUnavailable = errors.New("daemon: no UPnP Internet Gateway Device found")
+	errNATPMPUnavailable        = errors.New("daemon: NAT-PMP gateway did not respond")
+)
 
 var (
 	errLoopbackMappingListener     = errors.New("daemon: automatic mapping requires a non-loopback transport listener")
@@ -113,6 +116,10 @@ type natMappingPublisher struct {
 	// +checklocks:mu
 	cachedPublic netip.Addr
 	// +checklocks:mu
+	natPMPUnavailable bool
+	// +checklocks:mu
+	natPMPUnavailableBound netip.Addr
+	// +checklocks:mu
 	cachedUPnP upnp.Gateway
 	// +checklocks:mu
 	upnpUnavailable bool
@@ -139,7 +146,7 @@ func newNATMappingPublisher(base staticAddressPublisher, ntcp2, ssu2 autoTranspo
 		config:         configTransports{ntcp2: ntcp2, ssu2: ssu2},
 		localInfo:      localInfo,
 		logger:         logger,
-		upnp:           new(upnp.Client),
+		upnp:           &upnp.Client{MX: 1},
 		prefixes:       interfacePrefixes,
 		now:            time.Now,
 		active:         make(map[int]*activeNATMapping, 2),
@@ -278,11 +285,15 @@ func (p *natMappingPublisher) attempt(ctx context.Context, spec natMappingSpec, 
 func (p *natMappingPublisher) attemptNATPMP(ctx context.Context, spec natMappingSpec, externalPort uint16) (*activeNATMapping, error) {
 	p.mu.Lock()
 	cachedClient, cachedGateway, cachedPublic := p.cachedNAT, p.cachedNATIP, p.cachedPublic
+	unavailable := p.natPMPUnavailable && p.natPMPUnavailableBound == spec.boundAddress
 	p.mu.Unlock()
 	if cachedClient != nil {
 		if mapping, err := p.mapNATPMP(ctx, cachedClient, cachedGateway, cachedPublic, spec, externalPort); err == nil {
 			return mapping, nil
 		}
+	}
+	if cachedClient == nil && unavailable {
+		return nil, errNATPMPUnavailable
 	}
 	var candidates []netip.AddrPort
 	if p.natPMPEndpoint.IsValid() {
@@ -301,42 +312,156 @@ func (p *natMappingPublisher) attemptNATPMP(ctx context.Context, spec natMapping
 	if len(candidates) == 0 {
 		return nil, errNoNATPMPGatewayCandidates
 	}
-	var result error
-	for _, endpoint := range candidates {
+	if len(candidates) == 1 {
+		mapping, err := p.probeAndMapSingleNATPMP(ctx, candidates[0], spec, externalPort)
+		if err == nil {
+			return mapping, nil
+		}
+		if ctx.Err() == nil {
+			p.mu.Lock()
+			p.natPMPUnavailable = true
+			p.natPMPUnavailableBound = spec.boundAddress
+			p.mu.Unlock()
+		}
+		return nil, err
+	}
+	mapping, err := p.probeAndMapParallelNATPMP(ctx, candidates, spec, externalPort)
+	if err == nil {
+		return mapping, nil
+	}
+	if ctx.Err() == nil {
+		p.mu.Lock()
+		p.natPMPUnavailable = true
+		p.natPMPUnavailableBound = spec.boundAddress
+		p.mu.Unlock()
+	}
+	return nil, err
+}
+
+func (p *natMappingPublisher) probeAndMapSingleNATPMP(ctx context.Context, endpoint netip.AddrPort, spec natMappingSpec, externalPort uint16) (*activeNATMapping, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	gateway := endpoint.Addr()
+	local, routeErr := p.route(ctx, gateway.String(), endpoint.Port())
+	if routeErr != nil || !boundAccepts(spec.boundAddress, local) {
+		return nil, errNATPMPUnavailable
+	}
+	client := p.newNATPMP(endpoint)
+	public := spec.publicHint
+	observed, publicErr := client.PublicAddress(ctx)
+	if publicErr == nil && validPublicIPv4(observed.Address) {
+		public = observed.Address.Unmap()
+	}
+	if !validPublicIPv4(public) {
+		if publicErr != nil {
+			return nil, publicErr
+		}
+		return nil, errNATPMPUnavailable
+	}
+	mapping, mapErr := p.mapNATPMP(ctx, client, gateway, public, spec, externalPort)
+	if mapErr != nil {
+		return nil, mapErr
+	}
+	p.mu.Lock()
+	p.cachedNAT, p.cachedNATIP, p.cachedPublic = client, gateway, public
+	p.natPMPUnavailable = false
+	p.mu.Unlock()
+	return mapping, nil
+}
+
+type natPMPProbeOutcome struct {
+	index     int
+	gateway   netip.Addr
+	client    natPMPClient
+	public    netip.Addr
+	responded bool
+	err       error
+}
+
+func (p *natMappingPublisher) probeAndMapParallelNATPMP(ctx context.Context, candidates []netip.AddrPort, spec natMappingSpec, externalPort uint16) (*activeNATMapping, error) {
+	probeCtx, cancelProbes := context.WithCancel(ctx)
+	results := make(chan natPMPProbeOutcome, len(candidates))
+	var wg sync.WaitGroup
+	wg.Add(len(candidates))
+	for index, endpoint := range candidates {
+		go func(idx int, ep netip.AddrPort) {
+			defer wg.Done()
+			gateway := ep.Addr()
+			local, routeErr := p.route(probeCtx, gateway.String(), ep.Port())
+			if routeErr != nil || !boundAccepts(spec.boundAddress, local) {
+				results <- natPMPProbeOutcome{index: idx}
+				return
+			}
+			client := p.newNATPMP(ep)
+			observed, publicErr := client.PublicAddress(probeCtx)
+			if publicErr == nil && validPublicIPv4(observed.Address) {
+				results <- natPMPProbeOutcome{
+					index:     idx,
+					gateway:   gateway,
+					client:    client,
+					public:    observed.Address.Unmap(),
+					responded: true,
+				}
+				return
+			}
+			results <- natPMPProbeOutcome{
+				index:   idx,
+				gateway: gateway,
+				client:  client,
+				public:  spec.publicHint,
+				err:     publicErr,
+			}
+		}(index, endpoint)
+	}
+	defer func() {
+		cancelProbes()
+		wg.Wait()
+	}()
+
+	var (
+		hintFallbacks []natPMPProbeOutcome
+		resultErr     error
+	)
+	for range len(candidates) {
+		outcome := <-results
+		if outcome.responded {
+			mapping, mapErr := p.mapNATPMP(ctx, outcome.client, outcome.gateway, outcome.public, spec, externalPort)
+			if mapErr == nil {
+				p.mu.Lock()
+				p.cachedNAT, p.cachedNATIP, p.cachedPublic = outcome.client, outcome.gateway, outcome.public
+				p.natPMPUnavailable = false
+				p.mu.Unlock()
+				return mapping, nil
+			}
+			resultErr = errors.Join(resultErr, mapErr)
+			continue
+		}
+		if outcome.client != nil && validPublicIPv4(outcome.public) {
+			hintFallbacks = append(hintFallbacks, outcome)
+		} else if outcome.err != nil {
+			resultErr = errors.Join(resultErr, outcome.err)
+		}
+	}
+	sort.Slice(hintFallbacks, func(i, j int) bool { return hintFallbacks[i].index < hintFallbacks[j].index })
+	for _, fallback := range hintFallbacks {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		gateway := endpoint.Addr()
-		local, routeErr := p.route(ctx, gateway.String(), endpoint.Port())
-		if routeErr != nil || !boundAccepts(spec.boundAddress, local) {
-			continue
+		mapping, mapErr := p.mapNATPMP(ctx, fallback.client, fallback.gateway, fallback.public, spec, externalPort)
+		if mapErr == nil {
+			p.mu.Lock()
+			p.cachedNAT, p.cachedNATIP, p.cachedPublic = fallback.client, fallback.gateway, fallback.public
+			p.natPMPUnavailable = false
+			p.mu.Unlock()
+			return mapping, nil
 		}
-		client := p.newNATPMP(endpoint)
-		public := spec.publicHint
-		observed, publicErr := client.PublicAddress(ctx)
-		if publicErr == nil && validPublicIPv4(observed.Address) {
-			public = observed.Address.Unmap()
-		}
-		if !validPublicIPv4(public) {
-			result = errors.Join(result, publicErr)
-			continue
-		}
-		mapping, mapErr := p.mapNATPMP(ctx, client, gateway, public, spec, externalPort)
-		if mapErr != nil {
-			result = errors.Join(result, mapErr)
-			continue
-		}
-		p.mu.Lock()
-		p.cachedNAT, p.cachedNATIP, p.cachedPublic = client, gateway, public
-		p.mu.Unlock()
-		return mapping, nil
+		resultErr = errors.Join(resultErr, mapErr)
 	}
-	if result ==
-		nil {
-		result = errors.New("daemon: NAT-PMP gateway did not respond")
+	if resultErr == nil {
+		resultErr = errNATPMPUnavailable
 	}
-
-	return nil, result
+	return nil, resultErr
 }
 
 func (p *natMappingPublisher) mapNATPMP(ctx context.Context, client natPMPClient, gateway, public netip.Addr, spec natMappingSpec, externalPort uint16) (*activeNATMapping, error) {
@@ -446,6 +571,9 @@ func (p *natMappingPublisher) maintain(ctx context.Context, spec natMappingSpec,
 			if !p.wait(ctx, p.retryInterval) {
 				return
 			}
+			p.mu.Lock()
+			p.natPMPUnavailable = false
+			p.mu.Unlock()
 			mapping, err := p.attempt(ctx, spec, 0)
 			if err != nil {
 				if errors.Is(err, errUPnPDiscoveryUnavailable) {

@@ -620,63 +620,84 @@ func selectDiverseHopsWithExcluded(refs []controlplanenetdb.RouterRef, profiles 
 		}
 		return candidates
 	}
-	candidates := collectCandidates(candidateCollectionSpec{})
-	if len(candidates) < wanted && policy.exploratory {
-		candidates = collectCandidates(candidateCollectionSpec{allowFloodfill: true})
+	selectFromSpec := func(spec candidateCollectionSpec) ([]hopCandidate, peerSelectionPolicy) {
+		candidates := collectCandidates(spec)
 		if len(candidates) < wanted {
-			candidates = collectCandidates(candidateCollectionSpec{allowFloodfill: true, allowReseedFresh: true})
+			return nil, policy
 		}
-	}
-	if len(candidates) < wanted {
-		candidates = collectCandidates(candidateCollectionSpec{
-			allowFloodfill:   true,
-			allowReseedFresh: policy.exploratory,
-			ignoreCooldown:   true,
-		})
-	}
-	sortMembershipCandidates(candidates)
-	if policy.candidateLimit != 0 && len(candidates) > policy.candidateLimit {
-		candidates = candidates[:policy.candidateLimit]
-	}
-	for index := range candidates {
-		candidate := &candidates[index]
-		candidate.family, candidate.v4, candidate.v6, candidate.ports = routerMetadata(candidate.info)
-		candidate.order = selectionKeys.order(candidate.hop.Router)
-		candidate.tier = profiles.selectionTier(candidate.hop.Router, candidate.highCapacity, policy.exploratory)
-		candidate.subTier = selectionKeys.subTier(candidate.hop.Router)
-		candidate.directEligible = policy.eligible == nil || candidate.connected || policy.eligible(candidate.hop.Router)
-		candidate.flagsCached = true
-		candidate.info = foundation.NetworkDatabaseRouterInfo{}
-	}
-	runSelection := func(activePolicy peerSelectionPolicy) []hopCandidate {
-		selected := make([]hopCandidate, 0, wanted)
-		for relaxation := range 3 {
-			for len(selected) < wanted {
-				choice := selectDiverseHop(candidates, selected, wanted, relaxation, activePolicy)
-				if choice == -1 {
+		sortMembershipCandidates(candidates)
+		if policy.candidateLimit != 0 && len(candidates) > policy.candidateLimit {
+			candidates = candidates[:policy.candidateLimit]
+		}
+		for index := range candidates {
+			candidate := &candidates[index]
+			candidate.family, candidate.v4, candidate.v6, candidate.ports = routerMetadata(candidate.info)
+			candidate.order = selectionKeys.order(candidate.hop.Router)
+			candidate.tier = profiles.selectionTier(candidate.hop.Router, candidate.highCapacity, policy.exploratory)
+			candidate.subTier = selectionKeys.subTier(candidate.hop.Router)
+			candidate.directEligible = policy.eligible == nil || candidate.connected || policy.eligible(candidate.hop.Router)
+			candidate.flagsCached = true
+			candidate.info = foundation.NetworkDatabaseRouterInfo{}
+		}
+		runSelection := func(activePolicy peerSelectionPolicy) []hopCandidate {
+			selected := make([]hopCandidate, 0, wanted)
+			for relaxation := range 3 {
+				for len(selected) < wanted {
+					choice := selectDiverseHop(candidates, selected, wanted, relaxation, activePolicy)
+					if choice == -1 {
+						break
+					}
+					selected = append(selected, candidates[choice])
+				}
+				if len(selected) == wanted {
 					break
 				}
-				selected = append(selected, candidates[choice])
 			}
-			if len(selected) == wanted {
+			return selected
+		}
+		activePolicy := policy
+		selected := runSelection(activePolicy)
+		if len(selected) < wanted && !policy.exploratory && wanted > 1 {
+			activePolicy.relaxSubTier = true
+			selected = runSelection(activePolicy)
+		}
+		return selected, activePolicy
+	}
+	fallbackSpecs := [4]candidateCollectionSpec{
+		{},
+		{allowFloodfill: true},
+		{allowFloodfill: true, allowReseedFresh: policy.exploratory},
+		{allowFloodfill: true, allowReseedFresh: policy.exploratory, ignoreCooldown: true},
+	}
+	var (
+		selected     []hopCandidate
+		activePolicy peerSelectionPolicy
+	)
+	for index, spec := range fallbackSpecs {
+		if index == 2 && !policy.exploratory {
+			continue
+		}
+		selected, activePolicy = selectFromSpec(spec)
+		if len(selected) == wanted {
+			break
+		}
+	}
+	if len(selected) < wanted {
+		return nil
+	}
+	if policy.exploratory {
+		reordered := slices.Clone(selected)
+		sortHopCandidates(reordered)
+		slices.Reverse(reordered)
+		compatible := true
+		for index, candidate := range reordered {
+			if !peerAllowedAtPosition(candidate, index, wanted, activePolicy) || index != 0 && !tunnelPathCompatible(reordered[:index], candidate) {
+				compatible = false
 				break
 			}
 		}
-		return selected
-	}
-	activePolicy := policy
-	selected := runSelection(activePolicy)
-	if len(selected) < wanted && !policy.exploratory && wanted > 1 {
-		activePolicy.relaxSubTier = true
-		selected = runSelection(activePolicy)
-	}
-	if policy.exploratory {
-		sortHopCandidates(selected)
-		slices.Reverse(selected)
-		for index, candidate := range selected {
-			if !peerAllowedAtPosition(candidate, index, wanted, activePolicy) || index != 0 && !tunnelPathCompatible(selected[:index], candidate) {
-				return nil
-			}
+		if compatible {
+			selected = reordered
 		}
 	} else if len(selected) > 3 {
 		reordered := slices.Clone(selected)

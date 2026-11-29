@@ -1307,35 +1307,6 @@ func TestDaemonNewProductionGraphPublicAndEncryptedDestinations(t *testing.T) {
 	if !ok {
 		t.Fatal("encrypted production session missing")
 	}
-	messageRoute := destination.DestinationRoute{Protocol: 17, ToPort: 4444}
-	subscription, err := encryptedSession.Subscribe(messageRoute, 1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer subscription.Close()
-	messagePayload := []byte("authenticated-destination-garlic")
-	if err = publicSession.SendMessage(context.Background(), dataplane.StreamingTunnelDelivery{
-		From: publicRuntime.local.Hash(), To: encryptedRuntime.local.Hash(),
-		Protocol: messageRoute.Protocol, FromPort: 3333, ToPort: messageRoute.ToPort, Payload: messagePayload,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	messageCtx, cancelMessage := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancelMessage()
-	receivedMessage, err := subscription.Receive(messageCtx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	daemonNewProductionGraphPublicAndEncryptedDestinationsRejected := receivedMessage.Delivery.From != publicRuntime.local.Hash() || receivedMessage.Delivery.To != encryptedRuntime.local.Hash() ||
-		receivedMessage.Delivery.Protocol != messageRoute.Protocol || receivedMessage.Delivery.FromPort != 3333 ||
-		receivedMessage.Delivery.ToPort != messageRoute.ToPort
-	if !daemonNewProductionGraphPublicAndEncryptedDestinationsRejected {
-		daemonNewProductionGraphPublicAndEncryptedDestinationsRejected = string(receivedMessage.Delivery.Payload) != string(messagePayload)
-	}
-	if daemonNewProductionGraphPublicAndEncryptedDestinationsRejected {
-		t.Fatalf("authenticated destination message = %#v", receivedMessage.Delivery)
-	}
-	receivedMessage.Release()
 	selfRoute := destination.DestinationRoute{Protocol: 17, ToPort: 5555}
 	selfSubscription, err := publicSession.Subscribe(selfRoute, 1)
 	if err != nil {
@@ -1371,6 +1342,35 @@ func TestDaemonNewProductionGraphPublicAndEncryptedDestinations(t *testing.T) {
 	if after := publicRuntime.ratchet.Stats(); after != selfRatchetBefore {
 		t.Fatalf("self messages mutated ratchet state: before=%#v after=%#v", selfRatchetBefore, after)
 	}
+	messageRoute := destination.DestinationRoute{Protocol: 17, ToPort: 4444}
+	subscription, err := encryptedSession.Subscribe(messageRoute, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer subscription.Close()
+	messagePayload := []byte("authenticated-destination-garlic")
+	if err = publicSession.SendMessage(context.Background(), dataplane.StreamingTunnelDelivery{
+		From: publicRuntime.local.Hash(), To: encryptedRuntime.local.Hash(),
+		Protocol: messageRoute.Protocol, FromPort: 3333, ToPort: messageRoute.ToPort, Payload: messagePayload,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	messageCtx, cancelMessage := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancelMessage()
+	receivedMessage, err := subscription.Receive(messageCtx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	daemonNewProductionGraphPublicAndEncryptedDestinationsRejected := receivedMessage.Delivery.From != publicRuntime.local.Hash() || receivedMessage.Delivery.To != encryptedRuntime.local.Hash() ||
+		receivedMessage.Delivery.Protocol != messageRoute.Protocol || receivedMessage.Delivery.FromPort != 3333 ||
+		receivedMessage.Delivery.ToPort != messageRoute.ToPort
+	if !daemonNewProductionGraphPublicAndEncryptedDestinationsRejected {
+		daemonNewProductionGraphPublicAndEncryptedDestinationsRejected = string(receivedMessage.Delivery.Payload) != string(messagePayload)
+	}
+	if daemonNewProductionGraphPublicAndEncryptedDestinationsRejected {
+		t.Fatalf("authenticated destination message = %#v", receivedMessage.Delivery)
+	}
+	receivedMessage.Release()
 	exercise := func(source, target *dataplane.RouterDestinationSession, port string, request, response []byte) {
 		listener, listenErr := target.ListenI2P(context.Background(), ":"+port)
 		if listenErr != nil {

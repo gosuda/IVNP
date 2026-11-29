@@ -202,7 +202,7 @@ func NewRequestManager(database *Database, sender RequestSender, route ReplyRout
 		config.Rand = cryptorand.Reader
 	}
 	lifecycle, cancel := context.WithCancel(context.Background())
-	workerCount := parallelism.Workers(config.Capacity)
+	workerCount := min(config.Capacity, max(8, 4*parallelism.Workers(config.Capacity)))
 	manager := &RequestManager{
 		database:      database,
 		sender:        sender,
