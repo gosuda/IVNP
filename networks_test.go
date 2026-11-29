@@ -540,7 +540,7 @@ func TestNetworkPresetsAndOptions(t *testing.T) {
 		t.Fatalf("unexpected DedicatedDestinationConfig: %+v", dedicatedDest.Tunnels)
 	}
 	directDest := DirectDestinationConfig()
-	if directDest.Tunnels.Inbound.Hops != 1 || directDest.Tunnels.Inbound.Count != 1 || directDest.Tunnels.Inbound.Backup != 1 {
+	if !directDest.Tunnels.Inbound.ZeroHop || directDest.Tunnels.Inbound.Hops != 0 || directDest.Tunnels.Inbound.Count != 1 || directDest.Tunnels.Inbound.Backup != 1 {
 		t.Fatalf("unexpected DirectDestinationConfig: %+v", directDest.Tunnels)
 	}
 }

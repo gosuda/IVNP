@@ -25,9 +25,10 @@ const (
 )
 
 type StreamingTunnelSenderConfig struct {
-	Owner    foundation.Hash
-	Database *controlplanenetdb.Database
-	Requests *controlplanenetdb.RequestManager
+	Owner       foundation.Hash
+	LocalRouter foundation.Hash
+	Database    *controlplanenetdb.Database
+	Requests    *controlplanenetdb.RequestManager
 	// Garlic is retained solely for explicitly stored legacy remote LeaseSets.
 	// Local destinations use Ratchet and LS2/ELS2 by default.
 	Garlic  *dataplane.GarlicSessionManager
@@ -66,6 +67,7 @@ type RemoteELSContext struct {
 type StreamingTunnelSender struct {
 	execution      *dataplane.RouterPreparedRouteSender
 	owner          foundation.Hash
+	localRouter    foundation.Hash
 	database       *controlplanenetdb.Database
 	requests       *controlplanenetdb.RequestManager
 	pool           *controlplanetunnel.Pool
@@ -392,7 +394,7 @@ func NewStreamingTunnelSender(config StreamingTunnelSenderConfig) (*StreamingTun
 	ctx, cancel := context.WithCancel(context.Background())
 	publication, publicationType := localPublicationFingerprint(config.Database, config.Owner)
 	return &StreamingTunnelSender{
-		execution: execution, owner: config.Owner, database: config.Database, requests: config.Requests, pool: config.Pool,
+		execution: execution, owner: config.Owner, localRouter: config.LocalRouter, database: config.Database, requests: config.Requests, pool: config.Pool,
 		tunnels: config.Tunnels, prepareTunnel: config.PrepareTunnel, replySlots: make(chan struct{}, config.PreparationCapacity), logger: config.Logger,
 		awaitControl: config.AwaitControl,
 		replyGates:   make(map[foundation.Hash]*ratchetReplyGate), replyGateCapacity: config.RouteCapacity,
@@ -852,8 +854,14 @@ func (s *StreamingTunnelSender) resolveRoute(ctx context.Context, remote foundat
 		return route, dataplane.RouterErrLeaseSetExpired
 	}
 	if s.prepareTunnel != nil {
-		if err := s.prepareTunnel(ctx, circuit.FirstHop); err != nil {
-			return route, err
+		targetPeer := circuit.FirstHop
+		if targetPeer == (foundation.Hash{}) {
+			targetPeer = lease.Gateway
+		}
+		if targetPeer != (foundation.Hash{}) && targetPeer != s.localRouter {
+			if err := s.prepareTunnel(ctx, targetPeer); err != nil {
+				return route, err
+			}
 		}
 	}
 	s.seedLeaseGateway(ctx, outbound, lease.Gateway)

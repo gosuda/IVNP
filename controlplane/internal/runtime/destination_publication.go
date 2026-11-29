@@ -13,6 +13,7 @@ type ownedLeaseSetPublisher interface {
 	netdb.ConfirmedPublisher
 	Confirmed() bool
 	NeedsInitialConfirmation() bool
+	LocalOnly() bool
 	Close()
 }
 
@@ -35,4 +36,8 @@ func (p *destinationPublisher) Close() { p.publisher.Close() }
 func (p *destinationPublisher) Confirmed() bool { return p.publisher.Confirmed() }
 func (p *destinationPublisher) NeedsInitialConfirmation() bool {
 	return p != nil && p.publisher.NeedsInitialConfirmation()
+}
+
+func (p *destinationPublisher) LocalOnly() bool {
+	return p != nil && p.publisher != nil && p.publisher.LocalOnly()
 }

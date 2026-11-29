@@ -91,12 +91,38 @@ type RouterLimits struct {
 	MaxPendingPacketWrites int
 }
 
+// DestinationReadyMode controls how Router.NewDestination waits for bound
+// network endpoints to reach tunnel and LeaseSet readiness.
+type DestinationReadyMode uint8
+
+const (
+	// ReadyAnyNetwork waits until at least one bound network is ready before
+	// returning (matching blocking semantics for single-network destinations
+	// while letting multi-network hybrids return on the fastest network and
+	// converge remaining networks in the background). This is the zero value.
+	ReadyAnyNetwork DestinationReadyMode = iota
+	// ReadyBlocking waits until every bound network is ready before returning.
+	ReadyBlocking
+	// ReadyAsync returns immediately after registering endpoints; subsequent
+	// dials wait for tunnel readiness within their own context deadline.
+	ReadyAsync
+)
+
 type DestinationConfig struct {
-	Identity     *Identity
-	Policy       DestinationPolicy
-	Tunnels      TunnelPoolConfig
-	PacketQueue  PacketQueueConfig
-	RemoteAccess []RemoteLeaseSetAccess
+	Identity *Identity
+	Policy   DestinationPolicy
+	// DialOnly signs and stores the LeaseSet2 strictly in the local database
+	// without publishing to remote floodfills. Outbound ECIES NewSession/SYN
+	// cloves still bundle the local LeaseSet2 so peers can reply.
+	DialOnly  bool
+	ReadyMode DestinationReadyMode
+	// Tunnels overrides the destination's tunnel pool on all bound networks.
+	// When zero-valued, each bound network inherits defaults from its Profile.
+	Tunnels TunnelPoolConfig
+	// NetworkTunnels overrides Tunnels for specific bound network names.
+	NetworkTunnels map[string]TunnelPoolConfig
+	PacketQueue    PacketQueueConfig
+	RemoteAccess   []RemoteLeaseSetAccess
 	// Networks names the RouterConfig.Networks entries this destination binds;
 	// each bound network gets its own endpoint over the same identity, so one
 	// destination address is reachable on every bound network. Empty binds the
@@ -145,13 +171,24 @@ func DedicatedDestinationConfig() DestinationConfig {
 }
 
 // DirectDestinationConfig returns destination defaults tuned for low-latency
-// direct meshes (1-hop client tunnels, 1 active and 1 backup tunnel per direction).
+// direct meshes (0-hop client tunnels, 1 active and 1 backup tunnel per direction).
 func DirectDestinationConfig() DestinationConfig {
-	direction := TunnelDirectionConfig{Hops: 1, Count: 1, Backup: 1}
+	direction := TunnelDirectionConfig{ZeroHop: true, Count: 1, Backup: 1}
 	return DestinationConfig{
 		Policy:      DestinationPolicy{Kind: DestinationPublicLS2},
 		Tunnels:     TunnelPoolConfig{Inbound: direction, Outbound: direction, RenewBefore: 180 * time.Second},
 		PacketQueue: PacketQueueConfig{MaxPackets: 64, MaxBytes: 1 << 20},
+	}
+}
+
+func defaultDestinationTunnelsForProfile(profile NetworkProfile) TunnelPoolConfig {
+	switch profile {
+	case NetworkProfileDirect:
+		return DirectDestinationConfig().Tunnels
+	case NetworkProfileDedicated:
+		return DedicatedDestinationConfig().Tunnels
+	default:
+		return DefaultDestinationConfig().Tunnels
 	}
 }
 
@@ -171,7 +208,10 @@ func validateTunnelPool(field string, pool TunnelPoolConfig) error {
 		config TunnelDirectionConfig
 	}{{"Inbound", pool.Inbound}, {"Outbound", pool.Outbound}} {
 		prefix := field + "." + direction.name
-		if direction.config.Hops < 1 || direction.config.Hops > 7 {
+		invalidHops := direction.config.Hops < 0 || direction.config.Hops > 7 ||
+			(direction.config.ZeroHop && direction.config.Hops != 0) ||
+			(!direction.config.ZeroHop && direction.config.Hops < 1)
+		if invalidHops {
 			return invalidConfig(prefix + ".Hops")
 		}
 		if direction.config.Count < 1 || direction.config.Count > 16 {
@@ -240,13 +280,22 @@ func runtimeTransport(cfg TransportConfig) state.ConfigurationTransport {
 }
 
 func destinationSpec(cfg DestinationConfig) (destination.DestinationSpec, error) {
-	if err := validateTunnelPool("Tunnels", cfg.Tunnels); err != nil {
-		return destination.DestinationSpec{}, err
+	if cfg.ReadyMode > ReadyAsync {
+		return destination.DestinationSpec{}, invalidConfig("ReadyMode")
 	}
-	if cfg.PacketQueue.MaxPackets <= 0 {
+	if cfg.Tunnels != (TunnelPoolConfig{}) {
+		if err := validateTunnelPool("Tunnels", cfg.Tunnels); err != nil {
+			return destination.DestinationSpec{}, err
+		}
+	}
+	pq := cfg.PacketQueue
+	if pq == (PacketQueueConfig{}) {
+		pq = PacketQueueConfig{MaxPackets: 64, MaxBytes: 1 << 20}
+	}
+	if pq.MaxPackets <= 0 {
 		return destination.DestinationSpec{}, invalidConfig("PacketQueue.MaxPackets")
 	}
-	if cfg.PacketQueue.MaxBytes < MaxReceiveDatagramSize {
+	if pq.MaxBytes < MaxReceiveDatagramSize {
 		return destination.DestinationSpec{}, invalidConfig("PacketQueue.MaxBytes")
 	}
 	if err := cfg.Policy.Validate(); err != nil {
@@ -302,7 +351,7 @@ func destinationSpec(cfg DestinationConfig) (destination.DestinationSpec, error)
 		}
 	}
 	pool := cfg.Tunnels
-	spec := destination.DestinationSpec{Local: cfg.Identity, Tunnels: &pool, Policy: destination.LeaseSetPolicy{Encrypted: cfg.Policy.Kind != DestinationPublicLS2, Secret: append([]byte(nil), cfg.Policy.Secret...), DHClients: append([][32]byte(nil), cfg.Policy.DHClients...), PSKClients: append([][32]byte(nil), cfg.Policy.PSKClients...)}, RemoteAccess: make([]RemoteLeaseSetAccess, len(cfg.RemoteAccess))}
+	spec := destination.DestinationSpec{Local: cfg.Identity, Tunnels: &pool, Policy: destination.LeaseSetPolicy{Encrypted: cfg.Policy.Kind != DestinationPublicLS2, DialOnly: cfg.DialOnly, Secret: append([]byte(nil), cfg.Policy.Secret...), DHClients: append([][32]byte(nil), cfg.Policy.DHClients...), PSKClients: append([][32]byte(nil), cfg.Policy.PSKClients...)}, RemoteAccess: make([]RemoteLeaseSetAccess, len(cfg.RemoteAccess))}
 	for i, access := range cfg.RemoteAccess {
 		spec.RemoteAccess[i] = access
 		spec.RemoteAccess[i].Identity = append([]byte(nil), access.Identity...)

@@ -184,6 +184,7 @@ type NetDBConfig struct {
 type TunnelPolicyConfig struct {
 	IPRestriction         int
 	DisableIPRestriction  bool
+	AllowZeroHopOnPublic  bool
 	MaintenanceInterval   time.Duration
 	ProbeTimeout          time.Duration
 	ProbeFailureThreshold int
@@ -239,8 +240,12 @@ func WithNetworkProfile(profile NetworkProfile) NetworkOption {
 	return func(c *NetworkConfig) {
 		c.Profile = profile
 		switch profile {
-		case NetworkProfileDedicated, NetworkProfileDirect:
+		case NetworkProfileDedicated:
 			direction := TunnelDirectionConfig{Hops: 1, Count: 2}
+			c.Exploratory = TunnelPoolConfig{Inbound: direction, Outbound: direction, RenewBefore: 180 * time.Second}
+			c.Participation = ParticipationContributor
+		case NetworkProfileDirect:
+			direction := TunnelDirectionConfig{ZeroHop: true, Count: 2}
 			c.Exploratory = TunnelPoolConfig{Inbound: direction, Outbound: direction, RenewBefore: 180 * time.Second}
 			c.Participation = ParticipationContributor
 		}
@@ -374,6 +379,12 @@ func WithIPRestriction(mode int) NetworkOption {
 	}
 }
 
+// WithAllowZeroHopOnPublic explicitly permits zero-hop tunnels on the public
+// I2P profile (netId=2), overriding the default safety guard.
+func WithAllowZeroHopOnPublic() NetworkOption {
+	return func(c *NetworkConfig) { c.TunnelPolicy.AllowZeroHopOnPublic = true }
+}
+
 // WithTransportNTCP2 configures the NTCP2 transport.
 func WithTransportNTCP2(cfg TransportConfig) NetworkOption {
 	return func(c *NetworkConfig) { c.NTCP2 = cfg }
@@ -449,12 +460,12 @@ func NewDedicatedNetwork(name string, netID uint32, opts ...NetworkOption) Netwo
 }
 
 // NewDirectNetwork builds a dedicated-network entry tuned for low-latency
-// direct meshes: subnet bucket quotas and hop IP restrictions disabled, 1-hop
+// direct meshes: subnet bucket quotas and hop IP restrictions disabled, 0-hop
 // exploratory tunnels, floodfill and transit participation enabled, and fast
 // maintenance and health probes.
 func NewDirectNetwork(name string, netID uint32, opts ...NetworkOption) NetworkConfig {
 	defaults := DefaultRouterConfig()
-	direction := TunnelDirectionConfig{Hops: 1, Count: 2}
+	direction := TunnelDirectionConfig{ZeroHop: true, Count: 2}
 	cfg := NetworkConfig{
 		Name:          name,
 		NetworkID:     netID,
@@ -545,6 +556,11 @@ func networkPlan(cfg RouterConfig) ([]NetworkConfig, string, error) {
 		}
 		if err := validateTunnelPool(field+".Exploratory", networks[i].Exploratory); err != nil {
 			return nil, "", err
+		}
+		resolvedProfile := cmp.Or(networks[i].Profile, NetworkProfilePublic)
+		usesZeroHop := networks[i].Exploratory.Inbound.ZeroHop || networks[i].Exploratory.Outbound.ZeroHop
+		if resolvedProfile == NetworkProfilePublic && !networks[i].TunnelPolicy.AllowZeroHopOnPublic && usesZeroHop {
+			return nil, "", invalidConfig(field + ".Exploratory")
 		}
 		if err := validateNetDBConfig(field+".NetDB", networks[i].NetDB); err != nil {
 			return nil, "", err
@@ -810,6 +826,8 @@ func networkSpecs(cfg RouterConfig) ([]node.NetworkSpec, string, error) {
 		operating.Router.Floodfill = participation == ParticipationContributor
 		pool := nc.Exploratory
 		operating.Tunnel.Hops = pool.Inbound.Hops
+		operating.Tunnel.ZeroHop = pool.Inbound.ZeroHop
+		operating.Tunnel.AllowZeroHopOnPublic = nc.TunnelPolicy.AllowZeroHopOnPublic
 		operating.Tunnel.ExploratoryInboundTarget = pool.Inbound.Count
 		operating.Tunnel.ExploratoryOutboundTarget = pool.Outbound.Count
 		operating.Tunnel.RenewBefore = pool.RenewBefore

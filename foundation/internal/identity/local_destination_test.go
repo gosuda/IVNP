@@ -114,6 +114,9 @@ func TestLegacyLocalDestinationPrivateStateRoundTrip(t *testing.T) {
 	if err = destination.CopyElGamalPrivate(originalElGamal); err != nil {
 		t.Fatal(err)
 	}
+	if !bytes.Equal(originalElGamal, make([]byte, cryptography.ElGamalPrivateKeySize)) {
+		t.Fatal("Proposal 144 destination generated non-zero legacy ElGamal private key")
+	}
 	if err = imported.CopyElGamalPrivate(importedElGamal); err != nil || !bytes.Equal(importedElGamal, originalElGamal) {
 		t.Fatalf("ElGamal private round trip mismatch: %v", err)
 	}

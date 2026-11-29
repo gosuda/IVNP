@@ -72,6 +72,7 @@ func (s *stubLeaseSetPublisher) HandleDeliveryStatus(foundation.I2NPDeliveryStat
 }
 func (s *stubLeaseSetPublisher) Confirmed() bool                { return s.confirmed.Load() }
 func (s *stubLeaseSetPublisher) NeedsInitialConfirmation() bool { return !s.confirmed.Load() }
+func (s *stubLeaseSetPublisher) LocalOnly() bool                { return false }
 func (s *stubLeaseSetPublisher) Close()                         {}
 
 func TestRequestDestinationPublicationSkipsDebounceBeforeConfirmation(t *testing.T) {

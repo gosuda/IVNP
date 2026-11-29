@@ -267,11 +267,9 @@ func (r *EmbeddedRouter) NewDestination(ctx context.Context, spec destination.De
 	return r.NewDestinationOn(ctx, "", spec)
 }
 
-// NewDestinationOn creates a destination on the named network; an empty name
-// selects the default. It returns only after the destination's tunnels and
-// confirmed publication are ready on that network. Cancellation closes the
-// partial destination before returning.
-func (r *EmbeddedRouter) NewDestinationOn(ctx context.Context, network string, spec destination.DestinationSpec) (destination.DestinationEndpoint, error) {
+// NewDestinationAsyncOn creates a destination on the named network and returns
+// immediately without waiting for tunnel builds or LeaseSet publication.
+func (r *EmbeddedRouter) NewDestinationAsyncOn(ctx context.Context, network string, spec destination.DestinationSpec) (destination.DestinationEndpoint, error) {
 	if r == nil {
 		return nil, net.ErrClosed
 	}
@@ -282,7 +280,15 @@ func (r *EmbeddedRouter) NewDestinationOn(ctx context.Context, network string, s
 	if controller == nil {
 		return nil, fmt.Errorf("node: unknown network %q", network)
 	}
-	endpoint, err := controller.DestinationController().CreateDestination(ctx, spec)
+	return controller.DestinationController().CreateDestination(ctx, spec)
+}
+
+// NewDestinationOn creates a destination on the named network; an empty name
+// selects the default. It returns only after the destination's tunnels and
+// confirmed publication are ready on that network. Cancellation closes the
+// partial destination before returning.
+func (r *EmbeddedRouter) NewDestinationOn(ctx context.Context, network string, spec destination.DestinationSpec) (destination.DestinationEndpoint, error) {
+	endpoint, err := r.NewDestinationAsyncOn(ctx, network, spec)
 	if err != nil {
 		return nil, err
 	}

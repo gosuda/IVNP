@@ -111,6 +111,8 @@ type NetDB struct {
 type Tunnel struct {
 	Enabled                     bool
 	Hops                        int
+	ZeroHop                     bool
+	AllowZeroHopOnPublic        bool
 	IPRestriction               int
 	DisableIPRestriction        bool
 	ExploratoryInboundTarget    int
@@ -538,7 +540,8 @@ func applyNetworkProfile(operating *Operating, profile NetworkProfile) error {
 		operating.NetDB.LeaseSetFloodfillK = 1
 		operating.NetDB.ExplorationBootstrapDelay = 500 * time.Millisecond
 		operating.NetDB.ExplorationSteadyDelay = 3 * time.Second
-		operating.Tunnel.Hops = 1
+		operating.Tunnel.Hops = 0
+		operating.Tunnel.ZeroHop = true
 		operating.Tunnel.IPRestriction = 0
 		operating.Tunnel.DisableIPRestriction = true
 		operating.Tunnel.ExploratoryInboundTarget = 2
@@ -833,6 +836,24 @@ func applyTunnel(operating *Operating, values map[entryKey]string) error {
 		}
 		tunnel.Enabled = parsed
 	}
+	if value, ok := valueOf(values, "tunnel", "allow_zero_hop_on_public"); ok {
+		parsed, err := parseBool(value)
+		if err != nil {
+			return invalid("tunnel", "allow_zero_hop_on_public")
+		}
+		tunnel.AllowZeroHopOnPublic = parsed
+	}
+	if value, ok := valueOf(values, "tunnel", "hops"); ok {
+		parsed, err := parseUint(value, 0, 7)
+		if err != nil {
+			return invalid("tunnel", "hops")
+		}
+		tunnel.Hops = int(parsed)
+		tunnel.ZeroHop = parsed == 0
+	}
+	if operating.Network.Profile == NetworkProfilePublic && tunnel.ZeroHop && !tunnel.AllowZeroHopOnPublic {
+		return invalid("tunnel", "hops")
+	}
 	if value, ok := valueOf(values, "tunnel", "ip_restriction"); ok {
 		parsed, err := parseUint(value, 0, 4)
 		if err != nil {
@@ -847,7 +868,6 @@ func applyTunnel(operating *Operating, values map[entryKey]string) error {
 		min int64
 		max int64
 	}{
-		{"hops", &tunnel.Hops, 1, 7},
 		{"exploratory_inbound_target", &tunnel.ExploratoryInboundTarget, 1, 16},
 		{"exploratory_outbound_target", &tunnel.ExploratoryOutboundTarget, 1, 16},
 		{"exploratory_pool_capacity", &tunnel.ExploratoryPoolCapacity, 2, 64},
@@ -1530,7 +1550,7 @@ var operatingKeys = map[string]map[string]bool{
 	"router":      {"identity_type": true, "floodfill": true, "transit": true, "family": true, "version": true},
 	"state":       {"max_bytes": true, "max_destinations": true, "max_name_bytes": true, "tainted_copy": true, "promote_to_master": true, "lock_retry_interval": true},
 	"netdb":       {"bucket_capacity": true, "bucket_subnet_quota": true, "lookup_capacity": true, "bootstrap_router_info_files": true, "min_routers": true, "router_info_floodfill_k": true, "lease_set_floodfill_k": true, "exploration_bootstrap_delay": true, "exploration_steady_delay": true},
-	"tunnel":      {"enabled": true, "hops": true, "ip_restriction": true, "exploratory_inbound_target": true, "exploratory_outbound_target": true, "exploratory_pool_capacity": true, "client_inbound_target": true, "client_outbound_target": true, "client_pool_capacity": true, "build_pending_capacity": true, "lifetime": true, "renew_before": true, "maintenance_interval": true, "probe_timeout": true, "probe_failure_threshold": true, "bandwidth_rate_bytes_per_second": true, "bandwidth_burst_bytes": true},
+	"tunnel":      {"enabled": true, "hops": true, "allow_zero_hop_on_public": true, "ip_restriction": true, "exploratory_inbound_target": true, "exploratory_outbound_target": true, "exploratory_pool_capacity": true, "client_inbound_target": true, "client_outbound_target": true, "client_pool_capacity": true, "build_pending_capacity": true, "lifetime": true, "renew_before": true, "maintenance_interval": true, "probe_timeout": true, "probe_failure_threshold": true, "bandwidth_rate_bytes_per_second": true, "bandwidth_burst_bytes": true},
 	"ntcp2":       {"enabled": true, "bind_host": true, "bind_port": true, "advertise_host": true, "advertise_port": true, "max_sessions": true, "idle_timeout": true},
 	"ssu2":        {"enabled": true, "bind_host": true, "bind_port": true, "advertise_host": true, "advertise_port": true, "max_sessions": true, "idle_timeout": true},
 	"nat":         {"natpmp_endpoint": true, "upnp_endpoint": true},

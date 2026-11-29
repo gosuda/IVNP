@@ -16,7 +16,8 @@ import (
 
 func validateEmbeddedPool(pool destination.TunnelPoolConfig) error {
 	for _, direction := range [...]destination.TunnelDirectionConfig{pool.Inbound, pool.Outbound} {
-		if direction.Hops < 1 || direction.Hops > 7 {
+		invalidHops := direction.Hops < 0 || direction.Hops > 7 || (direction.ZeroHop && direction.Hops != 0) || (!direction.ZeroHop && direction.Hops < 1)
+		if invalidHops {
 			return fmt.Errorf("%w: invalid embedded tunnel hops", state.ConfigurationErrInvalidOperating)
 		}
 		if direction.Count < 1 || direction.Count > 16 {

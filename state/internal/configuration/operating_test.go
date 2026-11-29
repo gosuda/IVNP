@@ -411,7 +411,10 @@ func TestParseOperatingNetworkProfilesAndOverrides(t *testing.T) {
 	if !direct.NetDB.DisableBucketSubnetQuota || direct.NetDB.BucketSubnetQuota != 0 || direct.NetDB.MinRouters != 1 || direct.NetDB.RouterInfoFloodfillK != 1 || direct.NetDB.LeaseSetFloodfillK != 1 {
 		t.Fatalf("direct netdb = %#v", direct.NetDB)
 	}
-	if direct.Tunnel.Hops != 1 || !direct.Tunnel.DisableIPRestriction || direct.Tunnel.IPRestriction != 0 || direct.Tunnel.MaintenanceInterval != 3*time.Second || direct.Tunnel.ProbeTimeout != 5*time.Second {
+	if direct.Tunnel.Hops != 0 || !direct.Tunnel.ZeroHop {
+		t.Fatalf("direct tunnel hops = %d zeroHop=%v, want 0/true", direct.Tunnel.Hops, direct.Tunnel.ZeroHop)
+	}
+	if !direct.Tunnel.DisableIPRestriction || direct.Tunnel.IPRestriction != 0 || direct.Tunnel.MaintenanceInterval != 3*time.Second || direct.Tunnel.ProbeTimeout != 5*time.Second {
 		t.Fatalf("direct tunnel = %#v", direct.Tunnel)
 	}
 	if direct.Reseed.Enabled || len(direct.Reseed.Endpoints) != 0 || len(direct.HTTPProxy.Outproxies) != 0 || len(direct.AddressBook.Subscriptions) != 0 {

@@ -129,6 +129,7 @@ type ShortBuildOptions struct {
 type OutboundBuild struct {
 	CircuitID           uint32
 	Hops                []ShortBuildHop
+	ZeroHop             bool
 	ReplyRouter         foundation.Hash
 	ReplyTunnelID       uint32
 	ExpiresAt           uint64
@@ -147,6 +148,7 @@ type InboundBuild struct {
 	OutboundTunnelID uint32
 	CarrierEndpoint  foundation.Hash
 	Hops             []ShortBuildHop
+	ZeroHop          bool
 	ExpiresAt        uint64
 
 	// retireID is assigned by paired maintenance for a renewal. It stays
@@ -586,6 +588,44 @@ func (m *BuildManager) StartOutbound(ctx context.Context, build OutboundBuild) (
 			build.attempt.failPreparation()
 		}
 	}()
+	if build.ZeroHop {
+		if build.CircuitID == 0 || len(build.Hops) != 0 || m.local == (foundation.Hash{}) || build.ExpiresAt <= now {
+			return 0, ErrBuildConfig
+		}
+		owner := foundation.Hash{}
+		if m.pool != nil {
+			owner = m.pool.Owner()
+		}
+		circuit := dataplane.TunnelOutboundCircuit{
+			ID: build.CircuitID, Owner: owner, ZeroHop: true, Local: m.inboundLocalDelivery, ExpiresAt: build.ExpiresAt,
+		}
+		token, err := m.runtime.RegisterOutbound(circuit)
+		if err != nil {
+			return 0, err
+		}
+		entry := Entry{Circuit: token, ID: circuit.ID, Direction: Outbound, Expires: circuit.ExpiresAt, Owner: owner, HopCount: 0}
+		if m.pool != nil {
+			if _, _, poolErr := m.installCreatorEntry(entry, build.attempt, build.retireID, now); poolErr != nil {
+				m.runtime.RemoveCircuit(token)
+				if errors.Is(poolErr, ErrBuildPending) {
+					m.recordBuildSuccess(Outbound, nil, 0)
+					transferred = true
+					build.attempt.finish()
+					m.notifyBuildEvent()
+				}
+				return 0, poolErr
+			}
+		}
+		transferred = true
+		build.attempt.finish()
+		m.recordBuildSuccess(Outbound, nil, 0)
+		if m.metrics != nil {
+			m.metrics.IncTunnelBuildSuccesses()
+			m.metrics.IncTunnelBuildSuccess(m.metricOwner(), observability.TunnelDirectionOutbound)
+		}
+		m.notifyBuildEvent()
+		return 0, nil
+	}
 	startOutboundRejected := build.CircuitID == 0 || len(build.Hops) < 1 || len(build.Hops) > foundation.I2NPMaxVariableBuildRecords || build.ReplyRouter == (foundation.Hash{}) || build.ReplyTunnelID == 0 || (!build.AllowCoalescedReply && build.Hops[len(build.Hops)-1].Router == build.ReplyRouter)
 	if !startOutboundRejected {
 		startOutboundRejected = build.ExpiresAt <= now
@@ -780,6 +820,47 @@ func (m *BuildManager) StartInbound(ctx context.Context, build InboundBuild) (ui
 			build.attempt.failPreparation()
 		}
 	}()
+	if build.ZeroHop {
+		if build.CircuitID == 0 || len(build.Hops) != 0 || m.local == (foundation.Hash{}) || m.localDelivery == nil || build.ExpiresAt <= now {
+			return 0, ErrBuildConfig
+		}
+		owner := foundation.Hash{}
+		if m.pool != nil {
+			owner = m.pool.Owner()
+		}
+		circuit := dataplane.TunnelInboundCircuit{
+			ID: build.CircuitID, Owner: owner, ZeroHop: true, Local: m.inboundLocalDelivery, ExpiresAt: build.ExpiresAt,
+		}
+		token, err := m.runtime.RegisterInbound(circuit)
+		if err != nil {
+			return 0, err
+		}
+		entry := Entry{
+			Circuit: token, ID: circuit.ID, Direction: Inbound, Expires: circuit.ExpiresAt, Owner: owner,
+			Gateway: m.local, GatewayTunnelID: circuit.ID, HopCount: 0,
+		}
+		if m.pool != nil {
+			if _, _, poolErr := m.installCreatorEntry(entry, build.attempt, build.retireID, now); poolErr != nil {
+				m.runtime.RemoveCircuit(token)
+				if errors.Is(poolErr, ErrBuildPending) {
+					m.recordBuildSuccess(Inbound, nil, 0)
+					transferred = true
+					build.attempt.finish()
+					m.notifyBuildEvent()
+				}
+				return 0, poolErr
+			}
+		}
+		transferred = true
+		build.attempt.finish()
+		m.recordBuildSuccess(Inbound, nil, 0)
+		if m.metrics != nil {
+			m.metrics.IncTunnelBuildSuccesses()
+			m.metrics.IncTunnelBuildSuccess(m.metricOwner(), observability.TunnelDirectionInbound)
+		}
+		m.notifyBuildEvent()
+		return 0, nil
+	}
 	carrierEndpoint := build.CarrierEndpoint
 	if build.OutboundTunnelID != 0 && carrierEndpoint == (foundation.Hash{}) && m.pool != nil {
 		if carrier, ok := m.pool.Get(build.OutboundTunnelID, now); ok && carrier.Direction == Outbound && carrier.HopCount != 0 {

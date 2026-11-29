@@ -31,6 +31,7 @@ type NetDBOutboundBuildSourceConfig struct {
 	ReplyRouter    foundation.Hash
 	ReplyTunnelID  uint32
 	Hops           int
+	ZeroHop        bool
 	CandidateLimit int
 	Lifetime       uint64
 	CircuitID      func() uint32
@@ -56,6 +57,7 @@ type NetDBOutboundBuildSource struct {
 	replyRouter            foundation.Hash
 	replyTunnelID          uint32
 	hops                   int
+	zeroHop                bool
 	candidateLimit         int
 	lifetime               uint64
 	circuitID              func() uint32
@@ -71,7 +73,8 @@ type NetDBOutboundBuildSource struct {
 }
 
 func NewNetDBOutboundBuildSource(config NetDBOutboundBuildSourceConfig) (*NetDBOutboundBuildSource, error) {
-	newNetDBOutboundBuildSourceRejected := config.Table == nil || config.Profiles == nil || (config.ReplyRouter == (foundation.Hash{})) != (config.ReplyTunnelID == 0) || config.Hops < 1 || config.Hops > foundation.I2NPMaxVariableBuildRecords || config.Lifetime == 0 || config.CircuitID == nil
+	invalidHops := config.Hops < 0 || config.Hops > foundation.I2NPMaxVariableBuildRecords || (config.ZeroHop && config.Hops != 0) || (!config.ZeroHop && config.Hops < 1)
+	newNetDBOutboundBuildSourceRejected := config.Table == nil || config.Profiles == nil || (config.ReplyRouter == (foundation.Hash{})) != (config.ReplyTunnelID == 0) || invalidHops || config.Lifetime == 0 || config.CircuitID == nil
 	if !newNetDBOutboundBuildSourceRejected {
 		newNetDBOutboundBuildSourceRejected = config.TunnelID == nil
 	}
@@ -95,7 +98,7 @@ func NewNetDBOutboundBuildSource(config NetDBOutboundBuildSourceConfig) (*NetDBO
 	return &NetDBOutboundBuildSource{
 		table: config.Table, profiles: config.Profiles, local: config.LocalRouter,
 		replyRouter: config.ReplyRouter, replyTunnelID: config.ReplyTunnelID,
-		hops: config.Hops, candidateLimit: config.CandidateLimit, lifetime: config.Lifetime,
+		hops: config.Hops, zeroHop: config.ZeroHop, candidateLimit: config.CandidateLimit, lifetime: config.Lifetime,
 		circuitID: config.CircuitID, tunnelID: config.TunnelID, target: config.Target, selectionKey: selectionKey,
 		eligible: config.Eligible, connected: config.Connected, ipRestriction: ipRestriction,
 		exploratory: config.Exploratory, allowUnknownTransports: config.AllowUnknownTransports,
@@ -113,7 +116,7 @@ func (s *NetDBOutboundBuildSource) NextOutbound(ctx context.Context, nowMillis u
 // route. It is used by paired maintenance; callers cannot build an outbound
 // tunnel without a concrete inbound route for its encrypted reply.
 func (s *NetDBOutboundBuildSource) NextOutboundForReply(ctx context.Context, nowMillis uint64, route ReplyRoute) (OutboundBuild, error) {
-	if route.Gateway == (foundation.Hash{}) || route.TunnelID == 0 {
+	if !s.zeroHop && (route.Gateway == (foundation.Hash{}) || route.TunnelID == 0) {
 		return OutboundBuild{}, ErrNetDBBuildSourceConfig
 	}
 	if ctx == nil {
@@ -122,6 +125,20 @@ func (s *NetDBOutboundBuildSource) NextOutboundForReply(ctx context.Context, now
 
 	if err := ctx.Err(); err != nil {
 		return OutboundBuild{}, err
+	}
+	if s.zeroHop {
+		circuitID := s.circuitID()
+		if circuitID == 0 {
+			return OutboundBuild{}, ErrNetDBBuildSourceConfig
+		}
+		expiresAt := nowMillis + s.lifetime
+		if expiresAt < nowMillis {
+			expiresAt = ^uint64(0)
+		}
+		return OutboundBuild{
+			CircuitID: circuitID, ZeroHop: true, ReplyRouter: route.Gateway,
+			ReplyTunnelID: route.TunnelID, ExpiresAt: expiresAt,
+		}, nil
 	}
 	target, err := s.selectionTarget(nowMillis)
 	if err != nil {
@@ -327,6 +344,7 @@ type NetDBInboundBuildSourceConfig struct {
 	Profiles       *PeerProfiles
 	LocalRouter    foundation.Hash
 	Hops           int
+	ZeroHop        bool
 	CandidateLimit int
 	Lifetime       uint64
 	CircuitID      func() uint32
@@ -349,6 +367,7 @@ type NetDBInboundBuildSource struct {
 	profiles               *PeerProfiles
 	local                  foundation.Hash
 	hops                   int
+	zeroHop                bool
 	candidateLimit         int
 	lifetime               uint64
 	circuitID              func() uint32
@@ -364,7 +383,8 @@ type NetDBInboundBuildSource struct {
 }
 
 func NewNetDBInboundBuildSource(config NetDBInboundBuildSourceConfig) (*NetDBInboundBuildSource, error) {
-	newNetDBInboundBuildSourceRejected := config.Table == nil || config.Profiles == nil || config.LocalRouter == (foundation.Hash{}) || config.Hops < 1 || config.Hops >= foundation.I2NPMaxVariableBuildRecords || config.Lifetime == 0 || config.CircuitID == nil
+	invalidHops := config.Hops < 0 || config.Hops >= foundation.I2NPMaxVariableBuildRecords || (config.ZeroHop && config.Hops != 0) || (!config.ZeroHop && config.Hops < 1)
+	newNetDBInboundBuildSourceRejected := config.Table == nil || config.Profiles == nil || config.LocalRouter == (foundation.Hash{}) || invalidHops || config.Lifetime == 0 || config.CircuitID == nil
 	if !newNetDBInboundBuildSourceRejected {
 		newNetDBInboundBuildSourceRejected = config.TunnelID == nil
 	}
@@ -387,7 +407,7 @@ func NewNetDBInboundBuildSource(config NetDBInboundBuildSourceConfig) (*NetDBInb
 	}
 	return &NetDBInboundBuildSource{
 		table: config.Table, profiles: config.Profiles, local: config.LocalRouter,
-		hops: config.Hops, candidateLimit: config.CandidateLimit, lifetime: config.Lifetime,
+		hops: config.Hops, zeroHop: config.ZeroHop, candidateLimit: config.CandidateLimit, lifetime: config.Lifetime,
 		circuitID: config.CircuitID, tunnelID: config.TunnelID, target: config.Target, selectionKey: selectionKey,
 		eligible: config.Eligible, connected: config.Connected, ipRestriction: ipRestriction,
 		exploratory: config.Exploratory, allowUnknownTransports: config.AllowUnknownTransports,
@@ -401,6 +421,17 @@ func (s *NetDBInboundBuildSource) NextInbound(ctx context.Context, nowMillis uin
 
 	if err := ctx.Err(); err != nil {
 		return InboundBuild{}, err
+	}
+	if s.zeroHop {
+		circuitID := s.circuitID()
+		if circuitID == 0 {
+			return InboundBuild{}, ErrNetDBBuildSourceConfig
+		}
+		expiresAt := nowMillis + s.lifetime
+		if expiresAt < nowMillis {
+			expiresAt = ^uint64(0)
+		}
+		return InboundBuild{CircuitID: circuitID, ZeroHop: true, ExpiresAt: expiresAt}, nil
 	}
 	target, err := s.selectionTarget(nowMillis)
 	if err != nil {

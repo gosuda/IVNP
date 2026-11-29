@@ -36,8 +36,14 @@ type replyRouterInfoSeed struct {
 	sent uint64
 }
 
+type localRouterInfoSnapshotter interface {
+	Hash() foundation.Hash
+	Snapshot() foundation.NetworkDatabaseRouterInfo
+}
+
 type replyRouterInfoSeeds struct {
-	mu sync.Mutex
+	local localRouterInfoSnapshotter
+	mu    sync.Mutex
 	// +checklocks:mu
 	sequence uint64
 	// +checklocks:mu
@@ -104,14 +110,23 @@ func (s *replyRouterInfoSeeds) seed(ctx context.Context, database *netdb.Databas
 				return err
 			}
 		}
-		ref, ok := database.Routers().Get(replyRouter)
-		if !ok {
-			return fmt.Errorf("daemon: reply-gateway RouterInfo unavailable")
+		var info foundation.NetworkDatabaseRouterInfo
+		if s.local != nil && replyRouter == s.local.Hash() {
+			info = s.local.Snapshot()
+			if len(info.Bytes()) == 0 {
+				return fmt.Errorf("daemon: reply-gateway RouterInfo unavailable")
+			}
+		} else {
+			ref, ok := database.Routers().Get(replyRouter)
+			if !ok {
+				return fmt.Errorf("daemon: reply-gateway RouterInfo unavailable")
+			}
+			info = ref.Info
 		}
-		if err := netdb.RouterInfoFresh(ref.Info, now()); err != nil {
+		if err := netdb.RouterInfoFresh(info, now()); err != nil {
 			return err
 		}
-		snapshot, payload, err := s.payload(ref.Info)
+		snapshot, payload, err := s.payload(info)
 		if err != nil {
 			return err
 		}
