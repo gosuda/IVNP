@@ -1,0 +1,372 @@
+package veil
+
+import (
+	"crypto/sha256"
+	"encoding/binary"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	defaultSNIPickerMaxEntries = 512
+	defaultSNISessionTTL       = 40 * time.Minute
+	defaultSNICooldown         = 10 * time.Minute
+	defaultCertChainBytes      = 2600
+)
+
+// SNIPickerConfig configures a stateful session-affinity, timing-aware SNI picker.
+type SNIPickerConfig struct {
+	Database      []SNIProfile
+	LocalSeed     [32]byte
+	ExcludeGoogle bool
+	Location      *time.Location
+	MaxEntries    int
+}
+
+// SNIPickRequest specifies peer, transport, time, and optional peer allowlist.
+type SNIPickRequest struct {
+	Peer        [32]byte
+	Transport   TransportKind
+	AllowedSNIs []string
+	Now         time.Time
+	Rotate      bool
+}
+
+type affinityKey struct {
+	peer      [32]byte
+	transport TransportKind
+}
+
+type affinityEntry struct {
+	profile   SNIProfile
+	expiresAt time.Time
+	lastUsed  time.Time
+}
+
+// SNIPicker maintains deterministic per-peer session affinity and domain cooldowns
+// while weighting candidates by diurnal timing and coherent service cohorts.
+type SNIPicker struct {
+	database      []SNIProfile
+	localSeed     [32]byte
+	excludeGoogle bool
+	location      *time.Location
+	maxEntries    int
+
+	mu sync.Mutex
+	// +checklocks:mu
+	affinity map[affinityKey]affinityEntry
+	// +checklocks:mu
+	cooldowns map[string]time.Time
+	// +checklocks:mu
+	rotations uint64
+}
+
+// NewSNIPicker creates a bounded session-affinity, timing-aware SNI picker.
+func NewSNIPicker(cfg SNIPickerConfig) *SNIPicker {
+	db := cfg.Database
+	if len(db) == 0 {
+		db = DefaultSNIDatabase()
+	} else {
+		copied := make([]SNIProfile, len(db))
+		for i, p := range db {
+			p.ALPN = slices.Clone(p.ALPN)
+			copied[i] = p
+		}
+		db = copied
+	}
+	loc := cfg.Location
+	if loc == nil {
+		loc = time.UTC
+	}
+	maxEntries := cfg.MaxEntries
+	if maxEntries <= 0 {
+		maxEntries = defaultSNIPickerMaxEntries
+	}
+	return &SNIPicker{
+		database:      db,
+		localSeed:     cfg.LocalSeed,
+		excludeGoogle: cfg.ExcludeGoogle,
+		location:      loc,
+		maxEntries:    maxEntries,
+		affinity:      make(map[affinityKey]affinityEntry),
+		cooldowns:     make(map[string]time.Time),
+	}
+}
+
+// PickSNI selects a camouflage SNI statelessly using deterministic peer-session
+// affinity buckets and diurnal timing weights.
+func PickSNI(req SNIPickRequest, seed [32]byte, excludeGoogle bool) (SNIProfile, bool) {
+	now := req.Now
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	candidates := filterSNICandidates(defaultSNIDatabase, req.Transport, req.AllowedSNIs, excludeGoogle)
+	if len(candidates) == 0 {
+		return SNIProfile{}, false
+	}
+	// Derive a deterministic 45-minute affinity bucket per (seed, peer, transport)
+	// so stateless callers still hold coherent session affinity across reconnects.
+	bucket := uint64(now.Unix() / int64((45 * time.Minute).Seconds()))
+	if req.Rotate {
+		bucket++
+	}
+	return weightedSNIChoice(candidates, seed, req.Peer, req.Transport, bucket, now.UTC().Hour(), ""), true
+}
+
+// Pick returns a sticky SNI profile for (req.Peer, req.Transport) when an active
+// unexpired affinity exists; otherwise it chooses a timing-weighted candidate
+// respecting domain cooldowns and cohort continuity.
+func (p *SNIPicker) Pick(req SNIPickRequest) (SNIProfile, bool) {
+	now := req.Now
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	candidates := filterSNICandidates(p.database, req.Transport, req.AllowedSNIs, p.excludeGoogle)
+	if len(candidates) == 0 {
+		return SNIProfile{}, false
+	}
+
+	key := affinityKey{peer: req.Peer, transport: req.Transport}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	p.expireCooldownsLocked(now)
+	prevCohort := ""
+	if existing, ok := p.affinity[key]; ok {
+		prevCohort = existing.profile.Cohort
+		if !req.Rotate && now.Before(existing.expiresAt) && !p.isCooledDownLocked(existing.profile.Host, now) && containsSNIHost(candidates, existing.profile.Host) {
+			existing.lastUsed = now
+			p.affinity[key] = existing
+			return cloneSNIProfile(existing.profile), true
+		}
+		p.markCooldownLocked(existing.profile.Host, existing.profile.Cooldown, now)
+	}
+
+	eligible := p.excludeCooledDownLocked(candidates, now)
+	if len(eligible) == 0 {
+		eligible = candidates
+	}
+	p.rotations++
+	hour := now.In(p.location).Hour()
+	chosen := weightedSNIChoice(eligible, p.localSeed, req.Peer, req.Transport, p.rotations, hour, prevCohort)
+	ttl := jitteredSessionTTL(chosen.SessionTTL, p.localSeed, req.Peer, p.rotations)
+	p.storeAffinityLocked(key, affinityEntry{
+		profile:   chosen,
+		expiresAt: now.Add(ttl),
+		lastUsed:  now,
+	})
+	return cloneSNIProfile(chosen), true
+}
+
+// ReportFailure places host on cooldown and evicts any sticky affinity binding
+// for (peer, transport) so the next dial rotates cleanly.
+func (p *SNIPicker) ReportFailure(peer [32]byte, transport TransportKind, host string, now time.Time) {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	normalized := strings.ToLower(strings.TrimSpace(host))
+	key := affinityKey{peer: peer, transport: transport}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if existing, ok := p.affinity[key]; ok && existing.profile.Host == normalized {
+		delete(p.affinity, key)
+	}
+	cooldown := defaultSNICooldown
+	if profile, ok := LookupSNIProfile(normalized); ok && profile.Cooldown > 0 {
+		cooldown = profile.Cooldown
+	}
+	p.markCooldownLocked(normalized, cooldown, now)
+}
+
+// +checklocks:p.mu
+func (p *SNIPicker) expireCooldownsLocked(now time.Time) {
+	for host, until := range p.cooldowns {
+		if !now.Before(until) {
+			delete(p.cooldowns, host)
+		}
+	}
+}
+
+// +checklocks:p.mu
+func (p *SNIPicker) isCooledDownLocked(host string, now time.Time) bool {
+	until, ok := p.cooldowns[host]
+	return ok && now.Before(until)
+}
+
+// +checklocks:p.mu
+func (p *SNIPicker) markCooldownLocked(host string, cooldown time.Duration, now time.Time) {
+	if host == "" {
+		return
+	}
+	if cooldown <= 0 {
+		cooldown = defaultSNICooldown
+	}
+	p.cooldowns[host] = now.Add(cooldown)
+}
+
+// +checklocks:p.mu
+func (p *SNIPicker) excludeCooledDownLocked(candidates []SNIProfile, now time.Time) []SNIProfile {
+	out := make([]SNIProfile, 0, len(candidates))
+	for _, candidate := range candidates {
+		if !p.isCooledDownLocked(candidate.Host, now) {
+			out = append(out, candidate)
+		}
+	}
+	return out
+}
+
+// +checklocks:p.mu
+func (p *SNIPicker) storeAffinityLocked(key affinityKey, entry affinityEntry) {
+	if _, exists := p.affinity[key]; !exists && len(p.affinity) >= p.maxEntries {
+		p.evictOldestAffinityLocked()
+	}
+	p.affinity[key] = entry
+}
+
+// +checklocks:p.mu
+func (p *SNIPicker) evictOldestAffinityLocked() {
+	var oldestKey affinityKey
+	var oldestTime time.Time
+	first := true
+	for k, entry := range p.affinity {
+		if first || entry.lastUsed.Before(oldestTime) {
+			oldestKey = k
+			oldestTime = entry.lastUsed
+			first = false
+		}
+	}
+	if !first {
+		delete(p.affinity, oldestKey)
+	}
+}
+
+func filterSNICandidates(database []SNIProfile, transport TransportKind, allowed []string, excludeGoogle bool) []SNIProfile {
+	allowedSet := normalizedSNISet(allowed)
+	out := make([]SNIProfile, 0, len(database))
+	matchedAllowed := make(map[string]struct{}, len(allowedSet))
+	for _, profile := range database {
+		if !profile.MatchesTransport(transport) {
+			continue
+		}
+		if excludeGoogle && profile.GoogleHosted && len(allowedSet) == 0 {
+			continue
+		}
+		if len(allowedSet) > 0 {
+			if _, ok := allowedSet[profile.Host]; !ok {
+				continue
+			}
+			matchedAllowed[profile.Host] = struct{}{}
+		}
+		out = append(out, profile)
+	}
+	// Preserve custom operator-owned SNI hostnames advertised by a peer even
+	// when they are not in the built-in public CDN database.
+	for _, raw := range allowed {
+		host := strings.ToLower(strings.TrimSpace(raw))
+		if host == "" {
+			continue
+		}
+		if _, already := matchedAllowed[host]; already {
+			continue
+		}
+		matchedAllowed[host] = struct{}{}
+		out = append(out, customSNIProfile(host, transport))
+	}
+	return out
+}
+
+func customSNIProfile(host string, transport TransportKind) SNIProfile {
+	alpn := []string{"h2", "http/1.1"}
+	if transport == TransportVQUIC {
+		alpn = []string{"h3"}
+	}
+	return SNIProfile{
+		Host:           host,
+		FallbackAddr:   host + ":443",
+		Category:       CategoryInfra,
+		Cohort:         "operator-custom",
+		SupportsTCP:    transport == TransportVTLS,
+		SupportsQUIC:   transport == TransportVQUIC,
+		ALPN:           alpn,
+		Weight:         20,
+		PeakStartHour:  0,
+		PeakEndHour:    24,
+		SessionTTL:     defaultSNISessionTTL,
+		Cooldown:       defaultSNICooldown,
+		CertChainBytes: defaultCertChainBytes,
+	}
+}
+
+func normalizedSNISet(list []string) map[string]struct{} {
+	if len(list) == 0 {
+		return nil
+	}
+	set := make(map[string]struct{}, len(list))
+	for _, item := range list {
+		if host := strings.ToLower(strings.TrimSpace(item)); host != "" {
+			set[host] = struct{}{}
+		}
+	}
+	return set
+}
+
+func containsSNIHost(candidates []SNIProfile, host string) bool {
+	for _, candidate := range candidates {
+		if candidate.Host == host {
+			return true
+		}
+	}
+	return false
+}
+
+func weightedSNIChoice(candidates []SNIProfile, seed, peer [32]byte, transport TransportKind, salt uint64, hour int, preferCohort string) SNIProfile {
+	total := 0
+	weights := make([]int, len(candidates))
+	for i, candidate := range candidates {
+		w := max(candidate.Weight, 1)
+		if candidate.InPeakWindow(hour) {
+			w *= 3
+		}
+		if preferCohort != "" && candidate.Cohort == preferCohort {
+			w *= 2
+		}
+		weights[i] = w
+		total += w
+	}
+	var input [32 + 32 + 1 + 8]byte
+	copy(input[:32], seed[:])
+	copy(input[32:64], peer[:])
+	input[64] = byte(transport)
+	binary.BigEndian.PutUint64(input[65:], salt)
+	digest := sha256.Sum256(input[:])
+	pick := int(binary.BigEndian.Uint64(digest[:8]) % uint64(total))
+	acc := 0
+	for i, w := range weights {
+		acc += w
+		if pick < acc {
+			return candidates[i]
+		}
+	}
+	return candidates[len(candidates)-1]
+}
+
+func jitteredSessionTTL(base time.Duration, seed, peer [32]byte, salt uint64) time.Duration {
+	if base <= 0 {
+		base = defaultSNISessionTTL
+	}
+	var input [32 + 32 + 8]byte
+	copy(input[:32], seed[:])
+	copy(input[32:64], peer[:])
+	binary.BigEndian.PutUint64(input[64:], salt^0x5a5a5a5a5a5a5a5a)
+	digest := sha256.Sum256(input[:])
+	// Deterministic jitter in [75%, 125%] of base SessionTTL.
+	pct := 75 + int(binary.BigEndian.Uint16(digest[:2])%51)
+	return (base * time.Duration(pct)) / 100
+}
+
+func cloneSNIProfile(profile SNIProfile) SNIProfile {
+	profile.ALPN = slices.Clone(profile.ALPN)
+	return profile
+}

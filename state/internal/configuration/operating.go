@@ -2,6 +2,7 @@ package configuration
 
 import (
 	"cmp"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net"
@@ -55,6 +56,8 @@ type Operating struct {
 
 	NTCP2  Transport
 	SSU2   Transport
+	VTLS   Transport
+	VQUIC  Transport
 	Reseed Reseed
 	NAT    NAT
 
@@ -154,15 +157,19 @@ type Endpoint struct {
 
 func (e Endpoint) String() string { return net.JoinHostPort(e.Host, strconv.Itoa(int(e.Port))) }
 
-// Transport configures a point-to-point network transport (NTCP2 or SSU2).
+// Transport configures a point-to-point network transport (NTCP2, SSU2, VTLS, or VQUIC).
 type Transport struct {
-	Enabled      bool
-	OutboundOnly bool
-	Bind         Endpoint
-	Advertised   Endpoint
-	MaxSessions  int
-	IdleTimeout  time.Duration
-	Keepalive    time.Duration
+	Enabled       bool
+	OutboundOnly  bool
+	Bind          Endpoint
+	Advertised    Endpoint
+	MaxSessions   int
+	IdleTimeout   time.Duration
+	Keepalive     time.Duration
+	SNIs          []string
+	FallbackAddr  string
+	ShortID       string
+	ExcludeGoogle bool
 }
 
 // NAT configures NAT-PMP or UPnP port mapping discovery endpoints.
@@ -370,10 +377,23 @@ func ParseOperating(text, path string) (Operating, error) {
 	if err := applyTransport(&operating.SSU2, "ssu2", values); err != nil {
 		return Operating{}, err
 	}
+	if err := applyVeilTransport(&operating.VTLS, "vtls", values); err != nil {
+		return Operating{}, err
+	}
+	if err := applyVeilTransport(&operating.VQUIC, "vquic", values); err != nil {
+		return Operating{}, err
+	}
 	if err := applyNAT(&operating.NAT, values); err != nil {
 		return Operating{}, err
 	}
-	if !operating.NTCP2.Enabled && !operating.SSU2.Enabled {
+	isPublicNet := operating.Network.ID == 2 || operating.Network.Profile == NetworkProfilePublic
+	if isPublicNet && operating.VTLS.Enabled {
+		return Operating{}, invalid("vtls", "enabled")
+	}
+	if isPublicNet && operating.VQUIC.Enabled {
+		return Operating{}, invalid("vquic", "enabled")
+	}
+	if !operating.NTCP2.Enabled && !operating.SSU2.Enabled && !operating.VTLS.Enabled && !operating.VQUIC.Enabled {
 		return Operating{}, invalid("transport", "enabled")
 	}
 	if err := applyReseed(&operating, values, filepath.Dir(absolute)); err != nil {
@@ -1056,6 +1076,68 @@ func applyTransport(transport *Transport, section string, values map[entryKey]st
 	}
 	return nil
 }
+
+func applyVeilTransport(transport *Transport, section string, values map[entryKey]string) error {
+	if err := applyTransport(transport, section, values); err != nil {
+		return err
+	}
+	if transport.Enabled {
+		if !transport.OutboundOnly && transport.Bind == (Endpoint{}) {
+			transport.Bind = Endpoint{Host: "0.0.0.0", Port: 0}
+		}
+		transport.MaxSessions = cmp.Or(transport.MaxSessions, 256)
+		transport.IdleTimeout = cmp.Or(transport.IdleTimeout, 10*time.Minute)
+	}
+	if value, ok := valueOf(values, section, "sni"); ok {
+		if strings.TrimSpace(value) == "" {
+			transport.SNIs = nil
+		} else {
+			parts := strings.Split(value, ",")
+			if len(parts) > 32 {
+				return invalid(section, "sni")
+			}
+			snis := make([]string, 0, len(parts))
+			for _, part := range parts {
+				host := strings.ToLower(strings.TrimSpace(part))
+				if !validLabel(host, 253) || strings.ContainsAny(host, "/:@") {
+					return invalid(section, "sni")
+				}
+				snis = append(snis, host)
+			}
+			transport.SNIs = snis
+		}
+	}
+	if value, ok := valueOf(values, section, "fallback"); ok {
+		trimmed := strings.TrimSpace(value)
+		if trimmed != "" {
+			host, port, err := net.SplitHostPort(trimmed)
+			portNum, portErr := parseUint(port, 1, 65_535)
+			if err != nil || portErr != nil || host == "" || portNum == 0 {
+				return invalid(section, "fallback")
+			}
+		}
+		transport.FallbackAddr = trimmed
+	}
+	if value, ok := valueOf(values, section, "short_id"); ok {
+		trimmed := strings.ToLower(strings.TrimSpace(value))
+		if trimmed != "" {
+			raw, err := hex.DecodeString(trimmed)
+			if err != nil || len(raw) > 8 {
+				return invalid(section, "short_id")
+			}
+		}
+		transport.ShortID = trimmed
+	}
+	if value, ok := valueOf(values, section, "exclude_google"); ok {
+		parsed, err := parseBool(value)
+		if err != nil {
+			return invalid(section, "exclude_google")
+		}
+		transport.ExcludeGoogle = parsed
+	}
+	return nil
+}
+
 func applyNAT(nat *NAT, values map[entryKey]string) error {
 	if value, ok := valueOf(values, "nat", "natpmp_endpoint"); ok {
 		endpoint, err := netip.ParseAddrPort(value)
@@ -1658,6 +1740,8 @@ var operatingKeys = map[string]map[string]bool{
 	"tunnel":      {"enabled": true, "hops": true, "outbound_zero_hop": true, "allow_zero_hop_on_public": true, "ip_restriction": true, "exploratory_inbound_target": true, "exploratory_outbound_target": true, "exploratory_pool_capacity": true, "client_inbound_target": true, "client_outbound_target": true, "client_pool_capacity": true, "build_pending_capacity": true, "lifetime": true, "renew_before": true, "maintenance_interval": true, "probe_timeout": true, "probe_failure_threshold": true, "bandwidth_rate_bytes_per_second": true, "bandwidth_burst_bytes": true},
 	"ntcp2":       {"enabled": true, "outbound_only": true, "bind_host": true, "bind_port": true, "advertise_host": true, "advertise_port": true, "max_sessions": true, "idle_timeout": true, "keepalive": true},
 	"ssu2":        {"enabled": true, "outbound_only": true, "bind_host": true, "bind_port": true, "advertise_host": true, "advertise_port": true, "max_sessions": true, "idle_timeout": true, "keepalive": true},
+	"vtls":        {"enabled": true, "outbound_only": true, "bind_host": true, "bind_port": true, "advertise_host": true, "advertise_port": true, "max_sessions": true, "idle_timeout": true, "keepalive": true, "sni": true, "fallback": true, "short_id": true, "exclude_google": true},
+	"vquic":       {"enabled": true, "outbound_only": true, "bind_host": true, "bind_port": true, "advertise_host": true, "advertise_port": true, "max_sessions": true, "idle_timeout": true, "keepalive": true, "sni": true, "fallback": true, "short_id": true, "exclude_google": true},
 	"nat":         {"natpmp_endpoint": true, "upnp_endpoint": true},
 	"reseed":      {"enabled": true, "required": true, "priority_endpoints": true, "priority_timeout": true, "endpoints": true, "timeout": true, "max_archive_bytes": true, "max_router_infos": true, "max_total_bytes": true, "bucket_subnet_quota": true, "bucket_admit_limit": true, "verify_anchor_count": true, "merge_wait": true, "trusted_cert_files": true},
 	"control":     {"enabled": true, "listen_host": true, "listen_port": true, "bearer_token": true, "max_connections": true},

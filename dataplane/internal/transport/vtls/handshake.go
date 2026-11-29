@@ -1,0 +1,625 @@
+package vtls
+
+import (
+	"bytes"
+	"cmp"
+	"context"
+	"crypto/ecdh"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"errors"
+	"io"
+	"net"
+	"slices"
+	"strings"
+	"time"
+
+	"gosuda.org/ivnp/dataplane/internal/transport/veil"
+)
+
+// ClientConfig configures the initiator side of a VTLS handshake.
+type ClientConfig struct {
+	ServerStaticPublic []byte
+	NetworkID          uint8
+	ShortID            [veil.ShortIDSize]byte
+	SNI                string
+	ALPN               []string
+	LocalRouterInfo    []byte
+	Clock              func() time.Time
+}
+
+// ServerConfig configures the responder side of a VTLS handshake, including
+// transparent active-probe fallback forwarding.
+type ServerConfig struct {
+	StaticPrivate   []byte
+	NetworkID       uint8
+	ShortID         [veil.ShortIDSize]byte
+	AllowedSNIs     []string
+	LocalRouterInfo []byte
+	FallbackAddr    string
+	FallbackDial    func(context.Context, string) (net.Conn, error)
+	Replay          *veil.ReplayRing
+	Clock           func() time.Time
+}
+
+var (
+	changeCipherSpecPayload = []byte{0x01}
+	errNoFallbackTarget     = errors.New("vtls: no fallback target configured")
+)
+
+// ClientHandshake executes the VTLS TLS 1.3 handshake and mutual RouterInfo
+// authentication over conn.
+func ClientHandshake(ctx context.Context, conn net.Conn, cfg ClientConfig) (*Session, []byte, error) {
+	if conn == nil || len(cfg.ServerStaticPublic) != 32 || len(cfg.LocalRouterInfo) == 0 {
+		return nil, nil, ErrHandshake
+	}
+	stopDeadline := applyContextDeadline(ctx, conn)
+	defer stopDeadline()
+
+	now := clockNow(cfg.Clock)
+	serverStatic, err := ecdh.X25519().NewPublicKey(cfg.ServerStaticPublic)
+	if err != nil {
+		return nil, nil, err
+	}
+	clientEph, err := veil.GenerateX25519Key()
+	if err != nil {
+		return nil, nil, err
+	}
+
+	var clientRandom [32]byte
+	if _, err = rand.Read(clientRandom[:]); err != nil {
+		return nil, nil, err
+	}
+	sni := cmp.Or(strings.ToLower(strings.TrimSpace(cfg.SNI)), "fonts.gstatic.com")
+	alpn := cfg.ALPN
+	if len(alpn) == 0 {
+		alpn = []string{"h2", "http/1.1"}
+	}
+	claims := veil.AuthClaims{
+		Version:   veil.ProtocolVersion,
+		Flags:     veil.AuthFlagFastPath,
+		NetworkID: cfg.NetworkID,
+		Mode:      1,
+		Timestamp: uint32(now.Unix()),
+		ShortID:   cfg.ShortID,
+	}
+	authToken, authKey, err := veil.SealAuthToken(clientEph, serverStatic, clientRandom[:], []byte(sni), veil.LabelVTLSAuth, claims)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer clear(authKey[:])
+
+	var clientPub [32]byte
+	copy(clientPub[:], clientEph.PublicKey().Bytes())
+	chMsg, err := veil.BuildClientHello(veil.ClientHelloParams{
+		SNI:             sni,
+		ALPN:            alpn,
+		Random:          clientRandom,
+		LegacySessionID: authToken[:],
+		KeyShareX25519:  clientPub,
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	if err = writePlainRecord(conn, veil.TLSRecordHandshake, veil.TLSVersion10, chMsg); err != nil {
+		return nil, nil, err
+	}
+
+	transcript := sha256.New()
+	_, _ = transcript.Write(chMsg)
+
+	shMsg, err := readServerHelloRecord(conn)
+	if err != nil {
+		return nil, nil, err
+	}
+	parsedSH, err := veil.ParseServerHello(shMsg)
+	if err != nil || !parsedSH.SelectedTLS13 || !parsedSH.HasKeyShare {
+		return nil, nil, ErrHandshake
+	}
+	if !bytes.Equal(parsedSH.LegacySessionID, authToken[:]) {
+		return nil, nil, ErrHandshake
+	}
+	if parsedSH.CipherSuite != veil.CipherSuiteChaCha20Poly1305 && parsedSH.CipherSuite != veil.CipherSuiteAES128GCM {
+		return nil, nil, ErrHandshake
+	}
+	_, _ = transcript.Write(shMsg)
+
+	serverEphPub, err := ecdh.X25519().NewPublicKey(parsedSH.KeyShareX25519[:])
+	if err != nil {
+		return nil, nil, ErrHandshake
+	}
+	tlsShared, err := clientEph.ECDH(serverEphPub)
+	if err != nil {
+		return nil, nil, ErrHandshake
+	}
+	defer clear(tlsShared)
+
+	var helloHash [32]byte
+	copy(helloHash[:], transcript.Sum(nil))
+	hsSecret, clientHS, serverHS, err := veil.DeriveHandshakeSecrets(tlsShared, helloHash)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer clear(hsSecret[:])
+	defer clear(clientHS[:])
+	defer clear(serverHS[:])
+
+	serverHSCipher, err := newTrafficCipher(parsedSH.CipherSuite, serverHS)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer serverHSCipher.Wipe()
+	clientHSCipher, err := newTrafficCipher(parsedSH.CipherSuite, clientHS)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer clientHSCipher.Wipe()
+
+	if err = verifyServerEncryptedFlight(conn, serverHSCipher, serverHS, authKey, transcript); err != nil {
+		return nil, nil, err
+	}
+
+	var serverFinHash [32]byte
+	copy(serverFinHash[:], transcript.Sum(nil))
+	clientApp, serverApp, err := veil.DeriveAppSecrets(hsSecret, serverFinHash)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer clear(clientApp[:])
+	defer clear(serverApp[:])
+
+	clientVerify, err := veil.ComputeFinished(clientHS, serverFinHash)
+	if err != nil {
+		return nil, nil, err
+	}
+	clientFinMsg := veil.BuildFinished(clientVerify)
+	if err = writePlainRecord(conn, veil.TLSRecordChangeCipherSpec, veil.TLSVersion12, changeCipherSpecPayload); err != nil {
+		return nil, nil, err
+	}
+	sealedFin, err := clientHSCipher.SealRecord(nil, veil.TLSRecordHandshake, clientFinMsg, 0)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err = writeAll(conn, sealedFin); err != nil {
+		return nil, nil, err
+	}
+
+	session, err := newSession(conn, parsedSH.CipherSuite, clientApp, serverApp)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err = session.WriteFrame(FrameRouterInfo, cfg.LocalRouterInfo); err != nil {
+		_ = session.Close()
+		return nil, nil, err
+	}
+	frameType, peerInfo, err := session.ReadFrame()
+	if err != nil || frameType != FrameRouterInfo || len(peerInfo) == 0 {
+		_ = session.Close()
+		if err != nil {
+			return nil, nil, err
+		}
+		return nil, nil, ErrHandshake
+	}
+	return session, peerInfo, nil
+}
+
+// ServerHandshake inspects the incoming TLS ClientHello; authenticated IVNP
+// peers complete a TLS 1.3 handshake while unauthenticated probes are spliced
+// transparently to the configured fallback server.
+func ServerHandshake(ctx context.Context, conn net.Conn, cfg ServerConfig) (*Session, []byte, error) {
+	if conn == nil || len(cfg.StaticPrivate) != 32 || len(cfg.LocalRouterInfo) == 0 {
+		return nil, nil, ErrHandshake
+	}
+	stopDeadline := applyContextDeadline(ctx, conn)
+	defer stopDeadline()
+
+	now := clockNow(cfg.Clock)
+	serverStatic, err := ecdh.X25519().NewPrivateKey(cfg.StaticPrivate)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	header, payload, err := readTLSRecord(conn, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	rawPeek := make([]byte, tlsRecordHeaderLen+len(payload))
+	copy(rawPeek[:tlsRecordHeaderLen], header[:])
+	copy(rawPeek[tlsRecordHeaderLen:], payload)
+
+	parsedCH, authKey, ok := authenticateServerClientHello(header, payload, serverStatic, cfg, now)
+	if !ok {
+		fallbackAddr := resolveFallbackAddr(parsedCH.SNI, cfg.FallbackAddr)
+		_ = spliceFallback(ctx, conn, rawPeek, fallbackAddr, cfg.FallbackDial)
+		return nil, nil, ErrFallbackSplice
+	}
+	defer clear(authKey[:])
+
+	cipherSuite := selectCipherSuite(parsedCH)
+	if cipherSuite == 0 {
+		fallbackAddr := resolveFallbackAddr(parsedCH.SNI, cfg.FallbackAddr)
+		_ = spliceFallback(ctx, conn, rawPeek, fallbackAddr, cfg.FallbackDial)
+		return nil, nil, ErrFallbackSplice
+	}
+
+	serverEph, err := veil.GenerateX25519Key()
+	if err != nil {
+		return nil, nil, err
+	}
+	clientEphPub, err := ecdh.X25519().NewPublicKey(parsedCH.KeyShareX25519[:])
+	if err != nil {
+		return nil, nil, ErrHandshake
+	}
+	tlsShared, err := serverEph.ECDH(clientEphPub)
+	if err != nil {
+		return nil, nil, ErrHandshake
+	}
+	defer clear(tlsShared)
+
+	var serverRandom [32]byte
+	if _, err = rand.Read(serverRandom[:]); err != nil {
+		return nil, nil, err
+	}
+	var serverEphBytes [32]byte
+	copy(serverEphBytes[:], serverEph.PublicKey().Bytes())
+	shMsg := veil.BuildServerHello(serverRandom, parsedCH.LegacySessionID, cipherSuite, serverEphBytes)
+
+	transcript := sha256.New()
+	_, _ = transcript.Write(payload)
+	_, _ = transcript.Write(shMsg)
+	var helloHash [32]byte
+	copy(helloHash[:], transcript.Sum(nil))
+
+	hsSecret, clientHS, serverHS, err := veil.DeriveHandshakeSecrets(tlsShared, helloHash)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer clear(hsSecret[:])
+	defer clear(clientHS[:])
+	defer clear(serverHS[:])
+
+	serverHSCipher, err := newTrafficCipher(cipherSuite, serverHS)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer serverHSCipher.Wipe()
+	clientHSCipher, err := newTrafficCipher(cipherSuite, clientHS)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer clientHSCipher.Wipe()
+
+	if err = sendServerFlight(conn, shMsg, parsedCH, authKey, serverHSCipher, serverHS, transcript, now); err != nil {
+		return nil, nil, err
+	}
+
+	var serverFinHash [32]byte
+	copy(serverFinHash[:], transcript.Sum(nil))
+	clientApp, serverApp, err := veil.DeriveAppSecrets(hsSecret, serverFinHash)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer clear(clientApp[:])
+	defer clear(serverApp[:])
+
+	if err = verifyClientFinished(conn, clientHSCipher, clientHS, serverFinHash); err != nil {
+		return nil, nil, err
+	}
+
+	session, err := newSession(conn, cipherSuite, serverApp, clientApp)
+	if err != nil {
+		return nil, nil, err
+	}
+	frameType, peerInfo, err := session.ReadFrame()
+	if err != nil || frameType != FrameRouterInfo || len(peerInfo) == 0 {
+		_ = session.Close()
+		if err != nil {
+			return nil, nil, err
+		}
+		return nil, nil, ErrHandshake
+	}
+	if err = session.WriteFrame(FrameRouterInfo, cfg.LocalRouterInfo); err != nil {
+		_ = session.Close()
+		return nil, nil, err
+	}
+	return session, peerInfo, nil
+}
+
+func authenticateServerClientHello(header [tlsRecordHeaderLen]byte, payload []byte, serverStatic *ecdh.PrivateKey, cfg ServerConfig, now time.Time) (veil.ParsedClientHello, [32]byte, bool) {
+	var zeroKey [32]byte
+	if header[0] != veil.TLSRecordHandshake {
+		return veil.ParsedClientHello{}, zeroKey, false
+	}
+	parsedCH, err := veil.ParseClientHello(payload)
+	if err != nil || !parsedCH.SupportsTLS13 || !parsedCH.HasKeyShareX25519 || len(parsedCH.LegacySessionID) != veil.AuthTokenSize {
+		return parsedCH, zeroKey, false
+	}
+	if !sniAllowed(parsedCH.SNI, cfg.AllowedSNIs) {
+		return parsedCH, zeroKey, false
+	}
+	var token [veil.AuthTokenSize]byte
+	copy(token[:], parsedCH.LegacySessionID)
+	claims, authKey, err := veil.OpenAuthToken(serverStatic, parsedCH.KeyShareX25519[:], parsedCH.Random[:], []byte(parsedCH.SNI), veil.LabelVTLSAuth, token)
+	if err != nil {
+		return parsedCH, zeroKey, false
+	}
+	if err := veil.ValidateAuthClaims(claims, cfg.NetworkID, cfg.ShortID, now); err != nil {
+		clear(authKey[:])
+		return parsedCH, zeroKey, false
+	}
+	if cfg.Replay != nil && !cfg.Replay.CheckAndRecord(veil.ReplayDigest(parsedCH.KeyShareX25519[:], token), now) {
+		clear(authKey[:])
+		return parsedCH, zeroKey, false
+	}
+	return parsedCH, authKey, true
+}
+
+func sendServerFlight(conn net.Conn, shMsg []byte, parsedCH veil.ParsedClientHello, authKey [32]byte, serverHSCipher *TrafficCipher, serverHS [32]byte, transcript io.Writer, now time.Time) error {
+	selectedALPN := "h2"
+	if len(parsedCH.ALPN) > 0 {
+		selectedALPN = parsedCH.ALPN[0]
+	}
+	eeMsg := veil.BuildEncryptedExtensions(selectedALPN, nil)
+	certPub, certPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		return err
+	}
+	defer clear(certPriv)
+	targetBytes := 2600
+	if profile, ok := veil.LookupSNIProfile(parsedCH.SNI); ok && profile.CertChainBytes > 0 {
+		targetBytes = profile.CertChainBytes
+	}
+	certMsg, err := veil.BuildBoundCertificate(parsedCH.SNI, authKey, certPub, certPriv, targetBytes, now)
+	if err != nil {
+		return err
+	}
+	_, _ = transcript.Write(eeMsg)
+	_, _ = transcript.Write(certMsg)
+	hasher := transcript.(interface{ Sum([]byte) []byte })
+	var cvHash [32]byte
+	copy(cvHash[:], hasher.Sum(nil))
+	cvMsg := veil.BuildCertificateVerify(certPriv, cvHash)
+	_, _ = transcript.Write(cvMsg)
+	var finHash [32]byte
+	copy(finHash[:], hasher.Sum(nil))
+	finVerify, err := veil.ComputeFinished(serverHS, finHash)
+	if err != nil {
+		return err
+	}
+	finMsg := veil.BuildFinished(finVerify)
+	_, _ = transcript.Write(finMsg)
+
+	flight := make([]byte, 0, len(eeMsg)+len(certMsg)+len(cvMsg)+len(finMsg))
+	flight = append(flight, eeMsg...)
+	flight = append(flight, certMsg...)
+	flight = append(flight, cvMsg...)
+	flight = append(flight, finMsg...)
+
+	if err = writePlainRecord(conn, veil.TLSRecordHandshake, veil.TLSVersion12, shMsg); err != nil {
+		return err
+	}
+	if err = writePlainRecord(conn, veil.TLSRecordChangeCipherSpec, veil.TLSVersion12, changeCipherSpecPayload); err != nil {
+		return err
+	}
+	sealed, err := serverHSCipher.SealRecord(nil, veil.TLSRecordHandshake, flight, 0)
+	if err != nil {
+		return err
+	}
+	return writeAll(conn, sealed)
+}
+
+func readServerHelloRecord(conn net.Conn) ([]byte, error) {
+	header, payload, err := readTLSRecord(conn, nil)
+	if err != nil || header[0] != veil.TLSRecordHandshake {
+		if err != nil {
+			return nil, err
+		}
+		return nil, ErrHandshake
+	}
+	return payload, nil
+}
+
+func verifyServerEncryptedFlight(conn net.Conn, serverHSCipher *TrafficCipher, serverHS [32]byte, authKey [32]byte, transcript io.Writer) error {
+	var stream []byte
+	var gotEE, gotCert, gotCV, gotFin bool
+	var certPub ed25519.PublicKey
+	hasher := transcript.(interface{ Sum([]byte) []byte })
+
+	for !gotFin {
+		header, payload, err := readTLSRecord(conn, nil)
+		if err != nil {
+			return err
+		}
+		if header[0] == veil.TLSRecordChangeCipherSpec {
+			continue
+		}
+		innerType, plain, err := serverHSCipher.OpenRecord(header, payload)
+		if err != nil || innerType != veil.TLSRecordHandshake {
+			return ErrHandshake
+		}
+		stream = append(stream, plain...)
+		for {
+			msgType, raw, rest, ok, parseErr := veil.NextHandshakeMessage(stream)
+			if parseErr != nil {
+				return parseErr
+			}
+			if !ok {
+				break
+			}
+			stream = rest
+			switch msgType {
+			case veil.TLSHandshakeEncryptedExtensions:
+				if gotEE {
+					return ErrHandshake
+				}
+				gotEE = true
+				_, _ = transcript.Write(raw)
+			case veil.TLSHandshakeCertificate:
+				if !gotEE || gotCert {
+					return ErrHandshake
+				}
+				pub, certErr := veil.VerifyBoundCertificate(raw, authKey)
+				if certErr != nil {
+					return certErr
+				}
+				certPub = pub
+				gotCert = true
+				_, _ = transcript.Write(raw)
+			case veil.TLSHandshakeCertificateVerify:
+				if !gotCert || gotCV {
+					return ErrHandshake
+				}
+				var cvHash [32]byte
+				copy(cvHash[:], hasher.Sum(nil))
+				if err := veil.VerifyCertificateVerify(raw, certPub, cvHash); err != nil {
+					return err
+				}
+				gotCV = true
+				_, _ = transcript.Write(raw)
+			case veil.TLSHandshakeFinished:
+				if !gotCV || gotFin {
+					return ErrHandshake
+				}
+				var finHash [32]byte
+				copy(finHash[:], hasher.Sum(nil))
+				wantFin, finErr := veil.ComputeFinished(serverHS, finHash)
+				if finErr != nil {
+					return finErr
+				}
+				gotVerify, finErr := veil.ParseFinished(raw)
+				if finErr != nil || subtle.ConstantTimeCompare(gotVerify[:], wantFin[:]) != 1 {
+					return ErrHandshake
+				}
+				gotFin = true
+				_, _ = transcript.Write(raw)
+			default:
+				return ErrHandshake
+			}
+		}
+	}
+	return nil
+}
+
+func verifyClientFinished(conn net.Conn, clientHSCipher *TrafficCipher, clientHS [32]byte, serverFinHash [32]byte) error {
+	wantFin, err := veil.ComputeFinished(clientHS, serverFinHash)
+	if err != nil {
+		return err
+	}
+	for {
+		header, payload, err := readTLSRecord(conn, nil)
+		if err != nil {
+			return err
+		}
+		if header[0] == veil.TLSRecordChangeCipherSpec {
+			continue
+		}
+		innerType, plain, err := clientHSCipher.OpenRecord(header, payload)
+		if err != nil || innerType != veil.TLSRecordHandshake {
+			return ErrHandshake
+		}
+		gotVerify, err := veil.ParseFinished(plain)
+		if err != nil || subtle.ConstantTimeCompare(gotVerify[:], wantFin[:]) != 1 {
+			return ErrHandshake
+		}
+		return nil
+	}
+}
+
+func selectCipherSuite(ch veil.ParsedClientHello) uint16 {
+	if ch.SupportsChaCha20 {
+		return veil.CipherSuiteChaCha20Poly1305
+	}
+	if ch.SupportsAES128GCM {
+		return veil.CipherSuiteAES128GCM
+	}
+	return 0
+}
+
+func sniAllowed(sni string, allowed []string) bool {
+	if len(allowed) == 0 {
+		return true
+	}
+	needle := strings.ToLower(strings.TrimSpace(sni))
+	return slices.ContainsFunc(allowed, func(item string) bool {
+		return strings.ToLower(strings.TrimSpace(item)) == needle
+	})
+}
+
+func resolveFallbackAddr(sni, explicit string) string {
+	if trimmed := strings.TrimSpace(explicit); trimmed != "" {
+		return trimmed
+	}
+	if profile, ok := veil.LookupSNIProfile(sni); ok {
+		return profile.FallbackAddr
+	}
+	return ""
+}
+
+func spliceFallback(ctx context.Context, client net.Conn, peeked []byte, target string, dialFn func(context.Context, string) (net.Conn, error)) error {
+	if target == "" {
+		return errNoFallbackTarget
+	}
+	if dialFn == nil {
+		var d net.Dialer
+		dialFn = func(dialCtx context.Context, addr string) (net.Conn, error) {
+			return d.DialContext(dialCtx, "tcp", addr)
+		}
+	}
+	dialCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	upstream, err := dialFn(dialCtx, target)
+	if err != nil {
+		return err
+	}
+	defer upstream.Close()
+	if err := writeAll(upstream, peeked); err != nil {
+		return err
+	}
+	done := make(chan struct{}, 2)
+	go func() {
+		_, _ = io.Copy(upstream, client)
+		if cw, ok := upstream.(interface{ CloseWrite() error }); ok {
+			_ = cw.CloseWrite()
+		}
+		done <- struct{}{}
+	}()
+	go func() {
+		_, _ = io.Copy(client, upstream)
+		if cw, ok := client.(interface{ CloseWrite() error }); ok {
+			_ = cw.CloseWrite()
+		} else {
+			_ = client.Close()
+		}
+		// Unblock any client->upstream reader once the fallback server finishes.
+		_ = client.SetReadDeadline(time.Now())
+		done <- struct{}{}
+	}()
+	<-done
+	<-done
+	return nil
+}
+
+func applyContextDeadline(ctx context.Context, conn net.Conn) func() {
+	if ctx == nil {
+		return func() {}
+	}
+	if deadline, ok := ctx.Deadline(); ok {
+		_ = conn.SetDeadline(deadline)
+	}
+	stop := context.AfterFunc(ctx, func() {
+		_ = conn.SetDeadline(time.Now())
+	})
+	return func() {
+		stop()
+		_ = conn.SetDeadline(time.Time{})
+	}
+}
+
+func clockNow(clock func() time.Time) time.Time {
+	if clock != nil {
+		return clock().UTC()
+	}
+	return time.Now().UTC()
+}

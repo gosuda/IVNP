@@ -1,6 +1,6 @@
 # Transports & Tunnels
 
-This document details IVNP's point-to-point transport protocols (**NTCP2** over TCP and **SSU2** over UDP) and its multi-hop tunnel subsystem (1024-byte layered AES-256-CBC execution, gateway fragmentation, endpoint reassembly, and ECIES-X25519 tunnel building).
+This document details IVNP's point-to-point transport protocols (**NTCP2** over TCP, **SSU2** over UDP, and dedicated-network **VTLS**/**VQUIC**) and its multi-hop tunnel subsystem (1024-byte layered AES-256-CBC execution, gateway fragmentation, endpoint reassembly, and ECIES-X25519 tunnel building).
 
 ---
 
@@ -225,3 +225,14 @@ During an inbound tunnel build, the tunnel creator is the final endpoint (IBEP) 
 2. The creator records `fakeHash = SHA256(fakeRecord)` and pre-transforms `fakePosition` with `keys[0..N-2].ReplyKey`.
 3. Hops `0..N-2` each apply `TransformShortBuildRecord` to `fakePosition` (canceling out the creator's pre-transformation via XOR involution), and the final hop `N-1` transforms it under `keys[N-1].ReplyKey`.
 4. In `handleInboundReply`, the creator transforms `fakePosition` with `keys[N-1].ReplyKey` and verifies `SHA256(slot) == fakeHash`. Any mismatch aborts installation with `ErrBuildFakeRecord`.
+
+---
+
+## 6. Dedicated-Network VTLS & VQUIC Transports (`dataplane/internal/transport/{veil,vtls,vquic}`)
+
+On dedicated IVNP networks (`netId != 2`, non-public profiles), routers may enable two non-ratcheting transports inspired by XTLS's REALITY without TLS-over-TLS nesting or additional third-party Go dependencies. Complete wire layouts, HKDF labels, and active-probe fallback rules are specified in [VTLS & VQUIC Protocol Specification](vtls-vquic-spec.md).
+
+- **VTLS (`dataplane/internal/transport/vtls`, `VTLSManager`)**: Standard RFC 8446 TLS 1.3 over TCP carrying a 32-byte ChaCha20-Poly1305 authentication token in `ClientHello.legacy_session_id`, ephemeral Ed25519 `BoundCertificate` verification, single-layer non-ratcheting `ApplicationData` framing with automatic `64 MiB` `KeyUpdate` rotation, and raw TCP splicing to an SSRF-bounded fallback target when an unauthenticated or replayed probe arrives.
+- **VQUIC (`dataplane/internal/transport/vquic`, `VQUICManager`)**: Standard RFC 9000/9001 QUIC v1 over UDP with an empty `legacy_session_id` (RFC 9001 Section 8.4), a 32-byte auth token carried in `ClientHello.random` bound to `DCID || sni`, bidirectional 8-byte connection IDs, coalesced `Initial + Handshake` server flights, 1-RTT Short Header packets with ChaCha20 header protection, selective ACK retransmission, connection migration, automatic `64 MiB` Key Phase rotation, and bounded UDP active-probe fallback proxying.
+- **SNI Catalog & Picker (`dataplane/internal/transport/veil`)**: `DefaultSNIDatabase` embeds 23 curated camouflage profiles across Apple Media/Music CDN, Apple Software Update CDN, Google Play/Android Sync, Web Fonts/Static Asset CDNs, and OS/Standards infrastructure. `SNIPicker` and `PickSNI` select domains using per-peer session affinity (`30..60m`), diurnal peak weighting, domain failure cooldowns, `ExcludeGoogle` filtering, and peer `sni` option intersection.
+- **Heterogeneous Protocol-Set Interoperability & Public Isolation**: `TransportMux` (`controlplane/internal/router/transport_mux.go`) intersects local and remote capabilities across `{VQUIC, VTLS, SSU2, NTCP2}` in priority order (`VQUIC > VTLS > NTCP2/SSU2 bid`), racing fallbacks via Happy Eyeballs and cascading through remaining shared transports. `tunnelPeerTransportMask` (`controlplane/internal/tunnel/netdb_source.go`) tracks 8 transport/family bits (`NTCP2`, `SSU2`, `VTLS`, `VQUIC` x IPv4/IPv6) so multi-hop tunnel selection pairs compatible consecutive hops. `VTLS` and `VQUIC` are rejected at configuration parsing (`state`), root facade validation (`gosuda.org/ivnp`), controller startup (`controlplane`), and manager construction (`dataplane`) whenever `netId == 2` or `profile == public`, preventing any dedicated transport metadata from entering public I2P `RouterInfo` records.

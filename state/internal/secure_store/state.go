@@ -40,6 +40,7 @@ const (
 
 var (
 	stateMagic = [...]byte{'I', 'V', 'N', 'P'}
+	veilMagic  = [...]byte{'V', 'E', 'I', 'L'}
 
 	ErrStoreConfig       = errors.New("state: invalid store configuration")
 	ErrInvalidState      = errors.New("state: invalid encrypted state")
@@ -56,6 +57,10 @@ type Bundle struct {
 	NTCP2StaticIV      []byte
 	SSU2StaticPrivate  []byte
 	SSU2IntroKey       []byte
+	VTLSStaticPrivate  []byte
+	VTLSShortID        [8]byte
+	VQUICStaticPrivate []byte
+	VQUICShortID       [8]byte
 	// Destinations stores legacy ElGamal destination material for backward migration.
 	Destinations map[string]foundation.LocalAddress
 	// DestinationPrivate holds serialized LocalDestination private key bytes.
@@ -105,6 +110,10 @@ func (b *Bundle) ReleaseSensitive() {
 	clear(b.NTCP2StaticIV)
 	clear(b.SSU2StaticPrivate)
 	clear(b.SSU2IntroKey)
+	clear(b.VTLSStaticPrivate)
+	clear(b.VTLSShortID[:])
+	clear(b.VQUICStaticPrivate)
+	clear(b.VQUICShortID[:])
 	for name, address := range b.Destinations {
 		clear(address.Destination)
 		clear(address.SigningPublic)
@@ -486,6 +495,10 @@ func (s *Store) encodeBundle(bundle Bundle) ([]byte, error) {
 			capacity += 2 + len(policy.Identity) + 2 + len(policy.Secret) + 1 + 96
 		}
 	}
+	hasVeilKeys := len(bundle.VTLSStaticPrivate) == 32 && len(bundle.VQUICStaticPrivate) == 32
+	if hasVeilKeys {
+		capacity += len(veilMagic) + 32 + 8 + 32 + 8
+	}
 	if capacity > s.maxStateBytes() {
 		return nil, fmt.Errorf("%w: encoded state exceeds limit", ErrInvalidBundle)
 	}
@@ -582,6 +595,13 @@ func (s *Store) encodeBundle(bundle Bundle) ([]byte, error) {
 			out = append(out, policy.DHPublic[:]...)
 			out = append(out, policy.PSK[:]...)
 		}
+	}
+	if hasVeilKeys {
+		out = append(out, veilMagic[:]...)
+		out = append(out, bundle.VTLSStaticPrivate...)
+		out = append(out, bundle.VTLSShortID[:]...)
+		out = append(out, bundle.VQUICStaticPrivate...)
+		out = append(out, bundle.VQUICShortID[:]...)
 	}
 	return out, nil
 }
@@ -811,6 +831,18 @@ func (s *Store) decodeBundle(data []byte) (Bundle, error) {
 			bundle.DestinationAddressPolicies[name] = policies
 		}
 	}
+	const veilTailLen = len(veilMagic) + 32 + 8 + 32 + 8
+	if len(data) == veilTailLen && bytes.Equal(data[:len(veilMagic)], veilMagic[:]) {
+		data = data[len(veilMagic):]
+		bundle.VTLSStaticPrivate = append([]byte(nil), data[:32]...)
+		data = data[32:]
+		copy(bundle.VTLSShortID[:], data[:8])
+		data = data[8:]
+		bundle.VQUICStaticPrivate = append([]byte(nil), data[:32]...)
+		data = data[32:]
+		copy(bundle.VQUICShortID[:], data[:8])
+		data = data[8:]
+	}
 	if len(data) != 0 {
 		return Bundle{}, ErrInvalidState
 	}
@@ -832,6 +864,22 @@ func (s *Store) validateBundle(bundle Bundle, privateDestinationsVerified bool) 
 	}
 	if _, err := ecdh.X25519().NewPrivateKey(bundle.SSU2StaticPrivate); err != nil {
 		return fmt.Errorf("ssu key: %w", ErrInvalidBundle)
+	}
+	if len(bundle.VTLSStaticPrivate) != 0 {
+		if len(bundle.VTLSStaticPrivate) != 32 {
+			return fmt.Errorf("vtls key length: %w", ErrInvalidBundle)
+		}
+		if _, err := ecdh.X25519().NewPrivateKey(bundle.VTLSStaticPrivate); err != nil {
+			return fmt.Errorf("vtls key: %w", ErrInvalidBundle)
+		}
+	}
+	if len(bundle.VQUICStaticPrivate) != 0 {
+		if len(bundle.VQUICStaticPrivate) != 32 {
+			return fmt.Errorf("vquic key length: %w", ErrInvalidBundle)
+		}
+		if _, err := ecdh.X25519().NewPrivateKey(bundle.VQUICStaticPrivate); err != nil {
+			return fmt.Errorf("vquic key: %w", ErrInvalidBundle)
+		}
 	}
 	if len(bundle.Destinations)+len(bundle.DestinationPrivate) > s.maxDestinations() {
 		return fmt.Errorf("destination count: %w", ErrInvalidBundle)
@@ -1075,12 +1123,22 @@ func generateBundle() (Bundle, error) {
 	if err != nil {
 		return Bundle{}, err
 	}
+	vtlsKey, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		return Bundle{}, err
+	}
+	vquicKey, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		return Bundle{}, err
+	}
 	bundle := Bundle{
 		Router:                    router,
 		NTCP2StaticPrivate:        append([]byte(nil), ntcp.Bytes()...),
 		NTCP2StaticIV:             make([]byte, aes.BlockSize),
 		SSU2StaticPrivate:         append([]byte(nil), ssu.Bytes()...),
 		SSU2IntroKey:              make([]byte, 32),
+		VTLSStaticPrivate:         append([]byte(nil), vtlsKey.Bytes()...),
+		VQUICStaticPrivate:        append([]byte(nil), vquicKey.Bytes()...),
 		Destinations:              make(map[string]foundation.LocalAddress),
 		DestinationPrivate:        make(map[string][]byte),
 		EncryptedLeaseSetPolicies: make(map[string]EncryptedLeaseSetPolicy),
@@ -1089,6 +1147,12 @@ func generateBundle() (Bundle, error) {
 		return Bundle{}, err
 	}
 	if _, err := io.ReadFull(rand.Reader, bundle.SSU2IntroKey); err != nil {
+		return Bundle{}, err
+	}
+	if _, err := io.ReadFull(rand.Reader, bundle.VTLSShortID[:]); err != nil {
+		return Bundle{}, err
+	}
+	if _, err := io.ReadFull(rand.Reader, bundle.VQUICShortID[:]); err != nil {
 		return Bundle{}, err
 	}
 	return bundle, nil
@@ -1173,6 +1237,10 @@ func cloneBundle(bundle Bundle) Bundle {
 		NTCP2StaticIV:              append([]byte(nil), bundle.NTCP2StaticIV...),
 		SSU2StaticPrivate:          append([]byte(nil), bundle.SSU2StaticPrivate...),
 		SSU2IntroKey:               append([]byte(nil), bundle.SSU2IntroKey...),
+		VTLSStaticPrivate:          append([]byte(nil), bundle.VTLSStaticPrivate...),
+		VTLSShortID:                bundle.VTLSShortID,
+		VQUICStaticPrivate:         append([]byte(nil), bundle.VQUICStaticPrivate...),
+		VQUICShortID:               bundle.VQUICShortID,
 		Destinations:               make(map[string]foundation.LocalAddress, len(bundle.Destinations)),
 		DestinationPrivate:         make(map[string][]byte, len(bundle.DestinationPrivate)),
 		EncryptedLeaseSetPolicies:  make(map[string]EncryptedLeaseSetPolicy, len(bundle.EncryptedLeaseSetPolicies)),

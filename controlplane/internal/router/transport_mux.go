@@ -46,6 +46,8 @@ const (
 )
 
 type transportCapabilities struct {
+	vquic          dataplane.RouterTransportManager
+	vtls           dataplane.RouterTransportManager
 	ntcp2          dataplane.RouterTransportManager
 	ssu2           dataplane.RouterTransportManager
 	directSSU2     bool
@@ -53,23 +55,40 @@ type transportCapabilities struct {
 	ssu2Introducer bool
 }
 
+func (c transportCapabilities) singleManager() (dataplane.RouterTransportManager, bool) {
+	var found dataplane.RouterTransportManager
+	for _, m := range [4]dataplane.RouterTransportManager{c.vquic, c.vtls, c.ntcp2, c.ssu2} {
+		if m == nil {
+			continue
+		}
+		if found != nil {
+			return nil, false
+		}
+		found = m
+	}
+	return found, found != nil
+}
+
 // TransportMuxConfig supplies control-plane peer selection and owned transports.
 type TransportMuxConfig struct {
 	Database *controlplanenetdb.Database
 	NTCP2    dataplane.RouterTransportManager
 	SSU2     dataplane.RouterTransportManager
+	VTLS     dataplane.RouterTransportManager
+	VQUIC    dataplane.RouterTransportManager
 	Metrics  *observability.Registry
 	Clock    func() time.Time
 }
 
 // TransportMux reuses an authenticated session before opening another
-// transport. For an unestablished direct peer, Java-compatible transport bids
-// select a primary handshake; if the primary fails with a retryable pre-delivery
-// error or does not complete within fallbackStagger (transportLocalFallbackStagger
-// for local/test peers, transportPublicFallbackStagger for public WAN peers), the
-// alternate transport races concurrently and the first established session wins.
+// transport. Across any configured subset of {VQUIC, VTLS, NTCP2, SSU2}, it
+// intersects local and peer capabilities so routers with heterogeneous protocol
+// sets always negotiate their highest-priority shared transport and race
+// fallbacks via Happy Eyeballs.
 type TransportMux struct {
 	database *controlplanenetdb.Database
+	vquic    dataplane.RouterTransportManager
+	vtls     dataplane.RouterTransportManager
 	ntcp2    dataplane.RouterTransportManager
 	ssu2     dataplane.RouterTransportManager
 	metrics  *observability.Registry
@@ -81,7 +100,7 @@ type TransportMux struct {
 	// +checklocks:lifecycleMu
 	closed bool
 	// +checklocks:lifecycleMu
-	managers [2]dataplane.RouterTransportManager
+	managers [4]dataplane.RouterTransportManager
 	// +checklocks:lifecycleMu
 	managerCount int
 	// +checklocks:lifecycleMu
@@ -114,21 +133,24 @@ var _ dataplane.TunnelSender = (*TransportMux)(nil)
 // NewTransportMux constructs a direct-peer transport mux without starting its
 // child managers.
 func NewTransportMux(config TransportMuxConfig) (*TransportMux, error) {
-	if config.Database == nil || (config.NTCP2 == nil && config.SSU2 == nil) {
+	noManagers := config.NTCP2 == nil && config.SSU2 == nil && config.VTLS == nil && config.VQUIC == nil
+	if config.Database == nil || noManagers {
 		return nil, ErrTransportMuxConfig
 	}
 	clock := config.Clock
 	if clock == nil {
 		clock = time.Now
 	}
-	providers := make([]dataplane.RouterEstablishedSessionRegistry, 0, 2)
-	for _, manager := range []dataplane.RouterTransportManager{config.NTCP2, config.SSU2} {
+	providers := make([]dataplane.RouterEstablishedSessionRegistry, 0, 4)
+	for _, manager := range []dataplane.RouterTransportManager{config.VQUIC, config.VTLS, config.NTCP2, config.SSU2} {
 		if provider, ok := manager.(dataplane.RouterEstablishedSessionRegistry); ok {
 			providers = append(providers, provider)
 		}
 	}
 	return &TransportMux{
 		database:   config.Database,
+		vquic:      config.VQUIC,
+		vtls:       config.VTLS,
 		ntcp2:      config.NTCP2,
 		ssu2:       config.SSU2,
 		metrics:    config.Metrics,
@@ -320,11 +342,7 @@ func (m *TransportMux) PrepareSession(ctx context.Context, peer foundation.Hash)
 		if !ok {
 			return nil, ErrTransportUnavailable
 		}
-		if caps.ntcp2 == nil || caps.ssu2 == nil {
-			primary := caps.ntcp2
-			if primary == nil {
-				primary = caps.ssu2
-			}
+		if primary, single := caps.singleManager(); single {
 			if err := m.establishSingleTransport(ctx, primary, peer); err != nil {
 				return nil, err
 			}
@@ -439,23 +457,47 @@ func (m *TransportMux) establishPeerSession(ctx context.Context, peer foundation
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
-	primary, alternate, ok := m.selectManagers(peer)
-	if !ok {
+	candidates := m.selectCandidates(peer)
+	if len(candidates) == 0 {
 		return nil, ErrTransportUnavailable
 	}
-	if alternate != nil && m.sessionDegraded(primary, peer) {
-		// A degraded session on the primary transport cannot pass traffic but
-		// still exists, so re-dialing it yields nothing. Prefer establishing
-		// the alternate transport instead of burning the attempt budget.
-		primary, alternate = alternate, nil
+	// Skip transports that currently hold a degraded session whenever healthy
+	// alternative transports are available.
+	healthy := make([]dataplane.RouterTransportManager, 0, len(candidates))
+	for _, candidate := range candidates {
+		if !m.sessionDegraded(candidate, peer) {
+			healthy = append(healthy, candidate)
+		}
 	}
-	if alternate == nil {
-		if err := ensureTransportSession(ctx, primary, peer, 1); err != nil {
+	if len(healthy) > 0 {
+		candidates = healthy
+	}
+	if len(candidates) == 1 {
+		if err := ensureTransportSession(ctx, candidates[0], peer, 1); err != nil {
 			return nil, err
 		}
-		return primary, nil
+		return candidates[0], nil
 	}
-	return m.establishSessionWithFallback(ctx, peer, primary, alternate, callerBudget)
+	winner, err := m.establishSessionWithFallback(ctx, peer, candidates[0], candidates[1], callerBudget)
+	if err == nil || !IsRetryableTransportError(err) || ctx.Err() != nil {
+		return winner, err
+	}
+	// Cascade through any additional shared transports (e.g. VQUIC+VTLS failed -> try NTCP2/SSU2).
+	errs := []error{err}
+	for _, next := range candidates[2:] {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		nextErr := ensureTransportSession(ctx, next, peer, 1)
+		if nextErr == nil {
+			return next, nil
+		}
+		errs = append(errs, nextErr)
+		if !IsRetryableTransportError(nextErr) {
+			return nil, errors.Join(errs...)
+		}
+	}
+	return nil, errors.Join(errs...)
 }
 
 // establishSessionWithFallback starts the primary transport immediately and, if
@@ -713,23 +755,24 @@ func (m *TransportMux) SessionViable(peer foundation.Hash) bool {
 }
 
 func (m *TransportMux) sessionManager(_ context.Context, peer foundation.Hash) (dataplane.RouterTransportManager, bool, error) {
-	ntcp2, ntcp2OK := m.ntcp2.(preferredSessionManager)
-	ssu2, ssu2OK := m.ssu2.(preferredSessionManager)
-	ntcp2Live := ntcp2OK && m.sessionViable(m.ntcp2, peer)
-	ssu2Live := ssu2OK && m.sessionViable(m.ssu2, peer)
-	if !ntcp2Live && !ssu2Live {
-		return nil, false, nil
+	ordered := [4]dataplane.RouterTransportManager{m.vquic, m.vtls, m.ntcp2, m.ssu2}
+	for _, manager := range ordered {
+		if manager == nil {
+			continue
+		}
+		preferred, ok := manager.(preferredSessionManager)
+		if !ok || !m.sessionViable(manager, peer) {
+			continue
+		}
+		if m.metrics != nil {
+			m.metrics.IncTransportSessionReuses()
+			if manager == m.ssu2 {
+				m.metrics.IncTransportSSU2Promotions()
+			}
+		}
+		return preferred, true, nil
 	}
-	if m.metrics != nil {
-		m.metrics.IncTransportSessionReuses()
-	}
-	if ntcp2Live {
-		return ntcp2, true, nil
-	}
-	if m.metrics != nil {
-		m.metrics.IncTransportSSU2Promotions()
-	}
-	return ssu2, true, nil
+	return nil, false, nil
 }
 
 func (m *TransportMux) preferSSU2(capabilities transportCapabilities) bool {
@@ -758,8 +801,8 @@ func (m *TransportMux) preferSSU2(capabilities transportCapabilities) bool {
 	return choice[0]&3 != 0
 }
 
-func (m *TransportMux) configuredManagers() [2]dataplane.RouterTransportManager {
-	return [2]dataplane.RouterTransportManager{m.ssu2, m.ntcp2}
+func (m *TransportMux) configuredManagers() [4]dataplane.RouterTransportManager {
+	return [4]dataplane.RouterTransportManager{m.vquic, m.vtls, m.ssu2, m.ntcp2}
 }
 
 func (m *TransportMux) currentTime() time.Time {
@@ -797,9 +840,11 @@ func (m *TransportMux) countUsableRemoteRouterInfos(now time.Time, limit int) in
 		if controlplanenetdb.ReseedRouterInfoFresh(peer.Info, nowMillis) != nil {
 			return true
 		}
+		vquicCapable := m.vquic != nil && dataplane.RouterVQUICPeerCapable(peer.Info, nowMillis)
+		vtlsCapable := m.vtls != nil && dataplane.RouterVTLSPeerCapable(peer.Info, nowMillis)
 		ntcp2Capable := m.ntcp2 != nil && dataplane.RouterNTCP2PeerCapable(peer.Info, nowMillis)
 		ssu2Capable := m.ssu2 != nil && dataplane.RouterSSU2PeerCapable(peer.Info, nowSeconds)
-		if ntcp2Capable || ssu2Capable {
+		if vquicCapable || vtlsCapable || ntcp2Capable || ssu2Capable {
 			count++
 			if limit > 0 && count >= limit {
 				return false
@@ -829,7 +874,7 @@ func (m *TransportMux) CanSend(peer foundation.Hash) bool {
 	if m == nil {
 		return false
 	}
-	_, _, ok := m.selectManagers(peer)
+	_, ok := m.capabilities(peer)
 	return ok
 }
 
@@ -845,34 +890,57 @@ func (m *TransportMux) CanBuildTunnel(peer foundation.Hash) bool {
 	}
 	now := m.currentTime()
 	nowMillis := uint64(now.UnixMilli())
-	ntcp2OK := m.ntcp2 != nil && dataplane.RouterNTCP2PeerCapable(ref.Info, nowMillis)
-	if ntcp2OK {
-		if inspector, ok := m.ntcp2.(dataplane.RouterNTCP2PeerInspector); ok {
-			ntcp2OK = inspector.PeerReachable(ref.Info)
-		}
-	}
+	vquicOK := m.vquic != nil && dataplane.RouterVQUICPeerCapable(ref.Info, nowMillis) && peerReachableByManager(m.vquic, ref.Info)
+	vtlsOK := m.vtls != nil && dataplane.RouterVTLSPeerCapable(ref.Info, nowMillis) && peerReachableByManager(m.vtls, ref.Info)
+	ntcp2OK := m.ntcp2 != nil && dataplane.RouterNTCP2PeerCapable(ref.Info, nowMillis) && peerReachableByManager(m.ntcp2, ref.Info)
 	ssu2OK := m.ssu2 != nil && m.directSSU2RouterInfoCapable(ref.Info, uint64(now.Unix()))
-	return ntcp2OK || ssu2OK
+	return vquicOK || vtlsOK || ntcp2OK || ssu2OK
+}
+
+func peerReachableByManager(manager dataplane.RouterTransportManager, info foundation.NetworkDatabaseRouterInfo) bool {
+	if inspector, ok := manager.(dataplane.RouterNTCP2PeerInspector); ok {
+		return inspector.PeerReachable(info)
+	}
+	return true
 }
 
 func (m *TransportMux) selectManagers(peer foundation.Hash) (dataplane.RouterTransportManager, dataplane.RouterTransportManager, bool) {
+	candidates := m.selectCandidates(peer)
+	switch len(candidates) {
+	case 0:
+		return nil, nil, false
+	case 1:
+		return candidates[0], nil, true
+	default:
+		return candidates[0], candidates[1], true
+	}
+}
+
+func (m *TransportMux) selectCandidates(peer foundation.Hash) []dataplane.RouterTransportManager {
 	capabilities, ok := m.capabilities(peer)
 	if !ok {
-		return nil, nil, false
+		return nil
+	}
+	candidates := make([]dataplane.RouterTransportManager, 0, 4)
+	if capabilities.vquic != nil {
+		candidates = append(candidates, capabilities.vquic)
+	}
+	if capabilities.vtls != nil {
+		candidates = append(candidates, capabilities.vtls)
 	}
 	switch {
 	case capabilities.ssu2 != nil && capabilities.ntcp2 != nil:
 		if m.preferSSU2(capabilities) {
-			return capabilities.ssu2, capabilities.ntcp2, true
+			candidates = append(candidates, capabilities.ssu2, capabilities.ntcp2)
+		} else {
+			candidates = append(candidates, capabilities.ntcp2, capabilities.ssu2)
 		}
-		return capabilities.ntcp2, capabilities.ssu2, true
 	case capabilities.ssu2 != nil:
-		return capabilities.ssu2, nil, true
+		candidates = append(candidates, capabilities.ssu2)
 	case capabilities.ntcp2 != nil:
-		return capabilities.ntcp2, nil, true
-	default:
-		return nil, nil, false
+		candidates = append(candidates, capabilities.ntcp2)
 	}
+	return candidates
 }
 
 func (m *TransportMux) capabilities(peer foundation.Hash) (transportCapabilities, bool) {
@@ -886,6 +954,12 @@ func (m *TransportMux) capabilities(peer foundation.Hash) (transportCapabilities
 		return transportCapabilities{}, false
 	}
 	var capabilities transportCapabilities
+	if m.vquic != nil && dataplane.RouterVQUICPeerCapable(ref.Info, nowMillis) && peerReachableByManager(m.vquic, ref.Info) {
+		capabilities.vquic = m.vquic
+	}
+	if m.vtls != nil && dataplane.RouterVTLSPeerCapable(ref.Info, nowMillis) && peerReachableByManager(m.vtls, ref.Info) {
+		capabilities.vtls = m.vtls
+	}
 	if m.ntcp2 != nil && dataplane.RouterNTCP2PeerCapable(ref.Info, nowMillis) {
 		capabilities.ntcp2 = m.ntcp2
 	}
@@ -899,7 +973,8 @@ func (m *TransportMux) capabilities(peer foundation.Hash) (transportCapabilities
 		capabilities.ssu2IPv6 = inspection.IPv6
 		capabilities.ssu2Introducer = inspection.Introducer
 	}
-	return capabilities, capabilities.ntcp2 != nil || capabilities.ssu2 != nil
+	hasAny := capabilities.vquic != nil || capabilities.vtls != nil || capabilities.ntcp2 != nil || capabilities.ssu2 != nil
+	return capabilities, hasAny
 }
 
 func (m *TransportMux) directSSU2RouterInfoCapable(info foundation.NetworkDatabaseRouterInfo, now uint64) bool {
@@ -919,7 +994,8 @@ func IsRetryableTransportError(err error) bool {
 	unavailable := errors.Is(err, ErrTransportUnavailable) || errors.Is(err, dataplane.RouterErrSessionUnavailable)
 	ntcpSetupFailure := errors.Is(err, dataplane.RouterErrNTCP2Peer) || errors.Is(err, dataplane.RouterErrNTCP2Session)
 	ssuSetupFailure := errors.Is(err, dataplane.RouterErrSSU2Peer) || errors.Is(err, dataplane.RouterErrSSU2Session) || errors.Is(err, dataplane.RouterErrSSU2Introduction) || errors.Is(err, dataplane.RouterErrSSU2SendStalled)
-	if unavailable || ntcpSetupFailure || ssuSetupFailure {
+	veilSetupFailure := errors.Is(err, dataplane.RouterErrVTLSPeer) || errors.Is(err, dataplane.RouterErrVTLSSession) || errors.Is(err, dataplane.RouterErrVQUICPeer) || errors.Is(err, dataplane.RouterErrVQUICSession)
+	if unavailable || ntcpSetupFailure || ssuSetupFailure || veilSetupFailure {
 		return true
 	}
 	var operation *net.OpError

@@ -1,0 +1,296 @@
+package vtls
+
+import (
+	"bytes"
+	"crypto/rand"
+	"errors"
+	"io"
+	"net"
+	"testing"
+	"time"
+
+	"gosuda.org/ivnp/dataplane/internal/transport/veil"
+)
+
+func TestVTLSHandshakeChunkedFramesAndKeyUpdate(t *testing.T) {
+	serverStatic, err := veil.GenerateX25519Key()
+	if err != nil {
+		t.Fatal(err)
+	}
+	shortID, err := veil.ParseShortID("deadbeef0102")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(1_750_000_000, 0).UTC()
+	clock := func() time.Time { return now }
+
+	clientConn, serverConn := net.Pipe()
+	defer clientConn.Close()
+	defer serverConn.Close()
+
+	clientRI := bytes.Repeat([]byte("A"), 512)
+	serverRI := bytes.Repeat([]byte("B"), 512)
+
+	type hsRes struct {
+		sess *Session
+		ri   []byte
+		err  error
+	}
+	serverDone := make(chan hsRes, 1)
+	go func() {
+		s, ri, hsErr := ServerHandshake(t.Context(), serverConn, ServerConfig{
+			StaticPrivate:   serverStatic.Bytes(),
+			NetworkID:       77,
+			ShortID:         shortID,
+			AllowedSNIs:     []string{"swcdn.apple.com", "fonts.gstatic.com"},
+			LocalRouterInfo: serverRI,
+			Replay:          veil.NewReplayRing(),
+			Clock:           clock,
+		})
+		serverDone <- hsRes{sess: s, ri: ri, err: hsErr}
+	}()
+
+	clientSess, gotServerRI, err := ClientHandshake(t.Context(), clientConn, ClientConfig{
+		ServerStaticPublic: serverStatic.PublicKey().Bytes(),
+		NetworkID:          77,
+		ShortID:            shortID,
+		SNI:                "swcdn.apple.com",
+		ALPN:               []string{"http/1.1"},
+		LocalRouterInfo:    clientRI,
+		Clock:              clock,
+	})
+	if err != nil {
+		t.Fatalf("ClientHandshake: %v", err)
+	}
+	defer clientSess.Close()
+
+	srv := <-serverDone
+	if srv.err != nil {
+		t.Fatalf("ServerHandshake: %v", srv.err)
+	}
+	defer srv.sess.Close()
+
+	if !bytes.Equal(gotServerRI, serverRI) || !bytes.Equal(srv.ri, clientRI) {
+		t.Fatal("mutual RouterInfo exchange mismatch")
+	}
+
+	// Send keepalive + large chunked I2NP frame (48 KiB) + reciprocal KeyUpdate.
+	large := make([]byte, 48*1024)
+	_, _ = rand.Read(large)
+	errCh := make(chan error, 1)
+	go func() {
+		if err := clientSess.WriteKeepalive(); err != nil {
+			errCh <- err
+			return
+		}
+		if err := clientSess.WriteFrame(FrameI2NP, large); err != nil {
+			errCh <- err
+			return
+		}
+		if err := clientSess.RotateSendKey(true); err != nil {
+			errCh <- err
+			return
+		}
+		errCh <- clientSess.WriteFrame(FrameI2NP, []byte("after-key-update"))
+	}()
+
+	ft, gotLarge, err := srv.sess.ReadFrame()
+	if err != nil || ft != FrameI2NP || !bytes.Equal(gotLarge, large) {
+		t.Fatalf("large ReadFrame: ft=%d len=%d err=%v", ft, len(gotLarge), err)
+	}
+	ft, gotAfter, err := srv.sess.ReadFrame()
+	if err != nil || ft != FrameI2NP || string(gotAfter) != "after-key-update" {
+		t.Fatalf("post-KeyUpdate ReadFrame: ft=%d data=%q err=%v", ft, string(gotAfter), err)
+	}
+	if err := <-errCh; err != nil {
+		t.Fatalf("client write error: %v", err)
+	}
+
+	// Server replies under its newly rotated send key (triggered by requestPeerUpdate=true).
+	replyDone := make(chan error, 1)
+	go func() {
+		replyDone <- srv.sess.WriteFrame(FrameI2NP, []byte("server-post-update"))
+	}()
+	ft, gotReply, err := clientSess.ReadFrame()
+	if err != nil || ft != FrameI2NP || string(gotReply) != "server-post-update" {
+		t.Fatalf("client post-KeyUpdate ReadFrame: ft=%d data=%q err=%v", ft, string(gotReply), err)
+	}
+	if err := <-replyDone; err != nil {
+		t.Fatalf("server write error: %v", err)
+	}
+
+	cSend, cRecv := clientSess.KeyRotationCounts()
+	sSend, sRecv := srv.sess.KeyRotationCounts()
+	if cSend != 1 || cRecv != 1 || sSend != 1 || sRecv != 1 {
+		t.Fatalf("KeyRotationCounts = client(%d,%d) server(%d,%d), want (1,1) (1,1)", cSend, cRecv, sSend, sRecv)
+	}
+}
+
+func TestVTLSActiveProbeReplayAndWrongCredentialsSpliceToFallback(t *testing.T) {
+	// Mock genuine HTTPS fallback target returning a recognizable marker.
+	fallbackLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fallbackLn.Close()
+	const fallbackReply = "HTTP/1.1 404 Not Found\r\nServer: genuine-cdn\r\n\r\n"
+	go func() {
+		for {
+			c, acceptErr := fallbackLn.Accept()
+			if acceptErr != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				buf := make([]byte, 4096)
+				_, _ = conn.Read(buf)
+				_, _ = conn.Write([]byte(fallbackReply))
+			}(c)
+		}
+	}()
+
+	serverStatic, err := veil.GenerateX25519Key()
+	if err != nil {
+		t.Fatal(err)
+	}
+	shortID, err := veil.ParseShortID("aabbccdd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(1_750_000_000, 0).UTC()
+	replay := veil.NewReplayRing()
+
+	runProbe := func(t *testing.T, probeRecord []byte) {
+		t.Helper()
+		clientConn, serverConn := net.Pipe()
+		defer clientConn.Close()
+		defer serverConn.Close()
+
+		done := make(chan error, 1)
+		go func() {
+			_, _, hsErr := ServerHandshake(t.Context(), serverConn, ServerConfig{
+				StaticPrivate:   serverStatic.Bytes(),
+				NetworkID:       77,
+				ShortID:         shortID,
+				AllowedSNIs:     []string{"swcdn.apple.com"},
+				LocalRouterInfo: []byte("server-ri"),
+				FallbackAddr:    fallbackLn.Addr().String(),
+				Replay:          replay,
+				Clock:           func() time.Time { return now },
+			})
+			done <- hsErr
+		}()
+
+		if _, writeErr := clientConn.Write(probeRecord); writeErr != nil {
+			t.Fatalf("write probe: %v", writeErr)
+		}
+		reply, readErr := io.ReadAll(clientConn)
+		if readErr != nil {
+			t.Fatalf("read fallback reply: %v", readErr)
+		}
+		if string(reply) != fallbackReply {
+			t.Fatalf("fallback reply = %q, want %q", string(reply), fallbackReply)
+		}
+		if hsErr := <-done; !errors.Is(hsErr, ErrFallbackSplice) {
+			t.Fatalf("ServerHandshake err = %v, want ErrFallbackSplice", hsErr)
+		}
+	}
+
+	// Build an unauthenticated TLS 1.3 ClientHello (random legacy_session_id, like a real prober).
+	var randBytes, randSess, fakeKey [32]byte
+	_, _ = rand.Read(randBytes[:])
+	_, _ = rand.Read(randSess[:])
+	_, _ = rand.Read(fakeKey[:])
+	unauthCH, err := veil.BuildClientHello(veil.ClientHelloParams{
+		SNI:             "swcdn.apple.com",
+		Random:          randBytes,
+		LegacySessionID: randSess[:],
+		KeyShareX25519:  fakeKey,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var unauthRec bytes.Buffer
+	_ = writePlainRecord(&unauthRec, veil.TLSRecordHandshake, veil.TLSVersion10, unauthCH)
+
+	t.Run("unauthenticated ClientHello splices to fallback", func(t *testing.T) {
+		runProbe(t, unauthRec.Bytes())
+	})
+
+	// Build a valid ClientHello, pre-seed replay ring with its digest, and prove replay falls back.
+	eph, err := veil.GenerateX25519Key()
+	if err != nil {
+		t.Fatal(err)
+	}
+	claims := veil.AuthClaims{
+		Version:   veil.ProtocolVersion,
+		NetworkID: 77,
+		Timestamp: uint32(now.Unix()),
+		ShortID:   shortID,
+	}
+	token, _, err := veil.SealAuthToken(eph, serverStatic.PublicKey(), randBytes[:], []byte("swcdn.apple.com"), veil.LabelVTLSAuth, claims)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replay.CheckAndRecord(veil.ReplayDigest(eph.PublicKey().Bytes(), token), now)
+	var ephPub [32]byte
+	copy(ephPub[:], eph.PublicKey().Bytes())
+	replayedCH, err := veil.BuildClientHello(veil.ClientHelloParams{
+		SNI:             "swcdn.apple.com",
+		Random:          randBytes,
+		LegacySessionID: token[:],
+		KeyShareX25519:  ephPub,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var replayRec bytes.Buffer
+	_ = writePlainRecord(&replayRec, veil.TLSRecordHandshake, veil.TLSVersion10, replayedCH)
+
+	t.Run("replayed ClientHello splices to fallback", func(t *testing.T) {
+		runProbe(t, replayRec.Bytes())
+	})
+
+	// Expired timestamp must also splice cleanly to fallback.
+	expiredClaims := claims
+	expiredClaims.Timestamp = uint32(now.Add(-2 * veil.MaxClockSkew).Unix())
+	expToken, _, err := veil.SealAuthToken(eph, serverStatic.PublicKey(), randBytes[:], []byte("swcdn.apple.com"), veil.LabelVTLSAuth, expiredClaims)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expCH, err := veil.BuildClientHello(veil.ClientHelloParams{
+		SNI:             "swcdn.apple.com",
+		Random:          randBytes,
+		LegacySessionID: expToken[:],
+		KeyShareX25519:  ephPub,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var expRec bytes.Buffer
+	_ = writePlainRecord(&expRec, veil.TLSRecordHandshake, veil.TLSVersion10, expCH)
+
+	t.Run("expired timestamp ClientHello splices to fallback", func(t *testing.T) {
+		runProbe(t, expRec.Bytes())
+	})
+}
+
+func BenchmarkVTLSSealRecord(b *testing.B) {
+	var secret [32]byte
+	_, _ = rand.Read(secret[:])
+	c, err := newTrafficCipher(veil.CipherSuiteChaCha20Poly1305, secret)
+	if err != nil {
+		b.Fatal(err)
+	}
+	payload := make([]byte, 1400)
+	dst := make([]byte, 0, 2048)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		var sealErr error
+		dst, sealErr = c.SealRecord(dst[:0], veil.TLSRecordApplicationData, payload, 0)
+		if sealErr != nil {
+			b.Fatal(sealErr)
+		}
+	}
+}

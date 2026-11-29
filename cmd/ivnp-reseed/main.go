@@ -75,6 +75,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 	minProbeRate := flags.Float64("min-probe-rate", 0.85, "minimum probe success rate for the strict qualification gate (0-1)")
 	interval := flags.Duration("interval", 10*time.Minute, "refresh interval for harvesting, probing, and packaging")
 	netID := flags.Uint("netid", 2, "I2P network ID")
+	dedicatedNetIDsFlag := flags.String("dedicated-netids", envOr("RESEED_DEDICATED_NETIDS", ""), "comma-separated dedicated IVNP network IDs (1..255, != 2) co-served on /i2pseeds.su3?netid=<id> and /net/<id>/i2pseeds.su3 without leaking to public endpoints")
+	dedicatedSeedDir := flags.String("dedicated-seed-dir", envOr("RESEED_DEDICATED_SEED_DIR", ""), "directory containing per-network net-<id>/*.dat RouterInfo seed files for dedicated IVNP networks (default <data-dir>/dedicated-seeds)")
 	signerID := flags.String("signer-id", envOr("RESEED_SIGNER_ID", "reseed@ivnp.network"), "SU3 signer common name (env RESEED_SIGNER_ID)")
 	seedPhraseFlag := flags.String("seed-phrase", "", "deterministic RSA-4096 signing key seed phrase; prefer env "+seedPhraseEnv+" so the phrase stays out of process arguments")
 	routerPort := flags.Int("router-port", 0, "port for embedded router NTCP2/SSU2 transports (default 0 for random/ephemeral)")
@@ -114,6 +116,12 @@ func run(args []string, stdout, stderr io.Writer) int {
 			return 2
 		}
 	}
+	dedicatedNetIDs, err := parseDedicatedNetIDs(*dedicatedNetIDsFlag, uint8(*netID))
+	if err != nil {
+		fmt.Fprintf(stderr, "invalid -dedicated-netids: %v\n", err)
+		return 2
+	}
+	resolvedDedicatedSeedDir := cmp.Or(*dedicatedSeedDir, filepath.Join(*dataDir, "dedicated-seeds"))
 
 	logger := slog.New(slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
 
@@ -131,7 +139,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		logger.Warn("ignoring legacy reseed-rsa.key file; file-based keys are no longer used", "path", keyPath)
 	}
 
-	store := NewPeerStore()
+	store := NewPeerStoreForNetwork(uint8(*netID))
 	if cachePath != "" {
 		if loadErr := store.LoadFromFile(cachePath); loadErr != nil {
 			logger.Warn("failed to load peer cache file", "path", cachePath, "error", loadErr)
@@ -207,6 +215,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	server.SetSigningMaterial(certPEM, pubKeyPEM)
+	refreshDedicatedNetworks(*dataDir, resolvedDedicatedSeedDir, dedicatedNetIDs, *signerID, rsaPrivKey, server, logger)
 
 	logger.Info("initialized signing keys",
 		"su3_signer", *signerID,
@@ -387,6 +396,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 				"duration_ms", time.Since(start).Milliseconds(),
 			)
 		}
+		refreshDedicatedNetworks(*dataDir, resolvedDedicatedSeedDir, dedicatedNetIDs, *signerID, rsaPrivKey, server, logger)
 		return nil
 	}
 

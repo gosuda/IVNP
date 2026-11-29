@@ -21,7 +21,10 @@ This directory contains the architectural specifications, subsystem maps, and wi
   Details point-to-point transport protocols and multi-hop tunnel execution in `dataplane` and `controlplane`:
   - **NTCP2**: `Noise_XKaesobfse+hs2+hs3_25519_ChaChaPoly_SHA256`, AES-256-CBC ephemeral key obfuscation, and SipHash-2-4 frame length masking.
   - **SSU2**: `Noise_XKchaobfse+hs1+hs2+hs3_25519_ChaChaPoly_SHA256`, dual ChaCha20 header protection, fragmented `SessionConfirmed`, stateless retry tokens, 7-message `PeerTest`, and `RelayRequest`/`RelayIntro`/`RelayResponse`/`HolePunch` NAT traversal.
+  - **VTLS & VQUIC**: Dedicated-network (`netId != 2`) non-ratcheting TLS 1.3 TCP (`VTLS`) and QUIC v1 UDP (`VQUIC`) transports inspired by XTLS's REALITY with active-probe fallback and heterogeneous protocol-set negotiation across `{VQUIC, VTLS, SSU2, NTCP2}`.
   - **Tunnels**: 1024-byte `TunnelData` framing, double-IV AES-256-CBC layer encryption, gateway fragmentation, endpoint out-of-order reassembly, Short Tunnel Build (`STBM`, 218-byte records), and Variable Tunnel Build (`VTBM`, 528-byte records).
+- **[VTLS & VQUIC Protocol Specification](vtls-vquic-spec.md)**
+  Standalone wire-format specification for IVNP's dedicated-network (`netId != 2`) non-ratcheting transports: RFC 8446 `VTLS` (`legacy_session_id` auth carrier, raw TCP active-probe splice, `KeyUpdate`), RFC 9000/9001 `VQUIC` (empty `legacy_session_id` per RFC 9001 Section 8.4, `ClientHello.random` auth bound to `DCID`, UDP fallback proxy, selective ACK, connection migration, and Key Phase update), the hardcoded 23-domain SNI catalog and `SNIPicker`, and zero-leakage multi-network `ivnp-reseed` serving.
 - **[Garlic, Streaming & Datagrams](garlic-streaming-and-datagrams.md)**
   Covers end-to-end destination encryption and transport protocols in `dataplane`:
   - **Garlic & ECIES Ratchet**: `Noise_IKelg2+hs2_25519_ChaChaPoly_SHA256` and post-quantum hybrid `Noise_IKhfselg2+hs2`, two-phase `NewSessionCandidate` commit with bundled `LeaseSet2` verification, `ReserveInboundReply` ordering gates, DH and symmetric session-tag ratchets, and single-use `ReplyKeyRegistry` lookup/build tags.
@@ -83,7 +86,7 @@ This directory contains the architectural specifications, subsystem maps, and wi
 │   Kademlia XOR Routing, Floodfill, Reseed SU3, NAT-PMP/UPnP [L5]            │
 ├─────────────────────────────────────────────────────────────────────────────┤
 │ Point-to-Point Link Layer                                                   │
-│   NTCP2 (TCP + Noise XK + SipHash)  │  SSU2 (UDP + Noise XK + ChaCha20)     │
-│   [L4: dataplane/internal/transport/ntcp2]  [L4: .../transport/ssu2]        │
+│   NTCP2 / SSU2 (Public & Private)  │  VTLS / VQUIC (Dedicated netId != 2)   │
+│   [L4: dataplane/internal/transport/{ntcp2,ssu2,veil,vtls,vquic}]           │
 └─────────────────────────────────────────────────────────────────────────────┘
 ```

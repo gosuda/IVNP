@@ -13,6 +13,7 @@ import (
 	"gosuda.org/ivnp/dataplane/internal/transport/noise"
 	"gosuda.org/ivnp/dataplane/internal/transport/ntcp2"
 	"gosuda.org/ivnp/dataplane/internal/transport/ssu2"
+	"gosuda.org/ivnp/dataplane/internal/transport/veil"
 	"gosuda.org/ivnp/dataplane/internal/tunnel"
 )
 
@@ -144,7 +145,17 @@ type (
 	RouterTransportManager             = router.TransportManager
 	RouterTransportPeerSource          = router.TransportPeerSource
 	RouterTransportStatus              = router.TransportStatus
+	RouterVQUICManager                 = router.VQUICManager
+	RouterVQUICManagerConfig           = router.VQUICManagerConfig
+	RouterVTLSManager                  = router.VTLSManager
+	RouterVTLSManagerConfig            = router.VTLSManagerConfig
 	RouterWallClock                    = router.WallClock
+	VeilSNICategory                    = veil.SNICategory
+	VeilSNIPickRequest                 = veil.SNIPickRequest
+	VeilSNIPicker                      = veil.SNIPicker
+	VeilSNIPickerConfig                = veil.SNIPickerConfig
+	VeilSNIProfile                     = veil.SNIProfile
+	VeilTransportKind                  = veil.TransportKind
 	SSU2ACKRange                       = ssu2.ACKRange
 	SSU2ACKTracker                     = ssu2.ACKTracker
 	SSU2Batch                          = ssu2.Batch
@@ -247,6 +258,16 @@ const (
 	NTCP2SessionRequestCiphertextLen        = ntcp2.SessionRequestCiphertextLen
 	RouterPeerTransportNTCP2                = router.PeerTransportNTCP2
 	RouterPeerTransportSSU2                 = router.PeerTransportSSU2
+	RouterPeerTransportVQUIC                = router.PeerTransportVQUIC
+	RouterPeerTransportVTLS                 = router.PeerTransportVTLS
+	VeilShortIDSize                         = veil.ShortIDSize
+	VeilTransportVQUIC                      = veil.TransportVQUIC
+	VeilTransportVTLS                       = veil.TransportVTLS
+	VeilSNICategoryAppleMedia               = veil.CategoryAppleMedia
+	VeilSNICategoryAppleUpdate              = veil.CategoryAppleUpdate
+	VeilSNICategoryGooglePlay               = veil.CategoryGooglePlay
+	VeilSNICategoryWebAssets                = veil.CategoryWebAssets
+	VeilSNICategoryInfra                    = veil.CategoryInfra
 	RouterPeerTestFirewalled                = router.PeerTestFirewalled
 	RouterPeerTestOK                        = router.PeerTestOK
 	RouterPeerTestSymmetricNAT              = router.PeerTestSymmetricNAT
@@ -456,6 +477,12 @@ var (
 	RouterErrStopped                            = router.ErrStopped
 	RouterErrUnhandledI2NP                      = router.ErrUnhandledI2NP
 	RouterErrUnsupportedEncryption              = router.ErrUnsupportedEncryption
+	RouterErrVQUICManagerConfig                 = router.ErrVQUICManagerConfig
+	RouterErrVQUICPeer                          = router.ErrVQUICPeer
+	RouterErrVQUICSession                       = router.ErrVQUICSession
+	RouterErrVTLSManagerConfig                  = router.ErrVTLSManagerConfig
+	RouterErrVTLSPeer                           = router.ErrVTLSPeer
+	RouterErrVTLSSession                        = router.ErrVTLSSession
 	RouterInspectSSU2Peer                       = router.InspectSSU2Peer
 	RouterNTCP2PeerCapable                      = router.NTCP2PeerCapable
 	RouterNewConnectedUDPSocket                 = router.NewConnectedUDPSocket
@@ -469,10 +496,20 @@ var (
 	RouterNewPreparedRouteSender                = router.NewPreparedRouteSender
 	RouterNewSSU2Manager                        = router.NewSSU2Manager
 	RouterNewService                            = router.NewService
+	RouterNewVQUICManager                       = router.NewVQUICManager
+	RouterNewVTLSManager                        = router.NewVTLSManager
 	RouterRandomMessageID                       = router.RandomMessageID
 	RouterSSU2DirectPeerCapable                 = router.SSU2DirectPeerCapable
 	RouterSSU2PeerCapable                       = router.SSU2PeerCapable
 	RouterSSU2PeerEndpointMatches               = router.SSU2PeerEndpointMatches
+	RouterVQUICPeerCapable                      = router.VQUICPeerCapable
+	RouterVTLSPeerCapable                       = router.VTLSPeerCapable
+	VeilDefaultSNIDatabase                      = veil.DefaultSNIDatabase
+	VeilFormatShortID                           = veil.FormatShortID
+	VeilLookupSNIProfile                        = veil.LookupSNIProfile
+	VeilNewSNIPicker                            = veil.NewSNIPicker
+	VeilParseShortID                            = veil.ParseShortID
+	VeilPickSNI                                 = veil.PickSNI
 	SSU2BuildHolePunch                          = ssu2.BuildHolePunch
 	SSU2BuildPeerTest                           = ssu2.BuildPeerTest
 	SSU2BuildRetry                              = ssu2.BuildRetry

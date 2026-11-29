@@ -544,27 +544,42 @@ func ingressSubnetsOf(info foundation.NetworkDatabaseRouterInfo) []ingressSubnet
 }
 
 // hasV2Transport reports whether the RouterInfo publishes at least one
-// dialable NTCP2 or SSU2 address (canonical "SSU2" or legacy "SSU" with v=2,
-// plus host/port options).
+// dialable NTCP2/SSU2 address, or a dedicated-network VTLS/VQUIC v1 address
+// when netId != 2.
 func hasV2Transport(info foundation.NetworkDatabaseRouterInfo) bool {
+	allowVeil := !routerInfoIsPublicNet(info)
 	addresses := info.Addresses()
 	for {
 		address, ok, err := addresses.Next()
 		if err != nil || !ok {
 			return false
 		}
-		if addressIsDialableV2(address) {
+		if addressIsDialableTransport(address, allowVeil) {
 			return true
 		}
 	}
 }
 
-func addressIsDialableV2(address foundation.NetworkDatabaseRouterAddress) bool {
+func routerInfoIsPublicNet(info foundation.NetworkDatabaseRouterInfo) bool {
+	options := info.Options.Iterator()
+	for {
+		key, value, ok, err := options.Next()
+		if err != nil || !ok {
+			return false
+		}
+		if bytes.Equal(key, []byte("netId")) {
+			return bytes.Equal(value, []byte("2"))
+		}
+	}
+}
+
+func addressIsDialableTransport(address foundation.NetworkDatabaseRouterAddress, allowVeil bool) bool {
 	style := string(address.TransportStyle)
-	if style != "NTCP2" && style != "SSU2" && style != "SSU" {
+	isVeil := style == "VTLS" || style == "VQUIC"
+	if style != "NTCP2" && style != "SSU2" && style != "SSU" && !(allowVeil && isVeil) {
 		return false
 	}
-	var host, port bool
+	var host, port, pk bool
 	var version []byte
 	options := address.Options.Iterator()
 	for {
@@ -577,6 +592,8 @@ func addressIsDialableV2(address foundation.NetworkDatabaseRouterAddress) bool {
 			host = true
 		case "port":
 			port = true
+		case "pk":
+			pk = len(value) != 0
 		case "v":
 			version = value
 		}
@@ -584,13 +601,16 @@ func addressIsDialableV2(address foundation.NetworkDatabaseRouterAddress) bool {
 	if !host || !port {
 		return false
 	}
-	if style == "NTCP2" {
-		return len(version) == 0 || hasVersionToken2(version)
+	if isVeil {
+		return pk && hasVersionTokenByte(version, '1')
 	}
-	return hasVersionToken2(version)
+	if style == "NTCP2" {
+		return len(version) == 0 || hasVersionTokenByte(version, '2')
+	}
+	return hasVersionTokenByte(version, '2')
 }
 
-func hasVersionToken2(version []byte) bool {
+func hasVersionTokenByte(version []byte, want byte) bool {
 	for len(version) != 0 {
 		token := version
 		if comma := bytes.IndexByte(version, ','); comma >= 0 {
@@ -599,7 +619,7 @@ func hasVersionToken2(version []byte) bool {
 		} else {
 			version = nil
 		}
-		if len(token) == 1 && token[0] == '2' {
+		if len(token) == 1 && token[0] == want {
 			return true
 		}
 	}

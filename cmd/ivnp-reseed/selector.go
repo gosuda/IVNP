@@ -209,7 +209,8 @@ func coverageGapLZ(peers []PeerRecord) int {
 // every level, and stale RouterInfos are rejected outright since clients drop
 // them anyway; probe success and uptime requirements relax down the ladder.
 func qualify(p *PeerRecord, lvl gateLevel, now time.Time, cfg *SelectorConfig) bool {
-	if len(p.Raw) == 0 || (!p.HasNTCP2 && !p.HasSSU2) {
+	hasModernTransport := p.HasNTCP2 || p.HasSSU2 || p.HasVTLS || p.HasVQUIC
+	if len(p.Raw) == 0 || !hasModernTransport {
 		return false
 	}
 	if !p.PublishedAt.IsZero() {

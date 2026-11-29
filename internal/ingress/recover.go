@@ -18,6 +18,9 @@ const (
 	BoundaryNTCP2Handshake Boundary = iota + 1
 	BoundaryNTCP2Frame
 	BoundarySSU2Packet
+	BoundaryVTLSHandshake
+	BoundaryVTLSFrame
+	BoundaryVQUICPacket
 	BoundaryClientConnection
 	BoundaryHTTPHandler
 	BoundarySAMUDP

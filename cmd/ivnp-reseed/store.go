@@ -29,13 +29,21 @@ type PeerStore struct {
 	localHash foundation.Hash
 	// +checklocks:mu
 	evictions uint64
+	networkID uint8
 }
 
 func NewPeerStore() *PeerStore {
+	return NewPeerStoreForNetwork(0)
+}
+
+// NewPeerStoreForNetwork constructs a peer store that enforces strict netId
+// matching (and rejects VTLS/VQUIC addresses whenever networkID == 2).
+func NewPeerStoreForNetwork(networkID uint8) *PeerStore {
 	return &PeerStore{
 		peers:      make(map[foundation.Hash]*PeerRecord),
 		bySubnet16: make(map[[2]byte]map[foundation.Hash]struct{}),
 		maxPeers:   MaxStorePeers,
+		networkID:  networkID,
 	}
 }
 
@@ -69,6 +77,15 @@ func (s *PeerStore) AddOrUpdate(info foundation.NetworkDatabaseRouterInfo, raw [
 }
 
 func (s *PeerStore) AddOrUpdateWithSeen(info foundation.NetworkDatabaseRouterInfo, raw []byte, seenAt uint64) (*PeerRecord, bool) {
+	if s.networkID != 0 {
+		netID, ok := routerInfoNetID(info)
+		if !ok || netID != s.networkID {
+			return nil, false
+		}
+		if s.networkID == 2 && routerInfoHasVeilAddress(info) {
+			return nil, false
+		}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -102,6 +119,8 @@ func (s *PeerStore) AddOrUpdateWithSeen(info foundation.NetworkDatabaseRouterInf
 			UDPPorts:    contact.udpPorts,
 			HasNTCP2:    contact.ntcp2,
 			HasSSU2:     contact.ssu2,
+			HasVTLS:     contact.vtls,
+			HasVQUIC:    contact.vquic,
 			Stats: PeerStats{
 				FirstSeen: lastSeen,
 				LastSeen:  lastSeen,
@@ -159,6 +178,8 @@ func (s *PeerStore) AddOrUpdateWithSeen(info foundation.NetworkDatabaseRouterInf
 		existing.UDPPorts = contact.udpPorts
 		existing.HasNTCP2 = contact.ntcp2
 		existing.HasSSU2 = contact.ssu2
+		existing.HasVTLS = contact.vtls
+		existing.HasVQUIC = contact.vquic
 		existing.IsFloodfill = foundation.NetworkDatabaseIsFloodfill(info)
 		existing.Score = calculateScore(existing)
 		s.indexPeerLocked(existing)
@@ -733,6 +754,8 @@ type routerContactInfo struct {
 	udpPorts []uint16
 	ntcp2    bool
 	ssu2     bool
+	vtls     bool
+	vquic    bool
 }
 
 func extractRouterAddresses(info foundation.NetworkDatabaseRouterInfo) routerContactInfo {
@@ -756,21 +779,57 @@ func extractRouterAddresses(info foundation.NetworkDatabaseRouterInfo) routerCon
 		style := strings.ToUpper(string(address.TransportStyle))
 		if port > 0 {
 			contact.ports = append(contact.ports, port)
-			if strings.HasPrefix(style, "NTCP") {
+			switch {
+			case strings.HasPrefix(style, "NTCP") || style == "VTLS":
 				contact.tcpPorts = append(contact.tcpPorts, port)
-			} else if strings.HasPrefix(style, "SSU") {
+			case strings.HasPrefix(style, "SSU") || style == "VQUIC":
 				contact.udpPorts = append(contact.udpPorts, port)
 			}
 		}
-		// V2 transport gate flags require a dialable host:port on the exact
-		// v2 style; firewalled introducer-only entries do not qualify.
-		if port > 0 && style == "NTCP2" {
+		// V2/Veil transport gate flags require a dialable host:port on the exact style.
+		switch {
+		case port > 0 && style == "NTCP2":
 			contact.ntcp2 = true
-		} else if port > 0 && style == "SSU2" {
+		case port > 0 && style == "SSU2":
 			contact.ssu2 = true
+		case port > 0 && style == "VTLS":
+			contact.vtls = true
+		case port > 0 && style == "VQUIC":
+			contact.vquic = true
 		}
 	}
 	return contact
+}
+
+func routerInfoNetID(info foundation.NetworkDatabaseRouterInfo) (uint8, bool) {
+	options := info.Options.Iterator()
+	for {
+		key, value, ok, err := options.Next()
+		if err != nil || !ok {
+			return 0, false
+		}
+		if bytes.Equal(key, []byte("netId")) {
+			parsed, parseErr := strconv.ParseUint(string(value), 10, 8)
+			if parseErr != nil {
+				return 0, false
+			}
+			return uint8(parsed), true
+		}
+	}
+}
+
+func routerInfoHasVeilAddress(info foundation.NetworkDatabaseRouterInfo) bool {
+	addresses := info.Addresses()
+	for {
+		address, ok, err := addresses.Next()
+		if err != nil || !ok {
+			return false
+		}
+		style := strings.ToUpper(string(address.TransportStyle))
+		if style == "VTLS" || style == "VQUIC" {
+			return true
+		}
+	}
 }
 
 func extractFamily(info foundation.NetworkDatabaseRouterInfo) string {

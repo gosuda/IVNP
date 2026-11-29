@@ -79,5 +79,9 @@ func establishedSessionViable(registry EstablishedSessionRegistry, peer foundati
 }
 
 func isPreDeliverySessionError(err error) bool {
-	return errors.Is(err, ErrSessionUnavailable) || errors.Is(err, ErrSSU2Session) || errors.Is(err, ErrSSU2SendStalled)
+	return errors.Is(err, ErrSessionUnavailable) ||
+		errors.Is(err, ErrSSU2Session) ||
+		errors.Is(err, ErrSSU2SendStalled) ||
+		errors.Is(err, ErrVTLSSession) ||
+		errors.Is(err, ErrVQUICSession)
 }

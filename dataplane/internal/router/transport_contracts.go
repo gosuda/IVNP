@@ -21,6 +21,8 @@ type PeerTransport uint8
 const (
 	PeerTransportNTCP2 PeerTransport = iota + 1
 	PeerTransportSSU2
+	PeerTransportVTLS
+	PeerTransportVQUIC
 )
 
 func (t PeerTransport) String() string {
@@ -29,6 +31,10 @@ func (t PeerTransport) String() string {
 		return "NTCP2"
 	case PeerTransportSSU2:
 		return "SSU2"
+	case PeerTransportVTLS:
+		return "VTLS"
+	case PeerTransportVQUIC:
+		return "VQUIC"
 	default:
 		return "unknown"
 	}
@@ -101,6 +107,8 @@ type TransportStatus struct {
 type TransportBindings struct {
 	NTCP2 net.Listener
 	SSU2  UDPSocket
+	VTLS  net.Listener
+	VQUIC UDPSocket
 	// DialStream creates outbound stream connections for transports that dial
 	// (NTCP2). Router wires it to its SocketRuntime so simulated socket
 	// runtimes observe dials; nil falls back to a zero net.Dialer.

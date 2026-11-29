@@ -133,6 +133,8 @@ type natMappingPublisher struct {
 type configTransports struct {
 	ntcp2 autoTransportConfig
 	ssu2  autoTransportConfig
+	vtls  autoTransportConfig
+	vquic autoTransportConfig
 }
 
 type autoTransportConfig struct {
@@ -142,18 +144,22 @@ type autoTransportConfig struct {
 }
 
 func newNATMappingPublisher(base staticAddressPublisher, ntcp2, ssu2 autoTransportConfig, natPMPEndpoint netip.AddrPort, upnpEndpoint string, localInfo *router.LocalRouterInfo, logger *slog.Logger) router.AddressPublisher {
-	if !ntcp2.automatic && !ssu2.automatic {
+	return newNATMappingPublisherAll(base, configTransports{ntcp2: ntcp2, ssu2: ssu2}, natPMPEndpoint, upnpEndpoint, localInfo, logger)
+}
+
+func newNATMappingPublisherAll(base staticAddressPublisher, transports configTransports, natPMPEndpoint netip.AddrPort, upnpEndpoint string, localInfo *router.LocalRouterInfo, logger *slog.Logger) router.AddressPublisher {
+	if !transports.ntcp2.automatic && !transports.ssu2.automatic && !transports.vtls.automatic && !transports.vquic.automatic {
 		return base
 	}
 	publisher := &natMappingPublisher{
 		base:           append([]router.PublishedAddress(nil), base...),
-		config:         configTransports{ntcp2: ntcp2, ssu2: ssu2},
+		config:         transports,
 		localInfo:      localInfo,
 		logger:         logger,
 		upnp:           &upnp.Client{MX: 1},
 		prefixes:       interfacePrefixes,
 		now:            time.Now,
-		active:         make(map[int]*activeNATMapping, 2),
+		active:         make(map[int]*activeNATMapping, 4),
 		route:          routedLocalIPv4Host,
 		natPMPEndpoint: natPMPEndpoint,
 		retryInterval:  natRetryInterval,
@@ -178,6 +184,10 @@ func (p *natMappingPublisher) Addresses(context.Context) ([]router.PublishedAddr
 }
 
 func (p *natMappingPublisher) AddressesForSockets(ctx context.Context, ntcp2 net.Listener, ssu2 net.PacketConn) ([]router.PublishedAddress, error) {
+	return p.AddressesForAllSockets(ctx, ntcp2, nil, ssu2, nil)
+}
+
+func (p *natMappingPublisher) AddressesForAllSockets(ctx context.Context, ntcp2, vtls net.Listener, ssu2, vquic net.PacketConn) ([]router.PublishedAddress, error) {
 	p.mu.Lock()
 	if p.started || p.closed {
 		p.mu.Unlock()
@@ -188,7 +198,7 @@ func (p *natMappingPublisher) AddressesForSockets(ctx context.Context, ntcp2 net
 	workerCtx := p.ctx
 	p.mu.Unlock()
 
-	specs := make([]natMappingSpec, 0, 2)
+	specs := make([]natMappingSpec, 0, 4)
 	if p.config.ntcp2.enabled && p.config.ntcp2.automatic && ntcp2 != nil {
 		if spec, err := p.specForSocket("NTCP2", "TCP", ntcp2.Addr(), p.config.ntcp2.publicHint); err == nil {
 			specs = append(specs, spec)
@@ -201,6 +211,20 @@ func (p *natMappingPublisher) AddressesForSockets(ctx context.Context, ntcp2 net
 			specs = append(specs, spec)
 		} else {
 			p.logger.Warn("automatic SSU2 mapping disabled", "error", err)
+		}
+	}
+	if p.config.vtls.enabled && p.config.vtls.automatic && vtls != nil {
+		if spec, err := p.specForSocket("VTLS", "TCP", vtls.Addr(), p.config.vtls.publicHint); err == nil {
+			specs = append(specs, spec)
+		} else {
+			p.logger.Warn("automatic VTLS mapping disabled", "error", err)
+		}
+	}
+	if p.config.vquic.enabled && p.config.vquic.automatic && vquic != nil {
+		if spec, err := p.specForSocket("VQUIC", "UDP", vquic.LocalAddr(), p.config.vquic.publicHint); err == nil {
+			specs = append(specs, spec)
+		} else {
+			p.logger.Warn("automatic VQUIC mapping disabled", "error", err)
 		}
 	}
 

@@ -3,9 +3,12 @@ package ivnp
 import (
 	"bytes"
 	"crypto/ecdh"
+	"encoding/hex"
 	"log/slog"
+	"net"
 	"net/netip"
 	"strconv"
+	"strings"
 	"time"
 
 	"gosuda.org/ivnp/controlplane"
@@ -65,6 +68,23 @@ type TransportConfig struct {
 	MaxSessions  int
 	IdleTimeout  time.Duration
 	Keepalive    time.Duration
+}
+
+// VeilTransportConfig configures dedicated-network VTLS (TCP) or VQUIC (UDP)
+// XTLS's REALITY-inspired transports. Only permitted on non-public networks
+// (NetworkID != 2).
+type VeilTransportConfig struct {
+	TransportConfig
+	// SNIs optionally restricts accepted inbound SNIs and advertises the
+	// peer allowlist in RouterInfo. Empty accepts the built-in SNI catalog.
+	SNIs []string
+	// FallbackAddr is an optional host:port active-probe fallback target.
+	FallbackAddr string
+	// ShortID is an optional 1..8 byte hex cluster short ID. Empty uses the
+	// router's persisted per-node short ID.
+	ShortID string
+	// ExcludeGoogle omits Google-hosted camouflage domains from the SNI picker.
+	ExcludeGoogle bool
 }
 
 type BootstrapConfig struct {
@@ -289,6 +309,63 @@ func validateTransport(field string, transport TransportConfig, profile NetworkP
 		return invalidConfig(field + ".Keepalive")
 	}
 	return nil
+}
+
+func validateVeilTransport(field string, transport VeilTransportConfig, profile NetworkProfile, isPublic bool) error {
+	if !transport.Enabled {
+		hasFields := transport.TransportConfig != (TransportConfig{}) || len(transport.SNIs) != 0 ||
+			transport.FallbackAddr != "" || transport.ShortID != "" || transport.ExcludeGoogle
+		if hasFields {
+			return invalidConfig(field)
+		}
+		return nil
+	}
+	if isPublic {
+		return invalidConfig(field + ".Enabled")
+	}
+	if err := validateTransport(field, transport.TransportConfig, profile); err != nil {
+		return err
+	}
+	if len(transport.SNIs) > 32 {
+		return invalidConfig(field + ".SNIs")
+	}
+	for _, sni := range transport.SNIs {
+		host := strings.ToLower(strings.TrimSpace(sni))
+		if host == "" || len(host) > 253 || strings.ContainsAny(host, " /:@\r\n\t") {
+			return invalidConfig(field + ".SNIs")
+		}
+	}
+	if trimmed := strings.TrimSpace(transport.FallbackAddr); trimmed != "" {
+		host, port, err := net.SplitHostPort(trimmed)
+		portNum, portErr := strconv.ParseUint(port, 10, 16)
+		if err != nil || portErr != nil || host == "" || portNum == 0 {
+			return invalidConfig(field + ".FallbackAddr")
+		}
+	}
+	if trimmed := strings.TrimSpace(transport.ShortID); trimmed != "" {
+		raw, err := hex.DecodeString(trimmed)
+		if err != nil || len(raw) > 8 {
+			return invalidConfig(field + ".ShortID")
+		}
+	}
+	return nil
+}
+
+func runtimeVeilTransport(cfg VeilTransportConfig) state.ConfigurationTransport {
+	if !cfg.Enabled {
+		return state.ConfigurationTransport{}
+	}
+	transport := runtimeTransport(cfg.TransportConfig)
+	if len(cfg.SNIs) > 0 {
+		transport.SNIs = make([]string, len(cfg.SNIs))
+		for i, sni := range cfg.SNIs {
+			transport.SNIs[i] = strings.ToLower(strings.TrimSpace(sni))
+		}
+	}
+	transport.FallbackAddr = strings.TrimSpace(cfg.FallbackAddr)
+	transport.ShortID = strings.ToLower(strings.TrimSpace(cfg.ShortID))
+	transport.ExcludeGoogle = cfg.ExcludeGoogle
+	return transport
 }
 
 func routerSettings(cfg RouterConfig) (state.ConfigurationOperating, controlplane.ControllerOptions, error) {
