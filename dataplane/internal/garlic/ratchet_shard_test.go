@@ -172,21 +172,13 @@ func TestRatchetManagerIndexesOneTimeReceiveTags(t *testing.T) {
 	if _, err = remoteManager.CommitNewSession(remoteResult.Candidate, remoteResult.Peer, 1_000); err != nil {
 		t.Fatal(err)
 	}
-	var replyTag dataplanegarlicecies.SessionTag
-	copy(replyTag[:], remoteResult.Reply[:len(replyTag)])
-	manager.tagMu.RLock()
-	_, indexed := manager.tagRoutes[replyTag]
-	manager.tagMu.RUnlock()
-	if !indexed {
+	if !manager.HasTag(remoteResult.Reply) {
 		t.Fatal("pending New Session Reply tag was not indexed")
 	}
 	if _, err = manager.Receive(make([]byte, 2048), make([]byte, 1), remoteResult.Reply, 1_000); err != nil {
 		t.Fatal(err)
 	}
-	manager.tagMu.RLock()
-	_, pendingRetained := manager.tagRoutes[replyTag]
-	manager.tagMu.RUnlock()
-	if pendingRetained {
+	if manager.HasTag(remoteResult.Reply) {
 		t.Fatal("consumed New Session Reply tag remained indexed")
 	}
 
@@ -194,21 +186,13 @@ func TestRatchetManagerIndexesOneTimeReceiveTags(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var existingTag dataplanegarlicecies.SessionTag
-	copy(existingTag[:], existing[:len(existingTag)])
-	manager.tagMu.RLock()
-	_, indexed = manager.tagRoutes[existingTag]
-	manager.tagMu.RUnlock()
-	if !indexed {
+	if !manager.HasTag(existing) {
 		t.Fatal("established receive tag was not indexed")
 	}
 	if _, err = manager.Receive(make([]byte, 256), make([]byte, 1), existing, 1_001); err != nil {
 		t.Fatal(err)
 	}
-	manager.tagMu.RLock()
-	_, consumedRetained := manager.tagRoutes[existingTag]
-	manager.tagMu.RUnlock()
-	if consumedRetained {
+	if manager.HasTag(existing) {
 		t.Fatal("consumed established tag remained indexed")
 	}
 }
@@ -498,11 +482,21 @@ func TestRatchetManagerDefaultWindowAdmitsDHReplacement(t *testing.T) {
 	}
 }
 
+func tagRouteStats(manager *RatchetManager) (routes, collisions int) {
+	for index := range manager.tagShards {
+		bucket := &manager.tagShards[index]
+		bucket.mu.RLock()
+		routes += len(bucket.routes)
+		collisions += len(bucket.collisions)
+		bucket.mu.RUnlock()
+	}
+	return routes, collisions
+}
+
 // +checklocksignore
 func TestRatchetTagObserverRemovesAllCollisionOwners(t *testing.T) {
 	manager := &RatchetManager{
-		tagRoutes: make(map[dataplanegarlicecies.SessionTag]int),
-		shards:    make([]*dataplanegarlicecies.RatchetManager, 4),
+		shards: make([]*dataplanegarlicecies.RatchetManager, 4),
 	}
 	tag := dataplanegarlicecies.SessionTag{3}
 	observers := []ratchetTagObserver{
@@ -530,8 +524,8 @@ func TestRatchetTagObserverRemovesAllCollisionOwners(t *testing.T) {
 	assertOwner(1)
 	observers[1].TagRemoved(tag)
 	assertOwner(3)
-	if len(manager.tagRoutes) != 0 || len(manager.tagCollisions) != 0 {
-		t.Fatalf("removed collision retained routes=%d collisions=%d", len(manager.tagRoutes), len(manager.tagCollisions))
+	if routes, collisions := tagRouteStats(manager); routes != 0 || collisions != 0 {
+		t.Fatalf("removed collision retained routes=%d collisions=%d", routes, collisions)
 	}
 	observers[0].TagRemoved(tag)
 	observers[2].TagAdded(tag)
@@ -543,8 +537,7 @@ func TestRatchetTagObserverRemovesAllCollisionOwners(t *testing.T) {
 // +checklocksignore
 func TestRatchetTagObserverConcurrentOwnership(t *testing.T) {
 	manager := &RatchetManager{
-		tagRoutes: make(map[dataplanegarlicecies.SessionTag]int),
-		shards:    make([]*dataplanegarlicecies.RatchetManager, 8),
+		shards: make([]*dataplanegarlicecies.RatchetManager, 8),
 	}
 	tag := dataplanegarlicecies.SessionTag{7}
 	start := make(chan struct{})
@@ -568,8 +561,8 @@ func TestRatchetTagObserverConcurrentOwnership(t *testing.T) {
 	}
 	close(start)
 	workers.Wait()
-	if len(manager.tagRoutes) != 0 || len(manager.tagCollisions) != 0 {
-		t.Fatalf("completed owners retained routes=%d collisions=%d", len(manager.tagRoutes), len(manager.tagCollisions))
+	if routes, collisions := tagRouteStats(manager); routes != 0 || collisions != 0 {
+		t.Fatalf("completed owners retained routes=%d collisions=%d", routes, collisions)
 	}
 	if got, _ := manager.packetShard(tag[:]); got != 7 {
 		t.Fatalf("removed tag routed to shard %d, want packet-hash shard 7", got)
@@ -598,7 +591,7 @@ func TestRatchetManagerPrunesAndExpiresIndexedTags(t *testing.T) {
 	}
 	for _, index := range []int{0, 3, 7} {
 		tag := dataplanegarlicecies.SessionTag(packets[index][:8])
-		if _, indexed := manager.tagRoutes[tag]; indexed {
+		if manager.HasTag(packets[index]) {
 			t.Errorf("pruned or consumed index %d remained routed", index)
 		}
 		want := int(binary.LittleEndian.Uint64(tag[:]) % uint64(len(manager.shards)))
@@ -615,8 +608,8 @@ func TestRatchetManagerPrunesAndExpiresIndexedTags(t *testing.T) {
 	if _, err := manager.Receive(make([]byte, 256), nil, packets[6], 2_000); err == nil {
 		t.Fatal("expired tag authenticated")
 	}
-	if len(manager.tagRoutes) != 0 || len(manager.tagCollisions) != 0 || manager.Stats().InboundTags != 0 {
-		t.Fatalf("expiry retained routes=%d collisions=%d stats=%+v", len(manager.tagRoutes), len(manager.tagCollisions), manager.Stats())
+	if routes, collisions := tagRouteStats(manager); routes != 0 || collisions != 0 || manager.Stats().InboundTags != 0 {
+		t.Fatalf("expiry retained routes=%d collisions=%d stats=%+v", routes, collisions, manager.Stats())
 	}
 }
 
@@ -630,8 +623,8 @@ func TestRatchetManagerReleaseClearsCollidingRoutes(t *testing.T) {
 	ratchetTagObserver{manager: manager, shard: 1}.TagAdded(tag)
 	manager.ReleaseSensitive()
 	manager.ReleaseSensitive()
-	if len(manager.tagRoutes) != 0 || len(manager.tagCollisions) != 0 {
-		t.Fatalf("release retained routes=%d collisions=%d", len(manager.tagRoutes), len(manager.tagCollisions))
+	if routes, collisions := tagRouteStats(manager); routes != 0 || collisions != 0 {
+		t.Fatalf("release retained routes=%d collisions=%d", routes, collisions)
 	}
 	if _, err := manager.EncryptExisting(make([]byte, 256), peer, nil, RatchetOptions{}, 1_001); !errors.Is(err, ErrRatchetClosed) {
 		t.Fatalf("released manager encrypt error = %v, want ErrRatchetClosed", err)
@@ -645,8 +638,7 @@ func TestRatchetManagerConsumesIndexedTagOnAuthenticationFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tag := dataplanegarlicecies.SessionTag(packet[:8])
-	if _, indexed := manager.tagRoutes[tag]; !indexed {
+	if !manager.HasTag(packet) {
 		t.Fatal("live receive tag was not indexed")
 	}
 	before := manager.Stats().InboundTags
@@ -655,7 +647,7 @@ func TestRatchetManagerConsumesIndexedTagOnAuthenticationFailure(t *testing.T) {
 	if _, err = manager.Receive(make([]byte, 256), nil, corrupted, 1_001); err == nil {
 		t.Fatal("corrupted packet authenticated")
 	}
-	if _, indexed := manager.tagRoutes[tag]; indexed {
+	if manager.HasTag(packet) {
 		t.Fatal("tag consumed by failed authentication remained routed")
 	}
 	if got := manager.Stats().InboundTags; got != before-1 {

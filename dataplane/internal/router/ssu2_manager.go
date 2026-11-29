@@ -236,6 +236,7 @@ type SSU2Manager struct {
 	// eagerly filling the whole channel cost >1MB an idle manager never used.
 	dispatchFreeBudget atomic.Int32
 	ackQueue           chan *ssu2TransportSession
+	retransmitWake     chan struct{}
 	egressFree         chan *ssu2EgressSlot
 	egressQueue        chan *ssu2EgressSlot
 	// egressDrained, guarded by egressMu, is set once failQueuedEgress runs.
@@ -478,6 +479,7 @@ type ssu2TransportSession struct {
 	sendWindowBytes     int
 	sendWindowRemaining int
 	slowStartThreshold  int
+	cwndIncreaseAccum   int
 	rto                 time.Duration
 	// +checklocks:sendMu
 	rtt time.Duration
@@ -797,10 +799,13 @@ type ssu2OutboundPending struct {
 	releaseOnExit atomic.Bool
 	releaseOnce   sync.Once
 	// +checklocks:parseMu
-	packet [dataplanessu2.MaxIPv4PacketLen]byte
-	ready  chan struct{}
-	err    error
-	timer  *time.Timer
+	packet          [dataplanessu2.MaxIPv4PacketLen]byte
+	ready           chan struct{}
+	err             error
+	timer           *time.Timer
+	retransmitTimer *time.Timer
+	retransmitGen   uint64
+	waiters         int
 }
 
 const ssu2MaxStagedEarlyPackets = 8
@@ -1091,6 +1096,7 @@ func (m *SSU2Manager) Start(parent context.Context, bindings TransportBindings) 
 	m.setupFreeBudget.Store(int32(m.maxPending))
 	m.setupQueue = make(chan *ssu2SetupPacket, m.maxPending)
 	m.ackQueue = make(chan *ssu2TransportSession, m.maxSessions)
+	m.retransmitWake = make(chan struct{}, 1)
 	authWorkers := parallelism.Workers(cap(m.authQueue))
 	dispatchWorkers := parallelism.Workers(ssu2DispatchQueueSize)
 	relayWorkers := parallelism.Workers(m.maxPending)
@@ -1988,6 +1994,7 @@ func (m *SSU2Manager) establish(ctx context.Context, peer foundation.Hash) (*ssu
 	if sendToken {
 		pending.tokenSent = true
 	}
+	pending.waiters++
 	ready := pending.ready
 	m.mu.Unlock()
 	if stale != nil {
@@ -2015,6 +2022,22 @@ func (m *SSU2Manager) establish(ctx context.Context, peer foundation.Hash) (*ssu
 		}
 		return session, nil
 	case <-ctx.Done():
+		var canceled *ssu2OutboundPending
+		m.mu.Lock()
+		pending.waiters--
+		session := m.sessionsByPeer[peer]
+		if pending.waiters == 0 && m.outbound[peer] == pending && !pending.confirming {
+			if m.finishOutboundLocked(pending, ctx.Err()) {
+				canceled = pending
+			}
+		}
+		m.mu.Unlock()
+		if canceled != nil {
+			canceled.releaseSensitive()
+		}
+		if session != nil && !session.idle(m.now(), m.idleTimeout) {
+			return session, nil
+		}
 		return nil, ctx.Err()
 	case <-m.contextDone():
 		return nil, ErrSSU2Session
@@ -2124,10 +2147,61 @@ func (m *SSU2Manager) sendTokenRequest(pending *ssu2OutboundPending) error {
 	if err = m.writeTo(packet, pending.remote); err != nil {
 		return err
 	}
+	m.scheduleOutboundRetransmit(pending, packet)
 	if m.logger != nil {
 		m.logger.Debug("public transport handshake phase", "transport", "SSU2", "peer", routerHashDiagnostic(pending.peer), "endpoint", pending.remote.String(), "phase", "token_request_sent")
 	}
 	return nil
+}
+
+func (m *SSU2Manager) scheduleOutboundRetransmit(pending *ssu2OutboundPending, packet []byte) {
+	if len(packet) == 0 {
+		return
+	}
+	wire := append([]byte(nil), packet...)
+	delays := [...]time.Duration{500 * time.Millisecond, time.Second, 2 * time.Second}
+	m.mu.Lock()
+	if m.outbound[pending.peer] != pending || pending.confirming || !m.runningLocked() {
+		m.mu.Unlock()
+		clear(wire)
+		return
+	}
+	pending.retransmitGen++
+	gen := pending.retransmitGen
+	if pending.retransmitTimer != nil {
+		pending.retransmitTimer.Stop()
+		pending.retransmitTimer = nil
+	}
+	var armLocked func(attempt int)
+	armLocked = func(attempt int) {
+		if attempt >= len(delays) || delays[attempt] >= m.timeout {
+			clear(wire)
+			return
+		}
+		pending.retransmitTimer = time.AfterFunc(delays[attempt], func() {
+			m.mu.RLock()
+			active := m.outbound[pending.peer] == pending && !pending.confirming && pending.retransmitGen == gen && m.runningLocked()
+			m.mu.RUnlock()
+			if !active {
+				clear(wire)
+				return
+			}
+			if m.writeTo(wire, pending.remote) != nil {
+				clear(wire)
+				return
+			}
+			m.mu.Lock()
+			if m.outbound[pending.peer] == pending && !pending.confirming && pending.retransmitGen == gen && m.runningLocked() {
+				armLocked(attempt + 1)
+				m.mu.Unlock()
+				return
+			}
+			m.mu.Unlock()
+			clear(wire)
+		})
+	}
+	armLocked(0)
+	m.mu.Unlock()
 }
 
 func (m *SSU2Manager) readLoop() {
@@ -2366,7 +2440,38 @@ func (m *SSU2Manager) retransmitLoop() {
 			}
 			clear(sessions)
 			armDueTimer(now, nextDue)
+		case <-m.retransmitWake:
+			now := m.now()
+			m.mu.RLock()
+			sessions = sessions[:0]
+			for _, session := range m.sessionsByID {
+				sessions = append(sessions, session)
+			}
+			m.mu.RUnlock()
+			var nextDue time.Time
+			for _, session := range sessions {
+				expired, sessionDue := m.retransmitAndNextDue(session, now)
+				if expired {
+					m.removeSession(session)
+					continue
+				}
+				if !sessionDue.IsZero() && (nextDue.IsZero() || sessionDue.Before(nextDue)) {
+					nextDue = sessionDue
+				}
+			}
+			clear(sessions)
+			armDueTimer(now, nextDue)
 		}
+	}
+}
+
+func (m *SSU2Manager) wakeRetransmit() {
+	if m == nil || m.retransmitWake == nil {
+		return
+	}
+	select {
+	case m.retransmitWake <- struct{}{}:
+	default:
 	}
 }
 
@@ -3103,6 +3208,9 @@ func (m *SSU2Manager) sendSessionRequestLocked(pending *ssu2OutboundPending, tok
 				err = buildErr
 			} else {
 				err = m.writeTo(packet, pending.remote)
+				if err == nil {
+					m.scheduleOutboundRetransmit(pending, packet)
+				}
 			}
 			if err == nil && m.logger != nil {
 				m.logger.Debug("public transport handshake phase", "transport", "SSU2", "peer", routerHashDiagnostic(pending.peer), "endpoint", pending.remote.String(), "phase", "session_request_sent")
@@ -3601,7 +3709,9 @@ func (m *SSU2Manager) handleDataFrom(session *ssu2TransportSession, packet []byt
 			if err != nil {
 				return
 			}
-			session.acknowledge(acked, now)
+			if session.acknowledge(acked, now) {
+				m.wakeRetransmit()
+			}
 		case dataplanessu2.BlockI2NP:
 			ackEliciting = true
 			message, err := decodeSSU2I2NP(block.Data)
@@ -4133,7 +4243,7 @@ func (m *SSU2Manager) sessionLive(session *ssu2TransportSession) bool {
 }
 
 // +checklocksexclude:s.sendMu
-func (s *ssu2TransportSession) acknowledge(ranges []dataplanessu2.ACKRange, now time.Time) {
+func (s *ssu2TransportSession) acknowledge(ranges []dataplanessu2.ACKRange, now time.Time) bool {
 	s.sendMu.Lock()
 	defer s.sendMu.Unlock()
 	highest := uint32(0)
@@ -4165,6 +4275,7 @@ func (s *ssu2TransportSession) acknowledge(ranges []dataplanessu2.ACKRange, now 
 			acknowledged = next
 		}
 	}
+	fastRetransmit := false
 	for number, sent := range s.sent {
 		if !sent.inUse || number != sent.latestPacket || number >= highest || sent.nackThrough >= highest {
 			continue
@@ -4174,11 +4285,13 @@ func (s *ssu2TransportSession) acknowledge(ranges []dataplanessu2.ACKRange, now 
 		if sent.nacks == 3 {
 			sent.fast = true
 			sent.sentAt = time.Time{}
+			fastRetransmit = true
 		}
 	}
 	if sendCapacityChanged {
 		s.signalSendCapacityLocked()
 	}
+	return fastRetransmit
 }
 
 func (s *ssu2TransportSession) shouldRequestImmediateACKLocked() bool {
@@ -4224,8 +4337,10 @@ func (s *ssu2TransportSession) messageACKedLocked(sent *ssu2SentPacket, now time
 	if sent.attempts == 0 {
 		grow := s.sendWindowBytes <= s.slowStartThreshold
 		if !grow {
-			if random, err := randomUint64(); err == nil {
-				grow = random%uint64(2*s.sendWindowBytes) < uint64(bytesACKed)
+			s.cwndIncreaseAccum += bytesACKed
+			if threshold := 2 * s.sendWindowBytes; threshold > 0 && s.cwndIncreaseAccum >= threshold {
+				s.cwndIncreaseAccum -= threshold
+				grow = true
 			}
 		}
 		if grow {
@@ -4261,6 +4376,7 @@ func (s *ssu2TransportSession) recalculateRTOLocked(sample time.Duration) {
 func (s *ssu2TransportSession) noteCongestionLocked(now time.Time, sent *ssu2SentPacket) {
 	mtu := int(s.mtu.Load())
 	s.packetsRetransmitted++
+	s.cwndIncreaseAccum = 0
 	remaining := s.sendWindowRemaining
 	if sent.fast {
 		s.slowStartThreshold = max(s.sendWindowBytes/2, 2*mtu)
@@ -4684,6 +4800,11 @@ func (m *SSU2Manager) finishOutboundLocked(pending *ssu2OutboundPending, err err
 	if pending.timer != nil {
 		pending.timer.Stop()
 	}
+	if pending.retransmitTimer != nil {
+		pending.retransmitTimer.Stop()
+		pending.retransmitTimer = nil
+	}
+	pending.retransmitGen++
 	delete(m.outbound, pending.peer)
 	endpoint, _ := addrPortKey(pending.remote)
 	delete(m.outboundAddr, endpoint)

@@ -978,6 +978,7 @@ func TestTunnelReliabilityKarnFastRetransmitAndNACKs(t *testing.T) {
 		t.Fatalf("RTO sample = %v, want %v", got, want)
 	}
 
+	connection.congestion = dataplanestreaming.NewCongestionWindow(dataplanestreaming.MinWindow)
 	connection.pending[3] = pendingPacket{wire: []byte{3}, sent: now}
 	nack := []byte{0, 0, 0, 3}
 	for range 2 {

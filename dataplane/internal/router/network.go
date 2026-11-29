@@ -55,6 +55,9 @@ func (n *NativeSocketRuntime) ListenUDP(ctx context.Context, endpoint Endpoint) 
 		_ = packet.Close()
 		return nil, net.ErrClosed
 	}
+	const udpSocketBufferBytes = 4 << 20
+	_ = udp.SetReadBuffer(udpSocketBufferBytes)
+	_ = udp.SetWriteBuffer(udpSocketBufferBytes)
 	return udp, nil
 }
 

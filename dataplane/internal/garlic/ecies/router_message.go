@@ -83,16 +83,24 @@ func OpenRouterMessage(dst, staticPrivate, encrypted []byte, now uint64) (founda
 	if len(staticPrivate) != 32 || len(encrypted) < 32+cryptography.ChaChaTagSize+7+3+routerMessageHeader {
 		return foundation.I2NPMessage{}, ErrRouterMessage
 	}
-	curve := ecdh.X25519()
-	private, err := curve.NewPrivateKey(staticPrivate)
+	private, err := ecdh.X25519().NewPrivateKey(staticPrivate)
 	if err != nil {
 		return foundation.I2NPMessage{}, ErrRouterMessage
 	}
-	ephemeral, err := curve.NewPublicKey(encrypted[:32])
+	return OpenRouterMessageWithKey(dst, private, private.PublicKey().Bytes(), encrypted, now)
+}
+
+// OpenRouterMessageWithKey authenticates one anonymous Noise-N packet using a
+// precomputed X25519 private key and public key bytes.
+func OpenRouterMessageWithKey(dst []byte, private *ecdh.PrivateKey, staticPublic, encrypted []byte, now uint64) (foundation.I2NPMessage, error) {
+	if private == nil || len(staticPublic) != 32 || len(encrypted) < 32+cryptography.ChaChaTagSize+7+3+routerMessageHeader {
+		return foundation.I2NPMessage{}, ErrRouterMessage
+	}
+	ephemeral, err := ecdh.X25519().NewPublicKey(encrypted[:32])
 	if err != nil {
 		return foundation.I2NPMessage{}, ErrRouterMessage
 	}
-	state := initializeRouterMessage(private.PublicKey().Bytes(), encrypted[:32])
+	state := initializeRouterMessage(staticPublic, encrypted[:32])
 	defer state.ReleaseSensitive()
 	shared, err := private.ECDH(ephemeral)
 	if err != nil {

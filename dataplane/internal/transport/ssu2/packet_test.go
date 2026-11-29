@@ -6,6 +6,7 @@ import (
 	"sync"
 	"testing"
 
+	"golang.org/x/crypto/chacha20"
 	"gosuda.org/ivnp/cryptography"
 )
 
@@ -153,6 +154,37 @@ func BenchmarkSealDataTo(b *testing.B) {
 		header.PacketNumber++
 		if _, err := cipher.SealDataTo(packet, header, plaintext); err != nil {
 			b.Fatal(err)
+		}
+	}
+}
+
+func TestXORHeaderBlockMatchesStdlibChaCha20(t *testing.T) {
+	var key [32]byte
+	for i := range key {
+		key[i] = byte(i*7 + 3)
+	}
+	for seed := range byte(5) {
+		var iv [12]byte
+		for i := range iv {
+			iv[i] = byte(i*13 + int(seed)*17)
+		}
+		for _, length := range []int{1, 8, 16, 32, 64} {
+			got := make([]byte, length)
+			want := make([]byte, length)
+			for i := range got {
+				got[i] = byte(i*5 + int(seed) + 1)
+				want[i] = got[i]
+			}
+			xorHeaderBlock(got, key[:], iv[:])
+			stream, err := chacha20.NewUnauthenticatedCipher(key[:], iv[:])
+			if err != nil {
+				t.Fatal(err)
+			}
+			stream.SetCounter(1)
+			stream.XORKeyStream(want, want)
+			if !bytes.Equal(got, want) {
+				t.Fatalf("seed=%d len=%d mismatch:\ngot:  %x\nwant: %x", seed, length, got, want)
+			}
 		}
 	}
 }

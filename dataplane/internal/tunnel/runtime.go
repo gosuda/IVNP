@@ -635,9 +635,6 @@ func (r *Runtime) HandleContext(ctx context.Context, message foundation.I2NPMess
 	shard.mu.RUnlock()
 	defer circuit.release()
 
-	ctx, cancel := context.WithTimeout(ctx, forwardSendTimeout)
-	defer cancel()
-
 	buffer, ok := packet.Acquire(0, foundation.I2NPTunnelDataMessageLen)
 	if !ok {
 		return ErrGatewayOutput
@@ -666,7 +663,9 @@ func (r *Runtime) HandleContext(ctx context.Context, message foundation.I2NPMess
 			buffer.Release()
 			return ErrTunnelSender
 		}
-		err := r.sendTunnelData(ctx, sender, circuit.forward.Peer, nil, payload)
+		sendCtx, cancel := context.WithTimeout(ctx, forwardSendTimeout)
+		err := r.sendTunnelData(sendCtx, sender, circuit.forward.Peer, nil, payload)
+		cancel()
 		buffer.Release()
 		if err != nil && r.logger != nil {
 			r.logger.Debug("tunnel forward failed", "tunnel", data.TunnelID, "next_tunnel", circuit.forward.TunnelID,
@@ -682,8 +681,17 @@ func (r *Runtime) HandleContext(ctx context.Context, message foundation.I2NPMess
 	count, err := circuit.endpoint.Parse(payload, *blocks, r.now())
 	if err == nil {
 		sender := r.currentSender()
+		var sendCtx context.Context
+		var cancel context.CancelFunc
 		for _, block := range (*blocks)[:count] {
-			if err = r.deliver(ctx, sender, circuit.local, block, data.TunnelID); err != nil {
+			deliverCtx := ctx
+			if block.Delivery != DeliveryLocal {
+				if sendCtx == nil {
+					sendCtx, cancel = context.WithTimeout(ctx, forwardSendTimeout)
+				}
+				deliverCtx = sendCtx
+			}
+			if err = r.deliver(deliverCtx, sender, circuit.local, block, data.TunnelID); err != nil {
 				if r.logger != nil {
 					r.logger.Debug("tunnel endpoint delivery failed", "tunnel", data.TunnelID,
 						"delivery", block.Delivery, "gateway", foundation.EncodeI2PBase64(block.Gateway[:]),
@@ -691,6 +699,9 @@ func (r *Runtime) HandleContext(ctx context.Context, message foundation.I2NPMess
 				}
 				break
 			}
+		}
+		if cancel != nil {
+			cancel()
 		}
 	} else if r.logger != nil {
 		r.logger.Debug("tunnel endpoint parse failed", "tunnel", data.TunnelID, "error", err)
