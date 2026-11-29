@@ -676,3 +676,111 @@ func TestAuditHardeningConfigGuards(t *testing.T) {
 		t.Fatal("DialOnly with encrypted LeaseSet policy was accepted")
 	}
 }
+
+type mockReadyEndpoint struct {
+	destination.DestinationEndpoint
+	waitFn func(context.Context) error
+}
+
+func (m *mockReadyEndpoint) WaitReady(ctx context.Context) error {
+	if m.waitFn != nil {
+		return m.waitFn(ctx)
+	}
+	return nil
+}
+
+func TestWaitDestinationReadinessModes(t *testing.T) {
+	var r Router
+	nets := []string{"corp", "i2p"}
+
+	t.Run("ReadyBlockingWaitsForAllBoundNetworks", func(t *testing.T) {
+		releaseCorp := make(chan struct{})
+		corpStarted := make(chan struct{})
+		i2pDone := make(chan struct{})
+		endpoints := map[string]destination.DestinationEndpoint{
+			"corp": &mockReadyEndpoint{
+				waitFn: func(ctx context.Context) error {
+					close(corpStarted)
+					select {
+					case <-releaseCorp:
+						return nil
+					case <-ctx.Done():
+						return ctx.Err()
+					}
+				},
+			},
+			"i2p": &mockReadyEndpoint{
+				waitFn: func(context.Context) error {
+					close(i2pDone)
+					return nil
+				},
+			},
+		}
+
+		done := make(chan error, 1)
+		go func() {
+			done <- r.waitDestinationReadiness(t.Context(), nets, endpoints, ReadyBlocking)
+		}()
+
+		<-corpStarted
+		<-i2pDone
+		select {
+		case err := <-done:
+			t.Fatalf("ReadyBlocking returned before slow network converged: %v", err)
+		default:
+		}
+
+		close(releaseCorp)
+		if err := <-done; err != nil {
+			t.Fatalf("ReadyBlocking failed after all networks converged: %v", err)
+		}
+	})
+
+	t.Run("ReadyBlockingCancelsSiblingsOnError", func(t *testing.T) {
+		wantErr := errors.New("corp readiness failed")
+		i2pCanceled := make(chan struct{})
+		endpoints := map[string]destination.DestinationEndpoint{
+			"corp": &mockReadyEndpoint{
+				waitFn: func(context.Context) error {
+					return wantErr
+				},
+			},
+			"i2p": &mockReadyEndpoint{
+				waitFn: func(ctx context.Context) error {
+					<-ctx.Done()
+					close(i2pCanceled)
+					return ctx.Err()
+				},
+			},
+		}
+
+		err := r.waitDestinationReadiness(t.Context(), nets, endpoints, ReadyBlocking)
+		if !errors.Is(err, wantErr) {
+			t.Fatalf("ReadyBlocking error = %v, want %v", err, wantErr)
+		}
+		<-i2pCanceled
+	})
+
+	t.Run("ReadyAnyNetworkReturnsOnFastest", func(t *testing.T) {
+		corpCanceled := make(chan struct{})
+		endpoints := map[string]destination.DestinationEndpoint{
+			"corp": &mockReadyEndpoint{
+				waitFn: func(ctx context.Context) error {
+					<-ctx.Done()
+					close(corpCanceled)
+					return ctx.Err()
+				},
+			},
+			"i2p": &mockReadyEndpoint{
+				waitFn: func(context.Context) error {
+					return nil
+				},
+			},
+		}
+
+		if err := r.waitDestinationReadiness(t.Context(), nets, endpoints, ReadyAnyNetwork); err != nil {
+			t.Fatalf("ReadyAnyNetwork failed: %v", err)
+		}
+		<-corpCanceled
+	})
+}

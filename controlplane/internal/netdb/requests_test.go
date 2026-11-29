@@ -1193,3 +1193,60 @@ func TestRequestManagerPreservesFifthQueryResponseWindowAfterWakeup(t *testing.T
 		t.Fatalf("fifth query store completion = %#v", outcome)
 	}
 }
+
+type inspectSendCtxSender struct {
+	entered chan struct{}
+	release chan struct{}
+	sendCtx chan context.Context
+}
+
+func (s *inspectSendCtxSender) Send(ctx context.Context, _ RouterRef, _ foundation.I2NPMessage) error {
+	s.sendCtx <- ctx
+	close(s.entered)
+	<-s.release
+	return nil
+}
+
+func TestRequestManagerStoreCompletionDoesNotCancelInFlightSendContext(t *testing.T) {
+	database := NewDatabase(foundation.Hash{}, DefaultBucketCapacity)
+	peer, key := requestTestHash(1), requestTestHash(9)
+	addRequestTestFloodfill(database, peer)
+	sender := &inspectSendCtxSender{
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+		sendCtx: make(chan context.Context, 1),
+	}
+	manager, err := NewRequestManager(database, sender, requestTestRoute{gateway: requestTestHash(8)}, RequestManagerConfig{
+		Capacity: 2, MaxCandidates: 4, TimeoutMillis: 60_000, Now: func() uint64 { return 100 },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer manager.Close()
+
+	waiter, err := manager.LookupLeaseSet(context.Background(), key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-sender.entered
+	sendCtx := <-sender.sendCtx
+
+	// Simulate a fast loopback/LAN reply arriving and completing the lookup
+	// before Send returns on the worker goroutine.
+	manager.HandleDatabaseStore(context.Background(), foundation.I2NPDatabaseStoreMessage{
+		Key:  key,
+		Type: foundation.I2NPStoreLeaseSet2,
+	})
+	if outcome := <-waiter; outcome.Err != nil {
+		t.Fatalf("lookup completion = %#v", outcome)
+	}
+	if err := sendCtx.Err(); err != nil {
+		t.Fatalf("successful lookup canceled in-flight Send context: %v", err)
+	}
+
+	close(sender.release)
+	manager.active.Wait()
+	if !errors.Is(sendCtx.Err(), context.Canceled) {
+		t.Fatalf("request context after worker returned = %v, want context.Canceled", sendCtx.Err())
+	}
+}

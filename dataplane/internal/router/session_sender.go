@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/netip"
+	"sync/atomic"
 
 	dataplanentcp2 "gosuda.org/ivnp/dataplane/internal/transport/ntcp2"
 	dataplanessu2 "gosuda.org/ivnp/dataplane/internal/transport/ssu2"
@@ -53,19 +54,27 @@ func (s ntcp2SessionSender) Send(ctx context.Context, message foundation.I2NPMes
 	if ctx.Done() == nil {
 		return s.sendBulk(ctx, message)
 	}
+	var finished atomic.Bool
 	retired := make(chan struct{})
 	stop := context.AfterFunc(ctx, func() {
+		defer close(retired)
+		if finished.Swap(true) {
+			return
+		}
 		// A partial TCP frame consumes the cipher nonce. Retire exactly this
 		// session, never a replacement installed for the same peer.
 		_ = s.session.Close()
-		close(retired)
 	})
 	err := s.sendBulk(ctx, message)
-	if !stop() {
-		<-retired
-		return errors.Join(ctx.Err(), err)
+	if !finished.Swap(true) {
+		if !stop() {
+			<-retired
+		}
+		return err
 	}
-	return err
+	stop()
+	<-retired
+	return errors.Join(ctx.Err(), err)
 }
 
 func (s ntcp2SessionSender) sendBulk(ctx context.Context, message foundation.I2NPMessage) error {
