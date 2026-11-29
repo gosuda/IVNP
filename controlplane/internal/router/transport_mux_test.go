@@ -1173,3 +1173,58 @@ func TestTransportMuxMixedPublicAndPrivateHostsUsePublicStagger(t *testing.T) {
 		t.Fatalf("fallbackStagger(mixed public+private) = %v, want %v", got, transportPublicFallbackStagger)
 	}
 }
+
+type muxLateSuccessTransport struct {
+	*muxSessionTransport
+}
+
+func (m *muxLateSuccessTransport) EnsureSession(ctx context.Context, _ foundation.Hash) error {
+	m.ensureStarted <- struct{}{}
+	<-ctx.Done()
+	// Simulate a handshake completing and installing its session at the same
+	// instant the losing transport context is canceled.
+	m.mu.Lock()
+	m.session = true
+	m.mu.Unlock()
+	return nil
+}
+
+func TestTransportMuxDropsDuplicateSessionWhenLoserSucceedsAtCancel(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		database, peer := muxTestPeer(t, true, true)
+		ntcp2 := &muxLateSuccessTransport{muxSessionTransport: newMuxSessionTransport()}
+		ssu2 := newMuxSessionTransport()
+		mux, err := NewTransportMux(TransportMuxConfig{Database: database, NTCP2: ntcp2, SSU2: ssu2})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		done := make(chan error, 1)
+		go func() {
+			done <- mux.Send(t.Context(), peer, foundation.I2NPMessage{Payload: []byte("both-succeeded")})
+		}()
+
+		<-ntcp2.ensureStarted
+		<-time.After(transportLocalFallbackStagger)
+		<-ssu2.ensureStarted
+		// Alternate wins first; primary finishes installing its session right as
+		// primaryCancel fires. TransportMux must prefer primary and drop alternate
+		// rather than masking primary's nil return with context.Canceled.
+		ssu2.ensureRelease <- nil
+		if err := <-done; err != nil {
+			t.Fatalf("Send when both transports succeed concurrently = %v", err)
+		}
+		if !ntcp2.HasSession(peer) {
+			t.Fatal("primary session was not retained")
+		}
+		if ssu2.HasSession(peer) {
+			t.Fatal("redundant alternate session remained open")
+		}
+		ssu2.mu.Lock()
+		drops := ssu2.drops
+		ssu2.mu.Unlock()
+		if drops != 1 {
+			t.Fatalf("alternate DropSession calls = %d, want 1", drops)
+		}
+	})
+}

@@ -352,12 +352,17 @@ func (m *TransportMux) prepareSessionWithFallback(ctx context.Context, peer foun
 			}
 			return m.prepareTransportSession(primary, peer)
 		}
-		if !IsRetryableTransportError(primaryErr) || ctx.Err() != nil {
+		if !IsRetryableTransportError(primaryErr) {
 			altCancel()
 			if altErr := <-altCh; altErr == nil {
 				dropTransportSession(alternate, peer)
 			}
 			return nil, primaryErr
+		}
+		if ctx.Err() != nil {
+			altCancel()
+			<-altCh
+			return nil, ctx.Err()
 		}
 		altErr := <-altCh
 		altCancel()
@@ -493,6 +498,9 @@ func ensureTransportSession(ctx context.Context, manager dataplane.RouterTranspo
 	attemptCtx, cancel := context.WithTimeoutCause(ctx, timeout, errTransportSessionAttemptTimeout)
 	defer cancel()
 	err := ensurer.EnsureSession(attemptCtx, peer)
+	if err == nil {
+		return nil
+	}
 	if parentErr := ctx.Err(); parentErr != nil {
 		return parentErr
 	}

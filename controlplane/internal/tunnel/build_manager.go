@@ -1132,6 +1132,10 @@ func (m *BuildManager) handleInboundReply(message foundation.I2NPMessage) error 
 		_, _, poolErr := m.installCreatorEntry(entry, pending.build.attempt, pending.build.retireID, now)
 		if poolErr != nil {
 			m.runtime.RemoveCircuit(entry.Circuit)
+			if errors.Is(poolErr, ErrBuildPending) {
+				m.recordBuildSuccess(Inbound, pending.build.Hops, now-pending.startedAt)
+				success = true
+			}
 			return poolErr
 		}
 	}
@@ -1553,6 +1557,10 @@ func (m *BuildManager) HandleReply(message foundation.I2NPMessage) error {
 		_, _, poolErr := m.installCreatorEntry(entry, pending.build.attempt, pending.build.retireID, now)
 		if poolErr != nil {
 			m.runtime.RemoveCircuit(entry.Circuit)
+			if errors.Is(poolErr, ErrBuildPending) {
+				m.recordBuildSuccess(Outbound, pending.build.Hops, now-pending.startedAt)
+				success = true
+			}
 			return poolErr
 		}
 	}

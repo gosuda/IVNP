@@ -9,11 +9,16 @@ import (
 	"io"
 	"net"
 	"os"
+	"runtime"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	dataplanentcp2 "gosuda.org/ivnp/dataplane/internal/transport/ntcp2"
 	"gosuda.org/ivnp/foundation"
+	"gosuda.org/ivnp/observability"
 )
 
 var errTestMessagePolicyRejection = errors.New("message policy rejection")
@@ -410,4 +415,223 @@ func TestNTCP2ManagerReleasesResponderOnPostConstructionFailure(t *testing.T) {
 	if _, err = responder.BuildSessionCreated(make([]byte, dataplanentcp2.SessionRequestCiphertextLen), localHash[:], nil, dataplanentcp2.SessionCreatedOptions{}); !errors.Is(err, dataplanentcp2.ErrHandshake) {
 		t.Fatalf("responder remained usable after manager timestamp rejection: %v", err)
 	}
+}
+
+func TestNTCP2ManagerCoalescedDialSurvivesWaiterCancelAndClearsOnFullCancel(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+
+	alice, aliceStatic, aliceIV := newNTCP2TestLocal(t, "127.0.0.1:1")
+	bob, bobStatic, bobIV := newNTCP2TestLocal(t, listener.Addr().String())
+	aliceDB := newTransportTestPeers()
+	bobDB := newTransportTestPeers()
+	if err = aliceDB.AdmitRouterInfo(bob.Snapshot(), uint64(time.Now().UnixMilli())); err != nil {
+		t.Fatal(err)
+	}
+
+	bobManager, err := NewNTCP2Manager(NTCP2ManagerConfig{NetworkID: 2, Peers: bobDB, StaticPrivate: bobStatic, StaticIV: bobIV})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = bobManager.Start(ctx, TransportBindings{
+		NTCP2:      listener,
+		LocalInfo:  bob,
+		Clock:      WallClock{},
+		HandleI2NP: func(foundation.I2NPMessage, uint64, bool) error { return nil },
+	}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = bobManager.Close()
+		_ = bobManager.Wait()
+	})
+
+	var dialCalls atomic.Int32
+	firstDialStarted := make(chan struct{})
+	firstDialUnwind := make(chan struct{})
+	firstDialCanceled := make(chan struct{})
+	secondDialStarted := make(chan struct{})
+	secondDialRelease := make(chan struct{})
+
+	aliceManager, err := NewNTCP2Manager(NTCP2ManagerConfig{NetworkID: 2, Peers: aliceDB, StaticPrivate: aliceStatic, StaticIV: aliceIV})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = aliceManager.Start(ctx, TransportBindings{
+		LocalInfo:  alice,
+		Clock:      WallClock{},
+		HandleI2NP: func(foundation.I2NPMessage, uint64, bool) error { return nil },
+		DialStream: func(dialCtx context.Context, endpoint Endpoint) (net.Conn, error) {
+			switch dialCalls.Add(1) {
+			case 1:
+				close(firstDialStarted)
+				<-dialCtx.Done()
+				close(firstDialCanceled)
+				<-firstDialUnwind
+				return nil, dialCtx.Err()
+			case 2:
+				close(secondDialStarted)
+				<-secondDialRelease
+				return (&net.Dialer{}).DialContext(dialCtx, endpoint.Network, endpoint.Address)
+			default:
+				return (&net.Dialer{}).DialContext(dialCtx, endpoint.Network, endpoint.Address)
+			}
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = aliceManager.Close()
+		_ = aliceManager.Wait()
+	})
+
+	// 1. Sole waiter cancels while the first dial goroutine is still unwinding:
+	// m.dialing[peer] must already be cleared so the next caller starts a fresh
+	// dial instead of joining the canceled attempt.
+	cancelCtx1, cancel1 := context.WithCancel(ctx)
+	errCh1 := make(chan error, 1)
+	go func() { errCh1 <- aliceManager.EnsureSession(cancelCtx1, bob.Hash()) }()
+	<-firstDialStarted
+	cancel1()
+	if err := <-errCh1; !errors.Is(err, context.Canceled) {
+		t.Fatalf("first EnsureSession = %v, want context.Canceled", err)
+	}
+	<-firstDialCanceled
+
+	// 2. Start two coalesced waiters on the second dial while attempt 1 is still
+	// blocked on firstDialUnwind. Canceling waiter A must not abort waiter B.
+	waiterACtx, cancelWaiterA := context.WithCancel(ctx)
+	waiterAErr := make(chan error, 1)
+	waiterBErr := make(chan error, 1)
+	go func() { waiterAErr <- aliceManager.EnsureSession(waiterACtx, bob.Hash()) }()
+	<-secondDialStarted
+	go func() { waiterBErr <- aliceManager.EnsureSession(ctx, bob.Hash()) }()
+
+	// Wait until waiter B has joined the second dialing attempt.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		aliceManager.mu.RLock()
+		pending := aliceManager.dialing[bob.Hash()]
+		waiters := 0
+		if pending != nil {
+			waiters = pending.waiters
+		}
+		aliceManager.mu.RUnlock()
+		if waiters == 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("waiter B did not join coalesced dial (waiters=%d)", waiters)
+		}
+		runtime.Gosched()
+	}
+
+	cancelWaiterA()
+	if err := <-waiterAErr; !errors.Is(err, context.Canceled) {
+		t.Fatalf("waiter A = %v, want context.Canceled", err)
+	}
+	// Let the first canceled attempt finish unwinding; it must not delete the
+	// active second dial from m.dialing.
+	close(firstDialUnwind)
+	close(secondDialRelease)
+
+	if err := <-waiterBErr; err != nil {
+		t.Fatalf("waiter B = %v, want nil", err)
+	}
+	if dialCalls.Load() != 2 {
+		t.Fatalf("dial calls = %d, want 2", dialCalls.Load())
+	}
+}
+
+func TestNTCP2ManagerFailureAccountingDistinguishesCancelFromTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
+		alice, aliceStatic, aliceIV := newNTCP2TestLocal(t, "127.0.0.1:1")
+		bob, _, _ := newNTCP2TestLocal(t, "127.0.0.1:2")
+		aliceDB := newTransportTestPeers()
+		if err := aliceDB.AdmitRouterInfo(bob.Snapshot(), uint64(time.Now().UnixMilli())); err != nil {
+			t.Fatal(err)
+		}
+		metrics := observability.NewRegistry()
+		connected := make(chan struct{}, 2)
+		var serversMu sync.Mutex
+		var servers []net.Conn
+		var serverWG sync.WaitGroup
+
+		aliceManager, err := NewNTCP2Manager(NTCP2ManagerConfig{
+			NetworkID:     2,
+			Peers:         aliceDB,
+			StaticPrivate: aliceStatic,
+			StaticIV:      aliceIV,
+			Metrics:       metrics,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = aliceManager.Start(ctx, TransportBindings{
+			LocalInfo:  alice,
+			Clock:      WallClock{},
+			HandleI2NP: func(foundation.I2NPMessage, uint64, bool) error { return nil },
+			DialStream: func(context.Context, Endpoint) (net.Conn, error) {
+				client, server := net.Pipe()
+				serversMu.Lock()
+				servers = append(servers, server)
+				serversMu.Unlock()
+				serverWG.Add(1)
+				go func() {
+					defer serverWG.Done()
+					// Drain SessionRequest so the initiator blocks reading SessionCreated.
+					_, _ = io.Copy(io.Discard, server)
+				}()
+				connected <- struct{}{}
+				return client, nil
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			_ = aliceManager.Close()
+			_ = aliceManager.Wait()
+			serversMu.Lock()
+			for _, srv := range servers {
+				_ = srv.Close()
+			}
+			serversMu.Unlock()
+			serverWG.Wait()
+		}()
+
+		// 1. Mid-handshake caller cancellation closes conn via stopClose (net.ErrClosed)
+		// and must not increment transport handshake failure metrics.
+		cancelCtx, cancel := context.WithCancel(ctx)
+		cancelDone := make(chan error, 1)
+		go func() { cancelDone <- aliceManager.EnsureSession(cancelCtx, bob.Hash()) }()
+		<-connected
+		synctest.Wait()
+		cancel()
+		if err := <-cancelDone; !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled EnsureSession = %v, want context.Canceled", err)
+		}
+		synctest.Wait()
+		if fails := metrics.Snapshot().Transport.HandshakeFailures; fails != 0 {
+			t.Fatalf("HandshakeFailures after caller cancel = %d, want 0", fails)
+		}
+
+		// 2. Caller deadline expiration represents a real handshake timeout and must
+		// increment transport handshake failure metrics.
+		timeoutCtx, timeoutCancel := context.WithTimeout(ctx, time.Second)
+		defer timeoutCancel()
+		timeoutDone := make(chan error, 1)
+		go func() { timeoutDone <- aliceManager.EnsureSession(timeoutCtx, bob.Hash()) }()
+		<-connected
+		if err := <-timeoutDone; !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("timed-out EnsureSession = %v, want context.DeadlineExceeded", err)
+		}
+		synctest.Wait()
+		if fails := metrics.Snapshot().Transport.HandshakeFailures; fails != 1 {
+			t.Fatalf("HandshakeFailures after caller timeout = %d, want 1", fails)
+		}
+	})
 }

@@ -144,15 +144,19 @@ func runLiveI2PColdStart(t *testing.T, hops int) {
 		}(i)
 	}
 	dA := <-dCh[0]
+	dB := <-dCh[1]
+	if dA.d != nil {
+		defer dA.d.Close()
+	}
+	if dB.d != nil {
+		defer dB.d.Close()
+	}
 	if dA.err != nil {
 		t.Fatalf("dest A: %v", dA.err)
 	}
-	defer dA.d.Close()
-	dB := <-dCh[1]
 	if dB.err != nil {
 		t.Fatalf("dest B: %v", dB.err)
 	}
-	defer dB.d.Close()
 	tDest := time.Now()
 	t.Logf("[%d-hop] T+%v Both NewDestination done (A=%v, B=%v, wall=%v)",
 		hops, tDest.Sub(t0).Round(time.Millisecond), dA.dur.Round(time.Millisecond),
@@ -163,11 +167,20 @@ func runLiveI2PColdStart(t *testing.T, hops int) {
 	if err != nil {
 		t.Fatalf("listen: %v", err)
 	}
-	defer ln.Close()
 	accepted := make(chan net.Conn, 8)
 	stopAccept := make(chan struct{})
-	defer close(stopAccept)
+	acceptDone := make(chan struct{})
+	defer func() {
+		close(stopAccept)
+		_ = ln.Close()
+		<-acceptDone
+		for len(accepted) > 0 {
+			stale := <-accepted
+			_ = stale.Close()
+		}
+	}()
 	go func() {
+		defer close(acceptDone)
 		for {
 			conn, acceptErr := ln.Accept()
 			if acceptErr != nil {
@@ -191,7 +204,8 @@ func runLiveI2PColdStart(t *testing.T, hops int) {
 			_ = stale.Close()
 		}
 		attemptCtx, attemptCancel := context.WithTimeout(ctx, 45*time.Second)
-		outbound, dialErr = dB.d.DialContext(attemptCtx, "i2p", net.JoinHostPort(dA.d.B32(), "8080"))
+		dialer := &ivnp.Dialer{Destination: dB.d, LocalPort: uint16(50000 + attempt)}
+		outbound, dialErr = dialer.DialContext(attemptCtx, "i2p", net.JoinHostPort(dA.d.B32(), "8080"))
 		attemptCancel()
 		if dialErr == nil {
 			t.Logf("[%d-hop] Dial succeeded on attempt %d in %v", hops, attempt, time.Since(tDialStart).Round(time.Millisecond))

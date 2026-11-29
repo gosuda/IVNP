@@ -79,7 +79,7 @@ type ntcp2DialAttempt struct {
 	done    chan struct{}
 	err     error
 	waiters int
-	cancel  context.CancelFunc
+	cancel  context.CancelCauseFunc
 }
 
 type NTCP2Manager struct {
@@ -336,7 +336,8 @@ func (m *NTCP2Manager) EnsureSession(ctx context.Context, peer foundation.Hash) 
 		return ErrNTCP2Session
 	}
 	m.wg.Add(1)
-	setupCtx, cancelSetup := context.WithCancel(m.ctx)
+	timeoutCtx, cancelTimeout := context.WithTimeout(m.ctx, m.timeout)
+	setupCtx, cancelSetup := context.WithCancelCause(timeoutCtx)
 	pending = &ntcp2DialAttempt{done: make(chan struct{}), waiters: 1, cancel: cancelSetup}
 	m.dialing[peer] = pending
 	done := pending.done
@@ -345,7 +346,8 @@ func (m *NTCP2Manager) EnsureSession(ctx context.Context, peer foundation.Hash) 
 	go func() {
 		defer m.wg.Done()
 		defer func() { <-m.pending }()
-		defer cancelSetup()
+		defer cancelTimeout()
+		defer cancelSetup(nil)
 		err := m.openOutbound(setupCtx, peer)
 		if m.session(peer) != nil {
 			err = nil
@@ -355,11 +357,14 @@ func (m *NTCP2Manager) EnsureSession(ctx context.Context, peer foundation.Hash) 
 			result = errors.Join(ErrNTCP2Peer, err)
 		}
 		m.mu.Lock()
-		delete(m.dialing, peer)
+		if m.dialing[peer] == pending {
+			delete(m.dialing, peer)
+		}
 		pending.err = result
 		close(pending.done)
 		m.mu.Unlock()
-		if err != nil && !errors.Is(err, context.Canceled) {
+		canceled := errors.Is(context.Cause(setupCtx), context.Canceled) || (setupCtx.Err() == nil && errors.Is(err, context.Canceled))
+		if err != nil && !canceled {
 			if m.metrics != nil {
 				m.metrics.IncTransportHandshakeFailures()
 			}
@@ -377,10 +382,15 @@ func (m *NTCP2Manager) waitForDialAttempt(ctx context.Context, peer foundation.H
 	case <-ctx.Done():
 		m.mu.Lock()
 		pending.waiters--
+		installed := m.sessions[peer] != nil
 		if pending.waiters == 0 && m.dialing[peer] == pending {
-			pending.cancel()
+			delete(m.dialing, peer)
+			pending.cancel(ctx.Err())
 		}
 		m.mu.Unlock()
+		if installed {
+			return nil
+		}
 		return ctx.Err()
 	case <-done:
 		if m.session(peer) != nil {
@@ -679,7 +689,10 @@ func (m *NTCP2Manager) openOutbound(ctx context.Context, peer foundation.Hash) e
 	if err != nil {
 		return err
 	}
-	if !m.install(peer, session, false) {
+	if !m.installContext(ctx, peer, session, false) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		return ErrNTCP2Session
 	}
 	keep = true
@@ -698,9 +711,14 @@ func (m *NTCP2Manager) openOutbound(ctx context.Context, peer foundation.Hash) e
 //
 // +checklocksexclude:m.mu
 func (m *NTCP2Manager) install(peer foundation.Hash, session *dataplanentcp2.Session, inbound bool) bool {
+	return m.installContext(context.Background(), peer, session, inbound)
+}
+
+// +checklocksexclude:m.mu
+func (m *NTCP2Manager) installContext(ctx context.Context, peer foundation.Hash, session *dataplanentcp2.Session, inbound bool) bool {
 	for {
 		m.mu.Lock()
-		if m.ctx == nil || m.ctx.Err() != nil || len(m.sessions) >= m.maxSessions {
+		if m.ctx == nil || m.ctx.Err() != nil || ctx.Err() != nil || len(m.sessions) >= m.maxSessions {
 			m.mu.Unlock()
 			_ = session.Close()
 			return false
