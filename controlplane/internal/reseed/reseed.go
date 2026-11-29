@@ -544,7 +544,8 @@ func ingressSubnetsOf(info foundation.NetworkDatabaseRouterInfo) []ingressSubnet
 }
 
 // hasV2Transport reports whether the RouterInfo publishes at least one
-// dialable NTCP2 or SSU2 address (transport style plus host/port options).
+// dialable NTCP2 or SSU2 address (canonical "SSU2" or legacy "SSU" with v=2,
+// plus host/port options).
 func hasV2Transport(info foundation.NetworkDatabaseRouterInfo) bool {
 	addresses := info.Addresses()
 	for {
@@ -552,28 +553,57 @@ func hasV2Transport(info foundation.NetworkDatabaseRouterInfo) bool {
 		if err != nil || !ok {
 			return false
 		}
-		style := string(address.TransportStyle)
-		if style != "NTCP2" && style != "SSU2" {
-			continue
-		}
-		var host, port bool
-		options := address.Options.Iterator()
-		for {
-			key, _, ok, err := options.Next()
-			if err != nil || !ok {
-				break
-			}
-			switch string(key) {
-			case "host":
-				host = true
-			case "port":
-				port = true
-			}
-		}
-		if host && port {
+		if addressIsDialableV2(address) {
 			return true
 		}
 	}
+}
+
+func addressIsDialableV2(address foundation.NetworkDatabaseRouterAddress) bool {
+	style := string(address.TransportStyle)
+	if style != "NTCP2" && style != "SSU2" && style != "SSU" {
+		return false
+	}
+	var host, port bool
+	var version []byte
+	options := address.Options.Iterator()
+	for {
+		key, value, ok, err := options.Next()
+		if err != nil || !ok {
+			break
+		}
+		switch string(key) {
+		case "host":
+			host = true
+		case "port":
+			port = true
+		case "v":
+			version = value
+		}
+	}
+	if !host || !port {
+		return false
+	}
+	if style == "NTCP2" {
+		return len(version) == 0 || hasVersionToken2(version)
+	}
+	return hasVersionToken2(version)
+}
+
+func hasVersionToken2(version []byte) bool {
+	for len(version) != 0 {
+		token := version
+		if comma := bytes.IndexByte(version, ','); comma >= 0 {
+			token = version[:comma]
+			version = version[comma+1:]
+		} else {
+			version = nil
+		}
+		if len(token) == 1 && token[0] == '2' {
+			return true
+		}
+	}
+	return false
 }
 
 // bucketCandidate pairs a candidate with its precomputed identity hash and

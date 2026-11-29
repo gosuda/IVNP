@@ -1192,3 +1192,71 @@ func TestFetchAnyWaitsForSecondSource(t *testing.T) {
 		}
 	}
 }
+
+func TestHasV2TransportSSU2LegacyAndCanonicalFormats(t *testing.T) {
+	tests := []struct {
+		name    string
+		style   string
+		host    string
+		port    string
+		version string
+		want    bool
+	}{
+		{name: "legacy SSU v=2 dialable", style: "SSU", host: "198.51.100.11", port: "28441", version: "2", want: true},
+		{name: "legacy SSU v=1,2 dialable", style: "SSU", host: "198.51.100.12", port: "28442", version: "1,2", want: true},
+		{name: "canonical SSU2 v=2 IPv4 dialable", style: "SSU2", host: "203.0.113.21", port: "29441", version: "2", want: true},
+		{name: "canonical SSU2 v=2 IPv6 dialable", style: "SSU2", host: "2001:db8:2::22", port: "29442", version: "2", want: true},
+		{name: "canonical SSU2 v=2,3 dialable", style: "SSU2", host: "203.0.113.25", port: "29445", version: "2,3", want: true},
+		{name: "rejected legacy SSU1 without v", style: "SSU", host: "198.51.100.90", port: "28490", version: "", want: false},
+		{name: "rejected legacy SSU1 v=1", style: "SSU", host: "198.51.100.90", port: "28490", version: "1", want: false},
+		{name: "rejected SSU v=12 token boundary", style: "SSU", host: "198.51.100.91", port: "28491", version: "12", want: false},
+		{name: "rejected SSU2 v=3 only", style: "SSU2", host: "203.0.113.92", port: "29492", version: "3", want: false},
+		{name: "rejected unpublished SSU2 without host", style: "SSU2", version: "2", want: false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			info := testReseedSSU2RouterInfo(t, tc.style, tc.host, tc.port, tc.version)
+			if got := hasV2Transport(info); got != tc.want {
+				t.Fatalf("hasV2Transport(%s) = %t, want %t", tc.name, got, tc.want)
+			}
+		})
+	}
+}
+
+func testReseedSSU2RouterInfo(t *testing.T, style, host, port, v string) foundation.NetworkDatabaseRouterInfo {
+	t.Helper()
+	local, err := foundation.GenerateLocalAddress()
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries := make([]foundation.MappingEntry, 0, 3)
+	if host != "" {
+		entries = append(entries, foundation.MappingEntry{Key: []byte("host"), Value: []byte(host)})
+	}
+	if port != "" {
+		entries = append(entries, foundation.MappingEntry{Key: []byte("port"), Value: []byte(port)})
+	}
+	if v != "" {
+		entries = append(entries, foundation.MappingEntry{Key: []byte("v"), Value: []byte(v)})
+	}
+	owner, err := controlplanenetdb.NewLocalRouterInfo(controlplanenetdb.LocalRouterInfoConfig{
+		Local: local,
+		Contacts: controlplanenetdb.RouterInfoContacts{
+			Addresses: []controlplanenetdb.LocalRouterAddress{{
+				TransportStyle: []byte(style),
+				Options:        entries,
+			}},
+			Options: []foundation.MappingEntry{
+				{Key: []byte("netId"), Value: []byte("2")},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := owner.Publish(1_750_000_000_000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return info
+}

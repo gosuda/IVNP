@@ -6476,29 +6476,41 @@ func ssu2AdvertisedMTU(info foundation.NetworkDatabaseRouterInfo, remote net.Add
 		if !bytes.Equal(address.TransportStyle, []byte("SSU")) && !bytes.Equal(address.TransportStyle, []byte("SSU2")) {
 			continue
 		}
-		var host string
-		mtu := 0
-		options := address.Options.Iterator()
-		for {
-			name, value, next, err := options.Next()
-			if err != nil || !next {
-				break
-			}
-			switch string(name) {
-			case "host":
-				host = string(value)
-			case "mtu":
-				mtu, _ = strconv.Atoi(string(value))
-			}
-		}
-		ip, err := netip.ParseAddr(host)
-		if err == nil && ip.Unmap() == endpoint.Addr().Unmap() {
-			if mtu <= 0 {
-				return 0
-			}
-			return min(max(mtu, ssu2MinimumNetworkMTU), ssu2MaximumNetworkMTU)
+		if mtu, matched := ssu2AddressMTUForEndpoint(address, endpoint.Addr()); matched {
+			return mtu
 		}
 	}
+}
+
+func ssu2AddressMTUForEndpoint(address foundation.NetworkDatabaseRouterAddress, target netip.Addr) (int, bool) {
+	var host, version string
+	mtu := 0
+	options := address.Options.Iterator()
+	for {
+		name, value, next, err := options.Next()
+		if err != nil || !next {
+			break
+		}
+		switch string(name) {
+		case "host":
+			host = string(value)
+		case "mtu":
+			mtu, _ = strconv.Atoi(string(value))
+		case "v":
+			version = string(value)
+		}
+	}
+	if !supportsSSU2Version(version) {
+		return 0, false
+	}
+	ip, err := netip.ParseAddr(host)
+	if err != nil || ip.Unmap() != target.Unmap() {
+		return 0, false
+	}
+	if mtu <= 0 {
+		return 0, true
+	}
+	return min(max(mtu, ssu2MinimumNetworkMTU), ssu2MaximumNetworkMTU), true
 }
 
 func selectSSU2Address(info foundation.NetworkDatabaseRouterInfo) (ssu2PeerAddress, error) {
