@@ -9,6 +9,7 @@ import (
 
 	"gosuda.org/ivnp/dataplane"
 	"gosuda.org/ivnp/foundation"
+	"gosuda.org/ivnp/observability"
 )
 
 type schedulingSender struct {
@@ -367,4 +368,66 @@ func schedulingAcceptedReply(t *testing.T, pending *pendingOutboundBuild) founda
 		t.Fatal(err)
 	}
 	return foundation.I2NPMessage{Header: foundation.I2NPHeader{Type: foundation.I2NPOutboundTunnelBuildReply, ID: pending.replyID}, Payload: payload}
+}
+
+func TestSpeculativeSurplusBuildSuccessDoesNotRecordFailure(t *testing.T) {
+	now := uint64(1_700_000_000_000)
+	pool := NewPool(4)
+	stats := NewBuildStatistics()
+	metrics := observability.NewRegistry()
+	manager, err := NewBuildManager(BuildManagerConfig{
+		Runtime: dataplane.TunnelNewRuntime(dataplane.TunnelRuntimeConfig{Sender: buildDiscardSender{}, Now: func() uint64 { return now }}),
+		Pool:    pool, Sender: buildDiscardSender{}, ReplyKeys: dataplane.GarlicNewReplyKeyRegistry(128),
+		LocalRouter: foundation.Hash{99}, LocalDelivery: func(foundation.I2NPMessage) error { return nil },
+		Now: func() uint64 { return now }, Random: &buildXorShiftReader{state: 456},
+		MaxPending: 4, Stats: stats, Metrics: metrics,
+		Schedule: func(time.Duration, func()) func() { return func() {} },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(manager.ReleaseSensitive)
+
+	first, err := manager.reserveCreatorWithCap(Outbound, 1, 2, 2, now, now)
+	if err != nil || first == nil {
+		t.Fatalf("first reserve = %v, %v", first, err)
+	}
+	second, err := manager.reserveCreatorWithCap(Outbound, 1, 2, 2, now, now)
+	if err != nil || second == nil {
+		t.Fatalf("second reserve = %v, %v", second, err)
+	}
+	build1 := rotationBuild(t, 20, now+600_000)
+	build1.attempt = first
+	id1, err := manager.StartOutbound(t.Context(), build1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	build2 := rotationBuild(t, 21, now+600_000)
+	build2.attempt = second
+	id2, err := manager.StartOutbound(t.Context(), build2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reply1 := schedulingAcceptedReply(t, manager.pending[id1]) // +checklocksignore
+	reply2 := schedulingAcceptedReply(t, manager.pending[id2]) // +checklocksignore
+
+	if err := manager.HandleReply(reply1); err != nil {
+		t.Fatalf("first reply = %v", err)
+	}
+	if err := manager.HandleReply(reply2); !errors.Is(err, ErrBuildPending) {
+		t.Fatalf("surplus reply = %v, want ErrBuildPending", err)
+	}
+	if pool.Count(Outbound, now) != 1 {
+		t.Fatalf("pool count = %d, want 1", pool.Count(Outbound, now))
+	}
+	if _, exists := manager.runtime.InspectCircuit(21); exists {
+		t.Fatal("surplus circuit remained installed")
+	}
+	succ, fail, _ := stats.Snapshot(Outbound)
+	if succ != 2 || fail != 0 {
+		t.Fatalf("BuildStatistics(Outbound) = (%d succ, %d fail), want (2, 0)", succ, fail)
+	}
+	if got := metrics.Snapshot().Tunnel.BuildFailures; got != 0 {
+		t.Fatalf("Tunnel.BuildFailures = %d, want 0", got)
+	}
 }

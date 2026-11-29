@@ -6,6 +6,7 @@ import (
 	"crypto/ecdh"
 	"errors"
 	"net"
+	"net/netip"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -990,4 +991,240 @@ func TestTransportMuxClockAndPolymorphicPeerInspectors(t *testing.T) {
 	if err := mux.EnsureSession(t.Context(), peer); !errors.Is(err, ErrTransportUnavailable) {
 		t.Fatalf("EnsureSession with stale RouterInfo = %v, want ErrTransportUnavailable", err)
 	}
+}
+
+func TestTransportMuxStaggeredFallbackRacesAlternateAfterStagger(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		database, peer := muxTestPeer(t, true, true)
+		ntcp2, ssu2 := newMuxSessionTransport(), newMuxSessionTransport()
+		mux, err := NewTransportMux(TransportMuxConfig{Database: database, NTCP2: ntcp2, SSU2: ssu2})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		done := make(chan error, 1)
+		started := time.Now()
+		go func() {
+			done <- mux.Send(t.Context(), peer, foundation.I2NPMessage{Payload: []byte("staggered")})
+		}()
+
+		<-ntcp2.ensureStarted
+		<-time.After(transportLocalFallbackStagger - time.Millisecond)
+		synctest.Wait()
+		select {
+		case <-ssu2.ensureStarted:
+			t.Fatal("alternate transport started before stagger elapsed")
+		default:
+		}
+
+		<-time.After(time.Millisecond)
+		<-ssu2.ensureStarted
+		ssu2.ensureRelease <- nil
+		if err := <-done; err != nil {
+			t.Fatalf("Send via staggered alternate = %v", err)
+		}
+		if elapsed := time.Since(started); elapsed != transportLocalFallbackStagger {
+			t.Fatalf("staggered fallback elapsed = %v, want %v", elapsed, transportLocalFallbackStagger)
+		}
+		_, _, _, primaryWrites := ntcp2.counts()
+		_, _, _, alternateWrites := ssu2.counts()
+		if primaryWrites != 0 || alternateWrites != 1 {
+			t.Fatalf("writes = primary %d, alternate %d; want 0, 1", primaryWrites, alternateWrites)
+		}
+	})
+}
+
+func TestTransportMuxStaggeredFallbackPrimaryWinsAfterStagger(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		database, peer := muxTestPeer(t, true, true)
+		ntcp2, ssu2 := newMuxSessionTransport(), newMuxSessionTransport()
+		mux, err := NewTransportMux(TransportMuxConfig{Database: database, NTCP2: ntcp2, SSU2: ssu2})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		done := make(chan error, 1)
+		go func() {
+			done <- mux.Send(t.Context(), peer, foundation.I2NPMessage{Payload: []byte("primary-late-win")})
+		}()
+
+		<-ntcp2.ensureStarted
+		<-time.After(transportLocalFallbackStagger)
+		<-ssu2.ensureStarted
+		ntcp2.ensureRelease <- nil
+		if err := <-done; err != nil {
+			t.Fatalf("Send via late primary = %v", err)
+		}
+		_, _, _, primaryWrites := ntcp2.counts()
+		_, _, _, alternateWrites := ssu2.counts()
+		if primaryWrites != 1 || alternateWrites != 0 {
+			t.Fatalf("writes = primary %d, alternate %d; want 1, 0", primaryWrites, alternateWrites)
+		}
+	})
+}
+
+func TestTransportMuxLocalityAwareFallbackStagger(t *testing.T) {
+	cases := []struct {
+		addr string
+		want bool
+	}{
+		{"127.0.0.1", true},
+		{"10.0.0.5", true},
+		{"192.168.1.10", true},
+		{"192.0.2.10", true},
+		{"198.51.100.1", true},
+		{"203.0.113.5", true},
+		{"8.8.8.8", false},
+		{"1.1.1.1", false},
+		{"2001:4860:4860::8888", false},
+	}
+	for _, tc := range cases {
+		if got := isLocalOrTestAddr(netip.MustParseAddr(tc.addr)); got != tc.want {
+			t.Fatalf("isLocalOrTestAddr(%s) = %t, want %t", tc.addr, got, tc.want)
+		}
+	}
+}
+
+func TestTransportMuxShortDeadlineCapsStaggerToHalfRemaining(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		database, peer := muxTestPeer(t, true, true)
+		ntcp2, ssu2 := newMuxSessionTransport(), newMuxSessionTransport()
+		mux, err := NewTransportMux(TransportMuxConfig{Database: database, NTCP2: ntcp2, SSU2: ssu2})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Use a 100ms deadline (< 250ms local stagger) so stagger must cap to 50ms.
+		ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+		defer cancel()
+		done := make(chan error, 1)
+		started := time.Now()
+		go func() {
+			done <- mux.Send(ctx, peer, foundation.I2NPMessage{Payload: []byte("short-deadline")})
+		}()
+
+		<-ntcp2.ensureStarted
+		<-time.After(49 * time.Millisecond)
+		synctest.Wait()
+		select {
+		case <-ssu2.ensureStarted:
+			t.Fatal("alternate transport started before half-deadline stagger")
+		default:
+		}
+		<-time.After(time.Millisecond)
+		<-ssu2.ensureStarted
+		ssu2.ensureRelease <- nil
+		if err := <-done; err != nil {
+			t.Fatalf("Send with short deadline = %v", err)
+		}
+		if elapsed := time.Since(started); elapsed != 50*time.Millisecond {
+			t.Fatalf("short-deadline stagger elapsed = %v, want 50ms", elapsed)
+		}
+	})
+}
+
+func TestTransportMuxMixedPublicAndPrivateHostsUsePublicStagger(t *testing.T) {
+	const now = uint64(1_700_000_000_000)
+	local, err := foundation.GenerateLocalAddress()
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner, err := controlplanenetdb.NewLocalRouterInfo(controlplanenetdb.LocalRouterInfoConfig{
+		Local: local,
+		Contacts: controlplanenetdb.RouterInfoContacts{Addresses: []controlplanenetdb.LocalRouterAddress{
+			{
+				TransportStyle: []byte("NTCP2"),
+				Options: []foundation.MappingEntry{
+					{Key: []byte("host"), Value: []byte("8.8.8.8")},
+					{Key: []byte("i"), Value: []byte(foundation.EncodeI2PBase64(make([]byte, 16)))},
+					{Key: []byte("port"), Value: []byte("12345")},
+					{Key: []byte("s"), Value: []byte(foundation.EncodeI2PBase64(make([]byte, 32)))},
+					{Key: []byte("v"), Value: []byte("2")},
+				},
+			},
+			{
+				TransportStyle: []byte("SSU2"),
+				Options: []foundation.MappingEntry{
+					{Key: []byte("host"), Value: []byte("192.168.1.5")},
+					{Key: []byte("i"), Value: []byte(foundation.EncodeI2PBase64(make([]byte, 32)))},
+					{Key: []byte("port"), Value: []byte("12346")},
+					{Key: []byte("s"), Value: []byte(foundation.EncodeI2PBase64(make([]byte, 32)))},
+					{Key: []byte("v"), Value: []byte("2")},
+				},
+			},
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := owner.Publish(now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	database := controlplanenetdb.NewDatabase(foundation.Hash{1}, controlplanenetdb.DefaultBucketCapacity)
+	if err := database.AdmitRouterInfo(info, false, now); err != nil {
+		t.Fatal(err)
+	}
+	mux, err := NewTransportMux(TransportMuxConfig{Database: database, NTCP2: newMuxSessionTransport(), SSU2: newMuxSessionTransport()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := mux.fallbackStagger(info.Hash()); got != transportPublicFallbackStagger {
+		t.Fatalf("fallbackStagger(mixed public+private) = %v, want %v", got, transportPublicFallbackStagger)
+	}
+}
+
+type muxLateSuccessTransport struct {
+	*muxSessionTransport
+}
+
+func (m *muxLateSuccessTransport) EnsureSession(ctx context.Context, _ foundation.Hash) error {
+	m.ensureStarted <- struct{}{}
+	<-ctx.Done()
+	// Simulate a handshake completing and installing its session at the same
+	// instant the losing transport context is canceled.
+	m.mu.Lock()
+	m.session = true
+	m.mu.Unlock()
+	return nil
+}
+
+func TestTransportMuxDropsDuplicateSessionWhenLoserSucceedsAtCancel(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		database, peer := muxTestPeer(t, true, true)
+		ntcp2 := &muxLateSuccessTransport{muxSessionTransport: newMuxSessionTransport()}
+		ssu2 := newMuxSessionTransport()
+		mux, err := NewTransportMux(TransportMuxConfig{Database: database, NTCP2: ntcp2, SSU2: ssu2})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		done := make(chan error, 1)
+		go func() {
+			done <- mux.Send(t.Context(), peer, foundation.I2NPMessage{Payload: []byte("both-succeeded")})
+		}()
+
+		<-ntcp2.ensureStarted
+		<-time.After(transportLocalFallbackStagger)
+		<-ssu2.ensureStarted
+		// Alternate wins first; primary finishes installing its session right as
+		// primaryCancel fires. TransportMux must prefer primary and drop alternate
+		// rather than masking primary's nil return with context.Canceled.
+		ssu2.ensureRelease <- nil
+		if err := <-done; err != nil {
+			t.Fatalf("Send when both transports succeed concurrently = %v", err)
+		}
+		if !ntcp2.HasSession(peer) {
+			t.Fatal("primary session was not retained")
+		}
+		if ssu2.HasSession(peer) {
+			t.Fatal("redundant alternate session remained open")
+		}
+		ssu2.mu.Lock()
+		drops := ssu2.drops
+		ssu2.mu.Unlock()
+		if drops != 1 {
+			t.Fatalf("alternate DropSession calls = %d, want 1", drops)
+		}
+	})
 }

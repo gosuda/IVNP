@@ -76,8 +76,10 @@ type ntcp2InitiatorFactory func([]byte) (*dataplanentcp2.Initiator, error)
 // binding, derives data-phase directions, and routes authenticated I2NP blocks
 // through Router's TransportBindings callback.
 type ntcp2DialAttempt struct {
-	done chan struct{}
-	err  error
+	done    chan struct{}
+	err     error
+	waiters int
+	cancel  context.CancelCauseFunc
 }
 
 type NTCP2Manager struct {
@@ -320,18 +322,12 @@ func (m *NTCP2Manager) EnsureSession(ctx context.Context, peer foundation.Hash) 
 		m.mu.Unlock()
 		return nil
 	}
-	if pending := m.dialing[peer]; pending != nil {
+	pending := m.dialing[peer]
+	if pending != nil {
+		pending.waiters++
 		done := pending.done
 		m.mu.Unlock()
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-done:
-			if m.session(peer) != nil {
-				return nil
-			}
-			return pending.err
-		}
+		return m.waitForDialAttempt(ctx, peer, pending, done)
 	}
 	select {
 	case m.pending <- struct{}{}:
@@ -340,39 +336,68 @@ func (m *NTCP2Manager) EnsureSession(ctx context.Context, peer foundation.Hash) 
 		return ErrNTCP2Session
 	}
 	m.wg.Add(1)
-	defer m.wg.Done()
-	defer func() { <-m.pending }()
-	setupCtx, cancelSetup := context.WithCancel(ctx)
-	stopCancel := context.AfterFunc(m.ctx, cancelSetup)
-	defer stopCancel()
-	defer cancelSetup()
-	pending := &ntcp2DialAttempt{done: make(chan struct{})}
+	timeoutCtx, cancelTimeout := context.WithTimeout(m.ctx, m.timeout)
+	setupCtx, cancelSetup := context.WithCancelCause(timeoutCtx)
+	pending = &ntcp2DialAttempt{done: make(chan struct{}), waiters: 1, cancel: cancelSetup}
 	m.dialing[peer] = pending
+	done := pending.done
 	m.mu.Unlock()
 
-	err := m.openOutbound(setupCtx, peer)
-	if m.session(peer) != nil {
-		err = nil
-	}
-	result := err
-	if err != nil {
-		result = errors.Join(ErrNTCP2Peer, err)
-	}
-	m.mu.Lock()
-	delete(m.dialing, peer)
-	pending.err = result
-	close(pending.done)
-	m.mu.Unlock()
-	if err != nil {
-		if m.metrics != nil {
-			m.metrics.IncTransportHandshakeFailures()
+	go func() {
+		defer m.wg.Done()
+		defer func() { <-m.pending }()
+		defer cancelTimeout()
+		defer cancelSetup(nil)
+		err := m.openOutbound(setupCtx, peer)
+		if m.session(peer) != nil {
+			err = nil
 		}
-		if m.logger != nil {
-			m.logger.Warn("public transport handshake failed", "transport", "NTCP2", "peer", routerHashDiagnostic(peer), "phase", ntcp2FailurePhase(err), "error", err)
+		result := err
+		if err != nil {
+			result = errors.Join(ErrNTCP2Peer, err)
 		}
-		return result
+		m.mu.Lock()
+		if m.dialing[peer] == pending {
+			delete(m.dialing, peer)
+		}
+		pending.err = result
+		close(pending.done)
+		m.mu.Unlock()
+		canceled := errors.Is(context.Cause(setupCtx), context.Canceled) || (setupCtx.Err() == nil && errors.Is(err, context.Canceled))
+		if err != nil && !canceled {
+			if m.metrics != nil {
+				m.metrics.IncTransportHandshakeFailures()
+			}
+			if m.logger != nil {
+				m.logger.Warn("public transport handshake failed", "transport", "NTCP2", "peer", routerHashDiagnostic(peer), "phase", ntcp2FailurePhase(err), "error", err)
+			}
+		}
+	}()
+	return m.waitForDialAttempt(ctx, peer, pending, done)
+}
+
+// +checklocksexclude:m.mu
+func (m *NTCP2Manager) waitForDialAttempt(ctx context.Context, peer foundation.Hash, pending *ntcp2DialAttempt, done <-chan struct{}) error {
+	select {
+	case <-ctx.Done():
+		m.mu.Lock()
+		pending.waiters--
+		installed := m.sessions[peer] != nil
+		if pending.waiters == 0 && m.dialing[peer] == pending {
+			delete(m.dialing, peer)
+			pending.cancel(ctx.Err())
+		}
+		m.mu.Unlock()
+		if installed {
+			return nil
+		}
+		return ctx.Err()
+	case <-done:
+		if m.session(peer) != nil {
+			return nil
+		}
+		return pending.err
 	}
-	return nil
 }
 
 func (m *NTCP2Manager) HasSession(peer foundation.Hash) bool {
@@ -664,7 +689,10 @@ func (m *NTCP2Manager) openOutbound(ctx context.Context, peer foundation.Hash) e
 	if err != nil {
 		return err
 	}
-	if !m.install(peer, session, false) {
+	if !m.installContext(ctx, peer, session, false) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		return ErrNTCP2Session
 	}
 	keep = true
@@ -683,9 +711,14 @@ func (m *NTCP2Manager) openOutbound(ctx context.Context, peer foundation.Hash) e
 //
 // +checklocksexclude:m.mu
 func (m *NTCP2Manager) install(peer foundation.Hash, session *dataplanentcp2.Session, inbound bool) bool {
+	return m.installContext(context.Background(), peer, session, inbound)
+}
+
+// +checklocksexclude:m.mu
+func (m *NTCP2Manager) installContext(ctx context.Context, peer foundation.Hash, session *dataplanentcp2.Session, inbound bool) bool {
 	for {
 		m.mu.Lock()
-		if m.ctx == nil || m.ctx.Err() != nil || len(m.sessions) >= m.maxSessions {
+		if m.ctx == nil || m.ctx.Err() != nil || ctx.Err() != nil || len(m.sessions) >= m.maxSessions {
 			m.mu.Unlock()
 			_ = session.Close()
 			return false
