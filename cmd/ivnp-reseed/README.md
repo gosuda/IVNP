@@ -207,11 +207,11 @@ Usage of ivnp-reseed:
 
 ### Dedicated IVNP Network Co-Serving & Zero Public Leakage
 
-`ivnp-reseed` can serve signed SU3 archives for one or more dedicated IVNP networks (`netId != 2`, including peers advertising `VTLS`, `VQUIC`, `NTCP2`, or `SSU2` addresses) from the same server instance while maintaining strict isolation from public I2P (`netId = 2`):
+`ivnp-reseed` can serve signed SU3 archives for one or more dedicated IVNP networks (for example, the official IVNP dedicated network `netId = 105` or testnet `106`, including peers advertising `VTLS`, `VQUIC`, `NTCP2`, or `SSU2` addresses) from the same server instance while maintaining strict isolation from public I2P (`netId = 2`):
 
-1. Place verified signed `RouterInfo` files (`.dat` or `.info`) under `<dedicated-seed-dir>/net-<id>/` and pass `-dedicated-netids <id>`.
+1. Place verified signed `RouterInfo` files (`.dat` or `.info`) under `<dedicated-seed-dir>/net-<id>/` (for example, `<dedicated-seed-dir>/net-105/*.dat`) and pass `-dedicated-netids 105`.
 2. On startup and every `-interval` pass, `BuildDedicatedPackageFromDir` verifies each `RouterInfo` signature and checks exact `netId` equality, rejects foreign or malformed files, deduplicates by router hash, signs `<data-dir>/i2pseeds-net<id>.su3`, and publishes it on `/i2pseeds.su3?netid=<id>` and `/net/<id>/i2pseeds.su3` with `Cache-Control: private`.
-3. The primary public store (`NewPeerStoreForNetwork(2)`) rejects any `RouterInfo` with `netId != 2` or any `VTLS`/`VQUIC` address. Public endpoints (`/`, `/stats`, `/health`, and `/i2pseeds.su3?netid=2`) never expose dedicated `netId`s, peer counts, IP addresses, SNIs, or ShortIDs.
+3. The primary public store (`NewPeerStoreForNetwork(2)`) rejects any `RouterInfo` with `netId != 2` or any `VTLS`/`VQUIC` address. Public endpoints (`/`, `/stats`, `/health`, and `/i2pseeds.su3?netid=2`) never expose dedicated `netId`s, peer counts, IP addresses, SNI bitsets, or ShortIDs.
 
 When `RESEED_SEED_PHRASE` is set, `ivnp-reseed` reproduces the exact same RSA-4096 private key and X.509 certificate in memory on every restart; no private key file is ever written to disk. If no seed phrase is provided, `ivnp-reseed` generates an ephemeral keypair at startup.
 

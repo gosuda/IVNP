@@ -120,13 +120,17 @@ type ReseedRunner interface {
 // specified endpoint is invalid.
 type Config struct {
 	NTCP2                   dataplane.RouterEndpoint
+	NTCP2Route              *dataplane.RouterStreamPortRoute
 	SSU2                    dataplane.RouterEndpoint
+	SSU2Route               *dataplane.RouterUDPPortRoute
 	SSU2OutboundOnly        bool
 	SSU2MaxSessions         int
 	SSU2IdleTimeout         time.Duration
 	SSU2IPv6                bool
 	VTLS                    dataplane.RouterEndpoint
+	VTLSRoute               *dataplane.RouterStreamPortRoute
 	VQUIC                   dataplane.RouterEndpoint
+	VQUICRoute              *dataplane.RouterUDPPortRoute
 	VQUICOutboundOnly       bool
 	VQUICMaxSessions        int
 	VQUICIdleTimeout        time.Duration
@@ -390,6 +394,22 @@ func New(cfg Config, deps Dependencies) (*Router, error) {
 	return &Router{cfg: cfg, deps: deps, control: control, state: StateNew, done: make(chan struct{})}, nil
 }
 
+func (r *Router) wipeRouteCredentials() {
+	if r.cfg.NTCP2Route != nil {
+		clear(r.cfg.NTCP2Route.StaticPrivate)
+		clear(r.cfg.NTCP2Route.RouterHash)
+		clear(r.cfg.NTCP2Route.StaticIV)
+	}
+	if r.cfg.VTLSRoute != nil {
+		clear(r.cfg.VTLSRoute.StaticPrivate)
+		clear(r.cfg.VTLSRoute.ShortID[:])
+	}
+	if r.cfg.VQUICRoute != nil {
+		clear(r.cfg.VQUICRoute.StaticPrivate)
+		clear(r.cfg.VQUICRoute.ShortID[:])
+	}
+}
+
 func validateEndpoint(endpoint dataplane.RouterEndpoint) error {
 	if (endpoint.Network == "") != (endpoint.Address == "") {
 		return errIncompleteEndpoint
@@ -420,17 +440,25 @@ func (r *Router) Start(parent context.Context) error {
 	r.mu.Unlock()
 
 	if err := ctx.Err(); err != nil {
+		r.wipeRouteCredentials()
 		r.stop(err, false)
 		<-r.done
 		return err
 	}
+	defer r.wipeRouteCredentials()
+	sharedSockets, hasSharedSockets := r.deps.Sockets.(dataplane.RouterSharedPortSocketRuntime)
+
 	var ntcpListener net.Listener
 	var vtlsListener net.Listener
 	var ssuSocket dataplane.RouterUDPSocket
 	var vquicSocket dataplane.RouterUDPSocket
 	var err error
 	if r.cfg.NTCP2.Network != "" {
-		ntcpListener, err = r.deps.Sockets.ListenStream(ctx, r.cfg.NTCP2)
+		if hasSharedSockets && r.cfg.NTCP2Route != nil {
+			ntcpListener, err = sharedSockets.ListenStreamRoute(ctx, *r.cfg.NTCP2Route)
+		} else {
+			ntcpListener, err = r.deps.Sockets.ListenStream(ctx, r.cfg.NTCP2)
+		}
 		if err != nil {
 			r.stop(err, false)
 			<-r.done
@@ -442,7 +470,11 @@ func (r *Router) Start(parent context.Context) error {
 		r.mu.Unlock()
 	}
 	if r.cfg.VTLS.Network != "" {
-		vtlsListener, err = r.deps.Sockets.ListenStream(ctx, r.cfg.VTLS)
+		if hasSharedSockets && r.cfg.VTLSRoute != nil {
+			vtlsListener, err = sharedSockets.ListenStreamRoute(ctx, *r.cfg.VTLSRoute)
+		} else {
+			vtlsListener, err = r.deps.Sockets.ListenStream(ctx, r.cfg.VTLS)
+		}
 		if err != nil {
 			r.stop(err, false)
 			<-r.done
@@ -475,7 +507,11 @@ func (r *Router) Start(parent context.Context) error {
 			r.mu.Unlock()
 		}
 	} else if r.cfg.SSU2.Network != "" {
-		ssuSocket, err = r.deps.Sockets.ListenUDP(ctx, r.cfg.SSU2)
+		if hasSharedSockets && r.cfg.SSU2Route != nil {
+			ssuSocket, err = sharedSockets.ListenUDPRoute(ctx, *r.cfg.SSU2Route)
+		} else {
+			ssuSocket, err = r.deps.Sockets.ListenUDP(ctx, r.cfg.SSU2)
+		}
 		if err != nil {
 			r.stop(err, false)
 			<-r.done
@@ -507,7 +543,11 @@ func (r *Router) Start(parent context.Context) error {
 			r.mu.Unlock()
 		}
 	} else if r.cfg.VQUIC.Network != "" {
-		vquicSocket, err = r.deps.Sockets.ListenUDP(ctx, r.cfg.VQUIC)
+		if hasSharedSockets && r.cfg.VQUICRoute != nil {
+			vquicSocket, err = sharedSockets.ListenUDPRoute(ctx, *r.cfg.VQUICRoute)
+		} else {
+			vquicSocket, err = r.deps.Sockets.ListenUDP(ctx, r.cfg.VQUIC)
+		}
 		if err != nil {
 			r.stop(err, false)
 			<-r.done

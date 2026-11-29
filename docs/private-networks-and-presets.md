@@ -559,71 +559,123 @@ ivnpd -config /etc/ivnp-dedicated/ivnp.conf -test-config
 
 ---
 
-## 7. Dedicated-Network VTLS and VQUIC Transports (`netId != 2`)
+## 7. Official IVNP Dedicated Network (`netId = 105`), Single-Port Multiplexing & VTLS/VQUIC
 
-Dedicated and direct overlays (`profile = dedicated`, `direct`, or `client` with `netId != 2`) can enable **VTLS** (RFC 8446 TLS 1.3 TCP) and **VQUIC** (RFC 9000/9001 QUIC v1 UDP) alongside or instead of NTCP2 and SSU2. See [VTLS & VQUIC Protocol Specification](vtls-vquic-spec.md) for wire mechanics and active-probe fallback details.
+The official IVNP dedicated overlay network uses `netId = 105` (`NetworkIDIVNP`, context handle `NetworkNameIVNP = "ivnp_net"`, testnet `NetworkIDIVNPTestnet = 106`). Dedicated, direct, and client overlays (`netId != 2`) can enable **VTLS** (RFC 8446 TLS 1.3 TCP) and **VQUIC** (RFC 9000/9001 QUIC v1 UDP) alongside or instead of NTCP2 and SSU2. See [VTLS & VQUIC Protocol Specification](vtls-vquic-spec.md) for wire layouts, versioned class-bitset SNI pinning, two-gear anti-open-proxy fallback throttling, and `SharedPortMux` demultiplexing.
 
-Routers in the same dedicated network do not need identical transport subsets. `TransportMux` intersects each peer's advertised protocols with the local router's enabled transports (priority `VQUIC > VTLS > NTCP2/SSU2`), so a `{VTLS}`-only router, a `{VQUIC}`-only router, and an `{NTCP2, SSU2}` router all interoperate through any peer that shares at least one transport with them.
+Routers in the same dedicated network do not need identical transport subsets. `TransportMux` intersects each peer's advertised protocols with the local router's enabled transports (priority `VQUIC > VTLS > NTCP2/SSU2`), so a `{VTLS}`-only router, a `{VQUIC}`-only router, and an `{NTCP2, SSU2}` router interoperate through any peer that shares at least one transport with them.
 
-### Go API Example (`gosuda.org/ivnp`)
+### Official Dual-Homed IVNP Preset (`DefaultIVNPRouterConfig` + `IVNPDestinationConfig`)
+
+`DefaultIVNPRouterConfig(opts...)` composes `DefaultIVNPNetwork(opts...)` (`ivnp_net`, `netId = 105`, `VQUIC + VTLS + NTCP2 + SSU2` with deterministic SNI class auto-pinning) and `DefaultI2PNetwork()` (`i2p`, `netId = 2`, `NTCP2 + SSU2` only with zero VTLS/VQUIC leakage) over **one shared TCP port and one shared UDP port** (`SharedPorts: true`). `IVNPDestinationConfig()` binds one shared `.b32.i2p` destination identity across both networks (`["ivnp_net", "i2p"]`) using `ReadyAnyNetwork` and `DialHappyEyeballs`:
 
 ```go
-vtlsAddr := netip.MustParseAddrPort("0.0.0.0:14443")
-vquicAddr := netip.MustParseAddrPort("0.0.0.0:14443")
-netCfg := ivnp.NewDedicatedNetwork("overlay77", 77,
-	ivnp.WithDisableNTCP2(),
-	ivnp.WithDisableSSU2(),
+bind := netip.MustParseAddrPort("0.0.0.0:443")
+adv := netip.MustParseAddrPort("203.0.113.10:443")
+
+// Runs ivnp_net (netId=105: VQUIC+VTLS+NTCP2+SSU2) and public i2p (netId=2: NTCP2+SSU2)
+// on ONE shared TCP port (443) and ONE shared UDP port (443):
+cfg := ivnp.DefaultIVNPRouterConfig(
+	ivnp.WithListenAddress(bind, bind),
+	ivnp.WithAdvertisedAddress(adv, adv),
+	ivnp.WithPeerSeeds(ivnpSeedRouterInfos...),
+)
+
+router, err := ivnp.NewRouter(ctx, cfg)
+if err != nil {
+	return err
+}
+defer router.Close()
+
+// Shared .b32.i2p identity across ivnp_net (1-hop) and public i2p (3-hop):
+dest, err := router.NewDestination(ctx, ivnp.IVNPDestinationConfig())
+if err != nil {
+	return err
+}
+defer dest.Close()
+
+// "ivnp" races ivnp_net first and hedges public i2p after 250ms (Happy Eyeballs):
+conn, err := dest.DialContext(ctx, "ivnp", net.JoinHostPort(remoteB32, "8080"))
+```
+
+### Custom Dedicated Network & Explicit SNI Bitset Policy (Go API)
+
+When `SNIs`, `SNIClasses`, and `SNISlots` are omitted (and `DisableAutoPin` is false), each relay deterministically auto-pins one coherent class (`2..4` hosts) and one `FallbackAddr` from `SHA256(staticPublicKey)`. Operators can override class masks, denied providers, or one-shot MITM bypass explicitly:
+
+```go
+bind := netip.MustParseAddrPort("0.0.0.0:14443")
+adv := netip.MustParseAddrPort("203.0.113.10:14443")
+netCfg := ivnp.DefaultIVNPNetwork(
+	ivnp.WithSharedPort(),
 	ivnp.WithVTLS(ivnp.VeilTransportConfig{
 		TransportConfig: ivnp.TransportConfig{
 			Enabled:    true,
-			Bind:       vtlsAddr,
-			Advertised: netip.MustParseAddrPort("203.0.113.10:14443"),
+			Bind:       bind,
+			Advertised: adv,
 		},
-		SNIs:    []string{"swcdn.apple.com", "fonts.gstatic.com"},
-		ShortID: "0102030405060708",
+		SNIClasses:      ivnp.SNIClassUpdateApple | ivnp.SNIClassUpdateMS,
+		DeniedProviders: ivnp.SNIProviderGoogle, // Neutral per-provider mask
+		AllowMITMBypass: true,
+		ShortID:         "0102030405060708",
 	}),
 	ivnp.WithVQUIC(ivnp.VeilTransportConfig{
 		TransportConfig: ivnp.TransportConfig{
 			Enabled:    true,
-			Bind:       vquicAddr,
-			Advertised: netip.MustParseAddrPort("203.0.113.10:14443"),
+			Bind:       bind,
+			Advertised: adv,
 		},
-		SNIs:    []string{"fonts.gstatic.com", "www.kernel.org"},
-		ShortID: "0102030405060708",
+		SNIClasses: ivnp.SNIClassWebAssets | ivnp.SNIClassDevRegistry,
+		ShortID:    "0102030405060708",
 	}),
 )
 ```
 
-### INI Configuration (`[vtls]` and `[vquic]`)
+### INI Configuration (`[vtls]`, `[vquic]` & `share_port`)
 
 ```ini
 [network]
-id = 77
+id = 105
 profile = dedicated
 
 [ntcp2]
-enabled = false
+enabled = true
+bind_host = 0.0.0.0
+bind_port = 443
+advertise_host = 203.0.113.10
+advertise_port = 443
+share_port = true
 
 [ssu2]
-enabled = false
+enabled = true
+bind_host = 0.0.0.0
+bind_port = 443
+advertise_host = 203.0.113.10
+advertise_port = 443
+share_port = true
 
 [vtls]
 enabled = true
 bind_host = 0.0.0.0
-bind_port = 14443
+bind_port = 443
 advertise_host = 203.0.113.10
-advertise_port = 14443
-sni = swcdn.apple.com,fonts.gstatic.com
+advertise_port = 443
+share_port = true
+auto_pin_sni = true
+; Optional explicit overrides:
+; sni_classes = update-apple,update-ms
+; sni_slots = 0,1,2,3
+; denied_providers = google
+; allow_mitm_bypass = false
 short_id = 0102030405060708
-exclude_google = false
 
 [vquic]
 enabled = true
 bind_host = 0.0.0.0
-bind_port = 14443
+bind_port = 443
 advertise_host = 203.0.113.10
-advertise_port = 14443
-sni = fonts.gstatic.com,www.kernel.org
+advertise_port = 443
+share_port = true
+auto_pin_sni = true
 short_id = 0102030405060708
 ```
 

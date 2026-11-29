@@ -19,12 +19,25 @@ import (
 	"gosuda.org/ivnp/state"
 )
 
-// NetworkIDPublicI2P is the netId of the official I2P network. Dedicated
-// networks choose any other value in 1..255.
-const NetworkIDPublicI2P = 2
+// Official IVNP and I2P network identifiers and canonical context names.
+const (
+	// NetworkIDPublicI2P is the netId of the official public I2P network.
+	NetworkIDPublicI2P uint32 = 2
+	// NetworkIDIVNP is the netId of the official IVNP dedicated overlay network (ASCII 'i').
+	NetworkIDIVNP uint32 = 105
+	// NetworkIDIVNPTestnet is the netId reserved for the official IVNP test network.
+	NetworkIDIVNPTestnet uint32 = 106
+
+	// NetworkNamePublicI2P is the canonical context handle for public I2P (netId 2).
+	NetworkNamePublicI2P = "i2p"
+	// NetworkNameIVNP is the explicit context handle for the IVNP dedicated network
+	// (netId 105). Generic dials with network "ivnp" race all bound networks with
+	// Happy Eyeballs (preferring ivnp_net and hedging public i2p).
+	NetworkNameIVNP = "ivnp_net"
+)
 
 // networkNativeName is the canonical handle of the netId=2 entry.
-const networkNativeName = "i2p"
+const networkNativeName = NetworkNamePublicI2P
 
 // PeerAdmission presents one authenticated transport peer for approval by a
 // network's admission callback. RouterInfo is the signature-verified,
@@ -45,28 +58,61 @@ const (
 
 type (
 	VeilTransportKind = dataplane.VeilTransportKind
-	SNICategory       = dataplane.VeilSNICategory
+	SNIClassMask      = dataplane.VeilSNIClassMask
+	SNIProviderMask   = dataplane.VeilSNIProviderMask
+	SNISlotBitset     = dataplane.VeilSNISlotBitset
+	SNIFlags          = dataplane.VeilSNIFlags
 	SNIProfile        = dataplane.VeilSNIProfile
+	SNIServerPolicy   = dataplane.VeilSNIServerPolicy
 	SNIPickRequest    = dataplane.VeilSNIPickRequest
 	SNIPickerConfig   = dataplane.VeilSNIPickerConfig
 	SNIPicker         = dataplane.VeilSNIPicker
+	FallbackPolicy    = dataplane.VeilFallbackPolicy
 )
 
 const (
-	VeilTransportVTLS      = dataplane.VeilTransportVTLS
-	VeilTransportVQUIC     = dataplane.VeilTransportVQUIC
-	SNICategoryAppleMedia  = dataplane.VeilSNICategoryAppleMedia
-	SNICategoryAppleUpdate = dataplane.VeilSNICategoryAppleUpdate
-	SNICategoryGooglePlay  = dataplane.VeilSNICategoryGooglePlay
-	SNICategoryWebAssets   = dataplane.VeilSNICategoryWebAssets
-	SNICategoryInfra       = dataplane.VeilSNICategoryInfra
+	VeilTransportVTLS           = dataplane.VeilTransportVTLS
+	VeilTransportVQUIC          = dataplane.VeilTransportVQUIC
+	SNIDBVersion                = dataplane.VeilSNIDBVersion
+	SNIClassUpdateApple         = dataplane.VeilSNIClassUpdateApple
+	SNIClassUpdateMS            = dataplane.VeilSNIClassUpdateMS
+	SNIClassUpdateOSS           = dataplane.VeilSNIClassUpdateOSS
+	SNIClassAppMedia            = dataplane.VeilSNIClassAppMedia
+	SNIClassWebAssets           = dataplane.VeilSNIClassWebAssets
+	SNIClassDevRegistry         = dataplane.VeilSNIClassDevRegistry
+	SNIClassVendorBuckets       = dataplane.VeilSNIClassVendorBuckets
+	SNIClassStandardsNet        = dataplane.VeilSNIClassStandardsNet
+	SNIClassPinnedEnterprise    = dataplane.VeilSNIClassPinnedEnterprise
+	SNIClassAllDefault          = dataplane.VeilSNIClassAllDefault
+	SNIClassAll                 = dataplane.VeilSNIClassAll
+	SNIProviderApple            = dataplane.VeilSNIProviderApple
+	SNIProviderMicrosoft        = dataplane.VeilSNIProviderMicrosoft
+	SNIProviderGoogle           = dataplane.VeilSNIProviderGoogle
+	SNIProviderCloudflare       = dataplane.VeilSNIProviderCloudflare
+	SNIProviderFastly           = dataplane.VeilSNIProviderFastly
+	SNIProviderAWSVendor        = dataplane.VeilSNIProviderAWSVendor
+	SNIProviderOSS              = dataplane.VeilSNIProviderOSS
+	SNIFlagTCP                  = dataplane.VeilSNIFlagTCP
+	SNIFlagQUIC                 = dataplane.VeilSNIFlagQUIC
+	SNIFlagLikelyBypassMITM     = dataplane.VeilSNIFlagLikelyBypassMITM
+	SNIFlagHighVolumeNatural    = dataplane.VeilSNIFlagHighVolumeNatural
+	SNIFlagVendorReadOnlyBucket = dataplane.VeilSNIFlagVendorReadOnlyBucket
+	SNIFlagDeprecated           = dataplane.VeilSNIFlagDeprecated
 )
 
 var (
-	DefaultSNIDatabase = dataplane.VeilDefaultSNIDatabase
-	LookupSNIProfile   = dataplane.VeilLookupSNIProfile
-	PickSNI            = dataplane.VeilPickSNI
-	NewSNIPicker       = dataplane.VeilNewSNIPicker
+	DefaultSNIDatabase       = dataplane.VeilDefaultSNIDatabase
+	LookupSNIProfile         = dataplane.VeilLookupSNIProfile
+	LookupSNISlot            = dataplane.VeilLookupSNISlot
+	AutoPinServerPolicy      = dataplane.VeilAutoPinServerPolicy
+	PinClassPolicy           = dataplane.VeilPinClassPolicy
+	ParseSNIClassMask        = dataplane.VeilParseSNIClassMask
+	ParseSNIClassNames       = dataplane.VeilParseSNIClassNames
+	ParseSNISlotBitset       = dataplane.VeilParseSNISlotBitset
+	PickSNI                  = dataplane.VeilPickSNI
+	NewSNIPicker             = dataplane.VeilNewSNIPicker
+	DefaultFallbackPolicy    = dataplane.VeilDefaultFallbackPolicy
+	DefaultUDPFallbackPolicy = dataplane.VeilDefaultUDPFallbackPolicy
 )
 
 // ErrPeerDenied is the sentinel marking admission denials: every transport
@@ -254,6 +300,9 @@ type NetworkConfig struct {
 	SSU2    TransportConfig
 	VTLS    VeilTransportConfig
 	VQUIC   VeilTransportConfig
+	// SharePort multiplexes enabled TCP transports (VTLS + NTCP2) onto one OS
+	// TCP port and enabled UDP transports (VQUIC + SSU2) onto one OS UDP port.
+	SharePort bool
 	// Bootstrap seeds this context's NetDB via reseed URLs or literal
 	// RouterInfos for the dedicated network.
 	Bootstrap   BootstrapConfig
@@ -358,7 +407,8 @@ func WithPeerAdmission(fn PeerAdmissionFunc) NetworkOption {
 	return func(c *NetworkConfig) { c.AdmitPeer = fn }
 }
 
-// WithListenAddress sets the NTCP2 and SSU2 bind addresses for this network
+// WithListenAddress sets the TCP (NTCP2, and VTLS when enabled on a shared
+// port) and UDP (SSU2, and VQUIC when enabled on a shared port) bind addresses
 // and clears OutboundOnly on transports that receive a valid listen address.
 func WithListenAddress(ntcp2Bind, ssu2Bind netip.AddrPort) NetworkOption {
 	return func(c *NetworkConfig) {
@@ -368,6 +418,12 @@ func WithListenAddress(ntcp2Bind, ssu2Bind netip.AddrPort) NetworkOption {
 			c.NTCP2.Bind = ntcp2Bind
 			c.NTCP2.MaxSessions = cmp.Or(c.NTCP2.MaxSessions, 256)
 			c.NTCP2.IdleTimeout = cmp.Or(c.NTCP2.IdleTimeout, 10*time.Minute)
+			if c.SharePort && c.VTLS.Enabled {
+				c.VTLS.OutboundOnly = false
+				c.VTLS.Bind = ntcp2Bind
+				c.VTLS.MaxSessions = cmp.Or(c.VTLS.MaxSessions, 256)
+				c.VTLS.IdleTimeout = cmp.Or(c.VTLS.IdleTimeout, 10*time.Minute)
+			}
 		}
 		if ssu2Bind.IsValid() {
 			c.SSU2.Enabled = true
@@ -375,20 +431,40 @@ func WithListenAddress(ntcp2Bind, ssu2Bind netip.AddrPort) NetworkOption {
 			c.SSU2.Bind = ssu2Bind
 			c.SSU2.MaxSessions = cmp.Or(c.SSU2.MaxSessions, 256)
 			c.SSU2.IdleTimeout = cmp.Or(c.SSU2.IdleTimeout, 10*time.Minute)
+			if c.SharePort && c.VQUIC.Enabled {
+				c.VQUIC.OutboundOnly = false
+				c.VQUIC.Bind = ssu2Bind
+				c.VQUIC.MaxSessions = cmp.Or(c.VQUIC.MaxSessions, 256)
+				c.VQUIC.IdleTimeout = cmp.Or(c.VQUIC.IdleTimeout, 10*time.Minute)
+			}
 		}
 	}
 }
 
-// WithAdvertisedAddress sets the NTCP2 and SSU2 advertised addresses for this network.
+// WithAdvertisedAddress sets the TCP (NTCP2, and VTLS when enabled on a shared
+// port) and UDP (SSU2, and VQUIC when enabled on a shared port) advertised
+// addresses for this network.
 func WithAdvertisedAddress(ntcp2Advertised, ssu2Advertised netip.AddrPort) NetworkOption {
 	return func(c *NetworkConfig) {
 		if ntcp2Advertised.IsValid() {
 			c.NTCP2.Advertised = ntcp2Advertised
+			if c.SharePort && c.VTLS.Enabled {
+				c.VTLS.Advertised = ntcp2Advertised
+			}
 		}
 		if ssu2Advertised.IsValid() {
 			c.SSU2.Advertised = ssu2Advertised
+			if c.SharePort && c.VQUIC.Enabled {
+				c.VQUIC.Advertised = ssu2Advertised
+			}
 		}
 	}
+}
+
+// WithSharedPort enables single-port transport multiplexing (VTLS + NTCP2 on
+// one TCP port, VQUIC + SSU2 on one UDP port) for this network context.
+func WithSharedPort() NetworkOption {
+	return func(c *NetworkConfig) { c.SharePort = true }
 }
 
 // WithReseedURLs configures the standard reseed URLs.
@@ -549,6 +625,97 @@ func DefaultI2PNetwork() NetworkConfig {
 		Bootstrap:     defaults.Bootstrap,
 		Exploratory:   defaults.Exploratory,
 		Participation: ParticipationWarm,
+	}
+}
+
+// DefaultIVNPNetwork returns the official IVNP dedicated overlay network entry:
+// netId 105 (NetworkIDIVNP), handle "ivnp_net", Profile NetworkProfileDedicated,
+// VQUIC + VTLS + NTCP2 + SSU2 all enabled with deterministic SNI class auto-pinning
+// and single-port transport multiplexing enabled by default.
+func DefaultIVNPNetwork(opts ...NetworkOption) NetworkConfig {
+	defaults := DefaultRouterConfig()
+	direction := TunnelDirectionConfig{Hops: 1, Count: 2}
+	veilBase := VeilTransportConfig{TransportConfig: defaults.NTCP2}
+	cfg := NetworkConfig{
+		Name:          NetworkNameIVNP,
+		NetworkID:     NetworkIDIVNP,
+		Profile:       NetworkProfileDedicated,
+		NTCP2:         defaults.NTCP2,
+		SSU2:          defaults.SSU2,
+		VTLS:          veilBase,
+		VQUIC:         veilBase,
+		SharePort:     true,
+		Exploratory:   TunnelPoolConfig{Inbound: direction, Outbound: direction, RenewBefore: 180 * time.Second},
+		Participation: ParticipationContributor,
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	return cfg
+}
+
+// DefaultIVNPRouterConfig returns the official dual-homed IVNP router preset:
+// it runs both ivnp_net (netId 105 with VQUIC + VTLS + NTCP2 + SSU2) and public
+// i2p (netId 2 with NTCP2 + SSU2 only, zero VTLS/VQUIC metadata leakage) over
+// ONE shared TCP port and ONE shared UDP port (SharedPorts: true). Pair with
+// IVNPDestinationConfig() to bind a single .b32.i2p address across both networks
+// and dial with Happy Eyeballs via dest.DialContext(ctx, "ivnp", addr).
+func DefaultIVNPRouterConfig(opts ...NetworkOption) RouterConfig {
+	ivnpNet := DefaultIVNPNetwork(opts...)
+	i2pNet := DefaultI2PNetwork()
+	i2pNet.SharePort = ivnpNet.SharePort
+
+	if ivnpNet.NTCP2.OutboundOnly && (!ivnpNet.VTLS.Enabled || ivnpNet.VTLS.OutboundOnly) {
+		i2pNet.NTCP2.OutboundOnly = true
+		i2pNet.NTCP2.Bind = netip.AddrPort{}
+		i2pNet.NTCP2.Advertised = netip.AddrPort{}
+		i2pNet.NTCP2.Keepalive = cmp.Or(i2pNet.NTCP2.Keepalive, 45*time.Second)
+	} else {
+		tcpBind := ivnpNet.NTCP2.Bind
+		if !tcpBind.IsValid() && ivnpNet.VTLS.Enabled {
+			tcpBind = ivnpNet.VTLS.Bind
+		}
+		if tcpBind.IsValid() {
+			i2pNet.NTCP2.Bind = tcpBind
+		}
+		tcpAdv := ivnpNet.NTCP2.Advertised
+		if !tcpAdv.IsValid() && ivnpNet.VTLS.Enabled {
+			tcpAdv = ivnpNet.VTLS.Advertised
+		}
+		if tcpAdv.IsValid() && tcpAdv.Addr().IsGlobalUnicast() {
+			i2pNet.NTCP2.Advertised = tcpAdv
+		}
+	}
+
+	if ivnpNet.SSU2.OutboundOnly && (!ivnpNet.VQUIC.Enabled || ivnpNet.VQUIC.OutboundOnly) {
+		i2pNet.SSU2.OutboundOnly = true
+		i2pNet.SSU2.Bind = netip.AddrPort{}
+		i2pNet.SSU2.Advertised = netip.AddrPort{}
+		i2pNet.SSU2.Keepalive = cmp.Or(i2pNet.SSU2.Keepalive, 22*time.Second)
+	} else {
+		udpBind := ivnpNet.SSU2.Bind
+		if !udpBind.IsValid() && ivnpNet.VQUIC.Enabled {
+			udpBind = ivnpNet.VQUIC.Bind
+		}
+		if udpBind.IsValid() {
+			i2pNet.SSU2.Bind = udpBind
+		}
+		udpAdv := ivnpNet.SSU2.Advertised
+		if !udpAdv.IsValid() && ivnpNet.VQUIC.Enabled {
+			udpAdv = ivnpNet.VQUIC.Advertised
+		}
+		if udpAdv.IsValid() && udpAdv.Addr().IsGlobalUnicast() {
+			i2pNet.SSU2.Advertised = udpAdv
+		}
+	}
+
+	return RouterConfig{
+		DefaultNetwork: NetworkNameIVNP,
+		SharedPorts:    true,
+		Networks:       []NetworkConfig{ivnpNet, i2pNet},
+		Limits:         RouterLimits{MaxDestinations: 64, PacketQueueBytes: 64 << 20, MaxPendingPacketWrites: 64},
 	}
 }
 
@@ -1005,6 +1172,26 @@ func networkSpecs(cfg RouterConfig) ([]node.NetworkSpec, string, error) {
 		}
 		operating.NTCP2, operating.SSU2 = runtimeTransport(nc.NTCP2), runtimeTransport(nc.SSU2)
 		operating.VTLS, operating.VQUIC = runtimeVeilTransport(nc.VTLS), runtimeVeilTransport(nc.VQUIC)
+		if cfg.SharedPorts || nc.SharePort {
+			tcpGroup := "tcp-shared"
+			udpGroup := "udp-shared"
+			if !cfg.SharedPorts {
+				tcpGroup = nc.Name + ":tcp-shared"
+				udpGroup = nc.Name + ":udp-shared"
+			}
+			for _, t := range []*state.ConfigurationTransport{&operating.NTCP2, &operating.VTLS} {
+				if t.Enabled && !t.OutboundOnly {
+					t.SharePort = true
+					t.ShareGroup = tcpGroup
+				}
+			}
+			for _, t := range []*state.ConfigurationTransport{&operating.SSU2, &operating.VQUIC} {
+				if t.Enabled && !t.OutboundOnly {
+					t.SharePort = true
+					t.ShareGroup = udpGroup
+				}
+			}
+		}
 		operating.Reseed.Enabled = len(nc.Bootstrap.ReseedURLs) != 0 || len(nc.Bootstrap.PriorityReseedURLs) != 0
 		operating.Reseed.PriorityEndpoints = append([]string(nil), nc.Bootstrap.PriorityReseedURLs...)
 		operating.Reseed.PriorityTimeout = nc.Bootstrap.PriorityReseedTimeout

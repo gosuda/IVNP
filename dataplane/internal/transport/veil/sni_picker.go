@@ -1,6 +1,7 @@
 package veil
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"encoding/binary"
 	"slices"
@@ -18,20 +19,27 @@ const (
 
 // SNIPickerConfig configures a stateful session-affinity, timing-aware SNI picker.
 type SNIPickerConfig struct {
-	Database      []SNIProfile
-	LocalSeed     [32]byte
-	ExcludeGoogle bool
-	Location      *time.Location
-	MaxEntries    int
+	Database        []SNIProfile
+	LocalSeed       [32]byte
+	AllowedClasses  SNIClassMask
+	DeniedProviders SNIProviderMask
+	AllowMITMBypass bool
+	Location        *time.Location
+	MaxEntries      int
 }
 
-// SNIPickRequest specifies peer, transport, time, and optional peer allowlist.
+// SNIPickRequest specifies peer, transport, time, and peer-advertised SNI policy
+// (compact versioned bitset and/or explicit custom SNI allowlist).
 type SNIPickRequest struct {
-	Peer        [32]byte
-	Transport   TransportKind
-	AllowedSNIs []string
-	Now         time.Time
-	Rotate      bool
+	Peer             [32]byte
+	Transport        TransportKind
+	PeerDBVersion    uint16
+	PeerClasses      SNIClassMask
+	PeerSlots        SNISlotBitset
+	AllowedSNIs      []string
+	Now              time.Time
+	Rotate           bool
+	PreferMITMBypass bool
 }
 
 type affinityKey struct {
@@ -45,20 +53,25 @@ type affinityEntry struct {
 	lastUsed  time.Time
 }
 
-// SNIPicker maintains deterministic per-peer session affinity and domain cooldowns
-// while weighting candidates by diurnal timing and coherent service cohorts.
+// SNIPicker maintains deterministic per-peer session affinity, domain cooldowns,
+// and optional one-shot MITM bypass promotion while weighting candidates by
+// diurnal timing and coherent service cohorts.
 type SNIPicker struct {
-	database      []SNIProfile
-	localSeed     [32]byte
-	excludeGoogle bool
-	location      *time.Location
-	maxEntries    int
+	database        []SNIProfile
+	localSeed       [32]byte
+	allowedClasses  SNIClassMask
+	deniedProviders SNIProviderMask
+	allowMITMBypass bool
+	location        *time.Location
+	maxEntries      int
 
 	mu sync.Mutex
 	// +checklocks:mu
 	affinity map[affinityKey]affinityEntry
 	// +checklocks:mu
 	cooldowns map[string]time.Time
+	// +checklocks:mu
+	mitmBypassArmed map[affinityKey]bool
 	// +checklocks:mu
 	rotations uint64
 }
@@ -76,6 +89,7 @@ func NewSNIPicker(cfg SNIPickerConfig) *SNIPicker {
 		}
 		db = copied
 	}
+	allowedClasses := cmp.Or(cfg.AllowedClasses, ClassAllDefault)
 	loc := cfg.Location
 	if loc == nil {
 		loc = time.UTC
@@ -85,24 +99,27 @@ func NewSNIPicker(cfg SNIPickerConfig) *SNIPicker {
 		maxEntries = defaultSNIPickerMaxEntries
 	}
 	return &SNIPicker{
-		database:      db,
-		localSeed:     cfg.LocalSeed,
-		excludeGoogle: cfg.ExcludeGoogle,
-		location:      loc,
-		maxEntries:    maxEntries,
-		affinity:      make(map[affinityKey]affinityEntry),
-		cooldowns:     make(map[string]time.Time),
+		database:        db,
+		localSeed:       cfg.LocalSeed,
+		allowedClasses:  allowedClasses,
+		deniedProviders: cfg.DeniedProviders,
+		allowMITMBypass: cfg.AllowMITMBypass,
+		location:        loc,
+		maxEntries:      maxEntries,
+		affinity:        make(map[affinityKey]affinityEntry),
+		cooldowns:       make(map[string]time.Time),
+		mitmBypassArmed: make(map[affinityKey]bool),
 	}
 }
 
 // PickSNI selects a camouflage SNI statelessly using deterministic peer-session
-// affinity buckets and diurnal timing weights.
-func PickSNI(req SNIPickRequest, seed [32]byte, excludeGoogle bool) (SNIProfile, bool) {
+// affinity buckets, versioned bitset intersection, and diurnal timing weights.
+func PickSNI(req SNIPickRequest, seed [32]byte, deniedProviders SNIProviderMask) (SNIProfile, bool) {
 	now := req.Now
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
-	candidates := filterSNICandidates(defaultSNIDatabase, req.Transport, req.AllowedSNIs, excludeGoogle)
+	candidates := filterSNICandidates(defaultSNIDatabase, req, ClassAllDefault, deniedProviders, req.PreferMITMBypass)
 	if len(candidates) == 0 {
 		return SNIProfile{}, false
 	}
@@ -116,27 +133,37 @@ func PickSNI(req SNIPickRequest, seed [32]byte, excludeGoogle bool) (SNIProfile,
 }
 
 // Pick returns a sticky SNI profile for (req.Peer, req.Transport) when an active
-// unexpired affinity exists; otherwise it chooses a timing-weighted candidate
-// respecting domain cooldowns and cohort continuity.
+// unexpired affinity exists; otherwise it negotiates a version-compatible
+// candidate intersecting peer bitset constraints, cooldowns, and cohort continuity.
 func (p *SNIPicker) Pick(req SNIPickRequest) (SNIProfile, bool) {
 	now := req.Now
 	if now.IsZero() {
 		now = time.Now().UTC()
-	}
-	candidates := filterSNICandidates(p.database, req.Transport, req.AllowedSNIs, p.excludeGoogle)
-	if len(candidates) == 0 {
-		return SNIProfile{}, false
 	}
 
 	key := affinityKey{peer: req.Peer, transport: req.Transport}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
+	oneShotMITM := req.PreferMITMBypass
+	if p.allowMITMBypass && p.mitmBypassArmed[key] {
+		oneShotMITM = true
+		delete(p.mitmBypassArmed, key)
+	}
+
+	candidates := filterSNICandidates(p.database, req, p.allowedClasses, p.deniedProviders, oneShotMITM)
+	if len(candidates) == 0 {
+		return SNIProfile{}, false
+	}
+
 	p.expireCooldownsLocked(now)
 	prevCohort := ""
 	if existing, ok := p.affinity[key]; ok {
 		prevCohort = existing.profile.Cohort
-		if !req.Rotate && now.Before(existing.expiresAt) && !p.isCooledDownLocked(existing.profile.Host, now) && containsSNIHost(candidates, existing.profile.Host) {
+		stickyValid := !req.Rotate && !oneShotMITM && now.Before(existing.expiresAt) &&
+			!p.isCooledDownLocked(existing.profile.Host, now) &&
+			containsSNIHost(candidates, existing.profile.Host)
+		if stickyValid {
 			existing.lastUsed = now
 			p.affinity[key] = existing
 			return cloneSNIProfile(existing.profile), true
@@ -178,6 +205,30 @@ func (p *SNIPicker) ReportFailure(peer [32]byte, transport TransportKind, host s
 		cooldown = profile.Cooldown
 	}
 	p.markCooldownLocked(normalized, cooldown, now)
+}
+
+// ReportMITMSuspected cools down host and, when AllowMITMBypass is enabled,
+// arms a single one-shot promotion to LikelyBypassMITM candidates for the next
+// dial to (peer, transport). It never retries MITM bypass indefinitely.
+func (p *SNIPicker) ReportMITMSuspected(peer [32]byte, transport TransportKind, host string, now time.Time) {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	normalized := strings.ToLower(strings.TrimSpace(host))
+	key := affinityKey{peer: peer, transport: transport}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if existing, ok := p.affinity[key]; ok && existing.profile.Host == normalized {
+		delete(p.affinity, key)
+	}
+	cooldown := defaultSNICooldown
+	if profile, ok := LookupSNIProfile(normalized); ok && profile.Cooldown > 0 {
+		cooldown = profile.Cooldown
+	}
+	p.markCooldownLocked(normalized, cooldown, now)
+	if p.allowMITMBypass && len(p.mitmBypassArmed) < p.maxEntries {
+		p.mitmBypassArmed[key] = true
+	}
 }
 
 // +checklocks:p.mu
@@ -242,28 +293,66 @@ func (p *SNIPicker) evictOldestAffinityLocked() {
 	}
 }
 
-func filterSNICandidates(database []SNIProfile, transport TransportKind, allowed []string, excludeGoogle bool) []SNIProfile {
-	allowedSet := normalizedSNISet(allowed)
-	out := make([]SNIProfile, 0, len(database))
+func filterSNICandidates(database []SNIProfile, req SNIPickRequest, localClasses SNIClassMask, deniedProviders SNIProviderMask, preferMITMBypass bool) []SNIProfile {
+	allowedSet := normalizedSNISet(req.AllowedSNIs)
+	hasBitsetPolicy := req.PeerClasses != 0 || !req.PeerSlots.IsZero()
+	maxVersion := SNIDBVersion
+	if req.PeerDBVersion > 0 && req.PeerDBVersion < maxVersion {
+		maxVersion = req.PeerDBVersion
+	}
+
+	effectiveClasses := localClasses
+	if preferMITMBypass {
+		effectiveClasses |= ClassPinnedEnterprise
+	}
+
+	out := make([]SNIProfile, 0, min(len(database), 16))
+	mitmOut := make([]SNIProfile, 0, 8)
 	matchedAllowed := make(map[string]struct{}, len(allowedSet))
+
 	for _, profile := range database {
-		if !profile.MatchesTransport(transport) {
-			continue
-		}
-		if excludeGoogle && profile.GoogleHosted && len(allowedSet) == 0 {
+		if !profile.MatchesTransport(req.Transport) || !profile.ActiveInVersion(maxVersion) {
 			continue
 		}
 		if len(allowedSet) > 0 {
-			if _, ok := allowedSet[profile.Host]; !ok {
+			if _, ok := allowedSet[profile.Host]; ok {
+				matchedAllowed[profile.Host] = struct{}{}
+				out = append(out, profile)
+				if preferMITMBypass && profile.LikelyBypassMITM() {
+					mitmOut = append(mitmOut, profile)
+				}
 				continue
 			}
-			matchedAllowed[profile.Host] = struct{}{}
+			// If peer specified explicit AllowedSNIs without bitset constraints,
+			// strictly respect the explicit host list.
+			if !hasBitsetPolicy {
+				continue
+			}
+		}
+		if hasBitsetPolicy {
+			if req.PeerClasses != 0 && profile.Class&req.PeerClasses == 0 {
+				continue
+			}
+			if !req.PeerSlots.IsZero() && !req.PeerSlots.Has(profile.SlotID) {
+				continue
+			}
+		} else {
+			if profile.Class&effectiveClasses == 0 {
+				continue
+			}
+			if deniedProviders != 0 && profile.Provider&deniedProviders != 0 {
+				continue
+			}
 		}
 		out = append(out, profile)
+		if preferMITMBypass && profile.LikelyBypassMITM() {
+			mitmOut = append(mitmOut, profile)
+		}
 	}
+
 	// Preserve custom operator-owned SNI hostnames advertised by a peer even
-	// when they are not in the built-in public CDN database.
-	for _, raw := range allowed {
+	// when they are not in the built-in versioned catalog.
+	for _, raw := range req.AllowedSNIs {
 		host := strings.ToLower(strings.TrimSpace(raw))
 		if host == "" {
 			continue
@@ -272,25 +361,31 @@ func filterSNICandidates(database []SNIProfile, transport TransportKind, allowed
 			continue
 		}
 		matchedAllowed[host] = struct{}{}
-		out = append(out, customSNIProfile(host, transport))
+		out = append(out, customSNIProfile(host, req.Transport))
+	}
+
+	if preferMITMBypass && len(mitmOut) > 0 {
+		return mitmOut
 	}
 	return out
 }
 
 func customSNIProfile(host string, transport TransportKind) SNIProfile {
 	alpn := []string{"h2", "http/1.1"}
+	flags := FlagTCP
 	if transport == TransportVQUIC {
 		alpn = []string{"h3"}
+		flags = FlagQUIC
 	}
 	return SNIProfile{
 		Host:           host,
 		FallbackAddr:   host + ":443",
-		Category:       CategoryInfra,
+		Class:          ClassStandardsNet,
+		Provider:       ProviderOSS,
+		Flags:          flags,
 		Cohort:         "operator-custom",
-		SupportsTCP:    transport == TransportVTLS,
-		SupportsQUIC:   transport == TransportVQUIC,
 		ALPN:           alpn,
-		Weight:         20,
+		Weight:         16,
 		PeakStartHour:  0,
 		PeakEndHour:    24,
 		SessionTTL:     defaultSNISessionTTL,
@@ -323,8 +418,12 @@ func containsSNIHost(candidates []SNIProfile, host string) bool {
 
 func weightedSNIChoice(candidates []SNIProfile, seed, peer [32]byte, transport TransportKind, salt uint64, hour int, preferCohort string) SNIProfile {
 	total := 0
-	weights := make([]int, len(candidates))
-	for i, candidate := range candidates {
+	var stackWeights [64]int
+	weights := stackWeights[:0]
+	if len(candidates) > len(stackWeights) {
+		weights = make([]int, 0, len(candidates))
+	}
+	for _, candidate := range candidates {
 		w := max(candidate.Weight, 1)
 		if candidate.InPeakWindow(hour) {
 			w *= 3
@@ -332,7 +431,7 @@ func weightedSNIChoice(candidates []SNIProfile, seed, peer [32]byte, transport T
 		if preferCohort != "" && candidate.Cohort == preferCohort {
 			w *= 2
 		}
-		weights[i] = w
+		weights = append(weights, w)
 		total += w
 	}
 	var input [32 + 32 + 1 + 8]byte

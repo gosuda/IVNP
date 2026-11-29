@@ -12,7 +12,6 @@ import (
 	"errors"
 	"io"
 	"net"
-	"slices"
 	"strings"
 	"time"
 
@@ -31,15 +30,17 @@ type ClientConfig struct {
 }
 
 // ServerConfig configures the responder side of a VTLS handshake, including
-// transparent active-probe fallback forwarding.
+// versioned bitset SNI policy and two-gear anti-open-proxy fallback forwarding.
 type ServerConfig struct {
 	StaticPrivate   []byte
 	NetworkID       uint8
 	ShortID         [veil.ShortIDSize]byte
+	SNIPolicy       veil.SNIServerPolicy
 	AllowedSNIs     []string
 	LocalRouterInfo []byte
 	FallbackAddr    string
 	FallbackDial    func(context.Context, string) (net.Conn, error)
+	FallbackLimiter *veil.FallbackLimiter
 	Replay          *veil.ReplayRing
 	Clock           func() time.Time
 }
@@ -229,18 +230,19 @@ func ServerHandshake(ctx context.Context, conn net.Conn, cfg ServerConfig) (*Ses
 	copy(rawPeek[:tlsRecordHeaderLen], header[:])
 	copy(rawPeek[tlsRecordHeaderLen:], payload)
 
-	parsedCH, authKey, ok := authenticateServerClientHello(header, payload, serverStatic, cfg, now)
+	policy := effectiveServerSNIPolicy(cfg)
+	parsedCH, authKey, ok := authenticateServerClientHello(header, payload, serverStatic, cfg, policy, now)
 	if !ok {
-		fallbackAddr := resolveFallbackAddr(parsedCH.SNI, cfg.FallbackAddr)
-		_ = spliceFallback(ctx, conn, rawPeek, fallbackAddr, cfg.FallbackDial)
+		fallbackAddr := policy.ResolveFallbackAddr(parsedCH.SNI, veil.TransportVTLS)
+		_ = spliceFallback(ctx, conn, rawPeek, fallbackAddr, cfg.FallbackDial, cfg.FallbackLimiter)
 		return nil, nil, ErrFallbackSplice
 	}
 	defer clear(authKey[:])
 
 	cipherSuite := selectCipherSuite(parsedCH)
 	if cipherSuite == 0 {
-		fallbackAddr := resolveFallbackAddr(parsedCH.SNI, cfg.FallbackAddr)
-		_ = spliceFallback(ctx, conn, rawPeek, fallbackAddr, cfg.FallbackDial)
+		fallbackAddr := policy.ResolveFallbackAddr(parsedCH.SNI, veil.TransportVTLS)
+		_ = spliceFallback(ctx, conn, rawPeek, fallbackAddr, cfg.FallbackDial, cfg.FallbackLimiter)
 		return nil, nil, ErrFallbackSplice
 	}
 
@@ -327,7 +329,7 @@ func ServerHandshake(ctx context.Context, conn net.Conn, cfg ServerConfig) (*Ses
 	return session, peerInfo, nil
 }
 
-func authenticateServerClientHello(header [tlsRecordHeaderLen]byte, payload []byte, serverStatic *ecdh.PrivateKey, cfg ServerConfig, now time.Time) (veil.ParsedClientHello, [32]byte, bool) {
+func authenticateServerClientHello(header [tlsRecordHeaderLen]byte, payload []byte, serverStatic *ecdh.PrivateKey, cfg ServerConfig, policy veil.SNIServerPolicy, now time.Time) (veil.ParsedClientHello, [32]byte, bool) {
 	var zeroKey [32]byte
 	if header[0] != veil.TLSRecordHandshake {
 		return veil.ParsedClientHello{}, zeroKey, false
@@ -336,7 +338,7 @@ func authenticateServerClientHello(header [tlsRecordHeaderLen]byte, payload []by
 	if err != nil || !parsedCH.SupportsTLS13 || !parsedCH.HasKeyShareX25519 || len(parsedCH.LegacySessionID) != veil.AuthTokenSize {
 		return parsedCH, zeroKey, false
 	}
-	if !sniAllowed(parsedCH.SNI, cfg.AllowedSNIs) {
+	if !policy.AllowsHost(parsedCH.SNI, veil.TransportVTLS) {
 		return parsedCH, zeroKey, false
 	}
 	var token [veil.AuthTokenSize]byte
@@ -537,57 +539,79 @@ func selectCipherSuite(ch veil.ParsedClientHello) uint16 {
 	return 0
 }
 
-func sniAllowed(sni string, allowed []string) bool {
-	if len(allowed) == 0 {
-		return true
+func effectiveServerSNIPolicy(cfg ServerConfig) veil.SNIServerPolicy {
+	policy := cfg.SNIPolicy
+	if len(cfg.AllowedSNIs) > 0 && len(policy.CustomSNIs) == 0 {
+		policy.CustomSNIs = cfg.AllowedSNIs
 	}
-	needle := strings.ToLower(strings.TrimSpace(sni))
-	return slices.ContainsFunc(allowed, func(item string) bool {
-		return strings.ToLower(strings.TrimSpace(item)) == needle
-	})
+	if strings.TrimSpace(policy.FallbackAddr) == "" {
+		policy.FallbackAddr = strings.TrimSpace(cfg.FallbackAddr)
+	}
+	return policy
 }
 
-func resolveFallbackAddr(sni, explicit string) string {
-	if trimmed := strings.TrimSpace(explicit); trimmed != "" {
-		return trimmed
-	}
-	if profile, ok := veil.LookupSNIProfile(sni); ok {
-		return profile.FallbackAddr
-	}
-	return ""
-}
-
-func spliceFallback(ctx context.Context, client net.Conn, peeked []byte, target string, dialFn func(context.Context, string) (net.Conn, error)) error {
+func spliceFallback(ctx context.Context, client net.Conn, peeked []byte, target string, dialFn func(context.Context, string) (net.Conn, error), limiter *veil.FallbackLimiter) error {
 	if target == "" {
 		return errNoFallbackTarget
 	}
+	if limiter == nil {
+		limiter = veil.NewFallbackLimiter(veil.DefaultFallbackPolicy(), nil)
+	}
+	release, ok := limiter.Acquire(client.RemoteAddr())
+	if !ok {
+		return veil.ErrFallbackRejected
+	}
+	defer release()
+
+	flow := limiter.NewFlow()
+	wallDeadline := time.Now().Add(flow.Remaining())
+	flowCtx, cancelFlow := context.WithDeadline(ctx, wallDeadline)
+	defer cancelFlow()
+
 	if dialFn == nil {
 		var d net.Dialer
 		dialFn = func(dialCtx context.Context, addr string) (net.Conn, error) {
 			return d.DialContext(dialCtx, "tcp", addr)
 		}
 	}
-	dialCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
+	dialCtx, cancelDial := context.WithTimeout(flowCtx, 5*time.Second)
+	defer cancelDial()
 	upstream, err := dialFn(dialCtx, target)
 	if err != nil {
 		return err
 	}
 	defer upstream.Close()
+
+	_ = client.SetDeadline(wallDeadline)
+	_ = upstream.SetDeadline(wallDeadline)
+	if _, err := flow.AllowTransfer(flowCtx, int64(len(peeked))); err != nil {
+		return err
+	}
 	if err := writeAll(upstream, peeked); err != nil {
 		return err
 	}
+
 	done := make(chan struct{}, 2)
 	go func() {
-		_, _ = io.Copy(upstream, client)
-		if cw, ok := upstream.(interface{ CloseWrite() error }); ok {
+		budgetHit := copyThrottled(flowCtx, upstream, client, flow)
+		if budgetHit {
+			cancelFlow()
+			now := time.Now()
+			_ = client.SetDeadline(now)
+			_ = upstream.SetDeadline(now)
+		} else if cw, ok := upstream.(interface{ CloseWrite() error }); ok {
 			_ = cw.CloseWrite()
 		}
 		done <- struct{}{}
 	}()
 	go func() {
-		_, _ = io.Copy(client, upstream)
-		if cw, ok := client.(interface{ CloseWrite() error }); ok {
+		budgetHit := copyThrottled(flowCtx, client, upstream, flow)
+		if budgetHit {
+			cancelFlow()
+			now := time.Now()
+			_ = client.SetDeadline(now)
+			_ = upstream.SetDeadline(now)
+		} else if cw, ok := client.(interface{ CloseWrite() error }); ok {
 			_ = cw.CloseWrite()
 		} else {
 			_ = client.Close()
@@ -599,6 +623,30 @@ func spliceFallback(ctx context.Context, client net.Conn, peeked []byte, target 
 	<-done
 	<-done
 	return nil
+}
+
+func copyThrottled(ctx context.Context, dst, src net.Conn, flow *veil.FallbackFlow) (budgetHit bool) {
+	buf := make([]byte, 4096)
+	for {
+		n, readErr := src.Read(buf)
+		if n > 0 {
+			allowed, allowErr := flow.AllowTransfer(ctx, int64(n))
+			if allowed > 0 {
+				if writeErr := writeAll(dst, buf[:allowed]); writeErr != nil {
+					return false
+				}
+			}
+			if allowErr != nil {
+				return true
+			}
+			if allowed < int64(n) {
+				return true
+			}
+		}
+		if readErr != nil {
+			return false
+		}
+	}
 }
 
 func applyContextDeadline(ctx context.Context, conn net.Conn) func() {

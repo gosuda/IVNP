@@ -5,11 +5,13 @@ import (
 	"cmp"
 	"context"
 	"crypto/ecdh"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"log/slog"
 	"net"
 	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -48,11 +50,17 @@ type VTLSManagerConfig struct {
 	StaticPrivate              []byte
 	ShortID                    [veil.ShortIDSize]byte
 	NetworkID                  uint8
+	SNIPolicy                  veil.SNIServerPolicy
+	SNIClasses                 veil.SNIClassMask
+	SNISlots                   veil.SNISlotBitset
 	AllowedSNIs                []string
+	DeniedProviders            veil.SNIProviderMask
+	AllowMITMBypass            bool
+	DisableAutoPin             bool
 	FallbackAddr               string
 	FallbackDial               func(context.Context, string) (net.Conn, error)
+	FallbackPolicy             veil.FallbackPolicy
 	SNIPicker                  *veil.SNIPicker
-	ExcludeGoogle              bool
 	HandshakeTimeout           time.Duration
 	IdleTimeout                time.Duration
 	Keepalive                  time.Duration
@@ -76,19 +84,19 @@ type vtlsDialAttempt struct {
 // VTLSManager manages dedicated-network XTLS's REALITY-inspired TLS 1.3 TCP
 // sessions without TLS-over-TLS nesting.
 type VTLSManager struct {
-	peers         TransportPeerSource
-	staticPrivate [32]byte
-	shortID       [veil.ShortIDSize]byte
-	networkID     uint8
-	allowedSNIs   []string
-	fallbackAddr  string
-	fallbackDial  func(context.Context, string) (net.Conn, error)
-	sniPicker     *veil.SNIPicker
-	timeout       time.Duration
-	idleTimeout   time.Duration
-	keepalive     time.Duration
-	maxClockSkew  time.Duration
-	maxSessions   int
+	peers           TransportPeerSource
+	staticPrivate   [32]byte
+	shortID         [veil.ShortIDSize]byte
+	networkID       uint8
+	sniPolicy       veil.SNIServerPolicy
+	fallbackDial    func(context.Context, string) (net.Conn, error)
+	fallbackLimiter *veil.FallbackLimiter
+	sniPicker       *veil.SNIPicker
+	timeout         time.Duration
+	idleTimeout     time.Duration
+	keepalive       time.Duration
+	maxClockSkew    time.Duration
+	maxSessions     int
 
 	mu sync.RWMutex
 	// +checklocks:mu
@@ -138,25 +146,39 @@ func NewVTLSManager(config VTLSManagerConfig) (*VTLSManager, error) {
 	if config.NetworkID == vtlsPublicNetworkID || len(config.StaticPrivate) != 32 {
 		return nil, ErrVTLSManagerConfig
 	}
-	if _, err := ecdh.X25519().NewPrivateKey(config.StaticPrivate); err != nil {
+	pubSeed, err := veilPublicSeed(config.StaticPrivate)
+	if err != nil {
 		return nil, ErrVTLSManagerConfig
 	}
 	if config.IdleTimeout < 0 || config.Keepalive < 0 {
 		return nil, ErrVTLSManagerConfig
 	}
+	policy := resolveManagerSNIPolicy(
+		pubSeed,
+		veil.TransportVTLS,
+		config.SNIPolicy,
+		config.SNIClasses,
+		config.SNISlots,
+		config.AllowedSNIs,
+		config.FallbackAddr,
+		config.DeniedProviders,
+		config.DisableAutoPin,
+	)
 	picker := config.SNIPicker
 	if picker == nil {
 		picker = veil.NewSNIPicker(veil.SNIPickerConfig{
-			ExcludeGoogle: config.ExcludeGoogle,
+			LocalSeed:       pubSeed,
+			DeniedProviders: config.DeniedProviders,
+			AllowMITMBypass: config.AllowMITMBypass,
 		})
 	}
 	manager := &VTLSManager{
 		peers:            config.Peers,
 		shortID:          config.ShortID,
 		networkID:        config.NetworkID,
-		allowedSNIs:      append([]string(nil), config.AllowedSNIs...),
-		fallbackAddr:     strings.TrimSpace(config.FallbackAddr),
+		sniPolicy:        policy,
 		fallbackDial:     config.FallbackDial,
+		fallbackLimiter:  veil.NewFallbackLimiter(config.FallbackPolicy, nil),
 		sniPicker:        picker,
 		timeout:          cmp.Or(config.HandshakeTimeout, defaultVTLSHandshakeTimeout),
 		idleTimeout:      config.IdleTimeout,
@@ -178,6 +200,17 @@ func NewVTLSManager(config VTLSManagerConfig) (*VTLSManager, error) {
 	}
 	copy(manager.staticPrivate[:], config.StaticPrivate)
 	return manager, nil
+}
+
+// EffectiveSNIPolicy returns the resolved server SNI bitset/fallback policy
+// enforced by this VTLS manager (including any auto-pinned class and slots).
+func (m *VTLSManager) EffectiveSNIPolicy() veil.SNIServerPolicy {
+	if m == nil {
+		return veil.SNIServerPolicy{}
+	}
+	policy := m.sniPolicy
+	policy.CustomSNIs = slices.Clone(policy.CustomSNIs)
+	return policy
 }
 
 // +checklocksexclude:m.mu
@@ -593,9 +626,9 @@ func (m *VTLSManager) acceptOne(conn net.Conn) {
 		StaticPrivate:   m.staticPrivate[:],
 		NetworkID:       m.networkID,
 		ShortID:         m.shortID,
-		AllowedSNIs:     m.allowedSNIs,
-		FallbackAddr:    m.fallbackAddr,
+		SNIPolicy:       m.sniPolicy,
 		FallbackDial:    m.fallbackDial,
+		FallbackLimiter: m.fallbackLimiter,
 		LocalRouterInfo: localRI,
 		Replay:          m.replay,
 		Clock:           bindings.Clock.Now,
@@ -690,10 +723,13 @@ func (m *VTLSManager) openOutbound(ctx context.Context, peer foundation.Hash) er
 	}()
 
 	picked, _ := m.sniPicker.Pick(veil.SNIPickRequest{
-		Peer:        peer,
-		Transport:   veil.TransportVTLS,
-		Now:         now,
-		AllowedSNIs: remote.snis,
+		Peer:          peer,
+		Transport:     veil.TransportVTLS,
+		PeerDBVersion: remote.dbVersion,
+		PeerClasses:   remote.classes,
+		PeerSlots:     remote.slots,
+		AllowedSNIs:   remote.snis,
+		Now:           now,
 	})
 	wrapped := m.establishedConn(conn)
 	session, serverRIBytes, err := dataplanevtls.ClientHandshake(ctx, wrapped, dataplanevtls.ClientConfig{
@@ -707,7 +743,11 @@ func (m *VTLSManager) openOutbound(ctx context.Context, peer foundation.Hash) er
 	})
 	if err != nil {
 		if ctx.Err() == nil {
-			m.sniPicker.ReportFailure(peer, veil.TransportVTLS, picked.Host, bindings.Clock.Now())
+			if errors.Is(err, veil.ErrServerBind) {
+				m.sniPicker.ReportMITMSuspected(peer, veil.TransportVTLS, picked.Host, bindings.Clock.Now())
+			} else {
+				m.sniPicker.ReportFailure(peer, veil.TransportVTLS, picked.Host, bindings.Clock.Now())
+			}
 		}
 		return err
 	}
@@ -1052,11 +1092,101 @@ func (m *VTLSManager) recordError(err error) {
 }
 
 type veilAddress struct {
-	host    string
-	port    uint16
-	static  [32]byte
-	shortID [veil.ShortIDSize]byte
-	snis    []string
+	host      string
+	port      uint16
+	static    [32]byte
+	shortID   [veil.ShortIDSize]byte
+	dbVersion uint16
+	classes   veil.SNIClassMask
+	slots     veil.SNISlotBitset
+	snis      []string
+}
+
+func veilPublicSeed(staticPrivate []byte) ([32]byte, error) {
+	priv, err := ecdh.X25519().NewPrivateKey(staticPrivate)
+	if err != nil {
+		return [32]byte{}, err
+	}
+	return sha256.Sum256(priv.PublicKey().Bytes()), nil
+}
+
+func resolveManagerSNIPolicy(
+	pubSeed [32]byte,
+	kind veil.TransportKind,
+	explicit veil.SNIServerPolicy,
+	classes veil.SNIClassMask,
+	slots veil.SNISlotBitset,
+	allowedSNIs []string,
+	fallbackAddr string,
+	denied veil.SNIProviderMask,
+	disableAutoPin bool,
+) veil.SNIServerPolicy {
+	trimmedFallback := strings.TrimSpace(fallbackAddr)
+	if explicit.IsRestricted() || strings.TrimSpace(explicit.FallbackAddr) != "" || explicit.DBVersion != 0 {
+		policy := explicit
+		if policy.DBVersion == 0 {
+			policy.DBVersion = veil.SNIDBVersion
+		}
+		if strings.TrimSpace(policy.FallbackAddr) == "" {
+			policy.FallbackAddr = trimmedFallback
+		}
+		if len(policy.CustomSNIs) == 0 && len(allowedSNIs) > 0 {
+			policy.CustomSNIs = slices.Clone(allowedSNIs)
+		} else {
+			policy.CustomSNIs = slices.Clone(policy.CustomSNIs)
+		}
+		return policy
+	}
+	if classes != 0 || !slots.IsZero() || len(allowedSNIs) > 0 {
+		if classes != 0 && slots.IsZero() && len(allowedSNIs) == 0 {
+			policy := veil.PinClassPolicy(classes, kind, pubSeed, denied)
+			if trimmedFallback != "" {
+				policy.FallbackAddr = trimmedFallback
+			}
+			return policy
+		}
+		policy := veil.SNIServerPolicy{
+			DBVersion:    veil.SNIDBVersion,
+			Classes:      classes,
+			Slots:        slots,
+			CustomSNIs:   slices.Clone(allowedSNIs),
+			FallbackAddr: trimmedFallback,
+		}
+		if policy.FallbackAddr == "" {
+			policy.FallbackAddr = defaultPinnedFallback(policy, kind)
+		}
+		return policy
+	}
+	if !disableAutoPin {
+		policy := veil.AutoPinServerPolicy(pubSeed, kind, denied)
+		if trimmedFallback != "" {
+			policy.FallbackAddr = trimmedFallback
+		}
+		return policy
+	}
+	return veil.SNIServerPolicy{
+		DBVersion:    veil.SNIDBVersion,
+		FallbackAddr: trimmedFallback,
+	}
+}
+
+func defaultPinnedFallback(policy veil.SNIServerPolicy, kind veil.TransportKind) string {
+	for _, host := range policy.CustomSNIs {
+		if profile, ok := veil.LookupSNIProfile(host); ok && profile.MatchesTransport(kind) {
+			return profile.FallbackAddr
+		}
+	}
+	if !policy.Slots.IsZero() {
+		for slot := range uint16(veil.MaxSNISlots) {
+			if !policy.Slots.Has(slot) {
+				continue
+			}
+			if profile, ok := veil.LookupSNISlot(slot); ok && profile.MatchesTransport(kind) {
+				return profile.FallbackAddr
+			}
+		}
+	}
+	return ""
 }
 
 func selectVeilAddressForNetwork(info foundation.NetworkDatabaseRouterInfo, style []byte, mode ntcp2AddressMode, policy dialAddressPolicy, notFoundErr error) (veilAddress, error) {
@@ -1092,7 +1222,7 @@ func selectVeilAddressForNetwork(info foundation.NetworkDatabaseRouterInfo, styl
 }
 
 func parseVeilAddressOptions(mapping foundation.Mapping, policy dialAddressPolicy) (veilAddress, bool) {
-	var host, port, pk, sid, sni, version string
+	var host, port, pk, sid, sni, dv, sc, sb, version string
 	options := mapping.Iterator()
 	for {
 		name, value, ok, err := options.Next()
@@ -1100,12 +1230,18 @@ func parseVeilAddressOptions(mapping foundation.Mapping, policy dialAddressPolic
 			break
 		}
 		switch string(name) {
+		case "dv":
+			dv = string(value)
 		case "host":
 			host = string(value)
 		case "port":
 			port = string(value)
 		case "pk":
 			pk = string(value)
+		case "sb":
+			sb = string(value)
+		case "sc":
+			sc = string(value)
 		case "sid":
 			sid = string(value)
 		case "sni":
@@ -1133,6 +1269,27 @@ func parseVeilAddressOptions(mapping foundation.Mapping, policy dialAddressPolic
 			return veilAddress{}, false
 		}
 		copy(parsed.shortID[:], rawSID)
+	}
+	if dv != "" {
+		parsedDV, dvErr := strconv.ParseUint(strings.TrimSpace(dv), 10, 16)
+		if dvErr != nil || parsedDV == 0 {
+			return veilAddress{}, false
+		}
+		parsed.dbVersion = uint16(parsedDV)
+	}
+	if sc != "" {
+		parsedClasses, scErr := veil.ParseSNIClassMask(sc)
+		if scErr != nil {
+			return veilAddress{}, false
+		}
+		parsed.classes = parsedClasses
+	}
+	if sb != "" {
+		parsedSlots, sbErr := veil.ParseSNISlotBitset(sb)
+		if sbErr != nil {
+			return veilAddress{}, false
+		}
+		parsed.slots = parsedSlots
 	}
 	if sni != "" {
 		for item := range strings.SplitSeq(sni, ",") {

@@ -1,0 +1,774 @@
+package router
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"io"
+	"net"
+	"strconv"
+	"testing"
+	"time"
+
+	"gosuda.org/ivnp/dataplane/internal/transport/veil"
+	dataplanevquic "gosuda.org/ivnp/dataplane/internal/transport/vquic"
+	"gosuda.org/ivnp/foundation"
+)
+
+func veilPolicyOptions(host string, port int, pubKey []byte, sid [veil.ShortIDSize]byte, policy veil.SNIServerPolicy) []transportTestOption {
+	opts := []transportTestOption{
+		{Key: "host", Value: host},
+		{Key: "port", Value: strconv.Itoa(port)},
+		{Key: "pk", Value: foundation.EncodeI2PBase64(pubKey)},
+		{Key: "v", Value: "1"},
+	}
+	if sid != ([veil.ShortIDSize]byte{}) {
+		opts = append(opts, transportTestOption{Key: "sid", Value: veil.FormatShortID(sid)})
+	}
+	if policy.DBVersion != 0 {
+		opts = append(opts, transportTestOption{Key: "dv", Value: strconv.Itoa(int(policy.DBVersion))})
+	}
+	if policy.Classes != 0 {
+		opts = append(opts, transportTestOption{Key: "sc", Value: policy.Classes.FormatHex()})
+	}
+	if !policy.Slots.IsZero() {
+		opts = append(opts, transportTestOption{Key: "sb", Value: policy.Slots.FormatHex()})
+	}
+	return opts
+}
+
+func TestSharedPortMuxTCPMultiNetIDVTLSNTCP2AndFallback(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	now := time.Now().UTC()
+
+	// Mock fallback origin for unauthenticated HTTPS probes on the shared TCP port.
+	fallbackLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fallbackLn.Close()
+	const mockBanner = "HTTP/1.1 200 OK\r\nServer: shared-port-fallback\r\n\r\n"
+	go func() {
+		conn, acceptErr := fallbackLn.Accept()
+		if acceptErr != nil {
+			return
+		}
+		defer conn.Close()
+		buf := make([]byte, 2048)
+		_, _ = conn.Read(buf)
+		_, _ = conn.Write([]byte(mockBanner))
+	}()
+
+	serverMux := NewSharedPortMux(nil)
+	clientMux := NewSharedPortMux(nil)
+	ep := Endpoint{Network: "tcp4", Address: "127.0.0.1:0"}
+
+	// Server keys for 4 contexts sharing ONE OS TCP port.
+	vtls105Key, err := veil.GenerateX25519Key()
+	if err != nil {
+		t.Fatal(err)
+	}
+	vtls106Key, err := veil.GenerateX25519Key()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ntcp2Key, err := veil.GenerateX25519Key()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ntcp105Key, err := veil.GenerateX25519Key()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ntcp2IV, ntcp105IV [16]byte
+	_, _ = rand.Read(ntcp2IV[:])
+	_, _ = rand.Read(ntcp105IV[:])
+	sid105, _ := veil.ParseShortID("1050105010501050")
+	sid106, _ := veil.ParseShortID("1060106010601060")
+
+	srvPeers105V := newTransportTestPeers()
+	srvPeers106V := newTransportTestPeers()
+	srvPeers2N := newTransportTestPeers()
+	srvPeers105N := newTransportTestPeers()
+
+	srvVTLS105, err := NewVTLSManager(VTLSManagerConfig{
+		Peers:         srvPeers105V,
+		StaticPrivate: vtls105Key.Bytes(),
+		ShortID:       sid105,
+		NetworkID:     105,
+		FallbackAddr:  fallbackLn.Addr().String(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srvVTLS106, err := NewVTLSManager(VTLSManagerConfig{
+		Peers:         srvPeers106V,
+		StaticPrivate: vtls106Key.Bytes(),
+		ShortID:       sid106,
+		NetworkID:     106,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srvNTCP2, err := NewNTCP2Manager(NTCP2ManagerConfig{
+		Peers:         srvPeers2N,
+		StaticPrivate: ntcp2Key.Bytes(),
+		StaticIV:      ntcp2IV[:],
+		NetworkID:     2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srvNTCP105, err := NewNTCP2Manager(NTCP2ManagerConfig{
+		Peers:         srvPeers105N,
+		StaticPrivate: ntcp105Key.Bytes(),
+		StaticIV:      ntcp105IV[:],
+		NetworkID:     105,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Bind VTLS 105 first (allocates ephemeral OS port), then attach VTLS 106, NTCP2 2, NTCP2 105 to the same port!
+	lnVTLS105, err := serverMux.ListenStreamRoute(ctx, StreamPortRoute{
+		Endpoint:      ep,
+		ShareGroup:    "tcp-shared",
+		Protocol:      StreamProtocolVTLS,
+		NetworkID:     105,
+		StaticPrivate: vtls105Key.Bytes(),
+		ShortID:       sid105,
+		Fallback:      true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sharedPort := lnVTLS105.Addr().(*net.TCPAddr).Port
+
+	lnVTLS106, err := serverMux.ListenStreamRoute(ctx, StreamPortRoute{
+		Endpoint:      ep,
+		ShareGroup:    "tcp-shared",
+		Protocol:      StreamProtocolVTLS,
+		NetworkID:     106,
+		StaticPrivate: vtls106Key.Bytes(),
+		ShortID:       sid106,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srvLocal2N := newVeilTestLocal(t, 2, []transportTestAddress{{
+		Transport: "NTCP2",
+		Cost:      3,
+		Options: []transportTestOption{
+			{Key: "host", Value: "127.0.0.1"},
+			{Key: "i", Value: foundation.EncodeI2PBase64(ntcp2IV[:])},
+			{Key: "port", Value: strconv.Itoa(sharedPort)},
+			{Key: "s", Value: foundation.EncodeI2PBase64(ntcp2Key.PublicKey().Bytes())},
+			{Key: "v", Value: "2"},
+		},
+	}}, now)
+	srvLocal105N := newVeilTestLocal(t, 105, []transportTestAddress{{
+		Transport: "NTCP2",
+		Cost:      3,
+		Options: []transportTestOption{
+			{Key: "host", Value: "127.0.0.1"},
+			{Key: "i", Value: foundation.EncodeI2PBase64(ntcp105IV[:])},
+			{Key: "port", Value: strconv.Itoa(sharedPort)},
+			{Key: "s", Value: foundation.EncodeI2PBase64(ntcp105Key.PublicKey().Bytes())},
+			{Key: "v", Value: "2"},
+		},
+	}}, now)
+	srvHash2N := srvLocal2N.Hash()
+	srvHash105N := srvLocal105N.Hash()
+
+	lnNTCP2, err := serverMux.ListenStreamRoute(ctx, StreamPortRoute{
+		Endpoint:      ep,
+		ShareGroup:    "tcp-shared",
+		Protocol:      StreamProtocolNTCP2,
+		NetworkID:     2,
+		StaticPrivate: ntcp2Key.Bytes(),
+		RouterHash:    srvHash2N[:],
+		StaticIV:      ntcp2IV[:],
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lnNTCP105, err := serverMux.ListenStreamRoute(ctx, StreamPortRoute{
+		Endpoint:      ep,
+		ShareGroup:    "tcp-shared",
+		Protocol:      StreamProtocolNTCP2,
+		NetworkID:     105,
+		StaticPrivate: ntcp105Key.Bytes(),
+		RouterHash:    srvHash105N[:],
+		StaticIV:      ntcp105IV[:],
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Assert ALL FOUR virtual listeners share the exact same single OS TCP port!
+	for name, ln := range map[string]net.Listener{
+		"VTLS-106":  lnVTLS106,
+		"NTCP2-2":   lnNTCP2,
+		"NTCP2-105": lnNTCP105,
+	} {
+		if got := ln.Addr().(*net.TCPAddr).Port; got != sharedPort {
+			t.Fatalf("%s bound port %d, want shared port %d", name, got, sharedPort)
+		}
+	}
+
+	// Verify auto-pinning produced coherent non-empty class+slot bitsets for both VTLS managers.
+	pol105 := srvVTLS105.EffectiveSNIPolicy()
+	pol106 := srvVTLS106.EffectiveSNIPolicy()
+	if pol105.Classes == 0 || pol105.Slots.IsZero() || pol106.Classes == 0 || pol106.Slots.IsZero() {
+		t.Fatalf("expected auto-pinned SNI policies, got pol105=%+v pol106=%+v", pol105, pol106)
+	}
+
+	srvLocal105V := newVeilTestLocal(t, 105, []transportTestAddress{{
+		Transport: "VTLS",
+		Cost:      4,
+		Options:   veilPolicyOptions("127.0.0.1", sharedPort, vtls105Key.PublicKey().Bytes(), sid105, pol105),
+	}}, now)
+	srvLocal106V := newVeilTestLocal(t, 106, []transportTestAddress{{
+		Transport: "VTLS",
+		Cost:      4,
+		Options:   veilPolicyOptions("127.0.0.1", sharedPort, vtls106Key.PublicKey().Bytes(), sid106, pol106),
+	}}, now)
+
+	gotV105 := make(chan foundation.I2NPMessage, 2)
+	gotV106 := make(chan foundation.I2NPMessage, 2)
+	gotN2 := make(chan foundation.I2NPMessage, 2)
+	gotN105 := make(chan foundation.I2NPMessage, 2)
+
+	if err := srvVTLS105.Start(ctx, TransportBindings{VTLS: lnVTLS105, LocalInfo: srvLocal105V, Clock: WallClock{}, HandleI2NP: func(m foundation.I2NPMessage, _ uint64, _ bool) error { gotV105 <- m; return nil }}); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = srvVTLS105.Close(); _ = srvVTLS105.Wait() }()
+	if err := srvVTLS106.Start(ctx, TransportBindings{VTLS: lnVTLS106, LocalInfo: srvLocal106V, Clock: WallClock{}, HandleI2NP: func(m foundation.I2NPMessage, _ uint64, _ bool) error { gotV106 <- m; return nil }}); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = srvVTLS106.Close(); _ = srvVTLS106.Wait() }()
+	if err := srvNTCP2.Start(ctx, TransportBindings{NTCP2: lnNTCP2, LocalInfo: srvLocal2N, Clock: WallClock{}, HandleI2NP: func(m foundation.I2NPMessage, _ uint64, _ bool) error { gotN2 <- m; return nil }}); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = srvNTCP2.Close(); _ = srvNTCP2.Wait() }()
+	if err := srvNTCP105.Start(ctx, TransportBindings{NTCP2: lnNTCP105, LocalInfo: srvLocal105N, Clock: WallClock{}, HandleI2NP: func(m foundation.I2NPMessage, _ uint64, _ bool) error { gotN105 <- m; return nil }}); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = srvNTCP105.Close(); _ = srvNTCP105.Wait() }()
+
+	// Helper to run an outbound client against the shared TCP port and assert delivery.
+	sendVTLS := func(netID uint8, sid [veil.ShortIDSize]byte, srvLocal *veilTestLocal, ch <-chan foundation.I2NPMessage, msgID uint32, text string) {
+		t.Helper()
+		cKey, _ := veil.GenerateX25519Key()
+		cPeers := newTransportTestPeers()
+		_ = cPeers.AdmitRouterInfo(srvLocal.Snapshot(), uint64(now.UnixMilli()))
+		cLocal := newVeilTestLocal(t, netID, nil, now)
+		cMgr, mgrErr := NewVTLSManager(VTLSManagerConfig{
+			Peers:         cPeers,
+			StaticPrivate: cKey.Bytes(),
+			ShortID:       sid,
+			NetworkID:     netID,
+		})
+		if mgrErr != nil {
+			t.Fatal(mgrErr)
+		}
+		if startErr := cMgr.Start(ctx, TransportBindings{
+			DialStream: clientMux.DialStream,
+			LocalInfo:  cLocal,
+			Clock:      WallClock{},
+			HandleI2NP: func(foundation.I2NPMessage, uint64, bool) error { return nil },
+		}); startErr != nil {
+			t.Fatal(startErr)
+		}
+		defer func() { _ = cMgr.Close(); _ = cMgr.Wait() }()
+		if err := cMgr.EnsureSession(ctx, srvLocal.Hash()); err != nil {
+			t.Fatalf("VTLS netId=%d EnsureSession: %v", netID, err)
+		}
+		exp := uint64(time.Now().Add(time.Minute).UnixMilli())
+		if err := cMgr.Send(ctx, srvLocal.Hash(), foundation.I2NPMessage{
+			Header:  foundation.I2NPHeader{Type: foundation.I2NPData, ID: msgID, Expiration: exp},
+			Payload: []byte(text),
+		}); err != nil {
+			t.Fatalf("VTLS netId=%d Send: %v", netID, err)
+		}
+		select {
+		case got := <-ch:
+			if got.Header.ID != msgID || string(got.Payload) != text {
+				t.Fatalf("VTLS netId=%d mismatch: id=%d payload=%q", netID, got.Header.ID, string(got.Payload))
+			}
+		case <-ctx.Done():
+			t.Fatalf("timed out waiting for VTLS netId=%d message", netID)
+		}
+	}
+
+	sendNTCP2 := func(netID uint8, srvLocal *veilTestLocal, ch <-chan foundation.I2NPMessage, msgID uint32, text string) {
+		t.Helper()
+		cKey, _ := veil.GenerateX25519Key()
+		var cIV [16]byte
+		_, _ = rand.Read(cIV[:])
+		cPeers := newTransportTestPeers()
+		_ = cPeers.AdmitRouterInfo(srvLocal.Snapshot(), uint64(now.UnixMilli()))
+		cLocal := newVeilTestLocal(t, netID, []transportTestAddress{{
+			Transport: "NTCP2",
+			Cost:      3,
+			Options: []transportTestOption{
+				{Key: "caps", Value: "4"},
+				{Key: "i", Value: foundation.EncodeI2PBase64(cIV[:])},
+				{Key: "s", Value: foundation.EncodeI2PBase64(cKey.PublicKey().Bytes())},
+				{Key: "v", Value: "2"},
+			},
+		}}, now)
+		cMgr, mgrErr := NewNTCP2Manager(NTCP2ManagerConfig{
+			Peers:         cPeers,
+			StaticPrivate: cKey.Bytes(),
+			StaticIV:      cIV[:],
+			NetworkID:     netID,
+		})
+		if mgrErr != nil {
+			t.Fatal(mgrErr)
+		}
+		if startErr := cMgr.Start(ctx, TransportBindings{
+			DialStream: clientMux.DialStream,
+			LocalInfo:  cLocal,
+			Clock:      WallClock{},
+			HandleI2NP: func(foundation.I2NPMessage, uint64, bool) error { return nil },
+		}); startErr != nil {
+			t.Fatal(startErr)
+		}
+		defer func() { _ = cMgr.Close(); _ = cMgr.Wait() }()
+		if err := cMgr.EnsureSession(ctx, srvLocal.Hash()); err != nil {
+			t.Fatalf("NTCP2 netId=%d EnsureSession: %v", netID, err)
+		}
+		exp := uint64(time.Now().Add(time.Minute).UnixMilli())
+		if err := cMgr.Send(ctx, srvLocal.Hash(), foundation.I2NPMessage{
+			Header:  foundation.I2NPHeader{Type: foundation.I2NPData, ID: msgID, Expiration: exp},
+			Payload: []byte(text),
+		}); err != nil {
+			t.Fatalf("NTCP2 netId=%d Send: %v", netID, err)
+		}
+		select {
+		case got := <-ch:
+			if got.Header.ID != msgID || string(got.Payload) != text {
+				t.Fatalf("NTCP2 netId=%d mismatch: id=%d payload=%q", netID, got.Header.ID, string(got.Payload))
+			}
+		case <-ctx.Done():
+			t.Fatalf("timed out waiting for NTCP2 netId=%d message", netID)
+		}
+	}
+
+	// All 4 contexts demultiplex on the single TCP port!
+	sendVTLS(105, sid105, srvLocal105V, gotV105, 1051, "vtls-net-105")
+	sendVTLS(106, sid106, srvLocal106V, gotV106, 1061, "vtls-net-106")
+	sendNTCP2(2, srvLocal2N, gotN2, 2001, "ntcp2-net-2")
+	sendNTCP2(105, srvLocal105N, gotN105, 1052, "ntcp2-net-105")
+
+	// Unauthenticated TLS probe on the exact same TCP port hits VTLS fallback cleanly!
+	probeConn, err := net.DialTimeout("tcp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(sharedPort)), 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer probeConn.Close()
+	_ = probeConn.SetDeadline(time.Now().Add(3 * time.Second))
+	var fakeRand, fakeKey [32]byte
+	_, _ = rand.Read(fakeRand[:])
+	_, _ = rand.Read(fakeKey[:])
+	probeCH, err := veil.BuildClientHello(veil.ClientHelloParams{
+		SNI:             "swcdn.apple.com",
+		ALPN:            []string{"h2"},
+		Random:          fakeRand,
+		LegacySessionID: fakeRand[:],
+		KeyShareX25519:  fakeKey,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := append([]byte{veil.TLSRecordHandshake, 0x03, 0x01, byte(len(probeCH) >> 8), byte(len(probeCH))}, probeCH...)
+	if _, err := probeConn.Write(rec); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := io.ReadAll(probeConn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(resp) != mockBanner {
+		t.Fatalf("shared-port TCP probe got %q, want %q", string(resp), mockBanner)
+	}
+}
+
+func TestSharedPortMuxUDPMultiNetIDVQUICSSU2AndFallback(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	now := time.Now().UTC()
+
+	// Mock HTTP/3 fallback server for unauthenticated QUIC probes on B's shared UDP port.
+	fallbackUDP, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fallbackUDP.Close()
+	const mockH3Resp = "shared-udp-http3-fallback"
+	go func() {
+		buf := make([]byte, 2048)
+		n, remote, readErr := fallbackUDP.ReadFromUDP(buf)
+		if readErr == nil && n >= dataplanevquic.MinInitialBytes {
+			_, _ = fallbackUDP.WriteToUDP([]byte(mockH3Resp), remote)
+		}
+	}()
+
+	// BOTH side A and side B share ONE single UDP port across all 4 (protocol, netId) pairs,
+	// exercising exact-same-4-tuple demultiplexing!
+	muxA := NewSharedPortMux(nil)
+	muxB := NewSharedPortMux(nil)
+	ep := Endpoint{Network: "udp4", Address: "127.0.0.1:0"}
+
+	type udpNodeSet struct {
+		vquic105  *VQUICManager
+		vquic106  *VQUICManager
+		ssu2      *SSU2Manager
+		ssu105    *SSU2Manager
+		locV105   *veilTestLocal
+		locV106   *veilTestLocal
+		locS2     *veilTestLocal
+		locS105   *veilTestLocal
+		peersV105 *transportTestPeers
+		peersV106 *transportTestPeers
+		peersS2   *transportTestPeers
+		peersS105 *transportTestPeers
+		gotV105   chan foundation.I2NPMessage
+		gotV106   chan foundation.I2NPMessage
+		gotS2     chan foundation.I2NPMessage
+		gotS105   chan foundation.I2NPMessage
+		port      int
+		closeAll  func()
+	}
+
+	sid105, _ := veil.ParseShortID("a5a5a5a5a5a5a5a5")
+	sid106, _ := veil.ParseShortID("b6b6b6b6b6b6b6b6")
+
+	buildSide := func(mux *SharedPortMux, fallbackAddr string) *udpNodeSet {
+		v105Key, _ := veil.GenerateX25519Key()
+		v106Key, _ := veil.GenerateX25519Key()
+		s2Key, _ := veil.GenerateX25519Key()
+		s105Key, _ := veil.GenerateX25519Key()
+		var s2Intro, s105Intro [32]byte
+		_, _ = rand.Read(s2Intro[:])
+		_, _ = rand.Read(s105Intro[:])
+
+		pV105 := newTransportTestPeers()
+		pV106 := newTransportTestPeers()
+		pS2 := newTransportTestPeers()
+		pS105 := newTransportTestPeers()
+
+		mgrV105, err := NewVQUICManager(VQUICManagerConfig{
+			Peers:         pV105,
+			StaticPrivate: v105Key.Bytes(),
+			ShortID:       sid105,
+			NetworkID:     105,
+			FallbackAddr:  fallbackAddr,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		mgrV106, err := NewVQUICManager(VQUICManagerConfig{
+			Peers:         pV106,
+			StaticPrivate: v106Key.Bytes(),
+			ShortID:       sid106,
+			NetworkID:     106,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		mgrS2, err := NewSSU2Manager(SSU2ManagerConfig{
+			Peers:                 pS2,
+			StaticPrivate:         s2Key.Bytes(),
+			IntroKey:              s2Intro[:],
+			NetworkID:             2,
+			DisableIntroducers:    true,
+			DisableRelayGrants:    true,
+			DisablePeerTestHelper: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		mgrS105, err := NewSSU2Manager(SSU2ManagerConfig{
+			Peers:                 pS105,
+			StaticPrivate:         s105Key.Bytes(),
+			IntroKey:              s105Intro[:],
+			NetworkID:             105,
+			DisableIntroducers:    true,
+			DisableRelayGrants:    true,
+			DisablePeerTestHelper: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		sockV105, err := mux.ListenUDPRoute(ctx, UDPPortRoute{
+			Endpoint:      ep,
+			ShareGroup:    "udp-shared",
+			Protocol:      UDPProtocolVQUIC,
+			NetworkID:     105,
+			StaticPrivate: v105Key.Bytes(),
+			ShortID:       sid105,
+			Fallback:      true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		port := sockV105.LocalAddr().(*net.UDPAddr).Port
+
+		sockV106, err := mux.ListenUDPRoute(ctx, UDPPortRoute{
+			Endpoint:      ep,
+			ShareGroup:    "udp-shared",
+			Protocol:      UDPProtocolVQUIC,
+			NetworkID:     106,
+			StaticPrivate: v106Key.Bytes(),
+			ShortID:       sid106,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sockS2, err := mux.ListenUDPRoute(ctx, UDPPortRoute{
+			Endpoint:    ep,
+			ShareGroup:  "udp-shared",
+			Protocol:    UDPProtocolSSU2,
+			NetworkID:   2,
+			MatchPacket: mgrS2.MatchInboundPacket,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sockS105, err := mux.ListenUDPRoute(ctx, UDPPortRoute{
+			Endpoint:    ep,
+			ShareGroup:  "udp-shared",
+			Protocol:    UDPProtocolSSU2,
+			NetworkID:   105,
+			MatchPacket: mgrS105.MatchInboundPacket,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		for name, sock := range map[string]UDPSocket{"VQUIC-106": sockV106, "SSU2-2": sockS2, "SSU2-105": sockS105} {
+			if got := sock.LocalAddr().(*net.UDPAddr).Port; got != port {
+				t.Fatalf("%s bound UDP port %d, want shared port %d", name, got, port)
+			}
+		}
+
+		locV105 := newVeilTestLocal(t, 105, []transportTestAddress{{
+			Transport: "VQUIC",
+			Cost:      3,
+			Options:   veilPolicyOptions("127.0.0.1", port, v105Key.PublicKey().Bytes(), sid105, mgrV105.EffectiveSNIPolicy()),
+		}}, now)
+		locV106 := newVeilTestLocal(t, 106, []transportTestAddress{{
+			Transport: "VQUIC",
+			Cost:      3,
+			Options:   veilPolicyOptions("127.0.0.1", port, v106Key.PublicKey().Bytes(), sid106, mgrV106.EffectiveSNIPolicy()),
+		}}, now)
+		locS2 := newVeilTestLocal(t, 2, []transportTestAddress{{
+			Transport: "SSU2",
+			Cost:      5,
+			Options: []transportTestOption{
+				{Key: "host", Value: "127.0.0.1"},
+				{Key: "i", Value: foundation.EncodeI2PBase64(s2Intro[:])},
+				{Key: "port", Value: strconv.Itoa(port)},
+				{Key: "s", Value: foundation.EncodeI2PBase64(s2Key.PublicKey().Bytes())},
+				{Key: "v", Value: "2"},
+			},
+		}}, now)
+		locS105 := newVeilTestLocal(t, 105, []transportTestAddress{{
+			Transport: "SSU2",
+			Cost:      5,
+			Options: []transportTestOption{
+				{Key: "host", Value: "127.0.0.1"},
+				{Key: "i", Value: foundation.EncodeI2PBase64(s105Intro[:])},
+				{Key: "port", Value: strconv.Itoa(port)},
+				{Key: "s", Value: foundation.EncodeI2PBase64(s105Key.PublicKey().Bytes())},
+				{Key: "v", Value: "2"},
+			},
+		}}, now)
+
+		gotV105 := make(chan foundation.I2NPMessage, 4)
+		gotV106 := make(chan foundation.I2NPMessage, 4)
+		gotS2 := make(chan foundation.I2NPMessage, 4)
+		gotS105 := make(chan foundation.I2NPMessage, 4)
+
+		if err := mgrV105.Start(ctx, TransportBindings{VQUIC: sockV105, LocalInfo: locV105, Clock: WallClock{}, HandleI2NP: func(m foundation.I2NPMessage, _ uint64, _ bool) error { gotV105 <- m; return nil }}); err != nil {
+			t.Fatal(err)
+		}
+		if err := mgrV106.Start(ctx, TransportBindings{VQUIC: sockV106, LocalInfo: locV106, Clock: WallClock{}, HandleI2NP: func(m foundation.I2NPMessage, _ uint64, _ bool) error { gotV106 <- m; return nil }}); err != nil {
+			t.Fatal(err)
+		}
+		if err := mgrS2.Start(ctx, TransportBindings{
+			SSU2:      sockS2,
+			LocalInfo: locS2,
+			Clock:     WallClock{},
+			HandleI2NPContext: func(_ context.Context, _ foundation.Hash, m foundation.I2NPMessage, _ uint64, _ bool) error {
+				gotS2 <- m
+				return nil
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := mgrS105.Start(ctx, TransportBindings{
+			SSU2:      sockS105,
+			LocalInfo: locS105,
+			Clock:     WallClock{},
+			HandleI2NPContext: func(_ context.Context, _ foundation.Hash, m foundation.I2NPMessage, _ uint64, _ bool) error {
+				gotS105 <- m
+				return nil
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		return &udpNodeSet{
+			vquic105:  mgrV105,
+			vquic106:  mgrV106,
+			ssu2:      mgrS2,
+			ssu105:    mgrS105,
+			locV105:   locV105,
+			locV106:   locV106,
+			locS2:     locS2,
+			locS105:   locS105,
+			peersV105: pV105,
+			peersV106: pV106,
+			peersS2:   pS2,
+			peersS105: pS105,
+			gotV105:   gotV105,
+			gotV106:   gotV106,
+			gotS2:     gotS2,
+			gotS105:   gotS105,
+			port:      port,
+			closeAll: func() {
+				_ = mgrV105.Close()
+				_ = mgrV106.Close()
+				_ = mgrS2.Close()
+				_ = mgrS105.Close()
+				_ = mgrV105.Wait()
+				_ = mgrV106.Wait()
+				_ = mgrS2.Wait()
+				_ = mgrS105.Wait()
+			},
+		}
+	}
+
+	sideA := buildSide(muxA, "")
+	defer sideA.closeAll()
+	sideB := buildSide(muxB, fallbackUDP.LocalAddr().String())
+	defer sideB.closeAll()
+
+	// Cross-seed matching peer RouterInfos for all 4 isolated contexts.
+	nowMs := uint64(now.UnixMilli())
+	_ = sideA.peersV105.AdmitRouterInfo(sideB.locV105.Snapshot(), nowMs)
+	_ = sideB.peersV105.AdmitRouterInfo(sideA.locV105.Snapshot(), nowMs)
+	_ = sideA.peersV106.AdmitRouterInfo(sideB.locV106.Snapshot(), nowMs)
+	_ = sideB.peersV106.AdmitRouterInfo(sideA.locV106.Snapshot(), nowMs)
+	_ = sideA.peersS2.AdmitRouterInfo(sideB.locS2.Snapshot(), nowMs)
+	_ = sideB.peersS2.AdmitRouterInfo(sideA.locS2.Snapshot(), nowMs)
+	_ = sideA.peersS105.AdmitRouterInfo(sideB.locS105.Snapshot(), nowMs)
+	_ = sideB.peersS105.AdmitRouterInfo(sideA.locS105.Snapshot(), nowMs)
+
+	exchange := func(label string, mgrA, mgrB SessionProvider, hashA, hashB foundation.Hash, chA, chB <-chan foundation.I2NPMessage, id uint32) {
+		t.Helper()
+		type ensurer interface {
+			EnsureSession(context.Context, foundation.Hash) error
+			Send(context.Context, foundation.Hash, foundation.I2NPMessage) error
+		}
+		a := mgrA.(ensurer)
+		b := mgrB.(ensurer)
+		if err := a.EnsureSession(ctx, hashB); err != nil {
+			t.Fatalf("%s EnsureSession A->B: %v", label, err)
+		}
+		exp := uint64(time.Now().Add(time.Minute).UnixMilli())
+		reqBody := []byte(label + "-req")
+		if err := a.Send(ctx, hashB, foundation.I2NPMessage{
+			Header:  foundation.I2NPHeader{Type: foundation.I2NPData, ID: id, Expiration: exp},
+			Payload: reqBody,
+		}); err != nil {
+			t.Fatalf("%s Send A->B: %v", label, err)
+		}
+		select {
+		case got := <-chB:
+			if got.Header.ID != id || !bytes.Equal(got.Payload, reqBody) {
+				t.Fatalf("%s B got wrong msg: id=%d body=%q", label, got.Header.ID, string(got.Payload))
+			}
+		case <-ctx.Done():
+			t.Fatalf("%s timed out waiting at B", label)
+		}
+		repBody := []byte(label + "-rep")
+		if err := b.Send(ctx, hashA, foundation.I2NPMessage{
+			Header:  foundation.I2NPHeader{Type: foundation.I2NPData, ID: id + 1, Expiration: exp},
+			Payload: repBody,
+		}); err != nil {
+			t.Fatalf("%s Send B->A: %v", label, err)
+		}
+		select {
+		case got := <-chA:
+			if got.Header.ID != id+1 || !bytes.Equal(got.Payload, repBody) {
+				t.Fatalf("%s A got wrong reply: id=%d body=%q", label, got.Header.ID, string(got.Payload))
+			}
+		case <-ctx.Done():
+			t.Fatalf("%s timed out waiting at A", label)
+		}
+	}
+
+	// All 4 contexts exchange bidirectional I2NP messages over ONE single 4-tuple (A:portA <-> B:portB)!
+	exchange("VQUIC-105", sideA.vquic105, sideB.vquic105, sideA.locV105.Hash(), sideB.locV105.Hash(), sideA.gotV105, sideB.gotV105, 5105)
+	exchange("VQUIC-106", sideA.vquic106, sideB.vquic106, sideA.locV106.Hash(), sideB.locV106.Hash(), sideA.gotV106, sideB.gotV106, 5106)
+	exchange("SSU2-2", sideA.ssu2, sideB.ssu2, sideA.locS2.Hash(), sideB.locS2.Hash(), sideA.gotS2, sideB.gotS2, 5002)
+	exchange("SSU2-105", sideA.ssu105, sideB.ssu105, sideA.locS105.Hash(), sideB.locS105.Hash(), sideA.gotS105, sideB.gotS105, 5205)
+
+	// Unauthenticated QUIC Initial probe sent to B's exact same shared UDP port hits fallback!
+	probeSock, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer probeSock.Close()
+	_ = probeSock.SetDeadline(time.Now().Add(3 * time.Second))
+	var probeDCID, probeSCID [dataplanevquic.ConnIDLen]byte
+	var probeRand, probeKey [32]byte
+	_, _ = rand.Read(probeDCID[:])
+	_, _ = rand.Read(probeSCID[:])
+	_, _ = rand.Read(probeRand[:])
+	_, _ = rand.Read(probeKey[:])
+	probeCH, err := veil.BuildClientHello(veil.ClientHelloParams{
+		SNI:            "cdn.kernel.org",
+		ALPN:           []string{"h3"},
+		Random:         probeRand,
+		KeyShareX25519: probeKey,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cInit, _, err := dataplanevquic.DeriveInitialCiphers(probeDCID[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cInit.Wipe()
+	probeInitial, err := dataplanevquic.BuildLongHeaderPacket(
+		dataplanevquic.PacketTypeInitial,
+		probeDCID[:],
+		probeSCID[:],
+		nil,
+		0,
+		dataplanevquic.AppendCryptoFrame(nil, 0, probeCH),
+		cInit,
+		dataplanevquic.MinInitialBytes,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := probeSock.WriteToUDP(probeInitial, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: sideB.port}); err != nil {
+		t.Fatal(err)
+	}
+	respBuf := make([]byte, 512)
+	n, _, err := probeSock.ReadFromUDP(respBuf)
+	if err != nil {
+		t.Fatalf("shared-port UDP fallback read: %v", err)
+	}
+	if string(respBuf[:n]) != mockH3Resp {
+		t.Fatalf("shared-port UDP fallback got %q, want %q", string(respBuf[:n]), mockH3Resp)
+	}
+}
