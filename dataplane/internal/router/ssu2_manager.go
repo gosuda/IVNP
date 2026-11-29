@@ -2670,6 +2670,51 @@ func (m *SSU2Manager) retransmitAndNextDue(session *ssu2TransportSession, now ti
 	}
 }
 
+// MatchInboundPacket reports whether packet received from remote belongs to
+// this SSU2Manager (outbound Retry/SessionCreated, established or half-open
+// session, inbound SessionRequest, or out-of-session TokenRequest/PeerTest/HolePunch).
+// It never mutates packet and is safe for concurrent use by a shared-port UDP muxer.
+//
+// +checklocksexclude:m.mu
+func (m *SSU2Manager) MatchInboundPacket(packet []byte, remote netip.AddrPort) bool {
+	if m == nil || len(packet) < dataplanessu2.MinPacketLen || len(packet) > dataplanessu2.MaxIPv4PacketLen {
+		return false
+	}
+	endpoint := netip.AddrPortFrom(remote.Addr().Unmap(), remote.Port())
+	m.mu.RLock()
+	outbound := m.outboundAddr[endpoint]
+	var outboundIntro [32]byte
+	var outboundSourceID uint64
+	hasOutbound := outbound != nil
+	if hasOutbound {
+		outboundIntro = outbound.address.intro
+		outboundSourceID = outbound.sourceID
+	}
+	m.mu.RUnlock()
+	if hasOutbound {
+		if destID, err := dataplanessu2.PeekDestinationID(packet, outboundIntro[:]); err == nil && destID == outboundSourceID {
+			return true
+		}
+	}
+	if !m.outboundOnly {
+		if _, err := dataplanessu2.PeekSessionRequest(packet, m.introKey, m.networkID); err == nil {
+			return true
+		}
+	}
+	if destinationID, err := dataplanessu2.PeekDestinationID(packet, m.introKey); err == nil {
+		m.mu.RLock()
+		matched := (!m.outboundOnly && m.inbound[destinationID] != nil) || m.sessionsByID[destinationID] != nil
+		m.mu.RUnlock()
+		if matched {
+			return true
+		}
+	}
+	if !m.outboundOnly {
+		return dataplanessu2.PeekOutOfSession(packet, m.introKey, m.networkID)
+	}
+	return false
+}
+
 func (m *SSU2Manager) handlePacket(packet []byte, remote netip.AddrPort) {
 	// A retry or SessionCreated is address-bound to a single local pending
 	// connection and is the only inbound class whose first header key is remote.

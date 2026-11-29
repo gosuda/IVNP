@@ -567,9 +567,11 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 	}
 	registry.SetBootstrapStage(1)
 	sockets := options.SocketRuntime
-	if sockets ==
-		nil {
+	if sockets == nil {
 		sockets = &dataplane.RouterNativeSocketRuntime{}
+	}
+	if _, alreadyShared := sockets.(dataplane.RouterSharedPortSocketRuntime); !alreadyShared && needsSingleContextSharedPortMux(cfg) {
+		sockets = dataplane.RouterNewSharedPortMux(sockets)
 	}
 
 	var store *state.SecureStateStore
@@ -888,45 +890,22 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 	if err := ensureVeilBundleKeys(&bundle, cfg); err != nil {
 		return nil, err
 	}
-	staticAddresses, err := newStaticAddressPublisher(cfg, bundle)
 	defer func() {
 		if !keepBundle {
 			localInfo.ReleaseSensitive()
 		}
 	}()
-	if err != nil {
-		return nil, err
-	}
-	var addresses router.AddressPublisher = staticAddresses
-	if !options.Embedded {
-		addresses = newNATMappingPublisherAll(
-			staticAddresses,
-			configTransports{
-				ntcp2: automaticTransportConfig(cfg.NTCP2),
-				ssu2:  automaticTransportConfig(cfg.SSU2),
-				vtls:  automaticTransportConfig(cfg.VTLS),
-				vquic: automaticTransportConfig(cfg.VQUIC),
-			},
-			cfg.NAT.NATPMPEndpoint,
-			cfg.NAT.UPnPEndpoint,
-			localInfo,
-			logger,
-		)
-	}
-	if publisher, ok := addresses.(*natMappingPublisher); ok && options.NAT != nil {
-		publisher.newNATPMP = options.NAT.NewNATPMP
-		publisher.upnp = options.NAT.UPnP()
-		publisher.prefixes = options.NAT.Prefixes
-		publisher.route = options.NAT.Route
-		if retry := options.NAT.RetryInterval(); retry > 0 {
-			publisher.retryInterval = retry
-		}
-		publisher.wait = options.NAT.Wait
-	}
 	var ntcp dataplane.RouterTransportManager
 	var ssu dataplane.RouterTransportManager
+	var ssuConcrete *dataplane.RouterSSU2Manager
 	var vtlsMgr dataplane.RouterTransportManager
 	var vquicMgr dataplane.RouterTransportManager
+	var vtlsPolicy dataplane.VeilSNIServerPolicy
+	var vquicPolicy dataplane.VeilSNIServerPolicy
+	var vtlsKey []byte
+	var vtlsSID [dataplane.VeilShortIDSize]byte
+	var vquicKey []byte
+	var vquicSID [dataplane.VeilShortIDSize]byte
 	closeNativeTransports := func() error {
 		var result error
 		for _, mgr := range []dataplane.RouterTransportManager{ntcp, ssu, vtlsMgr, vquicMgr} {
@@ -964,7 +943,7 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 	var warmTokenPeers []foundation.Hash
 	if cfg.SSU2.Enabled {
 		disableSSU2Helpers := !cfg.Router.Transit || cfg.SSU2.OutboundOnly
-		ssu, err = dataplane.RouterNewSSU2Manager(dataplane.RouterSSU2ManagerConfig{
+		ssuConcrete, err = dataplane.RouterNewSSU2Manager(dataplane.RouterSSU2ManagerConfig{
 			Peers: router.NewTransportPeerSource(database), StaticPrivate: bundle.SSU2StaticPrivate, IntroKey: bundle.SSU2IntroKey,
 			NetworkID: uint8(cfg.Network.ID), IdleTimeout: cfg.SSU2.IdleTimeout, Keepalive: cfg.SSU2.Keepalive,
 			MaxSessions: cfg.SSU2.MaxSessions, PanicReporter: reporter, Metrics: registry, Logger: logger,
@@ -984,6 +963,7 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 		if err != nil {
 			return nil, err
 		}
+		ssu = ssuConcrete
 		if netdbStateDir != "" {
 			if cache, ok := ssu.(router.SSU2TokenCache); ok {
 				ssu2TokenCache = cache
@@ -1011,18 +991,27 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 		if cfg.Network.ID == 2 || cfg.Network.Profile == state.ConfigurationNetworkProfilePublic {
 			return nil, state.ConfigurationErrInvalidOperating
 		}
-		vtlsKey, vtlsSID, veilErr := resolveVeilCredentials(bundle.VTLSStaticPrivate, bundle.VTLSShortID, cfg.VTLS.ShortID)
+		var veilErr error
+		vtlsKey, vtlsSID, veilErr = resolveVeilCredentials(bundle.VTLSStaticPrivate, bundle.VTLSShortID, cfg.VTLS.ShortID)
 		if veilErr != nil {
 			return nil, veilErr
 		}
-		vtlsMgr, err = dataplane.RouterNewVTLSManager(dataplane.RouterVTLSManagerConfig{
+		vtlsSlots, slotErr := dataplane.VeilParseSNISlotBitset(cfg.VTLS.SNISlots)
+		if slotErr != nil {
+			return nil, state.ConfigurationErrInvalidOperating
+		}
+		vtlsConcrete, mgrErr := dataplane.RouterNewVTLSManager(dataplane.RouterVTLSManagerConfig{
 			Peers:                      router.NewTransportPeerSource(database),
 			StaticPrivate:              vtlsKey,
 			ShortID:                    vtlsSID,
 			NetworkID:                  uint8(cfg.Network.ID),
+			SNIClasses:                 dataplane.VeilSNIClassMask(cfg.VTLS.SNIClasses),
+			SNISlots:                   vtlsSlots,
 			AllowedSNIs:                cfg.VTLS.SNIs,
+			DeniedProviders:            dataplane.VeilSNIProviderMask(cfg.VTLS.DeniedProviders),
+			AllowMITMBypass:            cfg.VTLS.AllowMITMBypass,
+			DisableAutoPin:             cfg.VTLS.DisableAutoPin,
 			FallbackAddr:               cfg.VTLS.FallbackAddr,
-			ExcludeGoogle:              cfg.VTLS.ExcludeGoogle,
 			IdleTimeout:                cfg.VTLS.IdleTimeout,
 			Keepalive:                  cfg.VTLS.Keepalive,
 			MaxSessions:                cfg.VTLS.MaxSessions,
@@ -1032,26 +1021,37 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 			AdmitPeer:                  options.PeerAdmission,
 			RequirePublicPeerAddresses: requirePublicPeerAddresses(cfg.Network),
 		})
-		if err != nil {
-			return nil, err
+		if mgrErr != nil {
+			return nil, mgrErr
 		}
+		vtlsMgr = vtlsConcrete
+		vtlsPolicy = vtlsConcrete.EffectiveSNIPolicy()
 	}
 	if cfg.VQUIC.Enabled {
 		if cfg.Network.ID == 2 || cfg.Network.Profile == state.ConfigurationNetworkProfilePublic {
 			return nil, state.ConfigurationErrInvalidOperating
 		}
-		vquicKey, vquicSID, veilErr := resolveVeilCredentials(bundle.VQUICStaticPrivate, bundle.VQUICShortID, cfg.VQUIC.ShortID)
+		var veilErr error
+		vquicKey, vquicSID, veilErr = resolveVeilCredentials(bundle.VQUICStaticPrivate, bundle.VQUICShortID, cfg.VQUIC.ShortID)
 		if veilErr != nil {
 			return nil, veilErr
 		}
-		vquicMgr, err = dataplane.RouterNewVQUICManager(dataplane.RouterVQUICManagerConfig{
+		vquicSlots, slotErr := dataplane.VeilParseSNISlotBitset(cfg.VQUIC.SNISlots)
+		if slotErr != nil {
+			return nil, state.ConfigurationErrInvalidOperating
+		}
+		vquicConcrete, mgrErr := dataplane.RouterNewVQUICManager(dataplane.RouterVQUICManagerConfig{
 			Peers:                      router.NewTransportPeerSource(database),
 			StaticPrivate:              vquicKey,
 			ShortID:                    vquicSID,
 			NetworkID:                  uint8(cfg.Network.ID),
+			SNIClasses:                 dataplane.VeilSNIClassMask(cfg.VQUIC.SNIClasses),
+			SNISlots:                   vquicSlots,
 			AllowedSNIs:                cfg.VQUIC.SNIs,
+			DeniedProviders:            dataplane.VeilSNIProviderMask(cfg.VQUIC.DeniedProviders),
+			AllowMITMBypass:            cfg.VQUIC.AllowMITMBypass,
+			DisableAutoPin:             cfg.VQUIC.DisableAutoPin,
 			FallbackAddr:               cfg.VQUIC.FallbackAddr,
-			ExcludeGoogle:              cfg.VQUIC.ExcludeGoogle,
 			IdleTimeout:                cfg.VQUIC.IdleTimeout,
 			Keepalive:                  cfg.VQUIC.Keepalive,
 			MaxSessions:                cfg.VQUIC.MaxSessions,
@@ -1062,9 +1062,41 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 			AdmitPeer:                  options.PeerAdmission,
 			RequirePublicPeerAddresses: requirePublicPeerAddresses(cfg.Network),
 		})
-		if err != nil {
-			return nil, err
+		if mgrErr != nil {
+			return nil, mgrErr
 		}
+		vquicMgr = vquicConcrete
+		vquicPolicy = vquicConcrete.EffectiveSNIPolicy()
+	}
+	staticAddresses, err := newStaticAddressPublisherWithPolicies(cfg, bundle, vtlsPolicy, vquicPolicy)
+	if err != nil {
+		return nil, err
+	}
+	var addresses router.AddressPublisher = embeddedSocketAddressPublisher{base: staticAddresses, cfg: cfg, localInfo: localInfo}
+	if !options.Embedded {
+		addresses = newNATMappingPublisherAll(
+			staticAddresses,
+			configTransports{
+				ntcp2: automaticTransportConfig(cfg.NTCP2),
+				ssu2:  automaticTransportConfig(cfg.SSU2),
+				vtls:  automaticTransportConfig(cfg.VTLS),
+				vquic: automaticTransportConfig(cfg.VQUIC),
+			},
+			cfg.NAT.NATPMPEndpoint,
+			cfg.NAT.UPnPEndpoint,
+			localInfo,
+			logger,
+		)
+	}
+	if publisher, ok := addresses.(*natMappingPublisher); ok && options.NAT != nil {
+		publisher.newNATPMP = options.NAT.NewNATPMP
+		publisher.upnp = options.NAT.UPnP()
+		publisher.prefixes = options.NAT.Prefixes
+		publisher.route = options.NAT.Route
+		if retry := options.NAT.RetryInterval(); retry > 0 {
+			publisher.retryInterval = retry
+		}
+		publisher.wait = options.NAT.Wait
 	}
 	allowUnknownTransports := options.Transport != nil
 	var mux dataplane.RouterTransportManager
@@ -1434,15 +1466,65 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 	if err != nil {
 		return nil, err
 	}
+	var ntcp2Route *dataplane.RouterStreamPortRoute
+	if ep := ntcp2Endpoint(cfg.NTCP2); ep.Network != "" {
+		ntcp2Route = &dataplane.RouterStreamPortRoute{
+			Endpoint:      ep,
+			ShareGroup:    transportShareGroup(cfg.NTCP2, "tcp-shared"),
+			Protocol:      dataplane.RouterStreamProtocolNTCP2,
+			NetworkID:     uint8(cfg.Network.ID),
+			StaticPrivate: append([]byte(nil), bundle.NTCP2StaticPrivate...),
+			RouterHash:    append([]byte(nil), bundle.Router.Hash[:]...),
+			StaticIV:      append([]byte(nil), bundle.NTCP2StaticIV...),
+		}
+	}
+	var vtlsRoute *dataplane.RouterStreamPortRoute
+	if ep := ntcp2Endpoint(cfg.VTLS); ep.Network != "" {
+		vtlsRoute = &dataplane.RouterStreamPortRoute{
+			Endpoint:      ep,
+			ShareGroup:    transportShareGroup(cfg.VTLS, "tcp-shared"),
+			Protocol:      dataplane.RouterStreamProtocolVTLS,
+			NetworkID:     uint8(cfg.Network.ID),
+			StaticPrivate: append([]byte(nil), vtlsKey...),
+			ShortID:       vtlsSID,
+			Fallback:      true,
+		}
+	}
+	var ssu2Route *dataplane.RouterUDPPortRoute
+	if ep := ssu2Endpoint(cfg.SSU2, cfg.Network); ep.Network != "" && !cfg.SSU2.OutboundOnly && ssuConcrete != nil {
+		ssu2Route = &dataplane.RouterUDPPortRoute{
+			Endpoint:    ep,
+			ShareGroup:  transportShareGroup(cfg.SSU2, "udp-shared"),
+			Protocol:    dataplane.RouterUDPProtocolSSU2,
+			NetworkID:   uint8(cfg.Network.ID),
+			MatchPacket: ssuConcrete.MatchInboundPacket,
+		}
+	}
+	var vquicRoute *dataplane.RouterUDPPortRoute
+	if ep := ssu2Endpoint(cfg.VQUIC, cfg.Network); ep.Network != "" && !cfg.VQUIC.OutboundOnly {
+		vquicRoute = &dataplane.RouterUDPPortRoute{
+			Endpoint:      ep,
+			ShareGroup:    transportShareGroup(cfg.VQUIC, "udp-shared"),
+			Protocol:      dataplane.RouterUDPProtocolVQUIC,
+			NetworkID:     uint8(cfg.Network.ID),
+			StaticPrivate: append([]byte(nil), vquicKey...),
+			ShortID:       vquicSID,
+			Fallback:      true,
+		}
+	}
 	runtime, err := router.New(router.Config{
 		NTCP2:                   ntcp2Endpoint(cfg.NTCP2),
+		NTCP2Route:              ntcp2Route,
 		SSU2:                    ssu2Endpoint(cfg.SSU2, cfg.Network),
+		SSU2Route:               ssu2Route,
 		SSU2OutboundOnly:        cfg.SSU2.Enabled && cfg.SSU2.OutboundOnly,
 		SSU2MaxSessions:         cfg.SSU2.MaxSessions,
 		SSU2IdleTimeout:         cfg.SSU2.IdleTimeout,
 		SSU2IPv6:                cfg.Network.IPv6,
 		VTLS:                    ntcp2Endpoint(cfg.VTLS),
+		VTLSRoute:               vtlsRoute,
 		VQUIC:                   ssu2Endpoint(cfg.VQUIC, cfg.Network),
+		VQUICRoute:              vquicRoute,
 		VQUICOutboundOnly:       cfg.VQUIC.Enabled && cfg.VQUIC.OutboundOnly,
 		VQUICMaxSessions:        cfg.VQUIC.MaxSessions,
 		VQUICIdleTimeout:        cfg.VQUIC.IdleTimeout,
@@ -1584,7 +1666,8 @@ func transportEndpoint(transport state.ConfigurationTransport, network string) d
 }
 
 func ntcp2Endpoint(transport state.ConfigurationTransport) dataplane.RouterEndpoint {
-	if transport.OutboundOnly || (transport.Advertised.Port == 0 && loopbackEndpoint(transport.Bind)) {
+	unadvertisedLoopback := transport.Advertised.Host == "" && transport.Advertised.Port == 0 && loopbackEndpoint(transport.Bind)
+	if transport.OutboundOnly || unadvertisedLoopback {
 		return dataplane.RouterEndpoint{}
 	}
 	return transportEndpoint(transport, "tcp")
@@ -3538,6 +3621,10 @@ func resolveVeilCredentials(bundlePriv []byte, bundleSID [dataplane.VeilShortIDS
 }
 
 func newStaticAddressPublisher(cfg state.ConfigurationOperating, bundle state.SecureStateBundle) (staticAddressPublisher, error) {
+	return newStaticAddressPublisherWithPolicies(cfg, bundle, dataplane.VeilSNIServerPolicy{}, dataplane.VeilSNIServerPolicy{})
+}
+
+func newStaticAddressPublisherWithPolicies(cfg state.ConfigurationOperating, bundle state.SecureStateBundle, vtlsPolicy, vquicPolicy dataplane.VeilSNIServerPolicy) (staticAddressPublisher, error) {
 	addresses := make([]router.PublishedAddress, 0, 4)
 	if cfg.NTCP2.Enabled {
 		private, err := ecdh.X25519().NewPrivateKey(bundle.NTCP2StaticPrivate)
@@ -3571,14 +3658,14 @@ func newStaticAddressPublisher(cfg state.ConfigurationOperating, bundle state.Se
 	// Never publish VTLS or VQUIC RouterAddresses on public I2P (netId == 2).
 	if cfg.Network.ID != 2 && cfg.Network.Profile != state.ConfigurationNetworkProfilePublic {
 		if cfg.VTLS.Enabled {
-			addr, err := buildVeilPublishedAddress("VTLS", 4, cfg.VTLS, cfg.Network, bundle.VTLSStaticPrivate, bundle.VTLSShortID)
+			addr, err := buildVeilPublishedAddress("VTLS", 4, cfg.VTLS, cfg.Network, bundle.VTLSStaticPrivate, bundle.VTLSShortID, vtlsPolicy)
 			if err != nil {
 				return nil, err
 			}
 			addresses = append(addresses, addr)
 		}
 		if cfg.VQUIC.Enabled {
-			addr, err := buildVeilPublishedAddress("VQUIC", 3, cfg.VQUIC, cfg.Network, bundle.VQUICStaticPrivate, bundle.VQUICShortID)
+			addr, err := buildVeilPublishedAddress("VQUIC", 3, cfg.VQUIC, cfg.Network, bundle.VQUICStaticPrivate, bundle.VQUICShortID, vquicPolicy)
 			if err != nil {
 				return nil, err
 			}
@@ -3588,7 +3675,7 @@ func newStaticAddressPublisher(cfg state.ConfigurationOperating, bundle state.Se
 	return staticAddressPublisher(addresses), nil
 }
 
-func buildVeilPublishedAddress(style string, cost uint8, transport state.ConfigurationTransport, network state.ConfigurationNetwork, bundlePriv []byte, bundleSID [dataplane.VeilShortIDSize]byte) (router.PublishedAddress, error) {
+func buildVeilPublishedAddress(style string, cost uint8, transport state.ConfigurationTransport, network state.ConfigurationNetwork, bundlePriv []byte, bundleSID [dataplane.VeilShortIDSize]byte, policy dataplane.VeilSNIServerPolicy) (router.PublishedAddress, error) {
 	privBytes, sid, err := resolveVeilCredentials(bundlePriv, bundleSID, transport.ShortID)
 	if err != nil {
 		return router.PublishedAddress{}, err
@@ -3604,8 +3691,21 @@ func buildVeilPublishedAddress(style string, cost uint8, transport state.Configu
 	if sid != ([dataplane.VeilShortIDSize]byte{}) {
 		options = append(options, router.MappingOption{Key: "sid", Value: dataplane.VeilFormatShortID(sid)})
 	}
-	if len(transport.SNIs) > 0 {
-		options = append(options, router.MappingOption{Key: "sni", Value: strings.Join(transport.SNIs, ",")})
+	if policy.DBVersion != 0 {
+		options = append(options, router.MappingOption{Key: "dv", Value: fmt.Sprint(policy.DBVersion)})
+	}
+	if policy.Classes != 0 {
+		options = append(options, router.MappingOption{Key: "sc", Value: policy.Classes.FormatHex()})
+	}
+	if !policy.Slots.IsZero() {
+		options = append(options, router.MappingOption{Key: "sb", Value: policy.Slots.FormatHex()})
+	}
+	customSNIs := policy.CustomSNIs
+	if len(customSNIs) == 0 && !policy.IsRestricted() {
+		customSNIs = transport.SNIs
+	}
+	if len(customSNIs) > 0 {
+		options = append(options, router.MappingOption{Key: "sni", Value: strings.Join(customSNIs, ",")})
 	}
 	if !transport.OutboundOnly && transport.Advertised.Host != "" && transport.Advertised.Port != 0 {
 		options = append(options,
@@ -3616,6 +3716,108 @@ func buildVeilPublishedAddress(style string, cost uint8, transport state.Configu
 		options = append(options, router.MappingOption{Key: "caps", Value: unpublishedAddressCaps(transport, network)})
 	}
 	return router.PublishedAddress{Transport: style, Cost: cost, Options: options}, nil
+}
+
+func transportShareGroup(t state.ConfigurationTransport, defaultGroup string) string {
+	if strings.TrimSpace(t.ShareGroup) != "" {
+		return strings.TrimSpace(t.ShareGroup)
+	}
+	if t.SharePort {
+		return defaultGroup
+	}
+	return ""
+}
+
+func transportsShareExplicitBind(a, b state.ConfigurationTransport) bool {
+	if !a.Enabled || a.OutboundOnly || !b.Enabled || b.OutboundOnly {
+		return false
+	}
+	return a.Bind.Port != 0 && a.Bind == b.Bind
+}
+
+func needsSingleContextSharedPortMux(cfg state.ConfigurationOperating) bool {
+	if cfg.NTCP2.SharePort || cfg.VTLS.SharePort || cfg.SSU2.SharePort || cfg.VQUIC.SharePort {
+		return true
+	}
+	if cfg.NTCP2.ShareGroup != "" || cfg.VTLS.ShareGroup != "" || cfg.SSU2.ShareGroup != "" || cfg.VQUIC.ShareGroup != "" {
+		return true
+	}
+	if transportsShareExplicitBind(cfg.NTCP2, cfg.VTLS) {
+		return true
+	}
+	return transportsShareExplicitBind(cfg.SSU2, cfg.VQUIC)
+}
+
+type embeddedSocketAddressPublisher struct {
+	base      staticAddressPublisher
+	cfg       state.ConfigurationOperating
+	localInfo router.LocalInfo
+}
+
+func (p embeddedSocketAddressPublisher) Addresses(ctx context.Context) ([]router.PublishedAddress, error) {
+	return p.base.Addresses(ctx)
+}
+
+func (p embeddedSocketAddressPublisher) socketForTransport(style string, ntcp2, vtls net.Listener, ssu2, vquic net.PacketConn) (state.ConfigurationTransport, net.Addr) {
+	switch style {
+	case "NTCP2":
+		if ntcp2 != nil {
+			return p.cfg.NTCP2, ntcp2.Addr()
+		}
+		return p.cfg.NTCP2, nil
+	case "VTLS":
+		if vtls != nil {
+			return p.cfg.VTLS, vtls.Addr()
+		}
+		return p.cfg.VTLS, nil
+	case "SSU2":
+		if ssu2 != nil {
+			return p.cfg.SSU2, ssu2.LocalAddr()
+		}
+		return p.cfg.SSU2, nil
+	case "VQUIC":
+		if vquic != nil {
+			return p.cfg.VQUIC, vquic.LocalAddr()
+		}
+		return p.cfg.VQUIC, nil
+	default:
+		return state.ConfigurationTransport{}, nil
+	}
+}
+
+func applyResolvedPublishedPort(options []router.MappingOption, host string, port uint16) []router.MappingOption {
+	filtered := make([]router.MappingOption, 0, len(options)+2)
+	for _, opt := range options {
+		if opt.Key != "caps" && opt.Key != "host" && opt.Key != "port" {
+			filtered = append(filtered, opt)
+		}
+	}
+	return append(filtered,
+		router.MappingOption{Key: "host", Value: host},
+		router.MappingOption{Key: "port", Value: fmt.Sprint(port)},
+	)
+}
+
+func (p embeddedSocketAddressPublisher) AddressesForAllSockets(_ context.Context, ntcp2, vtls net.Listener, ssu2, vquic net.PacketConn) ([]router.PublishedAddress, error) {
+	out := make([]router.PublishedAddress, len(p.base))
+	resolvedPort := false
+	for i, addr := range p.base {
+		copied := addr
+		copied.Options = append([]router.MappingOption(nil), addr.Options...)
+		transport, boundAddr := p.socketForTransport(addr.Transport, ntcp2, vtls, ssu2, vquic)
+		needsEphemeralPort := !transport.OutboundOnly && transport.Advertised.Host != "" && transport.Advertised.Port == 0 && boundAddr != nil
+		if needsEphemeralPort {
+			if _, port, err := socketEndpoint(boundAddr); err == nil && port != 0 {
+				copied.Options = applyResolvedPublishedPort(copied.Options, transport.Advertised.Host, port)
+				resolvedPort = true
+			}
+		}
+		out[i] = copied
+	}
+	if resolvedPort && p.localInfo != nil {
+		p.localInfo.SetReachability(router.ReachabilityReachable)
+	}
+	return out, nil
 }
 
 // unpublishedAddressCaps returns the I2P address-family capability string

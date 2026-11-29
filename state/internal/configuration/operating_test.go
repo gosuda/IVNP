@@ -564,3 +564,61 @@ func TestParseOperatingRejectsDuplicateStaticBootstrapFiles(t *testing.T) {
 		t.Fatalf("duplicate bootstrap path error = %v", err)
 	}
 }
+
+func TestParseOperatingVeilBitsetAndSharedPortConfig(t *testing.T) {
+	raw := `
+[network]
+id = 105
+profile = dedicated
+
+[ntcp2]
+enabled = true
+share_port = true
+
+[ssu2]
+enabled = true
+share_port = true
+
+[vtls]
+enabled = true
+share_port = true
+sni_classes = update-apple,update-ms
+sni_slots = 0f01
+denied_providers = cloudflare,oss
+allow_mitm_bypass = true
+auto_pin_sni = false
+short_id = 01020304
+
+[vquic]
+enabled = true
+share_port = true
+sni_classes = 0x0014
+sni_slots = 000001
+`
+	cfg, err := ParseOperating(raw, "/etc/ivnp/ivnp.conf")
+	if err != nil {
+		t.Fatalf("ParseOperating(netId=105 bitset): %v", err)
+	}
+	if cfg.Network.ID != 105 || !cfg.NTCP2.SharePort || !cfg.SSU2.SharePort || !cfg.VTLS.SharePort || !cfg.VQUIC.SharePort {
+		t.Fatalf("unexpected shared port flags: %+v", cfg)
+	}
+	if cfg.VTLS.SNIClasses != 0x0003 || cfg.VTLS.SNISlots != "0f01" || cfg.VTLS.DeniedProviders != ((1<<3)|(1<<6)) || !cfg.VTLS.AllowMITMBypass || !cfg.VTLS.DisableAutoPin {
+		t.Fatalf("unexpected VTLS bitset config: %+v", cfg.VTLS)
+	}
+	if cfg.VQUIC.SNIClasses != 0x0014 || cfg.VQUIC.SNISlots != "000001" || cfg.VQUIC.DisableAutoPin {
+		t.Fatalf("unexpected VQUIC bitset config: %+v", cfg.VQUIC)
+	}
+
+	// Reject malformed bitsets, unknown classes, legacy exclude_google, and VTLS on netId=2.
+	for _, bad := range []string{
+		"[network]\nid = 105\nprofile = dedicated\n[vtls]\nenabled = true\nsni_classes = invalid-class\n",
+		"[network]\nid = 105\nprofile = dedicated\n[vtls]\nenabled = true\nsni_slots = abc\n",
+		"[network]\nid = 105\nprofile = dedicated\n[vtls]\nenabled = true\ndenied_providers = unknown-vendor\n",
+		"[network]\nid = 105\nprofile = dedicated\n[vtls]\nenabled = true\nexclude_google = true\n",
+		"[network]\nid = 2\nprofile = public\n[vtls]\nenabled = true\n",
+	} {
+		if _, err := ParseOperating(bad, "/etc/ivnp/ivnp.conf"); !errors.Is(err, ErrInvalidOperating) {
+			t.Fatalf("ParseOperating(%q) err = %v, want ErrInvalidOperating", bad, err)
+		}
+	}
+}

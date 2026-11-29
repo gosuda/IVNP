@@ -2,10 +2,12 @@ package vtls
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"errors"
 	"io"
 	"net"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -273,6 +275,135 @@ func TestVTLSActiveProbeReplayAndWrongCredentialsSpliceToFallback(t *testing.T) 
 	t.Run("expired timestamp ClientHello splices to fallback", func(t *testing.T) {
 		runProbe(t, expRec.Bytes())
 	})
+}
+
+func TestVTLSTwoGearFallbackHardCapAndStrictTargetPinning(t *testing.T) {
+	// Mock upstream blasts 256 KiB; two-gear limiter must cap total bytes cleanly.
+	floodLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer floodLn.Close()
+	go func() {
+		for {
+			c, acceptErr := floodLn.Accept()
+			if acceptErr != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				buf := make([]byte, 4096)
+				_, _ = conn.Read(buf)
+				_, _ = conn.Write(bytes.Repeat([]byte("X"), 256<<10))
+			}(c)
+		}
+	}()
+
+	serverStatic, err := veil.GenerateX25519Key()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var randBytes, randSess, fakeKey [32]byte
+	_, _ = rand.Read(randBytes[:])
+	_, _ = rand.Read(randSess[:])
+	_, _ = rand.Read(fakeKey[:])
+
+	// Probe with an unapproved arbitrary SNI to verify strict fallback pinning (no SSRF).
+	evilCH, err := veil.BuildClientHello(veil.ClientHelloParams{
+		SNI:             "evil-attacker-ssrf.example",
+		Random:          randBytes,
+		LegacySessionID: randSess[:],
+		KeyShareX25519:  fakeKey,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var evilRec bytes.Buffer
+	_ = writePlainRecord(&evilRec, veil.TLSRecordHandshake, veil.TLSVersion10, evilCH)
+
+	// 1. Pinned FallbackAddr: dials ONLY the pinned target and enforces HardMaxBytes.
+	limiter := veil.NewFallbackLimiter(veil.FallbackPolicy{
+		BurstBytes:             1024,
+		SlowRateBytesPerSec:    64 << 10,
+		HardMaxBytes:           4096,
+		MaxDuration:            5 * time.Second,
+		GlobalRateBytesPerSec:  256 << 10,
+		MaxConcurrentPerSubnet: 2,
+		MaxGlobalConcurrent:    8,
+	}, nil)
+	var dialedTarget atomic.Value
+	clientConn, serverConn := net.Pipe()
+	defer clientConn.Close()
+	defer serverConn.Close()
+
+	done := make(chan error, 1)
+	go func() {
+		_, _, hsErr := ServerHandshake(t.Context(), serverConn, ServerConfig{
+			StaticPrivate: serverStatic.Bytes(),
+			NetworkID:     105,
+			SNIPolicy: veil.SNIServerPolicy{
+				DBVersion:    veil.SNIDBVersion,
+				Classes:      veil.ClassUpdateApple,
+				FallbackAddr: floodLn.Addr().String(),
+			},
+			FallbackLimiter: limiter,
+			FallbackDial: func(ctx context.Context, addr string) (net.Conn, error) {
+				dialedTarget.Store(addr)
+				return (&net.Dialer{}).DialContext(ctx, "tcp4", addr)
+			},
+			LocalRouterInfo: []byte("server-ri"),
+		})
+		_ = serverConn.Close()
+		done <- hsErr
+	}()
+
+	if _, writeErr := clientConn.Write(evilRec.Bytes()); writeErr != nil {
+		t.Fatal(writeErr)
+	}
+	received, _ := io.ReadAll(clientConn)
+	if hsErr := <-done; !errors.Is(hsErr, ErrFallbackSplice) {
+		t.Fatalf("ServerHandshake err = %v, want ErrFallbackSplice", hsErr)
+	}
+	if got, _ := dialedTarget.Load().(string); got != floodLn.Addr().String() {
+		t.Fatalf("fallback dialed %q, want strictly pinned %q", got, floodLn.Addr().String())
+	}
+	if len(received) == 0 || int64(len(received)) > 4096 {
+		t.Fatalf("fallback transferred %d bytes, want 1..4096 (hard cap enforced)", len(received))
+	}
+
+	// 2. Empty FallbackAddr with unapproved SNI: must NEVER dial upstream (zero SSRF).
+	var dialedUnapproved atomic.Bool
+	c2, s2 := net.Pipe()
+	defer c2.Close()
+	defer s2.Close()
+	done2 := make(chan error, 1)
+	go func() {
+		_, _, hsErr := ServerHandshake(t.Context(), s2, ServerConfig{
+			StaticPrivate: serverStatic.Bytes(),
+			NetworkID:     105,
+			SNIPolicy: veil.SNIServerPolicy{
+				DBVersion: veil.SNIDBVersion,
+				Classes:   veil.ClassUpdateApple,
+			},
+			FallbackDial: func(ctx context.Context, addr string) (net.Conn, error) {
+				dialedUnapproved.Store(true)
+				return (&net.Dialer{}).DialContext(ctx, "tcp4", addr)
+			},
+			LocalRouterInfo: []byte("server-ri"),
+		})
+		_ = s2.Close()
+		done2 <- hsErr
+	}()
+	if _, writeErr := c2.Write(evilRec.Bytes()); writeErr != nil {
+		t.Fatal(writeErr)
+	}
+	_, _ = io.ReadAll(c2)
+	if hsErr := <-done2; !errors.Is(hsErr, ErrFallbackSplice) {
+		t.Fatalf("unapproved SNI ServerHandshake err = %v, want ErrFallbackSplice", hsErr)
+	}
+	if dialedUnapproved.Load() {
+		t.Fatal("fallback dialed upstream for unapproved SNI without pinned FallbackAddr")
+	}
 }
 
 func BenchmarkVTLSSealRecord(b *testing.B) {

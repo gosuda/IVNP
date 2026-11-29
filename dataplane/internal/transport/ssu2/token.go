@@ -32,6 +32,37 @@ func ParseOutOfSession(packet, introKey []byte, networkID uint8) (LongHeader, []
 	return parseOutOfSession(packet, introKey, 0, networkID)
 }
 
+// PeekOutOfSession reports whether packet is an authentic TokenRequest,
+// PeerTest, or HolePunch packet for (introKey, networkID) without mutating
+// packet. A fast 8-byte stack header unmask rejects non-matching packets before
+// verifying the Poly1305 tag on a stack copy.
+func PeekOutOfSession(packet, introKey []byte, networkID uint8) bool {
+	if len(packet) < LongHeaderLen+PacketTagLen || len(packet) > MaxIPv4PacketLen || len(introKey) != cryptography.ChaChaKeySize {
+		return false
+	}
+	var hdr8 [8]byte
+	copy(hdr8[:], packet[8:16])
+	if err := xorHeaderMask(hdr8[:], introKey, packet[len(packet)-12:]); err != nil {
+		return false
+	}
+	if hdr8[5] != Version || hdr8[6] != networkID || hdr8[7] != 0 {
+		return false
+	}
+	switch PacketType(hdr8[4]) {
+	case TokenRequest, PeerTest, HolePunch:
+	default:
+		return false
+	}
+	var scratch [MaxIPv4PacketLen]byte
+	copy(scratch[:len(packet)], packet)
+	header, _, err := parseOutOfSession(scratch[:len(packet)], introKey, 0, networkID)
+	clear(scratch[:len(packet)])
+	if err != nil {
+		return false
+	}
+	return header.Type == TokenRequest || header.Type == PeerTest || header.Type == HolePunch
+}
+
 // BuildRetry creates an authenticated SSU2 Retry containing Bob's connection
 // ID and the token bound by the receiver to the source UDP endpoint.
 func BuildRetry(dst, introKey []byte, destinationID, sourceID, token uint64, packetNumber uint32, payload []byte, networkID uint8) ([]byte, error) {

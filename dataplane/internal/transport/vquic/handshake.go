@@ -8,7 +8,6 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"hash"
-	"slices"
 	"strings"
 	"time"
 
@@ -30,6 +29,7 @@ type ServerConfig struct {
 	StaticPrivate   []byte
 	NetworkID       uint8
 	ShortID         [veil.ShortIDSize]byte
+	SNIPolicy       veil.SNIServerPolicy
 	AllowedSNIs     []string
 	LocalRouterInfo []byte
 	Replay          *veil.ReplayRing
@@ -202,6 +202,42 @@ func BuildClientInitial(cfg ClientConfig) (*ClientHandshakeState, []byte, error)
 	return state, datagram, nil
 }
 
+// ProbeClientInitial decodes and parses an RFC 9000/9001 QUIC v1 Initial
+// datagram without authenticating against a specific server key. Shared-port
+// UDP multiplexers use this to parse an incoming QUIC Initial once before
+// matching against registered VQUIC routes across multiple network IDs.
+func ProbeClientInitial(datagram []byte) (dcid, scid [ConnIDLen]byte, parsed veil.ParsedClientHello, ok bool) {
+	pktType, version, rawDCID, rawSCID, hdrOK := PeekLongHeader(datagram)
+	if !hdrOK || version != QUICVersion1 || pktType != PacketTypeInitial {
+		return dcid, scid, parsed, false
+	}
+	if len(rawDCID) != ConnIDLen || len(rawSCID) != ConnIDLen || len(datagram) < MinInitialBytes {
+		return dcid, scid, parsed, false
+	}
+	clientInit, serverInit, err := DeriveInitialCiphers(rawDCID)
+	if err != nil {
+		return dcid, scid, parsed, false
+	}
+	defer clientInit.Wipe()
+	defer serverInit.Wipe()
+
+	_, _, _, _, plain, _, openErr := OpenLongHeaderPacket(datagram, clientInit)
+	if openErr != nil {
+		return dcid, scid, parsed, false
+	}
+	chMsg, extractErr := ExtractCryptoData(plain)
+	if extractErr != nil {
+		return dcid, scid, parsed, false
+	}
+	parsedCH, parseErr := veil.ParseClientHello(chMsg)
+	if parseErr != nil || len(parsedCH.LegacySessionID) != 0 || !parsedCH.SupportsTLS13 || !parsedCH.HasKeyShareX25519 {
+		return dcid, scid, parsed, false
+	}
+	copy(dcid[:], rawDCID)
+	copy(scid[:], rawSCID)
+	return dcid, scid, parsedCH, true
+}
+
 // AcceptClientInitial authenticates an incoming QUIC v1 Initial datagram.
 // On any authentication, RFC 9001 compliance, clock-skew, or replay failure it
 // returns ErrFallbackProbe (with any parsed SNI) so the UDP manager forwards
@@ -241,7 +277,8 @@ func AcceptClientInitial(datagram []byte, cfg ServerConfig) (state *ServerHandsh
 	if len(parsedCH.LegacySessionID) != 0 || !parsedCH.SupportsTLS13 || !parsedCH.HasKeyShareX25519 {
 		return nil, nil, parsedSNI, ErrFallbackProbe
 	}
-	if !sniAllowed(parsedCH.SNI, cfg.AllowedSNIs) {
+	policy := effectiveServerSNIPolicy(cfg)
+	if !policy.AllowsHost(parsedCH.SNI, veil.TransportVQUIC) {
 		return nil, nil, parsedSNI, ErrFallbackProbe
 	}
 
@@ -636,14 +673,12 @@ func verifyQUICServerHandshakeFlight(stream []byte, serverHS [32]byte, authKey [
 	return nil
 }
 
-func sniAllowed(sni string, allowed []string) bool {
-	if len(allowed) == 0 {
-		return true
+func effectiveServerSNIPolicy(cfg ServerConfig) veil.SNIServerPolicy {
+	policy := cfg.SNIPolicy
+	if len(cfg.AllowedSNIs) > 0 && len(policy.CustomSNIs) == 0 {
+		policy.CustomSNIs = cfg.AllowedSNIs
 	}
-	needle := strings.ToLower(strings.TrimSpace(sni))
-	return slices.ContainsFunc(allowed, func(item string) bool {
-		return strings.ToLower(strings.TrimSpace(item)) == needle
-	})
+	return policy
 }
 
 func clockNow(clock func() time.Time) time.Time {

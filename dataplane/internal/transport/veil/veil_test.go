@@ -7,44 +7,162 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
+	"net"
 	"testing"
 	"time"
 )
 
 func TestDefaultSNIDatabaseInvariants(t *testing.T) {
 	db := DefaultSNIDatabase()
-	if len(db) < 15 {
-		t.Fatalf("DefaultSNIDatabase len = %d, want rich curated database", len(db))
+	if len(db) < 40 {
+		t.Fatalf("DefaultSNIDatabase len = %d, want >= 40 expanded entries", len(db))
 	}
 	seen := make(map[string]bool, len(db))
-	var hasAppleMusic, hasAppleUpdate, hasGooglePlay, hasWebFonts, hasQUIC bool
-	for _, profile := range db {
-		if profile.Host == "" || profile.FallbackAddr == "" || len(profile.ALPN) == 0 || profile.Weight <= 0 {
+	var classesSeen SNIClassMask
+	var hasMITMBypass, hasVendorBucket, hasQUIC bool
+	for i, profile := range db {
+		if profile.SlotID != uint16(i) {
+			t.Fatalf("entry %d (%q) SlotID = %d, want contiguous append-only index %d", i, profile.Host, profile.SlotID, i)
+		}
+		if profile.AddedInVersion == 0 || profile.AddedInVersion > SNIDBVersion {
+			t.Fatalf("entry %q invalid AddedInVersion=%d", profile.Host, profile.AddedInVersion)
+		}
+		hasIdentity := profile.Host != "" && profile.FallbackAddr != "" && len(profile.ALPN) > 0
+		hasPolicy := profile.Weight > 0 && profile.Class != 0 && profile.Provider != 0
+		if !hasIdentity || !hasPolicy {
 			t.Fatalf("incomplete SNI profile: %+v", profile)
 		}
 		if seen[profile.Host] {
 			t.Fatalf("duplicate SNI host %q", profile.Host)
 		}
 		seen[profile.Host] = true
-		switch profile.Category {
-		case CategoryAppleMedia:
-			hasAppleMusic = true
-		case CategoryAppleUpdate:
-			hasAppleUpdate = true
-		case CategoryGooglePlay:
-			hasGooglePlay = true
-		case CategoryWebAssets:
-			if profile.Host == "fonts.gstatic.com" {
-				hasWebFonts = true
-			}
+		classesSeen |= profile.Class
+		if profile.LikelyBypassMITM() {
+			hasMITMBypass = true
 		}
-		if profile.SupportsQUIC {
+		if profile.Flags&FlagVendorReadOnlyBucket != 0 {
+			hasVendorBucket = true
+		}
+		if profile.SupportsQUIC() {
 			hasQUIC = true
 		}
+		// O(1) lookups by host and slot must match.
+		byHost, ok := LookupSNIProfile(profile.Host)
+		if !ok || byHost.SlotID != profile.SlotID {
+			t.Fatalf("LookupSNIProfile(%q) mismatch: ok=%t got=%+v", profile.Host, ok, byHost)
+		}
+		bySlot, ok := LookupSNISlot(profile.SlotID)
+		if !ok || bySlot.Host != profile.Host {
+			t.Fatalf("LookupSNISlot(%d) mismatch: ok=%t got=%+v", profile.SlotID, ok, bySlot)
+		}
 	}
-	if !hasAppleMusic || !hasAppleUpdate || !hasGooglePlay || !hasWebFonts || !hasQUIC {
-		t.Fatalf("missing expected categories: appleMusic=%t appleUpdate=%t googlePlay=%t webFonts=%t quic=%t",
-			hasAppleMusic, hasAppleUpdate, hasGooglePlay, hasWebFonts, hasQUIC)
+	if classesSeen != ClassAll || !hasMITMBypass || !hasVendorBucket || !hasQUIC {
+		t.Fatalf("missing expected coverage: classes=0x%x mitm=%t vendorBucket=%t quic=%t",
+			classesSeen, hasMITMBypass, hasVendorBucket, hasQUIC)
+	}
+}
+
+func TestSNIBitsetVersioningAutoPinAndMITMBypass(t *testing.T) {
+	// 1. Slot bitset hex round-trip and forward-compatibility with extra bytes.
+	var bs SNISlotBitset
+	bs.Set(0)
+	bs.Set(10)
+	bs.Set(48)
+	encoded := bs.FormatHex()
+	decoded, err := ParseSNISlotBitset(encoded)
+	if err != nil || decoded != bs || decoded.Count() != 3 {
+		t.Fatalf("bitsets mismatch: encoded=%q decoded=%v err=%v", encoded, decoded, err)
+	}
+	// Extra future version bytes (> 16 bytes) must decode safely ignoring >=128.
+	future, err := ParseSNISlotBitset(encoded + "0000000000000000000000ff")
+	if err != nil || !future.Has(0) || !future.Has(10) || !future.Has(48) {
+		t.Fatalf("forward-compat bitset parse failed: %v err=%v", future, err)
+	}
+
+	// 2. AutoPinServerPolicy deterministically pins 1 class + <=4 hosts + 1 fixed FallbackAddr.
+	seed := [32]byte{0x42, 0x11, 0x99}
+	vtlsPin := AutoPinServerPolicy(seed, TransportVTLS, 0)
+	if vtlsPin.DBVersion != SNIDBVersion || vtlsPin.Classes == 0 || vtlsPin.Slots.Count() == 0 || vtlsPin.Slots.Count() > 4 || vtlsPin.FallbackAddr == "" {
+		t.Fatalf("invalid VTLS auto-pin: %+v", vtlsPin)
+	}
+	if vtlsPin.Classes&ClassPinnedEnterprise != 0 {
+		t.Fatalf("auto-pin must not include ClassPinnedEnterprise by default: %+v", vtlsPin)
+	}
+	// Repeating with the same seed is deterministic.
+	if again := AutoPinServerPolicy(seed, TransportVTLS, 0); again.Classes != vtlsPin.Classes || again.Slots != vtlsPin.Slots || again.FallbackAddr != vtlsPin.FallbackAddr {
+		t.Fatalf("auto-pin not deterministic: first=%+v second=%+v", vtlsPin, again)
+	}
+	// Strict fallback never dials an arbitrary probed SNI outside the pinned FallbackAddr.
+	if got := vtlsPin.ResolveFallbackAddr("evil.attacker.example", TransportVTLS); got != vtlsPin.FallbackAddr {
+		t.Fatalf("ResolveFallbackAddr(unapproved) = %q, want pinned %q", got, vtlsPin.FallbackAddr)
+	}
+	vquicPin := AutoPinServerPolicy(seed, TransportVQUIC, 0)
+	if vquicPin.Slots.Count() == 0 || vquicPin.FallbackAddr == "" {
+		t.Fatalf("invalid VQUIC auto-pin: %+v", vquicPin)
+	}
+
+	// 3. One-shot MITM bypass promotion selects a FlagLikelyBypassMITM host once.
+	picker := NewSNIPicker(SNIPickerConfig{
+		LocalSeed:       [32]byte{7, 7, 7},
+		AllowMITMBypass: true,
+	})
+	peer := [32]byte{0xaa, 0xbb}
+	now := time.Date(2026, 11, 29, 15, 0, 0, 0, time.UTC)
+	picker.ReportMITMSuspected(peer, TransportVTLS, "www.ietf.org", now)
+	bypassPick, ok := picker.Pick(SNIPickRequest{Peer: peer, Transport: TransportVTLS, Now: now.Add(time.Second)})
+	if !ok || !bypassPick.LikelyBypassMITM() {
+		t.Fatalf("one-shot MITM bypass did not pick LikelyBypassMITM host: %+v ok=%t", bypassPick, ok)
+	}
+}
+
+func TestFallbackLimiterTwoGearAndUDPAmplification(t *testing.T) {
+	now := time.Unix(1_750_000_000, 0)
+	policy := DefaultFallbackPolicy()
+	policy.BurstBytes = 1024
+	policy.SlowRateBytesPerSec = 10_000
+	policy.HardMaxBytes = 12_000
+	policy.MaxDuration = 10 * time.Second
+	policy.MaxConcurrentPerSubnet = 2
+	limiter := NewFallbackLimiter(policy, func() time.Time { return now })
+
+	addr1 := &net.TCPAddr{IP: net.IPv4(198, 51, 100, 10), Port: 50001}
+	addr2 := &net.TCPAddr{IP: net.IPv4(198, 51, 100, 20), Port: 50002}
+	addr3 := &net.TCPAddr{IP: net.IPv4(198, 51, 100, 30), Port: 50003}
+	rel1, ok1 := limiter.Acquire(addr1)
+	rel2, ok2 := limiter.Acquire(addr2)
+	_, ok3 := limiter.Acquire(addr3) // same /24 subnet exceeds MaxConcurrentPerSubnet=2
+	if !ok1 || !ok2 || ok3 {
+		t.Fatalf("per-subnet concurrency = (%t,%t,%t), want (true,true,false)", ok1, ok2, ok3)
+	}
+	rel1()
+	rel2()
+
+	// Gear 1 passes BurstBytes immediately; Gear 2 paces excess; exceeding HardMaxBytes stops with ErrFallbackBudgetEnd.
+	flow := limiter.NewFlow()
+	if n, err := flow.AllowTransfer(t.Context(), 1024); err != nil || n != 1024 {
+		t.Fatalf("Gear-1 burst = (%d, %v), want (1024, nil)", n, err)
+	}
+	if n, err := flow.AllowTransfer(t.Context(), 10_000); err != nil || n != 10_000 {
+		t.Fatalf("Gear-2 initial bucket = (%d, %v), want (10000, nil)", n, err)
+	}
+	// Remaining hard budget is 976 bytes (~97ms Gear-2 pacing).
+	if n, err := flow.AllowTransfer(t.Context(), 2000); err != nil || n != 976 {
+		t.Fatalf("capped remaining = (%d, %v), want (976, nil)", n, err)
+	}
+	if _, err := flow.AllowTransfer(t.Context(), 1); !errors.Is(err, ErrFallbackBudgetEnd) {
+		t.Fatalf("over HardMaxBytes err = %v, want ErrFallbackBudgetEnd", err)
+	}
+
+	// UDP anti-amplification blocks tx > 3*rx.
+	udpFlow := limiter.NewFlow()
+	if !udpFlow.RecordUDPInbound(100) {
+		t.Fatal("RecordUDPInbound failed")
+	}
+	if _, ok := udpFlow.AllowUDPOutbound(250); !ok {
+		t.Fatal("250B <= 300B amplification limit should be allowed")
+	}
+	if _, ok := udpFlow.AllowUDPOutbound(100); ok {
+		t.Fatal("350B > 300B amplification limit should be rejected")
 	}
 }
 
@@ -78,7 +196,7 @@ func TestSNIPickerSessionAffinityCooldownAndDiurnalTiming(t *testing.T) {
 		var p [32]byte
 		p[0] = i
 		profile, picked := picker.Pick(SNIPickRequest{Peer: p, Transport: TransportVQUIC, Now: now})
-		if !picked || !profile.SupportsQUIC {
+		if !picked || !profile.SupportsQUIC() {
 			t.Fatalf("VQUIC peer %d picked non-QUIC profile: %+v", i, profile)
 		}
 	}
@@ -90,19 +208,40 @@ func TestSNIPickerSessionAffinityCooldownAndDiurnalTiming(t *testing.T) {
 		AllowedSNIs: []string{"status.example.internal"},
 		Now:         now,
 	})
-	if !ok || custom.Host != "status.example.internal" || !custom.SupportsQUIC {
+	if !ok || custom.Host != "status.example.internal" || !custom.SupportsQUIC() {
 		t.Fatalf("custom AllowedSNIs pick = %+v, ok=%t", custom, ok)
 	}
 
-	// ExcludeGoogle omits Google-hosted domains when no explicit allowlist overrides.
-	noGoogle := NewSNIPicker(SNIPickerConfig{LocalSeed: [32]byte{5}, ExcludeGoogle: true})
+	// Neutral DeniedProviders bitset filters any provider symmetrically (no provider privilege).
+	noGoogle := NewSNIPicker(SNIPickerConfig{LocalSeed: [32]byte{5}, DeniedProviders: ProviderGoogle})
 	for i := range byte(32) {
 		var p [32]byte
 		p[0] = i
 		profile, picked := noGoogle.Pick(SNIPickRequest{Peer: p, Transport: TransportVQUIC, Now: now})
-		if !picked || profile.GoogleHosted {
-			t.Fatalf("ExcludeGoogle picked Google host %q", profile.Host)
+		if !picked || profile.Provider&ProviderGoogle != 0 {
+			t.Fatalf("DeniedProviders(Google) picked Google host %q", profile.Host)
 		}
+	}
+	noApple := NewSNIPicker(SNIPickerConfig{LocalSeed: [32]byte{5}, DeniedProviders: ProviderApple})
+	for i := range byte(32) {
+		var p [32]byte
+		p[0] = i
+		profile, picked := noApple.Pick(SNIPickRequest{Peer: p, Transport: TransportVTLS, Now: now})
+		if !picked || profile.Provider&ProviderApple != 0 {
+			t.Fatalf("DeniedProviders(Apple) picked Apple host %q", profile.Host)
+		}
+	}
+
+	// Peer bitset negotiation respects PeerClasses and PeerSlots.
+	msOnly, ok := picker.Pick(SNIPickRequest{
+		Peer:          [32]byte{0x55},
+		Transport:     TransportVTLS,
+		PeerDBVersion: SNIDBVersion,
+		PeerClasses:   ClassUpdateMS,
+		Now:           now,
+	})
+	if !ok || msOnly.Class != ClassUpdateMS {
+		t.Fatalf("PeerClasses(ClassUpdateMS) picked %+v ok=%t", msOnly, ok)
 	}
 
 	// Diurnal timing: evening peak window increases Apple Music frequency vs 03:00 off-peak.
@@ -112,8 +251,8 @@ func TestSNIPickerSessionAffinityCooldownAndDiurnalTiming(t *testing.T) {
 		for i := range 200 {
 			var p [32]byte
 			binary.BigEndian.PutUint32(p[:4], uint32(i+1))
-			profile, ok := PickSNI(SNIPickRequest{Peer: p, Transport: TransportVTLS, Now: at}, [32]byte{7}, false)
-			if ok && profile.Category == CategoryAppleMedia {
+			profile, ok := PickSNI(SNIPickRequest{Peer: p, Transport: TransportVTLS, Now: at}, [32]byte{7}, 0)
+			if ok && profile.Cohort == "apple-music" {
 				hits++
 			}
 		}

@@ -88,12 +88,12 @@ func TestDedicatedReseedIsolationAndMultiNetworkServing(t *testing.T) {
 	if _, err := parseDedicatedNetIDs("77,2", 2); err == nil {
 		t.Fatal("expected parseDedicatedNetIDs to reject netId=2 in list")
 	}
-	ids, err := parseDedicatedNetIDs("88, 77, 77", 2)
-	if err != nil || len(ids) != 2 || ids[0] != 77 || ids[1] != 88 {
+	ids, err := parseDedicatedNetIDs("106, 105, 105", 2)
+	if err != nil || len(ids) != 2 || ids[0] != 105 || ids[1] != 106 {
 		t.Fatalf("parseDedicatedNetIDs = %v, err=%v", ids, err)
 	}
 
-	// 2. Public netId=2 PeerStore strictly rejects netId=77 peers AND netId=2 peers with VTLS/VQUIC addresses.
+	// 2. Public netId=2 PeerStore strictly rejects netId=105 peers AND netId=2 peers with VTLS/VQUIC addresses.
 	pubStore := NewPeerStoreForNetwork(2)
 	pubValidRI, pubValidRaw := buildSignedTestRouterInfo(t, 2, "NTCP2", "198.51.100.10", 12345, map[string]string{
 		"s": foundation.EncodeI2PBase64(make([]byte, 32)),
@@ -111,17 +111,23 @@ func TestDedicatedReseedIsolationAndMultiNetworkServing(t *testing.T) {
 	if _, added := pubStore.AddOrUpdate(pubSpoofedVeilRI, pubSpoofedVeilRaw); added {
 		t.Fatal("public netId=2 store must reject RouterInfo carrying VTLS address")
 	}
-	dedVTLS, dedVTLSRaw := buildSignedTestRouterInfo(t, 77, "VTLS", "203.0.113.10", 443, map[string]string{
+	dedVTLS, dedVTLSRaw := buildSignedTestRouterInfo(t, 105, "VTLS", "203.0.113.10", 443, map[string]string{
+		"dv":  "1",
 		"pk":  foundation.EncodeI2PBase64(make([]byte, 32)),
+		"sb":  "0f",
+		"sc":  "1",
 		"sid": "deadbeef11223344",
 		"sni": "swcdn.apple.com",
 		"v":   "1",
 	})
 	if _, added := pubStore.AddOrUpdate(dedVTLS, dedVTLSRaw); added {
-		t.Fatal("public netId=2 store must reject netId=77 peer")
+		t.Fatal("public netId=2 store must reject netId=105 peer")
 	}
-	dedVQUIC, dedVQUICRaw := buildSignedTestRouterInfo(t, 77, "VQUIC", "203.0.113.20", 443, map[string]string{
+	dedVQUIC, dedVQUICRaw := buildSignedTestRouterInfo(t, 105, "VQUIC", "203.0.113.20", 443, map[string]string{
+		"dv":  "1",
 		"pk":  foundation.EncodeI2PBase64(make([]byte, 32)),
+		"sb":  "0018",
+		"sc":  "4",
 		"sid": "deadbeef11223344",
 		"sni": "secret-dedicated-vquic.example",
 		"v":   "1",
@@ -129,21 +135,21 @@ func TestDedicatedReseedIsolationAndMultiNetworkServing(t *testing.T) {
 
 	// 3. Build dedicated SU3 archive from seed directory (ignoring stray netId=2 and corrupt files).
 	seedRoot := t.TempDir()
-	net77Dir := filepath.Join(seedRoot, "net-77")
-	if err := os.MkdirAll(net77Dir, 0o755); err != nil {
+	net105Dir := filepath.Join(seedRoot, "net-105")
+	if err := os.MkdirAll(net105Dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(net77Dir, "vtls.dat"), dedVTLSRaw, 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(net105Dir, "vtls.dat"), dedVTLSRaw, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(net77Dir, "vquic.dat"), dedVQUICRaw, 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(net105Dir, "vquic.dat"), dedVQUICRaw, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	// Plant a foreign netId=2 file and garbage file to ensure they are filtered out.
-	if err := os.WriteFile(filepath.Join(net77Dir, "wrong-net.dat"), pubValidRaw, 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(net105Dir, "wrong-net.dat"), pubValidRaw, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(net77Dir, "corrupt.dat"), []byte("not-a-router-info"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(net105Dir, "corrupt.dat"), []byte("not-a-router-info"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -157,7 +163,7 @@ func TestDedicatedReseedIsolationAndMultiNetworkServing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	dedPkg, err := BuildDedicatedPackageFromDir(seedRoot, 77, "reseed@ivnp.test", privKey, time.Now())
+	dedPkg, err := BuildDedicatedPackageFromDir(seedRoot, 105, "reseed@ivnp.test", privKey, time.Now())
 	if err != nil {
 		t.Fatalf("BuildDedicatedPackageFromDir: %v", err)
 	}
@@ -180,8 +186,8 @@ func TestDedicatedReseedIsolationAndMultiNetworkServing(t *testing.T) {
 	if err := srv.RegisterDedicatedPackage(2, dedPkg); err == nil {
 		t.Fatal("RegisterDedicatedPackage must reject netId=2")
 	}
-	if err := srv.RegisterDedicatedPackage(77, dedPkg); err != nil {
-		t.Fatalf("RegisterDedicatedPackage(77): %v", err)
+	if err := srv.RegisterDedicatedPackage(105, dedPkg); err != nil {
+		t.Fatalf("RegisterDedicatedPackage(105): %v", err)
 	}
 
 	// Public endpoint serves ONLY public SU3.
@@ -193,19 +199,19 @@ func TestDedicatedReseedIsolationAndMultiNetworkServing(t *testing.T) {
 
 	// Dedicated query endpoint serves dedicated SU3 with Cache-Control: private.
 	recDedQuery := httptest.NewRecorder()
-	srv.ServeHTTP(recDedQuery, httptest.NewRequest(http.MethodGet, "/i2pseeds.su3?netid=77", nil))
+	srv.ServeHTTP(recDedQuery, httptest.NewRequest(http.MethodGet, "/i2pseeds.su3?netid=105", nil))
 	if recDedQuery.Code != http.StatusOK || !bytes.Equal(recDedQuery.Body.Bytes(), dedPkg.SU3Data) {
-		t.Fatalf("GET /i2pseeds.su3?netid=77 status=%d match=%t", recDedQuery.Code, bytes.Equal(recDedQuery.Body.Bytes(), dedPkg.SU3Data))
+		t.Fatalf("GET /i2pseeds.su3?netid=105 status=%d match=%t", recDedQuery.Code, bytes.Equal(recDedQuery.Body.Bytes(), dedPkg.SU3Data))
 	}
 	if !strings.HasPrefix(recDedQuery.Header().Get("Cache-Control"), "private") {
 		t.Fatalf("dedicated Cache-Control = %q, want private", recDedQuery.Header().Get("Cache-Control"))
 	}
 
-	// Dedicated path endpoint (/net/77/i2pseeds.su3) also serves identical dedicated SU3.
+	// Dedicated path endpoint (/net/105/i2pseeds.su3) also serves identical dedicated SU3.
 	recDedPath := httptest.NewRecorder()
-	srv.ServeHTTP(recDedPath, httptest.NewRequest(http.MethodGet, "/net/77/i2pseeds.su3", nil))
+	srv.ServeHTTP(recDedPath, httptest.NewRequest(http.MethodGet, "/net/105/i2pseeds.su3", nil))
 	if recDedPath.Code != http.StatusOK || !bytes.Equal(recDedPath.Body.Bytes(), dedPkg.SU3Data) {
-		t.Fatalf("GET /net/77/i2pseeds.su3 status=%d match=%t", recDedPath.Code, bytes.Equal(recDedPath.Body.Bytes(), dedPkg.SU3Data))
+		t.Fatalf("GET /net/105/i2pseeds.su3 status=%d match=%t", recDedPath.Code, bytes.Equal(recDedPath.Body.Bytes(), dedPkg.SU3Data))
 	}
 
 	// Unregistered dedicated netId returns 400.
@@ -227,7 +233,7 @@ func TestDedicatedReseedIsolationAndMultiNetworkServing(t *testing.T) {
 			t.Fatalf("GET %s status = %d", endpoint, rec.Code)
 		}
 		body := rec.Body.String()
-		for _, forbidden := range []string{"VTLS", "VQUIC", "deadbeef11223344", "swcdn.apple.com", "secret-dedicated-vquic.example", "203.0.113.", dedHash1, dedHash2, `"network_id":77`} {
+		for _, forbidden := range []string{"VTLS", "VQUIC", "deadbeef11223344", "swcdn.apple.com", "secret-dedicated-vquic.example", "203.0.113.", dedHash1, dedHash2, `"network_id":105`} {
 			if strings.Contains(body, forbidden) {
 				t.Fatalf("public endpoint %s leaked dedicated token %q", endpoint, forbidden)
 			}

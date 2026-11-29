@@ -8,6 +8,7 @@ import (
 	"sync"
 
 	"gosuda.org/ivnp/controlplane"
+	"gosuda.org/ivnp/dataplane"
 	"gosuda.org/ivnp/foundation"
 	"gosuda.org/ivnp/interfaces/destination"
 	"gosuda.org/ivnp/state"
@@ -82,8 +83,9 @@ func NewEmbeddedRouterNetworks(ctx context.Context, specs []NetworkSpec, def str
 		stop()
 		return nil, errors.Join(fmt.Errorf("node: default network %q is not a configured network", def), router.Close())
 	}
-	controllers := make([]*controlplane.Controller, len(specs))
-	errs := make([]error, len(specs))
+	effectiveSpecs := prepareSharedPortSpecs(specs)
+	controllers := make([]*controlplane.Controller, len(effectiveSpecs))
+	errs := make([]error, len(effectiveSpecs))
 	startSpec := func(index int, spec NetworkSpec) {
 		options := spec.Options
 		options.Embedded = true
@@ -101,13 +103,13 @@ func NewEmbeddedRouterNetworks(ctx context.Context, specs []NetworkSpec, def str
 		rootErrOnce sync.Once
 		firstErr    error
 	)
-	if len(specs) == 1 {
-		startSpec(0, specs[0])
+	if len(effectiveSpecs) == 1 {
+		startSpec(0, effectiveSpecs[0])
 		firstErr = errs[0]
 	} else {
 		var wg sync.WaitGroup
-		wg.Add(len(specs))
-		for index, spec := range specs {
+		wg.Add(len(effectiveSpecs))
+		for index, spec := range effectiveSpecs {
 			go func(idx int, s NetworkSpec) {
 				defer wg.Done()
 				startSpec(idx, s)
@@ -140,6 +142,82 @@ func NewEmbeddedRouterNetworks(ctx context.Context, specs []NetworkSpec, def str
 		return nil, errors.Join(err, router.Close())
 	}
 	return router, nil
+}
+
+func prepareSharedPortSpecs(specs []NetworkSpec) []NetworkSpec {
+	if len(specs) <= 1 || !specsNeedSharedPortMux(specs) {
+		return specs
+	}
+	type baseMuxPair struct {
+		base dataplane.RouterSocketRuntime
+		mux  *dataplane.RouterSharedPortMux
+	}
+	var nilMux *dataplane.RouterSharedPortMux
+	var pairs []baseMuxPair
+	getMux := func(base dataplane.RouterSocketRuntime) *dataplane.RouterSharedPortMux {
+		if base == nil {
+			if nilMux == nil {
+				nilMux = dataplane.RouterNewSharedPortMux(nil)
+			}
+			return nilMux
+		}
+		for _, pair := range pairs {
+			if pair.base == base {
+				return pair.mux
+			}
+		}
+		mux := dataplane.RouterNewSharedPortMux(base)
+		pairs = append(pairs, baseMuxPair{base: base, mux: mux})
+		return mux
+	}
+	out := make([]NetworkSpec, len(specs))
+	for i, spec := range specs {
+		copied := spec
+		if _, alreadyShared := copied.Options.SocketRuntime.(dataplane.RouterSharedPortSocketRuntime); !alreadyShared {
+			copied.Options.SocketRuntime = getMux(copied.Options.SocketRuntime)
+		}
+		out[i] = copied
+	}
+	return out
+}
+
+func specsNeedSharedPortMux(specs []NetworkSpec) bool {
+	tcpPorts := make(map[string]struct{})
+	udpPorts := make(map[string]struct{})
+	for _, spec := range specs {
+		op := spec.Operating
+		for _, t := range []state.ConfigurationTransport{op.NTCP2, op.VTLS} {
+			if !t.Enabled || t.OutboundOnly {
+				continue
+			}
+			if t.SharePort || t.ShareGroup != "" {
+				return true
+			}
+			if t.Bind.Port != 0 {
+				key := t.Bind.String()
+				if _, dup := tcpPorts[key]; dup {
+					return true
+				}
+				tcpPorts[key] = struct{}{}
+			}
+		}
+		for _, t := range []state.ConfigurationTransport{op.SSU2, op.VQUIC} {
+			if !t.Enabled || t.OutboundOnly {
+				continue
+			}
+			if t.SharePort || t.ShareGroup != "" {
+				return true
+			}
+			if t.Bind.Port != 0 {
+				key := t.Bind.String()
+				if _, dup := udpPorts[key]; dup {
+					return true
+				}
+				udpPorts[key] = struct{}{}
+			}
+		}
+	}
+	return false
 }
 
 // Context returns the control-plane controller serving the named network, or

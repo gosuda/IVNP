@@ -4,11 +4,15 @@
 
 ---
 
-## 1. Scope & Public Network Isolation Invariants
+## 1. Scope, Official Network ID (`105`) & Public Isolation Invariants
 
-VTLS and VQUIC operate exclusively on dedicated IVNP networks (`netId != 2`). The following isolation invariants are enforced at configuration validation, `RouterInfo` publication, transport dialing, and `ivnp-reseed` packaging:
+VTLS and VQUIC operate exclusively on dedicated IVNP networks (`netId != 2`). The official IVNP dedicated overlay network uses `netId = 105` (`NetworkIDIVNP`, ASCII `'i'`, canonical context handle `NetworkNameIVNP = "ivnp_net"`), with `netId = 106` (`NetworkIDIVNPTestnet`) reserved for testing.
 
-1. **Public I2P Exclusion (`netId == 2`)**: Enabling VTLS or VQUIC on `NetworkProfilePublic` or `netId == 2` is rejected during configuration validation (`ErrInvalidOperating`). Public `RouterInfo` records never publish `VTLS` or `VQUIC` `RouterAddress` entries or non-standard IVNP capabilities, preserving public I2P anonymity sets and `SessionConfirmed` MTU budgets.
+The default dual-homed preset (`DefaultIVNPRouterConfig` paired with `IVNPDestinationConfig`) runs `ivnp_net` (`105`) and public `i2p` (`2`) inside one `Router` over one shared TCP port and one shared UDP port (`SharedPorts = true`). Both contexts share one cryptographic destination identity (`.b32.i2p`) while keeping NetDB tables, tunnel pools, and `RouterInfo` records completely isolated.
+
+The following isolation invariants are enforced at configuration validation, `RouterInfo` publication, transport dialing, socket multiplexing, and `ivnp-reseed` packaging:
+
+1. **Public I2P Exclusion (`netId == 2`)**: Enabling VTLS or VQUIC on `NetworkProfilePublic` or `netId == 2` is rejected during configuration validation (`ErrInvalidOperating` / `ErrInvalidConfig`). Public `RouterInfo` records never publish `VTLS` or `VQUIC` `RouterAddress` entries or non-standard IVNP options, preserving public I2P anonymity sets and `SessionConfirmed` MTU budgets.
 2. **Heterogeneous Protocol-Set Interoperability**: Dedicated-network routers may enable any non-empty subset of `{VQUIC, VTLS, SSU2, NTCP2}`. `TransportMux` negotiates the highest-priority transport shared between the local router and the peer's verified `RouterInfo`, falling back across all other mutually supported transports so routers with evolving protocol sets remain mutually reachable.
 3. **Zero Third-Party Protocol Dependencies**: Both transports are implemented using only Go standard library cryptography (`crypto/aes`, `crypto/cipher`, `crypto/ecdh`, `crypto/ed25519`, `crypto/hkdf`, `crypto/mlkem`, `crypto/sha256`, `crypto/x509`) plus existing `golang.org/x/crypto/chacha20poly1305` and IVNP's zero-allocation `internal/wire` cursors. Neither `utls` nor `quic-go` is imported.
 4. **No TLS-in-TLS / No Pacer**: Because VTLS and VQUIC carry IVNP frames directly inside the single outer TLS 1.3 `ApplicationData` or QUIC 1-RTT AEAD channel, there is no nested inner TLS handshake and no XTLS Vision pacer.
@@ -21,15 +25,18 @@ Dedicated-network `RouterInfo` records advertise VTLS and VQUIC contacts using s
 
 | Field / Option | VTLS (`TransportStyle = "VTLS"`) | VQUIC (`TransportStyle = "VQUIC"`) | Notes |
 | :--- | :--- | :--- | :--- |
-| `host` | IP literal (omitted when unpublished) | IP literal (omitted when unpublished) | Never a hostname; subject to `dialAddressPolicy` |
-| `port` | TCP port (`1..65535`, omitted when unpublished) | UDP port (`1..65535`, omitted when unpublished) | Typically `443` on public dedicated relays |
 | `caps` | `"4"`, `"6"`, or `"46"` when unpublished; omitted when `host`/`port` set | `"4"`, `"6"`, or `"46"` when unpublished; omitted when `host`/`port` set | Matches IVNP unpublished address-family rules |
+| `dv` | Decimal SNI catalog version (current `"1"`) | Decimal SNI catalog version (current `"1"`) | Append-only DB version for forward-compatible bitset intersection |
+| `host` | IP literal (omitted when unpublished) | IP literal (omitted when unpublished) | Never a hostname; subject to `dialAddressPolicy` |
 | `pk` | 44-char I2P-Base64 of 32-byte X25519 static public key | 44-char I2P-Base64 of 32-byte X25519 static public key | Used for ClientHello ECDH authentication and peer binding |
+| `port` | TCP port (`1..65535`, omitted when unpublished) | UDP port (`1..65535`, omitted when unpublished) | Typically `443` or shared single port with NTCP2/SSU2 |
+| `sb` | Little-endian lowercase hex `SNISlotBitset` (trailing zero bytes omitted) | Little-endian lowercase hex `SNISlotBitset` (trailing zero bytes omitted) | Compact 2 to 16 byte encoding of pinned permanent `SlotID`s (`0..127`) |
+| `sc` | Lowercase hex `SNIClassMask` (`"1"`..`"1ff"`) | Lowercase hex `SNIClassMask` (`"1"`..`"1ff"`) | Relay's accepted camouflage class bitmask |
 | `sid` | Lowercase hex ShortID (`2..16` hex chars, 1 to 8 bytes) | Lowercase hex ShortID (`2..16` hex chars, 1 to 8 bytes) | Optional per-listener deployment identifier (`""` = all-zero 8B) |
-| `sni` | Optional comma-separated allowed SNI hostnames | Optional comma-separated allowed SNI hostnames | Empty permits any domain from the client's `SNIPicker` matching the transport |
+| `sni` | Optional comma-separated custom SNI hostnames | Optional comma-separated custom SNI hostnames | Emitted only for operator-supplied custom hostnames; built-in catalog policies encode compactly via `dv`/`sc`/`sb` |
 | `v` | `"1"` (comma-separated supported version list) | `"1"` (comma-separated supported version list) | Exact comma-delimited token `"1"` required |
 
-Unpublished (`OutboundOnly` or unmapped NAT) dedicated-network routers publish `{caps, pk, sid, v}` without `host`/`port` so remote peers can verify the initiator's identity and bind its static key on inbound connections.
+Unpublished (`OutboundOnly` or unmapped NAT) dedicated-network routers publish `{caps, dv, pk, sb, sc, sid, v}` without `host`/`port` so remote peers can verify the initiator's identity and bind its static key on inbound connections.
 
 ---
 
@@ -116,7 +123,7 @@ RFC 9001 Section 8.4 mandates that `ClientHello.legacy_session_id` MUST be empty
 ### 5.2 Initial Protection, UDP Active-Probe Fallback & 1-RTT Data Phase
 
 1. **RFC 9001 Initial Protection**: Client encrypts the Initial packet using standard RFC 9001 `initialSaltV1 = 0x38762cf7f55934b34d179ae6a4c80cadccbb7f0a`, `HKDF-Extract(initialSaltV1, DCID)`, `AES-128-GCM` packet protection (`"quic key"`, `"quic iv"`), and `AES-128-ECB` Header Protection (`"quic hp"`).
-2. **UDP Active-Probe Fallback**: Server removes Header Protection and opens the Initial packet using the public `DCID`. Any packet failing Initial decryption, ClientHello parsing, `authToken` AEAD verification, `DCID` binding, timestamp skew, or replay checks is forwarded verbatim over a bounded per-source connected UDP proxy socket (`maxFallbackProxies = 64`, `10s` idle TTL) to `dest:443`. Replies from the real HTTP/3 server are relayed straight back to the prober.
+2. **UDP Active-Probe Fallback**: Server removes Header Protection and opens the Initial packet using the public `DCID`. Any packet failing Initial decryption, ClientHello parsing, `authToken` AEAD verification, `DCID` binding, timestamp skew, or replay checks is forwarded verbatim over a bounded per-source connected UDP proxy socket (`defaultMaxFallbackProxies = 64`, `10s` idle TTL, gated by `FallbackLimiter` per Section 7) to the relay's pinned `FallbackAddr`. Replies from the real HTTP/3 server are relayed back to the prober within the 3x anti-amplification, `48`-packet, and `48 KiB` hard bounds.
 3. **Handshake & 1-RTT Transition**:
    - For authenticated clients, the server replies with a coalesced RFC 9000 `Initial(ServerHello)` + `Handshake(EncryptedExtensions, Certificate, CertificateVerify, Finished)` datagram encrypted with RFC 9001 Handshake keys (`ChaCha20-Poly1305` + `ChaCha20` Header Protection per RFC 9001 Section 5.4.4).
    - Client validates server binding, sends `Handshake(Finished)` coalesced with its first `1-RTT` packet carrying `FrameRouterInfo`, and server replies with `1-RTT` `FrameRouterInfo` + `ACK`.
@@ -134,30 +141,83 @@ RFC 9001 Section 8.4 mandates that `ClientHello.legacy_session_id` MUST be empty
 
 ---
 
-## 6. Session-Affinity, Timing-Aware SNI Picker (`dataplane/internal/transport/veil`)
+## 6. Versioned Class-Bitset SNI Catalog, Auto-Pinning & Picker (`dataplane/internal/transport/veil`)
 
-`DefaultSNIDatabase()` embeds a curated Go database of privacy-clean, high-volume infrastructure domains grouped into coherent cohorts:
+`DefaultSNIDatabase()` embeds an append-only, vendor-neutral catalog (`SNIDBVersion = 1`, `MaxSNISlots = 128`, 49 permanent slots `0..48`). Existing `SlotID` assignments are immutable across versions; retired entries retain their slot with `FlagDeprecated` and `DeprecatedInVersion`. No single hosting provider receives special-case privilege or boolean exemptions; operators exclude providers neutrally via `SNIProviderMask` (`DeniedProviders`).
 
-| Category | Example Domains | Transports | Behavioral Timing |
-| :--- | :--- | :--- | :--- |
-| **Apple Ecosystem & Music CDN** | `swcdn.apple.com`, `mesu.apple.com`, `updates.cdn-apple.com`, `amp-api.music.apple.com`, `is1-ssl.mzstatic.com`, `audio-ssl.itunes.apple.com` | TCP (`VTLS`) | Music/media peaks daytime and evening; OS updates 24/7; reachable in Google-restricted regions |
-| **Google Play & Android Sync** | `play.googleapis.com`, `android.googleapis.com`, `update.googleapis.com`, `dl.google.com` | TCP + QUIC (`VTLS`, `VQUIC`) | 24/7 steady background sync; omitted when `ExcludeGoogle = true` |
-| **Web Static Assets & Fonts** | `fonts.gstatic.com`, `fonts.googleapis.com`, `cdnjs.cloudflare.com`, `ajax.googleapis.com` | TCP + QUIC (`VTLS`, `VQUIC`) | 24/7 universal web background traffic; `404` on `/` is authentic and low-overhead |
-| **OS & Open-Source / Standards Infra** | `www.kernel.org`, `www.ietf.org`, `www.w3.org`, `one.one.one.one`, `deb.debian.org`, `packages.microsoft.com`, `registry.npmjs.org` | `VTLS` (all) / `VQUIC` (H3-capable subset) | 24/7 neutral technical background traffic |
+| Class (`SNIClassMask`) | Bit | Slots | Example Domains | Transports | Notes |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `ClassUpdateApple` (`update-apple`) | `0x0001` | `0..5` | `swcdn.apple.com`, `oscdn.apple.com`, `mesu.apple.com`, `updates.cdn-apple.com`, `gdmf.apple.com`, `gs.apple.com` | `VTLS` | Apple Enterprise Do-Not-Inspect OS/software update CDNs (`FlagLikelyBypassMITM`) |
+| `ClassUpdateMS` (`update-ms`) | `0x0002` | `6..10` | `officecdn.microsoft.com`, `packages.microsoft.com`, `download.visualstudio.microsoft.com`, `dl.delivery.mp.microsoft.com`, `res.cdn.office.net` | `VTLS` (all), `VQUIC` (`res.cdn.office.net`) | Microsoft 365 Optimize/Allow & Windows/VS update CDNs (`FlagLikelyBypassMITM`) |
+| `ClassUpdateOSS` (`update-oss`) | `0x0004` | `11..15` | `www.kernel.org`, `cdn.kernel.org`, `deb.debian.org`, `archive.ubuntu.com`, `static.rust-lang.org` | `VTLS`, `VQUIC` (Fastly-hosted subset) | Open-source OS and kernel distribution |
+| `ClassAppMedia` (`app-media`) | `0x0008` | `16..23` | `amp-api.music.apple.com`, `audio-ssl.itunes.apple.com`, `aod.itunes.apple.com`, `is1-ssl.mzstatic.com`, `play.googleapis.com`, `android.googleapis.com`, `update.googleapis.com`, `dl.google.com` | `VTLS` (all), `VQUIC` (Android sync subset) | Balanced multi-vendor media and app sync traffic |
+| `ClassWebAssets` (`web-assets`) | `0x0010` | `24..29` | `cdnjs.cloudflare.com`, `unpkg.com`, `cdn.jsdelivr.net`, `fonts.gstatic.com`, `fonts.googleapis.com`, `ajax.googleapis.com` | `VTLS`, `VQUIC` | Universal static web fonts and JS/CSS CDNs |
+| `ClassDevRegistry` (`dev-registry`) | `0x0020` | `30..34` | `registry.npmjs.org`, `pypi.org`, `files.pythonhosted.org`, `index.crates.io`, `proxy.golang.org` | `VTLS`, `VQUIC` | Developer package and module registries |
+| `ClassVendorBuckets` (`vendor-buckets`) | `0x0040` | `35..39` | `awscli.amazonaws.com`, `rust-lang-ci2.s3.amazonaws.com`, `releases.hashicorp.com`, `dl.k8s.io`, `cdn.dl.k8s.io` | `VTLS`, `VQUIC` (non-S3-legacy subset) | Exact-match vendor-owned read-only binary distribution buckets (`FlagVendorReadOnlyBucket`); wildcard `*.s3.amazonaws.com` is strictly excluded |
+| `ClassStandardsNet` (`standards-net`) | `0x0080` | `40..43` | `www.ietf.org`, `www.w3.org`, `one.one.one.one`, `dns.quad9.net` | `VTLS`, `VQUIC` | Neutral standards and DoH infrastructure |
+| `ClassPinnedEnterprise` (`pinned-enterprise`) | `0x0100` | `44..48` | `configuration.apple.com`, `setup.icloud.com`, `statics.teams.cdn.office.net`, `ocsp2.apple.com`, `crl.apple.com` | `VTLS` (all), `VQUIC` (`statics.teams.cdn.office.net`) | Certificate-pinned Do-Not-Inspect hosts; excluded from `ClassAllDefault` and used only on explicit opt-in or one-shot MITM bypass |
 
-### Selection Rules (`PickSNI` / `SNIPicker`)
-1. **Strict Capability & Policy Filtering**: `VQUIC` selects exclusively from entries with `SupportsQUIC == true`. If the remote `RouterAddress` specifies an explicit `sni` allowlist, selection intersects with that allowlist. `ExcludeGoogle` filters Google-hosted domains for restricted regions.
-2. **Session Affinity**: Each `(localSeed, peerHash, transport)` tuple maps to an active sticky assignment `(profile, cohort, expiresAt)` for a deterministic jittered window (`profile.SessionTTL`, typically `20m..75m`) so reconnects to the same peer maintain a coherent SNI instead of randomly hopping on every dial.
-3. **Timing-Aware Diurnal Weighting & Cooldowns**: Candidate selection weights each profile by its base weight multiplied by a diurnal time-of-day factor (`PeakStartHour..PeakEndHour` in local or UTC time), skips recently expired or failed domains still inside their `Cooldown` window, and prefers companion domains within the same cohort during soft rotation before switching cohorts.
+### 6.1 Deterministic Per-Relay Auto-Pinning (`AutoPinServerPolicy`)
+
+Allowing a single relay IP to accept and proxy dozens of unrelated vendor SNIs lets an active prober fingerprint the server in two probes (serving both Apple and Cloudflare certificates from one IP). By default (`DisableAutoPin == false` when no explicit `SNIs`, `SNIClasses`, or `SNISlots` are configured), `VTLSManager` and `VQUICManager` derive a deterministic seed `SHA256("ivnp-veil-public-seed-v1" || staticPublicKey)` (using only the public key so zero private key bits correlate with the chosen class) and call `AutoPinServerPolicy`:
+
+1. Selects one transport-compatible class from `ClassAllDefault` (`ClassPinnedEnterprise` is excluded by default).
+2. Narrows that class to a single coherent cohort of `2..4` domains (`PinClassPolicy`) and encodes them into `SNIServerPolicy{DBVersion, Classes, Slots, FallbackAddr}`.
+3. Pins `FallbackAddr` strictly to one host from that exact cohort. `SNIServerPolicy.ResolveFallbackAddr` refuses to dial arbitrary unapproved SNIs, eliminating open-relay SSRF and multi-vendor probe oracles.
+4. Publishes the compact bitset (`dv`, `sc`, `sb`) in `RouterInfo`, keeping global overlay traffic spread across all 8 default classes while each individual relay behaves consistently like one coherent origin.
+
+### 6.2 Client Selection, Forward-Compatible Bitsets & Opt-In One-Shot MITM Bypass (`SNIPicker`)
+
+1. **Forward-Compatible Intersection**: `SNIPicker.Pick` intersects the remote relay's `PeerClasses` (`sc`) and `PeerSlots` (`sb`) against slots active in `min(localDBVersion, PeerDBVersion)` matching the transport (`FlagTCP` or `FlagQUIC`) and not excluded by `DeniedProviders`. Unknown higher slot bits from a newer `PeerDBVersion` are ignored cleanly during `ParseSNISlotBitset`.
+2. **Session Affinity & Diurnal Weighting**: Each `(localSeed, peerHash, transport)` tuple maps to an active sticky assignment `(profile, cohort, expiresAt)` for a deterministic jittered window (`profile.SessionTTL`, `25m..60m`). Candidates are weighted in a zero-allocation stack array by `Weight` multiplied by a diurnal peak factor (`PeakStartHour..PeakEndHour`), skipping entries in `Cooldown` and preferring same-cohort rotation.
+3. **Opt-In One-Shot MITM Bypass**: When a client enables `AllowMITMBypass = true` and a VTLS dial fails with `veil.ErrServerBind` (indicating certificate substitution by an SSL-inspecting middlebox), `VTLSManager` calls `picker.ReportMITMSuspected(peerHash, TransportVTLS)`. The next single dial attempt promotes `FlagLikelyBypassMITM` candidates within the peer's advertised bitset (`sc`/`sb`), then immediately consumes the one-shot hint.
 
 ---
 
-## 7. Multi-Network Dedicated Reseed (`cmd/ivnp-reseed`)
+## 7. Two-Gear Anti-Open-Proxy Fallback Throttling (`dataplane/internal/transport/veil/fallback_limit.go`)
 
-`ivnp-reseed` serves dedicated IVNP network SU3 archives alongside the primary public I2P (`netId=2`) archive while enforcing strict isolation:
+Unauthenticated probes that fail VTLS or VQUIC verification are proxied to the relay's pinned `FallbackAddr` so active probes observe genuine TLS 1.3 or HTTP/3 origin responses. To prevent abusive clients from exploiting fallback forwarding as a free reverse proxy or UDP reflector, `FallbackLimiter` enforces a two-gear rate and budget policy per connection and per source subnet (`/24` IPv4 or `/48` IPv6):
 
-- **Partitioned Stores & Archives**: Each dedicated network (`-dedicated-netids`, `-dedicated-seed-dir`) maintains an independent `PeerStore` and signed `ReseedPackage` (`i2pseeds-net<id>.su3`), served via `/i2pseeds.su3?netid=<id>` and `/net/<id>/i2pseeds.su3`.
+| Parameter | VTLS (TCP) Default | VQUIC (UDP) Default | Purpose |
+| :--- | :--- | :--- | :--- |
+| **Gear 1 Burst (`BurstBytes`)** | `24 KiB` | `16 KiB` | Passes TLS 1.3 / QUIC handshake, certificate chain, and initial HTTP response headers at native RTT with zero artificial jitter |
+| **Gear 2 Tarpit (`SlowRateBytesPerSec`)** | `4 KiB/s` | `4 KiB/s` | Drops sustained unauthenticated transfer throughput to `4 KiB/s` after the initial burst |
+| **Hard Byte Cap (`HardMaxBytes`)** | `96 KiB` | `48 KiB` | Terminates the fallback flow once transferred bytes reach the cap |
+| **Wall-Clock Lifetime (`MaxDuration`)** | `12s` | `12s` | Hard socket deadline from probe arrival |
+| **Concurrency (`MaxConcurrentPerSubnet` / `MaxGlobalConcurrent`)** | `3` / `32` | `3` / `32` | Bounds concurrent fallback flows per `/24` (IPv4) or `/48` (IPv6) and globally |
+| **Global Rate (`GlobalRateBytesPerSec`)** | `128 KiB/s` | `128 KiB/s` | Shared token bucket across all active fallback probes on the relay |
+| **UDP Anti-Amplification (`UDPMaxAmplification`, `UDPMaxPackets`)** | N/A | `3x`, `48` packets | Enforces RFC 9000 3x amplification ceiling (`outbound <= 3 * inbound`) and packet cap on UDP probes |
+
+Fallback proxying enforces strict target pinning: `ResolveFallbackAddr` routes only to the relay's configured or auto-pinned `FallbackAddr` and never resolves or dials an attacker-chosen SNI hostname.
+
+---
+
+## 8. Single-Port Multi-`netId` Socket Multiplexer (`SharedPortMux`)
+
+`SharedPortMux` (`dataplane/internal/router/shared_port_mux.go`, exported as `dataplane.RouterSharedPortMux`) allows one OS TCP port and one OS UDP port to serve multiple transport protocols (`VTLS` + `NTCP2` on TCP; `VQUIC` + `SSU2` on UDP) across multiple `netId` contexts simultaneously (for example, `ivnp_net` `netId = 105` alongside public `i2p` `netId = 2` on port `443` or an ephemeral `:0` `ShareGroup`).
+
+### 8.1 TCP Demultiplexing (`ListenStreamRoute`)
+
+1. **Bounded Classification Pool**: Incoming TCP connections are accepted and dispatched to at most `128` concurrent classifier workers (`sharedTCPMaxClassifyWorkers`) with a `5s` peek timeout (`sharedTCPPeekTimeout`).
+2. **TLS 1.3 Record Inspection (`0x16 0x03`)**: If the first two bytes match a TLS handshake record, the classifier reads the full `ClientHello` record (capped at `16384` bytes), parses `SNI`, `random`, `legacy_session_id`, and `key_share`, and tests every registered `VTLS` route by verifying `veil.OpenAuthToken` against that route's `(StaticPrivate, NetworkID, ShortID)`. The first matching `(netId, VTLS)` route receives the connection wrapped in a `prefixedConn` that replays the exact peeked bytes (preserving `CloseWrite`).
+3. **NTCP2 SessionRequest Probe**: If the stream is not TLS (or matches no `VTLS` route), the classifier peeks `64` bytes and runs `ntcp2.ProbeSessionRequestHeader` against each registered `NTCP2` route (`AES-256-CBC` unmask + X25519 + AEAD open + `NetworkID` check). Matching connections dispatch to that `netId`'s `NTCP2Manager`.
+4. **VTLS Active-Probe Fallback**: Unmatched TLS `ClientHello` streams fall through to the registered `VTLS` fallback route, which splices them through `FallbackLimiter` to its pinned `FallbackAddr`. Unmatched non-TLS garbage is closed immediately.
+
+### 8.2 UDP Demultiplexing (`ListenUDPRoute`)
+
+1. **O(1) VQUIC CID Fast Path**: Outbound VQUIC Long Header packets (`0x80` set) snoop the local `SCID` into a bounded table (`sharedUDPMaxVQUICCIDs = 8192`, `15m` TTL). Inbound Short Header (`0x40` fixed bit) and Long Header packets carrying a known `DCID` route directly to the owning `VQUIC` route in $O(1)$ without cryptographic probing.
+2. **VQUIC Initial Classification**: Unknown QUIC v1 Long Header Initial packets (`version == 0x00000001`, type `0x00`) are decrypted once via `vquic.ProbeClientInitial` and checked across registered `VQUIC` routes (`veil.OpenAuthToken`). Matching packets register their `DCID` and route to the owning `VQUIC` context.
+3. **SSU2 Multi-`netId` Classification**: Non-VQUIC datagrams test each registered `SSU2` route's `SSU2Manager.MatchInboundPacket(packet, remote)`, matching established sessions (`PeekDestinationID`), inbound/outbound handshakes (`PeekSessionRequest`, outbound `Retry`/`SessionCreated`), and out-of-session packets (`PeekOutOfSession` stack-only AEAD tag check).
+4. **VQUIC Fallback**: Unmatched QUIC Initial datagrams route to the designated `VQUIC` fallback route for anti-amplification bounded HTTP/3 fallback proxying. All copied static private keys and IVs inside route tables are explicitly wiped on route deregistration and `Close()`.
+
+---
+
+## 9. Multi-Network Dedicated Reseed (`cmd/ivnp-reseed`)
+
+`ivnp-reseed` serves dedicated IVNP network SU3 archives (including official `netId = 105`) alongside the primary public I2P (`netId = 2`) archive while enforcing strict isolation:
+
+- **Partitioned Stores & Archives**: Each dedicated network (`-dedicated-netids 105`, `-dedicated-seed-dir`) maintains an independent `PeerStore` and signed `ReseedPackage` (`i2pseeds-net105.su3`), served via `/i2pseeds.su3?netid=105` and `/net/105/i2pseeds.su3` with `Cache-Control: private`.
 - **Zero Public Leakage**:
   - Public `netId == 2` stores and archives reject any `RouterInfo` whose `netId != 2` or that publishes non-public `VTLS`/`VQUIC` addresses.
-  - Public dashboard (`/`, `/stats`, `/health`) reports strictly the primary public `netId == 2` store and never exposes dedicated network IDs, peer lists, IPs, or SNI configurations.
+  - Public dashboard (`/`, `/stats`, `/health`) reports strictly the primary public `netId == 2` store and never exposes dedicated network IDs, peer lists, IPs, or SNI bitsets.
   - Dedicated `netId != 2` stores admit verified `RouterInfo` records carrying dialable `VTLS`, `VQUIC`, `NTCP2`, or `SSU2` addresses matching that exact `netId`.

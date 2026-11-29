@@ -34,6 +34,10 @@ type RouterConfig struct {
 	// operations. Empty selects the netId=2 entry, or the first entry when no
 	// public context is configured.
 	DefaultNetwork string
+	// SharedPorts shares one OS TCP port across VTLS/NTCP2 and one OS UDP port
+	// across VQUIC/SSU2 across every configured network context (including
+	// ephemeral ":0" binds).
+	SharedPorts bool
 	// Networks lists the I2P protocol contexts this router serves: one
 	// independent network (own transports, own NetDB) per entry, each scoped
 	// to its netId.
@@ -75,16 +79,31 @@ type TransportConfig struct {
 // (NetworkID != 2).
 type VeilTransportConfig struct {
 	TransportConfig
-	// SNIs optionally restricts accepted inbound SNIs and advertises the
-	// peer allowlist in RouterInfo. Empty accepts the built-in SNI catalog.
+	// SNIs optionally specifies explicit/custom SNI hostnames accepted on
+	// inbound handshakes and advertised in RouterInfo. When SNIs, SNIClasses,
+	// and SNISlots are all empty and DisableAutoPin is false, the relay
+	// deterministically auto-pins one coherent class and 2..4 domains from
+	// its public static key.
 	SNIs []string
-	// FallbackAddr is an optional host:port active-probe fallback target.
+	// SNIClasses optionally restricts accepted/advertised SNIs by class bitmask.
+	SNIClasses SNIClassMask
+	// SNISlots optionally restricts accepted/advertised SNIs by immutable SlotID bitset.
+	SNISlots SNISlotBitset
+	// DeniedProviders neutrally excludes specific hosting providers from
+	// auto-pinning and outbound SNI selection without privileging any vendor.
+	DeniedProviders SNIProviderMask
+	// AllowMITMBypass enables a single one-shot promotion to LikelyBypassMITM
+	// domains when TLS server-binding verification indicates MITM interception.
+	AllowMITMBypass bool
+	// DisableAutoPin disables deterministic per-relay class auto-pinning when
+	// no explicit SNIs, SNIClasses, or SNISlots are configured.
+	DisableAutoPin bool
+	// FallbackAddr pins the active-probe fallback host:port target. Empty uses
+	// the deterministic fallback host selected from the pinned SNI cohort.
 	FallbackAddr string
 	// ShortID is an optional 1..8 byte hex cluster short ID. Empty uses the
 	// router's persisted per-node short ID.
 	ShortID string
-	// ExcludeGoogle omits Google-hosted camouflage domains from the SNI picker.
-	ExcludeGoogle bool
 }
 
 type BootstrapConfig struct {
@@ -192,6 +211,22 @@ func DedicatedDestinationConfig() DestinationConfig {
 	}
 }
 
+// IVNPDestinationConfig returns destination defaults for the official dual-homed
+// IVNP preset (DefaultIVNPRouterConfig): one shared .b32.i2p identity bound to
+// both ivnp_net (netId 105) and public i2p (netId 2), returning on the fastest
+// network (ReadyAnyNetwork) and racing dials with Happy Eyeballs (ivnp_net
+// first, i2p hedged after DefaultHappyEyeballsDelay). Each network inherits
+// its profile's tunnel pool automatically (1-hop on ivnp_net, 3-hop on i2p).
+func IVNPDestinationConfig() DestinationConfig {
+	return DestinationConfig{
+		Policy:      DestinationPolicy{Kind: DestinationPublicLS2},
+		ReadyMode:   ReadyAnyNetwork,
+		Networks:    []string{NetworkNameIVNP, NetworkNamePublicI2P},
+		DialPolicy:  DialPolicy{Strategy: DialHappyEyeballs, FallbackDelay: DefaultHappyEyeballsDelay},
+		PacketQueue: PacketQueueConfig{MaxPackets: 64, MaxBytes: 1 << 20},
+	}
+}
+
 // DirectDestinationConfig returns destination defaults tuned for low-latency
 // direct meshes (0-hop client tunnels, 1 active and 1 backup tunnel per direction).
 func DirectDestinationConfig() DestinationConfig {
@@ -290,7 +325,7 @@ func validateTransport(field string, transport TransportConfig, profile NetworkP
 		}
 		if transport.Advertised != (netip.AddrPort{}) {
 			advertised := transport.Advertised.Addr()
-			validEndpoint := transport.Advertised.IsValid() && transport.Advertised.Port() != 0
+			validEndpoint := transport.Advertised.IsValid() && (transport.Advertised.Port() != 0 || transport.Bind.Port() == 0)
 			allowLoopback := profile == NetworkProfileDirect || profile == NetworkProfileDedicated
 			validAddress := !advertised.Is4In6() && advertised.Zone() == "" &&
 				(advertised.IsGlobalUnicast() || (allowLoopback && advertised.IsLoopback()))
@@ -314,7 +349,9 @@ func validateTransport(field string, transport TransportConfig, profile NetworkP
 func validateVeilTransport(field string, transport VeilTransportConfig, profile NetworkProfile, isPublic bool) error {
 	if !transport.Enabled {
 		hasFields := transport.TransportConfig != (TransportConfig{}) || len(transport.SNIs) != 0 ||
-			transport.FallbackAddr != "" || transport.ShortID != "" || transport.ExcludeGoogle
+			transport.SNIClasses != 0 || !transport.SNISlots.IsZero() || transport.DeniedProviders != 0 ||
+			transport.AllowMITMBypass || transport.DisableAutoPin ||
+			transport.FallbackAddr != "" || transport.ShortID != ""
 		if hasFields {
 			return invalidConfig(field)
 		}
@@ -362,9 +399,13 @@ func runtimeVeilTransport(cfg VeilTransportConfig) state.ConfigurationTransport 
 			transport.SNIs[i] = strings.ToLower(strings.TrimSpace(sni))
 		}
 	}
+	transport.SNIClasses = uint16(cfg.SNIClasses)
+	transport.SNISlots = cfg.SNISlots.FormatHex()
+	transport.DeniedProviders = uint16(cfg.DeniedProviders)
+	transport.AllowMITMBypass = cfg.AllowMITMBypass
+	transport.DisableAutoPin = cfg.DisableAutoPin
 	transport.FallbackAddr = strings.TrimSpace(cfg.FallbackAddr)
 	transport.ShortID = strings.ToLower(strings.TrimSpace(cfg.ShortID))
-	transport.ExcludeGoogle = cfg.ExcludeGoogle
 	return transport
 }
 

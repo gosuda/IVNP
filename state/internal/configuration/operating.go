@@ -159,17 +159,23 @@ func (e Endpoint) String() string { return net.JoinHostPort(e.Host, strconv.Itoa
 
 // Transport configures a point-to-point network transport (NTCP2, SSU2, VTLS, or VQUIC).
 type Transport struct {
-	Enabled       bool
-	OutboundOnly  bool
-	Bind          Endpoint
-	Advertised    Endpoint
-	MaxSessions   int
-	IdleTimeout   time.Duration
-	Keepalive     time.Duration
-	SNIs          []string
-	FallbackAddr  string
-	ShortID       string
-	ExcludeGoogle bool
+	Enabled         bool
+	OutboundOnly    bool
+	Bind            Endpoint
+	Advertised      Endpoint
+	MaxSessions     int
+	IdleTimeout     time.Duration
+	Keepalive       time.Duration
+	SNIs            []string
+	SNIClasses      uint16
+	SNISlots        string
+	DeniedProviders uint16
+	AllowMITMBypass bool
+	DisableAutoPin  bool
+	FallbackAddr    string
+	ShortID         string
+	SharePort       bool
+	ShareGroup      string
 }
 
 // NAT configures NAT-PMP or UPnP port mapping discovery endpoints.
@@ -1074,6 +1080,13 @@ func applyTransport(transport *Transport, section string, values map[entryKey]st
 		}
 		transport.Keepalive = parsed
 	}
+	if value, ok := valueOf(values, section, "share_port"); ok {
+		parsed, err := parseBool(value)
+		if err != nil {
+			return invalid(section, "share_port")
+		}
+		transport.SharePort = parsed
+	}
 	return nil
 }
 
@@ -1107,6 +1120,46 @@ func applyVeilTransport(transport *Transport, section string, values map[entryKe
 			transport.SNIs = snis
 		}
 	}
+	if value, ok := valueOf(values, section, "sni_classes"); ok {
+		parsed, err := parseConfigSNIClasses(value)
+		if err != nil {
+			return invalid(section, "sni_classes")
+		}
+		transport.SNIClasses = parsed
+	}
+	if value, ok := valueOf(values, section, "sni_slots"); ok {
+		trimmed := strings.ToLower(strings.TrimSpace(value))
+		if trimmed != "" {
+			if len(trimmed)%2 != 0 || len(trimmed) > 128 {
+				return invalid(section, "sni_slots")
+			}
+			if _, err := hex.DecodeString(trimmed); err != nil {
+				return invalid(section, "sni_slots")
+			}
+		}
+		transport.SNISlots = trimmed
+	}
+	if value, ok := valueOf(values, section, "denied_providers"); ok {
+		parsed, err := parseConfigSNIProviders(value)
+		if err != nil {
+			return invalid(section, "denied_providers")
+		}
+		transport.DeniedProviders = parsed
+	}
+	if value, ok := valueOf(values, section, "allow_mitm_bypass"); ok {
+		parsed, err := parseBool(value)
+		if err != nil {
+			return invalid(section, "allow_mitm_bypass")
+		}
+		transport.AllowMITMBypass = parsed
+	}
+	if value, ok := valueOf(values, section, "auto_pin_sni"); ok {
+		parsed, err := parseBool(value)
+		if err != nil {
+			return invalid(section, "auto_pin_sni")
+		}
+		transport.DisableAutoPin = !parsed
+	}
 	if value, ok := valueOf(values, section, "fallback"); ok {
 		trimmed := strings.TrimSpace(value)
 		if trimmed != "" {
@@ -1128,14 +1181,97 @@ func applyVeilTransport(transport *Transport, section string, values map[entryKe
 		}
 		transport.ShortID = trimmed
 	}
-	if value, ok := valueOf(values, section, "exclude_google"); ok {
-		parsed, err := parseBool(value)
-		if err != nil {
-			return invalid(section, "exclude_google")
-		}
-		transport.ExcludeGoogle = parsed
-	}
 	return nil
+}
+
+func parseConfigSNIClasses(raw string) (uint16, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return 0, nil
+	}
+	if strings.HasPrefix(strings.ToLower(trimmed), "0x") {
+		v, err := strconv.ParseUint(trimmed[2:], 16, 16)
+		return uint16(v), err
+	}
+	var mask uint16
+	for part := range strings.SplitSeq(trimmed, ",") {
+		token := strings.ToLower(strings.TrimSpace(part))
+		if token == "" {
+			continue
+		}
+		switch token {
+		case "update-apple":
+			mask |= 1 << 0
+		case "update-ms":
+			mask |= 1 << 1
+		case "update-oss":
+			mask |= 1 << 2
+		case "app-media":
+			mask |= 1 << 3
+		case "web-assets":
+			mask |= 1 << 4
+		case "dev-registry":
+			mask |= 1 << 5
+		case "vendor-buckets":
+			mask |= 1 << 6
+		case "standards-net":
+			mask |= 1 << 7
+		case "pinned-enterprise":
+			mask |= 1 << 8
+		case "default":
+			mask |= (1 << 8) - 1
+		case "all":
+			mask |= (1 << 9) - 1
+		default:
+			v, err := strconv.ParseUint(strings.TrimPrefix(token, "0x"), 16, 16)
+			if err != nil {
+				return 0, errInvalidInteger
+			}
+			mask |= uint16(v)
+		}
+	}
+	return mask, nil
+}
+
+func parseConfigSNIProviders(raw string) (uint16, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return 0, nil
+	}
+	if strings.HasPrefix(strings.ToLower(trimmed), "0x") {
+		v, err := strconv.ParseUint(trimmed[2:], 16, 16)
+		return uint16(v), err
+	}
+	var mask uint16
+	for part := range strings.SplitSeq(trimmed, ",") {
+		token := strings.ToLower(strings.TrimSpace(part))
+		if token == "" {
+			continue
+		}
+		switch token {
+		case "apple":
+			mask |= 1 << 0
+		case "microsoft":
+			mask |= 1 << 1
+		case "google":
+			mask |= 1 << 2
+		case "cloudflare":
+			mask |= 1 << 3
+		case "fastly":
+			mask |= 1 << 4
+		case "aws-vendor":
+			mask |= 1 << 5
+		case "oss":
+			mask |= 1 << 6
+		default:
+			v, err := strconv.ParseUint(strings.TrimPrefix(token, "0x"), 16, 16)
+			if err != nil {
+				return 0, errInvalidInteger
+			}
+			mask |= uint16(v)
+		}
+	}
+	return mask, nil
 }
 
 func applyNAT(nat *NAT, values map[entryKey]string) error {
@@ -1738,10 +1874,10 @@ var operatingKeys = map[string]map[string]bool{
 	"state":       {"max_bytes": true, "max_destinations": true, "max_name_bytes": true, "tainted_copy": true, "promote_to_master": true, "lock_retry_interval": true},
 	"netdb":       {"bucket_capacity": true, "bucket_subnet_quota": true, "lookup_capacity": true, "bootstrap_router_info_files": true, "min_routers": true, "router_info_floodfill_k": true, "lease_set_floodfill_k": true, "exploration_bootstrap_delay": true, "exploration_steady_delay": true},
 	"tunnel":      {"enabled": true, "hops": true, "outbound_zero_hop": true, "allow_zero_hop_on_public": true, "ip_restriction": true, "exploratory_inbound_target": true, "exploratory_outbound_target": true, "exploratory_pool_capacity": true, "client_inbound_target": true, "client_outbound_target": true, "client_pool_capacity": true, "build_pending_capacity": true, "lifetime": true, "renew_before": true, "maintenance_interval": true, "probe_timeout": true, "probe_failure_threshold": true, "bandwidth_rate_bytes_per_second": true, "bandwidth_burst_bytes": true},
-	"ntcp2":       {"enabled": true, "outbound_only": true, "bind_host": true, "bind_port": true, "advertise_host": true, "advertise_port": true, "max_sessions": true, "idle_timeout": true, "keepalive": true},
-	"ssu2":        {"enabled": true, "outbound_only": true, "bind_host": true, "bind_port": true, "advertise_host": true, "advertise_port": true, "max_sessions": true, "idle_timeout": true, "keepalive": true},
-	"vtls":        {"enabled": true, "outbound_only": true, "bind_host": true, "bind_port": true, "advertise_host": true, "advertise_port": true, "max_sessions": true, "idle_timeout": true, "keepalive": true, "sni": true, "fallback": true, "short_id": true, "exclude_google": true},
-	"vquic":       {"enabled": true, "outbound_only": true, "bind_host": true, "bind_port": true, "advertise_host": true, "advertise_port": true, "max_sessions": true, "idle_timeout": true, "keepalive": true, "sni": true, "fallback": true, "short_id": true, "exclude_google": true},
+	"ntcp2":       {"enabled": true, "outbound_only": true, "bind_host": true, "bind_port": true, "advertise_host": true, "advertise_port": true, "max_sessions": true, "idle_timeout": true, "keepalive": true, "share_port": true},
+	"ssu2":        {"enabled": true, "outbound_only": true, "bind_host": true, "bind_port": true, "advertise_host": true, "advertise_port": true, "max_sessions": true, "idle_timeout": true, "keepalive": true, "share_port": true},
+	"vtls":        {"enabled": true, "outbound_only": true, "bind_host": true, "bind_port": true, "advertise_host": true, "advertise_port": true, "max_sessions": true, "idle_timeout": true, "keepalive": true, "share_port": true, "sni": true, "sni_classes": true, "sni_slots": true, "denied_providers": true, "allow_mitm_bypass": true, "auto_pin_sni": true, "fallback": true, "short_id": true},
+	"vquic":       {"enabled": true, "outbound_only": true, "bind_host": true, "bind_port": true, "advertise_host": true, "advertise_port": true, "max_sessions": true, "idle_timeout": true, "keepalive": true, "share_port": true, "sni": true, "sni_classes": true, "sni_slots": true, "denied_providers": true, "allow_mitm_bypass": true, "auto_pin_sni": true, "fallback": true, "short_id": true},
 	"nat":         {"natpmp_endpoint": true, "upnp_endpoint": true},
 	"reseed":      {"enabled": true, "required": true, "priority_endpoints": true, "priority_timeout": true, "endpoints": true, "timeout": true, "max_archive_bytes": true, "max_router_infos": true, "max_total_bytes": true, "bucket_subnet_quota": true, "bucket_admit_limit": true, "verify_anchor_count": true, "merge_wait": true, "trusted_cert_files": true},
 	"control":     {"enabled": true, "listen_host": true, "listen_port": true, "bearer_token": true, "max_connections": true},

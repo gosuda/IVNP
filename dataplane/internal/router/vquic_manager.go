@@ -3,12 +3,11 @@ package router
 import (
 	"cmp"
 	"context"
-	"crypto/ecdh"
 	"errors"
 	"log/slog"
 	"net"
 	"net/netip"
-	"strings"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -55,10 +54,17 @@ type VQUICManagerConfig struct {
 	StaticPrivate              []byte
 	ShortID                    [veil.ShortIDSize]byte
 	NetworkID                  uint8
+	SNIPolicy                  veil.SNIServerPolicy
+	SNIClasses                 veil.SNIClassMask
+	SNISlots                   veil.SNISlotBitset
 	AllowedSNIs                []string
+	DeniedProviders            veil.SNIProviderMask
+	AllowMITMBypass            bool
+	DisableAutoPin             bool
 	FallbackAddr               string
+	FallbackDial               func(context.Context, string) (net.Conn, error)
+	FallbackPolicy             veil.FallbackPolicy
 	SNIPicker                  *veil.SNIPicker
-	ExcludeGoogle              bool
 	HandshakeTimeout           time.Duration
 	IdleTimeout                time.Duration
 	Keepalive                  time.Duration
@@ -190,8 +196,7 @@ type VQUICManager struct {
 	staticPrivate [32]byte
 	shortID       [veil.ShortIDSize]byte
 	networkID     uint8
-	allowedSNIs   []string
-	fallbackAddr  string
+	sniPolicy     veil.SNIServerPolicy
 	sniPicker     *veil.SNIPicker
 	timeout       time.Duration
 	idleTimeout   time.Duration
@@ -253,26 +258,44 @@ func NewVQUICManager(config VQUICManagerConfig) (*VQUICManager, error) {
 	if config.NetworkID == vquicPublicNetworkID || len(config.StaticPrivate) != 32 {
 		return nil, ErrVQUICManagerConfig
 	}
-	if _, err := ecdh.X25519().NewPrivateKey(config.StaticPrivate); err != nil {
+	pubSeed, err := veilPublicSeed(config.StaticPrivate)
+	if err != nil {
 		return nil, ErrVQUICManagerConfig
 	}
 	if config.IdleTimeout < 0 || config.Keepalive < 0 {
 		return nil, ErrVQUICManagerConfig
 	}
+	policy := resolveManagerSNIPolicy(
+		pubSeed,
+		veil.TransportVQUIC,
+		config.SNIPolicy,
+		config.SNIClasses,
+		config.SNISlots,
+		config.AllowedSNIs,
+		config.FallbackAddr,
+		config.DeniedProviders,
+		config.DisableAutoPin,
+	)
 	picker := config.SNIPicker
 	if picker == nil {
 		picker = veil.NewSNIPicker(veil.SNIPickerConfig{
-			ExcludeGoogle: config.ExcludeGoogle,
+			LocalSeed:       pubSeed,
+			DeniedProviders: config.DeniedProviders,
+			AllowMITMBypass: config.AllowMITMBypass,
 		})
 	}
+	fallbackPolicy := config.FallbackPolicy
+	if fallbackPolicy == (veil.FallbackPolicy{}) {
+		fallbackPolicy = veil.DefaultUDPFallbackPolicy()
+	}
+	fallbackLimiter := veil.NewFallbackLimiter(fallbackPolicy, nil)
 	maxPending := cmp.Or(config.MaxPending, defaultVQUICMaxPending)
 	idleTimeout := cmp.Or(config.IdleTimeout, defaultVQUICIdleTimeout)
 	manager := &VQUICManager{
 		peers:          config.Peers,
 		shortID:        config.ShortID,
 		networkID:      config.NetworkID,
-		allowedSNIs:    append([]string(nil), config.AllowedSNIs...),
-		fallbackAddr:   strings.TrimSpace(config.FallbackAddr),
+		sniPolicy:      policy,
 		sniPicker:      picker,
 		timeout:        cmp.Or(config.HandshakeTimeout, defaultVQUICHandshakeTimeout),
 		idleTimeout:    idleTimeout,
@@ -289,7 +312,7 @@ func NewVQUICManager(config VQUICManagerConfig) (*VQUICManager, error) {
 		outboundBySCID: make(map[[dataplanevquic.ConnIDLen]byte]*vquicOutboundHandshake),
 		inboundBySCID:  make(map[[dataplanevquic.ConnIDLen]byte]*vquicInboundPending),
 		replay:         veil.NewReplayRing(),
-		fallback:       dataplanevquic.NewUDPFallbackProxy(vquicFallbackMaxFlows, vquicFallbackIdleTTL, nil),
+		fallback:       dataplanevquic.NewUDPFallbackProxyWithLimiter(vquicFallbackMaxFlows, vquicFallbackIdleTTL, config.FallbackDial, fallbackLimiter),
 		reporter:       config.PanicReporter,
 		metrics:        config.Metrics,
 		logger:         config.Logger,
@@ -298,6 +321,17 @@ func NewVQUICManager(config VQUICManagerConfig) (*VQUICManager, error) {
 	}
 	copy(manager.staticPrivate[:], config.StaticPrivate)
 	return manager, nil
+}
+
+// EffectiveSNIPolicy returns the resolved server SNI bitset/fallback policy
+// enforced by this VQUIC manager (including any auto-pinned class and slots).
+func (m *VQUICManager) EffectiveSNIPolicy() veil.SNIServerPolicy {
+	if m == nil {
+		return veil.SNIServerPolicy{}
+	}
+	policy := m.sniPolicy
+	policy.CustomSNIs = slices.Clone(policy.CustomSNIs)
+	return policy
 }
 
 // +checklocksexclude:m.mu
@@ -777,10 +811,13 @@ func (m *VQUICManager) openOutbound(ctx context.Context, peer foundation.Hash) e
 		return err
 	}
 	picked, _ := m.sniPicker.Pick(veil.SNIPickRequest{
-		Peer:        peer,
-		Transport:   veil.TransportVQUIC,
-		Now:         now,
-		AllowedSNIs: remoteInfo.snis,
+		Peer:          peer,
+		Transport:     veil.TransportVQUIC,
+		PeerDBVersion: remoteInfo.dbVersion,
+		PeerClasses:   remoteInfo.classes,
+		PeerSlots:     remoteInfo.slots,
+		AllowedSNIs:   remoteInfo.snis,
+		Now:           now,
 	})
 	clientHS, initDatagram, err := dataplanevquic.BuildClientInitial(dataplanevquic.ClientConfig{
 		ServerStaticPublic: remoteInfo.static[:],
@@ -820,7 +857,11 @@ func (m *VQUICManager) openOutbound(ctx context.Context, peer foundation.Hash) e
 	clientFin, client1RTT, server1RTT, peerDCID, err := clientHS.ProcessServerFlight(serverFlight)
 	if err != nil {
 		if ctx.Err() == nil {
-			m.sniPicker.ReportFailure(peer, veil.TransportVQUIC, picked.Host, bindings.Clock.Now())
+			if errors.Is(err, veil.ErrServerBind) {
+				m.sniPicker.ReportMITMSuspected(peer, veil.TransportVQUIC, picked.Host, bindings.Clock.Now())
+			} else {
+				m.sniPicker.ReportFailure(peer, veil.TransportVQUIC, picked.Host, bindings.Clock.Now())
+			}
 		}
 		return err
 	}
@@ -1029,7 +1070,7 @@ func (m *VQUICManager) handleInboundInitial(pkt []byte, remote netip.AddrPort) {
 		StaticPrivate:   m.staticPrivate[:],
 		NetworkID:       m.networkID,
 		ShortID:         m.shortID,
-		AllowedSNIs:     m.allowedSNIs,
+		SNIPolicy:       m.sniPolicy,
 		LocalRouterInfo: localRI,
 		Replay:          m.replay,
 		Clock:           bindings.Clock.Now,
@@ -1483,13 +1524,7 @@ func (m *VQUICManager) forwardFallback(remote netip.AddrPort, sni string, pkt []
 }
 
 func (m *VQUICManager) resolveFallbackTarget(sni string) string {
-	if m.fallbackAddr != "" {
-		return m.fallbackAddr
-	}
-	if profile, ok := veil.LookupSNIProfile(sni); ok && profile.SupportsQUIC {
-		return profile.FallbackAddr
-	}
-	return ""
+	return m.sniPolicy.ResolveFallbackAddr(sni, veil.TransportVQUIC)
 }
 
 func (m *VQUICManager) writeUDP(remote netip.AddrPort, data []byte) error {

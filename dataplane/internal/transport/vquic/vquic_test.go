@@ -288,6 +288,90 @@ func TestVQUICRejectsTamperedDCIDNonEmptySessionIDAndForwardsFallbackProbe(t *te
 	}
 }
 
+func TestVQUICProbeClientInitialAndFallbackAntiAmplification(t *testing.T) {
+	serverStatic, err := veil.GenerateX25519Key()
+	if err != nil {
+		t.Fatal(err)
+	}
+	shortID, err := veil.ParseShortID("0102030405060708")
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientHS, initPkt, err := BuildClientInitial(ClientConfig{
+		ServerStaticPublic: serverStatic.PublicKey().Bytes(),
+		NetworkID:          105,
+		ShortID:            shortID,
+		SNI:                "cdn.kernel.org",
+		LocalRouterInfo:    []byte("client-ri"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clientHS.Wipe()
+
+	dcid, scid, parsedCH, ok := ProbeClientInitial(initPkt)
+	if !ok {
+		t.Fatal("ProbeClientInitial returned ok=false on valid VQUIC Initial")
+	}
+	if scid != clientHS.LocalSCID() || parsedCH.SNI != "cdn.kernel.org" || dcid == ([ConnIDLen]byte{}) {
+		t.Fatalf("ProbeClientInitial mismatch: scid=%x sni=%q", scid, parsedCH.SNI)
+	}
+
+	// Verify 3x anti-amplification: 200B inbound permits <= 600B outbound even if upstream blasts 6x500B.
+	mockTarget, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mockTarget.Close()
+	go func() {
+		buf := make([]byte, 2048)
+		_, remote, readErr := mockTarget.ReadFromUDP(buf)
+		if readErr != nil {
+			return
+		}
+		chunk := bytes.Repeat([]byte("A"), 500)
+		for range 6 {
+			_, _ = mockTarget.WriteToUDP(chunk, remote)
+		}
+	}()
+
+	limiter := veil.NewFallbackLimiter(veil.FallbackPolicy{
+		BurstBytes:             4096,
+		SlowRateBytesPerSec:    64 << 10,
+		HardMaxBytes:           8192,
+		MaxDuration:            5 * time.Second,
+		GlobalRateBytesPerSec:  128 << 10,
+		MaxConcurrentPerSubnet: 2,
+		MaxGlobalConcurrent:    8,
+		UDPMaxPackets:          10,
+		UDPMaxAmplification:    3,
+	}, nil)
+	proxy := NewUDPFallbackProxyWithLimiter(8, 2*time.Second, nil, limiter)
+	defer proxy.Close()
+
+	replies := make(chan int, 8)
+	src := netip.MustParseAddrPort("198.51.100.9:51234")
+	if err := proxy.Forward(t.Context(), src, mockTarget.LocalAddr().String(), make([]byte, 200), func(_ netip.AddrPort, resp []byte) {
+		replies <- len(resp)
+	}); err != nil {
+		t.Fatalf("UDPFallbackProxy.Forward: %v", err)
+	}
+	totalOut := 0
+	timer := time.NewTimer(250 * time.Millisecond)
+	defer timer.Stop()
+	for {
+		select {
+		case n := <-replies:
+			totalOut += n
+		case <-timer.C:
+			if totalOut == 0 || totalOut > 600 {
+				t.Fatalf("UDP fallback emitted %d bytes for 200B inbound, want 1..600 (3x anti-amplification)", totalOut)
+			}
+			return
+		}
+	}
+}
+
 func BenchmarkVQUICShortHeaderSeal(b *testing.B) {
 	var secret [32]byte
 	for i := range secret {

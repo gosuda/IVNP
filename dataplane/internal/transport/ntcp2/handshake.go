@@ -241,6 +241,21 @@ func ReadSessionRequest(reader io.Reader, staticPrivate, remoteHash, remoteIV []
 	return responder, options, nil
 }
 
+// ProbeSessionRequestHeader reports whether header64 is an authentic NTCP2
+// message-1 header encrypted to (staticPrivate, remoteHash, remoteIV) for
+// expectedNetwork. Temporary Noise state is wiped before returning.
+func ProbeSessionRequestHeader(header64, staticPrivate, remoteHash, remoteIV []byte, expectedNetwork uint8) bool {
+	if len(header64) != SessionRequestCiphertextLen || len(staticPrivate) != 32 || len(remoteHash) != 32 || len(remoteIV) != aes.BlockSize {
+		return false
+	}
+	responder, _, err := parseSessionRequestHeader(header64, staticPrivate, remoteHash, remoteIV, expectedNetwork)
+	if err != nil {
+		return false
+	}
+	responder.ReleaseSensitive()
+	return true
+}
+
 func parseSessionRequestHeader(src, staticPrivate, remoteHash, remoteIV []byte, expectedNetwork uint8) (*Responder, SessionRequestOptions, error) {
 	if len(src) != SessionRequestCiphertextLen || len(remoteHash) != 32 || len(remoteIV) != aes.BlockSize {
 		return nil, SessionRequestOptions{}, ErrHandshake
