@@ -448,7 +448,7 @@ func (n *TunnelNetwork) dialStream(ctx context.Context, address string, localPor
 		if feedback != nil {
 			feedback.Established()
 		}
-		if err = connection.sendACK(); err != nil && !errors.Is(err, ErrTunnelBackpressure) {
+		if err = connection.sendACK(false); err != nil && !errors.Is(err, ErrTunnelBackpressure) {
 			connection.abort(false)
 			return nil, err
 		}
@@ -1652,7 +1652,9 @@ func (c *tunnelConn) handle(ctx context.Context, delivery Delivery, packet Packe
 		}
 	}
 	if sendACK {
-		if err := c.sendACK(); err != nil && !errors.Is(err, ErrTunnelBackpressure) {
+		// When finishClose tears down the connection immediately below, allow
+		// the queued final ACK to drain out so the peer's Close completes.
+		if err := c.sendACK(finishClose); err != nil && !errors.Is(err, ErrTunnelBackpressure) {
 			return err
 		}
 	}
@@ -1932,7 +1934,7 @@ func (c *tunnelConn) releaseSynchronizeLocked() {
 // +checklocksexclude:c.readMu
 // +checklocksexclude:c.network.mu
 // +checklocksexclude:c.network.outboundMu
-func (c *tunnelConn) sendACK() error {
+func (c *tunnelConn) sendACK(allowClosed bool) error {
 	c.mu.Lock()
 	if c.remoteID == 0 || c.isDoneLocked() {
 		c.mu.Unlock()
@@ -1947,12 +1949,13 @@ func (c *tunnelConn) sendACK() error {
 		return err
 	}
 	return c.queueProtocolRequest(sendRequest{
-		connection: c,
-		wire:       wire,
-		lease:      lease,
-		ctx:        c.network.ctx,
-		unpaced:    true,
-		expendable: true,
+		connection:  c,
+		wire:        wire,
+		lease:       lease,
+		ctx:         c.network.ctx,
+		allowClosed: allowClosed,
+		unpaced:     true,
+		expendable:  true,
 	})
 }
 
@@ -2147,7 +2150,7 @@ func (c *tunnelConn) retry(now time.Time) []leasedSend {
 		pending.lease.retain()
 		resend = append(resend, leasedSend{wire: pending.wire, lease: pending.lease})
 		lost = true
-		if pending.retries >= 2 {
+		if pending.retries >= 2 && !(c.localWriteClosed && sequence == c.localCloseSequence) {
 			reportSilent = true
 		}
 	}

@@ -1445,7 +1445,9 @@ func TestDaemonNewProductionGraphPublicAndEncryptedDestinations(t *testing.T) {
 	network.mu.RLock()
 	lookups := network.lookups
 	network.mu.RUnlock()
-	if lookups < 2 {
+	// Public's garlic message bundles its local LeaseSet2, so encrypted may
+	// resolve public from that clove without issuing a second floodfill lookup.
+	if lookups < 1 {
 		t.Fatalf("RequestManager lookups = %d", lookups)
 	}
 	publicRatchet, encryptedRatchet := publicRuntime.ratchet.Stats(), encryptedRuntime.ratchet.Stats()

@@ -497,3 +497,135 @@ func TestEstablishedStreamReportsRouteSilentOnConsecutiveRTOs(t *testing.T) {
 		}
 	})
 }
+
+func TestSequentialGracefulCloseDeliversFinalACK(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		fabric := &streamFabric{networks: make(map[foundation.Hash]*TunnelNetwork)}
+		recorder := &routeSilentRecorder{TunnelSender: fabric}
+		clientLocal, err := foundation.GenerateLegacyLocalDestination()
+		if err != nil {
+			t.Fatal(err)
+		}
+		serverLocal, err := foundation.GenerateLegacyLocalDestination()
+		if err != nil {
+			t.Fatal(err)
+		}
+		client, err := NewTunnelNetwork(TunnelNetworkConfig{
+			Destination:     clientLocal,
+			Sender:          recorder,
+			RetransmitAfter: 250 * time.Millisecond,
+			MaxRetries:      4,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer client.Close()
+		server, err := NewTunnelNetwork(TunnelNetworkConfig{
+			Destination:     serverLocal,
+			Sender:          fabric,
+			RetransmitAfter: 250 * time.Millisecond,
+			MaxRetries:      4,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer server.Close()
+		fabric.networks[client.localHash] = client
+		fabric.networks[server.localHash] = server
+
+		listener, err := server.ListenI2P(t.Context(), ":80")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer listener.Close()
+
+		outbound, err := client.DialI2P(t.Context(), net.JoinHostPort(server.B32(), "80"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		inbound, err := listener.Accept()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		deadline := time.Now().Add(500 * time.Millisecond)
+		_ = outbound.SetDeadline(deadline)
+		_ = inbound.SetDeadline(deadline)
+
+		if err := inbound.Close(); err != nil {
+			t.Fatalf("inbound.Close = %v", err)
+		}
+		if err := outbound.Close(); err != nil {
+			t.Fatalf("outbound.Close = %v (final CLOSE ACK dropped)", err)
+		}
+		synctest.Wait()
+		if got := recorder.count(); got != 0 {
+			t.Fatalf("ReportRouteSilent calls during graceful close = %d, want 0", got)
+		}
+	})
+}
+
+func TestBareCloseRetransmitsDoNotReportRouteSilent(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		fabric := &streamFabric{networks: make(map[foundation.Hash]*TunnelNetwork)}
+		recorder := &routeSilentRecorder{TunnelSender: fabric}
+		clientLocal, err := foundation.GenerateLegacyLocalDestination()
+		if err != nil {
+			t.Fatal(err)
+		}
+		serverLocal, err := foundation.GenerateLegacyLocalDestination()
+		if err != nil {
+			t.Fatal(err)
+		}
+		client, err := NewTunnelNetwork(TunnelNetworkConfig{
+			Destination:     clientLocal,
+			Sender:          recorder,
+			RetransmitAfter: 250 * time.Millisecond,
+			MaxRetries:      4,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer client.Close()
+		server, err := NewTunnelNetwork(TunnelNetworkConfig{
+			Destination:     serverLocal,
+			Sender:          fabric,
+			RetransmitAfter: 250 * time.Millisecond,
+			MaxRetries:      4,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer server.Close()
+		fabric.networks[client.localHash] = client
+		fabric.networks[server.localHash] = server
+
+		listener, err := server.ListenI2P(t.Context(), ":80")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer listener.Close()
+
+		outbound, err := client.DialI2P(t.Context(), net.JoinHostPort(server.B32(), "80"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		inbound, err := listener.Accept()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer inbound.Close()
+
+		// Blackhole outbound CLOSE frames so CLOSE retransmits past retry #2.
+		recorder.mu.Lock()
+		recorder.drop = true
+		recorder.mu.Unlock()
+
+		_ = outbound.SetWriteDeadline(time.Now().Add(1500 * time.Millisecond))
+		_ = outbound.Close()
+		synctest.Wait()
+		if got := recorder.count(); got != 0 {
+			t.Fatalf("ReportRouteSilent calls on bare CLOSE retries = %d, want 0", got)
+		}
+	})
+}
