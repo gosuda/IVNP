@@ -4,6 +4,7 @@ package router
 
 import (
 	"context"
+	"crypto/ecdh"
 	"net"
 	"net/netip"
 	"os"
@@ -68,6 +69,32 @@ func TestStableRouterSSU2Interop(t *testing.T) {
 		t.Fatal(err)
 	}
 	local, staticPrivate, introKey := newSSU2TestLocal(t, connection.LocalAddr().String())
+	// Listening on 0.0.0.0 behind NAT must advertise an unpublished IPv4 SSU2
+	// address with caps=4 rather than host=0.0.0.0, which Java I2P bans as an
+	// IP mismatch and i2pd drops as an invalid unspecified host.
+	staticKey, err := ecdh.X25519().NewPrivateKey(staticPrivate)
+	if err != nil {
+		_ = connection.Close()
+		t.Fatal(err)
+	}
+	if err = local.ReplaceAddresses([]transportTestAddress{{
+		Transport: "SSU2",
+		Cost:      3,
+		Options: []transportTestOption{
+			{Key: "caps", Value: "4"},
+			{Key: "i", Value: foundation.EncodeI2PBase64(introKey)},
+			{Key: "s", Value: foundation.EncodeI2PBase64(staticKey.PublicKey().Bytes())},
+			{Key: "v", Value: "2"},
+		},
+	}}); err != nil {
+		_ = connection.Close()
+		t.Fatal(err)
+	}
+	local.SetReachability(transportTestFirewalled)
+	if err = local.Publish(t.Context()); err != nil {
+		_ = connection.Close()
+		t.Fatal(err)
+	}
 	database := newTransportTestPeers()
 	if err = database.AdmitRouterInfo(peer, uint64(time.Now().UnixMilli())); err != nil {
 		_ = connection.Close()

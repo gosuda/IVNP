@@ -3,6 +3,8 @@ package noderuntime
 import (
 	"cmp"
 	"context"
+	"crypto/ecdh"
+	"crypto/rand"
 	"errors"
 	"io"
 	"log/slog"
@@ -668,4 +670,192 @@ func TestParallelNATPMPProbingFindsResponsiveGatewayAndCachesFailureAcrossSpecs(
 			t.Fatalf("UDP mapping after TCP Map error = %#v, %v; want port 44445", udpMapping, err)
 		}
 	})
+}
+
+func publishedOptionMap(options []router.MappingOption) map[string]string {
+	out := make(map[string]string, len(options))
+	for _, option := range options {
+		out[option.Key] = option.Value
+	}
+	return out
+}
+
+func TestStaticAddressPublisherPublishesCanonicalSSU2AndUnpublishedCaps(t *testing.T) {
+	ntcpKey, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ssuKey, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bundle := state.SecureStateBundle{
+		NTCP2StaticPrivate: ntcpKey.Bytes(),
+		NTCP2StaticIV:      make([]byte, 16),
+		SSU2StaticPrivate:  ssuKey.Bytes(),
+		SSU2IntroKey:       make([]byte, 32),
+	}
+
+	cases := []struct {
+		name      string
+		cfg       state.ConfigurationOperating
+		wantCaps  string
+		wantHost  string
+		wantPort  string
+		wantStyle string
+	}{
+		{
+			name: "default ipv4 unpublished",
+			cfg: state.ConfigurationOperating{
+				Network: state.ConfigurationNetwork{IPv4: true},
+				NTCP2:   state.ConfigurationTransport{Enabled: true, Bind: state.ConfigurationEndpoint{Host: "0.0.0.0"}},
+				SSU2:    state.ConfigurationTransport{Enabled: true, Bind: state.ConfigurationEndpoint{Host: "0.0.0.0"}},
+			},
+			wantCaps:  "4",
+			wantStyle: "SSU2",
+		},
+		{
+			name: "dual-stack outbound-only client",
+			cfg: state.ConfigurationOperating{
+				Network: state.ConfigurationNetwork{IPv4: true, IPv6: true},
+				NTCP2:   state.ConfigurationTransport{Enabled: true, OutboundOnly: true},
+				SSU2:    state.ConfigurationTransport{Enabled: true, OutboundOnly: true},
+			},
+			wantCaps:  "46",
+			wantStyle: "SSU2",
+		},
+		{
+			name: "ipv6-only unpublished",
+			cfg: state.ConfigurationOperating{
+				Network: state.ConfigurationNetwork{IPv6: true},
+				NTCP2:   state.ConfigurationTransport{Enabled: true, Bind: state.ConfigurationEndpoint{Host: "::"}},
+				SSU2:    state.ConfigurationTransport{Enabled: true, Bind: state.ConfigurationEndpoint{Host: "::"}},
+			},
+			wantCaps:  "6",
+			wantStyle: "SSU2",
+		},
+		{
+			name: "ipv4 bind restricts dual-stack network to 4",
+			cfg: state.ConfigurationOperating{
+				Network: state.ConfigurationNetwork{IPv4: true, IPv6: true},
+				NTCP2:   state.ConfigurationTransport{Enabled: true, Bind: state.ConfigurationEndpoint{Host: "0.0.0.0"}},
+				SSU2:    state.ConfigurationTransport{Enabled: true, Bind: state.ConfigurationEndpoint{Host: "0.0.0.0"}},
+			},
+			wantCaps:  "4",
+			wantStyle: "SSU2",
+		},
+		{
+			name: "statically advertised omits family caps",
+			cfg: state.ConfigurationOperating{
+				Network: state.ConfigurationNetwork{IPv4: true},
+				NTCP2: state.ConfigurationTransport{
+					Enabled:    true,
+					Bind:       state.ConfigurationEndpoint{Host: "0.0.0.0", Port: 9101},
+					Advertised: state.ConfigurationEndpoint{Host: "203.0.113.10", Port: 9101},
+				},
+				SSU2: state.ConfigurationTransport{
+					Enabled:    true,
+					Bind:       state.ConfigurationEndpoint{Host: "0.0.0.0", Port: 9102},
+					Advertised: state.ConfigurationEndpoint{Host: "203.0.113.10", Port: 9102},
+				},
+			},
+			wantHost:  "203.0.113.10",
+			wantPort:  "9102",
+			wantStyle: "SSU2",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			pub, err := newStaticAddressPublisher(tc.cfg, bundle)
+			if err != nil {
+				t.Fatalf("newStaticAddressPublisher() error = %v", err)
+			}
+			addrs, err := pub.Addresses(t.Context())
+			if err != nil || len(addrs) != 2 {
+				t.Fatalf("Addresses() = %#v, %v; want 2 addresses", addrs, err)
+			}
+			if addrs[0].Transport != "NTCP2" || addrs[1].Transport != tc.wantStyle {
+				t.Fatalf("transports = %q/%q, want NTCP2/%q", addrs[0].Transport, addrs[1].Transport, tc.wantStyle)
+			}
+			ntcpOpts := publishedOptionMap(addrs[0].Options)
+			ssuOpts := publishedOptionMap(addrs[1].Options)
+			if ntcpOpts["caps"] != tc.wantCaps || ssuOpts["caps"] != tc.wantCaps {
+				t.Fatalf("caps = NTCP2:%q SSU2:%q, want %q", ntcpOpts["caps"], ssuOpts["caps"], tc.wantCaps)
+			}
+			if ssuOpts["host"] != tc.wantHost || ssuOpts["port"] != tc.wantPort {
+				t.Fatalf("SSU2 host/port = %q:%q, want %q:%q", ssuOpts["host"], ssuOpts["port"], tc.wantHost, tc.wantPort)
+			}
+		})
+	}
+}
+
+func TestNATMappingPublisherStripsAndRestoresAddressFamilyCaps(t *testing.T) {
+	local := newNATMappingTestLocal(t)
+	base := staticAddressPublisher{
+		{Transport: "NTCP2", Options: []router.MappingOption{{Key: "caps", Value: "4"}, {Key: "v", Value: "2"}}},
+		{Transport: "SSU2", Options: []router.MappingOption{{Key: "caps", Value: "B4"}, {Key: "v", Value: "2"}}},
+	}
+	publisher := newNATMappingPublisher(
+		base,
+		autoTransportConfig{enabled: true, automatic: true},
+		autoTransportConfig{enabled: true, automatic: true},
+		netip.AddrPort{},
+		"",
+		local,
+		discardNATLogger(),
+	).(*natMappingPublisher)
+
+	// Unmapped: unpublished family caps remain intact.
+	addrs, err := publisher.Addresses(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := publishedOptionMap(addrs[0].Options)["caps"]; got != "4" {
+		t.Fatalf("unmapped NTCP2 caps = %q, want 4", got)
+	}
+	if got := publishedOptionMap(addrs[1].Options)["caps"]; got != "B4" {
+		t.Fatalf("unmapped SSU2 caps = %q, want B4", got)
+	}
+
+	// Mapped: family caps ("4"/"6") are stripped while non-family caps ("B") stay.
+	ntcpMapping := &activeNATMapping{
+		spec:         natMappingSpec{addressIndex: 0, transport: "NTCP2"},
+		public:       netip.MustParseAddr("203.0.113.20"),
+		externalPort: 44001,
+	}
+	ssuMapping := &activeNATMapping{
+		spec:         natMappingSpec{addressIndex: 1, transport: "SSU2"},
+		public:       netip.MustParseAddr("203.0.113.20"),
+		externalPort: 44002,
+	}
+	publisher.setActive(t.Context(), ntcpMapping)
+	publisher.setActive(t.Context(), ssuMapping)
+
+	addrs, err = publisher.Addresses(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ntcpOpts := publishedOptionMap(addrs[0].Options)
+	if _, hasCaps := ntcpOpts["caps"]; hasCaps || ntcpOpts["host"] != "203.0.113.20" || ntcpOpts["port"] != "44001" {
+		t.Fatalf("mapped NTCP2 opts = %#v, want no caps and host/port", ntcpOpts)
+	}
+	ssuOpts := publishedOptionMap(addrs[1].Options)
+	if ssuOpts["caps"] != "B" || ssuOpts["host"] != "203.0.113.20" || ssuOpts["port"] != "44002" {
+		t.Fatalf("mapped SSU2 opts = %#v, want caps=B and host/port", ssuOpts)
+	}
+
+	// Cleared: unpublished family caps are restored.
+	publisher.clearActive(t.Context(), 0, ntcpMapping)
+	publisher.clearActive(t.Context(), 1, ssuMapping)
+	addrs, err = publisher.Addresses(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := publishedOptionMap(addrs[0].Options); got["caps"] != "4" || got["host"] != "" {
+		t.Fatalf("restored NTCP2 opts = %#v, want caps=4 without host", got)
+	}
+	if got := publishedOptionMap(addrs[1].Options); got["caps"] != "B4" || got["host"] != "" {
+		t.Fatalf("restored SSU2 opts = %#v, want caps=B4 without host", got)
+	}
 }
