@@ -102,8 +102,10 @@ func TestEmbeddedMultiNetworkDestination(t *testing.T) {
 	destinationConfig := DefaultDestinationConfig()
 	destinationConfig.Tunnels = configs[0].Networks[0].Exploratory
 	// The dedicated network is listed first, so unqualified dials prefer it and
-	// the public context hedges 250ms later.
+	// the public context hedges 250ms later. Wait for both bound networks to
+	// publish their LeaseSets before issuing immediate named dials on each.
 	destinationConfig.Networks = []string{"corp", networkNativeName}
+	destinationConfig.ReadyMode = ReadyBlocking
 	source, err := routers[0].NewDestination(ctx, destinationConfig)
 	if err != nil {
 		t.Fatal(err)
