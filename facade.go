@@ -75,6 +75,7 @@ type Router struct {
 	resolver           NameResolver
 	defaultNetwork     string
 	networkNames       map[string]struct{}
+	networkIDs         map[string]uint32
 	networkProfiles    map[string]NetworkProfile
 	allowZeroHopPublic map[string]bool
 	packetBudget       destination.ByteBudget
@@ -122,6 +123,7 @@ func newRouter(ctx context.Context, cfg RouterConfig, specs []node.NetworkSpec, 
 		core: core, resolver: cfg.Resolver,
 		defaultNetwork:     def,
 		networkNames:       contextNames(specs),
+		networkIDs:         contextNetworkIDs(specs),
 		networkProfiles:    contextProfiles(specs),
 		allowZeroHopPublic: contextAllowZeroHopPublic(specs),
 		packetBudget:       newPacketBudget(cfg.Limits.PacketQueueBytes),
@@ -137,6 +139,14 @@ func contextNames(specs []node.NetworkSpec) map[string]struct{} {
 		names[spec.Name] = struct{}{}
 	}
 	return names
+}
+
+func contextNetworkIDs(specs []node.NetworkSpec) map[string]uint32 {
+	ids := make(map[string]uint32, len(specs))
+	for _, spec := range specs {
+		ids[spec.Name] = spec.Operating.Network.ID
+	}
+	return ids
 }
 
 func contextProfiles(specs []node.NetworkSpec) map[string]NetworkProfile {
@@ -268,9 +278,11 @@ func (r *Router) WaitReadyAll(ctx context.Context) error {
 	return r.core.WaitReadyAll(ctx)
 }
 
-// NewDestination owns its cloned keys until Close. Successful construction
-// observes a usable tunnel pair and confirmed publication on every bound
-// network, not permanent reachability.
+// NewDestination owns its cloned keys until Close. Readiness waiting follows
+// cfg.ReadyMode: ReadyAnyNetwork (default) returns once any bound network has a
+// usable tunnel pair and confirmed publication (or local LeaseSet2 under
+// DialOnly), ReadyBlocking waits for every bound network, and ReadyAsync
+// returns immediately while tunnels converge in the background.
 func (r *Router) NewDestination(ctx context.Context, cfg DestinationConfig) (*Destination, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -319,7 +331,7 @@ func (r *Router) NewDestination(ctx context.Context, cfg DestinationConfig) (*De
 			return nil, err
 		}
 		profile := r.networkProfiles[name]
-		isPublic := profile == "" || profile == NetworkProfilePublic
+		isPublic := profile == "" || profile == NetworkProfilePublic || r.networkIDs[name] == NetworkIDPublicI2P
 		usesZeroHop := pool.Inbound.ZeroHop || pool.Outbound.ZeroHop
 		if isPublic && !r.allowZeroHopPublic[name] && usesZeroHop {
 			return nil, invalidConfig(field)
@@ -466,19 +478,30 @@ func (r *Router) waitDestinationReadiness(ctx context.Context, nets []string, en
 		}(index, name)
 	}
 	wg.Wait()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if mode == ReadyAnyNetwork && anyOK {
 		return nil
 	}
 	var combined error
+	var canceledOnly error
 	for _, err := range errs {
-		if err != nil {
-			combined = errors.Join(combined, err)
+		if err == nil {
+			continue
 		}
+		if mode == ReadyBlocking && errors.Is(err, context.Canceled) {
+			if canceledOnly == nil {
+				canceledOnly = err
+			}
+			continue
+		}
+		combined = errors.Join(combined, err)
 	}
 	if combined != nil {
 		return combined
 	}
-	return ctx.Err()
+	return canceledOnly
 }
 
 func (r *Router) Close() error {

@@ -123,6 +123,8 @@ func (e *Explorer) Maintain(ctx context.Context) error {
 			e.lastTableLen = tableLen
 			e.dryCompletions = 0
 			e.quiescentUntil = 0
+		} else if tableLen < e.lastTableLen {
+			e.lastTableLen = tableLen
 		}
 		if aggressive || tableLen < e.idleRouterTarget {
 			e.lastTableLen = tableLen
@@ -215,6 +217,9 @@ func (e *Explorer) recordCompletion(now uint64) {
 		e.dryCompletions = 0
 		e.quiescentUntil = 0
 		return
+	}
+	if tableLen < e.lastTableLen {
+		e.lastTableLen = tableLen
 	}
 	if tableLen < e.idleRouterTarget || (e.aggressive != nil && e.aggressive()) {
 		e.lastTableLen = tableLen

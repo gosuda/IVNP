@@ -257,14 +257,11 @@ func validateTransport(field string, transport TransportConfig, profile NetworkP
 		return nil
 	}
 	if transport.OutboundOnly {
+		if transport.Bind != (netip.AddrPort{}) {
+			return invalidConfig(field + ".Bind")
+		}
 		if transport.Advertised != (netip.AddrPort{}) {
 			return invalidConfig(field + ".Advertised")
-		}
-		if transport.Bind != (netip.AddrPort{}) {
-			bind := transport.Bind.Addr()
-			if !transport.Bind.IsValid() || bind.Is4In6() || bind.IsMulticast() || bind.Zone() != "" {
-				return invalidConfig(field + ".Bind")
-			}
 		}
 	} else {
 		bind := transport.Bind.Addr()
@@ -343,6 +340,9 @@ func destinationSpec(cfg DestinationConfig) (destination.DestinationSpec, error)
 	}
 	if err := cfg.Policy.Validate(); err != nil {
 		return destination.DestinationSpec{}, &ConfigError{Field: "Policy", Err: err}
+	}
+	if cfg.DialOnly && cfg.Policy.Kind != DestinationPublicLS2 {
+		return destination.DestinationSpec{}, invalidConfig("DialOnly")
 	}
 	if cfg.Identity != nil {
 		identity, err := cfg.Identity.Identity()

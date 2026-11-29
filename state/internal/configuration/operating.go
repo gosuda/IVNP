@@ -925,9 +925,14 @@ func applyTunnel(operating *Operating, values map[entryKey]string) error {
 		}
 		tunnel.OutboundZeroHop = parsed
 	}
-	usesZeroHop := tunnel.ZeroHop || tunnel.OutboundZeroHop
-	if operating.Network.Profile == NetworkProfilePublic && usesZeroHop && !tunnel.AllowZeroHopOnPublic {
-		return invalid("tunnel", "hops")
+	isPublicNetwork := operating.Network.Profile == NetworkProfilePublic || operating.Network.ID == 2
+	if isPublicNetwork && !tunnel.AllowZeroHopOnPublic {
+		if tunnel.ZeroHop {
+			return invalid("tunnel", "hops")
+		}
+		if tunnel.OutboundZeroHop {
+			return invalid("tunnel", "outbound_zero_hop")
+		}
 	}
 	if value, ok := valueOf(values, "tunnel", "ip_restriction"); ok {
 		parsed, err := parseUint(value, 0, 4)
@@ -1012,6 +1017,8 @@ func applyTransport(transport *Transport, section string, values map[entryKey]st
 		transport.OutboundOnly = parsed
 		if parsed {
 			transport.Bind = Endpoint{}
+		} else if transport.Bind == (Endpoint{}) {
+			transport.Bind = Endpoint{Host: "0.0.0.0", Port: 0}
 		}
 	}
 	if err := applyEndpoint(&transport.Bind, section, "bind", values, endpointOptions{allowUnspecified: true, allowZeroPort: true}); err != nil {
@@ -1019,6 +1026,9 @@ func applyTransport(transport *Transport, section string, values map[entryKey]st
 	}
 	if err := applyOptionalEndpoint(&transport.Advertised, section, "advertise", values); err != nil {
 		return err
+	}
+	if transport.OutboundOnly && transport.Bind != (Endpoint{}) {
+		return invalid(section, "bind")
 	}
 	if transport.OutboundOnly && transport.Advertised != (Endpoint{}) {
 		return invalid(section, "advertise")

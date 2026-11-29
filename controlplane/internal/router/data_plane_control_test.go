@@ -441,7 +441,7 @@ func TestProductionDestinationDataPlaneOverConfirmedLS2(t *testing.T) {
 	}
 	for _, circuit := range []dataplane.TunnelOutboundCircuit{
 		{ID: aOutbound, Owner: aHash, FirstHop: foundation.Hash{1}, NextTunnelID: aExit},
-		{ID: aLease, Owner: aHash, FirstHop: foundation.Hash{2}, NextTunnelID: aFinal},
+		{ID: aLease, Owner: aHash, FirstHop: foundation.Hash{2}, NextTunnelID: aFinal, Participating: true},
 	} {
 		if _, err := aRuntime.RegisterOutbound(circuit); err != nil {
 			t.Fatal(err)
@@ -449,7 +449,7 @@ func TestProductionDestinationDataPlaneOverConfirmedLS2(t *testing.T) {
 	}
 	for _, circuit := range []dataplane.TunnelOutboundCircuit{
 		{ID: bOutbound, Owner: bHash, FirstHop: foundation.Hash{3}, NextTunnelID: bExit},
-		{ID: bLease, Owner: bHash, FirstHop: foundation.Hash{4}, NextTunnelID: bFinal},
+		{ID: bLease, Owner: bHash, FirstHop: foundation.Hash{4}, NextTunnelID: bFinal, Participating: true},
 	} {
 		if _, err := bRuntime.RegisterOutbound(circuit); err != nil {
 			t.Fatal(err)

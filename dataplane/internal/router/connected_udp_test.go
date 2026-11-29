@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -359,6 +360,116 @@ func TestNTCP2KeepaliveSendsPaddingOnIdle(t *testing.T) {
 	}, "NTCP2 keepalive did not exchange padding")
 	if !clientMgr.HasSession(serverLocal.Hash()) {
 		t.Fatal("NTCP2 session dropped unexpectedly after keepalive")
+	}
+}
+
+func TestConnectedUDPSocketDropPeerNeverLeaksNetErrClosed(t *testing.T) {
+	sock, err := NewConnectedUDPSocket(ConnectedUDPSocketConfig{MaxPeers: 8, IdleTimeout: 30 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sock.Close()
+
+	echo1, stop1 := startLoopbackUDPEchoServer(t)
+	defer stop1()
+	echo2, stop2 := startLoopbackUDPEchoServer(t)
+	defer stop2()
+
+	if _, err := sock.WriteToUDPAddrPort([]byte("seed"), echo2); err != nil {
+		t.Fatalf("seed echo2: %v", err)
+	}
+
+	var leakedClosed atomic.Bool
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for range 200 {
+			_, writeErr := sock.WriteToUDPAddrPort([]byte("race"), echo1)
+			if errors.Is(writeErr, net.ErrClosed) {
+				leakedClosed.Store(true)
+			}
+		}
+	})
+	wg.Go(func() {
+		for range 200 {
+			sock.DropPeer(echo1)
+		}
+	})
+	wg.Wait()
+
+	if leakedClosed.Load() {
+		t.Fatal("per-peer WriteToUDPAddrPort leaked net.ErrClosed while ConnectedUDPSocket remained open")
+	}
+	// Unrelated peer socket must stay usable.
+	if _, err := sock.WriteToUDPAddrPort([]byte("still-alive"), echo2); err != nil {
+		t.Fatalf("echo2 write after echo1 drops: %v", err)
+	}
+}
+
+func TestSSU2KeepaliveRetransmitPreservesImmediateACK(t *testing.T) {
+	keyA := [32]byte{1, 2, 3, 4}
+	keyB := [32]byte{5, 6, 7, 8}
+	keyC := [32]byte{9, 10, 11, 12}
+	sender, err := dataplanessu2.NewDataCipher(keyA[:], keyB[:], keyC[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	receiver, err := dataplanessu2.NewDataCipher(keyA[:], keyB[:], keyC[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	captureConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer captureConn.Close()
+	txConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer txConn.Close()
+
+	now := time.Now()
+	mgr := &SSU2Manager{
+		conn:    txConn,
+		started: true,
+		ctx:     t.Context(),
+	}
+	session := &ssu2TransportSession{
+		sendID:     0x1122334455667788,
+		receiveID:  0x8877665544332211,
+		send:       sender,
+		nextPacket: 2,
+		rto:        100 * time.Millisecond,
+		sent: map[uint32]*ssu2SentPacket{
+			1: {
+				payload:             []byte{dataplanessu2.BlockPadding, 0, 5, 0, 0, 0, 0, 0},
+				sentAt:              now.Add(-time.Second),
+				attempts:            1,
+				latestPacket:        1,
+				requestImmediateACK: true,
+			},
+		},
+	}
+	session.setRemote(captureConn.LocalAddr().(*net.UDPAddr))
+
+	expired, _ := mgr.retransmitAndNextDue(session, now)
+	if expired {
+		t.Fatal("retransmitAndNextDue unexpectedly expired keepalive on first retransmit")
+	}
+
+	_ = captureConn.SetReadDeadline(time.Now().Add(time.Second))
+	buf := make([]byte, dataplanessu2.MaxIPv4PacketLen)
+	n, _, err := captureConn.ReadFromUDPAddrPort(buf)
+	if err != nil {
+		t.Fatalf("read retransmitted keepalive: %v", err)
+	}
+	plain := make([]byte, dataplanessu2.MaxIPv4PacketLen)
+	header, _, err := receiver.OpenDataTo(plain, buf[:n])
+	if err != nil {
+		t.Fatalf("OpenDataTo retransmitted keepalive: %v", err)
+	}
+	if header.Fragment&0x01 == 0 {
+		t.Fatalf("retransmitted keepalive lost ImmediateACK flag: Fragment=%#x", header.Fragment)
 	}
 }
 

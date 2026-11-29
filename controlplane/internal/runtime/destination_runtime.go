@@ -635,7 +635,15 @@ func (f *destinationRuntimeFactory) create(name string, local *foundation.LocalD
 		encrypted.ReleaseSensitive()
 		return nil, err
 	}
-	published := &destinationPublisher{publisher: publisher, sender: sender}
+	published := &destinationPublisher{
+		publisher: publisher,
+		sender:    sender,
+		onLocalStored: func() {
+			if runtime != nil {
+				runtime.notifyChanged()
+			}
+		},
+	}
 
 	runtime = &destinationRuntime{name: name, local: local, ratchet: ratchet, pool: pool, profiles: profiles, build: build, maintainer: maintainer, health: health, requests: requests, publisher: published, tunnels: f.tunnels, sender: sender, bandwidth: bandwidth, now: f.now}
 	runtime.requestPath = requestPath

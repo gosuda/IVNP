@@ -945,7 +945,7 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 			IdleTimeout:                cfg.NTCP2.IdleTimeout,
 			Keepalive:                  cfg.NTCP2.Keepalive,
 			AdmitPeer:                  options.PeerAdmission,
-			RequirePublicPeerAddresses: requirePublicPeerAddresses(cfg.Network.Profile),
+			RequirePublicPeerAddresses: requirePublicPeerAddresses(cfg.Network),
 		})
 		if err != nil {
 			return nil, err
@@ -961,7 +961,7 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 			NetworkID: uint8(cfg.Network.ID), IdleTimeout: cfg.SSU2.IdleTimeout, Keepalive: cfg.SSU2.Keepalive,
 			MaxSessions: cfg.SSU2.MaxSessions, PanicReporter: reporter, Metrics: registry, Logger: logger,
 			AdmitPeer:                  options.PeerAdmission,
-			RequirePublicPeerAddresses: requirePublicPeerAddresses(cfg.Network.Profile),
+			RequirePublicPeerAddresses: requirePublicPeerAddresses(cfg.Network),
 			OutboundOnly:               cfg.SSU2.OutboundOnly,
 			DisableIntroducers:         disableSSU2Helpers,
 			DisableRelayGrants:         disableSSU2Helpers,
@@ -1369,7 +1369,7 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 	}
 	runtime, err := router.New(router.Config{
 		NTCP2:                   ntcp2Endpoint(cfg.NTCP2),
-		SSU2:                    ssu2Endpoint(cfg.SSU2),
+		SSU2:                    ssu2Endpoint(cfg.SSU2, cfg.Network),
 		SSU2OutboundOnly:        cfg.SSU2.Enabled && cfg.SSU2.OutboundOnly,
 		SSU2MaxSessions:         cfg.SSU2.MaxSessions,
 		SSU2IdleTimeout:         cfg.SSU2.IdleTimeout,
@@ -1517,11 +1517,14 @@ func ntcp2Endpoint(transport state.ConfigurationTransport) dataplane.RouterEndpo
 	return transportEndpoint(transport, "tcp")
 }
 
-func ssu2Endpoint(transport state.ConfigurationTransport) dataplane.RouterEndpoint {
+func ssu2Endpoint(transport state.ConfigurationTransport, network state.ConfigurationNetwork) dataplane.RouterEndpoint {
 	if !transport.Enabled {
 		return dataplane.RouterEndpoint{}
 	}
 	if transport.OutboundOnly && transport.Bind.Host == "" {
+		if network.IPv6 && !network.IPv4 {
+			return dataplane.RouterEndpoint{Network: "udp", Address: "[::]:0"}
+		}
 		return dataplane.RouterEndpoint{Network: "udp", Address: "0.0.0.0:0"}
 	}
 	return transportEndpoint(transport, "udp")
@@ -1854,6 +1857,10 @@ func (d *Controller) netdbSaveLoop() {
 			return
 		case <-d.netdbSaveWake:
 			d.stateMu.Lock()
+			if d.ctx.Err() != nil {
+				d.stateMu.Unlock()
+				return
+			}
 			if d.netdbStore != nil {
 				if err := d.netdbStore.Save(); err != nil && d.ctx.Err() == nil {
 					d.recordMaintenanceError(err)
@@ -2202,29 +2209,13 @@ func (d *Controller) refreshObservability() {
 		d.registry.SetTunnelActive(exploratoryInbound + exploratoryOutbound + clientInbound + clientOutbound)
 	}
 	stage := d.registry.BootstrapStage()
-	routerInfoPublications := d.registry.PublicationRouterInfoSuccesses()
-	if d.config.Router.DisableRouterInfoPublish {
-		routerInfoPublications = max(1, routerInfoPublications)
-	}
-	leaseSet2Publications := d.registry.PublicationLeaseSet2Successes()
-	readinessClientInbound := clientInbound
-	readinessClientOutbound := clientOutbound
-	if (d.embedded || d.disableClientDestinations) && len(clientRuntimes) == 0 {
-		leaseSet2Publications = max(1, leaseSet2Publications)
-		readinessClientInbound = max(1, readinessClientInbound)
-		readinessClientOutbound = max(1, readinessClientOutbound)
-	} else if len(clientRuntimes) > 0 {
-		allLocalOnly := true
-		for _, runtime := range clientRuntimes {
-			if runtime.publisher == nil || !runtime.publisher.LocalOnly() {
-				allLocalOnly = false
-				break
-			}
-		}
-		if allLocalOnly {
-			leaseSet2Publications = max(1, leaseSet2Publications)
-		}
-	}
+	routerInfoPublications, leaseSet2Publications, readinessClientInbound, readinessClientOutbound := d.readinessAdjustedCounts(
+		clientRuntimes,
+		d.registry.PublicationRouterInfoSuccesses(),
+		d.registry.PublicationLeaseSet2Successes(),
+		clientInbound,
+		clientOutbound,
+	)
 	operational := dataPlaneReady(ReadinessDetails{
 		NetDBRouters:               routers,
 		MinNetDBRouters:            minRouters,
@@ -2245,6 +2236,31 @@ func (d *Controller) refreshObservability() {
 		stage = 4
 	}
 	d.registry.SetBootstrapStage(stage)
+}
+
+func (d *Controller) readinessAdjustedCounts(clientRuntimes []*destinationRuntime, routerInfoPublications, leaseSet2Publications, clientInbound, clientOutbound uint64) (uint64, uint64, uint64, uint64) {
+	if d.config.Router.DisableRouterInfoPublish {
+		routerInfoPublications = max(1, routerInfoPublications)
+	}
+	activeClients := 0
+	allLocalOnlyConfirmed := true
+	for _, runtime := range clientRuntimes {
+		if runtime == nil || runtime.released.Load() {
+			continue
+		}
+		activeClients++
+		if runtime.publisher == nil || !runtime.publisher.LocalOnly() || !runtime.publisher.Confirmed() {
+			allLocalOnlyConfirmed = false
+		}
+	}
+	if (d.embedded || d.disableClientDestinations) && activeClients == 0 {
+		leaseSet2Publications = max(1, leaseSet2Publications)
+		clientInbound = max(1, clientInbound)
+		clientOutbound = max(1, clientOutbound)
+	} else if activeClients > 0 && allLocalOnlyConfirmed {
+		leaseSet2Publications = max(1, leaseSet2Publications)
+	}
+	return routerInfoPublications, leaseSet2Publications, clientInbound, clientOutbound
 }
 
 func dataPlaneReady(readiness ReadinessDetails) bool {
@@ -2375,6 +2391,7 @@ func (d *Controller) teardown() error {
 		d.stateMu.Lock()
 		if d.ssu2TokenStore != nil {
 			result = errors.Join(result, d.ssu2TokenStore.Save())
+			d.ssu2TokenStore = nil
 		}
 		d.stateMu.Unlock()
 		result = errors.Join(result, d.router.Close())
@@ -2500,20 +2517,23 @@ func (d *Controller) ClientStatus(context.Context) (ManagementStatus, error) {
 	d.refreshObservability()
 	snapshot := d.registry.Snapshot()
 	routerHash := d.localInfo.Hash()
-	routerInfoPublications := snapshot.Publication.RouterInfoSuccesses
-	if d.config.Router.DisableRouterInfoPublish {
-		routerInfoPublications = max(1, routerInfoPublications)
-	}
+	routerInfoPublications, leaseSet2Publications, clientInbound, clientOutbound := d.readinessAdjustedCounts(
+		d.clientRuntimeSnapshot(),
+		snapshot.Publication.RouterInfoSuccesses,
+		snapshot.Publication.LeaseSet2Successes,
+		snapshot.Tunnel.ClientInboundActive,
+		snapshot.Tunnel.ClientOutboundActive,
+	)
 	readiness := ReadinessDetails{
 		BootstrapStage:             snapshot.Bootstrap.Stage,
 		NetDBRouters:               snapshot.NetDB.Routers,
 		MinNetDBRouters:            d.minNetDBRouters(),
 		RouterInfoPublications:     routerInfoPublications,
-		LeaseSet2Publications:      snapshot.Publication.LeaseSet2Successes,
+		LeaseSet2Publications:      leaseSet2Publications,
 		ExploratoryInboundTunnels:  snapshot.Tunnel.ExploratoryInboundActive,
 		ExploratoryOutboundTunnels: snapshot.Tunnel.ExploratoryOutboundActive,
-		ClientInboundTunnels:       snapshot.Tunnel.ClientInboundActive,
-		ClientOutboundTunnels:      snapshot.Tunnel.ClientOutboundActive,
+		ClientInboundTunnels:       clientInbound,
+		ClientOutboundTunnels:      clientOutbound,
 		FloodfillConfigured:        d.config.Router.Floodfill,
 		FloodfillAdvertised:        foundation.NetworkDatabaseIsFloodfill(d.localInfo.Snapshot()),
 		TransitConfigured:          d.config.Router.Transit,
@@ -3286,11 +3306,12 @@ func (s inboundLeaseSource) CurrentInboundLeases(now uint64) []foundation.Networ
 }
 
 // requirePublicPeerAddresses reports whether transports must refuse to dial
-// RouterInfo addresses outside global unicast space. Only the public profile
-// requires global unicast addresses; client, dedicated, and direct profiles may
-// connect to LAN, VPC, or loopback relays.
-func requirePublicPeerAddresses(profile state.ConfigurationNetworkProfile) bool {
-	return profile == state.ConfigurationNetworkProfilePublic || profile == ""
+// RouterInfo addresses outside global unicast space. The public profile and
+// official public I2P netId (2) always require global unicast addresses;
+// non-public network IDs on client, dedicated, and direct profiles may connect
+// to LAN, VPC, or loopback relays.
+func requirePublicPeerAddresses(network state.ConfigurationNetwork) bool {
+	return network.Profile == state.ConfigurationNetworkProfilePublic || network.Profile == "" || network.ID == 2
 }
 
 // daemonReplySender is the single production reply route for NetDB control
@@ -3329,7 +3350,7 @@ func (s daemonReplySender) SendNetDBReply(ctx context.Context, gateway foundatio
 		// This router is already the requested inbound tunnel gateway; inject
 		// directly into the local IBGW rather than requiring an external
 		// exploratory outbound tunnel to loop back to self.
-		return s.tunnels.HandleGateway(tunnelID, message)
+		return s.tunnels.HandleGatewayContext(ctx, tunnelID, message)
 	}
 	if s.pool == nil {
 		return dataplane.RouterErrDataPlaneConfig
@@ -3339,10 +3360,12 @@ func (s daemonReplySender) SendNetDBReply(ctx context.Context, gateway foundatio
 		return dataplane.TunnelErrCircuitNotFound
 	}
 	if outbound.HopCount == 0 && gateway != s.local {
-		if ensurer, ok := s.sender.(tunnel.SessionEnsurer); ok {
-			if err := ensurer.EnsureSession(ctx, gateway); err != nil {
-				return err
-			}
+		// Zero-hop outbound delivers directly to the requester-supplied gateway.
+		// Enforce the same established-session boundary as direct replies so
+		// untrusted peers cannot force outbound dials to arbitrary routers.
+		sessions, ok := s.sender.(interface{ HasSession(foundation.Hash) bool })
+		if !ok || !sessions.HasSession(gateway) {
+			return fmt.Errorf("%w: zero-hop NetDB reply to %s", dataplane.RouterErrSessionUnavailable, foundation.EncodeI2PBase64(gateway[:]))
 		}
 	}
 	frame := make([]byte, message.EncodedLen())
@@ -3549,6 +3572,9 @@ func (d *Controller) tryPromoteToMaster() (bool, error) {
 	d.stateMu.Lock()
 	defer d.stateMu.Unlock()
 
+	if d.ctx != nil && d.ctx.Err() != nil {
+		return false, nil
+	}
 	if d.promoted.Load() || d.taintedDir == "" || d.masterStatePath == "" {
 		return false, nil
 	}
@@ -3599,7 +3625,7 @@ func (d *Controller) tryPromoteToMaster() (bool, error) {
 	}
 
 	var masterSSU2TokenStore *router.SSU2TokenStore
-	if d.masterNetdbDir != "" && d.ssu2TokenCache != nil {
+	if d.masterNetdbDir != "" && d.ssu2TokenCache != nil && d.ssu2TokenStore != nil {
 		tokenPath := filepath.Join(d.masterNetdbDir, "ssu2.tokens")
 		store, storeErr := router.NewSSU2TokenStore(router.SSU2TokenStoreConfig{
 			Path:      tokenPath,

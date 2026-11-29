@@ -620,6 +620,7 @@ func (m *BuildManager) StartOutbound(ctx context.Context, build OutboundBuild) (
 		build.attempt.finish()
 		m.recordBuildSuccess(Outbound, nil, 0)
 		if m.metrics != nil {
+			m.metrics.IncTunnelBuilds()
 			m.metrics.IncTunnelBuildSuccesses()
 			m.metrics.IncTunnelBuildSuccess(m.metricOwner(), observability.TunnelDirectionOutbound)
 		}
@@ -855,6 +856,7 @@ func (m *BuildManager) StartInbound(ctx context.Context, build InboundBuild) (ui
 		build.attempt.finish()
 		m.recordBuildSuccess(Inbound, nil, 0)
 		if m.metrics != nil {
+			m.metrics.IncTunnelBuilds()
 			m.metrics.IncTunnelBuildSuccesses()
 			m.metrics.IncTunnelBuildSuccess(m.metricOwner(), observability.TunnelDirectionInbound)
 		}
@@ -1425,14 +1427,14 @@ func (m *BuildManager) installTransitCircuit(request ShortBuildRequest, keys Sho
 		}
 		return m.runtime.RegisterOutbound(dataplane.TunnelOutboundCircuit{
 			ID: request.ReceiveTunnelID, FirstHop: request.NextRouter, NextTunnelID: request.NextTunnelID,
-			Transforms: []dataplane.TunnelLayerCipher{encryptor}, ExpiresAt: expiresAt,
+			Transforms: []dataplane.TunnelLayerCipher{encryptor}, ExpiresAt: expiresAt, Participating: true,
 		})
 	}
 	encryptor, err := dataplane.TunnelNewLayerEncryptor(keys.LayerKey[:], keys.IVKey[:])
 	if err != nil {
 		return dataplane.TunnelCircuitToken{}, err
 	}
-	circuit := dataplane.TunnelInboundCircuit{ID: request.ReceiveTunnelID, Transforms: []dataplane.TunnelLayerCipher{encryptor}, ExpiresAt: expiresAt}
+	circuit := dataplane.TunnelInboundCircuit{ID: request.ReceiveTunnelID, Transforms: []dataplane.TunnelLayerCipher{encryptor}, ExpiresAt: expiresAt, Participating: true}
 	if request.Endpoint {
 		// OBEP terminates the outbound tunnel and delivers decrypted blocks.
 		circuit.Endpoint = dataplane.TunnelNewEndpoint(128, 0)

@@ -271,6 +271,18 @@ func (p *LeaseSetPublisher) LocalOnly() bool {
 	return p != nil && p.localOnly
 }
 
+// HasLocalLeaseSet reports whether a current LeaseSet for this destination has
+// been signed and stored in the local NetDB, allowing outbound handshakes to
+// bundle it even before remote floodfill confirmation arrives.
+func (p *LeaseSetPublisher) HasLocalLeaseSet() bool {
+	if p == nil {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return !p.closed && p.localStored
+}
+
 // NeedsInitialConfirmation reports whether confirmed publication is configured
 // and has not yet received its first floodfill acknowledgment since creation.
 func (p *LeaseSetPublisher) NeedsInitialConfirmation() bool {
@@ -344,6 +356,7 @@ func (p *LeaseSetPublisher) publish(ctx context.Context, force bool) (int, error
 				p.storePayload = nil
 				p.leases = nil
 				p.mu.Lock()
+				p.localStored = false
 				if p.confirmed != nil {
 					previous := p.confirmed
 					previous.close()
@@ -388,11 +401,9 @@ func (p *LeaseSetPublisher) publish(ctx context.Context, force bool) (int, error
 		p.storePayload = nil
 		p.expiresAt = 0
 		p.nextPublication = 0
-		if p.localOnly {
-			p.mu.Lock()
-			p.localStored = false
-			p.mu.Unlock()
-		}
+		p.mu.Lock()
+		p.localStored = false
+		p.mu.Unlock()
 		if confirmed != nil {
 			confirmed.replace(nil)
 		}
@@ -400,6 +411,11 @@ func (p *LeaseSetPublisher) publish(ctx context.Context, force bool) (int, error
 	}
 
 	changed := !sameLeases(p.leases, leases)
+	if !changed && len(p.storePayload) > 0 {
+		if _, _, stored := p.database.StoredLeaseSet(p.hash); !stored {
+			changed = true
+		}
+	}
 	if changed {
 		store, err := p.marshalLeaseSet(now)
 		if err != nil {
@@ -428,10 +444,10 @@ func (p *LeaseSetPublisher) publish(ctx context.Context, force bool) (int, error
 		}
 		p.expiresAt = expiresAt
 		p.nextPublication = 0
+		p.mu.Lock()
+		p.localStored = true
+		p.mu.Unlock()
 		if p.localOnly {
-			p.mu.Lock()
-			p.localStored = true
-			p.mu.Unlock()
 			if p.onConfirmed != nil {
 				p.onConfirmed()
 			}

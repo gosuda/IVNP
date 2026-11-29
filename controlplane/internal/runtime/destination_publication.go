@@ -14,17 +14,24 @@ type ownedLeaseSetPublisher interface {
 	Confirmed() bool
 	NeedsInitialConfirmation() bool
 	LocalOnly() bool
+	HasLocalLeaseSet() bool
 	Close()
 }
 
 type destinationPublisher struct {
-	publisher ownedLeaseSetPublisher
-	sender    *router.StreamingTunnelSender
+	publisher     ownedLeaseSetPublisher
+	sender        *router.StreamingTunnelSender
+	onLocalStored func()
 }
 
 func (p *destinationPublisher) Maintain(ctx context.Context) (int, error) {
+	hadLocal := p.publisher.HasLocalLeaseSet()
 	count, err := p.publisher.Maintain(ctx)
-	return count, errors.Join(err, p.sender.RefreshLocalLeaseSet())
+	refreshErr := p.sender.RefreshLocalLeaseSet()
+	if !hadLocal && p.publisher.HasLocalLeaseSet() && p.onLocalStored != nil {
+		p.onLocalStored()
+	}
+	return count, errors.Join(err, refreshErr)
 }
 
 func (p *destinationPublisher) HandleDeliveryStatus(status foundation.I2NPDeliveryStatusMessage) bool {
@@ -40,4 +47,8 @@ func (p *destinationPublisher) NeedsInitialConfirmation() bool {
 
 func (p *destinationPublisher) LocalOnly() bool {
 	return p != nil && p.publisher != nil && p.publisher.LocalOnly()
+}
+
+func (p *destinationPublisher) HasLocalLeaseSet() bool {
+	return p != nil && p.publisher != nil && p.publisher.HasLocalLeaseSet()
 }

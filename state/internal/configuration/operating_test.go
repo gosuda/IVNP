@@ -455,8 +455,28 @@ func TestParseOperatingNetworkProfilesAndOverrides(t *testing.T) {
 	if client.Tunnel.Hops != 1 || client.Tunnel.ZeroHop || !client.Tunnel.OutboundZeroHop {
 		t.Fatalf("client tunnel = %#v", client.Tunnel)
 	}
-	if _, err := ParseOperating("[network]\nprofile = client\n[ntcp2]\nadvertise_host = 1.2.3.4\nadvertise_port = 9000\n", "/etc/ivnp/ivnp.conf"); !errors.Is(err, ErrInvalidOperating) {
+	if _, err := ParseOperating("[network]\nid = 99\nprofile = client\n[ntcp2]\nadvertise_host = 1.2.3.4\nadvertise_port = 9000\n", "/etc/ivnp/ivnp.conf"); !errors.Is(err, ErrInvalidOperating) {
 		t.Fatalf("outbound_only with advertise error = %v, want ErrInvalidOperating", err)
+	}
+	if _, err := ParseOperating("[network]\nid = 99\nprofile = client\n[ntcp2]\nbind_host = 127.0.0.1\nbind_port = 9000\n", "/etc/ivnp/ivnp.conf"); !errors.Is(err, ErrInvalidOperating) {
+		t.Fatalf("outbound_only with explicit bind error = %v, want ErrInvalidOperating", err)
+	}
+	if _, err := ParseOperating("[network]\nprofile = client\n", "/etc/ivnp/ivnp.conf"); !errors.Is(err, ErrInvalidOperating) {
+		t.Fatalf("client profile on netId=2 without allow_zero_hop_on_public error = %v, want ErrInvalidOperating", err)
+	}
+	clientPublicOptIn, err := ParseOperating("[network]\nprofile = client\n[tunnel]\nallow_zero_hop_on_public = true\n", "/etc/ivnp/ivnp.conf")
+	if err != nil {
+		t.Fatalf("client profile on netId=2 with allow_zero_hop_on_public error: %v", err)
+	}
+	if clientPublicOptIn.Network.ID != 2 || !clientPublicOptIn.Tunnel.OutboundZeroHop || !clientPublicOptIn.Tunnel.AllowZeroHopOnPublic {
+		t.Fatalf("clientPublicOptIn = %+v %+v", clientPublicOptIn.Network, clientPublicOptIn.Tunnel)
+	}
+	clientListenOverride, err := ParseOperating("[network]\nid = 99\nprofile = client\n[ntcp2]\noutbound_only = false\n", "/etc/ivnp/ivnp.conf")
+	if err != nil {
+		t.Fatalf("client profile with outbound_only=false error: %v", err)
+	}
+	if clientListenOverride.NTCP2.OutboundOnly || clientListenOverride.NTCP2.Bind.Host != "0.0.0.0" {
+		t.Fatalf("client outbound_only=false bind = %+v, want 0.0.0.0:0", clientListenOverride.NTCP2)
 	}
 }
 

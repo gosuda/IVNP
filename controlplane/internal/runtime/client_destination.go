@@ -60,6 +60,9 @@ func (c clientDestinationController) CreateDestination(ctx context.Context, spec
 	}
 	policy := DestinationPolicy{Kind: DestinationPublicLS2}
 	if spec.Policy.Encrypted {
+		if spec.Policy.DialOnly {
+			return nil, ErrDestinationPolicy
+		}
 		policy = DestinationPolicy{Kind: DestinationEncryptedNone, Secret: append([]byte(nil), spec.Policy.Secret...)}
 		switch {
 		case len(spec.Policy.DHClients) != 0 && len(spec.Policy.PSKClients) == 0:
@@ -396,7 +399,7 @@ func (e *clientDestinationEndpoint) waitForRequestPair(ctx context.Context) (*da
 			return nil, dataplane.RouterErrGarlicDestination
 		}
 		if _, ok := runtime.requestPath.Pair(runtime.now()); ok {
-			if runtime.publisher == nil || !runtime.publisher.LocalOnly() || runtime.publisher.Confirmed() {
+			if runtime.publisher == nil || runtime.publisher.HasLocalLeaseSet() || runtime.publisher.Confirmed() {
 				return session, nil
 			}
 		}

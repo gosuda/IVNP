@@ -640,3 +640,39 @@ func TestIdentityHelpersRoundTrip(t *testing.T) {
 		t.Fatalf("ExportIdentity(nil) = %v, want %v", err, ErrUnsupportedIdentity)
 	}
 }
+
+func TestAuditHardeningConfigGuards(t *testing.T) {
+	loopback := netip.MustParseAddrPort("127.0.0.1:41001")
+
+	// Client network on official netId=2 must reject 0-hop outbound unless explicitly allowed.
+	if _, _, err := networkSpecs(NewRouterConfig(NewClientNetwork("i2p", NetworkIDPublicI2P))); err == nil {
+		t.Fatal("NewClientNetwork on netId=2 accepted zero-hop outbound without WithAllowZeroHopOnPublic")
+	}
+	if _, _, err := networkSpecs(NewRouterConfig(NewClientNetwork("i2p", NetworkIDPublicI2P, WithAllowZeroHopOnPublic()))); err != nil {
+		t.Fatalf("NewClientNetwork on netId=2 with WithAllowZeroHopOnPublic failed: %v", err)
+	}
+
+	// WithListenAddress must clear OutboundOnly set by NewClientNetwork.
+	specs, _, err := networkSpecs(NewRouterConfig(NewClientNetwork("lan", 77, WithListenAddress(loopback, loopback))))
+	if err != nil {
+		t.Fatalf("NewClientNetwork with WithListenAddress failed: %v", err)
+	}
+	if specs[0].Operating.NTCP2.OutboundOnly || specs[0].Operating.SSU2.OutboundOnly {
+		t.Fatalf("WithListenAddress left OutboundOnly set: ntcp2=%+v ssu2=%+v", specs[0].Operating.NTCP2, specs[0].Operating.SSU2)
+	}
+
+	// Explicit Bind combined with OutboundOnly must be rejected.
+	badClient := NewClientNetwork("lan", 77)
+	badClient.NTCP2.Bind = loopback
+	if _, _, err := networkSpecs(NewRouterConfig(badClient)); err == nil {
+		t.Fatal("OutboundOnly transport with non-zero Bind was accepted")
+	}
+
+	// DialOnly combined with Encrypted LeaseSet policy must be rejected.
+	if _, err := destinationSpec(DestinationConfig{
+		DialOnly: true,
+		Policy:   DestinationPolicy{Kind: DestinationEncryptedNone},
+	}); err == nil {
+		t.Fatal("DialOnly with encrypted LeaseSet policy was accepted")
+	}
+}

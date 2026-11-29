@@ -23,8 +23,9 @@ const (
 var (
 	// ErrConnectedUDPPeerLimit reports that ConnectedUDPSocket reached its
 	// configured concurrent connected-peer socket bound.
-	ErrConnectedUDPPeerLimit = errors.New("router: outbound UDP peer limit reached")
-	errConnectedUDPAddress   = errors.New("router: invalid outbound UDP peer address")
+	ErrConnectedUDPPeerLimit  = errors.New("router: outbound UDP peer limit reached")
+	errConnectedUDPAddress    = errors.New("router: invalid outbound UDP peer address")
+	errConnectedUDPPeerClosed = errors.New("router: outbound UDP peer socket closed")
 )
 
 // ConnectedUDPSocketConfig configures an outbound-only per-peer UDP socket pool.
@@ -51,8 +52,9 @@ func (p *connectedUDPPeer) close() {
 }
 
 type connectedUDPPacket struct {
-	data   []byte
-	remote netip.AddrPort
+	data      []byte
+	remote    netip.AddrPort
+	truncated bool
 }
 
 // ConnectedUDPSocket implements UDPSocket without binding any wildcard
@@ -272,7 +274,7 @@ func (s *ConnectedUDPSocket) ReadMsgUDPAddrPort(b, _ []byte) (int, int, int, net
 			}
 			n := copy(b, pkt.data)
 			flags := 0
-			if len(pkt.data) > len(b) {
+			if pkt.truncated || len(pkt.data) > len(b) {
 				flags = connectedUDPTruncatedFlag
 			}
 			return n, 0, flags, pkt.remote, nil
@@ -306,6 +308,13 @@ func (s *ConnectedUDPSocket) WriteToUDP(b []byte, addr *net.UDPAddr) (int, error
 	return s.WriteTo(b, addr)
 }
 
+func (s *ConnectedUDPSocket) isClosed() bool {
+	s.mu.Lock()
+	closed := s.closed
+	s.mu.Unlock()
+	return closed
+}
+
 func (s *ConnectedUDPSocket) WriteToUDPAddrPort(b []byte, addr netip.AddrPort) (int, error) {
 	if !addr.IsValid() || addr.Port() == 0 {
 		return 0, errConnectedUDPAddress
@@ -318,6 +327,15 @@ func (s *ConnectedUDPSocket) WriteToUDPAddrPort(b []byte, addr netip.AddrPort) (
 	n, writeErr := peer.conn.Write(b)
 	if writeErr != nil {
 		s.dropPeerEntry(remote, peer)
+		if s.isClosed() {
+			return 0, net.ErrClosed
+		}
+		// Never leak a single per-peer socket's net.ErrClosed as a fatal
+		// pool-wide closure (SSU2Manager.egressLoop treats net.ErrClosed as
+		// terminal for the whole UDP transport).
+		if errors.Is(writeErr, net.ErrClosed) {
+			return 0, errConnectedUDPPeerClosed
+		}
 		return 0, writeErr
 	}
 	peer.lastUsed.Store(s.now().UnixNano())
@@ -410,8 +428,20 @@ func (s *ConnectedUDPSocket) readPeerLoop(peer *connectedUDPPeer) {
 	defer s.dropPeerEntry(peer.remote, peer)
 
 	buf := make([]byte, connectedUDPReadBufferBytes)
+	udpConn, isUDP := peer.conn.(*net.UDPConn)
 	for {
-		n, err := peer.conn.Read(buf)
+		var (
+			n         int
+			truncated bool
+			err       error
+		)
+		if isUDP {
+			var flags int
+			n, _, flags, _, err = udpConn.ReadMsgUDPAddrPort(buf, nil)
+			truncated = flags&(0x20|0x10|0x8000) != 0
+		} else {
+			n, err = peer.conn.Read(buf)
+		}
 		if err != nil {
 			return
 		}
@@ -419,7 +449,7 @@ func (s *ConnectedUDPSocket) readPeerLoop(peer *connectedUDPPeer) {
 		pkt := make([]byte, n)
 		copy(pkt, buf[:n])
 		select {
-		case s.ingress <- connectedUDPPacket{data: pkt, remote: peer.remote}:
+		case s.ingress <- connectedUDPPacket{data: pkt, remote: peer.remote, truncated: truncated}:
 		case <-s.done:
 			return
 		default:

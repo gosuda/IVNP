@@ -133,7 +133,7 @@ func (d *Destination) DialNetwork(ctx context.Context, network, address string) 
 	return (&Dialer{
 		Destination: d,
 		Policy:      &DialPolicy{Strategy: DialSequential, Networks: []string{network}},
-	}).DialContext(ctx, "stream", address)
+	}).DialContext(ctx, network, address)
 }
 
 func (d *Dialer) Dial(network, address string) (net.Conn, error) {

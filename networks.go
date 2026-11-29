@@ -316,17 +316,20 @@ func WithPeerAdmission(fn PeerAdmissionFunc) NetworkOption {
 	return func(c *NetworkConfig) { c.AdmitPeer = fn }
 }
 
-// WithListenAddress sets the NTCP2 and SSU2 bind addresses for this network.
+// WithListenAddress sets the NTCP2 and SSU2 bind addresses for this network
+// and clears OutboundOnly on transports that receive a valid listen address.
 func WithListenAddress(ntcp2Bind, ssu2Bind netip.AddrPort) NetworkOption {
 	return func(c *NetworkConfig) {
 		if ntcp2Bind.IsValid() {
 			c.NTCP2.Enabled = true
+			c.NTCP2.OutboundOnly = false
 			c.NTCP2.Bind = ntcp2Bind
 			c.NTCP2.MaxSessions = cmp.Or(c.NTCP2.MaxSessions, 256)
 			c.NTCP2.IdleTimeout = cmp.Or(c.NTCP2.IdleTimeout, 10*time.Minute)
 		}
 		if ssu2Bind.IsValid() {
 			c.SSU2.Enabled = true
+			c.SSU2.OutboundOnly = false
 			c.SSU2.Bind = ssu2Bind
 			c.SSU2.MaxSessions = cmp.Or(c.SSU2.MaxSessions, 256)
 			c.SSU2.IdleTimeout = cmp.Or(c.SSU2.IdleTimeout, 10*time.Minute)
@@ -652,7 +655,8 @@ func networkPlan(cfg RouterConfig) ([]NetworkConfig, string, error) {
 		}
 		resolvedProfile := cmp.Or(networks[i].Profile, NetworkProfilePublic)
 		usesZeroHop := networks[i].Exploratory.Inbound.ZeroHop || networks[i].Exploratory.Outbound.ZeroHop
-		if resolvedProfile == NetworkProfilePublic && !networks[i].TunnelPolicy.AllowZeroHopOnPublic && usesZeroHop {
+		isPublic := resolvedProfile == NetworkProfilePublic || networks[i].NetworkID == NetworkIDPublicI2P
+		if isPublic && !networks[i].TunnelPolicy.AllowZeroHopOnPublic && usesZeroHop {
 			return nil, "", invalidConfig(field + ".Exploratory")
 		}
 		if err := validateNetDBConfig(field+".NetDB", networks[i].NetDB); err != nil {

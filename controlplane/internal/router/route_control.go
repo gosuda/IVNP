@@ -712,6 +712,10 @@ func (s *StreamingTunnelSender) resolveRoute(ctx context.Context, remote foundat
 	var circuit dataplane.TunnelCircuitInfo
 	var entries []controlplanetunnel.Entry
 	found, exhausted := false, false
+	var (
+		lastPrepareErr  error
+		preparedZeroHop bool
+	)
 	for pass := 0; ; pass++ {
 		pick := s.leaseNext.Add(1) - 1
 		leaseCount := 0
@@ -738,6 +742,7 @@ func (s *StreamingTunnelSender) resolveRoute(ctx context.Context, remote foundat
 		}
 		entries = s.pool.SelectableOutbound(now)
 		found, exhausted = false, false
+		lastPrepareErr, preparedZeroHop = nil, false
 		for attempt := 0; attempt < leaseCount && !found; attempt++ {
 			if attempt != 0 {
 				if set2 != nil {
@@ -759,33 +764,31 @@ func (s *StreamingTunnelSender) resolveRoute(ctx context.Context, remote foundat
 				exhausted = true
 				continue
 			}
-			var outboundFailures int
-			for _, entry := range entries {
-				if entry.Direction != controlplanetunnel.Outbound || entry.Owner != s.owner {
-					continue
-				}
-				candidate, ok := s.tunnels.InspectCircuit(entry.ID)
-				if !ok || candidate.Token != entry.Circuit || candidate.Owner != s.owner {
-					continue
-				}
-				if candidate.ExpiresAt != 0 && candidate.ExpiresAt <= now {
-					continue
-				}
-				s.remoteMu.RLock()
-				failedUntil := s.failedRoutes[failedRoutePath{remote: remote, circuit: entry.Circuit, gateway: lease.Gateway, tunnelID: lease.TunnelID}]
-				entryFailures := s.activeCircuitFailuresLocked(remote, entry.Circuit, now)
-				s.remoteMu.RUnlock()
-				if failedUntil > now {
-					exhausted = true
-					continue
-				}
-				if found && !preferOutboundCircuit(entry, entryFailures, outbound, outboundFailures) {
-					continue
-				}
-				outbound, circuit, outboundFailures, found = entry, candidate, entryFailures, true
+			var entryExhausted bool
+			outbound, circuit, found, entryExhausted = s.selectOutboundForLease(remote, lease, entries, now)
+			if entryExhausted {
+				exhausted = true
 			}
+			if !found || circuit.FirstHop != (foundation.Hash{}) || s.prepareTunnel == nil {
+				continue
+			}
+			if lease.Gateway == (foundation.Hash{}) || lease.Gateway == s.localRouter {
+				continue
+			}
+			if prepErr := s.prepareTunnel(ctx, lease.Gateway); prepErr != nil {
+				if ctx.Err() != nil {
+					return route, prepErr
+				}
+				lastPrepareErr = prepErr
+				outbound, circuit, found = controlplanetunnel.Entry{}, dataplane.TunnelCircuitInfo{}, false
+				continue
+			}
+			preparedZeroHop = true
 		}
 		if found || pass > 0 || !exhausted || encrypted {
+			if !found && lastPrepareErr != nil {
+				return route, lastPrepareErr
+			}
 			break
 		}
 		// Every usable (lease, circuit) combination is failure-marked. The
@@ -853,7 +856,7 @@ func (s *StreamingTunnelSender) resolveRoute(ctx context.Context, remote foundat
 	if route.Expires <= now {
 		return route, dataplane.RouterErrLeaseSetExpired
 	}
-	if s.prepareTunnel != nil {
+	if s.prepareTunnel != nil && !preparedZeroHop {
 		targetPeer := circuit.FirstHop
 		if targetPeer == (foundation.Hash{}) {
 			targetPeer = lease.Gateway
@@ -866,6 +869,40 @@ func (s *StreamingTunnelSender) resolveRoute(ctx context.Context, remote foundat
 	}
 	s.seedLeaseGateway(ctx, outbound, lease.Gateway)
 	return route, nil
+}
+
+func (s *StreamingTunnelSender) selectOutboundForLease(
+	remote foundation.Hash,
+	lease foundation.NetworkDatabaseLease,
+	entries []controlplanetunnel.Entry,
+	now uint64,
+) (outbound controlplanetunnel.Entry, circuit dataplane.TunnelCircuitInfo, found, exhausted bool) {
+	var outboundFailures int
+	for _, entry := range entries {
+		if entry.Direction != controlplanetunnel.Outbound || entry.Owner != s.owner {
+			continue
+		}
+		candidate, ok := s.tunnels.InspectCircuit(entry.ID)
+		if !ok || candidate.Token != entry.Circuit || candidate.Owner != s.owner {
+			continue
+		}
+		if candidate.ExpiresAt != 0 && candidate.ExpiresAt <= now {
+			continue
+		}
+		s.remoteMu.RLock()
+		failedUntil := s.failedRoutes[failedRoutePath{remote: remote, circuit: entry.Circuit, gateway: lease.Gateway, tunnelID: lease.TunnelID}]
+		entryFailures := s.activeCircuitFailuresLocked(remote, entry.Circuit, now)
+		s.remoteMu.RUnlock()
+		if failedUntil > now {
+			exhausted = true
+			continue
+		}
+		if found && !preferOutboundCircuit(entry, entryFailures, outbound, outboundFailures) {
+			continue
+		}
+		outbound, circuit, outboundFailures, found = entry, candidate, entryFailures, true
+	}
+	return outbound, circuit, found, exhausted
 }
 
 func preferOutboundCircuit(candidate controlplanetunnel.Entry, candidateFailures int, current controlplanetunnel.Entry, currentFailures int) bool {
