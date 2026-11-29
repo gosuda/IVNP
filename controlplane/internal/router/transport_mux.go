@@ -92,7 +92,10 @@ type TransportMux struct {
 	setupSlots chan struct{}
 	setupMu    sync.Mutex
 	// +checklocks:setupMu
+	setupClosed bool
+	// +checklocks:setupMu
 	setups     map[foundation.Hash]*muxSetupAttempt
+	setupWG    sync.WaitGroup
 	dataSender *dataplane.RouterEstablishedSender
 }
 
@@ -181,6 +184,7 @@ func (m *TransportMux) Close() error {
 
 func (m *TransportMux) cancelAllSetups() {
 	m.setupMu.Lock()
+	m.setupClosed = true
 	cancels := make([]context.CancelFunc, 0, len(m.setups))
 	for _, attempt := range m.setups {
 		if attempt.cancel != nil {
@@ -191,6 +195,13 @@ func (m *TransportMux) cancelAllSetups() {
 	for _, cancel := range cancels {
 		cancel()
 	}
+}
+
+func (m *TransportMux) isSetupClosed() bool {
+	m.setupMu.Lock()
+	closed := m.setupClosed
+	m.setupMu.Unlock()
+	return closed
 }
 
 // +checklocks:m.lifecycleMu
@@ -219,6 +230,7 @@ func (m *TransportMux) Wait() error {
 	m.lifecycleMu.Unlock()
 
 	if managerCount == 0 {
+		m.setupWG.Wait()
 		return closeErr
 	}
 
@@ -235,6 +247,7 @@ func (m *TransportMux) Wait() error {
 			errs = append(errs, err)
 		}
 	}
+	m.setupWG.Wait()
 	return errors.Join(errs...)
 }
 
@@ -287,9 +300,11 @@ func (m *TransportMux) EnsureSession(ctx context.Context, peer foundation.Hash) 
 	return err
 }
 
-// PrepareSession performs bounded per-peer coalesced setup and returns a
-// borrowed delivery handle. Retry ends before the first write; the handle never
-// reselects a transport.
+// PrepareSession performs bounded setup and returns a borrowed delivery handle.
+// Dual-transport peers coalesce concurrent setups per peer so parallel callers
+// cannot race Happy Eyeballs and drop each other's winning transport; single-
+// transport peers delegate directly to the child manager's own dial coalescing.
+// Retry ends before the first write; the handle never reselects a transport.
 func (m *TransportMux) PrepareSession(ctx context.Context, peer foundation.Hash) (dataplane.RouterSessionSender, error) {
 	for {
 		if err := ctx.Err(); err != nil {
@@ -301,7 +316,24 @@ func (m *TransportMux) PrepareSession(ctx context.Context, peer foundation.Hash)
 			}
 			return m.prepareTransportSession(manager, peer)
 		}
+		caps, ok := m.capabilities(peer)
+		if !ok {
+			return nil, ErrTransportUnavailable
+		}
+		if caps.ntcp2 == nil || caps.ssu2 == nil {
+			primary := caps.ntcp2
+			if primary == nil {
+				primary = caps.ssu2
+			}
+			if err := m.establishSingleTransport(ctx, primary, peer); err != nil {
+				return nil, err
+			}
+			return m.prepareTransportSession(primary, peer)
+		}
 		attempt := m.acquireSetupAttempt(ctx, peer)
+		if attempt == nil {
+			return nil, ErrTransportUnavailable
+		}
 		sender, retry, err := m.awaitSetupAttempt(ctx, peer, attempt)
 		if !retry {
 			return sender, err
@@ -309,8 +341,22 @@ func (m *TransportMux) PrepareSession(ctx context.Context, peer foundation.Hash)
 	}
 }
 
+func (m *TransportMux) establishSingleTransport(ctx context.Context, primary dataplane.RouterTransportManager, peer foundation.Hash) error {
+	select {
+	case m.setupSlots <- struct{}{}:
+		defer func() { <-m.setupSlots }()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	return ensureTransportSession(ctx, primary, peer, 1)
+}
+
 func (m *TransportMux) acquireSetupAttempt(ctx context.Context, peer foundation.Hash) *muxSetupAttempt {
 	m.setupMu.Lock()
+	if m.setupClosed {
+		m.setupMu.Unlock()
+		return nil
+	}
 	if m.setups == nil {
 		m.setups = make(map[foundation.Hash]*muxSetupAttempt)
 	}
@@ -319,14 +365,10 @@ func (m *TransportMux) acquireSetupAttempt(ctx context.Context, peer foundation.
 		m.setupMu.Unlock()
 		return existing
 	}
-	var (
-		attemptCtx context.Context
-		cancel     context.CancelFunc
-	)
+	attemptCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	var callerBudget time.Duration
 	if deadline, ok := ctx.Deadline(); ok {
-		attemptCtx, cancel = context.WithDeadline(context.Background(), deadline)
-	} else {
-		attemptCtx, cancel = context.WithCancel(context.Background())
+		callerBudget = time.Until(deadline)
 	}
 	attempt := &muxSetupAttempt{
 		done:    make(chan struct{}),
@@ -334,12 +376,14 @@ func (m *TransportMux) acquireSetupAttempt(ctx context.Context, peer foundation.
 		waiters: 1,
 	}
 	m.setups[peer] = attempt
+	m.setupWG.Add(1)
 	m.setupMu.Unlock()
-	go m.executeSetupAttempt(attemptCtx, peer, attempt)
+	go m.executeSetupAttempt(attemptCtx, peer, callerBudget, attempt)
 	return attempt
 }
 
-func (m *TransportMux) executeSetupAttempt(attemptCtx context.Context, peer foundation.Hash, attempt *muxSetupAttempt) {
+func (m *TransportMux) executeSetupAttempt(attemptCtx context.Context, peer foundation.Hash, callerBudget time.Duration, attempt *muxSetupAttempt) {
+	defer m.setupWG.Done()
 	defer func() {
 		attempt.cancel()
 		m.setupMu.Lock()
@@ -349,7 +393,7 @@ func (m *TransportMux) executeSetupAttempt(attemptCtx context.Context, peer foun
 		m.setupMu.Unlock()
 		close(attempt.done)
 	}()
-	winner, err := m.establishPeerSession(attemptCtx, peer)
+	winner, err := m.establishPeerSession(attemptCtx, peer, callerBudget)
 	attempt.winner = winner
 	attempt.err = err
 	attempt.ctxExpired = err != nil && attemptCtx.Err() != nil
@@ -365,7 +409,7 @@ func (m *TransportMux) awaitSetupAttempt(ctx context.Context, peer foundation.Ha
 		if err := ctx.Err(); err != nil {
 			return nil, false, err
 		}
-		if attempt.ctxExpired {
+		if attempt.ctxExpired && !m.isSetupClosed() {
 			return nil, true, nil
 		}
 		return nil, false, attempt.err
@@ -373,6 +417,9 @@ func (m *TransportMux) awaitSetupAttempt(ctx context.Context, peer foundation.Ha
 		m.setupMu.Lock()
 		attempt.waiters--
 		shouldCancel := attempt.waiters == 0
+		if shouldCancel && m.setups[peer] == attempt {
+			delete(m.setups, peer)
+		}
 		m.setupMu.Unlock()
 		if shouldCancel {
 			attempt.cancel()
@@ -382,7 +429,7 @@ func (m *TransportMux) awaitSetupAttempt(ctx context.Context, peer foundation.Ha
 	}
 }
 
-func (m *TransportMux) establishPeerSession(ctx context.Context, peer foundation.Hash) (dataplane.RouterTransportManager, error) {
+func (m *TransportMux) establishPeerSession(ctx context.Context, peer foundation.Hash, callerBudget time.Duration) (dataplane.RouterTransportManager, error) {
 	if manager, handled, err := m.sessionManager(ctx, peer); handled {
 		return manager, err
 	}
@@ -408,7 +455,7 @@ func (m *TransportMux) establishPeerSession(ctx context.Context, peer foundation
 		}
 		return primary, nil
 	}
-	return m.establishSessionWithFallback(ctx, peer, primary, alternate)
+	return m.establishSessionWithFallback(ctx, peer, primary, alternate, callerBudget)
 }
 
 // establishSessionWithFallback starts the primary transport immediately and, if
@@ -416,7 +463,7 @@ func (m *TransportMux) establishPeerSession(ctx context.Context, peer foundation
 // deadline), starts the alternate transport concurrently (Happy Eyeballs). The
 // first transport to establish a session wins, cancels the other attempt, and
 // drops any redundant session if both complete concurrently.
-func (m *TransportMux) establishSessionWithFallback(ctx context.Context, peer foundation.Hash, primary, alternate dataplane.RouterTransportManager) (dataplane.RouterTransportManager, error) {
+func (m *TransportMux) establishSessionWithFallback(ctx context.Context, peer foundation.Hash, primary, alternate dataplane.RouterTransportManager, callerBudget time.Duration) (dataplane.RouterTransportManager, error) {
 	primaryCtx, primaryCancel := context.WithCancel(ctx)
 	primaryCh := make(chan error, 1)
 	go func() {
@@ -424,8 +471,8 @@ func (m *TransportMux) establishSessionWithFallback(ctx context.Context, peer fo
 	}()
 
 	staggerDur := m.fallbackStagger(peer)
-	if deadline, ok := ctx.Deadline(); ok {
-		if half := time.Until(deadline) / 2; half > 0 && half < staggerDur {
+	if callerBudget > 0 {
+		if half := callerBudget / 2; half > 0 && half < staggerDur {
 			staggerDur = half
 		}
 	}

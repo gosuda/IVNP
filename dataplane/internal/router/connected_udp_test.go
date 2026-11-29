@@ -278,48 +278,56 @@ func TestSSU2OutboundOnlyConnectedUDPHandshakeKeepaliveAndDropInbound(t *testing
 	}, "server retained zombie SSU2 session after client DropSession")
 }
 
-type stubTrackedRegistry struct {
-	peer         foundation.Hash
-	hasSession   bool
-	lastReceived int64
-	sends        int
+type stubViableRegistry struct {
+	peer       foundation.Hash
+	hasSession bool
+	viable     bool
+	sends      int
 }
 
-func (r *stubTrackedRegistry) HasSession(peer foundation.Hash) bool {
+func (r *stubViableRegistry) HasSession(peer foundation.Hash) bool {
 	return r.hasSession && peer == r.peer
 }
 
-func (r *stubTrackedRegistry) Send(_ context.Context, _ foundation.Hash, _ foundation.I2NPMessage) error {
+func (r *stubViableRegistry) SessionViable(peer foundation.Hash) bool {
+	return r.hasSession && r.viable && peer == r.peer
+}
+
+func (r *stubViableRegistry) Send(_ context.Context, _ foundation.Hash, _ foundation.I2NPMessage) error {
 	r.sends++
 	return nil
 }
 
-func (r *stubTrackedRegistry) LastReceivedNano(peer foundation.Hash) int64 {
-	if peer != r.peer {
-		return 0
-	}
-	return r.lastReceived
-}
-
-func TestEstablishedSenderPrefersMostRecentlyReceivedTransport(t *testing.T) {
+func TestEstablishedSenderPrefersViableSessionOverDegraded(t *testing.T) {
 	peer := foundation.Hash{0x42}
-	ntcp2 := &stubTrackedRegistry{peer: peer, hasSession: true, lastReceived: 100}
-	ssu2 := &stubTrackedRegistry{peer: peer, hasSession: true, lastReceived: 200}
-	sender := NewEstablishedSender(ntcp2, ssu2)
+	first := &stubViableRegistry{peer: peer, hasSession: true, viable: false}
+	second := &stubViableRegistry{peer: peer, hasSession: true, viable: true}
+	sender := NewEstablishedSender(first, second)
 
 	if err := sender.Send(t.Context(), peer, foundation.I2NPMessage{}); err != nil {
-		t.Fatalf("Send with fresher SSU2: %v", err)
+		t.Fatalf("Send with degraded primary and viable secondary: %v", err)
 	}
-	if ssu2.sends != 1 || ntcp2.sends != 0 {
-		t.Fatalf("sends = (ntcp2=%d, ssu2=%d), want (0, 1)", ntcp2.sends, ssu2.sends)
+	if first.sends != 0 || second.sends != 1 {
+		t.Fatalf("sends = (first=%d, second=%d), want (0, 1)", first.sends, second.sends)
 	}
 
-	ntcp2.lastReceived = 300
+	// Once both transports are viable, fixed registry order (first before second) applies.
+	first.viable = true
 	if err := sender.Send(t.Context(), peer, foundation.I2NPMessage{}); err != nil {
-		t.Fatalf("Send with fresher NTCP2: %v", err)
+		t.Fatalf("Send with both viable: %v", err)
 	}
-	if ntcp2.sends != 1 || ssu2.sends != 1 {
-		t.Fatalf("sends = (ntcp2=%d, ssu2=%d), want (1, 1)", ntcp2.sends, ssu2.sends)
+	if first.sends != 1 || second.sends != 1 {
+		t.Fatalf("sends = (first=%d, second=%d), want (1, 1)", first.sends, second.sends)
+	}
+
+	// If only a degraded session exists, it is still attempted as a fallback.
+	second.hasSession = false
+	first.viable = false
+	if err := sender.Send(t.Context(), peer, foundation.I2NPMessage{}); err != nil {
+		t.Fatalf("Send with only degraded session: %v", err)
+	}
+	if first.sends != 2 || second.sends != 1 {
+		t.Fatalf("sends = (first=%d, second=%d), want (2, 1)", first.sends, second.sends)
 	}
 }
 

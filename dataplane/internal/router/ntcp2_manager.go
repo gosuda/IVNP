@@ -97,10 +97,12 @@ type NTCP2Manager struct {
 	maxSessions   int
 	mu            sync.RWMutex
 	started       bool
-	listener      net.Listener
-	bindings      TransportBindings
-	ctx           context.Context
-	cancel        context.CancelFunc
+	// +checklocks:mu
+	closed   bool
+	listener net.Listener
+	bindings TransportBindings
+	ctx      context.Context
+	cancel   context.CancelFunc
 	// +checklocks:mu
 	err     error
 	done    chan struct{}
@@ -112,7 +114,7 @@ type NTCP2Manager struct {
 	// +checklocks:mu
 	sessionsInbound map[foundation.Hash]bool
 	// +checklocks:mu
-	sessionsLastReceived map[foundation.Hash]*atomic.Int64
+	drainingSessions map[*dataplanentcp2.Session]struct{}
 	// +checklocks:mu
 	dialing  map[foundation.Hash]*ntcp2DialAttempt
 	replayMu sync.Mutex
@@ -169,27 +171,27 @@ func NewNTCP2Manager(config NTCP2ManagerConfig) (*NTCP2Manager, error) {
 		config.MaxPending = defaultNTCP2MaxPending
 	}
 	manager := &NTCP2Manager{
-		peers:                config.Peers,
-		networkID:            config.NetworkID,
-		timeout:              config.HandshakeTimeout,
-		idleTimeout:          config.IdleTimeout,
-		keepalive:            config.Keepalive,
-		maxClockSkew:         config.MaxClockSkew,
-		maxSessions:          config.MaxSessions,
-		done:                 make(chan struct{}),
-		pending:              make(chan struct{}, config.MaxPending),
-		sessions:             make(map[foundation.Hash]*dataplanentcp2.Session),
-		sessionsInbound:      make(map[foundation.Hash]bool),
-		sessionsLastReceived: make(map[foundation.Hash]*atomic.Int64),
-		dialing:              make(map[foundation.Hash]*ntcp2DialAttempt),
-		replaySeen:           make(map[[32]byte]struct{}, ntcp2ReplayEntries),
-		reporter:             config.PanicReporter,
-		metrics:              config.Metrics,
-		logger:               config.Logger,
-		admitPeer:            config.AdmitPeer,
-		addressPolicy:        dialAddressPolicyFor(config.RequirePublicPeerAddresses),
-		readSessionRequest:   dataplanentcp2.ReadSessionRequest,
-		newInitiator:         dataplanentcp2.NewInitiator,
+		peers:              config.Peers,
+		networkID:          config.NetworkID,
+		timeout:            config.HandshakeTimeout,
+		idleTimeout:        config.IdleTimeout,
+		keepalive:          config.Keepalive,
+		maxClockSkew:       config.MaxClockSkew,
+		maxSessions:        config.MaxSessions,
+		done:               make(chan struct{}),
+		pending:            make(chan struct{}, config.MaxPending),
+		sessions:           make(map[foundation.Hash]*dataplanentcp2.Session),
+		sessionsInbound:    make(map[foundation.Hash]bool),
+		drainingSessions:   make(map[*dataplanentcp2.Session]struct{}),
+		dialing:            make(map[foundation.Hash]*ntcp2DialAttempt),
+		replaySeen:         make(map[[32]byte]struct{}, ntcp2ReplayEntries),
+		reporter:           config.PanicReporter,
+		metrics:            config.Metrics,
+		logger:             config.Logger,
+		admitPeer:          config.AdmitPeer,
+		addressPolicy:      dialAddressPolicyFor(config.RequirePublicPeerAddresses),
+		readSessionRequest: dataplanentcp2.ReadSessionRequest,
+		newInitiator:       dataplanentcp2.NewInitiator,
 	}
 	copy(manager.staticPrivate[:], config.StaticPrivate)
 	copy(manager.staticIV[:], config.StaticIV)
@@ -258,10 +260,14 @@ func (m *NTCP2Manager) Close() error {
 	var closeErr error
 	m.close.Do(func() {
 		m.mu.Lock()
+		m.closed = true
 		listener := m.listener
 		cancel := m.cancel
-		sessions := make([]*dataplanentcp2.Session, 0, len(m.sessions))
+		sessions := make([]*dataplanentcp2.Session, 0, len(m.sessions)+len(m.drainingSessions))
 		for _, session := range m.sessions {
+			sessions = append(sessions, session)
+		}
+		for session := range m.drainingSessions {
 			sessions = append(sessions, session)
 		}
 		m.mu.Unlock()
@@ -420,31 +426,17 @@ func (m *NTCP2Manager) SessionViable(peer foundation.Hash) bool {
 	return m.HasSession(peer)
 }
 
-// LastReceivedNano reports the Unix nanosecond timestamp of the most recent
-// authenticated frame received from peer, or 0 if no session exists.
-func (m *NTCP2Manager) LastReceivedNano(peer foundation.Hash) int64 {
-	if m == nil {
-		return 0
-	}
-	m.mu.RLock()
-	recv := m.sessionsLastReceived[peer]
-	m.mu.RUnlock()
-	if recv == nil {
-		return 0
-	}
-	return recv.Load()
-}
-
 func (m *NTCP2Manager) DropSession(peer foundation.Hash) bool {
 	if m == nil {
 		return false
 	}
 	m.mu.Lock()
 	session := m.sessions[peer]
+	var deadline time.Time
 	if session != nil {
 		delete(m.sessions, peer)
 		delete(m.sessionsInbound, peer)
-		delete(m.sessionsLastReceived, peer)
+		deadline = m.clockNowLocked().Add(50 * time.Millisecond)
 		if m.metrics != nil {
 			m.metrics.IncTransportDisconnections()
 			m.metrics.SetTransportNTCP2Sessions(uint64(len(m.sessions)))
@@ -458,7 +450,7 @@ func (m *NTCP2Manager) DropSession(peer foundation.Hash) bool {
 	// remote peer removes the session immediately rather than writing into a
 	// half-closed socket while FIN is still in flight.
 	if conn := session.Conn(); conn != nil {
-		_ = conn.SetWriteDeadline(time.Now().Add(50 * time.Millisecond))
+		_ = conn.SetWriteDeadline(deadline)
 		var term = [dataplanentcp2.BlockHeaderLen + 9]byte{dataplanentcp2.BlockTermination, 0, 9}
 		_ = session.Write(term[:])
 	}
@@ -601,11 +593,11 @@ func (m *NTCP2Manager) acceptOne(conn net.Conn) {
 		reject("data_session", err)
 		return
 	}
+	conn = nil
 	if !m.install(peer.Hash(), session, true) {
 		reject("install", ErrNTCP2Session)
 		return
 	}
-	conn = nil
 	if m.logger != nil {
 		m.logger.Info("authenticated public transport session established", "transport", "NTCP2", "peer", routerHashDiagnostic(peer.Hash()), "direction", "inbound")
 	}
@@ -735,13 +727,13 @@ func (m *NTCP2Manager) openOutbound(ctx context.Context, peer foundation.Hash) e
 	if err != nil {
 		return err
 	}
+	keep = true
 	if !m.installContext(ctx, peer, session, false) {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		return ErrNTCP2Session
 	}
-	keep = true
 	if m.logger != nil {
 		m.logger.Info("authenticated public transport session established", "transport", "NTCP2", "peer", routerHashDiagnostic(peer), "direction", "outbound")
 	}
@@ -760,44 +752,79 @@ func (m *NTCP2Manager) install(peer foundation.Hash, session *dataplanentcp2.Ses
 	return m.installContext(context.Background(), peer, session, inbound)
 }
 
+const (
+	ntcp2CrossedDrainTimeout = 250 * time.Millisecond
+	ntcp2MaxDrainingSessions = 64
+)
+
 // +checklocksexclude:m.mu
 func (m *NTCP2Manager) installContext(ctx context.Context, peer foundation.Hash, session *dataplanentcp2.Session, inbound bool) bool {
-	for {
-		m.mu.Lock()
-		if m.ctx == nil || m.ctx.Err() != nil || ctx.Err() != nil || len(m.sessions) >= m.maxSessions {
-			m.mu.Unlock()
-			_ = session.Close()
-			return false
-		}
-		displaced := m.sessions[peer]
-		if displaced == nil {
-			recv := new(atomic.Int64)
-			recv.Store(m.clockNowLocked().UnixNano())
-			m.sessions[peer] = session
-			m.sessionsInbound[peer] = inbound
-			m.sessionsLastReceived[peer] = recv
-			if m.metrics != nil {
-				m.metrics.IncTransportConnections()
-				m.metrics.SetTransportNTCP2Sessions(uint64(len(m.sessions)))
-			}
-			m.mu.Unlock()
-			m.wg.Add(1)
-			go m.readSession(peer, session, recv)
-			return true
-		}
-		if m.sessionsInbound[peer] == preferInboundSession(m.bindings.LocalInfo, peer) && m.sessionsInbound[peer] != inbound {
-			m.mu.Unlock()
-			_ = session.Close()
-			return false
-		}
-		delete(m.sessions, peer)
-		delete(m.sessionsInbound, peer)
-		delete(m.sessionsLastReceived, peer)
+	m.mu.Lock()
+	if m.closed || m.ctx == nil || m.ctx.Err() != nil || ctx.Err() != nil {
 		m.mu.Unlock()
+		_ = session.Close()
+		return false
+	}
+	displaced := m.sessions[peer]
+	if displaced == nil {
+		if len(m.sessions) >= m.maxSessions {
+			m.mu.Unlock()
+			_ = session.Close()
+			return false
+		}
+		m.sessions[peer] = session
+		m.sessionsInbound[peer] = inbound
+		if m.metrics != nil {
+			m.metrics.IncTransportConnections()
+			m.metrics.SetTransportNTCP2Sessions(uint64(len(m.sessions)))
+		}
+		m.wg.Add(1)
+		m.mu.Unlock()
+		go m.readSession(peer, session)
+		return true
+	}
+	if m.sessionsInbound[peer] == preferInboundSession(m.bindings.LocalInfo, peer) && m.sessionsInbound[peer] != inbound {
+		if len(m.drainingSessions) < ntcp2MaxDrainingSessions {
+			now := m.clockNowLocked()
+			m.drainingSessions[session] = struct{}{}
+			m.wg.Add(1)
+			m.mu.Unlock()
+			retireCrossedNTCP2Session(session, now)
+			go m.readSession(peer, session)
+			return false
+		}
+		m.mu.Unlock()
+		_ = session.Close()
+		return false
+	}
+	now := m.clockNowLocked()
+	m.sessions[peer] = session
+	m.sessionsInbound[peer] = inbound
+	drainDisplaced := len(m.drainingSessions) < ntcp2MaxDrainingSessions
+	if drainDisplaced {
+		m.drainingSessions[displaced] = struct{}{}
+	}
+	m.wg.Add(1)
+	m.mu.Unlock()
+	go m.readSession(peer, session)
+	if drainDisplaced {
+		retireCrossedNTCP2Session(displaced, now)
+	} else {
 		_ = displaced.Close()
-		// The close ran without m.mu, so a racing install may have claimed
-		// the peer slot. Re-check occupancy and capacity rather than
-		// overwriting that session into an orphaned state.
+	}
+	return true
+}
+
+// retireCrossedNTCP2Session notifies the peer via a normal-close Termination
+// block and bounds remaining reads on the losing crossed-dial socket so any
+// I2NP frames already sent right after SessionConfirmed are processed instead
+// of being discarded by an immediate TCP RST.
+func retireCrossedNTCP2Session(session *dataplanentcp2.Session, now time.Time) {
+	if conn := session.Conn(); conn != nil {
+		_ = conn.SetReadDeadline(now.Add(ntcp2CrossedDrainTimeout))
+		_ = conn.SetWriteDeadline(now.Add(50 * time.Millisecond))
+		var term = [dataplanentcp2.BlockHeaderLen + 9]byte{dataplanentcp2.BlockTermination, 0, 9}
+		_ = session.Write(term[:])
 	}
 }
 
@@ -963,7 +990,7 @@ func (m *NTCP2Manager) writeKeepaliveFrame(session *dataplanentcp2.Session) {
 	}
 }
 
-// +checklocksread:m.mu
+// +checklocks:m.mu
 func (m *NTCP2Manager) clockNowLocked() time.Time {
 	if m.bindings.Clock != nil {
 		return m.bindings.Clock.Now()
@@ -971,7 +998,7 @@ func (m *NTCP2Manager) clockNowLocked() time.Time {
 	return time.Now()
 }
 
-func (m *NTCP2Manager) readSession(peer foundation.Hash, session *dataplanentcp2.Session, lastReceived *atomic.Int64) {
+func (m *NTCP2Manager) readSession(peer foundation.Hash, session *dataplanentcp2.Session) {
 	defer m.wg.Done()
 	defer func() {
 		if recovered := recover(); recovered != nil {
@@ -986,10 +1013,10 @@ func (m *NTCP2Manager) readSession(peer foundation.Hash, session *dataplanentcp2
 	var readErr error
 	defer func() {
 		m.mu.Lock()
+		delete(m.drainingSessions, session)
 		if m.sessions[peer] == session {
 			delete(m.sessions, peer)
 			delete(m.sessionsInbound, peer)
-			delete(m.sessionsLastReceived, peer)
 			if m.metrics != nil {
 				m.metrics.IncTransportDisconnections()
 				m.metrics.SetTransportNTCP2Sessions(uint64(len(m.sessions)))
@@ -1007,14 +1034,6 @@ func (m *NTCP2Manager) readSession(peer foundation.Hash, session *dataplanentcp2
 		if err != nil {
 			readErr = err
 			return
-		}
-		if lastReceived != nil {
-			bindings := m.currentBindings()
-			if bindings.Clock != nil {
-				lastReceived.Store(bindings.Clock.Now().UnixNano())
-			} else {
-				lastReceived.Store(time.Now().UnixNano())
-			}
 		}
 		if m.metrics != nil {
 			m.metrics.AddTransportReceivedBytes(uint64(len(frame)))
