@@ -47,15 +47,19 @@ func runLiveI2PColdStart(t *testing.T, hops int) {
 		}(i)
 	}
 	resA := <-rCh[0]
+	resB := <-rCh[1]
+	if resA.r != nil {
+		defer resA.r.Close()
+	}
+	if resB.r != nil {
+		defer resB.r.Close()
+	}
 	if resA.err != nil {
 		t.Fatalf("start router A: %v", resA.err)
 	}
-	defer resA.r.Close()
-	resB := <-rCh[1]
 	if resB.err != nil {
 		t.Fatalf("start router B: %v", resB.err)
 	}
-	defer resB.r.Close()
 	tStart := time.Now()
 	t.Logf("[%d-hop] T+%v NewRouter done (A=%v, B=%v)",
 		hops, tStart.Sub(t0).Round(time.Millisecond), resA.dur.Round(time.Millisecond), resB.dur.Round(time.Millisecond))

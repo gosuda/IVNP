@@ -329,6 +329,7 @@ func (p *LeaseSetPublisher) publish(ctx context.Context, force bool) (int, error
 					previous.close()
 					p.confirmed = newConfirmedPublication(p.database, p.sender, previous.route, previous.registry, p.now, p.random, hash, p.storeType, previous.preferred, p.floodfillLimit, previous.logger)
 					p.confirmed.onConfirmed = p.onConfirmed
+					p.confirmed.setEverConfirmed(previous.wasEverConfirmed())
 				}
 				p.mu.Unlock()
 			}

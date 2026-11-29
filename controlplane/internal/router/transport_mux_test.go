@@ -1084,3 +1084,92 @@ func TestTransportMuxLocalityAwareFallbackStagger(t *testing.T) {
 		}
 	}
 }
+
+func TestTransportMuxShortDeadlineCapsStaggerToHalfRemaining(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		database, peer := muxTestPeer(t, true, true)
+		ntcp2, ssu2 := newMuxSessionTransport(), newMuxSessionTransport()
+		mux, err := NewTransportMux(TransportMuxConfig{Database: database, NTCP2: ntcp2, SSU2: ssu2})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Use a 100ms deadline (< 250ms local stagger) so stagger must cap to 50ms.
+		ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+		defer cancel()
+		done := make(chan error, 1)
+		started := time.Now()
+		go func() {
+			done <- mux.Send(ctx, peer, foundation.I2NPMessage{Payload: []byte("short-deadline")})
+		}()
+
+		<-ntcp2.ensureStarted
+		<-time.After(49 * time.Millisecond)
+		synctest.Wait()
+		select {
+		case <-ssu2.ensureStarted:
+			t.Fatal("alternate transport started before half-deadline stagger")
+		default:
+		}
+		<-time.After(time.Millisecond)
+		<-ssu2.ensureStarted
+		ssu2.ensureRelease <- nil
+		if err := <-done; err != nil {
+			t.Fatalf("Send with short deadline = %v", err)
+		}
+		if elapsed := time.Since(started); elapsed != 50*time.Millisecond {
+			t.Fatalf("short-deadline stagger elapsed = %v, want 50ms", elapsed)
+		}
+	})
+}
+
+func TestTransportMuxMixedPublicAndPrivateHostsUsePublicStagger(t *testing.T) {
+	const now = uint64(1_700_000_000_000)
+	local, err := foundation.GenerateLocalAddress()
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner, err := controlplanenetdb.NewLocalRouterInfo(controlplanenetdb.LocalRouterInfoConfig{
+		Local: local,
+		Contacts: controlplanenetdb.RouterInfoContacts{Addresses: []controlplanenetdb.LocalRouterAddress{
+			{
+				TransportStyle: []byte("NTCP2"),
+				Options: []foundation.MappingEntry{
+					{Key: []byte("host"), Value: []byte("8.8.8.8")},
+					{Key: []byte("i"), Value: []byte(foundation.EncodeI2PBase64(make([]byte, 16)))},
+					{Key: []byte("port"), Value: []byte("12345")},
+					{Key: []byte("s"), Value: []byte(foundation.EncodeI2PBase64(make([]byte, 32)))},
+					{Key: []byte("v"), Value: []byte("2")},
+				},
+			},
+			{
+				TransportStyle: []byte("SSU2"),
+				Options: []foundation.MappingEntry{
+					{Key: []byte("host"), Value: []byte("192.168.1.5")},
+					{Key: []byte("i"), Value: []byte(foundation.EncodeI2PBase64(make([]byte, 32)))},
+					{Key: []byte("port"), Value: []byte("12346")},
+					{Key: []byte("s"), Value: []byte(foundation.EncodeI2PBase64(make([]byte, 32)))},
+					{Key: []byte("v"), Value: []byte("2")},
+				},
+			},
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := owner.Publish(now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	database := controlplanenetdb.NewDatabase(foundation.Hash{1}, controlplanenetdb.DefaultBucketCapacity)
+	if err := database.AdmitRouterInfo(info, false, now); err != nil {
+		t.Fatal(err)
+	}
+	mux, err := NewTransportMux(TransportMuxConfig{Database: database, NTCP2: newMuxSessionTransport(), SSU2: newMuxSessionTransport()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := mux.fallbackStagger(info.Hash()); got != transportPublicFallbackStagger {
+		t.Fatalf("fallbackStagger(mixed public+private) = %v, want %v", got, transportPublicFallbackStagger)
+	}
+}

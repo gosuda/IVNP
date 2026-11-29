@@ -121,3 +121,26 @@ func TestRequestDestinationPublicationSkipsDebounceBeforeConfirmation(t *testing
 		}
 	})
 }
+
+func TestMaintainDestinationPublicationNilPublisherDoesNotSpin(t *testing.T) {
+	d := &Controller{
+		ctx:                    t.Context(),
+		destinationPublishWake: make(chan *destinationRuntime, 4),
+	}
+	runtime := &destinationRuntime{}
+	runtime.publishDirty.Store(true)
+	runtime.publishQueued.Store(destinationMaintenanceQueued)
+
+	d.maintainDestinationPublication(runtime)
+	if runtime.publishDirty.Load() {
+		t.Fatal("publishDirty remained true after nil-publisher maintenance")
+	}
+	if runtime.publishQueued.Load() != destinationMaintenanceIdle {
+		t.Fatal("publishQueued remained queued after nil-publisher maintenance")
+	}
+	select {
+	case <-d.destinationPublishWake:
+		t.Fatal("nil-publisher maintenance re-enqueued itself")
+	default:
+	}
+}

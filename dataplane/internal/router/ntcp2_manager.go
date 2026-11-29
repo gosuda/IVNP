@@ -336,13 +336,7 @@ func (m *NTCP2Manager) EnsureSession(ctx context.Context, peer foundation.Hash) 
 		return ErrNTCP2Session
 	}
 	m.wg.Add(1)
-	var setupCtx context.Context
-	var cancelSetup context.CancelFunc
-	if deadline, ok := ctx.Deadline(); ok {
-		setupCtx, cancelSetup = context.WithDeadline(m.ctx, deadline)
-	} else {
-		setupCtx, cancelSetup = context.WithCancel(m.ctx)
-	}
+	setupCtx, cancelSetup := context.WithCancel(m.ctx)
 	pending = &ntcp2DialAttempt{done: make(chan struct{}), waiters: 1, cancel: cancelSetup}
 	m.dialing[peer] = pending
 	done := pending.done

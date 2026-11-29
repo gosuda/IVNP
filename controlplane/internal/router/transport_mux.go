@@ -393,8 +393,11 @@ func (m *TransportMux) prepareSessionWithFallback(ctx context.Context, peer foun
 	case <-ctx.Done():
 		primaryCancel()
 		altCancel()
-		<-primaryCh
-		<-altCh
+		primaryErr := <-primaryCh
+		altErr := <-altCh
+		if primaryErr == nil && altErr == nil {
+			dropTransportSession(alternate, peer)
+		}
 		return nil, ctx.Err()
 	}
 }

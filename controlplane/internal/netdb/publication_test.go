@@ -664,6 +664,9 @@ func TestLeaseSetPublisherInvokesOnConfirmedCallback(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer publisher.Close()
+	if !publisher.NeedsInitialConfirmation() {
+		t.Fatal("NeedsInitialConfirmation() = false before first confirmation, want true")
+	}
 	if sent, err := publisher.Maintain(t.Context()); err != nil || sent != 1 {
 		t.Fatalf("publication = %d, %v; want one send", sent, err)
 	}
@@ -677,5 +680,20 @@ func TestLeaseSetPublisherInvokesOnConfirmedCallback(t *testing.T) {
 	}
 	if confirmedCalls != 1 {
 		t.Fatalf("OnConfirmed calls = %d, want 1", confirmedCalls)
+	}
+	if publisher.NeedsInitialConfirmation() {
+		t.Fatal("NeedsInitialConfirmation() = true after confirmation, want false")
+	}
+	// Rotating leases replaces the confirmed generation, but initial confirmation
+	// must stay satisfied so steady-state rotations remain debounced.
+	now += 1_000
+	if err := publisher.local2.ReplaceInboundLeases([]foundation.NetworkDatabaseLease{{TunnelID: 8, EndDate: 610_000}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := publisher.Maintain(t.Context()); err != nil {
+		t.Fatalf("second maintain = %v", err)
+	}
+	if publisher.NeedsInitialConfirmation() {
+		t.Fatal("NeedsInitialConfirmation() = true after steady-state rotation, want false")
 	}
 }

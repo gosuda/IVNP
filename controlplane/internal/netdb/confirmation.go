@@ -488,3 +488,12 @@ func (p *confirmedPublication) wasEverConfirmed() bool {
 	defer p.mu.Unlock()
 	return p.everConfirmed
 }
+
+func (p *confirmedPublication) setEverConfirmed(v bool) {
+	if p == nil || !v {
+		return
+	}
+	p.mu.Lock()
+	p.everConfirmed = true
+	p.mu.Unlock()
+}
