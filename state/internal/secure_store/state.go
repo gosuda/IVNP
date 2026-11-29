@@ -467,7 +467,7 @@ func (s *Store) loadOrCreateMasterKey() ([]byte, error) {
 }
 
 func (s *Store) encodeBundle(bundle Bundle) ([]byte, error) {
-	if err := s.validateBundle(bundle); err != nil {
+	if err := s.validateBundle(bundle, false); err != nil {
 		return nil, err
 	}
 	capacity := 2 + len(bundle.Router.RouterIdentity) + ed25519.PrivateKeySize + 32 + 32 + aes.BlockSize + 32 + 32 + 2 + 2
@@ -814,13 +814,13 @@ func (s *Store) decodeBundle(data []byte) (Bundle, error) {
 	if len(data) != 0 {
 		return Bundle{}, ErrInvalidState
 	}
-	if err := s.validateBundle(bundle); err != nil {
+	if err := s.validateBundle(bundle, true); err != nil {
 		return Bundle{}, invalidState(err)
 	}
 	return bundle, nil
 }
 
-func (s *Store) validateBundle(bundle Bundle) error {
+func (s *Store) validateBundle(bundle Bundle, privateDestinationsVerified bool) error {
 	if err := validateRouterAddress(bundle.Router); err != nil {
 		return fmt.Errorf("router: %w", err)
 	}
@@ -847,6 +847,9 @@ func (s *Store) validateBundle(bundle Bundle) error {
 	for name, private := range bundle.DestinationPrivate {
 		if name == "" || len(name) > s.maxNameBytes() || !utf8.ValidString(name) || len(private) == 0 || bundle.Destinations[name].Destination != nil {
 			return ErrInvalidBundle
+		}
+		if privateDestinationsVerified {
+			continue
 		}
 		destination, err := foundation.ImportLocalDestination(private)
 		if err != nil {

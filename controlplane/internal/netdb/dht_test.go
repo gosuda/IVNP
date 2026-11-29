@@ -1,6 +1,7 @@
 package netdb
 
 import (
+	"fmt"
 	"testing"
 
 	"gosuda.org/ivnp/foundation"
@@ -253,6 +254,120 @@ func TestRoutingBucketSubnetDiversityQuota(t *testing.T) {
 	for _, ref := range routing {
 		if ref.Hash == v6thirdSame48.Hash() {
 			t.Fatal("third router in same IPv6 /48 subnet admitted to routing bucket")
+		}
+	}
+}
+
+// +checklocksignore
+func assertBandSubnetsConsistent(t *testing.T, table *Table) {
+	t.Helper()
+	var want [BucketCount]map[routingSubnet]int
+	for _, bucket := range table.routing.buckets {
+		for _, member := range bucket.members {
+			entry, ok := table.routers[member]
+			if !ok || entry.subnetCount == 0 {
+				continue
+			}
+			band := distanceBucket(table.local, member)
+			if want[band] == nil {
+				want[band] = make(map[routingSubnet]int)
+			}
+			for _, subnet := range entry.subnets[:entry.subnetCount] {
+				want[band][subnet]++
+			}
+		}
+	}
+	for band := range BucketCount {
+		got := table.bandSubnets[band]
+		if len(got) != len(want[band]) {
+			t.Fatalf("band %d subnet map len = %d, want %d", band, len(got), len(want[band]))
+		}
+		for subnet, count := range want[band] {
+			if got[subnet] != count {
+				t.Fatalf("band %d subnet %x count = %d, want %d", band, subnet, got[subnet], count)
+			}
+		}
+	}
+}
+
+func TestTableBandSubnetsConsistentAcrossMutationsAndSplits(t *testing.T) {
+	var local foundation.Hash
+	table := NewTable(local, 5)
+	table.SetRouterLimit(40)
+
+	var hashes []foundation.Hash
+	for i := range 60 {
+		host := fmt.Sprintf("198.%d.1.%d", i%10, (i%250)+1)
+		info := routerWithSeedAndHost(t, byte(i), host, uint64(100+i))
+		table.StoreVerified(info, i%3 == 0, uint64(100+i))
+		hashes = append(hashes, info.Hash())
+		assertBandSubnetsConsistent(t, table)
+	}
+	// Re-bind several routers into new subnets (forcing routing removals and updates).
+	for i := range 15 {
+		host := fmt.Sprintf("198.0.2.%d", i+1)
+		info := routerWithSeedAndHost(t, byte(i), host, uint64(500+i))
+		table.StoreVerified(info, false, uint64(500+i))
+		assertBandSubnetsConsistent(t, table)
+	}
+	// Remove a subset.
+	for i := 0; i < 10; i++ {
+		table.Remove(hashes[i])
+		assertBandSubnetsConsistent(t, table)
+	}
+	// Expire older entries.
+	table.Expire(140)
+	assertBandSubnetsConsistent(t, table)
+}
+
+func BenchmarkTableStoreVerifiedSubnetQuota(b *testing.B) {
+	var local foundation.Hash
+	routers := make([]foundation.NetworkDatabaseRouterInfo, 256)
+	for i := range routers {
+		encoded := legacyIdentity()
+		encoded[0] = byte(i)
+		encoded[1] = byte(i >> 4)
+		identity, _, err := foundation.ParseIdentity(encoded)
+		if err != nil {
+			b.Fatal(err)
+		}
+		entries := []foundation.MappingEntry{
+			{Key: []byte("host"), Value: []byte(fmt.Sprintf("198.%d.%d.1", (i/8)%250, i%250))},
+			{Key: []byte("port"), Value: []byte("12345")},
+		}
+		optLen, err := foundation.MappingEncodedLen(entries)
+		if err != nil {
+			b.Fatal(err)
+		}
+		optRaw := make([]byte, optLen)
+		if _, err := foundation.MarshalMappingTo(optRaw, entries); err != nil {
+			b.Fatal(err)
+		}
+		wire := make([]byte, 0, 512)
+		wire = append(wire, identity.Bytes()...)
+		var header [9]byte
+		header[8] = 1
+		wire = append(wire, header[:]...)
+		var addrHeader [9]byte
+		addrHeader[0] = 5
+		wire = append(wire, addrHeader[:]...)
+		wire = append(wire, byte(len("NTCP2")))
+		wire = append(wire, "NTCP2"...)
+		wire = append(wire, optRaw...)
+		wire = append(wire, 0, 0, 0)
+		wire = append(wire, make([]byte, 40)...)
+		parsed, err := foundation.NetworkDatabaseParseRouterInfo(wire)
+		if err != nil {
+			b.Fatal(err)
+		}
+		parsed.Published = 1000
+		routers[i] = parsed
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		table := NewTable(local, DefaultBucketCapacity)
+		for _, info := range routers {
+			table.StoreVerified(info, false, 1000)
 		}
 	}
 }

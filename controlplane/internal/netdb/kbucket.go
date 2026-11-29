@@ -65,6 +65,10 @@ func kademliaRange(local, peer foundation.Hash) int {
 }
 
 func (s *kBucketSet) add(local, peer foundation.Hash, now uint64) bool {
+	return s.addCollectingDrops(local, peer, now, nil)
+}
+
+func (s *kBucketSet) addCollectingDrops(local, peer foundation.Hash, now uint64, dropped *[]foundation.Hash) bool {
 	rangeNumber := kademliaRange(local, peer)
 	if rangeNumber < 0 {
 		return false
@@ -81,15 +85,24 @@ func (s *kBucketSet) add(local, peer foundation.Hash, now uint64) bool {
 	bucket.members = append(bucket.members, peer)
 	bucket.lastChanged = now
 	if bucket.begin != bucket.end && len(bucket.members) > s.capacity {
-		s.split(index, local)
+		s.split(index, local, dropped)
 	}
 	return true
+}
+
+func (s *kBucketSet) contains(local, peer foundation.Hash) bool {
+	rangeNumber := kademliaRange(local, peer)
+	if rangeNumber < 0 {
+		return false
+	}
+	bucket := &s.buckets[s.bucketIndex(rangeNumber)]
+	return slices.Contains(bucket.members, peer)
 }
 
 // split is a direct translation of KBucketSet.locked_split(). It repeatedly
 // splits the bucket containing the original range start only. An overfull
 // second bucket is intentionally left for a later add, matching Java I2P.
-func (s *kBucketSet) split(index int, local foundation.Hash) {
+func (s *kBucketSet) split(index int, local foundation.Hash, dropped *[]foundation.Hash) {
 	for {
 		original := s.buckets[index]
 		if original.begin == original.end || len(original.members) <= s.capacity {
@@ -110,9 +123,9 @@ func (s *kBucketSet) split(index int, local foundation.Hash) {
 		second := kBucket{begin: uint16(secondStart), end: uint16(end), members: make([]foundation.Hash, 0, len(original.members)), lastChanged: original.lastChanged}
 		for _, member := range original.members {
 			if kademliaRange(local, member) < secondStart {
-				s.redistribute(&first, member)
+				s.redistribute(&first, member, dropped)
 			} else {
-				s.redistribute(&second, member)
+				s.redistribute(&second, member, dropped)
 			}
 		}
 		s.buckets = append(s.buckets, kBucket{})
@@ -126,8 +139,11 @@ func (s *kBucketSet) split(index int, local foundation.Hash) {
 // redistribute matches KBucketImpl.add() during Java's split: nonterminal
 // buckets may temporarily exceed K, while a full terminal bucket invokes the
 // RejectTrimmer and drops the excess hash.
-func (s *kBucketSet) redistribute(bucket *kBucket, member foundation.Hash) {
+func (s *kBucketSet) redistribute(bucket *kBucket, member foundation.Hash, dropped *[]foundation.Hash) {
 	if bucket.begin == bucket.end && len(bucket.members) >= s.capacity {
+		if dropped != nil {
+			*dropped = append(*dropped, member)
+		}
 		return
 	}
 	bucket.members = append(bucket.members, member)

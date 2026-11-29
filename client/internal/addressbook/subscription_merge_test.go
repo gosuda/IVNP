@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -204,5 +205,42 @@ func TestSubscriptionKeepsFirstSeenBinding(t *testing.T) {
 	}
 	if _, lookupErr := unsubscribed.ResolveDestination(context.Background(), "bank.i2p"); !errors.Is(lookupErr, ErrNotFound) {
 		t.Fatalf("binding outlived its subscription: %v", lookupErr)
+	}
+}
+
+func TestCleanRestartSkipsRedundantStateRewrite(t *testing.T) {
+	feed := "https://feed.example/hosts.txt"
+	dest := newDestinationString(t)
+	statePath := filepath.Join(t.TempDir(), "state.json")
+	if err := saveState(statePath, persistedState{
+		Entries: map[string]string{"clean.i2p": dest},
+		Owners:  map[string]string{"clean.i2p": feed},
+		Sources: map[string]map[string]string{feed: {"clean.i2p": dest}},
+		ETag:    map[string]string{feed: "v1"},
+	}, 1<<20); err != nil {
+		t.Fatal(err)
+	}
+	past := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
+	if err := os.Chtimes(statePath, past, past); err != nil {
+		t.Fatal(err)
+	}
+	service, err := NewService(Config{
+		StatePath:     statePath,
+		Subscriptions: []string{feed},
+		MaxEntries:    100,
+		MaxFileBytes:  1 << 20,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, lookupErr := service.ResolveDestination(context.Background(), "clean.i2p"); lookupErr != nil || got != dest {
+		t.Fatalf("ResolveDestination() = %q, %v", got, lookupErr)
+	}
+	stat, err := os.Stat(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !stat.ModTime().Equal(past) {
+		t.Fatalf("clean restart rewrote unchanged state file: mtime=%v want=%v", stat.ModTime(), past)
 	}
 }
