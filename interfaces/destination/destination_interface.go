@@ -28,6 +28,15 @@ type LeaseSetPolicy struct {
 	CryptoTypes []uint16
 }
 
+// BandwidthLimit configures optional per-destination TX and RX byte rate
+// shaping. Zero-valued BandwidthLimit inherits the network context default;
+// Unlimited explicitly disables per-destination rate limiting.
+type BandwidthLimit struct {
+	RateBytesPerSecond uint64
+	BurstBytes         uint64
+	Unlimited          bool
+}
+
 // DestinationSpec holds configuration and keys for creating a local destination.
 // The destination controller creates an internal copy of the key material.
 type DestinationSpec struct {
@@ -38,6 +47,7 @@ type DestinationSpec struct {
 	Local        *foundation.LocalDestination
 	Policy       LeaseSetPolicy
 	Tunnels      *TunnelPoolConfig
+	Bandwidth    *BandwidthLimit
 	RemoteAccess []RemoteLeaseSetAccess
 }
 

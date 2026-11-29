@@ -140,6 +140,7 @@ The table below lists every parameter affected by `NetworkProfile` (`state/inter
 | **Tunnel** | `Tunnel.Lifetime` / `RenewBefore` | `[tunnel] lifetime`, `renew_before` | `Exploratory.RenewBefore` | `10m` / `210s` | `10m` / `180s` (Go) | `10m` / `180s` (Go) | `10m` / `180s` (Go) | `10m` / `1s..9m59s` |
 | **Tunnel** | `Tunnel.MaintenanceInterval` | `[tunnel] maintenance_interval` | `WithTunnelTiming(maint, ...)` | `1m` (`60s`) | `5s` | `3s` | `5s` | `1s..10m` (INI) / `100ms..10m` (Go) |
 | **Tunnel** | `Tunnel.ProbeTimeout` / `ProbeFailureThreshold` | `[tunnel] probe_timeout`, `probe_failure_threshold` | `WithTunnelTiming(..., probe, threshold)` | `1m` / `2` | `10s` / `2` | `5s` / `2` | `10s` / `2` | `500ms..2m` (Go) / `1..16` |
+| **Tunnel** | `Tunnel.BandwidthRateBytesPerSecond` / `BandwidthBurstBytes` / `DisableBandwidthLimit` | `[tunnel] bandwidth_rate_bytes_per_second`, `bandwidth_burst_bytes` | `WithDestinationBandwidth(rate, burst)`, `WithUnlimitedDestinationBandwidth()` | `1 MiB/s` / `2 MiB` | Unlimited (`0`) | Unlimited (`0`) | Unlimited (`0`) | `0` (`unlimited`) or `1 KiB..1 GiB` |
 | **Reseed** | `Reseed.Enabled` | `[reseed] enabled` | `(auto-enabled when ReseedURLs != nil)` | `true` | `false` | `false` | `false` | `bool` |
 | **Services** | `HTTPProxy.Outproxies` / `AddressBook.Subscriptions` | `[http_proxy] outproxies`, `[addressbook] subscriptions` | `(daemon only)` | Public defaults | Disabled | Disabled | Disabled | List |
 
@@ -155,6 +156,7 @@ In the embedded Go API, `RouterConfig` controls router-level exploratory tunnels
 | `Tunnels.RenewBefore` | `210s` (`3m30s`) | `180s` (`3m00s`) | `180s` (`3m00s`) | `180s` (`3m00s`) | `1s..9m59s` |
 | `ReadyMode` | `ReadyAnyNetwork` | `ReadyAnyNetwork` | `ReadyAnyNetwork` | `ReadyAnyNetwork` | `ReadyAnyNetwork`, `ReadyBlocking`, `ReadyAsync` |
 | `PacketQueue` | `64` pkts / `1 MiB` | `64` pkts / `1 MiB` | `64` pkts / `1 MiB` | `64` pkts / `1 MiB` | `MaxPackets > 0`, `MaxBytes >= MaxReceiveDatagramSize` |
+| `Bandwidth` | `nil` (inherits `1 MiB/s` / `2 MiB` on `public`) | `nil` (inherits Unlimited) | `nil` (inherits Unlimited) | `nil` (inherits Unlimited) | `BandwidthLimit{Unlimited: true}` or `1 KiB..1 GiB` per-direction TX/RX token buckets |
 
 ---
 

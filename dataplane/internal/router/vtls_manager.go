@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/ecdh"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"log/slog"
@@ -122,6 +123,7 @@ type VTLSManager struct {
 	sessions map[foundation.Hash]*dataplanevtls.Session
 	// +checklocks:mu
 	sessionsInbound map[foundation.Hash]bool
+	activeSessions  atomic.Int32
 	// +checklocks:mu
 	drainingSessions map[*dataplanevtls.Session]struct{}
 	// +checklocks:mu
@@ -351,12 +353,27 @@ func (m *VTLSManager) ActiveSessionCount() int {
 	return n
 }
 
+func (m *VTLSManager) HasAnySession() bool {
+	return m != nil && m.activeSessions.Load() > 0
+}
+
 func (m *VTLSManager) HasSession(peer foundation.Hash) bool {
 	return m != nil && m.contextErr() == nil && m.session(peer) != nil
 }
 
 func (m *VTLSManager) SessionViable(peer foundation.Hash) bool {
 	return m.HasSession(peer)
+}
+
+func (m *VTLSManager) PreparedViableSession(peer foundation.Hash) (SessionSender, bool, bool) {
+	if m == nil || m.contextErr() != nil {
+		return nil, false, false
+	}
+	session := m.session(peer)
+	if session == nil {
+		return nil, false, false
+	}
+	return vtlsSessionSender{manager: m, peer: peer, session: session}, true, true
 }
 
 // PeerReachable reports whether info carries a dialable VTLS address matching
@@ -381,6 +398,7 @@ func (m *VTLSManager) DropSession(peer foundation.Hash) bool {
 	if session != nil {
 		delete(m.sessions, peer)
 		delete(m.sessionsInbound, peer)
+		m.activeSessions.Store(int32(len(m.sessions)))
 		if m.metrics != nil {
 			m.metrics.IncTransportDisconnections()
 		}
@@ -508,38 +526,10 @@ func (s vtlsSessionSender) Send(ctx context.Context, message foundation.I2NPMess
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if ctx.Done() == nil {
-		return s.sendBulk(ctx, message)
-	}
-	var finished atomic.Bool
-	retired := make(chan struct{})
-	stop := context.AfterFunc(ctx, func() {
-		defer close(retired)
-		if finished.Swap(true) {
-			return
-		}
-		_ = s.session.Close()
-	})
-	err := s.sendBulk(ctx, message)
-	if !finished.Swap(true) {
-		if !stop() {
-			<-retired
-		}
-		return err
-	}
-	stop()
-	<-retired
-	return errors.Join(ctx.Err(), err)
-}
-
-func (s vtlsSessionSender) sendBulk(ctx context.Context, message foundation.I2NPMessage) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
 	if s.manager.contextErr() != nil || s.manager.session(s.peer) != s.session {
 		return ErrSessionUnavailable
 	}
-	return s.manager.writeI2NP(s.session, message)
+	return s.manager.writeI2NP(ctx, s.session, message)
 }
 
 func (m *VTLSManager) Send(ctx context.Context, peer foundation.Hash, message foundation.I2NPMessage) error {
@@ -553,16 +543,19 @@ func (m *VTLSManager) Send(ctx context.Context, peer foundation.Hash, message fo
 	return sender.Send(ctx, message)
 }
 
-func (m *VTLSManager) writeI2NP(session *dataplanevtls.Session, message foundation.I2NPMessage) error {
-	encoded, err := marshalNTCP2I2NP(message)
-	if err != nil {
-		return err
+func (m *VTLSManager) writeI2NP(ctx context.Context, session *dataplanevtls.Session, message foundation.I2NPMessage) error {
+	if len(message.Payload) > foundation.I2NPI2PDMaxPayload {
+		return foundation.I2NPErrPayloadTooLarge
 	}
-	if err := session.WriteFrame(dataplanevtls.FrameI2NP, encoded); err != nil {
+	var hdr [foundation.I2NPTransportHeaderLen]byte
+	hdr[0] = uint8(message.Header.Type)
+	binary.BigEndian.PutUint32(hdr[1:5], message.Header.ID)
+	binary.BigEndian.PutUint32(hdr[5:9], uint32(message.Header.Expiration/1000))
+	if err := session.WriteFramePartsContext(ctx, dataplanevtls.FrameI2NP, hdr[:], message.Payload); err != nil {
 		return err
 	}
 	if m.metrics != nil {
-		m.metrics.AddTransportSentBytes(uint64(len(encoded)))
+		m.metrics.AddTransportSentBytes(uint64(foundation.I2NPTransportHeaderLen + len(message.Payload)))
 	}
 	return nil
 }
@@ -621,14 +614,14 @@ func (m *VTLSManager) acceptOne(conn net.Conn) {
 	hsCtx, cancel := context.WithTimeout(parentCtx, m.timeout)
 	defer cancel()
 
-	wrapped := m.establishedConn(conn)
-	session, peerInfoBytes, err := dataplanevtls.ServerHandshake(hsCtx, wrapped, dataplanevtls.ServerConfig{
+	session, peerInfoBytes, err := dataplanevtls.ServerHandshake(hsCtx, conn, dataplanevtls.ServerConfig{
 		StaticPrivate:   m.staticPrivate[:],
 		NetworkID:       m.networkID,
 		ShortID:         m.shortID,
 		SNIPolicy:       m.sniPolicy,
 		FallbackDial:    m.fallbackDial,
 		FallbackLimiter: m.fallbackLimiter,
+		WrapEstablished: m.establishedConn,
 		LocalRouterInfo: localRI,
 		Replay:          m.replay,
 		Clock:           bindings.Clock.Now,
@@ -794,6 +787,7 @@ func (m *VTLSManager) installContext(ctx context.Context, peer foundation.Hash, 
 		}
 		m.sessions[peer] = session
 		m.sessionsInbound[peer] = inbound
+		m.activeSessions.Store(int32(len(m.sessions)))
 		if m.metrics != nil {
 			m.metrics.IncTransportConnections()
 		}
@@ -935,6 +929,7 @@ func (m *VTLSManager) readSession(peer foundation.Hash, session *dataplanevtls.S
 		if m.sessions[peer] == session {
 			delete(m.sessions, peer)
 			delete(m.sessionsInbound, peer)
+			m.activeSessions.Store(int32(len(m.sessions)))
 			if m.metrics != nil {
 				m.metrics.IncTransportDisconnections()
 			}
@@ -945,35 +940,28 @@ func (m *VTLSManager) readSession(peer foundation.Hash, session *dataplanevtls.S
 		m.mu.Unlock()
 		_ = session.Close()
 	}()
-	for {
-		frameType, payload, err := session.ReadFrame()
-		if err != nil {
-			readErr = err
-			return
-		}
+	readErr = session.ReadFrames(func(frameType uint8, payload []byte) error {
 		if m.metrics != nil {
 			m.metrics.AddTransportReceivedBytes(uint64(len(payload)))
 		}
 		switch frameType {
 		case dataplanevtls.FrameI2NP:
 			if !m.handleVTLSI2NP(peer, payload) {
-				readErr = errVTLSFrameRejected
-				return
+				return errVTLSFrameRejected
 			}
 		case dataplanevtls.FrameRouterInfo:
 			if !m.handleVTLSRouterInfo(peer, payload) {
-				readErr = errVTLSFrameRejected
-				return
+				return errVTLSFrameRejected
 			}
 		case dataplanevtls.FrameKeepalive:
 			// No-op keepalive frame.
 		case dataplanevtls.FrameClose:
-			return
+			return dataplanevtls.ErrClosed
 		default:
-			readErr = errVTLSFrameRejected
-			return
+			return errVTLSFrameRejected
 		}
-	}
+		return nil
+	})
 }
 
 func (m *VTLSManager) handleVTLSI2NP(peer foundation.Hash, data []byte) bool {

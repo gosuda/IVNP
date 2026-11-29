@@ -95,7 +95,7 @@ Offset   0                   4                   8                   12
 
 #### Flags & Canonical Option Order
 
-Options are serialized and parsed in bit-order of the `Flags` field (`MaxPacketSize = 3072`, `HeaderLen = 22`):
+Options are serialized and parsed in bit-order of the `Flags` field (`MaxPacketSize = 3072` on public I2P, `MaxExtendedPacketSize = 15360` on dedicated profiles, `HeaderLen = 22`):
 
 | Flag Bit | Mask | Constant | Option Wire Field (If Present) |
 | :--- | :--- | :--- | :--- |
@@ -104,8 +104,8 @@ Options are serialized and parsed in bit-order of the `Flags` field (`MaxPacketS
 | Bit 2 | `0x0004` | `FlagReset` | None (abrupt termination / RST) |
 | Bit 3 | `0x0008` | `FlagSignatureIncluded` | `Signature[sigLen]` (last field in options; computed with signature bytes zeroed) |
 | Bit 5 | `0x0020` | `FlagFromIncluded` | `From[Identity.EncodedLen()]` |
-| Bit 6 | `0x0040` | `FlagDelayRequested` | `DelayRequested[2B, BE]` |
-| Bit 7 | `0x0080` | `FlagMaxPacketSize` | `MaxPacketSize[2B, BE]` (default local `3050`, peer fallback `1730`, min `512`) |
+| Bit 6 | `0x0040` | `FlagDelayRequested` | `DelayRequested[2B, BE]` (milliseconds; `>= 60000` signals choke) |
+| Bit 7 | `0x0080` | `FlagMaxPacketSize` | `MaxPacketSize[2B, BE]` (public local `3050`, dedicated local `15338`, peer fallback `1730`, min `512`) |
 | Bit 10 | `0x0400` | `FlagNoACK` | None (`AckThrough` field ignored) |
 | Bit 11 | `0x0800` | `FlagOfflineSignature` | `Expires[4B] \|\| TransientType[2B] \|\| TransientPubKey \|\| MasterSig` |
 
@@ -136,10 +136,12 @@ stateDiagram-v2
     StateEstablished --> StateReset: Recv RESET / MaxResends
 ```
 
-- **Jacobson/Karels `RTOEstimator`**: `InitialRTO = 9s`, `MinRTO = 100ms`, `MaxRTO = 60s`. `Observe(rtt, retransmitted)` ignores retransmitted packets (Karn's rule) and updates `SRTT`, `RTTVAR`, and `RTO = clamp(SRTT + 4*RTTVAR, 100ms, 60s)`. Timeout expiration doubles `RTO` up to `60s`.
-- **`CongestionWindow`**: `InitialWindow = 3` packets, `MinWindow = 1`, `MaxWindow = 128`, `MaxResends = 8`. Grows by `1` packet per ACK during slow start (`cwnd < ssthresh`) and by `1/cwnd` during congestion avoidance; on 3-NACK fast retransmit (`FastRecovery()`), sets `ssthresh = max(cwnd/2, 1)` and `cwnd = ssthresh`, whereas RTO timeout expiration (`Loss()`) sets `ssthresh = max(cwnd/2, 1)` and resets `cwnd = 1`.
-- **Selective NACKs & Fast Retransmit**: Out-of-order packets within `MaxWindow = 128` of `recvNext` are buffered in `reordered`. Outbound ACKs list all missing sequence numbers between `recvNext` and the highest buffered packet in the `NACKs` array. When an unacknowledged outbound packet accumulates `3` NACK reports (`pending.nacks == 3`), `maintain()` triggers an immediate fast retransmit and enters `FastRecovery()` without waiting for the RTO timer.
-- **Min-Heap Send Pacing**: Rather than bursting a full window into a tunnel at once, `maintain()` schedules outbound data packets on a min-heap (`sendSchedule`) spaced by `clamp(rtt / (cwnd * 8), 25µs, 10ms)` using observed `SRTT` (falling back to `RTO` before the first RTT sample), dispatches due requests immediately upon enqueue when the schedule permits, clears any pre-RTT pacing timestamp when the handshake completes, and coalesces pure ACKs for `ackHoldInterval = 50ms`. Bare ACKs are marked unpaced and expendable so receiver-side acknowledgments never stall behind the pacing clamp or abort the connection under transient send-queue pressure, and outbound data writes piggyback selective `NACKs` alongside `AckThrough` within `peerMaxPayloadSize`.
+- **Jacobson/Karels `RTOEstimator`**: `InitialRTO = 9s`, `MinRTO = 100ms` (public) or `50ms` (dedicated profile), `MaxRTO = 60s`. `Observe(sample)` ignores retransmitted packets (Karn's rule), seeds initial `SRTT` from the un-retransmitted `SYN`/`SYN-ACK` handshake flight, and updates `SRTT`, `RTTVAR`, and `RTO = clamp(SRTT + max(4*RTTVAR, SRTT/4, 10ms), minRTO, 60s)` (RFC 6298 Section 2.4 margin preventing spurious timeouts on constant-RTT paths). Timeout expiration doubles `RTO` up to `60s`.
+- **`CongestionWindow` & Dedicated `StreamingProfile`**:
+  - Public I2P (`StreamingProfile{}` zero value) uses `MaxPacketSize = 3072` (`3050` B payload), `InitialWindow = 3`, `MinWindow = 1`, `MaxWindow = 128`, `ReadQueue = 256`, `SendQueue = 128`, `MaxResends = 8`, immediate per-packet ACKs, and Reno `0.5` `FastRecovery()`.
+  - Dedicated networks (`DedicatedStreamingProfile()`) stay 100% wire-compatible with I2P Streaming protocol `6` while raising local defaults to `MaxExtendedPacketSize = 15360` (`15338` B payload, automatically negotiated down to `min(local, peer)` via `FlagMaxPacketSize` when interoperating with `3050` B or `1730` B peers), `InitialWindow = 16`, `MaxWindow = 512`, `ReadQueue = 1024`, `SendQueue = 512` (with per-peer delivery shard capacity `>= 1024`), delayed/piggybacked ACKs (`8` in-order packets or `2ms` timer, cleared whenever outbound data piggybacks `AckThrough`), gentle `0.7` `FastRecovery()`, `MinRTO = 50ms`, and `SoftBackpressure` (emitting standard `FlagDelayRequested` pause options and parking contiguous reordered chunks for `Read()` drain instead of sending `RESET` to slow readers).
+- **Selective NACKs, RFC 6582 Recovery & Pooled Receives**: Out-of-order packets within `MaxWindow` of `recvNext` are buffered in `reordered`. Outbound ACKs list up to `min(MaxWindow, 255)` missing sequence numbers (bounded by the 1-byte wire `NACKCount`) in the `NACKs` array. When an unacknowledged outbound packet accumulates `3` NACK reports (`pending.nacks == 3`), `maintain()` triggers an immediate fast retransmit and enters `FastRecovery()` at most once per recovery flight (`inRecovery` / `recoverySeq`). Delivered receive chunks are backed by `pool.Lease` slabs released when `Read()` finishes consuming each chunk.
+- **Min-Heap Send Pacing**: Rather than bursting a full window into a tunnel at once, `maintain()` schedules outbound data packets on a min-heap (`sendSchedule`) spaced by `clamp(rtt / (cwnd * 8), 25µs, 10ms)` on public networks (or unpaced below `2ms` RTT with no `25µs` floor when `DisableMinPaceFloor` is enabled on dedicated profiles), dispatches due requests immediately upon enqueue when the schedule permits, and clears any pre-RTT pacing timestamp when the handshake completes. Bare ACKs are marked unpaced and expendable so receiver-side acknowledgments never stall behind pacing or abort the connection under transient send-queue pressure, and outbound data writes piggyback selective `NACKs` alongside `AckThrough` within `peerMaxPayloadSize`.
 - **Per-Peer Inbound Stream Cap**: Each inbound stream can buffer up to `ReadQueue` (default `256`) delivered chunks plus `MaxWindow = 128` reordered packets of up to `MaxPacketSize = 3072` bytes, about 1.18 MB. One remote `From` destination holds at most `maxInboundStreamsPerPeer = 32` registered inbound streams, which bounds that peer's buffered data to about 38 MB at the default read queue. A `SYN` for a new stream beyond the cap returns `ErrTunnelBackpressure` before route preparation and allocates no stream; the initiator's retransmission succeeds once one of its streams closes. A retransmitted `SYN` for an already registered stream is still answered. Streams in graceful half-close count until they are released.
 
 ---

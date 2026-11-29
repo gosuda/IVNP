@@ -404,7 +404,7 @@ func (r *GarlicReceiver) HandleGarlicFrom(source I2NPSource, message foundation.
 			if result.Candidate != nil {
 				defer result.Candidate.Discard()
 			}
-			if destination.Limiter != nil && !destination.Limiter.TryAcquire(uint64(len(outer.Encrypted))) {
+			if destination.Limiter != nil && !exemptInboundRatchetControl(len(outer.Encrypted), result) && !destination.Limiter.TryAcquire(uint64(len(outer.Encrypted))) {
 				clear(scratch.plaintext[:plainCap])
 				if len(result.Reply) > 0 {
 					clear(scratch.reply[:len(result.Reply)])
@@ -455,7 +455,7 @@ func (r *GarlicReceiver) HandleGarlicFrom(source I2NPSource, message foundation.
 		if result.Candidate != nil {
 			defer result.Candidate.Discard()
 		}
-		if destination.Limiter != nil && !destination.Limiter.TryAcquire(uint64(len(outer.Encrypted))) {
+		if destination.Limiter != nil && !exemptInboundRatchetControl(len(outer.Encrypted), result) && !destination.Limiter.TryAcquire(uint64(len(outer.Encrypted))) {
 			clear(scratch.plaintext[:plainCap])
 			if len(result.Reply) > 0 {
 				clear(scratch.reply[:len(result.Reply)])
@@ -483,7 +483,7 @@ func (r *GarlicReceiver) HandleGarlicFrom(source I2NPSource, message foundation.
 			destination.scratch.Put(scratch)
 			continue
 		}
-		if destination.Limiter != nil && !destination.Limiter.TryAcquire(uint64(len(outer.Encrypted))) {
+		if destination.Limiter != nil && len(outer.Encrypted) > inboundBandwidthControlExemptBytes && !destination.Limiter.TryAcquire(uint64(len(outer.Encrypted))) {
 			clear(scratch.plaintext[:plainCap])
 			destination.scratch.Put(scratch)
 			return ErrDestinationBandwidth
@@ -502,6 +502,15 @@ func (r *GarlicReceiver) HandleGarlicFrom(source I2NPSource, message foundation.
 	return ErrGarlicDestination
 }
 
+const inboundBandwidthControlExemptBytes = 192
+
+func exemptInboundRatchetControl(encryptedLen int, result dataplanegarlic.RatchetResult) bool {
+	if encryptedLen <= inboundBandwidthControlExemptBytes {
+		return true
+	}
+	return result.ReplyRequested && len(result.Payload) <= 128
+}
+
 func (r *GarlicReceiver) handleRatchetResult(destination *garlicDestinationState, result dataplanegarlic.RatchetResult, now uint64) error {
 	if len(result.Payload) == 0 && len(result.Reply) == 0 && !result.ReplyRequested {
 		return nil
@@ -514,7 +523,7 @@ func (r *GarlicReceiver) handleRatchetResult(destination *garlicDestinationState
 	if result.Candidate == nil {
 		var dispatchErr error
 		for _, clove := range cloves {
-			dispatchErr = appendError(dispatchErr, r.service.dispatchDestinationClove(destination.hash, result.Peer, clove.Delivery, clove.Message, now))
+			dispatchErr = appendError(dispatchErr, r.service.dispatchAuthenticatedDestinationClove(destination.hash, result.Peer, clove.Delivery, clove.Message, now))
 		}
 		if result.ReplyRequested && !result.Terminated {
 			dispatchErr = appendError(dispatchErr, sendRatchetResponse(destination, result, now))
@@ -752,7 +761,7 @@ func (r *GarlicReceiver) HandleDestinationData(from, to foundation.Hash, message
 		return err
 	}
 	if protocol == dataplanestreamingtunnel.ProtocolStreaming {
-		packet, parseErr := dataplanestreaming.Parse(payload)
+		packet, parseErr := dataplanestreaming.ParseWithLimit(payload, dataplanestreaming.MaxExtendedPacketSize)
 		if parseErr != nil {
 			return parseErr
 		}

@@ -115,6 +115,20 @@ func (s ssu2SessionSender) Send(ctx context.Context, message foundation.I2NPMess
 	return s.send(ctx, message, true)
 }
 
+func (s ssu2SessionSender) isViable() bool {
+	if s.manager == nil || s.session == nil || s.manager.contextErr() != nil {
+		return false
+	}
+	now := s.manager.now()
+	if s.session.idle(now, s.manager.idleTimeout) {
+		return false
+	}
+	s.session.sendMu.Lock()
+	viable := !s.session.closing && s.session.send != nil && !now.Before(s.session.degradedUntil)
+	s.session.sendMu.Unlock()
+	return viable
+}
+
 func (s ssu2SessionSender) send(ctx context.Context, message foundation.I2NPMessage, interruptible bool) error {
 	if err := ctx.Err(); err != nil {
 		return err

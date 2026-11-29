@@ -407,21 +407,122 @@ func TestVTLSTwoGearFallbackHardCapAndStrictTargetPinning(t *testing.T) {
 }
 
 func BenchmarkVTLSSealRecord(b *testing.B) {
-	var secret [32]byte
-	_, _ = rand.Read(secret[:])
-	c, err := newTrafficCipher(veil.CipherSuiteChaCha20Poly1305, secret)
-	if err != nil {
-		b.Fatal(err)
+	for _, tc := range []struct {
+		name  string
+		suite uint16
+	}{
+		{name: "AES128GCM", suite: veil.CipherSuiteAES128GCM},
+		{name: "ChaCha20Poly1305", suite: veil.CipherSuiteChaCha20Poly1305},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			var secret [32]byte
+			_, _ = rand.Read(secret[:])
+			c, err := newTrafficCipher(tc.suite, secret)
+			if err != nil {
+				b.Fatal(err)
+			}
+			payload := make([]byte, 1400)
+			dst := make([]byte, 0, 2048)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				var sealErr error
+				dst, sealErr = c.SealRecord(dst[:0], veil.TLSRecordApplicationData, payload, 0)
+				if sealErr != nil {
+					b.Fatal(sealErr)
+				}
+			}
+		})
 	}
-	payload := make([]byte, 1400)
-	dst := make([]byte, 0, 2048)
-	b.ReportAllocs()
-	b.ResetTimer()
-	for range b.N {
-		var sealErr error
-		dst, sealErr = c.SealRecord(dst[:0], veil.TLSRecordApplicationData, payload, 0)
-		if sealErr != nil {
-			b.Fatal(sealErr)
+}
+
+func TestVTLSContinuousStreamPackingAndSplitHeaders(t *testing.T) {
+	serverStatic, err := veil.GenerateX25519Key()
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(1_750_000_000, 0).UTC()
+	clock := func() time.Time { return now }
+
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	srvDone := make(chan *Session, 1)
+	go func() {
+		conn, acceptErr := ln.Accept()
+		if acceptErr != nil {
+			srvDone <- nil
+			return
 		}
+		s, _, hsErr := ServerHandshake(t.Context(), conn, ServerConfig{
+			StaticPrivate:   serverStatic.Bytes(),
+			NetworkID:       105,
+			AllowedSNIs:     []string{"swcdn.apple.com"},
+			LocalRouterInfo: []byte("srv-ri"),
+			Clock:           clock,
+		})
+		if hsErr != nil {
+			_ = conn.Close()
+			srvDone <- nil
+			return
+		}
+		srvDone <- s
+	}()
+
+	cliConn, err := net.Dial("tcp4", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cliSess, _, err := ClientHandshake(t.Context(), cliConn, ClientConfig{
+		ServerStaticPublic: serverStatic.PublicKey().Bytes(),
+		NetworkID:          105,
+		SNI:                "swcdn.apple.com",
+		LocalRouterInfo:    []byte("cli-ri"),
+		Clock:              clock,
+	})
+	if err != nil {
+		t.Fatalf("ClientHandshake: %v", err)
+	}
+	defer cliSess.Close()
+	srvSess := <-srvDone
+	if srvSess == nil {
+		t.Fatal("ServerHandshake failed")
+	}
+	defer srvSess.Close()
+
+	// Blast 64 varied frames (spanning 16 KiB TLS record boundaries including
+	// 3-byte frame headers split across consecutive records).
+	const count = 64
+	sent := make([][]byte, count)
+	for i := range count {
+		size := 1024 + (i*317)%2048
+		if i == 17 {
+			size = 16382 // forces next 3-byte header right across 16383B record boundary
+		}
+		buf := make([]byte, size)
+		_, _ = rand.Read(buf)
+		sent[i] = buf
+	}
+	errCh := make(chan error, 1)
+	go func() {
+		for _, msg := range sent {
+			if err := cliSess.WriteFrame(FrameI2NP, msg); err != nil {
+				errCh <- err
+				return
+			}
+		}
+		errCh <- nil
+	}()
+	for i := range count {
+		ft, got, readErr := srvSess.ReadFrame()
+		if readErr != nil || ft != FrameI2NP || !bytes.Equal(got, sent[i]) {
+			t.Fatalf("frame %d mismatch: ft=%d len=%d want=%d err=%v", i, ft, len(got), len(sent[i]), readErr)
+		}
+	}
+	if err := <-errCh; err != nil {
+		t.Fatalf("write error: %v", err)
 	}
 }

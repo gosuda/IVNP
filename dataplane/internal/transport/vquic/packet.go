@@ -10,12 +10,31 @@ const (
 	FramePing            uint8 = 0x01
 	FrameACK             uint8 = 0x02
 	FrameCrypto          uint8 = 0x06
-	FrameI2NP            uint8 = 0x08
-	FrameRouterInfo      uint8 = 0x09
+	FrameI2NPSingle      uint8 = 0x08 // Compact unfragmented I2NP: 0x08 || Len(varint) || Data
+	FrameI2NPFrag        uint8 = 0x09 // Fragmented I2NP: 0x09 || MsgID(4B) || TotalLen(2B) || Offset(2B) || ChunkLen(2B) || Data
+	FrameRouterInfo      uint8 = 0x0a // Signed RouterInfo: 0x0a || Len(2B) || Data
 	FrameConnectionClose uint8 = 0x1c
 
-	pnLenBytes = 2 // Fixed 2-byte big-endian truncated packet number (flags bits 0..1 = 0x01).
+	defaultPNLenBytes = 2
+	maxACKRanges      = 32
 )
+
+// ACKRange represents an inclusive contiguous range [Start, End] of received
+// packet numbers (Start <= End).
+type ACKRange struct {
+	Start uint64
+	End   uint64
+}
+
+// ChoosePNLen selects compact 2-byte packet numbers when the unacknowledged PN
+// span is safely within RFC 9000's 16-bit half-window, widening to 4 bytes on
+// deep high-BDP pipelines.
+func ChoosePNLen(nextPN, oldestUnacked uint64) int {
+	if nextPN >= oldestUnacked && nextPN-oldestUnacked < 16_384 {
+		return 2
+	}
+	return 4
+}
 
 // AppendVarInt appends an RFC 9000 Section 16 variable-length integer.
 func AppendVarInt(dst []byte, v uint64) []byte {
@@ -28,6 +47,20 @@ func AppendVarInt(dst []byte, v uint64) []byte {
 		return binary.BigEndian.AppendUint32(dst, uint32(v)|0x80000000)
 	default:
 		return binary.BigEndian.AppendUint64(dst, v|0xc000000000000000)
+	}
+}
+
+// VarIntLen returns the encoded byte length of an RFC 9000 variable-length integer.
+func VarIntLen(v uint64) int {
+	switch {
+	case v < 1<<6:
+		return 1
+	case v < 1<<14:
+		return 2
+	case v < 1<<30:
+		return 4
+	default:
+		return 8
 	}
 }
 
@@ -59,7 +92,7 @@ func BuildLongHeaderPacket(pktType uint8, dcid, scid, token []byte, pn uint64, p
 	if cipher == nil || len(dcid) > 20 || len(scid) > 20 {
 		return nil, ErrMalformedPacket
 	}
-	firstByte := byte(0xc0 | ((pktType & 0x03) << 4) | (pnLenBytes - 1))
+	firstByte := byte(0xc0 | ((pktType & 0x03) << 4) | (defaultPNLenBytes - 1))
 	headerPrefix := make([]byte, 0, 7+len(dcid)+len(scid)+len(token)+8)
 	headerPrefix = append(headerPrefix, firstByte)
 	headerPrefix = binary.BigEndian.AppendUint32(headerPrefix, QUICVersion1)
@@ -74,21 +107,20 @@ func BuildLongHeaderPacket(pktType uint8, dcid, scid, token []byte, pn uint64, p
 
 	paddedPayload := payload
 	// Ensure ciphertext has at least 18 bytes so RFC 9001 sample offset (pnOffset + 4) has 16 bytes.
-	minPayloadLen := max(4-pnLenBytes+HeaderSampleBytes-AEADTagLen, 1)
+	minPayloadLen := max(4-defaultPNLenBytes+HeaderSampleBytes-AEADTagLen, 1)
 	if len(paddedPayload) < minPayloadLen {
 		paddedPayload = append(append([]byte(nil), paddedPayload...), make([]byte, minPayloadLen-len(paddedPayload))...)
 	}
 	if minDatagramLen > 0 {
-		// Estimate wire length with 2-byte varint length field and pad with 0x00 PADDING frames.
 		estLenField := 2
-		estTotal := len(headerPrefix) + estLenField + pnLenBytes + len(paddedPayload) + AEADTagLen
+		estTotal := len(headerPrefix) + estLenField + defaultPNLenBytes + len(paddedPayload) + AEADTagLen
 		if estTotal < minDatagramLen {
 			extra := minDatagramLen - estTotal
 			paddedPayload = append(append([]byte(nil), paddedPayload...), make([]byte, extra)...)
 		}
 	}
 
-	pktLenField := uint64(pnLenBytes + len(paddedPayload) + AEADTagLen)
+	pktLenField := uint64(defaultPNLenBytes + len(paddedPayload) + AEADTagLen)
 	header := AppendVarInt(headerPrefix, pktLenField)
 	pnOffset := len(header)
 	header = binary.BigEndian.AppendUint16(header, uint16(pn))
@@ -152,7 +184,6 @@ func OpenLongHeaderPacket(datagram []byte, cipher *PacketCipher) (pktType uint8,
 		if vErr != nil || tokenLen > uint64(len(datagram)-offset-n) {
 			return 0, nil, nil, 0, nil, 0, ErrMalformedPacket
 		}
-		// Reject unsolicited non-empty tokens on first-flight Initial packets.
 		if tokenLen != 0 {
 			return 0, nil, nil, 0, nil, 0, ErrMalformedPacket
 		}
@@ -198,53 +229,86 @@ func OpenLongHeaderPacket(datagram []byte, cipher *PacketCipher) (pktType uint8,
 }
 
 // BuildShortHeaderPacket encodes, encrypts, and header-protects one RFC 9000
-// 1-RTT Short Header packet.
+// 1-RTT Short Header packet, allocating a fresh output slice.
 func BuildShortHeaderPacket(dcid [ConnIDLen]byte, pn uint64, spin bool, payload []byte, cipher *PacketCipher) ([]byte, error) {
+	return BuildShortHeaderPacketTo(nil, dcid, pn, defaultPNLenBytes, spin, payload, cipher)
+}
+
+// BuildShortHeaderPacketTo encodes, encrypts, and header-protects one RFC 9000
+// 1-RTT Short Header packet directly into dst (zero heap allocations when dst
+// has sufficient capacity). pnLen must be 2 or 4.
+func BuildShortHeaderPacketTo(dst []byte, dcid [ConnIDLen]byte, pn uint64, pnLen int, spin bool, payload []byte, cipher *PacketCipher) ([]byte, error) {
 	if cipher == nil {
 		return nil, ErrClosed
 	}
-	firstByte := byte(0x40 | (pnLenBytes - 1)) // FixedBit = 1
+	if pnLen != 2 && pnLen != 4 {
+		pnLen = defaultPNLenBytes
+	}
+	firstByte := byte(0x40 | (pnLen - 1)) // FixedBit = 1
 	if spin {
 		firstByte |= 0x20
 	}
 	if cipher.KeyPhase() {
 		firstByte |= 0x04
 	}
-	padded := payload
-	minPayloadLen := max(4-pnLenBytes+HeaderSampleBytes-AEADTagLen, 1)
-	if len(padded) < minPayloadLen {
-		padded = append(append([]byte(nil), padded...), make([]byte, minPayloadLen-len(padded))...)
+	minPayloadLen := max(4-pnLen+HeaderSampleBytes-AEADTagLen, 1)
+	plainLen := max(len(payload), minPayloadLen)
+	hdrLen := 1 + ConnIDLen + pnLen
+	total := hdrLen + plainLen + AEADTagLen
+
+	if cap(dst) < total {
+		dst = make([]byte, total)
+	} else {
+		dst = dst[:total]
 	}
 
-	var header [1 + ConnIDLen + pnLenBytes]byte
-	header[0] = firstByte
-	copy(header[1:1+ConnIDLen], dcid[:])
-	binary.BigEndian.PutUint16(header[1+ConnIDLen:], uint16(pn))
-
-	out := make([]byte, len(header), len(header)+len(padded)+AEADTagLen)
-	copy(out, header[:])
-	out = cipher.SealPayload(out, pn, header[:], padded)
-
+	dst[0] = firstByte
+	copy(dst[1:1+ConnIDLen], dcid[:])
 	pnOffset := 1 + ConnIDLen
+	if pnLen == 2 {
+		binary.BigEndian.PutUint16(dst[pnOffset:pnOffset+2], uint16(pn))
+	} else {
+		binary.BigEndian.PutUint32(dst[pnOffset:pnOffset+4], uint32(pn))
+	}
+
+	// Copy plaintext into dst[hdrLen:hdrLen+plainLen] (zero-padding tail if short)
+	// and encrypt in place so SealPayload never allocates.
+	plainDst := dst[hdrLen : hdrLen+plainLen]
+	copy(plainDst, payload)
+	if len(payload) < plainLen {
+		clear(plainDst[len(payload):])
+	}
+	cipher.SealPayload(plainDst[:0], pn, dst[:hdrLen], plainDst)
+
 	sampleOffset := pnOffset + 4
-	if sampleOffset+HeaderSampleBytes > len(out) {
+	if sampleOffset+HeaderSampleBytes > total {
 		return nil, ErrMalformedPacket
 	}
 	var sample [HeaderSampleBytes]byte
-	copy(sample[:], out[sampleOffset:sampleOffset+HeaderSampleBytes])
+	copy(sample[:], dst[sampleOffset:sampleOffset+HeaderSampleBytes])
 	mask, err := cipher.HeaderMask(sample)
 	if err != nil {
 		return nil, err
 	}
-	out[0] ^= mask[0] & 0x1f
-	out[pnOffset] ^= mask[1]
-	out[pnOffset+1] ^= mask[2]
-	return out, nil
+	dst[0] ^= mask[0] & 0x1f
+	for i := range pnLen {
+		dst[pnOffset+i] ^= mask[1+i]
+	}
+	return dst, nil
 }
 
 // OpenShortHeaderPacket removes header protection, reconstructs the full 64-bit
-// packet number, selects the matching key-phase cipher, and authenticates the payload.
+// packet number, selects the matching key-phase cipher, and returns an owned
+// decrypted payload slice without mutating datagram.
 func OpenShortHeaderPacket(datagram []byte, hpCipher *PacketCipher, selectCipher func(keyPhase bool) *PacketCipher, largestPN uint64) (dcid [ConnIDLen]byte, pn uint64, keyPhase bool, payload []byte, err error) {
+	scratch := append([]byte(nil), datagram...)
+	return OpenShortHeaderPacketInPlace(scratch, hpCipher, selectCipher, largestPN)
+}
+
+// OpenShortHeaderPacketInPlace removes header protection, reconstructs the full
+// 64-bit packet number, and decrypts the 1-RTT payload IN PLACE inside datagram
+// with zero heap allocations. The returned payload aliases datagram.
+func OpenShortHeaderPacketInPlace(datagram []byte, hpCipher *PacketCipher, selectCipher func(keyPhase bool) *PacketCipher, largestPN uint64) (dcid [ConnIDLen]byte, pn uint64, keyPhase bool, payload []byte, err error) {
 	pnOffset := 1 + ConnIDLen
 	if hpCipher == nil || selectCipher == nil || len(datagram) < pnOffset+4+HeaderSampleBytes {
 		return dcid, 0, false, nil, ErrMalformedPacket
@@ -266,17 +330,18 @@ func OpenShortHeaderPacket(datagram []byte, hpCipher *PacketCipher, selectCipher
 	}
 	keyPhase = firstByte&0x04 != 0
 	actualPNLen := int(firstByte&0x03) + 1
-	if pnOffset+actualPNLen+AEADTagLen > len(datagram) {
+	hdrLen := pnOffset + actualPNLen
+	if hdrLen+AEADTagLen > len(datagram) {
 		return dcid, 0, false, nil, ErrMalformedPacket
 	}
 
-	aad := make([]byte, pnOffset+actualPNLen)
-	copy(aad, datagram[:pnOffset])
-	aad[0] = firstByte
+	// Write unmasked AAD directly into datagram[:hdrLen] (safe because datagram
+	// is caller-owned and we avoid a stack-to-heap AAD slice escape).
+	datagram[0] = firstByte
 	var truncated uint64
 	for i := range actualPNLen {
 		b := datagram[pnOffset+i] ^ mask[1+i]
-		aad[pnOffset+i] = b
+		datagram[pnOffset+i] = b
 		truncated = (truncated << 8) | uint64(b)
 	}
 	pn = decodePacketNumber(largestPN, truncated, actualPNLen*8)
@@ -284,7 +349,8 @@ func OpenShortHeaderPacket(datagram []byte, hpCipher *PacketCipher, selectCipher
 	if pktCipher == nil {
 		return dcid, 0, false, nil, ErrDecryptFailed
 	}
-	opened, err := pktCipher.OpenPayload(nil, pn, aad, datagram[pnOffset+actualPNLen:])
+	ct := datagram[hdrLen:]
+	opened, err := pktCipher.OpenPayload(ct[:0], pn, datagram[:hdrLen], ct)
 	if err != nil {
 		return dcid, 0, false, nil, err
 	}
@@ -322,13 +388,10 @@ func ExtractCryptoData(payload []byte) ([]byte, error) {
 		ft := payload[0]
 		payload = payload[1:]
 		switch ft {
-		case FramePadding:
-			continue
-		case FramePing:
+		case FramePadding, FramePing:
 			continue
 		case FrameACK:
-			// Skip minimal ACK frame if coalesced in handshake payload.
-			_, _, n, err := parseACKBody(payload)
+			_, _, n, err := parseACKBody(payload, nil)
 			if err != nil {
 				return nil, err
 			}
@@ -353,7 +416,7 @@ func ExtractCryptoData(payload []byte) ([]byte, error) {
 	return out, nil
 }
 
-// I2NPChunk represents one complete or fragmented I2NP message inside a 1-RTT packet.
+// I2NPChunk represents one fragment of a multi-packet I2NP message.
 type I2NPChunk struct {
 	MsgID    uint32
 	TotalLen uint16
@@ -362,35 +425,137 @@ type I2NPChunk struct {
 }
 
 // ParsedFrames holds decoded 1-RTT frames from one decrypted VQUIC packet.
+// Inline scratch arrays eliminate heap allocations when reused via ParseFramesInto.
 type ParsedFrames struct {
-	HasACK      bool
-	ACKLargest  uint64
-	ACKMask     uint64
-	HasPing     bool
-	HasClose    bool
-	RouterInfos [][]byte
-	I2NPChunks  []I2NPChunk
+	HasACK         bool
+	ACKLargest     uint64
+	ACKDelayMicros uint64
+	ACKRanges      []ACKRange // descending [Start, End] inclusive ranges
+	HasPing        bool
+	HasClose       bool
+	RouterInfos    [][]byte
+	I2NPSingles    [][]byte
+	I2NPChunks     []I2NPChunk
+
+	ackRangeBuf [16]ACKRange
+	singleBuf   [8][]byte
+	chunkBuf    [4]I2NPChunk
+	riBuf       [2][]byte
 }
 
-// AppendACKFrame appends a compact selective ACK frame (largestPN + 64-bit prior mask).
-func AppendACKFrame(dst []byte, largestPN, priorMask uint64) []byte {
+// Reset clears decoded fields while keeping inline backing arrays attached.
+func (p *ParsedFrames) Reset() {
+	p.HasACK = false
+	p.ACKLargest = 0
+	p.ACKDelayMicros = 0
+	p.ACKRanges = p.ackRangeBuf[:0]
+	p.HasPing = false
+	p.HasClose = false
+	p.RouterInfos = p.riBuf[:0]
+	p.I2NPSingles = p.singleBuf[:0]
+	p.I2NPChunks = p.chunkBuf[:0]
+}
+
+// AppendACKRanges appends an RFC 9000 Section 19.3 range ACK frame.
+// ranges must be sorted in strictly descending order of packet number with no
+// overlaps or adjacency (ranges[0].End is Largest Acknowledged).
+func AppendACKRanges(dst []byte, ackDelayMicros uint64, ranges []ACKRange) []byte {
+	if len(ranges) == 0 {
+		return dst
+	}
+	count := min(len(ranges), maxACKRanges)
+	first := ranges[0]
+	firstRange := first.End - first.Start
 	dst = append(dst, FrameACK)
-	dst = AppendVarInt(dst, largestPN)
-	return binary.BigEndian.AppendUint64(dst, priorMask)
+	dst = AppendVarInt(dst, first.End)
+	dst = AppendVarInt(dst, ackDelayMicros>>3) // RFC 9000 default ack_delay_exponent = 3 (8 us units)
+	dst = AppendVarInt(dst, uint64(count-1))
+	dst = AppendVarInt(dst, firstRange)
+	prevSmallest := first.Start
+	for i := 1; i < count; i++ {
+		r := ranges[i]
+		if prevSmallest < r.End+2 {
+			break
+		}
+		gap := prevSmallest - r.End - 2
+		rlen := r.End - r.Start
+		dst = AppendVarInt(dst, gap)
+		dst = AppendVarInt(dst, rlen)
+		prevSmallest = r.Start
+	}
+	return dst
 }
 
-func parseACKBody(src []byte) (largest, mask uint64, consumed int, err error) {
+// AppendACKSingle appends a compact 1-packet RFC 9000 ACK frame.
+func AppendACKSingle(dst []byte, largestPN, ackDelayMicros uint64) []byte {
+	var r [1]ACKRange
+	r[0] = ACKRange{Start: largestPN, End: largestPN}
+	return AppendACKRanges(dst, ackDelayMicros, r[:])
+}
+
+func parseACKBody(src []byte, dstRanges []ACKRange) (largest, delayMicros uint64, consumed int, err error) {
+	origLen := len(src)
 	largest, n, err := ReadVarInt(src)
-	if err != nil || len(src)-n < 8 {
+	if err != nil {
 		return 0, 0, 0, ErrMalformedPacket
 	}
-	mask = binary.BigEndian.Uint64(src[n : n+8])
-	return largest, mask, n + 8, nil
+	src = src[n:]
+	rawDelay, n, err := ReadVarInt(src)
+	if err != nil {
+		return 0, 0, 0, ErrMalformedPacket
+	}
+	src = src[n:]
+	rangeCount, n, err := ReadVarInt(src)
+	if err != nil || rangeCount > 128 {
+		return 0, 0, 0, ErrMalformedPacket
+	}
+	src = src[n:]
+	firstRange, n, err := ReadVarInt(src)
+	if err != nil || firstRange > largest {
+		return 0, 0, 0, ErrMalformedPacket
+	}
+	src = src[n:]
+
+	smallest := largest - firstRange
+	if dstRanges != nil {
+		dstRanges = append(dstRanges, ACKRange{Start: smallest, End: largest})
+	}
+	for range rangeCount {
+		gap, n1, err := ReadVarInt(src)
+		if err != nil {
+			return 0, 0, 0, ErrMalformedPacket
+		}
+		src = src[n1:]
+		rlen, n2, err := ReadVarInt(src)
+		if err != nil {
+			return 0, 0, 0, ErrMalformedPacket
+		}
+		src = src[n2:]
+		if smallest < gap+2 {
+			return 0, 0, 0, ErrMalformedPacket
+		}
+		end := smallest - gap - 2
+		if rlen > end {
+			return 0, 0, 0, ErrMalformedPacket
+		}
+		smallest = end - rlen
+		if dstRanges != nil {
+			dstRanges = append(dstRanges, ACKRange{Start: smallest, End: end})
+		}
+	}
+	return largest, rawDelay << 3, origLen - len(src), nil
 }
 
-// AppendI2NPFrame appends one FrameI2NP chunk to dst.
-func AppendI2NPFrame(dst []byte, chunk I2NPChunk) []byte {
-	dst = append(dst, FrameI2NP)
+// AppendI2NPSingleFrame appends a compact unfragmented FrameI2NPSingle (0x08).
+func AppendI2NPSingleFrame(dst, data []byte) []byte {
+	dst = append(dst, FrameI2NPSingle)
+	dst = AppendVarInt(dst, uint64(len(data)))
+	return append(dst, data...)
+}
+
+// AppendI2NPFragFrame appends one fragmented FrameI2NPFrag (0x09) chunk.
+func AppendI2NPFragFrame(dst []byte, chunk I2NPChunk) []byte {
+	dst = append(dst, FrameI2NPFrag)
 	dst = binary.BigEndian.AppendUint32(dst, chunk.MsgID)
 	dst = binary.BigEndian.AppendUint16(dst, chunk.TotalLen)
 	dst = binary.BigEndian.AppendUint16(dst, chunk.Offset)
@@ -398,7 +563,7 @@ func AppendI2NPFrame(dst []byte, chunk I2NPChunk) []byte {
 	return append(dst, chunk.Data...)
 }
 
-// AppendRouterInfoFrame appends a signed RouterInfo exchange frame.
+// AppendRouterInfoFrame appends a signed RouterInfo exchange frame (0x0a).
 func AppendRouterInfoFrame(dst, routerInfo []byte) []byte {
 	dst = append(dst, FrameRouterInfo)
 	dst = binary.BigEndian.AppendUint16(dst, uint16(len(routerInfo)))
@@ -410,9 +575,20 @@ func AppendCloseFrame(dst []byte) []byte {
 	return append(dst, FrameConnectionClose, 0x00)
 }
 
-// ParseFrames decodes all frames from a decrypted 1-RTT packet payload.
+// ParseFrames decodes all frames from a decrypted 1-RTT packet payload, copying
+// frame slices so the returned ParsedFrames does not alias payload.
 func ParseFrames(payload []byte) (ParsedFrames, error) {
 	var parsed ParsedFrames
+	if err := ParseFramesInto(payload, &parsed, true); err != nil {
+		return parsed, err
+	}
+	return parsed, nil
+}
+
+// ParseFramesInto decodes all 1-RTT frames into out with zero heap allocations
+// when copyData is false (frame slices alias payload).
+func ParseFramesInto(payload []byte, out *ParsedFrames, copyData bool) error {
+	out.Reset()
 	for len(payload) > 0 {
 		ft := payload[0]
 		payload = payload[1:]
@@ -420,44 +596,109 @@ func ParseFrames(payload []byte) (ParsedFrames, error) {
 		case FramePadding:
 			continue
 		case FramePing:
-			parsed.HasPing = true
+			out.HasPing = true
 		case FrameACK:
-			largest, mask, n, err := parseACKBody(payload)
+			ranges, largest, delay, n, err := parseACKInto(payload, out.ACKRanges[:0])
 			if err != nil {
-				return parsed, err
+				return err
 			}
-			parsed.HasACK = true
-			parsed.ACKLargest = largest
-			parsed.ACKMask = mask
+			out.HasACK = true
+			out.ACKLargest = largest
+			out.ACKDelayMicros = delay
+			out.ACKRanges = ranges
 			payload = payload[n:]
-		case FrameI2NP:
-			chunk, n, err := parseI2NPBody(payload)
-			if err != nil {
-				return parsed, err
+		case FrameI2NPSingle:
+			length, n, err := ReadVarInt(payload)
+			if err != nil || length > uint64(len(payload)-n) {
+				return ErrMalformedPacket
 			}
-			parsed.I2NPChunks = append(parsed.I2NPChunks, chunk)
+			data := payload[n : n+int(length)]
+			if copyData {
+				data = append([]byte(nil), data...)
+			}
+			out.I2NPSingles = append(out.I2NPSingles, data)
+			payload = payload[n+int(length):]
+		case FrameI2NPFrag:
+			chunk, n, err := parseI2NPFragBody(payload, copyData)
+			if err != nil {
+				return err
+			}
+			out.I2NPChunks = append(out.I2NPChunks, chunk)
 			payload = payload[n:]
 		case FrameRouterInfo:
 			if len(payload) < 2 {
-				return parsed, ErrMalformedPacket
+				return ErrMalformedPacket
 			}
 			riLen := int(binary.BigEndian.Uint16(payload[:2]))
 			if len(payload) < 2+riLen {
-				return parsed, ErrMalformedPacket
+				return ErrMalformedPacket
 			}
-			parsed.RouterInfos = append(parsed.RouterInfos, append([]byte(nil), payload[2:2+riLen]...))
+			ri := payload[2 : 2+riLen]
+			if copyData {
+				ri = append([]byte(nil), ri...)
+			}
+			out.RouterInfos = append(out.RouterInfos, ri)
 			payload = payload[2+riLen:]
 		case FrameConnectionClose:
-			parsed.HasClose = true
-			return parsed, nil
+			out.HasClose = true
+			return nil
 		default:
-			return parsed, ErrMalformedPacket
+			return ErrMalformedPacket
 		}
 	}
-	return parsed, nil
+	return nil
 }
 
-func parseI2NPBody(src []byte) (I2NPChunk, int, error) {
+func parseACKInto(src []byte, dst []ACKRange) (ranges []ACKRange, largest, delayMicros uint64, consumed int, err error) {
+	origLen := len(src)
+	largest, n, err := ReadVarInt(src)
+	if err != nil {
+		return nil, 0, 0, 0, ErrMalformedPacket
+	}
+	src = src[n:]
+	rawDelay, n, err := ReadVarInt(src)
+	if err != nil {
+		return nil, 0, 0, 0, ErrMalformedPacket
+	}
+	src = src[n:]
+	rangeCount, n, err := ReadVarInt(src)
+	if err != nil || rangeCount > 128 {
+		return nil, 0, 0, 0, ErrMalformedPacket
+	}
+	src = src[n:]
+	firstRange, n, err := ReadVarInt(src)
+	if err != nil || firstRange > largest {
+		return nil, 0, 0, 0, ErrMalformedPacket
+	}
+	src = src[n:]
+
+	smallest := largest - firstRange
+	ranges = append(dst, ACKRange{Start: smallest, End: largest})
+	for range rangeCount {
+		gap, n1, err := ReadVarInt(src)
+		if err != nil {
+			return nil, 0, 0, 0, ErrMalformedPacket
+		}
+		src = src[n1:]
+		rlen, n2, err := ReadVarInt(src)
+		if err != nil {
+			return nil, 0, 0, 0, ErrMalformedPacket
+		}
+		src = src[n2:]
+		if smallest < gap+2 {
+			return nil, 0, 0, 0, ErrMalformedPacket
+		}
+		end := smallest - gap - 2
+		if rlen > end {
+			return nil, 0, 0, 0, ErrMalformedPacket
+		}
+		smallest = end - rlen
+		ranges = append(ranges, ACKRange{Start: smallest, End: end})
+	}
+	return ranges, largest, rawDelay << 3, origLen - len(src), nil
+}
+
+func parseI2NPFragBody(src []byte, copyData bool) (I2NPChunk, int, error) {
 	if len(src) < 10 {
 		return I2NPChunk{}, 0, ErrMalformedPacket
 	}
@@ -468,10 +709,14 @@ func parseI2NPBody(src []byte) (I2NPChunk, int, error) {
 	if len(src) < 10+chunkLen || int(offset)+chunkLen > int(totalLen) {
 		return I2NPChunk{}, 0, ErrMalformedPacket
 	}
+	data := src[10 : 10+chunkLen]
+	if copyData {
+		data = append([]byte(nil), data...)
+	}
 	return I2NPChunk{
 		MsgID:    msgID,
 		TotalLen: totalLen,
 		Offset:   offset,
-		Data:     append([]byte(nil), src[10:10+chunkLen]...),
+		Data:     data,
 	}, 10 + chunkLen, nil
 }

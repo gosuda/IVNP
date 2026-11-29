@@ -74,6 +74,7 @@ type configField struct {
 	kind        string
 	minInt      int64
 	maxInt      int64
+	allowZero   bool
 	minDuration time.Duration
 	maxDuration time.Duration
 	maxItems    int
@@ -108,6 +109,9 @@ func (f configField) apply() string {
 func (f configField) bounds() (minimum, maximum any, options []string) {
 	switch f.kind {
 	case configKindInt:
+		if f.allowZero {
+			return int64(0), f.maxInt, nil
+		}
 		return f.minInt, f.maxInt, nil
 	case configKindDuration:
 		return compactDuration(f.minDuration), compactDuration(f.maxDuration), nil
@@ -144,7 +148,12 @@ func (f configField) encode(raw json.RawMessage) (value string, remove bool, err
 		if parseErr != nil {
 			return "", false, errConfigValueType
 		}
-		if parsed < f.minInt || parsed > f.maxInt {
+		zeroAllowed := f.allowZero && parsed == 0
+		outOfRange := parsed < f.minInt || parsed > f.maxInt
+		if !zeroAllowed && outOfRange {
+			if f.allowZero {
+				return "", false, fmt.Errorf("%w: must be 0 (unlimited) or between %d and %d", errConfigValueRange, f.minInt, f.maxInt)
+			}
 			return "", false, fmt.Errorf("%w: must be between %d and %d", errConfigValueRange, f.minInt, f.maxInt)
 		}
 		return strconv.FormatInt(parsed, 10), false, nil
@@ -359,10 +368,18 @@ var configFields = []configField{
 		func(c state.ConfigurationOperating) int { return c.Tunnel.ClientOutboundTarget }),
 	intField("tunnel.client_pool_capacity", configGroupTunnels, "Client pool capacity", "Maximum tunnels held per local destination, including replacements under construction.", "tunnels", 2, 64,
 		func(c state.ConfigurationOperating) int { return c.Tunnel.ClientPoolCapacity }),
-	intField("tunnel.bandwidth_rate_bytes_per_second", configGroupTunnels, "Destination bandwidth rate", "Sustained outbound byte rate allowed per local destination.", "B/s", minTunnelBandwidthBytes, maxTunnelBandwidthBytes,
-		func(c state.ConfigurationOperating) int { return c.Tunnel.BandwidthRateBytesPerSecond }),
-	intField("tunnel.bandwidth_burst_bytes", configGroupTunnels, "Destination bandwidth burst", "Outbound bytes a local destination may send above its sustained rate.", "B", minTunnelBandwidthBytes, maxTunnelBandwidthBytes,
-		func(c state.ConfigurationOperating) int { return c.Tunnel.BandwidthBurstBytes }),
+	{
+		key: "tunnel.bandwidth_rate_bytes_per_second", group: configGroupTunnels, label: "Destination bandwidth rate",
+		description: "Sustained byte rate allowed per local destination (0 disables shaping).", kind: configKindInt,
+		minInt: minTunnelBandwidthBytes, maxInt: maxTunnelBandwidthBytes, allowZero: true, unit: "B/s",
+		get: func(c state.ConfigurationOperating) any { return c.Tunnel.BandwidthRateBytesPerSecond },
+	},
+	{
+		key: "tunnel.bandwidth_burst_bytes", group: configGroupTunnels, label: "Destination bandwidth burst",
+		description: "Burst bytes a local destination may send above its sustained rate (0 when unlimited).", kind: configKindInt,
+		minInt: minTunnelBandwidthBytes, maxInt: maxTunnelBandwidthBytes, allowZero: true, unit: "B",
+		get: func(c state.ConfigurationOperating) any { return c.Tunnel.BandwidthBurstBytes },
+	},
 	durationField("tunnel.lifetime", configGroupTunnels, "Tunnel lifetime", "Lifetime of each locally built tunnel; the I2P protocol fixes it at 10 minutes.", tunnelLifetime, tunnelLifetime,
 		func(c state.ConfigurationOperating) time.Duration { return c.Tunnel.Lifetime }),
 	durationField("tunnel.renew_before", configGroupTunnels, "Renew before expiry", "Time before expiry at which a replacement tunnel is built; it must be shorter than the lifetime.", time.Second, maxTunnelRenewBefore,

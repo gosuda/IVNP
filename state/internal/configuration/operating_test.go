@@ -622,3 +622,37 @@ sni_slots = 000001
 		}
 	}
 }
+
+func TestParseOperatingBandwidthProfilesAndOverrides(t *testing.T) {
+	pub := DefaultOperatingForProfile(NetworkProfilePublic)
+	if pub.Tunnel.DisableBandwidthLimit || pub.Tunnel.BandwidthRateBytesPerSecond != 1<<20 || pub.Tunnel.BandwidthBurstBytes != 2<<20 {
+		t.Fatalf("public bandwidth defaults = %+v", pub.Tunnel)
+	}
+	for _, profile := range []NetworkProfile{NetworkProfileDedicated, NetworkProfileDirect, NetworkProfileClient} {
+		op := DefaultOperatingForProfile(profile)
+		if !op.Tunnel.DisableBandwidthLimit || op.Tunnel.BandwidthRateBytesPerSecond != 0 || op.Tunnel.BandwidthBurstBytes != 0 {
+			t.Fatalf("profile %q bandwidth defaults = %+v, want unlimited", profile, op.Tunnel)
+		}
+	}
+
+	uncappedPublic, err := ParseOperating("[tunnel]\nbandwidth_rate_bytes_per_second = unlimited\n", "/etc/ivnp/ivnp.conf")
+	if err != nil || !uncappedPublic.Tunnel.DisableBandwidthLimit || uncappedPublic.Tunnel.BandwidthRateBytesPerSecond != 0 {
+		t.Fatalf("uncapped public = %+v, err=%v", uncappedPublic.Tunnel, err)
+	}
+	zeroPublic, err := ParseOperating("[tunnel]\nbandwidth_rate_bytes_per_second = 0\nbandwidth_burst_bytes = 0\n", "/etc/ivnp/ivnp.conf")
+	if err != nil || !zeroPublic.Tunnel.DisableBandwidthLimit {
+		t.Fatalf("zero public = %+v, err=%v", zeroPublic.Tunnel, err)
+	}
+	cappedDedicated, err := ParseOperating("[network]\nid = 105\nprofile = dedicated\n[tunnel]\nbandwidth_rate_bytes_per_second = 10485760\n", "/etc/ivnp/ivnp.conf")
+	if err != nil || cappedDedicated.Tunnel.DisableBandwidthLimit || cappedDedicated.Tunnel.BandwidthRateBytesPerSecond != 10<<20 || cappedDedicated.Tunnel.BandwidthBurstBytes != 20<<20 {
+		t.Fatalf("capped dedicated = %+v, err=%v", cappedDedicated.Tunnel, err)
+	}
+	for _, bad := range []string{
+		"[tunnel]\nbandwidth_rate_bytes_per_second = 512\n",
+		"[tunnel]\nbandwidth_burst_bytes = 0\n",
+	} {
+		if _, err := ParseOperating(bad, "/etc/ivnp/ivnp.conf"); !errors.Is(err, ErrInvalidOperating) {
+			t.Fatalf("ParseOperating(%q) err = %v, want ErrInvalidOperating", bad, err)
+		}
+	}
+}

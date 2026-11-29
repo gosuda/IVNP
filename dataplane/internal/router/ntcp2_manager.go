@@ -113,6 +113,7 @@ type NTCP2Manager struct {
 	sessions map[foundation.Hash]*dataplanentcp2.Session
 	// +checklocks:mu
 	sessionsInbound map[foundation.Hash]bool
+	activeSessions  atomic.Int32
 	// +checklocks:mu
 	drainingSessions map[*dataplanentcp2.Session]struct{}
 	// +checklocks:mu
@@ -418,12 +419,27 @@ func (m *NTCP2Manager) waitForDialAttempt(ctx context.Context, peer foundation.H
 	}
 }
 
+func (m *NTCP2Manager) HasAnySession() bool {
+	return m != nil && m.activeSessions.Load() > 0
+}
+
 func (m *NTCP2Manager) HasSession(peer foundation.Hash) bool {
 	return m != nil && m.contextErr() == nil && m.session(peer) != nil
 }
 
 func (m *NTCP2Manager) SessionViable(peer foundation.Hash) bool {
 	return m.HasSession(peer)
+}
+
+func (m *NTCP2Manager) PreparedViableSession(peer foundation.Hash) (SessionSender, bool, bool) {
+	if m == nil || m.contextErr() != nil {
+		return nil, false, false
+	}
+	session := m.session(peer)
+	if session == nil {
+		return nil, false, false
+	}
+	return ntcp2SessionSender{manager: m, peer: peer, session: session}, true, true
 }
 
 func (m *NTCP2Manager) DropSession(peer foundation.Hash) bool {
@@ -436,6 +452,7 @@ func (m *NTCP2Manager) DropSession(peer foundation.Hash) bool {
 	if session != nil {
 		delete(m.sessions, peer)
 		delete(m.sessionsInbound, peer)
+		m.activeSessions.Store(int32(len(m.sessions)))
 		deadline = m.clockNowLocked().Add(50 * time.Millisecond)
 		if m.metrics != nil {
 			m.metrics.IncTransportDisconnections()
@@ -587,7 +604,7 @@ func (m *NTCP2Manager) acceptOne(conn net.Conn) {
 		reject("deadline_clear", err)
 		return
 	}
-	conn = m.establishedConn(conn)
+	conn = m.establishedConn(unwrapDrainedConn(conn))
 	session, err := responder.NewDataSession(conn)
 	if err != nil {
 		reject("data_session", err)
@@ -774,6 +791,7 @@ func (m *NTCP2Manager) installContext(ctx context.Context, peer foundation.Hash,
 		}
 		m.sessions[peer] = session
 		m.sessionsInbound[peer] = inbound
+		m.activeSessions.Store(int32(len(m.sessions)))
 		if m.metrics != nil {
 			m.metrics.IncTransportConnections()
 			m.metrics.SetTransportNTCP2Sessions(uint64(len(m.sessions)))
@@ -1017,6 +1035,7 @@ func (m *NTCP2Manager) readSession(peer foundation.Hash, session *dataplanentcp2
 		if m.sessions[peer] == session {
 			delete(m.sessions, peer)
 			delete(m.sessionsInbound, peer)
+			m.activeSessions.Store(int32(len(m.sessions)))
 			if m.metrics != nil {
 				m.metrics.IncTransportDisconnections()
 				m.metrics.SetTransportNTCP2Sessions(uint64(len(m.sessions)))

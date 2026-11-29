@@ -392,6 +392,29 @@ func TestTLS13ClientHelloServerHelloCertAndKeySchedule(t *testing.T) {
 	if len(parsedVQUIC.LegacySessionID) != 0 || !bytes.Equal(parsedVQUIC.QUICTransportParams, quicParams) || parsedVQUIC.Random != random {
 		t.Fatalf("parsed VQUIC ClientHello violates RFC 9001 layout: %+v", parsedVQUIC)
 	}
+	if !parsedVTLS.SupportsAES128GCM || !parsedVTLS.SupportsChaCha20 || !parsedVQUIC.SupportsAES128GCM || !parsedVQUIC.SupportsChaCha20 {
+		t.Fatalf("Chrome ClientHello missing expected TLS 1.3 cipher suites: vtls=%+v vquic=%+v", parsedVTLS, parsedVQUIC)
+	}
+	if len(chVTLS) < 512 {
+		t.Fatalf("Chrome TCP ClientHello len = %d, want >= 512 (F5 padding applied)", len(chVTLS))
+	}
+	if len(chVQUIC) > 900 {
+		t.Fatalf("Chrome QUIC ClientHello len = %d, want compact <= 900B to fit inside 1200B QUIC Initial", len(chVQUIC))
+	}
+	// Verify per-connection random GREASE + extension permutation produce distinct ClientHello encodings.
+	chVTLS2, err := BuildClientHello(ClientHelloParams{
+		SNI:             "swcdn.apple.com",
+		ALPN:            []string{"h2", "http/1.1"},
+		Random:          random,
+		LegacySessionID: sessID[:],
+		KeyShareX25519:  clientKey,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Equal(chVTLS, chVTLS2) {
+		t.Fatal("two default ClientHellos were byte-identical; expected random GREASE and extension permutation")
+	}
 
 	// 3. ServerHello + Key Schedule + Bound Certificate + CertificateVerify + Finished.
 	var serverKey [32]byte

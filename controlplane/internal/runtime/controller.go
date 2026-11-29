@@ -252,6 +252,7 @@ type destinationRuntime struct {
 	tunnels                 *dataplane.TunnelRuntime
 	sender                  *router.StreamingTunnelSender
 	bandwidth               *dataplane.RouterDestinationBandwidthLimiter
+	rxBandwidth             *dataplane.RouterDestinationBandwidthLimiter
 	session                 *dataplane.RouterDestinationSession
 	unregister              []func()
 	once                    sync.Once
@@ -869,7 +870,7 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 		bootstrapPeers = append(bootstrapPeers, loadedPeers...)
 		logger.Info("loaded verified static bootstrap RouterInfos", "count", len(bootstrapPeers))
 	}
-	advertisedBandwidth := cfg.Tunnel.BandwidthRateBytesPerSecond
+	advertisedBandwidth := effectiveAdvertisedBandwidth(cfg.Tunnel)
 	if cfg.Router.MaxTransitBandwidthBytesPerSecond > 0 {
 		capped := int(min(cfg.Router.MaxTransitBandwidthBytesPerSecond, math.MaxInt))
 		if advertisedBandwidth <= 0 || capped < advertisedBandwidth {
@@ -1177,7 +1178,12 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 		}
 		reseedRunner = client
 	}
-	service := dataplane.RouterNewService(dataplane.RouterSinks{})
+	var serviceCfg dataplane.RouterServiceConfig
+	if !requirePublicPeerAddresses(cfg.Network) {
+		serviceCfg.ControlReplayEntries = 131_072
+		serviceCfg.BulkReplayEntries = 262_144
+	}
+	service := dataplane.RouterNewServiceWithConfig(dataplane.RouterSinks{}, serviceCfg)
 	var (
 		tunnels               *dataplane.TunnelRuntime
 		pool                  *tunnel.Pool
@@ -1279,7 +1285,7 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 			return nil, replyErr
 		}
 		creatorBudget := tunnel.NewCreatorBudget(daemonCreatorBudgetCapacity(cfg.Tunnel.BuildPendingCapacity, cfg.State.MaxDestinations), cfg.State.MaxDestinations+1)
-		transitBandwidthKBps := uint32(cfg.Tunnel.BandwidthRateBytesPerSecond / 1024)
+		transitBandwidthKBps := uint32(effectiveAdvertisedBandwidth(cfg.Tunnel) / 1024)
 		if cfg.Router.MaxTransitBandwidthBytesPerSecond > 0 {
 			transitBandwidthKBps = max(uint32(min(cfg.Router.MaxTransitBandwidthBytesPerSecond/1024, math.MaxUint32)), 1)
 		}
@@ -1412,7 +1418,7 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 				if encrypted, ok := bundle.EncryptedLeaseSetPolicies[name]; ok {
 					policy = &encrypted
 				}
-				clientRuntime, createErr := destinationFactory.create(name, destination, policy, bundle.DestinationAddressPolicies[name], nil, nil, false)
+				clientRuntime, createErr := destinationFactory.create(name, destination, policy, bundle.DestinationAddressPolicies[name], nil, nil, nil, false)
 				if createErr != nil {
 					return nil, createErr
 				}

@@ -9,8 +9,9 @@ import (
 )
 
 const (
-	HeaderLen     = 22 // no NACKs: 17-byte prefix + resend/flags/options-size
-	MaxPacketSize = 3072
+	HeaderLen             = 22 // no NACKs: 17-byte prefix + resend/flags/options-size
+	MaxPacketSize         = 3072
+	MaxExtendedPacketSize = 15360
 )
 
 var ErrPacket = errors.New("streaming: malformed packet")
@@ -29,7 +30,16 @@ type Packet struct {
 }
 
 func Parse(src []byte) (Packet, error) {
-	if len(src) > MaxPacketSize {
+	return ParseWithLimit(src, MaxPacketSize)
+}
+
+// ParseWithLimit parses one wire streaming packet bounded by maxPacketSize.
+// Nonpositive maxPacketSize defaults to MaxPacketSize.
+func ParseWithLimit(src []byte, maxPacketSize int) (Packet, error) {
+	if maxPacketSize <= 0 {
+		maxPacketSize = MaxPacketSize
+	}
+	if len(src) > maxPacketSize {
 		return Packet{}, ErrPacket
 	}
 	if len(src) < HeaderLen {

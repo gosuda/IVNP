@@ -579,7 +579,7 @@ func shouldBundleLeaseSet(delivery dataplanestreamingtunnel.Delivery) bool {
 	if delivery.Protocol != dataplanestreamingtunnel.ProtocolStreaming {
 		return destinationProtocolRepliable(delivery.Protocol)
 	}
-	packet, err := dataplanestreaming.Parse(delivery.Payload)
+	packet, err := dataplanestreaming.ParseWithLimit(delivery.Payload, dataplanestreaming.MaxExtendedPacketSize)
 	return err == nil && packet.SendStreamID == 0 && packet.Flags&dataplanestreamingtunnel.FlagSynchronize != 0
 }
 

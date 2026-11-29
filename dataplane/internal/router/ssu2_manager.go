@@ -98,15 +98,16 @@ const (
 	// session degraded for transport selection. A stall means in-flight bytes
 	// stayed unacknowledged beyond one bound, so callers should prefer an
 	// alternate transport until sends prove capacity again.
-	ssu2SessionDegradedCooldown = 2 * ssu2DispatchStall
-	ssu2EgressSlots             = 32
-	ssu2ACKDelay                = time.Millisecond
-	ssu2MaxNewTokens            = 1024
-	ssu2RelayTarget             = 3
-	ssu2RelayPublishMin         = 100 * time.Millisecond
-	ssu2RelayPublishMax         = 30 * time.Second
-	ssu2ACKIdle                 = false
-	ssu2ACKPending              = true
+	ssu2SessionDegradedCooldown     = 2 * ssu2DispatchStall
+	ssu2EgressSlots                 = 32
+	ssu2ACKDelay                    = time.Millisecond
+	ssu2ImmediateACKPacketThreshold = 12
+	ssu2MaxNewTokens                = 1024
+	ssu2RelayTarget                 = 3
+	ssu2RelayPublishMin             = 100 * time.Millisecond
+	ssu2RelayPublishMax             = 30 * time.Second
+	ssu2ACKIdle                     = false
+	ssu2ACKPending                  = true
 )
 
 var (
@@ -198,6 +199,12 @@ type ssu2BatchConnection interface {
 	Close() error
 }
 
+type ssu2BatchCapabilities interface {
+	ssu2BatchConnection
+	VectorIOEnabled() bool
+	KernelDropAccounting() bool
+}
+
 // SSU2Manager is the native UDP SSU2 transport manager. It performs the
 // address-validation retry exchange, Noise XK setup, fragmented Session
 // Confirmed reassembly, RouterInfo/static-key binding validation, and delivery
@@ -270,7 +277,8 @@ type SSU2Manager struct {
 	logger        *slog.Logger
 	kernelDrops   atomic.Uint64
 	// fragmentBytes is the reassembly memory held by all sessions.
-	fragmentBytes atomic.Int64
+	fragmentBytes  atomic.Int64
+	activeSessions atomic.Int32
 
 	sessionsByPeer map[foundation.Hash]*ssu2TransportSession
 	sessionsByID   map[uint64]*ssu2TransportSession
@@ -519,6 +527,8 @@ type ssu2TransportSession struct {
 	fragmentMu            sync.Mutex
 	ackMu                 sync.Mutex
 	ackQueued             atomic.Bool
+	ackNeeded             atomic.Bool
+	unackedACKCount       atomic.Int32
 	// +checklocks:ackMu
 	ackPayload [3 + 5 + 2*dataplanessu2.MaxACKRanges]byte
 	// +checklocks:fragmentMu
@@ -1108,9 +1118,15 @@ func (m *SSU2Manager) Start(parent context.Context, bindings TransportBindings) 
 	if err := parent.Err(); err != nil {
 		return err
 	}
-	batchConn, err := dataplanessu2.NewUDPBatchConn(bindings.SSU2)
-	if err != nil {
-		return err
+	var batchConn ssu2BatchCapabilities
+	if existing, ok := bindings.SSU2.(ssu2BatchCapabilities); ok {
+		batchConn = existing
+	} else {
+		var batchErr error
+		batchConn, batchErr = dataplanessu2.NewUDPBatchConn(bindings.SSU2)
+		if batchErr != nil {
+			return batchErr
+		}
 	}
 	receiveFree := make(chan *ssu2ReceiveBatch, ssu2ReceiveBatchCount)
 	for range ssu2ReceiveBatchCount {
@@ -1149,7 +1165,7 @@ func (m *SSU2Manager) Start(parent context.Context, bindings TransportBindings) 
 	dispatchWorkers := parallelism.Workers(ssu2DispatchQueueSize)
 	relayWorkers := parallelism.Workers(m.maxPending)
 	setupWorkers := parallelism.Workers(m.maxPending)
-	dispatchCapacity := max(1, (ssu2DispatchQueueSize+dispatchWorkers-1)/dispatchWorkers)
+	dispatchCapacity := ssu2DispatchQueueSize
 	m.dispatchQueues = make([]chan *ssu2DispatchBatch, dispatchWorkers)
 	for index := range m.dispatchQueues {
 		m.dispatchQueues[index] = make(chan *ssu2DispatchBatch, dispatchCapacity)
@@ -1248,6 +1264,7 @@ func (m *SSU2Manager) Close() error {
 		clear(m.peerTests)
 		clear(m.sessionsByPeer)
 		clear(m.sessionsByID)
+		m.activeSessions.Store(0)
 		m.mu.Unlock()
 		if cancel != nil {
 			cancel()
@@ -1333,11 +1350,29 @@ func (m *SSU2Manager) EnsureSession(ctx context.Context, peer foundation.Hash) e
 	return err
 }
 
+func (m *SSU2Manager) HasAnySession() bool {
+	return m != nil && m.activeSessions.Load() > 0
+}
+
 func (m *SSU2Manager) HasSession(peer foundation.Hash) bool {
 	if m == nil {
 		return false
 	}
 	return m.sessionForSend(peer) != nil
+}
+
+func (m *SSU2Manager) PreparedViableSession(peer foundation.Hash) (SessionSender, bool, bool) {
+	if m == nil {
+		return nil, false, false
+	}
+	session := m.sessionForSend(peer)
+	if session == nil {
+		return nil, false, false
+	}
+	session.sendMu.Lock()
+	viable := !session.closing && session.send != nil && !m.now().Before(session.degradedUntil)
+	session.sendMu.Unlock()
+	return ssu2SessionSender{manager: m, session: session}, true, viable
 }
 
 // SessionViable reports whether the authenticated session can currently send:
@@ -2045,6 +2080,7 @@ func (m *SSU2Manager) establishWithClaim(ctx context.Context, peer foundation.Ha
 		m.mu.Lock()
 		if m.sessionsByPeer[peer] == existing {
 			delete(m.sessionsByPeer, peer)
+			m.activeSessions.Store(int32(len(m.sessionsByPeer)))
 		}
 		m.mu.Unlock()
 	}
@@ -2696,20 +2732,20 @@ func (m *SSU2Manager) MatchInboundPacket(packet []byte, remote netip.AddrPort) b
 			return true
 		}
 	}
-	if !m.outboundOnly {
-		if _, err := dataplanessu2.PeekSessionRequest(packet, m.introKey, m.networkID); err == nil {
-			return true
-		}
-	}
+	// Check established Data/SessionConfirmed sessions first (99.9%+ of traffic)
+	// before falling back to handshake SessionRequest/OutOfSession probes.
 	if destinationID, err := dataplanessu2.PeekDestinationID(packet, m.introKey); err == nil {
 		m.mu.RLock()
-		matched := (!m.outboundOnly && m.inbound[destinationID] != nil) || m.sessionsByID[destinationID] != nil
+		matched := m.sessionsByID[destinationID] != nil || (!m.outboundOnly && m.inbound[destinationID] != nil)
 		m.mu.RUnlock()
 		if matched {
 			return true
 		}
 	}
 	if !m.outboundOnly {
+		if _, err := dataplanessu2.PeekSessionRequest(packet, m.introKey, m.networkID); err == nil {
+			return true
+		}
 		return dataplanessu2.PeekOutOfSession(packet, m.introKey, m.networkID)
 	}
 	return false
@@ -3904,6 +3940,7 @@ func (m *SSU2Manager) removeSessionLocked(session *ssu2TransportSession) {
 	}
 	if m.sessionsByPeer[session.peer] == session {
 		delete(m.sessionsByPeer, session.peer)
+		m.activeSessions.Store(int32(len(m.sessionsByPeer)))
 		removed = true
 	}
 	if removed && m.metrics != nil {
@@ -3962,7 +3999,8 @@ func (m *SSU2Manager) handleDataFrom(session *ssu2TransportSession, packet []byt
 	now := m.now()
 	session.touch(now)
 	terminated := false
-	ackEliciting := header.Fragment&0x01 != 0
+	immediateACKRequested := header.Fragment&0x01 != 0
+	ackEliciting := immediateACKRequested
 	var dispatch *ssu2DispatchBatch
 	defer func() {
 		if dispatch != nil {
@@ -4077,7 +4115,11 @@ func (m *SSU2Manager) handleDataFrom(session *ssu2TransportSession, packet []byt
 		}
 	}
 	if ackEliciting {
-		m.queueACK(session)
+		if immediateACKRequested || session.unackedACKCount.Add(1) >= ssu2ImmediateACKPacketThreshold {
+			_ = m.sendACK(session)
+		} else {
+			m.queueACK(session)
+		}
 	}
 	if terminated {
 		lifetimeHeld = false
@@ -4210,7 +4252,11 @@ func (m *SSU2Manager) sendDataContext(ctx context.Context, session *ssu2Transpor
 }
 
 func (m *SSU2Manager) queueACK(session *ssu2TransportSession) {
-	if session == nil || !session.ackQueued.CompareAndSwap(ssu2ACKIdle, ssu2ACKPending) {
+	if session == nil {
+		return
+	}
+	session.ackNeeded.Store(true)
+	if !session.ackQueued.CompareAndSwap(ssu2ACKIdle, ssu2ACKPending) {
 		return
 	}
 	m.mu.RLock()
@@ -4260,6 +4306,9 @@ func (m *SSU2Manager) ackLoop() {
 		}
 		for _, session := range pending {
 			session.ackQueued.Store(ssu2ACKIdle)
+			if !session.ackNeeded.Load() {
+				continue
+			}
 			if err := m.sendACK(session); err != nil && m.logger != nil {
 				m.logger.Debug("ssu2 ack send failed", "peer", routerHashDiagnostic(session.peer), "error", err)
 			}
@@ -4273,6 +4322,8 @@ func (m *SSU2Manager) sendACK(session *ssu2TransportSession) error {
 	var ranges [dataplanessu2.MaxACKRanges]dataplanessu2.ACKRange
 	session.ackMu.Lock()
 	defer session.ackMu.Unlock()
+	session.ackNeeded.Store(false)
+	session.unackedACKCount.Store(0)
 	payload := session.ackPayload[:]
 	session.receiveMu.Lock()
 	if session.receive == nil {
@@ -4587,7 +4638,7 @@ func (s *ssu2TransportSession) acknowledge(ranges []dataplanessu2.ACKRange, now 
 }
 
 func (s *ssu2TransportSession) shouldRequestImmediateACKLocked() bool {
-	return s.sendWindowRemaining < s.sendWindowBytes/3
+	return s.sendWindowRemaining < s.sendWindowBytes/3 || len(s.sent) >= ssu2MaxTrackedPackets/2
 }
 
 // +checklocks:s.sendMu
@@ -4630,7 +4681,7 @@ func (s *ssu2TransportSession) messageACKedLocked(sent *ssu2SentPacket, now time
 		grow := s.sendWindowBytes <= s.slowStartThreshold
 		if !grow {
 			s.cwndIncreaseAccum += bytesACKed
-			if threshold := 2 * s.sendWindowBytes; threshold > 0 && s.cwndIncreaseAccum >= threshold {
+			if threshold := s.sendWindowBytes; threshold > 0 && s.cwndIncreaseAccum >= threshold {
 				s.cwndIncreaseAccum -= threshold
 				grow = true
 			}
@@ -5188,6 +5239,7 @@ func (m *SSU2Manager) installSessionLocked(session *ssu2TransportSession) (displ
 	m.sessionsByID[session.receiveID] = session
 	if previous == nil {
 		m.sessionsByPeer[session.peer] = session
+		m.activeSessions.Store(int32(len(m.sessionsByPeer)))
 		return nil, true
 	}
 	if previous.inbound == preferInboundSession(m.bindings.LocalInfo, session.peer) && previous.inbound != session.inbound {
@@ -5195,6 +5247,7 @@ func (m *SSU2Manager) installSessionLocked(session *ssu2TransportSession) (displ
 	}
 	delete(m.sessionsByID, previous.receiveID)
 	m.sessionsByPeer[session.peer] = session
+	m.activeSessions.Store(int32(len(m.sessionsByPeer)))
 	return previous, true
 }
 

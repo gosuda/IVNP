@@ -129,6 +129,7 @@ type (
 	RouterSSU2PeerInspector       = router.SSU2PeerInspector
 	RouterSSU2TokenSnapshot       = router.SSU2TokenSnapshot
 	RouterService                 = router.Service
+	RouterServiceConfig           = router.ServiceConfig
 	RouterSessionLivenessRegistry = router.SessionLivenessRegistry
 	RouterSessionProvider         = router.SessionProvider
 	// RouterSessionSender borrows one session and consumes Payload before returning.
@@ -206,6 +207,7 @@ type (
 	StreamingTunnelDelivery            = streamingtunnel.Delivery
 	StreamingTunnelNetworkStats        = streamingtunnel.NetworkStats
 	StreamingTunnelPacket              = streamingtunnel.Packet
+	StreamingTunnelProfile             = streamingtunnel.StreamingProfile
 	StreamingTunnelTunnelNetwork       = streamingtunnel.TunnelNetwork
 	StreamingTunnelTunnelNetworkConfig = streamingtunnel.TunnelNetworkConfig
 	StreamingTunnelTunnelSender        = streamingtunnel.TunnelSender
@@ -535,6 +537,7 @@ var (
 	RouterNewPreparedRouteSender                = router.NewPreparedRouteSender
 	RouterNewSSU2Manager                        = router.NewSSU2Manager
 	RouterNewService                            = router.NewService
+	RouterNewServiceWithConfig                  = router.NewServiceWithConfig
 	RouterNewSharedPortMux                      = router.NewSharedPortMux
 	RouterNewVQUICManager                       = router.NewVQUICManager
 	RouterNewVTLSManager                        = router.NewVTLSManager
@@ -633,6 +636,7 @@ var (
 	StreamingProtocolNewRTOEstimator            = streaming.NewRTOEstimator
 	StreamingProtocolNewState                   = streaming.NewState
 	StreamingProtocolParse                      = streaming.Parse
+	StreamingTunnelDedicatedProfile             = streamingtunnel.DedicatedStreamingProfile
 	StreamingTunnelErrTunnelAddress             = streamingtunnel.ErrTunnelAddress
 	StreamingTunnelErrTunnelBackpressure        = streamingtunnel.ErrTunnelBackpressure
 	StreamingTunnelErrTunnelDestination         = streamingtunnel.ErrTunnelDestination

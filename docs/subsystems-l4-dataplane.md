@@ -12,7 +12,7 @@ This document provides a code-level walkthrough of Layer **L4 (`dataplane`)**, t
 
 ```
 DataPlane
- ├── service: *Service                   (I2NP expiration check + 64-shard Bloom replay filter)
+ ├── service: *Service                   (I2NP expiration check + 64-shard 8-way set-associative replay cache)
  ├── tunnels: *tunnel.Runtime            (64-shard circuit table + AES-256-CBC layer execution)
  ├── destinations: *DestinationManager   (Local DestinationSession registry + route tables)
  ├── replyKeys: *garlic.ReplyKeyRegistry (4096-entry single-use 8B tag store for lookup/build replies)
@@ -20,15 +20,15 @@ DataPlane
  └── streaming: *streamingtunnel.TunnelNetwork (I2P Streaming TCBs over destination tunnels)
 ```
 
-### 1.2 I2NP Ingress & Time-Bucketed Bloom Replay Filter (`router.go`)
+### 1.2 I2NP Ingress & Set-Associative Replay Cache (`router.go`)
 
-When an I2NP message arrives from NTCP2, SSU2, a tunnel endpoint, or a decrypted garlic clove, `Service.HandleFrom(ctx, msg, src)` executes three steps:
+When an I2NP message arrives from NTCP2, SSU2, VTLS, VQUIC, a tunnel endpoint, or a decrypted garlic clove, `Service.HandleFrom(ctx, msg, src)` executes three steps:
 
 1. **Clock Skew Validation**: Rejects messages whose `Header.Expiration` falls outside `[now - 60s, now + 180s]` (`pastSkew = 60s`, `futureSkew = 180s`).
-2. **64-Shard Bloom Replay Filter (`replayFilter`)**:
-   - Partitioned across 64 mutex-guarded shards (`replayShardCount = 64`) to eliminate cross-core lock contention.
-   - Each shard maintains `replayBucketCount = 5` rotating 60-second bitset buckets (`replayFilterBits = 1 << 18` bits per bucket, 4 hash probes per check).
-   - Keyed by `(replayScope, MessageID, Expiration, len(Payload), SHA256(Payload))` across three scopes: `replayI2NP`, `replayGarlicSet`, and `replayGarlicClove`.
+2. **Isolated Control & Bulk 64-Shard Set-Associative Replay Caches (`replayCache`)**:
+   - Partitioned across 64 mutex-guarded shards (`replayShardCount = 64`), with separate `controlReplay` and `bulkReplay` (`I2NPTunnelData`, `I2NPTunnelGateway`, `I2NPGarlic`) tables so sustained bulk traffic never evicts control-plane replay entries.
+   - Each set holds 8 epoch-tagged 48-bit fingerprints in a 64-byte cache line ($P_{\text{FP}} \le 8/2^{48} \approx 2.8 \times 10^{-14}$), eliminating Bloom-filter false-positive saturation at any throughput. Public I2P configures `65,536` entries per cache (`512 KiB` each); dedicated profiles configure `131,072` control (`1 MiB`) and `262,144` bulk (`2 MiB`) entries.
+   - `TunnelData` entries key directly on `(TunnelID, 16-byte IV, MessageID, Expiration)` without hashing the encrypted 1004-byte payload; `ExistingSession` garlic destination `I2NPData` cloves bypass redundant global I2NP replay checks (`dispatchAuthenticatedDestinationClove`) because single-use ECIES `SessionTag` consumption already enforces exact replay defense.
 3. **Sink Dispatch with Provenance (`InboundSource`)**:
    - Preserves `InboundSource{Peer: foundation.Hash, Authenticated: bool, FromGarlic: bool}` and `DatabaseLookupSource` across delivery to `Sinks.Database`, `Sinks.Garlic`, `Sinks.TunnelBuild`, `Sinks.TunnelData`, and `Sinks.DeliveryStatus`.
 
@@ -97,7 +97,7 @@ When an application sends a streaming packet or datagram to a remote destination
 ### 2.2 Bounded Subscriptions & Bandwidth Limiting (`destination.go`, `destination_bandwidth.go`)
 
 - **Demultiplexing by `(Protocol, ToPort)`**: Inbound destination payloads are parsed by `parseDestinationData` (`data_plane.go`), which validates the 10-byte I2CP gzip header (magic `1f 8b`, method `08`, and zero flags), checks the trailer CRC-32 and ISIZE, takes a zero-allocation slice fast path on single uncompressed DEFLATE stored blocks (`0x01 || LE16(len) || LE16(^len)`), and falls back to a pooled `flate.Resetter` reader (`destinationDataFlatePool`) for compressed blocks before dispatching to `SubscribeBounded(DestinationRoute{Protocol, ToPort}, maxPackets, maxBytes, budget)`. Exact `(Protocol, ToPort)` subscriptions take precedence over wildcard port (`ToPort = 0`) or wildcard protocol (`Protocol = 0`) subscriptions.
-- **`DestinationBandwidthLimiter`**: Enforces token-bucket rate limits (`bytesPerSecond`, `burstBytes`) on both destination ingress and egress before queueing.
+- **`DestinationBandwidthLimiter`**: Enforces independent TX and RX token-bucket rate limits (`bytesPerSecond`, `burstBytes`) on destination egress and ingress (`nil` when unlimited, which is the default on dedicated, direct, and client profiles). Small inbound streaming ACKs and ratchet control replies (`<= 192` bytes) are exempt from inbound limiter drops so reverse-direction ACKs cannot stall outbound congestion control.
 
 ---
 

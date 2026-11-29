@@ -1,6 +1,7 @@
 package streaming
 
 import (
+	"cmp"
 	"time"
 )
 
@@ -16,14 +17,27 @@ type RTOEstimator struct {
 	srtt   time.Duration
 	rttvar time.Duration
 	rto    time.Duration
+	minRTO time.Duration
 	valid  bool
 }
 
 func NewRTOEstimator(initial time.Duration) RTOEstimator {
+	return NewRTOEstimatorWithMin(initial, MinRTO)
+}
+
+func NewRTOEstimatorWithMin(initial, minRTO time.Duration) RTOEstimator {
+	if minRTO <= 0 {
+		minRTO = MinRTO
+	}
+	if minRTO > MaxRTO {
+		minRTO = MaxRTO
+	}
 	if initial <= 0 {
 		initial = InitialRTO
 	}
-	return RTOEstimator{rto: clampRTO(initial)}
+	estimator := RTOEstimator{minRTO: minRTO}
+	estimator.rto = estimator.clampRTO(initial)
+	return estimator
 }
 
 func (r *RTOEstimator) Observe(sample time.Duration) {
@@ -42,10 +56,13 @@ func (r *RTOEstimator) Observe(sample time.Duration) {
 		r.rttvar = (3*r.rttvar + delta) / 4
 		r.srtt = (7*r.srtt + sample) / 8
 	}
-	r.rto = clampRTO(r.srtt + 4*r.rttvar)
+	// RFC 6298 §2.4 clock granularity / delayed-ACK margin: keep RTO safely
+	// above SRTT even on constant-latency paths where RTTVAR approaches zero.
+	margin := max(4*r.rttvar, max(r.srtt/4, 10*time.Millisecond))
+	r.rto = r.clampRTO(r.srtt + margin)
 }
 
-func (r *RTOEstimator) Backoff() { r.rto = clampRTO(r.RTO() * 2) }
+func (r *RTOEstimator) Backoff() { r.rto = r.clampRTO(r.RTO() * 2) }
 func (r RTOEstimator) RTO() time.Duration {
 	if r.rto <= 0 {
 		return InitialRTO
@@ -55,9 +72,13 @@ func (r RTOEstimator) RTO() time.Duration {
 func (r RTOEstimator) SRTT() time.Duration   { return r.srtt }
 func (r RTOEstimator) RTTVAR() time.Duration { return r.rttvar }
 
-func clampRTO(value time.Duration) time.Duration {
-	if value < MinRTO {
-		return MinRTO
+func (r RTOEstimator) clampRTO(value time.Duration) time.Duration {
+	floor := r.minRTO
+	if floor <= 0 {
+		floor = MinRTO
+	}
+	if value < floor {
+		return floor
 	}
 	if value > MaxRTO {
 		return MaxRTO
@@ -65,24 +86,51 @@ func clampRTO(value time.Duration) time.Duration {
 	return value
 }
 
-// CongestionWindow uses slow start followed by additive increase, and resets
-// to a small window after loss. It is intentionally packet-count based because
-// Streaming packets are bounded to MaxPacketSize.
+// CongestionWindowConfig tunes the packet-count congestion window bounds and
+// fast-recovery multiplicative decrease factor.
+type CongestionWindowConfig struct {
+	InitialWindow uint16
+	MaxWindow     uint16
+	GentleBackoff bool
+}
+
+// CongestionWindow uses slow start followed by additive increase, and reduces
+// the window after loss.
 type CongestionWindow struct {
-	cwnd, ssthresh, credit uint16
+	cwnd, ssthresh, credit, maxWindow uint16
+	gentleBackoff                     bool
 }
 
 func NewCongestionWindow(initial uint16) CongestionWindow {
-	if initial < MinWindow {
-		initial = MinWindow
+	return NewCongestionWindowWithConfig(CongestionWindowConfig{
+		InitialWindow: initial,
+		MaxWindow:     MaxWindow,
+	})
+}
+
+func NewCongestionWindowWithConfig(config CongestionWindowConfig) CongestionWindow {
+	maxWindow := max(cmp.Or(config.MaxWindow, MaxWindow), MinWindow)
+	initial := min(max(config.InitialWindow, MinWindow), maxWindow)
+	return CongestionWindow{
+		cwnd:          initial,
+		ssthresh:      maxWindow,
+		maxWindow:     maxWindow,
+		gentleBackoff: config.GentleBackoff,
 	}
-	return CongestionWindow{cwnd: initial, ssthresh: MaxWindow}
+}
+
+func (c *CongestionWindow) effectiveMaxWindow() uint16 {
+	if c.maxWindow == 0 {
+		return MaxWindow
+	}
+	return c.maxWindow
 }
 
 func (c *CongestionWindow) Window() uint16 { return c.cwnd }
 
 func (c *CongestionWindow) Acknowledge(count uint16) {
-	for ; count != 0 && c.cwnd < MaxWindow; count-- {
+	maxWindow := c.effectiveMaxWindow()
+	for ; count != 0 && c.cwnd < maxWindow; count-- {
 		if c.cwnd < c.ssthresh {
 			c.cwnd++
 			continue
@@ -103,7 +151,12 @@ func (c *CongestionWindow) Loss() {
 }
 
 func (c *CongestionWindow) FastRecovery() {
-	threshold := max(c.cwnd/2, MinWindow)
+	var threshold uint16
+	if c.gentleBackoff {
+		threshold = max((c.cwnd*7)/10, MinWindow)
+	} else {
+		threshold = max(c.cwnd/2, MinWindow)
+	}
 	c.ssthresh = threshold
 	c.cwnd = threshold
 	c.credit = 0
