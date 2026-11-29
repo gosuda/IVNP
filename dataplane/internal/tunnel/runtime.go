@@ -113,10 +113,55 @@ type RuntimeConfig struct {
 	Gateway *Gateway
 	// Local identifies this router for endpoint delivery instructions that name
 	// the runtime owner; a zero hash disables the self-delivery shortcut.
-	Local   foundation.Hash
-	Now     func() uint64
-	Metrics *observability.Registry
-	Logger  *slog.Logger
+	Local foundation.Hash
+	// TransitBandwidthBytesPerSecond caps aggregate forwarded transit tunnel
+	// traffic via a non-blocking token bucket. Zero disables transit pacing.
+	TransitBandwidthBytesPerSecond int64
+	Now                            func() uint64
+	Metrics                        *observability.Registry
+	Logger                         *slog.Logger
+}
+
+type transitRateLimiter struct {
+	mu sync.Mutex
+	// +checklocks:mu
+	tokens float64
+	// +checklocks:mu
+	lastMillis uint64
+	ratePerMs  float64
+	burst      float64
+}
+
+func newTransitRateLimiter(bytesPerSecond int64) *transitRateLimiter {
+	if bytesPerSecond <= 0 {
+		return nil
+	}
+	burst := max(float64(bytesPerSecond)/4, float64(8*foundation.I2NPTunnelDataMessageLen))
+	return &transitRateLimiter{
+		tokens:    burst,
+		ratePerMs: float64(bytesPerSecond) / 1000.0,
+		burst:     burst,
+	}
+}
+
+func (l *transitRateLimiter) allow(nowMillis uint64, cost int64) bool {
+	if l == nil {
+		return true
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.lastMillis == 0 {
+		l.lastMillis = nowMillis
+	} else if nowMillis > l.lastMillis {
+		l.tokens = min(l.burst, l.tokens+float64(nowMillis-l.lastMillis)*l.ratePerMs)
+		l.lastMillis = nowMillis
+	}
+	need := float64(cost)
+	if l.tokens < need {
+		return false
+	}
+	l.tokens -= need
+	return true
 }
 
 // Runtime manages active inbound and outbound tunnel circuits and routes tunnel messages.
@@ -124,13 +169,14 @@ type RuntimeConfig struct {
 // Lock hierarchy: metricsMu -> shards[i].mu -> Endpoint.mu -> Reassembler.mu.
 // shards[i].mu is never held while acquiring metricsMu.
 type Runtime struct {
-	gateway *Gateway
-	now     func() uint64
-	local   foundation.Hash
-	nextID  atomic.Uint32
-	sender  atomic.Pointer[senderBox]
-	shards  [circuitShards]circuitShard
-	blocks  sync.Pool // *[]Block with defaultDeliveryBlocks capacity
+	gateway        *Gateway
+	now            func() uint64
+	local          foundation.Hash
+	transitLimiter *transitRateLimiter
+	nextID         atomic.Uint32
+	sender         atomic.Pointer[senderBox]
+	shards         [circuitShards]circuitShard
+	blocks         sync.Pool // *[]Block with defaultDeliveryBlocks capacity
 	// metricsMu serializes active tunnel count gauge updates and precedes shards[i].mu.
 	metricsMu sync.Mutex
 	metrics   *observability.Registry
@@ -150,7 +196,14 @@ func NewRuntime(cfg RuntimeConfig) *Runtime {
 		gateway = NewGateway(nil)
 	}
 
-	runtime := &Runtime{gateway: gateway, now: now, local: cfg.Local, metrics: cfg.Metrics, logger: cfg.Logger}
+	runtime := &Runtime{
+		gateway:        gateway,
+		now:            now,
+		local:          cfg.Local,
+		transitLimiter: newTransitRateLimiter(cfg.TransitBandwidthBytesPerSecond),
+		metrics:        cfg.Metrics,
+		logger:         cfg.Logger,
+	}
 	var seed [4]byte
 	if _, err := rand.Read(seed[:]); err == nil {
 		runtime.nextID.Store(binary.BigEndian.Uint32(seed[:]))
@@ -705,6 +758,10 @@ func (r *Runtime) HandleContext(ctx context.Context, message foundation.I2NPMess
 	}
 
 	if circuit.forward != nil {
+		if r.transitLimiter != nil && !r.transitLimiter.allow(r.now(), int64(len(payload))) {
+			buffer.Release()
+			return nil
+		}
 		binary.BigEndian.PutUint32(payload[:4], circuit.forward.TunnelID)
 		sender := r.currentSender()
 		if sender == nil {

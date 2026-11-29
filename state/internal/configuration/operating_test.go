@@ -441,6 +441,23 @@ func TestParseOperatingNetworkProfilesAndOverrides(t *testing.T) {
 	if _, err := ParseOperating("[network]\nprofile = unknown_profile\n", "/etc/ivnp/ivnp.conf"); !errors.Is(err, ErrInvalidOperating) {
 		t.Fatalf("unknown profile error = %v", err)
 	}
+
+	client, err := ParseOperating("[network]\nid = 99\nprofile = client\n", "/etc/ivnp/ivnp.conf")
+	if err != nil {
+		t.Fatalf("client profile error: %v", err)
+	}
+	if client.Network.Profile != NetworkProfileClient || client.Router.Transit || client.Router.Floodfill || !client.Router.DisableRouterInfoPublish {
+		t.Fatalf("client network/router = %#v %#v", client.Network, client.Router)
+	}
+	if !client.NTCP2.OutboundOnly || !client.SSU2.OutboundOnly || client.NTCP2.Keepalive != 45*time.Second || client.SSU2.Keepalive != 22*time.Second {
+		t.Fatalf("client transports = ntcp2:%#v ssu2:%#v", client.NTCP2, client.SSU2)
+	}
+	if client.Tunnel.Hops != 1 || client.Tunnel.ZeroHop || !client.Tunnel.OutboundZeroHop {
+		t.Fatalf("client tunnel = %#v", client.Tunnel)
+	}
+	if _, err := ParseOperating("[network]\nprofile = client\n[ntcp2]\nadvertise_host = 1.2.3.4\nadvertise_port = 9000\n", "/etc/ivnp/ivnp.conf"); !errors.Is(err, ErrInvalidOperating) {
+		t.Fatalf("outbound_only with advertise error = %v, want ErrInvalidOperating", err)
+	}
 }
 
 func TestParseOperatingTunnelAndNetDB(t *testing.T) {

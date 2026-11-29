@@ -117,10 +117,15 @@ func TestNetworkSpecsMapParticipationToOperatingRoles(t *testing.T) {
 		participation PublicParticipation
 		transit       bool
 		floodfill     bool
+		disableRIPub  bool
+		maxTunnels    int
+		maxBandwidth  int64
 	}{
-		{ParticipationOnDemand, false, false},
-		{ParticipationWarm, true, false},
-		{ParticipationContributor, true, true},
+		{ParticipationOnDemand, false, false, false, 0, 0},
+		{ParticipationWarm, true, false, false, 0, 0},
+		{ParticipationContributor, true, true, false, 0, 0},
+		{ParticipationClient, false, false, true, 0, 0},
+		{ParticipationLight, true, false, false, 8, 128 << 10},
 	} {
 		cfg := DefaultRouterConfig()
 		cfg.NetworkID, cfg.NTCP2, cfg.SSU2 = 0, TransportConfig{}, TransportConfig{}
@@ -133,8 +138,14 @@ func TestNetworkSpecsMapParticipationToOperatingRoles(t *testing.T) {
 			t.Fatalf("participation %d settings error = %v", test.participation, err)
 		}
 		operating := specs[0].Operating
-		if operating.Router.Transit != test.transit || operating.Router.Floodfill != test.floodfill {
-			t.Fatalf("participation %d mapped transit=%t floodfill=%t", test.participation, operating.Router.Transit, operating.Router.Floodfill)
+		roleMismatch := operating.Router.Transit != test.transit ||
+			operating.Router.Floodfill != test.floodfill ||
+			operating.Router.DisableRouterInfoPublish != test.disableRIPub
+		limitMismatch := operating.Router.MaxTransitTunnels != test.maxTunnels ||
+			operating.Router.MaxTransitBandwidthBytesPerSecond != test.maxBandwidth
+		if roleMismatch || limitMismatch {
+			t.Fatalf("participation %d mapped router=%+v, want transit=%t floodfill=%t disableRIPub=%t maxTunnels=%d maxBW=%d",
+				test.participation, operating.Router, test.transit, test.floodfill, test.disableRIPub, test.maxTunnels, test.maxBandwidth)
 		}
 	}
 }

@@ -417,9 +417,14 @@ func (f *destinationRuntimeFactory) create(name string, local *foundation.LocalD
 			local.ReleaseSensitive()
 		}
 	}()
+	outboundHops := f.cfg.Tunnel.Hops
+	outboundZeroHop := f.cfg.Tunnel.ZeroHop || f.cfg.Tunnel.OutboundZeroHop
+	if outboundZeroHop {
+		outboundHops = 0
+	}
 	tunnelPolicy := destination.TunnelPoolConfig{
 		Inbound:     destination.TunnelDirectionConfig{Hops: f.cfg.Tunnel.Hops, ZeroHop: f.cfg.Tunnel.ZeroHop, Count: f.cfg.Tunnel.ClientInboundTarget},
-		Outbound:    destination.TunnelDirectionConfig{Hops: f.cfg.Tunnel.Hops, ZeroHop: f.cfg.Tunnel.ZeroHop, Count: f.cfg.Tunnel.ClientOutboundTarget},
+		Outbound:    destination.TunnelDirectionConfig{Hops: outboundHops, ZeroHop: outboundZeroHop, Count: f.cfg.Tunnel.ClientOutboundTarget},
 		RenewBefore: f.cfg.Tunnel.RenewBefore,
 	}
 	capacity := f.cfg.Tunnel.ClientPoolCapacity

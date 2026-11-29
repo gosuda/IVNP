@@ -75,6 +75,8 @@ func healthProbeMinInterval(cfg state.ConfigurationOperating) uint64 {
 		return uint64((10 * time.Second) / time.Millisecond)
 	case state.ConfigurationNetworkProfileDedicated:
 		return uint64((15 * time.Second) / time.Millisecond)
+	case state.ConfigurationNetworkProfileClient:
+		return uint64((30 * time.Second) / time.Millisecond)
 	default:
 		return uint64((30 * time.Second) / time.Millisecond)
 	}
@@ -82,7 +84,7 @@ func healthProbeMinInterval(cfg state.ConfigurationOperating) uint64 {
 
 func explorerIdleTarget(cfg state.ConfigurationOperating) int {
 	switch cfg.Network.Profile {
-	case state.ConfigurationNetworkProfileDirect, state.ConfigurationNetworkProfileDedicated:
+	case state.ConfigurationNetworkProfileDirect, state.ConfigurationNetworkProfileDedicated, state.ConfigurationNetworkProfileClient:
 		return max(cfg.NetDB.MinRouters, 1)
 	default:
 		return daemonExplorerPublicIdleTarget
@@ -504,16 +506,21 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 	if options.Embedded && (cfg.StatePath == "") != (cfg.KeyPath == "") {
 		return nil, fmt.Errorf("%w: both state and key paths are required", ErrStateConflict)
 	}
-	exploratoryHops := 2
-	exploratoryZeroHop := cfg.Tunnel.ZeroHop
-	if exploratoryZeroHop {
-		exploratoryHops = 0
+	exploratoryInHops := 2
+	exploratoryInZeroHop := cfg.Tunnel.ZeroHop
+	if exploratoryInZeroHop {
+		exploratoryInHops = 0
 	} else if cfg.Tunnel.Hops > 0 {
-		exploratoryHops = min(2, cfg.Tunnel.Hops)
+		exploratoryInHops = min(2, cfg.Tunnel.Hops)
+	}
+	exploratoryOutHops := exploratoryInHops
+	exploratoryOutZeroHop := exploratoryInZeroHop || cfg.Tunnel.OutboundZeroHop
+	if exploratoryOutZeroHop {
+		exploratoryOutHops = 0
 	}
 	exploratory := destination.TunnelPoolConfig{
-		Inbound:     destination.TunnelDirectionConfig{Hops: exploratoryHops, ZeroHop: exploratoryZeroHop, Count: cfg.Tunnel.ExploratoryInboundTarget},
-		Outbound:    destination.TunnelDirectionConfig{Hops: exploratoryHops, ZeroHop: exploratoryZeroHop, Count: cfg.Tunnel.ExploratoryOutboundTarget},
+		Inbound:     destination.TunnelDirectionConfig{Hops: exploratoryInHops, ZeroHop: exploratoryInZeroHop, Count: cfg.Tunnel.ExploratoryInboundTarget},
+		Outbound:    destination.TunnelDirectionConfig{Hops: exploratoryOutHops, ZeroHop: exploratoryOutZeroHop, Count: cfg.Tunnel.ExploratoryOutboundTarget},
 		RenewBefore: cfg.Tunnel.RenewBefore,
 	}
 	if options.Exploratory != nil {
@@ -852,10 +859,17 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 		bootstrapPeers = append(bootstrapPeers, loadedPeers...)
 		logger.Info("loaded verified static bootstrap RouterInfos", "count", len(bootstrapPeers))
 	}
+	advertisedBandwidth := cfg.Tunnel.BandwidthRateBytesPerSecond
+	if cfg.Router.MaxTransitBandwidthBytesPerSecond > 0 {
+		capped := int(min(cfg.Router.MaxTransitBandwidthBytesPerSecond, math.MaxInt))
+		if advertisedBandwidth <= 0 || capped < advertisedBandwidth {
+			advertisedBandwidth = capped
+		}
+	}
 	localInfo, err := router.NewLocalRouterInfo(router.LocalRouterInfoConfig{
 		Local: bundle.Router, Database: database, Clock: clock, NetworkID: cfg.Network.ID, Floodfill: cfg.Router.Floodfill,
 		NoTransit:                   !cfg.Router.Transit,
-		BandwidthRateBytesPerSecond: cfg.Tunnel.BandwidthRateBytesPerSecond, Metrics: registry,
+		BandwidthRateBytesPerSecond: advertisedBandwidth, Metrics: registry,
 		RouterVersion: cfg.Router.Version,
 		Reachability:  advertisedReachability(cfg),
 		Options:       routerFamilyOption(cfg.Router.Family),
@@ -922,6 +936,7 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 			Peers: router.NewTransportPeerSource(database), StaticPrivate: bundle.NTCP2StaticPrivate, StaticIV: bundle.NTCP2StaticIV,
 			NetworkID: uint8(cfg.Network.ID), MaxSessions: cfg.NTCP2.MaxSessions, PanicReporter: reporter, Metrics: registry, Logger: logger,
 			IdleTimeout:                cfg.NTCP2.IdleTimeout,
+			Keepalive:                  cfg.NTCP2.Keepalive,
 			AdmitPeer:                  options.PeerAdmission,
 			RequirePublicPeerAddresses: requirePublicPeerAddresses(cfg.Network.Profile),
 		})
@@ -930,14 +945,17 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 		}
 	}
 	if cfg.SSU2.Enabled {
+		disableSSU2Helpers := !cfg.Router.Transit || cfg.SSU2.OutboundOnly
 		ssu, err = dataplane.RouterNewSSU2Manager(dataplane.RouterSSU2ManagerConfig{
 			Peers: router.NewTransportPeerSource(database), StaticPrivate: bundle.SSU2StaticPrivate, IntroKey: bundle.SSU2IntroKey,
-			NetworkID: uint8(cfg.Network.ID), IdleTimeout: cfg.SSU2.IdleTimeout, MaxSessions: cfg.SSU2.MaxSessions, PanicReporter: reporter, Metrics: registry, Logger: logger,
+			NetworkID: uint8(cfg.Network.ID), IdleTimeout: cfg.SSU2.IdleTimeout, Keepalive: cfg.SSU2.Keepalive,
+			MaxSessions: cfg.SSU2.MaxSessions, PanicReporter: reporter, Metrics: registry, Logger: logger,
 			AdmitPeer:                  options.PeerAdmission,
 			RequirePublicPeerAddresses: requirePublicPeerAddresses(cfg.Network.Profile),
-			DisableIntroducers:         !cfg.Router.Transit,
-			DisableRelayGrants:         !cfg.Router.Transit,
-			DisablePeerTestHelper:      !cfg.Router.Transit,
+			OutboundOnly:               cfg.SSU2.OutboundOnly,
+			DisableIntroducers:         disableSSU2Helpers,
+			DisableRelayGrants:         disableSSU2Helpers,
+			DisablePeerTestHelper:      disableSSU2Helpers,
 			SignControl:                func(message []byte) ([]byte, error) { return ed25519.Sign(bundle.Router.SigningPrivate, message), nil },
 			PublishPeerTestResult: func(ctx context.Context, result dataplane.RouterPeerTestResult) {
 				if err := router.PublishPeerTestResult(ctx, localInfo, result); err != nil && ctx.Err() == nil {
@@ -1097,7 +1115,13 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 		}
 	}
 	if cfg.Tunnel.Enabled {
-		tunnels = dataplane.TunnelNewRuntime(dataplane.TunnelRuntimeConfig{Sender: dataSender, Local: bundle.Router.Hash, Now: now, Logger: logger})
+		tunnels = dataplane.TunnelNewRuntime(dataplane.TunnelRuntimeConfig{
+			Sender:                         dataSender,
+			Local:                          bundle.Router.Hash,
+			TransitBandwidthBytesPerSecond: cfg.Router.MaxTransitBandwidthBytesPerSecond,
+			Now:                            now,
+			Logger:                         logger,
+		})
 		pool = tunnel.NewPool(cfg.Tunnel.ExploratoryPoolCapacity)
 		profiles = tunnel.NewPeerProfiles(tunnel.PeerProfilesConfig{})
 		responders = netdb.NewResponderProfiles(netdb.ResponderProfilesConfig{Now: now})
@@ -1124,14 +1148,19 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 			return nil, replyErr
 		}
 		creatorBudget := tunnel.NewCreatorBudget(daemonCreatorBudgetCapacity(cfg.Tunnel.BuildPendingCapacity, cfg.State.MaxDestinations), cfg.State.MaxDestinations+1)
+		transitBandwidthKBps := uint32(cfg.Tunnel.BandwidthRateBytesPerSecond / 1024)
+		if cfg.Router.MaxTransitBandwidthBytesPerSecond > 0 {
+			transitBandwidthKBps = max(uint32(min(cfg.Router.MaxTransitBandwidthBytesPerSecond/1024, math.MaxUint32)), 1)
+		}
 		buildManager, err = tunnel.NewBuildManager(tunnel.BuildManagerConfig{
 			Runtime: tunnels, Pool: pool, Sender: mux, ReplyKeys: replyKeys, ReplySender: replySender,
 			LocalRouter: bundle.Router.Hash, StaticPrivate: bundle.Router.X25519Private[:],
 			StaticKeyLookup: tunnel.NewNetDBBuildStaticKeyLookup(database.Routers()),
 			Bandwidth: func(tunnel.ShortBuildRequest) uint32 {
-				return uint32(cfg.Tunnel.BandwidthRateBytesPerSecond / 1024)
+				return transitBandwidthKBps
 			},
 			Admission:           transitAdmission(cfg),
+			MaxParticipating:    cfg.Router.MaxTransitTunnels,
 			DropRejectedTransit: !cfg.Router.Transit,
 			LocalDelivery:       func(message foundation.I2NPMessage) error { return service.HandleI2NP(message, now(), false) },
 			Now:                 now, MaxPending: cfg.Tunnel.BuildPendingCapacity, Profiles: profiles, Logger: logger, Metrics: registry,
@@ -1288,8 +1317,12 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 	if health != nil {
 		tunnelTest = health
 	}
+	var networkRouterInfo netdb.ConfirmedPublisher
+	if !cfg.Router.DisableRouterInfoPublish {
+		networkRouterInfo = routerPublisher
+	}
 	publication, err = router.NewPublicationMaintenance(router.PublicationMaintenanceConfig{
-		RouterInfo: localInfo, NetworkRouterInfo: routerPublisher, LeaseSet: destinationPublishers,
+		RouterInfo: localInfo, NetworkRouterInfo: networkRouterInfo, LeaseSet: destinationPublishers,
 		Now: now, RouterInfoRefresh: daemonRouterInfoRefreshIntervalMillis,
 	})
 
@@ -1303,7 +1336,12 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 		return nil, err
 	}
 	runtime, err := router.New(router.Config{
-		NTCP2: ntcp2Endpoint(cfg.NTCP2), SSU2: transportEndpoint(cfg.SSU2, "udp"),
+		NTCP2:                   ntcp2Endpoint(cfg.NTCP2),
+		SSU2:                    ssu2Endpoint(cfg.SSU2),
+		SSU2OutboundOnly:        cfg.SSU2.Enabled && cfg.SSU2.OutboundOnly,
+		SSU2MaxSessions:         cfg.SSU2.MaxSessions,
+		SSU2IdleTimeout:         cfg.SSU2.IdleTimeout,
+		SSU2IPv6:                cfg.Network.IPv6,
 		PriorityReseedEndpoints: append([]string(nil), cfg.Reseed.PriorityEndpoints...),
 		PriorityReseedTimeout:   cfg.Reseed.PriorityTimeout,
 		ReseedEndpoints:         append([]string(nil), cfg.Reseed.Endpoints...), RequireReseed: cfg.Reseed.Required,
@@ -1421,7 +1459,7 @@ func routerFamilyOption(family string) []router.MappingOption {
 // keep the unknown state until NAT mapping or a peer test result reports.
 func advertisedReachability(cfg state.ConfigurationOperating) router.Reachability {
 	for _, transport := range []state.ConfigurationTransport{cfg.NTCP2, cfg.SSU2} {
-		if transport.Enabled && transport.Advertised.Host != "" && transport.Advertised.Port != 0 {
+		if transport.Enabled && !transport.OutboundOnly && transport.Advertised.Host != "" && transport.Advertised.Port != 0 {
 			return router.ReachabilityReachable
 		}
 	}
@@ -1436,10 +1474,20 @@ func transportEndpoint(transport state.ConfigurationTransport, network string) d
 }
 
 func ntcp2Endpoint(transport state.ConfigurationTransport) dataplane.RouterEndpoint {
-	if transport.Advertised.Port == 0 && loopbackEndpoint(transport.Bind) {
+	if transport.OutboundOnly || (transport.Advertised.Port == 0 && loopbackEndpoint(transport.Bind)) {
 		return dataplane.RouterEndpoint{}
 	}
 	return transportEndpoint(transport, "tcp")
+}
+
+func ssu2Endpoint(transport state.ConfigurationTransport) dataplane.RouterEndpoint {
+	if !transport.Enabled {
+		return dataplane.RouterEndpoint{}
+	}
+	if transport.OutboundOnly && transport.Bind.Host == "" {
+		return dataplane.RouterEndpoint{Network: "udp", Address: "0.0.0.0:0"}
+	}
+	return transportEndpoint(transport, "udp")
 }
 
 func loopbackEndpoint(endpoint state.ConfigurationEndpoint) bool {
@@ -1999,6 +2047,9 @@ func (d *Controller) refreshObservability() {
 	}
 	stage := d.registry.BootstrapStage()
 	routerInfoPublications := d.registry.PublicationRouterInfoSuccesses()
+	if d.config.Router.DisableRouterInfoPublish {
+		routerInfoPublications = max(1, routerInfoPublications)
+	}
 	leaseSet2Publications := d.registry.PublicationLeaseSet2Successes()
 	readinessClientInbound := clientInbound
 	readinessClientOutbound := clientOutbound
@@ -2286,11 +2337,15 @@ func (d *Controller) ClientStatus(context.Context) (ManagementStatus, error) {
 	d.refreshObservability()
 	snapshot := d.registry.Snapshot()
 	routerHash := d.localInfo.Hash()
+	routerInfoPublications := snapshot.Publication.RouterInfoSuccesses
+	if d.config.Router.DisableRouterInfoPublish {
+		routerInfoPublications = max(1, routerInfoPublications)
+	}
 	readiness := ReadinessDetails{
 		BootstrapStage:             snapshot.Bootstrap.Stage,
 		NetDBRouters:               snapshot.NetDB.Routers,
 		MinNetDBRouters:            d.minNetDBRouters(),
-		RouterInfoPublications:     snapshot.Publication.RouterInfoSuccesses,
+		RouterInfoPublications:     routerInfoPublications,
 		LeaseSet2Publications:      snapshot.Publication.LeaseSet2Successes,
 		ExploratoryInboundTunnels:  snapshot.Tunnel.ExploratoryInboundActive,
 		ExploratoryOutboundTunnels: snapshot.Tunnel.ExploratoryOutboundActive,
@@ -3068,10 +3123,11 @@ func (s inboundLeaseSource) CurrentInboundLeases(now uint64) []foundation.Networ
 }
 
 // requirePublicPeerAddresses reports whether transports must refuse to dial
-// RouterInfo addresses outside global unicast space. Only the dedicated and
-// direct presets, which exist for LAN, VPC, and loopback meshes, relax it.
+// RouterInfo addresses outside global unicast space. Only the public profile
+// requires global unicast addresses; client, dedicated, and direct profiles may
+// connect to LAN, VPC, or loopback relays.
 func requirePublicPeerAddresses(profile state.ConfigurationNetworkProfile) bool {
-	return profile != state.ConfigurationNetworkProfileDedicated && profile != state.ConfigurationNetworkProfileDirect
+	return profile == state.ConfigurationNetworkProfilePublic || profile == ""
 }
 
 // daemonReplySender is the single production reply route for NetDB control
@@ -3103,7 +3159,16 @@ func (s daemonReplySender) SendNetDBReply(ctx context.Context, gateway foundatio
 		}
 		return s.sender.Send(ctx, gateway, message)
 	}
-	if s.tunnels == nil || s.pool == nil {
+	if s.tunnels == nil {
+		return dataplane.RouterErrDataPlaneConfig
+	}
+	if s.local != (foundation.Hash{}) && gateway == s.local {
+		// This router is already the requested inbound tunnel gateway; inject
+		// directly into the local IBGW rather than requiring an external
+		// exploratory outbound tunnel to loop back to self.
+		return s.tunnels.HandleGateway(tunnelID, message)
+	}
+	if s.pool == nil {
 		return dataplane.RouterErrDataPlaneConfig
 	}
 	outbound, ok := s.pool.Select(tunnel.Outbound, s.now())
@@ -3188,7 +3253,7 @@ func newStaticAddressPublisher(cfg state.ConfigurationOperating, bundle state.Se
 			return nil, err
 		}
 		options := []router.MappingOption{{Key: "i", Value: foundation.EncodeI2PBase64(bundle.NTCP2StaticIV)}, {Key: "s", Value: foundation.EncodeI2PBase64(private.PublicKey().Bytes())}, {Key: "v", Value: "2"}}
-		if cfg.NTCP2.Advertised.Host != "" && cfg.NTCP2.Advertised.Port != 0 {
+		if !cfg.NTCP2.OutboundOnly && cfg.NTCP2.Advertised.Host != "" && cfg.NTCP2.Advertised.Port != 0 {
 			options = append(options,
 				router.MappingOption{Key: "host", Value: cfg.NTCP2.Advertised.Host},
 				router.MappingOption{Key: "port", Value: fmt.Sprint(cfg.NTCP2.Advertised.Port)},
@@ -3202,7 +3267,7 @@ func newStaticAddressPublisher(cfg state.ConfigurationOperating, bundle state.Se
 			return nil, err
 		}
 		options := []router.MappingOption{{Key: "i", Value: foundation.EncodeI2PBase64(bundle.SSU2IntroKey)}, {Key: "s", Value: foundation.EncodeI2PBase64(private.PublicKey().Bytes())}, {Key: "v", Value: "2"}}
-		if cfg.SSU2.Advertised.Host != "" && cfg.SSU2.Advertised.Port != 0 {
+		if !cfg.SSU2.OutboundOnly && cfg.SSU2.Advertised.Host != "" && cfg.SSU2.Advertised.Port != 0 {
 			options = append(options, router.MappingOption{Key: "host", Value: cfg.SSU2.Advertised.Host}, router.MappingOption{Key: "port", Value: fmt.Sprint(cfg.SSU2.Advertised.Port)})
 		}
 		addresses = append(addresses, router.PublishedAddress{Transport: "SSU", Options: options})
@@ -3212,14 +3277,14 @@ func newStaticAddressPublisher(cfg state.ConfigurationOperating, bundle state.Se
 
 func automaticTransportConfig(transport state.ConfigurationTransport) autoTransportConfig {
 	var publicHint netip.Addr
-	if transport.Advertised.Host != "" {
+	if !transport.OutboundOnly && transport.Advertised.Host != "" {
 		if address, err := netip.ParseAddr(transport.Advertised.Host); err == nil {
 			publicHint = address.Unmap()
 		}
 	}
 	return autoTransportConfig{
 		enabled: transport.Enabled,
-		automatic: transport.Enabled && transport.Advertised.Port == 0 &&
+		automatic: transport.Enabled && !transport.OutboundOnly && transport.Advertised.Port == 0 &&
 			!loopbackEndpoint(transport.Bind),
 		publicHint: publicHint,
 	}

@@ -2,7 +2,9 @@ package router
 
 import (
 	"context"
+	"math/rand/v2"
 	"net"
+	"time"
 
 	"gosuda.org/ivnp/dataplane/internal/transport/ssu2"
 )
@@ -28,6 +30,12 @@ type SocketRuntime interface {
 	ListenStream(context.Context, Endpoint) (net.Listener, error)
 	DialStream(context.Context, Endpoint) (net.Conn, error)
 	ListenUDP(context.Context, Endpoint) (UDPSocket, error)
+}
+
+// OutboundUDPSocketRuntime is an optional SocketRuntime extension for opening
+// per-peer outbound-only UDP sockets without binding a wildcard listener.
+type OutboundUDPSocketRuntime interface {
+	OpenOutboundUDP(context.Context, ConnectedUDPSocketConfig) (UDPSocket, error)
 }
 
 // NativeSocketRuntime maps Endpoints to the standard library networking APIs.
@@ -61,4 +69,22 @@ func (n *NativeSocketRuntime) ListenUDP(ctx context.Context, endpoint Endpoint) 
 	return udp, nil
 }
 
+func (n *NativeSocketRuntime) OpenOutboundUDP(_ context.Context, cfg ConnectedUDPSocketConfig) (UDPSocket, error) {
+	return NewConnectedUDPSocket(cfg)
+}
+
 var _ SocketRuntime = (*NativeSocketRuntime)(nil)
+var _ OutboundUDPSocketRuntime = (*NativeSocketRuntime)(nil)
+
+// jitteredKeepalive returns base jittered uniformly across [80%, 120%].
+func jitteredKeepalive(base time.Duration) time.Duration {
+	if base <= 0 {
+		return 0
+	}
+	span := base / 5
+	if span <= 0 {
+		return base
+	}
+	minInterval := base - span
+	return minInterval + time.Duration(rand.Int64N(int64(2*span)+1))
+}

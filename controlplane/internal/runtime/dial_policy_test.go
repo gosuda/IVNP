@@ -74,6 +74,7 @@ func TestPeerAddressPolicyFollowsNetworkProfile(t *testing.T) {
 		{"", true},
 		{state.ConfigurationNetworkProfileDedicated, false},
 		{state.ConfigurationNetworkProfileDirect, false},
+		{state.ConfigurationNetworkProfileClient, false},
 	}
 	for _, test := range tests {
 		if got := requirePublicPeerAddresses(test.profile); got != test.public {

@@ -58,11 +58,13 @@ func DefaultPersistenceConfig(directory string) *PersistenceConfig {
 }
 
 type TransportConfig struct {
-	Enabled     bool
-	Bind        netip.AddrPort
-	Advertised  netip.AddrPort
-	MaxSessions int
-	IdleTimeout time.Duration
+	Enabled      bool
+	OutboundOnly bool
+	Bind         netip.AddrPort
+	Advertised   netip.AddrPort
+	MaxSessions  int
+	IdleTimeout  time.Duration
+	Keepalive    time.Duration
 }
 
 type BootstrapConfig struct {
@@ -181,8 +183,25 @@ func DirectDestinationConfig() DestinationConfig {
 	}
 }
 
+// ClientDestinationConfig returns destination defaults tuned for client-only
+// end-user applications (asymmetric 0-hop outbound / 1-hop inbound tunnels,
+// 1 active and 1 backup tunnel per direction).
+func ClientDestinationConfig() DestinationConfig {
+	return DestinationConfig{
+		Policy: DestinationPolicy{Kind: DestinationPublicLS2},
+		Tunnels: TunnelPoolConfig{
+			Inbound:     TunnelDirectionConfig{Hops: 1, Count: 1, Backup: 1},
+			Outbound:    TunnelDirectionConfig{ZeroHop: true, Count: 1, Backup: 1},
+			RenewBefore: 180 * time.Second,
+		},
+		PacketQueue: PacketQueueConfig{MaxPackets: 64, MaxBytes: 1 << 20},
+	}
+}
+
 func defaultDestinationTunnelsForProfile(profile NetworkProfile) TunnelPoolConfig {
 	switch profile {
+	case NetworkProfileClient:
+		return ClientDestinationConfig().Tunnels
 	case NetworkProfileDirect:
 		return DirectDestinationConfig().Tunnels
 	case NetworkProfileDedicated:
@@ -237,18 +256,30 @@ func validateTransport(field string, transport TransportConfig, profile NetworkP
 		}
 		return nil
 	}
-	bind := transport.Bind.Addr()
-	if !transport.Bind.IsValid() || bind.Is4In6() || bind.IsMulticast() || bind.Zone() != "" {
-		return invalidConfig(field + ".Bind")
-	}
-	if transport.Advertised != (netip.AddrPort{}) {
-		advertised := transport.Advertised.Addr()
-		validEndpoint := transport.Advertised.IsValid() && transport.Advertised.Port() != 0
-		allowLoopback := profile == NetworkProfileDirect || profile == NetworkProfileDedicated
-		validAddress := !advertised.Is4In6() && advertised.Zone() == "" &&
-			(advertised.IsGlobalUnicast() || (allowLoopback && advertised.IsLoopback()))
-		if !validEndpoint || !validAddress || advertised.Is4() != bind.Is4() {
+	if transport.OutboundOnly {
+		if transport.Advertised != (netip.AddrPort{}) {
 			return invalidConfig(field + ".Advertised")
+		}
+		if transport.Bind != (netip.AddrPort{}) {
+			bind := transport.Bind.Addr()
+			if !transport.Bind.IsValid() || bind.Is4In6() || bind.IsMulticast() || bind.Zone() != "" {
+				return invalidConfig(field + ".Bind")
+			}
+		}
+	} else {
+		bind := transport.Bind.Addr()
+		if !transport.Bind.IsValid() || bind.Is4In6() || bind.IsMulticast() || bind.Zone() != "" {
+			return invalidConfig(field + ".Bind")
+		}
+		if transport.Advertised != (netip.AddrPort{}) {
+			advertised := transport.Advertised.Addr()
+			validEndpoint := transport.Advertised.IsValid() && transport.Advertised.Port() != 0
+			allowLoopback := profile == NetworkProfileDirect || profile == NetworkProfileDedicated
+			validAddress := !advertised.Is4In6() && advertised.Zone() == "" &&
+				(advertised.IsGlobalUnicast() || (allowLoopback && advertised.IsLoopback()))
+			if !validEndpoint || !validAddress || advertised.Is4() != bind.Is4() {
+				return invalidConfig(field + ".Advertised")
+			}
 		}
 	}
 	if transport.MaxSessions <= 0 {
@@ -256,6 +287,9 @@ func validateTransport(field string, transport TransportConfig, profile NetworkP
 	}
 	if transport.IdleTimeout <= 0 {
 		return invalidConfig(field + ".IdleTimeout")
+	}
+	if transport.Keepalive < 0 {
+		return invalidConfig(field + ".Keepalive")
 	}
 	return nil
 }
@@ -272,7 +306,16 @@ func runtimeTransport(cfg TransportConfig) state.ConfigurationTransport {
 	if !cfg.Enabled {
 		return state.ConfigurationTransport{}
 	}
-	transport := state.ConfigurationTransport{Enabled: true, Bind: state.ConfigurationEndpoint{Host: cfg.Bind.Addr().String(), Port: cfg.Bind.Port()}, MaxSessions: cfg.MaxSessions, IdleTimeout: cfg.IdleTimeout}
+	transport := state.ConfigurationTransport{
+		Enabled:      true,
+		OutboundOnly: cfg.OutboundOnly,
+		MaxSessions:  cfg.MaxSessions,
+		IdleTimeout:  cfg.IdleTimeout,
+		Keepalive:    cfg.Keepalive,
+	}
+	if cfg.Bind.IsValid() {
+		transport.Bind = state.ConfigurationEndpoint{Host: cfg.Bind.Addr().String(), Port: cfg.Bind.Port()}
+	}
 	if cfg.Advertised.IsValid() {
 		transport.Advertised = state.ConfigurationEndpoint{Host: cfg.Advertised.Addr().String(), Port: cfg.Advertised.Port()}
 	}
