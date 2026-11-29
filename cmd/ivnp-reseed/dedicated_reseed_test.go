@@ -3,7 +3,9 @@ package main
 import (
 	"bytes"
 	"crypto/ed25519"
+	"encoding/base64"
 	"encoding/binary"
+	"encoding/json"
 	"io"
 	"log/slog"
 	"net/http"
@@ -16,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"gosuda.org/ivnp/dataplane"
 	"gosuda.org/ivnp/foundation"
 )
 
@@ -238,5 +241,167 @@ func TestDedicatedReseedIsolationAndMultiNetworkServing(t *testing.T) {
 				t.Fatalf("public endpoint %s leaked dedicated token %q", endpoint, forbidden)
 			}
 		}
+	}
+}
+
+func TestDedicatedReseedLiveCrawlerAndAdminAPI(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	privKey, err := initSigningKey("test-dedicated-crawler-admin-phrase", seedKDFHKDF, "reseed@ivnp.test", logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Non-loopback admin listener MUST reject missing or short bearer token.
+	if _, _, err := validateReseedAdminPolicy("0.0.0.0:8081", "short"); err == nil {
+		t.Fatal("expected non-loopback admin listener with short token to be rejected")
+	}
+	if _, reqAuth, err := validateReseedAdminPolicy("0.0.0.0:8081", "0123456789abcdef"); err != nil || !reqAuth {
+		t.Fatalf("valid non-loopback admin policy = reqAuth:%t err:%v", reqAuth, err)
+	}
+
+	dataDir := t.TempDir()
+	seedDir := filepath.Join(dataDir, "dedicated-seeds")
+	pubStore := NewPeerStoreForNetwork(2)
+	srv := NewReseedServer(ServerConfig{NetworkID: 2, SignerID: "reseed@ivnp.test", CacheDuration: time.Minute}, pubStore)
+
+	sharedMux := dataplane.RouterNewSharedPortMux(nil)
+	runner, err := NewDedicatedNetworkRunner(DedicatedRunnerConfig{
+		NetID:          105,
+		DataDir:        dataDir,
+		TempDir:        t.TempDir(),
+		SeedDir:        seedDir,
+		SignerID:       "reseed@ivnp.test",
+		PrivKey:        privKey,
+		Server:         srv,
+		Logger:         logger,
+		CrawlEnabled:   true,
+		RouterPort:     0,
+		SocketRuntime:  sharedMux,
+		SharePortGroup: sharedReseedPortGroup,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := runner.Start(t.Context()); err != nil {
+		t.Fatalf("DedicatedNetworkRunner.Start: %v", err)
+	}
+	t.Cleanup(func() { _ = runner.Close() })
+
+	admin, err := NewReseedAdminServer(ReseedAdminConfig{
+		ListenAddress: "127.0.0.1:0",
+		BearerToken:   "admin-secret-token-12345",
+		PrimaryNetID:  2,
+		PrimaryStore:  pubStore,
+		Dedicated:     map[uint8]*DedicatedNetworkRunner{105: runner},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	newLoopbackAdminReq := func(method, target string, body io.Reader) *http.Request {
+		req := httptest.NewRequest(method, target, body)
+		req.RemoteAddr = "127.0.0.1:44444"
+		return req
+	}
+
+	// 1a. Non-loopback client on loopback-bound admin server is rejected with 403.
+	recRemote := httptest.NewRecorder()
+	admin.ServeHTTP(recRemote, httptest.NewRequest(http.MethodGet, "/admin/router-info?netid=105", nil))
+	if recRemote.Code != http.StatusForbidden {
+		t.Fatalf("non-loopback client on loopback admin status = %d, want 403", recRemote.Code)
+	}
+
+	// 1b. Unauthenticated loopback request when token is configured is rejected with 401.
+	recUnauth := httptest.NewRecorder()
+	admin.ServeHTTP(recUnauth, newLoopbackAdminReq(http.MethodGet, "/admin/router-info?netid=105", nil))
+	if recUnauth.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated admin status = %d, want 401", recUnauth.Code)
+	}
+
+	// 2. Export the live dedicated crawler's own signed netId=105 RouterInfo.
+	reqExport := newLoopbackAdminReq(http.MethodGet, "/admin/router-info?netid=105", nil)
+	reqExport.Header.Set("Authorization", "Bearer admin-secret-token-12345")
+	recExport := httptest.NewRecorder()
+	admin.ServeHTTP(recExport, reqExport)
+	if recExport.Code != http.StatusOK || len(recExport.Body.Bytes()) == 0 {
+		t.Fatalf("GET /admin/router-info?netid=105 status=%d len=%d", recExport.Code, len(recExport.Body.Bytes()))
+	}
+	exportedRI, err := foundation.NetworkDatabaseParseRouterInfo(recExport.Body.Bytes())
+	if err != nil {
+		t.Fatalf("parse exported dedicated RouterInfo: %v", err)
+	}
+	if netID, ok := routerInfoNetID(exportedRI); !ok || netID != 105 {
+		t.Fatalf("exported RouterInfo netId = %d (ok=%t), want 105", netID, ok)
+	}
+
+	// 3. Manually register a verified netId=105 peer via POST /admin/peers/import (auto-routed by netId).
+	dedPeer, dedPeerRaw := buildSignedTestRouterInfo(t, 105, "VTLS", "203.0.113.55", 443, map[string]string{
+		"dv":  "1",
+		"pk":  foundation.EncodeI2PBase64(make([]byte, 32)),
+		"sb":  "0f",
+		"sc":  "1",
+		"sid": "cafebabe00112233",
+		"sni": "swcdn.apple.com",
+		"v":   "1",
+	})
+	reqImport := newLoopbackAdminReq(http.MethodPost, "/admin/peers/import", bytes.NewReader(dedPeerRaw))
+	reqImport.Header.Set("Authorization", "Bearer admin-secret-token-12345")
+	reqImport.Header.Set("Content-Type", "application/octet-stream")
+	recImport := httptest.NewRecorder()
+	admin.ServeHTTP(recImport, reqImport)
+	if recImport.Code != http.StatusOK {
+		t.Fatalf("POST /admin/peers/import status=%d body=%s", recImport.Code, recImport.Body.String())
+	}
+	var importResp adminImportResponse
+	if err := json.NewDecoder(recImport.Body).Decode(&importResp); err != nil {
+		t.Fatal(err)
+	}
+	if importResp.Count != 1 || importResp.Imported[0].NetworkID != 105 {
+		t.Fatalf("admin import response = %+v", importResp)
+	}
+
+	// 4. Verify the dedicated SU3 archive was immediately packaged and served on /i2pseeds.su3?netid=105.
+	recSU3 := httptest.NewRecorder()
+	srv.ServeHTTP(recSU3, httptest.NewRequest(http.MethodGet, "/i2pseeds.su3?netid=105", nil))
+	if recSU3.Code != http.StatusOK {
+		t.Fatalf("GET /i2pseeds.su3?netid=105 after admin import status=%d", recSU3.Code)
+	}
+	peersInArchive, _, inspectErr := InspectSU3Archive(recSU3.Body.Bytes())
+	if inspectErr != nil || peersInArchive < 1 {
+		t.Fatalf("InspectSU3Archive(net 105) = %d, err=%v", peersInArchive, inspectErr)
+	}
+
+	// 5. Verify GET /admin/peers?netid=105 lists the imported peer and JSON export by hash returns its bytes.
+	reqList := newLoopbackAdminReq(http.MethodGet, "/admin/peers?netid=105", nil)
+	reqList.Header.Set("Authorization", "Bearer admin-secret-token-12345")
+	recList := httptest.NewRecorder()
+	admin.ServeHTTP(recList, reqList)
+	var listResp adminPeersResponse
+	if err := json.NewDecoder(recList.Body).Decode(&listResp); err != nil {
+		t.Fatal(err)
+	}
+	if recList.Code != http.StatusOK || listResp.Count != 1 {
+		t.Fatalf("GET /admin/peers?netid=105 = %+v (status %d)", listResp, recList.Code)
+	}
+
+	peerHash := dedPeer.Hash()
+	reqPeerJSON := newLoopbackAdminReq(http.MethodGet, "/admin/router-info?netid=105&format=json&hash="+foundation.B32(peerHash), nil)
+	reqPeerJSON.Header.Set("Authorization", "Bearer admin-secret-token-12345")
+	recPeerJSON := httptest.NewRecorder()
+	admin.ServeHTTP(recPeerJSON, reqPeerJSON)
+	var peerJSON adminRouterInfoResponse
+	if err := json.NewDecoder(recPeerJSON.Body).Decode(&peerJSON); err != nil {
+		t.Fatal(err)
+	}
+	decodedPeer, err := base64.StdEncoding.DecodeString(peerJSON.RouterInfoBase64)
+	if err != nil || !bytes.Equal(decodedPeer, dedPeerRaw) {
+		t.Fatalf("admin peer JSON export mismatch: status=%d err=%v", recPeerJSON.Code, err)
+	}
+
+	// 6. Verify public /stats still has zero dedicated leakage.
+	recStats := httptest.NewRecorder()
+	srv.ServeHTTP(recStats, httptest.NewRequest(http.MethodGet, "/stats", nil))
+	if strings.Contains(recStats.Body.String(), "cafebabe00112233") || strings.Contains(recStats.Body.String(), "203.0.113.55") {
+		t.Fatalf("public /stats leaked dedicated admin-imported peer")
 	}
 }

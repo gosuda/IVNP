@@ -14,6 +14,7 @@ const (
 	actionOutcomeOK       = "ok"
 	actionOutcomeError    = "error"
 	actionReseed          = "reseed"
+	actionImportPeer      = "import-peer"
 	actionProbe           = "probe"
 	actionRestart         = "restart"
 	actionConfig          = "config"

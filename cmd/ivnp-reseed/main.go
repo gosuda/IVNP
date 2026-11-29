@@ -31,6 +31,7 @@ import (
 	"filippo.io/keygen"
 	"golang.org/x/crypto/argon2"
 	"golang.org/x/crypto/hkdf"
+	"gosuda.org/ivnp/dataplane"
 	"gosuda.org/ivnp/node"
 	"gosuda.org/ivnp/state"
 )
@@ -58,6 +59,18 @@ func envOr(key, fallback string) string {
 	return fallback
 }
 
+func envBoolOr(key string, fallback bool) bool {
+	v := strings.TrimSpace(strings.ToLower(os.Getenv(key)))
+	switch v {
+	case "1", "true", "yes", "on":
+		return true
+	case "0", "false", "no", "off":
+		return false
+	default:
+		return fallback
+	}
+}
+
 func main() {
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
 }
@@ -77,6 +90,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 	netID := flags.Uint("netid", 2, "I2P network ID")
 	dedicatedNetIDsFlag := flags.String("dedicated-netids", envOr("RESEED_DEDICATED_NETIDS", ""), "comma-separated dedicated IVNP network IDs (1..255, != 2) co-served on /i2pseeds.su3?netid=<id> and /net/<id>/i2pseeds.su3 without leaking to public endpoints")
 	dedicatedSeedDir := flags.String("dedicated-seed-dir", envOr("RESEED_DEDICATED_SEED_DIR", ""), "directory containing per-network net-<id>/*.dat RouterInfo seed files for dedicated IVNP networks (default <data-dir>/dedicated-seeds)")
+	dedicatedCrawl := flags.Bool("dedicated-crawl", envBoolOr("RESEED_DEDICATED_CRAWL", true), "run isolated embedded floodfill crawler router(s) for -dedicated-netids sharing -router-port via SharedPortMux (env RESEED_DEDICATED_CRAWL; disabled when -no-router is set)")
+	adminListen := flags.String("admin-listen", envOr("RESEED_ADMIN_LISTEN", ""), "separate authenticated HTTP admin address for manual peer import and RouterInfo export (e.g. 127.0.0.1:8081; disabled when empty)")
+	adminToken := flags.String("admin-token", envOr("RESEED_ADMIN_TOKEN", ""), "Bearer token for -admin-listen (required >= 16 bytes for non-loopback addresses; env RESEED_ADMIN_TOKEN)")
 	signerID := flags.String("signer-id", envOr("RESEED_SIGNER_ID", "reseed@ivnp.network"), "SU3 signer common name (env RESEED_SIGNER_ID)")
 	seedPhraseFlag := flags.String("seed-phrase", "", "deterministic RSA-4096 signing key seed phrase; prefer env "+seedPhraseEnv+" so the phrase stays out of process arguments")
 	routerPort := flags.Int("router-port", 0, "port for embedded router NTCP2/SSU2 transports (default 0 for random/ephemeral)")
@@ -113,6 +129,12 @@ func run(args []string, stdout, stderr io.Writer) int {
 	if *pprofAddr != "" {
 		if err := validatePprofAddr(*pprofAddr); err != nil {
 			fmt.Fprintln(stderr, "ivnp-reseed:", err)
+			return 2
+		}
+	}
+	if *adminListen != "" {
+		if _, _, adminErr := validateReseedAdminPolicy(*adminListen, *adminToken); adminErr != nil {
+			fmt.Fprintln(stderr, "ivnp-reseed:", adminErr)
 			return 2
 		}
 	}
@@ -215,28 +237,49 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	server.SetSigningMaterial(certPEM, pubKeyPEM)
-	refreshDedicatedNetworks(*dataDir, resolvedDedicatedSeedDir, dedicatedNetIDs, *signerID, rsaPrivKey, server, logger)
 
 	logger.Info("initialized signing keys",
 		"su3_signer", *signerID,
 		"cert_path", certPath,
 	)
 
-	var routerSubsystem *node.Subsystem
+	var (
+		advertisedHost string
+		advertisedPort int
+		sharedMux      *dataplane.RouterSharedPortMux
+	)
 	if !*noRouter {
-		logger.Info("starting embedded IVNP router in floodfill mode (tainted state)...")
-		advertisedHost, advertisedPort, advErr := resolveAdvertisedEndpoint(*routerAdvertiseHost, *routerAdvertisePort, *routerPort, logger)
+		var advErr error
+		advertisedHost, advertisedPort, advErr = resolveAdvertisedEndpoint(*routerAdvertiseHost, *routerAdvertisePort, *routerPort, logger)
 		if advErr != nil {
 			logger.Error("invalid advertised endpoint", "error", advErr)
 			return 2
 		}
+		if *dedicatedCrawl && len(dedicatedNetIDs) > 0 {
+			sharedMux = dataplane.RouterNewSharedPortMux(nil)
+		}
+	}
+
+	var routerSubsystem *node.Subsystem
+	if !*noRouter {
+		logger.Info("starting embedded IVNP router in floodfill mode (tainted state)...")
 		routerCfg := configureActiveClientRouter(*dataDir, *tempDir, uint8(*netID), *routerPort, advertisedHost, advertisedPort)
-		subsystem, routerErr := node.NewSubsystem(routerCfg, node.Options{
+		if sharedMux != nil {
+			routerCfg.NTCP2.SharePort = true
+			routerCfg.NTCP2.ShareGroup = sharedReseedPortGroup
+			routerCfg.SSU2.SharePort = true
+			routerCfg.SSU2.ShareGroup = sharedReseedPortGroup
+		}
+		routerOpts := node.Options{
 			Logger:                    logger,
 			TaintedCopy:               true,
 			DisableClientDestinations: true,
 			RouterLimit:               MaxStorePeers,
-		})
+		}
+		if sharedMux != nil {
+			routerOpts.SocketRuntime = sharedMux
+		}
+		subsystem, routerErr := node.NewSubsystem(routerCfg, routerOpts)
 		if routerErr != nil {
 			logger.Error("failed to initialize embedded router", "error", routerErr)
 			return 1
@@ -256,6 +299,44 @@ func run(args []string, stdout, stderr io.Writer) int {
 			logger.Warn("failed to read embedded router status", "error", statusErr)
 		}
 		logger.Info("embedded router started successfully", "router_hash", clientStatus.RouterHash)
+	}
+
+	dedicatedRunners := make(map[uint8]*DedicatedNetworkRunner, len(dedicatedNetIDs))
+	for _, id := range dedicatedNetIDs {
+		runnerCfg := DedicatedRunnerConfig{
+			NetID:          id,
+			DataDir:        *dataDir,
+			TempDir:        *tempDir,
+			SeedDir:        resolvedDedicatedSeedDir,
+			SignerID:       *signerID,
+			PrivKey:        rsaPrivKey,
+			Server:         server,
+			Logger:         logger,
+			CrawlEnabled:   !*noRouter && *dedicatedCrawl,
+			RouterPort:     *routerPort,
+			AdvertisedHost: advertisedHost,
+			AdvertisedPort: advertisedPort,
+		}
+		if sharedMux != nil {
+			runnerCfg.SocketRuntime = sharedMux
+			runnerCfg.SharePortGroup = sharedReseedPortGroup
+		}
+		runner, runnerErr := NewDedicatedNetworkRunner(runnerCfg)
+		if runnerErr != nil {
+			logger.Error("failed to initialize dedicated network runner", "netid", id, "error", runnerErr)
+			return 1
+		}
+		if startErr := runner.Start(ctx); startErr != nil {
+			logger.Error("failed to start dedicated network runner", "netid", id, "error", startErr)
+			_ = runner.Close()
+			return 1
+		}
+		dedicatedRunners[id] = runner
+		defer func(r *DedicatedNetworkRunner) {
+			if closeErr := r.Close(); closeErr != nil {
+				logger.Error("dedicated network runner cleanup failed", "netid", r.cfg.NetID, "error", closeErr)
+			}
+		}(runner)
 	}
 
 	var probeRunning atomic.Int32
@@ -314,6 +395,12 @@ func run(args []string, stdout, stderr io.Writer) int {
 			_ = routerSubsystem.TriggerTunnelProbe(crawlCtx)
 			if store.Len() < 150 {
 				_, _ = routerSubsystem.TriggerReseed(crawlCtx)
+			}
+		}
+
+		for _, id := range dedicatedNetIDs {
+			if runner := dedicatedRunners[id]; runner != nil {
+				runner.CrawlStep(crawlCtx)
 			}
 		}
 
@@ -396,8 +483,36 @@ func run(args []string, stdout, stderr io.Writer) int {
 				"duration_ms", time.Since(start).Milliseconds(),
 			)
 		}
-		refreshDedicatedNetworks(*dataDir, resolvedDedicatedSeedDir, dedicatedNetIDs, *signerID, rsaPrivKey, server, logger)
+		for _, id := range dedicatedNetIDs {
+			if runner := dedicatedRunners[id]; runner != nil {
+				runner.Refresh(refreshCtx)
+			}
+		}
 		return nil
+	}
+
+	var adminHTTPServer *http.Server
+	if !*runOnce && *adminListen != "" {
+		adminHandler, adminErr := NewReseedAdminServer(ReseedAdminConfig{
+			ListenAddress:  *adminListen,
+			BearerToken:    *adminToken,
+			PrimaryNetID:   uint8(*netID),
+			PrimaryStore:   store,
+			PrimaryRouter:  routerSubsystem,
+			Dedicated:      dedicatedRunners,
+			TriggerPrimary: refreshPass,
+		})
+		if adminErr != nil {
+			logger.Error("failed to initialize reseed admin server", "error", adminErr)
+			return 2
+		}
+		adminHTTPServer = newAdminHTTPServer(*adminListen, adminHandler)
+		go func(s *http.Server) {
+			logger.Info("starting reseed admin HTTP server", "listen", s.Addr)
+			if srvErr := s.ListenAndServe(); srvErr != nil && srvErr != http.ErrServerClosed {
+				logger.Error("reseed admin HTTP server failed", "listen", s.Addr, "error", srvErr)
+			}
+		}(adminHTTPServer)
 	}
 
 	if err := refreshPass(ctx); err != nil {
@@ -435,6 +550,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 			shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
 			for _, s := range httpServers {
 				_ = s.Shutdown(shutdownCtx)
+			}
+			if adminHTTPServer != nil {
+				_ = adminHTTPServer.Shutdown(shutdownCtx)
 			}
 			if pprofServer != nil {
 				_ = pprofServer.Shutdown(shutdownCtx)

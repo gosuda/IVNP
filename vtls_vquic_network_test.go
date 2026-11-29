@@ -371,6 +371,7 @@ func TestOfficialIVNP105DualHomedSharedPortAndHappyEyeballs(t *testing.T) {
 	dualOfficialCfg := DefaultIVNPRouterConfig(
 		WithListenAddress(zero, zero),
 		WithAdvertisedAddress(zero, zero),
+		WithDisableReseed(),
 	)
 	dualOfficialCfg.Logger = logger
 	dualOfficialCfg.Networks[1].Profile = NetworkProfileDirect
@@ -426,6 +427,7 @@ func TestOfficialIVNP105DualHomedSharedPortAndHappyEyeballs(t *testing.T) {
 		primary := DefaultIVNPNetwork(
 			WithListenAddress(zero, zero),
 			WithAdvertisedAddress(zero, zero),
+			WithDisableReseed(),
 		)
 		primary.Profile = NetworkProfileDirect
 		primary.Exploratory = TunnelPoolConfig{

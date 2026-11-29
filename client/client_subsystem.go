@@ -28,6 +28,7 @@ type (
 	ClientSOCKS5Config = frontend.SOCKS5Config
 	ClientSOCKS5Proxy  = frontend.SOCKS5Proxy
 
+	ClientRouterPeerManager                  = frontend.RouterPeerManager
 	ClientStatusProvider                     = frontend.StatusProvider
 	RegistrationSigner                       = registration.Signer
 	SimpleAnonymousMessagingConfig           = sam.Config

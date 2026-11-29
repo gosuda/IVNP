@@ -608,11 +608,39 @@ func (f *destinationRuntimeFactory) create(name string, local *foundation.LocalD
 			return nil, err
 		}
 	}
+	localDelivery := func(message foundation.I2NPMessage) error { return f.service.HandleI2NP(message, f.now(), false) }
+	directPair := newDirectCircuitPair(
+		tunnelPolicy.Path.Mode,
+		owner,
+		f.localRouter,
+		f.tunnels,
+		localDelivery,
+		uint64(lifetime.Milliseconds()),
+		uint64(tunnelPolicy.RenewBefore.Milliseconds()),
+	)
+	if directPair != nil {
+		if ensureErr := directPair.Ensure(f.now()); ensureErr != nil {
+			directPair.Close()
+			return nil, ensureErr
+		}
+	}
+	releaseDirect := directPair != nil
+	defer func() {
+		if releaseDirect && directPair != nil {
+			directPair.Close()
+		}
+	}()
+	var directOutbound func(uint64) (tunnel.Entry, bool)
+	if directPair != nil {
+		directOutbound = directPair.OutboundEntry
+	}
 	sender, err := router.NewStreamingTunnelSender(router.StreamingTunnelSenderConfig{
 		Owner: owner, LocalRouter: f.localRouter, PrepareTunnel: f.prepareTunnel, AwaitControl: f.awaitControl,
 		Database: f.database, Requests: requests, Ratchet: ratchet, RemoteELS: remoteELS,
 		Tunnels: f.tunnels, Pool: pool, SeedRouterInfo: f.seedRouterInfo,
 		Now: f.now, NextID: randomMessageID, Limiter: txBandwidth, Metrics: f.metrics, Logger: f.logger,
+		PathPolicy: tunnelPolicy.Path, DirectOutbound: directOutbound, HasSession: f.connected,
+		DirectByDefault: tunnelPolicy.Inbound.ZeroHop && tunnelPolicy.Outbound.ZeroHop,
 	})
 	if err != nil {
 		return nil, err
@@ -632,7 +660,7 @@ func (f *destinationRuntimeFactory) create(name string, local *foundation.LocalD
 		return nil, err
 	}
 	publisherConfig := netdb.LeaseSetPublisherConfig{
-		Local2: localLeaseSet, Database: f.database, InboundLeases: inboundLeaseSource{pool: pool}, Sender: muxLeaseSetSender{
+		Local2: localLeaseSet, Database: f.database, InboundLeases: inboundLeaseSource{pool: pool, direct: directPair}, Sender: muxLeaseSetSender{
 			sender: f.transport, tunnels: f.tunnels, pairs: maintainer, now: f.now,
 			staticKeyLookup:     tunnel.NewNetDBBuildStaticKeyLookup(f.database.Routers()),
 			seedReplyRouterInfo: f.seedRouterInfo,
@@ -671,7 +699,7 @@ func (f *destinationRuntimeFactory) create(name string, local *foundation.LocalD
 		},
 	}
 
-	runtime = &destinationRuntime{name: name, local: local, ratchet: ratchet, pool: pool, profiles: profiles, build: build, maintainer: maintainer, health: health, requests: requests, publisher: published, tunnels: f.tunnels, sender: sender, bandwidth: txBandwidth, rxBandwidth: rxBandwidth, now: f.now}
+	runtime = &destinationRuntime{name: name, local: local, ratchet: ratchet, pool: pool, direct: directPair, profiles: profiles, build: build, maintainer: maintainer, health: health, requests: requests, publisher: published, tunnels: f.tunnels, sender: sender, bandwidth: txBandwidth, rxBandwidth: rxBandwidth, now: f.now}
 	runtime.requestPath = requestPath
 	runtime.unregister = append(runtime.unregister,
 		f.buildReplies.register(build),
@@ -705,7 +733,7 @@ func (f *destinationRuntimeFactory) create(name string, local *foundation.LocalD
 	}
 	runtime.session = session
 	releaseDestination, releaseRatchet = false, false
-	releaseBuild, releaseSender = false, false
+	releaseBuild, releaseSender, releaseDirect = false, false, false
 	releaseMaintainer, releaseHealth, releaseRequests = false, false, false
 	return runtime, nil
 }
@@ -726,6 +754,21 @@ func validateDestinationTunnels(policy destination.TunnelPoolConfig) error {
 		if !validBackup || direction.Count+direction.Backup > 16 {
 			return tunnel.ErrPairedMaintenanceConfig
 		}
+	}
+	switch policy.Path.Mode {
+	case destination.PathRelayed:
+		if policy.Path.FallbackDelay != 0 || policy.Path.FailureTTL != 0 {
+			return tunnel.ErrPairedMaintenanceConfig
+		}
+	case destination.PathDirectFirst, destination.PathDirectOutbound:
+		invalidPathTiming := policy.Inbound.ZeroHop ||
+			policy.Path.FallbackDelay < 0 || policy.Path.FallbackDelay > 30*time.Second ||
+			policy.Path.FailureTTL < 0 || policy.Path.FailureTTL > time.Hour
+		if invalidPathTiming {
+			return tunnel.ErrPairedMaintenanceConfig
+		}
+	default:
+		return tunnel.ErrPairedMaintenanceConfig
 	}
 	if policy.RenewBefore < time.Second || policy.RenewBefore >= 10*time.Minute {
 		return tunnel.ErrPairedMaintenanceConfig

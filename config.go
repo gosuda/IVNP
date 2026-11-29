@@ -117,11 +117,22 @@ type BootstrapConfig struct {
 
 type TunnelPoolConfig = destination.TunnelPoolConfig
 type TunnelDirectionConfig = destination.TunnelDirectionConfig
+type PathMode = destination.PathMode
+type PathPolicy = destination.PathPolicy
+type ConnectionPath = destination.ConnectionPath
 type BandwidthLimit = destination.BandwidthLimit
 type RemoteAuthKind = destination.RemoteAuthKind
 type RemoteLeaseSetAccess = destination.RemoteLeaseSetAccess
 
 const (
+	PathRelayed        = destination.PathRelayed
+	PathDirectFirst    = destination.PathDirectFirst
+	PathDirectOutbound = destination.PathDirectOutbound
+
+	ConnectionPathUnknown = destination.ConnectionPathUnknown
+	ConnectionPathDirect  = destination.ConnectionPathDirect
+	ConnectionPathRelayed = destination.ConnectionPathRelayed
+
 	RemoteAuthNone = destination.RemoteAuthNone
 	RemoteAuthDH   = destination.RemoteAuthDH
 	RemoteAuthPSK  = destination.RemoteAuthPSK
@@ -200,19 +211,192 @@ func DefaultRouterConfig() RouterConfig {
 	}
 }
 
-func DefaultDestinationConfig() DestinationConfig {
-	return DestinationConfig{Policy: DestinationPolicy{Kind: DestinationPublicLS2}, Tunnels: defaultTunnelPool(2), PacketQueue: PacketQueueConfig{MaxPackets: 64, MaxBytes: 1 << 20}}
+// DestinationOption configures a DestinationConfig.
+type DestinationOption func(*DestinationConfig)
+
+func applyDestinationOptions(cfg DestinationConfig, opts []DestinationOption) DestinationConfig {
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	return cfg
+}
+
+// With returns a copy of c with opts applied in order.
+func (c DestinationConfig) With(opts ...DestinationOption) DestinationConfig {
+	if c.NetworkTunnels != nil {
+		cloned := make(map[string]TunnelPoolConfig, len(c.NetworkTunnels))
+		for k, v := range c.NetworkTunnels {
+			cloned[k] = v
+		}
+		c.NetworkTunnels = cloned
+	}
+	return applyDestinationOptions(c, opts)
+}
+
+func applyDirectionHops(dir *TunnelDirectionConfig, hops int) {
+	if hops == 0 {
+		dir.Hops = 0
+		dir.ZeroHop = true
+		return
+	}
+	dir.Hops = hops
+	dir.ZeroHop = false
+}
+
+func ensureNetworkTunnels(c *DestinationConfig) {
+	if c.NetworkTunnels == nil {
+		c.NetworkTunnels = make(map[string]TunnelPoolConfig)
+	}
+}
+
+func pathPolicyWithDelay(mode PathMode, delay []time.Duration) PathPolicy {
+	policy := PathPolicy{Mode: mode}
+	if len(delay) > 0 {
+		policy.FallbackDelay = delay[0]
+	}
+	return policy
+}
+
+// WithHops sets the inbound and outbound tunnel hop counts on Tunnels.
+// A hop count of 0 selects a 0-hop tunnel; values 1..7 select relayed hops.
+// Unspecified pool counts and renewal timing inherit profile defaults.
+func WithHops(inbound, outbound int) DestinationOption {
+	return func(c *DestinationConfig) {
+		applyDirectionHops(&c.Tunnels.Inbound, inbound)
+		applyDirectionHops(&c.Tunnels.Outbound, outbound)
+	}
+}
+
+// WithNetworkHops overrides inbound and outbound hop counts for a single bound
+// network without affecting other networks on the same destination.
+func WithNetworkHops(network string, inbound, outbound int) DestinationOption {
+	return func(c *DestinationConfig) {
+		ensureNetworkTunnels(c)
+		pool := c.NetworkTunnels[network]
+		applyDirectionHops(&pool.Inbound, inbound)
+		applyDirectionHops(&pool.Outbound, outbound)
+		c.NetworkTunnels[network] = pool
+	}
+}
+
+// WithPathPolicy configures the path policy on Tunnels across bound networks.
+func WithPathPolicy(policy PathPolicy) DestinationOption {
+	return func(c *DestinationConfig) {
+		c.Tunnels.Path = policy
+	}
+}
+
+// WithNetworkPathPolicy configures the path policy for a single bound network.
+func WithNetworkPathPolicy(network string, policy PathPolicy) DestinationOption {
+	return func(c *DestinationConfig) {
+		ensureNetworkTunnels(c)
+		pool := c.NetworkTunnels[network]
+		pool.Path = policy
+		c.NetworkTunnels[network] = pool
+	}
+}
+
+// WithDirectFirst enables PathDirectFirst: the destination publishes a 0-hop
+// direct lease ahead of its relayed leases and dials 0-hop direct first with
+// Happy Eyeballs fallback to its relayed path.
+func WithDirectFirst(delay ...time.Duration) DestinationOption {
+	return WithPathPolicy(pathPolicyWithDelay(PathDirectFirst, delay))
+}
+
+// WithDirectFirstOn enables PathDirectFirst on a single bound network.
+func WithDirectFirstOn(network string, delay ...time.Duration) DestinationOption {
+	return WithNetworkPathPolicy(network, pathPolicyWithDelay(PathDirectFirst, delay))
+}
+
+// WithDirectOutbound enables PathDirectOutbound: the destination publishes
+// only relayed inbound leases while dialing 0-hop direct first with Happy
+// Eyeballs fallback when the remote peer publishes a reachable direct lease.
+func WithDirectOutbound(delay ...time.Duration) DestinationOption {
+	return WithPathPolicy(pathPolicyWithDelay(PathDirectOutbound, delay))
+}
+
+// WithDirectOutboundOn enables PathDirectOutbound on a single bound network.
+func WithDirectOutboundOn(network string, delay ...time.Duration) DestinationOption {
+	return WithNetworkPathPolicy(network, pathPolicyWithDelay(PathDirectOutbound, delay))
+}
+
+// WithDestinationNetworks binds the destination to the listed network names in
+// preference order.
+func WithDestinationNetworks(names ...string) DestinationOption {
+	return func(c *DestinationConfig) {
+		c.Networks = append([]string(nil), names...)
+	}
+}
+
+// WithDestinationTunnels replaces the destination's Tunnels configuration.
+func WithDestinationTunnels(pool TunnelPoolConfig) DestinationOption {
+	return func(c *DestinationConfig) {
+		c.Tunnels = pool
+	}
+}
+
+// WithDestinationBandwidthLimit sets a per-destination TX/RX byte shaping limit.
+func WithDestinationBandwidthLimit(limit BandwidthLimit) DestinationOption {
+	return func(c *DestinationConfig) {
+		copied := limit
+		c.Bandwidth = &copied
+	}
+}
+
+// WithDestinationDialPolicy configures multi-network dial orchestration.
+func WithDestinationDialPolicy(policy DialPolicy) DestinationOption {
+	return func(c *DestinationConfig) {
+		c.DialPolicy = policy
+	}
+}
+
+// WithDestinationDialOnly keeps the signed LeaseSet2 strictly local without
+// publishing it to remote floodfills.
+func WithDestinationDialOnly() DestinationOption {
+	return func(c *DestinationConfig) {
+		c.DialOnly = true
+	}
+}
+
+// WithEncryptedLeaseSetDH configures EncryptedLeaseSet2 publication authorized
+// by the listed client X25519 public keys.
+func WithEncryptedLeaseSetDH(clientPubKeys ...[32]byte) DestinationOption {
+	return func(c *DestinationConfig) {
+		c.Policy.Kind = DestinationEncryptedDH
+		c.Policy.DHClients = append([][32]byte(nil), clientPubKeys...)
+		c.Policy.PSKClients = nil
+	}
+}
+
+// WithEncryptedLeaseSetPSK configures EncryptedLeaseSet2 publication authorized
+// by the listed client pre-shared keys.
+func WithEncryptedLeaseSetPSK(clientPSKs ...[32]byte) DestinationOption {
+	return func(c *DestinationConfig) {
+		c.Policy.Kind = DestinationEncryptedPSK
+		c.Policy.PSKClients = append([][32]byte(nil), clientPSKs...)
+		c.Policy.DHClients = nil
+	}
+}
+
+func DefaultDestinationConfig(opts ...DestinationOption) DestinationConfig {
+	return applyDestinationOptions(DestinationConfig{
+		Policy:      DestinationPolicy{Kind: DestinationPublicLS2},
+		Tunnels:     defaultTunnelPool(2),
+		PacketQueue: PacketQueueConfig{MaxPackets: 64, MaxBytes: 1 << 20},
+	}, opts)
 }
 
 // DedicatedDestinationConfig returns destination defaults tuned for dedicated
 // overlay networks (1-hop client tunnels, 2 active tunnels per direction).
-func DedicatedDestinationConfig() DestinationConfig {
+func DedicatedDestinationConfig(opts ...DestinationOption) DestinationConfig {
 	direction := TunnelDirectionConfig{Hops: 1, Count: 2}
-	return DestinationConfig{
+	return applyDestinationOptions(DestinationConfig{
 		Policy:      DestinationPolicy{Kind: DestinationPublicLS2},
 		Tunnels:     TunnelPoolConfig{Inbound: direction, Outbound: direction, RenewBefore: 180 * time.Second},
 		PacketQueue: PacketQueueConfig{MaxPackets: 64, MaxBytes: 1 << 20},
-	}
+	}, opts)
 }
 
 // IVNPDestinationConfig returns destination defaults for the official dual-homed
@@ -221,32 +405,32 @@ func DedicatedDestinationConfig() DestinationConfig {
 // network (ReadyAnyNetwork) and racing dials with Happy Eyeballs (ivnp_net
 // first, i2p hedged after DefaultHappyEyeballsDelay). Each network inherits
 // its profile's tunnel pool automatically (1-hop on ivnp_net, 3-hop on i2p).
-func IVNPDestinationConfig() DestinationConfig {
-	return DestinationConfig{
+func IVNPDestinationConfig(opts ...DestinationOption) DestinationConfig {
+	return applyDestinationOptions(DestinationConfig{
 		Policy:      DestinationPolicy{Kind: DestinationPublicLS2},
 		ReadyMode:   ReadyAnyNetwork,
 		Networks:    []string{NetworkNameIVNP, NetworkNamePublicI2P},
 		DialPolicy:  DialPolicy{Strategy: DialHappyEyeballs, FallbackDelay: DefaultHappyEyeballsDelay},
 		PacketQueue: PacketQueueConfig{MaxPackets: 64, MaxBytes: 1 << 20},
-	}
+	}, opts)
 }
 
 // DirectDestinationConfig returns destination defaults tuned for low-latency
 // direct meshes (0-hop client tunnels, 1 active and 1 backup tunnel per direction).
-func DirectDestinationConfig() DestinationConfig {
+func DirectDestinationConfig(opts ...DestinationOption) DestinationConfig {
 	direction := TunnelDirectionConfig{ZeroHop: true, Count: 1, Backup: 1}
-	return DestinationConfig{
+	return applyDestinationOptions(DestinationConfig{
 		Policy:      DestinationPolicy{Kind: DestinationPublicLS2},
 		Tunnels:     TunnelPoolConfig{Inbound: direction, Outbound: direction, RenewBefore: 180 * time.Second},
 		PacketQueue: PacketQueueConfig{MaxPackets: 64, MaxBytes: 1 << 20},
-	}
+	}, opts)
 }
 
 // ClientDestinationConfig returns destination defaults tuned for client-only
 // end-user applications (asymmetric 0-hop outbound / 1-hop inbound tunnels,
 // 1 active and 1 backup tunnel per direction).
-func ClientDestinationConfig() DestinationConfig {
-	return DestinationConfig{
+func ClientDestinationConfig(opts ...DestinationOption) DestinationConfig {
+	return applyDestinationOptions(DestinationConfig{
 		Policy: DestinationPolicy{Kind: DestinationPublicLS2},
 		Tunnels: TunnelPoolConfig{
 			Inbound:     TunnelDirectionConfig{Hops: 1, Count: 1, Backup: 1},
@@ -254,7 +438,7 @@ func ClientDestinationConfig() DestinationConfig {
 			RenewBefore: 180 * time.Second,
 		},
 		PacketQueue: PacketQueueConfig{MaxPackets: 64, MaxBytes: 1 << 20},
-	}
+	}, opts)
 }
 
 func defaultDestinationTunnelsForProfile(profile NetworkProfile) TunnelPoolConfig {
@@ -280,6 +464,78 @@ func defaultTunnelPool(count int) TunnelPoolConfig {
 	return TunnelPoolConfig{Inbound: direction, Outbound: direction, RenewBefore: 210 * time.Second}
 }
 
+const (
+	maxPathFallbackDelay = 30 * time.Second
+	maxPathFailureTTL    = time.Hour
+)
+
+func isPartialTunnelPool(pool TunnelPoolConfig) bool {
+	return pool.Inbound.Count == 0 &&
+		pool.Outbound.Count == 0 &&
+		pool.Inbound.Backup == 0 &&
+		pool.Outbound.Backup == 0 &&
+		pool.RenewBefore == 0 &&
+		pool.BuildPendingCapacity == 0
+}
+
+func mergeDirectionOverride(base, override TunnelDirectionConfig) TunnelDirectionConfig {
+	if override == (TunnelDirectionConfig{}) {
+		return base
+	}
+	merged := base
+	merged.Hops = override.Hops
+	merged.ZeroHop = override.ZeroHop
+	return merged
+}
+
+func resolveTunnelPool(base, override TunnelPoolConfig, explicitMapEntry bool) TunnelPoolConfig {
+	if override == (TunnelPoolConfig{}) {
+		if explicitMapEntry {
+			merged := base
+			merged.Path = PathPolicy{}
+			return merged
+		}
+		return base
+	}
+	if !isPartialTunnelPool(override) {
+		return override
+	}
+	merged := base
+	merged.Inbound = mergeDirectionOverride(base.Inbound, override.Inbound)
+	merged.Outbound = mergeDirectionOverride(base.Outbound, override.Outbound)
+	if override.Path != (PathPolicy{}) {
+		merged.Path = override.Path
+	}
+	return merged
+}
+
+func validatePathPolicy(field string, pool TunnelPoolConfig) error {
+	policy := pool.Path
+	switch policy.Mode {
+	case PathRelayed:
+		if policy.FallbackDelay != 0 {
+			return invalidConfig(field + ".Path.FallbackDelay")
+		}
+		if policy.FailureTTL != 0 {
+			return invalidConfig(field + ".Path.FailureTTL")
+		}
+		return nil
+	case PathDirectFirst, PathDirectOutbound:
+		if pool.Inbound.ZeroHop {
+			return invalidConfig(field + ".Path.Mode")
+		}
+		if policy.FallbackDelay < 0 || policy.FallbackDelay > maxPathFallbackDelay {
+			return invalidConfig(field + ".Path.FallbackDelay")
+		}
+		if policy.FailureTTL < 0 || policy.FailureTTL > maxPathFailureTTL {
+			return invalidConfig(field + ".Path.FailureTTL")
+		}
+		return nil
+	default:
+		return invalidConfig(field + ".Path.Mode")
+	}
+}
+
 func validateTunnelPool(field string, pool TunnelPoolConfig) error {
 	for _, direction := range []struct {
 		name   string
@@ -298,6 +554,9 @@ func validateTunnelPool(field string, pool TunnelPoolConfig) error {
 		if direction.config.Backup < 0 || direction.config.Backup > 15 || direction.config.Backup > 16-direction.config.Count {
 			return invalidConfig(prefix + ".Backup")
 		}
+	}
+	if err := validatePathPolicy(field, pool); err != nil {
+		return err
 	}
 	if pool.RenewBefore < time.Second || pool.RenewBefore >= 10*time.Minute {
 		return invalidConfig(field + ".RenewBefore")
@@ -446,7 +705,8 @@ func destinationSpec(cfg DestinationConfig) (destination.DestinationSpec, error)
 		return destination.DestinationSpec{}, invalidConfig("ReadyMode")
 	}
 	if cfg.Tunnels != (TunnelPoolConfig{}) {
-		if err := validateTunnelPool("Tunnels", cfg.Tunnels); err != nil {
+		resolved := resolveTunnelPool(DefaultDestinationConfig().Tunnels, cfg.Tunnels, false)
+		if err := validateTunnelPool("Tunnels", resolved); err != nil {
 			return destination.DestinationSpec{}, err
 		}
 	}

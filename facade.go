@@ -317,22 +317,22 @@ func (r *Router) NewDestination(ctx context.Context, cfg DestinationConfig) (*De
 	}
 	perNetPools := make(map[string]TunnelPoolConfig, len(nets))
 	for _, name := range nets {
-		var pool TunnelPoolConfig
+		base := defaultDestinationTunnelsForProfile(r.networkProfiles[name])
+		pool := base
 		field := "Tunnels"
+		if cfg.Tunnels != (TunnelPoolConfig{}) {
+			pool = resolveTunnelPool(base, cfg.Tunnels, false)
+		}
 		if override, ok := cfg.NetworkTunnels[name]; ok {
-			pool = override
+			pool = resolveTunnelPool(pool, override, true)
 			field = "NetworkTunnels[" + name + "]"
-		} else if cfg.Tunnels != (TunnelPoolConfig{}) {
-			pool = cfg.Tunnels
-		} else {
-			pool = defaultDestinationTunnelsForProfile(r.networkProfiles[name])
 		}
 		if err := validateTunnelPool(field, pool); err != nil {
 			return nil, err
 		}
 		profile := r.networkProfiles[name]
 		isPublic := profile == "" || profile == NetworkProfilePublic || r.networkIDs[name] == NetworkIDPublicI2P
-		usesZeroHop := pool.Inbound.ZeroHop || pool.Outbound.ZeroHop
+		usesZeroHop := pool.Inbound.ZeroHop || pool.Outbound.ZeroHop || pool.Path.Mode != PathRelayed
 		if isPublic && !r.allowZeroHopPublic[name] && usesZeroHop {
 			return nil, invalidConfig(field)
 		}

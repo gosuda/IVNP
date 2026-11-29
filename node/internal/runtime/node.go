@@ -159,7 +159,7 @@ func New(cfg state.ConfigurationOperating, options Options) (*Daemon, error) {
 	if cfg.Control.Enabled {
 		d.control, err = client.ClientNewControl(client.ClientControlConfig{
 			ListenAddress: cfg.Control.Address.String(), AllowRemote: true, BearerToken: cfg.Control.BearerToken,
-			MaxConnections: cfg.Control.MaxConnections, Status: d, Catalog: d, Listen: listener.Listen, PanicReporter: reporter,
+			MaxConnections: cfg.Control.MaxConnections, Status: d, Catalog: d, RouterPeers: d, Listen: listener.Listen, PanicReporter: reporter,
 		})
 		if err != nil {
 			return nil, err

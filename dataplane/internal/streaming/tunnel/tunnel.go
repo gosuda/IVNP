@@ -111,6 +111,36 @@ type HandshakeFeedback interface {
 	NoResponse()
 }
 
+// HandshakePathProvider is an optional interface implemented by HandshakeFeedback
+// instances that report whether the route is direct (0-hop) or relayed.
+type HandshakePathProvider interface {
+	ConnectionPath() destination.ConnectionPath
+}
+
+// CancelableHandshakeFeedback is an optional interface implemented by probe
+// HandshakeFeedback instances that hold transient probe routes requiring
+// cleanup when a handshake is cancelled or loses a Happy Eyeballs race.
+type CancelableHandshakeFeedback interface {
+	Cancel()
+}
+
+// DirectFallbackPlan describes a two-leg Happy Eyeballs dial plan returned by
+// DirectFallbackDialer. Primary is dialed at t=0; Fallback starts after
+// FallbackDelay (or immediately if Primary fails synchronously). A nil Fallback
+// runs Primary as a standard single-leg dial.
+type DirectFallbackPlan struct {
+	Primary       HandshakeFeedback
+	Fallback      HandshakeFeedback
+	FallbackDelay time.Duration
+}
+
+// DirectFallbackDialer is an optional capability interface on HandshakeObserver
+// that supplies primary (direct 0-hop) and fallback (relayed) probe routes for
+// Happy Eyeballs racing within a single streaming dial.
+type DirectFallbackDialer interface {
+	PrepareDirectFallback(context.Context, foundation.Hash) (DirectFallbackPlan, error)
+}
+
 // HandshakeObserver prepares the first-stream route in the dial goroutine,
 // before a delivery worker admits the SYN. Established streams use Sender.
 type HandshakeObserver interface {
@@ -450,7 +480,87 @@ func (n *TunnelNetwork) DialStream(ctx context.Context, address string, localPor
 	return n.dialStream(ctx, address, localPort, true)
 }
 
-func (n *TunnelNetwork) dialStream(ctx context.Context, address string, localPort uint16, exclusive bool) (_ net.Conn, err error) {
+const defaultDirectFallbackDelay = 250 * time.Millisecond
+
+func feedbackConnectionPath(feedback HandshakeFeedback) destination.ConnectionPath {
+	if provider, ok := feedback.(HandshakePathProvider); ok {
+		return provider.ConnectionPath()
+	}
+	return destination.ConnectionPathUnknown
+}
+
+func cancelHandshakeFeedback(feedback HandshakeFeedback) {
+	if cancelable, ok := feedback.(CancelableHandshakeFeedback); ok {
+		cancelable.Cancel()
+	}
+}
+
+type raceHandshakeFeedback struct {
+	inner          HandshakeFeedback
+	claimed        *atomic.Bool
+	won            atomic.Bool
+	settled        atomic.Bool
+	failOnCancel   atomic.Bool
+	noResponseDone atomic.Bool
+}
+
+func (f *raceHandshakeFeedback) SendTunnel(ctx context.Context, delivery Delivery) error {
+	return f.inner.SendTunnel(ctx, delivery)
+}
+
+func (f *raceHandshakeFeedback) Established() {
+	if f.settled.Swap(true) {
+		return
+	}
+	if !f.claimed.Swap(true) {
+		f.won.Store(true)
+		f.inner.Established()
+		return
+	}
+	cancelHandshakeFeedback(f.inner)
+}
+
+func (f *raceHandshakeFeedback) NoResponse() {
+	if f.settled.Swap(true) {
+		return
+	}
+	if !f.noResponseDone.Swap(true) {
+		f.inner.NoResponse()
+	}
+}
+
+func (f *raceHandshakeFeedback) Cancel() {
+	if f.settled.Swap(true) {
+		return
+	}
+	if f.failOnCancel.Load() {
+		if !f.noResponseDone.Swap(true) {
+			f.inner.NoResponse()
+		}
+		return
+	}
+	cancelHandshakeFeedback(f.inner)
+}
+
+func (f *raceHandshakeFeedback) forceNoResponse() {
+	f.settled.Store(true)
+	if !f.noResponseDone.Swap(true) {
+		f.inner.NoResponse()
+	}
+}
+
+func (f *raceHandshakeFeedback) ConnectionPath() destination.ConnectionPath {
+	return feedbackConnectionPath(f.inner)
+}
+
+type dialLegOutcome struct {
+	primary bool
+	conn    *tunnelConn
+	race    *raceHandshakeFeedback
+	err     error
+}
+
+func (n *TunnelNetwork) dialStream(ctx context.Context, address string, localPort uint16, exclusive bool) (net.Conn, error) {
 	target, port, err := parsePeerAddress(address)
 	if err != nil {
 		return nil, err
@@ -462,19 +572,200 @@ func (n *TunnelNetwork) dialStream(ctx context.Context, address string, localPor
 	stopNetwork := context.AfterFunc(n.ctx, cancel)
 	defer stopNetwork()
 	defer cancel()
-	var feedback HandshakeFeedback
 	if !exclusive {
 		localPort = cmp.Or(localPort, n.sharedPort())
 	}
+	if dialer, ok := n.handshakeObserver.(DirectFallbackDialer); ok {
+		plan, planErr := dialer.PrepareDirectFallback(handshake, target)
+		if planErr != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return nil, planErr
+		}
+		if plan.Fallback != nil {
+			return n.dialDirectFallback(ctx, handshake, target, port, localPort, exclusive, plan)
+		}
+		return n.dialLeg(ctx, handshake, target, port, localPort, exclusive, plan.Primary)
+	}
+	var feedback HandshakeFeedback
+	if n.handshakeObserver != nil {
+		feedback, err = n.handshakeObserver.PrepareHandshake(handshake, target)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return nil, err
+		}
+	}
+	return n.dialLeg(ctx, handshake, target, port, localPort, exclusive, feedback)
+}
+
+func (n *TunnelNetwork) dialDirectFallback(
+	parentCtx, handshake context.Context,
+	target foundation.Hash,
+	port, localPort uint16,
+	exclusive bool,
+	plan DirectFallbackPlan,
+) (net.Conn, error) {
+	delay := cmp.Or(plan.FallbackDelay, defaultDirectFallbackDelay)
+	if exclusive && localPort != 0 {
+		return n.dialDirectFallbackSequential(parentCtx, handshake, target, port, localPort, delay, plan)
+	}
+	raceCtx, raceCancel := context.WithCancel(parentCtx)
+	stopNetwork := context.AfterFunc(n.ctx, raceCancel)
+	defer stopNetwork()
+	defer raceCancel()
+	legHandshake := raceCtx
+	var cancelDeadline context.CancelFunc
+	if deadline, ok := handshake.Deadline(); ok {
+		legHandshake, cancelDeadline = context.WithDeadline(raceCtx, deadline)
+		defer cancelDeadline()
+	}
+
+	var claimed atomic.Bool
+	primaryRace := &raceHandshakeFeedback{inner: plan.Primary, claimed: &claimed}
+	fallbackRace := &raceHandshakeFeedback{inner: plan.Fallback, claimed: &claimed}
+	results := make(chan dialLegOutcome, 2)
+	startLeg := func(primary bool, race *raceHandshakeFeedback) {
+		go func() {
+			conn, err := n.dialLeg(raceCtx, legHandshake, target, port, localPort, exclusive, race)
+			results <- dialLegOutcome{primary: primary, conn: conn, race: race, err: err}
+		}()
+	}
+
+	startLeg(true, primaryRace)
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+
+	launchedFallback := false
+	var first dialLegOutcome
+	select {
+	case first = <-results:
+		timer.Stop()
+		if first.err == nil && first.race.won.Load() {
+			fallbackRace.Cancel()
+			return first.conn, nil
+		}
+		if first.conn != nil {
+			first.conn.abort(true)
+		}
+		if parentCtx.Err() != nil {
+			fallbackRace.Cancel()
+			return nil, parentCtx.Err()
+		}
+		// Primary failed before FallbackDelay: start Fallback immediately.
+		conn, err := n.dialLeg(parentCtx, handshake, target, port, localPort, exclusive, fallbackRace)
+		if err == nil {
+			primaryRace.forceNoResponse()
+			return conn, nil
+		}
+		return nil, err
+	case <-timer.C:
+		launchedFallback = true
+		startLeg(false, fallbackRace)
+	}
+
+	remaining := 2
+	if !launchedFallback {
+		remaining = 1
+	}
+	return n.awaitDirectFallbackRace(parentCtx, results, remaining, raceCancel, primaryRace, fallbackRace)
+}
+
+func (n *TunnelNetwork) awaitDirectFallbackRace(
+	parentCtx context.Context,
+	results <-chan dialLegOutcome,
+	remaining int,
+	raceCancel context.CancelFunc,
+	primaryRace, fallbackRace *raceHandshakeFeedback,
+) (net.Conn, error) {
+	var primaryErr, fallbackErr error
+	var winner *tunnelConn
+	var winnerPrimary bool
+	for remaining > 0 {
+		outcome := <-results
+		remaining--
+		if outcome.err == nil && outcome.race.won.Load() && winner == nil {
+			winner = outcome.conn
+			winnerPrimary = outcome.primary
+			if !winnerPrimary {
+				primaryRace.failOnCancel.Store(true)
+			}
+			raceCancel()
+			continue
+		}
+		if outcome.conn != nil {
+			outcome.conn.abort(true)
+		}
+		if outcome.primary {
+			primaryErr = outcome.err
+		} else {
+			fallbackErr = outcome.err
+		}
+	}
+	if winner != nil {
+		if winnerPrimary {
+			fallbackRace.Cancel()
+		} else {
+			primaryRace.forceNoResponse()
+		}
+		return winner, nil
+	}
+	if err := parentCtx.Err(); err != nil {
+		return nil, err
+	}
+	if fallbackErr != nil {
+		return nil, fallbackErr
+	}
+	return nil, primaryErr
+}
+
+func (n *TunnelNetwork) dialDirectFallbackSequential(
+	parentCtx, handshake context.Context,
+	target foundation.Hash,
+	port, localPort uint16,
+	delay time.Duration,
+	plan DirectFallbackPlan,
+) (net.Conn, error) {
+	primaryCtx, primaryCancel := context.WithTimeout(handshake, delay)
+	conn, err := n.dialLeg(primaryCtx, primaryCtx, target, port, localPort, true, plan.Primary)
+	primaryCancel()
+	if err == nil {
+		cancelHandshakeFeedback(plan.Fallback)
+		return conn, nil
+	}
+	if parentCtx.Err() != nil {
+		cancelHandshakeFeedback(plan.Fallback)
+		return nil, parentCtx.Err()
+	}
+	fallbackConn, fallbackErr := n.dialLeg(parentCtx, handshake, target, port, localPort, true, plan.Fallback)
+	if fallbackErr == nil {
+		plan.Primary.NoResponse()
+		return fallbackConn, nil
+	}
+	return nil, fallbackErr
+}
+
+func (n *TunnelNetwork) dialLeg(
+	parentCtx, handshake context.Context,
+	target foundation.Hash,
+	port, localPort uint16,
+	exclusive bool,
+	feedback HandshakeFeedback,
+) (_ *tunnelConn, err error) {
 	localID, err := n.allocateID()
 	if err != nil {
+		cancelHandshakeFeedback(feedback)
 		return nil, err
 	}
 	connection := n.newConn(localID, 0, target, foundation.Identity{}, localPort, port, true)
 	connection.exclusivePort = exclusive
 	connection.standardConn = exclusive
 	connection.handshakeCtx = handshake
+	connection.path.Store(uint32(feedbackConnectionPath(feedback)))
 	if err = n.register(connection); err != nil {
+		cancelHandshakeFeedback(feedback)
 		return nil, err
 	}
 	defer func() {
@@ -482,21 +773,12 @@ func (n *TunnelNetwork) dialStream(ctx context.Context, address string, localPor
 			connection.abort(false)
 		}
 	}()
-	if n.handshakeObserver != nil {
-		feedback, err = n.handshakeObserver.PrepareHandshake(handshake, target)
-		if err != nil {
-			if ctx.Err() != nil {
-				err = ctx.Err()
-			}
-			return nil, err
-		}
-	}
 	connection.mu.Lock()
 	connection.handshakeFeedback = feedback
 	connection.mu.Unlock()
 	if err = connection.sendSynchronize(handshake, true); err != nil {
-		if ctx.Err() != nil {
-			err = ctx.Err()
+		if parentCtx.Err() != nil {
+			err = parentCtx.Err()
 		}
 		return nil, err
 	}
@@ -515,12 +797,12 @@ func (n *TunnelNetwork) dialStream(ctx context.Context, address string, localPor
 	// already observed when the caller leaves early. A dial abandoned before
 	// the first retry proves nothing about the route.
 	peerTimedOut := !reset && unanswered && (retriesExhausted || connection.syncRetries >= silentHandshakeEvidenceRetries ||
-		(errors.Is(handshake.Err(), context.DeadlineExceeded) && ctx.Err() == nil))
+		(errors.Is(handshake.Err(), context.DeadlineExceeded) && parentCtx.Err() == nil))
 	if peerTimedOut {
 		connection.handshakeFailed = true
 	}
 	connection.mu.Unlock()
-	if err = ctx.Err(); err != nil {
+	if err = parentCtx.Err(); err != nil {
 		return nil, err
 	}
 	if reset {
@@ -528,15 +810,11 @@ func (n *TunnelNetwork) dialStream(ctx context.Context, address string, localPor
 	}
 	if !unanswered && !connection.isDone() {
 		connection.mu.Lock()
-		if connection.handshakeFeedback != nil {
-			feedback = connection.handshakeFeedback
-			connection.handshakeFeedback = nil
-		} else {
-			feedback = nil
-		}
+		activeFeedback := connection.handshakeFeedback
+		connection.handshakeFeedback = nil
 		connection.mu.Unlock()
-		if feedback != nil {
-			feedback.Established()
+		if activeFeedback != nil {
+			activeFeedback.Established()
 		}
 		if err = connection.sendACK(false); err != nil && !errors.Is(err, ErrTunnelBackpressure) {
 			connection.abort(false)
@@ -841,6 +1119,7 @@ func (n *TunnelNetwork) finishSynchronize(ctx context.Context, delivery Delivery
 	}
 	connection := n.newConn(localID, packet.ReceiveStreamID, delivery.From, peer.identity, delivery.ToPort, delivery.FromPort, false)
 	connection.standardConn = listener.standardConn
+	connection.path.Store(uint32(feedbackConnectionPath(feedback)))
 	connection.mu.Lock()
 	connection.handshakeFeedback = feedback
 	connection.setPeerControlLocked(peer)
@@ -1567,6 +1846,7 @@ type tunnelConn struct {
 	standardConn      bool
 	portReserved      bool
 	applicationClosed atomic.Bool
+	path              atomic.Uint32
 	inboundKey        *inboundKey
 	handshakeCtx      context.Context
 	// +checklocks:mu
@@ -2748,13 +3028,20 @@ func (c *tunnelConn) scheduleGracefulCleanup() {
 func (c *tunnelConn) abort(sendReset bool) {
 	c.mu.Lock()
 	var noResponseFeedback HandshakeFeedback
-	if c.handshakeFailed && c.handshakeFeedback != nil {
-		noResponseFeedback = c.handshakeFeedback
+	var canceledFeedback HandshakeFeedback
+	if c.handshakeFeedback != nil {
+		if c.handshakeFailed {
+			noResponseFeedback = c.handshakeFeedback
+		} else {
+			canceledFeedback = c.handshakeFeedback
+		}
 		c.handshakeFeedback = nil
 	}
 	c.mu.Unlock()
 	if noResponseFeedback != nil {
 		noResponseFeedback.NoResponse()
+	} else if canceledFeedback != nil {
+		cancelHandshakeFeedback(canceledFeedback)
 	}
 	if sendReset {
 		c.mu.Lock()
@@ -2821,6 +3108,15 @@ func (c *tunnelConn) RemoteDestination() []byte {
 
 func (c *tunnelConn) LocalI2PPort() uint16  { return c.localPort }
 func (c *tunnelConn) RemoteI2PPort() uint16 { return c.remotePort }
+
+// ConnectionPath reports whether this connection was established directly
+// (0-hop) or through a relayed tunnel path.
+func (c *tunnelConn) ConnectionPath() destination.ConnectionPath {
+	if c == nil {
+		return destination.ConnectionPathUnknown
+	}
+	return destination.ConnectionPath(c.path.Load())
+}
 
 // CloseWrite sends a sequenced, retransmittable Streaming CLOSE without
 // discarding the readable half. Close waits until that CLOSE and all preceding

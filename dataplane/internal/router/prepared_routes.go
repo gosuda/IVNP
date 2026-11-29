@@ -32,6 +32,7 @@ type PreparedRoute struct {
 	Expires        uint64
 	LocalLeaseSet  []byte
 	LocalLeaseSet2 bool
+	Direct         bool
 }
 
 // PreparedRouteReceipt identifies one installation without retaining its keys.
@@ -43,9 +44,17 @@ type PreparedRouteReceipt struct {
 	Gateway         foundation.Hash
 	TunnelID        uint32
 	Expires         uint64
+	Direct          bool
 	owner           foundation.Hash
 	installation    uint64
 	responseVersion uint64
+	probe           bool
+}
+
+// IsProbe reports whether this receipt references a transient Happy Eyeballs
+// probe route rather than the active route table entry.
+func (r PreparedRouteReceipt) IsProbe() bool {
+	return r.probe
 }
 
 // Confirmed reports whether the route installation was observed to receive a peer response.
@@ -75,23 +84,82 @@ func (r *preparedRouteEntry) retire() {
 	<-r.drained
 }
 
+func (s *PreparedRouteSender) validateRoute(route PreparedRoute) error {
+	missingIdentity := route.Owner != s.owner || route.Remote == (foundation.Hash{}) || route.Expires <= s.now()
+	missingPath := route.Circuit == (dataplanetunnel.CircuitToken{}) || route.TunnelID == 0
+	if missingIdentity || missingPath {
+		return ErrDataPlaneConfig
+	}
+	if route.Legacy {
+		return nil
+	}
+	supportedKey := route.KeyType == foundation.CryptoX25519 ||
+		route.KeyType == foundation.CryptoMLKEM768X25519 ||
+		route.KeyType == foundation.CryptoMLKEM1024X25519
+	if !supportedKey {
+		return ErrUnsupportedEncryption
+	}
+	length, ok := route.KeyType.PublicKeyLen()
+	if !ok || len(route.KeyData) != length {
+		return ErrUnsupportedEncryption
+	}
+	return nil
+}
+
+func (s *PreparedRouteSender) newRouteEntry(route PreparedRoute) *preparedRouteEntry {
+	route.KeyData = append([]byte(nil), route.KeyData...)
+	route.LocalLeaseSet = append([]byte(nil), route.LocalLeaseSet...)
+	clock := s.routeClock.Add(1)
+	entry := &preparedRouteEntry{route: route, installation: clock, drained: make(chan struct{})}
+	entry.used.Store(clock)
+	return entry
+}
+
+func (s *PreparedRouteSender) receiptForEntry(entry *preparedRouteEntry, probe bool) PreparedRouteReceipt {
+	route := &entry.route
+	return PreparedRouteReceipt{
+		Remote:          route.Remote,
+		Generation:      route.Generation,
+		Circuit:         route.Circuit,
+		Gateway:         route.Gateway,
+		TunnelID:        route.TunnelID,
+		Expires:         route.Expires,
+		Direct:          route.Direct,
+		owner:           s.owner,
+		installation:    entry.installation,
+		responseVersion: entry.responseVersion,
+		probe:           probe,
+	}
+}
+
+// +checklocks:s.routesMu
+func (s *PreparedRouteSender) evictForInstallLocked(remote foundation.Hash) *preparedRouteEntry {
+	previous := s.routes[remote]
+	if previous == nil && len(s.routes) >= s.routeCapacity {
+		var oldestUsed uint64
+		for _, candidate := range s.routes {
+			candidateUsed := candidate.used.Load()
+			if previous == nil || candidateUsed < oldestUsed {
+				previous = candidate
+				oldestUsed = candidateUsed
+			}
+		}
+		delete(s.routes, previous.route.Remote)
+	}
+	if previous != nil {
+		s.retiring[previous] = struct{}{}
+	}
+	return previous
+}
+
 // InstallRoute rejects stale preparation, including preparation racing policy
 // replacement. Evicted snapshots are wiped only after their final active send.
 //
 // +checklocksexclude:s.lifecycleMu
 // +checklocksexclude:s.routesMu
 func (s *PreparedRouteSender) InstallRoute(route PreparedRoute) error {
-	if route.Owner != s.owner || route.Remote == (foundation.Hash{}) || route.Expires <= s.now() || route.Circuit == (dataplanetunnel.CircuitToken{}) || route.TunnelID == 0 {
-		return ErrDataPlaneConfig
-	}
-	if !route.Legacy {
-		if route.KeyType != foundation.CryptoX25519 && route.KeyType != foundation.CryptoMLKEM768X25519 && route.KeyType != foundation.CryptoMLKEM1024X25519 {
-			return ErrUnsupportedEncryption
-		}
-		length, ok := route.KeyType.PublicKeyLen()
-		if !ok || len(route.KeyData) != length {
-			return ErrUnsupportedEncryption
-		}
+	if err := s.validateRoute(route); err != nil {
+		return err
 	}
 	s.lifecycleMu.RLock()
 	defer s.lifecycleMu.RUnlock()
@@ -108,32 +176,107 @@ func (s *PreparedRouteSender) InstallRoute(route PreparedRoute) error {
 		s.routesMu.Unlock()
 		return ErrRoutePreparationBusy
 	}
-	previous := s.routes[route.Remote]
-	if previous == nil && len(s.routes) >= s.routeCapacity {
-		var oldestUsed uint64
-		for _, candidate := range s.routes {
-			candidateUsed := candidate.used.Load()
-			if previous == nil || candidateUsed < oldestUsed {
-				previous = candidate
-				oldestUsed = candidateUsed
-			}
-		}
-		delete(s.routes, previous.route.Remote)
-	}
-	if previous != nil {
-		s.retiring[previous] = struct{}{}
-	}
-	route.KeyData = append([]byte(nil), route.KeyData...)
-	route.LocalLeaseSet = append([]byte(nil), route.LocalLeaseSet...)
-	clock := s.routeClock.Add(1)
-	entry := &preparedRouteEntry{route: route, installation: clock, drained: make(chan struct{})}
-	entry.used.Store(clock)
-	s.routes[route.Remote] = entry
+	previous := s.evictForInstallLocked(route.Remote)
+	s.routes[route.Remote] = s.newRouteEntry(route)
 	s.routesMu.Unlock()
 	if previous != nil {
 		s.retireRouteEntry(previous)
 	}
 	return nil
+}
+
+// InstallProbeRoute installs a transient route slot for a concurrent Happy
+// Eyeballs handshake leg without replacing the active route for route.Remote.
+// Callers must promote the winning probe with PromoteProbeRoute or release
+// unused probes with RetireProbeRoute.
+//
+// +checklocksexclude:s.lifecycleMu
+// +checklocksexclude:s.routesMu
+func (s *PreparedRouteSender) InstallProbeRoute(route PreparedRoute) (PreparedRouteReceipt, error) {
+	if err := s.validateRoute(route); err != nil {
+		return PreparedRouteReceipt{}, err
+	}
+	s.lifecycleMu.RLock()
+	defer s.lifecycleMu.RUnlock()
+	if s.released {
+		return PreparedRouteReceipt{}, ErrDataPlaneConfig
+	}
+	s.routesMu.Lock()
+	if route.Generation != s.generation {
+		s.routesMu.Unlock()
+		return PreparedRouteReceipt{}, ErrRouteGeneration
+	}
+	if len(s.probes) >= s.routeCapacity || len(s.routes)+len(s.probes)+len(s.retiring) >= 3*s.routeCapacity {
+		s.routesMu.Unlock()
+		return PreparedRouteReceipt{}, ErrRoutePreparationBusy
+	}
+	entry := s.newRouteEntry(route)
+	s.probes[entry.installation] = entry
+	receipt := s.receiptForEntry(entry, true)
+	s.routesMu.Unlock()
+	return receipt, nil
+}
+
+// PromoteProbeRoute installs a winning probe entry into the active route table
+// and marks it responsive, retiring any previously installed route for the same
+// remote peer after its in-flight sends drain.
+//
+// +checklocksexclude:s.lifecycleMu
+// +checklocksexclude:s.routesMu
+func (s *PreparedRouteSender) PromoteProbeRoute(receipt PreparedRouteReceipt) (PreparedRouteReceipt, bool) {
+	if !receipt.probe {
+		return PreparedRouteReceipt{}, false
+	}
+	s.lifecycleMu.RLock()
+	defer s.lifecycleMu.RUnlock()
+	if s.released {
+		return PreparedRouteReceipt{}, false
+	}
+	s.routesMu.Lock()
+	entry := s.probes[receipt.installation]
+	stale := !receipt.matches(s.owner, entry) || entry.route.Generation != s.generation || entry.route.Expires <= s.now()
+	if stale {
+		s.routesMu.Unlock()
+		return PreparedRouteReceipt{}, false
+	}
+	delete(s.probes, receipt.installation)
+	previous := s.evictForInstallLocked(entry.route.Remote)
+	entry.responseVersion++
+	entry.used.Store(s.routeClock.Add(1))
+	s.routes[entry.route.Remote] = entry
+	promoted := s.receiptForEntry(entry, false)
+	s.routesMu.Unlock()
+	if previous != nil {
+		s.retireRouteEntry(previous)
+	}
+	return promoted, true
+}
+
+// RetireProbeRoute detaches an unpromoted probe entry, waits for any in-flight
+// sends using it to finish, and wipes its sensitive key material.
+//
+// +checklocksexclude:s.lifecycleMu
+// +checklocksexclude:s.routesMu
+func (s *PreparedRouteSender) RetireProbeRoute(receipt PreparedRouteReceipt) bool {
+	if !receipt.probe {
+		return false
+	}
+	s.lifecycleMu.RLock()
+	defer s.lifecycleMu.RUnlock()
+	if s.released {
+		return false
+	}
+	s.routesMu.Lock()
+	entry := s.probes[receipt.installation]
+	if !receipt.matches(s.owner, entry) {
+		s.routesMu.Unlock()
+		return false
+	}
+	delete(s.probes, receipt.installation)
+	s.retiring[entry] = struct{}{}
+	s.routesMu.Unlock()
+	s.retireRouteEntry(entry)
+	return true
 }
 
 // InvalidateRoutes advances policy generation before waiting for active uses.
@@ -153,6 +296,10 @@ func (s *PreparedRouteSender) InvalidateRoutes(generation uint64) {
 		for remote, route := range s.routes {
 			s.retiring[route] = struct{}{}
 			delete(s.routes, remote)
+		}
+		for id, probe := range s.probes {
+			s.retiring[probe] = struct{}{}
+			delete(s.probes, id)
 		}
 	}
 	previous := make([]*preparedRouteEntry, 0, len(s.retiring))
@@ -179,6 +326,27 @@ func (s *PreparedRouteSender) acquireRoute(remote foundation.Hash) (*preparedRou
 	route.used.Store(s.routeClock.Add(1))
 	route.active.Add(1)
 	return route, nil
+}
+
+// +checklocksread:s.lifecycleMu
+// +checklocksexclude:s.routesMu
+func (s *PreparedRouteSender) acquireProbeRoute(receipt PreparedRouteReceipt) (*preparedRouteEntry, error) {
+	s.routesMu.RLock()
+	defer s.routesMu.RUnlock()
+	entry := s.probes[receipt.installation]
+	if entry == nil {
+		// Allow an in-flight handshake packet to complete on the same
+		// installation immediately after PromoteProbeRoute moved it to routes.
+		if active := s.routes[receipt.Remote]; receipt.matches(s.owner, active) {
+			entry = active
+		}
+	}
+	if !receipt.matches(s.owner, entry) || entry.route.Expires <= s.now() {
+		return nil, ErrPreparedRouteMissing
+	}
+	entry.used.Store(s.routeClock.Add(1))
+	entry.active.Add(1)
+	return entry, nil
 }
 
 // RetireRoute removes a failed execution plan without retrying its payload.
@@ -233,8 +401,7 @@ func (s *PreparedRouteSender) RouteReceipt(remote foundation.Hash) (PreparedRout
 	if s.released || entry == nil || entry.route.Expires <= s.now() {
 		return PreparedRouteReceipt{}, false
 	}
-	route := &entry.route
-	return PreparedRouteReceipt{Remote: remote, Generation: route.Generation, Circuit: route.Circuit, Gateway: route.Gateway, TunnelID: route.TunnelID, Expires: route.Expires, owner: s.owner, installation: entry.installation, responseVersion: entry.responseVersion}, true
+	return s.receiptForEntry(entry, false), true
 }
 
 // +checklocksexclude:s.lifecycleMu

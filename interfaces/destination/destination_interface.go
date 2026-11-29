@@ -51,6 +51,76 @@ type DestinationSpec struct {
 	RemoteAccess []RemoteLeaseSetAccess
 }
 
+// PathMode selects how a destination combines direct (0-hop) and relayed
+// tunnel paths. The zero value (PathRelayed) uses only the configured
+// Inbound and Outbound tunnel hops.
+type PathMode uint8
+
+const (
+	// PathRelayed routes exclusively over the configured Inbound and Outbound
+	// tunnel pools (zero value).
+	PathRelayed PathMode = iota
+
+	// PathDirectFirst publishes a 0-hop direct inbound lease ahead of relayed
+	// backup leases in the same standard LeaseSet2 (Lease[0] = local router
+	// hash, Lease[1..] = relayed gateways) and dials 0-hop direct first with
+	// Happy Eyeballs fallback to the configured relayed path after FallbackDelay.
+	PathDirectFirst
+
+	// PathDirectOutbound publishes only relayed inbound leases in the local
+	// LeaseSet2 (never advertising the local router hash), while attempting a
+	// 0-hop direct outbound path first with Happy Eyeballs fallback when the
+	// remote peer publishes a reachable direct lease.
+	PathDirectOutbound
+)
+
+func (m PathMode) String() string {
+	switch m {
+	case PathRelayed:
+		return "relayed"
+	case PathDirectFirst:
+		return "direct_first"
+	case PathDirectOutbound:
+		return "direct_outbound"
+	default:
+		return "unknown"
+	}
+}
+
+// PathPolicy configures opt-in 0-hop direct-first dialing with automatic
+// Happy Eyeballs fallback to the destination's configured relayed path.
+type PathPolicy struct {
+	Mode PathMode
+	// FallbackDelay staggers the relayed fallback SYN after the direct 0-hop
+	// SYN attempt. Zero selects the default Happy Eyeballs delay (250ms).
+	FallbackDelay time.Duration
+	// FailureTTL caches unreachable direct 0-hop peers so subsequent dials
+	// skip straight to the relayed path without incurring another FallbackDelay.
+	// Zero selects the default cooldown (2m).
+	FailureTTL time.Duration
+}
+
+// ConnectionPath reports whether a stream connection was established directly
+// (0-hop) or via a relayed tunnel path.
+type ConnectionPath uint8
+
+const (
+	ConnectionPathUnknown ConnectionPath = iota
+	ConnectionPathDirect
+	ConnectionPathRelayed
+)
+
+func (p ConnectionPath) String() string {
+	switch p {
+	case ConnectionPathDirect:
+		return "direct"
+	case ConnectionPathRelayed:
+		return "relayed"
+	default:
+		return "unknown"
+	}
+}
+
 type TunnelDirectionConfig struct {
 	Hops    int
 	ZeroHop bool
@@ -61,6 +131,7 @@ type TunnelDirectionConfig struct {
 type TunnelPoolConfig struct {
 	Inbound              TunnelDirectionConfig
 	Outbound             TunnelDirectionConfig
+	Path                 PathPolicy
 	RenewBefore          time.Duration
 	BuildPendingCapacity int
 }
