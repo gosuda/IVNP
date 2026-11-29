@@ -200,27 +200,69 @@ func (r *Router) NewDestination(ctx context.Context, cfg DestinationConfig) (*De
 	stop := context.AfterFunc(r.ctx, cancel)
 	defer func() { stop(); cancel() }()
 	endpoints := make(map[string]destination.DestinationEndpoint, len(nets))
-	for _, name := range nets {
-		endpoint, err := r.core.NewDestinationOn(setup, name, spec)
-		if err == nil {
-			err = setup.Err()
+	type destinationBindResult struct {
+		endpoint destination.DestinationEndpoint
+		err      error
+	}
+	results := make([]destinationBindResult, len(nets))
+	var (
+		rootErrOnce sync.Once
+		rootErr     error
+	)
+	if len(nets) == 1 {
+		endpoint, bindErr := r.core.NewDestinationOn(setup, nets[0], spec)
+		if bindErr == nil {
+			bindErr = setup.Err()
 		}
-		if err != nil {
-			for _, bound := range endpoints {
-				err = errors.Join(err, bound.Close())
-			}
-			if r.ctx.Err() != nil {
-				return nil, errors.Join(net.ErrClosed, err)
-			}
-			switch {
-			case errors.Is(err, controlplane.ErrTooManyDestinations):
-				err = errors.Join(ErrResourceLimit, err)
-			case errors.Is(err, dataplane.RouterErrDestinationExists), errors.Is(err, controlplane.ErrDuplicateDestination):
-				err = errors.Join(ErrIdentityInUse, err)
-			}
-			return nil, err
+		results[0] = destinationBindResult{endpoint: endpoint, err: bindErr}
+		rootErr = bindErr
+	} else {
+		var wg sync.WaitGroup
+		wg.Add(len(nets))
+		for index, name := range nets {
+			go func(idx int, network string) {
+				defer wg.Done()
+				endpoint, bindErr := r.core.NewDestinationOn(setup, network, spec)
+				if bindErr == nil {
+					bindErr = setup.Err()
+				}
+				if bindErr != nil {
+					rootErrOnce.Do(func() { rootErr = bindErr })
+					cancel()
+				}
+				results[idx] = destinationBindResult{endpoint: endpoint, err: bindErr}
+			}(index, name)
 		}
-		endpoints[name] = endpoint
+		wg.Wait()
+	}
+	bindErr := rootErr
+	if bindErr == nil {
+		for _, result := range results {
+			if result.err != nil {
+				bindErr = result.err
+				break
+			}
+		}
+	}
+	if bindErr != nil {
+		for _, result := range results {
+			if result.endpoint != nil {
+				bindErr = errors.Join(bindErr, result.endpoint.Close())
+			}
+		}
+		if r.ctx.Err() != nil {
+			return nil, errors.Join(net.ErrClosed, bindErr)
+		}
+		switch {
+		case errors.Is(bindErr, controlplane.ErrTooManyDestinations):
+			bindErr = errors.Join(ErrResourceLimit, bindErr)
+		case errors.Is(bindErr, dataplane.RouterErrDestinationExists), errors.Is(bindErr, controlplane.ErrDuplicateDestination):
+			bindErr = errors.Join(ErrIdentityInUse, bindErr)
+		}
+		return nil, bindErr
+	}
+	for index, name := range nets {
+		endpoints[name] = results[index].endpoint
 	}
 	first := endpoints[nets[0]]
 	lifetime, release := context.WithCancel(r.ctx)

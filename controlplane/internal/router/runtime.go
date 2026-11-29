@@ -673,10 +673,6 @@ func (r *Router) verifyReseedAnchors(ctx context.Context, anchors []foundation.H
 			defer cancel()
 			_ = ensurer.EnsureSession(anchorCtx, peer)
 		}(anchor)
-		select {
-		case <-time.After(100 * time.Millisecond):
-		case <-ctx.Done():
-		}
 	}
 	wg.Wait()
 }

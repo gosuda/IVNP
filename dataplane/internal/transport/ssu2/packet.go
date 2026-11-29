@@ -5,9 +5,9 @@ import (
 	"crypto/subtle"
 	"encoding/binary"
 	"errors"
+	"math/bits"
 	"sync"
 
-	"golang.org/x/crypto/chacha20"
 	"gosuda.org/ivnp/cryptography"
 	"gosuda.org/ivnp/internal/wire"
 )
@@ -157,28 +157,153 @@ func ProtectHeader(packet, headerKey1, headerKey2 []byte, extra int) error {
 	}
 	if extra != 0 {
 		var zeroNonce [cryptography.ChaChaNonceSize]byte
-		stream, err := chacha20.NewUnauthenticatedCipher(headerKey2, zeroNonce[:])
-		if err != nil {
-			return err
-		}
-		stream.SetCounter(1)
-		stream.XORKeyStream(packet[16:16+extra], packet[16:16+extra])
+		xorHeaderBlock(packet[16:16+extra], headerKey2, zeroNonce[:])
 	}
 	return nil
 }
 
 func xorHeaderMask(dst, key, nonce []byte) error {
-	stream, err := chacha20.NewUnauthenticatedCipher(key, nonce)
-	if err != nil {
-		return err
+	if len(key) != cryptography.ChaChaKeySize || len(nonce) != cryptography.ChaChaNonceSize || len(dst) < 8 {
+		return ErrHeaderProtection
 	}
-	stream.SetCounter(1)
-	var mask [8]byte
-	stream.XORKeyStream(mask[:], mask[:])
-	for i := range mask {
-		dst[i] ^= mask[i]
-	}
+	xorHeaderBlock(dst[:8], key, nonce)
 	return nil
+}
+
+// xorHeaderBlock XORs len(dst) (<= 64) bytes of RFC 8439 ChaCha20 keystream at
+// counter=1 into dst using stack state only, avoiding per-packet heap ciphers.
+func xorHeaderBlock(dst, key, nonce []byte) {
+	if len(dst) > 64 {
+		panic("ssu2: header protection slice exceeds one ChaCha20 block")
+	}
+	const (
+		c0 = 0x61707865
+		c1 = 0x3320646e
+		c2 = 0x79622d32
+		c3 = 0x6b206574
+	)
+	k0 := binary.LittleEndian.Uint32(key[0:4])
+	k1 := binary.LittleEndian.Uint32(key[4:8])
+	k2 := binary.LittleEndian.Uint32(key[8:12])
+	k3 := binary.LittleEndian.Uint32(key[12:16])
+	k4 := binary.LittleEndian.Uint32(key[16:20])
+	k5 := binary.LittleEndian.Uint32(key[20:24])
+	k6 := binary.LittleEndian.Uint32(key[24:28])
+	k7 := binary.LittleEndian.Uint32(key[28:32])
+	n0 := binary.LittleEndian.Uint32(nonce[0:4])
+	n1 := binary.LittleEndian.Uint32(nonce[4:8])
+	n2 := binary.LittleEndian.Uint32(nonce[8:12])
+
+	x0, x1, x2, x3 := uint32(c0), uint32(c1), uint32(c2), uint32(c3)
+	x4, x5, x6, x7 := k0, k1, k2, k3
+	x8, x9, x10, x11 := k4, k5, k6, k7
+	x12, x13, x14, x15 := uint32(1), n0, n1, n2
+
+	for range 10 {
+		// Column rounds.
+		x0 += x4
+		x12 = bits.RotateLeft32(x12^x0, 16)
+		x8 += x12
+		x4 = bits.RotateLeft32(x4^x8, 12)
+		x0 += x4
+		x12 = bits.RotateLeft32(x12^x0, 8)
+		x8 += x12
+		x4 = bits.RotateLeft32(x4^x8, 7)
+
+		x1 += x5
+		x13 = bits.RotateLeft32(x13^x1, 16)
+		x9 += x13
+		x5 = bits.RotateLeft32(x5^x9, 12)
+		x1 += x5
+		x13 = bits.RotateLeft32(x13^x1, 8)
+		x9 += x13
+		x5 = bits.RotateLeft32(x5^x9, 7)
+
+		x2 += x6
+		x14 = bits.RotateLeft32(x14^x2, 16)
+		x10 += x14
+		x6 = bits.RotateLeft32(x6^x10, 12)
+		x2 += x6
+		x14 = bits.RotateLeft32(x14^x2, 8)
+		x10 += x14
+		x6 = bits.RotateLeft32(x6^x10, 7)
+
+		x3 += x7
+		x15 = bits.RotateLeft32(x15^x3, 16)
+		x11 += x15
+		x7 = bits.RotateLeft32(x7^x11, 12)
+		x3 += x7
+		x15 = bits.RotateLeft32(x15^x3, 8)
+		x11 += x15
+		x7 = bits.RotateLeft32(x7^x11, 7)
+
+		// Diagonal rounds.
+		x0 += x5
+		x15 = bits.RotateLeft32(x15^x0, 16)
+		x10 += x15
+		x5 = bits.RotateLeft32(x5^x10, 12)
+		x0 += x5
+		x15 = bits.RotateLeft32(x15^x0, 8)
+		x10 += x15
+		x5 = bits.RotateLeft32(x5^x10, 7)
+
+		x1 += x6
+		x12 = bits.RotateLeft32(x12^x1, 16)
+		x11 += x12
+		x6 = bits.RotateLeft32(x6^x11, 12)
+		x1 += x6
+		x12 = bits.RotateLeft32(x12^x1, 8)
+		x11 += x12
+		x6 = bits.RotateLeft32(x6^x11, 7)
+
+		x2 += x7
+		x13 = bits.RotateLeft32(x13^x2, 16)
+		x8 += x13
+		x7 = bits.RotateLeft32(x7^x8, 12)
+		x2 += x7
+		x13 = bits.RotateLeft32(x13^x2, 8)
+		x8 += x13
+		x7 = bits.RotateLeft32(x7^x8, 7)
+
+		x3 += x4
+		x14 = bits.RotateLeft32(x14^x3, 16)
+		x9 += x14
+		x4 = bits.RotateLeft32(x4^x9, 12)
+		x3 += x4
+		x14 = bits.RotateLeft32(x14^x3, 8)
+		x9 += x14
+		x4 = bits.RotateLeft32(x4^x9, 7)
+	}
+
+	if len(dst) == 8 {
+		v0 := binary.LittleEndian.Uint32(dst[0:4]) ^ (x0 + c0)
+		v1 := binary.LittleEndian.Uint32(dst[4:8]) ^ (x1 + c1)
+		binary.LittleEndian.PutUint32(dst[0:4], v0)
+		binary.LittleEndian.PutUint32(dst[4:8], v1)
+		return
+	}
+
+	var block [64]byte
+	binary.LittleEndian.PutUint32(block[0:4], x0+c0)
+	binary.LittleEndian.PutUint32(block[4:8], x1+c1)
+	binary.LittleEndian.PutUint32(block[8:12], x2+c2)
+	binary.LittleEndian.PutUint32(block[12:16], x3+c3)
+	binary.LittleEndian.PutUint32(block[16:20], x4+k0)
+	binary.LittleEndian.PutUint32(block[20:24], x5+k1)
+	binary.LittleEndian.PutUint32(block[24:28], x6+k2)
+	binary.LittleEndian.PutUint32(block[28:32], x7+k3)
+	binary.LittleEndian.PutUint32(block[32:36], x8+k4)
+	binary.LittleEndian.PutUint32(block[36:40], x9+k5)
+	binary.LittleEndian.PutUint32(block[40:44], x10+k6)
+	binary.LittleEndian.PutUint32(block[44:48], x11+k7)
+	binary.LittleEndian.PutUint32(block[48:52], x12+1)
+	binary.LittleEndian.PutUint32(block[52:56], x13+n0)
+	binary.LittleEndian.PutUint32(block[56:60], x14+n1)
+	binary.LittleEndian.PutUint32(block[60:64], x15+n2)
+	for i := range dst {
+		dst[i] ^= block[i]
+	}
+	clear(block[:])
 }
 
 // DataCipher owns one SSU2 data-direction AEAD and its two header keys. Its

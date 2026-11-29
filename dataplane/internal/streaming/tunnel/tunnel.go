@@ -43,7 +43,7 @@ const (
 	ProtocolStreaming uint8 = 6
 
 	DefaultTunnelAcceptQueue  = 64
-	DefaultTunnelReadQueue    = 64
+	DefaultTunnelReadQueue    = 256
 	DefaultTunnelSendQueue    = 128
 	DefaultRetransmitAfter    = dataplanestreaming.InitialRTO
 	DefaultTunnelRetries      = 8
@@ -55,7 +55,7 @@ const (
 	tunnelRetryUpdateIdle     = false
 	tunnelRetryUpdatePending  = true
 	// maxInboundStreamsPerPeer bounds the live inbound streams one remote
-	// destination can hold. Each stream may buffer about 580 KB (read queue
+	// destination can hold. Each stream may buffer about 1.18 MB (read queue
 	// plus reorder window), so the cap also bounds per-peer buffered bytes.
 	maxInboundStreamsPerPeer = 32
 	// silentHandshakeEvidenceRetries counts the initial SYN send, so 2 means
@@ -433,7 +433,8 @@ func (n *TunnelNetwork) dialStream(ctx context.Context, address string, localPor
 		if feedback != nil {
 			feedback.Established()
 		}
-		if err = connection.sendACK(); err != nil {
+		if err = connection.sendACK(); err != nil && !errors.Is(err, ErrTunnelBackpressure) {
+			connection.abort(false)
 			return nil, err
 		}
 		return connection, nil
@@ -793,7 +794,7 @@ func (n *TunnelNetwork) newConn(localID, remoteID uint32, peer foundation.Hash, 
 		readLimit:          newConnDeadline(),
 		writeLimit:         newConnDeadline(),
 		rto:                dataplanestreaming.NewRTOEstimator(n.retransmit),
-		congestion:         dataplanestreaming.NewCongestionWindow(dataplanestreaming.MinWindow),
+		congestion:         dataplanestreaming.NewCongestionWindow(dataplanestreaming.InitialWindow),
 	}
 	if remoteID != 0 {
 		connection.markEstablished()
@@ -997,7 +998,7 @@ func (n *TunnelNetwork) maintain() {
 				}
 			}
 		case request := <-n.outbound:
-			if request.connection == nil || len(requests.items) == cap(n.outbound) {
+			if request.connection == nil {
 				request.finish(ErrTunnelBackpressure)
 				continue
 			}
@@ -1005,9 +1006,22 @@ func (n *TunnelNetwork) maintain() {
 				request.finish(net.ErrClosed)
 				continue
 			}
+			if request.unpaced {
+				if err := request.ctx.Err(); err != nil {
+					request.finish(err)
+				} else {
+					n.dispatchDelivery(request)
+				}
+				continue
+			}
+			if len(requests.items) == cap(n.outbound) {
+				request.finish(ErrTunnelBackpressure)
+				continue
+			}
 			now = time.Now()
 			requests.push(request, request.connection.paceDue(now))
 			retries.upsert(request.connection, request.connection.retryDue())
+			n.dispatchDue(now, &requests)
 		case connection := <-n.retryUpdates:
 			connection.retryUpdateQueued.Store(tunnelRetryUpdateIdle)
 			retries.upsert(connection, connection.retryDue())
@@ -1127,6 +1141,8 @@ type sendRequest struct {
 	result         *sendCompletion
 	abortOnFailure bool
 	allowClosed    bool
+	unpaced        bool
+	expendable     bool
 }
 
 func (r sendRequest) finish(err error) {
@@ -1499,8 +1515,8 @@ func (c *tunnelConn) advancePace(now time.Time) {
 		rtt = c.rto.RTO()
 	}
 	interval := rtt / (window * 8)
-	if interval < 250*time.Microsecond {
-		interval = 250 * time.Microsecond
+	if interval < 25*time.Microsecond {
+		interval = 25 * time.Microsecond
 	} else if interval > 10*time.Millisecond {
 		interval = 10 * time.Millisecond
 	}
@@ -1621,7 +1637,7 @@ func (c *tunnelConn) handle(ctx context.Context, delivery Delivery, packet Packe
 		}
 	}
 	if sendACK {
-		if err := c.sendACK(); err != nil {
+		if err := c.sendACK(); err != nil && !errors.Is(err, ErrTunnelBackpressure) {
 			return err
 		}
 	}
@@ -1915,7 +1931,14 @@ func (c *tunnelConn) sendACK() error {
 	if err != nil {
 		return err
 	}
-	return c.queueProtocolOwned(wire, lease)
+	return c.queueProtocolRequest(sendRequest{
+		connection: c,
+		wire:       wire,
+		lease:      lease,
+		ctx:        c.network.ctx,
+		unpaced:    true,
+		expendable: true,
+	})
 }
 
 // +checklocks:c.mu
@@ -1992,7 +2015,7 @@ func (c *tunnelConn) queueProtocolRequest(request sendRequest) error {
 	c.network.outboundMu.RUnlock()
 	if err != nil {
 		request.finish(err)
-		if !request.allowClosed {
+		if !request.allowClosed && !request.expendable {
 			c.abort(false)
 		}
 	}
@@ -2183,21 +2206,26 @@ func (c *tunnelConn) Write(src []byte) (int, error) {
 		if err := c.waitForWindow(); err != nil {
 			return written, err
 		}
-		chunkLen := len(src)
 		c.mu.Lock()
 		if c.remoteID == 0 || c.isDoneLocked() || c.peerClosedOK || c.localWriteClosed {
 			c.mu.Unlock()
 			return written, net.ErrClosed
 		}
-		if chunkLen > c.peerMaxPayloadSize {
-			chunkLen = c.peerMaxPayloadSize
+		chunkLen := min(len(src), c.peerMaxPayloadSize)
+		through, nacks := c.acknowledgmentsLocked()
+		if len(nacks) > 0 && chunkLen+len(nacks) > c.peerMaxPayloadSize {
+			if c.peerMaxPayloadSize > len(nacks) {
+				chunkLen = c.peerMaxPayloadSize - len(nacks)
+			} else {
+				through, nacks = c.expect-1, nil
+			}
 		}
 		chunk := src[:chunkLen]
 		sequence := c.nextSequence
-		c.nextSequence++
-		packet := Packet{SendStreamID: c.remoteID, ReceiveStreamID: c.localID, Sequence: sequence, AckThrough: c.expect - 1, Payload: chunk}
+		packet := Packet{SendStreamID: c.remoteID, ReceiveStreamID: c.localID, Sequence: sequence, AckThrough: through, NACKs: nacks, Payload: chunk}
 		wire, lease, err := marshalPacketLeased(packet)
 		if err == nil {
+			c.nextSequence++
 			c.pending[sequence] = pendingPacket{wire: wire, lease: lease, sent: time.Now()}
 			lease.retain()
 		}

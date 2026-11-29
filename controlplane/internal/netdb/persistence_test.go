@@ -118,3 +118,108 @@ func TestRouterInfoStoreDoesNotPersistUnsolicitedRouterInfos(t *testing.T) {
 		t.Fatal("unsolicited RouterInfo survived a snapshot round trip")
 	}
 }
+
+func TestRouterInfoStoreParallelLoadPreservesReseedFreshAndRejectsExpired(t *testing.T) {
+	const now = ReseedRouterInfoMaxAgeMillis + 10_000_000
+	path := filepath.Join(t.TempDir(), "netdb.routers")
+	first := NewDatabase(foundation.Hash{}, DefaultBucketCapacity)
+
+	fresh := signedPersistenceRouter(t, now-1_000)
+	if err := first.AdmitRouterInfo(fresh, false, now); err != nil {
+		t.Fatal(err)
+	}
+	reseedFresh := signedPersistenceRouter(t, now-ReseedRouterInfoMaxAgeMillis/2)
+	if err := first.AdmitReseedRouterInfo(reseedFresh, now); err != nil {
+		t.Fatal(err)
+	}
+	// Published 25h before now, saved with seenAt 23h before now: seenAt is
+	// within 24h of now and Published is within 24h of seenAt, but total age
+	// exceeds 24h and must be rejected on warm Load.
+	staleCumulative := signedPersistenceRouter(t, now-ReseedRouterInfoMaxAgeMillis-60*60*1000)
+	if err := first.AdmitReseedRouterInfo(staleCumulative, now-ReseedRouterInfoMaxAgeMillis+60*60*1000); err != nil {
+		t.Fatal(err)
+	}
+	expired := signedPersistenceRouter(t, now-ReseedRouterInfoMaxAgeMillis-60_000)
+	if err := first.AdmitRouterInfo(expired, false, now-ReseedRouterInfoMaxAgeMillis-60_000); err != nil {
+		t.Fatal(err)
+	}
+
+	writer, err := NewRouterInfoStore(RouterInfoStoreConfig{Path: path, Database: first, NetworkID: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Save(); err != nil {
+		t.Fatal(err)
+	}
+
+	restored := NewDatabase(foundation.Hash{}, DefaultBucketCapacity)
+	reader, err := NewRouterInfoStore(RouterInfoStoreConfig{Path: path, Database: restored, NetworkID: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := reader.Load(now)
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if result.Loaded != 2 || result.Rejected != 2 {
+		t.Fatalf("Load() = %#v, want Loaded=2 Rejected=2", result)
+	}
+	if _, ok := restored.Routers().Get(fresh.Hash()); !ok {
+		t.Fatal("fresh RouterInfo missing after Load")
+	}
+	if _, ok := restored.Routers().Get(reseedFresh.Hash()); !ok {
+		t.Fatal("reseed-fresh RouterInfo dropped on warm Load")
+	}
+	if _, ok := restored.Routers().Get(staleCumulative.Hash()); ok {
+		t.Fatal("cumulatively >24h stale RouterInfo restored on Load")
+	}
+	if _, ok := restored.Routers().Get(expired.Hash()); ok {
+		t.Fatal("expired RouterInfo restored on Load")
+	}
+}
+
+func BenchmarkRouterInfoStoreLoad(b *testing.B) {
+	const now = uint64(1_000_000)
+	path := filepath.Join(b.TempDir(), "netdb.routers")
+	source := NewDatabase(foundation.Hash{}, DefaultBucketCapacity)
+	for range 200 {
+		public, private, err := ed25519.GenerateKey(cryptorand.Reader)
+		if err != nil {
+			b.Fatal(err)
+		}
+		identity := make([]byte, foundation.IdentityBaseLength+7)
+		copy(identity[352:384], public)
+		identity[384] = byte(foundation.CertificateKey)
+		identity[385], identity[386] = 0, 4
+		identity[387], identity[388] = 0, byte(foundation.SigningEdDSASHA512Ed25519)
+		identity[389], identity[390] = 0, byte(foundation.CryptoElGamal)
+		unsigned := append(identity, make([]byte, 12)...)
+		binary.BigEndian.PutUint64(unsigned[len(identity):len(identity)+8], now)
+		info, err := foundation.NetworkDatabaseParseRouterInfo(append(unsigned, ed25519.Sign(private, unsigned)...))
+		if err != nil {
+			b.Fatal(err)
+		}
+		if err := source.AdmitRouterInfo(info, false, now); err != nil {
+			b.Fatal(err)
+		}
+	}
+	writer, err := NewRouterInfoStore(RouterInfoStoreConfig{Path: path, Database: source, NetworkID: 2})
+	if err != nil {
+		b.Fatal(err)
+	}
+	if err := writer.Save(); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		target := NewDatabase(foundation.Hash{}, DefaultBucketCapacity)
+		reader, err := NewRouterInfoStore(RouterInfoStoreConfig{Path: path, Database: target, NetworkID: 2})
+		if err != nil {
+			b.Fatal(err)
+		}
+		result, err := reader.Load(now)
+		if err != nil || result.Loaded != 200 {
+			b.Fatalf("Load() = %#v, %v", result, err)
+		}
+	}
+}

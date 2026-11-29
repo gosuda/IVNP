@@ -156,7 +156,7 @@ L0 packages have zero internal dependencies and rely only on the Go standard lib
   - `garlic/clove.go`, `serialize.go`, `newsession.go`, `send.go`, `receive.go`, `session.go`, `manager.go`, `tags.go`: Legacy ElGamal/AES+SessionTag compatibility stack and clove codecs.
 - **`dataplane/internal/streaming/` & `dataplane/internal/streaming/tunnel/`**:
   - `packet.go`, `encode.go`, `reliability.go`, `state.go`, `conn.go`: 22-byte streaming header codec, Jacobson/Karels `RTOEstimator`, slow-start/congestion-avoidance `CongestionWindow` (with distinct `FastRecovery()` and `Loss()` transitions), and TCB state machine.
-  - `tunnel/tunnel.go` & `deadline.go`: `TunnelNetwork` and `tunnelConn` implementing `net.Conn` and `net.Listener`, SYN target-hash replay protection, offline signature verification, selective NACK fast retransmit, and min-heap send pacing (`250µs..10ms`).
+  - `tunnel/tunnel.go` & `deadline.go`: `TunnelNetwork` and `tunnelConn` implementing `net.Conn` and `net.Listener`, SYN target-hash replay protection, offline signature verification, selective NACK fast retransmit, unpaced expendable bare ACKs, and min-heap send pacing (`25µs..10ms`).
 - **`dataplane/internal/datagram/`**:
   - `datagram.go` & `modern.go`: `Raw` (18), `V1` (17), replay-resistant target-bound `V2` (19), and `V3` (20) codecs and verifiers.
 - **`dataplane/internal/router/`**:

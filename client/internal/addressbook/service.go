@@ -196,6 +196,7 @@ func (s *Service) restoreState() error {
 		}
 		return nil
 	}
+	dirty := persisted.Version != persistedStateVersion
 	for _, raw := range s.config.Subscriptions {
 		source, present := persisted.Sources[raw]
 		if !present {
@@ -209,6 +210,9 @@ func (s *Service) restoreState() error {
 			s.modified[raw] = modified
 		}
 	}
+	if len(s.sources) != len(persisted.Sources) || len(s.etag) != len(persisted.ETag) || len(s.modified) != len(persisted.Modified) {
+		dirty = true
+	}
 	// A cache written before owners were recorded attributes each binding to
 	// the first current subscription whose snapshot holds the same binding.
 	for name, destination := range persisted.Entries {
@@ -218,6 +222,7 @@ func (s *Service) restoreState() error {
 		for _, raw := range s.config.Subscriptions {
 			if s.sources[raw][name] == destination {
 				persisted.Owners[name] = raw
+				dirty = true
 				break
 			}
 		}
@@ -227,6 +232,9 @@ func (s *Service) restoreState() error {
 		return err
 	}
 	s.remote, s.owners = remote, owners
+	if !dirty && maps.Equal(remote, persisted.Entries) && maps.Equal(owners, persisted.Owners) {
+		return nil
+	}
 	// Rewrite the cache immediately so removed sources cannot become
 	// authoritative again merely by being re-added before a verified refresh.
 	return saveState(s.config.StatePath, persistedState{Entries: s.remote, Owners: s.owners, Sources: s.sources, ETag: s.etag, Modified: s.modified}, s.config.MaxFileBytes)

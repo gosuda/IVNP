@@ -202,7 +202,7 @@ func NewRequestManager(database *Database, sender RequestSender, route ReplyRout
 		config.Rand = cryptorand.Reader
 	}
 	lifecycle, cancel := context.WithCancel(context.Background())
-	workerCount := parallelism.Workers(config.Capacity)
+	workerCount := min(config.Capacity, max(8, 4*parallelism.Workers(config.Capacity)))
 	manager := &RequestManager{
 		database:      database,
 		sender:        sender,
@@ -955,7 +955,7 @@ func (m *RequestManager) send(work sendWork) {
 	m.promoteFallbackLocked(req)
 	req.inFlight = false
 	next, terminal := m.prepareSendLocked(work.key, req)
-	if next == nil && terminal == nil {
+	if next == nil && (terminal == nil || errors.Is(terminal, ErrNoFloodfill)) {
 		terminal = err
 	}
 	if terminal != nil {

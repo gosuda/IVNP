@@ -34,20 +34,26 @@ var (
 	RatchetEncryptBufferSizes = dataplanegarlicecies.RatchetEncryptBufferSizes
 )
 
+const ratchetTagShardCount = 64
+
+type ratchetTagShard struct {
+	mu sync.RWMutex
+	// The lowest live owner routes each tag; collisions retain the other owners.
+	// +checklocks:mu
+	routes map[dataplanegarlicecies.SessionTag]int
+	// +checklocks:mu
+	collisions map[dataplanegarlicecies.SessionTag]map[int]struct{}
+}
+
 // RatchetManager coordinates sharded ECIES ratchet sessions across worker routines.
 //
-// Lock hierarchy: routeMu -> shards[i].mu -> tagMu.
-// tagMu is never held while acquiring routeMu or any shard mutex.
+// Lock hierarchy: routeMu -> shards[i].mu -> tagShards[j].mu.
+// tagShards[j].mu is never held while acquiring routeMu or any shard mutex.
 type RatchetManager struct {
-	routeMu sync.RWMutex
-	tagMu   sync.RWMutex
-	// The lowest live owner routes each tag; collisions retain the other owners.
-	// +checklocks:tagMu
-	tagRoutes map[dataplanegarlicecies.SessionTag]int
-	// +checklocks:tagMu
-	tagCollisions map[dataplanegarlicecies.SessionTag]map[int]struct{}
-	shards        []*dataplanegarlicecies.RatchetManager
-	once          sync.Once
+	routeMu   sync.RWMutex
+	tagShards [ratchetTagShardCount]ratchetTagShard
+	shards    []*dataplanegarlicecies.RatchetManager
+	once      sync.Once
 }
 
 type ratchetTagObserver struct {
@@ -56,41 +62,45 @@ type ratchetTagObserver struct {
 }
 
 func (o ratchetTagObserver) TagAdded(tag dataplanegarlicecies.SessionTag) {
-	m := o.manager
-	m.tagMu.Lock()
-	defer m.tagMu.Unlock()
-	owner, exists := m.tagRoutes[tag]
+	bucket := &o.manager.tagShards[tag[0]&(ratchetTagShardCount-1)]
+	bucket.mu.Lock()
+	defer bucket.mu.Unlock()
+	if bucket.routes == nil {
+		bucket.routes = make(map[dataplanegarlicecies.SessionTag]int, 16)
+	}
+	owner, exists := bucket.routes[tag]
 	if !exists {
-		m.tagRoutes[tag] = o.shard
+		bucket.routes[tag] = o.shard
 		return
 	}
 	if owner == o.shard {
 		return
 	}
-	owners := m.tagCollisions[tag]
+	owners := bucket.collisions[tag]
 	if owners == nil {
-		if m.tagCollisions == nil {
-			m.tagCollisions = make(map[dataplanegarlicecies.SessionTag]map[int]struct{})
+		if bucket.collisions == nil {
+			bucket.collisions = make(map[dataplanegarlicecies.SessionTag]map[int]struct{})
 		}
 		owners = map[int]struct{}{owner: {}}
-		m.tagCollisions[tag] = owners
+		bucket.collisions[tag] = owners
 	}
 	owners[o.shard] = struct{}{}
-	m.tagRoutes[tag] = min(owner, o.shard)
+	bucket.routes[tag] = min(owner, o.shard)
 }
 
 func (o ratchetTagObserver) TagRemoved(tag dataplanegarlicecies.SessionTag) {
 	m := o.manager
-	m.tagMu.Lock()
-	defer m.tagMu.Unlock()
-	owner, exists := m.tagRoutes[tag]
+	bucket := &m.tagShards[tag[0]&(ratchetTagShardCount-1)]
+	bucket.mu.Lock()
+	defer bucket.mu.Unlock()
+	owner, exists := bucket.routes[tag]
 	if !exists {
 		return
 	}
-	owners := m.tagCollisions[tag]
+	owners := bucket.collisions[tag]
 	if owners == nil {
 		if owner == o.shard {
-			delete(m.tagRoutes, tag)
+			delete(bucket.routes, tag)
 		}
 		return
 	}
@@ -100,10 +110,10 @@ func (o ratchetTagObserver) TagRemoved(tag dataplanegarlicecies.SessionTag) {
 		for remaining := range owners {
 			owner = min(owner, remaining)
 		}
-		m.tagRoutes[tag] = owner
+		bucket.routes[tag] = owner
 	}
 	if len(owners) == 1 {
-		delete(m.tagCollisions, tag)
+		delete(bucket.collisions, tag)
 	}
 }
 
@@ -144,8 +154,7 @@ func NewRatchetManager(local *foundation.LocalDestination, config RatchetConfig)
 	// Reserve future and history windows for an active set and its DH replacement.
 	shardCount := min(parallelism.Workers(maxSessions), max(1, maxTags/(4*lookahead)))
 	manager := &RatchetManager{
-		tagRoutes: make(map[dataplanegarlicecies.SessionTag]int, maxTags),
-		shards:    make([]*dataplanegarlicecies.RatchetManager, 0, shardCount),
+		shards: make([]*dataplanegarlicecies.RatchetManager, 0, shardCount),
 	}
 	for index := range shardCount {
 		config.MaxSessions = maxSessions / shardCount
@@ -179,7 +188,6 @@ func (m *RatchetManager) naturalShardIndex(peer foundation.Hash) int {
 }
 
 // +checklocksread:m.routeMu
-// +checklocksexclude:m.tagMu
 func (m *RatchetManager) locatePeerLocked(peer foundation.Hash) (int, bool) {
 	primary := m.naturalShardIndex(peer)
 	if m.shards[primary].HasPeer(peer) {
@@ -194,7 +202,6 @@ func (m *RatchetManager) locatePeerLocked(peer foundation.Hash) (int, bool) {
 }
 
 // +checklocksread:m.routeMu
-// +checklocksexclude:m.tagMu
 func (m *RatchetManager) locateOtherPeerLocked(peer foundation.Hash, skip int) (*dataplanegarlicecies.RatchetManager, bool) {
 	for index, shard := range m.shards {
 		if index != skip && shard.HasPeer(peer) {
@@ -205,7 +212,6 @@ func (m *RatchetManager) locateOtherPeerLocked(peer foundation.Hash, skip int) (
 }
 
 // +checklocksread:m.routeMu
-// +checklocksexclude:m.tagMu
 func (m *RatchetManager) peerShardLocked(peer foundation.Hash) (int, *dataplanegarlicecies.RatchetManager) {
 	if index, ok := m.locatePeerLocked(peer); ok {
 		return index, m.shards[index]
@@ -214,15 +220,30 @@ func (m *RatchetManager) peerShardLocked(peer foundation.Hash) (int, *dataplaneg
 	return index, m.shards[index]
 }
 
+// HasTag reports whether the leading 8-byte session tag of packet is currently
+// indexed by any shard of this RatchetManager.
+func (m *RatchetManager) HasTag(packet []byte) bool {
+	if m == nil || len(packet) < 8 {
+		return false
+	}
+	var tag dataplanegarlicecies.SessionTag
+	copy(tag[:], packet[:8])
+	bucket := &m.tagShards[tag[0]&(ratchetTagShardCount-1)]
+	bucket.mu.RLock()
+	_, indexed := bucket.routes[tag]
+	bucket.mu.RUnlock()
+	return indexed
+}
+
 // +checklocksexclude:m.routeMu
-// +checklocksexclude:m.tagMu
 func (m *RatchetManager) packetShard(packet []byte) (int, *dataplanegarlicecies.RatchetManager) {
 	if len(packet) >= 8 {
 		var tag dataplanegarlicecies.SessionTag
 		copy(tag[:], packet[:8])
-		m.tagMu.RLock()
-		owner, indexed := m.tagRoutes[tag]
-		m.tagMu.RUnlock()
+		bucket := &m.tagShards[tag[0]&(ratchetTagShardCount-1)]
+		bucket.mu.RLock()
+		owner, indexed := bucket.routes[tag]
+		bucket.mu.RUnlock()
 		if indexed {
 			return owner, m.shards[owner]
 		}
@@ -368,10 +389,13 @@ func (m *RatchetManager) ReleaseSensitive() {
 		for _, shard := range m.shards {
 			shard.ReleaseSensitive()
 		}
-		m.tagMu.Lock()
-		clear(m.tagRoutes)
-		clear(m.tagCollisions)
-		m.tagMu.Unlock()
+		for index := range m.tagShards {
+			bucket := &m.tagShards[index]
+			bucket.mu.Lock()
+			clear(bucket.routes)
+			clear(bucket.collisions)
+			bucket.mu.Unlock()
+		}
 	})
 }
 

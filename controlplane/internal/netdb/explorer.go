@@ -93,6 +93,9 @@ func (e *Explorer) Maintain(ctx context.Context) error {
 	var occupancy [BucketCount]uint16
 	e.table.BucketOccupancy(&occupancy)
 	e.drain(now, &occupancy)
+	if e.table.Len() == 0 {
+		return nil
+	}
 	maxInflight := explorerSteadyMaxInflight
 	minimum := e.minimum
 	if e.aggressive != nil && e.aggressive() {
@@ -112,11 +115,25 @@ func (e *Explorer) Maintain(ctx context.Context) error {
 		}
 		done, err := e.requests.Explore(ctx, target)
 		if err != nil {
+			if errors.Is(err, ErrNoFloodfill) {
+				e.cursor = bucket
+				return nil
+			}
 			e.deferBucket(bucket, now)
-			if errors.Is(err, ErrRequestManagerFull) || errors.Is(err, ErrNoFloodfill) {
+			if errors.Is(err, ErrRequestManagerFull) {
 				return nil
 			}
 			return err
+		}
+		select {
+		case res := <-done:
+			if errors.Is(res.Err, ErrNoFloodfill) {
+				e.cursor = bucket
+				return nil
+			}
+			e.deferBucket(bucket, now)
+			continue
+		default:
 		}
 		e.pending[bucket].done = done
 		e.inflight++
@@ -131,14 +148,14 @@ func (e *Explorer) drain(now uint64, occupancy *[BucketCount]uint16) {
 			continue
 		}
 		select {
-		case <-done:
+		case res := <-done:
 			e.pending[bucket].done = nil
 			e.inflight--
-			if occupancy[bucket] < e.currentMinimum() {
-				e.deferBucket(bucket, now)
-			} else {
+			if errors.Is(res.Err, ErrNoFloodfill) || occupancy[bucket] >= e.currentMinimum() {
 				e.failures[bucket] = 0
 				e.nextAt[bucket] = now
+			} else {
+				e.deferBucket(bucket, now)
 			}
 		default:
 		}

@@ -736,3 +736,37 @@ func TestConnectedPeerRespectsBuildFailureCooldownWhenAlternativesExist(t *testi
 		}
 	}
 }
+
+func TestExploratorySelectionFallsBackWhenReorderedPathIncompatible(t *testing.T) {
+	// Only hop0 is directly eligible; hop1 is reachable only via hop0.
+	// If post-selection exploratory re-sorting places hop1 at position 0,
+	// selection must retain the original compatible order instead of returning nil.
+	hop0 := verifiedX25519RouterTransport(t, 1, "NTCP2", "192.0.2.1", "", "OR")
+	hop1 := verifiedX25519RouterTransport(t, 2, "NTCP2", "198.51.100.1", "", "OR")
+	table := controlplanenetdb.NewTable(foundation.Hash{9}, 8)
+	table.StoreVerified(hop0, false, 1)
+	table.StoreVerified(hop1, false, 1)
+
+	profiles := NewPeerProfiles(PeerProfilesConfig{Window: 8})
+	nextTunnel := uint32(200)
+	source, err := NewNetDBOutboundBuildSource(NetDBOutboundBuildSourceConfig{
+		Table: table, Profiles: profiles, LocalRouter: foundation.Hash{9},
+		ReplyRouter: foundation.Hash{10}, ReplyTunnelID: 11,
+		Hops: 2, CandidateLimit: 8, Lifetime: 100, Exploratory: true,
+		Eligible:  func(peer foundation.Hash) bool { return peer == hop0.Hash() },
+		CircuitID: func() uint32 { return 70 },
+		TunnelID:  func() uint32 { nextTunnel++; return nextTunnel },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for attempt := range 16 {
+		build, buildErr := source.NextOutbound(context.Background(), uint64(500+attempt))
+		if buildErr != nil {
+			t.Fatalf("attempt %d failed: %v", attempt, buildErr)
+		}
+		if len(build.Hops) != 2 || build.Hops[0].Router != hop0.Hash() {
+			t.Fatalf("attempt %d selected incompatible hop order: %#v", attempt, build.Hops)
+		}
+	}
+}

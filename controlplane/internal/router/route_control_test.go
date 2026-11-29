@@ -1094,3 +1094,93 @@ func TestRoutePreparationRotatesOutboundCircuitAcrossMultipleLeases(t *testing.T
 		t.Fatalf("second attempt reused failed circuit or lease: initial=%+v next=%+v", initial, next)
 	}
 }
+
+func TestSeedLeaseGatewayAllowsConcurrentDistinctPairs(t *testing.T) {
+	sender, _, _ := routeControlFixture(t, nil)
+	startedA := make(chan struct{})
+	releaseA := make(chan struct{})
+	completedB := make(chan struct{})
+
+	gwA := foundation.Hash{1}
+	gwB := foundation.Hash{2}
+	sender.seedRouterInfo = func(ctx context.Context, _ foundation.Hash, gateway foundation.Hash) error {
+		if gateway == gwA {
+			close(startedA)
+			select {
+			case <-releaseA:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		if gateway == gwB {
+			close(completedB)
+		}
+		return nil
+	}
+
+	outbound := controlplanetunnel.Entry{
+		HopCount: 1,
+		Hops:     [foundation.I2NPMaxVariableBuildRecords]foundation.Hash{{9}},
+		Expires:  50_000,
+	}
+	doneA := make(chan struct{})
+	go func() {
+		defer close(doneA)
+		sender.seedLeaseGateway(t.Context(), outbound, gwA)
+	}()
+	<-startedA
+
+	// While gwA is blocked in network I/O, seeding distinct gwB must not block on seedMu.
+	sender.seedLeaseGateway(t.Context(), outbound, gwB)
+	select {
+	case <-completedB:
+	default:
+		t.Fatal("distinct gateway seed did not execute while another gateway seed was in flight")
+	}
+	close(releaseA)
+	<-doneA
+}
+
+func TestSeedLeaseGatewayCanceledLeaderDoesNotPoisonBackoff(t *testing.T) {
+	sender, _, _ := routeControlFixture(t, nil)
+	leaderStarted := make(chan struct{})
+	var calls atomic.Int32
+	gw := foundation.Hash{7}
+	sender.seedRouterInfo = func(ctx context.Context, _ foundation.Hash, _ foundation.Hash) error {
+		attempt := calls.Add(1)
+		if attempt == 1 {
+			close(leaderStarted)
+			<-ctx.Done()
+			return ctx.Err()
+		}
+		return nil
+	}
+
+	outbound := controlplanetunnel.Entry{
+		HopCount: 1,
+		Hops:     [foundation.I2NPMaxVariableBuildRecords]foundation.Hash{{9}},
+		Expires:  50_000,
+	}
+	leaderCtx, cancelLeader := context.WithCancel(t.Context())
+	leaderDone := make(chan struct{})
+	go func() {
+		defer close(leaderDone)
+		sender.seedLeaseGateway(leaderCtx, outbound, gw)
+	}()
+	<-leaderStarted
+
+	followerDone := make(chan struct{})
+	go func() {
+		defer close(followerDone)
+		sender.seedLeaseGateway(t.Context(), outbound, gw)
+	}()
+
+	cancelLeader()
+	<-leaderDone
+	<-followerDone
+
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("seedRouterInfo calls = %d, want 2 (follower must retry after leader cancel without 10s backoff)", got)
+	}
+}

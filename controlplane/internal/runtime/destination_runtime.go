@@ -772,6 +772,7 @@ func (d *Controller) CreateDestination(ctx context.Context, name string, policy 
 	d.clientRuntimesMu.Lock()
 	d.clientRuntimes = append(d.clientRuntimes, runtime)
 	d.clientRuntimesMu.Unlock()
+	d.requestDestinationMaintenance(runtime)
 	releaseDestinationPrivate(previous.DestinationPrivate)
 	releaseEncryptedLeaseSetPolicies(previous.EncryptedLeaseSetPolicies)
 	return DestinationSummary{Name: name, Address: runtime.local.B32(), Default: name == "default"}, nil

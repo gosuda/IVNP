@@ -535,3 +535,137 @@ func (r testNATRuntime) RetryInterval() time.Duration { return r.retry }
 func (r testNATRuntime) Wait(ctx context.Context, delay time.Duration) bool {
 	return r.wait(ctx, delay)
 }
+
+type blockingNATPMPClient struct {
+	fakeNATPMPClient
+	blockOnCtx bool
+	probed     chan struct{}
+}
+
+func (b *blockingNATPMPClient) PublicAddress(ctx context.Context) (natpmp.PublicAddress, error) {
+	if b.probed != nil {
+		select {
+		case b.probed <- struct{}{}:
+		default:
+		}
+	}
+	if b.blockOnCtx {
+		<-ctx.Done()
+		return natpmp.PublicAddress{}, ctx.Err()
+	}
+	return b.fakeNATPMPClient.PublicAddress(ctx)
+}
+
+func TestParallelNATPMPProbingFindsResponsiveGatewayAndCachesFailureAcrossSpecs(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		local := newNATMappingTestLocal(t)
+		base := staticAddressPublisher{
+			{Transport: "NTCP2", Options: []router.MappingOption{{Key: "v", Value: "2"}}},
+			{Transport: "SSU", Options: []router.MappingOption{{Key: "v", Value: "2"}}},
+		}
+		publisher := newNATMappingPublisher(
+			base,
+			autoTransportConfig{enabled: true, automatic: true},
+			autoTransportConfig{enabled: true, automatic: true},
+			netip.AddrPort{},
+			"",
+			local,
+			discardNATLogger(),
+		).(*natMappingPublisher)
+		publisher.prefixes = func() ([]netip.Prefix, error) {
+			return []netip.Prefix{
+				netip.MustParsePrefix("10.10.0.2/32"),
+				netip.MustParsePrefix("192.168.50.20/24"),
+			}, nil
+		}
+		publisher.route = func(context.Context, string, uint16) (netip.Addr, error) {
+			return netip.MustParseAddr("192.168.50.20"), nil
+		}
+		goodGateway := netip.MustParseAddr("192.168.50.1")
+		responsive := &blockingNATPMPClient{
+			fakeNATPMPClient: fakeNATPMPClient{
+				gateway:  goodGateway,
+				public:   netip.MustParseAddr("198.51.100.88"),
+				external: 44444,
+				lifetime: time.Minute,
+			},
+		}
+		publisher.newNATPMP = func(ep netip.AddrPort) natPMPClient {
+			if ep.Addr() == goodGateway {
+				return responsive
+			}
+			return &blockingNATPMPClient{blockOnCtx: true}
+		}
+		spec := natMappingSpec{transport: "NTCP2", protocol: "TCP", internalPort: 44000, boundAddress: netip.IPv4Unspecified()}
+		mapping, err := publisher.attemptNATPMP(context.Background(), spec, 0)
+		if err != nil {
+			t.Fatalf("parallel attemptNATPMP() error = %v", err)
+		}
+		if mapping.externalPort != 44444 || mapping.public != netip.MustParseAddr("198.51.100.88") {
+			t.Fatalf("unexpected mapping = %#v", mapping)
+		}
+
+		// Verify negative NAT-PMP cache avoids re-probing across a second transport
+		// spec on the same bound address.
+		failing := newNATMappingPublisher(
+			base,
+			autoTransportConfig{enabled: true, automatic: true},
+			autoTransportConfig{enabled: true, automatic: true},
+			netip.MustParseAddrPort("10.2.0.1:5351"),
+			"",
+			local,
+			discardNATLogger(),
+		).(*natMappingPublisher)
+		failing.route = func(context.Context, string, uint16) (netip.Addr, error) {
+			return netip.MustParseAddr("10.2.0.2"), nil
+		}
+		probeClient := &fakeNATPMPClient{publicErr: errors.New("no response")}
+		failing.newNATPMP = func(netip.AddrPort) natPMPClient { return probeClient }
+		if _, err := failing.attemptNATPMP(context.Background(), spec, 0); err == nil {
+			t.Fatal("first failing attemptNATPMP() unexpectedly succeeded")
+		}
+		specUDP := natMappingSpec{transport: "SSU", protocol: "UDP", internalPort: 44001, boundAddress: netip.IPv4Unspecified()}
+		if _, err := failing.attemptNATPMP(context.Background(), specUDP, 0); !errors.Is(err, errNATPMPUnavailable) {
+			t.Fatalf("second attemptNATPMP() error = %v, want errNATPMPUnavailable", err)
+		}
+		probeClient.mu.Lock()
+		calls := probeClient.publicCallsCount
+		probeClient.mu.Unlock()
+		if calls != 1 {
+			t.Fatalf("NAT-PMP public probes = %d, want 1 (negative cached for second spec)", calls)
+		}
+
+		// Verify a positive PublicAddress probe followed by a per-protocol TCP
+		// Map failure does NOT poison the negative cache for the UDP spec.
+		partial := newNATMappingPublisher(
+			base,
+			autoTransportConfig{enabled: true, automatic: true},
+			autoTransportConfig{enabled: true, automatic: true},
+			netip.MustParseAddrPort("10.2.0.1:5351"),
+			"",
+			local,
+			discardNATLogger(),
+		).(*natMappingPublisher)
+		partial.route = func(context.Context, string, uint16) (netip.Addr, error) {
+			return netip.MustParseAddr("10.2.0.2"), nil
+		}
+		mapFailClient := &fakeNATPMPClient{
+			gateway:  netip.MustParseAddr("10.2.0.1"),
+			public:   netip.MustParseAddr("198.51.100.77"),
+			mapErr:   errors.New("tcp port refused"),
+			external: 44445,
+			lifetime: time.Minute,
+		}
+		partial.newNATPMP = func(netip.AddrPort) natPMPClient { return mapFailClient }
+		if _, err := partial.attemptNATPMP(context.Background(), spec, 0); err == nil {
+			t.Fatal("first TCP map failure unexpectedly succeeded")
+		}
+		mapFailClient.mu.Lock()
+		mapFailClient.mapErr = nil
+		mapFailClient.mu.Unlock()
+		udpMapping, err := partial.attemptNATPMP(context.Background(), specUDP, 0)
+		if err != nil || udpMapping.externalPort != 44445 {
+			t.Fatalf("UDP mapping after TCP Map error = %#v, %v; want port 44445", udpMapping, err)
+		}
+	})
+}

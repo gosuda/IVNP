@@ -525,6 +525,7 @@ func (m *SSU2Manager) startIntroducedOutbound(response dataplanessu2.RelayRespon
 		return
 	}
 	pending.tokenSent = true
+	pending.introduced = true
 	relay.started = true
 	m.finishRelayRequestLocked(response.Nonce, relay, nil)
 	m.mu.Unlock()

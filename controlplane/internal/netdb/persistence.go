@@ -8,8 +8,10 @@ import (
 	"os"
 	"slices"
 	"sync"
+	"sync/atomic"
 
 	"gosuda.org/ivnp/foundation"
+	"gosuda.org/ivnp/internal/parallelism"
 	"gosuda.org/ivnp/state"
 )
 
@@ -116,6 +118,20 @@ func (s *RouterInfoStore) Load(nowMillis uint64) (RouterInfoLoadResult, error) {
 	return result, err
 }
 
+type snapshotRecordFrame struct {
+	start      int
+	wireOffset int
+	wireLen    int
+	seenAt     uint64
+}
+
+type verifiedSnapshotRecord struct {
+	info      foundation.NetworkDatabaseRouterInfo
+	floodfill bool
+	seenAt    uint64
+	valid     bool
+}
+
 // +checklocks:s.mu
 func (s *RouterInfoStore) loadLocked(data []byte, nowMillis uint64) (RouterInfoLoadResult, error) {
 	if len(data) < routerSnapshotHeader || !bytes.Equal(data[:8], routerSnapshotMagic[:]) || binary.BigEndian.Uint16(data[8:10]) != routerSnapshotVersion || binary.BigEndian.Uint32(data[10:14]) != s.networkID || !bytes.Equal(data[14:14+foundation.HashLength], s.local[:]) {
@@ -125,43 +141,119 @@ func (s *RouterInfoStore) loadLocked(data []byte, nowMillis uint64) (RouterInfoL
 	if count > s.max {
 		return RouterInfoLoadResult{}, ErrRouterSnapshotOverflow
 	}
+	frames := make([]snapshotRecordFrame, 0, count)
 	cursor := routerSnapshotHeader
-	var result RouterInfoLoadResult
+	var frameErr error
 	for range count {
 		if len(data)-cursor < 10 {
-			return result, ErrRouterSnapshotRecord
+			frameErr = ErrRouterSnapshotRecord
+			break
 		}
+		recordStart := cursor
 		seenAt := binary.BigEndian.Uint64(data[cursor : cursor+8])
 		wireLen := int(binary.BigEndian.Uint16(data[cursor+8 : cursor+10]))
 		cursor += 10
 		if wireLen == 0 || wireLen > foundation.NetworkDatabaseMaxRouterInfoBytes || len(data)-cursor < wireLen+routerSnapshotDigest {
-			return result, ErrRouterSnapshotRecord
+			frameErr = ErrRouterSnapshotRecord
+			break
 		}
-		wire := data[cursor : cursor+wireLen]
-		digest := data[cursor+wireLen : cursor+wireLen+routerSnapshotDigest]
+		frames = append(frames, snapshotRecordFrame{
+			start:      recordStart,
+			wireOffset: cursor,
+			wireLen:    wireLen,
+			seenAt:     seenAt,
+		})
 		cursor += wireLen + routerSnapshotDigest
-		if !snapshotRecordDigestMatches(seenAt, wire, digest) {
-			result.Rejected++
-			continue
+	}
+	if frameErr == nil && cursor != len(data) {
+		frameErr = ErrRouterSnapshotRecord
+	}
+	if len(frames) == 0 {
+		return RouterInfoLoadResult{}, frameErr
+	}
+
+	verified := make([]verifiedSnapshotRecord, len(frames))
+	networkID := s.database.networkID
+	var expireCutoff uint64
+	if nowMillis > ReseedRouterInfoMaxAgeMillis {
+		expireCutoff = nowMillis - ReseedRouterInfoMaxAgeMillis
+	}
+	verifyFrame := func(frame snapshotRecordFrame) verifiedSnapshotRecord {
+		wireEnd := frame.wireOffset + frame.wireLen
+		digest := sha256.Sum256(data[frame.start:wireEnd])
+		if !bytes.Equal(digest[:], data[wireEnd:wireEnd+routerSnapshotDigest]) {
+			return verifiedSnapshotRecord{}
 		}
-		info, parseErr := foundation.NetworkDatabaseParseRouterInfo(wire)
+		seenAt := min(frame.seenAt, nowMillis)
+		if expireCutoff != 0 && seenAt < expireCutoff {
+			return verifiedSnapshotRecord{}
+		}
+		owned := make([]byte, frame.wireLen)
+		copy(owned, data[frame.wireOffset:wireEnd])
+		info, parseErr := foundation.NetworkDatabaseParseRouterInfo(owned)
 		if parseErr != nil {
+			return verifiedSnapshotRecord{}
+		}
+		if networkID != 0 {
+			id, idErr := foundation.NetworkDatabaseNetID(info)
+			if idErr != nil || id != networkID {
+				return verifiedSnapshotRecord{}
+			}
+		}
+		if routerInfoFresh(info, nowMillis, ReseedRouterInfoMaxAgeMillis) != nil || routerInfoFresh(info, seenAt, ReseedRouterInfoMaxAgeMillis) != nil {
+			return verifiedSnapshotRecord{}
+		}
+		valid, verifyErr := info.Verify()
+		if verifyErr != nil || !valid {
+			return verifiedSnapshotRecord{}
+		}
+		return verifiedSnapshotRecord{
+			info:      info,
+			floodfill: foundation.NetworkDatabaseIsFloodfill(info),
+			seenAt:    seenAt,
+			valid:     true,
+		}
+	}
+
+	workers := parallelism.Workers(len(frames))
+	if workers <= 1 {
+		for index, frame := range frames {
+			verified[index] = verifyFrame(frame)
+		}
+	} else {
+		var next atomic.Uint64
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for range workers {
+			go func() {
+				defer wg.Done()
+				for {
+					index := int(next.Add(1) - 1)
+					if index >= len(frames) {
+						return
+					}
+					verified[index] = verifyFrame(frames[index])
+				}
+			}()
+		}
+		wg.Wait()
+	}
+
+	var result RouterInfoLoadResult
+	for _, record := range verified {
+		if !record.valid {
 			result.Rejected++
 			continue
 		}
-		if seenAt > nowMillis {
-			seenAt = nowMillis
-		}
-		if admitErr := s.database.AdmitRouterInfo(info, false, seenAt); admitErr != nil {
-			result.Rejected++
-			continue
-		}
+		s.database.routers.storeVerified(record.info, record.floodfill, record.seenAt, routerTrusted)
 		result.Loaded++
 	}
-	if cursor != len(data) {
-		return result, ErrRouterSnapshotRecord
+	if result.Loaded > 0 {
+		if metrics := s.database.Metrics(); metrics != nil {
+			metrics.SetNetDBRouters(uint64(s.database.routers.Len()))
+		}
 	}
-	return result, nil
+	return result, frameErr
 }
 
 // Save writes one atomic, mode-0600 snapshot if the table changed. A mutation
@@ -224,21 +316,4 @@ func (s *RouterInfoStore) encode(peers []RouterRef) ([]byte, error) {
 		cursor += 10 + len(wire) + routerSnapshotDigest
 	}
 	return data, nil
-}
-
-func snapshotRecordDigest(seenAt uint64, wire []byte) [sha256.Size]byte {
-	var header [10]byte
-	binary.BigEndian.PutUint64(header[:8], seenAt)
-	binary.BigEndian.PutUint16(header[8:], uint16(len(wire)))
-	hash := sha256.New()
-	_, _ = hash.Write(header[:])
-	_, _ = hash.Write(wire)
-	var digest [sha256.Size]byte
-	hash.Sum(digest[:0])
-	return digest
-}
-
-func snapshotRecordDigestMatches(seenAt uint64, wire, expected []byte) bool {
-	digest := snapshotRecordDigest(seenAt, wire)
-	return len(expected) == len(digest) && bytes.Equal(expected, digest[:])
 }

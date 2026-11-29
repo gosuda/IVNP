@@ -1,15 +1,20 @@
 package ntcp2
 
 import (
+	"bufio"
 	"net"
 	"sync"
 )
+
+const sessionReadBufferSize = 64 * 1024
 
 // Session manages an established NTCP2 connection with directional encryption states.
 //
 // Lock hierarchy: lifecycle -> writeMu.
 type Session struct {
 	conn net.Conn
+	// +checklocks:lifecycle
+	reader *bufio.Reader
 	// +checklocks:lifecycle
 	// +checklocks:writeMu
 	send *Direction
@@ -21,7 +26,11 @@ type Session struct {
 }
 
 func NewSession(conn net.Conn, send, receive *Direction) *Session {
-	return &Session{conn: conn, send: send, receive: receive}
+	var reader *bufio.Reader
+	if conn != nil && receive != nil {
+		reader = bufio.NewReaderSize(conn, sessionReadBufferSize)
+	}
+	return &Session{conn: conn, reader: reader, send: send, receive: receive}
 }
 func (s *Session) Conn() net.Conn { return s.conn }
 
@@ -46,6 +55,9 @@ func (s *Session) Read(dst []byte) ([]byte, error) {
 	if s.receive == nil {
 		return nil, net.ErrClosed
 	}
+	if s.reader != nil {
+		return s.receive.ReadFrame(s.reader, dst)
+	}
 	return s.receive.ReadFrame(s.conn, dst)
 }
 
@@ -66,6 +78,7 @@ func (s *Session) Close() error {
 			s.receive.ReleaseSensitive()
 			s.receive = nil
 		}
+		s.reader = nil
 		s.lifecycle.Unlock()
 	})
 	return err

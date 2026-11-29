@@ -978,6 +978,7 @@ func TestTunnelReliabilityKarnFastRetransmitAndNACKs(t *testing.T) {
 		t.Fatalf("RTO sample = %v, want %v", got, want)
 	}
 
+	connection.congestion = dataplanestreaming.NewCongestionWindow(dataplanestreaming.MinWindow)
 	connection.pending[3] = pendingPacket{wire: []byte{3}, sent: now}
 	nack := []byte{0, 0, 0, 3}
 	for range 2 {
@@ -1173,5 +1174,70 @@ func TestTunnelHandshakeClearsPreRTTPacingAndPacesFromSRTT(t *testing.T) {
 	wantInterval := connection.rto.SRTT() / (time.Duration(connection.congestion.Window()) * 8)
 	if interval := connection.nextPaced.Sub(now); interval != wantInterval {
 		t.Fatalf("post-handshake pacing interval = %v, want %v", interval, wantInterval)
+	}
+}
+
+type captureTunnelSender func(context.Context, Delivery) error
+
+func (f captureTunnelSender) SendTunnel(ctx context.Context, delivery Delivery) error {
+	return f(ctx, delivery)
+}
+
+// +checklocksignore
+func TestWriteClampsPayloadWhenNACKsReachPeerMaxPayloadSize(t *testing.T) {
+	var (
+		mu   sync.Mutex
+		sent []Packet
+	)
+	sender := captureTunnelSender(func(_ context.Context, delivery Delivery) error {
+		pkt, err := dataplanestreaming.Parse(delivery.Payload)
+		if err != nil {
+			return err
+		}
+		mu.Lock()
+		sent = append(sent, pkt)
+		mu.Unlock()
+		return nil
+	})
+	localDest, err := foundation.GenerateLegacyLocalDestination()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(localDest.ReleaseSensitive)
+	network, err := NewTunnelNetwork(TunnelNetworkConfig{
+		Destination:     localDest,
+		Sender:          sender,
+		RetransmitAfter: time.Second,
+		MaxRetries:      4,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer network.Close()
+
+	connection := network.newConn(1, 2, foundation.Hash{1}, foundation.Identity{}, 1, 2, true)
+	connection.peerMaxPayloadSize = minPeerMaxPayloadSize // 512 bytes
+	connection.expect = 1
+	// Populate a 128-packet gap so acknowledgmentsLocked() produces 512 bytes of NACKs.
+	connection.reordered[1+dataplanestreaming.MaxWindow] = receivedPacket{payload: []byte("tail")}
+	connection.congestion = dataplanestreaming.NewCongestionWindow(dataplanestreaming.MaxWindow)
+
+	payload := bytes.Repeat([]byte{'A'}, 4096)
+	n, writeErr := connection.Write(payload)
+	if writeErr != nil || n != len(payload) {
+		t.Fatalf("Write() = %d, %v; want %d, nil", n, writeErr, len(payload))
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(sent) != len(payload)/minPeerMaxPayloadSize {
+		t.Fatalf("sent packet count = %d, want %d", len(sent), len(payload)/minPeerMaxPayloadSize)
+	}
+	for i, pkt := range sent {
+		if len(pkt.Payload)+len(pkt.NACKs) > minPeerMaxPayloadSize {
+			t.Fatalf("packet %d exceeded peerMaxPayloadSize: payload=%d nacks=%d", i, len(pkt.Payload), len(pkt.NACKs))
+		}
+		if pkt.Sequence != uint32(i+1) {
+			t.Fatalf("packet %d sequence = %d, want %d", i, pkt.Sequence, i+1)
+		}
 	}
 }

@@ -443,6 +443,7 @@ type Controller struct {
 	destinationMu          sync.Mutex
 	maintenanceDone        chan struct{}
 	explorationDone        chan struct{}
+	explorationWake        chan struct{}
 	publicationWake        chan struct{}
 	destinationWake        chan *destinationRuntime
 	destinationTunnelWake  chan *destinationRuntime
@@ -689,6 +690,12 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 	if cfg.Tunnel.Enabled && !options.DisableClientDestinations && len(bundle.Destinations)+len(bundle.DestinationPrivate) > cfg.State.MaxDestinations {
 		return nil, ErrTooManyDestinations
 	}
+	decodedDestinations := make(map[string]*foundation.LocalDestination, len(bundle.DestinationPrivate))
+	defer func() {
+		for _, local := range decodedDestinations {
+			local.ReleaseSensitive()
+		}
+	}()
 	if cfg.Tunnel.Enabled && !options.Embedded && !options.DisableClientDestinations {
 		if bundle.DestinationPrivate == nil {
 			bundle.DestinationPrivate = make(map[string][]byte)
@@ -704,23 +711,26 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 			}
 			identity, identityErr := local.Identity()
 			oldHash := local.Hash()
-			local.ReleaseSensitive()
 			if identityErr != nil {
+				local.ReleaseSensitive()
 				return nil, identityErr
 			}
 			if identity.CryptoKeyType() == foundation.CryptoElGamal {
+				decodedDestinations[name] = local
 				continue
 			}
+			local.ReleaseSensitive()
 			replacement, generateErr := foundation.GenerateLegacyLocalDestination()
 			if generateErr != nil {
 				return nil, generateErr
 			}
 			private, privateErr := destinationPrivate(replacement)
 			newHash := replacement.Hash()
-			replacement.ReleaseSensitive()
 			if privateErr != nil {
+				replacement.ReleaseSensitive()
 				return nil, privateErr
 			}
+			decodedDestinations[name] = replacement
 			clear(encoded)
 			bundle.DestinationPrivate[name] = private
 			migrated = true
@@ -740,10 +750,11 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 				return nil, localErr
 			}
 			private, privateErr := destinationPrivate(local)
-			local.ReleaseSensitive()
 			if privateErr != nil {
+				local.ReleaseSensitive()
 				return nil, privateErr
 			}
+			decodedDestinations[name] = local
 			bundle.DestinationPrivate[name] = private
 			delete(bundle.Destinations, name)
 			migrated = true
@@ -754,10 +765,11 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 				return nil, localErr
 			}
 			private, privateErr := destinationPrivate(local)
-			local.ReleaseSensitive()
 			if privateErr != nil {
+				local.ReleaseSensitive()
 				return nil, privateErr
 			}
+			decodedDestinations["default"] = local
 			bundle.DestinationPrivate["default"] = private
 			migrated = true
 		}
@@ -1051,18 +1063,8 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 		}
 	}()
 	if cfg.Tunnel.Enabled {
-		seenDestinations := make(map[foundation.Hash]string, len(bundle.DestinationPrivate))
-		for name, encoded := range bundle.DestinationPrivate {
-			destination, importErr := foundation.ImportLocalDestination(encoded)
-			if importErr != nil {
-				return nil, importErr
-			}
-			hash := destination.Hash()
-			destination.ReleaseSensitive()
-			if previous, exists := seenDestinations[hash]; exists {
-				return nil, fmt.Errorf("%w: %q and %q", ErrDuplicateDestination, previous, name)
-			}
-			seenDestinations[hash] = name
+		if dupErr := verifyUniqueDecodedDestinations(bundle.DestinationPrivate, decodedDestinations, !options.DisableClientDestinations); dupErr != nil {
+			return nil, dupErr
 		}
 	}
 	if cfg.Tunnel.Enabled {
@@ -1207,7 +1209,7 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 		}
 		if !options.DisableClientDestinations {
 			for name, encoded := range bundle.DestinationPrivate {
-				destination, importErr := foundation.ImportLocalDestination(encoded)
+				destination, importErr := takeDecodedDestination(decodedDestinations, name, encoded)
 				if importErr != nil {
 					return nil, importErr
 				}
@@ -1309,6 +1311,7 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 		destinationTunnelWake:  make(chan *destinationRuntime, max(1, cfg.State.MaxDestinations)),
 		destinationPublishWake: make(chan *destinationRuntime, max(1, cfg.State.MaxDestinations)),
 		publicationWake:        make(chan struct{}, 1),
+		explorationWake:        make(chan struct{}, 1),
 		tunnelWake:             make(chan struct{}, 1),
 		netdbSaveWake:          make(chan struct{}, 1),
 	}
@@ -1328,6 +1331,41 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 	keepBundle = true
 	keepTaintedDir = true
 	return d, nil
+}
+
+func verifyUniqueDecodedDestinations(encoded map[string][]byte, decoded map[string]*foundation.LocalDestination, retain bool) error {
+	seen := make(map[foundation.Hash]string, len(encoded))
+	for name, raw := range encoded {
+		destination := decoded[name]
+		if destination == nil {
+			var err error
+			destination, err = foundation.ImportLocalDestination(raw)
+			if err != nil {
+				return err
+			}
+			if retain {
+				decoded[name] = destination
+			}
+		}
+		hash := destination.Hash()
+		if !retain {
+			delete(decoded, name)
+			destination.ReleaseSensitive()
+		}
+		if previous, exists := seen[hash]; exists {
+			return fmt.Errorf("%w: %q and %q", ErrDuplicateDestination, previous, name)
+		}
+		seen[hash] = name
+	}
+	return nil
+}
+
+func takeDecodedDestination(decoded map[string]*foundation.LocalDestination, name string, raw []byte) (*foundation.LocalDestination, error) {
+	if destination := decoded[name]; destination != nil {
+		delete(decoded, name)
+		return destination, nil
+	}
+	return foundation.ImportLocalDestination(raw)
 }
 
 // transitAdmission wires the configured transit participation policy: routers
@@ -1466,6 +1504,9 @@ func (d *Controller) startMaintenance() {
 	go d.periodicMaintenanceLoop(interval)
 	for _, runtime := range d.clientRuntimeSnapshot() {
 		d.requestDestinationMaintenance(runtime)
+	}
+	if d.database.Routers().Len() > 0 {
+		d.requestExploratoryMaintenance()
 	}
 	d.stateMu.Lock()
 	retryMasterLock := d.taintedDir != "" && d.promoteToMaster && d.masterStatePath != ""
@@ -1614,6 +1655,16 @@ func (d *Controller) maintainDestinationTunnels(runtime *destinationRuntime) {
 	d.recordMaintenanceError(result)
 }
 
+func (d *Controller) requestExploration() {
+	if d == nil || d.explorationWake == nil {
+		return
+	}
+	select {
+	case d.explorationWake <- struct{}{}:
+	default:
+	}
+}
+
 func (d *Controller) explorationLoop() {
 	defer close(d.explorationDone)
 	steadyDelay := cmp.Or(d.config.NetDB.ExplorationSteadyDelay, daemonNetDBExplorationSteadyDelay)
@@ -1631,10 +1682,10 @@ func (d *Controller) explorationLoop() {
 		timer := time.NewTimer(delay)
 		select {
 		case <-d.ctx.Done():
-			if !timer.Stop() {
-				<-timer.C
-			}
+			timer.Stop()
 			return
+		case <-d.explorationWake:
+			timer.Stop()
 		case <-timer.C:
 		}
 	}
@@ -2014,6 +2065,7 @@ func (d *Controller) recordReseedOutcome(err error) {
 	if err == nil {
 		d.registry.IncReseedSuccesses()
 		d.requestAllTunnelMaintenance()
+		d.requestExploration()
 		if d.publicationWake != nil {
 			select {
 			case d.publicationWake <- struct{}{}:
@@ -2391,6 +2443,7 @@ func (d *Controller) ImportRouterInfo(ctx context.Context, wire []byte) (foundat
 		return foundation.Hash{}, fmt.Errorf("controlplane: netdb admission: %w", err)
 	}
 	d.requestAllTunnelMaintenance()
+	d.requestExploration()
 	if d.publicationWake != nil {
 		select {
 		case d.publicationWake <- struct{}{}:

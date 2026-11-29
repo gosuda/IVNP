@@ -2437,6 +2437,7 @@ func TestSSU2RetransmitLoopSubSecondDeadlineAvoidsTickQuantization(t *testing.T)
 		manager, session := newSSU2SendTestHarness(t)
 		ctx, cancel := context.WithCancel(t.Context())
 		manager.ctx = ctx
+		manager.retransmitWake = make(chan struct{}, 1)
 		manager.relayTagPending = map[foundation.Hash]time.Time{session.peer: time.Now().Add(time.Hour)}
 		t.Cleanup(func() {
 			cancel()
@@ -2483,6 +2484,143 @@ func TestSSU2RetransmitLoopSubSecondDeadlineAvoidsTickQuantization(t *testing.T)
 		session.sendMu.Unlock()
 		if attemptsAtDue != 1 || latestAtDue != 2 {
 			t.Fatalf("sub-second RTO deadline did not retransmit at t=1.25s: attempts=%d latest=%d", attemptsAtDue, latestAtDue)
+		}
+	})
+}
+
+func TestSSU2FastRetransmitWakesLoopImmediately(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		manager, session := newSSU2SendTestHarness(t)
+		ctx, cancel := context.WithCancel(t.Context())
+		manager.ctx = ctx
+		manager.retransmitWake = make(chan struct{}, 1)
+		manager.relayTagPending = map[foundation.Hash]time.Time{session.peer: time.Now().Add(time.Hour)}
+		t.Cleanup(func() {
+			cancel()
+			manager.wg.Wait()
+		})
+		go func() {
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case slot := <-manager.egressQueue:
+					slot.done <- nil
+					manager.egressFree <- slot
+				}
+			}
+		}()
+		manager.wg.Add(1)
+		go manager.retransmitLoop()
+		synctest.Wait()
+
+		now := time.Now()
+		payload := []byte{dataplanessu2.BlockPadding, 0, 5, 0, 0, 0, 0, 0}
+		session.sendMu.Lock()
+		sent1 := session.retainPayload(payload, now)
+		sent1.latestPacket = 1
+		session.sent[1] = sent1
+		for pkt := uint32(2); pkt <= 4; pkt++ {
+			other := session.retainPayload(payload, now)
+			other.latestPacket = pkt
+			session.sent[pkt] = other
+		}
+		session.nextPacket = 5
+		session.sendMu.Unlock()
+
+		// Three advancing ACKs for packets 2, 3, and 4 leave packet 1 with 3 NACKs.
+		if session.acknowledge([]dataplanessu2.ACKRange{{Start: 2, End: 2}}, now.Add(2*time.Millisecond)) {
+			t.Fatal("acknowledge(2) triggered fast retransmit prematurely")
+		}
+		if session.acknowledge([]dataplanessu2.ACKRange{{Start: 3, End: 3}}, now.Add(4*time.Millisecond)) {
+			t.Fatal("acknowledge(3) triggered fast retransmit prematurely")
+		}
+		if fastRetransmit := session.acknowledge([]dataplanessu2.ACKRange{{Start: 4, End: 4}}, now.Add(6*time.Millisecond)); !fastRetransmit {
+			t.Fatal("acknowledge(4) fastRetransmit = false, want true on 3 NACKs")
+		}
+		manager.wakeRetransmit()
+		synctest.Wait()
+
+		// Without advancing the 1s RTO timer, fast retransmit must fire immediately.
+		session.sendMu.Lock()
+		attempts := sent1.attempts
+		latest := sent1.latestPacket
+		session.sendMu.Unlock()
+		if attempts != 1 || latest != 5 {
+			t.Fatalf("fast retransmit did not wake immediately: attempts=%d latest=%d", attempts, latest)
+		}
+	})
+}
+
+func TestSSU2OutboundWaiterCancelCleansUpPending(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		net_ := newSSU2SimNetwork(t)
+		aliceConn := newSSU2SimConn(t, net_, "alice")
+		bobConn := newSSU2SimConn(t, net_, "bob")
+		alice, aliceStatic, aliceIntro := newSSU2TestLocal(t, aliceConn.LocalAddr().String())
+		bob, _, _ := newSSU2TestLocal(t, bobConn.LocalAddr().String())
+		aliceDB := newTransportTestPeers()
+		now := uint64(time.Now().UnixMilli())
+		if err := aliceDB.AdmitRouterInfo(bob.Snapshot(), now); err != nil {
+			t.Fatal(err)
+		}
+		aliceManager := newSSU2LiveManager(t, aliceDB, aliceStatic, aliceIntro, 30*time.Second, time.Minute)
+		ctx := t.Context()
+		startSSU2SimManager(t, ctx, aliceManager, aliceConn, alice, nil)
+		t.Cleanup(func() { closeSSU2LiveManager(t, aliceManager) })
+
+		// Bob never reads packets; Alice's waiter cancels after 50ms.
+		dialCtx, cancelDial := context.WithTimeout(ctx, 50*time.Millisecond)
+		defer cancelDial()
+		if err := aliceManager.EnsureSession(dialCtx, bob.Hash()); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("EnsureSession() error = %v, want context.DeadlineExceeded", err)
+		}
+		aliceManager.mu.RLock()
+		pendingCount := len(aliceManager.outbound)
+		addrCount := len(aliceManager.outboundAddr)
+		aliceManager.mu.RUnlock()
+		if pendingCount != 0 || addrCount != 0 {
+			t.Fatalf("canceled outbound handshake leaked pending state: outbound=%d outboundAddr=%d", pendingCount, addrCount)
+		}
+	})
+}
+
+func TestSSU2OutboundHandshakeSucceedsOnHighLatencyLinkOver500msRTT(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		net_ := newSSU2SimNetwork(t)
+		aliceConn := newSSU2SimConn(t, net_, "alice")
+		bobConn := newSSU2SimConn(t, net_, "bob")
+		alice, aliceStatic, aliceIntro := newSSU2TestLocal(t, aliceConn.LocalAddr().String())
+		bob, bobStatic, bobIntro := newSSU2TestLocal(t, bobConn.LocalAddr().String())
+		aliceDB := newTransportTestPeers()
+		bobDB := newTransportTestPeers()
+		now := uint64(time.Now().UnixMilli())
+		if err := aliceDB.AdmitRouterInfo(bob.Snapshot(), now); err != nil {
+			t.Fatal(err)
+		}
+		if err := bobDB.AdmitRouterInfo(alice.Snapshot(), now); err != nil {
+			t.Fatal(err)
+		}
+		aliceManager := newSSU2LiveManager(t, aliceDB, aliceStatic, aliceIntro, 15*time.Second, time.Minute)
+		bobManager := newSSU2LiveManager(t, bobDB, bobStatic, bobIntro, 15*time.Second, time.Minute)
+		ctx := t.Context()
+		startSSU2SimManager(t, ctx, aliceManager, aliceConn, alice, nil)
+		startSSU2SimManager(t, ctx, bobManager, bobConn, bob, nil)
+		t.Cleanup(func() {
+			closeSSU2LiveManager(t, aliceManager)
+			closeSSU2LiveManager(t, bobManager)
+		})
+
+		// 650ms RTT exceeds the 500ms outbound TokenRequest retransmit timer,
+		// so Bob emits a duplicate Retry while Alice is awaiting SessionCreated.
+		net_.SetLink(net_.Host("alice").Addr(), net_.Host("bob").Addr(), simnet.LinkConfig{Latency: 325 * time.Millisecond})
+		net_.SetLink(net_.Host("bob").Addr(), net_.Host("alice").Addr(), simnet.LinkConfig{Latency: 325 * time.Millisecond})
+
+		if err := aliceManager.EnsureSession(ctx, bob.Hash()); err != nil {
+			t.Fatalf("high-latency (>500ms RTT) SSU2 handshake failed: %v", err)
+		}
+		if !aliceManager.HasSession(bob.Hash()) {
+			t.Fatal("high-latency SSU2 session not established")
 		}
 	})
 }

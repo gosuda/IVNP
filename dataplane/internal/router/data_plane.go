@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/flate"
 	"context"
+	"crypto/ecdh"
 	"encoding/binary"
 	"errors"
 	"hash/crc32"
@@ -85,7 +86,9 @@ type GarlicReceiver struct {
 	metrics        *observability.Registry
 	logger         *slog.Logger
 	// +checklocks:lifecycleMu
-	staticPrivate [32]byte
+	staticKey *ecdh.PrivateKey
+	// +checklocks:lifecycleMu
+	staticPublic [32]byte
 	// +checklocks:lifecycleMu
 	hasStatic bool
 	// +checklocks:lifecycleMu
@@ -195,7 +198,14 @@ func NewGarlicReceiver(config GarlicReceiverConfig) (*GarlicReceiver, error) {
 		replyKeys: config.ReplyKeys, now: config.Now, metrics: config.Metrics, logger: config.Logger, hasStatic: len(config.StaticPrivate) == 32,
 		replyScratch: new(sync.Pool),
 	}
-	copy(receiver.staticPrivate[:], config.StaticPrivate)
+	if receiver.hasStatic {
+		key, keyErr := ecdh.X25519().NewPrivateKey(config.StaticPrivate)
+		if keyErr != nil {
+			return nil, ErrDataPlaneConfig
+		}
+		receiver.staticKey = key
+		copy(receiver.staticPublic[:], key.PublicKey().Bytes())
+	}
 	for hash, destination := range config.Destinations {
 		if _, err := receiver.RegisterDestination(hash, destination); err != nil {
 			receiver.ReleaseSensitive()
@@ -267,7 +277,8 @@ func (r *GarlicReceiver) ReleaseSensitive() {
 		delete(r.destinations, hash)
 	}
 	r.destinationsMu.Unlock()
-	clear(r.staticPrivate[:])
+	clear(r.staticPublic[:])
+	r.staticKey = nil
 	// Every acquire path below clears its reply buffer before returning it to
 	// the pool, even on error, so dropping the pool here is safe; handlers
 	// capture the pool pointer under the read lock, so replacing the field
@@ -374,11 +385,48 @@ func (r *GarlicReceiver) HandleGarlicFrom(source I2NPSource, message foundation.
 			return unwrapErr
 		}
 	}
+	plainCap := min(len(outer.Encrypted), foundation.I2NPI2PDMaxPayload)
+	var tagMatched *garlicDestinationState
+	if len(outer.Encrypted) >= 8 && len(outer.Encrypted) <= foundation.I2NPI2PDMaxPayload {
+		for _, destination := range destinations {
+			if destination.Ratchet == nil || !destination.Ratchet.HasTag(outer.Encrypted) {
+				continue
+			}
+			tagMatched = destination
+			scratch := destination.getScratch()
+			result, receiveErr := destination.Ratchet.Receive(scratch.plaintext[:plainCap], scratch.reply[:], outer.Encrypted, now)
+			if receiveErr != nil {
+				clear(scratch.plaintext[:plainCap])
+				clear(scratch.reply[:])
+				destination.scratch.Put(scratch)
+				break
+			}
+			if result.Candidate != nil {
+				defer result.Candidate.Discard()
+			}
+			if destination.Limiter != nil && !destination.Limiter.TryAcquire(uint64(len(outer.Encrypted))) {
+				clear(scratch.plaintext[:plainCap])
+				if len(result.Reply) > 0 {
+					clear(scratch.reply[:len(result.Reply)])
+				}
+				destination.scratch.Put(scratch)
+				return ErrDestinationBandwidth
+			}
+			unlock()
+			receiveErr = r.handleRatchetResult(destination, result, now)
+			clear(scratch.plaintext[:plainCap])
+			if len(result.Reply) > 0 {
+				clear(scratch.reply[:len(result.Reply)])
+			}
+			destination.scratch.Put(scratch)
+			return receiveErr
+		}
+	}
 	if r.hasStatic {
 		plainLen := len(outer.Encrypted) - 32 - 16
 		if plainLen > 0 && plainLen <= foundation.I2NPI2PDMaxPayload {
 			scratch, scratchPool := r.getReplyScratch()
-			inner, openErr := dataplanegarlicecies.OpenRouterMessage(scratch[:plainLen], r.staticPrivate[:], outer.Encrypted, now)
+			inner, openErr := dataplanegarlicecies.OpenRouterMessageWithKey(scratch[:plainLen], r.staticKey, r.staticPublic[:], outer.Encrypted, now)
 			if openErr == nil {
 				unlock()
 				openErr = r.service.
@@ -393,13 +441,13 @@ func (r *GarlicReceiver) HandleGarlicFrom(source I2NPSource, message foundation.
 		}
 	}
 	for _, destination := range destinations {
-		if destination.Ratchet == nil || len(outer.Encrypted) > foundation.I2NPI2PDMaxPayload {
+		if destination == tagMatched || destination.Ratchet == nil || len(outer.Encrypted) > foundation.I2NPI2PDMaxPayload {
 			continue
 		}
 		scratch := destination.getScratch()
-		result, receiveErr := destination.Ratchet.Receive(scratch.plaintext[:], scratch.reply[:], outer.Encrypted, now)
+		result, receiveErr := destination.Ratchet.Receive(scratch.plaintext[:plainCap], scratch.reply[:], outer.Encrypted, now)
 		if receiveErr != nil {
-			clear(scratch.plaintext[:])
+			clear(scratch.plaintext[:plainCap])
 			clear(scratch.reply[:])
 			destination.scratch.Put(scratch)
 			continue
@@ -408,15 +456,19 @@ func (r *GarlicReceiver) HandleGarlicFrom(source I2NPSource, message foundation.
 			defer result.Candidate.Discard()
 		}
 		if destination.Limiter != nil && !destination.Limiter.TryAcquire(uint64(len(outer.Encrypted))) {
-			clear(scratch.plaintext[:])
-			clear(scratch.reply[:])
+			clear(scratch.plaintext[:plainCap])
+			if len(result.Reply) > 0 {
+				clear(scratch.reply[:len(result.Reply)])
+			}
 			destination.scratch.Put(scratch)
 			return ErrDestinationBandwidth
 		}
 		unlock()
-		receiveErr = r.handleRatchetResult(destination, result, scratch.reply[:], now)
-		clear(scratch.plaintext[:])
-		clear(scratch.reply[:])
+		receiveErr = r.handleRatchetResult(destination, result, now)
+		clear(scratch.plaintext[:plainCap])
+		if len(result.Reply) > 0 {
+			clear(scratch.reply[:len(result.Reply)])
+		}
 		destination.scratch.Put(scratch)
 		return receiveErr
 	}
@@ -425,15 +477,14 @@ func (r *GarlicReceiver) HandleGarlicFrom(source I2NPSource, message foundation.
 			continue
 		}
 		scratch := destination.getScratch()
-		payload, _, _, receiveErr := destination.Sessions.Receive(scratch.plaintext[:], outer.Encrypted, destination.Private, now)
+		payload, _, _, receiveErr := destination.Sessions.Receive(scratch.plaintext[:plainCap], outer.Encrypted, destination.Private, now)
 		if receiveErr != nil {
-			clear(scratch.plaintext[:])
-			clear(scratch.reply[:])
+			clear(scratch.plaintext[:plainCap])
 			destination.scratch.Put(scratch)
 			continue
 		}
 		if destination.Limiter != nil && !destination.Limiter.TryAcquire(uint64(len(outer.Encrypted))) {
-			clear(scratch.plaintext[:])
+			clear(scratch.plaintext[:plainCap])
 			destination.scratch.Put(scratch)
 			return ErrDestinationBandwidth
 		}
@@ -444,14 +495,14 @@ func (r *GarlicReceiver) HandleGarlicFrom(source I2NPSource, message foundation.
 			parseErr = r.service.handleDestinationGarlicCloveSet(destination.hash, set, now, false)
 		}
 
-		clear(scratch.plaintext[:])
+		clear(scratch.plaintext[:plainCap])
 		destination.scratch.Put(scratch)
 		return parseErr
 	}
 	return ErrGarlicDestination
 }
 
-func (r *GarlicReceiver) handleRatchetResult(destination *garlicDestinationState, result dataplanegarlic.RatchetResult, replyDst []byte, now uint64) error {
+func (r *GarlicReceiver) handleRatchetResult(destination *garlicDestinationState, result dataplanegarlic.RatchetResult, now uint64) error {
 	if len(result.Payload) == 0 && len(result.Reply) == 0 && !result.ReplyRequested {
 		return nil
 	}
@@ -466,7 +517,7 @@ func (r *GarlicReceiver) handleRatchetResult(destination *garlicDestinationState
 			dispatchErr = appendError(dispatchErr, r.service.dispatchDestinationClove(destination.hash, result.Peer, clove.Delivery, clove.Message, now))
 		}
 		if result.ReplyRequested && !result.Terminated {
-			dispatchErr = appendError(dispatchErr, sendRatchetResponse(destination, result, replyDst, now))
+			dispatchErr = appendError(dispatchErr, sendRatchetResponse(destination, result, now))
 		}
 		return dispatchErr
 	}
@@ -527,7 +578,7 @@ func (r *GarlicReceiver) handleRatchetResult(destination *garlicDestinationState
 	return dispatchErr
 }
 
-func sendRatchetResponse(destination *garlicDestinationState, result dataplanegarlic.RatchetResult, replyDst []byte, now uint64) error {
+func sendRatchetResponse(destination *garlicDestinationState, result dataplanegarlic.RatchetResult, now uint64) error {
 	if destination.ReserveRatchetReply == nil || result.Peer == (foundation.Hash{}) {
 		return ErrGarlicDestination
 	}
@@ -538,7 +589,9 @@ func sendRatchetResponse(destination *garlicDestinationState, result dataplanega
 	defer reservation.Release()
 	// At most one ACK per packet and one NextKey per direction.
 	var plain [7 + 2*38]byte
-	packet, err := destination.Ratchet.EncryptExistingWithScratch(replyDst, plain[:], result.Peer, nil, dataplanegarlic.RatchetOptions{ACKs: result.ACKRequests}, now)
+	var replyBuf [256]byte
+	defer clear(replyBuf[:])
+	packet, err := destination.Ratchet.EncryptExistingWithScratch(replyBuf[:], plain[:], result.Peer, nil, dataplanegarlic.RatchetOptions{ACKs: result.ACKRequests}, now)
 	if err != nil {
 		return err
 	}

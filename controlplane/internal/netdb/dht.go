@@ -6,7 +6,6 @@ import (
 	"errors"
 	"math/bits"
 	"net/netip"
-	"slices"
 	"sync"
 
 	"gosuda.org/ivnp/foundation"
@@ -65,6 +64,11 @@ type Table struct {
 	floodfills map[foundation.Hash]struct{}
 	// +checklocks:mu
 	routing kBucketSet
+	// bandSubnets tracks per-distance-band subnet counts for members present in
+	// routing so routingAllowsSubnetsLocked runs in O(1) instead of scanning all
+	// buckets on every admission.
+	// +checklocks:mu
+	bandSubnets [BucketCount]map[routingSubnet]int
 	// +checklocks:mu
 	generation    uint64
 	selectionPool chan *routerSelectionBuffer
@@ -175,9 +179,11 @@ func (t *Table) evictLeastUsefulLocked() {
 		}
 	}
 	if found {
+		if evicted, ok := t.routers[victim]; ok && t.routing.remove(t.local, victim) {
+			t.adjustBandSubnetsLocked(victim, evicted.subnets[:evicted.subnetCount], -1)
+		}
 		delete(t.routers, victim)
 		delete(t.floodfills, victim)
-		t.routing.remove(t.local, victim)
 		t.generation++
 	}
 }
@@ -413,6 +419,7 @@ func (t *Table) storeVerified(info foundation.NetworkDatabaseRouterInfo, floodfi
 			}
 			return
 		}
+		oldSubnets, oldSubnetCount := old.subnets, old.subnetCount
 		old.info, old.floodfill = info, floodfill
 		old.trusted = old.trusted || trusted
 		old.subnets, old.subnetCount = subnets, subnetCount
@@ -425,17 +432,19 @@ func (t *Table) storeVerified(info foundation.NetworkDatabaseRouterInfo, floodfi
 		} else {
 			delete(t.floodfills, hash)
 		}
-		if !t.routingAllowsSubnetsLocked(hash, subnets[:subnetCount]) {
-			t.routing.remove(t.local, hash)
+		if t.routing.contains(t.local, hash) {
+			t.adjustBandSubnetsLocked(hash, oldSubnets[:oldSubnetCount], -1)
+			if !t.routingAllowsSubnetsLocked(hash, subnets[:subnetCount]) {
+				t.routing.remove(t.local, hash)
+			} else {
+				t.adjustBandSubnetsLocked(hash, subnets[:subnetCount], 1)
+			}
 		}
 		t.generation++
 		return
 	}
 	if len(t.routers) >= t.routerLimit {
 		t.evictLeastUsefulLocked()
-	}
-	if t.routingAllowsSubnetsLocked(hash, subnets[:subnetCount]) {
-		t.routing.add(t.local, hash, seenAt)
 	}
 	t.routers[hash] = routerEntry{
 		info:        info,
@@ -448,7 +457,55 @@ func (t *Table) storeVerified(info foundation.NetworkDatabaseRouterInfo, floodfi
 	if floodfill {
 		t.floodfills[hash] = struct{}{}
 	}
+	if t.routingAllowsSubnetsLocked(hash, subnets[:subnetCount]) {
+		var dropped []foundation.Hash
+		if t.routing.addCollectingDrops(t.local, hash, seenAt, &dropped) {
+			selfDropped := false
+			for _, evicted := range dropped {
+				if evicted == hash {
+					selfDropped = true
+					continue
+				}
+				if entry, ok := t.routers[evicted]; ok {
+					t.adjustBandSubnetsLocked(evicted, entry.subnets[:entry.subnetCount], -1)
+				}
+			}
+			if !selfDropped {
+				t.adjustBandSubnetsLocked(hash, subnets[:subnetCount], 1)
+			}
+		}
+	}
 	t.generation++
+}
+
+// +checklocks:t.mu
+func (t *Table) adjustBandSubnetsLocked(hash foundation.Hash, subnets []routingSubnet, delta int) {
+	if len(subnets) == 0 || delta == 0 {
+		return
+	}
+	band := distanceBucket(t.local, hash)
+	counts := t.bandSubnets[band]
+	if delta > 0 {
+		if counts == nil {
+			counts = make(map[routingSubnet]int, len(subnets))
+			t.bandSubnets[band] = counts
+		}
+		for _, subnet := range subnets {
+			counts[subnet] += delta
+		}
+		return
+	}
+	if counts == nil {
+		return
+	}
+	for _, subnet := range subnets {
+		next := counts[subnet] + delta
+		if next <= 0 {
+			delete(counts, subnet)
+		} else {
+			counts[subnet] = next
+		}
+	}
 }
 
 // +checklocksread:t.mu
@@ -456,35 +513,16 @@ func (t *Table) routingAllowsSubnetsLocked(candidate foundation.Hash, subnets []
 	if t.subnetQuota <= 0 || len(subnets) == 0 {
 		return true
 	}
-	targetBand := distanceBucket(t.local, candidate)
-	var counts [4]int
-	for _, bucket := range t.routing.buckets {
-		for _, member := range bucket.members {
-			if member == candidate || distanceBucket(t.local, member) != targetBand {
-				continue
-			}
-			entry, ok := t.routers[member]
-			if !ok || entry.subnetCount == 0 {
-				continue
-			}
-			if accumulateSubnetMatches(&counts, subnets, entry.subnets[:entry.subnetCount], t.subnetQuota) {
-				return false
-			}
+	counts := t.bandSubnets[distanceBucket(t.local, candidate)]
+	if len(counts) == 0 {
+		return true
+	}
+	for _, subnet := range subnets {
+		if counts[subnet] >= t.subnetQuota {
+			return false
 		}
 	}
 	return true
-}
-
-func accumulateSubnetMatches(counts *[4]int, subnets, existing []routingSubnet, quota int) bool {
-	for i, subnet := range subnets {
-		if slices.Contains(existing, subnet) {
-			counts[i]++
-			if counts[i] >= quota {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 func routingSubnetsOf(info foundation.NetworkDatabaseRouterInfo) ([4]routingSubnet, uint8) {
@@ -546,12 +584,15 @@ func routingSubnetsOf(info foundation.NetworkDatabaseRouterInfo) ([4]routingSubn
 func (t *Table) Remove(hash foundation.Hash) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if _, exists := t.routers[hash]; !exists {
+	entry, exists := t.routers[hash]
+	if !exists {
 		return false
+	}
+	if t.routing.remove(t.local, hash) {
+		t.adjustBandSubnetsLocked(hash, entry.subnets[:entry.subnetCount], -1)
 	}
 	delete(t.routers, hash)
 	delete(t.floodfills, hash)
-	t.routing.remove(t.local, hash)
 	t.generation++
 	return true
 }
@@ -575,9 +616,11 @@ func (t *Table) Expire(cutoff uint64) int {
 			if !ok || entry.lastSeen >= cutoff {
 				continue
 			}
+			if t.routing.remove(t.local, candidate.Hash) {
+				t.adjustBandSubnetsLocked(candidate.Hash, entry.subnets[:entry.subnetCount], -1)
+			}
 			delete(t.routers, candidate.Hash)
 			delete(t.floodfills, candidate.Hash)
-			t.routing.remove(t.local, candidate.Hash)
 			batchRemoved++
 		}
 		if batchRemoved != 0 {

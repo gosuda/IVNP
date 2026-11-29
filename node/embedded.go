@@ -66,27 +66,71 @@ func NewEmbeddedRouterNetworks(ctx context.Context, specs []NetworkSpec, def str
 		cancel:   cancel,
 	}
 	stop := context.AfterFunc(ctx, cancel)
+	seen := make(map[string]struct{}, len(specs))
 	for _, spec := range specs {
 		if spec.Name == "" {
+			stop()
 			return nil, errors.Join(errors.New("node: network spec name is required"), router.Close())
 		}
-		if _, dup := router.contexts[spec.Name]; dup {
+		if _, dup := seen[spec.Name]; dup {
+			stop()
 			return nil, errors.Join(fmt.Errorf("node: duplicate network name %q", spec.Name), router.Close())
 		}
+		seen[spec.Name] = struct{}{}
+	}
+	if _, ok := seen[def]; !ok {
+		stop()
+		return nil, errors.Join(fmt.Errorf("node: default network %q is not a configured network", def), router.Close())
+	}
+	controllers := make([]*controlplane.Controller, len(specs))
+	errs := make([]error, len(specs))
+	startSpec := func(index int, spec NetworkSpec) {
 		options := spec.Options
 		options.Embedded = true
 		controller, err := controlplane.NewController(spec.Operating, options)
 		if err != nil {
-			return nil, errors.Join(fmt.Errorf("node: network %q: %w", spec.Name, err), router.Close())
+			errs[index] = fmt.Errorf("node: network %q: %w", spec.Name, err)
+			return
 		}
-		router.contexts[spec.Name] = controller
-		router.order = append(router.order, spec.Name)
+		controllers[index] = controller
 		if err = controller.Start(lifetime); err != nil {
-			return nil, errors.Join(fmt.Errorf("node: network %q: %w", spec.Name, err), router.Close())
+			errs[index] = fmt.Errorf("node: network %q: %w", spec.Name, err)
 		}
 	}
-	if router.contexts[def] == nil {
-		return nil, errors.Join(fmt.Errorf("node: default network %q is not a configured network", def), router.Close())
+	var (
+		rootErrOnce sync.Once
+		firstErr    error
+	)
+	if len(specs) == 1 {
+		startSpec(0, specs[0])
+		firstErr = errs[0]
+	} else {
+		var wg sync.WaitGroup
+		wg.Add(len(specs))
+		for index, spec := range specs {
+			go func(idx int, s NetworkSpec) {
+				defer wg.Done()
+				startSpec(idx, s)
+				if errs[idx] != nil {
+					rootErrOnce.Do(func() { firstErr = errs[idx] })
+					cancel()
+				}
+			}(index, spec)
+		}
+		wg.Wait()
+	}
+	for index, spec := range specs {
+		if controllers[index] != nil {
+			router.contexts[spec.Name] = controllers[index]
+			router.order = append(router.order, spec.Name)
+		}
+		if errs[index] != nil && firstErr == nil {
+			firstErr = errs[index]
+		}
+	}
+	if firstErr != nil {
+		stop()
+		return nil, errors.Join(firstErr, router.Close())
 	}
 	stopped := stop()
 	if err := ctx.Err(); err != nil || !stopped {
