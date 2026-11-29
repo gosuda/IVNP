@@ -120,6 +120,7 @@ type pendingRequest struct {
 	sentCount        int
 	fallbacks        []foundation.Hash
 	inFlight         bool
+	completed        bool
 	wakeups          int
 	wakeupDeadline   time.Time
 }
@@ -841,10 +842,14 @@ func (m *RequestManager) dispatch(ctx context.Context, work sendWork) error {
 	if m.closed {
 		return ErrRequestManagerClosed
 	}
+	if req := m.pending[work.key]; req != work.request {
+		work.request.inFlight = false
+		work.request.cancel()
+		return nil
+	}
 	if err := ctx.Err(); err != nil {
-		if req := m.pending[work.key]; req == work.request {
-			m.completeLocked(work.key, req, err)
-		}
+		work.request.inFlight = false
+		m.completeLocked(work.key, work.request, err)
 		return err
 	}
 	m.active.Add(1)
@@ -853,9 +858,8 @@ func (m *RequestManager) dispatch(ctx context.Context, work sendWork) error {
 		return nil
 	default:
 		m.active.Done()
-		if req := m.pending[work.key]; req == work.request {
-			m.completeLocked(work.key, req, ErrRequestManagerFull)
-		}
+		work.request.inFlight = false
+		m.completeLocked(work.key, work.request, ErrRequestManagerFull)
 		return ErrRequestManagerFull
 	}
 }
@@ -876,7 +880,14 @@ func earlierSendDeadline(first, second time.Time) time.Time {
 }
 
 func (m *RequestManager) send(work sendWork) {
-	if work.request.ctx.Err() != nil {
+	m.mu.Lock()
+	completed := work.request.completed
+	if completed {
+		work.request.inFlight = false
+		work.request.cancel()
+	}
+	m.mu.Unlock()
+	if completed || work.request.ctx.Err() != nil {
 		return
 	}
 	ctx := work.request.ctx
@@ -931,6 +942,9 @@ func (m *RequestManager) send(work sendWork) {
 					m.completeLocked(work.key, req, err)
 				}
 			}
+		} else {
+			work.request.inFlight = false
+			work.request.cancel()
 		}
 		m.mu.Unlock()
 		if next != nil {
@@ -943,10 +957,13 @@ func (m *RequestManager) send(work sendWork) {
 	m.mu.Lock()
 	req := m.pending[work.key]
 	if req != work.request {
+		work.request.inFlight = false
+		work.request.cancel()
 		m.mu.Unlock()
 		return
 	}
 	if ctx.Err() != nil {
+		req.inFlight = false
 		m.completeLocked(work.key, req, ctx.Err())
 		m.mu.Unlock()
 		return
@@ -1003,7 +1020,14 @@ func databaseLookupExpiration(now uint64) uint64 {
 // +checklocks:m.mu
 // +checklocksexclude:m.randMu
 func (m *RequestManager) completeLocked(key requestKey, req *pendingRequest, err error) {
-	req.cancel()
+	req.completed = true
+	// Do not cancel an in-flight Send context on successful completion: on fast
+	// links the reply can arrive before Send returns, and canceling its context
+	// causes stream transports (NTCP2/VTLS) to retire a healthy shared session.
+	// The worker calls req.cancel() as soon as the in-flight Send returns.
+	if err != nil || !req.inFlight {
+		req.cancel()
+	}
 	delete(m.pending, key)
 	result := LookupResult{Key: req.key, Type: req.typeID, Err: err}
 	for _, waiter := range req.waiters {

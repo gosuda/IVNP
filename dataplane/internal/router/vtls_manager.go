@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"gosuda.org/ivnp/dataplane/internal/transport/veil"
@@ -477,17 +478,25 @@ func (s vtlsSessionSender) Send(ctx context.Context, message foundation.I2NPMess
 	if ctx.Done() == nil {
 		return s.sendBulk(ctx, message)
 	}
+	var finished atomic.Bool
 	retired := make(chan struct{})
 	stop := context.AfterFunc(ctx, func() {
+		defer close(retired)
+		if finished.Swap(true) {
+			return
+		}
 		_ = s.session.Close()
-		close(retired)
 	})
 	err := s.sendBulk(ctx, message)
-	if !stop() {
-		<-retired
-		return errors.Join(ctx.Err(), err)
+	if !finished.Swap(true) {
+		if !stop() {
+			<-retired
+		}
+		return err
 	}
-	return err
+	stop()
+	<-retired
+	return errors.Join(ctx.Err(), err)
 }
 
 func (s vtlsSessionSender) sendBulk(ctx context.Context, message foundation.I2NPMessage) error {

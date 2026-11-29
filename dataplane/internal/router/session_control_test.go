@@ -331,3 +331,56 @@ func TestSSU2ControlCancellationReturnsFromEgressWait(t *testing.T) {
 		}
 	})
 }
+
+type deferredStopContext struct {
+	context.Context
+	cancel func()
+}
+
+func (*deferredStopContext) Value(any) any { return nil }
+
+func (c *deferredStopContext) AfterFunc(f func()) func() bool {
+	stop := context.AfterFunc(c.Context, f)
+	return func() bool {
+		// Trigger cancellation right as Send calls stop(), after sendBulk has
+		// already finished writing cleanly, to force the AfterFunc callback to
+		// race against finished.Swap(true).
+		c.cancel()
+		return stop()
+	}
+}
+
+func TestNTCP2CompletedWriteNotRetiredByConcurrentCancel(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		conn := newControlWriteConn(false)
+		session := controlTestSession(t, conn)
+		defer session.Close()
+		peer := foundation.Hash{8}
+		manager := newConfiguredNTCP2Manager(t, nil)
+		manager.mu.Lock()
+		manager.started = true
+		manager.ctx = t.Context()
+		manager.sessions[peer] = session
+		manager.mu.Unlock()
+
+		sender, err := manager.PreparedSession(peer)
+		if err != nil {
+			t.Fatal(err)
+		}
+		base, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		ctx := &deferredStopContext{Context: base, cancel: cancel}
+
+		if err := sender.Send(ctx, managerHotPathMessage()); err != nil {
+			t.Fatalf("completed send failed on post-write cancel: %v", err)
+		}
+		select {
+		case <-conn.closed:
+			t.Fatal("post-write cancellation closed healthy NTCP2 session")
+		default:
+		}
+		if err := manager.Send(t.Context(), peer, managerHotPathMessage()); err != nil {
+			t.Fatalf("subsequent send on healthy NTCP2 session failed: %v", err)
+		}
+	})
+}
