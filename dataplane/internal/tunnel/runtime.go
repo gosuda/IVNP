@@ -51,44 +51,54 @@ type Forward struct {
 
 // OutboundCircuit represents the local gateway for an outbound tunnel.
 type OutboundCircuit struct {
-	ID           uint32
-	Owner        foundation.Hash
-	FirstHop     foundation.Hash
-	NextTunnelID uint32
-	Transforms   []LayerCipher
-	ExpiresAt    uint64
+	ID            uint32
+	Owner         foundation.Hash
+	FirstHop      foundation.Hash
+	NextTunnelID  uint32
+	Transforms    []LayerCipher
+	ZeroHop       bool
+	Participating bool
+	Local         func(foundation.I2NPMessage) error
+	ExpiresAt     uint64
 }
 
 // InboundCircuit represents either a transit participant or local endpoint inbound tunnel.
 type InboundCircuit struct {
-	ID         uint32
-	Owner      foundation.Hash
-	Transforms []LayerCipher
-	Forward    *Forward
-	Endpoint   *Endpoint
-	Local      func(foundation.I2NPMessage) error
-	ExpiresAt  uint64
+	ID            uint32
+	Owner         foundation.Hash
+	Transforms    []LayerCipher
+	Forward       *Forward
+	Endpoint      *Endpoint
+	ZeroHop       bool
+	Participating bool
+	Local         func(foundation.I2NPMessage) error
+	ExpiresAt     uint64
 }
 
 type inboundCircuit struct {
-	lifetime   circuitLifetime
-	owner      foundation.Hash
-	transforms []LayerCipher
-	forward    *Forward
-	endpoint   *Endpoint
-	local      func(foundation.I2NPMessage) error
-	expiresAt  uint64
-	activity   *atomic.Uint64
+	lifetime      circuitLifetime
+	owner         foundation.Hash
+	transforms    []LayerCipher
+	forward       *Forward
+	endpoint      *Endpoint
+	zeroHop       bool
+	participating bool
+	local         func(foundation.I2NPMessage) error
+	expiresAt     uint64
+	activity      *atomic.Uint64
 }
 
 type outboundCircuit struct {
-	lifetime     circuitLifetime
-	owner        foundation.Hash
-	firstHop     foundation.Hash
-	nextTunnelID uint32
-	transforms   []LayerCipher
-	expiresAt    uint64
-	activity     *atomic.Uint64
+	lifetime      circuitLifetime
+	owner         foundation.Hash
+	firstHop      foundation.Hash
+	nextTunnelID  uint32
+	transforms    []LayerCipher
+	zeroHop       bool
+	participating bool
+	local         func(foundation.I2NPMessage) error
+	expiresAt     uint64
+	activity      *atomic.Uint64
 }
 
 type circuitShard struct {
@@ -107,10 +117,55 @@ type RuntimeConfig struct {
 	Gateway *Gateway
 	// Local identifies this router for endpoint delivery instructions that name
 	// the runtime owner; a zero hash disables the self-delivery shortcut.
-	Local   foundation.Hash
-	Now     func() uint64
-	Metrics *observability.Registry
-	Logger  *slog.Logger
+	Local foundation.Hash
+	// TransitBandwidthBytesPerSecond caps aggregate forwarded transit tunnel
+	// traffic via a non-blocking token bucket. Zero disables transit pacing.
+	TransitBandwidthBytesPerSecond int64
+	Now                            func() uint64
+	Metrics                        *observability.Registry
+	Logger                         *slog.Logger
+}
+
+type transitRateLimiter struct {
+	mu sync.Mutex
+	// +checklocks:mu
+	tokens float64
+	// +checklocks:mu
+	lastMillis uint64
+	ratePerMs  float64
+	burst      float64
+}
+
+func newTransitRateLimiter(bytesPerSecond int64) *transitRateLimiter {
+	if bytesPerSecond <= 0 {
+		return nil
+	}
+	burst := max(float64(bytesPerSecond)/4, float64(8*foundation.I2NPTunnelDataMessageLen))
+	return &transitRateLimiter{
+		tokens:    burst,
+		ratePerMs: float64(bytesPerSecond) / 1000.0,
+		burst:     burst,
+	}
+}
+
+func (l *transitRateLimiter) allow(nowMillis uint64, cost int64) bool {
+	if l == nil {
+		return true
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.lastMillis == 0 || nowMillis < l.lastMillis {
+		l.lastMillis = nowMillis
+	} else if nowMillis > l.lastMillis {
+		l.tokens = min(l.burst, l.tokens+float64(nowMillis-l.lastMillis)*l.ratePerMs)
+		l.lastMillis = nowMillis
+	}
+	need := float64(cost)
+	if l.tokens < need {
+		return false
+	}
+	l.tokens -= need
+	return true
 }
 
 // Runtime manages active inbound and outbound tunnel circuits and routes tunnel messages.
@@ -118,13 +173,14 @@ type RuntimeConfig struct {
 // Lock hierarchy: metricsMu -> shards[i].mu -> Endpoint.mu -> Reassembler.mu.
 // shards[i].mu is never held while acquiring metricsMu.
 type Runtime struct {
-	gateway *Gateway
-	now     func() uint64
-	local   foundation.Hash
-	nextID  atomic.Uint32
-	sender  atomic.Pointer[senderBox]
-	shards  [circuitShards]circuitShard
-	blocks  sync.Pool // *[]Block with defaultDeliveryBlocks capacity
+	gateway        *Gateway
+	now            func() uint64
+	local          foundation.Hash
+	transitLimiter *transitRateLimiter
+	nextID         atomic.Uint32
+	sender         atomic.Pointer[senderBox]
+	shards         [circuitShards]circuitShard
+	blocks         sync.Pool // *[]Block with defaultDeliveryBlocks capacity
 	// metricsMu serializes active tunnel count gauge updates and precedes shards[i].mu.
 	metricsMu sync.Mutex
 	metrics   *observability.Registry
@@ -144,7 +200,14 @@ func NewRuntime(cfg RuntimeConfig) *Runtime {
 		gateway = NewGateway(nil)
 	}
 
-	runtime := &Runtime{gateway: gateway, now: now, local: cfg.Local, metrics: cfg.Metrics, logger: cfg.Logger}
+	runtime := &Runtime{
+		gateway:        gateway,
+		now:            now,
+		local:          cfg.Local,
+		transitLimiter: newTransitRateLimiter(cfg.TransitBandwidthBytesPerSecond),
+		metrics:        cfg.Metrics,
+		logger:         cfg.Logger,
+	}
 	var seed [4]byte
 	if _, err := rand.Read(seed[:]); err == nil {
 		runtime.nextID.Store(binary.BigEndian.Uint32(seed[:]))
@@ -176,7 +239,14 @@ func (r *Runtime) RegisterOutbound(circuit OutboundCircuit) (CircuitToken, error
 }
 
 func (r *Runtime) installOutbound(circuit OutboundCircuit, previous CircuitToken) (CircuitToken, error) {
-	if r == nil || circuit.ID == 0 || circuit.NextTunnelID == 0 {
+	if r == nil || circuit.ID == 0 {
+		return CircuitToken{}, ErrCircuitID
+	}
+	if circuit.ZeroHop {
+		if circuit.NextTunnelID != 0 || circuit.FirstHop != (foundation.Hash{}) || len(circuit.Transforms) != 0 {
+			return CircuitToken{}, ErrCircuitDirection
+		}
+	} else if circuit.NextTunnelID == 0 {
 		return CircuitToken{}, ErrCircuitID
 	}
 	shard := r.shard(circuit.ID)
@@ -201,7 +271,8 @@ func (r *Runtime) installOutbound(circuit OutboundCircuit, previous CircuitToken
 	}
 	installed := &outboundCircuit{
 		owner: circuit.Owner, firstHop: circuit.FirstHop, nextTunnelID: circuit.NextTunnelID,
-		transforms: append([]LayerCipher(nil), circuit.Transforms...), expiresAt: circuit.ExpiresAt,
+		transforms: append([]LayerCipher(nil), circuit.Transforms...), zeroHop: circuit.ZeroHop,
+		participating: circuit.Participating, local: circuit.Local, expiresAt: circuit.ExpiresAt,
 		activity: new(atomic.Uint64),
 	}
 	installed.lifetime.refs.Store(1)
@@ -224,7 +295,11 @@ func (r *Runtime) installInbound(circuit InboundCircuit, previous CircuitToken) 
 	if r == nil || circuit.ID == 0 {
 		return CircuitToken{}, ErrCircuitID
 	}
-	if (circuit.Forward == nil) == (circuit.Endpoint == nil) {
+	if circuit.ZeroHop {
+		if circuit.Forward != nil || circuit.Endpoint != nil || len(circuit.Transforms) != 0 || circuit.Local == nil {
+			return CircuitToken{}, ErrCircuitDirection
+		}
+	} else if (circuit.Forward == nil) == (circuit.Endpoint == nil) {
 		return CircuitToken{}, ErrCircuitDirection
 	}
 	var forward *Forward
@@ -261,8 +336,8 @@ func (r *Runtime) installInbound(circuit InboundCircuit, previous CircuitToken) 
 	}
 	installed := &inboundCircuit{
 		owner: circuit.Owner, transforms: append([]LayerCipher(nil), circuit.Transforms...),
-		forward: forward, endpoint: circuit.Endpoint, local: circuit.Local,
-		expiresAt: circuit.ExpiresAt, activity: new(atomic.Uint64),
+		forward: forward, endpoint: circuit.Endpoint, zeroHop: circuit.ZeroHop, participating: circuit.Participating,
+		local: circuit.Local, expiresAt: circuit.ExpiresAt, activity: new(atomic.Uint64),
 	}
 	installed.lifetime.refs.Store(1)
 	shard.inbound[circuit.ID] = installed
@@ -434,7 +509,7 @@ func (r *Runtime) ActiveTunnelCounts() (exploratoryInbound, exploratoryOutbound,
 		shard := &r.shards[index]
 		shard.mu.RLock()
 		for _, circuit := range shard.inbound {
-			if circuit.forward != nil || r.expired(circuit.expiresAt) {
+			if circuit.forward != nil || circuit.participating || r.expired(circuit.expiresAt) {
 				continue
 			}
 			if circuit.owner == (foundation.Hash{}) {
@@ -444,7 +519,7 @@ func (r *Runtime) ActiveTunnelCounts() (exploratoryInbound, exploratoryOutbound,
 			}
 		}
 		for _, circuit := range shard.outbound {
-			if r.expired(circuit.expiresAt) {
+			if circuit.participating || r.expired(circuit.expiresAt) {
 				continue
 			}
 			if circuit.owner == (foundation.Hash{}) {
@@ -508,11 +583,23 @@ func (r *Runtime) sendBlock(ctx context.Context, circuitID uint32, generation *c
 	shard.mu.RUnlock()
 	defer circuit.release()
 	sender := r.currentSender()
-	if sender == nil {
-		return ErrTunnelSender
-	}
 	if block.FollowOn || block.Delivery > DeliveryRouter || len(block.Data) == 0 || len(block.Data) > foundation.I2NPI2PDMaxPayload {
 		return ErrGatewayBlock
+	}
+	if circuit.zeroHop {
+		if block.Delivery == DeliveryTunnel && block.TunnelID == 0 {
+			return ErrGatewayBlock
+		}
+		if err := r.deliver(ctx, sender, circuit.local, block, circuitID); err != nil {
+			return err
+		}
+		if circuit.activity != nil {
+			circuit.activity.Add(1)
+		}
+		return nil
+	}
+	if sender == nil {
+		return ErrTunnelSender
 	}
 
 	firstHeader, err := firstBlockLen(block, true)
@@ -572,8 +659,51 @@ func (r *Runtime) sendBlock(ctx context.Context, circuitID uint32, generation *c
 // has already validated the embedded frame; its payload remains opaque so an
 // IBGW can relay future I2NP types exactly as Java I2P does.
 func (r *Runtime) HandleGateway(tunnelID uint32, message foundation.I2NPMessage) error {
+	return r.HandleGatewayContext(context.Background(), tunnelID, message)
+}
+
+// HandleGatewayContext injects an embedded standard I2NP message into the
+// named gateway circuit while honoring caller cancellation and transit pacing.
+func (r *Runtime) HandleGatewayContext(ctx context.Context, tunnelID uint32, message foundation.I2NPMessage) error {
 	if r == nil {
 		return ErrCircuitNotFound
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	shard := r.shard(tunnelID)
+	shard.mu.RLock()
+	if inCircuit, ok := shard.inbound[tunnelID]; ok && inCircuit.zeroHop {
+		if r.expired(inCircuit.expiresAt) {
+			shard.mu.RUnlock()
+			return ErrCircuitExpired
+		}
+		inCircuit.lifetime.refs.Add(1)
+		shard.mu.RUnlock()
+		defer inCircuit.release()
+		err := inCircuit.local(message)
+		if err == nil && inCircuit.activity != nil {
+			inCircuit.activity.Add(1)
+		}
+		return err
+	}
+	outCircuit, outOK := shard.outbound[tunnelID]
+	participating := outOK && outCircuit.participating
+	if outOK && !participating {
+		if outCircuit.zeroHop || outCircuit.owner != (foundation.Hash{}) {
+			shard.mu.RUnlock()
+			return ErrCircuitDirection
+		}
+	}
+	shard.mu.RUnlock()
+	if participating && r.transitLimiter != nil {
+		frames := int64(max(1, (message.EncodedLen()+maxBlockBytes-1)/maxBlockBytes))
+		if !r.transitLimiter.allow(r.now(), frames*foundation.I2NPTunnelDataMessageLen) {
+			return nil
+		}
 	}
 	buffer, ok := packet.Acquire(0, message.EncodedLen())
 	if !ok {
@@ -588,8 +718,8 @@ func (r *Runtime) HandleGateway(tunnelID uint32, message foundation.I2NPMessage)
 		buffer.Release()
 		return err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), forwardSendTimeout)
-	err := r.SendBlock(ctx, tunnelID, Block{Delivery: DeliveryLocal, Last: true, Data: frame})
+	sendCtx, cancel := context.WithTimeout(ctx, forwardSendTimeout)
+	err := r.SendBlock(sendCtx, tunnelID, Block{Delivery: DeliveryLocal, Last: true, Data: frame})
 	cancel()
 	buffer.Release()
 	if err != nil && r.logger != nil {
@@ -631,9 +761,18 @@ func (r *Runtime) HandleContext(ctx context.Context, message foundation.I2NPMess
 		}
 		return ErrCircuitExpired
 	}
+	if circuit.zeroHop {
+		shard.mu.RUnlock()
+		return ErrCircuitDirection
+	}
 	circuit.lifetime.refs.Add(1)
 	shard.mu.RUnlock()
 	defer circuit.release()
+
+	isTransit := circuit.forward != nil || circuit.participating
+	if isTransit && r.transitLimiter != nil && !r.transitLimiter.allow(r.now(), foundation.I2NPTunnelDataMessageLen) {
+		return nil
+	}
 
 	buffer, ok := packet.Acquire(0, foundation.I2NPTunnelDataMessageLen)
 	if !ok {
@@ -750,7 +889,7 @@ func (r *Runtime) deliver(ctx context.Context, sender Sender, local func(foundat
 			// The endpoint is also the named gateway: splice the embedded
 			// message into the local gateway circuit instead of opening a
 			// transport session to self.
-			return r.HandleGateway(block.TunnelID, message)
+			return r.HandleGatewayContext(ctx, block.TunnelID, message)
 		}
 		if sender == nil {
 			return ErrTunnelSender

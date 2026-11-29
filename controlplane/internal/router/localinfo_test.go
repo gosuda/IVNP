@@ -164,6 +164,12 @@ func TestLocalRouterInfoAdvertisesHiddenCapabilityWithoutTransit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err = owner.Publish(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := mappingValue(t, owner.Snapshot().Options, "caps"); got != "KHU" {
+		t.Fatalf("unknown-reachability non-transit caps = %q, want KHU", got)
+	}
 	owner.SetReachability(ReachabilityReachable)
 	if err = owner.Publish(context.Background()); err != nil {
 		t.Fatal(err)

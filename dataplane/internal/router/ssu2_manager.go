@@ -152,9 +152,12 @@ type SSU2ManagerConfig struct {
 	MaxClockSkew     time.Duration
 	TokenLifetime    time.Duration
 	IdleTimeout      time.Duration
-	MaxSessions      int
-	MaxPending       int
-	OnPeerTest       func(dataplanessu2.PeerTestBlock, net.Addr)
+	// Keepalive sends ACK-eliciting BlockPadding probes after inactivity to
+	// maintain NAT bindings and detect dead sessions. Zero disables it.
+	Keepalive   time.Duration
+	MaxSessions int
+	MaxPending  int
+	OnPeerTest  func(dataplanessu2.PeerTestBlock, net.Addr)
 	// OnPeerTestResult observes a completed authenticated Peer Test outcome.
 	// LocalInfo is updated and signed before this callback is invoked.
 	OnPeerTestResult      func(PeerTestResult)
@@ -174,6 +177,18 @@ type SSU2ManagerConfig struct {
 	// RequirePublicPeerAddresses refuses to send handshakes to RouterInfo or
 	// relay-introduced endpoints that are not globally routable unicast.
 	RequirePublicPeerAddresses bool
+	// DisableIntroducers prevents background RelayTagRequest solicitation and
+	// renewal of advertised SSU2 introducers.
+	DisableIntroducers bool
+	// DisableRelayGrants refuses inbound RelayTagRequest messages so this
+	// router does not act as an SSU2 introducer for other peers.
+	DisableRelayGrants bool
+	// DisablePeerTestHelper refuses inbound PeerTest Bob/Charlie helper roles
+	// so this router does not send out-of-session probes to third-party IPs.
+	DisablePeerTestHelper bool
+	// OutboundOnly disables unsolicited inbound handshakes, Alice-side PeerTest
+	// probes, introducer solicitation, relay grants, and PeerTest helper roles.
+	OutboundOnly bool
 }
 
 type ssu2BatchConnection interface {
@@ -197,8 +212,13 @@ type SSU2Manager struct {
 	maxClockSkew          time.Duration
 	tokenLifetime         time.Duration
 	idleTimeout           time.Duration
+	keepalive             time.Duration
 	maxSessions           int
 	maxPending            int
+	outboundOnly          bool
+	disableIntroducers    bool
+	disableRelayGrants    bool
+	disablePeerTestHelper bool
 	onPeerTest            func(dataplanessu2.PeerTestBlock, net.Addr)
 	onPeerTestResult      func(PeerTestResult)
 	publishPeerTestResult func(context.Context, PeerTestResult)
@@ -396,9 +416,10 @@ type ssu2EgressSlot struct {
 }
 
 type ssu2EgressOptions struct {
-	relay bool
-	wait  bool
-	flow  uint64
+	relay       bool
+	wait        bool
+	nonBlocking bool
+	flow        uint64
 }
 
 func (m *SSU2Manager) releaseSensitive() {
@@ -507,8 +528,9 @@ type ssu2TransportSession struct {
 	// fragmentPool is the manager-wide reassembly budget; nil disables it.
 	fragmentPool *atomic.Int64
 
-	lastActivityNano atomic.Int64
-	pathMu           sync.Mutex
+	lastActivityNano  atomic.Int64
+	nextKeepaliveNano atomic.Int64
+	pathMu            sync.Mutex
 	// +checklocks:pathMu
 	candidate   *ssu2PathCandidate
 	releaseOnce sync.Once
@@ -618,20 +640,21 @@ type ssu2SentPacket struct {
 	// pinned per *ssu2SentPacket (rather than in one contiguous session-wide
 	// buffer indexed by position) lets sentSlots grow via append without
 	// invalidating slots already referenced from the session's sent map.
-	storage      []byte
-	payload      []byte
-	sentAt       time.Time
-	firstSentAt  time.Time
-	windowBytes  int
-	packetSize   int
-	latestPacket uint32
-	nackThrough  uint32
-	attempts     uint8
-	nacks        uint8
-	fast         bool
-	acknowledged bool
-	ackNext      *ssu2SentPacket
-	inUse        bool
+	storage             []byte
+	payload             []byte
+	sentAt              time.Time
+	firstSentAt         time.Time
+	windowBytes         int
+	packetSize          int
+	latestPacket        uint32
+	nackThrough         uint32
+	attempts            uint8
+	nacks               uint8
+	fast                bool
+	requestImmediateACK bool
+	acknowledged        bool
+	ackNext             *ssu2SentPacket
+	inUse               bool
 }
 
 func (s *ssu2TransportSession) initReliability(largeMTU int) {
@@ -896,6 +919,16 @@ type ssu2NewTokenLease struct {
 	expires     time.Time
 }
 
+// SSU2TokenSnapshot is a serializable view of one peer-issued SSU2 NewToken
+// lease used to skip TokenRequest/Retry on warm restart.
+type SSU2TokenSnapshot struct {
+	Peer          foundation.Hash
+	Endpoint      string
+	DestinationID uint64
+	Token         uint64
+	ExpiresAt     int64
+}
+
 // ssu2PeerTestState records only authenticated observations. It is bounded by
 type ssu2PeerTestState struct {
 	nonce            uint32
@@ -985,7 +1018,10 @@ func NewSSU2Manager(config SSU2ManagerConfig) (*SSU2Manager, error) {
 	if config.TokenLifetime <= 0 {
 		config.TokenLifetime = defaultSSU2TokenLifetime
 	}
-	if config.IdleTimeout <= 0 {
+	if config.IdleTimeout < 0 || config.Keepalive < 0 {
+		return nil, ErrSSU2ManagerConfig
+	}
+	if config.IdleTimeout == 0 {
 		config.IdleTimeout = ssu2DefaultIdleTimeout
 	}
 	if config.MaxSessions <= 0 {
@@ -993,6 +1029,11 @@ func NewSSU2Manager(config SSU2ManagerConfig) (*SSU2Manager, error) {
 	}
 	if config.MaxPending <= 0 {
 		config.MaxPending = defaultSSU2MaxPending
+	}
+	if config.OutboundOnly {
+		config.DisableIntroducers = true
+		config.DisableRelayGrants = true
+		config.DisablePeerTestHelper = true
 	}
 	var tokenSecret [sha256.Size]byte
 	if _, err := rand.Read(tokenSecret[:]); err != nil {
@@ -1008,8 +1049,13 @@ func NewSSU2Manager(config SSU2ManagerConfig) (*SSU2Manager, error) {
 		maxClockSkew:          config.MaxClockSkew,
 		tokenLifetime:         config.TokenLifetime,
 		idleTimeout:           config.IdleTimeout,
+		keepalive:             config.Keepalive,
 		maxSessions:           config.MaxSessions,
 		maxPending:            config.MaxPending,
+		outboundOnly:          config.OutboundOnly,
+		disableIntroducers:    config.DisableIntroducers,
+		disableRelayGrants:    config.DisableRelayGrants,
+		disablePeerTestHelper: config.DisablePeerTestHelper,
 		signControl:           config.SignControl,
 		introductionEndpoint:  config.IntroductionEndpoint,
 		onPeerTestResult:      config.OnPeerTestResult,
@@ -1325,6 +1371,9 @@ func (m *SSU2Manager) ActiveSessionCount() int {
 	return count
 }
 func (m *SSU2Manager) introducersRequired(_ bool) bool {
+	if m.disableIntroducers {
+		return false
+	}
 	bindings := m.currentBindings()
 	if bindings.LocalInfo == nil {
 		return false
@@ -1367,7 +1416,10 @@ func (m *SSU2Manager) DropSession(peer foundation.Hash) bool {
 	}
 	m.mu.Lock()
 	session := m.sessionsByPeer[peer]
+	var remote netip.AddrPort
+	var hasRemote bool
 	if session != nil {
+		remote, hasRemote = addrPortKey(session.remoteAddr())
 		m.removeSessionLocked(session)
 	}
 	m.mu.Unlock()
@@ -1375,6 +1427,9 @@ func (m *SSU2Manager) DropSession(peer foundation.Hash) bool {
 		return false
 	}
 	session.ReleaseSensitive()
+	if hasRemote {
+		m.dropPeerSocketIfUnused(remote)
+	}
 	return true
 }
 
@@ -1448,6 +1503,9 @@ func (m *SSU2Manager) SendPeerTest(ctx context.Context, peer foundation.Hash, te
 // maybeStartPeerTest activates peer testing for newly established outbound
 // sessions while retaining one bounded in-flight test per Bob.
 func (m *SSU2Manager) maybeStartPeerTest(bob foundation.Hash) {
+	if m.outboundOnly {
+		return
+	}
 	m.mu.RLock()
 	running := m.runningLocked()
 	for _, state := range m.peerTests {
@@ -1534,6 +1592,9 @@ func (m *SSU2Manager) RegisterIntroducer(relayTag uint32, charlie foundation.Has
 }
 
 func (m *SSU2Manager) handleRelayTagRequest(session *ssu2TransportSession) {
+	if m.disableRelayGrants {
+		return
+	}
 	now := m.now()
 	m.mu.Lock()
 	lease, exists := m.relayGrants[session.peer]
@@ -1757,6 +1818,7 @@ func (m *SSU2Manager) relayPublicationLoop() {
 }
 func (m *SSU2Manager) maintainIntroducers() {
 	now := m.now()
+	solicit := !m.disableIntroducers && m.introducersRequired(false)
 	type candidate struct {
 		peer    foundation.Hash
 		session *ssu2TransportSession
@@ -1765,13 +1827,13 @@ func (m *SSU2Manager) maintainIntroducers() {
 	changed := false
 	m.mu.Lock()
 	for peer, lease := range m.advertisedRelays {
-		if !lease.expires.After(now) {
+		if m.disableIntroducers || !lease.expires.After(now) {
 			delete(m.advertisedRelays, peer)
 			changed = true
 		}
 	}
 	for peer, until := range m.relayTagPending {
-		if !until.After(now) {
+		if m.disableIntroducers || !until.After(now) {
 			delete(m.relayTagPending, peer)
 		}
 	}
@@ -1784,7 +1846,10 @@ func (m *SSU2Manager) maintainIntroducers() {
 			pendingNew++
 		}
 	}
-	needed := ssu2RelayTarget - len(m.advertisedRelays) - pendingNew
+	needed := 0
+	if solicit {
+		needed = ssu2RelayTarget - len(m.advertisedRelays) - pendingNew
+	}
 	if needed > 0 {
 		for peer, session := range m.sessionsByPeer {
 			if _, exists := m.advertisedRelays[peer]; exists {
@@ -1967,8 +2032,12 @@ func (m *SSU2Manager) establishWithClaim(ctx context.Context, peer foundation.Ha
 	if pending == nil {
 		m.mu.Unlock()
 		if stale != nil {
+			staleRemote, hasStaleRemote := addrPortKey(stale.remoteAddr())
 			stale.ReleaseSensitive()
 			stale = nil
+			if hasStaleRemote {
+				m.dropPeerSocketIfUnused(staleRemote)
+			}
 		}
 		address, remote, err := m.resolveOutbound(peer)
 		if err != nil {
@@ -2007,7 +2076,11 @@ func (m *SSU2Manager) establishWithClaim(ctx context.Context, peer foundation.Ha
 	ready := pending.ready
 	m.mu.Unlock()
 	if stale != nil {
+		staleRemote, hasStaleRemote := addrPortKey(stale.remoteAddr())
 		stale.ReleaseSensitive()
+		if hasStaleRemote {
+			m.dropPeerSocketIfUnused(staleRemote)
+		}
 	}
 
 	if sendToken {
@@ -2043,6 +2116,9 @@ func (m *SSU2Manager) establishWithClaim(ctx context.Context, peer foundation.Ha
 		m.mu.Unlock()
 		if canceled != nil {
 			canceled.releaseSensitive()
+			if remote, ok := addrPortKey(canceled.remote); ok {
+				m.dropPeerSocketIfUnused(remote)
+			}
 		}
 		if session != nil && !session.idle(m.now(), m.idleTimeout) {
 			return session, nil
@@ -2132,6 +2208,9 @@ func (m *SSU2Manager) newOutboundToLocked(peer foundation.Hash, address ssu2Peer
 		m.mu.Unlock()
 		if finished {
 			pending.releaseSensitive()
+			if remote, ok := addrPortKey(pending.remote); ok {
+				m.dropPeerSocketIfUnused(remote)
+			}
 		}
 	})
 	m.outbound[peer] = pending
@@ -2366,7 +2445,11 @@ func recoverSSU2Packet(errp *error, manager *SSU2Manager, remote netip.AddrPort)
 
 func (m *SSU2Manager) retransmitLoop() {
 	defer m.wg.Done()
-	ticker := time.NewTicker(ssu2RetransmitInterval)
+	tickInterval := ssu2RetransmitInterval
+	if m.keepalive > 0 && m.keepalive/2 < tickInterval {
+		tickInterval = max(m.keepalive/2, 10*time.Millisecond)
+	}
+	ticker := time.NewTicker(tickInterval)
 	defer ticker.Stop()
 	dueTimer := time.NewTimer(time.Hour)
 	if !dueTimer.Stop() {
@@ -2400,7 +2483,7 @@ func (m *SSU2Manager) retransmitLoop() {
 		case <-m.contextDone():
 			return
 		case now := <-ticker.C:
-			nextTick = now.Add(ssu2RetransmitInterval)
+			nextTick = now.Add(tickInterval)
 			m.mu.RLock()
 			sessions = sessions[:0]
 			for _, session := range m.sessionsByID {
@@ -2417,6 +2500,9 @@ func (m *SSU2Manager) retransmitLoop() {
 				if expired {
 					m.removeSession(session)
 					continue
+				}
+				if m.keepalive > 0 {
+					m.maybeSendKeepalive(session, now)
 				}
 				if !sessionDue.IsZero() && (nextDue.IsZero() || sessionDue.Before(nextDue)) {
 					nextDue = sessionDue
@@ -2532,7 +2618,8 @@ func (m *SSU2Manager) retransmitAndNextDue(session *ssu2TransportSession, now ti
 			return true, time.Time{}
 		}
 		session.noteCongestionLocked(now, target)
-		packet, err := session.send.SealDataTo(session.sendPacket[:], ssu2DataHeader(session.sendID, packetNumber, session.shouldRequestImmediateACKLocked()), target.payload)
+		immediateACK := target.requestImmediateACK || session.shouldRequestImmediateACKLocked()
+		packet, err := session.send.SealDataTo(session.sendPacket[:], ssu2DataHeader(session.sendID, packetNumber, immediateACK), target.payload)
 		if err != nil {
 			session.sendMu.Unlock()
 			return false, time.Time{}
@@ -2567,9 +2654,11 @@ func (m *SSU2Manager) handlePacket(packet []byte, remote netip.AddrPort) {
 		}
 	}
 
-	if header, err := dataplanessu2.PeekSessionRequest(packet, m.introKey, m.networkID); err == nil {
-		m.handleSessionRequest(packet, ssu2PacketAddr{value: remote}, header)
-		return
+	if !m.outboundOnly {
+		if header, err := dataplanessu2.PeekSessionRequest(packet, m.introKey, m.networkID); err == nil {
+			m.handleSessionRequest(packet, ssu2PacketAddr{value: remote}, header)
+			return
+		}
 	}
 	if destinationID, err := dataplanessu2.PeekDestinationID(packet, m.introKey); err == nil {
 		m.mu.RLock()
@@ -2578,7 +2667,11 @@ func (m *SSU2Manager) handlePacket(packet []byte, remote netip.AddrPort) {
 		m.mu.RUnlock()
 		// A pending handshake on an established session's connection ID only
 		// receives packets from its own endpoint; the session keeps the rest.
-		if pending != nil && (session == nil || sameUDPAddress(pending.remote, ssu2PacketAddr{value: remote})) {
+		acceptInboundPending := !m.outboundOnly && pending != nil
+		if acceptInboundPending && session != nil {
+			acceptInboundPending = sameUDPAddress(pending.remote, ssu2PacketAddr{value: remote})
+		}
+		if acceptInboundPending {
 			m.handleInboundPacket(packet, pending, destinationID, remote)
 			return
 		}
@@ -2589,6 +2682,9 @@ func (m *SSU2Manager) handlePacket(packet []byte, remote netip.AddrPort) {
 		if m.logger != nil {
 			m.logger.Debug("ssu2 drop unknown destination", "dest", destinationID, "remote", remote.String())
 		}
+	}
+	if m.outboundOnly {
+		return
 	}
 	header, payload, err := dataplanessu2.ParseOutOfSession(packet, m.introKey, m.networkID)
 	if err != nil || !m.timestampValid(payload) {
@@ -2726,6 +2822,10 @@ func (m *SSU2Manager) handleSessionPeerTest(session *ssu2TransportSession, test 
 }
 
 func (m *SSU2Manager) handlePeerTestOne(alice *ssu2TransportSession, test dataplanessu2.PeerTestBlock) {
+	if m.disablePeerTestHelper {
+		m.sendPeerTestReject(alice, test, 1)
+		return
+	}
 	bindings := m.currentBindings()
 	if bindings.LocalInfo == nil || !peerTestEndpointMatches(alice.remoteAddr(), test.Address) ||
 		!m.verifyPeerTest(alice.peer, bindings.LocalInfo.Hash(), foundation.Hash{}, test) {
@@ -2759,6 +2859,9 @@ func (m *SSU2Manager) handlePeerTestOne(alice *ssu2TransportSession, test datapl
 }
 
 func (m *SSU2Manager) handlePeerTestTwo(bob *ssu2TransportSession, test dataplanessu2.PeerTestBlock) {
+	if m.disablePeerTestHelper {
+		return
+	}
 	if !test.HasHash || !m.verifyPeerTest(test.Hash, bob.peer, foundation.Hash{}, test) {
 		return
 	}
@@ -3639,6 +3742,7 @@ func (m *SSU2Manager) processSessionConfirmedLocked(packet []byte, pending *ssu2
 
 // +checklocksexclude:m.mu
 func (m *SSU2Manager) removeSession(session *ssu2TransportSession) {
+	remote, hasRemote := addrPortKey(session.remoteAddr())
 	m.mu.Lock()
 	m.removeSessionLocked(session)
 	m.mu.Unlock()
@@ -3646,6 +3750,76 @@ func (m *SSU2Manager) removeSession(session *ssu2TransportSession) {
 		m.logger.Debug("ssu2 session removed", "peer", routerHashDiagnostic(session.peer), "receive_id", session.receiveID)
 	}
 	session.ReleaseSensitive()
+	if hasRemote {
+		m.dropPeerSocketIfUnused(remote)
+	}
+}
+
+type connectedUDPPeerDropper interface {
+	DropPeer(netip.AddrPort)
+}
+
+// +checklocksexclude:m.mu
+func (m *SSU2Manager) dropPeerSocketIfUnused(remote netip.AddrPort) {
+	if !remote.IsValid() {
+		return
+	}
+	canonical := netip.AddrPortFrom(remote.Addr().Unmap(), remote.Port())
+	m.mu.RLock()
+	conn := m.conn
+	inUse := m.outboundAddr[canonical] != nil
+	if !inUse {
+		for _, active := range m.sessionsByID {
+			if addr, ok := addrPortKey(active.remoteAddr()); ok && addr == canonical {
+				inUse = true
+				break
+			}
+		}
+	}
+	m.mu.RUnlock()
+	if inUse {
+		return
+	}
+	if dropper, ok := conn.(connectedUDPPeerDropper); ok {
+		dropper.DropPeer(canonical)
+	}
+}
+
+// maybeSendKeepalive emits an ACK-eliciting BlockPadding packet once a session
+// has remained idle past its jittered keepalive interval and has no in-flight
+// reliable packets already probing liveness.
+func (m *SSU2Manager) maybeSendKeepalive(session *ssu2TransportSession, now time.Time) {
+	lastNano := session.lastActivityNano.Load()
+	if lastNano == 0 {
+		return
+	}
+	last := time.Unix(0, lastNano)
+	nextNano := session.nextKeepaliveNano.Load()
+	if nextNano == 0 {
+		session.nextKeepaliveNano.Store(last.Add(jitteredKeepalive(m.keepalive)).UnixNano())
+		return
+	}
+	if now.UnixNano() < nextNano {
+		return
+	}
+	if now.Sub(last) < m.keepalive*4/5 {
+		session.nextKeepaliveNano.Store(last.Add(jitteredKeepalive(m.keepalive)).UnixNano())
+		return
+	}
+	session.sendMu.Lock()
+	inFlight := len(session.sent) > 0 || session.closing || session.send == nil
+	session.sendMu.Unlock()
+	if inFlight {
+		session.nextKeepaliveNano.Store(now.Add(jitteredKeepalive(m.keepalive)).UnixNano())
+		return
+	}
+	session.nextKeepaliveNano.Store(now.Add(jitteredKeepalive(m.keepalive)).UnixNano())
+	var keepalivePayload = [8]byte{dataplanessu2.BlockPadding, 0, 5}
+	_ = m.sendSessionDataContext(m.ctx, session, keepalivePayload[:], ssu2SessionDataOptions{
+		reliable:            true,
+		requestImmediateACK: true,
+		nonBlocking:         true,
+	})
 }
 
 // +checklocks:m.mu
@@ -3714,7 +3888,7 @@ func (m *SSU2Manager) handleDataFrom(session *ssu2TransportSession, packet []byt
 	now := m.now()
 	session.touch(now)
 	terminated := false
-	ackEliciting := false
+	ackEliciting := header.Fragment&0x01 != 0
 	var dispatch *ssu2DispatchBatch
 	defer func() {
 		if dispatch != nil {
@@ -4047,6 +4221,7 @@ type ssu2SessionDataOptions struct {
 	requestImmediateACK  bool
 	waitEgress           bool
 	interruptible        bool
+	nonBlocking          bool
 }
 
 func (m *SSU2Manager) sendSessionData(session *ssu2TransportSession, payload []byte, reliable bool) error {
@@ -4105,6 +4280,10 @@ func (m *SSU2Manager) sendSessionDataContext(ctx context.Context, session *ssu2T
 			session.sendMu.Unlock()
 			break
 		}
+		if options.nonBlocking {
+			session.sendMu.Unlock()
+			return ErrSSU2SendStalled
+		}
 		available := session.sendCapacityAvailable
 		if available == nil {
 			available = make(chan struct{})
@@ -4138,7 +4317,14 @@ func (m *SSU2Manager) sendSessionDataContext(ctx context.Context, session *ssu2T
 		}
 	}
 
-	if options.interruptible {
+	if options.nonBlocking {
+		if !session.packetMu.TryLock() {
+			session.sendMu.Lock()
+			session.releaseSendReservationLocked(retained, windowBytes)
+			session.sendMu.Unlock()
+			return ErrSSU2SendStalled
+		}
+	} else if options.interruptible {
 		if err := session.packetMu.LockContext(ctx); err != nil {
 			session.sendMu.Lock()
 			session.releaseSendReservationLocked(retained, windowBytes)
@@ -4184,13 +4370,17 @@ func (m *SSU2Manager) sendSessionDataContext(ctx context.Context, session *ssu2T
 		retained.latestPacket = packetNumber
 		retained.windowBytes = windowBytes
 		retained.packetSize = packetSize
+		retained.requestImmediateACK = requestImmediateACK
 		session.sent[packetNumber] = retained
 	}
 	session.sendMu.Unlock()
 
-	if options.waitEgress {
+	switch {
+	case options.waitEgress:
 		err = m.writeToContext(ctx, packet, remote)
-	} else {
+	case options.nonBlocking:
+		err = m.writeToNonBlocking(packet, remote)
+	default:
 		err = m.writeToQueued(packet, remote)
 	}
 	if err != nil {
@@ -4577,13 +4767,13 @@ func (m *SSU2Manager) expireExtensions(now time.Time) {
 		delete(m.relayGrants, peer)
 	}
 	for peer, lease := range m.advertisedRelays {
-		if !lease.expires.After(now) {
+		if m.disableIntroducers || !lease.expires.After(now) {
 			delete(m.advertisedRelays, peer)
 			delete(m.relayTagPending, peer)
 			publishChanged = true
 			continue
 		}
-		if !lease.renewing && lease.expires.Sub(now) <= m.tokenLifetime/3 {
+		if !m.disableIntroducers && !lease.renewing && lease.expires.Sub(now) <= m.tokenLifetime/3 {
 			if session := m.sessionsByPeer[peer]; session != nil {
 				lease.renewing = true
 				m.advertisedRelays[peer] = lease
@@ -4690,6 +4880,131 @@ func (m *SSU2Manager) storeNewToken(session *ssu2TransportSession, token datapla
 		m.newTokens[key] = ssu2NewTokenLease{peer: session.peer, endpoint: endpoint, destination: session.sendID, token: token.Token, expires: expires}
 	}
 	m.mu.Unlock()
+}
+
+// ExportTokens returns unexpired peer-issued SSU2 NewToken leases in a
+// deterministic order for control-plane persistence.
+//
+// +checklocksexclude:m.mu
+func (m *SSU2Manager) ExportTokens(now time.Time) []SSU2TokenSnapshot {
+	if m == nil {
+		return nil
+	}
+	m.mu.RLock()
+	if now.IsZero() {
+		if m.bindings.Clock != nil {
+			now = m.nowLocked()
+		} else {
+			now = time.Now()
+		}
+	}
+	snapshots := make([]SSU2TokenSnapshot, 0, len(m.newTokens))
+	for _, lease := range m.newTokens {
+		if !lease.expires.After(now) || lease.token == 0 || lease.destination == 0 || lease.endpoint == "" {
+			continue
+		}
+		snapshots = append(snapshots, SSU2TokenSnapshot{
+			Peer:          lease.peer,
+			Endpoint:      lease.endpoint,
+			DestinationID: lease.destination,
+			Token:         lease.token,
+			ExpiresAt:     lease.expires.Unix(),
+		})
+	}
+	m.mu.RUnlock()
+	sort.Slice(snapshots, func(i, j int) bool {
+		if cmpPeer := bytes.Compare(snapshots[i].Peer[:], snapshots[j].Peer[:]); cmpPeer != 0 {
+			return cmpPeer < 0
+		}
+		if snapshots[i].Endpoint != snapshots[j].Endpoint {
+			return snapshots[i].Endpoint < snapshots[j].Endpoint
+		}
+		return snapshots[i].DestinationID < snapshots[j].DestinationID
+	})
+	return snapshots
+}
+
+// ImportTokens installs unexpired peer-issued SSU2 NewToken leases restored
+// from persistent storage, returning the count admitted.
+//
+// +checklocksexclude:m.mu
+func (m *SSU2Manager) ImportTokens(tokens []SSU2TokenSnapshot, now time.Time) int {
+	if m == nil || len(tokens) == 0 {
+		return 0
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if now.IsZero() {
+		if m.bindings.Clock != nil {
+			now = m.nowLocked()
+		} else {
+			now = time.Now()
+		}
+	}
+	for existingKey, lease := range m.newTokens {
+		if !lease.expires.After(now) {
+			delete(m.newTokens, existingKey)
+		}
+	}
+	admitted := 0
+	for _, snap := range tokens {
+		if snap.Peer == (foundation.Hash{}) || snap.DestinationID == 0 || snap.Token == 0 {
+			continue
+		}
+		expires := time.Unix(snap.ExpiresAt, 0)
+		if !expires.After(now) || expires.Sub(now) > m.tokenLifetime {
+			continue
+		}
+		endpoint, err := netip.ParseAddrPort(snap.Endpoint)
+		if err != nil || !endpoint.IsValid() || endpoint.Port() == 0 {
+			continue
+		}
+		canonical := netip.AddrPortFrom(endpoint.Addr().Unmap(), endpoint.Port())
+		udpAddr := net.UDPAddrFromAddrPort(canonical)
+		key := newTokenCacheKey(snap.Peer, udpAddr, snap.DestinationID)
+		if key == "" {
+			continue
+		}
+		endpointStr := udpAddr.String()
+		if existing, ok := m.newTokens[key]; ok {
+			if expires.After(existing.expires) {
+				m.newTokens[key] = ssu2NewTokenLease{
+					peer:        snap.Peer,
+					endpoint:    endpointStr,
+					destination: snap.DestinationID,
+					token:       snap.Token,
+					expires:     expires,
+				}
+			}
+			continue
+		}
+		replacedSamePeer := false
+		for existingKey, lease := range m.newTokens {
+			if lease.peer != snap.Peer || lease.endpoint != endpointStr {
+				continue
+			}
+			if !expires.After(lease.expires) {
+				replacedSamePeer = true
+				break
+			}
+			delete(m.newTokens, existingKey)
+		}
+		if replacedSamePeer {
+			continue
+		}
+		if len(m.newTokens) >= ssu2MaxNewTokens {
+			break
+		}
+		m.newTokens[key] = ssu2NewTokenLease{
+			peer:        snap.Peer,
+			endpoint:    endpointStr,
+			destination: snap.DestinationID,
+			token:       snap.Token,
+			expires:     expires,
+		}
+		admitted++
+	}
+	return admitted
 }
 
 // +checklocks:m.mu
@@ -4856,8 +5171,13 @@ func (p *ssu2OutboundPending) releaseSensitive() {
 
 func (m *SSU2Manager) markOutboundFailed(pending *ssu2OutboundPending, err error) {
 	m.mu.Lock()
-	m.finishOutboundLocked(pending, err)
+	finished := m.finishOutboundLocked(pending, err)
 	m.mu.Unlock()
+	if finished {
+		if remote, ok := addrPortKey(pending.remote); ok {
+			m.dropPeerSocketIfUnused(remote)
+		}
+	}
 }
 
 func (m *SSU2Manager) failOutbound(pending *ssu2OutboundPending, err error) {
@@ -5194,6 +5514,10 @@ func (m *SSU2Manager) writeToQueued(packet []byte, remote net.Addr) error {
 	return m.writeToClass(context.Background(), packet, remote, ssu2EgressOptions{})
 }
 
+func (m *SSU2Manager) writeToNonBlocking(packet []byte, remote net.Addr) error {
+	return m.writeToClass(context.Background(), packet, remote, ssu2EgressOptions{nonBlocking: true})
+}
+
 func (m *SSU2Manager) writeRelayTo(packet []byte, remote net.Addr, flow uint64) error {
 	return m.writeRelayToContext(context.Background(), packet, remote, flow)
 }
@@ -5254,7 +5578,7 @@ func (m *SSU2Manager) writeToClass(ctx context.Context, packet []byte, remote ne
 	}
 
 	m.egressMu.RLock()
-	slot, err := m.enqueueEgress(ctx, packet, addrPort, options.relay, options.wait, options.flow, free, queue)
+	slot, err := m.enqueueEgress(ctx, packet, addrPort, options, free, queue)
 	m.egressMu.RUnlock()
 	if err != nil || !options.wait {
 		return err
@@ -5281,28 +5605,49 @@ func (m *SSU2Manager) writeToClass(ctx context.Context, packet []byte, remote ne
 }
 
 // +checklocksread:m.egressMu
-func (m *SSU2Manager) enqueueEgress(ctx context.Context, packet []byte, addr netip.AddrPort, relay, wait bool, flow uint64, free, queue chan *ssu2EgressSlot) (*ssu2EgressSlot, error) {
+func (m *SSU2Manager) enqueueEgress(ctx context.Context, packet []byte, addr netip.AddrPort, options ssu2EgressOptions, free, queue chan *ssu2EgressSlot) (*ssu2EgressSlot, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	var slot *ssu2EgressSlot
-	select {
-	case slot = <-free:
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case <-m.contextDone():
-		return nil, ErrSSU2Session
+	if options.nonBlocking {
+		select {
+		case slot = <-free:
+		default:
+			return nil, ErrSSU2SendStalled
+		}
+	} else {
+		select {
+		case slot = <-free:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-m.contextDone():
+			return nil, ErrSSU2Session
+		}
 	}
 	copy(slot.data[:], packet)
 	slot.length = len(packet)
 	slot.addr = netip.AddrPortFrom(addr.Addr().Unmap(), addr.Port())
 	slot.zone = 0
-	slot.relay = relay
-	slot.wait = wait
-	slot.flow = flow
+	slot.relay = options.relay
+	slot.wait = options.wait
+	slot.flow = options.flow
 	if m.egressDrained {
 		m.recycleEgressSlot(slot)
 		return nil, ErrSSU2Session
+	}
+	if options.nonBlocking {
+		select {
+		case queue <- slot:
+			if m.metrics != nil {
+				m.metrics.AddSSU2SendEnqueuedDatagrams(1)
+				m.metrics.IncSSU2EgressQueueDepth()
+			}
+			return slot, nil
+		default:
+			m.recycleEgressSlot(slot)
+			return nil, ErrSSU2SendStalled
+		}
 	}
 	select {
 	case queue <- slot:

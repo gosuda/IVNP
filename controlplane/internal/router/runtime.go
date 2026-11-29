@@ -115,6 +115,10 @@ type ReseedRunner interface {
 type Config struct {
 	NTCP2                   dataplane.RouterEndpoint
 	SSU2                    dataplane.RouterEndpoint
+	SSU2OutboundOnly        bool
+	SSU2MaxSessions         int
+	SSU2IdleTimeout         time.Duration
+	SSU2IPv6                bool
 	PriorityReseedEndpoints []string
 	PriorityReseedTimeout   time.Duration
 	ReseedEndpoints         []string
@@ -410,7 +414,28 @@ func (r *Router) Start(parent context.Context) error {
 		r.listeners = append(r.listeners, ntcpListener)
 		r.mu.Unlock()
 	}
-	if r.cfg.SSU2.Network != "" {
+	if r.cfg.SSU2OutboundOnly {
+		if outbound, ok := r.deps.Sockets.(dataplane.RouterOutboundUDPSocketRuntime); ok {
+			maxPeers := max(r.cfg.SSU2MaxSessions*2, 32)
+			ssuSocket, err = outbound.OpenOutboundUDP(ctx, dataplane.RouterConnectedUDPSocketConfig{
+				MaxPeers:    maxPeers,
+				IdleTimeout: r.cfg.SSU2IdleTimeout,
+				IPv6:        r.cfg.SSU2IPv6,
+			})
+		} else if r.cfg.SSU2.Network != "" {
+			ssuSocket, err = r.deps.Sockets.ListenUDP(ctx, r.cfg.SSU2)
+		}
+		if err != nil {
+			r.stop(err, false)
+			<-r.done
+			return err
+		}
+		if ssuSocket != nil {
+			r.mu.Lock()
+			r.ssu2Socket = ssuSocket
+			r.mu.Unlock()
+		}
+	} else if r.cfg.SSU2.Network != "" {
 		ssuSocket, err = r.deps.Sockets.ListenUDP(ctx, r.cfg.SSU2)
 		if err != nil {
 			r.stop(err, false)

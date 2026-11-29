@@ -106,6 +106,12 @@ const (
 	// ParticipationContributor additionally serves as a floodfill NetDB
 	// participant.
 	ParticipationContributor
+	// ParticipationClient runs strictly client-only without publishing its
+	// RouterInfo to floodfills, accepting transit tunnels, or serving NetDB.
+	ParticipationClient
+	// ParticipationLight contributes bounded transit tunnels (default 8 tunnels
+	// and 128 KiB/s) without floodfill storage.
+	ParticipationLight
 )
 
 // DialStrategy defines how multiple bound networks are explored during an
@@ -164,7 +170,18 @@ const (
 	// NetworkProfileDirect tunes NetDB, subnet admission, tunnel hop
 	// diversity, and fast probe intervals for low-latency direct meshes.
 	NetworkProfileDirect NetworkProfile = state.ConfigurationNetworkProfileDirect
+	// NetworkProfileClient configures an outbound-only end-user client node
+	// with zero listening sockets, ParticipationClient, asymmetric 0-hop out /
+	// 1-hop in tunnels, and transport keepalives.
+	NetworkProfileClient NetworkProfile = state.ConfigurationNetworkProfileClient
 )
+
+// TransitLimits bounds transit participation when transit routing is enabled
+// (for example under ParticipationLight). Zero values select mode defaults.
+type TransitLimits struct {
+	MaxTunnels         int
+	MaxBandwidthBytesS int64
+}
 
 // NetDBConfig overrides NetDB routing and admission parameters for a network
 // context. Zero values preserve the defaults selected by NetworkConfig.Profile.
@@ -184,6 +201,7 @@ type NetDBConfig struct {
 type TunnelPolicyConfig struct {
 	IPRestriction         int
 	DisableIPRestriction  bool
+	AllowZeroHopOnPublic  bool
 	MaintenanceInterval   time.Duration
 	ProbeTimeout          time.Duration
 	ProbeFailureThreshold int
@@ -217,8 +235,11 @@ type NetworkConfig struct {
 	// on top of Profile.
 	TunnelPolicy TunnelPolicyConfig
 	// Participation selects this context's contribution; zero selects
-	// ParticipationWarm.
+	// ParticipationClient on NetworkProfileClient and ParticipationWarm otherwise.
 	Participation PublicParticipation
+	// TransitLimits bounds concurrent transit tunnels and aggregate transit
+	// bandwidth when transit routing is enabled.
+	TransitLimits TransitLimits
 	// AdmitPeer gates transport sessions for this context. When non-nil it
 	// runs after the peer RouterInfo is cryptographically verified and
 	// netId-matched, before the session is installed: inbound denial closes
@@ -239,10 +260,23 @@ func WithNetworkProfile(profile NetworkProfile) NetworkOption {
 	return func(c *NetworkConfig) {
 		c.Profile = profile
 		switch profile {
-		case NetworkProfileDedicated, NetworkProfileDirect:
+		case NetworkProfileDedicated:
 			direction := TunnelDirectionConfig{Hops: 1, Count: 2}
 			c.Exploratory = TunnelPoolConfig{Inbound: direction, Outbound: direction, RenewBefore: 180 * time.Second}
 			c.Participation = ParticipationContributor
+		case NetworkProfileDirect:
+			direction := TunnelDirectionConfig{ZeroHop: true, Count: 2}
+			c.Exploratory = TunnelPoolConfig{Inbound: direction, Outbound: direction, RenewBefore: 180 * time.Second}
+			c.Participation = ParticipationContributor
+		case NetworkProfileClient:
+			c.Exploratory = TunnelPoolConfig{
+				Inbound:     TunnelDirectionConfig{Hops: 1, Count: 1},
+				Outbound:    TunnelDirectionConfig{ZeroHop: true, Count: 1},
+				RenewBefore: 180 * time.Second,
+			}
+			c.Participation = ParticipationClient
+			c.NTCP2 = TransportConfig{Enabled: true, OutboundOnly: true, MaxSessions: 16, IdleTimeout: 10 * time.Minute, Keepalive: 45 * time.Second}
+			c.SSU2 = TransportConfig{Enabled: true, OutboundOnly: true, MaxSessions: 16, IdleTimeout: 10 * time.Minute, Keepalive: 22 * time.Second}
 		}
 	}
 }
@@ -252,22 +286,50 @@ func WithPublicParticipation(p PublicParticipation) NetworkOption {
 	return func(c *NetworkConfig) { c.Participation = p }
 }
 
+// WithTransitLimits configures concurrent transit tunnel and bandwidth caps.
+func WithTransitLimits(limits TransitLimits) NetworkOption {
+	return func(c *NetworkConfig) { c.TransitLimits = limits }
+}
+
+// WithOutboundOnly disables inbound listening sockets on enabled transports,
+// switching NTCP2 to dial-only and SSU2 to per-peer connected UDP sockets with
+// keepalives enabled.
+func WithOutboundOnly() NetworkOption {
+	return func(c *NetworkConfig) {
+		if c.NTCP2.Enabled {
+			c.NTCP2.OutboundOnly = true
+			c.NTCP2.Bind = netip.AddrPort{}
+			c.NTCP2.Advertised = netip.AddrPort{}
+			c.NTCP2.Keepalive = cmp.Or(c.NTCP2.Keepalive, 45*time.Second)
+		}
+		if c.SSU2.Enabled {
+			c.SSU2.OutboundOnly = true
+			c.SSU2.Bind = netip.AddrPort{}
+			c.SSU2.Advertised = netip.AddrPort{}
+			c.SSU2.Keepalive = cmp.Or(c.SSU2.Keepalive, 22*time.Second)
+		}
+	}
+}
+
 // WithPeerAdmission sets the transport peer admission policy callback.
 func WithPeerAdmission(fn PeerAdmissionFunc) NetworkOption {
 	return func(c *NetworkConfig) { c.AdmitPeer = fn }
 }
 
-// WithListenAddress sets the NTCP2 and SSU2 bind addresses for this network.
+// WithListenAddress sets the NTCP2 and SSU2 bind addresses for this network
+// and clears OutboundOnly on transports that receive a valid listen address.
 func WithListenAddress(ntcp2Bind, ssu2Bind netip.AddrPort) NetworkOption {
 	return func(c *NetworkConfig) {
 		if ntcp2Bind.IsValid() {
 			c.NTCP2.Enabled = true
+			c.NTCP2.OutboundOnly = false
 			c.NTCP2.Bind = ntcp2Bind
 			c.NTCP2.MaxSessions = cmp.Or(c.NTCP2.MaxSessions, 256)
 			c.NTCP2.IdleTimeout = cmp.Or(c.NTCP2.IdleTimeout, 10*time.Minute)
 		}
 		if ssu2Bind.IsValid() {
 			c.SSU2.Enabled = true
+			c.SSU2.OutboundOnly = false
 			c.SSU2.Bind = ssu2Bind
 			c.SSU2.MaxSessions = cmp.Or(c.SSU2.MaxSessions, 256)
 			c.SSU2.IdleTimeout = cmp.Or(c.SSU2.IdleTimeout, 10*time.Minute)
@@ -337,6 +399,20 @@ func WithNetDBConfig(cfg NetDBConfig) NetworkOption {
 	return func(c *NetworkConfig) { c.NetDB = cfg }
 }
 
+// WithBucketSubnetQuota sets the per-subnet NetDB bucket admission cap. Zero
+// disables subnet quota enforcement (mirroring WithIPRestriction(0)).
+func WithBucketSubnetQuota(quota int) NetworkOption {
+	return func(c *NetworkConfig) {
+		if quota == 0 {
+			c.NetDB.BucketSubnetQuota = 0
+			c.NetDB.DisableBucketSubnetQuota = true
+			return
+		}
+		c.NetDB.BucketSubnetQuota = quota
+		c.NetDB.DisableBucketSubnetQuota = false
+	}
+}
+
 // WithTunnelTiming overrides tunnel maintenance and health probe intervals.
 func WithTunnelTiming(maintenanceInterval, probeTimeout time.Duration, failureThreshold int) NetworkOption {
 	return func(c *NetworkConfig) {
@@ -358,6 +434,12 @@ func WithIPRestriction(mode int) NetworkOption {
 		c.TunnelPolicy.IPRestriction = mode
 		c.TunnelPolicy.DisableIPRestriction = false
 	}
+}
+
+// WithAllowZeroHopOnPublic explicitly permits zero-hop tunnels on the public
+// I2P profile (netId=2), overriding the default safety guard.
+func WithAllowZeroHopOnPublic() NetworkOption {
+	return func(c *NetworkConfig) { c.TunnelPolicy.AllowZeroHopOnPublic = true }
 }
 
 // WithTransportNTCP2 configures the NTCP2 transport.
@@ -435,12 +517,12 @@ func NewDedicatedNetwork(name string, netID uint32, opts ...NetworkOption) Netwo
 }
 
 // NewDirectNetwork builds a dedicated-network entry tuned for low-latency
-// direct meshes: subnet bucket quotas and hop IP restrictions disabled, 1-hop
+// direct meshes: subnet bucket quotas and hop IP restrictions disabled, 0-hop
 // exploratory tunnels, floodfill and transit participation enabled, and fast
 // maintenance and health probes.
 func NewDirectNetwork(name string, netID uint32, opts ...NetworkOption) NetworkConfig {
 	defaults := DefaultRouterConfig()
-	direction := TunnelDirectionConfig{Hops: 1, Count: 2}
+	direction := TunnelDirectionConfig{ZeroHop: true, Count: 2}
 	cfg := NetworkConfig{
 		Name:          name,
 		NetworkID:     netID,
@@ -456,6 +538,58 @@ func NewDirectNetwork(name string, netID uint32, opts ...NetworkOption) NetworkC
 		}
 	}
 	return cfg
+}
+
+// NewClientNetwork builds an outbound-only end-user client network entry:
+// zero listening TCP/UDP ports (NTCP2 dial-only + connected-UDP SSU2),
+// ParticipationClient (no transit, no floodfill, no RouterInfo floodfill
+// publication), asymmetric 0-hop outbound / 1-hop inbound exploratory tunnels,
+// and NAT-preserving transport keepalives.
+func NewClientNetwork(name string, netID uint32, opts ...NetworkOption) NetworkConfig {
+	cfg := NetworkConfig{
+		Name:      name,
+		NetworkID: netID,
+		Profile:   NetworkProfileClient,
+		NTCP2: TransportConfig{
+			Enabled:      true,
+			OutboundOnly: true,
+			MaxSessions:  16,
+			IdleTimeout:  10 * time.Minute,
+			Keepalive:    45 * time.Second,
+		},
+		SSU2: TransportConfig{
+			Enabled:      true,
+			OutboundOnly: true,
+			MaxSessions:  16,
+			IdleTimeout:  10 * time.Minute,
+			Keepalive:    22 * time.Second,
+		},
+		Exploratory: TunnelPoolConfig{
+			Inbound:     TunnelDirectionConfig{Hops: 1, Count: 1},
+			Outbound:    TunnelDirectionConfig{ZeroHop: true, Count: 1},
+			RenewBefore: 180 * time.Second,
+		},
+		Participation: ParticipationClient,
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	return cfg
+}
+
+// NewRouterConfig constructs a RouterConfig backed by the supplied network
+// contexts without populating legacy single-network fields. Calling
+// NewRouterConfig with no entries defaults to DefaultI2PNetwork().
+func NewRouterConfig(entries ...NetworkConfig) RouterConfig {
+	if len(entries) == 0 {
+		entries = []NetworkConfig{DefaultI2PNetwork()}
+	}
+	return RouterConfig{
+		Networks: append([]NetworkConfig(nil), entries...),
+		Limits:   RouterLimits{MaxDestinations: 64, PacketQueueBytes: 64 << 20, MaxPendingPacketWrites: 64},
+	}
 }
 
 // SetNetworks selects the multi-network form, clearing the legacy
@@ -503,21 +637,27 @@ func networkPlan(cfg RouterConfig) ([]NetworkConfig, string, error) {
 		}
 		netIDs[networks[i].NetworkID] = struct{}{}
 		switch networks[i].Profile {
-		case "", NetworkProfilePublic, NetworkProfileDedicated, NetworkProfileDirect:
+		case "", NetworkProfilePublic, NetworkProfileDedicated, NetworkProfileDirect, NetworkProfileClient:
 		default:
 			return nil, "", invalidConfig(field + ".Profile")
 		}
 		if !networks[i].NTCP2.Enabled && !networks[i].SSU2.Enabled {
 			return nil, "", invalidConfig(field + ".NTCP2.Enabled")
 		}
-		if err := validateTransport(field+".NTCP2", networks[i].NTCP2); err != nil {
+		if err := validateTransport(field+".NTCP2", networks[i].NTCP2, networks[i].Profile); err != nil {
 			return nil, "", err
 		}
-		if err := validateTransport(field+".SSU2", networks[i].SSU2); err != nil {
+		if err := validateTransport(field+".SSU2", networks[i].SSU2, networks[i].Profile); err != nil {
 			return nil, "", err
 		}
 		if err := validateTunnelPool(field+".Exploratory", networks[i].Exploratory); err != nil {
 			return nil, "", err
+		}
+		resolvedProfile := cmp.Or(networks[i].Profile, NetworkProfilePublic)
+		usesZeroHop := networks[i].Exploratory.Inbound.ZeroHop || networks[i].Exploratory.Outbound.ZeroHop
+		isPublic := resolvedProfile == NetworkProfilePublic || networks[i].NetworkID == NetworkIDPublicI2P
+		if isPublic && !networks[i].TunnelPolicy.AllowZeroHopOnPublic && usesZeroHop {
+			return nil, "", invalidConfig(field + ".Exploratory")
 		}
 		if err := validateNetDBConfig(field+".NetDB", networks[i].NetDB); err != nil {
 			return nil, "", err
@@ -525,8 +665,14 @@ func networkPlan(cfg RouterConfig) ([]NetworkConfig, string, error) {
 		if err := validateTunnelPolicyConfig(field+".TunnelPolicy", networks[i].TunnelPolicy); err != nil {
 			return nil, "", err
 		}
-		if networks[i].Participation > ParticipationContributor {
+		if networks[i].Participation > ParticipationLight {
 			return nil, "", invalidConfig(field + ".Participation")
+		}
+		if networks[i].TransitLimits.MaxTunnels < 0 || networks[i].TransitLimits.MaxTunnels > 65_536 {
+			return nil, "", invalidConfig(field + ".TransitLimits.MaxTunnels")
+		}
+		if networks[i].TransitLimits.MaxBandwidthBytesS < 0 || networks[i].TransitLimits.MaxBandwidthBytesS > 1<<30 {
+			return nil, "", invalidConfig(field + ".TransitLimits.MaxBandwidthBytesS")
 		}
 		if err := validateBootstrap(field+".Bootstrap", networks[i].Bootstrap, networks[i].NetworkID); err != nil {
 			return nil, "", err
@@ -760,10 +906,13 @@ func networkSpecs(cfg RouterConfig) ([]node.NetworkSpec, string, error) {
 		}
 		operating.Network = state.ConfigurationNetwork{ID: nc.NetworkID, Profile: profile}
 		for _, transport := range []TransportConfig{nc.NTCP2, nc.SSU2} {
-			if transport.Enabled {
+			if transport.Enabled && transport.Bind.IsValid() {
 				operating.Network.IPv4 = operating.Network.IPv4 || transport.Bind.Addr().Is4()
 				operating.Network.IPv6 = operating.Network.IPv6 || transport.Bind.Addr().Is6()
 			}
+		}
+		if !operating.Network.IPv4 && !operating.Network.IPv6 {
+			operating.Network.IPv4 = true
 		}
 		operating.NTCP2, operating.SSU2 = runtimeTransport(nc.NTCP2), runtimeTransport(nc.SSU2)
 		operating.Reseed.Enabled = len(nc.Bootstrap.ReseedURLs) != 0 || len(nc.Bootstrap.PriorityReseedURLs) != 0
@@ -778,11 +927,17 @@ func networkSpecs(cfg RouterConfig) ([]node.NetworkSpec, string, error) {
 		operating.AddressBook = state.ConfigurationAddressBook{}
 		operating.NAT.NATPMPEndpoint, operating.NAT.UPnPEndpoint = netip.AddrPort{}, ""
 		operating.State.MaxDestinations = cfg.Limits.MaxDestinations
-		participation := cmp.Or(nc.Participation, ParticipationWarm)
-		operating.Router.Transit = participation >= ParticipationWarm
-		operating.Router.Floodfill = participation == ParticipationContributor
+		defaultParticipation := ParticipationWarm
+		if profile == NetworkProfileClient {
+			defaultParticipation = ParticipationClient
+		}
+		participation := cmp.Or(nc.Participation, defaultParticipation)
+		applyParticipationConfig(&operating.Router, participation, nc.TransitLimits)
 		pool := nc.Exploratory
 		operating.Tunnel.Hops = pool.Inbound.Hops
+		operating.Tunnel.ZeroHop = pool.Inbound.ZeroHop
+		operating.Tunnel.OutboundZeroHop = pool.Outbound.ZeroHop
+		operating.Tunnel.AllowZeroHopOnPublic = nc.TunnelPolicy.AllowZeroHopOnPublic
 		operating.Tunnel.ExploratoryInboundTarget = pool.Inbound.Count
 		operating.Tunnel.ExploratoryOutboundTarget = pool.Outbound.Count
 		operating.Tunnel.RenewBefore = pool.RenewBefore
@@ -801,6 +956,46 @@ func networkSpecs(cfg RouterConfig) ([]node.NetworkSpec, string, error) {
 		specs = append(specs, node.NetworkSpec{Name: nc.Name, Operating: operating, Options: options})
 	}
 	return specs, def, nil
+}
+
+const (
+	defaultLightMaxTransitTunnels         = 8
+	defaultLightMaxTransitBandwidthBytesS = 128 << 10
+)
+
+func applyParticipationConfig(router *state.ConfigurationRouter, participation PublicParticipation, limits TransitLimits) {
+	switch participation {
+	case ParticipationClient:
+		router.Transit = false
+		router.Floodfill = false
+		router.DisableRouterInfoPublish = true
+		router.MaxTransitTunnels = 0
+		router.MaxTransitBandwidthBytesPerSecond = 0
+	case ParticipationOnDemand:
+		router.Transit = false
+		router.Floodfill = false
+		router.DisableRouterInfoPublish = false
+		router.MaxTransitTunnels = 0
+		router.MaxTransitBandwidthBytesPerSecond = 0
+	case ParticipationLight:
+		router.Transit = true
+		router.Floodfill = false
+		router.DisableRouterInfoPublish = false
+		router.MaxTransitTunnels = cmp.Or(limits.MaxTunnels, defaultLightMaxTransitTunnels)
+		router.MaxTransitBandwidthBytesPerSecond = cmp.Or(limits.MaxBandwidthBytesS, defaultLightMaxTransitBandwidthBytesS)
+	case ParticipationWarm:
+		router.Transit = true
+		router.Floodfill = false
+		router.DisableRouterInfoPublish = false
+		router.MaxTransitTunnels = limits.MaxTunnels
+		router.MaxTransitBandwidthBytesPerSecond = limits.MaxBandwidthBytesS
+	case ParticipationContributor:
+		router.Transit = true
+		router.Floodfill = true
+		router.DisableRouterInfoPublish = false
+		router.MaxTransitTunnels = limits.MaxTunnels
+		router.MaxTransitBandwidthBytesPerSecond = limits.MaxBandwidthBytesS
+	}
 }
 
 func applyNetworkConfigOverrides(operating *state.ConfigurationOperating, nc NetworkConfig) {

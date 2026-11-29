@@ -19,6 +19,9 @@ type ssu2SendMutex struct {
 // +checklocksignore
 func (m *ssu2SendMutex) Lock() { m.mu.Lock() }
 
+// +checklocksignore
+func (m *ssu2SendMutex) TryLock() bool { return m.mu.TryLock() }
+
 func (m *ssu2SendMutex) LockContext(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err

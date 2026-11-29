@@ -117,10 +117,15 @@ func TestNetworkSpecsMapParticipationToOperatingRoles(t *testing.T) {
 		participation PublicParticipation
 		transit       bool
 		floodfill     bool
+		disableRIPub  bool
+		maxTunnels    int
+		maxBandwidth  int64
 	}{
-		{ParticipationOnDemand, false, false},
-		{ParticipationWarm, true, false},
-		{ParticipationContributor, true, true},
+		{ParticipationOnDemand, false, false, false, 0, 0},
+		{ParticipationWarm, true, false, false, 0, 0},
+		{ParticipationContributor, true, true, false, 0, 0},
+		{ParticipationClient, false, false, true, 0, 0},
+		{ParticipationLight, true, false, false, 8, 128 << 10},
 	} {
 		cfg := DefaultRouterConfig()
 		cfg.NetworkID, cfg.NTCP2, cfg.SSU2 = 0, TransportConfig{}, TransportConfig{}
@@ -133,8 +138,14 @@ func TestNetworkSpecsMapParticipationToOperatingRoles(t *testing.T) {
 			t.Fatalf("participation %d settings error = %v", test.participation, err)
 		}
 		operating := specs[0].Operating
-		if operating.Router.Transit != test.transit || operating.Router.Floodfill != test.floodfill {
-			t.Fatalf("participation %d mapped transit=%t floodfill=%t", test.participation, operating.Router.Transit, operating.Router.Floodfill)
+		roleMismatch := operating.Router.Transit != test.transit ||
+			operating.Router.Floodfill != test.floodfill ||
+			operating.Router.DisableRouterInfoPublish != test.disableRIPub
+		limitMismatch := operating.Router.MaxTransitTunnels != test.maxTunnels ||
+			operating.Router.MaxTransitBandwidthBytesPerSecond != test.maxBandwidth
+		if roleMismatch || limitMismatch {
+			t.Fatalf("participation %d mapped router=%+v, want transit=%t floodfill=%t disableRIPub=%t maxTunnels=%d maxBW=%d",
+				test.participation, operating.Router, test.transit, test.floodfill, test.disableRIPub, test.maxTunnels, test.maxBandwidth)
 		}
 	}
 }
@@ -540,7 +551,128 @@ func TestNetworkPresetsAndOptions(t *testing.T) {
 		t.Fatalf("unexpected DedicatedDestinationConfig: %+v", dedicatedDest.Tunnels)
 	}
 	directDest := DirectDestinationConfig()
-	if directDest.Tunnels.Inbound.Hops != 1 || directDest.Tunnels.Inbound.Count != 1 || directDest.Tunnels.Inbound.Backup != 1 {
+	if !directDest.Tunnels.Inbound.ZeroHop || directDest.Tunnels.Inbound.Hops != 0 || directDest.Tunnels.Inbound.Count != 1 || directDest.Tunnels.Inbound.Backup != 1 {
 		t.Fatalf("unexpected DirectDestinationConfig: %+v", directDest.Tunnels)
+	}
+}
+
+func TestNewRouterConfigAndLoopbackAdvertisedByProfile(t *testing.T) {
+	loopback := netip.MustParseAddrPort("127.0.0.1:41000")
+
+	// NewRouterConfig avoids legacy top-level field conflicts.
+	cfg := NewRouterConfig(
+		NewDirectNetwork("lan", 77,
+			WithListenAddress(loopback, loopback),
+			WithAdvertisedAddress(loopback, loopback),
+			WithBucketSubnetQuota(0),
+		),
+		NewDedicatedNetwork("corp", 78,
+			WithListenAddress(loopback, loopback),
+			WithAdvertisedAddress(loopback, loopback),
+			WithBucketSubnetQuota(12),
+		),
+	)
+	specs, def, err := networkSpecs(cfg)
+	if err != nil {
+		t.Fatalf("direct/dedicated loopback advertised failed: %v", err)
+	}
+	if def != "lan" || len(specs) != 2 {
+		t.Fatalf("unexpected networkSpecs result: def=%q len=%d", def, len(specs))
+	}
+	if !specs[0].Operating.NetDB.DisableBucketSubnetQuota || specs[0].Operating.NetDB.BucketSubnetQuota != 0 {
+		t.Fatalf("WithBucketSubnetQuota(0) did not disable quota: %+v", specs[0].Operating.NetDB)
+	}
+	if specs[1].Operating.NetDB.DisableBucketSubnetQuota || specs[1].Operating.NetDB.BucketSubnetQuota != 12 {
+		t.Fatalf("WithBucketSubnetQuota(12) = %+v", specs[1].Operating.NetDB)
+	}
+
+	// Default NewRouterConfig() with no args produces a valid public i2p router config.
+	if _, defPublic, err := networkSpecs(NewRouterConfig()); err != nil || defPublic != "i2p" {
+		t.Fatalf("NewRouterConfig() = def %q err %v", defPublic, err)
+	}
+
+	// Public profile must continue rejecting loopback Advertised addresses.
+	pub := DefaultI2PNetwork()
+	pub.NTCP2.Advertised = loopback
+	if _, _, err := networkSpecs(NewRouterConfig(pub)); err == nil {
+		t.Fatal("public profile accepted loopback Advertised address")
+	}
+}
+
+func TestIdentityHelpersRoundTrip(t *testing.T) {
+	id, err := GenerateIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer id.ReleaseSensitive()
+	raw, err := ExportIdentity(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restored, err := ImportIdentity(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer restored.ReleaseSensitive()
+	if restored.Hash() != id.Hash() {
+		t.Fatalf("restored identity hash = %x, want %x", restored.Hash(), id.Hash())
+	}
+
+	enc, err := GenerateEncryptedIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer enc.ReleaseSensitive()
+	encRaw, err := ExportIdentity(enc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encRestored, err := ImportIdentity(encRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer encRestored.ReleaseSensitive()
+	if encRestored.Hash() != enc.Hash() {
+		t.Fatalf("restored encrypted identity hash = %x, want %x", encRestored.Hash(), enc.Hash())
+	}
+
+	if _, err := ExportIdentity(nil); !errors.Is(err, ErrUnsupportedIdentity) {
+		t.Fatalf("ExportIdentity(nil) = %v, want %v", err, ErrUnsupportedIdentity)
+	}
+}
+
+func TestAuditHardeningConfigGuards(t *testing.T) {
+	loopback := netip.MustParseAddrPort("127.0.0.1:41001")
+
+	// Client network on official netId=2 must reject 0-hop outbound unless explicitly allowed.
+	if _, _, err := networkSpecs(NewRouterConfig(NewClientNetwork("i2p", NetworkIDPublicI2P))); err == nil {
+		t.Fatal("NewClientNetwork on netId=2 accepted zero-hop outbound without WithAllowZeroHopOnPublic")
+	}
+	if _, _, err := networkSpecs(NewRouterConfig(NewClientNetwork("i2p", NetworkIDPublicI2P, WithAllowZeroHopOnPublic()))); err != nil {
+		t.Fatalf("NewClientNetwork on netId=2 with WithAllowZeroHopOnPublic failed: %v", err)
+	}
+
+	// WithListenAddress must clear OutboundOnly set by NewClientNetwork.
+	specs, _, err := networkSpecs(NewRouterConfig(NewClientNetwork("lan", 77, WithListenAddress(loopback, loopback))))
+	if err != nil {
+		t.Fatalf("NewClientNetwork with WithListenAddress failed: %v", err)
+	}
+	if specs[0].Operating.NTCP2.OutboundOnly || specs[0].Operating.SSU2.OutboundOnly {
+		t.Fatalf("WithListenAddress left OutboundOnly set: ntcp2=%+v ssu2=%+v", specs[0].Operating.NTCP2, specs[0].Operating.SSU2)
+	}
+
+	// Explicit Bind combined with OutboundOnly must be rejected.
+	badClient := NewClientNetwork("lan", 77)
+	badClient.NTCP2.Bind = loopback
+	if _, _, err := networkSpecs(NewRouterConfig(badClient)); err == nil {
+		t.Fatal("OutboundOnly transport with non-zero Bind was accepted")
+	}
+
+	// DialOnly combined with Encrypted LeaseSet policy must be rejected.
+	if _, err := destinationSpec(DestinationConfig{
+		DialOnly: true,
+		Policy:   DestinationPolicy{Kind: DestinationEncryptedNone},
+	}); err == nil {
+		t.Fatal("DialOnly with encrypted LeaseSet policy was accepted")
 	}
 }

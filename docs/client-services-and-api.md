@@ -10,34 +10,40 @@ This document covers Layers L6 through L9 of IVNP: the root embedded Go library 
 
 `gosuda.org/ivnp` separates router infrastructure from application identities:
 
-- **`ivnp.Router`**: Created via `NewRouter(ctx, cfg)`. Owns local NTCP2/SSU2 sockets, NetDB state, exploratory tunnel pools, and a shared packet memory budget (`Limits.PacketQueueBytes`, default `64 MiB`). `NewRouter` starts local workers immediately and does not create an application destination or block on network readiness.
-- **`ivnp.Destination`**: Created via `router.NewDestination(ctx, destCfg)`. Owns a private `foundation.LocalDestination` keypair (cloned and wiped on `Close()`), dedicated inbound and outbound client tunnel pools, a private `RequestManager` for tunneled `LeaseSet` lookups, a `GarlicRatchetManager`, and all child `net.Conn`, `net.Listener`, and packet sockets. `NewDestination` returns only after observing an active inbound/outbound tunnel pair and confirmed `LeaseSet` publication on every bound network.
+- **`ivnp.Router`**: Created via `NewRouter(ctx, cfg)` (or `NewRouterConfig(networks...)` to build multi-network configs without legacy single-network fields). Owns local NTCP2/SSU2 sockets, NetDB state, exploratory tunnel pools, and a shared packet memory budget (`Limits.PacketQueueBytes`, default `64 MiB`). `NewRouter` starts local workers immediately and exposes `WaitReady`, `WaitReadyNetwork(ctx, name)`, `WaitReadyAll(ctx)`, `ExportLocalRouterInfo(name)`, and `ImportRouterInfo(ctx, name, raw)` directly on `Router`.
+- **`ivnp.Destination`**: Created via `router.NewDestination(ctx, destCfg)`. Owns a private `Identity` (`type Identity = foundation.LocalDestination`, generated via Proposal 144 zero-ElGamal-math `GenerateIdentity`, `GenerateEncryptedIdentity`, `ImportIdentity`, and `ExportIdentity`, cloned and wiped on `Close()`), dedicated inbound and outbound client tunnel pools, a private `RequestManager` for tunneled `LeaseSet` lookups, a `GarlicRatchetManager`, and all child `net.Conn`, `net.Listener`, and packet sockets.
+  - **Readiness Modes (`DestinationConfig.ReadyMode`)**: `ReadyAnyNetwork` (zero-value default) returns as soon as at least one bound network reaches tunnel and LeaseSet readiness while remaining bound networks converge in the background (matching blocking semantics for single-network destinations); `ReadyBlocking` waits for every bound network; `ReadyAsync` returns immediately after registering endpoints so subsequent dials wait within their own context deadline.
+  - **Local-Only Destinations (`DestinationConfig.DialOnly`)**: Signs and stores the `LeaseSet2` exclusively in the local NetDB without publishing to remote floodfills. Outbound ECIES `NewSession` / `SYN` garlic cloves still bundle the local `LeaseSet2` so peers can reply.
+  - **Profile Tunnel Inheritance**: Leaving `DestinationConfig.Tunnels` zero-valued inherits defaults from each bound network's `NetworkProfile`, with per-network overrides via `DestinationConfig.NetworkTunnels`.
 
 ### 1.2 Multi-Network Contexts, Private Presets & Peer Admission (`networks.go`, `config.go`)
 
 `RouterConfig.Networks` allows a single `Router` to run isolated I2P protocol contexts side by side (for example, the public `netId = 2` network alongside a private `netId = 42` overlay):
 
-| `PublicParticipation` Mode | Router Capabilities | `MaxParticipating` | Floodfill | Intended Deployment |
-| :--- | :--- | :--- | :--- | :--- |
-| `ParticipationOnDemand` | `HK` | `0` | `false` | Client-only embedded processes |
-| `ParticipationWarm` (Default) | `NOP` | `512` | `false` | Long-running nodes contributing transit bandwidth |
-| `ParticipationContributor` | `NOPf` | `2048` | `true` | High-capacity public floodfill and transit routers |
-
-| Network Profile Preset | Constructor (`networks.go`) | Destination Preset (`config.go`) | Default Hops / Count | Subnet Quota & IP Diversity | NetDB Readiness / Publication `K` |
+| `PublicParticipation` Mode | Router Capabilities | `MaxTransitTunnels` / Bandwidth | Floodfill | RouterInfo Publish | Intended Deployment |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `NetworkProfilePublic` (`"public"`) | `NewNetwork(name, id, opts...)` | `DefaultDestinationConfig()` | `2` exploratory, `3` client (`3+1` tunnels) | `/16` K-bucket quota `2`; `/16` tunnel diversity | `MinRouters = 50`, `RouterInfoK = 5`, `LeaseSetK = 4` |
-| `NetworkProfileDedicated` (`"dedicated"`) | `NewDedicatedNetwork(name, id, opts...)` | `DedicatedDestinationConfig()` | `1` exploratory, `1` client (`2+0` tunnels) | `/16` K-bucket quota `16`; `IPRestriction = 2` | `MinRouters = 2`, `RouterInfoK = 2`, `LeaseSetK = 2` |
-| `NetworkProfileDirect` (`"direct"`) | `NewDirectNetwork(name, id, opts...)` | `DirectDestinationConfig()` | `1` exploratory, `1` client (`1+1` tunnels) | Subnet quota disabled; `IPRestriction = 0` | `MinRouters = 1`, `RouterInfoK = 1`, `LeaseSetK = 1` |
+| `ParticipationClient` | `KHU` | `0` / `0` | `false` | Local only (`DisableRouterInfoPublish`) | Outbound-only end-user client apps |
+| `ParticipationOnDemand` | `KHU` | `0` / `0` | `false` | Published to floodfills | Client-only embedded processes |
+| `ParticipationLight` | `M` (`128 KiB/s` default) | `8` / `128 KiB/s` (via `TransitLimits`) | `false` | Published to floodfills | Light opt-in transit contributors |
+| `ParticipationWarm` (Default) | `NOP` | `2048` (configurable) | `false` | Published to floodfills | Long-running transit routers |
+| `ParticipationContributor` | `NOPf` | `2048` (configurable) | `true` | Published to floodfills | Floodfill and transit routers |
 
-Per-network behavior can be customized via `WithNetworkProfile`, `WithListenAddress`, `WithAdvertisedAddress`, `WithPeerSeeds`, `WithReseedURLs`, `WithTrustedReseedCerts`, `WithNetDBConfig(NetDBConfig)`, `WithTunnelTiming(maintenanceInterval, probeTimeout, failureThreshold)`, `WithIPRestriction(mode)`, `WithExploratoryPool`, `WithPublicParticipation`, and `WithPeerAdmission(fn)` (using `AdmitPeers(hashes...)`, `RejectPeers(hashes...)`, and `ChainAdmission(checks...)`). See [Private Networks, Presets & Parameter Tuning Guide](private-networks-and-presets.md) for the complete raw parameter matrix and deployment recipes.
+| Network Profile Preset | Constructor (`networks.go`) | Destination Preset (`config.go`) | Default Hops / Count | Transport & Keepalive | Subnet Quota & IP Diversity | NetDB Readiness / Publication `K` |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `NetworkProfilePublic` (`"public"`) | `NewNetwork(name, id, opts...)` | `DefaultDestinationConfig()` | `2` exploratory, `3` client (`2+0` tunnels; `0-hop` blocked unless `WithAllowZeroHopOnPublic`) | Listen NTCP2+SSU2 (`256` sessions) | `/16` K-bucket quota `2`; `IPRestriction = 2` | `MinRouters = 50`, `RouterInfoK = 5`, `LeaseSetK = 4` |
+| `NetworkProfileDedicated` (`"dedicated"`) | `NewDedicatedNetwork(name, id, opts...)` | `DedicatedDestinationConfig()` | `1` exploratory, `1` client (`2+0` tunnels) | Listen NTCP2+SSU2 (`256` sessions) | `/16` K-bucket quota `16`; `IPRestriction = 2` | `MinRouters = 2`, `RouterInfoK = 2`, `LeaseSetK = 2` |
+| `NetworkProfileDirect` (`"direct"`) | `NewDirectNetwork(name, id, opts...)` | `DirectDestinationConfig()` | `0-hop` exploratory, `0-hop` client (`1+1` tunnels) | Listen NTCP2+SSU2 (`256` sessions) | Subnet quota disabled; `IPRestriction = 0` | `MinRouters = 1`, `RouterInfoK = 1`, `LeaseSetK = 1` |
+| `NetworkProfileClient` (`"client"`) | `NewClientNetwork(name, id, opts...)` | `ClientDestinationConfig()` | Asymmetric `0-hop out / 1-hop in` (`1+1` tunnels) | Outbound-only NTCP2 (`45s` keepalive) + Connected-UDP SSU2 (`22s` keepalive), `16` sessions, zero wildcard listeners | Subnet quota disabled; `IPRestriction = 0` | `MinRouters = 1`, `RouterInfoK = 1`, `LeaseSetK = 1`, no RI floodfill publish |
+
+Per-network behavior can be customized via `WithNetworkProfile`, `WithListenAddress`, `WithAdvertisedAddress`, `WithOutboundOnly`, `WithPeerSeeds`, `WithReseedURLs`, `WithTrustedReseedCerts`, `WithNetDBConfig(NetDBConfig)`, `WithBucketSubnetQuota(quota)`, `WithTunnelTiming(maintenanceInterval, probeTimeout, failureThreshold)`, `WithIPRestriction(mode)`, `WithAllowZeroHopOnPublic`, `WithExploratoryPool`, `WithPublicParticipation`, `WithTransitLimits(TransitLimits)`, and `WithPeerAdmission(fn)` (using `AdmitPeers(hashes...)`, `RejectPeers(hashes...)`, and `ChainAdmission(checks...)`). See [Private Networks, Presets & Parameter Tuning Guide](private-networks-and-presets.md) for the complete raw parameter matrix and deployment recipes.
 
 ### 1.3 Stream Dialing, Happy Eyeballs & Merged Listeners (`stream_facade.go`)
 
 When a `Destination` is bound to multiple networks (`DestinationConfig.Networks`), it uses the exact same cryptographic identity and `.b32.i2p` address on every network.
 
-- **Network String Selection**:
-  - Generic network strings (`""`, `"tcp"`, `"tcp4"`, `"tcp6"`, `"stream"`, `"ivnp"`, `"ivnp-stream"`) target all networks bound to the destination in preference order.
-  - Network-specific strings (`"<netName>"` or `"<netName>-stream"`, such as `"i2p"` or `"private-mesh-stream"`) target that single network context.
+- **Network String Selection & Convenience Helpers**:
+  - `dest.DialStream(ctx, addr)` and generic network strings (`""`, `"tcp"`, `"tcp4"`, `"tcp6"`, `"stream"`, `"ivnp"`, `"ivnp-stream"`) race all networks bound to the destination in preference order.
+  - `dest.DialNetwork(ctx, netName, addr)` and network-specific strings (`"<netName>"` or `"<netName>-stream"`, such as `"i2p"` or `"private_mesh-stream"`) target that single network context.
 - **Dialing Strategies (`DialStrategy`)**:
   - `DialHappyEyeballs` (default): Starts the primary bound network immediately and staggers each subsequent network leg by `FallbackDelay * i` (`DefaultHappyEyeballsDelay = 250ms`). The first leg to establish a stream cancels the remaining legs and closes any late-arriving connections via `drainDialResults`.
   - `DialParallel`: Dials all candidate networks simultaneously (`delay = 0`).

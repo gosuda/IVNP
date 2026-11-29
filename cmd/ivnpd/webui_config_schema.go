@@ -345,7 +345,7 @@ var configFields = []configField{
 		get:         func(c state.ConfigurationOperating) any { return c.Router.Family },
 	},
 
-	intField("tunnel.hops", configGroupTunnels, "Hops per tunnel", "Number of routers in each locally built tunnel.", "hops", 1, 7,
+	intField("tunnel.hops", configGroupTunnels, "Hops per tunnel", "Number of routers in each locally built tunnel (0 selects zero-hop where permitted).", "hops", 0, 7,
 		func(c state.ConfigurationOperating) int { return c.Tunnel.Hops }),
 	intField("tunnel.exploratory_inbound_target", configGroupTunnels, "Exploratory inbound target", "Inbound exploratory tunnels kept ready; the pool capacity must be at least twice this value.", "tunnels", 1, 16,
 		func(c state.ConfigurationOperating) int { return c.Tunnel.ExploratoryInboundTarget }),

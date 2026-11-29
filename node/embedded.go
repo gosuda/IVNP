@@ -232,17 +232,44 @@ func (r *EmbeddedRouter) WaitReady(ctx context.Context) error {
 	return r.Default().WaitReady(ctx)
 }
 
+// WaitReadyNetwork blocks until the named network context is ready. An empty
+// name selects the default network.
+func (r *EmbeddedRouter) WaitReadyNetwork(ctx context.Context, network string) error {
+	if r == nil {
+		return net.ErrClosed
+	}
+	c := r.Default()
+	if network != "" {
+		c = r.contexts[network]
+	}
+	if c == nil {
+		return fmt.Errorf("node: unknown network %q", network)
+	}
+	return c.WaitReady(ctx)
+}
+
+// WaitReadyAll blocks until every configured network context is ready.
+func (r *EmbeddedRouter) WaitReadyAll(ctx context.Context) error {
+	if r == nil {
+		return net.ErrClosed
+	}
+	for _, name := range r.order {
+		if err := r.contexts[name].WaitReady(ctx); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // NewDestination creates a destination on the default network. See
 // NewDestinationOn.
 func (r *EmbeddedRouter) NewDestination(ctx context.Context, spec destination.DestinationSpec) (destination.DestinationEndpoint, error) {
 	return r.NewDestinationOn(ctx, "", spec)
 }
 
-// NewDestinationOn creates a destination on the named network; an empty name
-// selects the default. It returns only after the destination's tunnels and
-// confirmed publication are ready on that network. Cancellation closes the
-// partial destination before returning.
-func (r *EmbeddedRouter) NewDestinationOn(ctx context.Context, network string, spec destination.DestinationSpec) (destination.DestinationEndpoint, error) {
+// NewDestinationAsyncOn creates a destination on the named network and returns
+// immediately without waiting for tunnel builds or LeaseSet publication.
+func (r *EmbeddedRouter) NewDestinationAsyncOn(ctx context.Context, network string, spec destination.DestinationSpec) (destination.DestinationEndpoint, error) {
 	if r == nil {
 		return nil, net.ErrClosed
 	}
@@ -253,7 +280,15 @@ func (r *EmbeddedRouter) NewDestinationOn(ctx context.Context, network string, s
 	if controller == nil {
 		return nil, fmt.Errorf("node: unknown network %q", network)
 	}
-	endpoint, err := controller.DestinationController().CreateDestination(ctx, spec)
+	return controller.DestinationController().CreateDestination(ctx, spec)
+}
+
+// NewDestinationOn creates a destination on the named network; an empty name
+// selects the default. It returns only after the destination's tunnels and
+// confirmed publication are ready on that network. Cancellation closes the
+// partial destination before returning.
+func (r *EmbeddedRouter) NewDestinationOn(ctx context.Context, network string, spec destination.DestinationSpec) (destination.DestinationEndpoint, error) {
+	endpoint, err := r.NewDestinationAsyncOn(ctx, network, spec)
 	if err != nil {
 		return nil, err
 	}

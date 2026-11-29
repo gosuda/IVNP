@@ -60,6 +60,9 @@ func (c clientDestinationController) CreateDestination(ctx context.Context, spec
 	}
 	policy := DestinationPolicy{Kind: DestinationPublicLS2}
 	if spec.Policy.Encrypted {
+		if spec.Policy.DialOnly {
+			return nil, ErrDestinationPolicy
+		}
 		policy = DestinationPolicy{Kind: DestinationEncryptedNone, Secret: append([]byte(nil), spec.Policy.Secret...)}
 		switch {
 		case len(spec.Policy.DHClients) != 0 && len(spec.Policy.PSKClients) == 0:
@@ -134,7 +137,7 @@ func (c clientDestinationController) CreateDestination(ctx context.Context, spec
 		}()
 	}
 
-	runtime, err := d.destinationFactory.create(name, local, durable, remotePolicies, spec.Policy.CryptoTypes, spec.Tunnels)
+	runtime, err := d.destinationFactory.create(name, local, durable, remotePolicies, spec.Policy.CryptoTypes, spec.Tunnels, spec.Policy.DialOnly)
 	if err != nil {
 		return nil, err
 	}
@@ -215,7 +218,7 @@ type clientDestinationEndpoint struct {
 }
 
 func (e *clientDestinationEndpoint) DialStream(ctx context.Context, address string, localPort uint16) (net.Conn, error) {
-	session, err := e.session()
+	session, err := e.waitForRequestPair(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -298,14 +301,14 @@ func (e *clientDestinationEndpoint) Destination() []byte {
 	return e.runtime.local.Destination()
 }
 func (e *clientDestinationEndpoint) DialI2P(ctx context.Context, address string) (net.Conn, error) {
-	session, err := e.session()
+	session, err := e.waitForRequestPair(ctx)
 	if err != nil {
 		return nil, err
 	}
 	return session.DialI2P(ctx, address)
 }
 func (e *clientDestinationEndpoint) DialI2PFromPort(ctx context.Context, address string, localPort uint16) (net.Conn, error) {
-	session, err := e.session()
+	session, err := e.waitForRequestPair(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -375,35 +378,47 @@ func (e *clientDestinationEndpoint) SubscribeBounded(route destination.Destinati
 	return session.SubscribeBounded(route, capacity, maxBytes, shared)
 }
 
-func (e *clientDestinationEndpoint) PrepareDestination(ctx context.Context, target foundation.Hash) error {
+func (e *clientDestinationEndpoint) waitForRequestPair(ctx context.Context) (*dataplane.RouterDestinationSession, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	for {
 		if err := ctx.Err(); err != nil {
-			return err
+			return nil, err
 		}
 		session, err := e.session()
 		if err != nil {
-			return err
+			return nil, err
 		}
 		runtime := e.runtime
 		changed := runtime.changes()
 		if !runtime.active() {
-			return net.ErrClosed
+			return nil, net.ErrClosed
 		}
 		if runtime.pool.Owner() != session.Hash() {
-			return dataplane.RouterErrGarlicDestination
+			return nil, dataplane.RouterErrGarlicDestination
 		}
 		if _, ok := runtime.requestPath.Pair(runtime.now()); ok {
-			return runtime.sender.PrepareDestination(ctx, target)
+			if runtime.publisher == nil || runtime.publisher.HasLocalLeaseSet() || runtime.publisher.Confirmed() {
+				return session, nil
+			}
 		}
 		if e.wake != nil {
 			e.wake(runtime)
 		}
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			return nil, ctx.Err()
 		case <-changed:
 		}
 	}
+}
+
+func (e *clientDestinationEndpoint) PrepareDestination(ctx context.Context, target foundation.Hash) error {
+	if _, err := e.waitForRequestPair(ctx); err != nil {
+		return err
+	}
+	return e.runtime.sender.PrepareDestination(ctx, target)
 }
 
 func (e *clientDestinationEndpoint) WaitReady(ctx context.Context) error {

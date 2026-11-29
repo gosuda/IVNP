@@ -80,9 +80,14 @@ func NewLocalRouterInfo(config LocalRouterInfoConfig) (*LocalRouterInfo, error) 
 	if err != nil {
 		return nil, err
 	}
+	bandwidth := localRouterBandwidthCapability(config.BandwidthRateBytesPerSecond)
+	initialOptions, err := localRouterCapabilities(baseOptions, config.Reachability, config.Floodfill, config.NoTransit, bandwidth)
+	if err != nil {
+		return nil, err
+	}
 	contacts := controlplanenetdb.RouterInfoContacts{
 		Peers:   append([]foundation.Hash(nil), config.Peers...),
-		Options: baseOptions,
+		Options: initialOptions,
 	}
 	info, err := controlplanenetdb.NewLocalRouterInfo(controlplanenetdb.LocalRouterInfoConfig{
 		Local:    config.Local,
@@ -100,7 +105,7 @@ func NewLocalRouterInfo(config LocalRouterInfoConfig) (*LocalRouterInfo, error) 
 		floodfill:    config.Floodfill,
 		noTransit:    config.NoTransit,
 		reachability: config.Reachability,
-		bandwidth:    localRouterBandwidthCapability(config.BandwidthRateBytesPerSecond),
+		bandwidth:    bandwidth,
 		baseOptions:  cloneI2PMappingEntries(baseOptions),
 	}, nil
 }
@@ -338,7 +343,11 @@ func localRouterBaseOptions(networkID uint32, version string, options []MappingO
 func localRouterCapabilities(base []foundation.MappingEntry, reachability Reachability, floodfill, noTransit bool, bandwidth byte) ([]foundation.MappingEntry, error) {
 	entries := cloneI2PMappingEntries(base)
 	if reachability == ReachabilityUnknown {
-		return entries, nil
+		if !noTransit {
+			return entries, nil
+		}
+		entries = append(entries, foundation.MappingEntry{Key: []byte("caps"), Value: []byte("KHU")})
+		return canonicalMappingEntries(entries)
 	}
 	capabilities := make([]byte, 0, 4)
 	if noTransit {

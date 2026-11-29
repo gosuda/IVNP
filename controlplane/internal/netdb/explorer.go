@@ -9,14 +9,16 @@ import (
 )
 
 const (
-	explorerSteadyMaxInflight    = 4
-	explorerBootstrapMaxInflight = 8
-	explorerSteadyMinimum        = 8
-	explorerBootstrapMinimum     = 12
-	explorerBackoffBase          = uint64(30 * 1000)
-	explorerBackoffCap           = uint64(10 * 60 * 1000)
-	explorerBootstrapBackoffBase = uint64(10 * 1000)
-	explorerBootstrapBackoffCap  = uint64(time.Minute / time.Millisecond)
+	explorerSteadyMaxInflight      = 4
+	explorerBootstrapMaxInflight   = 8
+	explorerSteadyMinimum          = 8
+	explorerBootstrapMinimum       = 12
+	explorerBackoffBase            = uint64(30 * 1000)
+	explorerBackoffCap             = uint64(60 * 60 * 1000)
+	explorerBootstrapBackoffBase   = uint64(10 * 1000)
+	explorerBootstrapBackoffCap    = uint64(time.Minute / time.Millisecond)
+	explorerDefaultIdleCheckMillis = uint64(10 * time.Minute / time.Millisecond)
+	explorerQuiesceDryCompletions  = 8
 )
 
 var ErrExplorerConfig = errors.New("netdb: invalid explorer configuration")
@@ -34,24 +36,36 @@ type ExplorerConfig struct {
 	Now        func() uint64
 	Rand       io.Reader
 	Aggressive func() bool
+	// IdleRouterTarget enables quiescence once the routing table holds at least
+	// this many routers and consecutive exploration completions discover no new
+	// peers. Zero disables quiescence.
+	IdleRouterTarget int
+	// IdleCheckInterval is the quiescence duration in milliseconds between idle
+	// sweeps when IdleRouterTarget is set. Zero defaults to 10 minutes.
+	IdleCheckInterval uint64
 }
 
 // Explorer starts enough type-3 lookups per Maintain call to fill its bounded
 // four-request window. Each target belongs to exactly one XOR bucket.
 type Explorer struct {
-	table    *Table
-	requests *RequestManager
-	now      func() uint64
-	rand     io.Reader
-	minimum  uint16
+	table             *Table
+	requests          *RequestManager
+	now               func() uint64
+	rand              io.Reader
+	minimum           uint16
+	idleRouterTarget  int
+	idleCheckInterval uint64
 
-	aggressive func() bool
-	nextAt     [BucketCount]uint64
-	failures   [BucketCount]uint8
-	pending    [BucketCount]explorationPending
-	cursor     int
-	inflight   int
-	closed     bool
+	aggressive     func() bool
+	nextAt         [BucketCount]uint64
+	failures       [BucketCount]uint8
+	pending        [BucketCount]explorationPending
+	cursor         int
+	inflight       int
+	lastTableLen   int
+	dryCompletions int
+	quiescentUntil uint64
+	closed         bool
 }
 
 func NewExplorer(config ExplorerConfig) (*Explorer, error) {
@@ -68,9 +82,15 @@ func NewExplorer(config ExplorerConfig) (*Explorer, error) {
 	if minimum <= 0 {
 		return nil, ErrExplorerConfig
 	}
+	idleInterval := config.IdleCheckInterval
+	if config.IdleRouterTarget > 0 && idleInterval == 0 {
+		idleInterval = explorerDefaultIdleCheckMillis
+	}
 	return &Explorer{
 		table: config.Table, requests: config.Requests, now: config.Now, rand: config.Rand,
 		minimum: uint16(minimum), aggressive: config.Aggressive,
+		idleRouterTarget: config.IdleRouterTarget, idleCheckInterval: idleInterval,
+		lastTableLen: config.Table.Len(),
 	}, nil
 }
 
@@ -93,12 +113,30 @@ func (e *Explorer) Maintain(ctx context.Context) error {
 	var occupancy [BucketCount]uint16
 	e.table.BucketOccupancy(&occupancy)
 	e.drain(now, &occupancy)
-	if e.table.Len() == 0 {
+	tableLen := e.table.Len()
+	if tableLen == 0 {
 		return nil
+	}
+	aggressive := e.aggressive != nil && e.aggressive()
+	if e.idleRouterTarget > 0 {
+		if tableLen > e.lastTableLen {
+			e.lastTableLen = tableLen
+			e.dryCompletions = 0
+			e.quiescentUntil = 0
+		} else if tableLen < e.lastTableLen {
+			e.lastTableLen = tableLen
+		}
+		if aggressive || tableLen < e.idleRouterTarget {
+			e.lastTableLen = tableLen
+			e.dryCompletions = 0
+			e.quiescentUntil = 0
+		} else if e.quiescentUntil > now {
+			return nil
+		}
 	}
 	maxInflight := explorerSteadyMaxInflight
 	minimum := e.minimum
-	if e.aggressive != nil && e.aggressive() {
+	if aggressive {
 		maxInflight = explorerBootstrapMaxInflight
 		minimum = uint16(min(explorerBootstrapMinimum, e.table.BucketCapacity()))
 	}
@@ -132,6 +170,10 @@ func (e *Explorer) Maintain(ctx context.Context) error {
 				return nil
 			}
 			e.deferBucket(bucket, now)
+			e.recordCompletion(now)
+			if e.idleRouterTarget > 0 && e.quiescentUntil > now {
+				return nil
+			}
 			continue
 		default:
 		}
@@ -157,8 +199,43 @@ func (e *Explorer) drain(now uint64, occupancy *[BucketCount]uint16) {
 			} else {
 				e.deferBucket(bucket, now)
 			}
+			if !errors.Is(res.Err, ErrNoFloodfill) {
+				e.recordCompletion(now)
+			}
 		default:
 		}
+	}
+}
+
+func (e *Explorer) recordCompletion(now uint64) {
+	if e.idleRouterTarget <= 0 {
+		return
+	}
+	tableLen := e.table.Len()
+	if tableLen > e.lastTableLen {
+		e.lastTableLen = tableLen
+		e.dryCompletions = 0
+		e.quiescentUntil = 0
+		return
+	}
+	if tableLen < e.lastTableLen {
+		e.lastTableLen = tableLen
+	}
+	if tableLen < e.idleRouterTarget || (e.aggressive != nil && e.aggressive()) {
+		e.lastTableLen = tableLen
+		e.dryCompletions = 0
+		e.quiescentUntil = 0
+		return
+	}
+	e.dryCompletions++
+	if e.dryCompletions < explorerQuiesceDryCompletions {
+		return
+	}
+	e.dryCompletions = 0
+	if ^uint64(0)-now < e.idleCheckInterval {
+		e.quiescentUntil = ^uint64(0)
+	} else {
+		e.quiescentUntil = now + e.idleCheckInterval
 	}
 }
 
@@ -170,7 +247,7 @@ func (e *Explorer) currentMinimum() uint16 {
 }
 
 func (e *Explorer) deferBucket(bucket int, now uint64) {
-	if e.failures[bucket] < 7 {
+	if e.failures[bucket] < 8 {
 		e.failures[bucket]++
 	}
 	backoffBase, backoffCap := explorerBackoffBase, explorerBackoffCap

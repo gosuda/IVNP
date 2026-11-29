@@ -78,7 +78,11 @@ type LeaseSetPublisherConfig struct {
 	Registry    *PublicationTokenRegistry
 	ReplyPath   ReplyPathSource
 	OnConfirmed func()
-	Logger      *slog.Logger
+	// LocalOnly signs and stores the LeaseSet strictly in the local database
+	// (marked unpublished so floodfill responders never serve it) without
+	// sending remote floodfill DatabaseStore messages.
+	LocalOnly bool
+	Logger    *slog.Logger
 }
 
 // LeaseSetPublisher refreshes local inbound leases and publishes their signed
@@ -102,6 +106,7 @@ type LeaseSetPublisher struct {
 	random          func() uint32
 	floodfillLimit  int
 	republishBefore uint64
+	localOnly       bool
 	// +checklocks:mu
 	confirmed   *confirmedPublication
 	onConfirmed func()
@@ -125,14 +130,16 @@ type LeaseSetPublisher struct {
 	discoveryHash    foundation.Hash
 	discoveryRetryAt uint64
 	// +checklocks:mu
+	localStored bool
+	// +checklocks:mu
 	closed bool
 }
 
 // NewLeaseSetPublisher validates and owns the publication configuration. Its
 // key slices are copied; the signing callback remains owned by its caller.
 func NewLeaseSetPublisher(config LeaseSetPublisherConfig) (*LeaseSetPublisher, error) {
-	newLeaseSetPublisherRejected := ((config.Local != nil) == (config.Local2 != nil) && config.Encrypted == nil) || (config.Encrypted != nil && (config.Local != nil || config.Local2 != nil)) || config.Database == nil || config.InboundLeases == nil || config.Sender == nil || (config.Encrypted == nil && config.Sign == nil) || config.Now == nil || config.Random == nil
-	if !newLeaseSetPublisherRejected {
+	newLeaseSetPublisherRejected := ((config.Local != nil) == (config.Local2 != nil) && config.Encrypted == nil) || (config.Encrypted != nil && (config.Local != nil || config.Local2 != nil)) || config.Database == nil || config.InboundLeases == nil || (!config.LocalOnly && config.Sender == nil) || (config.Encrypted == nil && config.Sign == nil) || config.Now == nil || config.Random == nil
+	if !newLeaseSetPublisherRejected && !config.LocalOnly {
 		newLeaseSetPublisherRejected = config.FloodfillLimit < 1
 	}
 	if newLeaseSetPublisherRejected {
@@ -180,11 +187,12 @@ func NewLeaseSetPublisher(config LeaseSetPublisherConfig) (*LeaseSetPublisher, e
 		random:          config.Random,
 		floodfillLimit:  config.FloodfillLimit,
 		republishBefore: config.RepublishBefore,
+		localOnly:       config.LocalOnly,
 		onConfirmed:     config.OnConfirmed,
 		storeType:       storeType,
 		hash:            hash,
 	}
-	if config.ReplyPath != nil {
+	if !config.LocalOnly && config.ReplyPath != nil {
 		publisher.confirmed = newConfirmedPublication(config.Database, config.Sender, config.ReplyPath, config.Registry, config.Now, config.Random, hash, storeType, config.PreferredTargets, config.FloodfillLimit, config.Logger)
 		publisher.confirmed.onConfirmed = config.OnConfirmed
 	}
@@ -252,7 +260,27 @@ func (p *LeaseSetPublisher) Confirmed() bool {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.localOnly {
+		return !p.closed && p.localStored
+	}
 	return !p.closed && p.confirmed != nil && p.confirmed.confirmationCount() > 0
+}
+
+// LocalOnly reports whether this publisher stores its LeaseSet locally only.
+func (p *LeaseSetPublisher) LocalOnly() bool {
+	return p != nil && p.localOnly
+}
+
+// HasLocalLeaseSet reports whether a current LeaseSet for this destination has
+// been signed and stored in the local NetDB, allowing outbound handshakes to
+// bundle it even before remote floodfill confirmation arrives.
+func (p *LeaseSetPublisher) HasLocalLeaseSet() bool {
+	if p == nil {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return !p.closed && p.localStored
 }
 
 // NeedsInitialConfirmation reports whether confirmed publication is configured
@@ -263,6 +291,9 @@ func (p *LeaseSetPublisher) NeedsInitialConfirmation() bool {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.localOnly {
+		return !p.closed && !p.localStored
+	}
 	return !p.closed && p.confirmed != nil && !p.confirmed.wasEverConfirmed()
 }
 
@@ -280,6 +311,7 @@ func (p *LeaseSetPublisher) Close() {
 		return
 	}
 	p.closed = true
+	p.localStored = false
 	clear(p.leases)
 	clear(p.storePayload)
 	clear(p.encryptionKey)
@@ -324,6 +356,7 @@ func (p *LeaseSetPublisher) publish(ctx context.Context, force bool) (int, error
 				p.storePayload = nil
 				p.leases = nil
 				p.mu.Lock()
+				p.localStored = false
 				if p.confirmed != nil {
 					previous := p.confirmed
 					previous.close()
@@ -368,6 +401,9 @@ func (p *LeaseSetPublisher) publish(ctx context.Context, force bool) (int, error
 		p.storePayload = nil
 		p.expiresAt = 0
 		p.nextPublication = 0
+		p.mu.Lock()
+		p.localStored = false
+		p.mu.Unlock()
 		if confirmed != nil {
 			confirmed.replace(nil)
 		}
@@ -375,6 +411,11 @@ func (p *LeaseSetPublisher) publish(ctx context.Context, force bool) (int, error
 	}
 
 	changed := !sameLeases(p.leases, leases)
+	if !changed && len(p.storePayload) > 0 {
+		if _, _, stored := p.database.StoredLeaseSet(p.hash); !stored {
+			changed = true
+		}
+	}
 	if changed {
 		store, err := p.marshalLeaseSet(now)
 		if err != nil {
@@ -390,14 +431,34 @@ func (p *LeaseSetPublisher) publish(ctx context.Context, force bool) (int, error
 		if err != nil {
 			return 0, err
 		}
-		if err = p.database.HandleDatabaseStore(parsedStore, false, now); err != nil {
+		if p.localOnly {
+			const (
+				untrustedStore   = false
+				unpublishedStore = false
+			)
+			if err = p.database.HandleDatabaseStoreAsPublished(parsedStore, untrustedStore, now, unpublishedStore); err != nil {
+				return 0, err
+			}
+		} else if err = p.database.HandleDatabaseStore(parsedStore, false, now); err != nil {
 			return 0, err
 		}
 		p.expiresAt = expiresAt
 		p.nextPublication = 0
+		p.mu.Lock()
+		p.localStored = true
+		p.mu.Unlock()
+		if p.localOnly {
+			if p.onConfirmed != nil {
+				p.onConfirmed()
+			}
+			return 0, nil
+		}
 		if confirmed != nil {
 			confirmed.replace(store)
 		}
+	}
+	if p.localOnly {
+		return 0, nil
 	}
 	discoveryChanged := p.maintainDiscovery(ctx, now)
 	if confirmed != nil {

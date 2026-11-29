@@ -74,6 +74,7 @@ const (
 	NetworkProfilePublic    NetworkProfile = "public"
 	NetworkProfileDedicated NetworkProfile = "dedicated"
 	NetworkProfileDirect    NetworkProfile = "direct"
+	NetworkProfileClient    NetworkProfile = "client"
 )
 
 // Network specifies network ID, preset profile, and enabled IP protocol families.
@@ -86,11 +87,14 @@ type Network struct {
 
 // Router holds identity and capability settings advertised in RouterInfo.
 type Router struct {
-	IdentityType string
-	Floodfill    bool
-	Transit      bool
-	Family       string
-	Version      string
+	IdentityType                      string
+	Floodfill                         bool
+	Transit                           bool
+	DisableRouterInfoPublish          bool
+	MaxTransitTunnels                 int
+	MaxTransitBandwidthBytesPerSecond int64
+	Family                            string
+	Version                           string
 }
 
 // NetDB configures Kademlia bucket limits, publication replication targets, and bootstrap RouterInfo files.
@@ -111,6 +115,9 @@ type NetDB struct {
 type Tunnel struct {
 	Enabled                     bool
 	Hops                        int
+	ZeroHop                     bool
+	OutboundZeroHop             bool
+	AllowZeroHopOnPublic        bool
 	IPRestriction               int
 	DisableIPRestriction        bool
 	ExploratoryInboundTarget    int
@@ -149,11 +156,13 @@ func (e Endpoint) String() string { return net.JoinHostPort(e.Host, strconv.Itoa
 
 // Transport configures a point-to-point network transport (NTCP2 or SSU2).
 type Transport struct {
-	Enabled     bool
-	Bind        Endpoint
-	Advertised  Endpoint
-	MaxSessions int
-	IdleTimeout time.Duration
+	Enabled      bool
+	OutboundOnly bool
+	Bind         Endpoint
+	Advertised   Endpoint
+	MaxSessions  int
+	IdleTimeout  time.Duration
+	Keepalive    time.Duration
 }
 
 // NAT configures NAT-PMP or UPnP port mapping discovery endpoints.
@@ -538,7 +547,8 @@ func applyNetworkProfile(operating *Operating, profile NetworkProfile) error {
 		operating.NetDB.LeaseSetFloodfillK = 1
 		operating.NetDB.ExplorationBootstrapDelay = 500 * time.Millisecond
 		operating.NetDB.ExplorationSteadyDelay = 3 * time.Second
-		operating.Tunnel.Hops = 1
+		operating.Tunnel.Hops = 0
+		operating.Tunnel.ZeroHop = true
 		operating.Tunnel.IPRestriction = 0
 		operating.Tunnel.DisableIPRestriction = true
 		operating.Tunnel.ExploratoryInboundTarget = 2
@@ -549,6 +559,45 @@ func applyNetworkProfile(operating *Operating, profile NetworkProfile) error {
 		operating.Tunnel.ClientPoolCapacity = 4
 		operating.Tunnel.MaintenanceInterval = 3 * time.Second
 		operating.Tunnel.ProbeTimeout = 5 * time.Second
+		operating.Tunnel.ProbeFailureThreshold = 2
+		operating.Reseed.Enabled = false
+		operating.Reseed.PriorityEndpoints = nil
+		operating.Reseed.Endpoints = nil
+		operating.Reseed.BucketSubnetQuota = 0
+		operating.Reseed.DisableBucketSubnetQuota = true
+		operating.Reseed.VerifyAnchorCount = 1
+		operating.HTTPProxy.Outproxies = []string{}
+		operating.AddressBook.Subscriptions = nil
+		return nil
+	case NetworkProfileClient:
+		operating.Network.Profile = NetworkProfileClient
+		operating.Router.Floodfill = false
+		operating.Router.Transit = false
+		operating.Router.DisableRouterInfoPublish = true
+		operating.Router.MaxTransitTunnels = 0
+		operating.Router.MaxTransitBandwidthBytesPerSecond = 0
+		operating.NTCP2 = Transport{Enabled: true, OutboundOnly: true, MaxSessions: 16, IdleTimeout: 10 * time.Minute, Keepalive: 45 * time.Second}
+		operating.SSU2 = Transport{Enabled: true, OutboundOnly: true, MaxSessions: 16, IdleTimeout: 10 * time.Minute, Keepalive: 22 * time.Second}
+		operating.NetDB.BucketSubnetQuota = 0
+		operating.NetDB.DisableBucketSubnetQuota = true
+		operating.NetDB.MinRouters = 1
+		operating.NetDB.RouterInfoFloodfillK = 1
+		operating.NetDB.LeaseSetFloodfillK = 1
+		operating.NetDB.ExplorationBootstrapDelay = time.Second
+		operating.NetDB.ExplorationSteadyDelay = 30 * time.Second
+		operating.Tunnel.Hops = 1
+		operating.Tunnel.ZeroHop = false
+		operating.Tunnel.OutboundZeroHop = true
+		operating.Tunnel.IPRestriction = 0
+		operating.Tunnel.DisableIPRestriction = true
+		operating.Tunnel.ExploratoryInboundTarget = 1
+		operating.Tunnel.ExploratoryOutboundTarget = 1
+		operating.Tunnel.ExploratoryPoolCapacity = 4
+		operating.Tunnel.ClientInboundTarget = 1
+		operating.Tunnel.ClientOutboundTarget = 1
+		operating.Tunnel.ClientPoolCapacity = 4
+		operating.Tunnel.MaintenanceInterval = 5 * time.Second
+		operating.Tunnel.ProbeTimeout = 10 * time.Second
 		operating.Tunnel.ProbeFailureThreshold = 2
 		operating.Reseed.Enabled = false
 		operating.Reseed.PriorityEndpoints = nil
@@ -670,6 +719,27 @@ func applyRouter(operating *Operating, values map[entryKey]string) error {
 			return invalid("router", "transit")
 		}
 		operating.Router.Transit = parsed
+	}
+	if value, ok := valueOf(values, "router", "publish_router_info"); ok {
+		parsed, err := parseBool(value)
+		if err != nil {
+			return invalid("router", "publish_router_info")
+		}
+		operating.Router.DisableRouterInfoPublish = !parsed
+	}
+	if value, ok := valueOf(values, "router", "max_transit_tunnels"); ok {
+		parsed, err := parseUint(value, 0, 65_536)
+		if err != nil {
+			return invalid("router", "max_transit_tunnels")
+		}
+		operating.Router.MaxTransitTunnels = int(parsed)
+	}
+	if value, ok := valueOf(values, "router", "max_transit_bandwidth_bytes_per_second"); ok {
+		parsed, err := parseUint(value, 0, 1<<30)
+		if err != nil {
+			return invalid("router", "max_transit_bandwidth_bytes_per_second")
+		}
+		operating.Router.MaxTransitBandwidthBytesPerSecond = parsed
 	}
 	if value, ok := valueOf(values, "router", "family"); ok {
 		if !validLabel(value, 64) {
@@ -833,6 +903,37 @@ func applyTunnel(operating *Operating, values map[entryKey]string) error {
 		}
 		tunnel.Enabled = parsed
 	}
+	if value, ok := valueOf(values, "tunnel", "allow_zero_hop_on_public"); ok {
+		parsed, err := parseBool(value)
+		if err != nil {
+			return invalid("tunnel", "allow_zero_hop_on_public")
+		}
+		tunnel.AllowZeroHopOnPublic = parsed
+	}
+	if value, ok := valueOf(values, "tunnel", "hops"); ok {
+		parsed, err := parseUint(value, 0, 7)
+		if err != nil {
+			return invalid("tunnel", "hops")
+		}
+		tunnel.Hops = int(parsed)
+		tunnel.ZeroHop = parsed == 0
+	}
+	if value, ok := valueOf(values, "tunnel", "outbound_zero_hop"); ok {
+		parsed, err := parseBool(value)
+		if err != nil {
+			return invalid("tunnel", "outbound_zero_hop")
+		}
+		tunnel.OutboundZeroHop = parsed
+	}
+	isPublicNetwork := operating.Network.Profile == NetworkProfilePublic || operating.Network.ID == 2
+	if isPublicNetwork && !tunnel.AllowZeroHopOnPublic {
+		if tunnel.ZeroHop {
+			return invalid("tunnel", "hops")
+		}
+		if tunnel.OutboundZeroHop {
+			return invalid("tunnel", "outbound_zero_hop")
+		}
+	}
 	if value, ok := valueOf(values, "tunnel", "ip_restriction"); ok {
 		parsed, err := parseUint(value, 0, 4)
 		if err != nil {
@@ -847,7 +948,6 @@ func applyTunnel(operating *Operating, values map[entryKey]string) error {
 		min int64
 		max int64
 	}{
-		{"hops", &tunnel.Hops, 1, 7},
 		{"exploratory_inbound_target", &tunnel.ExploratoryInboundTarget, 1, 16},
 		{"exploratory_outbound_target", &tunnel.ExploratoryOutboundTarget, 1, 16},
 		{"exploratory_pool_capacity", &tunnel.ExploratoryPoolCapacity, 2, 64},
@@ -909,11 +1009,29 @@ func applyTransport(transport *Transport, section string, values map[entryKey]st
 		}
 		transport.Enabled = parsed
 	}
+	if value, ok := valueOf(values, section, "outbound_only"); ok {
+		parsed, err := parseBool(value)
+		if err != nil {
+			return invalid(section, "outbound_only")
+		}
+		transport.OutboundOnly = parsed
+		if parsed {
+			transport.Bind = Endpoint{}
+		} else if transport.Bind == (Endpoint{}) {
+			transport.Bind = Endpoint{Host: "0.0.0.0", Port: 0}
+		}
+	}
 	if err := applyEndpoint(&transport.Bind, section, "bind", values, endpointOptions{allowUnspecified: true, allowZeroPort: true}); err != nil {
 		return err
 	}
 	if err := applyOptionalEndpoint(&transport.Advertised, section, "advertise", values); err != nil {
 		return err
+	}
+	if transport.OutboundOnly && transport.Bind != (Endpoint{}) {
+		return invalid(section, "bind")
+	}
+	if transport.OutboundOnly && transport.Advertised != (Endpoint{}) {
+		return invalid(section, "advertise")
 	}
 	if value, ok := valueOf(values, section, "max_sessions"); ok {
 		parsed, err := parseUint(value, 1, 65_536)
@@ -928,6 +1046,13 @@ func applyTransport(transport *Transport, section string, values map[entryKey]st
 			return invalid(section, "idle_timeout")
 		}
 		transport.IdleTimeout = parsed
+	}
+	if value, ok := valueOf(values, section, "keepalive"); ok {
+		parsed, err := parseDuration(value, 0, 10*time.Minute)
+		if err != nil || (parsed != 0 && parsed < time.Second) {
+			return invalid(section, "keepalive")
+		}
+		transport.Keepalive = parsed
 	}
 	return nil
 }
@@ -1527,12 +1652,12 @@ func knownOperatingKey(section, key string) bool {
 var operatingKeys = map[string]map[string]bool{
 	"paths":       {"data_dir": true, "state_dir": true, "state_path": true, "key_path": true, "temp_dir": true},
 	"network":     {"id": true, "profile": true, "ipv4": true, "ipv6": true},
-	"router":      {"identity_type": true, "floodfill": true, "transit": true, "family": true, "version": true},
+	"router":      {"identity_type": true, "floodfill": true, "transit": true, "publish_router_info": true, "max_transit_tunnels": true, "max_transit_bandwidth_bytes_per_second": true, "family": true, "version": true},
 	"state":       {"max_bytes": true, "max_destinations": true, "max_name_bytes": true, "tainted_copy": true, "promote_to_master": true, "lock_retry_interval": true},
 	"netdb":       {"bucket_capacity": true, "bucket_subnet_quota": true, "lookup_capacity": true, "bootstrap_router_info_files": true, "min_routers": true, "router_info_floodfill_k": true, "lease_set_floodfill_k": true, "exploration_bootstrap_delay": true, "exploration_steady_delay": true},
-	"tunnel":      {"enabled": true, "hops": true, "ip_restriction": true, "exploratory_inbound_target": true, "exploratory_outbound_target": true, "exploratory_pool_capacity": true, "client_inbound_target": true, "client_outbound_target": true, "client_pool_capacity": true, "build_pending_capacity": true, "lifetime": true, "renew_before": true, "maintenance_interval": true, "probe_timeout": true, "probe_failure_threshold": true, "bandwidth_rate_bytes_per_second": true, "bandwidth_burst_bytes": true},
-	"ntcp2":       {"enabled": true, "bind_host": true, "bind_port": true, "advertise_host": true, "advertise_port": true, "max_sessions": true, "idle_timeout": true},
-	"ssu2":        {"enabled": true, "bind_host": true, "bind_port": true, "advertise_host": true, "advertise_port": true, "max_sessions": true, "idle_timeout": true},
+	"tunnel":      {"enabled": true, "hops": true, "outbound_zero_hop": true, "allow_zero_hop_on_public": true, "ip_restriction": true, "exploratory_inbound_target": true, "exploratory_outbound_target": true, "exploratory_pool_capacity": true, "client_inbound_target": true, "client_outbound_target": true, "client_pool_capacity": true, "build_pending_capacity": true, "lifetime": true, "renew_before": true, "maintenance_interval": true, "probe_timeout": true, "probe_failure_threshold": true, "bandwidth_rate_bytes_per_second": true, "bandwidth_burst_bytes": true},
+	"ntcp2":       {"enabled": true, "outbound_only": true, "bind_host": true, "bind_port": true, "advertise_host": true, "advertise_port": true, "max_sessions": true, "idle_timeout": true, "keepalive": true},
+	"ssu2":        {"enabled": true, "outbound_only": true, "bind_host": true, "bind_port": true, "advertise_host": true, "advertise_port": true, "max_sessions": true, "idle_timeout": true, "keepalive": true},
 	"nat":         {"natpmp_endpoint": true, "upnp_endpoint": true},
 	"reseed":      {"enabled": true, "required": true, "priority_endpoints": true, "priority_timeout": true, "endpoints": true, "timeout": true, "max_archive_bytes": true, "max_router_infos": true, "max_total_bytes": true, "bucket_subnet_quota": true, "bucket_admit_limit": true, "verify_anchor_count": true, "merge_wait": true, "trusted_cert_files": true},
 	"control":     {"enabled": true, "listen_host": true, "listen_port": true, "bearer_token": true, "max_connections": true},

@@ -112,6 +112,30 @@ func (d *Destination) DialContext(ctx context.Context, network, address string) 
 	return (&Dialer{Destination: d}).DialContext(ctx, network, address)
 }
 
+// DialStream opens a stream to address across all bound networks using the
+// destination's DialPolicy (Happy Eyeballs by default).
+func (d *Destination) DialStream(ctx context.Context, address string) (net.Conn, error) {
+	return d.DialContext(ctx, "stream", address)
+}
+
+// DialNetwork opens a stream to address strictly over the named bound network
+// (for example, "lan" or "i2p"), bypassing multi-network racing.
+func (d *Destination) DialNetwork(ctx context.Context, network, address string) (net.Conn, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, &net.OpError{Op: "dial", Net: network, Err: err}
+	}
+	if d == nil {
+		return nil, &net.OpError{Op: "dial", Net: network, Err: ErrDestinationRequired}
+	}
+	if _, ok := d.endpoints[network]; !ok {
+		return nil, &net.OpError{Op: "dial", Net: network, Err: ErrUnsupportedNetwork}
+	}
+	return (&Dialer{
+		Destination: d,
+		Policy:      &DialPolicy{Strategy: DialSequential, Networks: []string{network}},
+	}).DialContext(ctx, network, address)
+}
+
 func (d *Dialer) Dial(network, address string) (net.Conn, error) {
 	return d.DialContext(context.Background(), network, address)
 }

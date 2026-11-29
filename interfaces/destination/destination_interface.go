@@ -16,7 +16,11 @@ type DestinationResolver interface {
 
 // LeaseSetPolicy defines publication and encryption options for local destinations.
 type LeaseSetPolicy struct {
-	Encrypted  bool
+	Encrypted bool
+	// DialOnly keeps the signed LeaseSet2 strictly in the local database (never
+	// publishing to remote floodfills); outbound ECIES NewSession/SYN cloves
+	// still bundle the local LeaseSet2 so peers can reply.
+	DialOnly   bool
 	Secret     []byte
 	DHClients  [][32]byte
 	PSKClients [][32]byte
@@ -38,9 +42,10 @@ type DestinationSpec struct {
 }
 
 type TunnelDirectionConfig struct {
-	Hops   int
-	Count  int
-	Backup int
+	Hops    int
+	ZeroHop bool
+	Count   int
+	Backup  int
 }
 
 type TunnelPoolConfig struct {

@@ -34,6 +34,7 @@ const (
 	ConfigurationNetworkProfilePublic     = configuration.NetworkProfilePublic
 	ConfigurationNetworkProfileDedicated  = configuration.NetworkProfileDedicated
 	ConfigurationNetworkProfileDirect     = configuration.NetworkProfileDirect
+	ConfigurationNetworkProfileClient     = configuration.NetworkProfileClient
 	SecureStateRemoteELSAuthorizationDH   = securestore.RemoteELSAuthorizationDH
 	SecureStateRemoteELSAuthorizationNone = securestore.RemoteELSAuthorizationNone
 	SecureStateRemoteELSAuthorizationPSK  = securestore.RemoteELSAuthorizationPSK

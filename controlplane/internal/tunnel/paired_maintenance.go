@@ -243,7 +243,7 @@ func (m *PairedPoolMaintainer) maintainActive(ctx context.Context, hooks []Maint
 		var err error
 		if attempt.direction == Inbound {
 			carrierID := uint32(0)
-			if haveInbound && haveOutbound {
+			if haveInbound && haveOutbound && outbound.HopCount > 0 {
 				carrierID = outbound.ID
 			}
 			m.inboundSourceMu.Lock()

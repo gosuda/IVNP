@@ -69,6 +69,8 @@ type (
 	NTCP2SipState                    = ntcp2.SipState
 	NoiseSymmetricState              = noise.SymmetricState
 	RouterClock                      = router.Clock
+	RouterConnectedUDPSocket         = router.ConnectedUDPSocket
+	RouterConnectedUDPSocketConfig   = router.ConnectedUDPSocketConfig
 	RouterControlHandler             = router.ControlHandler
 	RouterControlIngress             = router.ControlIngress
 	// RouterControlMessage retains authenticated source and private-lookup provenance.
@@ -101,6 +103,7 @@ type (
 	RouterNTCP2ManagerConfig         = router.NTCP2ManagerConfig
 	RouterNTCP2PeerInspector         = router.NTCP2PeerInspector
 	RouterNativeSocketRuntime        = router.NativeSocketRuntime
+	RouterOutboundUDPSocketRuntime   = router.OutboundUDPSocketRuntime
 	RouterPeerAdmission              = router.PeerAdmission
 	RouterPeerAdmissionFunc          = router.PeerAdmissionFunc
 	RouterPeerTransport              = router.PeerTransport
@@ -123,6 +126,7 @@ type (
 	RouterSSU2ManagerConfig       = router.SSU2ManagerConfig
 	RouterSSU2PeerCapabilities    = router.SSU2PeerCapabilities
 	RouterSSU2PeerInspector       = router.SSU2PeerInspector
+	RouterSSU2TokenSnapshot       = router.SSU2TokenSnapshot
 	RouterService                 = router.Service
 	RouterSessionLivenessRegistry = router.SessionLivenessRegistry
 	RouterSessionProvider         = router.SessionProvider
@@ -417,6 +421,7 @@ var (
 	NoiseInitialize                             = noise.Initialize
 	RouterDefaultControlQueueLimits             = router.DefaultControlQueueLimits
 	RouterErrControlOverloaded                  = router.ErrControlOverloaded
+	RouterErrConnectedUDPPeerLimit              = router.ErrConnectedUDPPeerLimit
 	RouterErrControlStarted                     = router.ErrControlStarted
 	RouterErrControlStopped                     = router.ErrControlStopped
 	RouterErrDataPlaneConfig                    = router.ErrDataPlaneConfig
@@ -453,6 +458,7 @@ var (
 	RouterErrUnsupportedEncryption              = router.ErrUnsupportedEncryption
 	RouterInspectSSU2Peer                       = router.InspectSSU2Peer
 	RouterNTCP2PeerCapable                      = router.NTCP2PeerCapable
+	RouterNewConnectedUDPSocket                 = router.NewConnectedUDPSocket
 	RouterNewControlQueue                       = router.NewControlQueue
 	RouterNewDeliveryForwarder                  = router.NewDeliveryForwarder
 	RouterNewDestinationBandwidthLimiter        = router.NewDestinationBandwidthLimiter

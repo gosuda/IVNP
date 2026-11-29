@@ -404,12 +404,35 @@ func TestReplyRouterInfoSeederReleaseRejectsFurtherCalls(t *testing.T) {
 	info := seedTestRouterInfo(t, 1_000_000)
 	database := seedTestDatabase(t, info)
 	session := &seedTestSession{}
-	seed, release := buildReplyRouterInfoSeeder(database, &seedTestTransport{session: session}, func() uint64 { return info.Published })
+	seed, release := buildReplyRouterInfoSeeder(database, nil, &seedTestTransport{session: session}, func() uint64 { return info.Published })
 	release()
 	if err := seed(t.Context(), foundation.Hash{1}, info.Hash()); !errors.Is(err, net.ErrClosed) {
 		t.Fatalf("released seeder error = %v", err)
 	}
 	if calls := session.calls.Load(); calls != 0 {
 		t.Fatalf("released seeder sent %d messages", calls)
+	}
+}
+
+type staticLocalInfoSnapshot struct {
+	info foundation.NetworkDatabaseRouterInfo
+}
+
+func (s staticLocalInfoSnapshot) Hash() foundation.Hash { return s.info.Hash() }
+func (s staticLocalInfoSnapshot) Snapshot() foundation.NetworkDatabaseRouterInfo {
+	return s.info
+}
+
+func TestReplyRouterInfoSeederUsesLocalSnapshotForZeroHopReplyGateway(t *testing.T) {
+	info := seedTestRouterInfo(t, 1_000_000)
+	database := netdb.NewDatabase(info.Hash(), netdb.DefaultBucketCapacity)
+	session := &seedTestSession{}
+	seed, release := buildReplyRouterInfoSeeder(database, staticLocalInfoSnapshot{info: info}, &seedTestTransport{session: session}, func() uint64 { return info.Published })
+	defer release()
+	if err := seed(t.Context(), foundation.Hash{2}, info.Hash()); err != nil {
+		t.Fatalf("seed local zero-hop reply gateway: %v", err)
+	}
+	if calls := session.calls.Load(); calls != 1 {
+		t.Fatalf("local snapshot seed sends = %d, want 1", calls)
 	}
 }

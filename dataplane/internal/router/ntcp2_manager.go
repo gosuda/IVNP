@@ -53,7 +53,10 @@ type NTCP2ManagerConfig struct {
 	NetworkID        uint8
 	HandshakeTimeout time.Duration
 	// IdleTimeout closes established connections after inactivity. Zero disables it.
-	IdleTimeout   time.Duration
+	IdleTimeout time.Duration
+	// Keepalive sends minimal BlockPadding frames after inactivity to refresh
+	// NAT/firewall state on established sessions. Zero disables it.
+	Keepalive     time.Duration
 	MaxClockSkew  time.Duration
 	MaxSessions   int
 	MaxPending    int
@@ -89,6 +92,7 @@ type NTCP2Manager struct {
 	networkID     uint8
 	timeout       time.Duration
 	idleTimeout   time.Duration
+	keepalive     time.Duration
 	maxClockSkew  time.Duration
 	maxSessions   int
 	mu            sync.RWMutex
@@ -147,7 +151,7 @@ func NewNTCP2Manager(config NTCP2ManagerConfig) (*NTCP2Manager, error) {
 	if _, err := ecdh.X25519().NewPrivateKey(config.StaticPrivate); err != nil {
 		return nil, ErrNTCP2ManagerConfig
 	}
-	if config.IdleTimeout < 0 {
+	if config.IdleTimeout < 0 || config.Keepalive < 0 {
 		return nil, ErrNTCP2ManagerConfig
 	}
 	if config.HandshakeTimeout <= 0 {
@@ -167,6 +171,7 @@ func NewNTCP2Manager(config NTCP2ManagerConfig) (*NTCP2Manager, error) {
 		networkID:          config.NetworkID,
 		timeout:            config.HandshakeTimeout,
 		idleTimeout:        config.IdleTimeout,
+		keepalive:          config.Keepalive,
 		maxClockSkew:       config.MaxClockSkew,
 		maxSessions:        config.MaxSessions,
 		done:               make(chan struct{}),
@@ -233,6 +238,10 @@ func (m *NTCP2Manager) Start(parent context.Context, bindings TransportBindings)
 	if bindings.NTCP2 != nil {
 		m.wg.Add(1)
 		go m.acceptLoop()
+	}
+	if m.keepalive > 0 {
+		m.wg.Add(1)
+		go m.keepaliveLoop()
 	}
 	go func() {
 		m.wg.Wait()
@@ -754,22 +763,29 @@ func (m *NTCP2Manager) installContext(ctx context.Context, peer foundation.Hash,
 // The inactivity timer never changes socket deadlines: caller deadlines and
 // handshake deadlines remain independent of the established transport lifetime.
 func (m *NTCP2Manager) establishedConn(conn net.Conn) net.Conn {
-	if m.idleTimeout == 0 {
+	if m.idleTimeout == 0 && m.keepalive == 0 {
 		return conn
 	}
 	idle := &ntcp2IdleConn{Conn: conn, timeout: m.idleTimeout}
 	idle.recordActivity()
-	idle.mu.Lock()
-	idle.timer = time.AfterFunc(idle.timeout, idle.expire)
-	idle.mu.Unlock()
+	if m.keepalive > 0 {
+		idle.nextKeepaliveNano.Store(time.Now().Add(jitteredKeepalive(m.keepalive)).UnixNano())
+	}
+	if m.idleTimeout > 0 {
+		idle.mu.Lock()
+		idle.timer = time.AfterFunc(idle.timeout, idle.expire)
+		idle.mu.Unlock()
+	}
 	return idle
 }
 
 type ntcp2IdleConn struct {
 	net.Conn
-	mu               sync.Mutex
-	timeout          time.Duration
-	lastActivityNano atomic.Int64
+	mu                sync.Mutex
+	timeout           time.Duration
+	lastActivityNano  atomic.Int64
+	nextKeepaliveNano atomic.Int64
+	keepaliveInFlight atomic.Bool
 	// +checklocks:mu
 	timer *time.Timer
 	// +checklocks:mu
@@ -796,6 +812,10 @@ func (c *ntcp2IdleConn) recordActivity() {
 	c.lastActivityNano.Store(time.Now().UnixNano())
 }
 
+func (c *ntcp2IdleConn) lastActivity() time.Time {
+	return time.Unix(0, c.lastActivityNano.Load())
+}
+
 func (c *ntcp2IdleConn) expire() {
 	c.mu.Lock()
 	if c.closed {
@@ -820,9 +840,86 @@ func (c *ntcp2IdleConn) Close() error {
 		return nil
 	}
 	c.closed = true
-	c.timer.Stop()
+	if c.timer != nil {
+		c.timer.Stop()
+	}
 	c.mu.Unlock()
 	return c.Conn.Close()
+}
+
+func (m *NTCP2Manager) keepaliveLoop() {
+	defer m.wg.Done()
+	tickInterval := min(max(m.keepalive/4, 10*time.Millisecond), time.Second)
+	ticker := time.NewTicker(tickInterval)
+	defer ticker.Stop()
+	var snapshot []*dataplanentcp2.Session
+	for {
+		select {
+		case <-m.ctx.Done():
+			return
+		case now := <-ticker.C:
+			m.mu.RLock()
+			snapshot = snapshot[:0]
+			for _, session := range m.sessions {
+				snapshot = append(snapshot, session)
+			}
+			m.mu.RUnlock()
+			m.sendKeepalives(now, snapshot)
+			clear(snapshot)
+		}
+	}
+}
+
+const ntcp2KeepaliveWriteTimeout = 10 * time.Second
+
+func (m *NTCP2Manager) sendKeepalives(now time.Time, sessions []*dataplanentcp2.Session) {
+	nowNano := now.UnixNano()
+	minIdle := m.keepalive * 4 / 5
+	for _, session := range sessions {
+		tracked, ok := session.Conn().(*ntcp2IdleConn)
+		if !ok {
+			continue
+		}
+		nextNano := tracked.nextKeepaliveNano.Load()
+		if nextNano == 0 {
+			tracked.nextKeepaliveNano.Store(now.Add(jitteredKeepalive(m.keepalive)).UnixNano())
+			continue
+		}
+		if nowNano < nextNano {
+			continue
+		}
+		last := tracked.lastActivity()
+		if now.Sub(last) < minIdle {
+			tracked.nextKeepaliveNano.Store(last.Add(jitteredKeepalive(m.keepalive)).UnixNano())
+			continue
+		}
+		tracked.nextKeepaliveNano.Store(now.Add(jitteredKeepalive(m.keepalive)).UnixNano())
+		if tracked.keepaliveInFlight.Swap(true) {
+			continue
+		}
+		m.wg.Go(func() {
+			defer tracked.keepaliveInFlight.Store(false)
+			m.writeKeepaliveFrame(session)
+		})
+	}
+}
+
+func (m *NTCP2Manager) writeKeepaliveFrame(session *dataplanentcp2.Session) {
+	var paddingFrame = [dataplanentcp2.BlockHeaderLen]byte{dataplanentcp2.BlockPadding, 0, 0}
+	writeCtx, cancel := context.WithTimeout(m.ctx, ntcp2KeepaliveWriteTimeout)
+	defer cancel()
+	stop := context.AfterFunc(writeCtx, func() {
+		_ = session.Close()
+	})
+	err := session.Write(paddingFrame[:])
+	stopped := stop()
+	if err != nil || !stopped {
+		_ = session.Close()
+		return
+	}
+	if m.metrics != nil {
+		m.metrics.AddTransportSentBytes(uint64(len(paddingFrame)))
+	}
 }
 
 func (m *NTCP2Manager) readSession(peer foundation.Hash, session *dataplanentcp2.Session) {

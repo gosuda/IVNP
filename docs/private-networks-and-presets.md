@@ -1,8 +1,8 @@
 # Private Networks, Presets & Parameter Tuning Guide
 
-IVNP treats every overlay network as an explicit protocol context identified by a 1-byte `netId` (`1..255`). The public I2P network (`netId = 2`) and a private mesh (`netId = 42` or `netId = 88`) execute the exact same NTCP2, SSU2, I2NP, ECIES-X25519-AEAD-Ratchet, I2P Streaming, and Datagram2 state machines. They differ only in their baseline operating profile (`public`, `dedicated`, or `direct`), bootstrap trust anchors, and peer admission policies.
+IVNP treats every overlay network as an explicit protocol context identified by a 1-byte `netId` (`1..255`). The public I2P network (`netId = 2`) and a private mesh (`netId = 42` or `netId = 88`) execute the exact same NTCP2, SSU2, I2NP, ECIES-X25519-AEAD-Ratchet, I2P Streaming, and Datagram2 state machines. They differ only in their baseline operating profile (`public`, `dedicated`, `direct`, or `client`), bootstrap trust anchors, and peer admission policies.
 
-This guide explains why public anonymity defaults stall small or single-subnet deployments, how the three built-in presets configure every underlying parameter, which preset fits real-world workloads (such as a local clipboard-sync sidecar or a multi-site service mesh), and how to override individual raw parameters in Go or `ivnp.conf`.
+This guide explains why public anonymity defaults stall small or single-subnet deployments, how the four built-in presets configure every underlying parameter, which preset fits real-world workloads (such as an end-user zero-listener client app, a local clipboard-sync sidecar, or a multi-site service mesh), and how to override individual raw parameters in Go or `ivnp.conf`.
 
 ---
 
@@ -37,17 +37,19 @@ Running a small private network with unadjusted `public` settings triggers five 
 
 ## 2. Choosing a Preset: Realistic Deployment Scenarios
 
-IVNP provides three profiles (`NetworkProfilePublic`, `NetworkProfileDedicated`, and `NetworkProfileDirect`) paired with matching network and destination constructors in `gosuda.org/ivnp`:
+IVNP provides four profiles (`NetworkProfilePublic`, `NetworkProfileDedicated`, `NetworkProfileDirect`, and `NetworkProfileClient`) paired with matching network and destination constructors in `gosuda.org/ivnp`:
 
-| Decision Axis | `direct` (`NetworkProfileDirect`) | `dedicated` (`NetworkProfileDedicated`) | `public` (`NetworkProfilePublic`) |
-| :--- | :--- | :--- | :--- |
-| **Target Scale** | `2` to `30` nodes (often on one LAN/VPC or personal device group) | `3` to `200+` nodes across multiple subnets, sites, or cloud regions | Global public I2P network (`netId = 2`) or large untrusted overlays (`200+` nodes) |
-| **Trust & Threat Model** | Trusted devices or ACL-gated peers (`AdmitPeers`); link encryption & authentication prioritized over hop anonymity | Semi-trusted or federated nodes; preserves subnet eclipse quotas (`16` per `/16`) and multi-floodfill quorum (`K = 2`) | Untrusted global peers; strict `/16` quotas (`2`), 3-hop client tunnels, and `K = 4..5` floodfill quorum |
-| **Same-Subnet (`/16` / `/24`) Compatibility** | **Native**: `/16` bucket quotas and hop IP restrictions are disabled (`0`) | **Up to 16 peers per `/16`** in NetDB; tunnel hops require distinct `/16` unless `WithIPRestriction(0)` is set | **Max 2 peers per `/16`** per K-bucket; every tunnel hop must reside in a distinct `/16` |
-| **Minimum Viable Cluster** | **2 nodes** (`MinRouters = 1`, `FloodfillK = 1`) | **3 nodes** (`MinRouters = 2`, `FloodfillK = 2`) | **50+ nodes** (`MinRouters = 50`, `FloodfillK = 4..5`) |
-| **Failure Detection Speed** | **Fast** (`3s` maintenance, `5s` probe timeout, `2` failures) | **Moderate** (`5s` maintenance, `10s` probe timeout, `2` failures) | **Conservative** (`60s` maintenance, `60s` probe timeout, `2` failures) |
-| **Network Constructor** | `ivnp.NewDirectNetwork(name, netID, opts...)` | `ivnp.NewDedicatedNetwork(name, netID, opts...)` | `ivnp.NewNetwork(name, netID, opts...)` / `ivnp.DefaultI2PNetwork()` |
-| **Destination Constructor** | `ivnp.DirectDestinationConfig()` | `ivnp.DedicatedDestinationConfig()` | `ivnp.DefaultDestinationConfig()` |
+| Decision Axis | `client` (`NetworkProfileClient`) | `direct` (`NetworkProfileDirect`) | `dedicated` (`NetworkProfileDedicated`) | `public` (`NetworkProfilePublic`) |
+| :--- | :--- | :--- | :--- | :--- |
+| **Target Scale** | End-user desktop/mobile apps connecting through 1+ private or public relays | `2` to `30` nodes (often on one LAN/VPC or personal device group) | `3` to `200+` nodes across multiple subnets, sites, or cloud regions | Global public I2P network (`netId = 2`) or large untrusted overlays (`200+` nodes) |
+| **Listening OS Ports** | **Zero** (`OutboundOnly` NTCP2 + Connected-UDP SSU2; zero OS firewall popups) | TCP + UDP listeners | TCP + UDP listeners | TCP + UDP listeners |
+| **Default Tunnel Topology** | **Asymmetric `0-hop out / 1-hop in`** (`1+1` tunnels, 1 relay hop) | **`0-hop / 0-hop`** direct mesh (`1+1` tunnels) | `1-hop / 1-hop` (`2+0` tunnels) | `3-hop / 3-hop` (`2+0` client; `0-hop` blocked by default) |
+| **Participation & Relay Load** | `ParticipationClient` (`0` transit, `0` floodfill, no RI floodfill publish) | `ParticipationContributor` (floodfill + transit) | `ParticipationContributor` (floodfill + transit) | `ParticipationWarm` (transit, no floodfill) |
+| **Same-Subnet (`/16` / `/24`) Compatibility** | **Native**: quotas and hop IP restrictions disabled (`0`) | **Native**: `/16` bucket quotas and hop IP restrictions disabled (`0`) | **Up to 16 peers per `/16`** in NetDB; distinct `/16` hops unless `WithIPRestriction(0)` | **Max 2 peers per `/16`** per K-bucket; distinct `/16` per hop |
+| **Minimum Viable Cluster** | **1 relay + 1+ clients** (`MinRouters = 1`, `FloodfillK = 1`) | **2 nodes** (`MinRouters = 1`, `FloodfillK = 1`) | **3 nodes** (`MinRouters = 2`, `FloodfillK = 2`) | **50+ nodes** (`MinRouters = 50`, `FloodfillK = 4..5`) |
+| **Keepalive & Failure Detection** | NTCP2 `45s` / SSU2 `22s` keepalives; `5s` maintenance, `10s` probe timeout | `3s` maintenance, `5s` probe timeout, `2` failures | `5s` maintenance, `10s` probe timeout, `2` failures | `60s` maintenance, `60s` probe timeout, `2` failures |
+| **Network Constructor** | `ivnp.NewClientNetwork(name, netID, opts...)` | `ivnp.NewDirectNetwork(name, netID, opts...)` | `ivnp.NewDedicatedNetwork(name, netID, opts...)` | `ivnp.NewNetwork(name, netID, opts...)` / `ivnp.DefaultI2PNetwork()` |
+| **Destination Constructor** | `ivnp.ClientDestinationConfig()` (or zero-value `DestinationConfig{}`) | `ivnp.DirectDestinationConfig()` (or zero-value `DestinationConfig{}`) | `ivnp.DedicatedDestinationConfig()` | `ivnp.DefaultDestinationConfig()` |
 
 ### Scenario A: Clipboard & File-Sync Sidecar Across Personal Devices (`direct`)
 
@@ -57,7 +59,7 @@ Suppose you are building a cross-platform desktop sidecar that synchronizes clip
 - **Why `direct` fits**:
   - `MinRouters = 1` and `LeaseSetFloodfillK = 1` allow a 2-device mesh (`MacBook` + `Workstation`) to reach `WaitReady` and confirm `LeaseSet2` publication with zero external infrastructure.
   - `DisableBucketSubnetQuota = true` and `DisableIPRestriction = true` allow all devices to share `192.168.1.0/24` or `127.0.0.1` (during local multi-instance development).
-  - `DirectDestinationConfig()` builds `1-hop` client tunnels with `Count = 1` active tunnel and `Backup = 1` hot standby per direction, minimizing background packet chatter on battery-powered laptops while keeping failover instant.
+  - `DirectDestinationConfig()` builds `0-hop` client tunnels (`ZeroHop: true`, `Count = 1` active + `Backup = 1` standby per direction), eliminating tunnel build round trips and AES-CBC hop overhead on trusted direct meshes.
   - `MaintenanceInterval = 3s` and `ProbeTimeout = 5s` detect dead tunnels after Wi-Fi roaming or sleep/wake within `6 to 10 seconds`.
 
 ### Scenario B: Office LAN Microservices & Air-Gapped Lab Clusters (`direct`)
@@ -86,74 +88,73 @@ Suppose an organization operates a private overlay (`netId = 42`) connecting 12 
 Suppose a desktop collaboration app or P2P git remote helper wants LAN-speed transfers when two teammates are on their private `direct` mesh (`netId = 88`), but also wants reachability over the public I2P network (`netId = 2`) when one teammate is traveling without direct UDP/TCP reachability:
 
 - **How IVNP handles this**:
-  - Configure `RouterConfig.SetNetworks(directNet, publicNet)` with `DefaultNetwork: "lan"`.
-  - Bind a single `Destination` to `Networks: []string{"lan", "i2p"}`. Both networks share the exact same `.b32.i2p` address.
-  - When dialing with `"i2p"` or `"stream"`, `Destination.DialContext` runs `DialHappyEyeballs`: it dials `"lan"` (`direct`) at `t = 0ms` and staggers `"i2p"` (`public`) by `250ms`. If the local mesh connects first, the public dial is canceled immediately.
+  - Configure `ivnp.NewRouterConfig(directNet, publicNet)` with `DefaultNetwork: "lan"`.
+  - Bind a single `Destination` to `Networks: []string{"lan", "i2p"}` with zero-value `Tunnels` (so `"lan"` inherits `0-hop` and `"i2p"` inherits `3-hop`) and default `ReadyMode: ReadyAnyNetwork` (returns as soon as `"lan"` is ready while `"i2p"` converges in the background). Both networks share the exact same `.b32.i2p` address.
+  - When dialing with `dest.DialStream(ctx, addr)` (or `"stream"` / `"ivnp"`), `Destination.DialContext` runs `DialHappyEyeballs`: it dials `"lan"` (`direct`) at `t = 0ms` and staggers `"i2p"` (`public`) by `250ms`. If the local mesh connects first, the public dial is canceled immediately.
+
+### Scenario E: End-User Desktop or Mobile App Behind Corporate Firewalls (`client`)
+
+Suppose you ship an end-user application where every user gets a cryptographic `.b32.i2p` virtual address on a private overlay (`netId = 95`) backed by one or more operator-managed relay servers:
+
+- **Topology realities**: Corporate networks block inbound ports and frequently drop outbound UDP. Opening a wildcard `0.0.0.0` listener triggers macOS Application Firewall and Windows Defender Firewall prompts. Clients must not relay third-party transit traffic or spam NetDB background lookups.
+- **Why `client` fits**:
+  - `NewClientNetwork` enables `OutboundOnly = true` on both NTCP2 and SSU2. NTCP2 runs dial-only with zero TCP listeners, and SSU2 uses `ConnectedUDPSocket` (per-peer `net.DialUDP` sockets, zero wildcard UDP binds). If outbound UDP is blocked, `TransportMux` falls back to outbound NTCP2 automatically.
+  - `ParticipationClient` sets `Transit = false`, `Floodfill = false`, and `DisableRouterInfoPublish = true`: clients never upload their `RouterInfo` to floodfills, never solicit introducers or run PeerTest helper roles, and drop rejected transit builds locally.
+  - Asymmetric `0-hop out / 1-hop in` tunnels use the relay as the client's Inbound Gateway (`IBGW`). Inbound connections addressed to the client's `.b32.i2p` address arrive over the client's existing outbound-initiated relay session, kept alive by SSU2 (`22s`) and NTCP2 (`45s`) `BlockPadding` keepalives.
+  - Outbound-only callers that never accept inbound streams can set `DestinationConfig{DialOnly: true}` to skip `LeaseSet2` floodfill publication completely while still bundling their local `LeaseSet2` inside outbound ECIES `SYN` cloves.
+  - Users who want to contribute bounded relay capacity can opt into `WithPublicParticipation(ivnp.ParticipationLight)` (hard-capped at `8` transit tunnels and `128 KiB/s` by default, tunable via `WithTransitLimits`).
 
 ---
 
 ## 3. Complete Raw Parameter Matrix
 
-The table below lists every parameter affected by `NetworkProfile` (`state/internal/configuration/operating.go`, `networks.go`, and `config.go`), its INI configuration key, its Go API surface, and its exact raw values across all three presets.
+The table below lists every parameter affected by `NetworkProfile` (`state/internal/configuration/operating.go`, `networks.go`, and `config.go`), its INI configuration key, its Go API surface, and its exact raw values across all four presets.
 
 ### 3.1 Router, NetDB, Tunnel & Reseed Parameters (`state.Operating` & `ivnp.NetworkConfig`)
 
-| Domain | Parameter (`state.Operating` Field) | INI Key (`ivnp.conf`) | Go Option / Field (`gosuda.org/ivnp`) | `public` Default | `dedicated` Preset | `direct` Preset | Valid Override Range |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Network** | `Network.ID` | `[network] id` | `NetworkConfig.NetworkID` | `2` | Caller-supplied (`1..255`) | Caller-supplied (`1..255`) | `1..255` |
-| **Network** | `Network.Profile` | `[network] profile` | `WithNetworkProfile(p)` | `"public"` | `"dedicated"` | `"direct"` | `"public"`, `"dedicated"`, `"direct"` |
-| **Transport** | Peer dial address policy | `(follows [network] profile)` | `(follows WithNetworkProfile)` | Global unicast IP literals only | Any unicast IP literal (private and loopback allowed) | Any unicast IP literal (private and loopback allowed) | Not separately configurable |
-| **Router Role** | `Router.Floodfill` | `[router] floodfill` | `WithPublicParticipation(...)` | `false` (`ParticipationWarm`) | `true` (`ParticipationContributor`) | `true` (`ParticipationContributor`) | `bool` |
-| **Router Role** | `Router.Transit` | `[router] transit` | `WithPublicParticipation(...)` | `true` (`ParticipationWarm`) | `true` (`ParticipationContributor`) | `true` (`ParticipationContributor`) | `bool` |
-| **NetDB** | `NetDB.BucketCapacity` | `[netdb] bucket_capacity` | `(fixed at 24 in embedded)` | `24` | `24` | `24` | `5..1024` (INI) |
-| **NetDB** | `NetDB.BucketSubnetQuota` | `[netdb] bucket_subnet_quota` | `NetDBConfig.BucketSubnetQuota` | `2` (per `/16` IPv4, `/32` IPv6) | `16` | `0` (disabled) | `0..1024` (INI) / `0..64` (Go; `0` disables) |
-| **NetDB** | `NetDB.DisableBucketSubnetQuota` | `(set when quota = 0)` | `NetDBConfig.DisableBucketSubnetQuota` | `false` | `false` | `true` | `bool` |
-| **NetDB** | `NetDB.MinRouters` | `[netdb] min_routers` | `NetDBConfig.MinRouters` | `50` | `2` | `1` | `1..10000` (INI) / `1..1000` (Go) |
-| **NetDB** | `NetDB.RouterInfoFloodfillK` | `[netdb] router_info_floodfill_k` | `NetDBConfig.RouterInfoFloodfillK` | `5` | `2` | `1` | `1..16` |
-| **NetDB** | `NetDB.LeaseSetFloodfillK` | `[netdb] lease_set_floodfill_k` | `NetDBConfig.LeaseSetFloodfillK` | `4` | `2` | `1` | `1..16` |
-| **NetDB** | `NetDB.ExplorationBootstrapDelay` | `[netdb] exploration_bootstrap_delay` | `NetDBConfig.ExplorationBootstrapDelay` | `1s` | `500ms` | `500ms` | `100ms..10m` |
-| **NetDB** | `NetDB.ExplorationSteadyDelay` | `[netdb] exploration_steady_delay` | `NetDBConfig.ExplorationSteadyDelay` | `5s` | `5s` | `3s` | `100ms..10m` (INI) / `1s..1h` (Go) |
-| **NetDB** | `NetDB.BootstrapRouterInfoPaths` | `[netdb] bootstrap_router_info_files` | `WithPeerSeeds(rawRouterInfos...)` | `nil` | `nil` | `nil` | Up to `64` file paths (INI) |
-| **Tunnel** | `Tunnel.Hops` | `[tunnel] hops` | `Exploratory.Inbound.Hops` | `3` (INI) / `2` (Go exploratory) | `1` | `1` | `1..7` |
-| **Tunnel** | `Tunnel.IPRestriction` | `[tunnel] ip_restriction` | `WithIPRestriction(mode)` | `2` (`/16` IPv4, `/32` IPv6) | `2` (`/16` IPv4, `/32` IPv6) | `0` (disabled) | `0..4` (`0` disables) |
-| **Tunnel** | `Tunnel.DisableIPRestriction` | `(set when ip_restriction = 0)` | `TunnelPolicyConfig.DisableIPRestriction` | `false` | `false` | `true` | `bool` |
-| **Tunnel** | `Tunnel.ExploratoryInboundTarget` | `[tunnel] exploratory_inbound_target` | `Exploratory.Inbound.Count` | `4` (INI) / `2` (Go) | `2` | `2` | `1..16` |
-| **Tunnel** | `Tunnel.ExploratoryOutboundTarget` | `[tunnel] exploratory_outbound_target` | `Exploratory.Outbound.Count` | `4` (INI) / `2` (Go) | `2` | `2` | `1..16` |
-| **Tunnel** | `Tunnel.ExploratoryPoolCapacity` | `[tunnel] exploratory_pool_capacity` | `(derived from Count + Backup)` | `8` | `6` | `4` | `2..64` (`>= 2 * target`) |
-| **Tunnel** | `Tunnel.ClientInboundTarget` | `[tunnel] client_inbound_target` | `DestinationConfig.Tunnels.Inbound.Count` | `2` | `2` | `2` (INI) / `1+1` (Go) | `1..16` |
-| **Tunnel** | `Tunnel.ClientOutboundTarget` | `[tunnel] client_outbound_target` | `DestinationConfig.Tunnels.Outbound.Count` | `2` | `2` | `2` (INI) / `1+1` (Go) | `1..16` |
-| **Tunnel** | `Tunnel.ClientPoolCapacity` | `[tunnel] client_pool_capacity` | `(derived from Count + Backup)` | `4` | `6` | `4` | `2..64` (`>= 2 * target`) |
-| **Tunnel** | `Tunnel.Lifetime` | `[tunnel] lifetime` | `(protocol constant: 10m)` | `10m` | `10m` | `10m` | `10m` |
-| **Tunnel** | `Tunnel.RenewBefore` | `[tunnel] renew_before` | `Exploratory.RenewBefore` | `210s` (`3m30s`) | `210s` (INI) / `180s` (Go) | `210s` (INI) / `180s` (Go) | `1s..9m59s` (`< lifetime`) |
-| **Tunnel** | `Tunnel.MaintenanceInterval` | `[tunnel] maintenance_interval` | `WithTunnelTiming(maint, ...)` | `1m` (`60s`) | `5s` | `3s` | `1s..10m` (INI) / `100ms..10m` (Go) |
-| **Tunnel** | `Tunnel.ProbeTimeout` | `[tunnel] probe_timeout` | `WithTunnelTiming(..., probe, ...)` | `1m` (`60s`) | `10s` | `5s` | `1s..10m` (INI) / `500ms..2m` (Go) |
-| **Tunnel** | `Tunnel.ProbeFailureThreshold` | `[tunnel] probe_failure_threshold` | `WithTunnelTiming(..., threshold)` | `2` | `2` | `2` | `1..255` (INI) / `1..16` (Go) |
-| **Reseed** | `Reseed.Enabled` | `[reseed] enabled` | `(auto-enabled when ReseedURLs != nil)` | `true` | `false` | `false` | `bool` |
-| **Reseed** | `Reseed.Endpoints` | `[reseed] endpoints` | `WithReseedURLs(urls)` | 12 public `.su3` URLs | `nil` | `nil` | HTTPS URLs with `?netid=<id>` |
-| **Reseed** | `Reseed.TrustedCertPaths` | `[reseed] trusted_cert_files` | `WithTrustedReseedCerts(pemOrDER...)` | Embedded public certs | `nil` | `nil` | Up to `16` (Go) / `64` (INI) certs |
-| **Reseed** | `Reseed.BucketSubnetQuota` | `[reseed] bucket_subnet_quota` | `(follows NetDB.DisableBucketSubnetQuota)` | `2` | `16` | `0` (disabled) | `0..64` (`0` disables) |
-| **Reseed** | `Reseed.BucketAdmitLimit` | `[reseed] bucket_admit_limit` | `(INI configurable)` | `20` | `20` | `20` | `1..256` |
-| **Reseed** | `Reseed.VerifyAnchorCount` | `[reseed] verify_anchor_count` | `(INI configurable)` | `16` | `2` | `1` | `1..64` |
-| **Reseed** | `Reseed.MergeWait` | `[reseed] merge_wait` | `(INI configurable)` | `0s` (`5s` runtime default; `< 0` skips wait) | `0s` | `0s` | `-10m..10m` |
-| **Services** | `HTTPProxy.Outproxies` | `[http_proxy] outproxies` | `(daemon only)` | `["exit.stormycloud.i2p"]` | `[]` (disabled) | `[]` (disabled) | Comma-separated hosts |
-| **Services** | `AddressBook.Subscriptions` | `[addressbook] subscriptions` | `(daemon only)` | 4 public `.i2p` / GitHub URLs | `nil` (disabled) | `nil` (disabled) | Comma-separated HTTP(S) URLs |
+| Domain | Parameter (`state.Operating` Field) | INI Key (`ivnp.conf`) | Go Option / Field (`gosuda.org/ivnp`) | `public` Default | `dedicated` Preset | `direct` Preset | `client` Preset | Valid Override Range |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **Network** | `Network.ID` | `[network] id` | `NetworkConfig.NetworkID` | `2` | Caller-supplied (`1..255`) | Caller-supplied (`1..255`) | Caller-supplied (`1..255`) | `1..255` |
+| **Network** | `Network.Profile` | `[network] profile` | `WithNetworkProfile(p)` | `"public"` | `"dedicated"` | `"direct"` | `"client"` | `"public"`, `"dedicated"`, `"direct"`, `"client"` |
+| **Transport** | Peer dial address policy | `(follows [network] profile)` | `(follows WithNetworkProfile)` | Global unicast IP literals only | Any unicast IP literal | Any unicast IP literal | Any unicast IP literal | Not separately configurable |
+| **Transport** | `NTCP2/SSU2.OutboundOnly` | `[ntcp2/ssu2] outbound_only` | `TransportConfig.OutboundOnly` / `WithOutboundOnly()` | `false` | `false` | `false` | `true` (zero listeners) | `bool` (forbids `advertise`) |
+| **Transport** | `NTCP2/SSU2.Keepalive` | `[ntcp2/ssu2] keepalive` | `TransportConfig.Keepalive` | `0s` (disabled) | `0s` | `0s` | `45s` (NTCP2) / `22s` (SSU2) | `0s` or `1s..10m` |
+| **Transport** | `NTCP2/SSU2.MaxSessions` | `[ntcp2/ssu2] max_sessions` | `TransportConfig.MaxSessions` | `256` | `256` | `256` | `16` | `1..65536` |
+| **Router Role** | `Router.Floodfill` | `[router] floodfill` | `WithPublicParticipation(...)` | `false` (`ParticipationWarm`) | `true` (`ParticipationContributor`) | `true` (`ParticipationContributor`) | `false` (`ParticipationClient`) | `bool` |
+| **Router Role** | `Router.Transit` | `[router] transit` | `WithPublicParticipation(...)` | `true` (`ParticipationWarm`) | `true` (`ParticipationContributor`) | `true` (`ParticipationContributor`) | `false` (`ParticipationClient`) | `bool` |
+| **Router Role** | `Router.DisableRouterInfoPublish` | `[router] publish_router_info` | `ParticipationClient` | `false` (publishes) | `false` | `false` | `true` (local only) | `bool` |
+| **Router Role** | `Router.MaxTransitTunnels` | `[router] max_transit_tunnels` | `WithTransitLimits(TransitLimits)` | `0` (`2048` default) | `0` (`2048` default) | `0` (`2048` default) | `0` (`8` in `ParticipationLight`) | `0..65536` |
+| **Router Role** | `Router.MaxTransitBandwidthBytesPerSecond` | `[router] max_transit_bandwidth_bytes_per_second` | `WithTransitLimits(TransitLimits)` | `0` (uncapped) | `0` | `0` | `0` (`128 KiB/s` in `ParticipationLight`) | `0..1 GiB/s` |
+| **NetDB** | `NetDB.BucketCapacity` | `[netdb] bucket_capacity` | `(fixed at 24 in embedded)` | `24` | `24` | `24` | `24` | `5..1024` (INI) |
+| **NetDB** | `NetDB.BucketSubnetQuota` | `[netdb] bucket_subnet_quota` | `WithBucketSubnetQuota(q)` | `2` (per `/16` IPv4, `/48` IPv6) | `16` | `0` (disabled) | `0` (disabled) | `0..1024` (INI) / `0..64` (Go) |
+| **NetDB** | `NetDB.MinRouters` | `[netdb] min_routers` | `NetDBConfig.MinRouters` | `50` | `2` | `1` | `1` | `1..10000` (INI) / `1..1000` (Go) |
+| **NetDB** | `NetDB.RouterInfoFloodfillK` | `[netdb] router_info_floodfill_k` | `NetDBConfig.RouterInfoFloodfillK` | `5` | `2` | `1` | `1` | `1..16` |
+| **NetDB** | `NetDB.LeaseSetFloodfillK` | `[netdb] lease_set_floodfill_k` | `NetDBConfig.LeaseSetFloodfillK` | `4` | `2` | `1` | `1` | `1..16` |
+| **NetDB** | `NetDB.ExplorationBootstrapDelay` | `[netdb] exploration_bootstrap_delay` | `NetDBConfig.ExplorationBootstrapDelay` | `1s` | `500ms` | `500ms` | `1s` | `100ms..10m` |
+| **NetDB** | `NetDB.ExplorationSteadyDelay` | `[netdb] exploration_steady_delay` | `NetDBConfig.ExplorationSteadyDelay` | `5s` | `5s` | `3s` | `30s` | `100ms..10m` (INI) / `1s..1h` (Go) |
+| **NetDB** | `NetDB.BootstrapRouterInfoPaths` | `[netdb] bootstrap_router_info_files` | `WithPeerSeeds(rawRouterInfos...)` | `nil` | `nil` | `nil` | `nil` | Up to `64` file paths (INI) |
+| **Tunnel** | `Tunnel.Hops` / `ZeroHop` / `OutboundZeroHop` | `[tunnel] hops`, `outbound_zero_hop`, `allow_zero_hop_on_public` | `TunnelDirectionConfig{Hops, ZeroHop}`, `WithAllowZeroHopOnPublic()` | `3` (INI) / `2` (Go exploratory); `0-hop` blocked | `1` | `0` (`ZeroHop: true`) | `1` in / `0` out (`OutboundZeroHop: true`) | `0..7` |
+| **Tunnel** | `Tunnel.IPRestriction` | `[tunnel] ip_restriction` | `WithIPRestriction(mode)` | `2` (`/16` IPv4, `/32` IPv6) | `2` (`/16` IPv4, `/32` IPv6) | `0` (disabled) | `0` (disabled) | `0..4` (`0` disables) |
+| **Tunnel** | `Tunnel.ExploratoryInboundTarget` / `OutboundTarget` | `[tunnel] exploratory_inbound_target` / `outbound_target` | `Exploratory.Inbound/Outbound.Count` | `4` (INI) / `4` (Go) | `2` | `2` | `1` | `1..16` |
+| **Tunnel** | `Tunnel.ClientInboundTarget` / `OutboundTarget` | `[tunnel] client_inbound_target` / `outbound_target` | `DestinationConfig.Tunnels` | `2` | `2` | `2` (INI) / `1+1` (Go) | `1` (INI) / `1+1` (Go) | `1..16` |
+| **Tunnel** | `Tunnel.Lifetime` / `RenewBefore` | `[tunnel] lifetime`, `renew_before` | `Exploratory.RenewBefore` | `10m` / `210s` | `10m` / `180s` (Go) | `10m` / `180s` (Go) | `10m` / `180s` (Go) | `10m` / `1s..9m59s` |
+| **Tunnel** | `Tunnel.MaintenanceInterval` | `[tunnel] maintenance_interval` | `WithTunnelTiming(maint, ...)` | `1m` (`60s`) | `5s` | `3s` | `5s` | `1s..10m` (INI) / `100ms..10m` (Go) |
+| **Tunnel** | `Tunnel.ProbeTimeout` / `ProbeFailureThreshold` | `[tunnel] probe_timeout`, `probe_failure_threshold` | `WithTunnelTiming(..., probe, threshold)` | `1m` / `2` | `10s` / `2` | `5s` / `2` | `10s` / `2` | `500ms..2m` (Go) / `1..16` |
+| **Reseed** | `Reseed.Enabled` | `[reseed] enabled` | `(auto-enabled when ReseedURLs != nil)` | `true` | `false` | `false` | `false` | `bool` |
+| **Services** | `HTTPProxy.Outproxies` / `AddressBook.Subscriptions` | `[http_proxy] outproxies`, `[addressbook] subscriptions` | `(daemon only)` | Public defaults | Disabled | Disabled | Disabled | List |
 
 ### 3.2 Destination Presets (`ivnp.DestinationConfig` in `config.go`)
 
-In the embedded Go API, `RouterConfig` controls router-level exploratory tunnels and NetDB parameters, while each `Destination` owns its client tunnel pool (`DestinationConfig.Tunnels`):
+In the embedded Go API, `RouterConfig` controls router-level exploratory tunnels and NetDB parameters, while each `Destination` owns its client tunnel pool (`DestinationConfig.Tunnels`). Leaving `DestinationConfig.Tunnels` zero-valued inherits defaults from each bound network's `Profile`:
 
-| Field | `DefaultDestinationConfig()` (`public`) | `DedicatedDestinationConfig()` (`dedicated`) | `DirectDestinationConfig()` (`direct`) | Valid Bounds (`config.go`) |
-| :--- | :--- | :--- | :--- | :--- |
-| `Policy.Kind` | `DestinationPublicLS2` | `DestinationPublicLS2` | `DestinationPublicLS2` | `DestinationPublicLS2`, `DestinationEncryptedLS2` |
-| `Tunnels.Inbound.Hops` | `3` | `1` | `1` | `1..3` |
-| `Tunnels.Inbound.Count` | `3` | `2` | `1` | `1..6` (`Count + Backup <= 6`) |
-| `Tunnels.Inbound.Backup` | `1` | `0` | `1` | `0..5` (`Count + Backup <= 6`) |
-| `Tunnels.Outbound.Hops` | `3` | `1` | `1` | `1..3` |
-| `Tunnels.Outbound.Count` | `3` | `2` | `1` | `1..6` (`Count + Backup <= 6`) |
-| `Tunnels.Outbound.Backup` | `1` | `0` | `1` | `0..5` (`Count + Backup <= 6`) |
-| `Tunnels.RenewBefore` | `210s` (`3m30s`) | `180s` (`3m00s`) | `180s` (`3m00s`) | `30s..300s` |
-| `PacketQueue.MaxPackets` | `64` | `64` | `64` | `> 0` |
-| `PacketQueue.MaxBytes` | `1048576` (`1 MiB`) | `1048576` (`1 MiB`) | `1048576` (`1 MiB`) | `> 0` |
+| Field | `DefaultDestinationConfig()` (`public`) | `DedicatedDestinationConfig()` (`dedicated`) | `DirectDestinationConfig()` (`direct`) | `ClientDestinationConfig()` (`client`) | Valid Bounds (`config.go`) |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `Policy.Kind` | `DestinationPublicLS2` | `DestinationPublicLS2` | `DestinationPublicLS2` | `DestinationPublicLS2` | `DestinationPublicLS2`, `DestinationEncryptedLS2` |
+| `Tunnels.Inbound` | `Hops: 3`, `Count: 2` | `Hops: 1`, `Count: 2` | `ZeroHop: true`, `Count: 1, Backup: 1` | `Hops: 1`, `Count: 1, Backup: 1` | `Hops: 0..7` (`ZeroHop: true` for `0`), `Count + Backup <= 16` |
+| `Tunnels.Outbound` | `Hops: 3`, `Count: 2` | `Hops: 1`, `Count: 2` | `ZeroHop: true`, `Count: 1, Backup: 1` | `ZeroHop: true`, `Count: 1, Backup: 1` | `Hops: 0..7` (`ZeroHop: true` for `0`), `Count + Backup <= 16` |
+| `Tunnels.RenewBefore` | `210s` (`3m30s`) | `180s` (`3m00s`) | `180s` (`3m00s`) | `180s` (`3m00s`) | `1s..9m59s` |
+| `ReadyMode` | `ReadyAnyNetwork` | `ReadyAnyNetwork` | `ReadyAnyNetwork` | `ReadyAnyNetwork` | `ReadyAnyNetwork`, `ReadyBlocking`, `ReadyAsync` |
+| `PacketQueue` | `64` pkts / `1 MiB` | `64` pkts / `1 MiB` | `64` pkts / `1 MiB` | `64` pkts / `1 MiB` | `MaxPackets > 0`, `MaxBytes >= MaxReceiveDatagramSize` |
 
 ---
 
@@ -217,8 +218,8 @@ Every preset applies its baseline values first (`DefaultOperatingForProfile`), a
 
 Private networks never contact public I2P reseed servers unless explicitly configured. You can seed a private network using three methods:
 
-1. **In-Memory / Programmatic Peer Seeds (`WithPeerSeeds` or `Node().ImportRouterInfo`)**:
-   - Export a node's signed `RouterInfo` wire bytes at runtime via `router.Node().ExportLocalRouterInfo("mesh")` and import them into peers via `WithPeerSeeds(riBytes...)` at startup or `router.Node().ImportRouterInfo(ctx, "mesh", riBytes)` dynamically (for example, after discovering a peer over mDNS, Bluetooth LE, QR code, or a coordination API).
+1. **In-Memory / Programmatic Peer Seeds (`WithPeerSeeds` or `Router.ImportRouterInfo`)**:
+   - Export a node's signed `RouterInfo` wire bytes at runtime via `router.ExportLocalRouterInfo("mesh")` and import them into peers via `WithPeerSeeds(riBytes...)` at startup or `router.ImportRouterInfo(ctx, "mesh", riBytes)` dynamically (for example, after discovering a peer over mDNS, Bluetooth LE, QR code, or a coordination API).
 2. **Static `RouterInfo` Files on Disk (`[netdb] bootstrap_router_info_files`)**:
    - In `ivnp.conf`, list up to 64 comma-separated paths to `.dat` `RouterInfo` files. On startup, the control plane verifies each file's cryptographic signature and `netId` before admitting it into the NetDB.
 3. **Private `ivnp-reseed` HTTPS Server (`WithReseedURLs` + `WithTrustedReseedCerts`)**:
@@ -326,7 +327,36 @@ func sendLargeClipboardImage(ctx context.Context, dest *ivnp.Destination, target
 ```
 
 > [!TIP]
-> **Dynamic Device Pairing without Pre-Shared Files**: When pairing a new device on the same LAN (for example, via mDNS discovery or a local QR code), call `rawRI, err := router.Node().ExportLocalRouterInfo("clipsync")` on each side, exchange `rawRI` over the pairing channel, and call `peerHash, err := router.Node().ImportRouterInfo(ctx, "clipsync", remoteRawRI)` at runtime. Both routers immediately schedule an NTCP2/SSU2 handshake and converge without restarting.
+> **Dynamic Device Pairing without Pre-Shared Files**: When pairing a new device on the same LAN (for example, via mDNS discovery or a local QR code), call `rawRI, err := router.ExportLocalRouterInfo("clipsync")` on each side, exchange `rawRI` over the pairing channel, and call `peerHash, err := router.ImportRouterInfo(ctx, "clipsync", remoteRawRI)` at runtime. Both routers immediately schedule an NTCP2/SSU2 handshake and converge without restarting.
+
+### 5.1b Recipe 1b: End-User Zero-Listener App (`client` Profile in Go)
+
+This example runs an embedded end-user client that opens zero listening TCP/UDP ports, skips `RouterInfo` floodfill uploads (`ParticipationClient`), persists `netdb.routers` and `ssu2.tokens` across restarts, and both dials remote services and accepts inbound connections at its `.b32.i2p` address through an operator relay:
+
+```go
+cfg := ivnp.NewRouterConfig(
+	ivnp.NewClientNetwork("appnet", 95,
+		ivnp.WithPeerSeeds(relayRouterInfoBytes...),
+	),
+)
+cfg.Persistence = ivnp.DefaultPersistenceConfig(appStateDir)
+
+router, err := ivnp.NewRouter(ctx, cfg)
+if err != nil {
+	return err
+}
+defer router.Close()
+
+// Zero-value Tunnels inherits asymmetric 0-hop out / 1-hop in from NetworkProfileClient.
+// Set DialOnly: true if this destination only initiates outbound streams and never calls Listen.
+dest, err := router.NewDestination(ctx, ivnp.DestinationConfig{})
+if err != nil {
+	return err
+}
+defer dest.Close()
+
+conn, err := dest.DialStream(ctx, net.JoinHostPort(serverB32, "443"))
+```
 
 ### 5.2 Recipe 2: Multi-Site Dedicated Overlay with Custom Overrides (`dedicated` Profile in Go)
 
@@ -419,10 +449,10 @@ if err != nil {
 defer dest.Close()
 
 // Merged listener accepts streams arriving from either "lan" or "i2p":
-ln, err := dest.ListenContext(ctx, "i2p", ":8080")
+ln, err := dest.ListenContext(ctx, "stream", ":8080")
 
-// Unqualified "i2p" dial starts "lan" at t=0ms and staggers "i2p" by 250ms:
-conn, err := dest.DialContext(ctx, "i2p", net.JoinHostPort(remoteB32, "8080"))
+// Multi-network dial starts "lan" at t=0ms and staggers "i2p" by 250ms:
+conn, err := dest.DialStream(ctx, net.JoinHostPort(remoteB32, "8080"))
 if err == nil {
 	// Inspect whether "lan" or "i2p" won the race:
 	winningNet := ivnp.ConnectionNetwork(conn)

@@ -935,6 +935,9 @@ func validateAddress(address foundation.LocalAddress) error {
 	if !bytes.Equal(canonicalPrivate, address.SigningPrivate) || !bytes.Equal(canonicalPrivate[ed25519.SeedSize:], address.SigningPublic) {
 		return ErrInvalidBundle
 	}
+	if address.EncryptionPrivate == (cryptography.ElGamalPrivateKey{}) {
+		return nil
+	}
 	// Encrypting and decrypting a fixed valid legacy block verifies the stored
 	// ElGamal exponent against the public key as well as validating its range.
 	plaintext := make([]byte, cryptography.ElGamalPlaintextSize)

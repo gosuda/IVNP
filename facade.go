@@ -23,9 +23,43 @@ import (
 
 type (
 	Hash              = foundation.Hash
+	Identity          = foundation.LocalDestination
 	DestinationPolicy = controlplane.DestinationPolicy
 	DestinationKind   = controlplane.DestinationPolicyKind
 )
+
+// GenerateIdentity creates a new Ed25519 + X25519 destination identity suitable
+// for public LeaseSet2 services on both public I2P and dedicated networks.
+func GenerateIdentity() (*Identity, error) {
+	return foundation.GenerateLegacyLocalDestination()
+}
+
+// GenerateEncryptedIdentity creates a new Red25519 + X25519 destination
+// identity suitable for EncryptedLeaseSet2 services.
+func GenerateEncryptedIdentity() (*Identity, error) {
+	return foundation.GenerateEncryptedLocalDestination()
+}
+
+// ImportIdentity validates and reconstructs an Identity from serialized private
+// key bytes previously produced by ExportIdentity.
+func ImportIdentity(raw []byte) (*Identity, error) {
+	return foundation.ImportLocalDestination(raw)
+}
+
+// ExportIdentity serializes an Identity into private key bytes suitable for
+// durable storage and later restoration with ImportIdentity.
+func ExportIdentity(id *Identity) ([]byte, error) {
+	if id == nil {
+		return nil, ErrUnsupportedIdentity
+	}
+	buf := make([]byte, id.PrivateEncodedLen())
+	n, err := id.MarshalPrivateTo(buf)
+	if err != nil {
+		clear(buf)
+		return nil, err
+	}
+	return buf[:n], nil
+}
 
 const (
 	DestinationPublicLS2     = controlplane.DestinationPublicLS2
@@ -37,14 +71,17 @@ const (
 // Router owns infrastructure, not an implicit application destination.
 // Close joins its children and workers; callers must not copy a Router.
 type Router struct {
-	core             *node.EmbeddedRouter
-	resolver         NameResolver
-	defaultNetwork   string
-	networkNames     map[string]struct{}
-	packetBudget     destination.ByteBudget
-	packetWrites     chan struct{}
-	packetQueueLimit int64
-	ctx              context.Context
+	core               *node.EmbeddedRouter
+	resolver           NameResolver
+	defaultNetwork     string
+	networkNames       map[string]struct{}
+	networkIDs         map[string]uint32
+	networkProfiles    map[string]NetworkProfile
+	allowZeroHopPublic map[string]bool
+	packetBudget       destination.ByteBudget
+	packetWrites       chan struct{}
+	packetQueueLimit   int64
+	ctx                context.Context
 	// +checklocks:mu
 	cancel context.CancelFunc
 	// mu guards cancel, closed, and children. Never held across child Destination.Close calls.
@@ -84,12 +121,15 @@ func newRouter(ctx context.Context, cfg RouterConfig, specs []node.NetworkSpec, 
 	lifetime, cancel := context.WithCancel(context.Background())
 	return &Router{
 		core: core, resolver: cfg.Resolver,
-		defaultNetwork:   def,
-		networkNames:     contextNames(specs),
-		packetBudget:     newPacketBudget(cfg.Limits.PacketQueueBytes),
-		packetWrites:     make(chan struct{}, cfg.Limits.MaxPendingPacketWrites),
-		packetQueueLimit: cfg.Limits.PacketQueueBytes,
-		ctx:              lifetime, cancel: cancel, children: make(map[*Destination]struct{}),
+		defaultNetwork:     def,
+		networkNames:       contextNames(specs),
+		networkIDs:         contextNetworkIDs(specs),
+		networkProfiles:    contextProfiles(specs),
+		allowZeroHopPublic: contextAllowZeroHopPublic(specs),
+		packetBudget:       newPacketBudget(cfg.Limits.PacketQueueBytes),
+		packetWrites:       make(chan struct{}, cfg.Limits.MaxPendingPacketWrites),
+		packetQueueLimit:   cfg.Limits.PacketQueueBytes,
+		ctx:                lifetime, cancel: cancel, children: make(map[*Destination]struct{}),
 	}, nil
 }
 
@@ -99,6 +139,30 @@ func contextNames(specs []node.NetworkSpec) map[string]struct{} {
 		names[spec.Name] = struct{}{}
 	}
 	return names
+}
+
+func contextNetworkIDs(specs []node.NetworkSpec) map[string]uint32 {
+	ids := make(map[string]uint32, len(specs))
+	for _, spec := range specs {
+		ids[spec.Name] = spec.Operating.Network.ID
+	}
+	return ids
+}
+
+func contextProfiles(specs []node.NetworkSpec) map[string]NetworkProfile {
+	profiles := make(map[string]NetworkProfile, len(specs))
+	for _, spec := range specs {
+		profiles[spec.Name] = spec.Operating.Network.Profile
+	}
+	return profiles
+}
+
+func contextAllowZeroHopPublic(specs []node.NetworkSpec) map[string]bool {
+	allowed := make(map[string]bool, len(specs))
+	for _, spec := range specs {
+		allowed[spec.Name] = spec.Operating.Tunnel.AllowZeroHopOnPublic
+	}
+	return allowed
 }
 
 func (r *Router) Hash() Hash { return r.core.Hash() }
@@ -129,9 +193,46 @@ func (r *Router) Node() *node.EmbeddedRouter {
 	return r.core
 }
 
+// ExportLocalRouterInfo returns a copy of this router's signed RouterInfo wire
+// bytes on the named network context. An empty name selects the default network.
+func (r *Router) ExportLocalRouterInfo(network string) ([]byte, error) {
+	if r == nil {
+		return nil, net.ErrClosed
+	}
+	r.mu.Lock()
+	closed := r.closed
+	r.mu.Unlock()
+	if closed {
+		return nil, net.ErrClosed
+	}
+	return r.core.ExportLocalRouterInfo(network)
+}
+
+// ImportRouterInfo validates, verifies, and installs one signed RouterInfo wire
+// record into the named network context's NetDB. An empty name selects the
+// default network.
+func (r *Router) ImportRouterInfo(ctx context.Context, network string, wire []byte) (Hash, error) {
+	if err := ctx.Err(); err != nil {
+		return Hash{}, err
+	}
+	if r == nil {
+		return Hash{}, net.ErrClosed
+	}
+	r.mu.Lock()
+	closed := r.closed
+	r.mu.Unlock()
+	if closed {
+		return Hash{}, net.ErrClosed
+	}
+	return r.core.ImportRouterInfo(ctx, network, wire)
+}
+
 func (r *Router) WaitReady(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if r == nil {
+		return net.ErrClosed
 	}
 	r.mu.Lock()
 	closed := r.closed
@@ -142,9 +243,46 @@ func (r *Router) WaitReady(ctx context.Context) error {
 	return r.core.WaitReady(ctx)
 }
 
-// NewDestination owns its cloned keys until Close. Successful construction
-// observes a usable tunnel pair and confirmed publication on every bound
-// network, not permanent reachability.
+// WaitReadyNetwork blocks until the named network context is ready. An empty
+// name selects the default network.
+func (r *Router) WaitReadyNetwork(ctx context.Context, network string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if r == nil {
+		return net.ErrClosed
+	}
+	r.mu.Lock()
+	closed := r.closed
+	r.mu.Unlock()
+	if closed {
+		return net.ErrClosed
+	}
+	return r.core.WaitReadyNetwork(ctx, network)
+}
+
+// WaitReadyAll blocks until every configured network context is ready.
+func (r *Router) WaitReadyAll(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if r == nil {
+		return net.ErrClosed
+	}
+	r.mu.Lock()
+	closed := r.closed
+	r.mu.Unlock()
+	if closed {
+		return net.ErrClosed
+	}
+	return r.core.WaitReadyAll(ctx)
+}
+
+// NewDestination owns its cloned keys until Close. Readiness waiting follows
+// cfg.ReadyMode: ReadyAnyNetwork (default) returns once any bound network has a
+// usable tunnel pair and confirmed publication (or local LeaseSet2 under
+// DialOnly), ReadyBlocking waits for every bound network, and ReadyAsync
+// returns immediately while tunnels converge in the background.
 func (r *Router) NewDestination(ctx context.Context, cfg DestinationConfig) (*Destination, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -172,6 +310,34 @@ func (r *Router) NewDestination(ctx context.Context, cfg DestinationConfig) (*De
 			return nil, &ConfigError{Field: "Networks[" + strconv.Itoa(i) + "]", Err: ErrInvalidConfig}
 		}
 	}
+	for name := range cfg.NetworkTunnels {
+		if _, bound := seen[name]; !bound {
+			return nil, &ConfigError{Field: "NetworkTunnels[" + name + "]", Err: ErrInvalidConfig}
+		}
+	}
+	perNetPools := make(map[string]TunnelPoolConfig, len(nets))
+	for _, name := range nets {
+		var pool TunnelPoolConfig
+		field := "Tunnels"
+		if override, ok := cfg.NetworkTunnels[name]; ok {
+			pool = override
+			field = "NetworkTunnels[" + name + "]"
+		} else if cfg.Tunnels != (TunnelPoolConfig{}) {
+			pool = cfg.Tunnels
+		} else {
+			pool = defaultDestinationTunnelsForProfile(r.networkProfiles[name])
+		}
+		if err := validateTunnelPool(field, pool); err != nil {
+			return nil, err
+		}
+		profile := r.networkProfiles[name]
+		isPublic := profile == "" || profile == NetworkProfilePublic || r.networkIDs[name] == NetworkIDPublicI2P
+		usesZeroHop := pool.Inbound.ZeroHop || pool.Outbound.ZeroHop
+		if isPublic && !r.allowZeroHopPublic[name] && usesZeroHop {
+			return nil, invalidConfig(field)
+		}
+		perNetPools[name] = pool
+	}
 	spec, err := destinationSpec(cfg)
 	if err != nil {
 		return nil, err
@@ -193,76 +359,53 @@ func (r *Router) NewDestination(ctx context.Context, cfg DestinationConfig) (*De
 		defer generated.ReleaseSensitive()
 		spec.Local = generated
 	}
-	if cfg.PacketQueue.MaxBytes > r.packetQueueLimit {
+	packetQueue := cfg.PacketQueue
+	if packetQueue == (PacketQueueConfig{}) {
+		packetQueue = PacketQueueConfig{MaxPackets: 64, MaxBytes: 1 << 20}
+	}
+	if packetQueue.MaxBytes > r.packetQueueLimit {
 		return nil, &ConfigError{Field: "PacketQueue.MaxBytes", Err: ErrInvalidConfig}
 	}
 	setup, cancel := context.WithCancel(ctx)
 	stop := context.AfterFunc(r.ctx, cancel)
 	defer func() { stop(); cancel() }()
 	endpoints := make(map[string]destination.DestinationEndpoint, len(nets))
-	type destinationBindResult struct {
-		endpoint destination.DestinationEndpoint
-		err      error
-	}
-	results := make([]destinationBindResult, len(nets))
-	var (
-		rootErrOnce sync.Once
-		rootErr     error
-	)
-	if len(nets) == 1 {
-		endpoint, bindErr := r.core.NewDestinationOn(setup, nets[0], spec)
+	for _, name := range nets {
+		netSpec := spec
+		pool := perNetPools[name]
+		netSpec.Tunnels = &pool
+		endpoint, bindErr := r.core.NewDestinationAsyncOn(setup, name, netSpec)
 		if bindErr == nil {
 			bindErr = setup.Err()
 		}
-		results[0] = destinationBindResult{endpoint: endpoint, err: bindErr}
-		rootErr = bindErr
-	} else {
-		var wg sync.WaitGroup
-		wg.Add(len(nets))
-		for index, name := range nets {
-			go func(idx int, network string) {
-				defer wg.Done()
-				endpoint, bindErr := r.core.NewDestinationOn(setup, network, spec)
-				if bindErr == nil {
-					bindErr = setup.Err()
-				}
-				if bindErr != nil {
-					rootErrOnce.Do(func() { rootErr = bindErr })
-					cancel()
-				}
-				results[idx] = destinationBindResult{endpoint: endpoint, err: bindErr}
-			}(index, name)
-		}
-		wg.Wait()
-	}
-	bindErr := rootErr
-	if bindErr == nil {
-		for _, result := range results {
-			if result.err != nil {
-				bindErr = result.err
-				break
+		if bindErr != nil {
+			for _, created := range endpoints {
+				bindErr = errors.Join(bindErr, created.Close())
 			}
-		}
-	}
-	if bindErr != nil {
-		for _, result := range results {
-			if result.endpoint != nil {
-				bindErr = errors.Join(bindErr, result.endpoint.Close())
+			if endpoint != nil {
+				bindErr = errors.Join(bindErr, endpoint.Close())
 			}
+			if r.ctx.Err() != nil {
+				return nil, errors.Join(net.ErrClosed, bindErr)
+			}
+			switch {
+			case errors.Is(bindErr, controlplane.ErrTooManyDestinations):
+				bindErr = errors.Join(ErrResourceLimit, bindErr)
+			case errors.Is(bindErr, dataplane.RouterErrDestinationExists), errors.Is(bindErr, controlplane.ErrDuplicateDestination):
+				bindErr = errors.Join(ErrIdentityInUse, bindErr)
+			}
+			return nil, bindErr
+		}
+		endpoints[name] = endpoint
+	}
+	if waitErr := r.waitDestinationReadiness(setup, nets, endpoints, cfg.ReadyMode); waitErr != nil {
+		for _, created := range endpoints {
+			waitErr = errors.Join(waitErr, created.Close())
 		}
 		if r.ctx.Err() != nil {
-			return nil, errors.Join(net.ErrClosed, bindErr)
+			return nil, errors.Join(net.ErrClosed, waitErr)
 		}
-		switch {
-		case errors.Is(bindErr, controlplane.ErrTooManyDestinations):
-			bindErr = errors.Join(ErrResourceLimit, bindErr)
-		case errors.Is(bindErr, dataplane.RouterErrDestinationExists), errors.Is(bindErr, controlplane.ErrDuplicateDestination):
-			bindErr = errors.Join(ErrIdentityInUse, bindErr)
-		}
-		return nil, bindErr
-	}
-	for index, name := range nets {
-		endpoints[name] = results[index].endpoint
+		return nil, waitErr
 	}
 	first := endpoints[nets[0]]
 	lifetime, release := context.WithCancel(r.ctx)
@@ -271,7 +414,7 @@ func (r *Router) NewDestination(ctx context.Context, cfg DestinationConfig) (*De
 		ctx: lifetime, cancel: release,
 		hash: first.Hash(), b32: first.B32(), public: first.Destination(),
 		dialPolicy:  cfg.DialPolicy,
-		packetQueue: cfg.PacketQueue, resources: make(map[io.Closer]struct{}),
+		packetQueue: packetQueue, resources: make(map[io.Closer]struct{}),
 	}
 	r.mu.Lock()
 	if r.closed {
@@ -281,6 +424,84 @@ func (r *Router) NewDestination(ctx context.Context, cfg DestinationConfig) (*De
 	r.children[d] = struct{}{}
 	r.mu.Unlock()
 	return d, nil
+}
+
+func (r *Router) waitDestinationReadiness(ctx context.Context, nets []string, endpoints map[string]destination.DestinationEndpoint, mode DestinationReadyMode) error {
+	if mode == ReadyAsync {
+		return nil
+	}
+	if len(nets) == 1 {
+		ready, ok := endpoints[nets[0]].(destination.ReadyDestinationEndpoint)
+		if !ok {
+			return ErrUnsupportedIdentity
+		}
+		if err := ready.WaitReady(ctx); err != nil {
+			return err
+		}
+		return ctx.Err()
+	}
+	waitCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	errs := make([]error, len(nets))
+	var (
+		anyOnce sync.Once
+		anyOK   bool
+		wg      sync.WaitGroup
+	)
+	wg.Add(len(nets))
+	for index, name := range nets {
+		go func(idx int, network string) {
+			defer wg.Done()
+			ready, ok := endpoints[network].(destination.ReadyDestinationEndpoint)
+			if !ok {
+				errs[idx] = ErrUnsupportedIdentity
+				if mode == ReadyBlocking {
+					cancel()
+				}
+				return
+			}
+			err := ready.WaitReady(waitCtx)
+			if err == nil {
+				err = ctx.Err()
+			}
+			errs[idx] = err
+			if err == nil && mode == ReadyAnyNetwork {
+				anyOnce.Do(func() {
+					anyOK = true
+					cancel()
+				})
+				return
+			}
+			if err != nil && mode == ReadyBlocking {
+				cancel()
+			}
+		}(index, name)
+	}
+	wg.Wait()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if mode == ReadyAnyNetwork && anyOK {
+		return nil
+	}
+	var combined error
+	var canceledOnly error
+	for _, err := range errs {
+		if err == nil {
+			continue
+		}
+		if mode == ReadyBlocking && errors.Is(err, context.Canceled) {
+			if canceledOnly == nil {
+				canceledOnly = err
+			}
+			continue
+		}
+		combined = errors.Join(combined, err)
+	}
+	if combined != nil {
+		return combined
+	}
+	return canceledOnly
 }
 
 func (r *Router) Close() error {

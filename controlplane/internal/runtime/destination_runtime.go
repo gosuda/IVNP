@@ -400,7 +400,7 @@ func (p destinationRequestPath) SendBlock(ctx context.Context, id uint32, block 
 	return p.tunnels.SendBlockPrepared(ctx, entry.Circuit, block)
 }
 
-func (f *destinationRuntimeFactory) create(name string, local *foundation.LocalDestination, policy *state.SecureStateEncryptedLeaseSetPolicy, remotePolicies []state.SecureStateRemoteELSAuthorization, requestedCrypto []uint16, requestedTunnels *destination.TunnelPoolConfig) (*destinationRuntime, error) {
+func (f *destinationRuntimeFactory) create(name string, local *foundation.LocalDestination, policy *state.SecureStateEncryptedLeaseSetPolicy, remotePolicies []state.SecureStateRemoteELSAuthorization, requestedCrypto []uint16, requestedTunnels *destination.TunnelPoolConfig, dialOnly bool) (*destinationRuntime, error) {
 	createSelected := f == nil || local == nil || f.database == nil || f.service == nil || f.tunnels == nil || f.destinations == nil || f.replyKeys == nil || f.replySender == nil || f.transport == nil || f.profiles == nil || f.now == nil || f.clockNow == nil || f.garlicReceiver == nil || f.status == nil || f.buildReplies == nil || f.requests == nil
 	if !createSelected {
 		createSelected = f.publishers == nil
@@ -417,9 +417,14 @@ func (f *destinationRuntimeFactory) create(name string, local *foundation.LocalD
 			local.ReleaseSensitive()
 		}
 	}()
+	outboundHops := f.cfg.Tunnel.Hops
+	outboundZeroHop := f.cfg.Tunnel.ZeroHop || f.cfg.Tunnel.OutboundZeroHop
+	if outboundZeroHop {
+		outboundHops = 0
+	}
 	tunnelPolicy := destination.TunnelPoolConfig{
-		Inbound:     destination.TunnelDirectionConfig{Hops: f.cfg.Tunnel.Hops, Count: f.cfg.Tunnel.ClientInboundTarget},
-		Outbound:    destination.TunnelDirectionConfig{Hops: f.cfg.Tunnel.Hops, Count: f.cfg.Tunnel.ClientOutboundTarget},
+		Inbound:     destination.TunnelDirectionConfig{Hops: f.cfg.Tunnel.Hops, ZeroHop: f.cfg.Tunnel.ZeroHop, Count: f.cfg.Tunnel.ClientInboundTarget},
+		Outbound:    destination.TunnelDirectionConfig{Hops: outboundHops, ZeroHop: outboundZeroHop, Count: f.cfg.Tunnel.ClientOutboundTarget},
 		RenewBefore: f.cfg.Tunnel.RenewBefore,
 	}
 	capacity := f.cfg.Tunnel.ClientPoolCapacity
@@ -490,7 +495,8 @@ func (f *destinationRuntimeFactory) create(name string, local *foundation.LocalD
 	}()
 	ipRestriction := tunnelIPRestriction(f.cfg)
 	inboundSource, err := tunnel.NewNetDBInboundBuildSource(tunnel.NetDBInboundBuildSourceConfig{
-		Table: f.database.Routers(), Profiles: profiles, LocalRouter: f.localRouter, Hops: tunnelPolicy.Inbound.Hops,
+		Table: f.database.Routers(), Profiles: profiles, LocalRouter: f.localRouter,
+		Hops: tunnelPolicy.Inbound.Hops, ZeroHop: tunnelPolicy.Inbound.ZeroHop,
 		Lifetime: uint64(lifetime.Milliseconds()), CircuitID: randomNonZeroID, TunnelID: randomNonZeroID,
 		Eligible: f.eligible, Connected: f.connected, CandidateLimit: daemonTunnelBuildCandidates,
 		IPRestriction: ipRestriction, AllowUnknownTransports: f.allowUnknownTransports,
@@ -499,7 +505,8 @@ func (f *destinationRuntimeFactory) create(name string, local *foundation.LocalD
 		return nil, fmt.Errorf("create destination inbound build source: %w", err)
 	}
 	outboundSource, err := tunnel.NewNetDBOutboundBuildSource(tunnel.NetDBOutboundBuildSourceConfig{
-		Table: f.database.Routers(), Profiles: profiles, LocalRouter: f.localRouter, Hops: tunnelPolicy.Outbound.Hops,
+		Table: f.database.Routers(), Profiles: profiles, LocalRouter: f.localRouter,
+		Hops: tunnelPolicy.Outbound.Hops, ZeroHop: tunnelPolicy.Outbound.ZeroHop,
 		Lifetime: uint64(lifetime.Milliseconds()), CircuitID: randomNonZeroID, TunnelID: randomNonZeroID,
 		Eligible: f.eligible, Connected: f.connected, CandidateLimit: daemonTunnelBuildCandidates,
 		IPRestriction: ipRestriction, AllowUnknownTransports: f.allowUnknownTransports,
@@ -525,8 +532,9 @@ func (f *destinationRuntimeFactory) create(name string, local *foundation.LocalD
 	}()
 	health, err := tunnel.NewHealth(tunnel.HealthConfig{
 		Runtime: f.tunnels, Pool: pool, Maintainer: maintainer, Profiles: profiles, Now: f.now,
-		Timeout: healthProbeTimeout(f.cfg), MaxPending: buildPending, FailureThreshold: healthProbeFailureThreshold(f.cfg),
-		ProbeBeforeActivity: true,
+		Timeout: healthProbeTimeout(f.cfg), MinProbeInterval: healthProbeMinInterval(f.cfg),
+		MaxPending: buildPending, FailureThreshold: healthProbeFailureThreshold(f.cfg),
+		ProbeBeforeActivity: f.cfg.Router.Transit,
 	})
 	if err != nil {
 		return nil, err
@@ -575,7 +583,7 @@ func (f *destinationRuntimeFactory) create(name string, local *foundation.LocalD
 		return nil, err
 	}
 	sender, err := router.NewStreamingTunnelSender(router.StreamingTunnelSenderConfig{
-		Owner: owner, PrepareTunnel: f.prepareTunnel, AwaitControl: f.awaitControl,
+		Owner: owner, LocalRouter: f.localRouter, PrepareTunnel: f.prepareTunnel, AwaitControl: f.awaitControl,
 		Database: f.database, Requests: requests, Ratchet: ratchet, RemoteELS: remoteELS,
 		Tunnels: f.tunnels, Pool: pool, SeedRouterInfo: f.seedRouterInfo,
 		Now: f.now, NextID: randomMessageID, Limiter: bandwidth, Metrics: f.metrics, Logger: f.logger,
@@ -606,7 +614,7 @@ func (f *destinationRuntimeFactory) create(name string, local *foundation.LocalD
 		Discovery: requests, Sign: local.Sign, Now: f.now, Random: randomNonZeroID,
 		FloodfillLimit:  cmp.Or(f.cfg.NetDB.LeaseSetFloodfillK, netdb.LeaseSetPublicationFloodfillK),
 		RepublishBefore: uint64(tunnelPolicy.RenewBefore.Milliseconds()), Registry: f.publicationTokens,
-		ReplyPath: daemonReplyRoute{local: f.localRouter, maintainer: maintainer, now: f.now}, PreferredTargets: preferredPeers, Logger: f.logger,
+		ReplyPath: daemonReplyRoute{local: f.localRouter, maintainer: maintainer, now: f.now}, PreferredTargets: preferredPeers, LocalOnly: dialOnly, Logger: f.logger,
 		OnConfirmed: func() {
 			if runtime != nil {
 				runtime.notifyChanged()
@@ -627,7 +635,15 @@ func (f *destinationRuntimeFactory) create(name string, local *foundation.LocalD
 		encrypted.ReleaseSensitive()
 		return nil, err
 	}
-	published := &destinationPublisher{publisher: publisher, sender: sender}
+	published := &destinationPublisher{
+		publisher: publisher,
+		sender:    sender,
+		onLocalStored: func() {
+			if runtime != nil {
+				runtime.notifyChanged()
+			}
+		},
+	}
 
 	runtime = &destinationRuntime{name: name, local: local, ratchet: ratchet, pool: pool, profiles: profiles, build: build, maintainer: maintainer, health: health, requests: requests, publisher: published, tunnels: f.tunnels, sender: sender, bandwidth: bandwidth, now: f.now}
 	runtime.requestPath = requestPath
@@ -665,7 +681,8 @@ func validateDestinationTunnels(policy destination.TunnelPoolConfig) error {
 		return tunnel.ErrPairedMaintenanceConfig
 	}
 	for _, direction := range [...]destination.TunnelDirectionConfig{policy.Inbound, policy.Outbound} {
-		if direction.Hops < 1 || direction.Hops > 7 {
+		invalidHops := direction.Hops < 0 || direction.Hops > 7 || (direction.ZeroHop && direction.Hops != 0) || (!direction.ZeroHop && direction.Hops < 1)
+		if invalidHops {
 			return tunnel.ErrPairedMaintenanceConfig
 		}
 		if direction.Count < 1 || direction.Count > 16 {
@@ -751,7 +768,7 @@ func (d *Controller) CreateDestination(ctx context.Context, name string, policy 
 	d.mu.Unlock()
 	clear(encoded)
 
-	runtime, err := d.destinationFactory.create(name, destination, durable, nil, nil, nil)
+	runtime, err := d.destinationFactory.create(name, destination, durable, nil, nil, nil, false)
 	if err != nil {
 		d.mu.Lock()
 		rollbackErr := d.store.Save(previous)

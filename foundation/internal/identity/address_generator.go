@@ -127,36 +127,31 @@ func generateLegacyLocalDestination(signingType SigningKeyType, signingPublic ed
 		clear(signingPrivate)
 		return nil, ErrInvalidIdentity
 	}
-	encryptionPublic, encryptionPrivate, err := cryptography.GenerateElGamalKeyPairFrom(randomSource)
-	if err != nil {
-		clear(signingPrivate)
-		return nil, err
-	}
 	x25519, err := x25519Key(randomSource)
 	if err != nil {
 		clear(signingPrivate)
-		clear(encryptionPrivate[:])
 		return nil, err
 	}
+	// Proposal 144: LeaseSet2 destinations use ECIES-X25519 keys published in the
+	// LeaseSet2 body while keeping KeyCertificate crypto_type 0 for Java I2P/i2pd
+	// interoperability. The 256-byte Destination publicKey slot holds random
+	// padding and elgamalPrivate stays zeroed, avoiding 2048-bit modexp.
 	d := &LocalDestination{
 		signingType:        signingType,
 		signingPublic:      append(ed25519.PublicKey(nil), signingPublic...),
 		signingPrivate:     append([]byte(nil), signingPrivate...),
 		identityCryptoType: CryptoElGamal,
-		elgamalPrivate:     encryptionPrivate,
 		cryptoCapabilities: localDestinationCryptoCapabilities,
 	}
 	copy(d.x25519Private[:], x25519.Bytes())
 	copy(d.x25519Public[:], x25519.PublicKey().Bytes())
 	clear(signingPrivate)
-	clear(encryptionPrivate[:])
 
 	raw := make([]byte, IdentityBaseLength+CertificateHeader+4)
 	if _, err = io.ReadFull(randomSource, raw[:IdentityBaseLength]); err != nil {
 		d.ReleaseSensitive()
 		return nil, err
 	}
-	copy(raw[:cryptography.ElGamalPublicKeySize], encryptionPublic[:])
 	copy(raw[IdentityBaseLength-ed25519.PublicKeySize:IdentityBaseLength], d.signingPublic)
 	raw[IdentityBaseLength] = byte(CertificateKey)
 	binary.BigEndian.PutUint16(raw[IdentityBaseLength+1:IdentityBaseLength+3], 4)
@@ -601,11 +596,18 @@ func importLocalDestination(src []byte, offline *offlineSigning) (*LocalDestinat
 		}
 	case CryptoElGamal:
 		copy(elgamalPrivate[:], src[off:off+cryptography.ElGamalPrivateKeySize])
-		derived, deriveErr := cryptography.ElGamalPublicFromPrivate(elgamalPrivate)
-		if deriveErr != nil || len(rest) != 0 || !bytes.Equal(crypto, derived[:]) {
+		if len(rest) != 0 {
 			clear(private)
 			clear(elgamalPrivate[:])
 			return nil, ErrInvalidIdentity
+		}
+		if elgamalPrivate != (cryptography.ElGamalPrivateKey{}) {
+			derived, deriveErr := cryptography.ElGamalPublicFromPrivate(elgamalPrivate)
+			if deriveErr != nil || !bytes.Equal(crypto, derived[:]) {
+				clear(private)
+				clear(elgamalPrivate[:])
+				return nil, ErrInvalidIdentity
+			}
 		}
 	}
 	d := &LocalDestination{
