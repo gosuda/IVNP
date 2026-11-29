@@ -518,6 +518,10 @@ const (
 	tunnelNTCP2V6
 	tunnelSSU2V4
 	tunnelSSU2V6
+	tunnelVTLSV4
+	tunnelVTLSV6
+	tunnelVQUICV4
+	tunnelVQUICV6
 )
 
 const allPeerTiers = ^uint8(0)
@@ -779,7 +783,7 @@ func selectDiverseHop(candidates, selected []hopCandidate, wanted, relaxation in
 }
 
 func selectHopFromTier(candidates, selected []hopCandidate, wanted, relaxation int, peerTier uint8, policy peerSelectionPolicy) int {
-	var nextByMask [16]int
+	var nextByMask [256]int
 	nextPos := len(selected) + 1
 	needsFuture := nextPos < wanted
 	if needsFuture {
@@ -787,7 +791,7 @@ func selectHopFromTier(candidates, selected []hopCandidate, wanted, relaxation i
 			if selectedContains(selected, next.hop.Router) || !peerAllowedAtPosition(next, nextPos, wanted, policy) {
 				continue
 			}
-			nextByMask[next.transports&0x0f]++
+			nextByMask[next.transports]++
 		}
 	}
 	choice := -1
@@ -795,7 +799,7 @@ func selectHopFromTier(candidates, selected []hopCandidate, wanted, relaxation i
 		if !hopCandidateAllowed(candidate, selected, wanted, relaxation, peerTier, policy) {
 			continue
 		}
-		if needsFuture && hopFutureOptionsFromMasks(nextByMask, selected, candidate, wanted, policy) == 0 {
+		if needsFuture && hopFutureOptionsFromMasks(&nextByMask, selected, candidate, wanted, policy) == 0 {
 			continue
 		}
 		if choice == -1 {
@@ -814,9 +818,9 @@ func selectHopFromTier(candidates, selected []hopCandidate, wanted, relaxation i
 	return choice
 }
 
-func hopFutureOptionsFromMasks(nextByMask [16]int, selected []hopCandidate, candidate hopCandidate, wanted int, policy peerSelectionPolicy) int {
+func hopFutureOptionsFromMasks(nextByMask *[256]int, selected []hopCandidate, candidate hopCandidate, wanted int, policy peerSelectionPolicy) int {
 	options := 0
-	candMask := candidate.transports & 0x0f
+	candMask := candidate.transports
 	for mask, count := range nextByMask {
 		if count == 0 {
 			continue
@@ -1006,6 +1010,7 @@ func i2pVersionAtLeast(version []byte, major, minor, patch uint64) bool {
 
 func tunnelPeerTransportMask(info foundation.NetworkDatabaseRouterInfo) tunnelTransportMask {
 	var mask tunnelTransportMask
+	isPublicNet := routerInfoIsPublicNetwork(info)
 	addresses := info.Addresses()
 	for {
 		address, ok, err := addresses.Next()
@@ -1038,18 +1043,45 @@ func tunnelPeerTransportMask(info foundation.NetworkDatabaseRouterInfo) tunnelTr
 				mask |= tunnelNTCP2V6
 			}
 		case (bytes.Equal(address.TransportStyle, []byte("SSU2")) || bytes.Equal(address.TransportStyle, []byte("SSU"))) &&
-			supportsSSU2VersionBytes(version):
+			supportsVersionByte(version, '2'):
 			if v4 {
 				mask |= tunnelSSU2V4
 			}
 			if v6 {
 				mask |= tunnelSSU2V6
 			}
+		case !isPublicNet && bytes.Equal(address.TransportStyle, []byte("VTLS")) && supportsVersionByte(version, '1'):
+			if v4 {
+				mask |= tunnelVTLSV4
+			}
+			if v6 {
+				mask |= tunnelVTLSV6
+			}
+		case !isPublicNet && bytes.Equal(address.TransportStyle, []byte("VQUIC")) && supportsVersionByte(version, '1'):
+			if v4 {
+				mask |= tunnelVQUICV4
+			}
+			if v6 {
+				mask |= tunnelVQUICV6
+			}
 		}
 	}
 }
 
-func supportsSSU2VersionBytes(version []byte) bool {
+func routerInfoIsPublicNetwork(info foundation.NetworkDatabaseRouterInfo) bool {
+	options := info.Options.Iterator()
+	for {
+		key, value, ok, err := options.Next()
+		if err != nil || !ok {
+			return false
+		}
+		if bytes.Equal(key, []byte("netId")) {
+			return bytes.Equal(value, []byte("2"))
+		}
+	}
+}
+
+func supportsVersionByte(version []byte, want byte) bool {
 	for len(version) != 0 {
 		token := version
 		if comma := bytes.IndexByte(version, ','); comma >= 0 {
@@ -1058,7 +1090,7 @@ func supportsSSU2VersionBytes(version []byte) bool {
 		} else {
 			version = nil
 		}
-		if len(token) == 1 && token[0] == '2' {
+		if len(token) == 1 && token[0] == want {
 			return true
 		}
 	}

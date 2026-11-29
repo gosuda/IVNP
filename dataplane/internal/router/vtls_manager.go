@@ -1,0 +1,1249 @@
+package router
+
+import (
+	"bytes"
+	"cmp"
+	"context"
+	"crypto/ecdh"
+	"encoding/hex"
+	"errors"
+	"log/slog"
+	"net"
+	"net/netip"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"gosuda.org/ivnp/dataplane/internal/transport/veil"
+	dataplanevtls "gosuda.org/ivnp/dataplane/internal/transport/vtls"
+	"gosuda.org/ivnp/foundation"
+	"gosuda.org/ivnp/internal/ingress"
+	"gosuda.org/ivnp/observability"
+)
+
+const (
+	defaultVTLSHandshakeTimeout = 30 * time.Second
+	defaultVTLSMaxSessions      = 256
+	defaultVTLSMaxPending       = 64
+	defaultVTLSMaxClockSkew     = 2 * time.Minute
+	vtlsKeepaliveWriteTimeout   = 10 * time.Second
+	vtlsCrossedDrainTimeout     = 250 * time.Millisecond
+	vtlsMaxDrainingSessions     = 64
+	vtlsPublicNetworkID         = 2
+)
+
+var (
+	ErrVTLSManagerConfig = errors.New("router: invalid VTLS manager configuration")
+	ErrVTLSPeer          = errors.New("router: invalid VTLS peer RouterInfo")
+	ErrVTLSSession       = errors.New("router: VTLS session unavailable")
+	errVTLSFrameRejected = errors.New("router: VTLS frame rejected")
+)
+
+// VTLSManagerConfig configures the dedicated-network VTLS TCP transport manager.
+// NetworkID must never be 2 (public I2P).
+type VTLSManagerConfig struct {
+	Peers                      TransportPeerSource
+	StaticPrivate              []byte
+	ShortID                    [veil.ShortIDSize]byte
+	NetworkID                  uint8
+	AllowedSNIs                []string
+	FallbackAddr               string
+	FallbackDial               func(context.Context, string) (net.Conn, error)
+	SNIPicker                  *veil.SNIPicker
+	ExcludeGoogle              bool
+	HandshakeTimeout           time.Duration
+	IdleTimeout                time.Duration
+	Keepalive                  time.Duration
+	MaxClockSkew               time.Duration
+	MaxSessions                int
+	MaxPending                 int
+	PanicReporter              ingress.Reporter
+	Metrics                    *observability.Registry
+	Logger                     *slog.Logger
+	AdmitPeer                  PeerAdmissionFunc
+	RequirePublicPeerAddresses bool
+}
+
+type vtlsDialAttempt struct {
+	done    chan struct{}
+	err     error
+	waiters int
+	cancel  context.CancelCauseFunc
+}
+
+// VTLSManager manages dedicated-network XTLS's REALITY-inspired TLS 1.3 TCP
+// sessions without TLS-over-TLS nesting.
+type VTLSManager struct {
+	peers         TransportPeerSource
+	staticPrivate [32]byte
+	shortID       [veil.ShortIDSize]byte
+	networkID     uint8
+	allowedSNIs   []string
+	fallbackAddr  string
+	fallbackDial  func(context.Context, string) (net.Conn, error)
+	sniPicker     *veil.SNIPicker
+	timeout       time.Duration
+	idleTimeout   time.Duration
+	keepalive     time.Duration
+	maxClockSkew  time.Duration
+	maxSessions   int
+
+	mu sync.RWMutex
+	// +checklocks:mu
+	started bool
+	// +checklocks:mu
+	closed bool
+	// +checklocks:mu
+	listener net.Listener
+	// +checklocks:mu
+	bindings TransportBindings
+	// +checklocks:mu
+	ctx context.Context
+	// +checklocks:mu
+	cancel context.CancelFunc
+	// +checklocks:mu
+	err   error
+	done  chan struct{}
+	close sync.Once
+	wg    sync.WaitGroup
+
+	pending chan struct{}
+	// +checklocks:mu
+	sessions map[foundation.Hash]*dataplanevtls.Session
+	// +checklocks:mu
+	sessionsInbound map[foundation.Hash]bool
+	// +checklocks:mu
+	drainingSessions map[*dataplanevtls.Session]struct{}
+	// +checklocks:mu
+	dialing map[foundation.Hash]*vtlsDialAttempt
+
+	replay        *veil.ReplayRing
+	reporter      ingress.Reporter
+	metrics       *observability.Registry
+	logger        *slog.Logger
+	admitPeer     PeerAdmissionFunc
+	addressPolicy dialAddressPolicy
+}
+
+var _ TransportManager = (*VTLSManager)(nil)
+var _ SessionProvider = (*VTLSManager)(nil)
+var _ SessionLivenessRegistry = (*VTLSManager)(nil)
+var _ NTCP2PeerInspector = (*VTLSManager)(nil)
+
+// NewVTLSManager constructs a VTLS manager without opening sockets.
+// It rejects NetworkID == 2 to guarantee zero public-I2P exposure.
+func NewVTLSManager(config VTLSManagerConfig) (*VTLSManager, error) {
+	if config.NetworkID == vtlsPublicNetworkID || len(config.StaticPrivate) != 32 {
+		return nil, ErrVTLSManagerConfig
+	}
+	if _, err := ecdh.X25519().NewPrivateKey(config.StaticPrivate); err != nil {
+		return nil, ErrVTLSManagerConfig
+	}
+	if config.IdleTimeout < 0 || config.Keepalive < 0 {
+		return nil, ErrVTLSManagerConfig
+	}
+	picker := config.SNIPicker
+	if picker == nil {
+		picker = veil.NewSNIPicker(veil.SNIPickerConfig{
+			ExcludeGoogle: config.ExcludeGoogle,
+		})
+	}
+	manager := &VTLSManager{
+		peers:            config.Peers,
+		shortID:          config.ShortID,
+		networkID:        config.NetworkID,
+		allowedSNIs:      append([]string(nil), config.AllowedSNIs...),
+		fallbackAddr:     strings.TrimSpace(config.FallbackAddr),
+		fallbackDial:     config.FallbackDial,
+		sniPicker:        picker,
+		timeout:          cmp.Or(config.HandshakeTimeout, defaultVTLSHandshakeTimeout),
+		idleTimeout:      config.IdleTimeout,
+		keepalive:        config.Keepalive,
+		maxClockSkew:     cmp.Or(config.MaxClockSkew, defaultVTLSMaxClockSkew),
+		maxSessions:      cmp.Or(config.MaxSessions, defaultVTLSMaxSessions),
+		done:             make(chan struct{}),
+		pending:          make(chan struct{}, cmp.Or(config.MaxPending, defaultVTLSMaxPending)),
+		sessions:         make(map[foundation.Hash]*dataplanevtls.Session),
+		sessionsInbound:  make(map[foundation.Hash]bool),
+		drainingSessions: make(map[*dataplanevtls.Session]struct{}),
+		dialing:          make(map[foundation.Hash]*vtlsDialAttempt),
+		replay:           veil.NewReplayRing(),
+		reporter:         config.PanicReporter,
+		metrics:          config.Metrics,
+		logger:           config.Logger,
+		admitPeer:        config.AdmitPeer,
+		addressPolicy:    dialAddressPolicyFor(config.RequirePublicPeerAddresses),
+	}
+	copy(manager.staticPrivate[:], config.StaticPrivate)
+	return manager, nil
+}
+
+// +checklocksexclude:m.mu
+func (m *VTLSManager) releaseSensitive() {
+	clear(m.staticPrivate[:])
+	clear(m.shortID[:])
+	if m.replay != nil {
+		m.replay.Wipe()
+	}
+}
+
+// Start begins accepting inbound VTLS sessions from bindings.VTLS (when non-nil)
+// and enables outbound dials.
+//
+// +checklocksexclude:m.mu
+func (m *VTLSManager) Start(parent context.Context, bindings TransportBindings) error {
+	if bindings.LocalInfo == nil || bindings.HandleI2NP == nil || bindings.Clock == nil {
+		return ErrVTLSManagerConfig
+	}
+	if _, err := m.localRouterInfoBytes(bindings.LocalInfo); err != nil {
+		return err
+	}
+	staticPublic, err := ecdhPublic(m.staticPrivate[:])
+	if err != nil {
+		return ErrVTLSManagerConfig
+	}
+	if bindings.VTLS != nil && !hasVTLSLocalAddress(bindings.LocalInfo.Snapshot(), staticPublic) {
+		return ErrVTLSManagerConfig
+	}
+	if parent == nil {
+		parent = context.Background()
+	}
+	if err := parent.Err(); err != nil {
+		return err
+	}
+
+	m.mu.Lock()
+	if m.started {
+		m.mu.Unlock()
+		return ErrStarted
+	}
+	m.started = true
+	m.listener = bindings.VTLS
+	m.bindings = bindings
+	m.ctx, m.cancel = context.WithCancel(parent)
+	ctx := m.ctx
+	m.mu.Unlock()
+
+	m.wg.Go(func() {
+		<-ctx.Done()
+		_ = m.Close()
+	})
+	if bindings.VTLS != nil {
+		m.wg.Add(1)
+		go m.acceptLoop(bindings.VTLS)
+	}
+	if m.keepalive > 0 {
+		m.wg.Add(1)
+		go m.keepaliveLoop(ctx)
+	}
+	go func() {
+		m.wg.Wait()
+		close(m.done)
+	}()
+	return nil
+}
+
+// Close stops accepting new VTLS connections, closes active sessions, and unblocks Wait.
+//
+// +checklocksexclude:m.mu
+func (m *VTLSManager) Close() error {
+	var closeErr error
+	m.close.Do(func() {
+		m.mu.Lock()
+		m.closed = true
+		listener := m.listener
+		cancel := m.cancel
+		sessions := make([]*dataplanevtls.Session, 0, len(m.sessions)+len(m.drainingSessions))
+		for _, session := range m.sessions {
+			sessions = append(sessions, session)
+		}
+		for session := range m.drainingSessions {
+			sessions = append(sessions, session)
+		}
+		m.mu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
+		if listener != nil {
+			closeErr = listener.Close()
+		}
+		for _, session := range sessions {
+			if err := session.Close(); closeErr == nil && err != nil {
+				closeErr = err
+			}
+		}
+	})
+	return closeErr
+}
+
+// Wait blocks until all workers terminate and wipes sensitive keys.
+//
+// +checklocksexclude:m.mu
+func (m *VTLSManager) Wait() error {
+	m.mu.RLock()
+	started := m.started
+	done := m.done
+	m.mu.RUnlock()
+	if !started {
+		m.releaseSensitive()
+		return nil
+	}
+	<-done
+	m.releaseSensitive()
+	m.mu.RLock()
+	err := m.err
+	m.mu.RUnlock()
+	return err
+}
+
+// Status reports manager liveness and terminal listener error.
+//
+// +checklocksexclude:m.mu
+func (m *VTLSManager) Status() TransportStatus {
+	m.mu.RLock()
+	status := TransportStatus{Running: m.started && m.ctx != nil && m.ctx.Err() == nil, Error: m.err}
+	m.mu.RUnlock()
+	return status
+}
+
+// ActiveSessionCount returns the number of established VTLS sessions.
+//
+// +checklocksexclude:m.mu
+func (m *VTLSManager) ActiveSessionCount() int {
+	m.mu.RLock()
+	n := len(m.sessions)
+	m.mu.RUnlock()
+	return n
+}
+
+func (m *VTLSManager) HasSession(peer foundation.Hash) bool {
+	return m != nil && m.contextErr() == nil && m.session(peer) != nil
+}
+
+func (m *VTLSManager) SessionViable(peer foundation.Hash) bool {
+	return m.HasSession(peer)
+}
+
+// PeerReachable reports whether info carries a dialable VTLS address matching
+// this manager's network ID and address policy.
+func (m *VTLSManager) PeerReachable(info foundation.NetworkDatabaseRouterInfo) bool {
+	if m == nil || !routerInfoMatchesNetwork(info, m.networkID) {
+		return false
+	}
+	_, err := selectVTLSAddressForNetwork(info, ntcp2AddressSelection(m.currentBindings().VTLS), m.addressPolicy)
+	return err == nil
+}
+
+// DropSession closes and removes any active VTLS session to peer.
+//
+// +checklocksexclude:m.mu
+func (m *VTLSManager) DropSession(peer foundation.Hash) bool {
+	if m == nil {
+		return false
+	}
+	m.mu.Lock()
+	session := m.sessions[peer]
+	if session != nil {
+		delete(m.sessions, peer)
+		delete(m.sessionsInbound, peer)
+		if m.metrics != nil {
+			m.metrics.IncTransportDisconnections()
+		}
+	}
+	m.mu.Unlock()
+	if session == nil {
+		return false
+	}
+	_ = session.Close()
+	return true
+}
+
+// EnsureSession establishes an authenticated VTLS session to peer without
+// emitting an I2NP message.
+//
+// +checklocksexclude:m.mu
+func (m *VTLSManager) EnsureSession(ctx context.Context, peer foundation.Hash) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	if !m.started || m.ctx == nil || m.ctx.Err() != nil {
+		m.mu.Unlock()
+		return ErrVTLSSession
+	}
+	if m.sessions[peer] != nil {
+		m.mu.Unlock()
+		return nil
+	}
+	if pending := m.dialing[peer]; pending != nil {
+		pending.waiters++
+		done := pending.done
+		m.mu.Unlock()
+		return m.waitForDialAttempt(ctx, peer, pending, done)
+	}
+	select {
+	case m.pending <- struct{}{}:
+	default:
+		m.mu.Unlock()
+		return ErrVTLSSession
+	}
+	m.wg.Add(1)
+	timeoutCtx, cancelTimeout := context.WithTimeout(m.ctx, m.timeout)
+	setupCtx, cancelSetup := context.WithCancelCause(timeoutCtx)
+	pending := &vtlsDialAttempt{done: make(chan struct{}), waiters: 1, cancel: cancelSetup}
+	m.dialing[peer] = pending
+	done := pending.done
+	m.mu.Unlock()
+
+	go func() {
+		defer m.wg.Done()
+		defer func() { <-m.pending }()
+		defer cancelTimeout()
+		defer cancelSetup(nil)
+		err := m.openOutbound(setupCtx, peer)
+		if m.session(peer) != nil {
+			err = nil
+		}
+		result := err
+		if err != nil {
+			result = errors.Join(ErrVTLSPeer, err)
+		}
+		m.mu.Lock()
+		if m.dialing[peer] == pending {
+			delete(m.dialing, peer)
+		}
+		pending.err = result
+		close(pending.done)
+		m.mu.Unlock()
+		canceled := errors.Is(context.Cause(setupCtx), context.Canceled) || (setupCtx.Err() == nil && errors.Is(err, context.Canceled))
+		if err != nil && !canceled {
+			if m.metrics != nil {
+				m.metrics.IncTransportHandshakeFailures()
+			}
+			if m.logger != nil {
+				m.logger.Warn("vtls transport handshake failed", "transport", "VTLS", "peer", routerHashDiagnostic(peer), "error", err)
+			}
+		}
+	}()
+	return m.waitForDialAttempt(ctx, peer, pending, done)
+}
+
+// +checklocksexclude:m.mu
+func (m *VTLSManager) waitForDialAttempt(ctx context.Context, peer foundation.Hash, pending *vtlsDialAttempt, done <-chan struct{}) error {
+	select {
+	case <-ctx.Done():
+		m.mu.Lock()
+		pending.waiters--
+		installed := m.sessions[peer] != nil
+		if pending.waiters == 0 && m.dialing[peer] == pending {
+			delete(m.dialing, peer)
+			pending.cancel(ctx.Err())
+		}
+		m.mu.Unlock()
+		if installed {
+			return nil
+		}
+		return ctx.Err()
+	case <-done:
+		if m.session(peer) != nil {
+			return nil
+		}
+		return pending.err
+	}
+}
+
+type vtlsSessionSender struct {
+	manager *VTLSManager
+	peer    foundation.Hash
+	session *dataplanevtls.Session
+}
+
+func (m *VTLSManager) PreparedSession(peer foundation.Hash) (SessionSender, error) {
+	session := m.session(peer)
+	if session == nil || m.contextErr() != nil {
+		return nil, ErrSessionUnavailable
+	}
+	return vtlsSessionSender{manager: m, peer: peer, session: session}, nil
+}
+
+func (s vtlsSessionSender) Send(ctx context.Context, message foundation.I2NPMessage) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if ctx.Done() == nil {
+		return s.sendBulk(ctx, message)
+	}
+	retired := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		_ = s.session.Close()
+		close(retired)
+	})
+	err := s.sendBulk(ctx, message)
+	if !stop() {
+		<-retired
+		return errors.Join(ctx.Err(), err)
+	}
+	return err
+}
+
+func (s vtlsSessionSender) sendBulk(ctx context.Context, message foundation.I2NPMessage) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if s.manager.contextErr() != nil || s.manager.session(s.peer) != s.session {
+		return ErrSessionUnavailable
+	}
+	return s.manager.writeI2NP(s.session, message)
+}
+
+func (m *VTLSManager) Send(ctx context.Context, peer foundation.Hash, message foundation.I2NPMessage) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	sender, err := m.PreparedSession(peer)
+	if err != nil {
+		return err
+	}
+	return sender.Send(ctx, message)
+}
+
+func (m *VTLSManager) writeI2NP(session *dataplanevtls.Session, message foundation.I2NPMessage) error {
+	encoded, err := marshalNTCP2I2NP(message)
+	if err != nil {
+		return err
+	}
+	if err := session.WriteFrame(dataplanevtls.FrameI2NP, encoded); err != nil {
+		return err
+	}
+	if m.metrics != nil {
+		m.metrics.AddTransportSentBytes(uint64(len(encoded)))
+	}
+	return nil
+}
+
+func (m *VTLSManager) acceptLoop(listener net.Listener) {
+	defer m.wg.Done()
+	for {
+		conn, err := listener.Accept()
+		if err != nil {
+			if m.contextErr() == nil && !errors.Is(err, net.ErrClosed) {
+				m.recordError(err)
+				_ = m.Close()
+			}
+			return
+		}
+		select {
+		case m.pending <- struct{}{}:
+			m.wg.Go(func() {
+				defer func() { <-m.pending }()
+				m.acceptOne(conn)
+			})
+		default:
+			_ = conn.Close()
+		}
+	}
+}
+
+func (m *VTLSManager) acceptOne(conn net.Conn) {
+	peerAddress := conn.RemoteAddr()
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			_ = ingress.Report(recovered, m.reporter, ingress.BoundaryVTLSHandshake, peerAddress)
+		}
+	}()
+	keep := false
+	defer func() {
+		if !keep && conn != nil {
+			_ = conn.Close()
+		}
+	}()
+	bindings := m.currentBindings()
+	if bindings.LocalInfo == nil {
+		return
+	}
+	localRI, err := m.localRouterInfoBytes(bindings.LocalInfo)
+	if err != nil {
+		return
+	}
+	localHash := bindings.LocalInfo.Hash()
+	m.mu.RLock()
+	parentCtx := m.ctx
+	m.mu.RUnlock()
+	if parentCtx == nil {
+		return
+	}
+	hsCtx, cancel := context.WithTimeout(parentCtx, m.timeout)
+	defer cancel()
+
+	wrapped := m.establishedConn(conn)
+	session, peerInfoBytes, err := dataplanevtls.ServerHandshake(hsCtx, wrapped, dataplanevtls.ServerConfig{
+		StaticPrivate:   m.staticPrivate[:],
+		NetworkID:       m.networkID,
+		ShortID:         m.shortID,
+		AllowedSNIs:     m.allowedSNIs,
+		FallbackAddr:    m.fallbackAddr,
+		FallbackDial:    m.fallbackDial,
+		LocalRouterInfo: localRI,
+		Replay:          m.replay,
+		Clock:           bindings.Clock.Now,
+	})
+	if err != nil {
+		if errors.Is(err, dataplanevtls.ErrFallbackSplice) {
+			if m.logger != nil {
+				m.logger.Debug("vtls unauthenticated probe spliced to fallback", "remote", peerAddress)
+			}
+			return
+		}
+		if m.logger != nil {
+			m.logger.Debug("vtls inbound handshake rejected", "remote", peerAddress, "error", err)
+		}
+		return
+	}
+	peerInfo, err := foundation.NetworkDatabaseParseRouterInfo(peerInfoBytes)
+	if err != nil {
+		_ = session.Close()
+		return
+	}
+	valid, err := peerInfo.Verify()
+	if err != nil || !valid || peerInfo.Hash() == localHash {
+		_ = session.Close()
+		return
+	}
+	nowMillis := uint64(bindings.Clock.Now().UnixMilli())
+	if !m.admitInboundPeer(peerInfo, nowMillis, peerAddress) {
+		_ = session.Close()
+		return
+	}
+	keep = true
+	if !m.installContext(context.Background(), peerInfo.Hash(), session, true) {
+		return
+	}
+	if m.logger != nil {
+		m.logger.Info("authenticated vtls session established", "transport", "VTLS", "peer", routerHashDiagnostic(peerInfo.Hash()), "direction", "inbound")
+	}
+}
+
+func (m *VTLSManager) openOutbound(ctx context.Context, peer foundation.Hash) error {
+	m.mu.RLock()
+	if !m.started || m.ctx == nil || m.ctx.Err() != nil {
+		m.mu.RUnlock()
+		return ErrVTLSSession
+	}
+	bindings := m.bindings
+	m.mu.RUnlock()
+	if m.peers == nil {
+		return ErrVTLSSession
+	}
+	now := bindings.Clock.Now()
+	info, err := m.peers.DialRouterInfo(peer, uint64(now.UnixMilli()))
+	if err != nil {
+		return errors.Join(ErrVTLSPeer, err)
+	}
+	if !routerInfoMatchesNetwork(info, m.networkID) {
+		return ErrVTLSPeer
+	}
+	remote, err := selectVTLSAddressForNetwork(info, ntcp2AddressSelection(bindings.VTLS), m.addressPolicy)
+	if err != nil {
+		return err
+	}
+	if m.admitPeer != nil {
+		remoteAddr := &net.TCPAddr{IP: net.ParseIP(remote.host), Port: int(remote.port)}
+		request := PeerAdmission{Peer: peer, RouterInfo: info, Transport: PeerTransportVTLS, RemoteAddr: remoteAddr}
+		if admitErr := runPeerAdmission(ctx, m.admitPeer, m.reporter, ingress.BoundaryVTLSHandshake, request); admitErr != nil {
+			return errors.Join(ErrVTLSPeer, admitErr)
+		}
+	}
+	localRI, err := m.localRouterInfoBytes(bindings.LocalInfo)
+	if err != nil {
+		return err
+	}
+	dial := bindings.DialStream
+	if dial == nil {
+		dial = func(dialCtx context.Context, endpoint Endpoint) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(dialCtx, endpoint.Network, endpoint.Address)
+		}
+	}
+	conn, err := dial(ctx, Endpoint{Network: "tcp", Address: net.JoinHostPort(remote.host, strconv.Itoa(int(remote.port)))})
+	if err != nil {
+		return err
+	}
+	stopClose := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stopClose()
+	keep := false
+	defer func() {
+		if !keep {
+			_ = conn.Close()
+		}
+	}()
+
+	picked, _ := m.sniPicker.Pick(veil.SNIPickRequest{
+		Peer:        peer,
+		Transport:   veil.TransportVTLS,
+		Now:         now,
+		AllowedSNIs: remote.snis,
+	})
+	wrapped := m.establishedConn(conn)
+	session, serverRIBytes, err := dataplanevtls.ClientHandshake(ctx, wrapped, dataplanevtls.ClientConfig{
+		ServerStaticPublic: remote.static[:],
+		NetworkID:          m.networkID,
+		ShortID:            remote.shortID,
+		SNI:                picked.Host,
+		ALPN:               picked.ALPN,
+		LocalRouterInfo:    localRI,
+		Clock:              bindings.Clock.Now,
+	})
+	if err != nil {
+		if ctx.Err() == nil {
+			m.sniPicker.ReportFailure(peer, veil.TransportVTLS, picked.Host, bindings.Clock.Now())
+		}
+		return err
+	}
+	serverRI, err := foundation.NetworkDatabaseParseRouterInfo(serverRIBytes)
+	if err != nil {
+		_ = session.Close()
+		return errors.Join(ErrVTLSPeer, err)
+	}
+	valid, err := serverRI.Verify()
+	if err != nil || !valid || serverRI.Hash() != peer || !routerInfoMatchesNetwork(serverRI, m.networkID) || !hasVTLSStatic(serverRI, remote.static[:]) {
+		_ = session.Close()
+		return ErrVTLSPeer
+	}
+	if m.peers != nil {
+		_ = m.peers.AdmitRouterInfo(serverRI, uint64(bindings.Clock.Now().UnixMilli()))
+	}
+	keep = true
+	if !m.installContext(ctx, peer, session, false) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return ErrVTLSSession
+	}
+	if m.logger != nil {
+		m.logger.Info("authenticated vtls session established", "transport", "VTLS", "peer", routerHashDiagnostic(peer), "direction", "outbound", "sni", picked.Host)
+	}
+	return nil
+}
+
+// +checklocksexclude:m.mu
+func (m *VTLSManager) installContext(ctx context.Context, peer foundation.Hash, session *dataplanevtls.Session, inbound bool) bool {
+	m.mu.Lock()
+	if m.closed || m.ctx == nil || m.ctx.Err() != nil || ctx.Err() != nil {
+		m.mu.Unlock()
+		_ = session.Close()
+		return false
+	}
+	displaced := m.sessions[peer]
+	if displaced == nil {
+		if len(m.sessions) >= m.maxSessions {
+			m.mu.Unlock()
+			_ = session.Close()
+			return false
+		}
+		m.sessions[peer] = session
+		m.sessionsInbound[peer] = inbound
+		if m.metrics != nil {
+			m.metrics.IncTransportConnections()
+		}
+		m.wg.Add(1)
+		m.mu.Unlock()
+		go m.readSession(peer, session)
+		return true
+	}
+	if m.sessionsInbound[peer] == preferInboundSession(m.bindings.LocalInfo, peer) && m.sessionsInbound[peer] != inbound {
+		if len(m.drainingSessions) < vtlsMaxDrainingSessions {
+			now := m.clockNowLocked()
+			m.drainingSessions[session] = struct{}{}
+			m.wg.Add(1)
+			m.mu.Unlock()
+			retireCrossedVTLSSession(session, now)
+			go m.readSession(peer, session)
+			return false
+		}
+		m.mu.Unlock()
+		_ = session.Close()
+		return false
+	}
+	now := m.clockNowLocked()
+	m.sessions[peer] = session
+	m.sessionsInbound[peer] = inbound
+	drainDisplaced := len(m.drainingSessions) < vtlsMaxDrainingSessions
+	if drainDisplaced {
+		m.drainingSessions[displaced] = struct{}{}
+	}
+	m.wg.Add(1)
+	m.mu.Unlock()
+	go m.readSession(peer, session)
+	if drainDisplaced {
+		retireCrossedVTLSSession(displaced, now)
+	} else {
+		_ = displaced.Close()
+	}
+	return true
+}
+
+func retireCrossedVTLSSession(session *dataplanevtls.Session, now time.Time) {
+	if conn := session.Conn(); conn != nil {
+		_ = conn.SetReadDeadline(now.Add(vtlsCrossedDrainTimeout))
+		_ = conn.SetWriteDeadline(now.Add(50 * time.Millisecond))
+		_ = session.WriteFrame(dataplanevtls.FrameClose, nil)
+	}
+}
+
+func (m *VTLSManager) establishedConn(conn net.Conn) net.Conn {
+	if m.idleTimeout == 0 && m.keepalive == 0 {
+		return conn
+	}
+	idle := &ntcp2IdleConn{Conn: conn, timeout: m.idleTimeout}
+	idle.recordActivity()
+	if m.keepalive > 0 {
+		idle.nextKeepaliveNano.Store(time.Now().Add(jitteredKeepalive(m.keepalive)).UnixNano())
+	}
+	if m.idleTimeout > 0 {
+		idle.mu.Lock()
+		idle.timer = time.AfterFunc(idle.timeout, idle.expire)
+		idle.mu.Unlock()
+	}
+	return idle
+}
+
+func (m *VTLSManager) keepaliveLoop(ctx context.Context) {
+	defer m.wg.Done()
+	tickInterval := min(max(m.keepalive/4, 10*time.Millisecond), time.Second)
+	ticker := time.NewTicker(tickInterval)
+	defer ticker.Stop()
+	var snapshot []*dataplanevtls.Session
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case now := <-ticker.C:
+			m.mu.RLock()
+			snapshot = snapshot[:0]
+			for _, session := range m.sessions {
+				snapshot = append(snapshot, session)
+			}
+			m.mu.RUnlock()
+			m.sendKeepalives(ctx, now, snapshot)
+			clear(snapshot)
+		}
+	}
+}
+
+func (m *VTLSManager) sendKeepalives(ctx context.Context, now time.Time, sessions []*dataplanevtls.Session) {
+	nowNano := now.UnixNano()
+	minIdle := m.keepalive * 4 / 5
+	for _, session := range sessions {
+		tracked, ok := session.Conn().(*ntcp2IdleConn)
+		if !ok {
+			continue
+		}
+		nextNano := tracked.nextKeepaliveNano.Load()
+		if nextNano == 0 {
+			tracked.nextKeepaliveNano.Store(now.Add(jitteredKeepalive(m.keepalive)).UnixNano())
+			continue
+		}
+		if nowNano < nextNano {
+			continue
+		}
+		last := tracked.lastActivity()
+		if now.Sub(last) < minIdle {
+			tracked.nextKeepaliveNano.Store(last.Add(jitteredKeepalive(m.keepalive)).UnixNano())
+			continue
+		}
+		tracked.nextKeepaliveNano.Store(now.Add(jitteredKeepalive(m.keepalive)).UnixNano())
+		if tracked.keepaliveInFlight.Swap(true) {
+			continue
+		}
+		m.wg.Go(func() {
+			defer tracked.keepaliveInFlight.Store(false)
+			writeCtx, cancel := context.WithTimeout(ctx, vtlsKeepaliveWriteTimeout)
+			defer cancel()
+			stop := context.AfterFunc(writeCtx, func() { _ = session.Close() })
+			err := session.WriteKeepalive()
+			stopped := stop()
+			if err != nil || !stopped {
+				_ = session.Close()
+			}
+		})
+	}
+}
+
+func (m *VTLSManager) readSession(peer foundation.Hash, session *dataplanevtls.Session) {
+	defer m.wg.Done()
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			_ = ingress.Report(recovered, m.reporter, ingress.BoundaryVTLSFrame, nil)
+		}
+	}()
+	var readErr error
+	defer func() {
+		m.mu.Lock()
+		delete(m.drainingSessions, session)
+		if m.sessions[peer] == session {
+			delete(m.sessions, peer)
+			delete(m.sessionsInbound, peer)
+			if m.metrics != nil {
+				m.metrics.IncTransportDisconnections()
+			}
+			if m.logger != nil {
+				m.logger.Debug("vtls session removed", "peer", routerHashDiagnostic(peer), "error", readErr)
+			}
+		}
+		m.mu.Unlock()
+		_ = session.Close()
+	}()
+	for {
+		frameType, payload, err := session.ReadFrame()
+		if err != nil {
+			readErr = err
+			return
+		}
+		if m.metrics != nil {
+			m.metrics.AddTransportReceivedBytes(uint64(len(payload)))
+		}
+		switch frameType {
+		case dataplanevtls.FrameI2NP:
+			if !m.handleVTLSI2NP(peer, payload) {
+				readErr = errVTLSFrameRejected
+				return
+			}
+		case dataplanevtls.FrameRouterInfo:
+			if !m.handleVTLSRouterInfo(peer, payload) {
+				readErr = errVTLSFrameRejected
+				return
+			}
+		case dataplanevtls.FrameKeepalive:
+			// No-op keepalive frame.
+		case dataplanevtls.FrameClose:
+			return
+		default:
+			readErr = errVTLSFrameRejected
+			return
+		}
+	}
+}
+
+func (m *VTLSManager) handleVTLSI2NP(peer foundation.Hash, data []byte) bool {
+	message, err := decodeNTCP2I2NP(data)
+	if err != nil {
+		return false
+	}
+	bindings := m.currentBindings()
+	nowMillis := uint64(bindings.Clock.Now().UnixMilli())
+	var handleErr error
+	switch {
+	case bindings.HandleI2NPFrom != nil:
+		handleErr = bindings.HandleI2NPFrom(peer, message, nowMillis, false)
+	case bindings.HandleI2NP == nil:
+		handleErr = ErrVTLSSession
+	default:
+		handleErr = bindings.HandleI2NP(message, nowMillis, false)
+	}
+	if handleErr != nil && m.logger != nil {
+		m.logger.Debug("authenticated I2NP handler rejected VTLS frame",
+			"peer", routerHashDiagnostic(peer), "message_type", message.Header.Type, "message_id", message.Header.ID, "error", handleErr)
+	}
+	return true
+}
+
+func (m *VTLSManager) handleVTLSRouterInfo(peer foundation.Hash, data []byte) bool {
+	info, err := foundation.NetworkDatabaseParseRouterInfo(data)
+	if err != nil || info.Hash() != peer || !routerInfoMatchesNetwork(info, m.networkID) {
+		return false
+	}
+	valid, err := info.Verify()
+	if err != nil || !valid {
+		return false
+	}
+	if m.peers == nil {
+		return true
+	}
+	bindings := m.currentBindings()
+	return m.peers.AdmitRouterInfo(info, uint64(bindings.Clock.Now().UnixMilli())) == nil
+}
+
+func (m *VTLSManager) admitInboundPeer(peer foundation.NetworkDatabaseRouterInfo, nowMillis uint64, remote net.Addr) bool {
+	if m.peers == nil || !routerInfoMatchesNetwork(peer, m.networkID) {
+		return false
+	}
+	m.mu.RLock()
+	ctx := m.ctx
+	m.mu.RUnlock()
+	request := PeerAdmission{Peer: peer.Hash(), RouterInfo: peer, Transport: PeerTransportVTLS, Inbound: true, RemoteAddr: remote}
+	if admitErr := runPeerAdmission(ctx, m.admitPeer, m.reporter, ingress.BoundaryVTLSHandshake, request); admitErr != nil {
+		if m.logger != nil {
+			m.logger.Warn("transport session denied", "transport", "VTLS", "peer", routerHashDiagnostic(peer.Hash()), "direction", "inbound", "error", admitErr)
+		}
+		return false
+	}
+	return m.peers.AdmitRouterInfo(peer, nowMillis) == nil
+}
+
+func (m *VTLSManager) localRouterInfoBytes(local TransportLocalInfo) ([]byte, error) {
+	if local == nil {
+		return nil, ErrVTLSManagerConfig
+	}
+	info := local.Snapshot()
+	if len(info.Bytes()) == 0 || !routerInfoMatchesNetwork(info, m.networkID) {
+		return nil, ErrVTLSManagerConfig
+	}
+	valid, err := info.Verify()
+	if err != nil || !valid {
+		return nil, ErrVTLSManagerConfig
+	}
+	return append([]byte(nil), info.Bytes()...), nil
+}
+
+// +checklocksexclude:m.mu
+func (m *VTLSManager) session(peer foundation.Hash) *dataplanevtls.Session {
+	m.mu.RLock()
+	session := m.sessions[peer]
+	m.mu.RUnlock()
+	return session
+}
+
+// +checklocksexclude:m.mu
+func (m *VTLSManager) currentBindings() TransportBindings {
+	m.mu.RLock()
+	bindings := m.bindings
+	m.mu.RUnlock()
+	return bindings
+}
+
+// +checklocksexclude:m.mu
+func (m *VTLSManager) contextErr() error {
+	m.mu.RLock()
+	ctx := m.ctx
+	m.mu.RUnlock()
+	if ctx == nil {
+		return ErrVTLSSession
+	}
+	return ctx.Err()
+}
+
+// +checklocks:m.mu
+func (m *VTLSManager) clockNowLocked() time.Time {
+	if m.bindings.Clock != nil {
+		return m.bindings.Clock.Now()
+	}
+	return time.Now()
+}
+
+// +checklocksexclude:m.mu
+func (m *VTLSManager) recordError(err error) {
+	m.mu.Lock()
+	if m.err == nil {
+		m.err = err
+	}
+	m.mu.Unlock()
+}
+
+type veilAddress struct {
+	host    string
+	port    uint16
+	static  [32]byte
+	shortID [veil.ShortIDSize]byte
+	snis    []string
+}
+
+func selectVeilAddressForNetwork(info foundation.NetworkDatabaseRouterInfo, style []byte, mode ntcp2AddressMode, policy dialAddressPolicy, notFoundErr error) (veilAddress, error) {
+	var fallback veilAddress
+	found := false
+	addresses := info.Addresses()
+	for {
+		address, ok, err := addresses.Next()
+		if err != nil {
+			return veilAddress{}, err
+		}
+		if !ok {
+			if found && mode != ntcp2AddressRequireIPv4 {
+				return fallback, nil
+			}
+			return veilAddress{}, notFoundErr
+		}
+		if !bytes.Equal(address.TransportStyle, style) {
+			continue
+		}
+		selected, ok := parseVeilAddressOptions(address.Options, policy)
+		if !ok {
+			continue
+		}
+		if !found {
+			fallback, found = selected, true
+		}
+		ip, _ := netip.ParseAddr(selected.host)
+		if mode == ntcp2AddressAny || ip.Unmap().Is4() {
+			return selected, nil
+		}
+	}
+}
+
+func parseVeilAddressOptions(mapping foundation.Mapping, policy dialAddressPolicy) (veilAddress, bool) {
+	var host, port, pk, sid, sni, version string
+	options := mapping.Iterator()
+	for {
+		name, value, ok, err := options.Next()
+		if err != nil || !ok {
+			break
+		}
+		switch string(name) {
+		case "host":
+			host = string(value)
+		case "port":
+			port = string(value)
+		case "pk":
+			pk = string(value)
+		case "sid":
+			sid = string(value)
+		case "sni":
+			sni = string(value)
+		case "v":
+			version = string(value)
+		}
+	}
+	portNumber, err := strconv.ParseUint(port, 10, 16)
+	ip, ipErr := netip.ParseAddr(host)
+	if err != nil || ipErr != nil || portNumber == 0 || !supportsVeilVersion(version) || !policy.allows(ip) {
+		return veilAddress{}, false
+	}
+	staticKey, staticErr := foundation.DecodeI2PBase64([]byte(pk))
+	if staticErr != nil || len(staticKey) != 32 {
+		return veilAddress{}, false
+	}
+	var parsed veilAddress
+	parsed.host = host
+	parsed.port = uint16(portNumber)
+	copy(parsed.static[:], staticKey)
+	if sid != "" {
+		rawSID, sidErr := hex.DecodeString(strings.TrimSpace(sid))
+		if sidErr != nil || len(rawSID) > veil.ShortIDSize {
+			return veilAddress{}, false
+		}
+		copy(parsed.shortID[:], rawSID)
+	}
+	if sni != "" {
+		for item := range strings.SplitSeq(sni, ",") {
+			if trimmed := strings.ToLower(strings.TrimSpace(item)); trimmed != "" {
+				parsed.snis = append(parsed.snis, trimmed)
+			}
+		}
+	}
+	return parsed, true
+}
+
+func selectVTLSAddress(info foundation.NetworkDatabaseRouterInfo) (veilAddress, error) {
+	return selectVeilAddressForNetwork(info, []byte("VTLS"), ntcp2AddressAny, dialAnyAddress, ErrVTLSPeer)
+}
+
+func selectVTLSAddressForNetwork(info foundation.NetworkDatabaseRouterInfo, mode ntcp2AddressMode, policy dialAddressPolicy) (veilAddress, error) {
+	return selectVeilAddressForNetwork(info, []byte("VTLS"), mode, policy, ErrVTLSPeer)
+}
+
+func hasVeilStatic(info foundation.NetworkDatabaseRouterInfo, style, static []byte) bool {
+	addresses := info.Addresses()
+	for {
+		address, ok, err := addresses.Next()
+		if err != nil || !ok {
+			return false
+		}
+		if !bytes.Equal(address.TransportStyle, style) {
+			continue
+		}
+		var key []byte
+		version := ""
+		options := address.Options.Iterator()
+		for {
+			name, value, ok, err := options.Next()
+			if err != nil || !ok {
+				break
+			}
+			switch string(name) {
+			case "pk":
+				key = value
+			case "v":
+				version = string(value)
+			}
+		}
+		decoded, err := foundation.DecodeI2PBase64(key)
+		if err == nil && len(decoded) == 32 && bytes.Equal(decoded, static) && supportsVeilVersion(version) {
+			return true
+		}
+	}
+}
+
+func hasVeilLocalAddress(info foundation.NetworkDatabaseRouterInfo, style, static []byte) bool {
+	addresses := info.Addresses()
+	for {
+		address, ok, err := addresses.Next()
+		if err != nil || !ok {
+			return false
+		}
+		if !bytes.Equal(address.TransportStyle, style) {
+			continue
+		}
+		var host, port, key, version []byte
+		options := address.Options.Iterator()
+		for {
+			name, value, ok, err := options.Next()
+			if err != nil || !ok {
+				break
+			}
+			switch string(name) {
+			case "host":
+				host = value
+			case "port":
+				port = value
+			case "pk":
+				key = value
+			case "v":
+				version = value
+			}
+		}
+		if !supportsVeilVersion(string(version)) || len(host) == 0 != (len(port) == 0) {
+			continue
+		}
+		if len(port) != 0 {
+			portNumber, err := strconv.ParseUint(string(port), 10, 16)
+			if err != nil || portNumber == 0 {
+				continue
+			}
+		}
+		decoded, err := foundation.DecodeI2PBase64(key)
+		if err == nil && len(decoded) == 32 && bytes.Equal(decoded, static) {
+			return true
+		}
+	}
+}
+
+func hasVTLSStatic(info foundation.NetworkDatabaseRouterInfo, static []byte) bool {
+	return hasVeilStatic(info, []byte("VTLS"), static)
+}
+
+func hasVTLSLocalAddress(info foundation.NetworkDatabaseRouterInfo, static []byte) bool {
+	return hasVeilLocalAddress(info, []byte("VTLS"), static)
+}
+
+func supportsVeilVersion(version string) bool {
+	for part := range strings.SplitSeq(version, ",") {
+		if strings.TrimSpace(part) == "1" {
+			return true
+		}
+	}
+	return false
+}
+
+// VTLSPeerCapable reports whether info advertises a valid, non-expired VTLS v1
+// address on a non-public network (netId != 2).
+func VTLSPeerCapable(info foundation.NetworkDatabaseRouterInfo, nowMillis uint64) bool {
+	if routerInfoMatchesNetwork(info, vtlsPublicNetworkID) {
+		return false
+	}
+	if _, err := selectVTLSAddress(info); err != nil {
+		return false
+	}
+	return hasCurrentTransportAddress(info, nowMillis, []byte("VTLS"), []byte("VTLS"))
+}

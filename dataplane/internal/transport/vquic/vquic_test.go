@@ -1,0 +1,315 @@
+package vquic
+
+import (
+	"bytes"
+	"crypto/rand"
+	"errors"
+	"net"
+	"net/netip"
+	"testing"
+	"time"
+
+	"gosuda.org/ivnp/dataplane/internal/transport/veil"
+)
+
+func TestVQUICInitialRFC9001ComplianceAndFullHandshakeWithKeyPhase(t *testing.T) {
+	serverStatic, err := veil.GenerateX25519Key()
+	if err != nil {
+		t.Fatal(err)
+	}
+	shortID, err := veil.ParseShortID("cafe0102")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(1_750_000_000, 0).UTC()
+	clock := func() time.Time { return now }
+	clientRI := bytes.Repeat([]byte("C"), 400)
+	serverRI := bytes.Repeat([]byte("S"), 400)
+
+	clientHS, clientInitial, err := BuildClientInitial(ClientConfig{
+		ServerStaticPublic: serverStatic.PublicKey().Bytes(),
+		NetworkID:          77,
+		ShortID:            shortID,
+		SNI:                "fonts.gstatic.com",
+		LocalRouterInfo:    clientRI,
+		Clock:              clock,
+	})
+	if err != nil {
+		t.Fatalf("BuildClientInitial: %v", err)
+	}
+	defer clientHS.Wipe()
+
+	// Verify strict RFC 9000 / RFC 9001 wire compliance on the raw Initial datagram.
+	if len(clientInitial) < MinInitialBytes {
+		t.Fatalf("client Initial length = %d, want >= %d", len(clientInitial), MinInitialBytes)
+	}
+	pktType, version, dcid, scid, ok := PeekLongHeader(clientInitial)
+	if !ok || pktType != PacketTypeInitial || version != QUICVersion1 || len(dcid) != ConnIDLen || len(scid) != ConnIDLen {
+		t.Fatalf("LongHeader = ok:%t type:%d ver:%#x dcid:%d scid:%d", ok, pktType, version, len(dcid), len(scid))
+	}
+	// Public RFC 9001 Initial keys must decrypt ClientHello and show empty legacy_session_id (Section 8.4).
+	pubClientInit, _, err := DeriveInitialCiphers(dcid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pubClientInit.Wipe()
+	_, _, _, _, decryptedInit, _, err := OpenLongHeaderPacket(clientInitial, pubClientInit)
+	if err != nil {
+		t.Fatalf("RFC 9001 public Initial decrypt failed: %v", err)
+	}
+	chBytes, err := ExtractCryptoData(decryptedInit)
+	if err != nil {
+		t.Fatalf("ExtractCryptoData: %v", err)
+	}
+	parsedCH, err := veil.ParseClientHello(chBytes)
+	if err != nil {
+		t.Fatalf("ParseClientHello: %v", err)
+	}
+	if len(parsedCH.LegacySessionID) != 0 {
+		t.Fatalf("QUIC ClientHello legacy_session_id len = %d, want 0 (RFC 9001 Section 8.4)", len(parsedCH.LegacySessionID))
+	}
+	if parsedCH.SNI != "fonts.gstatic.com" || len(parsedCH.QUICTransportParams) == 0 {
+		t.Fatalf("QUIC ClientHello SNI=%q transportParams=%d", parsedCH.SNI, len(parsedCH.QUICTransportParams))
+	}
+
+	// Server accepts Client Initial and sends coalesced Initial + Handshake.
+	replay := veil.NewReplayRing()
+	serverCfg := ServerConfig{
+		StaticPrivate:   serverStatic.Bytes(),
+		NetworkID:       77,
+		ShortID:         shortID,
+		AllowedSNIs:     []string{"fonts.gstatic.com"},
+		LocalRouterInfo: serverRI,
+		Replay:          replay,
+		Clock:           clock,
+	}
+	serverHS, serverFlight, sni, err := AcceptClientInitial(clientInitial, serverCfg)
+	if err != nil {
+		t.Fatalf("AcceptClientInitial: %v", err)
+	}
+	defer serverHS.Wipe()
+	defer serverHS.Client1RTT.Wipe()
+	defer serverHS.Server1RTT.Wipe()
+	if sni != "fonts.gstatic.com" {
+		t.Fatalf("parsed SNI = %q, want fonts.gstatic.com", sni)
+	}
+
+	// Replaying the exact same Initial must trigger ErrFallbackProbe.
+	if _, _, _, replayErr := AcceptClientInitial(clientInitial, serverCfg); !errors.Is(replayErr, ErrFallbackProbe) {
+		t.Fatalf("replayed Initial err = %v, want ErrFallbackProbe", replayErr)
+	}
+
+	// Client validates coalesced server flight and produces Handshake(Finished) + 1-RTT(RouterInfo).
+	clientFin, clientSend1RTT, clientRecv1RTT, peerDCID, err := clientHS.ProcessServerFlight(serverFlight)
+	if err != nil {
+		t.Fatalf("ProcessServerFlight: %v", err)
+	}
+	defer clientSend1RTT.Wipe()
+	defer clientRecv1RTT.Wipe()
+
+	serverReply, gotClientRI, err := serverHS.ProcessClientFinished(clientFin)
+	if err != nil {
+		t.Fatalf("ProcessClientFinished: %v", err)
+	}
+	if !bytes.Equal(gotClientRI, clientRI) {
+		t.Fatal("server received mismatched client RouterInfo")
+	}
+
+	// Client opens server's 1-RTT reply containing RouterInfo + ACK.
+	_, _, _, replyPlain, err := OpenShortHeaderPacket(serverReply, clientRecv1RTT, func(bool) *PacketCipher { return clientRecv1RTT }, 0)
+	if err != nil {
+		t.Fatalf("client open server 1-RTT reply: %v", err)
+	}
+	replyFrames, err := ParseFrames(replyPlain)
+	if err != nil || !replyFrames.HasACK || len(replyFrames.RouterInfos) != 1 || !bytes.Equal(replyFrames.RouterInfos[0], serverRI) {
+		t.Fatalf("server 1-RTT reply frames = %+v err=%v", replyFrames, err)
+	}
+
+	// Test 1-RTT I2NP delivery + RFC 9001 Key Phase update (0 -> 1) mid-session!
+	nextClientSend, err := clientSend1RTT.NextKeyPhase()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nextClientSend.Wipe()
+	nextServerRecv, err := serverHS.Client1RTT.NextKeyPhase()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nextServerRecv.Wipe()
+
+	payload := AppendI2NPFrame(nil, I2NPChunk{
+		MsgID:    42,
+		TotalLen: 15,
+		Offset:   0,
+		Data:     []byte("vquic-key-phase"),
+	})
+	pkt1, err := BuildShortHeaderPacket(peerDCID, 1, true, payload, nextClientSend)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotDCID, gotPN, gotKP, gotPlain, err := OpenShortHeaderPacket(pkt1, serverHS.Client1RTT, func(kp bool) *PacketCipher {
+		if kp == nextServerRecv.KeyPhase() {
+			return nextServerRecv
+		}
+		return serverHS.Client1RTT
+	}, 0)
+	if err != nil || gotDCID != peerDCID || gotPN != 1 || !gotKP {
+		t.Fatalf("KeyPhase 1-RTT open: dcidMatch=%t pn=%d kp=%t err=%v", gotDCID == peerDCID, gotPN, gotKP, err)
+	}
+	frames, err := ParseFrames(gotPlain)
+	if err != nil || len(frames.I2NPChunks) != 1 || string(frames.I2NPChunks[0].Data) != "vquic-key-phase" {
+		t.Fatalf("KeyPhase I2NP frames = %+v err=%v", frames, err)
+	}
+}
+
+func TestVQUICRejectsTamperedDCIDNonEmptySessionIDAndForwardsFallbackProbe(t *testing.T) {
+	serverStatic, err := veil.GenerateX25519Key()
+	if err != nil {
+		t.Fatal(err)
+	}
+	shortID, err := veil.ParseShortID("11223344")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(1_750_000_000, 0).UTC()
+	serverCfg := ServerConfig{
+		StaticPrivate:   serverStatic.Bytes(),
+		NetworkID:       77,
+		ShortID:         shortID,
+		LocalRouterInfo: []byte("server-ri"),
+		Replay:          veil.NewReplayRing(),
+		Clock:           func() time.Time { return now },
+	}
+
+	// 1. Forge an Initial with a non-empty legacy_session_id (violates RFC 9001 Section 8.4).
+	var fakeDCID [ConnIDLen]byte
+	var fakeRand, fakeKey, fakeSess [32]byte
+	_, _ = rand.Read(fakeDCID[:])
+	_, _ = rand.Read(fakeRand[:])
+	_, _ = rand.Read(fakeKey[:])
+	_, _ = rand.Read(fakeSess[:])
+	badCH, err := veil.BuildClientHello(veil.ClientHelloParams{
+		SNI:             "fonts.gstatic.com",
+		ALPN:            []string{"h3"},
+		Random:          fakeRand,
+		LegacySessionID: fakeSess[:],
+		KeyShareX25519:  fakeKey,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cInit, _, err := DeriveInitialCiphers(fakeDCID[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cInit.Wipe()
+	probeDatagram, err := BuildLongHeaderPacket(PacketTypeInitial, fakeDCID[:], nil, nil, 0, AppendCryptoFrame(nil, 0, badCH), cInit, MinInitialBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, acceptErr := AcceptClientInitial(probeDatagram, serverCfg); !errors.Is(acceptErr, ErrFallbackProbe) {
+		t.Fatalf("non-empty legacy_session_id err = %v, want ErrFallbackProbe", acceptErr)
+	}
+
+	// 1b. Re-encrypting a valid ClientHello under a tampered DCID must also fail auth binding.
+	validHS, validInitial, err := BuildClientInitial(ClientConfig{
+		ServerStaticPublic: serverStatic.PublicKey().Bytes(),
+		NetworkID:          77,
+		ShortID:            shortID,
+		SNI:                "fonts.gstatic.com",
+		LocalRouterInfo:    []byte("client-ri"),
+		Clock:              func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer validHS.Wipe()
+	_, _, origDCID, origSCID, ok := PeekLongHeader(validInitial)
+	if !ok {
+		t.Fatal("PeekLongHeader failed on valid Initial")
+	}
+	origInitCipher, _, err := DeriveInitialCiphers(origDCID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer origInitCipher.Wipe()
+	_, _, _, _, origPlain, _, err := OpenLongHeaderPacket(validInitial, origInitCipher)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tamperedDCID := append([]byte(nil), origDCID...)
+	tamperedDCID[0] ^= 0xff
+	tamperedCipher, _, err := DeriveInitialCiphers(tamperedDCID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tamperedCipher.Wipe()
+	tamperedInitial, err := BuildLongHeaderPacket(PacketTypeInitial, tamperedDCID, origSCID, nil, 0, origPlain, tamperedCipher, MinInitialBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, tamperErr := AcceptClientInitial(tamperedInitial, serverCfg); !errors.Is(tamperErr, ErrFallbackProbe) {
+		t.Fatalf("DCID-tampered Initial err = %v, want ErrFallbackProbe", tamperErr)
+	}
+
+	// 2. UDP fallback proxy relays unauthenticated probe datagram verbatim to mock HTTP/3 target.
+	mockTarget, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mockTarget.Close()
+	const mockReply = "mock-http3-initial-response"
+	go func() {
+		buf := make([]byte, 2048)
+		n, remote, readErr := mockTarget.ReadFromUDP(buf)
+		if readErr == nil && bytes.Equal(buf[:n], probeDatagram) {
+			_, _ = mockTarget.WriteToUDP([]byte(mockReply), remote)
+		}
+	}()
+
+	proxy := NewUDPFallbackProxy(8, 2*time.Second, nil)
+	defer proxy.Close()
+	gotReply := make(chan []byte, 1)
+	src := netip.MustParseAddrPort("198.51.100.5:41234")
+	if err := proxy.Forward(t.Context(), src, mockTarget.LocalAddr().String(), probeDatagram, func(to netip.AddrPort, resp []byte) {
+		if to == src {
+			gotReply <- resp
+		}
+	}); err != nil {
+		t.Fatalf("UDPFallbackProxy.Forward: %v", err)
+	}
+	select {
+	case resp := <-gotReply:
+		if string(resp) != mockReply {
+			t.Fatalf("UDP fallback reply = %q, want %q", string(resp), mockReply)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for UDP fallback reply")
+	}
+}
+
+func BenchmarkVQUICShortHeaderSeal(b *testing.B) {
+	var secret [32]byte
+	for i := range secret {
+		secret[i] = byte(i + 1)
+	}
+	cipher, err := NewChaChaPacketCipher(secret, false)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer cipher.Wipe()
+	var dcid [ConnIDLen]byte
+	payload := AppendI2NPFrame(nil, I2NPChunk{
+		MsgID:    7,
+		TotalLen: 1024,
+		Offset:   0,
+		Data:     make([]byte, 1024),
+	})
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := range b.N {
+		if _, err := BuildShortHeaderPacket(dcid, uint64(i), false, payload, cipher); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

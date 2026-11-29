@@ -34,7 +34,9 @@ type ReseedServer struct {
 	certPEM []byte
 	// +checklocks:mu
 	pubKeyPEM []byte
-	handler   http.Handler
+	// +checklocks:mu
+	dedicatedPkgs map[uint8]*ReseedPackage
+	handler       http.Handler
 }
 
 type StatsResponse = DetailedStatsResponse
@@ -44,14 +46,16 @@ func NewReseedServer(cfg ServerConfig, store *PeerStore) *ReseedServer {
 		cfg.CacheDuration = 10 * time.Minute
 	}
 	s := &ReseedServer{
-		cfg:       cfg,
-		store:     store,
-		startedAt: time.Now(),
+		cfg:           cfg,
+		store:         store,
+		startedAt:     time.Now(),
+		dedicatedPkgs: make(map[uint8]*ReseedPackage),
 	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", s.handleRoot)
 	mux.HandleFunc("/i2pseeds.su3", s.handleSU3)
+	mux.HandleFunc("/net/", s.handleDedicatedPath)
 	mux.HandleFunc("/reseed-rsa.crt", s.handleCert)
 	mux.HandleFunc("/reseed.crt", s.handleCert)
 	mux.HandleFunc("/reseed-rsa.pub.pem", s.handlePubKey)
@@ -64,6 +68,22 @@ func NewReseedServer(cfg ServerConfig, store *PeerStore) *ReseedServer {
 
 func (s *ReseedServer) UpdatePackage(pkg ReseedPackage) {
 	s.pkg.Store(&pkg)
+}
+
+// RegisterDedicatedPackage installs a signed SU3 reseed archive for a dedicated
+// IVNP network (netID != 0, netID != 2, netID != primary). Dedicated archives
+// are served on /i2pseeds.su3?netid=<id> and /net/<id>/i2pseeds.su3 while
+// remaining completely invisible to /, /stats, /health, and public netId=2.
+func (s *ReseedServer) RegisterDedicatedPackage(netID uint8, pkg ReseedPackage) error {
+	if netID == 0 || netID == 2 || netID == s.cfg.NetworkID {
+		return errInvalidDedicatedNetID
+	}
+	copied := pkg
+	copied.SU3Data = append([]byte(nil), pkg.SU3Data...)
+	s.mu.Lock()
+	s.dedicatedPkgs[netID] = &copied
+	s.mu.Unlock()
+	return nil
 }
 
 // SetSigningMaterial installs the reseed certificate and public key after
@@ -93,18 +113,80 @@ func (s *ReseedServer) handleRoot(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *ReseedServer) handleSU3(w http.ResponseWriter, r *http.Request) {
-	if !s.validateNetID(w, r) {
+	q := r.URL.Query().Get("netid")
+	if q == "" {
+		s.servePackage(w, r, s.pkg.Load(), false)
 		return
 	}
-	pkg := s.pkg.Load()
+	id, err := strconv.ParseUint(q, 10, 8)
+	if err != nil {
+		http.Error(w, "invalid or unsupported network ID", http.StatusBadRequest)
+		return
+	}
+	netID := uint8(id)
+	if netID == s.cfg.NetworkID {
+		s.servePackage(w, r, s.pkg.Load(), false)
+		return
+	}
+	pkg := s.dedicatedPackage(netID)
+	if pkg == nil {
+		http.Error(w, "invalid or unsupported network ID", http.StatusBadRequest)
+		return
+	}
+	s.servePackage(w, r, pkg, true)
+}
+
+func (s *ReseedServer) handleDedicatedPath(w http.ResponseWriter, r *http.Request) {
+	// Expected path: /net/<netid>/i2pseeds.su3
+	trimmed := strings.TrimPrefix(r.URL.Path, "/net/")
+	parts := strings.Split(trimmed, "/")
+	if len(parts) != 2 || parts[1] != "i2pseeds.su3" {
+		http.NotFound(w, r)
+		return
+	}
+	id, err := strconv.ParseUint(parts[0], 10, 8)
+	if err != nil {
+		http.Error(w, "invalid or unsupported network ID", http.StatusBadRequest)
+		return
+	}
+	netID := uint8(id)
+	if q := r.URL.Query().Get("netid"); q != "" {
+		qid, qerr := strconv.ParseUint(q, 10, 8)
+		if qerr != nil || uint8(qid) != netID {
+			http.Error(w, "invalid or unsupported network ID", http.StatusBadRequest)
+			return
+		}
+	}
+	pkg := s.dedicatedPackage(netID)
+	if pkg == nil {
+		http.Error(w, "invalid or unsupported network ID", http.StatusBadRequest)
+		return
+	}
+	s.servePackage(w, r, pkg, true)
+}
+
+func (s *ReseedServer) dedicatedPackage(netID uint8) *ReseedPackage {
+	if netID == 0 || netID == 2 || netID == s.cfg.NetworkID {
+		return nil
+	}
+	s.mu.RLock()
+	pkg := s.dedicatedPkgs[netID]
+	s.mu.RUnlock()
+	return pkg
+}
+
+func (s *ReseedServer) servePackage(w http.ResponseWriter, r *http.Request, pkg *ReseedPackage, private bool) {
 	if pkg == nil || len(pkg.SU3Data) == 0 {
 		http.Error(w, "reseed archive not ready", http.StatusServiceUnavailable)
 		return
 	}
-
+	cacheScope := "public"
+	if private {
+		cacheScope = "private"
+	}
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Content-Disposition", `attachment; filename="i2pseeds.su3"`)
-	w.Header().Set("Cache-Control", fmt.Sprintf("public, max-age=%d", int(s.cfg.CacheDuration.Seconds())))
+	w.Header().Set("Cache-Control", fmt.Sprintf("%s, max-age=%d", cacheScope, int(s.cfg.CacheDuration.Seconds())))
 	w.Header().Set("ETag", pkg.ETag)
 
 	if match := r.Header.Get("If-None-Match"); match != "" && match == pkg.ETag {
@@ -114,19 +196,6 @@ func (s *ReseedServer) handleSU3(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Length", strconv.Itoa(len(pkg.SU3Data)))
 	_, _ = w.Write(pkg.SU3Data)
-}
-
-func (s *ReseedServer) validateNetID(w http.ResponseWriter, r *http.Request) bool {
-	q := r.URL.Query().Get("netid")
-	if q == "" {
-		return true // Allow default
-	}
-	id, err := strconv.ParseUint(q, 10, 8)
-	if err != nil || uint8(id) != s.cfg.NetworkID {
-		http.Error(w, "invalid or unsupported network ID", http.StatusBadRequest)
-		return false
-	}
-	return true
 }
 
 func (s *ReseedServer) handleHealth(w http.ResponseWriter, _ *http.Request) {

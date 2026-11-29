@@ -72,6 +72,8 @@ type PeerRecord struct {
 	UDPPorts    []uint16        `json:"udp_ports,omitempty"`
 	HasNTCP2    bool            `json:"has_ntcp2"`
 	HasSSU2     bool            `json:"has_ssu2"`
+	HasVTLS     bool            `json:"has_vtls,omitempty"`
+	HasVQUIC    bool            `json:"has_vquic,omitempty"`
 	Stats       PeerStats       `json:"stats"`
 	Score       float64         `json:"score"`
 }

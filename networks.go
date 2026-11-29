@@ -39,6 +39,34 @@ type (
 const (
 	PeerTransportNTCP2 = dataplane.RouterPeerTransportNTCP2
 	PeerTransportSSU2  = dataplane.RouterPeerTransportSSU2
+	PeerTransportVTLS  = dataplane.RouterPeerTransportVTLS
+	PeerTransportVQUIC = dataplane.RouterPeerTransportVQUIC
+)
+
+type (
+	VeilTransportKind = dataplane.VeilTransportKind
+	SNICategory       = dataplane.VeilSNICategory
+	SNIProfile        = dataplane.VeilSNIProfile
+	SNIPickRequest    = dataplane.VeilSNIPickRequest
+	SNIPickerConfig   = dataplane.VeilSNIPickerConfig
+	SNIPicker         = dataplane.VeilSNIPicker
+)
+
+const (
+	VeilTransportVTLS      = dataplane.VeilTransportVTLS
+	VeilTransportVQUIC     = dataplane.VeilTransportVQUIC
+	SNICategoryAppleMedia  = dataplane.VeilSNICategoryAppleMedia
+	SNICategoryAppleUpdate = dataplane.VeilSNICategoryAppleUpdate
+	SNICategoryGooglePlay  = dataplane.VeilSNICategoryGooglePlay
+	SNICategoryWebAssets   = dataplane.VeilSNICategoryWebAssets
+	SNICategoryInfra       = dataplane.VeilSNICategoryInfra
+)
+
+var (
+	DefaultSNIDatabase = dataplane.VeilDefaultSNIDatabase
+	LookupSNIProfile   = dataplane.VeilLookupSNIProfile
+	PickSNI            = dataplane.VeilPickSNI
+	NewSNIPicker       = dataplane.VeilNewSNIPicker
 )
 
 // ErrPeerDenied is the sentinel marking admission denials: every transport
@@ -224,6 +252,8 @@ type NetworkConfig struct {
 	Profile NetworkProfile
 	NTCP2   TransportConfig
 	SSU2    TransportConfig
+	VTLS    VeilTransportConfig
+	VQUIC   VeilTransportConfig
 	// Bootstrap seeds this context's NetDB via reseed URLs or literal
 	// RouterInfos for the dedicated network.
 	Bootstrap   BootstrapConfig
@@ -307,6 +337,18 @@ func WithOutboundOnly() NetworkOption {
 			c.SSU2.Bind = netip.AddrPort{}
 			c.SSU2.Advertised = netip.AddrPort{}
 			c.SSU2.Keepalive = cmp.Or(c.SSU2.Keepalive, 22*time.Second)
+		}
+		if c.VTLS.Enabled {
+			c.VTLS.OutboundOnly = true
+			c.VTLS.Bind = netip.AddrPort{}
+			c.VTLS.Advertised = netip.AddrPort{}
+			c.VTLS.Keepalive = cmp.Or(c.VTLS.Keepalive, 45*time.Second)
+		}
+		if c.VQUIC.Enabled {
+			c.VQUIC.OutboundOnly = true
+			c.VQUIC.Bind = netip.AddrPort{}
+			c.VQUIC.Advertised = netip.AddrPort{}
+			c.VQUIC.Keepalive = cmp.Or(c.VQUIC.Keepalive, 22*time.Second)
 		}
 	}
 }
@@ -450,6 +492,47 @@ func WithTransportNTCP2(cfg TransportConfig) NetworkOption {
 // WithTransportSSU2 configures the SSU2 transport.
 func WithTransportSSU2(cfg TransportConfig) NetworkOption {
 	return func(c *NetworkConfig) { c.SSU2 = cfg }
+}
+
+// WithDisableNTCP2 disables NTCP2 on this network context (for example when
+// running a dedicated network strictly over VTLS or VQUIC).
+func WithDisableNTCP2() NetworkOption {
+	return func(c *NetworkConfig) { c.NTCP2 = TransportConfig{} }
+}
+
+// WithDisableSSU2 disables SSU2 on this network context.
+func WithDisableSSU2() NetworkOption {
+	return func(c *NetworkConfig) { c.SSU2 = TransportConfig{} }
+}
+
+// WithVTLS configures the dedicated-network VTLS (TCP TLS 1.3) transport.
+// Zero MaxSessions/IdleTimeout/Bind fields receive sensible defaults when Enabled.
+func WithVTLS(cfg VeilTransportConfig) NetworkOption {
+	return func(c *NetworkConfig) {
+		if cfg.Enabled {
+			cfg.MaxSessions = cmp.Or(cfg.MaxSessions, 256)
+			cfg.IdleTimeout = cmp.Or(cfg.IdleTimeout, 10*time.Minute)
+			if !cfg.OutboundOnly && !cfg.Bind.IsValid() {
+				cfg.Bind = netip.AddrPortFrom(netip.IPv4Unspecified(), 0)
+			}
+		}
+		c.VTLS = cfg
+	}
+}
+
+// WithVQUIC configures the dedicated-network VQUIC (UDP QUIC v1) transport.
+// Zero MaxSessions/IdleTimeout/Bind fields receive sensible defaults when Enabled.
+func WithVQUIC(cfg VeilTransportConfig) NetworkOption {
+	return func(c *NetworkConfig) {
+		if cfg.Enabled {
+			cfg.MaxSessions = cmp.Or(cfg.MaxSessions, 256)
+			cfg.IdleTimeout = cmp.Or(cfg.IdleTimeout, 10*time.Minute)
+			if !cfg.OutboundOnly && !cfg.Bind.IsValid() {
+				cfg.Bind = netip.AddrPortFrom(netip.IPv4Unspecified(), 0)
+			}
+		}
+		c.VQUIC = cfg
+	}
 }
 
 // DefaultI2PNetwork returns the official I2P network entry: netId 2, NTCP2 and
@@ -641,21 +724,27 @@ func networkPlan(cfg RouterConfig) ([]NetworkConfig, string, error) {
 		default:
 			return nil, "", invalidConfig(field + ".Profile")
 		}
-		if !networks[i].NTCP2.Enabled && !networks[i].SSU2.Enabled {
+		if !networks[i].NTCP2.Enabled && !networks[i].SSU2.Enabled && !networks[i].VTLS.Enabled && !networks[i].VQUIC.Enabled {
 			return nil, "", invalidConfig(field + ".NTCP2.Enabled")
 		}
+		resolvedProfile := cmp.Or(networks[i].Profile, NetworkProfilePublic)
+		isPublic := resolvedProfile == NetworkProfilePublic || networks[i].NetworkID == NetworkIDPublicI2P
 		if err := validateTransport(field+".NTCP2", networks[i].NTCP2, networks[i].Profile); err != nil {
 			return nil, "", err
 		}
 		if err := validateTransport(field+".SSU2", networks[i].SSU2, networks[i].Profile); err != nil {
 			return nil, "", err
 		}
+		if err := validateVeilTransport(field+".VTLS", networks[i].VTLS, networks[i].Profile, isPublic); err != nil {
+			return nil, "", err
+		}
+		if err := validateVeilTransport(field+".VQUIC", networks[i].VQUIC, networks[i].Profile, isPublic); err != nil {
+			return nil, "", err
+		}
 		if err := validateTunnelPool(field+".Exploratory", networks[i].Exploratory); err != nil {
 			return nil, "", err
 		}
-		resolvedProfile := cmp.Or(networks[i].Profile, NetworkProfilePublic)
 		usesZeroHop := networks[i].Exploratory.Inbound.ZeroHop || networks[i].Exploratory.Outbound.ZeroHop
-		isPublic := resolvedProfile == NetworkProfilePublic || networks[i].NetworkID == NetworkIDPublicI2P
 		if isPublic && !networks[i].TunnelPolicy.AllowZeroHopOnPublic && usesZeroHop {
 			return nil, "", invalidConfig(field + ".Exploratory")
 		}
@@ -905,7 +994,7 @@ func networkSpecs(cfg RouterConfig) ([]node.NetworkSpec, string, error) {
 			options.LockRetryInterval = lockRetry
 		}
 		operating.Network = state.ConfigurationNetwork{ID: nc.NetworkID, Profile: profile}
-		for _, transport := range []TransportConfig{nc.NTCP2, nc.SSU2} {
+		for _, transport := range []TransportConfig{nc.NTCP2, nc.SSU2, nc.VTLS.TransportConfig, nc.VQUIC.TransportConfig} {
 			if transport.Enabled && transport.Bind.IsValid() {
 				operating.Network.IPv4 = operating.Network.IPv4 || transport.Bind.Addr().Is4()
 				operating.Network.IPv6 = operating.Network.IPv6 || transport.Bind.Addr().Is6()
@@ -915,6 +1004,7 @@ func networkSpecs(cfg RouterConfig) ([]node.NetworkSpec, string, error) {
 			operating.Network.IPv4 = true
 		}
 		operating.NTCP2, operating.SSU2 = runtimeTransport(nc.NTCP2), runtimeTransport(nc.SSU2)
+		operating.VTLS, operating.VQUIC = runtimeVeilTransport(nc.VTLS), runtimeVeilTransport(nc.VQUIC)
 		operating.Reseed.Enabled = len(nc.Bootstrap.ReseedURLs) != 0 || len(nc.Bootstrap.PriorityReseedURLs) != 0
 		operating.Reseed.PriorityEndpoints = append([]string(nil), nc.Bootstrap.PriorityReseedURLs...)
 		operating.Reseed.PriorityTimeout = nc.Bootstrap.PriorityReseedTimeout

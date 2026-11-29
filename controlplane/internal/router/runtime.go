@@ -82,6 +82,12 @@ type SocketAddressPublisher interface {
 	AddressesForSockets(context.Context, net.Listener, net.PacketConn) ([]PublishedAddress, error)
 }
 
+// ExtendedSocketAddressPublisher derives addresses across all bound transport
+// sockets (NTCP2, VTLS, SSU2, VQUIC).
+type ExtendedSocketAddressPublisher interface {
+	AddressesForAllSockets(ctx context.Context, ntcp2, vtls net.Listener, ssu2, vquic net.PacketConn) ([]PublishedAddress, error)
+}
+
 // AddressPublisherCloser releases mappings and waits for publisher workers.
 type AddressPublisherCloser interface {
 	Close() error
@@ -119,6 +125,12 @@ type Config struct {
 	SSU2MaxSessions         int
 	SSU2IdleTimeout         time.Duration
 	SSU2IPv6                bool
+	VTLS                    dataplane.RouterEndpoint
+	VQUIC                   dataplane.RouterEndpoint
+	VQUICOutboundOnly       bool
+	VQUICMaxSessions        int
+	VQUICIdleTimeout        time.Duration
+	VQUICIPv6               bool
 	PriorityReseedEndpoints []string
 	PriorityReseedTimeout   time.Duration
 	ReseedEndpoints         []string
@@ -231,7 +243,13 @@ type Router struct {
 	// +checklocks:mu
 	listeners []net.Listener
 	// +checklocks:mu
+	ntcp2Listener net.Listener
+	// +checklocks:mu
+	vtlsListener net.Listener
+	// +checklocks:mu
 	ssu2Socket dataplane.RouterUDPSocket
+	// +checklocks:mu
+	vquicSocket dataplane.RouterUDPSocket
 	// +checklocks:mu
 	transportStarted bool
 	reseedMu         sync.Mutex
@@ -271,6 +289,12 @@ func New(cfg Config, deps Dependencies) (*Router, error) {
 		return nil, err
 	}
 	if err := validateEndpoint(cfg.SSU2); err != nil {
+		return nil, err
+	}
+	if err := validateEndpoint(cfg.VTLS); err != nil {
+		return nil, err
+	}
+	if err := validateEndpoint(cfg.VQUIC); err != nil {
 		return nil, err
 	}
 	if deps.Service == nil {
@@ -401,7 +425,9 @@ func (r *Router) Start(parent context.Context) error {
 		return err
 	}
 	var ntcpListener net.Listener
+	var vtlsListener net.Listener
 	var ssuSocket dataplane.RouterUDPSocket
+	var vquicSocket dataplane.RouterUDPSocket
 	var err error
 	if r.cfg.NTCP2.Network != "" {
 		ntcpListener, err = r.deps.Sockets.ListenStream(ctx, r.cfg.NTCP2)
@@ -411,7 +437,20 @@ func (r *Router) Start(parent context.Context) error {
 			return err
 		}
 		r.mu.Lock()
+		r.ntcp2Listener = ntcpListener
 		r.listeners = append(r.listeners, ntcpListener)
+		r.mu.Unlock()
+	}
+	if r.cfg.VTLS.Network != "" {
+		vtlsListener, err = r.deps.Sockets.ListenStream(ctx, r.cfg.VTLS)
+		if err != nil {
+			r.stop(err, false)
+			<-r.done
+			return err
+		}
+		r.mu.Lock()
+		r.vtlsListener = vtlsListener
+		r.listeners = append(r.listeners, vtlsListener)
 		r.mu.Unlock()
 	}
 	if r.cfg.SSU2OutboundOnly {
@@ -446,8 +485,42 @@ func (r *Router) Start(parent context.Context) error {
 		r.ssu2Socket = ssuSocket
 		r.mu.Unlock()
 	}
+	if r.cfg.VQUICOutboundOnly {
+		if outbound, ok := r.deps.Sockets.(dataplane.RouterOutboundUDPSocketRuntime); ok {
+			maxPeers := max(r.cfg.VQUICMaxSessions*2, 32)
+			vquicSocket, err = outbound.OpenOutboundUDP(ctx, dataplane.RouterConnectedUDPSocketConfig{
+				MaxPeers:    maxPeers,
+				IdleTimeout: r.cfg.VQUICIdleTimeout,
+				IPv6:        r.cfg.VQUICIPv6,
+			})
+		} else if r.cfg.VQUIC.Network != "" {
+			vquicSocket, err = r.deps.Sockets.ListenUDP(ctx, r.cfg.VQUIC)
+		}
+		if err != nil {
+			r.stop(err, false)
+			<-r.done
+			return err
+		}
+		if vquicSocket != nil {
+			r.mu.Lock()
+			r.vquicSocket = vquicSocket
+			r.mu.Unlock()
+		}
+	} else if r.cfg.VQUIC.Network != "" {
+		vquicSocket, err = r.deps.Sockets.ListenUDP(ctx, r.cfg.VQUIC)
+		if err != nil {
+			r.stop(err, false)
+			<-r.done
+			return err
+		}
+		r.mu.Lock()
+		r.vquicSocket = vquicSocket
+		r.mu.Unlock()
+	}
 	var addresses []PublishedAddress
-	if publisher, ok := r.deps.Addresses.(SocketAddressPublisher); ok {
+	if publisher, ok := r.deps.Addresses.(ExtendedSocketAddressPublisher); ok {
+		addresses, err = publisher.AddressesForAllSockets(ctx, ntcpListener, vtlsListener, ssuSocket, vquicSocket)
+	} else if publisher, ok := r.deps.Addresses.(SocketAddressPublisher); ok {
 		addresses, err = publisher.AddressesForSockets(ctx, ntcpListener, ssuSocket)
 	} else {
 		addresses, err = r.deps.Addresses.Addresses(ctx)
@@ -477,12 +550,10 @@ func (r *Router) Start(parent context.Context) error {
 		Clock:             r.deps.Clock,
 	}
 	r.mu.Lock()
-	if len(r.listeners) != 0 {
-		bindings.NTCP2 = r.listeners[0]
-	}
-	if r.ssu2Socket != nil {
-		bindings.SSU2 = r.ssu2Socket
-	}
+	bindings.NTCP2 = r.ntcp2Listener
+	bindings.VTLS = r.vtlsListener
+	bindings.SSU2 = r.ssu2Socket
+	bindings.VQUIC = r.vquicSocket
 	r.mu.Unlock()
 	if r.deps.LookupResponder != nil {
 		if err := r.deps.LookupResponder.Start(ctx); err != nil {
@@ -516,9 +587,10 @@ func (r *Router) Start(parent context.Context) error {
 	r.mu.Lock()
 	r.transportStarted = true
 	r.mu.Unlock()
-	// SSU2Manager now exclusively owns the successful UDP binding.
+	// SSU2Manager and VQUICManager now exclusively own their UDP bindings.
 	r.mu.Lock()
 	r.ssu2Socket = nil
+	r.vquicSocket = nil
 	r.mu.Unlock()
 	reseedDone := r.startReseed(ctx)
 	if r.cfg.RequireReseed && reseedDone != nil {
@@ -822,6 +894,7 @@ func (r *Router) stop(cause error, fatal bool) {
 		r.recordErrorLocked(cause)
 		listeners := r.listeners
 		ssu2Socket := r.ssu2Socket
+		vquicSocket := r.vquicSocket
 		transportStarted := r.transportStarted
 		destinations := r.deps.Destinations
 		cancel := r.cancel
@@ -850,6 +923,9 @@ func (r *Router) stop(cause error, fatal bool) {
 		// SSU2Manager closes it while draining its vector I/O workers.
 		if ssu2Socket != nil {
 			r.recordCloseError(ssu2Socket.Close())
+		}
+		if vquicSocket != nil {
+			r.recordCloseError(vquicSocket.Close())
 		}
 		if transportStarted {
 			r.recordCloseError(r.deps.Transport.Close())

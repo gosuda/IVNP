@@ -556,3 +556,75 @@ Validate any `ivnp.conf` file before starting the daemon:
 ```sh
 ivnpd -config /etc/ivnp-dedicated/ivnp.conf -test-config
 ```
+
+---
+
+## 7. Dedicated-Network VTLS and VQUIC Transports (`netId != 2`)
+
+Dedicated and direct overlays (`profile = dedicated`, `direct`, or `client` with `netId != 2`) can enable **VTLS** (RFC 8446 TLS 1.3 TCP) and **VQUIC** (RFC 9000/9001 QUIC v1 UDP) alongside or instead of NTCP2 and SSU2. See [VTLS & VQUIC Protocol Specification](vtls-vquic-spec.md) for wire mechanics and active-probe fallback details.
+
+Routers in the same dedicated network do not need identical transport subsets. `TransportMux` intersects each peer's advertised protocols with the local router's enabled transports (priority `VQUIC > VTLS > NTCP2/SSU2`), so a `{VTLS}`-only router, a `{VQUIC}`-only router, and an `{NTCP2, SSU2}` router all interoperate through any peer that shares at least one transport with them.
+
+### Go API Example (`gosuda.org/ivnp`)
+
+```go
+vtlsAddr := netip.MustParseAddrPort("0.0.0.0:14443")
+vquicAddr := netip.MustParseAddrPort("0.0.0.0:14443")
+netCfg := ivnp.NewDedicatedNetwork("overlay77", 77,
+	ivnp.WithDisableNTCP2(),
+	ivnp.WithDisableSSU2(),
+	ivnp.WithVTLS(ivnp.VeilTransportConfig{
+		TransportConfig: ivnp.TransportConfig{
+			Enabled:    true,
+			Bind:       vtlsAddr,
+			Advertised: netip.MustParseAddrPort("203.0.113.10:14443"),
+		},
+		SNIs:    []string{"swcdn.apple.com", "fonts.gstatic.com"},
+		ShortID: "0102030405060708",
+	}),
+	ivnp.WithVQUIC(ivnp.VeilTransportConfig{
+		TransportConfig: ivnp.TransportConfig{
+			Enabled:    true,
+			Bind:       vquicAddr,
+			Advertised: netip.MustParseAddrPort("203.0.113.10:14443"),
+		},
+		SNIs:    []string{"fonts.gstatic.com", "www.kernel.org"},
+		ShortID: "0102030405060708",
+	}),
+)
+```
+
+### INI Configuration (`[vtls]` and `[vquic]`)
+
+```ini
+[network]
+id = 77
+profile = dedicated
+
+[ntcp2]
+enabled = false
+
+[ssu2]
+enabled = false
+
+[vtls]
+enabled = true
+bind_host = 0.0.0.0
+bind_port = 14443
+advertise_host = 203.0.113.10
+advertise_port = 14443
+sni = swcdn.apple.com,fonts.gstatic.com
+short_id = 0102030405060708
+exclude_google = false
+
+[vquic]
+enabled = true
+bind_host = 0.0.0.0
+bind_port = 14443
+advertise_host = 203.0.113.10
+advertise_port = 14443
+sni = fonts.gstatic.com,www.kernel.org
+short_id = 0102030405060708
+```
+
+Enabling `[vtls]` or `[vquic]` on `netId = 2` or `profile = public` fails validation (`ErrInvalidOperating` / `ErrInvalidConfig`). Public `netId = 2` `RouterInfo` records never contain `VTLS` or `VQUIC` addresses.

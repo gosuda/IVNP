@@ -66,7 +66,9 @@ Autonomous I2P network indexer and SU3 reseed server (`gosuda.org/ivnp/cmd/ivnp-
 | :--- | :--- | :--- | :--- |
 | `GET` | `/` | `text/html; charset=utf-8` | Real-time web dashboard with 256-bucket DHT heatmap and probe telemetry |
 | `GET` | `/stats` | `application/json` | Operational telemetry (`DetailedStatsResponse`: RTT percentiles, bucket fill, diversity, signer metadata) |
-| `GET` | `/i2pseeds.su3?netid=2` | `application/octet-stream` | Standard I2P SU3 reseed archive (RSA-4096 / SHA-512 signed ZIP of `routerInfo-<hash>.dat` files) |
+| `GET` | `/i2pseeds.su3?netid=2` | `application/octet-stream` | Standard I2P SU3 reseed archive for the primary network (RSA-4096 / SHA-512 signed ZIP of `routerInfo-<hash>.dat` files) |
+| `GET` | `/i2pseeds.su3?netid=<id>` | `application/octet-stream` | Co-served dedicated IVNP network SU3 archive when `<id>` is listed in `-dedicated-netids` (`Cache-Control: private`) |
+| `GET` | `/net/<id>/i2pseeds.su3` | `application/octet-stream` | Path-scoped alias for a co-served dedicated IVNP network SU3 archive (`<id> != 2`, `Cache-Control: private`) |
 | `GET` | `/reseed-rsa.crt` | `application/x-x509-ca-cert` | X.509 PEM certificate for SU3 verification (alias: `/reseed.crt`) |
 | `GET` | `/reseed-rsa.pub.pem` | `text/plain` | 4096-bit RSA public key in PKIX PEM format (alias: `/reseed.pub`) |
 | `GET` | `/health` | `text/plain` | Container liveness probe (returns `OK\n`, HTTP `200`) |
@@ -149,6 +151,14 @@ Usage of ivnp-reseed:
         Refresh interval for harvesting, probing, and packaging (default 10m0s)
   -netid uint
         I2P network ID (default 2)
+  -dedicated-netids string
+        Comma-separated dedicated IVNP network IDs (1..255, != 2, != -netid)
+        co-served on /i2pseeds.su3?netid=<id> and /net/<id>/i2pseeds.su3
+        without leaking metadata to public endpoints (env RESEED_DEDICATED_NETIDS)
+  -dedicated-seed-dir string
+        Directory containing per-network net-<id>/*.dat (or *.info) signed
+        RouterInfo seed files for dedicated IVNP networks
+        (default "<data-dir>/dedicated-seeds", env RESEED_DEDICATED_SEED_DIR)
   -signer-id string
         SU3 signer common name (default "reseed@ivnp.network", env RESEED_SIGNER_ID)
   -seed-phrase string
@@ -192,6 +202,16 @@ Usage of ivnp-reseed:
 | `RESEED_SIGNER_ID` | `-signer-id` | SU3 signer Common Name (for example, `reseed@ivnp.network`) |
 | `RESEED_SEED_PHRASE` | `-seed-phrase` | Seed phrase used to derive the RSA-4096 signing key deterministically: the `-seed-kdf` derivation turns it into a 64-byte secret for `filippo.io/keygen.RSA(4096, secret)`. Pass via environment variable so the phrase does not appear in process argument tables. A non-empty `-seed-phrase` takes precedence over the variable. |
 | `RESEED_SEED_KDF` | `-seed-kdf` | Versioned seed phrase derivation, `hkdf-sha512` (default) or `argon2id-v2`. See [Seed Phrase Derivation Versions](#seed-phrase-derivation-versions). |
+| `RESEED_DEDICATED_NETIDS` | `-dedicated-netids` | Comma-separated dedicated IVNP network IDs co-served alongside the primary public network (`1..255`, excluding `2`). |
+| `RESEED_DEDICATED_SEED_DIR` | `-dedicated-seed-dir` | Root directory containing `net-<id>/*.dat` signed `RouterInfo` files for dedicated IVNP networks. |
+
+### Dedicated IVNP Network Co-Serving & Zero Public Leakage
+
+`ivnp-reseed` can serve signed SU3 archives for one or more dedicated IVNP networks (`netId != 2`, including peers advertising `VTLS`, `VQUIC`, `NTCP2`, or `SSU2` addresses) from the same server instance while maintaining strict isolation from public I2P (`netId = 2`):
+
+1. Place verified signed `RouterInfo` files (`.dat` or `.info`) under `<dedicated-seed-dir>/net-<id>/` and pass `-dedicated-netids <id>`.
+2. On startup and every `-interval` pass, `BuildDedicatedPackageFromDir` verifies each `RouterInfo` signature and checks exact `netId` equality, rejects foreign or malformed files, deduplicates by router hash, signs `<data-dir>/i2pseeds-net<id>.su3`, and publishes it on `/i2pseeds.su3?netid=<id>` and `/net/<id>/i2pseeds.su3` with `Cache-Control: private`.
+3. The primary public store (`NewPeerStoreForNetwork(2)`) rejects any `RouterInfo` with `netId != 2` or any `VTLS`/`VQUIC` address. Public endpoints (`/`, `/stats`, `/health`, and `/i2pseeds.su3?netid=2`) never expose dedicated `netId`s, peer counts, IP addresses, SNIs, or ShortIDs.
 
 When `RESEED_SEED_PHRASE` is set, `ivnp-reseed` reproduces the exact same RSA-4096 private key and X.509 certificate in memory on every restart; no private key file is ever written to disk. If no seed phrase is provided, `ivnp-reseed` generates an ephemeral keypair at startup.
 

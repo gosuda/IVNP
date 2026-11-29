@@ -143,7 +143,7 @@ func CalculatePackageStats(peers []PeerRecord, su3SizeBytes int, etag string, ge
 			floodCount++
 			stats.BucketFloodfill[p.Hash[0]]++
 		}
-		if p.HasNTCP2 || p.HasSSU2 {
+		if p.HasNTCP2 || p.HasSSU2 || p.HasVTLS || p.HasVQUIC {
 			v2Count++
 		}
 		if p.Family != "" {

@@ -52,7 +52,11 @@ func validateBootstrapRouterInfo(wire []byte, cfg state.ConfigurationOperating, 
 	if err := netdb.RouterInfoFresh(info, now); err != nil {
 		return info, err
 	}
-	if !(cfg.NTCP2.Enabled && dataplane.RouterNTCP2PeerCapable(info, now)) && !(cfg.SSU2.Enabled && dataplane.RouterSSU2PeerCapable(info, now/1000)) {
+	ntcp2OK := cfg.NTCP2.Enabled && dataplane.RouterNTCP2PeerCapable(info, now)
+	ssu2OK := cfg.SSU2.Enabled && dataplane.RouterSSU2PeerCapable(info, now/1000)
+	vtlsOK := cfg.VTLS.Enabled && dataplane.RouterVTLSPeerCapable(info, now)
+	vquicOK := cfg.VQUIC.Enabled && dataplane.RouterVQUICPeerCapable(info, now)
+	if !ntcp2OK && !ssu2OK && !vtlsOK && !vquicOK {
 		return info, fmt.Errorf("bootstrap RouterInfo: no usable enabled transport")
 	}
 	iterator := info.Options.Iterator()
