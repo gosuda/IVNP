@@ -1037,8 +1037,8 @@ func tunnelPeerTransportMask(info foundation.NetworkDatabaseRouterInfo) tunnelTr
 			if v6 {
 				mask |= tunnelNTCP2V6
 			}
-		case bytes.Equal(address.TransportStyle, []byte("SSU2")) ||
-			bytes.Equal(address.TransportStyle, []byte("SSU")) && bytes.IndexByte(version, '2') >= 0:
+		case (bytes.Equal(address.TransportStyle, []byte("SSU2")) || bytes.Equal(address.TransportStyle, []byte("SSU"))) &&
+			supportsSSU2VersionBytes(version):
 			if v4 {
 				mask |= tunnelSSU2V4
 			}
@@ -1047,6 +1047,22 @@ func tunnelPeerTransportMask(info foundation.NetworkDatabaseRouterInfo) tunnelTr
 			}
 		}
 	}
+}
+
+func supportsSSU2VersionBytes(version []byte) bool {
+	for len(version) != 0 {
+		token := version
+		if comma := bytes.IndexByte(version, ','); comma >= 0 {
+			token = version[:comma]
+			version = version[comma+1:]
+		} else {
+			version = nil
+		}
+		if len(token) == 1 && token[0] == '2' {
+			return true
+		}
+	}
+	return false
 }
 
 func tunnelAddressFamilies(host, caps []byte) (v4, v6 bool) {

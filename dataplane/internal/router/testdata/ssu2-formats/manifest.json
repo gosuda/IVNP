@@ -1,0 +1,125 @@
+{
+  "format": "signed I2P RouterInfo wire fixtures (EdDSA_SHA512_Ed25519 + X25519)",
+  "fixtures": [
+    {
+      "file": "legacy-ssu-v2-ipv4-0.9.56.router.info",
+      "format": "legacy",
+      "router_version": "0.9.56",
+      "transport_style": "SSU",
+      "version_option": "2",
+      "description": "Legacy SSU transport style with v=2, IPv4 host/port, introducer/peertest caps, and MTU",
+      "bytes": 685,
+      "sha256": "a270e2d2d692cb2c822c240a21f578a6b20cca398598ee0caf9bd71f4999b007"
+    },
+    {
+      "file": "legacy-ssu-v12-dual-ipv4-0.9.55.router.info",
+      "format": "legacy",
+      "router_version": "0.9.55",
+      "transport_style": "SSU",
+      "version_option": "1,2",
+      "description": "Legacy SSU1+SSU2 transition style with v=1,2 alongside legacy SSU1 key option",
+      "bytes": 737,
+      "sha256": "c7f13939b76f4b75b96b98a687f3db583e521874fa5193a232fe60b9c5c2e4df"
+    },
+    {
+      "file": "legacy-ssu-v2-unpublished-introduced-0.9.56.router.info",
+      "format": "legacy",
+      "router_version": "0.9.56",
+      "transport_style": "SSU",
+      "version_option": "2",
+      "description": "Legacy firewalled SSU v=2 address with caps=4 and one SSU2 introducer relay",
+      "bytes": 722,
+      "sha256": "9dca251a3a9d572ff8acda16da2ac35c8da5f1af0b4084bd324012c1043ee2d7"
+    },
+    {
+      "file": "canonical-ssu2-v2-ipv4-0.9.64.router.info",
+      "format": "canonical",
+      "router_version": "0.9.64",
+      "transport_style": "SSU2",
+      "version_option": "2",
+      "description": "Canonical SSU2 IPv4 reachable address with introducer/peertest caps and 1488 MTU",
+      "bytes": 685,
+      "sha256": "7e995f7aa3bf5d80bb829341e0ee41d200322ed386942be91950ca69050150e6"
+    },
+    {
+      "file": "canonical-ssu2-v2-ipv6-0.9.66.router.info",
+      "format": "canonical",
+      "router_version": "0.9.66",
+      "transport_style": "SSU2",
+      "version_option": "2",
+      "description": "Canonical SSU2 IPv6 reachable address gated by IPv6 transport availability",
+      "bytes": 686,
+      "sha256": "27b8f94f229ccdbb6d63461701ff410782fee216d5a43c9021afa7eee8dae9d9"
+    },
+    {
+      "file": "canonical-ssu2-v2-unpublished-caps4-0.9.70.router.info",
+      "format": "canonical",
+      "router_version": "0.9.70",
+      "transport_style": "SSU2",
+      "version_option": "2",
+      "description": "Canonical unpublished IPv4 SSU2 address with caps=4 and two active introducers",
+      "bytes": 806,
+      "sha256": "ecd30118a53199e2aa94eaae9d83f4243104120809059725a0f8a3a0bd67fd0c"
+    },
+    {
+      "file": "canonical-ssu2-v2-unpublished-caps46-0.9.70.router.info",
+      "format": "canonical",
+      "router_version": "0.9.70",
+      "transport_style": "SSU2",
+      "version_option": "2",
+      "description": "Canonical unpublished dual-stack SSU2 address with caps=46 (client/outbound-only)",
+      "bytes": 641,
+      "sha256": "1529a33f6e5768a7629021da993770d29e7bb0eed867d82fb7a71ea5051f8fdc"
+    },
+    {
+      "file": "canonical-ssu2-v23-multiversion-0.9.70.router.info",
+      "format": "canonical",
+      "router_version": "0.9.70",
+      "transport_style": "SSU2",
+      "version_option": "2,3",
+      "description": "Canonical SSU2 multi-version list v=2,3 advertising version 2 compatibility",
+      "bytes": 677,
+      "sha256": "165a7480bf895af11c8a1e62e17038d31d14917742677885ae6bbae525feaf87"
+    },
+    {
+      "file": "mixed-ssu1-and-canonical-ssu2-0.9.58.router.info",
+      "format": "mixed",
+      "router_version": "0.9.58",
+      "transport_style": "SSU2",
+      "version_option": "2",
+      "description": "Dual-address RouterInfo carrying legacy SSU1 before canonical SSU2; SSU2 MTU and keys must win",
+      "bytes": 804,
+      "sha256": "3842276992134e12bd04b7b6d31b4d3141331c3d80d538e20e66342db44846c6"
+    },
+    {
+      "file": "rejected-legacy-ssu1-only-0.9.54.router.info",
+      "format": "rejected",
+      "router_version": "0.9.54",
+      "transport_style": "SSU",
+      "version_option": "",
+      "description": "Legacy SSU1-only address without v=2 or s/i keys must be rejected by all SSU2 parsers",
+      "bytes": 632,
+      "sha256": "24218a7e04dd8b5b2d6e13313eef3865062ba904995f121b153ea8bc61830031"
+    },
+    {
+      "file": "rejected-ssu-v12-token-0.9.56.router.info",
+      "format": "rejected",
+      "router_version": "0.9.56",
+      "transport_style": "SSU",
+      "version_option": "12",
+      "description": "Non-comma version token v=12 must not match SSU2 version 2 substring check",
+      "bytes": 759,
+      "sha256": "3751f33c880c4c4f7e90f9a8c904106564aa920a117b3b09c5bac18525bb407e"
+    },
+    {
+      "file": "rejected-ssu2-v3-only-0.9.71.router.info",
+      "format": "rejected",
+      "router_version": "0.9.71",
+      "transport_style": "SSU2",
+      "version_option": "3",
+      "description": "Canonical SSU2 style advertising unsupported v=3 only must be rejected",
+      "bytes": 758,
+      "sha256": "103ddfea97526dd52b275e1b484cbc8cfe7147ee3acef315ea749d0f550cafc6"
+    }
+  ]
+}

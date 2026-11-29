@@ -500,7 +500,7 @@ func verifiedX25519RouterTransportVersion(t *testing.T, marker byte, style, host
 	binary.BigEndian.PutUint16(identity[foundation.IdentityBaseLength+3:], uint16(foundation.SigningEdDSASHA512Ed25519))
 	binary.BigEndian.PutUint16(identity[foundation.IdentityBaseLength+5:], uint16(foundation.CryptoX25519))
 
-	addressEntries := make([]foundation.MappingEntry, 0, 3)
+	addressEntries := make([]foundation.MappingEntry, 0, 4)
 	if addressCaps != "" {
 		addressEntries = append(addressEntries, foundation.MappingEntry{Key: []byte("caps"), Value: []byte(addressCaps)})
 	}
@@ -508,6 +508,9 @@ func verifiedX25519RouterTransportVersion(t *testing.T, marker byte, style, host
 		addressEntries = append(addressEntries, foundation.MappingEntry{Key: []byte("host"), Value: []byte(host)})
 	}
 	addressEntries = append(addressEntries, foundation.MappingEntry{Key: []byte("port"), Value: []byte("12345")})
+	if style == "SSU2" || style == "SSU" || style == "NTCP2" {
+		addressEntries = append(addressEntries, foundation.MappingEntry{Key: []byte("v"), Value: []byte("2")})
+	}
 	addressMappingLen, err := foundation.MappingEncodedLen(addressEntries)
 	if err != nil {
 		t.Fatal(err)
@@ -769,4 +772,81 @@ func TestExploratorySelectionFallsBackWhenReorderedPathIncompatible(t *testing.T
 			t.Fatalf("attempt %d selected incompatible hop order: %#v", attempt, build.Hops)
 		}
 	}
+}
+
+func TestTunnelPeerTransportMaskSSU2LegacyAndCanonicalFormats(t *testing.T) {
+	tests := []struct {
+		name    string
+		style   string
+		host    string
+		caps    string
+		version string
+		want    tunnelTransportMask
+	}{
+		{name: "legacy SSU v=2 published IPv4", style: "SSU", host: "198.51.100.11", version: "2", want: tunnelSSU2V4},
+		{name: "legacy SSU v=1,2 published IPv4", style: "SSU", host: "198.51.100.12", version: "1,2", want: tunnelSSU2V4},
+		{name: "legacy SSU v=2 unpublished caps=4", style: "SSU", caps: "4", version: "2", want: tunnelSSU2V4},
+		{name: "canonical SSU2 v=2 published IPv4", style: "SSU2", host: "203.0.113.21", version: "2", want: tunnelSSU2V4},
+		{name: "canonical SSU2 v=2 published IPv6", style: "SSU2", host: "2001:db8:2::22", version: "2", want: tunnelSSU2V6},
+		{name: "canonical SSU2 v=2 unpublished caps=4", style: "SSU2", caps: "4", version: "2", want: tunnelSSU2V4},
+		{name: "canonical SSU2 v=2 unpublished caps=6", style: "SSU2", caps: "6", version: "2", want: tunnelSSU2V6},
+		{name: "canonical SSU2 v=2 unpublished caps=46", style: "SSU2", caps: "46", version: "2", want: tunnelSSU2V4 | tunnelSSU2V6},
+		{name: "canonical SSU2 v=2,3 published IPv4", style: "SSU2", host: "203.0.113.25", version: "2,3", want: tunnelSSU2V4},
+		{name: "rejected legacy SSU1 without v", style: "SSU", host: "198.51.100.90", version: "", want: 0},
+		{name: "rejected SSU v=12 token boundary", style: "SSU", host: "198.51.100.91", version: "12", want: 0},
+		{name: "rejected SSU v=20 token boundary", style: "SSU", host: "198.51.100.92", version: "20", want: 0},
+		{name: "rejected SSU2 v=3 only", style: "SSU2", host: "203.0.113.93", version: "3", want: 0},
+		{name: "rejected SSU2 unpublished missing caps", style: "SSU2", version: "2", want: 0},
+	}
+	for i, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			info := testTunnelSSU2RouterInfo(t, byte(i+1), tc.style, tc.host, tc.caps, tc.version)
+			if got := tunnelPeerTransportMask(info); got != tc.want {
+				t.Fatalf("tunnelPeerTransportMask(%s) = %#x, want %#x", tc.name, got, tc.want)
+			}
+		})
+	}
+}
+
+func testTunnelSSU2RouterInfo(t *testing.T, marker byte, style, host, addressCaps, v string) foundation.NetworkDatabaseRouterInfo {
+	t.Helper()
+	local, err := foundation.GenerateLocalRouterAddress()
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries := make([]foundation.MappingEntry, 0, 4)
+	if addressCaps != "" {
+		entries = append(entries, foundation.MappingEntry{Key: []byte("caps"), Value: []byte(addressCaps)})
+	}
+	if host != "" {
+		entries = append(entries,
+			foundation.MappingEntry{Key: []byte("host"), Value: []byte(host)},
+			foundation.MappingEntry{Key: []byte("port"), Value: []byte("28442")},
+		)
+	}
+	if v != "" {
+		entries = append(entries, foundation.MappingEntry{Key: []byte("v"), Value: []byte(v)})
+	}
+	owner, err := controlplanenetdb.NewLocalRouterInfo(controlplanenetdb.LocalRouterInfoConfig{
+		Local: local,
+		Contacts: controlplanenetdb.RouterInfoContacts{
+			Addresses: []controlplanenetdb.LocalRouterAddress{{
+				TransportStyle: []byte(style),
+				Options:        entries,
+			}},
+			Options: []foundation.MappingEntry{
+				{Key: []byte("caps"), Value: []byte("OR")},
+				{Key: []byte("netId"), Value: []byte("2")},
+				{Key: []byte("router.version"), Value: []byte("0.9.70")},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := owner.Publish(uint64(1_750_000_000_000 + int(marker)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return info
 }

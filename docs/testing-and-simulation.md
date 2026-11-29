@@ -45,6 +45,13 @@ npm --prefix cmd/ivnpd/webui run check
 npm --prefix cmd/ivnpd/webui run build
 ```
 
+### 1.5 Golden Protocol Wire Fixtures (`testdata/`)
+
+Signed binary wire fixtures verify cross-implementation parsing and version-token boundaries without live network dependencies:
+
+- **Java I2P NetDB / I2NP / Tunnel / Garlic Corpora**: `foundation/internal/i2np/testdata/java-fda1ced/`, `foundation/internal/netdb/testdata/java-fda1ced/`, `controlplane/internal/tunnel/testdata/java-fda1ced/`, and `dataplane/internal/garlic/testdata/java-fda1ced/`.
+- **Native `i2pd` & SSU2 Format Fixtures (`dataplane/internal/router/testdata/`)**: `i2pd-2.50.0-router.info` and `ssu2-formats/` (`manifest.json` plus 12 signed `*.router.info` blobs exercised by `TestSSU2RouterInfoGoldenFormats`) cover legacy `"SSU"` (`v="2"`, `v="1,2"`, `router.version` `0.9.55` to `0.9.56`), canonical `"SSU2"` (`v="2"`, `v="2,3"`, IPv4/IPv6, unpublished `caps="4"`/`"46"` with introducers, `router.version` `0.9.64` to `0.9.70`), mixed SSU1+SSU2 records, and rejected SSU1 or non-matching version tokens (`v="12"`, `v="3"`). Regenerate fixtures deterministically with `go test ./dataplane/internal/router -run '^TestSSU2RouterInfoGoldenFormats$' -update-ssu2-golden`.
+
 ---
 
 ## 2. Deterministic Simulation Testing (`internal/simnet`, `tools/dstoverlay`, `sim_*.go`)

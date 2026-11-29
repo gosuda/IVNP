@@ -808,48 +808,53 @@ func selectSSU2Introducers(info foundation.NetworkDatabaseRouterInfo, now uint64
 		if !bytes.Equal(address.TransportStyle, []byte("SSU")) && !bytes.Equal(address.TransportStyle, []byte("SSU2")) {
 			continue
 		}
-		var peers [3]foundation.Hash
-		var tags, expirations [3]uint32
-		var hasPeer, hasTag [3]bool
-		options := address.Options.Iterator()
-		for {
-			name, value, ok, err := options.Next()
-			if err != nil || !ok {
-				break
-			}
-			switch {
-			case len(name) == 3 && bytes.Equal(name[:2], []byte("ih")) && name[2] >= '0' && name[2] <= '2':
-				index := int(name[2] - '0')
-				decoded, err := foundation.DecodeI2PBase64(value)
-				if err == nil && len(decoded) == len(peers[index]) {
-					copy(peers[index][:], decoded)
-					hasPeer[index] = true
-				}
-			case len(name) == 5 && bytes.Equal(name[:4], []byte("itag")) && name[4] >= '0' && name[4] <= '2':
-				index := int(name[4] - '0')
-				tag, err := strconv.ParseUint(string(value), 10, 32)
-				if err == nil && tag != 0 {
-					tags[index] = uint32(tag)
-					hasTag[index] = true
-				}
-			case len(name) == 5 && bytes.Equal(name[:4], []byte("iexp")) && name[4] >= '0' && name[4] <= '2':
-				index := int(name[4] - '0')
-				expiration, err := strconv.ParseUint(string(value), 10, 32)
-				if err == nil {
-					expirations[index] = uint32(expiration)
-				}
-			}
+		candidates = appendSSU2AddressIntroducers(candidates, address, now)
+	}
+}
+
+func appendSSU2AddressIntroducers(candidates []ssu2IntroducerCandidate, address foundation.NetworkDatabaseRouterAddress, now uint64) []ssu2IntroducerCandidate {
+	var peers [3]foundation.Hash
+	var tags, expirations [3]uint32
+	var hasPeer, hasTag [3]bool
+	var version string
+	options := address.Options.Iterator()
+	for {
+		name, value, ok, err := options.Next()
+		if err != nil || !ok {
+			break
 		}
-		for index := range peers {
-			selectSSU2IntroducersSelected := hasPeer[index] && hasTag[index]
-			if selectSSU2IntroducersSelected {
-				selectSSU2IntroducersSelected = (expirations[index] == 0 || uint64(expirations[index]) >= now)
+		switch {
+		case bytes.Equal(name, []byte("v")):
+			version = string(value)
+		case len(name) == 3 && bytes.Equal(name[:2], []byte("ih")) && name[2] >= '0' && name[2] <= '2':
+			index := int(name[2] - '0')
+			if decoded, decodeErr := foundation.DecodeI2PBase64(value); decodeErr == nil && len(decoded) == len(peers[index]) {
+				copy(peers[index][:], decoded)
+				hasPeer[index] = true
 			}
-			if selectSSU2IntroducersSelected {
-				candidates = append(candidates, ssu2IntroducerCandidate{peer: peers[index], relayTag: tags[index]})
+		case len(name) == 5 && bytes.Equal(name[:4], []byte("itag")) && name[4] >= '0' && name[4] <= '2':
+			index := int(name[4] - '0')
+			if tag, parseErr := strconv.ParseUint(string(value), 10, 32); parseErr == nil && tag != 0 {
+				tags[index] = uint32(tag)
+				hasTag[index] = true
+			}
+		case len(name) == 5 && bytes.Equal(name[:4], []byte("iexp")) && name[4] >= '0' && name[4] <= '2':
+			index := int(name[4] - '0')
+			if expiration, parseErr := strconv.ParseUint(string(value), 10, 32); parseErr == nil {
+				expirations[index] = uint32(expiration)
 			}
 		}
 	}
+	if !supportsSSU2Version(version) {
+		return candidates
+	}
+	for index := range peers {
+		unexpired := expirations[index] == 0 || uint64(expirations[index]) >= now
+		if hasPeer[index] && hasTag[index] && unexpired {
+			candidates = append(candidates, ssu2IntroducerCandidate{peer: peers[index], relayTag: tags[index]})
+		}
+	}
+	return candidates
 }
 
 // validSSU2Endpoint accepts unicast IPv4 and IPv6 endpoints. Multicast and
