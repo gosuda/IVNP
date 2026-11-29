@@ -917,6 +917,16 @@ type ssu2NewTokenLease struct {
 	expires     time.Time
 }
 
+// SSU2TokenSnapshot is a serializable view of one peer-issued SSU2 NewToken
+// lease used to skip TokenRequest/Retry on warm restart.
+type SSU2TokenSnapshot struct {
+	Peer          foundation.Hash
+	Endpoint      string
+	DestinationID uint64
+	Token         uint64
+	ExpiresAt     int64
+}
+
 // ssu2PeerTestState records only authenticated observations. It is bounded by
 type ssu2PeerTestState struct {
 	nonce            uint32
@@ -4842,6 +4852,102 @@ func (m *SSU2Manager) storeNewToken(session *ssu2TransportSession, token datapla
 		m.newTokens[key] = ssu2NewTokenLease{peer: session.peer, endpoint: endpoint, destination: session.sendID, token: token.Token, expires: expires}
 	}
 	m.mu.Unlock()
+}
+
+// ExportTokens returns unexpired peer-issued SSU2 NewToken leases in a
+// deterministic order for control-plane persistence.
+//
+// +checklocksexclude:m.mu
+func (m *SSU2Manager) ExportTokens(now time.Time) []SSU2TokenSnapshot {
+	if m == nil {
+		return nil
+	}
+	m.mu.RLock()
+	if now.IsZero() {
+		if m.bindings.Clock != nil {
+			now = m.nowLocked()
+		} else {
+			now = time.Now()
+		}
+	}
+	snapshots := make([]SSU2TokenSnapshot, 0, len(m.newTokens))
+	for _, lease := range m.newTokens {
+		if !lease.expires.After(now) || lease.token == 0 || lease.destination == 0 || lease.endpoint == "" {
+			continue
+		}
+		snapshots = append(snapshots, SSU2TokenSnapshot{
+			Peer:          lease.peer,
+			Endpoint:      lease.endpoint,
+			DestinationID: lease.destination,
+			Token:         lease.token,
+			ExpiresAt:     lease.expires.Unix(),
+		})
+	}
+	m.mu.RUnlock()
+	sort.Slice(snapshots, func(i, j int) bool {
+		if cmpPeer := bytes.Compare(snapshots[i].Peer[:], snapshots[j].Peer[:]); cmpPeer != 0 {
+			return cmpPeer < 0
+		}
+		if snapshots[i].Endpoint != snapshots[j].Endpoint {
+			return snapshots[i].Endpoint < snapshots[j].Endpoint
+		}
+		return snapshots[i].DestinationID < snapshots[j].DestinationID
+	})
+	return snapshots
+}
+
+// ImportTokens installs unexpired peer-issued SSU2 NewToken leases restored
+// from persistent storage, returning the count admitted.
+//
+// +checklocksexclude:m.mu
+func (m *SSU2Manager) ImportTokens(tokens []SSU2TokenSnapshot, now time.Time) int {
+	if m == nil || len(tokens) == 0 {
+		return 0
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if now.IsZero() {
+		if m.bindings.Clock != nil {
+			now = m.nowLocked()
+		} else {
+			now = time.Now()
+		}
+	}
+	admitted := 0
+	for _, snap := range tokens {
+		if admitted >= ssu2MaxNewTokens {
+			break
+		}
+		if snap.Peer == (foundation.Hash{}) || snap.DestinationID == 0 || snap.Token == 0 {
+			continue
+		}
+		expires := time.Unix(snap.ExpiresAt, 0)
+		if !expires.After(now) || expires.Sub(now) > m.tokenLifetime {
+			continue
+		}
+		endpoint, err := netip.ParseAddrPort(snap.Endpoint)
+		if err != nil || !endpoint.IsValid() || endpoint.Port() == 0 {
+			continue
+		}
+		canonical := netip.AddrPortFrom(endpoint.Addr().Unmap(), endpoint.Port())
+		udpAddr := net.UDPAddrFromAddrPort(canonical)
+		key := newTokenCacheKey(snap.Peer, udpAddr, snap.DestinationID)
+		if key == "" {
+			continue
+		}
+		if len(m.newTokens) >= ssu2MaxNewTokens {
+			break
+		}
+		m.newTokens[key] = ssu2NewTokenLease{
+			peer:        snap.Peer,
+			endpoint:    udpAddr.String(),
+			destination: snap.DestinationID,
+			token:       snap.Token,
+			expires:     expires,
+		}
+		admitted++
+	}
+	return admitted
 }
 
 // +checklocks:m.mu

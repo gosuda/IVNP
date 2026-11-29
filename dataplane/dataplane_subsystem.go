@@ -126,6 +126,7 @@ type (
 	RouterSSU2ManagerConfig       = router.SSU2ManagerConfig
 	RouterSSU2PeerCapabilities    = router.SSU2PeerCapabilities
 	RouterSSU2PeerInspector       = router.SSU2PeerInspector
+	RouterSSU2TokenSnapshot       = router.SSU2TokenSnapshot
 	RouterService                 = router.Service
 	RouterSessionLivenessRegistry = router.SessionLivenessRegistry
 	RouterSessionProvider         = router.SessionProvider

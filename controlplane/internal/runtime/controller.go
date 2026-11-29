@@ -430,13 +430,19 @@ type Controller struct {
 	// +checklocks:stateMu
 	responderStore *netdb.ResponderProfileStore
 	// +checklocks:stateMu
-	responders *netdb.ResponderProfiles
-	explorer   *netdb.Explorer
-	localInfo  *router.LocalRouterInfo
-	router     *router.Router
-	registry   *observability.Registry
-	logger     *slog.Logger
-	clock      dataplane.RouterClock
+	ssu2TokenStore *router.SSU2TokenStore
+	ssu2TokenCache router.SSU2TokenCache
+	// +checklocks:stateMu
+	responders     *netdb.ResponderProfiles
+	transport      dataplane.RouterTransportManager
+	bootstrapPeers []foundation.Hash
+	warmTokenPeers []foundation.Hash
+	explorer       *netdb.Explorer
+	localInfo      *router.LocalRouterInfo
+	router         *router.Router
+	registry       *observability.Registry
+	logger         *slog.Logger
+	clock          dataplane.RouterClock
 	// +checklocks:mu
 	admitPeer dataplane.RouterPeerAdmissionFunc
 
@@ -621,6 +627,7 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 		if masterNetdbDir != "" {
 			_ = copyFileIfExists(filepath.Join(masterNetdbDir, "netdb.routers"), filepath.Join(taintedDir, "netdb.routers"))
 			_ = copyFileIfExists(filepath.Join(masterNetdbDir, "netdb.responders"), filepath.Join(taintedDir, "netdb.responders"))
+			_ = copyFileIfExists(filepath.Join(masterNetdbDir, "ssu2.tokens"), filepath.Join(taintedDir, "ssu2.tokens"))
 		}
 		if cfg.AddressBook.StatePath != "" {
 			_ = copyFileIfExists(cfg.AddressBook.StatePath, filepath.Join(taintedDir, filepath.Base(cfg.AddressBook.StatePath)))
@@ -944,6 +951,9 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 			return nil, err
 		}
 	}
+	var ssu2TokenStore *router.SSU2TokenStore
+	var ssu2TokenCache router.SSU2TokenCache
+	var warmTokenPeers []foundation.Hash
 	if cfg.SSU2.Enabled {
 		disableSSU2Helpers := !cfg.Router.Transit || cfg.SSU2.OutboundOnly
 		ssu, err = dataplane.RouterNewSSU2Manager(dataplane.RouterSSU2ManagerConfig{
@@ -965,6 +975,28 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 		})
 		if err != nil {
 			return nil, err
+		}
+		if netdbStateDir != "" {
+			if cache, ok := ssu.(router.SSU2TokenCache); ok {
+				ssu2TokenCache = cache
+				tokenStore, storeErr := router.NewSSU2TokenStore(router.SSU2TokenStoreConfig{
+					Path:      filepath.Join(netdbStateDir, "ssu2.tokens"),
+					Cache:     cache,
+					Local:     bundle.Router.Hash,
+					NetworkID: cfg.Network.ID,
+					Now:       clock.Now,
+				})
+				if storeErr != nil {
+					return nil, storeErr
+				}
+				ssu2TokenStore = tokenStore
+				loadedTokens, loadErr := ssu2TokenStore.Load()
+				if loadErr != nil {
+					logger.Warn("ignoring invalid SSU2 token snapshot", "path", ssu2TokenStore.Path(), "error", loadErr)
+				} else {
+					warmTokenPeers = loadedTokens
+				}
+			}
 		}
 	}
 	allowUnknownTransports := options.Transport != nil
@@ -1371,7 +1403,12 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 		service: service, tunnels: tunnels, pool: pool, profiles: profiles, tunnelHealth: health, replyKeys: replyKeys, buildManager: buildManager, maintainer: maintainer, requests: requests, destinations: destinations, garlicSessions: garlicSessions, garlicReceiver: garlicReceiver, statusMux: statusMux, publication: publication,
 		destinationFactory: destinationFactory, buildReplies: buildReplies, requestHandlers: requestHandlers, destinationPublishers: destinationPublishers, clientRuntimes: clientRuntimes,
 		responderStore:         responderStore,
+		ssu2TokenStore:         ssu2TokenStore,
+		ssu2TokenCache:         ssu2TokenCache,
 		responders:             responders,
+		transport:              mux,
+		bootstrapPeers:         append([]foundation.Hash(nil), bootstrapPeers...),
+		warmTokenPeers:         warmTokenPeers,
 		closeNativeTransports:  closeNativeTransports,
 		releaseRouterInfoSeeds: releaseRouterInfoSeeds,
 		admitPeer:              options.PeerAdmission,
@@ -1585,6 +1622,7 @@ func (d *Controller) startMaintenance() {
 		d.requestDestinationMaintenance(runtime)
 	}
 	if d.database.Routers().Len() > 0 {
+		d.startWarmStartPreDial()
 		d.requestExploratoryMaintenance()
 	}
 	d.stateMu.Lock()
@@ -1594,6 +1632,119 @@ func (d *Controller) startMaintenance() {
 		d.maintenanceWG.Add(1)
 		go d.masterLockRetryLoop()
 	}
+}
+
+const (
+	warmStartPreDialTimeout     = 3 * time.Second
+	warmStartPreDialConcurrency = 4
+)
+
+func warmStartPreDialLimit(profile state.ConfigurationNetworkProfile) int {
+	switch profile {
+	case state.ConfigurationNetworkProfileClient:
+		return 2
+	case state.ConfigurationNetworkProfileDirect, state.ConfigurationNetworkProfileDedicated:
+		return 4
+	default:
+		return 8
+	}
+}
+
+// startWarmStartPreDial opportunistically establishes sessions to top verified
+// bootstrap/persisted peers right after startup so tunnel builds reuse warm
+// transports without waiting for serialized discovery dials.
+func (d *Controller) startWarmStartPreDial() {
+	ensurer, ok := d.transport.(tunnel.SessionEnsurer)
+	if !ok {
+		return
+	}
+	targets := d.selectWarmStartPeers(warmStartPreDialLimit(d.config.Network.Profile))
+	if len(targets) == 0 {
+		return
+	}
+	jobs := make(chan foundation.Hash, len(targets))
+	for _, peer := range targets {
+		jobs <- peer
+	}
+	close(jobs)
+	workers := min(len(targets), warmStartPreDialConcurrency)
+	var notified atomic.Bool
+	d.maintenanceWG.Add(workers)
+	for range workers {
+		go d.runWarmStartPreDialWorker(ensurer, jobs, &notified)
+	}
+}
+
+func (d *Controller) runWarmStartPreDialWorker(ensurer tunnel.SessionEnsurer, jobs <-chan foundation.Hash, notified *atomic.Bool) {
+	defer d.maintenanceWG.Done()
+	for peer := range jobs {
+		if d.ctx.Err() != nil {
+			return
+		}
+		dialCtx, cancel := context.WithTimeout(d.ctx, warmStartPreDialTimeout)
+		err := ensurer.EnsureSession(dialCtx, peer)
+		cancel()
+		if err != nil {
+			d.logger.Debug("warm-start pre-dial skipped", "peer", foundation.EncodeI2PBase64(peer[:]), "error", err)
+			continue
+		}
+		if !notified.Swap(true) {
+			d.requestAllTunnelMaintenance()
+		}
+	}
+}
+
+func (d *Controller) selectWarmStartPeers(limit int) []foundation.Hash {
+	if limit <= 0 || d.database == nil || d.localInfo == nil {
+		return nil
+	}
+	local := d.localInfo.Hash()
+	eligible := transportPeerEligibility(d.transport)
+	targets := make([]foundation.Hash, 0, limit)
+	seen := make(map[foundation.Hash]struct{}, limit)
+	addPeer := func(peer foundation.Hash) bool {
+		if len(targets) >= limit {
+			return true
+		}
+		if peer == (foundation.Hash{}) || peer == local {
+			return false
+		}
+		if _, dup := seen[peer]; dup {
+			return false
+		}
+		if eligible != nil && !eligible(peer) {
+			return false
+		}
+		seen[peer] = struct{}{}
+		targets = append(targets, peer)
+		return len(targets) >= limit
+	}
+	for _, peer := range d.bootstrapPeers {
+		if addPeer(peer) {
+			return targets
+		}
+	}
+	for _, peer := range d.warmTokenPeers {
+		if addPeer(peer) {
+			return targets
+		}
+	}
+	d.stateMu.Lock()
+	responders := d.responders
+	d.stateMu.Unlock()
+	if responders != nil {
+		for _, peer := range responders.Candidates(nil, d.database) {
+			if addPeer(peer) {
+				return targets
+			}
+		}
+	}
+	for _, ref := range d.database.Routers().ClosestRoutingInto(make([]netdb.RouterRef, limit*2), local) {
+		if addPeer(ref.Hash) {
+			return targets
+		}
+	}
+	return targets
 }
 
 func (d *Controller) requestExploratoryMaintenance() {
@@ -1710,6 +1861,11 @@ func (d *Controller) netdbSaveLoop() {
 			}
 			if d.responderStore != nil {
 				if err := d.responderStore.Save(); err != nil && d.ctx.Err() == nil {
+					d.recordMaintenanceError(err)
+				}
+			}
+			if d.ssu2TokenStore != nil {
+				if err := d.ssu2TokenStore.Save(); err != nil && d.ctx.Err() == nil {
 					d.recordMaintenanceError(err)
 				}
 			}
@@ -1848,7 +2004,7 @@ func (d *Controller) maintainOnce(now uint64) {
 	default:
 	}
 	d.stateMu.Lock()
-	hasNetDBStores := d.netdbStore != nil || d.responderStore != nil
+	hasNetDBStores := d.netdbStore != nil || d.responderStore != nil || d.ssu2TokenStore != nil
 	d.stateMu.Unlock()
 	if hasNetDBStores {
 		lastSave := d.lastNetDBSaveMillis.Load()
@@ -2214,6 +2370,13 @@ func (d *Controller) teardown() error {
 		for _, runtime := range d.clientRuntimeSnapshot() {
 			runtime.release()
 		}
+		// Persist live SSU2 NewToken leases before router.Close() stops and
+		// wipes SSU2Manager's in-memory token cache.
+		d.stateMu.Lock()
+		if d.ssu2TokenStore != nil {
+			result = errors.Join(result, d.ssu2TokenStore.Save())
+		}
+		d.stateMu.Unlock()
 		result = errors.Join(result, d.router.Close())
 		if d.maintenanceDone != nil {
 			<-d.maintenanceDone
@@ -3435,6 +3598,23 @@ func (d *Controller) tryPromoteToMaster() (bool, error) {
 		}
 	}
 
+	var masterSSU2TokenStore *router.SSU2TokenStore
+	if d.masterNetdbDir != "" && d.ssu2TokenCache != nil {
+		tokenPath := filepath.Join(d.masterNetdbDir, "ssu2.tokens")
+		store, storeErr := router.NewSSU2TokenStore(router.SSU2TokenStoreConfig{
+			Path:      tokenPath,
+			Cache:     d.ssu2TokenCache,
+			Local:     d.localInfo.Hash(),
+			NetworkID: d.config.Network.ID,
+			Now:       d.clock.Now,
+		})
+		if storeErr == nil {
+			masterSSU2TokenStore = store
+			_, _ = masterSSU2TokenStore.Load()
+			_ = masterSSU2TokenStore.Save()
+		}
+	}
+
 	if err := masterStore.Save(d.bundle); err != nil {
 		_ = masterLock.Close()
 		_ = masterStore.Close()
@@ -3461,6 +3641,9 @@ func (d *Controller) tryPromoteToMaster() (bool, error) {
 	}
 	if masterResponderStore != nil {
 		d.responderStore = masterResponderStore
+	}
+	if masterSSU2TokenStore != nil {
+		d.ssu2TokenStore = masterSSU2TokenStore
 	}
 
 	oldTainted := d.taintedDir

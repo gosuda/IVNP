@@ -7,6 +7,8 @@ import (
 	"log/slog"
 	"net"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -369,6 +371,160 @@ func TestClientModeSingleRelayTwoZeroListenerClients(t *testing.T) {
 	}
 	if !bytes.Equal(got, want) {
 		t.Fatalf("echo = %q, want %q", got, want)
+	}
+}
+
+func TestWarmStartSSU2TokenPersistenceAndPreDial(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+	defer cancel()
+
+	relayUDP := reserveLoopbackUDPPort(t)
+	relayCfg := NewRouterConfig(NewDedicatedNetwork("warm", 98,
+		WithListenAddress(netip.AddrPort{}, relayUDP),
+		WithAdvertisedAddress(netip.AddrPort{}, relayUDP),
+		WithTransportNTCP2(TransportConfig{}),
+		WithIPRestriction(0),
+		WithBucketSubnetQuota(0),
+		WithNetDBConfig(NetDBConfig{MinRouters: 1, RouterInfoFloodfillK: 1, LeaseSetFloodfillK: 1}),
+	))
+	relayCfg.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	relay, err := NewRouter(ctx, relayCfg)
+	if err != nil {
+		t.Fatalf("start relay: %v", err)
+	}
+	t.Cleanup(func() { _ = relay.Close() })
+
+	relayRI, err := relay.ExportLocalRouterInfo("warm")
+	if err != nil {
+		t.Fatalf("export relay RI: %v", err)
+	}
+
+	serverUDP := reserveLoopbackUDPPort(t)
+	serverCfg := NewRouterConfig(NewDedicatedNetwork("warm", 98,
+		WithListenAddress(netip.AddrPort{}, serverUDP),
+		WithAdvertisedAddress(netip.AddrPort{}, serverUDP),
+		WithTransportNTCP2(TransportConfig{}),
+		WithBootstrapRouterInfos(relayRI),
+		WithIPRestriction(0),
+		WithBucketSubnetQuota(0),
+		WithNetDBConfig(NetDBConfig{MinRouters: 1, RouterInfoFloodfillK: 1, LeaseSetFloodfillK: 1}),
+	))
+	serverCfg.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	serverRouter, err := NewRouter(ctx, serverCfg)
+	if err != nil {
+		t.Fatalf("start server: %v", err)
+	}
+	t.Cleanup(func() { _ = serverRouter.Close() })
+	if err := serverRouter.WaitReadyNetwork(ctx, "warm"); err != nil {
+		t.Fatalf("server WaitReadyNetwork: %v", err)
+	}
+	serverDest, err := serverRouter.NewDestination(ctx, DestinationConfig{})
+	if err != nil {
+		t.Fatalf("server dest: %v", err)
+	}
+	defer serverDest.Close()
+
+	ln, err := serverDest.ListenContext(ctx, "stream", ":7777")
+	if err != nil {
+		t.Fatalf("server listen: %v", err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			conn, acceptErr := ln.Accept()
+			if acceptErr != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				buf := make([]byte, 256)
+				n, readErr := c.Read(buf)
+				if readErr == nil {
+					_, _ = c.Write(buf[:n])
+				}
+			}(conn)
+		}
+	}()
+
+	stateDir := t.TempDir()
+
+	// Run 1 (Cold start with bootstrap RI): connects via SSU2 and persists netdb.routers + ssu2.tokens on Close.
+	coldCfg := NewRouterConfig(NewClientNetwork("warm", 98, WithBootstrapRouterInfos(relayRI)))
+	coldCfg.Persistence = DefaultPersistenceConfig(stateDir)
+	coldCfg.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	coldClient, err := NewRouter(ctx, coldCfg)
+	if err != nil {
+		t.Fatalf("cold client start: %v", err)
+	}
+	if err := coldClient.WaitReadyNetwork(ctx, "warm"); err != nil {
+		_ = coldClient.Close()
+		t.Fatalf("cold client ready: %v", err)
+	}
+	coldDest, err := coldClient.NewDestination(ctx, DestinationConfig{DialOnly: true})
+	if err != nil {
+		_ = coldClient.Close()
+		t.Fatalf("cold client dest: %v", err)
+	}
+	conn1, err := coldDest.DialStream(ctx, net.JoinHostPort(serverDest.B32(), "7777"))
+	if err != nil {
+		_ = coldDest.Close()
+		_ = coldClient.Close()
+		t.Fatalf("cold DialStream: %v", err)
+	}
+	if _, err := conn1.Write([]byte("cold")); err != nil {
+		t.Fatal(err)
+	}
+	buf1 := make([]byte, 4)
+	if _, err := io.ReadFull(conn1, buf1); err != nil {
+		t.Fatal(err)
+	}
+	_ = conn1.Close()
+	_ = coldDest.Close()
+	if err := coldClient.Close(); err != nil {
+		t.Fatalf("cold client Close: %v", err)
+	}
+
+	tokenPath := filepath.Join(stateDir, "warm", "ssu2.tokens")
+	tokenStat, err := os.Stat(tokenPath)
+	if err != nil {
+		t.Fatalf("expected persisted ssu2.tokens at %s: %v", tokenPath, err)
+	}
+	if tokenStat.Mode().Perm() != 0o600 || tokenStat.Size() == 0 {
+		t.Fatalf("ssu2.tokens mode=%o size=%d, want 0600 and non-empty", tokenStat.Mode().Perm(), tokenStat.Size())
+	}
+
+	// Run 2 (Warm start WITHOUT bootstrap RouterInfos): loads netdb.routers + ssu2.tokens from disk and pre-dials!
+	warmCfg := NewRouterConfig(NewClientNetwork("warm", 98))
+	warmCfg.Persistence = DefaultPersistenceConfig(stateDir)
+	warmCfg.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	warmClient, err := NewRouter(ctx, warmCfg)
+	if err != nil {
+		t.Fatalf("warm client start: %v", err)
+	}
+	t.Cleanup(func() { _ = warmClient.Close() })
+	if err := warmClient.WaitReadyNetwork(ctx, "warm"); err != nil {
+		t.Fatalf("warm client ready without bootstrap seeds: %v", err)
+	}
+	warmDest, err := warmClient.NewDestination(ctx, DestinationConfig{DialOnly: true})
+	if err != nil {
+		t.Fatalf("warm client dest: %v", err)
+	}
+	defer warmDest.Close()
+	conn2, err := warmDest.DialStream(ctx, net.JoinHostPort(serverDest.B32(), "7777"))
+	if err != nil {
+		t.Fatalf("warm DialStream: %v", err)
+	}
+	defer conn2.Close()
+	want := []byte("warm-start-ok")
+	if _, err := conn2.Write(want); err != nil {
+		t.Fatalf("warm write: %v", err)
+	}
+	got := make([]byte, len(want))
+	if _, err := io.ReadFull(conn2, got); err != nil {
+		t.Fatalf("warm read: %v", err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("warm echo = %q, want %q", got, want)
 	}
 }
 
