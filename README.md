@@ -11,10 +11,10 @@ Requires **Go 1.27+**.
 ## Capabilities at a Glance
 
 - **Dual Execution Model**: Run a persistent network router daemon via `ivnpd`, or embed a zero-disk-footprint router directly inside a Go process via `ivnp.NewRouter`.
-- **Modern I2P Transport & Crypto Stack**: Full implementations of **NTCP2** (TCP with AES-256-CBC ephemeral key obfuscation and SipHash-2-4 frame length masking) and **SSU2** (UDP with ChaCha20 header protection, stateless retry tokens, 7-message peer testing, and introducer hole punching).
-- **Post-Quantum & Ratchet End-to-End Sessions**: `ECIES-X25519-AEAD-Ratchet` (`Noise_IKelg2+hs2_25519_ChaChaPoly_SHA256`) alongside FIPS-203 **ML-KEM-768** and **ML-KEM-1024** hybrid post-quantum LeaseSet2 encryption (`CryptoKeyType` 6 and 7).
-- **Blinded & Authorized LeaseSets**: Full support for `LeaseSet2`, `MetaLeaseSet`, and two-layer ChaCha20 `EncryptedLeaseSet` with RedDSA (`Red25519`) daily key blinding and per-client Diffie-Hellman (`DH`) or Pre-Shared Key (`PSK`) access control.
-- **Multi-Network Contexts & Happy Eyeballs**: Bind a single `ivnp.Destination` identity across the public I2P network (`netId=2`) and private overlay networks (`netId=1..255`) simultaneously. Unqualified stream dials race candidate networks using staggered Happy Eyeballs (`250ms` fallback delay), while `Listen` multiplexes accepted streams across all bound networks.
+- **Modern I2P Transport & Crypto Stack**: Full implementations of **NTCP2** (TCP with AES-256-CBC ephemeral key obfuscation and SipHash-2-4 frame length masking) and **SSU2** (UDP with ChaCha20 header protection, stateless retry tokens, persisted `NewToken` warm reconnects, 7-message peer testing, introducer hole punching, and outbound-only per-peer connected UDP sockets with zero wildcard listeners).
+- **Post-Quantum & Ratchet End-to-End Sessions**: `ECIES-X25519-AEAD-Ratchet` (`Noise_IKelg2+hs2_25519_ChaChaPoly_SHA256`) alongside FIPS-203 **ML-KEM-768** and **ML-KEM-1024** hybrid post-quantum LeaseSet2 encryption (`CryptoKeyType` 6 and 7), with zero-ElGamal-math Proposal 144 destination key generation.
+- **Blinded & Authorized LeaseSets**: Full support for `LeaseSet2`, `MetaLeaseSet`, local-only `DialOnly` LeaseSet2, and two-layer ChaCha20 `EncryptedLeaseSet` with RedDSA (`Red25519`) daily key blinding and per-client Diffie-Hellman (`DH`) or Pre-Shared Key (`PSK`) access control.
+- **Multi-Network Contexts, Client Mode & Happy Eyeballs**: Bind a single `ivnp.Destination` identity across the public I2P network (`netId=2`), private meshes (`direct` with `0-hop` tunnels, `dedicated` with `1-hop` tunnels), and zero-listener end-user client contexts (`client` with `0-hop out / 1-hop in`, `ParticipationClient`, and NAT-preserving keepalives). Unqualified stream dials (`DialStream`) race candidate networks using staggered Happy Eyeballs (`250ms` fallback delay), while `Listen` multiplexes accepted streams across all bound networks.
 - **Compile-Time Datagram Authentication Separation**: `Destination.ListenPacket` serves only cryptographically authenticated protocols (`Datagram1` and target-bound `Datagram2`) and implements `net.PacketConn`. Unauthenticated protocols (`Raw` and `Datagram3`) require `Destination.ListenUnauthPacket`, preventing callers from mistaking a spoofable source hash for a verified `net.Addr`.
 - **Complete Client Protocol Suite**: Built-in **SAM v3.3** bridge (`STREAM`, `DATAGRAM`, `DATAGRAM2`, `DATAGRAM3`, `RAW`, `PRIMARY` subsessions, and offline signatures), **HTTP/HTTPS-CONNECT** eepsite and outproxy gateway, **SOCKS5** proxy, and a lock-free **AddressBook** resolver with conditional ETag subscriptions.
 - **Strict Layered Architecture & Zero-Allocation Wire Codecs**: Enforced 10-layer unidirectional dependency graph (`L0` through `L9`) backed by `wire.Cursor` zero-copy parsers, power-of-two slab pools, and deterministic `testing/synctest` network simulation (`internal/simnet`).
@@ -63,7 +63,7 @@ data_dir = /var/lib/ivnp
 
 [network]
 id = 2
-profile = public ; public | dedicated | direct
+profile = public ; public | dedicated | direct | client
 
 [router]
 floodfill = false
@@ -157,21 +157,21 @@ func runService(ctx context.Context) error {
 }
 ```
 
-### Multi-Network Overlays, Private Presets, and Happy Eyeballs
+### Multi-Network Overlays, Private Presets, Client Mode, and Happy Eyeballs
 
-A single `Router` can host independent I2P network contexts (such as the public `netId=2` network alongside a dedicated `netId=42` mesh). Preset constructors (`NewDedicatedNetwork` for 2 to 20+ node dedicated overlays and `NewDirectNetwork` for 2+ node low-latency direct meshes) configure floodfill participation, 1-hop tunnel pools, `/16` subnet quota tuning, and NetDB confirmation thresholds automatically. A `Destination` bound to multiple networks shares one cryptographic identity and `.b32.i2p` address across all of them:
+A single `Router` can host independent I2P network contexts (such as the public `netId=2` network alongside a private `netId=42` mesh). Preset constructors (`NewDedicatedNetwork` for 3 to 200+ node dedicated overlays, `NewDirectNetwork` for 2+ node `0-hop` low-latency direct meshes, and `NewClientNetwork` for zero-listener outbound-only end-user clients using `0-hop out / 1-hop in` tunnels) configure participation, tunnel pools, subnet quotas, keepalives, and NetDB confirmation thresholds automatically. A `Destination` bound to multiple networks shares one cryptographic identity and `.b32.i2p` address across all of them:
 
 ```go
-cfg := ivnp.DefaultRouterConfig()
-cfg.Networks = []ivnp.NetworkConfig{
-	ivnp.NewDirectNetwork("private-mesh", 42,
-		ivnp.WithListenAddress("0.0.0.0:19111"),
+bind := netip.MustParseAddrPort("0.0.0.0:19111")
+cfg := ivnp.NewRouterConfig(
+	ivnp.NewDirectNetwork("private_mesh", 42,
+		ivnp.WithListenAddress(bind, bind),
 		ivnp.WithPeerSeeds(meshSeedRouterInfos...),
 		ivnp.WithPeerAdmission(ivnp.AdmitPeers(allowedPeerHashes...)),
 	),
-	ivnp.NewNetwork("i2p", ivnp.NetworkIDPublicI2P),
-}
-cfg.DefaultNetwork = "private-mesh"
+	ivnp.DefaultI2PNetwork(),
+)
+cfg.DefaultNetwork = "private_mesh"
 
 router, err := ivnp.NewRouter(ctx, cfg)
 if err != nil {
@@ -179,12 +179,18 @@ if err != nil {
 }
 defer router.Close()
 
-destCfg := ivnp.DirectDestinationConfig()
-destCfg.Networks = []string{"private-mesh", "i2p"}
-dest, err := router.NewDestination(ctx, destCfg)
+// Zero-value Tunnels inherits per-network profile defaults ("private_mesh": 0-hop, "i2p": 3-hop).
+// Default ReadyMode (ReadyAnyNetwork) returns as soon as the fastest bound network is ready.
+dest, err := router.NewDestination(ctx, ivnp.DestinationConfig{
+	Networks: []string{"private_mesh", "i2p"},
+})
+if err != nil {
+	return err
+}
+defer dest.Close()
 ```
 
-When dialing with a generic network string (`"i2p"`, `"tcp"`, or `"stream"`), `Destination.DialContext` uses `DialHappyEyeballs` to start `"private-mesh"` immediately and stagger `"i2p"` by `250ms`. Calling `dest.ListenContext(ctx, "i2p", ":8080")` returns a merged listener that accepts connections arriving from either network.
+Calling `dest.DialStream(ctx, addr)` (or `dest.DialContext(ctx, "stream", addr)`) runs `DialHappyEyeballs` across all bound networks, starting `"private_mesh"` immediately and staggering `"i2p"` by `250ms`. Calling `dest.DialNetwork(ctx, "private_mesh", addr)` targets a single named network, and `dest.ListenContext(ctx, "stream", ":8080")` returns a merged listener accepting connections from any bound network.
 
 ### Authenticated vs. Unauthenticated Datagrams
 
@@ -257,7 +263,7 @@ Detailed architectural guides, codebase maps, and wire-level protocol references
 | [**Garlic, Streaming & Datagrams**](docs/garlic-streaming-and-datagrams.md) | `ECIES-X25519-AEAD-Ratchet` state machine, two-phase `NewSession` commit, I2P Streaming TCB, congestion control, and Datagram1/Raw/Datagram2/Datagram3 codecs |
 | [**Control Plane & NetDB**](docs/controlplane-and-netdb.md) | Split Kademlia XOR NetDB, floodfill operations, iterative lookups, confirmed publication, paired tunnel pool maintenance, SU3 reseed verification, and UPnP/NAT-PMP port mapping |
 | [**Client Services & Public API**](docs/client-services-and-api.md) | Root Go API (`gosuda.org/ivnp`), SAM v3.3 server/client, HTTP & SOCKS5 proxies, AddressBook, and `ivnpd` WebUI REST/SSE API |
-| [**Private Networks, Presets & Tuning Guide**](docs/private-networks-and-presets.md) | `public`, `dedicated`, and `direct` presets, complete raw parameter matrices, realistic deployment scenarios (clipboard-sync sidecars, LAN meshes, multi-site overlays), and Go/INI tuning recipes |
+| [**Private Networks, Presets & Tuning Guide**](docs/private-networks-and-presets.md) | `public`, `dedicated`, `direct`, and `client` presets, complete raw parameter matrices, realistic deployment scenarios (end-user zero-listener apps, clipboard-sync sidecars, LAN meshes, multi-site overlays), and Go/INI tuning recipes |
 | [**Verification, Simulation & Tooling**](docs/testing-and-simulation.md) | Standard test/lint commands, architectural DAG checks, deterministic simulation testing (`simnet` & `dstoverlay`), and live network integration tests |
 | [**Subsystem Reference: L0-L3 (Utilities, Crypto, Foundation & State)**](docs/subsystems-l0-l3-foundation-and-state.md) | Code-level reference for `internal/*`, `cryptography`, `foundation`, `observability`, `interfaces/*`, and `state` (`router.state` binary bundle layout) |
 | [**Subsystem Reference: L4 (`dataplane`)**](docs/subsystems-l4-dataplane.md) | Code-level walkthrough of `DataPlane`, `Service`, 64-shard Bloom replay filter, `GarlicReceiver`, `NTCP2Manager`, `SSU2Manager` worker loops, and 64-shard `tunnel.Runtime` |
