@@ -267,10 +267,59 @@ func TestSSU2OutboundOnlyConnectedUDPHandshakeKeepaliveAndDropInbound(t *testing
 		return serverMetrics.Snapshot().Transport.ReceivedBytes > beforeBytes
 	}, "SSU2 keepalive did not transmit during idle window")
 
-	// Dropping the session must reclaim the connected UDP socket.
+	// Dropping the session must send BlockTermination to the server and reclaim
+	// the connected UDP socket.
 	clientMgr.DropSession(serverLocal.Hash())
 	if clientSock.PeerCount() != 0 {
 		t.Fatalf("PeerCount after DropSession = %d, want 0", clientSock.PeerCount())
+	}
+	waitForCondition(t, 2*time.Second, func() bool {
+		return !serverMgr.HasSession(clientLocal.Hash())
+	}, "server retained zombie SSU2 session after client DropSession")
+}
+
+type stubTrackedRegistry struct {
+	peer         foundation.Hash
+	hasSession   bool
+	lastReceived int64
+	sends        int
+}
+
+func (r *stubTrackedRegistry) HasSession(peer foundation.Hash) bool {
+	return r.hasSession && peer == r.peer
+}
+
+func (r *stubTrackedRegistry) Send(_ context.Context, _ foundation.Hash, _ foundation.I2NPMessage) error {
+	r.sends++
+	return nil
+}
+
+func (r *stubTrackedRegistry) LastReceivedNano(peer foundation.Hash) int64 {
+	if peer != r.peer {
+		return 0
+	}
+	return r.lastReceived
+}
+
+func TestEstablishedSenderPrefersMostRecentlyReceivedTransport(t *testing.T) {
+	peer := foundation.Hash{0x42}
+	ntcp2 := &stubTrackedRegistry{peer: peer, hasSession: true, lastReceived: 100}
+	ssu2 := &stubTrackedRegistry{peer: peer, hasSession: true, lastReceived: 200}
+	sender := NewEstablishedSender(ntcp2, ssu2)
+
+	if err := sender.Send(t.Context(), peer, foundation.I2NPMessage{}); err != nil {
+		t.Fatalf("Send with fresher SSU2: %v", err)
+	}
+	if ssu2.sends != 1 || ntcp2.sends != 0 {
+		t.Fatalf("sends = (ntcp2=%d, ssu2=%d), want (0, 1)", ntcp2.sends, ssu2.sends)
+	}
+
+	ntcp2.lastReceived = 300
+	if err := sender.Send(t.Context(), peer, foundation.I2NPMessage{}); err != nil {
+		t.Fatalf("Send with fresher NTCP2: %v", err)
+	}
+	if ntcp2.sends != 1 || ssu2.sends != 1 {
+		t.Fatalf("sends = (ntcp2=%d, ssu2=%d), want (1, 1)", ntcp2.sends, ssu2.sends)
 	}
 }
 

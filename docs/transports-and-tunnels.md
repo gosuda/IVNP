@@ -175,7 +175,7 @@ At the tunnel endpoint (`Endpoint.Parse`), unfragmented blocks are emitted zero-
 ### 4.3 Zero-Hop Tunnels & Transit Bandwidth Pacing (`runtime.go`)
 
 - **Zero-Hop Execution (`OutboundCircuit.ZeroHop`, `InboundCircuit.ZeroHop`)**: When a circuit is installed with `ZeroHop = true` (default for both directions on `NetworkProfileDirect` and for outbound on `NetworkProfileClient`, blocked on `NetworkProfilePublic` and `netId=2` unless `AllowZeroHopOnPublic` is explicitly enabled), `sendBlock` bypasses `Gateway.Fragment` and AES-256-CBC layer transforms and delivers the embedded I2NP frame directly to the target peer or gateway via `deliver()`. On inbound `ZeroHop` circuits, `HandleGatewayContext` dispatches directly to the local delivery handler while `HandleContext` rejects raw `TunnelData` frames (`ErrCircuitDirection`). Control-plane route preparation (`resolveRoute`, `sendNetDBThroughPair`) calls `EnsureSession` before invoking the data plane so `dataplane` never dials implicitly; `daemonReplySender` enforces established sessions (`HasSession`) on zero-hop outbound replies and injects self-gateway replies directly via `HandleGatewayContext`.
-- **Transit Bandwidth Token Bucket (`RuntimeConfig.TransitBandwidthBytesPerSecond`)**: When configured (default `128 KiB/s` under `ParticipationLight`), `HandleContext` gates forwarded transit `TunnelData` frames through a non-blocking token bucket, dropping excess transit packets without backpressuring transport readers.
+- **Transit Bandwidth Token Bucket (`RuntimeConfig.TransitBandwidthBytesPerSecond`)**: When configured (default `128 KiB/s` under `ParticipationLight`), `HandleGatewayContext` (participating IBGW) and `HandleContext` (intermediate hops and participating OBEPs) gate transit frames through a shared non-blocking token bucket, dropping excess transit packets without backpressuring transport readers.
 
 ---
 
@@ -183,7 +183,7 @@ At the tunnel endpoint (`Endpoint.Parse`), unfragmented blocks are emitted zero-
 
 ### 5.1 218-Byte Short Tunnel Build Records (`STBM`, I2NP Type 25) (`build_record.go`)
 
-IVNP builds exploratory and client tunnels using Short Tunnel Build Messages (`ShortTunnelBuild`, type 25; replies via `OutboundTunnelBuildReply`, type 26). Each record is `218` bytes:
+IVNP builds exploratory and client tunnels using Short Tunnel Build Messages (`ShortTunnelBuild`, type 25; replies via `OutboundTunnelBuildReply`, type 26). Participating transit admission (IBGW, intermediate hops, and OBEP) accepts only 218-byte `ShortTunnelBuild` (Proposal 157); historical 528-byte `VariableTunnelBuild` (type 23) transit requests are explicitly rejected without installing any circuit (sealing reply code `30` and forwarding along the build chain, or dropping silently when `DropRejectedTransit` is active). Each short build record is `218` bytes:
 
 ```
 Request Record (218 Bytes):

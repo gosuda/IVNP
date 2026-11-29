@@ -113,7 +113,7 @@ When a local outbound tunnel endpoint (OBEP) is asked to forward a message to a 
 | File | Primary Types | Responsibility |
 | :--- | :--- | :--- |
 | `build_record.go` | `ShortBuildRequest`, `ShortBuildKeys`, `TransformShortBuildRecord` | 218-byte ECIES `ShortTunnelBuild` (`Noise_N_25519_ChaChaPoly_SHA256`) record sealing/opening and ChaCha20 slot layering |
-| `legacy_build.go`, `legacy_build_manager.go` | `VariableBuildRecord`, `LegacyBuildManager` | 528-byte `VariableTunnelBuild` supporting ElGamal-2048 and long ECIES-X25519 records with AES-256-CBC slot layering |
+| `legacy_build.go`, `legacy_build_manager.go` | `VariableBuildRecord`, `LegacyBuildManager` | 528-byte `VariableTunnelBuild` record codec (ElGamal-2048 and long ECIES-X25519) with explicit rejection (reply code `30`, no circuit installation) for legacy transit build requests |
 | `build_manager.go` | `BuildManager`, `pendingBuild` | Manages outbound and inbound STBM flights, `AllowCoalescedReply` + `inboundLocalDelivery` for 2-node same-gateway replies, inbound fake-record SHA-256 tamper verification, `5s` request timeouts, the `60s` `recent` grace window, and transit replay detection with per-previous-hop quotas and a separate participating-tunnel limit |
 | `creator_budget.go`, `creator_claim.go`, `stats.go` | `CreatorBudget`, `creatorClaim`, `BuildStatistics` | Bounds concurrent pending builds across pools and scales parallelism inversely with Bayesian build success rate (`3/10` prior, decay at `256` samples) |
 | `profile.go`, `netdb_source.go` | `PeerProfiles`, `NetDBHopSource` | Rolling 32-sample peer scoring, SipHash-2-4 sub-tier hop ordering, configurable `IPRestriction` (`0..4`), and 3-pass diversity selection with small-mesh fallbacks |

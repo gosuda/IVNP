@@ -529,6 +529,7 @@ type ssu2TransportSession struct {
 	fragmentPool *atomic.Int64
 
 	lastActivityNano  atomic.Int64
+	lastReceivedNano  atomic.Int64
 	nextKeepaliveNano atomic.Int64
 	pathMu            sync.Mutex
 	// +checklocks:pathMu
@@ -1410,12 +1411,28 @@ func (m *SSU2Manager) introducerCount(ipv6 bool) int {
 	return count
 }
 
+// LastReceivedNano reports the Unix nanosecond timestamp of the most recent
+// authenticated packet received from peer, or 0 if no session exists.
+func (m *SSU2Manager) LastReceivedNano(peer foundation.Hash) int64 {
+	if m == nil {
+		return 0
+	}
+	m.mu.RLock()
+	session := m.sessionsByPeer[peer]
+	m.mu.RUnlock()
+	if session == nil {
+		return 0
+	}
+	return session.lastReceivedNano.Load()
+}
+
 func (m *SSU2Manager) DropSession(peer foundation.Hash) bool {
 	if m == nil {
 		return false
 	}
 	m.mu.Lock()
 	session := m.sessionsByPeer[peer]
+	conn := m.conn
 	var remote netip.AddrPort
 	var hasRemote bool
 	if session != nil {
@@ -1426,11 +1443,39 @@ func (m *SSU2Manager) DropSession(peer foundation.Hash) bool {
 	if session == nil {
 		return false
 	}
+	if hasRemote {
+		m.sendSessionTermination(session, conn, remote)
+	}
 	session.ReleaseSensitive()
 	if hasRemote {
 		m.dropPeerSocketIfUnused(remote)
 	}
 	return true
+}
+
+func (m *SSU2Manager) sendSessionTermination(session *ssu2TransportSession, conn UDPSocket, remote netip.AddrPort) {
+	if session == nil || conn == nil || !remote.IsValid() {
+		return
+	}
+	session.lifetimeMu.RLock()
+	session.packetMu.Lock()
+	session.sendMu.Lock()
+	var wire [dataplanessu2.ShortHeaderLen + 12 + dataplanessu2.PacketTagLen]byte
+	var packet []byte
+	if !session.closing && session.send != nil && session.nextPacket != 0 {
+		// SSU2 Termination block: type=6, len=9 (8B valid data count + 1B reason=0 normal close).
+		var term = [12]byte{dataplanessu2.BlockTermination, 0, 9}
+		if sealed, err := session.send.SealDataTo(wire[:], ssu2DataHeader(session.sendID, session.nextPacket, false), term[:]); err == nil {
+			session.nextPacket++
+			packet = sealed
+		}
+	}
+	session.sendMu.Unlock()
+	session.packetMu.Unlock()
+	session.lifetimeMu.RUnlock()
+	if len(packet) > 0 {
+		_, _ = conn.WriteToUDP(packet, net.UDPAddrFromAddrPort(remote))
+	}
 }
 
 // Send consumes an installed authenticated session without initiating setup.
@@ -3373,7 +3418,9 @@ func (m *SSU2Manager) sendSessionConfirmed(pending *ssu2OutboundPending) {
 		return
 	}
 	session := &ssu2TransportSession{peer: pending.peer, sendID: pending.destinationID, receiveID: pending.sourceID, remote: pending.remote, send: send, receive: receive, nextPacket: 1, fragments: make(map[uint32]*ssu2FragmentAssembly), fragmentPool: &m.fragmentBytes}
-	session.touch(m.now())
+	now := m.now()
+	session.touch(now)
+	session.touchReceived(now)
 	session.initReliability(m.ssu2LargeMTU(pending.remote, pending.address.mtu))
 	installed := false
 	defer func() {
@@ -3680,7 +3727,9 @@ func (m *SSU2Manager) processSessionConfirmedLocked(packet []byte, pending *ssu2
 		fragments:    make(map[uint32]*ssu2FragmentAssembly),
 		fragmentPool: &m.fragmentBytes,
 	}
-	session.touch(m.now())
+	now := m.now()
+	session.touch(now)
+	session.touchReceived(now)
 	session.initReliability(m.ssu2LargeMTU(remoteAddr, ssu2AdvertisedMTU(peer, remoteAddr)))
 	m.mu.Lock()
 	var displaced, superseded *ssu2TransportSession
@@ -3887,6 +3936,7 @@ func (m *SSU2Manager) handleDataFrom(session *ssu2TransportSession, packet []byt
 	}
 	now := m.now()
 	session.touch(now)
+	session.touchReceived(now)
 	terminated := false
 	ackEliciting := header.Fragment&0x01 != 0
 	var dispatch *ssu2DispatchBatch
@@ -4416,6 +4466,14 @@ func (s *ssu2TransportSession) touch(now time.Time) {
 		return
 	}
 	s.lastActivityNano.Store(now.UnixNano())
+}
+
+func (s *ssu2TransportSession) touchReceived(now time.Time) {
+	if now.IsZero() {
+		s.lastReceivedNano.Store(0)
+		return
+	}
+	s.lastReceivedNano.Store(now.UnixNano())
 }
 
 func (s *ssu2TransportSession) idle(now time.Time, timeout time.Duration) bool {

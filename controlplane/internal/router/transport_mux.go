@@ -90,7 +90,19 @@ type TransportMux struct {
 	closeErr   error
 	random     func([]byte) (int, error)
 	setupSlots chan struct{}
+	setupMu    sync.Mutex
+	// +checklocks:setupMu
+	setups     map[foundation.Hash]*muxSetupAttempt
 	dataSender *dataplane.RouterEstablishedSender
+}
+
+type muxSetupAttempt struct {
+	done       chan struct{}
+	cancel     context.CancelFunc
+	waiters    int
+	winner     dataplane.RouterTransportManager
+	err        error
+	ctxExpired bool
 }
 
 var _ dataplane.RouterTransportManager = (*TransportMux)(nil)
@@ -120,6 +132,7 @@ func NewTransportMux(config TransportMuxConfig) (*TransportMux, error) {
 		now:        clock,
 		random:     newMuxRandom(config.Database.Routers().Local()),
 		setupSlots: make(chan struct{}, 64),
+		setups:     make(map[foundation.Hash]*muxSetupAttempt),
 		dataSender: dataplane.RouterNewEstablishedSender(providers...),
 	}, nil
 }
@@ -159,9 +172,25 @@ func (m *TransportMux) Start(ctx context.Context, bindings dataplane.RouterTrans
 // close failures. It is safe before Start and during Router shutdown.
 func (m *TransportMux) Close() error {
 	m.lifecycleMu.Lock()
-	defer m.lifecycleMu.Unlock()
 	m.closed = true
-	return m.closeManagersLocked()
+	err := m.closeManagersLocked()
+	m.lifecycleMu.Unlock()
+	m.cancelAllSetups()
+	return err
+}
+
+func (m *TransportMux) cancelAllSetups() {
+	m.setupMu.Lock()
+	cancels := make([]context.CancelFunc, 0, len(m.setups))
+	for _, attempt := range m.setups {
+		if attempt.cancel != nil {
+			cancels = append(cancels, attempt.cancel)
+		}
+	}
+	m.setupMu.Unlock()
+	for _, cancel := range cancels {
+		cancel()
+	}
 }
 
 // +checklocks:m.lifecycleMu
@@ -258,17 +287,104 @@ func (m *TransportMux) EnsureSession(ctx context.Context, peer foundation.Hash) 
 	return err
 }
 
-// PrepareSession performs bounded setup and returns a borrowed delivery handle.
-// Retry ends before the first write; the handle never reselects a transport.
+// PrepareSession performs bounded per-peer coalesced setup and returns a
+// borrowed delivery handle. Retry ends before the first write; the handle never
+// reselects a transport.
 func (m *TransportMux) PrepareSession(ctx context.Context, peer foundation.Hash) (dataplane.RouterSessionSender, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if manager, handled, err := m.sessionManager(ctx, peer); handled {
-		if err != nil {
+	for {
+		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		return m.prepareTransportSession(manager, peer)
+		if manager, handled, err := m.sessionManager(ctx, peer); handled {
+			if err != nil {
+				return nil, err
+			}
+			return m.prepareTransportSession(manager, peer)
+		}
+		attempt := m.acquireSetupAttempt(ctx, peer)
+		sender, retry, err := m.awaitSetupAttempt(ctx, peer, attempt)
+		if !retry {
+			return sender, err
+		}
+	}
+}
+
+func (m *TransportMux) acquireSetupAttempt(ctx context.Context, peer foundation.Hash) *muxSetupAttempt {
+	m.setupMu.Lock()
+	if m.setups == nil {
+		m.setups = make(map[foundation.Hash]*muxSetupAttempt)
+	}
+	if existing := m.setups[peer]; existing != nil {
+		existing.waiters++
+		m.setupMu.Unlock()
+		return existing
+	}
+	var (
+		attemptCtx context.Context
+		cancel     context.CancelFunc
+	)
+	if deadline, ok := ctx.Deadline(); ok {
+		attemptCtx, cancel = context.WithDeadline(context.Background(), deadline)
+	} else {
+		attemptCtx, cancel = context.WithCancel(context.Background())
+	}
+	attempt := &muxSetupAttempt{
+		done:    make(chan struct{}),
+		cancel:  cancel,
+		waiters: 1,
+	}
+	m.setups[peer] = attempt
+	m.setupMu.Unlock()
+	go m.executeSetupAttempt(attemptCtx, peer, attempt)
+	return attempt
+}
+
+func (m *TransportMux) executeSetupAttempt(attemptCtx context.Context, peer foundation.Hash, attempt *muxSetupAttempt) {
+	defer func() {
+		attempt.cancel()
+		m.setupMu.Lock()
+		if m.setups[peer] == attempt {
+			delete(m.setups, peer)
+		}
+		m.setupMu.Unlock()
+		close(attempt.done)
+	}()
+	winner, err := m.establishPeerSession(attemptCtx, peer)
+	attempt.winner = winner
+	attempt.err = err
+	attempt.ctxExpired = err != nil && attemptCtx.Err() != nil
+}
+
+func (m *TransportMux) awaitSetupAttempt(ctx context.Context, peer foundation.Hash, attempt *muxSetupAttempt) (dataplane.RouterSessionSender, bool, error) {
+	select {
+	case <-attempt.done:
+		if attempt.err == nil && attempt.winner != nil {
+			sender, err := m.prepareTransportSession(attempt.winner, peer)
+			return sender, false, err
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, false, err
+		}
+		if attempt.ctxExpired {
+			return nil, true, nil
+		}
+		return nil, false, attempt.err
+	case <-ctx.Done():
+		m.setupMu.Lock()
+		attempt.waiters--
+		shouldCancel := attempt.waiters == 0
+		m.setupMu.Unlock()
+		if shouldCancel {
+			attempt.cancel()
+			<-attempt.done
+		}
+		return nil, false, ctx.Err()
+	}
+}
+
+func (m *TransportMux) establishPeerSession(ctx context.Context, peer foundation.Hash) (dataplane.RouterTransportManager, error) {
+	if manager, handled, err := m.sessionManager(ctx, peer); handled {
+		return manager, err
 	}
 	select {
 	case m.setupSlots <- struct{}{}:
@@ -290,17 +406,17 @@ func (m *TransportMux) PrepareSession(ctx context.Context, peer foundation.Hash)
 		if err := ensureTransportSession(ctx, primary, peer, 1); err != nil {
 			return nil, err
 		}
-		return m.prepareTransportSession(primary, peer)
+		return primary, nil
 	}
-	return m.prepareSessionWithFallback(ctx, peer, primary, alternate)
+	return m.establishSessionWithFallback(ctx, peer, primary, alternate)
 }
 
-// prepareSessionWithFallback starts the primary transport immediately and, if
+// establishSessionWithFallback starts the primary transport immediately and, if
 // it remains pending past fallbackStagger (capped to half the remaining caller
 // deadline), starts the alternate transport concurrently (Happy Eyeballs). The
 // first transport to establish a session wins, cancels the other attempt, and
 // drops any redundant session if both complete concurrently.
-func (m *TransportMux) prepareSessionWithFallback(ctx context.Context, peer foundation.Hash, primary, alternate dataplane.RouterTransportManager) (dataplane.RouterSessionSender, error) {
+func (m *TransportMux) establishSessionWithFallback(ctx context.Context, peer foundation.Hash, primary, alternate dataplane.RouterTransportManager) (dataplane.RouterTransportManager, error) {
 	primaryCtx, primaryCancel := context.WithCancel(ctx)
 	primaryCh := make(chan error, 1)
 	go func() {
@@ -320,7 +436,7 @@ func (m *TransportMux) prepareSessionWithFallback(ctx context.Context, peer foun
 	case primaryErr := <-primaryCh:
 		primaryCancel()
 		if primaryErr == nil {
-			return m.prepareTransportSession(primary, peer)
+			return primary, nil
 		}
 		if !IsRetryableTransportError(primaryErr) || ctx.Err() != nil {
 			return nil, primaryErr
@@ -328,7 +444,7 @@ func (m *TransportMux) prepareSessionWithFallback(ctx context.Context, peer foun
 		if alternateErr := ensureTransportSession(ctx, alternate, peer, 1); alternateErr != nil {
 			return nil, errors.Join(primaryErr, alternateErr)
 		}
-		return m.prepareTransportSession(alternate, peer)
+		return alternate, nil
 	case <-ctx.Done():
 		primaryCancel()
 		<-primaryCh
@@ -350,7 +466,7 @@ func (m *TransportMux) prepareSessionWithFallback(ctx context.Context, peer foun
 			if altErr := <-altCh; altErr == nil {
 				dropTransportSession(alternate, peer)
 			}
-			return m.prepareTransportSession(primary, peer)
+			return primary, nil
 		}
 		if !IsRetryableTransportError(primaryErr) {
 			altCancel()
@@ -367,7 +483,7 @@ func (m *TransportMux) prepareSessionWithFallback(ctx context.Context, peer foun
 		altErr := <-altCh
 		altCancel()
 		if altErr == nil {
-			return m.prepareTransportSession(alternate, peer)
+			return alternate, nil
 		}
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -379,14 +495,14 @@ func (m *TransportMux) prepareSessionWithFallback(ctx context.Context, peer foun
 			primaryCancel()
 			if primaryErr := <-primaryCh; primaryErr == nil {
 				dropTransportSession(alternate, peer)
-				return m.prepareTransportSession(primary, peer)
+				return primary, nil
 			}
-			return m.prepareTransportSession(alternate, peer)
+			return alternate, nil
 		}
 		primaryErr := <-primaryCh
 		primaryCancel()
 		if primaryErr == nil {
-			return m.prepareTransportSession(primary, peer)
+			return primary, nil
 		}
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
