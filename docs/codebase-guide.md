@@ -236,3 +236,7 @@ L0 packages have zero internal dependencies and rely only on the Go standard lib
 - **`sim_main_test.go`, `sim_harness_test.go`, `sim_dst_test.go`**: Deterministic multi-router simulation suite running inside `testing/synctest` bubbles over `internal/simnet`.
 - **`tools/dstoverlay/main.go`**: Generates a Go runtime `-overlay` JSON patching `sync.Mutex`, `runtime/rand.go`, `sysmon`, and `randutil` for 100% deterministic `synctest` replay.
 - **`tools/importformatter/main.go`**: AST-based canonical single-block Go import formatter.
+- **`scripts/` & Release Automation**:
+  - `scripts/repro-build.sh`: Environment-scrubbed deterministic static builder for `cmd/ivnpd` (`CGO_ENABLED=0`, `-trimpath`, `-mod=readonly`, `-pgo=off`, `-buildvcs=true`, `-ldflags="-s -w -buildid="`, pinned `GOAMD64`/`GOARM64`).
+  - `scripts/extract-release-notes.sh`: Extracts curated `docs/releases/<tag>.md` notes or falls back to `CHANGELOG.md`, rewriting relative Markdown links to the built commit SHA.
+  - `.github/workflows/release.yml`: Cross-compiles six `ivnpd` release archives, verifies clean-room byte-for-byte reproducibility, packages deterministic `.tar.gz`/`.zip` archives (`SOURCE_DATE_EPOCH`), generates and verifies SLSA v1.0 Build Level 2 provenance (`actions/attest-build-provenance`), and publishes GitHub Releases with attestation links.

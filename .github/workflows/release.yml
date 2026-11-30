@@ -1,0 +1,271 @@
+name: Release
+
+# Pushing a v* tag builds reproducible static ivnpd binaries (with embedded
+# WebUI) for Linux, macOS, and Windows on GitHub-hosted runners, verifies
+# clean-room byte-for-byte reproducibility per target, generates and verifies
+# SLSA v1.0 Build Level 2 provenance, and publishes a GitHub Release with
+# curated release notes (docs/releases/<tag>.md or CHANGELOG.md) and direct
+# attestation links. A hyphenated tag (such as v0.8.1-rc.1) publishes a
+# pre-release. Pull requests touching the release pipeline and manual runs
+# execute every step except release publication.
+on:
+  push:
+    tags:
+      - 'v*'
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - scripts/repro-build.sh
+      - scripts/extract-release-notes.sh
+      - CHANGELOG.md
+      - docs/releases/**
+  workflow_dispatch:
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  GOFLAGS: -mod=readonly
+
+jobs:
+  build:
+    name: build ${{ matrix.goos }}/${{ matrix.goarch }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - { goos: linux, goarch: amd64, want_arch: "GOAMD64=v2" }
+          - { goos: linux, goarch: arm64, want_arch: "GOARM64=v8.0" }
+          - { goos: darwin, goarch: amd64, want_arch: "GOAMD64=v1" }
+          - { goos: darwin, goarch: arm64, want_arch: "GOARM64=v8.4" }
+          - { goos: windows, goarch: amd64, want_arch: "GOAMD64=v2" }
+          - { goos: windows, goarch: arm64, want_arch: "GOARM64=v8.1" }
+    env:
+      GOOS: ${{ matrix.goos }}
+      GOARCH: ${{ matrix.goarch }}
+      WANT_ARCH: ${{ matrix.want_arch }}
+      CGO_ENABLED: "0"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build ivnpd and verify clean-room reproducibility
+        shell: bash
+        run: |
+          set -euo pipefail
+          target="${GOOS}-${GOARCH}"
+          tag_label="dryrun"
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            tag_label="${GITHUB_REF_NAME}"
+          fi
+          name="ivnpd-${tag_label}-${target}"
+          exe="ivnpd"
+          if [ "$GOOS" = "windows" ]; then
+            exe="ivnpd.exe"
+          fi
+
+          # Build both A and clean-room B into RUNNER_TEMP so the git checkout
+          # stays strictly clean for Go -buildvcs=true module version stamping.
+          head_sha=$(git rev-parse HEAD)
+          build_a_bin="${RUNNER_TEMP}/build-a-${target}-${exe}"
+          clean_dir="${RUNNER_TEMP}/ivnp-clean-repro-${target}"
+          clean_cache="${RUNNER_TEMP}/ivnp-clean-gocache-${target}"
+          clean_bin="${RUNNER_TEMP}/clean-${target}-${exe}"
+          cleanup() {
+            rm -rf -- "$build_a_bin" "$clean_dir" "$clean_cache" "$clean_bin"
+          }
+          trap cleanup EXIT
+          rm -rf -- "$build_a_bin" "$clean_dir" "$clean_cache" "$clean_bin"
+
+          ./scripts/repro-build.sh "$build_a_bin" ./cmd/ivnpd
+
+          git clone --local --no-hardlinks --no-checkout --quiet . "$clean_dir"
+          git -C "$clean_dir" fetch --tags --quiet "$PWD"
+          git -C "$clean_dir" checkout --detach --quiet "$head_sha"
+          GOCACHE="$clean_cache" "$clean_dir/scripts/repro-build.sh" "$clean_bin" ./cmd/ivnpd
+
+          sha_a=$(sha256sum -- "$build_a_bin" | awk '{ print $1 }')
+          sha_b=$(sha256sum -- "$clean_bin" | awk '{ print $1 }')
+          echo "Build A SHA-256: $sha_a"
+          echo "Clean B SHA-256: $sha_b"
+          if [ "$sha_a" != "$sha_b" ]; then
+            echo "clean-room reproducibility mismatch for ${target}: ${sha_a} != ${sha_b}" >&2
+            go version -m "$build_a_bin" >&2 || true
+            go version -m "$clean_bin" >&2 || true
+            exit 1
+          fi
+
+          mkdir -p "dist/${name}"
+          cp -- "$build_a_bin" "dist/${name}/${exe}"
+
+          mod_version=$(go version -m "dist/${name}/${exe}" | awk '$1 == "mod" { print $3 }')
+          arch_setting=$(go version -m "dist/${name}/${exe}" | awk '$1 == "build" && $2 ~ /^GO(AMD64|ARM64)=/ { print $2 }')
+          echo "module version: $mod_version"
+          echo "arch setting:   $arch_setting"
+          if [ "$arch_setting" != "$WANT_ARCH" ]; then
+            echo "arch setting ${arch_setting} differs from expected ${WANT_ARCH}" >&2
+            exit 1
+          fi
+          if [ "$GITHUB_REF_TYPE" = "tag" ] && [ "$mod_version" != "$GITHUB_REF_NAME" ]; then
+            echo "module version ${mod_version} differs from tag ${GITHUB_REF_NAME}" >&2
+            exit 1
+          fi
+
+          if [ "$(go env GOHOSTOS)/$(go env GOHOSTARCH)" = "${GOOS}/${GOARCH}" ]; then
+            ver_out=$("dist/${name}/${exe}" -version)
+            echo "ivnpd -version: $ver_out"
+            if [ "$GITHUB_REF_TYPE" = "tag" ] && [ "$ver_out" != "$GITHUB_REF_NAME" ]; then
+              echo "ivnpd -version (${ver_out}) differs from tag ${GITHUB_REF_NAME}" >&2
+              exit 1
+            fi
+            "dist/${name}/${exe}" -memory -test-config
+          fi
+
+          cp -- LICENSE README.md "dist/${name}/"
+          source_date_epoch=$(git log -1 --format=%ct)
+          chmod 0755 "dist/${name}/${exe}"
+          chmod 0644 "dist/${name}/LICENSE" "dist/${name}/README.md"
+          find "dist/${name}" -exec touch -h -d "@${source_date_epoch}" -- {} +
+
+          cd dist
+          if [ "$GOOS" = "windows" ]; then
+            find "$name" -print | LC_ALL=C sort | zip -X -q -@ "${name}.zip"
+          else
+            tar --sort=name --mtime="@${source_date_epoch}" --owner=0 --group=0 --numeric-owner \
+              -cf - "$name" | gzip -n -9 > "${name}.tar.gz"
+          fi
+          rm -rf -- "$name"
+
+      - name: Upload archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ivnpd-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Attest SLSA v1.0 L2 and publish
+    needs: [build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download archives
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Write checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+          LC_ALL=C sha256sum -- ivnpd-* > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Attest SLSA v1.0 Build Level 2 provenance
+        id: attest
+        if: github.event.repository.private != true && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/ivnpd-*
+            dist/SHA256SUMS
+
+      - name: Verify SLSA provenance and export Sigstore bundle
+        if: steps.attest.outcome == 'success'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUNDLE: ${{ steps.attest.outputs.bundle-path }}
+        run: |
+          set -euo pipefail
+          name="ivnpd-dryrun"
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            name="ivnpd-${GITHUB_REF_NAME}"
+          fi
+          for subject in dist/ivnpd-* dist/SHA256SUMS; do
+            gh attestation verify "$subject" \
+              --bundle "$BUNDLE" \
+              --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
+              --source-ref "$GITHUB_REF" \
+              --deny-self-hosted-runners
+          done
+          cp -- "$BUNDLE" "dist/${name}.sigstore.json"
+
+      - name: Prepare release notes and append SLSA provenance links
+        shell: bash
+        env:
+          ATTESTATION_URL: ${{ steps.attest.outputs.attestation-url }}
+          REPO_FULL: ${{ github.repository }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          tag_label="dryrun"
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            tag_label="${GITHUB_REF_NAME}"
+          fi
+          ./scripts/extract-release-notes.sh "$tag_label" "$REPO_FULL" "$COMMIT_SHA" notes.md
+          {
+            printf '\n## Build provenance attestation\n\n'
+            printf 'GitHub Actions generated SLSA v1.0 Build Level 2 provenance for every release archive and `SHA256SUMS` on GitHub-hosted runners.\n\n'
+            if [ -n "${ATTESTATION_URL}" ]; then
+              printf -- '- **Release attestation record**: %s\n' "${ATTESTATION_URL}"
+            fi
+            printf -- '- **All repository attestations**: https://github.com/%s/attestations\n' "${REPO_FULL}"
+            printf -- '- **Offline Sigstore bundle**: `ivnpd-%s.sigstore.json`\n\n' "${tag_label}"
+            printf 'Verify online against GitHub attestations or offline with the attached Sigstore bundle:\n\n'
+            printf '```bash\n'
+            printf 'gh attestation verify ivnpd-%s-linux-amd64.tar.gz \\\n' "${tag_label}"
+            printf '  --bundle ivnpd-%s.sigstore.json \\\n' "${tag_label}"
+            printf '  --repo %s \\\n' "${REPO_FULL}"
+            printf '  --signer-workflow %s/.github/workflows/release.yml \\\n' "${REPO_FULL}"
+            printf '  --source-ref refs/tags/%s \\\n' "${tag_label}"
+            printf '  --deny-self-hosted-runners\n'
+            printf '```\n'
+          } >> notes.md
+          cat notes.md
+
+      - name: Publish GitHub Release
+        if: github.ref_type == 'tag'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          flags=()
+          case "$GITHUB_REF_NAME" in
+            *-*) flags+=(--prerelease) ;;
+          esac
+          gh release create "$GITHUB_REF_NAME" \
+            --verify-tag \
+            --title "IVNP ${GITHUB_REF_NAME}" \
+            --notes-file notes.md \
+            "${flags[@]}" \
+            dist/*

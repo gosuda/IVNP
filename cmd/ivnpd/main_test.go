@@ -15,11 +15,25 @@ func TestRunPrintsVersion(t *testing.T) {
 	if code := run([]string{"-version"}, &stdout, &stderr); code != 0 {
 		t.Fatalf("run(-version) code = %d, want 0", code)
 	}
-	if got, want := stdout.String(), version+"\n"; got != want {
+	if got, want := stdout.String(), resolvedVersion()+"\n"; got != want {
 		t.Fatalf("run(-version) stdout = %q, want %q", got, want)
 	}
 	if stderr.Len() != 0 {
 		t.Fatalf("run(-version) stderr = %q, want empty", stderr.String())
+	}
+	for _, tc := range []struct {
+		override string
+		modVer   string
+		want     string
+	}{
+		{"dev", "v0.8.1", "v0.8.1"},
+		{"dev", "(devel)", "dev"},
+		{"dev", "", "dev"},
+		{"v0.9.0-custom", "v0.8.1", "v0.9.0-custom"},
+	} {
+		if got := versionFromBuildInfo(tc.override, tc.modVer); got != tc.want {
+			t.Errorf("versionFromBuildInfo(%q, %q) = %q, want %q", tc.override, tc.modVer, got, tc.want)
+		}
 	}
 }
 

@@ -1,6 +1,7 @@
 # IVNP
 
 [![Go Reference](https://badge-api.gosuda.org/badge.svg?label=Go&message=Reference&style=old-school&size=200&letterSpacing=0&labelColor=292724&color=007d9c&labelTextColor=ffffff&textColor=ffffff)](https://pkg.go.dev/gosuda.org/ivnp)
+[![SLSA L2 Attested](https://badge-api.gosuda.org/badge.svg?label=SLSA+L2&message=ATTESTED&style=old-school&size=200&labelColor=24292f&color=1dc99a&labelTextColor=ffffff&textColor=161b22)](https://github.com/gosuda/IVNP/attestations)
 
 IVNP is an I2P network router and application stack written in Go. It operates either as a standalone daemon (`ivnpd`) with built-in proxy and management services, or as an in-memory embedded Go library (`gosuda.org/ivnp`) that exposes standard `net.Conn`, `net.Listener`, and `net.PacketConn` primitives over destination-owned garlic circuits.
 
@@ -24,6 +25,38 @@ Requires **Go 1.27+**.
 ## Standalone Daemon (`ivnpd`)
 
 ### Install and Run
+
+#### Prebuilt Binaries (SLSA v1.0 Level 2 Attested)
+
+Each GitHub Release publishes reproducible static `ivnpd` binaries (with the embedded WebUI) for `linux/amd64`, `linux/arm64`, `darwin/amd64`, `darwin/arm64`, `windows/amd64`, and `windows/arm64`, alongside `SHA256SUMS` and a Sigstore provenance bundle (`ivnpd-<VERSION>.sigstore.json`):
+
+```sh
+VERSION="v0.8.1"
+ARCHIVE="ivnpd-${VERSION}-linux-amd64.tar.gz"
+BASE="https://github.com/gosuda/IVNP/releases/download/${VERSION}"
+
+curl -fsSLO "${BASE}/${ARCHIVE}"
+curl -fsSLO "${BASE}/SHA256SUMS"
+curl -fsSLO "${BASE}/ivnpd-${VERSION}.sigstore.json"
+
+# Verify SHA-256 digest (use shasum -a 256 -c - on macOS):
+grep " ${ARCHIVE}\$" SHA256SUMS | sha256sum -c -
+
+# Verify SLSA v1.0 Build Level 2 provenance:
+gh attestation verify "${ARCHIVE}" \
+  --bundle "ivnpd-${VERSION}.sigstore.json" \
+  --repo gosuda/IVNP \
+  --signer-workflow gosuda/IVNP/.github/workflows/release.yml \
+  --source-ref "refs/tags/${VERSION}" \
+  --deny-self-hosted-runners
+
+tar -xzf "${ARCHIVE}"
+./"ivnpd-${VERSION}-linux-amd64/ivnpd" -config ivnp.conf
+```
+
+Browse all published build provenance records at [GitHub Attestations](https://github.com/gosuda/IVNP/attestations), or reproduce any binary locally from a tagged checkout with `./scripts/repro-build.sh ./dist/ivnpd ./cmd/ivnpd`.
+
+#### Install from Source with Go
 
 ```sh
 go install gosuda.org/ivnp/cmd/ivnpd@latest

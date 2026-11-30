@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"syscall"
@@ -19,6 +20,26 @@ import (
 )
 
 var version = "dev"
+
+func resolvedVersion() string {
+	if version != "" && version != "dev" {
+		return version
+	}
+	if info, ok := debug.ReadBuildInfo(); ok {
+		return versionFromBuildInfo(version, info.Main.Version)
+	}
+	return version
+}
+
+func versionFromBuildInfo(override, modVersion string) string {
+	if override != "" && override != "dev" {
+		return override
+	}
+	if modVersion != "" && modVersion != "(devel)" {
+		return modVersion
+	}
+	return override
+}
 
 func main() {
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
@@ -51,7 +72,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	if *showVersion {
-		fmt.Fprintln(stdout, version)
+		fmt.Fprintln(stdout, resolvedVersion())
 		return 0
 	}
 	overrideConfig := func(target *state.ConfigurationOperating) {

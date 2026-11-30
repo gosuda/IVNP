@@ -8,6 +8,7 @@ data/
 
 # Binaries & test artifacts
 /ivnpd
+/dist/
 *.test
 *.out
 

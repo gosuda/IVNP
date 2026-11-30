@@ -115,6 +115,26 @@ func TestConnectedUDPSocketLazyDialBoundsAndCleanup(t *testing.T) {
 		t.Fatalf("WriteTo echo3 after DropPeer: %v", err)
 	}
 
+	// Drain echoed replies from echo2 and echo3 before advancing the fake clock
+	// so neither readPeerLoop can stamp lastUsed with the advanced timestamp.
+	if err := sock.SetReadDeadline(time.Unix(0, currentNow.Load()).Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	seen := make(map[netip.AddrPort]bool, 2)
+	for range 2 {
+		_, _, _, from, readErr := sock.ReadMsgUDPAddrPort(buf, nil)
+		if readErr != nil {
+			t.Fatalf("drain echo reply: %v", readErr)
+		}
+		seen[from] = true
+	}
+	if !seen[echo2] || !seen[echo3] {
+		t.Fatalf("drained replies from %v, want both %v and %v", seen, echo2, echo3)
+	}
+	if err := sock.SetReadDeadline(time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+
 	// Advancing clock past IdleTimeout allows evicting idle peers on next dial.
 	currentNow.Store(now.Add(10 * time.Second).UnixNano())
 	if _, err := sock.WriteToUDPAddrPort([]byte("p1-again"), echo1); err != nil {
