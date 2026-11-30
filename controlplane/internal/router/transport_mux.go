@@ -840,8 +840,8 @@ func (m *TransportMux) countUsableRemoteRouterInfos(now time.Time, limit int) in
 		if controlplanenetdb.ReseedRouterInfoFresh(peer.Info, nowMillis) != nil {
 			return true
 		}
-		vquicCapable := m.vquic != nil && dataplane.RouterVQUICPeerCapable(peer.Info, nowMillis)
-		vtlsCapable := m.vtls != nil && dataplane.RouterVTLSPeerCapable(peer.Info, nowMillis)
+		vquicCapable := m.vquic != nil && veilPeerCapable(m.vquic, peer.Info, nowMillis, dataplane.RouterVQUICPeerCapable)
+		vtlsCapable := m.vtls != nil && veilPeerCapable(m.vtls, peer.Info, nowMillis, dataplane.RouterVTLSPeerCapable)
 		ntcp2Capable := m.ntcp2 != nil && dataplane.RouterNTCP2PeerCapable(peer.Info, nowMillis)
 		ssu2Capable := m.ssu2 != nil && dataplane.RouterSSU2PeerCapable(peer.Info, nowSeconds)
 		if vquicCapable || vtlsCapable || ntcp2Capable || ssu2Capable {
@@ -890,11 +890,22 @@ func (m *TransportMux) CanBuildTunnel(peer foundation.Hash) bool {
 	}
 	now := m.currentTime()
 	nowMillis := uint64(now.UnixMilli())
-	vquicOK := m.vquic != nil && dataplane.RouterVQUICPeerCapable(ref.Info, nowMillis) && peerReachableByManager(m.vquic, ref.Info)
-	vtlsOK := m.vtls != nil && dataplane.RouterVTLSPeerCapable(ref.Info, nowMillis) && peerReachableByManager(m.vtls, ref.Info)
+	vquicOK := m.vquic != nil && veilPeerCapable(m.vquic, ref.Info, nowMillis, dataplane.RouterVQUICPeerCapable) && peerReachableByManager(m.vquic, ref.Info)
+	vtlsOK := m.vtls != nil && veilPeerCapable(m.vtls, ref.Info, nowMillis, dataplane.RouterVTLSPeerCapable) && peerReachableByManager(m.vtls, ref.Info)
 	ntcp2OK := m.ntcp2 != nil && dataplane.RouterNTCP2PeerCapable(ref.Info, nowMillis) && peerReachableByManager(m.ntcp2, ref.Info)
 	ssu2OK := m.ssu2 != nil && m.directSSU2RouterInfoCapable(ref.Info, uint64(now.Unix()))
 	return vquicOK || vtlsOK || ntcp2OK || ssu2OK
+}
+
+type veilPeerCapableInspector interface {
+	PeerCapable(foundation.NetworkDatabaseRouterInfo, uint64) bool
+}
+
+func veilPeerCapable(manager dataplane.RouterTransportManager, info foundation.NetworkDatabaseRouterInfo, nowMillis uint64, fallback func(foundation.NetworkDatabaseRouterInfo, uint64) bool) bool {
+	if inspector, ok := manager.(veilPeerCapableInspector); ok {
+		return inspector.PeerCapable(info, nowMillis)
+	}
+	return fallback(info, nowMillis)
 }
 
 func peerReachableByManager(manager dataplane.RouterTransportManager, info foundation.NetworkDatabaseRouterInfo) bool {
@@ -954,10 +965,10 @@ func (m *TransportMux) capabilities(peer foundation.Hash) (transportCapabilities
 		return transportCapabilities{}, false
 	}
 	var capabilities transportCapabilities
-	if m.vquic != nil && dataplane.RouterVQUICPeerCapable(ref.Info, nowMillis) && peerReachableByManager(m.vquic, ref.Info) {
+	if m.vquic != nil && veilPeerCapable(m.vquic, ref.Info, nowMillis, dataplane.RouterVQUICPeerCapable) && peerReachableByManager(m.vquic, ref.Info) {
 		capabilities.vquic = m.vquic
 	}
-	if m.vtls != nil && dataplane.RouterVTLSPeerCapable(ref.Info, nowMillis) && peerReachableByManager(m.vtls, ref.Info) {
+	if m.vtls != nil && veilPeerCapable(m.vtls, ref.Info, nowMillis, dataplane.RouterVTLSPeerCapable) && peerReachableByManager(m.vtls, ref.Info) {
 		capabilities.vtls = m.vtls
 	}
 	if m.ntcp2 != nil && dataplane.RouterNTCP2PeerCapable(ref.Info, nowMillis) {

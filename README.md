@@ -14,7 +14,7 @@ Requires **Go 1.27+**.
 - **Modern I2P Transport & Crypto Stack**: Full implementations of **NTCP2** (TCP with AES-256-CBC ephemeral key obfuscation and SipHash-2-4 frame length masking) and **SSU2** (UDP with ChaCha20 header protection, stateless retry tokens, persisted `NewToken` warm reconnects, 7-message peer testing, introducer hole punching, and outbound-only per-peer connected UDP sockets with zero wildcard listeners), plus dedicated-network (`netId != 2`, official IVNP `netId = 105`) non-ratcheting **VTLS** (TLS 1.3 TCP) and **VQUIC** (QUIC v1 UDP) transports inspired by XTLS's REALITY with zero added Go dependencies, two-gear anti-open-proxy fallback throttling, a versioned 49-slot class-bitset SNI catalog with deterministic per-relay auto-pinning, single-port multi-`netId` TCP/UDP multiplexing (`SharedPortMux`), and heterogeneous protocol-set negotiation across any subset of `{VQUIC, VTLS, SSU2, NTCP2}`.
 - **Post-Quantum & Ratchet End-to-End Sessions**: `ECIES-X25519-AEAD-Ratchet` (`Noise_IKelg2+hs2_25519_ChaChaPoly_SHA256`) alongside FIPS-203 **ML-KEM-768** and **ML-KEM-1024** hybrid post-quantum LeaseSet2 encryption (`CryptoKeyType` 6 and 7), with zero-ElGamal-math Proposal 144 destination key generation.
 - **Blinded & Authorized LeaseSets**: Full support for `LeaseSet2`, `MetaLeaseSet`, local-only `DialOnly` LeaseSet2, and two-layer ChaCha20 `EncryptedLeaseSet` with RedDSA (`Red25519`) daily key blinding and per-client Diffie-Hellman (`DH`) or Pre-Shared Key (`PSK`) access control.
-- **Multi-Network Contexts, Official Dual-Homed IVNP Preset & Happy Eyeballs**: Bind a single `ivnp.Destination` identity across the official IVNP dedicated overlay (`ivnp_net`, `netId=105`), the public I2P network (`i2p`, `netId=2`), private meshes (`direct` with `0-hop` tunnels, `dedicated` with `1-hop` tunnels), and zero-listener end-user client contexts (`client` with `0-hop out / 1-hop in`, `ParticipationClient`, and NAT-preserving keepalives). `DefaultIVNPRouterConfig` + `IVNPDestinationConfig` runs `ivnp_net` (`105`) and `i2p` (`2`) on one shared TCP/UDP port with zero public leakage; dialing `"ivnp"` (or `DialStream`) races candidate networks via Happy Eyeballs (`250ms` fallback delay), while `Listen` multiplexes accepted streams across all bound networks.
+- **Multi-Network Contexts, Official Dual-Homed IVNP Preset & Happy Eyeballs**: Bind a single `ivnp.Destination` identity across the official IVNP dedicated overlay (`ivnp_net`, `netId=105`), the public I2P network (`i2p`, `netId=2`), private meshes (`direct` with `0-hop` tunnels, `dedicated` with `1-hop` tunnels), and zero-listener end-user client contexts (`client` with `0-hop out / 1-hop in`, `ParticipationClient`, and NAT-preserving keepalives). `IVNPRouterConfig` runs `ivnp_net` (`105`) and `i2p` (`2`) on one shared TCP/UDP port with zero public leakage, and `DefaultDestinationConfig()` inherits all configured router networks and their profile defaults automatically; `DialStream` races candidate networks via Happy Eyeballs (`250ms` fallback delay), while `ListenStream` multiplexes accepted streams across all bound networks.
 - **Compile-Time Datagram Authentication Separation**: `Destination.ListenPacket` serves only cryptographically authenticated protocols (`Datagram1` and target-bound `Datagram2`) and implements `net.PacketConn`. Unauthenticated protocols (`Raw` and `Datagram3`) require `Destination.ListenUnauthPacket`, preventing callers from mistaking a spoofable source hash for a verified `net.Addr`.
 - **Complete Client Protocol Suite**: Built-in **SAM v3.3** bridge (`STREAM`, `DATAGRAM`, `DATAGRAM2`, `DATAGRAM3`, `RAW`, `PRIMARY` subsessions, and offline signatures), **HTTP/HTTPS-CONNECT** eepsite and outproxy gateway, **SOCKS5** proxy, and a lock-free **AddressBook** resolver with conditional ETag subscriptions.
 - **Strict Layered Architecture & Zero-Allocation Wire Codecs**: Enforced 10-layer unidirectional dependency graph (`L0` through `L9`) backed by `wire.Cursor` zero-copy parsers, power-of-two slab pools, and deterministic `testing/synctest` network simulation (`internal/simnet`).
@@ -123,15 +123,15 @@ func runService(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
 
-	cfg := ivnp.DefaultRouterConfig()
+	cfg := ivnp.I2PRouterConfig()
 	router, err := ivnp.NewRouter(ctx, cfg)
 	if err != nil {
 		return err
 	}
 	defer router.Close()
 
-	// NewDestination builds inbound/outbound client tunnels and confirms
-	// LeaseSet2 publication before returning.
+	// NewDestination inherits router networks and profile defaults, builds
+	// inbound/outbound client tunnels, and confirms LeaseSet2 publication.
 	dest, err := router.NewDestination(ctx, ivnp.DefaultDestinationConfig())
 	if err != nil {
 		return err
@@ -159,12 +159,12 @@ func runService(ctx context.Context) error {
 
 ### Official Dual-Homed IVNP Preset (`netId = 105` + Public `i2p`) and Happy Eyeballs
 
-`DefaultIVNPRouterConfig` runs the official IVNP dedicated network (`ivnp_net`, `netId = 105`, with `VQUIC`, `VTLS`, `NTCP2`, and `SSU2`, automatic SNI class pinning, and the default reseed endpoint `https://hotseed.gosuda.org/i2pseeds.su3?netid=105`, disableable with `WithDisableReseed()`) alongside public I2P (`i2p`, `netId = 2`, `NTCP2` and `SSU2` only) over one shared TCP port and one shared UDP port (`SharedPorts = true`). Pairing it with `IVNPDestinationConfig` binds a single `.b32.i2p` address across both overlays while keeping routing tables and `RouterInfo` records isolated:
+`IVNPRouterConfig` composes `IVNPNetwork()` (`ivnp_net`, `netId = 105`, with `VQUIC`, `VTLS`, `NTCP2`, and `SSU2`, automatic SNI class pinning, and the default reseed endpoint `https://hotseed.gosuda.org/i2pseeds.su3?netid=105`, disableable with `WithDisableReseed()`) alongside `I2PNetwork()` (`i2p`, `netId = 2`, `NTCP2` and `SSU2` only) over one shared TCP port and one shared UDP port (`SharedPorts = true`). Pairing it with `DefaultDestinationConfig()` inherits both networks and their respective tunnel profiles automatically while keeping routing tables and `RouterInfo` records isolated:
 
 ```go
 bind := netip.MustParseAddrPort("0.0.0.0:443")
-cfg := ivnp.DefaultIVNPRouterConfig(
-	ivnp.WithListenAddress(bind, bind),
+cfg := ivnp.IVNPRouterConfig(
+	ivnp.WithAllNetworks(ivnp.WithListen(bind)),
 )
 
 router, err := ivnp.NewRouter(ctx, cfg)
@@ -173,11 +173,11 @@ if err != nil {
 }
 defer router.Close()
 
-// Shares one .b32.i2p identity across ivnp_net (1-hop) and public i2p (3-hop).
+// Inherits all router networks (ivnp_net 1-hop + public i2p 3-hop) with one .b32.i2p identity.
 // ReadyAnyNetwork returns as soon as the fastest bound network converges.
 // Opt-in DestinationOptions tune per-network hops and 0-hop direct-first Happy Eyeballs.
-dest, err := router.NewDestination(ctx, ivnp.IVNPDestinationConfig(
-	ivnp.WithNetworkHops(ivnp.NetworkNameIVNP, 1, 0),
+dest, err := router.NewDestination(ctx, ivnp.DefaultDestinationConfig(
+	ivnp.WithHopsOn(ivnp.NetworkNameIVNP, 1, 0),
 	ivnp.WithDirectFirstOn(ivnp.NetworkNameIVNP, 200*time.Millisecond),
 ))
 if err != nil {
@@ -185,16 +185,18 @@ if err != nil {
 }
 defer dest.Close()
 
-// "ivnp" (or DialStream) runs Happy Eyeballs: ivnp_net first, i2p hedged after 250ms.
-conn, err := dest.DialContext(ctx, "ivnp", net.JoinHostPort(remoteB32, "8080"))
+// DialStream runs Happy Eyeballs: ivnp_net first, i2p hedged after 250ms.
+conn, err := dest.DialStream(ctx, net.JoinHostPort(remoteB32, "8080"))
 if err != nil {
 	return err
 }
 defer conn.Close()
-fmt.Println("network:", ivnp.ConnectionNetwork(conn), "path:", ivnp.ConnectionPathOf(conn))
+if info, ok := ivnp.ConnInfo(conn); ok {
+	fmt.Println("network:", info.Network, "path:", info.Path)
+}
 ```
 
-All destination presets (`DefaultDestinationConfig`, `DedicatedDestinationConfig`, `IVNPDestinationConfig`, `DirectDestinationConfig`, and `ClientDestinationConfig`) accept variadic `DestinationOption` modifiers while keeping existing defaults unchanged (`1-hop` on `ivnp_net`, `3-hop` on `i2p`). Use `WithHops(1, 0)` for single-relay asymmetric routing without exposing router IPs in `LeaseSet2`, `WithDirectOutbound` to keep `LeaseSet2` relay-only while attempting 0-hop direct outbound connections, or `WithDirectFirst` to publish a 0-hop direct lease ahead of relayed backups with Happy Eyeballs fallback. Custom overlays can also be composed directly with `NewRouterConfig`, `NewDedicatedNetwork`, `NewDirectNetwork` (`0-hop` low-latency meshes), and `NewClientNetwork` (zero-listener outbound-only `0-hop out / 1-hop in` clients). Calling `dest.DialNetwork(ctx, "ivnp_net", addr)` targets a single named network, and `dest.ListenContext(ctx, "ivnp", ":8080")` returns a merged listener accepting connections from any bound network.
+`DefaultDestinationConfig()` inherits both the router's configured networks (use `WithNetworks(...)` to bind a subset) and each bound network's profile defaults (`3-hop` on `public`, `1-hop` on `dedicated`, `0-hop` on `direct`, `1-in/0-out` on `client`). Explicit tunnel-shape presets (`DedicatedDestinationConfig`, `DirectDestinationConfig`, and `ClientDestinationConfig`) and `router.NewDestination(ctx, cfg, opts...)` also accept variadic `DestinationOption` modifiers. Similarly, `I2PRouterConfig`, `IVNPRouterConfig`, `RouterConfig.With`, and `NewRouter` accept variadic `RouterOption` modifiers (`WithAllNetworks`, `WithNetwork`, `WithPersistence`, `WithLogger`, `WithLimits`, `WithResolver`, `WithDefaultNetwork`, `WithSharedPorts`). Use `WithHops(1, 0)` for single-relay asymmetric routing without exposing router IPs in `LeaseSet2`, `WithDirectOutbound` to keep `LeaseSet2` relay-only while attempting 0-hop direct outbound connections, or `WithDirectFirst` to publish a 0-hop direct lease ahead of relayed backups with Happy Eyeballs fallback. Custom overlays can also be composed directly with `NewRouterConfig(primary, extra...)`, `NewDedicatedNetwork`, `NewDirectNetwork` (`0-hop` low-latency meshes), and `NewClientNetwork` (zero-listener outbound-only `0-hop out / 1-hop in` clients). Calling `dest.DialNetwork(ctx, "ivnp_net", addr)` or `dest.ListenNetwork(ctx, "ivnp_net", ":8080")` targets a single named network, while `dest.ListenStream(ctx, ":8080")` returns a merged listener accepting connections from any bound network.
 
 ### Authenticated vs. Unauthenticated Datagrams
 

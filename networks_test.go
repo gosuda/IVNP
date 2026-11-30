@@ -3,6 +3,7 @@ package ivnp
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"net"
 	"net/netip"
 	"path/filepath"
@@ -10,11 +11,12 @@ import (
 	"testing"
 	"time"
 
+	"gosuda.org/ivnp/foundation"
 	"gosuda.org/ivnp/interfaces/destination"
 )
 
-func TestNetworkPlanLegacyDefaults(t *testing.T) {
-	networks, def, err := networkPlan(DefaultRouterConfig())
+func TestNetworkPlanI2PRouterConfig(t *testing.T) {
+	networks, def, err := networkPlan(I2PRouterConfig())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -26,41 +28,36 @@ func TestNetworkPlanLegacyDefaults(t *testing.T) {
 	}
 }
 
-func TestNetworkPlanRejectsLegacyMixing(t *testing.T) {
-	cfg := RouterConfig{
-		NetworkID: 2, // legacy field set alongside Networks
-		Networks:  []NetworkConfig{DefaultI2PNetwork()},
-		Limits:    DefaultRouterConfig().Limits,
-	}
-	if _, _, err := networkPlan(cfg); err == nil {
-		t.Fatal("legacy fields combined with Networks were accepted")
+func TestNetworkPlanRejectsEmptyNetworks(t *testing.T) {
+	if _, _, err := networkPlan(RouterConfig{Limits: defaultRouterLimits()}); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("empty Networks err = %v, want ErrInvalidConfig", err)
 	}
 }
 
 func TestNetworkPlanEntryRules(t *testing.T) {
 	// An entry with an empty name is rejected.
-	bad := DefaultI2PNetwork()
+	bad := I2PNetwork()
 	bad.Name = ""
 	if _, _, err := networkPlan(RouterConfig{Networks: []NetworkConfig{bad}}); err == nil {
 		t.Fatal("entry with an empty name was accepted")
 	}
 
 	// A name outside [a-zA-Z0-9_] collides with the protocol suffix grammar.
-	bad = DefaultI2PNetwork()
+	bad = I2PNetwork()
 	bad.Name = "corp-net"
 	if _, _, err := networkPlan(RouterConfig{Networks: []NetworkConfig{bad}}); err == nil {
 		t.Fatal("entry with a hyphenated name was accepted")
 	}
 
 	// Non-ASCII digits must not be accepted under [a-zA-Z0-9_].
-	bad = DefaultI2PNetwork()
+	bad = I2PNetwork()
 	bad.Name = "corp\u0663" // Arabic-Indic digit 3
 	if _, _, err := networkPlan(RouterConfig{Networks: []NetworkConfig{bad}}); err == nil {
 		t.Fatal("entry with non-ASCII digit was accepted")
 	}
 
 	// A custom public-network name is valid.
-	custom := DefaultI2PNetwork()
+	custom := I2PNetwork()
 	custom.Name = "main"
 	networks, def, err := networkPlan(RouterConfig{Networks: []NetworkConfig{custom}})
 	if err != nil || def != "main" || networks[0].Name != "main" {
@@ -68,34 +65,34 @@ func TestNetworkPlanEntryRules(t *testing.T) {
 	}
 
 	// A zero or out-of-range network id.
-	bad = DefaultI2PNetwork()
+	bad = I2PNetwork()
 	bad.NetworkID = 0
 	if _, _, err := networkPlan(RouterConfig{Networks: []NetworkConfig{bad}}); err == nil {
 		t.Fatal("entry with netId 0 was accepted")
 	}
-	bad = DefaultI2PNetwork()
+	bad = I2PNetwork()
 	bad.NetworkID = 256
 	if _, _, err := networkPlan(RouterConfig{Networks: []NetworkConfig{bad}}); err == nil {
 		t.Fatal("entry with netId 256 was accepted")
 	}
 
 	// Duplicate network ids.
-	two := DefaultI2PNetwork()
+	two := I2PNetwork()
 	two.Name = "other"
-	if _, _, err := networkPlan(RouterConfig{Networks: []NetworkConfig{DefaultI2PNetwork(), two}}); err == nil {
+	if _, _, err := networkPlan(RouterConfig{Networks: []NetworkConfig{I2PNetwork(), two}}); err == nil {
 		t.Fatal("duplicate netIds were accepted")
 	}
 
 	// No enabled transport.
-	bad = DefaultI2PNetwork()
+	bad = I2PNetwork()
 	bad.NTCP2, bad.SSU2 = TransportConfig{}, TransportConfig{}
 	if _, _, err := networkPlan(RouterConfig{Networks: []NetworkConfig{bad}}); err == nil {
 		t.Fatal("entry without transports was accepted")
 	}
 
 	// An out-of-range participation value.
-	bad = DefaultI2PNetwork()
-	bad.Participation = PublicParticipation(99)
+	bad = I2PNetwork()
+	bad.Participation = Participation(99)
 	if _, _, err := networkPlan(RouterConfig{Networks: []NetworkConfig{bad}}); err == nil {
 		t.Fatal("entry with an invalid participation was accepted")
 	}
@@ -114,7 +111,7 @@ func TestNetworkPlanEntryRules(t *testing.T) {
 
 func TestNetworkSpecsMapParticipationToOperatingRoles(t *testing.T) {
 	for _, test := range []struct {
-		participation PublicParticipation
+		participation Participation
 		transit       bool
 		floodfill     bool
 		disableRIPub  bool
@@ -127,12 +124,7 @@ func TestNetworkSpecsMapParticipationToOperatingRoles(t *testing.T) {
 		{ParticipationClient, false, false, true, 0, 0},
 		{ParticipationLight, true, false, false, 8, 128 << 10},
 	} {
-		cfg := DefaultRouterConfig()
-		cfg.NetworkID, cfg.NTCP2, cfg.SSU2 = 0, TransportConfig{}, TransportConfig{}
-		cfg.Bootstrap, cfg.Exploratory = BootstrapConfig{}, TunnelPoolConfig{}
-		native := DefaultI2PNetwork()
-		native.Participation = test.participation
-		cfg.Networks = []NetworkConfig{native}
+		cfg := NewRouterConfig(I2PNetwork(WithParticipation(test.participation)))
 		specs, _, err := networkSpecs(cfg)
 		if err != nil {
 			t.Fatalf("participation %d settings error = %v", test.participation, err)
@@ -151,8 +143,7 @@ func TestNetworkSpecsMapParticipationToOperatingRoles(t *testing.T) {
 }
 
 func TestNetworkSpecsScopeEachContextToItsNetID(t *testing.T) {
-	cfg := DefaultRouterConfig()
-	cfg.SetNetworks(DefaultI2PNetwork(), NewNetwork("corp", 77))
+	cfg := NewRouterConfig(I2PNetwork(), NewNetwork("corp", 77))
 	specs, def, err := networkSpecs(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -169,10 +160,9 @@ func TestNetworkSpecsScopeEachContextToItsNetID(t *testing.T) {
 }
 
 func TestNetworkSpecsIsolationPerPersistenceDirectory(t *testing.T) {
-	cfg := DefaultRouterConfig()
 	dir := t.TempDir()
+	cfg := NewRouterConfig(I2PNetwork(), NewNetwork("corp", 77))
 	cfg.Persistence = DefaultPersistenceConfig(dir)
-	cfg.SetNetworks(DefaultI2PNetwork(), NewNetwork("corp", 77))
 	specs, _, err := networkSpecs(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -223,10 +213,8 @@ func TestPeerAdmissionHelpers(t *testing.T) {
 }
 
 func TestNetworkSpecsCarryPeerAdmissionPerContext(t *testing.T) {
-	cfg := DefaultRouterConfig()
-	corp := NewNetwork("corp", 77)
-	corp.AdmitPeer = AdmitPeers()
-	cfg.SetNetworks(DefaultI2PNetwork(), corp)
+	corp := NewNetwork("corp", 77, WithPeerAdmission(AdmitPeers()))
+	cfg := NewRouterConfig(I2PNetwork(), corp)
 	specs, _, err := networkSpecs(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -256,31 +244,59 @@ func TestValidateBootstrapReportsPriorityIndex(t *testing.T) {
 	}
 }
 
-func TestBootstrapEmpty(t *testing.T) {
-	if !bootstrapEmpty(BootstrapConfig{}) {
-		t.Fatal("zero bootstrap reported non-empty")
+func TestWithAutoNATAndRouterPresetOptions(t *testing.T) {
+	defSpecs, _, err := networkSpecs(IVNPRouterConfig())
+	if err != nil {
+		t.Fatalf("IVNPRouterConfig: %v", err)
 	}
-	b := BootstrapConfig{RouterInfos: [][]byte{{1}}}
-	if bootstrapEmpty(b) {
-		t.Fatal("RouterInfos-only bootstrap reported empty")
+	if defSpecs[0].Options.AutoNAT || defSpecs[1].Options.AutoNAT {
+		t.Fatalf("AutoNAT should default to false: ivnp=%t i2p=%t", defSpecs[0].Options.AutoNAT, defSpecs[1].Options.AutoNAT)
 	}
-	b = BootstrapConfig{ReseedTimeout: time.Second}
-	if bootstrapEmpty(b) {
-		t.Fatal("ReseedTimeout-only bootstrap reported empty")
+	if defSpecs[0].Operating.Router.Transit || defSpecs[0].Operating.Router.Floodfill {
+		t.Fatalf("IVNPNetwork must default to client-safe ParticipationOnDemand, got router=%+v", defSpecs[0].Operating.Router)
+	}
+	if defSpecs[1].Operating.Router.Transit || defSpecs[1].Operating.Router.Floodfill {
+		t.Fatalf("IVNPRouterConfig must default i2p to client-safe ParticipationOnDemand, got router=%+v", defSpecs[1].Operating.Router)
+	}
+
+	autoSpecs, _, err := networkSpecs(IVNPRouterConfig(
+		WithAllNetworks(WithAutoNAT(), WithParticipation(ParticipationContributor)),
+	))
+	if err != nil {
+		t.Fatalf("IVNPRouterConfig(WithAllNetworks): %v", err)
+	}
+	if !autoSpecs[0].Options.AutoNAT || !autoSpecs[1].Options.AutoNAT {
+		t.Fatalf("WithAllNetworks(WithAutoNAT) did not propagate: ivnp=%t i2p=%t", autoSpecs[0].Options.AutoNAT, autoSpecs[1].Options.AutoNAT)
+	}
+	if !autoSpecs[0].Operating.Router.Floodfill || !autoSpecs[1].Operating.Router.Floodfill {
+		t.Fatalf("WithAllNetworks(WithParticipation(Contributor)) did not propagate: ivnp=%+v i2p=%+v", autoSpecs[0].Operating.Router, autoSpecs[1].Operating.Router)
+	}
+
+	pubClient := I2PNetwork(WithOutboundOnly(), WithParticipation(ParticipationClient), WithDisableReseed())
+	pubSpecs, _, err := networkSpecs(NewRouterConfig(pubClient))
+	if err != nil {
+		t.Fatalf("I2PNetwork(opts): %v", err)
+	}
+	if !pubSpecs[0].Operating.NTCP2.OutboundOnly || !pubSpecs[0].Operating.Router.DisableRouterInfoPublish || pubSpecs[0].Operating.Reseed.Enabled {
+		t.Fatalf("I2PNetwork options not applied: %+v", pubSpecs[0].Operating)
 	}
 }
 
 func TestResolveDefaultNetwork(t *testing.T) {
-	native := DefaultI2PNetwork()
+	native := I2PNetwork()
 	corp := NewNetwork("corp", 77)
 
-	// The public context is preferred when present.
+	// Without explicit DefaultNetwork, Networks[0] wins neutrally (no netId=2 privilege).
 	def, err := resolveDefaultNetwork(RouterConfig{}, []NetworkConfig{corp, native})
+	if err != nil || def != "corp" {
+		t.Fatalf("order-preserving default = %q, err = %v; want corp", def, err)
+	}
+	def, err = resolveDefaultNetwork(RouterConfig{}, []NetworkConfig{native, corp})
 	if err != nil || def != "i2p" {
-		t.Fatalf("dual-stack default = %q, err = %v", def, err)
+		t.Fatalf("order-preserving default = %q, err = %v; want i2p", def, err)
 	}
 
-	// Without a netId-2 entry the first entry wins.
+	// Single network defaults to itself.
 	def, err = resolveDefaultNetwork(RouterConfig{}, []NetworkConfig{corp})
 	if err != nil || def != "corp" {
 		t.Fatalf("dedicated default = %q, err = %v", def, err)
@@ -333,17 +349,34 @@ func TestDialPolicyInheritanceAndResolve(t *testing.T) {
 	}
 }
 
-func TestConnectionNetwork(t *testing.T) {
-	c1 := &streamConn{netName: "corp-mesh"}
-	if got := ConnectionNetwork(c1); got != "corp-mesh" {
-		t.Fatalf("ConnectionNetwork = %q, want corp-mesh", got)
+func TestConnInfo(t *testing.T) {
+	var localHash, remoteHash Hash
+	localHash[0], remoteHash[0] = 1, 2
+	c1 := &streamConn{
+		netName: "corp-mesh",
+		local:   Addr{Hash: localHash, Port: 4000},
+		remote:  Addr{Hash: remoteHash, Port: 8080},
+	}
+	info, ok := ConnInfo(c1)
+	if !ok {
+		t.Fatal("ConnInfo(streamConn) ok = false, want true")
+	}
+	if info.Network != "corp-mesh" || info.Path != ConnectionPathUnknown || info.LocalAddr != c1.local || info.RemoteAddr != c1.remote {
+		t.Fatalf("ConnInfo = %+v", info)
+	}
+	if err := c1.CloseWrite(); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("CloseWrite on nil underlying conn = %v, want net.ErrClosed", err)
 	}
 
 	pipeA, pipeB := net.Pipe()
 	defer pipeA.Close()
 	defer pipeB.Close()
-	if got := ConnectionNetwork(pipeA); got != "" {
-		t.Fatalf("ConnectionNetwork on plain net.Conn = %q, want empty", got)
+	if info, ok := ConnInfo(pipeA); ok || info.Network != "" {
+		t.Fatalf("ConnInfo(plain net.Conn) = %+v, %t; want zero, false", info, ok)
+	}
+	wrappedPipe := &streamConn{Conn: pipeA, netName: "pipe"}
+	if err := wrappedPipe.CloseWrite(); !errors.Is(err, errors.ErrUnsupported) {
+		t.Fatalf("CloseWrite on non-half-close conn = %v, want errors.ErrUnsupported", err)
 	}
 }
 
@@ -497,6 +530,26 @@ func TestStreamEndpointsFiltering(t *testing.T) {
 	if !errors.Is(err, ErrUnsupportedNetwork) {
 		t.Fatalf("expected ErrUnsupportedNetwork, got %v", err)
 	}
+
+	// 4. Exact bound network name beats generic alias even when named "ivnp" or "stream".
+	ivnpEp := &mockStreamEndpoint{}
+	otherEp := &mockStreamEndpoint{}
+	namedDest := &Destination{
+		nets: []string{"ivnp", "other"},
+		endpoints: map[string]destination.DestinationEndpoint{
+			"ivnp":  ivnpEp,
+			"other": otherEp,
+		},
+	}
+	eps, err = namedDest.streamEndpoints("ivnp", DialPolicy{})
+	if err != nil || len(eps) != 1 || eps[0].name != "ivnp" {
+		t.Fatalf("exact network name 'ivnp' was hijacked: eps=%+v err=%v", eps, err)
+	}
+	// Unqualified "" (used by DialStream/ListenStream) still selects all bound networks.
+	eps, err = namedDest.streamEndpoints("", DialPolicy{})
+	if err != nil || len(eps) != 2 {
+		t.Fatalf("all-networks '' returned eps=%+v err=%v, want 2", eps, err)
+	}
 }
 
 func TestNetworkPresetsAndOptions(t *testing.T) {
@@ -505,8 +558,8 @@ func TestNetworkPresetsAndOptions(t *testing.T) {
 	dedicated := NewDedicatedNetwork(
 		"dedicated",
 		42,
-		WithListenAddress(bind, bind),
-		WithAdvertisedAddress(adv, adv),
+		WithListen(bind),
+		WithAdvertise(adv),
 		WithPeerSeeds([]byte{1, 2, 3}),
 		WithNetDBConfig(NetDBConfig{MinRouters: 3}),
 		WithTunnelTiming(3*time.Second, 2*time.Second, 3),
@@ -514,8 +567,7 @@ func TestNetworkPresetsAndOptions(t *testing.T) {
 	)
 	direct := NewDirectNetwork("direct", 88)
 
-	cfg := DefaultRouterConfig()
-	cfg.SetNetworks(dedicated, direct)
+	cfg := NewRouterConfig(dedicated, direct)
 	specs, def, err := networkSpecs(cfg)
 	if err != nil {
 		t.Fatalf("networkSpecs failed: %v", err)
@@ -562,13 +614,13 @@ func TestNewRouterConfigAndLoopbackAdvertisedByProfile(t *testing.T) {
 	// NewRouterConfig avoids legacy top-level field conflicts.
 	cfg := NewRouterConfig(
 		NewDirectNetwork("lan", 77,
-			WithListenAddress(loopback, loopback),
-			WithAdvertisedAddress(loopback, loopback),
+			WithListen(loopback),
+			WithAdvertise(loopback),
 			WithBucketSubnetQuota(0),
 		),
 		NewDedicatedNetwork("corp", 78,
-			WithListenAddress(loopback, loopback),
-			WithAdvertisedAddress(loopback, loopback),
+			WithListen(loopback),
+			WithAdvertise(loopback),
 			WithBucketSubnetQuota(12),
 		),
 	)
@@ -586,13 +638,13 @@ func TestNewRouterConfigAndLoopbackAdvertisedByProfile(t *testing.T) {
 		t.Fatalf("WithBucketSubnetQuota(12) = %+v", specs[1].Operating.NetDB)
 	}
 
-	// Default NewRouterConfig() with no args produces a valid public i2p router config.
-	if _, defPublic, err := networkSpecs(NewRouterConfig()); err != nil || defPublic != "i2p" {
-		t.Fatalf("NewRouterConfig() = def %q err %v", defPublic, err)
+	// I2PRouterConfig produces a valid public i2p router config.
+	if _, defPublic, err := networkSpecs(I2PRouterConfig()); err != nil || defPublic != "i2p" {
+		t.Fatalf("I2PRouterConfig() = def %q err %v", defPublic, err)
 	}
 
 	// Public profile must continue rejecting loopback Advertised addresses.
-	pub := DefaultI2PNetwork()
+	pub := I2PNetwork()
 	pub.NTCP2.Advertised = loopback
 	if _, _, err := networkSpecs(NewRouterConfig(pub)); err == nil {
 		t.Fatal("public profile accepted loopback Advertised address")
@@ -646,19 +698,91 @@ func TestAuditHardeningConfigGuards(t *testing.T) {
 
 	// Client network on official netId=2 must reject 0-hop outbound unless explicitly allowed.
 	if _, _, err := networkSpecs(NewRouterConfig(NewClientNetwork("i2p", NetworkIDPublicI2P))); err == nil {
-		t.Fatal("NewClientNetwork on netId=2 accepted zero-hop outbound without WithAllowZeroHopOnPublic")
+		t.Fatal("NewClientNetwork on netId=2 accepted zero-hop outbound without WithAllowZeroHop")
 	}
-	if _, _, err := networkSpecs(NewRouterConfig(NewClientNetwork("i2p", NetworkIDPublicI2P, WithAllowZeroHopOnPublic()))); err != nil {
-		t.Fatalf("NewClientNetwork on netId=2 with WithAllowZeroHopOnPublic failed: %v", err)
+	if _, _, err := networkSpecs(NewRouterConfig(NewClientNetwork("i2p", NetworkIDPublicI2P, WithAllowZeroHop()))); err != nil {
+		t.Fatalf("NewClientNetwork on netId=2 with WithAllowZeroHop failed: %v", err)
 	}
 
-	// WithListenAddress must clear OutboundOnly set by NewClientNetwork.
-	specs, _, err := networkSpecs(NewRouterConfig(NewClientNetwork("lan", 77, WithListenAddress(loopback, loopback))))
+	// WithListen must clear OutboundOnly set by NewClientNetwork.
+	specs, _, err := networkSpecs(NewRouterConfig(NewClientNetwork("lan", 77, WithListen(loopback))))
 	if err != nil {
-		t.Fatalf("NewClientNetwork with WithListenAddress failed: %v", err)
+		t.Fatalf("NewClientNetwork with WithListen failed: %v", err)
 	}
 	if specs[0].Operating.NTCP2.OutboundOnly || specs[0].Operating.SSU2.OutboundOnly {
-		t.Fatalf("WithListenAddress left OutboundOnly set: ntcp2=%+v ssu2=%+v", specs[0].Operating.NTCP2, specs[0].Operating.SSU2)
+		t.Fatalf("WithListen left OutboundOnly set: ntcp2=%+v ssu2=%+v", specs[0].Operating.NTCP2, specs[0].Operating.SSU2)
+	}
+
+	// SharedPort must propagate WithListen onto VTLS/VQUIC regardless of option order.
+	privVeil := NewDedicatedNetwork("corp", 77,
+		WithListen(loopback),
+		WithSharedPort(),
+		WithVTLS(VeilTransportConfig{TransportConfig: TransportConfig{Enabled: true}}),
+		WithVQUIC(VeilTransportConfig{TransportConfig: TransportConfig{Enabled: true}}),
+	)
+	privSpecs, _, err := networkSpecs(NewRouterConfig(privVeil))
+	if err != nil {
+		t.Fatalf("dedicated network with VTLS/VQUIC + SharedPort failed: %v", err)
+	}
+	if privSpecs[0].Operating.VTLS.Bind.Port != loopback.Port() || privSpecs[0].Operating.VQUIC.Bind.Port != loopback.Port() {
+		t.Fatalf("order-independent SharePort bind propagation failed: vtls=%+v vquic=%+v", privSpecs[0].Operating.VTLS.Bind, privSpecs[0].Operating.VQUIC.Bind)
+	}
+	// Order-reversed: WithSharedPort AFTER WithListen and WithVTLS must produce the same result.
+	revVeil := NewDedicatedNetwork("corp2", 78,
+		WithListen(loopback),
+		WithAdvertise(loopback),
+		WithVTLS(VeilTransportConfig{TransportConfig: TransportConfig{Enabled: true}}),
+		WithSharedPort(),
+	)
+	revSpecs, _, err := networkSpecs(NewRouterConfig(revVeil))
+	if err != nil {
+		t.Fatalf("reversed SharePort order failed: %v", err)
+	}
+	if revSpecs[0].Operating.VTLS.Bind.Port != loopback.Port() || revSpecs[0].Operating.VTLS.Advertised.Port != loopback.Port() {
+		t.Fatalf("reversed SharePort failed to propagate bind/adv: bind=%+v adv=%+v", revSpecs[0].Operating.VTLS.Bind, revSpecs[0].Operating.VTLS.Advertised)
+	}
+
+	// WithDisableVTLS / WithDisableVQUIC turn off Veil transports cleanly on IVNPNetwork.
+	noVeil := IVNPNetwork(WithDisableVTLS(), WithDisableVQUIC(), WithDisableReseed())
+	noVeilSpecs, _, err := networkSpecs(NewRouterConfig(noVeil))
+	if err != nil {
+		t.Fatalf("IVNPNetwork with disabled Veil failed: %v", err)
+	}
+	if noVeilSpecs[0].Operating.VTLS.Enabled || noVeilSpecs[0].Operating.VQUIC.Enabled {
+		t.Fatalf("WithDisableVTLS/VQUIC did not disable Veil: vtls=%t vquic=%t", noVeilSpecs[0].Operating.VTLS.Enabled, noVeilSpecs[0].Operating.VQUIC.Enabled)
+	}
+
+	// WithReseedURLs / WithPriorityReseedURLs after WithDisableReseed auto-populate timeouts.
+	reseeded := IVNPNetwork(
+		WithDisableReseed(),
+		WithReseedURLs("https://reseed.example.test/i2pseeds.su3?netid=105"),
+		WithPriorityReseedURLs("https://fast.example.test/i2pseeds.su3?netid=105"),
+	)
+	if _, _, err := networkSpecs(NewRouterConfig(reseeded)); err != nil {
+		t.Fatalf("WithReseedURLs after WithDisableReseed failed: %v", err)
+	}
+
+	// RouterOption ergonomics (WithAllNetworks, WithNetwork) and With() immutability.
+	baseRouter := NewRouterConfig(IVNPNetwork(WithDisableReseed()), I2PNetwork(WithDisableReseed()))
+	customRouter := baseRouter.With(
+		WithPersistence(t.TempDir()),
+		WithSharedPorts(),
+		WithDefaultNetwork(NetworkNamePublicI2P),
+		WithAllNetworks(WithAutoNAT()),
+		WithNetwork(NetworkNameIVNP, WithDisableVTLS()),
+		WithLimits(RouterLimits{MaxDestinations: 16, PacketQueueBytes: 8 << 20, MaxPendingPacketWrites: 16}),
+	)
+	if baseRouter.Persistence != nil || baseRouter.SharedPorts || baseRouter.DefaultNetwork != "" {
+		t.Fatalf("RouterConfig.With mutated original top-level fields: %+v", baseRouter)
+	}
+	if baseRouter.Networks[0].AutoNAT || !baseRouter.Networks[0].VTLS.Enabled {
+		t.Fatalf("RouterConfig.With mutated original Networks[0]: %+v", baseRouter.Networks[0])
+	}
+	if customRouter.Persistence == nil || !customRouter.SharedPorts || customRouter.DefaultNetwork != NetworkNamePublicI2P || customRouter.Limits.MaxDestinations != 16 {
+		t.Fatalf("RouterOptions did not apply top-level fields: %+v", customRouter)
+	}
+	if !customRouter.Networks[0].AutoNAT || !customRouter.Networks[1].AutoNAT || customRouter.Networks[0].VTLS.Enabled {
+		t.Fatalf("WithAllNetworks/WithNetwork did not apply: %+v", customRouter.Networks)
 	}
 
 	// Explicit Bind combined with OutboundOnly must be rejected.
@@ -786,9 +910,9 @@ func TestWaitDestinationReadinessModes(t *testing.T) {
 }
 
 func TestBandwidthLimitConfigAndLowering(t *testing.T) {
-	specs, _, err := networkSpecs(DefaultIVNPRouterConfig())
+	specs, _, err := networkSpecs(IVNPRouterConfig())
 	if err != nil {
-		t.Fatalf("networkSpecs(DefaultIVNPRouterConfig): %v", err)
+		t.Fatalf("networkSpecs(IVNPRouterConfig): %v", err)
 	}
 	if len(specs) != 2 {
 		t.Fatalf("specs len = %d, want 2", len(specs))
@@ -800,15 +924,15 @@ func TestBandwidthLimitConfigAndLowering(t *testing.T) {
 		t.Fatalf("public i2p bandwidth = %+v, want 1 MiB/s", specs[1].Operating.Tunnel)
 	}
 
-	cappedSpecs, _, err := networkSpecs(NewRouterConfig(DefaultIVNPNetwork(WithDestinationBandwidth(8<<20, 0))))
+	cappedSpecs, _, err := networkSpecs(NewRouterConfig(IVNPNetwork(WithDefaultBandwidth(BandwidthLimit{RateBytesPerSecond: 8 << 20}))))
 	if err != nil {
-		t.Fatalf("WithDestinationBandwidth failed: %v", err)
+		t.Fatalf("WithDefaultBandwidth failed: %v", err)
 	}
 	if cappedSpecs[0].Operating.Tunnel.DisableBandwidthLimit || cappedSpecs[0].Operating.Tunnel.BandwidthRateBytesPerSecond != 8<<20 || cappedSpecs[0].Operating.Tunnel.BandwidthBurstBytes != 16<<20 {
 		t.Fatalf("capped ivnp_net bandwidth = %+v", cappedSpecs[0].Operating.Tunnel)
 	}
 
-	if _, _, err := networkSpecs(NewRouterConfig(DefaultIVNPNetwork(func(c *NetworkConfig) {
+	if _, _, err := networkSpecs(NewRouterConfig(IVNPNetwork(func(c *NetworkConfig) {
 		c.Bandwidth = BandwidthLimit{Unlimited: true, RateBytesPerSecond: 1 << 20}
 	}))); err == nil {
 		t.Fatal("accepted contradictory BandwidthLimit{Unlimited: true, Rate > 0}")
@@ -824,5 +948,168 @@ func TestBandwidthLimitConfigAndLowering(t *testing.T) {
 		Bandwidth: &BandwidthLimit{RateBytesPerSecond: 128},
 	}); err == nil {
 		t.Fatal("accepted sub-1KiB destination BandwidthLimit")
+	}
+}
+
+func TestConfigurableNetworkPolicies(t *testing.T) {
+	loopback := netip.MustParseAddrPort("127.0.0.1:0")
+	vtlsCfg := VeilTransportConfig{
+		TransportConfig: TransportConfig{Enabled: true, Bind: loopback, Advertised: loopback},
+	}
+	vquicCfg := VeilTransportConfig{
+		TransportConfig: TransportConfig{Enabled: true, Bind: loopback, Advertised: loopback},
+	}
+
+	// 1. Public profile + netId=2 opting into Veil, 0-hop, private/loopback peers, and unlimited bandwidth.
+	pubLab := NewNetwork("i2p_lab", NetworkIDPublicI2P,
+		WithListen(loopback),
+		WithAdvertise(loopback),
+		WithPeerAddressPolicy(PeerAddressPolicyAny),
+		WithAllowVeil(),
+		WithVTLS(vtlsCfg),
+		WithVQUIC(vquicCfg),
+		WithAllowZeroHop(),
+		WithDefaultBandwidth(BandwidthLimit{Unlimited: true}),
+	)
+	pubLab.Bootstrap = BootstrapConfig{}
+	pubLabSpecs, _, err := networkSpecs(NewRouterConfig(pubLab))
+	if err != nil {
+		t.Fatalf("networkSpecs(public netId=2 opt-ins) unexpected error: %v", err)
+	}
+	if pubLabSpecs[0].Operating.Network.RequirePublicPeerAddresses() {
+		t.Fatal("PeerAddressPolicyAny did not disable RequirePublicPeerAddresses")
+	}
+	if !pubLabSpecs[0].Operating.Network.VeilAllowed() || !pubLabSpecs[0].Operating.VTLS.Enabled || !pubLabSpecs[0].Operating.VQUIC.Enabled {
+		t.Fatalf("WithAllowVeil did not enable Veil on netId=2: %+v", pubLabSpecs[0].Operating.Network)
+	}
+	if !pubLabSpecs[0].Operating.Tunnel.ZeroHopAllowed(pubLabSpecs[0].Operating.Network) {
+		t.Fatal("WithAllowZeroHop did not enable zero-hop on netId=2")
+	}
+	if !pubLabSpecs[0].Operating.Tunnel.DisableBandwidthLimit {
+		t.Fatal("WithDefaultBandwidth(Unlimited) did not remove bandwidth cap on netId=2")
+	}
+
+	// Booting that opt-in public/netId=2 router must start VTLS+VQUIC and publish both in RouterInfo.
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	pubRouter, err := NewRouter(ctx, NewRouterConfig(pubLab), WithLogger(slog.New(slog.DiscardHandler)))
+	if err != nil {
+		t.Fatalf("NewRouter(netId=2 with WithAllowVeil + PeerAddressPolicyAny): %v", err)
+	}
+	defer func() { _ = pubRouter.Close() }()
+	rawRI, err := pubRouter.ExportLocalRouterInfo("i2p_lab")
+	if err != nil {
+		t.Fatalf("ExportLocalRouterInfo(i2p_lab): %v", err)
+	}
+	parsedRI, err := foundation.NetworkDatabaseParseRouterInfo(rawRI)
+	if err != nil {
+		t.Fatalf("ParseRouterInfo(i2p_lab): %v", err)
+	}
+	var hasVTLS, hasVQUIC bool
+	addrs := parsedRI.Addresses()
+	for {
+		addr, ok, nextErr := addrs.Next()
+		if nextErr != nil {
+			t.Fatalf("parsedRI.Addresses().Next(): %v", nextErr)
+		}
+		if !ok {
+			break
+		}
+		switch string(addr.TransportStyle) {
+		case "VTLS":
+			hasVTLS = true
+		case "VQUIC":
+			hasVQUIC = true
+		}
+	}
+	if !hasVTLS || !hasVQUIC {
+		t.Fatalf("opt-in AllowVeil netId=2 RouterInfo missing Veil addresses: vtls=%t vquic=%t", hasVTLS, hasVQUIC)
+	}
+
+	// 2. Dedicated network hardened with PublicOnly, DisallowVeil, DisallowZeroHop, and bandwidth cap.
+	if _, _, err := networkSpecs(NewRouterConfig(NewDedicatedNetwork("strict_loop", 77,
+		WithListen(loopback),
+		WithAdvertise(loopback),
+		WithPeerAddressPolicy(PeerAddressPolicyPublicOnly),
+	))); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("Dedicated + PeerAddressPolicyPublicOnly + loopback advertise err = %v, want ErrInvalidConfig", err)
+	}
+	if _, _, err := networkSpecs(NewRouterConfig(IVNPNetwork(
+		WithDisableReseed(),
+		WithDisallowVeil(),
+	))); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("IVNPNetwork + WithDisallowVeil (with VTLS/VQUIC enabled) err = %v, want ErrInvalidConfig", err)
+	}
+	hardened := NewDedicatedNetwork("strict_corp", 77,
+		WithListen(loopback),
+		WithPeerAddressPolicy(PeerAddressPolicyPublicOnly),
+		WithDisallowVeil(),
+		WithDisallowZeroHop(),
+		WithDefaultBandwidth(BandwidthLimit{RateBytesPerSecond: 2 << 20, BurstBytes: 4 << 20}),
+	)
+	hardenedRouter, err := NewRouter(ctx, NewRouterConfig(hardened), WithLogger(slog.New(slog.DiscardHandler)))
+	if err != nil {
+		t.Fatalf("NewRouter(hardened dedicated): %v", err)
+	}
+	defer func() { _ = hardenedRouter.Close() }()
+	// Zero-hop and WithDirectFirst destinations must be rejected when WithDisallowZeroHop is active.
+	if _, err := hardenedRouter.NewDestination(ctx, DedicatedDestinationConfig(
+		WithReadyMode(ReadyAsync),
+		WithHops(1, 0),
+	)); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("NewDestination(WithHops(1,0) on DisallowZeroHop dedicated) err = %v, want ErrInvalidConfig", err)
+	}
+	if _, err := hardenedRouter.NewDestination(ctx, DedicatedDestinationConfig(
+		WithReadyMode(ReadyAsync),
+		WithDirectFirst(),
+	)); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("NewDestination(WithDirectFirst on DisallowZeroHop dedicated) err = %v, want ErrInvalidConfig", err)
+	}
+	if _, err := hardenedRouter.NewDestination(ctx, DedicatedDestinationConfig(
+		WithReadyMode(ReadyAsync),
+		WithDirectOutbound(),
+	)); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("NewDestination(WithDirectOutbound on DisallowZeroHop dedicated) err = %v, want ErrInvalidConfig", err)
+	}
+}
+
+func TestDestinationInheritsRouterNetworksAndDefaultOrder(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	zero := netip.MustParseAddrPort("127.0.0.1:0")
+
+	// Multi-network router [lan (direct), i2p (public)] with DefaultNetwork overridden to i2p:
+	// DefaultDestinationConfig() must inherit BOTH networks (with DefaultNetwork first) and
+	// each network's own profile tunnel pool (3-hop on i2p, 0-hop on lan) automatically!
+	cfg := NewRouterConfig(
+		NewDirectNetwork("lan", 88, WithDisableSSU2(), WithListenTCP(zero)),
+		I2PNetwork(WithDisableSSU2(), WithListenTCP(zero), WithDisableReseed()),
+	).With(
+		WithDefaultNetwork(NetworkNamePublicI2P),
+		WithLogger(slog.New(slog.DiscardHandler)),
+	)
+	r, err := NewRouter(ctx, cfg)
+	if err != nil {
+		t.Fatalf("NewRouter: %v", err)
+	}
+	defer func() { _ = r.Close() }()
+
+	dest, err := r.NewDestination(ctx, DefaultDestinationConfig(WithReadyMode(ReadyAsync)))
+	if err != nil {
+		t.Fatalf("NewDestination(DefaultDestinationConfig) failed: %v", err)
+	}
+	defer func() { _ = dest.Close() }()
+	if got := dest.Networks(); len(got) != 2 || got[0] != NetworkNamePublicI2P || got[1] != "lan" {
+		t.Fatalf("inherited destination networks = %v, want [%s lan]", got, NetworkNamePublicI2P)
+	}
+
+	// Explicit WithNetworks binds only the requested subset.
+	lanOnly, err := r.NewDestination(ctx, DefaultDestinationConfig(WithNetworks("lan"), WithReadyMode(ReadyAsync)))
+	if err != nil {
+		t.Fatalf("NewDestination(WithNetworks(lan)) failed: %v", err)
+	}
+	defer func() { _ = lanOnly.Close() }()
+	if got := lanOnly.Networks(); len(got) != 1 || got[0] != "lan" {
+		t.Fatalf("subset destination networks = %v, want [lan]", got)
 	}
 }

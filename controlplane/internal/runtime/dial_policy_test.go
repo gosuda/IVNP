@@ -139,10 +139,33 @@ func TestPeerAddressPolicyFollowsNetworkProfileAndID(t *testing.T) {
 		{state.ConfigurationNetwork{ID: 42, Profile: state.ConfigurationNetworkProfileDedicated}, false},
 		{state.ConfigurationNetwork{ID: 42, Profile: state.ConfigurationNetworkProfileDirect}, false},
 		{state.ConfigurationNetwork{ID: 42, Profile: state.ConfigurationNetworkProfileClient}, false},
+		// Explicit PeerAddressPolicy overrides profile and netId defaults in both directions.
+		{state.ConfigurationNetwork{ID: 2, Profile: state.ConfigurationNetworkProfilePublic, PeerAddressPolicy: state.ConfigurationPeerAddressPolicyAny}, false},
+		{state.ConfigurationNetwork{ID: 42, Profile: state.ConfigurationNetworkProfilePublic, PeerAddressPolicy: state.ConfigurationPeerAddressPolicyAny}, false},
+		{state.ConfigurationNetwork{ID: 105, Profile: state.ConfigurationNetworkProfileDedicated, PeerAddressPolicy: state.ConfigurationPeerAddressPolicyPublicOnly}, true},
+		{state.ConfigurationNetwork{ID: 42, Profile: state.ConfigurationNetworkProfileDirect, PeerAddressPolicy: state.ConfigurationPeerAddressPolicyPublicOnly}, true},
 	}
 	for _, test := range tests {
 		if got := requirePublicPeerAddresses(test.network); got != test.public {
 			t.Errorf("requirePublicPeerAddresses(%+v) = %t, want %t", test.network, got, test.public)
 		}
+	}
+
+	// Enabling public-only peer address SSRF filtering on a dedicated overlay must
+	// not downgrade its dedicated throughput profile.
+	hardenedDedicated := state.ConfigurationNetwork{
+		ID:                105,
+		Profile:           state.ConfigurationNetworkProfileDedicated,
+		PeerAddressPolicy: state.ConfigurationPeerAddressPolicyPublicOnly,
+	}
+	if !useDedicatedThroughputProfile(hardenedDedicated) {
+		t.Fatal("PeerAddressPolicyPublicOnly unexpectedly disabled dedicated throughput profile")
+	}
+	if useDedicatedThroughputProfile(state.ConfigurationNetwork{
+		ID:                2,
+		Profile:           state.ConfigurationNetworkProfilePublic,
+		PeerAddressPolicy: state.ConfigurationPeerAddressPolicyAny,
+	}) {
+		t.Fatal("PeerAddressPolicyAny unexpectedly enabled dedicated throughput profile on public netId=2")
 	}
 }

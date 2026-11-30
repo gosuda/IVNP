@@ -59,7 +59,7 @@ func TestVTLSAndVQUICRejectedOnPublicNetworkAndZeroLeakage(t *testing.T) {
 	const secretShortID = "c0ffee1234567890"
 	const secretSNI = "swcdn.apple.com"
 
-	pubNet := DefaultI2PNetwork()
+	pubNet := I2PNetwork()
 	pubNet.Bootstrap = BootstrapConfig{} // no external reseed in unit test
 	pubNet.NTCP2 = TransportConfig{Enabled: true, OutboundOnly: true, MaxSessions: 16, IdleTimeout: time.Minute}
 	pubNet.SSU2 = TransportConfig{Enabled: true, OutboundOnly: true, MaxSessions: 16, IdleTimeout: time.Minute}
@@ -174,8 +174,8 @@ func TestDedicatedHeterogeneousProtocolSetsInteroperateEndToEnd(t *testing.T) {
 	vquicAddrC := reserveLoopbackUDPPort(t)
 	ntcpAddrC := reserveLoopbackTCPPort(t)
 	cfgC := NewRouterConfig(NewDirectNetwork(netName, netID,
-		WithListenAddress(ntcpAddrC, netip.AddrPort{}),
-		WithAdvertisedAddress(ntcpAddrC, netip.AddrPort{}),
+		WithListenTCP(ntcpAddrC),
+		WithAdvertiseTCP(ntcpAddrC),
 		WithDisableSSU2(),
 		WithVTLS(VeilTransportConfig{
 			TransportConfig: TransportConfig{Enabled: true, Bind: vtlsAddrC, Advertised: vtlsAddrC},
@@ -191,8 +191,8 @@ func TestDedicatedHeterogeneousProtocolSetsInteroperateEndToEnd(t *testing.T) {
 	// Router D: {NTCP2} only (legacy/standard transport subset)
 	ntcpAddrD := reserveLoopbackTCPPort(t)
 	cfgD := NewRouterConfig(NewDirectNetwork(netName, netID,
-		WithListenAddress(ntcpAddrD, netip.AddrPort{}),
-		WithAdvertisedAddress(ntcpAddrD, netip.AddrPort{}),
+		WithListenTCP(ntcpAddrD),
+		WithAdvertiseTCP(ntcpAddrD),
 		WithDisableSSU2(),
 	))
 	cfgD.Logger = logger
@@ -311,27 +311,29 @@ func TestOfficialIVNP105DualHomedSharedPortAndHappyEyeballs(t *testing.T) {
 	defer cancel()
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 
-	// 1. Validate official DefaultIVNPRouterConfig preset defaults and public-IP propagation.
-	pubPreset := DefaultIVNPRouterConfig(
-		WithListenAddress(netip.MustParseAddrPort("0.0.0.0:443"), netip.MustParseAddrPort("0.0.0.0:443")),
-		WithAdvertisedAddress(netip.MustParseAddrPort("203.0.113.10:443"), netip.MustParseAddrPort("203.0.113.10:443")),
+	// 1. Validate official IVNPRouterConfig preset defaults and WithAllNetworks propagation.
+	pubPreset := IVNPRouterConfig(
+		WithAllNetworks(
+			WithListen(netip.MustParseAddrPort("0.0.0.0:443")),
+			WithAdvertise(netip.MustParseAddrPort("203.0.113.10:443")),
+		),
 	)
-	if !pubPreset.SharedPorts || pubPreset.DefaultNetwork != NetworkNameIVNP || len(pubPreset.Networks) != 2 {
-		t.Fatalf("DefaultIVNPRouterConfig unexpected shape: shared=%t def=%q nets=%d", pubPreset.SharedPorts, pubPreset.DefaultNetwork, len(pubPreset.Networks))
+	if !pubPreset.SharedPorts || len(pubPreset.Networks) != 2 {
+		t.Fatalf("IVNPRouterConfig unexpected shape: shared=%t nets=%d", pubPreset.SharedPorts, len(pubPreset.Networks))
 	}
 	if pubPreset.Networks[0].NetworkID != NetworkIDIVNP || pubPreset.Networks[1].NetworkID != NetworkIDPublicI2P {
-		t.Fatalf("DefaultIVNPRouterConfig netIDs = [%d, %d], want [105, 2]", pubPreset.Networks[0].NetworkID, pubPreset.Networks[1].NetworkID)
+		t.Fatalf("IVNPRouterConfig netIDs = [%d, %d], want [105, 2]", pubPreset.Networks[0].NetworkID, pubPreset.Networks[1].NetworkID)
 	}
 	if pubPreset.Networks[1].NTCP2.Advertised != netip.MustParseAddrPort("203.0.113.10:443") ||
 		pubPreset.Networks[1].SSU2.Advertised != netip.MustParseAddrPort("203.0.113.10:443") {
-		t.Fatalf("DefaultIVNPRouterConfig did not mirror global-unicast Advertised onto i2p: ntcp2=%v ssu2=%v",
+		t.Fatalf("WithAllNetworks did not apply Advertised onto i2p: ntcp2=%v ssu2=%v",
 			pubPreset.Networks[1].NTCP2.Advertised, pubPreset.Networks[1].SSU2.Advertised)
 	}
 	if _, defNet, err := networkSpecs(pubPreset); err != nil || defNet != NetworkNameIVNP {
-		t.Fatalf("networkSpecs(DefaultIVNPRouterConfig) def=%q err=%v", defNet, err)
+		t.Fatalf("networkSpecs(IVNPRouterConfig) def=%q err=%v", defNet, err)
 	}
 
-	// 2. Boot a real dual-homed DefaultIVNPRouterConfig (ivnp_net=105 + i2p=2) on
+	// 2. Boot a real dual-homed IVNPRouterConfig (ivnp_net=105 + i2p=2) on
 	// loopback ephemeral ports and verify:
 	// - SINGLE shared OS TCP port across ivnp_net(VTLS, NTCP2) and i2p(NTCP2)
 	// - SINGLE shared OS UDP port across ivnp_net(VQUIC, SSU2) and i2p(SSU2)
@@ -368,22 +370,26 @@ func TestOfficialIVNP105DualHomedSharedPortAndHappyEyeballs(t *testing.T) {
 	}
 
 	zero := netip.MustParseAddrPort("127.0.0.1:0")
-	dualOfficialCfg := DefaultIVNPRouterConfig(
-		WithListenAddress(zero, zero),
-		WithAdvertisedAddress(zero, zero),
-		WithDisableReseed(),
+	dualOfficialCfg := IVNPRouterConfig(
+		WithAllNetworks(
+			WithListen(zero),
+			WithAdvertise(zero),
+			WithDisableReseed(),
+		),
+		WithNetwork(NetworkNamePublicI2P,
+			WithNetworkProfile(NetworkProfileDirect),
+			WithPeerAddressPolicy(PeerAddressPolicyAny),
+			WithAllowZeroHop(),
+			WithListen(zero),
+			WithAdvertise(zero),
+			WithExploratoryPool(TunnelPoolConfig{
+				Inbound:     TunnelDirectionConfig{ZeroHop: true, Count: 1},
+				Outbound:    TunnelDirectionConfig{ZeroHop: true, Count: 1},
+				RenewBefore: 180 * time.Second,
+			}),
+		),
+		WithLogger(logger),
 	)
-	dualOfficialCfg.Logger = logger
-	dualOfficialCfg.Networks[1].Profile = NetworkProfileDirect
-	dualOfficialCfg.Networks[1].Bootstrap = BootstrapConfig{}
-	dualOfficialCfg.Networks[1].TunnelPolicy.AllowZeroHopOnPublic = true
-	dualOfficialCfg.Networks[1].NTCP2.Advertised = zero
-	dualOfficialCfg.Networks[1].SSU2.Advertised = zero
-	dualOfficialCfg.Networks[1].Exploratory = TunnelPoolConfig{
-		Inbound:     TunnelDirectionConfig{ZeroHop: true, Count: 1},
-		Outbound:    TunnelDirectionConfig{ZeroHop: true, Count: 1},
-		RenewBefore: 180 * time.Second,
-	}
 	officialRouter, err := NewRouter(ctx, dualOfficialCfg)
 	if err != nil {
 		t.Fatalf("NewRouter(official dual-homed): %v", err)
@@ -424,9 +430,10 @@ func TestOfficialIVNP105DualHomedSharedPortAndHappyEyeballs(t *testing.T) {
 	// sharing ONE .b32.i2p destination with Happy Eyeballs ("ivnp").
 	const secondaryName = "secondary_net"
 	buildLoopbackDualRouter := func() RouterConfig {
-		primary := DefaultIVNPNetwork(
-			WithListenAddress(zero, zero),
-			WithAdvertisedAddress(zero, zero),
+		primary := IVNPNetwork(
+			WithListen(zero),
+			WithAdvertise(zero),
+			WithParticipation(ParticipationContributor),
 			WithDisableReseed(),
 		)
 		primary.Profile = NetworkProfileDirect
@@ -436,15 +443,14 @@ func TestOfficialIVNP105DualHomedSharedPortAndHappyEyeballs(t *testing.T) {
 			RenewBefore: 180 * time.Second,
 		}
 		secondary := NewDirectNetwork(secondaryName, NetworkIDIVNPTestnet,
-			WithListenAddress(zero, zero),
-			WithAdvertisedAddress(zero, zero),
+			WithListen(zero),
+			WithAdvertise(zero),
 			WithSharedPort(),
 		)
-		cfg := NewRouterConfig(primary, secondary)
-		cfg.DefaultNetwork = NetworkNameIVNP
-		cfg.SharedPorts = true
-		cfg.Logger = logger
-		return cfg
+		return NewRouterConfig(primary, secondary).With(
+			WithSharedPorts(),
+			WithLogger(logger),
+		)
 	}
 
 	routerA, err := NewRouter(ctx, buildLoopbackDualRouter())
@@ -506,21 +512,22 @@ func TestOfficialIVNP105DualHomedSharedPortAndHappyEyeballs(t *testing.T) {
 		t.Fatalf("routerB.WaitReadyAll: %v", err)
 	}
 
-	// Bind ONE shared .b32.i2p destination on each router using IVNPDestinationConfig() shape!
-	destCfg := IVNPDestinationConfig()
-	if destCfg.ReadyMode != ReadyAnyNetwork || destCfg.DialPolicy.Strategy != DialHappyEyeballs ||
-		len(destCfg.Networks) != 2 || destCfg.Networks[0] != NetworkNameIVNP || destCfg.Networks[1] != NetworkNamePublicI2P {
-		t.Fatalf("IVNPDestinationConfig unexpected defaults: %+v", destCfg)
+	// Bind ONE shared .b32.i2p destination on each router using DefaultDestinationConfig():
+	// empty Networks inherits both router networks [ivnp_net, secondary_net], and zero
+	// Tunnels inherits each network's Direct profile (0-hop) automatically!
+	destCfg := DefaultDestinationConfig(WithReadyMode(ReadyBlocking))
+	if destCfg.ReadyMode != ReadyBlocking || destCfg.DialPolicy.Strategy != DialHappyEyeballs || len(destCfg.Networks) != 0 {
+		t.Fatalf("DefaultDestinationConfig unexpected defaults: %+v", destCfg)
 	}
-	destCfg.Networks = []string{NetworkNameIVNP, secondaryName}
-	destCfg.ReadyMode = ReadyBlocking
-	destCfg.Tunnels = DirectDestinationConfig().Tunnels
 
 	serverDest, err := routerB.NewDestination(ctx, destCfg)
 	if err != nil {
 		t.Fatalf("B NewDestination: %v", err)
 	}
 	defer serverDest.Close()
+	if got := serverDest.Networks(); len(got) != 2 || got[0] != NetworkNameIVNP || got[1] != secondaryName {
+		t.Fatalf("B inherited networks = %v, want [%s %s]", got, NetworkNameIVNP, secondaryName)
+	}
 
 	// Single merged listener on "ivnp" accepts from BOTH ivnp_net (105) and secondary_net (106).
 	ln, err := serverDest.ListenContext(ctx, "ivnp", ":8080")
@@ -556,8 +563,8 @@ func TestOfficialIVNP105DualHomedSharedPortAndHappyEyeballs(t *testing.T) {
 			t.Fatalf("DialContext(ivnp): %v", dialErr)
 		}
 		defer conn.Close()
-		if gotNet := ConnectionNetwork(conn); gotNet != NetworkNameIVNP && gotNet != secondaryName {
-			t.Fatalf("ConnectionNetwork = %q, want %q or %q", gotNet, NetworkNameIVNP, secondaryName)
+		if info, ok := ConnInfo(conn); !ok || (info.Network != NetworkNameIVNP && info.Network != secondaryName) {
+			t.Fatalf("ConnInfo = %+v (ok=%t), want %q or %q", info, ok, NetworkNameIVNP, secondaryName)
 		}
 		const msg = "hello-ivnp-happy-eyeballs"
 		if _, err := conn.Write([]byte(msg)); err != nil {
@@ -579,8 +586,8 @@ func TestOfficialIVNP105DualHomedSharedPortAndHappyEyeballs(t *testing.T) {
 			t.Fatalf("DialContext(ivnp_net): %v", dialErr)
 		}
 		defer conn.Close()
-		if gotNet := ConnectionNetwork(conn); gotNet != NetworkNameIVNP {
-			t.Fatalf("ConnectionNetwork = %q, want %q", gotNet, NetworkNameIVNP)
+		if info, ok := ConnInfo(conn); !ok || info.Network != NetworkNameIVNP {
+			t.Fatalf("ConnInfo = %+v (ok=%t), want %q", info, ok, NetworkNameIVNP)
 		}
 		const msg = "hello-dedicated-105"
 		if _, err := conn.Write([]byte(msg)); err != nil {
@@ -602,8 +609,8 @@ func TestOfficialIVNP105DualHomedSharedPortAndHappyEyeballs(t *testing.T) {
 			t.Fatalf("DialContext(secondary_net): %v", dialErr)
 		}
 		defer conn.Close()
-		if gotNet := ConnectionNetwork(conn); gotNet != secondaryName {
-			t.Fatalf("ConnectionNetwork = %q, want %q", gotNet, secondaryName)
+		if info, ok := ConnInfo(conn); !ok || info.Network != secondaryName {
+			t.Fatalf("ConnInfo = %+v (ok=%t), want %q", info, ok, secondaryName)
 		}
 		const msg = "hello-secondary-same-port"
 		if _, err := conn.Write([]byte(msg)); err != nil {

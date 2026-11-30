@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"context"
 	"fmt"
-	"net"
 	"net/netip"
 	"net/url"
 	"path/filepath"
@@ -60,65 +59,6 @@ const (
 	PeerTransportVQUIC = dataplane.RouterPeerTransportVQUIC
 )
 
-type (
-	VeilTransportKind = dataplane.VeilTransportKind
-	SNIClassMask      = dataplane.VeilSNIClassMask
-	SNIProviderMask   = dataplane.VeilSNIProviderMask
-	SNISlotBitset     = dataplane.VeilSNISlotBitset
-	SNIFlags          = dataplane.VeilSNIFlags
-	SNIProfile        = dataplane.VeilSNIProfile
-	SNIServerPolicy   = dataplane.VeilSNIServerPolicy
-	SNIPickRequest    = dataplane.VeilSNIPickRequest
-	SNIPickerConfig   = dataplane.VeilSNIPickerConfig
-	SNIPicker         = dataplane.VeilSNIPicker
-	FallbackPolicy    = dataplane.VeilFallbackPolicy
-)
-
-const (
-	VeilTransportVTLS           = dataplane.VeilTransportVTLS
-	VeilTransportVQUIC          = dataplane.VeilTransportVQUIC
-	SNIDBVersion                = dataplane.VeilSNIDBVersion
-	SNIClassUpdateApple         = dataplane.VeilSNIClassUpdateApple
-	SNIClassUpdateMS            = dataplane.VeilSNIClassUpdateMS
-	SNIClassUpdateOSS           = dataplane.VeilSNIClassUpdateOSS
-	SNIClassAppMedia            = dataplane.VeilSNIClassAppMedia
-	SNIClassWebAssets           = dataplane.VeilSNIClassWebAssets
-	SNIClassDevRegistry         = dataplane.VeilSNIClassDevRegistry
-	SNIClassVendorBuckets       = dataplane.VeilSNIClassVendorBuckets
-	SNIClassStandardsNet        = dataplane.VeilSNIClassStandardsNet
-	SNIClassPinnedEnterprise    = dataplane.VeilSNIClassPinnedEnterprise
-	SNIClassAllDefault          = dataplane.VeilSNIClassAllDefault
-	SNIClassAll                 = dataplane.VeilSNIClassAll
-	SNIProviderApple            = dataplane.VeilSNIProviderApple
-	SNIProviderMicrosoft        = dataplane.VeilSNIProviderMicrosoft
-	SNIProviderGoogle           = dataplane.VeilSNIProviderGoogle
-	SNIProviderCloudflare       = dataplane.VeilSNIProviderCloudflare
-	SNIProviderFastly           = dataplane.VeilSNIProviderFastly
-	SNIProviderAWSVendor        = dataplane.VeilSNIProviderAWSVendor
-	SNIProviderOSS              = dataplane.VeilSNIProviderOSS
-	SNIFlagTCP                  = dataplane.VeilSNIFlagTCP
-	SNIFlagQUIC                 = dataplane.VeilSNIFlagQUIC
-	SNIFlagLikelyBypassMITM     = dataplane.VeilSNIFlagLikelyBypassMITM
-	SNIFlagHighVolumeNatural    = dataplane.VeilSNIFlagHighVolumeNatural
-	SNIFlagVendorReadOnlyBucket = dataplane.VeilSNIFlagVendorReadOnlyBucket
-	SNIFlagDeprecated           = dataplane.VeilSNIFlagDeprecated
-)
-
-var (
-	DefaultSNIDatabase       = dataplane.VeilDefaultSNIDatabase
-	LookupSNIProfile         = dataplane.VeilLookupSNIProfile
-	LookupSNISlot            = dataplane.VeilLookupSNISlot
-	AutoPinServerPolicy      = dataplane.VeilAutoPinServerPolicy
-	PinClassPolicy           = dataplane.VeilPinClassPolicy
-	ParseSNIClassMask        = dataplane.VeilParseSNIClassMask
-	ParseSNIClassNames       = dataplane.VeilParseSNIClassNames
-	ParseSNISlotBitset       = dataplane.VeilParseSNISlotBitset
-	PickSNI                  = dataplane.VeilPickSNI
-	NewSNIPicker             = dataplane.VeilNewSNIPicker
-	DefaultFallbackPolicy    = dataplane.VeilDefaultFallbackPolicy
-	DefaultUDPFallbackPolicy = dataplane.VeilDefaultUDPFallbackPolicy
-)
-
 // ErrPeerDenied is the sentinel marking admission denials: every transport
 // denial (callback error or contained panic) satisfies
 // errors.Is(err, ErrPeerDenied), and helpers wrap it so denials compose.
@@ -170,15 +110,15 @@ func ChainAdmission(checks ...PeerAdmissionFunc) PeerAdmissionFunc {
 	}
 }
 
-// PublicParticipation selects how much a network context contributes to peers.
-type PublicParticipation uint8
+// Participation selects how much a network context contributes to peers.
+type Participation uint8
 
 const (
 	// ParticipationOnDemand runs client-only: the RouterInfo is published but
 	// carries the 'H' (hidden) and forced 'K' bandwidth capabilities so peers
 	// do not select the router for tunnel hops, and transit build requests are
 	// rejected.
-	ParticipationOnDemand PublicParticipation = iota + 1
+	ParticipationOnDemand Participation = iota + 1
 	// ParticipationWarm additionally accepts transit tunnels.
 	ParticipationWarm
 	// ParticipationContributor additionally serves as a floodfill NetDB
@@ -226,16 +166,6 @@ type DialPolicy struct {
 	Networks []string
 }
 
-// ConnectionNetwork returns the bound network name that established this connection
-// (e.g. "i2p" or a dedicated network name). If the connection does not carry a
-// recognized network context, an empty string is returned.
-func ConnectionNetwork(conn net.Conn) string {
-	if na, ok := conn.(interface{ NetworkContext() string }); ok {
-		return na.NetworkContext()
-	}
-	return ""
-}
-
 // NetworkProfile selects the baseline operating preset for a network context.
 type NetworkProfile = state.ConfigurationNetworkProfile
 
@@ -252,6 +182,33 @@ const (
 	// with zero listening sockets, ParticipationClient, asymmetric 0-hop out /
 	// 1-hop in tunnels, and transport keepalives.
 	NetworkProfileClient NetworkProfile = state.ConfigurationNetworkProfileClient
+)
+
+// PeerAddressPolicy controls which peer IP ranges transports may dial or
+// advertise for a network context.
+type PeerAddressPolicy = state.ConfigurationPeerAddressPolicy
+
+const (
+	// PeerAddressPolicyDefault defers to the network profile (global unicast
+	// only on NetworkProfilePublic or netId 2; LAN, VPC, and loopback permitted
+	// on dedicated, direct, and client networks).
+	PeerAddressPolicyDefault PeerAddressPolicy = state.ConfigurationPeerAddressPolicyDefault
+	// PeerAddressPolicyPublicOnly restricts peer dials and advertised addresses
+	// to global unicast IPs, defending against SSRF on internet-facing overlays.
+	PeerAddressPolicyPublicOnly PeerAddressPolicy = state.ConfigurationPeerAddressPolicyPublicOnly
+	// PeerAddressPolicyAny allows private, LAN, VPC, and loopback peer
+	// addresses in addition to global unicast IPs.
+	PeerAddressPolicyAny PeerAddressPolicy = state.ConfigurationPeerAddressPolicyAny
+)
+
+// PolicyOverride explicitly allows or denies a profile-defaulted network or
+// tunnel capability. The zero value defers to the network profile's default.
+type PolicyOverride = state.ConfigurationPolicyOverride
+
+const (
+	PolicyDefault PolicyOverride = state.ConfigurationPolicyDefault
+	PolicyAllow   PolicyOverride = state.ConfigurationPolicyAllow
+	PolicyDeny    PolicyOverride = state.ConfigurationPolicyDeny
 )
 
 // TransitLimits bounds transit participation when transit routing is enabled
@@ -273,13 +230,13 @@ type NetDBConfig struct {
 	ExplorationSteadyDelay    time.Duration
 }
 
-// TunnelPolicyConfig overrides tunnel hop diversity and health probe timing
-// for a network context. Zero values preserve the defaults selected by
-// NetworkConfig.Profile.
+// TunnelPolicyConfig overrides tunnel hop diversity, zero-hop policy, and
+// health probe timing for a network context. Zero values preserve the defaults
+// selected by NetworkConfig.Profile.
 type TunnelPolicyConfig struct {
 	IPRestriction         int
 	DisableIPRestriction  bool
-	AllowZeroHopOnPublic  bool
+	ZeroHop               PolicyOverride
 	MaintenanceInterval   time.Duration
 	ProbeTimeout          time.Duration
 	ProbeFailureThreshold int
@@ -288,9 +245,9 @@ type TunnelPolicyConfig struct {
 // NetworkConfig describes one I2P protocol context: the transports, bootstrap,
 // and tunnel policy serving one netId. Every entry has the same shape: the
 // official I2P network is simply the netId=2 configuration produced by
-// DefaultI2PNetwork, and a dedicated network differs only in field values
-// (its own netId, its own listeners, and its own seed set), which yields an
-// isolated NetDB rather than a different protocol.
+// I2PNetwork, and a dedicated network differs only in field values (its own
+// netId, its own listeners, and its own seed set), which yields an isolated
+// NetDB rather than a different protocol.
 type NetworkConfig struct {
 	// Name is the local handle used in Dial/Listen network strings and
 	// DestinationConfig.Networks. Names match [a-zA-Z0-9_]+ so the
@@ -298,15 +255,26 @@ type NetworkConfig struct {
 	Name      string
 	NetworkID uint32
 	// Profile selects the baseline operating preset ("public", "dedicated",
-	// or "direct"). Empty defaults to NetworkProfilePublic.
+	// "direct", or "client"). Empty defaults to NetworkProfilePublic.
 	Profile NetworkProfile
-	NTCP2   TransportConfig
-	SSU2    TransportConfig
-	VTLS    VeilTransportConfig
-	VQUIC   VeilTransportConfig
+	// PeerAddressPolicy overrides which peer IP ranges transports may dial and
+	// advertise. Zero value defers to Profile/NetworkID defaults.
+	PeerAddressPolicy PeerAddressPolicy
+	// VeilPolicy overrides whether VTLS and VQUIC transports are permitted on
+	// this context. Zero value forbids Veil on public/netId=2 and allows it on
+	// dedicated, direct, and client networks.
+	VeilPolicy PolicyOverride
+	NTCP2      TransportConfig
+	SSU2       TransportConfig
+	VTLS       VeilTransportConfig
+	VQUIC      VeilTransportConfig
 	// SharePort multiplexes enabled TCP transports (VTLS + NTCP2) onto one OS
 	// TCP port and enabled UDP transports (VQUIC + SSU2) onto one OS UDP port.
 	SharePort bool
+	// AutoNAT enables automatic NAT-PMP and UPnP IGD port mapping and external
+	// IP discovery for listening transports that do not specify an explicit
+	// Advertised port. Disabled by default for embedded routers.
+	AutoNAT bool
 	// Bootstrap seeds this context's NetDB via reseed URLs or literal
 	// RouterInfos for the dedicated network.
 	Bootstrap   BootstrapConfig
@@ -319,7 +287,7 @@ type NetworkConfig struct {
 	TunnelPolicy TunnelPolicyConfig
 	// Participation selects this context's contribution; zero selects
 	// ParticipationClient on NetworkProfileClient and ParticipationWarm otherwise.
-	Participation PublicParticipation
+	Participation Participation
 	// TransitLimits bounds concurrent transit tunnels and aggregate transit
 	// bandwidth when transit routing is enabled.
 	TransitLimits TransitLimits
@@ -368,9 +336,15 @@ func WithNetworkProfile(profile NetworkProfile) NetworkOption {
 	}
 }
 
-// WithPublicParticipation sets the explicit participation level.
-func WithPublicParticipation(p PublicParticipation) NetworkOption {
+// WithParticipation sets the explicit transit and NetDB participation level.
+func WithParticipation(p Participation) NetworkOption {
 	return func(c *NetworkConfig) { c.Participation = p }
+}
+
+// WithAutoNAT enables automatic NAT-PMP and UPnP IGD port mapping and public
+// IP discovery for listening transports without an explicit Advertised port.
+func WithAutoNAT() NetworkOption {
+	return func(c *NetworkConfig) { c.AutoNAT = true }
 }
 
 // WithTransitLimits configures concurrent transit tunnel and bandwidth caps.
@@ -378,23 +352,12 @@ func WithTransitLimits(limits TransitLimits) NetworkOption {
 	return func(c *NetworkConfig) { c.TransitLimits = limits }
 }
 
-// WithDestinationBandwidth sets explicit per-destination TX/RX rate and burst
-// shaping (bytes/sec and burst bytes) for destinations bound to this network.
-// Setting burstBytes to 0 defaults to 2x rateBytesPerSec (clamped to [1 KiB, 1 GiB]).
-func WithDestinationBandwidth(rateBytesPerSec, burstBytes uint64) NetworkOption {
+// WithDefaultBandwidth sets the default per-destination TX/RX byte shaping
+// limit for destinations bound to this network. Pass
+// BandwidthLimit{Unlimited: true} to disable rate shaping.
+func WithDefaultBandwidth(limit BandwidthLimit) NetworkOption {
 	return func(c *NetworkConfig) {
-		c.Bandwidth = BandwidthLimit{
-			RateBytesPerSecond: rateBytesPerSec,
-			BurstBytes:         burstBytes,
-		}
-	}
-}
-
-// WithUnlimitedDestinationBandwidth disables per-destination rate shaping on
-// this network context.
-func WithUnlimitedDestinationBandwidth() NetworkOption {
-	return func(c *NetworkConfig) {
-		c.Bandwidth = BandwidthLimit{Unlimited: true}
+		c.Bandwidth = limit
 	}
 }
 
@@ -435,57 +398,90 @@ func WithPeerAdmission(fn PeerAdmissionFunc) NetworkOption {
 	return func(c *NetworkConfig) { c.AdmitPeer = fn }
 }
 
-// WithListenAddress sets the TCP (NTCP2, and VTLS when enabled on a shared
-// port) and UDP (SSU2, and VQUIC when enabled on a shared port) bind addresses
-// and clears OutboundOnly on transports that receive a valid listen address.
-func WithListenAddress(ntcp2Bind, ssu2Bind netip.AddrPort) NetworkOption {
+func applyListenTransport(t *TransportConfig, bind netip.AddrPort) {
+	t.Enabled = true
+	t.OutboundOnly = false
+	t.Bind = bind
+	t.MaxSessions = cmp.Or(t.MaxSessions, 256)
+	t.IdleTimeout = cmp.Or(t.IdleTimeout, 10*time.Minute)
+}
+
+// WithListenTCP sets the TCP listening bind address on enabled TCP transports
+// (NTCP2 and VTLS), clearing OutboundOnly. If neither TCP transport is enabled,
+// NTCP2 is enabled on bind.
+func WithListenTCP(bind netip.AddrPort) NetworkOption {
 	return func(c *NetworkConfig) {
-		if ntcp2Bind.IsValid() {
-			c.NTCP2.Enabled = true
-			c.NTCP2.OutboundOnly = false
-			c.NTCP2.Bind = ntcp2Bind
-			c.NTCP2.MaxSessions = cmp.Or(c.NTCP2.MaxSessions, 256)
-			c.NTCP2.IdleTimeout = cmp.Or(c.NTCP2.IdleTimeout, 10*time.Minute)
-			if c.SharePort && c.VTLS.Enabled {
-				c.VTLS.OutboundOnly = false
-				c.VTLS.Bind = ntcp2Bind
-				c.VTLS.MaxSessions = cmp.Or(c.VTLS.MaxSessions, 256)
-				c.VTLS.IdleTimeout = cmp.Or(c.VTLS.IdleTimeout, 10*time.Minute)
-			}
+		if c.NTCP2.Enabled || !c.VTLS.Enabled {
+			applyListenTransport(&c.NTCP2, bind)
 		}
-		if ssu2Bind.IsValid() {
-			c.SSU2.Enabled = true
-			c.SSU2.OutboundOnly = false
-			c.SSU2.Bind = ssu2Bind
-			c.SSU2.MaxSessions = cmp.Or(c.SSU2.MaxSessions, 256)
-			c.SSU2.IdleTimeout = cmp.Or(c.SSU2.IdleTimeout, 10*time.Minute)
-			if c.SharePort && c.VQUIC.Enabled {
-				c.VQUIC.OutboundOnly = false
-				c.VQUIC.Bind = ssu2Bind
-				c.VQUIC.MaxSessions = cmp.Or(c.VQUIC.MaxSessions, 256)
-				c.VQUIC.IdleTimeout = cmp.Or(c.VQUIC.IdleTimeout, 10*time.Minute)
-			}
+		if c.VTLS.Enabled {
+			applyListenTransport(&c.VTLS.TransportConfig, bind)
 		}
 	}
 }
 
-// WithAdvertisedAddress sets the TCP (NTCP2, and VTLS when enabled on a shared
-// port) and UDP (SSU2, and VQUIC when enabled on a shared port) advertised
-// addresses for this network.
-func WithAdvertisedAddress(ntcp2Advertised, ssu2Advertised netip.AddrPort) NetworkOption {
+// WithListenUDP sets the UDP listening bind address on enabled UDP transports
+// (SSU2 and VQUIC), clearing OutboundOnly. If neither UDP transport is enabled,
+// SSU2 is enabled on bind.
+func WithListenUDP(bind netip.AddrPort) NetworkOption {
 	return func(c *NetworkConfig) {
-		if ntcp2Advertised.IsValid() {
-			c.NTCP2.Advertised = ntcp2Advertised
-			if c.SharePort && c.VTLS.Enabled {
-				c.VTLS.Advertised = ntcp2Advertised
-			}
+		if c.SSU2.Enabled || !c.VQUIC.Enabled {
+			applyListenTransport(&c.SSU2, bind)
 		}
-		if ssu2Advertised.IsValid() {
-			c.SSU2.Advertised = ssu2Advertised
-			if c.SharePort && c.VQUIC.Enabled {
-				c.VQUIC.Advertised = ssu2Advertised
-			}
+		if c.VQUIC.Enabled {
+			applyListenTransport(&c.VQUIC.TransportConfig, bind)
 		}
+	}
+}
+
+// WithListen sets both TCP and UDP listening bind addresses on enabled
+// transports (clearing OutboundOnly). If no transport is enabled yet, both
+// NTCP2 and SSU2 are enabled on bind.
+func WithListen(bind netip.AddrPort) NetworkOption {
+	return func(c *NetworkConfig) {
+		tcpActive := c.NTCP2.Enabled || c.VTLS.Enabled
+		udpActive := c.SSU2.Enabled || c.VQUIC.Enabled
+		if tcpActive || !udpActive {
+			WithListenTCP(bind)(c)
+		}
+		if udpActive || !tcpActive {
+			WithListenUDP(bind)(c)
+		}
+	}
+}
+
+// WithAdvertiseTCP sets the advertised TCP address on enabled TCP transports
+// (NTCP2 and VTLS).
+func WithAdvertiseTCP(addr netip.AddrPort) NetworkOption {
+	return func(c *NetworkConfig) {
+		if c.NTCP2.Enabled {
+			c.NTCP2.Advertised = addr
+		}
+		if c.VTLS.Enabled {
+			c.VTLS.Advertised = addr
+		}
+	}
+}
+
+// WithAdvertiseUDP sets the advertised UDP address on enabled UDP transports
+// (SSU2 and VQUIC).
+func WithAdvertiseUDP(addr netip.AddrPort) NetworkOption {
+	return func(c *NetworkConfig) {
+		if c.SSU2.Enabled {
+			c.SSU2.Advertised = addr
+		}
+		if c.VQUIC.Enabled {
+			c.VQUIC.Advertised = addr
+		}
+	}
+}
+
+// WithAdvertise sets both TCP and UDP advertised addresses on enabled
+// transports.
+func WithAdvertise(addr netip.AddrPort) NetworkOption {
+	return func(c *NetworkConfig) {
+		WithAdvertiseTCP(addr)(c)
+		WithAdvertiseUDP(addr)(c)
 	}
 }
 
@@ -495,10 +491,11 @@ func WithSharedPort() NetworkOption {
 	return func(c *NetworkConfig) { c.SharePort = true }
 }
 
-// WithReseedURLs configures the standard reseed URLs. Passing nil or an empty
-// slice clears both standard and priority reseed URLs for offline or statically
-// seeded networks.
-func WithReseedURLs(urls []string) NetworkOption {
+// WithReseedURLs configures the standard reseed URLs. Passing zero URLs clears
+// both standard and priority reseed URLs for offline or statically seeded
+// networks. When non-empty URLs are configured and ReseedTimeout is unset, a
+// sensible default timeout is populated automatically.
+func WithReseedURLs(urls ...string) NetworkOption {
 	return func(c *NetworkConfig) {
 		if len(urls) == 0 {
 			c.Bootstrap.ReseedURLs = nil
@@ -506,12 +503,13 @@ func WithReseedURLs(urls []string) NetworkOption {
 			return
 		}
 		c.Bootstrap.ReseedURLs = append([]string(nil), urls...)
+		c.Bootstrap.ReseedTimeout = cmp.Or(c.Bootstrap.ReseedTimeout, state.ConfigurationDefaultOperating().Reseed.Timeout)
 	}
 }
 
 // WithDisableReseed disables HTTP SU3 reseeding on this network context,
 // clearing both standard and priority reseed endpoints while preserving any
-// literal RouterInfo seeds configured via WithBootstrapRouterInfos.
+// literal RouterInfo seeds configured via WithPeerSeeds.
 func WithDisableReseed() NetworkOption {
 	return func(c *NetworkConfig) {
 		c.Bootstrap.PriorityReseedURLs = nil
@@ -521,9 +519,18 @@ func WithDisableReseed() NetworkOption {
 	}
 }
 
-// WithPriorityReseedURLs configures high-priority reseed URLs.
-func WithPriorityReseedURLs(urls []string) NetworkOption {
-	return func(c *NetworkConfig) { c.Bootstrap.PriorityReseedURLs = append([]string(nil), urls...) }
+// WithPriorityReseedURLs configures high-priority reseed URLs. When non-empty
+// URLs are configured and PriorityReseedTimeout is unset, a 2s default timeout
+// is populated automatically.
+func WithPriorityReseedURLs(urls ...string) NetworkOption {
+	return func(c *NetworkConfig) {
+		if len(urls) == 0 {
+			c.Bootstrap.PriorityReseedURLs = nil
+			return
+		}
+		c.Bootstrap.PriorityReseedURLs = append([]string(nil), urls...)
+		c.Bootstrap.PriorityReseedTimeout = cmp.Or(c.Bootstrap.PriorityReseedTimeout, 2*time.Second)
+	}
 }
 
 // WithTrustedReseedCerts appends PEM or DER X.509 certificates trusted for SU3
@@ -541,19 +548,14 @@ func WithBootstrap(b BootstrapConfig) NetworkOption {
 	return func(c *NetworkConfig) { c.Bootstrap = b }
 }
 
-// WithBootstrapRouterInfos seeds the context's NetDB with literal signed
-// RouterInfos representing the static membership of a dedicated network.
-func WithBootstrapRouterInfos(infos ...[]byte) NetworkOption {
+// WithPeerSeeds seeds the context's NetDB with literal signed RouterInfos
+// representing static peer membership on a network.
+func WithPeerSeeds(infos ...[]byte) NetworkOption {
 	return func(c *NetworkConfig) {
 		for _, info := range infos {
 			c.Bootstrap.RouterInfos = append(c.Bootstrap.RouterInfos, append([]byte(nil), info...))
 		}
 	}
-}
-
-// WithPeerSeeds is a convenience alias for WithBootstrapRouterInfos.
-func WithPeerSeeds(infos ...[]byte) NetworkOption {
-	return WithBootstrapRouterInfos(infos...)
 }
 
 // WithExploratoryPool configures the exploratory tunnel pool for NetDB routing.
@@ -603,10 +605,36 @@ func WithIPRestriction(mode int) NetworkOption {
 	}
 }
 
-// WithAllowZeroHopOnPublic explicitly permits zero-hop tunnels on the public
-// I2P profile (netId=2), overriding the default safety guard.
-func WithAllowZeroHopOnPublic() NetworkOption {
-	return func(c *NetworkConfig) { c.TunnelPolicy.AllowZeroHopOnPublic = true }
+// WithPeerAddressPolicy sets whether transports restrict outbound peer dials
+// and advertised addresses to global unicast space (PeerAddressPolicyPublicOnly)
+// or also permit private, LAN, VPC, and loopback addresses (PeerAddressPolicyAny).
+func WithPeerAddressPolicy(policy PeerAddressPolicy) NetworkOption {
+	return func(c *NetworkConfig) { c.PeerAddressPolicy = policy }
+}
+
+// WithAllowVeil explicitly permits VTLS and VQUIC transports on this network
+// context even when its profile or netId otherwise disallows them by default.
+func WithAllowVeil() NetworkOption {
+	return func(c *NetworkConfig) { c.VeilPolicy = PolicyAllow }
+}
+
+// WithDisallowVeil explicitly forbids VTLS and VQUIC transports on this network
+// context even when its profile otherwise permits them.
+func WithDisallowVeil() NetworkOption {
+	return func(c *NetworkConfig) { c.VeilPolicy = PolicyDeny }
+}
+
+// WithAllowZeroHop explicitly permits zero-hop tunnels and direct path policies
+// on this network context even when its profile or netId otherwise requires
+// relayed hops by default.
+func WithAllowZeroHop() NetworkOption {
+	return func(c *NetworkConfig) { c.TunnelPolicy.ZeroHop = PolicyAllow }
+}
+
+// WithDisallowZeroHop explicitly forbids zero-hop tunnels and direct path
+// policies on this network context even when its profile otherwise permits them.
+func WithDisallowZeroHop() NetworkOption {
+	return func(c *NetworkConfig) { c.TunnelPolicy.ZeroHop = PolicyDeny }
 }
 
 // WithTransportNTCP2 configures the NTCP2 transport.
@@ -630,6 +658,16 @@ func WithDisableSSU2() NetworkOption {
 	return func(c *NetworkConfig) { c.SSU2 = TransportConfig{} }
 }
 
+// WithDisableVTLS disables VTLS on this network context.
+func WithDisableVTLS() NetworkOption {
+	return func(c *NetworkConfig) { c.VTLS = VeilTransportConfig{} }
+}
+
+// WithDisableVQUIC disables VQUIC on this network context.
+func WithDisableVQUIC() NetworkOption {
+	return func(c *NetworkConfig) { c.VQUIC = VeilTransportConfig{} }
+}
+
 // WithVTLS configures the dedicated-network VTLS (TCP TLS 1.3) transport.
 // Zero MaxSessions/IdleTimeout/Bind fields receive sensible defaults when Enabled.
 func WithVTLS(cfg VeilTransportConfig) NetworkOption {
@@ -638,7 +676,14 @@ func WithVTLS(cfg VeilTransportConfig) NetworkOption {
 			cfg.MaxSessions = cmp.Or(cfg.MaxSessions, 256)
 			cfg.IdleTimeout = cmp.Or(cfg.IdleTimeout, 10*time.Minute)
 			if !cfg.OutboundOnly && !cfg.Bind.IsValid() {
-				cfg.Bind = netip.AddrPortFrom(netip.IPv4Unspecified(), 0)
+				if c.SharePort && c.NTCP2.Enabled && !c.NTCP2.OutboundOnly && c.NTCP2.Bind.IsValid() {
+					cfg.Bind = c.NTCP2.Bind
+					if !cfg.Advertised.IsValid() {
+						cfg.Advertised = c.NTCP2.Advertised
+					}
+				} else {
+					cfg.Bind = netip.AddrPortFrom(netip.IPv4Unspecified(), 0)
+				}
 			}
 		}
 		c.VTLS = cfg
@@ -653,44 +698,66 @@ func WithVQUIC(cfg VeilTransportConfig) NetworkOption {
 			cfg.MaxSessions = cmp.Or(cfg.MaxSessions, 256)
 			cfg.IdleTimeout = cmp.Or(cfg.IdleTimeout, 10*time.Minute)
 			if !cfg.OutboundOnly && !cfg.Bind.IsValid() {
-				cfg.Bind = netip.AddrPortFrom(netip.IPv4Unspecified(), 0)
+				if c.SharePort && c.SSU2.Enabled && !c.SSU2.OutboundOnly && c.SSU2.Bind.IsValid() {
+					cfg.Bind = c.SSU2.Bind
+					if !cfg.Advertised.IsValid() {
+						cfg.Advertised = c.SSU2.Advertised
+					}
+				} else {
+					cfg.Bind = netip.AddrPortFrom(netip.IPv4Unspecified(), 0)
+				}
 			}
 		}
 		c.VQUIC = cfg
 	}
 }
 
-// DefaultI2PNetwork returns the official I2P network entry: netId 2, NTCP2 and
-// SSU2 enabled, standard reseed endpoints, a warm exploratory pool, and
-// ParticipationWarm.
-func DefaultI2PNetwork() NetworkConfig {
-	defaults := DefaultRouterConfig()
-	return NetworkConfig{
-		Name:          networkNativeName,
-		NetworkID:     NetworkIDPublicI2P,
-		Profile:       NetworkProfilePublic,
-		NTCP2:         defaults.NTCP2,
-		SSU2:          defaults.SSU2,
-		Bootstrap:     defaults.Bootstrap,
-		Exploratory:   defaults.Exploratory,
+// I2PNetwork returns the official public I2P network preset: netId 2 ("i2p"),
+// NTCP2 and SSU2 enabled, standard reseed endpoints, a warm exploratory pool,
+// and ParticipationWarm.
+func I2PNetwork(opts ...NetworkOption) NetworkConfig {
+	defaults := state.ConfigurationDefaultOperating()
+	transport := defaultPublicTransport()
+	cfg := NetworkConfig{
+		Name:      networkNativeName,
+		NetworkID: NetworkIDPublicI2P,
+		Profile:   NetworkProfilePublic,
+		NTCP2:     transport,
+		SSU2:      transport,
+		Bootstrap: BootstrapConfig{
+			PriorityReseedURLs:    append([]string(nil), defaults.Reseed.PriorityEndpoints...),
+			PriorityReseedTimeout: defaults.Reseed.PriorityTimeout,
+			ReseedURLs:            append([]string(nil), defaults.Reseed.Endpoints...),
+			ReseedTimeout:         defaults.Reseed.Timeout,
+		},
+		Exploratory:   defaultExploratoryTunnelPool(4),
 		Participation: ParticipationWarm,
 	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	return cfg
 }
 
-// DefaultIVNPNetwork returns the official IVNP dedicated overlay network entry:
+// IVNPNetwork returns the official IVNP dedicated overlay network preset:
 // netId 105 (NetworkIDIVNP), handle "ivnp_net", Profile NetworkProfileDedicated,
-// VQUIC + VTLS + NTCP2 + SSU2 all enabled with deterministic SNI class auto-pinning
-// and single-port transport multiplexing enabled by default.
-func DefaultIVNPNetwork(opts ...NetworkOption) NetworkConfig {
-	defaults := DefaultRouterConfig()
+// VQUIC + VTLS + NTCP2 + SSU2 enabled with deterministic SNI class auto-pinning,
+// single-port transport multiplexing, and client-safe ParticipationOnDemand by
+// default. Dedicated relays and floodfills opt in with
+// WithParticipation(ParticipationContributor).
+func IVNPNetwork(opts ...NetworkOption) NetworkConfig {
+	defaults := state.ConfigurationDefaultOperating()
+	transport := defaultPublicTransport()
 	direction := TunnelDirectionConfig{Hops: 1, Count: 2}
-	veilBase := VeilTransportConfig{TransportConfig: defaults.NTCP2}
+	veilBase := VeilTransportConfig{TransportConfig: transport}
 	cfg := NetworkConfig{
 		Name:      NetworkNameIVNP,
 		NetworkID: NetworkIDIVNP,
 		Profile:   NetworkProfileDedicated,
-		NTCP2:     defaults.NTCP2,
-		SSU2:      defaults.SSU2,
+		NTCP2:     transport,
+		SSU2:      transport,
 		VTLS:      veilBase,
 		VQUIC:     veilBase,
 		SharePort: true,
@@ -698,10 +765,10 @@ func DefaultIVNPNetwork(opts ...NetworkOption) NetworkConfig {
 			PriorityReseedURLs:    []string{OfficialIVNPReseedURL},
 			PriorityReseedTimeout: 2 * time.Second,
 			ReseedURLs:            []string{OfficialIVNPReseedURL},
-			ReseedTimeout:         defaults.Bootstrap.ReseedTimeout,
+			ReseedTimeout:         defaults.Reseed.Timeout,
 		},
 		Exploratory:   TunnelPoolConfig{Inbound: direction, Outbound: direction, RenewBefore: 180 * time.Second},
-		Participation: ParticipationContributor,
+		Participation: ParticipationOnDemand,
 		Bandwidth:     BandwidthLimit{Unlimited: true},
 	}
 	for _, opt := range opts {
@@ -712,82 +779,38 @@ func DefaultIVNPNetwork(opts ...NetworkOption) NetworkConfig {
 	return cfg
 }
 
-// DefaultIVNPRouterConfig returns the official dual-homed IVNP router preset:
-// it runs both ivnp_net (netId 105 with VQUIC + VTLS + NTCP2 + SSU2) and public
-// i2p (netId 2 with NTCP2 + SSU2 only, zero VTLS/VQUIC metadata leakage) over
-// ONE shared TCP port and ONE shared UDP port (SharedPorts: true). Pair with
-// IVNPDestinationConfig() to bind a single .b32.i2p address across both networks
-// and dial with Happy Eyeballs via dest.DialContext(ctx, "ivnp", addr).
-func DefaultIVNPRouterConfig(opts ...NetworkOption) RouterConfig {
-	ivnpNet := DefaultIVNPNetwork(opts...)
-	i2pNet := DefaultI2PNetwork()
-	i2pNet.SharePort = ivnpNet.SharePort
+// I2PRouterConfig returns a RouterConfig backed by the official public I2P
+// network (I2PNetwork) with opts applied.
+func I2PRouterConfig(opts ...RouterOption) RouterConfig {
+	return NewRouterConfig(I2PNetwork()).With(opts...)
+}
 
-	if ivnpNet.NTCP2.OutboundOnly && (!ivnpNet.VTLS.Enabled || ivnpNet.VTLS.OutboundOnly) {
-		i2pNet.NTCP2.OutboundOnly = true
-		i2pNet.NTCP2.Bind = netip.AddrPort{}
-		i2pNet.NTCP2.Advertised = netip.AddrPort{}
-		i2pNet.NTCP2.Keepalive = cmp.Or(i2pNet.NTCP2.Keepalive, 45*time.Second)
-	} else {
-		tcpBind := ivnpNet.NTCP2.Bind
-		if !tcpBind.IsValid() && ivnpNet.VTLS.Enabled {
-			tcpBind = ivnpNet.VTLS.Bind
-		}
-		if tcpBind.IsValid() {
-			i2pNet.NTCP2.Bind = tcpBind
-		}
-		tcpAdv := ivnpNet.NTCP2.Advertised
-		if !tcpAdv.IsValid() && ivnpNet.VTLS.Enabled {
-			tcpAdv = ivnpNet.VTLS.Advertised
-		}
-		if tcpAdv.IsValid() && tcpAdv.Addr().IsGlobalUnicast() {
-			i2pNet.NTCP2.Advertised = tcpAdv
-		}
-	}
-
-	if ivnpNet.SSU2.OutboundOnly && (!ivnpNet.VQUIC.Enabled || ivnpNet.VQUIC.OutboundOnly) {
-		i2pNet.SSU2.OutboundOnly = true
-		i2pNet.SSU2.Bind = netip.AddrPort{}
-		i2pNet.SSU2.Advertised = netip.AddrPort{}
-		i2pNet.SSU2.Keepalive = cmp.Or(i2pNet.SSU2.Keepalive, 22*time.Second)
-	} else {
-		udpBind := ivnpNet.SSU2.Bind
-		if !udpBind.IsValid() && ivnpNet.VQUIC.Enabled {
-			udpBind = ivnpNet.VQUIC.Bind
-		}
-		if udpBind.IsValid() {
-			i2pNet.SSU2.Bind = udpBind
-		}
-		udpAdv := ivnpNet.SSU2.Advertised
-		if !udpAdv.IsValid() && ivnpNet.VQUIC.Enabled {
-			udpAdv = ivnpNet.VQUIC.Advertised
-		}
-		if udpAdv.IsValid() && udpAdv.Addr().IsGlobalUnicast() {
-			i2pNet.SSU2.Advertised = udpAdv
-		}
-	}
-
-	return RouterConfig{
-		DefaultNetwork: NetworkNameIVNP,
-		SharedPorts:    true,
-		Networks:       []NetworkConfig{ivnpNet, i2pNet},
-		Limits:         RouterLimits{MaxDestinations: 64, PacketQueueBytes: 64 << 20, MaxPendingPacketWrites: 64},
-	}
+// IVNPRouterConfig returns the official dual-homed IVNP + I2P router preset:
+// ivnp_net (netId 105, VQUIC + VTLS + NTCP2 + SSU2) and public i2p (netId 2,
+// NTCP2 + SSU2 only) sharing one TCP port and one UDP port (SharedPorts: true)
+// with client-safe ParticipationOnDemand on both contexts. Pair with
+// DefaultDestinationConfig() to inherit both networks and their respective
+// tunnel profiles automatically.
+func IVNPRouterConfig(opts ...RouterOption) RouterConfig {
+	return NewRouterConfig(
+		IVNPNetwork(),
+		I2PNetwork(WithParticipation(ParticipationOnDemand)),
+	).With(WithSharedPorts()).With(opts...)
 }
 
 // NewNetwork builds a dedicated-network entry: the same I2P context shape with
 // a different netId. NTCP2 and SSU2 come enabled by default; the caller
-// supplies bootstrap seeds (WithBootstrapRouterInfos or WithReseedURLs) unless
-// the network is expected to learn peers exclusively through other means.
+// supplies bootstrap seeds (WithPeerSeeds or WithReseedURLs) unless the network
+// is expected to learn peers exclusively through other means.
 func NewNetwork(name string, netID uint32, opts ...NetworkOption) NetworkConfig {
-	defaults := DefaultRouterConfig()
+	transport := defaultPublicTransport()
 	cfg := NetworkConfig{
 		Name:          name,
 		NetworkID:     netID,
 		Profile:       NetworkProfilePublic,
-		NTCP2:         defaults.NTCP2,
-		SSU2:          defaults.SSU2,
-		Exploratory:   defaults.Exploratory,
+		NTCP2:         transport,
+		SSU2:          transport,
+		Exploratory:   defaultExploratoryTunnelPool(4),
 		Participation: ParticipationWarm,
 	}
 	for _, opt := range opts {
@@ -803,14 +826,14 @@ func NewNetwork(name string, netID uint32, opts ...NetworkOption) NetworkConfig 
 // transit participation enabled, relaxed NetDB readiness, and faster probe
 // recovery.
 func NewDedicatedNetwork(name string, netID uint32, opts ...NetworkOption) NetworkConfig {
-	defaults := DefaultRouterConfig()
+	transport := defaultPublicTransport()
 	direction := TunnelDirectionConfig{Hops: 1, Count: 2}
 	cfg := NetworkConfig{
 		Name:          name,
 		NetworkID:     netID,
 		Profile:       NetworkProfileDedicated,
-		NTCP2:         defaults.NTCP2,
-		SSU2:          defaults.SSU2,
+		NTCP2:         transport,
+		SSU2:          transport,
 		Exploratory:   TunnelPoolConfig{Inbound: direction, Outbound: direction, RenewBefore: 180 * time.Second},
 		Participation: ParticipationContributor,
 		Bandwidth:     BandwidthLimit{Unlimited: true},
@@ -828,14 +851,14 @@ func NewDedicatedNetwork(name string, netID uint32, opts ...NetworkOption) Netwo
 // exploratory tunnels, floodfill and transit participation enabled, and fast
 // maintenance and health probes.
 func NewDirectNetwork(name string, netID uint32, opts ...NetworkOption) NetworkConfig {
-	defaults := DefaultRouterConfig()
+	transport := defaultPublicTransport()
 	direction := TunnelDirectionConfig{ZeroHop: true, Count: 2}
 	cfg := NetworkConfig{
 		Name:          name,
 		NetworkID:     netID,
 		Profile:       NetworkProfileDirect,
-		NTCP2:         defaults.NTCP2,
-		SSU2:          defaults.SSU2,
+		NTCP2:         transport,
+		SSU2:          transport,
 		Exploratory:   TunnelPoolConfig{Inbound: direction, Outbound: direction, RenewBefore: 180 * time.Second},
 		Participation: ParticipationContributor,
 		Bandwidth:     BandwidthLimit{Unlimited: true},
@@ -888,48 +911,54 @@ func NewClientNetwork(name string, netID uint32, opts ...NetworkOption) NetworkC
 	return cfg
 }
 
-// NewRouterConfig constructs a RouterConfig backed by the supplied network
-// contexts without populating legacy single-network fields. Calling
-// NewRouterConfig with no entries defaults to DefaultI2PNetwork().
-func NewRouterConfig(entries ...NetworkConfig) RouterConfig {
-	if len(entries) == 0 {
-		entries = []NetworkConfig{DefaultI2PNetwork()}
-	}
+// NewRouterConfig constructs a RouterConfig backed by primary and any
+// additional network contexts. Unqualified single-network operations default
+// to primary unless WithDefaultNetwork overrides DefaultNetwork.
+func NewRouterConfig(primary NetworkConfig, extra ...NetworkConfig) RouterConfig {
+	networks := make([]NetworkConfig, 0, 1+len(extra))
+	networks = append(networks, primary)
+	networks = append(networks, extra...)
 	return RouterConfig{
-		Networks: append([]NetworkConfig(nil), entries...),
-		Limits:   RouterLimits{MaxDestinations: 64, PacketQueueBytes: 64 << 20, MaxPendingPacketWrites: 64},
+		Networks: networks,
+		Limits:   defaultRouterLimits(),
 	}
 }
 
-// SetNetworks selects the multi-network form, clearing the legacy
-// single-network fields so they cannot conflict with Networks.
-func (c *RouterConfig) SetNetworks(entries ...NetworkConfig) {
-	c.NetworkID = 0
-	c.NTCP2 = TransportConfig{}
-	c.SSU2 = TransportConfig{}
-	c.Bootstrap = BootstrapConfig{}
-	c.Exploratory = TunnelPoolConfig{}
-	c.Networks = append([]NetworkConfig(nil), entries...)
+func normalizeSharedPair(a, b *TransportConfig) {
+	if !a.Enabled || !b.Enabled || a.OutboundOnly || b.OutboundOnly {
+		return
+	}
+	ephemeralV4 := netip.AddrPortFrom(netip.IPv4Unspecified(), 0)
+	aDefault := !a.Bind.IsValid() || a.Bind == ephemeralV4
+	bDefault := !b.Bind.IsValid() || b.Bind == ephemeralV4
+	switch {
+	case !aDefault && bDefault:
+		b.Bind = a.Bind
+	case aDefault && !bDefault:
+		a.Bind = b.Bind
+	}
+	switch {
+	case a.Advertised.IsValid() && !b.Advertised.IsValid():
+		b.Advertised = a.Advertised
+	case !a.Advertised.IsValid() && b.Advertised.IsValid():
+		a.Advertised = b.Advertised
+	}
 }
 
 // networkPlan validates the configured networks and resolves which entry
-// serves unqualified dials. Networks empty is the legacy path: the top-level
-// fields are the single "i2p" entry.
+// serves unqualified single-network operations.
 func networkPlan(cfg RouterConfig) ([]NetworkConfig, string, error) {
-	networks := cfg.Networks
-	if len(networks) == 0 {
-		networks = []NetworkConfig{{
-			Name: networkNativeName, NetworkID: cfg.NetworkID,
-			Profile: NetworkProfilePublic,
-			NTCP2:   cfg.NTCP2, SSU2: cfg.SSU2, Bootstrap: cfg.Bootstrap,
-			Exploratory: cfg.Exploratory,
-		}}
-	} else if legacyNetworkSet(cfg) {
-		return nil, "", &ConfigError{Field: "Networks", Err: errLegacyNetworkFields}
+	if len(cfg.Networks) == 0 {
+		return nil, "", invalidConfig("Networks")
 	}
+	networks := append([]NetworkConfig(nil), cfg.Networks...)
 	names := make(map[string]struct{}, len(networks))
 	netIDs := make(map[uint32]struct{}, len(networks))
 	for i := range networks {
+		if cfg.SharedPorts || networks[i].SharePort {
+			normalizeSharedPair(&networks[i].NTCP2, &networks[i].VTLS.TransportConfig)
+			normalizeSharedPair(&networks[i].SSU2, &networks[i].VQUIC.TransportConfig)
+		}
 		field := "Networks[" + strconv.Itoa(i) + "]"
 		if !validNetworkName(networks[i].Name) {
 			return nil, "", invalidConfig(field + ".Name")
@@ -950,21 +979,38 @@ func networkPlan(cfg RouterConfig) ([]NetworkConfig, string, error) {
 		default:
 			return nil, "", invalidConfig(field + ".Profile")
 		}
+		switch networks[i].PeerAddressPolicy {
+		case PeerAddressPolicyDefault, PeerAddressPolicyPublicOnly, PeerAddressPolicyAny:
+		default:
+			return nil, "", invalidConfig(field + ".PeerAddressPolicy")
+		}
+		switch networks[i].VeilPolicy {
+		case PolicyDefault, PolicyAllow, PolicyDeny:
+		default:
+			return nil, "", invalidConfig(field + ".VeilPolicy")
+		}
 		if !networks[i].NTCP2.Enabled && !networks[i].SSU2.Enabled && !networks[i].VTLS.Enabled && !networks[i].VQUIC.Enabled {
 			return nil, "", invalidConfig(field + ".NTCP2.Enabled")
 		}
 		resolvedProfile := cmp.Or(networks[i].Profile, NetworkProfilePublic)
-		isPublic := resolvedProfile == NetworkProfilePublic || networks[i].NetworkID == NetworkIDPublicI2P
-		if err := validateTransport(field+".NTCP2", networks[i].NTCP2, networks[i].Profile); err != nil {
+		netPolicy := state.ConfigurationNetwork{
+			ID:                networks[i].NetworkID,
+			Profile:           resolvedProfile,
+			PeerAddressPolicy: networks[i].PeerAddressPolicy,
+			VeilPolicy:        networks[i].VeilPolicy,
+		}
+		allowPrivate := !netPolicy.RequirePublicPeerAddresses()
+		veilAllowed := netPolicy.VeilAllowed()
+		if err := validateTransport(field+".NTCP2", networks[i].NTCP2, allowPrivate); err != nil {
 			return nil, "", err
 		}
-		if err := validateTransport(field+".SSU2", networks[i].SSU2, networks[i].Profile); err != nil {
+		if err := validateTransport(field+".SSU2", networks[i].SSU2, allowPrivate); err != nil {
 			return nil, "", err
 		}
-		if err := validateVeilTransport(field+".VTLS", networks[i].VTLS, networks[i].Profile, isPublic); err != nil {
+		if err := validateVeilTransport(field+".VTLS", networks[i].VTLS, allowPrivate, veilAllowed); err != nil {
 			return nil, "", err
 		}
-		if err := validateVeilTransport(field+".VQUIC", networks[i].VQUIC, networks[i].Profile, isPublic); err != nil {
+		if err := validateVeilTransport(field+".VQUIC", networks[i].VQUIC, allowPrivate, veilAllowed); err != nil {
 			return nil, "", err
 		}
 		if networks[i].Exploratory.Path != (PathPolicy{}) {
@@ -973,14 +1019,15 @@ func networkPlan(cfg RouterConfig) ([]NetworkConfig, string, error) {
 		if err := validateTunnelPool(field+".Exploratory", networks[i].Exploratory); err != nil {
 			return nil, "", err
 		}
+		if err := validateTunnelPolicyConfig(field+".TunnelPolicy", networks[i].TunnelPolicy); err != nil {
+			return nil, "", err
+		}
+		tunnelPolicy := state.ConfigurationTunnel{ZeroHopPolicy: networks[i].TunnelPolicy.ZeroHop}
 		usesZeroHop := networks[i].Exploratory.Inbound.ZeroHop || networks[i].Exploratory.Outbound.ZeroHop
-		if isPublic && !networks[i].TunnelPolicy.AllowZeroHopOnPublic && usesZeroHop {
+		if !tunnelPolicy.ZeroHopAllowed(netPolicy) && usesZeroHop {
 			return nil, "", invalidConfig(field + ".Exploratory")
 		}
 		if err := validateNetDBConfig(field+".NetDB", networks[i].NetDB); err != nil {
-			return nil, "", err
-		}
-		if err := validateTunnelPolicyConfig(field+".TunnelPolicy", networks[i].TunnelPolicy); err != nil {
 			return nil, "", err
 		}
 		if networks[i].Participation > ParticipationLight {
@@ -1039,6 +1086,11 @@ func validateNetDBConfig(field string, cfg NetDBConfig) error {
 }
 
 func validateTunnelPolicyConfig(field string, cfg TunnelPolicyConfig) error {
+	switch cfg.ZeroHop {
+	case PolicyDefault, PolicyAllow, PolicyDeny:
+	default:
+		return invalidConfig(field + ".ZeroHop")
+	}
 	if cfg.IPRestriction < 0 || cfg.IPRestriction > 4 {
 		return invalidConfig(field + ".IPRestriction")
 	}
@@ -1092,23 +1144,9 @@ func validNetworkName(name string) bool {
 	return true
 }
 
-// legacyNetworkSet reports whether any legacy single-network field carries a
-// value; combined with Networks it is always an error rather than a merge.
-func legacyNetworkSet(cfg RouterConfig) bool {
-	return cfg.NetworkID != 0 || cfg.NTCP2 != (TransportConfig{}) || cfg.SSU2 != (TransportConfig{}) ||
-		!bootstrapEmpty(cfg.Bootstrap) || cfg.Exploratory != (TunnelPoolConfig{})
-}
-
-// bootstrapEmpty reports whether a bootstrap section carries no values;
-// RouterInfos makes the struct incomparable so the check is explicit.
-func bootstrapEmpty(b BootstrapConfig) bool {
-	return len(b.ReseedURLs) == 0 && len(b.PriorityReseedURLs) == 0 && len(b.RouterInfos) == 0 &&
-		len(b.TrustedCerts) == 0 && b.ReseedTimeout == 0 && b.PriorityReseedTimeout == 0
-}
-
-// resolveDefaultNetwork determines which network handles generic "tcp", "udp",
-// and unqualified operations: the configured DefaultNetwork when set, the
-// netId=2 entry when present, and the first entry otherwise.
+// resolveDefaultNetwork determines which network handles unqualified
+// single-network operations: the configured DefaultNetwork when set, otherwise
+// the first configured entry (Networks[0]).
 func resolveDefaultNetwork(cfg RouterConfig, networks []NetworkConfig) (string, error) {
 	if cfg.DefaultNetwork != "" {
 		for _, nc := range networks {
@@ -1117,11 +1155,6 @@ func resolveDefaultNetwork(cfg RouterConfig, networks []NetworkConfig) (string, 
 			}
 		}
 		return "", &ConfigError{Field: "DefaultNetwork", Err: ErrInvalidConfig}
-	}
-	for _, nc := range networks {
-		if nc.NetworkID == NetworkIDPublicI2P {
-			return nc.Name, nil
-		}
 	}
 	return networks[0].Name, nil
 }
@@ -1198,12 +1231,17 @@ func networkSpecs(cfg RouterConfig) ([]node.NetworkSpec, string, error) {
 		if cfg.Persistence.Directory == "" || strings.IndexByte(cfg.Persistence.Directory, 0) >= 0 {
 			return nil, "", invalidConfig("Persistence.Directory")
 		}
+		if cfg.Persistence.LockMode > PersistenceAlwaysTainted {
+			return nil, "", invalidConfig("Persistence.LockMode")
+		}
+		if cfg.Persistence.LockRetryInterval < 0 {
+			return nil, "", invalidConfig("Persistence.LockRetryInterval")
+		}
 		baseDir, err = filepath.Abs(cfg.Persistence.Directory)
 		if err != nil {
 			return nil, "", &ConfigError{Field: "Persistence.Directory", Err: err}
 		}
 	}
-	multi := len(cfg.Networks) != 0
 	specs := make([]node.NetworkSpec, 0, len(networks))
 	for i := range networks {
 		nc := networks[i]
@@ -1212,10 +1250,7 @@ func networkSpecs(cfg RouterConfig) ([]node.NetworkSpec, string, error) {
 		operating.DataDir, operating.StateDir, operating.StatePath, operating.KeyPath = "", "", "", ""
 		var options controlplane.ControllerOptions
 		if cfg.Persistence != nil {
-			directory := baseDir
-			if multi {
-				directory = filepath.Join(baseDir, nc.Name)
-			}
+			directory := filepath.Join(baseDir, nc.Name)
 			operating.DataDir, operating.StateDir = directory, directory
 			operating.StatePath, operating.KeyPath = filepath.Join(directory, "router.state"), filepath.Join(directory, "router.keys")
 			if cfg.Persistence.TempDir != "" {
@@ -1228,23 +1263,30 @@ func networkSpecs(cfg RouterConfig) ([]node.NetworkSpec, string, error) {
 				}
 				operating.TempDir = tempDir
 			}
-			taintedCopy := !cfg.Persistence.DisableTaintedCopy || cfg.Persistence.TaintedCopy
-			operating.State.TaintedCopy = taintedCopy
-			options.TaintedCopy = cfg.Persistence.TaintedCopy
-			promoteToMaster := true
-			if cfg.Persistence.PromoteToMaster != nil {
-				promoteToMaster = *cfg.Persistence.PromoteToMaster
+			switch cfg.Persistence.LockMode {
+			case PersistenceTaintedCopy:
+				operating.State.TaintedCopy = true
+				options.TaintedCopy = false
+			case PersistenceExclusive:
+				operating.State.TaintedCopy = false
+				options.TaintedCopy = false
+			case PersistenceAlwaysTainted:
+				operating.State.TaintedCopy = true
+				options.TaintedCopy = true
 			}
+			promoteToMaster := !cfg.Persistence.DisableMasterPromotion
 			operating.State.PromoteToMaster = promoteToMaster
 			options.PromoteToMaster = &promoteToMaster
-			lockRetry := cfg.Persistence.LockRetryInterval
-			if lockRetry <= 0 {
-				lockRetry = 15 * time.Second
-			}
+			lockRetry := cmp.Or(cfg.Persistence.LockRetryInterval, 15*time.Second)
 			operating.State.LockRetryInterval = lockRetry
 			options.LockRetryInterval = lockRetry
 		}
-		operating.Network = state.ConfigurationNetwork{ID: nc.NetworkID, Profile: profile}
+		operating.Network = state.ConfigurationNetwork{
+			ID:                nc.NetworkID,
+			Profile:           profile,
+			PeerAddressPolicy: nc.PeerAddressPolicy,
+			VeilPolicy:        nc.VeilPolicy,
+		}
 		for _, transport := range []TransportConfig{nc.NTCP2, nc.SSU2, nc.VTLS.TransportConfig, nc.VQUIC.TransportConfig} {
 			if transport.Enabled && transport.Bind.IsValid() {
 				operating.Network.IPv4 = operating.Network.IPv4 || transport.Bind.Addr().Is4()
@@ -1298,11 +1340,12 @@ func networkSpecs(cfg RouterConfig) ([]node.NetworkSpec, string, error) {
 		operating.Tunnel.Hops = pool.Inbound.Hops
 		operating.Tunnel.ZeroHop = pool.Inbound.ZeroHop
 		operating.Tunnel.OutboundZeroHop = pool.Outbound.ZeroHop
-		operating.Tunnel.AllowZeroHopOnPublic = nc.TunnelPolicy.AllowZeroHopOnPublic
+		operating.Tunnel.ZeroHopPolicy = nc.TunnelPolicy.ZeroHop
+		operating.Tunnel.AllowZeroHopOnPublic = nc.TunnelPolicy.ZeroHop == PolicyAllow
 		operating.Tunnel.ExploratoryInboundTarget = pool.Inbound.Count
 		operating.Tunnel.ExploratoryOutboundTarget = pool.Outbound.Count
 		operating.Tunnel.RenewBefore = pool.RenewBefore
-		options.Embedded, options.Exploratory, options.Logger = true, &pool, cfg.Logger
+		options.Embedded, options.AutoNAT, options.Exploratory, options.Logger = true, nc.AutoNAT, &pool, cfg.Logger
 		options.PeerAdmission = nc.AdmitPeer
 		options.BootstrapRouterInfos = make([][]byte, len(nc.Bootstrap.RouterInfos))
 		for j, raw := range nc.Bootstrap.RouterInfos {
@@ -1324,7 +1367,7 @@ const (
 	defaultLightMaxTransitBandwidthBytesS = 128 << 10
 )
 
-func applyParticipationConfig(router *state.ConfigurationRouter, participation PublicParticipation, limits TransitLimits) {
+func applyParticipationConfig(router *state.ConfigurationRouter, participation Participation, limits TransitLimits) {
 	switch participation {
 	case ParticipationClient:
 		router.Transit = false

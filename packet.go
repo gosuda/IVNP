@@ -57,6 +57,11 @@ type packetSocket struct {
 // "-datagram1"/"-datagram2"/"-datagram3"/"-raw" suffixes pick the datagram
 // protocol on any bound network.
 func (d *Destination) packetTarget(network string) (destination.DestinationEndpoint, uint8, error) {
+	if network != "" {
+		if ep := d.endpoints[network]; ep != nil {
+			return ep, 19, nil
+		}
+	}
 	name := network
 	protocol := uint8(19)
 	switch network {
@@ -81,10 +86,12 @@ func (d *Destination) packetTarget(network string) (destination.DestinationEndpo
 		}
 	}
 	var ep destination.DestinationEndpoint
-	if name == "" || name == "ivnp" {
+	if name == "" {
 		ep = d.primaryEndpoint()
-	} else {
-		ep = d.endpoints[name]
+	} else if bound := d.endpoints[name]; bound != nil {
+		ep = bound
+	} else if name == "ivnp" {
+		ep = d.primaryEndpoint()
 	}
 	if ep == nil {
 		return nil, 0, ErrUnsupportedNetwork

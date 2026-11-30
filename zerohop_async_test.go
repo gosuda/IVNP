@@ -29,9 +29,9 @@ func directLoopbackNTCP2Network(t *testing.T, name string, netID uint32, opts ..
 	t.Helper()
 	addr := reserveLoopbackTCPPort(t)
 	base := []NetworkOption{
-		WithListenAddress(addr, netip.AddrPort{}),
-		WithAdvertisedAddress(addr, netip.AddrPort{}),
-		WithTransportSSU2(TransportConfig{}),
+		WithListenTCP(addr),
+		WithAdvertiseTCP(addr),
+		WithDisableSSU2(),
 	}
 	base = append(base, opts...)
 	return NewDirectNetwork(name, netID, base...)
@@ -152,7 +152,7 @@ func TestAsymmetricZeroHopOutOneHopInDialOnlyAsync(t *testing.T) {
 	relay := makeRouter(directLoopbackNTCP2Network(t, "mesh", 92))
 	serverRouter := makeRouter(directLoopbackNTCP2Network(t, "mesh", 92))
 	clientRouter := makeRouter(directLoopbackNTCP2Network(t, "mesh", 92,
-		WithPublicParticipation(ParticipationOnDemand),
+		WithParticipation(ParticipationOnDemand),
 		WithExploratoryPool(TunnelPoolConfig{
 			Inbound:     TunnelDirectionConfig{Hops: 1, Count: 1},
 			Outbound:    TunnelDirectionConfig{ZeroHop: true, Count: 1},
@@ -264,7 +264,7 @@ func TestHybridReadyAnyNetworkAndPublicZeroHopGuard(t *testing.T) {
 	defer cancel()
 
 	// 1. Public profile blocks ZeroHop exploratory and destination pools by default.
-	pubZeroExp := DefaultI2PNetwork()
+	pubZeroExp := I2PNetwork()
 	pubZeroExp.Exploratory = TunnelPoolConfig{
 		Inbound:     TunnelDirectionConfig{ZeroHop: true, Count: 1},
 		Outbound:    TunnelDirectionConfig{ZeroHop: true, Count: 1},
@@ -273,14 +273,14 @@ func TestHybridReadyAnyNetworkAndPublicZeroHopGuard(t *testing.T) {
 	if _, _, err := networkSpecs(NewRouterConfig(pubZeroExp)); !errors.Is(err, ErrInvalidConfig) {
 		t.Fatalf("public zero-hop exploratory error = %v, want ErrInvalidConfig", err)
 	}
-	WithAllowZeroHopOnPublic()(&pubZeroExp)
+	WithAllowZeroHop()(&pubZeroExp)
 	if _, _, err := networkSpecs(NewRouterConfig(pubZeroExp)); err != nil {
 		t.Fatalf("public zero-hop with explicit opt-in failed: %v", err)
 	}
 
 	// 2. Hybrid ["lan", "offline_i2p"]: ReadyAnyNetwork returns immediately once "lan" is ready
 	// even while "offline_i2p" has zero peers and cannot converge.
-	offlinePub := DefaultI2PNetwork()
+	offlinePub := I2PNetwork()
 	offlinePub.Bootstrap = BootstrapConfig{}
 	offlinePub.NTCP2.Bind = netip.MustParseAddrPort("127.0.0.1:0")
 	offlinePub.SSU2 = TransportConfig{}

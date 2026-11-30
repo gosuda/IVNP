@@ -19,6 +19,7 @@ import (
 	"gosuda.org/ivnp/foundation"
 	"gosuda.org/ivnp/interfaces/destination"
 	"gosuda.org/ivnp/node"
+	"gosuda.org/ivnp/observability"
 )
 
 type (
@@ -26,6 +27,7 @@ type (
 	Identity          = foundation.LocalDestination
 	DestinationPolicy = controlplane.DestinationPolicy
 	DestinationKind   = controlplane.DestinationPolicyKind
+	MetricsSnapshot   = observability.Snapshot
 )
 
 // GenerateIdentity creates a new Ed25519 + X25519 destination identity suitable
@@ -71,17 +73,16 @@ const (
 // Router owns infrastructure, not an implicit application destination.
 // Close joins its children and workers; callers must not copy a Router.
 type Router struct {
-	core               *node.EmbeddedRouter
-	resolver           NameResolver
-	defaultNetwork     string
-	networkNames       map[string]struct{}
-	networkIDs         map[string]uint32
-	networkProfiles    map[string]NetworkProfile
-	allowZeroHopPublic map[string]bool
-	packetBudget       destination.ByteBudget
-	packetWrites       chan struct{}
-	packetQueueLimit   int64
-	ctx                context.Context
+	core             *node.EmbeddedRouter
+	resolver         NameResolver
+	defaultNetwork   string
+	networkNames     map[string]struct{}
+	networkProfiles  map[string]NetworkProfile
+	zeroHopAllowed   map[string]bool
+	packetBudget     destination.ByteBudget
+	packetWrites     chan struct{}
+	packetQueueLimit int64
+	ctx              context.Context
 	// +checklocks:mu
 	cancel context.CancelFunc
 	// mu guards cancel, closed, and children. Never held across child Destination.Close calls.
@@ -96,10 +97,14 @@ type Router struct {
 }
 
 // NewRouter starts local infrastructure. It does not wait for tunnel readiness.
-// The context bounds construction only. Nil Persistence keeps owned state in memory.
-func NewRouter(ctx context.Context, cfg RouterConfig) (*Router, error) {
+// The context bounds construction only. Nil Persistence keeps owned state in
+// memory. Optional RouterOption modifiers are applied to a copy of cfg.
+func NewRouter(ctx context.Context, cfg RouterConfig, opts ...RouterOption) (*Router, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if len(opts) > 0 {
+		cfg = cfg.With(opts...)
 	}
 	specs, def, err := networkSpecs(cfg)
 	if err != nil {
@@ -121,15 +126,14 @@ func newRouter(ctx context.Context, cfg RouterConfig, specs []node.NetworkSpec, 
 	lifetime, cancel := context.WithCancel(context.Background())
 	return &Router{
 		core: core, resolver: cfg.Resolver,
-		defaultNetwork:     def,
-		networkNames:       contextNames(specs),
-		networkIDs:         contextNetworkIDs(specs),
-		networkProfiles:    contextProfiles(specs),
-		allowZeroHopPublic: contextAllowZeroHopPublic(specs),
-		packetBudget:       newPacketBudget(cfg.Limits.PacketQueueBytes),
-		packetWrites:       make(chan struct{}, cfg.Limits.MaxPendingPacketWrites),
-		packetQueueLimit:   cfg.Limits.PacketQueueBytes,
-		ctx:                lifetime, cancel: cancel, children: make(map[*Destination]struct{}),
+		defaultNetwork:   def,
+		networkNames:     contextNames(specs),
+		networkProfiles:  contextProfiles(specs),
+		zeroHopAllowed:   contextZeroHopAllowed(specs),
+		packetBudget:     newPacketBudget(cfg.Limits.PacketQueueBytes),
+		packetWrites:     make(chan struct{}, cfg.Limits.MaxPendingPacketWrites),
+		packetQueueLimit: cfg.Limits.PacketQueueBytes,
+		ctx:              lifetime, cancel: cancel, children: make(map[*Destination]struct{}),
 	}, nil
 }
 
@@ -141,14 +145,6 @@ func contextNames(specs []node.NetworkSpec) map[string]struct{} {
 	return names
 }
 
-func contextNetworkIDs(specs []node.NetworkSpec) map[string]uint32 {
-	ids := make(map[string]uint32, len(specs))
-	for _, spec := range specs {
-		ids[spec.Name] = spec.Operating.Network.ID
-	}
-	return ids
-}
-
 func contextProfiles(specs []node.NetworkSpec) map[string]NetworkProfile {
 	profiles := make(map[string]NetworkProfile, len(specs))
 	for _, spec := range specs {
@@ -157,18 +153,18 @@ func contextProfiles(specs []node.NetworkSpec) map[string]NetworkProfile {
 	return profiles
 }
 
-func contextAllowZeroHopPublic(specs []node.NetworkSpec) map[string]bool {
+func contextZeroHopAllowed(specs []node.NetworkSpec) map[string]bool {
 	allowed := make(map[string]bool, len(specs))
 	for _, spec := range specs {
-		allowed[spec.Name] = spec.Operating.Tunnel.AllowZeroHopOnPublic
+		allowed[spec.Name] = spec.Operating.Tunnel.ZeroHopAllowed(spec.Operating.Network)
 	}
 	return allowed
 }
 
 func (r *Router) Hash() Hash { return r.core.Hash() }
 
-// DefaultNetwork returns the network name serving unqualified operations:
-// the configured DefaultNetwork, the netId=2 entry, or the first entry.
+// DefaultNetwork returns the network name serving unqualified single-network
+// operations: the configured DefaultNetwork, or Networks[0] when unset.
 func (r *Router) DefaultNetwork() string {
 	if r == nil {
 		return ""
@@ -184,13 +180,34 @@ func (r *Router) Networks() []string {
 	return r.core.Networks()
 }
 
-// Node returns the underlying embedded node lifecycle controller.
-// Use this for node-level operations such as direct RouterInfo import and export.
-func (r *Router) Node() *node.EmbeddedRouter {
-	if r == nil {
-		return nil
+func (r *Router) defaultDestinationNetworks() []string {
+	ordered := r.core.Networks()
+	if len(ordered) <= 1 || r.defaultNetwork == "" || ordered[0] == r.defaultNetwork {
+		return ordered
 	}
-	return r.core
+	nets := make([]string, 0, len(ordered))
+	nets = append(nets, r.defaultNetwork)
+	for _, name := range ordered {
+		if name != r.defaultNetwork {
+			nets = append(nets, name)
+		}
+	}
+	return nets
+}
+
+// Metrics returns a point-in-time observability snapshot for the named network
+// context. An empty name selects the default network.
+func (r *Router) Metrics(network string) (MetricsSnapshot, error) {
+	if r == nil {
+		return MetricsSnapshot{}, net.ErrClosed
+	}
+	r.mu.Lock()
+	closed := r.closed
+	r.mu.Unlock()
+	if closed {
+		return MetricsSnapshot{}, net.ErrClosed
+	}
+	return r.core.MetricsSnapshot(network)
 }
 
 // ExportLocalRouterInfo returns a copy of this router's signed RouterInfo wire
@@ -282,10 +299,14 @@ func (r *Router) WaitReadyAll(ctx context.Context) error {
 // cfg.ReadyMode: ReadyAnyNetwork (default) returns once any bound network has a
 // usable tunnel pair and confirmed publication (or local LeaseSet2 under
 // DialOnly), ReadyBlocking waits for every bound network, and ReadyAsync
-// returns immediately while tunnels converge in the background.
-func (r *Router) NewDestination(ctx context.Context, cfg DestinationConfig) (*Destination, error) {
+// returns immediately while tunnels converge in the background. Optional
+// DestinationOption modifiers are applied to a copy of cfg.
+func (r *Router) NewDestination(ctx context.Context, cfg DestinationConfig, opts ...DestinationOption) (*Destination, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if len(opts) > 0 {
+		cfg = cfg.With(opts...)
 	}
 	r.mu.Lock()
 	if r.closed {
@@ -298,7 +319,7 @@ func (r *Router) NewDestination(ctx context.Context, cfg DestinationConfig) (*De
 
 	nets := cfg.Networks
 	if len(nets) == 0 {
-		nets = []string{r.defaultNetwork}
+		nets = r.defaultDestinationNetworks()
 	}
 	seen := make(map[string]struct{}, len(nets))
 	for i, name := range nets {
@@ -330,10 +351,8 @@ func (r *Router) NewDestination(ctx context.Context, cfg DestinationConfig) (*De
 		if err := validateTunnelPool(field, pool); err != nil {
 			return nil, err
 		}
-		profile := r.networkProfiles[name]
-		isPublic := profile == "" || profile == NetworkProfilePublic || r.networkIDs[name] == NetworkIDPublicI2P
 		usesZeroHop := pool.Inbound.ZeroHop || pool.Outbound.ZeroHop || pool.Path.Mode != PathRelayed
-		if isPublic && !r.allowZeroHopPublic[name] && usesZeroHop {
+		if !r.zeroHopAllowed[name] && usesZeroHop {
 			return nil, invalidConfig(field)
 		}
 		perNetPools[name] = pool

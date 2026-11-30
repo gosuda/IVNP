@@ -720,7 +720,7 @@ func (f *destinationRuntimeFactory) create(name string, local *foundation.LocalD
 		Sender:            sender,
 		HandshakeObserver: sender,
 	}
-	if !requirePublicPeerAddresses(f.cfg.Network) {
+	if useDedicatedThroughputProfile(f.cfg.Network) {
 		streamingCfg.Profile = dataplane.StreamingTunnelDedicatedProfile()
 	}
 	session, createErr := f.destinations.Create(dataplane.RouterDestinationSessionConfig{

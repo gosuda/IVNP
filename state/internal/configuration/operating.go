@@ -80,12 +80,66 @@ const (
 	NetworkProfileClient    NetworkProfile = "client"
 )
 
-// Network specifies network ID, preset profile, and enabled IP protocol families.
+// PeerAddressPolicy controls which IP ranges transports may dial when
+// connecting to peers advertised in RouterInfo records.
+type PeerAddressPolicy string
+
+const (
+	PeerAddressPolicyDefault    PeerAddressPolicy = ""
+	PeerAddressPolicyPublicOnly PeerAddressPolicy = "public"
+	PeerAddressPolicyAny        PeerAddressPolicy = "any"
+)
+
+// PolicyOverride overrides a profile-defaulted network or tunnel policy.
+// The zero value defers to the network profile's default.
+type PolicyOverride string
+
+const (
+	PolicyDefault PolicyOverride = ""
+	PolicyAllow   PolicyOverride = "allow"
+	PolicyDeny    PolicyOverride = "deny"
+)
+
+// Network specifies network ID, preset profile, enabled IP protocol families,
+// and optional per-network security/transport policy overrides.
 type Network struct {
-	ID      uint32
-	Profile NetworkProfile
-	IPv4    bool
-	IPv6    bool
+	ID                uint32
+	Profile           NetworkProfile
+	IPv4              bool
+	IPv6              bool
+	PeerAddressPolicy PeerAddressPolicy
+	VeilPolicy        PolicyOverride
+}
+
+// IsPublicDefault reports whether the network defaults to public-I2P guards
+// (public profile, unspecified profile, or official public I2P netId 2).
+func (n Network) IsPublicDefault() bool {
+	return n.Profile == NetworkProfilePublic || n.Profile == "" || n.ID == 2
+}
+
+// RequirePublicPeerAddresses reports whether transports must refuse to dial
+// RouterInfo addresses outside global unicast space.
+func (n Network) RequirePublicPeerAddresses() bool {
+	switch n.PeerAddressPolicy {
+	case PeerAddressPolicyPublicOnly:
+		return true
+	case PeerAddressPolicyAny:
+		return false
+	default:
+		return n.IsPublicDefault()
+	}
+}
+
+// VeilAllowed reports whether VTLS and VQUIC transports are permitted on this network.
+func (n Network) VeilAllowed() bool {
+	switch n.VeilPolicy {
+	case PolicyAllow:
+		return true
+	case PolicyDeny:
+		return false
+	default:
+		return !n.IsPublicDefault()
+	}
 }
 
 // Router holds identity and capability settings advertised in RouterInfo.
@@ -121,6 +175,7 @@ type Tunnel struct {
 	ZeroHop                     bool
 	OutboundZeroHop             bool
 	AllowZeroHopOnPublic        bool
+	ZeroHopPolicy               PolicyOverride
 	IPRestriction               int
 	DisableIPRestriction        bool
 	ExploratoryInboundTarget    int
@@ -138,6 +193,22 @@ type Tunnel struct {
 	BandwidthRateBytesPerSecond int
 	BandwidthBurstBytes         int
 	DisableBandwidthLimit       bool
+}
+
+// ZeroHopAllowed reports whether 0-hop tunnels and direct-path policies are
+// permitted on the given network.
+func (t Tunnel) ZeroHopAllowed(n Network) bool {
+	switch t.ZeroHopPolicy {
+	case PolicyAllow:
+		return true
+	case PolicyDeny:
+		return false
+	default:
+		if t.AllowZeroHopOnPublic {
+			return true
+		}
+		return !n.IsPublicDefault()
+	}
 }
 
 // State sets storage limits for persistent destination state.
@@ -393,11 +464,10 @@ func ParseOperating(text, path string) (Operating, error) {
 	if err := applyNAT(&operating.NAT, values); err != nil {
 		return Operating{}, err
 	}
-	isPublicNet := operating.Network.ID == 2 || operating.Network.Profile == NetworkProfilePublic
-	if isPublicNet && operating.VTLS.Enabled {
+	if !operating.Network.VeilAllowed() && operating.VTLS.Enabled {
 		return Operating{}, invalid("vtls", "enabled")
 	}
-	if isPublicNet && operating.VQUIC.Enabled {
+	if !operating.Network.VeilAllowed() && operating.VQUIC.Enabled {
 		return Operating{}, invalid("vquic", "enabled")
 	}
 	if !operating.NTCP2.Enabled && !operating.SSU2.Enabled && !operating.VTLS.Enabled && !operating.VQUIC.Enabled {
@@ -732,6 +802,27 @@ func applyNetwork(operating *Operating, values map[entryKey]string) error {
 	if !operating.Network.IPv4 && !operating.Network.IPv6 {
 		return invalid("network", "ip_families")
 	}
+	if value, ok := valueOf(values, "network", "peer_address_policy"); ok {
+		switch PeerAddressPolicy(strings.ToLower(strings.TrimSpace(value))) {
+		case PeerAddressPolicyPublicOnly:
+			operating.Network.PeerAddressPolicy = PeerAddressPolicyPublicOnly
+		case PeerAddressPolicyAny:
+			operating.Network.PeerAddressPolicy = PeerAddressPolicyAny
+		default:
+			return invalid("network", "peer_address_policy")
+		}
+	}
+	if value, ok := valueOf(values, "network", "allow_veil"); ok {
+		parsed, err := parseBool(value)
+		if err != nil {
+			return invalid("network", "allow_veil")
+		}
+		if parsed {
+			operating.Network.VeilPolicy = PolicyAllow
+		} else {
+			operating.Network.VeilPolicy = PolicyDeny
+		}
+	}
 	return nil
 }
 
@@ -939,12 +1030,34 @@ func applyTunnel(operating *Operating, values map[entryKey]string) error {
 		}
 		tunnel.Enabled = parsed
 	}
+	hasAllowZeroHop := false
 	if value, ok := valueOf(values, "tunnel", "allow_zero_hop_on_public"); ok {
 		parsed, err := parseBool(value)
 		if err != nil {
 			return invalid("tunnel", "allow_zero_hop_on_public")
 		}
+		hasAllowZeroHop = true
 		tunnel.AllowZeroHopOnPublic = parsed
+		if parsed {
+			tunnel.ZeroHopPolicy = PolicyAllow
+		} else {
+			tunnel.ZeroHopPolicy = PolicyDeny
+		}
+	}
+	if value, ok := valueOf(values, "tunnel", "allow_zero_hop"); ok {
+		parsed, err := parseBool(value)
+		if err != nil {
+			return invalid("tunnel", "allow_zero_hop")
+		}
+		want := PolicyDeny
+		if parsed {
+			want = PolicyAllow
+		}
+		if hasAllowZeroHop && tunnel.ZeroHopPolicy != want {
+			return invalid("tunnel", "allow_zero_hop")
+		}
+		tunnel.AllowZeroHopOnPublic = parsed
+		tunnel.ZeroHopPolicy = want
 	}
 	if value, ok := valueOf(values, "tunnel", "hops"); ok {
 		parsed, err := parseUint(value, 0, 7)
@@ -961,8 +1074,7 @@ func applyTunnel(operating *Operating, values map[entryKey]string) error {
 		}
 		tunnel.OutboundZeroHop = parsed
 	}
-	isPublicNetwork := operating.Network.Profile == NetworkProfilePublic || operating.Network.ID == 2
-	if isPublicNetwork && !tunnel.AllowZeroHopOnPublic {
+	if !tunnel.ZeroHopAllowed(operating.Network) {
 		if tunnel.ZeroHop {
 			return invalid("tunnel", "hops")
 		}
@@ -1910,11 +2022,11 @@ func knownOperatingKey(section, key string) bool {
 
 var operatingKeys = map[string]map[string]bool{
 	"paths":       {"data_dir": true, "state_dir": true, "state_path": true, "key_path": true, "temp_dir": true},
-	"network":     {"id": true, "profile": true, "ipv4": true, "ipv6": true},
+	"network":     {"id": true, "profile": true, "ipv4": true, "ipv6": true, "peer_address_policy": true, "allow_veil": true},
 	"router":      {"identity_type": true, "floodfill": true, "transit": true, "publish_router_info": true, "max_transit_tunnels": true, "max_transit_bandwidth_bytes_per_second": true, "family": true, "version": true},
 	"state":       {"max_bytes": true, "max_destinations": true, "max_name_bytes": true, "tainted_copy": true, "promote_to_master": true, "lock_retry_interval": true},
 	"netdb":       {"bucket_capacity": true, "bucket_subnet_quota": true, "lookup_capacity": true, "bootstrap_router_info_files": true, "min_routers": true, "router_info_floodfill_k": true, "lease_set_floodfill_k": true, "exploration_bootstrap_delay": true, "exploration_steady_delay": true},
-	"tunnel":      {"enabled": true, "hops": true, "outbound_zero_hop": true, "allow_zero_hop_on_public": true, "ip_restriction": true, "exploratory_inbound_target": true, "exploratory_outbound_target": true, "exploratory_pool_capacity": true, "client_inbound_target": true, "client_outbound_target": true, "client_pool_capacity": true, "build_pending_capacity": true, "lifetime": true, "renew_before": true, "maintenance_interval": true, "probe_timeout": true, "probe_failure_threshold": true, "bandwidth_rate_bytes_per_second": true, "bandwidth_burst_bytes": true},
+	"tunnel":      {"enabled": true, "hops": true, "outbound_zero_hop": true, "allow_zero_hop": true, "allow_zero_hop_on_public": true, "ip_restriction": true, "exploratory_inbound_target": true, "exploratory_outbound_target": true, "exploratory_pool_capacity": true, "client_inbound_target": true, "client_outbound_target": true, "client_pool_capacity": true, "build_pending_capacity": true, "lifetime": true, "renew_before": true, "maintenance_interval": true, "probe_timeout": true, "probe_failure_threshold": true, "bandwidth_rate_bytes_per_second": true, "bandwidth_burst_bytes": true},
 	"ntcp2":       {"enabled": true, "outbound_only": true, "bind_host": true, "bind_port": true, "advertise_host": true, "advertise_port": true, "max_sessions": true, "idle_timeout": true, "keepalive": true, "share_port": true},
 	"ssu2":        {"enabled": true, "outbound_only": true, "bind_host": true, "bind_port": true, "advertise_host": true, "advertise_port": true, "max_sessions": true, "idle_timeout": true, "keepalive": true, "share_port": true},
 	"vtls":        {"enabled": true, "outbound_only": true, "bind_host": true, "bind_port": true, "advertise_host": true, "advertise_port": true, "max_sessions": true, "idle_timeout": true, "keepalive": true, "share_port": true, "sni": true, "sni_classes": true, "sni_slots": true, "denied_providers": true, "allow_mitm_bypass": true, "auto_pin_sni": true, "fallback": true, "short_id": true},

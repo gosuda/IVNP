@@ -127,6 +127,36 @@ func TestVTLSAndVQUICRejectPublicNetworkID(t *testing.T) {
 	if VQUICPeerCapable(pubInfo, uint64(now.UnixMilli())) {
 		t.Fatal("VQUICPeerCapable must return false for public netId=2")
 	}
+
+	// Explicit AllowPublicNetwork opt-in permits netId=2 managers and capability checks.
+	vtlsPub, err := NewVTLSManager(VTLSManagerConfig{
+		StaticPrivate:      priv.Bytes(),
+		NetworkID:          2,
+		AllowPublicNetwork: true,
+	})
+	if err != nil {
+		t.Fatalf("NewVTLSManager(netId=2, AllowPublicNetwork=true) unexpected error: %v", err)
+	}
+	vquicPub, err := NewVQUICManager(VQUICManagerConfig{
+		StaticPrivate:      priv.Bytes(),
+		NetworkID:          2,
+		AllowPublicNetwork: true,
+	})
+	if err != nil {
+		t.Fatalf("NewVQUICManager(netId=2, AllowPublicNetwork=true) unexpected error: %v", err)
+	}
+	if !vtlsPub.PeerCapable(pubInfo, uint64(now.UnixMilli())) {
+		t.Fatal("vtlsPub.PeerCapable(AllowPublicNetwork=true) = false, want true")
+	}
+	if !vquicPub.PeerCapable(pubInfo, uint64(now.UnixMilli())) {
+		t.Fatal("vquicPub.PeerCapable(AllowPublicNetwork=true) = false, want true")
+	}
+	if !VTLSPeerCapableWithPolicy(pubInfo, uint64(now.UnixMilli()), true) {
+		t.Fatal("VTLSPeerCapableWithPolicy(allowPublic=true) = false, want true")
+	}
+	if !VQUICPeerCapableWithPolicy(pubInfo, uint64(now.UnixMilli()), true) {
+		t.Fatal("VQUICPeerCapableWithPolicy(allowPublic=true) = false, want true")
+	}
 }
 
 func TestVTLSManagerBidirectionalI2NPAndActiveProbeFallback(t *testing.T) {

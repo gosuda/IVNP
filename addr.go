@@ -10,11 +10,18 @@ import (
 	"gosuda.org/ivnp/foundation"
 )
 
+// Addr is a comparable net.Addr identifying a destination by its 32-byte
+// identity hash and application port ("<52-char-b32>.b32.i2p:<port>").
+// Addr intentionally omits overlay network context so identical destination
+// addresses remain comparable as map keys across multi-network routers; use
+// ConnInfo(conn).Network to inspect which overlay network carried a stream.
 type Addr struct {
 	Hash Hash
 	Port uint16
 }
 
+// Network returns the ".b32.i2p" address scheme name ("i2p"), analogous to
+// "tcp" on net.TCPAddr rather than an overlay network context handle.
 func (a Addr) Network() string { return "i2p" }
 
 func (a Addr) String() string {

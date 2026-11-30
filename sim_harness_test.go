@@ -101,7 +101,7 @@ type simNodeConfig struct {
 	// NetworkID overrides the simulated network ID (zero selects NetworkIDPublicI2P).
 	NetworkID uint32
 	// Participation defaults to ParticipationWarm (transit, no floodfill).
-	Participation PublicParticipation
+	Participation Participation
 	// Hops sets exploratory tunnel length; zero selects 1 (or the profile default).
 	Hops int
 	// TunnelCount sets exploratory tunnels per direction; zero selects 1 (or the profile default).
@@ -185,23 +185,18 @@ func (s *simNet) AddRouter(tb testing.TB, cfg simNodeConfig) *simNode {
 	transport := func(bind netip.AddrPort) TransportConfig {
 		return TransportConfig{Enabled: true, Bind: bind, Advertised: bind, MaxSessions: 64, IdleTimeout: 10 * time.Minute}
 	}
-	routerCfg := DefaultRouterConfig()
-	routerCfg.Logger = slog.New(slog.DiscardHandler)
-	if s.log != nil {
-		routerCfg.Logger = slog.New(slog.NewTextHandler(s.log, &slog.HandlerOptions{Level: slog.LevelDebug})).With("node", cfg.Name)
-	}
 	var opts []NetworkOption
 	if cfg.Profile != "" {
 		opts = append(opts, WithNetworkProfile(cfg.Profile))
 		if cfg.Participation != 0 {
-			opts = append(opts, WithPublicParticipation(cfg.Participation))
+			opts = append(opts, WithParticipation(cfg.Participation))
 		}
 		if cfg.Hops != 0 || cfg.TunnelCount != 0 {
 			opts = append(opts, WithExploratoryPool(pool))
 		}
 	} else {
 		opts = append(opts,
-			WithPublicParticipation(cfg.Participation),
+			WithParticipation(cfg.Participation),
 			WithExploratoryPool(pool),
 		)
 	}
@@ -210,7 +205,11 @@ func (s *simNet) AddRouter(tb testing.TB, cfg simNodeConfig) *simNode {
 		opts = append(opts, WithTransportNTCP2(transport(ntcp2)))
 	}
 	netID := cmp.Or(cfg.NetworkID, NetworkIDPublicI2P)
-	routerCfg.SetNetworks(NewNetwork(networkNativeName, netID, opts...))
+	routerCfg := NewRouterConfig(NewNetwork(networkNativeName, netID, opts...))
+	routerCfg.Logger = slog.New(slog.DiscardHandler)
+	if s.log != nil {
+		routerCfg.Logger = slog.New(slog.NewTextHandler(s.log, &slog.HandlerOptions{Level: slog.LevelDebug})).With("node", cfg.Name)
+	}
 	specs, def, err := networkSpecs(routerCfg)
 	if err != nil {
 		tb.Fatal(err)
@@ -237,7 +236,7 @@ func (s *simNet) ExchangeRouterInfos(tb testing.TB) {
 	tb.Helper()
 	ctx := tb.Context()
 	for _, from := range s.nodes {
-		wire, err := from.router.Node().ExportLocalRouterInfo("")
+		wire, err := from.router.ExportLocalRouterInfo("")
 		if err != nil {
 			tb.Fatalf("export RouterInfo from %q: %v", from.name, err)
 		}
@@ -248,7 +247,7 @@ func (s *simNet) ExchangeRouterInfos(tb testing.TB) {
 			if to == from {
 				continue
 			}
-			if _, err := to.router.Node().ImportRouterInfo(ctx, "", wire); err != nil {
+			if _, err := to.router.ImportRouterInfo(ctx, "", wire); err != nil {
 				tb.Fatalf("import %q RouterInfo into %q: %v", from.name, to.name, err)
 			}
 		}

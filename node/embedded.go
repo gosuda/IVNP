@@ -11,6 +11,7 @@ import (
 	"gosuda.org/ivnp/dataplane"
 	"gosuda.org/ivnp/foundation"
 	"gosuda.org/ivnp/interfaces/destination"
+	"gosuda.org/ivnp/observability"
 	"gosuda.org/ivnp/state"
 )
 
@@ -301,6 +302,22 @@ func (r *EmbeddedRouter) ImportRouterInfo(ctx context.Context, network string, w
 		return foundation.Hash{}, fmt.Errorf("node: unknown network %q", network)
 	}
 	return c.ImportRouterInfo(ctx, wire)
+}
+
+// MetricsSnapshot returns a point-in-time observability snapshot for the named
+// network context. An empty name selects the default network.
+func (r *EmbeddedRouter) MetricsSnapshot(network string) (observability.Snapshot, error) {
+	if r == nil {
+		return observability.Snapshot{}, net.ErrClosed
+	}
+	c := r.Default()
+	if network != "" {
+		c = r.contexts[network]
+	}
+	if c == nil {
+		return observability.Snapshot{}, fmt.Errorf("node: unknown network %q", network)
+	}
+	return c.RegistrySnapshot(), nil
 }
 
 func (r *EmbeddedRouter) WaitReady(ctx context.Context) error {

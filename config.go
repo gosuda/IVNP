@@ -15,24 +15,16 @@ import (
 	"gosuda.org/ivnp/foundation"
 	"gosuda.org/ivnp/interfaces/destination"
 	"gosuda.org/ivnp/state"
+	"gosuda.org/ivnp/veil"
 )
 
 type RouterConfig struct {
 	Persistence *PersistenceConfig
-	// NetworkID through Exploratory configure a single I2P context (the
-	// official network when NetworkID is 2). When Networks is non-empty they
-	// must all be zero; each entry carries them instead.
-	NetworkID   uint32
-	NTCP2       TransportConfig
-	SSU2        TransportConfig
-	Bootstrap   BootstrapConfig
-	Exploratory TunnelPoolConfig
 	Limits      RouterLimits
 	Resolver    NameResolver
 	Logger      *slog.Logger
-	// DefaultNetwork names the Networks entry serving unqualified "tcp"/"udp"
-	// operations. Empty selects the netId=2 entry, or the first entry when no
-	// public context is configured.
+	// DefaultNetwork names the Networks entry serving unqualified single-network
+	// operations. Empty selects the first entry (Networks[0]).
 	DefaultNetwork string
 	// SharedPorts shares one OS TCP port across VTLS/NTCP2 and one OS UDP port
 	// across VQUIC/SSU2 across every configured network context (including
@@ -44,22 +36,36 @@ type RouterConfig struct {
 	Networks []NetworkConfig
 }
 
+// PersistenceLockMode controls how NewRouter handles state directory lock contention.
+type PersistenceLockMode uint8
+
+const (
+	// PersistenceTaintedCopy acquires the master lock when available and falls
+	// back to an isolated temporary copy when another process holds the lock,
+	// promoting to master in place once the lock becomes free. This is the default.
+	PersistenceTaintedCopy PersistenceLockMode = iota
+	// PersistenceExclusive requires exclusive ownership of the state directory
+	// and fails NewRouter with ErrStateConflict when another process holds the lock.
+	PersistenceExclusive
+	// PersistenceAlwaysTainted always clones the state directory into an isolated
+	// temporary copy at startup without contending for the master lock first.
+	PersistenceAlwaysTainted
+)
+
 type PersistenceConfig struct {
-	Directory          string
-	TempDir            string
-	DisableTaintedCopy bool
-	TaintedCopy        bool
-	PromoteToMaster    *bool
-	LockRetryInterval  time.Duration
+	Directory              string
+	TempDir                string
+	LockMode               PersistenceLockMode
+	DisableMasterPromotion bool
+	LockRetryInterval      time.Duration
 }
 
-// DefaultPersistenceConfig returns persistence configuration with tmp-based
-// optimistic locking and master lock escalation enabled.
+// DefaultPersistenceConfig returns persistence configuration with temporary
+// tainted-copy fallback and master lock escalation enabled.
 func DefaultPersistenceConfig(directory string) *PersistenceConfig {
-	promote := true
 	return &PersistenceConfig{
 		Directory:         directory,
-		PromoteToMaster:   &promote,
+		LockMode:          PersistenceTaintedCopy,
 		LockRetryInterval: 15 * time.Second,
 	}
 }
@@ -86,12 +92,12 @@ type VeilTransportConfig struct {
 	// its public static key.
 	SNIs []string
 	// SNIClasses optionally restricts accepted/advertised SNIs by class bitmask.
-	SNIClasses SNIClassMask
+	SNIClasses veil.SNIClassMask
 	// SNISlots optionally restricts accepted/advertised SNIs by immutable SlotID bitset.
-	SNISlots SNISlotBitset
+	SNISlots veil.SNISlotBitset
 	// DeniedProviders neutrally excludes specific hosting providers from
 	// auto-pinning and outbound SNI selection without privileging any vendor.
-	DeniedProviders SNIProviderMask
+	DeniedProviders veil.SNIProviderMask
 	// AllowMITMBypass enables a single one-shot promotion to LikelyBypassMITM
 	// domains when TLS server-binding verification indicates MITM interception.
 	AllowMITMBypass bool
@@ -195,19 +201,124 @@ type PacketQueueConfig struct {
 	MaxBytes   int64
 }
 
-func DefaultRouterConfig() RouterConfig {
-	defaults := state.ConfigurationDefaultOperating()
-	transport := TransportConfig{Enabled: true, Bind: netip.AddrPortFrom(netip.IPv4Unspecified(), 0), MaxSessions: 256, IdleTimeout: 10 * time.Minute}
-	return RouterConfig{
-		NetworkID: 2, NTCP2: transport, SSU2: transport,
-		Bootstrap: BootstrapConfig{
-			PriorityReseedURLs:    append([]string(nil), defaults.Reseed.PriorityEndpoints...),
-			PriorityReseedTimeout: defaults.Reseed.PriorityTimeout,
-			ReseedURLs:            append([]string(nil), defaults.Reseed.Endpoints...),
-			ReseedTimeout:         defaults.Reseed.Timeout,
-		},
-		Exploratory: defaultExploratoryTunnelPool(4),
-		Limits:      RouterLimits{MaxDestinations: 64, PacketQueueBytes: 64 << 20, MaxPendingPacketWrites: 64},
+func defaultPublicTransport() TransportConfig {
+	return TransportConfig{
+		Enabled:     true,
+		Bind:        netip.AddrPortFrom(netip.IPv4Unspecified(), 0),
+		MaxSessions: 256,
+		IdleTimeout: 10 * time.Minute,
+	}
+}
+
+func defaultRouterLimits() RouterLimits {
+	return RouterLimits{MaxDestinations: 64, PacketQueueBytes: 64 << 20, MaxPendingPacketWrites: 64}
+}
+
+// RouterOption configures a RouterConfig.
+type RouterOption func(*RouterConfig)
+
+func applyRouterOptions(cfg RouterConfig, opts []RouterOption) RouterConfig {
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	return cfg
+}
+
+// With returns a copy of c with opts applied in order.
+func (c RouterConfig) With(opts ...RouterOption) RouterConfig {
+	if c.Networks != nil {
+		c.Networks = append([]NetworkConfig(nil), c.Networks...)
+	}
+	if c.Persistence != nil {
+		copied := *c.Persistence
+		c.Persistence = &copied
+	}
+	return applyRouterOptions(c, opts)
+}
+
+// WithPersistence enables durable encrypted router state in dir using
+// DefaultPersistenceConfig (tainted-copy fallback and master lock promotion).
+func WithPersistence(dir string) RouterOption {
+	return func(c *RouterConfig) {
+		c.Persistence = DefaultPersistenceConfig(dir)
+	}
+}
+
+// WithPersistenceConfig sets an explicit PersistenceConfig on the router.
+func WithPersistenceConfig(cfg PersistenceConfig) RouterOption {
+	return func(c *RouterConfig) {
+		copied := cfg
+		c.Persistence = &copied
+	}
+}
+
+// WithLogger sets the structured logger used by the router and its network contexts.
+func WithLogger(logger *slog.Logger) RouterOption {
+	return func(c *RouterConfig) {
+		c.Logger = logger
+	}
+}
+
+// WithLimits sets router-wide destination and packet queue resource limits.
+func WithLimits(limits RouterLimits) RouterOption {
+	return func(c *RouterConfig) {
+		c.Limits = limits
+	}
+}
+
+// WithResolver sets the hostname resolver used for .i2p destination names.
+func WithResolver(resolver NameResolver) RouterOption {
+	return func(c *RouterConfig) {
+		c.Resolver = resolver
+	}
+}
+
+// WithDefaultNetwork selects which entry in Networks handles unqualified
+// single-network operations. When unset, Networks[0] is selected.
+func WithDefaultNetwork(name string) RouterOption {
+	return func(c *RouterConfig) {
+		c.DefaultNetwork = name
+	}
+}
+
+// WithSharedPorts shares one OS TCP port across VTLS/NTCP2 and one OS UDP port
+// across VQUIC/SSU2 across every configured network context.
+func WithSharedPorts() RouterOption {
+	return func(c *RouterConfig) {
+		c.SharedPorts = true
+	}
+}
+
+// WithAllNetworks applies opts in order to every network entry in
+// RouterConfig.Networks.
+func WithAllNetworks(opts ...NetworkOption) RouterOption {
+	return func(c *RouterConfig) {
+		for i := range c.Networks {
+			for _, opt := range opts {
+				if opt != nil {
+					opt(&c.Networks[i])
+				}
+			}
+		}
+	}
+}
+
+// WithNetwork applies opts in order to the network entry in
+// RouterConfig.Networks whose Name matches name.
+func WithNetwork(name string, opts ...NetworkOption) RouterOption {
+	return func(c *RouterConfig) {
+		for i := range c.Networks {
+			if c.Networks[i].Name != name {
+				continue
+			}
+			for _, opt := range opts {
+				if opt != nil {
+					opt(&c.Networks[i])
+				}
+			}
+		}
 	}
 }
 
@@ -259,6 +370,22 @@ func pathPolicyWithDelay(mode PathMode, delay []time.Duration) PathPolicy {
 	return policy
 }
 
+// WithIdentity configures the destination's persistent identity. When nil or
+// omitted, NewDestination generates a fresh ephemeral identity.
+func WithIdentity(id *Identity) DestinationOption {
+	return func(c *DestinationConfig) {
+		c.Identity = id
+	}
+}
+
+// WithReadyMode configures how Router.NewDestination waits for bound network
+// endpoints to reach tunnel and LeaseSet readiness.
+func WithReadyMode(mode DestinationReadyMode) DestinationOption {
+	return func(c *DestinationConfig) {
+		c.ReadyMode = mode
+	}
+}
+
 // WithHops sets the inbound and outbound tunnel hop counts on Tunnels.
 // A hop count of 0 selects a 0-hop tunnel; values 1..7 select relayed hops.
 // Unspecified pool counts and renewal timing inherit profile defaults.
@@ -269,9 +396,9 @@ func WithHops(inbound, outbound int) DestinationOption {
 	}
 }
 
-// WithNetworkHops overrides inbound and outbound hop counts for a single bound
+// WithHopsOn overrides inbound and outbound hop counts for a single bound
 // network without affecting other networks on the same destination.
-func WithNetworkHops(network string, inbound, outbound int) DestinationOption {
+func WithHopsOn(network string, inbound, outbound int) DestinationOption {
 	return func(c *DestinationConfig) {
 		ensureNetworkTunnels(c)
 		pool := c.NetworkTunnels[network]
@@ -288,8 +415,8 @@ func WithPathPolicy(policy PathPolicy) DestinationOption {
 	}
 }
 
-// WithNetworkPathPolicy configures the path policy for a single bound network.
-func WithNetworkPathPolicy(network string, policy PathPolicy) DestinationOption {
+// WithPathPolicyOn configures the path policy for a single bound network.
+func WithPathPolicyOn(network string, policy PathPolicy) DestinationOption {
 	return func(c *DestinationConfig) {
 		ensureNetworkTunnels(c)
 		pool := c.NetworkTunnels[network]
@@ -307,7 +434,7 @@ func WithDirectFirst(delay ...time.Duration) DestinationOption {
 
 // WithDirectFirstOn enables PathDirectFirst on a single bound network.
 func WithDirectFirstOn(network string, delay ...time.Duration) DestinationOption {
-	return WithNetworkPathPolicy(network, pathPolicyWithDelay(PathDirectFirst, delay))
+	return WithPathPolicyOn(network, pathPolicyWithDelay(PathDirectFirst, delay))
 }
 
 // WithDirectOutbound enables PathDirectOutbound: the destination publishes
@@ -319,42 +446,42 @@ func WithDirectOutbound(delay ...time.Duration) DestinationOption {
 
 // WithDirectOutboundOn enables PathDirectOutbound on a single bound network.
 func WithDirectOutboundOn(network string, delay ...time.Duration) DestinationOption {
-	return WithNetworkPathPolicy(network, pathPolicyWithDelay(PathDirectOutbound, delay))
+	return WithPathPolicyOn(network, pathPolicyWithDelay(PathDirectOutbound, delay))
 }
 
-// WithDestinationNetworks binds the destination to the listed network names in
-// preference order.
-func WithDestinationNetworks(names ...string) DestinationOption {
+// WithNetworks binds the destination to the listed network names in preference
+// order.
+func WithNetworks(names ...string) DestinationOption {
 	return func(c *DestinationConfig) {
 		c.Networks = append([]string(nil), names...)
 	}
 }
 
-// WithDestinationTunnels replaces the destination's Tunnels configuration.
-func WithDestinationTunnels(pool TunnelPoolConfig) DestinationOption {
+// WithTunnels replaces the destination's Tunnels configuration.
+func WithTunnels(pool TunnelPoolConfig) DestinationOption {
 	return func(c *DestinationConfig) {
 		c.Tunnels = pool
 	}
 }
 
-// WithDestinationBandwidthLimit sets a per-destination TX/RX byte shaping limit.
-func WithDestinationBandwidthLimit(limit BandwidthLimit) DestinationOption {
+// WithBandwidthLimit sets a per-destination TX/RX byte shaping limit.
+func WithBandwidthLimit(limit BandwidthLimit) DestinationOption {
 	return func(c *DestinationConfig) {
 		copied := limit
 		c.Bandwidth = &copied
 	}
 }
 
-// WithDestinationDialPolicy configures multi-network dial orchestration.
-func WithDestinationDialPolicy(policy DialPolicy) DestinationOption {
+// WithDialPolicy configures multi-network dial orchestration.
+func WithDialPolicy(policy DialPolicy) DestinationOption {
 	return func(c *DestinationConfig) {
 		c.DialPolicy = policy
 	}
 }
 
-// WithDestinationDialOnly keeps the signed LeaseSet2 strictly local without
-// publishing it to remote floodfills.
-func WithDestinationDialOnly() DestinationOption {
+// WithDialOnly keeps the signed LeaseSet2 strictly local without publishing it
+// to remote floodfills.
+func WithDialOnly() DestinationOption {
 	return func(c *DestinationConfig) {
 		c.DialOnly = true
 	}
@@ -380,37 +507,30 @@ func WithEncryptedLeaseSetPSK(clientPSKs ...[32]byte) DestinationOption {
 	}
 }
 
+// DefaultDestinationConfig returns neutral destination defaults that inherit
+// bound networks and per-network tunnel pools directly from the Router:
+//   - Networks: empty inherits every network configured on the Router (ordered
+//     with DefaultNetwork first); pass WithNetworks(...) to bind a subset.
+//   - Tunnels: zero value inherits each bound network's NetworkProfile defaults
+//     (3-hop on public, 1-hop on dedicated, 0-hop on direct, 1-in/0-out on client).
+//   - ReadyMode: ReadyAnyNetwork (returns as soon as the fastest bound network converges).
+//   - DialPolicy: DialHappyEyeballs (250ms stagger across bound networks).
 func DefaultDestinationConfig(opts ...DestinationOption) DestinationConfig {
 	return applyDestinationOptions(DestinationConfig{
 		Policy:      DestinationPolicy{Kind: DestinationPublicLS2},
-		Tunnels:     defaultTunnelPool(2),
+		ReadyMode:   ReadyAnyNetwork,
+		DialPolicy:  DialPolicy{Strategy: DialHappyEyeballs, FallbackDelay: DefaultHappyEyeballsDelay},
 		PacketQueue: PacketQueueConfig{MaxPackets: 64, MaxBytes: 1 << 20},
 	}, opts)
 }
 
-// DedicatedDestinationConfig returns destination defaults tuned for dedicated
-// overlay networks (1-hop client tunnels, 2 active tunnels per direction).
+// DedicatedDestinationConfig returns destination defaults with explicit 1-hop
+// client tunnels (2 active tunnels per direction) regardless of network profile.
 func DedicatedDestinationConfig(opts ...DestinationOption) DestinationConfig {
 	direction := TunnelDirectionConfig{Hops: 1, Count: 2}
 	return applyDestinationOptions(DestinationConfig{
 		Policy:      DestinationPolicy{Kind: DestinationPublicLS2},
 		Tunnels:     TunnelPoolConfig{Inbound: direction, Outbound: direction, RenewBefore: 180 * time.Second},
-		PacketQueue: PacketQueueConfig{MaxPackets: 64, MaxBytes: 1 << 20},
-	}, opts)
-}
-
-// IVNPDestinationConfig returns destination defaults for the official dual-homed
-// IVNP preset (DefaultIVNPRouterConfig): one shared .b32.i2p identity bound to
-// both ivnp_net (netId 105) and public i2p (netId 2), returning on the fastest
-// network (ReadyAnyNetwork) and racing dials with Happy Eyeballs (ivnp_net
-// first, i2p hedged after DefaultHappyEyeballsDelay). Each network inherits
-// its profile's tunnel pool automatically (1-hop on ivnp_net, 3-hop on i2p).
-func IVNPDestinationConfig(opts ...DestinationOption) DestinationConfig {
-	return applyDestinationOptions(DestinationConfig{
-		Policy:      DestinationPolicy{Kind: DestinationPublicLS2},
-		ReadyMode:   ReadyAnyNetwork,
-		Networks:    []string{NetworkNameIVNP, NetworkNamePublicI2P},
-		DialPolicy:  DialPolicy{Strategy: DialHappyEyeballs, FallbackDelay: DefaultHappyEyeballsDelay},
 		PacketQueue: PacketQueueConfig{MaxPackets: 64, MaxBytes: 1 << 20},
 	}, opts)
 }
@@ -450,7 +570,7 @@ func defaultDestinationTunnelsForProfile(profile NetworkProfile) TunnelPoolConfi
 	case NetworkProfileDedicated:
 		return DedicatedDestinationConfig().Tunnels
 	default:
-		return DefaultDestinationConfig().Tunnels
+		return defaultTunnelPool(2)
 	}
 }
 
@@ -567,7 +687,7 @@ func validateTunnelPool(field string, pool TunnelPoolConfig) error {
 	return nil
 }
 
-func validateTransport(field string, transport TransportConfig, profile NetworkProfile) error {
+func validateTransport(field string, transport TransportConfig, allowPrivate bool) error {
 	if !transport.Enabled {
 		if transport != (TransportConfig{}) {
 			return invalidConfig(field)
@@ -589,9 +709,8 @@ func validateTransport(field string, transport TransportConfig, profile NetworkP
 		if transport.Advertised != (netip.AddrPort{}) {
 			advertised := transport.Advertised.Addr()
 			validEndpoint := transport.Advertised.IsValid() && (transport.Advertised.Port() != 0 || transport.Bind.Port() == 0)
-			allowLoopback := profile == NetworkProfileDirect || profile == NetworkProfileDedicated
 			validAddress := !advertised.Is4In6() && advertised.Zone() == "" &&
-				(advertised.IsGlobalUnicast() || (allowLoopback && advertised.IsLoopback()))
+				(advertised.IsGlobalUnicast() || (allowPrivate && advertised.IsLoopback()))
 			if !validEndpoint || !validAddress || advertised.Is4() != bind.Is4() {
 				return invalidConfig(field + ".Advertised")
 			}
@@ -609,7 +728,7 @@ func validateTransport(field string, transport TransportConfig, profile NetworkP
 	return nil
 }
 
-func validateVeilTransport(field string, transport VeilTransportConfig, profile NetworkProfile, isPublic bool) error {
+func validateVeilTransport(field string, transport VeilTransportConfig, allowPrivate, veilAllowed bool) error {
 	if !transport.Enabled {
 		hasFields := transport.TransportConfig != (TransportConfig{}) || len(transport.SNIs) != 0 ||
 			transport.SNIClasses != 0 || !transport.SNISlots.IsZero() || transport.DeniedProviders != 0 ||
@@ -620,10 +739,10 @@ func validateVeilTransport(field string, transport VeilTransportConfig, profile 
 		}
 		return nil
 	}
-	if isPublic {
+	if !veilAllowed {
 		return invalidConfig(field + ".Enabled")
 	}
-	if err := validateTransport(field, transport.TransportConfig, profile); err != nil {
+	if err := validateTransport(field, transport.TransportConfig, allowPrivate); err != nil {
 		return err
 	}
 	if len(transport.SNIs) > 32 {
@@ -705,7 +824,7 @@ func destinationSpec(cfg DestinationConfig) (destination.DestinationSpec, error)
 		return destination.DestinationSpec{}, invalidConfig("ReadyMode")
 	}
 	if cfg.Tunnels != (TunnelPoolConfig{}) {
-		resolved := resolveTunnelPool(DefaultDestinationConfig().Tunnels, cfg.Tunnels, false)
+		resolved := resolveTunnelPool(defaultTunnelPool(2), cfg.Tunnels, false)
 		if err := validateTunnelPool("Tunnels", resolved); err != nil {
 			return destination.DestinationSpec{}, err
 		}

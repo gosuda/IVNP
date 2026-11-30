@@ -17,6 +17,8 @@ type (
 	ConfigurationNetwork                  = configuration.Network
 	ConfigurationNetworkProfile           = configuration.NetworkProfile
 	ConfigurationOperating                = configuration.Operating
+	ConfigurationPeerAddressPolicy        = configuration.PeerAddressPolicy
+	ConfigurationPolicyOverride           = configuration.PolicyOverride
 	ConfigurationReseed                   = configuration.Reseed
 	ConfigurationRouter                   = configuration.Router
 	ConfigurationState                    = configuration.State
@@ -31,13 +33,19 @@ type (
 )
 
 const (
-	ConfigurationNetworkProfilePublic     = configuration.NetworkProfilePublic
-	ConfigurationNetworkProfileDedicated  = configuration.NetworkProfileDedicated
-	ConfigurationNetworkProfileDirect     = configuration.NetworkProfileDirect
-	ConfigurationNetworkProfileClient     = configuration.NetworkProfileClient
-	SecureStateRemoteELSAuthorizationDH   = securestore.RemoteELSAuthorizationDH
-	SecureStateRemoteELSAuthorizationNone = securestore.RemoteELSAuthorizationNone
-	SecureStateRemoteELSAuthorizationPSK  = securestore.RemoteELSAuthorizationPSK
+	ConfigurationNetworkProfilePublic        = configuration.NetworkProfilePublic
+	ConfigurationNetworkProfileDedicated     = configuration.NetworkProfileDedicated
+	ConfigurationNetworkProfileDirect        = configuration.NetworkProfileDirect
+	ConfigurationNetworkProfileClient        = configuration.NetworkProfileClient
+	ConfigurationPeerAddressPolicyDefault    = configuration.PeerAddressPolicyDefault
+	ConfigurationPeerAddressPolicyPublicOnly = configuration.PeerAddressPolicyPublicOnly
+	ConfigurationPeerAddressPolicyAny        = configuration.PeerAddressPolicyAny
+	ConfigurationPolicyDefault               = configuration.PolicyDefault
+	ConfigurationPolicyAllow                 = configuration.PolicyAllow
+	ConfigurationPolicyDeny                  = configuration.PolicyDeny
+	SecureStateRemoteELSAuthorizationDH      = securestore.RemoteELSAuthorizationDH
+	SecureStateRemoteELSAuthorizationNone    = securestore.RemoteELSAuthorizationNone
+	SecureStateRemoteELSAuthorizationPSK     = securestore.RemoteELSAuthorizationPSK
 )
 
 var (

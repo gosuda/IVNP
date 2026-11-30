@@ -656,3 +656,57 @@ func TestParseOperatingBandwidthProfilesAndOverrides(t *testing.T) {
 		}
 	}
 }
+
+func TestParseOperatingBidirectionalPolicies(t *testing.T) {
+	// 1. Public network opting INTO Veil, 0-hop, and private/loopback peer addresses.
+	relaxed, err := ParseOperating(
+		"[network]\nid = 2\nprofile = public\npeer_address_policy = any\nallow_veil = true\n"+
+			"[vtls]\nenabled = true\n"+
+			"[tunnel]\nallow_zero_hop = true\nhops = 0\n",
+		"/etc/ivnp/ivnp.conf",
+	)
+	if err != nil {
+		t.Fatalf("ParseOperating(public opt-ins) unexpected error: %v", err)
+	}
+	if relaxed.Network.RequirePublicPeerAddresses() {
+		t.Fatal("peer_address_policy=any still requires public peer addresses")
+	}
+	if !relaxed.Network.VeilAllowed() || !relaxed.VTLS.Enabled {
+		t.Fatalf("allow_veil=true did not allow VTLS: net=%+v vtls=%+v", relaxed.Network, relaxed.VTLS)
+	}
+	if !relaxed.Tunnel.ZeroHopAllowed(relaxed.Network) || !relaxed.Tunnel.ZeroHop {
+		t.Fatalf("allow_zero_hop=true did not allow 0-hop: tunnel=%+v", relaxed.Tunnel)
+	}
+
+	// 2. Dedicated network hardening AGAINST private peers, Veil, and 0-hop.
+	hardened, err := ParseOperating(
+		"[network]\nid = 105\nprofile = dedicated\npeer_address_policy = public\nallow_veil = false\n"+
+			"[tunnel]\nallow_zero_hop = false\nhops = 1\n",
+		"/etc/ivnp/ivnp.conf",
+	)
+	if err != nil {
+		t.Fatalf("ParseOperating(dedicated hardened) unexpected error: %v", err)
+	}
+	if !hardened.Network.RequirePublicPeerAddresses() {
+		t.Fatal("peer_address_policy=public did not require public peer addresses")
+	}
+	if hardened.Network.VeilAllowed() {
+		t.Fatal("allow_veil=false still allowed Veil")
+	}
+	if hardened.Tunnel.ZeroHopAllowed(hardened.Network) {
+		t.Fatal("allow_zero_hop=false still allowed zero-hop")
+	}
+
+	// 3. Invalid or contradictory policy combinations must be rejected.
+	for _, bad := range []string{
+		"[network]\nid = 105\nprofile = dedicated\npeer_address_policy = bogus\n",
+		"[network]\nid = 105\nprofile = dedicated\nallow_veil = false\n[vtls]\nenabled = true\n",
+		"[network]\nid = 105\nprofile = direct\n[tunnel]\nallow_zero_hop = false\n",
+		"[network]\nid = 105\nprofile = client\n[tunnel]\nallow_zero_hop = false\n",
+		"[network]\nid = 2\n[tunnel]\nallow_zero_hop = true\nallow_zero_hop_on_public = false\n",
+	} {
+		if _, err := ParseOperating(bad, "/etc/ivnp/ivnp.conf"); !errors.Is(err, ErrInvalidOperating) {
+			t.Fatalf("ParseOperating(%q) err = %v, want ErrInvalidOperating", bad, err)
+		}
+	}
+}

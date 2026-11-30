@@ -2,6 +2,7 @@ package ivnp
 
 import (
 	"context"
+	"crypto/ed25519"
 	"errors"
 	"io"
 	"net"
@@ -11,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"gosuda.org/ivnp/foundation"
 	"gosuda.org/ivnp/interfaces/destination"
 )
 
@@ -67,33 +69,43 @@ type ListenConfig struct {
 }
 
 // streamEndpoints resolves a stream network name to the bound endpoints it
-// addresses according to the dial policy. Generic network names ("tcp",
-// "stream", "ivnp", etc.) select every bound network allowed by policy.Networks
-// in preference order. A configured network name (with an optional "-stream" suffix)
-// selects exactly that network.
+// addresses according to the dial policy. An exact bound network name (or
+// "<name>-stream") selects that network directly. Generic network names ("",
+// "tcp", "tcp4", "tcp6", "stream", "ivnp", "ivnp-stream") select every bound
+// network allowed by policy.Networks in preference order.
 func (d *Destination) streamEndpoints(network string, policy DialPolicy) ([]namedEndpoint, error) {
-	switch network {
-	case "", "tcp", "tcp4", "tcp6", "stream", "ivnp", "ivnp-stream":
-		if len(policy.Networks) == 0 {
-			return d.allEndpoints(), nil
+	if network != "" {
+		if ep := d.endpoints[network]; ep != nil {
+			return []namedEndpoint{{name: network, ep: ep}}, nil
 		}
-		eps := make([]namedEndpoint, 0, len(policy.Networks))
-		for _, name := range policy.Networks {
+		if name, ok := strings.CutSuffix(network, "-stream"); ok && name != "" {
 			if ep := d.endpoints[name]; ep != nil {
-				eps = append(eps, namedEndpoint{name: name, ep: ep})
+				return []namedEndpoint{{name: name, ep: ep}}, nil
 			}
 		}
-		if len(eps) == 0 {
-			return nil, ErrUnsupportedNetwork
-		}
-		return eps, nil
+	}
+	switch network {
+	case "", "tcp", "tcp4", "tcp6", "stream", "ivnp", "ivnp-stream":
+		return d.filteredEndpoints(policy)
 	default:
-		name := strings.TrimSuffix(network, "-stream")
-		if ep := d.endpoints[name]; ep != nil {
-			return []namedEndpoint{{name: name, ep: ep}}, nil
-		}
 		return nil, ErrUnsupportedNetwork
 	}
+}
+
+func (d *Destination) filteredEndpoints(policy DialPolicy) ([]namedEndpoint, error) {
+	if len(policy.Networks) == 0 {
+		return d.allEndpoints(), nil
+	}
+	eps := make([]namedEndpoint, 0, len(policy.Networks))
+	for _, name := range policy.Networks {
+		if ep := d.endpoints[name]; ep != nil {
+			eps = append(eps, namedEndpoint{name: name, ep: ep})
+		}
+	}
+	if len(eps) == 0 {
+		return nil, ErrUnsupportedNetwork
+	}
+	return eps, nil
 }
 
 func (d *Destination) allEndpoints() []namedEndpoint {
@@ -115,7 +127,7 @@ func (d *Destination) DialContext(ctx context.Context, network, address string) 
 // DialStream opens a stream to address across all bound networks using the
 // destination's DialPolicy (Happy Eyeballs by default).
 func (d *Destination) DialStream(ctx context.Context, address string) (net.Conn, error) {
-	return d.DialContext(ctx, "stream", address)
+	return d.DialContext(ctx, "", address)
 }
 
 // DialNetwork opens a stream to address strictly over the named bound network
@@ -319,6 +331,27 @@ func (d *Destination) ListenContext(ctx context.Context, network, address string
 	return (&ListenConfig{Destination: d}).Listen(ctx, network, address)
 }
 
+// ListenStream listens for incoming streams on address across all bound
+// networks, returning a merged listener when multiple networks are bound.
+func (d *Destination) ListenStream(ctx context.Context, address string) (net.Listener, error) {
+	return d.ListenContext(ctx, "", address)
+}
+
+// ListenNetwork listens for incoming streams strictly on the named bound
+// network (for example, "lan" or "i2p").
+func (d *Destination) ListenNetwork(ctx context.Context, network, address string) (net.Listener, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, &net.OpError{Op: "listen", Net: network, Err: err}
+	}
+	if d == nil {
+		return nil, &net.OpError{Op: "listen", Net: network, Err: ErrDestinationRequired}
+	}
+	if _, ok := d.endpoints[network]; !ok {
+		return nil, &net.OpError{Op: "listen", Net: network, Err: ErrUnsupportedNetwork}
+	}
+	return d.ListenContext(ctx, network, address)
+}
+
 func (lc *ListenConfig) Listen(ctx context.Context, network, address string) (net.Listener, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, &net.OpError{Op: "listen", Net: network, Err: err}
@@ -362,7 +395,7 @@ func (lc *ListenConfig) Listen(ctx context.Context, network, address string) (ne
 			err = errors.Join(parseErr, listener.Close())
 			break
 		}
-		subs = append(subs, &streamListener{Listener: listener, owner: d, addr: bound, network: ne.name})
+		subs = append(subs, &streamListener{Listener: listener, owner: d, addr: bound, network: ne.name, netName: ne.name})
 	}
 	if err != nil {
 		for _, sub := range subs {
@@ -419,23 +452,108 @@ type streamConn struct {
 	err     error
 }
 
-// ConnectionPathOf reports whether conn was established directly (0-hop) or
-// through a relayed tunnel path. Connections that do not expose path metadata
-// return ConnectionPathUnknown.
-func ConnectionPathOf(conn net.Conn) ConnectionPath {
+// StreamInfo describes an established IVNP stream connection.
+type StreamInfo struct {
+	// Network is the bound network context name (for example "ivnp_net", "i2p",
+	// or a dedicated network name) that established this stream.
+	Network string
+	// Path reports whether this stream was established directly (0-hop) or
+	// through a relayed tunnel path.
+	Path ConnectionPath
+	// LocalAddr is the local destination hash and virtual I2P port.
+	LocalAddr Addr
+	// RemoteAddr is the authenticated peer destination hash and virtual I2P port.
+	RemoteAddr Addr
+	// RemoteDestination is an independent copy of the authenticated peer's
+	// I2P-base64 public destination identity, when exposed by the underlying stream.
+	RemoteDestination []byte
+}
+
+// ParseDestinationPublicKey extracts the Ed25519 signing public key from an
+// I2P-base64 encoded public destination identity (such as
+// Destination.Destination() or StreamInfo.RemoteDestination).
+func ParseDestinationPublicKey(encoded []byte) (ed25519.PublicKey, error) {
+	if len(encoded) == 0 {
+		return nil, ErrUnsupportedIdentity
+	}
+	raw, err := foundation.DecodeI2PBase64(encoded)
+	if err != nil {
+		return nil, errors.Join(ErrUnsupportedIdentity, err)
+	}
+	id, n, err := foundation.ParseIdentity(raw)
+	if err != nil || n != len(raw) {
+		return nil, errors.Join(ErrUnsupportedIdentity, err)
+	}
+	if id.SigningKeyType() != foundation.SigningEdDSASHA512Ed25519 {
+		return nil, ErrUnsupportedIdentity
+	}
+	first, rest := id.SigningKeyParts()
+	if len(first)+len(rest) != ed25519.PublicKeySize {
+		return nil, ErrUnsupportedIdentity
+	}
+	key := make(ed25519.PublicKey, 0, ed25519.PublicKeySize)
+	key = append(key, first...)
+	key = append(key, rest...)
+	return key, nil
+}
+
+// RemoteSigningKey extracts the authenticated peer's Ed25519 signing public key
+// from RemoteDestination.
+func (s StreamInfo) RemoteSigningKey() (ed25519.PublicKey, error) {
+	return ParseDestinationPublicKey(s.RemoteDestination)
+}
+
+// ConnInfo reports IVNP metadata for a stream connection returned by
+// Destination.Dial*, Dialer.Dial*, or a Destination listener's Accept.
+// Non-IVNP connections return a zero StreamInfo and false.
+func ConnInfo(conn net.Conn) (StreamInfo, bool) {
+	if provider, ok := conn.(interface{ StreamInfo() StreamInfo }); ok {
+		return provider.StreamInfo(), true
+	}
+	return StreamInfo{}, false
+}
+
+func connectionPathOf(conn net.Conn) ConnectionPath {
 	if p, ok := conn.(interface{ ConnectionPath() ConnectionPath }); ok {
 		return p.ConnectionPath()
 	}
 	return ConnectionPathUnknown
 }
 
-func (c *streamConn) NetworkContext() string { return c.netName }
-
-func (c *streamConn) ConnectionPath() ConnectionPath {
-	if c == nil || c.Conn == nil {
-		return ConnectionPathUnknown
+func remoteDestinationOf(conn net.Conn) []byte {
+	if p, ok := conn.(interface{ RemoteDestination() []byte }); ok {
+		if raw := p.RemoteDestination(); len(raw) > 0 {
+			return append([]byte(nil), raw...)
+		}
 	}
-	return ConnectionPathOf(c.Conn)
+	return nil
+}
+
+func (c *streamConn) StreamInfo() StreamInfo {
+	if c == nil {
+		return StreamInfo{}
+	}
+	return StreamInfo{
+		Network:           c.netName,
+		Path:              connectionPathOf(c.Conn),
+		LocalAddr:         c.local,
+		RemoteAddr:        c.remote,
+		RemoteDestination: remoteDestinationOf(c.Conn),
+	}
+}
+
+func (c *streamConn) CloseWrite() error {
+	if c == nil || c.Conn == nil {
+		return net.ErrClosed
+	}
+	cw, ok := c.Conn.(interface{ CloseWrite() error })
+	if !ok {
+		return errors.ErrUnsupported
+	}
+	if err := cw.CloseWrite(); err != nil {
+		return &net.OpError{Op: "close", Net: c.network, Source: c.local, Addr: c.remote, Err: err}
+	}
+	return nil
 }
 
 func (d *Destination) wrapStream(connection net.Conn, network, netName string) (net.Conn, error) {
@@ -486,6 +604,7 @@ type streamListener struct {
 	owner   *Destination
 	addr    Addr
 	network string
+	netName string
 	once    sync.Once
 	err     error
 }
@@ -497,7 +616,7 @@ func (l *streamListener) Accept() (net.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	return l.owner.wrapStream(connection, l.network, l.network)
+	return l.owner.wrapStream(connection, l.network, l.netName)
 }
 
 func (l *streamListener) Close() error {

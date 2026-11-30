@@ -550,7 +550,9 @@ var (
 	RouterSSU2PeerCapable                       = router.SSU2PeerCapable
 	RouterSSU2PeerEndpointMatches               = router.SSU2PeerEndpointMatches
 	RouterVQUICPeerCapable                      = router.VQUICPeerCapable
+	RouterVQUICPeerCapableWithPolicy            = router.VQUICPeerCapableWithPolicy
 	RouterVTLSPeerCapable                       = router.VTLSPeerCapable
+	RouterVTLSPeerCapableWithPolicy             = router.VTLSPeerCapableWithPolicy
 	VeilAutoPinServerPolicy                     = veil.AutoPinServerPolicy
 	VeilDefaultFallbackPolicy                   = veil.DefaultFallbackPolicy
 	VeilDefaultSNIDatabase                      = veil.DefaultSNIDatabase

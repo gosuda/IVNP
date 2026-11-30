@@ -86,6 +86,7 @@ func belongsToSubsystem(path, subsystem string) bool {
 func TestPublicImportsUseCanonicalPathsWithoutAliases(t *testing.T) {
 	canonical := map[string]bool{
 		modulePath:                             true,
+		modulePath + "/veil":                   true,
 		modulePath + "/foundation":             true,
 		modulePath + "/cryptography":           true,
 		modulePath + "/controlplane":           true,
@@ -255,7 +256,7 @@ func packageLayer(path string) (int, bool) {
 	switch {
 	case strings.HasPrefix(relative, "cmd/"), strings.HasPrefix(relative, "integration/"), strings.HasPrefix(relative, "tests/integration/"):
 		return 9, true
-	case path == modulePath:
+	case path == modulePath, relative == "veil", strings.HasPrefix(relative, "veil/"):
 		return 8, true
 	case relative == "node", strings.HasPrefix(relative, "node/"):
 		return 7, true

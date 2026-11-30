@@ -54,17 +54,18 @@ This document provides a code-level structural reference for Layers **L6** (`cli
 
 ---
 
-## 3. Layer L8: Root Module Facade (`gosuda.org/ivnp`)
+## 3. Layer L8: Root Module Facade (`gosuda.org/ivnp` & `gosuda.org/ivnp/veil`)
 
-All root package files reside in `/Users/user/work/work3/IVNP`:
+Root package files reside at the repository root alongside the optional `veil/` sub-facade:
 
 | File | Primary Types & Functions | Code Mechanics & Invariants |
 | :--- | :--- | :--- |
-| `facade.go` | `Router`, `Destination`, `NewRouter`, `NewDestination` | `Router` wraps `*node.EmbeddedRouter` and shared `packetBudget` (`64 MiB`). `NewDestination` generates one shared `foundation.LocalDestination` across all bound networks so every network shares the same `.b32.i2p` address |
-| `config.go` | `RouterConfig`, `DestinationConfig`, `DedicatedDestinationConfig`, `DirectDestinationConfig`, `PersistenceConfig`, `DialPolicy` | Validates single-network vs. multi-network config; provides public, dedicated, and direct destination presets; isolates multi-network state files under `<DataDir>/<netName>/router.{state,keys}` |
-| `networks.go` | `NetworkConfig`, `NetworkProfile`, `NewNetwork`, `NewDedicatedNetwork`, `NewDirectNetwork`, `NetDBConfig`, `TunnelPolicyConfig`, `PublicParticipation`, `PeerAdmissionFunc` | Functional options (`WithNetworkProfile`, `WithListenAddress`, `WithAdvertisedAddress`, `WithPeerSeeds`, `WithTrustedReseedCerts`, `WithNetDBConfig`, `WithTunnelTiming`, `WithIPRestriction`, `WithPeerAdmission`, `WithPublicParticipation`) and admission combinators (`AdmitPeers`, `RejectPeers`, `ChainAdmission`) |
+| `facade.go` | `Router`, `Destination`, `NewRouter`, `NewDestination`, `Metrics` | `Router` wraps `*node.EmbeddedRouter` and shared `packetBudget` (`64 MiB`). `NewRouter` and `NewDestination` accept variadic `RouterOption` and `DestinationOption` modifiers, and `NewDestination` generates one shared `foundation.LocalDestination` across all bound networks so every network shares the same `.b32.i2p` address |
+| `config.go` | `RouterConfig`, `RouterOption`, `DestinationConfig`, `DestinationOption`, `PersistenceConfig` (`PersistenceLockMode`), `DialPolicy` | Validates multi-network `RouterConfig.Networks` (defaulting unqualified operations to `Networks[0]`); provides `WithAllNetworks`, `WithNetwork`, `WithPersistence`, `WithLogger`, `WithLimits`, `WithResolver`, `WithDefaultNetwork`, `WithSharedPorts`, profile-inheriting `DefaultDestinationConfig()`, and explicit tunnel presets; isolates state files under `<DataDir>/<netName>/router.{state,keys}` |
+| `networks.go` | `NetworkConfig`, `NetworkProfile`, `PeerAddressPolicy`, `PolicyOverride`, `I2PNetwork`, `IVNPNetwork`, `I2PRouterConfig`, `IVNPRouterConfig`, `NewRouterConfig`, `NewNetwork`, `NewDedicatedNetwork`, `NewDirectNetwork`, `NewClientNetwork`, `Participation`, `PeerAdmissionFunc` | Functional options (`WithNetworkProfile`, `WithPeerAddressPolicy`, `WithAllowVeil`/`WithDisallowVeil`, `WithListen`/`WithListenTCP`/`WithListenUDP`, `WithAdvertise`/`WithAdvertiseTCP`/`WithAdvertiseUDP`, `WithSharedPort`, `WithDisableVTLS`/`WithDisableVQUIC`, `WithDefaultBandwidth`, `WithAllowZeroHop`/`WithDisallowZeroHop`, `WithAutoNAT`, `WithPeerSeeds`, `WithReseedURLs`, `WithTrustedReseedCerts`, `WithNetDBConfig`, `WithTunnelTiming`, `WithIPRestriction`, `WithPeerAdmission`, `WithParticipation`) and admission combinators (`AdmitPeers`, `RejectPeers`, `ChainAdmission`) |
+| `veil/veil.go` | `SNIClassMask`, `SNISlotBitset`, `SNIProviderMask`, `AutoPinServerPolicy`, `DefaultSNIDatabase` | Dedicated L8 sub-facade exposing Veil (`VTLS`/`VQUIC`) SNI catalog and policy tuning without crowding root `gosuda.org/ivnp` |
 | `addr.go`, `errors.go` | `Addr`, `ParseAddr`, `NameResolver` | Implements `net.Addr` (`"<52-char-b32>.b32.i2p:<port>"`) and defines sentinel errors (`ErrInvalidConfig`, `ErrIdentityInUse`, `ErrResourceLimit`, `ErrPeerDenied`) |
-| `stream_facade.go` | `Dialer`, `ListenConfig`, `streamConn`, `mergedListener` | Implements `DialHappyEyeballs` (`250ms` leg stagger), `DialParallel`, `DialSequential`, `ConnectionNetwork(conn)`, and multi-network `mergedListener` |
+| `stream_facade.go` | `Dialer`, `ListenConfig`, `StreamInfo`, `ConnInfo`, `ParseDestinationPublicKey`, `streamConn`, `mergedListener` | Implements `DialStream`/`DialNetwork`, `ListenStream`/`ListenNetwork`, `DialHappyEyeballs` (`250ms` leg stagger), `DialParallel`, `DialSequential`, `ConnInfo(conn)` (with `RemoteSigningKey()`), `CloseWrite()`, and multi-network `mergedListener` |
 | `packet.go`, `packet_io.go` | `PacketConn`, `UnauthPacketConn`, `UnauthPacket`, `packetSocket` | Segregates authenticated (`Datagram1`, `Datagram2`) and unauthenticated (`Raw`, `Datagram3`) sockets via `packetSourceClass`; allocates ephemeral ports in `49152..65535` |
 
 ---

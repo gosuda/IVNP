@@ -172,6 +172,7 @@ type NATRuntime interface {
 // ControllerOptions supplies the core router's host-owned dependencies.
 type ControllerOptions struct {
 	Embedded                  bool
+	AutoNAT                   bool
 	DisableClientDestinations bool
 	RouterLimit               int
 	TaintedCopy               bool
@@ -999,7 +1000,7 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 		}
 	}
 	if cfg.VTLS.Enabled {
-		if cfg.Network.ID == 2 || cfg.Network.Profile == state.ConfigurationNetworkProfilePublic {
+		if !cfg.Network.VeilAllowed() {
 			return nil, state.ConfigurationErrInvalidOperating
 		}
 		var veilErr error
@@ -1016,6 +1017,7 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 			StaticPrivate:              vtlsKey,
 			ShortID:                    vtlsSID,
 			NetworkID:                  uint8(cfg.Network.ID),
+			AllowPublicNetwork:         cfg.Network.VeilAllowed(),
 			SNIClasses:                 dataplane.VeilSNIClassMask(cfg.VTLS.SNIClasses),
 			SNISlots:                   vtlsSlots,
 			AllowedSNIs:                cfg.VTLS.SNIs,
@@ -1039,7 +1041,7 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 		vtlsPolicy = vtlsConcrete.EffectiveSNIPolicy()
 	}
 	if cfg.VQUIC.Enabled {
-		if cfg.Network.ID == 2 || cfg.Network.Profile == state.ConfigurationNetworkProfilePublic {
+		if !cfg.Network.VeilAllowed() {
 			return nil, state.ConfigurationErrInvalidOperating
 		}
 		var veilErr error
@@ -1056,6 +1058,7 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 			StaticPrivate:              vquicKey,
 			ShortID:                    vquicSID,
 			NetworkID:                  uint8(cfg.Network.ID),
+			AllowPublicNetwork:         cfg.Network.VeilAllowed(),
 			SNIClasses:                 dataplane.VeilSNIClassMask(cfg.VQUIC.SNIClasses),
 			SNISlots:                   vquicSlots,
 			AllowedSNIs:                cfg.VQUIC.SNIs,
@@ -1084,7 +1087,7 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 		return nil, err
 	}
 	var addresses router.AddressPublisher = embeddedSocketAddressPublisher{base: staticAddresses, cfg: cfg, localInfo: localInfo}
-	if !options.Embedded {
+	if !options.Embedded || options.AutoNAT {
 		addresses = newNATMappingPublisherAll(
 			staticAddresses,
 			configTransports{
@@ -1189,7 +1192,7 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 		reseedRunner = client
 	}
 	var serviceCfg dataplane.RouterServiceConfig
-	if !requirePublicPeerAddresses(cfg.Network) {
+	if useDedicatedThroughputProfile(cfg.Network) {
 		serviceCfg.ControlReplayEntries = 131_072
 		serviceCfg.BulkReplayEntries = 262_144
 	}
@@ -3513,12 +3516,18 @@ func (s inboundLeaseSource) CurrentInboundLeases(now uint64) []foundation.Networ
 }
 
 // requirePublicPeerAddresses reports whether transports must refuse to dial
-// RouterInfo addresses outside global unicast space. The public profile and
-// official public I2P netId (2) always require global unicast addresses;
-// non-public network IDs on client, dedicated, and direct profiles may connect
-// to LAN, VPC, or loopback relays.
+// RouterInfo addresses outside global unicast space. Explicit PeerAddressPolicy
+// overrides take precedence over the network profile default.
 func requirePublicPeerAddresses(network state.ConfigurationNetwork) bool {
-	return network.Profile == state.ConfigurationNetworkProfilePublic || network.Profile == "" || network.ID == 2
+	return network.RequirePublicPeerAddresses()
+}
+
+// useDedicatedThroughputProfile reports whether the network uses expanded
+// dedicated replay tables and streaming congestion parameters. This follows the
+// network profile independently of PeerAddressPolicy so enabling SSRF dial
+// filtering on a dedicated internet overlay never degrades throughput.
+func useDedicatedThroughputProfile(network state.ConfigurationNetwork) bool {
+	return !network.IsPublicDefault()
 }
 
 // daemonReplySender is the single production reply route for NetDB control
@@ -3706,8 +3715,8 @@ func newStaticAddressPublisherWithPolicies(cfg state.ConfigurationOperating, bun
 		}
 		addresses = append(addresses, router.PublishedAddress{Transport: "SSU2", Options: options})
 	}
-	// Never publish VTLS or VQUIC RouterAddresses on public I2P (netId == 2).
-	if cfg.Network.ID != 2 && cfg.Network.Profile != state.ConfigurationNetworkProfilePublic {
+	// Publish VTLS and VQUIC RouterAddresses only when the network's Veil policy permits them.
+	if cfg.Network.VeilAllowed() {
 		if cfg.VTLS.Enabled {
 			addr, err := buildVeilPublishedAddress("VTLS", 4, cfg.VTLS, cfg.Network, bundle.VTLSStaticPrivate, bundle.VTLSShortID, vtlsPolicy)
 			if err != nil {

@@ -23,12 +23,14 @@ func runLiveI2PColdStart(t *testing.T, hops int) {
 
 	t0 := time.Now()
 	makeRouter := func(label string) (*ivnp.Router, error) {
-		cfg := ivnp.DefaultRouterConfig()
+		cfg := ivnp.NewRouterConfig(ivnp.I2PNetwork(
+			ivnp.WithExploratoryPool(ivnp.TunnelPoolConfig{
+				Inbound:     ivnp.TunnelDirectionConfig{Hops: hops, Count: 2},
+				Outbound:    ivnp.TunnelDirectionConfig{Hops: hops, Count: 2},
+				RenewBefore: 210 * time.Second,
+			}),
+		))
 		cfg.Logger = slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn}))
-		cfg.Exploratory.Inbound.Hops = hops
-		cfg.Exploratory.Outbound.Hops = hops
-		cfg.Exploratory.Inbound.Count = 2
-		cfg.Exploratory.Outbound.Count = 2
 		return ivnp.NewRouter(ctx, cfg)
 	}
 
@@ -87,7 +89,7 @@ func runLiveI2PColdStart(t *testing.T, hops int) {
 					case <-stopPoll:
 						return
 					case <-ticker.C:
-						snap := router.Node().Default().RegistrySnapshot()
+						snap, _ := router.Metrics("")
 						if snap.Reseed.Successes > 0 || snap.NetDB.Routers > 0 {
 							reseedDur[idx] = time.Since(t0)
 							t.Logf("[%d-hop] R%d reseed done at T+%v (reseed_ok=%d, routers=%d, floodfills=%d)",
@@ -109,7 +111,7 @@ func runLiveI2PColdStart(t *testing.T, hops int) {
 				errMu.Unlock()
 				return
 			}
-			snap := router.Node().Default().RegistrySnapshot()
+			snap, _ := router.Metrics("")
 			t.Logf("[%d-hop] R%d WaitReady at T+%v (routers=%d, ff=%d, expIn=%d, expOut=%d, stage=%d, tx_hs_fail=%d, exp_in_to=%d, exp_out_to=%d)",
 				hops, idx, readyDur[idx].Round(time.Millisecond), snap.NetDB.Routers, snap.NetDB.Floodfills,
 				snap.Tunnel.ExploratoryInboundActive, snap.Tunnel.ExploratoryOutboundActive, snap.Bootstrap.Stage,
@@ -123,11 +125,7 @@ func runLiveI2PColdStart(t *testing.T, hops int) {
 	tReady := time.Now()
 
 	// Create destinations on both routers in parallel.
-	destCfg := ivnp.DefaultDestinationConfig()
-	destCfg.Tunnels.Inbound.Hops = hops
-	destCfg.Tunnels.Outbound.Hops = hops
-	destCfg.Tunnels.Inbound.Count = 2
-	destCfg.Tunnels.Outbound.Count = 2
+	destCfg := ivnp.DefaultDestinationConfig(ivnp.WithHops(hops, hops))
 
 	type destRes struct {
 		d   *ivnp.Destination
@@ -258,7 +256,7 @@ func runLiveI2PColdStart(t *testing.T, hops int) {
 	t.Logf("  TOTAL P2P:    %v", tEnd.Sub(t0).Round(time.Millisecond))
 
 	for i, r := range routers {
-		m := r.Node().Default().RegistrySnapshot()
+		m, _ := r.Metrics("")
 		t.Logf("  R%d metrics: reseed_ok=%d reseed_fail=%d tx_conns=%d tx_hs_fail=%d ntcp2=%d ssu2=%d exp_in_ok=%d exp_in_to=%d exp_out_ok=%d exp_out_to=%d cli_in_ok=%d cli_in_to=%d cli_out_ok=%d cli_out_to=%d pub_ls_ok=%d pub_to=%d netdb_lookups=%d netdb_fail=%d",
 			i, m.Reseed.Successes, m.Reseed.Failures, m.Transport.Connections, m.Transport.HandshakeFailures,
 			m.Transport.NTCP2Sessions, m.Transport.SSU2Sessions,

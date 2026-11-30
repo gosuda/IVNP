@@ -71,13 +71,14 @@ var (
 	ErrVQUICSession       = errors.New("router: VQUIC session unavailable")
 )
 
-// VQUICManagerConfig configures the dedicated-network VQUIC UDP transport
-// manager. NetworkID must never be 2 (public I2P).
+// VQUICManagerConfig configures the VQUIC UDP transport manager.
+// NetworkID == 2 (public I2P) is rejected by default unless AllowPublicNetwork is true.
 type VQUICManagerConfig struct {
 	Peers                      TransportPeerSource
 	StaticPrivate              []byte
 	ShortID                    [veil.ShortIDSize]byte
 	NetworkID                  uint8
+	AllowPublicNetwork         bool
 	SNIPolicy                  veil.SNIServerPolicy
 	SNIClasses                 veil.SNIClassMask
 	SNISlots                   veil.SNISlotBitset
@@ -436,19 +437,20 @@ func (s *vquicSession) close() {
 // seamless UDP connection migration and non-ratcheting Key Phase updates, and
 // runs a 4-stage batched zero-alloc datagram pipeline.
 type VQUICManager struct {
-	peers         TransportPeerSource
-	staticPrivate [32]byte
-	shortID       [veil.ShortIDSize]byte
-	networkID     uint8
-	sniPolicy     veil.SNIServerPolicy
-	sniPicker     *veil.SNIPicker
-	timeout       time.Duration
-	idleTimeout   time.Duration
-	keepalive     time.Duration
-	maxClockSkew  time.Duration
-	maxSessions   int
-	maxPending    int
-	outboundOnly  bool
+	peers              TransportPeerSource
+	staticPrivate      [32]byte
+	shortID            [veil.ShortIDSize]byte
+	networkID          uint8
+	allowPublicNetwork bool
+	sniPolicy          veil.SNIServerPolicy
+	sniPicker          *veil.SNIPicker
+	timeout            time.Duration
+	idleTimeout        time.Duration
+	keepalive          time.Duration
+	maxClockSkew       time.Duration
+	maxSessions        int
+	maxPending         int
+	outboundOnly       bool
 
 	mu sync.RWMutex
 	// +checklocks:mu
@@ -506,9 +508,9 @@ var _ SessionLivenessRegistry = (*VQUICManager)(nil)
 var _ NTCP2PeerInspector = (*VQUICManager)(nil)
 
 // NewVQUICManager constructs a VQUIC transport manager without opening sockets.
-// It rejects NetworkID == 2 to guarantee zero public-I2P exposure.
+// It rejects NetworkID == 2 unless config.AllowPublicNetwork is true.
 func NewVQUICManager(config VQUICManagerConfig) (*VQUICManager, error) {
-	if config.NetworkID == vquicPublicNetworkID || len(config.StaticPrivate) != 32 {
+	if (config.NetworkID == vquicPublicNetworkID && !config.AllowPublicNetwork) || len(config.StaticPrivate) != 32 {
 		return nil, ErrVQUICManagerConfig
 	}
 	pubSeed, err := veilPublicSeed(config.StaticPrivate)
@@ -548,32 +550,33 @@ func NewVQUICManager(config VQUICManagerConfig) (*VQUICManager, error) {
 	}
 	fbLimiter := veil.NewFallbackLimiter(fbPolicy, nil)
 	m := &VQUICManager{
-		peers:          config.Peers,
-		shortID:        config.ShortID,
-		networkID:      config.NetworkID,
-		sniPolicy:      policy,
-		sniPicker:      picker,
-		timeout:        timeout,
-		idleTimeout:    idleTimeout,
-		keepalive:      config.Keepalive,
-		maxClockSkew:   maxClockSkew,
-		maxSessions:    maxSessions,
-		maxPending:     maxPending,
-		outboundOnly:   config.OutboundOnly,
-		done:           make(chan struct{}),
-		pending:        make(chan struct{}, maxPending),
-		sessionsByPeer: make(map[foundation.Hash]*vquicSession),
-		sessionsByCID:  make(map[[dataplanevquic.ConnIDLen]byte]*vquicSession),
-		dialing:        make(map[foundation.Hash]*vquicDialAttempt),
-		outboundBySCID: make(map[[dataplanevquic.ConnIDLen]byte]*vquicOutboundHandshake),
-		inboundBySCID:  make(map[[dataplanevquic.ConnIDLen]byte]*vquicInboundPending),
-		replay:         veil.NewReplayRing(),
-		fallback:       dataplanevquic.NewUDPFallbackProxyWithLimiter(vquicFallbackMaxFlows, vquicFallbackIdleTTL, config.FallbackDial, fbLimiter),
-		reporter:       config.PanicReporter,
-		metrics:        config.Metrics,
-		logger:         config.Logger,
-		admitPeer:      config.AdmitPeer,
-		addressPolicy:  dialAddressPolicyFor(config.RequirePublicPeerAddresses),
+		peers:              config.Peers,
+		shortID:            config.ShortID,
+		networkID:          config.NetworkID,
+		allowPublicNetwork: config.AllowPublicNetwork,
+		sniPolicy:          policy,
+		sniPicker:          picker,
+		timeout:            timeout,
+		idleTimeout:        idleTimeout,
+		keepalive:          config.Keepalive,
+		maxClockSkew:       maxClockSkew,
+		maxSessions:        maxSessions,
+		maxPending:         maxPending,
+		outboundOnly:       config.OutboundOnly,
+		done:               make(chan struct{}),
+		pending:            make(chan struct{}, maxPending),
+		sessionsByPeer:     make(map[foundation.Hash]*vquicSession),
+		sessionsByCID:      make(map[[dataplanevquic.ConnIDLen]byte]*vquicSession),
+		dialing:            make(map[foundation.Hash]*vquicDialAttempt),
+		outboundBySCID:     make(map[[dataplanevquic.ConnIDLen]byte]*vquicOutboundHandshake),
+		inboundBySCID:      make(map[[dataplanevquic.ConnIDLen]byte]*vquicInboundPending),
+		replay:             veil.NewReplayRing(),
+		fallback:           dataplanevquic.NewUDPFallbackProxyWithLimiter(vquicFallbackMaxFlows, vquicFallbackIdleTTL, config.FallbackDial, fbLimiter),
+		reporter:           config.PanicReporter,
+		metrics:            config.Metrics,
+		logger:             config.Logger,
+		admitPeer:          config.AdmitPeer,
+		addressPolicy:      dialAddressPolicyFor(config.RequirePublicPeerAddresses),
 	}
 	copy(m.staticPrivate[:], config.StaticPrivate)
 	return m, nil
@@ -2470,10 +2473,23 @@ func hasVQUICLocalAddress(info foundation.NetworkDatabaseRouterInfo, static []by
 	return hasVeilLocalAddress(info, []byte("VQUIC"), static)
 }
 
+// PeerCapable reports whether info advertises a valid, non-expired VQUIC v1
+// address allowed by this manager's network policy.
+func (m *VQUICManager) PeerCapable(info foundation.NetworkDatabaseRouterInfo, nowMillis uint64) bool {
+	return VQUICPeerCapableWithPolicy(info, nowMillis, m != nil && m.allowPublicNetwork)
+}
+
 // VQUICPeerCapable reports whether info advertises a valid, non-expired VQUIC v1
 // address on a non-public network (netId != 2).
 func VQUICPeerCapable(info foundation.NetworkDatabaseRouterInfo, nowMillis uint64) bool {
-	if routerInfoMatchesNetwork(info, vquicPublicNetworkID) {
+	return VQUICPeerCapableWithPolicy(info, nowMillis, false)
+}
+
+// VQUICPeerCapableWithPolicy reports whether info advertises a valid,
+// non-expired VQUIC v1 address, optionally permitting netId == 2 when
+// allowPublic is true.
+func VQUICPeerCapableWithPolicy(info foundation.NetworkDatabaseRouterInfo, nowMillis uint64, allowPublic bool) bool {
+	if !allowPublic && routerInfoMatchesNetwork(info, vquicPublicNetworkID) {
 		return false
 	}
 	if _, err := selectVQUICAddress(info); err != nil {

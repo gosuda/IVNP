@@ -41,12 +41,13 @@ func TestLiveI2PRoundTrip(t *testing.T) {
 	const maxAttempts = 5
 
 	// 1. Configure Router A (target: server/responder)
-	cfgA := ivnp.DefaultRouterConfig()
+	exploratory := ivnp.TunnelPoolConfig{
+		Inbound:     ivnp.TunnelDirectionConfig{Hops: 1, Count: 2},
+		Outbound:    ivnp.TunnelDirectionConfig{Hops: 1, Count: 2},
+		RenewBefore: 210 * time.Second,
+	}
+	cfgA := ivnp.NewRouterConfig(ivnp.I2PNetwork(ivnp.WithExploratoryPool(exploratory)))
 	cfgA.Persistence = &ivnp.PersistenceConfig{Directory: t.TempDir()}
-	cfgA.Exploratory.Inbound.Hops = 1
-	cfgA.Exploratory.Outbound.Hops = 1
-	cfgA.Exploratory.Inbound.Count = 2
-	cfgA.Exploratory.Outbound.Count = 2
 
 	routerA, err := ivnp.NewRouter(ctx, cfgA)
 	if err != nil {
@@ -61,11 +62,7 @@ func TestLiveI2PRoundTrip(t *testing.T) {
 	t.Log("Router A ready on live I2P network.")
 
 	// Create Target Destination on Router A
-	destCfgA := ivnp.DefaultDestinationConfig()
-	destCfgA.Tunnels.Inbound.Hops = 1
-	destCfgA.Tunnels.Outbound.Hops = 1
-	destCfgA.Tunnels.Inbound.Count = 2
-	destCfgA.Tunnels.Outbound.Count = 2
+	destCfgA := ivnp.DefaultDestinationConfig(ivnp.WithHops(1, 1))
 
 	destA, err := routerA.NewDestination(ctx, destCfgA)
 	if err != nil {
@@ -138,12 +135,8 @@ func TestLiveI2PRoundTrip(t *testing.T) {
 	defer packetReceiver3.Close()
 
 	// 3. Configure Router B (source: client/dialer)
-	cfgB := ivnp.DefaultRouterConfig()
+	cfgB := ivnp.NewRouterConfig(ivnp.I2PNetwork(ivnp.WithExploratoryPool(exploratory)))
 	cfgB.Persistence = &ivnp.PersistenceConfig{Directory: t.TempDir()}
-	cfgB.Exploratory.Inbound.Hops = 1
-	cfgB.Exploratory.Outbound.Hops = 1
-	cfgB.Exploratory.Inbound.Count = 2
-	cfgB.Exploratory.Outbound.Count = 2
 
 	routerB, err := ivnp.NewRouter(ctx, cfgB)
 	if err != nil {
@@ -158,11 +151,7 @@ func TestLiveI2PRoundTrip(t *testing.T) {
 	t.Log("Router B ready on live I2P network.")
 
 	// Create Source Destination on Router B
-	destCfgB := ivnp.DefaultDestinationConfig()
-	destCfgB.Tunnels.Inbound.Hops = 1
-	destCfgB.Tunnels.Outbound.Hops = 1
-	destCfgB.Tunnels.Inbound.Count = 2
-	destCfgB.Tunnels.Outbound.Count = 2
+	destCfgB := ivnp.DefaultDestinationConfig(ivnp.WithHops(1, 1))
 
 	destB, err := routerB.NewDestination(ctx, destCfgB)
 	if err != nil {

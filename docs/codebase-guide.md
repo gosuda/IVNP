@@ -214,12 +214,13 @@ L0 packages have zero internal dependencies and rely only on the Go standard lib
 
 ---
 
-## Layer L8: Root Module Facade (`gosuda.org/ivnp`)
+## Layer L8: Root Module Facade (`gosuda.org/ivnp` & `gosuda.org/ivnp/veil`)
 
-- **`facade.go`**: `Router` and `Destination` lifecycle, multi-network destination binding with shared `LocalDestination` identity, `WaitReady`, and `ResolveAddr`.
-- **`config.go` & `networks.go`**: `RouterConfig`, `DestinationConfig`, `PersistenceConfig`, `NetworkConfig`, `PublicParticipation` modes (`OnDemand`, `Warm`, `Contributor`), and `PeerAdmissionFunc` combinators.
+- **`facade.go`**: `Router` and `Destination` lifecycle (`NewRouter(ctx, cfg, opts...)`, `NewDestination(ctx, cfg, opts...)`), multi-network destination binding with shared `LocalDestination` identity, `WaitReady`, `Metrics`, `ExportLocalRouterInfo`, `ImportRouterInfo`, and `ResolveAddr`.
+- **`config.go` & `networks.go`**: `RouterConfig`, `RouterOption` (`WithAllNetworks`, `WithNetwork`, `WithPersistence`, `WithSharedPorts`), `DestinationConfig` (profile/network inheritance), `DestinationOption`, `PersistenceConfig` (`PersistenceLockMode`), `NetworkConfig`, `I2PNetwork`/`IVNPNetwork`, `I2PRouterConfig`/`IVNPRouterConfig`, `PeerAddressPolicy`, `PolicyOverride`, `Participation` modes (`Client`, `OnDemand`, `Light`, `Warm`, `Contributor`), `WithListen`/`WithAdvertise`, `WithDefaultBandwidth`, `WithAllowVeil`/`WithDisallowVeil`, `WithAllowZeroHop`/`WithDisallowZeroHop`, `WithAutoNAT`, and `PeerAdmissionFunc` combinators.
+- **`veil/veil.go`**: Optional sub-facade exposing Veil transport (`VTLS`/`VQUIC`) SNI database, class masks, slot bitsets, provider masks, and fallback policy helpers.
 - **`addr.go` & `errors.go`**: `Addr` (`<b32>:<port>`), `NameResolver`, and public sentinel errors (`ErrInvalidConfig`, `ErrIdentityInUse`, `ErrResourceLimit`, `ErrPeerDenied`, etc.).
-- **`stream_facade.go`**: `Dialer`, `ListenConfig`, multi-network `DialHappyEyeballs` (`250ms` stagger) / `DialParallel` / `DialSequential`, `ConnectionNetwork(conn)`, and `mergedListener`.
+- **`stream_facade.go`**: `Dialer`, `ListenConfig`, `DialStream`/`DialNetwork`, `ListenStream`/`ListenNetwork`, multi-network `DialHappyEyeballs` (`250ms` stagger) / `DialParallel` / `DialSequential`, `ConnInfo(conn)` (`StreamInfo.RemoteSigningKey()`), `ParseDestinationPublicKey`, `CloseWrite()`, and `mergedListener`.
 - **`packet.go` & `packet_io.go`**: Compile-time separated `PacketConn` (`Datagram1` and `Datagram2`, implementing `net.PacketConn`) and `UnauthPacketConn` (`Raw` and `Datagram3`), ephemeral port allocation (`49152..65535`), and pooled datagram serialization.
 
 ---

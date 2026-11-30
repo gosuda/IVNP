@@ -23,8 +23,6 @@ func multiNetTestConfig(t *testing.T) RouterConfig {
 	if err := os.Chmod(base, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	cfg := DefaultRouterConfig()
-	cfg.Persistence = &PersistenceConfig{Directory: base}
 	pool := TunnelPoolConfig{
 		Inbound:     TunnelDirectionConfig{Hops: 1, Count: 1},
 		Outbound:    TunnelDirectionConfig{Hops: 1, Count: 1},
@@ -36,10 +34,11 @@ func multiNetTestConfig(t *testing.T) RouterConfig {
 		Advertised:  netip.MustParseAddrPort("192.0.2.1:12345"),
 		MaxSessions: 256, IdleTimeout: 10 * time.Minute,
 	}
-	cfg.SetNetworks(
+	cfg := NewRouterConfig(
 		NetworkConfig{Name: networkNativeName, NetworkID: NetworkIDPublicI2P, NTCP2: transport, Exploratory: pool},
 		NetworkConfig{Name: "corp", NetworkID: 77, NTCP2: transport, Exploratory: pool},
 	)
+	cfg.Persistence = &PersistenceConfig{Directory: base}
 	return cfg
 }
 
@@ -226,16 +225,14 @@ func TestEmbeddedTwoNodeDirectMesh(t *testing.T) {
 		if err := os.Chmod(base, 0o700); err != nil {
 			t.Fatal(err)
 		}
-		cfg := DefaultRouterConfig()
-		cfg.Persistence = &PersistenceConfig{Directory: base}
 		bind := netip.MustParseAddrPort("127.0.0.1:0")
 		adv := netip.MustParseAddrPort(advertised)
-		cfg.SetNetworks(NewDirectNetwork(
+		cfg := NewRouterConfig(NewDirectNetwork(
 			"direct",
 			netID,
-			WithListenAddress(bind, bind),
-			WithAdvertisedAddress(adv, adv),
-		))
+			WithListen(bind),
+			WithAdvertise(adv),
+		)).With(WithPersistence(base))
 		return cfg
 	}
 
@@ -336,17 +333,14 @@ func TestEmbeddedDedicatedMeshWithPeerAdmission(t *testing.T) {
 		if err := os.Chmod(base, 0o700); err != nil {
 			t.Fatal(err)
 		}
-		cfg := DefaultRouterConfig()
-		cfg.Persistence = &PersistenceConfig{Directory: base}
 		bind := netip.MustParseAddrPort("127.0.0.1:0")
 		adv := netip.MustParseAddrPort(advertised)
 		baseOpts := []NetworkOption{
-			WithListenAddress(bind, bind),
-			WithAdvertisedAddress(adv, adv),
+			WithListen(bind),
+			WithAdvertise(adv),
 		}
 		baseOpts = append(baseOpts, opts...)
-		cfg.SetNetworks(NewDedicatedNetwork("priv", netID, baseOpts...))
-		return cfg
+		return NewRouterConfig(NewDedicatedNetwork("priv", netID, baseOpts...)).With(WithPersistence(base))
 	}
 
 	configs := []RouterConfig{
@@ -568,12 +562,13 @@ func TestE2ELoopbackDirectMesh(t *testing.T) {
 		sockRuntime.virtualByPort[tcpBind.Port()] = tcpAdv
 		sockRuntime.virtualByPort[udpBind.Port()] = udpAdv
 
-		cfg := DefaultRouterConfig()
-		cfg.SetNetworks(NewDirectNetwork(
+		cfg := NewRouterConfig(NewDirectNetwork(
 			"lan",
 			88,
-			WithListenAddress(tcpBind, udpBind),
-			WithAdvertisedAddress(tcpAdv, udpAdv),
+			WithListenTCP(tcpBind),
+			WithListenUDP(udpBind),
+			WithAdvertiseTCP(tcpAdv),
+			WithAdvertiseUDP(udpAdv),
 			WithTunnelTiming(2*time.Second, 5*time.Second, 1),
 		))
 		specs, def, err := networkSpecs(cfg)
@@ -591,18 +586,18 @@ func TestE2ELoopbackDirectMesh(t *testing.T) {
 		routers[i] = r
 	}
 
-	ri0, err := routers[0].Node().ExportLocalRouterInfo("lan")
+	ri0, err := routers[0].ExportLocalRouterInfo("lan")
 	if err != nil {
 		t.Fatalf("export router 0 RouterInfo: %v", err)
 	}
-	ri1, err := routers[1].Node().ExportLocalRouterInfo("lan")
+	ri1, err := routers[1].ExportLocalRouterInfo("lan")
 	if err != nil {
 		t.Fatalf("export router 1 RouterInfo: %v", err)
 	}
-	if _, err := routers[0].Node().ImportRouterInfo(ctx, "lan", ri1); err != nil {
+	if _, err := routers[0].ImportRouterInfo(ctx, "lan", ri1); err != nil {
 		t.Fatalf("import router 1 RouterInfo into router 0: %v", err)
 	}
-	if _, err := routers[1].Node().ImportRouterInfo(ctx, "lan", ri0); err != nil {
+	if _, err := routers[1].ImportRouterInfo(ctx, "lan", ri0); err != nil {
 		t.Fatalf("import router 0 RouterInfo into router 1: %v", err)
 	}
 

@@ -308,15 +308,15 @@ func embeddedTestConfig(t *testing.T) RouterConfig {
 	if err := os.Chmod(base, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	cfg := DefaultRouterConfig()
-	cfg.Persistence = &PersistenceConfig{Directory: base}
-	cfg.NTCP2.Advertised = netip.MustParseAddrPort("192.0.2.1:12345")
-	cfg.Bootstrap = BootstrapConfig{}
-	cfg.Exploratory = TunnelPoolConfig{
-		Inbound:     TunnelDirectionConfig{Hops: 1, Count: 1},
-		Outbound:    TunnelDirectionConfig{Hops: 1, Count: 1},
-		RenewBefore: 10 * time.Second,
-	}
+	cfg := NewRouterConfig(I2PNetwork(
+		WithAdvertiseTCP(netip.MustParseAddrPort("192.0.2.1:12345")),
+		WithDisableReseed(),
+		WithExploratoryPool(TunnelPoolConfig{
+			Inbound:     TunnelDirectionConfig{Hops: 1, Count: 1},
+			Outbound:    TunnelDirectionConfig{Hops: 1, Count: 1},
+			RenewBefore: 10 * time.Second,
+		}),
+	)).With(WithPersistence(base))
 	return cfg
 }
 
@@ -375,10 +375,10 @@ func TestEmbeddedDestinationLifecycle(t *testing.T) {
 	for index := range configs {
 		for peerIndex, info := range routerInfos {
 			if peerIndex != index {
-				configs[index].Bootstrap.RouterInfos = append(configs[index].Bootstrap.RouterInfos, info)
+				configs[index].Networks[0].Bootstrap.RouterInfos = append(configs[index].Networks[0].Bootstrap.RouterInfos, info)
 			}
 		}
-		configs[index].Bootstrap.RouterInfos = append(configs[index].Bootstrap.RouterInfos, flood.Bytes())
+		configs[index].Networks[0].Bootstrap.RouterInfos = append(configs[index].Networks[0].Bootstrap.RouterInfos, flood.Bytes())
 	}
 
 	routers := make([]*Router, 0, len(configs))
@@ -388,8 +388,7 @@ func TestEmbeddedDestinationLifecycle(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), embeddedTestTimeout)
 	defer cancel()
-	destinationConfig := DefaultDestinationConfig()
-	destinationConfig.Tunnels = configs[0].Exploratory
+	destinationConfig := DefaultDestinationConfig(WithTunnels(configs[0].Networks[0].Exploratory))
 	source, err := routers[0].NewDestination(ctx, destinationConfig)
 	if err != nil {
 		t.Fatal(err)

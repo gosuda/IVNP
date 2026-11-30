@@ -15,7 +15,7 @@ func ExampleNewRouter() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 
-	cfg := ivnp.DefaultRouterConfig()
+	cfg := ivnp.I2PRouterConfig()
 	router, err := ivnp.NewRouter(ctx, cfg)
 	if err != nil {
 		panic(err)
@@ -25,9 +25,9 @@ func ExampleNewRouter() {
 }
 
 func ExampleNewRouter_persistence() {
-	cfg := ivnp.DefaultRouterConfig()
-	cfg.Persistence = &ivnp.PersistenceConfig{Directory: "./router-data"}
-	router, err := ivnp.NewRouter(context.Background(), cfg)
+	router, err := ivnp.NewRouter(context.Background(), ivnp.I2PRouterConfig(
+		ivnp.WithPersistence("./router-data"),
+	))
 	if err != nil {
 		panic(err)
 	}
@@ -37,7 +37,7 @@ func ExampleNewRouter_persistence() {
 func ExampleRouter_NewDestination() {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
-	router, err := ivnp.NewRouter(ctx, ivnp.DefaultRouterConfig())
+	router, err := ivnp.NewRouter(ctx, ivnp.I2PRouterConfig())
 	if err != nil {
 		panic(err)
 	}
@@ -49,7 +49,7 @@ func ExampleRouter_NewDestination() {
 	}
 	defer dest.Close()
 
-	listener, err := dest.ListenContext(ctx, "i2p", ":8080")
+	listener, err := dest.ListenStream(ctx, ":8080")
 	if err != nil {
 		panic(err)
 	}

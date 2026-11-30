@@ -44,13 +44,14 @@ var (
 	errVTLSFrameRejected = errors.New("router: VTLS frame rejected")
 )
 
-// VTLSManagerConfig configures the dedicated-network VTLS TCP transport manager.
-// NetworkID must never be 2 (public I2P).
+// VTLSManagerConfig configures the VTLS TCP transport manager.
+// NetworkID == 2 (public I2P) is rejected by default unless AllowPublicNetwork is true.
 type VTLSManagerConfig struct {
 	Peers                      TransportPeerSource
 	StaticPrivate              []byte
 	ShortID                    [veil.ShortIDSize]byte
 	NetworkID                  uint8
+	AllowPublicNetwork         bool
 	SNIPolicy                  veil.SNIServerPolicy
 	SNIClasses                 veil.SNIClassMask
 	SNISlots                   veil.SNISlotBitset
@@ -85,19 +86,20 @@ type vtlsDialAttempt struct {
 // VTLSManager manages dedicated-network XTLS's REALITY-inspired TLS 1.3 TCP
 // sessions without TLS-over-TLS nesting.
 type VTLSManager struct {
-	peers           TransportPeerSource
-	staticPrivate   [32]byte
-	shortID         [veil.ShortIDSize]byte
-	networkID       uint8
-	sniPolicy       veil.SNIServerPolicy
-	fallbackDial    func(context.Context, string) (net.Conn, error)
-	fallbackLimiter *veil.FallbackLimiter
-	sniPicker       *veil.SNIPicker
-	timeout         time.Duration
-	idleTimeout     time.Duration
-	keepalive       time.Duration
-	maxClockSkew    time.Duration
-	maxSessions     int
+	peers              TransportPeerSource
+	staticPrivate      [32]byte
+	shortID            [veil.ShortIDSize]byte
+	networkID          uint8
+	allowPublicNetwork bool
+	sniPolicy          veil.SNIServerPolicy
+	fallbackDial       func(context.Context, string) (net.Conn, error)
+	fallbackLimiter    *veil.FallbackLimiter
+	sniPicker          *veil.SNIPicker
+	timeout            time.Duration
+	idleTimeout        time.Duration
+	keepalive          time.Duration
+	maxClockSkew       time.Duration
+	maxSessions        int
 
 	mu sync.RWMutex
 	// +checklocks:mu
@@ -143,9 +145,9 @@ var _ SessionLivenessRegistry = (*VTLSManager)(nil)
 var _ NTCP2PeerInspector = (*VTLSManager)(nil)
 
 // NewVTLSManager constructs a VTLS manager without opening sockets.
-// It rejects NetworkID == 2 to guarantee zero public-I2P exposure.
+// It rejects NetworkID == 2 unless config.AllowPublicNetwork is true.
 func NewVTLSManager(config VTLSManagerConfig) (*VTLSManager, error) {
-	if config.NetworkID == vtlsPublicNetworkID || len(config.StaticPrivate) != 32 {
+	if (config.NetworkID == vtlsPublicNetworkID && !config.AllowPublicNetwork) || len(config.StaticPrivate) != 32 {
 		return nil, ErrVTLSManagerConfig
 	}
 	pubSeed, err := veilPublicSeed(config.StaticPrivate)
@@ -175,30 +177,31 @@ func NewVTLSManager(config VTLSManagerConfig) (*VTLSManager, error) {
 		})
 	}
 	manager := &VTLSManager{
-		peers:            config.Peers,
-		shortID:          config.ShortID,
-		networkID:        config.NetworkID,
-		sniPolicy:        policy,
-		fallbackDial:     config.FallbackDial,
-		fallbackLimiter:  veil.NewFallbackLimiter(config.FallbackPolicy, nil),
-		sniPicker:        picker,
-		timeout:          cmp.Or(config.HandshakeTimeout, defaultVTLSHandshakeTimeout),
-		idleTimeout:      config.IdleTimeout,
-		keepalive:        config.Keepalive,
-		maxClockSkew:     cmp.Or(config.MaxClockSkew, defaultVTLSMaxClockSkew),
-		maxSessions:      cmp.Or(config.MaxSessions, defaultVTLSMaxSessions),
-		done:             make(chan struct{}),
-		pending:          make(chan struct{}, cmp.Or(config.MaxPending, defaultVTLSMaxPending)),
-		sessions:         make(map[foundation.Hash]*dataplanevtls.Session),
-		sessionsInbound:  make(map[foundation.Hash]bool),
-		drainingSessions: make(map[*dataplanevtls.Session]struct{}),
-		dialing:          make(map[foundation.Hash]*vtlsDialAttempt),
-		replay:           veil.NewReplayRing(),
-		reporter:         config.PanicReporter,
-		metrics:          config.Metrics,
-		logger:           config.Logger,
-		admitPeer:        config.AdmitPeer,
-		addressPolicy:    dialAddressPolicyFor(config.RequirePublicPeerAddresses),
+		peers:              config.Peers,
+		shortID:            config.ShortID,
+		networkID:          config.NetworkID,
+		allowPublicNetwork: config.AllowPublicNetwork,
+		sniPolicy:          policy,
+		fallbackDial:       config.FallbackDial,
+		fallbackLimiter:    veil.NewFallbackLimiter(config.FallbackPolicy, nil),
+		sniPicker:          picker,
+		timeout:            cmp.Or(config.HandshakeTimeout, defaultVTLSHandshakeTimeout),
+		idleTimeout:        config.IdleTimeout,
+		keepalive:          config.Keepalive,
+		maxClockSkew:       cmp.Or(config.MaxClockSkew, defaultVTLSMaxClockSkew),
+		maxSessions:        cmp.Or(config.MaxSessions, defaultVTLSMaxSessions),
+		done:               make(chan struct{}),
+		pending:            make(chan struct{}, cmp.Or(config.MaxPending, defaultVTLSMaxPending)),
+		sessions:           make(map[foundation.Hash]*dataplanevtls.Session),
+		sessionsInbound:    make(map[foundation.Hash]bool),
+		drainingSessions:   make(map[*dataplanevtls.Session]struct{}),
+		dialing:            make(map[foundation.Hash]*vtlsDialAttempt),
+		replay:             veil.NewReplayRing(),
+		reporter:           config.PanicReporter,
+		metrics:            config.Metrics,
+		logger:             config.Logger,
+		admitPeer:          config.AdmitPeer,
+		addressPolicy:      dialAddressPolicyFor(config.RequirePublicPeerAddresses),
 	}
 	copy(manager.staticPrivate[:], config.StaticPrivate)
 	return manager, nil
@@ -1390,10 +1393,23 @@ func supportsVeilVersion(version string) bool {
 	return false
 }
 
+// PeerCapable reports whether info advertises a valid, non-expired VTLS v1
+// address allowed by this manager's network policy.
+func (m *VTLSManager) PeerCapable(info foundation.NetworkDatabaseRouterInfo, nowMillis uint64) bool {
+	return VTLSPeerCapableWithPolicy(info, nowMillis, m != nil && m.allowPublicNetwork)
+}
+
 // VTLSPeerCapable reports whether info advertises a valid, non-expired VTLS v1
 // address on a non-public network (netId != 2).
 func VTLSPeerCapable(info foundation.NetworkDatabaseRouterInfo, nowMillis uint64) bool {
-	if routerInfoMatchesNetwork(info, vtlsPublicNetworkID) {
+	return VTLSPeerCapableWithPolicy(info, nowMillis, false)
+}
+
+// VTLSPeerCapableWithPolicy reports whether info advertises a valid,
+// non-expired VTLS v1 address, optionally permitting netId == 2 when
+// allowPublic is true.
+func VTLSPeerCapableWithPolicy(info foundation.NetworkDatabaseRouterInfo, nowMillis uint64, allowPublic bool) bool {
+	if !allowPublic && routerInfoMatchesNetwork(info, vtlsPublicNetworkID) {
 		return false
 	}
 	if _, err := selectVTLSAddress(info); err != nil {

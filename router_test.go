@@ -13,13 +13,13 @@ import (
 )
 
 func isolatedRouterConfig() RouterConfig {
-	cfg := DefaultRouterConfig()
-	cfg.Bootstrap.ReseedURLs = nil
-	cfg.Bootstrap.PriorityReseedURLs = nil
-	cfg.NTCP2.Bind = netip.MustParseAddrPort("127.0.0.1:0")
-	cfg.SSU2 = TransportConfig{}
-	cfg.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
-	return cfg
+	return NewRouterConfig(I2PNetwork(
+		WithDisableReseed(),
+		WithDisableSSU2(),
+		WithListenTCP(netip.MustParseAddrPort("127.0.0.1:0")),
+	)).With(
+		WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))),
+	)
 }
 
 func TestInMemoryRouterLeavesNoStateAndDoesNotShareIdentity(t *testing.T) {
@@ -64,7 +64,7 @@ func TestInMemoryRouterLeavesNoStateAndDoesNotShareIdentity(t *testing.T) {
 
 func TestPersistentRouterRetainsIdentityAndReleasesExclusiveState(t *testing.T) {
 	cfg := isolatedRouterConfig()
-	cfg.Persistence = &PersistenceConfig{Directory: t.TempDir(), DisableTaintedCopy: true}
+	cfg.Persistence = &PersistenceConfig{Directory: t.TempDir(), LockMode: PersistenceExclusive}
 	first, err := NewRouter(t.Context(), cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -186,18 +186,18 @@ func TestTaintedCopyPersistenceAllowsConcurrentRouters(t *testing.T) {
 		_ = first.Close()
 	}()
 
-	// Second router with DisableTaintedCopy fails because dir is locked
+	// Second router with PersistenceExclusive fails because dir is locked
 	exclusiveCfg := isolatedRouterConfig()
 	exclusiveCfg.Persistence = &PersistenceConfig{
-		Directory:          dir,
-		DisableTaintedCopy: true,
+		Directory: dir,
+		LockMode:  PersistenceExclusive,
 	}
 	_, err = NewRouter(t.Context(), exclusiveCfg)
 	if err == nil {
 		t.Fatal("expected locked state conflict, got nil")
 	}
 
-	// Concurrent second router with default persistence succeeds via tainted copy
+	// Concurrent second router with default PersistenceTaintedCopy succeeds via tainted copy
 	secondCfg := isolatedRouterConfig()
 	secondCfg.Persistence = &PersistenceConfig{Directory: dir}
 	second, err := NewRouter(t.Context(), secondCfg)
@@ -211,34 +211,80 @@ func TestTaintedCopyPersistenceAllowsConcurrentRouters(t *testing.T) {
 	if second.Hash() != first.Hash() {
 		t.Fatalf("expected tainted router to inherit identity %x, got %x", first.Hash(), second.Hash())
 	}
+
+	// Router with PersistenceAlwaysTainted also succeeds without contending for the lock.
+	alwaysCfg := isolatedRouterConfig()
+	alwaysCfg.Persistence = &PersistenceConfig{
+		Directory:              dir,
+		LockMode:               PersistenceAlwaysTainted,
+		DisableMasterPromotion: true,
+	}
+	third, err := NewRouter(t.Context(), alwaysCfg)
+	if err != nil {
+		t.Fatalf("always-tainted router failed to start: %v", err)
+	}
+	defer func() {
+		_ = third.Close()
+	}()
+	if third.Hash() != first.Hash() {
+		t.Fatalf("expected always-tainted router to inherit identity %x, got %x", first.Hash(), third.Hash())
+	}
+
+	// Metrics snapshot works on active router and returns ErrClosed after Close.
+	snap, err := first.Metrics("")
+	if err != nil {
+		t.Fatalf("first.Metrics: %v", err)
+	}
+	if snap.NetDB.Routers < 0 {
+		t.Fatalf("unexpected negative router count: %d", snap.NetDB.Routers)
+	}
+	if _, err := first.Metrics("nonexistent"); err == nil {
+		t.Fatal("Metrics on unknown network succeeded")
+	}
 }
 
-func TestDefaultRouterConfigPriorityReseed(t *testing.T) {
-	cfg := DefaultRouterConfig()
-	if len(cfg.Bootstrap.PriorityReseedURLs) != 1 || cfg.Bootstrap.PriorityReseedURLs[0] != "https://hotseed.gosuda.org/i2pseeds.su3?netid=2" {
-		t.Fatalf("default PriorityReseedURLs = %v", cfg.Bootstrap.PriorityReseedURLs)
+func TestI2PRouterConfigPriorityReseed(t *testing.T) {
+	cfg := I2PRouterConfig()
+	if len(cfg.Networks) != 1 {
+		t.Fatalf("I2PRouterConfig networks = %d, want 1", len(cfg.Networks))
 	}
-	if cfg.Bootstrap.PriorityReseedTimeout != 2*time.Second {
-		t.Fatalf("default PriorityReseedTimeout = %v, want 2s", cfg.Bootstrap.PriorityReseedTimeout)
+	boot := cfg.Networks[0].Bootstrap
+	if len(boot.PriorityReseedURLs) != 1 || boot.PriorityReseedURLs[0] != "https://hotseed.gosuda.org/i2pseeds.su3?netid=2" {
+		t.Fatalf("default PriorityReseedURLs = %v", boot.PriorityReseedURLs)
+	}
+	if boot.PriorityReseedTimeout != 2*time.Second {
+		t.Fatalf("default PriorityReseedTimeout = %v, want 2s", boot.PriorityReseedTimeout)
 	}
 }
 
 func TestRouterConfigPriorityReseedValidation(t *testing.T) {
-	cfg := DefaultRouterConfig()
-	cfg.Bootstrap.PriorityReseedTimeout = -time.Second
+	cfg := I2PRouterConfig()
+	cfg.Networks[0].Bootstrap.PriorityReseedTimeout = -time.Second
 	if _, _, err := routerSettings(cfg); err == nil {
 		t.Fatal("negative PriorityReseedTimeout was accepted")
 	}
 
-	cfg = DefaultRouterConfig()
-	cfg.Bootstrap.PriorityReseedURLs = []string{"http://insecure.example/i2p?netid=2"}
+	cfg = I2PRouterConfig()
+	cfg.Networks[0].Bootstrap.PriorityReseedURLs = []string{"http://insecure.example/i2p?netid=2"}
 	if _, _, err := routerSettings(cfg); err == nil {
 		t.Fatal("insecure HTTP PriorityReseedURL was accepted")
 	}
 
-	cfg = DefaultRouterConfig()
-	cfg.Bootstrap.PriorityReseedURLs = []string{"https://hotseed.gosuda.org/i2pseeds.su3?netid=999"}
+	cfg = I2PRouterConfig()
+	cfg.Networks[0].Bootstrap.PriorityReseedURLs = []string{"https://hotseed.gosuda.org/i2pseeds.su3?netid=999"}
 	if _, _, err := routerSettings(cfg); err == nil {
 		t.Fatal("PriorityReseedURL with wrong netid was accepted")
+	}
+
+	// PersistenceLockMode and LockRetryInterval validation.
+	badLock := isolatedRouterConfig()
+	badLock.Persistence = &PersistenceConfig{Directory: t.TempDir(), LockMode: PersistenceLockMode(99)}
+	if _, _, err := routerSettings(badLock); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("invalid Persistence.LockMode err = %v, want ErrInvalidConfig", err)
+	}
+	badRetry := isolatedRouterConfig()
+	badRetry.Persistence = &PersistenceConfig{Directory: t.TempDir(), LockRetryInterval: -time.Second}
+	if _, _, err := routerSettings(badRetry); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("negative Persistence.LockRetryInterval err = %v, want ErrInvalidConfig", err)
 	}
 }

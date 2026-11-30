@@ -780,7 +780,7 @@ type recoveryWatch struct {
 // signal returns the router's observable recovery evidence: live pool
 // counts and confirmed LeaseSet publications.
 func (w recoveryWatch) signal(ctx context.Context) string {
-	ctrl := w.router.Node().Default()
+	ctrl := w.router.core.Default()
 	if ctrl == nil {
 		return "controller unavailable"
 	}

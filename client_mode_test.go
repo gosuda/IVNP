@@ -53,7 +53,7 @@ func TestClientNetworkAndParticipationLightConfig(t *testing.T) {
 	}
 
 	lightNet := NewDedicatedNetwork("light", 89,
-		WithPublicParticipation(ParticipationLight),
+		WithParticipation(ParticipationLight),
 		WithTransitLimits(TransitLimits{MaxTunnels: 4, MaxBandwidthBytesS: 64 << 10}),
 		WithOutboundOnly(),
 	)
@@ -78,9 +78,9 @@ func TestClientModeOutboundOnlySSU2AndInboundReachability(t *testing.T) {
 	// with zero wildcard listeners on Client C.
 	relayUDP := reserveLoopbackUDPPort(t)
 	relayCfg := NewRouterConfig(NewDedicatedNetwork("corp", 95,
-		WithListenAddress(netip.AddrPort{}, relayUDP),
-		WithAdvertisedAddress(netip.AddrPort{}, relayUDP),
-		WithTransportNTCP2(TransportConfig{}),
+		WithDisableNTCP2(),
+		WithListenUDP(relayUDP),
+		WithAdvertiseUDP(relayUDP),
 		WithIPRestriction(0),
 		WithBucketSubnetQuota(0),
 		WithNetDBConfig(NetDBConfig{MinRouters: 1, RouterInfoFloodfillK: 1, LeaseSetFloodfillK: 1}),
@@ -99,10 +99,10 @@ func TestClientModeOutboundOnlySSU2AndInboundReachability(t *testing.T) {
 
 	serverUDP := reserveLoopbackUDPPort(t)
 	serverCfg := NewRouterConfig(NewDedicatedNetwork("corp", 95,
-		WithListenAddress(netip.AddrPort{}, serverUDP),
-		WithAdvertisedAddress(netip.AddrPort{}, serverUDP),
-		WithTransportNTCP2(TransportConfig{}),
-		WithBootstrapRouterInfos(relayRI),
+		WithDisableNTCP2(),
+		WithListenUDP(serverUDP),
+		WithAdvertiseUDP(serverUDP),
+		WithPeerSeeds(relayRI),
 		WithIPRestriction(0),
 		WithBucketSubnetQuota(0),
 		WithNetDBConfig(NetDBConfig{MinRouters: 1, RouterInfoFloodfillK: 1, LeaseSetFloodfillK: 1}),
@@ -117,7 +117,7 @@ func TestClientModeOutboundOnlySSU2AndInboundReachability(t *testing.T) {
 	// Client C runs NetworkProfileClient: zero listening sockets (Connected-UDP SSU2 + dial-only NTCP2),
 	// ParticipationClient (no RouterInfo floodfill publish, no transit), asymmetric 0-hop out / 1-hop in.
 	clientCfg := NewRouterConfig(NewClientNetwork("corp", 95,
-		WithBootstrapRouterInfos(relayRI),
+		WithPeerSeeds(relayRI),
 	))
 	clientCfg.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
 	clientRouter, err := NewRouter(ctx, clientCfg)
@@ -205,9 +205,9 @@ func TestClientModeCorporateFirewallNTCP2OnlyFallback(t *testing.T) {
 	// Relay exposes NTCP2 only (simulating a corporate firewall blocking UDP).
 	relayTCP := reserveLoopbackTCPPort(t)
 	relayCfg := NewRouterConfig(NewDedicatedNetwork("corp", 96,
-		WithListenAddress(relayTCP, netip.AddrPort{}),
-		WithAdvertisedAddress(relayTCP, netip.AddrPort{}),
-		WithTransportSSU2(TransportConfig{}),
+		WithDisableSSU2(),
+		WithListenTCP(relayTCP),
+		WithAdvertiseTCP(relayTCP),
 		WithIPRestriction(0),
 		WithBucketSubnetQuota(0),
 		WithNetDBConfig(NetDBConfig{MinRouters: 1, RouterInfoFloodfillK: 1, LeaseSetFloodfillK: 1}),
@@ -226,10 +226,10 @@ func TestClientModeCorporateFirewallNTCP2OnlyFallback(t *testing.T) {
 
 	serverTCP := reserveLoopbackTCPPort(t)
 	serverCfg := NewRouterConfig(NewDedicatedNetwork("corp", 96,
-		WithListenAddress(serverTCP, netip.AddrPort{}),
-		WithAdvertisedAddress(serverTCP, netip.AddrPort{}),
-		WithTransportSSU2(TransportConfig{}),
-		WithBootstrapRouterInfos(relayRI),
+		WithDisableSSU2(),
+		WithListenTCP(serverTCP),
+		WithAdvertiseTCP(serverTCP),
+		WithPeerSeeds(relayRI),
 		WithIPRestriction(0),
 		WithBucketSubnetQuota(0),
 		WithNetDBConfig(NetDBConfig{MinRouters: 1, RouterInfoFloodfillK: 1, LeaseSetFloodfillK: 1}),
@@ -243,7 +243,7 @@ func TestClientModeCorporateFirewallNTCP2OnlyFallback(t *testing.T) {
 
 	// Client uses default NewClientNetwork (BOTH NTCP2 and SSU2 outbound-only enabled).
 	clientCfg := NewRouterConfig(NewClientNetwork("corp", 96,
-		WithBootstrapRouterInfos(relayRI),
+		WithPeerSeeds(relayRI),
 	))
 	clientCfg.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
 	clientRouter, err := NewRouter(ctx, clientCfg)
@@ -303,8 +303,10 @@ func TestClientModeSingleRelayTwoZeroListenerClients(t *testing.T) {
 	relayUDP := reserveLoopbackUDPPort(t)
 	relayTCP := reserveLoopbackTCPPort(t)
 	relayCfg := NewRouterConfig(NewDedicatedNetwork("solo", 97,
-		WithListenAddress(relayTCP, relayUDP),
-		WithAdvertisedAddress(relayTCP, relayUDP),
+		WithListenTCP(relayTCP),
+		WithListenUDP(relayUDP),
+		WithAdvertiseTCP(relayTCP),
+		WithAdvertiseUDP(relayUDP),
 		WithIPRestriction(0),
 		WithBucketSubnetQuota(0),
 		WithNetDBConfig(NetDBConfig{MinRouters: 1, RouterInfoFloodfillK: 1, LeaseSetFloodfillK: 1}),
@@ -322,7 +324,7 @@ func TestClientModeSingleRelayTwoZeroListenerClients(t *testing.T) {
 	}
 
 	newClient := func() *Router {
-		cfg := NewRouterConfig(NewClientNetwork("solo", 97, WithBootstrapRouterInfos(relayRI)))
+		cfg := NewRouterConfig(NewClientNetwork("solo", 97, WithPeerSeeds(relayRI)))
 		cfg.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
 		r, startErr := NewRouter(ctx, cfg)
 		if startErr != nil {
@@ -380,9 +382,9 @@ func TestWarmStartSSU2TokenPersistenceAndPreDial(t *testing.T) {
 
 	relayUDP := reserveLoopbackUDPPort(t)
 	relayCfg := NewRouterConfig(NewDedicatedNetwork("warm", 98,
-		WithListenAddress(netip.AddrPort{}, relayUDP),
-		WithAdvertisedAddress(netip.AddrPort{}, relayUDP),
-		WithTransportNTCP2(TransportConfig{}),
+		WithDisableNTCP2(),
+		WithListenUDP(relayUDP),
+		WithAdvertiseUDP(relayUDP),
 		WithIPRestriction(0),
 		WithBucketSubnetQuota(0),
 		WithNetDBConfig(NetDBConfig{MinRouters: 1, RouterInfoFloodfillK: 1, LeaseSetFloodfillK: 1}),
@@ -401,10 +403,10 @@ func TestWarmStartSSU2TokenPersistenceAndPreDial(t *testing.T) {
 
 	serverUDP := reserveLoopbackUDPPort(t)
 	serverCfg := NewRouterConfig(NewDedicatedNetwork("warm", 98,
-		WithListenAddress(netip.AddrPort{}, serverUDP),
-		WithAdvertisedAddress(netip.AddrPort{}, serverUDP),
-		WithTransportNTCP2(TransportConfig{}),
-		WithBootstrapRouterInfos(relayRI),
+		WithDisableNTCP2(),
+		WithListenUDP(serverUDP),
+		WithAdvertiseUDP(serverUDP),
+		WithPeerSeeds(relayRI),
 		WithIPRestriction(0),
 		WithBucketSubnetQuota(0),
 		WithNetDBConfig(NetDBConfig{MinRouters: 1, RouterInfoFloodfillK: 1, LeaseSetFloodfillK: 1}),
@@ -449,7 +451,7 @@ func TestWarmStartSSU2TokenPersistenceAndPreDial(t *testing.T) {
 	stateDir := t.TempDir()
 
 	// Run 1 (Cold start with bootstrap RI): connects via SSU2 and persists netdb.routers + ssu2.tokens on Close.
-	coldCfg := NewRouterConfig(NewClientNetwork("warm", 98, WithBootstrapRouterInfos(relayRI)))
+	coldCfg := NewRouterConfig(NewClientNetwork("warm", 98, WithPeerSeeds(relayRI)))
 	coldCfg.Persistence = DefaultPersistenceConfig(stateDir)
 	coldCfg.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
 	coldClient, err := NewRouter(ctx, coldCfg)
