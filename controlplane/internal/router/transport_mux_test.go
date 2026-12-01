@@ -1296,3 +1296,39 @@ func TestTransportMuxCloseCancelsInFlightCoalescedSetupWithoutSpinning(t *testin
 		}
 	})
 }
+
+func TestTransportMuxCloseWaitNoRaceWithConcurrentPrepareSession(t *testing.T) {
+	database, peer := muxTestPeer(t, true, true)
+	for range 32 {
+		ntcp2, ssu2 := newMuxSessionTransport(), newMuxSessionTransport()
+		mux, err := NewTransportMux(TransportMuxConfig{Database: database, NTCP2: ntcp2, SSU2: ssu2})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := mux.Start(t.Context(), dataplane.RouterTransportBindings{}); err != nil {
+			t.Fatal(err)
+		}
+
+		var workers sync.WaitGroup
+		start := make(chan struct{})
+		for range 4 {
+			workers.Add(1)
+			go func() {
+				defer workers.Done()
+				<-start
+				_, _ = mux.PrepareSession(t.Context(), peer)
+			}()
+		}
+
+		waitDone := make(chan error, 1)
+		go func() {
+			<-start
+			waitDone <- mux.Wait()
+		}()
+
+		close(start)
+		_ = mux.Close()
+		_ = <-waitDone
+		workers.Wait()
+	}
+}

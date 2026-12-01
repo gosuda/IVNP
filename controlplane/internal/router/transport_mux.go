@@ -196,11 +196,11 @@ func (m *TransportMux) Start(ctx context.Context, bindings dataplane.RouterTrans
 // Close closes every successfully started child once and combines independent
 // close failures. It is safe before Start and during Router shutdown.
 func (m *TransportMux) Close() error {
+	m.cancelAllSetups()
 	m.lifecycleMu.Lock()
 	m.closed = true
 	err := m.closeManagersLocked()
 	m.lifecycleMu.Unlock()
-	m.cancelAllSetups()
 	return err
 }
 
@@ -279,6 +279,7 @@ func (m *TransportMux) Wait() error {
 	m.lifecycleMu.Unlock()
 
 	if managerCount == 0 {
+		m.cancelAllSetups()
 		m.setupWG.Wait()
 		return closeErr
 	}
@@ -296,6 +297,7 @@ func (m *TransportMux) Wait() error {
 			errs = append(errs, err)
 		}
 	}
+	m.cancelAllSetups()
 	m.setupWG.Wait()
 	return errors.Join(errs...)
 }

@@ -2,6 +2,13 @@
 
 This file records the observable changes of each `IVNP` release. The release workflow [`.github/workflows/release.yml`](.github/workflows/release.yml) publishes curated notes from `docs/releases/<tag>.md` when present and otherwise extracts the matching section from this file. A tag containing a hyphen (such as `v0.8.1-rc.1`) publishes a pre-release.
 
+## [v0.10.1] - 2026-12-01
+
+This patch release fixes a shutdown data race in `controlplane/internal/router.TransportMux` between `Wait()` (`setupWG.Wait`) and concurrent `PrepareSession()` (`acquireSetupAttempt` calling `setupWG.Add(1)`).
+
+### Control Plane Reliability
+- **TransportMux shutdown ordering (`controlplane/internal/router/transport_mux.go`)**: Calls `cancelAllSetups()` before closing child transport managers in `Close()` and before waiting on `setupWG` in `Wait()`, establishing a happens-before boundary under `setupMu` so no new setup attempt can call `setupWG.Add(1)` concurrently with `setupWG.Wait()`.
+
 ## [v0.10.0] - 2026-12-01
 
 This minor release adds per-network dial schedules with fast-fail advancement, scoped multi-network port groups (`WithPortGroup`), resolved listener inspection (`ListenAddrs`), runtime advertised-address re-signing (`UpdateAdvertisedAddrs`), abortive stream reset (`ErrStreamReset`), lock-free latency/loss observability and proactive tunnel backup promotion, trust-boundary-safe cross-network live stream roaming (`MigrationDomain` with pluggable `RoutePolicy`), and OS network-transition and socket-binding hooks (`WithSocketControl`, `NotifyNetworkChange`).
