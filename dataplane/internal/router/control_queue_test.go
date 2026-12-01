@@ -131,6 +131,7 @@ func TestControlQueueRetainsOwnedPayloadAndAuthenticatedSource(t *testing.T) {
 				return ctx.Err()
 			}
 		}
+		message.Message.Payload = bytes.Clone(message.Message.Payload)
 		received <- message
 		return nil
 	}), DefaultControlQueueLimits())

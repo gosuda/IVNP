@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"net"
+	"reflect"
 	"testing"
 	"time"
 )
@@ -599,5 +600,149 @@ func TestSNIPickerCooldownMapIsBoundedAndExpires(t *testing.T) {
 	picker.mu.Unlock()
 	if afterExpire != 1 {
 		t.Fatalf("cooldowns after expiration = %d, want 1", afterExpire)
+	}
+}
+
+func TestReplayRingCollisionsWraparoundAndWipe(t *testing.T) {
+	ring := NewReplayRing()
+	base := time.Unix(1_750_000_000, 0).UTC()
+
+	// Force hash bucket collisions (identical low 2 bytes) and verify backward-shift deletion.
+	makeDigest := func(bucket uint16, seq uint32) [32]byte {
+		var d [32]byte
+		binary.LittleEndian.PutUint16(d[0:2], bucket)
+		binary.LittleEndian.PutUint32(d[2:6], seq)
+		return d
+	}
+
+	const collideBucket = uint16(0x1ffe) // near wrap boundary of 8192-entry table
+	var firstWave [16][32]byte
+	for i := range firstWave {
+		firstWave[i] = makeDigest(collideBucket, uint32(i+1))
+		if !ring.CheckAndRecord(firstWave[i], base) {
+			t.Fatalf("initial insert %d rejected", i)
+		}
+	}
+	for i := range firstWave {
+		if ring.CheckAndRecord(firstWave[i], base.Add(time.Second)) {
+			t.Fatalf("duplicate %d accepted within TTL", i)
+		}
+	}
+
+	// Expire and re-insert half of the colliding chain while other colliding entries remain active.
+	for i := 0; i < 8; i++ {
+		if !ring.CheckAndRecord(firstWave[i], base.Add(ReplayWindowTTL+time.Second)) {
+			t.Fatalf("expired colliding entry %d rejected", i)
+		}
+	}
+	// Remaining entries from firstWave must still be found if tested at base+1s (before their expiry),
+	// and re-inserted entries must be rejected as duplicates at base+ReplayWindowTTL+2s.
+	for i := 8; i < 16; i++ {
+		if ring.CheckAndRecord(firstWave[i], base.Add(time.Second)) {
+			t.Fatalf("active colliding entry %d lost after backward-shift delete", i)
+		}
+	}
+	for i := 0; i < 8; i++ {
+		if ring.CheckAndRecord(firstWave[i], base.Add(ReplayWindowTTL+2*time.Second)) {
+			t.Fatalf("re-inserted colliding entry %d not tracked", i)
+		}
+	}
+
+	// Fill past ReplayRingSize to exercise ring wrap-around eviction with collisions.
+	ring.Wipe()
+	for i := range ReplayRingSize + 64 {
+		d := makeDigest(uint16(i%7), uint32(i+1))
+		if !ring.CheckAndRecord(d, base) {
+			t.Fatalf("unique wraparound entry %d rejected", i)
+		}
+	}
+	// Entries 0..63 were evicted by ring wrap-around and must be re-admitted.
+	for i := range 64 {
+		d := makeDigest(uint16(i%7), uint32(i+1))
+		if !ring.CheckAndRecord(d, base.Add(time.Second)) {
+			t.Fatalf("evicted entry %d was still rejected", i)
+		}
+	}
+	// Recent entries (still in ring) must still be rejected.
+	for i := ReplayRingSize - 32; i < ReplayRingSize+64; i++ {
+		d := makeDigest(uint16(i%7), uint32(i+1))
+		if ring.CheckAndRecord(d, base.Add(time.Second)) {
+			t.Fatalf("un-evicted entry %d was accepted as duplicate", i)
+		}
+	}
+
+	// Wipe resets all state.
+	ring.Wipe()
+	d := makeDigest(0, uint32(ReplayRingSize))
+	if !ring.CheckAndRecord(d, base.Add(time.Second)) {
+		t.Fatal("entry rejected after Wipe")
+	}
+
+	// ReplayDigest zero-alloc fast path matches SHA-256 of clientPub||token.
+	pub := make([]byte, 32)
+	var tok [AuthTokenSize]byte
+	for i := range pub {
+		pub[i] = byte(i + 1)
+		tok[i] = byte(0x80 + i)
+	}
+	want := sha256.Sum256(append(append([]byte(nil), pub...), tok[:]...))
+	if got := ReplayDigest(pub, tok); got != want {
+		t.Fatalf("ReplayDigest mismatch: got %x want %x", got, want)
+	}
+	if allocs := testing.AllocsPerRun(100, func() {
+		_ = ReplayDigest(pub, tok)
+	}); allocs != 0 {
+		t.Fatalf("ReplayDigest allocs = %v, want 0", allocs)
+	}
+}
+
+func reflectPtrSpan(t reflect.Type) uintptr {
+	switch t.Kind() {
+	case reflect.Pointer, reflect.UnsafePointer, reflect.Chan, reflect.Map, reflect.Func:
+		return t.Size()
+	case reflect.String, reflect.Slice:
+		return reflect.TypeFor[uintptr]().Size()
+	case reflect.Interface:
+		return t.Size()
+	case reflect.Array:
+		if t.Len() == 0 {
+			return 0
+		}
+		elemSpan := reflectPtrSpan(t.Elem())
+		if elemSpan == 0 {
+			return 0
+		}
+		return uintptr(t.Len()-1)*t.Elem().Size() + elemSpan
+	case reflect.Struct:
+		var maxEnd uintptr
+		for i := range t.NumField() {
+			f := t.Field(i)
+			if span := reflectPtrSpan(f.Type); span > 0 {
+				if end := f.Offset + span; end > maxEnd {
+					maxEnd = end
+				}
+			}
+		}
+		return maxEnd
+	default:
+		return 0
+	}
+}
+
+func TestVeilNoscanAndCompactLayouts(t *testing.T) {
+	if span := reflectPtrSpan(reflect.TypeFor[ReplayRing]()); span != 0 {
+		t.Fatalf("ReplayRing ptrSpan = %d, want 0 (noscan)", span)
+	}
+	if sz := reflect.TypeFor[replayEntry]().Size(); sz != 40 {
+		t.Fatalf("replayEntry size = %d, want 40", sz)
+	}
+	if sz := reflect.TypeFor[affinityEntry]().Size(); sz > 48 {
+		t.Fatalf("affinityEntry size = %d, want <= 48", sz)
+	}
+	if span := reflectPtrSpan(reflect.TypeFor[FallbackLimiter]()); span > 16 {
+		t.Fatalf("FallbackLimiter ptrSpan = %d, want <= 16", span)
+	}
+	if span := reflectPtrSpan(reflect.TypeFor[FallbackFlow]()); span > 16 {
+		t.Fatalf("FallbackFlow ptrSpan = %d, want <= 16", span)
 	}
 }

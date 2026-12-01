@@ -218,3 +218,23 @@ func (s *writeSignalStream) Write(p []byte) (int, error) {
 	}
 	return s.Conn.Write(p)
 }
+
+type discardByteStream struct{}
+
+func (discardByteStream) Read([]byte) (int, error)         { return 0, nil }
+func (discardByteStream) Write(p []byte) (int, error)      { return len(p), nil }
+func (discardByteStream) Close() error                     { return nil }
+func (discardByteStream) SetReadDeadline(time.Time) error  { return nil }
+func (discardByteStream) SetWriteDeadline(time.Time) error { return nil }
+
+func BenchmarkConnWrite(b *testing.B) {
+	conn := NewConn(discardByteStream{}, NewState(1, 2))
+	defer func() { _ = conn.Close() }()
+	payload := []byte("benchmark-streaming-write-payload")
+	b.ReportAllocs()
+	for b.Loop() {
+		if n, err := conn.Write(payload); err != nil || n != len(payload) {
+			b.Fatalf("Write() = %d, %v", n, err)
+		}
+	}
+}

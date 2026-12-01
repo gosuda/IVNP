@@ -161,18 +161,18 @@ func (p FallbackPolicy) normalized() FallbackPolicy {
 // FallbackLimiter enforces per-subnet/global concurrency limits and a shared
 // global fallback bandwidth token bucket across all active probe relays.
 type FallbackLimiter struct {
-	policy FallbackPolicy
-	now    func() time.Time
+	now func() time.Time
+	// +checklocks:mu
+	activeBySubnet map[netip.Prefix]int
 
-	mu sync.Mutex
+	policy FallbackPolicy
+	mu     sync.Mutex
 	// +checklocks:mu
 	activeGlobal int
 	// +checklocks:mu
-	activeBySubnet map[netip.Prefix]int
-	// +checklocks:mu
 	globalTokens float64
 	// +checklocks:mu
-	lastRefill time.Time
+	lastRefillNano int64
 }
 
 // NewFallbackLimiter creates a bounded anti-open-proxy fallback limiter.
@@ -186,7 +186,7 @@ func NewFallbackLimiter(policy FallbackPolicy, clock func() time.Time) *Fallback
 		now:            clock,
 		activeBySubnet: make(map[netip.Prefix]int),
 		globalTokens:   float64(p.GlobalRateBytesPerSec),
-		lastRefill:     clock(),
+		lastRefillNano: clock().UnixNano(),
 	}
 }
 
@@ -241,14 +241,14 @@ func (l *FallbackLimiter) NewFlow() *FallbackFlow {
 		now = l.now
 	}
 	start := now()
+	startNano := start.UnixNano()
 	return &FallbackFlow{
-		limiter:    l,
-		policy:     p,
-		now:        now,
-		startedAt:  start,
-		deadline:   start.Add(p.MaxDuration),
-		lastRefill: start,
-		flowTokens: float64(p.SlowRateBytesPerSec),
+		limiter:        l,
+		policy:         p,
+		now:            now,
+		deadlineNano:   start.Add(p.MaxDuration).UnixNano(),
+		lastRefillNano: startNano,
+		flowTokens:     float64(p.SlowRateBytesPerSec),
 	}
 }
 
@@ -260,12 +260,12 @@ func (l *FallbackLimiter) consumeGlobal(n int64) time.Duration {
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	now := l.now()
-	elapsed := now.Sub(l.lastRefill).Seconds()
-	if elapsed > 0 {
+	nowNano := l.now().UnixNano()
+	if elapsed := nowNano - l.lastRefillNano; elapsed > 0 {
+		elapsedSec := float64(elapsed) / float64(time.Second)
 		rate := float64(l.policy.GlobalRateBytesPerSec)
-		l.globalTokens = min(rate, l.globalTokens+elapsed*rate)
-		l.lastRefill = now
+		l.globalTokens = min(rate, l.globalTokens+elapsedSec*rate)
+		l.lastRefillNano = nowNano
 	}
 	l.globalTokens -= float64(n)
 	if l.globalTokens >= 0 {
@@ -278,11 +278,10 @@ func (l *FallbackLimiter) consumeGlobal(n int64) time.Duration {
 
 // FallbackFlow tracks one fallback connection's two-gear burst/tarpit budget.
 type FallbackFlow struct {
-	limiter   *FallbackLimiter
-	policy    FallbackPolicy
-	now       func() time.Time
-	startedAt time.Time
-	deadline  time.Time
+	limiter      *FallbackLimiter
+	now          func() time.Time
+	policy       FallbackPolicy
+	deadlineNano int64
 
 	mu sync.Mutex
 	// +checklocks:mu
@@ -296,15 +295,15 @@ type FallbackFlow struct {
 	// +checklocks:mu
 	flowTokens float64
 	// +checklocks:mu
-	lastRefill time.Time
+	lastRefillNano int64
 }
 
 // Deadline returns the hard termination instant on the limiter's clock.
-func (f *FallbackFlow) Deadline() time.Time { return f.deadline }
+func (f *FallbackFlow) Deadline() time.Time { return time.Unix(0, f.deadlineNano) }
 
 // Remaining returns the remaining duration until Deadline on the limiter's clock.
 func (f *FallbackFlow) Remaining() time.Duration {
-	if rem := f.deadline.Sub(f.now()); rem > 0 {
+	if rem := time.Duration(f.deadlineNano - f.now().UnixNano()); rem > 0 {
 		return rem
 	}
 	return 0
@@ -317,8 +316,8 @@ func (f *FallbackFlow) AllowTransfer(ctx context.Context, n int64) (int64, error
 	if n <= 0 {
 		return 0, nil
 	}
-	now := f.now()
-	if !now.Before(f.deadline) {
+	nowNano := f.now().UnixNano()
+	if nowNano >= f.deadlineNano {
 		return 0, ErrFallbackBudgetEnd
 	}
 	f.mu.Lock()
@@ -342,11 +341,11 @@ func (f *FallbackFlow) AllowTransfer(ctx context.Context, n int64) (int64, error
 
 	var waitDur time.Duration
 	if slowBytes > 0 {
-		elapsed := now.Sub(f.lastRefill).Seconds()
-		if elapsed > 0 {
+		if elapsed := nowNano - f.lastRefillNano; elapsed > 0 {
+			elapsedSec := float64(elapsed) / float64(time.Second)
 			rate := float64(f.policy.SlowRateBytesPerSec)
-			f.flowTokens = min(rate, f.flowTokens+elapsed*rate)
-			f.lastRefill = now
+			f.flowTokens = min(rate, f.flowTokens+elapsedSec*rate)
+			f.lastRefillNano = nowNano
 		}
 		f.flowTokens -= float64(slowBytes)
 		if f.flowTokens < 0 {
@@ -362,7 +361,7 @@ func (f *FallbackFlow) AllowTransfer(ctx context.Context, n int64) (int64, error
 	if waitDur <= 0 {
 		return allowed, nil
 	}
-	maxLeft := f.deadline.Sub(f.now())
+	maxLeft := time.Duration(f.deadlineNano - f.now().UnixNano())
 	if maxLeft <= 0 || waitDur > maxLeft {
 		return 0, ErrFallbackBudgetEnd
 	}
@@ -382,7 +381,7 @@ func (f *FallbackFlow) RecordUDPInbound(n int64) bool {
 	if n <= 0 {
 		return true
 	}
-	if !f.now().Before(f.deadline) {
+	if f.now().UnixNano() >= f.deadlineNano {
 		return false
 	}
 	f.mu.Lock()
@@ -397,8 +396,8 @@ func (f *FallbackFlow) AllowUDPOutbound(n int64) (time.Duration, bool) {
 	if n <= 0 {
 		return 0, false
 	}
-	now := f.now()
-	if !now.Before(f.deadline) {
+	nowNano := f.now().UnixNano()
+	if nowNano >= f.deadlineNano {
 		return 0, false
 	}
 	f.mu.Lock()
@@ -420,11 +419,11 @@ func (f *FallbackFlow) AllowUDPOutbound(n int64) (time.Duration, bool) {
 		if prevTX < f.policy.BurstBytes {
 			slowBytes = f.txBytes - f.policy.BurstBytes
 		}
-		elapsed := now.Sub(f.lastRefill).Seconds()
-		if elapsed > 0 {
+		if elapsed := nowNano - f.lastRefillNano; elapsed > 0 {
+			elapsedSec := float64(elapsed) / float64(time.Second)
 			rate := float64(f.policy.SlowRateBytesPerSec)
-			f.flowTokens = min(rate, f.flowTokens+elapsed*rate)
-			f.lastRefill = now
+			f.flowTokens = min(rate, f.flowTokens+elapsedSec*rate)
+			f.lastRefillNano = nowNano
 		}
 		f.flowTokens -= float64(slowBytes)
 		if f.flowTokens < 0 {
@@ -437,7 +436,7 @@ func (f *FallbackFlow) AllowUDPOutbound(n int64) (time.Duration, bool) {
 	if globalWait := f.limiter.consumeGlobal(n); globalWait > waitDur {
 		waitDur = globalWait
 	}
-	if waitDur > f.deadline.Sub(now) {
+	if waitDur > time.Duration(f.deadlineNano-nowNano) {
 		return 0, false
 	}
 	return waitDur, true

@@ -9,6 +9,7 @@ import (
 	dataplanestreamingtunnel "gosuda.org/ivnp/dataplane/internal/streaming/tunnel"
 	"gosuda.org/ivnp/foundation"
 	"gosuda.org/ivnp/interfaces/destination"
+	"gosuda.org/ivnp/internal/pool"
 )
 
 var (
@@ -357,6 +358,7 @@ func (s *DestinationSession) SubscribeBounded(route destination.DestinationRoute
 		return nil, ErrDestinationRoute
 	}
 	subscription := &destinationSubscription{owner: s, route: route, messages: make(chan *destination.ReceivedMessage, capacity), done: make(chan struct{}), maxBytes: maxBytes, shared: shared}
+	subscription.releaseFn = subscription.release
 	s.routeMu.Lock()
 	defer s.routeMu.Unlock()
 	if s.closed {
@@ -428,11 +430,12 @@ func (s *DestinationSession) Close() error {
 }
 
 type destinationSubscription struct {
-	owner    *DestinationSession
-	route    destination.DestinationRoute
-	messages chan *destination.ReceivedMessage
-	done     chan struct{}
-	maxBytes int64
+	owner     *DestinationSession
+	route     destination.DestinationRoute
+	messages  chan *destination.ReceivedMessage
+	done      chan struct{}
+	releaseFn func(int)
+	maxBytes  int64
 	// +checklocks:mu
 	queuedBytes int64
 	shared      destination.ByteBudget
@@ -440,6 +443,40 @@ type destinationSubscription struct {
 	// +checklocks:mu
 	closed bool
 	once   sync.Once
+}
+
+type leasedSubscriptionRelease struct {
+	sub   *destinationSubscription
+	lease *pool.Lease
+	fn    func(int)
+}
+
+var destinationReleasePool sync.Pool
+
+func acquireDestinationRelease(sub *destinationSubscription, lease *pool.Lease) *leasedSubscriptionRelease {
+	if v := destinationReleasePool.Get(); v != nil {
+		r := v.(*leasedSubscriptionRelease)
+		r.sub = sub
+		r.lease = lease
+		return r
+	}
+	r := &leasedSubscriptionRelease{sub: sub, lease: lease}
+	r.fn = r.release
+	return r
+}
+
+func (r *leasedSubscriptionRelease) release(size int) {
+	sub := r.sub
+	lease := r.lease
+	r.sub = nil
+	r.lease = nil
+	if lease != nil {
+		lease.Release()
+	}
+	destinationReleasePool.Put(r)
+	if sub != nil {
+		sub.release(size)
+	}
 }
 
 func (s *destinationSubscription) enqueue(delivery dataplanestreamingtunnel.Delivery) error {
@@ -461,9 +498,43 @@ func (s *destinationSubscription) enqueue(delivery dataplanestreamingtunnel.Deli
 		s.mu.Unlock()
 		return ErrDestinationBackpressure
 	}
-	payload := append([]byte(nil), delivery.Payload...)
-	message := destination.NewReceivedMessage(delivery, s.release)
-	message.Delivery.Payload = payload
+	var (
+		lease   *pool.Lease
+		payload []byte
+		rel     *leasedSubscriptionRelease
+		relFn   func(int)
+	)
+	if size > 0 {
+		var ok bool
+		lease, ok = pool.AcquireLease(size)
+		if !ok {
+			s.mu.Unlock()
+			if s.shared != nil {
+				s.shared.Release(size)
+			}
+			return ErrDestinationBackpressure
+		}
+		buf, ok := lease.Bytes(size)
+		if !ok {
+			lease.Release()
+			s.mu.Unlock()
+			if s.shared != nil {
+				s.shared.Release(size)
+			}
+			return ErrDestinationBackpressure
+		}
+		payload = buf[:size:size]
+		copy(payload, delivery.Payload)
+		rel = acquireDestinationRelease(s, lease)
+		relFn = rel.fn
+	} else {
+		if s.releaseFn == nil {
+			s.releaseFn = s.release
+		}
+		relFn = s.releaseFn
+	}
+	delivery.Payload = payload
+	message := destination.NewReceivedMessage(delivery, relFn)
 	// Charge the route before publishing the message. A receiver may release it
 	// immediately after the channel send becomes visible.
 	s.queuedBytes += int64(size)
@@ -477,7 +548,15 @@ func (s *destinationSubscription) enqueue(delivery dataplanestreamingtunnel.Deli
 		if s.shared != nil {
 			s.shared.Release(size)
 		}
-		clear(payload)
+		if rel != nil {
+			rel.sub = nil
+			rel.lease = nil
+			destinationReleasePool.Put(rel)
+		}
+		if lease != nil {
+			clear(payload)
+			lease.Release()
+		}
 		return ErrDestinationBackpressure
 	}
 }

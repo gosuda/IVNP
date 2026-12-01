@@ -74,3 +74,34 @@ func BenchmarkReassemblerPooledFragments(b *testing.B) {
 		}
 	}
 }
+
+func TestReassemblerAddLeasedRoundTrip(t *testing.T) {
+	reassembler := NewReassembler(2, 64)
+	if data, lease, done, err := reassembler.AddLeased(Fragment{MessageID: 9, Number: 1, Last: true, Data: []byte("world")}, 1); err != nil || done || data != nil || lease != nil {
+		t.Fatalf("partial AddLeased = %q, %v, %t, %v", data, lease, done, err)
+	}
+	data, lease, done, err := reassembler.AddLeased(Fragment{MessageID: 9, Number: 0, Data: []byte("hello ")}, 2)
+	if err != nil || !done || lease == nil || string(data) != "hello world" {
+		t.Fatalf("complete AddLeased = %q, %v, %t, %v", data, lease, done, err)
+	}
+	lease.Release()
+}
+
+func BenchmarkReassemblerAddLeased(b *testing.B) {
+	reassembler := NewReassembler(1, 64)
+	first := Fragment{Number: 0, Data: []byte("first")}
+	last := Fragment{Number: 1, Last: true, Data: []byte("last")}
+	b.ReportAllocs()
+	for b.Loop() {
+		first.MessageID++
+		last.MessageID = first.MessageID
+		if _, _, _, err := reassembler.AddLeased(first, uint64(first.MessageID)); err != nil {
+			b.Fatal(err)
+		}
+		_, lease, done, err := reassembler.AddLeased(last, uint64(last.MessageID))
+		if err != nil || !done {
+			b.Fatalf("complete = %t, %v", done, err)
+		}
+		lease.Release()
+	}
+}

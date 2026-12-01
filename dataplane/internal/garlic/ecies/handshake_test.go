@@ -187,9 +187,9 @@ func TestECIESHandshakeRejectsRemovedType5AndReleases(t *testing.T) {
 	}
 	initiator.ReleaseSensitive()
 	initiator.ReleaseSensitive()
-	eCIESHandshakeRejectsRemovedType5AndReleasesRejected := !initiator.closed || initiator.state != nil || initiator.static != nil || initiator.remoteStatic != nil || initiator.ephemeral != nil
+	eCIESHandshakeRejectsRemovedType5AndReleasesRejected := !initiator.closed || initiator.hasState || initiator.hasStatic || initiator.hasRemoteStatic || initiator.hasEphemeral
 	if !eCIESHandshakeRejectsRemovedType5AndReleasesRejected {
-		eCIESHandshakeRejectsRemovedType5AndReleasesRejected = initiator.ephemeralEnc != ([32]byte{})
+		eCIESHandshakeRejectsRemovedType5AndReleasesRejected = initiator.remoteStatic != ([32]byte{}) || initiator.ephemeralEnc != ([32]byte{}) || initiator.state.Hash() != ([32]byte{}) || initiator.state.ChainingKey() != ([32]byte{})
 	}
 	if eCIESHandshakeRejectsRemovedType5AndReleasesRejected {
 		t.Fatal("initiator retained handshake state after release")
@@ -200,8 +200,64 @@ func TestECIESHandshakeRejectsRemovedType5AndReleases(t *testing.T) {
 	}
 	responder.ReleaseSensitive()
 	responder.ReleaseSensitive()
-	if !responder.closed || responder.state != nil || responder.static != nil || responder.aliceEphemeral != nil || responder.aliceStatic != nil {
+	responderFlagsRetained := !responder.closed || responder.hasState || responder.hasStatic || responder.hasAliceEphemeral || responder.hasAliceStatic
+	responderBytesRetained := responder.aliceEphemeral != ([32]byte{}) || responder.aliceStatic != ([32]byte{}) || responder.state.Hash() != ([32]byte{})
+	if responderFlagsRetained || responderBytesRetained {
 		t.Fatal("responder retained handshake state after release")
+	}
+}
+
+func TestUnboundNewSessionToInteropsAndDeterminism(t *testing.T) {
+	curve := ecdh.X25519()
+	bob, err := curve.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := []byte{0, 0, 4, 1, 2, 3, 4, 'u', 'n', 'b', 'o', 'u', 'n', 'd'}
+	wire1 := make([]byte, 256)
+	wire2 := make([]byte, 256)
+	seed := bytes.Repeat([]byte{0x3c, 0xa5, 0x71, 0x9e}, 64)
+
+	n1, err := createUnboundNewSessionTo(wire1, bob.PublicKey().Bytes(), 4, payload, bytes.NewReader(seed))
+	if err != nil {
+		t.Fatal(err)
+	}
+	n2, err := createUnboundNewSessionTo(wire2, bob.PublicKey().Bytes(), 4, payload, bytes.NewReader(seed))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n1 != n2 || !bytes.Equal(wire1[:n1], wire2[:n2]) {
+		t.Fatal("createUnboundNewSessionTo was not deterministic for identical random stream")
+	}
+	responder, err := NewResponder(bob.Bytes(), 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer responder.ReleaseSensitive()
+	got, err := responder.ParseNewSession(wire1[:n1], make([]byte, len(payload)))
+	if err != nil || !bytes.Equal(got, payload) {
+		t.Fatalf("ParseNewSession(unbound) = %x, %v", got, err)
+	}
+	if responder.bound {
+		t.Fatal("unbound New Session parsed as bound")
+	}
+}
+
+func BenchmarkCreateUnboundNewSessionTo(b *testing.B) {
+	curve := ecdh.X25519()
+	bob, err := curve.GenerateKey(rand.Reader)
+	if err != nil {
+		b.Fatal(err)
+	}
+	bobPub := bob.PublicKey().Bytes()
+	payload := make([]byte, 128+7)
+	dst := make([]byte, 512)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if _, err := CreateUnboundNewSessionTo(dst, bobPub, 4, payload); err != nil {
+			b.Fatal(err)
+		}
 	}
 }
 

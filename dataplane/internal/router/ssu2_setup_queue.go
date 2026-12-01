@@ -6,25 +6,65 @@ import (
 	dataplanessu2 "gosuda.org/ivnp/dataplane/internal/transport/ssu2"
 )
 
+// ssu2SetupPacket is pointer-free (noscan) so setup buffers never require GC scanning.
 type ssu2SetupPacket struct {
 	data   [dataplanessu2.MaxIPv4PacketLen]byte
-	length int
-	remote netip.AddrPort
+	addr   [16]byte
+	port   uint16
+	length uint16
+	family uint8 // 0=invalid, 4=IPv4, 6=IPv6
 }
 
-func (m *SSU2Manager) establishedPacket(packet []byte) bool {
+func (p *ssu2SetupPacket) setRemote(ap netip.AddrPort) {
+	if !ap.IsValid() {
+		p.addr = [16]byte{}
+		p.port = 0
+		p.family = 0
+		return
+	}
+	addr := ap.Addr()
+	p.port = ap.Port()
+	if addr.Is4() {
+		a4 := addr.As4()
+		copy(p.addr[:4], a4[:])
+		clear(p.addr[4:])
+		p.family = 4
+		return
+	}
+	p.addr = addr.As16()
+	p.family = 6
+}
+
+func (p *ssu2SetupPacket) remoteAddr() netip.AddrPort {
+	switch p.family {
+	case 4:
+		return netip.AddrPortFrom(netip.AddrFrom4([4]byte(p.addr[:4])), p.port)
+	case 6:
+		return netip.AddrPortFrom(netip.AddrFrom16(p.addr), p.port)
+	default:
+		return netip.AddrPort{}
+	}
+}
+
+func (m *SSU2Manager) resolveEstablishedSession(packet []byte, remote netip.AddrPort) (*ssu2TransportSession, uint64) {
 	destination, err := dataplanessu2.PeekDestinationID(packet, m.introKey)
 	if err != nil {
-		return false
+		return nil, 0
 	}
 	m.mu.RLock()
-	known := m.sessionsByID[destination] != nil
-	m.mu.RUnlock()
-	if !known {
-		return false
+	session := m.sessionsByID[destination]
+	var pending *ssu2InboundPending
+	if session != nil && !m.outboundOnly && len(m.inbound) > 0 {
+		pending = m.inbound[destination]
 	}
-	_, err = dataplanessu2.PeekSessionRequest(packet, m.introKey, m.networkID)
-	return err != nil
+	m.mu.RUnlock()
+	if session == nil {
+		return nil, 0
+	}
+	if pending != nil && sameUDPAddress(pending.remote, ssu2PacketAddr{value: remote}) {
+		return nil, 0
+	}
+	return session, destination
 }
 
 func (m *SSU2Manager) enqueueSetupPacket(packet dataplanessu2.Datagram) {
@@ -36,8 +76,8 @@ func (m *SSU2Manager) enqueueSetupPacket(packet dataplanessu2.Datagram) {
 		}
 		return
 	}
-	job.length = copy(job.data[:], packet.Data[:packet.Len])
-	job.remote = packet.Addr
+	job.length = uint16(copy(job.data[:], packet.Data[:packet.Len]))
+	job.setRemote(packet.Addr)
 	m.setupQueue <- job
 	if m.metrics != nil {
 		m.metrics.AddSSU2EnqueuedDatagrams(1)
@@ -68,12 +108,15 @@ func (m *SSU2Manager) setupLoop() {
 	for {
 		select {
 		case job := <-m.setupQueue:
-			if err := m.handlePacketRecovered(job.data[:job.length], job.remote); err != nil && m.logger != nil {
-				m.logger.Warn("dropped SSU2 setup datagram after recovered panic", "remote", job.remote, "error", err)
+			remote := job.remoteAddr()
+			if err := m.handlePacketRecovered(job.data[:job.length], remote); err != nil && m.logger != nil {
+				m.logger.Warn("dropped SSU2 setup datagram after recovered panic", "remote", remote, "error", err)
 			}
 			clear(job.data[:job.length])
 			job.length = 0
-			job.remote = netip.AddrPort{}
+			job.addr = [16]byte{}
+			job.port = 0
+			job.family = 0
 			m.setupFree <- job
 			if m.metrics != nil {
 				m.metrics.AddSSU2ProcessedDatagrams(1)

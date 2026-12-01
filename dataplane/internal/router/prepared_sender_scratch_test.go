@@ -588,6 +588,128 @@ func TestPreparedSenderUnboundMixedTrafficAndFrameLimits(t *testing.T) {
 	}
 }
 
+func TestPreparedSenderZeroIdleScratch(t *testing.T) {
+	local, err := foundation.GenerateLocalDestination()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(local.ReleaseSensitive)
+	ratchet, err := dataplanegarlic.NewRatchetManager(local, dataplanegarlic.RatchetConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(ratchet.ReleaseSensitive)
+	sender, _ := preparedTestSenderWithConfig(t, PreparedRouteSenderConfig{Ratchet: ratchet}, func(context.Context, dataplanetunnel.CircuitToken, dataplanetunnel.Block) error {
+		return nil
+	})
+	sender.lifecycleMu.RLock()
+	hasScratch := sender.scratch != nil
+	sender.lifecycleMu.RUnlock()
+	if hasScratch {
+		t.Fatal("NewPreparedRouteSender allocated idle per-destination scratch slots")
+	}
+	sender.MaintainScratch()
+}
+
+func BenchmarkPreparedSenderBoundEstablished(b *testing.B) {
+	for _, workload := range []struct {
+		name string
+		size int
+	}{
+		{"small", 128}, {"large", 48 * 1024},
+	} {
+		b.Run(workload.name, func(b *testing.B) {
+			local, err := foundation.GenerateLocalDestination()
+			if err != nil {
+				b.Fatal(err)
+			}
+			b.Cleanup(local.ReleaseSensitive)
+			remote, err := foundation.GenerateLocalDestination()
+			if err != nil {
+				b.Fatal(err)
+			}
+			b.Cleanup(remote.ReleaseSensitive)
+			receiver, err := dataplanegarlic.NewRatchetManager(remote, dataplanegarlic.RatchetConfig{})
+			if err != nil {
+				b.Fatal(err)
+			}
+			b.Cleanup(receiver.ReleaseSensitive)
+			ratchet, err := dataplanegarlic.NewRatchetManager(local, dataplanegarlic.RatchetConfig{})
+			if err != nil {
+				b.Fatal(err)
+			}
+			b.Cleanup(ratchet.ReleaseSensitive)
+			// Establish an ECIES session once before timing steady-state sends.
+			key := remote.X25519Public()
+			nsPkt, err := ratchet.Encrypt(make([]byte, 2048), foundation.Hash{2}, key[:], uint16(foundation.CryptoX25519), nil, 1000)
+			if err != nil {
+				b.Fatal(err)
+			}
+			res, err := receiver.Receive(make([]byte, 2048), make([]byte, 2048), nsPkt, 1000)
+			if err != nil {
+				b.Fatal(err)
+			}
+			if res.Candidate != nil {
+				if _, err := receiver.CommitNew(res.Candidate, local.Hash(), 1000); err != nil {
+					b.Fatal(err)
+				}
+			}
+			if _, err := ratchet.Receive(make([]byte, 2048), nil, res.Reply, 1000); err != nil {
+				b.Fatal(err)
+			}
+
+			sender, route := preparedTestSenderWithConfig(b, PreparedRouteSenderConfig{
+				Ratchet: ratchet,
+				NextID:  func() (uint32, error) { return 1, nil },
+			}, func(context.Context, dataplanetunnel.CircuitToken, dataplanetunnel.Block) error {
+				return nil
+			})
+			route.KeyData = key[:]
+			route.LocalLeaseSet = nil
+			if err := sender.InstallRoute(route); err != nil {
+				b.Fatal(err)
+			}
+			payload := make([]byte, workload.size)
+			payload[0] = 1 // Non-zero SendStreamID (non-SYN streaming packet)
+			delivery := dataplanestreamingtunnel.Delivery{
+				From: route.Owner, To: route.Remote, Protocol: dataplanestreamingtunnel.ProtocolStreaming,
+				Payload: payload,
+			}
+			b.ReportAllocs()
+			b.SetBytes(int64(workload.size))
+			b.ResetTimer()
+			var sent int
+			for b.Loop() {
+				if sent > 0 && sent%30000 == 0 {
+					b.StopTimer()
+					ratchet.RetirePeer(route.Remote)
+					nsPkt, err := ratchet.Encrypt(make([]byte, 2048), route.Remote, key[:], uint16(foundation.CryptoX25519), nil, 1000)
+					if err != nil {
+						b.Fatal(err)
+					}
+					res, err := receiver.Receive(make([]byte, 2048), make([]byte, 2048), nsPkt, 1000)
+					if err != nil {
+						b.Fatal(err)
+					}
+					if res.Candidate != nil {
+						if _, err := receiver.CommitNew(res.Candidate, local.Hash(), 1000); err != nil {
+							b.Fatal(err)
+						}
+					}
+					if _, err := ratchet.Receive(make([]byte, 2048), nil, res.Reply, 1000); err != nil {
+						b.Fatal(err)
+					}
+					b.StartTimer()
+				}
+				sent++
+				if err := sender.SendTunnel(b.Context(), delivery); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
 func BenchmarkPreparedSenderScratchReuse(b *testing.B) {
 	for _, workload := range []struct {
 		name  string

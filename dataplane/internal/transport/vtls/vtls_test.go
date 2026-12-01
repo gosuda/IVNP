@@ -657,7 +657,7 @@ func TestVTLSWriteShutdownVsFailLoopAndClose(t *testing.T) {
 	wg.Wait()
 	_ = sess.Close()
 
-	if queued := len(sess.writeQueue); queued != 0 {
+	if queued := sess.writeQueueLen(); queued != 0 {
 		t.Fatalf("writeQueue has %d undrained items after shutdown", queued)
 	}
 }
@@ -815,5 +815,90 @@ func TestVTLSSpliceFallbackUnblocksOnContextCancel(t *testing.T) {
 	case <-done:
 	case <-time.After(3 * time.Second):
 		t.Fatal("spliceFallback did not unblock promptly after context cancellation")
+	}
+}
+
+func TestVTLSGrowableWriteQueueBackpressureCancelKeepsSessionAlive(t *testing.T) {
+	p1, p2 := net.Pipe()
+	defer p2.Close()
+	conn := &blockingFailConn{
+		Conn:    p1,
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+		failErr: nil,
+	}
+
+	var secretA, secretB [32]byte
+	_, _ = rand.Read(secretA[:])
+	_, _ = rand.Read(secretB[:])
+	cli, err := newSession(conn, veil.CipherSuiteAES128GCM, secretA, secretB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+	srv, err := newSession(p2, veil.CipherSuiteAES128GCM, secretB, secretA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	// Trigger writeLoop into blocked conn.Write.
+	if err := cli.WriteFrame(FrameI2NP, []byte("first")); err != nil {
+		t.Fatalf("first WriteFrame: %v", err)
+	}
+	<-conn.started
+
+	// Fill growable ring all the way from 16 up to writeQueueCapacity (512).
+	for i := range writeQueueCapacity {
+		payload := []byte{byte(i), byte(i >> 8)}
+		if err := cli.WriteFrame(FrameI2NP, payload); err != nil {
+			t.Fatalf("enqueue %d: %v", i, err)
+		}
+	}
+	if got := cli.writeQueueLen(); got != writeQueueCapacity {
+		t.Fatalf("writeQueueLen = %d, want %d", got, writeQueueCapacity)
+	}
+
+	// One more frame with a canceled context must fail cleanly without closing the session.
+	cancelCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := cli.WriteFrameContext(cancelCtx, FrameI2NP, []byte("overflow")); !errors.Is(err, context.Canceled) {
+		t.Fatalf("overflow WriteFrameContext = %v, want context.Canceled", err)
+	}
+	if cli.closed.Load() {
+		t.Fatal("backpressure cancellation closed healthy VTLS session")
+	}
+}
+
+type discardVTLSConn struct{}
+
+func (discardVTLSConn) Read([]byte) (int, error)         { return 0, io.EOF }
+func (discardVTLSConn) Write(p []byte) (int, error)      { return len(p), nil }
+func (discardVTLSConn) Close() error                     { return nil }
+func (discardVTLSConn) LocalAddr() net.Addr              { return &net.TCPAddr{} }
+func (discardVTLSConn) RemoteAddr() net.Addr             { return &net.TCPAddr{} }
+func (discardVTLSConn) SetDeadline(time.Time) error      { return nil }
+func (discardVTLSConn) SetReadDeadline(time.Time) error  { return nil }
+func (discardVTLSConn) SetWriteDeadline(time.Time) error { return nil }
+
+func BenchmarkVTLSWriteFramePartsContext(b *testing.B) {
+	var secret [32]byte
+	for i := range secret {
+		secret[i] = byte(i + 1)
+	}
+	sess, err := newSession(discardVTLSConn{}, veil.CipherSuiteAES128GCM, secret, secret)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer sess.Close()
+	hdr := make([]byte, 9)
+	payload := make([]byte, 1024)
+	ctx := context.Background()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if err := sess.WriteFramePartsContext(ctx, FrameI2NP, hdr, payload); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

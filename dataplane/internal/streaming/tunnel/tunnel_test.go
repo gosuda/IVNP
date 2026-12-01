@@ -948,9 +948,9 @@ func TestTunnelNetworkAcceptsJavaOfflineSignedSynchronizeReply(t *testing.T) {
 	if err = client.HandleDelivery(context.Background(), delivery); err != nil {
 		t.Fatal(err)
 	}
-	if connection.remoteID != 2 || connection.peerSigningType != foundation.SigningEdDSASHA512Ed25519 ||
-		!bytes.Equal(connection.peerSigningPublic, transientPublic) {
-		t.Fatalf("offline SYN reply established remote=%d signing=%d key=%x", connection.remoteID, connection.peerSigningType, connection.peerSigningPublic)
+	if connection.remoteID != 2 || connection.coldState.peerSigningType != foundation.SigningEdDSASHA512Ed25519 ||
+		!bytes.Equal(connection.coldState.peerSigningPublic, transientPublic) {
+		t.Fatalf("offline SYN reply established remote=%d signing=%d key=%x", connection.remoteID, connection.coldState.peerSigningType, connection.coldState.peerSigningPublic)
 	}
 	response := make([]byte, len(responsePayload))
 	if _, err = io.ReadFull(connection, response); err != nil || !bytes.Equal(response, responsePayload) {
@@ -965,21 +965,25 @@ func TestTunnelNetworkAcceptsJavaOfflineSignedSynchronizeReply(t *testing.T) {
 func TestTunnelReliabilityKarnFastRetransmitAndNACKs(t *testing.T) {
 	network := &TunnelNetwork{retransmit: time.Second, maxRetries: 4, readCapacity: 1}
 	connection := network.newConn(1, 2, foundation.Hash{1}, foundation.Identity{}, 1, 2, true)
-	now := time.Now()
+	defer connection.abort(false)
+	now := network.now()
 
-	connection.pending[1] = pendingPacket{wire: []byte{1}, sent: now.Add(-100 * time.Millisecond), retransmitted: true}
+	w1, l1 := leaseWire([]byte{1})
+	connection.putPendingLocked(1, uint16(len(w1)), l1, now-int64(100*time.Millisecond), true)
 	connection.acknowledgeLocked(1, nil, now)
 	if got, want := connection.rto.RTO(), time.Second; got != want {
 		t.Fatalf("Karn changed RTO after retransmitted packet: got %v, want %v", got, want)
 	}
-	connection.pending[2] = pendingPacket{wire: []byte{2}, sent: now.Add(-200 * time.Millisecond)}
+	w2, l2 := leaseWire([]byte{2})
+	connection.putPendingLocked(2, uint16(len(w2)), l2, now-int64(200*time.Millisecond), false)
 	connection.acknowledgeLocked(2, nil, now)
 	if got, want := connection.rto.RTO(), 600*time.Millisecond; got != want {
 		t.Fatalf("RTO sample = %v, want %v", got, want)
 	}
 
 	connection.congestion = dataplanestreaming.NewCongestionWindow(dataplanestreaming.MinWindow)
-	connection.pending[3] = pendingPacket{wire: []byte{3}, sent: now}
+	w3, l3 := leaseWire([]byte{3})
+	connection.putPendingLocked(3, uint16(len(w3)), l3, now, false)
 	nack := []byte{0, 0, 0, 3}
 	for range 2 {
 		if retransmit := connection.acknowledgeLocked(4, nack, now); len(retransmit) != 0 {
@@ -990,6 +994,9 @@ func TestTunnelReliabilityKarnFastRetransmitAndNACKs(t *testing.T) {
 	if len(retransmit) != 1 || retransmit[0].wire[0] != 3 {
 		t.Fatalf("fast retransmit = %v, want packet 3", retransmit)
 	}
+	for _, r := range retransmit {
+		r.lease.release()
+	}
 	for range 12 {
 		if retransmit := connection.acknowledgeLocked(4, nack, now); len(retransmit) != 0 {
 			t.Fatal("repeated loss reports retransmitted an already retried packet")
@@ -999,18 +1006,22 @@ func TestTunnelReliabilityKarnFastRetransmitAndNACKs(t *testing.T) {
 		t.Fatalf("fast retransmit window = %d, want %d", got, dataplanestreaming.MinWindow)
 	}
 	connection.congestion = dataplanestreaming.NewCongestionWindow(16)
-	connection.pending[5] = pendingPacket{wire: []byte{5}, sent: now}
+	w5, l5 := leaseWire([]byte{5})
+	connection.putPendingLocked(5, uint16(len(w5)), l5, now, false)
 	nack5 := []byte{0, 0, 0, 5}
 	for range 3 {
-		_ = connection.acknowledgeLocked(6, nack5, now)
+		for _, r := range connection.acknowledgeLocked(6, nack5, now) {
+			r.lease.release()
+		}
 	}
 	if got, want := connection.congestion.Window(), uint16(8); got != want {
 		t.Fatalf("high-window fast retransmit window = %d, want %d", got, want)
 	}
 
 	connection.expect = 1
-	connection.reordered[3] = receivedPacket{payload: []byte("late")}
-	through, nacks := connection.acknowledgmentsLocked()
+	connection.putReorderedLocked(3, []byte("late"), false)
+	var nackBuf [255 * 4]byte
+	through, nacks := connection.acknowledgmentsLocked(nackBuf[:])
 	if through != 3 {
 		t.Fatalf("ACK through = %d, want highest received packet 3", through)
 	}
@@ -1155,24 +1166,25 @@ func (f *streamFabric) SendTunnel(ctx context.Context, delivery Delivery) error 
 func TestTunnelHandshakeClearsPreRTTPacingAndPacesFromSRTT(t *testing.T) {
 	network := &TunnelNetwork{retransmit: time.Second, maxRetries: 4, readCapacity: 1}
 	connection := network.newConn(1, 2, foundation.Hash{1}, foundation.Identity{}, 1, 2, true)
-	now := time.Now()
+	defer connection.abort(false)
+	now := network.now()
 
-	connection.synchronize = []byte{1}
-	connection.syncSent = now.Add(-5 * time.Millisecond)
-	connection.syncRetries = 1
-	connection.nextPaced = now.Add(10 * time.Millisecond)
+	connection.coldState.synchronize = []byte{1}
+	connection.coldState.syncSentNano = now - int64(5*time.Millisecond)
+	connection.coldState.syncRetries = 1
+	connection.nextPacedNano = now + int64(10*time.Millisecond)
 
-	connection.rto.Observe(now.Sub(connection.syncSent))
+	connection.rto.Observe(time.Duration(now - connection.coldState.syncSentNano))
 	connection.releaseSynchronizeLocked()
-	if !connection.nextPaced.IsZero() {
-		t.Fatalf("nextPaced after handshake = %v, want zero", connection.nextPaced)
+	if connection.nextPacedNano != 0 {
+		t.Fatalf("nextPacedNano after handshake = %d, want 0", connection.nextPacedNano)
 	}
 	if srtt := connection.rto.SRTT(); srtt <= 0 || srtt > 50*time.Millisecond {
 		t.Fatalf("SRTT after handshake = %v, want observed ~5ms sample", srtt)
 	}
 	connection.advancePace(now)
 	wantInterval := connection.rto.SRTT() / (time.Duration(connection.congestion.Window()) * 8)
-	if interval := connection.nextPaced.Sub(now); interval != wantInterval {
+	if interval := time.Duration(connection.nextPacedNano - now); interval != wantInterval {
 		t.Fatalf("post-handshake pacing interval = %v, want %v", interval, wantInterval)
 	}
 }
@@ -1216,10 +1228,11 @@ func TestWriteClampsPayloadWhenNACKsReachPeerMaxPayloadSize(t *testing.T) {
 	defer network.Close()
 
 	connection := network.newConn(1, 2, foundation.Hash{1}, foundation.Identity{}, 1, 2, true)
+	defer connection.abort(false)
 	connection.peerMaxPayloadSize = minPeerMaxPayloadSize // 512 bytes
 	connection.expect = 1
 	// Populate a 128-packet gap so acknowledgmentsLocked() produces 512 bytes of NACKs.
-	connection.reordered[1+dataplanestreaming.MaxWindow] = receivedPacket{payload: []byte("tail")}
+	connection.putReorderedLocked(1+dataplanestreaming.MaxWindow, []byte("tail"), false)
 	connection.congestion = dataplanestreaming.NewCongestionWindow(dataplanestreaming.MaxWindow)
 
 	payload := bytes.Repeat([]byte{'A'}, 4096)

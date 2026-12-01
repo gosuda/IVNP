@@ -14,6 +14,7 @@ import (
 
 	dataplanessu2 "gosuda.org/ivnp/dataplane/internal/transport/ssu2"
 	"gosuda.org/ivnp/foundation"
+	"gosuda.org/ivnp/internal/pool"
 	"gosuda.org/ivnp/observability"
 )
 
@@ -516,17 +517,15 @@ func TestSSU2KeepaliveRetransmitPreservesImmediateACK(t *testing.T) {
 		receiveID:  0x8877665544332211,
 		send:       sender,
 		nextPacket: 2,
-		rto:        100 * time.Millisecond,
-		sent: map[uint32]*ssu2SentPacket{
-			1: {
-				payload:             []byte{dataplanessu2.BlockPadding, 0, 5, 0, 0, 0, 0, 0},
-				sentAt:              now.Add(-time.Second),
-				attempts:            1,
-				latestPacket:        1,
-				requestImmediateACK: true,
-			},
-		},
 	}
+	session.initReliability(ssu2MaximumNetworkMTU)
+	session.sendMu.Lock()
+	session.rto = 100 * time.Millisecond
+	slotIdx := session.retainPayload([]byte{dataplanessu2.BlockPadding, 0, 5, 0, 0, 0, 0, 0}, now.Add(-time.Second))
+	session.sentSlots[slotIdx].attempts = 1
+	session.sentSlots[slotIdx].flags = ssu2SentFlagRequestImmediateACK
+	session.recordSentPacketNumberLocked(slotIdx, 1)
+	session.sendMu.Unlock()
 	session.setRemote(captureConn.LocalAddr().(*net.UDPAddr))
 
 	expired, _ := mgr.retransmitAndNextDue(session, now)
@@ -566,4 +565,69 @@ func waitForCondition(t *testing.T, timeout time.Duration, condition func() bool
 		case <-ticker.C:
 		}
 	}
+}
+
+type noopConnectedUDPConn struct{}
+
+func (noopConnectedUDPConn) Read([]byte) (int, error)         { return 0, net.ErrClosed }
+func (noopConnectedUDPConn) Write(p []byte) (int, error)      { return len(p), nil }
+func (noopConnectedUDPConn) Close() error                     { return nil }
+func (noopConnectedUDPConn) LocalAddr() net.Addr              { return &net.UDPAddr{} }
+func (noopConnectedUDPConn) RemoteAddr() net.Addr             { return &net.UDPAddr{} }
+func (noopConnectedUDPConn) SetDeadline(time.Time) error      { return nil }
+func (noopConnectedUDPConn) SetReadDeadline(time.Time) error  { return nil }
+func (noopConnectedUDPConn) SetWriteDeadline(time.Time) error { return nil }
+
+func BenchmarkConnectedUDPSocketWriteAndRead(b *testing.B) {
+	now := time.Unix(1_750_000_000, 0)
+	sock, err := NewConnectedUDPSocket(ConnectedUDPSocketConfig{
+		MaxPeers: 16,
+		Now:      func() time.Time { return now },
+		DialUDP: func(netip.AddrPort) (net.Conn, error) {
+			return noopConnectedUDPConn{}, nil
+		},
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer sock.Close()
+
+	remote := netip.MustParseAddrPort("198.51.100.2:4433")
+	payload := make([]byte, 1200)
+	// Seed peer in snapshot (uses real peer that stays open; noop Read exits loop cleanly so inject directly).
+	peer := &connectedUDPPeer{remote: remote, conn: noopConnectedUDPConn{}}
+	sock.mu.Lock()
+	sock.peers[remote] = peer
+	sock.publishPeersLocked()
+	sock.mu.Unlock()
+
+	b.Run("WriteToUDPAddrPort", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			if _, err := sock.WriteToUDPAddrPort(payload, remote); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+
+	b.Run("ReadMsgUDPAddrPortWithDeadline", func(b *testing.B) {
+		if err := sock.SetReadDeadline(now.Add(time.Minute)); err != nil {
+			b.Fatal(err)
+		}
+		dst := make([]byte, 1500)
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			lease, ok := pool.AcquireLease(len(payload))
+			if !ok {
+				b.Fatal("AcquireLease failed")
+			}
+			sock.ingress <- connectedUDPPacket{lease: lease, remote: remote, n: len(payload)}
+			n, _, _, _, readErr := sock.ReadMsgUDPAddrPort(dst, nil)
+			if readErr != nil || n != len(payload) {
+				b.Fatalf("ReadMsgUDPAddrPort = (%d, %v)", n, readErr)
+			}
+		}
+	})
 }

@@ -5,6 +5,9 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
+	"reflect"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"gosuda.org/ivnp/cryptography"
@@ -223,14 +226,19 @@ func TestRatchetExistingSessionUsesNoiseLittleEndianNonce(t *testing.T) {
 	}
 	var tag [ratchetTagLen]byte
 	copy(tag[:], second)
-	entry, ok := b.inbound[tag]
-	if !ok || entry.n == 0 {
-		t.Fatalf("second message tag entry = %#v, found %t", entry, ok)
+	idx, ok := b.inbound.find(tagToUint64(tag))
+	if !ok {
+		t.Fatalf("second message tag not found")
+	}
+	_, _, entryN := unpackTagMeta(b.inbound.meta[idx])
+	entryKey := b.inbound.keys[idx]
+	if entryN == 0 {
+		t.Fatalf("second message tag entry n = 0, want > 0")
 	}
 	var nonce [cryptography.ChaChaNonceSize]byte
-	binary.LittleEndian.PutUint64(nonce[4:], uint64(entry.n))
+	binary.LittleEndian.PutUint64(nonce[4:], uint64(entryN))
 	plain := make([]byte, len(second)-ratchetTagLen-cryptography.ChaChaTagSize)
-	if _, err = cryptography.OpenChaCha20Poly1305To(plain, entry.key[:], nonce[:], second[ratchetTagLen:], second[:ratchetTagLen]); err != nil {
+	if _, err = cryptography.OpenChaCha20Poly1305To(plain, entryKey[:], nonce[:], second[ratchetTagLen:], second[:ratchetTagLen]); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -514,7 +522,7 @@ func TestRatchetReleasesSupersededDHPrivateKeys(t *testing.T) {
 				t.Fatalf("superseded DH key remains usable: %v", err)
 			}
 		}
-		previous = a.sessions[bPeer].forwardDH.localKey
+		previous = a.sessions[bPeer].dh.forward.localKey
 		if _, err := b.Receive(make([]byte, 256), nil, forward, now); err != nil {
 			t.Fatal(err)
 		}
@@ -526,7 +534,7 @@ func TestRatchetReleasesSupersededDHPrivateKeys(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	reverseKey := b.sessions[bInboundPeer].reverseDH.localKey
+	reverseKey := b.sessions[bInboundPeer].dh.reverse.localKey
 	a.ReleaseSensitive()
 	b.ReleaseSensitive()
 	for _, key := range []*cryptography.X25519PrivateKey{previous, reverseKey} {
@@ -681,11 +689,11 @@ func TestRatchetUsesFinalTagSetBeforeRequiringNewSession(t *testing.T) {
 	}
 	// Retain matching keys/chains while advancing to the last key-ID boundary.
 	a.sessions[bPeer].outbound.id = 65534
-	a.sessions[bPeer].forwardDH.localKeyID = 32767
-	a.sessions[bPeer].forwardDH.remoteKeyID = 32766
+	a.sessions[bPeer].dh.forward.localKeyID = 32767
+	a.sessions[bPeer].dh.forward.remoteKeyID = 32766
 	b.sessions[bInboundPeer].inbound.id = 65534
-	b.sessions[bInboundPeer].reverseDH.remoteKeyID = 32767
-	b.sessions[bInboundPeer].reverseDH.localKeyID = 32766
+	b.sessions[bInboundPeer].dh.reverse.remoteKeyID = 32767
+	b.sessions[bInboundPeer].dh.reverse.localKeyID = 32766
 	forward, err = a.EncryptExisting(make([]byte, 256), bPeer, nil, RatchetOptions{RequestDH: true}, now+1)
 	if err != nil {
 		t.Fatal(err)
@@ -723,7 +731,7 @@ func TestRatchetForwardNextKeyCapacityFailureIsAtomic(t *testing.T) {
 		t.Fatal(err)
 	}
 	b.mu.Lock()
-	b.config.MaxInboundTags = len(b.inbound)
+	b.config.MaxInboundTags = b.inbound.len()
 	b.mu.Unlock()
 	if _, err = b.Receive(make([]byte, 256), make([]byte, 1), forward, now+1); !errors.Is(err, ErrRatchetTagExhausted) {
 		t.Fatalf("capacity-saturated forward NextKey = %v", err)
@@ -750,7 +758,7 @@ func TestRatchetReverseKeyDoesNotConsumeInboundCapacity(t *testing.T) {
 		t.Fatal(err)
 	}
 	a.mu.Lock()
-	a.config.MaxInboundTags = len(a.inbound)
+	a.config.MaxInboundTags = a.inbound.len()
 	a.mu.Unlock()
 	if _, err = a.Receive(make([]byte, 256), nil, reverse, now+2); err != nil {
 		t.Fatalf("reverse NextKey at inbound capacity: %v", err)
@@ -1327,5 +1335,571 @@ func TestRatchetEncryptExistingShortDstDoesNotConsumeTag(t *testing.T) {
 	}
 	if string(got.Payload) != string(payload) {
 		t.Fatalf("Receive payload = %q, want %q", got.Payload, payload)
+	}
+}
+
+func TestRatchetReceiveIntoInlineAndOverflowACKs(t *testing.T) {
+	a, b, aPeer, bPeer, now := ratchetPair(t)
+	defer a.ReleaseSensitive()
+	defer b.ReleaseSensitive()
+	establishRatchet(t, a, b, aPeer, bPeer, now)
+
+	inlineACKs := []ACK{{0, 1}, {0, 2}, {0, 3}, {0, 4}}
+	packet, err := a.EncryptExisting(make([]byte, 512), bPeer, clove("inline"), RatchetOptions{ACKs: inlineACKs, ACKRequest: true}, now+1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var res RatchetResult
+	if err := b.ReceiveInto(&res, make([]byte, 512), make([]byte, 512), packet, now+1); err != nil {
+		t.Fatal(err)
+	}
+	if len(res.ACKs) != 4 || len(res.ACKRequests) != 1 || !res.ReplyRequested {
+		t.Fatalf("inline ReceiveInto = ACKs:%v ACKRequests:%v ReplyRequested:%t", res.ACKs, res.ACKRequests, res.ReplyRequested)
+	}
+	for i, want := range inlineACKs {
+		if res.ACKs[i] != want {
+			t.Fatalf("inline ACK[%d] = %v, want %v", i, res.ACKs[i], want)
+		}
+	}
+
+	overflowACKs := []ACK{{0, 1}, {0, 2}, {0, 3}, {0, 4}, {0, 5}, {0, 6}}
+	packet, err = a.EncryptExisting(make([]byte, 512), bPeer, clove("overflow"), RatchetOptions{ACKs: overflowACKs}, now+2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.ReceiveInto(&res, make([]byte, 512), make([]byte, 512), packet, now+2); err != nil {
+		t.Fatal(err)
+	}
+	if len(res.ACKs) != 6 || len(res.ACKRequests) != 0 {
+		t.Fatalf("overflow ReceiveInto = ACKs:%v ACKRequests:%v", res.ACKs, res.ACKRequests)
+	}
+	for i, want := range overflowACKs {
+		if res.ACKs[i] != want {
+			t.Fatalf("overflow ACK[%d] = %v, want %v", i, res.ACKs[i], want)
+		}
+	}
+}
+
+// +checklocksignore
+func TestRatchetSessionHotColdSplit(t *testing.T) {
+	hotSize := reflect.TypeOf(session{}).Size()
+	coldSize := reflect.TypeOf(sessionDH{}).Size()
+	if hotSize > 96 {
+		t.Fatalf("hot session size = %d bytes, want <= 96", hotSize)
+	}
+	if coldSize < 160 {
+		t.Fatalf("cold sessionDH size = %d bytes, unexpected layout", coldSize)
+	}
+
+	a, b, aPeer, bPeer, now := ratchetPair(t)
+	defer a.ReleaseSensitive()
+	defer b.ReleaseSensitive()
+	bInboundPeer := establishRatchet(t, a, b, aPeer, bPeer, now)
+
+	// Freshly established sessions must keep cold DH state nil.
+	if a.sessions[bPeer].dh != nil || b.sessions[bInboundPeer].dh != nil {
+		t.Fatal("newly established session eagerly allocated cold sessionDH")
+	}
+
+	// Steady-state Existing Session messages must not allocate cold DH state.
+	pkt, err := a.EncryptExisting(make([]byte, 256), bPeer, clove("hot"), RatchetOptions{}, now+1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.Receive(make([]byte, 256), nil, pkt, now+1); err != nil {
+		t.Fatal(err)
+	}
+	if a.sessions[bPeer].dh != nil || b.sessions[bInboundPeer].dh != nil {
+		t.Fatal("steady-state Existing Session allocated cold sessionDH")
+	}
+
+	// Triggering DH lazily allocates cold state on both peers.
+	fwd, err := a.EncryptExisting(make([]byte, 256), bPeer, clove("dh"), RatchetOptions{RequestDH: true}, now+2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.sessions[bPeer].dh == nil {
+		t.Fatal("RequestDH did not lazily allocate sessionDH on sender")
+	}
+	if _, err := b.Receive(make([]byte, 256), nil, fwd, now+2); err != nil {
+		t.Fatal(err)
+	}
+	if b.sessions[bInboundPeer].dh == nil {
+		t.Fatal("incoming forward NextKey did not lazily allocate sessionDH on receiver")
+	}
+}
+
+// +checklocksignore
+func TestRatchetCloseConcurrentWithReceiveNew(t *testing.T) {
+	for _, cryptoType := range []uint16{4, 7} {
+		// +checklocksignore
+		t.Run(string(rune('0'+cryptoType)), func(t *testing.T) {
+			senderLocal, err := foundation.GenerateLocalDestination()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer senderLocal.ReleaseSensitive()
+			receiverLocal, err := foundation.GenerateLocalDestination()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer receiverLocal.ReleaseSensitive()
+
+			sender, err := NewRatchetManager(senderLocal, RatchetConfig{MaxSessions: 64})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer sender.ReleaseSensitive()
+			receiver, err := NewRatchetManager(receiverLocal, RatchetConfig{CryptoTypes: []uint16{cryptoType}, MaxReplays: 4096})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			const now = uint64(1_800_000_000_000)
+			const workers = 8
+			const perWorker = 16
+			pub := receiverLocal.X25519Public()
+			packets := make([][][]byte, workers)
+			for w := range workers {
+				packets[w] = make([][]byte, perWorker)
+				for i := range perWorker {
+					pkt, encErr := sender.EncryptUnbound(make([]byte, 4096), pub[:], cryptoType, clove("race-ns"), now)
+					if encErr != nil {
+						t.Fatal(encErr)
+					}
+					packets[w][i] = pkt
+				}
+			}
+
+			start := make(chan struct{})
+			var wg sync.WaitGroup
+			for w := range workers {
+				wg.Add(1)
+				go func(worker int) {
+					defer wg.Done()
+					var dst, reply [4096]byte
+					<-start
+					for _, pkt := range packets[worker] {
+						res, recErr := receiver.Receive(dst[:], reply[:], pkt, now)
+						if res.Candidate != nil {
+							res.Candidate.Discard()
+						}
+						if recErr != nil && !errors.Is(recErr, ErrRatchetClosed) {
+							t.Errorf("unexpected Receive error during Close: %v", recErr)
+							return
+						}
+					}
+				}(w)
+			}
+
+			close(start)
+			receiver.ReleaseSensitive()
+			wg.Wait()
+
+			if receiver.private != ([32]byte{}) {
+				t.Fatal("ReleaseSensitive left non-zero static private key")
+			}
+			if receiver.inFlight != 0 {
+				t.Fatalf("inFlight = %d after ReleaseSensitive + drain, want 0", receiver.inFlight)
+			}
+		})
+	}
+}
+
+// +checklocksignore
+func TestRatchetCloseConcurrentWithReceiveExisting(t *testing.T) {
+	const total = 64
+	a, b, aPeer, bPeer, now := windowRatchetPair(t, RatchetConfig{TagLookahead: total, InitialTagWindow: total, MaxInboundTags: total * 4}, nil)
+	establishRatchet(t, a, b, aPeer, bPeer, now)
+	packets := windowPackets(t, a, bPeer, total, now+1)
+
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for w := range 4 {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			var dst [256]byte
+			<-start
+			for i := worker; i < len(packets); i += 4 {
+				_, err := b.Receive(dst[:], nil, packets[i], now+1)
+				if err != nil && !errors.Is(err, ErrRatchetClosed) && !errors.Is(err, ErrRatchetExpired) && !errors.Is(err, ErrRatchet) {
+					t.Errorf("unexpected Receive existing error during Close: %v", err)
+					return
+				}
+			}
+		}(w)
+	}
+	close(start)
+	b.ReleaseSensitive()
+	wg.Wait()
+
+	if b.private != ([32]byte{}) {
+		t.Fatal("ReleaseSensitive left non-zero static private key")
+	}
+}
+
+func TestRatchetConcurrentDuplicateNewSessionReplay(t *testing.T) {
+	a, b, _, bPeer, now := ratchetPair(t)
+	defer a.ReleaseSensitive()
+	defer b.ReleaseSensitive()
+
+	packet, err := a.Encrypt(make([]byte, 2048), bPeer, ratchetPublic(t, b), 4, clove("dup-race"), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const workers = 16
+	start := make(chan struct{})
+	var succeeded atomic.Int32
+	var replays atomic.Int32
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			var dst, reply [2048]byte
+			<-start
+			res, recErr := b.Receive(dst[:], reply[:], packet, now)
+			if res.Candidate != nil {
+				res.Candidate.Discard()
+			}
+			switch {
+			case recErr == nil:
+				succeeded.Add(1)
+			case errors.Is(recErr, ErrRatchetReplay):
+				replays.Add(1)
+			default:
+				t.Errorf("unexpected error on concurrent duplicate New Session: %v", recErr)
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+
+	if succeeded.Load() != 1 || replays.Load() != workers-1 {
+		t.Fatalf("duplicate New Session race: succeeded=%d replays=%d, want 1 and %d", succeeded.Load(), replays.Load(), workers-1)
+	}
+}
+
+func TestRatchetConcurrentEncryptReceiveAndRetirePeer(t *testing.T) {
+	const window = 64
+	a, b, aPeer, bPeer, now := windowRatchetPair(t, RatchetConfig{TagLookahead: window, InitialTagWindow: window, MaxInboundTags: window * 8}, nil)
+	bInboundPeer := establishRatchet(t, a, b, aPeer, bPeer, now)
+
+	// Concurrently encrypt 64 packets on the same session and receive them out-of-order across workers.
+	const count = 64
+	packets := make([][]byte, count)
+	var encWG sync.WaitGroup
+	for w := range 4 {
+		encWG.Add(1)
+		go func(worker int) {
+			defer encWG.Done()
+			var plain [256]byte
+			for i := worker; i < count; i += 4 {
+				pkt, encErr := a.EncryptExistingWithScratch(make([]byte, 256), plain[:], bPeer, clove("concurrent"), RatchetOptions{}, now+1)
+				if encErr != nil {
+					t.Errorf("concurrent encrypt %d: %v", i, encErr)
+					return
+				}
+				packets[i] = pkt
+			}
+		}(w)
+	}
+	encWG.Wait()
+
+	// Receive first half concurrently without retiring: every packet must succeed.
+	var recWG sync.WaitGroup
+	for w := range 4 {
+		recWG.Add(1)
+		go func(worker int) {
+			defer recWG.Done()
+			var dst [256]byte
+			for i := worker; i < count/2; i += 4 {
+				got, recErr := b.Receive(dst[:], nil, packets[i], now+1)
+				if recErr != nil || string(got.Payload) != string(clove("concurrent")) {
+					t.Errorf("concurrent receive %d: payload=%q err=%v", i, got.Payload, recErr)
+					return
+				}
+			}
+		}(w)
+	}
+	recWG.Wait()
+
+	// Receive second half while RetirePeer runs concurrently: verifies (setID, gen) handle invalidation.
+	start := make(chan struct{})
+	for w := range 4 {
+		recWG.Add(1)
+		go func(worker int) {
+			defer recWG.Done()
+			var dst [256]byte
+			<-start
+			for i := count/2 + worker; i < count; i += 4 {
+				got, recErr := b.Receive(dst[:], nil, packets[i], now+1)
+				if recErr == nil && string(got.Payload) != string(clove("concurrent")) {
+					t.Errorf("concurrent receive during RetirePeer %d: payload=%q", i, got.Payload)
+					return
+				}
+				if errors.Is(recErr, ErrRatchetClosed) {
+					t.Errorf("unexpected closed error during RetirePeer %d: %v", i, recErr)
+					return
+				}
+			}
+		}(w)
+	}
+	close(start)
+	b.RetirePeer(bInboundPeer)
+	recWG.Wait()
+}
+
+func BenchmarkRatchetReceiveIntoWithACKs(b *testing.B) {
+	a, receiver, aPeer, bPeer, now := ratchetPair(b)
+	defer a.ReleaseSensitive()
+	defer receiver.ReleaseSensitive()
+	receiverPeer := establishRatchet(b, a, receiver, aPeer, bPeer, now)
+	payload := []byte{ratchetGarlicClove, 0, 1, 9}
+	var encrypted, plain, received, reply [256]byte
+	var result RatchetResult
+	opts := RatchetOptions{ACKs: []ACK{{0, 1}, {0, 2}}, ACKRequest: true}
+	for index := uint64(1); index <= 64; index++ {
+		packet, err := a.EncryptExistingWithScratch(encrypted[:], plain[:], bPeer, payload, opts, now+index)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if err = receiver.ReceiveInto(&result, received[:], reply[:], packet, now+index); err != nil {
+			b.Fatal(err)
+		}
+	}
+	state := ratchetBenchmarkState{
+		sender:       a,
+		receiver:     receiver,
+		senderPeer:   bPeer,
+		receiverPeer: receiverPeer,
+		payload:      payload,
+		encrypted:    &encrypted,
+		plain:        &plain,
+		received:     &received,
+		reply:        &reply,
+		now:          now,
+		offset:       65,
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		if state.offset%4000 == 0 {
+			b.StopTimer()
+			state.rekey(b)
+			b.StartTimer()
+		}
+		packet, err := state.sender.EncryptExistingWithScratch(state.encrypted[:], state.plain[:], state.senderPeer, state.payload, opts, state.now+state.offset)
+		if err == nil {
+			err = state.receiver.ReceiveInto(&result, state.received[:], state.reply[:], packet, state.now+state.offset)
+		}
+		if err != nil {
+			b.Fatal(err)
+		}
+		state.offset++
+	}
+}
+
+func BenchmarkRatchetExistingParallel(b *testing.B) {
+	hubLocal, err := foundation.GenerateLocalDestination()
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer hubLocal.ReleaseSensitive()
+	hub, err := NewRatchetManager(hubLocal, RatchetConfig{MaxSessions: 64, TagLookahead: 512, InitialTagWindow: 64, MaxInboundTags: 65536})
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer hub.ReleaseSensitive()
+
+	type peerPair struct {
+		remote  *RatchetManager
+		hubPeer foundation.Hash
+		remPeer foundation.Hash
+		mu      sync.Mutex
+		offset  uint64
+	}
+	const peerCount = 16
+	const now = uint64(1_800_000_000_000)
+	pairs := make([]*peerPair, peerCount)
+	hubPub := hubLocal.X25519Public()
+	for i := range peerCount {
+		remLocal, genErr := foundation.GenerateLocalDestination()
+		if genErr != nil {
+			b.Fatal(genErr)
+		}
+		defer remLocal.ReleaseSensitive()
+		remMgr, mgrErr := NewRatchetManager(remLocal, RatchetConfig{MaxSessions: 4, TagLookahead: 512, InitialTagWindow: 64, MaxInboundTags: 4096})
+		if mgrErr != nil {
+			b.Fatal(mgrErr)
+		}
+		defer remMgr.ReleaseSensitive()
+		ns, encErr := remMgr.Encrypt(make([]byte, 2048), hubLocal.Hash(), hubPub[:], 4, nil, now)
+		if encErr != nil {
+			b.Fatal(encErr)
+		}
+		got, recErr := hub.Receive(make([]byte, 2048), make([]byte, 2048), ns, now)
+		if recErr != nil {
+			b.Fatal(recErr)
+		}
+		if _, cErr := hub.CommitNewSession(got.Candidate, got.Peer, now); cErr != nil {
+			b.Fatal(cErr)
+		}
+		if _, repErr := remMgr.Receive(make([]byte, 2048), make([]byte, 1), got.Reply, now); repErr != nil {
+			b.Fatal(repErr)
+		}
+		pairs[i] = &peerPair{
+			remote:  remMgr,
+			hubPeer: got.Peer,
+			remPeer: hubLocal.Hash(),
+			offset:  1,
+		}
+	}
+
+	payload := make([]byte, 1024+3)
+	payload[0] = ratchetGarlicClove
+	binary.BigEndian.PutUint16(payload[1:3], 1024)
+	var workerID atomic.Uint64
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		idx := int((workerID.Add(1) - 1) % peerCount)
+		pair := pairs[idx]
+		var dst, plain, recv [2048]byte
+		var res RatchetResult
+		for pb.Next() {
+			pair.mu.Lock()
+			if pair.offset%4000 == 0 {
+				fwd, fErr := hub.EncryptExistingWithScratch(dst[:], plain[:], pair.hubPeer, nil, RatchetOptions{RequestDH: true}, now+pair.offset)
+				if fErr == nil {
+					fErr = pair.remote.ReceiveInto(&res, recv[:], nil, fwd, now+pair.offset)
+				}
+				if fErr == nil {
+					rev, rErr := pair.remote.EncryptExistingWithScratch(dst[:], plain[:], pair.remPeer, nil, RatchetOptions{RequestDH: true}, now+pair.offset)
+					fErr = rErr
+					if fErr == nil {
+						fErr = hub.ReceiveInto(&res, recv[:], nil, rev, now+pair.offset)
+					}
+				}
+				if fErr == nil {
+					rev2, rErr := hub.EncryptExistingWithScratch(dst[:], plain[:], pair.hubPeer, nil, RatchetOptions{}, now+pair.offset)
+					fErr = rErr
+					if fErr == nil {
+						fErr = pair.remote.ReceiveInto(&res, recv[:], nil, rev2, now+pair.offset)
+					}
+				}
+				if fErr != nil {
+					pair.mu.Unlock()
+					b.Fatal(fErr)
+				}
+			}
+			ts := now + pair.offset
+			pkt, encErr := hub.EncryptExistingWithScratch(dst[:], plain[:], pair.hubPeer, payload, RatchetOptions{}, ts)
+			if encErr != nil {
+				pair.mu.Unlock()
+				b.Fatal(encErr)
+			}
+			if recErr := pair.remote.ReceiveInto(&res, recv[:], nil, pkt, ts); recErr != nil {
+				pair.mu.Unlock()
+				b.Fatal(recErr)
+			}
+			pktBack, encErr := pair.remote.EncryptExistingWithScratch(dst[:], plain[:], pair.remPeer, payload, RatchetOptions{}, ts)
+			if encErr != nil {
+				pair.mu.Unlock()
+				b.Fatal(encErr)
+			}
+			if recErr := hub.ReceiveInto(&res, recv[:], nil, pktBack, ts); recErr != nil {
+				pair.mu.Unlock()
+				b.Fatal(recErr)
+			}
+			pair.offset++
+			pair.mu.Unlock()
+		}
+	})
+}
+
+func BenchmarkRatchetReceiveNewParallel(b *testing.B) {
+	receiverLocal, err := foundation.GenerateLocalDestination()
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer receiverLocal.ReleaseSensitive()
+	senderLocal, err := foundation.GenerateLocalDestination()
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer senderLocal.ReleaseSensitive()
+	sender, err := NewRatchetManager(senderLocal, RatchetConfig{MaxSessions: 64})
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer sender.ReleaseSensitive()
+
+	const now = uint64(1_800_000_000_000)
+	pub := receiverLocal.X25519Public()
+	payload := clove("new-session-bench")
+
+	for _, tc := range []struct {
+		name       string
+		cryptoType uint16
+	}{
+		{"X25519", 4},
+		{"MLKEM1024", 7},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			receiver, recErr := NewRatchetManager(receiverLocal, RatchetConfig{
+				CryptoTypes: []uint16{tc.cryptoType},
+				MaxReplays:  1_000_000,
+			})
+			if recErr != nil {
+				b.Fatal(recErr)
+			}
+			defer receiver.ReleaseSensitive()
+
+			packets := make([][]byte, b.N)
+			var genIdx atomic.Int64
+			var genWG sync.WaitGroup
+			for range 8 {
+				genWG.Add(1)
+				go func() {
+					defer genWG.Done()
+					for {
+						i := int(genIdx.Add(1) - 1)
+						if i >= len(packets) {
+							return
+						}
+						pkt, encErr := sender.EncryptUnbound(make([]byte, 4096), pub[:], tc.cryptoType, payload, now)
+						if encErr != nil {
+							b.Error(encErr)
+							return
+						}
+						packets[i] = pkt
+					}
+				}()
+			}
+			genWG.Wait()
+			if b.Failed() {
+				return
+			}
+			var seq atomic.Int64
+			b.ReportAllocs()
+			b.ResetTimer()
+			b.RunParallel(func(pb *testing.PB) {
+				var dst, reply [4096]byte
+				for pb.Next() {
+					i := int(seq.Add(1) - 1)
+					if i >= len(packets) {
+						return
+					}
+					if _, err := receiver.Receive(dst[:], reply[:], packets[i], now); err != nil {
+						b.Error(err)
+						return
+					}
+				}
+			})
+		})
 	}
 }

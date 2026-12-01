@@ -105,7 +105,7 @@ func TestUnansweredHandshakeBoundsAndReleasesConnection(t *testing.T) {
 				if connection == nil {
 					t.Fatal("SYN never reached sender")
 				}
-				if !connection.isDone() || !connection.retryDue().IsZero() || len(connection.pending) != 0 || len(connection.synchronize) != 0 { // +checklocksignore
+				if !connection.isDone() || connection.retryDue() != 0 || connection.pendingCount != 0 || len(connection.coldState.synchronize) != 0 { // +checklocksignore
 					t.Fatal("failed handshake retained connection or retry packet ownership")
 				}
 				if network.Stats().Connections != 0 {
@@ -656,7 +656,7 @@ func TestTunnelNetworkCloseWithPendingAbortOnFailureDoesNotDeadlock(t *testing.T
 		// finishes it with net.ErrClosed outside outboundMu.
 		conn := network.newConn(101, 0, foundation.Hash{2}, foundation.Identity{}, 2, 80, true)
 		conn.mu.Lock()
-		conn.nextPaced = time.Now().Add(time.Minute)
+		conn.nextPacedNano = network.now() + int64(time.Minute)
 		conn.mu.Unlock()
 		result := network.acquireCompletion()
 		network.outbound <- sendRequest{

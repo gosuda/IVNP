@@ -2,6 +2,7 @@ package garlic
 
 import (
 	"crypto/aes"
+	"crypto/cipher"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
@@ -63,14 +64,6 @@ func encryptSessionBody(dst, ivMaterial, key, payload, deliveredTags []byte) ([]
 	if err != nil {
 		return nil, err
 	}
-	var previous [aes.BlockSize]byte
-	copy(previous[:], ivHash[:aes.BlockSize])
-	for offset := 0; offset < len(plain); offset += aes.BlockSize {
-		for i := range previous {
-			plain[offset+i] ^= previous[i]
-		}
-		block.Encrypt(plain[offset:offset+aes.BlockSize], plain[offset:offset+aes.BlockSize])
-		copy(previous[:], plain[offset:offset+aes.BlockSize])
-	}
+	cipher.NewCBCEncrypter(block, ivHash[:aes.BlockSize]).CryptBlocks(plain, plain)
 	return plain, nil
 }

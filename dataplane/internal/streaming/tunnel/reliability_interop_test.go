@@ -101,9 +101,11 @@ func TestTunnelNetworkPiggybackACKsDoNotSignalLoss(t *testing.T) {
 func TestTunnelFastRetransmitCountsNACKsAcrossACKProgress(t *testing.T) {
 	network := &TunnelNetwork{retransmit: time.Second, maxRetries: 4, readCapacity: 1}
 	connection := network.newConn(1, 2, foundation.Hash{1}, foundation.Identity{}, 1, 2, true)
-	now := time.Now()
+	defer connection.abort(false)
+	now := network.now()
 	for sequence := uint32(1); sequence <= 4; sequence++ {
-		connection.pending[sequence] = pendingPacket{wire: []byte{byte(sequence)}, sent: now}
+		wire, lease := leaseWire([]byte{byte(sequence)})
+		connection.putPendingLocked(sequence, uint16(len(wire)), lease, now, false)
 	}
 	nack := []byte{0, 0, 0, 1}
 	for through := uint32(2); through <= 4; through++ {
@@ -113,6 +115,9 @@ func TestTunnelFastRetransmitCountsNACKsAcrossACKProgress(t *testing.T) {
 		}
 		if through == 4 && (len(resend) != 1 || resend[0].wire[0] != 1) {
 			t.Fatalf("third NACK alongside advancing ACK = %v, want retransmit of packet 1", resend)
+		}
+		for _, r := range resend {
+			r.lease.release()
 		}
 	}
 }

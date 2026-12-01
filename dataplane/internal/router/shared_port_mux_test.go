@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"io"
 	"net"
+	"net/netip"
 	"strconv"
 	"testing"
 	"time"
@@ -770,5 +771,133 @@ func TestSharedPortMuxUDPMultiNetIDVQUICSSU2AndFallback(t *testing.T) {
 	}
 	if string(respBuf[:n]) != mockH3Resp {
 		t.Fatalf("shared-port UDP fallback got %q, want %q", string(respBuf[:n]), mockH3Resp)
+	}
+}
+
+func TestSharedPortMuxSingleVQUICAndSSU2DirectDeliver(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	now := time.Now().UTC()
+
+	mux := NewSharedPortMux(nil)
+	ep := Endpoint{Network: "udp4", Address: "127.0.0.1:0"}
+
+	// Single SSU2 route on a shared port must wire directDeliver and skip receiveFree batches.
+	sKey, err := veil.GenerateX25519Key()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sIntro [32]byte
+	_, _ = rand.Read(sIntro[:])
+	mgrSSU2, err := NewSSU2Manager(SSU2ManagerConfig{
+		Peers:                 newTransportTestPeers(),
+		StaticPrivate:         sKey.Bytes(),
+		IntroKey:              sIntro[:],
+		NetworkID:             2,
+		DisableIntroducers:    true,
+		DisableRelayGrants:    true,
+		DisablePeerTestHelper: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sockSSU2, err := mux.ListenUDPRoute(ctx, UDPPortRoute{
+		Endpoint:    ep,
+		ShareGroup:  "direct-ssu2-test",
+		Protocol:    UDPProtocolSSU2,
+		NetworkID:   2,
+		MatchPacket: mgrSSU2.MatchInboundPacket,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := sockSSU2.LocalAddr().(*net.UDPAddr).Port
+	locSSU2 := newVeilTestLocal(t, 2, []transportTestAddress{{
+		Transport: "SSU2",
+		Cost:      5,
+		Options: []transportTestOption{
+			{Key: "host", Value: "127.0.0.1"},
+			{Key: "i", Value: foundation.EncodeI2PBase64(sIntro[:])},
+			{Key: "port", Value: strconv.Itoa(port)},
+			{Key: "s", Value: foundation.EncodeI2PBase64(sKey.PublicKey().Bytes())},
+			{Key: "v", Value: "2"},
+		},
+	}}, now)
+	if err := mgrSSU2.Start(ctx, TransportBindings{
+		SSU2:      sockSSU2,
+		LocalInfo: locSSU2,
+		Clock:     WallClock{},
+		HandleI2NPContext: func(context.Context, foundation.Hash, foundation.I2NPMessage, uint64, bool) error {
+			return nil
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = mgrSSU2.Close(); _ = mgrSSU2.Wait() }()
+
+	mgrSSU2.mu.RLock()
+	hasDirect := mgrSSU2.directSocket != nil
+	hasReceiveFree := mgrSSU2.receiveFree != nil
+	mgrSSU2.mu.RUnlock()
+	if !hasDirect {
+		t.Fatal("SSU2Manager did not wire directDeliverUDPSocket on SharedPortMux")
+	}
+	if hasReceiveFree {
+		t.Fatal("SSU2Manager allocated receiveFree batches despite directDeliverUDPSocket")
+	}
+
+	// Single VQUIC route added to the same port must NOT spin up async Initial workers
+	// and must route Initial packets directly to snap.vquic[0].
+	vKey, err := veil.GenerateX25519Key()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sockVQUIC, err := mux.ListenUDPRoute(ctx, UDPPortRoute{
+		Endpoint:      ep,
+		ShareGroup:    "direct-ssu2-test",
+		Protocol:      UDPProtocolVQUIC,
+		NetworkID:     105,
+		StaticPrivate: vKey.Bytes(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sockVQUIC.Close()
+
+	sharedSock := sockVQUIC.(*sharedUDPSocket)
+	binding := sharedSock.binding
+	binding.vquicInitMu.RLock()
+	hasWorkers := binding.vquicInitCh != nil
+	binding.vquicInitMu.RUnlock()
+	if hasWorkers {
+		t.Fatal("single VQUIC route unexpectedly started multi-route Initial worker pool")
+	}
+	fakeInitial := make([]byte, dataplanevquic.MinInitialBytes)
+	fakeInitial[0] = 0xc0
+	fakeInitial[4] = 0x01 // QUIC v1
+	fakeInitial[5] = dataplanevquic.ConnIDLen
+	target, asyncInit := binding.dispatchDatagram(fakeInitial, netip.MustParseAddrPort("127.0.0.1:12345"))
+	if asyncInit || target != sharedSock {
+		t.Fatalf("single-VQUIC Initial dispatch = (target=%v, async=%t), want (single route, false)", target, asyncInit)
+	}
+}
+
+func BenchmarkSharedPortMuxSSU2OnlyDispatch(b *testing.B) {
+	route := &sharedUDPSocket{protocol: UDPProtocolSSU2}
+	binding := &sharedUDPBinding{}
+	binding.routesSnap.Store(&sharedUDPRouteSnapshot{
+		ssu2: []*sharedUDPSocket{route},
+	})
+	// Leading byte 0x40 mimics a QUIC Short Header to verify VQUIC path is skipped when len(snap.vquic)==0.
+	pkt := make([]byte, 1280)
+	pkt[0] = 0x40
+	remote := netip.MustParseAddrPort("198.51.100.1:12345")
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		target, asyncInit := binding.dispatchDatagram(pkt, remote)
+		if asyncInit || target != route {
+			b.Fatalf("unexpected dispatch: %v %t", target, asyncInit)
+		}
 	}
 }

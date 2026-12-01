@@ -46,19 +46,20 @@ func (m *SSU2Manager) finishRelayRequestLocked(nonce uint32, relay *ssu2RelayReq
 }
 
 func (m *SSU2Manager) expireIntroductions(now time.Time) {
+	nowNano := ssu2TimeNano(now)
 	m.mu.Lock()
 	for nonce, relay := range m.relayRequests {
-		if !now.Before(relay.expires) {
+		if nowNano >= relay.expiresNano {
 			m.finishRelayRequestLocked(nonce, relay, ErrSSU2Introduction)
 		}
 	}
 	for nonce, forward := range m.relayForwards {
-		if !now.Before(forward.expires) {
+		if nowNano >= forward.expiresNano {
 			delete(m.relayForwards, nonce)
 		}
 	}
 	for nonce, deferred := range m.deferredRelayIntros {
-		if !now.Before(deferred.expires) {
+		if nowNano >= deferred.expiresNano {
 			if deferred.timer != nil {
 				deferred.timer.Stop()
 			}
@@ -67,7 +68,7 @@ func (m *SSU2Manager) expireIntroductions(now time.Time) {
 	}
 	retention := m.relayIntroRetention()
 	for nonce, claim := range m.relayIntros {
-		if now.Sub(claim.seen) >= retention {
+		if time.Duration(nowNano-claim.seenNano) >= retention {
 			delete(m.relayIntros, nonce)
 		}
 	}
@@ -86,9 +87,9 @@ func (m *SSU2Manager) relayIntroRetention() time.Duration {
 func (m *SSU2Manager) grantedRelayTag(bob foundation.Hash, tag uint32) bool {
 	m.mu.RLock()
 	lease, granted := m.advertisedRelays[bob]
-	now := m.nowLocked()
+	nowNano := ssu2TimeNano(m.nowLocked())
 	m.mu.RUnlock()
-	return granted && tag != 0 && lease.tag == tag && lease.expires.After(now)
+	return granted && tag != 0 && lease.tag == tag && lease.expiresNano > nowNano
 }
 
 // claimRelayIntro records nonce for bob. It reports duplicate for a nonce
@@ -97,14 +98,14 @@ func (m *SSU2Manager) grantedRelayTag(bob foundation.Hash, tag uint32) bool {
 func (m *SSU2Manager) claimRelayIntro(bob foundation.Hash, nonce uint32) (duplicate, limited bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	now := m.nowLocked()
+	nowNano := ssu2TimeNano(m.nowLocked())
 	if _, exists := m.relayIntros[nonce]; exists {
 		return true, false
 	}
 	recent := 0
 	retention := m.relayIntroRetention()
 	for claimed, claim := range m.relayIntros {
-		age := now.Sub(claim.seen)
+		age := time.Duration(nowNano - claim.seenNano)
 		if age >= retention {
 			delete(m.relayIntros, claimed)
 			continue
@@ -116,7 +117,7 @@ func (m *SSU2Manager) claimRelayIntro(bob foundation.Hash, nonce uint32) (duplic
 	if recent >= m.maxPending {
 		return false, true
 	}
-	m.relayIntros[nonce] = ssu2RelayIntroClaim{bob: bob, seen: now}
+	m.relayIntros[nonce] = ssu2RelayIntroClaim{bob: bob, seenNano: nowNano}
 	return false, false
 }
 
@@ -235,7 +236,7 @@ func (m *SSU2Manager) handleRelayRequest(alice *ssu2TransportSession, request da
 		m.sendRelayResponse(alice, localHash, dataplanessu2.RelayResponse{Code: ssu2RelayRejectGeneralFailure, Nonce: request.Nonce, Timestamp: uint32(m.now().Unix())})
 		return
 	}
-	m.relayForwards[request.Nonce] = ssu2RelayForward{alice: alice, charlie: charlie, source: source, expires: m.nowLocked().Add(m.timeout)}
+	m.relayForwards[request.Nonce] = ssu2RelayForward{alice: alice, charlie: charlie, source: source, expiresNano: ssu2TimeNano(m.nowLocked().Add(m.timeout))}
 	m.mu.Unlock()
 
 	job := ssu2RelayStoreJob{nonce: request.Nonce, request: request, alice: alice, charlie: charlie, aliceInfo: aliceInfo, localHash: localHash}
@@ -291,8 +292,12 @@ func (m *SSU2Manager) forwardRelayStore(job ssu2RelayStoreJob) {
 		// Local scratch keeps congestion-capacity waits inside sendData off
 		// charlie's frameMu, which serializes path probing and teardown.
 		var frame [dataplanessu2.MaxIPv4PacketLen]byte
-		err = forEachSSU2I2NPFragment(frame[:], store, ssu2SessionPacketSize(job.charlie), func(fragment []byte, _ bool) error {
-			return m.sendData(job.charlie, fragment)
+		err = forEachSSU2I2NPFragment(frame[:], store, ssu2SessionPacketSize(job.charlie), func(fragment []byte, last bool) error {
+			return m.sendSessionDataContext(context.Background(), job.charlie, fragment, ssu2SessionDataOptions{
+				reliable:             true,
+				congestionControlled: true,
+				waitEgress:           last,
+			})
 		})
 	}
 	if err == nil {
@@ -440,11 +445,11 @@ func (m *SSU2Manager) deferRelayIntro(bob *ssu2TransportSession, intro dataplane
 		}
 	})
 	m.deferredRelayIntros[nonce] = ssu2DeferredRelayIntro{
-		bob:     bob,
-		intro:   intro,
-		attempt: attempt,
-		expires: m.nowLocked().Add(m.timeout),
-		timer:   timer,
+		bob:         bob,
+		intro:       intro,
+		attempt:     attempt,
+		expiresNano: ssu2TimeNano(m.nowLocked().Add(m.timeout)),
+		timer:       timer,
 	}
 	m.mu.Unlock()
 	return true
@@ -652,7 +657,7 @@ func (m *SSU2Manager) cachedSSU2RouterInfoStore(info foundation.NetworkDatabaseR
 	if err != nil {
 		return foundation.I2NPMessage{}, err
 	}
-	snapshot.stored = now
+	snapshot.storedNano = ssu2TimeNano(now)
 	m.routerInfoStoresMu.Lock()
 	if m.routerInfoStores == nil {
 		m.routerInfoStores = make(map[foundation.Hash]ssu2RouterInfoStoreSnapshot)
@@ -683,11 +688,11 @@ func (m *SSU2Manager) evictSSU2RouterInfoStoresLocked() {
 	}
 	for len(m.routerInfoStores) >= limit {
 		var oldest foundation.Hash
-		var oldestStored time.Time
+		var oldestStored int64
 		first := true
 		for hash, cached := range m.routerInfoStores {
-			if first || cached.stored.Before(oldestStored) {
-				oldest, oldestStored, first = hash, cached.stored, false
+			if first || cached.storedNano < oldestStored {
+				oldest, oldestStored, first = hash, cached.storedNano, false
 			}
 		}
 		delete(m.routerInfoStores, oldest)

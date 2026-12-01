@@ -50,15 +50,16 @@ type replaySet struct {
 }
 
 type replayShard struct {
-	mu sync.Mutex
 	// +checklocks:mu
 	sets []replaySet
 	// +checklocks:mu
 	maxEpoch uint64
+	mu       sync.Mutex
 	// +checklocks:mu
 	evictCursor uint8
 	// +checklocks:mu
 	started bool
+	_       [parallelism.CacheLineSize - 42]byte
 }
 
 type replayFilter struct {
@@ -650,8 +651,10 @@ func (filter *replayFilter) initialize() {
 	}
 	setsPerShard := nextPowerOfTwo(max(totalSets/shardCount, 1))
 	filter.shards = make([]replayShard, shardCount)
+	backing := make([]replaySet, shardCount*setsPerShard)
 	for i := range filter.shards {
-		filter.shards[i].sets = make([]replaySet, setsPerShard)
+		start := i * setsPerShard
+		filter.shards[i].sets = backing[start : start+setsPerShard : start+setsPerShard]
 	}
 	filter.shardMask = uint64(shardCount - 1)
 	filter.shardShift = uint(bits.TrailingZeros64(uint64(shardCount)))

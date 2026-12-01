@@ -1,7 +1,9 @@
 package datagram
 
 import (
+	"crypto/sha256"
 	"encoding/binary"
+	"sync"
 	"time"
 
 	"gosuda.org/ivnp/foundation"
@@ -15,7 +17,106 @@ const (
 	flagOffline     uint16 = 0x0020
 	v2AllowedFlags         = flagVersionMask | flagOptions | flagOffline
 	v3AllowedFlags         = flagVersionMask | flagOptions
+
+	offlineSigCacheBuckets = 32
+	offlineSigCacheWays    = 4
 )
+
+type offlineSigCacheBucket struct {
+	mu sync.RWMutex
+	// +checklocks:mu
+	entries [offlineSigCacheWays][sha256.Size]byte
+	// +checklocks:mu
+	occupied uint8
+	// +checklocks:mu
+	next uint8
+}
+
+type offlineSigCache struct {
+	buckets [offlineSigCacheBuckets]offlineSigCacheBucket
+}
+
+// verifiedOfflineSigs memoizes valid mathematical offline-key authorizations
+// (identity + signed offline header + authorization signature). Invalid
+// signatures are never cached, and expiry is always checked independently.
+var verifiedOfflineSigs offlineSigCache
+
+func offlineSigCacheDigest(fromBytes, offlineSigned, offlineSig []byte) [sha256.Size]byte {
+	const prefixBytes = 12
+	total := prefixBytes + len(fromBytes) + len(offlineSigned) + len(offlineSig)
+	var stack [1024]byte
+	if total <= len(stack) {
+		off := 0
+		binary.BigEndian.PutUint32(stack[off:off+4], uint32(len(fromBytes)))
+		off += 4
+		off += copy(stack[off:], fromBytes)
+		binary.BigEndian.PutUint32(stack[off:off+4], uint32(len(offlineSigned)))
+		off += 4
+		off += copy(stack[off:], offlineSigned)
+		binary.BigEndian.PutUint32(stack[off:off+4], uint32(len(offlineSig)))
+		off += 4
+		off += copy(stack[off:], offlineSig)
+		return sha256.Sum256(stack[:off])
+	}
+	h := sha256.New()
+	var lenBuf [4]byte
+	binary.BigEndian.PutUint32(lenBuf[:], uint32(len(fromBytes)))
+	h.Write(lenBuf[:])
+	h.Write(fromBytes)
+	binary.BigEndian.PutUint32(lenBuf[:], uint32(len(offlineSigned)))
+	h.Write(lenBuf[:])
+	h.Write(offlineSigned)
+	binary.BigEndian.PutUint32(lenBuf[:], uint32(len(offlineSig)))
+	h.Write(lenBuf[:])
+	h.Write(offlineSig)
+	var out [sha256.Size]byte
+	h.Sum(out[:0])
+	return out
+}
+
+func (c *offlineSigCache) contains(digest [sha256.Size]byte) bool {
+	bucket := &c.buckets[digest[0]&(offlineSigCacheBuckets-1)]
+	bucket.mu.RLock()
+	occupied := bucket.occupied
+	for i := range offlineSigCacheWays {
+		if occupied&(uint8(1)<<i) != 0 && bucket.entries[i] == digest {
+			bucket.mu.RUnlock()
+			return true
+		}
+	}
+	bucket.mu.RUnlock()
+	return false
+}
+
+func (c *offlineSigCache) add(digest [sha256.Size]byte) {
+	bucket := &c.buckets[digest[0]&(offlineSigCacheBuckets-1)]
+	bucket.mu.Lock()
+	occupied := bucket.occupied
+	for i := range offlineSigCacheWays {
+		if occupied&(uint8(1)<<i) != 0 && bucket.entries[i] == digest {
+			bucket.mu.Unlock()
+			return
+		}
+	}
+	slot := bucket.next & (offlineSigCacheWays - 1)
+	bucket.entries[slot] = digest
+	bucket.occupied |= uint8(1) << slot
+	bucket.next = (slot + 1) & (offlineSigCacheWays - 1)
+	bucket.mu.Unlock()
+}
+
+func verifyOfflineAuthorization(from foundation.Identity, offlineSigned, offlineSig []byte) (bool, error) {
+	digest := offlineSigCacheDigest(from.Bytes(), offlineSigned, offlineSig)
+	if verifiedOfflineSigs.contains(digest) {
+		return true, nil
+	}
+	valid, err := from.Verify(offlineSigned, offlineSig)
+	if err != nil || !valid {
+		return valid, err
+	}
+	verifiedOfflineSigs.add(digest)
+	return true, nil
+}
 
 // FlagOffline marks a Datagram2 packet carrying an offline signature section.
 const FlagOffline = flagOffline
@@ -35,77 +136,106 @@ type V2 struct {
 }
 
 // ParseV2 parses a protocol-19 Datagram2 packet.
-func ParseV2(src []byte) (V2, error) {
+func ParseV2(src []byte) (out V2, err error) {
+	err = ParseV2Into(&out, src)
+	return out, err
+}
+
+// ParseV2Into parses a protocol-19 Datagram2 packet directly into dst.
+func ParseV2Into(dst *V2, src []byte) error {
+	if dst == nil {
+		return ErrDatagram
+	}
 	if len(src) > MaxWireSize {
-		return V2{}, ErrDatagram
+		*dst = V2{}
+		return ErrDatagram
 	}
 	identity, n, err := foundation.ParseIdentity(src)
 	if err != nil {
-		return V2{}, err
+		*dst = V2{}
+		return err
 	}
 	if len(src)-n < 2 {
-		return V2{}, wire.ErrShortBuffer
+		*dst = V2{}
+		return wire.ErrShortBuffer
 	}
 	flags := [2]byte{src[n], src[n+1]}
 	word := binary.BigEndian.Uint16(flags[:])
 	if word&flagVersionMask != 2 || word&^v2AllowedFlags != 0 {
-		return V2{}, ErrDatagram
+		*dst = V2{}
+		return ErrDatagram
 	}
 	off := n + 2
-	out := V2{From: identity, Flags: flags}
+	var options foundation.Mapping
 	if word&flagOptions != 0 {
 		mapping, used, err := foundation.ParseMapping(src[off:])
 		if err != nil {
-			return V2{}, err
+			*dst = V2{}
+			return err
 		}
 		if err = mapping.ValidateCanonical(); err != nil {
-			return V2{}, err
+			*dst = V2{}
+			return err
 		}
-		out.Options, off = mapping, off+used
+		options, off = mapping, off+used
 	}
 
 	signingType := identity.SigningKeyType()
+	var offline OfflineSignature
+	var offlineSigned []byte
 	if word&flagOffline != 0 {
 		if len(src)-off < 6 {
-			return V2{}, wire.ErrShortBuffer
+			*dst = V2{}
+			return wire.ErrShortBuffer
 		}
 		offlineStart := off
 		expires := binary.BigEndian.Uint32(src[off : off+4])
 		offlineType := foundation.SigningKeyType(binary.BigEndian.Uint16(src[off+4 : off+6]))
 		offlineKeyLen, ok := offlineType.PublicKeyLen()
 		if !ok {
-			return V2{}, foundation.ErrUnknownKeyType
+			*dst = V2{}
+			return foundation.ErrUnknownKeyType
 		}
 		originSignatureLen, ok := signingType.SignatureLen()
 		if !ok {
-			return V2{}, foundation.ErrUnknownKeyType
+			*dst = V2{}
+			return foundation.ErrUnknownKeyType
 		}
 		off += 6
 		if len(src)-off < offlineKeyLen+originSignatureLen {
-			return V2{}, wire.ErrShortBuffer
+			*dst = V2{}
+			return wire.ErrShortBuffer
 		}
 		publicKey := src[off : off+offlineKeyLen]
 		off += offlineKeyLen
 		offlineSignature := src[off : off+originSignatureLen]
 		off += originSignatureLen
-		out.Offline = OfflineSignature{
+		offline = OfflineSignature{
 			Expires: expires, Type: offlineType, PublicKey: publicKey,
 			Signature: offlineSignature,
 		}
-		out.offlineSigned = src[offlineStart : off-originSignatureLen]
+		offlineSigned = src[offlineStart : off-originSignatureLen]
 		signingType = offlineType
 	}
 	signatureLen, ok := signingType.SignatureLen()
 	if !ok {
-		return V2{}, foundation.ErrUnknownKeyType
+		*dst = V2{}
+		return foundation.ErrUnknownKeyType
 	}
 	if len(src)-off < signatureLen {
-		return V2{}, wire.ErrShortBuffer
+		*dst = V2{}
+		return wire.ErrShortBuffer
 	}
 	end := len(src) - signatureLen
-	out.Payload, out.Signature = src[off:end], src[end:]
-	out.signedRest = src[n:end]
-	return out, nil
+	dst.From = identity
+	dst.Flags = flags
+	dst.Options = options
+	dst.Offline = offline
+	dst.Payload = src[off:end]
+	dst.Signature = src[end:]
+	dst.signedRest = src[n:end]
+	dst.offlineSigned = offlineSigned
+	return nil
 }
 
 // VerifyTarget verifies the Datagram2 target hash and offline signature against the current time.
@@ -119,7 +249,7 @@ func (d V2) VerifyTargetAt(target foundation.Hash, now uint32) (bool, error) {
 		if now > d.Offline.Expires {
 			return false, ErrDatagram
 		}
-		valid, err := d.From.Verify(d.offlineSigned, d.Offline.Signature)
+		valid, err := verifyOfflineAuthorization(d.From, d.offlineSigned, d.Offline.Signature)
 		if err != nil || !valid {
 			return valid, err
 		}
@@ -138,9 +268,46 @@ func (d V2) VerifyTargetAt(target foundation.Hash, now uint32) (bool, error) {
 	return d.From.Verify(signed, d.Signature)
 }
 
-// MarshalV2To encodes and signs a Datagram2 packet.
+// MarshalV2To encodes and signs a Datagram2 packet, validating any offline
+// signature authorization (with memoization for previously verified certificates).
 func MarshalV2To(dst []byte, target foundation.Hash, from foundation.Identity, flags uint16, options foundation.Mapping, offline OfflineSignature, payload []byte, signer Signer) (int, error) {
-	if signer == nil || len(payload) > MaxSize || flags&flagVersionMask != 2 || flags&^v2AllowedFlags != 0 {
+	if signer == nil {
+		return 0, ErrDatagram
+	}
+	return marshalV2To(dst, target, from, flags, options, offline, payload, signer, nil, true)
+}
+
+// MarshalV2SignTo encodes and signs a Datagram2 packet using a zero-allocation
+// SignerTo callback, validating any offline signature authorization.
+func MarshalV2SignTo(dst []byte, target foundation.Hash, from foundation.Identity, flags uint16, options foundation.Mapping, offline OfflineSignature, payload []byte, signer SignerTo) (int, error) {
+	if signer == nil {
+		return 0, ErrDatagram
+	}
+	return marshalV2To(dst, target, from, flags, options, offline, payload, nil, signer, true)
+}
+
+// MarshalV2TrustedTo encodes and signs a Datagram2 packet assuming the caller
+// has already verified the offline signature authorization (for example, a
+// validated LocalDestination). Structural and length bounds are still enforced.
+func MarshalV2TrustedTo(dst []byte, target foundation.Hash, from foundation.Identity, flags uint16, options foundation.Mapping, offline OfflineSignature, payload []byte, signer Signer) (int, error) {
+	if signer == nil {
+		return 0, ErrDatagram
+	}
+	return marshalV2To(dst, target, from, flags, options, offline, payload, signer, nil, false)
+}
+
+// MarshalV2TrustedSignTo encodes and signs a Datagram2 packet using a
+// zero-allocation SignerTo callback, skipping re-verification of a
+// caller-verified offline signature authorization.
+func MarshalV2TrustedSignTo(dst []byte, target foundation.Hash, from foundation.Identity, flags uint16, options foundation.Mapping, offline OfflineSignature, payload []byte, signer SignerTo) (int, error) {
+	if signer == nil {
+		return 0, ErrDatagram
+	}
+	return marshalV2To(dst, target, from, flags, options, offline, payload, nil, signer, false)
+}
+
+func marshalV2To(dst []byte, target foundation.Hash, from foundation.Identity, flags uint16, options foundation.Mapping, offline OfflineSignature, payload []byte, signer Signer, signerTo SignerTo, verifyOffline bool) (int, error) {
+	if len(payload) > MaxSize || flags&flagVersionMask != 2 || flags&^v2AllowedFlags != 0 {
 		return 0, ErrDatagram
 	}
 	optionsPresent := flags&flagOptions != 0
@@ -175,7 +342,8 @@ func MarshalV2To(dst []byte, target foundation.Hash, from foundation.Identity, f
 	if !ok {
 		return 0, foundation.ErrUnknownKeyType
 	}
-	total := from.EncodedLen() + 2 + options.EncodedLen() + offlineLen + len(payload) + signatureLen
+	fromLen := from.EncodedLen()
+	total := fromLen + 2 + options.EncodedLen() + offlineLen + len(payload) + signatureLen
 	if total > MaxSize {
 		return 0, ErrDatagram
 	}
@@ -195,19 +363,32 @@ func MarshalV2To(dst []byte, target foundation.Hash, from foundation.Identity, f
 		binary.BigEndian.PutUint16(dst[off+4:off+6], uint16(offline.Type))
 		off += 6
 		off += copy(dst[off:], offline.PublicKey)
-		if valid, err := from.Verify(dst[offlineStart:off], offline.Signature); err != nil || !valid {
-			return 0, ErrDatagram
+		if verifyOffline {
+			if valid, err := verifyOfflineAuthorization(from, dst[offlineStart:off], offline.Signature); err != nil || !valid {
+				return 0, ErrDatagram
+			}
 		}
 		off += copy(dst[off:], offline.Signature)
 	}
 	off += copy(dst[off:], payload)
-	lease, ok := pool.AcquireLease(len(target) + off - from.EncodedLen())
+	lease, ok := pool.AcquireLease(len(target) + off - fromLen)
 	if !ok {
 		return 0, ErrDatagram
 	}
-	signed, _ := lease.Bytes(len(target) + off - from.EncodedLen())
+	signed, _ := lease.Bytes(len(target) + off - fromLen)
 	copy(signed[:len(target)], target[:])
-	copy(signed[len(target):], dst[from.EncodedLen():off])
+	copy(signed[len(target):], dst[fromLen:off])
+	if signerTo != nil {
+		written, signErr := signerTo(dst[off:off+signatureLen], signed)
+		lease.Release()
+		if signErr != nil {
+			return 0, signErr
+		}
+		if written != signatureLen {
+			return 0, ErrDatagram
+		}
+		return total, nil
+	}
 	signature, err := signer(signed)
 	lease.Release()
 	if err != nil {
@@ -257,33 +438,49 @@ type V3 struct {
 }
 
 // ParseV3 parses a protocol-20 Datagram3 packet.
-func ParseV3(src []byte) (V3, error) {
+func ParseV3(src []byte) (out V3, err error) {
+	err = ParseV3Into(&out, src)
+	return out, err
+}
+
+// ParseV3Into parses a protocol-20 Datagram3 packet directly into dst.
+func ParseV3Into(dst *V3, src []byte) error {
+	if dst == nil {
+		return ErrDatagram
+	}
 	if len(src) > MaxWireSize {
-		return V3{}, ErrDatagram
+		*dst = V3{}
+		return ErrDatagram
 	}
 	if len(src) < 34 {
-		return V3{}, wire.ErrShortBuffer
+		*dst = V3{}
+		return wire.ErrShortBuffer
 	}
-	var out V3
-	copy(out.From[:], src[:32])
-	out.Flags = [2]byte{src[32], src[33]}
-	word := binary.BigEndian.Uint16(out.Flags[:])
+	flags := [2]byte{src[32], src[33]}
+	word := binary.BigEndian.Uint16(flags[:])
 	if word&flagVersionMask != 3 || word&^v3AllowedFlags != 0 {
-		return V3{}, ErrDatagram
+		*dst = V3{}
+		return ErrDatagram
 	}
 	off := 34
+	var options foundation.Mapping
 	if word&flagOptions != 0 {
 		mapping, used, err := foundation.ParseMapping(src[off:])
 		if err != nil {
-			return V3{}, err
+			*dst = V3{}
+			return err
 		}
 		if err = mapping.ValidateCanonical(); err != nil {
-			return V3{}, err
+			*dst = V3{}
+			return err
 		}
-		out.Options, off = mapping, off+used
+		options, off = mapping, off+used
 	}
-	out.Payload = src[off:]
-	return out, nil
+	copy(dst.From[:], src[:32])
+	dst.Flags = flags
+	dst.Options = options
+	dst.Payload = src[off:]
+	return nil
 }
 
 // ParseRaw returns the raw datagram payload as a slice.

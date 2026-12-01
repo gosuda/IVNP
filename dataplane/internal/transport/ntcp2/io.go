@@ -1,40 +1,61 @@
 package ntcp2
 
 import (
+	"encoding/binary"
 	"io"
 	"math"
 
 	"gosuda.org/ivnp/cryptography"
-	"gosuda.org/ivnp/internal/packet"
+	"gosuda.org/ivnp/internal/pool"
 	"gosuda.org/ivnp/internal/wire"
 )
 
+const smallStackFrameCap = 256
+
 // WriteFrame encrypts and writes one complete NTCP2 data frame. It owns only a
-// pooled temporary frame; the Direction remains single-goroutine-owned.
+// stack or pooled temporary frame; the Direction remains single-goroutine-owned.
 func (d *Direction) WriteFrame(writer io.Writer, plaintext []byte) error {
 	if len(plaintext) > MaxPlaintextFrame {
 		return ErrFrameTooLarge
 	}
-	frameLen := len(plaintext) + FrameTagLen
-	frame, ok := packet.Acquire(FrameLengthLen, frameLen)
+	totalLen := FrameLengthLen + len(plaintext) + FrameTagLen
+	if totalLen <= smallStackFrameCap {
+		var stackBuf [smallStackFrameCap]byte
+		encoded, err := d.SealTo(stackBuf[:totalLen], plaintext)
+		if err != nil {
+			return err
+		}
+		return writeFullFrame(writer, encoded)
+	}
+	lease, ok := pool.AcquireLease(totalLen)
 	if !ok {
 		return ErrFrameTooLarge
 	}
-	defer frame.Release()
-	if _, ok = frame.Append(frameLen); !ok {
-		return ErrFrameLength
-	}
-	if _, ok = frame.Push(FrameLengthLen); !ok {
-		return ErrFrameLength
-	}
-	encoded, ok := frame.Bytes()
+	defer lease.Release()
+	buf, ok := lease.Bytes(totalLen)
 	if !ok {
 		return ErrFrameLength
 	}
-	if _, err := d.SealTo(encoded, plaintext); err != nil {
+	encoded, err := d.SealTo(buf, plaintext)
+	if err != nil {
 		return err
 	}
-	for encoded, ok := frame.Bytes(); ok && len(encoded) > 0; {
+	return writeFullFrame(writer, encoded)
+}
+
+// WriteFrameInPlace seals plaintext already positioned at
+// frame[FrameLengthLen : FrameLengthLen+plaintextLen] in place and writes the
+// complete encrypted frame to writer without acquiring an intermediate buffer.
+func (d *Direction) WriteFrameInPlace(writer io.Writer, frame []byte, plaintextLen int) error {
+	encoded, err := d.SealInPlace(frame, plaintextLen)
+	if err != nil {
+		return err
+	}
+	return writeFullFrame(writer, encoded)
+}
+
+func writeFullFrame(writer io.Writer, encoded []byte) error {
+	for len(encoded) > 0 {
 		n, err := writer.Write(encoded)
 		if err != nil {
 			return err
@@ -48,7 +69,9 @@ func (d *Direction) WriteFrame(writer io.Writer, plaintext []byte) error {
 }
 
 // ReadFrame reads, authenticates, and decrypts exactly one NTCP2 data frame
-// into dst. The frame length is decoded once, so SipHash state cannot desync.
+// into dst. When len(dst) >= frameLen (e.g. MaxEncryptedFrame), ciphertext is
+// read directly into dst and decrypted in place with zero pool acquisitions.
+// The frame length is decoded once, so SipHash state cannot desync.
 func (d *Direction) ReadFrame(reader io.Reader, dst []byte) ([]byte, error) {
 	if d == nil || d.released {
 		return nil, cryptography.ErrSensitiveReleased
@@ -56,41 +79,44 @@ func (d *Direction) ReadFrame(reader io.Reader, dst []byte) ([]byte, error) {
 	if d.nonce >= math.MaxUint64-1 {
 		return nil, ErrNonceExhausted
 	}
-	var header [FrameLengthLen]byte
-	if _, err := io.ReadFull(reader, header[:]); err != nil {
+	if _, err := io.ReadFull(reader, d.headerBuf[:]); err != nil {
 		return nil, err
 	}
-	frameLen := int(uint16(header[0])<<8 | uint16(header[1]) ^ d.sip.nextMask())
+	frameLen := int(uint16(d.headerBuf[0])<<8 | uint16(d.headerBuf[1]) ^ d.sip.nextMask())
 	if frameLen < MinEncryptedFrame || frameLen > MaxEncryptedFrame {
 		return nil, ErrFrameLength
 	}
-	if len(dst) < frameLen-FrameTagLen {
+	plainLen := frameLen - FrameTagLen
+	if len(dst) < plainLen {
 		return nil, wire.ErrShortBuffer
 	}
-	frame, ok := packet.Acquire(0, frameLen)
+	clear(d.nonceBuf[:4])
+	binary.LittleEndian.PutUint64(d.nonceBuf[4:], d.nonce)
+	if len(dst) >= frameLen {
+		encrypted := dst[:frameLen]
+		if _, err := io.ReadFull(reader, encrypted); err != nil {
+			return nil, err
+		}
+		plaintext, err := d.cipher.OpenTo(dst[:plainLen], d.nonceBuf[:], encrypted, nil)
+		if err != nil {
+			return nil, err
+		}
+		d.nonce++
+		return plaintext, nil
+	}
+	lease, ok := pool.AcquireLease(frameLen)
 	if !ok {
 		return nil, ErrFrameLength
 	}
-	defer frame.Release()
-	encrypted, ok := frame.Append(frameLen)
+	defer lease.Release()
+	encrypted, ok := lease.Bytes(frameLen)
 	if !ok {
 		return nil, ErrFrameLength
 	}
 	if _, err := io.ReadFull(reader, encrypted); err != nil {
 		return nil, err
 	}
-	binaryNonce := d.nonceBuf[:]
-	for i := range binaryNonce {
-		binaryNonce[i] = 0
-	}
-	for i := range 8 {
-		binaryNonce[4+i] = byte(d.nonce >> (8 * i))
-	}
-	encrypted, ok = frame.Bytes()
-	if !ok {
-		return nil, ErrFrameLength
-	}
-	plaintext, err := d.cipher.OpenTo(dst, binaryNonce, encrypted, nil)
+	plaintext, err := d.cipher.OpenTo(dst[:plainLen], d.nonceBuf[:], encrypted, nil)
 	if err != nil {
 		return nil, err
 	}

@@ -2,6 +2,7 @@ package garlic
 
 import (
 	"crypto/aes"
+	"crypto/cipher"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/binary"
@@ -34,17 +35,7 @@ func decryptExisting(dst, tag, key, ciphertext []byte) (payload []byte, tags []b
 	if err != nil {
 		return nil, nil, replacement, false, err
 	}
-	var previous [aes.BlockSize]byte
-	copy(previous[:], ivHash[:aes.BlockSize])
-	for offset := 0; offset < len(ciphertext); offset += aes.BlockSize {
-		var current [aes.BlockSize]byte
-		copy(current[:], ciphertext[offset:offset+aes.BlockSize])
-		block.Decrypt(dst[offset:offset+aes.BlockSize], ciphertext[offset:offset+aes.BlockSize])
-		for i := range previous {
-			dst[offset+i] ^= previous[i]
-		}
-		previous = current
-	}
+	cipher.NewCBCDecrypter(block, ivHash[:aes.BlockSize]).CryptBlocks(dst[:len(ciphertext)], ciphertext)
 	if len(ciphertext) < 2 {
 		return nil, nil, replacement, false, ErrSession
 	}

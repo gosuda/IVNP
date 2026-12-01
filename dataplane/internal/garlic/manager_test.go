@@ -3,6 +3,7 @@ package garlic
 import (
 	"bytes"
 	"errors"
+	"sync"
 	"testing"
 
 	"gosuda.org/ivnp/cryptography"
@@ -211,5 +212,42 @@ func TestSessionManagerExpiryCapacityAndClose(t *testing.T) {
 	}
 	if _, _, _, err := manager.Receive(make([]byte, len(first)), first, private, 107); !errors.Is(err, ErrSessionManagerClosed) {
 		t.Fatalf("Receive after Close error = %v", err)
+	}
+}
+
+func TestSessionManagerConcurrentDefaultRandomReadTags(t *testing.T) {
+	public, private, err := cryptography.GenerateElGamalKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sender := NewSessionManager(SessionManagerConfig{TagsPerMessage: 2})
+	receiver := NewSessionManager(SessionManagerConfig{})
+	defer func() {
+		_ = sender.Close()
+		_ = receiver.Close()
+	}()
+	const workers = 4
+	var wg sync.WaitGroup
+	errs := make(chan error, workers)
+	for i := range workers {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			peer := foundation.Hash{byte(id + 10)}
+			pkt, encErr := sender.Encrypt(make([]byte, 1024), peer, public, []byte("concurrent"), 100)
+			if encErr != nil {
+				errs <- encErr
+				return
+			}
+			got, delivered, isNew, recErr := receiver.Receive(make([]byte, len(pkt)), pkt, private, 100)
+			if recErr != nil || !isNew || !bytes.Equal(got, []byte("concurrent")) || len(delivered) != 64 {
+				errs <- errors.New("concurrent receive mismatch")
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
 	}
 }

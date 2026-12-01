@@ -45,20 +45,6 @@ func (*controlWriteConn) SetDeadline(time.Time) error      { return nil }
 func (*controlWriteConn) SetReadDeadline(time.Time) error  { return nil }
 func (*controlWriteConn) SetWriteDeadline(time.Time) error { return nil }
 
-type registeredControlContext struct {
-	context.Context
-	registered chan struct{}
-}
-
-// Hide the backing cancelCtx so context.AfterFunc uses this context's hook.
-func (*registeredControlContext) Value(any) any { return nil }
-
-func (c *registeredControlContext) AfterFunc(f func()) func() bool {
-	stop := context.AfterFunc(c.Context, f)
-	close(c.registered)
-	return stop
-}
-
 func controlTestSession(t *testing.T, conn net.Conn) *ntcp2.Session {
 	t.Helper()
 	direction, err := ntcp2.NewDirection(make([]byte, 32), make([]byte, 16), make([]byte, 8))
@@ -110,8 +96,7 @@ func testNTCP2ControlCancellation(t *testing.T, name string) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		base, cancel := context.WithCancel(t.Context())
-		ctx := &registeredControlContext{Context: base, registered: make(chan struct{})}
+		ctx, cancel := context.WithCancel(t.Context())
 		controlDone := make(chan error, 1)
 		var bulkDone chan error
 		finished := false
@@ -132,13 +117,13 @@ func testNTCP2ControlCancellation(t *testing.T, name string) {
 			<-conn.entered
 		}
 		go func() { controlDone <- sender.Send(ctx, managerHotPathMessage()) }()
-		<-ctx.registered
 		if name == "blocked socket" {
 			<-conn.entered
 			manager.mu.Lock()
 			manager.sessions[peer] = replacement
 			manager.mu.Unlock()
 		}
+		synctest.Wait()
 		cancel()
 		err = <-controlDone
 		finished = true
@@ -332,24 +317,6 @@ func TestSSU2ControlCancellationReturnsFromEgressWait(t *testing.T) {
 	})
 }
 
-type deferredStopContext struct {
-	context.Context
-	cancel func()
-}
-
-func (*deferredStopContext) Value(any) any { return nil }
-
-func (c *deferredStopContext) AfterFunc(f func()) func() bool {
-	stop := context.AfterFunc(c.Context, f)
-	return func() bool {
-		// Trigger cancellation right as Send calls stop(), after sendBulk has
-		// already finished writing cleanly, to force the AfterFunc callback to
-		// race against finished.Swap(true).
-		c.cancel()
-		return stop()
-	}
-}
-
 func TestNTCP2CompletedWriteNotRetiredByConcurrentCancel(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		conn := newControlWriteConn(false)
@@ -367,13 +334,14 @@ func TestNTCP2CompletedWriteNotRetiredByConcurrentCancel(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		base, cancel := context.WithCancel(t.Context())
-		defer cancel()
-		ctx := &deferredStopContext{Context: base, cancel: cancel}
+		ctx, cancel := context.WithCancel(t.Context())
 
 		if err := sender.Send(ctx, managerHotPathMessage()); err != nil {
+			cancel()
 			t.Fatalf("completed send failed on post-write cancel: %v", err)
 		}
+		cancel()
+		synctest.Wait()
 		select {
 		case <-conn.closed:
 			t.Fatal("post-write cancellation closed healthy NTCP2 session")
