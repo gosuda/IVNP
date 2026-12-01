@@ -163,9 +163,9 @@ When `[control] enabled = true` is configured in `ivnp.conf`, `frontend.Control`
 | `GET /api/history` | 60-minute ring buffer (`720` samples at `5s` intervals) of bandwidth, tunnel, NetDB, and heap telemetry retained across node restarts |
 | `GET /api/tunnels` | Active exploratory and client tunnels with 10-minute build window deltas (`recent_build_successes`, `recent_build_failures`) and policy-gated hop/gateway `.b32.i2p` identities |
 | `GET /api/netdb?limit=N&q=...` | Searchable `RouterInfo` entries in the local NetDB with total `matched` count |
-| `GET /api/peers?b32=...` | Batch lookup of up to `64` comma-separated `.b32.i2p` router identities with `PeerProfileSnapshot` tunnel build latency and outcome histories (requires loopback listener or `-webui-show-peers`) |
-| `GET /api/router-info` | Exports the local router's signed `RouterInfo` (raw `.dat` or `?format=json`). Optional `?hash=<i2p-b64\|hex\|b32>` exports a NetDB peer (requires loopback listener or `-webui-show-peers`) |
-| `POST /api/peers/import`, `POST /api/router-info` | Manually verifies and imports one raw `.dat` `RouterInfo` or up to `64` JSON base64 `RouterInfo` entries into NetDB (requires loopback listener or `-webui-remote-write`) |
+| `GET /api/peers?b32=...` | Batch lookup of up to `64` comma-separated `.b32.i2p` router identities with `PeerProfileSnapshot` tunnel build latency and outcome histories (requires direct local loopback access on a loopback-only listener, or `-webui-show-peers`) |
+| `GET /api/router-info` | Exports the local router's signed `RouterInfo` (raw `.dat` or `?format=json`). Optional `?hash=<i2p-b64\|hex\|b32>` exports a NetDB peer (requires direct local loopback access on a loopback-only listener, or `-webui-show-peers`) |
+| `POST /api/peers/import`, `POST /api/router-info` | Manually verifies and imports one raw `.dat` `RouterInfo` or up to `64` JSON base64 `RouterInfo` entries into NetDB (requires direct local loopback access on a loopback-only listener, or `-webui-remote-write`) |
 | `GET /api/destinations` | Active local destinations, `.b32.i2p` addresses, and token-bucket bandwidth snapshots |
 | `GET /api/config`, `PATCH /api/config` | Read the schema-driven configuration descriptor (`fields`, SHA-256 `revision`, `running` vs. on-disk `value`, `pending` restart flags) or atomically patch modified INI keys with `<config>.bak` backup (`0600`) and live `log.level` application |
 | `POST /api/config/rollback` | Atomically swap `<config>.bak` and `ivnp.conf` after revision and parser validation |
@@ -177,13 +177,14 @@ When `[control] enabled = true` is configured in `ivnp.conf`, `frontend.Control`
 | `GET /healthz`, `GET /livez`, `GET /readyz` | Router liveness and client readiness probes; exempt from the bearer token |
 | `GET /varz` | The `/api/metrics` JSON document; requires the bearer token whenever `/api/*` does |
 
-Every request passes the listener's access policy before any handler runs. The policy follows the bind address, not `-webui-auth`:
+Every request passes the listener's access policy before any handler runs. The policy follows the bind address and `-webui-allowed-hosts`, not `-webui-auth`:
 
-- **Loopback bind** (`127.0.0.0/8`, `::1`, `localhost`): only loopback clients are served, and the `Host` header must name a loopback address or `localhost`. This DNS-rebinding check stays in force with `-webui-auth=false`. When a token is set, `/api/*` and `/varz` also require it.
-- **Non-loopback bind with a token**: `/api/*` and `/varz` require `Authorization: Bearer <token>` (or `?token=` on `/api/events`); the `Host` header is not restricted.
-- **Non-loopback bind with `-webui-auth=false`**: the `Host` header must be `localhost` or an IP literal, so a page served from a rebound DNS name is rejected. Use a token to reach the console through a DNS name.
+- **Loopback bind** (`127.0.0.0/8`, `::1`, `localhost`): only loopback TCP peers are served, and the `Host` header must name a loopback address, `localhost`, or an exact entry configured in `-webui-allowed-hosts` (wildcards, schemes, paths, ports, IPv6 zones, unspecified IPs, and multicast IPs are rejected). This DNS-rebinding check stays in force with `-webui-auth=false`. Adding any non-loopback host to `-webui-allowed-hosts` enforces a `>= 16`-byte bearer token on `/api/*` and `/varz` unless `-webui-auth=false` is explicitly set (for example when delegating authentication to an authenticating reverse proxy).
+- **Reverse-proxied listener isolation**: once any non-loopback host is configured in `-webui-allowed-hosts`, every request on that listener is classified as remote because a local TCP/TLS reverse proxy shares the loopback peer address and can forward client-controlled `Host` headers. Configuration edits, rollbacks, peer imports, and restarts require `-webui-remote-write`, and peer `.b32.i2p` identities require `-webui-show-peers`. On a loopback-only listener without external `-webui-allowed-hosts`, direct local requests retain local privileges while requests carrying forwarding headers (`Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host`, `X-Forwarded-Proto`) are classified as remote.
+- **Non-loopback bind with a token**: `/api/*` and `/varz` require `Authorization: Bearer <token>` (or `?token=` on `/api/events`); the `Host` header is unrestricted unless `-webui-allowed-hosts` is set, in which case non-loopback `Host` headers must match an entry in `-webui-allowed-hosts` exactly.
+- **Non-loopback bind with `-webui-auth=false`**: without `-webui-allowed-hosts`, the `Host` header must be `localhost` or an IP literal so a page served from a rebound DNS name is rejected; when `-webui-allowed-hosts` is set, non-loopback `Host` headers must match an entry in `-webui-allowed-hosts` exactly. Use a token (or `-webui-allowed-hosts` behind an authenticating proxy) to reach the console through a DNS name.
 
-The `/healthz`, `/livez`, and `/readyz` probes skip only the token check; the client and `Host` checks above apply to them as well. State-changing requests must also carry an `Origin` that matches `Host`, when an `Origin` is present.
+The `/healthz`, `/livez`, and `/readyz` probes skip only the token check; the client and `Host` checks above apply to them as well. State-changing requests must also carry an `Origin` whose canonical host and port (applying default ports `80` for `http` and `443` for `https`) match `Host`, when an `Origin` is present.
 
 ---
 

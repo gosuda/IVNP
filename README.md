@@ -121,9 +121,10 @@ Common CLI flags:
 - `-memory`: Run in-memory without reading or writing persistent state on disk.
 - `-data-dir <dir>`: Override `[paths] data_dir`.
 - `-webui=false` / `-webui-listen <addr:port>`: Disable or rebind the embedded WebUI server.
-- `-webui-auth` / `-webui-token <secret>`: Require Bearer authentication on `/api/*` and `/varz` (or set `IVNPD_WEBUI_TOKEN`). `-webui-auth=false` drops only the token: a loopback listener still serves only loopback clients and loopback `Host` names, and a non-loopback listener then accepts only `localhost` or IP-literal `Host` headers.
-- `-webui-remote-write`: Permit WebUI configuration writes, rollbacks, and router restarts from non-loopback clients.
-- `-webui-show-peers`: Expose peer router `.b32.i2p` identities in `/api/tunnels` and `/api/peers` when the WebUI listener is not loopback-bound.
+- `-webui-auth` / `-webui-token <secret>`: Require Bearer authentication on `/api/*` and `/varz` (or set `IVNPD_WEBUI_TOKEN`). `-webui-auth=false` drops only the token: without `-webui-allowed-hosts`, a loopback listener serves only loopback clients and loopback `Host` names, and a non-loopback listener accepts only `localhost` or IP-literal `Host` headers.
+- `-webui-allowed-hosts <hosts>`: Comma-separated exact public `Host` names allowed for reverse-proxied WebUI access. When set on any listener, non-loopback `Host` headers must match an entry exactly. Adding any non-loopback host enforces a `>= 16`-byte Bearer token by default and classifies every request on that listener as remote.
+- `-webui-remote-write`: Permit WebUI configuration writes, rollbacks, peer imports, and router restarts from non-loopback or reverse-proxied clients.
+- `-webui-show-peers`: Expose peer router `.b32.i2p` identities in `/api/tunnels`, `/api/peers`, and `/api/router-info` for non-loopback or reverse-proxied clients.
 - `-http-proxy` / `-socks5`: Enable or disable proxy listeners from the command line.
 - `-log-level <debug|info|warn|error>` / `-log-format <text|json>`: Configure structured logging (`SIGHUP` reloads `log.level` at runtime on Unix).
 - `-graceful-shutdown <duration>`: Override `[router] graceful_shutdown_timeout` (`0s..15m`) to reject new participating transit builds while letting active participating tunnels expire before exit (a second `SIGINT`/`SIGTERM` aborts drain immediately).

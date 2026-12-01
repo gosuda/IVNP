@@ -71,7 +71,7 @@ func (s *WebUIServer) handleRouterInfo(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		} else {
-			if !s.peerIdentitiesVisible() {
+			if !s.peerIdentitiesVisible(r) {
 				writeAPIError(w, http.StatusForbidden, "peer identities require loopback WebUI or -webui-show-peers")
 				return
 			}

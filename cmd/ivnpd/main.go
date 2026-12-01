@@ -53,10 +53,11 @@ func run(args []string, stdout, stderr io.Writer) int {
 	configPath := flags.String("config", "ivnp.conf", "operating configuration path")
 	webUIEnabled := flags.Bool("webui", true, "enable the embedded WebUI")
 	webUIListen := flags.String("webui-listen", defaultWebUIListenAddress, "WebUI listen address")
-	webUIAuth := flags.Bool("webui-auth", true, "require authentication for non-loopback WebUI access")
+	webUIAuth := flags.Bool("webui-auth", true, "require authentication for non-loopback or proxied WebUI access")
 	webUIToken := flags.String("webui-token", "", "WebUI bearer token (overrides IVNPD_WEBUI_TOKEN)")
-	webUIRemoteWrite := flags.Bool("webui-remote-write", false, "allow WebUI configuration writes and restarts from non-loopback clients")
-	webUIShowPeers := flags.Bool("webui-show-peers", false, "expose peer router identities when WebUI is not loopback-bound")
+	webUIAllowedHosts := flags.String("webui-allowed-hosts", "", "comma-separated public Host names allowed for reverse-proxied WebUI access")
+	webUIRemoteWrite := flags.Bool("webui-remote-write", false, "allow WebUI configuration writes and restarts from non-loopback or proxied clients")
+	webUIShowPeers := flags.Bool("webui-show-peers", false, "expose peer router identities for non-loopback or proxied WebUI clients")
 	httpProxyEnabled := flags.Bool("http-proxy", true, "enable local HTTP outproxy (default :4444)")
 	socks5Enabled := flags.Bool("socks5", false, "enable local SOCKS5 proxy (default :4447)")
 	dataDir := flags.String("data-dir", "", "override data directory")
@@ -90,6 +91,11 @@ func run(args []string, stdout, stderr io.Writer) int {
 	})
 	if *gracefulShutdown < 0 || *gracefulShutdown > 15*time.Minute {
 		fmt.Fprintf(stderr, "ivnpd: invalid -graceful-shutdown %v: must be between 0s and 15m\n", *gracefulShutdown)
+		return 2
+	}
+	allowedWebUIHosts, hostErr := parseWebUIAllowedHosts(*webUIAllowedHosts)
+	if hostErr != nil {
+		fmt.Fprintf(stderr, "ivnpd: invalid -webui-allowed-hosts: %v\n", hostErr)
 		return 2
 	}
 	overrideConfig := func(target *state.ConfigurationOperating) {
@@ -187,6 +193,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 			ListenAddress:    *webUIListen,
 			BearerToken:      token,
 			DisableAuth:      !*webUIAuth,
+			AllowedHosts:     allowedWebUIHosts,
 			ConfigPath:       webUIConfigPath,
 			AllowRemoteWrite: *webUIRemoteWrite,
 			ShowPeers:        *webUIShowPeers,

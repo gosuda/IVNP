@@ -80,35 +80,49 @@ func startTestWebUIServer(t *testing.T, server *WebUIServer) string {
 func TestWebUIAccessPolicy(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
-		name         string
-		address      string
-		token        string
-		disableAuth  bool
-		wantLoopback bool
-		wantError    bool
+		name            string
+		address         string
+		token           string
+		disableAuth     bool
+		allowedHosts    []string
+		wantLoopback    bool
+		wantExternal    bool
+		wantRequireAuth bool
+		wantError       bool
 	}{
 		{name: "localhost", address: "localhost:7070", wantLoopback: true},
 		{name: "127 slash 8", address: "127.44.2.9:7070", wantLoopback: true},
 		{name: "IPv6 loopback", address: "[::1]:7070", wantLoopback: true},
 		{name: "loopback with disableAuth", address: "127.0.0.1:7070", disableAuth: true, wantLoopback: true},
 		{name: "localhost with disableAuth", address: "localhost:7070", disableAuth: true, wantLoopback: true},
-		{name: "explicit wildcard with token", address: "0.0.0.0:7070", token: "0123456789abcdef", wantLoopback: false},
+		{name: "loopback with loopback allowed host", address: "127.0.0.1:7070", allowedHosts: []string{"127.0.0.1"}, wantLoopback: true, wantExternal: false, wantRequireAuth: false},
+		{name: "loopback with allowed host requires token", address: "127.0.0.1:7070", allowedHosts: []string{"webui.example.com"}, wantError: true},
+		{name: "loopback with allowed host and token", address: "127.0.0.1:7070", token: "0123456789abcdef", allowedHosts: []string{"webui.example.com"}, wantLoopback: true, wantExternal: true, wantRequireAuth: true},
+		{name: "loopback with allowed host and disableAuth", address: "127.0.0.1:7070", disableAuth: true, allowedHosts: []string{"webui.example.com"}, wantLoopback: true, wantExternal: true, wantRequireAuth: false},
+		{name: "loopback with invalid allowed host", address: "127.0.0.1:7070", token: "0123456789abcdef", allowedHosts: []string{"*.proxy.example.com"}, wantError: true},
+		{name: "explicit wildcard with token", address: "0.0.0.0:7070", token: "0123456789abcdef", wantLoopback: false, wantRequireAuth: true},
 		{name: "wildcard without token", address: "0.0.0.0:7070", wantError: true},
 		{name: "wildcard with disableAuth", address: "0.0.0.0:7070", disableAuth: true, wantLoopback: false},
-		{name: "specific LAN address with token", address: "192.168.1.20:7070", token: "0123456789abcdef", wantLoopback: false},
+		{name: "specific LAN address with token", address: "192.168.1.20:7070", token: "0123456789abcdef", wantLoopback: false, wantRequireAuth: true},
 		{name: "specific LAN address with disableAuth", address: "192.168.1.20:7070", disableAuth: true, wantLoopback: false},
-		{name: "IPv6 wildcard with token", address: "[::]:7070", token: "0123456789abcdef", wantLoopback: false},
+		{name: "IPv6 wildcard with token", address: "[::]:7070", token: "0123456789abcdef", wantLoopback: false, wantRequireAuth: true},
 		{name: "missing port", address: "127.0.0.1", wantError: true},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
-			policy, err := parseWebUIAccessPolicy(test.address, test.token, test.disableAuth)
+			policy, err := parseWebUIAccessPolicy(test.address, test.token, test.disableAuth, test.allowedHosts)
 			if (err != nil) != test.wantError {
 				t.Fatalf("parseWebUIAccessPolicy(%q) error = %v, wantError %v", test.address, err, test.wantError)
 			}
 			if err == nil && policy.loopback != test.wantLoopback {
 				t.Fatalf("parseWebUIAccessPolicy(%q) loopback = %v, want %v", test.address, policy.loopback, test.wantLoopback)
+			}
+			if err == nil && policy.externalAllowed != test.wantExternal {
+				t.Fatalf("parseWebUIAccessPolicy(%q) externalAllowed = %v, want %v", test.address, policy.externalAllowed, test.wantExternal)
+			}
+			if err == nil && policy.requireAuth != test.wantRequireAuth {
+				t.Fatalf("parseWebUIAccessPolicy(%q) requireAuth = %v, want %v", test.address, policy.requireAuth, test.wantRequireAuth)
 			}
 		})
 	}
@@ -629,5 +643,388 @@ func TestWebUIConfigInMemoryConflict(t *testing.T) {
 	_ = response.Body.Close()
 	if response.StatusCode != http.StatusConflict {
 		t.Fatalf("PATCH /api/config status = %d, want 409, body: %s", response.StatusCode, body)
+	}
+}
+
+func TestParseWebUIAllowedHosts(t *testing.T) {
+	t.Parallel()
+	valid, err := parseWebUIAllowedHosts("WebUI.proxy.example.com., 203.0.113.10, [2001:db8::1]")
+	if err != nil {
+		t.Fatalf("parseWebUIAllowedHosts valid error = %v", err)
+	}
+	want := []string{"webui.proxy.example.com", "203.0.113.10", "2001:db8::1"}
+	if !slices.Equal(valid, want) {
+		t.Fatalf("parseWebUIAllowedHosts = %v, want %v", valid, want)
+	}
+	empty, err := parseWebUIAllowedHosts("   ")
+	if err != nil || len(empty) != 0 {
+		t.Fatalf("parseWebUIAllowedHosts empty = %v, %v", empty, err)
+	}
+	for _, invalid := range []string{
+		"*.proxy.example.com",
+		"https://webui.example.com",
+		"webui.example.com:443",
+		"webui.example.com/path",
+		"webui.example.com,",
+		",webui.example.com",
+		"-bad.example.com",
+		"bad-.example.com",
+		"bad..example.com",
+		"bad host.example.com",
+		"fe80::1%eth0",
+		"[fe80::1%eth0]",
+		"0.0.0.0",
+		"::",
+		"[::]",
+		"::ffff:0.0.0.0",
+		"224.0.0.1",
+		"[ff02::1]",
+	} {
+		if _, err := parseWebUIAllowedHosts(invalid); err == nil {
+			t.Errorf("parseWebUIAllowedHosts(%q) succeeded, want error", invalid)
+		}
+	}
+}
+
+func TestWebUIAllowedHostsReverseProxyIsolation(t *testing.T) {
+	t.Parallel()
+	const (
+		token       = "secret-token-123456"
+		allowedHost = "webui.example.com"
+		otherHost   = "other-tenant.example.com"
+	)
+
+	// Auto-generates bearer token when AllowedHosts is set on loopback without explicit token.
+	autoServer := newTestWebUIServer(t, WebUIConfig{
+		ListenAddress: "127.0.0.1:7070",
+		AllowedHosts:  []string{allowedHost},
+	})
+	if !autoServer.policy.requireAuth || len(autoServer.config.BearerToken) < 16 {
+		t.Fatalf("auto-generated auth policy = requireAuth:%v tokenLen:%d", autoServer.policy.requireAuth, len(autoServer.config.BearerToken))
+	}
+
+	server := newTestWebUIServer(t, WebUIConfig{
+		ListenAddress: "127.0.0.1:7070",
+		BearerToken:   token,
+		AllowedHosts:  []string{allowedHost},
+	})
+	passHandler := server.wrapMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeJSONResponse(w, http.StatusOK, map[string]bool{
+			"write_allowed": server.remoteWriteAllowed(r),
+			"show_peers":    server.peerIdentitiesVisible(r),
+		})
+	}))
+
+	newReq := func(method, path, host, remoteAddr string, headers map[string]string) *http.Request {
+		req := httptest.NewRequest(method, "http://"+host+path, nil)
+		req.Host = host
+		req.RemoteAddr = remoteAddr
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		return req
+	}
+
+	// 1. Unlisted host on the same proxy domain is rejected (DNS rebinding / cross-tenant guard).
+	rec := httptest.NewRecorder()
+	passHandler.ServeHTTP(rec, newReq(http.MethodGet, "/api/status", otherHost, "127.0.0.1:50000", map[string]string{
+		"Authorization": "Bearer " + token,
+	}))
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("unlisted host status = %d, want 403", rec.Code)
+	}
+
+	// 2. Non-loopback socket client is still rejected even for an allowed host.
+	rec = httptest.NewRecorder()
+	passHandler.ServeHTTP(rec, newReq(http.MethodGet, "/api/status", allowedHost, "192.168.1.50:50000", map[string]string{
+		"Authorization": "Bearer " + token,
+	}))
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("non-loopback remote addr status = %d, want 403", rec.Code)
+	}
+
+	// 3. Allowed host without bearer token gets 401 on /api/* and 200 on static /.
+	rec = httptest.NewRecorder()
+	passHandler.ServeHTTP(rec, newReq(http.MethodGet, "/api/status", allowedHost, "127.0.0.1:50000", nil))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("missing bearer token on /api/status = %d, want 401", rec.Code)
+	}
+	rec = httptest.NewRecorder()
+	passHandler.ServeHTTP(rec, newReq(http.MethodGet, "/", allowedHost, "127.0.0.1:50000", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("static / on allowed host = %d, want 200", rec.Code)
+	}
+
+	// 4. Proxied request on allowed host is classified as remote: writes blocked and peers hidden.
+	rec = httptest.NewRecorder()
+	passHandler.ServeHTTP(rec, newReq(http.MethodGet, "/api/status", allowedHost, "127.0.0.1:50000", map[string]string{
+		"Authorization": "Bearer " + token,
+	}))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("authorized allowed host status = %d, want 200", rec.Code)
+	}
+	var proxiedFlags map[string]bool
+	if err := json.Unmarshal(rec.Body.Bytes(), &proxiedFlags); err != nil {
+		t.Fatalf("decode proxied flags: %v", err)
+	}
+	if proxiedFlags["write_allowed"] || proxiedFlags["show_peers"] {
+		t.Fatalf("proxied request inherited local loopback privileges: %+v", proxiedFlags)
+	}
+
+	// 5. Loopback Host with X-Forwarded-For is treated as remote.
+	rec = httptest.NewRecorder()
+	passHandler.ServeHTTP(rec, newReq(http.MethodGet, "/api/status", "127.0.0.1:7070", "127.0.0.1:50000", map[string]string{
+		"Authorization":   "Bearer " + token,
+		"X-Forwarded-For": "203.0.113.99",
+	}))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("forwarded loopback status = %d, want 200", rec.Code)
+	}
+	var forwardedFlags map[string]bool
+	if err := json.Unmarshal(rec.Body.Bytes(), &forwardedFlags); err != nil {
+		t.Fatalf("decode forwarded flags: %v", err)
+	}
+	if forwardedFlags["write_allowed"] || forwardedFlags["show_peers"] {
+		t.Fatalf("forwarded request inherited local loopback privileges: %+v", forwardedFlags)
+	}
+
+	// 6. Listener with external AllowedHosts fails closed even when Host is 127.0.0.1:7070
+	// without forwarding headers, preventing privilege escalation through local TLS/TCP proxies.
+	rec = httptest.NewRecorder()
+	passHandler.ServeHTTP(rec, newReq(http.MethodGet, "/api/status", "127.0.0.1:7070", "127.0.0.1:50000", map[string]string{
+		"Authorization": "Bearer " + token,
+	}))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("loopback host on proxied listener status = %d, want 200", rec.Code)
+	}
+	var spoofedFlags map[string]bool
+	if err := json.Unmarshal(rec.Body.Bytes(), &spoofedFlags); err != nil {
+		t.Fatalf("decode spoofed loopback flags: %v", err)
+	}
+	if spoofedFlags["write_allowed"] || spoofedFlags["show_peers"] {
+		t.Fatalf("listener with external AllowedHosts granted local privileges on loopback Host: %+v", spoofedFlags)
+	}
+
+	// 6b. Pure loopback listener without external AllowedHosts retains direct local privileges
+	// while still isolating requests carrying forwarding headers.
+	localOnly := newTestWebUIServer(t, WebUIConfig{ListenAddress: "127.0.0.1:7070"})
+	localOnlyHandler := localOnly.wrapMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeJSONResponse(w, http.StatusOK, map[string]bool{
+			"write_allowed": localOnly.remoteWriteAllowed(r),
+			"show_peers":    localOnly.peerIdentitiesVisible(r),
+		})
+	}))
+	rec = httptest.NewRecorder()
+	localOnlyHandler.ServeHTTP(rec, newReq(http.MethodGet, "/api/status", "127.0.0.1:7070", "127.0.0.1:50000", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("local-only direct status = %d, want 200", rec.Code)
+	}
+	var localFlags map[string]bool
+	if err := json.Unmarshal(rec.Body.Bytes(), &localFlags); err != nil {
+		t.Fatalf("decode local flags: %v", err)
+	}
+	if !localFlags["write_allowed"] || !localFlags["show_peers"] {
+		t.Fatalf("local-only direct request lost loopback privileges: %+v", localFlags)
+	}
+	rec = httptest.NewRecorder()
+	localOnlyHandler.ServeHTTP(rec, newReq(http.MethodGet, "/api/status", "127.0.0.1:7070", "127.0.0.1:50000", map[string]string{
+		"X-Forwarded-For": "203.0.113.99",
+	}))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("local-only forwarded status = %d, want 200", rec.Code)
+	}
+	var localForwardedFlags map[string]bool
+	if err := json.Unmarshal(rec.Body.Bytes(), &localForwardedFlags); err != nil {
+		t.Fatalf("decode local forwarded flags: %v", err)
+	}
+	if localForwardedFlags["write_allowed"] || localForwardedFlags["show_peers"] {
+		t.Fatalf("local-only forwarded request kept loopback privileges: %+v", localForwardedFlags)
+	}
+
+	// 7. Same-origin HTTPS mutation passes Origin check (including default port :443 and trailing dot);
+	// cross-origin, cross-port, and malformed Origin mutations are blocked.
+	writeServer := newTestWebUIServer(t, WebUIConfig{
+		ListenAddress:    "127.0.0.1:7070",
+		BearerToken:      token,
+		AllowedHosts:     []string{allowedHost},
+		AllowRemoteWrite: true,
+		ShowPeers:        true,
+	})
+	writeHandler := writeServer.wrapMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeJSONResponse(w, http.StatusOK, map[string]bool{
+			"write_allowed": writeServer.remoteWriteAllowed(r),
+			"show_peers":    writeServer.peerIdentitiesVisible(r),
+		})
+	}))
+	rec = httptest.NewRecorder()
+	writeHandler.ServeHTTP(rec, newReq(http.MethodPatch, "/api/config", allowedHost, "127.0.0.1:50000", map[string]string{
+		"Authorization": "Bearer " + token,
+		"Origin":        "https://" + allowedHost,
+	}))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("same-origin HTTPS PATCH status = %d, want 200, body %q", rec.Code, rec.Body.String())
+	}
+	var optInFlags map[string]bool
+	if err := json.Unmarshal(rec.Body.Bytes(), &optInFlags); err != nil {
+		t.Fatalf("decode opt-in flags: %v", err)
+	}
+	if !optInFlags["write_allowed"] || !optInFlags["show_peers"] {
+		t.Fatalf("opt-in remote flags not respected: %+v", optInFlags)
+	}
+	for _, tc := range []struct {
+		name       string
+		host       string
+		origin     string
+		wantStatus int
+	}{
+		{name: "https default port 443 on Host", host: allowedHost + ":443", origin: "https://" + allowedHost, wantStatus: http.StatusOK},
+		{name: "https default port and trailing dot", host: "WEBUI.EXAMPLE.COM.:443", origin: "https://" + allowedHost, wantStatus: http.StatusOK},
+		{name: "http default port 80 on Host", host: "localhost:80", origin: "http://localhost", wantStatus: http.StatusOK},
+		{name: "http origin vs https port 443 Host", host: allowedHost + ":443", origin: "http://" + allowedHost, wantStatus: http.StatusForbidden},
+		{name: "cross-port localhost origin", host: "localhost:7070", origin: "http://localhost:8080", wantStatus: http.StatusForbidden},
+		{name: "cross-origin mutation", host: allowedHost, origin: "https://attacker.example", wantStatus: http.StatusForbidden},
+		{name: "origin with path rejected", host: allowedHost, origin: "https://" + allowedHost + "/evil", wantStatus: http.StatusForbidden},
+	} {
+		rec = httptest.NewRecorder()
+		writeHandler.ServeHTTP(rec, newReq(http.MethodPatch, "/api/config", tc.host, "127.0.0.1:50000", map[string]string{
+			"Authorization": "Bearer " + token,
+			"Origin":        tc.origin,
+		}))
+		if rec.Code != tc.wantStatus {
+			t.Fatalf("%s status = %d, want %d, body %q", tc.name, rec.Code, tc.wantStatus, rec.Body.String())
+		}
+	}
+
+	// 8. Delegated auth (-webui-auth=false) with AllowedHosts drops only token, keeps Host guard.
+	delegated := newTestWebUIServer(t, WebUIConfig{
+		ListenAddress: "127.0.0.1:7070",
+		DisableAuth:   true,
+		AllowedHosts:  []string{allowedHost},
+	})
+	delegatedHandler := delegated.wrapMiddleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	rec = httptest.NewRecorder()
+	delegatedHandler.ServeHTTP(rec, newReq(http.MethodGet, "/api/status", allowedHost, "127.0.0.1:50000", nil))
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("delegated auth allowed host status = %d, want 204", rec.Code)
+	}
+	rec = httptest.NewRecorder()
+	delegatedHandler.ServeHTTP(rec, newReq(http.MethodGet, "/api/status", otherHost, "127.0.0.1:50000", nil))
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("delegated auth unlisted host status = %d, want 403", rec.Code)
+	}
+
+	// 9. Non-loopback listener with AllowedHosts enforces the exact allowlist
+	// even for IP literals (both with and without token authentication).
+	for _, disableAuth := range []bool{false, true} {
+		nonLoopback := newTestWebUIServer(t, WebUIConfig{
+			ListenAddress: "0.0.0.0:7070",
+			BearerToken:   token,
+			DisableAuth:   disableAuth,
+			AllowedHosts:  []string{allowedHost},
+		})
+		nlHandler := nonLoopback.wrapMiddleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusNoContent)
+		}))
+		headers := map[string]string{}
+		if !disableAuth {
+			headers["Authorization"] = "Bearer " + token
+		}
+		for _, tc := range []struct {
+			host       string
+			wantStatus int
+		}{
+			{host: allowedHost, wantStatus: http.StatusNoContent},
+			{host: "127.0.0.1:7070", wantStatus: http.StatusNoContent},
+			{host: "192.168.1.20:7070", wantStatus: http.StatusForbidden},
+			{host: otherHost, wantStatus: http.StatusForbidden},
+		} {
+			rec = httptest.NewRecorder()
+			nlHandler.ServeHTTP(rec, newReq(http.MethodGet, "/api/status", tc.host, "192.168.1.50:50000", headers))
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("non-loopback disableAuth=%v host=%q status = %d, want %d", disableAuth, tc.host, rec.Code, tc.wantStatus)
+			}
+		}
+	}
+}
+
+type deadlineRecordingWriter struct {
+	httptest.ResponseRecorder
+	deadlines []time.Time
+}
+
+func (w *deadlineRecordingWriter) SetWriteDeadline(deadline time.Time) error {
+	w.deadlines = append(w.deadlines, deadline)
+	return nil
+}
+
+func TestWebUISSEOutlivesServerWriteTimeout(t *testing.T) {
+	t.Parallel()
+	server := newTestWebUIServer(t, WebUIConfig{ListenAddress: "127.0.0.1:0"})
+
+	// Unit-check deadline bracketing: bounded deadline before write, cleared after flush.
+	rec := &deadlineRecordingWriter{ResponseRecorder: *httptest.NewRecorder()}
+	if err := writeSSEMetricsFrame(rec, http.NewResponseController(rec), []byte(`{"type":"metrics"}`)); err != nil {
+		t.Fatalf("writeSSEMetricsFrame: %v", err)
+	}
+	if len(rec.deadlines) != 2 || rec.deadlines[0].IsZero() || !rec.deadlines[1].IsZero() {
+		t.Fatalf("SSE write deadlines = %v, want [non-zero, zero]", rec.deadlines)
+	}
+
+	// Integration-check against a real HTTP server with a short WriteTimeout.
+	ts := httptest.NewUnstartedServer(http.HandlerFunc(server.handleEvents))
+	ts.Config.WriteTimeout = 50 * time.Millisecond
+	ts.Start()
+	defer ts.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/api/events", nil)
+	if err != nil {
+		t.Fatalf("new SSE request: %v", err)
+	}
+	resp, err := ts.Client().Do(req)
+	if err != nil {
+		t.Fatalf("GET /api/events: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/events status = %d, want 200", resp.StatusCode)
+	}
+
+	reader := bufio.NewReader(resp.Body)
+	readFrame := func() string {
+		t.Helper()
+		eventLine, readErr := reader.ReadString('\n')
+		if readErr != nil {
+			t.Fatalf("read SSE event line: %v", readErr)
+		}
+		dataLine, readErr := reader.ReadString('\n')
+		if readErr != nil {
+			t.Fatalf("read SSE data line: %v", readErr)
+		}
+		if _, readErr = reader.ReadString('\n'); readErr != nil {
+			t.Fatalf("read SSE terminator line: %v", readErr)
+		}
+		if eventLine != "event: metrics\n" {
+			t.Fatalf("SSE event line = %q, want event: metrics", eventLine)
+		}
+		return dataLine
+	}
+
+	first := readFrame()
+	if !strings.HasPrefix(first, "data: ") {
+		t.Fatalf("initial SSE frame = %q", first)
+	}
+
+	// Wait longer than WriteTimeout, then broadcast a second frame.
+	timer := time.NewTimer(80 * time.Millisecond)
+	<-timer.C
+	server.broadcast([]byte(`{"type":"metrics","metrics":{"sampled_at":42}}`))
+
+	second := readFrame()
+	if !strings.Contains(second, `"sampled_at":42`) {
+		t.Fatalf("second SSE frame = %q, want sampled_at:42", second)
 	}
 }

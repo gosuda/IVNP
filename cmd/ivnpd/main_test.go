@@ -50,6 +50,9 @@ func TestRunRejectsInvalidArguments(t *testing.T) {
 	}{
 		{name: "unknown flag", args: []string{"-unknown"}, wantStderr: "flag provided but not defined"},
 		{name: "positional argument", args: []string{"unexpected"}, wantStderr: "ivnpd: unexpected positional arguments"},
+		{name: "invalid allowed host wildcard", args: []string{"-webui-allowed-hosts", "*.proxy.example.com"}, wantStderr: "invalid -webui-allowed-hosts"},
+		{name: "invalid allowed host scheme", args: []string{"-webui-allowed-hosts", "https://webui.example.com"}, wantStderr: "invalid -webui-allowed-hosts"},
+		{name: "invalid allowed host port", args: []string{"-webui-allowed-hosts", "webui.example.com:443"}, wantStderr: "invalid -webui-allowed-hosts"},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {

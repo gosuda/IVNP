@@ -327,14 +327,16 @@ func (s *WebUIServer) capabilities(r *http.Request) statusCapabilities {
 		ConfigWritable:    reason == "",
 		ConfigWriteReason: reason,
 		Restart:           s.config.ConfigPath != "" && s.restartHook != nil,
-		PeerIdentities:    s.peerIdentitiesVisible(),
+		PeerIdentities:    s.peerIdentitiesVisible(r),
 	}
 }
 
-// peerIdentitiesVisible applies the peer identity policy: loopback-bound
-// listeners always show peers; other listeners require -webui-show-peers.
-func (s *WebUIServer) peerIdentitiesVisible() bool {
-	return s.policy.loopback || s.config.ShowPeers
+// peerIdentitiesVisible applies the peer identity policy: direct local
+// loopback requests on a loopback-only listener see peers; non-loopback
+// listeners and listeners with external allowed hosts require
+// -webui-show-peers because a local proxy shares the loopback peer address.
+func (s *WebUIServer) peerIdentitiesVisible(r *http.Request) bool {
+	return (s.policy.loopback && !s.policy.externalAllowed && requestIsLocalLoopback(r)) || s.config.ShowPeers
 }
 
 func (s *WebUIServer) handleMetrics(w http.ResponseWriter, r *http.Request) {
@@ -401,7 +403,7 @@ func (s *WebUIServer) handleTunnels(w http.ResponseWriter, r *http.Request) {
 	snapshot := current.RegistrySnapshot()
 	nowTime := time.Now()
 	now := uint64(nowTime.UnixMilli())
-	showPeers := s.peerIdentitiesVisible()
+	showPeers := s.peerIdentitiesVisible(r)
 	response := tunnelsResponse{
 		ExploratoryInboundActive:  snapshot.Tunnel.ExploratoryInboundActive,
 		ExploratoryInboundTarget:  config.Tunnel.ExploratoryInboundTarget,
@@ -528,7 +530,7 @@ func (s *WebUIServer) handlePeers(w http.ResponseWriter, r *http.Request) {
 		methodNotAllowed(w, http.MethodGet)
 		return
 	}
-	if !s.peerIdentitiesVisible() {
+	if !s.peerIdentitiesVisible(r) {
 		writeAPIError(w, http.StatusForbidden, "peer identities are hidden; start ivnpd with -webui-show-peers to show them")
 		return
 	}
