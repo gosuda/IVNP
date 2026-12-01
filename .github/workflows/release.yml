@@ -1,13 +1,17 @@
 name: Release
 
 # Pushing a v* tag builds reproducible static ivnpd binaries (with embedded
-# WebUI) for Linux, macOS, and Windows on GitHub-hosted runners, verifies
-# clean-room byte-for-byte reproducibility per target, generates and verifies
-# SLSA v1.0 Build Level 2 provenance, and publishes a GitHub Release with
-# curated release notes (docs/releases/<tag>.md or CHANGELOG.md) and direct
-# attestation links. A hyphenated tag (such as v0.8.1-rc.1) publishes a
-# pre-release. Pull requests touching the release pipeline and manual runs
-# execute every step except release publication.
+# WebUI) for Linux, macOS, and Windows plus linux/{amd64,arm64} ivnp-reseed
+# binaries on GitHub-hosted runners, verifies clean-room byte-for-byte
+# reproducibility per target, packages multi-arch Distroless OCI images to
+# GHCR (ghcr.io/gosuda/ivnpd and ghcr.io/gosuda/ivnp-reseed), generates and
+# verifies SLSA v1.0 Build Level 2 provenance for both archives and OCI
+# digests, and publishes a GitHub Release with curated release notes
+# (docs/releases/<tag>.md or CHANGELOG.md) and direct attestation links. A
+# hyphenated tag (such as v0.9.0-rc.1) publishes a pre-release without moving
+# floating latest/major/minor container tags. Pull requests touching the
+# release pipeline and manual runs execute every build and smoke-test step
+# except registry and release publication.
 on:
   push:
     tags:
@@ -17,6 +21,8 @@ on:
       - .github/workflows/release.yml
       - scripts/repro-build.sh
       - scripts/extract-release-notes.sh
+      - cmd/ivnpd/Dockerfile
+      - cmd/ivnp-reseed/Dockerfile
       - CHANGELOG.md
       - docs/releases/**
   workflow_dispatch:
@@ -40,16 +46,17 @@ jobs:
       fail-fast: true
       matrix:
         include:
-          - { goos: linux, goarch: amd64, want_arch: "GOAMD64=v2" }
-          - { goos: linux, goarch: arm64, want_arch: "GOARM64=v8.0" }
-          - { goos: darwin, goarch: amd64, want_arch: "GOAMD64=v1" }
-          - { goos: darwin, goarch: arm64, want_arch: "GOARM64=v8.4" }
-          - { goos: windows, goarch: amd64, want_arch: "GOAMD64=v2" }
-          - { goos: windows, goarch: arm64, want_arch: "GOARM64=v8.1" }
+          - { goos: linux, goarch: amd64, want_arch: "GOAMD64=v2", container: true }
+          - { goos: linux, goarch: arm64, want_arch: "GOARM64=v8.0", container: true }
+          - { goos: darwin, goarch: amd64, want_arch: "GOAMD64=v1", container: false }
+          - { goos: darwin, goarch: arm64, want_arch: "GOARM64=v8.4", container: false }
+          - { goos: windows, goarch: amd64, want_arch: "GOAMD64=v2", container: false }
+          - { goos: windows, goarch: arm64, want_arch: "GOARM64=v8.1", container: false }
     env:
       GOOS: ${{ matrix.goos }}
       GOARCH: ${{ matrix.goarch }}
       WANT_ARCH: ${{ matrix.want_arch }}
+      BUILD_CONTAINER: ${{ matrix.container }}
       CGO_ENABLED: "0"
     steps:
       - name: Checkout repository
@@ -64,7 +71,7 @@ jobs:
           go-version-file: go.mod
           cache: true
 
-      - name: Build ivnpd and verify clean-room reproducibility
+      - name: Build binaries and verify clean-room reproducibility
         shell: bash
         run: |
           set -euo pipefail
@@ -86,11 +93,13 @@ jobs:
           clean_dir="${RUNNER_TEMP}/ivnp-clean-repro-${target}"
           clean_cache="${RUNNER_TEMP}/ivnp-clean-gocache-${target}"
           clean_bin="${RUNNER_TEMP}/clean-${target}-${exe}"
+          reseed_a_bin="${RUNNER_TEMP}/build-a-${target}-ivnp-reseed"
+          reseed_clean_bin="${RUNNER_TEMP}/clean-${target}-ivnp-reseed"
           cleanup() {
-            rm -rf -- "$build_a_bin" "$clean_dir" "$clean_cache" "$clean_bin"
+            rm -rf -- "$build_a_bin" "$clean_dir" "$clean_cache" "$clean_bin" "$reseed_a_bin" "$reseed_clean_bin"
           }
           trap cleanup EXIT
-          rm -rf -- "$build_a_bin" "$clean_dir" "$clean_cache" "$clean_bin"
+          rm -rf -- "$build_a_bin" "$clean_dir" "$clean_cache" "$clean_bin" "$reseed_a_bin" "$reseed_clean_bin"
 
           ./scripts/repro-build.sh "$build_a_bin" ./cmd/ivnpd
 
@@ -101,10 +110,10 @@ jobs:
 
           sha_a=$(sha256sum -- "$build_a_bin" | awk '{ print $1 }')
           sha_b=$(sha256sum -- "$clean_bin" | awk '{ print $1 }')
-          echo "Build A SHA-256: $sha_a"
-          echo "Clean B SHA-256: $sha_b"
+          echo "ivnpd Build A SHA-256: $sha_a"
+          echo "ivnpd Clean B SHA-256: $sha_b"
           if [ "$sha_a" != "$sha_b" ]; then
-            echo "clean-room reproducibility mismatch for ${target}: ${sha_a} != ${sha_b}" >&2
+            echo "clean-room reproducibility mismatch for ivnpd ${target}: ${sha_a} != ${sha_b}" >&2
             go version -m "$build_a_bin" >&2 || true
             go version -m "$clean_bin" >&2 || true
             exit 1
@@ -136,6 +145,33 @@ jobs:
             "dist/${name}/${exe}" -memory -test-config
           fi
 
+          if [ "$BUILD_CONTAINER" = "true" ]; then
+            mkdir -p "container-ivnpd/${GOOS}/${GOARCH}" "container-reseed/${GOOS}/${GOARCH}"
+            cp -- "$build_a_bin" "container-ivnpd/${GOOS}/${GOARCH}/ivnpd"
+            chmod 0755 "container-ivnpd/${GOOS}/${GOARCH}/ivnpd"
+
+            ./scripts/repro-build.sh "$reseed_a_bin" ./cmd/ivnp-reseed
+            GOCACHE="$clean_cache" "$clean_dir/scripts/repro-build.sh" "$reseed_clean_bin" ./cmd/ivnp-reseed
+            rsha_a=$(sha256sum -- "$reseed_a_bin" | awk '{ print $1 }')
+            rsha_b=$(sha256sum -- "$reseed_clean_bin" | awk '{ print $1 }')
+            echo "ivnp-reseed Build A SHA-256: $rsha_a"
+            echo "ivnp-reseed Clean B SHA-256: $rsha_b"
+            if [ "$rsha_a" != "$rsha_b" ]; then
+              echo "clean-room reproducibility mismatch for ivnp-reseed ${target}: ${rsha_a} != ${rsha_b}" >&2
+              exit 1
+            fi
+            cp -- "$reseed_a_bin" "container-reseed/${GOOS}/${GOARCH}/ivnp-reseed"
+            chmod 0755 "container-reseed/${GOOS}/${GOARCH}/ivnp-reseed"
+            if [ "$(go env GOHOSTOS)/$(go env GOHOSTARCH)" = "${GOOS}/${GOARCH}" ]; then
+              reseed_ver=$("container-reseed/${GOOS}/${GOARCH}/ivnp-reseed" -version)
+              echo "ivnp-reseed -version: $reseed_ver"
+              if [ "$GITHUB_REF_TYPE" = "tag" ] && [ "$reseed_ver" != "ivnp-reseed ${GITHUB_REF_NAME}" ]; then
+                echo "ivnp-reseed -version (${reseed_ver}) differs from tag ${GITHUB_REF_NAME}" >&2
+                exit 1
+              fi
+            fi
+          fi
+
           cp -- LICENSE README.md "dist/${name}/"
           source_date_epoch=$(git log -1 --format=%ct)
           chmod 0755 "dist/${name}/${exe}"
@@ -159,9 +195,235 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+      - name: Upload container binaries (ivnpd)
+        if: matrix.container
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: container-ivnpd-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: container-ivnpd
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload container binaries (ivnp-reseed)
+        if: matrix.container
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: container-reseed-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: container-reseed
+          if-no-files-found: error
+          retention-days: 7
+
+  publish-containers:
+    name: Build & attest SLSA v1.0 L2 GHCR images
+    needs: [build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    outputs:
+      ivnpd_image: ${{ steps.ctx.outputs.ivnpd_image }}
+      ivnpd_digest: ${{ steps.push-ivnpd.outputs.digest }}
+      ivnpd_attestation_url: ${{ steps.attest-ivnpd.outputs.attestation-url }}
+      reseed_image: ${{ steps.ctx.outputs.reseed_image }}
+      reseed_digest: ${{ steps.push-reseed.outputs.digest }}
+      reseed_attestation_url: ${{ steps.attest-reseed.outputs.attestation-url }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Download container binaries (ivnpd)
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: container-ivnpd-*
+          path: stage-ivnpd
+          merge-multiple: true
+
+      - name: Download container binaries (ivnp-reseed)
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: container-reseed-*
+          path: stage-reseed
+          merge-multiple: true
+
+      - name: Prepare deterministic container contexts
+        id: ctx
+        shell: bash
+        run: |
+          set -euo pipefail
+          owner_lc=$(printf '%s' "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')
+          epoch=$(git log -1 --format=%ct)
+          mkdir -p stage-ivnpd/data stage-reseed/data
+          chmod 0755 stage-ivnpd/linux/amd64/ivnpd stage-ivnpd/linux/arm64/ivnpd
+          chmod 0755 stage-reseed/linux/amd64/ivnp-reseed stage-reseed/linux/arm64/ivnp-reseed
+          find stage-ivnpd stage-reseed -exec touch -h -d "@${epoch}" -- {} +
+          {
+            printf 'owner_lc=%s\n' "$owner_lc"
+            printf 'source_date_epoch=%s\n' "$epoch"
+            printf 'ivnpd_image=ghcr.io/%s/ivnpd\n' "$owner_lc"
+            printf 'reseed_image=ghcr.io/%s/ivnp-reseed\n' "$owner_lc"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GitHub Container Registry
+        if: github.ref_type == 'tag'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Compute release metadata (ivnpd)
+        id: meta-ivnpd
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ steps.ctx.outputs.ivnpd_image }}
+          tags: |
+            type=semver,pattern=v{{version}}
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{major}}
+            type=sha,prefix=sha-
+            type=raw,value=latest,enable=${{ github.ref_type == 'tag' && !contains(github.ref_name, '-') }}
+          labels: |
+            org.opencontainers.image.title=ivnpd
+            org.opencontainers.image.description=IVNP standalone I2P/IVNP overlay router daemon (Distroless static)
+            org.opencontainers.image.licenses=MIT
+
+      - name: Compute release metadata (ivnp-reseed)
+        id: meta-reseed
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ steps.ctx.outputs.reseed_image }}
+          tags: |
+            type=semver,pattern=v{{version}}
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{major}}
+            type=sha,prefix=sha-
+            type=raw,value=latest,enable=${{ github.ref_type == 'tag' && !contains(github.ref_name, '-') }}
+          labels: |
+            org.opencontainers.image.title=ivnp-reseed
+            org.opencontainers.image.description=IVNP autonomous dual-homed I2P/IVNP floodfill crawler and SU3 reseed server (Distroless static)
+            org.opencontainers.image.licenses=MIT
+
+      - name: Dry-run build and smoke test (ivnpd)
+        if: github.ref_type != 'tag'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: stage-ivnpd
+          file: cmd/ivnpd/Dockerfile
+          target: prebuilt
+          platforms: linux/amd64
+          load: true
+          push: false
+          provenance: false
+          sbom: false
+          tags: ivnpd:dryrun
+          build-args: SOURCE_DATE_EPOCH=${{ steps.ctx.outputs.source_date_epoch }}
+
+      - name: Dry-run build and smoke test (ivnp-reseed)
+        if: github.ref_type != 'tag'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: stage-reseed
+          file: cmd/ivnp-reseed/Dockerfile
+          target: prebuilt
+          platforms: linux/amd64
+          load: true
+          push: false
+          provenance: false
+          sbom: false
+          tags: ivnp-reseed:dryrun
+          build-args: SOURCE_DATE_EPOCH=${{ steps.ctx.outputs.source_date_epoch }}
+
+      - name: Verify dry-run container images
+        if: github.ref_type != 'tag'
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm ivnpd:dryrun -version
+          docker run --rm ivnpd:dryrun -memory -test-config
+          docker run --rm ivnp-reseed:dryrun -version
+
+      - name: Build and push multi-arch GHCR image (ivnpd)
+        id: push-ivnpd
+        if: github.ref_type == 'tag'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: stage-ivnpd
+          file: cmd/ivnpd/Dockerfile
+          target: prebuilt
+          platforms: linux/amd64,linux/arm64
+          push: true
+          provenance: false
+          sbom: false
+          tags: ${{ steps.meta-ivnpd.outputs.tags }}
+          labels: ${{ steps.meta-ivnpd.outputs.labels }}
+          build-args: SOURCE_DATE_EPOCH=${{ steps.ctx.outputs.source_date_epoch }}
+
+      - name: Build and push multi-arch GHCR image (ivnp-reseed)
+        id: push-reseed
+        if: github.ref_type == 'tag'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: stage-reseed
+          file: cmd/ivnp-reseed/Dockerfile
+          target: prebuilt
+          platforms: linux/amd64,linux/arm64
+          push: true
+          provenance: false
+          sbom: false
+          tags: ${{ steps.meta-reseed.outputs.tags }}
+          labels: ${{ steps.meta-reseed.outputs.labels }}
+          build-args: SOURCE_DATE_EPOCH=${{ steps.ctx.outputs.source_date_epoch }}
+
+      - name: Attest SLSA v1.0 L2 provenance (ivnpd)
+        id: attest-ivnpd
+        if: github.ref_type == 'tag' && github.event.repository.private != true
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ steps.ctx.outputs.ivnpd_image }}
+          subject-digest: ${{ steps.push-ivnpd.outputs.digest }}
+          push-to-registry: true
+
+      - name: Attest SLSA v1.0 L2 provenance (ivnp-reseed)
+        id: attest-reseed
+        if: github.ref_type == 'tag' && github.event.repository.private != true
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ steps.ctx.outputs.reseed_image }}
+          subject-digest: ${{ steps.push-reseed.outputs.digest }}
+          push-to-registry: true
+
+      - name: Verify GHCR OCI SLSA v1.0 L2 attestations
+        if: github.ref_type == 'tag' && steps.attest-ivnpd.outcome == 'success' && steps.attest-reseed.outcome == 'success'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IVNPD_REF: oci://${{ steps.ctx.outputs.ivnpd_image }}@${{ steps.push-ivnpd.outputs.digest }}
+          RESEED_REF: oci://${{ steps.ctx.outputs.reseed_image }}@${{ steps.push-reseed.outputs.digest }}
+        run: |
+          set -euo pipefail
+          for ref in "$IVNPD_REF" "$RESEED_REF"; do
+            gh attestation verify "$ref" \
+              --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
+              --source-ref "$GITHUB_REF" \
+              --deny-self-hosted-runners
+          done
+
   publish:
     name: Attest SLSA v1.0 L2 and publish
-    needs: [build]
+    needs: [build, publish-containers]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -177,6 +439,7 @@ jobs:
       - name: Download archives
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
+          pattern: ivnpd-*
           path: dist
           merge-multiple: true
 
@@ -223,6 +486,12 @@ jobs:
         shell: bash
         env:
           ATTESTATION_URL: ${{ steps.attest.outputs.attestation-url }}
+          IVNPD_IMAGE: ${{ needs.publish-containers.outputs.ivnpd_image }}
+          IVNPD_DIGEST: ${{ needs.publish-containers.outputs.ivnpd_digest }}
+          IVNPD_ATTEST_URL: ${{ needs.publish-containers.outputs.ivnpd_attestation_url }}
+          RESEED_IMAGE: ${{ needs.publish-containers.outputs.reseed_image }}
+          RESEED_DIGEST: ${{ needs.publish-containers.outputs.reseed_digest }}
+          RESEED_ATTEST_URL: ${{ needs.publish-containers.outputs.reseed_attestation_url }}
           REPO_FULL: ${{ github.repository }}
           COMMIT_SHA: ${{ github.sha }}
         run: |
@@ -233,14 +502,29 @@ jobs:
           fi
           ./scripts/extract-release-notes.sh "$tag_label" "$REPO_FULL" "$COMMIT_SHA" notes.md
           {
+            if [ -n "${IVNPD_DIGEST}" ] && [ -n "${RESEED_DIGEST}" ]; then
+              printf '\n## Container images (GHCR, multi-arch `linux/amd64` + `linux/arm64`)\n\n'
+              printf '| Image | Pinned digest | SLSA v1.0 L2 attestation |\n'
+              printf '| :--- | :--- | :--- |\n'
+              printf '| `%s:%s` | `%s` | %s |\n' "${IVNPD_IMAGE}" "${tag_label}" "${IVNPD_DIGEST}" "${IVNPD_ATTEST_URL:-n/a}"
+              printf '| `%s:%s` | `%s` | %s |\n\n' "${RESEED_IMAGE}" "${tag_label}" "${RESEED_DIGEST}" "${RESEED_ATTEST_URL:-n/a}"
+              printf 'Verify GHCR OCI image provenance before deploying:\n\n'
+              printf '```bash\n'
+              printf 'gh attestation verify oci://%s@%s \\\n' "${IVNPD_IMAGE}" "${IVNPD_DIGEST}"
+              printf '  --repo %s \\\n' "${REPO_FULL}"
+              printf '  --signer-workflow %s/.github/workflows/release.yml \\\n' "${REPO_FULL}"
+              printf '  --source-ref refs/tags/%s \\\n' "${tag_label}"
+              printf '  --deny-self-hosted-runners\n'
+              printf '```\n'
+            fi
             printf '\n## Build provenance attestation\n\n'
-            printf 'GitHub Actions generated SLSA v1.0 Build Level 2 provenance for every release archive and `SHA256SUMS` on GitHub-hosted runners.\n\n'
+            printf 'GitHub Actions generated SLSA v1.0 Build Level 2 provenance for every release archive, `SHA256SUMS`, and GHCR OCI container image on GitHub-hosted runners.\n\n'
             if [ -n "${ATTESTATION_URL}" ]; then
-              printf -- '- **Release attestation record**: %s\n' "${ATTESTATION_URL}"
+              printf -- '- **Release archive attestation record**: %s\n' "${ATTESTATION_URL}"
             fi
             printf -- '- **All repository attestations**: https://github.com/%s/attestations\n' "${REPO_FULL}"
             printf -- '- **Offline Sigstore bundle**: `ivnpd-%s.sigstore.json`\n\n' "${tag_label}"
-            printf 'Verify online against GitHub attestations or offline with the attached Sigstore bundle:\n\n'
+            printf 'Verify release archives online against GitHub attestations or offline with the attached Sigstore bundle:\n\n'
             printf '```bash\n'
             printf 'gh attestation verify ivnpd-%s-linux-amd64.tar.gz \\\n' "${tag_label}"
             printf '  --bundle ivnpd-%s.sigstore.json \\\n' "${tag_label}"
