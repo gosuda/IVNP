@@ -98,31 +98,32 @@ A critical failure mode in overlay routers occurs when forwarding a bulk `Tunnel
 
 In I2P, tunnel IDs are 32-bit unsigned integers (`uint32`) chosen per hop. Relying on a raw `uint32` tunnel ID to manage circuit lifecycle creates an ABA hazard: if a tunnel expires or is replaced by a maintenance pass while a worker goroutine is midway through encrypting a packet or waiting on a send queue, a newly installed circuit or premature key wipe can corrupt in-flight state.
 
-### `CircuitToken` and `circuitLifetime` (`dataplane/internal/tunnel/circuits.go`)
+### `CircuitToken` and Reference-Counted Circuit Draining (`dataplane/internal/tunnel/circuits.go`)
 
-IVNP solves this with installation-scoped tokens and reference-counted draining:
+IVNP solves this with installation-scoped value tokens (`16 B`, pointer-free) and reference-counted slot draining:
 
 ```
 InstallOutbound / InstallInbound / InstallParticipant
        │
        ▼
-CircuitToken { id: uint32, generation: *circuitLifetime (refs = 1) }
+CircuitToken { gen: uint64, id: uint32, runtimeID: uint32 }  (slot refs = 1)
        │
-       ├──► Active packet acquires ref (refs.Add(1)) under shard RLock
+       ├──► Active packet acquires ref (hot.refs.Add(1)) under shard RLock
        │    Shard RLock is released BEFORE AES-256-CBC transform & I/O
        │
        ├──► Policy replacement calls RemoveCircuitToken(token)
-       │    Matches exact pointer (circuit.lifetime == token.generation)
-       │    Marks circuit.retired = true and drops table ref (refs.Add(-1))
+       │    Matches exact runtimeID + generation (hot.generation == token.gen)
+       │    Marks cold.retired = true and drops table ref (hot.refs.Add(-1))
        │
-       └──► In-flight packet finishes and calls circuit.release()
-            When refs reaches 0:
+       └──► In-flight packet finishes and releases the slot
+            When hot.refs reaches 0:
             1. Zeroes all LayerCipher key schedules (ReleaseSensitive)
             2. Releases endpoint fragment reassembly slab leases
+            3. Returns the slot index to the shard free list
 ```
 
-- **64-Way Sharded Circuit Table**: `tunnel.Runtime` partitions circuits across 64 `circuitShard` instances (`tunnelID & 63`). Workers hold `shard.mu.RLock()` only long enough to look up the circuit and increment `circuitLifetime.refs`. All AES-256-CBC layer encryption and network I/O run outside the shard lock.
-- **Generation Matching**: `RemoveCircuitToken(token)` removes a table entry only if its internal `circuitLifetime` pointer matches `token.generation`. Stale teardown requests from a previous rotation cannot evict a newly installed circuit that happens to share the same numeric tunnel ID.
+- **64-Way Cache-Line-Padded Circuit Table**: `tunnel.Runtime` partitions circuits across 64 cache-line-padded `circuitShard` instances (`tunnelID & 63`), each mapping numeric tunnel IDs (`map[uint32]uint32`, `noscan`) to chunked hot/cold slot arenas. Workers hold `shard.mu.RLock()` only long enough to resolve the hot slot and increment `hot.refs`. All AES-256-CBC layer encryption and network I/O run outside the shard lock.
+- **Generation Matching**: `RemoveCircuitToken(token)` removes a table entry only if `token.runtimeID` matches the runtime and `hot.generation == token.gen`. Stale teardown requests from a previous rotation cannot evict a newly installed circuit that happens to share the same numeric tunnel ID.
 - **Destination Route Draining (`PreparedRouteSender`)**: In `dataplane/internal/router/prepared_routes.go`, outbound destination routes (`PreparedRoute`) are similarly reference-counted. When the control plane refreshes a destination's route snapshot (`InstallRoute`), in-flight sends complete on the old snapshot before its reference count drops to zero.
 
 ---
@@ -161,11 +162,11 @@ All binary parsers in `foundation`, `dataplane`, and `controlplane` are built on
 - **`wire.Writer`**: Wraps a caller-provided fixed-capacity destination slice `dst`. `PutU8`..`PutU64`, `Put`, and `Reserve(n)` write directly into `dst[off : off+n]` and return `ErrShortBuffer` if capacity is exceeded; `Writer` never calls `append` or grows backing arrays on the heap.
 - **Structural Parse Before Signature Verification**: In `foundation/internal/netdb`, `ParseRouterInfo`, `ParseLeaseSet2`, `ParseEncryptedLeaseSet`, and `ParseMetaLeaseSet` validate wire layout, canonical option sorting (`ValidateCanonical`), and field bounds in zero allocations *before* any signature verification runs. Callers check cheap admission predicates (`netId`, freshness timestamps, duplicate versions) before paying for Ed25519, RedDSA, or RSA verification.
 
-### Power-of-Two Slab Pooling (`internal/pool/slab.go` & `internal/packet/buffer.go`)
+### I2P-Aligned Slab Pooling (`internal/pool/slab.go` & `internal/packet/buffer.go`)
 
-- **`pool.Lease`**: Manages 9 power-of-two `sync.Pool` size classes from $2^8$ (`256 B`) through $2^{16}$ (`65,536 B`). Rather than pooling raw `[]byte` values (which allocate a 24-byte slice header on the heap when boxed into `any`), `leaseSlabs` pools `*pool.Lease` struct pointers.
+- **`pool.Lease`**: Manages 10 I2P-aligned `sync.Pool` size classes (`256 B`, `512 B`, `1,088 B`, `1,536 B`, `2,048 B`, `4,224 B`, `8 KiB`, `16 KiB`, `32 KiB`, `64 KiB`) sized to match hot protocol frames (`1,028 B` `TunnelData`, `1,472 B` SSU2/VQUIC packets, `4,097 B` `RouterInfo` buffers). Each pooled slab co-locates the `Lease` header and fixed backing array `[N]byte` in a single heap allocation (`ptrSpan = 8 B`) and pools `*pool.Lease` pointers to avoid slice-header boxing on `sync.Pool.Put`. `AcquireLease(0)` returns a shared immutable sentinel without allocating.
 - **`Lease.ReleaseSensitive()`**: Calls `clear(l.buf[:cap(l.buf)])` over the full backing slab before returning the lease to the pool.
-- **`packet.Buffer`**: Single-owner packet buffer combining a pooled `Buffer` struct with a `pool.Lease`. Pre-reserves leading headroom (`reserved`) so transport and tunnel layers can prepend framing headers via `Push(n)` and append payloads via `Append(n)` without copying or reallocating.
+- **`packet.Buffer`**: Single-owner 56-byte packet buffer (fitting in one 64-byte cache line) combining a pooled `Buffer` struct with a `pool.Lease`. Pre-reserves leading headroom (`reserved`) so transport and tunnel layers can prepend framing headers via `Push(n)` and append payloads via `Append(n)` without copying or reallocating.
 
 ### Explicit Cryptographic Wiping (`cryptography/sensitive.go`)
 
@@ -177,9 +178,9 @@ type Sensitive interface {
 }
 ```
 
-- **`X25519PrivateKey` (`cryptography/x25519.go`)**: Stores only a raw `[32]byte` scalar. During `ECDH` or `PublicKey`, it constructs a short-lived `crypto/ecdh.PrivateKey`, copies the output into caller storage, and immediately calls `clear(secret)` on the intermediate slice returned by stdlib. Calling `ReleaseSensitive()` zeroes the `[32]byte` scalar and marks the key released (`ErrSensitiveReleased`).
-- **`MLKEMPrivateKey` (`cryptography/mlkem.go`)**: Stores only the 64-byte FIPS-203 seed (`[mlkem.SeedSize]byte`), reconstructing the decapsulation key on demand and zeroing intermediate buffers after each decapsulation.
-- **`ChaCha20Poly1305` (`cryptography/chacha.go`)**: Zeroes the 32-byte key array and drops the inner `cipher.AEAD` reference on `ReleaseSensitive()`.
+- **`X25519PrivateKey` (`cryptography/x25519.go`)**: Stores a raw `[32]byte` scalar and precomputed `[32]byte` public key, executing zero-allocation scalar multiplication on stack-allocated unsaturated 5x51-bit `field25519` limbs (`x25519ScalarMult` and `x25519ScalarBaseMult`). `InitX25519PrivateKey` initializes caller-owned stack storage in zero allocations, and `ReleaseSensitive()` zeroes both `[32]byte` arrays and marks the key released (`ErrSensitiveReleased`).
+- **`MLKEMPrivateKey` (`cryptography/mlkem.go`)**: Stores the 64-byte FIPS-203 seed (`[mlkem.SeedSize]byte`) and caches the parsed `*mlkem.DecapsulationKey768` or `*mlkem.DecapsulationKey1024` handle on `GenerateMLKEM` (and caches parsed encapsulation keys on `MLKEMPublicKey`). `ReleaseSensitive()` zeroes the seed, drops the cached decapsulation handle, and rejects further use; `Decapsulate` clears intermediate shared-secret slices before returning.
+- **`ChaCha20Poly1305` (`cryptography/chacha.go`)**: Zeroes the 32-byte key array and drops the inner `cipher.AEAD` reference on `ReleaseSensitive()`. Stateless helpers (`SealChaCha20Poly1305To`, `OpenChaCha20Poly1305To`, `XORChaCha20Stream`) wipe stack cipher and Poly1305 state before returning.
 
 ---
 

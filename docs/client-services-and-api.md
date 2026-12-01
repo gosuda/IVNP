@@ -84,7 +84,7 @@ IVNP enforces a compile-time boundary between authenticated and unauthenticated 
 | `dest.ListenUnauthPacketContext` -> `*UnauthPacketConn` | **No** | `"meta"`, `"packet3"`, `"datagram3"`, `"<net>-datagram3"` | `Datagram3` (Protocol `20`, 32B claimed source hash) |
 | `dest.ListenUnauthPacketContext` -> `*UnauthPacketConn` | **No** | `"raw"`, `"udp-raw"`, `"<net>-raw"` | `Raw` (Protocol `18`, 0B header) |
 
-Passing a raw or `datagram3` network string to `ListenPacket` fails with an explicit constructor error. `UnauthPacketConn.ReadPacket(p)` returns `UnauthPacket{ClaimedSource Hash, HasClaimedSource bool, FromPort uint16}`, making it impossible to pass an unverified sender hash to code expecting a verified `net.Addr`.
+Passing a raw or `datagram3` network string to `ListenPacket` fails with an explicit constructor error. `*PacketConn` also exposes typed zero-allocation companion methods `ReadFromAddr(p []byte) (int, Addr, error)` and `WriteToAddr(p []byte, target Addr) (int, error)` alongside `net.PacketConn` so callers can avoid `net.Addr` interface boxing on datagram hot paths. `UnauthPacketConn.ReadPacket(p)` returns `UnauthPacket{ClaimedSource Hash, HasClaimedSource bool, FromPort uint16}`, making it impossible to pass an unverified sender hash to code expecting a verified `net.Addr`.
 
 ---
 
