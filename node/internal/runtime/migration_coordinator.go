@@ -1944,6 +1944,8 @@ func (c *MigrationCoordinator) switchRemote(slot uint32, targetIdx uint8, isFail
 	}
 	targetTrack := c.netTrackAt(slot, targetIdx)
 	targetTrack.unhealthy = false
+	targetTrack.sent = 0
+	targetTrack.retransmitted = 0
 	targetTrack.lastInboundNano = nowNano
 	path := memberDefaultConnectionPath(c.memberByIdx(targetIdx))
 	if c.stream != nil {

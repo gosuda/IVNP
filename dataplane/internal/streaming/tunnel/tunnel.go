@@ -1934,7 +1934,10 @@ func (n *TunnelNetwork) deliver(ctx context.Context, connection *tunnelConn, wir
 	if n.telemetryObserver != nil {
 		var retrans uint64
 		if retransmit {
-			retrans = 1
+			graceUntil := connection.migrationGraceUntil.Load()
+			if graceUntil == 0 || n.now() >= graceUntil {
+				retrans = 1
+			}
 		}
 		n.telemetryObserver.ObserveRoutePacketOutcome(connection.peer, connection.ActiveNetwork(), 1, retrans)
 	}
