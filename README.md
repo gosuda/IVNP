@@ -26,12 +26,12 @@ Requires **Go 1.27+**.
 
 ### Install and Run
 
-#### Prebuilt Binaries (SLSA v1.0 Level 2 Attested)
+#### Prebuilt Binaries & GHCR Images (SLSA v1.0 Level 2 Attested)
 
-Each GitHub Release publishes reproducible static `ivnpd` binaries (with the embedded WebUI) for `linux/amd64`, `linux/arm64`, `darwin/amd64`, `darwin/arm64`, `windows/amd64`, and `windows/arm64`, alongside `SHA256SUMS` and a Sigstore provenance bundle (`ivnpd-<VERSION>.sigstore.json`):
+Each GitHub Release publishes reproducible static `ivnpd` binaries (with the embedded WebUI) for `linux/amd64`, `linux/arm64`, `darwin/amd64`, `darwin/arm64`, `windows/amd64`, and `windows/arm64`, alongside `SHA256SUMS`, a Sigstore provenance bundle (`ivnpd-<VERSION>.sigstore.json`), and multi-architecture Distroless OCI images (`ghcr.io/gosuda/ivnpd` and `ghcr.io/gosuda/ivnp-reseed`):
 
 ```sh
-VERSION="v0.8.1"
+VERSION="v0.9.0"
 ARCHIVE="ivnpd-${VERSION}-linux-amd64.tar.gz"
 BASE="https://github.com/gosuda/IVNP/releases/download/${VERSION}"
 
@@ -83,7 +83,7 @@ ivnpd -memory
 | **HTTP Proxy** | `127.0.0.1:4444` | `.i2p` eepsite proxy and clearnet outproxy forwarding (`HTTP` and `CONNECT`) |
 | **SOCKS5 Proxy** | `127.0.0.1:4447` | SOCKS5 `CONNECT` proxy for `.b32.i2p` and base64 destinations (enable with `-socks5`) |
 | **SAM v3.3 Bridge** | `127.0.0.1:7656` (TCP) / `7655` (UDP) | Simple Anonymous Messaging v3.1-v3.3 control and datagram sockets |
-| **Control API** | `127.0.0.1:7650` | Bearer-authenticated status, readiness, destination catalog, `RouterInfo` extraction, and manual peer import endpoints (`/readyz`, `/status`, `/destinations`, `GET /router-info`, `POST /peers/import`; opt-in) |
+| **Control API** | `127.0.0.1:7650` | Bearer-authenticated status, readiness, graceful drain, destination catalog, `RouterInfo` extraction, and manual peer import endpoints (`/readyz`, `/status`, `POST /drain`, `/destinations`, `GET /router-info`, `POST /peers/import`; opt-in) |
 | **Metrics & Probes** | `127.0.0.1:9090` | Dedicated Prometheus `/metrics` and `/healthz`, `/livez`, `/readyz` listener (opt-in; `/healthz`, `/livez`, `/readyz`, `/varz` are also served on `:7070`, where `/varz` requires the WebUI token when one is set) |
 
 ### Daemon Configuration & Flags
@@ -126,6 +126,8 @@ Common CLI flags:
 - `-webui-show-peers`: Expose peer router `.b32.i2p` identities in `/api/tunnels` and `/api/peers` when the WebUI listener is not loopback-bound.
 - `-http-proxy` / `-socks5`: Enable or disable proxy listeners from the command line.
 - `-log-level <debug|info|warn|error>` / `-log-format <text|json>`: Configure structured logging (`SIGHUP` reloads `log.level` at runtime on Unix).
+- `-graceful-shutdown <duration>`: Override `[router] graceful_shutdown_timeout` (`0s..15m`) to reject new participating transit builds while letting active participating tunnels expire before exit (a second `SIGINT`/`SIGTERM` aborts drain immediately).
+- `-healthcheck <url>`: Query a local health endpoint and exit `0` on HTTP `200` or `1` otherwise (used by Distroless container healthchecks).
 - `-test-config`: Validate configuration syntax and security invariants, then exit.
 
 ---
@@ -303,6 +305,7 @@ Detailed architectural guides, codebase maps, and wire-level protocol references
 | [**Garlic, Streaming & Datagrams**](docs/garlic-streaming-and-datagrams.md) | `ECIES-X25519-AEAD-Ratchet` state machine, two-phase `NewSession` commit, I2P Streaming TCB, congestion control, and Datagram1/Raw/Datagram2/Datagram3 codecs |
 | [**Control Plane & NetDB**](docs/controlplane-and-netdb.md) | Split Kademlia XOR NetDB, floodfill operations, iterative lookups, confirmed publication, paired tunnel pool maintenance, SU3 reseed verification, and UPnP/NAT-PMP port mapping |
 | [**Client Services & Public API**](docs/client-services-and-api.md) | Root Go API (`gosuda.org/ivnp`), SAM v3.3 server/client, HTTP & SOCKS5 proxies, AddressBook, and `ivnpd` WebUI REST/SSE API |
+| [**Node Deployment Guide**](docs/node-deployment.md) | Production deployment for dual-homed (`i2p` + `ivnp_net`) and `ivnp_net`-only relays/floodfills, SLSA v1.0 L2 binary verification, Linux isolation hardening, and identity backups |
 | [**Private Networks, Presets & Tuning Guide**](docs/private-networks-and-presets.md) | `public`, `dedicated`, `direct`, and `client` presets, complete raw parameter matrices, realistic deployment scenarios (end-user zero-listener apps, clipboard-sync sidecars, LAN meshes, multi-site overlays), and Go/INI tuning recipes |
 | [**Verification, Simulation & Tooling**](docs/testing-and-simulation.md) | Standard test/lint commands, architectural DAG checks, deterministic simulation testing (`simnet` & `dstoverlay`), and live network integration tests |
 | [**Subsystem Reference: L0-L3 (Utilities, Crypto, Foundation & State)**](docs/subsystems-l0-l3-foundation-and-state.md) | Code-level reference for `internal/*`, `cryptography`, `foundation`, `observability`, `interfaces/*`, and `state` (`router.state` binary bundle layout) |
@@ -312,6 +315,10 @@ Detailed architectural guides, codebase maps, and wire-level protocol references
 | [**Reseed Server Manual (`ivnp-reseed`)**](cmd/ivnp-reseed/README.md) | Autonomous DHT crawler, TCP prober, Max-Min XOR peer selector, deterministic RSA-4096 SU3 packager, and HTTP server |
 
 ---
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for code verification requirements and how to contribute by running a relay or floodfill node ([docs/node-deployment.md](docs/node-deployment.md)).
 
 ## License
 

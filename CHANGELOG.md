@@ -2,6 +2,30 @@
 
 This file records the observable changes of each `IVNP` release. The release workflow [`.github/workflows/release.yml`](.github/workflows/release.yml) publishes curated notes from `docs/releases/<tag>.md` when present and otherwise extracts the matching section from this file. A tag containing a hyphen (such as `v0.8.1-rc.1`) publishes a pre-release.
 
+## [v0.9.0] - 2026-12-01
+
+This minor release adds graceful participating transit tunnel draining on shutdown across `controlplane`, `node`, the public `gosuda.org/ivnp` Go API, `ivnpd`, and `ivnp-reseed`, introduces per-network transport and Veil SNI/fallback controls in `cmd/ivnp-reseed`, adds relaxed loopback fallback limits for single-port `:443` HTTPS co-hosting, ships SLSA v1.0 Build Level 2 multi-architecture Distroless container images on GitHub Container Registry (GHCR), and adds contributor and white-label production node deployment documentation.
+
+### Graceful Transit Tunnel Drain
+- **Control plane & observability (`controlplane`, `observability`, `state`)**:
+  - Added `[router] graceful_shutdown_timeout` (`0s..15m`), `BuildManager.SetDraining` / `ActiveParticipatingCount`, `LocalRouterInfo.SetNoTransit`, `Controller.BeginDrain` / `Drain(ctx)`, and Prometheus gauges `ivnp_router_draining` and `ivnp_tunnel_participating_active`.
+  - Draining routers reject new participating tunnel builds politely (`code 30`, `TUNNEL_REJECT_BANDWIDTH`), republish non-transit capabilities (`K`/`H`), keep active participating tunnels forwarding until natural expiry, and exit immediately once active participating tunnels reach `0`.
+- **Client Control API, Public Go API, and CLI (`client`, `node`, `gosuda.org/ivnp`, `cmd/ivnpd`, `cmd/ivnp-reseed`)**:
+  - Exposed `(*Router).Drain(ctx)` in `gosuda.org/ivnp`, `POST /drain` and `draining` / `participating_tunnels` on Control API `/status` and `/readyz` (HTTP `503` while draining), `-graceful-shutdown` / `-healthcheck` flags in `ivnpd`, and `-graceful-shutdown` (`RESEED_GRACEFUL_SHUTDOWN`) plus VCS-backed `-version` stamping in `ivnp-reseed`. A second `SIGINT`/`SIGTERM` aborts an active drain immediately.
+
+### Single-Port `:443` Co-Hosting, SNI Proxy & Per-Network Controls
+- **Loopback fallback policy (`dataplane/internal/transport/veil`, `dataplane/internal/router`)**:
+  - Added `DefaultLocalFallbackPolicy` (4 MiB / 60s DoS bounds) automatically selected when a VTLS or VQUIC fallback address is a literal loopback endpoint (`127.0.0.0/8` or `::1`), enabling co-hosted HTTPS services (such as local reseed servers serving ~1 MiB SU3 bundles) to share port `443` via built-in VTLS fallback while keeping the strict 96 KiB anti-open-proxy cutoff on all remote fallback targets.
+- **Per-network transport & SNI overrides (`cmd/ivnp-reseed`, `networks.go`)**:
+  - Added per-network `-net-disable-transports`, `-net-vtls-sni`, `-net-vtls-fallback`, `-net-vquic-sni`, `-net-vquic-fallback` flags and `RESEED_NET_<ID>_*` environment variables so operators can disable `NTCP2`/`SSU2`/`VQUIC` and pin explicit SNI hostnames independently per `netId` behind an L4 SNI reverse proxy.
+  - Added `OfficialIVNPReseedURLs()` in `networks.go` to streamline onboarding community reseed servers via pull requests.
+
+### SLSA v1.0 L2 GHCR Container Release Pipeline & Deployment Guide
+- **Multi-arch Distroless GHCR images (`cmd/ivnpd/Dockerfile`, `cmd/ivnp-reseed/Dockerfile`, `.github/workflows/release.yml`)**:
+  - Packages clean-room reproducibility-verified `linux/amd64` and `linux/arm64` binaries into digest-pinned `gcr.io/distroless/static-debian12:nonroot` images published to `ghcr.io/gosuda/ivnpd` and `ghcr.io/gosuda/ivnp-reseed` with SemVer release-linked tags and Sigstore SLSA v1.0 Build Level 2 OCI referrer attestations verified inline via `gh attestation verify oci://...`.
+- **Contributor and node deployment docs (`CONTRIBUTING.md`, `docs/node-deployment.md`)**:
+  - Added white-labeled production deployment recipes for recommended dual-homed (`i2p` + `ivnp_net`) and lightweight `ivnp_net`-only nodes, port `443` co-hosting and SNI reverse-proxy configs, collapsible Linux isolation configurations (zero capabilities, `RootDirectory`, custom seccomp allowlist, eBPF SSRF filter, enforcing AppArmor), per-release random-salt hash-desynchronized auto-updates, and a default reseed server PR onboarding checklist.
+
 ## [v0.8.2] - 2026-12-01
 
 This release adds opt-in bounded transit participation, dual-stack IPv6 transport binding, environment variable parity for router advertisement flags, and public-I2P-aligned floodfill K and Sybil bounds to the dedicated-network crawler in `cmd/ivnp-reseed`.

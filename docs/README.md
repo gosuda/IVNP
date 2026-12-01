@@ -40,6 +40,8 @@ This directory contains the architectural specifications, subsystem maps, and wi
   - Root Go API (`Router`, `Destination`, multi-network Happy Eyeballs dialing, merged listeners, and `PacketConn` vs. `UnauthPacketConn`).
   - SAM v3.3 server and external client, HTTP/HTTPS-CONNECT eepsite and outproxy gateway, SOCKS5 proxy, and lock-free AddressBook service.
   - `ivnpd` daemon CLI, INI configuration schema, and WebUI REST/SSE endpoints.
+- **[Node Deployment Guide](node-deployment.md)**
+  Production deployment instructions for recommended dual-homed (`i2p` + `ivnp_net`) and lightweight `ivnp_net`-only floodfill/relay nodes, including SLSA v1.0 L2 prebuilt binary verification, cgroup resource bounds, Linux kernel isolation (zero capabilities, minimal `RootDirectory`, custom seccomp allowlist, eBPF SSRF filter, and enforcing AppArmor), automated updates, and encrypted key backups.
 - **[Private Networks, Presets & Parameter Tuning Guide](private-networks-and-presets.md)**
   Explains why public I2P defaults stall 2-to-20 node or single-subnet networks, provides the complete raw parameter matrix across `public`, `dedicated`, and `direct`, maps each preset to realistic engineering workloads (such as personal clipboard-sync sidecars, office LAN service meshes, and multi-site dedicated overlays), and includes runnable Go and `ivnp.conf` configuration recipes.
 - **[Verification, Simulation & Tooling](testing-and-simulation.md)**

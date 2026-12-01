@@ -207,6 +207,25 @@ Usage of ivnp-reseed:
   -router-ipv6
         Enable dual-stack IPv4+IPv6 sockets ([::]) on embedded router(s)
         (default false, env RESEED_ROUTER_IPV6)
+  -net-disable-transports string
+        Per-network disabled transports as <netid>:<transport> pairs, comma-separated
+        (for example 105:ntcp2,105:ssu2; env RESEED_NET_DISABLE_TRANSPORTS or
+        per-network RESEED_NET_<ID>_DISABLE_TRANSPORTS)
+  -net-vtls-sni string
+        Per-network forced VTLS SNI as <netid>:<host> pairs, comma-separated
+        (disables auto-pinning; env RESEED_NET_VTLS_SNI or RESEED_NET_<ID>_VTLS_SNI)
+  -net-vtls-fallback string
+        Per-network VTLS fallback host:port as <netid>:<addr> pairs
+        (env RESEED_NET_VTLS_FALLBACK or RESEED_NET_<ID>_VTLS_FALLBACK)
+  -net-vquic-sni string
+        Per-network forced VQUIC SNI as <netid>:<host> pairs, comma-separated
+        (disables auto-pinning; env RESEED_NET_VQUIC_SNI or RESEED_NET_<ID>_VQUIC_SNI)
+  -net-vquic-fallback string
+        Per-network VQUIC fallback host:port as <netid>:<addr> pairs
+        (env RESEED_NET_VQUIC_FALLBACK or RESEED_NET_<ID>_VQUIC_FALLBACK)
+  -graceful-shutdown duration
+        Graceful transit tunnel drain timeout on shutdown (0s..15m;
+        env RESEED_GRACEFUL_SHUTDOWN; second signal aborts drain immediately)
   -no-router
         Disable embedded router (offline replay/test mode)
   -pprof string
@@ -243,6 +262,12 @@ Usage of ivnp-reseed:
 | `RESEED_ROUTER_ADVERTISE_HOST` | `-router-advertise-host` | Public host or IP advertised in embedded `RouterInfo` records (requires `-router-port`). |
 | `RESEED_ROUTER_ADVERTISE_PORT` | `-router-advertise-port` | External port advertised when NAT forwards a different port to `-router-port`. |
 | `RESEED_ROUTER_IPV6` | `-router-ipv6` | Enable dual-stack IPv4+IPv6 sockets (`[::]`) on embedded router(s) (`false` by default). |
+| `RESEED_NET_DISABLE_TRANSPORTS` / `RESEED_NET_<ID>_DISABLE_TRANSPORTS` | `-net-disable-transports` | Disable individual transports per network (`ntcp2`, `ssu2`, `vtls`, `vquic`); at least one transport must remain enabled per network. |
+| `RESEED_NET_VTLS_SNI` / `RESEED_NET_<ID>_VTLS_SNI` | `-net-vtls-sni` | Force explicit VTLS SNI hostname(s) per dedicated network (`netId != 2`), disabling SNI auto-pinning for that context. |
+| `RESEED_NET_VTLS_FALLBACK` / `RESEED_NET_<ID>_VTLS_FALLBACK` | `-net-vtls-fallback` | Set VTLS fallback `host:port` per dedicated network (literal loopback targets use relaxed local-origin bounds). |
+| `RESEED_NET_VQUIC_SNI` / `RESEED_NET_<ID>_VQUIC_SNI` | `-net-vquic-sni` | Force explicit VQUIC SNI hostname(s) per dedicated network (`netId != 2`), disabling SNI auto-pinning for that context. |
+| `RESEED_NET_VQUIC_FALLBACK` / `RESEED_NET_<ID>_VQUIC_FALLBACK` | `-net-vquic-fallback` | Set VQUIC fallback `host:port` per dedicated network. |
+| `RESEED_GRACEFUL_SHUTDOWN` | `-graceful-shutdown` | Graceful transit tunnel drain timeout (`0s..15m`) before stopping embedded routers on `SIGTERM`/`SIGINT`. |
 | `RESEED_ADMIN_LISTEN` | `-admin-listen` | Separate HTTP admin listener for manual peer import and `RouterInfo` export (disabled when empty). |
 | `RESEED_ADMIN_TOKEN` | `-admin-token` | Bearer token for `-admin-listen` (mandatory `>= 16` bytes for non-loopback binds). |
 
