@@ -993,6 +993,9 @@ def main() -> int:
 
     expected_sha = parse_checksum(http_get(assets["SHA256SUMS"]).decode("utf-8"), archive_name)
     stage_dir = tempfile.mkdtemp(prefix="ivnpd-stage-", dir=CACHE_DIR)
+    # Allow RUN_USER to traverse the temporary staging directory during -test-config
+    # preflight; stage_dir holds only the public release archive and binary.
+    os.chmod(stage_dir, 0o755)
     try:
         archive_path = os.path.join(stage_dir, archive_name)
         log(f"downloading {archive_name} into disk cache {stage_dir}")
@@ -1030,8 +1033,12 @@ def main() -> int:
 
         for conf in CONFIGS:
             preflight = subprocess.run(
-                ["su", "-s", "/bin/sh", RUN_USER, "-c", 'exec "$1" -config "$2" -test-config', "--", staged_bin, conf],
-                capture_output=True, text=True, timeout=15,
+                [staged_bin, "-config", conf, "-test-config"],
+                user=RUN_USER,
+                group=RUN_USER,
+                capture_output=True,
+                text=True,
+                timeout=15,
             )
             if preflight.returncode != 0:
                 raise RuntimeError(f"-test-config failed for {conf}: {preflight.stderr.strip()}")
