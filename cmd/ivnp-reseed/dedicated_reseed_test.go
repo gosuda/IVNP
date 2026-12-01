@@ -405,3 +405,63 @@ func TestDedicatedReseedLiveCrawlerAndAdminAPI(t *testing.T) {
 		t.Fatalf("public /stats leaked dedicated admin-imported peer")
 	}
 }
+
+func TestConfigureDedicatedCrawlerRouterProfileTransitAndIPv6(t *testing.T) {
+	base := configureDedicatedCrawlerRouter(DedicatedRunnerConfig{
+		NetID:          105,
+		DataDir:        t.TempDir(),
+		RouterPort:     14443,
+		AdvertisedHost: "198.51.100.10",
+		AdvertisedPort: 14443,
+		SharePortGroup: sharedReseedPortGroup,
+	})
+	if !base.Router.Floodfill || base.Router.Transit {
+		t.Fatalf("default dedicated crawler Floodfill=%t Transit=%t, want true/false", base.Router.Floodfill, base.Router.Transit)
+	}
+	if base.Router.MaxTransitTunnels != 0 || base.Router.MaxTransitBandwidthBytesPerSecond != 0 {
+		t.Fatalf("non-transit dedicated crawler limits = (%d, %d), want (0, 0)", base.Router.MaxTransitTunnels, base.Router.MaxTransitBandwidthBytesPerSecond)
+	}
+	if !base.Network.IPv4 || base.Network.IPv6 || base.NTCP2.Bind.Host != "0.0.0.0" {
+		t.Fatalf("IPv4-only dedicated config = ipv4:%t ipv6:%t bind:%s", base.Network.IPv4, base.Network.IPv6, base.NTCP2.Bind.Host)
+	}
+	if base.NTCP2.MaxSessions != defaultDedicatedMaxSessions || base.VQUIC.MaxSessions != defaultDedicatedMaxSessions {
+		t.Fatalf("dedicated MaxSessions = (%d, %d), want %d", base.NTCP2.MaxSessions, base.VQUIC.MaxSessions, defaultDedicatedMaxSessions)
+	}
+	if base.Reseed.Enabled || !base.Tunnel.DisableBandwidthLimit || base.NetDB.RouterInfoFloodfillK != 1 || base.NetDB.LeaseSetFloodfillK != 1 {
+		t.Fatalf("dedicated profile defaults not applied: reseed=%t uncapBW=%t riK=%d lsK=%d", base.Reseed.Enabled, base.Tunnel.DisableBandwidthLimit, base.NetDB.RouterInfoFloodfillK, base.NetDB.LeaseSetFloodfillK)
+	}
+
+	dual := configureDedicatedCrawlerRouter(DedicatedRunnerConfig{
+		NetID:             105,
+		DataDir:           t.TempDir(),
+		Transit:           true,
+		MaxTransitTunnels: 256,
+		MaxTransitBPS:     4 << 20,
+		MaxSessions:       48,
+		IPv6:              true,
+		RouterPort:        14443,
+		AdvertisedHost:    "198.51.100.10",
+		AdvertisedPort:    14443,
+		SharePortGroup:    sharedReseedPortGroup,
+	})
+	if !dual.Router.Transit || dual.Router.MaxTransitTunnels != 256 || dual.Router.MaxTransitBandwidthBytesPerSecond != 4<<20 {
+		t.Fatalf("transit dedicated config = transit:%t tunnels:%d bps:%d", dual.Router.Transit, dual.Router.MaxTransitTunnels, dual.Router.MaxTransitBandwidthBytesPerSecond)
+	}
+	if !dual.Network.IPv4 || !dual.Network.IPv6 {
+		t.Fatalf("dual-stack network flags = ipv4:%t ipv6:%t, want true/true", dual.Network.IPv4, dual.Network.IPv6)
+	}
+	for _, tr := range []struct {
+		name string
+		bind string
+		max  int
+	}{
+		{"NTCP2", dual.NTCP2.Bind.Host, dual.NTCP2.MaxSessions},
+		{"SSU2", dual.SSU2.Bind.Host, dual.SSU2.MaxSessions},
+		{"VTLS", dual.VTLS.Bind.Host, dual.VTLS.MaxSessions},
+		{"VQUIC", dual.VQUIC.Bind.Host, dual.VQUIC.MaxSessions},
+	} {
+		if tr.bind != "::" || tr.max != 48 {
+			t.Fatalf("%s bind=%q max=%d, want :: / 48", tr.name, tr.bind, tr.max)
+		}
+	}
+}

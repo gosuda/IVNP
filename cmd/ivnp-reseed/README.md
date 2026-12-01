@@ -163,6 +163,20 @@ Usage of ivnp-reseed:
         Run isolated embedded floodfill crawler router(s) for -dedicated-netids
         sharing -router-port via SharedPortMux (default true, env RESEED_DEDICATED_CRAWL;
         disabled when -no-router is set)
+  -dedicated-transit
+        Allow bounded transit tunnel participation on dedicated crawler routers for
+        -dedicated-netids; the primary public crawler always disables transit
+        (default false, env RESEED_DEDICATED_TRANSIT)
+  -dedicated-max-transit-tunnels int
+        Maximum participating transit tunnels per dedicated crawler when -dedicated-transit
+        is enabled (default 256, 0 uses router default 2048; env RESEED_DEDICATED_MAX_TRANSIT_TUNNELS)
+  -dedicated-max-transit-bps int
+        Aggregate transit bandwidth limit in bytes/sec per dedicated crawler when
+        -dedicated-transit is enabled (default 4194304 [4 MiB/s], 0 uncapped;
+        env RESEED_DEDICATED_MAX_TRANSIT_BPS)
+  -dedicated-max-sessions int
+        Maximum transport sessions per transport on dedicated crawler routers
+        (default 64, env RESEED_DEDICATED_MAX_SESSIONS)
   -admin-listen string
         Separate authenticated HTTP admin listener for manual peer import and
         RouterInfo export (for example 127.0.0.1:8081; disabled when empty,
@@ -180,14 +194,19 @@ Usage of ivnp-reseed:
         (stretched, salted with -signer-id); changing it changes the signing key
         (default "hkdf-sha512", env RESEED_SEED_KDF)
   -router-port int
-        Port for embedded router NTCP2/SSU2 transports (default 0 for random/ephemeral)
+        Port for embedded router NTCP2/SSU2 transports (default 0 for random/ephemeral,
+        env RESEED_ROUTER_PORT)
   -router-advertise-host string
         Public host or IP advertised in the embedded router's RouterInfo so remote
         routers can establish inbound connections (env RESEED_ROUTER_ADVERTISE_HOST).
         Requires -router-port.
   -router-advertise-port int
         Public port advertised when NAT port forwarding maps an external port to a
-        different internal -router-port (default: same as -router-port)
+        different internal -router-port (default: same as -router-port,
+        env RESEED_ROUTER_ADVERTISE_PORT)
+  -router-ipv6
+        Enable dual-stack IPv4+IPv6 sockets ([::]) on embedded router(s)
+        (default false, env RESEED_ROUTER_IPV6)
   -no-router
         Disable embedded router (offline replay/test mode)
   -pprof string
@@ -216,6 +235,14 @@ Usage of ivnp-reseed:
 | `RESEED_DEDICATED_NETIDS` | `-dedicated-netids` | Comma-separated dedicated IVNP network IDs co-served alongside the primary public network (`1..255`, excluding `2`). |
 | `RESEED_DEDICATED_SEED_DIR` | `-dedicated-seed-dir` | Root directory containing `net-<id>/*.dat` signed `RouterInfo` files for dedicated IVNP networks. |
 | `RESEED_DEDICATED_CRAWL` | `-dedicated-crawl` | Enable isolated embedded floodfill crawler routers for `-dedicated-netids` sharing `-router-port` (`true` by default unless `-no-router` is set). |
+| `RESEED_DEDICATED_TRANSIT` | `-dedicated-transit` | Allow bounded transit tunnel participation on dedicated crawler routers (`false` by default; primary public `netId = 2` crawler always keeps transit disabled). |
+| `RESEED_DEDICATED_MAX_TRANSIT_TUNNELS` | `-dedicated-max-transit-tunnels` | Maximum participating transit tunnels per dedicated crawler when `-dedicated-transit` is enabled (default `256`). |
+| `RESEED_DEDICATED_MAX_TRANSIT_BPS` | `-dedicated-max-transit-bps` | Aggregate transit bandwidth cap in bytes/sec per dedicated crawler when `-dedicated-transit` is enabled (default `4194304`, 4 MiB/s). |
+| `RESEED_DEDICATED_MAX_SESSIONS` | `-dedicated-max-sessions` | Per-transport session cap on dedicated crawler routers (default `64`). |
+| `RESEED_ROUTER_PORT` | `-router-port` | Shared TCP/UDP port for embedded router transports (`0` for ephemeral). |
+| `RESEED_ROUTER_ADVERTISE_HOST` | `-router-advertise-host` | Public host or IP advertised in embedded `RouterInfo` records (requires `-router-port`). |
+| `RESEED_ROUTER_ADVERTISE_PORT` | `-router-advertise-port` | External port advertised when NAT forwards a different port to `-router-port`. |
+| `RESEED_ROUTER_IPV6` | `-router-ipv6` | Enable dual-stack IPv4+IPv6 sockets (`[::]`) on embedded router(s) (`false` by default). |
 | `RESEED_ADMIN_LISTEN` | `-admin-listen` | Separate HTTP admin listener for manual peer import and `RouterInfo` export (disabled when empty). |
 | `RESEED_ADMIN_TOKEN` | `-admin-token` | Bearer token for `-admin-listen` (mandatory `>= 16` bytes for non-loopback binds). |
 

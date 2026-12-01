@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/rsa"
 	"crypto/sha256"
@@ -26,9 +27,12 @@ import (
 )
 
 const (
-	maxDedicatedSeedFiles     = 4000
-	maxDedicatedSeedFileBytes = 64 << 10
-	sharedReseedPortGroup     = "reseed-router"
+	maxDedicatedSeedFiles             = 4000
+	maxDedicatedSeedFileBytes         = 64 << 10
+	sharedReseedPortGroup             = "reseed-router"
+	defaultDedicatedMaxTransitTunnels = 256
+	defaultDedicatedMaxTransitBPS     = 4 << 20
+	defaultDedicatedMaxSessions       = 64
 )
 
 var (
@@ -266,20 +270,25 @@ func loadPersistedDedicatedPackage(id uint8, su3Path string, server *ReseedServe
 // DedicatedRunnerConfig configures one isolated dedicated-network reseed
 // runner (and optional live embedded floodfill crawler).
 type DedicatedRunnerConfig struct {
-	NetID          uint8
-	DataDir        string
-	TempDir        string
-	SeedDir        string
-	SignerID       string
-	PrivKey        *rsa.PrivateKey
-	Server         *ReseedServer
-	Logger         *slog.Logger
-	CrawlEnabled   bool
-	RouterPort     int
-	AdvertisedHost string
-	AdvertisedPort int
-	SocketRuntime  dataplane.RouterSocketRuntime
-	SharePortGroup string
+	NetID             uint8
+	DataDir           string
+	TempDir           string
+	SeedDir           string
+	SignerID          string
+	PrivKey           *rsa.PrivateKey
+	Server            *ReseedServer
+	Logger            *slog.Logger
+	CrawlEnabled      bool
+	Transit           bool
+	MaxTransitTunnels int
+	MaxTransitBPS     int64
+	MaxSessions       int
+	IPv6              bool
+	RouterPort        int
+	AdvertisedHost    string
+	AdvertisedPort    int
+	SocketRuntime     dataplane.RouterSocketRuntime
+	SharePortGroup    string
 }
 
 // DedicatedNetworkRunner manages peer collection, optional live floodfill
@@ -320,7 +329,7 @@ func NewDedicatedNetworkRunner(cfg DedicatedRunnerConfig) (*DedicatedNetworkRunn
 }
 
 func configureDedicatedCrawlerRouter(cfg DedicatedRunnerConfig) state.ConfigurationOperating {
-	op := state.ConfigurationDefaultOperating()
+	op := state.ConfigurationDefaultOperatingForProfile(state.ConfigurationNetworkProfileDedicated)
 	op.DataDir = filepath.Join(cfg.DataDir, fmt.Sprintf("router-net-%d", cfg.NetID))
 	op.StateDir = filepath.Join(op.DataDir, "state")
 	op.StatePath = filepath.Join(op.StateDir, "router.state")
@@ -332,8 +341,17 @@ func configureDedicatedCrawlerRouter(cfg DedicatedRunnerConfig) state.Configurat
 	op.State.MaxDestinations = 1
 	op.Network.ID = uint32(cfg.NetID)
 	op.Network.Profile = state.ConfigurationNetworkProfileDedicated
+	op.Network.IPv4 = true
+	op.Network.IPv6 = cfg.IPv6
 	op.Router.Floodfill = true
-	op.Router.Transit = false
+	op.Router.Transit = cfg.Transit
+	if cfg.Transit {
+		op.Router.MaxTransitTunnels = cfg.MaxTransitTunnels
+		op.Router.MaxTransitBandwidthBytesPerSecond = cfg.MaxTransitBPS
+	} else {
+		op.Router.MaxTransitTunnels = 0
+		op.Router.MaxTransitBandwidthBytesPerSecond = 0
+	}
 
 	port := uint16(0)
 	if cfg.RouterPort > 0 && cfg.RouterPort <= 65535 {
@@ -343,9 +361,14 @@ func configureDedicatedCrawlerRouter(cfg DedicatedRunnerConfig) state.Configurat
 	if cfg.AdvertisedHost != "" && port > 0 {
 		advertised = state.ConfigurationEndpoint{Host: cfg.AdvertisedHost, Port: uint16(cfg.AdvertisedPort)}
 	}
-	bind := state.ConfigurationEndpoint{Host: "0.0.0.0", Port: port}
+	bindHost := "0.0.0.0"
+	if cfg.IPv6 {
+		bindHost = "::"
+	}
+	bind := state.ConfigurationEndpoint{Host: bindHost, Port: port}
 	shareGroup := cfg.SharePortGroup
 	sharePort := shareGroup != ""
+	maxSessions := cmp.Or(cfg.MaxSessions, defaultDedicatedMaxSessions)
 
 	configureTransport := func(dst *state.ConfigurationTransport) {
 		dst.Enabled = true
@@ -353,8 +376,8 @@ func configureDedicatedCrawlerRouter(cfg DedicatedRunnerConfig) state.Configurat
 		dst.Advertised = advertised
 		dst.SharePort = sharePort
 		dst.ShareGroup = shareGroup
-		dst.MaxSessions = 256
-		dst.IdleTimeout = 10 * time.Minute
+		dst.MaxSessions = maxSessions
+		dst.IdleTimeout = 5 * time.Minute
 	}
 	configureTransport(&op.NTCP2)
 	configureTransport(&op.SSU2)
@@ -363,6 +386,7 @@ func configureDedicatedCrawlerRouter(cfg DedicatedRunnerConfig) state.Configurat
 	op.NAT.UPnPEndpoint = ""
 	op.NAT.NATPMPEndpoint = netip.AddrPort{}
 
+	op.Reseed.Enabled = false
 	op.Reseed.Endpoints = nil
 	op.Reseed.PriorityEndpoints = nil
 
@@ -376,12 +400,17 @@ func configureDedicatedCrawlerRouter(cfg DedicatedRunnerConfig) state.Configurat
 	op.Tunnel.Hops = 1
 	op.Tunnel.ExploratoryInboundTarget = 2
 	op.Tunnel.ExploratoryOutboundTarget = 2
-	op.Tunnel.ExploratoryPoolCapacity = 8
+	op.Tunnel.ExploratoryPoolCapacity = 6
 	op.Tunnel.BuildPendingCapacity = 24
-	op.Tunnel.MaintenanceInterval = 10 * time.Second
+	op.Tunnel.MaintenanceInterval = 5 * time.Second
+	op.Tunnel.ProbeTimeout = 10 * time.Second
 	op.Tunnel.DisableIPRestriction = true
+	op.Tunnel.IPRestriction = 0
 	op.NetDB.DisableBucketSubnetQuota = true
+	op.NetDB.BucketSubnetQuota = 0
 	op.NetDB.MinRouters = 1
+	op.NetDB.RouterInfoFloodfillK = 1
+	op.NetDB.LeaseSetFloodfillK = 1
 	op.NetDB.BucketCapacity = 32
 	op.NetDB.LookupCapacity = 48
 	return op
@@ -427,7 +456,12 @@ func (r *DedicatedNetworkRunner) Start(ctx context.Context) error {
 	r.mu.Unlock()
 	if r.cfg.Logger != nil {
 		localHash := sub.Hash()
-		r.cfg.Logger.Info("dedicated floodfill crawler started", "netid", r.cfg.NetID, "router_hash", foundation.EncodeI2PBase64(localHash[:]))
+		r.cfg.Logger.Info("dedicated floodfill crawler started",
+			"netid", r.cfg.NetID,
+			"router_hash", foundation.EncodeI2PBase64(localHash[:]),
+			"transit", r.cfg.Transit,
+			"ipv6", r.cfg.IPv6,
+		)
 	}
 	r.Refresh(ctx)
 	return nil

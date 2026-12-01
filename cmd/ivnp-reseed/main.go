@@ -22,6 +22,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -71,6 +72,30 @@ func envBoolOr(key string, fallback bool) bool {
 	}
 }
 
+func envIntOr(key string, fallback int) int {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return fallback
+	}
+	parsed, err := strconv.Atoi(v)
+	if err != nil {
+		return fallback
+	}
+	return parsed
+}
+
+func envInt64Or(key string, fallback int64) int64 {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return fallback
+	}
+	parsed, err := strconv.ParseInt(v, 10, 64)
+	if err != nil {
+		return fallback
+	}
+	return parsed
+}
+
 func main() {
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
 }
@@ -91,14 +116,19 @@ func run(args []string, stdout, stderr io.Writer) int {
 	dedicatedNetIDsFlag := flags.String("dedicated-netids", envOr("RESEED_DEDICATED_NETIDS", ""), "comma-separated dedicated IVNP network IDs (1..255, != 2) co-served on /i2pseeds.su3?netid=<id> and /net/<id>/i2pseeds.su3 without leaking to public endpoints")
 	dedicatedSeedDir := flags.String("dedicated-seed-dir", envOr("RESEED_DEDICATED_SEED_DIR", ""), "directory containing per-network net-<id>/*.dat RouterInfo seed files for dedicated IVNP networks (default <data-dir>/dedicated-seeds)")
 	dedicatedCrawl := flags.Bool("dedicated-crawl", envBoolOr("RESEED_DEDICATED_CRAWL", true), "run isolated embedded floodfill crawler router(s) for -dedicated-netids sharing -router-port via SharedPortMux (env RESEED_DEDICATED_CRAWL; disabled when -no-router is set)")
+	dedicatedTransit := flags.Bool("dedicated-transit", envBoolOr("RESEED_DEDICATED_TRANSIT", false), "allow bounded transit tunnel participation on dedicated crawler routers for -dedicated-netids; primary public crawler always disables transit (env RESEED_DEDICATED_TRANSIT)")
+	dedicatedMaxTransitTunnels := flags.Int("dedicated-max-transit-tunnels", envIntOr("RESEED_DEDICATED_MAX_TRANSIT_TUNNELS", defaultDedicatedMaxTransitTunnels), "maximum participating transit tunnels per dedicated crawler when -dedicated-transit is enabled (0 uses router default 2048; env RESEED_DEDICATED_MAX_TRANSIT_TUNNELS)")
+	dedicatedMaxTransitBPS := flags.Int64("dedicated-max-transit-bps", envInt64Or("RESEED_DEDICATED_MAX_TRANSIT_BPS", defaultDedicatedMaxTransitBPS), "aggregate transit bandwidth limit in bytes/sec per dedicated crawler when -dedicated-transit is enabled (0 uncapped; env RESEED_DEDICATED_MAX_TRANSIT_BPS)")
+	dedicatedMaxSessions := flags.Int("dedicated-max-sessions", envIntOr("RESEED_DEDICATED_MAX_SESSIONS", defaultDedicatedMaxSessions), "maximum transport sessions per transport on dedicated crawler routers (env RESEED_DEDICATED_MAX_SESSIONS)")
 	adminListen := flags.String("admin-listen", envOr("RESEED_ADMIN_LISTEN", ""), "separate authenticated HTTP admin address for manual peer import and RouterInfo export (e.g. 127.0.0.1:8081; disabled when empty)")
 	adminToken := flags.String("admin-token", envOr("RESEED_ADMIN_TOKEN", ""), "Bearer token for -admin-listen (required >= 16 bytes for non-loopback addresses; env RESEED_ADMIN_TOKEN)")
 	signerID := flags.String("signer-id", envOr("RESEED_SIGNER_ID", "reseed@ivnp.network"), "SU3 signer common name (env RESEED_SIGNER_ID)")
 	seedPhraseFlag := flags.String("seed-phrase", "", "deterministic RSA-4096 signing key seed phrase; prefer env "+seedPhraseEnv+" so the phrase stays out of process arguments")
-	routerPort := flags.Int("router-port", 0, "port for embedded router NTCP2/SSU2 transports (default 0 for random/ephemeral)")
+	routerPort := flags.Int("router-port", envIntOr("RESEED_ROUTER_PORT", 0), "port for embedded router NTCP2/SSU2 transports (default 0 for random/ephemeral; env RESEED_ROUTER_PORT)")
 	routerAdvertiseHost := flags.String("router-advertise-host", envOr("RESEED_ROUTER_ADVERTISE_HOST", ""), "public host or IP advertised in the embedded router's info for inbound connections (requires -router-port; empty keeps the router firewalled)")
 	seedKDFName := flags.String("seed-kdf", envOr("RESEED_SEED_KDF", string(seedKDFHKDF)), "seed phrase key derivation: "+string(seedKDFHKDF)+" (legacy, unstretched) or "+string(seedKDFArgon2id)+" (stretched, salted with -signer-id); changing it changes the signing key (env RESEED_SEED_KDF)")
-	routerAdvertisePort := flags.Int("router-advertise-port", 0, "public port advertised when it differs from -router-port, e.g. NAT port forwarding (default: same as -router-port)")
+	routerAdvertisePort := flags.Int("router-advertise-port", envIntOr("RESEED_ROUTER_ADVERTISE_PORT", 0), "public port advertised when it differs from -router-port, e.g. NAT port forwarding (default: same as -router-port; env RESEED_ROUTER_ADVERTISE_PORT)")
+	routerIPv6 := flags.Bool("router-ipv6", envBoolOr("RESEED_ROUTER_IPV6", false), "enable dual-stack IPv4+IPv6 sockets ([::]) on embedded router(s) (env RESEED_ROUTER_IPV6)")
 	noRouter := flags.Bool("no-router", false, "disable embedded router (test/replay mode)")
 	pprofAddr := flags.String("pprof", "", "serve net/http/pprof endpoints on this address (e.g. 127.0.0.1:6060); disabled when empty")
 	healthCheckURL := flags.String("healthcheck", "", "check health endpoint URL and exit 0 (healthy) or 1 (unhealthy)")
@@ -141,6 +171,22 @@ func run(args []string, stdout, stderr io.Writer) int {
 	dedicatedNetIDs, err := parseDedicatedNetIDs(*dedicatedNetIDsFlag, uint8(*netID))
 	if err != nil {
 		fmt.Fprintf(stderr, "invalid -dedicated-netids: %v\n", err)
+		return 2
+	}
+	if *routerPort < 0 || *routerPort > 65535 {
+		fmt.Fprintf(stderr, "invalid -router-port %d: must be between 0 and 65535\n", *routerPort)
+		return 2
+	}
+	if *dedicatedMaxTransitTunnels < 0 || *dedicatedMaxTransitTunnels > 65536 {
+		fmt.Fprintf(stderr, "invalid -dedicated-max-transit-tunnels %d: must be between 0 and 65536\n", *dedicatedMaxTransitTunnels)
+		return 2
+	}
+	if *dedicatedMaxTransitBPS < 0 || *dedicatedMaxTransitBPS > 1<<30 {
+		fmt.Fprintf(stderr, "invalid -dedicated-max-transit-bps %d: must be between 0 and %d\n", *dedicatedMaxTransitBPS, 1<<30)
+		return 2
+	}
+	if *dedicatedMaxSessions < 1 || *dedicatedMaxSessions > 65536 {
+		fmt.Fprintf(stderr, "invalid -dedicated-max-sessions %d: must be between 1 and 65536\n", *dedicatedMaxSessions)
 		return 2
 	}
 	resolvedDedicatedSeedDir := cmp.Or(*dedicatedSeedDir, filepath.Join(*dataDir, "dedicated-seeds"))
@@ -262,8 +308,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 
 	var routerSubsystem *node.Subsystem
 	if !*noRouter {
-		logger.Info("starting embedded IVNP router in floodfill mode (tainted state)...")
-		routerCfg := configureActiveClientRouter(*dataDir, *tempDir, uint8(*netID), *routerPort, advertisedHost, advertisedPort)
+		logger.Info("starting embedded IVNP router in floodfill mode (tainted state)...", "ipv6", *routerIPv6)
+		routerCfg := configureActiveClientRouterWithIPv6(*dataDir, *tempDir, uint8(*netID), *routerPort, advertisedHost, advertisedPort, *routerIPv6)
 		if sharedMux != nil {
 			routerCfg.NTCP2.SharePort = true
 			routerCfg.NTCP2.ShareGroup = sharedReseedPortGroup
@@ -304,18 +350,23 @@ func run(args []string, stdout, stderr io.Writer) int {
 	dedicatedRunners := make(map[uint8]*DedicatedNetworkRunner, len(dedicatedNetIDs))
 	for _, id := range dedicatedNetIDs {
 		runnerCfg := DedicatedRunnerConfig{
-			NetID:          id,
-			DataDir:        *dataDir,
-			TempDir:        *tempDir,
-			SeedDir:        resolvedDedicatedSeedDir,
-			SignerID:       *signerID,
-			PrivKey:        rsaPrivKey,
-			Server:         server,
-			Logger:         logger,
-			CrawlEnabled:   !*noRouter && *dedicatedCrawl,
-			RouterPort:     *routerPort,
-			AdvertisedHost: advertisedHost,
-			AdvertisedPort: advertisedPort,
+			NetID:             id,
+			DataDir:           *dataDir,
+			TempDir:           *tempDir,
+			SeedDir:           resolvedDedicatedSeedDir,
+			SignerID:          *signerID,
+			PrivKey:           rsaPrivKey,
+			Server:            server,
+			Logger:            logger,
+			CrawlEnabled:      !*noRouter && *dedicatedCrawl,
+			Transit:           *dedicatedTransit,
+			MaxTransitTunnels: *dedicatedMaxTransitTunnels,
+			MaxTransitBPS:     *dedicatedMaxTransitBPS,
+			MaxSessions:       *dedicatedMaxSessions,
+			IPv6:              *routerIPv6,
+			RouterPort:        *routerPort,
+			AdvertisedHost:    advertisedHost,
+			AdvertisedPort:    advertisedPort,
 		}
 		if sharedMux != nil {
 			runnerCfg.SocketRuntime = sharedMux
@@ -663,6 +714,10 @@ func isHostnameLabelChar(r rune) bool {
 }
 
 func configureActiveClientRouter(baseDir, tempDir string, netID uint8, routerPort int, advertisedHost string, advertisedPort int) state.ConfigurationOperating {
+	return configureActiveClientRouterWithIPv6(baseDir, tempDir, netID, routerPort, advertisedHost, advertisedPort, false)
+}
+
+func configureActiveClientRouterWithIPv6(baseDir, tempDir string, netID uint8, routerPort int, advertisedHost string, advertisedPort int, enableIPv6 bool) state.ConfigurationOperating {
 	cfg := state.ConfigurationDefaultOperating()
 	cfg.DataDir = filepath.Join(baseDir, "router")
 	cfg.StateDir = filepath.Join(cfg.DataDir, "state")
@@ -674,6 +729,8 @@ func configureActiveClientRouter(baseDir, tempDir string, netID uint8, routerPor
 	cfg.State.TaintedCopy = true
 	cfg.State.MaxDestinations = 1
 	cfg.Network.ID = uint32(netID)
+	cfg.Network.IPv4 = true
+	cfg.Network.IPv6 = enableIPv6
 	cfg.Router.Floodfill = true // Operate as Floodfill router by default to participate in NetDB replication
 	cfg.Router.Transit = false  // Do not relay third-party transit tunnels on the reseed crawler
 
@@ -691,12 +748,16 @@ func configureActiveClientRouter(baseDir, tempDir string, netID uint8, routerPor
 	if advertisedHost != "" && port > 0 {
 		advertised = state.ConfigurationEndpoint{Host: advertisedHost, Port: uint16(advertisedPort)}
 	}
+	bindHost := "0.0.0.0"
+	if enableIPv6 {
+		bindHost = "::"
+	}
 
 	cfg.NTCP2.Enabled = true
-	cfg.NTCP2.Bind = state.ConfigurationEndpoint{Host: "0.0.0.0", Port: port}
+	cfg.NTCP2.Bind = state.ConfigurationEndpoint{Host: bindHost, Port: port}
 	cfg.NTCP2.Advertised = advertised
 	cfg.SSU2.Enabled = true
-	cfg.SSU2.Bind = state.ConfigurationEndpoint{Host: "0.0.0.0", Port: port}
+	cfg.SSU2.Bind = state.ConfigurationEndpoint{Host: bindHost, Port: port}
 	cfg.SSU2.Advertised = advertised
 	cfg.NAT.UPnPEndpoint = ""
 	cfg.NAT.NATPMPEndpoint = netip.AddrPort{}

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"io"
 	"log/slog"
 	"testing"
@@ -138,5 +139,44 @@ func TestConfigureRouterAdvertisedEndpoints(t *testing.T) {
 	}
 	if cfg.SSU2.Advertised != (state.ConfigurationEndpoint{}) {
 		t.Errorf("SSU2 advertised = %+v, want zero value", cfg.SSU2.Advertised)
+	}
+
+	v6Cfg := configureActiveClientRouterWithIPv6(t.TempDir(), "", 2, 14443, "203.0.113.7", 14443, true)
+	if !v6Cfg.Network.IPv4 || !v6Cfg.Network.IPv6 {
+		t.Errorf("primary IPv6 config flags = ipv4:%t ipv6:%t, want true/true", v6Cfg.Network.IPv4, v6Cfg.Network.IPv6)
+	}
+	if v6Cfg.NTCP2.Bind.Host != "::" || v6Cfg.SSU2.Bind.Host != "::" {
+		t.Errorf("primary IPv6 binds = (%q, %q), want ::", v6Cfg.NTCP2.Bind.Host, v6Cfg.SSU2.Bind.Host)
+	}
+	if v6Cfg.Router.Transit {
+		t.Errorf("primary public router Transit = true, want false")
+	}
+}
+
+func TestEnvIntHelpersAndFlagBounds(t *testing.T) {
+	t.Setenv("TEST_RESEED_INT", "14443")
+	if got := envIntOr("TEST_RESEED_INT", 0); got != 14443 {
+		t.Fatalf("envIntOr valid = %d, want 14443", got)
+	}
+	t.Setenv("TEST_RESEED_INT", "invalid")
+	if got := envIntOr("TEST_RESEED_INT", 99); got != 99 {
+		t.Fatalf("envIntOr invalid = %d, want 99", got)
+	}
+	t.Setenv("TEST_RESEED_INT64", "4194304")
+	if got := envInt64Or("TEST_RESEED_INT64", 0); got != 4194304 {
+		t.Fatalf("envInt64Or valid = %d, want 4194304", got)
+	}
+
+	for _, args := range [][]string{
+		{"-router-port", "-1"},
+		{"-router-port", "70000"},
+		{"-dedicated-max-transit-tunnels", "-1"},
+		{"-dedicated-max-transit-bps", "-1"},
+		{"-dedicated-max-sessions", "0"},
+	} {
+		var stdout, stderr bytes.Buffer
+		if code := run(args, &stdout, &stderr); code != 2 {
+			t.Errorf("run(%v) exit code = %d, want 2 (stderr=%q)", args, code, stderr.String())
+		}
 	}
 }
