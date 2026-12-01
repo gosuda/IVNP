@@ -17,9 +17,12 @@ import (
 	"gosuda.org/ivnp/observability"
 )
 
+var errTestPrepareHold = errors.New("test: hold prepare completion")
+
 type stubAttachedMember struct {
 	controlplane.AttachedDestination
 	prepareHandshakeFn func(ctx context.Context, target foundation.Hash) (dataplane.StreamingTunnelHandshakeFeedback, error)
+	prepareDestFn      func(ctx context.Context, target foundation.Hash) error
 	exec               *dataplane.RouterPreparedRouteSender
 	inReady            int
 	outReady           int
@@ -44,7 +47,10 @@ func (m *stubAttachedMember) TunnelPolicy() destination.TunnelPoolConfig {
 	m.tunnelPolicyCalls.Add(1)
 	return m.policy
 }
-func (m *stubAttachedMember) PrepareDestination(context.Context, foundation.Hash) error {
+func (m *stubAttachedMember) PrepareDestination(ctx context.Context, target foundation.Hash) error {
+	if m.prepareDestFn != nil {
+		return m.prepareDestFn(ctx, target)
+	}
 	return nil
 }
 func (m *stubAttachedMember) RetireFailedRemote(foundation.Hash, error)      {}
@@ -453,6 +459,135 @@ func TestMigrationCoordinatorEpochHandlesEqualEpochTimestamp(t *testing.T) {
 	if coord.isDown(1, coord.monoNano(t0.Add(defaultDownHoldoff))) {
 		t.Fatal("netB down holdoff did not expire on tick")
 	}
+}
+
+func TestMigrationCoordinatorDetectsRetireRemoteSlotAndLRUEviction(t *testing.T) {
+	t.Run("retire_remote_slot", func(t *testing.T) {
+		var remote foundation.Hash
+		remote[0] = 0x51
+
+		execA := &dataplane.RouterPreparedRouteSender{}
+		execB := &dataplane.RouterPreparedRouteSender{}
+		routeTable := dataplane.RouterNewDomainRouteTable(dataplane.RouterDomainRouteTableConfig{MaxRemotes: 8})
+		routeTable.InstallSlot(remote, "netA", execA, true)
+		routeTable.InstallSlot(remote, "netB", execB, false)
+
+		rewarmed := make(chan foundation.Hash, 4)
+		mA := &stubAttachedMember{exec: execA, inReady: 1, outReady: 1}
+		mB := &stubAttachedMember{
+			exec:     execB,
+			inReady:  0,
+			outReady: 0,
+			prepareDestFn: func(_ context.Context, target foundation.Hash) error {
+				rewarmed <- target
+				return nil
+			},
+		}
+
+		coord := newMigrationCoordinator("retire-slot", []string{"netA", "netB"}, nil, defaultBalancedRoutePolicy{}, 8)
+		coord.routeTable = routeTable
+		coord.setMembers(map[string]controlplane.AttachedDestination{"netA": mA, "netB": mB})
+		t.Cleanup(func() {
+			coord.cancel()
+			coord.wg.Wait()
+		})
+
+		t0 := time.Unix(6000, 0)
+		coord.handleEstablished(coordEstablishedEvent{remote: remote, netIdx: 0}, t0)
+		slot := coord.remoteIdx[remote]
+		var snapBuf [maxInlineDomainNets]netMemberSnapshot
+		snaps := coord.snapshotMembers(snapBuf[:], coord.monoNano(t0))
+		cands := coord.buildCandidatesWithSnapshots(slot, false, snaps, 0)
+		if !cands[1].Ready {
+			t.Fatal("expected netB candidate Ready=true while slot is installed")
+		}
+
+		// Retire only netB for remote; candidate evaluation must immediately stop
+		// reporting Ready=true and handleTick must re-warm the evicted standby slot.
+		routeTable.RetireRemoteSlot(remote, "netB")
+		cands = coord.buildCandidatesWithSnapshots(slot, false, snaps, 0)
+		if cands[1].Ready {
+			t.Fatal("netB candidate still reported Ready=true after RetireRemoteSlot")
+		}
+		if coord.remotes[slot].slotMask&(uint64(1)<<1) != 0 {
+			t.Fatal("slotMask retained evicted netB bit after RetireRemoteSlot")
+		}
+
+		coord.handleTick(t0.Add(time.Second))
+		select {
+		case got := <-rewarmed:
+			if got != remote {
+				t.Fatalf("re-warmed remote = %x, want %x", got, remote)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for MigrationCoordinator to re-warm retired standby slot")
+		}
+	})
+
+	t.Run("lru_eviction", func(t *testing.T) {
+		var r1, r2, r3 foundation.Hash
+		r1[0], r2[0], r3[0] = 0x61, 0x62, 0x63
+
+		execA := &dataplane.RouterPreparedRouteSender{}
+		execB := &dataplane.RouterPreparedRouteSender{}
+		routeTable := dataplane.RouterNewDomainRouteTable(dataplane.RouterDomainRouteTableConfig{MaxRemotes: 2})
+		routeTable.InstallSlot(r1, "netA", execA, true)
+		routeTable.InstallSlot(r1, "netB", execB, false)
+		routeTable.InstallSlot(r2, "netA", execA, true)
+		routeTable.InstallSlot(r2, "netB", execB, false)
+
+		rewarmed := make(chan foundation.Hash, 4)
+		mA := &stubAttachedMember{exec: execA, inReady: 1, outReady: 1}
+		mB := &stubAttachedMember{
+			exec:     execB,
+			inReady:  0,
+			outReady: 0,
+			prepareDestFn: func(_ context.Context, target foundation.Hash) error {
+				rewarmed <- target
+				return errTestPrepareHold
+			},
+		}
+
+		coord := newMigrationCoordinator("lru-evict", []string{"netA", "netB"}, nil, defaultBalancedRoutePolicy{}, 8)
+		coord.routeTable = routeTable
+		coord.setMembers(map[string]controlplane.AttachedDestination{"netA": mA, "netB": mB})
+		t.Cleanup(func() {
+			coord.cancel()
+			coord.wg.Wait()
+		})
+
+		t0 := time.Unix(7000, 0)
+		coord.handleEstablished(coordEstablishedEvent{remote: r1, netIdx: 0}, t0)
+		coord.handleEstablished(coordEstablishedEvent{remote: r2, netIdx: 0}, t0.Add(time.Millisecond))
+
+		// Installing r3 into the 2-slot DomainRouteTable evicts LRU remote r1.
+		routeTable.InstallSlot(r3, "netA", execA, true)
+		if routeTable.HasSlot(r1, "netB") {
+			t.Fatal("expected DomainRouteTable LRU eviction to remove r1")
+		}
+
+		// handleTick must detect the eviction via EvictionGen, clear r1's stale
+		// slotMask, report Ready=false, and schedule a standby re-warm for r1.
+		coord.handleTick(t0.Add(time.Second))
+		slot1 := coord.remoteIdx[r1]
+		if coord.remotes[slot1].slotMask&(uint64(1)<<1) != 0 {
+			t.Fatal("r1 retained stale netB slotMask bit after DomainRouteTable LRU eviction")
+		}
+		var snapBuf [maxInlineDomainNets]netMemberSnapshot
+		snaps := coord.snapshotMembers(snapBuf[:], coord.monoNano(t0.Add(time.Second)))
+		cands := coord.buildCandidatesWithSnapshots(slot1, false, snaps, 0)
+		if cands[1].Ready {
+			t.Fatal("r1 netB candidate still reported Ready=true after DomainRouteTable LRU eviction")
+		}
+		select {
+		case got := <-rewarmed:
+			if got != r1 {
+				t.Fatalf("re-warmed remote = %x, want r1 (%x)", got, r1)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for MigrationCoordinator to re-warm LRU-evicted remote")
+		}
+	})
 }
 
 func BenchmarkMigrationCoordinatorTick256Remotes(b *testing.B) {

@@ -26,20 +26,38 @@ import (
 )
 
 const (
-	sharedTCPPeekTimeout        = 5 * time.Second
-	sharedTCPMaxClassifyWorkers = 128
-	sharedTCPAcceptQueue        = 128
-	sharedTCPMaxClientHelloRec  = 16384
-	sharedUDPRouteQueue         = 2048
-	sharedUDPVQUICInitQueue     = 256
-	sharedUDPMaxVQUICCIDs       = 8192
-	sharedUDPCIDShards          = 16
-	sharedUDPMaxCIDPerShard     = sharedUDPMaxVQUICCIDs / sharedUDPCIDShards
-	sharedUDPBatchSize          = 32
-	sharedUDPSSU2Hints          = 256
-	sharedUDPVQUICCIDTTL        = 15 * time.Minute
-	sharedUDPMaxPacketBytes     = 4096
+	sharedTCPPeekTimeout             = 5 * time.Second
+	sharedTCPMaxClassifyWorkers      = 128
+	sharedTCPAcceptQueue             = 128
+	sharedTCPMaxClientHelloRec       = 16384
+	sharedUDPRouteQueue              = 2048
+	sharedUDPVQUICInitQueue          = 256
+	sharedUDPMaxVQUICCIDs            = 8192
+	sharedUDPCIDShards               = 16
+	sharedUDPMaxCIDPerShard          = sharedUDPMaxVQUICCIDs / sharedUDPCIDShards
+	sharedUDPBatchSize               = 32
+	sharedUDPSSU2Hints               = 256
+	sharedUDPVQUICCIDTTL             = 15 * time.Minute
+	sharedUDPVQUICCIDRefreshInterval = 30 * time.Second
+	sharedUDPMaxPacketBytes          = 4096
+
+	// routerMonoOffset (~146 years in ns) keeps epoch-relative monotonic
+	// timestamps strictly positive so 0 remains a safe "unset" sentinel across
+	// real, synctest, and post-1970 synthetic test clocks.
+	routerMonoOffset = int64(1 << 62)
 )
+
+var routerMonoEpoch = time.Now()
+
+func monoTimeNano(t, epoch time.Time) int64 {
+	if t.IsZero() {
+		return 0
+	}
+	if epoch.IsZero() {
+		epoch = routerMonoEpoch
+	}
+	return int64(t.Sub(epoch)) + routerMonoOffset
+}
 
 var (
 	errSharedStreamProtocol = errors.New("router: invalid shared stream protocol")
@@ -257,6 +275,22 @@ func (m *SharedPortMux) detachUDPBinding(key string, binding *sharedUDPBinding) 
 		delete(m.udps, key)
 	}
 	m.mu.Unlock()
+}
+
+// UnregisterVQUICCID removes cid from all shared UDP bindings on m.
+func (m *SharedPortMux) UnregisterVQUICCID(cid [dataplanevquic.ConnIDLen]byte) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	bindings := make([]*sharedUDPBinding, 0, len(m.udps))
+	for _, b := range m.udps {
+		bindings = append(bindings, b)
+	}
+	m.mu.Unlock()
+	for _, b := range bindings {
+		b.unregisterVQUICCID(cid, nil)
+	}
 }
 
 func sharedBindKey(family string, endpoint Endpoint, shareGroup string) (string, bool) {
@@ -770,12 +804,12 @@ type sharedUDPPacket struct {
 
 type vquicCIDEntry struct {
 	route    *sharedUDPSocket
-	lastUsed int64 // UnixNano
+	lastUsed atomic.Int64 // monotonic nanos relative to binding.epoch
 }
 
 type vquicCIDShard struct {
 	// +checklocks:mu
-	entries map[[dataplanevquic.ConnIDLen]byte]vquicCIDEntry
+	entries map[[dataplanevquic.ConnIDLen]byte]*vquicCIDEntry
 	mu      sync.RWMutex
 	_       [parallelism.CacheLineSize - 32]byte
 }
@@ -832,6 +866,8 @@ type sharedUDPBinding struct {
 	key        string
 	raw        UDPSocket
 	batchConn  *dataplanessu2.UDPBatchConn
+	epoch      time.Time
+	now        func() time.Time // optional clock seam for tests; nil uses time.Now
 	routesSnap atomic.Pointer[sharedUDPRouteSnapshot]
 	// +checklocks:mu
 	vquicRoutes []*sharedUDPSocket
@@ -863,12 +899,23 @@ func newSharedUDPBinding(mux *SharedPortMux, key string, raw UDPSocket) *sharedU
 		key:       key,
 		raw:       raw,
 		batchConn: batchConn,
+		epoch:     time.Now(),
 	}
 	for i := range b.vquicShards {
-		b.vquicShards[i].entries = make(map[[dataplanevquic.ConnIDLen]byte]vquicCIDEntry)
+		b.vquicShards[i].entries = make(map[[dataplanevquic.ConnIDLen]byte]*vquicCIDEntry)
 	}
 	b.routesSnap.Store(&sharedUDPRouteSnapshot{})
 	return b
+}
+
+func (b *sharedUDPBinding) nowMonoNano() int64 {
+	var now time.Time
+	if b.now != nil {
+		now = b.now()
+	} else {
+		now = time.Now()
+	}
+	return monoTimeNano(now, b.epoch)
 }
 
 // +checklocks:b.mu
@@ -1025,41 +1072,67 @@ func (b *sharedUDPBinding) removeRoute(route *sharedUDPSocket) {
 	}
 }
 
+// +checklocks:shard.mu
+func (shard *vquicCIDShard) evictForInsertLocked(nowNano int64) {
+	cutoff := nowNano - sharedUDPVQUICCIDTTL.Nanoseconds()
+	for k, entry := range shard.entries {
+		if entry.lastUsed.Load() < cutoff {
+			delete(shard.entries, k)
+		}
+	}
+	if len(shard.entries) < sharedUDPMaxCIDPerShard {
+		return
+	}
+	var oldestKey [dataplanevquic.ConnIDLen]byte
+	var oldestTime int64
+	first := true
+	for k, entry := range shard.entries {
+		used := entry.lastUsed.Load()
+		if first || used < oldestTime {
+			oldestKey = k
+			oldestTime = used
+			first = false
+		}
+	}
+	if !first {
+		delete(shard.entries, oldestKey)
+	}
+}
+
 func (b *sharedUDPBinding) registerVQUICCID(cid [dataplanevquic.ConnIDLen]byte, route *sharedUDPSocket) {
 	if route == nil || b.closedFlag.Load() || route.closedFlag.Load() {
 		return
 	}
-	nowNano := time.Now().UnixNano()
+	nowNano := b.nowMonoNano()
 	shard := &b.vquicShards[cid[0]&(sharedUDPCIDShards-1)]
 	shard.mu.Lock()
 	defer shard.mu.Unlock()
 	if b.closedFlag.Load() || route.closedFlag.Load() {
 		return
 	}
-	if _, exists := shard.entries[cid]; !exists && len(shard.entries) >= sharedUDPMaxCIDPerShard {
-		cutoff := nowNano - sharedUDPVQUICCIDTTL.Nanoseconds()
-		for k, entry := range shard.entries {
-			if entry.lastUsed < cutoff {
-				delete(shard.entries, k)
-			}
+	if existing, exists := shard.entries[cid]; exists {
+		if existing.route == route {
+			existing.lastUsed.Store(nowNano)
+			return
 		}
-		if len(shard.entries) >= sharedUDPMaxCIDPerShard {
-			var oldestKey [dataplanevquic.ConnIDLen]byte
-			var oldestTime int64
-			first := true
-			for k, entry := range shard.entries {
-				if first || entry.lastUsed < oldestTime {
-					oldestKey = k
-					oldestTime = entry.lastUsed
-					first = false
-				}
-			}
-			if !first {
-				delete(shard.entries, oldestKey)
-			}
-		}
+	} else if len(shard.entries) >= sharedUDPMaxCIDPerShard {
+		shard.evictForInsertLocked(nowNano)
 	}
-	shard.entries[cid] = vquicCIDEntry{route: route, lastUsed: nowNano}
+	entry := &vquicCIDEntry{route: route}
+	entry.lastUsed.Store(nowNano)
+	shard.entries[cid] = entry
+}
+
+func (b *sharedUDPBinding) unregisterVQUICCID(cid [dataplanevquic.ConnIDLen]byte, route *sharedUDPSocket) {
+	if b == nil {
+		return
+	}
+	shard := &b.vquicShards[cid[0]&(sharedUDPCIDShards-1)]
+	shard.mu.Lock()
+	if entry, ok := shard.entries[cid]; ok && (route == nil || entry.route == route) {
+		delete(shard.entries, cid)
+	}
+	shard.mu.Unlock()
 }
 
 func (b *sharedUDPBinding) lookupVQUICCID(cid [dataplanevquic.ConnIDLen]byte) *sharedUDPSocket {
@@ -1069,6 +1142,21 @@ func (b *sharedUDPBinding) lookupVQUICCID(cid [dataplanevquic.ConnIDLen]byte) *s
 	shard.mu.RUnlock()
 	if !ok {
 		return nil
+	}
+	return entry.route
+}
+
+func (b *sharedUDPBinding) lookupVQUICCIDRefresh(cid [dataplanevquic.ConnIDLen]byte) *sharedUDPSocket {
+	shard := &b.vquicShards[cid[0]&(sharedUDPCIDShards-1)]
+	shard.mu.RLock()
+	entry, ok := shard.entries[cid]
+	shard.mu.RUnlock()
+	if !ok {
+		return nil
+	}
+	nowNano := b.nowMonoNano()
+	if prev := entry.lastUsed.Load(); nowNano-prev >= int64(sharedUDPVQUICCIDRefreshInterval) {
+		entry.lastUsed.CompareAndSwap(prev, nowNano)
 	}
 	return entry.route
 }
@@ -1202,7 +1290,7 @@ func (b *sharedUDPBinding) dispatchVQUICDatagram(vquicRoutes []*sharedUDPSocket,
 	if len(pkt) >= 1+dataplanevquic.ConnIDLen+1+16 && pkt[0]&0xc0 == 0x40 {
 		var dcid [dataplanevquic.ConnIDLen]byte
 		copy(dcid[:], pkt[1:1+dataplanevquic.ConnIDLen])
-		if route := b.lookupVQUICCID(dcid); route != nil {
+		if route := b.lookupVQUICCIDRefresh(dcid); route != nil {
 			return route, false
 		}
 	}
@@ -1318,8 +1406,8 @@ type sharedUDPSocket struct {
 	// +checklocks:rxMu
 	rxClosed bool
 
-	readDeadlineNano atomic.Int64
-	deadlineWake     chan struct{}
+	readDeadline atomic.Pointer[time.Time]
+	deadlineWake chan struct{}
 
 	errMu sync.Mutex
 	// +checklocks:errMu
@@ -1364,16 +1452,56 @@ type directDeliverUDPSocket interface {
 	setDirectDeliver(fn func(lease *pool.Lease, n int, remote netip.AddrPort))
 }
 
+type vquicCIDUnregisterer interface {
+	UnregisterVQUICCID(cid [dataplanevquic.ConnIDLen]byte)
+}
+
 func (s *sharedUDPSocket) setDirectDeliver(fn func(lease *pool.Lease, n int, remote netip.AddrPort)) {
 	if fn == nil {
 		s.directDeliver.Store(nil)
 		return
 	}
+	if s.closedFlag.Load() {
+		return
+	}
 	s.directDeliver.Store(&fn)
+	s.rxMu.Lock()
+	if s.rxClosed {
+		s.directDeliver.Store(nil)
+		s.rxMu.Unlock()
+		return
+	}
+	var drained []sharedUDPPacket
+	for {
+		select {
+		case pkt := <-s.rx:
+			drained = append(drained, pkt)
+		default:
+			goto done
+		}
+	}
+done:
+	s.rxMu.Unlock()
+	for _, pkt := range drained {
+		if s.closedFlag.Load() {
+			pkt.lease.Release()
+			continue
+		}
+		fn(pkt.lease, pkt.n, pkt.remote)
+	}
+}
+
+// UnregisterVQUICCID removes cid from this socket's shared UDP binding.
+func (s *sharedUDPSocket) UnregisterVQUICCID(cid [dataplanevquic.ConnIDLen]byte) {
+	if s == nil || s.binding == nil {
+		return
+	}
+	s.binding.unregisterVQUICCID(cid, s)
 }
 
 var _ UDPSocket = (*sharedUDPSocket)(nil)
 var _ ssu2BatchCapabilities = (*sharedUDPSocket)(nil)
+var _ vquicCIDUnregisterer = (*sharedUDPSocket)(nil)
 
 func newSharedUDPSocket(route UDPPortRoute) (*sharedUDPSocket, error) {
 	if route.Protocol != UDPProtocolSSU2 && route.Protocol != UDPProtocolVQUIC {
@@ -1422,6 +1550,11 @@ func (s *sharedUDPSocket) enqueue(pkt sharedUDPPacket) {
 	if s.rxClosed {
 		s.rxMu.Unlock()
 		pkt.lease.Release()
+		return
+	}
+	if fn := s.directDeliver.Load(); fn != nil {
+		s.rxMu.Unlock()
+		(*fn)(pkt.lease, pkt.n, pkt.remote)
 		return
 	}
 	select {
@@ -1475,11 +1608,11 @@ func (s *sharedUDPSocket) recvOne() (sharedUDPPacket, error) {
 		default:
 		}
 
-		dlNano := s.readDeadlineNano.Load()
+		dl := s.readDeadline.Load()
 		var timer *time.Timer
 		var timerC <-chan time.Time
-		if dlNano > 0 {
-			wait := time.Until(time.Unix(0, dlNano))
+		if dl != nil {
+			wait := time.Until(*dl)
 			if wait <= 0 {
 				return sharedUDPPacket{}, timeoutError{}
 			}
@@ -1677,9 +1810,10 @@ func (s *sharedUDPSocket) SetDeadline(t time.Time) error {
 
 func (s *sharedUDPSocket) SetReadDeadline(t time.Time) error {
 	if t.IsZero() {
-		s.readDeadlineNano.Store(0)
+		s.readDeadline.Store(nil)
 	} else {
-		s.readDeadlineNano.Store(t.UnixNano())
+		dl := t
+		s.readDeadline.Store(&dl)
 	}
 	select {
 	case s.deadlineWake <- struct{}{}:

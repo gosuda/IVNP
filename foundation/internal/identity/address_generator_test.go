@@ -103,6 +103,90 @@ func TestI2PBase64RoundTripsPaddedAndUnpaddedValues(t *testing.T) {
 	}
 }
 
+func TestDecodedI2PBase64LenAndOverlappingDecodeTo(t *testing.T) {
+	lenCases := []struct {
+		encodedLen int
+		want       int
+	}{
+		{-1, 0},
+		{0, 0},
+		{1, 0},
+		{2, 1},
+		{3, 2},
+		{4, 3},
+		{6, 4},
+		{7, 5},
+		{8, 6},
+		{1367, 1025},
+	}
+	for _, tc := range lenCases {
+		if got := DecodedI2PBase64Len(tc.encodedLen); got != tc.want {
+			t.Fatalf("DecodedI2PBase64Len(%d) = %d, want %d", tc.encodedLen, got, tc.want)
+		}
+	}
+
+	raw := make([]byte, 96)
+	for i := range raw {
+		raw[i] = byte(i*13 + 7)
+	}
+	encoded := []byte(EncodeI2PBase64(raw))
+	decodedMax := DecodedI2PBase64Len(len(encoded))
+
+	// Test every overlapping alignment: dst before encoded, exact start, and dst starting at positive offsets inside encoded.
+	for _, dstOffset := range []int{0, 1, 2, 3, 4, 8, 16} {
+		const srcOffset = 4
+		buf := make([]byte, srcOffset+len(encoded)+dstOffset+decodedMax)
+		copy(buf[srcOffset:], encoded)
+		encSlice := buf[srcOffset : srcOffset+len(encoded)]
+		dstSlice := buf[dstOffset : dstOffset+decodedMax]
+		got, err := DecodeI2PBase64To(dstSlice, encSlice)
+		if err != nil || !bytes.Equal(got, raw) {
+			t.Fatalf("overlap dstOffset=%d: DecodeI2PBase64To() len=%d err=%v, want %d matching bytes", dstOffset, len(got), err, len(raw))
+		}
+	}
+
+	// Test in-place decode when primary encoding fails and secondary fallback succeeds (padded input with trailing newline).
+	fallbackRaw := []byte{0x01, 0x02, 0x03, 0x04}
+	fallbackEnc := []byte(EncodeI2PBase64(fallbackRaw) + "\n")
+	inPlaceFallback := append([]byte(nil), fallbackEnc...)
+	gotFallback, err := DecodeI2PBase64To(inPlaceFallback[:DecodedI2PBase64Len(len(inPlaceFallback))], inPlaceFallback)
+	if err != nil || !bytes.Equal(gotFallback, fallbackRaw) {
+		t.Fatalf("in-place fallback DecodeI2PBase64To() = %x, %v; want %x, nil", gotFallback, err, fallbackRaw)
+	}
+
+	// Test large overlapping input exceeding the 1024-byte stack scratch buffer.
+	largeRaw := make([]byte, 900)
+	for i := range largeRaw {
+		largeRaw[i] = byte(i * 31)
+	}
+	largeEnc := []byte(EncodeI2PBase64(largeRaw))
+	largeBuf := make([]byte, len(largeEnc)+DecodedI2PBase64Len(len(largeEnc)))
+	copy(largeBuf, largeEnc)
+	gotLarge, err := DecodeI2PBase64To(largeBuf[2:2+DecodedI2PBase64Len(len(largeEnc))], largeBuf[:len(largeEnc)])
+	if err != nil || !bytes.Equal(gotLarge, largeRaw) {
+		t.Fatalf("large overlap DecodeI2PBase64To() len=%d err=%v, want %d matching bytes", len(gotLarge), err, len(largeRaw))
+	}
+
+	// Verify zero heap allocations for both disjoint and stack-sized overlapping decode.
+	disjointDst := make([]byte, decodedMax)
+	if allocs := testing.AllocsPerRun(50, func() {
+		if _, decErr := DecodeI2PBase64To(disjointDst, encoded); decErr != nil {
+			t.Fatal(decErr)
+		}
+	}); allocs != 0 {
+		t.Fatalf("disjoint DecodeI2PBase64To allocs = %v, want 0", allocs)
+	}
+	overlapBuf := make([]byte, len(encoded)+decodedMax)
+	if allocs := testing.AllocsPerRun(50, func() {
+		copy(overlapBuf, encoded)
+		if _, decErr := DecodeI2PBase64To(overlapBuf[2:2+decodedMax], overlapBuf[:len(encoded)]); decErr != nil {
+			t.Fatal(decErr)
+		}
+	}); allocs != 0 {
+		t.Fatalf("small overlap DecodeI2PBase64To allocs = %v, want 0", allocs)
+	}
+}
+
 func TestB32MatchesStdBase32Lower(t *testing.T) {
 	var h Hash
 	for i := range h {

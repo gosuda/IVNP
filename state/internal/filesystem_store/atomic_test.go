@@ -3,6 +3,7 @@ package filesystemstore
 import (
 	"bytes"
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"testing"
@@ -99,5 +100,63 @@ func TestReadBoundedFileBoundaryAndGrowth(t *testing.T) {
 	}
 	if _, err := ReadBoundedFileInfo(file, staleInfo, 9); !errors.Is(err, ErrTooLarge) {
 		t.Fatalf("ReadBoundedFileInfo(grown over bound) = %v, want ErrTooLarge", err)
+	}
+}
+
+type failAfterPartialReader struct {
+	payload []byte
+	sent    bool
+	err     error
+}
+
+func (r *failAfterPartialReader) Read(p []byte) (int, error) {
+	if !r.sent {
+		r.sent = true
+		n := copy(p, r.payload)
+		return n, nil
+	}
+	return 0, r.err
+}
+
+func TestReadBoundedFileMaxIntBoundsAndErrorPaths(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "secret")
+	content := []byte("bounded-secret-payload")
+	if err := os.WriteFile(path, content, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, limit := range []int64{-1, math.MaxInt32, math.MaxInt64 - 1, math.MaxInt64} {
+		data, err := ReadBounded(path, limit)
+		if err != nil || !bytes.Equal(data, content) {
+			t.Fatalf("ReadBounded(limit=%d) = %q, %v; want %q, nil", limit, data, err, content)
+		}
+	}
+
+	// Verify read error paths on closed files when FileInfo is pre-supplied.
+	file, info, err := OpenRegular(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, limit := range []int64{-1, 64, math.MaxInt64} {
+		if data, readErr := ReadBoundedFileInfo(file, info, limit); readErr == nil || data != nil {
+			t.Fatalf("ReadBoundedFileInfo(closed, limit=%d) = %q, %v; want nil, error", limit, data, readErr)
+		}
+	}
+
+	// Exercise the 32-bit-safe readAllBounded fallback directly on 64-bit hosts.
+	got, err := readAllBounded(bytes.NewReader(content), int64(len(content)), int64(len(content))+1)
+	if err != nil || !bytes.Equal(got, content) {
+		t.Fatalf("readAllBounded(exact) = %q, %v", got, err)
+	}
+	if got, err := readAllBounded(bytes.NewReader(content), int64(len(content)-1), int64(len(content))); !errors.Is(err, ErrTooLarge) || got != nil {
+		t.Fatalf("readAllBounded(over) = %q, %v; want nil, ErrTooLarge", got, err)
+	}
+	readErr := errors.New("read failed")
+	if got, err := readAllBounded(&failAfterPartialReader{payload: content[:4], err: readErr}, int64(len(content)), int64(len(content))+1); !errors.Is(err, readErr) || got != nil {
+		t.Fatalf("readAllBounded(error) = %q, %v; want nil, %v", got, err, readErr)
 	}
 }

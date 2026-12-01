@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"math/bits"
 	"net/netip"
 	"reflect"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"gosuda.org/ivnp/foundation"
@@ -248,6 +250,114 @@ func TestTokenBucketRateLimiterReservationAndCancel(t *testing.T) {
 	if err := slow.Wait(shortCtx); err == nil {
 		t.Fatal("expected deadline exceeded error")
 	}
+}
+
+func TestTokenBucketRateLimiterShortDeadlineRejectsImmediatelyWithoutAdvancing(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tb := NewTokenBucketRateLimiter(1, 1)
+		if err := tb.Wait(t.Context()); err != nil {
+			t.Fatalf("initial burst Wait failed: %v", err)
+		}
+
+		tb.mu.Lock()
+		slotBefore := tb.nextSlot
+		tb.mu.Unlock()
+
+		shortCtx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+		defer cancel()
+		start := time.Now()
+		err := tb.Wait(shortCtx)
+		elapsed := time.Since(start)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("short-deadline Wait err = %v, want context.DeadlineExceeded", err)
+		}
+		if elapsed != 0 {
+			t.Fatalf("short-deadline Wait blocked for %v, want immediate rejection", elapsed)
+		}
+
+		tb.mu.Lock()
+		slotAfter := tb.nextSlot
+		tb.mu.Unlock()
+		if !slotAfter.Equal(slotBefore) {
+			t.Fatalf("nextSlot advanced on rejected short-deadline Wait: before=%v after=%v", slotBefore, slotAfter)
+		}
+	})
+}
+
+func TestTokenBucketRateLimiterCanceledWaitersRollBackReservedSlots(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tb := NewTokenBucketRateLimiter(1, 1)
+		if err := tb.Wait(t.Context()); err != nil {
+			t.Fatalf("initial burst Wait failed: %v", err)
+		}
+
+		tb.mu.Lock()
+		slotAfterBurst := tb.nextSlot
+		tb.mu.Unlock()
+
+		const waiters = 5
+		waitCtx, cancel := context.WithCancel(t.Context())
+		errs := make(chan error, waiters)
+		for range waiters {
+			go func() {
+				errs <- tb.Wait(waitCtx)
+			}()
+		}
+		synctest.Wait()
+
+		tb.mu.Lock()
+		reservedSlot := tb.nextSlot
+		tb.mu.Unlock()
+		if got, want := reservedSlot.Sub(slotAfterBurst), waiters*time.Second; got != want {
+			t.Fatalf("reserved advance = %v, want %v", got, want)
+		}
+
+		cancel()
+		for range waiters {
+			if err := <-errs; !errors.Is(err, context.Canceled) {
+				t.Fatalf("canceled waiter err = %v, want context.Canceled", err)
+			}
+		}
+
+		tb.mu.Lock()
+		rolledSlot := tb.nextSlot
+		tb.mu.Unlock()
+		if !rolledSlot.Equal(slotAfterBurst) {
+			t.Fatalf("nextSlot after rolling back %d waiters = %v, want %v", waiters, rolledSlot, slotAfterBurst)
+		}
+
+		// Subsequent caller must wait only one interval (1s), not 6s.
+		start := time.Now()
+		if err := tb.Wait(t.Context()); err != nil {
+			t.Fatalf("post-cancel Wait failed: %v", err)
+		}
+		if elapsed := time.Since(start); elapsed != time.Second {
+			t.Fatalf("post-cancel Wait elapsed = %v, want 1s", elapsed)
+		}
+
+		// Verify rollback clamps nextSlot to now - burstWindow so extra burst cannot accrue.
+		clampCtx, clampCancel := context.WithCancel(t.Context())
+		clampErr := make(chan error, 1)
+		go func() {
+			clampErr <- tb.Wait(clampCtx)
+		}()
+		synctest.Wait()
+		<-time.After(500 * time.Millisecond)
+		tb.mu.Lock()
+		tb.nextSlot = time.Now().Add(-tb.burstWindow)
+		tb.mu.Unlock()
+		clampCancel()
+		if err := <-clampErr; !errors.Is(err, context.Canceled) {
+			t.Fatalf("clamp waiter err = %v, want context.Canceled", err)
+		}
+		tb.mu.Lock()
+		clamped := tb.nextSlot
+		floor := time.Now().Add(-tb.burstWindow)
+		tb.mu.Unlock()
+		if clamped.Before(floor) {
+			t.Fatalf("rolled-back nextSlot %v moved earlier than burst floor %v", clamped, floor)
+		}
+	})
 }
 
 func TestReseedServerStatsCacheInvalidation(t *testing.T) {

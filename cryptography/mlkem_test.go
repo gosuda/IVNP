@@ -71,17 +71,50 @@ func TestMLKEMType5IsRemoved(t *testing.T) {
 }
 
 func TestMLKEMPrivateReleaseZeroizesSeed(t *testing.T) {
-	_, private, err := GenerateMLKEM(MLKEM768X25519)
-	if err != nil {
-		t.Fatal(err)
+	for _, tc := range []struct {
+		name           string
+		cryptoType     uint16
+		ciphertextSize int
+	}{
+		{"768", MLKEM768X25519, mlkem.CiphertextSize768},
+		{"1024", MLKEM1024X25519, mlkem.CiphertextSize1024},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, private, err := GenerateMLKEM(tc.cryptoType)
+			if err != nil {
+				t.Fatal(err)
+			}
+			private.ReleaseSensitive()
+			private.ReleaseSensitive()
+			if private.seed != [mlkem.SeedSize]byte{} || private.dk768 != nil || private.dk1024 != nil || !private.released {
+				t.Fatal("released ML-KEM key retained seed or decapsulation key")
+			}
+			if _, err := private.Decapsulate(make([]byte, tc.ciphertextSize)); !errors.Is(err, ErrSensitiveReleased) {
+				t.Fatalf("Decapsulate after release = %v, want ErrSensitiveReleased", err)
+			}
+		})
 	}
-	private.ReleaseSensitive()
-	private.ReleaseSensitive()
-	if private.seed != [mlkem.SeedSize]byte{} || private.dk768 != nil || private.dk1024 != nil || !private.released {
-		t.Fatal("released ML-KEM key retained seed or decapsulation key")
+}
+
+func TestMLKEMZeroValueAndNilHandleRejectDecapsulate(t *testing.T) {
+	var nilKey *MLKEMPrivateKey
+	if _, err := nilKey.Decapsulate(make([]byte, mlkem.CiphertextSize768)); !errors.Is(err, ErrSensitiveReleased) {
+		t.Fatalf("nil key Decapsulate = %v, want ErrSensitiveReleased", err)
 	}
-	if _, err := private.Decapsulate(make([]byte, mlkem.CiphertextSize768)); !errors.Is(err, ErrSensitiveReleased) {
-		t.Fatalf("Decapsulate after release = %v", err)
+
+	var zero MLKEMPrivateKey
+	if _, err := zero.Decapsulate(make([]byte, mlkem.CiphertextSize768)); !errors.Is(err, ErrSensitiveReleased) {
+		t.Fatalf("zero-value Decapsulate = %v, want ErrSensitiveReleased", err)
+	}
+
+	unexpanded768 := &MLKEMPrivateKey{cryptoType: MLKEM768X25519}
+	if _, err := unexpanded768.Decapsulate(make([]byte, mlkem.CiphertextSize768)); !errors.Is(err, ErrSensitiveReleased) {
+		t.Fatalf("unexpanded 768 Decapsulate = %v, want ErrSensitiveReleased", err)
+	}
+
+	unexpanded1024 := &MLKEMPrivateKey{cryptoType: MLKEM1024X25519}
+	if _, err := unexpanded1024.Decapsulate(make([]byte, mlkem.CiphertextSize1024)); !errors.Is(err, ErrSensitiveReleased) {
+		t.Fatalf("unexpanded 1024 Decapsulate = %v, want ErrSensitiveReleased", err)
 	}
 }
 

@@ -125,28 +125,30 @@ func TestPreparedRouteSenderWakesLimiterAndScratchOnRelease(t *testing.T) {
 			t.Fatalf("waitWithCancel after close = %v, want %v", err, ErrDataPlaneConfig)
 		}
 
-		// Also verify acquireScratch wakes immediately when closedCh closes.
+		// Also verify acquireSendPermit wakes immediately when closedCh closes.
+		gate := make(chan struct{}, 1)
+		gate <- struct{}{} // full -> blocks acquireSendPermit
 		s := &PreparedRouteSender{
 			now:      func() uint64 { return now },
 			closedCh: make(chan struct{}),
-			scratch:  make(chan *streamingSenderScratch, 1), // empty -> blocks acquireScratch
+			sendGate: gate,
 		}
-		scratchErr := make(chan error, 1)
+		permitErr := make(chan error, 1)
 		go func() {
 			s.lifecycleMu.RLock()
-			_, err := s.acquireScratch(context.Background())
+			_, err := s.acquireSendPermit(context.Background())
 			s.lifecycleMu.RUnlock()
-			scratchErr <- err
+			permitErr <- err
 		}()
 		synctest.Wait()
 		select {
-		case err := <-scratchErr:
-			t.Fatalf("acquireScratch returned early: %v", err)
+		case err := <-permitErr:
+			t.Fatalf("acquireSendPermit returned early: %v", err)
 		default:
 		}
 		close(s.closedCh)
-		if err := <-scratchErr; !errors.Is(err, ErrDataPlaneConfig) {
-			t.Fatalf("acquireScratch after close = %v, want %v", err, ErrDataPlaneConfig)
+		if err := <-permitErr; !errors.Is(err, ErrDataPlaneConfig) {
+			t.Fatalf("acquireSendPermit after close = %v, want %v", err, ErrDataPlaneConfig)
 		}
 	})
 }
@@ -155,7 +157,7 @@ func TestVQUICReassemblyRejectsOverlappingChunks(t *testing.T) {
 	sess := &vquicSession{
 		reassembly: make(map[uint32]*vquicReassemblyEntry),
 	}
-	nowNano := vquicTimeNano(time.Unix(100, 0))
+	nowNano := monoTimeNano(time.Unix(100, 0), time.Time{})
 	sess.mu.Lock()
 	defer sess.mu.Unlock()
 
@@ -277,7 +279,7 @@ func TestSharedPortMuxCloseDrainsAndRejectsClosedCID(t *testing.T) {
 	//    and registerVQUICCID rejects a closed route under shard.mu.
 	binding := &sharedUDPBinding{}
 	for i := range binding.vquicShards {
-		binding.vquicShards[i].entries = make(map[[dataplanevquic.ConnIDLen]byte]vquicCIDEntry)
+		binding.vquicShards[i].entries = make(map[[dataplanevquic.ConnIDLen]byte]*vquicCIDEntry)
 	}
 	sock := &sharedUDPSocket{
 		protocol: UDPProtocolVQUIC,

@@ -8,16 +8,28 @@ import (
 	"time"
 )
 
+const (
+	// ssu2RetryGlobalBurst caps the immediate Retry burst across all sources.
+	ssu2RetryGlobalBurst = 256
+	// ssu2RetryGlobalRate bounds sustained Retry generation globally per second.
+	ssu2RetryGlobalRate = 256
+	// ssu2RetryTokenCostNano is the nanosecond credit required per global Retry.
+	ssu2RetryTokenCostNano = int64(time.Second) / ssu2RetryGlobalRate
+	ssu2RetryBucketMaxNano = ssu2RetryGlobalBurst * ssu2RetryTokenCostNano
+)
+
 // ssu2RetryLimiter counts the Retry packets sent to each source in fixed
-// ssu2RetryWindow intervals. Sources are IPv4 addresses or IPv6 /64 prefixes
-// from ssu2InboundSourceKey. Each slot tracks one source at a time; a
-// different source that hashes to an occupied slot takes it over. A takeover
-// only loosens the limit and never refuses a source, and the per-manager hash
-// seed keeps a sender from choosing sources that collide with a victim.
+// ssu2RetryWindow intervals and enforces a global Retry rate cap. Sources are
+// IPv4 addresses or IPv6 /64 prefixes from ssu2InboundSourceKey. Hash
+// collisions within the same active window share the slot counter conservatively
+// (failing closed) so spoofed sources cannot reset a victim's window budget.
 // All fields are pointer-free (noscan).
 type ssu2RetryLimiter struct {
-	seed  maphash.Seed
-	slots [ssu2RetryLimiterSlots]ssu2RetrySlot
+	seed           maphash.Seed
+	globalLastNano int64
+	globalCredNano int64
+	globalInit     bool
+	slots          [ssu2RetryLimiterSlots]ssu2RetrySlot
 }
 
 type ssu2RetryKey struct {
@@ -26,10 +38,9 @@ type ssu2RetryKey struct {
 }
 
 type ssu2RetrySlot struct {
-	prefix uint64
-	window int64
-	count  uint16
-	family uint8 // 0=empty, 4=IPv4, 6=IPv6
+	windowStartNano int64
+	count           uint16
+	active          bool
 }
 
 func ssu2RetryKeyFromPrefix(source netip.Prefix) (ssu2RetryKey, bool) {
@@ -55,24 +66,50 @@ func ssu2RetryKeyFromPrefix(source netip.Prefix) (ssu2RetryKey, bool) {
 }
 
 // allow records one Retry for source at now and reports whether it is within
-// ssu2MaxRetriesPerSource for the current window.
+// both ssu2MaxRetriesPerSource for the current window and the global Retry cap.
 func (l *ssu2RetryLimiter) allow(source netip.Prefix, now time.Time) bool {
 	key, ok := ssu2RetryKeyFromPrefix(source)
 	if !ok {
 		return false
 	}
+	nowNano := monoTimeNano(now, time.Time{})
+	if nowNano == 0 {
+		return false
+	}
 	if l.seed == (maphash.Seed{}) {
 		l.seed = maphash.MakeSeed()
 	}
-	window := now.UnixNano() / int64(ssu2RetryWindow)
 	slot := &l.slots[maphash.Comparable(l.seed, key)%ssu2RetryLimiterSlots]
-	if slot.family != key.family || slot.prefix != key.prefix || slot.window != window {
-		*slot = ssu2RetrySlot{prefix: key.prefix, window: window, family: key.family}
+	if !slot.active || nowNano < slot.windowStartNano || nowNano-slot.windowStartNano >= int64(ssu2RetryWindow) {
+		*slot = ssu2RetrySlot{windowStartNano: nowNano, active: true}
 	}
 	if slot.count >= ssu2MaxRetriesPerSource {
 		return false
 	}
+	if !l.takeGlobalToken(nowNano) {
+		return false
+	}
 	slot.count++
+	return true
+}
+
+func (l *ssu2RetryLimiter) takeGlobalToken(nowNano int64) bool {
+	if !l.globalInit {
+		l.globalInit = true
+		l.globalLastNano = nowNano
+		l.globalCredNano = ssu2RetryBucketMaxNano
+	} else if elapsed := nowNano - l.globalLastNano; elapsed > 0 {
+		if elapsed >= ssu2RetryBucketMaxNano-l.globalCredNano {
+			l.globalCredNano = ssu2RetryBucketMaxNano
+		} else {
+			l.globalCredNano += elapsed
+		}
+		l.globalLastNano = nowNano
+	}
+	if l.globalCredNano < ssu2RetryTokenCostNano {
+		return false
+	}
+	l.globalCredNano -= ssu2RetryTokenCostNano
 	return true
 }
 

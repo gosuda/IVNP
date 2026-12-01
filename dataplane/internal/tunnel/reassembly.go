@@ -93,8 +93,8 @@ func (r *Reassembler) Add(fragment Fragment, nowMillis uint64) ([]byte, bool, er
 }
 
 // AddLeased copies one fragment and, once all fragments are present, returns
-// the assembled message backed by a pooled lease. Callers must call Release on
-// the returned lease once the message slice is no longer referenced.
+// the assembled message backed by a pooled lease. Callers must call
+// ReleaseSensitive on the returned lease once the message slice is no longer referenced.
 func (r *Reassembler) AddLeased(fragment Fragment, nowMillis uint64) ([]byte, *pool.Lease, bool, error) {
 	if len(fragment.Data) == 0 || len(fragment.Data) > maxFragmentDataLen || fragment.Number > 63 {
 		return nil, nil, false, ErrFragment
@@ -112,7 +112,7 @@ func (r *Reassembler) AddLeased(fragment Fragment, nowMillis uint64) ([]byte, *p
 	}
 	message, ok := lease.Bytes(entry.size)
 	if !ok {
-		lease.Release()
+		lease.ReleaseSensitive()
 		r.remove(fragment.MessageID)
 		return nil, nil, false, ErrTooLarge
 	}
@@ -144,7 +144,7 @@ func (r *Reassembler) addBlockLocked(fragment Fragment, meta *deliveryMeta, requ
 		}
 		message, ok := lease.Bytes(entry.size)
 		if !ok {
-			lease.Release()
+			lease.ReleaseSensitive()
 			r.remove(fragment.MessageID)
 			return nil, nil, deliveryMeta{}, false, ErrTooLarge
 		}
@@ -206,7 +206,7 @@ func (r *Reassembler) addEntryLocked(fragment Fragment, meta *deliveryMeta, nowM
 	}
 	part, ok := lease.Bytes(len(fragment.Data))
 	if !ok {
-		lease.Release()
+		lease.ReleaseSensitive()
 		r.remove(fragment.MessageID)
 		return nil, false, ErrTooLarge
 	}
@@ -288,7 +288,7 @@ func (r *Reassembler) remove(messageID uint32) {
 	for mask := entry.seen; mask != 0; mask &= mask - 1 {
 		i := bits.TrailingZeros64(mask)
 		if lease := entry.leases[i]; lease != nil {
-			lease.Release()
+			lease.ReleaseSensitive()
 			entry.leases[i] = nil
 		}
 		entry.lens[i] = 0

@@ -219,12 +219,15 @@ func DecryptElGamal(dst []byte, private ElGamalPrivateKey, ciphertext []byte) ([
 	writeNatBytes256(&representative, m.Bits())
 	defer clear(representative[:])
 	// The 256-byte representative must be 0x00 || 0xff || SHA256(plaintext) || plaintext.
-	if representative[0] != 0 || representative[1] != 0xff {
-		return nil, ErrElGamal
-	}
+	// Always hash and combine prefix and digest checks in constant time to avoid
+	// leaking prefix validity via timing.
 	encoded := representative[1:]
 	hash := sha256.Sum256(encoded[33:])
-	if subtle.ConstantTimeCompare(encoded[1:33], hash[:]) != 1 {
+	defer clear(hash[:])
+	valid := subtle.ConstantTimeByteEq(representative[0], 0) &
+		subtle.ConstantTimeByteEq(representative[1], 0xff) &
+		subtle.ConstantTimeCompare(encoded[1:33], hash[:])
+	if valid != 1 {
 		return nil, ErrElGamal
 	}
 	copy(dst[:ElGamalPlaintextSize], encoded[33:])

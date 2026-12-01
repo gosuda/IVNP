@@ -188,6 +188,9 @@ func (k *MLKEMPrivateKey) Decapsulate(ciphertext []byte) ([mlkem.SharedKeySize]b
 	if k == nil || k.released {
 		return shared, ErrSensitiveReleased
 	}
+	if k.dk768 == nil && k.dk1024 == nil {
+		return shared, ErrSensitiveReleased
+	}
 	params, known := Parameters(k.cryptoType)
 	if !known {
 		return shared, ErrMLKEMUnsupported
@@ -199,25 +202,15 @@ func (k *MLKEMPrivateKey) Decapsulate(ciphertext []byte) ([mlkem.SharedKeySize]b
 	var err error
 	switch k.cryptoType {
 	case MLKEM768X25519:
-		key := k.dk768
-		if key == nil {
-			var keyErr error
-			key, keyErr = mlkem.NewDecapsulationKey768(k.seed[:])
-			if keyErr != nil {
-				return shared, ErrMLKEM
-			}
+		if k.dk768 == nil {
+			return shared, ErrSensitiveReleased
 		}
-		secret, err = key.Decapsulate(ciphertext)
+		secret, err = k.dk768.Decapsulate(ciphertext)
 	case MLKEM1024X25519:
-		key := k.dk1024
-		if key == nil {
-			var keyErr error
-			key, keyErr = mlkem.NewDecapsulationKey1024(k.seed[:])
-			if keyErr != nil {
-				return shared, ErrMLKEM
-			}
+		if k.dk1024 == nil {
+			return shared, ErrSensitiveReleased
 		}
-		secret, err = key.Decapsulate(ciphertext)
+		secret, err = k.dk1024.Decapsulate(ciphertext)
 	}
 	if err != nil || len(secret) != len(shared) {
 		clear(secret)

@@ -97,15 +97,15 @@ func loadV4State(data []byte, maxEntries int) (persistedState, error) {
 			return persistedState{}, ErrConfig
 		}
 	}
-	destCount := len(st.Destinations)
+	destCount := uint64(len(st.Destinations))
 	for name, destID := range st.Entries {
-		if !isNormalizedName(name) || int(destID) >= destCount {
+		if !isNormalizedName(name) || uint64(destID) >= destCount {
 			return persistedState{}, ErrConfig
 		}
 	}
-	ownerCount := len(st.OwnerURLs)
+	ownerCount := uint64(len(st.OwnerURLs))
 	for _, ownerIdx := range st.Owners {
-		if int(ownerIdx) >= ownerCount {
+		if uint64(ownerIdx) >= ownerCount {
 			return persistedState{}, ErrConfig
 		}
 	}
@@ -117,7 +117,7 @@ func loadV4State(data []byte, maxEntries int) (persistedState, error) {
 			return persistedState{}, ErrConfig
 		}
 		for name, destID := range entries {
-			if !isNormalizedName(name) || int(destID) >= destCount {
+			if !isNormalizedName(name) || uint64(destID) >= destCount {
 				return persistedState{}, ErrConfig
 			}
 		}

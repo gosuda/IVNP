@@ -993,10 +993,11 @@ func (m *NTCP2Manager) establishedConn(conn net.Conn) net.Conn {
 	if m.idleTimeout == 0 && m.keepalive == 0 {
 		return conn
 	}
-	idle := &ntcp2IdleConn{Conn: conn, timeout: m.idleTimeout}
+	now := time.Now()
+	idle := &ntcp2IdleConn{Conn: conn, epoch: now, timeout: m.idleTimeout}
 	idle.recordActivity()
 	if m.keepalive > 0 {
-		idle.nextKeepaliveNano.Store(time.Now().Add(jitteredKeepalive(m.keepalive)).UnixNano())
+		idle.nextKeepaliveNano.Store(monoTimeNano(now.Add(jitteredKeepalive(m.keepalive)), now))
 	}
 	if m.idleTimeout > 0 {
 		idle.mu.Lock()
@@ -1008,6 +1009,8 @@ func (m *NTCP2Manager) establishedConn(conn net.Conn) net.Conn {
 
 type ntcp2IdleConn struct {
 	net.Conn
+	epochOnce         sync.Once
+	epoch             time.Time
 	mu                sync.Mutex
 	timeout           time.Duration
 	lastActivityNano  atomic.Int64
@@ -1017,6 +1020,15 @@ type ntcp2IdleConn struct {
 	timer *time.Timer
 	// +checklocks:mu
 	closed bool
+}
+
+func (c *ntcp2IdleConn) monoBase() time.Time {
+	c.epochOnce.Do(func() {
+		if c.epoch.IsZero() {
+			c.epoch = time.Now()
+		}
+	})
+	return c.epoch
 }
 
 func (c *ntcp2IdleConn) Read(p []byte) (int, error) {
@@ -1036,11 +1048,13 @@ func (c *ntcp2IdleConn) Write(p []byte) (int, error) {
 }
 
 func (c *ntcp2IdleConn) recordActivity() {
-	c.lastActivityNano.Store(time.Now().UnixNano())
+	base := c.monoBase()
+	c.lastActivityNano.Store(int64(time.Since(base)))
 }
 
 func (c *ntcp2IdleConn) lastActivity() time.Time {
-	return time.Unix(0, c.lastActivityNano.Load())
+	base := c.monoBase()
+	return base.Add(time.Duration(c.lastActivityNano.Load()))
 }
 
 func (c *ntcp2IdleConn) expire() {
@@ -1049,8 +1063,7 @@ func (c *ntcp2IdleConn) expire() {
 		c.mu.Unlock()
 		return
 	}
-	lastActivity := time.Unix(0, c.lastActivityNano.Load())
-	if remaining := c.timeout - time.Since(lastActivity); remaining > 0 {
+	if remaining := c.timeout - time.Since(c.lastActivity()); remaining > 0 {
 		c.timer.Reset(remaining)
 		c.mu.Unlock()
 		return
@@ -1100,16 +1113,17 @@ func (m *NTCP2Manager) keepaliveLoop(ctx context.Context) {
 const ntcp2KeepaliveWriteTimeout = 10 * time.Second
 
 func (m *NTCP2Manager) sendKeepalives(ctx context.Context, now time.Time, sessions []*dataplanentcp2.Session) {
-	nowNano := now.UnixNano()
 	minIdle := m.keepalive * 4 / 5
 	for _, session := range sessions {
 		tracked, ok := session.Conn().(*ntcp2IdleConn)
 		if !ok {
 			continue
 		}
+		base := tracked.monoBase()
+		nowNano := monoTimeNano(now, base)
 		nextNano := tracked.nextKeepaliveNano.Load()
 		if nextNano == 0 {
-			tracked.nextKeepaliveNano.Store(now.Add(jitteredKeepalive(m.keepalive)).UnixNano())
+			tracked.nextKeepaliveNano.Store(nowNano + int64(jitteredKeepalive(m.keepalive)))
 			continue
 		}
 		if nowNano < nextNano {
@@ -1117,10 +1131,10 @@ func (m *NTCP2Manager) sendKeepalives(ctx context.Context, now time.Time, sessio
 		}
 		last := tracked.lastActivity()
 		if now.Sub(last) < minIdle {
-			tracked.nextKeepaliveNano.Store(last.Add(jitteredKeepalive(m.keepalive)).UnixNano())
+			tracked.nextKeepaliveNano.Store(monoTimeNano(last.Add(jitteredKeepalive(m.keepalive)), base))
 			continue
 		}
-		tracked.nextKeepaliveNano.Store(now.Add(jitteredKeepalive(m.keepalive)).UnixNano())
+		tracked.nextKeepaliveNano.Store(nowNano + int64(jitteredKeepalive(m.keepalive)))
 		if tracked.keepaliveInFlight.Swap(true) {
 			continue
 		}
@@ -1189,6 +1203,7 @@ func (m *NTCP2Manager) readSession(peer foundation.Hash, session *dataplanentcp2
 		_ = session.Close()
 	}()
 	frameBuf := make([]byte, dataplanentcp2.MaxEncryptedFrame)
+	defer clear(frameBuf)
 	for {
 		frame, err := session.Read(frameBuf)
 		if err != nil {

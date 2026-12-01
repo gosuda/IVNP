@@ -1376,3 +1376,60 @@ func TestGarlicReceiverDeliversLocalDataClovesToDestination(t *testing.T) {
 		t.Fatalf("delivered = from %x to %x body %q, want from %x to %x body %q", gotFrom, gotTo, gotBody, f.remoteHash, f.localHash, content)
 	}
 }
+
+func TestGarlicReceiverCorruptedTaggedPacketSkipsNewSessionRetry(t *testing.T) {
+	f := newRatchetReceiverFixture(t)
+	f.establish(t)
+
+	content := []byte("tagged-auth-check")
+	data := make([]byte, 4+len(content))
+	binary.BigEndian.PutUint32(data, uint32(len(content)))
+	copy(data[4:], content)
+	payload, err := appendRatchetGarlicClove(make([]byte, 256), dataplanegarlic.Delivery{Type: dataplanegarlic.DeliveryLocal}, foundation.I2NPMessage{
+		Header: foundation.I2NPHeader{Type: foundation.I2NPData, ID: 91, Expiration: f.now + 1000}, Payload: data,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify Receive reports TagMatched=true on a corrupted existing-session packet.
+	badDirect, err := f.remote.EncryptExisting(make([]byte, 512), f.localHash, payload, dataplanegarlic.RatchetOptions{}, f.now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	badDirect[len(badDirect)-1] ^= 0xff
+	res, recvErr := f.local.Receive(make([]byte, 512), nil, badDirect, f.now)
+	if recvErr == nil || !res.TagMatched {
+		t.Fatalf("corrupted tagged Receive = (TagMatched=%t, err=%v), want (true, non-nil)", res.TagMatched, recvErr)
+	}
+
+	// Through HandleGarlic, a corrupted tagged packet must fail cleanly without
+	// corrupting session state for subsequent valid traffic.
+	badViaReceiver, err := f.remote.EncryptExisting(make([]byte, 512), f.localHash, payload, dataplanegarlic.RatchetOptions{}, f.now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	badViaReceiver[len(badViaReceiver)-1] ^= 0xff
+	if !f.local.HasTag(badViaReceiver) {
+		t.Fatal("expected live session tag before HandleGarlic")
+	}
+	if err := f.receive(badViaReceiver); !errors.Is(err, ErrGarlicDestination) {
+		t.Fatalf("corrupted tagged HandleGarlic error = %v, want %v", err, ErrGarlicDestination)
+	}
+
+	delivered := false
+	f.receiver.service.SetDestinationSink(func(_, _ foundation.Hash, _ foundation.I2NPMessage) error {
+		delivered = true
+		return nil
+	})
+	good, err := f.remote.EncryptExisting(make([]byte, 512), f.localHash, payload, dataplanegarlic.RatchetOptions{}, f.now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.receive(good); err != nil {
+		t.Fatalf("subsequent valid packet failed: %v", err)
+	}
+	if !delivered {
+		t.Fatal("subsequent valid packet was not delivered")
+	}
+}

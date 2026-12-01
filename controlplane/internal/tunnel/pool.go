@@ -52,10 +52,12 @@ type poolView struct {
 	activeOutbound     []Entry
 	publishableInbound []Entry
 	minOutboundExpires uint64
+	maxStandbyExpires  uint64
 	minInboundExpires  uint64
 	renewBefore        uint64
 	outboundTarget     int
 	hasUnpromotedOut   bool
+	hasStandbyOutbound bool
 }
 
 func (v *poolView) outboundValid(now uint64) bool {
@@ -65,13 +67,19 @@ func (v *poolView) outboundValid(now uint64) bool {
 	if v.outboundTarget == 0 {
 		return len(v.activeOutbound) == 0 || v.minOutboundExpires > now
 	}
-	if v.hasUnpromotedOut {
+	if v.hasUnpromotedOut && v.maxStandbyExpires > now {
 		return false
 	}
 	if len(v.activeOutbound) == 0 {
 		return true
 	}
-	return v.minOutboundExpires > saturatingDeadline(now, v.renewBefore)
+	if v.minOutboundExpires <= now {
+		return false
+	}
+	if v.hasStandbyOutbound && v.maxStandbyExpires >= v.minOutboundExpires && v.minOutboundExpires <= saturatingDeadline(now, v.renewBefore) {
+		return false
+	}
+	return true
 }
 
 func (v *poolView) inboundValid(now uint64) bool {
@@ -126,6 +134,7 @@ func (p *Pool) rebuildViewLocked() *poolView {
 	var pubIn []Entry
 	totalOut := 0
 	minOut := ^uint64(0)
+	maxStandbyOut := uint64(0)
 	minIn := ^uint64(0)
 	for id, entry := range p.tunnels {
 		if entry.Direction == Inbound {
@@ -138,6 +147,9 @@ func (p *Pool) rebuildViewLocked() *poolView {
 		totalOut++
 		if p.outboundTarget > 0 {
 			if _, active := p.activeOutbound[id]; !active {
+				if entry.Expires > maxStandbyOut {
+					maxStandbyOut = entry.Expires
+				}
 				continue
 			}
 		}
@@ -148,14 +160,17 @@ func (p *Pool) rebuildViewLocked() *poolView {
 	}
 	slices.SortFunc(activeOut, compareEntryByID)
 	sortPublishableInbound(pubIn)
+	hasStandby := p.outboundTarget > 0 && totalOut > len(activeOut)
 	v := &poolView{
 		activeOutbound:     activeOut,
 		publishableInbound: pubIn,
 		minOutboundExpires: minOut,
+		maxStandbyExpires:  maxStandbyOut,
 		minInboundExpires:  minIn,
 		renewBefore:        p.renewBefore,
 		outboundTarget:     p.outboundTarget,
-		hasUnpromotedOut:   p.outboundTarget > 0 && len(activeOut) < p.outboundTarget && totalOut > len(activeOut),
+		hasUnpromotedOut:   hasStandby && len(activeOut) < p.outboundTarget,
+		hasStandbyOutbound: hasStandby,
 	}
 	p.view.Store(v)
 	return v
@@ -684,6 +699,9 @@ func (p *Pool) SelectableOutbound(now uint64) []Entry {
 		v := p.rebuildViewLocked()
 		return v.activeOutbound[:len(v.activeOutbound):len(v.activeOutbound)]
 	}
+	if v := p.view.Load(); v != nil && (len(v.activeOutbound) == 0 || v.minOutboundExpires > now) {
+		return v.activeOutbound[:len(v.activeOutbound):len(v.activeOutbound)]
+	}
 	entries := make([]Entry, 0, p.outboundTarget)
 	for id, entry := range p.tunnels {
 		if entry.Direction != Outbound || entry.Expires <= now {
@@ -705,15 +723,18 @@ func (p *Pool) promoteOutboundLocked(now uint64) bool {
 	if p.outboundTarget == 0 {
 		return false
 	}
-	changed := false
 	cutoff := saturatingDeadline(now, p.renewBefore)
+	var removedBuf [16]uint32
+	removed := removedBuf[:0]
 	for id := range p.activeOutbound {
 		entry, exists := p.tunnels[id]
 		if !exists || entry.Expires <= cutoff {
 			delete(p.activeOutbound, id)
-			changed = true
+			removed = append(removed, id)
 		}
 	}
+	addedNew := false
+	readded := 0
 	for len(p.activeOutbound) < p.outboundTarget {
 		var best Entry
 		for id, entry := range p.tunnels {
@@ -731,9 +752,13 @@ func (p *Pool) promoteOutboundLocked(now uint64) bool {
 			break
 		}
 		p.activeOutbound[best.ID] = struct{}{}
-		changed = true
+		if slices.Contains(removed, best.ID) {
+			readded++
+		} else {
+			addedNew = true
+		}
 	}
-	return changed
+	return addedNew || readded != len(removed)
 }
 
 // PublishableInbound includes ready reserves but bounds renewal overlap to the

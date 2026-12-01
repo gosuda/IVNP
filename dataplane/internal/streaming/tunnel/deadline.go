@@ -2,6 +2,7 @@ package streamingtunnel
 
 import (
 	"context"
+	"errors"
 	"net"
 	"os"
 	"sync"
@@ -48,29 +49,35 @@ func (d *connDeadline) set(at time.Time) {
 	if d.timer != nil {
 		d.timer.Stop()
 	}
-	if d.expired {
-		d.done = make(chan struct{})
-		d.expired = false
-		d.expiredFlag.Store(false)
-		d.active = nil
-		d.ctx.Store(nil)
-	}
-	d.at = at
-	d.monoAt = time.Time{}
-	d.hasDeadline.Store(!at.IsZero())
 	if at.IsZero() {
+		if d.expired {
+			d.resetExpiredLocked()
+		}
+		d.at = time.Time{}
+		d.monoAt = time.Time{}
+		d.hasDeadline.Store(false)
 		d.mu.Unlock()
 		return
 	}
 	now := time.Now()
 	if !now.Before(at) {
-		expiredActive = d.expireLocked()
+		d.at = at
+		d.monoAt = time.Time{}
+		d.hasDeadline.Store(true)
+		if !d.expired {
+			expiredActive = d.expireLocked()
+		}
 		d.mu.Unlock()
 		if expiredActive != nil {
 			expiredActive.cancel(os.ErrDeadlineExceeded)
 		}
 		return
 	}
+	if d.expired {
+		d.resetExpiredLocked()
+	}
+	d.at = at
+	d.hasDeadline.Store(true)
 	delay := at.Sub(now)
 	d.monoAt = now.Add(delay)
 	if d.timer == nil {
@@ -79,6 +86,15 @@ func (d *connDeadline) set(at time.Time) {
 		d.timer.Reset(delay)
 	}
 	d.mu.Unlock()
+}
+
+// +checklocks:d.mu
+func (d *connDeadline) resetExpiredLocked() {
+	d.done = make(chan struct{})
+	d.expired = false
+	d.expiredFlag.Store(false)
+	d.active = nil
+	d.ctx.Store(nil)
 }
 
 func (d *connDeadline) onTimer() {
@@ -156,6 +172,9 @@ func (d *connDeadline) writeContextSlow() context.Context {
 	if d.closed {
 		return closedWriteCtx
 	}
+	if d.parent != nil && d.parent.Err() != nil {
+		return d.parent
+	}
 	if d.expired {
 		if d.active != nil {
 			return d.active
@@ -191,10 +210,14 @@ type writeDeadlineCtx struct {
 }
 
 func (c *writeDeadlineCtx) Err() error {
-	if c.exceeded.Load() {
+	err := c.Context.Err()
+	if err == nil {
+		return nil
+	}
+	if c.exceeded.Load() && errors.Is(context.Cause(c.Context), os.ErrDeadlineExceeded) {
 		return os.ErrDeadlineExceeded
 	}
-	return c.Context.Err()
+	return err
 }
 
 func (c *writeDeadlineCtx) Deadline() (time.Time, bool) {

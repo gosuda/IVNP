@@ -776,12 +776,12 @@ func (r *Runtime) sendBlockPinned(ctx context.Context, circuitID uint32, hot *ou
 		buffer := buffers[index]
 		payload, ok := buffer.Payload()
 		if !ok {
-			buffer.Release()
+			releaseBufferSensitive(buffer)
 			releaseBuffers(buffers[index+1 : count])
 			return ErrGatewayOutput
 		}
 		err = r.sendTunnelData(ctx, sender, hot.firstHop, hot.transforms, payload)
-		buffer.Release()
+		releaseBufferSensitive(buffer)
 		if err != nil {
 			releaseBuffers(buffers[index+1 : count])
 			if r.debugEnabled(ctx) {
@@ -855,17 +855,17 @@ func (r *Runtime) HandleGatewayContext(ctx context.Context, tunnelID uint32, mes
 			return nil
 		}
 	}
-	buffer, ok := packet.Acquire(0, message.EncodedLen())
+	encodedLen := message.EncodedLen()
+	lease, ok := pool.AcquireLease(encodedLen)
 	if !ok {
 		return ErrGatewayOutput
 	}
-	frame, ok := buffer.Append(message.EncodedLen())
+	defer lease.ReleaseSensitive()
+	frame, ok := lease.Bytes(encodedLen)
 	if !ok {
-		buffer.Release()
 		return ErrGatewayOutput
 	}
 	if _, err := message.MarshalTo(frame); err != nil {
-		buffer.Release()
 		return err
 	}
 	sendCtx, cancel := r.forwardTimeoutContext(ctx)
@@ -873,7 +873,6 @@ func (r *Runtime) HandleGatewayContext(ctx context.Context, tunnelID uint32, mes
 	if cancel != nil {
 		cancel()
 	}
-	buffer.Release()
 	if err != nil && r.debugEnabled(ctx) {
 		r.logger.Debug("tunnel gateway splice failed", "tunnel", tunnelID, "message_type", message.Header.Type, "error", err)
 	}
@@ -936,20 +935,19 @@ func (r *Runtime) HandleContext(ctx context.Context, message foundation.I2NPMess
 		return nil
 	}
 
-	buffer, ok := packet.Acquire(0, foundation.I2NPTunnelDataMessageLen)
+	cellLease, ok := pool.AcquireLease(foundation.I2NPTunnelDataMessageLen)
 	if !ok {
 		return ErrGatewayOutput
 	}
-	payload, ok := buffer.Append(foundation.I2NPTunnelDataMessageLen)
+	defer cellLease.ReleaseSensitive()
+	payload, ok := cellLease.Bytes(foundation.I2NPTunnelDataMessageLen)
 	if !ok {
-		buffer.Release()
 		return ErrGatewayOutput
 	}
 	binary.BigEndian.PutUint32(payload[:4], data.TunnelID)
 	copy(payload[4:], data.Data)
 	for index := range hot.transforms {
 		if err := hot.transforms[index].Transform(payload[4:], payload[4:]); err != nil {
-			buffer.Release()
 			if r.debugEnabled(ctx) {
 				r.logger.Debug("tunnel inbound transform failed", "tunnel", data.TunnelID, "error", err)
 			}
@@ -961,7 +959,6 @@ func (r *Runtime) HandleContext(ctx context.Context, message foundation.I2NPMess
 		binary.BigEndian.PutUint32(payload[:4], hot.forwardTunnelID)
 		sender := r.currentSender()
 		if sender == nil {
-			buffer.Release()
 			return ErrTunnelSender
 		}
 		sendCtx, cancel := r.forwardTimeoutContext(ctx)
@@ -969,7 +966,6 @@ func (r *Runtime) HandleContext(ctx context.Context, message foundation.I2NPMess
 		if cancel != nil {
 			cancel()
 		}
-		buffer.Release()
 		if err != nil && r.debugEnabled(ctx) {
 			r.logger.Debug("tunnel forward failed", "tunnel", data.TunnelID, "next_tunnel", hot.forwardTunnelID,
 				"peer", foundation.EncodeI2PBase64(hot.forwardPeer[:]), "error", err)
@@ -1013,7 +1009,7 @@ func (r *Runtime) HandleContext(ctx context.Context, message foundation.I2NPMess
 	}
 	for index := range count {
 		if leases[index] != nil {
-			leases[index].Release()
+			leases[index].ReleaseSensitive()
 			leases[index] = nil
 		}
 	}
@@ -1021,7 +1017,6 @@ func (r *Runtime) HandleContext(ctx context.Context, message foundation.I2NPMess
 		clear(pooled.blocks[:count])
 		r.blocks.Put(pooled)
 	}
-	buffer.Release()
 	if err == nil {
 		hot.activity.Add(1)
 	}
@@ -1109,24 +1104,22 @@ func (r *Runtime) deliver(ctx context.Context, sender Sender, local func(foundat
 		if sender == nil {
 			return ErrTunnelSender
 		}
-		buffer, ok := packet.Acquire(0, foundation.I2NPTunnelGatewayHeaderLen+message.EncodedLen())
+		totalLen := foundation.I2NPTunnelGatewayHeaderLen + message.EncodedLen()
+		gwLease, ok := pool.AcquireLease(totalLen)
 		if !ok {
 			return ErrGatewayOutput
 		}
-		payload, ok := buffer.Append(foundation.I2NPTunnelGatewayHeaderLen + message.EncodedLen())
+		defer gwLease.ReleaseSensitive()
+		payload, ok := gwLease.Bytes(totalLen)
 		if !ok {
-			buffer.Release()
 			return ErrGatewayOutput
 		}
 		binary.BigEndian.PutUint32(payload[:4], block.TunnelID)
 		binary.BigEndian.PutUint16(payload[4:6], uint16(message.EncodedLen()))
 		if _, err := message.MarshalTo(payload[6:]); err != nil {
-			buffer.Release()
 			return err
 		}
-		err = r.sendMessage(ctx, sender, block.Gateway, foundation.I2NPTunnelGateway, payload)
-		buffer.Release()
-		return err
+		return r.sendMessage(ctx, sender, block.Gateway, foundation.I2NPTunnelGateway, payload)
 	default:
 		return ErrGatewayBlock
 	}
@@ -1179,10 +1172,18 @@ func (r *Runtime) shard(id uint32) *circuitShard {
 	return &r.shards[id&(circuitShards-1)]
 }
 
+func releaseBufferSensitive(buffer *packet.Buffer) {
+	if buffer == nil {
+		return
+	}
+	if data, ok := buffer.Bytes(); ok {
+		clear(data)
+	}
+	buffer.Release()
+}
+
 func releaseBuffers(buffers []*packet.Buffer) {
 	for _, buffer := range buffers {
-		if buffer != nil {
-			buffer.Release()
-		}
+		releaseBufferSensitive(buffer)
 	}
 }

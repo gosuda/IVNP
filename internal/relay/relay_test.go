@@ -54,23 +54,25 @@ func (w shortWriter) Write(p []byte) (int, error) {
 	return len(p) + w.delta, nil
 }
 
-var (
-	errUnexpectedReadFallback  = errors.New("unexpected Read fallback")
-	errUnexpectedWriteFallback = errors.New("unexpected Write fallback")
-)
-
 type writerToSource struct {
 	data   []byte
+	off    int
 	called bool
 }
 
-func (s *writerToSource) Read([]byte) (int, error) {
-	return 0, errUnexpectedReadFallback
+func (s *writerToSource) Read(p []byte) (int, error) {
+	if s.off >= len(s.data) {
+		return 0, io.EOF
+	}
+	n := copy(p, s.data[s.off:])
+	s.off += n
+	return n, nil
 }
 
 func (s *writerToSource) WriteTo(w io.Writer) (int64, error) {
 	s.called = true
-	n, err := w.Write(s.data)
+	n, err := w.Write(s.data[s.off:])
+	s.off += n
 	return int64(n), err
 }
 
@@ -79,13 +81,31 @@ type readerFromDest struct {
 	called bool
 }
 
-func (d *readerFromDest) Write([]byte) (int, error) {
-	return 0, errUnexpectedWriteFallback
+func (d *readerFromDest) Write(p []byte) (int, error) {
+	return d.buf.Write(p)
 }
 
 func (d *readerFromDest) ReadFrom(r io.Reader) (int64, error) {
 	d.called = true
 	return d.buf.ReadFrom(r)
+}
+
+type dirtyTailReader struct {
+	payload []byte
+	done    bool
+}
+
+func (r *dirtyTailReader) Read(p []byte) (int, error) {
+	// Go's io.Reader contract permits Read to use all of p as scratch space.
+	for i := range p {
+		p[i] = 0xcc
+	}
+	if r.done || len(r.payload) == 0 {
+		return 0, io.EOF
+	}
+	n := copy(p, r.payload)
+	r.done = true
+	return n, io.EOF
 }
 
 type dummyAddr struct{}
@@ -195,35 +215,63 @@ func TestBidirectionalCopiesBothDirectionsAndHalfCloses(t *testing.T) {
 	}
 }
 
-func TestCopyStreamFastPathsSkipBufferPool(t *testing.T) {
-	var poolCalls int
-	testPool := &sync.Pool{
+func TestCopyStreamDoesNotBypassPooledBufferViaWriterToOrReaderFrom(t *testing.T) {
+	wtBuf := new(buffer)
+	for i := range wtBuf {
+		wtBuf[i] = 0x77
+	}
+	var wtPoolCalls int
+	wtPool := &sync.Pool{
 		New: func() any {
-			poolCalls++
-			return new(buffer)
+			wtPoolCalls++
+			return wtBuf
 		},
 	}
 
-	wt := &writerToSource{data: []byte("writer-to-fast-path")}
+	wt := &writerToSource{data: []byte("writer-to-must-not-bypass")}
 	dst := &plainWriter{}
-	n, err := copyStream(dst, wt, testPool)
-	if err != nil || n != int64(len(wt.data)) || !wt.called || dst.buf.String() != string(wt.data) {
-		t.Fatalf("WriterTo path: n=%d err=%v called=%t got=%q", n, err, wt.called, dst.buf.String())
+	n, err := copyStream(dst, wt, wtPool)
+	if err != nil || n != int64(len(wt.data)) || wt.called || dst.buf.String() != string(wt.data) {
+		t.Fatalf("WriterTo source: n=%d err=%v writeToCalled=%t got=%q", n, err, wt.called, dst.buf.String())
+	}
+	if wtPoolCalls != 1 {
+		t.Fatalf("WriterTo source pool borrows = %d, want 1", wtPoolCalls)
+	}
+	for i, v := range wtBuf {
+		if v != 0 {
+			t.Fatalf("wtBuf[%d] = %#x after copy, want 0", i, v)
+		}
+	}
+
+	rfBuf := new(buffer)
+	for i := range rfBuf {
+		rfBuf[i] = 0x88
+	}
+	var rfPoolCalls int
+	rfPool := &sync.Pool{
+		New: func() any {
+			rfPoolCalls++
+			return rfBuf
+		},
 	}
 
 	rf := &readerFromDest{}
-	src := &plainReader{data: []byte("reader-from-fast-path")}
-	n, err = copyStream(rf, src, testPool)
-	if err != nil || n != int64(len(src.data)) || !rf.called || rf.buf.String() != string(src.data) {
-		t.Fatalf("ReaderFrom path: n=%d err=%v called=%t got=%q", n, err, rf.called, rf.buf.String())
+	src := &plainReader{data: []byte("reader-from-must-not-bypass")}
+	n, err = copyStream(rf, src, rfPool)
+	if err != nil || n != int64(len(src.data)) || rf.called || rf.buf.String() != string(src.data) {
+		t.Fatalf("ReaderFrom dest: n=%d err=%v readFromCalled=%t got=%q", n, err, rf.called, rf.buf.String())
 	}
-
-	if poolCalls != 0 {
-		t.Fatalf("fast paths borrowed from pool %d times, want 0", poolCalls)
+	if rfPoolCalls != 1 {
+		t.Fatalf("ReaderFrom dest pool borrows = %d, want 1", rfPoolCalls)
+	}
+	for i, v := range rfBuf {
+		if v != 0 {
+			t.Fatalf("rfBuf[%d] = %#x after copy, want 0", i, v)
+		}
 	}
 }
 
-func TestCopyStreamSemanticsAndHighWaterClear(t *testing.T) {
+func TestCopyStreamSemanticsAndFullBufferWipe(t *testing.T) {
 	if bufferSize != 16<<10 {
 		t.Fatalf("bufferSize = %d, want %d", bufferSize, 16<<10)
 	}
@@ -249,39 +297,32 @@ func TestCopyStreamSemanticsAndHighWaterClear(t *testing.T) {
 		t.Fatalf("data+EOF = (%d, %v, %q)", n, err, dst.buf.String())
 	}
 
-	// Zero-byte EOF copy clears 0 bytes.
+	// Zero-byte EOF read that dirties the scratch buffer wipes the full buffer.
 	zeroBuf := new(buffer)
-	for i := range zeroBuf {
-		zeroBuf[i] = 0xbb
-	}
 	zeroPool := &sync.Pool{New: func() any { return zeroBuf }}
 	dst.buf.Reset()
-	if n, err := copyStream(dst, &plainReader{}, zeroPool); err != nil || n != 0 {
-		t.Fatalf("zero copy = (%d, %v)", n, err)
+	if n, err := copyStream(dst, &dirtyTailReader{}, zeroPool); err != nil || n != 0 {
+		t.Fatalf("zero copy with dirty scratch = (%d, %v)", n, err)
 	}
-	if zeroBuf[0] != 0xbb || zeroBuf[len(zeroBuf)-1] != 0xbb {
-		t.Fatalf("zero-byte copy unexpectedly cleared scratch buffer")
+	for i, v := range zeroBuf {
+		if v != 0 {
+			t.Fatalf("zeroBuf[%d] = %#x after 0-byte EOF read, want 0", i, v)
+		}
 	}
 
-	// Short copy clears only bytes up to highWater on normal exit.
+	// Short read that dirties bytes past nr wipes the full 16 KiB buffer.
 	sentinel := new(buffer)
-	for i := range sentinel {
-		sentinel[i] = 0xaa
-	}
 	sentinelPool := &sync.Pool{New: func() any { return sentinel }}
 	dst.buf.Reset()
 	payload := []byte("0123456789abcdef")
-	n, err = copyStream(dst, &plainReader{data: payload}, sentinelPool)
+	n, err = copyStream(dst, &dirtyTailReader{payload: payload}, sentinelPool)
 	if err != nil || n != int64(len(payload)) || !bytes.Equal(dst.buf.Bytes(), payload) {
-		t.Fatalf("short copy = (%d, %v)", n, err)
+		t.Fatalf("short dirty copy = (%d, %v)", n, err)
 	}
-	for i := range len(payload) {
-		if sentinel[i] != 0 {
-			t.Fatalf("sentinel[%d] = %#x after copy, want 0", i, sentinel[i])
+	for i, v := range sentinel {
+		if v != 0 {
+			t.Fatalf("sentinel[%d] = %#x after short read with dirty tail, want 0", i, v)
 		}
-	}
-	if sentinel[len(payload)] != 0xaa || sentinel[len(sentinel)-1] != 0xaa {
-		t.Fatalf("short copy cleared beyond highWater (%d)", len(payload))
 	}
 }
 
@@ -331,6 +372,7 @@ func BenchmarkCopyStreamWriterTo(b *testing.B) {
 	var dst plainWriter
 	b.ReportAllocs()
 	for b.Loop() {
+		src.off = 0
 		dst.buf.Reset()
 		_, _ = copyStream(&dst, &src, &buffers)
 	}

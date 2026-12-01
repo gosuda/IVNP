@@ -100,6 +100,10 @@ func DecodeI2PBase64(encoded []byte) ([]byte, error) {
 	return identity.DecodeI2PBase64(encoded)
 }
 
+func DecodedI2PBase64Len(encodedLen int) int {
+	return identity.DecodedI2PBase64Len(encodedLen)
+}
+
 func DecodeI2PBase64To(dst, encoded []byte) ([]byte, error) {
 	return identity.DecodeI2PBase64To(dst, encoded)
 }

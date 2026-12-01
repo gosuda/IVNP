@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 )
@@ -104,24 +105,19 @@ func ReadBoundedFileInfo(file *os.File, info os.FileInfo, maxBytes int64) ([]byt
 	if maxBytes >= 0 && size > maxBytes {
 		return nil, ErrTooLarge
 	}
-	const maxInt64 = int64(^uint64(0) >> 1)
-	if maxBytes < 0 || maxBytes == maxInt64 {
-		return io.ReadAll(file)
-	}
-	limit := maxBytes + 1
-	initialCap := min(max(size, 0), maxBytes) + 1
-	const maxInt = int64(^uint(0) >> 1)
-	if initialCap > maxInt {
-		data, err := io.ReadAll(io.LimitReader(file, limit))
+	if maxBytes < 0 || maxBytes == math.MaxInt64 {
+		data, err := io.ReadAll(file)
 		if err != nil {
+			clear(data[:cap(data)])
 			return nil, err
-		}
-		if int64(len(data)) > maxBytes {
-			clear(data)
-			return nil, ErrTooLarge
 		}
 		return data, nil
 	}
+	limit := maxBytes + 1
+	if limit > int64(math.MaxInt) {
+		return readAllBounded(file, maxBytes, limit)
+	}
+	initialCap := min(max(size, 0), maxBytes) + 1
 	buf := make([]byte, 0, int(initialCap))
 	for {
 		if len(buf) == cap(buf) {
@@ -129,40 +125,47 @@ func ReadBoundedFileInfo(file *os.File, info os.FileInfo, maxBytes int64) ([]byt
 				break
 			}
 			nextCap := max(int64(cap(buf))*2, 512)
-			if nextCap > limit {
+			if nextCap <= int64(cap(buf)) || nextCap > limit {
 				nextCap = limit
-			}
-			if nextCap > maxInt {
-				nextCap = maxInt
 			}
 			grown := make([]byte, len(buf), int(nextCap))
 			copy(grown, buf)
-			clear(buf)
+			clear(buf[:cap(buf)])
 			buf = grown
 		}
-		end := cap(buf)
-		if int64(end) > limit {
-			end = int(limit)
-		}
+		end := min(cap(buf), int(limit))
 		n, err := file.Read(buf[len(buf):end])
 		buf = buf[:len(buf)+n]
 		if int64(len(buf)) > maxBytes {
-			clear(buf)
+			clear(buf[:cap(buf)])
 			return nil, ErrTooLarge
 		}
 		if err == io.EOF {
 			return buf, nil
 		}
 		if err != nil {
-			clear(buf)
+			clear(buf[:cap(buf)])
 			return nil, err
 		}
 	}
 	if int64(len(buf)) > maxBytes {
-		clear(buf)
+		clear(buf[:cap(buf)])
 		return nil, ErrTooLarge
 	}
 	return buf, nil
+}
+
+func readAllBounded(r io.Reader, maxBytes, limit int64) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(r, limit))
+	if err != nil {
+		clear(data[:cap(data)])
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		clear(data[:cap(data)])
+		return nil, ErrTooLarge
+	}
+	return data, nil
 }
 
 func createTemporary(dir string) (*os.File, error) {

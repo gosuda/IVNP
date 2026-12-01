@@ -442,14 +442,15 @@ type MigrationCoordinator struct {
 	wg      sync.WaitGroup
 
 	// Worker-owned state (never accessed outside runWorker).
-	epoch              time.Time
-	remotes            []remoteTrack
-	extraNetTracks     []netTrack
-	remoteIdx          map[foundation.Hash]uint32
-	downUntilNano      [maxInlineDomainNets]int64
-	extraDownUntilNano []int64
-	candidateScratch   []destination.PathCandidateSnapshot
-	memberSnapScratch  []netMemberSnapshot
+	epoch                time.Time
+	remotes              []remoteTrack
+	extraNetTracks       []netTrack
+	remoteIdx            map[foundation.Hash]uint32
+	downUntilNano        [maxInlineDomainNets]int64
+	extraDownUntilNano   []int64
+	candidateScratch     []destination.PathCandidateSnapshot
+	memberSnapScratch    []netMemberSnapshot
+	lastRouteEvictionGen uint64
 }
 
 type prepareKey struct {
@@ -1274,6 +1275,20 @@ func (c *MigrationCoordinator) clearSlotBit(rt *remoteTrack, netIdx uint8) {
 	}
 }
 
+func (c *MigrationCoordinator) syncEvictionGen() {
+	if c.routeTable == nil {
+		return
+	}
+	gen := c.routeTable.EvictionGen()
+	if gen == c.lastRouteEvictionGen {
+		return
+	}
+	c.lastRouteEvictionGen = gen
+	for i := range c.remotes {
+		c.remotes[i].dirty = true
+	}
+}
+
 func (c *MigrationCoordinator) syncRemoteSlots(slot uint32) {
 	rt := &c.remotes[slot]
 	if c.routeTable == nil {
@@ -1692,6 +1707,7 @@ func (c *MigrationCoordinator) applyNetworkRecovery(targets []string, nowNano in
 
 func (c *MigrationCoordinator) handleTick(now time.Time) {
 	nowNano := c.monoNano(now)
+	c.syncEvictionGen()
 	for i := range c.netNames {
 		netIdx := uint8(i)
 		until := c.downUntilAt(netIdx)
@@ -1716,6 +1732,7 @@ func (c *MigrationCoordinator) handleTick(now time.Time) {
 }
 
 func (c *MigrationCoordinator) warmStandbys(slot uint32, nowNano int64, force bool, retiredMask uint64) {
+	c.syncEvictionGen()
 	rt := &c.remotes[slot]
 	if rt.dirty && c.routeTable != nil {
 		c.syncRemoteSlots(slot)
@@ -1860,6 +1877,7 @@ func (c *MigrationCoordinator) buildCandidatesWithSnapshots(
 	snaps []netMemberSnapshot,
 	retiredMask uint64,
 ) []destination.PathCandidateSnapshot {
+	c.syncEvictionGen()
 	rt := &c.remotes[slot]
 	if rt.dirty && c.routeTable != nil {
 		c.syncRemoteSlots(slot)

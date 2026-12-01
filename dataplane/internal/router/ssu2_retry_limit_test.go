@@ -1,6 +1,8 @@
 package router
 
 import (
+	"hash/maphash"
+	"net/netip"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -90,4 +92,84 @@ func TestSSU2RetryRateLimitedPerSource(t *testing.T) {
 			t.Fatalf("Retry packets to the source in a later window = %d, want 1", got)
 		}
 	})
+}
+
+func TestSSU2RetryLimiterCollisionDoesNotResetWindow(t *testing.T) {
+	var limiter ssu2RetryLimiter
+	limiter.seed = maphash.MakeSeed()
+	now := time.Unix(1_700_000_000, 0)
+
+	victim := netip.MustParsePrefix("198.51.100.1/32")
+	victimKey, ok := ssu2RetryKeyFromPrefix(victim)
+	if !ok {
+		t.Fatal("victim key invalid")
+	}
+	victimSlot := maphash.Comparable(limiter.seed, victimKey) % ssu2RetryLimiterSlots
+
+	// Find a distinct IPv4 source that collides into the exact same slot.
+	var collider netip.Prefix
+	for i := 1; i < 100_000; i++ {
+		cand := netip.PrefixFrom(netip.AddrFrom4([4]byte{10, byte(i >> 16), byte(i >> 8), byte(i)}), 32)
+		key, _ := ssu2RetryKeyFromPrefix(cand)
+		if maphash.Comparable(limiter.seed, key)%ssu2RetryLimiterSlots == victimSlot {
+			collider = cand
+			break
+		}
+	}
+	if !collider.IsValid() {
+		t.Fatal("failed to find colliding prefix")
+	}
+
+	for i := range ssu2MaxRetriesPerSource {
+		if !limiter.allow(victim, now) {
+			t.Fatalf("victim attempt %d denied before per-source cap", i+1)
+		}
+	}
+	if limiter.allow(victim, now) {
+		t.Fatal("victim exceeded per-source Retry cap")
+	}
+
+	// Colliding spoofed source in the same window must fail closed and must not
+	// reset the victim's slot counter.
+	if limiter.allow(collider, now) {
+		t.Fatal("colliding source in exhausted slot was allowed")
+	}
+	if limiter.allow(victim, now) {
+		t.Fatal("victim Retry cap was reset by hash-colliding source")
+	}
+
+	// Advancing to the next window resets the slot cleanly.
+	if !limiter.allow(victim, now.Add(ssu2RetryWindow)) {
+		t.Fatal("victim remained blocked in next window")
+	}
+}
+
+func TestSSU2RetryLimiterGlobalCap(t *testing.T) {
+	var limiter ssu2RetryLimiter
+	now := time.Unix(1_700_000_000, 0)
+
+	allowed := 0
+	for i := range ssu2RetryGlobalBurst * 4 {
+		src := netip.PrefixFrom(netip.AddrFrom4([4]byte{10, byte(i >> 16), byte(i >> 8), byte(i)}), 32)
+		if limiter.allow(src, now) {
+			allowed++
+		}
+	}
+	if allowed != ssu2RetryGlobalBurst {
+		t.Fatalf("global Retry burst allowed = %d, want %d", allowed, ssu2RetryGlobalBurst)
+	}
+
+	// Half a second later, roughly half the sustained global rate refills.
+	later := now.Add(500 * time.Millisecond)
+	refilled := 0
+	for i := range ssu2RetryGlobalBurst {
+		src := netip.PrefixFrom(netip.AddrFrom4([4]byte{11, byte(i >> 16), byte(i >> 8), byte(i)}), 32)
+		if limiter.allow(src, later) {
+			refilled++
+		}
+	}
+	wantRefill := ssu2RetryGlobalRate / 2
+	if refilled != wantRefill {
+		t.Fatalf("global Retry refill after 500ms = %d, want %d", refilled, wantRefill)
+	}
 }

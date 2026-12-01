@@ -80,10 +80,9 @@ func (tb *TokenBucketRateLimiter) Wait(ctx context.Context) error {
 		slot = earliest
 	}
 	slot = slot.Add(tb.interval)
-	if deadline, ok := ctx.Deadline(); ok && slot.After(deadline) {
+	if deadline, hasDeadline := ctx.Deadline(); hasDeadline && slot.After(deadline) {
 		tb.mu.Unlock()
-		<-ctx.Done()
-		return ctx.Err()
+		return context.DeadlineExceeded
 	}
 	tb.nextSlot = slot
 	tb.mu.Unlock()
@@ -97,6 +96,13 @@ func (tb *TokenBucketRateLimiter) Wait(ctx context.Context) error {
 	defer timer.Stop()
 	select {
 	case <-ctx.Done():
+		tb.mu.Lock()
+		rolled := tb.nextSlot.Add(-tb.interval)
+		if floor := time.Now().Add(-tb.burstWindow); rolled.Before(floor) {
+			rolled = floor
+		}
+		tb.nextSlot = rolled
+		tb.mu.Unlock()
 		return ctx.Err()
 	case <-timer.C:
 		return nil

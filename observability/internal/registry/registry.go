@@ -19,6 +19,7 @@ const (
 	processMetricHeapObjects
 	processMetricAllocsBytes
 	processMetricAllocsObjects
+	processMetricTinyAllocsObjects
 	processMetricGCCycles
 	processMetricGCPauses
 	processMetricCount
@@ -32,13 +33,14 @@ type processMetricsSampler struct {
 
 var globalProcessMetrics = processMetricsSampler{
 	samples: [processMetricCount]metrics.Sample{
-		processMetricHeapObjectsBytes: {Name: "/memory/classes/heap/objects:bytes"},
-		processMetricHeapUnusedBytes:  {Name: "/memory/classes/heap/unused:bytes"},
-		processMetricHeapObjects:      {Name: "/gc/heap/objects:objects"},
-		processMetricAllocsBytes:      {Name: "/gc/heap/allocs:bytes"},
-		processMetricAllocsObjects:    {Name: "/gc/heap/allocs:objects"},
-		processMetricGCCycles:         {Name: "/gc/cycles/total:gc-cycles"},
-		processMetricGCPauses:         {Name: "/sched/pauses/total/gc:seconds"},
+		processMetricHeapObjectsBytes:  {Name: "/memory/classes/heap/objects:bytes"},
+		processMetricHeapUnusedBytes:   {Name: "/memory/classes/heap/unused:bytes"},
+		processMetricHeapObjects:       {Name: "/gc/heap/objects:objects"},
+		processMetricAllocsBytes:       {Name: "/gc/heap/allocs:bytes"},
+		processMetricAllocsObjects:     {Name: "/gc/heap/allocs:objects"},
+		processMetricTinyAllocsObjects: {Name: "/gc/heap/tiny/allocs:objects"},
+		processMetricGCCycles:          {Name: "/gc/cycles/total:gc-cycles"},
+		processMetricGCPauses:          {Name: "/sched/pauses/total/gc:seconds"},
 	},
 }
 
@@ -259,7 +261,10 @@ func readProcessMetrics() ProcessSnapshot {
 		sample.AllocatedBytesTotal = v.Uint64()
 	}
 	if v := samples[processMetricAllocsObjects].Value; v.Kind() == metrics.KindUint64 {
-		sample.MallocsTotal = v.Uint64()
+		sample.MallocsTotal += v.Uint64()
+	}
+	if v := samples[processMetricTinyAllocsObjects].Value; v.Kind() == metrics.KindUint64 {
+		sample.MallocsTotal += v.Uint64()
 	}
 	if v := samples[processMetricGCCycles].Value; v.Kind() == metrics.KindUint64 {
 		sample.GCCyclesTotal = v.Uint64()
@@ -300,37 +305,56 @@ func histogramSumNanos(h *metrics.Float64Histogram) uint64 {
 	return uint64(totalSeconds * 1e9)
 }
 
+func withinProcessStatsWindow(now, last int64) bool {
+	diff := now - last
+	return diff < processStatsCacheWindowNano && diff > -processStatsCacheWindowNano
+}
+
 func processSnapshot(s *registryState) ProcessSnapshot {
 	now := time.Now().UnixNano()
-	cached := s.processSample.Load()
-	if cached != nil {
-		last := s.processSampleNano.Load()
-		diff := now - last
-		if diff < processStatsCacheWindowNano && diff > -processStatsCacheWindowNano {
+	if cached := s.processSample.Load(); cached != nil {
+		if withinProcessStatsWindow(now, s.processSampleNano.Load()) {
 			sample := *cached
 			sample.Goroutines = uint64(runtime.NumGoroutine())
 			return sample
 		}
-		if s.processSampleNano.CompareAndSwap(last, now) {
-			sample := readProcessMetrics()
-			s.processSample.Store(&sample)
-			return sample
-		}
-		sample := *cached
-		sample.Goroutines = uint64(runtime.NumGoroutine())
-		return sample
+		return tryRefreshProcessSnapshot(s, cached)
 	}
 	s.processSampleMu.Lock()
-	if cached = s.processSample.Load(); cached != nil {
-		s.processSampleMu.Unlock()
+	defer s.processSampleMu.Unlock()
+	if cached := s.processSample.Load(); cached != nil {
 		sample := *cached
 		sample.Goroutines = uint64(runtime.NumGoroutine())
 		return sample
 	}
 	sample := readProcessMetrics()
-	s.processSampleNano.Store(now)
+	s.processSampleNano.Store(time.Now().UnixNano())
 	s.processSample.Store(&sample)
-	s.processSampleMu.Unlock()
+	return sample
+}
+
+func tryRefreshProcessSnapshot(s *registryState, cached *ProcessSnapshot) ProcessSnapshot {
+	if !s.processSampleMu.TryLock() {
+		sample := *cached
+		sample.Goroutines = uint64(runtime.NumGoroutine())
+		return sample
+	}
+	defer s.processSampleMu.Unlock()       // +checklocksignore
+	return refreshProcessSnapshotLocked(s) // +checklocksignore
+}
+
+// +checklocks:s.processSampleMu
+func refreshProcessSnapshotLocked(s *registryState) ProcessSnapshot {
+	if withinProcessStatsWindow(time.Now().UnixNano(), s.processSampleNano.Load()) {
+		if cached := s.processSample.Load(); cached != nil {
+			sample := *cached
+			sample.Goroutines = uint64(runtime.NumGoroutine())
+			return sample
+		}
+	}
+	sample := readProcessMetrics()
+	s.processSample.Store(&sample)
+	s.processSampleNano.Store(time.Now().UnixNano())
 	return sample
 }
 

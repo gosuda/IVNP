@@ -1,6 +1,7 @@
 package garlicecies
 
 import (
+	"bytes"
 	"crypto/ecdh"
 	"encoding/binary"
 	"encoding/hex"
@@ -1537,6 +1538,187 @@ func TestRatchetCloseConcurrentWithReceiveExisting(t *testing.T) {
 	if b.private != ([32]byte{}) {
 		t.Fatal("ReleaseSensitive left non-zero static private key")
 	}
+}
+
+func TestRatchetTagMatchedSemantics(t *testing.T) {
+	a, b, aPeer, bPeer, now := ratchetPair(t)
+	defer a.ReleaseSensitive()
+	defer b.ReleaseSensitive()
+	establishRatchet(t, a, b, aPeer, bPeer, now)
+
+	// 1. Valid ExistingSession sets TagMatched=true for both Receive and ReceiveInto.
+	pkt1, err := a.EncryptExisting(make([]byte, 256), bPeer, clove("ok-1"), RatchetOptions{}, now+1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got1, err := b.Receive(make([]byte, 256), nil, pkt1, now+1)
+	if err != nil || !got1.TagMatched {
+		t.Fatalf("valid Receive = TagMatched:%t err:%v, want true/nil", got1.TagMatched, err)
+	}
+	pkt2, err := a.EncryptExisting(make([]byte, 256), bPeer, clove("ok-2"), RatchetOptions{}, now+2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var resInto RatchetResult
+	if err := b.ReceiveInto(&resInto, make([]byte, 256), nil, pkt2, now+2); err != nil || !resInto.TagMatched {
+		t.Fatalf("valid ReceiveInto = TagMatched:%t err:%v, want true/nil", resInto.TagMatched, err)
+	}
+
+	// 2. Corrupted packet carrying a valid ExistingSession tag returns TagMatched=true and error,
+	// and consumes the one-time tag so replay of the original packet does not match.
+	pkt3, err := a.EncryptExisting(make([]byte, 256), bPeer, clove("corrupt-recv"), RatchetOptions{}, now+3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	corrupt3 := bytes.Clone(pkt3)
+	corrupt3[len(corrupt3)-1] ^= 0xff
+	gotCorrupt, err := b.Receive(make([]byte, 256), nil, corrupt3, now+3)
+	if err == nil || !gotCorrupt.TagMatched {
+		t.Fatalf("corrupted ExistingSession Receive = TagMatched:%t err:%v, want true/non-nil", gotCorrupt.TagMatched, err)
+	}
+	gotReplay, err := b.Receive(make([]byte, 256), nil, pkt3, now+3)
+	if err == nil || gotReplay.TagMatched {
+		t.Fatalf("consumed-tag replay Receive = TagMatched:%t err:%v, want false/non-nil", gotReplay.TagMatched, err)
+	}
+
+	// 3. Corrupted ExistingSession via ReceiveInto also propagates TagMatched=true on error.
+	pkt4, err := a.EncryptExisting(make([]byte, 256), bPeer, clove("corrupt-into"), RatchetOptions{}, now+4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	corrupt4 := bytes.Clone(pkt4)
+	corrupt4[ratchetTagLen] ^= 0x01
+	var corruptInto RatchetResult
+	if err := b.ReceiveInto(&corruptInto, make([]byte, 256), nil, corrupt4, now+4); err == nil || !corruptInto.TagMatched {
+		t.Fatalf("corrupted ExistingSession ReceiveInto = TagMatched:%t err:%v, want true/non-nil", corruptInto.TagMatched, err)
+	}
+
+	// 4. Short dst buffer after tag match returns TagMatched=true and ErrRatchet.
+	pkt5, err := a.EncryptExisting(make([]byte, 256), bPeer, clove("short-dst"), RatchetOptions{}, now+5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotShort, err := b.Receive(make([]byte, 1), nil, pkt5, now+5)
+	if !errors.Is(err, ErrRatchet) || !gotShort.TagMatched {
+		t.Fatalf("short-dst Receive = TagMatched:%t err:%v, want true/ErrRatchet", gotShort.TagMatched, err)
+	}
+
+	// 5. Corrupted NSR carrying a valid pending reply tag returns TagMatched=true and error.
+	a2, b2, _, b2Peer, now2 := ratchetPair(t)
+	defer a2.ReleaseSensitive()
+	defer b2.ReleaseSensitive()
+	ns, err := a2.Encrypt(make([]byte, 2048), b2Peer, ratchetPublic(t, b2), 4, clove("ns"), now2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nsRes, err := b2.Receive(make([]byte, 2048), make([]byte, 2048), ns, now2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if nsRes.TagMatched {
+		t.Fatal("NewSession Receive unexpectedly reported TagMatched=true")
+	}
+	nsRes.Candidate.Discard()
+	corruptNSR := bytes.Clone(nsRes.Reply)
+	corruptNSR[len(corruptNSR)-1] ^= 0xff
+	gotBadNSR, err := a2.Receive(make([]byte, 2048), nil, corruptNSR, now2)
+	if err == nil || !gotBadNSR.TagMatched {
+		t.Fatalf("corrupted NSR Receive = TagMatched:%t err:%v, want true/non-nil", gotBadNSR.TagMatched, err)
+	}
+
+	// 6. Expired ExistingSession tag (still present in inbound table) returns TagMatched=true and ErrRatchetExpired.
+	pktExp, err := a.EncryptExisting(make([]byte, 256), bPeer, clove("expired"), RatchetOptions{}, now+6)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.mu.Lock()
+	for _, s := range b.sessions {
+		if s.inbound != nil {
+			s.inbound.oldUntil = now + 5
+		}
+	}
+	b.mu.Unlock()
+	gotExp, err := b.Receive(make([]byte, 256), nil, pktExp, now+6)
+	if !errors.Is(err, ErrRatchetExpired) || !gotExp.TagMatched {
+		t.Fatalf("expired Receive = TagMatched:%t err:%v, want true/ErrRatchetExpired", gotExp.TagMatched, err)
+	}
+
+	// 7. Random noise without matching tag returns TagMatched=false.
+	noise := bytes.Repeat([]byte{0x42}, 64)
+	gotNoise, err := b.Receive(make([]byte, 256), nil, noise, now+7)
+	if err == nil || gotNoise.TagMatched {
+		t.Fatalf("unmatched noise Receive = TagMatched:%t err:%v, want false/non-nil", gotNoise.TagMatched, err)
+	}
+}
+
+func TestRatchetReleaseSensitiveDrainsInFlightEncryptAndReceive(t *testing.T) {
+	const total = 64
+	a, b, aPeer, bPeer, now := windowRatchetPair(t, RatchetConfig{TagLookahead: total, InitialTagWindow: total, MaxInboundTags: total * 4}, nil)
+	establishRatchet(t, a, b, aPeer, bPeer, now)
+	packets := windowPackets(t, a, bPeer, total, now+1)
+
+	startEnc := make(chan struct{})
+	var encWG sync.WaitGroup
+	for range 4 {
+		encWG.Add(1)
+		go func() {
+			defer encWG.Done()
+			var dst, plain [256]byte
+			<-startEnc
+			for range 64 {
+				_, err := a.EncryptExistingWithScratch(dst[:], plain[:], bPeer, clove("inflight"), RatchetOptions{}, now+2)
+				if err != nil && !errors.Is(err, ErrRatchetClosed) && !errors.Is(err, ErrRatchetNoSession) {
+					t.Errorf("unexpected EncryptExisting error during ReleaseSensitive: %v", err)
+					return
+				}
+			}
+		}()
+	}
+	close(startEnc)
+	a.ReleaseSensitive()
+	a.mu.Lock()
+	aInFlight := a.inFlight
+	aPrivZero := a.private == ([32]byte{})
+	a.mu.Unlock()
+	if aInFlight != 0 {
+		t.Fatalf("sender inFlight after ReleaseSensitive = %d, want 0", aInFlight)
+	}
+	if !aPrivZero {
+		t.Fatal("sender ReleaseSensitive left non-zero static private key")
+	}
+	encWG.Wait()
+
+	startRec := make(chan struct{})
+	var recWG sync.WaitGroup
+	for w := range 4 {
+		recWG.Add(1)
+		go func(worker int) {
+			defer recWG.Done()
+			var dst [256]byte
+			var res RatchetResult
+			<-startRec
+			for i := worker; i < len(packets); i += 4 {
+				err := b.ReceiveInto(&res, dst[:], nil, packets[i], now+1)
+				if err != nil && !errors.Is(err, ErrRatchetClosed) && !errors.Is(err, ErrRatchetExpired) && !errors.Is(err, ErrRatchet) {
+					t.Errorf("unexpected ReceiveInto error during ReleaseSensitive: %v", err)
+					return
+				}
+			}
+		}(w)
+	}
+	close(startRec)
+	b.ReleaseSensitive()
+	b.mu.Lock()
+	bInFlight := b.inFlight
+	bPrivZero := b.private == ([32]byte{})
+	b.mu.Unlock()
+	if bInFlight != 0 {
+		t.Fatalf("receiver inFlight after ReleaseSensitive = %d, want 0", bInFlight)
+	}
+	if !bPrivZero {
+		t.Fatal("receiver ReleaseSensitive left non-zero static private key")
+	}
+	recWG.Wait()
 }
 
 func TestRatchetConcurrentDuplicateNewSessionReplay(t *testing.T) {

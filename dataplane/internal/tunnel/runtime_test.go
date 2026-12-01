@@ -102,7 +102,11 @@ func TestRuntimeTunnelRoundTrip(t *testing.T) {
 	inbound := NewRuntime(RuntimeConfig{Now: func() uint64 { return 100 }})
 	if _, err := inbound.RegisterInbound(InboundCircuit{
 		ID: 77, Transforms: []LayerCipher{decrypt}, Endpoint: NewEndpoint(8, 4096),
-		Local: func(message foundation.I2NPMessage) error { received = message; return nil },
+		Local: func(message foundation.I2NPMessage) error {
+			received = message
+			received.Payload = bytes.Clone(message.Payload)
+			return nil
+		},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -622,7 +626,80 @@ func TestEndpointParseLeasedReleasesFragmentLeases(t *testing.T) {
 	if err != nil || count != 1 || leases[0] == nil || !bytes.Equal(out[0].Data, message) {
 		t.Fatalf("final ParseLeased = %d, lease=%v, err=%v", count, leases[0], err)
 	}
-	leases[0].Release()
+	leases[0].ReleaseSensitive()
+}
+
+func TestRuntimeHandleContextWipesCellAndReassembledLeases(t *testing.T) {
+	// Build a fragmented I2NP Data message with a distinct plaintext marker so both
+	// the decrypted 1028B cell lease and reassembled message lease are exercised.
+	marker := bytes.Repeat([]byte{0xB9, 0x7E, 0x3C, 0x1A}, 600)
+	dataMsg := foundation.I2NPMessage{
+		Header:  foundation.I2NPHeader{Type: foundation.I2NPData, ID: 55, Expiration: 200},
+		Payload: marker,
+	}
+	rawMsg := make([]byte, dataMsg.EncodedLen())
+	if _, err := dataMsg.MarshalTo(rawMsg); err != nil {
+		t.Fatal(err)
+	}
+	buffers := make([]*packet.Buffer, 4)
+	for i := range buffers {
+		buffers[i] = testPacketBuffer(t)
+		defer buffers[i].Release()
+	}
+	g := NewGateway(bytes.NewReader(bytes.Repeat([]byte{0x55}, 4*foundation.I2NPTunnelDataMessageLen)))
+	n, err := g.Fragment(99, Block{Delivery: DeliveryLocal, Last: true, Data: rawMsg}, buffers)
+	if err != nil || n < 2 {
+		t.Fatalf("Fragment = (%d, %v)", n, err)
+	}
+
+	rt := NewRuntime(RuntimeConfig{Now: func() uint64 { return 100 }})
+	var delivered []byte
+	_, err = rt.RegisterInbound(InboundCircuit{
+		ID:       99,
+		Endpoint: NewEndpoint(8, len(rawMsg)+64),
+		Local: func(m foundation.I2NPMessage) error {
+			delivered = append([]byte(nil), m.Payload...)
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for i := range n {
+		payload, _ := buffers[i].Payload()
+		msg := foundation.I2NPMessage{
+			Header:  foundation.I2NPHeader{Type: foundation.I2NPTunnelData},
+			Payload: payload,
+		}
+		if err := rt.HandleContext(t.Context(), msg); err != nil {
+			t.Fatalf("HandleContext fragment %d: %v", i, err)
+		}
+	}
+	if !bytes.Equal(delivered, marker) {
+		t.Fatalf("delivered payload len=%d, want %d matching marker", len(delivered), len(marker))
+	}
+
+	// Re-acquiring leases from both the 1028B cell class and the reassembled
+	// message class must not expose unwiped marker bytes.
+	for _, size := range []int{foundation.I2NPTunnelDataMessageLen, len(rawMsg)} {
+		for range 4 {
+			lease, ok := pool.AcquireLease(size)
+			if !ok {
+				t.Fatalf("AcquireLease(%d) failed", size)
+			}
+			buf, ok := lease.Bytes(size)
+			if !ok {
+				lease.Release()
+				t.Fatalf("Bytes(%d) failed", size)
+			}
+			if bytes.Contains(buf, marker[:16]) {
+				lease.ReleaseSensitive()
+				t.Fatalf("slab class for size %d retained plaintext bytes after HandleContext", size)
+			}
+			lease.Release()
+		}
+	}
 }
 
 func BenchmarkRuntimeHandleContextEndpoint(b *testing.B) {

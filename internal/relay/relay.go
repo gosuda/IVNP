@@ -88,20 +88,12 @@ func copyDirection(done chan<- result, direction uint8, destination net.Conn, so
 }
 
 func copyStream(destination io.Writer, source io.Reader, pool *sync.Pool) (written int64, err error) {
-	if wt, ok := source.(io.WriterTo); ok {
-		return wt.WriteTo(destination)
-	}
-	if rf, ok := destination.(io.ReaderFrom); ok {
-		return rf.ReadFrom(source)
-	}
-
+	// Always copy through the pooled buffer so types like *net.TCPConn cannot
+	// bypass buffer wiping via io.WriterTo or io.ReaderFrom.
 	scratch := pool.Get().(*buffer)
-	highWater := 0
-	completed := false
+	readCalled := false
 	defer func() {
-		if completed {
-			clear(scratch[:highWater])
-		} else {
+		if readCalled {
 			clear(scratch[:])
 		}
 		pool.Put(scratch)
@@ -109,11 +101,10 @@ func copyStream(destination io.Writer, source io.Reader, pool *sync.Pool) (writt
 
 	buf := scratch[:]
 	for {
+		readCalled = true
 		nr, er := source.Read(buf)
 		if nr > 0 {
-			slice := buf[:nr]
-			highWater = max(highWater, nr)
-			nw, ew := destination.Write(slice)
+			nw, ew := destination.Write(buf[:nr])
 			if nw < 0 || nr < nw {
 				nw = 0
 				if ew == nil {
@@ -137,7 +128,6 @@ func copyStream(destination io.Writer, source io.Reader, pool *sync.Pool) (writt
 			break
 		}
 	}
-	completed = true
 	return written, err
 }
 

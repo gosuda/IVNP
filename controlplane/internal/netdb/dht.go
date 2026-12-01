@@ -617,7 +617,7 @@ func (t *Table) removeEndpointLocked(endpoint netip.AddrPort, hash foundation.Ha
 		// Rare recovery after a 3+-way NAT collision collapses to a single peer.
 		for i := range t.meta {
 			m := &t.meta[i]
-			if m.flags&routerFlagActive != 0 && m.ssu2Endpoint() == endpoint {
+			if m.flags&routerFlagActive != 0 && m.hash != hash && m.ssu2Endpoint() == endpoint {
 				entry.peers[0] = m.hash
 				break
 			}
@@ -729,8 +729,8 @@ func (t *Table) HasUsableTransportPeers(nowMillis uint64, minCount int, transpor
 		return false
 	}
 	t.mu.RLock()
+	defer t.mu.RUnlock()
 	if len(t.routers) < minCount {
-		t.mu.RUnlock()
 		return false
 	}
 	oldestOK := nowMillis <= saturatingAdd(t.minPublished, ReseedRouterInfoMaxAgeMillis)
@@ -742,10 +742,24 @@ func (t *Table) HasUsableTransportPeers(nowMillis uint64, minCount int, transpor
 				sum += int(t.capMaskCounts[mask])
 			}
 		}
-		t.mu.RUnlock()
 		return sum >= minCount
 	}
-	t.mu.RUnlock()
+	count := 0
+	for slot := range t.meta {
+		m := &t.meta[slot]
+		if m.flags&routerFlagActive == 0 {
+			continue
+		}
+		if routerPublishedFresh(m.published, nowMillis, ReseedRouterInfoMaxAgeMillis) != nil {
+			continue
+		}
+		if m.transportCaps&transportMask != 0 {
+			count++
+			if count >= minCount {
+				return true
+			}
+		}
+	}
 	return false
 }
 
@@ -1218,6 +1232,7 @@ func (t *Table) storeInspected(wire []byte, identityOnly bool, hash foundation.H
 			}
 			t.capMaskCounts[inspected.transportCaps]++
 		}
+		m.setSSU2Endpoint(inspected.ssu2Endpoint)
 		if oldEndpoint != inspected.ssu2Endpoint {
 			if oldEndpoint.IsValid() {
 				t.removeEndpointLocked(oldEndpoint, hash)
@@ -1232,7 +1247,6 @@ func (t *Table) storeInspected(wire []byte, identityOnly bool, hash foundation.H
 		m.v4, m.v4Count = inspected.v4, inspected.v4Count
 		m.v6, m.v6Count = inspected.v6, inspected.v6Count
 		m.ports, m.portCount = inspected.ports, inspected.portCount
-		m.setSSU2Endpoint(inspected.ssu2Endpoint)
 		m.transportCaps = inspected.transportCaps
 		m.tunnelTransports = inspected.tunnelTransports
 		m.tunnelFlags = inspected.tunnelFlags

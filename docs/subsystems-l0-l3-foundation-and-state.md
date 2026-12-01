@@ -74,7 +74,7 @@ Slab Backing Array: b.buf[0 : b.limit]
 
 - **`internal/ingress/recover.go`**: `Recover(errp *error, reporter Reporter, boundary Boundary, peer net.Addr)` catches panics inside `defer`, formats `ErrRecoveredPanic`, captures `debug.Stack()`, and invokes `reporter.ReportRecoveredPanic(Panic{...})` inside a secondary panic guard.
 - **`internal/parallelism/`**: `CPUs()` returns `max(runtime.GOMAXPROCS(0), 1)`; `Workers(work)` returns `min(CPUs(), work)` for `work > 0`; `CacheLineSize` (`64` on amd64/386/riscv64, `128` on arm64/ppc64/s390x) and `CacheLinePad` pad sharded locks and hot atomic counters without `"unsafe"`.
-- **`internal/relay/relay.go`**: `BidirectionalContained` spawns two goroutines copying `leftReader -> right` and `right -> left` using `io.WriterTo`/`io.ReaderFrom` fast paths when available and pooled `[16384]byte` arrays otherwise, wiping only `scratch[:highWater]` on normal return (`clear(scratch[:])` on panic) and propagating half-close via `CloseWrite()` when one direction hits `io.EOF`.
+- **`internal/relay/relay.go`**: `BidirectionalContained` spawns two goroutines copying `leftReader -> right` and `right -> left` strictly through pooled `[16384]byte` arrays (never delegating to `io.WriterTo`/`io.ReaderFrom` so stdlib unpooled buffers cannot retain plaintext), wiping the full `scratch[:]` buffer whenever `Read` was invoked and propagating half-close via `CloseWrite()` when one direction hits `io.EOF`.
 - **`internal/simnet/` (`//go:build dst || synctest`)**: Implements `Network`, `Host`, `UDPConn`, `TCPConn`, and `TCPListener` over a deterministic min-heap event queue (`eventHeap` ordered by `(due, seq)`). Each directed link `(from, to)` owns a private PCG PRNG seeded with `SHA256(seed || from.As16() || to.As16())`.
 
 ---

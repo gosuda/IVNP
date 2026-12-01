@@ -13,9 +13,9 @@ var ErrLowOrderPoint = errors.New("cryptx: X25519 low-order point")
 // Scalar operations run directly on fixed-size arrays so that sensitive
 // material is never copied into opaque heap-allocated structs.
 type X25519PrivateKey struct {
-	scalar   [32]byte
-	public   [32]byte
-	released bool
+	scalar      [32]byte
+	public      [32]byte
+	initialized bool
 }
 
 var _ Sensitive = (*X25519PrivateKey)(nil)
@@ -28,6 +28,7 @@ func NewX25519PrivateKey(encoded []byte) (*X25519PrivateKey, error) {
 	key := new(X25519PrivateKey)
 	copy(key.scalar[:], encoded)
 	x25519ScalarBaseMult(&key.public, &key.scalar)
+	key.initialized = true
 	return key, nil
 }
 
@@ -44,7 +45,7 @@ func InitX25519PrivateKey(dst *X25519PrivateKey, encoded []byte) error {
 	}
 	copy(dst.scalar[:], encoded)
 	x25519ScalarBaseMult(&dst.public, &dst.scalar)
-	dst.released = false
+	dst.initialized = true
 	return nil
 }
 
@@ -59,12 +60,16 @@ func GenerateX25519PrivateKey(random io.Reader) (*X25519PrivateKey, error) {
 		return nil, err
 	}
 	x25519ScalarBaseMult(&key.public, &key.scalar)
+	key.initialized = true
 	return key, nil
 }
 
 // PublicKey writes the 32-byte public key into dst.
 func (k *X25519PrivateKey) PublicKey(dst *[32]byte) error {
-	if k == nil || k.released {
+	if dst == nil {
+		return ErrDestination
+	}
+	if k == nil || !k.initialized {
 		clear(dst[:])
 		return ErrSensitiveReleased
 	}
@@ -74,7 +79,10 @@ func (k *X25519PrivateKey) PublicKey(dst *[32]byte) error {
 
 // ECDH computes the Diffie-Hellman shared secret with peer and writes it into dst.
 func (k *X25519PrivateKey) ECDH(dst *[32]byte, peer []byte) error {
-	if k == nil || k.released {
+	if dst == nil {
+		return ErrDestination
+	}
+	if k == nil || !k.initialized {
 		clear(dst[:])
 		return ErrSensitiveReleased
 	}
@@ -94,10 +102,10 @@ func (k *X25519PrivateKey) ECDH(dst *[32]byte, peer []byte) error {
 
 // ReleaseSensitive zeroes the private key scalar and marks the key as released.
 func (k *X25519PrivateKey) ReleaseSensitive() {
-	if k == nil || k.released {
+	if k == nil {
 		return
 	}
 	clear(k.scalar[:])
 	clear(k.public[:])
-	k.released = true
+	k.initialized = false
 }

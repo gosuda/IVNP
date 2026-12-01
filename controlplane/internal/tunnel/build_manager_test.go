@@ -8,6 +8,7 @@ import (
 	"errors"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -1775,6 +1776,80 @@ func TestBuildManagerSharedTimerExpiresEarliestAndGraceInSynctest(t *testing.T) 
 		}
 		if len(replyKeys.entries) != 0 {
 			t.Fatalf("reply keys remaining after grace expiry = %d", len(replyKeys.entries))
+		}
+	})
+}
+
+func TestBuildManagerSharedTimerRecoversFromBackwardClockStepInSynctest(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		hop, _ := testShortBuildHop(t, "clock-slew-hop", 509)
+		replyKeys := newBuildReplyRegistry()
+		var clockSkewMillis atomic.Int64
+		now := func() uint64 { return uint64(time.Now().UnixMilli() + clockSkewMillis.Load()) }
+		manager, err := NewBuildManager(BuildManagerConfig{
+			Runtime:   dataplane.TunnelNewRuntime(dataplane.TunnelRuntimeConfig{Now: now}),
+			Sender:    buildDiscardSender{},
+			ReplyKeys: replyKeys,
+			Now:       now,
+			Random:    &buildXorShiftReader{state: 88},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(manager.ReleaseSensitive)
+
+		start := now()
+		if _, err = manager.StartOutbound(t.Context(), OutboundBuild{
+			CircuitID: 610, Hops: []ShortBuildHop{hop},
+			ReplyRouter: foundation.Hash{7}, ReplyTunnelID: 71,
+			ExpiresAt: start + 500,
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Step wall clock backward by 300ms before the initial 500ms timer fires.
+		// When the timer fires at +500ms monotonic, now() is only start+200ms, so
+		// the callback must re-arm the shared timer instead of wedging permanently.
+		clockSkewMillis.Store(-300)
+		<-time.After(500 * time.Millisecond)
+		synctest.Wait()
+
+		if manager.Pending() != 1 {
+			t.Fatalf("pending after early wake = %d, want 1", manager.Pending())
+		}
+		manager.mu.Lock()
+		armed := manager.deadlineArmed
+		manager.mu.Unlock()
+		if !armed {
+			t.Fatal("shared deadline timer stayed disarmed after backward wall-clock step")
+		}
+
+		// Advancing the remaining 300ms must fire the re-armed timer and expire the build.
+		<-time.After(300 * time.Millisecond)
+		synctest.Wait()
+		if manager.Pending() != 0 {
+			t.Fatalf("pending after re-armed deadline = %d, want 0", manager.Pending())
+		}
+
+		// A spurious early callback before the next deadline must also keep the timer armed.
+		hop2 := hop
+		hop2.ReceiveTunnelID = 510
+		start2 := now()
+		if _, err = manager.StartOutbound(t.Context(), OutboundBuild{
+			CircuitID: 611, Hops: []ShortBuildHop{hop2},
+			ReplyRouter: foundation.Hash{8}, ReplyTunnelID: 72,
+			ExpiresAt: start2 + 400,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		manager.handleDeadlineTimer()
+		if manager.Pending() != 1 {
+			t.Fatalf("pending after spurious early fire = %d, want 1", manager.Pending())
+		}
+		<-time.After(400 * time.Millisecond)
+		synctest.Wait()
+		if manager.Pending() != 0 {
+			t.Fatalf("pending after second deadline = %d, want 0", manager.Pending())
 		}
 	})
 }

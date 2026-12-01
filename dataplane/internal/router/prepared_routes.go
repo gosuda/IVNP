@@ -365,8 +365,15 @@ func (s *PreparedRouteSender) RetireProbeRoute(receipt PreparedRouteReceipt) boo
 
 // UpdateLocalLeaseSet atomically refreshes the local LeaseSet snapshot bundled
 // onto outbound Garlic messages without invalidating active peer routes.
+//
+// +checklocksexclude:s.lifecycleMu
 func (s *PreparedRouteSender) UpdateLocalLeaseSet(generation uint64, raw []byte, leaseSet2 bool, expires uint64) {
 	if s == nil {
+		return
+	}
+	s.lifecycleMu.RLock()
+	defer s.lifecycleMu.RUnlock()
+	if s.released {
 		return
 	}
 	if len(raw) == 0 {

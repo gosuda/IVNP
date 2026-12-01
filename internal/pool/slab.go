@@ -103,7 +103,11 @@ func (l *Lease) Bytes(n int) ([]byte, bool) {
 	return l.buf[:n], true
 }
 
-// Release returns the lease to its slab pool. It is safe to call multiple times.
+// Release returns the lease to its slab pool, or drops the backing slice for an
+// unpooled lease so it becomes immediately GC-eligible.
+// Each acquired lease has single-release ownership: callers must release a
+// pooled lease at most once, because the *Lease may be recycled to another
+// goroutine immediately after Release returns.
 func (l *Lease) Release() {
 	if l == nil || l.empty || l.released {
 		return
@@ -111,12 +115,14 @@ func (l *Lease) Release() {
 	l.released = true
 	idx := l.class - 1
 	if idx >= numClasses {
+		l.buf = nil
 		return
 	}
 	leaseSlabs[idx].Put(l)
 }
 
-// ReleaseSensitive zeroes the backing memory before returning the lease to the pool.
+// ReleaseSensitive zeroes the backing memory before releasing the lease.
+// It follows the same single-release ownership contract as Release.
 func (l *Lease) ReleaseSensitive() {
 	if l == nil || l.empty || l.released {
 		return

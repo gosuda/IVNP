@@ -152,7 +152,7 @@ func TestAcquireRejectsNegativeSize(t *testing.T) {
 	}
 }
 
-func TestLeaseReleaseIsIdempotent(t *testing.T) {
+func TestLeaseReleaseRejectsUseAfterRelease(t *testing.T) {
 	var zero Lease
 	zero.Release()
 	zero.ReleaseSensitive()
@@ -165,9 +165,51 @@ func TestLeaseReleaseIsIdempotent(t *testing.T) {
 		t.Fatal("leased bytes unavailable")
 	}
 	lease.Release()
-	lease.Release()
 	if bytes, ok := lease.Bytes(1); ok || bytes != nil {
 		t.Fatalf("released lease bytes = %v, %t", bytes, ok)
+	}
+}
+
+func TestUnpooledLeaseReleaseClearsBackingReference(t *testing.T) {
+	const unpooledSize = maxPooled + 1
+
+	lease, ok := AcquireLease(unpooledSize)
+	if !ok {
+		t.Fatal("AcquireLease(unpooled) failed")
+	}
+	if lease.class != 0 || lease.buf == nil {
+		t.Fatalf("unpooled lease = class %d buf=%v, want class 0 non-nil buf", lease.class, lease.buf != nil)
+	}
+	lease.Release()
+	if lease.buf != nil || !lease.released {
+		t.Fatalf("after Release: buf=%v released=%t, want nil, true", lease.buf != nil, lease.released)
+	}
+	if b, ok := lease.Bytes(1); ok || b != nil {
+		t.Fatalf("Bytes after unpooled Release = %v, %t", b, ok)
+	}
+
+	sensitive, ok := AcquireLease(unpooledSize)
+	if !ok {
+		t.Fatal("AcquireLease(unpooled sensitive) failed")
+	}
+	backing, ok := sensitive.Bytes(cap(sensitive.buf))
+	if !ok {
+		t.Fatal("unpooled sensitive backing unavailable")
+	}
+	for i := range backing {
+		backing[i] = 0xa5
+	}
+	sensitive.ReleaseSensitive()
+	if sensitive.buf != nil || !sensitive.released {
+		t.Fatalf("after ReleaseSensitive: buf=%v released=%t, want nil, true", sensitive.buf != nil, sensitive.released)
+	}
+	for i, v := range backing {
+		if v != 0 {
+			t.Fatalf("unpooled backing[%d] = %#x after ReleaseSensitive, want 0", i, v)
+		}
+	}
+	if b, ok := sensitive.Bytes(1); ok || b != nil {
+		t.Fatalf("Bytes after unpooled ReleaseSensitive = %v, %t", b, ok)
 	}
 }
 

@@ -284,7 +284,10 @@ func (i Identity) MarshalTo(dst []byte) (int, error) {
 }
 
 // Mapping represents an I2P String Map (key-value pairs) with a 2-byte length header.
-type Mapping struct{ raw []byte }
+type Mapping struct {
+	raw       []byte
+	canonical bool
+}
 
 // ParseMapping parses and validates a Mapping structure from src.
 func ParseMapping(src []byte) (Mapping, int, error) {
@@ -319,7 +322,7 @@ func ParseCanonicalMapping(src []byte) (Mapping, int, error) {
 	if size > len(src)-2 {
 		return Mapping{}, 0, wire.ErrShortBuffer
 	}
-	m := Mapping{raw: src[:2+size]}
+	m := Mapping{raw: src[:2+size], canonical: true}
 	it := m.Iterator()
 	var previous []byte
 	for {
@@ -407,8 +410,9 @@ func (m Mapping) ValidateCanonical() error {
 	}
 }
 
-// LookupCanonical searches a canonically sorted Mapping for key, exiting early
-// once an entry's key sorts after the target key.
+// LookupCanonical searches a Mapping for key. When the Mapping was validated by
+// ParseCanonicalMapping, it exits early once an entry's key sorts after key;
+// otherwise it scans all entries linearly.
 func (m Mapping) LookupCanonical(key []byte) ([]byte, bool, error) {
 	it := m.Iterator()
 	for {
@@ -420,7 +424,7 @@ func (m Mapping) LookupCanonical(key []byte) ([]byte, bool, error) {
 		if cmp == 0 {
 			return value, true, nil
 		}
-		if cmp > 0 {
+		if m.canonical && cmp > 0 {
 			return nil, false, nil
 		}
 	}

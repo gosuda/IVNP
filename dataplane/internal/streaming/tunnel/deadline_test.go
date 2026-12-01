@@ -190,3 +190,200 @@ func TestLocalAndRemoteAddrBinary(t *testing.T) {
 		t.Fatalf("unexpected addr after alloc check: %x:%d", gotHash, gotPort)
 	}
 }
+
+func TestPastToPastDeadlineNeverClearsExpired(t *testing.T) {
+	d := newConnDeadline()
+	defer d.close()
+
+	d.set(time.Now().Add(-2 * time.Second))
+	firstDone := d.Done()
+	if !errors.Is(d.Err(), os.ErrDeadlineExceeded) {
+		t.Fatalf("initial past Err = %v, want %v", d.Err(), os.ErrDeadlineExceeded)
+	}
+
+	stop := make(chan struct{})
+	var sawNil atomic.Bool
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				if d.Err() == nil {
+					sawNil.Store(true)
+					return
+				}
+			}
+		}
+	}()
+
+	for i := range 2000 {
+		d.set(time.Now().Add(-time.Duration(i+1) * time.Millisecond))
+		if d.Done() != firstDone {
+			close(stop)
+			wg.Wait()
+			t.Fatal("past-to-past deadline update replaced already-closed Done channel")
+		}
+		if !errors.Is(d.Err(), os.ErrDeadlineExceeded) {
+			close(stop)
+			wg.Wait()
+			t.Fatalf("past-to-past deadline Err = %v, want %v", d.Err(), os.ErrDeadlineExceeded)
+		}
+	}
+	close(stop)
+	wg.Wait()
+	if sawNil.Load() {
+		t.Fatal("concurrent Err() transiently observed nil during past-to-past deadline update")
+	}
+}
+
+func TestWriteDeadlineCtxReportsParentCancelImmediately(t *testing.T) {
+	// 1. Parent cancels while write deadline is not expired.
+	parent1, cancel1 := context.WithCancel(t.Context())
+	d1 := newWriteDeadline(parent1)
+	defer d1.close()
+	d1.set(time.Now().Add(time.Hour))
+	wctx1 := d1.writeContext()
+	if err := wctx1.Err(); err != nil {
+		t.Fatalf("active writeContext.Err = %v, want nil", err)
+	}
+	cancel1()
+	if !errors.Is(wctx1.Err(), context.Canceled) {
+		t.Fatalf("after parent cancel writeContext.Err = %v, want context.Canceled", wctx1.Err())
+	}
+
+	// 2. Parent cancels first, then write deadline is set in the past: parent cancellation
+	// must not be masked as os.ErrDeadlineExceeded.
+	d1.set(time.Now().Add(-time.Second))
+	if !errors.Is(wctx1.Err(), context.Canceled) {
+		t.Fatalf("after parent cancel + past deadline writeContext.Err = %v, want context.Canceled", wctx1.Err())
+	}
+
+	// 3. Parent already canceled before writeContext() is ever called.
+	parent2, cancel2 := context.WithCancel(t.Context())
+	cancel2()
+	d2 := newWriteDeadline(parent2)
+	defer d2.close()
+	d2.set(time.Now().Add(-time.Second))
+	wctx2 := d2.writeContext()
+	if !errors.Is(wctx2.Err(), context.Canceled) {
+		t.Fatalf("pre-canceled parent writeContext.Err = %v, want context.Canceled", wctx2.Err())
+	}
+}
+
+func TestConnCloseResetAndListenerCloseDrainReadLeases(t *testing.T) {
+	newNetwork := func(t *testing.T) *TunnelNetwork {
+		t.Helper()
+		id, err := foundation.GenerateLegacyLocalDestination()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(id.ReleaseSensitive)
+		netw, err := NewTunnelNetwork(TunnelNetworkConfig{
+			Destination:     id,
+			Sender:          &gatedWriteSender{},
+			RetransmitAfter: time.Hour,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = netw.Close() })
+		return netw
+	}
+
+	seedBufferedReads := func(t *testing.T, c *tunnelConn) {
+		t.Helper()
+		c.mu.Lock()
+		for i := range 3 {
+			if !c.enqueuePayloadLocked([]byte("buffered-payload-" + string(rune('0'+i)))) {
+				c.mu.Unlock()
+				t.Fatalf("enqueuePayloadLocked %d failed", i)
+			}
+		}
+		c.mu.Unlock()
+		// Read 1 byte so readCurrentLease holds the first chunk while readRing retains the rest.
+		var one [1]byte
+		if n, err := c.Read(one[:]); err != nil || n != 1 {
+			t.Fatalf("partial Read = %d, %v", n, err)
+		}
+		c.readMu.Lock()
+		hasCurrent := c.readCurrentLease != nil
+		c.readMu.Unlock()
+		c.mu.Lock()
+		queued := c.readLen
+		c.mu.Unlock()
+		if !hasCurrent || queued != 2 {
+			t.Fatalf("seeded state hasCurrent=%t queued=%d, want true/2", hasCurrent, queued)
+		}
+	}
+
+	assertDrained := func(t *testing.T, name string, c *tunnelConn) {
+		t.Helper()
+		c.readMu.Lock()
+		cur := c.readCurrentLease
+		c.readMu.Unlock()
+		c.mu.Lock()
+		qLen := c.readLen
+		ring := c.readRing
+		c.mu.Unlock()
+		if cur != nil || qLen != 0 || ring != nil {
+			t.Fatalf("%s left unread leases: readCurrentLease=%v readLen=%d readRingLen=%d", name, cur, qLen, len(ring))
+		}
+	}
+
+	t.Run("standardConn.Close", func(t *testing.T) {
+		netw := newNetwork(t)
+		conn := netw.newConn(10, 20, foundation.Hash{1}, foundation.Identity{}, 5000, 80, true)
+		conn.cold.standardConn = true
+		if err := netw.register(conn); err != nil {
+			t.Fatal(err)
+		}
+		seedBufferedReads(t, conn)
+		if err := conn.Close(); err != nil {
+			t.Fatalf("standardConn.Close: %v", err)
+		}
+		assertDrained(t, "standardConn.Close", conn)
+	})
+
+	t.Run("tunnelConn.Reset", func(t *testing.T) {
+		netw := newNetwork(t)
+		conn := netw.newConn(11, 21, foundation.Hash{2}, foundation.Identity{}, 5001, 80, true)
+		if err := netw.register(conn); err != nil {
+			t.Fatal(err)
+		}
+		seedBufferedReads(t, conn)
+		if err := conn.Reset(); err != nil {
+			t.Fatalf("Reset: %v", err)
+		}
+		assertDrained(t, "tunnelConn.Reset", conn)
+	})
+
+	t.Run("tunnelListener.Close", func(t *testing.T) {
+		netw := newNetwork(t)
+		ln, err := netw.ListenStream(t.Context(), ":8080")
+		if err != nil {
+			t.Fatal(err)
+		}
+		tl := ln.(*tunnelListener)
+		conn := netw.newConn(12, 22, foundation.Hash{3}, foundation.Identity{}, 8080, 9000, false)
+		conn.cold.standardConn = true
+		if err := netw.register(conn); err != nil {
+			t.Fatal(err)
+		}
+		conn.mu.Lock()
+		if !conn.enqueuePayloadLocked([]byte("unaccepted-syn-payload")) {
+			conn.mu.Unlock()
+			t.Fatal("enqueuePayloadLocked failed")
+		}
+		conn.mu.Unlock()
+		tl.incoming <- conn
+
+		if err := ln.Close(); err != nil {
+			t.Fatalf("listener.Close: %v", err)
+		}
+		assertDrained(t, "tunnelListener.Close", conn)
+	})
+}

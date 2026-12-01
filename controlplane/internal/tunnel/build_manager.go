@@ -12,6 +12,7 @@ import (
 	"hash"
 	"io"
 	"log/slog"
+	"math"
 	goruntime "runtime"
 	"slices"
 	"strconv"
@@ -259,7 +260,10 @@ type BuildManager struct {
 	// +checklocks:mu
 	deadlineAt uint64
 	// +checklocks:mu
-	deadlineArmed bool
+	deadlineGen uint64
+	// +checklocks:mu
+	deadlineArmed     bool
+	deadlineActiveGen atomic.Uint64
 	// +checklocks:mu
 	creators map[*creatorAttempt]struct{}
 	// +checklocks:mu
@@ -603,6 +607,8 @@ func (m *BuildManager) ReleaseSensitive() {
 	}
 	m.deadlineArmed = false
 	m.deadlineAt = 0
+	m.deadlineGen++
+	m.deadlineActiveGen.Store(m.deadlineGen)
 	for attempt := range m.creators {
 		m.finishCreatorLocked(attempt)
 	}
@@ -1972,12 +1978,19 @@ func (m *BuildManager) HandleReply(message foundation.I2NPMessage) error {
 }
 
 func (m *BuildManager) Expire(nowMillis uint64) int {
+	return m.expire(nowMillis, false, 0)
+}
+
+func (m *BuildManager) expire(nowMillis uint64, fromTimer bool, firedGen uint64) int {
 	m.lifecycleMu.RLock()
 	defer m.lifecycleMu.RUnlock()
 	m.mu.Lock()
 	if m.released {
 		m.mu.Unlock()
 		return 0
+	}
+	if fromTimer && m.schedule == nil && m.deadlineGen == firedGen {
+		m.deadlineArmed = false
 	}
 	for claim := range m.claims {
 		if claim.done && claim.retire.Expires <= nowMillis {
@@ -2565,8 +2578,22 @@ func (m *BuildManager) armInboundDeadline(replyID uint32, sentAt uint64) {
 	m.mu.Unlock()
 }
 
+const maxSharedDeadlineDelayMillis = uint64(math.MaxInt64 / int64(time.Millisecond))
+
+func sharedDeadlineDelay(nowMillis, deadline uint64) time.Duration {
+	if deadline <= nowMillis {
+		return time.Millisecond
+	}
+	diff := deadline - nowMillis
+	if diff > maxSharedDeadlineDelayMillis {
+		return time.Duration(maxSharedDeadlineDelayMillis) * time.Millisecond
+	}
+	return time.Duration(diff) * time.Millisecond
+}
+
 func (m *BuildManager) handleDeadlineTimer() {
-	m.Expire(m.now())
+	firedGen := m.deadlineActiveGen.Load()
+	m.expire(m.now(), true, firedGen)
 }
 
 // +checklocks:m.mu
@@ -2590,12 +2617,11 @@ func (m *BuildManager) armSharedDeadlineLocked(now, deadline uint64) {
 	if m.deadlineArmed && deadline >= m.deadlineAt {
 		return
 	}
-	delay := time.Duration(0)
-	if deadline > now {
-		delay = time.Duration(deadline-now) * time.Millisecond
-	}
+	delay := sharedDeadlineDelay(now, deadline)
 	m.deadlineAt = deadline
 	m.deadlineArmed = true
+	m.deadlineGen++
+	m.deadlineActiveGen.Store(m.deadlineGen)
 	if m.deadlineTimer == nil {
 		m.deadlineTimer = time.AfterFunc(delay, m.deadlineFire)
 		return
@@ -2613,6 +2639,8 @@ func (m *BuildManager) stopSharedDeadlineIfEmptyLocked() {
 	}
 	m.deadlineArmed = false
 	m.deadlineAt = 0
+	m.deadlineGen++
+	m.deadlineActiveGen.Store(m.deadlineGen)
 }
 
 // +checklocks:m.mu
@@ -2627,17 +2655,18 @@ func (m *BuildManager) resyncSharedDeadlineLocked(nowMillis uint64) {
 		}
 		m.deadlineArmed = false
 		m.deadlineAt = 0
+		m.deadlineGen++
+		m.deadlineActiveGen.Store(m.deadlineGen)
 		return
 	}
 	if m.deadlineArmed && m.deadlineAt > nowMillis && nextDeadline >= m.deadlineAt {
 		return
 	}
-	delay := time.Duration(0)
-	if nextDeadline > nowMillis {
-		delay = time.Duration(nextDeadline-nowMillis) * time.Millisecond
-	}
+	delay := sharedDeadlineDelay(nowMillis, nextDeadline)
 	m.deadlineAt = nextDeadline
 	m.deadlineArmed = true
+	m.deadlineGen++
+	m.deadlineActiveGen.Store(m.deadlineGen)
 	if m.deadlineTimer == nil {
 		m.deadlineTimer = time.AfterFunc(delay, m.deadlineFire)
 		return

@@ -150,7 +150,7 @@ L0 packages have zero internal dependencies and rely only on the Go standard lib
   - `circuits.go` & `runtime.go`: 64-shard cache-line-padded circuit table with dense `noscan` slot arenas, 16-byte pointer-free `CircuitToken`, reference-counted slot draining, and self-delivery fast paths.
 - **`dataplane/internal/garlic/` & `dataplane/internal/garlic/ecies/`**:
   - `ecies/handshake.go` & `ecies/hybrid.go`: `Noise_IKelg2+hs2_25519_ChaChaPoly_SHA256` and post-quantum hybrid `Noise_IKhfselg2+hs2_25519+MLKEM768/1024_ChaChaPoly_SHA256` `Initiator`/`Responder`, bound/unbound `NewSession`, and `NewSessionReply`.
-  - `ecies/ratchet.go` & `ecies/ratchet_window.go`: Two-phase `NewSessionCandidate` commit, DH ratchet (`NextKey` block `0x07`, auto-rotate at 4096 messages), symmetric tag/key ratchets, and circular `receiveTags` window (24 initial tags, growing with use to `lookahead = 512`), and LRU session eviction under the session and tag budgets.
+  - `ecies/ratchet.go` & `ecies/ratchet_window.go`: Two-phase `NewSessionCandidate` commit, DH ratchet (`NextKey` block `0x07`, auto-rotate at 4096 messages), symmetric tag/key ratchets, circular `receiveTags` window (64 initial tags via `DefaultInitialTagWindow = 64`, growing with use to `lookahead = 512`), and LRU session eviction under the session and tag budgets.
   - `ecies/one_time_reply.go` & `ecies/router_message.go`: Single-use 8-byte tag AEAD wrapper for lookup/build replies and `Noise_N` router-to-router garlic encryption.
   - `garlic/ratchet.go`, `reply_keys.go`, `lookup_reply.go`: Sharded `RatchetManager` with 64-shard `tagShards` index, `ReserveInboundReply` ordering gate, and `ReplyKeyRegistry`.
   - `garlic/clove.go`, `serialize.go`, `newsession.go`, `send.go`, `receive.go`, `session.go`, `manager.go`, `tags.go`: Legacy ElGamal/AES+SessionTag compatibility stack and clove codecs.
@@ -160,8 +160,8 @@ L0 packages have zero internal dependencies and rely only on the Go standard lib
 - **`dataplane/internal/datagram/`**:
   - `datagram.go` & `modern.go`: `Raw` (18), `V1` (17), replay-resistant target-bound `V2` (19), and `V3` (20) codecs and verifiers.
 - **`dataplane/internal/router/`**:
-  - `router.go`, `network.go`, `control_queue.go`: I2NP expiration check, isolated control and bulk 64-shard 8-way set-associative epoch-tagged replay caches, `SocketRuntime` (`NativeSocketRuntime`), and two-tier bounded `ControlQueue`.
-  - `data_plane.go`, `destination.go`, `destination_bandwidth.go`, `prepared_routes.go`, `prepared_sender.go`: `DataPlane` coordinator, `GarlicReceiver` (including I2CP 10-byte gzip payload framing, zero-allocation stored-block fast path, and pooled `flate.Resetter` fallback), `DestinationSession`, token-bucket bandwidth limiter, and `PreparedRouteSender`.
+  - `router.go`, `network.go`, `control_queue.go`: I2NP expiration check, isolated control and bulk dynamically sharded 8-way set-associative epoch-tagged replay caches (`replayFilter`), `SocketRuntime` (`NativeSocketRuntime`), and two-tier bounded `ControlQueue`.
+  - `data_plane.go`, `destination.go`, `destination_bandwidth.go`, `prepared_routes.go`, `prepared_sender.go`: `DataPlane` coordinator, `GarlicReceiver` (including I2CP 10-byte gzip payload framing, zero-allocation stored-block fast path, and per-message `flate.NewReader` fallback), `DestinationSession`, token-bucket bandwidth limiter, and `PreparedRouteSender`.
   - `ntcp2_manager.go` & `ssu2_manager.go` (+ `ssu2_introduction.go`, `ssu2_setup_queue.go`, `ssu2_send_mutex.go`): Full transport connection managers, crossed-connection tie-breaking, SSU2 `setupQueue` vs. `authQueue` isolation, sub-second RTO deadline timer (`retransmitAndNextDue`), introducer relay management, and Fisher-Yates relay packet shuffling.
   - `session_sender.go`, `established_sender.go`, `delivery_forwarder.go`: Control-capable vs. established-only packet senders.
 

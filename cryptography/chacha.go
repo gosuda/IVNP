@@ -71,7 +71,7 @@ func (c *ChaCha20Poly1305) SealTo(dst, nonce, plaintext, additionalData []byte) 
 	if len(nonce) != ChaChaNonceSize {
 		return nil, ErrNonceLength
 	}
-	if len(dst) < len(plaintext)+ChaChaTagSize {
+	if len(dst) < ChaChaTagSize || len(dst)-ChaChaTagSize < len(plaintext) {
 		return nil, ErrDestination
 	}
 	return c.aead.Seal(dst[:0], nonce, plaintext, additionalData), nil
@@ -101,7 +101,7 @@ func SealChaCha20Poly1305To(dst, key, nonce, plaintext, additionalData []byte) (
 	if len(nonce) != ChaChaNonceSize {
 		return nil, ErrNonceLength
 	}
-	if len(dst) < len(plaintext)+ChaChaTagSize {
+	if len(dst) < ChaChaTagSize || len(dst)-ChaChaTagSize < len(plaintext) {
 		return nil, ErrDestination
 	}
 	var polyKey [32]byte

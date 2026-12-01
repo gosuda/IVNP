@@ -1,8 +1,11 @@
 package tunnel
 
 import (
+	"bytes"
 	"errors"
 	"testing"
+
+	"gosuda.org/ivnp/internal/pool"
 )
 
 func TestReassemblerRejectsAmbiguousLastAndDuplicates(t *testing.T) {
@@ -84,7 +87,45 @@ func TestReassemblerAddLeasedRoundTrip(t *testing.T) {
 	if err != nil || !done || lease == nil || string(data) != "hello world" {
 		t.Fatalf("complete AddLeased = %q, %v, %t, %v", data, lease, done, err)
 	}
-	lease.Release()
+	lease.ReleaseSensitive()
+}
+
+func TestReassemblerWipesFragmentLeasesOnExpireAndCompletion(t *testing.T) {
+	marker := bytes.Repeat([]byte{0xD7}, 128)
+	r := NewReassembler(2, 1024)
+	if _, _, err := r.Add(Fragment{MessageID: 42, Number: 0, Data: marker}, 10); err != nil {
+		t.Fatal(err)
+	}
+	r.mu.Lock()
+	entry := r.entries[42]
+	if entry == nil || entry.leases[0] == nil {
+		r.mu.Unlock()
+		t.Fatal("expected retained fragment lease")
+	}
+	r.mu.Unlock()
+
+	if removed := r.Expire(10); removed != 1 {
+		t.Fatalf("Expire = %d, want 1", removed)
+	}
+
+	// Immediately acquiring from the same 256-byte slab class must never reveal
+	// unwiped fragment plaintext.
+	for range 4 {
+		lease, ok := pool.AcquireLease(len(marker))
+		if !ok {
+			t.Fatal("AcquireLease failed")
+		}
+		buf, ok := lease.Bytes(len(marker))
+		if !ok {
+			lease.Release()
+			t.Fatal("Bytes failed")
+		}
+		if bytes.Contains(buf, marker[:16]) {
+			lease.ReleaseSensitive()
+			t.Fatal("expired fragment slab retained plaintext bytes after release")
+		}
+		lease.Release()
+	}
 }
 
 func BenchmarkReassemblerAddLeased(b *testing.B) {

@@ -315,8 +315,8 @@ func (e *Endpoint) Parse(payload []byte, out []Block, nowMillis uint64) (int, er
 // completed deliveries to out. Reassembled fragmented messages are backed by
 // pooled leases recorded in the matching slot of leases (which must have
 // len(leases) >= len(out)); unfragmented deliveries alias payload and leave
-// leases[i] nil. Callers must call Release on every non-nil leases[i] up to
-// the returned count once out[i].Data is no longer referenced.
+// leases[i] nil. Callers must call ReleaseSensitive on every non-nil leases[i]
+// up to the returned count once out[i].Data is no longer referenced.
 func (e *Endpoint) ParseLeased(payload []byte, out []Block, leases []*pool.Lease, nowMillis uint64) (int, error) {
 	if len(leases) < len(out) {
 		return 0, ErrGatewayOutput
@@ -470,7 +470,7 @@ func (e *Endpoint) appendFragmentedBlockLocked(block Block, out []Block, leases 
 		out, leases, pooled, grew = growBlockOutput(out, leases, pooled, n, overflow)
 		if !grew {
 			if lease != nil {
-				lease.Release()
+				lease.ReleaseSensitive()
 			}
 			return out, leases, pooled, n, ErrGatewayOutput
 		}

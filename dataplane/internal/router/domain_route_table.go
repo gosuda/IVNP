@@ -105,8 +105,18 @@ type DomainRouteTable struct {
 	// +checklocks:mu
 	closed bool
 
-	_     parallelism.CacheLinePad
-	clock atomic.Uint64
+	_           parallelism.CacheLinePad
+	clock       atomic.Uint64
+	evictionGen atomic.Uint64
+}
+
+// EvictionGen returns a monotonically increasing generation counter incremented
+// whenever any remote entry or slot is evicted or retired from the table.
+func (t *DomainRouteTable) EvictionGen() uint64 {
+	if t == nil {
+		return 0
+	}
+	return t.evictionGen.Load()
 }
 
 var _ dataplanestreamingtunnel.TunnelSender = (*DomainRouteTable)(nil)
@@ -254,6 +264,7 @@ func (t *DomainRouteTable) RetireRemoteSlot(remote foundation.Hash, network stri
 			if len(entry.slots) == 0 {
 				delete(t.remotes, remote)
 			}
+			t.evictionGen.Add(1)
 		}
 	}
 	for slot := range t.retiring {
@@ -274,8 +285,10 @@ func (t *DomainRouteTable) RetireSlot(network string) {
 	var toDrain []*domainRouteSlot
 	t.mu.Lock()
 	t.retiredNetworks[network] = struct{}{}
+	removed := false
 	for remote, entry := range t.remotes {
 		if slot, idx := entry.findSlot(network); slot != nil {
+			removed = true
 			t.retiring[slot] = struct{}{}
 			entry.removeSlotAt(idx)
 			if entry.active == slot {
@@ -285,6 +298,9 @@ func (t *DomainRouteTable) RetireSlot(network string) {
 				delete(t.remotes, remote)
 			}
 		}
+	}
+	if removed {
+		t.evictionGen.Add(1)
 	}
 	for slot := range t.retiring {
 		if slot.network == network {
@@ -304,6 +320,9 @@ func (t *DomainRouteTable) RetireAll() {
 	t.mu.Lock()
 	if !t.closed {
 		t.closed = true
+	}
+	if len(t.remotes) > 0 {
+		t.evictionGen.Add(1)
 	}
 	for remote, entry := range t.remotes {
 		for _, slot := range entry.slots {
@@ -461,6 +480,7 @@ func (t *DomainRouteTable) evictLRULocked() []*domainRouteSlot {
 		return nil
 	}
 	delete(t.remotes, oldest.remote)
+	t.evictionGen.Add(1)
 	drained := make([]*domainRouteSlot, 0, len(oldest.slots))
 	for _, slot := range oldest.slots {
 		t.retiring[slot] = struct{}{}

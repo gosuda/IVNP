@@ -21,6 +21,7 @@ const (
 
 	initialWriteQueueCap = 16
 	writeQueueCapacity   = 512
+	writeQueueMaxBytes   = 4 << 20 // 4 MiB per-session send queue budget
 	maxBatchRecords      = 3
 	wireBufPoolBytes     = 64 << 10                                             // 64 KiB pooled slab (holds 3 full 16405 B TLS records)
 	maxTLSRecordWire     = tlsRecordHeaderLen + maxRecordPlaintext + aeadTagLen // 16405 B
@@ -48,7 +49,9 @@ type vtlsWriteQueue struct {
 	head int
 	// +checklocks:mu
 	count int
-	mu    sync.Mutex
+	// +checklocks:mu
+	pendingBytes int
+	mu           sync.Mutex
 	// +checklocks:mu
 	closed bool
 }
@@ -300,6 +303,14 @@ func (s *Session) writeQueueLen() int {
 	return n
 }
 
+func (s *Session) writeQueueBytes() int {
+	q := &s.writeQueue
+	q.mu.Lock()
+	n := q.pendingBytes
+	q.mu.Unlock()
+	return n
+}
+
 func (s *Session) drainWriteQueue(err error) {
 	q := &s.writeQueue
 	q.mu.Lock()
@@ -315,6 +326,7 @@ func (s *Session) drainWriteQueue(err error) {
 		}
 	}
 	q.head = 0
+	q.pendingBytes = 0
 	q.ring = nil
 	if q.notFull != nil {
 		close(q.notFull)
@@ -325,6 +337,7 @@ func (s *Session) drainWriteQueue(err error) {
 
 func (s *Session) enqueueWrite(ctx context.Context, req vtlsWriteReq) error {
 	q := &s.writeQueue
+	reqBytes := req.queuedBytes()
 	for {
 		if s.closed.Load() {
 			req.release()
@@ -336,7 +349,7 @@ func (s *Session) enqueueWrite(ctx context.Context, req vtlsWriteReq) error {
 			req.release()
 			return s.closedWriteErr()
 		}
-		if q.count < writeQueueCapacity {
+		if q.count < writeQueueCapacity && q.pendingBytes+reqBytes <= writeQueueMaxBytes {
 			if q.count == len(q.ring) {
 				q.growLocked()
 			}
@@ -344,6 +357,7 @@ func (s *Session) enqueueWrite(ctx context.Context, req vtlsWriteReq) error {
 			q.ring[tail] = req
 			wasEmpty := q.count == 0
 			q.count++
+			q.pendingBytes += reqBytes
 			q.mu.Unlock()
 			if wasEmpty {
 				select {
@@ -386,6 +400,7 @@ func (s *Session) popWriteReq() (vtlsWriteReq, bool) {
 			q.ring[q.head] = vtlsWriteReq{}
 			q.head = (q.head + 1) & (len(q.ring) - 1)
 			q.count--
+			q.pendingBytes -= req.queuedBytes()
 			if q.notFull != nil {
 				close(q.notFull)
 				q.notFull = nil
@@ -420,6 +435,7 @@ func (s *Session) tryPopWriteReq() (vtlsWriteReq, bool) {
 	q.ring[q.head] = vtlsWriteReq{}
 	q.head = (q.head + 1) & (len(q.ring) - 1)
 	q.count--
+	q.pendingBytes -= req.queuedBytes()
 	if q.notFull != nil {
 		close(q.notFull)
 		q.notFull = nil
@@ -428,11 +444,20 @@ func (s *Session) tryPopWriteReq() (vtlsWriteReq, bool) {
 	return req, true
 }
 
+func (r *vtlsWriteReq) queuedBytes() int {
+	if r.useInline {
+		return frameHeaderLen
+	}
+	return r.n
+}
+
 func (r *vtlsWriteReq) release() {
 	if r.lease != nil {
-		r.lease.Release()
+		r.lease.ReleaseSensitive()
 		r.lease = nil
 	}
+	clear(r.inline[:])
+	r.n = 0
 }
 
 // WriteKeepalive sends a zero-length keepalive frame inside a TLS 1.3 ApplicationData record.
@@ -678,7 +703,7 @@ func (s *Session) writeLoop() {
 		}
 		wireBuf, ok := wireLease.Bytes(wireBufPoolBytes)
 		if !ok {
-			wireLease.Release()
+			wireLease.ReleaseSensitive()
 			first.release()
 			w.failLoop(ErrFrame, first.done)
 			return
@@ -690,20 +715,21 @@ func (s *Session) writeLoop() {
 
 		err := w.runBurst(first)
 		w.wireBuf = nil
-		wireLease.Release()
+		wireLease.ReleaseSensitive()
 		if err != nil {
 			return
 		}
 	}
 }
 
-// ReadFrames invokes handler for each received inner frame in a zero-copy loop
-// until handler returns a non-nil error or the session closes. The payload slice
-// passed to handler is valid only for the duration of the callback.
+// ReadFrames invokes handler for each received inner frame until handler
+// returns a non-nil error or the session closes. The payload slice passed to
+// handler is backed by a pooled lease and is valid only for the duration of the
+// callback.
 func (s *Session) ReadFrames(handler func(frameType uint8, payload []byte) error) error {
 	for {
 		s.readMu.Lock()
-		ft, payload, lease, err := s.nextFrameViewLocked()
+		ft, payload, lease, err := s.nextFrameViewLocked(true)
 		s.readMu.Unlock()
 		if err != nil {
 			return err
@@ -718,10 +744,7 @@ func callVTLSFrameHandler(handler func(uint8, []byte) error, ft uint8, payload [
 	if lease == nil {
 		return handler(ft, payload)
 	}
-	defer func() {
-		clear(payload)
-		lease.Release()
-	}()
+	defer lease.ReleaseSensitive()
 	return handler(ft, payload)
 }
 
@@ -731,27 +754,26 @@ func (s *Session) ReadFrame() (frameType uint8, payload []byte, err error) {
 	s.readMu.Lock()
 	defer s.readMu.Unlock()
 
-	ft, view, lease, err := s.nextFrameViewLocked()
+	ft, view, lease, err := s.nextFrameViewLocked(false)
 	if err != nil {
 		return 0, nil, err
 	}
 	if len(view) == 0 {
 		if lease != nil {
-			lease.Release()
+			lease.ReleaseSensitive()
 		}
 		return ft, nil, nil
 	}
 	owned := make([]byte, len(view))
 	copy(owned, view)
 	if lease != nil {
-		clear(view)
-		lease.Release()
+		lease.ReleaseSensitive()
 	}
 	return ft, owned, nil
 }
 
 // +checklocks:s.readMu
-func (s *Session) nextFrameViewLocked() (uint8, []byte, *pool.Lease, error) {
+func (s *Session) nextFrameViewLocked(detach bool) (uint8, []byte, *pool.Lease, error) {
 	for {
 		if s.closed.Load() {
 			return 0, nil, nil, ErrClosed
@@ -771,7 +793,18 @@ func (s *Session) nextFrameViewLocked() (uint8, []byte, *pool.Lease, error) {
 				if ft == FrameKeepalive {
 					continue
 				}
-				return ft, payload, nil, nil
+				if flen == 0 {
+					return ft, nil, nil, nil
+				}
+				if !detach {
+					return ft, payload, nil, nil
+				}
+				lease, dst, ok := acquireAssembleLease(flen)
+				if !ok {
+					return 0, nil, nil, ErrFrame
+				}
+				copy(dst, payload)
+				return ft, dst[:flen:flen], lease, nil
 			}
 			// Frame payload crosses TLS record boundary; borrow a pooled slab only for this frame.
 			s.plainOff += frameHeaderLen
@@ -782,13 +815,11 @@ func (s *Session) nextFrameViewLocked() (uint8, []byte, *pool.Lease, error) {
 			copied := copy(dst, s.plainBuf[s.plainOff:s.plainEnd])
 			s.plainOff = s.plainEnd
 			if err := s.readStreamBytesLocked(dst[copied:flen]); err != nil {
-				clear(dst)
-				lease.Release()
+				lease.ReleaseSensitive()
 				return 0, nil, nil, err
 			}
 			if ft == FrameKeepalive {
-				clear(dst)
-				lease.Release()
+				lease.ReleaseSensitive()
 				continue
 			}
 			return ft, dst[:flen:flen], lease, nil
@@ -812,13 +843,11 @@ func (s *Session) nextFrameViewLocked() (uint8, []byte, *pool.Lease, error) {
 			return 0, nil, nil, ErrFrame
 		}
 		if err := s.readStreamBytesLocked(dst[:flen]); err != nil {
-			clear(dst)
-			lease.Release()
+			lease.ReleaseSensitive()
 			return 0, nil, nil, err
 		}
 		if ft == FrameKeepalive {
-			clear(dst)
-			lease.Release()
+			lease.ReleaseSensitive()
 			continue
 		}
 		return ft, dst[:flen:flen], lease, nil
@@ -918,12 +947,14 @@ func (s *Session) fillRawLocked(minBytes int) error {
 		if s.rawOff > 0 {
 			remaining := s.rawEnd - s.rawOff
 			copy(s.rawBuf[:remaining], s.rawBuf[s.rawOff:s.rawEnd])
+			clear(s.rawBuf[remaining:s.rawEnd])
 			s.rawOff = 0
 			s.rawEnd = remaining
 		}
 		if len(s.rawBuf) < minBytes {
 			grown := make([]byte, max(minBytes, readBufferBytes))
 			copy(grown, s.rawBuf[:s.rawEnd])
+			clear(s.rawBuf)
 			s.rawBuf = grown
 		}
 	}
@@ -972,7 +1003,7 @@ func (s *Session) KeyRotationCounts() (sendCount, recvCount uint64) {
 }
 
 // Close closes the underlying TCP connection, stops the writer loop, and wipes
-// all traffic keys.
+// traffic keys and buffered receive plaintext.
 func (s *Session) Close() error {
 	var closeErr error
 	s.closeOnce.Do(func() {
@@ -983,6 +1014,12 @@ func (s *Session) Close() error {
 		s.sendCipher.Wipe()
 		s.readMu.Lock()
 		s.recvCipher.Wipe()
+		clear(s.rawBuf)
+		s.plainBuf = nil
+		s.plainOff = 0
+		s.plainEnd = 0
+		s.rawOff = 0
+		s.rawEnd = 0
 		s.readMu.Unlock()
 	})
 	return closeErr

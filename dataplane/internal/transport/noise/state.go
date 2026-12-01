@@ -230,12 +230,23 @@ func (s *SymmetricState) ReleaseSensitive() {
 	s.released = true
 }
 
+func wipePooledSHA256(h hash.Hash) {
+	// Reset establishes nx == 0, then 63+1 zero writes force all 64 bytes of
+	// sha256.digest.x to be overwritten instead of bypassing x on full blocks.
+	h.Reset()
+	_, _ = h.Write(sha256ZeroBlock[:63])
+	_, _ = h.Write(sha256ZeroBlock[:1])
+	h.Reset()
+}
+
 func mixHashDigest(prev [32]byte, data []byte) [32]byte {
 	if len(data) <= 224 {
 		var buf [32 + 224]byte
 		copy(buf[:32], prev[:])
 		copy(buf[32:], data)
-		return sha256.Sum256(buf[:32+len(data)])
+		out := sha256.Sum256(buf[:32+len(data)])
+		clear(buf[:32+len(data)])
+		return out
 	}
 	p := sha256Pool.Get().(*pooledSHA256)
 	p.h.Reset()
@@ -255,7 +266,7 @@ func mixHashDigest(prev [32]byte, data []byte) [32]byte {
 	clear(p.prev[:])
 	clear(p.sum[:])
 	clear(p.buf[:maxWritten])
-	p.h.Reset()
+	wipePooledSHA256(p.h)
 	sha256Pool.Put(p)
 	return out
 }
@@ -276,7 +287,7 @@ func sha256String(input string) [32]byte {
 	out := p.sum
 	clear(p.sum[:])
 	clear(p.buf[:maxWritten])
-	p.h.Reset()
+	wipePooledSHA256(p.h)
 	sha256Pool.Put(p)
 	return out
 }
@@ -297,8 +308,7 @@ func hashChunksSensitive(a, b, c []byte) [32]byte {
 	}
 	p.h.Sum(p.sum[:0])
 	out := p.sum
-	_, _ = p.h.Write(sha256ZeroBlock[:])
-	p.h.Reset()
+	wipePooledSHA256(p.h)
 	clear(p.sum[:])
 	clear(p.buf[:maxWritten])
 	sha256Pool.Put(p)

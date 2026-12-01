@@ -487,6 +487,30 @@ func (batch *ssu2DispatchBatch) drainDone() {
 	}
 }
 
+func (batch *ssu2DispatchBatch) wipe() {
+	if batch == nil {
+		return
+	}
+	if batch.arenaUsed > 0 {
+		clear(batch.arena[:min(int(batch.arenaUsed), len(batch.arena))])
+		batch.arenaUsed = 0
+	}
+	for i, payload := range batch.owned {
+		clear(payload)
+		batch.owned[i] = nil
+	}
+	batch.owned = batch.owned[:0]
+	if len(batch.overflow) > 0 {
+		clear(batch.overflow)
+		batch.overflow = batch.overflow[:0]
+	}
+	if batch.count > 0 {
+		clear(batch.inline[:min(int(batch.count), len(batch.inline))])
+		batch.count = 0
+	}
+	batch.peer = foundation.Hash{}
+}
+
 type ssu2EgressSlot struct {
 	done   chan error
 	addr   netip.AddrPort
@@ -531,6 +555,13 @@ func (m *SSU2Manager) clearIOBuffers() {
 			slot.length = 0
 		}
 	}
+	clearDispatch := func(batch *ssu2DispatchBatch) {
+		if batch != nil {
+			batch.wipe()
+			clear(batch.arena[:])
+		}
+	}
+drainMain:
 	for {
 		select {
 		case received := <-m.receiveFree:
@@ -545,13 +576,26 @@ func (m *SSU2Manager) clearIOBuffers() {
 			clear(job.data[:])
 		case job := <-m.setupQueue:
 			clear(job.data[:])
+		case batch := <-m.dispatchFree:
+			clearDispatch(batch)
 		case slot := <-m.egressFree:
 			clearSlot(slot)
 		case slot := <-m.egressQueue:
 			clearSlot(slot)
 		default:
-			return
+			break drainMain
 		}
+	}
+	for _, queue := range m.dispatchQueues {
+		for {
+			select {
+			case batch := <-queue:
+				clearDispatch(batch)
+			default:
+				goto nextDispatchQueue
+			}
+		}
+	nextDispatchQueue:
 	}
 }
 
@@ -560,6 +604,10 @@ func ssu2TimeNano(t time.Time) int64 {
 		return 0
 	}
 	return t.UnixNano()
+}
+
+func ssu2MonoNano(t time.Time) int64 {
+	return monoTimeNano(t, time.Time{})
 }
 
 type ssu2TransportSession struct {
@@ -954,7 +1002,7 @@ func (s *ssu2TransportSession) retainPayload(payload []byte, now time.Time) int 
 	if len(payload) > dataplanessu2.MaxIPv4PacketLen {
 		return -1
 	}
-	nowNano := ssu2TimeNano(now)
+	nowNano := ssu2MonoNano(now)
 	for {
 		if idx := s.firstFreeSentSlotLocked(); idx >= 0 {
 			storage := s.sentSlotStorageLocked(idx)
@@ -3146,7 +3194,7 @@ func (m *SSU2Manager) retransmitOne(session *ssu2TransportSession, now time.Time
 // +checklocksexclude:session.sendMu
 // +checklocksexclude:session.remoteMu
 func (m *SSU2Manager) retransmitAndNextDue(session *ssu2TransportSession, now time.Time) (bool, time.Time) {
-	nowNano := ssu2TimeNano(now)
+	nowNano := ssu2MonoNano(now)
 	for {
 		session.packetMu.Lock()
 		session.sendMu.Lock()
@@ -3182,7 +3230,7 @@ func (m *SSU2Manager) retransmitAndNextDue(session *ssu2TransportSession, now ti
 			if nextDueNano == 0 {
 				return false, time.Time{}
 			}
-			return false, time.Unix(0, nextDueNano)
+			return false, now.Add(time.Duration(nextDueNano - nowNano))
 		}
 		target := &session.sentSlots[targetIdx]
 		if target.attempts >= ssu2MaxRetransmits {
@@ -4443,27 +4491,27 @@ func (m *SSU2Manager) maybeSendKeepalive(session *ssu2TransportSession, now time
 	if lastNano == 0 {
 		return
 	}
-	last := time.Unix(0, lastNano)
+	nowNano := ssu2MonoNano(now)
 	nextNano := session.nextKeepaliveNano.Load()
 	if nextNano == 0 {
-		session.nextKeepaliveNano.Store(last.Add(jitteredKeepalive(m.keepalive)).UnixNano())
+		session.nextKeepaliveNano.Store(lastNano + int64(jitteredKeepalive(m.keepalive)))
 		return
 	}
-	if now.UnixNano() < nextNano {
+	if nowNano < nextNano {
 		return
 	}
-	if now.Sub(last) < m.keepalive*4/5 {
-		session.nextKeepaliveNano.Store(last.Add(jitteredKeepalive(m.keepalive)).UnixNano())
+	if time.Duration(nowNano-lastNano) < m.keepalive*4/5 {
+		session.nextKeepaliveNano.Store(lastNano + int64(jitteredKeepalive(m.keepalive)))
 		return
 	}
 	session.sendMu.Lock()
 	inFlight := session.hasSentInUseLocked() || session.closing || session.send == nil
 	session.sendMu.Unlock()
 	if inFlight {
-		session.nextKeepaliveNano.Store(now.Add(jitteredKeepalive(m.keepalive)).UnixNano())
+		session.nextKeepaliveNano.Store(nowNano + int64(jitteredKeepalive(m.keepalive)))
 		return
 	}
-	session.nextKeepaliveNano.Store(now.Add(jitteredKeepalive(m.keepalive)).UnixNano())
+	session.nextKeepaliveNano.Store(nowNano + int64(jitteredKeepalive(m.keepalive)))
 	var keepalivePayload = [8]byte{dataplanessu2.BlockPadding, 0, 5}
 	_ = m.sendSessionDataContext(m.currentContext(), session, keepalivePayload[:], ssu2SessionDataOptions{
 		reliable:            true,
@@ -4786,7 +4834,7 @@ func (m *SSU2Manager) handleCandidatePathLocked(session *ssu2TransportSession, p
 		return ssu2ReceiveOutcome{}
 	}
 	now := m.now()
-	nowNano := ssu2TimeNano(now)
+	nowNano := ssu2MonoNano(now)
 	session.pathMu.Lock()
 	current := session.candidate
 	if current != nil && current.expiresNano <= nowNano {
@@ -4800,7 +4848,7 @@ func (m *SSU2Manager) handleCandidatePathLocked(session *ssu2TransportSession, p
 			session.pathMu.Unlock()
 			return ssu2ReceiveOutcome{}
 		}
-		current = &ssu2PathCandidate{remote: candidate, challenge: challenge, expiresNano: ssu2TimeNano(now.Add(m.timeout))}
+		current = &ssu2PathCandidate{remote: candidate, challenge: challenge, expiresNano: nowNano + int64(m.timeout)}
 		session.candidate = current
 	} else if !sameUDPAddress(current.remote, candidate) {
 		session.pathMu.Unlock()
@@ -5145,7 +5193,7 @@ func (m *SSU2Manager) sendSessionDataContext(ctx context.Context, session *ssu2T
 	session.nextPacket++
 	now := m.now()
 	if options.reliable && retainedIdx >= 0 {
-		nowNano := ssu2TimeNano(now)
+		nowNano := ssu2MonoNano(now)
 		retained := &session.sentSlots[retainedIdx]
 		retained.sentAtNano = nowNano
 		retained.firstSentAtNano = nowNano
@@ -5205,21 +5253,17 @@ func ssu2DataHeader(destinationID uint64, packetNumber uint32, requestImmediateA
 }
 
 func (s *ssu2TransportSession) touch(now time.Time) {
-	if now.IsZero() {
-		s.lastActivityNano.Store(0)
-		return
-	}
-	s.lastActivityNano.Store(now.UnixNano())
+	s.lastActivityNano.Store(ssu2MonoNano(now))
 }
 
 func (s *ssu2TransportSession) idle(now time.Time, timeout time.Duration) bool {
 	last := s.lastActivityNano.Load()
-	return last == 0 || now.Sub(time.Unix(0, last)) >= timeout
+	return last == 0 || time.Duration(ssu2MonoNano(now)-last) >= timeout
 }
 
 // +checklocksexclude:s.pathMu
 func (s *ssu2TransportSession) expirePath(now time.Time) {
-	nowNano := ssu2TimeNano(now)
+	nowNano := ssu2MonoNano(now)
 	s.pathMu.Lock()
 	if s.candidate != nil && s.candidate.expiresNano <= nowNano {
 		clear(s.candidate.challenge[:])
@@ -5356,7 +5400,7 @@ func (s *ssu2TransportSession) messageACKedLocked(sent *ssu2SentSlot, now time.T
 			s.sendWindowBytes = min(ssu2MaximumSendWindow, s.sendWindowBytes+bytesACKed)
 			s.sendWindowRemaining += bytesACKed
 		}
-		lifetime := time.Duration(ssu2TimeNano(now) - sent.firstSentAtNano)
+		lifetime := time.Duration(ssu2MonoNano(now) - sent.firstSentAtNano)
 		if lifetime > 0 {
 			s.recalculateRTOLocked(lifetime)
 		}
@@ -5391,7 +5435,7 @@ func (s *ssu2TransportSession) noteCongestionLocked(now time.Time, sent *ssu2Sen
 		s.slowStartThreshold = max(s.sendWindowBytes/2, 2*mtu)
 		s.sendWindowBytes = min(ssu2MaximumSendWindow, s.slowStartThreshold+3*mtu)
 		s.sendWindowRemaining = s.sendWindowBytes
-	} else if nowNano := ssu2TimeNano(now); s.lastCongestionNano == 0 || time.Duration(nowNano-s.lastCongestionNano) >= s.rto {
+	} else if nowNano := ssu2MonoNano(now); s.lastCongestionNano == 0 || time.Duration(nowNano-s.lastCongestionNano) >= s.rto {
 		s.lastCongestionNano = nowNano
 		s.slowStartThreshold = max(s.sendWindowBytes/2, 2*mtu)
 		s.sendWindowBytes = ssu2MaximumNetworkMTU
@@ -6153,16 +6197,7 @@ func (m *SSU2Manager) releaseDispatchBatch(batch *ssu2DispatchBatch) {
 	if batch == nil {
 		return
 	}
-	if len(batch.owned) > 0 {
-		clear(batch.owned)
-		batch.owned = batch.owned[:0]
-	}
-	if len(batch.overflow) > 0 {
-		batch.overflow = batch.overflow[:0]
-	}
-	batch.count = 0
-	batch.arenaUsed = 0
-	batch.peer = foundation.Hash{}
+	batch.wipe()
 	var free chan *ssu2DispatchBatch
 	if rt := m.runtime.Load(); rt != nil {
 		free = rt.dispatchFree
@@ -7077,7 +7112,7 @@ func (s *ssu2TransportSession) addFragment(kind uint8, data []byte, now time.Tim
 			if len(s.fragments) >= ssu2MaxFragmentedMessages {
 				return foundation.I2NPMessage{}, false, ErrSSU2Session
 			}
-			assembly = &ssu2FragmentAssembly{header: header, following: make(map[uint8][]byte), createdNano: ssu2TimeNano(now)}
+			assembly = &ssu2FragmentAssembly{header: header, following: make(map[uint8][]byte), createdNano: ssu2MonoNano(now)}
 			s.fragments[id] = assembly
 		} else if assembly.first != nil && (assembly.header != header || !bytes.Equal(assembly.first, data[foundation.I2NPTransportHeaderLen:])) {
 			s.dropFragmentLocked(id, assembly)
@@ -7104,7 +7139,7 @@ func (s *ssu2TransportSession) addFragment(kind uint8, data []byte, now time.Tim
 			if len(s.fragments) >= ssu2MaxFragmentedMessages {
 				return foundation.I2NPMessage{}, false, ErrSSU2Session
 			}
-			assembly = &ssu2FragmentAssembly{following: make(map[uint8][]byte), createdNano: ssu2TimeNano(now)}
+			assembly = &ssu2FragmentAssembly{following: make(map[uint8][]byte), createdNano: ssu2MonoNano(now)}
 			s.fragments[id] = assembly
 		}
 		if existing := assembly.following[number]; existing != nil {
@@ -7182,6 +7217,12 @@ func (s *ssu2TransportSession) dropFragmentLocked(id uint32, assembly *ssu2Fragm
 	if s.fragments[id] == assembly {
 		delete(s.fragments, id)
 	}
+	clear(assembly.first)
+	assembly.first = nil
+	for _, data := range assembly.following {
+		clear(data)
+	}
+	clear(assembly.following)
 	s.releaseFragmentBytesLocked(assembly.size)
 	assembly.size = 0
 }
@@ -7198,7 +7239,7 @@ func (s *ssu2TransportSession) releaseFragmentBytesLocked(n int) {
 // lifetime is not extended by later fragments, so a peer cannot pin an
 // incomplete message by resending pieces of it.
 func (s *ssu2TransportSession) expireFragments(now time.Time) {
-	nowNano := ssu2TimeNano(now)
+	nowNano := ssu2MonoNano(now)
 	s.fragmentMu.Lock()
 	defer s.fragmentMu.Unlock()
 	for id, assembly := range s.fragments {

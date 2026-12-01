@@ -203,12 +203,24 @@ func TestPersistedStateV4ValidationRejectsCorruptIndices(t *testing.T) {
 			raw:  fmt.Sprintf(`{"version":4,"destinations":[%q],"entries":{"a.i2p":1}}`, validDest),
 		},
 		{
+			name: "dest_id_high_bit_uint32_in_entries",
+			raw:  fmt.Sprintf(`{"version":4,"destinations":[%q],"entries":{"a.i2p":2147483648}}`, validDest),
+		},
+		{
 			name: "dest_id_out_of_range_in_sources",
 			raw:  fmt.Sprintf(`{"version":4,"destinations":[%q],"sources":{%q:{"a.i2p":2}}}`, validDest, validSub),
 		},
 		{
+			name: "dest_id_high_bit_uint32_in_sources",
+			raw:  fmt.Sprintf(`{"version":4,"destinations":[%q],"sources":{%q:{"a.i2p":2147483648}}}`, validDest, validSub),
+		},
+		{
 			name: "owner_idx_out_of_range",
 			raw:  fmt.Sprintf(`{"version":4,"destinations":[%q],"owner_urls":[%q],"entries":{"a.i2p":0},"owners":{"a.i2p":1}}`, validDest, validSub),
+		},
+		{
+			name: "owner_idx_high_bit_uint8_out_of_range",
+			raw:  fmt.Sprintf(`{"version":4,"destinations":[%q],"owner_urls":[%q],"entries":{"a.i2p":0},"owners":{"a.i2p":255}}`, validDest, validSub),
 		},
 		{
 			name: "invalid_owner_url",
@@ -394,6 +406,62 @@ func TestStreamingParseHostLinesLimitsAndErrors(t *testing.T) {
 	readBoom := errors.New("boom")
 	if _, err := parseSubscriptionHosts(iotest.ErrReader(readBoom), 1<<20, 10); !errors.Is(err, readBoom) {
 		t.Fatalf("read error = %v, want %v", err, readBoom)
+	}
+}
+
+func TestParseHostLinesSkipsOversizedLineAndRejectsOversizedBase64(t *testing.T) {
+	dest1 := newDestinationString(t)
+	dest2 := newDestinationString(t)
+	oversizedLine := "bad.i2p=" + strings.Repeat("A", (1<<20)+1024) + "\n"
+	feed := "first.i2p=" + dest1 + "\n" + oversizedLine + "second.i2p=" + dest2 + "\n"
+
+	// Subscription feed skips the >1 MiB malformed line and parses subsequent valid entries.
+	parsed, err := parseSubscriptionHosts(strings.NewReader(feed), 4<<20, 10)
+	if err != nil {
+		t.Fatalf("parseSubscriptionHosts with >1 MiB line failed: %v", err)
+	}
+	if parsed.len() != 2 {
+		t.Fatalf("parsed.len() = %d, want 2", parsed.len())
+	}
+	if parsed.name(0) != "first.i2p" || string(parsed.destBytes(parsed.entries[0].destID)) != dest1 {
+		t.Fatalf("entry 0 = (%q, len=%d), want first.i2p", parsed.name(0), len(parsed.destBytes(parsed.entries[0].destID)))
+	}
+	if parsed.name(1) != "second.i2p" || string(parsed.destBytes(parsed.entries[1].destID)) != dest2 {
+		t.Fatalf("entry 1 = (%q, len=%d), want second.i2p", parsed.name(1), len(parsed.destBytes(parsed.entries[1].destID)))
+	}
+
+	// Trailing oversized line without newline is also skipped cleanly in subscription mode.
+	trailingFeed := "first.i2p=" + dest1 + "\n" + strings.TrimSuffix(oversizedLine, "\n")
+	parsed, err = parseSubscriptionHosts(strings.NewReader(trailingFeed), 4<<20, 10)
+	if err != nil || parsed.len() != 1 || parsed.name(0) != "first.i2p" {
+		t.Fatalf("trailing oversized line = (%d, %v), want (1, nil)", parsed.len(), err)
+	}
+
+	// Strict local hosts mode rejects an oversized line with ErrName.
+	if _, err = parseHosts(strings.NewReader(feed), 4<<20, 10); !errors.Is(err, ErrName) {
+		t.Fatalf("strict oversized line err = %v, want ErrName", err)
+	}
+
+	// Oversized line that exceeds total maxBytes returns ErrConfig even when skipInvalid is true.
+	if _, err = parseSubscriptionHosts(strings.NewReader(feed), 512<<10, 10); !errors.Is(err, ErrConfig) {
+		t.Fatalf("oversized line exceeding maxBytes err = %v, want ErrConfig", err)
+	}
+
+	// Oversized base64 destination is rejected before allocating decode/encode buffers.
+	var validator destValidator
+	defer validator.release()
+	oversizedDest := bytes.Repeat([]byte("A"), maxEncodedIdentityBytes+4)
+	if validator.validateBase64(oversizedDest) {
+		t.Fatal("validateBase64 accepted destination exceeding maxEncodedIdentityBytes")
+	}
+	if validator.decodeBuf != nil || validator.encodeBuf != nil {
+		t.Fatalf("validateBase64 allocated buffers before length check: decode=%d encode=%d", cap(validator.decodeBuf), cap(validator.encodeBuf))
+	}
+	if validator.isCanonicalString(string(oversizedDest)) {
+		t.Fatal("isCanonicalString accepted destination exceeding maxEncodedIdentityBytes")
+	}
+	if validator.inBuf != nil || validator.decodeBuf != nil {
+		t.Fatalf("isCanonicalString allocated buffers before length check: in=%d decode=%d", cap(validator.inBuf), cap(validator.decodeBuf))
 	}
 }
 

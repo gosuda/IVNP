@@ -10,7 +10,7 @@ This document specifies the cryptographic primitives in Layer L1 (`cryptography`
 
 I2P's modern handshake protocols (NTCP2, SSU2, and `ECIES-X25519-AEAD-Ratchet`) obfuscate ephemeral X25519 public keys on the wire so passive middleboxes cannot distinguish handshake packets from uniform random bytes by testing whether a 32-byte prefix lies on Curve25519.
 
-`cryptography/field25519.go` implements constant-time arithmetic over $p = 2^{255}-19$ using four 64-bit little-endian limbs (`type field25519 [4]uint64`) with unrolled `math/bits.Mul64` schoolbook multiplication (`mul`), symmetrical squaring (`square`), scalar multiplication by $a_{24} = 121665$ (`mulA24`), single-pass $2^{256} \equiv 38 \pmod p$ folding (`fieldFold`), 11-multiplication addition chains for `invert` and `pow22523`, and a stack-allocated RFC 7748 Montgomery ladder (`x25519ScalarMult`).
+`cryptography/field25519.go` implements constant-time arithmetic over $p = 2^{255}-19$ using five unsaturated 51-bit little-endian radix-$2^{51}$ limbs (`type field25519 struct { l0, l1, l2, l3, l4 uint64 }`) with register-scalar `math/bits.Mul64` multiplication (`feMul`/`mul`), symmetrical squaring (`feSquare`/`square`, `feSquareN`/`squareN`), scalar multiplication by $a_{24} = 121665$ (`feMulA24`/`mulA24`), radix-$2^{51}$ carry propagation (`carryPropagate`, `canonical`) folding $2^{255} \equiv 19 \pmod p$ via `mul19`, 11-multiplication addition chains for `invert` and `pow22523`, and stack-allocated RFC 7748 Montgomery ladders (`x25519ScalarMult`, `x25519ScalarBaseMult`).
 
 `cryptography/elligator.go` implements Elligator2 for the Montgomery curve $y^2 = x^3 + 486662 x^2 + x$:
 

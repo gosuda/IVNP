@@ -91,6 +91,21 @@ func TestChaCha20LengthValidation(t *testing.T) {
 	if _, err := state.SealTo(make([]byte, ChaChaTagSize), nil, nil, nil); !errors.Is(err, ErrNonceLength) {
 		t.Fatalf("bad nonce error = %v", err)
 	}
+	nonce := make([]byte, ChaChaNonceSize)
+	for _, shortDst := range [][]byte{nil, make([]byte, ChaChaTagSize-1)} {
+		if _, err := state.SealTo(shortDst, nonce, nil, nil); !errors.Is(err, ErrDestination) {
+			t.Fatalf("SealTo(len(dst)=%d) = %v, want ErrDestination", len(shortDst), err)
+		}
+		if _, err := SealChaCha20Poly1305To(shortDst, key, nonce, nil, nil); !errors.Is(err, ErrDestination) {
+			t.Fatalf("SealChaCha20Poly1305To(len(dst)=%d) = %v, want ErrDestination", len(shortDst), err)
+		}
+	}
+	if _, err := state.SealTo(make([]byte, ChaChaTagSize), nonce, []byte{1}, nil); !errors.Is(err, ErrDestination) {
+		t.Fatalf("SealTo(dst=tagSize, plain=1) = %v, want ErrDestination", err)
+	}
+	if _, err := SealChaCha20Poly1305To(make([]byte, ChaChaTagSize), key, nonce, []byte{1}, nil); !errors.Is(err, ErrDestination) {
+		t.Fatalf("SealChaCha20Poly1305To(dst=tagSize, plain=1) = %v, want ErrDestination", err)
+	}
 }
 
 func TestI2PRawChaCha20StartsAtCounterOne(t *testing.T) {

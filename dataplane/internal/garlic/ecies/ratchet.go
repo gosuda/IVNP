@@ -120,6 +120,7 @@ type RatchetResult struct {
 	Terminated     bool
 	ReplyRequested bool
 	DHStep         bool
+	TagMatched     bool
 }
 
 // SessionTag is the non-secret routing prefix of an ECIES ratchet packet.
@@ -814,6 +815,7 @@ func (m *RatchetManager) TryEncryptExisting(dst, plain []byte, peer foundation.H
 	}
 	plan, err := m.prepareExistingEncryptLocked(len(dst), established, len(payload), options, now)
 	if err == nil {
+		m.inFlight++
 		m.mu.Unlock()
 		return m.sealExistingEncrypt(dst, plain, payload, options, &plan)
 	}
@@ -860,6 +862,7 @@ func (m *RatchetManager) encrypt(dst, scratch []byte, peer foundation.Hash, remo
 		}
 		plan, err := m.prepareExistingEncryptLocked(len(dst), established, len(payload), options, now)
 		if err == nil {
+			m.inFlight++
 			m.mu.Unlock()
 			packet, sealErr := m.sealExistingEncrypt(dst, scratch, payload, options, &plan)
 			return packet, false, sealErr
@@ -1043,10 +1046,12 @@ func (m *RatchetManager) EncryptExistingWithScratch(dst, plain []byte, peer foun
 		return nil, ErrRatchetNoSession
 	}
 	plan, err := m.prepareExistingEncryptLocked(len(dst), s, len(payload), options, now)
-	m.mu.Unlock()
 	if err != nil {
+		m.mu.Unlock()
 		return nil, err
 	}
+	m.inFlight++
+	m.mu.Unlock()
 	return m.sealExistingEncrypt(dst, plain, payload, options, &plan)
 }
 
@@ -1159,8 +1164,21 @@ func (m *RatchetManager) sealExistingEncrypt(dst, scratch, payload []byte, optio
 	var nonce [cryptography.ChaChaNonceSize]byte
 	binary.LittleEndian.PutUint64(nonce[4:], uint64(plan.n))
 	_, err := cryptography.SealChaCha20Poly1305To(dst[ratchetTagLen:], plan.key[:], nonce[:], plain, dst[:ratchetTagLen])
+	clear(nonce[:])
+	clear(plan.key[:])
+	clear(plain)
+	outLen := ratchetTagLen + plan.blocksLen + cryptography.ChaChaTagSize
+	m.mu.Lock()
+	m.releaseInFlightLocked()
+	closed := m.closed
+	m.mu.Unlock()
 	if err != nil {
+		clear(dst[:outLen])
 		return nil, err
+	}
+	if closed {
+		clear(dst[:outLen])
+		return nil, ErrRatchetClosed
 	}
 	if m.metrics != nil {
 		m.metrics.IncGarlicECIESExistingSessionSent()
@@ -1168,7 +1186,7 @@ func (m *RatchetManager) sealExistingEncrypt(dst, scratch, payload []byte, optio
 			m.metrics.IncGarlicECIESDHStepsSent()
 		}
 	}
-	return dst[:ratchetTagLen+plan.blocksLen+cryptography.ChaChaTagSize], nil
+	return dst[:outLen], nil
 }
 
 // Receive authenticates New Session, New Session Reply, or Existing Session.
@@ -1187,6 +1205,7 @@ func (m *RatchetManager) ReceiveInto(out *RatchetResult, dst, replyDst, packet [
 	}
 	*out = RatchetResult{}
 	result, err := m.receive(dst, replyDst, packet, out.inlineACKs[:0], out.inlineACKReqs[:0], now)
+	out.TagMatched = result.TagMatched
 	if err != nil {
 		return err
 	}
@@ -1253,13 +1272,14 @@ func (m *RatchetManager) receive(dst, replyDst, packet []byte, acksBuf, ackReqBu
 		if tagSetExpired(set, now) {
 			clear(existingKey[:])
 			m.mu.Unlock()
-			return RatchetResult{}, ErrRatchetExpired
+			return RatchetResult{TagMatched: true}, ErrRatchetExpired
 		}
 		if len(dst) < len(packet)-ratchetTagLen-cryptography.ChaChaTagSize {
 			clear(existingKey[:])
 			m.mu.Unlock()
-			return RatchetResult{}, ErrRatchet
+			return RatchetResult{TagMatched: true}, ErrRatchet
 		}
+		m.inFlight++
 		dispatch = receiveDispatchExisting
 		existingSetID = setID
 		existingGen = gen
@@ -1307,18 +1327,20 @@ func (m *RatchetManager) finishReceiveReply(dst, packet []byte, pending pendingI
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.releaseInFlightLocked()
 	if err != nil {
+		m.releaseInFlightLocked()
 		if m.closed {
-			return RatchetResult{}, ErrRatchetClosed
+			return RatchetResult{TagMatched: true}, ErrRatchetClosed
 		}
-		return RatchetResult{}, err
+		return RatchetResult{TagMatched: true}, err
 	}
 	if m.closed {
 		clear(payload)
 		releaseSession(s)
-		return RatchetResult{}, ErrRatchetClosed
+		m.releaseInFlightLocked()
+		return RatchetResult{TagMatched: true}, ErrRatchetClosed
 	}
+	m.releaseInFlightLocked()
 	// Simultaneous New Session glare: if a responder session for pending.peer
 	// was committed after we sent this New Session, both sides would otherwise
 	// overwrite their responder session with their own initiator session and
@@ -1332,19 +1354,19 @@ func (m *RatchetManager) finishReceiveReply(dst, packet []byte, pending pendingI
 			if m.metrics != nil {
 				m.metrics.IncGarlicECIESNewSessionReceived()
 			}
-			return RatchetResult{Payload: payload, Peer: pending.peer, NewSession: true}, nil
+			return RatchetResult{Payload: payload, Peer: pending.peer, NewSession: true, TagMatched: true}, nil
 		}
 	}
 	if err = m.installSessionLocked(s, now); err != nil {
 		clear(payload)
 		releaseSession(s)
-		return RatchetResult{}, err
+		return RatchetResult{TagMatched: true}, err
 	}
 	m.newSessionReplies++
 	if m.metrics != nil {
 		m.metrics.IncGarlicECIESNewSessionReceived()
 	}
-	return RatchetResult{Payload: payload, Peer: pending.peer, NewSession: true, ReplyRequested: true}, nil
+	return RatchetResult{Payload: payload, Peer: pending.peer, NewSession: true, ReplyRequested: true, TagMatched: true}, nil
 }
 
 func parseReplyAndBuildSession(dst, packet []byte, pending pendingInitiator, sessionLifetime uint64, initialWindow int, now uint64) ([]byte, *session, error) {
@@ -1541,30 +1563,47 @@ func (m *RatchetManager) finishReceiveExisting(dst, packet []byte, key *[32]byte
 	var nonce [cryptography.ChaChaNonceSize]byte
 	binary.LittleEndian.PutUint64(nonce[4:], uint64(n))
 	plain, err := cryptography.OpenChaCha20Poly1305To(dst, key[:], nonce[:], packet[ratchetTagLen:], packet[:ratchetTagLen])
+	clear(nonce[:])
 	clear(key[:])
 	if err != nil {
-		return RatchetResult{}, ErrRatchet
+		m.mu.Lock()
+		m.releaseInFlightLocked()
+		closed := m.closed
+		m.mu.Unlock()
+		if closed {
+			return RatchetResult{TagMatched: true}, ErrRatchetClosed
+		}
+		return RatchetResult{TagMatched: true}, ErrRatchet
 	}
 	parsed, err := parseExistingBlocks(setWireID, n, plain, acksBuf, ackReqBuf)
 	if err != nil {
 		clear(plain)
-		return RatchetResult{}, err
+		m.mu.Lock()
+		m.releaseInFlightLocked()
+		closed := m.closed
+		m.mu.Unlock()
+		if closed {
+			return RatchetResult{TagMatched: true}, ErrRatchetClosed
+		}
+		return RatchetResult{TagMatched: true}, err
 	}
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.closed {
 		clear(plain)
-		return RatchetResult{}, ErrRatchetClosed
+		m.releaseInFlightLocked()
+		return RatchetResult{TagMatched: true}, ErrRatchetClosed
 	}
+	m.releaseInFlightLocked()
 	set := m.tagSetByHandleLocked(setID, gen)
 	if tagSetExpired(set, now) {
 		clear(plain)
-		return RatchetResult{}, ErrRatchetExpired
+		return RatchetResult{TagMatched: true}, ErrRatchetExpired
 	}
 	if err := m.advanceInboundWindowLocked(set, uint32(n)); err != nil {
 		clear(plain)
-		return RatchetResult{}, err
+		return RatchetResult{TagMatched: true}, err
 	}
 	out := RatchetResult{
 		Payload:        plain,
@@ -1572,12 +1611,13 @@ func (m *RatchetManager) finishReceiveExisting(dst, packet []byte, key *[32]byte
 		ACKRequests:    parsed.ackRequests,
 		Terminated:     parsed.terminated,
 		ReplyRequested: parsed.replyRequested,
+		TagMatched:     true,
 	}
 	for i := range parsed.inlineNextKeyCount {
 		nk := parsed.inlineNextKeys[i]
 		if err := m.applyNextKeyLocked(set, nk, now); err != nil {
 			clear(plain)
-			return RatchetResult{}, err
+			return RatchetResult{TagMatched: true}, err
 		}
 		out.DHStep = true
 		if nk.flags&2 == 0 && set.owner != nil && set.owner.reverseDHSending() {
@@ -1587,7 +1627,7 @@ func (m *RatchetManager) finishReceiveExisting(dst, packet []byte, key *[32]byte
 	for _, nk := range parsed.extraNextKeys {
 		if err := m.applyNextKeyLocked(set, nk, now); err != nil {
 			clear(plain)
-			return RatchetResult{}, err
+			return RatchetResult{TagMatched: true}, err
 		}
 		out.DHStep = true
 		if nk.flags&2 == 0 && set.owner != nil && set.owner.reverseDHSending() {

@@ -442,6 +442,9 @@ func (m *RatchetManager) Receive(dst, replyDst, packet []byte, now uint64) (Ratc
 }
 
 func (m *RatchetManager) ReceiveInto(out *RatchetResult, dst, replyDst, packet []byte, now uint64) error {
+	if out != nil {
+		*out = RatchetResult{}
+	}
 	if m == nil || m.closed.Load() || len(m.shards) == 0 {
 		return ErrRatchetClosed
 	}

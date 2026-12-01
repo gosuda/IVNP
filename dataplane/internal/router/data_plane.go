@@ -415,15 +415,14 @@ func (r *GarlicReceiver) HandleGarlicFrom(source I2NPSource, message foundation.
 			if receiveErr != nil {
 				clear(plainBuf)
 				plainLease.Release()
-				// If a concurrent packet consumed the tag before Receive ran,
-				// allow the untagged New-Session loop below to retry with a
-				// reply buffer; otherwise skip re-trying this destination.
-				stillHasTag := destination.Ratchet.HasTag(outer.Encrypted)
 				destination.done()
-				if !stillHasTag {
-					break
+				// If Receive matched a tag (corrupted tagged packet), skip
+				// re-trying this destination in the untagged New-Session loop
+				// below; otherwise a concurrent goroutine consumed the tag
+				// first, so break without marking tagMatched to allow retry.
+				if result.TagMatched {
+					tagMatched = destination
 				}
-				tagMatched = destination
 				break
 			}
 			defer destination.done()
@@ -739,20 +738,6 @@ func marshalDestinationDataTo(dst []byte, delivery dataplanestreamingtunnel.Deli
 	return dst, nil
 }
 
-type pooledFlateReader struct {
-	source bytes.Reader
-	reader io.ReadCloser
-	extra  [1]byte
-}
-
-var destinationDataFlatePool = sync.Pool{
-	New: func() any {
-		entry := new(pooledFlateReader)
-		entry.reader = flate.NewReader(&entry.source)
-		return entry
-	},
-}
-
 func parseDestinationData(payload []byte) (protocol uint8, fromPort, toPort uint16, decoded []byte, lease *pool.Lease, err error) {
 	data, err := foundation.I2NPParseData(payload)
 	if err != nil {
@@ -777,16 +762,9 @@ func parseDestinationData(payload []byte) (protocol uint8, fromPort, toPort uint
 		}
 		return gzip[9], binary.BigEndian.Uint16(gzip[4:6]), binary.BigEndian.Uint16(gzip[6:8]), decoded, nil, nil
 	}
-	pooled := destinationDataFlatePool.Get().(*pooledFlateReader)
-	defer func() {
-		pooled.source.Reset(nil)
-		destinationDataFlatePool.Put(pooled)
-	}()
-	pooled.source.Reset(deflate)
-	if resetErr := pooled.reader.(flate.Resetter).Reset(&pooled.source, nil); resetErr != nil {
-		return 0, 0, 0, nil, nil, ErrGarlicPacket
-	}
-	inflater := pooled.reader
+	// Allocate a fresh flate reader on the rare compressed fallback path so
+	// flate's 32 KiB sliding-window history cannot leak across destinations.
+	inflater := flate.NewReader(bytes.NewReader(deflate))
 	if size > 0 {
 		var ok bool
 		lease, decoded, ok = acquirePlainLease(size)
@@ -801,7 +779,8 @@ func parseDestinationData(payload []byte) (protocol uint8, fromPort, toPort uint
 			return 0, 0, 0, nil, nil, ErrGarlicPacket
 		}
 	}
-	if n, readErr := inflater.Read(pooled.extra[:]); n != 0 || readErr != io.EOF {
+	var extra [1]byte
+	if n, readErr := inflater.Read(extra[:]); n != 0 || readErr != io.EOF {
 		_ = inflater.Close()
 		clear(decoded)
 		lease.Release()

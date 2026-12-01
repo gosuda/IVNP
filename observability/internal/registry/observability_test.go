@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"runtime"
+	"runtime/metrics"
 	"strings"
 	"sync"
 	"testing"
@@ -516,6 +517,84 @@ func TestTransportBytesAndLongBearerTokenAndConcurrentMetricsScrape(t *testing.T
 					t.Errorf("concurrent metrics scrape corrupted: code=%d len=%d", rec.Code, rec.Body.Len())
 					return
 				}
+			}
+		})
+	}
+	wg.Wait()
+}
+
+func TestProcessMetricsMallocsMatchesReadMemStats(t *testing.T) {
+	// Allocate tiny noscan objects so Go's tiny allocator increments /gc/heap/tiny/allocs:objects.
+	sink := make([]*[8]byte, 4096)
+	for i := range sink {
+		p := new([8]byte)
+		p[0] = byte(i)
+		sink[i] = p
+	}
+	defer runtime.KeepAlive(sink)
+
+	var before, after runtime.MemStats
+	beforeSamples := []metrics.Sample{
+		{Name: "/gc/heap/allocs:objects"},
+		{Name: "/gc/heap/tiny/allocs:objects"},
+	}
+	runtime.ReadMemStats(&before)
+	metrics.Read(beforeSamples)
+	snap := readProcessMetrics()
+	runtime.ReadMemStats(&after)
+
+	if snap.MallocsTotal < before.Mallocs || snap.MallocsTotal > after.Mallocs {
+		t.Fatalf("MallocsTotal = %d, want in [%d, %d] (runtime.ReadMemStats.Mallocs)", snap.MallocsTotal, before.Mallocs, after.Mallocs)
+	}
+	beforeSum := beforeSamples[0].Value.Uint64() + beforeSamples[1].Value.Uint64()
+	if snap.MallocsTotal < beforeSum {
+		t.Fatalf("MallocsTotal = %d < allocs:objects (%d) + tiny/allocs:objects (%d)", snap.MallocsTotal, beforeSamples[0].Value.Uint64(), beforeSamples[1].Value.Uint64())
+	}
+}
+
+func TestProcessSnapshotTryLockNonBlockingAndMonotonic(t *testing.T) {
+	reg := NewRegistry()
+	first := reg.Snapshot().Process
+
+	// While processSampleMu is held and the cache window is expired, Snapshot must
+	// not block and must return the cached snapshot via TryLock.
+	reg.state.processSampleMu.Lock()
+	reg.state.processSampleNano.Store(0)
+	cached := reg.Snapshot().Process
+	reg.state.processSampleMu.Unlock()
+	if cached.MallocsTotal != first.MallocsTotal || cached.AllocatedBytesTotal != first.AllocatedBytesTotal {
+		t.Fatalf("contended Snapshot returned %+v, want cached %+v", cached, first)
+	}
+
+	// Once unlocked, an expired cache refreshes monotonically.
+	sink := make([]byte, 4096)
+	sink[0] = 1
+	defer runtime.KeepAlive(sink)
+	refreshed := reg.Snapshot().Process
+	if refreshed.MallocsTotal < first.MallocsTotal || refreshed.AllocatedBytesTotal < first.AllocatedBytesTotal {
+		t.Fatalf("refreshed snapshot regressed: %+v < %+v", refreshed, first)
+	}
+	if reg.state.processSampleNano.Load() == 0 {
+		t.Fatal("processSampleNano was not updated after refresh")
+	}
+
+	// Concurrent refreshes with forced cache expirations must never regress cumulative counters.
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			prev := reg.Snapshot().Process
+			for i := range 200 {
+				if i%4 == 0 {
+					reg.state.processSampleNano.Store(0)
+				}
+				cur := reg.Snapshot().Process
+				if cur.MallocsTotal < prev.MallocsTotal ||
+					cur.AllocatedBytesTotal < prev.AllocatedBytesTotal ||
+					cur.GCCyclesTotal < prev.GCCyclesTotal {
+					t.Errorf("cumulative process counter regressed: prev=%+v cur=%+v", prev, cur)
+					return
+				}
+				prev = cur
 			}
 		})
 	}

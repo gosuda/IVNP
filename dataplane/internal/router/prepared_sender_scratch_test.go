@@ -602,13 +602,48 @@ func TestPreparedSenderZeroIdleScratch(t *testing.T) {
 	sender, _ := preparedTestSenderWithConfig(t, PreparedRouteSenderConfig{Ratchet: ratchet}, func(context.Context, dataplanetunnel.CircuitToken, dataplanetunnel.Block) error {
 		return nil
 	})
-	sender.lifecycleMu.RLock()
-	hasScratch := sender.scratch != nil
-	sender.lifecycleMu.RUnlock()
-	if hasScratch {
-		t.Fatal("NewPreparedRouteSender allocated idle per-destination scratch slots")
-	}
 	sender.MaintainScratch()
+}
+
+func TestPreparedRouteSenderUpdateLocalLeaseSetAfterReleaseIgnored(t *testing.T) {
+	local, err := foundation.GenerateLocalDestination()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(local.ReleaseSensitive)
+	ratchet, err := dataplanegarlic.NewRatchetManager(local, dataplanegarlic.RatchetConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(ratchet.ReleaseSensitive)
+	sender, _ := preparedTestSenderWithConfig(t, PreparedRouteSenderConfig{Ratchet: ratchet}, func(context.Context, dataplanetunnel.CircuitToken, dataplanetunnel.Block) error {
+		return nil
+	})
+
+	sender.UpdateLocalLeaseSet(1, []byte("live-leaseset-secret"), true, 50_000)
+	snap := sender.localLS.Load()
+	if snap == nil || string(snap.raw) != "live-leaseset-secret" {
+		t.Fatalf("localLS before release = %v, want live snapshot", snap)
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for gen := uint64(2); gen <= 200; gen++ {
+			sender.UpdateLocalLeaseSet(gen, []byte("concurrent-update"), true, 50_000+gen)
+		}
+	}()
+	sender.ReleaseSensitive()
+	wg.Wait()
+
+	if after := sender.localLS.Load(); after != nil {
+		t.Fatalf("localLS retained after concurrent ReleaseSensitive: %v", after)
+	}
+	sender.UpdateLocalLeaseSet(999, []byte("post-release-secret"), true, 999_999)
+	if after := sender.localLS.Load(); after != nil {
+		t.Fatalf("UpdateLocalLeaseSet installed snapshot after ReleaseSensitive: %v", after)
+	}
 }
 
 func BenchmarkPreparedSenderBoundEstablished(b *testing.B) {

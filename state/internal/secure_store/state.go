@@ -479,7 +479,7 @@ func (s *Store) encodeBundle(bundle Bundle) ([]byte, error) {
 	if err := s.validateBundle(bundle, false); err != nil {
 		return nil, err
 	}
-	capacity := 2 + len(bundle.Router.RouterIdentity) + ed25519.PrivateKeySize + 32 + 32 + aes.BlockSize + 32 + 32 + 2 + 2
+	capacity := 2 + len(bundle.Router.RouterIdentity) + ed25519.PrivateKeySize + 32 + 32 + aes.BlockSize + 32 + 32 + 2 + 2 + 2 + 2
 	for name, address := range bundle.Destinations {
 		capacity += 1 + len(name) + 2 + len(address.Destination) + ed25519.PrivateKeySize + cryptography.ElGamalPrivateKeySize
 	}
@@ -683,7 +683,7 @@ func (s *Store) decodeBundle(data []byte) (Bundle, error) {
 			}
 			nameLen := int(data[0])
 			data = data[1:]
-			if nameLen == 0 || nameLen > s.maxNameBytes() || nameLen > len(data) {
+			if nameLen == 0 || nameLen > s.maxNameBytes() || len(data) < nameLen+2 {
 				return Bundle{}, ErrInvalidState
 			}
 			name := string(data[:nameLen])
@@ -740,7 +740,7 @@ func (s *Store) decodeBundle(data []byte) (Bundle, error) {
 			}
 			nameLen := int(data[0])
 			data = data[1:]
-			if nameLen == 0 || nameLen > s.maxNameBytes() || nameLen > len(data) {
+			if nameLen == 0 || nameLen > s.maxNameBytes() || len(data) < nameLen+2 {
 				return Bundle{}, ErrInvalidState
 			}
 			name := string(data[:nameLen])
@@ -779,7 +779,7 @@ func (s *Store) decodeBundle(data []byte) (Bundle, error) {
 			}
 			nameLen := int(data[0])
 			data = data[1:]
-			if nameLen == 0 || nameLen > s.maxNameBytes() || nameLen > len(data) {
+			if nameLen == 0 || nameLen > s.maxNameBytes() || len(data) < nameLen+2 {
 				return Bundle{}, ErrInvalidState
 			}
 			name := string(data[:nameLen])
@@ -1009,9 +1009,6 @@ func validateAddressKeys(address foundation.LocalAddress) error {
 	clear(canonicalPrivate)
 	if !validSigning {
 		return ErrInvalidBundle
-	}
-	if address.EncryptionPrivate == (cryptography.ElGamalPrivateKey{}) {
-		return nil
 	}
 	derived, err := cryptography.ElGamalPublicFromPrivate(address.EncryptionPrivate)
 	if err != nil || derived != address.EncryptionPublic {

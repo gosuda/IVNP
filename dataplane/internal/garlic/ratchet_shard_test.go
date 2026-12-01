@@ -1,6 +1,7 @@
 package garlic
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -644,8 +645,8 @@ func TestRatchetManagerConsumesIndexedTagOnAuthenticationFailure(t *testing.T) {
 	before := manager.Stats().InboundTags
 	corrupted := append([]byte(nil), packet...)
 	corrupted[len(corrupted)-1] ^= 1
-	if _, err = manager.Receive(make([]byte, 256), nil, corrupted, 1_001); err == nil {
-		t.Fatal("corrupted packet authenticated")
+	if res, err := manager.Receive(make([]byte, 256), nil, corrupted, 1_001); err == nil || !res.TagMatched {
+		t.Fatalf("corrupted Receive = TagMatched:%t err:%v, want true/non-nil", res.TagMatched, err)
 	}
 	if manager.HasTag(packet) {
 		t.Fatal("tag consumed by failed authentication remained routed")
@@ -653,8 +654,57 @@ func TestRatchetManagerConsumesIndexedTagOnAuthenticationFailure(t *testing.T) {
 	if got := manager.Stats().InboundTags; got != before-1 {
 		t.Fatalf("tags after failed authentication = %d, want %d", got, before-1)
 	}
-	if _, err = manager.Receive(make([]byte, 256), nil, packet, 1_001); err == nil {
-		t.Fatal("original packet authenticated after its tag was consumed")
+	if res, err := manager.Receive(make([]byte, 256), nil, packet, 1_001); err == nil || res.TagMatched {
+		t.Fatalf("consumed-tag Receive = TagMatched:%t err:%v, want false/non-nil", res.TagMatched, err)
+	}
+}
+
+func TestShardedRatchetReceiveIntoTagMatchedPropagation(t *testing.T) {
+	local := ratchetShardDestination(t)
+	remote := ratchetShardDestination(t)
+	manager, err := NewRatchetManager(local, RatchetConfig{MaxSessions: 8, TagLookahead: 16, InitialTagWindow: 16, MaxInboundTags: 1024})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer manager.ReleaseSensitive()
+	remoteManager, err := NewRatchetManager(remote, RatchetConfig{MaxSessions: 8, TagLookahead: 16, InitialTagWindow: 16, MaxInboundTags: 1024})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer remoteManager.ReleaseSensitive()
+
+	remotePub := remote.X25519Public()
+	ns, err := manager.Encrypt(make([]byte, 2048), remote.Hash(), remotePub[:], 4, []byte{11, 0, 1, 1}, 1_000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var res RatchetResult
+	if err := remoteManager.ReceiveInto(&res, make([]byte, 2048), make([]byte, 2048), ns, 1_000); err != nil {
+		t.Fatal(err)
+	}
+	if res.TagMatched {
+		t.Fatal("sharded NewSession ReceiveInto unexpectedly set TagMatched=true")
+	}
+	if _, err := remoteManager.CommitNew(res.Candidate, local.Hash(), 1_000); err != nil {
+		t.Fatal(err)
+	}
+	var repRes RatchetResult
+	if err := manager.ReceiveInto(&repRes, make([]byte, 2048), nil, res.Reply, 1_000); err != nil || !repRes.TagMatched {
+		t.Fatalf("sharded NSR ReceiveInto = TagMatched:%t err:%v, want true/nil", repRes.TagMatched, err)
+	}
+
+	pkt, err := remoteManager.EncryptExisting(make([]byte, 256), local.Hash(), []byte{11, 0, 1, 2}, RatchetOptions{}, 1_001)
+	if err != nil {
+		t.Fatal(err)
+	}
+	corrupted := bytes.Clone(pkt)
+	corrupted[len(corrupted)-1] ^= 0xff
+	var into RatchetResult
+	if err := manager.ReceiveInto(&into, make([]byte, 256), nil, corrupted, 1_001); err == nil || !into.TagMatched {
+		t.Fatalf("sharded corrupted ReceiveInto = TagMatched:%t err:%v, want true/non-nil", into.TagMatched, err)
+	}
+	if err := manager.ReceiveInto(&into, make([]byte, 256), nil, pkt, 1_001); err == nil || into.TagMatched {
+		t.Fatalf("sharded consumed-tag ReceiveInto = TagMatched:%t err:%v, want false/non-nil", into.TagMatched, err)
 	}
 }
 

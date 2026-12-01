@@ -647,6 +647,77 @@ func TestTablePeerAtEndpointHandlesCollisionsAndUpdates(t *testing.T) {
 	}
 }
 
+func TestTablePeerAtEndpoint3WayCollisionUpdateRecoversRemainingPeer(t *testing.T) {
+	table := NewTable(foundation.Hash{}, DefaultBucketCapacity)
+	ep1 := netip.MustParseAddrPort("198.51.100.20:9200")
+	ep2 := netip.MustParseAddrPort("198.51.100.21:9201")
+
+	peerA := makeTransportRouterInfo(t, 20, 1_000, "SSU2", "198.51.100.20", "9200", 0)
+	peerB := makeTransportRouterInfo(t, 21, 1_000, "SSU2", "198.51.100.20", "9200", 0)
+	peerC := makeTransportRouterInfo(t, 22, 1_000, "SSU2", "198.51.100.20", "9200", 0)
+
+	table.StoreVerified(peerA, false, 1_000)
+	table.StoreVerified(peerB, false, 1_000)
+	table.StoreVerified(peerC, false, 1_000)
+
+	// Collapse 3-way collision by removing A, then moving B to a new endpoint.
+	table.Remove(peerA.Hash())
+	peerBMoved := makeTransportRouterInfo(t, 21, 2_000, "SSU2", "198.51.100.21", "9201", 0)
+	table.StoreVerified(peerBMoved, false, 2_000)
+
+	if got, ok := table.PeerAtEndpoint(ep1); !ok || got != peerC.Hash() {
+		t.Fatalf("PeerAtEndpoint(ep1) = (%x, %v), want peerC (%x, true)", got, ok, peerC.Hash())
+	}
+	if got, ok := table.PeerAtEndpoint(ep2); !ok || got != peerB.Hash() {
+		t.Fatalf("PeerAtEndpoint(ep2) = (%x, %v), want peerB (%x, true)", got, ok, peerB.Hash())
+	}
+}
+
+func TestTableHasUsableTransportPeersHandlesStaleAndFutureOutliers(t *testing.T) {
+	table := NewTable(foundation.Hash{}, DefaultBucketCapacity)
+	now := uint64(10) * ReseedRouterInfoMaxAgeMillis
+	stalePublished := now - ReseedRouterInfoMaxAgeMillis - 60_000
+
+	fresh1 := makeTransportRouterInfo(t, 31, now-1_000, "NTCP2", "198.51.100.31", "9301", 0)
+	fresh2 := makeTransportRouterInfo(t, 32, now-2_000, "NTCP2", "198.51.100.32", "9302", 0)
+	stale := makeTransportRouterInfo(t, 33, stalePublished, "NTCP2", "198.51.100.33", "9303", 0)
+
+	table.StoreVerified(fresh1, false, now)
+	table.StoreVerified(fresh2, false, now)
+	table.StoreVerified(stale, false, now)
+
+	if !table.HasUsableTransportPeers(now, 2, TransportCapNTCP2) {
+		t.Fatal("HasUsableTransportPeers returned false despite 2 fresh peers alongside 1 stale peer")
+	}
+	if table.HasUsableTransportPeers(now, 3, TransportCapNTCP2) {
+		t.Fatal("HasUsableTransportPeers counted stale peer toward minCount=3")
+	}
+
+	// Refreshing the stale peer leaves minPublished stale until Expire, yet 3 peers are now fresh.
+	refreshed := makeTransportRouterInfo(t, 33, now, "NTCP2", "198.51.100.33", "9303", 0)
+	table.StoreVerified(refreshed, false, now)
+	if !table.HasUsableTransportPeers(now, 3, TransportCapNTCP2) {
+		t.Fatal("HasUsableTransportPeers returned false after updating stale peer to fresh")
+	}
+
+	// Inserting and removing a stale peer (or adding a far-future peer) must not break fresh peers.
+	evictedStale := makeTransportRouterInfo(t, 34, stalePublished-1_000, "NTCP2", "198.51.100.34", "9304", 0)
+	table.StoreVerified(evictedStale, false, now)
+	table.Remove(evictedStale.Hash())
+	if !table.HasUsableTransportPeers(now, 3, TransportCapNTCP2) {
+		t.Fatal("HasUsableTransportPeers returned false after removing stale peer")
+	}
+
+	futureOutlier := makeTransportRouterInfo(t, 35, now+RouterInfoMaxFutureMillis+60_000, "NTCP2", "198.51.100.35", "9305", 0)
+	table.StoreVerified(futureOutlier, false, now)
+	if !table.HasUsableTransportPeers(now, 3, TransportCapNTCP2) {
+		t.Fatal("HasUsableTransportPeers returned false despite 3 fresh peers alongside 1 future peer")
+	}
+	if table.HasUsableTransportPeers(now, 4, TransportCapNTCP2) {
+		t.Fatal("HasUsableTransportPeers counted far-future peer toward minCount=4")
+	}
+}
+
 func bruteForceClosestRouting(table *Table, target foundation.Hash, limit int, excludeFF bool, excluded map[foundation.Hash]struct{}) []foundation.Hash {
 	table.mu.RLock()
 	defer table.mu.RUnlock()

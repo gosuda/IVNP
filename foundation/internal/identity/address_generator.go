@@ -719,8 +719,41 @@ func i2pBase64Encodings(encoded []byte) (primary, secondary *base64.Encoding) {
 	return i2pBase64Raw, i2pBase64Std
 }
 
+// DecodedI2PBase64Len returns the maximum decoded byte length for an I2P Base64
+// input of length encodedLen, covering both padded and unpadded encodings.
+func DecodedI2PBase64Len(encodedLen int) int {
+	if encodedLen <= 0 {
+		return 0
+	}
+	return max(i2pBase64Std.DecodedLen(encodedLen), i2pBase64Raw.DecodedLen(encodedLen))
+}
+
+func slicesOverlap(a, b []byte) bool {
+	if len(a) == 0 || len(b) == 0 {
+		return false
+	}
+	a0 := &a[0]
+	b0 := &b[0]
+	if a0 == b0 {
+		return true
+	}
+	for i := 1; i < len(b); i++ {
+		if a0 == &b[i] {
+			return true
+		}
+	}
+	for j := 1; j < len(a); j++ {
+		if b0 == &a[j] {
+			return true
+		}
+	}
+	return false
+}
+
 // DecodeI2PBase64To decodes data in the I2P Base64 alphabet (with or without
 // padding) into caller-provided dst without dynamically growing dst.
+// Overlapping dst and encoded slices are decoded via a temporary copy so unread
+// input bytes are never overwritten.
 func DecodeI2PBase64To(dst, encoded []byte) ([]byte, error) {
 	if len(encoded) == 0 {
 		return dst[:0], nil
@@ -729,10 +762,33 @@ func DecodeI2PBase64To(dst, encoded []byte) ([]byte, error) {
 	if len(dst) < primary.DecodedLen(len(encoded)) {
 		return nil, ErrDestinationSmall
 	}
+	maxDecoded := DecodedI2PBase64Len(len(encoded))
+	if slicesOverlap(dst[:min(len(dst), maxDecoded)], encoded) {
+		return decodeI2PBase64OverlapTo(dst, encoded, primary, secondary)
+	}
+	return decodeI2PBase64DisjointTo(dst, encoded, primary, secondary)
+}
+
+func decodeI2PBase64OverlapTo(dst, encoded []byte, primary, secondary *base64.Encoding) ([]byte, error) {
+	var stackScratch [1024]byte
+	var copyBuf []byte
+	if len(encoded) <= len(stackScratch) {
+		copyBuf = stackScratch[:len(encoded)]
+	} else {
+		copyBuf = make([]byte, len(encoded))
+	}
+	copy(copyBuf, encoded)
+	decoded, err := decodeI2PBase64DisjointTo(dst, copyBuf, primary, secondary)
+	clear(copyBuf)
+	return decoded, err
+}
+
+func decodeI2PBase64DisjointTo(dst, encoded []byte, primary, secondary *base64.Encoding) ([]byte, error) {
 	n, err := primary.Decode(dst, encoded)
 	if err == nil {
 		return dst[:n], nil
 	}
+	clear(dst[:n])
 	if encoded[len(encoded)-1] == '=' {
 		return nil, err
 	}
@@ -741,6 +797,7 @@ func DecodeI2PBase64To(dst, encoded []byte) ([]byte, error) {
 	}
 	n, err = secondary.Decode(dst, encoded)
 	if err != nil {
+		clear(dst[:n])
 		return nil, err
 	}
 	return dst[:n], nil

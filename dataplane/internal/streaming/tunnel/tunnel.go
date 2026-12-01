@@ -796,7 +796,9 @@ func (n *TunnelNetwork) dialDirectFallback(
 			return first.conn, nil
 		}
 		if first.conn != nil {
+			first.conn.closeApplication()
 			first.conn.abort(true)
+			first.conn.drainReads()
 		}
 		if parentCtx.Err() != nil {
 			fallbackRace.Cancel()
@@ -844,7 +846,9 @@ func (n *TunnelNetwork) awaitDirectFallbackRace(
 			continue
 		}
 		if outcome.conn != nil {
+			outcome.conn.closeApplication()
 			outcome.conn.abort(true)
+			outcome.conn.drainReads()
 		}
 		if outcome.primary {
 			primaryErr = outcome.err
@@ -931,7 +935,9 @@ func (n *TunnelNetwork) dialLegPinned(
 	}
 	defer func() {
 		if err != nil {
+			connection.closeApplication()
 			connection.abort(false)
+			connection.drainReads()
 		}
 	}()
 	connection.mu.Lock()
@@ -986,13 +992,17 @@ func (n *TunnelNetwork) dialLegPinned(
 			connection.path.Store(uint32(feedbackConnectionPath(activeFeedback)))
 		}
 		if err = connection.sendACK(false); err != nil && !errors.Is(err, ErrTunnelBackpressure) {
+			connection.closeApplication()
 			connection.abort(false)
+			connection.drainReads()
 			return nil, err
 		}
 		return connection, nil
 	}
 	if peerTimedOut {
+		connection.closeApplication()
 		connection.abort(false)
+		connection.drainReads()
 		return nil, timeoutError{}
 	}
 	return nil, net.ErrClosed
@@ -1301,17 +1311,21 @@ func (n *TunnelNetwork) finishSynchronize(ctx context.Context, delivery Delivery
 	connection.setPeerControlLocked(peer)
 	if len(packet.Payload) != 0 && !connection.enqueuePayloadLocked(packet.Payload) {
 		connection.mu.Unlock()
+		connection.closeApplication()
 		connection.abort(false)
+		connection.drainReads()
 		return ErrTunnelBackpressure
 	}
 	connection.updatePeerMaxPayloadSizeLocked(peerMaxPayloadSize)
 	connection.mu.Unlock()
 	if err = n.registerInbound(key, connection); err != nil {
+		connection.closeApplication()
 		connection.abort(false)
 		connection.drainReads()
 		return err
 	}
 	if err = connection.sendSynchronize(ctx, false); err != nil {
+		connection.closeApplication()
 		connection.abort(false)
 		connection.drainReads()
 		return err
@@ -1319,6 +1333,7 @@ func (n *TunnelNetwork) finishSynchronize(ctx context.Context, delivery Delivery
 	n.mu.RLock()
 	if n.listeners[listener.port] != listener {
 		n.mu.RUnlock()
+		connection.closeApplication()
 		connection.abort(true)
 		connection.drainReads()
 		return net.ErrClosed
@@ -1329,6 +1344,7 @@ func (n *TunnelNetwork) finishSynchronize(ctx context.Context, delivery Delivery
 		return nil
 	default:
 		n.mu.RUnlock()
+		connection.closeApplication()
 		connection.abort(true)
 		connection.drainReads()
 		return ErrTunnelBackpressure
@@ -1837,7 +1853,7 @@ func (r sendRequest) finish(err error) {
 	}
 	r.lease.release()
 	if r.slabLease != nil {
-		r.slabLease.Release()
+		r.slabLease.ReleaseSensitive()
 	}
 	if err != nil && r.abortOnFailure {
 		r.connection.abort(false)
@@ -2562,7 +2578,8 @@ func (c *tunnelConn) putReorderedLocked(seq uint32, payload []byte, closeFlag bo
 		return true
 	}
 	var lease *pool.Lease
-	if len(payload) > 0 {
+	payloadLen := uint16(0)
+	if len(payload) > 0 && !c.applicationClosed.Load() {
 		var ok bool
 		lease, ok = pool.AcquireLease(len(payload))
 		if !ok {
@@ -2570,10 +2587,11 @@ func (c *tunnelConn) putReorderedLocked(seq uint32, payload []byte, closeFlag bo
 		}
 		dst, ok := lease.Bytes(len(payload))
 		if !ok {
-			lease.Release()
+			lease.ReleaseSensitive()
 			return false
 		}
 		copy(dst, payload)
+		payloadLen = uint16(len(payload))
 	}
 	flags := reorderedFlagPresent
 	if closeFlag {
@@ -2581,7 +2599,7 @@ func (c *tunnelConn) putReorderedLocked(seq uint32, payload []byte, closeFlag bo
 	}
 	*slot = reorderedSlot{
 		lease:  lease,
-		length: uint16(len(payload)),
+		length: payloadLen,
 		flags:  flags,
 	}
 	c.reorderedCount++
@@ -2592,7 +2610,8 @@ func (c *tunnelConn) putReorderedLocked(seq uint32, payload []byte, closeFlag bo
 func (c *tunnelConn) clearReorderedLocked() {
 	for i := range c.reordered {
 		if c.reordered[i].lease != nil {
-			c.reordered[i].lease.Release()
+			c.reordered[i].lease.ReleaseSensitive()
+			c.reordered[i].lease = nil
 		}
 	}
 	c.reordered = nil
@@ -3253,7 +3272,11 @@ func (c *tunnelConn) acknowledgeWithRTTLocked(through uint32, nacks []byte, now 
 // +checklocksexclude:c.network.mu
 // +checklocksexclude:c.network.outboundMu
 func (c *tunnelConn) enqueueLeasedReceivedLocked(lease *pool.Lease, length uint16, closeFlag bool) bool {
-	if length != 0 && !c.pushReadChunkLocked(readChunk{lease: lease, length: uint32(length)}) {
+	if c.applicationClosed.Load() {
+		if lease != nil {
+			lease.ReleaseSensitive()
+		}
+	} else if length != 0 && !c.pushReadChunkLocked(readChunk{lease: lease, length: uint32(length)}) {
 		return false
 	}
 	if closeFlag {
@@ -3267,7 +3290,7 @@ func (c *tunnelConn) enqueueLeasedReceivedLocked(lease *pool.Lease, length uint1
 // +checklocksexclude:c.network.mu
 // +checklocksexclude:c.network.outboundMu
 func (c *tunnelConn) enqueuePayloadLocked(payload []byte) bool {
-	if len(payload) == 0 {
+	if len(payload) == 0 || c.applicationClosed.Load() {
 		return true
 	}
 	if c.readLen >= c.readQueueLimit {
@@ -3279,12 +3302,12 @@ func (c *tunnelConn) enqueuePayloadLocked(payload []byte) bool {
 	}
 	copyPayload, ok := lease.Bytes(len(payload))
 	if !ok {
-		lease.Release()
+		lease.ReleaseSensitive()
 		return false
 	}
 	copy(copyPayload, payload)
 	if !c.pushReadChunkLocked(readChunk{lease: lease, length: uint32(len(payload))}) {
-		lease.Release()
+		lease.ReleaseSensitive()
 		return false
 	}
 	return true
@@ -3735,7 +3758,7 @@ func (c *tunnelConn) Read(dst []byte) (int, error) {
 	for {
 		if c.applicationClosed.Load() {
 			if c.readCurrentLease != nil {
-				c.readCurrentLease.Release()
+				c.readCurrentLease.ReleaseSensitive()
 				c.readCurrentLease = nil
 				c.readCurrentOff = 0
 				c.readCurrentLen = 0
@@ -3750,7 +3773,7 @@ func (c *tunnelConn) Read(dst []byte) (int, error) {
 			n := copy(dst, buf[c.readCurrentOff:])
 			c.readCurrentOff += uint16(n)
 			if c.readCurrentOff >= c.readCurrentLen {
-				c.readCurrentLease.Release()
+				c.readCurrentLease.ReleaseSensitive()
 				c.readCurrentLease = nil
 				c.readCurrentOff = 0
 				c.readCurrentLen = 0
@@ -3908,6 +3931,7 @@ func (c *tunnelConn) Close() error {
 			if err := c.initiateClose(); err != nil {
 				c.abort(false)
 			}
+			c.drainReads()
 			c.network.mu.Lock()
 			c.network.releasePortLocked(c)
 			c.network.mu.Unlock()
@@ -4016,6 +4040,9 @@ func (c *tunnelConn) abort(sendReset bool) {
 		c.coldState.ackTimer = nil
 		c.coldState.preSynchronize = nil
 		c.clearReorderedLocked()
+		if c.applicationClosed.Load() {
+			c.clearReadRingLocked()
+		}
 		c.mu.Unlock()
 		c.network.unregister(c)
 		c.signalWake()
@@ -4045,17 +4072,39 @@ func (c *tunnelConn) LocalDestination() []byte {
 	return c.network.Destination()
 }
 
-func (c *tunnelConn) drainReads() {
-	c.mu.Lock()
+func (c *tunnelConn) closeApplication() {
+	c.cold.applicationOnce.Do(func() {
+		c.applicationClosed.Store(true)
+		close(c.applicationDone)
+	})
+}
+
+// +checklocks:c.mu
+func (c *tunnelConn) clearReadRingLocked() {
 	for c.readLen > 0 {
 		chunk, ok := c.popReadChunkLocked()
 		if ok && chunk.lease != nil {
-			chunk.lease.Release()
+			chunk.lease.ReleaseSensitive()
 		}
 	}
 	c.readRing = nil
 	c.readHead = 0
+}
+
+// +checklocksexclude:c.readMu
+// +checklocksexclude:c.mu
+func (c *tunnelConn) drainReads() {
+	c.readMu.Lock()
+	if c.readCurrentLease != nil {
+		c.readCurrentLease.ReleaseSensitive()
+		c.readCurrentLease = nil
+		c.readCurrentOff = 0
+		c.readCurrentLen = 0
+	}
+	c.mu.Lock()
+	c.clearReadRingLocked()
 	c.mu.Unlock()
+	c.readMu.Unlock()
 }
 
 func (c *tunnelConn) RemoteDestination() []byte {
@@ -4116,11 +4165,9 @@ func (c *tunnelConn) Reset() error {
 	if c == nil {
 		return nil
 	}
-	c.cold.applicationOnce.Do(func() {
-		c.applicationClosed.Store(true)
-		close(c.applicationDone)
-	})
+	c.closeApplication()
 	c.abort(true)
+	c.drainReads()
 	return nil
 }
 
@@ -4278,7 +4325,10 @@ func (l *tunnelListener) Accept() (net.Conn, error) {
 	case connection := <-l.incoming:
 		select {
 		case <-l.closed:
-			connection.(*tunnelConn).abort(false)
+			conn := connection.(*tunnelConn)
+			conn.closeApplication()
+			conn.abort(false)
+			conn.drainReads()
 			return nil, net.ErrClosed
 		default:
 		}
@@ -4301,7 +4351,10 @@ func (l *tunnelListener) Close() error {
 		for {
 			select {
 			case connection := <-l.incoming:
-				connection.(*tunnelConn).abort(false)
+				conn := connection.(*tunnelConn)
+				conn.closeApplication()
+				conn.abort(false)
+				conn.drainReads()
 			default:
 				return
 			}
@@ -4533,7 +4586,7 @@ func acquireWireLease(size int) ([]byte, *wireLease, bool) {
 	}
 	wire, ok := slab.Bytes(size)
 	if !ok {
-		slab.Release()
+		slab.ReleaseSensitive()
 		return nil, nil, false
 	}
 	lease, _ := wireLeasePool.Get().(*wireLease)
@@ -4563,7 +4616,7 @@ func (l *wireLease) release() {
 	if l == nil || l.refs.Add(-1) != 0 {
 		return
 	}
-	l.slab.Release()
+	l.slab.ReleaseSensitive()
 	l.slab = nil
 	wireLeasePool.Put(l)
 }
@@ -4587,11 +4640,11 @@ func marshalPacketSlabWithLimit(packet Packet, maxPacketSize int) ([]byte, *pool
 	}
 	wire, ok := slab.Bytes(encodedLen)
 	if !ok {
-		slab.Release()
+		slab.ReleaseSensitive()
 		return nil, nil, ErrTunnelBackpressure
 	}
 	if _, err := packet.MarshalToWithLimit(wire, maxPacketSize); err != nil {
-		slab.Release()
+		slab.ReleaseSensitive()
 		return nil, nil, err
 	}
 	return wire, slab, nil

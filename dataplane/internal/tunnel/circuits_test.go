@@ -289,7 +289,11 @@ func TestCircuitInlineAndOverflowTransformsRoundTripAndWipe(t *testing.T) {
 			inRT := NewRuntime(RuntimeConfig{Now: func() uint64 { return 100 }})
 			inTok, err := inRT.RegisterInbound(InboundCircuit{
 				ID: 20, Transforms: dec, Endpoint: NewEndpoint(8, 4096),
-				Local: func(msg foundation.I2NPMessage) error { received = msg; return nil },
+				Local: func(msg foundation.I2NPMessage) error {
+					received = msg
+					received.Payload = bytes.Clone(msg.Payload)
+					return nil
+				},
 			})
 			if err != nil {
 				t.Fatal(err)

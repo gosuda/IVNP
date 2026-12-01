@@ -17,11 +17,12 @@ const (
 	minNameLen = len("a.i2p")
 	maxNameLen = 67
 	b32HostLen = 52 + len(".b32.i2p")
-	// Standard I2P Base64 length of the minimum wire Identity (384 + 3 = 387 bytes).
-	minCanonicalBase64Len = 516
-	maxScannerTokenBytes  = 1 << 20
-	streamScannerBufBytes = 64 << 10
-	minScannerBufBytes    = 4096
+	// Standard I2P Base64 length of the minimum wire Identity (384 + 3 = 387 bytes)
+	// and maximum wire Identity (384 + 3 + 65535 = 65922 bytes).
+	minCanonicalBase64Len   = 516
+	maxEncodedIdentityBytes = ((foundation.IdentityBaseLength + foundation.CertificateHeader + 0xffff + 2) / 3) * 4
+	streamReaderBufBytes    = 128 << 10
+	minReaderBufBytes       = 4096
 )
 
 const i2pBase64Alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-~"
@@ -434,7 +435,7 @@ func (v *destValidator) release() {
 }
 
 func (v *destValidator) validateBase64(encoded []byte) bool {
-	if len(encoded) < minCanonicalBase64Len || len(encoded)%4 != 0 {
+	if len(encoded) < minCanonicalBase64Len || len(encoded) > maxEncodedIdentityBytes || len(encoded)%4 != 0 {
 		return false
 	}
 	decodedMax := i2pBase64Std.DecodedLen(len(encoded))
@@ -465,7 +466,7 @@ func (v *destValidator) isCanonicalString(value string) bool {
 		canonical, ok := canonicalB32(value)
 		return ok && canonical == value
 	}
-	if len(value) < minCanonicalBase64Len || len(value)%4 != 0 {
+	if len(value) < minCanonicalBase64Len || len(value) > maxEncodedIdentityBytes || len(value)%4 != 0 {
 		return false
 	}
 	v.inBuf = append(v.inBuf[:0], value...)
@@ -473,7 +474,7 @@ func (v *destValidator) isCanonicalString(value string) bool {
 }
 
 func canonicalBase64Destination(trimmed string) (string, bool) {
-	if len(trimmed) < minCanonicalBase64Len || len(trimmed)%4 != 0 {
+	if len(trimmed) < minCanonicalBase64Len || len(trimmed) > maxEncodedIdentityBytes || len(trimmed)%4 != 0 {
 		return "", false
 	}
 	identity, err := foundation.ParseDestination([]byte(trimmed))
@@ -492,7 +493,7 @@ func canonicalDestination(value string) (string, bool) {
 	if len(trimmed) == b32HostLen {
 		return canonicalB32(trimmed)
 	}
-	if len(trimmed) < minCanonicalBase64Len || len(trimmed)%4 != 0 {
+	if len(trimmed) < minCanonicalBase64Len || len(trimmed) > maxEncodedIdentityBytes || len(trimmed)%4 != 0 {
 		return "", false
 	}
 	return canonicalBase64Destination(trimmed)
@@ -543,15 +544,11 @@ func parseHostLines(reader io.Reader, maxBytes int64, maxEntries int, skipInvali
 		return nil, ErrConfig
 	}
 	limited := &byteLimitReader{r: reader, remaining: maxBytes + 1}
-	bufSize := streamScannerBufBytes
+	bufSize := streamReaderBufBytes
 	if maxBytes+1 < int64(bufSize) {
-		bufSize = max(minScannerBufBytes, int(maxBytes+1))
+		bufSize = max(minReaderBufBytes, int(maxBytes+1))
 	}
-	scanBuf := make([]byte, bufSize)
-	defer clear(scanBuf)
-
-	scanner := bufio.NewScanner(limited)
-	scanner.Buffer(scanBuf, maxScannerTokenBytes)
+	br := bufio.NewReaderSize(limited, bufSize)
 
 	var (
 		nameSeed    = maphash.MakeSeed()
@@ -580,18 +577,51 @@ func parseHostLines(reader io.Reader, maxBytes int64, maxEntries int, skipInvali
 		nameBuckets = buckets
 	}
 
-	for scanner.Scan() {
-		nameBytes, destBytes, lineErr := parseHostLineBytes(scanner.Bytes(), &lineName, &lineB32, &validator)
-		if lineErr != nil {
+	for {
+		line, readErr := br.ReadSlice('\n')
+		if errors.Is(readErr, bufio.ErrBufferFull) {
+			for errors.Is(readErr, bufio.ErrBufferFull) {
+				_, readErr = br.ReadSlice('\n')
+			}
 			if limited.exceeded {
 				return nil, ErrConfig
 			}
+			if readErr != nil && !errors.Is(readErr, io.EOF) {
+				return nil, readErr
+			}
+			if !skipInvalid {
+				return nil, ErrName
+			}
+			if errors.Is(readErr, io.EOF) {
+				break
+			}
+			continue
+		}
+		if limited.exceeded {
+			return nil, ErrConfig
+		}
+		if readErr != nil && !errors.Is(readErr, io.EOF) {
+			return nil, readErr
+		}
+		eof := errors.Is(readErr, io.EOF)
+		if len(line) == 0 && eof {
+			break
+		}
+
+		nameBytes, destBytes, lineErr := parseHostLineBytes(line, &lineName, &lineB32, &validator)
+		if lineErr != nil {
 			if skipInvalid {
+				if eof {
+					break
+				}
 				continue
 			}
 			return nil, lineErr
 		}
 		if len(nameBytes) == 0 {
+			if eof {
+				break
+			}
 			continue
 		}
 		if len(nameBuckets) == 0 || (len(entries)+1)*3 >= len(nameBuckets)*2 {
@@ -614,10 +644,10 @@ func parseHostLines(reader io.Reader, maxBytes int64, maxEntries int, skipInvali
 			idx = (idx + 1) & mask
 		}
 		if duplicate {
-			if limited.exceeded {
-				return nil, ErrConfig
-			}
 			if skipInvalid {
+				if eof {
+					break
+				}
 				continue
 			}
 			return nil, ErrName
@@ -637,9 +667,9 @@ func parseHostLines(reader io.Reader, maxBytes int64, maxEntries int, skipInvali
 			destID:  destID,
 		})
 		nameBuckets[idx] = uint32(len(entries))
-	}
-	if err := scanner.Err(); err != nil {
-		return nil, err
+		if eof {
+			break
+		}
 	}
 	if limited.exceeded {
 		return nil, ErrConfig

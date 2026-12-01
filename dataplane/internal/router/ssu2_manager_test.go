@@ -2731,3 +2731,81 @@ func TestSSU2OutboundHandshakeSucceedsOnHighLatencyLinkOver500msRTT(t *testing.T
 		}
 	})
 }
+
+func TestSSU2WipesDispatchBatchAndDroppedFragments(t *testing.T) {
+	manager := &SSU2Manager{
+		dispatchFree:   make(chan *ssu2DispatchBatch, 2),
+		dispatchQueues: []chan *ssu2DispatchBatch{make(chan *ssu2DispatchBatch, 2)},
+	}
+
+	batch := &ssu2DispatchBatch{done: make(chan error, 1)}
+	copy(batch.arena[:], []byte("sensitive-arena-plaintext"))
+	batch.arenaUsed = uint16(len("sensitive-arena-plaintext"))
+	owned := []byte("sensitive-owned-fragment-payload")
+	batch.owned = append(batch.owned, owned)
+	batch.count = 1
+	batch.peer = foundation.Hash{7}
+
+	manager.releaseDispatchBatch(batch)
+	for i, b := range batch.arena[:len("sensitive-arena-plaintext")] {
+		if b != 0 {
+			t.Fatalf("releaseDispatchBatch left non-zero arena byte at %d: %x", i, b)
+		}
+	}
+	for i, b := range owned {
+		if b != 0 {
+			t.Fatalf("releaseDispatchBatch left non-zero owned payload byte at %d: %x", i, b)
+		}
+	}
+
+	// Verify clearIOBuffers drains and wipes queued dispatch batches too.
+	queued := &ssu2DispatchBatch{done: make(chan error, 1)}
+	copy(queued.arena[:], []byte("queued-secret-plaintext"))
+	queued.arenaUsed = uint16(len("queued-secret-plaintext"))
+	queuedOwned := []byte("queued-owned-secret")
+	queued.owned = append(queued.owned, queuedOwned)
+	queued.count = 1
+	manager.dispatchQueues[0] <- queued
+
+	manager.clearIOBuffers()
+	if len(manager.dispatchFree) != 0 || len(manager.dispatchQueues[0]) != 0 {
+		t.Fatalf("clearIOBuffers left undrained dispatch batches: free=%d queued=%d", len(manager.dispatchFree), len(manager.dispatchQueues[0]))
+	}
+	for i, b := range queued.arena[:len("queued-secret-plaintext")] {
+		if b != 0 {
+			t.Fatalf("clearIOBuffers left non-zero queued arena byte at %d: %x", i, b)
+		}
+	}
+	for i, b := range queuedOwned {
+		if b != 0 {
+			t.Fatalf("clearIOBuffers left non-zero queued owned byte at %d: %x", i, b)
+		}
+	}
+
+	// Verify dropFragmentLocked clears first and following fragment slices.
+	first := []byte("secret-first-fragment")
+	follow := []byte("secret-follow-fragment")
+	sess := &ssu2TransportSession{
+		fragments: map[uint32]*ssu2FragmentAssembly{
+			42: {
+				first:     first,
+				following: map[uint8][]byte{1: follow},
+				size:      len(first) + len(follow),
+			},
+		},
+		fragmentBytes: len(first) + len(follow),
+	}
+	sess.fragmentMu.Lock()
+	sess.dropFragmentLocked(42, sess.fragments[42])
+	sess.fragmentMu.Unlock()
+	for i, b := range first {
+		if b != 0 {
+			t.Fatalf("dropFragmentLocked left non-zero first fragment byte at %d: %x", i, b)
+		}
+	}
+	for i, b := range follow {
+		if b != 0 {
+			t.Fatalf("dropFragmentLocked left non-zero follow fragment byte at %d: %x", i, b)
+		}
+	}
+}
