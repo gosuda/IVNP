@@ -1,6 +1,7 @@
 package tunnel
 
 import (
+	"math"
 	"sync"
 
 	"gosuda.org/ivnp/foundation"
@@ -54,6 +55,11 @@ type PeerProfile struct {
 	Samples     int
 }
 
+const (
+	sampleFlagSuccess uint8 = 1 << 0
+	sampleFlagBuild   uint8 = 1 << 1
+)
+
 type profileSample struct {
 	kind    ObservationKind
 	success bool
@@ -61,18 +67,35 @@ type profileSample struct {
 	at      uint64
 }
 
-type peerProfileState struct {
-	samples [maxProfileWindow]profileSample
-	next    int
-	count   int
+// compactSample is stored in the pointer-free rolling slab and touched only
+// during record() to subtract evicted samples and add new observations.
+type compactSample struct {
+	at      uint64
+	latency uint32
+	flags   uint8
+	_       [3]byte
+}
+
+// peerProfileHot stores all O(1) read aggregates inline in the peers map
+// (32 bytes, 0 GC pointers, noscan).
+type peerProfileHot struct {
+	latencySum       uint64
+	lastBuildFailure uint64
+	ringSlot         uint32
+	successes        uint16
+	failures         uint16
+	buildSuccesses   uint16
+	buildFailures    uint16
+	next             uint8
+	count            uint8
 }
 
 type transportProfileState struct {
-	failures      uint8
 	lastFailure   uint64
 	lastSuccess   uint64
 	rttMicrosEWMA uint64
 	rttSamples    uint64
+	failures      uint8
 }
 
 // PeerProfiles retains a bounded rolling outcome history per peer. Its score
@@ -85,7 +108,11 @@ type PeerProfiles struct {
 	// +checklocks:mu
 	window int
 	// +checklocks:mu
-	peers map[foundation.Hash]peerProfileState
+	peers map[foundation.Hash]peerProfileHot
+	// +checklocks:mu
+	ringSamples []compactSample
+	// +checklocks:mu
+	freeRings []uint32
 	// +checklocks:mu
 	transport map[foundation.Hash]transportProfileState
 }
@@ -101,8 +128,10 @@ func NewPeerProfiles(config PeerProfilesConfig) *PeerProfiles {
 		config.Window = maxProfileWindow
 	}
 	return &PeerProfiles{
-		maxPeers: config.MaxPeers, window: config.Window,
-		peers: make(map[foundation.Hash]peerProfileState), transport: make(map[foundation.Hash]transportProfileState),
+		maxPeers:  config.MaxPeers,
+		window:    config.Window,
+		peers:     make(map[foundation.Hash]peerProfileHot),
+		transport: make(map[foundation.Hash]transportProfileState),
 	}
 }
 
@@ -195,31 +224,136 @@ func (p *PeerProfiles) MeanRTTMicros(peer foundation.Hash) (uint64, bool) {
 		p.mu.RUnlock()
 		return rtt, true
 	}
-	state, ok := p.peers[peer]
-	if !ok {
-		p.mu.RUnlock()
-		return 0, false
-	}
-	profile := profileFromState(state)
+	hot, ok := p.peers[peer]
 	p.mu.RUnlock()
-	if profile.Successes == 0 || profile.MeanLatency == 0 {
+	if !ok || hot.successes == 0 {
 		return 0, false
 	}
-	return profile.MeanLatency * 1000, true
+	meanLatency := hot.latencySum / uint64(hot.successes)
+	if meanLatency == 0 {
+		return 0, false
+	}
+	return meanLatency * 1000, true
+}
+
+// +checklocks:p.mu
+func (p *PeerProfiles) allocRingSlotLocked() uint32 {
+	if n := len(p.freeRings); n > 0 {
+		slot := p.freeRings[n-1]
+		p.freeRings = p.freeRings[:n-1]
+		return slot
+	}
+	oldLen := len(p.ringSamples)
+	slot := uint32(oldLen / p.window)
+	newLen := oldLen + p.window
+	if newLen > cap(p.ringSamples) {
+		targetCap := max(newLen, cap(p.ringSamples)*2, 16*p.window)
+		maxCap := p.maxPeers * p.window
+		if targetCap > maxCap {
+			targetCap = maxCap
+		}
+		if targetCap < newLen {
+			targetCap = newLen
+		}
+		grown := make([]compactSample, newLen, targetCap)
+		copy(grown, p.ringSamples)
+		p.ringSamples = grown
+	} else {
+		p.ringSamples = p.ringSamples[:newLen]
+	}
+	return slot
+}
+
+func subtractEvictedSample(hot *peerProfileHot, old compactSample) bool {
+	if old.flags&sampleFlagSuccess != 0 {
+		hot.successes--
+		hot.latencySum -= uint64(old.latency)
+		if old.flags&sampleFlagBuild != 0 {
+			hot.buildSuccesses--
+		}
+		return false
+	}
+	hot.failures--
+	if old.flags&sampleFlagBuild == 0 {
+		return false
+	}
+	hot.buildFailures--
+	if hot.buildFailures == 0 {
+		hot.lastBuildFailure = 0
+		return false
+	}
+	return old.at == hot.lastBuildFailure
+}
+
+func addSampleToHot(hot *peerProfileHot, sample profileSample, lat uint32) (flags uint8, overridesMaxBuildFailure bool) {
+	if sample.success {
+		flags = sampleFlagSuccess
+		hot.successes++
+		hot.latencySum += uint64(lat)
+		if sample.kind == BuildObservation {
+			flags |= sampleFlagBuild
+			hot.buildSuccesses++
+		}
+		return flags, false
+	}
+	hot.failures++
+	if sample.kind != BuildObservation {
+		return 0, false
+	}
+	flags = sampleFlagBuild
+	hot.buildFailures++
+	if sample.at >= hot.lastBuildFailure {
+		hot.lastBuildFailure = sample.at
+		return flags, true
+	}
+	return flags, false
+}
+
+func maxBuildFailureInRing(ring []compactSample, count int) uint64 {
+	var maxAt uint64
+	for i := range count {
+		s := ring[i]
+		if s.flags&sampleFlagBuild != 0 && s.flags&sampleFlagSuccess == 0 && s.at > maxAt {
+			maxAt = s.at
+		}
+	}
+	return maxAt
 }
 
 func (p *PeerProfiles) record(peer foundation.Hash, sample profileSample) {
 	p.mu.Lock()
-	state, exists := p.peers[peer]
-	if !exists && len(p.peers) >= p.maxPeers {
-		p.evictLocked()
+	hot, exists := p.peers[peer]
+	if !exists {
+		if len(p.peers) >= p.maxPeers {
+			p.evictLocked()
+		}
+		hot.ringSlot = p.allocRingSlotLocked()
 	}
-	state.samples[state.next] = sample
-	if state.count < p.window {
-		state.count++
+	base := int(hot.ringSlot) * p.window
+	ring := p.ringSamples[base : base+p.window]
+	idx := int(hot.next)
+
+	evictedMaxBuildFailure := false
+	if int(hot.count) == p.window {
+		evictedMaxBuildFailure = subtractEvictedSample(&hot, ring[idx])
+	} else {
+		hot.count++
 	}
-	state.next = (state.next + 1) % p.window
-	p.peers[peer] = state
+
+	lat := uint32(min(sample.latency, math.MaxUint32))
+	flags, overridesMax := addSampleToHot(&hot, sample, lat)
+	if overridesMax {
+		evictedMaxBuildFailure = false
+	}
+	ring[idx] = compactSample{at: sample.at, latency: lat, flags: flags}
+	hot.next++
+	if int(hot.next) == p.window {
+		hot.next = 0
+	}
+	if evictedMaxBuildFailure {
+		hot.lastBuildFailure = maxBuildFailureInRing(ring, int(hot.count))
+	}
+	p.peers[peer] = hot
 	p.mu.Unlock()
 }
 
@@ -229,14 +363,12 @@ func (p *PeerProfiles) Snapshot(peer foundation.Hash) (PeerProfile, bool) {
 		return PeerProfile{}, false
 	}
 	p.mu.RLock()
-	state, ok := p.peers[peer]
+	hot, ok := p.peers[peer]
+	p.mu.RUnlock()
 	if !ok {
-		p.mu.RUnlock()
 		return PeerProfile{}, false
 	}
-	profile := profileFromState(state)
-	p.mu.RUnlock()
-	return profile, true
+	return profileFromHot(hot), true
 }
 
 // EligibleAt reports whether authenticated build history and the independent
@@ -257,38 +389,25 @@ func (p *PeerProfiles) eligibleAt(peer foundation.Hash, now uint64, ignoreTransp
 		return true
 	}
 	p.mu.RLock()
-	transport := p.transport[peer]
-	state, ok := p.peers[peer]
-	if !ignoreTransport && transport.failures > 0 && transport.lastFailure > transport.lastSuccess {
-		delay := profileTransportBaseDelay << min(transport.failures-1, 5)
-		delay = min(delay, profileTransportMaxDelay)
-		if now < transport.lastFailure || now-transport.lastFailure < delay {
-			p.mu.RUnlock()
-			return false
+	if !ignoreTransport {
+		if transport, hasTransport := p.transport[peer]; hasTransport && transport.failures > 0 && transport.lastFailure > transport.lastSuccess {
+			delay := profileTransportBaseDelay << min(transport.failures-1, 5)
+			delay = min(delay, profileTransportMaxDelay)
+			if now < transport.lastFailure || now-transport.lastFailure < delay {
+				p.mu.RUnlock()
+				return false
+			}
 		}
 	}
-	if !ok {
-		p.mu.RUnlock()
-		return true
-	}
-	buildSuccesses, buildFailures := 0, 0
-	var lastBuildFailure uint64
-	for _, sample := range state.samples[:state.count] {
-		if sample.kind != BuildObservation {
-			continue
-		}
-		if sample.success {
-			buildSuccesses++
-		} else {
-			buildFailures++
-			lastBuildFailure = max(lastBuildFailure, sample.at)
-		}
-	}
+	hot, ok := p.peers[peer]
 	p.mu.RUnlock()
-	if buildSuccesses+buildFailures < profileBuildMinimumSamples || buildFailures <= buildSuccesses {
+	if !ok {
 		return true
 	}
-	return now >= lastBuildFailure && now-lastBuildFailure >= profileBuildCooldown
+	if int(hot.buildSuccesses)+int(hot.buildFailures) < profileBuildMinimumSamples || hot.buildFailures <= hot.buildSuccesses {
+		return true
+	}
+	return now >= hot.lastBuildFailure && now-hot.lastBuildFailure >= profileBuildCooldown
 }
 
 // Score returns the deterministic profile value used to retain stronger peers
@@ -298,8 +417,7 @@ func (p *PeerProfiles) Score(peer foundation.Hash) int64 {
 	if !ok {
 		return 0
 	}
-	latency := min(profile.MeanLatency, profileLatencyCap)
-	return int64(profile.Successes*profileSuccessWeight-profile.Failures*profileFailurePenalty) - int64(latency)
+	return scoreProfile(profile)
 }
 
 func (p *PeerProfiles) selectionTier(peer foundation.Hash, advertisedHighCapacity, exploratory bool) uint8 {
@@ -328,19 +446,25 @@ func (p *PeerProfiles) selectionTier(peer foundation.Hash, advertisedHighCapacit
 // +checklocks:p.mu
 func (p *PeerProfiles) evictLocked() {
 	var victim foundation.Hash
+	var victimHot peerProfileHot
 	var victimScore int64
 	first := true
-	for peer, state := range p.peers {
-		score := scoreProfile(profileFromState(state))
-		evictLockedSelected := first || score < victimScore
-		if !evictLockedSelected {
-			evictLockedSelected = (score == victimScore && hashLess(victim, peer))
+	for peer, hot := range p.peers {
+		score := scoreProfile(profileFromHot(hot))
+		selected := first || score < victimScore
+		if !selected {
+			selected = score == victimScore && hashLess(victim, peer)
 		}
-		if evictLockedSelected {
-			victim, victimScore, first = peer, score, false
+		if selected {
+			victim, victimHot, victimScore, first = peer, hot, score, false
 		}
 	}
-	delete(p.peers, victim)
+	if !first {
+		delete(p.peers, victim)
+		base := int(victimHot.ringSlot) * p.window
+		clear(p.ringSamples[base : base+p.window])
+		p.freeRings = append(p.freeRings, victimHot.ringSlot)
+	}
 }
 
 // +checklocks:p.mu
@@ -361,23 +485,14 @@ func (p *PeerProfiles) evictTransportLocked() {
 	delete(p.transport, victim)
 }
 
-func profileFromState(state peerProfileState) PeerProfile {
-	profile := PeerProfile{Samples: state.count}
-	var total uint64
-	for _, sample := range state.samples[:state.count] {
-		if sample.success {
-			profile.Successes++
-			if ^uint64(0)-total < sample.latency {
-				total = ^uint64(0)
-			} else {
-				total += sample.latency
-			}
-		} else {
-			profile.Failures++
-		}
+func profileFromHot(hot peerProfileHot) PeerProfile {
+	profile := PeerProfile{
+		Successes: int(hot.successes),
+		Failures:  int(hot.failures),
+		Samples:   int(hot.count),
 	}
-	if profile.Successes != 0 {
-		profile.MeanLatency = total / uint64(profile.Successes)
+	if hot.successes != 0 {
+		profile.MeanLatency = hot.latencySum / uint64(hot.successes)
 	}
 	return profile
 }

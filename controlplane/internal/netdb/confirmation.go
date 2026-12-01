@@ -31,6 +31,11 @@ type ConfirmedPublisher interface {
 
 type publicationTokenOwner func(foundation.I2NPDeliveryStatusMessage) bool
 
+type recentPublicationToken struct {
+	retiredAt uint64
+	token     uint32
+}
+
 // PublicationTokenRegistry is the single bounded allocation domain for every
 // NetDB publication producer. Tokens keep their high bit clear, leaving the
 // high-bit domain available to tunnel health probes.
@@ -40,13 +45,19 @@ type publicationTokenOwner func(foundation.I2NPDeliveryStatusMessage) bool
 // invoking the owner callback so confirmedPublication.confirm never inverts
 // that order.
 type PublicationTokenRegistry struct {
-	mu     sync.Mutex
 	now    func() uint64
 	random func() uint32
 	// +checklocks:mu
 	active map[uint32]publicationTokenOwner
 	// +checklocks:mu
 	recent map[uint32]uint64
+	// +checklocks:mu
+	recentRing []recentPublicationToken
+	mu         sync.Mutex
+	// +checklocks:mu
+	recentHead int
+	// +checklocks:mu
+	recentLen int
 	// +checklocks:mu
 	closed bool
 }
@@ -92,12 +103,32 @@ func (r *PublicationTokenRegistry) retire(token uint32) {
 		return
 	}
 	now := r.now()
-	r.recent[token] = now
-	for candidate, retiredAt := range r.recent {
-		if now >= retiredAt && now-retiredAt >= publicationRecentLifetime {
-			delete(r.recent, candidate)
+	for r.recentLen > 0 {
+		front := r.recentRing[r.recentHead]
+		if now < front.retiredAt || now-front.retiredAt < publicationRecentLifetime {
+			break
 		}
+		if retiredAt, ok := r.recent[front.token]; ok && retiredAt == front.retiredAt {
+			delete(r.recent, front.token)
+		}
+		r.recentRing[r.recentHead] = recentPublicationToken{}
+		r.recentHead = (r.recentHead + 1) % len(r.recentRing)
+		r.recentLen--
 	}
+	r.recent[token] = now
+	if r.recentLen == len(r.recentRing) {
+		nextCap := max(64, len(r.recentRing)*2)
+		grown := make([]recentPublicationToken, nextCap)
+		if r.recentLen > 0 {
+			first := copy(grown, r.recentRing[r.recentHead:])
+			copy(grown[first:], r.recentRing[:r.recentHead])
+		}
+		r.recentRing = grown
+		r.recentHead = 0
+	}
+	tail := (r.recentHead + r.recentLen) % len(r.recentRing)
+	r.recentRing[tail] = recentPublicationToken{retiredAt: now, token: token}
+	r.recentLen++
 }
 
 func (r *PublicationTokenRegistry) HandleDeliveryStatus(status foundation.I2NPDeliveryStatusMessage) bool {
@@ -118,6 +149,9 @@ func (r *PublicationTokenRegistry) Close() {
 	r.closed = true
 	clear(r.active)
 	clear(r.recent)
+	r.recentRing = nil
+	r.recentHead = 0
+	r.recentLen = 0
 	r.mu.Unlock()
 }
 

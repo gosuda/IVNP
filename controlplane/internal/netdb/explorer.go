@@ -23,10 +23,6 @@ const (
 
 var ErrExplorerConfig = errors.New("netdb: invalid explorer configuration")
 
-type explorationPending struct {
-	done <-chan LookupResult
-}
-
 // ExplorerConfig binds sparse-bucket exploration to the existing bounded
 // RequestManager. It owns no goroutines: maintenance drives both launch and
 // completion processing.
@@ -48,24 +44,24 @@ type ExplorerConfig struct {
 // Explorer starts enough type-3 lookups per Maintain call to fill its bounded
 // four-request window. Each target belongs to exactly one XOR bucket.
 type Explorer struct {
+	pendingDone       [explorerBootstrapMaxInflight]<-chan LookupResult
 	table             *Table
 	requests          *RequestManager
 	now               func() uint64
 	rand              io.Reader
-	minimum           uint16
-	idleRouterTarget  int
+	aggressive        func() bool
+	nextAt            [BucketCount]uint64
 	idleCheckInterval uint64
-
-	aggressive     func() bool
-	nextAt         [BucketCount]uint64
-	failures       [BucketCount]uint8
-	pending        [BucketCount]explorationPending
-	cursor         int
-	inflight       int
-	lastTableLen   int
-	dryCompletions int
-	quiescentUntil uint64
-	closed         bool
+	quiescentUntil    uint64
+	idleRouterTarget  int
+	cursor            int
+	lastTableLen      int
+	dryCompletions    int
+	minimum           uint16
+	failures          [BucketCount]uint8
+	pendingBucket     [explorerBootstrapMaxInflight]uint8
+	inflight          uint8
+	closed            bool
 }
 
 func NewExplorer(config ExplorerConfig) (*Explorer, error) {
@@ -140,10 +136,10 @@ func (e *Explorer) Maintain(ctx context.Context) error {
 		maxInflight = explorerBootstrapMaxInflight
 		minimum = uint16(min(explorerBootstrapMinimum, e.table.BucketCapacity()))
 	}
-	for scanned := 0; scanned < BucketCount && e.inflight < maxInflight; scanned++ {
+	for scanned := 0; scanned < BucketCount && int(e.inflight) < maxInflight; scanned++ {
 		bucket := e.cursor
 		e.cursor = (e.cursor + 1) % BucketCount
-		if occupancy[bucket] >= minimum || e.pending[bucket].done != nil || e.nextAt[bucket] > now {
+		if occupancy[bucket] >= minimum || e.hasPending(bucket) || e.nextAt[bucket] > now {
 			continue
 		}
 		target, err := explorationTarget(e.table.Local(), bucket, e.rand)
@@ -177,22 +173,35 @@ func (e *Explorer) Maintain(ctx context.Context) error {
 			continue
 		default:
 		}
-		e.pending[bucket].done = done
+		e.pendingDone[e.inflight] = done
+		e.pendingBucket[e.inflight] = uint8(bucket)
 		e.inflight++
 	}
 	return nil
 }
 
-func (e *Explorer) drain(now uint64, occupancy *[BucketCount]uint16) {
-	for bucket := range e.pending {
-		done := e.pending[bucket].done
-		if done == nil {
-			continue
+func (e *Explorer) hasPending(bucket int) bool {
+	for i := range e.inflight {
+		if int(e.pendingBucket[i]) == bucket {
+			return true
 		}
+	}
+	return false
+}
+
+func (e *Explorer) drain(now uint64, occupancy *[BucketCount]uint16) {
+	i := uint8(0)
+	for i < e.inflight {
+		done := e.pendingDone[i]
+		bucket := int(e.pendingBucket[i])
 		select {
 		case res := <-done:
-			e.pending[bucket].done = nil
-			e.inflight--
+			last := e.inflight - 1
+			copy(e.pendingDone[i:last], e.pendingDone[i+1:e.inflight])
+			copy(e.pendingBucket[i:last], e.pendingBucket[i+1:e.inflight])
+			e.pendingDone[last] = nil
+			e.pendingBucket[last] = 0
+			e.inflight = last
 			if errors.Is(res.Err, ErrNoFloodfill) || occupancy[bucket] >= e.currentMinimum() {
 				e.failures[bucket] = 0
 				e.nextAt[bucket] = now
@@ -203,6 +212,7 @@ func (e *Explorer) drain(now uint64, occupancy *[BucketCount]uint16) {
 				e.recordCompletion(now)
 			}
 		default:
+			i++
 		}
 	}
 }
@@ -277,9 +287,8 @@ func (e *Explorer) Close() {
 		return
 	}
 	e.closed = true
-	for bucket := range e.pending {
-		e.pending[bucket].done = nil
-	}
+	clear(e.pendingDone[:e.inflight])
+	clear(e.pendingBucket[:e.inflight])
 	e.inflight = 0
 }
 
@@ -288,7 +297,7 @@ func (e *Explorer) Inflight() int {
 	if e == nil {
 		return 0
 	}
-	return e.inflight
+	return int(e.inflight)
 }
 
 func explorationTarget(local [32]byte, bucket int, random io.Reader) ([32]byte, error) {

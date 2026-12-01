@@ -30,13 +30,13 @@ var (
 // PortMapping represents a port forwarding mapping on a UPnP gateway.
 type PortMapping struct {
 	RemoteHost     string
-	ExternalPort   uint16
 	Protocol       string
-	InternalPort   uint16
 	InternalClient string
-	Enabled        bool
 	Description    string
 	LeaseDuration  uint32
+	ExternalPort   uint16
+	InternalPort   uint16
+	Enabled        bool
 }
 
 // AddPortMapping requests the gateway to open a new port mapping.

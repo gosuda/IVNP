@@ -77,10 +77,7 @@ func TestLookupRefreshesIneligibleCachedReferral(t *testing.T) {
 	first, referred, key := foundation.Hash{1}, foundation.Hash{2}, foundation.Hash{9}
 	addRequestTestFloodfill(database, referred)
 	markFresh := func(peer foundation.Hash) {
-		table := database.Routers()
-		table.mu.Lock()
-		table.routers[peer] = routerEntry{floodfill: true, info: foundation.NetworkDatabaseRouterInfo{Published: 100}}
-		table.mu.Unlock()
+		database.Routers().putSyntheticForTest(peer, 100, true)
 	}
 	markFresh(first)
 	sender := new(refreshedRequestSender)

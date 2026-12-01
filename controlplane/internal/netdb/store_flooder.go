@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"hash"
 	"log/slog"
 	"sync"
 	"time"
@@ -62,30 +63,51 @@ type storeFloodCount struct {
 	count uint8
 }
 
+type storeFloodRecentEntry struct {
+	fingerprint [32]byte
+	until       uint64
+}
+
+type storeFloodKeyEntry struct {
+	key   foundation.Hash
+	until uint64
+}
+
 // StoreFlooder propagates newly admitted, reply-requesting stores to the three
 // closest known floodfills. One worker owns duplicate suppression; network
 // sends fan out only across the bounded target set.
 type StoreFlooder struct {
 	database *Database
 	sender   StoreFloodSender
-	local    foundation.Hash
 	now      func() uint64
 	random   func() uint32
 	logger   *slog.Logger
 
 	jobs chan storeFloodJob
 	done chan struct{}
-	mu   sync.Mutex
+	// +checklocks:mu
+	cancel context.CancelFunc
+	// Worker-owned duplicate suppression and scratch buffers.
+	hasher        hash.Hash
+	candidateBuf  []RouterRef
+	recent        map[[32]byte]uint64
+	recentRing    []storeFloodRecentEntry
+	keyFloods     map[foundation.Hash]storeFloodCount
+	keyFloodsRing []storeFloodKeyEntry
+
+	mu          sync.Mutex
+	wg          sync.WaitGroup
+	cleanupOnce sync.Once
+	local       foundation.Hash
+	hashScratch [33]byte
 	// +checklocks:mu
 	start bool
 	// +checklocks:mu
-	closed bool
-	// +checklocks:mu
-	cancel      context.CancelFunc
-	wg          sync.WaitGroup
-	cleanupOnce sync.Once
-	recent      map[[32]byte]uint64
-	keyFloods   map[foundation.Hash]storeFloodCount
+	closed        bool
+	recentHead    int
+	recentLen     int
+	keyFloodsHead int
+	keyFloodsLen  int
 }
 
 func NewStoreFlooder(config StoreFlooderConfig) (*StoreFlooder, error) {
@@ -93,16 +115,20 @@ func NewStoreFlooder(config StoreFlooderConfig) (*StoreFlooder, error) {
 		return nil, ErrStoreFlooderConfig
 	}
 	return &StoreFlooder{
-		database:  config.Database,
-		sender:    config.Sender,
-		local:     config.Local,
-		now:       config.Now,
-		random:    config.Random,
-		logger:    config.Logger,
-		jobs:      make(chan storeFloodJob, storeFlooderQueue),
-		done:      make(chan struct{}),
-		recent:    make(map[[32]byte]uint64, storeFlooderRecentCapacity),
-		keyFloods: make(map[foundation.Hash]storeFloodCount, storeFlooderRecentCapacity),
+		database:      config.Database,
+		sender:        config.Sender,
+		local:         config.Local,
+		now:           config.Now,
+		random:        config.Random,
+		logger:        config.Logger,
+		jobs:          make(chan storeFloodJob, storeFlooderQueue),
+		done:          make(chan struct{}),
+		hasher:        sha256.New(),
+		candidateBuf:  make([]RouterRef, storeFlooderTargetSnapshot+storeFlooderNextTargets),
+		recent:        make(map[[32]byte]uint64, storeFlooderRecentCapacity),
+		recentRing:    make([]storeFloodRecentEntry, storeFlooderRecentCapacity),
+		keyFloods:     make(map[foundation.Hash]storeFloodCount, storeFlooderRecentCapacity),
+		keyFloodsRing: make([]storeFloodKeyEntry, storeFlooderRecentCapacity),
 	}, nil
 }
 
@@ -185,7 +211,8 @@ func (f *StoreFlooder) flood(ctx context.Context, job *storeFloodJob) {
 		Payload: payload,
 	}
 	candidates := f.floodCandidates(job.store, now)
-	targets := make([]RouterRef, 0, storeFlooderTargets)
+	var targetBuf [storeFlooderTargets]RouterRef
+	targets := targetBuf[:0]
 	for _, candidate := range candidates {
 		if candidate.Hash == f.local || candidate.Hash == job.source || !f.targetEligible(candidate) {
 			continue
@@ -195,7 +222,9 @@ func (f *StoreFlooder) flood(ctx context.Context, job *storeFloodJob) {
 			break
 		}
 	}
-	errs := make([]error, len(targets))
+	clear(candidates)
+	var errBuf [storeFlooderTargets]error
+	errs := errBuf[:len(targets)]
 	var sends sync.WaitGroup
 	for index, target := range targets {
 		sends.Go(func() {
@@ -218,71 +247,111 @@ func (f *StoreFlooder) targetEligible(target RouterRef) bool {
 }
 
 func (f *StoreFlooder) markNew(store foundation.I2NPDatabaseStoreMessage, now uint64) bool {
-	hash := sha256.New()
-	_, _ = hash.Write(store.Key[:])
-	_, _ = hash.Write([]byte{byte(store.Type)})
-	_, _ = hash.Write(store.Data)
-	var fingerprint [32]byte
-	hash.Sum(fingerprint[:0])
+	if f.hasher == nil {
+		f.hasher = sha256.New()
+	}
+	if len(f.recentRing) == 0 {
+		f.recentRing = make([]storeFloodRecentEntry, storeFlooderRecentCapacity)
+	}
+	if len(f.keyFloodsRing) == 0 {
+		f.keyFloodsRing = make([]storeFloodKeyEntry, storeFlooderRecentCapacity)
+	}
+	f.hasher.Reset()
+	f.hashScratch[0] = byte(store.Type)
+	_, _ = f.hasher.Write(store.Key[:])
+	_, _ = f.hasher.Write(f.hashScratch[:1])
+	_, _ = f.hasher.Write(store.Data)
+	f.hasher.Sum(f.hashScratch[1:1])
+	fingerprint := [32]byte(f.hashScratch[1:33])
 	if until := f.recent[fingerprint]; until > now {
 		return false
 	}
-	if len(f.recent) >= storeFlooderRecentCapacity {
-		var oldestKey [32]byte
-		oldestUntil := ^uint64(0)
-		for key, until := range f.recent {
-			if until <= now {
-				delete(f.recent, key)
-				continue
-			}
-			if until < oldestUntil {
-				oldestKey, oldestUntil = key, until
-			}
+	for f.recentLen > 0 {
+		front := f.recentRing[f.recentHead]
+		if front.until > now {
+			break
 		}
-		if len(f.recent) >= storeFlooderRecentCapacity {
-			delete(f.recent, oldestKey)
+		if cur, ok := f.recent[front.fingerprint]; ok && cur == front.until {
+			delete(f.recent, front.fingerprint)
+		}
+		f.recentHead = (f.recentHead + 1) % len(f.recentRing)
+		f.recentLen--
+	}
+	for len(f.recent) >= storeFlooderRecentCapacity && f.recentLen > 0 {
+		front := f.recentRing[f.recentHead]
+		f.recentHead = (f.recentHead + 1) % len(f.recentRing)
+		f.recentLen--
+		if cur, ok := f.recent[front.fingerprint]; ok && cur == front.until {
+			delete(f.recent, front.fingerprint)
 		}
 	}
-	f.recent[fingerprint] = saturatingAdd(now, storeFlooderRecentLifetime)
+	if f.recentLen == len(f.recentRing) {
+		f.recentHead = (f.recentHead + 1) % len(f.recentRing)
+		f.recentLen--
+	}
+	recentUntil := saturatingAdd(now, storeFlooderRecentLifetime)
+	f.recent[fingerprint] = recentUntil
+	tail := (f.recentHead + f.recentLen) % len(f.recentRing)
+	f.recentRing[tail] = storeFloodRecentEntry{fingerprint: fingerprint, until: recentUntil}
+	f.recentLen++
+
 	count := f.keyFloods[store.Key]
-	if count.until <= now {
+	newWindow := count.until <= now
+	if newWindow {
 		count = storeFloodCount{until: saturatingAdd(now, storeFlooderThrottleWindow)}
 	}
 	if count.count < ^uint8(0) {
 		count.count++
 	}
 	f.keyFloods[store.Key] = count
-	if len(f.keyFloods) > storeFlooderRecentCapacity {
-		var oldestKey foundation.Hash
-		oldestUntil := ^uint64(0)
-		for key, current := range f.keyFloods {
-			if current.until <= now {
-				delete(f.keyFloods, key)
-				continue
+	if newWindow {
+		for f.keyFloodsLen > 0 {
+			front := f.keyFloodsRing[f.keyFloodsHead]
+			if front.until > now {
+				break
 			}
-			if current.until < oldestUntil {
-				oldestKey, oldestUntil = key, current.until
+			if cur, ok := f.keyFloods[front.key]; ok && cur.until == front.until {
+				delete(f.keyFloods, front.key)
+			}
+			f.keyFloodsHead = (f.keyFloodsHead + 1) % len(f.keyFloodsRing)
+			f.keyFloodsLen--
+		}
+		for len(f.keyFloods) > storeFlooderRecentCapacity && f.keyFloodsLen > 0 {
+			front := f.keyFloodsRing[f.keyFloodsHead]
+			f.keyFloodsHead = (f.keyFloodsHead + 1) % len(f.keyFloodsRing)
+			f.keyFloodsLen--
+			if cur, ok := f.keyFloods[front.key]; ok && cur.until == front.until {
+				delete(f.keyFloods, front.key)
 			}
 		}
-		if len(f.keyFloods) > storeFlooderRecentCapacity {
-			delete(f.keyFloods, oldestKey)
+		if f.keyFloodsLen == len(f.keyFloodsRing) {
+			f.keyFloodsHead = (f.keyFloodsHead + 1) % len(f.keyFloodsRing)
+			f.keyFloodsLen--
 		}
+		kTail := (f.keyFloodsHead + f.keyFloodsLen) % len(f.keyFloodsRing)
+		f.keyFloodsRing[kTail] = storeFloodKeyEntry{key: store.Key, until: count.until}
+		f.keyFloodsLen++
 	}
 	return count.count <= storeFlooderMaxFloodsPerKey
 }
 
 func (f *StoreFlooder) floodCandidates(store foundation.I2NPDatabaseStoreMessage, now uint64) []RouterRef {
-	current := f.database.FloodTargetsAt(make([]RouterRef, storeFlooderTargetSnapshot), store.Key, now)
-	candidates := append(make([]RouterRef, 0, len(current)+storeFlooderNextTargets), current...)
+	if cap(f.candidateBuf) < storeFlooderTargetSnapshot+storeFlooderNextTargets {
+		f.candidateBuf = make([]RouterRef, storeFlooderTargetSnapshot+storeFlooderNextTargets)
+	}
+	clear(f.candidateBuf[:cap(f.candidateBuf)])
+	current := f.database.FloodTargetsAt(f.candidateBuf[:0:storeFlooderTargetSnapshot], store.Key, now)
+	candidates := f.candidateBuf[:len(current)]
 	if !storeNeedsNextRoutingKey(store, now) {
 		return candidates
 	}
 	until := timeUntilUTCMidnight(now)
-	next := f.database.FloodTargetsAt(make([]RouterRef, storeFlooderNextTargets), store.Key, saturatingAdd(now, until+1))
+	var nextBuf [storeFlooderNextTargets]RouterRef
+	next := f.database.FloodTargetsAt(nextBuf[:0], store.Key, saturatingAdd(now, until+1))
 	for _, candidate := range next {
 		duplicate := false
-		for _, current := range candidates {
-			if current.Hash == candidate.Hash {
+		for _, cur := range candidates {
+			if cur.Hash == candidate.Hash {
 				duplicate = true
 				break
 			}
@@ -383,6 +452,11 @@ func (f *StoreFlooder) Close() error {
 		f.drain()
 		clear(f.recent)
 		clear(f.keyFloods)
+		clear(f.recentRing)
+		clear(f.keyFloodsRing)
+		clear(f.candidateBuf)
+		f.recentHead, f.recentLen = 0, 0
+		f.keyFloodsHead, f.keyFloodsLen = 0, 0
 		if !started {
 			close(f.done)
 		}

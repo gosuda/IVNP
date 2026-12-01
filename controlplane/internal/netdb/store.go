@@ -18,49 +18,34 @@ func (d *Database) StoredPublishedLeaseSet(key foundation.Hash, now uint64) (fou
 
 func (d *Database) storedLeaseSet(key foundation.Hash, now uint64, publishedOnly bool) (foundation.I2NPStoreType, []byte, bool) {
 	d.leasesMu.RLock()
-	entry, ok := d.leases[key]
-	unavailable := !ok
-	if publishedOnly {
-		unavailable = unavailable || !entry.published || leaseEntryExpired(entry, now)
-	}
-	if unavailable {
+	slotIdx, ok := d.leases[key]
+	if !ok {
 		d.leasesMu.RUnlock()
 		return 0, nil, false
 	}
-	var data []byte
-	switch entry.typeID {
-	case foundation.I2NPStoreLeaseSet:
-		data = entry.legacy.Bytes()
-	case foundation.I2NPStoreLeaseSet2:
-		data = entry.v2.Bytes()
-	case foundation.I2NPStoreMetaLeaseSet:
-		data = entry.meta.Bytes()
-	case foundation.I2NPStoreEncryptedLeaseSet:
-		data = entry.encrypted.Bytes()
+	slot := d.leaseSlots[slotIdx]
+	if publishedOnly && (slot.flags&leaseFlagPublished == 0 || leaseSlotExpired(slot, now)) {
+		d.leasesMu.RUnlock()
+		return 0, nil, false
 	}
-	owned := append([]byte(nil), data...)
-	typeID := entry.typeID
+	wire := d.leaseWires[slotIdx]
+	typeID := slot.typeID
 	d.leasesMu.RUnlock()
-	return typeID, owned, len(owned) != 0
+	if len(wire) == 0 {
+		return 0, nil, false
+	}
+	owned := append([]byte(nil), wire...)
+	return typeID, owned, true
 }
 
-func leaseEntryExpired(entry leaseEntry, now uint64) bool {
-	var offline foundation.NetworkDatabaseOfflineSignature
-	switch entry.typeID {
-	case foundation.I2NPStoreLeaseSet2:
-		offline = entry.v2.Header.Offline
-	case foundation.I2NPStoreMetaLeaseSet:
-		offline = entry.meta.Header.Offline
-	case foundation.I2NPStoreEncryptedLeaseSet:
-		offline = entry.encrypted.Offline
-	}
+func leaseSlotExpired(slot leaseSlot, now uint64) bool {
 	// Lease clock skew tolerance must not extend signing-key authorization.
-	if offline.Present() && uint64(offline.Expires)*1000 < now {
+	if slot.flags&leaseFlagHasOffline != 0 && uint64(slot.offlineExpires)*1000 < now {
 		return true
 	}
 	cutoff := uint64(0)
 	if now > LeaseSetClockFudgeMillis {
 		cutoff = now - LeaseSetClockFudgeMillis
 	}
-	return entry.expires != 0 && entry.expires <= cutoff
+	return slot.expires != 0 && slot.expires <= cutoff
 }

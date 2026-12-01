@@ -39,25 +39,8 @@ func (s transportPeerSource) AdmitRouterInfo(info foundation.NetworkDatabaseRout
 }
 
 func (s transportPeerSource) PeerAtEndpoint(source netip.AddrPort) (foundation.Hash, bool) {
-	if !source.IsValid() {
+	if s.database == nil || !source.IsValid() {
 		return foundation.Hash{}, false
 	}
-	var matched foundation.Hash
-	found := false
-	ambiguous := false
-	s.database.Routers().Visit(func(peer controlplanenetdb.RouterRef) bool {
-		if !dataplane.RouterSSU2PeerEndpointMatches(peer.Info, source) {
-			return true
-		}
-		if found && matched != peer.Hash {
-			ambiguous = true
-			return false
-		}
-		matched, found = peer.Hash, true
-		return true
-	})
-	if ambiguous {
-		return foundation.Hash{}, false
-	}
-	return matched, found
+	return s.database.Routers().PeerAtEndpoint(source)
 }

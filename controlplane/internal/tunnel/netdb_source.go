@@ -8,9 +8,8 @@ import (
 	"encoding/binary"
 	"errors"
 	"math/bits"
-	"net/netip"
 	"slices"
-	"strconv"
+	"sync"
 	"sync/atomic"
 
 	controlplanenetdb "gosuda.org/ivnp/controlplane/internal/netdb"
@@ -22,27 +21,47 @@ var (
 	ErrNoEligiblePeers        = errors.New("tunnel: insufficient eligible netdb peers")
 )
 
+type peerDescriptorSlice struct {
+	items []controlplanenetdb.PeerDescriptor
+}
+
+var peerDescriptorSlicePool = sync.Pool{
+	New: func() any {
+		return new(peerDescriptorSlice)
+	},
+}
+
+type hopCandidateSlice struct {
+	items []hopCandidate
+}
+
+var hopCandidateSlicePool = sync.Pool{
+	New: func() any {
+		return new(hopCandidateSlice)
+	},
+}
+
 // NetDBOutboundBuildSourceConfig supplies deterministic control-plane inputs
 // for selecting an outbound build path from already verified netdb entries.
 type NetDBOutboundBuildSourceConfig struct {
 	Table          *controlplanenetdb.Table
 	Profiles       *PeerProfiles
-	LocalRouter    foundation.Hash
-	ReplyRouter    foundation.Hash
-	ReplyTunnelID  uint32
-	Hops           int
-	ZeroHop        bool
-	CandidateLimit int
-	Lifetime       uint64
 	CircuitID      func() uint32
 	TunnelID       func() uint32
 	Target         func(nowMillis uint64) foundation.Hash
+	Eligible       func(foundation.Hash) bool
+	Connected      func(foundation.Hash) bool
+	IPRestriction  *uint8
+	Hops           int
+	CandidateLimit int
+	Lifetime       uint64
+	LocalRouter    foundation.Hash
+	ReplyRouter    foundation.Hash
 	// SelectionKey overrides the pool-persistent Java random key. Zero generates
 	// one when the source is constructed.
 	SelectionKey           foundation.Hash
-	Eligible               func(foundation.Hash) bool
-	Connected              func(foundation.Hash) bool
-	IPRestriction          *uint8
+	ReplyTunnelID          uint32
+	ZeroHop                bool
 	Exploratory            bool
 	AllowUnknownTransports bool
 }
@@ -53,21 +72,21 @@ type NetDBOutboundBuildSourceConfig struct {
 type NetDBOutboundBuildSource struct {
 	table                  *controlplanenetdb.Table
 	profiles               *PeerProfiles
-	local                  foundation.Hash
-	replyRouter            foundation.Hash
-	replyTunnelID          uint32
-	hops                   int
-	zeroHop                bool
-	candidateLimit         int
-	lifetime               uint64
 	circuitID              func() uint32
 	tunnelID               func() uint32
 	target                 func(uint64) foundation.Hash
-	selectionKey           foundation.Hash
-	targetSeq              atomic.Uint64
 	eligible               func(foundation.Hash) bool
 	connected              func(foundation.Hash) bool
+	hops                   int
+	candidateLimit         int
+	lifetime               uint64
+	targetSeq              atomic.Uint64
+	local                  foundation.Hash
+	replyRouter            foundation.Hash
+	selectionKey           foundation.Hash
+	replyTunnelID          uint32
 	ipRestriction          uint8
+	zeroHop                bool
 	exploratory            bool
 	allowUnknownTransports bool
 }
@@ -144,12 +163,21 @@ func (s *NetDBOutboundBuildSource) NextOutboundForReply(ctx context.Context, now
 	if err != nil {
 		return OutboundBuild{}, err
 	}
-	_, candidates := s.table.Snapshot()
-	sortCandidatesCanonical(candidates)
+	descsBuf := peerDescriptorSlicePool.Get().(*peerDescriptorSlice)
+	descsBuf.items = descsBuf.items[:0]
+	defer func() {
+		descsBuf.items = descsBuf.items[:0]
+		peerDescriptorSlicePool.Put(descsBuf)
+	}()
+	s.table.VisitPeerDescriptors(func(desc controlplanenetdb.PeerDescriptor) bool {
+		descsBuf.items = append(descsBuf.items, desc)
+		return true
+	})
+	sortDescriptorsCanonical(descsBuf.items)
 	random := newSelectionRandom(target)
 	var endpointMask tunnelTransportMask
-	if reply, ok := s.table.Get(route.Gateway); ok {
-		endpointMask = tunnelPeerTransportMask(reply.Info)
+	if reply, ok := s.table.PeerDescriptor(route.Gateway); ok {
+		endpointMask = tunnelTransportMask(reply.TunnelTransports)
 	}
 	policy := peerSelectionPolicy{
 		direction: Outbound, exploratory: s.exploratory, directFirst: true,
@@ -157,7 +185,7 @@ func (s *NetDBOutboundBuildSource) NextOutboundForReply(ctx context.Context, now
 		random: random, selectionKey: s.selectionKey, candidateLimit: s.candidateLimit, ipRestriction: s.ipRestriction,
 		allowUnknownTransports: s.allowUnknownTransports,
 	}
-	hops := selectDiverseHops(candidates, s.profiles, s.local, route.Gateway, s.hops, nowMillis, policy)
+	hops := selectDiverseHops(s.table, descsBuf.items, s.profiles, s.local, route.Gateway, s.hops, nowMillis, policy)
 	if len(hops) < s.hops {
 		return OutboundBuild{}, ErrNoEligiblePeers
 	}
@@ -254,8 +282,8 @@ func (r *selectionRandom) oneIn(divisor uint64) bool {
 	return r != nil && divisor != 0 && r.nextUint64()%divisor == 0
 }
 
-func sortCandidatesCanonical(candidates []controlplanenetdb.RouterRef) {
-	slices.SortFunc(candidates, func(left, right controlplanenetdb.RouterRef) int {
+func sortDescriptorsCanonical(descs []controlplanenetdb.PeerDescriptor) {
+	slices.SortFunc(descs, func(left, right controlplanenetdb.PeerDescriptor) int {
 		return bytes.Compare(left.Hash[:], right.Hash[:])
 	})
 }
@@ -342,20 +370,20 @@ type InboundBuildSource interface {
 type NetDBInboundBuildSourceConfig struct {
 	Table          *controlplanenetdb.Table
 	Profiles       *PeerProfiles
-	LocalRouter    foundation.Hash
-	Hops           int
-	ZeroHop        bool
-	CandidateLimit int
-	Lifetime       uint64
 	CircuitID      func() uint32
 	TunnelID       func() uint32
 	Target         func(nowMillis uint64) foundation.Hash
+	Eligible       func(foundation.Hash) bool
+	Connected      func(foundation.Hash) bool
+	IPRestriction  *uint8
+	Hops           int
+	CandidateLimit int
+	Lifetime       uint64
+	LocalRouter    foundation.Hash
 	// SelectionKey overrides the pool-persistent Java random key. Zero generates
 	// one when the source is constructed.
 	SelectionKey           foundation.Hash
-	Eligible               func(foundation.Hash) bool
-	Connected              func(foundation.Hash) bool
-	IPRestriction          *uint8
+	ZeroHop                bool
 	Exploratory            bool
 	AllowUnknownTransports bool
 }
@@ -365,19 +393,19 @@ type NetDBInboundBuildSourceConfig struct {
 type NetDBInboundBuildSource struct {
 	table                  *controlplanenetdb.Table
 	profiles               *PeerProfiles
-	local                  foundation.Hash
-	hops                   int
-	zeroHop                bool
-	candidateLimit         int
-	lifetime               uint64
 	circuitID              func() uint32
 	tunnelID               func() uint32
 	target                 func(uint64) foundation.Hash
-	selectionKey           foundation.Hash
-	targetSeq              atomic.Uint64
 	eligible               func(foundation.Hash) bool
 	connected              func(foundation.Hash) bool
+	hops                   int
+	candidateLimit         int
+	lifetime               uint64
+	targetSeq              atomic.Uint64
+	local                  foundation.Hash
+	selectionKey           foundation.Hash
 	ipRestriction          uint8
+	zeroHop                bool
 	exploratory            bool
 	allowUnknownTransports bool
 }
@@ -437,8 +465,17 @@ func (s *NetDBInboundBuildSource) NextInbound(ctx context.Context, nowMillis uin
 	if err != nil {
 		return InboundBuild{}, err
 	}
-	_, candidates := s.table.Snapshot()
-	sortCandidatesCanonical(candidates)
+	descsBuf := peerDescriptorSlicePool.Get().(*peerDescriptorSlice)
+	descsBuf.items = descsBuf.items[:0]
+	defer func() {
+		descsBuf.items = descsBuf.items[:0]
+		peerDescriptorSlicePool.Put(descsBuf)
+	}()
+	s.table.VisitPeerDescriptors(func(desc controlplanenetdb.PeerDescriptor) bool {
+		descsBuf.items = append(descsBuf.items, desc)
+		return true
+	})
+	sortDescriptorsCanonical(descsBuf.items)
 	random := newSelectionRandom(target)
 	policy := peerSelectionPolicy{
 		direction: Inbound, exploratory: s.exploratory, directFirst: outboundTunnelID == 0,
@@ -446,7 +483,7 @@ func (s *NetDBInboundBuildSource) NextInbound(ctx context.Context, nowMillis uin
 		candidateLimit: s.candidateLimit, ipRestriction: s.ipRestriction,
 		allowUnknownTransports: s.allowUnknownTransports,
 	}
-	hops := selectDiverseHops(candidates, s.profiles, s.local, foundation.Hash{}, s.hops, nowMillis, policy)
+	hops := selectDiverseHops(s.table, descsBuf.items, s.profiles, s.local, foundation.Hash{}, s.hops, nowMillis, policy)
 	if len(hops) < s.hops {
 		return InboundBuild{}, ErrNoEligiblePeers
 	}
@@ -514,28 +551,32 @@ func x25519StaticKey(info foundation.NetworkDatabaseRouterInfo) ([32]byte, bool)
 type tunnelTransportMask uint8
 
 const (
-	tunnelNTCP2V4 tunnelTransportMask = 1 << iota
-	tunnelNTCP2V6
-	tunnelSSU2V4
-	tunnelSSU2V6
-	tunnelVTLSV4
-	tunnelVTLSV6
-	tunnelVQUICV4
-	tunnelVQUICV6
+	tunnelNTCP2V4 = tunnelTransportMask(controlplanenetdb.TunnelTransportNTCP2V4)
+	tunnelNTCP2V6 = tunnelTransportMask(controlplanenetdb.TunnelTransportNTCP2V6)
+	tunnelSSU2V4  = tunnelTransportMask(controlplanenetdb.TunnelTransportSSU2V4)
+	tunnelSSU2V6  = tunnelTransportMask(controlplanenetdb.TunnelTransportSSU2V6)
+	tunnelVTLSV4  = tunnelTransportMask(controlplanenetdb.TunnelTransportVTLSV4)
+	tunnelVTLSV6  = tunnelTransportMask(controlplanenetdb.TunnelTransportVTLSV6)
+	tunnelVQUICV4 = tunnelTransportMask(controlplanenetdb.TunnelTransportVQUICV4)
+	tunnelVQUICV6 = tunnelTransportMask(controlplanenetdb.TunnelTransportVQUICV6)
 )
 
 const allPeerTiers = ^uint8(0)
 
+// hopCandidate is a pointer-free (noscan) selection entry populated directly
+// from precomputed NetDB PeerDescriptors with zero wire parsing or heap allocs.
 type hopCandidate struct {
 	hop            ShortBuildHop
-	info           foundation.NetworkDatabaseRouterInfo
-	family         string
-	v4             [][4]byte
-	v6             [][16]byte
-	ports          []uint16
-	transports     tunnelTransportMask
+	familyHash     uint64
 	membership     uint64
 	order          uint64
+	v4             [2][4]byte
+	v6             [2][8]byte
+	ports          [4]uint16
+	v4Count        uint8
+	v6Count        uint8
+	portCount      uint8
+	transports     tunnelTransportMask
 	tier           uint8
 	subTier        uint8
 	reachable      bool
@@ -571,18 +612,18 @@ func sortMembershipCandidates(candidates []hopCandidate) {
 }
 
 type peerSelectionPolicy struct {
+	eligible               func(foundation.Hash) bool
+	connected              func(foundation.Hash) bool
+	random                 *selectionRandom
+	candidateLimit         int
+	selectionKey           foundation.Hash
 	direction              Direction
+	endpointMask           tunnelTransportMask
+	ipRestriction          uint8
 	exploratory            bool
 	directFirst            bool
 	allowUnknownTransports bool
 	relaxSubTier           bool
-	eligible               func(foundation.Hash) bool
-	connected              func(foundation.Hash) bool
-	endpointMask           tunnelTransportMask
-	random                 *selectionRandom
-	selectionKey           foundation.Hash
-	candidateLimit         int
-	ipRestriction          uint8
 }
 
 // selectDiverseHops applies Java's keyed subtiers and ordering while keeping
@@ -590,71 +631,84 @@ type peerSelectionPolicy struct {
 // then signed router-family conflicts, then client subtier partitioning and
 // outbound reply-gateway exclusion when a small mesh cannot otherwise fill the
 // requested path.
-func selectDiverseHops(refs []controlplanenetdb.RouterRef, profiles *PeerProfiles, local, excluded foundation.Hash, wanted int, nowMillis uint64, policy peerSelectionPolicy) []ShortBuildHop {
-	if hops := selectDiverseHopsWithExcluded(refs, profiles, local, excluded, wanted, nowMillis, policy); len(hops) == wanted || excluded == (foundation.Hash{}) {
+func selectDiverseHops(table *controlplanenetdb.Table, descs []controlplanenetdb.PeerDescriptor, profiles *PeerProfiles, local, excluded foundation.Hash, wanted int, nowMillis uint64, policy peerSelectionPolicy) []ShortBuildHop {
+	if hops := selectDiverseHopsWithExcluded(table, descs, profiles, local, excluded, wanted, nowMillis, policy); len(hops) == wanted || excluded == (foundation.Hash{}) {
 		return hops
 	}
-	return selectDiverseHopsWithExcluded(refs, profiles, local, foundation.Hash{}, wanted, nowMillis, policy)
+	return selectDiverseHopsWithExcluded(table, descs, profiles, local, foundation.Hash{}, wanted, nowMillis, policy)
 }
 
-func selectDiverseHopsWithExcluded(refs []controlplanenetdb.RouterRef, profiles *PeerProfiles, local, excluded foundation.Hash, wanted int, nowMillis uint64, policy peerSelectionPolicy) []ShortBuildHop {
+func selectDiverseHopsWithExcluded(table *controlplanenetdb.Table, descs []controlplanenetdb.PeerDescriptor, profiles *PeerProfiles, local, excluded foundation.Hash, wanted int, nowMillis uint64, policy peerSelectionPolicy) []ShortBuildHop {
 	selectionKeys := newJavaPeerSelectionKeys(policy.selectionKey)
+	candBuf := hopCandidateSlicePool.Get().(*hopCandidateSlice)
+	defer func() {
+		candBuf.items = candBuf.items[:0]
+		hopCandidateSlicePool.Put(candBuf)
+	}()
+
 	type candidateCollectionSpec struct {
 		allowFloodfill   bool
 		allowReseedFresh bool
 		ignoreCooldown   bool
 	}
 	collectCandidates := func(spec candidateCollectionSpec) []hopCandidate {
-		candidates := make([]hopCandidate, 0, len(refs))
-		for _, ref := range refs {
-			caps, allowed := tunnelPeerCapabilitiesAllowedWithDecisions(
-				ref.Info,
+		candidates := candBuf.items[:0]
+		for i := range descs {
+			desc := &descs[i]
+			reachable, highCapacity, allowed := desc.TunnelCapabilitiesAllowed(
 				policy.exploratory,
 				policy.random.oneIn(4),
 				spec.allowFloodfill || policy.random.oneIn(4),
 				policy.random.oneIn(4),
 			)
-			if ref.Hash == local || ref.Hash == excluded || !allowed {
+			if desc.Hash == local || desc.Hash == excluded || !allowed {
 				continue
 			}
 			// A live authenticated session is fresher reachability evidence than
 			// recorded transport failure history, while repeated tunnel-build
 			// rejections still quarantine the peer until cooldown recovery.
-			connected := policy.connected != nil && policy.connected(ref.Hash)
+			connected := policy.connected != nil && policy.connected(desc.Hash)
 			if !spec.ignoreCooldown {
 				if connected {
-					if !profiles.BuildEligibleAt(ref.Hash, nowMillis) {
+					if !profiles.BuildEligibleAt(desc.Hash, nowMillis) {
 						continue
 					}
-				} else if !profiles.EligibleAt(ref.Hash, nowMillis) {
+				} else if !profiles.EligibleAt(desc.Hash, nowMillis) {
 					continue
 				}
 			}
-			if err := controlplanenetdb.RouterInfoFresh(ref.Info, nowMillis); err != nil {
-				if !spec.allowReseedFresh || controlplanenetdb.ReseedRouterInfoFresh(ref.Info, nowMillis) != nil {
+			if err := controlplanenetdb.RouterInfoPublishedFresh(desc.Published, nowMillis); err != nil {
+				if !spec.allowReseedFresh || controlplanenetdb.ReseedRouterInfoPublishedFresh(desc.Published, nowMillis) != nil {
 					continue
 				}
 			}
-			key, ok := x25519StaticKey(ref.Info)
-			if !ok {
+			if !desc.HasX25519Key() {
 				continue
 			}
-			transports := tunnelPeerTransportMask(ref.Info)
+			transports := tunnelTransportMask(desc.TunnelTransports)
 			if transports == 0 && !policy.allowUnknownTransports {
 				continue
 			}
 			candidates = append(candidates, hopCandidate{
-				hop:          ShortBuildHop{Router: ref.Hash, StaticKey: key},
-				info:         ref.Info,
+				hop:          ShortBuildHop{Router: desc.Hash},
+				familyHash:   desc.FamilyHash,
+				v4:           desc.IPv4,
+				v6:           desc.IPv6,
+				ports:        desc.Ports,
+				v4Count:      desc.IPv4Count,
+				v6Count:      desc.IPv6Count,
+				portCount:    desc.PortCount,
 				transports:   transports,
 				membership:   policy.random.nextUint64(),
-				reachable:    caps.reachable,
-				highCapacity: caps.highCapacity,
+				reachable:    reachable,
+				highCapacity: highCapacity,
 				connected:    connected,
 			})
 		}
+		candBuf.items = candidates
 		return candidates
 	}
+	var selectedStorage [foundation.I2NPMaxVariableBuildRecords]hopCandidate
 	selectFromSpec := func(spec candidateCollectionSpec) ([]hopCandidate, peerSelectionPolicy) {
 		candidates := collectCandidates(spec)
 		if len(candidates) < wanted {
@@ -666,16 +720,14 @@ func selectDiverseHopsWithExcluded(refs []controlplanenetdb.RouterRef, profiles 
 		}
 		for index := range candidates {
 			candidate := &candidates[index]
-			candidate.family, candidate.v4, candidate.v6, candidate.ports = routerMetadata(candidate.info)
 			candidate.order = selectionKeys.order(candidate.hop.Router)
 			candidate.tier = profiles.selectionTier(candidate.hop.Router, candidate.highCapacity, policy.exploratory)
 			candidate.subTier = selectionKeys.subTier(candidate.hop.Router)
 			candidate.directEligible = policy.eligible == nil || candidate.connected || policy.eligible(candidate.hop.Router)
 			candidate.flagsCached = true
-			candidate.info = foundation.NetworkDatabaseRouterInfo{}
 		}
 		runSelection := func(activePolicy peerSelectionPolicy) []hopCandidate {
-			selected := make([]hopCandidate, 0, wanted)
+			selected := selectedStorage[:0]
 			for relaxation := range 3 {
 				for len(selected) < wanted {
 					choice := selectDiverseHop(candidates, selected, wanted, relaxation, activePolicy)
@@ -720,8 +772,10 @@ func selectDiverseHopsWithExcluded(refs []controlplanenetdb.RouterRef, profiles 
 	if len(selected) < wanted {
 		return nil
 	}
+	var reorderedStorage [foundation.I2NPMaxVariableBuildRecords]hopCandidate
 	if policy.exploratory {
-		reordered := slices.Clone(selected)
+		reordered := reorderedStorage[:len(selected)]
+		copy(reordered, selected)
 		sortHopCandidates(reordered)
 		slices.Reverse(reordered)
 		compatible := true
@@ -735,7 +789,8 @@ func selectDiverseHopsWithExcluded(refs []controlplanenetdb.RouterRef, profiles 
 			selected = reordered
 		}
 	} else if len(selected) > 3 {
-		reordered := slices.Clone(selected)
+		reordered := reorderedStorage[:len(selected)]
+		copy(reordered, selected)
 		middle := reordered[1 : len(reordered)-1]
 		sortHopCandidates(middle)
 		slices.Reverse(middle)
@@ -752,10 +807,21 @@ func selectDiverseHopsWithExcluded(refs []controlplanenetdb.RouterRef, profiles 
 	}
 	hops := make([]ShortBuildHop, len(selected))
 	for index := range selected {
-		hops[index] = selected[index].hop
+		hop := selected[index].hop
+		ref, ok := table.Get(hop.Router)
+		if !ok {
+			return nil
+		}
+		key, ok := x25519StaticKey(ref.Info)
+		if !ok {
+			return nil
+		}
+		hop.StaticKey = key
+		hops[index] = hop
 	}
 	return hops
 }
+
 func selectDiverseHop(candidates, selected []hopCandidate, wanted, relaxation int, policy peerSelectionPolicy) int {
 	if policy.exploratory {
 		highCapacityTarget := max(0, wanted-2)
@@ -917,194 +983,13 @@ func tunnelPeerCapabilitiesAllowed(info foundation.NetworkDatabaseRouterInfo, ex
 }
 
 func tunnelPeerCapabilitiesAllowedWithDecisions(info foundation.NetworkDatabaseRouterInfo, exploratory, allowCongested, allowFloodfill, allowUnreachable bool) (tunnelPeerCapabilities, bool) {
-	if info.Identity.SigningKeyType() == foundation.SigningDSASHA1 {
-		return tunnelPeerCapabilities{}, false
-	}
-	version, caps, ok := tunnelPeerMetadata(info)
-	if !ok {
-		return tunnelPeerCapabilities{}, false
-	}
-	result, hasCapacity, floodfill, unreachable, allowed := parseTunnelPeerCapabilities(caps, allowCongested)
-	invalidCapacity := !allowed || !hasCapacity
-	conflictingReachability := floodfill && unreachable
-	if invalidCapacity || conflictingReachability {
-		return tunnelPeerCapabilities{}, false
-	}
-	if exploratory && floodfill && !allowFloodfill {
-		return tunnelPeerCapabilities{}, false
-	}
-	if unreachable && (!exploratory || !allowUnreachable) {
-		return tunnelPeerCapabilities{}, false
-	}
-	return result, i2pVersionAtLeast(version, 0, 9, 62)
-}
-
-func tunnelPeerMetadata(info foundation.NetworkDatabaseRouterInfo) (version, caps []byte, ok bool) {
-	options := info.Options.Iterator()
-	for {
-		key, value, next, err := options.Next()
-		if err != nil {
-			return nil, nil, false
-		}
-		if !next {
-			return version, caps, true
-		}
-		if bytes.Equal(key, []byte("router.version")) {
-			version = value
-		}
-		if bytes.Equal(key, []byte("caps")) {
-			caps = value
-		}
-	}
-}
-
-func parseTunnelPeerCapabilities(caps []byte, allowRestricted bool) (result tunnelPeerCapabilities, hasCapacity, floodfill, unreachable, allowed bool) {
-	for _, capability := range caps {
-		if capability == 'K' || capability == 'G' {
-			return tunnelPeerCapabilities{}, false, false, false, false
-		}
-		if capability == 'E' && !allowRestricted {
-			return tunnelPeerCapabilities{}, false, false, false, false
-		}
-		switch capability {
-		case 'f':
-			floodfill = true
-		case 'R':
-			result.reachable = true
-		case 'U':
-			unreachable = true
-		case 'O', 'P', 'X':
-			result.highCapacity = true
-		}
-		if capability != 'f' && capability != 'R' && capability != 'U' {
-			hasCapacity = true
-		}
-	}
-	return result, hasCapacity, floodfill, unreachable, true
-}
-
-func i2pVersionAtLeast(version []byte, major, minor, patch uint64) bool {
-	minimum := [...]uint64{major, minor, patch}
-	offset := 0
-	for component, required := range minimum {
-		if offset >= len(version) || version[offset] < '0' || version[offset] > '9' {
-			return false
-		}
-		var current uint64
-		for offset < len(version) && version[offset] >= '0' && version[offset] <= '9' {
-			current = current*10 + uint64(version[offset]-'0')
-			offset++
-		}
-		if current != required {
-			return current > required
-		}
-		if component < len(minimum)-1 {
-			if offset >= len(version) || version[offset] != '.' {
-				return false
-			}
-			offset++
-		}
-	}
-	return true
+	desc := controlplanenetdb.ComputePeerDescriptor(info)
+	reachable, highCapacity, allowed := desc.TunnelCapabilitiesAllowed(exploratory, allowCongested, allowFloodfill, allowUnreachable)
+	return tunnelPeerCapabilities{reachable: reachable, highCapacity: highCapacity}, allowed
 }
 
 func tunnelPeerTransportMask(info foundation.NetworkDatabaseRouterInfo) tunnelTransportMask {
-	var mask tunnelTransportMask
-	isPublicNet := routerInfoIsPublicNetwork(info)
-	addresses := info.Addresses()
-	for {
-		address, ok, err := addresses.Next()
-		if err != nil || !ok {
-			return mask
-		}
-		var host, caps, version []byte
-		options := address.Options.Iterator()
-		for {
-			key, value, optionOK, optionErr := options.Next()
-			if optionErr != nil || !optionOK {
-				break
-			}
-			switch {
-			case bytes.Equal(key, []byte("host")):
-				host = value
-			case bytes.Equal(key, []byte("caps")):
-				caps = value
-			case bytes.Equal(key, []byte("v")):
-				version = value
-			}
-		}
-		v4, v6 := tunnelAddressFamilies(host, caps)
-		switch {
-		case bytes.Equal(address.TransportStyle, []byte("NTCP2")):
-			if v4 {
-				mask |= tunnelNTCP2V4
-			}
-			if v6 {
-				mask |= tunnelNTCP2V6
-			}
-		case (bytes.Equal(address.TransportStyle, []byte("SSU2")) || bytes.Equal(address.TransportStyle, []byte("SSU"))) &&
-			supportsVersionByte(version, '2'):
-			if v4 {
-				mask |= tunnelSSU2V4
-			}
-			if v6 {
-				mask |= tunnelSSU2V6
-			}
-		case !isPublicNet && bytes.Equal(address.TransportStyle, []byte("VTLS")) && supportsVersionByte(version, '1'):
-			if v4 {
-				mask |= tunnelVTLSV4
-			}
-			if v6 {
-				mask |= tunnelVTLSV6
-			}
-		case !isPublicNet && bytes.Equal(address.TransportStyle, []byte("VQUIC")) && supportsVersionByte(version, '1'):
-			if v4 {
-				mask |= tunnelVQUICV4
-			}
-			if v6 {
-				mask |= tunnelVQUICV6
-			}
-		}
-	}
-}
-
-func routerInfoIsPublicNetwork(info foundation.NetworkDatabaseRouterInfo) bool {
-	options := info.Options.Iterator()
-	for {
-		key, value, ok, err := options.Next()
-		if err != nil || !ok {
-			return false
-		}
-		if bytes.Equal(key, []byte("netId")) {
-			return bytes.Equal(value, []byte("2"))
-		}
-	}
-}
-
-func supportsVersionByte(version []byte, want byte) bool {
-	for len(version) != 0 {
-		token := version
-		if comma := bytes.IndexByte(version, ','); comma >= 0 {
-			token = version[:comma]
-			version = version[comma+1:]
-		} else {
-			version = nil
-		}
-		if len(token) == 1 && token[0] == want {
-			return true
-		}
-	}
-	return false
-}
-
-func tunnelAddressFamilies(host, caps []byte) (v4, v6 bool) {
-	if len(host) != 0 {
-		if bytes.IndexByte(host, ':') >= 0 {
-			return false, true
-		}
-		return true, false
-	}
-	return bytes.IndexByte(caps, '4') >= 0, bytes.IndexByte(caps, '6') >= 0
+	return tunnelTransportMask(controlplanenetdb.ComputePeerDescriptor(info).TunnelTransports)
 }
 
 func selectedContains(selected []hopCandidate, hash foundation.Hash) bool {
@@ -1117,11 +1002,11 @@ func selectedContains(selected []hopCandidate, hash foundation.Hash) bool {
 }
 
 func familyConflict(selected []hopCandidate, candidate hopCandidate) bool {
-	if candidate.family == "" {
+	if candidate.familyHash == 0 {
 		return false
 	}
-	for _, current := range selected {
-		if current.family == candidate.family {
+	for i := range selected {
+		if selected[i].familyHash == candidate.familyHash {
 			return true
 		}
 	}
@@ -1134,76 +1019,32 @@ func prefixConflict(selected []hopCandidate, candidate hopCandidate, restriction
 	}
 	v4Bytes := int(restriction)
 	v6Bytes := int(restriction) * 2
-	for _, current := range selected {
-		for _, port := range candidate.ports {
-			if slices.Contains(current.ports, port) {
-				return true
-			}
-		}
-		for _, address := range candidate.v4 {
-			for _, selectedAddress := range current.v4 {
-				if bytes.Equal(address[:v4Bytes], selectedAddress[:v4Bytes]) {
+	for i := range selected {
+		current := &selected[i]
+		for pi := range candidate.portCount {
+			port := candidate.ports[pi]
+			for cj := range current.portCount {
+				if current.ports[cj] == port {
 					return true
 				}
 			}
 		}
-		for _, address := range candidate.v6 {
-			for _, selectedAddress := range current.v6 {
-				if bytes.Equal(address[:v6Bytes], selectedAddress[:v6Bytes]) {
+		for vi := range candidate.v4Count {
+			addr := candidate.v4[vi]
+			for cj := range current.v4Count {
+				if bytes.Equal(addr[:v4Bytes], current.v4[cj][:v4Bytes]) {
+					return true
+				}
+			}
+		}
+		for vi := range candidate.v6Count {
+			addr := candidate.v6[vi]
+			for cj := range current.v6Count {
+				if bytes.Equal(addr[:v6Bytes], current.v6[cj][:v6Bytes]) {
 					return true
 				}
 			}
 		}
 	}
 	return false
-}
-
-func routerMetadata(info foundation.NetworkDatabaseRouterInfo) (string, [][4]byte, [][16]byte, []uint16) {
-	var family string
-	options := info.Options.Iterator()
-	for {
-		key, value, ok, err := options.Next()
-		if err != nil || !ok {
-			break
-		}
-		if bytes.Equal(key, []byte("family")) {
-			family = string(value)
-			break
-		}
-	}
-	var v4 [][4]byte
-	var v6 [][16]byte
-	var ports []uint16
-	addresses := info.Addresses()
-	for {
-		address, ok, err := addresses.Next()
-		if err != nil || !ok {
-			break
-		}
-		var host string
-		var port uint64
-		options := address.Options.Iterator()
-		for {
-			key, value, ok, err := options.Next()
-			if err != nil || !ok {
-				break
-			}
-			switch {
-			case bytes.Equal(key, []byte("host")):
-				host = string(value)
-			case bytes.Equal(key, []byte("port")):
-				port, _ = strconv.ParseUint(string(value), 10, 16)
-			}
-		}
-		ip, err := netip.ParseAddr(host)
-		if err == nil && ip.Is4() {
-			v4 = append(v4, ip.As4())
-		} else if err == nil && ip.Is6() {
-			v6 = append(v6, ip.As16())
-		}
-		if port != 0 {
-			ports = append(ports, uint16(port))
-		}
-	}
-	return family, v4, v6, ports
 }

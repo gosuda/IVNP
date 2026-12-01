@@ -172,10 +172,7 @@ func requestTestHash(value byte) foundation.Hash {
 }
 
 func addRequestTestFloodfill(database *Database, hash foundation.Hash) {
-	table := database.Routers()
-	table.mu.Lock()
-	table.routers[hash] = routerEntry{floodfill: true}
-	table.mu.Unlock()
+	database.Routers().putSyntheticForTest(hash, 0, true)
 }
 
 func TestBuildDatabaseLookupPayloads(t *testing.T) {

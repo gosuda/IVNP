@@ -100,3 +100,88 @@ func TestReseedRouterInfoFreshUsesBoundedStandardWindow(t *testing.T) {
 		t.Fatalf("transport freshness was weakened: %v", err)
 	}
 }
+
+func TestLeaseSlotsReuseFreedSlotsAndReparseZeroAlloc(t *testing.T) {
+	const now = uint64(1_750_000_000_000)
+	database := NewDatabase(foundation.Hash{}, DefaultBucketCapacity)
+	database.leasesMu.Lock()
+	database.maxLeases = 4
+	database.leasesMu.Unlock()
+
+	var lastKey foundation.Hash
+	for i := range 12 {
+		dest, err := foundation.GenerateLocalDestination()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(dest.ReleaseSensitive)
+		local, err := NewLocalLeaseSet2(dest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := local.ReplaceInboundLeases([]foundation.NetworkDatabaseLease{{Gateway: foundation.Hash{byte(i + 1)}, TunnelID: uint32(i + 10), EndDate: now + 60_000}}); err != nil {
+			t.Fatal(err)
+		}
+		raw := make([]byte, foundation.NetworkDatabaseMaxLeaseSetBytes)
+		n, err := local.MarshalTo(raw, now, dest.Sign)
+		if err != nil {
+			t.Fatal(err)
+		}
+		store := foundation.I2NPDatabaseStoreMessage{Key: dest.Hash(), Type: foundation.I2NPStoreLeaseSet2, Data: raw[:n]}
+		if err := database.HandleDatabaseStore(store, false, now); err != nil {
+			t.Fatal(err)
+		}
+		lastKey = dest.Hash()
+	}
+
+	database.leasesMu.RLock()
+	slotLen := len(database.leaseSlots)
+	leaseLen := len(database.leases)
+	database.leasesMu.RUnlock()
+	if leaseLen != 4 || slotLen != 4 {
+		t.Fatalf("leaseLen=%d slotLen=%d, want 4/4 via slot free list", leaseLen, slotLen)
+	}
+	if ls2, ok := database.LeaseSet2(lastKey); !ok || ls2.Hash() != lastKey {
+		t.Fatalf("LeaseSet2(%x) = (%v, %t)", lastKey[:4], ls2.Hash(), ok)
+	}
+	if allocs := testing.AllocsPerRun(50, func() {
+		if _, ok := database.LeaseSet2(lastKey); !ok {
+			t.Fatal("missing LeaseSet2")
+		}
+	}); allocs != 0 {
+		t.Fatalf("LeaseSet2() allocs = %v, want 0", allocs)
+	}
+}
+
+func BenchmarkDatabaseGetLeaseSet2(b *testing.B) {
+	const now = uint64(1_750_000_000_000)
+	database := NewDatabase(foundation.Hash{}, DefaultBucketCapacity)
+	dest, err := foundation.GenerateLocalDestination()
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer dest.ReleaseSensitive()
+	local, err := NewLocalLeaseSet2(dest)
+	if err != nil {
+		b.Fatal(err)
+	}
+	if err := local.ReplaceInboundLeases([]foundation.NetworkDatabaseLease{{Gateway: foundation.Hash{1}, TunnelID: 10, EndDate: now + 60_000}}); err != nil {
+		b.Fatal(err)
+	}
+	raw := make([]byte, foundation.NetworkDatabaseMaxLeaseSetBytes)
+	n, err := local.MarshalTo(raw, now, dest.Sign)
+	if err != nil {
+		b.Fatal(err)
+	}
+	store := foundation.I2NPDatabaseStoreMessage{Key: dest.Hash(), Type: foundation.I2NPStoreLeaseSet2, Data: raw[:n]}
+	if err := database.HandleDatabaseStore(store, false, now); err != nil {
+		b.Fatal(err)
+	}
+	key := dest.Hash()
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, ok := database.LeaseSet2(key); !ok {
+			b.Fatal("missing LeaseSet2")
+		}
+	}
+}

@@ -240,9 +240,8 @@ type TunnelRuntimeSnapshot struct {
 //
 // Lock order: maintenanceMu -> {publishMu, changeMu}.
 type destinationRuntime struct {
-	name         string
-	local        *foundation.LocalDestination
-	tunnelPolicy destination.TunnelPoolConfig
+	name  string
+	local *foundation.LocalDestination
 	// +checklocks:maintenanceMu
 	ratchet  *dataplane.GarlicRatchetManager
 	pool     *tunnel.Pool
@@ -263,26 +262,28 @@ type destinationRuntime struct {
 	rxBandwidth *dataplane.RouterDestinationBandwidthLimiter
 	session     *dataplane.RouterDestinationSession
 	// +checklocks:maintenanceMu
-	unregister              []func()
+	unregister []func()
+	onRelease  func(*destinationRuntime)
+	now        func() uint64
+	// +checklocks:publishMu
+	publishTimer *time.Timer
+	// +checklocks:changeMu
+	changed     chan struct{}
+	requestPath destinationRequestPath
+	// +checklocks:publishMu
+	publishNext time.Time
+
+	tunnelPolicy            destination.TunnelPoolConfig
 	once                    sync.Once
 	maintenanceMu           sync.Mutex
+	publishMu               sync.Mutex
+	changeMu                sync.Mutex
 	released                atomic.Bool
-	onRelease               func(*destinationRuntime)
-	now                     func() uint64
 	maintenanceQueued       atomic.Bool
 	tunnelMaintenanceDirty  atomic.Bool
 	tunnelMaintenanceQueued atomic.Bool
 	publishDirty            atomic.Bool
 	publishQueued           atomic.Bool
-	publishMu               sync.Mutex
-	// +checklocks:publishMu
-	publishNext time.Time
-	// +checklocks:publishMu
-	publishTimer *time.Timer
-	changeMu     sync.Mutex
-	// +checklocks:changeMu
-	changed     chan struct{}
-	requestPath destinationRequestPath
 }
 
 func (r *destinationRuntime) release() {
@@ -471,10 +472,11 @@ func (r *destinationRuntime) forceReplaceRelayed() {
 
 // Controller manages the lifecycle of an embedded IVNP router and its associated local services.
 //
-// Lock order: destinationMu -> mu -> {stateMu, clientRuntimesMu}.
+// Lock order: destinationMu -> mu -> {stateMu -> netdbSaveMu, clientRuntimesMu}.
 type Controller struct {
-	config  state.ConfigurationOperating
-	stateMu sync.Mutex
+	config state.ConfigurationOperating
+	// +checklocks:mu
+	bundle state.SecureStateBundle
 	// +checklocks:stateMu
 	store *state.SecureStateStore
 	// +checklocks:stateMu
@@ -485,18 +487,12 @@ type Controller struct {
 	// +checklocks:stateMu
 	masterKeyPath  string
 	masterNetdbDir string
-	// +checklocks:stateMu
-	promoteToMaster   bool
-	lockRetryInterval time.Duration
-	promoted          atomic.Bool
-	// +checklocks:mu
-	bundle   state.SecureStateBundle
-	database *netdb.Database
-	// +checklocks:stateMu
+	database       *netdb.Database
+	// +checklocks:netdbSaveMu
 	netdbStore *netdb.RouterInfoStore
-	// +checklocks:stateMu
+	// +checklocks:netdbSaveMu
 	responderStore *netdb.ResponderProfileStore
-	// +checklocks:stateMu
+	// +checklocks:netdbSaveMu
 	ssu2TokenStore *router.SSU2TokenStore
 	ssu2TokenCache router.SSU2TokenCache
 	// +checklocks:stateMu
@@ -512,8 +508,7 @@ type Controller struct {
 	logger         *slog.Logger
 	clock          dataplane.RouterClock
 	// +checklocks:mu
-	admitPeer dataplane.RouterPeerAdmissionFunc
-
+	admitPeer      dataplane.RouterPeerAdmissionFunc
 	service        *dataplane.RouterService
 	tunnels        *dataplane.TunnelRuntime
 	pool           *tunnel.Pool
@@ -532,14 +527,11 @@ type Controller struct {
 	destinationFactory     *destinationRuntimeFactory
 	releaseRouterInfoSeeds func()
 	closeNativeTransports  func() error
-	maintenanceWG          sync.WaitGroup
 	buildReplies           *destinationBuildReplyRegistry
 	requestHandlers        *destinationRequestRegistry
 	destinationPublishers  *destinationPublisherRegistry
 	// +checklocks:clientRuntimesMu
 	clientRuntimes         []*destinationRuntime
-	clientRuntimesMu       sync.RWMutex
-	destinationMu          sync.Mutex
 	maintenanceDone        chan struct{}
 	explorationDone        chan struct{}
 	explorationWake        chan struct{}
@@ -547,33 +539,43 @@ type Controller struct {
 	destinationWake        chan *destinationRuntime
 	destinationTunnelWake  chan *destinationRuntime
 	destinationPublishWake chan *destinationRuntime
-	bootstrapPoolsStarted  atomic.Bool
-	draining               atomic.Bool
-	publishDebounce        time.Duration
 	tunnelWake             chan struct{}
 	netdbSaveWake          chan struct{}
-	lastNetDBSaveMillis    atomic.Uint64
-	exploratoryChangeMu    sync.Mutex
 	// +checklocks:exploratoryChangeMu
 	exploratoryChanged chan struct{}
 	// +checklocks:mu
-	startReady                chan struct{}
+	startReady chan struct{}
+	ctx        context.Context
+	// +checklocks:mu
+	cancel context.CancelFunc
+	// +checklocks:mu
+	err         error
+	teardownErr error
+
+	stateMu               sync.Mutex
+	netdbSaveMu           sync.Mutex
+	clientRuntimesMu      sync.RWMutex
+	destinationMu         sync.Mutex
+	exploratoryChangeMu   sync.Mutex
+	mu                    sync.Mutex
+	maintenanceWG         sync.WaitGroup
+	teardownOnce          sync.Once
+	wg                    sync.WaitGroup
+	lockRetryInterval     time.Duration
+	publishDebounce       time.Duration
+	lastNetDBSaveMillis   atomic.Uint64
+	promoted              atomic.Bool
+	bootstrapPoolsStarted atomic.Bool
+	draining              atomic.Bool
+	hasNetDBStores        atomic.Bool
+	// +checklocks:stateMu
+	promoteToMaster           bool
 	embedded                  bool
 	disableClientDestinations bool
-
-	mu sync.Mutex
 	// +checklocks:mu
 	started bool
 	// +checklocks:mu
 	closed bool
-	ctx    context.Context
-	// +checklocks:mu
-	cancel context.CancelFunc
-	// +checklocks:mu
-	err          error
-	teardownOnce sync.Once
-	teardownErr  error
-	wg           sync.WaitGroup
 }
 
 // NewController initializes a Daemon with the given configuration and optional runtime overrides.
@@ -1142,7 +1144,7 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 	if err != nil {
 		return nil, err
 	}
-	var addresses router.AddressPublisher = embeddedSocketAddressPublisher{base: staticAddresses, cfg: cfg, localInfo: localInfo}
+	var addresses router.AddressPublisher = embeddedSocketAddressPublisher{base: staticAddresses, cfg: &cfg, localInfo: localInfo}
 	if !options.Embedded || options.AutoNAT {
 		addresses = newNATMappingPublisherAll(
 			staticAddresses,
@@ -1476,7 +1478,7 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 		requestHandlers.register(requests)
 		destinationPublishers = new(destinationPublisherRegistry)
 		destinationFactory = &destinationRuntimeFactory{
-			cfg: cfg, database: database, service: service, tunnels: tunnels, destinations: destinations,
+			cfg: &cfg, database: database, service: service, tunnels: tunnels, destinations: destinations,
 			replyKeys: replyKeys, replySender: replySender, transport: mux,
 			creatorBudget: creatorBudget, stats: buildManager.Statistics(),
 			localRouter: bundle.Router.Hash, staticPrivate: bundle.Router.X25519Private[:],
@@ -1686,6 +1688,7 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 		tunnelWake:             make(chan struct{}, 1),
 		netdbSaveWake:          make(chan struct{}, 1),
 	}
+	d.hasNetDBStores.Store(netdbStore != nil || responderStore != nil || ssu2TokenStore != nil)
 	if destinationFactory != nil {
 		destinationFactory.requestTunnelMaintenance = func(runtime *destinationRuntime) {
 			d.requestDestinationPublication(runtime)
@@ -2120,9 +2123,9 @@ func (d *Controller) netdbSaveLoop() {
 			return
 		case <-d.netdbSaveWake:
 			var saveErr error
-			d.stateMu.Lock()
+			d.netdbSaveMu.Lock()
 			if d.ctx.Err() != nil {
-				d.stateMu.Unlock()
+				d.netdbSaveMu.Unlock()
 				return
 			}
 			if d.netdbStore != nil {
@@ -2140,7 +2143,7 @@ func (d *Controller) netdbSaveLoop() {
 					saveErr = errors.Join(saveErr, err)
 				}
 			}
-			d.stateMu.Unlock()
+			d.netdbSaveMu.Unlock()
 			if saveErr != nil && d.ctx.Err() == nil {
 				d.recordMaintenanceError(saveErr)
 			}
@@ -2277,10 +2280,7 @@ func (d *Controller) maintainOnce(now uint64) {
 	case d.publicationWake <- struct{}{}:
 	default:
 	}
-	d.stateMu.Lock()
-	hasNetDBStores := d.netdbStore != nil || d.responderStore != nil || d.ssu2TokenStore != nil
-	d.stateMu.Unlock()
-	if hasNetDBStores {
+	if d.hasNetDBStores.Load() {
 		lastSave := d.lastNetDBSaveMillis.Load()
 		if lastSave == 0 || now >= lastSave+daemonNetDBSaveIntervalMillis {
 			if d.lastNetDBSaveMillis.CompareAndSwap(lastSave, now) {
@@ -2758,12 +2758,12 @@ func (d *Controller) teardown() error {
 		}
 		// Persist live SSU2 NewToken leases before router.Close() stops and
 		// wipes SSU2Manager's in-memory token cache.
-		d.stateMu.Lock()
+		d.netdbSaveMu.Lock()
 		if d.ssu2TokenStore != nil {
 			result = errors.Join(result, d.ssu2TokenStore.Save())
 			d.ssu2TokenStore = nil
 		}
-		d.stateMu.Unlock()
+		d.netdbSaveMu.Unlock()
 		result = errors.Join(result, d.router.Close())
 		if d.maintenanceDone != nil {
 			<-d.maintenanceDone
@@ -2806,14 +2806,17 @@ func (d *Controller) teardown() error {
 			clear(d.destinationFactory.staticPrivate)
 		}
 		d.destinationMu.Unlock()
-		d.mu.Lock()
-		d.stateMu.Lock()
+		d.netdbSaveMu.Lock()
 		if d.netdbStore != nil {
 			result = errors.Join(result, d.netdbStore.Save())
 		}
 		if d.responderStore != nil {
 			result = errors.Join(result, d.responderStore.Save())
 		}
+		d.hasNetDBStores.Store(false)
+		d.netdbSaveMu.Unlock()
+		d.mu.Lock()
+		d.stateMu.Lock()
 		if d.store != nil {
 			result = errors.Join(result, d.store.Save(d.bundle))
 			result = errors.Join(result, d.store.Close())
@@ -4237,7 +4240,7 @@ func needsSingleContextSharedPortMux(cfg state.ConfigurationOperating) bool {
 
 type embeddedSocketAddressPublisher struct {
 	base      staticAddressPublisher
-	cfg       state.ConfigurationOperating
+	cfg       *state.ConfigurationOperating
 	localInfo router.LocalInfo
 }
 
@@ -4246,6 +4249,9 @@ func (p embeddedSocketAddressPublisher) Addresses(ctx context.Context) ([]router
 }
 
 func (p embeddedSocketAddressPublisher) socketForTransport(style string, ntcp2, vtls net.Listener, ssu2, vquic net.PacketConn) (state.ConfigurationTransport, net.Addr) {
+	if p.cfg == nil {
+		return state.ConfigurationTransport{}, nil
+	}
 	switch style {
 	case "NTCP2":
 		if ntcp2 != nil {
@@ -4513,7 +4519,10 @@ func (d *Controller) tryPromoteToMaster() (bool, error) {
 	}
 
 	var masterSSU2TokenStore *router.SSU2TokenStore
-	if d.masterNetdbDir != "" && d.ssu2TokenCache != nil && d.ssu2TokenStore != nil {
+	d.netdbSaveMu.Lock()
+	hasSSU2TokenStore := d.ssu2TokenStore != nil
+	d.netdbSaveMu.Unlock()
+	if d.masterNetdbDir != "" && d.ssu2TokenCache != nil && hasSSU2TokenStore {
 		tokenPath := filepath.Join(d.masterNetdbDir, "ssu2.tokens")
 		store, storeErr := router.NewSSU2TokenStore(router.SSU2TokenStoreConfig{
 			Path:      tokenPath,
@@ -4553,6 +4562,7 @@ func (d *Controller) tryPromoteToMaster() (bool, error) {
 	}
 	d.store = masterStore
 
+	d.netdbSaveMu.Lock()
 	if masterNetDBStore != nil {
 		d.netdbStore = masterNetDBStore
 	}
@@ -4562,6 +4572,8 @@ func (d *Controller) tryPromoteToMaster() (bool, error) {
 	if masterSSU2TokenStore != nil {
 		d.ssu2TokenStore = masterSSU2TokenStore
 	}
+	d.hasNetDBStores.Store(d.netdbStore != nil || d.responderStore != nil || d.ssu2TokenStore != nil)
+	d.netdbSaveMu.Unlock()
 
 	oldTainted = d.taintedDir
 	d.taintedDir = ""

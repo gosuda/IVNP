@@ -109,20 +109,20 @@ type lookupCandidate struct {
 type pendingRequest struct {
 	ctx              context.Context
 	cancel           context.CancelFunc
-	key              foundation.Hash
-	typeID           LookupType
-	deadline         uint64
-	responseDeadline uint64
-	routingKey       foundation.Hash
-	seed             foundation.Hash
 	waiters          []chan LookupResult
 	candidates       []lookupCandidate
-	sentCount        int
 	fallbacks        []foundation.Hash
+	wakeupDeadline   time.Time
+	key              foundation.Hash
+	routingKey       foundation.Hash
+	seed             foundation.Hash
+	deadline         uint64
+	responseDeadline uint64
+	sentCount        int
+	wakeups          int
+	typeID           LookupType
 	inFlight         bool
 	completed        bool
-	wakeups          int
-	wakeupDeadline   time.Time
 }
 
 type sendWork struct {
@@ -161,6 +161,12 @@ type RequestManager struct {
 	rand   io.Reader
 	logger *slog.Logger
 	randMu sync.Mutex
+	// +checklocks:randMu
+	randBuf [64]byte
+	// +checklocks:randMu
+	randOff uint8
+	// +checklocks:randMu
+	randEnd uint8
 
 	mu sync.Mutex
 	// +checklocks:mu
@@ -631,6 +637,11 @@ func (m *RequestManager) Close() error {
 		close(m.jobs)
 	}
 	m.workers.Wait()
+	m.randMu.Lock()
+	clear(m.randBuf[:])
+	m.randOff = 0
+	m.randEnd = 0
+	m.randMu.Unlock()
 	return nil
 }
 
@@ -649,10 +660,7 @@ func (m *RequestManager) lookupPresent(typeID LookupType, key foundation.Hash) b
 		_, ok := m.database.Routers().Get(key)
 		return ok
 	case LeaseSetLookup:
-		m.database.leasesMu.RLock()
-		entry, ok := m.database.leases[key]
-		m.database.leasesMu.RUnlock()
-		return ok && entry.expires > m.now()
+		return m.database.hasUnexpiredLease(key, m.now())
 	default:
 		return false
 	}
@@ -1003,11 +1011,27 @@ func saturatingAddMillis(now, delta uint64) uint64 {
 
 // +checklocksexclude:m.mu
 func (m *RequestManager) nextMessageID() (uint32, error) {
-	var bytes [4]byte
 	m.randMu.Lock()
-	_, err := io.ReadFull(m.rand, bytes[:])
+	if int(m.randEnd-m.randOff) < 4 {
+		rem := copy(m.randBuf[:], m.randBuf[m.randOff:m.randEnd])
+		n, err := io.ReadAtLeast(m.rand, m.randBuf[rem:], 4-rem)
+		if err != nil && n == 0 && len(m.randBuf)-rem > 4 {
+			n, err = io.ReadFull(m.rand, m.randBuf[rem:4])
+		}
+		if err != nil {
+			m.randOff = 0
+			m.randEnd = uint8(rem)
+			m.randMu.Unlock()
+			return 0, err
+		}
+		m.randOff = 0
+		m.randEnd = uint8(rem + n)
+	}
+	off := m.randOff
+	m.randOff += 4
+	id := binary.BigEndian.Uint32(m.randBuf[off : off+4])
 	m.randMu.Unlock()
-	return binary.BigEndian.Uint32(bytes[:]), err
+	return id, nil
 }
 
 func databaseLookupExpiration(now uint64) uint64 {

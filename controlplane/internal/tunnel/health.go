@@ -39,16 +39,16 @@ type CircuitPair struct {
 }
 
 type pendingProbe struct {
-	peers            [2 * foundation.I2NPMaxVariableBuildRecords]foundation.Hash
-	peerCount        uint8
-	outboundID       uint32
 	circuit          dataplane.TunnelCircuitToken
-	inboundLocalID   uint32
 	inboundCircuit   dataplane.TunnelCircuitToken
 	outboundActivity uint64
 	inboundActivity  uint64
 	sentAt           uint64
 	deadline         uint64
+	outboundID       uint32
+	inboundLocalID   uint32
+	peers            [2 * foundation.I2NPMaxVariableBuildRecords]foundation.Hash
+	peerCount        uint8
 }
 type healthMaintainer interface {
 	Maintain(context.Context) (int, error)

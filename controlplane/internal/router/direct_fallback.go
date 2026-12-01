@@ -200,8 +200,12 @@ func (snap *resolvedLeaseSet2Snapshot) releaseSensitive() {
 }
 
 func collectUsableLeases2(set foundation.NetworkDatabaseLeaseSet2, now uint64) ([]foundation.NetworkDatabaseLease, error) {
+	return collectUsableLeases2Into(make([]foundation.NetworkDatabaseLease, 0, set.LeaseCount()), set, now)
+}
+
+func collectUsableLeases2Into(dst []foundation.NetworkDatabaseLease, set foundation.NetworkDatabaseLeaseSet2, now uint64) ([]foundation.NetworkDatabaseLease, error) {
 	iter := set.Leases()
-	leases := make([]foundation.NetworkDatabaseLease, 0, set.LeaseCount())
+	leases := dst[:0]
 	for {
 		lease, ok, err := iter.Next()
 		if err != nil {
@@ -345,7 +349,8 @@ func (s *StreamingTunnelSender) selectRelayedProbeCandidate(
 	pick := s.leaseNext.Add(1) - 1
 	// Prefer leases with a gateway distinct from the direct candidate so a
 	// NAT-blocked Lease[0] falls back to a relayed gateway in Lease[1..].
-	distinct := make([]foundation.NetworkDatabaseLease, 0, len(leases))
+	var distinctBuf [16]foundation.NetworkDatabaseLease
+	distinct := distinctBuf[:0]
 	for _, lease := range leases {
 		if excludeGateway == (foundation.Hash{}) || lease.Gateway != excludeGateway {
 			distinct = append(distinct, lease)
@@ -355,15 +360,17 @@ func (s *StreamingTunnelSender) selectRelayedProbeCandidate(
 	if len(candidates) == 0 {
 		candidates = leases
 	}
+	var outboundBuf [16]outboundRouteCandidate
+	outbounds := s.prepareOutboundCandidates(outboundBuf[:0], remote, entries, now)
+	if len(outbounds) == 0 {
+		return foundation.NetworkDatabaseLease{}, controlplanetunnel.Entry{}, dataplane.TunnelCircuitInfo{}, false
+	}
 	for offset := range len(candidates) {
 		lease := candidates[(int(pick)+offset)%len(candidates)]
-		s.remoteMu.RLock()
-		ev, marked := s.failedLeases[failedLeasePath{remote: remote, gateway: lease.Gateway, tunnelID: lease.TunnelID}]
-		s.remoteMu.RUnlock()
-		if marked && ev.expires > now && len(ev.circuits) >= silentLeaseCircuitThreshold {
+		outbound, circuit, found, leaseExhausted, _ := s.selectOutboundFromCandidates(remote, lease, outbounds, now)
+		if leaseExhausted {
 			continue
 		}
-		outbound, circuit, found, _ := s.selectOutboundForLease(remote, lease, entries, now)
 		if found {
 			return lease, outbound, circuit, true
 		}

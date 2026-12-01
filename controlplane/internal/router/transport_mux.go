@@ -1,6 +1,7 @@
 package router
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"net"
@@ -86,44 +87,44 @@ type TransportMuxConfig struct {
 // sets always negotiate their highest-priority shared transport and race
 // fallbacks via Happy Eyeballs.
 type TransportMux struct {
-	database *controlplanenetdb.Database
-	vquic    dataplane.RouterTransportManager
-	vtls     dataplane.RouterTransportManager
-	ntcp2    dataplane.RouterTransportManager
-	ssu2     dataplane.RouterTransportManager
-	metrics  *observability.Registry
-	now      func() time.Time
+	database   *controlplanenetdb.Database
+	vquic      dataplane.RouterTransportManager
+	vtls       dataplane.RouterTransportManager
+	ntcp2      dataplane.RouterTransportManager
+	ssu2       dataplane.RouterTransportManager
+	metrics    *observability.Registry
+	now        func() time.Time
+	random     func([]byte) (int, error)
+	setupSlots chan struct{}
+	dataSender *dataplane.RouterEstablishedSender
+	// +checklocks:lifecycleMu
+	managers [4]dataplane.RouterTransportManager
+	// +checklocks:lifecycleMu
+	closeErr error
+	// +checklocks:setupMu
+	setups map[foundation.Hash]*muxSetupAttempt
 
 	lifecycleMu sync.Mutex
+	setupMu     sync.Mutex
+	setupWG     sync.WaitGroup
+	// +checklocks:lifecycleMu
+	managerCount int
 	// +checklocks:lifecycleMu
 	started bool
 	// +checklocks:lifecycleMu
 	closed bool
 	// +checklocks:lifecycleMu
-	managers [4]dataplane.RouterTransportManager
-	// +checklocks:lifecycleMu
-	managerCount int
-	// +checklocks:lifecycleMu
 	closedManagers bool
-	// +checklocks:lifecycleMu
-	closeErr   error
-	random     func([]byte) (int, error)
-	setupSlots chan struct{}
-	setupMu    sync.Mutex
 	// +checklocks:setupMu
 	setupClosed bool
-	// +checklocks:setupMu
-	setups     map[foundation.Hash]*muxSetupAttempt
-	setupWG    sync.WaitGroup
-	dataSender *dataplane.RouterEstablishedSender
 }
 
 type muxSetupAttempt struct {
 	done       chan struct{}
 	cancel     context.CancelFunc
-	waiters    int
 	winner     dataplane.RouterTransportManager
 	err        error
+	waiters    int
 	ctxExpired bool
 }
 
@@ -671,11 +672,11 @@ func (m *TransportMux) fallbackStagger(peer foundation.Hash) time.Duration {
 			if optErr != nil || !hasOpt {
 				break
 			}
-			if string(key) != "host" {
+			if !bytes.Equal(key, []byte("host")) {
 				continue
 			}
-			ip, parseErr := netip.ParseAddr(string(value))
-			if parseErr != nil {
+			ip, ipOK := controlplanenetdb.ParseIPBytes(value)
+			if !ipOK {
 				continue
 			}
 			sawHost = true
@@ -868,24 +869,31 @@ func (m *TransportMux) countUsableRemoteRouterInfos(now time.Time, limit int) in
 	}
 	nowMillis := uint64(now.UnixMilli())
 	nowSeconds := uint64(now.Unix())
-	count := 0
-	m.database.Routers().Visit(func(peer controlplanenetdb.RouterRef) bool {
-		if controlplanenetdb.ReseedRouterInfoFresh(peer.Info, nowMillis) != nil {
+	var transportMask uint8
+	if m.ntcp2 != nil {
+		transportMask |= controlplanenetdb.TransportCapNTCP2
+	}
+	if m.ssu2 != nil {
+		transportMask |= controlplanenetdb.TransportCapSSU2
+	}
+	if m.vtls != nil {
+		transportMask |= controlplanenetdb.TransportCapVTLS
+	}
+	if m.vquic != nil {
+		transportMask |= controlplanenetdb.TransportCapVQUIC
+	}
+	return m.database.Routers().CountUsableTransportPeers(nowMillis, limit, transportMask, func(info foundation.NetworkDatabaseRouterInfo) bool {
+		if m.vquic != nil && veilPeerCapable(m.vquic, info, nowMillis, dataplane.RouterVQUICPeerCapable) {
 			return true
 		}
-		vquicCapable := m.vquic != nil && veilPeerCapable(m.vquic, peer.Info, nowMillis, dataplane.RouterVQUICPeerCapable)
-		vtlsCapable := m.vtls != nil && veilPeerCapable(m.vtls, peer.Info, nowMillis, dataplane.RouterVTLSPeerCapable)
-		ntcp2Capable := m.ntcp2 != nil && dataplane.RouterNTCP2PeerCapable(peer.Info, nowMillis)
-		ssu2Capable := m.ssu2 != nil && dataplane.RouterSSU2PeerCapable(peer.Info, nowSeconds)
-		if vquicCapable || vtlsCapable || ntcp2Capable || ssu2Capable {
-			count++
-			if limit > 0 && count >= limit {
-				return false
-			}
+		if m.vtls != nil && veilPeerCapable(m.vtls, info, nowMillis, dataplane.RouterVTLSPeerCapable) {
+			return true
 		}
-		return true
+		if m.ntcp2 != nil && dataplane.RouterNTCP2PeerCapable(info, nowMillis) {
+			return true
+		}
+		return m.ssu2 != nil && dataplane.RouterSSU2PeerCapable(info, nowSeconds)
 	})
-	return count
 }
 
 // HasSession reports whether any child transport has an authenticated session.

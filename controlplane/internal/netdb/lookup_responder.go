@@ -22,6 +22,8 @@ var (
 const (
 	lookupResponderQueue                  = 64
 	lookupResponderRouterInfoMaxAgeMillis = uint64(time.Hour / time.Millisecond)
+	lookupResponderCompressedCacheSize    = 256
+	lookupResponderLinearExcludeMaxHashes = 32
 )
 
 // ReplySender owns the selected direct or tunnel route for a NetDB reply.
@@ -58,9 +60,22 @@ type lookupJob struct {
 	lookup foundation.I2NPDatabaseLookupMessage
 }
 
+type compressedRouterInfoKey struct {
+	hash      foundation.Hash
+	published uint64
+	wireLen   uint16
+}
+
+type compressedRouterInfoEntry struct {
+	payload []byte
+	used    uint64
+}
+
 // LookupResponder is a lifecycle-owned bounded control-plane responder. It
 // copies parser views at ingress and never performs table selection or send I/O
 // on an authenticated transport worker.
+//
+// Lock hierarchy: mu and cacheMu are disjoint leaf locks.
 type LookupResponder struct {
 	database *Database
 	sender   ReplySender
@@ -84,6 +99,12 @@ type LookupResponder struct {
 	doneOnce  sync.Once
 	// +checklocks:mu
 	err error
+
+	cacheMu sync.Mutex
+	// +checklocks:cacheMu
+	cache map[compressedRouterInfoKey]compressedRouterInfoEntry
+	// +checklocks:cacheMu
+	cacheSeq uint64
 }
 
 func NewLookupResponder(config LookupResponderConfig) (*LookupResponder, error) {
@@ -212,17 +233,56 @@ func clearLookupJob(job *lookupJob) {
 	job.lookup.ReplyPublicKey = nil
 }
 
+// +checklocksexclude:r.mu
+func (r *LookupResponder) routerInfoStorePayload(key foundation.Hash, published uint64, wire []byte) ([]byte, error) {
+	cacheKey := compressedRouterInfoKey{hash: key, published: published, wireLen: uint16(len(wire))}
+	r.cacheMu.Lock()
+	if entry, ok := r.cache[cacheKey]; ok {
+		r.cacheSeq++
+		entry.used = r.cacheSeq
+		r.cache[cacheKey] = entry
+		r.cacheMu.Unlock()
+		return entry.payload, nil
+	}
+	r.cacheMu.Unlock()
+
+	compressed, err := foundation.NetworkDatabaseCompressRouterInfo(wire)
+	if err != nil {
+		return nil, err
+	}
+	payload, err := foundation.NetworkDatabaseMarshalDatabaseStore(key, foundation.I2NPStoreRouterInfo, compressed, 0, foundation.Hash{}, 0)
+	if err != nil {
+		return nil, err
+	}
+
+	r.cacheMu.Lock()
+	if r.cache == nil {
+		r.cache = make(map[compressedRouterInfoKey]compressedRouterInfoEntry, 32)
+	}
+	if _, exists := r.cache[cacheKey]; !exists && len(r.cache) >= lookupResponderCompressedCacheSize {
+		var oldestKey compressedRouterInfoKey
+		oldestUsed := ^uint64(0)
+		for k, v := range r.cache {
+			if v.used < oldestUsed {
+				oldestKey, oldestUsed = k, v.used
+			}
+		}
+		delete(r.cache, oldestKey)
+	}
+	r.cacheSeq++
+	r.cache[cacheKey] = compressedRouterInfoEntry{payload: payload, used: r.cacheSeq}
+	r.cacheMu.Unlock()
+	return payload, nil
+}
+
 func (r *LookupResponder) respond(ctx context.Context, lookup foundation.I2NPDatabaseLookupMessage) error {
 	var payload []byte
 	switch LookupType(lookup.LookupType()) {
 	case RouterInfoLookup:
-		ref, ok := r.database.Routers().Get(lookup.Key)
-		if ok && routerInfoCurrentForLookup(ref.Info, r.now()) {
-			compressed, err := foundation.NetworkDatabaseCompressRouterInfo(ref.Info.Bytes())
-			if err != nil {
-				return err
-			}
-			payload, err = foundation.NetworkDatabaseMarshalDatabaseStore(lookup.Key, foundation.I2NPStoreRouterInfo, compressed, 0, foundation.Hash{}, 0)
+		wire, published, ok := r.database.Routers().getWirePublished(lookup.Key)
+		if ok && routerInfoPublishedCurrentForLookup(published, r.now()) {
+			var err error
+			payload, err = r.routerInfoStorePayload(lookup.Key, published, wire)
 			if err != nil {
 				return err
 			}
@@ -237,12 +297,9 @@ func (r *LookupResponder) respond(ctx context.Context, lookup foundation.I2NPDat
 			}
 		}
 	case 0: // legacy Any: prefer RouterInfo then a retained LeaseSet.
-		if ref, ok := r.database.Routers().Get(lookup.Key); ok && routerInfoCurrentForLookup(ref.Info, r.now()) {
-			compressed, err := foundation.NetworkDatabaseCompressRouterInfo(ref.Info.Bytes())
-			if err != nil {
-				return err
-			}
-			payload, err = foundation.NetworkDatabaseMarshalDatabaseStore(lookup.Key, foundation.I2NPStoreRouterInfo, compressed, 0, foundation.Hash{}, 0)
+		if wire, published, ok := r.database.Routers().getWirePublished(lookup.Key); ok && routerInfoPublishedCurrentForLookup(published, r.now()) {
+			var err error
+			payload, err = r.routerInfoStorePayload(lookup.Key, published, wire)
 			if err != nil {
 				return err
 			}
@@ -258,10 +315,11 @@ func (r *LookupResponder) respond(ctx context.Context, lookup foundation.I2NPDat
 		return foundation.NetworkDatabaseErrInvalidDatabaseStore
 	}
 	var message foundation.I2NPMessage
+	var searchBuf [576]byte
 	if len(payload) != 0 {
 		message = foundation.I2NPMessage{Header: foundation.I2NPHeader{Type: foundation.I2NPDatabaseStore, ID: r.messageID(), Expiration: saturatingAdd(r.now(), databaseLookupEnvelopeLifetime)}, Payload: payload}
 	} else {
-		message = foundation.I2NPMessage{Header: foundation.I2NPHeader{Type: foundation.I2NPDatabaseSearchReply, ID: r.messageID(), Expiration: saturatingAdd(r.now(), databaseLookupEnvelopeLifetime)}, Payload: r.searchReply(lookup)}
+		message = foundation.I2NPMessage{Header: foundation.I2NPHeader{Type: foundation.I2NPDatabaseSearchReply, ID: r.messageID(), Expiration: saturatingAdd(r.now(), databaseLookupEnvelopeLifetime)}, Payload: r.searchReplyInto(searchBuf[:], lookup)}
 	}
 	if lookup.ReplyEncrypted() && !lookup.ReplyUsesECIESPublicKey() {
 		if r.wrapper == nil {
@@ -285,7 +343,11 @@ func (r *LookupResponder) respond(ctx context.Context, lookup foundation.I2NPDat
 }
 
 func routerInfoCurrentForLookup(info foundation.NetworkDatabaseRouterInfo, now uint64) bool {
-	return info.Published <= now && now-info.Published <= lookupResponderRouterInfoMaxAgeMillis
+	return routerInfoPublishedCurrentForLookup(info.Published, now)
+}
+
+func routerInfoPublishedCurrentForLookup(published, now uint64) bool {
+	return published <= now && now-published <= lookupResponderRouterInfoMaxAgeMillis
 }
 
 var searchReplyExcludedPool = sync.Pool{
@@ -294,33 +356,45 @@ var searchReplyExcludedPool = sync.Pool{
 	},
 }
 
-func (r *LookupResponder) searchReply(lookup foundation.I2NPDatabaseLookupMessage) []byte {
+func (r *LookupResponder) searchReplyInto(dst []byte, lookup foundation.I2NPDatabaseLookupMessage) []byte {
+	var excludedBytes []byte
 	var excluded map[foundation.Hash]struct{}
 	if len(lookup.Excluded) != 0 {
-		excluded = searchReplyExcludedPool.Get().(map[foundation.Hash]struct{})
-		defer func() {
-			clear(excluded)
-			searchReplyExcludedPool.Put(excluded)
-		}()
-		for off := 0; off < len(lookup.Excluded); off += foundation.HashLength {
-			var hash foundation.Hash
-			copy(hash[:], lookup.Excluded[off:off+foundation.HashLength])
-			excluded[hash] = struct{}{}
+		if len(lookup.Excluded) <= lookupResponderLinearExcludeMaxHashes*foundation.HashLength {
+			excludedBytes = lookup.Excluded
+		} else {
+			excluded = searchReplyExcludedPool.Get().(map[foundation.Hash]struct{})
+			defer func() {
+				clear(excluded)
+				searchReplyExcludedPool.Put(excluded)
+			}()
+			for off := 0; off < len(lookup.Excluded); off += foundation.HashLength {
+				var hash foundation.Hash
+				copy(hash[:], lookup.Excluded[off:off+foundation.HashLength])
+				excluded[hash] = struct{}{}
+			}
 		}
 	}
-	var refBuf [3]RouterRef
-	var refs []RouterRef
+	var hashBuf [3]foundation.Hash
+	var hashes []foundation.Hash
+	routingKey := RoutingKey(lookup.Key, r.now())
 	if LookupType(lookup.LookupType()) == ExplorationLookup {
-		refs = r.database.Routers().ClosestRoutingNonFloodfillsExcludingInto(refBuf[:0], RoutingKey(lookup.Key, r.now()), excluded)
+		hashes = r.database.Routers().closestRoutingHashesInto(hashBuf[:0], routingKey, true, excludedBytes, excluded)
 	} else {
-		refs = r.database.Routers().ClosestFloodfillsExcludingInto(refBuf[:0], RoutingKey(lookup.Key, r.now()), excluded)
+		hashes = r.database.Routers().closestFloodfillHashesInto(hashBuf[:0], routingKey, excludedBytes, excluded)
 	}
-	payload := make([]byte, 32+1+len(refs)*foundation.HashLength+32)
+	needed := 32 + 1 + len(hashes)*foundation.HashLength + 32
+	var payload []byte
+	if len(dst) >= needed {
+		payload = dst[:needed]
+	} else {
+		payload = make([]byte, needed)
+	}
 	copy(payload[:32], lookup.Key[:])
-	payload[32] = byte(len(refs))
+	payload[32] = byte(len(hashes))
 	off := 33
-	for _, ref := range refs {
-		copy(payload[off:off+foundation.HashLength], ref.Hash[:])
+	for _, hash := range hashes {
+		copy(payload[off:off+foundation.HashLength], hash[:])
 		off += foundation.HashLength
 	}
 	copy(payload[off:], r.local[:])
@@ -362,6 +436,10 @@ func (r *LookupResponder) Close() error {
 		r.wg.Wait()
 	}
 	r.drain()
+	r.cacheMu.Lock()
+	clear(r.cache)
+	r.cache = nil
+	r.cacheMu.Unlock()
 	r.doneOnce.Do(func() { close(r.done) })
 	<-r.done
 	return nil

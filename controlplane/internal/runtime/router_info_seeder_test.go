@@ -436,3 +436,43 @@ func TestReplyRouterInfoSeederUsesLocalSnapshotForZeroHopReplyGateway(t *testing
 		t.Fatalf("local snapshot seed sends = %d, want 1", calls)
 	}
 }
+
+type uncomparableSeedSession func(context.Context, foundation.I2NPMessage) error
+
+func (fn uncomparableSeedSession) Send(ctx context.Context, message foundation.I2NPMessage) error {
+	return fn(ctx, message)
+}
+
+type uncomparableSeedTransport struct {
+	calls atomic.Int32
+}
+
+func (s *uncomparableSeedTransport) PrepareSession(context.Context, foundation.Hash) (dataplane.RouterSessionSender, error) {
+	return uncomparableSeedSession(func(context.Context, foundation.I2NPMessage) error {
+		s.calls.Add(1)
+		return nil
+	}), nil
+}
+
+func (*uncomparableSeedTransport) Send(context.Context, foundation.Hash, foundation.I2NPMessage) error {
+	return errSeedBypassedPreparedSession
+}
+
+func TestReplyRouterInfoSeedAllowsUncomparableSessionWithoutSuppression(t *testing.T) {
+	info := seedTestRouterInfo(t, 1_000_000)
+	database := seedTestDatabase(t, info)
+	var cache replyRouterInfoSeeds
+	transport := &uncomparableSeedTransport{}
+	now := func() uint64 { return info.Published }
+	for range 2 {
+		if err := cache.seed(t.Context(), database, transport, now, foundation.Hash{1}, info.Hash()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if calls := transport.calls.Load(); calls != 2 {
+		t.Fatalf("uncomparable session sends = %d, want 2", calls)
+	}
+	if len(cache.seeds) != 0 {
+		t.Fatalf("uncomparable session entered seeds cache: %d", len(cache.seeds))
+	}
+}

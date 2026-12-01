@@ -1,13 +1,13 @@
 package tunnel
 
 import (
-	"crypto/ecdh"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/binary"
 	"errors"
 	"io"
+	"sync"
 
 	"gosuda.org/ivnp/cryptography"
 	"gosuda.org/ivnp/foundation"
@@ -34,7 +34,39 @@ const shortBuildProtocol = "Noise_N_25519_ChaChaPoly_SHA256"
 var (
 	ErrShortBuildRecord = errors.New("tunnel: invalid short build record")
 	ErrShortBuildKey    = errors.New("tunnel: invalid short build key")
+
+	emptyShortBuildMapping = [2]byte{0, 0}
+	randomScratchPool      = sync.Pool{
+		New: func() any {
+			return new([256]byte)
+		},
+	}
 )
+
+// readRandomBytes reads exactly len(dst) bytes from random without allowing
+// caller stack buffers to escape through the io.Reader interface.
+func readRandomBytes(random io.Reader, dst []byte) error {
+	if len(dst) == 0 {
+		return nil
+	}
+	if sr, ok := random.(*synchronizedReader); ok {
+		return sr.readFull(dst)
+	}
+	scratch := randomScratchPool.Get().(*[256]byte)
+	for len(dst) > 0 {
+		n := min(len(dst), len(scratch))
+		if _, err := io.ReadFull(random, scratch[:n]); err != nil {
+			clear(scratch[:n])
+			randomScratchPool.Put(scratch)
+			return err
+		}
+		copy(dst[:n], scratch[:n])
+		clear(scratch[:n])
+		dst = dst[n:]
+	}
+	randomScratchPool.Put(scratch)
+	return nil
+}
 
 // ShortBuildKeys contains the per-hop keys derived by the ECIES short tunnel
 // build handshake. Hash is the Noise transcript AD required to authenticate the
@@ -81,7 +113,7 @@ func marshalShortBuildRequest(dst []byte, request ShortBuildRequest, options []b
 		return ErrShortBuildRecord
 	}
 	if options == nil {
-		options = []byte{0, 0}
+		options = emptyShortBuildMapping[:]
 	}
 
 	mapping, used, err := foundation.ParseMapping(options)
@@ -103,7 +135,7 @@ func marshalShortBuildRequest(dst []byte, request ShortBuildRequest, options []b
 	binary.BigEndian.PutUint32(dst[48:52], request.LifetimeSeconds)
 	binary.BigEndian.PutUint32(dst[52:56], request.NextMessageID)
 	copy(dst[shortBuildOptionsOffset:], options)
-	if _, err = io.ReadFull(random, dst[shortBuildOptionsOffset+len(options):ShortBuildRequestPlainSize]); err != nil {
+	if err = readRandomBytes(random, dst[shortBuildOptionsOffset+len(options):ShortBuildRequestPlainSize]); err != nil {
 		clear(dst[:ShortBuildRequestPlainSize])
 		return err
 	}
@@ -183,17 +215,18 @@ func ProcessShortBuildRecords(records, plaintextDst []byte, local foundation.Has
 	if len(staticPrivate) != shortBuildEphemeralSize {
 		return ShortBuildRequest{}, keys, 0, ErrShortBuildRecord
 	}
-	private, err := ecdh.X25519().NewPrivateKey(staticPrivate)
-	if err != nil {
+	var private cryptography.X25519PrivateKey
+	if err := cryptography.InitX25519PrivateKey(&private, staticPrivate); err != nil {
 		return ShortBuildRequest{}, keys, 0, ErrShortBuildKey
 	}
-	return processShortBuildRecordsWithPrivate(records, plaintextDst, local, private, accept, random)
+	defer private.ReleaseSensitive()
+	return processShortBuildRecordsWithKey(records, plaintextDst, local, &private, accept, random)
 }
 
-// processShortBuildRecordsWithPrivate is the manager hot-path variant. A
+// processShortBuildRecordsWithKey is the manager hot-path variant. A
 // BuildManager owns this immutable X25519 key for its lifetime, avoiding a
 // private-key parse for every admitted transit request.
-func processShortBuildRecordsWithPrivate(records, plaintextDst []byte, local foundation.Hash, private *ecdh.PrivateKey, accept bool, random io.Reader) (ShortBuildRequest, ShortBuildKeys, uint8, error) {
+func processShortBuildRecordsWithKey(records, plaintextDst []byte, local foundation.Hash, private *cryptography.X25519PrivateKey, accept bool, random io.Reader) (ShortBuildRequest, ShortBuildKeys, uint8, error) {
 	var keys ShortBuildKeys
 	if len(records)%ShortBuildRecordSize != 0 || len(plaintextDst) < ShortBuildRequestPlainSize || private == nil || random == nil {
 		return ShortBuildRequest{}, keys, 0, ErrShortBuildRecord
@@ -217,7 +250,7 @@ func processShortBuildRecordsWithPrivate(records, plaintextDst []byte, local fou
 	}
 	slot := uint8(found)
 	record := records[found*ShortBuildRecordSize : (found+1)*ShortBuildRecordSize]
-	plaintext, derived, err := decryptShortBuildRequestWithPrivate(plaintextDst, record, local, private)
+	plaintext, derived, err := decryptShortBuildRequestWithKey(plaintextDst, record, local, private)
 	if err != nil {
 		return ShortBuildRequest{}, keys, 0, err
 	}
@@ -227,8 +260,9 @@ func processShortBuildRecordsWithPrivate(records, plaintextDst []byte, local fou
 		return ShortBuildRequest{}, keys, 0, err
 	}
 	var reply [ShortBuildReplyPlainSize]byte
+	defer clear(reply[:])
 	// Empty canonical Mapping; remaining bytes are indistinguishable padding.
-	if _, err = io.ReadFull(random, reply[2:len(reply)-1]); err != nil {
+	if err = readRandomBytes(random, reply[2:len(reply)-1]); err != nil {
 		clear(plaintextDst[:ShortBuildRequestPlainSize])
 		return ShortBuildRequest{}, keys, 0, err
 	}
@@ -300,26 +334,34 @@ func encryptShortBuildRequest(dst []byte, hop foundation.Hash, hopStatic, plaint
 	if len(dst) < ShortBuildRecordSize || len(hopStatic) != shortBuildEphemeralSize || len(plaintext) != ShortBuildRequestPlainSize || random == nil {
 		return keys, ErrShortBuildRecord
 	}
-	curve := ecdh.X25519()
-	remote, err := curve.NewPublicKey(hopStatic)
-	if err != nil {
-		return keys, ErrShortBuildKey
-	}
-	ephemeral, err := curve.GenerateKey(random)
-	if err != nil {
+	var scalar [shortBuildEphemeralSize]byte
+	if err := readRandomBytes(random, scalar[:]); err != nil {
+		clear(scalar[:])
 		return keys, err
 	}
-	copy(dst[:shortBuildPeerSize], hop[:shortBuildPeerSize])
-	copy(dst[shortBuildPeerSize:shortBuildCipherOffset], ephemeral.PublicKey().Bytes())
-	state := newShortBuildState(hopStatic, ephemeral.PublicKey().Bytes())
-	defer state.releaseSensitive()
-	shared, err := ephemeral.ECDH(remote)
+	var ephemeral cryptography.X25519PrivateKey
+	err := cryptography.InitX25519PrivateKey(&ephemeral, scalar[:])
+	clear(scalar[:])
 	if err != nil {
 		return keys, ErrShortBuildKey
 	}
-	defer clear(shared)
+	defer ephemeral.ReleaseSensitive()
+	var ephemeralPublic [shortBuildEphemeralSize]byte
+	if err = ephemeral.PublicKey(&ephemeralPublic); err != nil {
+		return keys, ErrShortBuildKey
+	}
+	copy(dst[:shortBuildPeerSize], hop[:shortBuildPeerSize])
+	copy(dst[shortBuildPeerSize:shortBuildCipherOffset], ephemeralPublic[:])
+	state := newShortBuildState(hopStatic, ephemeralPublic[:])
+	defer state.releaseSensitive()
+	var shared [shortBuildEphemeralSize]byte
+	if err = ephemeral.ECDH(&shared, hopStatic); err != nil {
+		clear(shared[:])
+		return keys, ErrShortBuildKey
+	}
+	defer clear(shared[:])
 	var cipherKey [32]byte
-	state.chainingKey, cipherKey = shortBuildKDF2(state.chainingKey, shared)
+	state.chainingKey, cipherKey = shortBuildKDF2(state.chainingKey, shared[:])
 	defer clear(cipherKey[:])
 	var nonce [cryptography.ChaChaNonceSize]byte
 	ciphertext, err := cryptography.SealChaCha20Poly1305To(dst[shortBuildCipherOffset:ShortBuildRecordSize], cipherKey[:], nonce[:], plaintext, state.hash[:])
@@ -336,31 +378,34 @@ func DecryptShortBuildRequest(dst, record []byte, local foundation.Hash, staticP
 	if len(staticPrivate) != shortBuildEphemeralSize {
 		return nil, keys, ErrShortBuildRecord
 	}
-	private, err := ecdh.X25519().NewPrivateKey(staticPrivate)
-	if err != nil {
+	var private cryptography.X25519PrivateKey
+	if err := cryptography.InitX25519PrivateKey(&private, staticPrivate); err != nil {
 		return nil, keys, ErrShortBuildKey
 	}
-	return decryptShortBuildRequestWithPrivate(dst, record, local, private)
+	defer private.ReleaseSensitive()
+	return decryptShortBuildRequestWithKey(dst, record, local, &private)
 }
 
-func decryptShortBuildRequestWithPrivate(dst, record []byte, local foundation.Hash, private *ecdh.PrivateKey) ([]byte, ShortBuildKeys, error) {
+func decryptShortBuildRequestWithKey(dst, record []byte, local foundation.Hash, private *cryptography.X25519PrivateKey) ([]byte, ShortBuildKeys, error) {
 	var keys ShortBuildKeys
 	if len(dst) < ShortBuildRequestPlainSize || len(record) != ShortBuildRecordSize || private == nil || subtle.ConstantTimeCompare(record[:shortBuildPeerSize], local[:shortBuildPeerSize]) != 1 {
 		return nil, keys, ErrShortBuildRecord
 	}
-	ephemeral, err := ecdh.X25519().NewPublicKey(record[shortBuildPeerSize:shortBuildCipherOffset])
-	if err != nil {
+	var staticPublic [shortBuildEphemeralSize]byte
+	if err := private.PublicKey(&staticPublic); err != nil {
 		return nil, keys, ErrShortBuildKey
 	}
-	state := newShortBuildState(private.PublicKey().Bytes(), ephemeral.Bytes())
+	ephemeral := record[shortBuildPeerSize:shortBuildCipherOffset]
+	state := newShortBuildState(staticPublic[:], ephemeral)
 	defer state.releaseSensitive()
-	shared, err := private.ECDH(ephemeral)
-	if err != nil {
+	var shared [shortBuildEphemeralSize]byte
+	if err := private.ECDH(&shared, ephemeral); err != nil {
+		clear(shared[:])
 		return nil, keys, ErrShortBuildKey
 	}
-	defer clear(shared)
+	defer clear(shared[:])
 	var cipherKey [32]byte
-	state.chainingKey, cipherKey = shortBuildKDF2(state.chainingKey, shared)
+	state.chainingKey, cipherKey = shortBuildKDF2(state.chainingKey, shared[:])
 	defer clear(cipherKey[:])
 	var nonce [cryptography.ChaChaNonceSize]byte
 	ciphertext := record[shortBuildCipherOffset:]
@@ -405,13 +450,7 @@ func TransformShortBuildRecord(dst, src []byte, replyKey [32]byte, recordIndex u
 		return ErrShortBuildRecord
 	}
 	nonce := shortBuildNonce(recordIndex)
-	stream, err := cryptography.NewChaCha20Stream(replyKey[:], nonce[:])
-	if err != nil {
-		return err
-	}
-	stream.SetCounter(1)
-	stream.XORKeyStream(dst[:ShortBuildRecordSize], src)
-	return nil
+	return cryptography.XORChaCha20Stream(dst[:ShortBuildRecordSize], src, replyKey[:], nonce[:])
 }
 
 type shortBuildState struct {

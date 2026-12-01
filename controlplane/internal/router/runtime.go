@@ -145,27 +145,27 @@ type ReseedRunner interface {
 // specified endpoint is invalid.
 type Config struct {
 	NTCP2                   dataplane.RouterEndpoint
-	NTCP2Route              *dataplane.RouterStreamPortRoute
 	SSU2                    dataplane.RouterEndpoint
+	VTLS                    dataplane.RouterEndpoint
+	VQUIC                   dataplane.RouterEndpoint
+	PriorityReseedEndpoints []string
+	ReseedEndpoints         []string
+	NTCP2Route              *dataplane.RouterStreamPortRoute
 	SSU2Route               *dataplane.RouterUDPPortRoute
-	SSU2OutboundOnly        bool
+	VTLSRoute               *dataplane.RouterStreamPortRoute
+	VQUICRoute              *dataplane.RouterUDPPortRoute
+	ControlQueue            dataplane.RouterControlQueueLimits
 	SSU2MaxSessions         int
 	SSU2IdleTimeout         time.Duration
-	SSU2IPv6                bool
-	VTLS                    dataplane.RouterEndpoint
-	VTLSRoute               *dataplane.RouterStreamPortRoute
-	VQUIC                   dataplane.RouterEndpoint
-	VQUICRoute              *dataplane.RouterUDPPortRoute
-	VQUICOutboundOnly       bool
 	VQUICMaxSessions        int
 	VQUICIdleTimeout        time.Duration
-	VQUICIPv6               bool
-	PriorityReseedEndpoints []string
 	PriorityReseedTimeout   time.Duration
-	ReseedEndpoints         []string
-	RequireReseed           bool
-	ControlQueue            dataplane.RouterControlQueueLimits
 	ControlHandlerTimeout   time.Duration
+	SSU2OutboundOnly        bool
+	SSU2IPv6                bool
+	VQUICOutboundOnly       bool
+	VQUICIPv6               bool
+	RequireReseed           bool
 }
 
 // TunnelBuildReplyHandler claims destination-scoped creator replies. Short
@@ -244,14 +244,6 @@ type Router struct {
 	cfg     Config
 	deps    Dependencies
 	control *ControlDispatcher
-
-	startMu sync.Mutex
-	mu      sync.Mutex
-	// +checklocks:mu
-	state State
-	// +checklocks:startMu
-	// +checklocks:mu
-	started bool
 	// +checklocks:mu
 	ctx context.Context
 	// +checklocks:mu
@@ -262,13 +254,6 @@ type Router struct {
 	done chan struct{}
 	// +checklocks:mu
 	err error
-	// +checklocks:mu
-	fatal bool
-
-	closeOnce  sync.Once
-	finishOnce sync.Once
-	wg         sync.WaitGroup
-
 	// +checklocks:mu
 	listeners []net.Listener
 	// +checklocks:mu
@@ -281,17 +266,19 @@ type Router struct {
 	vquicSocket dataplane.RouterUDPSocket
 	// +checklocks:mu
 	listenAddrs []dataplane.RouterTransportAddr
-	// +checklocks:mu
-	transportStarted bool
-	reseedMu         sync.Mutex
-	// +checklocks:reseedMu
-	reseedRunning bool
 	// +checklocks:reseedMu
 	reseedDone chan struct{}
 	// +checklocks:reseedMu
 	reseedErr error
 	// +checklocks:reseedMu
 	reseedNext time.Time
+
+	startMu    sync.Mutex
+	mu         sync.Mutex
+	reseedMu   sync.Mutex
+	closeOnce  sync.Once
+	finishOnce sync.Once
+	wg         sync.WaitGroup
 	// +checklocks:reseedMu
 	reseedBackoff time.Duration
 	// +checklocks:reseedMu
@@ -300,6 +287,17 @@ type Router struct {
 	reseedLowPeerStep int
 	// +checklocks:reseedMu
 	reseedAttempt uint64
+	// +checklocks:mu
+	state State
+	// +checklocks:startMu
+	// +checklocks:mu
+	started bool
+	// +checklocks:mu
+	fatal bool
+	// +checklocks:mu
+	transportStarted bool
+	// +checklocks:reseedMu
+	reseedRunning bool
 }
 
 // New validates and wires an embedded Router. It performs no network I/O.
