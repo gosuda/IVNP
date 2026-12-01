@@ -2,6 +2,18 @@
 
 This file records the observable changes of each `IVNP` release. The release workflow [`.github/workflows/release.yml`](.github/workflows/release.yml) publishes curated notes from `docs/releases/<tag>.md` when present and otherwise extracts the matching section from this file. A tag containing a hyphen (such as `v0.8.1-rc.1`) publishes a pre-release.
 
+## [v0.8.2] - 2026-12-01
+
+This release adds opt-in bounded transit participation, dual-stack IPv6 transport binding, environment variable parity for router advertisement flags, and public-I2P-aligned floodfill K and Sybil bounds to the dedicated-network crawler in `cmd/ivnp-reseed`.
+
+### Dedicated Reseed & Dual-Homed Floodfill (`cmd/ivnp-reseed`)
+- **Opt-in bounded dedicated transit (`cmd/ivnp-reseed/main.go`, `cmd/ivnp-reseed/dedicated.go`)**:
+  - Added `-dedicated-transit`, `-dedicated-max-transit-tunnels` (default `256`), `-dedicated-max-transit-bps` (default `4 MiB/s`), and `-dedicated-max-sessions` (default `64`) flags with matching `RESEED_DEDICATED_*` environment variables so a single `ivnp-reseed` deployment can co-host a dedicated floodfill and bounded transit router while keeping transit strictly disabled on public `netId = 2`.
+- **Dual-stack IPv6 sockets and router env parity (`cmd/ivnp-reseed/main.go`, `cmd/ivnp-reseed/dedicated.go`, `cmd/ivnp-reseed/advertise_test.go`)**:
+  - Added `-router-ipv6` (`RESEED_ROUTER_IPV6`) to bind embedded transports on `[::]` and added `RESEED_ROUTER_PORT` and `RESEED_ROUTER_ADVERTISE_PORT` environment variable fallbacks matching `-router-port` and `-router-advertise-port`.
+- **Public-aligned dedicated NetDB and tunnel defaults (`cmd/ivnp-reseed/dedicated.go`, `cmd/ivnp-reseed/dedicated_reseed_test.go`)**:
+  - Initialized dedicated crawler routers from `ConfigurationDefaultOperatingForProfile(Dedicated)` and aligned floodfill replication and Sybil bounds with public I2P (`RouterInfoFloodfillK = 5`, `LeaseSetFloodfillK = 4`, `BucketSubnetQuota = 2`, `IPRestriction = 2`) while retaining `MinRouters = 1` and `Hops = 1` for initial bootstrap resilience.
+
 ## [v0.8.1] - 2026-11-30
 
 This release fixes a deterministic test race in `ConnectedUDPSocket` idle-sweep verification, stamps `ivnpd -version` automatically from Go VCS build info, and introduces a reproducible SLSA v1.0 Build Level 2 release pipeline publishing prebuilt `ivnpd` binaries with checksums and Sigstore provenance attestations.
