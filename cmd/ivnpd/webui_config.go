@@ -103,10 +103,10 @@ func (s *WebUIServer) handleConfig(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// remoteWriteAllowed applies the write policy: loopback clients may always
-// write; other clients require -webui-remote-write.
+// remoteWriteAllowed applies the write policy: direct local loopback clients
+// may write by default; remote and reverse-proxied clients require -webui-remote-write.
 func (s *WebUIServer) remoteWriteAllowed(r *http.Request) bool {
-	return s.config.AllowRemoteWrite || remoteIsLoopback(r.RemoteAddr)
+	return s.config.AllowRemoteWrite || requestIsLocalLoopback(r)
 }
 
 // configWriteBlockedReason explains why the requesting client cannot write

@@ -17,6 +17,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strings"
 	"sync"
@@ -34,11 +35,13 @@ const defaultWebUIListenAddress = "127.0.0.1:7070"
 
 var (
 	errWebUINodeRequired      = errors.New("webui: node is required")
-	errWebUITokenRequired     = errors.New("webui: explicit 0.0.0.0 requires IVNPD_WEBUI_TOKEN with at least 16 bytes")
+	errWebUITokenRequired     = errors.New("webui: non-loopback bind or allowed hosts require IVNPD_WEBUI_TOKEN with at least 16 bytes")
 	errWebUIStarted           = errors.New("webui: already started")
 	errReseedNotStarted       = errors.New("reseed attempt did not start; an attempt may be backed off or unnecessary")
 	errUnterminatedScriptTag  = errors.New("unterminated script opening tag")
 	errUnterminatedScriptBody = errors.New("unterminated script body")
+	errWebUIEmptyAllowedHost  = errors.New("webui: empty entry in allowed hosts")
+	errWebUIInvalidHost       = errors.New("webui: allowed host must be an exact hostname or IP without scheme, port, or wildcard")
 )
 
 // WebUIConfig defines the ivnpd-owned WebUI listener.
@@ -47,11 +50,14 @@ type WebUIConfig struct {
 	BearerToken   string
 	ConfigPath    string
 	DisableAuth   bool
+	// AllowedHosts lists exact public Host names accepted when the WebUI is
+	// reached through a local reverse proxy or Portal Tunnel.
+	AllowedHosts []string
 	// AllowRemoteWrite permits configuration writes and restarts from
-	// non-loopback clients.
+	// non-loopback or reverse-proxied clients.
 	AllowRemoteWrite bool
-	// ShowPeers exposes peer router identities when the listener is not
-	// loopback-bound.
+	// ShowPeers exposes peer router identities for non-loopback or
+	// reverse-proxied clients.
 	ShowPeers bool
 	// ConfigOverrides applies the command-line overrides that main applies to
 	// the file configuration, so pending changes compare effective values.
@@ -59,9 +65,10 @@ type WebUIConfig struct {
 }
 
 type webUIAccessPolicy struct {
-	loopback    bool
-	listenHost  string
-	requireAuth bool
+	loopback     bool
+	listenHost   string
+	requireAuth  bool
+	allowedHosts map[string]struct{}
 }
 
 type trafficSample struct {
@@ -135,15 +142,20 @@ func NewWebUIServer(cfg WebUIConfig, node *node.Subsystem, logger *slog.Logger, 
 	if logger == nil {
 		logger = slog.Default()
 	}
+	allowedHosts, err := normalizeWebUIAllowedHosts(cfg.AllowedHosts)
+	if err != nil {
+		return nil, err
+	}
 	host, _, splitErr := net.SplitHostPort(cfg.ListenAddress)
-	if splitErr == nil && !cfg.DisableAuth && cfg.BearerToken == "" && !isLoopbackHost(host) {
+	needsRemoteAuth := (splitErr == nil && !isLoopbackHost(host)) || hasExternalAllowedHost(allowedHosts)
+	if !cfg.DisableAuth && cfg.BearerToken == "" && needsRemoteAuth {
 		tokenBytes := make([]byte, 16)
 		if _, err := rand.Read(tokenBytes); err == nil {
 			cfg.BearerToken = hex.EncodeToString(tokenBytes)
 			logger.Info("WebUI authentication token generated", "token", cfg.BearerToken)
 		}
 	}
-	policy, err := parseWebUIAccessPolicy(cfg.ListenAddress, cfg.BearerToken, cfg.DisableAuth)
+	policy, err := parseWebUIAccessPolicy(cfg.ListenAddress, cfg.BearerToken, cfg.DisableAuth, cfg.AllowedHosts)
 	if err != nil {
 		return nil, err
 	}
@@ -239,21 +251,37 @@ func writeRestarting(w http.ResponseWriter) {
 	}{Error: "router restarting", Restarting: true})
 }
 
-func parseWebUIAccessPolicy(listenAddress, bearerToken string, disableAuth ...bool) (webUIAccessPolicy, error) {
-	noAuth := len(disableAuth) > 0 && disableAuth[0]
+func parseWebUIAccessPolicy(listenAddress, bearerToken string, disableAuth bool, allowedHosts ...[]string) (webUIAccessPolicy, error) {
+	var rawAllowed []string
+	if len(allowedHosts) > 0 {
+		rawAllowed = allowedHosts[0]
+	}
+	normalizedAllowed, err := normalizeWebUIAllowedHosts(rawAllowed)
+	if err != nil {
+		return webUIAccessPolicy{}, err
+	}
 	host, _, err := net.SplitHostPort(listenAddress)
 	if err != nil {
 		return webUIAccessPolicy{}, fmt.Errorf("webui: listen address must include host and port: %w", err)
 	}
+	externalAllowed := hasExternalAllowedHost(normalizedAllowed)
 	if strings.EqualFold(host, "localhost") {
-		return webUIAccessPolicy{loopback: true, listenHost: "localhost", requireAuth: !noAuth && bearerToken != ""}, nil
+		if externalAllowed && !disableAuth && len(bearerToken) < 16 {
+			return webUIAccessPolicy{}, errWebUITokenRequired
+		}
+		requireAuth := !disableAuth && (bearerToken != "" || externalAllowed)
+		return webUIAccessPolicy{loopback: true, listenHost: "localhost", requireAuth: requireAuth, allowedHosts: normalizedAllowed}, nil
 	}
 	ip := net.ParseIP(host)
 	if ip != nil && ip.IsLoopback() {
-		return webUIAccessPolicy{loopback: true, listenHost: host, requireAuth: !noAuth && bearerToken != ""}, nil
+		if externalAllowed && !disableAuth && len(bearerToken) < 16 {
+			return webUIAccessPolicy{}, errWebUITokenRequired
+		}
+		requireAuth := !disableAuth && (bearerToken != "" || externalAllowed)
+		return webUIAccessPolicy{loopback: true, listenHost: host, requireAuth: requireAuth, allowedHosts: normalizedAllowed}, nil
 	}
-	if noAuth {
-		return webUIAccessPolicy{loopback: false, listenHost: host, requireAuth: false}, nil
+	if disableAuth {
+		return webUIAccessPolicy{loopback: false, listenHost: host, requireAuth: false, allowedHosts: normalizedAllowed}, nil
 	}
 	if ip == nil && host != "0.0.0.0" {
 		return webUIAccessPolicy{}, fmt.Errorf("webui: listen host %q is not a valid IP or hostname", host)
@@ -261,15 +289,129 @@ func parseWebUIAccessPolicy(listenAddress, bearerToken string, disableAuth ...bo
 	if len(bearerToken) < 16 {
 		return webUIAccessPolicy{}, errWebUITokenRequired
 	}
-	return webUIAccessPolicy{loopback: false, listenHost: host, requireAuth: true}, nil
+	return webUIAccessPolicy{loopback: false, listenHost: host, requireAuth: true, allowedHosts: normalizedAllowed}, nil
+}
+
+func parseWebUIAllowedHosts(raw string) ([]string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, nil
+	}
+	parts := strings.Split(trimmed, ",")
+	hosts := make([]string, 0, len(parts))
+	for _, part := range parts {
+		normalized, err := normalizeWebUIAllowedHost(part)
+		if err != nil {
+			return nil, err
+		}
+		hosts = append(hosts, normalized)
+	}
+	return hosts, nil
+}
+
+func normalizeWebUIAllowedHosts(entries []string) (map[string]struct{}, error) {
+	if len(entries) == 0 {
+		return nil, nil
+	}
+	allowed := make(map[string]struct{}, len(entries))
+	for _, entry := range entries {
+		normalized, err := normalizeWebUIAllowedHost(entry)
+		if err != nil {
+			return nil, err
+		}
+		allowed[normalized] = struct{}{}
+	}
+	return allowed, nil
+}
+
+func normalizeWebUIAllowedHost(raw string) (string, error) {
+	host := strings.TrimSpace(raw)
+	if host == "" {
+		return "", errWebUIEmptyAllowedHost
+	}
+	if strings.ContainsAny(host, " \t\r\n/*?#@\\") {
+		return "", fmt.Errorf("%w: %q", errWebUIInvalidHost, raw)
+	}
+	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		inner := host[1 : len(host)-1]
+		addr, err := netip.ParseAddr(inner)
+		if err != nil || !addr.Is6() {
+			return "", fmt.Errorf("%w: %q", errWebUIInvalidHost, raw)
+		}
+		return addr.Unmap().String(), nil
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		return addr.Unmap().String(), nil
+	}
+	if strings.Contains(host, ":") {
+		return "", fmt.Errorf("%w: %q", errWebUIInvalidHost, raw)
+	}
+	host = strings.ToLower(strings.TrimSuffix(host, "."))
+	if host == "" || len(host) > 255 {
+		return "", fmt.Errorf("%w: %q", errWebUIInvalidHost, raw)
+	}
+	for _, label := range strings.Split(host, ".") {
+		if label == "" || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return "", fmt.Errorf("%w: %q", errWebUIInvalidHost, raw)
+		}
+		for i := range len(label) {
+			c := label[i]
+			valid := (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-'
+			if !valid {
+				return "", fmt.Errorf("%w: %q", errWebUIInvalidHost, raw)
+			}
+		}
+	}
+	return host, nil
+}
+
+func hasExternalAllowedHost(allowed map[string]struct{}) bool {
+	for host := range allowed {
+		if !isLoopbackHost(host) {
+			return true
+		}
+	}
+	return false
 }
 
 func isLoopbackHost(host string) bool {
-	if strings.EqualFold(host, "localhost") {
+	if strings.EqualFold(strings.TrimSuffix(host, "."), "localhost") {
 		return true
 	}
 	ip := net.ParseIP(host)
 	return ip != nil && ip.IsLoopback()
+}
+
+func normalizedRequestHost(hostPort string) string {
+	host := strings.TrimSpace(hostPort)
+	if parsedHost, _, err := net.SplitHostPort(host); err == nil {
+		host = parsedHost
+	} else if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		host = host[1 : len(host)-1]
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		return addr.Unmap().String()
+	}
+	return strings.ToLower(strings.TrimSuffix(host, "."))
+}
+
+// requestIsLocalLoopback reports whether r arrived directly from a loopback
+// peer targeting a loopback Host without reverse-proxy forwarding headers.
+func requestIsLocalLoopback(r *http.Request) bool {
+	if !remoteIsLoopback(r.RemoteAddr) {
+		return false
+	}
+	if !isLoopbackHost(normalizedRequestHost(r.Host)) {
+		return false
+	}
+	return !hasForwardingHeaders(r)
+}
+
+func hasForwardingHeaders(r *http.Request) bool {
+	return r.Header.Get("Forwarded") != "" ||
+		r.Header.Get("X-Forwarded-For") != "" ||
+		r.Header.Get("X-Forwarded-Host") != "" ||
+		r.Header.Get("X-Forwarded-Proto") != ""
 }
 
 // Start opens the listener and starts the telemetry stream.
@@ -574,23 +716,28 @@ func remoteIsLoopback(remoteAddress string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
-// allowsHost applies the DNS-rebinding Host allowlist. A loopback-bound
-// listener accepts only loopback names. An unauthenticated listener on another
-// address accepts loopback names and IP literals, because a rebinding page
-// always presents its own DNS name. Only a bearer token, which a rebinding
-// page cannot present, lifts the allowlist on a non-loopback listener.
+// allowsHost applies the DNS-rebinding Host allowlist. Loopback names are
+// always accepted. When explicit allowed hosts are configured, non-loopback
+// Host headers must match an entry exactly. Otherwise, a loopback-bound
+// listener rejects non-loopback hosts, an unauthenticated non-loopback
+// listener accepts IP literals only, and an authenticated non-loopback
+// listener lifts the allowlist.
 func (p webUIAccessPolicy) allowsHost(hostPort string) bool {
-	host := hostPort
-	if parsedHost, _, err := net.SplitHostPort(hostPort); err == nil {
-		host = parsedHost
+	host := normalizedRequestHost(hostPort)
+	if host == "" {
+		return false
 	}
-	if strings.EqualFold(strings.TrimSuffix(host, "."), "localhost") {
+	if isLoopbackHost(host) {
 		return true
+	}
+	if len(p.allowedHosts) > 0 {
+		_, ok := p.allowedHosts[host]
+		return ok
 	}
 	ip := net.ParseIP(host)
 	switch {
 	case p.loopback:
-		return ip != nil && ip.IsLoopback()
+		return false
 	case p.requireAuth:
 		return true
 	default:
@@ -650,6 +797,9 @@ func (s *WebUIServer) handleEvents(w http.ResponseWriter, r *http.Request) {
 		writeRestarting(w)
 		return
 	}
+	// Clear the HTTP server WriteTimeout so long-lived SSE streams stay open.
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
+
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache, no-store")
 	w.Header().Set("Connection", "keep-alive")
