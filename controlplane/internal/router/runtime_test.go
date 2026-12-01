@@ -995,3 +995,92 @@ func TestRouterPreservesEstablishedTunnelSender(t *testing.T) {
 		t.Fatalf("configured established sender was replaced: %v", err)
 	}
 }
+
+type stepClock struct {
+	mu  sync.Mutex
+	now time.Time
+}
+
+func (c *stepClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *stepClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	c.now = c.now.Add(d)
+	c.mu.Unlock()
+}
+
+func TestRouterMaintenanceReseedBacksOffOnLowPeerSuccessAndDesynchronizes(t *testing.T) {
+	clock := &stepClock{now: time.Unix(1_700_000_000, 0)}
+	log := new(eventLog)
+	reseed := &fakeReseed{
+		log: log,
+		fn: func(_ context.Context, _ []string, _ *controlplanenetdb.Database, _ uint64) (controlplanereseed.ReseedResult, error) {
+			return controlplanereseed.ReseedResult{Admitted: 1}, nil
+		},
+	}
+	rt, _, _ := newReseedRuntimeForTest(t, Config{
+		PriorityReseedEndpoints: []string{"https://hotseed.gosuda.org/i2pseeds.su3?netid=105"},
+		ReseedEndpoints:         []string{"https://reseed.example/i2p"},
+	}, log, reseed, clock)
+	rt.deps.Database = controlplanenetdb.NewDatabase(foundation.Hash{1, 2, 3, 4}, 64)
+
+	// Initial startup reseed runs immediately.
+	done := rt.MaintainReseed(context.Background())
+	if done == nil {
+		t.Fatal("initial reseed did not start")
+	}
+	<-done
+	if calls := reseed.callCount(); calls != 1 {
+		t.Fatalf("initial reseed calls = %d, want 1", calls)
+	}
+
+	// Immediate follow-up maintenance ticks (simulating 1s ticker on small netId=105)
+	// must NOT re-trigger reseed while inside the prime cooldown window.
+	for range 10 {
+		clock.Advance(time.Second)
+		if d := rt.MaintainReseed(context.Background()); d != nil {
+			t.Fatal("maintenance reseed fired during low-peer prime cooldown")
+		}
+	}
+	if calls := reseed.callCount(); calls != 1 {
+		t.Fatalf("cooldown reseed calls = %d, want 1", calls)
+	}
+
+	// Stepping past each cooldown walks the escalating prime ladder up to the ~30m cap.
+	var prevDelay time.Duration
+	for step := range len(reseedLowPeerCooldowns) {
+		rt.reseedMu.Lock()
+		nextAt := rt.reseedNext
+		delay := rt.reseedBackoff
+		rt.reseedMu.Unlock()
+		if delay < reseedLowPeerCooldowns[step] {
+			t.Fatalf("step %d delay = %v, want >= %v", step, delay, reseedLowPeerCooldowns[step])
+		}
+		if step > 0 && delay <= prevDelay {
+			t.Fatalf("step %d delay %v did not escalate above %v", step, delay, prevDelay)
+		}
+		prevDelay = delay
+		clock.Advance(nextAt.Sub(clock.Now()) + time.Second)
+		d := rt.MaintainReseed(context.Background())
+		if d == nil {
+			t.Fatalf("step %d reseed did not run after cooldown elapsed", step)
+		}
+		<-d
+	}
+
+	// Distinct router hashes produce distinct deterministic phase offsets.
+	rtA := &Router{deps: Dependencies{Database: controlplanenetdb.NewDatabase(foundation.Hash{0x11, 0x22}, 8)}}
+	rtB := &Router{deps: Dependencies{Database: controlplanenetdb.NewDatabase(foundation.Hash{0xaa, 0xbb}, 8)}}
+	jitterA := rtA.reseedPhaseJitter(reseedLowPeerCooldowns[len(reseedLowPeerCooldowns)-1], 1)
+	jitterB := rtB.reseedPhaseJitter(reseedLowPeerCooldowns[len(reseedLowPeerCooldowns)-1], 1)
+	if jitterA == jitterB {
+		t.Fatalf("distinct router hashes produced identical phase jitter %v", jitterA)
+	}
+	if jitterA < 0 || jitterA >= reseedMaxJitterPrime || jitterB < 0 || jitterB >= reseedMaxJitterPrime {
+		t.Fatalf("jitter out of bounds: A=%v B=%v max=%v", jitterA, jitterB, reseedMaxJitterPrime)
+	}
+}

@@ -2,6 +2,7 @@ package router
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"net"
 	"net/netip"
@@ -30,9 +31,32 @@ var (
 
 const (
 	reseedBootstrapMinimum = 150
-	reseedInitialBackoff   = time.Minute
-	reseedMaximumBackoff   = time.Hour
+	reseedMaxJitterPrime   = 313 * time.Second // prime jitter ceiling (~5m13s)
 )
+
+// Prime-second cooldown steps used after a successful reseed when the routing
+// table still has fewer than reseedBootstrapMinimum usable peers (for example
+// on a small dedicated overlay such as netId=105). Prime durations paired with
+// a deterministic per-router hash offset prevent fleet-wide resonance.
+var reseedLowPeerCooldowns = [...]time.Duration{
+	67 * time.Second,
+	137 * time.Second,
+	277 * time.Second,
+	557 * time.Second,
+	1117 * time.Second,
+	1801 * time.Second,
+}
+
+// Prime-second backoff steps used after failed reseed attempts.
+var reseedFailureBackoffs = [...]time.Duration{
+	61 * time.Second,
+	127 * time.Second,
+	257 * time.Second,
+	521 * time.Second,
+	1031 * time.Second,
+	1801 * time.Second,
+	3593 * time.Second,
+}
 
 // State is the lifecycle state of an embedded Router.
 type State uint8
@@ -270,6 +294,12 @@ type Router struct {
 	reseedNext time.Time
 	// +checklocks:reseedMu
 	reseedBackoff time.Duration
+	// +checklocks:reseedMu
+	reseedFailStep int
+	// +checklocks:reseedMu
+	reseedLowPeerStep int
+	// +checklocks:reseedMu
+	reseedAttempt uint64
 }
 
 // New validates and wires an embedded Router. It performs no network I/O.
@@ -782,6 +812,7 @@ func (r *Router) startReseed(ctx context.Context) <-chan struct{} {
 	r.reseedErr = nil
 	r.reseedMu.Unlock()
 
+	routersBefore := r.deps.Database.Routers().Len()
 	r.wg.Go(func() {
 		var result controlplanereseed.ReseedResult
 		var err error
@@ -799,13 +830,7 @@ func (r *Router) startReseed(ctx context.Context) <-chan struct{} {
 				}
 				anchors := result.Anchors
 				r.wg.Go(func() { r.verifyReseedAnchors(ctx, anchors) })
-				r.reseedMu.Lock()
-				r.reseedErr = nil
-				r.reseedRunning = false
-				r.reseedBackoff = 0
-				r.reseedNext = time.Time{}
-				close(done)
-				r.reseedMu.Unlock()
+				r.finishReseed(done, routersBefore, nil)
 				return
 			}
 		}
@@ -820,25 +845,86 @@ func (r *Router) startReseed(ctx context.Context) <-chan struct{} {
 		if r.deps.ReseedOutcome != nil {
 			r.deps.ReseedOutcome(err)
 		}
-
-		r.reseedMu.Lock()
-		r.reseedErr = err
-		r.reseedRunning = false
-		if err == nil {
-			r.reseedBackoff = 0
-			r.reseedNext = time.Time{}
-		} else {
-			if r.reseedBackoff == 0 {
-				r.reseedBackoff = reseedInitialBackoff
-			} else {
-				r.reseedBackoff = min(reseedMaximumBackoff, r.reseedBackoff*2)
-			}
-			r.reseedNext = r.deps.Clock.Now().Add(r.reseedBackoff)
-		}
-		close(done)
-		r.reseedMu.Unlock()
+		r.finishReseed(done, routersBefore, err)
 	})
 	return done
+}
+
+// finishReseed records reseed completion and schedules the next allowed
+// attempt using prime-second intervals plus a deterministic per-router hash
+// phase offset. Successful fetches on small overlays (< reseedBootstrapMinimum
+// usable peers) back off along reseedLowPeerCooldowns instead of hammering the
+// reseed endpoint on every maintenance tick.
+//
+// +checklocksexclude:r.reseedMu
+func (r *Router) finishReseed(done chan struct{}, routersBefore int, err error) {
+	afterNow := r.deps.Clock.Now()
+	routersAfter := r.deps.Database.Routers().Len()
+	hasEnough := err == nil && r.hasUsableReseedPeers(afterNow, reseedBootstrapMinimum)
+
+	r.reseedMu.Lock()
+	r.reseedErr = err
+	r.reseedRunning = false
+	r.reseedAttempt++
+	attempt := r.reseedAttempt
+
+	var base time.Duration
+	switch {
+	case err != nil:
+		step := min(r.reseedFailStep, len(reseedFailureBackoffs)-1)
+		base = reseedFailureBackoffs[step]
+		if r.reseedFailStep < len(reseedFailureBackoffs)-1 {
+			r.reseedFailStep++
+		}
+	case hasEnough:
+		r.reseedFailStep = 0
+		r.reseedLowPeerStep = 0
+		base = reseedLowPeerCooldowns[0]
+	default:
+		r.reseedFailStep = 0
+		if routersAfter > routersBefore {
+			// New peers arrived; wait one short prime interval to catch
+			// concurrent joins, then escalate if the population stops growing.
+			base = reseedLowPeerCooldowns[0]
+			r.reseedLowPeerStep = 1
+		} else {
+			step := min(r.reseedLowPeerStep, len(reseedLowPeerCooldowns)-1)
+			base = reseedLowPeerCooldowns[step]
+			if r.reseedLowPeerStep < len(reseedLowPeerCooldowns)-1 {
+				r.reseedLowPeerStep++
+			}
+		}
+	}
+
+	delay := base + r.reseedPhaseJitter(base, attempt)
+	r.reseedBackoff = delay
+	r.reseedNext = afterNow.Add(delay)
+	close(done)
+	r.reseedMu.Unlock()
+}
+
+// reseedPhaseJitter returns a deterministic offset in [0, min(base/4, reseedMaxJitterPrime))
+// derived from the local router hash and attempt counter to desynchronize peers
+// across a fleet while remaining deterministic in simulation tests.
+func (r *Router) reseedPhaseJitter(base time.Duration, attempt uint64) time.Duration {
+	spanSec := min(int64(base/time.Second)/4, int64(reseedMaxJitterPrime/time.Second))
+	if spanSec <= 1 {
+		return 0
+	}
+	var local foundation.Hash
+	if r.deps.Database != nil {
+		local = r.deps.Database.Routers().Local()
+	}
+	h := uint64(0x9e3779b97f4a7c15) ^ attempt
+	for i := 0; i+8 <= len(local); i += 8 {
+		h ^= binary.LittleEndian.Uint64(local[i : i+8])
+		h *= 0xbf58476d1ce4e5b9
+		h ^= h >> 30
+	}
+	h ^= h >> 27
+	h *= 0x94d049bb133111eb
+	h ^= h >> 31
+	return time.Duration(h%uint64(spanSec)) * time.Second
 }
 
 // verifyReseedAnchors asynchronously probes reseed anchors selected closest to

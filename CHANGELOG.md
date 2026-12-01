@@ -2,6 +2,13 @@
 
 This file records the observable changes of each `IVNP` release. The release workflow [`.github/workflows/release.yml`](.github/workflows/release.yml) publishes curated notes from `docs/releases/<tag>.md` when present and otherwise extracts the matching section from this file. A tag containing a hyphen (such as `v0.8.1-rc.1`) publishes a pre-release.
 
+## [v0.10.2] - 2026-12-01
+
+This patch release fixes an excessive reseed polling loop on small overlays (`< 150` usable peers, such as `netId = 105`) where successful reseed fetches reset `reseedNext` to zero and caused maintenance ticks to re-fetch `/i2pseeds.su3` roughly once per second.
+
+### Control Plane Reliability
+- **Prime-interval anti-resonance reseed cooldown (`controlplane/internal/router/runtime.go`)**: Replaced immediate zero-cooldown resets after successful reseed fetches with prime-second escalating cooldowns (`67s`, `137s`, `277s`, `557s`, `1117s`, `1801s` cap when usable peers remain below `reseedBootstrapMinimum`; `61s` through `3593s` on failures) combined with a deterministic local-router-hash phase offset (`< 313s`) to prevent fleet-wide resonance while remaining deterministic in simulation tests. Net-new peer discovery resets the low-peer ladder to the `67s` tier so newly growing overlays converge quickly without flooding reseed servers.
+
 ## [v0.10.1] - 2026-12-01
 
 This patch release fixes a shutdown data race in `controlplane/internal/router.TransportMux` between `Wait()` (`setupWG.Wait`) and concurrent `PrepareSession()` (`acquireSetupAttempt` calling `setupWG.Add(1)`).
