@@ -404,13 +404,13 @@ func configureDedicatedCrawlerRouter(cfg DedicatedRunnerConfig) state.Configurat
 	op.Tunnel.BuildPendingCapacity = 24
 	op.Tunnel.MaintenanceInterval = 5 * time.Second
 	op.Tunnel.ProbeTimeout = 10 * time.Second
-	op.Tunnel.DisableIPRestriction = true
-	op.Tunnel.IPRestriction = 0
-	op.NetDB.DisableBucketSubnetQuota = true
-	op.NetDB.BucketSubnetQuota = 0
+	op.Tunnel.DisableIPRestriction = false
+	op.Tunnel.IPRestriction = 2
+	op.NetDB.DisableBucketSubnetQuota = false
+	op.NetDB.BucketSubnetQuota = 2
 	op.NetDB.MinRouters = 1
-	op.NetDB.RouterInfoFloodfillK = 1
-	op.NetDB.LeaseSetFloodfillK = 1
+	op.NetDB.RouterInfoFloodfillK = 5
+	op.NetDB.LeaseSetFloodfillK = 4
 	op.NetDB.BucketCapacity = 32
 	op.NetDB.LookupCapacity = 48
 	return op

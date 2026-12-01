@@ -427,8 +427,20 @@ func TestConfigureDedicatedCrawlerRouterProfileTransitAndIPv6(t *testing.T) {
 	if base.NTCP2.MaxSessions != defaultDedicatedMaxSessions || base.VQUIC.MaxSessions != defaultDedicatedMaxSessions {
 		t.Fatalf("dedicated MaxSessions = (%d, %d), want %d", base.NTCP2.MaxSessions, base.VQUIC.MaxSessions, defaultDedicatedMaxSessions)
 	}
-	if base.Reseed.Enabled || !base.Tunnel.DisableBandwidthLimit || base.NetDB.RouterInfoFloodfillK != 1 || base.NetDB.LeaseSetFloodfillK != 1 {
-		t.Fatalf("dedicated profile defaults not applied: reseed=%t uncapBW=%t riK=%d lsK=%d", base.Reseed.Enabled, base.Tunnel.DisableBandwidthLimit, base.NetDB.RouterInfoFloodfillK, base.NetDB.LeaseSetFloodfillK)
+	if base.Reseed.Enabled || !base.Tunnel.DisableBandwidthLimit {
+		t.Fatalf("dedicated crawler reseed=%t disableBW=%t, want false/true", base.Reseed.Enabled, base.Tunnel.DisableBandwidthLimit)
+	}
+	if base.NetDB.MinRouters != 1 || base.NetDB.RouterInfoFloodfillK != 5 || base.NetDB.LeaseSetFloodfillK != 4 {
+		t.Fatalf("dedicated NetDB floodfill = minRouters:%d riK:%d lsK:%d, want 1/5/4",
+			base.NetDB.MinRouters, base.NetDB.RouterInfoFloodfillK, base.NetDB.LeaseSetFloodfillK)
+	}
+	if base.NetDB.BucketSubnetQuota != 2 || base.NetDB.DisableBucketSubnetQuota {
+		t.Fatalf("dedicated NetDB subnet quota = %d disabled=%t, want 2/false",
+			base.NetDB.BucketSubnetQuota, base.NetDB.DisableBucketSubnetQuota)
+	}
+	if base.Tunnel.IPRestriction != 2 || base.Tunnel.DisableIPRestriction {
+		t.Fatalf("dedicated tunnel IP restriction = %d disabled=%t, want 2/false",
+			base.Tunnel.IPRestriction, base.Tunnel.DisableIPRestriction)
 	}
 
 	dual := configureDedicatedCrawlerRouter(DedicatedRunnerConfig{
