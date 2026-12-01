@@ -17,6 +17,12 @@ type (
 	DestinationPolicy     = controlplane.DestinationPolicy
 	DestinationPolicyKind = controlplane.DestinationPolicyKind
 	ServiceListeners      = noderuntime.ServiceListeners
+	NetworkChangeKind     = noderuntime.NetworkChangeKind
+	NetworkChangeSignal   = noderuntime.NetworkChangeSignal
+	DomainDialLeg         = noderuntime.DomainDialLeg
+	DomainDialSchedule    = noderuntime.DomainDialSchedule
+	DomainEndpoint        = noderuntime.DomainEndpoint
+	MigrationCoordinator  = noderuntime.MigrationCoordinator
 )
 
 const (
@@ -24,7 +30,14 @@ const (
 	DestinationEncryptedWithoutAuth       = controlplane.DestinationEncryptedNone
 	DestinationEncryptedWithDiffieHellman = controlplane.DestinationEncryptedDH
 	DestinationEncryptedWithPreSharedKey  = controlplane.DestinationEncryptedPSK
+
+	NetworkChangeTopology = noderuntime.NetworkChangeTopology
+	NetworkChangeDown     = noderuntime.NetworkChangeDown
+	NetworkChangeUp       = noderuntime.NetworkChangeUp
 )
+
+// WithDomainDialSchedule attaches a per-call DomainDialSchedule to ctx.
+var WithDomainDialSchedule = noderuntime.WithDomainDialSchedule
 
 // NewSubsystem opens encrypted state without starting listeners. Start activates
 // transports and enabled client services; it does not wait for tunnel readiness.

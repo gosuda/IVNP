@@ -65,28 +65,30 @@ const (
 // StreamPortRoute registers one TCP transport context (VTLS or NTCP2) on a
 // potentially shared TCP port across multiple network IDs.
 type StreamPortRoute struct {
-	Endpoint      Endpoint
-	ShareGroup    string
-	Protocol      StreamProtocolKind
-	NetworkID     uint8
-	StaticPrivate []byte
-	RouterHash    []byte
-	StaticIV      []byte
-	ShortID       [veil.ShortIDSize]byte
-	Fallback      bool
+	Endpoint         Endpoint
+	ShareGroup       string
+	Protocol         StreamProtocolKind
+	NetworkID        uint8
+	StaticPrivate    []byte
+	RouterHash       []byte
+	StaticIV         []byte
+	ShortID          [veil.ShortIDSize]byte
+	Fallback         bool
+	FallbackPriority int
 }
 
 // UDPPortRoute registers one UDP transport context (VQUIC or SSU2) on a
 // potentially shared UDP port across multiple network IDs.
 type UDPPortRoute struct {
-	Endpoint      Endpoint
-	ShareGroup    string
-	Protocol      UDPProtocolKind
-	NetworkID     uint8
-	StaticPrivate []byte
-	ShortID       [veil.ShortIDSize]byte
-	MatchPacket   func(packet []byte, remote netip.AddrPort) bool
-	Fallback      bool
+	Endpoint         Endpoint
+	ShareGroup       string
+	Protocol         UDPProtocolKind
+	NetworkID        uint8
+	StaticPrivate    []byte
+	ShortID          [veil.ShortIDSize]byte
+	MatchPacket      func(packet []byte, remote netip.AddrPort) bool
+	Fallback         bool
+	FallbackPriority int
 }
 
 // SharedPortSocketRuntime is an optional SocketRuntime extension allowing
@@ -414,6 +416,16 @@ func (b *sharedStreamBinding) classifyAndDispatch(conn net.Conn) {
 	_ = conn.Close()
 }
 
+func preferFallback(candFallback bool, candPriority int, candNetID uint8, curFallback bool, curPriority int, curNetID uint8) bool {
+	if candFallback != curFallback {
+		return candFallback
+	}
+	if candPriority != curPriority {
+		return candPriority > curPriority
+	}
+	return candNetID < curNetID
+}
+
 func (b *sharedStreamBinding) matchTLSClientHello(payload, fullRecord []byte) *sharedStreamListener {
 	parsedCH, parseErr := veil.ParseClientHello(payload)
 	canAuthVTLS := parseErr == nil &&
@@ -435,7 +447,7 @@ func (b *sharedStreamBinding) matchTLSClientHello(payload, fullRecord []byte) *s
 			if route.protocol != StreamProtocolVTLS {
 				continue
 			}
-			if fallbackRoute == nil || (route.fallback && !fallbackRoute.fallback) {
+			if fallbackRoute == nil || preferFallback(route.fallback, route.fallbackPriority, route.networkID, fallbackRoute.fallback, fallbackRoute.fallbackPriority, fallbackRoute.networkID) {
 				fallbackRoute = route
 			}
 			if route.staticKey == nil {
@@ -459,8 +471,7 @@ func (b *sharedStreamBinding) matchTLSClientHello(payload, fullRecord []byte) *s
 			if route.protocol != StreamProtocolVTLS {
 				continue
 			}
-			preferFallback := fallbackRoute == nil || (route.fallback && !fallbackRoute.fallback)
-			if preferFallback {
+			if fallbackRoute == nil || preferFallback(route.fallback, route.fallbackPriority, route.networkID, fallbackRoute.fallback, fallbackRoute.fallbackPriority, fallbackRoute.networkID) {
 				fallbackRoute = route
 			}
 		}
@@ -502,14 +513,15 @@ func (b *sharedStreamBinding) matchNTCP2OrFallback(hdr64 []byte) *sharedStreamLi
 }
 
 type sharedStreamListener struct {
-	protocol      StreamProtocolKind
-	networkID     uint8
-	staticPrivate []byte
-	staticKey     *ecdh.PrivateKey
-	routerHash    []byte
-	staticIV      []byte
-	shortID       [veil.ShortIDSize]byte
-	fallback      bool
+	protocol         StreamProtocolKind
+	networkID        uint8
+	staticPrivate    []byte
+	staticKey        *ecdh.PrivateKey
+	routerHash       []byte
+	staticIV         []byte
+	shortID          [veil.ShortIDSize]byte
+	fallback         bool
+	fallbackPriority int
 
 	binding *sharedStreamBinding
 	addr    net.Addr
@@ -545,16 +557,17 @@ func newSharedStreamListener(route StreamPortRoute) (*sharedStreamListener, erro
 		return nil, errSharedNTCP2Identity
 	}
 	return &sharedStreamListener{
-		protocol:      route.Protocol,
-		networkID:     route.NetworkID,
-		staticPrivate: privCopy,
-		staticKey:     staticKey,
-		routerHash:    append([]byte(nil), route.RouterHash...),
-		staticIV:      append([]byte(nil), route.StaticIV...),
-		shortID:       route.ShortID,
-		fallback:      route.Fallback,
-		acceptCh:      make(chan net.Conn, sharedTCPAcceptQueue),
-		closeCh:       make(chan struct{}),
+		protocol:         route.Protocol,
+		networkID:        route.NetworkID,
+		staticPrivate:    privCopy,
+		staticKey:        staticKey,
+		routerHash:       append([]byte(nil), route.RouterHash...),
+		staticIV:         append([]byte(nil), route.StaticIV...),
+		shortID:          route.ShortID,
+		fallback:         route.Fallback,
+		fallbackPriority: route.FallbackPriority,
+		acceptCh:         make(chan net.Conn, sharedTCPAcceptQueue),
+		closeCh:          make(chan struct{}),
 	}, nil
 }
 
@@ -1015,7 +1028,7 @@ func (b *sharedUDPBinding) matchVQUICInitial(pkt []byte) *sharedUDPSocket {
 
 	var fallbackRoute *sharedUDPSocket
 	for _, route := range b.vquicRoutes {
-		if fallbackRoute == nil || (route.fallback && !fallbackRoute.fallback) {
+		if fallbackRoute == nil || preferFallback(route.fallback, route.fallbackPriority, route.networkID, fallbackRoute.fallback, fallbackRoute.fallbackPriority, fallbackRoute.networkID) {
 			fallbackRoute = route
 		}
 	}
@@ -1054,13 +1067,14 @@ func (b *sharedUDPBinding) matchVQUICInitial(pkt []byte) *sharedUDPSocket {
 }
 
 type sharedUDPSocket struct {
-	protocol      UDPProtocolKind
-	networkID     uint8
-	staticPrivate []byte
-	staticKey     *ecdh.PrivateKey
-	shortID       [veil.ShortIDSize]byte
-	matchPacket   func(packet []byte, remote netip.AddrPort) bool
-	fallback      bool
+	protocol         UDPProtocolKind
+	networkID        uint8
+	staticPrivate    []byte
+	staticKey        *ecdh.PrivateKey
+	shortID          [veil.ShortIDSize]byte
+	matchPacket      func(packet []byte, remote netip.AddrPort) bool
+	fallback         bool
+	fallbackPriority int
 
 	binding *sharedUDPBinding
 	addr    net.Addr
@@ -1115,16 +1129,17 @@ func newSharedUDPSocket(route UDPPortRoute) (*sharedUDPSocket, error) {
 		return nil, errSharedSSU2Matcher
 	}
 	return &sharedUDPSocket{
-		protocol:      route.Protocol,
-		networkID:     route.NetworkID,
-		staticPrivate: privCopy,
-		staticKey:     staticKey,
-		shortID:       route.ShortID,
-		matchPacket:   route.MatchPacket,
-		fallback:      route.Fallback,
-		rx:            make(chan sharedUDPPacket, sharedUDPRouteQueue),
-		closeCh:       make(chan struct{}),
-		deadlineWake:  make(chan struct{}, 1),
+		protocol:         route.Protocol,
+		networkID:        route.NetworkID,
+		staticPrivate:    privCopy,
+		staticKey:        staticKey,
+		shortID:          route.ShortID,
+		matchPacket:      route.MatchPacket,
+		fallback:         route.Fallback,
+		fallbackPriority: route.FallbackPriority,
+		rx:               make(chan sharedUDPPacket, sharedUDPRouteQueue),
+		closeCh:          make(chan struct{}),
+		deadlineWake:     make(chan struct{}, 1),
 	}, nil
 }
 

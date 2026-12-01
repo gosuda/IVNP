@@ -11,6 +11,7 @@ import (
 
 type ratchetReplyGate struct {
 	done             chan struct{}
+	barrier          *dataplane.RouterRatchetReplyBarrier
 	err              error
 	completed        bool
 	policyGeneration uint64
@@ -59,6 +60,7 @@ func (s *StreamingTunnelSender) ReserveRatchetReply(target foundation.Hash) (dat
 				continue
 			}
 			s.execution.RetireRatchetPeer(peer)
+			s.execution.ClearRatchetReplyBarrier(peer, failed.barrier)
 			delete(s.replyGates, peer)
 			break
 		}
@@ -71,8 +73,13 @@ func (s *StreamingTunnelSender) ReserveRatchetReply(target foundation.Hash) (dat
 	default:
 		return nil, dataplane.RouterErrRoutePreparationBusy
 	}
-	gate := &ratchetReplyGate{done: make(chan struct{}), policyGeneration: s.policyGeneration}
+	gate := &ratchetReplyGate{
+		done:             make(chan struct{}),
+		barrier:          dataplane.RouterNewRatchetReplyBarrier(),
+		policyGeneration: s.policyGeneration,
+	}
 	s.replyGates[target] = gate
+	s.execution.SetRatchetReplyBarrier(target, gate.barrier)
 	s.replies.Add(1)
 	reservation := &ratchetReplyReservation{sender: s, target: target, gate: gate, previous: previous}
 	gate.reservation = reservation
@@ -123,9 +130,13 @@ func (r *ratchetReplyReservation) releaseLocked() {
 func (r *ratchetReplyReservation) restorePreviousGate() {
 	s := r.sender
 	s.remoteMu.Lock()
+	var prevBarrier *dataplane.RouterRatchetReplyBarrier
+	var prevErr error
 	if r.previous != nil {
 		s.replyGates[r.target] = r.previous
 		r.gate.err = r.previous.err
+		prevBarrier = r.previous.barrier
+		prevErr = r.previous.err
 	} else {
 		delete(s.replyGates, r.target)
 	}
@@ -133,6 +144,12 @@ func (r *ratchetReplyReservation) restorePreviousGate() {
 	r.gate.reservation = nil
 	close(r.gate.done)
 	s.remoteMu.Unlock()
+	if prevBarrier != nil {
+		s.execution.SetRatchetReplyBarrier(r.target, prevBarrier)
+	} else {
+		s.execution.ClearRatchetReplyBarrier(r.target, r.gate.barrier)
+	}
+	r.gate.barrier.Complete(prevErr)
 }
 
 func (r *ratchetReplyReservation) Send(ctx context.Context, packet []byte) error {
@@ -234,6 +251,7 @@ func (r *ratchetReplyReservation) sendPrepared(ctx context.Context, packet []byt
 func (r *ratchetReplyReservation) complete(err error) {
 	s := r.sender
 	s.remoteMu.Lock()
+	completedNow := false
 	if !r.gate.completed {
 		r.gate.err = err
 		r.gate.completed = true
@@ -242,8 +260,15 @@ func (r *ratchetReplyReservation) complete(err error) {
 			delete(s.replyGates, r.target)
 		}
 		close(r.gate.done)
+		completedNow = true
 	}
 	s.remoteMu.Unlock()
+	if completedNow {
+		if err == nil {
+			s.execution.ClearRatchetReplyBarrier(r.target, r.gate.barrier)
+		}
+		r.gate.barrier.Complete(err)
+	}
 	<-s.replySlots
 	s.replies.Done()
 }

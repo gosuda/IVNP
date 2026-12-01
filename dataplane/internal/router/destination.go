@@ -38,7 +38,16 @@ type DestinationManager struct {
 // it must wrap them in Garlic and deliver them through the selected I2P tunnel.
 type DestinationSessionConfig struct {
 	Streaming dataplanestreamingtunnel.TunnelNetworkConfig
-	Default   bool
+	// ExternalStreaming attaches an externally owned TunnelNetwork shared
+	// across a MigrationDomain. When non-nil, DestinationSession does not
+	// allocate or close the streaming network on teardown.
+	ExternalStreaming *dataplanestreamingtunnel.TunnelNetwork
+	// NetworkName tags authenticated inbound deliveries entering this session.
+	NetworkName string
+	Default     bool
+	// BeforeRelease runs synchronously during shutdown before Release wipes
+	// sensitive cryptographic material (for example retiring a DomainRouteTable slot).
+	BeforeRelease func()
 	// Release tears down resources owned by this destination after its
 	// streaming endpoint has cancelled and joined.
 	Release func()
@@ -48,12 +57,15 @@ type DestinationSessionConfig struct {
 // StreamBackend shape through DialI2P and ListenI2P; it never exposes a peer
 // transport socket as an I2P connection.
 type DestinationSession struct {
-	manager *DestinationManager
-	hash    foundation.Hash
-	stream  *dataplanestreamingtunnel.TunnelNetwork
-	sender  dataplanestreamingtunnel.TunnelSender
-	release func()
-	once    sync.Once
+	manager       *DestinationManager
+	hash          foundation.Hash
+	stream        *dataplanestreamingtunnel.TunnelNetwork
+	ownsStream    bool
+	networkName   string
+	sender        dataplanestreamingtunnel.TunnelSender
+	beforeRelease func()
+	release       func()
+	once          sync.Once
 
 	routeMu sync.RWMutex
 	// +checklocks:routeMu
@@ -73,21 +85,45 @@ func (m *DestinationManager) Create(config DestinationSessionConfig) (*Destinati
 	if m == nil {
 		return nil, ErrDestinationNotFound
 	}
-	stream, err := dataplanestreamingtunnel.NewTunnelNetwork(config.Streaming)
-	if err != nil {
-		return nil, err
+	var stream *dataplanestreamingtunnel.TunnelNetwork
+	var err error
+	ownsStream := config.ExternalStreaming == nil
+	if ownsStream {
+		stream, err = dataplanestreamingtunnel.NewTunnelNetwork(config.Streaming)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		stream = config.ExternalStreaming
+		if config.Streaming.Destination == nil {
+			return nil, dataplanestreamingtunnel.ErrTunnelDestination
+		}
 	}
 	hash := config.Streaming.Destination.Hash()
-	session := &DestinationSession{manager: m, hash: hash, stream: stream, sender: config.Streaming.Sender, release: config.Release, routes: make(map[destination.DestinationRoute]*destinationSubscription)}
+	session := &DestinationSession{
+		manager:       m,
+		hash:          hash,
+		stream:        stream,
+		ownsStream:    ownsStream,
+		networkName:   config.NetworkName,
+		sender:        config.Streaming.Sender,
+		beforeRelease: config.BeforeRelease,
+		release:       config.Release,
+		routes:        make(map[destination.DestinationRoute]*destinationSubscription),
+	}
 	m.mu.Lock()
 	if m.closed {
 		m.mu.Unlock()
-		_ = stream.Close()
+		if ownsStream {
+			_ = stream.Close()
+		}
 		return nil, net.ErrClosed
 	}
 	if _, exists := m.sessions[hash]; exists {
 		m.mu.Unlock()
-		_ = stream.Close()
+		if ownsStream {
+			_ = stream.Close()
+		}
 		return nil, ErrDestinationExists
 	}
 	m.sessions[hash] = session
@@ -164,6 +200,9 @@ func (m *DestinationManager) HandleMessage(ctx context.Context, delivery datapla
 	m.mu.RUnlock()
 	if session == nil {
 		return ErrDestinationNotFound
+	}
+	if delivery.InboundNetwork == "" && session.networkName != "" {
+		delivery.InboundNetwork = session.networkName
 	}
 	if delivery.Protocol == dataplanestreamingtunnel.ProtocolStreaming {
 		return session.stream.HandleDelivery(ctx, delivery)
@@ -361,8 +400,11 @@ func (s *DestinationSession) shutdown() {
 		for _, subscription := range subscriptions {
 			subscription.close(false)
 		}
-		if s.stream != nil {
+		if s.ownsStream && s.stream != nil {
 			_ = s.stream.Close()
+		}
+		if s.beforeRelease != nil {
+			s.beforeRelease()
 		}
 		if s.release != nil {
 			s.release()

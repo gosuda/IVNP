@@ -48,7 +48,14 @@ type PairedPoolMaintainerConfig struct {
 	OutboundBackup         int
 	RenewBefore            uint64
 	BootstrapParallelLimit int
-	Hooks                  []MaintenanceHook
+	// RaceOverprovision optionally launches up to RaceOverprovision extra
+	// parallel inbound builds for 1-hop low-latency pools, retaining slower
+	// winners in the warm backup pool up to Target + Backup.
+	RaceOverprovision int
+	// OnInboundBackupPromoted is invoked after a proactive low-latency inbound
+	// backup promotion clears the 60s cooldown so LeaseSet2 publication can refresh.
+	OnInboundBackupPromoted func()
+	Hooks                   []MaintenanceHook
 }
 
 // PairedPoolMaintainer establishes and renews a bidirectional tunnel pool in
@@ -63,14 +70,16 @@ type PairedPoolMaintainer struct {
 	// +checklocks:inboundSourceMu
 	inboundSource InboundBuildSource
 	// +checklocks:outboundSourceMu
-	outboundSource         PairedOutboundBuildSource
-	now                    func() uint64
-	inboundTarget          int
-	outboundTarget         int
-	inboundBackup          int
-	outboundBackup         int
-	renewBefore            uint64
-	bootstrapParallelLimit int
+	outboundSource          PairedOutboundBuildSource
+	now                     func() uint64
+	inboundTarget           int
+	outboundTarget          int
+	inboundBackup           int
+	outboundBackup          int
+	renewBefore             uint64
+	bootstrapParallelLimit  int
+	raceOverprovision       int
+	onInboundBackupPromoted func()
 	// +checklocks:lifecycleMu
 	hooks            []MaintenanceHook
 	maintenanceMu    sync.Mutex
@@ -110,9 +119,20 @@ func NewPairedPoolMaintainer(config PairedPoolMaintainerConfig) (*PairedPoolMain
 		inboundSource: config.InboundSource, outboundSource: config.OutboundSource,
 		now: config.Now, inboundTarget: config.InboundTarget, outboundTarget: config.OutboundTarget, renewBefore: config.RenewBefore,
 		inboundBackup: config.InboundBackup, outboundBackup: config.OutboundBackup,
-		bootstrapParallelLimit: bootstrapLimit,
-		hooks:                  append([]MaintenanceHook(nil), config.Hooks...), ctx: lifecycle, cancel: cancel,
+		bootstrapParallelLimit:  bootstrapLimit,
+		raceOverprovision:       max(0, config.RaceOverprovision),
+		onInboundBackupPromoted: config.OnInboundBackupPromoted,
+		hooks:                   append([]MaintenanceHook(nil), config.Hooks...), ctx: lifecycle, cancel: cancel,
 	}, nil
+}
+
+// ForceReplaceRelayed flags all active relayed (HopCount > 0) tunnels in the
+// pool for immediate replacement on the next Maintain pass.
+func (m *PairedPoolMaintainer) ForceReplaceRelayed() int {
+	if m == nil || m.pool == nil || m.now == nil {
+		return 0
+	}
+	return m.pool.MarkRelayedForReplacement(m.now())
 }
 
 // Maintain performs one explicitly scheduled transition. Bootstrap preserves
@@ -155,6 +175,9 @@ func (m *PairedPoolMaintainer) maintainActive(ctx context.Context, hooks []Maint
 	m.builder.Expire(now)
 	for _, hook := range hooks {
 		hook(now)
+	}
+	if promotedIn, _ := m.pool.PromoteFasterBackup(now, 25_000, 0.25, 0.05, 60_000); promotedIn && m.onInboundBackupPromoted != nil {
+		m.onInboundBackupPromoted()
 	}
 	cutoff := saturatingDeadline(now, m.renewBefore)
 	outbound, haveOutbound := m.pool.Select(Outbound, now)
@@ -205,14 +228,23 @@ func (m *PairedPoolMaintainer) maintainActive(ctx context.Context, hooks []Maint
 		outNeeded := outboundTarget - m.pool.Count(Outbound, cutoff)
 		inLimit := 0
 		if inNeeded > 0 {
-			inLimit = m.builder.ParallelLimit(Inbound, inNeeded)
+			desired := inNeeded
+			if m.raceOverprovision > 0 {
+				maxCap := m.inboundTarget + m.inboundBackup - m.pool.Count(Inbound, cutoff)
+				desired = min(inNeeded+m.raceOverprovision, max(inNeeded, maxCap))
+			}
+			inLimit = m.builder.ParallelLimit(Inbound, desired)
 		}
 		outLimit := 0
 		if outNeeded > 0 {
 			outLimit = m.builder.ParallelLimit(Outbound, outNeeded)
 		}
 		if inLimit > 0 {
-			reserve(Inbound, inboundTarget, inboundTarget, inLimit, cutoff)
+			inClaimCap := inboundTarget
+			if m.raceOverprovision > 0 {
+				inClaimCap = min(m.inboundTarget+m.inboundBackup, inboundTarget+m.raceOverprovision)
+			}
+			reserve(Inbound, inboundTarget, inClaimCap, inLimit, cutoff)
 		}
 		if outLimit > 0 {
 			reserve(Outbound, outboundTarget, outboundTarget, outLimit, cutoff)

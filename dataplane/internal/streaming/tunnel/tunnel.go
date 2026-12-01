@@ -24,6 +24,7 @@ import (
 	"gosuda.org/ivnp/interfaces/stream"
 	"gosuda.org/ivnp/internal/parallelism"
 	"gosuda.org/ivnp/internal/pool"
+	"gosuda.org/ivnp/observability"
 )
 
 type Packet = dataplanestreaming.Packet
@@ -147,11 +148,46 @@ type HandshakeObserver interface {
 	PrepareHandshake(context.Context, foundation.Hash) (HandshakeFeedback, error)
 }
 
+// InboundHandshakeObserver is an optional capability on HandshakeObserver that
+// receives the authenticated InboundNetwork on which an inbound SYN arrived.
+type InboundHandshakeObserver interface {
+	PrepareInboundHandshake(ctx context.Context, remote foundation.Hash, inboundNetwork string) (HandshakeFeedback, error)
+}
+
 // RouteFailureObserver lets an established stream notify its sender after
 // consecutive unanswered RTO retransmissions so the control plane can rotate
 // away from a silently broken outbound circuit or retired remote inbound lease.
 type RouteFailureObserver interface {
 	ReportRouteSilent(foundation.Hash)
+}
+
+// RouteTelemetryObserver receives strictly non-blocking dataplane observations
+// for control-plane route policy evaluation and responder return-path switching.
+// Implementations must never block or acquire locks that call back into TunnelNetwork.
+type RouteTelemetryObserver interface {
+	ObserveRouteRTT(remote foundation.Hash, network string, rtt time.Duration)
+	ObserveRoutePacketOutcome(remote foundation.Hash, network string, sent, retransmitted uint64)
+	ObserveInboundNetwork(remote foundation.Hash, inboundNetwork string, current bool)
+}
+
+// MultiLegDial describes one scheduled SYN leg inside a single-tunnelConn
+// multi-leg dial race (sharing one ReceiveStreamID across all legs).
+type MultiLegDial struct {
+	Network  string
+	Feedback HandshakeFeedback
+	After    time.Duration
+}
+
+// MultiLegPlan schedules one or more SYN legs sharing a single local stream ID.
+type MultiLegPlan struct {
+	Legs            []MultiLegDial
+	FastFailAdvance bool
+}
+
+// MultiLegDialer is an optional capability interface on HandshakeObserver for
+// single-tunnelConn multi-leg dial racing across leases or MigrationDomain networks.
+type MultiLegDialer interface {
+	PrepareMultiLeg(ctx context.Context, remote foundation.Hash, pinnedNetwork string) (MultiLegPlan, error)
 }
 
 // StreamingProfile tunes wire-compatible I2P Streaming (protocol 6) parameters
@@ -201,6 +237,9 @@ type TunnelNetworkConfig struct {
 	// Nonpositive HandshakeTimeout selects DefaultHandshakeTimeout.
 	HandshakeTimeout  time.Duration
 	HandshakeObserver HandshakeObserver
+	TelemetryObserver RouteTelemetryObserver
+	Metrics           *observability.Registry
+	NetworkName       string
 	Profile           StreamingProfile
 }
 
@@ -227,6 +266,9 @@ type TunnelNetwork struct {
 	handshakeTimeout     time.Duration
 	handshakeObserver    HandshakeObserver
 	routeFailureObserver RouteFailureObserver
+	telemetryObserver    RouteTelemetryObserver
+	metrics              *observability.Registry
+	networkName          string
 	maxPacketSize        int
 	initialWindow        uint16
 	maxWindow            uint16
@@ -379,6 +421,14 @@ func NewTunnelNetwork(config TunnelNetworkConfig) (*TunnelNetwork, error) {
 	} else if observer, ok := config.HandshakeObserver.(RouteFailureObserver); ok {
 		routeFailureObserver = observer
 	}
+	telemetryObserver := config.TelemetryObserver
+	if telemetryObserver == nil {
+		if observer, ok := config.Sender.(RouteTelemetryObserver); ok {
+			telemetryObserver = observer
+		} else if observer, ok := config.HandshakeObserver.(RouteTelemetryObserver); ok {
+			telemetryObserver = observer
+		}
+	}
 	network := &TunnelNetwork{
 		localHash:            localHash,
 		localIdentity:        identity,
@@ -394,6 +444,9 @@ func NewTunnelNetwork(config TunnelNetworkConfig) (*TunnelNetwork, error) {
 		handshakeTimeout:     config.HandshakeTimeout,
 		handshakeObserver:    config.HandshakeObserver,
 		routeFailureObserver: routeFailureObserver,
+		telemetryObserver:    telemetryObserver,
+		metrics:              config.Metrics,
+		networkName:          config.NetworkName,
 		maxPacketSize:        maxPacketSize,
 		initialWindow:        initialWindow,
 		maxWindow:            maxWindow,
@@ -473,11 +526,62 @@ func (n *TunnelNetwork) DialI2P(ctx context.Context, address string) (net.Conn, 
 // DialI2PFromPort opens an authenticated Streaming connection using localPort.
 // A zero localPort selects a cryptographically-random ephemeral virtual port.
 func (n *TunnelNetwork) DialI2PFromPort(ctx context.Context, address string, localPort uint16) (_ net.Conn, err error) {
-	return n.dialStream(ctx, address, localPort, false)
+	return n.dialStream(ctx, address, localPort, false, "")
 }
 
 func (n *TunnelNetwork) DialStream(ctx context.Context, address string, localPort uint16) (net.Conn, error) {
-	return n.dialStream(ctx, address, localPort, true)
+	return n.dialStream(ctx, address, localPort, true, "")
+}
+
+// DialPinned opens an authenticated Streaming connection pinned strictly to
+// pinnedNetwork (when non-empty), bypassing cross-network migration for that stream.
+func (n *TunnelNetwork) DialPinned(ctx context.Context, address string, localPort uint16, pinnedNetwork string, exclusive bool) (net.Conn, error) {
+	return n.dialStream(ctx, address, localPort, exclusive, pinnedNetwork)
+}
+
+// NotifyPathMigrated notifies active non-pinned connections to remote that the
+// active path switched to (network, path), opening a brief reordering grace
+// window to suppress spurious fast-recovery cwnd collapse and softening RTO
+// variance for rapid adaptation.
+//
+// +checklocksexclude:n.mu
+func (n *TunnelNetwork) NotifyPathMigrated(remote foundation.Hash, network string, path destination.ConnectionPath) {
+	if n == nil || remote == (foundation.Hash{}) {
+		return
+	}
+	n.mu.RLock()
+	var matched []*tunnelConn
+	for _, conn := range n.byID {
+		if conn.peer == remote && conn.pinnedNetwork == "" && !conn.isDone() {
+			matched = append(matched, conn)
+		}
+	}
+	n.mu.RUnlock()
+	if len(matched) == 0 {
+		return
+	}
+	now := time.Now()
+	for _, conn := range matched {
+		conn.mu.Lock()
+		if !conn.isDoneLocked() {
+			srtt := conn.rto.SRTT()
+			grace := 500 * time.Millisecond
+			if srtt > 0 {
+				grace = min(max(2*srtt, 250*time.Millisecond), 2*time.Second)
+			}
+			conn.migrationGraceUntil.Store(now.Add(grace).UnixNano())
+			conn.rto.SoftenForMigration()
+			conn.inRecovery = false
+			if network != "" {
+				conn.setActiveNetwork(network)
+			}
+			if path != destination.ConnectionPathUnknown {
+				conn.path.Store(uint32(path))
+			}
+			conn.migrations.Add(1)
+		}
+		conn.mu.Unlock()
+	}
 }
 
 const defaultDirectFallbackDelay = 250 * time.Millisecond
@@ -560,7 +664,7 @@ type dialLegOutcome struct {
 	err     error
 }
 
-func (n *TunnelNetwork) dialStream(ctx context.Context, address string, localPort uint16, exclusive bool) (net.Conn, error) {
+func (n *TunnelNetwork) dialStream(ctx context.Context, address string, localPort uint16, exclusive bool, pinnedNetwork string) (net.Conn, error) {
 	target, port, err := parsePeerAddress(address)
 	if err != nil {
 		return nil, err
@@ -575,6 +679,18 @@ func (n *TunnelNetwork) dialStream(ctx context.Context, address string, localPor
 	if !exclusive {
 		localPort = cmp.Or(localPort, n.sharedPort())
 	}
+	if dialer, ok := n.handshakeObserver.(MultiLegDialer); ok {
+		plan, planErr := dialer.PrepareMultiLeg(handshake, target, pinnedNetwork)
+		if planErr != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return nil, planErr
+		}
+		if len(plan.Legs) > 0 {
+			return n.dialMultiLeg(ctx, handshake, target, port, localPort, exclusive, pinnedNetwork, plan)
+		}
+	}
 	if dialer, ok := n.handshakeObserver.(DirectFallbackDialer); ok {
 		plan, planErr := dialer.PrepareDirectFallback(handshake, target)
 		if planErr != nil {
@@ -586,7 +702,7 @@ func (n *TunnelNetwork) dialStream(ctx context.Context, address string, localPor
 		if plan.Fallback != nil {
 			return n.dialDirectFallback(ctx, handshake, target, port, localPort, exclusive, plan)
 		}
-		return n.dialLeg(ctx, handshake, target, port, localPort, exclusive, plan.Primary)
+		return n.dialLegPinned(ctx, handshake, target, port, localPort, exclusive, pinnedNetwork, plan.Primary)
 	}
 	var feedback HandshakeFeedback
 	if n.handshakeObserver != nil {
@@ -598,7 +714,7 @@ func (n *TunnelNetwork) dialStream(ctx context.Context, address string, localPor
 			return nil, err
 		}
 	}
-	return n.dialLeg(ctx, handshake, target, port, localPort, exclusive, feedback)
+	return n.dialLegPinned(ctx, handshake, target, port, localPort, exclusive, pinnedNetwork, feedback)
 }
 
 func (n *TunnelNetwork) dialDirectFallback(
@@ -753,6 +869,17 @@ func (n *TunnelNetwork) dialLeg(
 	port, localPort uint16,
 	exclusive bool,
 	feedback HandshakeFeedback,
+) (*tunnelConn, error) {
+	return n.dialLegPinned(parentCtx, handshake, target, port, localPort, exclusive, "", feedback)
+}
+
+func (n *TunnelNetwork) dialLegPinned(
+	parentCtx, handshake context.Context,
+	target foundation.Hash,
+	port, localPort uint16,
+	exclusive bool,
+	pinnedNetwork string,
+	feedback HandshakeFeedback,
 ) (_ *tunnelConn, err error) {
 	localID, err := n.allocateID()
 	if err != nil {
@@ -762,6 +889,8 @@ func (n *TunnelNetwork) dialLeg(
 	connection := n.newConn(localID, 0, target, foundation.Identity{}, localPort, port, true)
 	connection.exclusivePort = exclusive
 	connection.standardConn = exclusive
+	connection.pinnedNetwork = pinnedNetwork
+	connection.setActiveNetwork(cmp.Or(pinnedNetwork, n.networkName))
 	connection.handshakeCtx = handshake
 	connection.path.Store(uint32(feedbackConnectionPath(feedback)))
 	if err = n.register(connection); err != nil {
@@ -1105,7 +1234,12 @@ func (n *TunnelNetwork) runInboundSYN(ctx context.Context, key inboundKey, prep 
 	if err != nil {
 		return
 	}
-	feedback, err := n.handshakeObserver.PrepareHandshake(ctx, delivery.From)
+	var feedback HandshakeFeedback
+	if inboundObs, ok := n.handshakeObserver.(InboundHandshakeObserver); ok && delivery.InboundNetwork != "" {
+		feedback, err = inboundObs.PrepareInboundHandshake(ctx, delivery.From, delivery.InboundNetwork)
+	} else {
+		feedback, err = n.handshakeObserver.PrepareHandshake(ctx, delivery.From)
+	}
 	if err != nil {
 		return
 	}
@@ -1119,6 +1253,7 @@ func (n *TunnelNetwork) finishSynchronize(ctx context.Context, delivery Delivery
 	}
 	connection := n.newConn(localID, packet.ReceiveStreamID, delivery.From, peer.identity, delivery.ToPort, delivery.FromPort, false)
 	connection.standardConn = listener.standardConn
+	connection.setActiveNetwork(cmp.Or(delivery.InboundNetwork, n.networkName))
 	connection.path.Store(uint32(feedbackConnectionPath(feedback)))
 	connection.mu.Lock()
 	connection.handshakeFeedback = feedback
@@ -1530,7 +1665,7 @@ func (n *TunnelNetwork) queueDueRetries(now time.Time, requests *sendSchedule, r
 				}
 				break
 			}
-			requests.push(sendRequest{connection: connection, wire: resend.wire, lease: resend.lease, ctx: connection.deliveryContext()}, connection.paceDue(now))
+			requests.push(sendRequest{connection: connection, wire: resend.wire, lease: resend.lease, ctx: connection.deliveryContext(), retransmit: true}, connection.paceDue(now))
 		}
 		retries.upsert(connection, connection.retryDue())
 	}
@@ -1566,7 +1701,7 @@ func (n *TunnelNetwork) deliveryWorker(jobs <-chan sendRequest) {
 		} else if request.connection.isDone() && !request.allowClosed {
 			request.finish(net.ErrClosed)
 		} else {
-			request.finish(n.deliver(request.ctx, request.connection, request.wire))
+			request.finish(n.deliver(request.ctx, request.connection, request.wire, request.retransmit))
 		}
 	}
 }
@@ -1581,6 +1716,7 @@ type sendRequest struct {
 	allowClosed    bool
 	unpaced        bool
 	expendable     bool
+	retransmit     bool
 }
 
 func (r sendRequest) finish(err error) {
@@ -1620,7 +1756,7 @@ func (c *sendCompletion) release() {
 	}
 }
 
-func (n *TunnelNetwork) deliver(ctx context.Context, connection *tunnelConn, wire []byte) error {
+func (n *TunnelNetwork) deliver(ctx context.Context, connection *tunnelConn, wire []byte, retransmit bool) error {
 	if err := n.ctx.Err(); err != nil {
 		return err
 	}
@@ -1639,9 +1775,22 @@ func (n *TunnelNetwork) deliver(ctx context.Context, connection *tunnelConn, wir
 		sender = connection.handshakeFeedback
 	}
 	connection.mu.Unlock()
+	if n.metrics != nil {
+		n.metrics.AddStreamingPacketsSent(1)
+		if retransmit {
+			n.metrics.AddStreamingPacketsRetransmitted(1)
+		}
+	}
+	if n.telemetryObserver != nil {
+		var retrans uint64
+		if retransmit {
+			retrans = 1
+		}
+		n.telemetryObserver.ObserveRoutePacketOutcome(connection.peer, connection.ActiveNetwork(), 1, retrans)
+	}
 	return sender.SendTunnel(ctx, Delivery{
 		From: n.localHash, To: connection.peer, FromPort: connection.localPort, ToPort: connection.remotePort,
-		Protocol: ProtocolStreaming, Payload: wire,
+		Protocol: ProtocolStreaming, Payload: wire, PinnedNetwork: connection.pinnedNetwork,
 	})
 }
 
@@ -1825,10 +1974,19 @@ func (h *retrySchedule) fix(index int) {
 	}
 }
 
+type multiLegEntry struct {
+	network  string
+	feedback HandshakeFeedback
+	launched bool
+	failed   bool
+}
+
 type tunnelConn struct {
 	network *TunnelNetwork
 	// +checklocks:mu
 	handshakeFeedback HandshakeFeedback
+	// +checklocks:mu
+	multiLegs []multiLegEntry
 
 	localID uint32
 	// +checklocks:mu
@@ -1838,17 +1996,21 @@ type tunnelConn struct {
 	// +checklocks:mu
 	peerSigningType foundation.SigningKeyType
 	// +checklocks:mu
-	peerSigningPublic []byte
-	localPort         uint16
-	remotePort        uint16
-	outbound          bool
-	exclusivePort     bool
-	standardConn      bool
-	portReserved      bool
-	applicationClosed atomic.Bool
-	path              atomic.Uint32
-	inboundKey        *inboundKey
-	handshakeCtx      context.Context
+	peerSigningPublic   []byte
+	localPort           uint16
+	remotePort          uint16
+	outbound            bool
+	exclusivePort       bool
+	standardConn        bool
+	portReserved        bool
+	pinnedNetwork       string
+	activeNetwork       atomic.Pointer[string]
+	applicationClosed   atomic.Bool
+	path                atomic.Uint32
+	migrations          atomic.Uint64
+	migrationGraceUntil atomic.Int64
+	inboundKey          *inboundKey
+	handshakeCtx        context.Context
 	// +checklocks:mu
 	handshakeFailed bool
 
@@ -1857,6 +2019,8 @@ type tunnelConn struct {
 	nextSequence uint32
 	// +checklocks:mu
 	expect uint32
+	// +checklocks:mu
+	highestAcked uint32
 	// +checklocks:mu
 	pending map[uint32]pendingPacket
 	// +checklocks:mu
@@ -2028,6 +2192,10 @@ func (c *tunnelConn) handle(ctx context.Context, delivery Delivery, packet Packe
 	var throttleDelayMs uint16
 	var fastRetransmit []leasedSend
 	var deferred []deferredDelivery
+	var rttSamples []time.Duration
+	var canceledMultiLegs []HandshakeFeedback
+	var establishedFeedback HandshakeFeedback
+	var inboundCurrent bool
 	now := time.Now()
 	c.mu.Lock()
 	if c.isDoneLocked() || c.handshakeFailed {
@@ -2041,9 +2209,19 @@ func (c *tunnelConn) handle(ctx context.Context, delivery Delivery, packet Packe
 	}
 	// A repeated SYN reply means the peer may have lost our initial ACK.
 	sendACK = c.remoteID != 0 && packet.Flags&FlagSynchronize != 0
-	if err := c.preparePeerLocked(delivery, packet); err != nil {
+	var peerSynRTT time.Duration
+	var peerWinFeedback HandshakeFeedback
+	var err error
+	peerSynRTT, peerWinFeedback, canceledMultiLegs, err = c.preparePeerLocked(delivery, packet, now)
+	if err != nil {
 		c.mu.Unlock()
 		return err
+	}
+	if peerSynRTT > 0 {
+		rttSamples = append(rttSamples, peerSynRTT)
+	}
+	if peerWinFeedback != nil {
+		establishedFeedback = peerWinFeedback
 	}
 	if packet.Flags&FlagReset != 0 {
 		c.reset = true
@@ -2054,6 +2232,15 @@ func (c *tunnelConn) handle(ctx context.Context, delivery Delivery, packet Packe
 		c.network.releasePortLocked(c)
 		c.network.mu.Unlock()
 		return ErrTunnelReset
+	}
+	// Classify whether this authenticated packet is current/advancing before
+	// handleSequenceLocked advances c.expect, so responder return-path switching
+	// can distinguish fresh packets from tail-of-upload duplicate retransmissions.
+	inboundCurrent = packet.Flags&FlagSynchronize != 0 ||
+		(packet.Sequence != 0 && !sequenceAfter(c.expect, packet.Sequence)) ||
+		(packet.Flags&FlagNoACK == 0 && sequenceAfter(packet.AckThrough, c.highestAcked))
+	if packet.Flags&FlagNoACK == 0 && sequenceAfter(packet.AckThrough, c.highestAcked) {
+		c.highestAcked = packet.AckThrough
 	}
 	if packet.Flags&FlagDelayRequested != 0 {
 		if len(packet.Options) < 2 {
@@ -2074,18 +2261,23 @@ func (c *tunnelConn) handle(ctx context.Context, delivery Delivery, packet Packe
 	if c.remoteID != 0 && len(c.preSynchronize) != 0 {
 		deferred, c.preSynchronize = c.preSynchronize, nil
 	}
-	var establishedFeedback HandshakeFeedback
 	retryChanged := packet.Flags&FlagNoACK == 0
 	if retryChanged {
 		if !containsNACK(packet.NACKs, 0) {
-			c.observeSynchronizeRTTLocked(now)
+			if synRTT := c.observeSynchronizeRTTLocked(now); synRTT > 0 {
+				rttSamples = append(rttSamples, synRTT)
+			}
 			c.releaseSynchronizeLocked()
 			if c.handshakeFeedback != nil {
 				establishedFeedback = c.handshakeFeedback
 				c.handshakeFeedback = nil
 			}
 		}
-		fastRetransmit = c.acknowledgeLocked(packet.AckThrough, packet.NACKs, now)
+		var ackRTTs []time.Duration
+		fastRetransmit, ackRTTs = c.acknowledgeWithRTTLocked(packet.AckThrough, packet.NACKs, now)
+		if len(ackRTTs) != 0 {
+			rttSamples = append(rttSamples, ackRTTs...)
+		}
 	}
 	if packet.Sequence != 0 {
 		var needACK, immediateACK bool
@@ -2116,6 +2308,23 @@ func (c *tunnelConn) handle(ctx context.Context, delivery Delivery, packet Packe
 	if establishedFeedback != nil {
 		establishedFeedback.Established()
 	}
+	for _, losing := range canceledMultiLegs {
+		cancelHandshakeFeedback(losing)
+	}
+	if len(rttSamples) != 0 {
+		activeNet := c.ActiveNetwork()
+		for _, sample := range rttSamples {
+			if c.network.metrics != nil {
+				c.network.metrics.RecordStreamingRTTMicros(uint64(max(sample.Microseconds(), 1)))
+			}
+			if c.network.telemetryObserver != nil {
+				c.network.telemetryObserver.ObserveRouteRTT(c.peer, activeNet, sample)
+			}
+		}
+	}
+	if delivery.InboundNetwork != "" && c.network.telemetryObserver != nil {
+		c.network.telemetryObserver.ObserveInboundNetwork(c.peer, delivery.InboundNetwork, inboundCurrent)
+	}
 	if retryChanged {
 		c.network.scheduleRetry(c)
 	}
@@ -2127,7 +2336,7 @@ func (c *tunnelConn) handle(ctx context.Context, delivery Delivery, packet Packe
 		return ErrTunnelBackpressure
 	}
 	for index, resend := range fastRetransmit {
-		if err := c.queueProtocolOwned(resend.wire, resend.lease); err != nil {
+		if err := c.queueProtocolRequest(sendRequest{connection: c, wire: resend.wire, lease: resend.lease, ctx: c.network.ctx, retransmit: true}); err != nil {
 			for _, unsent := range fastRetransmit[index+1:] {
 				unsent.lease.release()
 			}
@@ -2158,14 +2367,14 @@ func (c *tunnelConn) handle(ctx context.Context, delivery Delivery, packet Packe
 // +checklocksexclude:c.readMu
 // +checklocksexclude:c.network.mu
 // +checklocksexclude:c.network.outboundMu
-func (c *tunnelConn) preparePeerLocked(delivery Delivery, packet Packet) error {
+func (c *tunnelConn) preparePeerLocked(delivery Delivery, packet Packet, now time.Time) (time.Duration, HandshakeFeedback, []HandshakeFeedback, error) {
 	if c.remoteID != 0 || packet.Flags&FlagReset != 0 {
 		// Java authenticates RESET by recipient ID and signature, not reply ID.
 		if packet.SendStreamID != c.localID || (packet.Flags&FlagReset == 0 && packet.ReceiveStreamID != c.remoteID) {
-			return invalidTunnelPacket("stream ID mismatch", packet)
+			return 0, nil, nil, invalidTunnelPacket("stream ID mismatch", packet)
 		}
 		if packet.Flags&(FlagSynchronize|FlagClose|FlagReset) == 0 {
-			return nil
+			return 0, nil, nil, nil
 		}
 		known := controlPeer{
 			identity: c.peerIdentity, signingType: c.peerSigningType,
@@ -2173,34 +2382,38 @@ func (c *tunnelConn) preparePeerLocked(delivery Delivery, packet Packet) error {
 		}
 		_, peerMaxPayloadSize, err := verifyControl(packet, delivery.Payload, delivery.From, &known, c.remoteID == 0 || packet.Flags&FlagSynchronize != 0)
 		if err != nil {
-			return err
+			return 0, nil, nil, err
 		}
 		c.updatePeerMaxPayloadSizeLocked(peerMaxPayloadSize)
-		return nil
+		return 0, nil, nil, nil
 	}
 	if packet.Flags&FlagSynchronize == 0 {
-		return invalidTunnelPacket("invalid packet before SYN reply", packet)
+		return 0, nil, nil, invalidTunnelPacket("invalid packet before SYN reply", packet)
 	}
 	invalidSynchronize := packet.Flags&FlagNoACK != 0 ||
 		packet.SendStreamID != c.localID || packet.ReceiveStreamID == 0 ||
 		packet.Sequence != 0 || packet.NACKCount != 0
 	if invalidSynchronize {
-		return invalidTunnelPacket("invalid SYN reply", packet)
+		return 0, nil, nil, invalidTunnelPacket("invalid SYN reply", packet)
 	}
 	peer, peerMaxPayloadSize, err := verifyControl(packet, delivery.Payload, delivery.From, nil, true)
 	if err != nil {
-		return fmt.Errorf("streaming SYN reply control: %w", err)
+		return 0, nil, nil, fmt.Errorf("streaming SYN reply control: %w", err)
 	}
 	if !c.enqueuePayloadLocked(packet.Payload) {
-		return ErrTunnelBackpressure
+		return 0, nil, nil, ErrTunnelBackpressure
 	}
 	c.setPeerControlLocked(peer)
 	c.updatePeerMaxPayloadSizeLocked(peerMaxPayloadSize)
 	c.remoteID = packet.ReceiveStreamID
-	c.observeSynchronizeRTTLocked(time.Now())
+	synRTT := c.observeSynchronizeRTTLocked(now)
 	c.releaseSynchronizeLocked()
+	winFeedback, loseFeedbacks := c.settleMultiLegsLocked(delivery.InboundNetwork)
+	if winFeedback == nil && delivery.InboundNetwork != "" {
+		c.setActiveNetwork(delivery.InboundNetwork)
+	}
 	c.markEstablished()
-	return nil
+	return synRTT, winFeedback, loseFeedbacks, nil
 }
 
 type deferredDelivery struct {
@@ -2335,22 +2548,41 @@ func (c *tunnelConn) drainReordered() {
 // +checklocksexclude:c.network.mu
 // +checklocksexclude:c.network.outboundMu
 func (c *tunnelConn) acknowledgeLocked(through uint32, nacks []byte, now time.Time) []leasedSend {
+	resend, _ := c.acknowledgeWithRTTLocked(through, nacks, now)
+	return resend
+}
+
+// +checklocks:c.mu
+// +checklocksexclude:c.readMu
+// +checklocksexclude:c.network.mu
+// +checklocksexclude:c.network.outboundMu
+func (c *tunnelConn) acknowledgeWithRTTLocked(through uint32, nacks []byte, now time.Time) ([]leasedSend, []time.Duration) {
 	if len(nacks)%4 != 0 || len(nacks) > 4*c.network.effectiveMaxNACKs() {
-		return nil
+		return nil, nil
 	}
+	inMigrationGrace := now.UnixNano() < c.migrationGraceUntil.Load()
 	var acknowledged uint16
 	var resend []leasedSend
+	var rttSamples []time.Duration
 	for sequence, pending := range c.pending {
 		if !sequenceBeforeOrEqual(sequence, through) {
 			continue
 		}
 		if !containsNACK(nacks, sequence) {
 			if !pending.retransmitted && !pending.sent.IsZero() {
-				c.rto.Observe(now.Sub(pending.sent))
+				if sample := now.Sub(pending.sent); sample > 0 {
+					c.rto.Observe(sample)
+					rttSamples = append(rttSamples, sample)
+				}
 			}
 			pending.release()
 			delete(c.pending, sequence)
 			acknowledged++
+			continue
+		}
+		// During the brief migration grace window, suppress NACK fast-retransmit
+		// and cwnd collapse caused by temporary packet reordering across old vs new paths.
+		if inMigrationGrace {
 			continue
 		}
 		// Every data packet carries an ACK; only explicit NACKs signal loss.
@@ -2387,7 +2619,7 @@ func (c *tunnelConn) acknowledgeLocked(through uint32, nacks []byte, now time.Ti
 			c.signalWakeLocked()
 		}
 	}
-	return resend
+	return resend, rttSamples
 }
 
 // +checklocks:c.mu
@@ -2473,13 +2705,15 @@ func (c *tunnelConn) sendSynchronize(ctx context.Context, originator bool) error
 // +checklocksexclude:c.readMu
 // +checklocksexclude:c.network.mu
 // +checklocksexclude:c.network.outboundMu
-func (c *tunnelConn) observeSynchronizeRTTLocked(now time.Time) {
+func (c *tunnelConn) observeSynchronizeRTTLocked(now time.Time) time.Duration {
 	if len(c.synchronize) == 0 || c.syncRetries != 1 || c.syncSent.IsZero() || c.rto.SRTT() > 0 {
-		return
+		return 0
 	}
 	if sample := now.Sub(c.syncSent); sample > 0 {
 		c.rto.Observe(sample)
+		return sample
 	}
+	return 0
 }
 
 // +checklocks:c.mu
@@ -3037,11 +3271,24 @@ func (c *tunnelConn) abort(sendReset bool) {
 		}
 		c.handshakeFeedback = nil
 	}
+	remainingLegs := c.multiLegs
+	c.multiLegs = nil
+	failed := c.handshakeFailed
 	c.mu.Unlock()
 	if noResponseFeedback != nil {
 		noResponseFeedback.NoResponse()
 	} else if canceledFeedback != nil {
 		cancelHandshakeFeedback(canceledFeedback)
+	}
+	for _, leg := range remainingLegs {
+		if leg.feedback == nil {
+			continue
+		}
+		if failed && leg.launched && !leg.failed {
+			leg.feedback.NoResponse()
+		} else {
+			cancelHandshakeFeedback(leg.feedback)
+		}
 	}
 	if sendReset {
 		c.mu.Lock()
@@ -3109,13 +3356,58 @@ func (c *tunnelConn) RemoteDestination() []byte {
 func (c *tunnelConn) LocalI2PPort() uint16  { return c.localPort }
 func (c *tunnelConn) RemoteI2PPort() uint16 { return c.remotePort }
 
-// ConnectionPath reports whether this connection was established directly
+func (c *tunnelConn) setActiveNetwork(name string) {
+	if c == nil || name == "" {
+		return
+	}
+	owned := name
+	c.activeNetwork.Store(&owned)
+}
+
+// ActiveNetwork returns the connection's current active network name.
+func (c *tunnelConn) ActiveNetwork() string {
+	if c == nil {
+		return ""
+	}
+	if p := c.activeNetwork.Load(); p != nil {
+		return *p
+	}
+	if c.network != nil {
+		return c.network.networkName
+	}
+	return ""
+}
+
+// ConnectionPath reports whether this connection is currently routed directly
 // (0-hop) or through a relayed tunnel path.
 func (c *tunnelConn) ConnectionPath() destination.ConnectionPath {
 	if c == nil {
 		return destination.ConnectionPathUnknown
 	}
 	return destination.ConnectionPath(c.path.Load())
+}
+
+// ConnectionState implements destination.ConnectionState, returning the live
+// active network, path mode, and migration count for this stream connection.
+func (c *tunnelConn) ConnectionState() (string, destination.ConnectionPath, uint64) {
+	if c == nil {
+		return "", destination.ConnectionPathUnknown, 0
+	}
+	return c.ActiveNetwork(), c.ConnectionPath(), c.migrations.Load()
+}
+
+// Reset immediately aborts the connection and emits an authenticated I2P
+// Streaming FlagReset packet so the remote reader fails with ErrTunnelReset.
+func (c *tunnelConn) Reset() error {
+	if c == nil {
+		return nil
+	}
+	c.applicationOnce.Do(func() {
+		c.applicationClosed.Store(true)
+		close(c.applicationDone)
+	})
+	c.abort(true)
+	return nil
 }
 
 // CloseWrite sends a sequenced, retransmittable Streaming CLOSE without

@@ -22,6 +22,8 @@ type (
 	GarlicSnapshot      = registry.GarlicSnapshot
 	SAMSnapshot         = registry.SAMSnapshot
 	SSU2Snapshot        = registry.SSU2Snapshot
+	StreamingSnapshot   = registry.StreamingSnapshot
+	RouteSnapshot       = registry.RouteSnapshot
 	ProcessSnapshot     = registry.ProcessSnapshot
 	TunnelOwner         = registry.TunnelOwner
 	TunnelDirection     = registry.TunnelDirection

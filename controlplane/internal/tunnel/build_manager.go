@@ -1,6 +1,7 @@
 package tunnel
 
 import (
+	"cmp"
 	"context"
 	"crypto/ecdh"
 	"crypto/rand"
@@ -15,6 +16,7 @@ import (
 	"slices"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"gosuda.org/ivnp/cryptography"
@@ -280,6 +282,7 @@ type pendingOutboundBuild struct {
 	replyTag       [8]byte
 	recordCount    uint8
 	startedAt      uint64
+	sentAt         atomic.Uint64
 	deadline       uint64
 	timedOut       bool
 	cancelDeadline func()
@@ -294,6 +297,7 @@ type pendingInboundBuild struct {
 	fakePosition   uint8
 	fakeHash       [32]byte
 	startedAt      uint64
+	sentAt         atomic.Uint64
 	deadline       uint64
 	cancelDeadline func()
 }
@@ -776,6 +780,7 @@ func (m *BuildManager) StartOutbound(ctx context.Context, build OutboundBuild) (
 		m.scheduleBuildRetry()
 		return 0, err
 	}
+	pending.sentAt.Store(m.now())
 	if m.profiles != nil {
 		m.profiles.RecordTransportSuccess(build.Hops[0].Router, m.now())
 	}
@@ -1026,6 +1031,7 @@ func (m *BuildManager) StartInbound(ctx context.Context, build InboundBuild) (ui
 			m.scheduleBuildRetry()
 			return 0, err
 		}
+		pending.sentAt.Store(m.now())
 		if m.profiles != nil {
 			m.profiles.RecordTransportSuccess(build.Hops[0].Router, m.now())
 		}
@@ -1209,6 +1215,7 @@ func (m *BuildManager) handleInboundReply(message foundation.I2NPMessage) error 
 	entry := Entry{
 		ID: circuit.ID, Direction: Inbound, Expires: circuit.ExpiresAt, Owner: owner,
 		Gateway: pending.build.Hops[0].Router, GatewayTunnelID: pending.build.Hops[0].ReceiveTunnelID,
+		LatencyMicros: m.measuredBuildLatencyMicros(pending.build.Hops, pending.startedAt, pending.sentAt.Load(), now),
 	}
 	setEntryHops(&entry, pending.build.Hops)
 	entry.Circuit, err = m.runtime.RegisterInbound(circuit)
@@ -1686,7 +1693,10 @@ func (m *BuildManager) HandleReply(message foundation.I2NPMessage) error {
 		NextTunnelID: pending.build.Hops[0].ReceiveTunnelID, Transforms: transforms,
 		ExpiresAt: pending.build.ExpiresAt,
 	}
-	entry := Entry{ID: circuit.ID, Direction: Outbound, Expires: circuit.ExpiresAt, Owner: owner}
+	entry := Entry{
+		ID: circuit.ID, Direction: Outbound, Expires: circuit.ExpiresAt, Owner: owner,
+		LatencyMicros: m.measuredBuildLatencyMicros(pending.build.Hops, pending.startedAt, pending.sentAt.Load(), now),
+	}
 	setEntryHops(&entry, pending.build.Hops)
 	entry.Circuit, err = m.runtime.RegisterOutbound(circuit)
 	if err != nil {
@@ -2288,4 +2298,17 @@ func cancelBuildDeadline(cancel func()) {
 	if cancel != nil {
 		cancel()
 	}
+}
+
+func (m *BuildManager) measuredBuildLatencyMicros(hops []ShortBuildHop, startedAt, sentAt, now uint64) uint64 {
+	if m != nil && m.profiles != nil && len(hops) == 1 {
+		if meanMicros, ok := m.profiles.MeanRTTMicros(hops[0].Router); ok && meanMicros > 0 {
+			return meanMicros
+		}
+	}
+	begin := cmp.Or(sentAt, startedAt)
+	if now <= begin {
+		return 500
+	}
+	return (now - begin) * 1000
 }

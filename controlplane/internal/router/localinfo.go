@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"net/netip"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 
 	controlplanenetdb "gosuda.org/ivnp/controlplane/internal/netdb"
@@ -305,15 +307,12 @@ func (l *LocalRouterInfo) UpdateSSU2Introducers(ctx context.Context, leases []da
 	if err != nil {
 		return err
 	}
-	if err = l.info.ReplaceContacts(contacts); err != nil {
-		return err
-	}
-	l.addresses = addresses
 	now := uint64(l.clock.Now().UnixMilli())
-	info, err := l.info.Publish(now)
+	info, err := l.info.ReplaceContactsAndPublish(contacts, now)
 	if err != nil {
 		return err
 	}
+	l.addresses = addresses
 	if err = ctx.Err(); err != nil {
 		return err
 	}
@@ -321,6 +320,183 @@ func (l *LocalRouterInfo) UpdateSSU2Introducers(ctx context.Context, leases []da
 		return l.database.AdmitRouterInfo(info, false, now)
 	}
 	return nil
+}
+
+// UpdateTransportEndpointsAndPublish atomically updates advertised host/port
+// options for the named uppercase transport styles ("NTCP2", "SSU2", "VTLS",
+// "VQUIC"), strips family-only unpublished caps ('4'/'6'), promotes
+// Reachability to ReachabilityReachable when transitioning from Unknown or
+// Firewalled, signs a fresh RouterInfo snapshot, and admits it into the local
+// NetDB under a single l.mu hold so concurrent readers never observe an empty
+// snapshot.
+func (l *LocalRouterInfo) UpdateTransportEndpointsAndPublish(ctx context.Context, updates map[string]netip.AddrPort) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if len(updates) == 0 {
+		return false, ErrLocalRouterInfoOptions
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	addresses := clonePublishedAddresses(l.addresses)
+	matched := make(map[string]bool, len(updates))
+	for index := range addresses {
+		style := addresses[index].Transport
+		targetStyle := style
+		if targetStyle == "SSU" {
+			targetStyle = "SSU2"
+		}
+		endpoint, ok := updates[targetStyle]
+		if !ok {
+			continue
+		}
+		matched[targetStyle] = true
+		options := make([]MappingOption, 0, len(addresses[index].Options)+2)
+		for _, option := range addresses[index].Options {
+			switch option.Key {
+			case "host", "port":
+				continue
+			case "caps":
+				cleaned := stripLocalFamilyCaps(option.Value)
+				if cleaned != "" {
+					options = append(options, MappingOption{Key: "caps", Value: cleaned})
+				}
+			default:
+				options = append(options, option)
+			}
+		}
+		options = append(options,
+			MappingOption{Key: "host", Value: endpoint.Addr().Unmap().String()},
+			MappingOption{Key: "port", Value: strconv.Itoa(int(endpoint.Port()))},
+		)
+		addresses[index].Options = options
+	}
+	for style := range updates {
+		if !matched[style] {
+			return false, ErrLocalRouterInfoOptions
+		}
+	}
+	nextReachability := l.reachability
+	if nextReachability == ReachabilityUnknown || nextReachability == ReachabilityFirewalled {
+		nextReachability = ReachabilityReachable
+	}
+	contacts, err := l.contactsLocked(addresses, nextReachability)
+	if err != nil {
+		return false, err
+	}
+	now := uint64(l.clock.Now().UnixMilli())
+	info, err := l.info.ReplaceContactsAndPublish(contacts, now)
+	if err != nil {
+		return false, err
+	}
+	l.addresses = addresses
+	l.reachability = nextReachability
+	if err = ctx.Err(); err != nil {
+		return false, err
+	}
+	if l.metrics != nil {
+		if l.reachability == ReachabilityReachable {
+			l.metrics.SetRouterReachable(1)
+		} else {
+			l.metrics.SetRouterReachable(0)
+		}
+	}
+	if l.database != nil {
+		if err = l.database.AdmitRouterInfo(info, false, now); err != nil {
+			return false, err
+		}
+	}
+	return true, nil
+}
+
+// ReplaceAddressesPreservingIntroducersAndPublish atomically replaces the
+// published address set and reachability while preserving any active SSU/SSU2
+// introducer options (ih*, itag*, iexp*) currently installed on the router,
+// signs a fresh RouterInfo, and admits it into NetDB under one l.mu hold.
+func (l *LocalRouterInfo) ReplaceAddressesPreservingIntroducersAndPublish(ctx context.Context, addresses []PublishedAddress, reachability Reachability) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	var existingIntroducers []MappingOption
+	for _, current := range l.addresses {
+		if current.Transport != "SSU" && current.Transport != "SSU2" {
+			continue
+		}
+		for _, opt := range current.Options {
+			if isSSU2IntroducerOption(opt.Key) {
+				existingIntroducers = append(existingIntroducers, opt)
+			}
+		}
+		if len(existingIntroducers) != 0 {
+			break
+		}
+	}
+	cloned := clonePublishedAddresses(addresses)
+	if len(existingIntroducers) != 0 {
+		for index := range cloned {
+			if cloned[index].Transport != "SSU" && cloned[index].Transport != "SSU2" {
+				continue
+			}
+			filtered := make([]MappingOption, 0, len(cloned[index].Options)+len(existingIntroducers))
+			for _, opt := range cloned[index].Options {
+				if isSSU2IntroducerOption(opt.Key) {
+					continue
+				}
+				filtered = append(filtered, opt)
+			}
+			filtered = append(filtered, existingIntroducers...)
+			cloned[index].Options = filtered
+		}
+	}
+	contacts, err := l.contactsLocked(cloned, reachability)
+	if err != nil {
+		return err
+	}
+	now := uint64(l.clock.Now().UnixMilli())
+	info, err := l.info.ReplaceContactsAndPublish(contacts, now)
+	if err != nil {
+		return err
+	}
+	l.addresses = cloned
+	l.reachability = reachability
+	if err = ctx.Err(); err != nil {
+		return err
+	}
+	if l.metrics != nil {
+		if l.reachability == ReachabilityReachable {
+			l.metrics.SetRouterReachable(1)
+		} else {
+			l.metrics.SetRouterReachable(0)
+		}
+	}
+	if l.database != nil {
+		return l.database.AdmitRouterInfo(info, false, now)
+	}
+	return nil
+}
+
+func isSSU2IntroducerOption(key string) bool {
+	if len(key) == 3 && key[:2] == "ih" && key[2] >= '0' && key[2] <= '2' {
+		return true
+	}
+	return len(key) == 5 && (key[:4] == "itag" || key[:4] == "iexp") && key[4] >= '0' && key[4] <= '2'
+}
+
+func stripLocalFamilyCaps(caps string) string {
+	var b strings.Builder
+	b.Grow(len(caps))
+	for i := range len(caps) {
+		if caps[i] == '4' || caps[i] == '6' {
+			continue
+		}
+		b.WriteByte(caps[i])
+	}
+	return b.String()
 }
 
 // +checklocks:l.mu

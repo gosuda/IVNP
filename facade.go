@@ -20,6 +20,7 @@ import (
 	"gosuda.org/ivnp/interfaces/destination"
 	"gosuda.org/ivnp/node"
 	"gosuda.org/ivnp/observability"
+	"gosuda.org/ivnp/state"
 )
 
 type (
@@ -78,6 +79,7 @@ type Router struct {
 	defaultNetwork   string
 	networkNames     map[string]struct{}
 	networkProfiles  map[string]NetworkProfile
+	networkConfigs   map[string]state.ConfigurationOperating
 	zeroHopAllowed   map[string]bool
 	packetBudget     destination.ByteBudget
 	packetWrites     chan struct{}
@@ -129,6 +131,7 @@ func newRouter(ctx context.Context, cfg RouterConfig, specs []node.NetworkSpec, 
 		defaultNetwork:   def,
 		networkNames:     contextNames(specs),
 		networkProfiles:  contextProfiles(specs),
+		networkConfigs:   contextOperatingConfigs(specs),
 		zeroHopAllowed:   contextZeroHopAllowed(specs),
 		packetBudget:     newPacketBudget(cfg.Limits.PacketQueueBytes),
 		packetWrites:     make(chan struct{}, cfg.Limits.MaxPendingPacketWrites),
@@ -159,6 +162,14 @@ func contextZeroHopAllowed(specs []node.NetworkSpec) map[string]bool {
 		allowed[spec.Name] = spec.Operating.Tunnel.ZeroHopAllowed(spec.Operating.Network)
 	}
 	return allowed
+}
+
+func contextOperatingConfigs(specs []node.NetworkSpec) map[string]state.ConfigurationOperating {
+	cfgs := make(map[string]state.ConfigurationOperating, len(specs))
+	for _, spec := range specs {
+		cfgs[spec.Name] = spec.Operating
+	}
+	return cfgs
 }
 
 func (r *Router) Hash() Hash { return r.core.Hash() }
@@ -193,6 +204,108 @@ func (r *Router) defaultDestinationNetworks() []string {
 		}
 	}
 	return nets
+}
+
+// ListenAddrs returns the resolved bound transport endpoints for active
+// non-OutboundOnly transports on the named network context. An empty network
+// selects the default network. Returns an empty slice and nil when all
+// transports on that network are OutboundOnly.
+func (r *Router) ListenAddrs(network string) ([]TransportAddr, error) {
+	if r == nil {
+		return nil, net.ErrClosed
+	}
+	r.mu.Lock()
+	closed := r.closed
+	r.mu.Unlock()
+	if closed {
+		return nil, net.ErrClosed
+	}
+	addrs, err := r.core.ListenAddrs(network)
+	if errors.Is(err, node.ErrUnknownNetwork) {
+		return nil, errors.Join(ErrUnsupportedNetwork, err)
+	}
+	return addrs, err
+}
+
+// UpdateAdvertisedAddrs atomically validates all supplied transport endpoints
+// against the network's bound listeners, updates and signs the local
+// RouterInfo, pins any overrides against background NAT refreshes, and triggers
+// floodfill publication when enabled. An empty network selects the default
+// network.
+func (r *Router) UpdateAdvertisedAddrs(ctx context.Context, network string, addrs []TransportAddr) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if r == nil {
+		return net.ErrClosed
+	}
+	r.mu.Lock()
+	closed := r.closed
+	r.mu.Unlock()
+	if closed {
+		return net.ErrClosed
+	}
+	err := r.core.UpdateAdvertisedAddrs(ctx, network, addrs)
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, node.ErrUnknownNetwork):
+		return errors.Join(ErrUnsupportedNetwork, err)
+	case errors.Is(err, controlplane.ErrInvalidAdvertisedAddr):
+		return &ConfigError{Field: "UpdateAdvertisedAddrs", Err: errors.Join(ErrInvalidConfig, err)}
+	default:
+		return err
+	}
+}
+
+// NotifyNetworkChange delivers an OS-level network transition event (such as
+// Android ConnectivityManager.NetworkCallback or macOS NWPathMonitor) to
+// affected network controllers and active MigrationDomain coordinators.
+func (r *Router) NotifyNetworkChange(ctx context.Context, event NetworkChangeEvent) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if r == nil {
+		return net.ErrClosed
+	}
+	r.mu.Lock()
+	closed := r.closed
+	r.mu.Unlock()
+	if closed {
+		return net.ErrClosed
+	}
+	if event.Kind > NetworkChangeUp {
+		return invalidConfig("NetworkChangeEvent.Kind")
+	}
+	if event.Kind == NetworkChangeDown && len(event.Networks) == 0 {
+		return invalidConfig("NetworkChangeEvent.Networks")
+	}
+	if len(event.Networks) > 0 {
+		seen := make(map[string]struct{}, len(event.Networks))
+		for i, name := range event.Networks {
+			if name == "" {
+				return invalidConfig("NetworkChangeEvent.Networks[" + strconv.Itoa(i) + "]")
+			}
+			if _, dup := seen[name]; dup {
+				return invalidConfig("NetworkChangeEvent.Networks[" + strconv.Itoa(i) + "]")
+			}
+			seen[name] = struct{}{}
+			if _, known := r.networkNames[name]; !known {
+				return ErrUnsupportedNetwork
+			}
+		}
+	}
+	err := r.core.NotifyNetworkChange(ctx, event.Kind, event.Networks, event.ResetConnections)
+	if errors.Is(err, node.ErrUnknownNetwork) {
+		return errors.Join(ErrUnsupportedNetwork, err)
+	}
+	return err
 }
 
 // Metrics returns a point-in-time observability snapshot for the named network
@@ -377,9 +490,18 @@ func (r *Router) NewDestination(ctx context.Context, cfg DestinationConfig, opts
 		}
 		perNetPools[name] = pool
 	}
+	if err := validateDialPolicy("DialPolicy", cfg.DialPolicy, seen); err != nil {
+		return nil, err
+	}
+	if err := r.validateMigrationDomains(cfg.MigrationDomains, seen, perNetPools); err != nil {
+		return nil, err
+	}
 	spec, err := destinationSpec(cfg)
 	if err != nil {
 		return nil, err
+	}
+	if spec.RoutePolicy == nil {
+		spec.RoutePolicy = BalancedRoutePolicy(DefaultBalancedRoutePolicyConfig())
 	}
 	defer wipeDestinationSpec(&spec)
 	if spec.Local == nil {
@@ -409,7 +531,65 @@ func (r *Router) NewDestination(ctx context.Context, cfg DestinationConfig, opts
 	stop := context.AfterFunc(r.ctx, cancel)
 	defer func() { stop(); cancel() }()
 	endpoints := make(map[string]destination.DestinationEndpoint, len(nets))
+	domains := make([]*node.DomainEndpoint, 0, len(cfg.MigrationDomains))
+	netDomain := make(map[string]*node.DomainEndpoint)
+	cleanupCreated := func(err error) error {
+		for _, domEp := range domains {
+			err = errors.Join(err, domEp.Close())
+		}
+		for name, created := range endpoints {
+			if netDomain[name] != nil {
+				continue
+			}
+			err = errors.Join(err, created.Close())
+		}
+		return err
+	}
+	normalizeBindErr := func(bindErr error) error {
+		if r.ctx.Err() != nil {
+			return errors.Join(net.ErrClosed, bindErr)
+		}
+		switch {
+		case errors.Is(bindErr, controlplane.ErrTooManyDestinations):
+			return errors.Join(ErrResourceLimit, bindErr)
+		case errors.Is(bindErr, dataplane.RouterErrDestinationExists), errors.Is(bindErr, controlplane.ErrDuplicateDestination):
+			return errors.Join(ErrIdentityInUse, bindErr)
+		default:
+			return bindErr
+		}
+	}
+	for _, dom := range cfg.MigrationDomains {
+		perNetSpecs := make(map[string]destination.DestinationSpec, len(dom.Networks))
+		for _, netName := range dom.Networks {
+			netSpec := spec
+			pool := perNetPools[netName]
+			netSpec.Tunnels = &pool
+			perNetSpecs[netName] = netSpec
+		}
+		domPolicy := dom.Policy
+		if domPolicy == nil {
+			domPolicy = BalancedRoutePolicy(DefaultBalancedRoutePolicyConfig())
+		}
+		domEp, bindErr := r.core.NewDestinationDomainAsync(setup, dom.Name, dom.Networks, perNetSpecs, spec.Local, domPolicy)
+		if bindErr == nil {
+			bindErr = setup.Err()
+		}
+		if bindErr != nil {
+			if domEp != nil {
+				bindErr = errors.Join(bindErr, domEp.Close())
+			}
+			return nil, normalizeBindErr(cleanupCreated(bindErr))
+		}
+		domains = append(domains, domEp)
+		for _, netName := range dom.Networks {
+			netDomain[netName] = domEp
+			endpoints[netName] = domEp.Member(netName)
+		}
+	}
 	for _, name := range nets {
+		if netDomain[name] != nil {
+			continue
+		}
 		netSpec := spec
 		pool := perNetPools[name]
 		netSpec.Tunnels = &pool
@@ -418,29 +598,15 @@ func (r *Router) NewDestination(ctx context.Context, cfg DestinationConfig, opts
 			bindErr = setup.Err()
 		}
 		if bindErr != nil {
-			for _, created := range endpoints {
-				bindErr = errors.Join(bindErr, created.Close())
-			}
 			if endpoint != nil {
 				bindErr = errors.Join(bindErr, endpoint.Close())
 			}
-			if r.ctx.Err() != nil {
-				return nil, errors.Join(net.ErrClosed, bindErr)
-			}
-			switch {
-			case errors.Is(bindErr, controlplane.ErrTooManyDestinations):
-				bindErr = errors.Join(ErrResourceLimit, bindErr)
-			case errors.Is(bindErr, dataplane.RouterErrDestinationExists), errors.Is(bindErr, controlplane.ErrDuplicateDestination):
-				bindErr = errors.Join(ErrIdentityInUse, bindErr)
-			}
-			return nil, bindErr
+			return nil, normalizeBindErr(cleanupCreated(bindErr))
 		}
 		endpoints[name] = endpoint
 	}
 	if waitErr := r.waitDestinationReadiness(setup, nets, endpoints, cfg.ReadyMode); waitErr != nil {
-		for _, created := range endpoints {
-			waitErr = errors.Join(waitErr, created.Close())
-		}
+		waitErr = cleanupCreated(waitErr)
 		if r.ctx.Err() != nil {
 			return nil, errors.Join(net.ErrClosed, waitErr)
 		}
@@ -448,11 +614,16 @@ func (r *Router) NewDestination(ctx context.Context, cfg DestinationConfig, opts
 	}
 	first := endpoints[nets[0]]
 	lifetime, release := context.WithCancel(r.ctx)
+	clonedDialPolicy := cfg.DialPolicy
+	clonedDialPolicy.Networks = append([]string(nil), cfg.DialPolicy.Networks...)
+	clonedDialPolicy.Legs = append([]DialLeg(nil), cfg.DialPolicy.Legs...)
 	d := &Destination{
 		endpoints: endpoints, nets: append([]string(nil), nets...), owner: r,
-		ctx: lifetime, cancel: release,
+		domains:   domains,
+		netDomain: netDomain,
+		ctx:       lifetime, cancel: release,
 		hash: first.Hash(), b32: first.B32(), public: first.Destination(),
-		dialPolicy:  cfg.DialPolicy,
+		dialPolicy:  clonedDialPolicy,
 		packetQueue: packetQueue, resources: make(map[io.Closer]struct{}),
 	}
 	r.mu.Lock()
@@ -463,6 +634,74 @@ func (r *Router) NewDestination(ctx context.Context, cfg DestinationConfig, opts
 	r.children[d] = struct{}{}
 	r.mu.Unlock()
 	return d, nil
+}
+
+func (r *Router) validateMigrationDomains(domains []MigrationDomain, bound map[string]struct{}, perNetPools map[string]TunnelPoolConfig) error {
+	if len(domains) == 0 {
+		return nil
+	}
+	seenNames := make(map[string]struct{}, len(domains))
+	claimedNets := make(map[string]struct{})
+	for i, dom := range domains {
+		field := "MigrationDomains[" + strconv.Itoa(i) + "]"
+		if dom.Name == "" {
+			return invalidConfig(field + ".Name")
+		}
+		if _, dup := seenNames[dom.Name]; dup {
+			return invalidConfig(field + ".Name")
+		}
+		seenNames[dom.Name] = struct{}{}
+		if len(dom.Networks) < 2 {
+			return invalidConfig(field + ".Networks")
+		}
+		if dom.MinInboundHops < 0 || dom.MinInboundHops > 7 {
+			return invalidConfig(field + ".MinInboundHops")
+		}
+		if dom.MinOutboundHops < 0 || dom.MinOutboundHops > 7 {
+			return invalidConfig(field + ".MinOutboundHops")
+		}
+		if err := validateRoutePolicy(field+".Policy", dom.Policy); err != nil {
+			return err
+		}
+		for j, netName := range dom.Networks {
+			netField := field + ".Networks[" + strconv.Itoa(j) + "]"
+			if _, ok := bound[netName]; !ok {
+				return invalidConfig(netField)
+			}
+			if _, claimed := claimedNets[netName]; claimed {
+				return invalidConfig(netField)
+			}
+			claimedNets[netName] = struct{}{}
+
+			pool := perNetPools[netName]
+			op := r.networkConfigs[netName]
+			if dom.RequireRelayed {
+				if pool.Path.Mode != PathRelayed || pool.Inbound.ZeroHop || pool.Outbound.ZeroHop {
+					return invalidConfig(netField)
+				}
+				if op.Tunnel.ZeroHop || op.Tunnel.OutboundZeroHop || op.Network.Profile == NetworkProfileDirect || op.Tunnel.DisableIPRestriction {
+					return invalidConfig(netField)
+				}
+			}
+			if dom.MinInboundHops > 0 || dom.MinOutboundHops > 0 {
+				if pool.Path.Mode == PathDirectFirst || pool.Path.Mode == PathDirectOutbound {
+					return invalidConfig(netField)
+				}
+				inHops := pool.Inbound.Hops
+				if pool.Inbound.ZeroHop {
+					inHops = 0
+				}
+				outHops := pool.Outbound.Hops
+				if pool.Outbound.ZeroHop {
+					outHops = 0
+				}
+				if inHops < dom.MinInboundHops || outHops < dom.MinOutboundHops {
+					return invalidConfig(netField)
+				}
+			}
+		}
+	}
+	return nil
 }
 
 func (r *Router) waitDestinationReadiness(ctx context.Context, nets []string, endpoints map[string]destination.DestinationEndpoint, mode DestinationReadyMode) error {
@@ -571,6 +810,8 @@ func (r *Router) Close() error {
 type Destination struct {
 	endpoints map[string]destination.DestinationEndpoint
 	nets      []string
+	domains   []*node.DomainEndpoint
+	netDomain map[string]*node.DomainEndpoint
 	owner     *Router
 	ctx       context.Context
 	// +checklocks:mu
@@ -719,7 +960,13 @@ func (d *Destination) Close() error {
 		for _, resource := range resources {
 			d.closeErr = errors.Join(d.closeErr, resource.Close())
 		}
+		for _, domEp := range d.domains {
+			d.closeErr = errors.Join(d.closeErr, domEp.Close())
+		}
 		for _, name := range d.nets {
+			if d.netDomain[name] != nil {
+				continue
+			}
 			d.closeErr = errors.Join(d.closeErr, d.endpoints[name].Close())
 		}
 		d.operations.Wait()

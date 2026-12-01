@@ -113,7 +113,7 @@ All L1 files reside directly in `/Users/user/work/work3/IVNP/cryptography`:
 
 ### 3.2 `observability` (`observability/internal/registry`)
 
-`observability.Registry` (`registry.go`) stores all telemetry counters and gauges as lock-free `atomic.Uint64` fields organized into 13 domain structs (`Lifecycle`, `Reseed`, `Transport`, `NetDB`, `Tunnel`, `Admission`, `Proxy`, `Control`, `Bootstrap`, `Publication`, `SAM`, `Garlic`, `SSU2`).
+`observability.Registry` (`registry.go`) stores all telemetry counters and gauges as lock-free `atomic.Uint64` fields organized into 15 domain structs (`Lifecycle`, `Reseed`, `Transport`, `NetDB`, `Tunnel`, `Admission`, `Proxy`, `Control`, `Bootstrap`, `Publication`, `SAM`, `Garlic`, `SSU2`, `Streaming`, `Route`). `Tunnel` tracks probe attempts, successes, failures, and microsecond EWMA probe RTT; `Streaming` tracks packets sent, retransmissions, and microsecond EWMA RTT; `Route` tracks total migrations, failovers, upgrades, and responder return-path switches (each accounted once on the target network's registry).
 
 - **Nil-Receiver Safety**: Every metric accessor on `*Registry` checks `if r == nil` and falls back to a package-private `zeroRegistryState`, allowing subsystems in unit tests to record metrics with a `nil` registry without branching or panicking.
 - **Zero-Reflection Exposition (`http.go`)**: `NewMetricsHandler` writes Prometheus text format `0.0.4` into a pooled `*bytes.Buffer` (`metricsBufferPool`, 8 KiB initial capacity, 64 KiB pooling cap) using `strconv.AppendUint` and `strconv.AppendFloat`.
@@ -124,7 +124,7 @@ All L1 files reside directly in `/Users/user/work/work3/IVNP/cryptography`:
 
 ### 4.1 `interfaces/destination` & `interfaces/stream`
 
-`interfaces/destination/destination_interface.go` defines the capability-segregated endpoint hierarchy used between `dataplane`, `controlplane`, `client`, and root `ivnp`:
+`interfaces/destination/destination_interface.go` defines the capability-segregated endpoint hierarchy and roaming value types used between `dataplane`, `controlplane`, `client`, `node`, and root `ivnp`:
 
 - **Base Interface**: `DestinationEndpoint` (`Hash`, `B32`, `Destination`, `DialI2P`, `ListenI2P`, `SendMessage`, `MarshalDatagramV1To`, `Subscribe`, `Close`).
 - **Extension Interfaces**:
@@ -134,6 +134,8 @@ All L1 files reside directly in `/Users/user/work/work3/IVNP/cryptography`:
   - `BoundedDestinationEndpoint`: `SubscribeBounded(route, maxPackets, maxBytes, budget)`.
   - `ReadyDestinationEndpoint`: `WaitReady(ctx)`.
   - `PreparingDestinationEndpoint`: `PrepareDestination(ctx, target Hash)`.
+  - `ConnectionState`: `ConnectionState() (network string, path ConnectionPath, migrations uint64)` reporting live post-migration connection metadata.
+- **Route Policy & Roaming Value Types**: `PathCandidateSnapshot` (per-network RTT EWMA, packet loss rate, active/backup tunnel counts, route readiness, cooldown/suppression flags), opaque `RouteDecision` (`KeepCurrentRoute()`, `MigrateTo(idx)`), `RoutePolicy` / `RoutePolicyFunc`, `MigrationDomainConfig`, and `DestinationSpec.RoutePolicy`.
 
 ### 4.2 `state` Subsystem (`state/internal/*`)
 

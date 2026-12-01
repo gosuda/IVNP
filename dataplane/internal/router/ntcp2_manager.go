@@ -475,6 +475,50 @@ func (m *NTCP2Manager) DropSession(peer foundation.Hash) bool {
 	return true
 }
 
+// ResetSessions immediately closes established sessions and cancels in-flight
+// outbound dials without sending per-peer Termination blocks or closing the
+// listening socket.
+//
+// +checklocksexclude:m.mu
+func (m *NTCP2Manager) ResetSessions() int {
+	if m == nil {
+		return 0
+	}
+	m.mu.Lock()
+	sessions := make([]*dataplanentcp2.Session, 0, len(m.sessions)+len(m.drainingSessions))
+	for peer, session := range m.sessions {
+		sessions = append(sessions, session)
+		delete(m.sessions, peer)
+		delete(m.sessionsInbound, peer)
+	}
+	for session := range m.drainingSessions {
+		sessions = append(sessions, session)
+		delete(m.drainingSessions, session)
+	}
+	cancels := make([]context.CancelCauseFunc, 0, len(m.dialing))
+	for peer, pending := range m.dialing {
+		if pending.cancel != nil {
+			cancels = append(cancels, pending.cancel)
+		}
+		delete(m.dialing, peer)
+	}
+	m.activeSessions.Store(0)
+	if m.metrics != nil {
+		for range len(sessions) {
+			m.metrics.IncTransportDisconnections()
+		}
+		m.metrics.SetTransportNTCP2Sessions(0)
+	}
+	m.mu.Unlock()
+	for _, cancel := range cancels {
+		cancel(context.Canceled)
+	}
+	for _, session := range sessions {
+		_ = session.Close()
+	}
+	return len(sessions)
+}
+
 // Send consumes an installed authenticated session without initiating setup.
 func (m *NTCP2Manager) Send(ctx context.Context, peer foundation.Hash, message foundation.I2NPMessage) error {
 

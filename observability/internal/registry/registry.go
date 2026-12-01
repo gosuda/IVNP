@@ -41,6 +41,8 @@ type registryState struct {
 	sam               samMetrics
 	garlic            garlicMetrics
 	ssu2              ssu2Metrics
+	streaming         streamingMetrics
+	route             routeMetrics
 	processSampleNano atomic.Int64
 	processSample     atomic.Pointer[ProcessSnapshot]
 }
@@ -62,6 +64,8 @@ type tunnelMetrics struct {
 	clientInboundSuccesses, clientOutboundSuccesses           atomic.Uint64
 	exploratoryInboundTimeouts, exploratoryOutboundTimeouts   atomic.Uint64
 	clientInboundTimeouts, clientOutboundTimeouts             atomic.Uint64
+	probeSent, probeSuccess, probeTimeout                     atomic.Uint64
+	probeRTTSamples, probeRTTMicrosEWMA                       atomic.Uint64
 }
 type admissionMetrics struct{ allowed, rejected, inFlight atomic.Uint64 }
 type proxyMetrics struct{ requests, failures, active atomic.Uint64 }
@@ -86,6 +90,13 @@ type ssu2Metrics struct {
 	ingressQueueDepth, egressQueueDepth                           atomic.Uint64
 	dispatchDrops                                                 atomic.Uint64
 }
+type streamingMetrics struct {
+	packetsSent, packetsRetransmitted atomic.Uint64
+	rttSamples, rttMicrosEWMA         atomic.Uint64
+}
+type routeMetrics struct {
+	migrations, failovers, upgrades atomic.Uint64
+}
 
 // Snapshot is a point-in-time copy of all metrics in the registry.
 type Snapshot struct {
@@ -102,6 +113,8 @@ type Snapshot struct {
 	Garlic      GarlicSnapshot
 	SAM         SAMSnapshot
 	SSU2        SSU2Snapshot
+	Streaming   StreamingSnapshot
+	Route       RouteSnapshot
 	Process     ProcessSnapshot
 }
 
@@ -122,6 +135,8 @@ type TunnelSnapshot struct {
 	ClientInboundSuccesses, ClientOutboundSuccesses           uint64
 	ExploratoryInboundTimeouts, ExploratoryOutboundTimeouts   uint64
 	ClientInboundTimeouts, ClientOutboundTimeouts             uint64
+	ProbeSent, ProbeSuccess, ProbeTimeout                     uint64
+	ProbeRTTSamples, ProbeRTTMicrosEWMA                       uint64
 }
 type AdmissionSnapshot struct{ Allowed, Rejected, InFlight uint64 }
 type ProxySnapshot struct{ Requests, Failures, Active uint64 }
@@ -146,6 +161,13 @@ type SSU2Snapshot struct {
 	ReceiveMultiBatches, SendMultiBatches                                     uint64
 	IngressQueueDepth, EgressQueueDepth                                       uint64
 	DispatchDrops                                                             uint64
+}
+type StreamingSnapshot struct {
+	PacketsSent, PacketsRetransmitted uint64
+	RTTSamples, RTTMicrosEWMA         uint64
+}
+type RouteSnapshot struct {
+	Migrations, Failovers, Upgrades uint64
 }
 type ProcessSnapshot struct {
 	Goroutines, HeapInuseBytes, HeapObjects uint64
@@ -220,6 +242,9 @@ func (r *Registry) Snapshot() Snapshot {
 			ClientInboundSuccesses: s.tunnel.clientInboundSuccesses.Load(), ClientOutboundSuccesses: s.tunnel.clientOutboundSuccesses.Load(),
 			ExploratoryInboundTimeouts: s.tunnel.exploratoryInboundTimeouts.Load(), ExploratoryOutboundTimeouts: s.tunnel.exploratoryOutboundTimeouts.Load(),
 			ClientInboundTimeouts: s.tunnel.clientInboundTimeouts.Load(), ClientOutboundTimeouts: s.tunnel.clientOutboundTimeouts.Load(),
+			ProbeSent: s.tunnel.probeSent.Load(), ProbeSuccess: s.tunnel.probeSuccess.Load(),
+			ProbeTimeout: s.tunnel.probeTimeout.Load(), ProbeRTTSamples: s.tunnel.probeRTTSamples.Load(),
+			ProbeRTTMicrosEWMA: s.tunnel.probeRTTMicrosEWMA.Load(),
 		},
 		Admission:   AdmissionSnapshot{s.admission.allowed.Load(), s.admission.rejected.Load(), s.admission.inFlight.Load()},
 		Proxy:       ProxySnapshot{s.proxy.requests.Load(), s.proxy.failures.Load(), s.proxy.active.Load()},
@@ -229,6 +254,8 @@ func (r *Registry) Snapshot() Snapshot {
 		SAM:         SAMSnapshot{s.sam.udpInvalid.Load(), s.sam.udpBackpressure.Load(), s.sam.protocolFailures.Load()},
 		Garlic:      GarlicSnapshot{s.garlic.newSessionSent.Load(), s.garlic.newSessionReceived.Load(), s.garlic.existingSessionSent.Load(), s.garlic.existingSessionReceived.Load(), s.garlic.dhStepsSent.Load(), s.garlic.dhStepsReceived.Load(), s.garlic.tunnelClovesForwarded.Load()},
 		SSU2:        SSU2Snapshot{s.ssu2.vectorIOEnabled.Load(), s.ssu2.kernelDropAccounting.Load(), s.ssu2.received.Load(), s.ssu2.enqueued.Load(), s.ssu2.processed.Load(), s.ssu2.receiveQueueDrops.Load(), s.ssu2.kernelDrops.Load(), s.ssu2.sendEnqueued.Load(), s.ssu2.sent.Load(), s.ssu2.sendFailed.Load(), s.ssu2.sendQueueDrops.Load(), s.ssu2.receiveMultiBatches.Load(), s.ssu2.sendMultiBatches.Load(), s.ssu2.ingressQueueDepth.Load(), s.ssu2.egressQueueDepth.Load(), s.ssu2.dispatchDrops.Load()},
+		Streaming:   StreamingSnapshot{s.streaming.packetsSent.Load(), s.streaming.packetsRetransmitted.Load(), s.streaming.rttSamples.Load(), s.streaming.rttMicrosEWMA.Load()},
+		Route:       RouteSnapshot{s.route.migrations.Load(), s.route.failovers.Load(), s.route.upgrades.Load()},
 		Process:     processSnapshot(s),
 	}
 }
@@ -377,3 +404,47 @@ func (r *Registry) DecSSU2IngressQueueDepth()             { r.metrics().ssu2.ing
 func (r *Registry) IncSSU2EgressQueueDepth()              { r.metrics().ssu2.egressQueueDepth.Add(1) }
 func (r *Registry) DecSSU2EgressQueueDepth()              { r.metrics().ssu2.egressQueueDepth.Add(^uint64(0)) }
 func (r *Registry) AddSSU2DispatchDrops(v uint64)         { r.metrics().ssu2.dispatchDrops.Add(v) }
+func (r *Registry) IncTunnelProbeSent()                   { r.metrics().tunnel.probeSent.Add(1) }
+func (r *Registry) IncTunnelProbeSuccess(rttMicros uint64) {
+	t := &r.metrics().tunnel
+	t.probeSuccess.Add(1)
+	recordEWMA(&t.probeRTTSamples, &t.probeRTTMicrosEWMA, rttMicros)
+}
+func (r *Registry) IncTunnelProbeTimeout()           { r.metrics().tunnel.probeTimeout.Add(1) }
+func (r *Registry) AddStreamingPacketsSent(v uint64) { r.metrics().streaming.packetsSent.Add(v) }
+func (r *Registry) AddStreamingPacketsRetransmitted(v uint64) {
+	r.metrics().streaming.packetsRetransmitted.Add(v)
+}
+func (r *Registry) RecordStreamingRTTMicros(rttMicros uint64) {
+	s := &r.metrics().streaming
+	recordEWMA(&s.rttSamples, &s.rttMicrosEWMA, rttMicros)
+}
+func (r *Registry) IncRouteMigrationFailover() {
+	rm := &r.metrics().route
+	rm.migrations.Add(1)
+	rm.failovers.Add(1)
+}
+func (r *Registry) IncRouteMigrationUpgrade() {
+	rm := &r.metrics().route
+	rm.migrations.Add(1)
+	rm.upgrades.Add(1)
+}
+
+func recordEWMA(samples, ewma *atomic.Uint64, sample uint64) {
+	if samples.Add(1) == 1 {
+		ewma.Store(sample)
+		return
+	}
+	for {
+		prev := ewma.Load()
+		var next uint64
+		if prev == 0 {
+			next = sample
+		} else {
+			next = (prev*7 + sample) / 8
+		}
+		if ewma.CompareAndSwap(prev, next) {
+			return
+		}
+	}
+}

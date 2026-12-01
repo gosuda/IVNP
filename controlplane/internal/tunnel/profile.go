@@ -68,9 +68,11 @@ type peerProfileState struct {
 }
 
 type transportProfileState struct {
-	failures    uint8
-	lastFailure uint64
-	lastSuccess uint64
+	failures      uint8
+	lastFailure   uint64
+	lastSuccess   uint64
+	rttMicrosEWMA uint64
+	rttSamples    uint64
 }
 
 // PeerProfiles retains a bounded rolling outcome history per peer. Its score
@@ -158,6 +160,52 @@ func (p *PeerProfiles) RecordTransportSuccess(peer foundation.Hash, now uint64) 
 	state.lastSuccess = now
 	p.transport[peer] = state
 	p.mu.Unlock()
+}
+
+// RecordTransportRTT updates the bounded EWMA transport RTT (in microseconds)
+// observed for peer.
+func (p *PeerProfiles) RecordTransportRTT(peer foundation.Hash, rttMicros uint64) {
+	if p == nil || peer == (foundation.Hash{}) || rttMicros == 0 {
+		return
+	}
+	p.mu.Lock()
+	if _, exists := p.transport[peer]; !exists && len(p.transport) >= p.maxPeers {
+		p.evictTransportLocked()
+	}
+	state := p.transport[peer]
+	if state.rttSamples == 0 || state.rttMicrosEWMA == 0 {
+		state.rttMicrosEWMA = rttMicros
+	} else {
+		state.rttMicrosEWMA = (state.rttMicrosEWMA*7 + rttMicros) / 8
+	}
+	state.rttSamples++
+	p.transport[peer] = state
+	p.mu.Unlock()
+}
+
+// MeanRTTMicros returns the peer's transport SRTT EWMA in microseconds when
+// observed, falling back to tunnel delivery/build mean latency in microseconds.
+func (p *PeerProfiles) MeanRTTMicros(peer foundation.Hash) (uint64, bool) {
+	if p == nil || peer == (foundation.Hash{}) {
+		return 0, false
+	}
+	p.mu.RLock()
+	if transport, ok := p.transport[peer]; ok && transport.rttSamples > 0 && transport.rttMicrosEWMA > 0 {
+		rtt := transport.rttMicrosEWMA
+		p.mu.RUnlock()
+		return rtt, true
+	}
+	state, ok := p.peers[peer]
+	if !ok {
+		p.mu.RUnlock()
+		return 0, false
+	}
+	profile := profileFromState(state)
+	p.mu.RUnlock()
+	if profile.Successes == 0 || profile.MeanLatency == 0 {
+		return 0, false
+	}
+	return profile.MeanLatency * 1000, true
 }
 
 func (p *PeerProfiles) record(peer foundation.Hash, sample profileSample) {

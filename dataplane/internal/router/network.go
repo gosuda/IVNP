@@ -4,6 +4,7 @@ import (
 	"context"
 	"math/rand/v2"
 	"net"
+	"net/netip"
 	"time"
 
 	"gosuda.org/ivnp/dataplane/internal/transport/ssu2"
@@ -70,6 +71,24 @@ func (n *NativeSocketRuntime) ListenUDP(ctx context.Context, endpoint Endpoint) 
 }
 
 func (n *NativeSocketRuntime) OpenOutboundUDP(_ context.Context, cfg ConnectedUDPSocketConfig) (UDPSocket, error) {
+	if cfg.DialUDP == nil && n.Dialer.Control != nil {
+		dialer := n.Dialer
+		cfg.DialUDPWithContext = func(dialCtx context.Context, remote netip.AddrPort) (net.Conn, error) {
+			network := "udp6"
+			if remote.Addr().Is4() {
+				network = "udp4"
+			}
+			conn, err := dialer.DialContext(dialCtx, network, remote.String())
+			if err != nil {
+				return nil, err
+			}
+			if udp, ok := conn.(*net.UDPConn); ok {
+				_ = udp.SetReadBuffer(connectedUDPSocketBufferBytes)
+				_ = udp.SetWriteBuffer(connectedUDPSocketBufferBytes)
+			}
+			return conn, nil
+		}
+	}
 	return NewConnectedUDPSocket(cfg)
 }
 

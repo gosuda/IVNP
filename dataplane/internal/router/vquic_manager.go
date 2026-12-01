@@ -892,6 +892,48 @@ func (m *VQUICManager) DropSession(peer foundation.Hash) bool {
 	return true
 }
 
+// ResetSessions drops established VQUIC sessions, cancels in-flight dials, and
+// clears outbound-only connected UDP peers without closing the listening socket.
+//
+// +checklocksexclude:m.mu
+func (m *VQUICManager) ResetSessions() int {
+	if m == nil {
+		return 0
+	}
+	m.mu.Lock()
+	sessions := make([]*vquicSession, 0, len(m.sessionsByPeer))
+	for peer, sess := range m.sessionsByPeer {
+		sessions = append(sessions, sess)
+		delete(m.sessionsByPeer, peer)
+	}
+	clear(m.sessionsByCID)
+	cancels := make([]context.CancelCauseFunc, 0, len(m.dialing))
+	for peer, pending := range m.dialing {
+		if pending.cancel != nil {
+			cancels = append(cancels, pending.cancel)
+		}
+		delete(m.dialing, peer)
+	}
+	conn := m.conn
+	m.activeSessions.Store(0)
+	if m.metrics != nil {
+		for range len(sessions) {
+			m.metrics.IncTransportDisconnections()
+		}
+	}
+	m.mu.Unlock()
+	for _, cancel := range cancels {
+		cancel(context.Canceled)
+	}
+	for _, sess := range sessions {
+		sess.close()
+	}
+	if dropper, ok := conn.(interface{ DropAllPeers() }); ok {
+		dropper.DropAllPeers()
+	}
+	return len(sessions)
+}
+
 // EnsureSession establishes an authenticated VQUIC session to peer without
 // emitting an I2NP message.
 //

@@ -82,6 +82,7 @@ func (f *probeHandshakeFeedback) Established() {
 	}
 	if promoted, ok := s.execution.PromoteProbeRoute(f.receipt); ok {
 		s.clearPathEvidence(promoted.Remote, promoted.Gateway, promoted.TunnelID, promoted.Direct)
+		s.notifyPreparedRoute(promoted.Remote)
 		return
 	}
 	s.execution.RetireProbeRoute(f.receipt)
@@ -182,6 +183,7 @@ type resolvedLeaseSet2Snapshot struct {
 	keyType       foundation.CryptoKeyType
 	keyData       []byte
 	expires       uint64
+	pathExpires   uint64
 	leases        []foundation.NetworkDatabaseLease
 	localLeaseSet []byte
 	localLS2      bool
@@ -268,11 +270,12 @@ func (s *StreamingTunnelSender) resolveDirectFallbackSnapshot(ctx context.Contex
 		expires = min(expires, encryptedExpires)
 	}
 	snap := resolvedLeaseSet2Snapshot{
-		keyType:    key.Type,
-		keyData:    append([]byte(nil), key.Data...),
-		expires:    expires,
-		leases:     leases,
-		generation: generation,
+		keyType:     key.Type,
+		keyData:     append([]byte(nil), key.Data...),
+		expires:     expires,
+		pathExpires: expires,
+		leases:      leases,
+		generation:  generation,
 	}
 	if storeType, stored, ok := s.database.StoredLeaseSet(s.owner); ok && storeType == foundation.I2NPStoreLeaseSet2 {
 		localExpires, deadlineErr := localLeaseSetDeadline(storeType, stored, now)
@@ -305,8 +308,10 @@ func (s *StreamingTunnelSender) buildRouteFromSnapshot(
 ) (dataplane.RouterPreparedRoute, error) {
 	now := s.now()
 	expires := min(snap.expires, lease.EndDate, outbound.Expires)
+	pathExpires := min(snap.pathExpires, lease.EndDate, outbound.Expires)
 	if circuit.ExpiresAt != 0 {
 		expires = min(expires, circuit.ExpiresAt)
+		pathExpires = min(pathExpires, circuit.ExpiresAt)
 	}
 	if expires <= now {
 		return dataplane.RouterPreparedRoute{}, dataplane.RouterErrLeaseSetExpired
@@ -321,6 +326,7 @@ func (s *StreamingTunnelSender) buildRouteFromSnapshot(
 		TunnelID:       lease.TunnelID,
 		Circuit:        outbound.Circuit,
 		Expires:        expires,
+		PathExpires:    pathExpires,
 		LocalLeaseSet:  snap.localLeaseSet,
 		LocalLeaseSet2: snap.localLS2,
 		Direct:         direct,
@@ -590,6 +596,7 @@ func (s *StreamingTunnelSender) tryPrepareConnectedDirectReply(ctx context.Conte
 	if err := s.execution.InstallRoute(route); err != nil {
 		return nil, false
 	}
+	s.notifyPreparedRoute(remote)
 	receipt, ok := s.execution.RouteReceipt(remote)
 	if !ok {
 		return nil, false

@@ -194,6 +194,12 @@ type DestinationConfig struct {
 	// explore the bound networks. If omitted, DialHappyEyeballs is used across all
 	// bound networks.
 	DialPolicy DialPolicy
+	// RoutePolicy customizes intra-network lease/route migration evaluation.
+	// Nil defaults to BalancedRoutePolicy(DefaultBalancedRoutePolicyConfig()).
+	RoutePolicy RoutePolicy
+	// MigrationDomains declares Fail-Closed cross-network roaming trust
+	// boundaries over disjoint subsets of Networks.
+	MigrationDomains []MigrationDomain
 }
 
 type PacketQueueConfig struct {
@@ -336,6 +342,23 @@ func applyDestinationOptions(cfg DestinationConfig, opts []DestinationOption) De
 
 // With returns a copy of c with opts applied in order.
 func (c DestinationConfig) With(opts ...DestinationOption) DestinationConfig {
+	if c.Networks != nil {
+		c.Networks = append([]string(nil), c.Networks...)
+	}
+	if c.DialPolicy.Networks != nil {
+		c.DialPolicy.Networks = append([]string(nil), c.DialPolicy.Networks...)
+	}
+	if c.DialPolicy.Legs != nil {
+		c.DialPolicy.Legs = append([]DialLeg(nil), c.DialPolicy.Legs...)
+	}
+	if c.MigrationDomains != nil {
+		domains := make([]MigrationDomain, len(c.MigrationDomains))
+		for i, dom := range c.MigrationDomains {
+			dom.Networks = append([]string(nil), dom.Networks...)
+			domains[i] = dom
+		}
+		c.MigrationDomains = domains
+	}
 	if c.NetworkTunnels != nil {
 		cloned := make(map[string]TunnelPoolConfig, len(c.NetworkTunnels))
 		for k, v := range c.NetworkTunnels {
@@ -464,6 +487,16 @@ func WithTunnels(pool TunnelPoolConfig) DestinationOption {
 	}
 }
 
+// WithTunnelsOn merges non-zero fields of pool onto the per-network tunnel
+// override for network so WithHopsOn, WithDirectFirstOn, WithDirectOutboundOn,
+// and WithTunnelsOn compose cleanly in any order.
+func WithTunnelsOn(network string, pool TunnelPoolConfig) DestinationOption {
+	return func(c *DestinationConfig) {
+		ensureNetworkTunnels(c)
+		c.NetworkTunnels[network] = mergePartialTunnelPool(c.NetworkTunnels[network], pool)
+	}
+}
+
 // WithBandwidthLimit sets a per-destination TX/RX byte shaping limit.
 func WithBandwidthLimit(limit BandwidthLimit) DestinationOption {
 	return func(c *DestinationConfig) {
@@ -476,6 +509,38 @@ func WithBandwidthLimit(limit BandwidthLimit) DestinationOption {
 func WithDialPolicy(policy DialPolicy) DestinationOption {
 	return func(c *DestinationConfig) {
 		c.DialPolicy = policy
+	}
+}
+
+// WithDialSchedule replaces DialPolicy with an explicit per-network start
+// schedule, zeroing Strategy, FallbackDelay, and Networks so it composes
+// cleanly over DefaultDestinationConfig.
+func WithDialSchedule(advance DialAdvanceMode, legs ...DialLeg) DestinationOption {
+	cloned := append([]DialLeg(nil), legs...)
+	return func(c *DestinationConfig) {
+		c.DialPolicy = DialPolicy{
+			Legs:    append([]DialLeg(nil), cloned...),
+			Advance: advance,
+		}
+	}
+}
+
+// WithMigrationDomain appends a Fail-Closed cross-network MigrationDomain to
+// the destination configuration.
+func WithMigrationDomain(domain MigrationDomain) DestinationOption {
+	domain.Networks = append([]string(nil), domain.Networks...)
+	return func(c *DestinationConfig) {
+		copied := domain
+		copied.Networks = append([]string(nil), domain.Networks...)
+		c.MigrationDomains = append(c.MigrationDomains, copied)
+	}
+}
+
+// WithRoutePolicy configures the intra-network route migration policy for
+// destinations. Nil selects BalancedRoutePolicy(DefaultBalancedRoutePolicyConfig()).
+func WithRoutePolicy(policy RoutePolicy) DestinationOption {
+	return func(c *DestinationConfig) {
+		c.RoutePolicy = policy
 	}
 }
 
@@ -589,13 +654,10 @@ const (
 	maxPathFailureTTL    = time.Hour
 )
 
-func isPartialTunnelPool(pool TunnelPoolConfig) bool {
-	return pool.Inbound.Count == 0 &&
-		pool.Outbound.Count == 0 &&
-		pool.Inbound.Backup == 0 &&
-		pool.Outbound.Backup == 0 &&
-		pool.RenewBefore == 0 &&
-		pool.BuildPendingCapacity == 0
+func isCompleteTunnelPool(pool TunnelPoolConfig) bool {
+	return pool.Inbound.Count != 0 &&
+		pool.Outbound.Count != 0 &&
+		pool.RenewBefore != 0
 }
 
 func mergeDirectionOverride(base, override TunnelDirectionConfig) TunnelDirectionConfig {
@@ -603,8 +665,43 @@ func mergeDirectionOverride(base, override TunnelDirectionConfig) TunnelDirectio
 		return base
 	}
 	merged := base
-	merged.Hops = override.Hops
-	merged.ZeroHop = override.ZeroHop
+	switch {
+	case override.ZeroHop && override.Hops != 0:
+		// Preserve conflicting flags so validateTunnelPool fails closed.
+		merged.ZeroHop = true
+		merged.Hops = override.Hops
+	case override.ZeroHop:
+		merged.ZeroHop = true
+		merged.Hops = 0
+	case override.Hops != 0:
+		merged.ZeroHop = false
+		merged.Hops = override.Hops
+	}
+	if override.Count != 0 {
+		merged.Count = override.Count
+	}
+	if override.Backup != 0 {
+		merged.Backup = override.Backup
+	}
+	return merged
+}
+
+func mergePartialTunnelPool(base, override TunnelPoolConfig) TunnelPoolConfig {
+	if override == (TunnelPoolConfig{}) {
+		return base
+	}
+	merged := base
+	merged.Inbound = mergeDirectionOverride(base.Inbound, override.Inbound)
+	merged.Outbound = mergeDirectionOverride(base.Outbound, override.Outbound)
+	if override.RenewBefore != 0 {
+		merged.RenewBefore = override.RenewBefore
+	}
+	if override.BuildPendingCapacity != 0 {
+		merged.BuildPendingCapacity = override.BuildPendingCapacity
+	}
+	if override.Path != (PathPolicy{}) {
+		merged.Path = override.Path
+	}
 	return merged
 }
 
@@ -617,16 +714,10 @@ func resolveTunnelPool(base, override TunnelPoolConfig, explicitMapEntry bool) T
 		}
 		return base
 	}
-	if !isPartialTunnelPool(override) {
+	if isCompleteTunnelPool(override) {
 		return override
 	}
-	merged := base
-	merged.Inbound = mergeDirectionOverride(base.Inbound, override.Inbound)
-	merged.Outbound = mergeDirectionOverride(base.Outbound, override.Outbound)
-	if override.Path != (PathPolicy{}) {
-		merged.Path = override.Path
-	}
-	return merged
+	return mergePartialTunnelPool(base, override)
 }
 
 func validatePathPolicy(field string, pool TunnelPoolConfig) error {
@@ -823,6 +914,9 @@ func destinationSpec(cfg DestinationConfig) (destination.DestinationSpec, error)
 	if cfg.ReadyMode > ReadyAsync {
 		return destination.DestinationSpec{}, invalidConfig("ReadyMode")
 	}
+	if err := validateRoutePolicy("RoutePolicy", cfg.RoutePolicy); err != nil {
+		return destination.DestinationSpec{}, err
+	}
 	if cfg.Tunnels != (TunnelPoolConfig{}) {
 		resolved := resolveTunnelPool(defaultTunnelPool(2), cfg.Tunnels, false)
 		if err := validateTunnelPool("Tunnels", resolved); err != nil {
@@ -905,13 +999,62 @@ func destinationSpec(cfg DestinationConfig) (destination.DestinationSpec, error)
 		copied := *cfg.Bandwidth
 		bandwidth = &copied
 	}
-	spec := destination.DestinationSpec{Local: cfg.Identity, Tunnels: &pool, Bandwidth: bandwidth, Policy: destination.LeaseSetPolicy{Encrypted: cfg.Policy.Kind != DestinationPublicLS2, DialOnly: cfg.DialOnly, Secret: append([]byte(nil), cfg.Policy.Secret...), DHClients: append([][32]byte(nil), cfg.Policy.DHClients...), PSKClients: append([][32]byte(nil), cfg.Policy.PSKClients...)}, RemoteAccess: make([]RemoteLeaseSetAccess, len(cfg.RemoteAccess))}
+	spec := destination.DestinationSpec{Local: cfg.Identity, Tunnels: &pool, Bandwidth: bandwidth, RoutePolicy: cfg.RoutePolicy, Policy: destination.LeaseSetPolicy{Encrypted: cfg.Policy.Kind != DestinationPublicLS2, DialOnly: cfg.DialOnly, Secret: append([]byte(nil), cfg.Policy.Secret...), DHClients: append([][32]byte(nil), cfg.Policy.DHClients...), PSKClients: append([][32]byte(nil), cfg.Policy.PSKClients...)}, RemoteAccess: make([]RemoteLeaseSetAccess, len(cfg.RemoteAccess))}
 	for i, access := range cfg.RemoteAccess {
 		spec.RemoteAccess[i] = access
 		spec.RemoteAccess[i].Identity = append([]byte(nil), access.Identity...)
 		spec.RemoteAccess[i].Secret = append([]byte(nil), access.Secret...)
 	}
 	return spec, nil
+}
+
+const maxDialLegAfter = 5 * time.Minute
+
+func validateDialPolicy(field string, policy DialPolicy, bound map[string]struct{}) error {
+	if policy.Strategy > DialSequential {
+		return invalidConfig(field + ".Strategy")
+	}
+	if policy.FallbackDelay < 0 {
+		return invalidConfig(field + ".FallbackDelay")
+	}
+	if policy.Advance > DialAdvanceFastFail {
+		return invalidConfig(field + ".Advance")
+	}
+	if len(policy.Legs) == 0 {
+		if policy.Advance != DialAdvanceTimer {
+			return invalidConfig(field + ".Advance")
+		}
+		return nil
+	}
+	if policy.Strategy != DialHappyEyeballs {
+		return invalidConfig(field + ".Strategy")
+	}
+	if policy.FallbackDelay != 0 {
+		return invalidConfig(field + ".FallbackDelay")
+	}
+	if len(policy.Networks) > 0 {
+		return invalidConfig(field + ".Networks")
+	}
+	seen := make(map[string]struct{}, len(policy.Legs))
+	for i, leg := range policy.Legs {
+		legField := field + ".Legs[" + strconv.Itoa(i) + "]"
+		if leg.Network == "" {
+			return invalidConfig(legField + ".Network")
+		}
+		if _, dup := seen[leg.Network]; dup {
+			return invalidConfig(legField + ".Network")
+		}
+		seen[leg.Network] = struct{}{}
+		if bound != nil {
+			if _, ok := bound[leg.Network]; !ok {
+				return invalidConfig(legField + ".Network")
+			}
+		}
+		if leg.After < 0 || leg.After > maxDialLegAfter {
+			return invalidConfig(legField + ".After")
+		}
+	}
+	return nil
 }
 
 func wipeDestinationSpec(spec *destination.DestinationSpec) {

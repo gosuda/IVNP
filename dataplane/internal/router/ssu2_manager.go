@@ -1472,6 +1472,48 @@ func (m *SSU2Manager) DropSession(peer foundation.Hash) bool {
 	return true
 }
 
+// ResetSessions detaches all established SSU2 sessions and in-flight outbound
+// handshakes, clears IP-bound NewToken leases, and drops outbound-only
+// connected UDP peer sockets without closing the listening UDP socket.
+//
+// +checklocksexclude:m.mu
+func (m *SSU2Manager) ResetSessions() int {
+	if m == nil {
+		return 0
+	}
+	m.mu.Lock()
+	outbounds := make([]*ssu2OutboundPending, 0, len(m.outbound))
+	for _, pending := range m.outbound {
+		if m.finishOutboundLocked(pending, ErrSSU2Session) {
+			outbounds = append(outbounds, pending)
+		}
+	}
+	sessions := make([]*ssu2TransportSession, 0, len(m.sessionsByID))
+	seen := make(map[*ssu2TransportSession]struct{}, len(m.sessionsByID))
+	for _, session := range m.sessionsByID {
+		if _, dup := seen[session]; !dup {
+			seen[session] = struct{}{}
+			sessions = append(sessions, session)
+		}
+	}
+	for _, session := range sessions {
+		m.removeSessionLocked(session)
+	}
+	clear(m.newTokens)
+	conn := m.conn
+	m.mu.Unlock()
+	for _, pending := range outbounds {
+		pending.releaseSensitive()
+	}
+	for _, session := range sessions {
+		session.ReleaseSensitive()
+	}
+	if dropper, ok := conn.(interface{ DropAllPeers() }); ok {
+		dropper.DropAllPeers()
+	}
+	return len(sessions)
+}
+
 func (m *SSU2Manager) sendSessionTermination(session *ssu2TransportSession, conn UDPSocket, remote netip.AddrPort) {
 	if session == nil || conn == nil || !remote.IsValid() {
 		return

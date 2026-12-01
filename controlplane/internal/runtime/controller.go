@@ -22,6 +22,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"gosuda.org/ivnp/controlplane/internal/netdb"
@@ -47,6 +48,7 @@ var (
 	ErrExplorationUnavailable     = errors.New("daemon: exploration is unavailable")
 	ErrStateConflict              = errors.New("router: persistent state conflicts with embedded ownership")
 	ErrLocalRouterInfoUnpublished = errors.New("controlplane: local router info not yet published")
+	ErrInvalidAdvertisedAddr      = errors.New("controlplane: invalid advertised transport address")
 )
 
 const (
@@ -183,6 +185,9 @@ type ControllerOptions struct {
 	Exploratory               *destination.TunnelPoolConfig
 	// SocketRuntime provides low-level network socket creation.
 	SocketRuntime dataplane.RouterSocketRuntime
+	// SocketControl configures the Control hook on fallback reseed HTTP dials
+	// when HTTPClient is nil.
+	SocketControl func(network, address string, c syscall.RawConn) error
 	// Transport overrides the default NTCP2/SSU2 transport manager.
 	Transport     dataplane.RouterTransportManager
 	HTTPClient    *http.Client
@@ -235,8 +240,9 @@ type TunnelRuntimeSnapshot struct {
 //
 // Lock order: maintenanceMu -> {publishMu, changeMu}.
 type destinationRuntime struct {
-	name  string
-	local *foundation.LocalDestination
+	name         string
+	local        *foundation.LocalDestination
+	tunnelPolicy destination.TunnelPoolConfig
 	// +checklocks:maintenanceMu
 	ratchet  *dataplane.GarlicRatchetManager
 	pool     *tunnel.Pool
@@ -417,6 +423,51 @@ func (r *destinationRuntime) maintainTunnels(ctx context.Context) (int, error) {
 	return r.maintainer.Maintain(ctx)
 }
 
+func (r *destinationRuntime) poolReadyCounts() (int, int) {
+	if r == nil || r.pool == nil || r.now == nil {
+		return 0, 0
+	}
+	return r.pool.ReadyCounts(r.now())
+}
+
+func (r *destinationRuntime) clearFailurePenalties() {
+	if r == nil || r.sender == nil {
+		return
+	}
+	r.sender.ClearFailurePenalties()
+}
+
+func (r *destinationRuntime) resetPreparedRoutes() {
+	if r == nil || r.sender == nil {
+		return
+	}
+	r.sender.ResetPreparedRoutes()
+}
+
+func (r *destinationRuntime) resetHealthCooldowns() {
+	if r == nil {
+		return
+	}
+	r.maintenanceMu.Lock()
+	defer r.maintenanceMu.Unlock()
+	if r.released.Load() || r.health == nil {
+		return
+	}
+	r.health.ResetCooldowns()
+}
+
+func (r *destinationRuntime) forceReplaceRelayed() {
+	if r == nil {
+		return
+	}
+	r.maintenanceMu.Lock()
+	defer r.maintenanceMu.Unlock()
+	if r.released.Load() || r.maintainer == nil {
+		return
+	}
+	r.maintainer.ForceReplaceRelayed()
+}
+
 // Controller manages the lifecycle of an embedded IVNP router and its associated local services.
 //
 // Lock order: destinationMu -> mu -> {stateMu, clientRuntimesMu}.
@@ -452,6 +503,7 @@ type Controller struct {
 	warmTokenPeers []foundation.Hash
 	explorer       *netdb.Explorer
 	localInfo      *router.LocalRouterInfo
+	natPublisher   *natMappingPublisher
 	router         *router.Router
 	registry       *observability.Registry
 	logger         *slog.Logger
@@ -1103,15 +1155,19 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 			logger,
 		)
 	}
-	if publisher, ok := addresses.(*natMappingPublisher); ok && options.NAT != nil {
-		publisher.newNATPMP = options.NAT.NewNATPMP
-		publisher.upnp = options.NAT.UPnP()
-		publisher.prefixes = options.NAT.Prefixes
-		publisher.route = options.NAT.Route
-		if retry := options.NAT.RetryInterval(); retry > 0 {
-			publisher.retryInterval = retry
+	var natPublisher *natMappingPublisher
+	if publisher, ok := addresses.(*natMappingPublisher); ok {
+		natPublisher = publisher
+		if options.NAT != nil {
+			publisher.newNATPMP = options.NAT.NewNATPMP
+			publisher.upnp = options.NAT.UPnP()
+			publisher.prefixes = options.NAT.Prefixes
+			publisher.route = options.NAT.Route
+			if retry := options.NAT.RetryInterval(); retry > 0 {
+				publisher.retryInterval = retry
+			}
+			publisher.wait = options.NAT.Wait
 		}
-		publisher.wait = options.NAT.Wait
 	}
 	allowUnknownTransports := options.Transport != nil
 	var mux dataplane.RouterTransportManager
@@ -1154,7 +1210,23 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 	if cfg.Reseed.Enabled {
 		httpClient := options.HTTPClient
 		if httpClient == nil {
-			httpClient = &http.Client{Timeout: cfg.Reseed.Timeout}
+			if options.SocketControl != nil {
+				var transport *http.Transport
+				if base, ok := http.DefaultTransport.(*http.Transport); ok && base != nil {
+					transport = base.Clone()
+				} else {
+					transport = &http.Transport{}
+				}
+				transport.DialContext = (&net.Dialer{
+					Timeout:   30 * time.Second,
+					KeepAlive: 30 * time.Second,
+					Control:   options.SocketControl,
+				}).DialContext
+				transport.DisableKeepAlives = true
+				httpClient = &http.Client{Timeout: cfg.Reseed.Timeout, Transport: transport}
+			} else {
+				httpClient = &http.Client{Timeout: cfg.Reseed.Timeout}
+			}
 		} else if httpClient.Timeout <= 0 {
 			copyClient := *httpClient
 			copyClient.Timeout = cfg.Reseed.Timeout
@@ -1360,7 +1432,7 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 			return nil, err
 		}
 		health, err = tunnel.NewHealth(tunnel.HealthConfig{
-			Runtime: tunnels, Pool: pool, Maintainer: maintainer, Profiles: profiles, Now: now,
+			Runtime: tunnels, Pool: pool, Maintainer: maintainer, Profiles: profiles, Metrics: registry, Now: now,
 			Timeout: healthProbeTimeout(cfg), MinProbeInterval: healthProbeMinInterval(cfg),
 			MaxPending: cfg.Tunnel.BuildPendingCapacity, FailureThreshold: healthProbeFailureThreshold(cfg),
 		})
@@ -1432,7 +1504,7 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 				if encrypted, ok := bundle.EncryptedLeaseSetPolicies[name]; ok {
 					policy = &encrypted
 				}
-				clientRuntime, createErr := destinationFactory.create(name, destination, policy, bundle.DestinationAddressPolicies[name], nil, nil, nil, false)
+				clientRuntime, createErr := destinationFactory.create(name, destination, policy, bundle.DestinationAddressPolicies[name], nil, nil, nil, false, nil, nil)
 				if createErr != nil {
 					return nil, createErr
 				}
@@ -1500,14 +1572,19 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 	}
 	var vtlsRoute *dataplane.RouterStreamPortRoute
 	if ep := ntcp2Endpoint(cfg.VTLS); ep.Network != "" {
+		vtlsFallbackPriority := 0
+		if cfg.VTLS.FallbackAddr != "" {
+			vtlsFallbackPriority = 100
+		}
 		vtlsRoute = &dataplane.RouterStreamPortRoute{
-			Endpoint:      ep,
-			ShareGroup:    transportShareGroup(cfg.VTLS, "tcp-shared"),
-			Protocol:      dataplane.RouterStreamProtocolVTLS,
-			NetworkID:     uint8(cfg.Network.ID),
-			StaticPrivate: append([]byte(nil), vtlsKey...),
-			ShortID:       vtlsSID,
-			Fallback:      true,
+			Endpoint:         ep,
+			ShareGroup:       transportShareGroup(cfg.VTLS, "tcp-shared"),
+			Protocol:         dataplane.RouterStreamProtocolVTLS,
+			NetworkID:        uint8(cfg.Network.ID),
+			StaticPrivate:    append([]byte(nil), vtlsKey...),
+			ShortID:          vtlsSID,
+			Fallback:         true,
+			FallbackPriority: vtlsFallbackPriority,
 		}
 	}
 	var ssu2Route *dataplane.RouterUDPPortRoute
@@ -1522,14 +1599,19 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 	}
 	var vquicRoute *dataplane.RouterUDPPortRoute
 	if ep := ssu2Endpoint(cfg.VQUIC, cfg.Network); ep.Network != "" && !cfg.VQUIC.OutboundOnly {
+		vquicFallbackPriority := 0
+		if cfg.VQUIC.FallbackAddr != "" {
+			vquicFallbackPriority = 100
+		}
 		vquicRoute = &dataplane.RouterUDPPortRoute{
-			Endpoint:      ep,
-			ShareGroup:    transportShareGroup(cfg.VQUIC, "udp-shared"),
-			Protocol:      dataplane.RouterUDPProtocolVQUIC,
-			NetworkID:     uint8(cfg.Network.ID),
-			StaticPrivate: append([]byte(nil), vquicKey...),
-			ShortID:       vquicSID,
-			Fallback:      true,
+			Endpoint:         ep,
+			ShareGroup:       transportShareGroup(cfg.VQUIC, "udp-shared"),
+			Protocol:         dataplane.RouterUDPProtocolVQUIC,
+			NetworkID:        uint8(cfg.Network.ID),
+			StaticPrivate:    append([]byte(nil), vquicKey...),
+			ShortID:          vquicSID,
+			Fallback:         true,
+			FallbackPriority: vquicFallbackPriority,
 		}
 	}
 	runtime, err := router.New(router.Config{
@@ -1574,7 +1656,7 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 		lockRetryInterval:         lockRetryInterval,
 		embedded:                  options.Embedded,
 		disableClientDestinations: options.DisableClientDestinations,
-		config:                    cfg, store: store, stateLock: stateLock, bundle: bundle, database: database, netdbStore: netdbStore, explorer: explorer, localInfo: localInfo, router: runtime, registry: registry, logger: logger, clock: clock,
+		config:                    cfg, store: store, stateLock: stateLock, bundle: bundle, database: database, netdbStore: netdbStore, explorer: explorer, localInfo: localInfo, natPublisher: natPublisher, router: runtime, registry: registry, logger: logger, clock: clock,
 		service: service, tunnels: tunnels, pool: pool, profiles: profiles, tunnelHealth: health, replyKeys: replyKeys, buildManager: buildManager, maintainer: maintainer, requests: requests, destinations: destinations, garlicSessions: garlicSessions, garlicReceiver: garlicReceiver, statusMux: statusMux, publication: publication,
 		destinationFactory: destinationFactory, buildReplies: buildReplies, requestHandlers: requestHandlers, destinationPublishers: destinationPublishers, clientRuntimes: clientRuntimes,
 		responderStore:         responderStore,
@@ -2834,6 +2916,204 @@ func (d *Controller) Config() state.ConfigurationOperating {
 	config.Reseed.TrustedCertPaths = slices.Clone(config.Reseed.TrustedCertPaths)
 	config.AddressBook.Subscriptions = slices.Clone(config.AddressBook.Subscriptions)
 	return config
+}
+
+// Registry returns the controller's observability registry.
+func (d *Controller) Registry() *observability.Registry {
+	if d == nil {
+		return nil
+	}
+	return d.registry
+}
+
+// UseDedicatedStreamingProfile reports whether this controller's network uses
+// the high-throughput dedicated streaming profile.
+func (d *Controller) UseDedicatedStreamingProfile() bool {
+	if d == nil {
+		return false
+	}
+	return useDedicatedThroughputProfile(d.config.Network)
+}
+
+// ListenAddrs returns the resolved bound listener endpoints for active
+// non-OutboundOnly transports on this controller.
+func (d *Controller) ListenAddrs() ([]dataplane.RouterTransportAddr, error) {
+	if d == nil {
+		return nil, net.ErrClosed
+	}
+	d.mu.Lock()
+	running := d.started && !d.closed
+	rt := d.router
+	d.mu.Unlock()
+	if !running || rt == nil {
+		return nil, net.ErrClosed
+	}
+	return rt.ListenAddrs(), nil
+}
+
+// UpdateAdvertisedAddrs validates all supplied transport endpoints atomically
+// against bound listeners, pins any overrides in the NAT publisher, atomically
+// updates and signs the local RouterInfo, and wakes floodfill publication when
+// enabled.
+func (d *Controller) UpdateAdvertisedAddrs(ctx context.Context, addrs []dataplane.RouterTransportAddr) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if d == nil {
+		return net.ErrClosed
+	}
+	d.mu.Lock()
+	running := d.started && !d.closed
+	rt := d.router
+	localInfo := d.localInfo
+	natPub := d.natPublisher
+	cfg := d.config
+	d.mu.Unlock()
+	if !running || rt == nil || localInfo == nil {
+		return net.ErrClosed
+	}
+	if len(addrs) == 0 {
+		return fmt.Errorf("%w: at least one transport address is required", ErrInvalidAdvertisedAddr)
+	}
+	boundList := rt.ListenAddrs()
+	boundByKind := make(map[dataplane.RouterTransportKind]netip.AddrPort, len(boundList))
+	for _, entry := range boundList {
+		boundByKind[entry.Transport] = entry.Addr
+	}
+	requirePublic := requirePublicPeerAddresses(cfg.Network)
+	updates := make(map[string]netip.AddrPort, len(addrs))
+	seen := make(map[dataplane.RouterTransportKind]bool, len(addrs))
+	for _, entry := range addrs {
+		if !entry.Transport.Valid() {
+			return fmt.Errorf("%w: unsupported transport %q", ErrInvalidAdvertisedAddr, entry.Transport)
+		}
+		if seen[entry.Transport] {
+			return fmt.Errorf("%w: duplicate transport %q", ErrInvalidAdvertisedAddr, entry.Transport)
+		}
+		seen[entry.Transport] = true
+		bound, ok := boundByKind[entry.Transport]
+		if !ok {
+			return fmt.Errorf("%w: transport %q has no active listener", ErrInvalidAdvertisedAddr, entry.Transport)
+		}
+		if !entry.Addr.IsValid() {
+			return fmt.Errorf("%w: invalid address for %q", ErrInvalidAdvertisedAddr, entry.Transport)
+		}
+		ip := entry.Addr.Addr()
+		if !isAdvertisableHostIP(ip) {
+			return fmt.Errorf("%w: invalid host IP %q for %q", ErrInvalidAdvertisedAddr, ip, entry.Transport)
+		}
+		if ip.Is4() != bound.Addr().Is4() {
+			return fmt.Errorf("%w: address family mismatch for %q", ErrInvalidAdvertisedAddr, entry.Transport)
+		}
+		if requirePublic && !isPublicAdvertisedAddr(ip) {
+			return fmt.Errorf("%w: non-public host IP %q rejected by peer address policy", ErrInvalidAdvertisedAddr, ip)
+		}
+		port := cmp.Or(entry.Addr.Port(), bound.Port())
+		if port == 0 {
+			return fmt.Errorf("%w: unresolved port for %q", ErrInvalidAdvertisedAddr, entry.Transport)
+		}
+		updates[entry.Transport.RouterStyle()] = netip.AddrPortFrom(ip, port)
+	}
+
+	var changed bool
+	var err error
+	if natPub != nil {
+		changed, err = natPub.SetEndpointOverrides(ctx, updates)
+	} else {
+		changed, err = localInfo.UpdateTransportEndpointsAndPublish(ctx, updates)
+	}
+	if err != nil {
+		return err
+	}
+	if changed && !cfg.Router.DisableRouterInfoPublish && d.publicationWake != nil {
+		select {
+		case d.publicationWake <- struct{}{}:
+		default:
+		}
+	}
+	return nil
+}
+
+func isAdvertisableHostIP(ip netip.Addr) bool {
+	if !ip.IsValid() || ip.Is4In6() || ip.Zone() != "" {
+		return false
+	}
+	if ip.IsUnspecified() || ip.IsMulticast() {
+		return false
+	}
+	return !ip.IsLinkLocalUnicast() && !ip.IsLinkLocalMulticast()
+}
+
+func isPublicAdvertisedAddr(ip netip.Addr) bool {
+	if !ip.IsValid() || ip.Zone() != "" {
+		return false
+	}
+	ip = ip.Unmap()
+	if !ip.IsGlobalUnicast() || ip.IsPrivate() {
+		return false
+	}
+	if ip.Is4() {
+		octets := ip.As4()
+		if octets[0] == 0 || (octets[0] == 100 && octets[1]&0xc0 == 64) {
+			return false
+		}
+	}
+	return true
+}
+
+// NotifyNetworkChange reacts to OS-level network topology changes. When
+// resetConnections is true it resets stale transport sessions (preserving
+// listening sockets) and marks relayed tunnels for immediate replacement; in
+// all cases it clears stale route failure penalties, resets probe cooldowns,
+// and wakes tunnel maintenance.
+func (d *Controller) NotifyNetworkChange(ctx context.Context, resetConnections bool) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if d == nil {
+		return net.ErrClosed
+	}
+	d.mu.Lock()
+	running := d.started && !d.closed
+	transport := d.transport
+	maintainer := d.maintainer
+	health := d.tunnelHealth
+	d.mu.Unlock()
+	if !running {
+		return net.ErrClosed
+	}
+	if resetConnections {
+		if resetter, ok := transport.(dataplane.RouterSessionResetter); ok {
+			resetter.ResetSessions()
+		}
+		if maintainer != nil {
+			maintainer.ForceReplaceRelayed()
+		}
+	}
+	if health != nil {
+		health.ResetCooldowns()
+	}
+	for _, runtime := range d.clientRuntimeSnapshot() {
+		if !runtime.active() {
+			continue
+		}
+		if resetConnections {
+			runtime.resetPreparedRoutes()
+			runtime.forceReplaceRelayed()
+		} else {
+			runtime.clearFailurePenalties()
+		}
+		runtime.resetHealthCooldowns()
+	}
+	d.requestAllTunnelMaintenance()
+	d.requestExploration()
+	return nil
 }
 
 // RegistrySnapshot returns current non-sensitive process and router counters.

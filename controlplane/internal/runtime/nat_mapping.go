@@ -98,7 +98,8 @@ type natMappingPublisher struct {
 	retryInterval  time.Duration
 	wait           func(context.Context, time.Duration) bool
 
-	mu sync.Mutex
+	publishMu sync.Mutex
+	mu        sync.Mutex
 	// +checklocks:mu
 	started bool
 	// +checklocks:mu
@@ -109,6 +110,8 @@ type natMappingPublisher struct {
 	cancel context.CancelFunc
 	// +checklocks:mu
 	active map[int]*activeNATMapping
+	// +checklocks:mu
+	overrides map[string]netip.AddrPort
 	// +checklocks:mu
 	cachedNAT natPMPClient
 	// +checklocks:mu
@@ -710,24 +713,54 @@ func (p *natMappingPublisher) clearActive(ctx context.Context, index int, expect
 	p.publish(ctx)
 }
 
+// SetEndpointOverrides pins operator-supplied advertised endpoints so future
+// automatic NAT refreshes never clobber them, and publishes the update
+// atomically serialized with background NAT publication.
+func (p *natMappingPublisher) SetEndpointOverrides(ctx context.Context, updates map[string]netip.AddrPort) (bool, error) {
+	if p == nil || p.localInfo == nil {
+		return false, nil
+	}
+	p.publishMu.Lock()
+	defer p.publishMu.Unlock()
+
+	p.mu.Lock()
+	prev := make(map[string]netip.AddrPort, len(p.overrides))
+	for k, v := range p.overrides {
+		prev[k] = v
+	}
+	if p.overrides == nil {
+		p.overrides = make(map[string]netip.AddrPort, len(updates))
+	}
+	for style, addr := range updates {
+		p.overrides[style] = addr
+	}
+	p.mu.Unlock()
+
+	changed, err := p.localInfo.UpdateTransportEndpointsAndPublish(ctx, updates)
+	if err != nil {
+		p.mu.Lock()
+		p.overrides = prev
+		p.mu.Unlock()
+		return false, err
+	}
+	return changed, nil
+}
+
 func (p *natMappingPublisher) publish(ctx context.Context) {
 	if ctx.Err() != nil {
 		return
 	}
+	p.publishMu.Lock()
+	defer p.publishMu.Unlock()
 	p.mu.Lock()
 	addresses := p.addressesLocked()
 	reachable := p.reachableLocked()
 	p.mu.Unlock()
-	if err := p.localInfo.ReplaceAddresses(addresses); err != nil {
-		p.logger.Error("automatic mapping address update failed", "error", err)
-		return
-	}
+	reachability := router.ReachabilityFirewalled
 	if reachable {
-		p.localInfo.SetReachability(router.ReachabilityReachable)
-	} else {
-		p.localInfo.SetReachability(router.ReachabilityFirewalled)
+		reachability = router.ReachabilityReachable
 	}
-	if err := p.localInfo.Publish(ctx); err != nil && ctx.Err() == nil {
+	if err := p.localInfo.ReplaceAddressesPreservingIntroducersAndPublish(ctx, addresses, reachability); err != nil && ctx.Err() == nil {
 		p.logger.Error("automatic mapping RouterInfo publication failed", "error", err)
 	}
 }
@@ -737,13 +770,39 @@ func (p *natMappingPublisher) addressesLocked() []router.PublishedAddress {
 	addresses := make([]router.PublishedAddress, len(p.base))
 	for i := range p.base {
 		addresses[i] = p.base[i]
-		if mapping := p.active[i]; mapping != nil {
+		style := p.base[i].Transport
+		if style == "SSU" {
+			style = "SSU2"
+		}
+		if override, pinned := p.overrides[style]; pinned {
+			addresses[i].Options = overrideAddressOptions(p.base[i].Options, override)
+		} else if mapping := p.active[i]; mapping != nil {
 			addresses[i].Options = mappedAddressOptions(p.base[i].Options, mapping)
 		} else {
 			addresses[i].Options = append([]router.MappingOption(nil), p.base[i].Options...)
 		}
 	}
 	return addresses
+}
+
+func overrideAddressOptions(base []router.MappingOption, endpoint netip.AddrPort) []router.MappingOption {
+	options := make([]router.MappingOption, 0, len(base)+2)
+	for _, option := range base {
+		switch option.Key {
+		case "host", "port":
+			continue
+		case "caps":
+			if trimmed := stripAddressFamilyCaps(option.Value); trimmed != "" {
+				options = append(options, router.MappingOption{Key: "caps", Value: trimmed})
+			}
+		default:
+			options = append(options, option)
+		}
+	}
+	return append(options,
+		router.MappingOption{Key: "host", Value: endpoint.Addr().Unmap().String()},
+		router.MappingOption{Key: "port", Value: strconv.Itoa(int(endpoint.Port()))},
+	)
 }
 
 func mappedAddressOptions(base []router.MappingOption, mapping *activeNATMapping) []router.MappingOption {
@@ -777,7 +836,7 @@ func stripAddressFamilyCaps(caps string) string {
 
 // +checklocks:p.mu
 func (p *natMappingPublisher) reachableLocked() bool {
-	if len(p.active) != 0 {
+	if len(p.active) != 0 || len(p.overrides) != 0 {
 		return true
 	}
 	for i := range p.base {

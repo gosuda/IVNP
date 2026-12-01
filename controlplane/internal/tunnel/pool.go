@@ -39,6 +39,12 @@ type Entry struct {
 	// accounting. It avoids retaining a caller-owned slice in the pool.
 	HopCount uint8
 	Hops     [foundation.I2NPMaxVariableBuildRecords]foundation.Hash
+	// LatencyMicros stores the rolling EWMA build/probe latency in microseconds
+	// (0 means unmeasured).
+	LatencyMicros  uint64
+	ProbeSuccesses uint32
+	ProbeFailures  uint32
+	forceRenew     bool
 }
 
 // Pool stores active tunnel descriptors with capacity bounds and expiration tracking.
@@ -54,6 +60,8 @@ type Pool struct {
 	outboundTarget int
 	// +checklocks:mu
 	renewBefore uint64
+	// +checklocks:mu
+	lastInboundPromotion uint64
 }
 
 func NewPool(max int) *Pool { return NewOwnedPool(foundation.Hash{}, max) }
@@ -180,12 +188,220 @@ func (p *Pool) Count(direction Direction, now uint64) int {
 	p.mu.RLock()
 	count := 0
 	for _, entry := range p.tunnels {
-		if entry.Direction == direction && entry.Expires > now {
+		if entry.Direction == direction && entry.Expires > now && !entry.forceRenew {
 			count++
 		}
 	}
 	p.mu.RUnlock()
 	return count
+}
+
+// ReadyCounts reports the total unexpired inbound and outbound tunnel counts
+// (including warm backups and active tunnels).
+func (p *Pool) ReadyCounts(now uint64) (inbound, outbound int) {
+	if p == nil {
+		return 0, 0
+	}
+	p.mu.RLock()
+	for _, entry := range p.tunnels {
+		if entry.Expires <= now {
+			continue
+		}
+		if entry.Direction == Inbound {
+			inbound++
+		} else {
+			outbound++
+		}
+	}
+	p.mu.RUnlock()
+	return inbound, outbound
+}
+
+// UpdateProbeOutcome records a health probe success or failure and updates
+// the tunnel's rolling microsecond latency EWMA.
+func (p *Pool) UpdateProbeOutcome(id uint32, success bool, rttMicros uint64) {
+	if p == nil || id == 0 {
+		return
+	}
+	p.mu.Lock()
+	entry, ok := p.tunnels[id]
+	if ok {
+		if success {
+			entry.ProbeSuccesses++
+			if rttMicros > 0 {
+				if entry.LatencyMicros == 0 {
+					entry.LatencyMicros = rttMicros
+				} else {
+					entry.LatencyMicros = (entry.LatencyMicros*7 + rttMicros) / 8
+				}
+			}
+		} else {
+			entry.ProbeFailures++
+		}
+		p.tunnels[id] = entry
+	}
+	p.mu.Unlock()
+}
+
+func entryLossRate(e Entry) float64 {
+	total := uint64(e.ProbeSuccesses) + uint64(e.ProbeFailures)
+	if total == 0 {
+		return 0
+	}
+	return float64(e.ProbeFailures) / float64(total)
+}
+
+// SelectLowestLatency selects the unexpired tunnel in direction with the lowest
+// measured LatencyMicros (breaking ties by expiry then ID), falling back to
+// unmeasured unexpired tunnels when none have latency samples.
+func (p *Pool) SelectLowestLatency(direction Direction, now uint64) (Entry, bool) {
+	if p == nil {
+		return Entry{}, false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.promoteOutboundLocked(now)
+	var best Entry
+	ok := false
+	for _, e := range p.tunnels {
+		if e.Direction != direction || e.Expires <= now {
+			continue
+		}
+		if direction == Outbound && p.outboundTarget > 0 {
+			if _, active := p.activeOutbound[e.ID]; !active {
+				continue
+			}
+		}
+		if !ok {
+			best, ok = e, true
+			continue
+		}
+		eMeasured := e.LatencyMicros > 0
+		bMeasured := best.LatencyMicros > 0
+		better := false
+		switch {
+		case eMeasured && !bMeasured:
+			better = true
+		case !eMeasured && bMeasured:
+			better = false
+		case eMeasured && bMeasured && e.LatencyMicros != best.LatencyMicros:
+			better = e.LatencyMicros < best.LatencyMicros
+		default:
+			better = e.Expires > best.Expires || (e.Expires == best.Expires && e.ID < best.ID)
+		}
+		if better {
+			best = e
+		}
+	}
+	return best, ok
+}
+
+// PromoteFasterBackup proactively swaps a healthy lower-latency warm backup
+// tunnel into the active outbound set (and reports whether an inbound swap
+// crossed the improvement threshold past inboundCooldownMillis so callers can
+// refresh LeaseSet2 without publish storms).
+func (p *Pool) PromoteFasterBackup(now, minImproveMicros uint64, minImproveRatio, maxLossRate float64, inboundCooldownMillis uint64) (promotedInbound, promotedOutbound bool) {
+	if p == nil {
+		return false, false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.promoteOutboundLocked(now)
+
+	// 1. Outbound proactive backup swap into activeOutbound.
+	if p.outboundTarget > 0 && len(p.activeOutbound) >= p.outboundTarget {
+		var slowestActive Entry
+		hasSlowest := false
+		for id := range p.activeOutbound {
+			entry, exists := p.tunnels[id]
+			if !exists || entry.Expires <= now || entry.LatencyMicros == 0 {
+				continue
+			}
+			if !hasSlowest || entry.LatencyMicros > slowestActive.LatencyMicros {
+				slowestActive = entry
+				hasSlowest = true
+			}
+		}
+		if hasSlowest {
+			var fastestBackup Entry
+			hasBackup := false
+			for id, entry := range p.tunnels {
+				if entry.Direction != Outbound || entry.Expires <= now || entry.LatencyMicros == 0 || entry.forceRenew {
+					continue
+				}
+				if _, active := p.activeOutbound[id]; active {
+					continue
+				}
+				if entryLossRate(entry) > maxLossRate {
+					continue
+				}
+				if !hasBackup || entry.LatencyMicros < fastestBackup.LatencyMicros {
+					fastestBackup = entry
+					hasBackup = true
+				}
+			}
+			if hasBackup && slowestActive.LatencyMicros > fastestBackup.LatencyMicros {
+				diff := slowestActive.LatencyMicros - fastestBackup.LatencyMicros
+				ratio := float64(diff) / float64(slowestActive.LatencyMicros)
+				if diff >= minImproveMicros && ratio >= minImproveRatio {
+					delete(p.activeOutbound, slowestActive.ID)
+					p.activeOutbound[fastestBackup.ID] = struct{}{}
+					promotedOutbound = true
+				}
+			}
+		}
+	}
+
+	// 2. Inbound proactive promotion cooldown check (PublishableInbound orders
+	// low-latency healthy tunnels ahead; return true only past cooldown).
+	if now >= p.lastInboundPromotion+inboundCooldownMillis {
+		var fastest, slowest Entry
+		measuredCount := 0
+		for _, entry := range p.tunnels {
+			if entry.Direction != Inbound || entry.Expires <= now || entry.LatencyMicros == 0 || entry.forceRenew {
+				continue
+			}
+			if entryLossRate(entry) > maxLossRate {
+				continue
+			}
+			if measuredCount == 0 || entry.LatencyMicros < fastest.LatencyMicros {
+				fastest = entry
+			}
+			if measuredCount == 0 || entry.LatencyMicros > slowest.LatencyMicros {
+				slowest = entry
+			}
+			measuredCount++
+		}
+		if measuredCount >= 2 && slowest.LatencyMicros > fastest.LatencyMicros {
+			diff := slowest.LatencyMicros - fastest.LatencyMicros
+			ratio := float64(diff) / float64(slowest.LatencyMicros)
+			if diff >= minImproveMicros && ratio >= minImproveRatio {
+				p.lastInboundPromotion = now
+				promotedInbound = true
+			}
+		}
+	}
+	return promotedInbound, promotedOutbound
+}
+
+// MarkRelayedForReplacement flags all unexpired relayed (HopCount > 0) tunnels
+// for immediate renewal without tearing them down prematurely, so maintenance
+// builds fresh replacements over a newly active network interface.
+func (p *Pool) MarkRelayedForReplacement(now uint64) int {
+	if p == nil {
+		return 0
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	marked := 0
+	for id, entry := range p.tunnels {
+		if entry.Expires > now && entry.HopCount > 0 && !entry.forceRenew {
+			entry.forceRenew = true
+			p.tunnels[id] = entry
+			marked++
+		}
+	}
+	return marked
 }
 
 // Snapshot returns a sorted slice of unexpired tunnel entries at now.
@@ -211,7 +427,8 @@ func (p *Pool) renewalIDs(direction Direction, now, cutoff uint64) []uint32 {
 	p.mu.RLock()
 	entries := make([]Entry, 0)
 	for _, entry := range p.tunnels {
-		if entry.Direction == direction && entry.Expires > now && entry.Expires <= cutoff {
+		needsRenew := entry.Expires <= cutoff || entry.forceRenew
+		if entry.Direction == direction && entry.Expires > now && needsRenew {
 			entries = append(entries, entry)
 		}
 	}
@@ -294,6 +511,16 @@ func (p *Pool) PublishableInbound(now uint64) []Entry {
 		}
 	}
 	sort.Slice(inbound, func(i, j int) bool {
+		// Keep non-forceRenew tunnels ahead of draining replacements.
+		if inbound[i].forceRenew != inbound[j].forceRenew {
+			return !inbound[i].forceRenew
+		}
+		// When both have measured latency, prefer lower latency so LeaseSet2
+		// advertises nearby low-RTT IBGWs first.
+		li, lj := inbound[i].LatencyMicros, inbound[j].LatencyMicros
+		if li > 0 && lj > 0 && li != lj {
+			return li < lj
+		}
 		if inbound[i].Expires == inbound[j].Expires {
 			return inbound[i].ID < inbound[j].ID
 		}

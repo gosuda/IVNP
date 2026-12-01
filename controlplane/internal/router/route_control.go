@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"log/slog"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -55,6 +56,10 @@ type StreamingTunnelSenderConfig struct {
 	DirectOutbound      func(uint64) (controlplanetunnel.Entry, bool)
 	HasSession          func(foundation.Hash) bool
 	DirectByDefault     bool
+	NetworkName         string
+	Profiles            *controlplanetunnel.PeerProfiles
+	RoutePolicy         destination.RoutePolicy
+	OnPreparedRoute     func(remote foundation.Hash, exec *dataplane.RouterPreparedRouteSender)
 }
 
 // RemoteELSContext supplies the unblinded identity, blinding secret, and
@@ -136,6 +141,24 @@ type StreamingTunnelSender struct {
 	directOutbound      func(uint64) (controlplanetunnel.Entry, bool)
 	hasSession          func(foundation.Hash) bool
 	directByDefault     bool
+	networkName         string
+	profiles            *controlplanetunnel.PeerProfiles
+	routePolicy         destination.RoutePolicy
+	onPreparedRoute     func(remote foundation.Hash, exec *dataplane.RouterPreparedRouteSender)
+	localLSGen          atomic.Uint64
+	metrics             *observability.Registry
+	telemetryMu         sync.Mutex
+	// +checklocks:telemetryMu
+	pathTelemetry map[failedLeasePath]*leaseTelemetry
+	telemetryCap  int
+}
+
+type leaseTelemetry struct {
+	ewmaMicros    uint64
+	samples       uint64
+	sent          uint64
+	retransmitted uint64
+	lastUsed      uint64
 }
 
 type routePreparationKey struct {
@@ -452,6 +475,8 @@ func NewStreamingTunnelSender(config StreamingTunnelSenderConfig) (*StreamingTun
 		failedRoutes: make(map[failedRoutePath]uint64), failedLeases: make(map[failedLeasePath]failedLeaseEvidence),
 		directFailed: make(map[foundation.Hash]uint64), failedRouteCapacity: config.RouteCapacity,
 		pathPolicy: config.PathPolicy, directOutbound: config.DirectOutbound, hasSession: config.HasSession, directByDefault: config.DirectByDefault,
+		networkName: config.NetworkName, profiles: config.Profiles, routePolicy: config.RoutePolicy, onPreparedRoute: config.OnPreparedRoute,
+		metrics: config.Metrics, pathTelemetry: make(map[failedLeasePath]*leaseTelemetry, config.RouteCapacity), telemetryCap: max(config.RouteCapacity*2, 128),
 		seedRouterInfo: config.SeedRouterInfo, now: config.Now, remoteELS: policies, generation: 1, policyGeneration: 1,
 		localPublication: publication, localPublicationType: publicationType,
 		pending: make(map[routePreparationKey]*routePreparation), pendingCapacity: config.PreparationCapacity,
@@ -504,33 +529,233 @@ func (s *StreamingTunnelSender) UpdateRemoteELS(policies map[foundation.Hash]Rem
 	return nil
 }
 
-// RefreshLocalLeaseSet invalidates bundled publication and circuit snapshots.
-// Call after replacing this destination's advertised inbound leases.
+// RefreshLocalLeaseSet updates the local LeaseSet bundled onto outbound Garlic
+// messages. When a new valid local LeaseSet is stored, it updates the L4
+// PreparedRouteSender snapshot atomically in place without invalidating active
+// peer routes; if the local LeaseSet has expired/disappeared, routes are invalidated.
 func (s *StreamingTunnelSender) RefreshLocalLeaseSet() error {
 	s.lifecycleMu.RLock()
 	defer s.lifecycleMu.RUnlock()
 	if s.released {
 		return dataplane.RouterErrDataPlaneConfig
 	}
-	generation, changed := s.advanceLocalPublication()
+	storeType, stored, ok := s.database.StoredLeaseSet(s.owner)
+	if !ok {
+		generation, changed := s.advanceLocalPublication(foundation.Hash{}, 0, true)
+		s.execution.UpdateLocalLeaseSet(0, nil, false, 0)
+		if changed {
+			s.execution.InvalidateRoutes(generation)
+		}
+		return nil
+	}
+	pubHash := foundation.Sum(stored)
+	_, changed := s.advanceLocalPublication(pubHash, storeType, false)
 	if !changed {
 		return nil
 	}
-	s.execution.InvalidateRoutes(generation)
+	localExpires, deadlineErr := localLeaseSetDeadline(storeType, stored, s.now())
+	if deadlineErr != nil {
+		generation, _ := s.advanceLocalPublication(foundation.Hash{}, 0, true)
+		s.execution.UpdateLocalLeaseSet(0, nil, false, 0)
+		s.execution.InvalidateRoutes(generation)
+		return nil
+	}
+	storeBytes, err := foundation.NetworkDatabaseMarshalDatabaseStore(s.owner, storeType, stored, 0, foundation.Hash{}, 0)
+	if err != nil {
+		return err
+	}
+	lsGen := s.localLSGen.Add(1)
+	s.execution.UpdateLocalLeaseSet(lsGen, storeBytes, storeType == foundation.I2NPStoreLeaseSet2, localExpires)
 	return nil
 }
 
 // +checklocksexclude:s.remoteMu
-func (s *StreamingTunnelSender) advanceLocalPublication() (uint64, bool) {
+func (s *StreamingTunnelSender) advanceLocalPublication(publication foundation.Hash, kind foundation.I2NPStoreType, bumpGeneration bool) (uint64, bool) {
 	s.remoteMu.Lock()
 	defer s.remoteMu.Unlock()
-	publication, kind := localPublicationFingerprint(s.database, s.owner)
 	if publication == s.localPublication && kind == s.localPublicationType {
 		return 0, false
 	}
 	s.localPublication, s.localPublicationType = publication, kind
-	s.generation++
+	if bumpGeneration {
+		s.generation++
+	}
 	return s.generation, true
+}
+
+// Execution returns the L4 PreparedRouteSender owned by this control-plane sender.
+func (s *StreamingTunnelSender) Execution() *dataplane.RouterPreparedRouteSender {
+	if s == nil {
+		return nil
+	}
+	return s.execution
+}
+
+// PoolReadyCounts reports live inbound and outbound tunnel counts in this sender's pool.
+func (s *StreamingTunnelSender) PoolReadyCounts() (inbound, outbound int) {
+	if s == nil || s.pool == nil || s.now == nil {
+		return 0, 0
+	}
+	return s.pool.ReadyCounts(s.now())
+}
+
+// ResetPreparedRoutes invalidates all cached prepared routes so subsequent
+// dials re-establish transport sessions after an OS network-change session reset.
+func (s *StreamingTunnelSender) ResetPreparedRoutes() {
+	if s == nil {
+		return
+	}
+	s.lifecycleMu.RLock()
+	defer s.lifecycleMu.RUnlock()
+	if s.released {
+		return
+	}
+	s.remoteMu.Lock()
+	clear(s.failedRoutes)
+	clear(s.failedLeases)
+	clear(s.directFailed)
+	s.generation++
+	generation := s.generation
+	s.remoteMu.Unlock()
+	s.execution.InvalidateRoutes(generation)
+}
+
+// ClearFailurePenalties removes cached route/lease/direct failure marks so
+// recovery after an OS network change is not delayed by stale penalties.
+func (s *StreamingTunnelSender) ClearFailurePenalties() {
+	if s == nil {
+		return
+	}
+	s.remoteMu.Lock()
+	clear(s.failedRoutes)
+	clear(s.failedLeases)
+	clear(s.directFailed)
+	s.remoteMu.Unlock()
+}
+
+// RetireFailedRemote retires the currently installed route for remote after an
+// L4 DomainRouteTable transport/circuit send failure.
+func (s *StreamingTunnelSender) RetireFailedRemote(remote foundation.Hash, err error) {
+	if s == nil || remote == (foundation.Hash{}) {
+		return
+	}
+	s.lifecycleMu.RLock()
+	defer s.lifecycleMu.RUnlock()
+	if s.released {
+		return
+	}
+	if receipt, ok := s.execution.RouteReceipt(remote); ok {
+		_ = s.retireFailedRoute(receipt, err)
+	}
+}
+
+func (s *StreamingTunnelSender) notifyPreparedRoute(remote foundation.Hash) {
+	if s != nil && s.onPreparedRoute != nil && remote != (foundation.Hash{}) {
+		s.onPreparedRoute(remote, s.execution)
+	}
+}
+
+// ObserveRouteRTT records a clean Karn's-rule streaming RTT observation on the
+// currently active lease for remote and updates gateway peer profiles.
+func (s *StreamingTunnelSender) ObserveRouteRTT(remote foundation.Hash, _ string, rtt time.Duration) {
+	if s == nil || remote == (foundation.Hash{}) || rtt <= 0 {
+		return
+	}
+	receipt, ok := s.execution.RouteReceipt(remote)
+	if !ok {
+		return
+	}
+	rttMicros := uint64(max(rtt.Microseconds(), 1))
+	if s.profiles != nil && receipt.Gateway != (foundation.Hash{}) {
+		s.profiles.RecordTransportRTT(receipt.Gateway, rttMicros)
+	}
+	key := failedLeasePath{remote: remote, gateway: receipt.Gateway, tunnelID: receipt.TunnelID}
+	now := s.now()
+	s.telemetryMu.Lock()
+	entry := s.ensureTelemetryLocked(key)
+	if entry.samples == 0 || entry.ewmaMicros == 0 {
+		entry.ewmaMicros = rttMicros
+	} else {
+		entry.ewmaMicros = (entry.ewmaMicros*7 + rttMicros) / 8
+	}
+	entry.samples++
+	entry.lastUsed = now
+	s.telemetryMu.Unlock()
+}
+
+// ObserveRoutePacketOutcome records sent/retransmitted packet counts on the
+// currently active lease for remote.
+func (s *StreamingTunnelSender) ObserveRoutePacketOutcome(remote foundation.Hash, _ string, sent, retransmitted uint64) {
+	noCounts := sent == 0 && retransmitted == 0
+	if s == nil || remote == (foundation.Hash{}) || noCounts {
+		return
+	}
+	receipt, ok := s.execution.RouteReceipt(remote)
+	if !ok {
+		return
+	}
+	key := failedLeasePath{remote: remote, gateway: receipt.Gateway, tunnelID: receipt.TunnelID}
+	now := s.now()
+	s.telemetryMu.Lock()
+	entry := s.ensureTelemetryLocked(key)
+	entry.sent += sent
+	entry.retransmitted += retransmitted
+	entry.lastUsed = now
+	// Keep window bounded so recent recovery isn't drowned by ancient history.
+	if entry.sent > 4096 {
+		entry.sent /= 2
+		entry.retransmitted /= 2
+	}
+	s.telemetryMu.Unlock()
+}
+
+// ObserveInboundNetwork is a no-op for single-network senders; cross-network
+// MigrationDomains handle inbound network observations in L7 MigrationCoordinator.
+func (s *StreamingTunnelSender) ObserveInboundNetwork(foundation.Hash, string, bool) {}
+
+// +checklocks:s.telemetryMu
+func (s *StreamingTunnelSender) ensureTelemetryLocked(key failedLeasePath) *leaseTelemetry {
+	if entry, ok := s.pathTelemetry[key]; ok {
+		return entry
+	}
+	if len(s.pathTelemetry) >= s.telemetryCap {
+		var oldestKey failedLeasePath
+		var oldestTime uint64
+		first := true
+		for k, v := range s.pathTelemetry {
+			if first || v.lastUsed < oldestTime {
+				oldestKey, oldestTime, first = k, v.lastUsed, false
+			}
+		}
+		delete(s.pathTelemetry, oldestKey)
+	}
+	entry := &leaseTelemetry{}
+	s.pathTelemetry[key] = entry
+	return entry
+}
+
+func (s *StreamingTunnelSender) leaseScoreMicros(remote foundation.Hash, lease foundation.NetworkDatabaseLease) (uint64, bool) {
+	key := failedLeasePath{remote: remote, gateway: lease.Gateway, tunnelID: lease.TunnelID}
+	s.telemetryMu.Lock()
+	entry, ok := s.pathTelemetry[key]
+	var ewma uint64
+	var loss float64
+	if ok && entry.samples > 0 && entry.ewmaMicros > 0 {
+		ewma = entry.ewmaMicros
+		if entry.sent > 0 {
+			loss = float64(entry.retransmitted) / float64(entry.sent)
+		}
+	}
+	s.telemetryMu.Unlock()
+	if ewma > 0 {
+		return uint64(float64(ewma) * (1 + 8*loss)), true
+	}
+	if s.profiles != nil && lease.Gateway != (foundation.Hash{}) {
+		if meanMicros, hasProfile := s.profiles.MeanRTTMicros(lease.Gateway); hasProfile && meanMicros > 0 {
+			return meanMicros, true
+		}
+	}
+	return 0, false
 }
 
 func localPublicationFingerprint(database *controlplanenetdb.Database, owner foundation.Hash) (foundation.Hash, foundation.I2NPStoreType) {
@@ -739,6 +964,9 @@ func (s *StreamingTunnelSender) startPreparation(remote foundation.Hash) (*route
 		pending.err = err
 		delete(s.pending, key)
 		s.remoteMu.Unlock()
+		if err == nil {
+			s.notifyPreparedRoute(remote)
+		}
 	}()
 	return pending, nil
 }
@@ -773,17 +1001,18 @@ func (s *StreamingTunnelSender) resolveRoute(ctx context.Context, remote foundat
 	for pass := 0; ; pass++ {
 		pick := s.leaseNext.Add(1) - 1
 		leaseCount := 0
+		var ranked2 []foundation.NetworkDatabaseLease
 		if set2 != nil {
 			key, keyErr := set2.SelectUsableEncryptionKey(now, foundation.CryptoX25519, foundation.CryptoMLKEM1024X25519, foundation.CryptoMLKEM768X25519)
 			if keyErr != nil {
 				return route, keyErr
 			}
 			route.KeyType, route.KeyData = key.Type, append([]byte(nil), key.Data...)
-			leaseCount = set2.LeaseCount()
-			if s.shouldDeferDirectLease0(*set2, remote, now, leaseCount) && pick%uint64(leaseCount) == 0 {
-				pick++
+			ranked2, err = s.rankedLeases2(*set2, remote, now, pick)
+			leaseCount = len(ranked2)
+			if err == nil && leaseCount > 0 {
+				lease = ranked2[0]
 			}
-			lease, err = selectLease2(*set2, now, pick)
 			route.Expires = leaseSet2Deadline(*set2)
 			if encrypted {
 				route.Expires = min(route.Expires, encryptedExpires)
@@ -798,49 +1027,11 @@ func (s *StreamingTunnelSender) resolveRoute(ctx context.Context, remote foundat
 			return route, err
 		}
 		entries = s.pool.SelectableOutbound(now)
-		found, exhausted = false, false
-		lastPrepareErr, preparedZeroHop = nil, false
-		for attempt := 0; attempt < leaseCount && !found; attempt++ {
-			if attempt != 0 {
-				if set2 != nil {
-					lease, err = selectLease2(*set2, now, pick+uint64(attempt))
-				} else {
-					lease, _, err = selectLegacyLease(*legacy, now, pick+uint64(attempt))
-				}
-				if err != nil {
-					return route, err
-				}
-			}
-			s.remoteMu.RLock()
-			leaseEvidence, leaseMarked := s.failedLeases[failedLeasePath{remote: remote, gateway: lease.Gateway, tunnelID: lease.TunnelID}]
-			s.remoteMu.RUnlock()
-			if leaseMarked && leaseEvidence.expires > now && len(leaseEvidence.circuits) >= silentLeaseCircuitThreshold {
-				// Distinct circuits each absorbed a silent handshake: no
-				// single local failure explains that, so the remote path
-				// is dead and every further attempt on it will agree.
-				exhausted = true
-				continue
-			}
-			var entryExhausted bool
-			outbound, circuit, found, entryExhausted = s.selectOutboundForLease(remote, lease, entries, now)
-			if entryExhausted {
-				exhausted = true
-			}
-			if !found || circuit.FirstHop != (foundation.Hash{}) || s.prepareTunnel == nil {
-				continue
-			}
-			if lease.Gateway == (foundation.Hash{}) || lease.Gateway == s.localRouter {
-				continue
-			}
-			if prepErr := s.prepareTunnel(ctx, lease.Gateway); prepErr != nil {
-				if ctx.Err() != nil {
-					return route, prepErr
-				}
-				lastPrepareErr = prepErr
-				outbound, circuit, found = controlplanetunnel.Entry{}, dataplane.TunnelCircuitInfo{}, false
-				continue
-			}
-			preparedZeroHop = true
+		lease, outbound, circuit, found, exhausted, lastPrepareErr, preparedZeroHop, err = s.selectRoutePass(
+			ctx, remote, set2, legacy, ranked2, lease, leaseCount, pick, entries, now,
+		)
+		if err != nil {
+			return route, err
 		}
 		if found || pass > 0 || !exhausted || encrypted {
 			if !found && lastPrepareErr != nil {
@@ -897,6 +1088,7 @@ func (s *StreamingTunnelSender) resolveRoute(ctx context.Context, remote foundat
 	route.Gateway, route.TunnelID, route.Circuit = lease.Gateway, lease.TunnelID, outbound.Circuit
 	route.Direct = s.directByDefault
 	route.Expires = min(route.Expires, lease.EndDate, outbound.Expires)
+	route.PathExpires = route.Expires
 	if storeType, stored, ok := s.database.StoredLeaseSet(s.owner); ok {
 		if route.Legacy || storeType == foundation.I2NPStoreLeaseSet2 {
 			localExpires, deadlineErr := localLeaseSetDeadline(storeType, stored, now)
@@ -927,6 +1119,84 @@ func (s *StreamingTunnelSender) resolveRoute(ctx context.Context, remote foundat
 	}
 	s.seedLeaseGateway(ctx, outbound, lease.Gateway)
 	return route, nil
+}
+
+func (s *StreamingTunnelSender) selectRoutePass(
+	ctx context.Context,
+	remote foundation.Hash,
+	set2 *foundation.NetworkDatabaseLeaseSet2,
+	legacy *foundation.NetworkDatabaseLeaseSet,
+	ranked2 []foundation.NetworkDatabaseLease,
+	initialLease foundation.NetworkDatabaseLease,
+	leaseCount int,
+	pick uint64,
+	entries []controlplanetunnel.Entry,
+	now uint64,
+) (
+	lease foundation.NetworkDatabaseLease,
+	outbound controlplanetunnel.Entry,
+	circuit dataplane.TunnelCircuitInfo,
+	found, exhausted bool,
+	lastPrepareErr error,
+	preparedZeroHop bool,
+	err error,
+) {
+	lease = initialLease
+	for attempt := 0; attempt < leaseCount && !found; attempt++ {
+		if attempt != 0 {
+			lease, err = nextCandidateLease(set2, legacy, ranked2, now, pick+uint64(attempt), attempt)
+			if err != nil {
+				return lease, outbound, circuit, false, exhausted, lastPrepareErr, preparedZeroHop, err
+			}
+		}
+		if s.isLeaseExhausted(remote, lease, now) {
+			exhausted = true
+			continue
+		}
+		var entryExhausted bool
+		outbound, circuit, found, entryExhausted = s.selectOutboundForLease(remote, lease, entries, now)
+		if entryExhausted {
+			exhausted = true
+		}
+		if !found || circuit.FirstHop != (foundation.Hash{}) || s.prepareTunnel == nil {
+			continue
+		}
+		if lease.Gateway == (foundation.Hash{}) || lease.Gateway == s.localRouter {
+			continue
+		}
+		prepErr := s.prepareTunnel(ctx, lease.Gateway)
+		if prepErr == nil {
+			preparedZeroHop = true
+			continue
+		}
+		if ctx.Err() != nil {
+			return lease, outbound, circuit, false, exhausted, prepErr, preparedZeroHop, prepErr
+		}
+		lastPrepareErr = prepErr
+		outbound, circuit, found = controlplanetunnel.Entry{}, dataplane.TunnelCircuitInfo{}, false
+	}
+	return lease, outbound, circuit, found, exhausted, lastPrepareErr, preparedZeroHop, nil
+}
+
+func nextCandidateLease(
+	set2 *foundation.NetworkDatabaseLeaseSet2,
+	legacy *foundation.NetworkDatabaseLeaseSet,
+	ranked2 []foundation.NetworkDatabaseLease,
+	now, pick uint64,
+	attempt int,
+) (foundation.NetworkDatabaseLease, error) {
+	if set2 != nil {
+		return ranked2[attempt], nil
+	}
+	lease, _, err := selectLegacyLease(*legacy, now, pick)
+	return lease, err
+}
+
+func (s *StreamingTunnelSender) isLeaseExhausted(remote foundation.Hash, lease foundation.NetworkDatabaseLease, now uint64) bool {
+	s.remoteMu.RLock()
+	leaseEvidence, leaseMarked := s.failedLeases[failedLeasePath{remote: remote, gateway: lease.Gateway, tunnelID: lease.TunnelID}]
+	s.remoteMu.RUnlock()
+	return leaseMarked && leaseEvidence.expires > now && len(leaseEvidence.circuits) >= silentLeaseCircuitThreshold
 }
 
 func (s *StreamingTunnelSender) selectOutboundForLease(
@@ -966,6 +1236,9 @@ func (s *StreamingTunnelSender) selectOutboundForLease(
 func preferOutboundCircuit(candidate controlplanetunnel.Entry, candidateFailures int, current controlplanetunnel.Entry, currentFailures int) bool {
 	if candidateFailures != currentFailures {
 		return candidateFailures < currentFailures
+	}
+	if candidate.LatencyMicros > 0 && current.LatencyMicros > 0 && candidate.LatencyMicros != current.LatencyMicros {
+		return candidate.LatencyMicros < current.LatencyMicros
 	}
 	return candidate.Expires > current.Expires
 }
@@ -1212,29 +1485,48 @@ func (s *StreamingTunnelSender) runClaimedSeed(ctx context.Context, slot int, do
 
 func (s *StreamingTunnelSender) routeStillUsable(receipt dataplane.RouterPreparedRouteReceipt) bool {
 	now := s.now()
-	circuitValid := false
-	for _, entry := range s.pool.SelectableOutbound(now) {
-		if entry.Direction == controlplanetunnel.Outbound && entry.Owner == s.owner && entry.Circuit == receipt.Circuit {
-			if candidate, ok := s.tunnels.InspectCircuit(entry.ID); ok && candidate.Token == entry.Circuit && candidate.Owner == s.owner {
-				if candidate.ExpiresAt == 0 || candidate.ExpiresAt > now {
-					circuitValid = true
-					break
-				}
-			}
-		}
-	}
-	if !circuitValid && s.directOutbound != nil {
-		if entry, ok := s.directOutbound(now); ok && entry.Circuit == receipt.Circuit {
-			if candidate, ok := s.tunnels.InspectCircuit(entry.ID); ok && candidate.Token == entry.Circuit && candidate.Owner == s.owner {
-				if candidate.ExpiresAt == 0 || candidate.ExpiresAt > now {
-					circuitValid = true
-				}
-			}
-		}
-	}
+	nextHop, circuitValid := s.findUsableRouteNextHop(receipt, now)
 	if !circuitValid {
 		return false
 	}
+	if s.hasSession != nil && nextHop != (foundation.Hash{}) && nextHop != s.localRouter && !s.hasSession(nextHop) {
+		return false
+	}
+	return s.remoteLeaseStillPresent(receipt, now)
+}
+
+func (s *StreamingTunnelSender) findUsableRouteNextHop(receipt dataplane.RouterPreparedRouteReceipt, now uint64) (foundation.Hash, bool) {
+	for _, entry := range s.pool.SelectableOutbound(now) {
+		if entry.Direction != controlplanetunnel.Outbound || entry.Owner != s.owner || entry.Circuit != receipt.Circuit {
+			continue
+		}
+		if !s.isLiveOwnedCircuit(entry.ID, entry.Circuit, now) {
+			continue
+		}
+		if entry.HopCount == 0 {
+			return receipt.Gateway, true
+		}
+		return entry.Hops[0], true
+	}
+	if s.directOutbound == nil {
+		return foundation.Hash{}, false
+	}
+	entry, ok := s.directOutbound(now)
+	if !ok || entry.Circuit != receipt.Circuit || !s.isLiveOwnedCircuit(entry.ID, entry.Circuit, now) {
+		return foundation.Hash{}, false
+	}
+	return receipt.Gateway, true
+}
+
+func (s *StreamingTunnelSender) isLiveOwnedCircuit(tunnelID uint32, token dataplane.TunnelCircuitToken, now uint64) bool {
+	candidate, ok := s.tunnels.InspectCircuit(tunnelID)
+	if !ok || candidate.Token != token || candidate.Owner != s.owner {
+		return false
+	}
+	return candidate.ExpiresAt == 0 || candidate.ExpiresAt > now
+}
+
+func (s *StreamingTunnelSender) remoteLeaseStillPresent(receipt dataplane.RouterPreparedRouteReceipt, now uint64) bool {
 	if set2, ok := s.database.LeaseSet2(receipt.Remote); ok {
 		iter := set2.Leases()
 		for {
@@ -1348,6 +1640,73 @@ func encryptedLeaseSetDHTKey(identity foundation.Identity, secret []byte, now ui
 	binary.BigEndian.PutUint16(input[:2], uint16(foundation.SigningRedDSASHA512Ed25519))
 	copy(input[2:], blinded[:])
 	return foundation.Sum(input[:]), nil
+}
+
+func (s *StreamingTunnelSender) rankedLeases2(set foundation.NetworkDatabaseLeaseSet2, remote foundation.Hash, now, pick uint64) ([]foundation.NetworkDatabaseLease, error) {
+	leases, err := collectUsableLeases2(set, now)
+	if err != nil {
+		return nil, err
+	}
+	if len(leases) <= 1 {
+		return leases, nil
+	}
+	deferZero := s.shouldDeferDirectLease0(set, remote, now, len(leases))
+	type scoredLease struct {
+		lease      foundation.NetworkDatabaseLease
+		deferred   bool
+		score      uint64
+		hasScore   bool
+		hasSession bool
+		order      uint64
+	}
+	n := uint64(len(leases))
+	offset := pick % n
+	if deferZero && offset == 0 {
+		offset = 1 % n
+	}
+	items := make([]scoredLease, len(leases))
+	anyMeasured := false
+	for i, l := range leases {
+		score, ok := s.leaseScoreMicros(remote, l)
+		if ok {
+			anyMeasured = true
+		}
+		hasSess := s.hasSession != nil && s.hasSession(l.Gateway)
+		if hasSess {
+			anyMeasured = true
+		}
+		items[i] = scoredLease{
+			lease:      l,
+			deferred:   deferZero && i == 0,
+			score:      score,
+			hasScore:   ok,
+			hasSession: hasSess,
+			order:      (uint64(i) + n - offset) % n,
+		}
+	}
+	sort.SliceStable(items, func(i, j int) bool {
+		a, b := items[i], items[j]
+		if a.deferred != b.deferred {
+			return !a.deferred
+		}
+		if anyMeasured {
+			if a.hasScore && b.hasScore && a.score != b.score {
+				return a.score < b.score
+			}
+			if a.hasScore != b.hasScore {
+				return a.hasScore
+			}
+			if a.hasSession != b.hasSession {
+				return a.hasSession
+			}
+		}
+		return a.order < b.order
+	})
+	out := make([]foundation.NetworkDatabaseLease, len(items))
+	for i, item := range items {
+		out[i] = item.lease
+	}
+	return out, nil
 }
 
 func selectLease2(set foundation.NetworkDatabaseLeaseSet2, now uint64, pick uint64) (foundation.NetworkDatabaseLease, error) {

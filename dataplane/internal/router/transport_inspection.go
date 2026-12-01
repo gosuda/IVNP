@@ -42,6 +42,54 @@ type SessionLivenessRegistry interface {
 	DropSession(foundation.Hash) bool
 }
 
+// SessionResetter tears down established transport sessions and in-flight
+// outbound dials without closing listening sockets (used on OS network changes).
+type SessionResetter interface {
+	ResetSessions() int
+}
+
+// TransportKind identifies a local router transport protocol.
+type TransportKind string
+
+const (
+	TransportNTCP2 TransportKind = "ntcp2"
+	TransportSSU2  TransportKind = "ssu2"
+	TransportVTLS  TransportKind = "vtls"
+	TransportVQUIC TransportKind = "vquic"
+)
+
+// Valid reports whether k is one of the four supported router transports.
+func (k TransportKind) Valid() bool {
+	switch k {
+	case TransportNTCP2, TransportSSU2, TransportVTLS, TransportVQUIC:
+		return true
+	default:
+		return false
+	}
+}
+
+// RouterStyle returns the uppercase I2P RouterAddress transport style for k.
+func (k TransportKind) RouterStyle() string {
+	switch k {
+	case TransportNTCP2:
+		return "NTCP2"
+	case TransportSSU2:
+		return "SSU2"
+	case TransportVTLS:
+		return "VTLS"
+	case TransportVQUIC:
+		return "VQUIC"
+	default:
+		return ""
+	}
+}
+
+// TransportAddr pairs a local transport protocol with a resolved IP:port address.
+type TransportAddr struct {
+	Transport TransportKind
+	Addr      netip.AddrPort
+}
+
 func InspectSSU2Peer(info foundation.NetworkDatabaseRouterInfo, now uint64) SSU2PeerCapabilities {
 	return inspectSSU2Peer(info, now, true, dialAnyAddress)
 }

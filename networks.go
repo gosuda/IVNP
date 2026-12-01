@@ -4,11 +4,13 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"net"
 	"net/netip"
 	"net/url"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"gosuda.org/ivnp/controlplane"
@@ -167,6 +169,23 @@ const (
 // DefaultHappyEyeballsDelay is the default stagger delay when DialHappyEyeballs is selected.
 const DefaultHappyEyeballsDelay = 250 * time.Millisecond
 
+// DialAdvanceMode controls when scheduled dial offset groups advance.
+type DialAdvanceMode uint8
+
+const (
+	// DialAdvanceTimer waits each group's full After offset before launching it.
+	DialAdvanceTimer DialAdvanceMode = iota
+	// DialAdvanceFastFail wakes the next offset group immediately when all
+	// earlier groups fail before the timer expires.
+	DialAdvanceFastFail
+)
+
+// DialLeg schedules one bound network to start dialing after After elapses.
+type DialLeg struct {
+	Network string
+	After   time.Duration
+}
+
 // DialPolicy configures multi-network dial orchestration.
 type DialPolicy struct {
 	// Strategy selects how candidate networks are explored (DialParallel, DialHappyEyeballs, DialSequential).
@@ -177,6 +196,64 @@ type DialPolicy struct {
 	// Networks restricts the dial to a subset of the destination's bound networks.
 	// If empty, all bound networks are candidates.
 	Networks []string
+	// Legs specifies an explicit per-network start schedule. When non-empty,
+	// Strategy must be zero (DialHappyEyeballs), FallbackDelay must be 0, and
+	// Networks must be empty.
+	Legs []DialLeg
+	// Advance controls how offset groups in Legs advance. Only valid when Legs
+	// is non-empty.
+	Advance DialAdvanceMode
+}
+
+// SocketControlFunc matches net.Dialer.Control and net.ListenConfig.Control.
+// Typical uses include Android android.net.Network.bindSocket(fd) and Linux
+// SO_BINDTODEVICE. Applies to router transport sockets (listeners, peer dials,
+// outbound-only UDP, and reseed HTTP dials); intentionally excludes loopback
+// VTLS/VQUIC fallback dials (127.0.0.1) so mobile interface binding does not
+// break local probes.
+type SocketControlFunc func(network, address string, c syscall.RawConn) error
+
+type socketControlToken struct {
+	fn SocketControlFunc
+}
+
+// TransportKind identifies a local IVNP router transport listener protocol.
+type TransportKind = dataplane.RouterTransportKind
+
+const (
+	TransportNTCP2 TransportKind = dataplane.RouterTransportNTCP2
+	TransportSSU2  TransportKind = dataplane.RouterTransportSSU2
+	TransportVTLS  TransportKind = dataplane.RouterTransportVTLS
+	TransportVQUIC TransportKind = dataplane.RouterTransportVQUIC
+)
+
+// TransportAddr pairs a local TransportKind with its resolved or advertised endpoint.
+type TransportAddr = dataplane.RouterTransportAddr
+
+// NetworkChangeKind classifies an OS-level network topology or link event.
+type NetworkChangeKind = node.NetworkChangeKind
+
+const (
+	// NetworkChangeTopology indicates an OS interface, IP, or route change;
+	// prompts route re-evaluation and tunnel health refresh.
+	NetworkChangeTopology NetworkChangeKind = node.NetworkChangeTopology
+	// NetworkChangeDown indicates the specified Networks lost connectivity;
+	// triggers immediate failover with bounded soft-suppression holdoff.
+	NetworkChangeDown NetworkChangeKind = node.NetworkChangeDown
+	// NetworkChangeUp indicates the specified Networks regained connectivity;
+	// clears down suppression, warms standby slots, and re-evaluates policy.
+	NetworkChangeUp NetworkChangeKind = node.NetworkChangeUp
+)
+
+// NetworkChangeEvent describes an OS network transition reported to a Router.
+type NetworkChangeEvent struct {
+	Kind NetworkChangeKind
+	// Networks lists affected network names. Empty applies to all router
+	// networks (rejected for NetworkChangeDown).
+	Networks []string
+	// ResetConnections closes stale transport sessions and connected UDP
+	// sockets on affected networks while preserving active listeners.
+	ResetConnections bool
 }
 
 // NetworkProfile selects the baseline operating preset for a network context.
@@ -284,6 +361,10 @@ type NetworkConfig struct {
 	// SharePort multiplexes enabled TCP transports (VTLS + NTCP2) onto one OS
 	// TCP port and enabled UDP transports (VQUIC + SSU2) onto one OS UDP port.
 	SharePort bool
+	// PortGroup shares one OS TCP port and one OS UDP port across all networks
+	// carrying the same non-empty group name (mutually exclusive with
+	// RouterConfig.SharedPorts).
+	PortGroup string
 	// AutoNAT enables automatic NAT-PMP and UPnP IGD port mapping and external
 	// IP discovery for listening transports that do not specify an explicit
 	// Advertised port. Disabled by default for embedded routers.
@@ -317,6 +398,8 @@ type NetworkConfig struct {
 	// authenticated peer. For closed networks pair this with
 	// AdmitPeers or a custom policy.
 	AdmitPeer PeerAdmissionFunc
+
+	socketControl *socketControlToken
 }
 
 // NetworkOption configures a NetworkConfig component.
@@ -499,9 +582,42 @@ func WithAdvertise(addr netip.AddrPort) NetworkOption {
 }
 
 // WithSharedPort enables single-port transport multiplexing (VTLS + NTCP2 on
-// one TCP port, VQUIC + SSU2 on one UDP port) for this network context.
+// one TCP port, VQUIC + SSU2 on one UDP port) for this network context,
+// clearing any PortGroup setting.
 func WithSharedPort() NetworkOption {
-	return func(c *NetworkConfig) { c.SharePort = true }
+	return func(c *NetworkConfig) {
+		c.SharePort = true
+		c.PortGroup = ""
+	}
+}
+
+// WithPortGroup shares one OS TCP port and one OS UDP port across all network
+// contexts carrying the same non-empty group name. Passing "" clears the group.
+// Setting a non-empty PortGroup clears per-network SharePort.
+func WithPortGroup(group string) NetworkOption {
+	return func(c *NetworkConfig) {
+		c.PortGroup = group
+		if group != "" {
+			c.SharePort = false
+		}
+	}
+}
+
+// WithSocketControl installs a socket control hook for sockets opened on a
+// network. Calling WithSocketControl(nil) clears any previously configured
+// hook. To share ports across networks with the same control hook, reuse one
+// option variable (opt := WithSocketControl(fn)) or pass
+// WithAllNetworks(WithSocketControl(fn)).
+func WithSocketControl(fn SocketControlFunc) NetworkOption {
+	if fn == nil {
+		return func(c *NetworkConfig) {
+			c.socketControl = nil
+		}
+	}
+	tok := &socketControlToken{fn: fn}
+	return func(c *NetworkConfig) {
+		c.socketControl = tok
+	}
 }
 
 // WithReseedURLs configures the standard reseed URLs. Passing zero URLs clears
@@ -968,11 +1084,16 @@ func networkPlan(cfg RouterConfig) ([]NetworkConfig, string, error) {
 	names := make(map[string]struct{}, len(networks))
 	netIDs := make(map[uint32]struct{}, len(networks))
 	for i := range networks {
-		if cfg.SharedPorts || networks[i].SharePort {
+		if cfg.SharedPorts || networks[i].SharePort || networks[i].PortGroup != "" {
 			normalizeSharedPair(&networks[i].NTCP2, &networks[i].VTLS.TransportConfig)
 			normalizeSharedPair(&networks[i].SSU2, &networks[i].VQUIC.TransportConfig)
 		}
 		field := "Networks[" + strconv.Itoa(i) + "]"
+		if networks[i].PortGroup != "" {
+			if cfg.SharedPorts || !validPortGroup(networks[i].PortGroup) {
+				return nil, "", invalidConfig(field + ".PortGroup")
+			}
+		}
 		if !validNetworkName(networks[i].Name) {
 			return nil, "", invalidConfig(field + ".Name")
 		}
@@ -1141,6 +1262,18 @@ func validateBandwidthLimit(field string, limit BandwidthLimit) error {
 	return nil
 }
 
+func validPortGroup(group string) bool {
+	if strings.TrimSpace(group) == "" {
+		return false
+	}
+	for _, r := range group {
+		if r < 0x20 || r == 0x7f || r == ':' || r == '|' {
+			return false
+		}
+	}
+	return true
+}
+
 // validNetworkName accepts ASCII alphanumerics and underscore so a name never
 // collides with the "-stream"/"-datagramN" protocol suffix grammar.
 func validNetworkName(name string) bool {
@@ -1256,8 +1389,14 @@ func networkSpecs(cfg RouterConfig) ([]node.NetworkSpec, string, error) {
 		}
 	}
 	specs := make([]node.NetworkSpec, 0, len(networks))
+	tcpShareCtrl := make(map[string]*socketControlToken)
+	udpShareCtrl := make(map[string]*socketControlToken)
+	tcpBindCtrl := make(map[string]*socketControlToken)
+	udpBindCtrl := make(map[string]*socketControlToken)
+	runtimesByToken := make(map[*socketControlToken]*dataplane.RouterNativeSocketRuntime)
 	for i := range networks {
 		nc := networks[i]
+		field := "Networks[" + strconv.Itoa(i) + "]"
 		profile := cmp.Or(nc.Profile, NetworkProfilePublic)
 		operating := state.ConfigurationDefaultOperatingForProfile(profile)
 		operating.DataDir, operating.StateDir, operating.StatePath, operating.KeyPath = "", "", "", ""
@@ -1311,10 +1450,16 @@ func networkSpecs(cfg RouterConfig) ([]node.NetworkSpec, string, error) {
 		}
 		operating.NTCP2, operating.SSU2 = runtimeTransport(nc.NTCP2), runtimeTransport(nc.SSU2)
 		operating.VTLS, operating.VQUIC = runtimeVeilTransport(nc.VTLS), runtimeVeilTransport(nc.VQUIC)
-		if cfg.SharedPorts || nc.SharePort {
-			tcpGroup := "tcp-shared"
-			udpGroup := "udp-shared"
-			if !cfg.SharedPorts {
+		if cfg.SharedPorts || nc.PortGroup != "" || nc.SharePort {
+			var tcpGroup, udpGroup string
+			switch {
+			case cfg.SharedPorts:
+				tcpGroup = "tcp-shared"
+				udpGroup = "udp-shared"
+			case nc.PortGroup != "":
+				tcpGroup = "portgroup:" + nc.PortGroup + ":tcp"
+				udpGroup = "portgroup:" + nc.PortGroup + ":udp"
+			default:
 				tcpGroup = nc.Name + ":tcp-shared"
 				udpGroup = nc.Name + ":udp-shared"
 			}
@@ -1330,6 +1475,54 @@ func networkSpecs(cfg RouterConfig) ([]node.NetworkSpec, string, error) {
 					t.ShareGroup = udpGroup
 				}
 			}
+		}
+		for _, t := range []state.ConfigurationTransport{operating.NTCP2, operating.VTLS} {
+			if !t.Enabled || t.OutboundOnly {
+				continue
+			}
+			if t.ShareGroup != "" {
+				if prev, seen := tcpShareCtrl[t.ShareGroup]; seen && prev != nc.socketControl {
+					return nil, "", invalidConfig(field + ".SocketControl")
+				}
+				tcpShareCtrl[t.ShareGroup] = nc.socketControl
+			}
+			if t.Bind.Port != 0 {
+				bindKey := t.Bind.String()
+				if prev, seen := tcpBindCtrl[bindKey]; seen && prev != nc.socketControl {
+					return nil, "", invalidConfig(field + ".SocketControl")
+				}
+				tcpBindCtrl[bindKey] = nc.socketControl
+			}
+		}
+		for _, t := range []state.ConfigurationTransport{operating.SSU2, operating.VQUIC} {
+			if !t.Enabled || t.OutboundOnly {
+				continue
+			}
+			if t.ShareGroup != "" {
+				if prev, seen := udpShareCtrl[t.ShareGroup]; seen && prev != nc.socketControl {
+					return nil, "", invalidConfig(field + ".SocketControl")
+				}
+				udpShareCtrl[t.ShareGroup] = nc.socketControl
+			}
+			if t.Bind.Port != 0 {
+				bindKey := t.Bind.String()
+				if prev, seen := udpBindCtrl[bindKey]; seen && prev != nc.socketControl {
+					return nil, "", invalidConfig(field + ".SocketControl")
+				}
+				udpBindCtrl[bindKey] = nc.socketControl
+			}
+		}
+		if nc.socketControl != nil {
+			rt := runtimesByToken[nc.socketControl]
+			if rt == nil {
+				rt = &dataplane.RouterNativeSocketRuntime{
+					Dialer:       net.Dialer{Control: nc.socketControl.fn},
+					ListenConfig: net.ListenConfig{Control: nc.socketControl.fn},
+				}
+				runtimesByToken[nc.socketControl] = rt
+			}
+			options.SocketRuntime = rt
+			options.SocketControl = nc.socketControl.fn
 		}
 		operating.Reseed.Enabled = len(nc.Bootstrap.ReseedURLs) != 0 || len(nc.Bootstrap.PriorityReseedURLs) != 0
 		operating.Reseed.PriorityEndpoints = append([]string(nil), nc.Bootstrap.PriorityReseedURLs...)

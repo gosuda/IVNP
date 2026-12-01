@@ -2,6 +2,7 @@ package router
 
 import (
 	"cmp"
+	"context"
 	"errors"
 	"net"
 	"net/netip"
@@ -30,12 +31,13 @@ var (
 
 // ConnectedUDPSocketConfig configures an outbound-only per-peer UDP socket pool.
 type ConnectedUDPSocketConfig struct {
-	MaxPeers    int
-	IdleTimeout time.Duration
-	IPv6        bool
-	IngressCap  int
-	DialUDP     func(netip.AddrPort) (net.Conn, error)
-	Now         func() time.Time
+	MaxPeers           int
+	IdleTimeout        time.Duration
+	IPv6               bool
+	IngressCap         int
+	DialUDP            func(netip.AddrPort) (net.Conn, error)
+	DialUDPWithContext func(context.Context, netip.AddrPort) (net.Conn, error)
+	Now                func() time.Time
 }
 
 type connectedUDPPeer struct {
@@ -66,6 +68,7 @@ type ConnectedUDPSocket struct {
 	idleTimeout time.Duration
 	localAddr   *net.UDPAddr
 	dialUDP     func(netip.AddrPort) (net.Conn, error)
+	dialCancel  context.CancelFunc
 	now         func() time.Time
 
 	mu sync.Mutex
@@ -95,7 +98,14 @@ func NewConnectedUDPSocket(config ConnectedUDPSocketConfig) (*ConnectedUDPSocket
 	maxPeers := cmp.Or(config.MaxPeers, defaultConnectedUDPMaxPeers)
 	idleTimeout := cmp.Or(config.IdleTimeout, defaultConnectedUDPIdleTimeout)
 	ingressCap := cmp.Or(config.IngressCap, defaultConnectedUDPIngressCap)
+	dialCtx, dialCancel := context.WithCancel(context.Background())
 	dialFn := config.DialUDP
+	if dialFn == nil && config.DialUDPWithContext != nil {
+		dialWithCtx := config.DialUDPWithContext
+		dialFn = func(remote netip.AddrPort) (net.Conn, error) {
+			return dialWithCtx(dialCtx, remote)
+		}
+	}
 	if dialFn == nil {
 		dialFn = dialNativeConnectedUDP
 	}
@@ -112,6 +122,7 @@ func NewConnectedUDPSocket(config ConnectedUDPSocketConfig) (*ConnectedUDPSocket
 		idleTimeout:    idleTimeout,
 		localAddr:      &net.UDPAddr{IP: localIP, Port: 0},
 		dialUDP:        dialFn,
+		dialCancel:     dialCancel,
 		now:            nowFn,
 		peers:          make(map[netip.AddrPort]*connectedUDPPeer, min(maxPeers, 32)),
 		readDeadlineCh: make(chan struct{}),
@@ -170,10 +181,32 @@ func (s *ConnectedUDPSocket) dropPeerEntry(remote netip.AddrPort, target *connec
 	target.close()
 }
 
+// DropAllPeers closes and removes every open per-peer connected UDP socket
+// without closing the ConnectedUDPSocket itself so future writes lazily redial
+// over the updated OS interface.
+func (s *ConnectedUDPSocket) DropAllPeers() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	peers := make([]*connectedUDPPeer, 0, len(s.peers))
+	for remote, peer := range s.peers {
+		peers = append(peers, peer)
+		delete(s.peers, remote)
+	}
+	s.mu.Unlock()
+	for _, peer := range peers {
+		peer.close()
+	}
+}
+
 // Close closes every connected peer socket and waits for all reader goroutines
 // to exit.
 func (s *ConnectedUDPSocket) Close() error {
 	s.closeOnce.Do(func() {
+		if s.dialCancel != nil {
+			s.dialCancel()
+		}
 		s.mu.Lock()
 		s.closed = true
 		close(s.done)

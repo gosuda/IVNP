@@ -156,6 +156,27 @@ func (r *LocalRouterInfo) ReplaceContacts(contacts RouterInfoContacts) error {
 	return nil
 }
 
+// ReplaceContactsAndPublish atomically validates, signs, and swaps both the
+// contact set and signed RouterInfo snapshot under a single r.mu hold so
+// concurrent Snapshot callers never observe an empty intermediate state.
+func (r *LocalRouterInfo) ReplaceContactsAndPublish(contacts RouterInfoContacts, published uint64) (foundation.NetworkDatabaseRouterInfo, error) {
+	owned, err := cloneRouterInfoContacts(contacts)
+	if err != nil {
+		return foundation.NetworkDatabaseRouterInfo{}, err
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	raw, err := marshalLocalRouterInfo(r.identity, r.private, published, owned)
+	if err != nil {
+		return foundation.NetworkDatabaseRouterInfo{}, err
+	}
+	r.contacts = owned
+	r.raw = raw
+	r.published = published
+	r.version++
+	return parseOwnedRouterInfo(raw)
+}
+
 // Publish signs and retains a RouterInfo with published expressed as Unix
 // milliseconds. It does not transmit or insert the advertisement into netdb.
 func (r *LocalRouterInfo) Publish(published uint64) (foundation.NetworkDatabaseRouterInfo, error) {

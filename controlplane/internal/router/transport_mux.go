@@ -204,6 +204,33 @@ func (m *TransportMux) Close() error {
 	return err
 }
 
+// ResetSessions cancels in-flight setup attempts (without permanently closing
+// future setups) and invokes SessionResetter.ResetSessions on every configured
+// transport manager without closing listening sockets.
+func (m *TransportMux) ResetSessions() int {
+	if m == nil {
+		return 0
+	}
+	m.setupMu.Lock()
+	cancels := make([]context.CancelFunc, 0, len(m.setups))
+	for _, attempt := range m.setups {
+		if attempt.cancel != nil {
+			cancels = append(cancels, attempt.cancel)
+		}
+	}
+	m.setupMu.Unlock()
+	for _, cancel := range cancels {
+		cancel()
+	}
+	total := 0
+	for _, manager := range m.configuredManagers() {
+		if resetter, ok := manager.(dataplane.RouterSessionResetter); ok {
+			total += resetter.ResetSessions()
+		}
+	}
+	return total
+}
+
 func (m *TransportMux) cancelAllSetups() {
 	m.setupMu.Lock()
 	m.setupClosed = true
@@ -670,6 +697,10 @@ func isLocalOrTestAddr(ip netip.Addr) bool {
 		return false
 	}
 	b := ip.As4()
+	// RFC 6598 CGNAT (100.64.0.0/10, used by Tailscale and private overlays).
+	if b[0] == 100 && b[1]&0xC0 == 0x40 {
+		return true
+	}
 	// RFC 5737 TEST-NET-1/2/3 (used by loopback/test fixtures).
 	switch [3]byte{b[0], b[1], b[2]} {
 	case [3]byte{192, 0, 2}, [3]byte{198, 51, 100}, [3]byte{203, 0, 113}:

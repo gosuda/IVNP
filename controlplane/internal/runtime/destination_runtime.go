@@ -47,6 +47,33 @@ type DestinationPolicy struct {
 	PSKClients [][32]byte
 }
 
+// DestinationAttachment attaches a destination runtime to an externally owned
+// L4 TunnelNetwork and DomainRouteTable for cross-network MigrationDomain
+// coordination while keeping L3 DestinationSpec free of dataplane imports.
+type DestinationAttachment struct {
+	NetworkName     string
+	SharedStreaming *dataplane.StreamingTunnelTunnelNetwork
+	SharedSender    dataplane.StreamingTunnelTunnelSender
+	BeforeRelease   func()
+	OnPreparedRoute func(remote foundation.Hash, exec *dataplane.RouterPreparedRouteSender)
+}
+
+// AttachedDestination extends DestinationEndpoint with control-plane hooks used
+// by L7 MigrationCoordinator to coordinate cross-network roaming.
+type AttachedDestination interface {
+	destination.DestinationEndpoint
+	destination.ReadyDestinationEndpoint
+	destination.PreparingDestinationEndpoint
+	PrepareHandshake(ctx context.Context, target foundation.Hash) (dataplane.StreamingTunnelHandshakeFeedback, error)
+	Execution() *dataplane.RouterPreparedRouteSender
+	PoolReadyCounts() (inbound, outbound int)
+	TunnelPolicy() destination.TunnelPoolConfig
+	RetireFailedRemote(remote foundation.Hash, cause error)
+	ClearFailurePenalties()
+	ObserveRouteRTT(remote foundation.Hash, rtt time.Duration)
+	ObserveRoutePacketOutcome(remote foundation.Hash, sent, retransmitted uint64)
+}
+
 // Validate checks whether the destination policy settings are valid.
 func (p DestinationPolicy) Validate() error {
 	if len(p.Secret) > 0xffff || len(p.DHClients) > 0xffff || len(p.PSKClients) > 0xffff {
@@ -409,7 +436,7 @@ func effectiveAdvertisedBandwidth(cfg state.ConfigurationTunnel) int {
 	return cmp.Or(cfg.BandwidthRateBytesPerSecond, 1<<20)
 }
 
-func (f *destinationRuntimeFactory) create(name string, local *foundation.LocalDestination, policy *state.SecureStateEncryptedLeaseSetPolicy, remotePolicies []state.SecureStateRemoteELSAuthorization, requestedCrypto []uint16, requestedTunnels *destination.TunnelPoolConfig, requestedBandwidth *destination.BandwidthLimit, dialOnly bool) (*destinationRuntime, error) {
+func (f *destinationRuntimeFactory) create(name string, local *foundation.LocalDestination, policy *state.SecureStateEncryptedLeaseSetPolicy, remotePolicies []state.SecureStateRemoteELSAuthorization, requestedCrypto []uint16, requestedTunnels *destination.TunnelPoolConfig, requestedBandwidth *destination.BandwidthLimit, dialOnly bool, routePolicy destination.RoutePolicy, attach *DestinationAttachment) (*destinationRuntime, error) {
 	createSelected := f == nil || local == nil || f.database == nil || f.service == nil || f.tunnels == nil || f.destinations == nil || f.replyKeys == nil || f.replySender == nil || f.transport == nil || f.profiles == nil || f.now == nil || f.clockNow == nil || f.garlicReceiver == nil || f.status == nil || f.buildReplies == nil || f.requests == nil
 	if !createSelected {
 		createSelected = f.publishers == nil
@@ -523,12 +550,27 @@ func (f *destinationRuntimeFactory) create(name string, local *foundation.LocalD
 	if err != nil {
 		return nil, fmt.Errorf("create destination outbound build source: %w", err)
 	}
+	raceOverprovision := 0
+	fastProfile := f.cfg.Network.Profile == state.ConfigurationNetworkProfileDedicated ||
+		f.cfg.Network.Profile == state.ConfigurationNetworkProfileClient
+	if fastProfile && !tunnelPolicy.Inbound.ZeroHop && tunnelPolicy.Inbound.Hops == 1 {
+		raceOverprovision = 2
+	}
 	maintainer, err := tunnel.NewPairedPoolMaintainer(tunnel.PairedPoolMaintainerConfig{
 		Pool: pool, Runtime: f.tunnels, Builder: build, InboundSource: inboundSource, OutboundSource: outboundSource,
 		Now: f.now, InboundTarget: tunnelPolicy.Inbound.Count, OutboundTarget: tunnelPolicy.Outbound.Count,
 		InboundBackup: tunnelPolicy.Inbound.Backup, OutboundBackup: tunnelPolicy.Outbound.Backup,
 		RenewBefore:            uint64(tunnelPolicy.RenewBefore.Milliseconds()),
 		BootstrapParallelLimit: build.ParallelLimit(tunnel.Inbound, min(2, tunnelPolicy.Inbound.Count)),
+		RaceOverprovision:      raceOverprovision,
+		OnInboundBackupPromoted: func() {
+			if runtime != nil {
+				runtime.notifyChanged()
+				if f.requestTunnelMaintenance != nil {
+					f.requestTunnelMaintenance(runtime)
+				}
+			}
+		},
 	})
 	if err != nil {
 		return nil, err
@@ -540,7 +582,7 @@ func (f *destinationRuntimeFactory) create(name string, local *foundation.LocalD
 		}
 	}()
 	health, err := tunnel.NewHealth(tunnel.HealthConfig{
-		Runtime: f.tunnels, Pool: pool, Maintainer: maintainer, Profiles: profiles, Now: f.now,
+		Runtime: f.tunnels, Pool: pool, Maintainer: maintainer, Profiles: profiles, Metrics: f.metrics, Now: f.now,
 		Timeout: healthProbeTimeout(f.cfg), MinProbeInterval: healthProbeMinInterval(f.cfg),
 		MaxPending: buildPending, FailureThreshold: healthProbeFailureThreshold(f.cfg),
 		ProbeBeforeActivity: f.cfg.Router.Transit,
@@ -634,13 +676,28 @@ func (f *destinationRuntimeFactory) create(name string, local *foundation.LocalD
 	if directPair != nil {
 		directOutbound = directPair.OutboundEntry
 	}
+	var attachNetworkName string
+	var attachOnPrepared func(foundation.Hash, *dataplane.RouterPreparedRouteSender)
+	var attachBeforeRelease func()
+	var attachSharedStreaming *dataplane.StreamingTunnelTunnelNetwork
+	var attachSharedSender dataplane.StreamingTunnelTunnelSender
+	if attach != nil {
+		attachNetworkName = attach.NetworkName
+		attachOnPrepared = attach.OnPreparedRoute
+		attachBeforeRelease = attach.BeforeRelease
+		attachSharedStreaming = attach.SharedStreaming
+		attachSharedSender = attach.SharedSender
+	}
 	sender, err := router.NewStreamingTunnelSender(router.StreamingTunnelSenderConfig{
 		Owner: owner, LocalRouter: f.localRouter, PrepareTunnel: f.prepareTunnel, AwaitControl: f.awaitControl,
 		Database: f.database, Requests: requests, Ratchet: ratchet, RemoteELS: remoteELS,
-		Tunnels: f.tunnels, Pool: pool, SeedRouterInfo: f.seedRouterInfo,
+		Tunnels: f.tunnels, Pool: pool, Profiles: profiles, SeedRouterInfo: f.seedRouterInfo,
 		Now: f.now, NextID: randomMessageID, Limiter: txBandwidth, Metrics: f.metrics, Logger: f.logger,
 		PathPolicy: tunnelPolicy.Path, DirectOutbound: directOutbound, HasSession: f.connected,
 		DirectByDefault: tunnelPolicy.Inbound.ZeroHop && tunnelPolicy.Outbound.ZeroHop,
+		RoutePolicy:     routePolicy,
+		NetworkName:     attachNetworkName,
+		OnPreparedRoute: attachOnPrepared,
 	})
 	if err != nil {
 		return nil, err
@@ -699,7 +756,7 @@ func (f *destinationRuntimeFactory) create(name string, local *foundation.LocalD
 		},
 	}
 
-	runtime = &destinationRuntime{name: name, local: local, ratchet: ratchet, pool: pool, direct: directPair, profiles: profiles, build: build, maintainer: maintainer, health: health, requests: requests, publisher: published, tunnels: f.tunnels, sender: sender, bandwidth: txBandwidth, rxBandwidth: rxBandwidth, now: f.now}
+	runtime = &destinationRuntime{name: name, local: local, tunnelPolicy: tunnelPolicy, ratchet: ratchet, pool: pool, direct: directPair, profiles: profiles, build: build, maintainer: maintainer, health: health, requests: requests, publisher: published, tunnels: f.tunnels, sender: sender, bandwidth: txBandwidth, rxBandwidth: rxBandwidth, now: f.now}
 	runtime.requestPath = requestPath
 	runtime.unregister = append(runtime.unregister,
 		f.buildReplies.register(build),
@@ -715,16 +772,28 @@ func (f *destinationRuntimeFactory) create(name string, local *foundation.LocalD
 		return nil, registerErr
 	}
 	runtime.unregister = append(runtime.unregister, removeGarlic)
+	streamSender := dataplane.StreamingTunnelTunnelSender(sender)
+	if attachSharedSender != nil {
+		streamSender = attachSharedSender
+	}
 	streamingCfg := dataplane.StreamingTunnelTunnelNetworkConfig{
 		Destination:       local,
-		Sender:            sender,
+		Sender:            streamSender,
 		HandshakeObserver: sender,
+		TelemetryObserver: sender,
+		Metrics:           f.metrics,
+		NetworkName:       attachNetworkName,
 	}
 	if useDedicatedThroughputProfile(f.cfg.Network) {
 		streamingCfg.Profile = dataplane.StreamingTunnelDedicatedProfile()
 	}
 	session, createErr := f.destinations.Create(dataplane.RouterDestinationSessionConfig{
-		Streaming: streamingCfg, Default: name == "default", Release: runtime.release,
+		Streaming:         streamingCfg,
+		ExternalStreaming: attachSharedStreaming,
+		NetworkName:       attachNetworkName,
+		Default:           name == "default",
+		BeforeRelease:     attachBeforeRelease,
+		Release:           runtime.release,
 	})
 	if createErr != nil {
 		runtime.release()
@@ -845,7 +914,7 @@ func (d *Controller) CreateDestination(ctx context.Context, name string, policy 
 	d.mu.Unlock()
 	clear(encoded)
 
-	runtime, err := d.destinationFactory.create(name, destination, durable, nil, nil, nil, nil, false)
+	runtime, err := d.destinationFactory.create(name, destination, durable, nil, nil, nil, nil, false, nil, nil)
 	if err != nil {
 		d.mu.Lock()
 		rollbackErr := d.store.Save(previous)

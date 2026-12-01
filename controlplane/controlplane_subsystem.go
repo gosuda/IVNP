@@ -13,9 +13,11 @@ import (
 )
 
 type (
+	AttachedDestination = noderuntime.AttachedDestination
 	// Controller owns durable router state and maintenance, not client-service listeners.
 	Controller            = noderuntime.Controller
 	ControllerOptions     = noderuntime.ControllerOptions
+	DestinationAttachment = noderuntime.DestinationAttachment
 	DestinationPolicy     = noderuntime.DestinationPolicy
 	DestinationPolicyKind = noderuntime.DestinationPolicyKind
 	DestinationSummary    = noderuntime.DestinationSummary
@@ -241,6 +243,7 @@ var (
 	ErrDestinationName                                       = noderuntime.ErrDestinationName
 	ErrDestinationPolicy                                     = noderuntime.ErrDestinationPolicy
 	ErrDuplicateDestination                                  = noderuntime.ErrDuplicateDestination
+	ErrInvalidAdvertisedAddr                                 = noderuntime.ErrInvalidAdvertisedAddr
 	ErrProxyWithoutTunnels                                   = noderuntime.ErrProxyWithoutTunnels
 	ErrReseedUnavailable                                     = noderuntime.ErrReseedUnavailable
 	ErrStarted                                               = noderuntime.ErrStarted

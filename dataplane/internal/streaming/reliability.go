@@ -63,6 +63,17 @@ func (r *RTOEstimator) Observe(sample time.Duration) {
 }
 
 func (r *RTOEstimator) Backoff() { r.rto = r.clampRTO(r.RTO() * 2) }
+
+// SoftenForMigration widens RTTVAR on a mid-stream path switch so RTO adapts
+// rapidly to the new path's latency without premature retransmission storms.
+func (r *RTOEstimator) SoftenForMigration() {
+	if !r.valid {
+		return
+	}
+	r.rttvar = max(r.rttvar*2, r.srtt/2)
+	margin := max(4*r.rttvar, max(r.srtt/4, 10*time.Millisecond))
+	r.rto = r.clampRTO(r.srtt + margin)
+}
 func (r RTOEstimator) RTO() time.Duration {
 	if r.rto <= 0 {
 		return InitialRTO

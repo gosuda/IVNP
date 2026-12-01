@@ -324,6 +324,16 @@ func (m *RatchetManager) EncryptWithScratch(dst, plain []byte, peer foundation.H
 	return shard.EncryptWithScratch(dst, plain, peer, remotePublic, cryptoType, payload, now)
 }
 
+func (m *RatchetManager) EncryptWithNewSessionPrefix(dst, plain []byte, peer foundation.Hash, remotePublic []byte, cryptoType uint16, newSessionPrefix, payload []byte, now uint64) ([]byte, bool, error) {
+	if m == nil {
+		return nil, false, ErrRatchetClosed
+	}
+	m.routeMu.RLock()
+	defer m.routeMu.RUnlock()
+	_, shard := m.peerShardLocked(peer)
+	return shard.EncryptWithNewSessionPrefix(dst, plain, peer, remotePublic, cryptoType, newSessionPrefix, payload, now)
+}
+
 func (m *RatchetManager) EncryptUnbound(dst []byte, remotePublic []byte, cryptoType uint16, payload []byte, now uint64) ([]byte, error) {
 	if m == nil {
 		return nil, ErrRatchetClosed

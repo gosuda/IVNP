@@ -24,8 +24,26 @@ func (d *Controller) DestinationController() destination.DestinationController {
 	return clientDestinationController{daemon: d}
 }
 
+// NewDestinationAsyncAttached creates a destination attached to an external
+// L4 streaming TunnelNetwork and DomainRouteTable owned by an L7
+// MigrationCoordinator. It returns immediately without waiting for readiness.
+func (d *Controller) NewDestinationAsyncAttached(ctx context.Context, spec destination.DestinationSpec, attach DestinationAttachment) (AttachedDestination, error) {
+	ep, err := d.createClientDestination(ctx, spec, &attach)
+	if err != nil {
+		return nil, err
+	}
+	return ep, nil
+}
+
 func (c clientDestinationController) CreateDestination(ctx context.Context, spec destination.DestinationSpec) (destination.DestinationEndpoint, error) {
-	d := c.daemon
+	ep, err := c.daemon.createClientDestination(ctx, spec, nil)
+	if err != nil {
+		return nil, err
+	}
+	return ep, nil
+}
+
+func (d *Controller) createClientDestination(ctx context.Context, spec destination.DestinationSpec, attach *DestinationAttachment) (*clientDestinationEndpoint, error) {
 	if d == nil || d.destinations == nil {
 		return nil, ErrDestinationCreation
 	}
@@ -137,7 +155,7 @@ func (c clientDestinationController) CreateDestination(ctx context.Context, spec
 		}()
 	}
 
-	runtime, err := d.destinationFactory.create(name, local, durable, remotePolicies, spec.Policy.CryptoTypes, spec.Tunnels, spec.Bandwidth, spec.Policy.DialOnly)
+	runtime, err := d.destinationFactory.create(name, local, durable, remotePolicies, spec.Policy.CryptoTypes, spec.Tunnels, spec.Bandwidth, spec.Policy.DialOnly, spec.RoutePolicy, attach)
 	if err != nil {
 		return nil, err
 	}
@@ -421,6 +439,62 @@ func (e *clientDestinationEndpoint) PrepareDestination(ctx context.Context, targ
 	return e.runtime.sender.PrepareDestination(ctx, target)
 }
 
+func (e *clientDestinationEndpoint) PrepareHandshake(ctx context.Context, target foundation.Hash) (dataplane.StreamingTunnelHandshakeFeedback, error) {
+	if _, err := e.waitForRequestPair(ctx); err != nil {
+		return nil, err
+	}
+	return e.runtime.sender.PrepareHandshake(ctx, target)
+}
+
+func (e *clientDestinationEndpoint) Execution() *dataplane.RouterPreparedRouteSender {
+	if e == nil || e.runtime == nil || e.runtime.sender == nil {
+		return nil
+	}
+	return e.runtime.sender.Execution()
+}
+
+func (e *clientDestinationEndpoint) PoolReadyCounts() (int, int) {
+	if e == nil || e.runtime == nil || !e.runtime.active() {
+		return 0, 0
+	}
+	return e.runtime.poolReadyCounts()
+}
+
+func (e *clientDestinationEndpoint) TunnelPolicy() destination.TunnelPoolConfig {
+	if e == nil || e.runtime == nil {
+		return destination.TunnelPoolConfig{}
+	}
+	return e.runtime.tunnelPolicy
+}
+
+func (e *clientDestinationEndpoint) RetireFailedRemote(remote foundation.Hash, cause error) {
+	if e == nil || e.runtime == nil || e.runtime.sender == nil {
+		return
+	}
+	e.runtime.sender.RetireFailedRemote(remote, cause)
+}
+
+func (e *clientDestinationEndpoint) ClearFailurePenalties() {
+	if e == nil || e.runtime == nil {
+		return
+	}
+	e.runtime.clearFailurePenalties()
+}
+
+func (e *clientDestinationEndpoint) ObserveRouteRTT(remote foundation.Hash, rtt time.Duration) {
+	if e == nil || e.runtime == nil || e.runtime.sender == nil {
+		return
+	}
+	e.runtime.sender.ObserveRouteRTT(remote, "", rtt)
+}
+
+func (e *clientDestinationEndpoint) ObserveRoutePacketOutcome(remote foundation.Hash, sent, retransmitted uint64) {
+	if e == nil || e.runtime == nil || e.runtime.sender == nil {
+		return
+	}
+	e.runtime.sender.ObserveRoutePacketOutcome(remote, "", sent, retransmitted)
+}
+
 func (e *clientDestinationEndpoint) WaitReady(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -467,3 +541,4 @@ func (e *clientDestinationEndpoint) Close() error {
 var _ destination.DestinationController = clientDestinationController{}
 var _ destination.DestinationEndpoint = (*clientDestinationEndpoint)(nil)
 var _ destination.PreparingDestinationEndpoint = (*clientDestinationEndpoint)(nil)
+var _ AttachedDestination = (*clientDestinationEndpoint)(nil)

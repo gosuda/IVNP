@@ -261,6 +261,9 @@ func prometheusText(snapshot Snapshot) []byte {
 		{"ivnp_reseed_failures_total", "Total failed reseeds.", "counter", snapshot.Reseed.Failures},
 		{"ivnp_reseed_bytes_total", "Total reseed bytes received.", "counter", snapshot.Reseed.Bytes},
 		{"ivnp_reseed_sources", "Configured reseed sources.", "gauge", snapshot.Reseed.Sources},
+		{"ivnp_route_migrations_total", "Total route migrations onto this network.", "counter", snapshot.Route.Migrations},
+		{"ivnp_route_migration_failovers_total", "Total failover route migrations onto this network.", "counter", snapshot.Route.Failovers},
+		{"ivnp_route_migration_upgrades_total", "Total proactive upgrade route migrations onto this network.", "counter", snapshot.Route.Upgrades},
 		{"ivnp_router_draining", "Whether the router is draining participating transit tunnels prior to shutdown.", "gauge", snapshot.Lifecycle.Draining},
 		{"ivnp_router_reachable", "Whether published router reachability is reachable.", "gauge", snapshot.Bootstrap.RouterReachable},
 		{"ivnp_sam_udp_invalid_total", "SAM UDP frames rejected by strict parsing or source/session binding.", "counter", snapshot.SAM.UDPInvalid},
@@ -282,6 +285,10 @@ func prometheusText(snapshot Snapshot) []byte {
 		{"ivnp_ssu2_ingress_queue_depth", "Current SSU2 ingress queue depth.", "gauge", snapshot.SSU2.IngressQueueDepth},
 		{"ivnp_ssu2_egress_queue_depth", "Current SSU2 egress queue depth.", "gauge", snapshot.SSU2.EgressQueueDepth},
 		{"ivnp_ssu2_dispatch_drops_total", "I2NP messages dropped after dispatch queue saturation; already counted in the cumulative ACK set.", "counter", snapshot.SSU2.DispatchDrops},
+		{"ivnp_streaming_packets_sent_total", "Total streaming packets transmitted.", "counter", snapshot.Streaming.PacketsSent},
+		{"ivnp_streaming_packets_retransmitted_total", "Total streaming packets retransmitted.", "counter", snapshot.Streaming.PacketsRetransmitted},
+		{"ivnp_streaming_rtt_samples_total", "Total Karn-rule streaming RTT samples observed.", "counter", snapshot.Streaming.RTTSamples},
+		{"ivnp_streaming_rtt_micros_ewma", "EWMA streaming round-trip time in microseconds.", "gauge", snapshot.Streaming.RTTMicrosEWMA},
 		{"ivnp_transport_connections_total", "Total transport connections.", "counter", snapshot.Transport.Connections},
 		{"ivnp_transport_disconnections_total", "Total transport disconnections.", "counter", snapshot.Transport.Disconnections},
 		{"ivnp_transport_handshake_failures_total", "Total failed transport handshakes.", "counter", snapshot.Transport.HandshakeFailures},
@@ -313,6 +320,11 @@ func prometheusText(snapshot Snapshot) []byte {
 		{"ivnp_tunnel_exploratory_outbound_build_timeouts_total", "Timed-out exploratory outbound builds.", "counter", snapshot.Tunnel.ExploratoryOutboundTimeouts},
 		{"ivnp_tunnel_client_inbound_build_timeouts_total", "Timed-out client inbound builds.", "counter", snapshot.Tunnel.ClientInboundTimeouts},
 		{"ivnp_tunnel_client_outbound_build_timeouts_total", "Timed-out client outbound builds.", "counter", snapshot.Tunnel.ClientOutboundTimeouts},
+		{"ivnp_tunnel_probe_sent_total", "Total tunnel health probes sent.", "counter", snapshot.Tunnel.ProbeSent},
+		{"ivnp_tunnel_probe_success_total", "Total tunnel health probes succeeded.", "counter", snapshot.Tunnel.ProbeSuccess},
+		{"ivnp_tunnel_probe_timeout_total", "Total tunnel health probes timed out.", "counter", snapshot.Tunnel.ProbeTimeout},
+		{"ivnp_tunnel_probe_rtt_samples_total", "Total tunnel health probe RTT samples observed.", "counter", snapshot.Tunnel.ProbeRTTSamples},
+		{"ivnp_tunnel_probe_rtt_micros_ewma", "EWMA tunnel health probe round-trip time in microseconds.", "gauge", snapshot.Tunnel.ProbeRTTMicrosEWMA},
 	}
 
 	output := make([]byte, 0, maxMetricsResponse)

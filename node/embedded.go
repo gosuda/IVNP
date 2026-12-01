@@ -11,11 +11,15 @@ import (
 	"gosuda.org/ivnp/dataplane"
 	"gosuda.org/ivnp/foundation"
 	"gosuda.org/ivnp/interfaces/destination"
+	noderuntime "gosuda.org/ivnp/node/internal/runtime"
 	"gosuda.org/ivnp/observability"
 	"gosuda.org/ivnp/state"
 )
 
 var (
+	// ErrUnknownNetwork indicates that a requested network context name does not
+	// exist on this EmbeddedRouter.
+	ErrUnknownNetwork                 = errors.New("node: unknown network")
 	errDestinationReadinessCapability = errors.New("node: destination has no readiness capability")
 	errNetworkSpecRequired            = errors.New("node: at least one network spec is required")
 )
@@ -39,8 +43,13 @@ type EmbeddedRouter struct {
 	order    []string
 	def      string
 	cancel   context.CancelFunc
-	once     sync.Once
-	closeErr error
+	coordMu  sync.Mutex
+	// +checklocks:coordMu
+	coordinators map[*noderuntime.MigrationCoordinator]struct{}
+	// +checklocks:coordMu
+	domainEps map[*noderuntime.DomainEndpoint]struct{}
+	once      sync.Once
+	closeErr  error
 }
 
 // NewEmbeddedRouter uses ctx only during construction. Persistent state is opt-in
@@ -62,10 +71,12 @@ func NewEmbeddedRouterNetworks(ctx context.Context, specs []NetworkSpec, def str
 	}
 	lifetime, cancel := context.WithCancel(context.Background())
 	router := &EmbeddedRouter{
-		contexts: make(map[string]*controlplane.Controller, len(specs)),
-		order:    make([]string, 0, len(specs)),
-		def:      def,
-		cancel:   cancel,
+		contexts:     make(map[string]*controlplane.Controller, len(specs)),
+		order:        make([]string, 0, len(specs)),
+		def:          def,
+		cancel:       cancel,
+		coordinators: make(map[*noderuntime.MigrationCoordinator]struct{}),
+		domainEps:    make(map[*noderuntime.DomainEndpoint]struct{}),
 	}
 	stop := context.AfterFunc(ctx, cancel)
 	seen := make(map[string]struct{}, len(specs))
@@ -432,12 +443,159 @@ func (r *EmbeddedRouter) NewDestinationOn(ctx context.Context, network string, s
 	return endpoint, nil
 }
 
+// ListenAddrs returns the resolved bound listener endpoints for active
+// non-OutboundOnly transports on the named network context (empty selects
+// default).
+func (r *EmbeddedRouter) ListenAddrs(network string) ([]dataplane.RouterTransportAddr, error) {
+	if r == nil {
+		return nil, net.ErrClosed
+	}
+	c := r.Default()
+	if network != "" {
+		c = r.contexts[network]
+	}
+	if c == nil {
+		return nil, fmt.Errorf("%w: %q", ErrUnknownNetwork, network)
+	}
+	return c.ListenAddrs()
+}
+
+// UpdateAdvertisedAddrs atomically validates and updates advertised transport
+// endpoints for the named network context (empty selects default).
+func (r *EmbeddedRouter) UpdateAdvertisedAddrs(ctx context.Context, network string, addrs []dataplane.RouterTransportAddr) error {
+	if r == nil {
+		return net.ErrClosed
+	}
+	c := r.Default()
+	if network != "" {
+		c = r.contexts[network]
+	}
+	if c == nil {
+		return fmt.Errorf("%w: %q", ErrUnknownNetwork, network)
+	}
+	return c.UpdateAdvertisedAddrs(ctx, addrs)
+}
+
+// NotifyNetworkChange fans out an OS network-change event to registered
+// MigrationCoordinators (non-blockingly) and to affected network controllers.
+func (r *EmbeddedRouter) NotifyNetworkChange(ctx context.Context, kind NetworkChangeKind, networks []string, resetConnections bool) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if r == nil {
+		return net.ErrClosed
+	}
+	targetNames := networks
+	if len(targetNames) == 0 {
+		targetNames = r.order
+	}
+	controllers := make([]*controlplane.Controller, 0, len(targetNames))
+	for _, name := range targetNames {
+		c := r.contexts[name]
+		if c == nil {
+			return fmt.Errorf("%w: %q", ErrUnknownNetwork, name)
+		}
+		controllers = append(controllers, c)
+	}
+
+	r.coordMu.Lock()
+	coords := make([]*noderuntime.MigrationCoordinator, 0, len(r.coordinators))
+	for coord := range r.coordinators {
+		coords = append(coords, coord)
+	}
+	r.coordMu.Unlock()
+
+	sig := NetworkChangeSignal{Kind: kind, Networks: targetNames}
+	for _, coord := range coords {
+		coord.NotifyNetworkChange(sig)
+	}
+
+	var result error
+	for _, c := range controllers {
+		if err := c.NotifyNetworkChange(ctx, resetConnections); err != nil {
+			result = errors.Join(result, err)
+		}
+	}
+	return result
+}
+
+// NewDestinationDomainAsync creates one logical DomainEndpoint spanning the
+// member networks of a MigrationDomain, registering its coordinator with the
+// router for OS network-change fan-out and strict drain-before-wipe shutdown.
+func (r *EmbeddedRouter) NewDestinationDomainAsync(
+	ctx context.Context,
+	name string,
+	networks []string,
+	perNetSpecs map[string]destination.DestinationSpec,
+	local *foundation.LocalDestination,
+	policy destination.RoutePolicy,
+) (*DomainEndpoint, error) {
+	if r == nil {
+		return nil, net.ErrClosed
+	}
+	controllers := make(map[string]*controlplane.Controller, len(networks))
+	for _, netName := range networks {
+		c := r.contexts[netName]
+		if c == nil {
+			return nil, fmt.Errorf("%w: %q", ErrUnknownNetwork, netName)
+		}
+		controllers[netName] = c
+	}
+	var ep *noderuntime.DomainEndpoint
+	var err error
+	ep, err = noderuntime.NewDomainEndpoint(ctx, noderuntime.MigrationDomainSpec{
+		Name:        name,
+		Networks:    networks,
+		Controllers: controllers,
+		PerNetSpecs: perNetSpecs,
+		Local:       local,
+		Policy:      policy,
+		OnClose: func() {
+			r.unregisterDomainEndpoint(ep)
+		},
+	})
+	if err != nil {
+		return nil, err
+	}
+	r.coordMu.Lock()
+	r.domainEps[ep] = struct{}{}
+	if coord := ep.Coordinator(); coord != nil {
+		r.coordinators[coord] = struct{}{}
+	}
+	r.coordMu.Unlock()
+	return ep, nil
+}
+
+func (r *EmbeddedRouter) unregisterDomainEndpoint(ep *noderuntime.DomainEndpoint) {
+	if r == nil || ep == nil {
+		return
+	}
+	r.coordMu.Lock()
+	delete(r.domainEps, ep)
+	if coord := ep.Coordinator(); coord != nil {
+		delete(r.coordinators, coord)
+	}
+	r.coordMu.Unlock()
+}
+
 func (r *EmbeddedRouter) Close() error {
 	if r == nil {
 		return nil
 	}
 	r.once.Do(func() {
 		r.cancel()
+		r.coordMu.Lock()
+		eps := make([]*noderuntime.DomainEndpoint, 0, len(r.domainEps))
+		for ep := range r.domainEps {
+			eps = append(eps, ep)
+		}
+		r.coordMu.Unlock()
+		for _, ep := range eps {
+			r.closeErr = errors.Join(r.closeErr, ep.Close())
+		}
 		for _, name := range r.order {
 			controller := r.contexts[name]
 			r.closeErr = errors.Join(r.closeErr, controller.Close(), controller.Wait())

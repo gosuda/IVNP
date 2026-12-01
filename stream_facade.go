@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -14,6 +15,7 @@ import (
 
 	"gosuda.org/ivnp/foundation"
 	"gosuda.org/ivnp/interfaces/destination"
+	"gosuda.org/ivnp/node"
 )
 
 // dialHedgeDelay staggers each subsequent network leg of an unqualified dial.
@@ -49,19 +51,42 @@ type Dialer struct {
 func (d *Dialer) resolvePolicy() DialPolicy {
 	if d != nil && d.Policy != nil {
 		p := *d.Policy
-		if p.Strategy == DialHappyEyeballs && p.FallbackDelay <= 0 {
+		if len(p.Legs) == 0 && p.Strategy == DialHappyEyeballs && p.FallbackDelay <= 0 {
 			p.FallbackDelay = DefaultHappyEyeballsDelay
 		}
 		return p
 	}
 	if d != nil && d.Destination != nil {
 		p := d.Destination.dialPolicy
-		if p.Strategy == DialHappyEyeballs && p.FallbackDelay <= 0 {
+		if len(p.Legs) == 0 && p.Strategy == DialHappyEyeballs && p.FallbackDelay <= 0 {
 			p.FallbackDelay = DefaultHappyEyeballsDelay
 		}
 		return p
 	}
 	return DialPolicy{Strategy: DialHappyEyeballs, FallbackDelay: DefaultHappyEyeballsDelay}
+}
+
+func (d *Destination) explicitNetworkName(network string) (string, bool) {
+	if network == "" {
+		return "", false
+	}
+	if d.endpoints[network] != nil {
+		return network, true
+	}
+	if name, ok := strings.CutSuffix(network, "-stream"); ok && name != "" {
+		if d.endpoints[name] != nil {
+			return name, true
+		}
+	}
+	return "", false
+}
+
+func (d *Destination) boundNetworkSet() map[string]struct{} {
+	set := make(map[string]struct{}, len(d.nets))
+	for _, name := range d.nets {
+		set[name] = struct{}{}
+	}
+	return set
 }
 
 type ListenConfig struct {
@@ -167,10 +192,25 @@ func (d *Dialer) DialContext(ctx context.Context, network, address string) (net.
 	if d.Timeout < 0 {
 		return nil, &net.OpError{Op: "dial", Net: network, Err: invalidConfig("Dialer.Timeout")}
 	}
+	if d.Policy != nil {
+		if err := validateDialPolicy("Dialer.Policy", *d.Policy, owner.boundNetworkSet()); err != nil {
+			return nil, &net.OpError{Op: "dial", Net: network, Err: err}
+		}
+	}
 	policy := d.resolvePolicy()
-	eps, err := owner.streamEndpoints(network, policy)
-	if err != nil {
-		return nil, &net.OpError{Op: "dial", Net: network, Err: err}
+	explicitNet, isExplicit := owner.explicitNetworkName(network)
+	var tasks []dialTask
+	if !isExplicit {
+		switch network {
+		case "", "tcp", "tcp4", "tcp6", "stream", "ivnp", "ivnp-stream":
+		default:
+			return nil, &net.OpError{Op: "dial", Net: network, Err: ErrUnsupportedNetwork}
+		}
+		var err error
+		tasks, err = owner.buildDialTasks(policy)
+		if err != nil {
+			return nil, &net.OpError{Op: "dial", Net: network, Err: err}
+		}
 	}
 	deadline := d.Deadline
 	if d.Timeout > 0 {
@@ -197,7 +237,11 @@ func (d *Dialer) DialContext(ctx context.Context, network, address string) (net.
 	var connection net.Conn
 	var netName string
 	if err == nil {
-		connection, netName, err = dialEndpoints(setup, eps, policy, target.String(), d.LocalPort)
+		if isExplicit {
+			connection, netName, err = owner.dialExplicitNetwork(setup, explicitNet, target.String(), d.LocalPort)
+		} else {
+			connection, netName, err = dialScheduledTasks(setup, tasks, policy.Strategy == DialSequential, policy.Advance == DialAdvanceFastFail, target.String(), d.LocalPort)
+		}
 	}
 	if err == nil {
 		err = setup.Err()
@@ -221,95 +265,327 @@ func (d *Dialer) DialContext(ctx context.Context, network, address string) (net.
 	return wrapped, nil
 }
 
-// dialEndpoints dials the target across candidate endpoints according to policy.
-// In DialParallel mode, all candidates are dialed simultaneously with zero delay.
-// In DialHappyEyeballs mode (default), subsequent legs are staggered by policy.FallbackDelay.
-// In DialSequential mode, candidates are attempted one by one in preference order.
-func dialEndpoints(setup context.Context, eps []namedEndpoint, policy DialPolicy, target string, localPort uint16) (net.Conn, string, error) {
-	if len(eps) == 1 {
-		backend, ok := eps[0].ep.(destination.StreamDestinationEndpoint)
-		if !ok {
-			return nil, "", ErrUnsupportedIdentity
-		}
-		conn, err := backend.DialStream(setup, target, localPort)
+type dialTask struct {
+	name       string
+	ep         destination.DestinationEndpoint
+	domain     *node.DomainEndpoint
+	legs       []node.DomainDialLeg
+	after      time.Duration
+	fastFail   bool
+	sequential bool
+}
+
+func (d *Destination) dialExplicitNetwork(setup context.Context, netName, target string, localPort uint16) (net.Conn, string, error) {
+	if dom := d.netDomain[netName]; dom != nil {
+		conn, err := dom.DialPinnedStream(setup, target, localPort, netName)
 		if err != nil {
 			return nil, "", err
 		}
-		return conn, eps[0].name, nil
+		return conn, netName, nil
+	}
+	backend, ok := d.endpoints[netName].(destination.StreamDestinationEndpoint)
+	if !ok {
+		return nil, "", ErrUnsupportedIdentity
+	}
+	conn, err := backend.DialStream(setup, target, localPort)
+	if err != nil {
+		return nil, "", err
+	}
+	return conn, netName, nil
+}
+
+func (d *Destination) buildDialTasks(policy DialPolicy) ([]dialTask, error) {
+	type scheduledLeg struct {
+		name  string
+		after time.Duration
+	}
+	var legs []scheduledLeg
+	if len(policy.Legs) > 0 {
+		legs = make([]scheduledLeg, 0, len(policy.Legs))
+		for _, leg := range policy.Legs {
+			if d.endpoints[leg.Network] == nil {
+				return nil, ErrUnsupportedNetwork
+			}
+			legs = append(legs, scheduledLeg{name: leg.Network, after: leg.After})
+		}
+	} else {
+		eps, err := d.filteredEndpoints(policy)
+		if err != nil {
+			return nil, err
+		}
+		legs = make([]scheduledLeg, 0, len(eps))
+		for i, ne := range eps {
+			var after time.Duration
+			if policy.Strategy == DialHappyEyeballs && i > 0 {
+				delay := policy.FallbackDelay
+				if delay <= 0 {
+					delay = DefaultHappyEyeballsDelay
+				}
+				after = delay * time.Duration(i)
+			}
+			legs = append(legs, scheduledLeg{name: ne.name, after: after})
+		}
+	}
+	if len(legs) == 0 {
+		return nil, ErrUnsupportedNetwork
 	}
 
-	if policy.Strategy == DialSequential {
+	tasks := make([]dialTask, 0, len(legs))
+	domainIdx := make(map[*node.DomainEndpoint]int)
+	for _, leg := range legs {
+		if dom := d.netDomain[leg.name]; dom != nil {
+			if idx, exists := domainIdx[dom]; exists {
+				tasks[idx].legs = append(tasks[idx].legs, node.DomainDialLeg{Network: leg.name, After: leg.after})
+				if leg.after < tasks[idx].after {
+					tasks[idx].after = leg.after
+				}
+				continue
+			}
+			domainIdx[dom] = len(tasks)
+			tasks = append(tasks, dialTask{
+				name:       leg.name,
+				domain:     dom,
+				legs:       []node.DomainDialLeg{{Network: leg.name, After: leg.after}},
+				after:      leg.after,
+				fastFail:   policy.Advance == DialAdvanceFastFail,
+				sequential: policy.Strategy == DialSequential,
+			})
+			continue
+		}
+		tasks = append(tasks, dialTask{
+			name:  leg.name,
+			ep:    d.endpoints[leg.name],
+			after: leg.after,
+		})
+	}
+	for i := range tasks {
+		if tasks[i].domain != nil {
+			base := tasks[i].after
+			for j := range tasks[i].legs {
+				tasks[i].legs[j].After -= base
+			}
+		}
+	}
+	return tasks, nil
+}
+
+func runDialTask(ctx context.Context, task dialTask, target string, localPort uint16) (net.Conn, string, error) {
+	if task.domain != nil {
+		schedCtx := node.WithDomainDialSchedule(ctx, node.DomainDialSchedule{
+			Legs:            task.legs,
+			FastFailAdvance: task.fastFail,
+			Sequential:      task.sequential,
+		})
+		conn, err := task.domain.DialStream(schedCtx, target, localPort)
+		if err != nil {
+			return nil, "", err
+		}
+		netName := task.name
+		if state, ok := conn.(destination.ConnectionState); ok {
+			if liveNet, _, _ := state.ConnectionState(); liveNet != "" {
+				netName = liveNet
+			}
+		}
+		return conn, netName, nil
+	}
+	backend, ok := task.ep.(destination.StreamDestinationEndpoint)
+	if !ok {
+		return nil, "", ErrUnsupportedIdentity
+	}
+	conn, err := backend.DialStream(ctx, target, localPort)
+	if err != nil {
+		return nil, "", err
+	}
+	return conn, task.name, nil
+}
+
+func waitDialDelay(ctx context.Context, delay time.Duration) error {
+	if delay <= 0 {
+		return ctx.Err()
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return ctx.Err()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func dialEndpoints(setup context.Context, eps []namedEndpoint, policy DialPolicy, target string, localPort uint16) (net.Conn, string, error) {
+	if len(eps) == 0 {
+		return nil, "", ErrUnsupportedNetwork
+	}
+	var tasks []dialTask
+	if len(policy.Legs) > 0 {
+		byName := make(map[string]destination.DestinationEndpoint, len(eps))
+		for _, ne := range eps {
+			byName[ne.name] = ne.ep
+		}
+		tasks = make([]dialTask, 0, len(policy.Legs))
+		for _, leg := range policy.Legs {
+			ep := byName[leg.Network]
+			if ep == nil {
+				return nil, "", ErrUnsupportedNetwork
+			}
+			tasks = append(tasks, dialTask{name: leg.Network, ep: ep, after: leg.After})
+		}
+	} else {
+		tasks = make([]dialTask, 0, len(eps))
+		for i, ne := range eps {
+			var after time.Duration
+			if policy.Strategy == DialHappyEyeballs && i > 0 {
+				delay := policy.FallbackDelay
+				if delay <= 0 {
+					delay = DefaultHappyEyeballsDelay
+				}
+				after = delay * time.Duration(i)
+			}
+			tasks = append(tasks, dialTask{name: ne.name, ep: ne.ep, after: after})
+		}
+	}
+	return dialScheduledTasks(setup, tasks, policy.Strategy == DialSequential, policy.Advance == DialAdvanceFastFail, target, localPort)
+}
+
+func dialScheduledTasks(setup context.Context, tasks []dialTask, sequential, fastFail bool, target string, localPort uint16) (net.Conn, string, error) {
+	if len(tasks) == 1 {
+		if err := waitDialDelay(setup, tasks[0].after); err != nil {
+			return nil, "", err
+		}
+		return runDialTask(setup, tasks[0], target, localPort)
+	}
+
+	if sequential {
 		var errs []error
-		for _, entry := range eps {
+		for _, task := range tasks {
 			if err := setup.Err(); err != nil {
 				errs = append(errs, err)
 				break
 			}
-			backend, ok := entry.ep.(destination.StreamDestinationEndpoint)
-			if !ok {
-				errs = append(errs, ErrUnsupportedIdentity)
-				continue
-			}
-			conn, err := backend.DialStream(setup, target, localPort)
+			conn, name, err := runDialTask(setup, task, target, localPort)
 			if err == nil {
-				return conn, entry.name, nil
+				return conn, name, nil
 			}
 			errs = append(errs, err)
 		}
 		return nil, "", errors.Join(errs...)
 	}
 
-	results := make(chan dialResult, len(eps))
+	ordered := append([]dialTask(nil), tasks...)
+	sort.SliceStable(ordered, func(i, j int) bool {
+		return ordered[i].after < ordered[j].after
+	})
+	type offsetGroup struct {
+		after   time.Duration
+		indices []int
+	}
+	groups := make([]offsetGroup, 0, len(ordered))
+	for i, task := range ordered {
+		if len(groups) == 0 || groups[len(groups)-1].after != task.after {
+			groups = append(groups, offsetGroup{after: task.after, indices: []int{i}})
+		} else {
+			groups[len(groups)-1].indices = append(groups[len(groups)-1].indices, i)
+		}
+	}
+
+	startTime := time.Now()
+	if groups[0].after > 0 {
+		if err := waitDialDelay(setup, groups[0].after); err != nil {
+			return nil, "", err
+		}
+	}
+
+	results := make(chan dialResult, len(ordered))
 	race, cancel := context.WithCancel(setup)
 	defer cancel()
 	var won atomic.Bool
 
-	for i := range eps {
-		go func(i int) {
-			if policy.Strategy == DialHappyEyeballs && i > 0 {
-				delay := policy.FallbackDelay
-				if delay <= 0 {
-					delay = DefaultHappyEyeballsDelay
+	launched := 0
+	inFlight := 0
+	launchGroup := func(g offsetGroup) {
+		for _, idx := range g.indices {
+			task := ordered[idx]
+			launched++
+			inFlight++
+			go func(t dialTask) {
+				conn, name, err := runDialTask(race, t, target, localPort)
+				if err == nil && won.Load() {
+					_ = conn.Close()
+					conn = nil
 				}
-				timer := time.NewTimer(delay * time.Duration(i))
-				select {
-				case <-timer.C:
-				case <-race.Done():
-					timer.Stop()
-					results <- dialResult{name: eps[i].name, err: race.Err()}
-					return
-				}
-			}
-			backend, ok := eps[i].ep.(destination.StreamDestinationEndpoint)
-			var conn net.Conn
-			var err error
-			if !ok {
-				err = ErrUnsupportedIdentity
-			} else {
-				conn, err = backend.DialStream(race, target, localPort)
-			}
-			if err == nil && won.Load() {
-				_ = conn.Close()
-				conn = nil
-			}
-			results <- dialResult{name: eps[i].name, conn: conn, err: err}
-		}(i)
+				results <- dialResult{name: name, conn: conn, err: err}
+			}(task)
+		}
 	}
 
-	pending := len(eps)
+	launchGroup(groups[0])
+	nextGroup := 1
+
+	var timer *time.Timer
+	var timerCh <-chan time.Time
+	armTimer := func() {
+		if timer != nil {
+			timer.Stop()
+			timer = nil
+			timerCh = nil
+		}
+		if nextGroup >= len(groups) {
+			return
+		}
+		remaining := groups[nextGroup].after - time.Since(startTime)
+		if remaining <= 0 {
+			remaining = 0
+		}
+		timer = time.NewTimer(remaining)
+		timerCh = timer.C
+	}
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
+	armTimer()
+
+	completed := 0
 	var errs []error
-	for pending > 0 {
-		r := <-results
-		pending--
-		if r.err == nil && !won.Swap(true) {
-			cancel()
-			go drainDialResults(results, pending)
-			return r.conn, r.name, nil
+	raceDone := race.Done()
+	for completed < launched || nextGroup < len(groups) {
+		if nextGroup < len(groups) && fastFail && inFlight == 0 {
+			launchGroup(groups[nextGroup])
+			nextGroup++
+			armTimer()
+			continue
 		}
-		if r.conn != nil {
-			_ = r.conn.Close()
+		select {
+		case r := <-results:
+			completed++
+			inFlight--
+			if r.err == nil && r.conn != nil && !won.Swap(true) {
+				cancel()
+				go drainDialResults(results, launched-completed)
+				return r.conn, r.name, nil
+			}
+			if r.conn != nil {
+				_ = r.conn.Close()
+			}
+			errs = append(errs, r.err)
+		case <-timerCh:
+			if nextGroup < len(groups) {
+				launchGroup(groups[nextGroup])
+				nextGroup++
+				armTimer()
+			}
+		case <-raceDone:
+			nextGroup = len(groups)
+			if timer != nil {
+				timer.Stop()
+				timer = nil
+				timerCh = nil
+			}
+			raceDone = nil
+			errs = append(errs, race.Err())
 		}
-		errs = append(errs, r.err)
 	}
 	return nil, "", errors.Join(errs...)
 }
@@ -364,9 +640,38 @@ func (lc *ListenConfig) Listen(ctx context.Context, network, address string) (ne
 		return nil, &net.OpError{Op: "listen", Net: network, Err: err}
 	}
 	defer d.endOperation()
-	eps, err := d.streamEndpoints(network, DialPolicy{})
-	if err != nil {
-		return nil, &net.OpError{Op: "listen", Net: network, Err: err}
+	var eps []listenTarget
+	if explicitNet, isExplicit := d.explicitNetworkName(network); isExplicit {
+		if d.netDomain[explicitNet] != nil {
+			return nil, &net.OpError{Op: "listen", Net: network, Err: invalidConfig("ListenNetwork")}
+		}
+		backend, ok := d.endpoints[explicitNet].(destination.StreamDestinationEndpoint)
+		if !ok {
+			return nil, &net.OpError{Op: "listen", Net: network, Err: ErrUnsupportedIdentity}
+		}
+		eps = []listenTarget{{name: explicitNet, backend: backend}}
+	} else {
+		switch network {
+		case "", "tcp", "tcp4", "tcp6", "stream", "ivnp", "ivnp-stream":
+		default:
+			return nil, &net.OpError{Op: "listen", Net: network, Err: ErrUnsupportedNetwork}
+		}
+		seenDomain := make(map[*node.DomainEndpoint]bool, len(d.domains))
+		for _, name := range d.nets {
+			if dom := d.netDomain[name]; dom != nil {
+				if seenDomain[dom] {
+					continue
+				}
+				seenDomain[dom] = true
+				eps = append(eps, listenTarget{name: name, backend: dom})
+				continue
+			}
+			backend, ok := d.endpoints[name].(destination.StreamDestinationEndpoint)
+			if !ok {
+				return nil, &net.OpError{Op: "listen", Net: network, Err: ErrUnsupportedIdentity}
+			}
+			eps = append(eps, listenTarget{name: name, backend: backend})
+		}
 	}
 	local, err := parseBindAddress(d.hash, address)
 	if err != nil {
@@ -377,13 +682,8 @@ func (lc *ListenConfig) Listen(ctx context.Context, network, address string) (ne
 	defer func() { stop(); cancel() }()
 	subs := make([]*streamListener, 0, len(eps))
 	for _, ne := range eps {
-		backend, ok := ne.ep.(destination.StreamDestinationEndpoint)
-		if !ok {
-			err = ErrUnsupportedIdentity
-			break
-		}
 		var listener net.Listener
-		listener, err = backend.ListenStream(setup, local.String())
+		listener, err = ne.backend.ListenStream(setup, local.String())
 		if err == nil {
 			err = setup.Err()
 		}
@@ -452,14 +752,23 @@ type streamConn struct {
 	err     error
 }
 
-// StreamInfo describes an established IVNP stream connection.
+type listenTarget struct {
+	name    string
+	backend destination.StreamDestinationEndpoint
+}
+
+// StreamInfo describes an established IVNP stream connection. Network, Path,
+// and Migrations report live values reflecting any mid-stream route migrations.
 type StreamInfo struct {
-	// Network is the bound network context name (for example "ivnp_net", "i2p",
-	// or a dedicated network name) that established this stream.
+	// Network is the live bound network context name (for example "lan",
+	// "ivnp_net", or "i2p") currently carrying this stream.
 	Network string
-	// Path reports whether this stream was established directly (0-hop) or
+	// Path reports whether this stream is currently running directly (0-hop) or
 	// through a relayed tunnel path.
 	Path ConnectionPath
+	// Migrations is the number of live mid-stream route or network migrations
+	// completed on this connection since it was established.
+	Migrations uint64
 	// LocalAddr is the local destination hash and virtual I2P port.
 	LocalAddr Addr
 	// RemoteAddr is the authenticated peer destination hash and virtual I2P port.
@@ -533,13 +842,53 @@ func (c *streamConn) StreamInfo() StreamInfo {
 	if c == nil {
 		return StreamInfo{}
 	}
+	netName := c.netName
+	path := connectionPathOf(c.Conn)
+	var migrations uint64
+	if state, ok := c.Conn.(destination.ConnectionState); ok {
+		liveNet, livePath, liveMigs := state.ConnectionState()
+		if liveNet != "" {
+			netName = liveNet
+		}
+		if livePath != ConnectionPathUnknown {
+			path = livePath
+		}
+		migrations = liveMigs
+	}
 	return StreamInfo{
-		Network:           c.netName,
-		Path:              connectionPathOf(c.Conn),
+		Network:           netName,
+		Path:              path,
+		Migrations:        migrations,
 		LocalAddr:         c.local,
 		RemoteAddr:        c.remote,
 		RemoteDestination: remoteDestinationOf(c.Conn),
 	}
+}
+
+// Reset aborts the stream immediately with FlagReset (unlike Close's graceful
+// FIN teardown) and unregisters the connection from its parent Destination so
+// callers resetting without Close never leak resources. Calling Reset after an
+// in-progress graceful Close still transmits FlagReset; subsequent Close calls
+// are safe no-ops.
+func (c *streamConn) Reset() error {
+	if c == nil || c.Conn == nil {
+		return net.ErrClosed
+	}
+	resetter, ok := c.Conn.(interface{ Reset() error })
+	if !ok {
+		return errors.ErrUnsupported
+	}
+	err := resetter.Reset()
+	c.once.Do(func() {
+		c.err = nil
+	})
+	if c.owner != nil {
+		c.owner.unregisterResource(c)
+	}
+	if err != nil {
+		return &net.OpError{Op: "reset", Net: c.network, Source: c.local, Addr: c.remote, Err: err}
+	}
+	return nil
 }
 
 func (c *streamConn) CloseWrite() error {

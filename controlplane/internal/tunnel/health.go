@@ -1,6 +1,7 @@
 package tunnel
 
 import (
+	"cmp"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -8,6 +9,7 @@ import (
 
 	"gosuda.org/ivnp/dataplane"
 	"gosuda.org/ivnp/foundation"
+	"gosuda.org/ivnp/observability"
 )
 
 var (
@@ -69,6 +71,7 @@ type HealthConfig struct {
 	MaxPending          int
 	FailureThreshold    uint8
 	ProbeBeforeActivity bool
+	Metrics             *observability.Registry
 }
 
 // Health sends delivery-status probes through an outbound/inbound circuit
@@ -80,6 +83,7 @@ type Health struct {
 	pool             *Pool
 	maintainer       healthMaintainer
 	profiles         *PeerProfiles
+	metrics          *observability.Registry
 	now              func() uint64
 	timeout          uint64
 	minProbeInterval uint64
@@ -135,7 +139,7 @@ func NewHealth(config HealthConfig) (*Health, error) {
 	owner := config.Pool.Owner()
 	health := &Health{
 		runtime: config.Runtime, pool: config.Pool, maintainer: config.Maintainer,
-		profiles: config.Profiles, now: config.Now, timeout: config.Timeout,
+		profiles: config.Profiles, metrics: config.Metrics, now: config.Now, timeout: config.Timeout,
 		minProbeInterval: config.MinProbeInterval,
 		max:              config.MaxPending, failureThreshold: config.FailureThreshold,
 		requireActivity: owner != (foundation.Hash{}) && !config.ProbeBeforeActivity,
@@ -272,6 +276,9 @@ func (h *Health) probeActive(ctx context.Context, pair CircuitPair, peer foundat
 		_ = h.fail(ctx, probe)
 		return 0, err
 	}
+	if h.metrics != nil {
+		h.metrics.IncTunnelProbeSent()
+	}
 	if pair.InboundLocalID != 0 {
 		if activity, ok := h.runtime.OutboundActivity(pair.OutboundID); ok {
 			h.mu.Lock()
@@ -329,8 +336,31 @@ func (h *Health) handleDeliveryStatusActive(status foundation.I2NPDeliveryStatus
 	if probe.inboundCircuit != (dataplane.TunnelCircuitToken{}) {
 		h.clearFailures(probe.inboundCircuit)
 	}
-	h.record(probe, true, now-probe.sentAt)
+	rttMillis := uint64(0)
+	if now > probe.sentAt {
+		rttMillis = now - probe.sentAt
+	}
+	rttMicros := cmp.Or(rttMillis*1000, uint64(500))
+	if h.metrics != nil {
+		h.metrics.IncTunnelProbeSuccess(rttMicros)
+	}
+	h.pool.UpdateProbeOutcome(probe.outboundID, true, rttMicros)
+	if probe.inboundLocalID != 0 {
+		h.pool.UpdateProbeOutcome(probe.inboundLocalID, true, rttMicros)
+	}
+	h.record(probe, true, rttMillis)
 	return true
+}
+
+// ResetCooldowns clears per-circuit MinProbeInterval timestamps so active
+// tunnels can be probed immediately after an OS network change.
+func (h *Health) ResetCooldowns() {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	clear(h.lastProbe)
+	h.mu.Unlock()
 }
 
 // Expire marks overdue probes as failed, removes their unhealthy outbound
@@ -465,6 +495,13 @@ func (h *Health) fail(ctx context.Context, probe pendingProbe) error {
 
 // +checklocksexclude:h.mu
 func (h *Health) failExplicit(ctx context.Context, probe pendingProbe, outIncrement, inIncrement uint8) error {
+	if h.metrics != nil {
+		h.metrics.IncTunnelProbeTimeout()
+	}
+	h.pool.UpdateProbeOutcome(probe.outboundID, false, 0)
+	if probe.inboundLocalID != 0 {
+		h.pool.UpdateProbeOutcome(probe.inboundLocalID, false, 0)
+	}
 	h.record(probe, false, 0)
 	h.mu.Lock()
 	delete(h.lastProbe, probe.circuit)

@@ -49,6 +49,7 @@ type DestinationSpec struct {
 	Tunnels      *TunnelPoolConfig
 	Bandwidth    *BandwidthLimit
 	RemoteAccess []RemoteLeaseSetAccess
+	RoutePolicy  RoutePolicy
 }
 
 // PathMode selects how a destination combines direct (0-hop) and relayed
@@ -165,6 +166,91 @@ type Delivery struct {
 	FromPort, ToPort uint16
 	Protocol         uint8
 	Payload          []byte
+	InboundNetwork   string
+	PinnedNetwork    string
+}
+
+// PathCandidateSnapshot describes an immutable point-in-time snapshot of a
+// prepared route candidate for RoutePolicy evaluation.
+type PathCandidateSnapshot struct {
+	Network       string
+	Gateway       foundation.Hash
+	TunnelID      uint32
+	Path          ConnectionPath
+	Current       bool
+	Healthy       bool
+	Ready         bool
+	InboundReady  int
+	OutboundReady int
+	EWMARTT       time.Duration
+	LossRate      float64
+	Samples       uint64
+	InboundHops   int
+	OutboundHops  int
+	PreferenceIdx int
+}
+
+// RouteDecision is an opaque route selection result. Its zero value safely
+// preserves the current route without migrating.
+type RouteDecision struct {
+	targetPlusOne int
+}
+
+// KeepCurrentRoute returns a RouteDecision that keeps the active route.
+func KeepCurrentRoute() RouteDecision { return RouteDecision{} }
+
+// MigrateTo selects candidates[index] for migration. Negative indices return
+// KeepCurrentRoute.
+func MigrateTo(index int) RouteDecision {
+	if index < 0 {
+		return RouteDecision{}
+	}
+	return RouteDecision{targetPlusOne: index + 1}
+}
+
+// ShouldMigrate reports whether d requests switching to a candidate route.
+func (d RouteDecision) ShouldMigrate() bool { return d.targetPlusOne > 0 }
+
+// TargetIndex returns the chosen candidate index when ShouldMigrate is true.
+func (d RouteDecision) TargetIndex() (int, bool) {
+	if d.targetPlusOne <= 0 {
+		return -1, false
+	}
+	return d.targetPlusOne - 1, true
+}
+
+// RoutePolicy selects whether an active stream or destination route should
+// stay on current or migrate to one of candidates.
+type RoutePolicy interface {
+	SelectRoute(current PathCandidateSnapshot, candidates []PathCandidateSnapshot) RouteDecision
+}
+
+// RoutePolicyFunc adapts an ordinary function to RoutePolicy.
+type RoutePolicyFunc func(current PathCandidateSnapshot, candidates []PathCandidateSnapshot) RouteDecision
+
+// SelectRoute invokes fn(current, candidates).
+func (fn RoutePolicyFunc) SelectRoute(current PathCandidateSnapshot, candidates []PathCandidateSnapshot) RouteDecision {
+	if fn == nil {
+		return KeepCurrentRoute()
+	}
+	return fn(current, candidates)
+}
+
+// MigrationDomainConfig declares a Fail-Closed cross-network roaming trust
+// boundary passed across subsystem boundaries.
+type MigrationDomainConfig struct {
+	Name            string
+	Networks        []string
+	RequireRelayed  bool
+	MinInboundHops  int
+	MinOutboundHops int
+	Policy          RoutePolicy
+}
+
+// ConnectionState exposes live per-connection active network, path mode, and
+// migration count.
+type ConnectionState interface {
+	ConnectionState() (network string, path ConnectionPath, migrations uint64)
 }
 
 type ReceivedMessage struct {

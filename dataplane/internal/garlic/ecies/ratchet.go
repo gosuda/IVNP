@@ -563,7 +563,8 @@ func (m *RatchetManager) Encrypt(dst []byte, peer foundation.Hash, remotePublic 
 	if err := m.checkLocked(now); err != nil {
 		return nil, err
 	}
-	return m.encryptLocked(dst, nil, peer, remotePublic, cryptoType, payload, now)
+	packet, _, err := m.encryptLocked(dst, nil, peer, remotePublic, cryptoType, nil, payload, now)
+	return packet, err
 }
 
 // EncryptWithScratch is Encrypt with caller-owned steady-state plaintext
@@ -575,7 +576,21 @@ func (m *RatchetManager) EncryptWithScratch(dst, plain []byte, peer foundation.H
 	if err := m.checkLocked(now); err != nil {
 		return nil, err
 	}
-	return m.encryptLocked(dst, plain, peer, remotePublic, cryptoType, payload, now)
+	packet, _, err := m.encryptLocked(dst, plain, peer, remotePublic, cryptoType, nil, payload, now)
+	return packet, err
+}
+
+// EncryptWithNewSessionPrefix encrypts payload for peer, atomically prepending
+// newSessionPrefix before payload whenever this call emits a New Session
+// (whether for a new peer, an expired session, or an exhausted ratchet).
+// Established sessions encrypt payload alone with zero prefix overhead.
+func (m *RatchetManager) EncryptWithNewSessionPrefix(dst, plain []byte, peer foundation.Hash, remotePublic []byte, cryptoType uint16, newSessionPrefix, payload []byte, now uint64) ([]byte, bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := m.checkLocked(now); err != nil {
+		return nil, false, err
+	}
+	return m.encryptLocked(dst, plain, peer, remotePublic, cryptoType, newSessionPrefix, payload, now)
 }
 
 // RatchetEncryptBufferSizes bounds EncryptWithScratch output and plaintext
@@ -601,7 +616,7 @@ func RatchetEncryptBufferSizes(payloadLen int, cryptoType uint16) (packet, plain
 const ratchetNextKeyBlockLen = 3 + 35
 
 // +checklocks:m.mu
-func (m *RatchetManager) encryptLocked(dst, scratch []byte, peer foundation.Hash, remotePublic []byte, cryptoType uint16, payload []byte, now uint64) ([]byte, error) {
+func (m *RatchetManager) encryptLocked(dst, scratch []byte, peer foundation.Hash, remotePublic []byte, cryptoType uint16, newSessionPrefix, payload []byte, now uint64) ([]byte, bool, error) {
 	if established := m.sessions[peer]; established != nil && !established.terminated && established.expires >= now {
 		options := RatchetOptions{}
 		if established.outbound != nil && established.outbound.next >= automaticDHRatchetMessages && !established.forwardDH.send {
@@ -609,17 +624,18 @@ func (m *RatchetManager) encryptLocked(dst, scratch []byte, peer foundation.Hash
 		}
 		packet, err := m.encryptExistingLocked(dst, scratch, established, payload, options, now)
 		if !errors.Is(err, ErrRatchetTagExhausted) && !errors.Is(err, ErrRatchetExpired) {
-			return packet, err
+			return packet, false, err
 		}
 		// Expired directions and an exhausted unacknowledged DH step require a
 		// fresh handshake with the current LeaseSet key.
 		m.discardSessionLocked(peer, established)
 	}
-	return m.encryptNewLocked(dst, peer, remotePublic, cryptoType, payload, now)
+	packet, err := m.encryptNewLocked(dst, peer, remotePublic, cryptoType, newSessionPrefix, payload, now)
+	return packet, err == nil, err
 }
 
 // +checklocks:m.mu
-func (m *RatchetManager) encryptNewLocked(dst []byte, peer foundation.Hash, remotePublic []byte, cryptoType uint16, payload []byte, now uint64) ([]byte, error) {
+func (m *RatchetManager) encryptNewLocked(dst []byte, peer foundation.Hash, remotePublic []byte, cryptoType uint16, newSessionPrefix, payload []byte, now uint64) ([]byte, error) {
 	encryptNewLockedRejected := len(remotePublic) != 32
 	if !encryptNewLockedRejected {
 		encryptNewLockedRejected = (cryptoType != 4 && cryptoType != 6 && cryptoType != 7)
@@ -631,11 +647,12 @@ func (m *RatchetManager) encryptNewLocked(dst []byte, peer foundation.Hash, remo
 	if err != nil {
 		return nil, err
 	}
-	plain := make([]byte, 7+len(payload))
+	plain := make([]byte, 7+len(newSessionPrefix)+len(payload))
 	plain[0] = ratchetDateTime
 	binary.BigEndian.PutUint16(plain[1:3], 4)
 	binary.BigEndian.PutUint32(plain[3:7], uint32(now/1000))
-	copy(plain[7:], payload)
+	copy(plain[7:], newSessionPrefix)
+	copy(plain[7+len(newSessionPrefix):], payload)
 	n, err := initiator.CreateNewSession(dst, plain)
 	clear(plain)
 	if err != nil {

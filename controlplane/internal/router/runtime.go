@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"net/netip"
 	"sync"
 	"time"
 
@@ -254,6 +255,8 @@ type Router struct {
 	ssu2Socket dataplane.RouterUDPSocket
 	// +checklocks:mu
 	vquicSocket dataplane.RouterUDPSocket
+	// +checklocks:mu
+	listenAddrs []dataplane.RouterTransportAddr
 	// +checklocks:mu
 	transportStarted bool
 	reseedMu         sync.Mutex
@@ -628,7 +631,11 @@ func (r *Router) Start(parent context.Context) error {
 	r.transportStarted = true
 	r.mu.Unlock()
 	// SSU2Manager and VQUICManager now exclusively own their UDP bindings.
+	// Snapshot resolved listening endpoints before releasing UDP handles so
+	// ListenAddrs and UpdateAdvertisedAddrs (Port == 0) remain accurate.
+	snapshot := collectBoundTransportAddrs(bindings.NTCP2, bindings.SSU2, bindings.VTLS, bindings.VQUIC)
 	r.mu.Lock()
+	r.listenAddrs = snapshot
 	r.ssu2Socket = nil
 	r.vquicSocket = nil
 	r.mu.Unlock()
@@ -654,6 +661,61 @@ func (r *Router) Start(parent context.Context) error {
 	go r.watchTransport(ctx)
 	go r.watchContext(ctx)
 	return nil
+}
+
+// ListenAddrs returns a copy of resolved bound local listening addresses
+// captured at router startup in deterministic order (NTCP2, SSU2, VTLS, VQUIC),
+// excluding outbound-only and zero-port bindings.
+func (r *Router) ListenAddrs() []dataplane.RouterTransportAddr {
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	out := append([]dataplane.RouterTransportAddr(nil), r.listenAddrs...)
+	r.mu.Unlock()
+	return out
+}
+
+func collectBoundTransportAddrs(ntcp2 net.Listener, ssu2 dataplane.RouterUDPSocket, vtls net.Listener, vquic dataplane.RouterUDPSocket) []dataplane.RouterTransportAddr {
+	var out []dataplane.RouterTransportAddr
+	appendAddr := func(kind dataplane.RouterTransportKind, addr net.Addr) {
+		if addr == nil {
+			return
+		}
+		var ap netip.AddrPort
+		switch typed := addr.(type) {
+		case *net.TCPAddr:
+			ap = typed.AddrPort()
+		case *net.UDPAddr:
+			ap = typed.AddrPort()
+		default:
+			parsed, err := netip.ParseAddrPort(addr.String())
+			if err != nil {
+				return
+			}
+			ap = parsed
+		}
+		if !ap.IsValid() || ap.Port() == 0 {
+			return
+		}
+		out = append(out, dataplane.RouterTransportAddr{
+			Transport: kind,
+			Addr:      netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port()),
+		})
+	}
+	if ntcp2 != nil {
+		appendAddr(dataplane.RouterTransportNTCP2, ntcp2.Addr())
+	}
+	if ssu2 != nil {
+		appendAddr(dataplane.RouterTransportSSU2, ssu2.LocalAddr())
+	}
+	if vtls != nil {
+		appendAddr(dataplane.RouterTransportVTLS, vtls.Addr())
+	}
+	if vquic != nil {
+		appendAddr(dataplane.RouterTransportVQUIC, vquic.LocalAddr())
+	}
+	return out
 }
 
 // MaintainReseed starts a bounded asynchronous bootstrap attempt when the

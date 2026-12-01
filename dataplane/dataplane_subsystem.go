@@ -88,6 +88,9 @@ type (
 	RouterDestinationManager           = router.DestinationManager
 	RouterDestinationSession           = router.DestinationSession
 	RouterDestinationSessionConfig     = router.DestinationSessionConfig
+	RouterDomainRouteFailure           = router.DomainRouteFailure
+	RouterDomainRouteTable             = router.DomainRouteTable
+	RouterDomainRouteTableConfig       = router.DomainRouteTableConfig
 	RouterEndpoint                     = router.Endpoint
 	// RouterEstablishedSender never establishes connections; missing sessions
 	// must be handled by the control plane rather than implicit dialing.
@@ -120,6 +123,7 @@ type (
 	RouterPreparedRouteSenderConfig = router.PreparedRouteSenderConfig
 	// RouterRatchetReplyReservation must be activated before committing a new
 	// session, then sent or released so application data cannot overtake the reply.
+	RouterRatchetReplyBarrier     = router.RatchetReplyBarrier
 	RouterRatchetReplyReservation = router.RatchetReplyReservation
 	RouterPreparedTunnelWriter    = router.PreparedTunnelWriter
 	RouterSSU2Introducer          = router.SSU2Introducer
@@ -132,6 +136,7 @@ type (
 	RouterServiceConfig           = router.ServiceConfig
 	RouterSessionLivenessRegistry = router.SessionLivenessRegistry
 	RouterSessionProvider         = router.SessionProvider
+	RouterSessionResetter         = router.SessionResetter
 	// RouterSessionSender borrows one session and consumes Payload before returning.
 	// A write error may follow partial delivery; do not blindly replay the message.
 	RouterSessionSender           = router.SessionSender
@@ -147,7 +152,9 @@ type (
 	// *net.UDPConn implements it; simulated socket runtimes may substitute a
 	// virtual socket that never touches kernel networking.
 	RouterUDPSocket                            = router.UDPSocket
+	RouterTransportAddr                        = router.TransportAddr
 	RouterTransportBindings                    = router.TransportBindings
+	RouterTransportKind                        = router.TransportKind
 	RouterTransportLocalInfo                   = router.TransportLocalInfo
 	RouterTransportManager                     = router.TransportManager
 	RouterTransportPeerSource                  = router.TransportPeerSource
@@ -211,9 +218,15 @@ type (
 	StreamingTunnelHandshakeFeedback           = streamingtunnel.HandshakeFeedback
 	StreamingTunnelHandshakeObserver           = streamingtunnel.HandshakeObserver
 	StreamingTunnelHandshakePathProvider       = streamingtunnel.HandshakePathProvider
+	StreamingTunnelInboundHandshakeObserver    = streamingtunnel.InboundHandshakeObserver
+	StreamingTunnelMultiLegDial                = streamingtunnel.MultiLegDial
+	StreamingTunnelMultiLegDialer              = streamingtunnel.MultiLegDialer
+	StreamingTunnelMultiLegPlan                = streamingtunnel.MultiLegPlan
 	StreamingTunnelNetworkStats                = streamingtunnel.NetworkStats
 	StreamingTunnelPacket                      = streamingtunnel.Packet
 	StreamingTunnelProfile                     = streamingtunnel.StreamingProfile
+	StreamingTunnelRouteFailureObserver        = streamingtunnel.RouteFailureObserver
+	StreamingTunnelRouteTelemetryObserver      = streamingtunnel.RouteTelemetryObserver
 	StreamingTunnelTunnelNetwork               = streamingtunnel.TunnelNetwork
 	StreamingTunnelTunnelNetworkConfig         = streamingtunnel.TunnelNetworkConfig
 	StreamingTunnelTunnelSender                = streamingtunnel.TunnelSender
@@ -281,6 +294,10 @@ const (
 	RouterPeerTransportVTLS                 = router.PeerTransportVTLS
 	RouterStreamProtocolNTCP2               = router.StreamProtocolNTCP2
 	RouterStreamProtocolVTLS                = router.StreamProtocolVTLS
+	RouterTransportNTCP2                    = router.TransportNTCP2
+	RouterTransportSSU2                     = router.TransportSSU2
+	RouterTransportVTLS                     = router.TransportVTLS
+	RouterTransportVQUIC                    = router.TransportVQUIC
 	RouterUDPProtocolSSU2                   = router.UDPProtocolSSU2
 	RouterUDPProtocolVQUIC                  = router.UDPProtocolVQUIC
 	VeilMaxSNISlots                         = veil.MaxSNISlots
@@ -548,6 +565,8 @@ var (
 	RouterRandomMessageID                       = router.RandomMessageID
 	RouterSSU2DirectPeerCapable                 = router.SSU2DirectPeerCapable
 	RouterSSU2PeerCapable                       = router.SSU2PeerCapable
+	RouterNewDomainRouteTable                   = router.NewDomainRouteTable
+	RouterNewRatchetReplyBarrier                = router.NewRatchetReplyBarrier
 	RouterSSU2PeerEndpointMatches               = router.SSU2PeerEndpointMatches
 	RouterVQUICPeerCapable                      = router.VQUICPeerCapable
 	RouterVQUICPeerCapableWithPolicy            = router.VQUICPeerCapableWithPolicy

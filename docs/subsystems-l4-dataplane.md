@@ -87,12 +87,16 @@ type PreparedRoute struct {
 	TunnelID       uint32
 	Circuit        dataplanetunnel.CircuitToken
 	Expires        uint64
+	PathExpires    uint64
 	LocalLeaseSet  []byte
 	LocalLeaseSet2 bool
+	Direct         bool
 }
 ```
 
-When an application sends a streaming packet or datagram to a remote destination hash, `PreparedRouteSender` (`SendTunnel` / `SendRatchetReply`) acquires `routesMu.RLock()` via `acquireRoute`, updates `route.used.Store(s.routeClock.Add(1))`, increments `route.active.Add(1)`, releases `routesMu.RUnlock()`, encrypts the I2CP-gzipped `I2NPData` message (bundling `LocalLeaseSet` as a second garlic clove when initiating a `NewSession` or before session confirmation), and injects the resulting `I2NPGarlic` block directly into `tunnels.SendBlockPrepared(ctx, route.Circuit, block)`.
+When an application sends a streaming packet or datagram to a remote destination hash, `PreparedRouteSender` (`SendTunnel` / `SendRatchetReply`) first awaits any peer-specific L4 `RatchetReplyBarrier` (released immediately on `ReleaseSensitive()` so teardown never deadlocks), acquires `routesMu.RLock()` via `acquireRoute`, updates `route.used.Store(s.routeClock.Add(1))`, increments `route.active.Add(1)`, releases `routesMu.RUnlock()`, encrypts the I2CP-gzipped `I2NPData` message via `RatchetManager.EncryptWithNewSessionPrefix` (atomically prepending a `DatabaseStore(LeaseSet2)` clove under the ratchet shard lock only when opening a `NewSession`, or bundling in-payload whenever the local `LeaseSet2` generation advanced), and injects the resulting `I2NPGarlic` block directly into `tunnels.SendBlockPrepared(ctx, route.Circuit, block)`. `PreparedRouteSender.UpdateLocalLeaseSet` atomically swaps the active local `LeaseSet2` snapshot (`localLeaseSetSnapshot{raw, leaseSet2, generation, expires}`) in place without disturbing established routes or streams, computing effective expiry from `min(route.PathExpires, snap.expires)`.
+
+- **Cross-Network `DomainRouteTable` (`domain_route_table.go`)**: When a destination belongs to a `MigrationDomain`, a bounded L4 `DomainRouteTable` (`SendTunnel`) sits below a single shared `TunnelNetwork` and routes each `(remote, delivery.PinnedNetwork)` directly to the active member network's `*PreparedRouteSender` (or to the pinned member when `PinnedNetwork` is set), exposing `InstallSlot`, `SetActiveNetwork`, `ActiveNetwork`, `HasSlot`, `RetireRemoteSlot`, `RetireSlot`, and `RetireAll` plus non-blocking `OnSendFailure` hooks. `DestinationSession` supports `ExternalStreaming`, `NetworkName`, and `BeforeRelease` so domain members share one streaming owner cleanly.
 
 ### 2.2 Bounded Subscriptions & Bandwidth Limiting (`destination.go`, `destination_bandwidth.go`)
 
@@ -101,7 +105,9 @@ When an application sends a streaming packet or datagram to a remote destination
 
 ---
 
-## 3. Transport Managers (`NTCP2Manager` & `SSU2Manager`)
+## 3. Transport Managers, Socket Runtime & Multiplexing (`NTCP2`, `SSU2`, `VTLS`, `VQUIC`)
+
+All four transport managers (`NTCP2Manager`, `SSU2Manager`, `VTLSManager`, `VQUICManager`) implement `SessionResetter` (`ResetSessions()`), which drops stale peer connections and outbound sessions without closing listening sockets during OS network transitions. `NativeSocketRuntime` accepts an optional `SocketControl` callback wired into TCP listeners/dialers, UDP listeners, and outbound-only `ConnectedUDPSocket` (`DialUDPWithContext` with socket-owned dial cancellation and `DropAllPeers()`). `SharedPortMux` (TCP and UDP) uses deterministic `FallbackPriority` tie-breaking so an explicit `FallbackAddr` beats auto-pinned defaults regardless of registration order, and `transport_inspection.go` defines `TransportKind` (`ntcp2`, `ssu2`, `vtls`, `vquic`) and `TransportAddr`.
 
 ### 3.1 `NTCP2Manager` (`ntcp2_manager.go`)
 
@@ -157,9 +163,11 @@ To prevent lock contention when a destination communicates with many concurrent 
 - Inbound `ExistingSession` decryption (`Open`) must look up the 8-byte session tag before the sender's identity is known. Each shard notifies the parent `garlic.RatchetManager` of newly derived and retired tags through the `garlicecies.TagObserver` interface (`TagAdded`, `TagRemoved`), maintaining a 64-way sharded `tagShards [64]ratchetTagShard` (`map[[8]byte]uint16`, indexed by `tag[0] & 63`) that routes 8-byte tags directly to their owning shard.
 - Packets without an indexed tag are New Session candidates. They route by the decoded X25519 ephemeral key (`garlicecies.NewSessionKey`), not by raw bytes, so every Elligator2 encoding of one key reaches the same shard and its replay cache.
 
-### 5.2 Tunnel-Backed Streaming Engine (`dataplane/internal/streaming/tunnel/tunnel.go`)
+### 5.2 Tunnel-Backed Streaming Engine (`dataplane/internal/streaming/tunnel/tunnel.go`, `multileg.go`)
 
-`TunnelNetwork` bridges `DestinationSession` garlic delivery to standard `net.Conn` and `net.Listener` interfaces:
+`TunnelNetwork` bridges `DestinationSession` (or `DomainRouteTable`) garlic delivery to standard `net.Conn` and `net.Listener` interfaces:
 
-- **Connection Table**: Demultiplexes inbound `ProtocolStreaming (6)` packets by `(localPort, remotePort, ReceiveStreamID, SendStreamID)`.
-- **Per-Connection Event Loop (`tunnelConn.maintain`)**: Each active `tunnelConn` runs a single event loop coordinating application `Write` buffers, `sendSchedule` (pacing min-heap), `retrySchedule` (RTO retransmission min-heap), `ackHoldInterval` (`50ms` delayed ACK timer), and `Close` / `Reset` transitions.
+- **Connection Table**: Demultiplexes inbound `ProtocolStreaming (6)` packets by `(localPort, remotePort, ReceiveStreamID, SendStreamID)` and tags deliveries with `Delivery.InboundNetwork`. When an inbound `SYN` arrives, `InboundHandshakeObserver.PrepareInboundHandshake(ctx, remote, inboundNetwork)` ensures the responder replies over the arrival network.
+- **Single-Connection Multi-Leg Dialing (`MultiLegDialer`, `DialPinned`)**: `dialMultiLeg` schedules `MultiLegPlan` offset groups over a single `tunnelConn` and `localID` (with optional `FastFailAdvance`), so simultaneous legs across a `MigrationDomain` deduplicate naturally on the responder. `DialPinned` pins a connection to one network so domain migrations never switch it.
+- **Live Migration, Softening & Abortive Reset**: `NotifyPathMigrated(remote, newNetwork, newPath)` updates live `ConnectionState()` (`network`, `path`, `migrations`), softens RTO backoff (`SoftenForMigration()`), and enters a short migration grace window before reporting route silence. `(*tunnelConn).Reset()` transmits `FlagReset` immediately and wakes blocked readers/writers with `ErrTunnelReset` (mapped to `ivnp.ErrStreamReset` at L8).
+- **Per-Connection Event Loop (`tunnelConn.maintain`)**: Each active `tunnelConn` runs a single event loop coordinating application `Write` buffers, `sendSchedule` (pacing min-heap), `retrySchedule` (RTO retransmission min-heap), `ackHoldInterval` (`50ms` delayed ACK timer), packet/RTT telemetry reporting (`RouteTelemetryObserver` + `observability.Registry`), and `Close` / `Reset` transitions.
