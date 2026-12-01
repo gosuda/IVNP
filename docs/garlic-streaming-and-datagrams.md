@@ -57,6 +57,9 @@ A subtle vulnerability in naive ECIES implementations occurs if an unauthenticat
 3. **Inbound Reply Ordering Gate (`ReserveInboundReply` / `ReserveRatchetReply`)**:
    - When an inbound NS commits and requires a `NewSessionReply`, `ReserveInboundReply` installs a reservation gate (`ratchetReplyHoldTimeout = 5s`).
    - Any concurrent outbound application packets for that peer wait on `gate.done` until the NSR frame has been dispatched (`ReleaseRatchetReply: true`), guaranteeing that the remote initiator receives the NSR handshake completion before receiving `ExistingSession` tags derived from it.
+4. **Simultaneous `NewSession` Glare Convergence**:
+   - When two destinations with no active session send `NewSession` packets to each other concurrently, both peers commit a responder session before either `NewSessionReply` arrives.
+   - `RatchetManager` tracks monotonic per-shard sequence numbers on pending initiators and committed sessions. In `receiveReplyLocked`, if a live responder session for the same peer was committed after the local `NewSession` was created, the peer retains that responder session whenever it is already confirmed or whenever `bytes.Compare(localOwnerHash, remotePeerHash) > 0`; otherwise the initiator session replaces it and sends the confirmation reply. Both peers deterministically converge on the same tag set instead of diverging onto disjoint sessions.
 
 ### 1.4 Symmetric & DH Ratchets and Single-Use Tag Consumption (`ratchet.go`, `ratchet_window.go`)
 

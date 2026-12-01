@@ -210,8 +210,10 @@ type session struct {
 	inbound    *tagSet
 	forwardDH  dhRatchet
 	reverseDH  dhRatchet
+	seq        uint64
 	created    uint64
 	expires    uint64
+	initiator  bool
 	confirmed  bool
 	terminated bool
 }
@@ -255,6 +257,7 @@ func (k nextKey) appendTo(dst []byte) int {
 type pendingInitiator struct {
 	handshake *Initiator
 	peer      foundation.Hash
+	seq       uint64
 	expires   uint64
 }
 
@@ -312,6 +315,8 @@ type RatchetManager struct {
 	newSessionReplies uint64
 	// +checklocks:mu
 	existingSessions uint64
+	// +checklocks:mu
+	sessionSeq uint64
 	// +checklocks:mu
 	nextExpiry uint64
 	// +checklocks:mu
@@ -466,6 +471,8 @@ func (m *RatchetManager) CommitNewSession(candidate *NewSessionCandidate, peer f
 		return NewSessionRetained, nil
 	}
 	session.peer = peer
+	m.sessionSeq++
+	session.seq = m.sessionSeq
 	if err = m.installSessionLocked(session, now); err != nil {
 		releaseSession(session)
 		return newSessionCommitInvalid, err
@@ -676,7 +683,8 @@ func (m *RatchetManager) encryptNewLocked(dst []byte, peer foundation.Hash, remo
 		initiator.ReleaseSensitive()
 		return nil, ErrRatchet
 	}
-	m.addPendingTagLocked(tag, pendingInitiator{handshake: initiator, peer: peer, expires: now + m.config.ReplayLifetime})
+	m.sessionSeq++
+	m.addPendingTagLocked(tag, pendingInitiator{handshake: initiator, peer: peer, seq: m.sessionSeq, expires: now + m.config.ReplayLifetime})
 	if m.metrics != nil {
 		m.metrics.IncGarlicECIESNewSessionSent()
 	}
@@ -922,6 +930,19 @@ func (m *RatchetManager) receiveReplyLocked(dst, packet []byte, tag [ratchetTagL
 		return RatchetResult{}, err
 	}
 	s.confirmed = true
+	s.initiator = true
+	// Simultaneous New Session glare: if a responder session for pending.peer
+	// was committed after we sent this New Session, both sides would otherwise
+	// overwrite their responder session with their own initiator session and
+	// diverge onto disjoint tag sets. Keep an already-confirmed responder
+	// session, or deterministically let the lexicographically smaller local
+	// destination hash win with its initiator session.
+	if old := m.sessions[pending.peer]; old != nil && !old.terminated && old.expires >= now && !old.initiator && old.seq > pending.seq {
+		if old.confirmed || bytes.Compare(m.owner[:], pending.peer[:]) > 0 {
+			releaseSession(s)
+			return RatchetResult{Payload: payload, Peer: pending.peer, NewSession: true}, nil
+		}
+	}
 	if err = m.installSessionLocked(s, now); err != nil {
 		releaseSession(s)
 		return RatchetResult{}, err

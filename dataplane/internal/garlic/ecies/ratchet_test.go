@@ -1117,3 +1117,188 @@ func TestRatchetNewSessionCommitIsAtomicAfterReplyFailure(t *testing.T) {
 	}
 	result.Candidate.Discard()
 }
+
+func TestRatchetSimultaneousNewSessionConverges(t *testing.T) {
+	checkBidirectional := func(t *testing.T, a, b *RatchetManager, aPeer, bPeer foundation.Hash, now uint64) {
+		t.Helper()
+		aPub := ratchetPublic(t, a)
+		bPub := ratchetPublic(t, b)
+
+		pktAB, err := a.Encrypt(make([]byte, 2048), bPeer, bPub, 4, clove("a-to-b"), now)
+		if err != nil {
+			t.Fatalf("a->b encrypt: %v", err)
+		}
+		gotB, err := b.Receive(make([]byte, 2048), make([]byte, 2048), pktAB, now)
+		if err != nil {
+			t.Fatalf("a->b receive failed (split-brain): %v", err)
+		}
+		if gotB.NewSession || string(gotB.Payload) != string(clove("a-to-b")) {
+			t.Fatalf("a->b unexpected result: new=%v payload=%q", gotB.NewSession, gotB.Payload)
+		}
+
+		pktBA, err := b.Encrypt(make([]byte, 2048), aPeer, aPub, 4, clove("b-to-a"), now)
+		if err != nil {
+			t.Fatalf("b->a encrypt: %v", err)
+		}
+		gotA, err := a.Receive(make([]byte, 2048), make([]byte, 2048), pktBA, now)
+		if err != nil {
+			t.Fatalf("b->a receive failed (split-brain): %v", err)
+		}
+		if gotA.NewSession || string(gotA.Payload) != string(clove("b-to-a")) {
+			t.Fatalf("b->a unexpected result: new=%v payload=%q", gotA.NewSession, gotA.Payload)
+		}
+	}
+
+	for _, reverseOrder := range []bool{false, true} {
+		name := "symmetric_glare"
+		if reverseOrder {
+			name = "symmetric_glare_reversed_nsr"
+		}
+		t.Run(name, func(t *testing.T) {
+			a, b, aPeer, bPeer, now := ratchetPair(t)
+			defer a.ReleaseSensitive()
+			defer b.ReleaseSensitive()
+
+			nsA, err := a.Encrypt(make([]byte, 2048), bPeer, ratchetPublic(t, b), 4, clove("syn-a"), now)
+			if err != nil {
+				t.Fatalf("a NS: %v", err)
+			}
+			nsB, err := b.Encrypt(make([]byte, 2048), aPeer, ratchetPublic(t, a), 4, clove("syn-b"), now)
+			if err != nil {
+				t.Fatalf("b NS: %v", err)
+			}
+
+			gotAtB, err := b.Receive(make([]byte, 2048), make([]byte, 2048), nsA, now)
+			if err != nil || !gotAtB.NewSession || gotAtB.Candidate == nil {
+				t.Fatalf("b receive NS_A = %#v, %v", gotAtB, err)
+			}
+			if commit, cErr := b.CommitNewSession(gotAtB.Candidate, aPeer, now); cErr != nil || commit != NewSessionInstalled {
+				t.Fatalf("b CommitNewSession = %v, %v", commit, cErr)
+			}
+
+			gotAtA, err := a.Receive(make([]byte, 2048), make([]byte, 2048), nsB, now)
+			if err != nil || !gotAtA.NewSession || gotAtA.Candidate == nil {
+				t.Fatalf("a receive NS_B = %#v, %v", gotAtA, err)
+			}
+			if commit, cErr := a.CommitNewSession(gotAtA.Candidate, bPeer, now); cErr != nil || commit != NewSessionInstalled {
+				t.Fatalf("a CommitNewSession = %v, %v", commit, cErr)
+			}
+
+			var resA, resB RatchetResult
+			if !reverseOrder {
+				resA, err = a.Receive(make([]byte, 2048), make([]byte, 2048), gotAtB.Reply, now)
+				if err != nil {
+					t.Fatalf("a receive NSR_B: %v", err)
+				}
+				resB, err = b.Receive(make([]byte, 2048), make([]byte, 2048), gotAtA.Reply, now)
+				if err != nil {
+					t.Fatalf("b receive NSR_A: %v", err)
+				}
+			} else {
+				resB, err = b.Receive(make([]byte, 2048), make([]byte, 2048), gotAtA.Reply, now)
+				if err != nil {
+					t.Fatalf("b receive NSR_A: %v", err)
+				}
+				resA, err = a.Receive(make([]byte, 2048), make([]byte, 2048), gotAtB.Reply, now)
+				if err != nil {
+					t.Fatalf("a receive NSR_B: %v", err)
+				}
+			}
+			if resA.ReplyRequested == resB.ReplyRequested {
+				t.Fatalf("glare must select exactly one initiator confirmation: a.ReplyRequested=%v b.ReplyRequested=%v", resA.ReplyRequested, resB.ReplyRequested)
+			}
+			checkBidirectional(t, a, b, aPeer, bPeer, now+10)
+		})
+	}
+
+	t.Run("symmetric_glare_winner_confirms_before_loser_nsr", func(t *testing.T) {
+		a, b, aPeer, bPeer, now := ratchetPair(t)
+		defer a.ReleaseSensitive()
+		defer b.ReleaseSensitive()
+		// Order so winner has the smaller hash.
+		winner, loser := a, b
+		winnerHash, loserHash := aPeer, bPeer
+		if string(aPeer[:]) > string(bPeer[:]) {
+			winner, loser = b, a
+			winnerHash, loserHash = bPeer, aPeer
+		}
+
+		nsW, err := winner.Encrypt(make([]byte, 2048), loserHash, ratchetPublic(t, loser), 4, clove("syn-w"), now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		nsL, err := loser.Encrypt(make([]byte, 2048), winnerHash, ratchetPublic(t, winner), 4, clove("syn-l"), now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		gotAtL, err := loser.Receive(make([]byte, 2048), make([]byte, 2048), nsW, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := loser.CommitNewSession(gotAtL.Candidate, winnerHash, now); err != nil {
+			t.Fatal(err)
+		}
+		gotAtW, err := winner.Receive(make([]byte, 2048), make([]byte, 2048), nsL, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := winner.CommitNewSession(gotAtW.Candidate, loserHash, now); err != nil {
+			t.Fatal(err)
+		}
+
+		// Winner receives NSR first and immediately sends an ExistingSession confirmation.
+		if _, err := winner.Receive(make([]byte, 2048), make([]byte, 2048), gotAtL.Reply, now); err != nil {
+			t.Fatal(err)
+		}
+		confirm, err := winner.EncryptExisting(make([]byte, 2048), loserHash, nil, RatchetOptions{}, now+1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := loser.Receive(make([]byte, 2048), make([]byte, 2048), confirm, now+1); err != nil {
+			t.Fatalf("loser receive winner confirm: %v", err)
+		}
+		// Loser's delayed NSR arrives after winner already confirmed; loser must retain winner's session.
+		resL, err := loser.Receive(make([]byte, 2048), make([]byte, 2048), gotAtW.Reply, now+2)
+		if err != nil {
+			t.Fatalf("loser receive delayed NSR: %v", err)
+		}
+		if resL.ReplyRequested {
+			t.Fatal("loser must not request reply on discarded session")
+		}
+		checkBidirectional(t, winner, loser, winnerHash, loserHash, now+10)
+	})
+
+	t.Run("asymmetric_nsr_before_peer_ns", func(t *testing.T) {
+		a, b, aPeer, bPeer, now := ratchetPair(t)
+		defer a.ReleaseSensitive()
+		defer b.ReleaseSensitive()
+
+		nsA, err := a.Encrypt(make([]byte, 2048), bPeer, ratchetPublic(t, b), 4, clove("syn-a"), now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		nsB, err := b.Encrypt(make([]byte, 2048), aPeer, ratchetPublic(t, a), 4, clove("syn-b"), now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Only A receives NS_B first and replies; B receives NSR_A before NS_A arrives.
+		gotAtA, err := a.Receive(make([]byte, 2048), make([]byte, 2048), nsB, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.CommitNewSession(gotAtA.Candidate, bPeer, now); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := b.Receive(make([]byte, 2048), make([]byte, 2048), gotAtA.Reply, now); err != nil {
+			t.Fatal(err)
+		}
+		gotAtB, err := b.Receive(make([]byte, 2048), make([]byte, 2048), nsA, now+1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if commit, cErr := b.CommitNewSession(gotAtB.Candidate, aPeer, now+1); cErr != nil || commit != NewSessionRetained {
+			t.Fatalf("b late NS commit = %v, %v, want NewSessionRetained", commit, cErr)
+		}
+		checkBidirectional(t, a, b, aPeer, bPeer, now+10)
+	})
+}

@@ -2,6 +2,13 @@
 
 This file records the observable changes of each `IVNP` release. The release workflow [`.github/workflows/release.yml`](.github/workflows/release.yml) publishes curated notes from `docs/releases/<tag>.md` when present and otherwise extracts the matching section from this file. A tag containing a hyphen (such as `v0.8.1-rc.1`) publishes a pre-release.
 
+## [v0.10.3] - 2026-12-01
+
+This patch release fixes a simultaneous ECIES `NewSession` glare split-brain deadlock where two destinations dialing each other concurrently on a cold ratchet session could each overwrite their responder session with their own initiator session, leaving both peers on disjoint tag sets until idle session expiry.
+
+### Data Plane Reliability
+- **Deterministic simultaneous `NewSession` glare convergence (`dataplane/internal/garlic/ecies/ratchet.go`)**: Tracked monotonic per-shard sequence numbers and session initiator role on `RatchetManager`. When `receiveReplyLocked` receives a `NewSessionReply` for a peer that already has a live responder session committed after the local `NewSession` was created, the peer retains the responder session if it is already confirmed or if `bytes.Compare(localOwner, peer) > 0`, and otherwise installs the initiator session and sends confirmation. Both peers converge on a single shared session across all arrival orderings.
+
 ## [v0.10.2] - 2026-12-01
 
 This patch release fixes an excessive reseed polling loop on small overlays (`< 150` usable peers, such as `netId = 105`) where successful reseed fetches reset `reseedNext` to zero and caused maintenance ticks to re-fetch `/i2pseeds.su3` roughly once per second.
