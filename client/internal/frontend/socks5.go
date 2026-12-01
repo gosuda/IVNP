@@ -13,6 +13,15 @@ import (
 
 const defaultSOCKS5Address = "127.0.0.1:4447"
 
+var (
+	socks5AuthOK     = [2]byte{5, 0}
+	socks5AuthReject = [2]byte{5, 0xff}
+	socks5ReplyOK    = [10]byte{5, 0, 0, 1, 0, 0, 0, 0, 0, 0}
+	socks5ReplyHost  = [10]byte{5, 4, 0, 1, 0, 0, 0, 0, 0, 0}
+	socks5ReplyCmd   = [10]byte{5, 7, 0, 1, 0, 0, 0, 0, 0, 0}
+	socks5ReplyAddr  = [10]byte{5, 8, 0, 1, 0, 0, 0, 0, 0, 0}
+)
+
 // SOCKS5Config configures the local SOCKS5 proxy listener.
 type SOCKS5Config struct {
 	Network           stream.StreamNetwork
@@ -125,73 +134,95 @@ func (p *SOCKS5Proxy) serveConnection(connection net.Conn) {
 		}
 	}()
 	defer connection.Close()
+	outbound, leftReader, ok := p.negotiateSOCKS5(connection)
+	if !ok {
+		return
+	}
+	defer outbound.Close()
+	stop := context.AfterFunc(p.server.runningContext(), func() { _ = outbound.Close() })
+	defer stop()
+	relayConnections(connection, outbound, leftReader)
+}
+
+func (p *SOCKS5Proxy) negotiateSOCKS5(connection net.Conn) (net.Conn, io.Reader, bool) {
 	if err := connection.SetDeadline(time.Now().Add(p.config.HandshakeTimeout)); err != nil {
-		return
+		return nil, nil, false
 	}
-	reader := bufio.NewReader(connection)
-	var greeting [2]byte
-	if _, err := io.ReadFull(reader, greeting[:]); err != nil || greeting[0] != 5 || greeting[1] == 0 || int(greeting[1])+2 > p.config.MaxHandshakeBytes {
-		return
+	reader := acquireProxyReader(connection)
+	defer releaseProxyReader(reader)
+
+	var scratch [256]byte
+	greeting, err := reader.Peek(2)
+	if err != nil || greeting[0] != 5 || greeting[1] == 0 || int(greeting[1])+2 > p.config.MaxHandshakeBytes {
+		return nil, nil, false
 	}
-	methods := make([]byte, greeting[1])
-	if _, err := io.ReadFull(reader, methods); err != nil {
-		return
+	nMethods := int(greeting[1])
+	_, _ = reader.Discard(2)
+	peekedMethods, err := reader.Peek(nMethods)
+	if err != nil {
+		return nil, nil, false
 	}
 	noAuth := false
-	for _, method := range methods {
-		noAuth = noAuth || method == 0
+	for _, method := range peekedMethods {
+		if method == 0 {
+			noAuth = true
+			break
+		}
 	}
+	_, _ = reader.Discard(nMethods)
 	if !noAuth {
-		_, _ = connection.Write([]byte{5, 0xff})
-		return
+		_, _ = connection.Write(socks5AuthReject[:])
+		return nil, nil, false
 	}
-	if _, err := connection.Write([]byte{5, 0}); err != nil {
-		return
+	if _, err := connection.Write(socks5AuthOK[:]); err != nil {
+		return nil, nil, false
 	}
 
-	var request [4]byte
-	if _, err := io.ReadFull(reader, request[:]); err != nil || request[0] != 5 || request[2] != 0 {
-		return
+	reqHeader, err := reader.Peek(4)
+	if err != nil || reqHeader[0] != 5 || reqHeader[2] != 0 {
+		return nil, nil, false
 	}
-	if request[1] != 1 {
+	cmd := reqHeader[1]
+	addrType := reqHeader[3]
+	_, _ = reader.Discard(4)
+	if cmd != 1 {
 		p.reply(connection, 7)
-		return
+		return nil, nil, false
 	}
-	if request[3] != 3 {
+	if addrType != 3 {
 		p.reply(connection, 8)
-		return
+		return nil, nil, false
 	}
-	var length [1]byte
-	if _, err := io.ReadFull(reader, length[:]); err != nil || int(length[0])+7 > p.config.MaxHandshakeBytes || length[0] == 0 {
-		return
+	hostLenByte, err := reader.ReadByte()
+	if err != nil || int(hostLenByte)+7 > p.config.MaxHandshakeBytes || hostLenByte == 0 {
+		return nil, nil, false
 	}
-	host := make([]byte, length[0])
-	if _, err := io.ReadFull(reader, host); err != nil {
-		return
+	hostLen := int(hostLenByte)
+	hostAndPort, err := reader.Peek(hostLen + 2)
+	if err != nil {
+		return nil, nil, false
 	}
-	var portBytes [2]byte
-	if _, err := io.ReadFull(reader, portBytes[:]); err != nil {
-		return
-	}
-	port := uint16(portBytes[0])<<8 | uint16(portBytes[1])
-	address, err := targetAddress(string(host), port)
+	copy(scratch[:hostLen], hostAndPort[:hostLen])
+	port := uint16(hostAndPort[hostLen])<<8 | uint16(hostAndPort[hostLen+1])
+	_, _ = reader.Discard(hostLen + 2)
+	address, err := targetAddressBytes(scratch[:hostLen], port)
 	if err != nil {
 		p.reply(connection, 4)
-		return
+		return nil, nil, false
 	}
 
 	ctx, cancel := context.WithTimeout(p.server.runningContext(), p.config.DialTimeout)
 	defer cancel()
 	if err := connection.SetReadDeadline(time.Now().Add(p.config.DialTimeout)); err != nil {
-		return
+		return nil, nil, false
 	}
 	watchDone := make(chan struct{})
-	go func() {
+	go func(r *bufio.Reader) {
 		defer close(watchDone)
-		if _, err := reader.Peek(1); err != nil {
+		if _, err := r.Peek(1); err != nil {
 			cancel()
 		}
-	}()
+	}(reader)
 	outbound, err := p.config.Network.DialI2P(ctx, address)
 	_ = connection.SetReadDeadline(time.Now())
 	<-watchDone
@@ -199,23 +230,35 @@ func (p *SOCKS5Proxy) serveConnection(connection net.Conn) {
 		if outbound != nil {
 			_ = outbound.Close()
 		}
-		return
+		return nil, nil, false
 	}
 	if err != nil {
 		p.reply(connection, 4)
-		return
+		return nil, nil, false
 	}
-	defer outbound.Close()
-	stop := context.AfterFunc(p.server.runningContext(), func() { _ = outbound.Close() })
-	defer stop()
 	if !p.reply(connection, 0) {
-		return
+		_ = outbound.Close()
+		return nil, nil, false
 	}
-	relayConnections(connection, outbound, reader)
+	return outbound, detachReader(connection, reader), true
 }
 
 func (p *SOCKS5Proxy) reply(connection net.Conn, code byte) bool {
-	if _, err := connection.Write([]byte{5, code, 0, 1, 0, 0, 0, 0, 0, 0}); err != nil {
+	var frame []byte
+	switch code {
+	case 0:
+		frame = socks5ReplyOK[:]
+	case 4:
+		frame = socks5ReplyHost[:]
+	case 7:
+		frame = socks5ReplyCmd[:]
+	case 8:
+		frame = socks5ReplyAddr[:]
+	default:
+		buf := [10]byte{5, code, 0, 1, 0, 0, 0, 0, 0, 0}
+		frame = buf[:]
+	}
+	if _, err := connection.Write(frame); err != nil {
 		return false
 	}
 	return connection.SetDeadline(time.Time{}) == nil

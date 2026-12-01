@@ -46,6 +46,9 @@ func (s *samSession) acceptAttachment(ctx context.Context) (net.Conn, error) {
 		if s.ctx.Err() != nil {
 			return
 		}
+		if s.acceptRequests == nil {
+			s.acceptRequests = make(chan acceptRequest, s.server.config.SessionQueue)
+		}
 		s.acceptIncoming = make(chan acceptResult, 1)
 		s.acceptDone = make(chan struct{})
 		s.wg.Add(2)
@@ -114,12 +117,41 @@ func (s *samSession) acceptIncomingLoop(listener net.Listener, incoming chan<- a
 	}
 }
 
+type acceptRing struct {
+	buf   []acceptRequest
+	head  int
+	count int
+}
+
+func newAcceptRing(capacity int) acceptRing {
+	return acceptRing{buf: make([]acceptRequest, max(1, capacity))}
+}
+
+func (r *acceptRing) len() int   { return r.count }
+func (r *acceptRing) full() bool { return r.count == len(r.buf) }
+
+func (r *acceptRing) peek() acceptRequest { return r.buf[r.head] }
+
+func (r *acceptRing) push(request acceptRequest) {
+	tail := (r.head + r.count) % len(r.buf)
+	r.buf[tail] = request
+	r.count++
+}
+
+func (r *acceptRing) pop() acceptRequest {
+	request := r.buf[r.head]
+	r.buf[r.head] = acceptRequest{}
+	r.head = (r.head + 1) % len(r.buf)
+	r.count--
+	return request
+}
+
 // acceptLoop independently accepts inbound streams and assigns each stream to
 // the oldest attachment whose context is still live. Cancellation therefore
 // cannot leave a dead attachment at the head or consume the next stream.
 func (s *samSession) acceptLoop(listener net.Listener, incoming <-chan acceptResult, acceptDone chan struct{}) {
 	defer s.wg.Done()
-	pending := make([]acceptRequest, 0, s.server.config.SessionQueue)
+	pending := newAcceptRing(s.server.config.SessionQueue)
 	var held acceptResult
 	haveHeld := false
 	var terminalErr error
@@ -130,6 +162,7 @@ func (s *samSession) acceptLoop(listener net.Listener, incoming <-chan acceptRes
 		if terminalErr == nil {
 			terminalErr = net.ErrClosed
 		}
+		clear(pending.buf)
 		s.setAcceptErr(terminalErr)
 		close(acceptDone)
 		_ = listener.Close()
@@ -138,17 +171,16 @@ func (s *samSession) acceptLoop(listener net.Listener, incoming <-chan acceptRes
 		}
 	}()
 	for {
-		for len(pending) != 0 && pending[0].ctx.Err() != nil {
+		for pending.len() != 0 && pending.peek().ctx.Err() != nil {
 			s.acceptCancellations.Add(1)
-			pending = pending[1:]
+			_ = pending.pop()
 		}
 		if haveHeld && held.err != nil {
 			terminalErr = held.err
 			return
 		}
-		if haveHeld && len(pending) != 0 {
-			request := pending[0]
-			pending = pending[1:]
+		if haveHeld && pending.len() != 0 {
+			request := pending.pop()
 			select {
 			case request.result <- held:
 				haveHeld = false
@@ -162,22 +194,26 @@ func (s *samSession) acceptLoop(listener net.Listener, incoming <-chan acceptRes
 			}
 			continue
 		}
-		if len(pending) == 0 {
+		if pending.len() == 0 {
 			select {
 			case request := <-s.acceptRequests:
-				pending = append(pending, request)
+				pending.push(request)
 			case <-s.ctx.Done():
 				terminalErr = net.ErrClosed
 				return
 			}
 			continue
 		}
+		requests := s.acceptRequests
+		if pending.full() {
+			requests = nil
+		}
 		select {
-		case request := <-s.acceptRequests:
-			pending = append(pending, request)
-		case <-pending[0].ctx.Done():
+		case request := <-requests:
+			pending.push(request)
+		case <-pending.peek().ctx.Done():
 			s.acceptCancellations.Add(1)
-			pending = pending[1:]
+			_ = pending.pop()
 		case result, ok := <-incoming:
 			if !ok {
 				terminalErr = net.ErrClosed

@@ -46,27 +46,7 @@ func BuildSU3(peers []PeerRecord, signerID string, privKey *rsa.PrivateKey, now 
 		return nil, ErrInvalidSignerID
 	}
 
-	// 1. Build ZIP archive of routerInfos
-	var zipBuf bytes.Buffer
-	zipWriter := zip.NewWriter(&zipBuf)
-
-	for _, p := range peers {
-		b64Hash := base64.RawURLEncoding.EncodeToString(p.Hash[:])
-		fileName := fmt.Sprintf("routerInfo-%s.dat", b64Hash)
-		w, err := zipWriter.Create(fileName)
-		if err != nil {
-			return nil, err
-		}
-		if _, err := w.Write(p.Raw); err != nil {
-			return nil, err
-		}
-	}
-	if err := zipWriter.Close(); err != nil {
-		return nil, err
-	}
-	zipPayload := zipBuf.Bytes()
-
-	// 2. Format 16-byte version string
+	// 1. Format 16-byte version string.
 	verStr := now.UTC().Format("2006010215040500")
 	if len(verStr) < su3MinimumVersion {
 		verStr = fmt.Sprintf("%-16s", verStr)
@@ -74,34 +54,67 @@ func BuildSU3(peers []PeerRecord, signerID string, privKey *rsa.PrivateKey, now 
 	versionBytes := []byte(verStr[:su3MinimumVersion])
 	signerBytes := []byte(signerID)
 
-	// 3. Construct 40-byte SU3 header
-	header := make([]byte, su3HeaderLen)
+	// 2. Pre-size a single buffer for Header + Version + Signer + ZIP + Signature.
+	rawTotal := 0
+	for i := range peers {
+		rawTotal += len(peers[i].Raw)
+	}
+	estCap := su3HeaderLen + len(versionBytes) + len(signerBytes) + rawTotal + len(peers)*128 + 256 + su3RSASignatureLen
+	buf := bytes.NewBuffer(make([]byte, 0, estCap))
+
+	// 3. Write 40-byte SU3 header (content length patched after ZIP closes) + Version + Signer.
+	var header [su3HeaderLen]byte
 	copy(header[:7], []byte{'I', '2', 'P', 's', 'u', '3', 0})
 	header[7] = 0 // file version
 	binary.BigEndian.PutUint16(header[8:10], uint16(foundation.SigningRSASHA512_4096))
 	binary.BigEndian.PutUint16(header[10:12], su3RSASignatureLen)
 	header[13] = byte(len(versionBytes))
 	header[15] = byte(len(signerBytes))
-	binary.BigEndian.PutUint64(header[16:24], uint64(len(zipPayload)))
 	header[25] = su3FileTypeZIP
 	header[27] = su3ContentTypeReseed
 
-	// 4. Concatenate signed portion: Header + Version + Signer + Content
-	signedPortion := bytes.NewBuffer(make([]byte, 0, su3HeaderLen+len(versionBytes)+len(signerBytes)+len(zipPayload)+su3RSASignatureLen))
-	signedPortion.Write(header)
-	signedPortion.Write(versionBytes)
-	signedPortion.Write(signerBytes)
-	signedPortion.Write(zipPayload)
+	buf.Write(header[:])
+	buf.Write(versionBytes)
+	buf.Write(signerBytes)
+	zipStart := buf.Len()
 
-	// 5. Sign with RSA-4096 PKCS#1 v1.5 (NONEwithRSA style matching Java I2P / IVNP)
-	digest := sha512.Sum512(signedPortion.Bytes())
+	// 4. Stream ZIP archive of routerInfos directly after the SU3 preamble.
+	zipWriter := zip.NewWriter(buf)
+	const (
+		riPrefix = "routerInfo-"
+		riSuffix = ".dat"
+		riB64Len = 43 // base64.RawURLEncoding.EncodedLen(foundation.HashLength)
+	)
+	var nameBuf [len(riPrefix) + riB64Len + len(riSuffix)]byte
+	copy(nameBuf[:], riPrefix)
+	copy(nameBuf[len(riPrefix)+riB64Len:], riSuffix)
+	for i := range peers {
+		base64.RawURLEncoding.Encode(nameBuf[len(riPrefix):len(riPrefix)+riB64Len], peers[i].Hash[:])
+		w, err := zipWriter.Create(string(nameBuf[:]))
+		if err != nil {
+			return nil, err
+		}
+		if _, err := w.Write(peers[i].Raw); err != nil {
+			return nil, err
+		}
+	}
+	if err := zipWriter.Close(); err != nil {
+		return nil, err
+	}
+
+	// 5. Patch ZIP content length in place at header offset 16:24.
+	zipLen := buf.Len() - zipStart
+	binary.BigEndian.PutUint64(buf.Bytes()[16:24], uint64(zipLen))
+
+	// 6. Sign with RSA-4096 PKCS#1 v1.5 (NONEwithRSA style matching Java I2P / IVNP).
+	digest := sha512.Sum512(buf.Bytes())
 	signature, err := rsa.SignPKCS1v15(rand.Reader, privKey, crypto.Hash(0), digest[:])
 	if err != nil {
 		return nil, fmt.Errorf("packager: rsa sign: %w", err)
 	}
 
-	signedPortion.Write(signature)
-	return signedPortion.Bytes(), nil
+	buf.Write(signature)
+	return buf.Bytes(), nil
 }
 
 // CalculatePackageStats computes distribution, reachability, dual-stack, availability,

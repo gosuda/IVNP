@@ -1,13 +1,15 @@
 package ivnp
 
 import (
+	"cmp"
 	"context"
 	"crypto/ed25519"
 	"errors"
 	"io"
 	"net"
 	"os"
-	"sort"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -81,12 +83,59 @@ func (d *Destination) explicitNetworkName(network string) (string, bool) {
 	return "", false
 }
 
-func (d *Destination) boundNetworkSet() map[string]struct{} {
-	set := make(map[string]struct{}, len(d.nets))
-	for _, name := range d.nets {
-		set[name] = struct{}{}
+func validateDialPolicyWithBound(field string, policy DialPolicy, isBound func(string) bool) error {
+	if policy.Strategy > DialSequential {
+		return invalidConfig(field + ".Strategy")
 	}
-	return set
+	if policy.FallbackDelay < 0 {
+		return invalidConfig(field + ".FallbackDelay")
+	}
+	if policy.Advance > DialAdvanceFastFail {
+		return invalidConfig(field + ".Advance")
+	}
+	if len(policy.Legs) == 0 {
+		if policy.Advance != DialAdvanceTimer {
+			return invalidConfig(field + ".Advance")
+		}
+		return nil
+	}
+	if policy.Strategy != DialHappyEyeballs {
+		return invalidConfig(field + ".Strategy")
+	}
+	if policy.FallbackDelay != 0 {
+		return invalidConfig(field + ".FallbackDelay")
+	}
+	if len(policy.Networks) > 0 {
+		return invalidConfig(field + ".Networks")
+	}
+	var seen map[string]struct{}
+	if len(policy.Legs) > 8 {
+		seen = make(map[string]struct{}, len(policy.Legs))
+	}
+	for i, leg := range policy.Legs {
+		if leg.Network == "" {
+			return invalidConfig(field + ".Legs[" + strconv.Itoa(i) + "].Network")
+		}
+		if seen != nil {
+			if _, dup := seen[leg.Network]; dup {
+				return invalidConfig(field + ".Legs[" + strconv.Itoa(i) + "].Network")
+			}
+			seen[leg.Network] = struct{}{}
+		} else {
+			for j := 0; j < i; j++ {
+				if policy.Legs[j].Network == leg.Network {
+					return invalidConfig(field + ".Legs[" + strconv.Itoa(i) + "].Network")
+				}
+			}
+		}
+		if isBound != nil && !isBound(leg.Network) {
+			return invalidConfig(field + ".Legs[" + strconv.Itoa(i) + "].Network")
+		}
+		if leg.After < 0 || leg.After > maxDialLegAfter {
+			return invalidConfig(field + ".Legs[" + strconv.Itoa(i) + "].After")
+		}
+	}
+	return nil
 }
 
 type ListenConfig struct {
@@ -193,7 +242,9 @@ func (d *Dialer) DialContext(ctx context.Context, network, address string) (net.
 		return nil, &net.OpError{Op: "dial", Net: network, Err: invalidConfig("Dialer.Timeout")}
 	}
 	if d.Policy != nil {
-		if err := validateDialPolicy("Dialer.Policy", *d.Policy, owner.boundNetworkSet()); err != nil {
+		if err := validateDialPolicyWithBound("Dialer.Policy", *d.Policy, func(name string) bool {
+			return owner.endpoints[name] != nil
+		}); err != nil {
 			return nil, &net.OpError{Op: "dial", Net: network, Err: err}
 		}
 	}
@@ -363,9 +414,17 @@ func (d *Destination) buildDialTasks(policy DialPolicy) ([]dialTask, error) {
 	}
 
 	tasks := make([]dialTask, 0, len(legs))
-	domainIdx := make(map[*node.DomainEndpoint]int)
+	hasDomains := len(d.domains) > 0 || len(d.netDomain) > 0
+	sequential := policy.Strategy == DialSequential
+	var domainIdx map[*node.DomainEndpoint]int
+	if hasDomains && !sequential {
+		domainIdx = make(map[*node.DomainEndpoint]int, max(len(d.domains), 1))
+	}
 	for _, leg := range legs {
-		dom := d.netDomain[leg.Network]
+		var dom *node.DomainEndpoint
+		if hasDomains {
+			dom = d.netDomain[leg.Network]
+		}
 		if dom == nil {
 			tasks = append(tasks, dialTask{
 				name:  leg.Network,
@@ -374,21 +433,25 @@ func (d *Destination) buildDialTasks(policy DialPolicy) ([]dialTask, error) {
 			})
 			continue
 		}
-		if appendDomainDialLeg(tasks, domainIdx, dom, leg, policy.Strategy == DialSequential) {
+		if appendDomainDialLeg(tasks, domainIdx, dom, leg, sequential) {
 			continue
 		}
-		domainIdx[dom] = len(tasks)
+		if domainIdx != nil {
+			domainIdx[dom] = len(tasks)
+		}
 		tasks = append(tasks, dialTask{
 			name:       leg.Network,
 			domain:     dom,
 			legs:       []node.DomainDialLeg{leg},
 			after:      leg.After,
 			fastFail:   policy.Advance == DialAdvanceFastFail,
-			sequential: policy.Strategy == DialSequential,
+			sequential: sequential,
 		})
 	}
-	for i := range tasks {
-		normalizeDomainTaskOffsets(&tasks[i])
+	if hasDomains {
+		for i := range tasks {
+			normalizeDomainTaskOffsets(&tasks[i])
+		}
 	}
 	return tasks, nil
 }
@@ -473,6 +536,9 @@ func dialEndpoints(setup context.Context, eps []namedEndpoint, policy DialPolicy
 }
 
 func dialScheduledTasks(setup context.Context, owner *Destination, tasks []dialTask, sequential, fastFail bool, target string, localPort uint16) (net.Conn, string, error) {
+	if len(tasks) == 0 {
+		return nil, "", ErrUnsupportedNetwork
+	}
 	if len(tasks) == 1 {
 		if err := waitDialDelay(setup, tasks[0].after); err != nil {
 			return nil, "", err
@@ -496,26 +562,21 @@ func dialScheduledTasks(setup context.Context, owner *Destination, tasks []dialT
 		return nil, "", errors.Join(errs...)
 	}
 
-	ordered := append([]dialTask(nil), tasks...)
-	sort.SliceStable(ordered, func(i, j int) bool {
-		return ordered[i].after < ordered[j].after
+	var stackOrdered [8]dialTask
+	var ordered []dialTask
+	if len(tasks) <= len(stackOrdered) {
+		ordered = stackOrdered[:len(tasks)]
+	} else {
+		ordered = make([]dialTask, len(tasks))
+	}
+	copy(ordered, tasks)
+	slices.SortStableFunc(ordered, func(a, b dialTask) int {
+		return cmp.Compare(a.after, b.after)
 	})
-	type offsetGroup struct {
-		after   time.Duration
-		indices []int
-	}
-	groups := make([]offsetGroup, 0, len(ordered))
-	for i, task := range ordered {
-		if len(groups) == 0 || groups[len(groups)-1].after != task.after {
-			groups = append(groups, offsetGroup{after: task.after, indices: []int{i}})
-		} else {
-			groups[len(groups)-1].indices = append(groups[len(groups)-1].indices, i)
-		}
-	}
 
 	startTime := time.Now()
-	if groups[0].after > 0 {
-		if err := waitDialDelay(setup, groups[0].after); err != nil {
+	if ordered[0].after > 0 {
+		if err := waitDialDelay(setup, ordered[0].after); err != nil {
 			return nil, "", err
 		}
 	}
@@ -527,9 +588,17 @@ func dialScheduledTasks(setup context.Context, owner *Destination, tasks []dialT
 
 	launched := 0
 	inFlight := 0
-	launchGroup := func(g offsetGroup) {
-		for _, idx := range g.indices {
-			task := ordered[idx]
+	nextIdx := 0
+	launchNextGroup := func() {
+		if nextIdx >= len(ordered) {
+			return
+		}
+		groupAfter := ordered[nextIdx].after
+		end := nextIdx + 1
+		for end < len(ordered) && ordered[end].after == groupAfter {
+			end++
+		}
+		for _, task := range ordered[nextIdx:end] {
 			launched++
 			inFlight++
 			go func(t dialTask) {
@@ -541,10 +610,10 @@ func dialScheduledTasks(setup context.Context, owner *Destination, tasks []dialT
 				results <- dialResult{name: name, conn: conn, err: err}
 			}(task)
 		}
+		nextIdx = end
 	}
 
-	launchGroup(groups[0])
-	nextGroup := 1
+	launchNextGroup()
 
 	var timer *time.Timer
 	var timerCh <-chan time.Time
@@ -554,10 +623,10 @@ func dialScheduledTasks(setup context.Context, owner *Destination, tasks []dialT
 			timer = nil
 			timerCh = nil
 		}
-		if nextGroup >= len(groups) {
+		if nextIdx >= len(ordered) {
 			return
 		}
-		remaining := groups[nextGroup].after - time.Since(startTime)
+		remaining := ordered[nextIdx].after - time.Since(startTime)
 		if remaining <= 0 {
 			remaining = 0
 		}
@@ -574,10 +643,9 @@ func dialScheduledTasks(setup context.Context, owner *Destination, tasks []dialT
 	completed := 0
 	var errs []error
 	raceDone := race.Done()
-	for completed < launched || nextGroup < len(groups) {
-		if nextGroup < len(groups) && fastFail && inFlight == 0 {
-			launchGroup(groups[nextGroup])
-			nextGroup++
+	for completed < launched || nextIdx < len(ordered) {
+		if nextIdx < len(ordered) && fastFail && inFlight == 0 {
+			launchNextGroup()
 			armTimer()
 			continue
 		}
@@ -595,13 +663,12 @@ func dialScheduledTasks(setup context.Context, owner *Destination, tasks []dialT
 			}
 			errs = append(errs, r.err)
 		case <-timerCh:
-			if nextGroup < len(groups) {
-				launchGroup(groups[nextGroup])
-				nextGroup++
+			if nextIdx < len(ordered) {
+				launchNextGroup()
 				armTimer()
 			}
 		case <-raceDone:
-			nextGroup = len(groups)
+			nextIdx = len(ordered)
 			if timer != nil {
 				timer.Stop()
 				timer = nil
@@ -945,17 +1012,31 @@ func (c *streamConn) CloseWrite() error {
 	return nil
 }
 
+type binaryAddrConn interface {
+	LocalAddrBinary() (foundation.Hash, uint16)
+	RemoteAddrBinary() (foundation.Hash, uint16)
+}
+
 func (d *Destination) wrapStream(connection net.Conn, network, netName string) (net.Conn, error) {
-	local, err := ParseAddr(connection.LocalAddr().String())
-	if err != nil {
-		return nil, errors.Join(err, connection.Close())
-	}
-	remote, err := ParseAddr(connection.RemoteAddr().String())
-	if err != nil {
-		return nil, errors.Join(err, connection.Close())
+	var local, remote Addr
+	if bac, ok := connection.(binaryAddrConn); ok {
+		lh, lp := bac.LocalAddrBinary()
+		rh, rp := bac.RemoteAddrBinary()
+		local = Addr{Hash: lh, Port: lp}
+		remote = Addr{Hash: rh, Port: rp}
+	} else {
+		var err error
+		local, err = ParseAddr(connection.LocalAddr().String())
+		if err != nil {
+			return nil, errors.Join(err, connection.Close())
+		}
+		remote, err = ParseAddr(connection.RemoteAddr().String())
+		if err != nil {
+			return nil, errors.Join(err, connection.Close())
+		}
 	}
 	wrapped := &streamConn{Conn: connection, owner: d, local: local, remote: remote, network: network, netName: netName}
-	if err = d.registerResource(wrapped); err != nil {
+	if err := d.registerResource(wrapped); err != nil {
 		return nil, errors.Join(err, wrapped.Close())
 	}
 	return wrapped, nil
@@ -1049,7 +1130,7 @@ type acceptResult struct {
 func newMergedListener(owner *Destination, subs []*streamListener) *mergedListener {
 	l := &mergedListener{
 		owner: owner, subs: subs, addr: subs[0].addr,
-		ch:   make(chan acceptResult, len(subs)),
+		ch:   make(chan acceptResult, max(len(subs)*4, 16)),
 		done: make(chan struct{}),
 	}
 	l.alive.Store(int32(len(subs)))

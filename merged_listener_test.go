@@ -189,23 +189,18 @@ func TestMergedListenerCloseUnblocksFeedOnFullChannel(t *testing.T) {
 		localHash[0] = 0x11
 		remoteHash[0] = 0x22
 
-		conn1 := &mockNetConn{
+		blockedConn := &mockNetConn{
 			closed:     make(chan struct{}),
 			localAddr:  Addr{Hash: localHash, Port: 1000},
-			remoteAddr: Addr{Hash: remoteHash, Port: 2000},
-		}
-		conn2 := &mockNetConn{
-			closed:     make(chan struct{}),
-			localAddr:  Addr{Hash: localHash, Port: 1000},
-			remoteAddr: Addr{Hash: remoteHash, Port: 2001},
+			remoteAddr: Addr{Hash: remoteHash, Port: 2999},
 		}
 		l := &mockNetListener{
-			conns:    make(chan net.Conn, 2),
+			conns:    make(chan net.Conn, 32),
 			fail:     make(chan struct{}),
 			closeErr: errMockSubClose,
-			// Waiting on conn2.closed while l.ch is still full forces feed to
+			// Waiting on blockedConn.closed while l.ch is still full forces feed to
 			// exit via case <-l.done (before Close drains l.ch).
-			onClose: func() { <-conn2.closed },
+			onClose: func() { <-blockedConn.closed },
 		}
 		owner := &Destination{
 			ctx:       context.Background(),
@@ -214,10 +209,20 @@ func TestMergedListenerCloseUnblocksFeedOnFullChannel(t *testing.T) {
 		sub := &streamListener{Listener: l, owner: owner, addr: Addr{Hash: localHash, Port: 1000}}
 		merged := newMergedListener(owner, []*streamListener{sub})
 
-		l.conns <- conn1
-		l.conns <- conn2
-		// Wait until feed has filled merged.ch with conn1 and is durably blocked
-		// in select waiting to send conn2.
+		bufferedCount := cap(merged.ch)
+		buffered := make([]*mockNetConn, bufferedCount)
+		for i := range bufferedCount {
+			c := &mockNetConn{
+				closed:     make(chan struct{}),
+				localAddr:  Addr{Hash: localHash, Port: 1000},
+				remoteAddr: Addr{Hash: remoteHash, Port: uint16(2000 + i)},
+			}
+			buffered[i] = c
+			l.conns <- c
+		}
+		l.conns <- blockedConn
+		// Wait until feed has filled merged.ch and is durably blocked in select
+		// waiting to send blockedConn.
 		synctest.Wait()
 
 		firstErr := merged.Close()
@@ -228,15 +233,17 @@ func TestMergedListenerCloseUnblocksFeedOnFullChannel(t *testing.T) {
 		if !errors.Is(secondErr, errMockSubClose) {
 			t.Fatalf("second Close() err = %v, want cached %v", secondErr, errMockSubClose)
 		}
-		select {
-		case <-conn1.closed:
-		default:
-			t.Fatal("buffered conn1 was not closed")
+		for i, c := range buffered {
+			select {
+			case <-c.closed:
+			default:
+				t.Fatalf("buffered conn[%d] was not closed", i)
+			}
 		}
 		select {
-		case <-conn2.closed:
+		case <-blockedConn.closed:
 		default:
-			t.Fatal("blocked-in-feed conn2 was not closed")
+			t.Fatal("blocked-in-feed conn was not closed")
 		}
 	})
 }

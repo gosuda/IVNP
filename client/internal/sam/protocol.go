@@ -3,7 +3,6 @@ package sam
 import (
 	"cmp"
 	"context"
-	"encoding/base32"
 	"errors"
 	"fmt"
 	"net"
@@ -21,82 +20,85 @@ import (
 )
 
 func (s *Server) dispatch(ctx context.Context, connection *serverConnection, cmd command) (bool, error) {
-	if cmd.verb == "PING" {
-		suffix := ""
+	switch cmd.verb {
+	case "PING":
 		if cmd.argument != "" {
-			suffix = " " + cmd.argument
+			return false, connection.writeLine("PONG " + cmd.argument)
 		}
-		return false, connection.writeLine("PONG" + suffix)
-	}
-	if cmd.verb == "PONG" {
-		return false, nil
-	}
-	if cmd.verb == "QUIT" || cmd.verb == "STOP" || cmd.verb == "EXIT" {
-		return true, nil
-	}
-	switch cmd.verb + " " + cmd.subverb {
-	case "DEST GENERATE":
-		if connection.root != nil {
-			return false, connection.writeLine("DEST REPLY RESULT=I2P_ERROR MESSAGE=SESSION_ACTIVE")
-		}
-		if !onlyOptions(cmd.values, "SIGNATURE_TYPE") {
-			return false, connection.writeLine("DEST REPLY RESULT=I2P_ERROR MESSAGE=UNSUPPORTED_OPTIONS")
-		}
-		signatureType := cmd.values["SIGNATURE_TYPE"]
-		var local *foundation.LocalDestination
-		var err error
-		switch {
-		case signatureType == "" || signatureType == "7" || strings.EqualFold(signatureType, "EdDSA_SHA512_Ed25519"):
-			local, err = foundation.GenerateLegacyLocalDestination()
-		case signatureType == "11" || strings.EqualFold(signatureType, "RedDSA_SHA512_Ed25519"):
-			local, err = foundation.GenerateEncryptedLocalDestination()
-		default:
-			return false, connection.writeLine("DEST REPLY RESULT=I2P_ERROR MESSAGE=UNSUPPORTED_SIGNATURE_TYPE")
-		}
-		if err != nil {
-			return false, connection.writeLine("DEST REPLY RESULT=I2P_ERROR")
-		}
-		private, err := encodePrivateDestination(local)
-		public := local.Destination()
-		local.ReleaseSensitive()
-		if err != nil {
-			return false, connection.writeLine("DEST REPLY RESULT=I2P_ERROR")
-		}
-		defer clear(private)
-		return false, connection.writeLine("DEST REPLY PUB=" + string(public) + " PRIV=" + string(private))
-	case "NAMING LOOKUP":
-		if !onlyOptions(cmd.values, "NAME") {
-			return false, connection.writeLine("NAMING REPLY RESULT=I2P_ERROR MESSAGE=UNSUPPORTED_OPTIONS")
-		}
-		name := cmd.values["NAME"]
-		if strings.EqualFold(name, "ME") && connection.root != nil {
-			return false, connection.writeLine("NAMING REPLY RESULT=OK NAME=ME VALUE=" + string(connection.root.endpoint.Destination()))
-		}
-		if name == "" || s.config.Resolver == nil {
-			return false, connection.writeLine("NAMING REPLY RESULT=KEY_NOT_FOUND NAME=" + quoteToken(name))
-		}
-		value, err := s.config.Resolver.ResolveDestination(ctx, name)
-		if err != nil {
-			return false, connection.writeLine("NAMING REPLY RESULT=KEY_NOT_FOUND NAME=" + quoteToken(name))
-		}
-		return false, connection.writeLine("NAMING REPLY RESULT=OK NAME=" + quoteToken(name) + " VALUE=" + value)
-	case "SESSION CREATE":
-		return false, s.createSession(ctx, connection, cmd)
-	case "SESSION ADD":
-		return false, s.addSubsession(connection, cmd)
-	case "SESSION REMOVE":
-		return false, s.removeSubsession(connection, cmd)
-	case "STREAM CONNECT", "STREAM ACCEPT", "STREAM FORWARD":
-		return s.handleStream(connection, cmd)
-	case "DATAGRAM SEND", "RAW SEND":
-		return false, s.handleSend(connection, cmd)
-	case "PING PONG":
 		return false, connection.writeLine("PONG")
-	case "QUIT STOP", "QUIT EXIT":
+	case "PONG":
+		return false, nil
+	case "QUIT", "STOP", "EXIT":
 		return true, nil
-	default:
-		return false, connection.writeLine("SESSION STATUS RESULT=I2P_ERROR MESSAGE=UNSUPPORTED_COMMAND")
+	case "DEST":
+		if cmd.subverb == "GENERATE" {
+			if connection.root != nil {
+				return false, connection.writeLine("DEST REPLY RESULT=I2P_ERROR MESSAGE=SESSION_ACTIVE")
+			}
+			if !onlyOptions(cmd.values, "SIGNATURE_TYPE") {
+				return false, connection.writeLine("DEST REPLY RESULT=I2P_ERROR MESSAGE=UNSUPPORTED_OPTIONS")
+			}
+			signatureType := cmd.values["SIGNATURE_TYPE"]
+			var local *foundation.LocalDestination
+			var err error
+			switch {
+			case signatureType == "" || signatureType == "7" || strings.EqualFold(signatureType, "EdDSA_SHA512_Ed25519"):
+				local, err = foundation.GenerateLegacyLocalDestination()
+			case signatureType == "11" || strings.EqualFold(signatureType, "RedDSA_SHA512_Ed25519"):
+				local, err = foundation.GenerateEncryptedLocalDestination()
+			default:
+				return false, connection.writeLine("DEST REPLY RESULT=I2P_ERROR MESSAGE=UNSUPPORTED_SIGNATURE_TYPE")
+			}
+			if err != nil {
+				return false, connection.writeLine("DEST REPLY RESULT=I2P_ERROR")
+			}
+			private, err := encodePrivateDestination(local)
+			public := local.Destination()
+			local.ReleaseSensitive()
+			if err != nil {
+				return false, connection.writeLine("DEST REPLY RESULT=I2P_ERROR")
+			}
+			defer clear(private)
+			return false, connection.writeLine("DEST REPLY PUB=" + string(public) + " PRIV=" + string(private))
+		}
+	case "NAMING":
+		if cmd.subverb == "LOOKUP" {
+			if !onlyOptions(cmd.values, "NAME") {
+				return false, connection.writeLine("NAMING REPLY RESULT=I2P_ERROR MESSAGE=UNSUPPORTED_OPTIONS")
+			}
+			name := cmd.values["NAME"]
+			if strings.EqualFold(name, "ME") && connection.root != nil {
+				return false, connection.writeLine("NAMING REPLY RESULT=OK NAME=ME VALUE=" + string(connection.root.endpoint.Destination()))
+			}
+			if name == "" || s.config.Resolver == nil {
+				return false, connection.writeLine("NAMING REPLY RESULT=KEY_NOT_FOUND NAME=" + quoteToken(name))
+			}
+			value, err := s.config.Resolver.ResolveDestination(ctx, name)
+			if err != nil {
+				return false, connection.writeLine("NAMING REPLY RESULT=KEY_NOT_FOUND NAME=" + quoteToken(name))
+			}
+			return false, connection.writeLine("NAMING REPLY RESULT=OK NAME=" + quoteToken(name) + " VALUE=" + value)
+		}
+	case "SESSION":
+		switch cmd.subverb {
+		case "CREATE":
+			return false, s.createSession(ctx, connection, cmd)
+		case "ADD":
+			return false, s.addSubsession(connection, cmd)
+		case "REMOVE":
+			return false, s.removeSubsession(connection, cmd)
+		}
+	case "STREAM":
+		switch cmd.subverb {
+		case "CONNECT", "ACCEPT", "FORWARD":
+			return s.handleStream(connection, cmd)
+		}
+	case "DATAGRAM", "RAW":
+		if cmd.subverb == "SEND" {
+			return false, s.handleSend(connection, cmd)
+		}
 	}
+	return false, connection.writeLine("SESSION STATUS RESULT=I2P_ERROR MESSAGE=UNSUPPORTED_COMMAND")
 }
 
 func (s *Server) createSession(ctx context.Context, connection *serverConnection, cmd command) error {
@@ -243,11 +245,7 @@ func (r sessionReadiness) WaitReady(ctx context.Context) error {
 		preparationDone = make(chan struct{})
 		go func() {
 			defer close(preparationDone)
-			target, err := r.server.resolveTarget(ctx, r.target)
-			if err != nil {
-				return
-			}
-			hash, err := preparationTargetHash(target)
+			hash, err := r.server.resolveTargetHash(ctx, r.target)
 			if err == nil {
 				// A remote lookup miss must not discard a usable local destination.
 				_ = prepare.PrepareDestination(ctx, hash)
@@ -262,28 +260,11 @@ func (r sessionReadiness) WaitReady(ctx context.Context) error {
 	return err
 }
 
-func preparationTargetHash(target string) (foundation.Hash, error) {
-	var hash foundation.Hash
-	if encoded, ok := strings.CutSuffix(strings.ToLower(target), ".b32.i2p"); ok {
-		decoded, err := base32.StdEncoding.WithPadding(base32.NoPadding).DecodeString(strings.ToUpper(encoded))
-		if err != nil || len(decoded) != len(hash) {
-			return hash, ErrAddress
-		}
-		copy(hash[:], decoded)
-		return hash, nil
-	}
-	identity, err := foundation.ParseDestination([]byte(target))
-	if err != nil {
-		return hash, ErrAddress
-	}
-	return identity.Hash(), nil
-}
-
 func validPreparationTarget(target string) bool {
 	if target == "" || len(target) > 4096 || strings.ContainsAny(target, " \t\r\n:\"\\") {
 		return false
 	}
-	if _, err := preparationTargetHash(target); err == nil {
+	if _, ok := decodeDirectTargetHashString(target); ok {
 		return true
 	}
 	hostname := strings.ToLower(target)
@@ -400,8 +381,32 @@ func (s *Server) addSubsession(connection *serverConnection, cmd command) error 
 		return connection.writeLine("SESSION STATUS RESULT=I2P_ERROR MESSAGE=INVALID_OPTION")
 	}
 	ctx, cancel := context.WithCancel(root.ctx)
-	child := &samSession{server: s, root: root, id: id, style: style, endpoint: root.endpoint, control: connection, ctx: ctx, cancel: cancel, sourceIP: root.sourceIP, fromPort: fromPort, toPort: toPort, listenPort: listenPort, protocol: protocol, listenProtocol: listenProtocol, rawHeader: rawHeader, udpTarget: udpTarget, now: root.now, children: make(map[string]*samSession), attachments: make(map[net.Conn]struct{}), queueBytes: newByteBudget(s.config.MaxSessionQueueBytes), acceptRequests: make(chan acceptRequest, s.config.SessionQueue)}
-	child.datagramOverhead = datagramOverhead(protocol, root.endpoint, root.offline)
+	var acceptRequests chan acceptRequest
+	if style == styleStream {
+		acceptRequests = make(chan acceptRequest, s.config.SessionQueue)
+	}
+	child := &samSession{
+		server:         s,
+		root:           root,
+		id:             id,
+		style:          style,
+		endpoint:       root.endpoint,
+		control:        connection,
+		ctx:            ctx,
+		cancel:         cancel,
+		sourceIP:       root.sourceIP,
+		fromPort:       fromPort,
+		toPort:         toPort,
+		listenPort:     listenPort,
+		protocol:       protocol,
+		listenProtocol: listenProtocol,
+		rawHeader:      rawHeader,
+		udpTarget:      udpTarget,
+		now:            root.now,
+		queueBytes:     newByteBudget(s.config.MaxSessionQueueBytes),
+		acceptRequests: acceptRequests,
+	}
+	child.datagramOverhead, child.datagramPrefix = datagramLayout(protocol, root.endpoint, root.offline)
 	if err = s.addChild(child); err != nil {
 		cancel()
 		if errors.Is(err, errDuplicatedID) {
@@ -415,6 +420,9 @@ func (s *Server) addSubsession(connection *serverConnection, cmd command) error 
 		s.removeSession(child)
 		cancel()
 		return net.ErrClosed
+	}
+	if root.children == nil {
+		root.children = make(map[string]*samSession)
 	}
 	root.children[id] = child
 	root.mu.Unlock()

@@ -3,9 +3,11 @@ package main
 import (
 	"bytes"
 	"encoding/base32"
+	"encoding/base64"
 	"errors"
 	"net"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -16,6 +18,11 @@ import (
 	"gosuda.org/ivnp/node"
 	"gosuda.org/ivnp/observability"
 	"gosuda.org/ivnp/state"
+)
+
+var (
+	webUII2PBase64Encoding = base64.NewEncoding("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-~")
+	webUILowerBase32NoPad  = base32.NewEncoding("abcdefghijklmnopqrstuvwxyz234567").WithPadding(base32.NoPadding)
 )
 
 type ivnpObservabilitySnapshot = observability.Snapshot
@@ -489,31 +496,30 @@ func (s *WebUIServer) handleNetDB(w http.ResponseWriter, r *http.Request) {
 	current := s.requestNode(r)
 	query := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("q")))
 	now := uint64(time.Now().UnixMilli())
-	routers := current.NetDBRoutersSnapshot()
-	sort.Slice(routers, func(i, j int) bool {
-		if routers[i].LastSeen == routers[j].LastSeen {
-			return bytes.Compare(routers[i].Hash[:], routers[j].Hash[:]) < 0
-		}
-		return routers[i].LastSeen > routers[j].LastSeen
-	})
-	items := make([]netDBRouterItem, 0, min(limit, len(routers)))
+	var top []controlplane.NetworkDatabaseRouterRef
 	matched := 0
 	if query == "" {
-		matched = len(routers)
-		for _, router := range routers[:min(limit, len(routers))] {
-			items = append(items, netDBRouterView(router, now))
-		}
+		current.NetDBVisitRouters(func(router controlplane.NetworkDatabaseRouterRef) bool {
+			matched++
+			top = pushTopRouterRef(top, limit, router)
+			return true
+		})
 	} else {
-		for _, router := range routers {
-			item := netDBRouterView(router, now)
-			if !netDBRouterMatches(item, query) {
-				continue
+		queryBytes := []byte(query)
+		queryASCII := isASCIIBytes(queryBytes)
+		current.NetDBVisitRouters(func(router controlplane.NetworkDatabaseRouterRef) bool {
+			if !netDBRouterRefMatches(router, query, queryBytes, queryASCII) {
+				return true
 			}
 			matched++
-			if len(items) < limit {
-				items = append(items, item)
-			}
-		}
+			top = pushTopRouterRef(top, limit, router)
+			return true
+		})
+	}
+	slices.SortFunc(top, compareRouterRefs)
+	items := make([]netDBRouterItem, 0, len(top))
+	for _, router := range top {
+		items = append(items, netDBRouterView(router, now))
 	}
 	snapshot := current.RegistrySnapshot()
 	writeJSONResponse(w, http.StatusOK, netDBResponse{
@@ -546,11 +552,15 @@ func (s *WebUIServer) handlePeers(w http.ResponseWriter, r *http.Request) {
 	}
 	now := uint64(time.Now().UnixMilli())
 	found := make(map[foundation.Hash]netDBRouterItem, len(hashes))
-	for _, router := range current.NetDBRoutersSnapshot() {
+	current.NetDBVisitRouters(func(router controlplane.NetworkDatabaseRouterRef) bool {
 		if _, ok := wanted[router.Hash]; ok {
 			found[router.Hash] = netDBRouterView(router, now)
+			if len(found) == len(wanted) {
+				return false
+			}
 		}
-	}
+		return true
+	})
 	profiles := current.PeerProfileSnapshots(hashes)
 	response := peersResponse{Peers: make([]peerItem, 0, len(found)), Missing: make([]string, 0)}
 	for index, hash := range hashes {
@@ -633,6 +643,240 @@ func netDBRouterView(router controlplane.NetworkDatabaseRouterRef, now uint64) n
 		item.Addresses = append(item.Addresses, display)
 	}
 	return item
+}
+
+func compareRouterRefs(a, b controlplane.NetworkDatabaseRouterRef) int {
+	if a.LastSeen != b.LastSeen {
+		if a.LastSeen > b.LastSeen {
+			return -1
+		}
+		return 1
+	}
+	return bytes.Compare(a.Hash[:], b.Hash[:])
+}
+
+func routerRefBetter(a, b controlplane.NetworkDatabaseRouterRef) bool {
+	if a.LastSeen != b.LastSeen {
+		return a.LastSeen > b.LastSeen
+	}
+	return bytes.Compare(a.Hash[:], b.Hash[:]) < 0
+}
+
+// pushTopRouterRef maintains a bounded min-heap of size <= limit ordered so the
+// worst retained router sits at index 0.
+func pushTopRouterRef(top []controlplane.NetworkDatabaseRouterRef, limit int, ref controlplane.NetworkDatabaseRouterRef) []controlplane.NetworkDatabaseRouterRef {
+	if len(top) < limit {
+		top = append(top, ref)
+		i := len(top) - 1
+		for i > 0 {
+			parent := (i - 1) / 2
+			if !routerRefBetter(top[parent], top[i]) {
+				break
+			}
+			top[parent], top[i] = top[i], top[parent]
+			i = parent
+		}
+		return top
+	}
+	if !routerRefBetter(ref, top[0]) {
+		return top
+	}
+	top[0] = ref
+	n := len(top)
+	for i := 0; ; {
+		left := 2*i + 1
+		if left >= n {
+			break
+		}
+		worst := left
+		if right := left + 1; right < n && routerRefBetter(top[left], top[right]) {
+			worst = right
+		}
+		if !routerRefBetter(top[i], top[worst]) {
+			break
+		}
+		top[i], top[worst] = top[worst], top[i]
+		i = worst
+	}
+	return top
+}
+
+func isASCIIBytes(b []byte) bool {
+	for _, c := range b {
+		if c >= 0x80 {
+			return false
+		}
+	}
+	return true
+}
+
+func bytesContainsLowerQuery(raw []byte, lowerQuery string, lowerQueryBytes []byte, queryASCII bool) bool {
+	if len(lowerQueryBytes) == 0 {
+		return true
+	}
+	if queryASCII && isASCIIBytes(raw) {
+		if len(raw) < len(lowerQueryBytes) {
+			return false
+		}
+		var stack [256]byte
+		if len(raw) <= len(stack) {
+			for i, c := range raw {
+				if c >= 'A' && c <= 'Z' {
+					c += 'a' - 'A'
+				}
+				stack[i] = c
+			}
+			return bytes.Contains(stack[:len(raw)], lowerQueryBytes)
+		}
+		q0 := lowerQueryBytes[0]
+		limit := len(raw) - len(lowerQueryBytes)
+		for i := 0; i <= limit; i++ {
+			c := raw[i]
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			if c != q0 {
+				continue
+			}
+			matched := true
+			for j := 1; j < len(lowerQueryBytes); j++ {
+				cj := raw[i+j]
+				if cj >= 'A' && cj <= 'Z' {
+					cj += 'a' - 'A'
+				}
+				if cj != lowerQueryBytes[j] {
+					matched = false
+					break
+				}
+			}
+			if matched {
+				return true
+			}
+		}
+		return false
+	}
+	return strings.Contains(strings.ToLower(string(raw)), lowerQuery)
+}
+
+func netDBRouterRefMatches(router controlplane.NetworkDatabaseRouterRef, query string, queryBytes []byte, queryASCII bool) bool {
+	var b64Buf [44]byte
+	webUII2PBase64Encoding.Encode(b64Buf[:], router.Hash[:])
+	for i, c := range b64Buf {
+		if c >= 'A' && c <= 'Z' {
+			b64Buf[i] = c + ('a' - 'A')
+		}
+	}
+	if bytes.Contains(b64Buf[:], queryBytes) {
+		return true
+	}
+
+	var b32Buf [60]byte
+	webUILowerBase32NoPad.Encode(b32Buf[:52], router.Hash[:])
+	copy(b32Buf[52:], ".b32.i2p")
+	if bytes.Contains(b32Buf[:], queryBytes) {
+		return true
+	}
+
+	if netDBRouterOptionsMatch(router.Info.Options, query, queryBytes, queryASCII) {
+		return true
+	}
+
+	var addrBuf [256]byte
+	addrIter := router.Info.Addresses()
+	for {
+		address, ok, err := addrIter.Next()
+		if err != nil || !ok {
+			return false
+		}
+		if netDBRouterAddressMatches(address, &addrBuf, query, queryBytes, queryASCII) {
+			return true
+		}
+	}
+}
+
+func netDBRouterOptionsMatch(options foundation.Mapping, query string, queryBytes []byte, queryASCII bool) bool {
+	var (
+		hasVersion bool
+		hasCaps    bool
+	)
+	optIter := options.Iterator()
+	for {
+		key, value, ok, err := optIter.Next()
+		if err != nil || !ok {
+			return false
+		}
+		switch string(key) {
+		case "router.version":
+			if hasVersion {
+				continue
+			}
+			hasVersion = true
+			if bytesContainsLowerQuery(value, query, queryBytes, queryASCII) {
+				return true
+			}
+		case "caps":
+			if hasCaps {
+				continue
+			}
+			hasCaps = true
+			if bytesContainsLowerQuery(value, query, queryBytes, queryASCII) {
+				return true
+			}
+		default:
+			continue
+		}
+		if hasVersion && hasCaps {
+			return false
+		}
+	}
+}
+
+func netDBRouterAddressMatches(address foundation.NetworkDatabaseRouterAddress, scratch *[256]byte, query string, queryBytes []byte, queryASCII bool) bool {
+	host, port := netDBAddressHostPort(address.Options)
+	display := scratch[:0]
+	display = append(display, address.TransportStyle...)
+	if len(host) > 0 && len(port) > 0 {
+		display = append(display, ' ')
+		if bytes.IndexByte(host, ':') >= 0 {
+			display = append(display, '[')
+			display = append(display, host...)
+			display = append(display, ']', ':')
+		} else {
+			display = append(display, host...)
+			display = append(display, ':')
+		}
+		display = append(display, port...)
+	} else if len(host) > 0 {
+		display = append(display, ' ')
+		display = append(display, host...)
+	}
+	return bytesContainsLowerQuery(display, query, queryBytes, queryASCII)
+}
+
+func netDBAddressHostPort(options foundation.Mapping) (host, port []byte) {
+	var hasHost, hasPort bool
+	iter := options.Iterator()
+	for {
+		key, value, ok, err := iter.Next()
+		if err != nil || !ok {
+			return host, port
+		}
+		switch string(key) {
+		case "host":
+			if !hasHost {
+				hasHost = true
+				host = value
+			}
+		case "port":
+			if !hasPort {
+				hasPort = true
+				port = value
+			}
+		}
+		if hasHost && hasPort {
+			return host, port
+		}
+	}
 }
 
 func netDBRouterMatches(item netDBRouterItem, query string) bool {

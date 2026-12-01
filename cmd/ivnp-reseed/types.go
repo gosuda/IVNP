@@ -81,11 +81,11 @@ type PeerRecord struct {
 // ReseedPackage contains pre-rendered, signed reseed archives and their metadata.
 type ReseedPackage struct {
 	GeneratedAt    time.Time
-	PeerCount      int
-	FloodfillCount int
 	SU3Data        []byte
 	ETag           string
 	Stats          PackageStats
+	PeerCount      int
+	FloodfillCount int
 }
 
 type RTTStats struct {
@@ -106,13 +106,20 @@ type DiversityStats struct {
 }
 
 type KBucketStats struct {
-	TotalBuckets    int      `json:"total_buckets"`
-	CoveredBuckets  int      `json:"covered_buckets"`
-	CoveragePercent float64  `json:"coverage_percent"`
-	Distribution    [256]int `json:"distribution"`
+	TotalBuckets    int         `json:"total_buckets"`
+	CoveredBuckets  int         `json:"covered_buckets"`
+	CoveragePercent float64     `json:"coverage_percent"`
+	Distribution    [256]uint16 `json:"distribution"`
 }
 
 type PackageStats struct {
+	// Pointer-bearing fields first to minimize GC pointer scan span.
+	GateLevel       string    `json:"gate_level"`
+	ETag            string    `json:"etag"`
+	EpochStartedAt  time.Time `json:"epoch_started_at"`
+	LastGeneratedAt time.Time `json:"last_generated_at"`
+
+	// Pointer-free tail.
 	PeerCount                int      `json:"peer_count"`
 	FloodfillCount           int      `json:"floodfill_count"`
 	FloodfillRatio           float64  `json:"floodfill_ratio"`
@@ -128,41 +135,41 @@ type PackageStats struct {
 	TunnelBuildAcceptedCount int      `json:"tunnel_build_accepted_count"`
 	TunnelBuildAcceptedRatio float64  `json:"tunnel_build_accepted_ratio"`
 	RTT                      RTTStats `json:"rtt"`
-	GateLevel                string   `json:"gate_level"`
 	QualifiedCount           int      `json:"qualified_count"`
 	DiversePoolCount         int      `json:"diverse_pool_count"`
 	CoverageGapLZ            int      `json:"coverage_gap_lz"`
+	UniqueIPv4Subnets16      int      `json:"unique_ipv4_subnets_16"`
+	UniqueIPv6Subnets48      int      `json:"unique_ipv6_subnets_48"`
+	UniqueFamilies           int      `json:"unique_families"`
+	V2TransportCount         int      `json:"v2_transport_count"`
+	SU3SizeBytes             int      `json:"su3_size_bytes"`
+	NextRefreshETA           int64    `json:"next_refresh_eta_seconds"`
+	RefreshIntervalSeconds   int64    `json:"refresh_interval_seconds"`
 	// Bundle composition: distribution and uniqueness within the selected set.
-	BucketDistribution     [256]int  `json:"bucket_distribution"`
-	BucketFloodfill        [256]int  `json:"bucket_floodfill"`
-	UniqueIPv4Subnets16    int       `json:"unique_ipv4_subnets_16"`
-	UniqueIPv6Subnets48    int       `json:"unique_ipv6_subnets_48"`
-	UniqueFamilies         int       `json:"unique_families"`
-	V2TransportCount       int       `json:"v2_transport_count"`
-	EpochStartedAt         time.Time `json:"epoch_started_at"`
-	SU3SizeBytes           int       `json:"su3_size_bytes"`
-	ETag                   string    `json:"etag"`
-	LastGeneratedAt        time.Time `json:"last_generated_at"`
-	NextRefreshETA         int64     `json:"next_refresh_eta_seconds"`
-	RefreshIntervalSeconds int64     `json:"refresh_interval_seconds"`
+	BucketDistribution [256]uint16 `json:"bucket_distribution"`
+	BucketFloodfill    [256]uint16 `json:"bucket_floodfill"`
 }
 
 type DetailedStatsResponse struct {
+	// Pointer-bearing fields first; Package's 4 pointer-bearing fields stay contiguous
+	// with these so GC stops scanning before the pointer-free metrics and KBuckets tail.
 	Version         string          `json:"version"`
-	NetworkID       uint8           `json:"network_id"`
-	UptimeSeconds   int64           `json:"uptime_seconds"`
 	ExplorationMode ExplorationMode `json:"exploration_mode,omitempty"`
-	TotalIndexed    int             `json:"total_indexed"`
-	ReachablePeers  int             `json:"reachable_peers"`
-	FloodfillPeers  int             `json:"floodfill_peers"`
-	PublishedPeers  int             `json:"published_peers"`
-	AverageEWMARTT  time.Duration   `json:"average_ewma_rtt_ms"`
-	LastGeneratedAt time.Time       `json:"last_generated_at"`
 	SignerID        string          `json:"signer_id,omitempty"`
 	CertificatePEM  string          `json:"certificate_pem,omitempty"`
 	PublicKeyPEM    string          `json:"public_key_pem,omitempty"`
-	RTT             RTTStats        `json:"rtt"`
-	Diversity       DiversityStats  `json:"diversity"`
-	KBuckets        KBucketStats    `json:"kbuckets"`
+	LastGeneratedAt time.Time       `json:"last_generated_at"`
 	Package         PackageStats    `json:"package"`
+
+	// Pointer-free tail.
+	UptimeSeconds  int64          `json:"uptime_seconds"`
+	TotalIndexed   int            `json:"total_indexed"`
+	ReachablePeers int            `json:"reachable_peers"`
+	FloodfillPeers int            `json:"floodfill_peers"`
+	PublishedPeers int            `json:"published_peers"`
+	AverageEWMARTT time.Duration  `json:"average_ewma_rtt_ms"`
+	RTT            RTTStats       `json:"rtt"`
+	Diversity      DiversityStats `json:"diversity"`
+	KBuckets       KBucketStats   `json:"kbuckets"`
+	NetworkID      uint8          `json:"network_id"`
 }

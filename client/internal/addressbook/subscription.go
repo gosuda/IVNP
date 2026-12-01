@@ -4,8 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
-	"maps"
 	"net/http"
 	"net/url"
 	"strings"
@@ -38,6 +36,9 @@ func subscriptionURL(raw string) (*url.URL, error) {
 }
 
 func (s *Service) refresh(parent context.Context) error {
+	if len(s.config.Subscriptions) == 0 {
+		return parent.Err()
+	}
 	client := s.config.HTTPClient
 	if client == nil {
 		transport := &http.Transport{Proxy: nil, DisableCompression: false, ForceAttemptHTTP2: true}
@@ -61,13 +62,6 @@ func (s *Service) refresh(parent context.Context) error {
 		return nil
 	}
 
-	s.mu.Lock()
-	previous := cloneEntries(s.remote)
-	previousOwners := cloneEntries(s.owners)
-	sources := cloneSources(s.sources)
-	etags := cloneEntries(s.etag)
-	modified := cloneEntries(s.modified)
-	s.mu.Unlock()
 	type fetchJob struct {
 		raw          string
 		haveSnapshot bool
@@ -75,19 +69,33 @@ func (s *Service) refresh(parent context.Context) error {
 		modified     string
 	}
 	type fetchResult struct {
-		entries   map[string]string
+		parsed    *parsedHosts
 		etag      string
 		modified  string
 		unchanged bool
 		err       error
 	}
-	jobs := make(chan int)
+
+	s.mu.Lock()
+	prev := s.remote
 	fetches := make([]fetchJob, len(s.config.Subscriptions))
-	results := make([]fetchResult, len(fetches))
 	for index, raw := range s.config.Subscriptions {
-		_, haveSnapshot := sources[raw]
-		fetches[index] = fetchJob{raw: raw, haveSnapshot: haveSnapshot, etag: etags[raw], modified: modified[raw]}
+		var (
+			haveSnapshot bool
+			etag         string
+			modified     string
+		)
+		if prev != nil && index < len(prev.sources) {
+			haveSnapshot = prev.sources[index].present
+			etag = prev.etag[index]
+			modified = prev.modified[index]
+		}
+		fetches[index] = fetchJob{raw: raw, haveSnapshot: haveSnapshot, etag: etag, modified: modified}
 	}
+	s.mu.Unlock()
+
+	jobs := make(chan int)
+	results := make([]fetchResult, len(fetches))
 	workers := parallelism.Workers(len(fetches))
 	var group sync.WaitGroup
 	group.Add(workers)
@@ -96,8 +104,8 @@ func (s *Service) refresh(parent context.Context) error {
 			defer group.Done()
 			for index := range jobs {
 				job := fetches[index]
-				entries, etag, lastModified, unchanged, err := s.fetchSubscription(parent, client, job.raw, job.haveSnapshot, job.etag, job.modified)
-				results[index] = fetchResult{entries: entries, etag: etag, modified: lastModified, unchanged: unchanged, err: err}
+				parsed, etag, lastModified, unchanged, err := s.fetchSubscription(parent, client, job.raw, job.haveSnapshot, job.etag, job.modified)
+				results[index] = fetchResult{parsed: parsed, etag: etag, modified: lastModified, unchanged: unchanged, err: err}
 			}
 		}()
 	}
@@ -106,11 +114,12 @@ func (s *Service) refresh(parent context.Context) error {
 	}
 	close(jobs)
 	group.Wait()
+
 	// A failed subscription keeps its last good snapshot and does not hold
 	// back the others; its error still schedules an early retry.
 	var fetchErrs []error
-	for index, result := range results {
-		raw := fetches[index].raw
+	anyChanged := false
+	for _, result := range results {
 		if result.err != nil {
 			fetchErrs = append(fetchErrs, result.err)
 			continue
@@ -118,31 +127,42 @@ func (s *Service) refresh(parent context.Context) error {
 		if result.unchanged {
 			continue
 		}
-		sources[raw] = result.entries
-		if result.etag != "" {
-			etags[raw] = result.etag
-		} else {
-			delete(etags, raw)
-		}
-		if result.modified != "" {
-			modified[raw] = result.modified
-		} else {
-			delete(modified, raw)
-		}
+		anyChanged = true
 	}
 	if len(fetchErrs) == len(results) || parent.Err() != nil {
 		return errors.Join(append(fetchErrs, parent.Err())...)
 	}
-	remote, owners, err := s.mergeBindings(previous, previousOwners, sources)
+	if !anyChanged {
+		return errors.Join(fetchErrs...)
+	}
+
+	nextETags := make([]string, len(s.config.Subscriptions))
+	nextModified := make([]string, len(s.config.Subscriptions))
+	if prev != nil {
+		copy(nextETags, prev.etag)
+		copy(nextModified, prev.modified)
+	}
+	updated := make([]*parsedHosts, len(s.config.Subscriptions))
+	for index, result := range results {
+		if result.err != nil || result.unchanged {
+			continue
+		}
+		updated[index] = result.parsed
+		nextETags[index] = result.etag
+		nextModified[index] = result.modified
+	}
+
+	nextState, err := s.mergeRefreshState(prev, updated, nextETags, nextModified)
 	if err != nil {
 		return err
 	}
-	if err = saveState(s.config.StatePath, persistedState{Entries: remote, Owners: owners, Sources: sources, ETag: etags, Modified: modified}, s.config.MaxFileBytes); err != nil {
+	if err = saveRemoteState(s.config.StatePath, nextState, s.config.Subscriptions, s.config.MaxFileBytes); err != nil {
 		return err
 	}
+	nextSnap := buildSnapshot(s.local, nextState)
 	s.mu.Lock()
-	s.remote, s.owners, s.sources, s.etag, s.modified = remote, owners, sources, etags, modified
-	s.publish()
+	s.remote = nextState
+	s.current.Store(nextSnap)
 	s.mu.Unlock()
 	return errors.Join(fetchErrs...)
 }
@@ -151,7 +171,7 @@ func (s *Service) refresh(parent context.Context) error {
 // hostile feed cannot flood the log.
 const maxLoggedConflicts = 8
 
-// mergeBindings builds the remote address book the way the Java I2P
+// mergeRefreshState builds the remote address book the way the Java I2P
 // addressbook does: a name bound by a subscription keeps its first
 // destination for as long as that subscription stays configured, even if the
 // feed later drops or re-points it. Names nobody has bound yet go to the first
@@ -159,63 +179,195 @@ const maxLoggedConflicts = 8
 // existing binding is ignored and reported. IVNP does not accept signed
 // changedest records, so only local hosts files or unsubscribing can change a
 // bound name.
-func (s *Service) mergeBindings(previous, previousOwners map[string]string, sources map[string]map[string]string) (map[string]string, map[string]string, error) {
-	configured := make(map[string]struct{}, len(s.config.Subscriptions))
-	for _, raw := range s.config.Subscriptions {
-		configured[raw] = struct{}{}
+func (s *Service) mergeRefreshState(prev *remoteState, updated []*parsedHosts, etags, modified []string) (*remoteState, error) {
+	estEntries := 0
+	estDests := 0
+	estDestBytes := 0
+	if prev != nil {
+		estEntries = len(prev.entries)
+		estDests = prev.dests.len()
+		estDestBytes = len(prev.dests.arena)
 	}
-	remote := make(map[string]string, len(previous))
-	owners := make(map[string]string, len(previous))
-	for name, destination := range previous {
-		owner := previousOwners[name]
-		if _, ok := configured[owner]; !ok {
+	for _, p := range updated {
+		if p == nil {
 			continue
 		}
-		if _, local := s.local[name]; local {
+		if p.len() > estEntries {
+			estEntries = p.len()
+		}
+		if len(p.destSpans) > estDests {
+			estDests = len(p.destSpans)
+		}
+		if p.totalDestBytes > estDestBytes {
+			estDestBytes = p.totalDestBytes
+		}
+	}
+
+	destBuilder := newDestArenaBuilder(estDests, estDestBytes)
+	remoteBuilder := newRemoteMapBuilder(estEntries, estEntries*24)
+
+	if prev != nil {
+		for i, e := range prev.entries {
+			name := prev.name(i)
+			if s.local.has(name) {
+				continue
+			}
+			destID, ok := destBuilder.internString(prev.dests.get(e.destID))
+			if !ok {
+				return nil, ErrConfig
+			}
+			if _, _, inserted := remoteBuilder.lookupOrInsert(name, destID, e.ownerIdx, s.config.MaxEntries); !inserted {
+				return nil, ErrConfig
+			}
+		}
+	}
+
+	sources := make([]sourceSnapshot, len(s.config.Subscriptions))
+	for subIdx, raw := range s.config.Subscriptions {
+		if p := updated[subIdx]; p != nil {
+			srcEntries := make([]sourceEntry, len(p.entries))
+			conflicts := 0
+			var sample []string
+			for i, e := range p.entries {
+				destID, ok := destBuilder.internBytes(p.destBytes(e.destID))
+				if !ok {
+					return nil, ErrConfig
+				}
+				srcEntries[i] = sourceEntry{nameOff: e.nameOff, nameLen: e.nameLen, destID: destID}
+				if err := s.bindEntry(p.name(i), destID, uint8(subIdx), &remoteBuilder, &conflicts, &sample); err != nil {
+					return nil, err
+				}
+			}
+			if conflicts != 0 {
+				s.logConflicts(raw, conflicts, sample)
+			}
+			sources[subIdx] = sourceSnapshot{present: true, nameArena: p.nameArena, entries: srcEntries}
 			continue
 		}
-		remote[name], owners[name] = destination, owner
-	}
-	for _, raw := range s.config.Subscriptions {
-		if err := s.bindSource(raw, sources[raw], remote, owners); err != nil {
-			return nil, nil, err
+		if prev == nil || subIdx >= len(prev.sources) || !prev.sources[subIdx].present {
+			continue
 		}
+		oldSrc := &prev.sources[subIdx]
+		srcEntries := make([]sourceEntry, len(oldSrc.entries))
+		conflicts := 0
+		var sample []string
+		for i, e := range oldSrc.entries {
+			destID, ok := destBuilder.internString(prev.dests.get(e.destID))
+			if !ok {
+				return nil, ErrConfig
+			}
+			srcEntries[i] = sourceEntry{nameOff: e.nameOff, nameLen: e.nameLen, destID: destID}
+			if err := s.bindEntry(oldSrc.name(i), destID, uint8(subIdx), &remoteBuilder, &conflicts, &sample); err != nil {
+				return nil, err
+			}
+		}
+		if conflicts != 0 {
+			s.logConflicts(raw, conflicts, sample)
+		}
+		sources[subIdx] = sourceSnapshot{present: true, nameArena: oldSrc.nameArena, entries: srcEntries}
 	}
-	return remote, owners, nil
+
+	nameArena, entries := remoteBuilder.finish()
+	return &remoteState{
+		dests:     destBuilder.finish(),
+		nameArena: nameArena,
+		entries:   entries,
+		sources:   sources,
+		etag:      etags,
+		modified:  modified,
+	}, nil
 }
 
-// bindSource adds the unbound names of one subscription snapshot to remote
-// and reports entries that disagree with an existing binding.
-func (s *Service) bindSource(raw string, entries, remote, owners map[string]string) error {
-	conflicts := 0
-	var sample []string
-	for name, destination := range entries {
-		if _, local := s.local[name]; local {
+func (s *Service) mergePersistedState(persisted persistedState, prior []priorBinding, etags, modified []string) (*remoteState, error) {
+	estDestBytes := 0
+	for _, d := range persisted.Destinations {
+		estDestBytes += len(d)
+	}
+	destBuilder := newDestArenaBuilder(len(persisted.Destinations), estDestBytes)
+	remoteBuilder := newRemoteMapBuilder(len(persisted.Entries), len(persisted.Entries)*24)
+
+	for _, p := range prior {
+		if s.local.has(p.name) {
 			continue
 		}
-		bound, exists := remote[name]
-		if !exists {
-			if len(remote) >= s.config.MaxEntries {
-				return ErrConfig
-			}
-			remote[name], owners[name] = destination, raw
-			continue
+		destID, ok := destBuilder.internString(p.dest)
+		if !ok {
+			return nil, ErrConfig
 		}
-		if bound == destination {
-			continue
-		}
-		conflicts++
-		if len(sample) < maxLoggedConflicts {
-			sample = append(sample, name)
+		if _, _, inserted := remoteBuilder.lookupOrInsert(p.name, destID, p.ownerIdx, s.config.MaxEntries); !inserted {
+			return nil, ErrConfig
 		}
 	}
-	if conflicts != 0 {
-		s.logger.Warn("addressbook: subscription conflicts with existing bindings ignored", "subscription", raw, "conflicts", conflicts, "names", sample)
+
+	sources := make([]sourceSnapshot, len(s.config.Subscriptions))
+	for subIdx, raw := range s.config.Subscriptions {
+		srcMap, present := persisted.Sources[raw]
+		if !present {
+			continue
+		}
+		srcEntries := make([]sourceEntry, 0, len(srcMap))
+		nameBuf := make([]byte, 0, len(srcMap)*24)
+		conflicts := 0
+		var sample []string
+		for name, persistedDestID := range srcMap {
+			if len(nameBuf)+len(name) > maxArenaBytes {
+				return nil, ErrConfig
+			}
+			destID, ok := destBuilder.internString(persisted.Destinations[persistedDestID])
+			if !ok {
+				return nil, ErrConfig
+			}
+			nameOff := uint32(len(nameBuf))
+			nameBuf = append(nameBuf, name...)
+			srcEntries = append(srcEntries, sourceEntry{
+				nameOff: nameOff,
+				nameLen: uint32(len(name)),
+				destID:  destID,
+			})
+			if err := s.bindEntry(name, destID, uint8(subIdx), &remoteBuilder, &conflicts, &sample); err != nil {
+				return nil, err
+			}
+		}
+		if conflicts != 0 {
+			s.logConflicts(raw, conflicts, sample)
+		}
+		sources[subIdx] = sourceSnapshot{present: true, nameArena: string(nameBuf), entries: srcEntries}
+	}
+
+	nameArena, entries := remoteBuilder.finish()
+	return &remoteState{
+		dests:     destBuilder.finish(),
+		nameArena: nameArena,
+		entries:   entries,
+		sources:   sources,
+		etag:      etags,
+		modified:  modified,
+	}, nil
+}
+
+func (s *Service) bindEntry(name string, destID uint32, subIdx uint8, remoteBuilder *remoteMapBuilder, conflicts *int, sample *[]string) error {
+	if s.local.has(name) {
+		return nil
+	}
+	existingDest, exists, inserted := remoteBuilder.lookupOrInsert(name, destID, subIdx, s.config.MaxEntries)
+	if !inserted {
+		return ErrConfig
+	}
+	if !exists || existingDest == destID {
+		return nil
+	}
+	*conflicts++
+	if len(*sample) < maxLoggedConflicts {
+		*sample = append(*sample, name)
 	}
 	return nil
 }
 
-func (s *Service) fetchSubscription(parent context.Context, client *http.Client, raw string, haveSnapshot bool, etag, modified string) (map[string]string, string, string, bool, error) {
+func (s *Service) logConflicts(raw string, conflicts int, sample []string) {
+	s.logger.Warn("addressbook: subscription conflicts with existing bindings ignored", "subscription", raw, "conflicts", conflicts, "names", sample)
+}
+
+func (s *Service) fetchSubscription(parent context.Context, client *http.Client, raw string, haveSnapshot bool, etag, modified string) (*parsedHosts, string, string, bool, error) {
 	u, err := subscriptionURL(raw)
 	if err != nil {
 		return nil, "", "", false, err
@@ -250,33 +402,10 @@ func (s *Service) fetchSubscription(parent context.Context, client *http.Client,
 		_ = response.Body.Close()
 		return nil, "", "", false, fmt.Errorf("addressbook: subscription HTTP status %d", response.StatusCode)
 	}
-	limited := io.LimitReader(response.Body, s.config.MaxResponseBytes+1)
-	data, readErr := io.ReadAll(limited)
+	parsed, parseErr := parseSubscriptionHosts(response.Body, s.config.MaxResponseBytes, s.config.MaxEntries)
 	closeErr := response.Body.Close()
-	if readErr != nil || closeErr != nil {
-		return nil, "", "", false, errors.Join(readErr, closeErr)
+	if parseErr != nil || closeErr != nil {
+		return nil, "", "", false, errors.Join(parseErr, closeErr)
 	}
-	defer clear(data)
-	if int64(len(data)) > s.config.MaxResponseBytes {
-		return nil, "", "", false, ErrConfig
-	}
-	entries, err := parseSubscriptionHosts(strings.NewReader(string(data)), s.config.MaxResponseBytes, s.config.MaxEntries)
-	if err != nil {
-		return nil, "", "", false, err
-	}
-	return entries, response.Header.Get("ETag"), response.Header.Get("Last-Modified"), false, nil
-}
-
-func cloneEntries(source map[string]string) map[string]string {
-	cloned := make(map[string]string, len(source))
-	maps.Copy(cloned, source)
-	return cloned
-}
-
-func cloneSources(source map[string]map[string]string) map[string]map[string]string {
-	cloned := make(map[string]map[string]string, len(source))
-	for key, entries := range source {
-		cloned[key] = cloneEntries(entries)
-	}
-	return cloned
+	return parsed, response.Header.Get("ETag"), response.Header.Get("Last-Modified"), false, nil
 }

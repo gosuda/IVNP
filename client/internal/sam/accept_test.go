@@ -199,3 +199,41 @@ func TestStreamAcceptDeadFirstAttachmentDoesNotConsumeInbound(t *testing.T) {
 		}
 	})
 }
+
+func TestAcceptRingWraparoundZeroesPoppedSlots(t *testing.T) {
+	ring := newAcceptRing(3)
+	for round := range 4 {
+		ch1, ch2 := make(chan acceptResult), make(chan acceptResult)
+		ring.push(acceptRequest{ctx: t.Context(), result: ch1})
+		ring.push(acceptRequest{ctx: t.Context(), result: ch2})
+		if ring.len() != 2 {
+			t.Fatalf("round %d len = %d, want 2", round, ring.len())
+		}
+		firstHead := ring.head
+		if got := ring.pop(); got.result != ch1 {
+			t.Fatalf("round %d first pop mismatch", round)
+		}
+		if ring.buf[firstHead].ctx != nil || ring.buf[firstHead].result != nil {
+			t.Fatalf("round %d popped slot retained pointers", round)
+		}
+		ch3 := make(chan acceptResult)
+		ring.push(acceptRequest{ctx: t.Context(), result: ch3})
+		if ring.len() != 2 {
+			t.Fatalf("round %d len after wrap push = %d, want 2", round, ring.len())
+		}
+		if got := ring.pop(); got.result != ch2 {
+			t.Fatalf("round %d second pop mismatch", round)
+		}
+		if got := ring.pop(); got.result != ch3 {
+			t.Fatalf("round %d third pop mismatch", round)
+		}
+		if ring.len() != 0 {
+			t.Fatalf("round %d final len = %d, want 0", round, ring.len())
+		}
+	}
+	for i, slot := range ring.buf {
+		if slot.ctx != nil || slot.result != nil {
+			t.Fatalf("slot %d retained pointer after drain", i)
+		}
+	}
+}

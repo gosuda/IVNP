@@ -1,7 +1,6 @@
 package frontend
 
 import (
-	"bufio"
 	"context"
 	"fmt"
 	"io"
@@ -284,7 +283,10 @@ func (p *HTTPProxy) forwardOutproxyConnect(w http.ResponseWriter, request *http.
 		rejectHTTP(w, request, "I2P outproxy unavailable", http.StatusBadGateway)
 		return
 	}
-	outproxyReader := bufio.NewReader(outbound)
+	outproxyReader := acquireProxyReader(outbound)
+	defer func() {
+		releaseProxyReader(outproxyReader)
+	}()
 	response, err := http.ReadResponse(outproxyReader, request)
 	if err != nil {
 		rejectHTTP(w, request, "I2P outproxy unavailable", http.StatusBadGateway)
@@ -315,7 +317,12 @@ func (p *HTTPProxy) forwardOutproxyConnect(w http.ResponseWriter, request *http.
 	if err = buffered.Flush(); err != nil {
 		return
 	}
-	relayConnections(client, &readerConn{Conn: outbound, reader: outproxyReader}, buffered.Reader)
+	rightConn := detachReaderConn(outbound, outproxyReader)
+	releaseProxyReader(outproxyReader)
+	outproxyReader = nil
+	leftReader := detachReader(client, buffered.Reader)
+	buffered = nil
+	relayConnections(client, rightConn, leftReader)
 }
 
 func (p *HTTPProxy) relayDirectConnect(w http.ResponseWriter, request *http.Request, outbound net.Conn) {
@@ -335,7 +342,9 @@ func (p *HTTPProxy) relayDirectConnect(w http.ResponseWriter, request *http.Requ
 	if err := buffered.Flush(); err != nil {
 		return
 	}
-	relayConnections(client, outbound, buffered.Reader)
+	leftReader := detachReader(client, buffered.Reader)
+	buffered = nil
+	relayConnections(client, outbound, leftReader)
 }
 
 func (p *HTTPProxy) exchangeHTTP(w http.ResponseWriter, request *http.Request, outbound net.Conn, outproxy bool) {
@@ -364,7 +373,9 @@ func (p *HTTPProxy) exchangeHTTP(w http.ResponseWriter, request *http.Request, o
 		rejectHTTP(w, request, "I2P destination unavailable", http.StatusBadGateway)
 		return
 	}
-	response, err := http.ReadResponse(bufio.NewReader(outbound), request)
+	responseReader := acquireProxyReader(outbound)
+	defer releaseProxyReader(responseReader)
+	response, err := http.ReadResponse(responseReader, request)
 	if err != nil {
 		rejectHTTP(w, request, "I2P destination unavailable", http.StatusBadGateway)
 		return
@@ -375,10 +386,11 @@ func (p *HTTPProxy) exchangeHTTP(w http.ResponseWriter, request *http.Request, o
 
 func writeHTTPResponse(w http.ResponseWriter, response *http.Response) {
 	removeHopByHopHeaders(response.Header)
+	dst := w.Header()
 	for name, values := range response.Header {
-		w.Header()[name] = append([]string(nil), values...)
+		dst[name] = values
 	}
-	w.Header().Set("Connection", "close")
+	dst.Set("Connection", "close")
 	w.WriteHeader(response.StatusCode)
 	_, _ = io.Copy(w, response.Body)
 }
@@ -517,15 +529,6 @@ func validDNSCharacter(character rune) bool {
 	isLetter := character >= 'a' && character <= 'z'
 	isDigit := character >= '0' && character <= '9'
 	return isLetter || isDigit || character == '-'
-}
-
-type readerConn struct {
-	net.Conn
-	reader io.Reader
-}
-
-func (c *readerConn) Read(buffer []byte) (int, error) {
-	return c.reader.Read(buffer)
 }
 
 func removeHopByHopHeaders(header http.Header) {

@@ -520,6 +520,15 @@ func (r *DedicatedNetworkRunner) CrawlStep(ctx context.Context) int {
 	return added
 }
 
+func (r *DedicatedNetworkRunner) shouldVerifyPeer(hash foundation.Hash, publishedMillis uint64) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if prev, exists := r.peers[hash]; exists {
+		return time.UnixMilli(int64(publishedMillis)).After(prev.PublishedAt)
+	}
+	return len(r.peers) < maxDedicatedSeedFiles
+}
+
 func (r *DedicatedNetworkRunner) harvestFromSubsystem(sub *node.Subsystem) int {
 	if sub == nil {
 		return 0
@@ -527,6 +536,16 @@ func (r *DedicatedNetworkRunner) harvestFromSubsystem(sub *node.Subsystem) int {
 	localHash := sub.Hash()
 	var harvested []PeerRecord
 	sub.NetDBVisitRouters(func(ref controlplane.NetworkDatabaseRouterRef) bool {
+		hash := ref.Hash
+		if hash == (foundation.Hash{}) {
+			hash = ref.Info.Hash()
+		}
+		if hash == localHash {
+			return true
+		}
+		if !r.shouldVerifyPeer(hash, ref.Info.Published) {
+			return true
+		}
 		raw := ref.Info.Bytes()
 		if len(raw) == 0 {
 			return true
@@ -538,6 +557,9 @@ func (r *DedicatedNetworkRunner) harvestFromSubsystem(sub *node.Subsystem) int {
 		harvested = append(harvested, rec)
 		return true
 	})
+	if len(harvested) == 0 {
+		return 0
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	added := 0
