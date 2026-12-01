@@ -226,6 +226,15 @@ func TestSaveRejectsBoundsAndMismatchedIdentityKeys(t *testing.T) {
 	if err := store.Save(bundle); !errors.Is(err, ErrInvalidBundle) {
 		t.Fatalf("Save(overlong name) error = %v", err)
 	}
+
+	store.MaxNameBytes = DefaultMaxNameBytes
+	delete(bundle.Destinations, "long")
+	corruptLegacy := first
+	corruptLegacy.EncryptionPrivate[0] ^= 1
+	bundle.Destinations["one"] = corruptLegacy
+	if err := store.Save(bundle); !errors.Is(err, ErrInvalidBundle) {
+		t.Fatalf("Save(mismatched ElGamal private key) error = %v", err)
+	}
 }
 
 func TestLoadOrCreateRejectsOrphanedStateOrKey(t *testing.T) {

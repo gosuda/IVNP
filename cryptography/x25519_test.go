@@ -74,6 +74,77 @@ func TestX25519PrivateKeyZeroAllocAndLowOrderRejection(t *testing.T) {
 	}
 }
 
+func TestInitX25519PrivateKeyZeroAllocAndValidation(t *testing.T) {
+	scalar := bytes.Repeat([]byte{0x19}, 32)
+	peerKey, err := NewX25519PrivateKey(bytes.Repeat([]byte{0x2a}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peerKey.ReleaseSensitive()
+	var peerPub [32]byte
+	if err = peerKey.PublicKey(&peerPub); err != nil {
+		t.Fatal(err)
+	}
+
+	heapKey, err := NewX25519PrivateKey(scalar)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer heapKey.ReleaseSensitive()
+	var wantPub, wantShared [32]byte
+	if err = heapKey.PublicKey(&wantPub); err != nil {
+		t.Fatal(err)
+	}
+	if err = heapKey.ECDH(&wantShared, peerPub[:]); err != nil {
+		t.Fatal(err)
+	}
+
+	var stackKey X25519PrivateKey
+	var gotPub, gotShared [32]byte
+	if err = InitX25519PrivateKey(&stackKey, scalar); err != nil {
+		t.Fatal(err)
+	}
+	if err = stackKey.PublicKey(&gotPub); err != nil {
+		t.Fatal(err)
+	}
+	if err = stackKey.ECDH(&gotShared, peerPub[:]); err != nil {
+		t.Fatal(err)
+	}
+	stackKey.ReleaseSensitive()
+	if gotPub != wantPub || gotShared != wantShared {
+		t.Fatalf("InitX25519PrivateKey mismatch: pub=%x/%x shared=%x/%x", gotPub, wantPub, gotShared, wantShared)
+	}
+	if stackKey.scalar != ([32]byte{}) || stackKey.public != ([32]byte{}) || !stackKey.released {
+		t.Fatal("stack key retained sensitive material after release")
+	}
+
+	if err = InitX25519PrivateKey(nil, scalar); !errors.Is(err, ErrDestination) {
+		t.Fatalf("nil dst error = %v, want %v", err, ErrDestination)
+	}
+	if err = InitX25519PrivateKey(&stackKey, scalar[:31]); !errors.Is(err, ErrKeyLength) {
+		t.Fatalf("short scalar error = %v, want %v", err, ErrKeyLength)
+	}
+	if err = stackKey.PublicKey(&gotPub); !errors.Is(err, ErrSensitiveReleased) {
+		t.Fatalf("use after failed init = %v, want %v", err, ErrSensitiveReleased)
+	}
+
+	if allocs := testing.AllocsPerRun(100, func() {
+		var ephemeral X25519PrivateKey
+		if initErr := InitX25519PrivateKey(&ephemeral, scalar); initErr != nil {
+			t.Fatal(initErr)
+		}
+		if pubErr := ephemeral.PublicKey(&gotPub); pubErr != nil {
+			t.Fatal(pubErr)
+		}
+		if dhErr := ephemeral.ECDH(&gotShared, peerPub[:]); dhErr != nil {
+			t.Fatal(dhErr)
+		}
+		ephemeral.ReleaseSensitive()
+	}); allocs != 0 {
+		t.Fatalf("InitX25519PrivateKey+PublicKey+ECDH+ReleaseSensitive allocs = %v, want 0", allocs)
+	}
+}
+
 func mustHex32(t *testing.T, s string) []byte {
 	t.Helper()
 	decoded, err := hex.DecodeString(s)

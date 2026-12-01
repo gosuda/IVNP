@@ -2,6 +2,7 @@
 package packet
 
 import (
+	"math"
 	"sync"
 
 	"gosuda.org/ivnp/internal/pool"
@@ -10,18 +11,18 @@ import (
 // Buffer is a single-owner packet buffer that supports prepending headers and appending payloads.
 // It is not safe for concurrent use. Slices returned by its methods borrow the underlying memory.
 type Buffer struct {
-	buf      []byte
 	lease    *pool.Lease
-	reserved int
-	start    int
-	end      int
-	limit    int
+	data     []byte
+	reserved int32
+	start    int32
+	end      int32
+	limit    int32
 	released bool
 }
 
 // Acquire gets a Buffer with headroom for reserved header bytes and payloadCapacity payload bytes.
 func Acquire(reserved, payloadCapacity int) (*Buffer, bool) {
-	if reserved < 0 || payloadCapacity < 0 || reserved > maxInt-payloadCapacity {
+	if reserved < 0 || payloadCapacity < 0 || reserved > math.MaxInt32-payloadCapacity {
 		return nil, false
 	}
 
@@ -39,12 +40,12 @@ func Acquire(reserved, payloadCapacity int) (*Buffer, bool) {
 		return nil, false
 	}
 	*b = Buffer{
-		buf:      bytes,
 		lease:    lease,
-		reserved: reserved,
-		start:    reserved,
-		end:      reserved,
-		limit:    limit,
+		data:     bytes,
+		reserved: int32(reserved),
+		start:    int32(reserved),
+		end:      int32(reserved),
+		limit:    int32(limit),
 	}
 	return b, true
 }
@@ -65,28 +66,29 @@ func (b *Buffer) Push(n int) ([]byte, bool) {
 	if !b.live() || n < 0 || n > b.availableHeader() {
 		return nil, false
 	}
-	b.start -= n
-	return b.buf[b.start : b.start+n], true
+	end := b.start
+	b.start -= int32(n)
+	return b.data[b.start:end], true
 }
 
 // Append reserves n bytes at the end of the payload and returns the writable slice.
 func (b *Buffer) Append(n int) ([]byte, bool) {
-	if !b.live() || n < 0 || n > b.limit-b.end {
+	if !b.live() || n < 0 || n > int(b.limit-b.end) {
 		return nil, false
 	}
 	start := b.end
-	b.end += n
-	return b.buf[start:b.end], true
+	b.end += int32(n)
+	return b.data[start:b.end], true
 }
 
 // Consume advances the read cursor by n bytes and returns the consumed slice.
 func (b *Buffer) Consume(n int) ([]byte, bool) {
-	if !b.live() || n < 0 || n > b.end-b.start {
+	if !b.live() || n < 0 || n > int(b.end-b.start) {
 		return nil, false
 	}
 	start := b.start
-	b.start += n
-	return b.buf[start:b.start], true
+	b.start += int32(n)
+	return b.data[start:b.start], true
 }
 
 // Header returns the active header bytes.
@@ -95,9 +97,9 @@ func (b *Buffer) Header() ([]byte, bool) {
 		return nil, false
 	}
 	if b.start >= b.reserved {
-		return b.buf[b.reserved:b.reserved], true
+		return b.data[b.reserved:b.reserved], true
 	}
-	return b.buf[b.start:b.reserved], true
+	return b.data[b.start:b.reserved], true
 }
 
 // Payload returns the active payload bytes.
@@ -106,7 +108,7 @@ func (b *Buffer) Payload() ([]byte, bool) {
 		return nil, false
 	}
 	start := max(b.start, b.reserved)
-	return b.buf[start:b.end], true
+	return b.data[start:b.end], true
 }
 
 // Bytes returns all active bytes (headers + payload).
@@ -114,7 +116,7 @@ func (b *Buffer) Bytes() ([]byte, bool) {
 	if !b.live() {
 		return nil, false
 	}
-	return b.buf[b.start:b.end], true
+	return b.data[b.start:b.end], true
 }
 
 // AvailableHeader returns remaining header headroom.
@@ -130,14 +132,14 @@ func (b *Buffer) AvailablePayload() (int, bool) {
 	if !b.live() {
 		return 0, false
 	}
-	return b.limit - b.end, true
+	return int(b.limit - b.end), true
 }
 
 func (b *Buffer) availableHeader() int {
 	if b.start > b.reserved {
 		return 0
 	}
-	return b.start
+	return int(b.start)
 }
 
 func (b *Buffer) live() bool {
@@ -149,5 +151,3 @@ var bufferPool = sync.Pool{
 		return new(Buffer)
 	},
 }
-
-const maxInt = int(^uint(0) >> 1)

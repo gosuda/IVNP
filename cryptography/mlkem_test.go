@@ -28,11 +28,19 @@ func TestMLKEMFIPS203Encapsulation(t *testing.T) {
 			}
 			shared, ciphertext, err := Encapsulate(parsed)
 			if err != nil || len(ciphertext) != params.CiphertextSize {
-				t.Fatalf("Encapsulate = %d, %v", len(ciphertext), err)
+				t.Fatalf("Encapsulate(parsed) = %d, %v", len(ciphertext), err)
 			}
 			opened, err := private.Decapsulate(ciphertext)
 			if err != nil || !bytes.Equal(opened[:], shared[:]) {
 				t.Fatalf("Decapsulate = %x, %v", opened, err)
+			}
+			sharedDirect, ciphertextDirect, err := Encapsulate(public)
+			if err != nil || len(ciphertextDirect) != params.CiphertextSize {
+				t.Fatalf("Encapsulate(generated) = %d, %v", len(ciphertextDirect), err)
+			}
+			openedDirect, err := private.Decapsulate(ciphertextDirect)
+			if err != nil || !bytes.Equal(openedDirect[:], sharedDirect[:]) {
+				t.Fatalf("Decapsulate(generated) = %x, %v", openedDirect, err)
 			}
 			if _, err := private.Decapsulate(ciphertext[:len(ciphertext)-1]); err != ErrMLKEM {
 				t.Fatalf("short ciphertext error = %v, want ErrMLKEM", err)
@@ -69,10 +77,61 @@ func TestMLKEMPrivateReleaseZeroizesSeed(t *testing.T) {
 	}
 	private.ReleaseSensitive()
 	private.ReleaseSensitive()
-	if private.seed != [mlkem.SeedSize]byte{} || !private.released {
-		t.Fatal("released ML-KEM key retained seed")
+	if private.seed != [mlkem.SeedSize]byte{} || private.dk768 != nil || private.dk1024 != nil || !private.released {
+		t.Fatal("released ML-KEM key retained seed or decapsulation key")
 	}
 	if _, err := private.Decapsulate(make([]byte, mlkem.CiphertextSize768)); !errors.Is(err, ErrSensitiveReleased) {
 		t.Fatalf("Decapsulate after release = %v", err)
+	}
+}
+
+func BenchmarkMLKEM(b *testing.B) {
+	for _, tc := range []struct {
+		name       string
+		cryptoType uint16
+	}{
+		{"768", MLKEM768X25519},
+		{"1024", MLKEM1024X25519},
+	} {
+		public, private, err := GenerateMLKEM(tc.cryptoType)
+		if err != nil {
+			b.Fatal(err)
+		}
+		b.Cleanup(private.ReleaseSensitive)
+		parsed, err := NewMLKEMPublicKey(tc.cryptoType, public.Bytes())
+		if err != nil {
+			b.Fatal(err)
+		}
+		_, ciphertext, err := Encapsulate(parsed)
+		if err != nil {
+			b.Fatal(err)
+		}
+
+		b.Run("Generate-"+tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				_, priv, err := GenerateMLKEM(tc.cryptoType)
+				if err != nil {
+					b.Fatal(err)
+				}
+				priv.ReleaseSensitive()
+			}
+		})
+		b.Run("Encapsulate-"+tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, _, err := Encapsulate(parsed); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+		b.Run("Decapsulate-"+tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := private.Decapsulate(ciphertext); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
 	}
 }

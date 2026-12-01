@@ -169,3 +169,49 @@ func TestParsersEnforceI2PDNetdbCapsBeforeFieldTraversal(t *testing.T) {
 		t.Fatalf("LeaseSet cap error = %v", err)
 	}
 }
+
+func TestRouterInfoNetIDParsing(t *testing.T) {
+	makeOpts := func(entries []foundation.MappingEntry) foundation.Mapping {
+		n, err := foundation.MappingEncodedLen(entries)
+		if err != nil {
+			t.Fatal(err)
+		}
+		buf := make([]byte, n)
+		if _, err := foundation.MarshalMappingTo(buf, entries); err != nil {
+			t.Fatal(err)
+		}
+		m, _, err := foundation.ParseCanonicalMapping(buf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+
+	if got, err := (RouterInfo{Options: makeOpts(nil)}).NetID(); err != nil || got != NativeNetID {
+		t.Fatalf("absent NetID = %d, %v; want %d", got, err, NativeNetID)
+	}
+	for _, tc := range []struct {
+		raw  string
+		want uint32
+	}{
+		{"0", 0},
+		{"2", 2},
+		{"002", 2},
+		{"255", 255},
+	} {
+		r := RouterInfo{Options: makeOpts([]foundation.MappingEntry{
+			{Key: []byte("caps"), Value: []byte("f")},
+			{Key: []byte("netId"), Value: []byte(tc.raw)},
+			{Key: []byte("router.version"), Value: []byte("0.9.64")},
+		})}
+		if got, err := r.NetID(); err != nil || got != tc.want {
+			t.Fatalf("NetID(%q) = %d, %v; want %d", tc.raw, got, err, tc.want)
+		}
+	}
+	for _, invalid := range []string{"", "256", "-1", "+2", "2a", "999999999999999999999"} {
+		r := RouterInfo{Options: makeOpts([]foundation.MappingEntry{{Key: []byte("netId"), Value: []byte(invalid)}})}
+		if _, err := r.NetID(); !errors.Is(err, ErrInvalidNetID) {
+			t.Fatalf("NetID(%q) = %v, want ErrInvalidNetID", invalid, err)
+		}
+	}
+}

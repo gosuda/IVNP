@@ -113,6 +113,29 @@ func TestMappingRoundTripAndCanonicalValidation(t *testing.T) {
 	if err != nil || !ok || string(key) != "caps" || string(value) != "f" {
 		t.Fatalf("first mapping entry = %q=%q, %t, %v", key, value, ok, err)
 	}
+	canonical, consumed, err := ParseCanonicalMapping(wire)
+	if err != nil || consumed != n {
+		t.Fatalf("ParseCanonicalMapping() = %d, %v", consumed, err)
+	}
+	if got, found, err := canonical.LookupCanonical([]byte("caps")); err != nil || !found || string(got) != "f" {
+		t.Fatalf("LookupCanonical(caps) = %q, %t, %v", got, found, err)
+	}
+	if got, found, err := canonical.LookupCanonical([]byte("netId")); err != nil || !found || string(got) != "2" {
+		t.Fatalf("LookupCanonical(netId) = %q, %t, %v", got, found, err)
+	}
+	for _, missing := range []string{"aaa", "host", "zzz"} {
+		if got, found, err := canonical.LookupCanonical([]byte(missing)); err != nil || found || got != nil {
+			t.Fatalf("LookupCanonical(%q) = %q, %t, %v", missing, got, found, err)
+		}
+	}
+	unsorted := []byte{0, 12, 1, 'z', '=', 1, '1', ';', 1, 'a', '=', 1, '2', ';'}
+	if _, _, err := ParseCanonicalMapping(unsorted); !errors.Is(err, ErrUnsortedMapping) {
+		t.Fatalf("ParseCanonicalMapping(unsorted) = %v, want ErrUnsortedMapping", err)
+	}
+	duplicate := []byte{0, 12, 1, 'a', '=', 1, '1', ';', 1, 'a', '=', 1, '2', ';'}
+	if _, _, err := ParseCanonicalMapping(duplicate); !errors.Is(err, ErrUnsortedMapping) {
+		t.Fatalf("ParseCanonicalMapping(duplicate) = %v, want ErrUnsortedMapping", err)
+	}
 }
 
 func TestMappingRejectsNonCanonicalEntries(t *testing.T) {

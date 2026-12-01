@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"crypto/ecdh"
 	"crypto/ed25519"
+	"encoding/base32"
 	"encoding/base64"
+	"errors"
 	"strings"
 	"testing"
 
@@ -81,6 +83,37 @@ func TestI2PBase64RoundTripsPaddedAndUnpaddedValues(t *testing.T) {
 		if err != nil || !bytes.Equal(decoded, raw) {
 			t.Fatalf("DecodeI2PBase64(%q) = %x, %v", value, decoded, err)
 		}
+		var dst [16]byte
+		decodedTo, err := DecodeI2PBase64To(dst[:], []byte(value))
+		if err != nil || !bytes.Equal(decodedTo, raw) {
+			t.Fatalf("DecodeI2PBase64To(%q) = %x, %v", value, decodedTo, err)
+		}
+	}
+	if got, err := DecodeI2PBase64To(make([]byte, 4), nil); err != nil || len(got) != 0 {
+		t.Fatalf("DecodeI2PBase64To(nil) = %x, %v", got, err)
+	}
+	if _, err := DecodeI2PBase64To(make([]byte, 2), []byte(encoded)); !errors.Is(err, ErrDestinationSmall) {
+		t.Fatalf("DecodeI2PBase64To(small) = %v, want ErrDestinationSmall", err)
+	}
+	if _, err := DecodeI2PBase64([]byte("!!!=")); err == nil {
+		t.Fatal("DecodeI2PBase64 accepted corrupt padded input")
+	}
+	if _, err := DecodeI2PBase64([]byte("!!!")); err == nil {
+		t.Fatal("DecodeI2PBase64 accepted corrupt unpadded input")
+	}
+}
+
+func TestB32MatchesStdBase32Lower(t *testing.T) {
+	var h Hash
+	for i := range h {
+		h[i] = byte(i * 7)
+	}
+	want := strings.ToLower(base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(h[:])) + ".b32.i2p"
+	if got := B32(h); got != want {
+		t.Fatalf("B32() = %q, want %q", got, want)
+	}
+	if allocs := testing.AllocsPerRun(100, func() { _ = B32(h) }); allocs > 1 {
+		t.Fatalf("B32 allocs = %v, want <= 1", allocs)
 	}
 }
 

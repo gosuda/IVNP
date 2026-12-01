@@ -28,9 +28,18 @@ func CreatePrivate(path string) (*os.File, error) {
 
 // ValidateOwnedFile rejects foreign ownership, hard links and non-regular files.
 func ValidateOwnedFile(file *os.File) error {
-	info, err := file.Stat()
-	if err != nil {
-		return err
+	return ValidateOwnedFileInfo(file, nil)
+}
+
+// ValidateOwnedFileInfo rejects foreign ownership, hard links and non-regular
+// files, reusing info when provided to avoid an extra fstat syscall.
+func ValidateOwnedFileInfo(file *os.File, info os.FileInfo) error {
+	if info == nil {
+		var err error
+		info, err = file.Stat()
+		if err != nil {
+			return err
+		}
 	}
 	stat, ok := info.Sys().(*syscall.Stat_t)
 	if !ok || !info.Mode().IsRegular() || stat.Uid != uint32(os.Getuid()) || stat.Nlink != 1 {
@@ -41,9 +50,18 @@ func ValidateOwnedFile(file *os.File) error {
 
 // ValidateNoSharedWrite rejects files that the group or other users can write.
 func ValidateNoSharedWrite(file *os.File) error {
-	info, err := file.Stat()
-	if err != nil {
-		return err
+	return ValidateNoSharedWriteInfo(file, nil)
+}
+
+// ValidateNoSharedWriteInfo rejects files that the group or other users can
+// write, reusing info when provided to avoid an extra fstat syscall.
+func ValidateNoSharedWriteInfo(file *os.File, info os.FileInfo) error {
+	if info == nil {
+		var err error
+		info, err = file.Stat()
+		if err != nil {
+			return err
+		}
 	}
 	if info.Mode().Perm()&0o022 != 0 {
 		return ErrUnsafePermissions
@@ -53,11 +71,20 @@ func ValidateNoSharedWrite(file *os.File) error {
 
 // ValidatePrivateAccess requires an owned regular file without group or other access.
 func ValidatePrivateAccess(file *os.File) error {
-	if err := ValidateOwnedFile(file); err != nil {
-		return err
+	return ValidatePrivateAccessInfo(file, nil)
+}
+
+// ValidatePrivateAccessInfo requires an owned regular file without group or
+// other access, reusing info when provided to avoid extra fstat syscalls.
+func ValidatePrivateAccessInfo(file *os.File, info os.FileInfo) error {
+	if info == nil {
+		var err error
+		info, err = file.Stat()
+		if err != nil {
+			return err
+		}
 	}
-	info, err := file.Stat()
-	if err != nil {
+	if err := ValidateOwnedFileInfo(file, info); err != nil {
 		return err
 	}
 	if info.Mode().Perm()&0o077 != 0 {
@@ -68,11 +95,20 @@ func ValidatePrivateAccess(file *os.File) error {
 
 // ValidatePrivateFile additionally requires owner-only permissions.
 func ValidatePrivateFile(file *os.File) error {
-	if err := ValidateOwnedFile(file); err != nil {
-		return err
+	return ValidatePrivateFileInfo(file, nil)
+}
+
+// ValidatePrivateFileInfo requires an owned regular file with 0600 permissions,
+// reusing info when provided to avoid extra fstat syscalls.
+func ValidatePrivateFileInfo(file *os.File, info os.FileInfo) error {
+	if info == nil {
+		var err error
+		info, err = file.Stat()
+		if err != nil {
+			return err
+		}
 	}
-	info, err := file.Stat()
-	if err != nil {
+	if err := ValidateOwnedFileInfo(file, info); err != nil {
 		return err
 	}
 	if info.Mode().Perm() != 0o600 {

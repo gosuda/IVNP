@@ -13,7 +13,10 @@ import (
 	"golang.org/x/crypto/hkdf"
 )
 
-var ErrEncryptedSigningKey = errors.New("i2p: invalid encrypted LeaseSet signing key")
+var (
+	ErrEncryptedSigningKey = errors.New("i2p: invalid encrypted LeaseSet signing key")
+	i2pBlindingInfo        = []byte("i2pblinding1")
+)
 
 // GenerateRed25519Key generates a random Red25519 scalar and its corresponding public point.
 func GenerateRed25519Key() (public, private [32]byte, err error) {
@@ -55,11 +58,11 @@ func Red25519Sign(private [32]byte, message []byte) ([]byte, error) {
 		return nil, ErrEncryptedSigningKey
 	}
 	encodedR := new(edwards25519.Point).ScalarBaseMult(r).Bytes()
-	kDigest := sha512.New()
-	kDigest.Write(encodedR)
-	kDigest.Write(public)
-	kDigest.Write(message)
-	kDigest.Sum(digest[:0])
+	rDigest.Reset()
+	rDigest.Write(encodedR)
+	rDigest.Write(public)
+	rDigest.Write(message)
+	rDigest.Sum(digest[:0])
 	k, err := new(edwards25519.Scalar).SetUniformBytes(digest[:])
 	clear(digest[:])
 	if err != nil {
@@ -72,39 +75,45 @@ func Red25519Sign(private [32]byte, message []byte) ([]byte, error) {
 	return signature, nil
 }
 
-func encryptedKeyData(signingType SigningKeyType, public []byte) ([]byte, error) {
+func writeEncryptedKeyData(dst []byte, signingType SigningKeyType, public []byte) error {
 	if (signingType != SigningEdDSASHA512Ed25519 && signingType != SigningRedDSASHA512Ed25519) || len(public) != 32 {
-		return nil, ErrEncryptedSigningKey
+		return ErrEncryptedSigningKey
 	}
-	data := make([]byte, 36)
-	copy(data, public)
-	binary.BigEndian.PutUint16(data[32:34], uint16(signingType))
-	binary.BigEndian.PutUint16(data[34:36], uint16(SigningRedDSASHA512Ed25519))
-	return data, nil
+	copy(dst[:32], public)
+	binary.BigEndian.PutUint16(dst[32:34], uint16(signingType))
+	binary.BigEndian.PutUint16(dst[34:36], uint16(SigningRedDSASHA512Ed25519))
+	return nil
 }
 
 // EncryptedLeaseSetAlpha computes the blinding scalar (alpha) for the specified date and secret.
 func EncryptedLeaseSetAlpha(signingType SigningKeyType, public []byte, date time.Time, secret []byte) ([32]byte, error) {
 	var out [32]byte
-	keydata, err := encryptedKeyData(signingType, public)
-	if err != nil {
+	var saltInput [52]byte
+	copy(saltInput[:16], "I2PGenerateAlpha")
+	if err := writeEncryptedKeyData(saltInput[16:], signingType, public); err != nil {
 		return out, err
 	}
-	hash := sha256.New()
-	hash.Write([]byte("I2PGenerateAlpha"))
-	hash.Write(keydata)
-	salt := hash.Sum(nil)
-	dateString := []byte(date.UTC().Format("20060102"))
-	ikm := make([]byte, 0, len(dateString)+len(secret))
-	ikm = append(ikm, dateString...)
-	ikm = append(ikm, secret...)
+	salt := sha256.Sum256(saltInput[:])
+	clear(saltInput[:])
+	defer clear(salt[:])
+
+	var ikmStack [128]byte
+	var ikm []byte
+	if 8+len(secret) <= len(ikmStack) {
+		ikm = date.UTC().AppendFormat(ikmStack[:0], "20060102")
+		ikm = append(ikm, secret...)
+	} else {
+		ikm = make([]byte, 0, 8+len(secret))
+		ikm = date.UTC().AppendFormat(ikm, "20060102")
+		ikm = append(ikm, secret...)
+	}
+	defer clear(ikm)
+
 	var uniform [64]byte
-	if _, err = io.ReadFull(hkdf.New(sha256.New, ikm, salt, []byte("i2pblinding1")), uniform[:]); err != nil {
+	if _, err := io.ReadFull(hkdf.New(sha256.New, ikm, salt[:], i2pBlindingInfo), uniform[:]); err != nil {
+		clear(uniform[:])
 		return out, err
 	}
-	clear(keydata)
-	clear(salt)
-	clear(ikm)
 	scalar, err := new(edwards25519.Scalar).SetUniformBytes(uniform[:])
 	clear(uniform[:])
 	if err != nil {
@@ -179,20 +188,23 @@ func BlindEncryptedLeaseSetPrivate(signingType SigningKeyType, private []byte, p
 // EncryptedLeaseSetSubcredential derives the subcredential binding the unblinded signing key to the blinded key.
 func EncryptedLeaseSetSubcredential(signingType SigningKeyType, public []byte, blinded []byte) ([32]byte, error) {
 	var subcredential [32]byte
-	keydata, err := encryptedKeyData(signingType, public)
-	if err != nil || len(blinded) != 32 {
+	if len(blinded) != 32 {
 		return subcredential, ErrEncryptedSigningKey
 	}
-	credentialHash := sha256.New()
-	credentialHash.Write([]byte("credential"))
-	credentialHash.Write(keydata)
-	credential := credentialHash.Sum(nil)
-	subHash := sha256.New()
-	subHash.Write([]byte("subcredential"))
-	subHash.Write(credential)
-	subHash.Write(blinded)
-	copy(subcredential[:], subHash.Sum(nil))
-	clear(keydata)
-	clear(credential)
+	var credInput [46]byte
+	copy(credInput[:10], "credential")
+	if err := writeEncryptedKeyData(credInput[10:], signingType, public); err != nil {
+		return subcredential, err
+	}
+	credential := sha256.Sum256(credInput[:])
+	clear(credInput[:])
+
+	var subInput [77]byte
+	copy(subInput[:13], "subcredential")
+	copy(subInput[13:45], credential[:])
+	copy(subInput[45:77], blinded)
+	subcredential = sha256.Sum256(subInput[:])
+	clear(credential[:])
+	clear(subInput[:])
 	return subcredential, nil
 }

@@ -240,3 +240,22 @@ func BenchmarkElGamalDecrypt(b *testing.B) {
 		}
 	})
 }
+
+func TestElGamalDecryptZeroAlloc(t *testing.T) {
+	public, private, err := GenerateElGamalKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ciphertext, err := EncryptElGamal(make([]byte, ElGamalCiphertextSize), public, make([]byte, ElGamalPlaintextSize))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dst := make([]byte, ElGamalPlaintextSize)
+	if allocs := testing.AllocsPerRun(5, func() {
+		if _, err := DecryptElGamal(dst, private, ciphertext); err != nil {
+			t.Fatal(err)
+		}
+	}); allocs != 0 {
+		t.Fatalf("DecryptElGamal allocs = %v, want 0", allocs)
+	}
+}

@@ -38,29 +38,35 @@ func (c *Cursor) ReadU8() (uint8, error) {
 
 // ReadU16 reads a 16-bit big-endian integer.
 func (c *Cursor) ReadU16() (uint16, error) {
-	b, err := c.ReadBytes(2)
-	if err != nil {
-		return 0, err
+	off := c.off
+	if len(c.buf)-off < 2 {
+		return 0, ErrShortBuffer
 	}
-	return binary.BigEndian.Uint16(b), nil
+	v := binary.BigEndian.Uint16(c.buf[off:])
+	c.off = off + 2
+	return v, nil
 }
 
 // ReadU32 reads a 32-bit big-endian integer.
 func (c *Cursor) ReadU32() (uint32, error) {
-	b, err := c.ReadBytes(4)
-	if err != nil {
-		return 0, err
+	off := c.off
+	if len(c.buf)-off < 4 {
+		return 0, ErrShortBuffer
 	}
-	return binary.BigEndian.Uint32(b), nil
+	v := binary.BigEndian.Uint32(c.buf[off:])
+	c.off = off + 4
+	return v, nil
 }
 
 // ReadU64 reads a 64-bit big-endian integer.
 func (c *Cursor) ReadU64() (uint64, error) {
-	b, err := c.ReadBytes(8)
-	if err != nil {
-		return 0, err
+	off := c.off
+	if len(c.buf)-off < 8 {
+		return 0, ErrShortBuffer
 	}
-	return binary.BigEndian.Uint64(b), nil
+	v := binary.BigEndian.Uint64(c.buf[off:])
+	c.off = off + 8
+	return v, nil
 }
 
 // ReadBytes reads the next n bytes without copying.
@@ -107,31 +113,34 @@ func (w *Writer) PutU8(v uint8) error {
 
 // PutU16 writes a 16-bit big-endian integer.
 func (w *Writer) PutU16(v uint16) error {
-	b, err := w.Reserve(2)
-	if err != nil {
-		return err
+	off := w.off
+	if len(w.buf)-off < 2 {
+		return ErrShortBuffer
 	}
-	binary.BigEndian.PutUint16(b, v)
+	binary.BigEndian.PutUint16(w.buf[off:], v)
+	w.off = off + 2
 	return nil
 }
 
 // PutU32 writes a 32-bit big-endian integer.
 func (w *Writer) PutU32(v uint32) error {
-	b, err := w.Reserve(4)
-	if err != nil {
-		return err
+	off := w.off
+	if len(w.buf)-off < 4 {
+		return ErrShortBuffer
 	}
-	binary.BigEndian.PutUint32(b, v)
+	binary.BigEndian.PutUint32(w.buf[off:], v)
+	w.off = off + 4
 	return nil
 }
 
 // PutU64 writes a 64-bit big-endian integer.
 func (w *Writer) PutU64(v uint64) error {
-	b, err := w.Reserve(8)
-	if err != nil {
-		return err
+	off := w.off
+	if len(w.buf)-off < 8 {
+		return ErrShortBuffer
 	}
-	binary.BigEndian.PutUint64(b, v)
+	binary.BigEndian.PutUint64(w.buf[off:], v)
+	w.off = off + 8
 	return nil
 }
 

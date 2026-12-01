@@ -309,6 +309,48 @@ func ParseMapping(src []byte) (Mapping, int, error) {
 	return m, len(m.raw), nil
 }
 
+// ParseCanonicalMapping parses a Mapping structure from src and validates in a
+// single pass that keys are unique and strictly sorted in ascending byte order.
+func ParseCanonicalMapping(src []byte) (Mapping, int, error) {
+	if len(src) < 2 {
+		return Mapping{}, 0, wire.ErrShortBuffer
+	}
+	size := int(binary.BigEndian.Uint16(src[:2]))
+	if size > len(src)-2 {
+		return Mapping{}, 0, wire.ErrShortBuffer
+	}
+	m := Mapping{raw: src[:2+size]}
+	it := m.Iterator()
+	var previous []byte
+	for {
+		key, _, ok, err := it.Next()
+		if err != nil {
+			return Mapping{}, 0, err
+		}
+		if !ok {
+			return m, len(m.raw), nil
+		}
+		if previous != nil && bytes.Compare(previous, key) >= 0 {
+			return Mapping{}, 0, ErrUnsortedMapping
+		}
+		previous = key
+	}
+}
+
+// SliceMapping reads the 2-byte length prefix and returns a Mapping view without
+// re-validating entry syntax or sort order. Callers must only pass bytes that
+// were previously validated by ParseMapping or ParseCanonicalMapping.
+func SliceMapping(src []byte) (Mapping, int, error) {
+	if len(src) < 2 {
+		return Mapping{}, 0, wire.ErrShortBuffer
+	}
+	size := int(binary.BigEndian.Uint16(src[:2]))
+	if size > len(src)-2 {
+		return Mapping{}, 0, wire.ErrShortBuffer
+	}
+	return Mapping{raw: src[:2+size]}, 2 + size, nil
+}
+
 func (m Mapping) EncodedLen() int { return len(m.raw) }
 func (m Mapping) Bytes() []byte   { return m.raw }
 
@@ -362,6 +404,25 @@ func (m Mapping) ValidateCanonical() error {
 			return ErrUnsortedMapping
 		}
 		previous = key
+	}
+}
+
+// LookupCanonical searches a canonically sorted Mapping for key, exiting early
+// once an entry's key sorts after the target key.
+func (m Mapping) LookupCanonical(key []byte) ([]byte, bool, error) {
+	it := m.Iterator()
+	for {
+		k, value, ok, err := it.Next()
+		if err != nil || !ok {
+			return nil, false, err
+		}
+		cmp := bytes.Compare(k, key)
+		if cmp == 0 {
+			return value, true, nil
+		}
+		if cmp > 0 {
+			return nil, false, nil
+		}
 	}
 }
 

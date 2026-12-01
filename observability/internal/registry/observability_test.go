@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -464,5 +465,83 @@ func TestLoggerValidation(t *testing.T) {
 	}
 	if _, err := NewLogger(LogConfig{Level: "trace"}); !errors.Is(err, ErrInvalidLogLevel) {
 		t.Fatalf("invalid level error = %v", err)
+	}
+}
+
+func TestTransportBytesAndLongBearerTokenAndConcurrentMetricsScrape(t *testing.T) {
+	reg := NewRegistry()
+	reg.AddTransportReceivedBytes(123)
+	reg.AddTransportSentBytes(456)
+	rx, tx := reg.TransportBytes()
+	if rx != 123 || tx != 456 {
+		t.Fatalf("TransportBytes() = (%d, %d), want (123, 456)", rx, tx)
+	}
+
+	// Verify runtime/metrics populates GC stats after a GC cycle.
+	runtime.GC()
+	reg2 := NewRegistry()
+	proc := reg2.Snapshot().Process
+	if proc.GCCyclesTotal == 0 {
+		t.Fatalf("expected GCCyclesTotal > 0 after runtime.GC(), got %+v", proc)
+	}
+
+	// Verify RequireBearer with token > 64 bytes (heap path) as well as short tokens.
+	longToken := strings.Repeat("a", 80)
+	protected := RequireBearer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}), longToken)
+	for _, auth := range []string{"Bearer " + strings.Repeat("b", 80), "Bearer " + longToken} {
+		req := httptest.NewRequest(http.MethodGet, MetricsPath, nil)
+		req.Header.Set("Authorization", auth)
+		rec := httptest.NewRecorder()
+		protected.ServeHTTP(rec, req)
+		want := http.StatusUnauthorized
+		if auth == "Bearer "+longToken {
+			want = http.StatusNoContent
+		}
+		if rec.Code != want {
+			t.Fatalf("long bearer code = %d, want %d", rec.Code, want)
+		}
+	}
+
+	// Concurrent /metrics scrapes exercising the pooled buffer.
+	h := NewHandler(reg, nil)
+	var wg sync.WaitGroup
+	for range 16 {
+		wg.Go(func() {
+			for range 16 {
+				rec := httptest.NewRecorder()
+				h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, MetricsPath, nil))
+				if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "ivnp_transport_received_bytes_total 123\n") {
+					t.Errorf("concurrent metrics scrape corrupted: code=%d len=%d", rec.Code, rec.Body.Len())
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
+}
+
+func BenchmarkServeMetrics(b *testing.B) {
+	reg := NewRegistry()
+	reg.AddTransportReceivedBytes(123456)
+	reg.AddTransportSentBytes(654321)
+	h := NewHandler(reg, nil)
+	req := httptest.NewRequest(http.MethodGet, MetricsPath, nil)
+	b.ReportAllocs()
+	for b.Loop() {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+	}
+}
+
+func BenchmarkPrometheusText(b *testing.B) {
+	reg := NewRegistry()
+	snap := reg.Snapshot()
+	var buf []byte
+	buf = make([]byte, 0, prometheusPoolInitialCap)
+	b.ReportAllocs()
+	for b.Loop() {
+		buf = appendPrometheusText(buf[:0], snap)
 	}
 }

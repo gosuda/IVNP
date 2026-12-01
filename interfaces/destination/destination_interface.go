@@ -162,12 +162,12 @@ type DestinationRoute struct {
 
 // Delivery represents an authenticated incoming I2CP message payload.
 type Delivery struct {
-	From, To         foundation.Hash
-	FromPort, ToPort uint16
-	Protocol         uint8
 	Payload          []byte
 	InboundNetwork   string
 	PinnedNetwork    string
+	From, To         foundation.Hash
+	FromPort, ToPort uint16
+	Protocol         uint8
 }
 
 // PathCandidateSnapshot describes an immutable point-in-time snapshot of a
@@ -254,8 +254,8 @@ type ConnectionState interface {
 }
 
 type ReceivedMessage struct {
-	Delivery Delivery
 	release  func(int)
+	Delivery Delivery
 	size     int
 	once     sync.Once
 }

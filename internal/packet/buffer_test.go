@@ -2,6 +2,8 @@ package packet
 
 import (
 	"bytes"
+	"math"
+	"reflect"
 	"testing"
 )
 
@@ -75,6 +77,32 @@ func TestBufferReleaseInvalidatesHandle(t *testing.T) {
 	}
 	if _, ok := buf.AvailablePayload(); ok {
 		t.Fatal("released buffer reported available payload")
+	}
+}
+
+func TestBufferLayoutAndAcquireBounds(t *testing.T) {
+	if got := reflect.TypeFor[Buffer]().Size(); got > 56 {
+		t.Fatalf("sizeof(Buffer) = %d, want <= 56", got)
+	}
+	if buf, ok := Acquire(-1, 1); ok || buf != nil {
+		t.Fatalf("Acquire(-1, 1) = %v, %t", buf, ok)
+	}
+	if buf, ok := Acquire(1, -1); ok || buf != nil {
+		t.Fatalf("Acquire(1, -1) = %v, %t", buf, ok)
+	}
+	if buf, ok := Acquire(math.MaxInt32, 1); ok || buf != nil {
+		t.Fatalf("Acquire(MaxInt32, 1) = %v, %t", buf, ok)
+	}
+	if buf, ok := Acquire(1, math.MaxInt32); ok || buf != nil {
+		t.Fatalf("Acquire(1, MaxInt32) = %v, %t", buf, ok)
+	}
+	buf, ok := Acquire(0, 0)
+	if !ok {
+		t.Fatal("Acquire(0, 0) failed")
+	}
+	defer buf.Release()
+	if got, ok := buf.Bytes(); !ok || len(got) != 0 {
+		t.Fatalf("Acquire(0, 0).Bytes() = %d, %t", len(got), ok)
 	}
 }
 

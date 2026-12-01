@@ -27,8 +27,25 @@ func NewX25519PrivateKey(encoded []byte) (*X25519PrivateKey, error) {
 	}
 	key := new(X25519PrivateKey)
 	copy(key.scalar[:], encoded)
-	x25519ScalarMult(&key.public, &key.scalar, &fieldBasepoint)
+	x25519ScalarBaseMult(&key.public, &key.scalar)
 	return key, nil
+}
+
+// InitX25519PrivateKey validates and initializes a caller-owned X25519PrivateKey
+// from a 32-byte scalar without heap allocation. Callers must call
+// ReleaseSensitive when finished.
+func InitX25519PrivateKey(dst *X25519PrivateKey, encoded []byte) error {
+	if dst == nil {
+		return ErrDestination
+	}
+	if len(encoded) != 32 {
+		dst.ReleaseSensitive()
+		return ErrKeyLength
+	}
+	copy(dst.scalar[:], encoded)
+	x25519ScalarBaseMult(&dst.public, &dst.scalar)
+	dst.released = false
+	return nil
 }
 
 // GenerateX25519PrivateKey generates a new random X25519 private key using the given random source.
@@ -41,7 +58,7 @@ func GenerateX25519PrivateKey(random io.Reader) (*X25519PrivateKey, error) {
 		clear(key.scalar[:])
 		return nil, err
 	}
-	x25519ScalarMult(&key.public, &key.scalar, &fieldBasepoint)
+	x25519ScalarBaseMult(&key.public, &key.scalar)
 	return key, nil
 }
 

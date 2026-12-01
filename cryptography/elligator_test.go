@@ -107,9 +107,22 @@ func TestElligator2RejectsBadLengthsAndBoundaries(t *testing.T) {
 
 	// Failed operations must not publish partially computed values.
 	unchanged := bytes.Repeat([]byte{0xa5}, 32)
+	pBytes := []byte{
+		0xed, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+		0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+		0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+		0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f,
+	}
+	pPlusOneBytes := append([]byte(nil), pBytes...)
+	pPlusOneBytes[0] = 0xee
+	highBitSet := make([]byte, 32)
+	highBitSet[31] = 0x80
 	for _, public := range [][]byte{
 		make([]byte, 32),
-		fieldBytes(fieldP),
+		pBytes,
+		pPlusOneBytes,
+		highBitSet,
+		bytes.Repeat([]byte{0xff}, 32),
 		fieldBytes(fieldNegA),
 	} {
 		dst := append([]byte(nil), unchanged...)
@@ -154,7 +167,7 @@ func TestElligator2IneligibleDoesNotConsumeRandomness(t *testing.T) {
 	t.Fatal("no ineligible public key in test corpus")
 }
 
-func mustElligatorHex(t *testing.T, value string) []byte {
+func mustElligatorHex(t testing.TB, value string) []byte {
 	t.Helper()
 	decoded, err := hex.DecodeString(value)
 	if err != nil {
@@ -182,4 +195,77 @@ func (r *countingReader) Read(dst []byte) (int, error) {
 	r.data = r.data[n:]
 	r.read += n
 	return n, nil
+}
+
+func BenchmarkElligator2Encode(b *testing.B) {
+	public := mustElligatorHex(b, "04d44290d13100b2c25290c9343d70c12ed4813487a07ac1176daa5925e7975e")
+	var dst [32]byte
+	b.ReportAllocs()
+	for b.Loop() {
+		ok, err := EncodeElligator2(dst[:], public, rand.Reader)
+		if err != nil || !ok {
+			b.Fatalf("EncodeElligator2 = (%v, %v)", ok, err)
+		}
+	}
+}
+
+func BenchmarkElligator2Decode(b *testing.B) {
+	encoded := mustElligatorHex(b, "66665895c5bc6e44ba8d65fd9307092e3244bf2c18877832bd568cb3a2d38a12")
+	var dst [32]byte
+	b.ReportAllocs()
+	for b.Loop() {
+		if err := DecodeElligator2(dst[:], encoded); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkGenerateElligator2X25519(b *testing.B) {
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, _, err := GenerateElligator2X25519(rand.Reader); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkGenerateElligator2X25519Raw(b *testing.B) {
+	b.ReportAllocs()
+	for b.Loop() {
+		priv, _, _, err := GenerateElligator2X25519Raw(rand.Reader)
+		if err != nil {
+			b.Fatal(err)
+		}
+		clear(priv[:])
+	}
+}
+
+func TestGenerateElligator2X25519RawZeroAllocAndRoundTrip(t *testing.T) {
+	for range 32 {
+		priv, pub, rep, err := GenerateElligator2X25519Raw(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var derivedPub, decoded [32]byte
+		x25519ScalarMult(&derivedPub, &priv, &fieldBasepoint)
+		clear(priv[:])
+		if derivedPub != pub {
+			t.Fatalf("derived public key differs: %x != %x", derivedPub, pub)
+		}
+		if err := DecodeElligator2(decoded[:], rep[:]); err != nil {
+			t.Fatal(err)
+		}
+		if decoded != pub {
+			t.Fatalf("decoded representative differs: %x != %x", decoded, pub)
+		}
+	}
+	if allocs := testing.AllocsPerRun(20, func() {
+		priv, _, _, err := GenerateElligator2X25519Raw(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		clear(priv[:])
+	}); allocs != 0 {
+		t.Fatalf("GenerateElligator2X25519Raw allocs = %v, want 0", allocs)
+	}
 }
