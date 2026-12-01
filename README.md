@@ -121,9 +121,10 @@ Common CLI flags:
 - `-memory`: Run in-memory without reading or writing persistent state on disk.
 - `-data-dir <dir>`: Override `[paths] data_dir`.
 - `-webui=false` / `-webui-listen <addr:port>`: Disable or rebind the embedded WebUI server.
-- `-webui-auth` / `-webui-token <secret>`: Require Bearer authentication on `/api/*` and `/varz` (or set `IVNPD_WEBUI_TOKEN`). `-webui-auth=false` drops only the token: a loopback listener still serves only loopback clients and loopback `Host` names, and a non-loopback listener then accepts only `localhost` or IP-literal `Host` headers.
-- `-webui-remote-write`: Permit WebUI configuration writes, rollbacks, and router restarts from non-loopback clients.
-- `-webui-show-peers`: Expose peer router `.b32.i2p` identities in `/api/tunnels` and `/api/peers` when the WebUI listener is not loopback-bound.
+- `-webui-auth` / `-webui-token <secret>`: Require Bearer authentication on `/api/*` and `/varz` (or set `IVNPD_WEBUI_TOKEN`). `-webui-auth=false` drops only the token: a loopback listener still serves only loopback clients and loopback `Host` names (plus any exact host in `-webui-allowed-hosts`), and a non-loopback listener accepts only `localhost` or IP-literal `Host` headers unless `-webui-allowed-hosts` is set.
+- `-webui-allowed-hosts <hosts>`: Comma-separated exact public `Host` names allowed for reverse-proxied WebUI access (for example through [Portal Tunnel](docs/portal-tunnel-deployment.md)) while keeping `-webui-listen` bound to loopback. Enforces a `>= 16`-byte Bearer token by default and treats proxied requests as remote.
+- `-webui-remote-write`: Permit WebUI configuration writes, rollbacks, peer imports, and router restarts from non-loopback or reverse-proxied clients.
+- `-webui-show-peers`: Expose peer router `.b32.i2p` identities in `/api/tunnels`, `/api/peers`, and `/api/router-info` for non-loopback or reverse-proxied clients.
 - `-http-proxy` / `-socks5`: Enable or disable proxy listeners from the command line.
 - `-log-level <debug|info|warn|error>` / `-log-format <text|json>`: Configure structured logging (`SIGHUP` reloads `log.level` at runtime on Unix).
 - `-graceful-shutdown <duration>`: Override `[router] graceful_shutdown_timeout` (`0s..15m`) to reject new participating transit builds while letting active participating tunnels expire before exit (a second `SIGINT`/`SIGTERM` aborts drain immediately).
@@ -306,6 +307,7 @@ Detailed architectural guides, codebase maps, and wire-level protocol references
 | [**Control Plane & NetDB**](docs/controlplane-and-netdb.md) | Split Kademlia XOR NetDB, floodfill operations, iterative lookups, confirmed publication, paired tunnel pool maintenance, SU3 reseed verification, and UPnP/NAT-PMP port mapping |
 | [**Client Services & Public API**](docs/client-services-and-api.md) | Root Go API (`gosuda.org/ivnp`), SAM v3.3 server/client, HTTP & SOCKS5 proxies, AddressBook, and `ivnpd` WebUI REST/SSE API |
 | [**Node Deployment Guide**](docs/node-deployment.md) | Production deployment for dual-homed (`i2p` + `ivnp_net`) and `ivnp_net`-only relays/floodfills, SLSA v1.0 L2 binary verification, Linux isolation hardening, and identity backups |
+| [**Portal Tunnel Deployment Guide**](docs/portal-tunnel-deployment.md) | Deploying `ivnp-reseed`, `ivnpd` WebUI, and NAT-bypassed `NTCP2`/`VTLS` routers through [Portal Tunnel](https://github.com/gosuda/portal-tunnel), with wire-level transport compatibility bounds and `portal agent` configs |
 | [**Private Networks, Presets & Tuning Guide**](docs/private-networks-and-presets.md) | `public`, `dedicated`, `direct`, and `client` presets, complete raw parameter matrices, realistic deployment scenarios (end-user zero-listener apps, clipboard-sync sidecars, LAN meshes, multi-site overlays), and Go/INI tuning recipes |
 | [**Verification, Simulation & Tooling**](docs/testing-and-simulation.md) | Standard test/lint commands, architectural DAG checks, deterministic simulation testing (`simnet` & `dstoverlay`), and live network integration tests |
 | [**Subsystem Reference: L0-L3 (Utilities, Crypto, Foundation & State)**](docs/subsystems-l0-l3-foundation-and-state.md) | Code-level reference for `internal/*`, `cryptography`, `foundation`, `observability`, `interfaces/*`, and `state` (`router.state` binary bundle layout) |

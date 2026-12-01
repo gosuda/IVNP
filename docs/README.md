@@ -42,6 +42,8 @@ This directory contains the architectural specifications, subsystem maps, and wi
   - `ivnpd` daemon CLI, INI configuration schema, and WebUI REST/SSE endpoints.
 - **[Node Deployment Guide](node-deployment.md)**
   Production deployment instructions for recommended dual-homed (`i2p` + `ivnp_net`) and lightweight `ivnp_net`-only floodfill/relay nodes, including SLSA v1.0 L2 prebuilt binary verification, cgroup resource bounds, Linux kernel isolation (zero capabilities, minimal `RootDirectory`, custom seccomp allowlist, eBPF SSRF filter, and enforcing AppArmor), automated updates, and encrypted key backups.
+- **[Portal Tunnel Deployment Guide](portal-tunnel-deployment.md)**
+  Deploying `ivnp-reseed`, loopback-bound `ivnpd` WebUI (`-webui-allowed-hosts`), and NAT-bypassed `NTCP2`/`VTLS` router nodes through [Portal Tunnel](https://github.com/gosuda/portal-tunnel), including wire-level compatibility boundaries (`VTLS` vs. HTTPS `:443`, `SSU2`/`VQUIC` vs. Portal's `1238`-byte UDP cap) and persistent `portal agent` configurations.
 - **[Private Networks, Presets & Parameter Tuning Guide](private-networks-and-presets.md)**
   Explains why public I2P defaults stall 2-to-20 node or single-subnet networks, provides the complete raw parameter matrix across `public`, `dedicated`, and `direct`, maps each preset to realistic engineering workloads (such as personal clipboard-sync sidecars, office LAN service meshes, and multi-site dedicated overlays), and includes runnable Go and `ivnp.conf` configuration recipes.
 - **[Verification, Simulation & Tooling](testing-and-simulation.md)**

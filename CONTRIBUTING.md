@@ -9,6 +9,7 @@ Contributions to IVNP take two forms: operating network infrastructure and contr
 Operating a stable IVNP router is one of the highest-impact contributions you can make to the project, with no code changes required. Every reachable relay and floodfill expands Kademlia NetDB keyspace coverage, increases tunnel hop diversity, adds SSU2 NAT traversal capacity, and reduces bootstrap concentration across both `ivnp_net` (`netId = 105`) and public I2P (`netId = 2`).
 
 - **[Node Deployment Guide](docs/node-deployment.md)**: Production setup for the recommended dual-homed (`i2p` + `ivnp_net`) topology and lightweight `ivnp_net`-only nodes, including SLSA v1.0 L2 binary and GHCR container verification, graceful transit tunnel drain, port `443` co-hosting and SNI reverse-proxy recipes, collapsible Linux isolation configurations, per-release hash-desynchronized auto-updates, and key backup procedures.
+- **[Portal Tunnel Deployment Guide](docs/portal-tunnel-deployment.md)**: Zero-port-forwarding deployment of `ivnp-reseed`, loopback-bound `ivnpd` WebUI (`-webui-allowed-hosts`), and NAT-bypassed `NTCP2`/`VTLS` router nodes through [Portal Tunnel](https://github.com/gosuda/portal-tunnel).
 - **[Reseed Server Manual](cmd/ivnp-reseed/README.md)**: Reference for operating a standalone or dual-homed SU3 reseed server (`cmd/ivnp-reseed`).
 
 ### Contributing a Default Reseed Server

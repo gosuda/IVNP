@@ -330,6 +330,8 @@ Persistent artifacts in `-data-dir` (`peers.gob`, `i2pseeds.su3`, `reseed-rsa.cr
 
 ## Deployment
 
+To expose `ivnp-reseed` over public HTTPS without inbound port forwarding or an external reverse proxy, see [Deploying IVNP through Portal Tunnel](../../docs/portal-tunnel-deployment.md).
+
 ### Standalone Binary
 
 ```bash
