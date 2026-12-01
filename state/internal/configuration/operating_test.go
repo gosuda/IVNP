@@ -710,3 +710,39 @@ func TestParseOperatingBidirectionalPolicies(t *testing.T) {
 		}
 	}
 }
+
+func TestParseOperatingGracefulShutdownAndVTLSOnlySNIProxy(t *testing.T) {
+	cfg, err := ParseOperating(
+		"[network]\nid = 105\nprofile = dedicated\npeer_address_policy = public\n"+
+			"[router]\nfloodfill = true\ntransit = true\ngraceful_shutdown_timeout = 10m\n"+
+			"[ntcp2]\nenabled = false\n"+
+			"[ssu2]\nenabled = false\n"+
+			"[vquic]\nenabled = false\n"+
+			"[vtls]\nenabled = true\nbind_host = 127.0.0.1\nbind_port = 10443\nadvertise_host = 203.0.113.10\nadvertise_port = 443\nsni = relay.example.com\nauto_pin_sni = false\nfallback = 127.0.0.1:8443\n",
+		"/etc/ivnp/ivnp.conf",
+	)
+	if err != nil {
+		t.Fatalf("ParseOperating(VTLS-only SNI proxy) err = %v", err)
+	}
+	if cfg.Router.GracefulShutdownTimeout != 10*time.Minute {
+		t.Fatalf("GracefulShutdownTimeout = %v, want 10m", cfg.Router.GracefulShutdownTimeout)
+	}
+	if cfg.NTCP2.Enabled || cfg.SSU2.Enabled || cfg.VQUIC.Enabled || !cfg.VTLS.Enabled {
+		t.Fatalf("unexpected transport enablement: ntcp2=%t ssu2=%t vquic=%t vtls=%t",
+			cfg.NTCP2.Enabled, cfg.SSU2.Enabled, cfg.VQUIC.Enabled, cfg.VTLS.Enabled)
+	}
+	if !cfg.VTLS.DisableAutoPin || len(cfg.VTLS.SNIs) != 1 || cfg.VTLS.SNIs[0] != "relay.example.com" {
+		t.Fatalf("VTLS SNI config = %+v", cfg.VTLS)
+	}
+	if cfg.VTLS.FallbackAddr != "127.0.0.1:8443" || cfg.VTLS.Advertised.Port != 443 || cfg.VTLS.Bind.Port != 10443 {
+		t.Fatalf("VTLS endpoints = bind:%+v adv:%+v fb:%q", cfg.VTLS.Bind, cfg.VTLS.Advertised, cfg.VTLS.FallbackAddr)
+	}
+	for _, bad := range []string{
+		"[router]\ngraceful_shutdown_timeout = -1s\n",
+		"[router]\ngraceful_shutdown_timeout = 16m\n",
+	} {
+		if _, err := ParseOperating(bad, "/etc/ivnp/ivnp.conf"); !errors.Is(err, ErrInvalidOperating) {
+			t.Fatalf("ParseOperating(%q) err = %v, want ErrInvalidOperating", bad, err)
+		}
+	}
+}

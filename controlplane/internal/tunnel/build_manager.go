@@ -256,6 +256,8 @@ type BuildManager struct {
 	// +checklocks:mu
 	participating map[uint32]uint64
 	// +checklocks:mu
+	draining bool
+	// +checklocks:mu
 	transitSweepAt uint64
 	// +checklocks:mu
 	// +checklocks:lifecycleMu
@@ -1521,6 +1523,52 @@ func (m *BuildManager) sweepTransitLocked(now uint64) {
 	}
 }
 
+// SetDraining stops admitting new participating transit tunnels when true while
+// allowing existing participating tunnels to run until their natural expiry.
+//
+// +checklocksexclude:m.mu
+func (m *BuildManager) SetDraining(draining bool) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.draining = draining
+	m.mu.Unlock()
+}
+
+// Draining reports whether new participating transit builds are being rejected
+// for graceful shutdown.
+//
+// +checklocksexclude:m.mu
+func (m *BuildManager) Draining() bool {
+	if m == nil {
+		return false
+	}
+	m.mu.Lock()
+	draining := m.draining
+	m.mu.Unlock()
+	return draining
+}
+
+// ActiveParticipatingCount prunes expired participating transit tunnels as of
+// now (Unix milliseconds) and returns the number still active.
+//
+// +checklocksexclude:m.mu
+func (m *BuildManager) ActiveParticipatingCount(now uint64) int {
+	if m == nil {
+		return 0
+	}
+	m.mu.Lock()
+	for id, expiresAt := range m.participating {
+		if expiresAt <= now {
+			delete(m.participating, id)
+		}
+	}
+	count := len(m.participating)
+	m.mu.Unlock()
+	return count
+}
+
 // reserveParticipating admits one installed transit tunnel against the
 // participating-tunnel limit until expiresAt.
 //
@@ -1528,6 +1576,9 @@ func (m *BuildManager) sweepTransitLocked(now uint64) {
 func (m *BuildManager) reserveParticipating(id uint32, expiresAt uint64) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.draining {
+		return false
+	}
 	if _, exists := m.participating[id]; exists || len(m.participating) >= m.maxParticipating {
 		return false
 	}

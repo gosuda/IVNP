@@ -47,6 +47,13 @@ type RouterPeerManager interface {
 	ImportRouterInfo(context.Context, []byte) (foundation.Hash, error)
 }
 
+// TransitDrainer initiates graceful transit tunnel draining without shutting
+// down the router immediately.
+type TransitDrainer interface {
+	BeginDrain()
+	ActiveParticipatingTunnels() int
+}
+
 // ControlConfig configures the local HTTP control server.
 type ControlConfig struct {
 	ListenAddress     string
@@ -55,6 +62,7 @@ type ControlConfig struct {
 	Status            StatusProvider
 	Catalog           DestinationCatalog
 	RouterPeers       RouterPeerManager
+	Drainer           TransitDrainer
 	MaxConnections    int
 	MaxHeaderBytes    int
 	ReadHeaderTimeout time.Duration
@@ -217,6 +225,23 @@ func (c *Control) serveHTTP(w http.ResponseWriter, request *http.Request) {
 			return
 		}
 		c.handlePeerImport(w, request)
+	case "/drain":
+		if request.Method != http.MethodPost {
+			rejectHTTP(w, request, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if c.config.Drainer == nil {
+			rejectHTTP(w, request, "drain unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		c.config.Drainer.BeginDrain()
+		writeJSON(w, http.StatusOK, struct {
+			Draining             bool `json:"draining"`
+			ParticipatingTunnels int  `json:"participating_tunnels"`
+		}{
+			Draining:             true,
+			ParticipatingTunnels: c.config.Drainer.ActiveParticipatingTunnels(),
+		})
 	default:
 		if !requireEmptyGET(w, request) {
 			return

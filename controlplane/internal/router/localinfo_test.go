@@ -184,6 +184,21 @@ func TestLocalRouterInfoAdvertisesHiddenCapabilityWithoutTransit(t *testing.T) {
 	if got := mappingValue(t, owner.Snapshot().Options, "caps"); got != "KHU" {
 		t.Fatalf("firewalled non-transit caps = %q, want KHU", got)
 	}
+	if !owner.SetNoTransit(false) {
+		t.Fatal("SetNoTransit(false) = false, want true")
+	}
+	if owner.SetNoTransit(false) {
+		t.Fatal("idempotent SetNoTransit(false) = true, want false")
+	}
+	if !owner.SetNoTransit(true) {
+		t.Fatal("SetNoTransit(true) = false, want true")
+	}
+	if err = owner.Publish(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := mappingValue(t, owner.Snapshot().Options, "caps"); got != "KHU" {
+		t.Fatalf("caps after SetNoTransit(true) = %q, want KHU", got)
+	}
 }
 
 func TestLocalRouterBandwidthCapabilityMatchesJavaThresholds(t *testing.T) {

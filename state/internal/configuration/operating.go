@@ -150,6 +150,7 @@ type Router struct {
 	DisableRouterInfoPublish          bool
 	MaxTransitTunnels                 int
 	MaxTransitBandwidthBytesPerSecond int64
+	GracefulShutdownTimeout           time.Duration
 	Family                            string
 	Version                           string
 }
@@ -867,6 +868,13 @@ func applyRouter(operating *Operating, values map[entryKey]string) error {
 			return invalid("router", "max_transit_bandwidth_bytes_per_second")
 		}
 		operating.Router.MaxTransitBandwidthBytesPerSecond = parsed
+	}
+	if value, ok := valueOf(values, "router", "graceful_shutdown_timeout"); ok {
+		parsed, err := time.ParseDuration(value)
+		if err != nil || parsed < 0 || parsed > 15*time.Minute {
+			return invalid("router", "graceful_shutdown_timeout")
+		}
+		operating.Router.GracefulShutdownTimeout = parsed
 	}
 	if value, ok := valueOf(values, "router", "family"); ok {
 		if !validLabel(value, 64) {
@@ -2023,7 +2031,7 @@ func knownOperatingKey(section, key string) bool {
 var operatingKeys = map[string]map[string]bool{
 	"paths":       {"data_dir": true, "state_dir": true, "state_path": true, "key_path": true, "temp_dir": true},
 	"network":     {"id": true, "profile": true, "ipv4": true, "ipv6": true, "peer_address_policy": true, "allow_veil": true},
-	"router":      {"identity_type": true, "floodfill": true, "transit": true, "publish_router_info": true, "max_transit_tunnels": true, "max_transit_bandwidth_bytes_per_second": true, "family": true, "version": true},
+	"router":      {"identity_type": true, "floodfill": true, "transit": true, "publish_router_info": true, "max_transit_tunnels": true, "max_transit_bandwidth_bytes_per_second": true, "graceful_shutdown_timeout": true, "family": true, "version": true},
 	"state":       {"max_bytes": true, "max_destinations": true, "max_name_bytes": true, "tainted_copy": true, "promote_to_master": true, "lock_retry_interval": true},
 	"netdb":       {"bucket_capacity": true, "bucket_subnet_quota": true, "lookup_capacity": true, "bootstrap_router_info_files": true, "min_routers": true, "router_info_floodfill_k": true, "lease_set_floodfill_k": true, "exploration_bootstrap_delay": true, "exploration_steady_delay": true},
 	"tunnel":      {"enabled": true, "hops": true, "outbound_zero_hop": true, "allow_zero_hop": true, "allow_zero_hop_on_public": true, "ip_restriction": true, "exploratory_inbound_target": true, "exploratory_outbound_target": true, "exploratory_pool_capacity": true, "client_inbound_target": true, "client_outbound_target": true, "client_pool_capacity": true, "build_pending_capacity": true, "lifetime": true, "renew_before": true, "maintenance_interval": true, "probe_timeout": true, "probe_failure_threshold": true, "bandwidth_rate_bytes_per_second": true, "bandwidth_burst_bytes": true},

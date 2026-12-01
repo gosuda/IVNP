@@ -304,6 +304,38 @@ func (r *EmbeddedRouter) ImportRouterInfo(ctx context.Context, network string, w
 	return c.ImportRouterInfo(ctx, wire)
 }
 
+// Drain stops admitting new participating transit tunnels across every
+// configured network context and blocks until all active participating tunnels
+// expire or ctx expires.
+func (r *EmbeddedRouter) Drain(ctx context.Context) error {
+	if r == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var (
+		wg       sync.WaitGroup
+		errMu    sync.Mutex
+		drainErr error
+	)
+	for _, name := range r.order {
+		c := r.contexts[name]
+		if c == nil {
+			continue
+		}
+		wg.Go(func() {
+			if err := c.Drain(ctx); err != nil {
+				errMu.Lock()
+				drainErr = errors.Join(drainErr, err)
+				errMu.Unlock()
+			}
+		})
+	}
+	wg.Wait()
+	return drainErr
+}
+
 // MetricsSnapshot returns a point-in-time observability snapshot for the named
 // network context. An empty name selects the default network.
 func (r *EmbeddedRouter) MetricsSnapshot(network string) (observability.Snapshot, error) {

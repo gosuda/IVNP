@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -14,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"gosuda.org/ivnp/node"
 	"gosuda.org/ivnp/state"
@@ -63,6 +65,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 	testConfig := flags.Bool("test-config", false, "validate configuration and exit")
 	memoryMode := flags.Bool("memory", false, "run entirely in memory without writing or reading disk state")
 	pidFile := flags.String("pidfile", "", "path to write process ID file")
+	gracefulShutdown := flags.Duration("graceful-shutdown", 0, "override [router] graceful_shutdown_timeout (0..15m) to drain participating transit tunnels before exit")
+	healthCheckURL := flags.String("healthcheck", "", "query health endpoint URL and exit 0 (HTTP 200) or 1")
 	showVersion := flags.Bool("version", false, "print version and exit")
 	if err := flags.Parse(args); err != nil {
 		return 2
@@ -75,8 +79,24 @@ func run(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, resolvedVersion())
 		return 0
 	}
+	if *healthCheckURL != "" {
+		return runHealthCheck(*healthCheckURL)
+	}
+	gracefulSet := false
+	flags.Visit(func(f *flag.Flag) {
+		if f.Name == "graceful-shutdown" {
+			gracefulSet = true
+		}
+	})
+	if *gracefulShutdown < 0 || *gracefulShutdown > 15*time.Minute {
+		fmt.Fprintf(stderr, "ivnpd: invalid -graceful-shutdown %v: must be between 0s and 15m\n", *gracefulShutdown)
+		return 2
+	}
 	overrideConfig := func(target *state.ConfigurationOperating) {
 		applyConfigOverrides(target, *dataDir, *logLevel, *logFormat, *httpProxyEnabled, *socks5Enabled)
+		if gracefulSet {
+			target.Router.GracefulShutdownTimeout = *gracefulShutdown
+		}
 		if *memoryMode {
 			clearStoragePaths(target)
 		}
@@ -143,8 +163,11 @@ func run(args []string, stdout, stderr io.Writer) int {
 			}
 		}
 	}()
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
+	ctx, cancelRun := context.WithCancel(context.Background())
+	defer cancelRun()
+	sigCh := make(chan os.Signal, 2)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
 	if err := d.Start(ctx); err != nil {
 		logger.Error("daemon startup failed", "error", err)
 		return 1
@@ -204,6 +227,16 @@ func run(args []string, stdout, stderr io.Writer) int {
 	waitDone := waitCurrent(d)
 	for {
 		select {
+		case sig := <-sigCh:
+			logger.Info("shutdown signal received", "signal", sig.String(), "graceful_shutdown_timeout", cfg.Router.GracefulShutdownTimeout)
+			drainBeforeShutdown(sigCh, d, cfg.Router.GracefulShutdownTimeout, logger)
+			cancelRun()
+			_ = d.Close()
+			if err := <-waitDone; err != nil {
+				logger.Error("daemon stopped with error", "error", err)
+				return 1
+			}
+			return 0
 		case err := <-waitDone:
 			if err != nil {
 				logger.Error("daemon stopped with error", "error", err)
@@ -226,6 +259,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 				return 1
 			}
 			overrideConfig(&nextCfg)
+			cfg = nextCfg
 			setLoggerLevel(level, nextCfg.Log.Level)
 			nextNode, initErr := node.NewSubsystem(nextCfg, node.Options{Logger: logger, Embedded: *memoryMode})
 			if initErr != nil {
@@ -243,6 +277,40 @@ func run(args []string, stdout, stderr io.Writer) int {
 			logger.Info("daemon restarted")
 		}
 	}
+}
+
+func runHealthCheck(url string) int {
+	client := http.Client{Timeout: 3 * time.Second}
+	resp, err := client.Get(url)
+	if err != nil {
+		return 1
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return 1
+	}
+	return 0
+}
+
+func drainBeforeShutdown(sigCh <-chan os.Signal, sub interface{ Drain(context.Context) error }, timeout time.Duration, logger *slog.Logger) {
+	if sub == nil || timeout <= 0 {
+		return
+	}
+	drainCtx, cancelDrain := context.WithTimeout(context.Background(), timeout)
+	defer cancelDrain()
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		select {
+		case sig := <-sigCh:
+			if logger != nil {
+				logger.Warn("second shutdown signal received; aborting graceful transit drain", "signal", sig.String())
+			}
+			cancelDrain()
+		case <-done:
+		}
+	}()
+	_ = sub.Drain(drainCtx)
 }
 
 func applyConfigOverrides(cfg *state.ConfigurationOperating, dataDir, logLevel, logFormat string, httpProxy, socks5 bool) {

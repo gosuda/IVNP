@@ -2,10 +2,15 @@ package main
 
 import (
 	"bytes"
+	"context"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"gosuda.org/ivnp/state"
 )
@@ -172,5 +177,58 @@ func TestWebUIBearerTokenHonorsEnvironment(t *testing.T) {
 				t.Fatalf("listener %s ignored IVNPD_WEBUI_TOKEN: requireAuth=%v", listen, server.policy.requireAuth)
 			}
 		})
+	}
+}
+
+func TestRunHealthCheckFlag(t *testing.T) {
+	t.Parallel()
+	okSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer okSrv.Close()
+	failSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer failSrv.Close()
+
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"-healthcheck", okSrv.URL}, &stdout, &stderr); code != 0 {
+		t.Fatalf("run(-healthcheck ok) = %d, want 0", code)
+	}
+	if code := run([]string{"-healthcheck", failSrv.URL}, &stdout, &stderr); code != 1 {
+		t.Fatalf("run(-healthcheck 503) = %d, want 1", code)
+	}
+}
+
+type blockingDrainer struct {
+	started chan struct{}
+	aborted bool
+}
+
+func (b *blockingDrainer) Drain(ctx context.Context) error {
+	close(b.started)
+	<-ctx.Done()
+	b.aborted = true
+	return ctx.Err()
+}
+
+func TestDrainBeforeShutdownAbortsOnSecondSignal(t *testing.T) {
+	t.Parallel()
+	sigCh := make(chan os.Signal, 2)
+	drainer := &blockingDrainer{started: make(chan struct{})}
+	done := make(chan struct{})
+	go func() {
+		drainBeforeShutdown(sigCh, drainer, 5*time.Minute, nil)
+		close(done)
+	}()
+	<-drainer.started
+	sigCh <- syscall.SIGTERM
+	select {
+	case <-done:
+		if !drainer.aborted {
+			t.Fatal("drainBeforeShutdown returned without cancelling drain context")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("second signal did not abort graceful drain promptly")
 	}
 }

@@ -493,6 +493,7 @@ type Controller struct {
 	destinationTunnelWake  chan *destinationRuntime
 	destinationPublishWake chan *destinationRuntime
 	bootstrapPoolsStarted  atomic.Bool
+	draining               atomic.Bool
 	publishDebounce        time.Duration
 	tunnelWake             chan struct{}
 	netdbSaveWake          chan struct{}
@@ -2364,6 +2365,14 @@ func (d *Controller) refreshObservability() {
 		routerReachable = 1
 	}
 	d.registry.SetRouterReachable(routerReachable)
+	var drainingFlag uint64
+	if d.draining.Load() {
+		drainingFlag = 1
+	}
+	d.registry.SetLifecycleDraining(drainingFlag)
+	if d.buildManager != nil {
+		d.registry.SetTunnelParticipatingActive(uint64(d.buildManager.ActiveParticipatingCount(uint64(d.clock.Now().UnixMilli()))))
+	}
 	var exploratoryInbound, exploratoryOutbound, clientInbound, clientOutbound uint64
 	clientRuntimes := d.clientRuntimeSnapshot()
 	if d.pool != nil {
@@ -2519,6 +2528,88 @@ func (d *Controller) recordReseedOutcome(err error) {
 	}
 	d.registry.IncReseedFailures()
 	d.logger.Warn("reseed failed", "error", err)
+}
+
+const defaultDrainPollInterval = time.Second
+
+// BeginDrain stops admitting new participating transit tunnel builds while
+// keeping existing participating tunnels active until they naturally expire.
+// Calling BeginDrain multiple times is safe and idempotent.
+func (d *Controller) BeginDrain() {
+	if d == nil {
+		return
+	}
+	if d.draining.Swap(true) {
+		return
+	}
+	if d.buildManager != nil {
+		d.buildManager.SetDraining(true)
+	}
+	d.registry.SetLifecycleDraining(1)
+	if d.localInfo != nil && d.localInfo.SetNoTransit(true) {
+		select {
+		case d.publicationWake <- struct{}{}:
+		default:
+		}
+	}
+	remaining := d.ActiveParticipatingTunnels()
+	d.registry.SetTunnelParticipatingActive(uint64(remaining))
+	d.logger.Info("graceful transit drain started", "participating_tunnels", remaining)
+}
+
+// Draining reports whether graceful transit drain has been initiated.
+func (d *Controller) Draining() bool {
+	if d == nil {
+		return false
+	}
+	return d.draining.Load()
+}
+
+// ActiveParticipatingTunnels returns the number of unexpired participating
+// transit tunnels currently hosted by this router.
+func (d *Controller) ActiveParticipatingTunnels() int {
+	if d == nil || d.buildManager == nil {
+		return 0
+	}
+	return d.buildManager.ActiveParticipatingCount(uint64(d.clock.Now().UnixMilli()))
+}
+
+// Drain initiates graceful transit drain and blocks until all active
+// participating transit tunnels expire, the controller closes, or ctx expires.
+func (d *Controller) Drain(ctx context.Context) error {
+	if d == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	d.BeginDrain()
+	if d.ActiveParticipatingTunnels() == 0 {
+		d.logger.Info("graceful transit drain complete", "participating_tunnels", 0)
+		return nil
+	}
+	ticker := time.NewTicker(defaultDrainPollInterval)
+	defer ticker.Stop()
+	for {
+		d.mu.Lock()
+		closed := d.closed
+		d.mu.Unlock()
+		if closed {
+			return nil
+		}
+		remaining := d.ActiveParticipatingTunnels()
+		d.registry.SetTunnelParticipatingActive(uint64(remaining))
+		if remaining == 0 {
+			d.logger.Info("graceful transit drain complete", "participating_tunnels", 0)
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			d.logger.Info("graceful transit drain interrupted", "participating_tunnels", remaining, "reason", ctx.Err())
+			return ctx.Err()
+		case <-ticker.C:
+		}
+	}
 }
 
 // Close cancels startup before waiting for its registration phase, then releases
@@ -2699,6 +2790,7 @@ func (d *Controller) ClientStatus(context.Context) (ManagementStatus, error) {
 		snapshot.Tunnel.ClientInboundActive,
 		snapshot.Tunnel.ClientOutboundActive,
 	)
+	draining := d.draining.Load()
 	readiness := ReadinessDetails{
 		BootstrapStage:             snapshot.Bootstrap.Stage,
 		NetDBRouters:               snapshot.NetDB.Routers,
@@ -2709,6 +2801,7 @@ func (d *Controller) ClientStatus(context.Context) (ManagementStatus, error) {
 		ExploratoryOutboundTunnels: snapshot.Tunnel.ExploratoryOutboundActive,
 		ClientInboundTunnels:       clientInbound,
 		ClientOutboundTunnels:      clientOutbound,
+		ParticipatingTunnels:       snapshot.Tunnel.ParticipatingActive,
 		FloodfillConfigured:        d.config.Router.Floodfill,
 		FloodfillAdvertised:        foundation.NetworkDatabaseIsFloodfill(d.localInfo.Snapshot()),
 		TransitConfigured:          d.config.Router.Transit,
@@ -2720,7 +2813,8 @@ func (d *Controller) ClientStatus(context.Context) (ManagementStatus, error) {
 		ProcessHeapObjects:         snapshot.Process.HeapObjects,
 	}
 	return ManagementStatus{
-		Ready:      status.Running && dataPlaneReady(readiness),
+		Ready:      status.Running && !draining && dataPlaneReady(readiness),
+		Draining:   draining,
 		State:      routerStateString(status.Router.State),
 		RouterHash: foundation.EncodeI2PBase64(routerHash[:]),
 		Readiness:  readiness,

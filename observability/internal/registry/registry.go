@@ -45,7 +45,7 @@ type registryState struct {
 	processSample     atomic.Pointer[ProcessSnapshot]
 }
 
-type lifecycleMetrics struct{ starts, stops, failures, running, ingressPanics atomic.Uint64 }
+type lifecycleMetrics struct{ starts, stops, failures, running, draining, ingressPanics atomic.Uint64 }
 type reseedMetrics struct{ attempts, successes, failures, bytes, sources atomic.Uint64 }
 type transportMetrics struct {
 	connections, disconnections, handshakeFailures, receivedBytes, sentBytes, sessions atomic.Uint64
@@ -57,7 +57,7 @@ type tunnelMetrics struct {
 	builds, buildSuccesses, buildFailures, active             atomic.Uint64
 	exploratoryInbound, exploratoryOutbound                   atomic.Uint64
 	clientInbound, clientOutbound                             atomic.Uint64
-	participatingForwarded                                    atomic.Uint64
+	participatingActive, participatingForwarded               atomic.Uint64
 	exploratoryInboundSuccesses, exploratoryOutboundSuccesses atomic.Uint64
 	clientInboundSuccesses, clientOutboundSuccesses           atomic.Uint64
 	exploratoryInboundTimeouts, exploratoryOutboundTimeouts   atomic.Uint64
@@ -105,7 +105,7 @@ type Snapshot struct {
 	Process     ProcessSnapshot
 }
 
-type LifecycleSnapshot struct{ Starts, Stops, Failures, Running, IngressRecoveredPanics uint64 }
+type LifecycleSnapshot struct{ Starts, Stops, Failures, Running, Draining, IngressRecoveredPanics uint64 }
 type ReseedSnapshot struct{ Attempts, Successes, Failures, Bytes, Sources uint64 }
 type TransportSnapshot struct {
 	Connections, Disconnections, HandshakeFailures, ReceivedBytes, SentBytes, Sessions uint64
@@ -117,7 +117,7 @@ type TunnelSnapshot struct {
 	Builds, BuildSuccesses, BuildFailures, Active             uint64
 	ExploratoryInboundActive, ExploratoryOutboundActive       uint64
 	ClientInboundActive, ClientOutboundActive                 uint64
-	ParticipatingForwarded                                    uint64
+	ParticipatingActive, ParticipatingForwarded               uint64
 	ExploratoryInboundSuccesses, ExploratoryOutboundSuccesses uint64
 	ClientInboundSuccesses, ClientOutboundSuccesses           uint64
 	ExploratoryInboundTimeouts, ExploratoryOutboundTimeouts   uint64
@@ -193,7 +193,7 @@ func (r *Registry) Snapshot() Snapshot {
 	}
 	s := r.metrics()
 	return Snapshot{
-		Lifecycle: LifecycleSnapshot{s.lifecycle.starts.Load(), s.lifecycle.stops.Load(), s.lifecycle.failures.Load(), s.lifecycle.running.Load(), s.lifecycle.ingressPanics.Load()},
+		Lifecycle: LifecycleSnapshot{s.lifecycle.starts.Load(), s.lifecycle.stops.Load(), s.lifecycle.failures.Load(), s.lifecycle.running.Load(), s.lifecycle.draining.Load(), s.lifecycle.ingressPanics.Load()},
 		Reseed:    ReseedSnapshot{s.reseed.attempts.Load(), s.reseed.successes.Load(), s.reseed.failures.Load(), s.reseed.bytes.Load(), s.reseed.sources.Load()},
 		Transport: TransportSnapshot{
 			Connections: s.transport.connections.Load(), Disconnections: s.transport.disconnections.Load(),
@@ -214,6 +214,7 @@ func (r *Registry) Snapshot() Snapshot {
 			BuildFailures: s.tunnel.buildFailures.Load(), Active: s.tunnel.active.Load(),
 			ExploratoryInboundActive: s.tunnel.exploratoryInbound.Load(), ExploratoryOutboundActive: s.tunnel.exploratoryOutbound.Load(),
 			ClientInboundActive: s.tunnel.clientInbound.Load(), ClientOutboundActive: s.tunnel.clientOutbound.Load(),
+			ParticipatingActive:         s.tunnel.participatingActive.Load(),
 			ParticipatingForwarded:      s.tunnel.participatingForwarded.Load(),
 			ExploratoryInboundSuccesses: s.tunnel.exploratoryInboundSuccesses.Load(), ExploratoryOutboundSuccesses: s.tunnel.exploratoryOutboundSuccesses.Load(),
 			ClientInboundSuccesses: s.tunnel.clientInboundSuccesses.Load(), ClientOutboundSuccesses: s.tunnel.clientOutboundSuccesses.Load(),
@@ -236,6 +237,7 @@ func (r *Registry) IncLifecycleStarts()                { r.metrics().lifecycle.s
 func (r *Registry) IncLifecycleStops()                 { r.metrics().lifecycle.stops.Add(1) }
 func (r *Registry) IncLifecycleFailures()              { r.metrics().lifecycle.failures.Add(1) }
 func (r *Registry) SetLifecycleRunning(v uint64)       { r.metrics().lifecycle.running.Store(v) }
+func (r *Registry) SetLifecycleDraining(v uint64)      { r.metrics().lifecycle.draining.Store(v) }
 func (r *Registry) IncIngressRecoveredPanics()         { r.metrics().lifecycle.ingressPanics.Add(1) }
 func (r *Registry) IncReseedAttempts()                 { r.metrics().reseed.attempts.Add(1) }
 func (r *Registry) IncReseedSuccesses()                { r.metrics().reseed.successes.Add(1) }
@@ -281,6 +283,9 @@ func (r *Registry) SetTunnelExploratoryOutboundActive(v uint64) {
 func (r *Registry) SetTunnelClientInboundActive(v uint64) { r.metrics().tunnel.clientInbound.Store(v) }
 func (r *Registry) SetTunnelClientOutboundActive(v uint64) {
 	r.metrics().tunnel.clientOutbound.Store(v)
+}
+func (r *Registry) SetTunnelParticipatingActive(v uint64) {
+	r.metrics().tunnel.participatingActive.Store(v)
 }
 func (r *Registry) IncTunnelParticipatingForwarded() {
 	r.metrics().tunnel.participatingForwarded.Add(1)

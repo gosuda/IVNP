@@ -625,3 +625,121 @@ func TestOfficialIVNP105DualHomedSharedPortAndHappyEyeballs(t *testing.T) {
 		}
 	})
 }
+
+func TestVTLSOnlyForcedSNIAndRouterDrain(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	buildVTLSOnly := func(forcedSNI string) RouterConfig {
+		bind := netip.MustParseAddrPort("127.0.0.1:0")
+		netCfg := NewDirectNetwork(NetworkNameIVNP, NetworkIDIVNP,
+			WithDisableReseed(),
+			WithDisableNTCP2(),
+			WithDisableSSU2(),
+			WithDisableVQUIC(),
+			WithVTLS(VeilTransportConfig{
+				TransportConfig: TransportConfig{
+					Enabled:     true,
+					Bind:        bind,
+					Advertised:  bind,
+					MaxSessions: 32,
+					IdleTimeout: 5 * time.Minute,
+				},
+				SNIs:           []string{forcedSNI},
+				DisableAutoPin: true,
+			}),
+		)
+		return NewRouterConfig(netCfg).With(WithLogger(logger))
+	}
+
+	routerA, err := NewRouter(ctx, buildVTLSOnly("relay-a.example.com"))
+	if err != nil {
+		t.Fatalf("NewRouter(A): %v", err)
+	}
+	defer routerA.Close()
+	routerB, err := NewRouter(ctx, buildVTLSOnly("relay-b.example.com"))
+	if err != nil {
+		t.Fatalf("NewRouter(B): %v", err)
+	}
+	defer routerB.Close()
+
+	riA, err := routerA.ExportLocalRouterInfo(NetworkNameIVNP)
+	if err != nil {
+		t.Fatalf("ExportLocalRouterInfo(A): %v", err)
+	}
+	riB, err := routerB.ExportLocalRouterInfo(NetworkNameIVNP)
+	if err != nil {
+		t.Fatalf("ExportLocalRouterInfo(B): %v", err)
+	}
+	portsA, optsA := inspectVTLSAddresses(t, riA)
+	if len(portsA) != 1 || portsA["VTLS"] == "" {
+		t.Fatalf("VTLS-only RouterInfo addresses = %+v, want only VTLS", portsA)
+	}
+	if optsA["VTLS"]["sni"] != "relay-a.example.com" || optsA["VTLS"]["sc"] != "" || optsA["VTLS"]["sb"] != "" {
+		t.Fatalf("VTLS forced SNI options = %+v, want sni=relay-a.example.com with no auto-pin bitsets", optsA["VTLS"])
+	}
+
+	if _, err := routerA.ImportRouterInfo(ctx, NetworkNameIVNP, riB); err != nil {
+		t.Fatalf("A import B: %v", err)
+	}
+	if _, err := routerB.ImportRouterInfo(ctx, NetworkNameIVNP, riA); err != nil {
+		t.Fatalf("B import A: %v", err)
+	}
+	if err := routerA.WaitReady(ctx); err != nil {
+		t.Fatalf("routerA.WaitReady: %v", err)
+	}
+	if err := routerB.WaitReady(ctx); err != nil {
+		t.Fatalf("routerB.WaitReady: %v", err)
+	}
+
+	// Drain completes immediately when no participating transit tunnels exist and
+	// marks the router draining in metrics.
+	if err := routerA.Drain(ctx); err != nil {
+		t.Fatalf("routerA.Drain: %v", err)
+	}
+	snap, err := routerA.Metrics(NetworkNameIVNP)
+	if err != nil {
+		t.Fatalf("routerA.Metrics: %v", err)
+	}
+	if snap.Lifecycle.Draining != 1 || snap.Tunnel.ParticipatingActive != 0 {
+		t.Fatalf("metrics after Drain = draining:%d participating:%d, want 1/0",
+			snap.Lifecycle.Draining, snap.Tunnel.ParticipatingActive)
+	}
+}
+
+func inspectVTLSAddresses(t *testing.T, raw []byte) (map[string]string, map[string]map[string]string) {
+	t.Helper()
+	ri, err := foundation.NetworkDatabaseParseRouterInfo(raw)
+	if err != nil {
+		t.Fatalf("ParseRouterInfo: %v", err)
+	}
+	ports := make(map[string]string)
+	optsByStyle := make(map[string]map[string]string)
+	addrs := ri.Addresses()
+	for {
+		addr, ok, iterErr := addrs.Next()
+		if iterErr != nil {
+			t.Fatalf("Addresses.Next: %v", iterErr)
+		}
+		if !ok {
+			break
+		}
+		style := string(addr.TransportStyle)
+		opts := make(map[string]string)
+		entries := addr.Options.Iterator()
+		for {
+			k, v, hasMore, mErr := entries.Next()
+			if mErr != nil {
+				t.Fatalf("Options.Next: %v", mErr)
+			}
+			if !hasMore {
+				break
+			}
+			opts[string(k)] = string(v)
+		}
+		ports[style] = opts["port"]
+		optsByStyle[style] = opts
+	}
+	return ports, optsByStyle
+}

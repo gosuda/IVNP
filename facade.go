@@ -244,6 +244,26 @@ func (r *Router) ImportRouterInfo(ctx context.Context, network string, wire []by
 	return r.core.ImportRouterInfo(ctx, network, wire)
 }
 
+// Drain initiates graceful transit tunnel draining across every configured
+// network context, rejecting new participating tunnel builds while allowing
+// existing participating tunnels to expire naturally, until none remain or ctx
+// expires. Call Close after Drain returns to release router resources.
+func (r *Router) Drain(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if r == nil {
+		return net.ErrClosed
+	}
+	r.mu.Lock()
+	closed := r.closed
+	r.mu.Unlock()
+	if closed {
+		return net.ErrClosed
+	}
+	return r.core.Drain(ctx)
+}
+
 func (r *Router) WaitReady(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err

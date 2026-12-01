@@ -176,6 +176,32 @@ func (l *LocalRouterInfo) SetReachability(reachability Reachability) {
 	}
 }
 
+// SetNoTransit updates whether the router advertises non-transit capabilities
+// ('K' bandwidth and 'H' hidden) in its RouterInfo. Returns true when the state
+// changed so callers can trigger immediate re-publication.
+func (l *LocalRouterInfo) SetNoTransit(noTransit bool) bool {
+	if l == nil {
+		return false
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.noTransit == noTransit {
+		return false
+	}
+	prev := l.noTransit
+	l.noTransit = noTransit
+	contacts, err := l.contactsLocked(l.addresses, l.reachability)
+	if err != nil {
+		l.noTransit = prev
+		return false
+	}
+	if l.info.ReplaceContacts(contacts) != nil {
+		l.noTransit = prev
+		return false
+	}
+	return true
+}
+
 // Reachability returns the current capability owned by LocalRouterInfo.
 func (l *LocalRouterInfo) Reachability() Reachability {
 	if l == nil {

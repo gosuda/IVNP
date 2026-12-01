@@ -6,6 +6,7 @@ import (
 
 type ManagementStatus struct {
 	Ready      bool             `json:"ready"`
+	Draining   bool             `json:"draining,omitempty"`
 	State      string           `json:"state,omitempty"`
 	RouterHash string           `json:"router_hash,omitempty"`
 	Readiness  ReadinessDetails `json:"readiness"`
@@ -21,6 +22,7 @@ type ReadinessDetails struct {
 	ExploratoryOutboundTunnels uint64 `json:"exploratory_outbound_tunnels"`
 	ClientInboundTunnels       uint64 `json:"client_inbound_tunnels"`
 	ClientOutboundTunnels      uint64 `json:"client_outbound_tunnels"`
+	ParticipatingTunnels       uint64 `json:"participating_tunnels,omitempty"`
 	FloodfillConfigured        bool   `json:"floodfill_configured"`
 	FloodfillAdvertised        bool   `json:"floodfill_advertised"`
 	TransitConfigured          bool   `json:"transit_configured"`

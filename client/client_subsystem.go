@@ -30,6 +30,7 @@ type (
 
 	ClientRouterPeerManager                  = frontend.RouterPeerManager
 	ClientStatusProvider                     = frontend.StatusProvider
+	ClientTransitDrainer                     = frontend.TransitDrainer
 	RegistrationSigner                       = registration.Signer
 	SimpleAnonymousMessagingConfig           = sam.Config
 	SimpleAnonymousMessagingListenFunc       = sam.ListenFunc
