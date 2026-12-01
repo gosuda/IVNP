@@ -22,6 +22,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -38,6 +39,16 @@ import (
 )
 
 var version = "active-dev"
+
+func resolvedVersion() string {
+	if version != "" && version != "active-dev" && version != "dev" {
+		return version
+	}
+	if info, ok := debug.ReadBuildInfo(); ok && info.Main.Version != "" && info.Main.Version != "(devel)" {
+		return info.Main.Version
+	}
+	return version
+}
 
 var (
 	errEmptySeedPhrase          = errors.New("seed phrase is empty after normalization")
@@ -96,6 +107,18 @@ func envInt64Or(key string, fallback int64) int64 {
 	return parsed
 }
 
+func envDurationOr(key string, fallback time.Duration) time.Duration {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return fallback
+	}
+	parsed, err := time.ParseDuration(v)
+	if err != nil {
+		return fallback
+	}
+	return parsed
+}
+
 func main() {
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
 }
@@ -129,6 +152,12 @@ func run(args []string, stdout, stderr io.Writer) int {
 	seedKDFName := flags.String("seed-kdf", envOr("RESEED_SEED_KDF", string(seedKDFHKDF)), "seed phrase key derivation: "+string(seedKDFHKDF)+" (legacy, unstretched) or "+string(seedKDFArgon2id)+" (stretched, salted with -signer-id); changing it changes the signing key (env RESEED_SEED_KDF)")
 	routerAdvertisePort := flags.Int("router-advertise-port", envIntOr("RESEED_ROUTER_ADVERTISE_PORT", 0), "public port advertised when it differs from -router-port, e.g. NAT port forwarding (default: same as -router-port; env RESEED_ROUTER_ADVERTISE_PORT)")
 	routerIPv6 := flags.Bool("router-ipv6", envBoolOr("RESEED_ROUTER_IPV6", false), "enable dual-stack IPv4+IPv6 sockets ([::]) on embedded router(s) (env RESEED_ROUTER_IPV6)")
+	netDisableTransports := flags.String("net-disable-transports", envOr("RESEED_NET_DISABLE_TRANSPORTS", ""), "per-network disabled transports as <netid>:<transport> pairs, comma-separated (e.g. 105:ntcp2,105:ssu2; or per-network env RESEED_NET_<ID>_DISABLE_TRANSPORTS)")
+	netVTLSSNI := flags.String("net-vtls-sni", envOr("RESEED_NET_VTLS_SNI", ""), "per-network forced VTLS SNI as <netid>:<host> pairs, comma-separated (disables auto-pinning; or env RESEED_NET_<ID>_VTLS_SNI)")
+	netVTLSFallback := flags.String("net-vtls-fallback", envOr("RESEED_NET_VTLS_FALLBACK", ""), "per-network VTLS fallback host:port as <netid>:<addr> pairs (or env RESEED_NET_<ID>_VTLS_FALLBACK)")
+	netVQUICSNI := flags.String("net-vquic-sni", envOr("RESEED_NET_VQUIC_SNI", ""), "per-network forced VQUIC SNI as <netid>:<host> pairs, comma-separated (disables auto-pinning; or env RESEED_NET_<ID>_VQUIC_SNI)")
+	netVQUICFallback := flags.String("net-vquic-fallback", envOr("RESEED_NET_VQUIC_FALLBACK", ""), "per-network VQUIC fallback host:port as <netid>:<addr> pairs (or env RESEED_NET_<ID>_VQUIC_FALLBACK)")
+	gracefulShutdown := flags.Duration("graceful-shutdown", envDurationOr("RESEED_GRACEFUL_SHUTDOWN", 0), "graceful transit tunnel drain timeout on shutdown (0..15m; env RESEED_GRACEFUL_SHUTDOWN)")
 	noRouter := flags.Bool("no-router", false, "disable embedded router (test/replay mode)")
 	pprofAddr := flags.String("pprof", "", "serve net/http/pprof endpoints on this address (e.g. 127.0.0.1:6060); disabled when empty")
 	healthCheckURL := flags.String("healthcheck", "", "check health endpoint URL and exit 0 (healthy) or 1 (unhealthy)")
@@ -145,7 +174,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	if *showVersion {
-		fmt.Fprintln(stdout, "ivnp-reseed", version)
+		fmt.Fprintln(stdout, "ivnp-reseed", resolvedVersion())
 		return 0
 	}
 	if *healthCheckURL != "" {
@@ -187,6 +216,22 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 	if *dedicatedMaxSessions < 1 || *dedicatedMaxSessions > 65536 {
 		fmt.Fprintf(stderr, "invalid -dedicated-max-sessions %d: must be between 1 and 65536\n", *dedicatedMaxSessions)
+		return 2
+	}
+	if *gracefulShutdown < 0 || *gracefulShutdown > 15*time.Minute {
+		fmt.Fprintf(stderr, "invalid -graceful-shutdown %v: must be between 0s and 15m\n", *gracefulShutdown)
+		return 2
+	}
+	allNetIDs := append([]uint8{uint8(*netID)}, dedicatedNetIDs...)
+	transportPolicies, err := parseNetworkTransportPolicies(allNetIDs, rawNetTransportFlags{
+		DisableTransports: *netDisableTransports,
+		VTLSSNI:           *netVTLSSNI,
+		VTLSFallback:      *netVTLSFallback,
+		VQUICSNI:          *netVQUICSNI,
+		VQUICFallback:     *netVQUICFallback,
+	}, os.Getenv)
+	if err != nil {
+		fmt.Fprintf(stderr, "invalid network transport policy: %v\n", err)
 		return 2
 	}
 	resolvedDedicatedSeedDir := cmp.Or(*dedicatedSeedDir, filepath.Join(*dataDir, "dedicated-seeds"))
@@ -248,8 +293,11 @@ func run(args []string, stdout, stderr io.Writer) int {
 		)
 	}
 
-	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	sigCh := make(chan os.Signal, 2)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
 
 	// Bind the HTTP listeners before RSA keygen, router bootstrap, and the
 	// initial crawl pass so /health answers while startup work is running.
@@ -310,11 +358,16 @@ func run(args []string, stdout, stderr io.Writer) int {
 	if !*noRouter {
 		logger.Info("starting embedded IVNP router in floodfill mode (tainted state)...", "ipv6", *routerIPv6)
 		routerCfg := configureActiveClientRouterWithIPv6(*dataDir, *tempDir, uint8(*netID), *routerPort, advertisedHost, advertisedPort, *routerIPv6)
+		applyNetworkTransportPolicy(&routerCfg, transportPolicies[uint8(*netID)])
 		if sharedMux != nil {
-			routerCfg.NTCP2.SharePort = true
-			routerCfg.NTCP2.ShareGroup = sharedReseedPortGroup
-			routerCfg.SSU2.SharePort = true
-			routerCfg.SSU2.ShareGroup = sharedReseedPortGroup
+			if routerCfg.NTCP2.Enabled {
+				routerCfg.NTCP2.SharePort = true
+				routerCfg.NTCP2.ShareGroup = sharedReseedPortGroup
+			}
+			if routerCfg.SSU2.Enabled {
+				routerCfg.SSU2.SharePort = true
+				routerCfg.SSU2.ShareGroup = sharedReseedPortGroup
+			}
 		}
 		routerOpts := node.Options{
 			Logger:                    logger,
@@ -367,6 +420,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 			RouterPort:        *routerPort,
 			AdvertisedHost:    advertisedHost,
 			AdvertisedPort:    advertisedPort,
+			TransportPolicy:   transportPolicies[id],
 		}
 		if sharedMux != nil {
 			runnerCfg.SocketRuntime = sharedMux
@@ -595,8 +649,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 
 	for {
 		select {
-		case <-ctx.Done():
-			logger.Info("shutting down reseed server...")
+		case sig := <-sigCh:
+			logger.Info("shutting down reseed server...", "signal", sig.String(), "graceful_shutdown", *gracefulShutdown)
+			drainReseedRouters(sigCh, routerSubsystem, dedicatedRunners, *gracefulShutdown, logger)
+			cancel()
 			probeWG.Wait()
 			shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
 			for _, s := range httpServers {
@@ -619,6 +675,42 @@ func run(args []string, stdout, stderr io.Writer) int {
 			epochTimer.Reset(time.Until(nextEpochBoundary(time.Now(), *interval)))
 		}
 	}
+}
+
+func drainReseedRouters(
+	sigCh <-chan os.Signal,
+	primary *node.Subsystem,
+	dedicated map[uint8]*DedicatedNetworkRunner,
+	timeout time.Duration,
+	logger *slog.Logger,
+) {
+	if timeout <= 0 {
+		return
+	}
+	drainCtx, cancelDrain := context.WithTimeout(context.Background(), timeout)
+	defer cancelDrain()
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		select {
+		case sig := <-sigCh:
+			if logger != nil {
+				logger.Warn("second shutdown signal received; aborting graceful transit drain", "signal", sig.String())
+			}
+			cancelDrain()
+		case <-done:
+		}
+	}()
+	var wg sync.WaitGroup
+	if primary != nil {
+		wg.Go(func() { _ = primary.Drain(drainCtx) })
+	}
+	for _, runner := range dedicated {
+		if runner != nil {
+			wg.Go(func() { _ = runner.Drain(drainCtx) })
+		}
+	}
+	wg.Wait()
 }
 
 // Public reseed listener bounds. Every request is a small GET, so headers and

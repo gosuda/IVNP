@@ -493,3 +493,29 @@ func TestTLS13ClientHelloServerHelloCertAndKeySchedule(t *testing.T) {
 		t.Fatalf("UpdateTrafficSecret failed: err=%v", err)
 	}
 }
+
+func TestIsLoopbackFallbackAddrAndLocalFallbackPolicy(t *testing.T) {
+	t.Parallel()
+	for _, yes := range []string{"127.0.0.1:8443", "127.0.1.1:443", "[::1]:8443"} {
+		if !IsLoopbackFallbackAddr(yes) {
+			t.Errorf("IsLoopbackFallbackAddr(%q) = false, want true", yes)
+		}
+	}
+	for _, no := range []string{"", "localhost:8443", "192.168.1.10:8443", "203.0.113.10:443", "fonts.gstatic.com:443", "127.0.0.1"} {
+		if IsLoopbackFallbackAddr(no) {
+			t.Errorf("IsLoopbackFallbackAddr(%q) = true, want false", no)
+		}
+	}
+
+	localLimiter := NewFallbackLimiter(DefaultLocalFallbackPolicy(), nil)
+	flow := localLimiter.NewFlow()
+	allowed, err := flow.AllowTransfer(t.Context(), 1<<20)
+	if err != nil || allowed != 1<<20 {
+		t.Fatalf("DefaultLocalFallbackPolicy(1 MiB) = (%d, %v), want (1MiB, nil)", allowed, err)
+	}
+	remoteLimiter := NewFallbackLimiter(DefaultFallbackPolicy(), nil)
+	remoteFlow := remoteLimiter.NewFlow()
+	if _, err := remoteFlow.AllowTransfer(t.Context(), 128<<10); !errors.Is(err, ErrFallbackBudgetEnd) {
+		t.Fatalf("DefaultFallbackPolicy(128 KiB) err = %v, want ErrFallbackBudgetEnd", err)
+	}
+}

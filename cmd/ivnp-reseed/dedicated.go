@@ -289,6 +289,7 @@ type DedicatedRunnerConfig struct {
 	AdvertisedPort    int
 	SocketRuntime     dataplane.RouterSocketRuntime
 	SharePortGroup    string
+	TransportPolicy   NetworkTransportPolicy
 }
 
 // DedicatedNetworkRunner manages peer collection, optional live floodfill
@@ -383,6 +384,7 @@ func configureDedicatedCrawlerRouter(cfg DedicatedRunnerConfig) state.Configurat
 	configureTransport(&op.SSU2)
 	configureTransport(&op.VTLS)
 	configureTransport(&op.VQUIC)
+	applyNetworkTransportPolicy(&op, cfg.TransportPolicy)
 	op.NAT.UPnPEndpoint = ""
 	op.NAT.NATPMPEndpoint = netip.AddrPort{}
 
@@ -465,6 +467,22 @@ func (r *DedicatedNetworkRunner) Start(ctx context.Context) error {
 	}
 	r.Refresh(ctx)
 	return nil
+}
+
+// Drain stops admitting new participating transit tunnels on the dedicated
+// crawler router and blocks until active participating tunnels expire or ctx
+// expires.
+func (r *DedicatedNetworkRunner) Drain(ctx context.Context) error {
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	sub := r.subsystem
+	r.mu.Unlock()
+	if sub == nil {
+		return nil
+	}
+	return sub.Drain(ctx)
 }
 
 // Close shuts down the dedicated embedded router if running.

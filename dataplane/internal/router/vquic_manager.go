@@ -546,7 +546,11 @@ func NewVQUICManager(config VQUICManagerConfig) (*VQUICManager, error) {
 	idleTimeout := cmp.Or(config.IdleTimeout, defaultVQUICIdleTimeout)
 	fbPolicy := config.FallbackPolicy
 	if fbPolicy == (veil.FallbackPolicy{}) {
-		fbPolicy = veil.DefaultUDPFallbackPolicy()
+		if veil.IsLoopbackFallbackAddr(policy.FallbackAddr) {
+			fbPolicy = veil.DefaultLocalFallbackPolicy()
+		} else {
+			fbPolicy = veil.DefaultUDPFallbackPolicy()
+		}
 	}
 	fbLimiter := veil.NewFallbackLimiter(fbPolicy, nil)
 	m := &VQUICManager{

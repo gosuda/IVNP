@@ -176,6 +176,10 @@ func NewVTLSManager(config VTLSManagerConfig) (*VTLSManager, error) {
 			AllowMITMBypass: config.AllowMITMBypass,
 		})
 	}
+	fbPolicy := config.FallbackPolicy
+	if fbPolicy == (veil.FallbackPolicy{}) && veil.IsLoopbackFallbackAddr(policy.FallbackAddr) {
+		fbPolicy = veil.DefaultLocalFallbackPolicy()
+	}
 	manager := &VTLSManager{
 		peers:              config.Peers,
 		shortID:            config.ShortID,
@@ -183,7 +187,7 @@ func NewVTLSManager(config VTLSManagerConfig) (*VTLSManager, error) {
 		allowPublicNetwork: config.AllowPublicNetwork,
 		sniPolicy:          policy,
 		fallbackDial:       config.FallbackDial,
-		fallbackLimiter:    veil.NewFallbackLimiter(config.FallbackPolicy, nil),
+		fallbackLimiter:    veil.NewFallbackLimiter(fbPolicy, nil),
 		sniPicker:          picker,
 		timeout:            cmp.Or(config.HandshakeTimeout, defaultVTLSHandshakeTimeout),
 		idleTimeout:        config.IdleTimeout,

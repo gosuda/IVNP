@@ -39,6 +39,17 @@ const (
 	DefaultFallbackUDPHardMaxBytes     = 48 << 10 // 48 KiB
 	DefaultFallbackUDPMaxPackets       = 48
 	DefaultFallbackUDPMaxAmplification = 3
+
+	// Local loopback fallback bounds (127.0.0.0/8 or ::1) for co-hosted HTTPS
+	// services (such as a local reseed reverse proxy sharing port 443). Loopback
+	// targets carry no third-party open-proxy risk while still bounding DoS.
+	DefaultLocalFallbackMaxBytes            = 4 << 20 // 4 MiB
+	DefaultLocalFallbackSlowRateBytesPerSec = 1 << 20 // 1 MiB/s
+	DefaultLocalFallbackMaxDuration         = 60 * time.Second
+	DefaultLocalFallbackGlobalRateBytesSec  = 32 << 20 // 32 MiB/s
+	DefaultLocalFallbackMaxPerSubnet        = 16
+	DefaultLocalFallbackMaxGlobal           = 128
+	DefaultLocalFallbackUDPMaxPackets       = 1024
 )
 
 var (
@@ -80,6 +91,36 @@ func DefaultUDPFallbackPolicy() FallbackPolicy {
 	p.BurstBytes = DefaultFallbackUDPBurstBytes
 	p.HardMaxBytes = DefaultFallbackUDPHardMaxBytes
 	return p
+}
+
+// DefaultLocalFallbackPolicy returns relaxed DoS-bounded fallback limits for
+// explicit loopback targets (127.0.0.0/8 or ::1) co-hosted on the same machine,
+// allowing full HTTPS responses (such as ~1 MiB SU3 reseed bundles) to share
+// port 443 via VTLS/VQUIC fallback without hitting the 96 KiB remote-probe cap.
+func DefaultLocalFallbackPolicy() FallbackPolicy {
+	return FallbackPolicy{
+		BurstBytes:             DefaultLocalFallbackMaxBytes,
+		SlowRateBytesPerSec:    DefaultLocalFallbackSlowRateBytesPerSec,
+		HardMaxBytes:           DefaultLocalFallbackMaxBytes,
+		MaxDuration:            DefaultLocalFallbackMaxDuration,
+		GlobalRateBytesPerSec:  DefaultLocalFallbackGlobalRateBytesSec,
+		MaxConcurrentPerSubnet: DefaultLocalFallbackMaxPerSubnet,
+		MaxGlobalConcurrent:    DefaultLocalFallbackMaxGlobal,
+		UDPMaxPackets:          DefaultLocalFallbackUDPMaxPackets,
+		UDPMaxAmplification:    DefaultFallbackUDPMaxAmplification,
+	}
+}
+
+// IsLoopbackFallbackAddr reports whether addr is a literal loopback host:port
+// (127.0.0.0/8 or ::1). Hostnames always return false to prevent DNS rebinding
+// from bypassing remote anti-open-proxy throttling.
+func IsLoopbackFallbackAddr(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	ip, err := netip.ParseAddr(host)
+	return err == nil && ip.IsLoopback()
 }
 
 func (p FallbackPolicy) normalized() FallbackPolicy {

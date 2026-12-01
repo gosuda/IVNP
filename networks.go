@@ -34,10 +34,23 @@ const (
 	// Happy Eyeballs (preferring ivnp_net and hedging public i2p).
 	NetworkNameIVNP = "ivnp_net"
 
-	// OfficialIVNPReseedURL is the default SU3 reseed endpoint for the official
-	// IVNP dedicated overlay network (netId 105).
+	// OfficialIVNPReseedURL is the primary default SU3 reseed endpoint for the
+	// official IVNP dedicated overlay network (netId 105).
 	OfficialIVNPReseedURL = "https://hotseed.gosuda.org/i2pseeds.su3?netid=105"
 )
+
+// defaultIVNPReseedURLs lists the built-in SU3 reseed endpoints for ivnp_net
+// (netId 105). Community reseed operators add verified endpoints here alongside
+// their X.509 certificate under controlplane/internal/reseed/certs/.
+var defaultIVNPReseedURLs = []string{
+	OfficialIVNPReseedURL,
+}
+
+// OfficialIVNPReseedURLs returns a copy of the built-in SU3 reseed endpoints
+// for ivnp_net (netId 105).
+func OfficialIVNPReseedURLs() []string {
+	return append([]string(nil), defaultIVNPReseedURLs...)
+}
 
 // networkNativeName is the canonical handle of the netId=2 entry.
 const networkNativeName = NetworkNamePublicI2P
@@ -764,7 +777,7 @@ func IVNPNetwork(opts ...NetworkOption) NetworkConfig {
 		Bootstrap: BootstrapConfig{
 			PriorityReseedURLs:    []string{OfficialIVNPReseedURL},
 			PriorityReseedTimeout: 2 * time.Second,
-			ReseedURLs:            []string{OfficialIVNPReseedURL},
+			ReseedURLs:            OfficialIVNPReseedURLs(),
 			ReseedTimeout:         defaults.Reseed.Timeout,
 		},
 		Exploratory:   TunnelPoolConfig{Inbound: direction, Outbound: direction, RenewBefore: 180 * time.Second},
