@@ -908,6 +908,13 @@ func (n *TunnelNetwork) dialLegPinned(
 	if err = connection.sendSynchronize(handshake, true); err != nil {
 		if parentCtx.Err() != nil {
 			err = parentCtx.Err()
+		} else {
+			connection.mu.Lock()
+			reset := connection.reset
+			connection.mu.Unlock()
+			if reset {
+				err = ErrTunnelReset
+			}
 		}
 		return nil, err
 	}
@@ -944,6 +951,7 @@ func (n *TunnelNetwork) dialLegPinned(
 		connection.mu.Unlock()
 		if activeFeedback != nil {
 			activeFeedback.Established()
+			connection.path.Store(uint32(feedbackConnectionPath(activeFeedback)))
 		}
 		if err = connection.sendACK(false); err != nil && !errors.Is(err, ErrTunnelBackpressure) {
 			connection.abort(false)
@@ -1249,6 +1257,7 @@ func (n *TunnelNetwork) runInboundSYN(ctx context.Context, key inboundKey, prep 
 func (n *TunnelNetwork) finishSynchronize(ctx context.Context, delivery Delivery, packet Packet, key inboundKey, listener *tunnelListener, peer controlPeer, peerMaxPayloadSize int, feedback HandshakeFeedback) error {
 	localID, err := n.allocateID()
 	if err != nil {
+		cancelHandshakeFeedback(feedback)
 		return err
 	}
 	connection := n.newConn(localID, packet.ReceiveStreamID, delivery.From, peer.identity, delivery.ToPort, delivery.FromPort, false)
@@ -1266,16 +1275,20 @@ func (n *TunnelNetwork) finishSynchronize(ctx context.Context, delivery Delivery
 	connection.updatePeerMaxPayloadSizeLocked(peerMaxPayloadSize)
 	connection.mu.Unlock()
 	if err = n.registerInbound(key, connection); err != nil {
+		connection.abort(false)
+		connection.drainReads()
 		return err
 	}
 	if err = connection.sendSynchronize(ctx, false); err != nil {
 		connection.abort(false)
+		connection.drainReads()
 		return err
 	}
 	n.mu.RLock()
 	if n.listeners[listener.port] != listener {
 		n.mu.RUnlock()
 		connection.abort(true)
+		connection.drainReads()
 		return net.ErrClosed
 	}
 	select {
@@ -1285,6 +1298,7 @@ func (n *TunnelNetwork) finishSynchronize(ctx context.Context, delivery Delivery
 	default:
 		n.mu.RUnlock()
 		connection.abort(true)
+		connection.drainReads()
 		return ErrTunnelBackpressure
 	}
 }
@@ -1560,16 +1574,21 @@ func (n *TunnelNetwork) maintain() {
 		select {
 		case <-n.done:
 			n.outboundMu.Lock()
-			requests.finishAll(net.ErrClosed)
+			pending := requests.drainAll(nil)
+		drainOutbound:
 			for {
 				select {
 				case request := <-n.outbound:
-					request.finish(net.ErrClosed)
+					pending = append(pending, request)
 				default:
-					n.outboundMu.Unlock()
-					return
+					break drainOutbound
 				}
 			}
+			n.outboundMu.Unlock()
+			for _, request := range pending {
+				request.finish(net.ErrClosed)
+			}
+			return
 		case request := <-n.outbound:
 			if request.connection == nil {
 				request.finish(ErrTunnelBackpressure)
@@ -1869,10 +1888,11 @@ func (h *sendSchedule) down(index int) {
 	}
 }
 
-func (h *sendSchedule) finishAll(err error) {
+func (h *sendSchedule) drainAll(dst []sendRequest) []sendRequest {
 	for len(h.items) != 0 {
-		h.pop().request.finish(err)
+		dst = append(dst, h.pop().request)
 	}
+	return dst
 }
 
 type scheduledRetry struct {
@@ -1990,8 +2010,9 @@ type tunnelConn struct {
 
 	localID uint32
 	// +checklocks:mu
-	remoteID     uint32
-	peer         foundation.Hash
+	remoteID uint32
+	peer     foundation.Hash
+	// +checklocks:mu
 	peerIdentity foundation.Identity
 	// +checklocks:mu
 	peerSigningType foundation.SigningKeyType
@@ -2231,6 +2252,7 @@ func (c *tunnelConn) handle(ctx context.Context, delivery Delivery, packet Packe
 		c.network.mu.Lock()
 		c.network.releasePortLocked(c)
 		c.network.mu.Unlock()
+		c.abort(false)
 		return ErrTunnelReset
 	}
 	// Classify whether this authenticated packet is current/advancing before
@@ -2307,6 +2329,7 @@ func (c *tunnelConn) handle(ctx context.Context, delivery Delivery, packet Packe
 	c.mu.Unlock()
 	if establishedFeedback != nil {
 		establishedFeedback.Established()
+		c.path.Store(uint32(feedbackConnectionPath(establishedFeedback)))
 	}
 	for _, losing := range canceledMultiLegs {
 		cancelHandshakeFeedback(losing)
@@ -3156,10 +3179,12 @@ func (c *tunnelConn) Write(src []byte) (int, error) {
 			// The send failed before the packet reached the wire, but its
 			// sequence is consumed: dropping the pending entry would leave a
 			// permanent hole the receiver parks every later packet on. Keep
-			// it queued (the retry machinery owns delivery) and report the
-			// bytes as accepted, matching the write-deadline branch.
+			// it queued (the retry machinery owns delivery) and continue
+			// writing remaining chunks to honor io.Writer (n == len(p) on nil err).
 			c.network.scheduleRetry(c)
-			return written + chunkLen, nil
+			written += chunkLen
+			src = src[chunkLen:]
+			continue
 		}
 		written += chunkLen
 		src = src[chunkLen:]
@@ -3346,10 +3371,25 @@ func (c *tunnelConn) LocalDestination() []byte {
 	return c.network.Destination()
 }
 
+func (c *tunnelConn) drainReads() {
+	for {
+		select {
+		case chunk := <-c.reads:
+			if chunk.lease != nil {
+				chunk.lease.Release()
+			}
+		default:
+			return
+		}
+	}
+}
+
 func (c *tunnelConn) RemoteDestination() []byte {
 	if c == nil {
 		return nil
 	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	return []byte(foundation.EncodeI2PBase64(c.peerIdentity.Bytes()))
 }
 

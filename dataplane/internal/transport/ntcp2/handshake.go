@@ -229,6 +229,11 @@ func ReadSessionRequest(reader io.Reader, staticPrivate, remoteHash, remoteIV []
 	if err != nil {
 		return nil, SessionRequestOptions{}, err
 	}
+	total := SessionRequestCiphertextLen + int(options.PaddingLength)
+	if total > MaxSessionRequestLen || (legacyNTCPPort && total > LegacyNTCPMaxSessionRequestLen) {
+		responder.ReleaseSensitive()
+		return nil, SessionRequestOptions{}, ErrHandshake
+	}
 	padding := make([]byte, options.PaddingLength)
 	if _, err = io.ReadFull(reader, padding); err != nil {
 		responder.ReleaseSensitive()
@@ -321,7 +326,10 @@ func finishSessionRequest(responder *Responder, padding []byte, options SessionR
 
 // BuildSessionCreated writes Bob's complete message-two response.
 func (r *Responder) BuildSessionCreated(dst, remoteHash, padding []byte, options SessionCreatedOptions) ([]byte, error) {
-	buildSessionCreatedRejected := r == nil || r.state == nil || r.peerEphemeral == nil || len(remoteHash) != 32 || int(options.PaddingLength) != len(padding) || len(padding) > MaxSessionRequestLen-SessionRequestCiphertextLen
+	if r == nil || r.state == nil || r.peerEphemeral == nil || r.ephemeral != nil {
+		return nil, ErrHandshake
+	}
+	buildSessionCreatedRejected := len(remoteHash) != 32 || int(options.PaddingLength) != len(padding) || len(padding) > MaxSessionRequestLen-SessionRequestCiphertextLen
 	if !buildSessionCreatedRejected {
 		buildSessionCreatedRejected = len(dst) < SessionRequestCiphertextLen+len(padding)
 	}
@@ -385,6 +393,9 @@ func (i *Initiator) ReadSessionCreated(reader io.Reader, remoteHash []byte) (Ses
 	options, err := i.parseSessionCreatedHeader(header[:], remoteHash)
 	if err != nil {
 		return SessionCreatedOptions{}, err
+	}
+	if SessionRequestCiphertextLen+int(options.PaddingLength) > MaxSessionRequestLen {
+		return SessionCreatedOptions{}, ErrHandshake
 	}
 	padding := make([]byte, options.PaddingLength)
 	if _, err = io.ReadFull(reader, padding); err != nil {

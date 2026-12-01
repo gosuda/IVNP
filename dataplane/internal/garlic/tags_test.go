@@ -46,3 +46,22 @@ func TestTagStoreClearReleasesBackingMapAndRemainsUsable(t *testing.T) {
 		t.Fatalf("Take after Clear = %x, %t", got, ok)
 	}
 }
+
+func TestTagStoreEvictsAtMaxUint64Expiration(t *testing.T) {
+	store := NewTagStore(2)
+	key := make([]byte, 32)
+	key[0] = 9
+	for i := byte(1); i <= 4; i++ {
+		tag := make([]byte, 32)
+		tag[0] = i
+		if !store.Put(tag, key, ^uint64(0)) {
+			t.Fatalf("Put %d failed", i)
+		}
+	}
+	store.mu.Lock()
+	gotLen := len(store.tags)
+	store.mu.Unlock()
+	if gotLen != 2 {
+		t.Fatalf("TagStore size = %d, want 2 cap enforced at ^uint64(0)", gotLen)
+	}
+}

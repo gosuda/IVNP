@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"sync"
-	"sync/atomic"
 )
 
 const (
@@ -24,13 +23,16 @@ type dispatchSlot struct {
 
 // Dispatcher processes incoming packets using a bounded worker pool and preallocated slots.
 type Dispatcher struct {
+	closing chan struct{}
 	done    chan struct{}
 	free    chan *dispatchSlot
 	jobs    chan *dispatchSlot
 	handler PacketHandler
-	closed  atomic.Bool
-	once    sync.Once
-	wg      sync.WaitGroup
+	mu      sync.RWMutex
+	// +checklocks:mu
+	closed bool
+	once   sync.Once
+	wg     sync.WaitGroup
 }
 
 // NewDispatcher creates a Dispatcher with worker routines and preallocated slot buffers.
@@ -44,6 +46,7 @@ func NewDispatcher(workers, queue, packetSize int, handler PacketHandler) (*Disp
 		return nil, ErrInvalidBatch
 	}
 	d := &Dispatcher{
+		closing: make(chan struct{}),
 		done:    make(chan struct{}),
 		free:    make(chan *dispatchSlot, workers+queue),
 		jobs:    make(chan *dispatchSlot, queue),
@@ -65,6 +68,11 @@ func (d *Dispatcher) run() {
 		select {
 		case <-d.done:
 			return
+		default:
+		}
+		select {
+		case <-d.done:
+			return
 		case slot := <-d.jobs:
 			d.handler(slot.packet)
 			slot.packet = Datagram{}
@@ -74,27 +82,32 @@ func (d *Dispatcher) run() {
 }
 
 // Dispatch enqueues a copy of the packet into an available worker slot.
+// +checklocksexclude:d.mu
 func (d *Dispatcher) Dispatch(ctx context.Context, packet Datagram) error {
 	if d == nil || packet.Len < 0 || packet.Len > len(packet.Data) {
 		return ErrInvalidDatagram
 	}
-	if d.closed.Load() {
-		return ErrDispatcherClosed
-	}
 	if ctx == nil {
-		ctx = context.
-			Background()
+		ctx = context.Background()
+	}
+
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	if d.closed {
+		return ErrDispatcherClosed
 	}
 
 	select {
-	case <-d.done:
+	case <-d.closing:
 		return ErrDispatcherClosed
 	case <-ctx.Done():
 		return ctx.Err()
 	case slot := <-d.free:
-		if d.closed.Load() {
+		select {
+		case <-d.closing:
 			d.free <- slot
 			return ErrDispatcherClosed
+		default:
 		}
 		if packet.Len > len(slot.buffer) {
 			d.free <- slot
@@ -107,13 +120,15 @@ func (d *Dispatcher) Dispatch(ctx context.Context, packet Datagram) error {
 			Zone: packet.Zone,
 		}
 		copy(slot.packet.Data, packet.Data[:packet.Len])
-		if d.closed.Load() {
+		select {
+		case <-d.closing:
 			slot.packet = Datagram{}
 			d.free <- slot
 			return ErrDispatcherClosed
+		default:
 		}
 		select {
-		case <-d.done:
+		case <-d.closing:
 			slot.packet = Datagram{}
 			d.free <- slot
 			return ErrDispatcherClosed
@@ -128,13 +143,26 @@ func (d *Dispatcher) Dispatch(ctx context.Context, packet Datagram) error {
 }
 
 // Close stops the dispatcher and waits for all active workers to finish.
+// +checklocksexclude:d.mu
 func (d *Dispatcher) Close() {
 	if d == nil {
 		return
 	}
 	d.once.Do(func() {
-		d.closed.Store(true)
+		close(d.closing)
+		d.mu.Lock()
+		d.closed = true
+		d.mu.Unlock()
 		close(d.done)
 		d.wg.Wait()
+		for {
+			select {
+			case slot := <-d.jobs:
+				slot.packet = Datagram{}
+				d.free <- slot
+			default:
+				return
+			}
+		}
 	})
 }

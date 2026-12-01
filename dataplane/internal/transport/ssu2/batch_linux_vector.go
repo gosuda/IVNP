@@ -210,7 +210,12 @@ func sockaddrAddr(raw *syscall.RawSockaddrAny) (netip.AddrPort, uint32, bool) {
 		return netip.AddrPortFrom(netip.AddrFrom4(sa.Addr), bits.ReverseBytes16(sa.Port)), 0, true
 	case syscall.AF_INET6:
 		sa := (*syscall.RawSockaddrInet6)(unsafe.Pointer(raw))
-		return netip.AddrPortFrom(netip.AddrFrom16(sa.Addr), bits.ReverseBytes16(sa.Port)), sa.Scope_id, true
+		addr := netip.AddrFrom16(sa.Addr).Unmap()
+		zone := sa.Scope_id
+		if addr.Is4() {
+			zone = 0
+		}
+		return netip.AddrPortFrom(addr, bits.ReverseBytes16(sa.Port)), zone, true
 	default:
 		return netip.AddrPort{}, 0, false
 	}

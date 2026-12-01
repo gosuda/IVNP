@@ -434,7 +434,7 @@ func readServerHelloRecord(conn net.Conn) ([]byte, error) {
 
 func verifyServerEncryptedFlight(conn net.Conn, serverHSCipher *TrafficCipher, serverHS [32]byte, authKey [32]byte, transcript io.Writer) error {
 	var stream []byte
-	var gotEE, gotCert, gotCV, gotFin bool
+	var gotEE, gotCert, gotCV, gotFin, sawCCS bool
 	var certPub ed25519.PublicKey
 	hasher := transcript.(interface{ Sum([]byte) []byte })
 
@@ -444,6 +444,10 @@ func verifyServerEncryptedFlight(conn net.Conn, serverHSCipher *TrafficCipher, s
 			return err
 		}
 		if header[0] == veil.TLSRecordChangeCipherSpec {
+			if sawCCS {
+				return ErrHandshake
+			}
+			sawCCS = true
 			continue
 		}
 		innerType, plain, err := serverHSCipher.OpenRecord(header, payload)
@@ -518,12 +522,17 @@ func verifyClientFinished(conn net.Conn, clientHSCipher *TrafficCipher, clientHS
 	if err != nil {
 		return err
 	}
+	var sawCCS bool
 	for {
 		header, payload, err := readTLSRecord(conn, nil)
 		if err != nil {
 			return err
 		}
 		if header[0] == veil.TLSRecordChangeCipherSpec {
+			if sawCCS {
+				return ErrHandshake
+			}
+			sawCCS = true
 			continue
 		}
 		innerType, plain, err := clientHSCipher.OpenRecord(header, payload)
@@ -595,8 +604,16 @@ func spliceFallback(ctx context.Context, client net.Conn, peeked []byte, target 
 	}
 	defer upstream.Close()
 
-	_ = client.SetDeadline(wallDeadline)
-	_ = upstream.SetDeadline(wallDeadline)
+	if d, ok := flowCtx.Deadline(); ok {
+		_ = client.SetDeadline(d)
+		_ = upstream.SetDeadline(d)
+	}
+	stop := context.AfterFunc(flowCtx, func() {
+		now := time.Now()
+		_ = upstream.SetDeadline(now)
+		_ = client.SetDeadline(now)
+	})
+	defer stop()
 	if _, err := flow.AllowTransfer(flowCtx, int64(len(peeked))); err != nil {
 		return err
 	}

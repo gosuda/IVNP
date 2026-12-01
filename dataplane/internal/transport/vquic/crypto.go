@@ -87,6 +87,8 @@ func DeriveInitialCiphers(dcid []byte) (clientCipher, serverCipher *PacketCipher
 	defer clear(serverSecret)
 
 	var cSec, sSec [32]byte
+	defer clear(cSec[:])
+	defer clear(sSec[:])
 	copy(cSec[:], clientSecret)
 	copy(sSec[:], serverSecret)
 	clientCipher, err = NewAESPacketCipher(cSec, false)
@@ -199,7 +201,10 @@ func (c *PacketCipher) installChaChaPacketKey(secret [32]byte) error {
 // NextKeyPhase derives the next RFC 9001 Section 6.1 1-RTT cipher with flipped
 // Key Phase bit while keeping the fixed header protection key unchanged.
 func (c *PacketCipher) NextKeyPhase() (*PacketCipher, error) {
-	if c == nil || (c.kind != hpChaCha20 && c.kind != hpAESECB) {
+	if c == nil || c.aead == nil {
+		return nil, ErrDecryptFailed
+	}
+	if c.kind != hpChaCha20 && c.kind != hpAESECB {
 		return nil, ErrDecryptFailed
 	}
 	nextBytes, err := veil.HKDFExpandLabel(c.secret[:], "quic ku", nil, 32)
@@ -208,6 +213,7 @@ func (c *PacketCipher) NextKeyPhase() (*PacketCipher, error) {
 	}
 	defer clear(nextBytes)
 	var nextSecret [32]byte
+	defer clear(nextSecret[:])
 	copy(nextSecret[:], nextBytes)
 	next := &PacketCipher{
 		kind:     c.kind,
@@ -235,7 +241,7 @@ func (c *PacketCipher) KeyPhase() bool { return c != nil && c.keyPhase }
 // HeaderMask computes the 5-byte RFC 9001 Section 5.4 header protection mask.
 func (c *PacketCipher) HeaderMask(sample [HeaderSampleBytes]byte) ([5]byte, error) {
 	var mask [5]byte
-	if c == nil {
+	if c == nil || c.aead == nil {
 		return mask, ErrClosed
 	}
 	if c.kind == hpAESECB {
@@ -300,4 +306,6 @@ func (c *PacketCipher) Wipe() {
 	clear(c.hpKey[:])
 	clear(c.hpIn[:])
 	clear(c.hpOut[:])
+	c.aead = nil
+	c.hpBlock = nil
 }

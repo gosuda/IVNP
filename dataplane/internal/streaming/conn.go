@@ -40,6 +40,8 @@ type Conn struct {
 	// +checklocks:deadlineMu
 	writeDeadline time.Time
 	// +checklocks:deadlineMu
+	writeDeadlineCh chan struct{}
+	// +checklocks:deadlineMu
 	activeWriteDeadline time.Time
 	// +checklocks:deadlineMu
 	activeRequest *writeRequest
@@ -74,10 +76,11 @@ func NewConn(stream ByteStream, state State, queueSize ...int) *Conn {
 		size = queueSize[0]
 	}
 	conn := &Conn{
-		stream: stream,
-		writes: make(chan *writeRequest, size),
-		done:   make(chan struct{}),
-		state:  state,
+		stream:          stream,
+		writes:          make(chan *writeRequest, size),
+		done:            make(chan struct{}),
+		writeDeadlineCh: make(chan struct{}),
+		state:           state,
 	}
 	go conn.writeLoop()
 	return conn
@@ -140,42 +143,80 @@ func (c *Conn) Write(p []byte) (int, error) {
 }
 
 func (c *Conn) enqueue(request *writeRequest) error {
-	timer, timeout := deadlineTimer(request.deadline)
-	if timer != nil {
-		defer timer.Stop()
-	}
-	select {
-	case c.writes <- request:
-		return nil
-	case <-c.done:
-		return net.ErrClosed
-	case <-timeout:
-		return timeoutError{}
+	for {
+		deadline, changed := c.currentWriteDeadlineState()
+		if !deadline.IsZero() && !time.Now().Before(deadline) {
+			return timeoutError{}
+		}
+		timer, timeout := deadlineTimer(deadline)
+		select {
+		case c.writes <- request:
+			if timer != nil {
+				timer.Stop()
+			}
+			return nil
+		case <-c.done:
+			if timer != nil {
+				timer.Stop()
+			}
+			return net.ErrClosed
+		case <-timeout:
+			return timeoutError{}
+		case <-changed:
+			if timer != nil {
+				timer.Stop()
+			}
+		}
 	}
 }
 
 func (c *Conn) awaitWrite(request *writeRequest) (int, error) {
-	timer, timeout := deadlineTimer(request.deadline)
-	if timer != nil {
-		defer timer.Stop()
-	}
-	select {
-	case result := <-request.result:
-		return c.normalizeWriteResult(request, result)
-	case <-c.done:
-		request.canceled.Store(true)
-		if request.active.Load() {
-			result := <-request.result
-			return c.normalizeWriteResult(request, result)
+	for {
+		deadline, changed := c.currentWriteDeadlineState()
+		if !deadline.IsZero() && !time.Now().Before(deadline) {
+			select {
+			case result := <-request.result:
+				return c.normalizeWriteResult(request, result)
+			default:
+			}
+			request.deadlineApplied.Store(true)
+			request.canceled.Store(true)
+			if request.active.Load() {
+				result := <-request.result
+				return c.normalizeWriteResult(request, result)
+			}
+			return 0, timeoutError{}
 		}
-		return 0, net.ErrClosed
-	case <-timeout:
-		request.canceled.Store(true)
-		if request.active.Load() {
-			result := <-request.result
+		timer, timeout := deadlineTimer(deadline)
+		select {
+		case result := <-request.result:
+			if timer != nil {
+				timer.Stop()
+			}
 			return c.normalizeWriteResult(request, result)
+		case <-c.done:
+			if timer != nil {
+				timer.Stop()
+			}
+			request.canceled.Store(true)
+			if request.active.Load() {
+				result := <-request.result
+				return c.normalizeWriteResult(request, result)
+			}
+			return 0, net.ErrClosed
+		case <-timeout:
+			request.deadlineApplied.Store(true)
+			request.canceled.Store(true)
+			if request.active.Load() {
+				result := <-request.result
+				return c.normalizeWriteResult(request, result)
+			}
+			return 0, timeoutError{}
+		case <-changed:
+			if timer != nil {
+				timer.Stop()
+			}
 		}
-		return 0, timeoutError{}
 	}
 }
 
@@ -189,7 +230,15 @@ func (c *Conn) writeLoop() {
 			// Once a request leaves the queue its caller must wait for this
 			// worker's result, even if Close or its deadline races dequeue.
 			request.active.Store(true)
-			if request.canceled.Load() || c.isClosed() {
+			if request.canceled.Load() {
+				if c.isClosed() {
+					request.result <- writeResult{err: net.ErrClosed}
+				} else {
+					request.result <- writeResult{err: timeoutError{}}
+				}
+				continue
+			}
+			if c.isClosed() {
 				request.result <- writeResult{err: net.ErrClosed}
 				continue
 			}
@@ -256,7 +305,8 @@ func (c *Conn) RemoteAddr() net.Addr {
 
 func (c *Conn) SetDeadline(deadline time.Time) error {
 	c.deadlineMu.Lock()
-	c.readDeadline, c.writeDeadline = deadline, deadline
+	c.readDeadline = deadline
+	c.updateWriteDeadlineLocked(deadline)
 	readErr := c.stream.SetReadDeadline(deadline)
 	var writeErr error
 	if c.writeActive {
@@ -278,7 +328,7 @@ func (c *Conn) SetReadDeadline(deadline time.Time) error {
 
 func (c *Conn) SetWriteDeadline(deadline time.Time) error {
 	c.deadlineMu.Lock()
-	c.writeDeadline = deadline
+	c.updateWriteDeadlineLocked(deadline)
 	var err error
 	if c.writeActive {
 		c.activeWriteDeadline = deadline
@@ -287,6 +337,18 @@ func (c *Conn) SetWriteDeadline(deadline time.Time) error {
 	}
 	c.deadlineMu.Unlock()
 	return err
+}
+
+// +checklocks:c.deadlineMu
+func (c *Conn) updateWriteDeadlineLocked(deadline time.Time) {
+	if c.writeDeadline.Equal(deadline) {
+		return
+	}
+	c.writeDeadline = deadline
+	if c.writeDeadlineCh != nil {
+		close(c.writeDeadlineCh)
+		c.writeDeadlineCh = make(chan struct{})
+	}
 }
 
 // +checklocksexclude:c.readMu
@@ -307,6 +369,16 @@ func (c *Conn) currentWriteDeadline() time.Time {
 	return c.writeDeadline
 }
 
+// +checklocksexclude:c.readMu
+// +checklocksexclude:c.deadlineMu
+// +checklocksexclude:c.stateMu
+func (c *Conn) currentWriteDeadlineState() (time.Time, <-chan struct{}) {
+	c.deadlineMu.Lock()
+	deadline, changed := c.writeDeadline, c.writeDeadlineCh
+	c.deadlineMu.Unlock()
+	return deadline, changed
+}
+
 // +checklocks:c.readMu
 // +checklocksexclude:c.deadlineMu
 // +checklocksexclude:c.stateMu
@@ -322,8 +394,12 @@ func (c *Conn) applyReadDeadline() error {
 // +checklocksexclude:c.stateMu
 func (c *Conn) beginWrite(request *writeRequest) error {
 	c.deadlineMu.Lock()
-	c.writeActive, c.activeWriteDeadline, c.activeRequest = true, request.deadline, request
-	err := c.stream.SetWriteDeadline(request.deadline)
+	deadline := c.writeDeadline
+	if !deadline.IsZero() {
+		request.deadlineApplied.Store(true)
+	}
+	c.writeActive, c.activeWriteDeadline, c.activeRequest = true, deadline, request
+	err := c.stream.SetWriteDeadline(deadline)
 	if err != nil {
 		c.writeActive = false
 		c.activeWriteDeadline = time.Time{}

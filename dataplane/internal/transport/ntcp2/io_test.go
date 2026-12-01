@@ -2,8 +2,12 @@ package ntcp2
 
 import (
 	"bytes"
+	"errors"
+	"math"
 	"net"
 	"testing"
+
+	"gosuda.org/ivnp/cryptography"
 )
 
 type partialFrameWriter struct {
@@ -64,5 +68,31 @@ func TestDirectionWriteFrameHandlesPartialWrites(t *testing.T) {
 	got, err := receiver.ReadFrame(bytes.NewReader(writer.Bytes()), make([]byte, len(payload)))
 	if err != nil || !bytes.Equal(got, payload) {
 		t.Fatalf("ReadFrame=%q err=%v", got, err)
+	}
+}
+
+func TestDirectionReadFrameGuardsReleasedAndExhaustedNonce(t *testing.T) {
+	key, sipKey, sipIV := make([]byte, 32), make([]byte, 16), make([]byte, 8)
+	d, err := NewDirection(key, sipKey, sipIV)
+	if err != nil {
+		t.Fatal(err)
+	}
+	initialSip := d.sip
+	d.nonce = math.MaxUint64 - 1
+	r := bytes.NewReader([]byte{0x01, 0x02, 0x03, 0x04})
+	if _, err := d.ReadFrame(r, make([]byte, 16)); !errors.Is(err, ErrNonceExhausted) {
+		t.Fatalf("ReadFrame(exhausted nonce) = %v, want ErrNonceExhausted", err)
+	}
+	if d.sip != initialSip || r.Len() != 4 {
+		t.Fatalf("exhausted ReadFrame advanced sip (%v != %v) or read bytes (rem=%d)", d.sip, initialSip, r.Len())
+	}
+
+	d.ReleaseSensitive()
+	if _, err := d.ReadFrame(r, make([]byte, 16)); !errors.Is(err, cryptography.ErrSensitiveReleased) {
+		t.Fatalf("ReadFrame(released) = %v, want ErrSensitiveReleased", err)
+	}
+	var nilDir *Direction
+	if _, err := nilDir.ReadFrame(r, make([]byte, 16)); !errors.Is(err, cryptography.ErrSensitiveReleased) {
+		t.Fatalf("ReadFrame(nil) = %v, want ErrSensitiveReleased", err)
 	}
 }

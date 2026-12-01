@@ -59,18 +59,20 @@ func (f *probeHandshakeFeedback) ensurePrepared(ctx context.Context) error {
 
 func (f *probeHandshakeFeedback) SendTunnel(ctx context.Context, delivery dataplane.StreamingTunnelDelivery) error {
 	s := f.sender
+	prepCtx, cancel := s.prepareContext(ctx)
+	defer cancel()
 	s.lifecycleMu.RLock()
 	defer s.lifecycleMu.RUnlock()
 	if s.released {
 		return dataplane.RouterErrDataPlaneConfig
 	}
-	if err := f.ensurePrepared(ctx); err != nil {
+	if err := f.ensurePrepared(prepCtx); err != nil {
 		return err
 	}
-	if err := s.waitForRatchetReply(ctx, delivery.To); err != nil {
+	if err := s.waitForRatchetReply(prepCtx, delivery.To); err != nil {
 		return err
 	}
-	return s.execution.SendTunnelOnRoute(ctx, delivery, f.receipt)
+	return s.execution.SendTunnelOnRoute(prepCtx, delivery, f.receipt)
 }
 
 func (f *probeHandshakeFeedback) Established() {
@@ -383,6 +385,8 @@ func (s *StreamingTunnelSender) PrepareDirectFallback(ctx context.Context, remot
 		}
 		return dataplane.StreamingTunnelDirectFallbackPlan{Primary: feedback}, nil
 	}
+	prepCtx, cancel := s.prepareContext(ctx)
+	defer cancel()
 	s.lifecycleMu.RLock()
 	defer s.lifecycleMu.RUnlock()
 	if s.released {
@@ -398,7 +402,7 @@ func (s *StreamingTunnelSender) PrepareDirectFallback(ctx context.Context, remot
 		}
 	}
 	for range 3 {
-		plan, retry, err := s.prepareDirectFallbackOnce(ctx, remote, coolingDown)
+		plan, retry, err := s.prepareDirectFallbackOnce(prepCtx, remote, coolingDown)
 		if err == nil {
 			return plan, nil
 		}
@@ -557,6 +561,22 @@ func (s *StreamingTunnelSender) prepareSingleHandshakeLocked(ctx context.Context
 		return nil, dataplane.RouterErrPreparedRouteMissing
 	}
 	return &streamingHandshakeFeedback{sender: s, receipt: receipt}, nil
+}
+
+// installConnectedDirectReplyRoute installs a 0-hop direct reply route when
+// this destination runs a direct path policy and already holds a live session
+// to the peer's Lease[0] gateway. Keeping ratchet replies on the same direct
+// transport as the subsequent SYN-ACK prevents a 1-hop SYN-ACK from overtaking
+// a 2-hop relayed NewSessionReply.
+// +checklocksexclude:s.lifecycleMu
+func (s *StreamingTunnelSender) installConnectedDirectReplyRoute(ctx context.Context, remote foundation.Hash) bool {
+	s.lifecycleMu.RLock()
+	defer s.lifecycleMu.RUnlock()
+	if s.released {
+		return false
+	}
+	_, ok := s.tryPrepareConnectedDirectReply(ctx, remote)
+	return ok
 }
 
 // tryPrepareConnectedDirectReply installs a 0-hop direct reply route for an

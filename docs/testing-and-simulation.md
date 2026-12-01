@@ -30,7 +30,7 @@ gojgp lint ./...
 
 ### 1.2 Static Lock & Atomic Verification (`checklocks`)
 
-`go vet -vettool="$(go env GOPATH)/bin/checklocks" -inferred=false ./...` runs gVisor's SSA lock and atomic analyzer across every package. It verifies lock acquisition/release balance across all control-flow paths and enforces `// +checklocks:`, `// +checklocksread:`, and `// +checklocksreadany` field/method guards on concurrent state machines (`SSU2Manager`, `ssu2TransportSession`, `NTCP2Manager`, `PreparedRouteSender`, `TagStore`, `Reassembler`, `Conn`, `tunnelConn`, `BuildManager`, `CreatorBudget`, `Health`, `PairedPoolMaintainer`, `destinationRuntime`, and `simnet.Network`).
+`go vet -vettool="$(go env GOPATH)/bin/checklocks" -inferred=false ./...` runs gVisor's SSA lock and atomic analyzer across every package. CI runs `checklocks` across default Linux builds, `-tags integration`, and `GOOS=windows` targets. It verifies lock acquisition/release balance across all control-flow paths and enforces `// +checklocks:`, `// +checklocksread:`, `// +checklocksexclude:`, and `// +checklocksreadany` field/method guards on concurrent state machines (`Controller`, `destinationRuntime`, `MigrationCoordinator`, `DomainRouteTable`, `SSU2Manager`, `ssu2TransportSession`, `NTCP2Manager`, `VTLSManager`, `VQUICManager`, `vtls.Session`, `ntcp2.Session`, `PreparedRouteSender`, `TagStore`, `Reassembler`, `Conn`, `tunnelConn`, `BuildManager`, `CreatorBudget`, `Health`, `PairedPoolMaintainer`, `WebUIServer`, `ActiveCrawler`, and `simnet.Network`).
 
 ### 1.3 Canonical Import Formatter (`tools/importformatter/main.go`)
 

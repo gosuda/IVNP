@@ -427,17 +427,21 @@ func TestNewDoesNotOpenSocketsAndReloadsState(t *testing.T) {
 	if _, err := NewController(cfg, ControllerOptions{SocketRuntime: sockets}); !errors.Is(err, state.SecureStateErrStateLocked) {
 		t.Fatalf("second New error = %v, want state lock error", err)
 	}
+	first.mu.Lock()
 	wantHash := first.bundle.Router.Hash
 	wantPrivate := first.bundle.Router.X25519Private
+	first.mu.Unlock()
 	if err := first.Close(); err != nil {
 		t.Fatal(err)
 	}
+	first.mu.Lock()
 	newDoesNotOpenSocketsAndReloadsStateRejected := first.bundle.Router.Hash != (foundation.Hash{}) || len(first.bundle.Router.SigningPrivate) != 0 || first.bundle.Router.X25519Private != ([32]byte{}) ||
 		len(first.bundle.NTCP2StaticPrivate) != 0 || len(first.bundle.SSU2StaticPrivate) != 0 || first.bundle.DestinationPrivate != nil ||
 		first.bundle.EncryptedLeaseSetPolicies != nil
 	if !newDoesNotOpenSocketsAndReloadsStateRejected {
 		newDoesNotOpenSocketsAndReloadsStateRejected = first.bundle.DestinationAddressPolicies != nil
 	}
+	first.mu.Unlock()
 	if newDoesNotOpenSocketsAndReloadsStateRejected {
 		t.Fatal("closed daemon retained its in-memory sensitive state bundle")
 	}
@@ -446,7 +450,11 @@ func TestNewDoesNotOpenSocketsAndReloadsState(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer second.Close()
-	if second.bundle.Router.Hash != wantHash || second.bundle.Router.X25519Private != wantPrivate {
+	second.mu.Lock()
+	gotHash := second.bundle.Router.Hash
+	gotPrivate := second.bundle.Router.X25519Private
+	second.mu.Unlock()
+	if gotHash != wantHash || gotPrivate != wantPrivate {
 		t.Fatal("router identity was not reloaded from durable state")
 	}
 }
@@ -502,8 +510,13 @@ func TestNewRejectsDestinationBoundsAndDuplicateIdentities(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		d.mu.Lock()
+		d.stateMu.Lock()
 		d.bundle.Destinations = map[string]foundation.LocalAddress{"first": address, "second": address}
-		if err := d.store.Save(d.bundle); err != nil {
+		err = d.store.Save(d.bundle)
+		d.stateMu.Unlock()
+		d.mu.Unlock()
+		if err != nil {
 			t.Fatal(err)
 		}
 		if err := d.Close(); err != nil {
@@ -522,15 +535,21 @@ func TestNewRejectsDestinationBoundsAndDuplicateIdentities(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		d.bundle.Destinations = make(map[string]foundation.LocalAddress, 2)
+		destinations := make(map[string]foundation.LocalAddress, 2)
 		for index := range 2 {
 			address, err := foundation.GenerateLocalAddress()
 			if err != nil {
 				t.Fatal(err)
 			}
-			d.bundle.Destinations[string(rune(index+1))] = address
+			destinations[string(rune(index+1))] = address
 		}
-		if err := d.store.Save(d.bundle); err != nil {
+		d.mu.Lock()
+		d.stateMu.Lock()
+		d.bundle.Destinations = destinations
+		err = d.store.Save(d.bundle)
+		d.stateMu.Unlock()
+		d.mu.Unlock()
+		if err != nil {
 			t.Fatal(err)
 		}
 		if err := d.Close(); err != nil {
@@ -635,7 +654,11 @@ func TestTunnelCompositionUsesLiveInboundGatewayRoute(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer d.Close()
-	if len(d.bundle.DestinationPrivate["default"]) == 0 || len(d.clientRuntimeSnapshot()) != 1 {
+	d.mu.Lock()
+	defaultPrivateLen := len(d.bundle.DestinationPrivate["default"])
+	routerHash := d.bundle.Router.Hash
+	d.mu.Unlock()
+	if defaultPrivateLen == 0 || len(d.clientRuntimeSnapshot()) != 1 {
 		t.Fatal("tunnel-only daemon did not create its default destination runtime")
 	}
 	snapshot, ok := d.DestinationBandwidthSnapshot("default")
@@ -673,7 +696,7 @@ func TestTunnelCompositionUsesLiveInboundGatewayRoute(t *testing.T) {
 	if netdb.Routers != 1 || netdb.Floodfills != 1 {
 		t.Fatalf("NetDB gauges = %+v", netdb)
 	}
-	gotGateway, gotTunnel, viaTunnel := (daemonReplyRoute{local: d.bundle.Router.Hash, maintainer: d.maintainer, now: func() uint64 { return now }}).DatabaseLookupReplyRoute()
+	gotGateway, gotTunnel, viaTunnel := (daemonReplyRoute{local: routerHash, maintainer: d.maintainer, now: func() uint64 { return now }}).DatabaseLookupReplyRoute()
 	if !viaTunnel || gotGateway != gateway || gotTunnel != 77 {
 		t.Fatalf("reply route = %x/%d/%t, want gateway tunnel 77", gotGateway, gotTunnel, viaTunnel)
 	}
@@ -911,7 +934,10 @@ func TestProxyRequiresTunnelAndPersistsDefaultDestination(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(first.bundle.DestinationPrivate["default"]) == 0 {
+	first.mu.Lock()
+	defaultLen := len(first.bundle.DestinationPrivate["default"])
+	first.mu.Unlock()
+	if defaultLen == 0 {
 		t.Fatal("default ECIES destination was not persisted")
 	}
 	if err := first.Close(); err != nil {
@@ -936,7 +962,10 @@ func TestStaticNTCP2PublisherRequiresExplicitAdvertisement(t *testing.T) {
 	}
 	defer d.Close()
 	publishedOptions := func() map[string]string {
-		publisher, publishErr := newStaticAddressPublisher(cfg, d.bundle)
+		d.mu.Lock()
+		bundle := d.bundle
+		d.mu.Unlock()
+		publisher, publishErr := newStaticAddressPublisher(cfg, bundle)
 		if publishErr != nil {
 			t.Fatal(publishErr)
 		}
@@ -978,9 +1007,14 @@ func TestDaemonRotatesPersistedNonInteroperablePublicDestination(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	first.mu.Lock()
+	first.stateMu.Lock()
 	clear(first.bundle.DestinationPrivate["default"])
 	first.bundle.DestinationPrivate["default"] = encoded
-	if err = first.store.Save(first.bundle); err != nil {
+	err = first.store.Save(first.bundle)
+	first.stateMu.Unlock()
+	first.mu.Unlock()
+	if err != nil {
 		t.Fatal(err)
 	}
 	if err = first.Close(); err != nil {
@@ -992,7 +1026,10 @@ func TestDaemonRotatesPersistedNonInteroperablePublicDestination(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer reopened.Close()
-	migrated, err := foundation.ImportLocalDestination(reopened.bundle.DestinationPrivate["default"])
+	reopened.mu.Lock()
+	migratedRaw := append([]byte(nil), reopened.bundle.DestinationPrivate["default"]...)
+	reopened.mu.Unlock()
+	migrated, err := foundation.ImportLocalDestination(migratedRaw)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1022,8 +1059,13 @@ func TestDestinationAddressPoliciesPersistAndWireRemoteELS(t *testing.T) {
 		t.Fatal(err)
 	}
 	local.ReleaseSensitive()
+	first.mu.Lock()
+	first.stateMu.Lock()
 	first.bundle.DestinationPrivate["default"] = encoded
-	if err = first.store.Save(first.bundle); err != nil {
+	err = first.store.Save(first.bundle)
+	first.stateMu.Unlock()
+	first.mu.Unlock()
+	if err != nil {
 		t.Fatal(err)
 	}
 	if err = first.Close(); err != nil {
@@ -1078,12 +1120,17 @@ func TestDestinationAddressPoliciesPersistAndWireRemoteELS(t *testing.T) {
 
 		t.Fatal(err)
 	}
-	if got := d.bundle.DestinationAddressPolicies["default"]; len(got) != len(policies) {
-		t.Fatalf("durable policies = %#v", got)
-	}
+	d.mu.Lock()
+	got := d.bundle.DestinationAddressPolicies["default"]
 	retainedSecrets := make([][]byte, len(policies))
-	for index := range policies {
-		retainedSecrets[index] = d.bundle.DestinationAddressPolicies["default"][index].Secret
+	if len(got) == len(policies) {
+		for index := range policies {
+			retainedSecrets[index] = got[index].Secret
+		}
+	}
+	d.mu.Unlock()
+	if len(got) != len(policies) {
+		t.Fatalf("durable policies = %#v", got)
 	}
 	if err = d.UpdateDestinationAddressPolicies("default", policies); err != nil {
 		t.Fatal(err)
@@ -1095,13 +1142,20 @@ func TestDestinationAddressPoliciesPersistAndWireRemoteELS(t *testing.T) {
 			}
 		}
 	}
+	d.stateMu.Lock()
 	statePath := d.store.StatePath
 	d.store.StatePath = t.TempDir()
+	d.stateMu.Unlock()
 	if err = d.UpdateDestinationAddressPolicies("default", nil); err == nil {
 		t.Fatal("policy update unexpectedly survived durable Save failure")
 	}
+	d.stateMu.Lock()
 	d.store.StatePath = statePath
-	if got := d.bundle.DestinationAddressPolicies["default"]; len(got) != len(policies) || got[1].DHPublic != public {
+	d.stateMu.Unlock()
+	d.mu.Lock()
+	got = d.bundle.DestinationAddressPolicies["default"]
+	d.mu.Unlock()
+	if len(got) != len(policies) || got[1].DHPublic != public {
 		t.Fatalf("failed durable update mutated active bundle = %#v", got)
 	}
 	invalid := cloneRemoteELSAuthorizations(policies)
@@ -1109,7 +1163,10 @@ func TestDestinationAddressPoliciesPersistAndWireRemoteELS(t *testing.T) {
 	if err = d.UpdateDestinationAddressPolicies("default", invalid); !errors.Is(err, dataplane.RouterErrDataPlaneConfig) {
 		t.Fatalf("invalid DH binding = %v", err)
 	}
-	if got := d.bundle.DestinationAddressPolicies["default"]; len(got) != len(policies) || got[1].DHPublic != public {
+	d.mu.Lock()
+	got = d.bundle.DestinationAddressPolicies["default"]
+	d.mu.Unlock()
+	if len(got) != len(policies) || got[1].DHPublic != public {
 		t.Fatalf("invalid update mutated durable policy = %#v", got)
 	}
 	if len(d.clientRuntimeSnapshot()) != 1 {
@@ -1123,7 +1180,10 @@ func TestDestinationAddressPoliciesPersistAndWireRemoteELS(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer reopened.Close()
-	if got := reopened.bundle.DestinationAddressPolicies["default"]; len(got) != len(policies) || got[1].Kind != state.SecureStateRemoteELSAuthorizationDH || got[2].Kind != state.SecureStateRemoteELSAuthorizationPSK {
+	reopened.mu.Lock()
+	got = reopened.bundle.DestinationAddressPolicies["default"]
+	reopened.mu.Unlock()
+	if len(got) != len(policies) || got[1].Kind != state.SecureStateRemoteELSAuthorizationDH || got[2].Kind != state.SecureStateRemoteELSAuthorizationPSK {
 		t.Fatalf("reloaded policies = %#v", got)
 	}
 	none.ReleaseSensitive()
@@ -1745,6 +1805,7 @@ func TestCreateDestinationPersistsPublicAndEncryptedPolicies(t *testing.T) {
 		{name: "encrypted-psk", policy: DestinationPolicy{Kind: DestinationEncryptedPSK, Secret: []byte("psk"), PSKClients: [][32]byte{pskClient}}, kind: foundation.SigningRedDSASHA512Ed25519},
 	}
 	for _, test := range cases {
+		d.mu.Lock()
 		retained := make([][]byte, 0, len(d.bundle.DestinationPrivate)+len(d.bundle.EncryptedLeaseSetPolicies))
 		for _, private := range d.bundle.DestinationPrivate {
 			retained = append(retained, private)
@@ -1752,6 +1813,7 @@ func TestCreateDestinationPersistsPublicAndEncryptedPolicies(t *testing.T) {
 		for _, policy := range d.bundle.EncryptedLeaseSetPolicies {
 			retained = append(retained, policy.Secret)
 		}
+		d.mu.Unlock()
 		created, createErr := d.CreateDestination(context.Background(), test.name, test.policy)
 		if createErr != nil {
 			t.Fatalf("CreateDestination(%q): %v", test.name, createErr)
@@ -1777,11 +1839,15 @@ func TestCreateDestinationPersistsPublicAndEncryptedPolicies(t *testing.T) {
 			}
 		}
 	}
-	if _, ok := d.bundle.EncryptedLeaseSetPolicies["public"]; ok {
+	d.mu.Lock()
+	_, publicHasEncrypted := d.bundle.EncryptedLeaseSetPolicies["public"]
+	nonePolicy, nonePolicyOK := d.bundle.EncryptedLeaseSetPolicies["encrypted-none"]
+	d.mu.Unlock()
+	if publicHasEncrypted {
 		t.Fatal("public LS2 unexpectedly persisted an encrypted policy")
 	}
-	if policy, ok := d.bundle.EncryptedLeaseSetPolicies["encrypted-none"]; !ok || len(policy.DHClients)+len(policy.PSKClients) != 0 || string(policy.Secret) != "none" {
-		t.Fatalf("no-auth ELS2 policy = %#v, %t", policy, ok)
+	if !nonePolicyOK || len(nonePolicy.DHClients)+len(nonePolicy.PSKClients) != 0 || string(nonePolicy.Secret) != "none" {
+		t.Fatalf("no-auth ELS2 policy = %#v, %t", nonePolicy, nonePolicyOK)
 	}
 	if err = d.Close(); err != nil {
 		t.Fatal(err)
@@ -1794,22 +1860,29 @@ func TestCreateDestinationPersistsPublicAndEncryptedPolicies(t *testing.T) {
 	if len(reopened.clientRuntimeSnapshot()) != 5 {
 		t.Fatalf("reloaded runtime count = %d", len(reopened.clientRuntimeSnapshot()))
 	}
+	reopened.mu.Lock()
 	for _, test := range cases {
 		private := reopened.bundle.DestinationPrivate[test.name]
 		imported, importErr := foundation.ImportLocalDestination(private)
 		if importErr != nil {
+			reopened.mu.Unlock()
 			t.Fatal(importErr)
 		}
 		if imported.SigningKeyType() != test.kind {
+			imported.ReleaseSensitive()
+			reopened.mu.Unlock()
 			t.Fatalf("reloaded %q signing type = %d", test.name, imported.SigningKeyType())
 		}
 		imported.ReleaseSensitive()
 	}
-	if policy := reopened.bundle.EncryptedLeaseSetPolicies["encrypted-dh"]; len(policy.DHClients) != 1 || len(policy.PSKClients) != 0 || policy.DHClients[0] != dhClient {
-		t.Fatalf("reloaded DH policy = %#v", policy)
+	dhPolicy := reopened.bundle.EncryptedLeaseSetPolicies["encrypted-dh"]
+	pskPolicy := reopened.bundle.EncryptedLeaseSetPolicies["encrypted-psk"]
+	reopened.mu.Unlock()
+	if len(dhPolicy.DHClients) != 1 || len(dhPolicy.PSKClients) != 0 || dhPolicy.DHClients[0] != dhClient {
+		t.Fatalf("reloaded DH policy = %#v", dhPolicy)
 	}
-	if policy := reopened.bundle.EncryptedLeaseSetPolicies["encrypted-psk"]; len(policy.PSKClients) != 1 || len(policy.DHClients) != 0 || policy.PSKClients[0] != pskClient {
-		t.Fatalf("reloaded PSK policy = %#v", policy)
+	if len(pskPolicy.PSKClients) != 1 || len(pskPolicy.DHClients) != 0 || pskPolicy.PSKClients[0] != pskClient {
+		t.Fatalf("reloaded PSK policy = %#v", pskPolicy)
 	}
 }
 
@@ -1821,11 +1894,16 @@ func TestCreateDestinationValidatesBeforeMutationAndDestroyIsIsolated(t *testing
 		t.Fatal(err)
 	}
 	defer d.Close()
+	d.mu.Lock()
 	before := len(d.bundle.DestinationPrivate)
+	d.mu.Unlock()
 	if _, err = d.CreateDestination(context.Background(), "invalid", DestinationPolicy{Kind: DestinationEncryptedDH}); !errors.Is(err, ErrDestinationPolicy) {
 		t.Fatalf("invalid policy error = %v", err)
 	}
-	if len(d.bundle.DestinationPrivate) != before {
+	d.mu.Lock()
+	afterInvalid := len(d.bundle.DestinationPrivate)
+	d.mu.Unlock()
+	if afterInvalid != before {
 		t.Fatal("invalid policy mutated durable destinations")
 	}
 	first, err := d.CreateDestination(context.Background(), "first", DestinationPolicy{Kind: DestinationEncryptedNone, Secret: []byte("destroy-secret")})
@@ -1845,8 +1923,10 @@ func TestCreateDestinationValidatesBeforeMutationAndDestroyIsIsolated(t *testing
 	if secondRuntime == nil {
 		t.Fatal("second runtime missing")
 	}
+	d.mu.Lock()
 	removedPrivate := d.bundle.DestinationPrivate[first.Name]
 	removedSecret := d.bundle.EncryptedLeaseSetPolicies[first.Name].Secret
+	d.mu.Unlock()
 	if err = d.DestroyDestination(context.Background(), first.Name); err != nil {
 		t.Fatal(err)
 	}
@@ -1857,10 +1937,14 @@ func TestCreateDestinationValidatesBeforeMutationAndDestroyIsIsolated(t *testing
 			}
 		}
 	}
-	if _, exists := d.bundle.DestinationPrivate[first.Name]; exists {
+	d.mu.Lock()
+	_, firstExists := d.bundle.DestinationPrivate[first.Name]
+	_, secondExists := d.bundle.DestinationPrivate[second.Name]
+	d.mu.Unlock()
+	if firstExists {
 		t.Fatal("destroyed destination remained durable")
 	}
-	if _, exists := d.bundle.DestinationPrivate[second.Name]; !exists || !secondRuntime.active() {
+	if !secondExists || !secondRuntime.active() {
 		t.Fatal("destroying first destination affected second")
 	}
 	if _, ok := d.destinations.Session(secondRuntime.local.Hash()); !ok {
@@ -1886,9 +1970,16 @@ func TestDestroyRemovesExactReleasedDestinationRuntime(t *testing.T) {
 			if encodeErr != nil {
 				t.Fatal(encodeErr)
 			}
+			first.mu.Lock()
 			first.bundle.DestinationPrivate[name] = encoded
+			first.mu.Unlock()
 		}
-		if err = first.store.Save(first.bundle); err != nil {
+		first.mu.Lock()
+		first.stateMu.Lock()
+		err = first.store.Save(first.bundle)
+		first.stateMu.Unlock()
+		first.mu.Unlock()
+		if err != nil {
 			t.Fatal(err)
 		}
 		if err = first.Close(); err != nil {
@@ -1922,10 +2013,13 @@ func TestDestroyRemovesExactReleasedDestinationRuntime(t *testing.T) {
 			t.Fatal(err)
 		}
 		blocking := &blockingRequestSender{entered: make(chan struct{})}
+		d.mu.Lock()
+		localRouterHash := d.bundle.Router.Hash
+		d.mu.Unlock()
 		requests, requestErr := netdb.NewRequestManager(
 			d.database,
 			blocking,
-			daemonReplyRoute{local: d.bundle.Router.Hash, now: func() uint64 { return uint64(time.Now().UnixMilli()) }},
+			daemonReplyRoute{local: localRouterHash, now: func() uint64 { return uint64(time.Now().UnixMilli()) }},
 			netdb.RequestManagerConfig{Capacity: 2, TimeoutMillis: 60_000, Now: func() uint64 { return uint64(time.Now().UnixMilli()) }},
 		)
 		if requestErr != nil {
@@ -2100,5 +2194,121 @@ func TestRemoteELSContextFailureAndReleaseCleanup(t *testing.T) {
 		if value != 0 {
 			t.Fatal("remote ELS context cleanup retained secret bytes")
 		}
+	}
+}
+
+func TestControllerTryPromoteToMasterConcurrentMutationsPersistAtomically(t *testing.T) {
+	cfg := daemonTestConfig(t)
+	cfg.Tunnel.Enabled = true
+	cfg.State.TaintedCopy = true
+	cfg.State.PromoteToMaster = false
+
+	master, err := NewController(cfg, ControllerOptions{SocketRuntime: newSimSocketRuntime(t)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondary, err := NewController(cfg, ControllerOptions{SocketRuntime: newSimSocketRuntime(t)})
+	if err != nil {
+		_ = master.Close()
+		t.Fatal(err)
+	}
+	if secondary.TaintedDir() == "" {
+		_ = secondary.Close()
+		_ = master.Close()
+		t.Fatal("secondary controller did not open in tainted copy mode")
+	}
+	if err = secondary.Start(t.Context()); err != nil {
+		_ = secondary.Close()
+		_ = master.Close()
+		t.Fatal(err)
+	}
+
+	// Release master's state lock so secondary can promote while destination
+	// mutations and reads run concurrently under -race.
+	if err = master.Close(); err != nil {
+		_ = secondary.Close()
+		t.Fatal(err)
+	}
+
+	remote, err := foundation.GenerateLocalDestination()
+	if err != nil {
+		_ = secondary.Close()
+		t.Fatal(err)
+	}
+	defer remote.ReleaseSensitive()
+	remoteIdentity, err := remote.Identity()
+	if err != nil {
+		_ = secondary.Close()
+		t.Fatal(err)
+	}
+	policy := []state.SecureStateRemoteELSAuthorization{{
+		Identity: append([]byte(nil), remoteIdentity.Bytes()...),
+		Secret:   []byte("promo-secret"),
+		Kind:     state.SecureStateRemoteELSAuthorizationNone,
+	}}
+
+	var (
+		wg         sync.WaitGroup
+		promoteErr error
+		promoted   bool
+		createErr  error
+		updateErr  error
+		listErr    error
+	)
+	wg.Add(4)
+	go func() {
+		defer wg.Done()
+		promoted, promoteErr = secondary.TryPromoteToMaster()
+	}()
+	go func() {
+		defer wg.Done()
+		_, createErr = secondary.CreateDestination(t.Context(), "promo-dest", DestinationPolicy{})
+	}()
+	go func() {
+		defer wg.Done()
+		updateErr = secondary.UpdateDestinationAddressPolicies("default", policy)
+	}()
+	go func() {
+		defer wg.Done()
+		_, listErr = secondary.ListDestinations(t.Context())
+	}()
+	wg.Wait()
+
+	if promoteErr != nil || !promoted || !secondary.IsPromoted() {
+		_ = secondary.Close()
+		t.Fatalf("TryPromoteToMaster() = %t, %v (IsPromoted=%t)", promoted, promoteErr, secondary.IsPromoted())
+	}
+	if createErr != nil {
+		_ = secondary.Close()
+		t.Fatalf("CreateDestination() during promotion = %v", createErr)
+	}
+	if updateErr != nil {
+		_ = secondary.Close()
+		t.Fatalf("UpdateDestinationAddressPolicies() during promotion = %v", updateErr)
+	}
+	if listErr != nil {
+		_ = secondary.Close()
+		t.Fatalf("ListDestinations() during promotion = %v", listErr)
+	}
+	if err = secondary.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Reopening the master state must contain both the created destination and
+	// the updated address policy.
+	reopened, err := NewController(cfg, ControllerOptions{SocketRuntime: newSimSocketRuntime(t)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	reopened.mu.Lock()
+	hasPromoDest := len(reopened.bundle.DestinationPrivate["promo-dest"]) > 0
+	defaultPolicies := reopened.bundle.DestinationAddressPolicies["default"]
+	reopened.mu.Unlock()
+	if !hasPromoDest {
+		t.Fatal("promoted master state lost promo-dest created concurrently with promotion")
+	}
+	if len(defaultPolicies) != 1 || string(defaultPolicies[0].Secret) != "promo-secret" {
+		t.Fatalf("promoted master state lost default address policy: %#v", defaultPolicies)
 	}
 }

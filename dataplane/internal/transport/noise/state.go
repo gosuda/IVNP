@@ -91,11 +91,11 @@ func (s *SymmetricState) EncryptAndHash(dst, plaintext []byte) ([]byte, error) {
 		if len(dst) < len(plaintext) {
 			return nil, wire.ErrShortBuffer
 		}
-		copy(dst, plaintext)
-		if err := s.MixHash(plaintext); err != nil {
+		n := copy(dst, plaintext)
+		if err := s.MixHash(dst[:n]); err != nil {
 			return nil, err
 		}
-		return dst[:len(plaintext)], nil
+		return dst[:n], nil
 	}
 	if s.nonce >= math.MaxUint64-1 {
 		return nil, ErrNonceExhausted
@@ -123,15 +123,21 @@ func (s *SymmetricState) DecryptAndHash(dst, ciphertext []byte) ([]byte, error) 
 		if len(dst) < len(ciphertext) {
 			return nil, wire.ErrShortBuffer
 		}
-		copy(dst, ciphertext)
-		if err := s.MixHash(ciphertext); err != nil {
+		n := copy(dst, ciphertext)
+		if err := s.MixHash(dst[:n]); err != nil {
 			return nil, err
 		}
-		return dst[:len(ciphertext)], nil
+		return dst[:n], nil
 	}
 	if s.nonce >= math.MaxUint64-1 {
 		return nil, ErrNonceExhausted
 	}
+	h := sha256.New()
+	_, _ = h.Write(s.hash[:])
+	_, _ = h.Write(ciphertext)
+	var nextHash [32]byte
+	h.Sum(nextHash[:0])
+
 	var nonce [cryptography.ChaChaNonceSize]byte
 	defer clear(nonce[:])
 	putNonce(nonce[:], s.nonce)
@@ -139,9 +145,7 @@ func (s *SymmetricState) DecryptAndHash(dst, ciphertext []byte) ([]byte, error) 
 	if err != nil {
 		return nil, err
 	}
-	if err := s.MixHash(ciphertext); err != nil {
-		return nil, err
-	}
+	s.hash = nextHash
 	s.nonce++
 	return plaintext, nil
 }

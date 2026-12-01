@@ -299,6 +299,9 @@ type DedicatedNetworkRunner struct {
 	cfg     DedicatedRunnerConfig
 	su3Path string
 
+	// refreshMu serializes Refresh passes. Never acquired while holding mu.
+	refreshMu sync.Mutex
+
 	mu sync.Mutex
 	// +checklocks:mu
 	peers map[foundation.Hash]PeerRecord
@@ -569,6 +572,8 @@ func (r *DedicatedNetworkRunner) Refresh(ctx context.Context) {
 	if r == nil || r.cfg.PrivKey == nil || r.cfg.Server == nil {
 		return
 	}
+	r.refreshMu.Lock()
+	defer r.refreshMu.Unlock()
 	if r.cfg.SeedDir != "" {
 		if seedPeers, err := loadVerifiedSeedDir(r.cfg.SeedDir, r.cfg.NetID); err == nil {
 			r.mu.Lock()

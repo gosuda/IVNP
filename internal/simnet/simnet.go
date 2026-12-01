@@ -582,9 +582,14 @@ func (n *Network) emitLocked(kind EventKind, proto Proto, from, to netip.AddrPor
 		}
 		n.seq++
 		n.inHook = true
+		defer n.clearInHookLocked()
 		n.hook(Event{At: n.now(), Kind: kind, Proto: proto, From: from, To: to, Bytes: bytes, Seq: n.seq})
-		n.inHook = false
 	}
+}
+
+// +checklocks:n.mu
+func (n *Network) clearInHookLocked() {
+	n.inHook = false
 }
 
 // drops reports whether link loss applies to proto.

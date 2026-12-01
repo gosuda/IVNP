@@ -26,6 +26,8 @@ type server struct {
 	done       chan struct{}
 	activities sync.WaitGroup
 	// +checklocks:mu
+	starting bool
+	// +checklocks:mu
 	started bool
 	// +checklocks:mu
 	closed bool
@@ -41,27 +43,40 @@ func (s *server) start(ctx context.Context, address string, allowRemote bool, ma
 	}
 
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.started || s.closed {
+	if s.started || s.starting || s.closed {
+		s.mu.Unlock()
 		return net.ErrClosed
 	}
-	if listen ==
-		nil {
-		listen =
-			func(ctx context.Context, network,
-				address string) (net.
-				Listener, error) {
-				return (&net.ListenConfig{}).Listen(ctx, network, address)
-			}
+	s.starting = true
+	s.mu.Unlock()
+
+	if listen == nil {
+		listen = func(ctx context.Context, network, address string) (net.Listener, error) {
+			return (&net.ListenConfig{}).Listen(ctx, network, address)
+		}
 	}
 
 	listener, err := listen(ctx, "tcp", address)
 	if err != nil {
+		s.mu.Lock()
+		s.starting = false
+		s.mu.Unlock()
 		return err
 	}
 	if err := ctx.Err(); err != nil {
 		_ = listener.Close()
+		s.mu.Lock()
+		s.starting = false
+		s.mu.Unlock()
 		return err
+	}
+
+	s.mu.Lock()
+	s.starting = false
+	if s.closed {
+		s.mu.Unlock()
+		_ = listener.Close()
+		return net.ErrClosed
 	}
 	lifecycle, cancel := context.WithCancel(ctx)
 	tracked := newTrackedListener(listener, maxConnections)
@@ -72,6 +87,7 @@ func (s *server) start(ctx context.Context, address string, allowRemote bool, ma
 	s.done = done
 	s.activities.Add(1)
 	s.started = true
+	s.mu.Unlock()
 	go func() {
 		serve(tracked)
 		_ = s.close()

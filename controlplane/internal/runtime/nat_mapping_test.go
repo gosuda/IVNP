@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"net"
 	"net/netip"
 	"net/url"
 	"sync"
@@ -857,5 +858,76 @@ func TestNATMappingPublisherStripsAndRestoresAddressFamilyCaps(t *testing.T) {
 	}
 	if got := publishedOptionMap(addrs[1].Options); got["caps"] != "B4" || got["host"] != "" {
 		t.Fatalf("restored SSU2 opts = %#v, want caps=B4 without host", got)
+	}
+}
+
+type closeOnMapNATPMPClient struct {
+	*fakeNATPMPClient
+	onMap func()
+}
+
+func (c *closeOnMapNATPMPClient) Map(ctx context.Context, req natpmp.MappingRequest) (natpmp.Mapping, error) {
+	mapping, err := c.fakeNATPMPClient.Map(ctx, req)
+	if c.onMap != nil {
+		c.onMap()
+	}
+	return mapping, err
+}
+
+func TestNATMappingCloseDuringAddressesForAllSocketsCleansUpWithoutPanic(t *testing.T) {
+	local := newNATMappingTestLocal(t)
+	base := staticAddressPublisher{{Transport: "NTCP2", Options: []router.MappingOption{{Key: "v", Value: "2"}}}}
+	publisher := newNATMappingPublisher(
+		base,
+		autoTransportConfig{enabled: true, automatic: true},
+		autoTransportConfig{},
+		netip.AddrPort{},
+		"",
+		local,
+		discardNATLogger(),
+	).(*natMappingPublisher)
+
+	inner := &fakeNATPMPClient{
+		gateway:  netip.MustParseAddr("10.2.0.1"),
+		public:   netip.MustParseAddr("198.51.100.20"),
+		external: 42832,
+		lifetime: time.Minute,
+	}
+	var closeErr error
+	var closeOnce sync.Once
+	client := &closeOnMapNATPMPClient{
+		fakeNATPMPClient: inner,
+		onMap: func() {
+			closeOnce.Do(func() {
+				closeErr = publisher.Close()
+			})
+		},
+	}
+	publisher.prefixes = func() ([]netip.Prefix, error) {
+		return []netip.Prefix{netip.MustParsePrefix("10.2.0.2/32")}, nil
+	}
+	publisher.route = func(context.Context, string, uint16) (netip.Addr, error) {
+		return netip.MustParseAddr("10.2.0.2"), nil
+	}
+	publisher.newNATPMP = func(netip.AddrPort) natPMPClient { return client }
+
+	listener, err := newSimSocketRuntime(t).ListenStream(t.Context(), dataplane.RouterEndpoint{Network: "tcp4", Address: "0.0.0.0:0"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+
+	_, err = publisher.AddressesForSockets(t.Context(), listener, nil)
+	if !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("AddressesForSockets() after concurrent Close = %v, want net.ErrClosed", err)
+	}
+	if closeErr != nil {
+		t.Fatalf("Close() = %v", closeErr)
+	}
+	inner.mu.Lock()
+	unmaps := inner.unmapCalls
+	inner.mu.Unlock()
+	if unmaps != 1 {
+		t.Fatalf("unmap calls = %d, want 1 (acquired mapping leaked on close race)", unmaps)
 	}
 }

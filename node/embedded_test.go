@@ -6,11 +6,13 @@ import (
 	"net"
 	"net/netip"
 	"path/filepath"
+	"sync"
 	"testing"
 
 	"gosuda.org/ivnp/controlplane"
 	"gosuda.org/ivnp/dataplane"
 	"gosuda.org/ivnp/foundation"
+	"gosuda.org/ivnp/interfaces/destination"
 	"gosuda.org/ivnp/internal/simnet"
 	"gosuda.org/ivnp/state"
 )
@@ -234,4 +236,131 @@ func TestExampleExportAndImportRouterInfoPeering(t *testing.T) {
 
 	// 6. Node B now has Node A in its NetDB, allowing outbound dials to Node A's destinations.
 	t.Logf("Successfully imported peer into corp-mesh NetDB with router hash: %s", peerHash)
+}
+
+func TestEmbeddedRouterConcurrentNewDestinationDomainAsyncAndClose(t *testing.T) {
+	ctx := t.Context()
+	for range 4 {
+		network := newSimNetwork(t)
+		cfgA, optsA := embeddedTestConfiguration(t, network, "domA")
+		cfgA.Network.ID = 101
+		cfgA.Network.Profile = state.ConfigurationNetworkProfileDirect
+		cfgB, optsB := embeddedTestConfiguration(t, network, "domB")
+		cfgB.Network.ID = 102
+		cfgB.Network.Profile = state.ConfigurationNetworkProfileDirect
+
+		router, err := NewEmbeddedRouterNetworks(ctx, []NetworkSpec{
+			{Name: "netA", Operating: cfgA, Options: optsA},
+			{Name: "netB", Operating: cfgB, Options: optsB},
+		}, "netA")
+		if err != nil {
+			t.Fatalf("NewEmbeddedRouterNetworks: %v", err)
+		}
+
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		for range 3 {
+			wg.Go(func() {
+				local, genErr := foundation.GenerateLegacyLocalDestination()
+				if genErr != nil {
+					return
+				}
+				defer local.ReleaseSensitive()
+				<-start
+				ep, createErr := router.NewDestinationDomainAsync(
+					ctx,
+					"mesh",
+					[]string{"netA", "netB"},
+					map[string]destination.DestinationSpec{"netA": {}, "netB": {}},
+					local,
+					nil,
+				)
+				if createErr == nil && ep != nil {
+					_ = ep.Close()
+				}
+			})
+		}
+		wg.Go(func() {
+			<-start
+			if closeErr := router.Close(); closeErr != nil {
+				t.Errorf("router.Close: %v", closeErr)
+			}
+		})
+		close(start)
+		wg.Wait()
+
+		local, err := foundation.GenerateLegacyLocalDestination()
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = router.NewDestinationDomainAsync(
+			ctx,
+			"mesh-after-close",
+			[]string{"netA", "netB"},
+			map[string]destination.DestinationSpec{"netA": {}, "netB": {}},
+			local,
+			nil,
+		)
+		local.ReleaseSensitive()
+		if !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("NewDestinationDomainAsync after Close err = %v, want net.ErrClosed", err)
+		}
+	}
+}
+
+func TestEmbeddedRouterUnknownNetworkWrapsErrUnknownNetwork(t *testing.T) {
+	ctx := t.Context()
+	network := newSimNetwork(t)
+	cfg, options := embeddedTestConfiguration(t, network, "unknown-net")
+	router, err := NewEmbeddedRouter(ctx, cfg, options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = router.Close() })
+
+	if _, err := router.ExportLocalRouterInfo("missing"); !errors.Is(err, ErrUnknownNetwork) {
+		t.Fatalf("ExportLocalRouterInfo(missing) err = %v, want ErrUnknownNetwork", err)
+	}
+	if _, err := router.ImportRouterInfo(ctx, "missing", nil); !errors.Is(err, ErrUnknownNetwork) {
+		t.Fatalf("ImportRouterInfo(missing) err = %v, want ErrUnknownNetwork", err)
+	}
+	if _, err := router.MetricsSnapshot("missing"); !errors.Is(err, ErrUnknownNetwork) {
+		t.Fatalf("MetricsSnapshot(missing) err = %v, want ErrUnknownNetwork", err)
+	}
+	if err := router.WaitReadyNetwork(ctx, "missing"); !errors.Is(err, ErrUnknownNetwork) {
+		t.Fatalf("WaitReadyNetwork(missing) err = %v, want ErrUnknownNetwork", err)
+	}
+	if _, err := router.NewDestinationAsyncOn(ctx, "missing", destination.DestinationSpec{}); !errors.Is(err, ErrUnknownNetwork) {
+		t.Fatalf("NewDestinationAsyncOn(missing) err = %v, want ErrUnknownNetwork", err)
+	}
+}
+
+type nonComparableSocketRuntime struct {
+	hook func()
+}
+
+func (nonComparableSocketRuntime) ListenStream(context.Context, dataplane.RouterEndpoint) (net.Listener, error) {
+	return nil, net.ErrClosed
+}
+func (nonComparableSocketRuntime) DialStream(context.Context, dataplane.RouterEndpoint) (net.Conn, error) {
+	return nil, net.ErrClosed
+}
+func (nonComparableSocketRuntime) ListenUDP(context.Context, dataplane.RouterEndpoint) (dataplane.RouterUDPSocket, error) {
+	return nil, net.ErrClosed
+}
+
+func TestPrepareSharedPortSpecsNonComparableSocketRuntime(t *testing.T) {
+	op := state.ConfigurationDefaultOperating()
+	op.NTCP2.Enabled = true
+	op.NTCP2.SharePort = true
+	op.NTCP2.ShareGroup = "shared-tcp"
+	rt := nonComparableSocketRuntime{hook: func() {}}
+	specs := []NetworkSpec{
+		{Name: "netA", Operating: op, Options: controlplane.ControllerOptions{SocketRuntime: rt}},
+		{Name: "netB", Operating: op, Options: controlplane.ControllerOptions{SocketRuntime: rt}},
+	}
+	out := prepareSharedPortSpecs(specs)
+	if len(out) != 2 {
+		t.Fatalf("prepareSharedPortSpecs len = %d, want 2", len(out))
+	}
 }

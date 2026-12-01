@@ -541,3 +541,89 @@ func TestHealthMinProbeIntervalThrottlesHealthyCircuitAndClearsOnFailure(t *test
 		t.Fatalf("confirming probe after failure was blocked by cooldown: %v", err)
 	}
 }
+
+func TestPeerProfilesTransportSuccessWithEarlierTimestampDoesNotUnderflow(t *testing.T) {
+	profiles := NewPeerProfiles(PeerProfilesConfig{Window: 4})
+	peer := foundation.Hash{42}
+
+	profiles.RecordTransportFailure(peer, 1_000)
+	if profiles.EligibleAt(peer, 1_000) {
+		t.Fatal("peer remained eligible immediately after transport failure")
+	}
+
+	// Recording a transport success with an earlier timestamp clears failures to 0;
+	// eligibleAt must not underflow uint8(failures-1) when lastFailure > lastSuccess.
+	profiles.RecordTransportSuccess(peer, 900)
+	if !profiles.EligibleAt(peer, 1_000) {
+		t.Fatal("peer remained penalized after RecordTransportSuccess cleared failures")
+	}
+
+	// Monotonic lastSuccess: a later call with an older timestamp must not regress it.
+	profiles.RecordTransportSuccess(peer, 800)
+	profiles.mu.RLock()
+	lastSuccess := profiles.transport[peer].lastSuccess
+	profiles.mu.RUnlock()
+	if lastSuccess != 900 {
+		t.Fatalf("lastSuccess regressed to %d, want 900", lastSuccess)
+	}
+}
+
+func TestHealthExpireProcessesAllFailedProbesAndJoinsErrors(t *testing.T) {
+	now := uint64(5_000)
+	sender := new(buildCaptureSender)
+	runtime := dataplane.TunnelNewRuntime(dataplane.TunnelRuntimeConfig{Sender: sender, Now: func() uint64 { return now }})
+	pool := NewPool(4)
+	for _, id := range []uint32{1, 2} {
+		if _, err := runtime.RegisterOutbound(dataplane.TunnelOutboundCircuit{
+			ID: id, FirstHop: foundation.Hash{byte(id)}, NextTunnelID: id + 10, ExpiresAt: now + 10_000,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := pool.Add(Entry{Circuit: buildCircuitToken(t, runtime, id), ID: id, Direction: Outbound, Expires: now + 10_000}, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	builder, err := NewBuildManager(BuildManagerConfig{
+		Runtime: runtime, Pool: pool, Sender: sender, ReplyKeys: newBuildReplyRegistry(), Now: func() uint64 { return now }, Random: new(buildCounterReader),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer builder.ReleaseSensitive()
+	rotator, err := NewRotator(RotatorConfig{Pool: pool, Runtime: runtime, Builder: builder, Source: &rotationSource{err: errRotationSource}, Now: func() uint64 { return now }, Target: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	profiles := NewPeerProfiles(PeerProfilesConfig{Window: 4})
+	health, err := NewHealth(HealthConfig{
+		Runtime: runtime, Pool: pool, Maintainer: rotator, Profiles: profiles,
+		Now: func() uint64 { return now }, Timeout: 10, MaxPending: 4, FailureThreshold: 1, ProbeBeforeActivity: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = health.Close() })
+
+	peer1, peer2 := foundation.Hash{11}, foundation.Hash{12}
+	if _, err = health.Probe(t.Context(), CircuitPair{OutboundID: 1, InboundID: 21, ReplyRouter: foundation.Hash{31}}, peer1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = health.Probe(t.Context(), CircuitPair{OutboundID: 2, InboundID: 22, ReplyRouter: foundation.Hash{32}}, peer2); err != nil {
+		t.Fatal(err)
+	}
+
+	now += 10
+	expired, expireErr := health.Expire(t.Context())
+	if expired != 2 {
+		t.Fatalf("Expire() expired = %d, want 2 (returned early on first failure)", expired)
+	}
+	if !errors.Is(expireErr, errRotationSource) {
+		t.Fatalf("Expire() error = %v, want %v", expireErr, errRotationSource)
+	}
+	if p1, ok := profiles.Snapshot(peer1); !ok || p1.Failures != 1 {
+		t.Fatalf("peer1 profile = %#v, %t; want 1 failure", p1, ok)
+	}
+	if p2, ok := profiles.Snapshot(peer2); !ok || p2.Failures != 1 {
+		t.Fatalf("peer2 profile = %#v, %t; want 1 failure", p2, ok)
+	}
+}

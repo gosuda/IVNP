@@ -48,16 +48,20 @@ type Session struct {
 	keyUpdateTarget uint64
 	sendRotations   atomic.Uint64
 
-	writeQueue chan vtlsWriteReq
-	closeCh    chan struct{}
-	writeDone  chan struct{}
-	writeErrMu sync.Mutex
+	writeGateMu sync.RWMutex
+	writeQueue  chan vtlsWriteReq
+	closeCh     chan struct{}
+	writeStop   chan struct{}
+	writeDone   chan struct{}
+	writeErrMu  sync.Mutex
 	// +checklocks:writeErrMu
 	writeErr error
 
-	readMu sync.Mutex
-	// +checklocks:readMu
+	recvCipherMu sync.Mutex
+	// +checklocks:recvCipherMu
 	recvCipher *TrafficCipher
+
+	readMu sync.Mutex
 	// +checklocks:readMu
 	rawBuf []byte
 	// +checklocks:readMu
@@ -102,6 +106,7 @@ func newSession(conn net.Conn, suite uint16, sendSecret, recvSecret [32]byte) (*
 		keyUpdateTarget: nextKeyUpdateTarget(),
 		writeQueue:      make(chan vtlsWriteReq, writeQueueCapacity),
 		closeCh:         make(chan struct{}),
+		writeStop:       make(chan struct{}),
 		writeDone:       make(chan struct{}),
 		recvCipher:      recvCipher,
 		rawBuf:          make([]byte, readBufferBytes),
@@ -248,17 +253,41 @@ func buildWriteReq(frameType uint8, part1, part2 []byte, flushSync bool) (vtlsWr
 	}, nil
 }
 
+func (s *Session) closedWriteErr() error {
+	if werr := s.loadWriteErr(); werr != nil {
+		return werr
+	}
+	return ErrClosed
+}
+
+func (s *Session) drainWriteQueue(err error) {
+	for {
+		select {
+		case req := <-s.writeQueue:
+			req.release()
+			if req.done != nil {
+				req.done <- err
+			}
+		default:
+			return
+		}
+	}
+}
+
 func (s *Session) enqueueWrite(ctx context.Context, req vtlsWriteReq) error {
+	s.writeGateMu.RLock()
+	defer s.writeGateMu.RUnlock()
 	if s.closed.Load() {
 		req.release()
-		if werr := s.loadWriteErr(); werr != nil {
-			return werr
-		}
-		return ErrClosed
+		return s.closedWriteErr()
 	}
 	select {
-	case s.writeQueue <- req:
-		return nil
+	case <-s.closeCh:
+		req.release()
+		return s.closedWriteErr()
+	case <-s.writeStop:
+		req.release()
+		return s.closedWriteErr()
 	default:
 	}
 	select {
@@ -266,10 +295,10 @@ func (s *Session) enqueueWrite(ctx context.Context, req vtlsWriteReq) error {
 		return nil
 	case <-s.closeCh:
 		req.release()
-		if werr := s.loadWriteErr(); werr != nil {
-			return werr
-		}
-		return ErrClosed
+		return s.closedWriteErr()
+	case <-s.writeStop:
+		req.release()
+		return s.closedWriteErr()
 	case <-ctx.Done():
 		req.release()
 		return ctx.Err()
@@ -407,17 +436,6 @@ func (w *vtlsWriterState) failLoop(err error, pendingDone chan error) {
 	if pendingDone != nil {
 		pendingDone <- err
 	}
-	for {
-		select {
-		case req := <-w.s.writeQueue:
-			req.release()
-			if req.done != nil {
-				req.done <- err
-			}
-		default:
-			return
-		}
-	}
 }
 
 func (w *vtlsWriterState) processReq(req vtlsWriteReq) error {
@@ -440,6 +458,9 @@ func (w *vtlsWriterState) processReq(req vtlsWriteReq) error {
 		data, ok = req.lease.Bytes(req.n)
 		if !ok {
 			req.release()
+			if req.done != nil {
+				req.done <- ErrFrame
+			}
 			return nil
 		}
 	}
@@ -477,13 +498,25 @@ func (w *vtlsWriterState) drainBatch() error {
 }
 
 func (s *Session) writeLoop() {
-	defer close(s.writeDone)
+	defer func() {
+		s.closed.Store(true)
+		close(s.writeStop)
+		s.writeGateMu.Lock()
+		s.drainWriteQueue(s.closedWriteErr())
+		s.writeGateMu.Unlock()
+		close(s.writeDone)
+	}()
 
 	w := vtlsWriterState{
 		s:       s,
 		wireBuf: make([]byte, maxBatchRecords*maxTLSRecordWire),
 	}
 	for {
+		select {
+		case <-s.closeCh:
+			return
+		default:
+		}
 		var first vtlsWriteReq
 		select {
 		case first = <-s.writeQueue:
@@ -556,6 +589,9 @@ func (s *Session) ReadFrame() (frameType uint8, payload []byte, err error) {
 // +checklocks:s.readMu
 func (s *Session) nextFrameViewLocked() (uint8, []byte, error) {
 	for {
+		if s.closed.Load() {
+			return 0, nil, ErrClosed
+		}
 		if s.plainOff == s.plainEnd {
 			if err := s.readNextAppRecordLocked(); err != nil {
 				return 0, nil, err
@@ -638,7 +674,9 @@ func (s *Session) readNextAppRecordLocked() error {
 		if err != nil {
 			return err
 		}
+		s.recvCipherMu.Lock()
 		innerType, plain, openErr := s.recvCipher.OpenRecord(header, raw)
+		s.recvCipherMu.Unlock()
 		if openErr != nil {
 			return openErr
 		}
@@ -725,11 +763,17 @@ func (s *Session) fillRawLocked(minBytes int) error {
 
 // +checklocks:s.readMu
 func (s *Session) handleInboundHandshakeLocked(plain []byte) error {
-	msgType, raw, _, ok, err := veil.NextHandshakeMessage(plain)
-	if err != nil || !ok || msgType != veil.TLSHandshakeKeyUpdate || len(raw) != 5 {
+	msgType, raw, rest, ok, err := veil.NextHandshakeMessage(plain)
+	if err != nil || !ok || len(rest) != 0 {
 		return ErrRecord
 	}
-	if err := s.recvCipher.Rotate(); err != nil {
+	if msgType != veil.TLSHandshakeKeyUpdate || len(raw) != 5 || raw[4] > 1 {
+		return ErrRecord
+	}
+	s.recvCipherMu.Lock()
+	err = s.recvCipher.Rotate()
+	s.recvCipherMu.Unlock()
+	if err != nil {
 		return err
 	}
 	s.recvRotations.Add(1)
@@ -755,22 +799,10 @@ func (s *Session) Close() error {
 		close(s.closeCh)
 		closeErr = s.conn.Close()
 		<-s.writeDone
-		for {
-			select {
-			case req := <-s.writeQueue:
-				req.release()
-				if req.done != nil {
-					req.done <- ErrClosed
-				}
-			default:
-				goto wiped
-			}
-		}
-	wiped:
 		s.sendCipher.Wipe()
-		s.readMu.Lock()
+		s.recvCipherMu.Lock()
 		s.recvCipher.Wipe()
-		s.readMu.Unlock()
+		s.recvCipherMu.Unlock()
 	})
 	return closeErr
 }

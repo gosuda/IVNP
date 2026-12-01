@@ -108,7 +108,10 @@ func NewInitiator(remoteStatic, introKey []byte, destinationID, sourceID uint64,
 // BuildSessionRequest writes an encrypted long-header SessionRequest. payload
 // must contain a DateTime block and at least eight bytes of SSU2 blocks.
 func (i *Initiator) BuildSessionRequest(dst, payload []byte, packetNumber uint32, token uint64) ([]byte, error) {
-	if i == nil || i.completed || i.ephemeral == nil || !validHandshakePayload(payload) {
+	if i == nil || i.state == nil || i.completed || i.ephemeral == nil || i.remoteStatic == nil {
+		return nil, ErrHandshake
+	}
+	if !validHandshakePayload(payload) {
 		return nil, ErrHandshake
 	}
 	total := LongHeaderLen + 32 + len(payload) + PacketTagLen
@@ -147,7 +150,7 @@ func (i *Initiator) BuildSessionRequest(dst, payload []byte, packetNumber uint32
 // it only removes enough header protection to validate a token before the
 // responder performs an expensive X25519 operation. packet remains unchanged.
 func PeekSessionRequest(packet, introKey []byte, networkID uint8) (LongHeader, error) {
-	if len(packet) < LongHeaderLen+32+PacketTagLen || len(packet) > MaxIPv4PacketLen || len(introKey) != cryptography.ChaChaKeySize {
+	if len(packet) < LongHeaderLen+32+8+PacketTagLen || len(packet) > MaxIPv4PacketLen || len(introKey) != cryptography.ChaChaKeySize {
 		return LongHeader{}, ErrHandshake
 	}
 	var raw [LongHeaderLen]byte
@@ -229,7 +232,7 @@ func PeekSessionConfirmed(packet, introKey, confirmHeaderKey []byte, destination
 // ParseSessionRequest removes header protection and authenticates one complete
 // SessionRequest. packet is modified in place and must be caller-owned.
 func ParseSessionRequest(packet, staticPrivate, introKey []byte, networkID uint8) (*Responder, LongHeader, []byte, error) {
-	if len(packet) < LongHeaderLen+32+PacketTagLen || len(packet) > MaxIPv4PacketLen || len(introKey) != cryptography.ChaChaKeySize {
+	if len(packet) < LongHeaderLen+32+8+PacketTagLen || len(packet) > MaxIPv4PacketLen || len(introKey) != cryptography.ChaChaKeySize {
 		return nil, LongHeader{}, nil, ErrHandshake
 	}
 	if err := ProtectHeader(packet, introKey, introKey, 48); err != nil {
@@ -248,6 +251,12 @@ func ParseSessionRequest(packet, staticPrivate, introKey []byte, networkID uint8
 		return nil, LongHeader{}, nil, err
 	}
 	state := dataplanenoise.Initialize(HandshakeProtocol)
+	keepState := false
+	defer func() {
+		if !keepState {
+			state.ReleaseSensitive()
+		}
+	}()
 	state.MixHash(nil)
 	state.MixHash(static.PublicKey().Bytes())
 	state.MixHash(packet[:LongHeaderLen])
@@ -276,12 +285,16 @@ func ParseSessionRequest(packet, staticPrivate, introKey []byte, networkID uint8
 		networkID:        networkID,
 		requestHeaderKey: deriveHeaderKey(state.ChainingKey(), "SessCreateHeader"),
 	}
+	keepState = true
 	return responder, header, plain, nil
 }
 
 // BuildSessionCreated writes Bob's response to a parsed SessionRequest.
 func (r *Responder) BuildSessionCreated(dst, payload []byte, packetNumber uint32) ([]byte, error) {
-	if r == nil || r.completed || r.ephemeral != nil || !validHandshakePayload(payload) {
+	if r == nil || r.state == nil || r.peerEphemeral == nil || r.completed || r.ephemeral != nil {
+		return nil, ErrHandshake
+	}
+	if !validHandshakePayload(payload) {
 		return nil, ErrHandshake
 	}
 	total := LongHeaderLen + 32 + len(payload) + PacketTagLen
@@ -324,7 +337,10 @@ func (r *Responder) BuildSessionCreated(dst, payload []byte, packetNumber uint32
 // ParseSessionCreated advances an initiator after removing Bob's header
 // protection. packet is modified in place and must be caller-owned.
 func (i *Initiator) ParseSessionCreated(packet []byte) (LongHeader, []byte, error) {
-	if i == nil || i.completed || i.peerEphemeral != nil || len(packet) < LongHeaderLen+32+PacketTagLen || len(packet) > MaxIPv4PacketLen {
+	if i == nil || i.state == nil || i.ephemeral == nil || i.completed || i.peerEphemeral != nil {
+		return LongHeader{}, nil, ErrHandshake
+	}
+	if len(packet) < LongHeaderLen+32+8+PacketTagLen || len(packet) > MaxIPv4PacketLen {
 		return LongHeader{}, nil, ErrHandshake
 	}
 	if err := ProtectHeader(packet, i.introKey[:], i.requestHeaderKey[:], 48); err != nil {
@@ -605,7 +621,10 @@ func (r *Responder) ParseSessionConfirmed(packet []byte) ([]byte, []byte, error)
 }
 
 func (r *Responder) parseSessionConfirmed(header, ciphertext []byte) ([]byte, []byte, error) {
-	if r.completed || len(header) != ShortHeaderLen || len(ciphertext) < 48+PacketTagLen {
+	if r == nil || r.state == nil || r.ephemeral == nil || r.completed {
+		return nil, nil, ErrHandshake
+	}
+	if len(header) != ShortHeaderLen || len(ciphertext) < 48+PacketTagLen {
 		return nil, nil, ErrHandshake
 	}
 	r.state.MixHash(header)
@@ -705,6 +724,7 @@ func deriveHeaderKey(chain [32]byte, label string) [cryptography.ChaChaKeySize]b
 
 func hkdfExpand(salt, input, info []byte) [cryptography.ChaChaKeySize]byte {
 	expanded := hkdfExpand64(salt, input, info)
+	defer clear(expanded[:])
 	var out [cryptography.ChaChaKeySize]byte
 	copy(out[:], expanded[:32])
 	return out

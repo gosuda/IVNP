@@ -136,8 +136,12 @@ func (g *Gateway) Fragment(tunnelID uint32, block Block, dst []*packet.Buffer) (
 	}
 
 	if block.MessageID == 0 {
+		reader := rand.Reader
+		if g != nil && g.padding != nil {
+			reader = g.padding
+		}
 		var encoded [4]byte
-		if err := readNonZero(g.padding, encoded[:]); err != nil {
+		if err := readNonZero(reader, encoded[:]); err != nil {
 			return 0, err
 		}
 		block.MessageID = binary.BigEndian.Uint32(encoded[:])
@@ -384,35 +388,43 @@ func (e *Endpoint) appendFragmentedBlockLocked(block Block, out []Block, n int, 
 			return n, ErrGatewayBlock
 		}
 		complete, done, err := e.reasm.Add(Fragment{MessageID: block.MessageID, Number: block.Fragment, Last: block.Last, Data: block.Data}, nowMillis)
-		if err != nil || !done {
+		if err != nil {
+			delete(e.meta, block.MessageID)
 			return n, err
+		}
+		if !done {
+			return n, nil
 		}
 		meta, exists := e.meta[block.MessageID]
 		if !exists {
 			return n, ErrFragment
 		}
+		delete(e.meta, block.MessageID)
 		if n == len(out) {
 			return n, ErrGatewayOutput
 		}
 		meta.block.Data, meta.block.Last = complete, true
 		out[n] = meta.block
-		delete(e.meta, block.MessageID)
 		return n + 1, nil
 	}
 	if err := e.remember(block, nowMillis); err != nil {
 		return n, err
 	}
 	complete, done, err := e.reasm.Add(Fragment{MessageID: block.MessageID, Number: 0, Data: block.Data}, nowMillis)
-	if err != nil || !done {
+	if err != nil {
+		delete(e.meta, block.MessageID)
 		return n, err
 	}
+	if !done {
+		return n, nil
+	}
 	meta := e.meta[block.MessageID]
+	delete(e.meta, block.MessageID)
 	if n == len(out) {
 		return n, ErrGatewayOutput
 	}
 	meta.block.Data, meta.block.Last = complete, true
 	out[n] = meta.block
-	delete(e.meta, block.MessageID)
 	return n + 1, nil
 }
 
@@ -426,13 +438,17 @@ func (e *Endpoint) remember(block Block, nowMillis uint64) error {
 		e.meta[block.MessageID] = prior
 		return nil
 	}
-	if len(e.meta) == e.maxMeta {
+	for len(e.meta) >= e.maxMeta {
 		var oldestID uint32
-		var oldest uint64 = ^uint64(0)
+		var oldest uint64
+		found := false
 		for id, item := range e.meta {
-			if item.created < oldest {
-				oldestID, oldest = id, item.created
+			if !found || item.created < oldest {
+				oldestID, oldest, found = id, item.created, true
 			}
+		}
+		if !found {
+			break
 		}
 		delete(e.meta, oldestID)
 	}

@@ -65,7 +65,11 @@ type samSession struct {
 
 	// +checklocks:mu
 	forward bool
-	// mu guards forward, listener, subscription, children, and attachments. Never held while acquiring server.mu.
+	// +checklocks:mu
+	accepting bool
+	// +checklocks:mu
+	acceptErr error
+	// mu guards forward, accepting, acceptErr, listener, subscription, children, and attachments. Never held while acquiring server.mu.
 	mu sync.Mutex
 	// +checklocks:mu
 	listener net.Listener
@@ -79,6 +83,7 @@ type samSession struct {
 	acceptOnce          sync.Once
 	acceptRequests      chan acceptRequest
 	acceptIncoming      chan acceptResult
+	acceptDone          chan struct{}
 	acceptAdmissions    atomic.Uint64
 	acceptCancellations atomic.Uint64
 	once                sync.Once
@@ -197,6 +202,9 @@ func (s *samSession) ensureListener() (net.Listener, error) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.ctx.Err() != nil {
+		return nil, net.ErrClosed
+	}
 	if s.listener != nil {
 		return s.listener, nil
 	}
@@ -204,8 +212,51 @@ func (s *samSession) ensureListener() (net.Listener, error) {
 	if err != nil {
 		return nil, err
 	}
+	if s.ctx.Err() != nil {
+		_ = listener.Close()
+		return nil, net.ErrClosed
+	}
 	s.listener = listener
 	return listener, nil
+}
+
+// +checklocksexclude:s.server.mu
+func (s *samSession) clearListener(listener net.Listener) {
+	s.mu.Lock()
+	if s.listener == listener {
+		s.listener = nil
+	}
+	s.mu.Unlock()
+}
+
+// +checklocksexclude:s.server.mu
+func (s *samSession) addWorker() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ctx.Err() != nil {
+		return false
+	}
+	s.wg.Add(1)
+	return true
+}
+
+// +checklocksexclude:s.server.mu
+func (s *samSession) setAcceptErr(err error) {
+	s.mu.Lock()
+	if s.acceptErr == nil {
+		s.acceptErr = err
+	}
+	s.mu.Unlock()
+}
+
+// +checklocksexclude:s.server.mu
+func (s *samSession) terminalAcceptErr() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.acceptErr != nil {
+		return s.acceptErr
+	}
+	return net.ErrClosed
 }
 
 func (s *samSession) startReceiver(route destination.DestinationRoute, capacity int) error {
@@ -250,10 +301,21 @@ func (s *samSession) removeChild(id string) error {
 }
 
 // +checklocksexclude:s.server.mu
+func (s *samSession) beginAccept() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ctx.Err() != nil || s.forward {
+		return false
+	}
+	s.accepting = true
+	return true
+}
+
+// +checklocksexclude:s.server.mu
 func (s *samSession) beginForward() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.forward {
+	if s.ctx.Err() != nil || s.forward || s.accepting {
 		return false
 	}
 	s.forward = true

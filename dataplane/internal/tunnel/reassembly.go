@@ -67,8 +67,10 @@ func (r *Reassembler) Add(fragment Fragment, nowMillis uint64) ([]byte, bool, er
 	defer r.mu.Unlock()
 	entry := r.entries[fragment.MessageID]
 	if entry == nil {
-		if len(r.entries) == r.maxEntries {
-			r.evictOldest()
+		for len(r.entries) >= r.maxEntries {
+			if !r.evictOldest() {
+				break
+			}
 		}
 		entry = r.partialPool.Get().(*partial)
 		r.entries[fragment.MessageID] = entry
@@ -140,15 +142,20 @@ func (r *Reassembler) Expire(cutoff uint64) int {
 }
 
 // +checklocks:r.mu
-func (r *Reassembler) evictOldest() {
+func (r *Reassembler) evictOldest() bool {
 	var oldestID uint32
-	var oldest uint64 = ^uint64(0)
+	var oldest uint64
+	found := false
 	for id, entry := range r.entries {
-		if entry.created < oldest {
-			oldestID, oldest = id, entry.created
+		if !found || entry.created < oldest {
+			oldestID, oldest, found = id, entry.created, true
 		}
 	}
+	if !found {
+		return false
+	}
 	r.remove(oldestID)
+	return true
 }
 
 // +checklocks:r.mu

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
+	"sync"
 	"time"
 
 	"gosuda.org/ivnp/controlplane"
@@ -19,10 +20,15 @@ type crawlerSeenEntry struct {
 // ActiveCrawler harvests live, verified RouterInfos directly from the embedded router's NetDB
 // and actively conducts targeted DHT tree exploration to fill empty K-Buckets.
 type ActiveCrawler struct {
-	store          *PeerStore
+	store *PeerStore
+
+	mu sync.Mutex
+	// +checklocks:mu
 	lastGeneration uint64
-	lastEvictions  uint64
-	seen           map[foundation.Hash]crawlerSeenEntry
+	// +checklocks:mu
+	lastEvictions uint64
+	// +checklocks:mu
+	seen map[foundation.Hash]crawlerSeenEntry
 }
 
 func NewActiveCrawler(store *PeerStore) *ActiveCrawler {
@@ -46,6 +52,7 @@ func (c *ActiveCrawler) Harvest(subsystem *node.Subsystem) int {
 	}
 
 	admitted := 0
+	c.mu.Lock()
 	gen := subsystem.NetDBGeneration()
 	if gen == 0 || gen != c.lastGeneration {
 		c.lastGeneration = gen
@@ -54,6 +61,7 @@ func (c *ActiveCrawler) Harvest(subsystem *node.Subsystem) int {
 			c.seen = make(map[foundation.Hash]crawlerSeenEntry, MaxStorePeers)
 			c.lastEvictions = evictions
 		}
+		seen := c.seen
 		subsystem.NetDBVisitRouters(func(ref controlplane.NetworkDatabaseRouterRef) bool {
 			hash := ref.Hash
 			if hash == (foundation.Hash{}) {
@@ -62,20 +70,21 @@ func (c *ActiveCrawler) Harvest(subsystem *node.Subsystem) int {
 			if hash == localHash {
 				return true
 			}
-			if prev, ok := c.seen[hash]; ok && ref.Info.Published <= prev.published && ref.LastSeen <= prev.lastSeen {
+			if prev, ok := seen[hash]; ok && ref.Info.Published <= prev.published && ref.LastSeen <= prev.lastSeen {
 				return true
 			}
 			raw := ref.Info.Bytes()
 			if len(raw) == 0 {
 				return true
 			}
-			c.seen[hash] = crawlerSeenEntry{published: ref.Info.Published, lastSeen: ref.LastSeen}
+			seen[hash] = crawlerSeenEntry{published: ref.Info.Published, lastSeen: ref.LastSeen}
 			if _, isNew := c.store.AddOrUpdateWithSeen(ref.Info, raw, ref.LastSeen); isNew {
 				admitted++
 			}
 			return true
 		})
 	}
+	c.mu.Unlock()
 
 	// Record confirmed tunnel build acceptance for hops in active tunnels
 	for _, snap := range subsystem.TunnelEntriesSnapshot() {

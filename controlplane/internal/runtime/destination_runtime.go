@@ -436,7 +436,7 @@ func effectiveAdvertisedBandwidth(cfg state.ConfigurationTunnel) int {
 	return cmp.Or(cfg.BandwidthRateBytesPerSecond, 1<<20)
 }
 
-func (f *destinationRuntimeFactory) create(name string, local *foundation.LocalDestination, policy *state.SecureStateEncryptedLeaseSetPolicy, remotePolicies []state.SecureStateRemoteELSAuthorization, requestedCrypto []uint16, requestedTunnels *destination.TunnelPoolConfig, requestedBandwidth *destination.BandwidthLimit, dialOnly bool, routePolicy destination.RoutePolicy, attach *DestinationAttachment) (*destinationRuntime, error) {
+func (f *destinationRuntimeFactory) create(name string, local *foundation.LocalDestination, policy *state.SecureStateEncryptedLeaseSetPolicy, remotePolicies []state.SecureStateRemoteELSAuthorization, requestedCrypto []uint16, requestedTunnels *destination.TunnelPoolConfig, requestedBandwidth *destination.BandwidthLimit, dialOnly bool, routePolicy destination.RoutePolicy, attach *DestinationAttachment, onRelease func(*destinationRuntime)) (*destinationRuntime, error) {
 	createSelected := f == nil || local == nil || f.database == nil || f.service == nil || f.tunnels == nil || f.destinations == nil || f.replyKeys == nil || f.replySender == nil || f.transport == nil || f.profiles == nil || f.now == nil || f.clockNow == nil || f.garlicReceiver == nil || f.status == nil || f.buildReplies == nil || f.requests == nil
 	if !createSelected {
 		createSelected = f.publishers == nil
@@ -756,8 +756,9 @@ func (f *destinationRuntimeFactory) create(name string, local *foundation.LocalD
 		},
 	}
 
-	runtime = &destinationRuntime{name: name, local: local, tunnelPolicy: tunnelPolicy, ratchet: ratchet, pool: pool, direct: directPair, profiles: profiles, build: build, maintainer: maintainer, health: health, requests: requests, publisher: published, tunnels: f.tunnels, sender: sender, bandwidth: txBandwidth, rxBandwidth: rxBandwidth, now: f.now}
+	runtime = &destinationRuntime{name: name, local: local, tunnelPolicy: tunnelPolicy, ratchet: ratchet, pool: pool, direct: directPair, profiles: profiles, build: build, maintainer: maintainer, health: health, requests: requests, publisher: published, tunnels: f.tunnels, sender: sender, bandwidth: txBandwidth, rxBandwidth: rxBandwidth, onRelease: onRelease, now: f.now}
 	runtime.requestPath = requestPath
+	runtime.maintenanceMu.Lock()
 	runtime.unregister = append(runtime.unregister,
 		f.buildReplies.register(build),
 		f.requests.register(requests),
@@ -765,13 +766,16 @@ func (f *destinationRuntimeFactory) create(name string, local *foundation.LocalD
 		f.status.Register(published),
 		f.publishers.register(published),
 	)
+	runtime.maintenanceMu.Unlock()
 	removeGarlic, registerErr := f.garlicReceiver.RegisterDestination(owner, dataplane.RouterGarlicDestination{Ratchet: ratchet, ReserveRatchetReply: sender.ReserveRatchetReply, Limiter: rxBandwidth})
 	if registerErr != nil {
 		runtime.release()
 		releaseDestination, releaseRatchet = false, false
 		return nil, registerErr
 	}
+	runtime.maintenanceMu.Lock()
 	runtime.unregister = append(runtime.unregister, removeGarlic)
+	runtime.maintenanceMu.Unlock()
 	streamSender := dataplane.StreamingTunnelTunnelSender(sender)
 	if attachSharedSender != nil {
 		streamSender = attachSharedSender
@@ -847,7 +851,7 @@ func validateDestinationTunnels(policy destination.TunnelPoolConfig) error {
 
 // CreateDestination creates and starts a new local destination with the given name and policy.
 func (d *Controller) CreateDestination(ctx context.Context, name string, policy DestinationPolicy) (DestinationSummary, error) {
-	if d == nil || d.store == nil {
+	if d == nil {
 		return DestinationSummary{}, net.ErrClosed
 	}
 	if err := policy.Validate(); err != nil {
@@ -888,21 +892,36 @@ func (d *Controller) CreateDestination(ctx context.Context, name string, policy 
 		destination.ReleaseSensitive()
 		return DestinationSummary{}, err
 	}
+	durable := policy.durable()
+	defer releaseEncryptedLeaseSetPolicy(durable)
 
 	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		destination.ReleaseSensitive()
+		clear(encoded)
+		return DestinationSummary{}, net.ErrClosed
+	}
+	d.stateMu.Lock()
+	if d.store == nil {
+		d.stateMu.Unlock()
+		d.mu.Unlock()
+		destination.ReleaseSensitive()
+		clear(encoded)
+		return DestinationSummary{}, net.ErrClosed
+	}
 	previous := d.bundle
 	next := d.bundle
 	next.DestinationPrivate = cloneDestinationPrivate(d.bundle.DestinationPrivate)
 	next.EncryptedLeaseSetPolicies = cloneEncryptedLeaseSetPolicies(d.bundle.EncryptedLeaseSetPolicies)
 	next.DestinationPrivate[name] = append([]byte(nil), encoded...)
-	durable := policy.durable()
-	defer releaseEncryptedLeaseSetPolicy(durable)
 	if durable == nil {
 		delete(next.EncryptedLeaseSetPolicies, name)
 	} else {
 		next.EncryptedLeaseSetPolicies[name] = cloneEncryptedLeaseSetPolicy(*durable)
 	}
 	if err = d.store.Save(next); err != nil {
+		d.stateMu.Unlock()
 		d.mu.Unlock()
 		releaseDestinationPrivate(next.DestinationPrivate)
 		releaseEncryptedLeaseSetPolicies(next.EncryptedLeaseSetPolicies)
@@ -911,16 +930,24 @@ func (d *Controller) CreateDestination(ctx context.Context, name string, policy 
 		return DestinationSummary{}, err
 	}
 	d.bundle = next
+	d.stateMu.Unlock()
 	d.mu.Unlock()
 	clear(encoded)
 
-	runtime, err := d.destinationFactory.create(name, destination, durable, nil, nil, nil, nil, false, nil, nil)
+	runtime, err := d.destinationFactory.create(name, destination, durable, nil, nil, nil, nil, false, nil, nil, d.removeClientRuntime)
 	if err != nil {
 		d.mu.Lock()
-		rollbackErr := d.store.Save(previous)
-		if rollbackErr == nil {
-			d.bundle = previous
+		d.stateMu.Lock()
+		var rollbackErr error
+		if d.store == nil {
+			rollbackErr = net.ErrClosed
+		} else {
+			rollbackErr = d.store.Save(previous)
+			if rollbackErr == nil {
+				d.bundle = previous
+			}
 		}
+		d.stateMu.Unlock()
 		d.mu.Unlock()
 		if rollbackErr == nil {
 			releaseDestinationPrivate(next.DestinationPrivate)
@@ -931,9 +958,10 @@ func (d *Controller) CreateDestination(ctx context.Context, name string, policy 
 		}
 		return DestinationSummary{}, errors.Join(err, rollbackErr)
 	}
-	runtime.onRelease = d.removeClientRuntime
 	d.clientRuntimesMu.Lock()
-	d.clientRuntimes = append(d.clientRuntimes, runtime)
+	if runtime.active() {
+		d.clientRuntimes = append(d.clientRuntimes, runtime)
+	}
 	d.clientRuntimesMu.Unlock()
 	d.requestDestinationMaintenance(runtime)
 	releaseDestinationPrivate(previous.DestinationPrivate)
@@ -962,11 +990,10 @@ func (d *Controller) checkCreateDestinationAllowed(name string) error {
 
 // DestroyDestination removes a named destination from persistent storage and stops its runtime.
 func (d *Controller) DestroyDestination(ctx context.Context, name string) error {
-	if d == nil || d.store == nil {
+	if d == nil {
 		return net.ErrClosed
 	}
-	if ctx ==
-		nil {
+	if ctx == nil {
 		ctx = context.Background()
 	}
 
@@ -986,6 +1013,16 @@ func (d *Controller) DestroyDestination(ctx context.Context, name string) error 
 		return dataplane.RouterErrDestinationNotFound
 	}
 	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		return net.ErrClosed
+	}
+	d.stateMu.Lock()
+	if d.store == nil {
+		d.stateMu.Unlock()
+		d.mu.Unlock()
+		return net.ErrClosed
+	}
 	previous := d.bundle
 	next := d.bundle
 	next.DestinationPrivate = cloneDestinationPrivate(d.bundle.DestinationPrivate)
@@ -1000,6 +1037,7 @@ func (d *Controller) DestroyDestination(ctx context.Context, name string) error 
 	releaseRemoteELSAuthorizations(next.DestinationAddressPolicies[name])
 	delete(next.DestinationAddressPolicies, name)
 	if err := d.store.Save(next); err != nil {
+		d.stateMu.Unlock()
 		d.mu.Unlock()
 		releaseDestinationPrivate(next.DestinationPrivate)
 		releaseEncryptedLeaseSetPolicies(next.EncryptedLeaseSetPolicies)
@@ -1007,13 +1045,21 @@ func (d *Controller) DestroyDestination(ctx context.Context, name string) error 
 		return err
 	}
 	d.bundle = next
+	d.stateMu.Unlock()
 	d.mu.Unlock()
 	if err := d.destinations.Destroy(runtime.local.Hash()); err != nil {
 		d.mu.Lock()
-		rollbackErr := d.store.Save(previous)
-		if rollbackErr == nil {
-			d.bundle = previous
+		d.stateMu.Lock()
+		var rollbackErr error
+		if d.store == nil {
+			rollbackErr = net.ErrClosed
+		} else {
+			rollbackErr = d.store.Save(previous)
+			if rollbackErr == nil {
+				d.bundle = previous
+			}
 		}
+		d.stateMu.Unlock()
 		d.mu.Unlock()
 		if rollbackErr == nil {
 			releaseDestinationPrivate(next.DestinationPrivate)

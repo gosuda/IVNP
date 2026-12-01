@@ -267,3 +267,105 @@ func TestHandshakeReleaseSensitiveIsIdempotentAndTerminal(t *testing.T) {
 		t.Fatalf("BuildSessionCreated after release = %v", err)
 	}
 }
+
+func TestReadSessionRequestAndCreatedValidatePaddingBeforeReading(t *testing.T) {
+	curve := ecdh.X25519()
+	bobStatic, err := curve.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	remoteHash := bytes.Repeat([]byte{0x11}, 32)
+	remoteIV := bytes.Repeat([]byte{0x22}, 16)
+
+	// Craft a valid 64-byte SessionRequest header advertising PaddingLength=224 (64+224=288 > 287 legacy limit)
+	// and feed ONLY the 64-byte header (no padding bytes). ReadSessionRequest must reject with ErrHandshake
+	// before trying io.ReadFull for padding (which would return io.EOF).
+	alice, err := NewInitiator(bobStatic.PublicKey().Bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer alice.ReleaseSensitive()
+	reqOpts := SessionRequestOptions{NetworkID: 2, Version: 2, PaddingLength: 224}
+	reqBuf := make([]byte, SessionRequestCiphertextLen+224)
+	fullReq, err := alice.BuildSessionRequest(reqBuf, remoteHash, remoteIV, make([]byte, 224), reqOpts, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	headerOnly := bytes.NewReader(fullReq[:SessionRequestCiphertextLen])
+	if _, _, err := ReadSessionRequest(headerOnly, bobStatic.Bytes(), remoteHash, remoteIV, 2, true); !errors.Is(err, ErrHandshake) {
+		t.Fatalf("ReadSessionRequest(legacy oversize padding, header-only) = %v, want ErrHandshake", err)
+	}
+
+	// Oversize SessionRequest > MaxSessionRequestLen (PaddingLength = 65500 -> 64+65500 > 65535):
+	// construct raw 64-byte header directly via Noise state.
+	aliceOver, err := NewInitiator(bobStatic.PublicKey().Bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer aliceOver.ReleaseSensitive()
+	var overHdr [SessionRequestCiphertextLen]byte
+	if err := aesCBCEncrypt(overHdr[:32], aliceOver.ephemeral.PublicKey().Bytes(), remoteHash, remoteIV); err != nil {
+		t.Fatal(err)
+	}
+	var overOpts [16]byte
+	(SessionRequestOptions{NetworkID: 2, Version: 2, PaddingLength: 65500}).marshalTo(overOpts[:])
+	if _, err := aliceOver.state.EncryptAndHash(overHdr[32:64], overOpts[:]); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := ReadSessionRequest(bytes.NewReader(overHdr[:]), bobStatic.Bytes(), remoteHash, remoteIV, 2, false); !errors.Is(err, ErrHandshake) {
+		t.Fatalf("ReadSessionRequest(MaxSessionRequestLen overflow, header-only) = %v, want ErrHandshake", err)
+	}
+
+	// Responder.BuildSessionCreated must reject duplicate calls (r.ephemeral != nil).
+	bob, _, err := ParseSessionRequest(fullReq, bobStatic.Bytes(), remoteHash, remoteIV, 2, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bob.ReleaseSensitive()
+	if _, err := bob.BuildSessionCreated(make([]byte, SessionRequestCiphertextLen), remoteHash, nil, SessionCreatedOptions{}); err != nil {
+		t.Fatalf("first BuildSessionCreated: %v", err)
+	}
+	if _, err := bob.BuildSessionCreated(make([]byte, SessionRequestCiphertextLen), remoteHash, nil, SessionCreatedOptions{}); !errors.Is(err, ErrHandshake) {
+		t.Fatalf("second BuildSessionCreated = %v, want ErrHandshake", err)
+	}
+
+	// ReadSessionCreated must reject PaddingLength > MaxSessionRequestLen-64 BEFORE reading padding.
+	alice2, err := NewInitiator(bobStatic.PublicKey().Bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer alice2.ReleaseSensitive()
+	req2, err := alice2.BuildSessionRequest(make([]byte, SessionRequestCiphertextLen), remoteHash, remoteIV, nil, SessionRequestOptions{NetworkID: 2, Version: 2}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bob2, _, err := ParseSessionRequest(req2, bobStatic.Bytes(), remoteHash, remoteIV, 2, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bob2.ReleaseSensitive()
+	bobEph, err := curve.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bob2.state.MixHash(bobEph.PublicKey().Bytes())
+	shared, err := bobEph.ECDH(bob2.peerEphemeral)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := bob2.state.MixKey(shared); err != nil {
+		t.Fatal(err)
+	}
+	var badCreatedHdr [SessionRequestCiphertextLen]byte
+	if err := aesCBCEncrypt(badCreatedHdr[:32], bobEph.PublicKey().Bytes(), remoteHash, bob2.aesState[:]); err != nil {
+		t.Fatal(err)
+	}
+	var badCreatedOpts [16]byte
+	(SessionCreatedOptions{PaddingLength: 65500}).marshalTo(badCreatedOpts[:])
+	if _, err := bob2.state.EncryptAndHash(badCreatedHdr[32:64], badCreatedOpts[:]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := alice2.ReadSessionCreated(bytes.NewReader(badCreatedHdr[:]), remoteHash); !errors.Is(err, ErrHandshake) {
+		t.Fatalf("ReadSessionCreated(oversize padding, header-only) = %v, want ErrHandshake", err)
+	}
+}

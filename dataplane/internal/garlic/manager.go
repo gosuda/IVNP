@@ -162,6 +162,7 @@ func (m *SessionManager) Encrypt(dst []byte, peer foundation.Hash, recipient cry
 	var delivered [MaxSessionTags * 32]byte
 	fresh := delivered[:m.tagsPerMessage*32]
 	var tag, key [32]byte
+	defer clear(key[:])
 	var existing bool
 	shard := m.peerShard(peer)
 	shard.mu.Lock()
@@ -346,6 +347,7 @@ func (m *SessionManager) Close() error {
 }
 
 func (m *SessionManager) installInbound(tags []byte, key [32]byte, now uint64) {
+	defer clear(key[:])
 	if len(tags) == 0 {
 		return
 	}
@@ -396,6 +398,7 @@ func (m *SessionManager) expiresAt(now uint64) uint64 {
 // +checklocks:shard.mu
 // +checklocksexclude:m.randomMu
 func (m *SessionManager) installPendingOutboundLocked(shard *sessionManagerShard, peer foundation.Hash, key [32]byte, tags []byte, expires uint64) {
+	defer clear(key[:])
 	state := shard.peers[peer]
 	if state == nil {
 		if len(shard.peers) >= shard.maxPeers && !m.evictPeerLocked(shard) {

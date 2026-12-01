@@ -405,7 +405,9 @@ func TestNTCP2ManagerReleasesResponderOnPostConstructionFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	manager.mu.Lock()
 	manager.bindings = TransportBindings{LocalInfo: local, Clock: WallClock{}}
+	manager.mu.Unlock()
 	manager.readSessionRequest = func(io.Reader, []byte, []byte, []byte, uint8, bool) (*dataplanentcp2.Responder, dataplanentcp2.SessionRequestOptions, error) {
 		return responder, options, nil
 	}

@@ -143,17 +143,13 @@ func buildOutOfSession(dst, introKey []byte, header LongHeader, payload []byte) 
 	}
 	var nonce [cryptography.ChaChaNonceSize]byte
 	binary.LittleEndian.PutUint64(nonce[4:], uint64(header.PacketNumber))
-	aead, err := cryptography.NewChaCha20Poly1305(introKey)
-	if err != nil {
+	if _, err := cryptography.SealChaCha20Poly1305To(dst[LongHeaderLen:total], introKey, nonce[:], payload, dst[:LongHeaderLen]); err != nil {
 		return nil, err
 	}
-	if _, err = aead.SealTo(dst[LongHeaderLen:total], nonce[:], payload, dst[:LongHeaderLen]); err != nil {
+	if err := maskHeaderExtension(dst[16:LongHeaderLen], introKey); err != nil {
 		return nil, err
 	}
-	if err = maskHeaderExtension(dst[16:LongHeaderLen], introKey); err != nil {
-		return nil, err
-	}
-	if err = ProtectHeader(dst[:total], introKey, introKey, 0); err != nil {
+	if err := ProtectHeader(dst[:total], introKey, introKey, 0); err != nil {
 		return nil, err
 	}
 	return dst[:total], nil
@@ -184,12 +180,8 @@ func parseOutOfSession(packet, introKey []byte, expected PacketType, networkID u
 	}
 	var nonce [cryptography.ChaChaNonceSize]byte
 	binary.LittleEndian.PutUint64(nonce[4:], uint64(header.PacketNumber))
-	aead, err := cryptography.NewChaCha20Poly1305(introKey)
-	if err != nil {
-		return LongHeader{}, nil, err
-	}
 	plaintext := packet[LongHeaderLen : len(packet)-PacketTagLen]
-	plain, err := aead.OpenTo(plaintext, nonce[:], packet[LongHeaderLen:], packet[:LongHeaderLen])
+	plain, err := cryptography.OpenChaCha20Poly1305To(plaintext, introKey, nonce[:], packet[LongHeaderLen:], packet[:LongHeaderLen])
 	if err != nil || !validOutOfSessionPayload(header.Type, plain) {
 		return LongHeader{}, nil, ErrHandshake
 	}

@@ -40,7 +40,9 @@ func subscriptionURL(raw string) (*url.URL, error) {
 func (s *Service) refresh(parent context.Context) error {
 	client := s.config.HTTPClient
 	if client == nil {
-		client = &http.Client{Transport: &http.Transport{Proxy: nil, DisableCompression: false, ForceAttemptHTTP2: true}}
+		transport := &http.Transport{Proxy: nil, DisableCompression: false, ForceAttemptHTTP2: true}
+		defer transport.CloseIdleConnections()
+		client = &http.Client{Transport: transport}
 	} else {
 		copyClient := *client
 		client = &copyClient

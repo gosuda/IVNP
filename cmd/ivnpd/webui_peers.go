@@ -14,6 +14,7 @@ import (
 	"strings"
 
 	"gosuda.org/ivnp/foundation"
+	"gosuda.org/ivnp/node"
 )
 
 const (
@@ -55,39 +56,52 @@ func (s *WebUIServer) handleRouterInfo(w http.ResponseWriter, r *http.Request) {
 		methodNotAllowed(w, http.MethodGet+", "+http.MethodPost)
 		return
 	}
-	current := s.requestNode(r)
-	var raw []byte
-	var err error
-	if hashParam := strings.TrimSpace(r.URL.Query().Get("hash")); hashParam != "" {
-		hash, parseErr := parseWebUIRouterHash(hashParam)
+	hashParam := strings.TrimSpace(r.URL.Query().Get("hash"))
+	var targetHash foundation.Hash
+	hasHash := hashParam != ""
+	if hasHash {
+		parsed, parseErr := parseWebUIRouterHash(hashParam)
 		if parseErr != nil {
 			writeAPIError(w, http.StatusBadRequest, "invalid router hash")
 			return
 		}
-		if hash == current.Hash() {
-			raw, err = current.ExportLocalRouterInfo()
-			if err != nil {
-				writeAPIError(w, http.StatusServiceUnavailable, "local router info unavailable")
-				return
-			}
-		} else {
-			if !s.peerIdentitiesVisible(r) {
-				writeAPIError(w, http.StatusForbidden, "peer identities require loopback WebUI or -webui-show-peers")
+		targetHash = parsed
+	}
+	showPeers := s.peerIdentitiesVisible(r)
+	var (
+		raw        []byte
+		attached   bool
+		errStatus  int
+		errMessage string
+	)
+	s.sampleNode(func(current *node.Subsystem) {
+		attached = true
+		if hasHash && targetHash != current.Hash() {
+			if !showPeers {
+				errStatus, errMessage = http.StatusForbidden, "peer identities require loopback WebUI or -webui-show-peers"
 				return
 			}
 			var ok bool
-			raw, ok = current.ExportPeerRouterInfo(hash)
+			raw, ok = current.ExportPeerRouterInfo(targetHash)
 			if !ok || len(raw) == 0 {
-				writeAPIError(w, http.StatusNotFound, "router info not found")
+				errStatus, errMessage = http.StatusNotFound, "router info not found"
 				return
 			}
-		}
-	} else {
-		raw, err = current.ExportLocalRouterInfo()
-		if err != nil {
-			writeAPIError(w, http.StatusServiceUnavailable, "local router info unavailable")
 			return
 		}
+		var err error
+		raw, err = current.ExportLocalRouterInfo()
+		if err != nil {
+			errStatus, errMessage = http.StatusServiceUnavailable, "local router info unavailable"
+		}
+	})
+	if !attached {
+		writeRestarting(w)
+		return
+	}
+	if errStatus != 0 {
+		writeAPIError(w, errStatus, errMessage)
+		return
 	}
 	writeWebUIRouterInfo(w, r, raw)
 }
@@ -140,23 +154,37 @@ func (s *WebUIServer) handlePeerImport(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	current := s.requestNode(r)
 	imported := make([]webUIImportedPeer, 0, len(wires))
-	for _, wire := range wires {
-		hash, importErr := current.ImportRouterInfo(r.Context(), wire)
-		if importErr != nil {
-			status := http.StatusBadRequest
-			if errors.Is(importErr, net.ErrClosed) {
-				status = http.StatusServiceUnavailable
+	var (
+		attached  bool
+		importErr error
+	)
+	s.sampleNode(func(current *node.Subsystem) {
+		attached = true
+		for _, wire := range wires {
+			var hash foundation.Hash
+			hash, importErr = current.ImportRouterInfo(r.Context(), wire)
+			if importErr != nil {
+				return
 			}
-			s.recordAction(actionImportPeer, importErr, "")
-			writeAPIError(w, status, importErr.Error())
-			return
+			imported = append(imported, webUIImportedPeer{
+				Hash: foundation.EncodeI2PBase64(hash[:]),
+				B32:  foundation.B32(hash),
+			})
 		}
-		imported = append(imported, webUIImportedPeer{
-			Hash: foundation.EncodeI2PBase64(hash[:]),
-			B32:  foundation.B32(hash),
-		})
+	})
+	if !attached {
+		writeRestarting(w)
+		return
+	}
+	if importErr != nil {
+		status := http.StatusBadRequest
+		if errors.Is(importErr, net.ErrClosed) {
+			status = http.StatusServiceUnavailable
+		}
+		s.recordAction(actionImportPeer, importErr, "")
+		writeAPIError(w, status, importErr.Error())
+		return
 	}
 	s.recordAction(actionImportPeer, nil, fmt.Sprintf("imported %d router info(s)", len(imported)))
 	writeJSONResponse(w, http.StatusOK, webUIImportPeersResponse{Count: len(imported), Imported: imported})

@@ -14,6 +14,7 @@ import (
 	"runtime/debug"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -153,9 +154,6 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 
 	logger, level := newLogger(cfg.Log, stderr)
-	if !*memoryMode {
-		registerConfigReloadSignal(*configPath, level, logger)
-	}
 
 	d, err := node.NewSubsystem(cfg, node.Options{Logger: logger, Embedded: *memoryMode})
 	if err != nil {
@@ -224,6 +222,13 @@ func run(args []string, stdout, stderr io.Writer) int {
 			}
 		}()
 	}
+	if !*memoryMode {
+		var configMu *sync.Mutex
+		if webUI != nil {
+			configMu = &webUI.configMu
+		}
+		registerConfigReloadSignal(ctx, *configPath, level, logger, overrideConfig, configMu)
+	}
 	waitCurrent := func(current *node.Subsystem) <-chan error {
 		done := make(chan error, 1)
 		go func() {
@@ -238,6 +243,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 			logger.Info("shutdown signal received", "signal", sig.String(), "graceful_shutdown_timeout", cfg.Router.GracefulShutdownTimeout)
 			drainBeforeShutdown(sigCh, d, cfg.Router.GracefulShutdownTimeout, logger)
 			cancelRun()
+			if webUI != nil {
+				webUI.detachNode()
+			}
 			_ = d.Close()
 			if err := <-waitDone; err != nil {
 				logger.Error("daemon stopped with error", "error", err)
@@ -245,6 +253,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 			}
 			return 0
 		case err := <-waitDone:
+			if webUI != nil {
+				webUI.detachNode()
+			}
 			if err != nil {
 				logger.Error("daemon stopped with error", "error", err)
 				return 1

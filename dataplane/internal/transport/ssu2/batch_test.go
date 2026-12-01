@@ -233,6 +233,43 @@ func TestDispatcherBackpressureCopiesPacketsAndCloses(t *testing.T) {
 	})
 }
 
+func TestDispatcherConcurrentDispatchAndCloseLeavesZeroPendingJobs(t *testing.T) {
+	const workers, queue = 2, 4
+	d, err := NewDispatcher(workers, queue, 32, func(Datagram) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	packet := Datagram{Data: []byte("pkt"), Len: 3}
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			for range 200 {
+				if err := d.Dispatch(context.Background(), packet); errors.Is(err, ErrDispatcherClosed) {
+					return
+				}
+			}
+		}()
+	}
+	close(start)
+	d.Close()
+	wg.Wait()
+
+	if err := d.Dispatch(context.Background(), packet); !errors.Is(err, ErrDispatcherClosed) {
+		t.Fatalf("Dispatch after Close = %v, want ErrDispatcherClosed", err)
+	}
+	if gotJobs := len(d.jobs); gotJobs != 0 {
+		t.Fatalf("d.jobs len after Close = %d, want 0", gotJobs)
+	}
+	if gotFree := len(d.free); gotFree != workers+queue {
+		t.Fatalf("d.free len after Close = %d, want %d", gotFree, workers+queue)
+	}
+}
+
 func listenUDP(t *testing.T) *net.UDPConn {
 	t.Helper()
 	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})

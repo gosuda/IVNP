@@ -232,13 +232,14 @@ func InspectSU3Archive(su3Data []byte) (peerCount int, floodfillCount int, err e
 	}
 	versionLen := int(su3Data[13])
 	signerLen := int(su3Data[15])
-	contentLen := int(binary.BigEndian.Uint64(su3Data[16:24]))
+	rawContentLen := binary.BigEndian.Uint64(su3Data[16:24])
 
 	zipStart := su3HeaderLen + versionLen + signerLen
-	zipEnd := zipStart + contentLen
-	if zipStart > len(su3Data) || zipEnd > len(su3Data)-su3RSASignatureLen || zipStart >= zipEnd {
+	maxZipEnd := len(su3Data) - su3RSASignatureLen
+	if zipStart >= maxZipEnd || rawContentLen == 0 || rawContentLen > uint64(maxZipEnd-zipStart) {
 		return 0, 0, errInvalidSU3Bounds
 	}
+	zipEnd := zipStart + int(rawContentLen)
 
 	zipBytes := su3Data[zipStart:zipEnd]
 	zr, err := zip.NewReader(bytes.NewReader(zipBytes), int64(len(zipBytes)))

@@ -17,7 +17,8 @@ type packetOperation struct {
 	ctx    context.Context
 	cancel context.CancelCauseFunc
 	write  bool
-	timer  *time.Timer
+	// Guarded by packetSocket.mu.
+	timer *time.Timer
 }
 
 type packetDeadline uint8

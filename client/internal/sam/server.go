@@ -64,23 +64,27 @@ type ServerConfig struct {
 // Server serves inbound SAM while Network remains the external SAM client.
 type Server struct {
 	config ServerConfig
-	// mu guards sessions, destinations, connections, cancel, started, closed, and cleanupErr.
+	// mu guards sessions, destinations, listener, connections, udp, cancel, starting, started, closed, and cleanupErr.
 	// Never held while acquiring samSession.mu or serverConnection.writeMu.
 	mu sync.RWMutex
 	// +checklocks:mu
 	sessions map[string]*samSession
 	// +checklocks:mu
 	destinations map[foundation.Hash]*samSession
-	listener     net.Listener
+	// +checklocks:mu
+	listener net.Listener
 	// +checklocks:mu
 	connections map[net.Conn]struct{}
-	udp         net.PacketConn
-	udpIngress  chan udpPacket
-	ctx         context.Context
+	// +checklocks:mu
+	udp        net.PacketConn
+	udpIngress chan udpPacket
+	ctx        context.Context
 	// +checklocks:mu
 	cancel context.CancelFunc
 	done   chan struct{}
 	wg     sync.WaitGroup
+	// +checklocks:mu
+	starting bool
 	// +checklocks:mu
 	started bool
 	// +checklocks:mu
@@ -170,40 +174,65 @@ func (s *Server) Start(parent context.Context) error {
 		s.mu.Unlock()
 		return nil
 	}
-	if s.closed {
+	if s.closed || s.starting {
 		s.mu.Unlock()
 		return net.ErrClosed
 	}
+	s.starting = true
+	s.mu.Unlock()
+
 	ctx, cancel := context.WithCancel(parent)
 	listener, err := s.config.Listen(ctx, "tcp", s.config.Address)
 	if err != nil {
 		cancel()
+		s.mu.Lock()
+		s.starting = false
 		s.mu.Unlock()
 		return err
 	}
 	var udp net.PacketConn
+	var udpIngress chan udpPacket
 	if s.config.UDPAddress != "" {
 		udp, err = s.config.ListenPacket(ctx, "udp", s.config.UDPAddress)
 		if err != nil {
 			_ = listener.Close()
 			cancel()
+			s.mu.Lock()
+			s.starting = false
 			s.mu.Unlock()
 			return err
 		}
-		s.udpIngress = make(chan udpPacket, s.config.SessionQueue)
+		udpIngress = make(chan udpPacket, s.config.SessionQueue)
 	}
-	s.ctx, s.cancel, s.listener, s.udp, s.started = ctx, cancel, listener, udp, true
-	s.mu.Unlock()
+
+	s.mu.Lock()
+	s.starting = false
+	if s.closed {
+		s.mu.Unlock()
+		_ = listener.Close()
+		if udp != nil {
+			_ = udp.Close()
+		}
+		cancel()
+		return net.ErrClosed
+	}
+	s.ctx, s.cancel, s.listener, s.udp, s.udpIngress, s.started = ctx, cancel, listener, udp, udpIngress, true
 	s.wg.Add(1)
-	go s.acceptLoop()
 	if udp != nil {
 		s.wg.Add(2)
-		go s.udpReadLoop()
-		go s.udpSendLoop()
+	}
+	s.mu.Unlock()
+	go s.acceptLoop(listener)
+	if udp != nil {
+		go s.udpReadLoop(udp)
+		go s.udpSendLoop(udp)
 	}
 	go func() {
-		<-ctx.Done()
-		_ = s.Close()
+		select {
+		case <-ctx.Done():
+			_ = s.Close()
+		case <-s.done:
+		}
 	}()
 	return nil
 }
@@ -226,17 +255,23 @@ func (s *Server) UDPAddr() net.Addr {
 	return s.udp.LocalAddr()
 }
 
-func (s *Server) acceptLoop() {
+func (s *Server) udpSocket() net.PacketConn {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.udp
+}
+
+func (s *Server) acceptLoop(listener net.Listener) {
 	defer s.wg.Done()
 	defer func() {
 		if value := recover(); value != nil {
-			_ = ingress.Report(value, s.config.PanicReporter, ingress.BoundarySAMWorker, s.listener.Addr())
+			_ = ingress.Report(value, s.config.PanicReporter, ingress.BoundarySAMWorker, listener.Addr())
 			_ = s.Close()
 		}
 	}()
 	defer close(s.done)
 	for {
-		connection, err := s.listener.Accept()
+		connection, err := listener.Accept()
 		if err != nil {
 			if s.ctx.Err() == nil { /* Wait reports through Close only. */
 			}
@@ -517,7 +552,7 @@ func (s *Server) addRoot(root *samSession) error {
 func (s *Server) addChild(child *samSession) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if len(s.sessions) >= s.config.MaxSessions {
+	if s.closed || len(s.sessions) >= s.config.MaxSessions {
 		return net.ErrClosed
 	}
 	if _, exists := s.sessions[child.id]; exists {

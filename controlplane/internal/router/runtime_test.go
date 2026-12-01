@@ -1084,3 +1084,57 @@ func TestRouterMaintenanceReseedBacksOffOnLowPeerSuccessAndDesynchronizes(t *tes
 		t.Fatalf("jitter out of bounds: A=%v B=%v max=%v", jitterA, jitterB, reseedMaxJitterPrime)
 	}
 }
+
+func TestRouterCloseBeforeStartRejectsSubsequentStart(t *testing.T) {
+	log := new(eventLog)
+	rt := newRuntimeForTest(t, &fakeSockets{log: log}, newFakeTransport(log), log)
+	if err := rt.Close(); err != nil {
+		t.Fatalf("Close() before Start() = %v", err)
+	}
+	if err := rt.Start(t.Context()); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("Start() after Close() = %v, want net.ErrClosed", err)
+	}
+}
+
+type blockingAddresses struct {
+	entered chan struct{}
+	once    sync.Once
+}
+
+func (a *blockingAddresses) Addresses(ctx context.Context) ([]PublishedAddress, error) {
+	a.once.Do(func() { close(a.entered) })
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func TestRouterCloseInterruptsBlockedStart(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		log := new(eventLog)
+		addrs := &blockingAddresses{entered: make(chan struct{})}
+		rt, err := New(Config{
+			NTCP2: dataplane.RouterEndpoint{Network: "tcp", Address: "127.0.0.1:0"},
+			SSU2:  dataplane.RouterEndpoint{Network: "udp", Address: "127.0.0.1:0"},
+		}, Dependencies{
+			Database:  controlplanenetdb.NewDatabase(foundation.Hash{}, 1),
+			LocalInfo: &fakeLocalInfo{log: log},
+			Transport: newFakeTransport(log),
+			Sockets:   &fakeSockets{log: log},
+			Addresses: addrs,
+			Clock:     dataplane.RouterWallClock{},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		startErr := make(chan error, 1)
+		go func() { startErr <- rt.Start(t.Context()) }()
+		<-addrs.entered
+
+		if err := rt.Close(); err != nil {
+			t.Fatalf("Close() during blocked Start() = %v", err)
+		}
+		if err := <-startErr; !errors.Is(err, context.Canceled) && !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("blocked Start() error = %v, want context.Canceled or net.ErrClosed", err)
+		}
+	})
+}

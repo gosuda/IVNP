@@ -240,7 +240,7 @@ func (d *Dialer) DialContext(ctx context.Context, network, address string) (net.
 		if isExplicit {
 			connection, netName, err = owner.dialExplicitNetwork(setup, explicitNet, target.String(), d.LocalPort)
 		} else {
-			connection, netName, err = dialScheduledTasks(setup, tasks, policy.Strategy == DialSequential, policy.Advance == DialAdvanceFastFail, target.String(), d.LocalPort)
+			connection, netName, err = dialScheduledTasks(setup, owner, tasks, policy.Strategy == DialSequential, policy.Advance == DialAdvanceFastFail, target.String(), d.LocalPort)
 		}
 	}
 	if err == nil {
@@ -294,37 +294,69 @@ func (d *Destination) dialExplicitNetwork(setup context.Context, netName, target
 	return conn, netName, nil
 }
 
-func (d *Destination) buildDialTasks(policy DialPolicy) ([]dialTask, error) {
-	type scheduledLeg struct {
-		name  string
-		after time.Duration
-	}
-	var legs []scheduledLeg
+func (d *Destination) scheduledDialLegs(policy DialPolicy) ([]node.DomainDialLeg, error) {
 	if len(policy.Legs) > 0 {
-		legs = make([]scheduledLeg, 0, len(policy.Legs))
+		legs := make([]node.DomainDialLeg, 0, len(policy.Legs))
 		for _, leg := range policy.Legs {
 			if d.endpoints[leg.Network] == nil {
 				return nil, ErrUnsupportedNetwork
 			}
-			legs = append(legs, scheduledLeg{name: leg.Network, after: leg.After})
+			legs = append(legs, node.DomainDialLeg{Network: leg.Network, After: leg.After})
 		}
-	} else {
-		eps, err := d.filteredEndpoints(policy)
-		if err != nil {
-			return nil, err
+		return legs, nil
+	}
+	eps, err := d.filteredEndpoints(policy)
+	if err != nil {
+		return nil, err
+	}
+	delay := policy.FallbackDelay
+	if delay <= 0 {
+		delay = DefaultHappyEyeballsDelay
+	}
+	legs := make([]node.DomainDialLeg, 0, len(eps))
+	for i, ne := range eps {
+		var after time.Duration
+		if policy.Strategy == DialHappyEyeballs && i > 0 {
+			after = delay * time.Duration(i)
 		}
-		legs = make([]scheduledLeg, 0, len(eps))
-		for i, ne := range eps {
-			var after time.Duration
-			if policy.Strategy == DialHappyEyeballs && i > 0 {
-				delay := policy.FallbackDelay
-				if delay <= 0 {
-					delay = DefaultHappyEyeballsDelay
-				}
-				after = delay * time.Duration(i)
-			}
-			legs = append(legs, scheduledLeg{name: ne.name, after: after})
+		legs = append(legs, node.DomainDialLeg{Network: ne.name, After: after})
+	}
+	return legs, nil
+}
+
+func appendDomainDialLeg(tasks []dialTask, domainIdx map[*node.DomainEndpoint]int, dom *node.DomainEndpoint, leg node.DomainDialLeg, sequential bool) bool {
+	if sequential {
+		if n := len(tasks); n > 0 && tasks[n-1].domain == dom {
+			tasks[n-1].legs = append(tasks[n-1].legs, leg)
+			return true
 		}
+		return false
+	}
+	idx, exists := domainIdx[dom]
+	if !exists {
+		return false
+	}
+	tasks[idx].legs = append(tasks[idx].legs, leg)
+	if leg.After < tasks[idx].after {
+		tasks[idx].after = leg.After
+	}
+	return true
+}
+
+func normalizeDomainTaskOffsets(task *dialTask) {
+	if task.domain == nil {
+		return
+	}
+	base := task.after
+	for j := range task.legs {
+		task.legs[j].After -= base
+	}
+}
+
+func (d *Destination) buildDialTasks(policy DialPolicy) ([]dialTask, error) {
+	legs, err := d.scheduledDialLegs(policy)
+	if err != nil {
+		return nil, err
 	}
 	if len(legs) == 0 {
 		return nil, ErrUnsupportedNetwork
@@ -333,38 +365,30 @@ func (d *Destination) buildDialTasks(policy DialPolicy) ([]dialTask, error) {
 	tasks := make([]dialTask, 0, len(legs))
 	domainIdx := make(map[*node.DomainEndpoint]int)
 	for _, leg := range legs {
-		if dom := d.netDomain[leg.name]; dom != nil {
-			if idx, exists := domainIdx[dom]; exists {
-				tasks[idx].legs = append(tasks[idx].legs, node.DomainDialLeg{Network: leg.name, After: leg.after})
-				if leg.after < tasks[idx].after {
-					tasks[idx].after = leg.after
-				}
-				continue
-			}
-			domainIdx[dom] = len(tasks)
+		dom := d.netDomain[leg.Network]
+		if dom == nil {
 			tasks = append(tasks, dialTask{
-				name:       leg.name,
-				domain:     dom,
-				legs:       []node.DomainDialLeg{{Network: leg.name, After: leg.after}},
-				after:      leg.after,
-				fastFail:   policy.Advance == DialAdvanceFastFail,
-				sequential: policy.Strategy == DialSequential,
+				name:  leg.Network,
+				ep:    d.endpoints[leg.Network],
+				after: leg.After,
 			})
 			continue
 		}
+		if appendDomainDialLeg(tasks, domainIdx, dom, leg, policy.Strategy == DialSequential) {
+			continue
+		}
+		domainIdx[dom] = len(tasks)
 		tasks = append(tasks, dialTask{
-			name:  leg.name,
-			ep:    d.endpoints[leg.name],
-			after: leg.after,
+			name:       leg.Network,
+			domain:     dom,
+			legs:       []node.DomainDialLeg{leg},
+			after:      leg.After,
+			fastFail:   policy.Advance == DialAdvanceFastFail,
+			sequential: policy.Strategy == DialSequential,
 		})
 	}
 	for i := range tasks {
-		if tasks[i].domain != nil {
-			base := tasks[i].after
-			for j := range tasks[i].legs {
-				tasks[i].legs[j].After -= base
-			}
-		}
+		normalizeDomainTaskOffsets(&tasks[i])
 	}
 	return tasks, nil
 }
@@ -445,10 +469,10 @@ func dialEndpoints(setup context.Context, eps []namedEndpoint, policy DialPolicy
 			tasks = append(tasks, dialTask{name: ne.name, ep: ne.ep, after: after})
 		}
 	}
-	return dialScheduledTasks(setup, tasks, policy.Strategy == DialSequential, policy.Advance == DialAdvanceFastFail, target, localPort)
+	return dialScheduledTasks(setup, nil, tasks, policy.Strategy == DialSequential, policy.Advance == DialAdvanceFastFail, target, localPort)
 }
 
-func dialScheduledTasks(setup context.Context, tasks []dialTask, sequential, fastFail bool, target string, localPort uint16) (net.Conn, string, error) {
+func dialScheduledTasks(setup context.Context, owner *Destination, tasks []dialTask, sequential, fastFail bool, target string, localPort uint16) (net.Conn, string, error) {
 	if len(tasks) == 1 {
 		if err := waitDialDelay(setup, tasks[0].after); err != nil {
 			return nil, "", err
@@ -563,7 +587,7 @@ func dialScheduledTasks(setup context.Context, tasks []dialTask, sequential, fas
 			inFlight--
 			if r.err == nil && r.conn != nil && !won.Swap(true) {
 				cancel()
-				go drainDialResults(results, launched-completed)
+				startDrainDialResults(owner, results, launched-completed)
 				return r.conn, r.name, nil
 			}
 			if r.conn != nil {
@@ -588,6 +612,19 @@ func dialScheduledTasks(setup context.Context, tasks []dialTask, sequential, fas
 		}
 	}
 	return nil, "", errors.Join(errs...)
+}
+
+func startDrainDialResults(owner *Destination, results <-chan dialResult, rem int) {
+	if rem <= 0 {
+		return
+	}
+	if owner != nil {
+		owner.operations.Go(func() {
+			drainDialResults(results, rem)
+		})
+		return
+	}
+	go drainDialResults(results, rem)
 }
 
 // drainDialResults closes connections produced by legs that lost the race.
@@ -694,6 +731,9 @@ func (lc *ListenConfig) Listen(ctx context.Context, network, address string) (ne
 		if parseErr != nil {
 			err = errors.Join(parseErr, listener.Close())
 			break
+		}
+		if local.Port == 0 && bound.Port != 0 {
+			local.Port = bound.Port
 		}
 		subs = append(subs, &streamListener{Listener: listener, owner: d, addr: bound, network: ne.name, netName: ne.name})
 	}
@@ -933,11 +973,21 @@ func (c *streamConn) Read(p []byte) (int, error) {
 }
 
 func (c *streamConn) Write(p []byte) (int, error) {
-	n, err := c.Conn.Write(p)
-	if err != nil {
-		return n, &net.OpError{Op: "write", Net: c.network, Source: c.local, Addr: c.remote, Err: err}
+	total := 0
+	for {
+		n, err := c.Conn.Write(p)
+		total += n
+		if err != nil {
+			return total, &net.OpError{Op: "write", Net: c.network, Source: c.local, Addr: c.remote, Err: err}
+		}
+		if n >= len(p) {
+			return total, nil
+		}
+		if n <= 0 {
+			return total, &net.OpError{Op: "write", Net: c.network, Source: c.local, Addr: c.remote, Err: io.ErrShortWrite}
+		}
+		p = p[n:]
 	}
-	return n, nil
 }
 
 func (c *streamConn) Close() error {
@@ -988,6 +1038,7 @@ type mergedListener struct {
 	done  chan struct{}
 	alive atomic.Int32
 	once  sync.Once
+	err   error
 }
 
 type acceptResult struct {
@@ -1013,19 +1064,6 @@ func newMergedListener(owner *Destination, subs []*streamListener) *mergedListen
 // otherwise the failure is contained to its own network.
 func (l *mergedListener) feed(sub *streamListener) {
 	var err error
-	for {
-		var conn net.Conn
-		conn, err = sub.Accept()
-		if err != nil {
-			break
-		}
-		select {
-		case l.ch <- acceptResult{conn: conn}:
-		case <-l.done:
-			_ = conn.Close()
-			return
-		}
-	}
 	defer func() {
 		if l.alive.Add(-1) == 0 {
 			// err is nil when this feed exited because Close drained it;
@@ -1039,6 +1077,19 @@ func (l *mergedListener) feed(sub *streamListener) {
 			close(l.ch)
 		}
 	}()
+	for {
+		var conn net.Conn
+		conn, err = sub.Accept()
+		if err != nil {
+			break
+		}
+		select {
+		case l.ch <- acceptResult{conn: conn}:
+		case <-l.done:
+			_ = conn.Close()
+			return
+		}
+	}
 }
 
 func (l *mergedListener) Accept() (net.Conn, error) {
@@ -1055,7 +1106,6 @@ func (l *mergedListener) Addr() net.Addr { return l.addr }
 // the accept channel; they were accepted from the OS and must not leak. It is
 // idempotent and reports the joined sub-listener close errors.
 func (l *mergedListener) Close() error {
-	var err error
 	l.once.Do(func() {
 		close(l.done)
 		errs := make([]error, 0, len(l.subs))
@@ -1069,8 +1119,8 @@ func (l *mergedListener) Close() error {
 				errs = append(errs, r.conn.Close())
 			}
 		}
-		err = errors.Join(errs...)
+		l.err = errors.Join(errs...)
 		l.owner.unregisterResource(l)
 	})
-	return err
+	return l.err
 }

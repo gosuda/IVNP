@@ -93,9 +93,3 @@ func zoneIndex(zone string) uint32 {
 	}
 	return uint32(iface.Index)
 }
-
-// MSG_TRUNC is 0x20 on Linux, 0x10 on BSD-derived systems, and MSG_PARTIAL
-// is 0x8000 on Windows. ReadMsgUDP reports the platform flag unchanged.
-func datagramTruncated(flags int) bool {
-	return flags&(0x20|0x10|0x8000) != 0
-}

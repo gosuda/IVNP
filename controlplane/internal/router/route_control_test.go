@@ -12,6 +12,7 @@ import (
 	controlplanetunnel "gosuda.org/ivnp/controlplane/internal/tunnel"
 	"gosuda.org/ivnp/dataplane"
 	"gosuda.org/ivnp/foundation"
+	"gosuda.org/ivnp/interfaces/destination"
 )
 
 var errRemoteLeaseVanished = errors.New("remote lease vanished")
@@ -1254,4 +1255,119 @@ func TestSeedLeaseGatewayCanceledLeaderDoesNotPoisonBackoff(t *testing.T) {
 	if got := calls.Load(); got != 2 {
 		t.Fatalf("seedRouterInfo calls = %d, want 2 (follower must retry after leader cancel without 10s backoff)", got)
 	}
+}
+
+func TestPrepareHandshakeAwaitsControlBeforeDirectReply(t *testing.T) {
+	sender, _, _ := routeControlFixture(t, nil)
+	remote, err := foundation.GenerateLocalDestination()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer remote.ReleaseSensitive()
+	remoteLS2, err := controlplanenetdb.NewLocalLeaseSet2(remote)
+	if err != nil {
+		t.Fatal(err)
+	}
+	directGateway := foundation.Hash{44}
+	if err = remoteLS2.ReplaceInboundLeases([]foundation.NetworkDatabaseLease{
+		{Gateway: directGateway, TunnelID: 55, EndDate: 100_000},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	raw := make([]byte, foundation.NetworkDatabaseMaxLeaseSetBytes)
+	n, err := remoteLS2.MarshalTo(raw, 1_000, remote.Sign)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	directToken, err := sender.tunnels.RegisterOutbound(dataplane.TunnelOutboundCircuit{
+		ID: 77, Owner: sender.owner, ZeroHop: true, ExpiresAt: 100_000,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { sender.tunnels.RemoveCircuit(directToken) })
+
+	sender.pathPolicy.Mode = destination.PathDirectFirst
+	sender.directOutbound = func(uint64) (controlplanetunnel.Entry, bool) {
+		return controlplanetunnel.Entry{
+			ID: 77, Owner: sender.owner, Circuit: directToken,
+			Direction: controlplanetunnel.Outbound, Expires: 100_000,
+		}, true
+	}
+	sender.hasSession = func(peer foundation.Hash) bool {
+		return peer == directGateway
+	}
+	// Simulate async ControlQueue ingestion delivering the remote's bundled LS2
+	// during awaitControl; without awaitControl before tryPrepareConnectedDirectReply,
+	// PrepareHandshake would miss the LS2 and fail to choose the direct reply path.
+	sender.awaitControl = func(context.Context) error {
+		return sender.database.HandleDatabaseStore(foundation.I2NPDatabaseStoreMessage{
+			Key: remote.Hash(), Type: foundation.I2NPStoreLeaseSet2, Data: raw[:n],
+		}, false, 1_000)
+	}
+
+	feedback, err := sender.PrepareHandshake(t.Context(), remote.Hash())
+	if err != nil {
+		t.Fatalf("PrepareHandshake() = %v", err)
+	}
+	fb, ok := feedback.(*streamingHandshakeFeedback)
+	if !ok || fb.ConnectionPath() != destination.ConnectionPathDirect {
+		t.Fatalf("feedback = %T (%v), want direct *streamingHandshakeFeedback", feedback, ok)
+	}
+}
+
+func TestReleaseSensitiveUnblocksBlockedHandshakeAndProbePreparation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sender, deliveries, _ := routeControlFixture(t, nil)
+		entered := make(chan struct{})
+		sender.awaitControl = func(ctx context.Context) error {
+			close(entered)
+			<-ctx.Done()
+			return ctx.Err()
+		}
+
+		handshakeDone := make(chan error, 1)
+		go func() {
+			_, err := sender.PrepareHandshake(t.Context(), deliveries[0].To)
+			handshakeDone <- err
+		}()
+		<-entered
+
+		sender.ReleaseSensitive()
+		if err := <-handshakeDone; !errors.Is(err, dataplane.RouterErrDataPlaneConfig) {
+			t.Fatalf("PrepareHandshake() after ReleaseSensitive = %v, want RouterErrDataPlaneConfig", err)
+		}
+	})
+
+	synctest.Test(t, func(t *testing.T) {
+		entered := make(chan struct{})
+		sender, deliveries, _ := routeControlFixture(t, func(ctx context.Context, _ foundation.Hash) error {
+			close(entered)
+			<-ctx.Done()
+			return ctx.Err()
+		})
+		probe := &probeHandshakeFeedback{
+			sender:     sender,
+			targetPeer: foundation.Hash{9},
+			direct:     true,
+		}
+
+		sendDone := make(chan error, 1)
+		go func() {
+			sendDone <- probe.SendTunnel(t.Context(), deliveries[0])
+		}()
+		<-entered
+
+		releaseDone := make(chan struct{})
+		go func() {
+			sender.ReleaseSensitive()
+			close(releaseDone)
+		}()
+
+		if err := <-sendDone; !errors.Is(err, context.Canceled) {
+			t.Fatalf("probe.SendTunnel() after ReleaseSensitive = %v, want context.Canceled", err)
+		}
+		<-releaseDone
+	})
 }

@@ -4,6 +4,7 @@ import (
 	"io"
 	"math"
 
+	"gosuda.org/ivnp/cryptography"
 	"gosuda.org/ivnp/internal/packet"
 	"gosuda.org/ivnp/internal/wire"
 )
@@ -49,6 +50,12 @@ func (d *Direction) WriteFrame(writer io.Writer, plaintext []byte) error {
 // ReadFrame reads, authenticates, and decrypts exactly one NTCP2 data frame
 // into dst. The frame length is decoded once, so SipHash state cannot desync.
 func (d *Direction) ReadFrame(reader io.Reader, dst []byte) ([]byte, error) {
+	if d == nil || d.released {
+		return nil, cryptography.ErrSensitiveReleased
+	}
+	if d.nonce >= math.MaxUint64-1 {
+		return nil, ErrNonceExhausted
+	}
 	var header [FrameLengthLen]byte
 	if _, err := io.ReadFull(reader, header[:]); err != nil {
 		return nil, err
@@ -59,9 +66,6 @@ func (d *Direction) ReadFrame(reader io.Reader, dst []byte) ([]byte, error) {
 	}
 	if len(dst) < frameLen-FrameTagLen {
 		return nil, wire.ErrShortBuffer
-	}
-	if d.nonce >= math.MaxUint64-1 {
-		return nil, ErrNonceExhausted
 	}
 	frame, ok := packet.Acquire(0, frameLen)
 	if !ok {

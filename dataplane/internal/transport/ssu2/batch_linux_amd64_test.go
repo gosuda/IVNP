@@ -45,3 +45,21 @@ func TestNormalizeReadBatchUpdatesTrailingPacketsAfterTruncation(t *testing.T) {
 		t.Fatalf("trailing packet was stale: %#v", packets[1])
 	}
 }
+
+func TestSockaddrAddrUnmapsIPv4MappedIPv6AndClearsZone(t *testing.T) {
+	var raw syscall.RawSockaddrAny
+	sa := (*syscall.RawSockaddrInet6)(unsafe.Pointer(&raw))
+	sa.Family = syscall.AF_INET6
+	sa.Port = bits.ReverseBytes16(4433)
+	sa.Scope_id = 7
+	sa.Addr = [16]byte{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 192, 0, 2, 10}
+
+	addr, zone, ok := sockaddrAddr(&raw)
+	if !ok {
+		t.Fatal("sockaddrAddr returned ok=false")
+	}
+	want := netip.MustParseAddrPort("192.0.2.10:4433")
+	if addr != want || !addr.Addr().Is4() || zone != 0 {
+		t.Fatalf("sockaddrAddr = (%v, zone=%d), want (%v, zone=0)", addr, zone, want)
+	}
+}

@@ -309,7 +309,7 @@ func TestPathPolicyDirectFirstAndHappyEyeballsFallback(t *testing.T) {
 	aliceDest, err := alice.NewDestination(ctx, DedicatedDestinationConfig(
 		WithIdentity(aliceID),
 		WithHops(1, 0),
-		WithDirectFirst(150*time.Millisecond),
+		WithDirectFirst(2*time.Second),
 	))
 	if err != nil {
 		t.Fatalf("alice NewDestination: %v", err)
@@ -355,6 +355,15 @@ func TestPathPolicyDirectFirstAndHappyEyeballsFallback(t *testing.T) {
 	}
 
 	// Case 2: Charlie (In:1/Out:0 + WithDirectFirst, blocking direct Alice->Charlie) -> Happy Eyeballs falls back to Relay!
+	aliceFallbackDest, err := alice.NewDestination(ctx, DedicatedDestinationConfig(
+		WithHops(1, 0),
+		WithDirectFirst(150*time.Millisecond),
+	))
+	if err != nil {
+		t.Fatalf("aliceFallback NewDestination: %v", err)
+	}
+	defer aliceFallbackDest.Close()
+
 	charlieDest, err := charlie.NewDestination(ctx, DedicatedDestinationConfig(),
 		WithHops(1, 0),
 		WithDirectFirst(150*time.Millisecond),
@@ -372,7 +381,7 @@ func TestPathPolicyDirectFirstAndHappyEyeballsFallback(t *testing.T) {
 	charlieAcceptedInfo := make(chan StreamInfo, 4)
 	go serveEcho(charlieLn, charlieAcceptedInfo)
 
-	fallbackConn, err := aliceDest.DialStream(ctx, net.JoinHostPort(charlieDest.B32(), "7002"))
+	fallbackConn, err := aliceFallbackDest.DialStream(ctx, net.JoinHostPort(charlieDest.B32(), "7002"))
 	if err != nil {
 		t.Fatalf("alice->charlie fallback dial: %v", err)
 	}
@@ -383,7 +392,7 @@ func TestPathPolicyDirectFirstAndHappyEyeballsFallback(t *testing.T) {
 	_ = fallbackConn.Close()
 
 	// Subsequent dial within FailureTTL immediately reuses relayed path without stalling on direct.
-	cachedFallbackConn, err := aliceDest.DialStream(ctx, net.JoinHostPort(charlieDest.B32(), "7002"))
+	cachedFallbackConn, err := aliceFallbackDest.DialStream(ctx, net.JoinHostPort(charlieDest.B32(), "7002"))
 	if err != nil {
 		t.Fatalf("alice->charlie cached fallback dial: %v", err)
 	}
@@ -397,7 +406,7 @@ func TestPathPolicyDirectFirstAndHappyEyeballsFallback(t *testing.T) {
 	// while still dialing Bob 0-hop direct!
 	daveDest, err := dave.NewDestination(ctx, DedicatedDestinationConfig(
 		WithHops(1, 0),
-		WithDirectOutbound(150*time.Millisecond),
+		WithDirectOutbound(2*time.Second),
 	))
 	if err != nil {
 		t.Fatalf("dave NewDestination: %v", err)

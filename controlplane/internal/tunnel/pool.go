@@ -152,6 +152,7 @@ func (p *Pool) Clear() []uint32 {
 	}
 	slices.Sort(ids)
 	clear(p.tunnels)
+	clear(p.activeOutbound)
 	p.mu.Unlock()
 	return ids
 }

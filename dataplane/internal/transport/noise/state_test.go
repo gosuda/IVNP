@@ -113,3 +113,63 @@ func TestSymmetricStateReleaseZeroizesAndRejectsUse(t *testing.T) {
 		t.Fatalf("EncryptAndHash after release = %v", err)
 	}
 }
+
+func TestSymmetricStateAliasedDstPreservesTranscriptHash(t *testing.T) {
+	// 1. Keyed DecryptAndHash with exact in-place alias dst == ciphertext.
+	sender := Initialize("Noise_XK_25519_ChaChaPoly_SHA256")
+	recvSeparate := Initialize("Noise_XK_25519_ChaChaPoly_SHA256")
+	recvAliased := Initialize("Noise_XK_25519_ChaChaPoly_SHA256")
+	shared := bytes.Repeat([]byte{0x5a}, 32)
+	for _, st := range []*SymmetricState{sender, recvSeparate, recvAliased} {
+		if err := st.MixKey(shared); err != nil {
+			t.Fatal(err)
+		}
+	}
+	plain := []byte("aliased-decrypt-and-hash-payload")
+	ct, err := sender.EncryptAndHash(make([]byte, len(plain)+cryptography.ChaChaTagSize), plain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotSep, err := recvSeparate.DecryptAndHash(make([]byte, len(plain)), ct)
+	if err != nil || !bytes.Equal(gotSep, plain) {
+		t.Fatalf("separate DecryptAndHash = %q, %v", gotSep, err)
+	}
+	aliasedBuf := bytes.Clone(ct)
+	gotAlias, err := recvAliased.DecryptAndHash(aliasedBuf, aliasedBuf)
+	if err != nil || !bytes.Equal(gotAlias, plain) {
+		t.Fatalf("aliased DecryptAndHash = %q, %v", gotAlias, err)
+	}
+	if recvAliased.Hash() != sender.Hash() || recvAliased.Hash() != recvSeparate.Hash() {
+		t.Fatalf("aliased keyed DecryptAndHash corrupted transcript hash: got=%x want=%x", recvAliased.Hash(), sender.Hash())
+	}
+
+	// 2. Unkeyed EncryptAndHash and DecryptAndHash with overlapping dst/src.
+	refEnc := Initialize("unkeyed-alias")
+	aliasEnc := Initialize("unkeyed-alias")
+	srcData := []byte("0123456789abcdef")
+	if _, err := refEnc.EncryptAndHash(make([]byte, len(srcData)), srcData); err != nil {
+		t.Fatal(err)
+	}
+	bufEnc := append([]byte{0xff, 0xee}, srcData...)
+	gotUnkeyedEnc, err := aliasEnc.EncryptAndHash(bufEnc[:len(srcData)], bufEnc[2:])
+	if err != nil || !bytes.Equal(gotUnkeyedEnc, srcData) {
+		t.Fatalf("unkeyed aliased EncryptAndHash = %q, %v", gotUnkeyedEnc, err)
+	}
+	if aliasEnc.Hash() != refEnc.Hash() {
+		t.Fatalf("unkeyed aliased EncryptAndHash corrupted hash: got=%x want=%x", aliasEnc.Hash(), refEnc.Hash())
+	}
+
+	refDec := Initialize("unkeyed-alias")
+	aliasDec := Initialize("unkeyed-alias")
+	if _, err := refDec.DecryptAndHash(make([]byte, len(srcData)), srcData); err != nil {
+		t.Fatal(err)
+	}
+	bufDec := append([]byte{0xff, 0xee}, srcData...)
+	gotUnkeyedDec, err := aliasDec.DecryptAndHash(bufDec[:len(srcData)], bufDec[2:])
+	if err != nil || !bytes.Equal(gotUnkeyedDec, srcData) {
+		t.Fatalf("unkeyed aliased DecryptAndHash = %q, %v", gotUnkeyedDec, err)
+	}
+	if aliasDec.Hash() != refDec.Hash() {
+		t.Fatalf("unkeyed aliased DecryptAndHash corrupted hash: got=%x want=%x", aliasDec.Hash(), refDec.Hash())
+	}
+}

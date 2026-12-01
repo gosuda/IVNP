@@ -38,6 +38,12 @@ func BidirectionalContained(left, right net.Conn, leftReader io.Reader, recoverP
 	done := make(chan result, 2)
 	copyOne := func(direction uint8, destination net.Conn, source io.Reader) {
 		var copyErr error
+		defer func() {
+			if value := recover(); value != nil {
+				copyErr = fmt.Errorf("%w: %v", ErrRecoveredPanic, value)
+			}
+			done <- result{direction: direction, err: copyErr}
+		}()
 		scratch := buffers.Get().(*buffer)
 		defer func() {
 			clear(scratch[:])
@@ -49,7 +55,6 @@ func BidirectionalContained(left, right net.Conn, leftReader io.Reader, recoverP
 					copyErr = fmt.Errorf("%w: %v", ErrRecoveredPanic, value)
 				}
 			}
-			done <- result{direction: direction, err: copyErr}
 		}()
 		_, copyErr = io.CopyBuffer(destination, source, scratch[:])
 	}

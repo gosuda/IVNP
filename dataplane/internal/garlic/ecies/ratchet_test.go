@@ -1302,3 +1302,30 @@ func TestRatchetSimultaneousNewSessionConverges(t *testing.T) {
 		checkBidirectional(t, a, b, aPeer, bPeer, now+10)
 	})
 }
+
+func TestRatchetEncryptExistingShortDstDoesNotConsumeTag(t *testing.T) {
+	a, b, aPeer, bPeer, now := ratchetPair(t)
+	defer a.ReleaseSensitive()
+	defer b.ReleaseSensitive()
+	establishRatchet(t, a, b, aPeer, bPeer, now)
+
+	payload := clove("short-dst-check")
+	// Call with undersized destination multiple times beyond TagLookahead (4).
+	// None of these calls may advance the outbound tag/key ratchet.
+	for i := range 8 {
+		if _, err := a.EncryptExisting(make([]byte, 4), bPeer, payload, RatchetOptions{}, now+uint64(i)); !errors.Is(err, cryptography.ErrDestination) {
+			t.Fatalf("EncryptExisting short dst #%d error = %v, want %v", i, err, cryptography.ErrDestination)
+		}
+	}
+	packet, err := a.EncryptExisting(make([]byte, 2048), bPeer, payload, RatchetOptions{}, now+10)
+	if err != nil {
+		t.Fatalf("EncryptExisting after short dst errors: %v", err)
+	}
+	got, err := b.Receive(make([]byte, 2048), make([]byte, 2048), packet, now+10)
+	if err != nil {
+		t.Fatalf("Receive after short dst retries failed (ratchet desynced): %v", err)
+	}
+	if string(got.Payload) != string(payload) {
+		t.Fatalf("Receive payload = %q, want %q", got.Payload, payload)
+	}
+}

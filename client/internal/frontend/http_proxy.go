@@ -243,6 +243,8 @@ func (p *HTTPProxy) forwardDirectRequest(w http.ResponseWriter, request *http.Re
 		return
 	}
 	defer outbound.Close()
+	stop := context.AfterFunc(p.server.runningContext(), func() { _ = outbound.Close() })
+	defer stop()
 
 	if request.Method == http.MethodConnect {
 		p.relayDirectConnect(w, request, outbound)
@@ -258,6 +260,8 @@ func (p *HTTPProxy) forwardOutproxyRequest(w http.ResponseWriter, request *http.
 		return
 	}
 	defer outbound.Close()
+	stop := context.AfterFunc(p.server.runningContext(), func() { _ = outbound.Close() })
+	defer stop()
 	p.exchangeHTTP(w, request, outbound, true)
 }
 
@@ -268,6 +272,8 @@ func (p *HTTPProxy) forwardOutproxyConnect(w http.ResponseWriter, request *http.
 		return
 	}
 	defer outbound.Close()
+	stop := context.AfterFunc(p.server.runningContext(), func() { _ = outbound.Close() })
+	defer stop()
 	if err = outbound.SetDeadline(time.Now().Add(p.config.ReadTimeout)); err != nil {
 		rejectHTTP(w, request, "I2P outproxy unavailable", http.StatusBadGateway)
 		return

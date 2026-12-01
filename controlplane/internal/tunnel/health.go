@@ -399,6 +399,7 @@ func (h *Health) expireActive(ctx context.Context) (expired int, err error) {
 		}
 	}
 	h.mu.Unlock()
+	var result error
 	for index := range failed {
 		expired++
 		if h.passedTraffic(failed[index]) {
@@ -408,11 +409,11 @@ func (h *Health) expireActive(ctx context.Context) (expired int, err error) {
 			}
 			continue
 		}
-		if err = h.fail(ctx, failed[index]); err != nil {
-			return expired, err
+		if failErr := h.fail(ctx, failed[index]); failErr != nil {
+			result = errors.Join(result, failErr)
 		}
 	}
-	return expired, nil
+	return expired, result
 }
 
 func (h *Health) passedTraffic(probe pendingProbe) bool {

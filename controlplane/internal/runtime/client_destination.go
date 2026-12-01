@@ -148,20 +148,17 @@ func (d *Controller) createClientDestination(ctx context.Context, spec destinati
 	var durable *state.SecureStateEncryptedLeaseSetPolicy
 	if policy.Kind != DestinationPublicLS2 {
 		durable = policy.durable()
-		defer func() {
-			if durable != nil {
-				clear(durable.Secret)
-			}
-		}()
+		defer releaseEncryptedLeaseSetPolicy(durable)
 	}
 
-	runtime, err := d.destinationFactory.create(name, local, durable, remotePolicies, spec.Policy.CryptoTypes, spec.Tunnels, spec.Bandwidth, spec.Policy.DialOnly, spec.RoutePolicy, attach)
+	runtime, err := d.destinationFactory.create(name, local, durable, remotePolicies, spec.Policy.CryptoTypes, spec.Tunnels, spec.Bandwidth, spec.Policy.DialOnly, spec.RoutePolicy, attach, d.removeClientRuntime)
 	if err != nil {
 		return nil, err
 	}
-	runtime.onRelease = d.removeClientRuntime
 	d.clientRuntimesMu.Lock()
-	d.clientRuntimes = append(d.clientRuntimes, runtime)
+	if runtime.active() {
+		d.clientRuntimes = append(d.clientRuntimes, runtime)
+	}
 	d.clientRuntimesMu.Unlock()
 	d.requestDestinationMaintenance(runtime)
 	return &clientDestinationEndpoint{runtime: runtime, wake: d.requestDestinationMaintenance}, nil

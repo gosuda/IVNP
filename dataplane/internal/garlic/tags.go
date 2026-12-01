@@ -31,6 +31,7 @@ func (s *TagStore) Put(tag, key []byte, expires uint64) bool {
 		return false
 	}
 	var id, sessionKey [32]byte
+	defer clear(sessionKey[:])
 	copy(id[:], tag)
 	copy(sessionKey[:], key)
 	s.mu.Lock()
@@ -38,18 +39,24 @@ func (s *TagStore) Put(tag, key []byte, expires uint64) bool {
 	if s.tags == nil {
 		s.tags = make(map[[32]byte]tagEntry)
 	}
-	if len(s.tags) == s.max {
-		var oldest [32]byte
-		var deadline uint64 = ^uint64(0)
-		for candidate, entry := range s.tags {
-			if entry.expires < deadline {
-				oldest, deadline = candidate, entry.expires
+	if _, exists := s.tags[id]; !exists {
+		for len(s.tags) >= s.max {
+			var oldest [32]byte
+			var deadline uint64
+			found := false
+			for candidate, entry := range s.tags {
+				if !found || entry.expires < deadline {
+					oldest, deadline, found = candidate, entry.expires, true
+				}
 			}
+			if !found {
+				break
+			}
+			entry := s.tags[oldest]
+			clear(entry.key[:])
+			s.tags[oldest] = entry
+			delete(s.tags, oldest)
 		}
-		entry := s.tags[oldest]
-		clear(entry.key[:])
-		s.tags[oldest] = entry
-		delete(s.tags, oldest)
 	}
 	s.tags[id] = tagEntry{key: sessionKey, expires: expires}
 	return true

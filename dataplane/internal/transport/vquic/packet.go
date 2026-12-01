@@ -89,7 +89,10 @@ func ReadVarInt(src []byte) (value uint64, consumed int, err error) {
 // BuildLongHeaderPacket encodes, encrypts, and header-protects one RFC 9000
 // Initial or Handshake Long Header packet.
 func BuildLongHeaderPacket(pktType uint8, dcid, scid, token []byte, pn uint64, payload []byte, cipher *PacketCipher, minDatagramLen int) ([]byte, error) {
-	if cipher == nil || len(dcid) > 20 || len(scid) > 20 {
+	if cipher == nil || cipher.aead == nil {
+		return nil, ErrClosed
+	}
+	if len(dcid) > 20 || len(scid) > 20 {
 		return nil, ErrMalformedPacket
 	}
 	firstByte := byte(0xc0 | ((pktType & 0x03) << 4) | (defaultPNLenBytes - 1))
@@ -169,8 +172,8 @@ func PeekLongHeader(datagram []byte) (pktType uint8, version uint32, dcid, scid 
 // the leading Long Header packet in datagram, returning total bytes consumed
 // so coalesced packets can be parsed sequentially.
 func OpenLongHeaderPacket(datagram []byte, cipher *PacketCipher) (pktType uint8, dcid, scid []byte, pn uint64, payload []byte, consumed int, err error) {
-	if cipher == nil {
-		return 0, nil, nil, 0, nil, 0, ErrMalformedPacket
+	if cipher == nil || cipher.aead == nil {
+		return 0, nil, nil, 0, nil, 0, ErrClosed
 	}
 	var version uint32
 	var ok bool
@@ -190,7 +193,7 @@ func OpenLongHeaderPacket(datagram []byte, cipher *PacketCipher) (pktType uint8,
 		offset += n + int(tokenLen)
 	}
 	pktLen, n, vErr := ReadVarInt(datagram[offset:])
-	if vErr != nil || pktLen < 4+AEADTagLen || offset+n+int(pktLen) > len(datagram) {
+	if vErr != nil || pktLen < 4+AEADTagLen || pktLen > uint64(len(datagram)-offset-n) {
 		return 0, nil, nil, 0, nil, 0, ErrMalformedPacket
 	}
 	pnOffset := offset + n
@@ -238,7 +241,7 @@ func BuildShortHeaderPacket(dcid [ConnIDLen]byte, pn uint64, spin bool, payload 
 // 1-RTT Short Header packet directly into dst (zero heap allocations when dst
 // has sufficient capacity). pnLen must be 2 or 4.
 func BuildShortHeaderPacketTo(dst []byte, dcid [ConnIDLen]byte, pn uint64, pnLen int, spin bool, payload []byte, cipher *PacketCipher) ([]byte, error) {
-	if cipher == nil {
+	if cipher == nil || cipher.aead == nil {
 		return nil, ErrClosed
 	}
 	if pnLen != 2 && pnLen != 4 {
@@ -397,9 +400,9 @@ func ExtractCryptoData(payload []byte) ([]byte, error) {
 			}
 			payload = payload[n:]
 		case FrameCrypto:
-			_, n1, err := ReadVarInt(payload)
-			if err != nil {
-				return nil, err
+			offset, n1, err := ReadVarInt(payload)
+			if err != nil || offset != uint64(len(out)) {
+				return nil, ErrMalformedPacket
 			}
 			payload = payload[n1:]
 			length, n2, err := ReadVarInt(payload)
@@ -463,21 +466,31 @@ func AppendACKRanges(dst []byte, ackDelayMicros uint64, ranges []ACKRange) []byt
 	if len(ranges) == 0 {
 		return dst
 	}
-	count := min(len(ranges), maxACKRanges)
 	first := ranges[0]
+	if first.End < first.Start {
+		return dst
+	}
+	count := min(len(ranges), maxACKRanges)
+	usable := 1
+	prevSmallest := first.Start
+	for i := 1; i < count; i++ {
+		r := ranges[i]
+		if r.End < r.Start || prevSmallest < 2 || prevSmallest-2 < r.End {
+			break
+		}
+		usable++
+		prevSmallest = r.Start
+	}
 	firstRange := first.End - first.Start
 	dst = append(dst, FrameACK)
 	dst = AppendVarInt(dst, first.End)
 	dst = AppendVarInt(dst, ackDelayMicros>>3) // RFC 9000 default ack_delay_exponent = 3 (8 us units)
-	dst = AppendVarInt(dst, uint64(count-1))
+	dst = AppendVarInt(dst, uint64(usable-1))
 	dst = AppendVarInt(dst, firstRange)
-	prevSmallest := first.Start
-	for i := 1; i < count; i++ {
+	prevSmallest = first.Start
+	for i := 1; i < usable; i++ {
 		r := ranges[i]
-		if prevSmallest < r.End+2 {
-			break
-		}
-		gap := prevSmallest - r.End - 2
+		gap := prevSmallest - 2 - r.End
 		rlen := r.End - r.Start
 		dst = AppendVarInt(dst, gap)
 		dst = AppendVarInt(dst, rlen)

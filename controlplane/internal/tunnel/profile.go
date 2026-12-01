@@ -157,7 +157,7 @@ func (p *PeerProfiles) RecordTransportSuccess(peer foundation.Hash, now uint64) 
 	}
 	state := p.transport[peer]
 	state.failures = 0
-	state.lastSuccess = now
+	state.lastSuccess = max(state.lastSuccess, now)
 	p.transport[peer] = state
 	p.mu.Unlock()
 }
@@ -259,7 +259,7 @@ func (p *PeerProfiles) eligibleAt(peer foundation.Hash, now uint64, ignoreTransp
 	p.mu.RLock()
 	transport := p.transport[peer]
 	state, ok := p.peers[peer]
-	if !ignoreTransport && transport.lastFailure > transport.lastSuccess {
+	if !ignoreTransport && transport.failures > 0 && transport.lastFailure > transport.lastSuccess {
 		delay := profileTransportBaseDelay << min(transport.failures-1, 5)
 		delay = min(delay, profileTransportMaxDelay)
 		if now < transport.lastFailure || now-transport.lastFailure < delay {

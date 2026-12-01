@@ -207,3 +207,35 @@ func TestLocalRouterInfoRejectsInvalidIdentityAndContacts(t *testing.T) {
 		t.Fatalf("unsorted options error = %v, want ivnp.ErrUnsortedMapping", err)
 	}
 }
+
+func TestLocalRouterInfoRejectsSignAndPublishAfterReleaseSensitive(t *testing.T) {
+	local, err := foundation.GenerateLocalRouterAddress()
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner, err := NewLocalRouterInfo(LocalRouterInfoConfig{Local: local})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = owner.Publish(100); err != nil {
+		t.Fatal(err)
+	}
+	if sig := owner.Sign([]byte("before release")); len(sig) == 0 {
+		t.Fatal("Sign before release returned empty signature")
+	}
+
+	owner.ReleaseSensitive()
+
+	if sig := owner.Sign([]byte("after release")); sig != nil {
+		t.Fatalf("Sign after ReleaseSensitive returned %d bytes, want nil", len(sig))
+	}
+	if _, err = owner.Publish(200); !errors.Is(err, ErrLocalRouterReleased) {
+		t.Fatalf("Publish after ReleaseSensitive = %v, want ErrLocalRouterReleased", err)
+	}
+	if err = owner.ReplaceContacts(RouterInfoContacts{}); !errors.Is(err, ErrLocalRouterReleased) {
+		t.Fatalf("ReplaceContacts after ReleaseSensitive = %v, want ErrLocalRouterReleased", err)
+	}
+	if _, err = owner.ReplaceContactsAndPublish(RouterInfoContacts{}, 300); !errors.Is(err, ErrLocalRouterReleased) {
+		t.Fatalf("ReplaceContactsAndPublish after ReleaseSensitive = %v, want ErrLocalRouterReleased", err)
+	}
+}

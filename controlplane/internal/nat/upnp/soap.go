@@ -142,10 +142,10 @@ func (c *Client) callResponse(ctx context.Context, gateway Gateway, action strin
 	if err != nil {
 		return fmt.Errorf("upnp: %s request: %w", action, err)
 	}
-	defer response.Body.Close()
-	if response.Body == nil {
+	if response == nil || response.Body == nil {
 		return fmt.Errorf("upnp: %s response has no body", action)
 	}
+	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
 		fault, faultErr := parseSOAPFault(io.LimitReader(response.Body, 1<<20))
 		if faultErr == nil {

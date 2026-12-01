@@ -1,9 +1,11 @@
 package netdb
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"log/slog"
+	"sync"
 
 	"gosuda.org/ivnp/foundation"
 )
@@ -34,7 +36,9 @@ type RouterInfoPublisherConfig struct {
 type RouterInfoPublisher struct {
 	local     RouterInfoSource
 	confirmed *confirmedPublication
-	last      []byte
+	mu        sync.Mutex
+	// +checklocks:mu
+	last []byte
 }
 
 func NewRouterInfoPublisher(config RouterInfoPublisherConfig) (*RouterInfoPublisher, error) {
@@ -52,21 +56,31 @@ func NewRouterInfoPublisher(config RouterInfoPublisherConfig) (*RouterInfoPublis
 	return &RouterInfoPublisher{local: config.Local, confirmed: newConfirmedPublication(config.Database, config.Sender, config.ReplyPath, config.Registry, config.Now, config.Random, config.Local.Hash(), foundation.I2NPStoreRouterInfo, config.PreferredTargets, limit, config.Logger)}, nil
 }
 
-// Maintain snapshots a pre-signed RouterInfo generation and sends/advances the
-// confirmed K-way floodfill publication state.
-func (p *RouterInfoPublisher) Maintain(ctx context.Context) (int, error) {
+func (p *RouterInfoPublisher) syncSnapshot() (bool, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	info := p.local.Snapshot()
-	if len(info.Bytes()) == 0 {
-		return 0, nil
-	}
 	raw := info.Bytes()
-	if string(p.last) != string(raw) {
+	if len(raw) == 0 {
+		return false, nil
+	}
+	if !bytes.Equal(p.last, raw) {
 		compressed, err := foundation.NetworkDatabaseCompressRouterInfo(raw)
 		if err != nil {
-			return 0, err
+			return false, err
 		}
 		p.last = append(p.last[:0], raw...)
 		p.confirmed.replace(compressed)
+	}
+	return true, nil
+}
+
+// Maintain snapshots a pre-signed RouterInfo generation and sends/advances the
+// confirmed K-way floodfill publication state.
+func (p *RouterInfoPublisher) Maintain(ctx context.Context) (int, error) {
+	ready, err := p.syncSnapshot()
+	if err != nil || !ready {
+		return 0, err
 	}
 	return p.confirmed.maintain(ctx, false)
 }
@@ -74,18 +88,9 @@ func (p *RouterInfoPublisher) Maintain(ctx context.Context) (int, error) {
 // Publish forces another confirmed-publication scheduling pass for the current
 // immutable signed generation; it never signs or mutates LocalRouterInfo.
 func (p *RouterInfoPublisher) Publish(ctx context.Context) (int, error) {
-	info := p.local.Snapshot()
-	if len(info.Bytes()) == 0 {
-		return 0, nil
-	}
-	raw := info.Bytes()
-	if string(p.last) != string(raw) {
-		compressed, err := foundation.NetworkDatabaseCompressRouterInfo(raw)
-		if err != nil {
-			return 0, err
-		}
-		p.last = append(p.last[:0], raw...)
-		p.confirmed.replace(compressed)
+	ready, err := p.syncSnapshot()
+	if err != nil || !ready {
+		return 0, err
 	}
 	return p.confirmed.maintain(ctx, true)
 }

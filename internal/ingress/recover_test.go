@@ -38,3 +38,14 @@ func TestRecoverContainsReporterPanic(t *testing.T) {
 		t.Fatalf("recovered error = %v", err)
 	}
 }
+
+func TestRecoverReportsPanicWhenErrPointerNil(t *testing.T) {
+	reporter := new(testReporter)
+	func() {
+		defer Recover(nil, reporter, BoundarySAMWorker, nil)
+		panic("nil errp fault")
+	}()
+	if len(reporter.reports) != 1 || reporter.reports[0].Boundary != BoundarySAMWorker || reporter.reports[0].ValueType != "string" {
+		t.Fatalf("reports = %#v, want 1 report for BoundarySAMWorker", reporter.reports)
+	}
+}

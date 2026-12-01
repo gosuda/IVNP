@@ -59,6 +59,9 @@ func (m *SSU2Manager) expireIntroductions(now time.Time) {
 	}
 	for nonce, deferred := range m.deferredRelayIntros {
 		if !now.Before(deferred.expires) {
+			if deferred.timer != nil {
+				deferred.timer.Stop()
+			}
 			delete(m.deferredRelayIntros, nonce)
 		}
 	}
@@ -415,28 +418,35 @@ func (m *SSU2Manager) deferRelayIntro(bob *ssu2TransportSession, intro dataplane
 		m.mu.Unlock()
 		return false
 	}
-	if _, exists := m.deferredRelayIntros[intro.Request.Nonce]; exists {
+	nonce := intro.Request.Nonce
+	if _, exists := m.deferredRelayIntros[nonce]; exists {
 		m.mu.Unlock()
 		return true
 	}
-	m.deferredRelayIntros[intro.Request.Nonce] = ssu2DeferredRelayIntro{
+	timer := time.AfterFunc(20*time.Millisecond, func() {
+		m.mu.Lock()
+		deferred, exists := m.deferredRelayIntros[nonce]
+		if exists {
+			delete(m.deferredRelayIntros, nonce)
+		}
+		run := exists && m.runningLocked()
+		if run {
+			m.wg.Add(1)
+		}
+		m.mu.Unlock()
+		if run {
+			defer m.wg.Done()
+			m.handleRelayIntroAttempt(deferred.bob, deferred.intro, deferred.attempt+1)
+		}
+	})
+	m.deferredRelayIntros[nonce] = ssu2DeferredRelayIntro{
 		bob:     bob,
 		intro:   intro,
 		attempt: attempt,
 		expires: m.nowLocked().Add(m.timeout),
+		timer:   timer,
 	}
 	m.mu.Unlock()
-	time.AfterFunc(20*time.Millisecond, func() {
-		m.mu.Lock()
-		deferred, exists := m.deferredRelayIntros[intro.Request.Nonce]
-		if exists {
-			delete(m.deferredRelayIntros, intro.Request.Nonce)
-		}
-		m.mu.Unlock()
-		if exists {
-			m.handleRelayIntroAttempt(deferred.bob, deferred.intro, deferred.attempt+1)
-		}
-	})
 	return true
 }
 
@@ -496,7 +506,7 @@ func (m *SSU2Manager) acceptRelayResponse(response dataplanessu2.RelayResponse, 
 	}
 	if m.admitPeer != nil {
 		request := PeerAdmission{Peer: relay.target, RouterInfo: targetInfo, Transport: PeerTransportSSU2, RemoteAddr: udpAddressFromAddrPort(response.Endpoint)}
-		if admitErr := runPeerAdmission(m.ctx, m.admitPeer, m.reporter, ingress.BoundarySSU2Packet, request); admitErr != nil {
+		if admitErr := runPeerAdmission(m.currentContext(), m.admitPeer, m.reporter, ingress.BoundarySSU2Packet, request); admitErr != nil {
 			m.mu.Lock()
 			m.finishRelayRequestLocked(response.Nonce, relay, admitErr)
 			m.mu.Unlock()

@@ -18,16 +18,19 @@ func EncryptNew(dst []byte, recipient cryptography.ElGamalPublicKey, payload, de
 		return nil, sessionKey, ErrSession
 	}
 	var block [newSessionBlockSize]byte
+	defer clear(block[:])
 	if _, err = rand.Read(block[:]); err != nil {
 		return nil, sessionKey, err
 	}
 	copy(sessionKey[:], block[:len(sessionKey)])
 	if _, err = cryptography.EncryptElGamal(dst[:cryptography.ElGamalCiphertextSize], recipient, block[:]); err != nil {
-		return nil, sessionKey, err
+		clear(sessionKey[:])
+		return nil, [32]byte{}, err
 	}
 	body, err := encryptSessionBody(dst[cryptography.ElGamalCiphertextSize:], block[32:64], sessionKey[:], payload, deliveredTags)
 	if err != nil {
-		return nil, sessionKey, err
+		clear(sessionKey[:])
+		return nil, [32]byte{}, err
 	}
 	return dst[:cryptography.ElGamalCiphertextSize+len(body)], sessionKey, nil
 }
@@ -40,22 +43,23 @@ func ReceiveNew(dst, packet []byte, private cryptography.ElGamalPrivateKey) (pay
 		return nil, nil, sessionKey, ErrSession
 	}
 	var block [newSessionBlockSize]byte
+	defer clear(block[:])
 	if _, err = cryptography.DecryptElGamal(block[:], private, packet[:cryptography.ElGamalCiphertextSize]); err != nil {
 		return nil, nil, sessionKey, err
 	}
 	copy(sessionKey[:], block[:len(sessionKey)])
 	var replacement [32]byte
+	defer clear(replacement[:])
 	var replaceKey bool
 	payload, deliveredTags, replacement, replaceKey, err = decryptExisting(dst, block[32:64], sessionKey[:], packet[cryptography.ElGamalCiphertextSize:])
 	if err != nil {
-		clear(replacement[:])
+		clear(sessionKey[:])
 		return nil, nil, [32]byte{}, err
 	}
 	if replaceKey {
 		clear(sessionKey[:])
 		sessionKey = replacement
 	}
-	clear(replacement[:])
 	return payload, deliveredTags, sessionKey, nil
 }
 

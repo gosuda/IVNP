@@ -66,9 +66,11 @@ func TestNativeSendRejectsMissingSessionWithoutSetup(t *testing.T) {
 		local, static, intro := newSSU2TestLocal(t, conn.LocalAddr().String())
 		peers := new(blockedTransportPeers)
 		ntcp := newConfiguredNTCP2Manager(t, peers)
+		ntcp.mu.Lock()
 		ntcp.started = true
 		ntcp.ctx = t.Context()
 		ntcp.bindings = TransportBindings{Clock: WallClock{}}
+		ntcp.mu.Unlock()
 
 		ssu, err := NewSSU2Manager(SSU2ManagerConfig{
 			NetworkID:     2,

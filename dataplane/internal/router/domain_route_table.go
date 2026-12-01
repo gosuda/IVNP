@@ -29,6 +29,7 @@ type DomainRouteTableConfig struct {
 }
 
 type domainRouteSlot struct {
+	remote  foundation.Hash
 	network string
 	exec    *PreparedRouteSender
 	active  sync.WaitGroup
@@ -36,8 +37,9 @@ type domainRouteSlot struct {
 	drained chan struct{}
 }
 
-func newDomainRouteSlot(network string, exec *PreparedRouteSender) *domainRouteSlot {
+func newDomainRouteSlot(remote foundation.Hash, network string, exec *PreparedRouteSender) *domainRouteSlot {
 	return &domainRouteSlot{
+		remote:  remote,
 		network: network,
 		exec:    exec,
 		drained: make(chan struct{}),
@@ -74,6 +76,10 @@ type DomainRouteTable struct {
 	closed bool
 	// +checklocks:mu
 	remotes map[foundation.Hash]*domainRemoteEntry
+	// +checklocks:mu
+	retiring map[*domainRouteSlot]struct{}
+	// +checklocks:mu
+	retiredNetworks map[string]struct{}
 }
 
 var _ dataplanestreamingtunnel.TunnelSender = (*DomainRouteTable)(nil)
@@ -85,9 +91,11 @@ func NewDomainRouteTable(config DomainRouteTableConfig) *DomainRouteTable {
 		maxRemotes = defaultDomainRouteMaxRemotes
 	}
 	return &DomainRouteTable{
-		maxRemotes:    maxRemotes,
-		onSendFailure: config.OnSendFailure,
-		remotes:       make(map[foundation.Hash]*domainRemoteEntry, min(maxRemotes, 64)),
+		maxRemotes:      maxRemotes,
+		onSendFailure:   config.OnSendFailure,
+		remotes:         make(map[foundation.Hash]*domainRemoteEntry, min(maxRemotes, 64)),
+		retiring:        make(map[*domainRouteSlot]struct{}),
+		retiredNetworks: make(map[string]struct{}),
 	}
 }
 
@@ -102,6 +110,10 @@ func (t *DomainRouteTable) InstallSlot(remote foundation.Hash, network string, e
 	var toDrain []*domainRouteSlot
 	t.mu.Lock()
 	if t.closed {
+		t.mu.Unlock()
+		return false
+	}
+	if _, retired := t.retiredNetworks[network]; retired {
 		t.mu.Unlock()
 		return false
 	}
@@ -123,21 +135,18 @@ func (t *DomainRouteTable) InstallSlot(remote foundation.Hash, network string, e
 				entry.activeNetwork = network
 			}
 			t.mu.Unlock()
-			for _, slot := range toDrain {
-				slot.drain()
-			}
+			t.drainRetiringSlots(toDrain)
 			return true
 		}
+		t.retiring[prev] = struct{}{}
 		toDrain = append(toDrain, prev)
 	}
-	entry.slots[network] = newDomainRouteSlot(network, exec)
+	entry.slots[network] = newDomainRouteSlot(remote, network, exec)
 	if makeActive || entry.activeNetwork == "" {
 		entry.activeNetwork = network
 	}
 	t.mu.Unlock()
-	for _, slot := range toDrain {
-		slot.drain()
-	}
+	t.drainRetiringSlots(toDrain)
 	return true
 }
 
@@ -191,11 +200,11 @@ func (t *DomainRouteTable) RetireRemoteSlot(remote foundation.Hash, network stri
 	if t == nil || remote == (foundation.Hash{}) || network == "" {
 		return
 	}
-	var slot *domainRouteSlot
+	var toDrain []*domainRouteSlot
 	t.mu.Lock()
 	if entry := t.remotes[remote]; entry != nil {
 		if existing, ok := entry.slots[network]; ok {
-			slot = existing
+			t.retiring[existing] = struct{}{}
 			delete(entry.slots, network)
 			if entry.activeNetwork == network {
 				entry.activeNetwork = pickFallbackSlotNetwork(entry.slots)
@@ -205,10 +214,13 @@ func (t *DomainRouteTable) RetireRemoteSlot(remote foundation.Hash, network stri
 			}
 		}
 	}
-	t.mu.Unlock()
-	if slot != nil {
-		slot.drain()
+	for slot := range t.retiring {
+		if slot.remote == remote && slot.network == network {
+			toDrain = append(toDrain, slot)
+		}
 	}
+	t.mu.Unlock()
+	t.drainRetiringSlots(toDrain)
 }
 
 // RetireSlot detaches and drains every slot across all remotes pointing to
@@ -219,9 +231,10 @@ func (t *DomainRouteTable) RetireSlot(network string) {
 	}
 	var toDrain []*domainRouteSlot
 	t.mu.Lock()
+	t.retiredNetworks[network] = struct{}{}
 	for remote, entry := range t.remotes {
 		if slot, ok := entry.slots[network]; ok {
-			toDrain = append(toDrain, slot)
+			t.retiring[slot] = struct{}{}
 			delete(entry.slots, network)
 			if entry.activeNetwork == network {
 				entry.activeNetwork = pickFallbackSlotNetwork(entry.slots)
@@ -231,10 +244,13 @@ func (t *DomainRouteTable) RetireSlot(network string) {
 			}
 		}
 	}
-	t.mu.Unlock()
-	for _, slot := range toDrain {
-		slot.drain()
+	for slot := range t.retiring {
+		if slot.network == network {
+			toDrain = append(toDrain, slot)
+		}
 	}
+	t.mu.Unlock()
+	t.drainRetiringSlots(toDrain)
 }
 
 // RetireAll closes the table to new sends and drains every in-flight slot send.
@@ -249,14 +265,30 @@ func (t *DomainRouteTable) RetireAll() {
 	}
 	for remote, entry := range t.remotes {
 		for _, slot := range entry.slots {
-			toDrain = append(toDrain, slot)
+			t.retiring[slot] = struct{}{}
 		}
 		delete(t.remotes, remote)
 	}
+	for slot := range t.retiring {
+		toDrain = append(toDrain, slot)
+	}
 	t.mu.Unlock()
-	for _, slot := range toDrain {
+	t.drainRetiringSlots(toDrain)
+}
+
+// +checklocksexclude:t.mu
+func (t *DomainRouteTable) drainRetiringSlots(slots []*domainRouteSlot) {
+	if len(slots) == 0 {
+		return
+	}
+	for _, slot := range slots {
 		slot.drain()
 	}
+	t.mu.Lock()
+	for _, slot := range slots {
+		delete(t.retiring, slot)
+	}
+	t.mu.Unlock()
 }
 
 // SendTunnel forwards delivery over an already-installed PreparedRouteSender
@@ -383,6 +415,7 @@ func (t *DomainRouteTable) evictLRULocked() []*domainRouteSlot {
 	delete(t.remotes, oldest.remote)
 	drained := make([]*domainRouteSlot, 0, len(oldest.slots))
 	for _, slot := range oldest.slots {
+		t.retiring[slot] = struct{}{}
 		drained = append(drained, slot)
 	}
 	return drained

@@ -81,10 +81,11 @@ type StoreFlooder struct {
 	// +checklocks:mu
 	closed bool
 	// +checklocks:mu
-	cancel    context.CancelFunc
-	wg        sync.WaitGroup
-	recent    map[[32]byte]uint64
-	keyFloods map[foundation.Hash]storeFloodCount
+	cancel      context.CancelFunc
+	wg          sync.WaitGroup
+	cleanupOnce sync.Once
+	recent      map[[32]byte]uint64
+	keyFloods   map[foundation.Hash]storeFloodCount
 }
 
 func NewStoreFlooder(config StoreFlooderConfig) (*StoreFlooder, error) {
@@ -247,7 +248,9 @@ func (f *StoreFlooder) markNew(store foundation.I2NPDatabaseStoreMessage, now ui
 	if count.until <= now {
 		count = storeFloodCount{until: saturatingAdd(now, storeFlooderThrottleWindow)}
 	}
-	count.count++
+	if count.count < ^uint8(0) {
+		count.count++
+	}
 	f.keyFloods[store.Key] = count
 	if len(f.keyFloods) > storeFlooderRecentCapacity {
 		var oldestKey foundation.Hash
@@ -365,20 +368,26 @@ func (f *StoreFlooder) Close() error {
 		return nil
 	}
 	f.mu.Lock()
-	if f.closed {
-		f.mu.Unlock()
-		return nil
-	}
+	alreadyClosed := f.closed
 	f.closed = true
-	if f.cancel != nil {
-		f.cancel()
-	} else {
-		close(f.done)
-	}
+	cancel := f.cancel
+	started := f.start
 	f.mu.Unlock()
-	f.wg.Wait()
-	clear(f.recent)
-	clear(f.keyFloods)
+	if !alreadyClosed && cancel != nil {
+		cancel()
+	}
+	if started {
+		f.wg.Wait()
+	}
+	f.cleanupOnce.Do(func() {
+		f.drain()
+		clear(f.recent)
+		clear(f.keyFloods)
+		if !started {
+			close(f.done)
+		}
+	})
+	<-f.done
 	return nil
 }
 

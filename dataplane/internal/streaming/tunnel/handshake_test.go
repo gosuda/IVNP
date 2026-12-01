@@ -13,6 +13,7 @@ import (
 
 	dataplanestreaming "gosuda.org/ivnp/dataplane/internal/streaming"
 	"gosuda.org/ivnp/foundation"
+	"gosuda.org/ivnp/interfaces/destination"
 )
 
 type handshakeFeedbackRecorder struct {
@@ -455,8 +456,10 @@ func TestEstablishedStreamReportsRouteSilentOnConsecutiveRTOs(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer server.Close()
+		fabric.mu.Lock()
 		fabric.networks[client.localHash] = client
 		fabric.networks[server.localHash] = server
+		fabric.mu.Unlock()
 
 		listener, err := server.ListenI2P(t.Context(), ":80")
 		if err != nil {
@@ -530,8 +533,10 @@ func TestSequentialGracefulCloseDeliversFinalACK(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer server.Close()
+		fabric.mu.Lock()
 		fabric.networks[client.localHash] = client
 		fabric.networks[server.localHash] = server
+		fabric.mu.Unlock()
 
 		listener, err := server.ListenI2P(t.Context(), ":80")
 		if err != nil {
@@ -597,8 +602,10 @@ func TestBareCloseRetransmitsDoNotReportRouteSilent(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer server.Close()
+		fabric.mu.Lock()
 		fabric.networks[client.localHash] = client
 		fabric.networks[server.localHash] = server
+		fabric.mu.Unlock()
 
 		listener, err := server.ListenI2P(t.Context(), ":80")
 		if err != nil {
@@ -626,6 +633,285 @@ func TestBareCloseRetransmitsDoNotReportRouteSilent(t *testing.T) {
 		synctest.Wait()
 		if got := recorder.count(); got != 0 {
 			t.Fatalf("ReportRouteSilent calls on bare CLOSE retries = %d, want 0", got)
+		}
+	})
+}
+
+func TestTunnelNetworkCloseWithPendingAbortOnFailureDoesNotDeadlock(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		local, err := foundation.GenerateLegacyLocalDestination()
+		if err != nil {
+			t.Fatal(err)
+		}
+		sender := handshakeSendFunc(func(context.Context, Delivery) error { return nil })
+		network, err := NewTunnelNetwork(TunnelNetworkConfig{
+			Destination: local,
+			Sender:      sender,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Schedule a paced abortOnFailure request so it stays queued inside
+		// maintain()'s sendSchedule until Close() hits case <-n.done: and
+		// finishes it with net.ErrClosed outside outboundMu.
+		conn := network.newConn(101, 0, foundation.Hash{2}, foundation.Identity{}, 2, 80, true)
+		conn.mu.Lock()
+		conn.nextPaced = time.Now().Add(time.Minute)
+		conn.mu.Unlock()
+		result := network.acquireCompletion()
+		network.outbound <- sendRequest{
+			connection:     conn,
+			wire:           []byte{2},
+			ctx:            t.Context(),
+			result:         result,
+			abortOnFailure: true,
+		}
+		synctest.Wait()
+
+		if err := network.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		if got := <-result.value; !errors.Is(got, net.ErrClosed) {
+			t.Fatalf("pending request error on Close = %v, want %v", got, net.ErrClosed)
+		}
+		result.release()
+		if !conn.isDone() {
+			t.Fatal("abortOnFailure request did not abort connection on Close")
+		}
+	})
+}
+
+type lazyPathHandshakeFeedback struct {
+	TunnelSender
+	established atomic.Bool
+}
+
+func (f *lazyPathHandshakeFeedback) PrepareHandshake(context.Context, foundation.Hash) (HandshakeFeedback, error) {
+	return f, nil
+}
+
+func (f *lazyPathHandshakeFeedback) Established() { f.established.Store(true) }
+func (f *lazyPathHandshakeFeedback) NoResponse()  {}
+func (f *lazyPathHandshakeFeedback) ConnectionPath() destination.ConnectionPath {
+	if f.established.Load() {
+		return destination.ConnectionPathDirect
+	}
+	return destination.ConnectionPathUnknown
+}
+
+func TestDialLegPinnedRefreshesConnectionPathAfterEstablished(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		fabric := &streamFabric{networks: make(map[foundation.Hash]*TunnelNetwork)}
+		clientLocal, err := foundation.GenerateLegacyLocalDestination()
+		if err != nil {
+			t.Fatal(err)
+		}
+		serverLocal, err := foundation.GenerateLegacyLocalDestination()
+		if err != nil {
+			t.Fatal(err)
+		}
+		fb := &lazyPathHandshakeFeedback{TunnelSender: fabric}
+		client, err := NewTunnelNetwork(TunnelNetworkConfig{
+			Destination:       clientLocal,
+			Sender:            fabric,
+			HandshakeObserver: fb,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer client.Close()
+		server, err := NewTunnelNetwork(TunnelNetworkConfig{
+			Destination: serverLocal,
+			Sender:      fabric,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer server.Close()
+		fabric.mu.Lock()
+		fabric.networks[client.localHash] = client
+		fabric.networks[server.localHash] = server
+		fabric.mu.Unlock()
+
+		ln, err := server.ListenI2P(t.Context(), ":80")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+
+		conn, err := client.DialI2P(t.Context(), net.JoinHostPort(server.B32(), "80"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		inConn, err := ln.Accept()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer inConn.Close()
+
+		var gotPath destination.ConnectionPath
+		client.mu.RLock()
+		for _, c := range client.byID {
+			gotPath = destination.ConnectionPath(c.path.Load())
+		}
+		client.mu.RUnlock()
+		if gotPath != destination.ConnectionPathDirect {
+			t.Fatalf("connection path after Established() = %v, want %v", gotPath, destination.ConnectionPathDirect)
+		}
+	})
+}
+
+var (
+	errUnexpectedSingleLegPrepare = errors.New("unexpected single-leg PrepareHandshake")
+	errMultiLegZeroFailed         = errors.New("leg0 failed")
+	errMultiLegOneCanceled        = errors.New("leg1 canceled")
+)
+
+type multiLegTestObserver struct {
+	plan MultiLegPlan
+}
+
+func (o *multiLegTestObserver) PrepareHandshake(context.Context, foundation.Hash) (HandshakeFeedback, error) {
+	return nil, errUnexpectedSingleLegPrepare
+}
+
+func (o *multiLegTestObserver) PrepareMultiLeg(context.Context, foundation.Hash, string) (MultiLegPlan, error) {
+	return o.plan, nil
+}
+
+type multiLegTestFeedback struct {
+	send        func(context.Context, Delivery) error
+	established atomic.Int32
+	canceled    atomic.Int32
+}
+
+func (f *multiLegTestFeedback) SendTunnel(ctx context.Context, d Delivery) error {
+	return f.send(ctx, d)
+}
+func (f *multiLegTestFeedback) Established() { f.established.Add(1) }
+func (f *multiLegTestFeedback) NoResponse()  {}
+func (f *multiLegTestFeedback) Cancel()      { f.canceled.Add(1) }
+
+func TestMultiLegDialRetainsSynLeaseSendsACKAndPrefersLaunchedLeg(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		fabric := &streamFabric{networks: make(map[foundation.Hash]*TunnelNetwork)}
+		clientLocal, err := foundation.GenerateLegacyLocalDestination()
+		if err != nil {
+			t.Fatal(err)
+		}
+		serverLocal, err := foundation.GenerateLegacyLocalDestination()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var ackSent atomic.Int32
+		countingSender := handshakeSendFunc(func(ctx context.Context, d Delivery) error {
+			if pkt, err := dataplanestreaming.ParseWithLimit(d.Payload, MaxPacketSize); err == nil && pkt.Flags&FlagSynchronize == 0 {
+				ackSent.Add(1)
+			}
+			return fabric.SendTunnel(ctx, d)
+		})
+
+		// Leg 0 fails on "netA", Leg 1 stays busy reading synWire until released
+		// after SYN-ACK arrives from Leg 2 (verifying synLease stays retained
+		// across schedWG.Wait), and Leg 2 succeeds on "netA".
+		leg1Started := make(chan struct{})
+		releaseLeg1 := make(chan struct{})
+		leg0 := &multiLegTestFeedback{
+			send: func(context.Context, Delivery) error { return errMultiLegZeroFailed },
+		}
+		leg1 := &multiLegTestFeedback{
+			send: func(_ context.Context, d Delivery) error {
+				close(leg1Started)
+				<-releaseLeg1
+				// Read payload bytes after SYN-ACK has already settled the conn.
+				_ = len(d.Payload)
+				return errMultiLegOneCanceled
+			},
+		}
+		leg2 := &multiLegTestFeedback{
+			send: func(ctx context.Context, d Delivery) error {
+				<-leg1Started
+				return fabric.SendTunnel(ctx, d)
+			},
+		}
+		obs := &multiLegTestObserver{
+			plan: MultiLegPlan{
+				Legs: []MultiLegDial{
+					{Network: "netA", Feedback: leg0, After: 0},
+					{Network: "netB", Feedback: leg1, After: 0},
+					{Network: "netA", Feedback: leg2, After: 10 * time.Millisecond},
+				},
+			},
+		}
+
+		client, err := NewTunnelNetwork(TunnelNetworkConfig{
+			Destination:       clientLocal,
+			Sender:            countingSender,
+			HandshakeObserver: obs,
+			NetworkName:       "netA",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer client.Close()
+		serverSender := handshakeSendFunc(func(ctx context.Context, d Delivery) error {
+			d.InboundNetwork = "netA"
+			return fabric.SendTunnel(ctx, d)
+		})
+		server, err := NewTunnelNetwork(TunnelNetworkConfig{
+			Destination: serverLocal,
+			Sender:      serverSender,
+			NetworkName: "netA",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer server.Close()
+		fabric.mu.Lock()
+		fabric.networks[client.localHash] = client
+		fabric.networks[server.localHash] = server
+		fabric.mu.Unlock()
+
+		ln, err := server.ListenI2P(t.Context(), ":80")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+
+		dialDone := make(chan error, 1)
+		var outConn net.Conn
+		go func() {
+			var dialErr error
+			outConn, dialErr = client.DialI2P(t.Context(), net.JoinHostPort(server.B32(), "80"))
+			dialDone <- dialErr
+		}()
+
+		// Let leg0 fail, leg1 block, leg2 launch and establish SYN-ACK.
+		<-leg1Started
+		<-time.After(15 * time.Millisecond)
+		synctest.Wait()
+		// Now release leg1 so schedWG.Wait() finishes and synLease releases.
+		close(releaseLeg1)
+		if err := <-dialDone; err != nil {
+			t.Fatalf("multi-leg DialI2P: %v", err)
+		}
+		defer outConn.Close()
+		inConn, err := ln.Accept()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer inConn.Close()
+		synctest.Wait()
+
+		if leg2.established.Load() != 1 {
+			t.Fatalf("leg2 established = %d, want 1 (must pick launched && !failed leg over failed leg0)", leg2.established.Load())
+		}
+		if leg0.established.Load() != 0 || leg0.canceled.Load() != 1 {
+			t.Fatalf("failed leg0 established=%d canceled=%d, want 0/1", leg0.established.Load(), leg0.canceled.Load())
+		}
+		if ackSent.Load() == 0 {
+			t.Fatal("multi-leg DialI2P did not send post-establishment ACK")
 		}
 	})
 }

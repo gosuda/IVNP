@@ -2,7 +2,9 @@ package vquic
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
+	"encoding/binary"
 	"errors"
 	"net"
 	"net/netip"
@@ -465,5 +467,210 @@ func BenchmarkVQUICShortHeaderSeal(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+func TestVQUICAppendACKRangesPrecomputesUsableCount(t *testing.T) {
+	// Second range overlaps/is adjacent to first (prevSmallest=50 < 49+2), so only 1 range is usable.
+	ranges := []ACKRange{
+		{Start: 50, End: 60},
+		{Start: 40, End: 49},
+		{Start: 10, End: 20},
+	}
+	encoded := AppendACKRanges(nil, 800, ranges)
+	parsed, err := ParseFrames(encoded)
+	if err != nil {
+		t.Fatalf("ParseFrames failed on truncated ACK range sequence: %v", err)
+	}
+	if !parsed.HasACK || len(parsed.ACKRanges) != 1 || parsed.ACKRanges[0] != ranges[0] {
+		t.Fatalf("parsed ACKRanges = %+v, want [%+v]", parsed.ACKRanges, ranges[0])
+	}
+}
+
+func TestVQUICPacketBoundsCryptoOffsetAndWipeSafety(t *testing.T) {
+	// ExtractCryptoData rejects non-zero / non-contiguous CRYPTO offsets.
+	badOffset := AppendCryptoFrame(nil, 4, []byte("hello"))
+	if _, err := ExtractCryptoData(badOffset); !errors.Is(err, ErrMalformedPacket) {
+		t.Fatalf("ExtractCryptoData(offset=4) = %v, want ErrMalformedPacket", err)
+	}
+	gapCrypto := AppendCryptoFrame(nil, 0, []byte("ab"))
+	gapCrypto = AppendCryptoFrame(gapCrypto, 5, []byte("cd"))
+	if _, err := ExtractCryptoData(gapCrypto); !errors.Is(err, ErrMalformedPacket) {
+		t.Fatalf("ExtractCryptoData(gap) = %v, want ErrMalformedPacket", err)
+	}
+
+	// OpenLongHeaderPacket rejects huge 62-bit varint pktLen without integer overflow or panic.
+	var secret [32]byte
+	_, _ = rand.Read(secret[:])
+	aesCipher, err := NewAESPacketCipher(secret, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	chachaCipher, err := NewChaChaPacketCipher(secret, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var hugePkt []byte
+	hugePkt = append(hugePkt, 0xc1) // Initial, 2-byte PN
+	hugePkt = binary.BigEndian.AppendUint32(hugePkt, QUICVersion1)
+	hugePkt = append(hugePkt, 8)
+	hugePkt = append(hugePkt, make([]byte, 8)...)
+	hugePkt = append(hugePkt, 8)
+	hugePkt = append(hugePkt, make([]byte, 8)...)
+	hugePkt = append(hugePkt, 0)                   // tokenLen=0
+	hugePkt = AppendVarInt(hugePkt, (1<<62)-1)     // huge pktLen
+	hugePkt = append(hugePkt, make([]byte, 32)...) // trailing bytes
+	if _, _, _, _, _, _, err := OpenLongHeaderPacket(hugePkt, aesCipher); !errors.Is(err, ErrMalformedPacket) {
+		t.Fatalf("OpenLongHeaderPacket(huge pktLen) = %v, want ErrMalformedPacket", err)
+	}
+
+	// Wiped AES and ChaCha PacketCiphers must cleanly reject all operations without panicking.
+	var dcid [ConnIDLen]byte
+	for _, tc := range []struct {
+		name   string
+		cipher *PacketCipher
+	}{
+		{name: "AES", cipher: aesCipher},
+		{name: "ChaCha", cipher: chachaCipher},
+	} {
+		tc.cipher.Wipe()
+		if tc.cipher.aead != nil || tc.cipher.hpBlock != nil {
+			t.Fatalf("%s Wipe left non-nil cipher state", tc.name)
+		}
+		if _, err := tc.cipher.NextKeyPhase(); !errors.Is(err, ErrDecryptFailed) {
+			t.Fatalf("%s NextKeyPhase after Wipe = %v, want ErrDecryptFailed", tc.name, err)
+		}
+		if _, err := tc.cipher.HeaderMask([HeaderSampleBytes]byte{}); !errors.Is(err, ErrClosed) {
+			t.Fatalf("%s HeaderMask after Wipe = %v, want ErrClosed", tc.name, err)
+		}
+		if _, err := BuildLongHeaderPacket(PacketTypeInitial, dcid[:], dcid[:], nil, 0, []byte("x"), tc.cipher, 0); !errors.Is(err, ErrClosed) {
+			t.Fatalf("%s BuildLongHeaderPacket after Wipe = %v, want ErrClosed", tc.name, err)
+		}
+		if _, err := BuildShortHeaderPacketTo(nil, dcid, 0, 2, false, []byte("x"), tc.cipher); !errors.Is(err, ErrClosed) {
+			t.Fatalf("%s BuildShortHeaderPacketTo after Wipe = %v, want ErrClosed", tc.name, err)
+		}
+	}
+
+	// Handshake state Wipe must nil sensitive pointers and clear hashes.
+	serverStatic, err := veil.GenerateX25519Key()
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientHS, clientInit, err := BuildClientInitial(ClientConfig{
+		ServerStaticPublic: serverStatic.PublicKey().Bytes(),
+		NetworkID:          77,
+		SNI:                "fonts.gstatic.com",
+		LocalRouterInfo:    []byte("cli-ri"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverHS, _, _, err := AcceptClientInitial(clientInit, ServerConfig{
+		StaticPrivate:   serverStatic.Bytes(),
+		NetworkID:       77,
+		AllowedSNIs:     []string{"fonts.gstatic.com"},
+		LocalRouterInfo: []byte("srv-ri"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer serverHS.Client1RTT.Wipe()
+	defer serverHS.Server1RTT.Wipe()
+
+	clientHS.Wipe()
+	if clientHS.serverInit != nil || clientHS.eph != nil || clientHS.transcript != nil {
+		t.Fatal("ClientHandshakeState.Wipe retained references")
+	}
+	if _, _, _, _, err := clientHS.ProcessServerFlight(clientInit); !errors.Is(err, ErrHandshake) {
+		t.Fatalf("ProcessServerFlight after Wipe = %v, want ErrHandshake", err)
+	}
+
+	serverHS.Wipe()
+	if serverHS.ClientHS != nil || serverHS.serverFinHash != ([32]byte{}) {
+		t.Fatal("ServerHandshakeState.Wipe retained references or serverFinHash")
+	}
+	if _, _, err := serverHS.ProcessClientFinished(clientInit); !errors.Is(err, ErrHandshake) {
+		t.Fatalf("ProcessClientFinished after Wipe = %v, want ErrHandshake", err)
+	}
+}
+
+func TestVQUICUDPFallbackProxyEvictionWakesPacedReadLoop(t *testing.T) {
+	// Use in-memory net.Pipe upstream connections and a slow Gear-2 pacing rate
+	// so slot 1 blocks in readLoop's pacing timer, then evict slot 1 by forwarding
+	// from a second source with maxProxies=1.
+	limiter := veil.NewFallbackLimiter(veil.FallbackPolicy{
+		BurstBytes:             10,
+		SlowRateBytesPerSec:    1, // 1 B/s -> 50B reply forces multi-second pacing timer
+		HardMaxBytes:           4096,
+		MaxDuration:            30 * time.Second,
+		GlobalRateBytesPerSec:  64 << 10,
+		MaxConcurrentPerSubnet: 4,
+		MaxGlobalConcurrent:    4,
+		UDPMaxPackets:          10,
+		UDPMaxAmplification:    3,
+	}, nil)
+
+	evictedReadDone := make(chan struct{})
+	dialCount := 0
+	var peerConns []net.Conn
+	proxy := NewUDPFallbackProxyWithLimiter(1, 30*time.Second, func(context.Context, string) (net.Conn, error) {
+		c1, c2 := net.Pipe()
+		dialCount++
+		peerConns = append(peerConns, c2)
+		if dialCount == 1 {
+			go func() {
+				defer close(evictedReadDone)
+				buf := make([]byte, 256)
+				if _, err := c2.Read(buf); err == nil {
+					// Send a reply that exceeds BurstBytes (10B) to enter Gear-2 pacing timer.
+					_, _ = c2.Write(bytes.Repeat([]byte("R"), 50))
+				}
+				// Wait until eviction closes c1.
+				_, _ = c2.Read(buf)
+			}()
+		} else {
+			go func() {
+				buf := make([]byte, 256)
+				for {
+					if _, err := c2.Read(buf); err != nil {
+						return
+					}
+				}
+			}()
+		}
+		return c1, nil
+	}, limiter)
+	defer func() {
+		_ = proxy.Close()
+		for _, c := range peerConns {
+			_ = c.Close()
+		}
+	}()
+
+	src1 := netip.MustParseAddrPort("198.51.100.1:40001")
+	src2 := netip.MustParseAddrPort("198.51.100.2:40002")
+	if err := proxy.Forward(t.Context(), src1, "fallback.invalid:443", make([]byte, 100), nil); err != nil {
+		t.Fatalf("Forward(src1): %v", err)
+	}
+	if err := proxy.Forward(t.Context(), src2, "fallback.invalid:443", make([]byte, 100), nil); err != nil {
+		t.Fatalf("Forward(src2): %v", err)
+	}
+
+	select {
+	case <-evictedReadDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("evicted slot connection was not closed promptly")
+	}
+
+	closed := make(chan struct{})
+	go func() {
+		_ = proxy.Close()
+		close(closed)
+	}()
+	select {
+	case <-closed:
+	case <-time.After(3 * time.Second):
+		t.Fatal("UDPFallbackProxy.Close hung waiting for evicted slot's paced readLoop")
 	}
 }

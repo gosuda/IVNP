@@ -254,7 +254,28 @@ func (p *SNIPicker) markCooldownLocked(host string, cooldown time.Duration, now 
 	if cooldown <= 0 {
 		cooldown = defaultSNICooldown
 	}
+	p.expireCooldownsLocked(now)
+	if _, exists := p.cooldowns[host]; !exists && len(p.cooldowns) >= p.maxEntries {
+		p.evictSoonestCooldownLocked()
+	}
 	p.cooldowns[host] = now.Add(cooldown)
+}
+
+// +checklocks:p.mu
+func (p *SNIPicker) evictSoonestCooldownLocked() {
+	var soonestHost string
+	var soonestUntil time.Time
+	first := true
+	for host, until := range p.cooldowns {
+		if first || until.Before(soonestUntil) {
+			soonestHost = host
+			soonestUntil = until
+			first = false
+		}
+	}
+	if !first {
+		delete(p.cooldowns, soonestHost)
+	}
 }
 
 // +checklocks:p.mu

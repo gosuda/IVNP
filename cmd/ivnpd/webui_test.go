@@ -5,8 +5,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -74,7 +76,7 @@ func startTestWebUIServer(t *testing.T, server *WebUIServer) string {
 			t.Errorf("close WebUI: %v", closeErr)
 		}
 	})
-	return "http://" + server.listener.Addr().String()
+	return "http://" + server.Addr().String()
 }
 
 func TestWebUIAccessPolicy(t *testing.T) {
@@ -138,7 +140,9 @@ func TestReseedActionOutlivesRequest(t *testing.T) {
 			return reseedDone, nil
 		}
 		parent, cancel := context.WithCancel(context.Background())
+		server.lifecycleMu.Lock()
 		server.ctx, server.cancel = parent, cancel
+		server.lifecycleMu.Unlock()
 		defer func() {
 			cancel()
 			server.wg.Wait()
@@ -149,7 +153,7 @@ func TestReseedActionOutlivesRequest(t *testing.T) {
 		request.RemoteAddr = "127.0.0.1:42000"
 		request.Host = "localhost:7070"
 		record := httptest.NewRecorder()
-		server.wrapMiddleware(http.HandlerFunc(server.handleActionReseed)).ServeHTTP(record, request)
+		server.wrapMiddleware(server.withNode(server.handleActionReseed)).ServeHTTP(record, request)
 		requestCancel()
 		if record.Code != http.StatusAccepted {
 			t.Fatalf("POST reseed status = %d", record.Code)
@@ -1026,5 +1030,23 @@ func TestWebUISSEOutlivesServerWriteTimeout(t *testing.T) {
 	second := readFrame()
 	if !strings.Contains(second, `"sampled_at":42`) {
 		t.Fatalf("second SSE frame = %q, want sampled_at:42", second)
+	}
+}
+
+func TestWebUICloseRejectsNewReseedAction(t *testing.T) {
+	t.Parallel()
+	server := newTestWebUIServer(t, WebUIConfig{ListenAddress: "127.0.0.1:0"})
+	if err := server.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if err := server.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	var gotErr error
+	server.sampleNode(func(current *node.Subsystem) {
+		gotErr = server.startReseedAction(current)
+	})
+	if !errors.Is(gotErr, net.ErrClosed) {
+		t.Fatalf("startReseedAction after Close = %v, want %v", gotErr, net.ErrClosed)
 	}
 }

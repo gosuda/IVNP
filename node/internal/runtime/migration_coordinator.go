@@ -193,6 +193,7 @@ func NewDomainEndpoint(ctx context.Context, spec MigrationDomainSpec) (*DomainEn
 			SharedStreaming: sharedStream,
 			SharedSender:    routeTable,
 			BeforeRelease: func() {
+				coord.removeMember(memberName)
 				routeTable.RetireSlot(memberName)
 			},
 			OnPreparedRoute: func(remote foundation.Hash, exec *dataplane.RouterPreparedRouteSender) {
@@ -423,11 +424,14 @@ type MigrationCoordinator struct {
 	// +checklocks:prepMu
 	inFlight map[prepareKey]struct{}
 
-	ctx       context.Context
-	cancel    context.CancelFunc
-	startOnce sync.Once
-	stopOnce  sync.Once
-	wg        sync.WaitGroup
+	stateMu sync.Mutex
+	// +checklocks:stateMu
+	started bool
+	// +checklocks:stateMu
+	stopped bool
+	ctx     context.Context
+	cancel  context.CancelFunc
+	wg      sync.WaitGroup
 
 	// Worker-owned state (never accessed outside runWorker).
 	remotes   map[foundation.Hash]*remoteTrack
@@ -529,8 +533,18 @@ func newMigrationCoordinator(
 }
 
 func (c *MigrationCoordinator) setMembers(members map[string]controlplane.AttachedDestination) {
+	copied := make(map[string]controlplane.AttachedDestination, len(members))
+	for k, v := range members {
+		copied[k] = v
+	}
 	c.membersMu.Lock()
-	c.members = members
+	c.members = copied
+	c.membersMu.Unlock()
+}
+
+func (c *MigrationCoordinator) removeMember(network string) {
+	c.membersMu.Lock()
+	delete(c.members, network)
 	c.membersMu.Unlock()
 }
 
@@ -543,19 +557,37 @@ func (c *MigrationCoordinator) member(network string) controlplane.AttachedDesti
 
 // Start launches the coordinator's background control loop.
 func (c *MigrationCoordinator) Start() {
-	c.startOnce.Do(func() {
-		c.wg.Add(1)
-		go c.runWorker()
-	})
+	if c == nil {
+		return
+	}
+	c.stateMu.Lock()
+	if c.started || c.stopped {
+		c.stateMu.Unlock()
+		return
+	}
+	c.started = true
+	c.wg.Add(1)
+	c.stateMu.Unlock()
+	go c.runWorker()
 }
 
 // Stop cancels the coordinator and waits for its worker and all async route
 // preparations to exit.
 func (c *MigrationCoordinator) Stop() {
-	c.stopOnce.Do(func() {
+	if c == nil {
+		return
+	}
+	c.stateMu.Lock()
+	alreadyStopped := c.stopped
+	c.stopped = true
+	started := c.started
+	c.stateMu.Unlock()
+	if !alreadyStopped {
 		c.cancel()
-	})
-	c.wg.Wait()
+	}
+	if started {
+		c.wg.Wait()
+	}
 }
 
 // NotifyNetworkChange delivers an OS network-change signal without blocking.
@@ -695,7 +727,7 @@ func (c *MigrationCoordinator) PrepareInboundHandshake(ctx context.Context, remo
 		return nil, err
 	}
 	if exec := m.Execution(); exec != nil && c.routeTable != nil {
-		c.routeTable.InstallSlot(remote, inboundNetwork, exec, true)
+		c.routeTable.InstallSlot(remote, inboundNetwork, exec, false)
 	}
 	c.notifyEstablished(remote, inboundNetwork)
 	return &domainInboundFeedback{
@@ -781,7 +813,7 @@ func (f *domainInboundFeedback) ConnectionPath() destination.ConnectionPath {
 func (f *domainInboundFeedback) Established() {
 	f.inner.Established()
 	if exec := f.member.Execution(); exec != nil && f.coord.routeTable != nil {
-		f.coord.routeTable.InstallSlot(f.remote, f.network, exec, true)
+		f.coord.routeTable.InstallSlot(f.remote, f.network, exec, false)
 	}
 	f.coord.notifyEstablished(f.remote, f.network)
 }
@@ -791,9 +823,7 @@ func (f *domainInboundFeedback) NoResponse() {
 }
 
 func (f *domainInboundFeedback) Cancel() {
-	if cancelable, ok := f.inner.(dataplane.StreamingTunnelCancelableHandshakeFeedback); ok {
-		cancelable.Cancel()
-	}
+	cancelHandshakeFeedback(f.inner)
 }
 
 // domainLegFeedback prepares one member network lazily on the first SYN send
@@ -804,8 +834,10 @@ type domainLegFeedback struct {
 	network string
 	pinned  bool
 
-	mu       sync.Mutex
-	inner    dataplane.StreamingTunnelHandshakeFeedback
+	mu sync.Mutex
+	// +checklocks:mu
+	inner dataplane.StreamingTunnelHandshakeFeedback
+	// +checklocks:mu
 	canceled bool
 }
 
@@ -815,6 +847,15 @@ func newDomainLegFeedback(coord *MigrationCoordinator, remote foundation.Hash, n
 		remote:  remote,
 		network: network,
 		pinned:  pinned,
+	}
+}
+
+func cancelHandshakeFeedback(fb dataplane.StreamingTunnelHandshakeFeedback) {
+	if fb == nil {
+		return
+	}
+	if cancelable, ok := fb.(dataplane.StreamingTunnelCancelableHandshakeFeedback); ok {
+		cancelable.Cancel()
 	}
 }
 
@@ -837,22 +878,43 @@ func (f *domainLegFeedback) SendTunnel(ctx context.Context, delivery dataplane.S
 		if err != nil {
 			return err
 		}
+		var duplicate dataplane.StreamingTunnelHandshakeFeedback
+		installedNew := false
 		f.mu.Lock()
 		if f.canceled {
 			f.mu.Unlock()
-			if cancelable, ok := prepared.(dataplane.StreamingTunnelCancelableHandshakeFeedback); ok {
-				cancelable.Cancel()
-			}
+			cancelHandshakeFeedback(prepared)
 			return context.Canceled
 		}
 		if f.inner == nil {
 			f.inner = prepared
+			inner = prepared
+			installedNew = true
+		} else {
+			inner = f.inner
+			duplicate = prepared
 		}
-		inner = f.inner
 		f.mu.Unlock()
-		if exec := member.Execution(); exec != nil && f.coord.routeTable != nil {
-			f.coord.routeTable.InstallSlot(f.remote, f.network, exec, false)
+		if duplicate != nil {
+			cancelHandshakeFeedback(duplicate)
 		}
+		if installedNew {
+			f.mu.Lock()
+			canceled := f.canceled
+			f.mu.Unlock()
+			if canceled {
+				return context.Canceled
+			}
+			if exec := member.Execution(); exec != nil && f.coord.routeTable != nil {
+				f.coord.routeTable.InstallSlot(f.remote, f.network, exec, false)
+			}
+		}
+	}
+	f.mu.Lock()
+	canceled := f.canceled
+	f.mu.Unlock()
+	if canceled {
+		return context.Canceled
 	}
 	return inner.SendTunnel(ctx, delivery)
 }
@@ -878,7 +940,7 @@ func (f *domainLegFeedback) Established() {
 	}
 	if member := f.coord.member(f.network); member != nil {
 		if exec := member.Execution(); exec != nil && f.coord.routeTable != nil {
-			f.coord.routeTable.InstallSlot(f.remote, f.network, exec, !f.pinned)
+			f.coord.routeTable.InstallSlot(f.remote, f.network, exec, false)
 		}
 	}
 	if !f.pinned && f.coord.routeTable != nil {
@@ -901,11 +963,7 @@ func (f *domainLegFeedback) Cancel() {
 	inner := f.inner
 	f.inner = nil
 	f.mu.Unlock()
-	if inner != nil {
-		if cancelable, ok := inner.(dataplane.StreamingTunnelCancelableHandshakeFeedback); ok {
-			cancelable.Cancel()
-		}
-	}
+	cancelHandshakeFeedback(inner)
 }
 
 func memberDefaultConnectionPath(m controlplane.AttachedDestination) destination.ConnectionPath {
@@ -979,13 +1037,20 @@ func (c *MigrationCoordinator) handleEstablished(ev coordEstablishedEvent, now t
 	if _, ok := c.networkSet[ev.network]; !ok {
 		return
 	}
+	if now.Before(c.downUntil[ev.network]) {
+		return
+	}
 	rt := c.getOrCreateRemote(ev.remote, now)
-	rt.activeNet = ev.network
+	if rt.activeNet == "" {
+		rt.activeNet = ev.network
+		if c.routeTable != nil && c.routeTable.HasSlot(ev.remote, ev.network) {
+			c.routeTable.SetActiveNetwork(ev.remote, ev.network)
+		}
+	}
 	if nt := rt.perNet[ev.network]; nt != nil {
 		nt.unhealthy = false
 		nt.lastInbound = now
 	}
-	delete(c.downUntil, ev.network)
 	c.warmStandbys(rt, ev.remote, now, false)
 }
 
@@ -1060,6 +1125,8 @@ func (c *MigrationCoordinator) handleInbound(remote foundation.Hash, inboundNet 
 		delete(c.downUntil, inboundNet)
 		nt.unhealthy = false
 		nt.lastInbound = now
+	} else if now.Before(c.downUntil[inboundNet]) {
+		return
 	}
 	if rt.activeNet == "" {
 		rt.activeNet = inboundNet
@@ -1133,6 +1200,9 @@ func (c *MigrationCoordinator) handleFailure(ev coordFailureEvent, now time.Time
 }
 
 func (c *MigrationCoordinator) handlePrepared(ev coordPreparedEvent, now time.Time) {
+	if now.Before(c.downUntil[ev.network]) {
+		return
+	}
 	rt, ok := c.remotes[ev.remote]
 	if !ok {
 		return
@@ -1177,6 +1247,13 @@ func (c *MigrationCoordinator) handleNetworkChange(sig NetworkChangeSignal, now 
 				if nt := rt.perNet[netName]; nt != nil {
 					nt.unhealthy = true
 				}
+			}
+			if affected[rt.pendingTargetNet] {
+				rt.pendingTargetNet = ""
+				rt.pendingIsFailover = false
+			}
+			if affected[rt.pendingReturnNet] {
+				rt.pendingReturnNet = ""
 			}
 			if affected[rt.activeNet] {
 				c.warmStandbys(rt, remote, now, true)

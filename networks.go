@@ -666,6 +666,7 @@ func WithPriorityReseedURLs(urls ...string) NetworkOption {
 // reseed verification in this network context.
 func WithTrustedReseedCerts(certs ...[]byte) NetworkOption {
 	return func(c *NetworkConfig) {
+		c.Bootstrap.TrustedCerts = c.Bootstrap.TrustedCerts[:len(c.Bootstrap.TrustedCerts):len(c.Bootstrap.TrustedCerts)]
 		for _, cert := range certs {
 			c.Bootstrap.TrustedCerts = append(c.Bootstrap.TrustedCerts, append([]byte(nil), cert...))
 		}
@@ -681,6 +682,7 @@ func WithBootstrap(b BootstrapConfig) NetworkOption {
 // representing static peer membership on a network.
 func WithPeerSeeds(infos ...[]byte) NetworkOption {
 	return func(c *NetworkConfig) {
+		c.Bootstrap.RouterInfos = c.Bootstrap.RouterInfos[:len(c.Bootstrap.RouterInfos):len(c.Bootstrap.RouterInfos)]
 		for _, info := range infos {
 			c.Bootstrap.RouterInfos = append(c.Bootstrap.RouterInfos, append([]byte(nil), info...))
 		}

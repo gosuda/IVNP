@@ -185,9 +185,11 @@ func (s *Server) createSession(ctx context.Context, connection *serverConnection
 	}
 	ready, hasReadiness := endpoint.(destination.ReadyDestinationEndpoint)
 	if hasReadiness || preparationRequested {
+		_ = connection.SetReadDeadline(time.Time{})
 		readyCtx, cancel := context.WithTimeout(ctx, s.config.ReadinessTimeout)
 		err = waitReadyConnection(readyCtx, connection, sessionReadiness{server: s, endpoint: endpoint, ready: ready, target: target})
 		cancel()
+		_ = connection.SetReadDeadline(connection.commandDeadline)
 		if err != nil {
 			cleanupErr := s.destroyDestination(endpoint)
 			if errors.Is(err, net.ErrClosed) {
@@ -319,6 +321,7 @@ func watchConnection(parent context.Context, connection *serverConnection) (cont
 	stop := make(chan struct{})
 	done := make(chan struct{})
 	interrupted := make(chan struct{})
+	_ = connection.SetReadDeadline(time.Time{})
 	interrupt := context.AfterFunc(ctx, func() {
 		_ = connection.SetReadDeadline(time.Now())
 		close(interrupted)
@@ -344,12 +347,14 @@ func watchConnection(parent context.Context, connection *serverConnection) (cont
 			if err == nil {
 				continue
 			}
-			select {
-			case <-stop:
-				if timeout, ok := err.(net.Error); ok && timeout.Timeout() {
+			if timeout, ok := err.(net.Error); ok && timeout.Timeout() {
+				select {
+				case <-stop:
 					return
+				case <-ctx.Done():
+					return
+				default:
 				}
-			default:
 			}
 			cancel(net.ErrClosed)
 			return
@@ -399,9 +404,18 @@ func (s *Server) addSubsession(connection *serverConnection, cmd command) error 
 	child.datagramOverhead = datagramOverhead(protocol, root.endpoint, root.offline)
 	if err = s.addChild(child); err != nil {
 		cancel()
-		return connection.writeLine("SESSION STATUS RESULT=DUPLICATED_ID")
+		if errors.Is(err, errDuplicatedID) {
+			return connection.writeLine("SESSION STATUS RESULT=DUPLICATED_ID")
+		}
+		return connection.writeLine("SESSION STATUS RESULT=I2P_ERROR")
 	}
 	root.mu.Lock()
+	if root.ctx.Err() != nil {
+		root.mu.Unlock()
+		s.removeSession(child)
+		cancel()
+		return net.ErrClosed
+	}
 	root.children[id] = child
 	root.mu.Unlock()
 	if isDatagramStyle(style) {
@@ -653,7 +667,10 @@ func (s *Server) configurePacketTarget(connection *serverConnection, config *ses
 	if err != nil || portRaw == 0 || portText == "" {
 		return ErrProtocol
 	}
-	if s.config.UDPAddress == "" && values["HOST"] == "" {
+	if s.config.UDPAddress == "" || s.udpSocket() == nil {
+		if values["HOST"] != "" {
+			return ErrProtocol
+		}
 		// Compatibility for an explicitly TCP-only bridge: historical
 		// ivnp used PORT as the incoming I2P route selector.
 		config.listenPort = uint16(portRaw)

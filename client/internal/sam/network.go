@@ -64,6 +64,8 @@ type Network struct {
 	// +checklocks:mu
 	listener *listener
 	// +checklocks:mu
+	starting bool
+	// +checklocks:mu
 	closed bool
 	done   chan struct{}
 	// +checklocks:mu
@@ -117,16 +119,54 @@ func (n *Network) Start(ctx context.Context) error {
 	if n == nil {
 		return ErrUnavailable
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	n.mu.Lock()
-	defer n.mu.Unlock()
 	if n.closed {
+		n.mu.Unlock()
 		return ErrClosed
 	}
 	if n.control != nil {
+		n.mu.Unlock()
 		return nil
 	}
-	control, err := n.open(ctx)
+	if n.starting {
+		n.mu.Unlock()
+		return ErrUnavailable
+	}
+	n.starting = true
+	n.mu.Unlock()
+
+	clearStarting := true
+	defer func() {
+		if clearStarting {
+			n.mu.Lock()
+			n.starting = false
+			n.mu.Unlock()
+		}
+	}()
+
+	startCtx, cancelStart := context.WithCancel(ctx)
+	defer cancelStart()
+	stopClose := make(chan struct{})
+	defer close(stopClose)
+	go func() {
+		select {
+		case <-n.done:
+			cancelStart()
+		case <-stopClose:
+		}
+	}()
+
+	control, err := n.open(startCtx)
 	if err != nil {
+		n.mu.Lock()
+		closed := n.closed
+		n.mu.Unlock()
+		if closed {
+			return ErrClosed
+		}
 		return err
 	}
 	destination := n.cfg.Destination
@@ -154,26 +194,41 @@ func (n *Network) Start(ctx context.Context) error {
 	for _, key := range keys {
 		line.WriteString(" " + key + "=" + n.cfg.SessionOptions[key])
 	}
-	fields, err := control.commandContext(ctx, line.String())
+	fields, err := control.commandContext(startCtx, line.String())
 	if err != nil {
-		control.Close()
+		_ = control.Close()
+		n.mu.Lock()
+		closed := n.closed
+		n.mu.Unlock()
+		if closed {
+			return ErrClosed
+		}
 		return err
 	}
 	if fields["RESULT"] != "OK" || fields["DESTINATION"] == "" {
-		control.Close()
+		_ = control.Close()
 		return statusError("SESSION STATUS", fields)
 	}
 	privateDest := fields["DESTINATION"]
 	publicDest, addr, err := publicAddress(privateDest)
 	if err != nil {
-		control.Close()
+		_ = control.Close()
 		return err
+	}
+	n.mu.Lock()
+	n.starting = false
+	clearStarting = false
+	if n.closed {
+		n.mu.Unlock()
+		_ = control.Close()
+		return ErrClosed
 	}
 	n.control, n.privateDest, n.publicDest, n.local = control, privateDest, publicDest, addr
 	if compareVersion(control.version, [2]int{3, 2}) >= 0 {
 		n.keepaliveDone = make(chan struct{})
 		go n.keepalive(control, n.keepaliveDone)
 	}
+	n.mu.Unlock()
 	return nil
 }
 
@@ -247,6 +302,16 @@ func (n *Network) ListenI2P(ctx context.Context, address string) (net.Listener, 
 	}
 	lifetime, cancel := context.WithCancel(ctx)
 	n.mu.Lock()
+	if n.closed {
+		n.mu.Unlock()
+		cancel()
+		return nil, ErrClosed
+	}
+	if n.control == nil {
+		n.mu.Unlock()
+		cancel()
+		return nil, ErrUnavailable
+	}
 	if n.listener != nil {
 		n.mu.Unlock()
 		cancel()

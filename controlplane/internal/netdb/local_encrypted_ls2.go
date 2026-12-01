@@ -198,11 +198,11 @@ func elsDecrypt(input []byte, saltInput []byte, info string) ([]byte, error) {
 	}
 	output := make([]byte, len(input)-32)
 	var keys [44]byte
+	defer clear(keys[:])
 	if err := elsHKDF(input[:32], saltInput, info, keys[:]); err != nil {
 		return nil, err
 	}
 	err := elsStream(output, input[32:], keys[:32], keys[32:])
-	clear(keys[:])
 	if err != nil {
 		clear(output)
 		return nil, err

@@ -24,7 +24,7 @@ func (c *tunnelConn) settleMultiLegsLocked(inboundNetwork string) (HandshakeFeed
 	winIdx := -1
 	if inboundNetwork != "" {
 		for i, leg := range legs {
-			if leg.network == inboundNetwork {
+			if leg.network == inboundNetwork && leg.launched && !leg.failed {
 				winIdx = i
 				break
 			}
@@ -33,6 +33,14 @@ func (c *tunnelConn) settleMultiLegsLocked(inboundNetwork string) (HandshakeFeed
 	if winIdx < 0 {
 		for i, leg := range legs {
 			if leg.launched && !leg.failed {
+				winIdx = i
+				break
+			}
+		}
+	}
+	if winIdx < 0 && inboundNetwork != "" {
+		for i, leg := range legs {
+			if leg.network == inboundNetwork {
 				winIdx = i
 				break
 			}
@@ -286,6 +294,7 @@ func (n *TunnelNetwork) dialMultiLeg(
 	}
 	synWire, err := n.signedControl(synPacket, controlOptions{includeFrom: true, includeMax: true})
 	if err != nil {
+		cancelMultiLegPlan(plan)
 		return nil, err
 	}
 	synWire, synLease := leaseWire(synWire)
@@ -309,6 +318,10 @@ func (n *TunnelNetwork) dialMultiLeg(
 	var lastSendErrMu sync.Mutex
 	var lastSendErr error
 	var schedWG sync.WaitGroup
+	// Retain synLease across the entire schedule goroutine tree so a SYN-ACK
+	// releasing connection.synchronizeLease cannot recycle synWire while a
+	// delayed leg is still copying it in sendMultiLegSYN.
+	synLease.retain()
 	schedWG.Add(1)
 	go n.runMultiLegSchedule(
 		raceCtx, connection, target, port, synWire, legs, groups,
@@ -324,6 +337,7 @@ func (n *TunnelNetwork) dialMultiLeg(
 	}
 	raceCancel()
 	schedWG.Wait()
+	synLease.release()
 
 	connection.mu.Lock()
 	unanswered := connection.remoteID == 0
@@ -342,6 +356,12 @@ func (n *TunnelNetwork) dialMultiLeg(
 	if reset {
 		return nil, ErrTunnelReset
 	}
+	if !unanswered && !connection.isDone() {
+		if ackErr := connection.sendACK(false); ackErr != nil && !errors.Is(ackErr, ErrTunnelBackpressure) {
+			return nil, ackErr
+		}
+		return connection, nil
+	}
 	if unanswered {
 		lastSendErrMu.Lock()
 		sendErr := lastSendErr
@@ -357,5 +377,5 @@ func (n *TunnelNetwork) dialMultiLeg(
 		}
 		return nil, context.DeadlineExceeded
 	}
-	return connection, nil
+	return nil, net.ErrClosed
 }

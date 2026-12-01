@@ -99,8 +99,9 @@ type WebUIServer struct {
 
 	// Lock hierarchy:
 	//   nodeMu -> configMu -> actions.mu
+	//   nodeMu -> lifecycleMu
 	//   nodeMu -> trafficMu / history.mu
-	//   subscribersMu is independent and never held across nodeMu, configMu, or trafficMu.
+	//   subscribersMu is independent and never held across nodeMu, configMu, lifecycleMu, or trafficMu.
 	//
 	// nodeMu guards node. API handlers hold the read lock for their whole
 	// duration, so detachNode returns only after in-flight node calls finish.
@@ -109,8 +110,19 @@ type WebUIServer struct {
 	node       *node.Subsystem
 	restarting atomic.Bool
 
-	server   *http.Server
+	lifecycleMu sync.Mutex
+	// +checklocks:lifecycleMu
+	starting bool
+	// +checklocks:lifecycleMu
+	closed bool
+	// +checklocks:lifecycleMu
+	server *http.Server
+	// +checklocks:lifecycleMu
 	listener net.Listener
+	// +checklocks:lifecycleMu
+	ctx context.Context
+	// +checklocks:lifecycleMu
+	cancel context.CancelFunc
 
 	tokenHash     [32]byte
 	scriptSources string
@@ -129,9 +141,7 @@ type WebUIServer struct {
 	// +checklocks:subscribersMu
 	subscribers map[chan []byte]struct{}
 
-	ctx    context.Context
-	cancel context.CancelFunc
-	wg     sync.WaitGroup
+	wg sync.WaitGroup
 }
 
 type webUINodeContextKey struct{}
@@ -182,19 +192,27 @@ func (s *WebUIServer) SetRestartHook(hook func() error) {
 	s.restartHook = hook
 }
 
-// +checklocksexclude:s.configMu
-// +checklocksexclude:s.trafficMu
-// +checklocksexclude:s.subscribersMu
-func (s *WebUIServer) currentNode() *node.Subsystem {
-	s.nodeMu.RLock()
-	defer s.nodeMu.RUnlock()
-	return s.node
+// Addr returns the bound listener address, or nil if the server has not started.
+func (s *WebUIServer) Addr() net.Addr {
+	s.lifecycleMu.Lock()
+	defer s.lifecycleMu.Unlock()
+	if s.listener == nil {
+		return nil
+	}
+	return s.listener.Addr()
+}
+
+func (s *WebUIServer) lifecycleContext() context.Context {
+	s.lifecycleMu.Lock()
+	defer s.lifecycleMu.Unlock()
+	return s.ctx
 }
 
 // detachNode stops API access to the current node and waits for in-flight
 // node calls to finish. The caller owns closing the detached node.
 //
 // +checklocksexclude:s.configMu
+// +checklocksexclude:s.lifecycleMu
 // +checklocksexclude:s.trafficMu
 // +checklocksexclude:s.subscribersMu
 func (s *WebUIServer) detachNode() {
@@ -207,6 +225,7 @@ func (s *WebUIServer) detachNode() {
 // attachNode serves a started node and ends the restarting state.
 //
 // +checklocksexclude:s.configMu
+// +checklocksexclude:s.lifecycleMu
 // +checklocksexclude:s.trafficMu
 // +checklocksexclude:s.subscribersMu
 func (s *WebUIServer) attachNode(next *node.Subsystem) {
@@ -230,13 +249,10 @@ func (s *WebUIServer) withNode(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-// requestNode returns the node pinned by withNode. Handlers invoked without
-// withNode fall back to the current node.
+// requestNode returns the node pinned by withNode.
 func (s *WebUIServer) requestNode(r *http.Request) *node.Subsystem {
-	if pinned, ok := r.Context().Value(webUINodeContextKey{}).(*node.Subsystem); ok {
-		return pinned
-	}
-	return s.currentNode()
+	pinned, _ := r.Context().Value(webUINodeContextKey{}).(*node.Subsystem)
+	return pinned
 }
 
 // sampleNode runs sample with the current node held, skipping it while the
@@ -463,37 +479,54 @@ func hasForwardingHeaders(r *http.Request) bool {
 
 // Start opens the listener and starts the telemetry stream.
 func (s *WebUIServer) Start(parent context.Context) error {
-	if s.server != nil {
-		return errWebUIStarted
-	}
 	if parent == nil {
 		parent = context.Background()
 	}
-	s.ctx, s.cancel = context.WithCancel(parent)
 
-	listener, err := (&net.ListenConfig{}).Listen(s.ctx, "tcp", s.config.ListenAddress)
+	s.lifecycleMu.Lock()
+	if s.closed {
+		s.lifecycleMu.Unlock()
+		return net.ErrClosed
+	}
+	if s.server != nil || s.starting {
+		s.lifecycleMu.Unlock()
+		return errWebUIStarted
+	}
+	s.starting = true
+	s.lifecycleMu.Unlock()
+
+	clearStarting := true
+	defer func() {
+		if clearStarting {
+			s.lifecycleMu.Lock()
+			s.starting = false
+			s.lifecycleMu.Unlock()
+		}
+	}()
+
+	ctx, cancel := context.WithCancel(parent)
+	listener, err := (&net.ListenConfig{}).Listen(ctx, "tcp", s.config.ListenAddress)
 	if err != nil {
-		s.cancel()
+		cancel()
 		return fmt.Errorf("webui: listen %s: %w", s.config.ListenAddress, err)
 	}
-	s.listener = listener
 
 	staticFS, err := fs.Sub(webUIStaticFS, "webui/build")
 	if err != nil {
 		_ = listener.Close()
-		s.cancel()
+		cancel()
 		return fmt.Errorf("webui: static assets: %w", err)
 	}
 	indexDocument, err := fs.ReadFile(staticFS, "index.html")
 	if err != nil {
 		_ = listener.Close()
-		s.cancel()
+		cancel()
 		return fmt.Errorf("webui: read static bootstrap: %w", err)
 	}
-	s.scriptSources, err = inlineScriptCSPHashes(indexDocument)
+	scriptSources, err := inlineScriptCSPHashes(indexDocument)
 	if err != nil {
 		_ = listener.Close()
-		s.cancel()
+		cancel()
 		return fmt.Errorf("webui: secure static bootstrap: %w", err)
 	}
 
@@ -507,11 +540,11 @@ func (s *WebUIServer) Start(parent context.Context) error {
 	mux.HandleFunc("/api/tunnels", s.withNode(s.handleTunnels))
 	mux.HandleFunc("/api/netdb", s.withNode(s.handleNetDB))
 	mux.HandleFunc("/api/peers", s.withNode(s.handlePeers))
-	mux.HandleFunc("/api/peers/import", s.withNode(s.handlePeerImport))
-	mux.HandleFunc("/api/router-info", s.withNode(s.handleRouterInfo))
+	mux.HandleFunc("/api/peers/import", s.handlePeerImport)
+	mux.HandleFunc("/api/router-info", s.handleRouterInfo)
 	mux.HandleFunc("/api/destinations", s.withNode(s.handleDestinations))
 	mux.HandleFunc("/api/config", s.handleConfig)
-	mux.HandleFunc("/api/config/rollback", s.withNode(s.handleConfigRollback))
+	mux.HandleFunc("/api/config/rollback", s.handleConfigRollback)
 	mux.HandleFunc("/api/history", s.handleHistory)
 	mux.HandleFunc("/api/actions/log", s.handleActionsLog)
 	mux.HandleFunc("/api/actions/reseed", s.withNode(s.handleActionReseed))
@@ -520,7 +553,7 @@ func (s *WebUIServer) Start(parent context.Context) error {
 	mux.HandleFunc("/api/events", s.handleEvents)
 	mux.Handle("/", s.staticHandler(staticFS))
 
-	s.server = &http.Server{
+	srv := &http.Server{
 		Handler:           s.wrapMiddleware(mux),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
@@ -529,20 +562,35 @@ func (s *WebUIServer) Start(parent context.Context) error {
 		MaxHeaderBytes:    64 << 10,
 	}
 
+	s.lifecycleMu.Lock()
+	s.starting = false
+	clearStarting = false
+	if s.closed {
+		s.lifecycleMu.Unlock()
+		_ = listener.Close()
+		cancel()
+		return net.ErrClosed
+	}
+	s.scriptSources = scriptSources
+	s.ctx, s.cancel = ctx, cancel
+	s.listener = listener
+	s.server = srv
+	s.wg.Add(2)
+	s.lifecycleMu.Unlock()
+
 	s.sampleNode(func(current *node.Subsystem) {
 		now := time.Now()
 		snapshot := current.RegistrySnapshot()
 		s.sampleTraffic(now, snapshot)
 		s.recordHistory(now, snapshot)
 	})
-	s.wg.Add(2)
 	go func() {
 		defer s.wg.Done()
-		if serveErr := s.server.Serve(listener); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+		if serveErr := srv.Serve(listener); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
 			s.logger.Error("webui server stopped", "error", serveErr)
 		}
 	}()
-	go s.broadcastLoop()
+	go s.broadcastLoop(ctx)
 
 	s.logger.Info("WebUI active", "listen", listener.Addr().String(), "loopback_only", s.policy.loopback, "authenticated", s.policy.requireAuth)
 	return nil
@@ -564,8 +612,15 @@ func (s *WebUIServer) staticHandler(staticFS fs.FS) http.Handler {
 		fileServer.ServeHTTP(w, r)
 	})
 }
+
 func (s *WebUIServer) startReseedAction(current *node.Subsystem) error {
+	s.lifecycleMu.Lock()
+	if s.closed {
+		s.lifecycleMu.Unlock()
+		return net.ErrClosed
+	}
 	parent := s.ctx
+	s.lifecycleMu.Unlock()
 	if parent == nil {
 		parent = context.Background()
 	}
@@ -587,7 +642,14 @@ func (s *WebUIServer) startReseedAction(current *node.Subsystem) error {
 		cancel()
 		return errReseedNotStarted
 	}
+	s.lifecycleMu.Lock()
+	if s.closed {
+		s.lifecycleMu.Unlock()
+		cancel()
+		return net.ErrClosed
+	}
 	s.wg.Add(1)
+	s.lifecycleMu.Unlock()
 	go func() {
 		defer s.wg.Done()
 		defer cancel()
@@ -604,19 +666,24 @@ func (s *WebUIServer) Close() error {
 	if s == nil {
 		return nil
 	}
-	if s.cancel != nil {
-		s.cancel()
+	s.lifecycleMu.Lock()
+	s.closed = true
+	cancel := s.cancel
+	srv := s.server
+	s.lifecycleMu.Unlock()
+	if cancel != nil {
+		cancel()
 	}
 	var result error
-	if s.server != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		graceful := s.server.Shutdown(ctx)
-		cancel()
+	if srv != nil {
+		ctx, cancelShutdown := context.WithTimeout(context.Background(), 3*time.Second)
+		graceful := srv.Shutdown(ctx)
+		cancelShutdown()
 		if graceful != nil {
 			// Shutdown can miss a keep-alive connection racing from active to
 			// idle and block for the whole grace window. Force-close finishes
 			// the job, so only a force-close failure is a close failure.
-			result = s.server.Close()
+			result = srv.Close()
 			if result != nil {
 				result = errors.Join(graceful, result)
 			}
@@ -644,7 +711,11 @@ func (s *WebUIServer) handleHealth(w http.ResponseWriter, r *http.Request) {
 		methodNotAllowed(w, http.MethodGet)
 		return
 	}
-	if current := s.currentNode(); current != nil && current.Status().Running {
+	running := false
+	s.sampleNode(func(current *node.Subsystem) {
+		running = current.Status().Running
+	})
+	if running {
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("{\"status\":\"ok\"}\n"))
@@ -660,14 +731,16 @@ func (s *WebUIServer) handleReady(w http.ResponseWriter, r *http.Request) {
 		methodNotAllowed(w, http.MethodGet)
 		return
 	}
-	if current := s.currentNode(); current != nil {
+	ready := false
+	s.sampleNode(func(current *node.Subsystem) {
 		clientStatus, _ := current.ClientStatus(r.Context())
-		if clientStatus.Ready {
-			w.Header().Set("Content-Type", "application/json; charset=utf-8")
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte("{\"status\":\"ok\"}\n"))
-			return
-		}
+		ready = clientStatus.Ready
+	})
+	if ready {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("{\"status\":\"ok\"}\n"))
+		return
 	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(http.StatusServiceUnavailable)
@@ -938,8 +1011,8 @@ func (s *WebUIServer) handleEvents(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var serverDone <-chan struct{}
-	if s.ctx != nil {
-		serverDone = s.ctx.Done()
+	if serverCtx := s.lifecycleContext(); serverCtx != nil {
+		serverDone = serverCtx.Done()
 	}
 	for {
 		select {
@@ -972,7 +1045,7 @@ func writeSSEMetricsFrame(w http.ResponseWriter, rc *http.ResponseController, pa
 	return nil
 }
 
-func (s *WebUIServer) broadcastLoop() {
+func (s *WebUIServer) broadcastLoop(ctx context.Context) {
 	defer s.wg.Done()
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
@@ -980,7 +1053,7 @@ func (s *WebUIServer) broadcastLoop() {
 	defer historyTicker.Stop()
 	for {
 		select {
-		case <-s.ctx.Done():
+		case <-ctx.Done():
 			return
 		case now := <-ticker.C:
 			var payload []byte
@@ -1005,6 +1078,7 @@ func (s *WebUIServer) broadcastLoop() {
 
 // +checklocksexclude:s.nodeMu
 // +checklocksexclude:s.configMu
+// +checklocksexclude:s.lifecycleMu
 // +checklocksexclude:s.trafficMu
 func (s *WebUIServer) broadcast(payload []byte) {
 	s.subscribersMu.Lock()
@@ -1018,6 +1092,7 @@ func (s *WebUIServer) broadcast(payload []byte) {
 }
 
 // +checklocksexclude:s.configMu
+// +checklocksexclude:s.lifecycleMu
 // +checklocksexclude:s.subscribersMu
 func (s *WebUIServer) sampleTraffic(now time.Time, snapshot ivnpObservabilitySnapshot) {
 	s.trafficMu.Lock()

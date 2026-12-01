@@ -214,7 +214,8 @@ func (p *confirmedPublication) close() {
 	}
 	clear(p.attempts)
 	clear(p.confirmedTargets)
-	clear(p.data)
+	p.data = nil
+	p.generation++
 	p.targets = nil
 	p.mu.Unlock()
 }
@@ -279,7 +280,7 @@ func (p *confirmedPublication) maintain(ctx context.Context, force bool) (int, e
 				break
 			}
 			p.mu.Lock()
-			if p.confirmed+len(p.attempts) >= p.targetK || p.nextTarget >= len(p.targets) {
+			if len(p.data) == 0 || p.confirmed+len(p.attempts) >= p.targetK || p.nextTarget >= len(p.targets) {
 				// A snapshot that dispatched nothing (no eligible floodfill
 				// yet, or no reply path) has nothing awaiting confirmation;
 				// leave the next pass free to re-snapshot. When every send in
@@ -332,10 +333,13 @@ func (p *confirmedPublication) maintain(ctx context.Context, force bool) (int, e
 			}
 			message := foundation.I2NPMessage{Header: foundation.I2NPHeader{Type: foundation.I2NPDatabaseStore, ID: p.messageID(), Expiration: saturatingAdd(now, leaseSetPublicationEnvelopeLifetime)}, Payload: payload}
 			p.mu.Lock()
-			if p.generation == generation {
-				p.attempts[token] = publicationAttempt{token: token, target: target, sentAt: now, deadline: saturatingAdd(now, PublicationConfirmTimeout)}
-				p.dispatched++
+			if p.generation != generation {
+				p.mu.Unlock()
+				p.registry.retire(token)
+				continue
 			}
+			p.attempts[token] = publicationAttempt{token: token, target: target, sentAt: now, deadline: saturatingAdd(now, PublicationConfirmTimeout)}
+			p.dispatched++
 			p.mu.Unlock()
 			if metrics := p.database.Metrics(); metrics != nil {
 				metrics.IncPublicationAttempts()

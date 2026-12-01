@@ -426,33 +426,22 @@ func (s *PeerStore) deletePeerLocked(hash foundation.Hash) {
 	s.evictions++
 }
 
-// eachContentionGroupLocked invokes fn on every member set rec competes in:
-// one per IPv4 /16 subnet it occupies. The RouterInfo "family" option is
-// self-declared and unverified, so it does not form a contention group.
-//
-// +checklocks:s.mu
-func (s *PeerStore) eachContentionGroupLocked(rec *PeerRecord, fn func(members map[foundation.Hash]struct{})) {
-	for _, ip := range rec.IPv4 {
-		if ip.Is4() {
-			fn(s.bySubnet16[IPv4Subnet16(ip)])
-		}
-	}
-}
-
 // topsAnyContentionLocked reports whether rec belongs to at least one
 // contention group and whether it outranks every other member in at least one
 // of them. A peer that tops no group loses every claim during selection.
 //
 // +checklocks:s.mu
-// +checklocksignore
 func (s *PeerStore) topsAnyContentionLocked(rec *PeerRecord) (hasGroup, tops bool) {
-	s.eachContentionGroupLocked(rec, func(members map[foundation.Hash]struct{}) {
+	for _, ip := range rec.IPv4 {
+		if !ip.Is4() {
+			continue
+		}
 		hasGroup = true
 		if tops {
-			return
+			continue
 		}
 		top := true
-		for h := range members {
+		for h := range s.bySubnet16[IPv4Subnet16(ip)] {
 			if h == rec.Hash {
 				continue
 			}
@@ -464,7 +453,7 @@ func (s *PeerStore) topsAnyContentionLocked(rec *PeerRecord) (hasGroup, tops boo
 		if top {
 			tops = true
 		}
-	})
+	}
 	return hasGroup, tops
 }
 
@@ -472,12 +461,14 @@ func (s *PeerStore) topsAnyContentionLocked(rec *PeerRecord) (hasGroup, tops boo
 // longer top any of their own groups after rec took their claim.
 //
 // +checklocks:s.mu
-// +checklocksignore
 func (s *PeerStore) evictDominatedLocked(rec *PeerRecord) {
 	seen := make(map[foundation.Hash]struct{})
 	var evict []foundation.Hash
-	s.eachContentionGroupLocked(rec, func(members map[foundation.Hash]struct{}) {
-		for h := range members {
+	for _, ip := range rec.IPv4 {
+		if !ip.Is4() {
+			continue
+		}
+		for h := range s.bySubnet16[IPv4Subnet16(ip)] {
 			if h == rec.Hash {
 				continue
 			}
@@ -493,7 +484,7 @@ func (s *PeerStore) evictDominatedLocked(rec *PeerRecord) {
 				evict = append(evict, h)
 			}
 		}
-	})
+	}
 	for _, h := range evict {
 		s.deletePeerLocked(h)
 	}
@@ -617,13 +608,7 @@ func (s *PeerStore) Snapshot() []PeerRecord {
 }
 
 func (s *PeerStore) SaveToFile(filePath string) error {
-	s.mu.RLock()
-	records := make([]*PeerRecord, 0, len(s.peers))
-	for _, rec := range s.peers {
-		records = append(records, rec)
-	}
-	s.mu.RUnlock()
-
+	records := s.Snapshot()
 	data, err := json.Marshal(records)
 	if err != nil {
 		return err

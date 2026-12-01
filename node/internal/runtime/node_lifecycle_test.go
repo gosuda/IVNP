@@ -611,3 +611,36 @@ func TestTaintedCopyOpportunisticMasterPromotion(t *testing.T) {
 		}
 	})
 }
+
+func TestDaemonWaitBeforeStartConcurrentWithStart(t *testing.T) {
+	for range 8 {
+		cfg := nodeTestConfig(t)
+		cfg.NTCP2.Enabled = false
+		d, err := New(cfg, Options{Transport: &idleNodeTransport{}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := d.Wait(); err != nil {
+			_ = d.Close()
+			t.Fatalf("Wait before Start = %v, want nil", err)
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			<-start
+			_ = d.Wait()
+		})
+		wg.Go(func() {
+			<-start
+			_ = d.Start(ctx)
+		})
+		close(start)
+		cancel()
+		_ = d.Close()
+		wg.Wait()
+		if err := d.Wait(); err != nil {
+			t.Fatalf("final Wait = %v, want nil", err)
+		}
+	}
+}

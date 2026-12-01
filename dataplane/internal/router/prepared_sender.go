@@ -47,10 +47,11 @@ type PreparedRouteSender struct {
 	nextID      MessageIDSource
 	lifecycleMu sync.RWMutex
 	// +checklocks:lifecycleMu
-	released     bool
-	closedCh     chan struct{}
-	closeOnce    sync.Once
-	limiter      *DestinationBandwidthLimiter
+	released  bool
+	closedCh  chan struct{}
+	closeOnce sync.Once
+	limiter   *DestinationBandwidthLimiter
+	// +checklocks:lifecycleMu
 	scratch      chan *streamingSenderScratch
 	scratchSlots int
 	metrics      *observability.Registry
@@ -85,17 +86,18 @@ func NewPreparedRouteSender(config PreparedRouteSenderConfig) (*PreparedRouteSen
 		config.RouteCapacity = 64
 	}
 	slots := parallelism.CPUs()
+	scratch := make(chan *streamingSenderScratch, slots)
+	for range slots {
+		scratch <- new(streamingSenderScratch)
+	}
 	s := &PreparedRouteSender{
 		owner: config.Owner, garlic: config.Garlic, ratchet: config.Ratchet, tunnels: config.Tunnels,
 		now: config.Now, nextID: config.NextID, limiter: config.Limiter, metrics: config.Metrics, logger: config.Logger,
 		closedCh: make(chan struct{}),
-		scratch:  make(chan *streamingSenderScratch, slots), scratchSlots: slots,
+		scratch:  scratch, scratchSlots: slots,
 		routes: make(map[foundation.Hash]*preparedRouteEntry, config.RouteCapacity), probes: make(map[uint64]*preparedRouteEntry, config.RouteCapacity), routeCapacity: config.RouteCapacity, generation: 1,
 		retiring:      make(map[*preparedRouteEntry]struct{}, config.RouteCapacity),
 		replyBarriers: make(map[foundation.Hash]*RatchetReplyBarrier, config.RouteCapacity),
-	}
-	for range slots {
-		s.scratch <- new(streamingSenderScratch)
 	}
 	return s, nil
 }
@@ -322,7 +324,7 @@ func (s *PreparedRouteSender) sendTunnel(ctx context.Context, delivery dataplane
 	}
 	route := &entry.route
 	if s.limiter != nil {
-		if err := s.limiter.Wait(ctx, uint64(len(delivery.Payload))); err != nil {
+		if err := s.limiter.waitWithCancel(ctx, s.closedCh, uint64(len(delivery.Payload))); err != nil {
 			return err
 		}
 	}
@@ -333,12 +335,7 @@ func (s *PreparedRouteSender) sendTunnel(ctx context.Context, delivery dataplane
 	if err != nil {
 		return err
 	}
-	scratchHeld := true
-	defer func() {
-		if scratchHeld {
-			s.releaseScratch(scratch)
-		}
-	}()
+	defer s.releaseScratchIfHeld(&scratch)
 	var encrypted []byte
 	var sentLSGen uint64
 	if !route.Legacy {
@@ -352,8 +349,9 @@ func (s *PreparedRouteSender) sendTunnel(ctx context.Context, delivery dataplane
 			return err
 		}
 	}
-	scratchHeld = false
-	err = s.finishEncryptedSend(ctx, route, encrypted, expires, scratch)
+	heldScratch := scratch
+	scratch = nil
+	err = s.finishEncryptedSend(ctx, route, encrypted, expires, heldScratch)
 	if err == nil {
 		if sentLSGen > 0 {
 			advanceAtomicUint64(&entry.lastSentLS2Gen, sentLSGen)
@@ -533,7 +531,7 @@ func (s *PreparedRouteSender) sendRatchetReply(ctx context.Context, target found
 		return ErrUnsupportedEncryption
 	}
 	if s.limiter != nil {
-		if err := s.limiter.Wait(ctx, uint64(len(packet))); err != nil {
+		if err := s.limiter.waitWithCancel(ctx, s.closedCh, uint64(len(packet))); err != nil {
 			return err
 		}
 	}
@@ -543,9 +541,16 @@ func (s *PreparedRouteSender) sendRatchetReply(ctx context.Context, target found
 	}
 	return s.finishEncryptedSend(ctx, route, packet, min(saturatingAdd(s.now(), dataPlaneEnvelopeLifetime), route.Expires), scratch)
 }
+
+// +checklocksread:s.lifecycleMu
 func (s *PreparedRouteSender) acquireScratch(ctx context.Context) (*streamingSenderScratch, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	select {
+	case <-s.closedCh:
+		return nil, ErrDataPlaneConfig
+	default:
 	}
 	select {
 	case scratch := <-s.scratch:
@@ -553,12 +558,29 @@ func (s *PreparedRouteSender) acquireScratch(ctx context.Context) (*streamingSen
 			s.scratch <- scratch
 			return nil, err
 		}
+		select {
+		case <-s.closedCh:
+			s.scratch <- scratch
+			return nil, ErrDataPlaneConfig
+		default:
+		}
 		return scratch, nil
+	case <-s.closedCh:
+		return nil, ErrDataPlaneConfig
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
 }
 
+// +checklocksread:s.lifecycleMu
+func (s *PreparedRouteSender) releaseScratchIfHeld(scratch **streamingSenderScratch) {
+	if scratch != nil && *scratch != nil {
+		s.releaseScratch(*scratch)
+		*scratch = nil
+	}
+}
+
+// +checklocksread:s.lifecycleMu
 func (s *PreparedRouteSender) releaseScratch(scratch *streamingSenderScratch) {
 	clearStreamingSenderScratch(scratch)
 	s.scratch <- scratch
@@ -576,6 +598,7 @@ func clearStreamingSenderScratch(scratch *streamingSenderScratch) {
 	scratch.encrypted.clear()
 }
 
+// +checklocksread:s.lifecycleMu
 func (s *PreparedRouteSender) finishEncryptedSend(ctx context.Context, route *PreparedRoute, encrypted []byte, expires uint64, scratch *streamingSenderScratch) error {
 	encoded, frameLease, err := s.frameEncrypted(encrypted, expires)
 	s.releaseScratch(scratch)

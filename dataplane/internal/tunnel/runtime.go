@@ -691,13 +691,18 @@ func (r *Runtime) HandleGatewayContext(ctx context.Context, tunnelID uint32, mes
 		return err
 	}
 	outCircuit, outOK := shard.outbound[tunnelID]
-	participating := outOK && outCircuit.participating
-	if outOK && !participating {
+	if !outOK {
+		shard.mu.RUnlock()
+		return ErrCircuitNotFound
+	}
+	participating := outCircuit.participating
+	if !participating {
 		if outCircuit.zeroHop || outCircuit.owner != (foundation.Hash{}) {
 			shard.mu.RUnlock()
 			return ErrCircuitDirection
 		}
 	}
+	token := CircuitToken{id: tunnelID, generation: &outCircuit.lifetime}
 	shard.mu.RUnlock()
 	if participating && r.transitLimiter != nil {
 		frames := int64(max(1, (message.EncodedLen()+maxBlockBytes-1)/maxBlockBytes))
@@ -719,7 +724,7 @@ func (r *Runtime) HandleGatewayContext(ctx context.Context, tunnelID uint32, mes
 		return err
 	}
 	sendCtx, cancel := context.WithTimeout(ctx, forwardSendTimeout)
-	err := r.SendBlock(sendCtx, tunnelID, Block{Delivery: DeliveryLocal, Last: true, Data: frame})
+	err := r.SendBlockPrepared(sendCtx, token, Block{Delivery: DeliveryLocal, Last: true, Data: frame})
 	cancel()
 	buffer.Release()
 	if err != nil && r.logger != nil {

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"gosuda.org/ivnp/foundation"
@@ -77,8 +78,10 @@ type LookupResponder struct {
 	// +checklocks:mu
 	closed bool
 	// +checklocks:mu
-	cancel context.CancelFunc
-	wg     sync.WaitGroup
+	cancel    context.CancelFunc
+	wg        sync.WaitGroup
+	remaining atomic.Int32
+	doneOnce  sync.Once
 	// +checklocks:mu
 	err error
 }
@@ -106,6 +109,7 @@ func (r *LookupResponder) Start(parent context.Context) error {
 	ctx, cancel := context.WithCancel(parent)
 	r.started, r.cancel = true, cancel
 	workers := parallelism.Workers(cap(r.jobs))
+	r.remaining.Store(int32(workers))
 	r.wg.Add(workers)
 	for range workers {
 		go r.worker(ctx)
@@ -171,6 +175,12 @@ func (r *LookupResponder) Enqueue(lookup foundation.I2NPDatabaseLookupMessage) e
 
 func (r *LookupResponder) worker(ctx context.Context) {
 	defer r.wg.Done()
+	defer func() {
+		if r.remaining.Add(-1) == 0 {
+			r.drain()
+			r.doneOnce.Do(func() { close(r.done) })
+		}
+	}()
 	for {
 		select {
 		case <-ctx.Done():
@@ -324,26 +334,45 @@ func (r *LookupResponder) messageID() uint32 {
 	return 1
 }
 
-func (r *LookupResponder) Close() error {
-	r.mu.Lock()
-	if r.closed {
-		r.mu.Unlock()
-		return nil
-	}
-	r.closed = true
-	if r.cancel != nil {
-		r.cancel()
-	}
-	r.mu.Unlock()
-	r.wg.Wait()
+func (r *LookupResponder) drain() {
 	for {
 		select {
 		case job := <-r.jobs:
 			clearLookupJob(&job)
 		default:
-			close(r.done)
-			return nil
+			return
 		}
 	}
 }
-func (r *LookupResponder) Wait() error { <-r.done; r.mu.Lock(); defer r.mu.Unlock(); return r.err }
+
+func (r *LookupResponder) Close() error {
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	alreadyClosed := r.closed
+	r.closed = true
+	cancel := r.cancel
+	started := r.started
+	r.mu.Unlock()
+	if !alreadyClosed && cancel != nil {
+		cancel()
+	}
+	if started {
+		r.wg.Wait()
+	}
+	r.drain()
+	r.doneOnce.Do(func() { close(r.done) })
+	<-r.done
+	return nil
+}
+
+func (r *LookupResponder) Wait() error {
+	if r == nil {
+		return ErrLookupResponderClosed
+	}
+	<-r.done
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.err
+}

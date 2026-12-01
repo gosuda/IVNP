@@ -288,3 +288,24 @@ func TestRouterConfigPriorityReseedValidation(t *testing.T) {
 		t.Fatalf("negative Persistence.LockRetryInterval err = %v, want ErrInvalidConfig", err)
 	}
 }
+
+func TestRouterUnknownNetworkReturnsErrUnsupportedNetwork(t *testing.T) {
+	r, err := NewRouter(t.Context(), isolatedRouterConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = r.Close() })
+
+	if _, err := r.Metrics("missing"); !errors.Is(err, ErrUnsupportedNetwork) {
+		t.Fatalf("Metrics(missing) err = %v, want ErrUnsupportedNetwork", err)
+	}
+	if _, err := r.ExportLocalRouterInfo("missing"); !errors.Is(err, ErrUnsupportedNetwork) {
+		t.Fatalf("ExportLocalRouterInfo(missing) err = %v, want ErrUnsupportedNetwork", err)
+	}
+	if _, err := r.ImportRouterInfo(t.Context(), "missing", nil); !errors.Is(err, ErrUnsupportedNetwork) {
+		t.Fatalf("ImportRouterInfo(missing) err = %v, want ErrUnsupportedNetwork", err)
+	}
+	if err := r.WaitReadyNetwork(t.Context(), "missing"); !errors.Is(err, ErrUnsupportedNetwork) {
+		t.Fatalf("WaitReadyNetwork(missing) err = %v, want ErrUnsupportedNetwork", err)
+	}
+}

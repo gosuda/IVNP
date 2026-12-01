@@ -111,8 +111,57 @@ func TestRegistryCopySharesConcurrentState(t *testing.T) {
 
 	var zero Registry
 	zero.SetControlActive(1)
-	if got := zero.Snapshot().Control.Active; got != 1 {
-		t.Fatalf("zero-value registry active control = %d, want 1", got)
+	if got := zero.Snapshot().Control.Active; got != 0 {
+		t.Fatalf("zero-value registry active control = %d, want 0", got)
+	}
+}
+
+func TestRegistryTransportSessionsConcurrentSum(t *testing.T) {
+	registry := NewRegistry()
+	const iterations = 1000
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := range uint64(iterations) {
+			registry.SetTransportNTCP2Sessions(i + 1)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := range uint64(iterations) {
+			registry.SetTransportSSU2Sessions(i + 1)
+		}
+	}()
+	wg.Wait()
+
+	snap := registry.Snapshot().Transport
+	if snap.NTCP2Sessions != iterations || snap.SSU2Sessions != iterations || snap.Sessions != 2*iterations {
+		t.Fatalf("transport sessions = {total:%d ntcp2:%d ssu2:%d}, want {%d %d %d}",
+			snap.Sessions, snap.NTCP2Sessions, snap.SSU2Sessions, 2*iterations, iterations, iterations)
+	}
+}
+
+func TestRegistryNilAndZeroValueIsolation(t *testing.T) {
+	var nilReg *Registry
+	var zeroA, zeroB Registry
+
+	nilReg.IncLifecycleStarts()
+	nilReg.SetBootstrapStage(3)
+	nilReg.IncPublicationRouterInfoSuccesses()
+	nilReg.IncPublicationLeaseSet2Successes()
+	zeroA.IncLifecycleStarts()
+	zeroA.SetBootstrapStage(4)
+	zeroA.SetTransportNTCP2Sessions(7)
+
+	if nilReg.BootstrapStage() != 0 || nilReg.PublicationRouterInfoSuccesses() != 0 || nilReg.PublicationLeaseSet2Successes() != 0 {
+		t.Fatalf("nil registry getters returned non-zero values")
+	}
+	if zeroA.BootstrapStage() != 0 || zeroB.BootstrapStage() != 0 {
+		t.Fatalf("zero-value registries leaked bootstrap stage: a=%d b=%d", zeroA.BootstrapStage(), zeroB.BootstrapStage())
+	}
+	if zeroB.Snapshot() != (Snapshot{}) || nilReg.Snapshot() != (Snapshot{}) {
+		t.Fatalf("zero/nil snapshot non-empty: nil=%+v zeroB=%+v", nilReg.Snapshot(), zeroB.Snapshot())
 	}
 }
 

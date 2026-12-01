@@ -108,8 +108,9 @@ func (s *BuildStatistics) Snapshot(direction Direction) (successes, failures int
 		target = &s.outbound
 	}
 	v := target.Load()
-	succ := int(uint32(v >> 32))
-	fail := int(uint32(v & 0xffffffff))
-	rate := s.SuccessRateBasisPoints(direction)
-	return succ, fail, rate
+	succ := uint32(v >> 32)
+	fail := uint32(v & 0xffffffff)
+	num := uint64(succ+priorSuccesses) * BasisPointsTotal
+	den := uint64(succ + fail + priorTotal)
+	return int(succ), int(fail), int(num / den)
 }

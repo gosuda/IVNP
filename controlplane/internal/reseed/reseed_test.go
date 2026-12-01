@@ -1260,3 +1260,44 @@ func testReseedSSU2RouterInfo(t *testing.T, style, host, port, v string) foundat
 	}
 	return info
 }
+
+func TestFetchAnyReturnsErrNoRouterInfosWhenZeroAdmitted(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		local, err := foundation.GenerateLocalAddress()
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		owner, err := controlplanenetdb.NewLocalRouterInfo(controlplanenetdb.LocalRouterInfoConfig{
+			Local: local,
+			Contacts: controlplanenetdb.RouterInfoContacts{Options: []foundation.MappingEntry{
+				{Key: []byte("netId"), Value: []byte("99")},
+			}},
+		})
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		info, err := owner.Publish(1_000)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		_, _ = w.Write(zipArchiveBytes(t, "routerInfo-wrong-netid.dat", info.Bytes()))
+	}))
+	defer srv.Close()
+
+	database := controlplanenetdb.NewDatabase(foundation.Hash{}, controlplanenetdb.DefaultBucketCapacity)
+	client := Client{
+		NetworkID:        2,
+		HTTPClient:       srv.Client(),
+		allowUnsignedZIP: true,
+	}
+	result, err := client.FetchAny(t.Context(), []string{srv.URL + "/i2pseeds.su3?netid=2"}, database, 1_000)
+	if !errors.Is(err, ErrNoRouterInfos) {
+		t.Fatalf("FetchAny() error = %v (admitted=%d), want ErrNoRouterInfos", err, result.Admitted)
+	}
+	if result.Admitted != 0 {
+		t.Fatalf("FetchAny() admitted = %d, want 0", result.Admitted)
+	}
+}

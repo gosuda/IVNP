@@ -10,5 +10,6 @@ func ReceiveExisting(dst, packet []byte, tags *TagStore, now uint64) (payload, d
 	if !ok {
 		return nil, nil, ErrSession
 	}
+	defer clear(key[:])
 	return DecryptExisting(dst, packet[:32], key[:], packet[32:])
 }

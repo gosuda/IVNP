@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"reflect"
 	"sync"
 
 	"gosuda.org/ivnp/controlplane"
@@ -45,9 +46,12 @@ type EmbeddedRouter struct {
 	cancel   context.CancelFunc
 	coordMu  sync.Mutex
 	// +checklocks:coordMu
+	closed bool
+	// +checklocks:coordMu
 	coordinators map[*noderuntime.MigrationCoordinator]struct{}
 	// +checklocks:coordMu
 	domainEps map[*noderuntime.DomainEndpoint]struct{}
+	creating  sync.WaitGroup
 	once      sync.Once
 	closeErr  error
 }
@@ -173,13 +177,18 @@ func prepareSharedPortSpecs(specs []NetworkSpec) []NetworkSpec {
 			}
 			return nilMux
 		}
-		for _, pair := range pairs {
-			if pair.base == base {
-				return pair.mux
+		baseType := reflect.TypeOf(base)
+		if baseType.Comparable() {
+			for _, pair := range pairs {
+				if reflect.TypeOf(pair.base) == baseType && pair.base == base {
+					return pair.mux
+				}
 			}
 		}
 		mux := dataplane.RouterNewSharedPortMux(base)
-		pairs = append(pairs, baseMuxPair{base: base, mux: mux})
+		if baseType.Comparable() {
+			pairs = append(pairs, baseMuxPair{base: base, mux: mux})
+		}
 		return mux
 	}
 	out := make([]NetworkSpec, len(specs))
@@ -278,7 +287,7 @@ func (r *EmbeddedRouter) ExportLocalRouterInfo(network string) ([]byte, error) {
 		c = r.contexts[network]
 	}
 	if c == nil {
-		return nil, fmt.Errorf("node: unknown network %q", network)
+		return nil, fmt.Errorf("%w: %q", ErrUnknownNetwork, network)
 	}
 	return c.ExportLocalRouterInfo()
 }
@@ -310,7 +319,7 @@ func (r *EmbeddedRouter) ImportRouterInfo(ctx context.Context, network string, w
 		c = r.contexts[network]
 	}
 	if c == nil {
-		return foundation.Hash{}, fmt.Errorf("node: unknown network %q", network)
+		return foundation.Hash{}, fmt.Errorf("%w: %q", ErrUnknownNetwork, network)
 	}
 	return c.ImportRouterInfo(ctx, wire)
 }
@@ -358,7 +367,7 @@ func (r *EmbeddedRouter) MetricsSnapshot(network string) (observability.Snapshot
 		c = r.contexts[network]
 	}
 	if c == nil {
-		return observability.Snapshot{}, fmt.Errorf("node: unknown network %q", network)
+		return observability.Snapshot{}, fmt.Errorf("%w: %q", ErrUnknownNetwork, network)
 	}
 	return c.RegistrySnapshot(), nil
 }
@@ -381,7 +390,7 @@ func (r *EmbeddedRouter) WaitReadyNetwork(ctx context.Context, network string) e
 		c = r.contexts[network]
 	}
 	if c == nil {
-		return fmt.Errorf("node: unknown network %q", network)
+		return fmt.Errorf("%w: %q", ErrUnknownNetwork, network)
 	}
 	return c.WaitReady(ctx)
 }
@@ -416,7 +425,7 @@ func (r *EmbeddedRouter) NewDestinationAsyncOn(ctx context.Context, network stri
 		controller = r.contexts[network]
 	}
 	if controller == nil {
-		return nil, fmt.Errorf("node: unknown network %q", network)
+		return nil, fmt.Errorf("%w: %q", ErrUnknownNetwork, network)
 	}
 	return controller.DestinationController().CreateDestination(ctx, spec)
 }
@@ -544,6 +553,15 @@ func (r *EmbeddedRouter) NewDestinationDomainAsync(
 		}
 		controllers[netName] = c
 	}
+	r.coordMu.Lock()
+	if r.closed {
+		r.coordMu.Unlock()
+		return nil, net.ErrClosed
+	}
+	r.creating.Add(1)
+	r.coordMu.Unlock()
+	defer r.creating.Done()
+
 	var ep *noderuntime.DomainEndpoint
 	var err error
 	ep, err = noderuntime.NewDomainEndpoint(ctx, noderuntime.MigrationDomainSpec{
@@ -561,6 +579,10 @@ func (r *EmbeddedRouter) NewDestinationDomainAsync(
 		return nil, err
 	}
 	r.coordMu.Lock()
+	if r.closed {
+		r.coordMu.Unlock()
+		return nil, errors.Join(net.ErrClosed, ep.Close())
+	}
 	r.domainEps[ep] = struct{}{}
 	if coord := ep.Coordinator(); coord != nil {
 		r.coordinators[coord] = struct{}{}
@@ -569,6 +591,7 @@ func (r *EmbeddedRouter) NewDestinationDomainAsync(
 	return ep, nil
 }
 
+// +checklocksexclude:r.coordMu
 func (r *EmbeddedRouter) unregisterDomainEndpoint(ep *noderuntime.DomainEndpoint) {
 	if r == nil || ep == nil {
 		return
@@ -588,14 +611,18 @@ func (r *EmbeddedRouter) Close() error {
 	r.once.Do(func() {
 		r.cancel()
 		r.coordMu.Lock()
+		r.closed = true
 		eps := make([]*noderuntime.DomainEndpoint, 0, len(r.domainEps))
 		for ep := range r.domainEps {
 			eps = append(eps, ep)
 		}
+		clear(r.domainEps)
+		clear(r.coordinators)
 		r.coordMu.Unlock()
 		for _, ep := range eps {
 			r.closeErr = errors.Join(r.closeErr, ep.Close())
 		}
+		r.creating.Wait()
 		for _, name := range r.order {
 			controller := r.contexts[name]
 			r.closeErr = errors.Join(r.closeErr, controller.Close(), controller.Wait())

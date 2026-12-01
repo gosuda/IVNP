@@ -472,7 +472,7 @@ func (m *VTLSManager) EnsureSession(ctx context.Context, peer foundation.Hash) e
 		return err
 	}
 	m.mu.Lock()
-	if !m.started || m.ctx == nil || m.ctx.Err() != nil {
+	if !m.started || m.closed || m.ctx == nil || m.ctx.Err() != nil {
 		m.mu.Unlock()
 		return ErrVTLSSession
 	}
@@ -713,7 +713,7 @@ func (m *VTLSManager) acceptOne(conn net.Conn) {
 
 func (m *VTLSManager) openOutbound(ctx context.Context, peer foundation.Hash) error {
 	m.mu.RLock()
-	if !m.started || m.ctx == nil || m.ctx.Err() != nil {
+	if !m.started || m.closed || m.ctx == nil || m.ctx.Err() != nil {
 		m.mu.RUnlock()
 		return ErrVTLSSession
 	}

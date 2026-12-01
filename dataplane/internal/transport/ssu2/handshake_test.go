@@ -5,6 +5,7 @@ import (
 	"crypto/ecdh"
 	"crypto/rand"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"testing"
 )
@@ -336,5 +337,63 @@ func TestPeekSessionConfirmedRejectsMalformed(t *testing.T) {
 	_ = ProtectHeader(corruptPacket, introKey, confirmKey, 0)
 	if PeekSessionConfirmed(corruptPacket, introKey, confirmKey, destinationID) {
 		t.Fatal("fragment index >= count accepted")
+	}
+}
+
+func TestSSU2HandshakeRejectsShortPacketsAndInvalidState(t *testing.T) {
+	curve := ecdh.X25519()
+	bobStatic, err := curve.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	intro := bytes.Repeat([]byte{0x09}, 32)
+
+	// Packets shorter than LongHeaderLen+32+8+PacketTagLen (88B) must be rejected.
+	for _, size := range []int{LongHeaderLen + 32 + PacketTagLen, LongHeaderLen + 32 + 7 + PacketTagLen} {
+		shortPkt := make([]byte, size)
+		if _, err := PeekSessionRequest(shortPkt, intro, 2); !errors.Is(err, ErrHandshake) {
+			t.Fatalf("PeekSessionRequest(len=%d) = %v, want ErrHandshake", size, err)
+		}
+		if _, _, _, err := ParseSessionRequest(bytes.Clone(shortPkt), bobStatic.Bytes(), intro, 2); !errors.Is(err, ErrHandshake) {
+			t.Fatalf("ParseSessionRequest(len=%d) = %v, want ErrHandshake", size, err)
+		}
+		initiator, err := NewInitiator(bobStatic.PublicKey().Bytes(), intro, 1, 2, 2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := initiator.ParseSessionCreated(bytes.Clone(shortPkt)); !errors.Is(err, ErrHandshake) {
+			t.Fatalf("ParseSessionCreated(len=%d) = %v, want ErrHandshake", size, err)
+		}
+		initiator.ReleaseSensitive()
+	}
+
+	// Released/incomplete Initiator and Responder must return ErrHandshake without panicking.
+	initiator, err := NewInitiator(bobStatic.PublicKey().Bytes(), intro, 1, 2, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, err := initiator.BuildSessionRequest(make([]byte, MaxIPv4PacketLen), handshakeDateTimePayload(t, 1), 1, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	responder, _, _, err := ParseSessionRequest(bytes.Clone(req), bobStatic.Bytes(), intro, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer responder.ReleaseSensitive()
+
+	// Calling parseSessionConfirmed before BuildSessionCreated (r.ephemeral == nil) must not panic.
+	if _, _, err := responder.parseSessionConfirmed(make([]byte, ShortHeaderLen), make([]byte, 48+PacketTagLen)); !errors.Is(err, ErrHandshake) {
+		t.Fatalf("parseSessionConfirmed(ephemeral==nil) = %v, want ErrHandshake", err)
+	}
+
+	initiator.ReleaseSensitive()
+	if _, _, err := initiator.ParseSessionCreated(make([]byte, LongHeaderLen+32+8+PacketTagLen)); !errors.Is(err, ErrHandshake) {
+		t.Fatalf("ParseSessionCreated(released) = %v, want ErrHandshake", err)
+	}
+
+	emptyResponder := &Responder{}
+	if _, err := emptyResponder.BuildSessionCreated(make([]byte, MaxIPv4PacketLen), handshakeDateTimePayload(t, 1), 1); !errors.Is(err, ErrHandshake) {
+		t.Fatalf("BuildSessionCreated(zero responder) = %v, want ErrHandshake", err)
 	}
 }

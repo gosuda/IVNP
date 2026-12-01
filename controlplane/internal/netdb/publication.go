@@ -619,11 +619,13 @@ func (p *LeaseSetPublisher) marshalLeaseSet(now uint64) ([]byte, error) {
 // LeaseSet publication attempt.
 func (p *LeaseSetPublisher) HandleDeliveryStatus(status foundation.I2NPDeliveryStatusMessage) bool {
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	if p.closed || p.confirmed == nil {
+		p.mu.Unlock()
 		return false
 	}
-	return p.confirmed.handle(status)
+	confirmed := p.confirmed
+	p.mu.Unlock()
+	return confirmed.handle(status)
 }
 
 func saturatingAdd(value, increment uint64) uint64 {

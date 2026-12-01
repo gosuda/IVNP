@@ -24,6 +24,9 @@ type destinationConnection interface {
 }
 
 func (s *Server) handleStream(connection *serverConnection, cmd command) (bool, error) {
+	if connection.root != nil {
+		return false, connection.writeLine("STREAM STATUS RESULT=I2P_ERROR MESSAGE=SESSION_ACTIVE")
+	}
 	switch cmd.subverb {
 	case "CONNECT":
 		if !onlyOptions(cmd.values, "ID", "DESTINATION", "SILENT", "FROM_PORT", "TO_PORT") {
@@ -73,10 +76,12 @@ func (s *Server) handleStream(connection *serverConnection, cmd command) (bool, 
 		defer stopWatching()
 		resolved, resolveErr := s.resolveTarget(connectCtx, target)
 		if resolveErr != nil {
-			if err := stopWatching(); err != nil {
-				return true, err
+			monitorErr := stopWatching()
+			if errors.Is(monitorErr, net.ErrClosed) || session.ctx.Err() != nil {
+				return true, monitorErr
 			}
-			return true, connection.writeLine("STREAM STATUS RESULT=CANT_REACH_PEER")
+			writeErr := connection.writeLine("STREAM STATUS RESULT=CANT_REACH_PEER")
+			return true, errors.Join(writeErr, monitorErr)
 		}
 		address := net.JoinHostPort(resolved, itoa16(uint16(port)))
 		var outbound net.Conn
@@ -84,10 +89,12 @@ func (s *Server) handleStream(connection *serverConnection, cmd command) (bool, 
 		if fromPort != 0 {
 			source, ok := session.endpoint.(destination.SourcePortDestinationEndpoint)
 			if !ok {
-				if err := stopWatching(); err != nil {
-					return true, err
+				monitorErr := stopWatching()
+				if errors.Is(monitorErr, net.ErrClosed) || session.ctx.Err() != nil {
+					return true, monitorErr
 				}
-				return true, connection.writeLine("STREAM STATUS RESULT=I2P_ERROR MESSAGE=FROM_PORT_UNSUPPORTED")
+				writeErr := connection.writeLine("STREAM STATUS RESULT=I2P_ERROR MESSAGE=FROM_PORT_UNSUPPORTED")
+				return true, errors.Join(writeErr, monitorErr)
 			}
 			outbound, dialErr = source.DialI2PFromPort(connectCtx, address, uint16(fromPort))
 		} else {
@@ -97,11 +104,15 @@ func (s *Server) handleStream(connection *serverConnection, cmd command) (bool, 
 		if outbound != nil {
 			defer outbound.Close()
 		}
-		if monitorErr != nil {
+		if errors.Is(monitorErr, net.ErrClosed) || session.ctx.Err() != nil {
 			return true, monitorErr
 		}
 		if dialErr != nil {
-			return true, connection.writeLine("STREAM STATUS RESULT=CANT_REACH_PEER")
+			writeErr := connection.writeLine("STREAM STATUS RESULT=CANT_REACH_PEER")
+			return true, errors.Join(writeErr, monitorErr)
+		}
+		if monitorErr != nil {
+			return true, monitorErr
 		}
 		if err = session.attach(outbound); err != nil {
 			_ = outbound.Close()
@@ -153,7 +164,7 @@ func (s *Server) handleStream(connection *serverConnection, cmd command) (bool, 
 			}
 		}
 		_ = connection.SetDeadline(timeZero)
-		return true, s.relay(connection.Conn, inbound, connection.Conn)
+		return true, s.relay(connection.Conn, inbound, connection)
 	case "FORWARD":
 		if !session.beginForward() {
 			return true, connection.writeLine("STREAM STATUS RESULT=I2P_ERROR MESSAGE=FORWARD_EXISTS")
@@ -177,27 +188,54 @@ func (s *Server) handleStream(connection *serverConnection, cmd command) (bool, 
 		if listenErr != nil {
 			return true, connection.writeLine("STREAM STATUS RESULT=I2P_ERROR")
 		}
+		defer func() {
+			session.clearListener(listener)
+			_ = listener.Close()
+		}()
 		if err = connection.writeLine("STREAM STATUS RESULT=OK"); err != nil {
 			return true, err
 		}
-		session.wg.Add(1)
+		if !session.addWorker() {
+			return true, net.ErrClosed
+		}
 		go s.forwardWatcher(session, connection.Conn, listener)
+		dialer := &net.Dialer{}
 		for {
 			inbound, acceptErr := listener.Accept()
 			if acceptErr != nil {
 				return true, acceptErr
 			}
-			local, dialErr := net.DialTCP("tcp", nil, parsed)
+			local, dialErr := dialer.DialContext(session.ctx, "tcp", parsed.String())
 			if dialErr != nil {
 				_ = inbound.Close()
 				continue
 			}
+			if err = session.attach(inbound); err != nil {
+				_ = inbound.Close()
+				_ = local.Close()
+				return true, err
+			}
+			if err = session.attach(local); err != nil {
+				session.detach(inbound)
+				_ = inbound.Close()
+				_ = local.Close()
+				return true, err
+			}
 			if !session.reserve(s.config.RelayReservationBytes) {
+				session.detach(local)
+				session.detach(inbound)
 				_ = inbound.Close()
 				_ = local.Close()
 				continue
 			}
-			session.wg.Add(1)
+			if !session.addWorker() {
+				session.release(s.config.RelayReservationBytes)
+				session.detach(local)
+				session.detach(inbound)
+				_ = inbound.Close()
+				_ = local.Close()
+				return true, net.ErrClosed
+			}
 			go s.forwardRelay(session, inbound, local)
 		}
 	}
@@ -210,6 +248,7 @@ func (s *Server) forwardWatcher(session *samSession, connection net.Conn, listen
 		if value := recover(); value != nil {
 			_ = ingress.Report(value, s.config.PanicReporter, ingress.BoundarySAMWorker, connection.RemoteAddr())
 		}
+		session.clearListener(listener)
 		_ = listener.Close()
 	}()
 	var scratch [1]byte
@@ -223,6 +262,8 @@ func (s *Server) forwardWatcher(session *samSession, connection net.Conn, listen
 func (s *Server) forwardRelay(session *samSession, inbound, local net.Conn) {
 	defer session.wg.Done()
 	defer session.release(s.config.RelayReservationBytes)
+	defer session.detach(local)
+	defer session.detach(inbound)
 	defer inbound.Close()
 	defer local.Close()
 	defer func() {

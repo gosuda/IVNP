@@ -330,6 +330,9 @@ func (l *LocalRouterInfo) UpdateSSU2Introducers(ctx context.Context, leases []da
 // NetDB under a single l.mu hold so concurrent readers never observe an empty
 // snapshot.
 func (l *LocalRouterInfo) UpdateTransportEndpointsAndPublish(ctx context.Context, updates map[string]netip.AddrPort) (bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}

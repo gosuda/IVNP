@@ -79,8 +79,8 @@ func (d *Destination) packetTarget(network string) (destination.DestinationEndpo
 			{"-datagram1", 17}, {"-datagram3", 20}, {"-raw", 18},
 			{"-datagram2", 19}, {"-datagram", 19}, {"-packet", 19},
 		} {
-			if strings.HasSuffix(network, suffix.s) {
-				name, protocol = strings.TrimSuffix(network, suffix.s), suffix.code
+			if prefix, ok := strings.CutSuffix(network, suffix.s); ok && prefix != "" {
+				name, protocol = prefix, suffix.code
 				break
 			}
 		}
@@ -160,6 +160,12 @@ func packetOtherClass(c packetSourceClass) string {
 func (d *Destination) listenPacket(ctx context.Context, network, address string, class packetSourceClass) (_ *packetSocket, err error) {
 	if ctx == nil {
 		panic("nil context")
+	}
+	if d == nil {
+		if err = ctx.Err(); err != nil {
+			return nil, &net.OpError{Op: "listen", Net: network, Err: err}
+		}
+		return nil, &net.OpError{Op: "listen", Net: network, Err: ErrDestinationRequired}
 	}
 	var local Addr
 	defer func() {
@@ -275,6 +281,7 @@ func (c *UnauthPacketConn) SetWriteDeadline(t time.Time) error {
 	return c.socket.setDeadline(t, packetWriteDeadline)
 }
 
+// +checklocksexclude:s.owner.mu
 func (s *packetSocket) Close() error {
 	s.mu.Lock()
 	if s.closed {

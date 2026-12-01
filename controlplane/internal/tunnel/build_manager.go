@@ -209,20 +209,24 @@ type BuildScheduleFunc func(time.Duration, func()) func()
 //
 // Lock order: lifecycleMu -> mu -> {creatorBudget.mu, pool.mu}.
 type BuildManager struct {
-	runtime             dataplane.TunnelCircuitRuntime
-	pool                *Pool
-	sender              dataplane.TunnelSender
-	replyKeys           dataplane.GarlicReplyKeyRegistryContract
-	replySender         BuildReplySender
-	local               foundation.Hash
-	staticPrivateKey    *ecdh.PrivateKey
-	legacyPrivate       cryptography.ElGamalPrivateKey
-	legacyEnabled       bool
-	admit               BuildAdmission
-	bandwidth           BuildBandwidth
-	staticKeyLookup     BuildStaticKeyLookup
-	localDelivery       func(foundation.I2NPMessage) error
-	now                 func() uint64
+	runtime     dataplane.TunnelCircuitRuntime
+	pool        *Pool
+	sender      dataplane.TunnelSender
+	replyKeys   dataplane.GarlicReplyKeyRegistryContract
+	replySender BuildReplySender
+	local       foundation.Hash
+	// +checklocks:lifecycleMu
+	staticPrivateKey *ecdh.PrivateKey
+	// +checklocks:lifecycleMu
+	legacyPrivate cryptography.ElGamalPrivateKey
+	// +checklocks:lifecycleMu
+	legacyEnabled   bool
+	admit           BuildAdmission
+	bandwidth       BuildBandwidth
+	staticKeyLookup BuildStaticKeyLookup
+	localDelivery   func(foundation.I2NPMessage) error
+	now             func() uint64
+	// +checklocks:lifecycleMu
 	random              io.Reader
 	profiles            *PeerProfiles
 	maxPending          int
@@ -428,13 +432,13 @@ func NewBuildManager(config BuildManagerConfig) (*BuildManager, error) {
 		maxParticipating:    config.MaxParticipating,
 		dropRejectedTransit: config.DropRejectedTransit,
 	}
-	if !manager.creatorBudget.register(manager) {
-		cancel()
-		return nil, ErrBuildConfig
-	}
 	if len(config.LegacyPrivate) != 0 {
 		copy(manager.legacyPrivate[:], config.LegacyPrivate)
 		manager.legacyEnabled = true
+	}
+	if !manager.creatorBudget.register(manager) {
+		cancel()
+		return nil, ErrBuildConfig
 	}
 	return manager, nil
 }
@@ -1064,6 +1068,7 @@ func (m *BuildManager) StartInbound(ctx context.Context, build InboundBuild) (ui
 		m.scheduleBuildRetry()
 		return 0, err
 	}
+	pending.sentAt.Store(m.now())
 	if m.logger != nil {
 		m.logger.Debug("tunnel build sent", "direction", "inbound", "reply_id", replyID, "phase", "outbound_carrier")
 	}
@@ -1267,6 +1272,7 @@ func (m *BuildManager) hasInboundPending(id uint32) bool {
 	return active || late && recent.inbound != nil
 }
 
+// +checklocksread:m.lifecycleMu
 func (m *BuildManager) handleTransit(ctx context.Context, source BuildSource, message foundation.I2NPMessage) (result error) {
 	if m.local == (foundation.Hash{}) || m.staticPrivateKey == nil {
 		return ErrBuildConfig
@@ -1906,6 +1912,7 @@ func (m *BuildManager) pendingDirectionLocked(direction Direction) int {
 	return count
 }
 
+// +checklocksread:m.lifecycleMu
 func (m *BuildManager) randomPositions(hops, slots int) ([]uint8, error) {
 	if hops < 1 || hops > slots || slots > foundation.I2NPMaxVariableBuildRecords {
 		return nil, ErrBuildConfig
@@ -1927,6 +1934,7 @@ func (m *BuildManager) randomPositions(hops, slots int) ([]uint8, error) {
 	return positions, nil
 }
 
+// +checklocksread:m.lifecycleMu
 func (m *BuildManager) uniqueMessageID(existing []uint32) (uint32, error) {
 	for range 16 {
 		id, err := randomUint32(m.random)

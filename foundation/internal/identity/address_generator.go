@@ -79,12 +79,12 @@ func GenerateEncryptedLocalDestination() (*LocalDestination, error) {
 }
 
 func generateLocalDestination(signingType SigningKeyType, signingPublic ed25519.PublicKey, signingPrivate []byte) (*LocalDestination, error) {
+	defer clear(signingPrivate)
 	if len(signingPublic) != ed25519.PublicKeySize || (signingType != SigningEdDSASHA512Ed25519 && signingType != SigningRedDSASHA512Ed25519) {
 		return nil, ErrInvalidIdentity
 	}
 	x25519, err := x25519Key(randomSource)
 	if err != nil {
-		clear(signingPrivate)
 		return nil, err
 	}
 	d := &LocalDestination{

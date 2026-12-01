@@ -36,6 +36,7 @@ func DecryptEncryptedLeaseSet(set foundation.NetworkDatabaseEncryptedLeaseSet, i
 	if err != nil {
 		return foundation.NetworkDatabaseLeaseSet2{}, err
 	}
+	defer clear(subcredential[:])
 	outerInput := make([]byte, 36)
 	copy(outerInput, subcredential[:])
 	binary.BigEndian.PutUint32(outerInput[32:], set.Published)
@@ -82,6 +83,8 @@ func DecryptEncryptedLeaseSet(set foundation.NetworkDatabaseEncryptedLeaseSet, i
 		binary.BigEndian.PutUint32(timestamp[:], set.Published)
 		input = append(input, timestamp[:]...)
 		key, nonce, id, deriveErr := elsClientMaterial(ephemeral, input, "ELS2_XCA")
+		defer clear(key[:])
+		defer clear(nonce[:])
 		clear(input)
 		clear(shared)
 		if deriveErr != nil {
@@ -125,6 +128,8 @@ func DecryptEncryptedLeaseSet(set foundation.NetworkDatabaseEncryptedLeaseSet, i
 		binary.BigEndian.PutUint32(timestamp[:], set.Published)
 		input = append(input, timestamp[:]...)
 		key, nonce, id, deriveErr := elsClientMaterial(salt, input, "ELS2PSKA")
+		defer clear(key[:])
+		defer clear(nonce[:])
 		clear(input)
 		if deriveErr != nil {
 			clear(layer1)

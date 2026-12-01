@@ -172,7 +172,12 @@ func contextOperatingConfigs(specs []node.NetworkSpec) map[string]state.Configur
 	return cfgs
 }
 
-func (r *Router) Hash() Hash { return r.core.Hash() }
+func (r *Router) Hash() Hash {
+	if r == nil {
+		return Hash{}
+	}
+	return r.core.Hash()
+}
 
 // DefaultNetwork returns the network name serving unqualified single-network
 // operations: the configured DefaultNetwork, or Networks[0] when unset.
@@ -320,7 +325,11 @@ func (r *Router) Metrics(network string) (MetricsSnapshot, error) {
 	if closed {
 		return MetricsSnapshot{}, net.ErrClosed
 	}
-	return r.core.MetricsSnapshot(network)
+	snap, err := r.core.MetricsSnapshot(network)
+	if errors.Is(err, node.ErrUnknownNetwork) {
+		return MetricsSnapshot{}, errors.Join(ErrUnsupportedNetwork, err)
+	}
+	return snap, err
 }
 
 // ExportLocalRouterInfo returns a copy of this router's signed RouterInfo wire
@@ -335,7 +344,11 @@ func (r *Router) ExportLocalRouterInfo(network string) ([]byte, error) {
 	if closed {
 		return nil, net.ErrClosed
 	}
-	return r.core.ExportLocalRouterInfo(network)
+	raw, err := r.core.ExportLocalRouterInfo(network)
+	if errors.Is(err, node.ErrUnknownNetwork) {
+		return nil, errors.Join(ErrUnsupportedNetwork, err)
+	}
+	return raw, err
 }
 
 // ImportRouterInfo validates, verifies, and installs one signed RouterInfo wire
@@ -354,7 +367,11 @@ func (r *Router) ImportRouterInfo(ctx context.Context, network string, wire []by
 	if closed {
 		return Hash{}, net.ErrClosed
 	}
-	return r.core.ImportRouterInfo(ctx, network, wire)
+	hash, err := r.core.ImportRouterInfo(ctx, network, wire)
+	if errors.Is(err, node.ErrUnknownNetwork) {
+		return Hash{}, errors.Join(ErrUnsupportedNetwork, err)
+	}
+	return hash, err
 }
 
 // Drain initiates graceful transit tunnel draining across every configured
@@ -408,7 +425,11 @@ func (r *Router) WaitReadyNetwork(ctx context.Context, network string) error {
 	if closed {
 		return net.ErrClosed
 	}
-	return r.core.WaitReadyNetwork(ctx, network)
+	err := r.core.WaitReadyNetwork(ctx, network)
+	if errors.Is(err, node.ErrUnknownNetwork) {
+		return errors.Join(ErrUnsupportedNetwork, err)
+	}
+	return err
 }
 
 // WaitReadyAll blocks until every configured network context is ready.
@@ -437,6 +458,9 @@ func (r *Router) WaitReadyAll(ctx context.Context) error {
 func (r *Router) NewDestination(ctx context.Context, cfg DestinationConfig, opts ...DestinationOption) (*Destination, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if r == nil {
+		return nil, net.ErrClosed
 	}
 	if len(opts) > 0 {
 		cfg = cfg.With(opts...)
@@ -550,6 +574,8 @@ func (r *Router) NewDestination(ctx context.Context, cfg DestinationConfig, opts
 			return errors.Join(net.ErrClosed, bindErr)
 		}
 		switch {
+		case errors.Is(bindErr, node.ErrUnknownNetwork):
+			return errors.Join(ErrUnsupportedNetwork, bindErr)
 		case errors.Is(bindErr, controlplane.ErrTooManyDestinations):
 			return errors.Join(ErrResourceLimit, bindErr)
 		case errors.Is(bindErr, dataplane.RouterErrDestinationExists), errors.Is(bindErr, controlplane.ErrDuplicateDestination):
@@ -832,14 +858,29 @@ type Destination struct {
 	closeErr   error
 }
 
-func (d *Destination) Hash() Hash { return d.hash }
+func (d *Destination) Hash() Hash {
+	if d == nil {
+		return Hash{}
+	}
+	return d.hash
+}
 
 // B32 is the service hostname without a port, URL scheme, or path. The same
 // address reaches this destination on every bound network.
-func (d *Destination) B32() string { return d.b32 }
+func (d *Destination) B32() string {
+	if d == nil {
+		return ""
+	}
+	return d.b32
+}
 
 // Destination returns an independent copy of the I2P-base64 public identity.
-func (d *Destination) Destination() []byte { return append([]byte(nil), d.public...) }
+func (d *Destination) Destination() []byte {
+	if d == nil {
+		return nil
+	}
+	return append([]byte(nil), d.public...)
+}
 
 // Networks returns the destination's bound network names in preference order
 // (the order in which unqualified dials race them).
@@ -904,6 +945,9 @@ func (d *Destination) WaitReady(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if d == nil {
+		return ErrDestinationRequired
+	}
 	if err := d.beginOperation(); err != nil {
 		return err
 	}
@@ -930,6 +974,9 @@ func (d *Destination) ResolveAddr(ctx context.Context, address string) (Addr, er
 	if err := ctx.Err(); err != nil {
 		return Addr{}, err
 	}
+	if d == nil {
+		return Addr{}, ErrDestinationRequired
+	}
 	if err := d.beginOperation(); err != nil {
 		return Addr{}, err
 	}
@@ -944,6 +991,7 @@ func (d *Destination) ResolveAddr(ctx context.Context, address string) (Addr, er
 	return addr, err
 }
 
+// +checklocksexclude:d.owner.mu
 func (d *Destination) Close() error {
 	if d == nil {
 		return nil

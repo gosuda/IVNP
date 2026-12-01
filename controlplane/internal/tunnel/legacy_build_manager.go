@@ -171,6 +171,7 @@ func fillVariableRequest(record []byte, hop VariableBuildHop, request VariableBu
 // is configured to silently drop rejected transit requests, a valid request
 // receives an authenticated rejection reply (code 30) forwarded along the build
 // chain so the creator fails fast rather than waiting for a build timeout.
+// +checklocksread:m.lifecycleMu
 func (m *BuildManager) handleVariableTransit(ctx context.Context, source BuildSource, message foundation.I2NPMessage) error {
 	if m.local == (foundation.Hash{}) {
 		return ErrBuildConfig

@@ -46,8 +46,9 @@ func Recover(errp *error, reporter Reporter, boundary Boundary, peer net.Addr) {
 	if value == nil {
 		return
 	}
+	err := Report(value, reporter, boundary, peer)
 	if errp != nil {
-		*errp = Report(value, reporter, boundary, peer)
+		*errp = err
 	}
 }
 

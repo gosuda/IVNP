@@ -32,18 +32,22 @@ func (p *udpPacket) releasePayload() {
 	p.payload = nil
 }
 
-func (s *Server) udpReadLoop() {
+func (s *Server) udpReadLoop(udp net.PacketConn) {
 	defer s.wg.Done()
+	defer close(s.udpIngress)
 	defer func() {
 		if value := recover(); value != nil {
-			_ = ingress.Report(value, s.config.PanicReporter, ingress.BoundarySAMUDP, s.udp.LocalAddr())
-			_ = s.udp.Close()
+			_ = ingress.Report(value, s.config.PanicReporter, ingress.BoundarySAMUDP, udp.LocalAddr())
+			_ = udp.Close()
 		}
 	}()
 	buffer := make([]byte, s.config.MaxCommandBytes+s.config.MaxDatagramBytes+2)
 	for {
-		n, source, err := s.udp.ReadFrom(buffer)
+		n, source, err := udp.ReadFrom(buffer)
 		if err != nil {
+			return
+		}
+		if s.ctx.Err() != nil {
 			return
 		}
 		packet, ok := s.parseUDPPacket(buffer[:n], source)
@@ -53,6 +57,10 @@ func (s *Server) udpReadLoop() {
 			}
 			continue
 		}
+		if s.ctx.Err() != nil {
+			packet.releasePayload()
+			return
+		}
 		packet.charged = int64(n)
 		if !packet.session.reserve(packet.charged) {
 			packet.releasePayload()
@@ -61,12 +69,17 @@ func (s *Server) udpReadLoop() {
 			}
 			continue
 		}
+		if s.ctx.Err() != nil {
+			packet.session.release(packet.charged)
+			packet.releasePayload()
+			return
+		}
 		select {
-		case s.udpIngress <- packet:
 		case <-s.ctx.Done():
 			packet.session.release(packet.charged)
 			packet.releasePayload()
 			return
+		case s.udpIngress <- packet:
 		default:
 			if s.config.Metrics != nil {
 				s.config.Metrics.IncSAMUDPBackpressureRejected()
@@ -77,37 +90,25 @@ func (s *Server) udpReadLoop() {
 	}
 }
 
-func (s *Server) udpSendLoop() {
+func (s *Server) udpSendLoop(udp net.PacketConn) {
 	defer s.wg.Done()
 	defer func() {
 		if value := recover(); value != nil {
-			_ = ingress.Report(value, s.config.PanicReporter, ingress.BoundarySAMUDP, s.udp.LocalAddr())
-			for {
-				select {
-				case packet := <-s.udpIngress:
-					packet.session.release(packet.charged)
-					packet.releasePayload()
-				default:
-					return
-				}
+			_ = ingress.Report(value, s.config.PanicReporter, ingress.BoundarySAMUDP, udp.LocalAddr())
+			_ = udp.Close()
+			for packet := range s.udpIngress {
+				packet.session.release(packet.charged)
+				packet.releasePayload()
 			}
 		}
 	}()
-	for {
-		select {
-		case packet := <-s.udpIngress:
-			s.processUDPPacket(packet)
-		case <-s.ctx.Done():
-			for {
-				select {
-				case packet := <-s.udpIngress:
-					packet.session.release(packet.charged)
-					packet.releasePayload()
-				default:
-					return
-				}
-			}
+	for packet := range s.udpIngress {
+		if s.ctx.Err() != nil {
+			packet.session.release(packet.charged)
+			packet.releasePayload()
+			continue
 		}
+		s.processUDPPacket(packet)
 	}
 }
 

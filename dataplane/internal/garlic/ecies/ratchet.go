@@ -792,6 +792,9 @@ func (m *RatchetManager) encryptExistingLocked(dst, scratch []byte, s *session, 
 	if blocksLen > 65519 {
 		return nil, ErrRatchet
 	}
+	if len(dst) < ratchetTagLen+blocksLen+cryptography.ChaChaTagSize {
+		return nil, cryptography.ErrDestination
+	}
 	var plain []byte
 	if len(scratch) >= blocksLen {
 		plain = scratch[:blocksLen]
@@ -836,10 +839,7 @@ func (m *RatchetManager) encryptExistingLocked(dst, scratch []byte, s *session, 
 		clear(plain)
 		return nil, err
 	}
-	if len(dst) < ratchetTagLen+len(plain)+cryptography.ChaChaTagSize {
-		clear(plain)
-		return nil, cryptography.ErrDestination
-	}
+	defer clear(entry.key[:])
 	copy(dst[:ratchetTagLen], entry.tag[:])
 	var nonce [cryptography.ChaChaNonceSize]byte
 	binary.LittleEndian.PutUint64(nonce[4:], uint64(entry.n))

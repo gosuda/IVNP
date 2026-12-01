@@ -466,6 +466,10 @@ func (r *Router) Start(parent context.Context) error {
 		r.mu.Unlock()
 		return dataplane.RouterErrStarted
 	}
+	if r.state != StateNew {
+		r.mu.Unlock()
+		return net.ErrClosed
+	}
 	r.started = true
 	r.state = StateStarting
 	r.ctx, r.cancel = context.WithCancel(parent)
@@ -684,9 +688,15 @@ func (r *Router) Start(parent context.Context) error {
 		return err
 	}
 
-	r.wg.Add(2)
 	r.mu.Lock()
+	if r.state != StateStarting {
+		r.mu.Unlock()
+		r.stop(net.ErrClosed, false)
+		<-r.done
+		return net.ErrClosed
+	}
 	r.state = StateRunning
+	r.wg.Add(2)
 	r.mu.Unlock()
 	go r.watchTransport(ctx)
 	go r.watchContext(ctx)
@@ -812,8 +822,23 @@ func (r *Router) startReseed(ctx context.Context) <-chan struct{} {
 	r.reseedErr = nil
 	r.reseedMu.Unlock()
 
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	routersBefore := r.deps.Database.Routers().Len()
-	r.wg.Go(func() {
+	r.mu.Lock()
+	if r.state >= StateStopping {
+		r.mu.Unlock()
+		r.reseedMu.Lock()
+		r.reseedRunning = false
+		close(done)
+		r.reseedMu.Unlock()
+		return nil
+	}
+	r.wg.Add(1)
+	r.mu.Unlock()
+	go func() {
+		defer r.wg.Done()
 		var result controlplanereseed.ReseedResult
 		var err error
 		if len(r.cfg.PriorityReseedEndpoints) > 0 {
@@ -846,7 +871,7 @@ func (r *Router) startReseed(ctx context.Context) <-chan struct{} {
 			r.deps.ReseedOutcome(err)
 		}
 		r.finishReseed(done, routersBefore, err)
-	})
+	}()
 	return done
 }
 
@@ -973,6 +998,15 @@ func (r *Router) reseedResult() error {
 // transport manager, cancellation, and worker wait so native blocking calls
 // are unblocked deterministically.
 func (r *Router) Close() error {
+	r.mu.Lock()
+	if r.state == StateNew {
+		r.state = StateStopping
+	}
+	cancel := r.cancel
+	r.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 	r.startMu.Lock()
 	r.stop(nil, false)
 	r.startMu.Unlock()

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"gosuda.org/ivnp/foundation"
@@ -309,6 +310,80 @@ func TestLookupResponderDropsAllZeroSearchKey(t *testing.T) {
 	if len(capture.messages) != 0 {
 		t.Fatalf("all-zero lookup produced replies: %#v", capture.messages)
 	}
+}
+
+type blockingLookupReplySender struct {
+	started chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (s *blockingLookupReplySender) SendNetDBReply(_ context.Context, _ foundation.Hash, _ uint32, _ foundation.I2NPMessage) error {
+	s.once.Do(func() { close(s.started) })
+	<-s.release
+	return nil
+}
+
+func TestLookupResponderWaitUnblocksOnParentCancelAndConcurrentCloseWaits(t *testing.T) {
+	local := foundation.Hash{1}
+	parentCtx, cancelParent := context.WithCancel(t.Context())
+	responder, err := NewLookupResponder(LookupResponderConfig{
+		Database: NewDatabase(local, DefaultBucketCapacity),
+		Sender:   &lookupReplyCapture{ready: make(chan struct{}, 1)},
+		Local:    local,
+		Now:      func() uint64 { return 100 }, Random: func() uint32 { return 7 },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = responder.Start(parentCtx); err != nil {
+		t.Fatal(err)
+	}
+	cancelParent()
+	if err = responder.Wait(); err != nil {
+		t.Fatalf("Wait() after parent cancel = %v", err)
+	}
+
+	synctest.Test(t, func(t *testing.T) {
+		blocker := &blockingLookupReplySender{started: make(chan struct{}), release: make(chan struct{})}
+		blocked, err := NewLookupResponder(LookupResponderConfig{
+			Database: NewDatabase(local, DefaultBucketCapacity),
+			Sender:   blocker,
+			Local:    local,
+			Now:      func() uint64 { return 100 }, Random: func() uint32 { return 7 },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = blocked.Start(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if err = blocked.Enqueue(foundation.I2NPDatabaseLookupMessage{Key: foundation.Hash{3}, From: foundation.Hash{2}, Flags: uint8(RouterInfoLookup << 2)}); err != nil {
+			t.Fatal(err)
+		}
+		<-blocker.started
+
+		close1Done := make(chan struct{})
+		close2Done := make(chan struct{})
+		go func() { _ = blocked.Close(); close(close1Done) }()
+		go func() { _ = blocked.Close(); close(close2Done) }()
+		synctest.Wait()
+
+		select {
+		case <-close1Done:
+			t.Fatal("first Close returned before worker exited")
+		case <-close2Done:
+			t.Fatal("second Close returned before worker exited")
+		default:
+		}
+
+		close(blocker.release)
+		<-close1Done
+		<-close2Done
+		if err = blocked.Wait(); err != nil {
+			t.Fatalf("Wait() after concurrent Close = %v", err)
+		}
+	})
 }
 
 func BenchmarkLookupResponderSearchReply(b *testing.B) {

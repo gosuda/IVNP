@@ -34,8 +34,6 @@ type ratchetReplyReservation struct {
 	// +checklocks:mu
 	activated bool
 	// +checklocks:mu
-	established bool
-	// +checklocks:mu
 	released bool
 }
 
@@ -130,25 +128,20 @@ func (r *ratchetReplyReservation) releaseLocked() {
 func (r *ratchetReplyReservation) restorePreviousGate() {
 	s := r.sender
 	s.remoteMu.Lock()
-	var prevBarrier *dataplane.RouterRatchetReplyBarrier
 	var prevErr error
 	if r.previous != nil {
 		s.replyGates[r.target] = r.previous
 		r.gate.err = r.previous.err
-		prevBarrier = r.previous.barrier
 		prevErr = r.previous.err
+		s.execution.SetRatchetReplyBarrier(r.target, r.previous.barrier)
 	} else {
 		delete(s.replyGates, r.target)
+		s.execution.ClearRatchetReplyBarrier(r.target, r.gate.barrier)
 	}
 	r.gate.completed = true
 	r.gate.reservation = nil
 	close(r.gate.done)
 	s.remoteMu.Unlock()
-	if prevBarrier != nil {
-		s.execution.SetRatchetReplyBarrier(r.target, prevBarrier)
-	} else {
-		s.execution.ClearRatchetReplyBarrier(r.target, r.gate.barrier)
-	}
 	r.gate.barrier.Complete(prevErr)
 }
 
@@ -167,7 +160,6 @@ func (r *ratchetReplyReservation) SendEstablished(ctx context.Context, packet []
 	if r.released || r.transferred || r.activated {
 		return dataplane.RouterErrDataPlaneConfig
 	}
-	r.established = true
 	r.restorePreviousGate()
 	return r.sendLocked(ctx, packet)
 }
@@ -215,6 +207,9 @@ func (r *ratchetReplyReservation) sendOwned(packet []byte) {
 				break
 			}
 		}
+		if s.installConnectedDirectReplyRoute(ctx, r.target) {
+			continue
+		}
 		if err = s.prepare(ctx, r.target); err != nil && !errors.Is(err, dataplane.RouterErrRouteGeneration) {
 			break
 		}
@@ -258,15 +253,13 @@ func (r *ratchetReplyReservation) complete(err error) {
 		r.gate.reservation = nil
 		if err == nil {
 			delete(s.replyGates, r.target)
+			s.execution.ClearRatchetReplyBarrier(r.target, r.gate.barrier)
 		}
 		close(r.gate.done)
 		completedNow = true
 	}
 	s.remoteMu.Unlock()
 	if completedNow {
-		if err == nil {
-			s.execution.ClearRatchetReplyBarrier(r.target, r.gate.barrier)
-		}
 		r.gate.barrier.Complete(err)
 	}
 	<-s.replySlots

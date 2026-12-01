@@ -232,10 +232,49 @@ func applyRouterOptions(cfg RouterConfig, opts []RouterOption) RouterConfig {
 	return cfg
 }
 
+func cloneByteSlices(src [][]byte) [][]byte {
+	if src == nil {
+		return nil
+	}
+	dst := make([][]byte, len(src))
+	for i, b := range src {
+		if b != nil {
+			dst[i] = append([]byte(nil), b...)
+		}
+	}
+	return dst
+}
+
+func cloneNetworkConfig(nc NetworkConfig) NetworkConfig {
+	if nc.VTLS.SNIs != nil {
+		nc.VTLS.SNIs = append([]string(nil), nc.VTLS.SNIs...)
+	}
+	if nc.VQUIC.SNIs != nil {
+		nc.VQUIC.SNIs = append([]string(nil), nc.VQUIC.SNIs...)
+	}
+	if nc.Bootstrap.RouterInfos != nil {
+		nc.Bootstrap.RouterInfos = cloneByteSlices(nc.Bootstrap.RouterInfos)
+	}
+	if nc.Bootstrap.PriorityReseedURLs != nil {
+		nc.Bootstrap.PriorityReseedURLs = append([]string(nil), nc.Bootstrap.PriorityReseedURLs...)
+	}
+	if nc.Bootstrap.ReseedURLs != nil {
+		nc.Bootstrap.ReseedURLs = append([]string(nil), nc.Bootstrap.ReseedURLs...)
+	}
+	if nc.Bootstrap.TrustedCerts != nil {
+		nc.Bootstrap.TrustedCerts = cloneByteSlices(nc.Bootstrap.TrustedCerts)
+	}
+	return nc
+}
+
 // With returns a copy of c with opts applied in order.
 func (c RouterConfig) With(opts ...RouterOption) RouterConfig {
 	if c.Networks != nil {
-		c.Networks = append([]NetworkConfig(nil), c.Networks...)
+		networks := make([]NetworkConfig, len(c.Networks))
+		for i, nc := range c.Networks {
+			networks[i] = cloneNetworkConfig(nc)
+		}
+		c.Networks = networks
 	}
 	if c.Persistence != nil {
 		copied := *c.Persistence
@@ -507,8 +546,21 @@ func WithBandwidthLimit(limit BandwidthLimit) DestinationOption {
 
 // WithDialPolicy configures multi-network dial orchestration.
 func WithDialPolicy(policy DialPolicy) DestinationOption {
+	if policy.Networks != nil {
+		policy.Networks = append([]string(nil), policy.Networks...)
+	}
+	if policy.Legs != nil {
+		policy.Legs = append([]DialLeg(nil), policy.Legs...)
+	}
 	return func(c *DestinationConfig) {
-		c.DialPolicy = policy
+		copied := policy
+		if copied.Networks != nil {
+			copied.Networks = append([]string(nil), copied.Networks...)
+		}
+		if copied.Legs != nil {
+			copied.Legs = append([]DialLeg(nil), copied.Legs...)
+		}
+		c.DialPolicy = copied
 	}
 }
 
@@ -801,7 +853,8 @@ func validateTransport(field string, transport TransportConfig, allowPrivate boo
 			advertised := transport.Advertised.Addr()
 			validEndpoint := transport.Advertised.IsValid() && (transport.Advertised.Port() != 0 || transport.Bind.Port() == 0)
 			validAddress := !advertised.Is4In6() && advertised.Zone() == "" &&
-				(advertised.IsGlobalUnicast() || (allowPrivate && advertised.IsLoopback()))
+				((advertised.IsGlobalUnicast() && (allowPrivate || !advertised.IsPrivate())) ||
+					(allowPrivate && advertised.IsLoopback()))
 			if !validEndpoint || !validAddress || advertised.Is4() != bind.Is4() {
 				return invalidConfig(field + ".Advertised")
 			}

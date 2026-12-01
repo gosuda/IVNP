@@ -365,11 +365,13 @@ func (d *Daemon) Wait() error {
 		return nil
 	}
 	d.mu.Lock()
-	started := d.started
-	d.mu.Unlock()
-	if started {
-		<-d.startReady
+	if !d.started {
+		err := d.err
+		d.mu.Unlock()
+		return err
 	}
+	d.mu.Unlock()
+	<-d.startReady
 	d.wg.Wait()
 	coreErr := d.Controller.Wait()
 	d.mu.Lock()

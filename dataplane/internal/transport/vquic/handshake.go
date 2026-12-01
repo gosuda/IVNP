@@ -78,7 +78,10 @@ func (c *ClientHandshakeState) Wipe() {
 	clear(c.authKey[:])
 	if c.serverInit != nil {
 		c.serverInit.Wipe()
+		c.serverInit = nil
 	}
+	c.eph = nil
+	c.transcript = nil
 }
 
 // Wipe clears sensitive handshake keys.
@@ -87,8 +90,10 @@ func (s *ServerHandshakeState) Wipe() {
 		return
 	}
 	clear(s.clientHSSecret[:])
+	clear(s.serverFinHash[:])
 	if s.ClientHS != nil {
 		s.ClientHS.Wipe()
+		s.ClientHS = nil
 	}
 }
 
@@ -464,7 +469,7 @@ func buildServerFlight(clientDCID, clientSCID, chMsg []byte, parsedCH veil.Parse
 // ProcessServerFlight validates the server's coalesced Initial+Handshake datagram
 // and produces the client's coalesced Handshake(Finished) + 1-RTT(RouterInfo) datagram.
 func (c *ClientHandshakeState) ProcessServerFlight(datagram []byte) (clientFinishedDatagram []byte, client1RTT, server1RTT *PacketCipher, peerDCID [ConnIDLen]byte, err error) {
-	if c == nil || c.serverInit == nil {
+	if c == nil || c.serverInit == nil || c.eph == nil || c.transcript == nil {
 		return nil, nil, nil, peerDCID, ErrHandshake
 	}
 	pktType, dcid, scid, _, initPlain, consumed, err := OpenLongHeaderPacket(datagram, c.serverInit)

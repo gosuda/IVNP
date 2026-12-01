@@ -132,7 +132,8 @@ type garlicDestinationState struct {
 	// durable under testing/synctest.
 	//
 	// +checklocks:inFlightMu
-	drained chan struct{}
+	drained   chan struct{}
+	clearOnce sync.Once
 }
 
 // getScratch borrows a receive-decrypt buffer pair from the pool, allocating
@@ -175,8 +176,10 @@ func (s *garlicDestinationState) retireAndWait() {
 	if drained != nil {
 		<-drained
 	}
-	// Buffers must be wiped before pooling because a GC may discard them.
-	s.scratch = sync.Pool{}
+	s.clearOnce.Do(func() {
+		// Buffers must be wiped before pooling because a GC may discard them.
+		s.scratch = sync.Pool{}
+	})
 }
 
 func releaseGarlicSnapshot(destinations []*garlicDestinationState) {

@@ -519,3 +519,85 @@ func TestIsLoopbackFallbackAddrAndLocalFallbackPolicy(t *testing.T) {
 		t.Fatalf("DefaultFallbackPolicy(128 KiB) err = %v, want ErrFallbackBudgetEnd", err)
 	}
 }
+
+func TestTLS13ParsersRejectTrailingBytes(t *testing.T) {
+	clientPriv, err := GenerateX25519Key()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var random, pub [32]byte
+	_, _ = rand.Read(random[:])
+	copy(pub[:], clientPriv.PublicKey().Bytes())
+
+	ch, err := BuildClientHello(ClientHelloParams{
+		SNI:            "fonts.gstatic.com",
+		Random:         random,
+		KeyShareX25519: pub,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ParseClientHello(append(bytes.Clone(ch), 0x00)); !errors.Is(err, ErrMalformedTLS) {
+		t.Fatalf("ParseClientHello(trailing) = %v, want ErrMalformedTLS", err)
+	}
+
+	sh := BuildServerHello(random, nil, CipherSuiteAES128GCM, pub)
+	if _, err := ParseServerHello(append(bytes.Clone(sh), 0x00)); !errors.Is(err, ErrMalformedTLS) {
+		t.Fatalf("ParseServerHello(trailing) = %v, want ErrMalformedTLS", err)
+	}
+
+	certPub, certPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	authKey := sha256.Sum256([]byte("auth-key"))
+	certMsg, err := BuildBoundCertificate("fonts.gstatic.com", authKey, certPub, certPriv, 700, time.Unix(1_750_000_000, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := VerifyBoundCertificate(append(bytes.Clone(certMsg), 0x00), authKey); !errors.Is(err, ErrMalformedTLS) {
+		t.Fatalf("VerifyBoundCertificate(trailing) = %v, want ErrMalformedTLS", err)
+	}
+
+	cvMsg := BuildCertificateVerify(certPriv, authKey)
+	if err := VerifyCertificateVerify(append(bytes.Clone(cvMsg), 0x00), certPub, authKey); !errors.Is(err, ErrMalformedTLS) {
+		t.Fatalf("VerifyCertificateVerify(trailing) = %v, want ErrMalformedTLS", err)
+	}
+
+	finMsg := BuildFinished(authKey)
+	if _, err := ParseFinished(append(bytes.Clone(finMsg), 0x00)); !errors.Is(err, ErrMalformedTLS) {
+		t.Fatalf("ParseFinished(trailing) = %v, want ErrMalformedTLS", err)
+	}
+}
+
+func TestSNIPickerCooldownMapIsBoundedAndExpires(t *testing.T) {
+	picker := NewSNIPicker(SNIPickerConfig{
+		LocalSeed:  [32]byte{1, 2, 3},
+		MaxEntries: 3,
+	})
+	base := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	peer := [32]byte{0x42}
+
+	picker.ReportFailure(peer, TransportVTLS, "host1.example", base)
+	picker.ReportFailure(peer, TransportVTLS, "host2.example", base.Add(1*time.Minute))
+	picker.ReportFailure(peer, TransportVTLS, "host3.example", base.Add(2*time.Minute))
+	picker.ReportFailure(peer, TransportVTLS, "host4.example", base.Add(3*time.Minute))
+
+	picker.mu.Lock()
+	count := len(picker.cooldowns)
+	_, hasHost1 := picker.cooldowns["host1.example"]
+	_, hasHost4 := picker.cooldowns["host4.example"]
+	picker.mu.Unlock()
+	if count != 3 || hasHost1 || !hasHost4 {
+		t.Fatalf("cooldowns bounded eviction failed: len=%d hasHost1=%t hasHost4=%t", count, hasHost1, hasHost4)
+	}
+
+	// Advancing past all cooldowns clears expired entries inside markCooldownLocked.
+	picker.ReportFailure(peer, TransportVTLS, "host5.example", base.Add(30*time.Minute))
+	picker.mu.Lock()
+	afterExpire := len(picker.cooldowns)
+	picker.mu.Unlock()
+	if afterExpire != 1 {
+		t.Fatalf("cooldowns after expiration = %d, want 1", afterExpire)
+	}
+}

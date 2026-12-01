@@ -263,7 +263,7 @@ func ParseClientHello(handshakeMsg []byte) (ParsedClientHello, error) {
 		return parsed, ErrMalformedTLS
 	}
 	bodyLen, err := readUint24(&cursor)
-	if err != nil || cursor.Remaining() < bodyLen {
+	if err != nil || cursor.Remaining() != bodyLen {
 		return parsed, ErrMalformedTLS
 	}
 	bodySlice, err := cursor.ReadBytes(bodyLen)
@@ -413,7 +413,7 @@ func ParseServerHello(handshakeMsg []byte) (ParsedServerHello, error) {
 		return parsed, ErrMalformedTLS
 	}
 	bodyLen, err := readUint24(&cursor)
-	if err != nil || cursor.Remaining() < bodyLen {
+	if err != nil || cursor.Remaining() != bodyLen {
 		return parsed, ErrMalformedTLS
 	}
 	bodySlice, err := cursor.ReadBytes(bodyLen)
@@ -548,7 +548,7 @@ func VerifyBoundCertificate(certMsg []byte, authKey [32]byte) (ed25519.PublicKey
 		return nil, ErrMalformedTLS
 	}
 	bodyLen, err := readUint24(&cursor)
-	if err != nil || cursor.Remaining() < bodyLen {
+	if err != nil || cursor.Remaining() != bodyLen {
 		return nil, ErrMalformedTLS
 	}
 	bodySlice, err := cursor.ReadBytes(bodyLen)
@@ -611,7 +611,7 @@ func VerifyCertificateVerify(msg []byte, certPub ed25519.PublicKey, transcriptHa
 		return ErrMalformedTLS
 	}
 	bodyLen, err := readUint24(&cursor)
-	if err != nil || bodyLen < 4 || cursor.Remaining() < bodyLen {
+	if err != nil || bodyLen < 4 || cursor.Remaining() != bodyLen {
 		return ErrMalformedTLS
 	}
 	scheme, err := cursor.ReadU16()
@@ -623,7 +623,7 @@ func VerifyCertificateVerify(msg []byte, certPub ed25519.PublicKey, transcriptHa
 		return ErrMalformedTLS
 	}
 	sig, err := cursor.ReadBytes(int(sigLen))
-	if err != nil {
+	if err != nil || cursor.Remaining() != 0 {
 		return ErrMalformedTLS
 	}
 	if !ed25519.Verify(certPub, certificateVerifyInput(transcriptHash), sig) {
@@ -646,7 +646,7 @@ func ParseFinished(msg []byte) ([32]byte, error) {
 		return out, ErrMalformedTLS
 	}
 	bodyLen, err := readUint24(&cursor)
-	if err != nil || bodyLen != 32 || cursor.Remaining() < 32 {
+	if err != nil || bodyLen != 32 || cursor.Remaining() != bodyLen {
 		return out, ErrMalformedTLS
 	}
 	data, err := cursor.ReadBytes(32)
@@ -697,53 +697,75 @@ func HKDFExpandLabel(secret []byte, label string, context []byte, length int) ([
 
 // DeriveHandshakeSecrets derives RFC 8446 handshake secret and client/server handshake traffic secrets.
 func DeriveHandshakeSecrets(tlsShared []byte, helloTranscriptHash [32]byte) (handshakeSecret, clientHS, serverHS [32]byte, err error) {
+	defer func() {
+		if err != nil {
+			clear(handshakeSecret[:])
+			clear(clientHS[:])
+			clear(serverHS[:])
+		}
+	}()
 	earlySecret, err := hkdf.Extract(sha256.New, zeroHash32[:], zeroHash32[:])
 	if err != nil {
-		return
+		return [32]byte{}, [32]byte{}, [32]byte{}, err
 	}
+	defer clear(earlySecret)
 	derived, err := HKDFExpandLabel(earlySecret, "derived", emptySHA256[:], 32)
 	if err != nil {
-		return
+		return [32]byte{}, [32]byte{}, [32]byte{}, err
 	}
+	defer clear(derived)
 	hs, err := hkdf.Extract(sha256.New, tlsShared, derived)
 	if err != nil {
-		return
+		return [32]byte{}, [32]byte{}, [32]byte{}, err
 	}
-	copy(handshakeSecret[:], hs)
+	defer clear(hs)
 	cHS, err := HKDFExpandLabel(hs, "c hs traffic", helloTranscriptHash[:], 32)
 	if err != nil {
-		return
+		return [32]byte{}, [32]byte{}, [32]byte{}, err
 	}
+	defer clear(cHS)
 	sHS, err := HKDFExpandLabel(hs, "s hs traffic", helloTranscriptHash[:], 32)
 	if err != nil {
-		return
+		return [32]byte{}, [32]byte{}, [32]byte{}, err
 	}
+	defer clear(sHS)
+	copy(handshakeSecret[:], hs)
 	copy(clientHS[:], cHS)
 	copy(serverHS[:], sHS)
-	return
+	return handshakeSecret, clientHS, serverHS, nil
 }
 
 // DeriveAppSecrets derives RFC 8446 master secret and client/server application traffic secrets.
 func DeriveAppSecrets(handshakeSecret [32]byte, serverFinishedTranscriptHash [32]byte) (clientApp, serverApp [32]byte, err error) {
+	defer func() {
+		if err != nil {
+			clear(clientApp[:])
+			clear(serverApp[:])
+		}
+	}()
 	derived, err := HKDFExpandLabel(handshakeSecret[:], "derived", emptySHA256[:], 32)
 	if err != nil {
-		return
+		return [32]byte{}, [32]byte{}, err
 	}
+	defer clear(derived)
 	master, err := hkdf.Extract(sha256.New, zeroHash32[:], derived)
 	if err != nil {
-		return
+		return [32]byte{}, [32]byte{}, err
 	}
+	defer clear(master)
 	cApp, err := HKDFExpandLabel(master, "c ap traffic", serverFinishedTranscriptHash[:], 32)
 	if err != nil {
-		return
+		return [32]byte{}, [32]byte{}, err
 	}
+	defer clear(cApp)
 	sApp, err := HKDFExpandLabel(master, "s ap traffic", serverFinishedTranscriptHash[:], 32)
 	if err != nil {
-		return
+		return [32]byte{}, [32]byte{}, err
 	}
+	defer clear(sApp)
 	copy(clientApp[:], cApp)
 	copy(serverApp[:], sApp)
-	return
+	return clientApp, serverApp, nil
 }
 
 // DeriveTrafficKeyIV derives RFC 8446 traffic key and IV from a traffic secret.

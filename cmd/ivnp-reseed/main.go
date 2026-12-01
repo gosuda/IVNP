@@ -180,7 +180,11 @@ func run(args []string, stdout, stderr io.Writer) int {
 	if *healthCheckURL != "" {
 		client := http.Client{Timeout: 3 * time.Second}
 		resp, checkErr := client.Get(*healthCheckURL)
-		if checkErr != nil || resp.StatusCode != http.StatusOK {
+		if checkErr != nil {
+			return 1
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
 			return 1
 		}
 		return 0
@@ -301,7 +305,35 @@ func run(args []string, stdout, stderr io.Writer) int {
 
 	// Bind the HTTP listeners before RSA keygen, router bootstrap, and the
 	// initial crawl pass so /health answers while startup work is running.
-	var httpServers []*http.Server
+	var (
+		httpServers     []*http.Server
+		adminHTTPServer *http.Server
+		pprofServer     *http.Server
+		serversShutdown bool
+	)
+	shutdownHTTPServers := func() {
+		if serversShutdown {
+			return
+		}
+		serversShutdown = true
+		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer shutdownCancel()
+		shutdownOne := func(srv *http.Server) {
+			if srv == nil {
+				return
+			}
+			if err := srv.Shutdown(shutdownCtx); err != nil {
+				_ = srv.Close()
+			}
+		}
+		for _, s := range httpServers {
+			shutdownOne(s)
+		}
+		shutdownOne(adminHTTPServer)
+		shutdownOne(pprofServer)
+	}
+	defer shutdownHTTPServers()
+
 	if !*runOnce {
 		for _, raw := range strings.Split(*listenAddr, ",") {
 			addr := strings.TrimSpace(raw)
@@ -444,9 +476,20 @@ func run(args []string, stdout, stderr io.Writer) int {
 		}(runner)
 	}
 
-	var probeRunning atomic.Int32
-	var initialPassDone atomic.Int32
-	var probeWG sync.WaitGroup
+	var (
+		probeMu         sync.Mutex
+		probeClosed     bool
+		probeRunning    atomic.Int32
+		initialPassDone atomic.Int32
+		probeWG         sync.WaitGroup
+	)
+	closeProber := func() {
+		probeMu.Lock()
+		probeClosed = true
+		probeMu.Unlock()
+		probeWG.Wait()
+	}
+	defer closeProber()
 	triggerProbePass := func(probeCtx context.Context) {
 		if store.Len() == 0 {
 			return
@@ -466,12 +509,21 @@ func run(args []string, stdout, stderr io.Writer) int {
 		if !probeRunning.CompareAndSwap(0, 1) {
 			return
 		}
-		probeWG.Go(func() {
+		probeMu.Lock()
+		if probeClosed {
+			probeMu.Unlock()
+			probeRunning.Store(0)
+			return
+		}
+		probeWG.Add(1)
+		probeMu.Unlock()
+		go func() {
+			defer probeWG.Done()
 			defer probeRunning.Store(0)
 			if success := prober.ProbeBatch(probeCtx, maxProbesPerPass); success > 0 {
 				logger.Debug("active crawl: probing pass completed", "reachable_peers", success)
 			}
-		})
+		}()
 	}
 
 	activeCrawlPass := func(crawlCtx context.Context) {
@@ -512,7 +564,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 		triggerProbePass(crawlCtx)
 	}
 
+	var refreshMu sync.Mutex
 	refreshPass := func(refreshCtx context.Context) error {
+		refreshMu.Lock()
+		defer refreshMu.Unlock()
 		start := time.Now()
 
 		activeCrawlPass(refreshCtx)
@@ -596,16 +651,23 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return nil
 	}
 
-	var adminHTTPServer *http.Server
 	if !*runOnce && *adminListen != "" {
 		adminHandler, adminErr := NewReseedAdminServer(ReseedAdminConfig{
-			ListenAddress:  *adminListen,
-			BearerToken:    *adminToken,
-			PrimaryNetID:   uint8(*netID),
-			PrimaryStore:   store,
-			PrimaryRouter:  routerSubsystem,
-			Dedicated:      dedicatedRunners,
-			TriggerPrimary: refreshPass,
+			ListenAddress: *adminListen,
+			BearerToken:   *adminToken,
+			PrimaryNetID:  uint8(*netID),
+			PrimaryStore:  store,
+			PrimaryRouter: routerSubsystem,
+			Dedicated:     dedicatedRunners,
+			TriggerPrimary: func(reqCtx context.Context) error {
+				mergedCtx, stopCancel := context.WithCancel(ctx)
+				stop := context.AfterFunc(reqCtx, stopCancel)
+				defer func() {
+					stop()
+					stopCancel()
+				}()
+				return refreshPass(mergedCtx)
+			},
 		})
 		if adminErr != nil {
 			logger.Error("failed to initialize reseed admin server", "error", adminErr)
@@ -628,7 +690,6 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return 0
 	}
 
-	var pprofServer *http.Server
 	if *pprofAddr != "" {
 		pprofServer = newPprofServer(*pprofAddr)
 		go func() {
@@ -653,18 +714,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 			logger.Info("shutting down reseed server...", "signal", sig.String(), "graceful_shutdown", *gracefulShutdown)
 			drainReseedRouters(sigCh, routerSubsystem, dedicatedRunners, *gracefulShutdown, logger)
 			cancel()
-			probeWG.Wait()
-			shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
-			for _, s := range httpServers {
-				_ = s.Shutdown(shutdownCtx)
-			}
-			if adminHTTPServer != nil {
-				_ = adminHTTPServer.Shutdown(shutdownCtx)
-			}
-			if pprofServer != nil {
-				_ = pprofServer.Shutdown(shutdownCtx)
-			}
-			shutdownCancel()
+			shutdownHTTPServers()
+			closeProber()
 			return 0
 		case <-crawlTicker.C:
 			activeCrawlPass(ctx)

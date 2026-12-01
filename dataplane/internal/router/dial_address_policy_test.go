@@ -77,13 +77,16 @@ func TestNTCP2PublicPeerAddressesRefuseNonPublicHostsBeforeDial(t *testing.T) {
 				t.Fatal(err)
 			}
 			var dials atomic.Int32
-			manager.ctx, manager.cancel = context.WithCancel(context.Background())
+			ctx, cancel := context.WithCancel(context.Background())
+			manager.mu.Lock()
+			manager.ctx, manager.cancel = ctx, cancel
 			manager.started = true
 			manager.bindings = TransportBindings{Clock: WallClock{}, DialStream: func(context.Context, Endpoint) (net.Conn, error) {
 				dials.Add(1)
 				return nil, errTestDialMustNotBeAttempted
 			}}
-			t.Cleanup(manager.cancel)
+			manager.mu.Unlock()
+			t.Cleanup(cancel)
 			if err := manager.openOutbound(t.Context(), info.Hash()); !errors.Is(err, ErrNTCP2Peer) {
 				t.Fatalf("openOutbound error = %v, want %v", err, ErrNTCP2Peer)
 			}
@@ -148,9 +151,12 @@ func TestSSU2PublicPeerAddressesRefuseNonPublicHostsBeforeDial(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			manager.ctx, manager.cancel = context.WithCancel(context.Background())
+			ctx, cancel := context.WithCancel(context.Background())
+			manager.mu.Lock()
+			manager.ctx, manager.cancel = ctx, cancel
 			manager.bindings = TransportBindings{Clock: WallClock{}}
-			t.Cleanup(manager.cancel)
+			manager.mu.Unlock()
+			t.Cleanup(cancel)
 			if _, _, err := manager.resolveOutbound(info.Hash()); !errors.Is(err, ErrSSU2Peer) {
 				t.Fatalf("resolveOutbound error = %v, want %v", err, ErrSSU2Peer)
 			}

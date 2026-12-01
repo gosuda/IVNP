@@ -40,12 +40,12 @@ func (c *Client) Describe(ctx context.Context, location *url.URL) (Gateway, erro
 	if err != nil {
 		return Gateway{}, fmt.Errorf("upnp: fetch device description: %w", err)
 	}
+	if response == nil || response.Body == nil {
+		return Gateway{}, fmt.Errorf("upnp: device description has no body")
+	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
 		return Gateway{}, fmt.Errorf("upnp: device description returned HTTP %d", response.StatusCode)
-	}
-	if response.Body == nil {
-		return Gateway{}, fmt.Errorf("upnp: device description has no body")
 	}
 
 	description, err := parseDescription(io.LimitReader(response.Body, 1<<20))

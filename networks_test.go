@@ -1113,3 +1113,64 @@ func TestDestinationInheritsRouterNetworksAndDefaultOrder(t *testing.T) {
 		t.Fatalf("subset destination networks = %v, want [lan]", got)
 	}
 }
+
+func TestConfigRejectsPrivateAdvertisedOnPublicProfile(t *testing.T) {
+	privateAddrs := []struct {
+		bind string
+		adv  string
+	}{
+		{"0.0.0.0:41000", "10.0.0.1:41000"},
+		{"0.0.0.0:41000", "172.16.0.1:41000"},
+		{"0.0.0.0:41000", "192.168.1.1:41000"},
+		{"[::]:41000", "[fd00::1]:41000"},
+	}
+	for _, tc := range privateAddrs {
+		bind := netip.MustParseAddrPort(tc.bind)
+		adv := netip.MustParseAddrPort(tc.adv)
+
+		pub := I2PNetwork(WithDisableSSU2(), WithListenTCP(bind), WithAdvertiseTCP(adv))
+		if _, _, err := networkSpecs(NewRouterConfig(pub)); !errors.Is(err, ErrInvalidConfig) {
+			t.Fatalf("public profile accepted private Advertised %s: err=%v", tc.adv, err)
+		}
+
+		ded := NewDedicatedNetwork("corp", 77, WithDisableSSU2(), WithListenTCP(bind), WithAdvertiseTCP(adv))
+		if _, _, err := networkSpecs(NewRouterConfig(ded)); err != nil {
+			t.Fatalf("dedicated profile rejected private Advertised %s: %v", tc.adv, err)
+		}
+	}
+}
+
+func TestConfigWithAndWithDialPolicyPreventSliceAliasing(t *testing.T) {
+	seed1 := []byte("seed-one")
+	seed2 := []byte("seed-two")
+	seed3 := []byte("seed-three")
+	baseNet := NewDedicatedNetwork("corp", 77, WithDisableReseed(), WithPeerSeeds(seed1))
+	baseNet.Bootstrap.RouterInfos = append(make([][]byte, 0, 4), []byte("seed-one"))
+	base := NewRouterConfig(baseNet)
+
+	derivedA := base.With(WithNetwork("corp", WithPeerSeeds(seed2)))
+	derivedB := base.With(WithNetwork("corp", WithPeerSeeds(seed3)))
+	if len(base.Networks[0].Bootstrap.RouterInfos) != 1 {
+		t.Fatalf("base RouterInfos mutated: %v", base.Networks[0].Bootstrap.RouterInfos)
+	}
+	if string(derivedA.Networks[0].Bootstrap.RouterInfos[1]) != "seed-two" {
+		t.Fatalf("derivedA RouterInfos[1] = %q, want seed-two", derivedA.Networks[0].Bootstrap.RouterInfos[1])
+	}
+	if string(derivedB.Networks[0].Bootstrap.RouterInfos[1]) != "seed-three" {
+		t.Fatalf("derivedB RouterInfos[1] = %q, want seed-three", derivedB.Networks[0].Bootstrap.RouterInfos[1])
+	}
+
+	// Mutating caller slices after WithDialPolicy must not affect the config.
+	nets := []string{"lan", "i2p"}
+	legs := []DialLeg{{Network: "lan", After: 0}, {Network: "i2p", After: time.Second}}
+	opt := WithDialPolicy(DialPolicy{Networks: nets, Legs: legs})
+	nets[0] = "mutated"
+	legs[0].Network = "mutated"
+	cfg1 := DefaultDestinationConfig(opt)
+	cfg2 := DefaultDestinationConfig(opt)
+	cfg1.DialPolicy.Networks[0] = "changed-in-cfg1"
+	cfg1.DialPolicy.Legs[0].Network = "changed-in-cfg1"
+	if cfg2.DialPolicy.Networks[0] != "lan" || cfg2.DialPolicy.Legs[0].Network != "lan" {
+		t.Fatalf("WithDialPolicy aliased slices across configs: %+v", cfg2.DialPolicy)
+	}
+}

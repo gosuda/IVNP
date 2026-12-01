@@ -1196,3 +1196,68 @@ func TestHTTPProxyScrubsRefererAndAcceptHeaders(t *testing.T) {
 		})
 	}
 }
+
+func TestSOCKS5RejectsAuthMethodsWithRFC1928TwoByteReply(t *testing.T) {
+	proxy := startSOCKS5Proxy(t, pipeNetwork(func(net.Conn) {}), 1)
+	conn, err := net.Dial("tcp", proxy.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if _, err := conn.Write([]byte{5, 1, 2}); err != nil {
+		t.Fatal(err)
+	}
+	reply, err := io.ReadAll(conn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(reply) != 2 || reply[0] != 5 || reply[1] != 0xff {
+		t.Fatalf("auth rejection reply = %x, want 05ff", reply)
+	}
+}
+
+func TestSOCKS5CloseWaitTerminatesSilentRemoteRelay(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		listener := newPipeListener()
+		peerSide, relaySide := net.Pipe()
+		defer peerSide.Close()
+		proxy, err := NewSOCKS5Proxy(SOCKS5Config{
+			Network: &testNetwork{dial: func(context.Context, string) (net.Conn, error) {
+				return relaySide, nil
+			}},
+			ListenAddress: "127.0.0.1:0",
+			Listen:        func(context.Context, string, string) (net.Listener, error) { return listener, nil },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := proxy.Start(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		client, err := listener.dial()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer client.Close()
+		_, _ = client.Write([]byte{5, 1, 0})
+		var method [2]byte
+		if _, err := io.ReadFull(client, method[:]); err != nil {
+			t.Fatal(err)
+		}
+		req := append([]byte{5, 1, 0, 3, byte(len(testB32))}, []byte(testB32)...)
+		req = append(req, 0, 80)
+		_, _ = client.Write(req)
+		var reply [10]byte
+		if _, err := io.ReadFull(client, reply[:]); err != nil || reply[1] != 0 {
+			t.Fatalf("SOCKS reply = %v, %v", reply, err)
+		}
+		synctest.Wait()
+
+		if err := proxy.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := proxy.Wait(); err != nil {
+			t.Fatal(err)
+		}
+	})
+}

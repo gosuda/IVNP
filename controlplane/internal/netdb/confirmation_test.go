@@ -341,3 +341,82 @@ func TestFailedSendPublicationUsesShortSendRetryDelay(t *testing.T) {
 		t.Fatalf("periodic publication after PublicationSendRetryDelay = %d, %v", sent, err)
 	}
 }
+
+type hookPublicationRoute struct {
+	gateway foundation.Hash
+	hook    func()
+}
+
+func (r hookPublicationRoute) NetDBReplyPath() (foundation.Hash, uint32, bool) {
+	if r.hook != nil {
+		r.hook()
+	}
+	return r.gateway, 0, true
+}
+
+func TestConfirmedPublicationGenerationMismatchRetiresTokenWithoutSend(t *testing.T) {
+	var local, gateway, key foundation.Hash
+	local[0], gateway[0], key[0] = 1, 2, 9
+	database := NewDatabase(local, DefaultBucketCapacity)
+	addRequestTestFloodfill(database, requestTestHash(3))
+
+	now := uint64(1_000)
+	nextTok := uint32(100)
+	registry := NewPublicationTokenRegistry(func() uint64 { return now }, func() uint32 { nextTok++; return nextTok })
+	sender := new(publicationTestSender)
+
+	var publication *confirmedPublication
+	replaced := false
+	route := hookPublicationRoute{
+		gateway: gateway,
+		hook: func() {
+			if !replaced {
+				replaced = true
+				publication.replace([]byte{2})
+			}
+		},
+	}
+	publication = newConfirmedPublication(
+		database, sender, route, registry,
+		func() uint64 { return now }, func() uint32 { return 23 },
+		key, foundation.I2NPStoreLeaseSet2, nil, 1, nil,
+	)
+	t.Cleanup(publication.close)
+	publication.replace([]byte{1})
+
+	sent, err := publication.maintain(t.Context(), true)
+	if err != nil {
+		t.Fatalf("first maintain() error = %v", err)
+	}
+	if sent != 0 || len(sender.messages) != 0 {
+		t.Fatalf("stale generation was sent: sent = %d, messages = %d, want 0", sent, len(sender.messages))
+	}
+	registry.mu.Lock()
+	leakedTokens := len(registry.active)
+	registry.mu.Unlock()
+	if leakedTokens != 0 {
+		t.Fatalf("stale generation leaked %d active tokens, want 0", leakedTokens)
+	}
+
+	sent, err = publication.maintain(t.Context(), false)
+	if err != nil {
+		t.Fatalf("follow-up maintain() error = %v", err)
+	}
+	if sent != 1 || len(sender.messages) != 1 {
+		t.Fatalf("sent = %d, messages = %d, want 1", sent, len(sender.messages))
+	}
+	store, err := foundation.I2NPParseDatabaseStore(sender.messages[0].Payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(store.Data) != 1 || store.Data[0] != 2 {
+		t.Fatalf("sent store data = %v, want [2]", store.Data)
+	}
+	registry.mu.Lock()
+	activeCount := len(registry.active)
+	_, hasCurrent := registry.active[store.ReplyToken]
+	registry.mu.Unlock()
+	if activeCount != 1 || !hasCurrent {
+		t.Fatalf("active tokens = %d (hasCurrent=%t), want 1", activeCount, hasCurrent)
+	}
+}

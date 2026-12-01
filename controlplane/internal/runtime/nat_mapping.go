@@ -235,17 +235,31 @@ func (p *natMappingPublisher) AddressesForAllSockets(ctx context.Context, ntcp2,
 		mapping, err := p.attemptEpoch(workerCtx, specs[i], 0, 0)
 		if err != nil {
 			p.logger.Warn("automatic port mapping unavailable", "transport", specs[i].transport, "error", err)
-		} else {
-			p.mu.Lock()
-			p.active[specs[i].addressIndex] = mapping
+		}
+		p.mu.Lock()
+		if p.closed {
 			p.mu.Unlock()
-			p.logger.Info("automatic port mapping established", "transport", specs[i].transport, "method", mapping.method, "public", mapping.public.String(), "port", mapping.externalPort, "lease", mapping.lifetime)
+			if mapping != nil {
+				p.remove(mapping)
+			}
+			return nil, net.ErrClosed
+		}
+		if mapping != nil {
+			p.active[specs[i].addressIndex] = mapping
 		}
 		p.wg.Add(1)
+		p.mu.Unlock()
+		if mapping != nil {
+			p.logger.Info("automatic port mapping established", "transport", specs[i].transport, "method", mapping.method, "public", mapping.public.String(), "port", mapping.externalPort, "lease", mapping.lifetime)
+		}
 		go p.maintain(workerCtx, specs[i], mapping)
 	}
 
 	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return nil, net.ErrClosed
+	}
 	addresses := p.addressesLocked()
 	reachable := p.reachableLocked()
 	p.mu.Unlock()

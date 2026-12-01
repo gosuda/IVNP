@@ -257,11 +257,12 @@ type destinationRuntime struct {
 	requests  *netdb.RequestManager
 	publisher *destinationPublisher
 	// +checklocks:maintenanceMu
-	tunnels                 *dataplane.TunnelRuntime
-	sender                  *router.StreamingTunnelSender
-	bandwidth               *dataplane.RouterDestinationBandwidthLimiter
-	rxBandwidth             *dataplane.RouterDestinationBandwidthLimiter
-	session                 *dataplane.RouterDestinationSession
+	tunnels     *dataplane.TunnelRuntime
+	sender      *router.StreamingTunnelSender
+	bandwidth   *dataplane.RouterDestinationBandwidthLimiter
+	rxBandwidth *dataplane.RouterDestinationBandwidthLimiter
+	session     *dataplane.RouterDestinationSession
+	// +checklocks:maintenanceMu
 	unregister              []func()
 	once                    sync.Once
 	maintenanceMu           sync.Mutex
@@ -474,7 +475,8 @@ func (r *destinationRuntime) forceReplaceRelayed() {
 type Controller struct {
 	config  state.ConfigurationOperating
 	stateMu sync.Mutex
-	store   *state.SecureStateStore
+	// +checklocks:stateMu
+	store *state.SecureStateStore
 	// +checklocks:stateMu
 	stateLock *state.SecureStateLock
 	// +checklocks:stateMu
@@ -487,8 +489,9 @@ type Controller struct {
 	promoteToMaster   bool
 	lockRetryInterval time.Duration
 	promoted          atomic.Bool
-	bundle            state.SecureStateBundle
-	database          *netdb.Database
+	// +checklocks:mu
+	bundle   state.SecureStateBundle
+	database *netdb.Database
 	// +checklocks:stateMu
 	netdbStore *netdb.RouterInfoStore
 	// +checklocks:stateMu
@@ -1495,6 +1498,11 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 			},
 		}
 		if !options.DisableClientDestinations {
+			onRelease := func(runtime *destinationRuntime) {
+				if d != nil {
+					d.removeClientRuntime(runtime)
+				}
+			}
 			for name, encoded := range bundle.DestinationPrivate {
 				destination, importErr := takeDecodedDestination(decodedDestinations, name, encoded)
 				if importErr != nil {
@@ -1504,7 +1512,7 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 				if encrypted, ok := bundle.EncryptedLeaseSetPolicies[name]; ok {
 					policy = &encrypted
 				}
-				clientRuntime, createErr := destinationFactory.create(name, destination, policy, bundle.DestinationAddressPolicies[name], nil, nil, nil, false, nil, nil)
+				clientRuntime, createErr := destinationFactory.create(name, destination, policy, bundle.DestinationAddressPolicies[name], nil, nil, nil, false, nil, nil, onRelease)
 				if createErr != nil {
 					return nil, createErr
 				}
@@ -1677,9 +1685,6 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 		explorationWake:        make(chan struct{}, 1),
 		tunnelWake:             make(chan struct{}, 1),
 		netdbSaveWake:          make(chan struct{}, 1),
-	}
-	for _, clientRuntime := range clientRuntimes {
-		clientRuntime.onRelease = d.removeClientRuntime
 	}
 	if destinationFactory != nil {
 		destinationFactory.requestTunnelMaintenance = func(runtime *destinationRuntime) {
@@ -2114,27 +2119,31 @@ func (d *Controller) netdbSaveLoop() {
 		case <-d.ctx.Done():
 			return
 		case <-d.netdbSaveWake:
+			var saveErr error
 			d.stateMu.Lock()
 			if d.ctx.Err() != nil {
 				d.stateMu.Unlock()
 				return
 			}
 			if d.netdbStore != nil {
-				if err := d.netdbStore.Save(); err != nil && d.ctx.Err() == nil {
-					d.recordMaintenanceError(err)
+				if err := d.netdbStore.Save(); err != nil {
+					saveErr = errors.Join(saveErr, err)
 				}
 			}
 			if d.responderStore != nil {
-				if err := d.responderStore.Save(); err != nil && d.ctx.Err() == nil {
-					d.recordMaintenanceError(err)
+				if err := d.responderStore.Save(); err != nil {
+					saveErr = errors.Join(saveErr, err)
 				}
 			}
 			if d.ssu2TokenStore != nil {
-				if err := d.ssu2TokenStore.Save(); err != nil && d.ctx.Err() == nil {
-					d.recordMaintenanceError(err)
+				if err := d.ssu2TokenStore.Save(); err != nil {
+					saveErr = errors.Join(saveErr, err)
 				}
 			}
 			d.stateMu.Unlock()
+			if saveErr != nil && d.ctx.Err() == nil {
+				d.recordMaintenanceError(saveErr)
+			}
 		}
 	}
 }
@@ -2323,6 +2332,10 @@ func (d *Controller) requestDestinationPublication(runtime *destinationRuntime) 
 	}
 	debounce := cmp.Or(d.publishDebounce, destinationPublishDebounce)
 	runtime.publishMu.Lock()
+	if !runtime.active() {
+		runtime.publishMu.Unlock()
+		return
+	}
 	now := time.Now()
 	if !now.Before(runtime.publishNext) {
 		runtime.publishNext = now.Add(debounce)
@@ -2334,22 +2347,31 @@ func (d *Controller) requestDestinationPublication(runtime *destinationRuntime) 
 		runtime.publishTimer = time.AfterFunc(runtime.publishNext.Sub(now), func() {
 			runtime.publishMu.Lock()
 			runtime.publishTimer = nil
+			if !runtime.active() {
+				runtime.publishMu.Unlock()
+				return
+			}
 			runtime.publishNext = time.Now().Add(debounce)
 			runtime.publishMu.Unlock()
-			d.enqueueDestinationPublication(runtime)
+			if runtime.active() {
+				d.enqueueDestinationPublication(runtime)
+			}
 		})
 	}
 	runtime.publishMu.Unlock()
 }
 
 func (d *Controller) enqueueDestinationPublication(runtime *destinationRuntime) {
+	if !runtime.active() || (d.ctx != nil && d.ctx.Err() != nil) {
+		return
+	}
 	runtime.publishDirty.Store(true)
 	if !runtime.publishQueued.CompareAndSwap(destinationMaintenanceIdle, destinationMaintenanceQueued) {
 		return
 	}
 	select {
 	case d.destinationPublishWake <- runtime:
-	case <-d.ctx.Done():
+	default:
 		runtime.publishQueued.Store(destinationMaintenanceIdle)
 	}
 }
@@ -2784,6 +2806,7 @@ func (d *Controller) teardown() error {
 			clear(d.destinationFactory.staticPrivate)
 		}
 		d.destinationMu.Unlock()
+		d.mu.Lock()
 		d.stateMu.Lock()
 		if d.netdbStore != nil {
 			result = errors.Join(result, d.netdbStore.Save())
@@ -2794,15 +2817,19 @@ func (d *Controller) teardown() error {
 		if d.store != nil {
 			result = errors.Join(result, d.store.Save(d.bundle))
 			result = errors.Join(result, d.store.Close())
+			d.store = nil
 		}
 		d.bundle.ReleaseSensitive()
 		if d.stateLock != nil {
 			result = errors.Join(result, d.stateLock.Close())
+			d.stateLock = nil
 		}
 		if d.taintedDir != "" {
 			_ = os.RemoveAll(d.taintedDir)
+			d.taintedDir = ""
 		}
 		d.stateMu.Unlock()
+		d.mu.Unlock()
 		d.registry.IncLifecycleStops()
 		d.registry.SetLifecycleRunning(0)
 		d.teardownErr = result
@@ -3382,11 +3409,20 @@ func (d *Controller) ListDestinations(context.Context) ([]DestinationSummary, er
 		return nil, net.ErrClosed
 	}
 	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		return nil, net.ErrClosed
+	}
 	private := make(map[string][]byte, len(d.bundle.DestinationPrivate))
 	for name, encoded := range d.bundle.DestinationPrivate {
 		private[name] = append([]byte(nil), encoded...)
 	}
 	d.mu.Unlock()
+	defer func() {
+		for _, encoded := range private {
+			clear(encoded)
+		}
+	}()
 	items := make([]DestinationSummary, 0, len(private))
 	for name, encoded := range private {
 		destination, err := foundation.ImportLocalDestination(encoded)
@@ -3405,7 +3441,7 @@ func (d *Controller) ListDestinations(context.Context) ([]DestinationSummary, er
 // empty set removes all encrypted-only remote address policies for that local
 // destination.
 func (d *Controller) UpdateDestinationAddressPolicies(name string, policies []state.SecureStateRemoteELSAuthorization) error {
-	if d == nil || d.store == nil {
+	if d == nil {
 		return net.ErrClosed
 	}
 	d.destinationMu.Lock()
@@ -3422,6 +3458,13 @@ func (d *Controller) UpdateDestinationAddressPolicies(name string, policies []st
 
 	d.mu.Lock()
 	if d.closed {
+		d.mu.Unlock()
+		return net.ErrClosed
+	}
+	d.stateMu.Lock()
+	hasStore := d.store != nil
+	d.stateMu.Unlock()
+	if !hasStore {
 		d.mu.Unlock()
 		return net.ErrClosed
 	}
@@ -3466,9 +3509,22 @@ func (d *Controller) UpdateDestinationAddressPolicies(name string, policies []st
 		}
 	}
 
+	d.mu.Lock()
 	d.stateMu.Lock()
+	if d.store == nil {
+		d.stateMu.Unlock()
+		d.mu.Unlock()
+		if active != nil {
+			_ = active.sender.UpdateRemoteELS(previousContexts)
+		}
+		return net.ErrClosed
+	}
 	err = d.store.Save(next)
+	if err == nil {
+		d.bundle = next
+	}
 	d.stateMu.Unlock()
+	d.mu.Unlock()
 	if err != nil {
 		if active != nil {
 			err = errors.Join(err, active.sender.UpdateRemoteELS(previousContexts))
@@ -3476,9 +3532,6 @@ func (d *Controller) UpdateDestinationAddressPolicies(name string, policies []st
 		return err
 	}
 
-	d.mu.Lock()
-	d.bundle = next
-	d.mu.Unlock()
 	committed = true
 	// The replacement map is a deep clone, so every superseded in-memory
 	// credential can be wiped without touching the newly committed bundle.
@@ -4382,23 +4435,23 @@ func (d *Controller) masterLockRetryLoop() {
 
 func (d *Controller) tryPromoteToMaster() (bool, error) {
 	d.mu.Lock()
-	if d.closed || !d.started {
-		d.mu.Unlock()
+	ctxCanceled := d.ctx != nil && d.ctx.Err() != nil
+	inactive := d.closed || !d.started || ctxCanceled
+	d.mu.Unlock()
+	if inactive {
 		return false, nil
 	}
-	d.mu.Unlock()
 
 	d.stateMu.Lock()
-	defer d.stateMu.Unlock()
-
-	if d.ctx != nil && d.ctx.Err() != nil {
-		return false, nil
-	}
 	if d.promoted.Load() || d.taintedDir == "" || d.masterStatePath == "" {
+		d.stateMu.Unlock()
 		return false, nil
 	}
+	masterStatePath := d.masterStatePath
+	masterKeyPath := d.masterKeyPath
+	d.stateMu.Unlock()
 
-	masterStore, err := state.SecureStateNewStore(d.masterStatePath, d.masterKeyPath)
+	masterStore, err := state.SecureStateNewStore(masterStatePath, masterKeyPath)
 	if err != nil {
 		return false, err
 	}
@@ -4410,6 +4463,22 @@ func (d *Controller) tryPromoteToMaster() (bool, error) {
 	if err != nil {
 		_ = masterStore.Close()
 		return false, err
+	}
+
+	var oldTainted string
+	d.destinationMu.Lock()
+	d.mu.Lock()
+	d.stateMu.Lock()
+
+	ctxCanceled = d.ctx != nil && d.ctx.Err() != nil
+	cannotPromote := d.closed || !d.started || ctxCanceled || d.promoted.Load() || d.taintedDir == ""
+	if cannotPromote {
+		d.stateMu.Unlock()
+		d.mu.Unlock()
+		d.destinationMu.Unlock()
+		_ = masterLock.Close()
+		_ = masterStore.Close()
+		return false, nil
 	}
 
 	var masterNetDBStore *netdb.RouterInfoStore
@@ -4461,6 +4530,9 @@ func (d *Controller) tryPromoteToMaster() (bool, error) {
 	}
 
 	if err := masterStore.Save(d.bundle); err != nil {
+		d.stateMu.Unlock()
+		d.mu.Unlock()
+		d.destinationMu.Unlock()
 		_ = masterLock.Close()
 		_ = masterStore.Close()
 		return false, err
@@ -4491,9 +4563,13 @@ func (d *Controller) tryPromoteToMaster() (bool, error) {
 		d.ssu2TokenStore = masterSSU2TokenStore
 	}
 
-	oldTainted := d.taintedDir
+	oldTainted = d.taintedDir
 	d.taintedDir = ""
 	d.promoted.Store(true)
+
+	d.stateMu.Unlock()
+	d.mu.Unlock()
+	d.destinationMu.Unlock()
 
 	if oldTainted != "" {
 		_ = os.RemoveAll(oldTainted)

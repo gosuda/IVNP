@@ -69,6 +69,8 @@ type DestinationSession struct {
 
 	routeMu sync.RWMutex
 	// +checklocks:routeMu
+	closed bool
+	// +checklocks:routeMu
 	routes map[destination.DestinationRoute]*destinationSubscription
 }
 
@@ -357,6 +359,9 @@ func (s *DestinationSession) SubscribeBounded(route destination.DestinationRoute
 	subscription := &destinationSubscription{owner: s, route: route, messages: make(chan *destination.ReceivedMessage, capacity), done: make(chan struct{}), maxBytes: maxBytes, shared: shared}
 	s.routeMu.Lock()
 	defer s.routeMu.Unlock()
+	if s.closed {
+		return nil, net.ErrClosed
+	}
 	for existing := range s.routes {
 		subscribeBoundedRejected := existing.Protocol == route.Protocol
 		if subscribeBoundedRejected {
@@ -391,6 +396,7 @@ func (s *DestinationSession) shutdown() {
 	}
 	s.once.Do(func() {
 		s.routeMu.Lock()
+		s.closed = true
 		subscriptions := make([]*destinationSubscription, 0, len(s.routes))
 		for _, subscription := range s.routes {
 			subscriptions = append(subscriptions, subscription)

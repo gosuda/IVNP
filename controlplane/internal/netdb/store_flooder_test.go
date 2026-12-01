@@ -6,6 +6,7 @@ import (
 	"errors"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"gosuda.org/ivnp/foundation"
@@ -197,4 +198,104 @@ func TestStoreFlooderEnqueueSkipsPropagationTrafficAndOwnsPayload(t *testing.T) 
 	if err = flooder.Enqueue(requestTestHash(2), store); !errors.Is(err, ErrStoreFlooderClosed) {
 		t.Fatalf("closed enqueue error = %v", err)
 	}
+}
+
+func TestStoreFlooderThrottleCountSaturatesWithoutWrap(t *testing.T) {
+	local, key := requestTestHash(1), requestTestHash(99)
+	flooder, err := NewStoreFlooder(StoreFlooderConfig{
+		Database: NewDatabase(local, DefaultBucketCapacity),
+		Sender:   new(storeFloodCapture),
+		Local:    local,
+		Now:      func() uint64 { return 1_000 },
+		Random:   func() uint32 { return 7 },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer flooder.Close()
+
+	allowed := 0
+	for i := range 270 {
+		data := []byte{byte(i), byte(i >> 8), 0xaa}
+		store := foundation.I2NPDatabaseStoreMessage{Key: key, Type: foundation.I2NPStoreLeaseSet2, Data: data}
+		if flooder.markNew(store, 1_000) {
+			allowed++
+		}
+	}
+	if allowed != storeFlooderMaxFloodsPerKey {
+		t.Fatalf("allowed floods = %d, want %d (uint8 counter wrapped)", allowed, storeFlooderMaxFloodsPerKey)
+	}
+}
+
+type blockingFloodSender struct {
+	started chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (s *blockingFloodSender) Send(_ context.Context, _ RouterRef, _ foundation.I2NPMessage) error {
+	s.once.Do(func() { close(s.started) })
+	<-s.release
+	return nil
+}
+
+func TestStoreFlooderCloseUnstartedDrainsAndConcurrentCloseWaits(t *testing.T) {
+	local := requestTestHash(1)
+	database := NewDatabase(local, DefaultBucketCapacity)
+	addRequestTestFloodfill(database, requestTestHash(3))
+
+	unstarted, err := NewStoreFlooder(StoreFlooderConfig{
+		Database: database, Sender: new(storeFloodCapture), Local: local,
+		Now: func() uint64 { return 1_000 }, Random: func() uint32 { return 1 },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := []byte{0xde, 0xad, 0xbe, 0xef}
+	unstarted.jobs <- storeFloodJob{store: foundation.I2NPDatabaseStoreMessage{Key: requestTestHash(9), Data: payload}}
+	if err = unstarted.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if len(unstarted.jobs) != 0 {
+		t.Fatalf("unstarted Close left %d jobs queued", len(unstarted.jobs))
+	}
+	for i, b := range payload {
+		if b != 0 {
+			t.Fatalf("unstarted Close left payload[%d] = %x non-zero", i, b)
+		}
+	}
+
+	synctest.Test(t, func(t *testing.T) {
+		sender := &blockingFloodSender{started: make(chan struct{}), release: make(chan struct{})}
+		started, err := NewStoreFlooder(StoreFlooderConfig{
+			Database: database, Sender: sender, Local: local,
+			Now: func() uint64 { return 1_000 }, Random: func() uint32 { return 1 },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = started.Start(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		started.jobs <- storeFloodJob{store: foundation.I2NPDatabaseStoreMessage{Key: requestTestHash(9), Type: foundation.I2NPStoreLeaseSet2, Data: []byte{1, 2, 3}}}
+		<-sender.started
+
+		close1Done := make(chan struct{})
+		close2Done := make(chan struct{})
+		go func() { _ = started.Close(); close(close1Done) }()
+		go func() { _ = started.Close(); close(close2Done) }()
+		synctest.Wait()
+
+		select {
+		case <-close1Done:
+			t.Fatal("first Close returned before worker exited")
+		case <-close2Done:
+			t.Fatal("second Close returned before worker exited")
+		default:
+		}
+
+		close(sender.release)
+		<-close1Done
+		<-close2Done
+	})
 }

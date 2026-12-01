@@ -142,7 +142,7 @@ func (p *SOCKS5Proxy) serveConnection(connection net.Conn) {
 		noAuth = noAuth || method == 0
 	}
 	if !noAuth {
-		p.reply(connection, 0xff)
+		_, _ = connection.Write([]byte{5, 0xff})
 		return
 	}
 	if _, err := connection.Write([]byte{5, 0}); err != nil {
@@ -195,7 +195,7 @@ func (p *SOCKS5Proxy) serveConnection(connection net.Conn) {
 	outbound, err := p.config.Network.DialI2P(ctx, address)
 	_ = connection.SetReadDeadline(time.Now())
 	<-watchDone
-	if resetErr := connection.SetDeadline(time.Time{}); resetErr != nil {
+	if resetErr := connection.SetDeadline(time.Now().Add(p.config.HandshakeTimeout)); resetErr != nil {
 		if outbound != nil {
 			_ = outbound.Close()
 		}
@@ -206,6 +206,8 @@ func (p *SOCKS5Proxy) serveConnection(connection net.Conn) {
 		return
 	}
 	defer outbound.Close()
+	stop := context.AfterFunc(p.server.runningContext(), func() { _ = outbound.Close() })
+	defer stop()
 	if !p.reply(connection, 0) {
 		return
 	}
@@ -213,11 +215,10 @@ func (p *SOCKS5Proxy) serveConnection(connection net.Conn) {
 }
 
 func (p *SOCKS5Proxy) reply(connection net.Conn, code byte) bool {
-	if err := connection.SetDeadline(time.Time{}); err != nil {
+	if _, err := connection.Write([]byte{5, code, 0, 1, 0, 0, 0, 0, 0, 0}); err != nil {
 		return false
 	}
-	_, err := connection.Write([]byte{5, code, 0, 1, 0, 0, 0, 0, 0, 0})
-	return err == nil
+	return connection.SetDeadline(time.Time{}) == nil
 }
 
 const minSOCKS5HandshakeBytes = len("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.b32.i2p") + 7

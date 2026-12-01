@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"gosuda.org/ivnp/node"
 	"gosuda.org/ivnp/state"
 )
 
@@ -26,6 +27,7 @@ const (
 	configBackupMissing       = "no configuration backup"
 	configBackupSuffix        = ".bak"
 	configRequestBodyLimit    = 64 << 10
+	maxConfigBytes            = 1 << 20
 	configStatusSaved         = "saved"
 	configStatusUnchanged     = "unchanged"
 	configUnknownKeyMessage   = "unknown or non-editable configuration key"
@@ -92,12 +94,17 @@ type iniUpdate struct {
 	remove  bool
 }
 
+type jsonReply struct {
+	status int
+	body   any
+}
+
 func (s *WebUIServer) handleConfig(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
 		s.getConfig(w, r)
 	case http.MethodPatch:
-		s.withNode(s.patchConfig)(w, r)
+		s.patchConfig(w, r)
 	default:
 		methodNotAllowed(w, "GET, PATCH")
 	}
@@ -165,10 +172,10 @@ func (s *WebUIServer) getConfig(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	var running *state.ConfigurationOperating
-	if current := s.currentNode(); current != nil {
+	s.sampleNode(func(current *node.Subsystem) {
 		config := current.Config()
 		running = &config
-	}
+	})
 	var effective *state.ConfigurationOperating
 	if fileConfig != nil {
 		config := s.effectiveConfig(*fileConfig)
@@ -248,17 +255,15 @@ func (s *WebUIServer) authorizeConfigWrite(w http.ResponseWriter, r *http.Reques
 // revision. The caller must hold configMu.
 //
 // +checklocks:s.configMu
-func (s *WebUIServer) readConfigForWrite(w http.ResponseWriter, revision string) ([]byte, bool) {
+func (s *WebUIServer) readConfigForWrite(revision string) ([]byte, *jsonReply) {
 	content, err := os.ReadFile(s.config.ConfigPath)
 	if err != nil {
-		writeAPIError(w, http.StatusInternalServerError, "cannot read configuration")
-		return nil, false
+		return nil, &jsonReply{status: http.StatusInternalServerError, body: map[string]string{"error": "cannot read configuration"}}
 	}
 	if current := configRevision(content); current != revision {
-		writeJSONResponse(w, http.StatusConflict, configConflictResponse{Error: configChangedOnDisk, Revision: current})
-		return nil, false
+		return nil, &jsonReply{status: http.StatusConflict, body: configConflictResponse{Error: configChangedOnDisk, Revision: current}}
 	}
-	return content, true
+	return content, nil
 }
 
 func (s *WebUIServer) patchConfig(w http.ResponseWriter, r *http.Request) {
@@ -276,11 +281,25 @@ func (s *WebUIServer) patchConfig(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	var reply jsonReply
+	attached := false
+	s.sampleNode(func(*node.Subsystem) {
+		attached = true
+		reply = s.applyConfigPatch(r.RemoteAddr, request)
+	})
+	if !attached {
+		writeRestarting(w)
+		return
+	}
+	writeJSONResponse(w, reply.status, reply.body)
+}
+
+func (s *WebUIServer) applyConfigPatch(remoteAddr string, request configPatchRequest) jsonReply {
 	s.configMu.Lock()
 	defer s.configMu.Unlock()
-	current, ok := s.readConfigForWrite(w, request.Revision)
-	if !ok {
-		return
+	current, errReply := s.readConfigForWrite(request.Revision)
+	if errReply != nil {
+		return *errReply
 	}
 	previous, previousErr := state.ConfigurationParseOperating(string(current), s.config.ConfigPath)
 	updates := make([]iniUpdate, 0, len(request.Changes)+1)
@@ -291,8 +310,7 @@ func (s *WebUIServer) patchConfig(w http.ResponseWriter, r *http.Request) {
 		}
 		value, remove, err := field.encode(raw)
 		if err != nil {
-			writeJSONResponse(w, http.StatusBadRequest, configErrorResponse{Error: err.Error(), Key: field.key})
-			return
+			return jsonReply{status: http.StatusBadRequest, body: configErrorResponse{Error: err.Error(), Key: field.key}}
 		}
 		updates = append(updates, iniUpdate{section: field.section(), key: field.name(), value: value, remove: remove})
 		// listen_port is valid only beside listen_host; pin the host already in effect.
@@ -308,15 +326,14 @@ func (s *WebUIServer) patchConfig(w http.ResponseWriter, r *http.Request) {
 	next, err := state.ConfigurationParseOperating(nextText, s.config.ConfigPath)
 	if err != nil {
 		s.recordAction(actionConfig, err, "")
-		writeJSONResponse(w, http.StatusBadRequest, configErrorResponse{Error: err.Error(), Key: configValidationKey(err)})
-		return
+		return jsonReply{status: http.StatusBadRequest, body: configErrorResponse{Error: err.Error(), Key: configValidationKey(err)}}
 	}
 	var previousConfig *state.ConfigurationOperating
 	if previousErr == nil {
 		previousConfig = &previous
 	}
 	applied, restartRequired := changedConfigKeys(previousConfig, next, request.Changes)
-	s.commitConfig(w, r, actionConfig, current, []byte(nextText), next, applied, restartRequired)
+	return s.commitConfig(remoteAddr, actionConfig, current, []byte(nextText), next, applied, restartRequired)
 }
 
 func (s *WebUIServer) handleConfigRollback(w http.ResponseWriter, r *http.Request) {
@@ -332,56 +349,67 @@ func (s *WebUIServer) handleConfigRollback(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
+	var reply jsonReply
+	attached := false
+	s.sampleNode(func(*node.Subsystem) {
+		attached = true
+		reply = s.applyConfigRollback(r.RemoteAddr, request)
+	})
+	if !attached {
+		writeRestarting(w)
+		return
+	}
+	writeJSONResponse(w, reply.status, reply.body)
+}
+
+func (s *WebUIServer) applyConfigRollback(remoteAddr string, request configRollbackRequest) jsonReply {
 	s.configMu.Lock()
 	defer s.configMu.Unlock()
-	current, ok := s.readConfigForWrite(w, request.Revision)
-	if !ok {
-		return
+	current, errReply := s.readConfigForWrite(request.Revision)
+	if errReply != nil {
+		return *errReply
 	}
 	backup, err := os.ReadFile(s.configBackupPath())
 	if errors.Is(err, os.ErrNotExist) {
-		writeAPIError(w, http.StatusNotFound, configBackupMissing)
-		return
+		return jsonReply{status: http.StatusNotFound, body: map[string]string{"error": configBackupMissing}}
 	}
 	if err != nil {
-		writeAPIError(w, http.StatusInternalServerError, "cannot read configuration backup")
-		return
+		return jsonReply{status: http.StatusInternalServerError, body: map[string]string{"error": "cannot read configuration backup"}}
 	}
 	restored, err := state.ConfigurationParseOperating(string(backup), s.config.ConfigPath)
 	if err != nil {
 		s.recordAction(actionRollback, err, "")
-		writeJSONResponse(w, http.StatusBadRequest, configErrorResponse{Error: "configuration backup is invalid: " + err.Error(), Key: configValidationKey(err)})
-		return
+		return jsonReply{status: http.StatusBadRequest, body: configErrorResponse{Error: "configuration backup is invalid: " + err.Error(), Key: configValidationKey(err)}}
 	}
 	var previousConfig *state.ConfigurationOperating
 	if previous, previousErr := state.ConfigurationParseOperating(string(current), s.config.ConfigPath); previousErr == nil {
 		previousConfig = &previous
 	}
 	applied, restartRequired := changedConfigKeys(previousConfig, restored, nil)
-	s.commitConfig(w, r, actionRollback, current, backup, restored, applied, restartRequired)
+	return s.commitConfig(remoteAddr, actionRollback, current, backup, restored, applied, restartRequired)
 }
 
 // commitConfig writes the replaced bytes to the backup file, installs next,
-// applies live settings, and writes the PATCH-shaped response. The caller
+// applies live settings, and returns the PATCH-shaped response. The caller
 // must hold configMu.
 //
 // +checklocks:s.configMu
-func (s *WebUIServer) commitConfig(w http.ResponseWriter, r *http.Request, action string, current, next []byte, nextConfig state.ConfigurationOperating, applied, restartRequired []string) {
+func (s *WebUIServer) commitConfig(remoteAddr, action string, current, next []byte, nextConfig state.ConfigurationOperating, applied, restartRequired []string) jsonReply {
 	if bytes.Equal(current, next) || len(applied)+len(restartRequired) == 0 {
-		writeJSONResponse(w, http.StatusOK, configUpdateResult{
-			Status: configStatusUnchanged, Revision: configRevision(current), Applied: []string{}, RestartRequired: []string{},
-		})
-		return
+		return jsonReply{
+			status: http.StatusOK,
+			body: configUpdateResult{
+				Status: configStatusUnchanged, Revision: configRevision(current), Applied: []string{}, RestartRequired: []string{},
+			},
+		}
 	}
 	if err := writePrivateFileAtomic(s.configBackupPath(), current); err != nil {
 		s.recordAction(action, err, "")
-		writeAPIError(w, http.StatusInternalServerError, "cannot write configuration backup")
-		return
+		return jsonReply{status: http.StatusInternalServerError, body: map[string]string{"error": "cannot write configuration backup"}}
 	}
 	if err := writePrivateFileAtomic(s.config.ConfigPath, next); err != nil {
 		s.recordAction(action, err, "")
-		writeAPIError(w, http.StatusInternalServerError, "cannot save configuration")
-		return
+		return jsonReply{status: http.StatusInternalServerError, body: map[string]string{"error": "cannot save configuration"}}
 	}
 	if contains(applied, "log.level") && s.logLevel != nil {
 		setSlogLevel(s.logLevel, s.effectiveConfig(nextConfig).Log.Level)
@@ -391,11 +419,14 @@ func (s *WebUIServer) commitConfig(w http.ResponseWriter, r *http.Request, actio
 	if action == actionRollback {
 		message = "webui configuration rolled back"
 	}
-	s.logger.Info(message, "remote", r.RemoteAddr, "keys", keys)
+	s.logger.Info(message, "remote", remoteAddr, "keys", keys)
 	s.recordAction(action, nil, fmt.Sprintf("%s: %s", strings.TrimPrefix(message, "webui configuration "), strings.Join(keys, ", ")))
-	writeJSONResponse(w, http.StatusOK, configUpdateResult{
-		Status: configStatusSaved, Revision: configRevision(next), Applied: applied, RestartRequired: restartRequired,
-	})
+	return jsonReply{
+		status: http.StatusOK,
+		body: configUpdateResult{
+			Status: configStatusSaved, Revision: configRevision(next), Applied: applied, RestartRequired: restartRequired,
+		},
+	}
 }
 
 // changedConfigKeys lists schema keys whose value differs between previous
@@ -569,52 +600,12 @@ func applyINIUpdate(line, section string, updates []iniUpdate, seenKeys map[stri
 	return "", false
 }
 
-func writePrivateFileAtomic(path string, content []byte) (result error) {
+func writePrivateFileAtomic(path string, content []byte) error {
 	absolute, err := filepath.Abs(path)
 	if err != nil {
 		return fmt.Errorf("resolve config path: %w", err)
 	}
-	temporary, err := os.CreateTemp(filepath.Dir(absolute), ".ivnp-config-*")
-	if err != nil {
-		return fmt.Errorf("create temporary config: %w", err)
-	}
-	temporaryPath := temporary.Name()
-	defer func() {
-		if temporary != nil {
-			result = errors.Join(result, temporary.Close())
-		}
-		if temporaryPath != "" {
-			if removeErr := os.Remove(temporaryPath); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
-				result = errors.Join(result, removeErr)
-			}
-		}
-	}()
-	if err = temporary.Chmod(0o600); err != nil {
-		return fmt.Errorf("set temporary config permissions: %w", err)
-	}
-	if _, err = temporary.Write(content); err != nil {
-		return fmt.Errorf("write temporary config: %w", err)
-	}
-	if err = temporary.Sync(); err != nil {
-		return fmt.Errorf("sync temporary config: %w", err)
-	}
-	if err = temporary.Close(); err != nil {
-		return fmt.Errorf("close temporary config: %w", err)
-	}
-	temporary = nil
-	if err = os.Rename(temporaryPath, absolute); err != nil {
-		return fmt.Errorf("replace config: %w", err)
-	}
-	temporaryPath = ""
-	directory, err := os.Open(filepath.Dir(absolute))
-	if err != nil {
-		return fmt.Errorf("open config directory: %w", err)
-	}
-	defer func() { result = errors.Join(result, directory.Close()) }()
-	if err = directory.Sync(); err != nil {
-		return fmt.Errorf("sync config directory: %w", err)
-	}
-	return nil
+	return state.FilesystemStoreWriteAtomic(absolute, content, 0o600, maxConfigBytes)
 }
 
 func setSlogLevel(level *slog.LevelVar, value string) {

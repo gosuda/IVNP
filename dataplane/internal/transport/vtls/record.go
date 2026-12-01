@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"math"
 
 	"golang.org/x/crypto/chacha20poly1305"
 	"gosuda.org/ivnp/dataplane/internal/transport/veil"
@@ -67,6 +68,7 @@ func (c *TrafficCipher) installSecret(secret [32]byte) error {
 		return err
 	}
 	defer clear(key)
+	defer clear(iv)
 	var aead cipher.AEAD
 	if c.suite == veil.CipherSuiteAES128GCM {
 		block, blockErr := aes.NewCipher(key)
@@ -83,17 +85,20 @@ func (c *TrafficCipher) installSecret(secret [32]byte) error {
 	c.secret = secret
 	c.aead = aead
 	copy(c.iv[:], iv)
-	clear(iv)
 	c.seq = 0
 	return nil
 }
 
 // Rotate advances the traffic secret via RFC 8446 Section 7.2 KeyUpdate.
 func (c *TrafficCipher) Rotate() error {
+	if c == nil || c.aead == nil {
+		return ErrClosed
+	}
 	next, err := veil.UpdateTrafficSecret(c.secret)
 	if err != nil {
 		return err
 	}
+	defer clear(next[:])
 	return c.installSecret(next)
 }
 
@@ -105,10 +110,14 @@ func (c *TrafficCipher) Wipe() {
 	clear(c.secret[:])
 	clear(c.iv[:])
 	clear(c.nonce[:])
+	c.aead = nil
 	c.seq = 0
 }
 
-func (c *TrafficCipher) fillNextNonce() []byte {
+func (c *TrafficCipher) fillNextNonce() ([]byte, error) {
+	if c.seq == math.MaxUint64 {
+		return nil, ErrRecord
+	}
 	copy(c.nonce[:], c.iv[:])
 	seq := c.seq
 	c.seq++
@@ -120,7 +129,7 @@ func (c *TrafficCipher) fillNextNonce() []byte {
 	c.nonce[9] ^= byte(seq >> 16)
 	c.nonce[10] ^= byte(seq >> 8)
 	c.nonce[11] ^= byte(seq)
-	return c.nonce[:]
+	return c.nonce[:], nil
 }
 
 // SealRecord appends a complete encrypted TLS 1.3 ApplicationData record to dst
@@ -128,6 +137,9 @@ func (c *TrafficCipher) fillNextNonce() []byte {
 func (c *TrafficCipher) SealRecord(dst []byte, innerType uint8, plaintext []byte, padLen int) ([]byte, error) {
 	if c == nil || c.aead == nil {
 		return nil, ErrClosed
+	}
+	if c.seq == math.MaxUint64 {
+		return nil, ErrRecord
 	}
 	innerLen := len(plaintext) + 1 + padLen
 	if padLen < 0 || innerLen > maxRecordPlaintext {
@@ -156,7 +168,10 @@ func (c *TrafficCipher) SealRecord(dst []byte, innerType uint8, plaintext []byte
 	if padLen > 0 {
 		clear(body[len(plaintext)+1:])
 	}
-	nonce := c.fillNextNonce()
+	nonce, err := c.fillNextNonce()
+	if err != nil {
+		return nil, err
+	}
 	c.aead.Seal(body[:0], nonce, body, hdr)
 	return dst, nil
 }
@@ -167,6 +182,9 @@ func (c *TrafficCipher) SealRecord(dst []byte, innerType uint8, plaintext []byte
 func (c *TrafficCipher) SealRecordInPlace(buf []byte, plainLen int, innerType uint8) ([]byte, error) {
 	if c == nil || c.aead == nil {
 		return nil, ErrClosed
+	}
+	if c.seq == math.MaxUint64 {
+		return nil, ErrRecord
 	}
 	innerLen := plainLen + 1
 	if plainLen < 0 || innerLen > maxRecordPlaintext {
@@ -187,7 +205,10 @@ func (c *TrafficCipher) SealRecordInPlace(buf []byte, plainLen int, innerType ui
 
 	body := rec[tlsRecordHeaderLen : tlsRecordHeaderLen+innerLen]
 	body[plainLen] = innerType
-	nonce := c.fillNextNonce()
+	nonce, err := c.fillNextNonce()
+	if err != nil {
+		return nil, err
+	}
 	c.aead.Seal(body[:0], nonce, body, hdr)
 	return rec, nil
 }
@@ -200,7 +221,10 @@ func (c *TrafficCipher) OpenRecord(header [tlsRecordHeaderLen]byte, ciphertext [
 	if header[0] != veil.TLSRecordApplicationData || len(ciphertext) < aeadTagLen+1 || len(ciphertext) > maxRecordCiphertext {
 		return 0, nil, ErrRecord
 	}
-	nonce := c.fillNextNonce()
+	nonce, err := c.fillNextNonce()
+	if err != nil {
+		return 0, nil, err
+	}
 	opened, err := c.aead.Open(ciphertext[:0], nonce, ciphertext, header[:])
 	if err != nil {
 		return 0, nil, ErrRecord

@@ -110,6 +110,8 @@ func TestSSU2I2NPFragmentsStartAtJavaMinimumMTU(t *testing.T) {
 }
 func TestSSU2ImmediateACKPolicyUsesRemainingWindow(t *testing.T) {
 	session := &ssu2TransportSession{sendWindowBytes: 3 * ssu2MinimumNetworkMTU}
+	session.sendMu.Lock()
+	defer session.sendMu.Unlock()
 	session.sendWindowRemaining = session.sendWindowBytes / 3
 	if session.shouldRequestImmediateACKLocked() {
 		t.Fatal("window boundary requested an immediate ACK")
@@ -124,6 +126,7 @@ func TestSSU2AcknowledgementGrowsWindowAndProbesMTU(t *testing.T) {
 	session := new(ssu2TransportSession)
 	session.initReliability(ssu2MaximumNetworkMTU)
 	sentAt := time.Unix(1, 0)
+	session.sendMu.Lock()
 	sent := session.retainPayload([]byte("tracked packet"), sentAt)
 	sent.windowBytes = ssu2MinimumNetworkMTU
 	sent.packetSize = ssu2MinimumNetworkMTU
@@ -131,25 +134,30 @@ func TestSSU2AcknowledgementGrowsWindowAndProbesMTU(t *testing.T) {
 	session.sent[1] = sent
 	session.sendWindowRemaining -= sent.windowBytes
 	session.packetsTransmitted = 1
+	session.sendMu.Unlock()
 
 	session.acknowledge([]dataplanessu2.ACKRange{{Start: 1, End: 1}}, sentAt.Add(100*time.Millisecond))
-	if session.sendWindowBytes != 4*ssu2MinimumNetworkMTU || session.sendWindowRemaining != session.sendWindowBytes {
-		t.Fatalf("ACK window = %d/%d", session.sendWindowRemaining, session.sendWindowBytes)
+	session.sendMu.Lock()
+	windowBytes, windowRemaining, rto, sentLen := session.sendWindowBytes, session.sendWindowRemaining, session.rto, len(session.sent)
+	session.sendMu.Unlock()
+	if windowBytes != 4*ssu2MinimumNetworkMTU || windowRemaining != windowBytes {
+		t.Fatalf("ACK window = %d/%d", windowRemaining, windowBytes)
 	}
 	if mtu := session.mtu.Load(); mtu != ssu2MinimumNetworkMTU+ssu2MTUStep {
 		t.Fatalf("ACK MTU = %d, want %d", mtu, ssu2MinimumNetworkMTU+ssu2MTUStep)
 	}
-	if session.rto != ssu2RetransmitInterval {
-		t.Fatalf("ACK RTO = %s, want %s", session.rto, ssu2RetransmitInterval)
+	if rto != ssu2RetransmitInterval {
+		t.Fatalf("ACK RTO = %s, want %s", rto, ssu2RetransmitInterval)
 	}
-	if len(session.sent) != 0 {
-		t.Fatalf("ACK retained %d packets", len(session.sent))
+	if sentLen != 0 {
+		t.Fatalf("ACK retained %d packets", sentLen)
 	}
 }
 
 func TestSSU2AcknowledgementAccountsRetransmissionAliasesOnce(t *testing.T) {
 	session := new(ssu2TransportSession)
 	session.initReliability(ssu2MaximumNetworkMTU)
+	session.sendMu.Lock()
 	sent := session.retainPayload([]byte("retransmitted packet"), time.Unix(1, 0))
 	sent.windowBytes = ssu2MinimumNetworkMTU
 	sent.packetSize = ssu2MinimumNetworkMTU
@@ -158,13 +166,17 @@ func TestSSU2AcknowledgementAccountsRetransmissionAliasesOnce(t *testing.T) {
 	session.sent[1] = sent
 	session.sent[2] = sent
 	session.sendWindowRemaining = 0
+	session.sendMu.Unlock()
 
 	session.acknowledge([]dataplanessu2.ACKRange{{Start: 1, End: 2}}, time.Unix(2, 0))
-	if session.sendWindowRemaining != ssu2MinimumNetworkMTU {
-		t.Fatalf("aliased ACK restored %d bytes, want %d", session.sendWindowRemaining, ssu2MinimumNetworkMTU)
+	session.sendMu.Lock()
+	windowRemaining, sentLen, inUse := session.sendWindowRemaining, len(session.sent), sent.inUse
+	session.sendMu.Unlock()
+	if windowRemaining != ssu2MinimumNetworkMTU {
+		t.Fatalf("aliased ACK restored %d bytes, want %d", windowRemaining, ssu2MinimumNetworkMTU)
 	}
-	if len(session.sent) != 0 || sent.inUse {
-		t.Fatalf("aliased ACK retained map=%d inUse=%t", len(session.sent), sent.inUse)
+	if sentLen != 0 || inUse {
+		t.Fatalf("aliased ACK retained map=%d inUse=%t", sentLen, inUse)
 	}
 }
 
@@ -172,19 +184,20 @@ func TestSSU2RetransmissionContractsWindowAndMTU(t *testing.T) {
 	session := new(ssu2TransportSession)
 	session.initReliability(ssu2MaximumNetworkMTU)
 	session.mtu.Store(ssu2MinimumNetworkMTU + ssu2MTUStep)
-	session.sendWindowBytes = 4 * ssu2MinimumNetworkMTU
-	session.sendWindowRemaining = 1_000
-	session.packetsTransmitted = 10
 	sent := &ssu2SentPacket{packetSize: ssu2MinimumNetworkMTU + ssu2MTUStep}
 
 	session.sendMu.Lock()
+	session.sendWindowBytes = 4 * ssu2MinimumNetworkMTU
+	session.sendWindowRemaining = 1_000
+	session.packetsTransmitted = 10
 	session.noteCongestionLocked(time.Unix(1, 0), sent)
+	windowBytes, windowRemaining, rto := session.sendWindowBytes, session.sendWindowRemaining, session.rto
 	session.sendMu.Unlock()
-	if session.sendWindowBytes != ssu2MaximumNetworkMTU || session.sendWindowRemaining != 1_000 {
-		t.Fatalf("congested window = %d/%d", session.sendWindowRemaining, session.sendWindowBytes)
+	if windowBytes != ssu2MaximumNetworkMTU || windowRemaining != 1_000 {
+		t.Fatalf("congested window = %d/%d", windowRemaining, windowBytes)
 	}
-	if session.rto != 2*ssu2RetransmitInterval {
-		t.Fatalf("congested RTO = %s, want %s", session.rto, 2*ssu2RetransmitInterval)
+	if rto != 2*ssu2RetransmitInterval {
+		t.Fatalf("congested RTO = %s, want %s", rto, 2*ssu2RetransmitInterval)
 	}
 	if mtu := session.mtu.Load(); mtu != ssu2MinimumNetworkMTU {
 		t.Fatalf("congested MTU = %d, want %d", mtu, ssu2MinimumNetworkMTU)
@@ -211,11 +224,14 @@ func TestSSU2SessionConfirmedFragmentsUseJavaAdvertisedMTU(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			initiator, staticPrivate := newSSU2ConfirmedInitiator(t)
-			packets, buildErr := buildSSU2SessionConfirmedFragments(&ssu2OutboundPending{
+			pending := &ssu2OutboundPending{
 				initiator: initiator,
 				remote:    test.remote,
 				address:   ssu2PeerAddress{mtu: test.networkMTU},
-			}, staticPrivate, payload)
+			}
+			pending.parseMu.Lock()
+			packets, buildErr := buildSSU2SessionConfirmedFragments(pending, staticPrivate, payload)
+			pending.parseMu.Unlock()
 			if buildErr != nil {
 				t.Fatal(buildErr)
 			}
@@ -400,6 +416,7 @@ func TestSSU2DispatchI2NPUsesClockAndRejectsExpired(t *testing.T) {
 	now := time.UnixMilli(1_700_000_000_000)
 	var deliveredAt uint64
 	manager, _ := newSSU2ConfiguredManager(t, nil)
+	manager.mu.Lock()
 	manager.ctx = context.Background()
 	manager.bindings = TransportBindings{
 		Clock: transportTestClock{now: now},
@@ -408,6 +425,7 @@ func TestSSU2DispatchI2NPUsesClockAndRejectsExpired(t *testing.T) {
 			return nil
 		},
 	}
+	manager.mu.Unlock()
 	message := foundation.I2NPMessage{
 		Header:  foundation.I2NPHeader{Type: foundation.I2NPDeliveryStatus, ID: 1, Expiration: uint64(now.Add(time.Minute).UnixMilli())},
 		Payload: make([]byte, 12),
@@ -421,6 +439,7 @@ func TestSSU2DispatchI2NPUsesClockAndRejectsExpired(t *testing.T) {
 
 	service := NewService(Sinks{})
 	manager, _ = newSSU2ConfiguredManager(t, nil)
+	manager.mu.Lock()
 	manager.ctx = context.Background()
 	manager.bindings = TransportBindings{
 		Clock: transportTestClock{now: now},
@@ -428,6 +447,7 @@ func TestSSU2DispatchI2NPUsesClockAndRejectsExpired(t *testing.T) {
 			return service.HandleI2NP(message, nowMillis, floodfill)
 		},
 	}
+	manager.mu.Unlock()
 	message.Header.ID++
 	message.Header.Expiration = uint64(now.Add(-time.Duration(i2npMessageClockSkewMillis+1) * time.Millisecond).UnixMilli())
 	if err := manager.dispatchI2NP(foundation.Hash{1}, message); err != ErrExpired {
@@ -1264,16 +1284,26 @@ func TestSSU2ReplayDropsACKAndPathChallengeBlocks(t *testing.T) {
 		fragments: make(map[uint32]*ssu2FragmentAssembly),
 	}
 	manager, _ := newSSU2ConfiguredManager(t, nil)
+	manager.mu.Lock()
 	manager.bindings = TransportBindings{Clock: WallClock{}}
+	manager.mu.Unlock()
 	manager.handleDataFrom(session, append([]byte(nil), packet...), expected)
-	if len(session.sent) != 0 {
+	session.sendMu.Lock()
+	sentLen := len(session.sent)
+	session.sendMu.Unlock()
+	if sentLen != 0 {
 		t.Fatal("new packet did not apply its ACK block")
 	}
 
+	session.sendMu.Lock()
 	session.sent[7] = &ssu2SentPacket{inUse: true}
+	session.sendMu.Unlock()
 	replaySource := netip.MustParseAddrPort("127.0.0.1:12346")
 	manager.handleDataFrom(session, append([]byte(nil), packet...), replaySource)
-	if len(session.sent) != 1 {
+	session.sendMu.Lock()
+	sentLen = len(session.sent)
+	session.sendMu.Unlock()
+	if sentLen != 1 {
 		t.Fatal("replayed ACK block changed send state")
 	}
 	session.pathMu.Lock()
@@ -1375,16 +1405,24 @@ func TestSSU2EstablishReleasesEvictedIdleSession(t *testing.T) {
 	}
 	stale.touch(time.Now().Add(-time.Hour))
 	manager, _ := newSSU2ConfiguredManager(t, nil)
+	manager.idleTimeout = time.Second
+	manager.mu.Lock()
 	manager.started = true
 	manager.ctx = context.Background()
-	manager.idleTimeout = time.Second
 	manager.bindings = TransportBindings{Clock: WallClock{}}
 	manager.sessionsByPeer[peer] = stale
 	manager.sessionsByID[stale.receiveID] = stale
+	manager.mu.Unlock()
 	if _, err = manager.establish(context.Background(), peer); !errors.Is(err, ErrSSU2Session) {
 		t.Fatalf("establish without database = %v, want ErrSSU2Session", err)
 	}
-	if stale.send != nil || stale.receive != nil {
+	stale.sendMu.Lock()
+	sendNil := stale.send == nil
+	stale.sendMu.Unlock()
+	stale.receiveMu.Lock()
+	recvNil := stale.receive == nil
+	stale.receiveMu.Unlock()
+	if !sendNil || !recvNil {
 		t.Fatal("idle session eviction retained transport ciphers")
 	}
 }
@@ -1714,7 +1752,9 @@ func TestLocalConfirmedPayloadCompressesFragmentedRouterInfo(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	manager.mu.Lock()
 	manager.bindings = TransportBindings{LocalInfo: owner}
+	manager.mu.Unlock()
 	payload, err := manager.localConfirmedPayload(dataplanessu2.MinPacketLen)
 	if err != nil {
 		t.Fatal(err)
@@ -1827,9 +1867,11 @@ func TestSSU2EgressContinuesAfterDestinationWriteError(t *testing.T) {
 	}
 	writeErr := errors.New("destination unavailable")
 	manager, _ := newSSU2ConfiguredManager(t, nil)
+	manager.mu.Lock()
 	manager.started = true
 	manager.ctx = ctx
 	manager.batchConn = &recoverableEgressBatchConn{err: writeErr}
+	manager.mu.Unlock()
 	manager.egressFree = free
 	manager.egressQueue = make(chan *ssu2EgressSlot, 2)
 	manager.wg.Add(1)
@@ -1865,12 +1907,14 @@ func TestSSU2CanceledEgressConsumesSealedPacketNumber(t *testing.T) {
 		managerCtx, stopManager := context.WithCancel(t.Context())
 		defer stopManager()
 		manager, _ := newSSU2ConfiguredManager(t, nil)
+		manager.idleTimeout = time.Hour
+		manager.mu.Lock()
 		manager.started = true
 		manager.ctx = managerCtx
-		manager.idleTimeout = time.Hour
 		manager.sessionsByPeer[peer] = session
 		manager.sessionsByID[session.receiveID] = session
 		manager.bindings = TransportBindings{Clock: WallClock{}}
+		manager.mu.Unlock()
 		manager.egressFree = make(chan *ssu2EgressSlot)
 		manager.egressQueue = make(chan *ssu2EgressSlot, 1)
 		ctx, cancel := context.WithCancel(t.Context())
@@ -1885,14 +1929,17 @@ func TestSSU2CanceledEgressConsumesSealedPacketNumber(t *testing.T) {
 		if err = <-result; !errors.Is(err, context.Canceled) {
 			t.Fatalf("canceled send = %v, want %v", err, context.Canceled)
 		}
-		if session.nextPacket != 2 {
-			t.Fatalf("canceled sealed packet left next packet at %d, want 2", session.nextPacket)
+		session.sendMu.Lock()
+		nextPacket, packetsTransmitted, windowRemaining, windowBytes, sentLen := session.nextPacket, session.packetsTransmitted, session.sendWindowRemaining, session.sendWindowBytes, len(session.sent)
+		session.sendMu.Unlock()
+		if nextPacket != 2 {
+			t.Fatalf("canceled sealed packet left next packet at %d, want 2", nextPacket)
 		}
-		if session.packetsTransmitted != 0 {
-			t.Fatalf("canceled egress counted %d transmitted packets", session.packetsTransmitted)
+		if packetsTransmitted != 0 {
+			t.Fatalf("canceled egress counted %d transmitted packets", packetsTransmitted)
 		}
-		if session.sendWindowRemaining != session.sendWindowBytes || len(session.sent) != 0 {
-			t.Fatalf("canceled egress retained window %d/%d or %d packets", session.sendWindowRemaining, session.sendWindowBytes, len(session.sent))
+		if windowRemaining != windowBytes || sentLen != 0 {
+			t.Fatalf("canceled egress retained window %d/%d or %d packets", windowRemaining, windowBytes, sentLen)
 		}
 		if queued := len(manager.egressQueue); queued != 0 {
 			t.Fatalf("canceled send queued %d datagrams", queued)
@@ -1904,6 +1951,7 @@ func TestSSU2SendWaitsForWindowAndResumesAfterACK(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		manager, session := newSSU2SendTestHarness(t)
 		sentAt := time.Unix(1, 0)
+		session.sendMu.Lock()
 		sent := session.retainPayload([]byte("previous packet"), sentAt)
 		sent.windowBytes = ssu2MinimumNetworkMTU
 		sent.packetSize = ssu2MinimumNetworkMTU
@@ -1911,6 +1959,7 @@ func TestSSU2SendWaitsForWindowAndResumesAfterACK(t *testing.T) {
 		session.sent[1] = sent
 		session.sendWindowRemaining = 0
 		session.nextPacket = 2
+		session.sendMu.Unlock()
 
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
@@ -1941,7 +1990,9 @@ func TestSSU2SendWaitsForWindowAndResumesAfterACK(t *testing.T) {
 func TestSSU2SessionReleaseWakesWindowBlockedSend(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		manager, session := newSSU2SendTestHarness(t)
+		session.sendMu.Lock()
 		session.sendWindowRemaining = 0
+		session.sendMu.Unlock()
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		result := make(chan error, 1)
@@ -1972,11 +2023,14 @@ func TestSSU2SessionReleaseWakesWindowBlockedSend(t *testing.T) {
 func TestSSU2ReleaseWakesSaturatedReliableControlHoldingLifetimeRead(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		manager, session := newSSU2SendTestHarness(t)
+		session.sendMu.Lock()
 		for range ssu2MaxTrackedPackets {
 			if retained := session.retainPayload([]byte("saturated"), time.Unix(1, 0)); retained == nil {
+				session.sendMu.Unlock()
 				t.Fatal("failed to saturate retained payload slots")
 			}
 		}
+		session.sendMu.Unlock()
 
 		result := make(chan error, 1)
 		go func() {
@@ -2021,8 +2075,11 @@ func TestSSU2ACKProceedsWhileEgressCompletionIsPending(t *testing.T) {
 		session.sendMu.Unlock() // +checklocksignore
 
 		session.acknowledge([]dataplanessu2.ACKRange{{Start: 1, End: 1}}, time.Now())
-		if len(session.sent) != 0 {
-			t.Fatalf("ACK during egress retained %d packets", len(session.sent))
+		session.sendMu.Lock()
+		sentLen := len(session.sent)
+		session.sendMu.Unlock()
+		if sentLen != 0 {
+			t.Fatalf("ACK during egress retained %d packets", sentLen)
 		}
 		slot.done <- nil
 		synctest.Wait()
@@ -2035,12 +2092,14 @@ func TestSSU2ACKProceedsWhileEgressCompletionIsPending(t *testing.T) {
 func TestSSU2PacketNumberAliasesDoNotExhaustRetainedPayloadSlots(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		manager, session := newSSU2SendTestHarness(t)
+		session.sendMu.Lock()
 		sent := session.retainPayload([]byte("aliased packet"), time.Unix(1, 0))
 		sent.latestPacket = ssu2MaxTrackedPackets
 		for packetNumber := uint32(1); packetNumber <= ssu2MaxTrackedPackets; packetNumber++ {
 			session.sent[packetNumber] = sent
 		}
 		session.nextPacket = ssu2MaxTrackedPackets + 1
+		session.sendMu.Unlock()
 
 		result := make(chan error, 1)
 		go func() {
@@ -2057,11 +2116,13 @@ func TestSSU2PacketNumberAliasesDoNotExhaustRetainedPayloadSlots(t *testing.T) {
 			t.Fatalf("send with packet aliases = %v", err)
 		}
 		inUse := 0
+		session.sendMu.Lock()
 		for index := range session.sentSlots {
 			if session.sentSlots[index].inUse {
 				inUse++
 			}
 		}
+		session.sendMu.Unlock()
 		if inUse != 2 {
 			t.Fatalf("retained payload slots = %d, want 2", inUse)
 		}
@@ -2070,6 +2131,8 @@ func TestSSU2PacketNumberAliasesDoNotExhaustRetainedPayloadSlots(t *testing.T) {
 
 func TestSSU2SentSlotsStartSmallAndGrowLazily(t *testing.T) {
 	_, session := newSSU2SendTestHarness(t)
+	session.sendMu.Lock()
+	defer session.sendMu.Unlock()
 	if got := len(session.sentSlots); got != ssu2InitialTrackedPackets {
 		t.Fatalf("initial sentSlots = %d, want %d", got, ssu2InitialTrackedPackets)
 	}
@@ -2120,6 +2183,8 @@ func TestSSU2SentSlotsStartSmallAndGrowLazily(t *testing.T) {
 // defers the shrink instead of relocating or dropping it.
 func TestSSU2SentSlotsShrinkAfterSustainedIdleAndFloorAtInitial(t *testing.T) {
 	_, session := newSSU2SendTestHarness(t)
+	session.sendMu.Lock()
+	defer session.sendMu.Unlock()
 	session.growSentSlotsLocked(2 * ssu2InitialTrackedPackets)
 	if got, want := len(session.sentSlots), 2*ssu2InitialTrackedPackets; got != want {
 		t.Fatalf("sentSlots after manual growth = %d, want %d", got, want)
@@ -2169,8 +2234,10 @@ func TestSSU2IdleShrinkReclaimsPayloadStorage(t *testing.T) {
 	session := new(ssu2TransportSession)
 	session.initReliability(ssu2MinimumNetworkMTU)
 	t.Cleanup(session.ReleaseSensitive)
+	session.sendMu.Lock()
 	for range ssu2MaxTrackedPackets {
 		if session.retainPayload([]byte("retained payload"), time.Unix(1, 0)) == nil {
+			session.sendMu.Unlock()
 			t.Fatal("failed to fill retained payload capacity")
 		}
 	}
@@ -2181,6 +2248,7 @@ func TestSSU2IdleShrinkReclaimsPayloadStorage(t *testing.T) {
 	for _, slot := range session.sentSlots[1:] {
 		slot.release()
 	}
+	session.sendMu.Unlock()
 	for range 4 * ssu2SentSlotIdleShrinkTicks {
 		session.maintainSentCapacity()
 	}
@@ -2191,7 +2259,10 @@ func TestSSU2IdleShrinkReclaimsPayloadStorage(t *testing.T) {
 			t.Errorf("idle shrink retained payload chunk %d after GC", index+1)
 		}
 	}
-	if got := string(session.sentSlots[0].payload); got != "retained payload" {
+	session.sendMu.Lock()
+	got := string(session.sentSlots[0].payload)
+	session.sendMu.Unlock()
+	if got != "retained payload" {
 		t.Errorf("idle shrink changed the active payload to %q", got)
 	}
 	runtime.KeepAlive(session)
@@ -2201,8 +2272,10 @@ func TestSSU2EgressCollectsOnlyReadyDatagrams(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	manager, _ := newSSU2ConfiguredManager(t, nil)
+	manager.mu.Lock()
 	manager.started = true
 	manager.ctx = ctx
+	manager.mu.Unlock()
 	manager.egressQueue = make(chan *ssu2EgressSlot, ssu2EgressSlots)
 	for index := range 3 {
 		manager.egressQueue <- &ssu2EgressSlot{length: index + 1}
@@ -2220,8 +2293,10 @@ func TestSSU2QueuedWriteReturnsBeforeSocketCompletion(t *testing.T) {
 	free := make(chan *ssu2EgressSlot, 1)
 	free <- &ssu2EgressSlot{done: make(chan error, 1)}
 	manager, _ := newSSU2ConfiguredManager(t, nil)
+	manager.mu.Lock()
 	manager.started = true
 	manager.ctx = ctx
+	manager.mu.Unlock()
 	manager.egressFree = free
 	manager.egressQueue = make(chan *ssu2EgressSlot, 1)
 	remote := net.UDPAddrFromAddrPort(netip.MustParseAddrPort("127.0.0.1:1234"))
@@ -2243,8 +2318,10 @@ func TestSSU2QueuesOnePendingACKPerSession(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	manager, _ := newSSU2ConfiguredManager(t, nil)
+	manager.mu.Lock()
 	manager.started = true
 	manager.ctx = ctx
+	manager.mu.Unlock()
 	manager.ackQueue = make(chan *ssu2TransportSession, 4)
 	session := new(ssu2TransportSession)
 	for range 3 {
@@ -2279,12 +2356,14 @@ func newSSU2SendTestHarness(t *testing.T) (*SSU2Manager, *ssu2TransportSession) 
 	free := make(chan *ssu2EgressSlot, 1)
 	free <- &ssu2EgressSlot{done: make(chan error, 1)}
 	manager, _ := newSSU2ConfiguredManager(t, nil)
+	manager.idleTimeout = time.Hour
+	manager.mu.Lock()
 	manager.started = true
 	manager.ctx = managerCtx
-	manager.idleTimeout = time.Hour
 	manager.sessionsByPeer[peer] = session
 	manager.sessionsByID[session.receiveID] = session
 	manager.bindings = TransportBindings{Clock: WallClock{}}
+	manager.mu.Unlock()
 	manager.egressFree = free
 	manager.egressQueue = make(chan *ssu2EgressSlot, 1)
 	t.Cleanup(session.ReleaseSensitive)
@@ -2401,16 +2480,7 @@ func TestSSU2TerminationStillDrainsI2NPDispatchBatch(t *testing.T) {
 	}
 	var delivered atomic.Int32
 	manager, _ := newSSU2ConfiguredManager(t, nil)
-	manager.started = true
-	manager.ctx = context.Background()
 	manager.dispatchFree = make(chan *ssu2DispatchBatch, ssu2DispatchQueueSize)
-	manager.bindings = TransportBindings{
-		Clock: WallClock{},
-		HandleI2NPContext: func(context.Context, foundation.Hash, foundation.I2NPMessage, uint64, bool) error {
-			delivered.Add(1)
-			return nil
-		},
-	}
 	manager.dispatchFreeBudget.Store(ssu2DispatchQueueSize)
 	peer := foundation.Hash{9}
 	session := &ssu2TransportSession{
@@ -2418,8 +2488,19 @@ func TestSSU2TerminationStillDrainsI2NPDispatchBatch(t *testing.T) {
 		sent:      make(map[uint32]*ssu2SentPacket),
 		fragments: make(map[uint32]*ssu2FragmentAssembly),
 	}
+	manager.mu.Lock()
+	manager.started = true
+	manager.ctx = context.Background()
+	manager.bindings = TransportBindings{
+		Clock: WallClock{},
+		HandleI2NPContext: func(context.Context, foundation.Hash, foundation.I2NPMessage, uint64, bool) error {
+			delivered.Add(1)
+			return nil
+		},
+	}
 	manager.sessionsByPeer[peer] = session
 	manager.sessionsByID[session.receiveID] = session
+	manager.mu.Unlock()
 	manager.handleDataFrom(session, packet, netip.AddrPort{})
 	if got := delivered.Load(); got != 1 {
 		t.Fatalf("I2NP delivered %d times alongside termination, want 1", got)
@@ -2436,9 +2517,11 @@ func TestSSU2RetransmitLoopSubSecondDeadlineAvoidsTickQuantization(t *testing.T)
 	synctest.Test(t, func(t *testing.T) {
 		manager, session := newSSU2SendTestHarness(t)
 		ctx, cancel := context.WithCancel(t.Context())
-		manager.ctx = ctx
 		manager.retransmitWake = make(chan struct{}, 1)
+		manager.mu.Lock()
+		manager.ctx = ctx
 		manager.relayTagPending = map[foundation.Hash]time.Time{session.peer: time.Now().Add(time.Hour)}
+		manager.mu.Unlock()
 		t.Cleanup(func() {
 			cancel()
 			manager.wg.Wait()
@@ -2492,9 +2575,11 @@ func TestSSU2FastRetransmitWakesLoopImmediately(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		manager, session := newSSU2SendTestHarness(t)
 		ctx, cancel := context.WithCancel(t.Context())
-		manager.ctx = ctx
 		manager.retransmitWake = make(chan struct{}, 1)
+		manager.mu.Lock()
+		manager.ctx = ctx
 		manager.relayTagPending = map[foundation.Hash]time.Time{session.peer: time.Now().Add(time.Hour)}
+		manager.mu.Unlock()
 		t.Cleanup(func() {
 			cancel()
 			manager.wg.Wait()

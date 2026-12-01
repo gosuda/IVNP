@@ -188,3 +188,56 @@ func TestXORHeaderBlockMatchesStdlibChaCha20(t *testing.T) {
 		}
 	}
 }
+
+func TestProtectHeaderBoundsAndOpenDataToTypeEnforcement(t *testing.T) {
+	key1 := bytes.Repeat([]byte{0x11}, 32)
+	key2 := bytes.Repeat([]byte{0x22}, 32)
+
+	// Overlapping extra region and 24-byte nonce tail must be rejected.
+	if err := ProtectHeader(make([]byte, ShortHeaderLen+16+23), key1, key2, 16); !errors.Is(err, ErrHeaderProtection) {
+		t.Fatalf("ProtectHeader(extra=16, len=55) = %v, want ErrHeaderProtection", err)
+	}
+	if err := ProtectHeader(make([]byte, ShortHeaderLen+48+23), key1, key2, 48); !errors.Is(err, ErrHeaderProtection) {
+		t.Fatalf("ProtectHeader(extra=48, len=87) = %v, want ErrHeaderProtection", err)
+	}
+
+	// Exact boundary (len == ShortHeaderLen+48+24 == 88) must succeed and be strictly reversible.
+	pkt88 := make([]byte, ShortHeaderLen+48+24)
+	for i := range pkt88 {
+		pkt88[i] = byte(i)
+	}
+	orig88 := bytes.Clone(pkt88)
+	if err := ProtectHeader(pkt88, key1, key2, 48); err != nil {
+		t.Fatalf("ProtectHeader(extra=48, len=88) = %v", err)
+	}
+	if err := ProtectHeader(pkt88, key1, key2, 48); err != nil {
+		t.Fatalf("ProtectHeader reverse(extra=48, len=88) = %v", err)
+	}
+	if !bytes.Equal(pkt88, orig88) {
+		t.Fatal("ProtectHeader(extra=48, len=88) was not reversible")
+	}
+
+	// OpenDataTo must reject a valid AEAD packet carrying a SessionConfirmed short header.
+	dataKey := bytes.Repeat([]byte{0x33}, 32)
+	dc, err := NewDataCipher(dataKey, key1, key2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dc.ReleaseSensitive()
+
+	forged := make([]byte, ShortHeaderLen+8+PacketTagLen)
+	scHdr := ShortHeader{DestinationID: 99, PacketNumber: 0, Type: SessionConfirmed, Fragment: 1, Flags: 0}
+	if err := scHdr.MarshalTo(forged[:ShortHeaderLen]); err != nil {
+		t.Fatal(err)
+	}
+	var nonce [cryptography.ChaChaNonceSize]byte
+	if _, err := cryptography.SealChaCha20Poly1305To(forged[ShortHeaderLen:], dataKey, nonce[:], make([]byte, 8), forged[:ShortHeaderLen]); err != nil {
+		t.Fatal(err)
+	}
+	if err := ProtectHeader(forged, key1, key2, 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := dc.OpenDataTo(make([]byte, 8), forged); !errors.Is(err, ErrPacketType) {
+		t.Fatalf("OpenDataTo(SessionConfirmed) = %v, want ErrPacketType", err)
+	}
+}

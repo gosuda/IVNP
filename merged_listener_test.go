@@ -1,24 +1,35 @@
 package ivnp
 
 import (
+	"context"
 	"errors"
+	"io"
 	"net"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
+
+	"gosuda.org/ivnp/interfaces/destination"
+	"gosuda.org/ivnp/node"
 )
 
 // mockNetListener returns connections from a channel and errors on demand.
 var (
 	errMockListenerFailed = errors.New("listener failed")
 	errMockConnClosed     = errors.New("closed")
+	errMockSubClose       = errors.New("sub-listener close failed")
 )
 
 type mockNetListener struct {
-	conns chan net.Conn
-	fail  chan struct{}
-	once  sync.Once
+	conns    chan net.Conn
+	fail     chan struct{}
+	once     sync.Once
+	onClose  func()
+	closeErr error
+	addr     net.Addr
 }
 
 func (m *mockNetListener) Accept() (net.Conn, error) {
@@ -31,11 +42,21 @@ func (m *mockNetListener) Accept() (net.Conn, error) {
 }
 
 func (m *mockNetListener) Close() error {
-	m.once.Do(func() { close(m.fail) })
-	return nil
+	m.once.Do(func() {
+		close(m.fail)
+		if m.onClose != nil {
+			m.onClose()
+		}
+	})
+	return m.closeErr
 }
 
-func (m *mockNetListener) Addr() net.Addr { return mockAddr{} }
+func (m *mockNetListener) Addr() net.Addr {
+	if m.addr != nil {
+		return m.addr
+	}
+	return mockAddr{}
+}
 
 type mockAddr struct{}
 
@@ -131,8 +152,10 @@ func TestMergedListenerCloseDrainsBufferedConnections(t *testing.T) {
 
 // mockNetConn is a minimal net.Conn whose Close is observable.
 type mockNetConn struct {
-	closed chan struct{}
-	once   sync.Once
+	closed     chan struct{}
+	once       sync.Once
+	localAddr  net.Addr
+	remoteAddr net.Addr
 }
 
 func (m *mockNetConn) Read(b []byte) (int, error)  { return 0, errMockConnClosed }
@@ -141,8 +164,252 @@ func (m *mockNetConn) Close() error {
 	m.once.Do(func() { close(m.closed) })
 	return nil
 }
-func (m *mockNetConn) LocalAddr() net.Addr                { return mockAddr{} }
-func (m *mockNetConn) RemoteAddr() net.Addr               { return mockAddr{} }
+func (m *mockNetConn) LocalAddr() net.Addr {
+	if m.localAddr != nil {
+		return m.localAddr
+	}
+	return mockAddr{}
+}
+func (m *mockNetConn) RemoteAddr() net.Addr {
+	if m.remoteAddr != nil {
+		return m.remoteAddr
+	}
+	return mockAddr{}
+}
 func (m *mockNetConn) SetDeadline(t time.Time) error      { return nil }
 func (m *mockNetConn) SetReadDeadline(t time.Time) error  { return nil }
 func (m *mockNetConn) SetWriteDeadline(t time.Time) error { return nil }
+
+// TestMergedListenerCloseUnblocksFeedOnFullChannel verifies Close does not
+// deadlock when feed is blocked sending onto a full channel (taking case <-l.done)
+// and that repeated Close calls return the cached close error.
+func TestMergedListenerCloseUnblocksFeedOnFullChannel(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var localHash, remoteHash Hash
+		localHash[0] = 0x11
+		remoteHash[0] = 0x22
+
+		conn1 := &mockNetConn{
+			closed:     make(chan struct{}),
+			localAddr:  Addr{Hash: localHash, Port: 1000},
+			remoteAddr: Addr{Hash: remoteHash, Port: 2000},
+		}
+		conn2 := &mockNetConn{
+			closed:     make(chan struct{}),
+			localAddr:  Addr{Hash: localHash, Port: 1000},
+			remoteAddr: Addr{Hash: remoteHash, Port: 2001},
+		}
+		l := &mockNetListener{
+			conns:    make(chan net.Conn, 2),
+			fail:     make(chan struct{}),
+			closeErr: errMockSubClose,
+			// Waiting on conn2.closed while l.ch is still full forces feed to
+			// exit via case <-l.done (before Close drains l.ch).
+			onClose: func() { <-conn2.closed },
+		}
+		owner := &Destination{
+			ctx:       context.Background(),
+			resources: make(map[io.Closer]struct{}),
+		}
+		sub := &streamListener{Listener: l, owner: owner, addr: Addr{Hash: localHash, Port: 1000}}
+		merged := newMergedListener(owner, []*streamListener{sub})
+
+		l.conns <- conn1
+		l.conns <- conn2
+		// Wait until feed has filled merged.ch with conn1 and is durably blocked
+		// in select waiting to send conn2.
+		synctest.Wait()
+
+		firstErr := merged.Close()
+		if !errors.Is(firstErr, errMockSubClose) {
+			t.Fatalf("first Close() err = %v, want %v", firstErr, errMockSubClose)
+		}
+		secondErr := merged.Close()
+		if !errors.Is(secondErr, errMockSubClose) {
+			t.Fatalf("second Close() err = %v, want cached %v", secondErr, errMockSubClose)
+		}
+		select {
+		case <-conn1.closed:
+		default:
+			t.Fatal("buffered conn1 was not closed")
+		}
+		select {
+		case <-conn2.closed:
+		default:
+			t.Fatal("blocked-in-feed conn2 was not closed")
+		}
+	})
+}
+
+type stubStreamEndpoint struct {
+	destination.DestinationEndpoint
+	listenFn func(ctx context.Context, addr string) (net.Listener, error)
+	dialFn   func(ctx context.Context, addr string, localPort uint16) (net.Conn, error)
+}
+
+func (s *stubStreamEndpoint) ListenStream(ctx context.Context, addr string) (net.Listener, error) {
+	return s.listenFn(ctx, addr)
+}
+
+func (s *stubStreamEndpoint) DialStream(ctx context.Context, addr string, localPort uint16) (net.Conn, error) {
+	return s.dialFn(ctx, addr, localPort)
+}
+
+func (s *stubStreamEndpoint) Close() error { return nil }
+
+func TestListenEphemeralPortSharedAcrossSubListeners(t *testing.T) {
+	var localHash Hash
+	localHash[0] = 0x42
+	var receivedAddrs []string
+	makeEndpoint := func(ephemeralPort uint16) *stubStreamEndpoint {
+		return &stubStreamEndpoint{
+			listenFn: func(_ context.Context, addr string) (net.Listener, error) {
+				receivedAddrs = append(receivedAddrs, addr)
+				parsed, err := ParseAddr(addr)
+				if err != nil {
+					return nil, err
+				}
+				if parsed.Port == 0 {
+					parsed.Port = ephemeralPort
+				}
+				return &mockNetListener{
+					conns: make(chan net.Conn),
+					fail:  make(chan struct{}),
+					addr:  parsed,
+				}, nil
+			},
+		}
+	}
+	epA := makeEndpoint(41234)
+	epB := makeEndpoint(55555)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	d := &Destination{
+		endpoints: map[string]destination.DestinationEndpoint{"netA": epA, "netB": epB},
+		nets:      []string{"netA", "netB"},
+		hash:      localHash,
+		ctx:       ctx,
+		cancel:    cancel,
+		resources: make(map[io.Closer]struct{}),
+	}
+
+	ln, err := d.ListenContext(t.Context(), "", ":0")
+	if err != nil {
+		t.Fatalf("ListenContext(:0): %v", err)
+	}
+	defer func() { _ = ln.Close() }()
+
+	if len(receivedAddrs) != 2 {
+		t.Fatalf("sub-listener count = %d, want 2", len(receivedAddrs))
+	}
+	wantSecond := Addr{Hash: localHash, Port: 41234}.String()
+	if receivedAddrs[1] != wantSecond {
+		t.Fatalf("second sub-listener bind addr = %q, want %q", receivedAddrs[1], wantSecond)
+	}
+	if got := ln.Addr().String(); got != wantSecond {
+		t.Fatalf("merged listener Addr() = %q, want %q", got, wantSecond)
+	}
+}
+
+func TestDestinationBuildDialTasksSequentialOrder(t *testing.T) {
+	dom := &node.DomainEndpoint{}
+	epA := &stubStreamEndpoint{}
+	epB := &stubStreamEndpoint{}
+	epC := &stubStreamEndpoint{}
+	d := &Destination{
+		endpoints: map[string]destination.DestinationEndpoint{"netA": epA, "netB": epB, "netC": epC},
+		nets:      []string{"netA", "netC", "netB"},
+		netDomain: map[string]*node.DomainEndpoint{"netA": dom, "netB": dom},
+	}
+
+	tasks, err := d.buildDialTasks(DialPolicy{Strategy: DialSequential})
+	if err != nil {
+		t.Fatalf("buildDialTasks(non-adjacent sequential): %v", err)
+	}
+	if len(tasks) != 3 || tasks[0].name != "netA" || tasks[1].name != "netC" || tasks[2].name != "netB" {
+		t.Fatalf("non-adjacent sequential tasks = %+v, want [netA netC netB]", tasks)
+	}
+
+	adjTasks, err := d.buildDialTasks(DialPolicy{Strategy: DialSequential, Networks: []string{"netA", "netB", "netC"}})
+	if err != nil {
+		t.Fatalf("buildDialTasks(adjacent sequential): %v", err)
+	}
+	if len(adjTasks) != 2 || len(adjTasks[0].legs) != 2 || adjTasks[1].name != "netC" {
+		t.Fatalf("adjacent sequential tasks = %+v, want [domain(netA,netB) netC]", adjTasks)
+	}
+}
+
+func TestDialScheduledTasksTracksDrainInOwnerOperations(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var localHash, remoteHash Hash
+		localHash[0] = 1
+		remoteHash[0] = 2
+
+		releaseLoser := make(chan struct{})
+		loserClosed := make(chan struct{})
+		var closeReturned atomic.Bool
+
+		epFast := &stubStreamEndpoint{
+			dialFn: func(context.Context, string, uint16) (net.Conn, error) {
+				return &mockNetConn{
+					closed:     make(chan struct{}),
+					localAddr:  Addr{Hash: localHash, Port: 1000},
+					remoteAddr: Addr{Hash: remoteHash, Port: 80},
+				}, nil
+			},
+		}
+		epSlow := &stubStreamEndpoint{
+			dialFn: func(ctx context.Context, _ string, _ uint16) (net.Conn, error) {
+				<-ctx.Done()
+				<-releaseLoser
+				return &mockNetConn{
+					closed:     loserClosed,
+					localAddr:  Addr{Hash: localHash, Port: 1001},
+					remoteAddr: Addr{Hash: remoteHash, Port: 80},
+				}, nil
+			},
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		owner := &Router{children: make(map[*Destination]struct{})}
+		d := &Destination{
+			endpoints: map[string]destination.DestinationEndpoint{"fast": epFast, "slow": epSlow},
+			nets:      []string{"fast", "slow"},
+			owner:     owner,
+			ctx:       ctx,
+			cancel:    cancel,
+			hash:      localHash,
+			dialPolicy: DialPolicy{
+				Strategy: DialParallel,
+			},
+			resources: make(map[io.Closer]struct{}),
+		}
+
+		conn, err := d.DialStream(context.Background(), Addr{Hash: remoteHash, Port: 80}.String())
+		if err != nil {
+			t.Fatalf("DialStream: %v", err)
+		}
+		_ = conn.Close()
+
+		doneClose := make(chan error, 1)
+		go func() {
+			doneClose <- d.Close()
+			closeReturned.Store(true)
+		}()
+		synctest.Wait()
+		if closeReturned.Load() {
+			t.Fatal("Destination.Close returned before drainDialResults finished")
+		}
+
+		close(releaseLoser)
+		synctest.Wait()
+		if err := <-doneClose; err != nil {
+			t.Fatalf("Destination.Close: %v", err)
+		}
+		select {
+		case <-loserClosed:
+		default:
+			t.Fatal("losing dial connection was not closed by drainDialResults")
+		}
+	})
+}

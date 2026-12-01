@@ -146,3 +146,64 @@ func TestMaintainDestinationPublicationNilPublisherDoesNotSpin(t *testing.T) {
 	default:
 	}
 }
+
+func TestEnqueueDestinationPublicationFullWakeChannelResetsQueued(t *testing.T) {
+	d := &Controller{
+		ctx:                    t.Context(),
+		destinationPublishWake: make(chan *destinationRuntime, 1),
+	}
+	blocker := &destinationRuntime{}
+	d.destinationPublishWake <- blocker
+
+	runtime := &destinationRuntime{}
+	d.enqueueDestinationPublication(runtime)
+	if got := runtime.publishQueued.Load(); got != destinationMaintenanceIdle {
+		t.Fatalf("publishQueued = %t after full channel drop, want %t", got, destinationMaintenanceIdle)
+	}
+	if len(d.destinationPublishWake) != 1 {
+		t.Fatalf("wake channel length = %d, want 1", len(d.destinationPublishWake))
+	}
+}
+
+func TestRequestDestinationPublicationReleasedRuntimeDoesNotEnqueue(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		d := &Controller{
+			ctx:                    t.Context(),
+			destinationPublishWake: make(chan *destinationRuntime, 4),
+			publishDebounce:        50 * time.Millisecond,
+		}
+		runtime := &destinationRuntime{}
+
+		// Leading wake arms the debounce window; second wake arms the trailing timer.
+		d.requestDestinationPublication(runtime)
+		queued := <-d.destinationPublishWake
+		queued.publishQueued.Store(destinationMaintenanceIdle)
+		d.requestDestinationPublication(runtime)
+
+		// Releasing the runtime before the debounce timer fires must suppress the wake.
+		runtime.release()
+		<-time.After(2 * d.publishDebounce)
+		synctest.Wait()
+		select {
+		case <-d.destinationPublishWake:
+			t.Fatal("released destination enqueued publication after release")
+		default:
+		}
+
+		// Subsequent requests on a released runtime must not arm a timer or enqueue.
+		d.requestDestinationPublication(runtime)
+		<-time.After(2 * d.publishDebounce)
+		synctest.Wait()
+		select {
+		case <-d.destinationPublishWake:
+			t.Fatal("released destination armed new publication wake")
+		default:
+		}
+		runtime.publishMu.Lock()
+		armed := runtime.publishTimer != nil
+		runtime.publishMu.Unlock()
+		if armed {
+			t.Fatal("released destination left publishTimer armed")
+		}
+	})
+}

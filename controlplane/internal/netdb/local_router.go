@@ -10,7 +10,10 @@ import (
 	"gosuda.org/ivnp/foundation"
 )
 
-var ErrLocalRouterIdentity = errors.New("netdb: local RouterInfo identity does not match signing key")
+var (
+	ErrLocalRouterIdentity = errors.New("netdb: local RouterInfo identity does not match signing key")
+	ErrLocalRouterReleased = errors.New("netdb: local RouterInfo has been released")
+)
 
 // LocalRouterAddress describes one locally-advertised router transport address.
 // Options must be in canonical ascending key order.
@@ -57,6 +60,8 @@ type LocalRouterInfo struct {
 	published uint64
 	// +checklocks:mu
 	version uint64
+	// +checklocks:mu
+	released bool
 }
 
 // NewLocalRouterInfo validates and copies a locally-owned Ed25519 identity.
@@ -110,15 +115,26 @@ func (r *LocalRouterInfo) ReleaseSensitive() {
 		return
 	}
 	r.mu.Lock()
-	clear(r.private)
+	if !r.released {
+		r.released = true
+		clear(r.private)
+		r.private = nil
+	}
 	r.mu.Unlock()
 }
 
 // Sign returns an Ed25519 signature made by this local RouterInfo's immutable
 // router signing key. It is intended for authenticated router transport
-// control messages such as SSU2 introductions.
+// control messages such as SSU2 introductions. Returns nil after ReleaseSensitive.
 func (r *LocalRouterInfo) Sign(message []byte) []byte {
+	if r == nil {
+		return nil
+	}
 	r.mu.RLock()
+	if r.released || len(r.private) != ed25519.PrivateKeySize {
+		r.mu.RUnlock()
+		return nil
+	}
 	signature := ed25519.Sign(r.private, message)
 	r.mu.RUnlock()
 	return signature
@@ -148,6 +164,10 @@ func (r *LocalRouterInfo) ReplaceContacts(contacts RouterInfoContacts) error {
 		return err
 	}
 	r.mu.Lock()
+	if r.released {
+		r.mu.Unlock()
+		return ErrLocalRouterReleased
+	}
 	r.contacts = owned
 	r.raw = nil
 	r.published = 0
@@ -166,6 +186,9 @@ func (r *LocalRouterInfo) ReplaceContactsAndPublish(contacts RouterInfoContacts,
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.released || len(r.private) != ed25519.PrivateKeySize {
+		return foundation.NetworkDatabaseRouterInfo{}, ErrLocalRouterReleased
+	}
 	raw, err := marshalLocalRouterInfo(r.identity, r.private, published, owned)
 	if err != nil {
 		return foundation.NetworkDatabaseRouterInfo{}, err
@@ -182,6 +205,9 @@ func (r *LocalRouterInfo) ReplaceContactsAndPublish(contacts RouterInfoContacts,
 func (r *LocalRouterInfo) Publish(published uint64) (foundation.NetworkDatabaseRouterInfo, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.released || len(r.private) != ed25519.PrivateKeySize {
+		return foundation.NetworkDatabaseRouterInfo{}, ErrLocalRouterReleased
+	}
 
 	raw, err := marshalLocalRouterInfo(r.identity, r.private, published, r.contacts)
 	if err != nil {

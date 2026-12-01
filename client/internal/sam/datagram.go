@@ -147,12 +147,16 @@ func (s *samSession) forwardDatagram(delivery dataplane.StreamingTunnelDelivery)
 		return
 	}
 	if s.udpTarget != nil {
+		udp := s.server.udpSocket()
+		if udp == nil {
+			return
+		}
 		wire, lease, ok := datagramUDPWire(source, delivery.FromPort, delivery.ToPort, payload)
 		if !ok {
 			return
 		}
 		defer lease.ReleaseSensitive()
-		_, _ = s.server.udp.WriteTo(wire, s.udpTarget)
+		_, _ = udp.WriteTo(wire, s.udpTarget)
 		return
 	}
 	header, lease, ok := datagramReceivedHeader(source, delivery.FromPort, delivery.ToPort, len(payload))
@@ -206,8 +210,12 @@ func (s *samSession) forwardRaw(delivery dataplane.StreamingTunnelDelivery) {
 		_ = s.control.writeFrame(header, delivery.Payload)
 		return
 	}
+	udp := s.server.udpSocket()
+	if udp == nil {
+		return
+	}
 	if !s.rawHeader {
-		_, _ = s.server.udp.WriteTo(delivery.Payload, s.udpTarget)
+		_, _ = udp.WriteTo(delivery.Payload, s.udpTarget)
 		return
 	}
 	wire, lease, ok := rawUDPWire(delivery.FromPort, delivery.ToPort, delivery.Protocol, delivery.Payload)
@@ -215,7 +223,7 @@ func (s *samSession) forwardRaw(delivery dataplane.StreamingTunnelDelivery) {
 		return
 	}
 	defer lease.ReleaseSensitive()
-	_, _ = s.server.udp.WriteTo(wire, s.udpTarget)
+	_, _ = udp.WriteTo(wire, s.udpTarget)
 }
 
 func destinationHash(value string) (foundation.Hash, error) {

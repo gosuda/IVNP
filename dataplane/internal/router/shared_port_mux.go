@@ -504,7 +504,7 @@ func (b *sharedStreamBinding) matchNTCP2OrFallback(hdr64 []byte) *sharedStreamLi
 				return route
 			}
 		case StreamProtocolVTLS:
-			if fallbackRoute == nil || (route.fallback && !fallbackRoute.fallback) {
+			if fallbackRoute == nil || preferFallback(route.fallback, route.fallbackPriority, route.networkID, fallbackRoute.fallback, fallbackRoute.fallbackPriority, fallbackRoute.networkID) {
 				fallbackRoute = route
 			}
 		}
@@ -529,6 +529,10 @@ type sharedStreamListener struct {
 	acceptCh chan net.Conn
 	closeCh  chan struct{}
 	close    sync.Once
+
+	queueMu sync.Mutex
+	// +checklocks:queueMu
+	closed bool
 
 	errMu sync.Mutex
 	// +checklocks:errMu
@@ -572,11 +576,17 @@ func newSharedStreamListener(route StreamPortRoute) (*sharedStreamListener, erro
 }
 
 func (l *sharedStreamListener) enqueue(conn net.Conn) {
-	select {
-	case <-l.closeCh:
+	l.queueMu.Lock()
+	if l.closed {
+		l.queueMu.Unlock()
 		_ = conn.Close()
+		return
+	}
+	select {
 	case l.acceptCh <- conn:
+		l.queueMu.Unlock()
 	default:
+		l.queueMu.Unlock()
 		_ = conn.Close()
 	}
 }
@@ -589,23 +599,38 @@ func (l *sharedStreamListener) failAccept(err error) {
 	l.errMu.Unlock()
 	l.close.Do(func() {
 		close(l.closeCh)
-		l.drainQueue()
+		l.closeAndDrainQueue()
 		l.wipeSensitive()
 	})
 }
 
+func (l *sharedStreamListener) closedErr() error {
+	l.errMu.Lock()
+	err := l.acceptErr
+	l.errMu.Unlock()
+	if err != nil {
+		return err
+	}
+	return net.ErrClosed
+}
+
 func (l *sharedStreamListener) Accept() (net.Conn, error) {
 	select {
-	case conn := <-l.acceptCh:
-		return conn, nil
 	case <-l.closeCh:
-		l.errMu.Lock()
-		err := l.acceptErr
-		l.errMu.Unlock()
-		if err != nil {
-			return nil, err
+		return nil, l.closedErr()
+	default:
+	}
+	select {
+	case <-l.closeCh:
+		return nil, l.closedErr()
+	case conn := <-l.acceptCh:
+		select {
+		case <-l.closeCh:
+			_ = conn.Close()
+			return nil, l.closedErr()
+		default:
+			return conn, nil
 		}
-		return nil, net.ErrClosed
 	}
 }
 
@@ -615,7 +640,7 @@ func (l *sharedStreamListener) Close() error {
 			l.binding.removeRoute(l)
 		}
 		close(l.closeCh)
-		l.drainQueue()
+		l.closeAndDrainQueue()
 		l.wipeSensitive()
 	})
 	return nil
@@ -623,14 +648,22 @@ func (l *sharedStreamListener) Close() error {
 
 func (l *sharedStreamListener) Addr() net.Addr { return l.addr }
 
-func (l *sharedStreamListener) drainQueue() {
+func (l *sharedStreamListener) closeAndDrainQueue() {
+	l.queueMu.Lock()
+	l.closed = true
+	var drained []net.Conn
 	for {
 		select {
 		case conn := <-l.acceptCh:
-			_ = conn.Close()
+			drained = append(drained, conn)
 		default:
-			return
+			goto done
 		}
+	}
+done:
+	l.queueMu.Unlock()
+	for _, conn := range drained {
+		_ = conn.Close()
 	}
 }
 
@@ -817,14 +850,14 @@ func (b *sharedUDPBinding) removeRoute(route *sharedUDPSocket) {
 }
 
 func (b *sharedUDPBinding) registerVQUICCID(cid [dataplanevquic.ConnIDLen]byte, route *sharedUDPSocket) {
-	if b.closedFlag.Load() {
+	if route == nil || b.closedFlag.Load() || route.closedFlag.Load() {
 		return
 	}
 	nowNano := time.Now().UnixNano()
 	shard := &b.vquicShards[cid[0]&(sharedUDPCIDShards-1)]
 	shard.mu.Lock()
 	defer shard.mu.Unlock()
-	if b.closedFlag.Load() {
+	if b.closedFlag.Load() || route.closedFlag.Load() {
 		return
 	}
 	if _, exists := shard.entries[cid]; !exists && len(shard.entries) >= sharedUDPMaxCIDPerShard {
@@ -1085,6 +1118,10 @@ type sharedUDPSocket struct {
 	closeCh       chan struct{}
 	close         sync.Once
 
+	rxMu sync.Mutex
+	// +checklocks:rxMu
+	rxClosed bool
+
 	readDeadlineNano atomic.Int64
 	deadlineWake     chan struct{}
 
@@ -1144,25 +1181,37 @@ func newSharedUDPSocket(route UDPPortRoute) (*sharedUDPSocket, error) {
 }
 
 func (s *sharedUDPSocket) enqueue(pkt sharedUDPPacket) {
+	if pkt.lease == nil {
+		return
+	}
 	if s.closedFlag.Load() {
 		pkt.lease.Release()
 		return
 	}
-	select {
-	case <-s.closeCh:
+	s.rxMu.Lock()
+	if s.rxClosed {
+		s.rxMu.Unlock()
 		pkt.lease.Release()
+		return
+	}
+	select {
 	case s.rx <- pkt:
+		s.rxMu.Unlock()
 	default:
+		s.rxMu.Unlock()
 		pkt.lease.Release()
 	}
 }
 
-func (s *sharedUDPSocket) drainRx() {
+func (s *sharedUDPSocket) closeAndDrainRx() {
+	s.rxMu.Lock()
+	s.rxClosed = true
 	for {
 		select {
 		case pkt := <-s.rx:
 			pkt.lease.Release()
 		default:
+			s.rxMu.Unlock()
 			return
 		}
 	}
@@ -1178,13 +1227,16 @@ func (s *sharedUDPSocket) failRead(err error) {
 		s.closedFlag.Store(true)
 		s.directDeliver.Store(nil)
 		close(s.closeCh)
-		s.drainRx()
+		s.closeAndDrainRx()
 		s.wipeSensitive()
 	})
 }
 
 func (s *sharedUDPSocket) recvOne() (sharedUDPPacket, error) {
 	for {
+		if s.closedFlag.Load() {
+			return sharedUDPPacket{}, s.closedErr()
+		}
 		select {
 		case <-s.closeCh:
 			return sharedUDPPacket{}, s.closedErr()
@@ -1416,7 +1468,7 @@ func (s *sharedUDPSocket) Close() error {
 			s.binding.removeRoute(s)
 		}
 		close(s.closeCh)
-		s.drainRx()
+		s.closeAndDrainRx()
 		s.wipeSensitive()
 	})
 	return nil

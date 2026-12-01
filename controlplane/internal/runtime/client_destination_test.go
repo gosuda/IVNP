@@ -35,7 +35,9 @@ func TestNeutralDestinationControllerUsesDaemonOwnedIsolatedGraph(t *testing.T) 
 	}
 	defer d.Close()
 	beforeRuntime := d.clientRuntimeSnapshot()
+	d.mu.Lock()
 	beforeDurable := len(d.bundle.DestinationPrivate)
+	d.mu.Unlock()
 	source, err := foundation.GenerateLegacyLocalDestination()
 	if err != nil {
 		t.Fatal(err)
@@ -58,7 +60,10 @@ func TestNeutralDestinationControllerUsesDaemonOwnedIsolatedGraph(t *testing.T) 
 	if transient.pool == beforeRuntime[0].pool || transient.pool.Owner() != endpoint.Hash() {
 		t.Fatal("transient destination reused another owner pool")
 	}
-	if len(d.bundle.DestinationPrivate) != beforeDurable {
+	d.mu.Lock()
+	afterDurable := len(d.bundle.DestinationPrivate)
+	d.mu.Unlock()
+	if afterDurable != beforeDurable {
 		t.Fatal("transient destination was persisted")
 	}
 	if err = controller.DestroyDestination(context.Background(), endpoint); err != nil {

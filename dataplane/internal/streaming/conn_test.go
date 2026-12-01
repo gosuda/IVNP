@@ -89,14 +89,89 @@ func TestConnWriteQueueRespectsDeadline(t *testing.T) {
 			t.Fatalf("queued Write() error = %v, want timeout", err)
 		}
 
-		if err := conn.Close(); err != nil {
-			t.Fatal(err)
-		}
 		if err := <-firstDone; !isTimeout(err) {
 			t.Fatalf("active Write() error = %v, want timeout", err)
 		}
+		if err := <-secondDone; !isTimeout(err) {
+			t.Fatalf("queued Write() error = %v, want timeout", err)
+		}
+		if err := conn.Close(); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestConnQueuedWriteReturnsClosedOnClose(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		left, right := net.Pipe()
+		stream := &writeSignalStream{Conn: left, writing: make(chan struct{}, 1)}
+		conn := NewConn(stream, NewState(1, 2), 1)
+		t.Cleanup(func() {
+			_ = conn.Close()
+			_ = right.Close()
+		})
+
+		firstDone := make(chan error, 1)
+		go func() {
+			_, err := conn.Write([]byte("first"))
+			firstDone <- err
+		}()
+		<-stream.writing
+
+		secondDone := make(chan error, 1)
+		go func() {
+			_, err := conn.Write([]byte("second"))
+			secondDone <- err
+		}()
+		synctest.Wait()
+
+		if err := conn.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-firstDone; !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("active Write() error = %v, want net.ErrClosed", err)
+		}
 		if err := <-secondDone; !errors.Is(err, net.ErrClosed) {
 			t.Fatalf("queued Write() error = %v, want net.ErrClosed", err)
+		}
+	})
+}
+
+func TestConnSetWriteDeadlineShorteningWakesQueuedWriter(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		left, right := net.Pipe()
+		stream := &writeSignalStream{Conn: left, writing: make(chan struct{}, 1)}
+		conn := NewConn(stream, NewState(1, 2), 1)
+		t.Cleanup(func() {
+			_ = conn.Close()
+			_ = right.Close()
+		})
+
+		if err := conn.SetWriteDeadline(time.Now().Add(time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+		firstDone := make(chan error, 1)
+		go func() {
+			_, err := conn.Write([]byte("first"))
+			firstDone <- err
+		}()
+		<-stream.writing
+
+		secondDone := make(chan error, 1)
+		go func() {
+			_, err := conn.Write([]byte("second"))
+			secondDone <- err
+		}()
+		synctest.Wait()
+
+		if err := conn.SetWriteDeadline(time.Now().Add(20 * time.Millisecond)); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-secondDone; !isTimeout(err) {
+			t.Fatalf("shortened queued Write() error = %v, want timeout", err)
+		}
+		if err := <-firstDone; !isTimeout(err) {
+			t.Fatalf("shortened active Write() error = %v, want timeout", err)
 		}
 	})
 }

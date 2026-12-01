@@ -17,10 +17,26 @@ const (
 )
 
 type fallbackSlot struct {
-	conn     net.Conn
-	flow     *veil.FallbackFlow
-	release  func()
+	conn      net.Conn
+	flow      *veil.FallbackFlow
+	release   func()
+	stopCh    chan struct{}
+	closeOnce sync.Once
+	// lastUsed is guarded by the owning UDPFallbackProxy.mu.
 	lastUsed time.Time
+}
+
+func (s *fallbackSlot) close() {
+	if s == nil {
+		return
+	}
+	s.closeOnce.Do(func() {
+		close(s.stopCh)
+		_ = s.conn.Close()
+		if s.release != nil {
+			s.release()
+		}
+	})
 }
 
 // UDPFallbackProxy transparently relays unauthenticated QUIC/UDP probes to a
@@ -122,6 +138,7 @@ func (p *UDPFallbackProxy) getOrOpenSlot(ctx context.Context, source netip.AddrP
 		return nil, err
 	}
 
+	var evicted *fallbackSlot
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
@@ -137,24 +154,28 @@ func (p *UDPFallbackProxy) getOrOpenSlot(ctx context.Context, source netip.AddrP
 		return existing, nil
 	}
 	if len(p.slots) >= p.maxProxies {
-		p.evictOldestLocked()
+		evicted = p.evictOldestLocked()
 	}
 	slot := &fallbackSlot{
 		conn:     conn,
 		flow:     p.limiter.NewFlow(),
 		release:  release,
+		stopCh:   make(chan struct{}),
 		lastUsed: now,
 	}
 	p.slots[source] = slot
 	p.wg.Add(1)
 	p.mu.Unlock()
 
+	if evicted != nil {
+		evicted.close()
+	}
 	go p.readLoop(source, slot, reply)
 	return slot, nil
 }
 
 // +checklocks:p.mu
-func (p *UDPFallbackProxy) evictOldestLocked() {
+func (p *UDPFallbackProxy) evictOldestLocked() *fallbackSlot {
 	var oldestKey netip.AddrPort
 	var oldestSlot *fallbackSlot
 	for key, slot := range p.slots {
@@ -165,11 +186,8 @@ func (p *UDPFallbackProxy) evictOldestLocked() {
 	}
 	if oldestSlot != nil {
 		delete(p.slots, oldestKey)
-		_ = oldestSlot.conn.Close()
-		if oldestSlot.release != nil {
-			oldestSlot.release()
-		}
 	}
+	return oldestSlot
 }
 
 func (p *UDPFallbackProxy) readLoop(source netip.AddrPort, slot *fallbackSlot, reply func(netip.AddrPort, []byte)) {
@@ -198,6 +216,9 @@ func (p *UDPFallbackProxy) readLoop(source netip.AddrPort, slot *fallbackSlot, r
 			timer := time.NewTimer(waitDur)
 			select {
 			case <-timer.C:
+			case <-slot.stopCh:
+				timer.Stop()
+				return
 			case <-p.closeCh:
 				timer.Stop()
 				return
@@ -218,10 +239,7 @@ func (p *UDPFallbackProxy) removeSlot(source netip.AddrPort, slot *fallbackSlot)
 		delete(p.slots, source)
 	}
 	p.mu.Unlock()
-	_ = slot.conn.Close()
-	if slot.release != nil {
-		slot.release()
-	}
+	slot.close()
 }
 
 // Close closes all active fallback UDP sockets and waits for relay goroutines.
@@ -238,10 +256,7 @@ func (p *UDPFallbackProxy) Close() error {
 	}
 	p.mu.Unlock()
 	for _, slot := range slots {
-		_ = slot.conn.Close()
-		if slot.release != nil {
-			slot.release()
-		}
+		slot.close()
 	}
 	p.wg.Wait()
 	return nil

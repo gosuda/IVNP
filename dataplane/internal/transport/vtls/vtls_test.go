@@ -6,12 +6,15 @@ import (
 	"crypto/rand"
 	"errors"
 	"io"
+	"math"
 	"net"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"gosuda.org/ivnp/dataplane/internal/transport/veil"
+	"gosuda.org/ivnp/internal/pool"
 )
 
 func TestVTLSHandshakeChunkedFramesAndKeyUpdate(t *testing.T) {
@@ -524,5 +527,293 @@ func TestVTLSContinuousStreamPackingAndSplitHeaders(t *testing.T) {
 	}
 	if err := <-errCh; err != nil {
 		t.Fatalf("write error: %v", err)
+	}
+}
+
+func TestVTLSCloseInsideReadFramesHandlerDoesNotDeadlock(t *testing.T) {
+	cConn, sConn := net.Pipe()
+	defer cConn.Close()
+	defer sConn.Close()
+
+	var secretA, secretB [32]byte
+	_, _ = rand.Read(secretA[:])
+	_, _ = rand.Read(secretB[:])
+
+	cli, err := newSession(cConn, veil.CipherSuiteChaCha20Poly1305, secretA, secretB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+	srv, err := newSession(sConn, veil.CipherSuiteChaCha20Poly1305, secretB, secretA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	// Enqueue two frames so both can arrive in one TLS record.
+	writeErrCh := make(chan error, 1)
+	go func() {
+		if err := cli.WriteFrame(FrameI2NP, []byte("first")); err != nil {
+			writeErrCh <- err
+			return
+		}
+		writeErrCh <- cli.WriteFrame(FrameI2NP, []byte("second"))
+	}()
+
+	var seen int
+	readDone := make(chan error, 1)
+	go func() {
+		readDone <- srv.ReadFrames(func(ft uint8, payload []byte) error {
+			seen++
+			if seen == 1 {
+				_ = srv.Close()
+			}
+			return nil
+		})
+	}()
+
+	select {
+	case readErr := <-readDone:
+		if !errors.Is(readErr, ErrClosed) {
+			t.Fatalf("ReadFrames err = %v, want ErrClosed", readErr)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("ReadFrames deadlocked when handler called Close()")
+	}
+	if seen != 1 {
+		t.Fatalf("handler invocations = %d, want 1", seen)
+	}
+	_ = <-writeErrCh
+}
+
+type blockingFailConn struct {
+	net.Conn
+	started chan struct{}
+	release chan struct{}
+	once    sync.Once
+	failErr error
+}
+
+func (c *blockingFailConn) Write(p []byte) (int, error) {
+	c.once.Do(func() { close(c.started) })
+	<-c.release
+	return 0, c.failErr
+}
+
+func (c *blockingFailConn) Close() error {
+	select {
+	case <-c.release:
+	default:
+		close(c.release)
+	}
+	return c.Conn.Close()
+}
+
+func TestVTLSWriteShutdownVsFailLoopAndClose(t *testing.T) {
+	p1, p2 := net.Pipe()
+	defer p2.Close()
+	conn := &blockingFailConn{
+		Conn:    p1,
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+		failErr: errors.New("synthetic write failure"),
+	}
+
+	var secretA, secretB [32]byte
+	_, _ = rand.Read(secretA[:])
+	_, _ = rand.Read(secretB[:])
+	sess, err := newSession(conn, veil.CipherSuiteChaCha20Poly1305, secretA, secretB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+
+	// Trigger writeLoop into Write() where it blocks on conn.release.
+	if err := sess.WriteFrame(FrameI2NP, []byte("trigger")); err != nil {
+		t.Fatalf("initial WriteFrame: %v", err)
+	}
+	<-conn.started
+
+	// Saturate writeQueue and spawn concurrent blocked writers (both async and sync).
+	var wg sync.WaitGroup
+	const writers = 16
+	payload := bytes.Repeat([]byte("P"), 64)
+	for i := range writers {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			for j := range 64 {
+				if (idx+j)%4 == 0 {
+					_ = sess.WriteFrameSync(t.Context(), FrameI2NP, payload)
+				} else {
+					_ = sess.WriteFrame(FrameI2NP, payload)
+				}
+			}
+		}(i)
+	}
+
+	// Unblock conn.Write so failLoop runs concurrently with writers, then Close().
+	close(conn.release)
+	wg.Wait()
+	_ = sess.Close()
+
+	if queued := len(sess.writeQueue); queued != 0 {
+		t.Fatalf("writeQueue has %d undrained items after shutdown", queued)
+	}
+}
+
+func TestVTLSTrafficCipherWipeRotateSeqLimitAndValidation(t *testing.T) {
+	var secret [32]byte
+	_, _ = rand.Read(secret[:])
+	c, err := newTrafficCipher(veil.CipherSuiteAES128GCM, secret)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Exhausted sequence number must reject sealing and opening without wrapping.
+	c.seq = math.MaxUint64
+	if _, err := c.SealRecord(nil, veil.TLSRecordApplicationData, []byte("x"), 0); !errors.Is(err, ErrRecord) {
+		t.Fatalf("SealRecord at MaxUint64 = %v, want ErrRecord", err)
+	}
+	buf := make([]byte, tlsRecordHeaderLen+1+aeadTagLen+16)
+	if _, err := c.SealRecordInPlace(buf, 1, veil.TLSRecordApplicationData); !errors.Is(err, ErrRecord) {
+		t.Fatalf("SealRecordInPlace at MaxUint64 = %v, want ErrRecord", err)
+	}
+	hdr := [tlsRecordHeaderLen]byte{veil.TLSRecordApplicationData, 0x03, 0x03, 0, aeadTagLen + 1}
+	if _, _, err := c.OpenRecord(hdr, make([]byte, aeadTagLen+1)); !errors.Is(err, ErrRecord) {
+		t.Fatalf("OpenRecord at MaxUint64 = %v, want ErrRecord", err)
+	}
+	if c.seq != math.MaxUint64 {
+		t.Fatalf("seq wrapped to %d", c.seq)
+	}
+
+	// Wipe must nil AEAD and reject Rotate / Seal / Open cleanly.
+	c.Wipe()
+	if c.aead != nil {
+		t.Fatal("Wipe left non-nil aead")
+	}
+	if err := c.Rotate(); !errors.Is(err, ErrClosed) {
+		t.Fatalf("Rotate after Wipe = %v, want ErrClosed", err)
+	}
+	if _, err := c.SealRecord(nil, veil.TLSRecordApplicationData, []byte("x"), 0); !errors.Is(err, ErrClosed) {
+		t.Fatalf("SealRecord after Wipe = %v, want ErrClosed", err)
+	}
+
+	// Validate inbound KeyUpdate trailing bytes and invalid request_update byte.
+	p1, p2 := net.Pipe()
+	defer p1.Close()
+	defer p2.Close()
+	sess, err := newSession(p1, veil.CipherSuiteAES128GCM, secret, secret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+	sess.readMu.Lock()
+	trailing := append(veil.BuildKeyUpdate(false), 0x00)
+	if err := sess.handleInboundHandshakeLocked(trailing); !errors.Is(err, ErrRecord) {
+		t.Fatalf("KeyUpdate with trailing byte = %v, want ErrRecord", err)
+	}
+	badReq := veil.BuildKeyUpdate(false)
+	badReq[4] = 2
+	if err := sess.handleInboundHandshakeLocked(badReq); !errors.Is(err, ErrRecord) {
+		t.Fatalf("KeyUpdate with update_requested=2 = %v, want ErrRecord", err)
+	}
+	sess.readMu.Unlock()
+
+	// processReq with an already-released lease must signal req.done with ErrFrame instead of hanging.
+	lease, ok := pool.AcquireLease(16)
+	if !ok {
+		t.Fatal("AcquireLease failed")
+	}
+	lease.Release()
+	done := make(chan error, 1)
+	w := vtlsWriterState{s: sess, wireBuf: make([]byte, maxTLSRecordWire)}
+	if err := w.processReq(vtlsWriteReq{lease: lease, n: 16, flushSync: true, done: done}); err != nil {
+		t.Fatalf("processReq released lease returned err = %v", err)
+	}
+	select {
+	case doneErr := <-done:
+		if !errors.Is(doneErr, ErrFrame) {
+			t.Fatalf("req.done = %v, want ErrFrame", doneErr)
+		}
+	default:
+		t.Fatal("processReq failed to signal req.done on invalid lease")
+	}
+}
+
+func TestVTLSDuplicateChangeCipherSpecRejected(t *testing.T) {
+	var secret [32]byte
+	_, _ = rand.Read(secret[:])
+	c, err := newTrafficCipher(veil.CipherSuiteAES128GCM, secret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Wipe()
+
+	var twoCCS bytes.Buffer
+	_ = writePlainRecord(&twoCCS, veil.TLSRecordChangeCipherSpec, veil.TLSVersion12, changeCipherSpecPayload)
+	_ = writePlainRecord(&twoCCS, veil.TLSRecordChangeCipherSpec, veil.TLSVersion12, changeCipherSpecPayload)
+
+	t.Run("verifyClientFinished", func(t *testing.T) {
+		c1, c2 := net.Pipe()
+		defer c1.Close()
+		defer c2.Close()
+		go func() { _, _ = c1.Write(twoCCS.Bytes()) }()
+		if err := verifyClientFinished(c2, c, secret, secret); !errors.Is(err, ErrHandshake) {
+			t.Fatalf("verifyClientFinished(2x CCS) = %v, want ErrHandshake", err)
+		}
+	})
+
+	t.Run("verifyServerEncryptedFlight", func(t *testing.T) {
+		c1, c2 := net.Pipe()
+		defer c1.Close()
+		defer c2.Close()
+		go func() { _, _ = c1.Write(twoCCS.Bytes()) }()
+		tr := &bytes.Buffer{}
+		if err := verifyServerEncryptedFlight(c2, c, secret, secret, hashBuffer{tr}); !errors.Is(err, ErrHandshake) {
+			t.Fatalf("verifyServerEncryptedFlight(2x CCS) = %v, want ErrHandshake", err)
+		}
+	})
+}
+
+type hashBuffer struct{ *bytes.Buffer }
+
+func (h hashBuffer) Sum(b []byte) []byte { return b }
+
+func TestVTLSSpliceFallbackUnblocksOnContextCancel(t *testing.T) {
+	clientPeer, clientSide := net.Pipe()
+	defer clientPeer.Close()
+	defer clientSide.Close()
+
+	upstreamServer, upstreamClient := net.Pipe()
+	defer upstreamServer.Close()
+	defer upstreamClient.Close()
+
+	peeked := []byte("peeked-client-hello")
+	peekedRead := make(chan struct{})
+	go func() {
+		buf := make([]byte, len(peeked))
+		if _, err := io.ReadFull(upstreamServer, buf); err == nil {
+			close(peekedRead)
+		}
+		// Hold upstream open without writing to simulate a stalled fallback origin.
+		_, _ = io.Copy(io.Discard, upstreamServer)
+	}()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- spliceFallback(ctx, clientSide, peeked, "fallback.invalid:443", func(context.Context, string) (net.Conn, error) {
+			return upstreamClient, nil
+		}, nil)
+	}()
+
+	<-peekedRead
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("spliceFallback did not unblock promptly after context cancellation")
 	}
 }

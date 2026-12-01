@@ -1069,10 +1069,26 @@ func (c Client) FetchAny(ctx context.Context, endpoints []string, database *cont
 		priorityPending: len(priority),
 	}
 
-	finish := func() ReseedResult {
+	joinedFailures := func(includeNoRouterInfos bool) error {
+		compacted := make([]error, 0, len(state.failures)+1)
+		for _, failure := range state.failures {
+			if failure != nil {
+				compacted = append(compacted, failure)
+			}
+		}
+		if includeNoRouterInfos || len(compacted) == 0 {
+			compacted = append(compacted, ErrNoRouterInfos)
+		}
+		return errors.Join(compacted...)
+	}
+	finish := func() (ReseedResult, error) {
 		cancel()
 		state.drain()
-		return c.ingestCandidates(state.slots, database, seenAt)
+		result := c.ingestCandidates(state.slots, database, seenAt)
+		if result.Admitted == 0 {
+			return result, joinedFailures(len(state.slots) > 0)
+		}
+		return result, nil
 	}
 	minSources := min(DefaultMinReseedSources, len(ordered))
 	done := func() bool {
@@ -1125,11 +1141,11 @@ func (c Client) FetchAny(ctx context.Context, endpoints []string, database *cont
 				addCandidate(state.slots, candidate)
 			}
 			if mergeWait < 0 && outcome.index < len(priority) && len(state.slots) > 0 {
-				return finish(), nil
+				return finish()
 			}
 			waitingPriority := mergeWait > 0 && hasPriority && state.priorityPending > 0 && !state.mergeExpired
 			if !waitingPriority && done() {
-				return finish(), nil
+				return finish()
 			}
 			if !waitingPriority || len(state.slots) < state.target {
 				state.launchNext(timer, hedgeDelay)
@@ -1137,7 +1153,7 @@ func (c Client) FetchAny(ctx context.Context, endpoints []string, database *cont
 		case <-mergeC:
 			state.mergeExpired = true
 			if done() {
-				return finish(), nil
+				return finish()
 			}
 		case <-timer.C:
 			if state.next < len(ordered) && state.active < state.limit {
@@ -1148,21 +1164,22 @@ func (c Client) FetchAny(ctx context.Context, endpoints []string, database *cont
 			cancel()
 			state.drain()
 			if len(state.slots) > 0 {
-				return c.ingestCandidates(state.slots, database, seenAt), nil
+				result := c.ingestCandidates(state.slots, database, seenAt)
+				if result.Admitted > 0 {
+					return result, nil
+				}
 			}
 			return ReseedResult{}, ctx.Err()
 		}
 	}
 	if len(state.slots) > 0 {
-		return c.ingestCandidates(state.slots, database, seenAt), nil
-	}
-	compacted := state.failures[:0]
-	for _, failure := range state.failures {
-		if failure != nil {
-			compacted = append(compacted, failure)
+		result := c.ingestCandidates(state.slots, database, seenAt)
+		if result.Admitted > 0 {
+			return result, nil
 		}
+		return result, joinedFailures(true)
 	}
-	return ReseedResult{}, errors.Join(compacted...)
+	return ReseedResult{}, joinedFailures(false)
 }
 
 func readRouterInfo(file *zip.File) ([]byte, *pool.Lease, error) {

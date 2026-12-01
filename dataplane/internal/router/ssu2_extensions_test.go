@@ -77,8 +77,10 @@ func TestSSU2RelayTagPublicationAndExpiry(t *testing.T) {
 	now := time.Now()
 	var peer foundation.Hash
 	peer[0] = 9
+	manager.mu.Lock()
 	manager.bindings = TransportBindings{LocalInfo: local, Clock: WallClock{}}
 	manager.advertisedRelays[peer] = ssu2RelayTagLease{peer: peer, tag: 77, expires: now.Add(time.Minute)}
+	manager.mu.Unlock()
 	if _, err := manager.publishRelaySnapshot(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -86,7 +88,9 @@ func TestSSU2RelayTagPublicationAndExpiry(t *testing.T) {
 	if len(candidates) != 1 || candidates[0].peer != peer || candidates[0].relayTag != 77 {
 		t.Fatalf("published introducers = %#v, want relay tag 77 for peer", candidates)
 	}
+	manager.mu.Lock()
 	manager.advertisedRelays[peer] = ssu2RelayTagLease{peer: peer, tag: 77, expires: now.Add(-time.Second)}
+	manager.mu.Unlock()
 	manager.expireExtensions(now)
 	if _, err := manager.publishRelaySnapshot(context.Background()); err != nil {
 		t.Fatal(err)
@@ -101,11 +105,11 @@ func TestSSU2NewTokenCacheExpiryAndPathTimeout(t *testing.T) {
 	peer := foundation.Hash{1}
 	remote := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 34567}
 	manager, _ := newSSU2ConfiguredManager(t, nil)
+	manager.mu.Lock()
 	manager.bindings = TransportBindings{Clock: transportTestClock{now: now}}
 	manager.newTokens[newTokenCacheKey(peer, remote, 2)] = ssu2NewTokenLease{
 		peer: peer, endpoint: remote.String(), destination: 2, token: 3, expires: now.Add(time.Second),
 	}
-	manager.mu.Lock()
 	if token := manager.cachedNewTokenLocked(peer, remote, 2); token != 3 {
 		manager.mu.Unlock()
 		t.Fatalf("cached 1-RTT token = %d, want 3", token)
@@ -702,8 +706,10 @@ func TestSSU2PeerTestOutOfSessionRolesRequireApprovedExactEndpoints(t *testing.T
 	}
 	callbacks := 0
 	manager, _ := newSSU2ConfiguredManager(t, database)
+	manager.mu.Lock()
 	manager.bindings = TransportBindings{LocalInfo: alice, Clock: transportTestClock{now: now}}
 	manager.peerTests[state.nonce] = state
+	manager.mu.Unlock()
 	manager.onPeerTest = func(dataplanessu2.PeerTestBlock, net.Addr) { callbacks++ }
 	phase5 := dataplanessu2.PeerTestBlock{
 		Message: 5, Nonce: state.nonce, Timestamp: uint32(now.Unix()),
@@ -748,8 +754,10 @@ func TestSSU2PeerTestOutOfSessionRolesRequireApprovedExactEndpoints(t *testing.T
 		nonce: 42, alice: remoteAlice.Hash(), bob: foundation.Hash{8}, charlie: charlie.Hash(), expires: now.Add(time.Minute),
 	}
 	charlieManager, _ := newSSU2ConfiguredManager(t, charlieDB)
+	charlieManager.mu.Lock()
 	charlieManager.bindings = TransportBindings{LocalInfo: charlie, Clock: transportTestClock{now: now}}
 	charlieManager.peerTests[charlieState.nonce] = charlieState
+	charlieManager.mu.Unlock()
 	phase6 := dataplanessu2.PeerTestBlock{Message: 6, Nonce: charlieState.nonce}
 	charlieManager.handleOutOfSessionPeerTest(phase6, net.UDPAddrFromAddrPort(netip.MustParseAddrPort("127.0.0.1:31005")))
 	if charlieState.message6Received {
@@ -764,42 +772,66 @@ func TestSSU2PeerTestOutOfSessionRolesRequireApprovedExactEndpoints(t *testing.T
 func TestSSU2RelayTagDirectionsRenewPerPeerAndCapDistinctAdvertisements(t *testing.T) {
 	now := time.Now()
 	manager, _ := newSSU2ConfiguredManager(t, nil)
+	grantPeer := foundation.Hash{1}
+	manager.mu.Lock()
 	manager.started = true
 	manager.ctx = context.Background()
 	manager.bindings = TransportBindings{Clock: transportTestClock{now: now}}
-	grantPeer := foundation.Hash{1}
 	manager.relayGrants[grantPeer] = ssu2RelayTagLease{peer: grantPeer, tag: 11, expires: now.Add(time.Second)}
 	manager.introducers[11] = grantPeer
+	manager.mu.Unlock()
 	manager.handleRelayTagRequest(&ssu2TransportSession{peer: grantPeer})
-	if len(manager.relayGrants) != 1 || manager.relayGrants[grantPeer].tag != 11 {
-		t.Fatalf("grant renewal did not atomically retain the per-peer lease: %+v", manager.relayGrants)
+	manager.mu.RLock()
+	grantCount, grantTag, advertisedCount := len(manager.relayGrants), manager.relayGrants[grantPeer].tag, len(manager.advertisedRelays)
+	manager.mu.RUnlock()
+	if grantCount != 1 || grantTag != 11 {
+		t.Fatalf("grant renewal did not atomically retain the per-peer lease: count=%d tag=%d", grantCount, grantTag)
 	}
-	if len(manager.advertisedRelays) != 0 {
+	if advertisedCount != 0 {
 		t.Fatal("server-side RelayTag grant leaked into advertised introducers")
 	}
 
 	for index := range ssu2RelayTarget {
 		peer := foundation.Hash{byte(index + 2)}
+		manager.mu.Lock()
 		manager.relayTagPending[peer] = now.Add(time.Second)
+		manager.mu.Unlock()
 		manager.handleRelayTag(&ssu2TransportSession{peer: peer}, dataplanessu2.RelayTag{Tag: uint32(20 + index), Expiration: uint32(now.Add(30 * time.Second).Unix())})
 	}
-	if len(manager.advertisedRelays) != ssu2RelayTarget {
-		t.Fatalf("advertised introducers = %d, want exactly %d distinct peers", len(manager.advertisedRelays), ssu2RelayTarget)
+	manager.mu.RLock()
+	advertisedCount = len(manager.advertisedRelays)
+	manager.mu.RUnlock()
+	if advertisedCount != ssu2RelayTarget {
+		t.Fatalf("advertised introducers = %d, want exactly %d distinct peers", advertisedCount, ssu2RelayTarget)
 	}
 	renewPeer := foundation.Hash{2}
+	manager.mu.Lock()
 	manager.relayTagPending[renewPeer] = now.Add(time.Second)
+	manager.mu.Unlock()
 	manager.handleRelayTag(&ssu2TransportSession{peer: renewPeer}, dataplanessu2.RelayTag{Tag: 99, Expiration: uint32(now.Add(40 * time.Second).Unix())})
-	if len(manager.advertisedRelays) != ssu2RelayTarget || manager.advertisedRelays[renewPeer].tag != 99 {
-		t.Fatalf("advertised renewal did not replace the peer atomically: %+v", manager.advertisedRelays)
+	manager.mu.RLock()
+	advertisedCount, renewTag := len(manager.advertisedRelays), manager.advertisedRelays[renewPeer].tag
+	manager.mu.RUnlock()
+	if advertisedCount != ssu2RelayTarget || renewTag != 99 {
+		t.Fatalf("advertised renewal did not replace the peer atomically: count=%d tag=%d", advertisedCount, renewTag)
 	}
 	manager.handleRelayTag(&ssu2TransportSession{peer: renewPeer}, dataplanessu2.RelayTag{Tag: 101, Expiration: uint32(now.Add(45 * time.Second).Unix())})
-	if manager.advertisedRelays[renewPeer].tag != 99 {
+	manager.mu.RLock()
+	renewTag = manager.advertisedRelays[renewPeer].tag
+	manager.mu.RUnlock()
+	if renewTag != 99 {
 		t.Fatal("unsolicited RelayTag replaced a directionally requested lease")
 	}
 	extra := foundation.Hash{9}
+	manager.mu.Lock()
 	manager.relayTagPending[extra] = now.Add(time.Second)
+	manager.mu.Unlock()
 	manager.handleRelayTag(&ssu2TransportSession{peer: extra}, dataplanessu2.RelayTag{Tag: 100, Expiration: uint32(now.Add(40 * time.Second).Unix())})
-	if _, accepted := manager.advertisedRelays[extra]; accepted || len(manager.advertisedRelays) != ssu2RelayTarget {
+	manager.mu.RLock()
+	_, accepted := manager.advertisedRelays[extra]
+	advertisedCount = len(manager.advertisedRelays)
+	manager.mu.RUnlock()
+	if accepted || advertisedCount != ssu2RelayTarget {
 		t.Fatal("fourth advertised introducer bypassed the exact-three distinct-peer cap")
 	}
 }
@@ -855,10 +887,12 @@ func TestSSU2RelayPublicationWorkerRetriesToExactSnapshot(t *testing.T) {
 func TestSSU2NewTokenCacheIsBoundedReplacesAndClears(t *testing.T) {
 	now := time.Unix(1_800_000_000, 0)
 	manager, _ := newSSU2ConfiguredManager(t, nil)
+	manager.tokenLifetime = time.Hour
+	manager.mu.Lock()
 	manager.started = true
 	manager.ctx = context.Background()
-	manager.tokenLifetime = time.Hour
 	manager.bindings = TransportBindings{Clock: transportTestClock{now: now}}
+	manager.mu.Unlock()
 	expiration := uint32(now.Add(30 * time.Minute).Unix())
 	for index := range ssu2MaxNewTokens + 32 {
 		peer := foundation.Hash{byte(index), byte(index >> 8)}
@@ -866,8 +900,11 @@ func TestSSU2NewTokenCacheIsBoundedReplacesAndClears(t *testing.T) {
 		session := &ssu2TransportSession{peer: peer, remote: remote, sendID: uint64(index + 1)}
 		manager.storeNewToken(session, dataplanessu2.NewToken{Token: uint64(index + 10), Expiration: expiration})
 	}
-	if len(manager.newTokens) != ssu2MaxNewTokens {
-		t.Fatalf("NewToken cache size = %d, want %d", len(manager.newTokens), ssu2MaxNewTokens)
+	manager.mu.RLock()
+	newTokenCount := len(manager.newTokens)
+	manager.mu.RUnlock()
+	if newTokenCount != ssu2MaxNewTokens {
+		t.Fatalf("NewToken cache size = %d, want %d", newTokenCount, ssu2MaxNewTokens)
 	}
 	peer := foundation.Hash{7}
 	remote := net.UDPAddrFromAddrPort(netip.MustParseAddrPort("127.0.0.1:25000"))
@@ -888,7 +925,10 @@ func TestSSU2NewTokenCacheIsBoundedReplacesAndClears(t *testing.T) {
 	if err := manager.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if len(manager.newTokens) != 0 {
+	manager.mu.RLock()
+	remainingTokens := len(manager.newTokens)
+	manager.mu.RUnlock()
+	if remainingTokens != 0 {
 		t.Fatal("NewToken cache survived manager Close")
 	}
 }
@@ -936,9 +976,11 @@ func TestSSU2PeerTestControlUsesBoundedRelayMixingClass(t *testing.T) {
 	queue := make(chan *ssu2EgressSlot, 1)
 	free <- &ssu2EgressSlot{done: make(chan error, 1)}
 	manager, _ := newSSU2ConfiguredManager(t, database)
+	manager.mu.Lock()
 	manager.started = true
 	manager.ctx = context.Background()
 	manager.bindings = TransportBindings{Clock: transportTestClock{now: now}}
+	manager.mu.Unlock()
 	manager.egressFree = free
 	manager.egressQueue = queue
 	test := dataplanessu2.PeerTestBlock{
@@ -979,23 +1021,30 @@ func TestSSU2StartRejectsBlockingLegacyDispatchBinding(t *testing.T) {
 func TestSSU2DisabledIntroducersAndRelayGrantsSuppressBackgroundChatter(t *testing.T) {
 	now := time.Now()
 	manager, _ := newSSU2ConfiguredManager(t, nil)
-	manager.started = true
-	manager.ctx = context.Background()
 	manager.disableIntroducers = true
 	manager.disableRelayGrants = true
 	manager.disablePeerTestHelper = true
-	manager.bindings = TransportBindings{Clock: transportTestClock{now: now}}
-
 	peer := foundation.Hash{0x42}
+	manager.mu.Lock()
+	manager.started = true
+	manager.ctx = context.Background()
+	manager.bindings = TransportBindings{Clock: transportTestClock{now: now}}
 	manager.sessionsByPeer[peer] = &ssu2TransportSession{peer: peer}
+	manager.mu.Unlock()
 
 	manager.handleRelayTagRequest(&ssu2TransportSession{peer: peer})
-	if len(manager.relayGrants) != 0 || len(manager.introducers) != 0 {
-		t.Fatalf("DisableRelayGrants still granted relay tag: grants=%d introducers=%d", len(manager.relayGrants), len(manager.introducers))
+	manager.mu.RLock()
+	grants, introducers := len(manager.relayGrants), len(manager.introducers)
+	manager.mu.RUnlock()
+	if grants != 0 || introducers != 0 {
+		t.Fatalf("DisableRelayGrants still granted relay tag: grants=%d introducers=%d", grants, introducers)
 	}
 	manager.maintainIntroducers()
-	if len(manager.relayTagPending) != 0 || len(manager.advertisedRelays) != 0 {
-		t.Fatalf("DisableIntroducers still solicited introducers: pending=%d advertised=%d", len(manager.relayTagPending), len(manager.advertisedRelays))
+	manager.mu.RLock()
+	pending, advertised := len(manager.relayTagPending), len(manager.advertisedRelays)
+	manager.mu.RUnlock()
+	if pending != 0 || advertised != 0 {
+		t.Fatalf("DisableIntroducers still solicited introducers: pending=%d advertised=%d", pending, advertised)
 	}
 	if manager.introducersRequired(false) {
 		t.Fatal("introducersRequired returned true when DisableIntroducers is set")

@@ -24,6 +24,12 @@ func (s *samSession) acceptAttachment(ctx context.Context) (net.Conn, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if !s.beginAccept() {
+		if s.ctx.Err() != nil {
+			return nil, net.ErrClosed
+		}
+		return nil, ErrProtocol
+	}
 
 	reservation := s.server.config.AcceptReservationBytes
 	if !s.reserve(reservation) {
@@ -41,17 +47,25 @@ func (s *samSession) acceptAttachment(ctx context.Context) (net.Conn, error) {
 			return
 		}
 		s.acceptIncoming = make(chan acceptResult, 1)
+		s.acceptDone = make(chan struct{})
 		s.wg.Add(2)
 		go s.acceptIncomingLoop(listener, s.acceptIncoming)
-		go s.acceptLoop(listener, s.acceptIncoming)
+		go s.acceptLoop(listener, s.acceptIncoming, s.acceptDone)
 	})
 	if s.acceptIncoming == nil {
 		return nil, net.ErrClosed
+	}
+	select {
+	case <-s.acceptDone:
+		return nil, s.terminalAcceptErr()
+	default:
 	}
 	request := acceptRequest{ctx: ctx, result: make(chan acceptResult)}
 	select {
 	case s.acceptRequests <- request:
 		s.acceptAdmissions.Add(1)
+	case <-s.acceptDone:
+		return nil, s.terminalAcceptErr()
 	case <-s.ctx.Done():
 		return nil, net.ErrClosed
 	case <-ctx.Done():
@@ -60,6 +74,8 @@ func (s *samSession) acceptAttachment(ctx context.Context) (net.Conn, error) {
 	select {
 	case result := <-request.result:
 		return result.connection, result.err
+	case <-s.acceptDone:
+		return nil, s.terminalAcceptErr()
 	case <-s.ctx.Done():
 		return nil, net.ErrClosed
 	case <-ctx.Done():
@@ -101,17 +117,22 @@ func (s *samSession) acceptIncomingLoop(listener net.Listener, incoming chan<- a
 // acceptLoop independently accepts inbound streams and assigns each stream to
 // the oldest attachment whose context is still live. Cancellation therefore
 // cannot leave a dead attachment at the head or consume the next stream.
-func (s *samSession) acceptLoop(listener net.Listener, incoming <-chan acceptResult) {
+func (s *samSession) acceptLoop(listener net.Listener, incoming <-chan acceptResult, acceptDone chan struct{}) {
 	defer s.wg.Done()
 	pending := make([]acceptRequest, 0, s.server.config.SessionQueue)
 	var held acceptResult
 	haveHeld := false
+	var terminalErr error
 	defer func() {
 		if value := recover(); value != nil {
-			err := ingress.Report(value, s.server.config.PanicReporter, ingress.BoundarySAMWorker, listener.Addr())
-			s.failPendingAcceptRequests(pending, err)
-			_ = listener.Close()
+			terminalErr = ingress.Report(value, s.server.config.PanicReporter, ingress.BoundarySAMWorker, listener.Addr())
 		}
+		if terminalErr == nil {
+			terminalErr = net.ErrClosed
+		}
+		s.setAcceptErr(terminalErr)
+		close(acceptDone)
+		_ = listener.Close()
 		if haveHeld && held.connection != nil {
 			_ = held.connection.Close()
 		}
@@ -122,8 +143,7 @@ func (s *samSession) acceptLoop(listener net.Listener, incoming <-chan acceptRes
 			pending = pending[1:]
 		}
 		if haveHeld && held.err != nil {
-			s.failPendingAcceptRequests(pending, held.err)
-			s.failAcceptRequests(held.err)
+			terminalErr = held.err
 			return
 		}
 		if haveHeld && len(pending) != 0 {
@@ -137,6 +157,7 @@ func (s *samSession) acceptLoop(listener net.Listener, incoming <-chan acceptRes
 				s.acceptCancellations.Add(1)
 				continue
 			case <-s.ctx.Done():
+				terminalErr = net.ErrClosed
 				return
 			}
 			continue
@@ -146,7 +167,7 @@ func (s *samSession) acceptLoop(listener net.Listener, incoming <-chan acceptRes
 			case request := <-s.acceptRequests:
 				pending = append(pending, request)
 			case <-s.ctx.Done():
-				s.failPendingAcceptRequests(pending, net.ErrClosed)
+				terminalErr = net.ErrClosed
 				return
 			}
 			continue
@@ -159,39 +180,12 @@ func (s *samSession) acceptLoop(listener net.Listener, incoming <-chan acceptRes
 			pending = pending[1:]
 		case result, ok := <-incoming:
 			if !ok {
-				s.failPendingAcceptRequests(pending, net.ErrClosed)
+				terminalErr = net.ErrClosed
 				return
 			}
 			held, haveHeld = result, true
 		case <-s.ctx.Done():
-			s.failPendingAcceptRequests(pending, net.ErrClosed)
-			return
-		}
-	}
-}
-
-func (s *samSession) failPendingAcceptRequests(requests []acceptRequest, err error) {
-	for _, request := range requests {
-		select {
-		case request.result <- acceptResult{err: err}:
-		case <-request.ctx.Done():
-		case <-s.ctx.Done():
-			return
-		}
-	}
-}
-
-func (s *samSession) failAcceptRequests(err error) {
-	for {
-		select {
-		case request := <-s.acceptRequests:
-			select {
-			case request.result <- acceptResult{err: err}:
-			case <-request.ctx.Done():
-			case <-s.ctx.Done():
-				return
-			}
-		default:
+			terminalErr = net.ErrClosed
 			return
 		}
 	}

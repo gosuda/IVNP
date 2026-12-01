@@ -138,3 +138,20 @@ func TestInboundPublicationBoundsOverlapWithoutDroppingLiveEntries(t *testing.T)
 		t.Fatal("publication cap removed live entries")
 	}
 }
+
+func TestPoolClearResetsActiveOutboundCache(t *testing.T) {
+	pool := NewPool(4)
+	if err := pool.Add(Entry{ID: 1, Direction: Outbound, Expires: 100}, 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := pool.Select(Outbound, 0); !ok {
+		t.Fatal("Select did not populate activeOutbound")
+	}
+	pool.Clear()
+	pool.mu.RLock()
+	remainingActive := len(pool.activeOutbound)
+	pool.mu.RUnlock()
+	if remainingActive != 0 {
+		t.Fatalf("activeOutbound retained %d entries after Clear(), want 0", remainingActive)
+	}
+}

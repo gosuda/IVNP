@@ -146,7 +146,7 @@ func ProtectHeader(packet, headerKey1, headerKey2 []byte, extra int) error {
 	if extra != 0 && (extra != 16 && extra != 48) {
 		return ErrHeaderProtection
 	}
-	if len(packet) < ShortHeaderLen+extra {
+	if len(packet) < ShortHeaderLen+extra+24 {
 		return ErrHeaderProtection
 	}
 	if err := xorHeaderMask(packet[:8], headerKey1, packet[len(packet)-24:len(packet)-12]); err != nil {
@@ -416,6 +416,9 @@ func (c *DataCipher) OpenDataTo(dst, packet []byte) (ShortHeader, []byte, error)
 	header, err := ParseShortHeader(packet[:ShortHeaderLen])
 	if err != nil {
 		return ShortHeader{}, nil, err
+	}
+	if header.Type != Data {
+		return ShortHeader{}, nil, ErrPacketType
 	}
 	clear(c.nonce[:])
 	binary.LittleEndian.PutUint64(c.nonce[4:], uint64(header.PacketNumber))

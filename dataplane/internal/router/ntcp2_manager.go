@@ -96,13 +96,18 @@ type NTCP2Manager struct {
 	maxClockSkew  time.Duration
 	maxSessions   int
 	mu            sync.RWMutex
-	started       bool
 	// +checklocks:mu
-	closed   bool
+	started bool
+	// +checklocks:mu
+	closed bool
+	// +checklocks:mu
 	listener net.Listener
+	// +checklocks:mu
 	bindings TransportBindings
-	ctx      context.Context
-	cancel   context.CancelFunc
+	// +checklocks:mu
+	ctx context.Context
+	// +checklocks:mu
+	cancel context.CancelFunc
 	// +checklocks:mu
 	err     error
 	done    chan struct{}
@@ -235,19 +240,20 @@ func (m *NTCP2Manager) Start(parent context.Context, bindings TransportBindings)
 	m.listener = bindings.NTCP2
 	m.bindings = bindings
 	m.ctx, m.cancel = context.WithCancel(parent)
+	ctx := m.ctx
 	m.mu.Unlock()
 
 	m.wg.Go(func() {
-		<-m.ctx.Done()
+		<-ctx.Done()
 		_ = m.Close()
 	})
 	if bindings.NTCP2 != nil {
 		m.wg.Add(1)
-		go m.acceptLoop()
+		go m.acceptLoop(bindings.NTCP2)
 	}
 	if m.keepalive > 0 {
 		m.wg.Add(1)
-		go m.keepaliveLoop()
+		go m.keepaliveLoop(ctx)
 	}
 	go func() {
 		m.wg.Wait()
@@ -333,7 +339,7 @@ func (m *NTCP2Manager) EnsureSession(ctx context.Context, peer foundation.Hash) 
 		return err
 	}
 	m.mu.Lock()
-	if !m.started || m.ctx == nil || m.ctx.Err() != nil {
+	if !m.started || m.closed || m.ctx == nil || m.ctx.Err() != nil {
 		m.mu.Unlock()
 		return ErrNTCP2Session
 	}
@@ -540,10 +546,10 @@ func (m *NTCP2Manager) writeI2NP(session *dataplanentcp2.Session, message founda
 	return err
 }
 
-func (m *NTCP2Manager) acceptLoop() {
+func (m *NTCP2Manager) acceptLoop(listener net.Listener) {
 	defer m.wg.Done()
 	for {
-		conn, err := m.listener.Accept()
+		conn, err := listener.Accept()
 		if err != nil {
 			if m.contextErr() == nil && !errors.Is(err, net.ErrClosed) {
 				m.recordError(err)
@@ -666,7 +672,7 @@ func (m *NTCP2Manager) acceptOne(conn net.Conn) {
 
 func (m *NTCP2Manager) openOutbound(ctx context.Context, peer foundation.Hash) error {
 	m.mu.RLock()
-	if !m.started || m.ctx == nil || m.ctx.Err() != nil {
+	if !m.started || m.closed || m.ctx == nil || m.ctx.Err() != nil {
 		m.mu.RUnlock()
 		return ErrNTCP2Session
 	}
@@ -704,7 +710,7 @@ func (m *NTCP2Manager) openOutbound(ctx context.Context, peer foundation.Hash) e
 		return ErrNTCP2Peer
 	}
 
-	dial := m.bindings.DialStream
+	dial := bindings.DialStream
 	if dial == nil {
 		dial = func(ctx context.Context, endpoint Endpoint) (net.Conn, error) {
 			return (&net.Dialer{}).DialContext(ctx, endpoint.Network, endpoint.Address)
@@ -977,7 +983,7 @@ func (c *ntcp2IdleConn) Close() error {
 	return c.Conn.Close()
 }
 
-func (m *NTCP2Manager) keepaliveLoop() {
+func (m *NTCP2Manager) keepaliveLoop(ctx context.Context) {
 	defer m.wg.Done()
 	tickInterval := min(max(m.keepalive/4, 10*time.Millisecond), time.Second)
 	ticker := time.NewTicker(tickInterval)
@@ -985,7 +991,7 @@ func (m *NTCP2Manager) keepaliveLoop() {
 	var snapshot []*dataplanentcp2.Session
 	for {
 		select {
-		case <-m.ctx.Done():
+		case <-ctx.Done():
 			return
 		case now := <-ticker.C:
 			m.mu.RLock()
@@ -994,7 +1000,7 @@ func (m *NTCP2Manager) keepaliveLoop() {
 				snapshot = append(snapshot, session)
 			}
 			m.mu.RUnlock()
-			m.sendKeepalives(now, snapshot)
+			m.sendKeepalives(ctx, now, snapshot)
 			clear(snapshot)
 		}
 	}
@@ -1002,7 +1008,7 @@ func (m *NTCP2Manager) keepaliveLoop() {
 
 const ntcp2KeepaliveWriteTimeout = 10 * time.Second
 
-func (m *NTCP2Manager) sendKeepalives(now time.Time, sessions []*dataplanentcp2.Session) {
+func (m *NTCP2Manager) sendKeepalives(ctx context.Context, now time.Time, sessions []*dataplanentcp2.Session) {
 	nowNano := now.UnixNano()
 	minIdle := m.keepalive * 4 / 5
 	for _, session := range sessions {
@@ -1029,14 +1035,14 @@ func (m *NTCP2Manager) sendKeepalives(now time.Time, sessions []*dataplanentcp2.
 		}
 		m.wg.Go(func() {
 			defer tracked.keepaliveInFlight.Store(false)
-			m.writeKeepaliveFrame(session)
+			m.writeKeepaliveFrame(ctx, session)
 		})
 	}
 }
 
-func (m *NTCP2Manager) writeKeepaliveFrame(session *dataplanentcp2.Session) {
+func (m *NTCP2Manager) writeKeepaliveFrame(ctx context.Context, session *dataplanentcp2.Session) {
 	var paddingFrame = [dataplanentcp2.BlockHeaderLen]byte{dataplanentcp2.BlockPadding, 0, 0}
-	writeCtx, cancel := context.WithTimeout(m.ctx, ntcp2KeepaliveWriteTimeout)
+	writeCtx, cancel := context.WithTimeout(ctx, ntcp2KeepaliveWriteTimeout)
 	defer cancel()
 	stop := context.AfterFunc(writeCtx, func() {
 		_ = session.Close()
@@ -1254,8 +1260,11 @@ func (m *NTCP2Manager) admitInboundPeer(peer foundation.NetworkDatabaseRouterInf
 	}
 	// Policy denial precedes NetDB admission so a rejected peer's RouterInfo
 	// is never stored by this context.
+	m.mu.RLock()
+	ctx := m.ctx
+	m.mu.RUnlock()
 	request := PeerAdmission{Peer: peer.Hash(), RouterInfo: peer, Transport: PeerTransportNTCP2, Inbound: true, RemoteAddr: remote}
-	if admitErr := runPeerAdmission(m.ctx, m.admitPeer, m.reporter, ingress.BoundaryNTCP2Handshake, request); admitErr != nil {
+	if admitErr := runPeerAdmission(ctx, m.admitPeer, m.reporter, ingress.BoundaryNTCP2Handshake, request); admitErr != nil {
 		if m.logger != nil {
 			m.logger.Warn("transport session denied", "transport", "NTCP2", "peer", routerHashDiagnostic(peer.Hash()), "direction", "inbound", "error", admitErr)
 		}

@@ -91,20 +91,23 @@ func (l *DestinationBandwidthLimiter) TryAcquire(n uint64) bool {
 // ctx is cancelled. No goroutine or global scheduler is retained by the
 // limiter. Cancellation is checked before every token transition.
 func (l *DestinationBandwidthLimiter) Wait(ctx context.Context, n uint64) error {
+	return l.waitWithCancel(ctx, nil, n)
+}
+
+func (l *DestinationBandwidthLimiter) waitWithCancel(ctx context.Context, closed <-chan struct{}, bytes uint64) error {
 	if l == nil {
 		return ErrDestinationBandwidthConfig
 	}
-	if n == 0 {
+	if bytes == 0 {
 		return nil
 	}
-	if n > l.burst {
+	if bytes > l.burst {
 		l.mu.Lock()
-		l.blocked = saturatingCounterAdd(l.blocked, n)
+		l.blocked = saturatingCounterAdd(l.blocked, bytes)
 		l.mu.Unlock()
 		return ErrDestinationBandwidth
 	}
-	if ctx ==
-		nil {
+	if ctx == nil {
 		ctx = context.Background()
 	}
 
@@ -112,16 +115,23 @@ func (l *DestinationBandwidthLimiter) Wait(ctx context.Context, n uint64) error 
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		if closed != nil {
+			select {
+			case <-closed:
+				return ErrDataPlaneConfig
+			default:
+			}
+		}
 		l.mu.Lock()
 		now := l.now()
 		l.refillLocked(now)
-		if n <= l.tokens {
-			l.tokens -= n
-			l.accepted = saturatingCounterAdd(l.accepted, n)
+		if bytes <= l.tokens {
+			l.tokens -= bytes
+			l.accepted = saturatingCounterAdd(l.accepted, bytes)
 			l.mu.Unlock()
 			return nil
 		}
-		missing := n - l.tokens
+		missing := bytes - l.tokens
 		l.blocked = saturatingCounterAdd(l.blocked, missing)
 		l.waiters++
 		rate := l.rate
@@ -141,6 +151,14 @@ func (l *DestinationBandwidthLimiter) Wait(ctx context.Context, n uint64) error 
 			l.waiters--
 			l.mu.Unlock()
 			return ctx.Err()
+		case <-closed:
+			if !timer.Stop() {
+				<-timer.C
+			}
+			l.mu.Lock()
+			l.waiters--
+			l.mu.Unlock()
+			return ErrDataPlaneConfig
 		case <-timer.C:
 			l.mu.Lock()
 			l.waiters--

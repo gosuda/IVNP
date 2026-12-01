@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"sync"
 	"testing"
 	"time"
 
 	"gosuda.org/ivnp/foundation"
+	"gosuda.org/ivnp/internal/packet"
 	"gosuda.org/ivnp/observability"
 )
 
@@ -326,4 +328,52 @@ func BenchmarkRuntimeSendBlockParallel(b *testing.B) {
 			}
 		}
 	})
+}
+
+func TestRuntimeHandleGatewayContextRejectsMissingCircuit(t *testing.T) {
+	rt := NewRuntime(RuntimeConfig{Sender: discardTunnelSender{}, Now: func() uint64 { return 100 }})
+	frame := deliveryStatusFrame(t, 42)
+	msg := foundation.I2NPMessage{
+		Header:  foundation.I2NPHeader{Type: foundation.I2NPDeliveryStatus, ID: 1, Expiration: 1_000_000},
+		Payload: frame[foundation.I2NPStandardHeaderLen:],
+	}
+	if err := rt.HandleGatewayContext(context.Background(), 999, msg); !errors.Is(err, ErrCircuitNotFound) {
+		t.Fatalf("HandleGatewayContext missing circuit error = %v, want %v", err, ErrCircuitNotFound)
+	}
+}
+
+func TestReassemblerAndEndpointEvictAtMaxUint64(t *testing.T) {
+	reasm := NewReassembler(2, 1024)
+	for id := uint32(1); id <= 4; id++ {
+		if _, _, err := reasm.Add(Fragment{MessageID: id, Number: 0, Last: false, Data: []byte("part")}, ^uint64(0)); err != nil {
+			t.Fatalf("Reassembler.Add %d: %v", id, err)
+		}
+	}
+	reasm.mu.Lock()
+	gotEntries := len(reasm.entries)
+	reasm.mu.Unlock()
+	if gotEntries != 2 {
+		t.Fatalf("Reassembler entries = %d, want 2 cap enforced at ^uint64(0)", gotEntries)
+	}
+
+	ep := NewEndpoint(2, 1024)
+	ep.mu.Lock()
+	for id := uint32(1); id <= 4; id++ {
+		ep.remember(Block{MessageID: id, Delivery: DeliveryLocal}, ^uint64(0))
+	}
+	gotMeta := len(ep.meta)
+	ep.mu.Unlock()
+	if gotMeta != 2 {
+		t.Fatalf("Endpoint meta = %d, want 2 cap enforced at ^uint64(0)", gotMeta)
+	}
+}
+
+func TestGatewayFragmentNilPaddingFallsBackToCryptoRand(t *testing.T) {
+	var zeroGateway *Gateway
+	buf := testPacketBuffer(t)
+	defer buf.Release()
+	n, err := zeroGateway.Fragment(7, Block{Delivery: DeliveryLocal, Last: true, Data: []byte("hello")}, []*packet.Buffer{buf})
+	if err != nil || n != 1 {
+		t.Fatalf("(*Gateway)(nil).Fragment = (%d, %v), want (1, nil)", n, err)
+	}
 }

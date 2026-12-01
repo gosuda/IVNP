@@ -74,8 +74,8 @@ func TestWebUIRouterInfoExportAndManualPeerImport(t *testing.T) {
 	t.Cleanup(func() { _ = srvB.Close() })
 
 	client := &http.Client{}
-	urlA := "http://" + srvA.listener.Addr().String()
-	urlB := "http://" + srvB.listener.Addr().String()
+	urlA := "http://" + srvA.Addr().String()
+	urlB := "http://" + srvB.Addr().String()
 
 	// 1. Export nodeA's RouterInfo as raw .dat and JSON.
 	resp, err := client.Get(urlA + "/api/router-info")

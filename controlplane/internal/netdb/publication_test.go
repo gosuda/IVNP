@@ -697,3 +697,160 @@ func TestLeaseSetPublisherInvokesOnConfirmedCallback(t *testing.T) {
 		t.Fatal("NeedsInitialConfirmation() = true after steady-state rotation, want false")
 	}
 }
+
+func TestLeaseSetPublisherHandleDeliveryStatusReentrantAndCrossPublisher(t *testing.T) {
+	firstDest, err := foundation.GenerateLocalDestination()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer firstDest.ReleaseSensitive()
+	secondDest, err := foundation.GenerateLocalDestination()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer secondDest.ReleaseSensitive()
+
+	firstLocal, err := NewLocalLeaseSet2(firstDest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondLocal, err := NewLocalLeaseSet2(secondDest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	database := NewDatabase(foundation.Hash{}, DefaultBucketCapacity)
+	addRequestTestFloodfill(database, requestTestHash(3))
+	now := uint64(10_000)
+	var tokenSeq atomic.Uint32
+	tokenSeq.Store(100)
+	nextToken := func() uint32 { return tokenSeq.Add(1) }
+	registry := NewPublicationTokenRegistry(func() uint64 { return now }, nextToken)
+
+	firstSender := new(publisherSender)
+	secondSender := new(publisherSender)
+	var firstPub, secondPub *LeaseSetPublisher
+	var reentrantConfirmed, crossConfirmed bool
+
+	firstPub, err = NewLeaseSetPublisher(LeaseSetPublisherConfig{
+		Local2: firstLocal, Database: database, Sender: firstSender,
+		InboundLeases: &publisherLeaseSource{leases: []foundation.NetworkDatabaseLease{{TunnelID: 7, EndDate: 600_000}}},
+		Sign:          firstDest.Sign, Now: func() uint64 { return now }, Random: nextToken,
+		FloodfillLimit: 1, Registry: registry, ReplyPath: publicationTestRoute{gateway: requestTestHash(8)},
+		OnConfirmed: func() {
+			reentrantConfirmed = firstPub.Confirmed() && !firstPub.NeedsInitialConfirmation()
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer firstPub.Close()
+
+	secondPub, err = NewLeaseSetPublisher(LeaseSetPublisherConfig{
+		Local2: secondLocal, Database: database, Sender: secondSender,
+		InboundLeases: &publisherLeaseSource{leases: []foundation.NetworkDatabaseLease{{TunnelID: 8, EndDate: 600_000}}},
+		Sign:          secondDest.Sign, Now: func() uint64 { return now }, Random: nextToken,
+		FloodfillLimit: 1, Registry: registry, ReplyPath: publicationTestRoute{gateway: requestTestHash(8)},
+		OnConfirmed: func() {
+			crossConfirmed = secondPub.Confirmed()
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer secondPub.Close()
+
+	if sent, err := firstPub.Maintain(t.Context()); err != nil || sent != 1 {
+		t.Fatalf("first Maintain() = %d, %v", sent, err)
+	}
+	if sent, err := secondPub.Maintain(t.Context()); err != nil || sent != 1 {
+		t.Fatalf("second Maintain() = %d, %v", sent, err)
+	}
+	firstStore, err := foundation.I2NPParseDatabaseStore(firstSender.published[0].message.Payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondStore, err := foundation.I2NPParseDatabaseStore(secondSender.published[0].message.Payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Delivering each ACK via LeaseSetPublisher.HandleDeliveryStatus (including
+	// cross-publisher dispatch through the shared registry) must not deadlock.
+	if !firstPub.HandleDeliveryStatus(foundation.I2NPDeliveryStatusMessage{MessageID: firstStore.ReplyToken, Timestamp: now}) {
+		t.Fatal("first publisher did not accept its own confirmation")
+	}
+	if !reentrantConfirmed {
+		t.Fatal("reentrant OnConfirmed callback did not observe confirmed state")
+	}
+	if !firstPub.HandleDeliveryStatus(foundation.I2NPDeliveryStatusMessage{MessageID: secondStore.ReplyToken, Timestamp: now}) {
+		t.Fatal("shared registry dispatch via first publisher did not confirm second publisher")
+	}
+	if !crossConfirmed {
+		t.Fatal("cross-publisher OnConfirmed callback did not observe confirmed state")
+	}
+}
+
+type localRouterInfoSourceAdapter struct {
+	local *LocalRouterInfo
+}
+
+func (a localRouterInfoSourceAdapter) Hash() foundation.Hash {
+	return a.local.Hash()
+}
+
+func (a localRouterInfoSourceAdapter) Snapshot() foundation.NetworkDatabaseRouterInfo {
+	info, _ := a.local.Snapshot()
+	return info
+}
+
+func TestRouterInfoPublisherConcurrentPublishAndMaintain(t *testing.T) {
+	localAddr, err := foundation.GenerateLocalRouterAddress()
+	if err != nil {
+		t.Fatal(err)
+	}
+	localInfo, err := NewLocalRouterInfo(LocalRouterInfoConfig{Local: localAddr})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer localInfo.ReleaseSensitive()
+	if _, err := localInfo.Publish(10_000); err != nil {
+		t.Fatal(err)
+	}
+
+	database := NewDatabase(localAddr.Hash, DefaultBucketCapacity)
+	for _, value := range []byte{3, 4, 5, 6} {
+		addRequestTestFloodfill(database, requestTestHash(value))
+	}
+	var seq atomic.Uint32
+	seq.Store(1)
+	publisher, err := NewRouterInfoPublisher(RouterInfoPublisherConfig{
+		Local: localRouterInfoSourceAdapter{local: localInfo}, Database: database,
+		Sender:    LeaseSetPublishSenderFunc(func(context.Context, RouterRef, foundation.I2NPMessage) error { return nil }),
+		ReplyPath: publicationTestRoute{gateway: requestTestHash(9)},
+		Now:       func() uint64 { return 10_000 },
+		Random:    func() uint32 { return seq.Add(1) },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer publisher.confirmed.close()
+
+	var wg sync.WaitGroup
+	for worker := range 4 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for step := range 8 {
+				if step%2 == 0 {
+					_, _ = localInfo.Publish(uint64(10_000 + id*100 + step))
+				}
+				if id%2 == 0 {
+					_, _ = publisher.Publish(t.Context())
+				} else {
+					_, _ = publisher.Maintain(t.Context())
+				}
+			}
+		}(worker)
+	}
+	wg.Wait()
+}

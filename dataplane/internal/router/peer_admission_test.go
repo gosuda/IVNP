@@ -105,10 +105,13 @@ func TestNTCP2AdmissionDeniesOutboundBeforeDial(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	manager.ctx, manager.cancel = context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(context.Background())
+	manager.mu.Lock()
+	manager.ctx, manager.cancel = ctx, cancel
 	manager.started = true
 	manager.bindings = TransportBindings{Clock: WallClock{}}
-	t.Cleanup(manager.cancel)
+	manager.mu.Unlock()
+	t.Cleanup(cancel)
 	err = manager.openOutbound(t.Context(), info.Hash())
 	if !errors.Is(err, errTestAdmissionDenied) {
 		t.Fatalf("outbound denial error = %v, want %v", err, errTestAdmissionDenied)
@@ -232,9 +235,12 @@ func TestSSU2AdmissionDeniesOutboundWithoutIntroductionFallback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	manager.ctx, manager.cancel = context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(context.Background())
+	manager.mu.Lock()
+	manager.ctx, manager.cancel = ctx, cancel
 	manager.bindings = TransportBindings{Clock: WallClock{}}
-	t.Cleanup(manager.cancel)
+	manager.mu.Unlock()
+	t.Cleanup(cancel)
 	_, _, err = manager.resolveOutbound(info.Hash())
 	if !errors.Is(err, errTestAdmissionDenied) {
 		t.Fatalf("outbound denial error = %v, want %v", err, errTestAdmissionDenied)

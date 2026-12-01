@@ -95,6 +95,7 @@ type StreamingTunnelSender struct {
 	logger            *slog.Logger
 	now               func() uint64
 	lifecycleMu       sync.RWMutex
+	releaseOnce       sync.Once
 	// +checklocks:lifecycleMu
 	released      bool
 	remoteMu      sync.RWMutex
@@ -202,11 +203,31 @@ type failedLeaseEvidence struct {
 const silentLeaseCircuitThreshold = 2
 
 type streamingHandshakeFeedback struct {
-	sender  *StreamingTunnelSender
+	sender *StreamingTunnelSender
+	mu     sync.Mutex
+	// +checklocks:mu
 	receipt dataplane.RouterPreparedRouteReceipt
 }
 
+func (s *StreamingTunnelSender) prepareContext(ctx context.Context) (context.Context, func()) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	derived, cancel := context.WithCancel(ctx)
+	if s.preparationCtx == nil {
+		return derived, cancel
+	}
+	stop := context.AfterFunc(s.preparationCtx, cancel)
+	return derived, func() {
+		stop()
+		cancel()
+	}
+}
+
 func (s *StreamingTunnelSender) PrepareHandshake(ctx context.Context, remote foundation.Hash) (dataplane.StreamingTunnelHandshakeFeedback, error) {
+	if s == nil {
+		return nil, dataplane.RouterErrDataPlaneConfig
+	}
 	if receipt, ok := s.execution.RouteReceipt(remote); ok {
 		if !s.routeStillUsable(receipt) {
 			s.retireUnresponsiveRoute(receipt, receipt.Expires)
@@ -218,17 +239,35 @@ func (s *StreamingTunnelSender) PrepareHandshake(ctx context.Context, remote fou
 			s.execution.RetireUnresponsiveRoute(receipt)
 		}
 	}
+	if s.awaitControl != nil {
+		prepCtx, cancel := s.prepareContext(ctx)
+		err := s.awaitControl(prepCtx)
+		cancel()
+		if err != nil {
+			senderReleased := s.preparationCtx != nil && s.preparationCtx.Err() != nil
+			callerAlive := ctx == nil || ctx.Err() == nil
+			if senderReleased && callerAlive {
+				return nil, dataplane.RouterErrDataPlaneConfig
+			}
+			return nil, err
+		}
+	}
 	if s.pathPolicy.Mode != destination.PathRelayed && s.directOutbound != nil {
+		prepCtx, cancel := s.prepareContext(ctx)
 		s.lifecycleMu.RLock()
 		released := s.released
 		var directReply dataplane.StreamingTunnelHandshakeFeedback
 		var ok bool
 		if !released {
-			directReply, ok = s.tryPrepareConnectedDirectReply(ctx, remote)
+			directReply, ok = s.tryPrepareConnectedDirectReply(prepCtx, remote)
 		}
 		s.lifecycleMu.RUnlock()
+		cancel()
 		if ok {
 			return directReply, nil
+		}
+		if released {
+			return nil, dataplane.RouterErrDataPlaneConfig
 		}
 	}
 	if err := s.PrepareDestination(ctx, remote); err != nil {
@@ -242,7 +281,10 @@ func (s *StreamingTunnelSender) PrepareHandshake(ctx context.Context, remote fou
 }
 
 func (f *streamingHandshakeFeedback) ConnectionPath() destination.ConnectionPath {
-	if f.receipt.Direct {
+	f.mu.Lock()
+	direct := f.receipt.Direct
+	f.mu.Unlock()
+	if direct {
 		return destination.ConnectionPathDirect
 	}
 	return destination.ConnectionPathRelayed
@@ -258,14 +300,17 @@ func (f *streamingHandshakeFeedback) SendTunnel(ctx context.Context, delivery da
 	if err := s.waitForRatchetReply(ctx, delivery.To); err != nil {
 		return err
 	}
-	err := s.execution.SendTunnelOnRoute(ctx, delivery, f.receipt)
+	f.mu.Lock()
+	receipt := f.receipt
+	f.mu.Unlock()
+	err := s.execution.SendTunnelOnRoute(ctx, delivery, receipt)
 	if err == nil {
 		return nil
 	}
 	if !errors.Is(err, dataplane.RouterErrPreparedRouteMissing) {
 		// The payload was admitted to the failed installation; replaying it on
 		// a replacement route would duplicate the delivery.
-		return s.retireFailedRoute(f.receipt, err)
+		return s.retireFailedRoute(receipt, err)
 	}
 	// The pinned installation may churn between preparation and SYN
 	// retransmission; refresh the receipt onto the current route so terminal
@@ -277,20 +322,25 @@ func (f *streamingHandshakeFeedback) SendTunnel(ctx context.Context, delivery da
 	if !ok {
 		return dataplane.RouterErrPreparedRouteMissing
 	}
+	f.mu.Lock()
 	f.receipt = receipt
-	err = s.execution.SendTunnelOnRoute(ctx, delivery, f.receipt)
+	f.mu.Unlock()
+	err = s.execution.SendTunnelOnRoute(ctx, delivery, receipt)
 	if err != nil {
-		s.retireUnresponsiveRoute(f.receipt, min(f.receipt.Expires, s.now()+sendFailureMarkMillis))
+		s.retireUnresponsiveRoute(receipt, min(receipt.Expires, s.now()+sendFailureMarkMillis))
 	}
 	return err
 }
 
 func (f *streamingHandshakeFeedback) Established() {
 	s := f.sender
+	f.mu.Lock()
+	receipt := f.receipt
+	f.mu.Unlock()
 	// A proven path vindicates the lease: silence marks recorded for it
 	// were misattributed to the remote and must not keep it excluded.
 	s.remoteMu.Lock()
-	leasePath := failedLeasePath{remote: f.receipt.Remote, gateway: f.receipt.Gateway, tunnelID: f.receipt.TunnelID}
+	leasePath := failedLeasePath{remote: receipt.Remote, gateway: receipt.Gateway, tunnelID: receipt.TunnelID}
 	delete(s.failedLeases, leasePath)
 	for path := range s.failedRoutes {
 		if path.remote == leasePath.remote && path.gateway == leasePath.gateway && path.tunnelID == leasePath.tunnelID {
@@ -298,7 +348,7 @@ func (f *streamingHandshakeFeedback) Established() {
 		}
 	}
 	s.remoteMu.Unlock()
-	s.execution.MarkRouteResponsive(f.receipt)
+	s.execution.MarkRouteResponsive(receipt)
 }
 
 func (f *streamingHandshakeFeedback) NoResponse() {
@@ -308,10 +358,13 @@ func (f *streamingHandshakeFeedback) NoResponse() {
 	if s.released {
 		return
 	}
+	f.mu.Lock()
+	receipt := f.receipt
+	f.mu.Unlock()
 	// A silent path absorbed a full handshake: the remote lease stays
 	// excluded for the route's remaining validity, otherwise the next
 	// attempt repicks it before exhaustion can force a LeaseSet refresh.
-	s.retireSilentRoute(f.receipt)
+	s.retireSilentRoute(receipt)
 }
 
 // ReportRouteSilent retires the currently installed route for remote after
@@ -770,30 +823,29 @@ func (s *StreamingTunnelSender) ReleaseSensitive() {
 	if s == nil {
 		return
 	}
-	if s.cancelPreparation != nil {
-		s.cancelPreparation()
-	}
-	s.lifecycleMu.Lock()
-	defer s.lifecycleMu.Unlock()
-	if s.released {
-		return
-	}
-	s.released = true
-	s.releaseReplyReservations()
-	s.replies.Wait()
-	s.preparing.Wait()
-	s.execution.ReleaseSensitive()
-	s.remoteMu.Lock()
-	releaseRemoteELSPolicies(s.remoteELS)
-	s.remoteELS = nil
-	clear(s.replyGates)
-	clear(s.failedRoutes)
-	clear(s.failedLeases)
-	clear(s.directFailed)
-	s.remoteMu.Unlock()
-	s.seedMu.Lock()
-	clear(s.seedCache[:])
-	s.seedMu.Unlock()
+	s.releaseOnce.Do(func() {
+		if s.cancelPreparation != nil {
+			s.cancelPreparation()
+		}
+		s.lifecycleMu.Lock()
+		s.released = true
+		s.lifecycleMu.Unlock()
+		s.releaseReplyReservations()
+		s.replies.Wait()
+		s.preparing.Wait()
+		s.execution.ReleaseSensitive()
+		s.remoteMu.Lock()
+		releaseRemoteELSPolicies(s.remoteELS)
+		s.remoteELS = nil
+		clear(s.replyGates)
+		clear(s.failedRoutes)
+		clear(s.failedLeases)
+		clear(s.directFailed)
+		s.remoteMu.Unlock()
+		s.seedMu.Lock()
+		clear(s.seedCache[:])
+		s.seedMu.Unlock()
+	})
 }
 
 func (s *StreamingTunnelSender) SendTunnel(ctx context.Context, delivery dataplane.StreamingTunnelDelivery) error {
@@ -1055,6 +1107,7 @@ func (s *StreamingTunnelSender) resolveRoute(ctx context.Context, remote foundat
 		// The fetched copy is the current truth even when byte-identical to
 		// the cached one: retrying its leases is how recovery is observed.
 		s.clearFailureMarks(remote)
+		now = s.now()
 	}
 	if !found {
 		if s.logger != nil {
@@ -1651,13 +1704,15 @@ func (s *StreamingTunnelSender) rankedLeases2(set foundation.NetworkDatabaseLeas
 		return leases, nil
 	}
 	deferZero := s.shouldDeferDirectLease0(set, remote, now, len(leases))
+	preferDirectZero := s.pathPolicy.Mode != destination.PathRelayed && !deferZero && s.hasSession != nil && s.hasSession(leases[0].Gateway)
 	type scoredLease struct {
-		lease      foundation.NetworkDatabaseLease
-		deferred   bool
-		score      uint64
-		hasScore   bool
-		hasSession bool
-		order      uint64
+		lease        foundation.NetworkDatabaseLease
+		deferred     bool
+		preferDirect bool
+		score        uint64
+		hasScore     bool
+		hasSession   bool
+		order        uint64
 	}
 	n := uint64(len(leases))
 	offset := pick % n
@@ -1676,18 +1731,22 @@ func (s *StreamingTunnelSender) rankedLeases2(set foundation.NetworkDatabaseLeas
 			anyMeasured = true
 		}
 		items[i] = scoredLease{
-			lease:      l,
-			deferred:   deferZero && i == 0,
-			score:      score,
-			hasScore:   ok,
-			hasSession: hasSess,
-			order:      (uint64(i) + n - offset) % n,
+			lease:        l,
+			deferred:     deferZero && i == 0,
+			preferDirect: preferDirectZero && i == 0,
+			score:        score,
+			hasScore:     ok,
+			hasSession:   hasSess,
+			order:        (uint64(i) + n - offset) % n,
 		}
 	}
 	sort.SliceStable(items, func(i, j int) bool {
 		a, b := items[i], items[j]
 		if a.deferred != b.deferred {
 			return !a.deferred
+		}
+		if a.preferDirect != b.preferDirect {
+			return a.preferDirect
 		}
 		if anyMeasured {
 			if a.hasScore && b.hasScore && a.score != b.score {

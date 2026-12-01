@@ -173,11 +173,16 @@ type vquicEgressPacket struct {
 	remote netip.AddrPort
 }
 
+type vquicChunkRange struct {
+	start int
+	end   int
+}
+
 type vquicReassemblyEntry struct {
 	totalLen  int
 	buf       []byte
 	received  int
-	chunks    map[int]int
+	ranges    []vquicChunkRange
 	createdAt time.Time
 }
 
@@ -479,9 +484,15 @@ type VQUICManager struct {
 	ipv6Available  atomic.Bool
 	activeSessions atomic.Int32
 	pending        chan struct{}
-	authQueues     []chan vquicInboundJob
+	pipelineMu     sync.RWMutex
+	// +checklocks:pipelineMu
+	pipelineDrained bool
+	// +checklocks:pipelineMu
+	authQueues []chan vquicInboundJob
+	// +checklocks:pipelineMu
 	dispatchQueues []chan vquicDispatchItem
-	egressQueue    chan vquicEgressPacket
+	// +checklocks:pipelineMu
+	egressQueue chan vquicEgressPacket
 	// +checklocks:mu
 	sessionsByPeer map[foundation.Hash]*vquicSession
 	// +checklocks:mu
@@ -657,11 +668,15 @@ func (m *VQUICManager) Start(parent context.Context, bindings TransportBindings)
 	m.bindings = bindings
 	m.ctx, m.cancel = context.WithCancel(parent)
 	ctx := m.ctx
+	m.ipv6Available.Store(udpSocketSupportsIPv6(bindings.VQUIC))
+	m.mu.Unlock()
+
+	m.pipelineMu.Lock()
+	m.pipelineDrained = false
 	m.authQueues = authQueues
 	m.dispatchQueues = dispatchQueues
 	m.egressQueue = egressQueue
-	m.ipv6Available.Store(udpSocketSupportsIPv6(bindings.VQUIC))
-	m.mu.Unlock()
+	m.pipelineMu.Unlock()
 
 	if useDirect {
 		directSock.setDirectDeliver(m.enqueueInboundLease)
@@ -694,6 +709,9 @@ func (m *VQUICManager) Start(parent context.Context, bindings TransportBindings)
 }
 
 func (m *VQUICManager) drainPipelineQueues() {
+	m.pipelineMu.Lock()
+	defer m.pipelineMu.Unlock()
+	m.pipelineDrained = true
 	for _, q := range m.authQueues {
 		for {
 			select {
@@ -952,7 +970,7 @@ func (m *VQUICManager) EnsureSession(ctx context.Context, peer foundation.Hash) 
 		return nil
 	}
 	m.mu.Lock()
-	if m.closed || m.ctx == nil || m.ctx.Err() != nil {
+	if !m.started || m.closed || m.ctx == nil || m.ctx.Err() != nil {
 		m.mu.Unlock()
 		return ErrVQUICSession
 	}
@@ -986,19 +1004,30 @@ func (m *VQUICManager) EnsureSession(ctx context.Context, peer foundation.Hash) 
 		m.mu.Unlock()
 		return ErrVQUICSession
 	}
+	select {
+	case m.pending <- struct{}{}:
+	default:
+		m.mu.Unlock()
+		return ErrVQUICSession
+	}
 	dialCtx, cancel := context.WithCancelCause(m.ctx)
 	pending = &vquicDialAttempt{done: make(chan struct{}), waiters: 1, cancel: cancel}
 	m.dialing[peer] = pending
+	m.wg.Add(1)
 	m.mu.Unlock()
 
 	go func() {
+		defer m.wg.Done()
+		defer func() { <-m.pending }()
 		defer cancel(nil)
 		dialTimeoutCtx, stopTimeout := context.WithTimeout(dialCtx, m.timeout)
 		defer stopTimeout()
 		err := m.openOutbound(dialTimeoutCtx, peer)
 		m.mu.Lock()
 		pending.err = err
-		delete(m.dialing, peer)
+		if m.dialing[peer] == pending {
+			delete(m.dialing, peer)
+		}
 		close(pending.done)
 		m.mu.Unlock()
 	}()
@@ -1284,20 +1313,29 @@ func (m *VQUICManager) enqueueEgress(pkt vquicEgressPacket) {
 	if pkt.lease == nil {
 		return
 	}
-	if m.closing.Load() || m.egressQueue == nil {
+	if m.closing.Load() {
+		pkt.lease.Release()
+		return
+	}
+	m.pipelineMu.RLock()
+	if m.pipelineDrained || m.egressQueue == nil {
+		m.pipelineMu.RUnlock()
 		pkt.lease.Release()
 		return
 	}
 	select {
 	case m.egressQueue <- pkt:
+		m.pipelineMu.RUnlock()
+		return
 	default:
-		// Fallback to direct write if egress queue momentarily saturated so
-		// control/retransmit packets are never silently dropped.
-		if data, ok := pkt.lease.Bytes(pkt.n); ok {
-			_ = m.writeUDP(pkt.remote, data)
-		}
-		pkt.lease.Release()
+		m.pipelineMu.RUnlock()
 	}
+	// Fallback to direct write if egress queue momentarily saturated so
+	// control/retransmit packets are never silently dropped.
+	if data, ok := pkt.lease.Bytes(pkt.n); ok {
+		_ = m.writeUDP(pkt.remote, data)
+	}
+	pkt.lease.Release()
 }
 
 func (m *VQUICManager) sendCloseFrame(sess *vquicSession) {
@@ -1317,7 +1355,7 @@ func (m *VQUICManager) sendCloseFrame(sess *vquicSession) {
 
 func (m *VQUICManager) openOutbound(ctx context.Context, peer foundation.Hash) error {
 	m.mu.RLock()
-	if !m.started || m.ctx == nil || m.ctx.Err() != nil {
+	if !m.started || m.closed || m.ctx == nil || m.ctx.Err() != nil {
 		m.mu.RUnlock()
 		return ErrVQUICSession
 	}
@@ -1543,12 +1581,21 @@ func (m *VQUICManager) installSession(ctx context.Context, sess *vquicSession) b
 }
 
 func (m *VQUICManager) enqueueInboundLease(lease *pool.Lease, n int, remote netip.AddrPort) {
-	if lease == nil || n < 16 || m.closing.Load() || len(m.authQueues) == 0 {
+	if lease == nil {
+		return
+	}
+	if n < 16 || m.closing.Load() {
 		lease.Release()
 		return
 	}
 	data, ok := lease.Bytes(n)
 	if !ok {
+		lease.Release()
+		return
+	}
+	m.pipelineMu.RLock()
+	if m.pipelineDrained || len(m.authQueues) == 0 {
+		m.pipelineMu.RUnlock()
 		lease.Release()
 		return
 	}
@@ -1560,7 +1607,9 @@ func (m *VQUICManager) enqueueInboundLease(lease *pool.Lease, n int, remote neti
 	}
 	select {
 	case m.authQueues[workerIdx] <- vquicInboundJob{lease: lease, n: n, remote: remote}:
+		m.pipelineMu.RUnlock()
 	default:
+		m.pipelineMu.RUnlock()
 		lease.Release()
 	}
 }
@@ -2131,10 +2180,13 @@ func (m *VQUICManager) processACKLocked(sess *vquicSession, parsed *dataplanevqu
 func reassembleVQUICChunkLocked(sess *vquicSession, chunk dataplanevquic.I2NPChunk, now time.Time) []byte {
 	total := int(chunk.TotalLen)
 	offset := int(chunk.Offset)
-	if total == 0 || total > foundation.I2NPTransportHeaderLen+foundation.I2NPI2PDMaxPayload || offset+len(chunk.Data) > total {
+	chunkLen := len(chunk.Data)
+	invalidTotal := total == 0 || total > foundation.I2NPTransportHeaderLen+foundation.I2NPI2PDMaxPayload
+	invalidRange := chunkLen == 0 || offset < 0 || chunkLen > total || offset > total-chunkLen
+	if invalidTotal || invalidRange {
 		return nil
 	}
-	if offset == 0 && len(chunk.Data) == total {
+	if offset == 0 && chunkLen == total {
 		return chunk.Data
 	}
 	entry := sess.reassembly[chunk.MsgID]
@@ -2145,7 +2197,6 @@ func reassembleVQUICChunkLocked(sess *vquicSession, chunk dataplanevquic.I2NPChu
 		entry = &vquicReassemblyEntry{
 			totalLen:  total,
 			buf:       make([]byte, total),
-			chunks:    make(map[int]int),
 			createdAt: now,
 		}
 		sess.reassembly[chunk.MsgID] = entry
@@ -2154,10 +2205,30 @@ func reassembleVQUICChunkLocked(sess *vquicSession, chunk dataplanevquic.I2NPChu
 	if entry.totalLen != total {
 		return nil
 	}
-	if _, dup := entry.chunks[offset]; !dup {
-		copy(entry.buf[offset:], chunk.Data)
-		entry.chunks[offset] = len(chunk.Data)
-		entry.received += len(chunk.Data)
+	end := offset + chunkLen
+	pos, _ := slices.BinarySearchFunc(entry.ranges, offset, func(r vquicChunkRange, target int) int {
+		return cmp.Compare(r.start, target)
+	})
+	if pos > 0 && entry.ranges[pos-1].end > offset {
+		return nil
+	}
+	if pos < len(entry.ranges) && end > entry.ranges[pos].start {
+		return nil
+	}
+	copy(entry.buf[offset:], chunk.Data)
+	entry.received += chunkLen
+	mergePrev := pos > 0 && entry.ranges[pos-1].end == offset
+	mergeNext := pos < len(entry.ranges) && end == entry.ranges[pos].start
+	switch {
+	case mergePrev && mergeNext:
+		entry.ranges[pos-1].end = entry.ranges[pos].end
+		entry.ranges = slices.Delete(entry.ranges, pos, pos+1)
+	case mergePrev:
+		entry.ranges[pos-1].end = end
+	case mergeNext:
+		entry.ranges[pos].start = offset
+	default:
+		entry.ranges = slices.Insert(entry.ranges, pos, vquicChunkRange{start: offset, end: end})
 	}
 	if entry.received < entry.totalLen {
 		return nil
@@ -2362,6 +2433,11 @@ func (m *VQUICManager) maintainSession(sess *vquicSession, now time.Time, heavyS
 	sess.mu.Unlock()
 
 	if expired {
+		for _, pkt := range toSend {
+			if pkt.lease != nil {
+				pkt.lease.Release()
+			}
+		}
 		m.removeSession(sess)
 		return
 	}
