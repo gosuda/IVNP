@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 
 	"gosuda.org/ivnp/foundation"
+	"gosuda.org/ivnp/internal/parallelism"
 )
 
 const (
@@ -34,14 +35,15 @@ type cachedSenderViabilityChecker interface {
 
 type establishedCacheEntry struct {
 	sender SessionSender
-	regIdx uint8
 	gen    uint64
+	regIdx uint8
 }
 
 type establishedCacheShard struct {
-	mu sync.RWMutex
 	// +checklocks:mu
 	entries map[foundation.Hash]establishedCacheEntry
+	mu      sync.RWMutex
+	_       [parallelism.CacheLineSize - 32]byte
 }
 
 // EstablishedSender borrows manager-owned registries, not setup capabilities.
@@ -49,7 +51,9 @@ type establishedCacheShard struct {
 // falls back to degraded sessions when no viable session succeeds.
 type EstablishedSender struct {
 	registries []EstablishedSessionRegistry
+	_          parallelism.CacheLinePad
 	cacheGen   atomic.Uint64
+	_          parallelism.CacheLinePad
 	cache      [establishedCacheShards]establishedCacheShard
 }
 

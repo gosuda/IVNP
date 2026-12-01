@@ -84,16 +84,17 @@ func NewEmbeddedRouterNetworks(ctx context.Context, specs []NetworkSpec, def str
 	}
 	stop := context.AfterFunc(ctx, cancel)
 	seen := make(map[string]struct{}, len(specs))
-	for _, spec := range specs {
-		if spec.Name == "" {
+	for i := range specs {
+		name := specs[i].Name
+		if name == "" {
 			stop()
 			return nil, errors.Join(errors.New("node: network spec name is required"), router.Close())
 		}
-		if _, dup := seen[spec.Name]; dup {
+		if _, dup := seen[name]; dup {
 			stop()
-			return nil, errors.Join(fmt.Errorf("node: duplicate network name %q", spec.Name), router.Close())
+			return nil, errors.Join(fmt.Errorf("node: duplicate network name %q", name), router.Close())
 		}
-		seen[spec.Name] = struct{}{}
+		seen[name] = struct{}{}
 	}
 	if _, ok := seen[def]; !ok {
 		stop()
@@ -102,7 +103,7 @@ func NewEmbeddedRouterNetworks(ctx context.Context, specs []NetworkSpec, def str
 	effectiveSpecs := prepareSharedPortSpecs(specs)
 	controllers := make([]*controlplane.Controller, len(effectiveSpecs))
 	errs := make([]error, len(effectiveSpecs))
-	startSpec := func(index int, spec NetworkSpec) {
+	startSpec := func(index int, spec *NetworkSpec) {
 		options := spec.Options
 		options.Embedded = true
 		controller, err := controlplane.NewController(spec.Operating, options)
@@ -120,27 +121,28 @@ func NewEmbeddedRouterNetworks(ctx context.Context, specs []NetworkSpec, def str
 		firstErr    error
 	)
 	if len(effectiveSpecs) == 1 {
-		startSpec(0, effectiveSpecs[0])
+		startSpec(0, &effectiveSpecs[0])
 		firstErr = errs[0]
 	} else {
 		var wg sync.WaitGroup
 		wg.Add(len(effectiveSpecs))
-		for index, spec := range effectiveSpecs {
-			go func(idx int, s NetworkSpec) {
+		for index := range effectiveSpecs {
+			go func(idx int, s *NetworkSpec) {
 				defer wg.Done()
 				startSpec(idx, s)
 				if errs[idx] != nil {
 					rootErrOnce.Do(func() { firstErr = errs[idx] })
 					cancel()
 				}
-			}(index, spec)
+			}(index, &effectiveSpecs[index])
 		}
 		wg.Wait()
 	}
-	for index, spec := range specs {
+	for index := range specs {
+		name := specs[index].Name
 		if controllers[index] != nil {
-			router.contexts[spec.Name] = controllers[index]
-			router.order = append(router.order, spec.Name)
+			router.contexts[name] = controllers[index]
+			router.order = append(router.order, name)
 		}
 		if errs[index] != nil && firstErr == nil {
 			firstErr = errs[index]
@@ -192,12 +194,11 @@ func prepareSharedPortSpecs(specs []NetworkSpec) []NetworkSpec {
 		return mux
 	}
 	out := make([]NetworkSpec, len(specs))
-	for i, spec := range specs {
-		copied := spec
-		if _, alreadyShared := copied.Options.SocketRuntime.(dataplane.RouterSharedPortSocketRuntime); !alreadyShared {
-			copied.Options.SocketRuntime = getMux(copied.Options.SocketRuntime)
+	for i := range specs {
+		out[i] = specs[i]
+		if _, alreadyShared := out[i].Options.SocketRuntime.(dataplane.RouterSharedPortSocketRuntime); !alreadyShared {
+			out[i].Options.SocketRuntime = getMux(out[i].Options.SocketRuntime)
 		}
-		out[i] = copied
 	}
 	return out
 }
@@ -205,9 +206,9 @@ func prepareSharedPortSpecs(specs []NetworkSpec) []NetworkSpec {
 func specsNeedSharedPortMux(specs []NetworkSpec) bool {
 	tcpPorts := make(map[string]struct{})
 	udpPorts := make(map[string]struct{})
-	for _, spec := range specs {
-		op := spec.Operating
-		for _, t := range []state.ConfigurationTransport{op.NTCP2, op.VTLS} {
+	for i := range specs {
+		op := &specs[i].Operating
+		for _, t := range [2]*state.ConfigurationTransport{&op.NTCP2, &op.VTLS} {
 			if !t.Enabled || t.OutboundOnly {
 				continue
 			}
@@ -222,7 +223,7 @@ func specsNeedSharedPortMux(specs []NetworkSpec) bool {
 				tcpPorts[key] = struct{}{}
 			}
 		}
-		for _, t := range []state.ConfigurationTransport{op.SSU2, op.VQUIC} {
+		for _, t := range [2]*state.ConfigurationTransport{&op.SSU2, &op.VQUIC} {
 			if !t.Enabled || t.OutboundOnly {
 				continue
 			}

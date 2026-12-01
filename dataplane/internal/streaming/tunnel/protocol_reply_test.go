@@ -77,7 +77,7 @@ func TestInboundRepliesDoNotWaitForRoutePreparation(t *testing.T) {
 		}
 		connection := accepted.(*tunnelConn)
 		connection.mu.Lock()
-		syncLease := connection.synchronizeLease
+		syncLease := connection.coldState.synchronizeLease
 		connection.mu.Unlock()
 		payload := []byte("authenticated data while SYN-ACK waits for NSR")
 		data, err := marshalPacket(Packet{SendStreamID: connection.localID, ReceiveStreamID: 123, Sequence: 1, Payload: payload})

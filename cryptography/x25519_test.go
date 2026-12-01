@@ -17,7 +17,7 @@ func TestX25519PrivateKeyReleaseSensitive(t *testing.T) {
 	}
 	key.ReleaseSensitive()
 	key.ReleaseSensitive()
-	if key.scalar != ([32]byte{}) || !key.released {
+	if key.scalar != ([32]byte{}) || key.initialized {
 		t.Fatal("X25519 private scalar remained after release")
 	}
 	var output [32]byte
@@ -71,6 +71,119 @@ func TestX25519PrivateKeyZeroAllocAndLowOrderRejection(t *testing.T) {
 	aliceShared[0] = 1
 	if err = alice.ECDH(&aliceShared, zeroPeer[:]); err == nil || aliceShared != ([32]byte{}) {
 		t.Fatalf("low-order peer ECDH = %x, %v; want error and cleared dst", aliceShared, err)
+	}
+}
+
+func TestInitX25519PrivateKeyZeroAllocAndValidation(t *testing.T) {
+	scalar := bytes.Repeat([]byte{0x19}, 32)
+	peerKey, err := NewX25519PrivateKey(bytes.Repeat([]byte{0x2a}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peerKey.ReleaseSensitive()
+	var peerPub [32]byte
+	if err = peerKey.PublicKey(&peerPub); err != nil {
+		t.Fatal(err)
+	}
+
+	heapKey, err := NewX25519PrivateKey(scalar)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer heapKey.ReleaseSensitive()
+	var wantPub, wantShared [32]byte
+	if err = heapKey.PublicKey(&wantPub); err != nil {
+		t.Fatal(err)
+	}
+	if err = heapKey.ECDH(&wantShared, peerPub[:]); err != nil {
+		t.Fatal(err)
+	}
+
+	var stackKey X25519PrivateKey
+	var gotPub, gotShared [32]byte
+	if err = InitX25519PrivateKey(&stackKey, scalar); err != nil {
+		t.Fatal(err)
+	}
+	if err = stackKey.PublicKey(&gotPub); err != nil {
+		t.Fatal(err)
+	}
+	if err = stackKey.ECDH(&gotShared, peerPub[:]); err != nil {
+		t.Fatal(err)
+	}
+	stackKey.ReleaseSensitive()
+	if gotPub != wantPub || gotShared != wantShared {
+		t.Fatalf("InitX25519PrivateKey mismatch: pub=%x/%x shared=%x/%x", gotPub, wantPub, gotShared, wantShared)
+	}
+	if stackKey.scalar != ([32]byte{}) || stackKey.public != ([32]byte{}) || stackKey.initialized {
+		t.Fatal("stack key retained sensitive material after release")
+	}
+
+	if err = InitX25519PrivateKey(nil, scalar); !errors.Is(err, ErrDestination) {
+		t.Fatalf("nil dst error = %v, want %v", err, ErrDestination)
+	}
+	if err = InitX25519PrivateKey(&stackKey, scalar[:31]); !errors.Is(err, ErrKeyLength) {
+		t.Fatalf("short scalar error = %v, want %v", err, ErrKeyLength)
+	}
+	if err = stackKey.PublicKey(&gotPub); !errors.Is(err, ErrSensitiveReleased) {
+		t.Fatalf("use after failed init = %v, want %v", err, ErrSensitiveReleased)
+	}
+
+	if allocs := testing.AllocsPerRun(100, func() {
+		var ephemeral X25519PrivateKey
+		if initErr := InitX25519PrivateKey(&ephemeral, scalar); initErr != nil {
+			t.Fatal(initErr)
+		}
+		if pubErr := ephemeral.PublicKey(&gotPub); pubErr != nil {
+			t.Fatal(pubErr)
+		}
+		if dhErr := ephemeral.ECDH(&gotShared, peerPub[:]); dhErr != nil {
+			t.Fatal(dhErr)
+		}
+		ephemeral.ReleaseSensitive()
+	}); allocs != 0 {
+		t.Fatalf("InitX25519PrivateKey+PublicKey+ECDH+ReleaseSensitive allocs = %v, want 0", allocs)
+	}
+}
+
+func TestX25519PrivateKeyZeroValueAndNilDestination(t *testing.T) {
+	peer := bytes.Repeat([]byte{0x09}, 32)
+	var zero X25519PrivateKey
+	var nilKey *X25519PrivateKey
+	var out [32]byte
+
+	for _, tc := range []struct {
+		name string
+		key  *X25519PrivateKey
+	}{
+		{"zero_value", &zero},
+		{"nil_receiver", nilKey},
+	} {
+		out[0] = 0xff
+		if err := tc.key.PublicKey(&out); !errors.Is(err, ErrSensitiveReleased) || out != ([32]byte{}) {
+			t.Fatalf("%s PublicKey = %x, %v; want zero, ErrSensitiveReleased", tc.name, out, err)
+		}
+		out[0] = 0xff
+		if err := tc.key.ECDH(&out, peer); !errors.Is(err, ErrSensitiveReleased) || out != ([32]byte{}) {
+			t.Fatalf("%s ECDH = %x, %v; want zero, ErrSensitiveReleased", tc.name, out, err)
+		}
+		if err := tc.key.PublicKey(nil); !errors.Is(err, ErrDestination) {
+			t.Fatalf("%s PublicKey(nil) = %v, want ErrDestination", tc.name, err)
+		}
+		if err := tc.key.ECDH(nil, peer); !errors.Is(err, ErrDestination) {
+			t.Fatalf("%s ECDH(nil) = %v, want ErrDestination", tc.name, err)
+		}
+	}
+
+	initialized, err := GenerateX25519PrivateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer initialized.ReleaseSensitive()
+	if err := initialized.PublicKey(nil); !errors.Is(err, ErrDestination) {
+		t.Fatalf("initialized PublicKey(nil) = %v, want ErrDestination", err)
+	}
+	if err := initialized.ECDH(nil, peer); !errors.Is(err, ErrDestination) {
+		t.Fatalf("initialized ECDH(nil) = %v, want ErrDestination", err)
 	}
 }
 

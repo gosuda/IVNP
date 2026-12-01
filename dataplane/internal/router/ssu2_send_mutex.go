@@ -9,11 +9,11 @@ import (
 // ssu2SendMutex keeps bulk locking allocation-free. Only a control sender
 // waiting behind another writer allocates a cancellation notification.
 type ssu2SendMutex struct {
-	mu      sync.Mutex
-	waitMu  sync.Mutex
-	waiters atomic.Int32
 	// +checklocks:waitMu
 	released chan struct{}
+	mu       sync.Mutex
+	waitMu   sync.Mutex
+	waiters  atomic.Int32
 }
 
 // +checklocksignore

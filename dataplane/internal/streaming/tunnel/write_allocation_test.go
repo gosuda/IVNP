@@ -5,9 +5,11 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	dataplanestreaming "gosuda.org/ivnp/dataplane/internal/streaming"
 	"gosuda.org/ivnp/foundation"
+	"gosuda.org/ivnp/observability"
 )
 
 var errTestUnexpectedWritePayload = errors.New("write peer received an unexpected payload")
@@ -42,7 +44,7 @@ func (p *acknowledgingWritePeer) SendTunnel(ctx context.Context, delivery Delive
 	return nil
 }
 
-func newAcknowledgedWrite(tb testing.TB) (*tunnelConn, *acknowledgingWritePeer) {
+func newAcknowledgedWriteWithConfig(tb testing.TB, metrics *observability.Registry, profile StreamingProfile) (*tunnelConn, *acknowledgingWritePeer) {
 	tb.Helper()
 	local, err := foundation.GenerateLegacyLocalDestination()
 	if err != nil {
@@ -50,7 +52,12 @@ func newAcknowledgedWrite(tb testing.TB) (*tunnelConn, *acknowledgingWritePeer) 
 	}
 	tb.Cleanup(local.ReleaseSensitive)
 	peer := &acknowledgingWritePeer{payload: bytes.Repeat([]byte{0x42}, 1024)}
-	network, err := NewTunnelNetwork(TunnelNetworkConfig{Destination: local, Sender: peer})
+	network, err := NewTunnelNetwork(TunnelNetworkConfig{
+		Destination: local,
+		Sender:      peer,
+		Metrics:     metrics,
+		Profile:     profile,
+	})
 	if err != nil {
 		tb.Fatal(err)
 	}
@@ -67,8 +74,49 @@ func newAcknowledgedWrite(tb testing.TB) (*tunnelConn, *acknowledgingWritePeer) 
 	return connection, peer
 }
 
+func newAcknowledgedWrite(tb testing.TB) (*tunnelConn, *acknowledgingWritePeer) {
+	tb.Helper()
+	return newAcknowledgedWriteWithConfig(tb, nil, StreamingProfile{})
+}
+
 func BenchmarkEstablishedWriteWithAcknowledgment(b *testing.B) {
 	connection, peer := newAcknowledgedWrite(b)
+	for range 64 {
+		if _, err := connection.Write(peer.payload); err != nil {
+			b.Fatal(err)
+		}
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := connection.Write(peer.payload); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkEstablishedWriteWithActiveDeadline(b *testing.B) {
+	connection, peer := newAcknowledgedWrite(b)
+	if err := connection.SetWriteDeadline(time.Now().Add(time.Hour)); err != nil {
+		b.Fatal(err)
+	}
+	for range 64 {
+		if _, err := connection.Write(peer.payload); err != nil {
+			b.Fatal(err)
+		}
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		if err := connection.SetWriteDeadline(time.Now().Add(time.Hour)); err != nil {
+			b.Fatal(err)
+		}
+		if _, err := connection.Write(peer.payload); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkEstablishedWriteWithMetrics(b *testing.B) {
+	connection, peer := newAcknowledgedWriteWithConfig(b, observability.NewRegistry(), DedicatedStreamingProfile())
 	for range 64 {
 		if _, err := connection.Write(peer.payload); err != nil {
 			b.Fatal(err)

@@ -39,38 +39,41 @@ type PreparedRouteSenderConfig struct {
 }
 
 type PreparedRouteSender struct {
-	owner       foundation.Hash
-	garlic      *dataplanegarlic.SessionManager
-	ratchet     *dataplanegarlic.RatchetManager
-	tunnels     PreparedTunnelWriter
-	now         func() uint64
-	nextID      MessageIDSource
-	lifecycleMu sync.RWMutex
-	// +checklocks:lifecycleMu
-	released  bool
-	closedCh  chan struct{}
-	closeOnce sync.Once
-	limiter   *DestinationBandwidthLimiter
-	// +checklocks:lifecycleMu
-	scratch      chan *streamingSenderScratch
-	scratchSlots int
-	metrics      *observability.Registry
-	logger       *slog.Logger
-	routesMu     sync.RWMutex
+	garlic   *dataplanegarlic.SessionManager
+	ratchet  *dataplanegarlic.RatchetManager
+	tunnels  PreparedTunnelWriter
+	now      func() uint64
+	nextID   MessageIDSource
+	closedCh chan struct{}
+	sendGate chan struct{}
+	limiter  *DestinationBandwidthLimiter
+	metrics  *observability.Registry
+	logger   *slog.Logger
 	// +checklocks:routesMu
 	routes map[foundation.Hash]*preparedRouteEntry
 	// +checklocks:routesMu
 	probes map[uint64]*preparedRouteEntry
 	// +checklocks:routesMu
 	retiring map[*preparedRouteEntry]struct{}
-	// +checklocks:routesMu
-	generation     uint64
-	routeCapacity  int
-	routeClock     atomic.Uint64
-	localLS        atomic.Pointer[localLeaseSetSnapshot]
-	replyBarrierMu sync.Mutex
+	localLS  atomic.Pointer[localLeaseSetSnapshot]
 	// +checklocks:replyBarrierMu
 	replyBarriers map[foundation.Hash]*RatchetReplyBarrier
+
+	// +checklocks:routesMu
+	generation        uint64
+	routeCapacity     int
+	lifecycleMu       sync.RWMutex
+	routesMu          sync.RWMutex
+	replyBarrierMu    sync.Mutex
+	closeOnce         sync.Once
+	replyBarrierCount atomic.Int32
+	owner             foundation.Hash
+	// +checklocks:lifecycleMu
+	released bool
+
+	_            parallelism.CacheLinePad
+	routeClock   atomic.Uint64
+	lastClockSec atomic.Uint64
 }
 
 func NewPreparedRouteSender(config PreparedRouteSenderConfig) (*PreparedRouteSender, error) {
@@ -85,17 +88,12 @@ func NewPreparedRouteSender(config PreparedRouteSenderConfig) (*PreparedRouteSen
 	if config.RouteCapacity == 0 {
 		config.RouteCapacity = 64
 	}
-	slots := parallelism.CPUs()
-	scratch := make(chan *streamingSenderScratch, slots)
-	for range slots {
-		scratch <- new(streamingSenderScratch)
-	}
 	s := &PreparedRouteSender{
 		owner: config.Owner, garlic: config.Garlic, ratchet: config.Ratchet, tunnels: config.Tunnels,
 		now: config.Now, nextID: config.NextID, limiter: config.Limiter, metrics: config.Metrics, logger: config.Logger,
 		closedCh: make(chan struct{}),
-		scratch:  scratch, scratchSlots: slots,
-		routes: make(map[foundation.Hash]*preparedRouteEntry, config.RouteCapacity), probes: make(map[uint64]*preparedRouteEntry, config.RouteCapacity), routeCapacity: config.RouteCapacity, generation: 1,
+		sendGate: make(chan struct{}, parallelism.CPUs()),
+		routes:   make(map[foundation.Hash]*preparedRouteEntry, config.RouteCapacity), probes: make(map[uint64]*preparedRouteEntry, config.RouteCapacity), routeCapacity: config.RouteCapacity, generation: 1,
 		retiring:      make(map[*preparedRouteEntry]struct{}, config.RouteCapacity),
 		replyBarriers: make(map[foundation.Hash]*RatchetReplyBarrier, config.RouteCapacity),
 	}
@@ -109,7 +107,8 @@ func (s *PreparedRouteSender) ReleaseSensitive() {
 		return
 	}
 	// Close closedCh before acquiring lifecycleMu.Lock so any waiter blocked
-	// inside waitRatchetReply unblocks immediately without deadlocking teardown.
+	// inside waitRatchetReply or acquireSendPermit unblocks immediately without
+	// deadlocking teardown.
 	s.closeOnce.Do(func() {
 		if s.closedCh != nil {
 			close(s.closedCh)
@@ -124,6 +123,7 @@ func (s *PreparedRouteSender) ReleaseSensitive() {
 	s.replyBarrierMu.Lock()
 	barriers := s.replyBarriers
 	s.replyBarriers = nil
+	s.replyBarrierCount.Store(0)
 	s.replyBarrierMu.Unlock()
 	for _, b := range barriers {
 		b.Complete(ErrDataPlaneConfig)
@@ -148,42 +148,12 @@ func (s *PreparedRouteSender) ReleaseSensitive() {
 	for route := range retiring {
 		route.retire()
 	}
-	for range s.scratchSlots {
-		clearStreamingSenderScratch(<-s.scratch)
-	}
-	s.scratch = nil
 }
 
-// MaintainScratch shrinks pooled scratch buffers that grew for a large
-// message but have gone unused at that size since the last call. It is meant
-// to be driven from the same periodic per-destination maintenance pass that
-// already runs tunnel/health upkeep, not a dedicated timer. A slot currently
-// checked out by an in-flight send is left alone and simply skipped.
-func (s *PreparedRouteSender) MaintainScratch() {
-	s.lifecycleMu.RLock()
-	defer s.lifecycleMu.RUnlock()
-	if s.released {
-		return
-	}
-	free := s.scratch
-	if free == nil {
-		return
-	}
-	drained := make([]*streamingSenderScratch, 0, cap(free))
-drain:
-	for {
-		select {
-		case scratch := <-free:
-			drained = append(drained, scratch)
-		default:
-			break drain
-		}
-	}
-	for _, scratch := range drained {
-		scratch.shrinkIdle()
-		free <- scratch
-	}
-}
+// MaintainScratch is retained for control-plane maintenance compatibility;
+// send scratch buffers are leased from the global slab pool rather than held
+// per sender.
+func (s *PreparedRouteSender) MaintainScratch() {}
 
 func (s *PreparedRouteSender) RetireRatchetPeer(peer foundation.Hash) {
 	s.lifecycleMu.RLock()
@@ -191,81 +161,6 @@ func (s *PreparedRouteSender) RetireRatchetPeer(peer foundation.Hash) {
 	if !s.released && s.ratchet != nil {
 		s.ratchet.RetirePeer(peer)
 	}
-}
-
-type streamingSenderScratch struct {
-	data      senderScratchBuffer
-	clove     senderScratchBuffer
-	lsPrefix  senderScratchBuffer
-	ratchet   senderScratchBuffer
-	plain     senderScratchBuffer
-	encrypted senderScratchBuffer
-}
-
-// shrinkIdle releases the backing array of any of this slot's buffers that
-// grew past senderScratchBaselineCapacity but were not asked for that much
-// space again during the most recent maintenance window (see
-// PreparedRouteSender.MaintainScratch). A destination that sent one large
-// message would otherwise keep every pooled scratch buffer at up to
-// I2NPI2PDMaxPayload (~62KB) x 6 buffers x scratchSlots forever.
-func (s *streamingSenderScratch) shrinkIdle() {
-	s.data.shrinkIdle()
-	s.clove.shrinkIdle()
-	s.lsPrefix.shrinkIdle()
-	s.ratchet.shrinkIdle()
-	s.plain.shrinkIdle()
-	s.encrypted.shrinkIdle()
-}
-
-// senderScratchBaselineCapacity is the smallest capacity bytes() allocates
-// at; below it, growth/shrink churn isn't worth avoiding.
-const senderScratchBaselineCapacity = 4096
-
-type senderScratchBuffer struct {
-	exposed []byte
-	// usedAtLarge marks that bytes() was asked for more than
-	// senderScratchBaselineCapacity since the last shrinkIdle call. It is the
-	// signal shrinkIdle uses to tell a still-busy large buffer from one that
-	// grew once and has sat idle since; forecasting future demand from past
-	// samples would need to be right far more often than a plain "was it
-	// used this window" check to be worth the complexity.
-	usedAtLarge bool
-}
-
-// bytes records the entire writable span before handing it to serializers or
-// crypto: an error may leave output beyond the successfully returned length.
-func (b *senderScratchBuffer) bytes(size int) []byte {
-	size = min(size, foundation.I2NPI2PDMaxPayload)
-	if size > senderScratchBaselineCapacity {
-		b.usedAtLarge = true
-	}
-	if cap(b.exposed) < size {
-		clear(b.exposed)
-		capacity := senderScratchBaselineCapacity
-		if size > capacity {
-			capacity = foundation.I2NPI2PDMaxPayload
-		}
-		b.exposed = make([]byte, size, capacity)
-	} else {
-		b.exposed = b.exposed[:max(size, len(b.exposed))]
-	}
-	return b.exposed[:size:size]
-}
-
-func (b *senderScratchBuffer) clear() {
-	clear(b.exposed)
-	b.exposed = b.exposed[:0]
-}
-
-// shrinkIdle drops this buffer's backing array if it is larger than the
-// baseline capacity and was not used at a large size since the last call,
-// then rearms usedAtLarge for the next observation window.
-func (b *senderScratchBuffer) shrinkIdle() {
-	if cap(b.exposed) > senderScratchBaselineCapacity && !b.usedAtLarge {
-		clear(b.exposed)
-		b.exposed = nil
-	}
-	b.usedAtLarge = false
 }
 
 func (s *PreparedRouteSender) BandwidthSnapshot() DestinationBandwidthSnapshot {
@@ -331,27 +226,27 @@ func (s *PreparedRouteSender) sendTunnel(ctx context.Context, delivery dataplane
 	now := s.now()
 	expires := min(saturatingAdd(now, dataPlaneEnvelopeLifetime), route.Expires)
 	lsRaw, lsIsLS2, lsGen := s.activeLocalLeaseSet(route)
-	scratch, err := s.acquireScratch(ctx)
+	permitHeld, err := s.acquireSendPermit(ctx)
 	if err != nil {
 		return err
 	}
-	defer s.releaseScratchIfHeld(&scratch)
-	var encrypted []byte
-	var sentLSGen uint64
+	defer s.releaseSendPermit(&permitHeld)
+	var (
+		encoded    []byte
+		frameLease *pool.Lease
+		sentLSGen  uint64
+	)
 	if !route.Legacy {
-		encrypted, sentLSGen, err = s.encryptRatchetDelivery(scratch, entry, route, delivery, lsRaw, lsIsLS2, lsGen, now, expires)
-		if err != nil {
-			return err
-		}
+		encoded, frameLease, sentLSGen, err = s.encryptAndFrameRatchetDelivery(entry, route, delivery, lsRaw, lsIsLS2, lsGen, now, expires)
 	} else {
-		encrypted, err = s.encryptLegacyDelivery(scratch, route, delivery, lsRaw, now, expires)
-		if err != nil {
-			return err
-		}
+		encoded, frameLease, err = s.encryptAndFrameLegacyDelivery(route, delivery, lsRaw, now, expires)
 	}
-	heldScratch := scratch
-	scratch = nil
-	err = s.finishEncryptedSend(ctx, route, encrypted, expires, heldScratch)
+	s.releaseSendPermit(&permitHeld)
+	if err != nil {
+		return err
+	}
+	defer frameLease.Release()
+	err = s.sendFramedTo(ctx, route, encoded)
 	if err == nil {
 		if sentLSGen > 0 {
 			advanceAtomicUint64(&entry.lastSentLS2Gen, sentLSGen)
@@ -366,25 +261,25 @@ func (s *PreparedRouteSender) sendTunnel(ctx context.Context, delivery dataplane
 	return err
 }
 
-func (s *PreparedRouteSender) encryptRatchetDelivery(
-	scratch *streamingSenderScratch,
+func (s *PreparedRouteSender) encryptAndFrameRatchetDelivery(
 	entry *preparedRouteEntry,
 	route *PreparedRoute,
 	delivery dataplanestreamingtunnel.Delivery,
 	lsRaw []byte,
 	lsIsLS2 bool,
 	lsGen, now, expires uint64,
-) ([]byte, uint64, error) {
+) ([]byte, *pool.Lease, uint64, error) {
 	if s.ratchet == nil {
-		return nil, 0, ErrUnsupportedEncryption
+		return nil, nil, 0, ErrUnsupportedEncryption
 	}
+	repliable := destinationProtocolRepliable(delivery.Protocol)
 	basePayloadLen := 3 + 1 + foundation.HashLength + 9 + 4 + destinationDataHeaderLen + len(delivery.Payload)
 	lsCloveLen := 3 + 1 + 9 + len(lsRaw)
 	bundleInPayload, bundleInPrefix := decideLS2Bundling(
 		lsIsLS2 && len(lsRaw) != 0,
 		shouldBundleLeaseSet(delivery),
 		lsGen > 0 && entry.lastSentLS2Gen.Load() < lsGen,
-		destinationProtocolRepliable(delivery.Protocol),
+		repliable,
 		basePayloadLen, lsCloveLen, uint16(route.KeyType),
 	)
 
@@ -394,48 +289,110 @@ func (s *PreparedRouteSender) encryptRatchetDelivery(
 		payloadLen += lsCloveLen
 		bundleRaw = lsRaw
 	}
-	ratchetPayload, err := s.destinationRatchetPayloadTo(
-		scratch.ratchet.bytes(payloadLen),
-		scratch.data.bytes(4+destinationDataHeaderLen+len(delivery.Payload)),
-		delivery, expires, bundleRaw,
-	)
-	if err != nil {
-		return nil, 0, err
+	prefixLen := 0
+	if bundleInPrefix {
+		prefixLen = lsCloveLen
 	}
+	packetLen, plainLen, err := dataplanegarlic.RatchetEncryptBufferSizes(prefixLen+payloadLen, uint16(route.KeyType))
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	if !repliable && packetLen > foundation.I2NPI2PDMaxPayload-4 {
+		return nil, nil, 0, foundation.I2NPErrPayloadTooLarge
+	}
+
+	const headroom = foundation.I2NPStandardHeaderLen + 4
+	if !repliable {
+		const dateTimeLen = 7
+		plainLease, plainBuf, ok := acquirePlainLease(dateTimeLen + payloadLen)
+		if !ok {
+			return nil, nil, 0, foundation.I2NPErrPayloadTooLarge
+		}
+		defer plainLease.ReleaseSensitive()
+
+		ratchetPayload, writeErr := s.writeRatchetPayloadTo(plainBuf[dateTimeLen:], delivery, expires, bundleRaw)
+		if writeErr != nil {
+			return nil, nil, 0, writeErr
+		}
+		frameLease, frameBuf, ok := acquirePlainLease(headroom + packetLen)
+		if !ok {
+			return nil, nil, 0, foundation.I2NPErrPayloadTooLarge
+		}
+		encrypted, encErr := s.ratchet.EncryptUnboundWithScratch(
+			frameBuf[headroom:headroom+packetLen], plainBuf,
+			route.KeyData, uint16(route.KeyType), ratchetPayload, now,
+		)
+		if encErr != nil {
+			frameLease.ReleaseSensitive()
+			return nil, nil, 0, encErr
+		}
+		encoded, frameErr := s.finalizeFramedGarlic(frameBuf, len(encrypted), expires)
+		if frameErr != nil {
+			frameLease.ReleaseSensitive()
+			return nil, nil, 0, frameErr
+		}
+		return encoded, frameLease, 0, nil
+	}
+
+	ratchetLease, ratchetBuf, ok := acquirePlainLease(payloadLen)
+	if !ok {
+		return nil, nil, 0, foundation.I2NPErrPayloadTooLarge
+	}
+	defer ratchetLease.ReleaseSensitive()
+
+	ratchetPayload, err := s.writeRatchetPayloadTo(ratchetBuf, delivery, expires, bundleRaw)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+
 	var newSessionPrefix []byte
 	if bundleInPrefix {
 		storeID, idErr := s.id()
 		if idErr != nil {
-			return nil, 0, idErr
+			return nil, nil, 0, idErr
 		}
-		newSessionPrefix, err = appendRatchetGarlicClove(scratch.lsPrefix.bytes(lsCloveLen), dataplanegarlic.Delivery{Type: dataplanegarlic.DeliveryLocal}, foundation.I2NPMessage{
+		lsPrefixLease, lsPrefixBuf, ok := acquirePlainLease(lsCloveLen)
+		if !ok {
+			return nil, nil, 0, foundation.I2NPErrPayloadTooLarge
+		}
+		defer lsPrefixLease.ReleaseSensitive()
+		newSessionPrefix, err = appendRatchetGarlicClove(lsPrefixBuf, dataplanegarlic.Delivery{Type: dataplanegarlic.DeliveryLocal}, foundation.I2NPMessage{
 			Header:  foundation.I2NPHeader{Type: foundation.I2NPDatabaseStore, ID: storeID, Expiration: expires},
 			Payload: lsRaw,
 		})
 		if err != nil {
-			return nil, 0, err
+			return nil, nil, 0, err
 		}
 	}
-	packetLen, plainLen, err := dataplanegarlic.RatchetEncryptBufferSizes(len(newSessionPrefix)+len(ratchetPayload), uint16(route.KeyType))
-	if err != nil {
-		return nil, 0, err
+
+	plainLease, plainBuf, ok := acquirePlainLease(plainLen)
+	if !ok {
+		return nil, nil, 0, foundation.I2NPErrPayloadTooLarge
 	}
-	if !destinationProtocolRepliable(delivery.Protocol) {
-		encrypted, encErr := s.ratchet.EncryptUnbound(scratch.encrypted.bytes(packetLen), route.KeyData, uint16(route.KeyType), ratchetPayload, now)
-		return encrypted, 0, encErr
+	defer plainLease.ReleaseSensitive()
+
+	frameLease, frameBuf, ok := acquirePlainLease(headroom + packetLen)
+	if !ok {
+		return nil, nil, 0, foundation.I2NPErrPayloadTooLarge
 	}
 	encrypted, usedNewSession, err := s.ratchet.EncryptWithNewSessionPrefix(
-		scratch.encrypted.bytes(packetLen), scratch.plain.bytes(plainLen),
+		frameBuf[headroom:headroom+packetLen], plainBuf,
 		delivery.To, route.KeyData, uint16(route.KeyType), newSessionPrefix, ratchetPayload, now,
 	)
 	if err != nil {
-		return nil, 0, err
+		frameLease.ReleaseSensitive()
+		return nil, nil, 0, err
+	}
+	encoded, err := s.finalizeFramedGarlic(frameBuf, len(encrypted), expires)
+	if err != nil {
+		frameLease.ReleaseSensitive()
+		return nil, nil, 0, err
 	}
 	bundledLS2 := bundleInPayload || (bundleInPrefix && usedNewSession)
 	if lsGen > 0 && bundledLS2 {
-		return encrypted, lsGen, nil
+		return encoded, frameLease, lsGen, nil
 	}
-	return encrypted, 0, nil
+	return encoded, frameLease, 0, nil
 }
 
 func decideLS2Bundling(hasLS2, forceBundle, needsLSRefresh, repliable bool, basePayloadLen, lsCloveLen int, keyType uint16) (bundleInPayload, bundleInPrefix bool) {
@@ -458,15 +415,14 @@ func decideLS2Bundling(hasLS2, forceBundle, needsLSRefresh, repliable bool, base
 	return false, true
 }
 
-func (s *PreparedRouteSender) encryptLegacyDelivery(
-	scratch *streamingSenderScratch,
+func (s *PreparedRouteSender) encryptAndFrameLegacyDelivery(
 	route *PreparedRoute,
 	delivery dataplanestreamingtunnel.Delivery,
 	lsRaw []byte,
 	now, expires uint64,
-) ([]byte, error) {
+) ([]byte, *pool.Lease, error) {
 	if s.garlic == nil {
-		return nil, ErrUnsupportedEncryption
+		return nil, nil, ErrUnsupportedEncryption
 	}
 	cloves := [2]dataplanegarlic.Clove{{Delivery: dataplanegarlic.Delivery{Type: dataplanegarlic.DeliveryDestination}, Message: foundation.I2NPMessage{Payload: delivery.Payload}}}
 	cloveCount := 1
@@ -478,17 +434,44 @@ func (s *PreparedRouteSender) encryptLegacyDelivery(
 	}
 	cloveLen, err := dataplanegarlic.CloveSetEncodedLen(cloves[:cloveCount])
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	cloveSet, err := s.destinationCloveSetWithLeaseSetTo(scratch.clove.bytes(cloveLen+4+destinationDataHeaderLen), scratch.data.bytes(4+destinationDataHeaderLen+len(delivery.Payload)), delivery, expires, legacyLS)
+	dataLease, dataBuf, ok := acquirePlainLease(4 + destinationDataHeaderLen + len(delivery.Payload))
+	if !ok {
+		return nil, nil, foundation.I2NPErrPayloadTooLarge
+	}
+	defer dataLease.ReleaseSensitive()
+
+	cloveLease, cloveBuf, ok := acquirePlainLease(cloveLen + 4 + destinationDataHeaderLen)
+	if !ok {
+		return nil, nil, foundation.I2NPErrPayloadTooLarge
+	}
+	defer cloveLease.ReleaseSensitive()
+
+	cloveSet, err := s.destinationCloveSetWithLeaseSetTo(cloveBuf, dataBuf, delivery, expires, legacyLS)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	packetLen, err := s.garlic.EncryptBufferSize(len(cloveSet))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return s.garlic.Encrypt(scratch.encrypted.bytes(packetLen), delivery.To, route.LegacyKey, cloveSet, now)
+	const headroom = foundation.I2NPStandardHeaderLen + 4
+	frameLease, frameBuf, ok := acquirePlainLease(headroom + packetLen)
+	if !ok {
+		return nil, nil, foundation.I2NPErrPayloadTooLarge
+	}
+	encrypted, err := s.garlic.Encrypt(frameBuf[headroom:headroom+packetLen], delivery.To, route.LegacyKey, cloveSet, now)
+	if err != nil {
+		frameLease.ReleaseSensitive()
+		return nil, nil, err
+	}
+	encoded, err := s.finalizeFramedGarlic(frameBuf, len(encrypted), expires)
+	if err != nil {
+		frameLease.ReleaseSensitive()
+		return nil, nil, err
+	}
+	return encoded, frameLease, nil
 }
 
 func (s *PreparedRouteSender) activeLocalLeaseSet(route *PreparedRoute) ([]byte, bool, uint64) {
@@ -535,78 +518,85 @@ func (s *PreparedRouteSender) sendRatchetReply(ctx context.Context, target found
 			return err
 		}
 	}
-	scratch, err := s.acquireScratch(ctx)
+	permitHeld, err := s.acquireSendPermit(ctx)
 	if err != nil {
 		return err
 	}
-	return s.finishEncryptedSend(ctx, route, packet, min(saturatingAdd(s.now(), dataPlaneEnvelopeLifetime), route.Expires), scratch)
-}
-
-// +checklocksread:s.lifecycleMu
-func (s *PreparedRouteSender) acquireScratch(ctx context.Context) (*streamingSenderScratch, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	select {
-	case <-s.closedCh:
-		return nil, ErrDataPlaneConfig
-	default:
-	}
-	select {
-	case scratch := <-s.scratch:
-		if err := ctx.Err(); err != nil {
-			s.scratch <- scratch
-			return nil, err
-		}
-		select {
-		case <-s.closedCh:
-			s.scratch <- scratch
-			return nil, ErrDataPlaneConfig
-		default:
-		}
-		return scratch, nil
-	case <-s.closedCh:
-		return nil, ErrDataPlaneConfig
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
-}
-
-// +checklocksread:s.lifecycleMu
-func (s *PreparedRouteSender) releaseScratchIfHeld(scratch **streamingSenderScratch) {
-	if scratch != nil && *scratch != nil {
-		s.releaseScratch(*scratch)
-		*scratch = nil
-	}
-}
-
-// +checklocksread:s.lifecycleMu
-func (s *PreparedRouteSender) releaseScratch(scratch *streamingSenderScratch) {
-	clearStreamingSenderScratch(scratch)
-	s.scratch <- scratch
-}
-
-func clearStreamingSenderScratch(scratch *streamingSenderScratch) {
-	if scratch == nil {
-		return
-	}
-	scratch.data.clear()
-	scratch.clove.clear()
-	scratch.lsPrefix.clear()
-	scratch.ratchet.clear()
-	scratch.plain.clear()
-	scratch.encrypted.clear()
-}
-
-// +checklocksread:s.lifecycleMu
-func (s *PreparedRouteSender) finishEncryptedSend(ctx context.Context, route *PreparedRoute, encrypted []byte, expires uint64, scratch *streamingSenderScratch) error {
-	encoded, frameLease, err := s.frameEncrypted(encrypted, expires)
-	s.releaseScratch(scratch)
+	defer s.releaseSendPermit(&permitHeld)
+	encoded, frameLease, err := s.frameEncrypted(packet, min(saturatingAdd(s.now(), dataPlaneEnvelopeLifetime), route.Expires))
+	s.releaseSendPermit(&permitHeld)
 	if err != nil {
 		return err
 	}
 	defer frameLease.Release()
 	return s.sendFramedTo(ctx, route, encoded)
+}
+
+// +checklocksread:s.lifecycleMu
+func (s *PreparedRouteSender) acquireSendPermit(ctx context.Context) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if s.closedCh != nil {
+		select {
+		case <-s.closedCh:
+			return false, ErrDataPlaneConfig
+		default:
+		}
+	}
+	if s.sendGate == nil {
+		return false, nil
+	}
+	select {
+	case s.sendGate <- struct{}{}:
+		if err := ctx.Err(); err != nil {
+			<-s.sendGate
+			return false, err
+		}
+		if s.closedCh != nil {
+			select {
+			case <-s.closedCh:
+				<-s.sendGate
+				return false, ErrDataPlaneConfig
+			default:
+			}
+		}
+		return true, nil
+	case <-s.closedCh:
+		return false, ErrDataPlaneConfig
+	case <-ctx.Done():
+		return false, ctx.Err()
+	}
+}
+
+func (s *PreparedRouteSender) releaseSendPermit(held *bool) {
+	if held != nil && *held {
+		*held = false
+		<-s.sendGate
+	}
+}
+
+func (s *PreparedRouteSender) finalizeFramedGarlic(frameBuf []byte, encryptedLen int, expires uint64) ([]byte, error) {
+	if encryptedLen > foundation.I2NPI2PDMaxPayload-4 {
+		return nil, foundation.I2NPErrPayloadTooLarge
+	}
+	garlicPayloadLen := 4 + encryptedLen
+	encodedLen := foundation.I2NPStandardHeaderLen + garlicPayloadLen
+	if len(frameBuf) < encodedLen {
+		return nil, foundation.I2NPErrPayloadTooLarge
+	}
+	encoded := frameBuf[:encodedLen]
+	garlicPayload := encoded[foundation.I2NPStandardHeaderLen:]
+	binary.BigEndian.PutUint32(garlicPayload, uint32(encryptedLen))
+	garlicID, err := s.id()
+	if err != nil {
+		return nil, err
+	}
+	message := foundation.I2NPMessage{Header: foundation.I2NPHeader{Type: foundation.I2NPGarlic, ID: garlicID, Expiration: expires}, Payload: garlicPayload}
+	if _, err = message.MarshalTo(encoded); err != nil {
+		return nil, err
+	}
+	return encoded, nil
 }
 
 func (s *PreparedRouteSender) frameEncrypted(encrypted []byte, expires uint64) ([]byte, *pool.Lease, error) {
@@ -624,20 +614,13 @@ func (s *PreparedRouteSender) frameEncrypted(encrypted []byte, expires uint64) (
 		frameLease.Release()
 		return nil, nil, foundation.I2NPErrPayloadTooLarge
 	}
-	garlicPayload := encoded[foundation.I2NPStandardHeaderLen:]
-	binary.BigEndian.PutUint32(garlicPayload, uint32(len(encrypted)))
-	copy(garlicPayload[4:], encrypted)
-	garlicID, err := s.id()
+	copy(encoded[foundation.I2NPStandardHeaderLen+4:], encrypted)
+	framed, err := s.finalizeFramedGarlic(encoded, len(encrypted), expires)
 	if err != nil {
-		frameLease.Release()
+		frameLease.ReleaseSensitive()
 		return nil, nil, err
 	}
-	message := foundation.I2NPMessage{Header: foundation.I2NPHeader{Type: foundation.I2NPGarlic, ID: garlicID, Expiration: expires}, Payload: garlicPayload}
-	if _, err = message.MarshalTo(encoded); err != nil {
-		frameLease.Release()
-		return nil, nil, err
-	}
-	return encoded, frameLease, nil
+	return framed, frameLease, nil
 }
 func (s *PreparedRouteSender) sendFramedTo(ctx context.Context, route *PreparedRoute, encoded []byte) error {
 	if route.Expires <= s.now() {
@@ -712,6 +695,63 @@ func (s *PreparedRouteSender) destinationCloveSetWithLeaseSetTo(set, dataPayload
 	return set[:length], nil
 }
 
+func (s *PreparedRouteSender) writeRatchetPayloadTo(dst []byte, delivery dataplanestreamingtunnel.Delivery, expires uint64, localLeaseSet []byte) ([]byte, error) {
+	if len(delivery.Payload) > int(^uint16(0)) {
+		return nil, foundation.I2NPErrPayloadTooLarge
+	}
+	used := 0
+	if len(localLeaseSet) != 0 {
+		storeID, idErr := s.id()
+		if idErr != nil {
+			return nil, idErr
+		}
+		block, blockErr := appendRatchetGarlicClove(dst[used:], dataplanegarlic.Delivery{Type: dataplanegarlic.DeliveryLocal}, foundation.I2NPMessage{
+			Header:  foundation.I2NPHeader{Type: foundation.I2NPDatabaseStore, ID: storeID, Expiration: expires},
+			Payload: localLeaseSet,
+		})
+		if blockErr != nil {
+			return nil, blockErr
+		}
+		used += len(block)
+	}
+	dataID, err := s.id()
+	if err != nil {
+		return nil, err
+	}
+	block, err := appendDestinationDataRatchetClove(dst[used:], delivery, dataID, expires)
+	if err != nil {
+		return nil, err
+	}
+	used += len(block)
+	return dst[:used], nil
+}
+
+func appendDestinationDataRatchetClove(dst []byte, delivery dataplanestreamingtunnel.Delivery, dataID uint32, expires uint64) ([]byte, error) {
+	dataLen := 4 + destinationDataHeaderLen + len(delivery.Payload)
+	const deliveryLen = 1 + foundation.HashLength
+	bodyLen := deliveryLen + 9 + dataLen
+	if bodyLen > int(^uint16(0)) || len(dst) < 3+bodyLen {
+		return nil, foundation.I2NPErrPayloadTooLarge
+	}
+	expiration, ok := foundation.I2NPEncodeTransportExpiration(expires)
+	if !ok {
+		return nil, foundation.I2NPErrPayloadTooLarge
+	}
+	dst[0] = 11
+	binary.BigEndian.PutUint16(dst[1:3], uint16(bodyLen))
+	off := 3
+	dst[off] = byte(dataplanegarlic.DeliveryDestination << 5)
+	copy(dst[off+1:off+1+foundation.HashLength], delivery.To[:])
+	off += deliveryLen
+	dst[off] = byte(foundation.I2NPData)
+	binary.BigEndian.PutUint32(dst[off+1:off+5], dataID)
+	binary.BigEndian.PutUint32(dst[off+5:off+9], expiration)
+	if _, err := marshalDestinationDataTo(dst[off+9:off+9+dataLen], delivery); err != nil {
+		return nil, err
+	}
+	return dst[:3+bodyLen], nil
+}
+
 func (s *PreparedRouteSender) destinationRatchetPayloadTo(dst, dataPayload []byte, delivery dataplanestreamingtunnel.Delivery, expires uint64, localLeaseSet []byte) ([]byte, error) {
 	dataPayload, err := marshalDestinationDataTo(dataPayload, delivery)
 	if err != nil {
@@ -760,6 +800,11 @@ func destinationProtocolRepliable(protocol uint8) bool {
 func shouldBundleLeaseSet(delivery dataplanestreamingtunnel.Delivery) bool {
 	if delivery.Protocol != dataplanestreamingtunnel.ProtocolStreaming {
 		return destinationProtocolRepliable(delivery.Protocol)
+	}
+	// Fast-reject non-SYN packets: I2P streaming SendStreamID occupies bytes [0:4]
+	// and is always non-zero after the initial SYN.
+	if len(delivery.Payload) < 4 || binary.BigEndian.Uint32(delivery.Payload[:4]) != 0 {
+		return false
 	}
 	packet, err := dataplanestreaming.ParseWithLimit(delivery.Payload, dataplanestreaming.MaxExtendedPacketSize)
 	return err == nil && packet.SendStreamID == 0 && packet.Flags&dataplanestreamingtunnel.FlagSynchronize != 0

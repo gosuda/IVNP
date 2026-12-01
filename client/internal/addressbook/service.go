@@ -6,11 +6,11 @@ import (
 	"context"
 	"errors"
 	"log/slog"
-	"maps"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -45,20 +45,13 @@ type Config struct {
 	Logger *slog.Logger
 }
 
-type snapshot struct{ entries map[string]string }
-
 // Service resolves .i2p hostnames using in-memory snapshots of local files and remote subscriptions.
 type Service struct {
 	config Config
 	logger *slog.Logger
-	local  map[string]string
+	local  *snapshot
 	// +checklocks:mu
-	remote map[string]string
-	// owners names the subscription that first bound each remote name.
-	// +checklocks:mu
-	owners map[string]string
-	// +checklocks:mu
-	sources map[string]map[string]string
+	remote  *remoteState
 	current atomic.Pointer[snapshot]
 	mu      sync.Mutex
 	ctx     context.Context
@@ -69,10 +62,6 @@ type Service struct {
 	started bool
 	// +checklocks:mu
 	closed bool
-	// +checklocks:mu
-	etag map[string]string
-	// +checklocks:mu
-	modified map[string]string
 }
 
 func NewService(config Config) (*Service, error) {
@@ -104,7 +93,12 @@ func NewService(config Config) (*Service, error) {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	s := &Service{config: config, logger: logger, local: make(map[string]string), remote: make(map[string]string), owners: make(map[string]string), sources: make(map[string]map[string]string), done: make(chan struct{}), etag: make(map[string]string), modified: make(map[string]string)}
+	s := &Service{
+		config: config,
+		logger: logger,
+		remote: newEmptyRemoteState(len(config.Subscriptions)),
+		done:   make(chan struct{}),
+	}
 	if err := validateSubscriptions(config.Subscriptions); err != nil {
 		return nil, err
 	}
@@ -140,24 +134,23 @@ func validateSubscriptions(subscriptions []string) error {
 
 func (s *Service) loadLocalHosts() error {
 	s.ensureDefaultHostsFile()
+	builder := newLocalSnapshotBuilder()
 	for _, path := range []string{s.config.PrivateHostsPath, s.config.UserHostsPath, s.config.HostsPath} {
-		entries, err := loadHostsFile(path, s.config.MaxFileBytes, s.config.MaxEntries)
+		parsed, err := loadHostsFile(path, s.config.MaxFileBytes, s.config.MaxEntries)
 		if err != nil {
 			return err
 		}
-		for name, destination := range entries {
-			if _, exists := s.local[name]; !exists {
-				s.local[name] = destination
-			}
+		for i, e := range parsed.entries {
+			builder.addIfAbsentBytes(parsed.name(i), parsed.destBytes(e.destID))
 		}
 	}
-	for name, destination := range defaultBootstrapHosts {
-		if _, exists := s.local[name]; !exists {
-			if len(s.local) < s.config.MaxEntries {
-				s.local[name] = destination
-			}
+	for _, name := range bootstrapHostNames {
+		if len(builder.entries) >= s.config.MaxEntries {
+			break
 		}
+		builder.addIfAbsent(name, defaultBootstrapHosts[name])
 	}
+	s.local = builder.finish()
 	return nil
 }
 
@@ -182,6 +175,12 @@ func (s *Service) ensureDefaultHostsFile() {
 	_ = os.WriteFile(s.config.HostsPath, buf.Bytes(), 0o600)
 }
 
+type priorBinding struct {
+	name     string
+	dest     string
+	ownerIdx uint8
+}
+
 // +checklocks:s.mu
 func (s *Service) restoreState() error {
 	if s.config.StatePath == "" {
@@ -190,62 +189,99 @@ func (s *Service) restoreState() error {
 	persisted, err := loadState(s.config.StatePath, s.config.MaxFileBytes, s.config.MaxEntries)
 	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
-			s.remote = make(map[string]string)
-			s.owners = make(map[string]string)
-			s.sources = make(map[string]map[string]string)
+			s.remote = newEmptyRemoteState(len(s.config.Subscriptions))
 		}
 		return nil
 	}
 	dirty := persisted.Version != persistedStateVersion
-	for _, raw := range s.config.Subscriptions {
-		source, present := persisted.Sources[raw]
-		if !present {
+	subCount := len(s.config.Subscriptions)
+	subIndex := make(map[string]uint8, subCount)
+	for i, raw := range s.config.Subscriptions {
+		subIndex[raw] = uint8(i)
+	}
+
+	etags := make([]string, subCount)
+	modified := make([]string, subCount)
+	presentSources := 0
+	nonEmptyETags := 0
+	nonEmptyModified := 0
+	for i, raw := range s.config.Subscriptions {
+		if _, present := persisted.Sources[raw]; !present {
 			continue
 		}
-		s.sources[raw] = cloneEntries(source)
+		presentSources++
 		if etag := persisted.ETag[raw]; etag != "" {
-			s.etag[raw] = etag
+			etags[i] = etag
+			nonEmptyETags++
 		}
-		if modified := persisted.Modified[raw]; modified != "" {
-			s.modified[raw] = modified
+		if mod := persisted.Modified[raw]; mod != "" {
+			modified[i] = mod
+			nonEmptyModified++
 		}
 	}
-	if len(s.sources) != len(persisted.Sources) || len(s.etag) != len(persisted.ETag) || len(s.modified) != len(persisted.Modified) {
+	if presentSources != len(persisted.Sources) || nonEmptyETags != len(persisted.ETag) || nonEmptyModified != len(persisted.Modified) {
 		dirty = true
 	}
-	// A cache written before owners were recorded attributes each binding to
-	// the first current subscription whose snapshot holds the same binding.
-	for name, destination := range persisted.Entries {
-		if persisted.Owners[name] != "" {
+
+	prior := make([]priorBinding, 0, len(persisted.Entries))
+	for name, destID := range persisted.Entries {
+		dest := persisted.Destinations[destID]
+		if ownerPos, hasOwner := persisted.Owners[name]; hasOwner {
+			ownerURL := persisted.OwnerURLs[ownerPos]
+			if idx, ok := subIndex[ownerURL]; ok {
+				prior = append(prior, priorBinding{name: name, dest: dest, ownerIdx: idx})
+			}
 			continue
 		}
-		for _, raw := range s.config.Subscriptions {
-			if s.sources[raw][name] == destination {
-				persisted.Owners[name] = raw
+		// A cache written before owners were recorded attributes each binding to
+		// the first current subscription whose snapshot holds the same binding.
+		for subIdx, raw := range s.config.Subscriptions {
+			srcEntries, present := persisted.Sources[raw]
+			if !present {
+				continue
+			}
+			if srcDestID, ok := srcEntries[name]; ok && persisted.Destinations[srcDestID] == dest {
+				prior = append(prior, priorBinding{name: name, dest: dest, ownerIdx: uint8(subIdx)})
 				dirty = true
 				break
 			}
 		}
 	}
-	remote, owners, err := s.mergeBindings(persisted.Entries, persisted.Owners, s.sources)
+
+	merged, err := s.mergePersistedState(persisted, prior, etags, modified)
 	if err != nil {
 		return err
 	}
-	s.remote, s.owners = remote, owners
-	if !dirty && maps.Equal(remote, persisted.Entries) && maps.Equal(owners, persisted.Owners) {
+	s.remote = merged
+	if !dirty && remoteMatchesPersisted(merged, s.config.Subscriptions, persisted) {
 		return nil
 	}
 	// Rewrite the cache immediately so removed sources cannot become
 	// authoritative again merely by being re-added before a verified refresh.
-	return saveState(s.config.StatePath, persistedState{Entries: s.remote, Owners: s.owners, Sources: s.sources, ETag: s.etag, Modified: s.modified}, s.config.MaxFileBytes)
+	return saveRemoteState(s.config.StatePath, s.remote, s.config.Subscriptions, s.config.MaxFileBytes)
+}
+
+func remoteMatchesPersisted(merged *remoteState, subscriptions []string, persisted persistedState) bool {
+	if len(merged.entries) != len(persisted.Entries) || len(merged.entries) != len(persisted.Owners) {
+		return false
+	}
+	for i, e := range merged.entries {
+		name := merged.name(i)
+		destID, hasEntry := persisted.Entries[name]
+		if !hasEntry || persisted.Destinations[destID] != merged.dests.get(e.destID) {
+			return false
+		}
+		ownerPos, hasOwner := persisted.Owners[name]
+		if !hasOwner || persisted.OwnerURLs[ownerPos] != subscriptions[e.ownerIdx] {
+			return false
+		}
+	}
+	return true
 }
 
 // +checklocks:s.mu
 func (s *Service) publish() {
-	entries := make(map[string]string, len(s.remote)+len(s.local))
-	maps.Copy(entries, s.remote)
-	maps.Copy(entries, s.local)
-	s.current.Store(&snapshot{entries: entries})
+	s.current.Store(buildSnapshot(s.local, s.remote))
 }
 
 func (s *Service) ResolveDestination(ctx context.Context, value string) (string, error) {
@@ -254,28 +290,47 @@ func (s *Service) ResolveDestination(ctx context.Context, value string) (string,
 			return "", err
 		}
 	}
-	if destination, ok := canonicalDestination(value); ok {
-		return destination, nil
+	trimmed, nonASCIIEdge := trimSpaceASCIIString(value)
+	if nonASCIIEdge {
+		trimmed = strings.TrimSpace(value)
 	}
-	name, err := normalizeName(value)
-	if err != nil {
-		return "", err
+	if len(trimmed) < minCanonicalBase64Len {
+		if len(trimmed) == b32HostLen {
+			if dest, ok := canonicalB32(trimmed); ok {
+				return dest, nil
+			}
+		}
+		var nameBuf [maxNameLen]byte
+		n, canonical, err := normalizeNameInto(trimmed, &nameBuf)
+		if err != nil {
+			return "", err
+		}
+		book := s.current.Load()
+		if book == nil {
+			return "", ErrNotFound
+		}
+		var (
+			dest string
+			ok   bool
+		)
+		if canonical {
+			dest, ok = book.lookup(trimmed)
+		} else {
+			dest, ok = book.lookupBytes(nameBuf[:n])
+		}
+		if !ok {
+			return "", ErrNotFound
+		}
+		return dest, nil
 	}
-	book := s.current.Load()
-	if book == nil {
-		return "", ErrNotFound
+	if dest, ok := canonicalBase64Destination(trimmed); ok {
+		return dest, nil
 	}
-	destination, ok := book.entries[name]
-	if !ok {
-		return "", ErrNotFound
-	}
-	return destination, nil
+	return "", ErrName
 }
 
 func (s *Service) Start(parent context.Context) error {
-
-	if parent ==
-		nil {
+	if parent == nil {
 		parent = context.Background()
 	}
 	s.mu.Lock()
@@ -355,7 +410,7 @@ func ensureStateDir(path string) error {
 	if path == "" {
 		return nil
 	}
-	return os.MkdirAll(filepath.Dir(path), 0700)
+	return os.MkdirAll(filepath.Dir(path), 0o700)
 }
 
 var _ destination.DestinationResolver = (*Service)(nil)

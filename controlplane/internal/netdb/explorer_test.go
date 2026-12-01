@@ -103,8 +103,8 @@ func TestExplorerDoesNotBackoffBucketOnNoFloodfill(t *testing.T) {
 	if err = explorer.Maintain(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if explorer.pending[0].done == nil || explorer.Inflight() != explorerSteadyMaxInflight {
-		t.Fatalf("bucket 0 not explored immediately after floodfill arrived: pending0=%v inflight=%d", explorer.pending[0].done != nil, explorer.Inflight())
+	if !explorer.hasPending(0) || explorer.Inflight() != explorerSteadyMaxInflight {
+		t.Fatalf("bucket 0 not explored immediately after floodfill arrived: pending0=%v inflight=%d", explorer.hasPending(0), explorer.Inflight())
 	}
 }
 

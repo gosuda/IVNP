@@ -8,6 +8,7 @@ import (
 
 	"gosuda.org/ivnp/foundation"
 	"gosuda.org/ivnp/internal/packet"
+	"gosuda.org/ivnp/internal/pool"
 )
 
 func TestGatewayRoundTripsDeliveryInstructions(t *testing.T) {
@@ -223,5 +224,164 @@ func TestGatewayPropagatesCombinedEntropyFailures(t *testing.T) {
 				t.Fatalf("entropy failure = %v, want %v", err, test.want)
 			}
 		})
+	}
+}
+
+func TestGatewayDefaultEntropyNonZeroPadding(t *testing.T) {
+	g := NewGateway(nil)
+	endpoint := NewEndpoint(4, 2048)
+	out := make([]Block, 1)
+	// Test multiple payload lengths to cover every paddingLen%8 remainder plus zero padding.
+	lengths := []int{1, 2, 3, 4, 5, 6, 7, 8, 63, 64, maxBlockBytes - 3}
+	for _, size := range lengths {
+		msg := bytes.Repeat([]byte{0x42}, size)
+		buf := testPacketBuffer(t)
+		if err := g.Encode(9, []Block{{Delivery: DeliveryLocal, Last: true, Data: msg}}, buf); err != nil {
+			buf.Release()
+			t.Fatalf("Encode(size=%d): %v", size, err)
+		}
+		payload, _ := buf.Payload()
+		padEnd := len(payload) - (3 + size) - 1
+		padding := payload[4+tunnelIVLen+tunnelChecksumLen : padEnd]
+		for i, b := range padding {
+			if b == 0 {
+				buf.Release()
+				t.Fatalf("Encode(size=%d): zero byte in padding at %d", size, i)
+			}
+		}
+		n, err := endpoint.Parse(payload, out, 0)
+		if err != nil || n != 1 || !bytes.Equal(out[0].Data, msg) {
+			buf.Release()
+			t.Fatalf("Parse(size=%d) = (%d, %v)", size, n, err)
+		}
+		buf.Release()
+	}
+}
+
+func TestEndpointMergedReassemblyOutOfOrderAndConflicts(t *testing.T) {
+	g := NewGateway(bytes.NewReader(bytes.Repeat([]byte{0x7f}, 8*foundation.I2NPTunnelDataMessageLen)))
+	var gatewayHash foundation.Hash
+	gatewayHash[0] = 0x33
+	firstData := []byte("first-half-")
+	secondData := []byte("second-half")
+
+	bufFollow := testPacketBuffer(t)
+	defer bufFollow.Release()
+	if err := g.Encode(13, []Block{{FollowOn: true, MessageID: 700, Fragment: 1, Last: true, Data: secondData}}, bufFollow); err != nil {
+		t.Fatal(err)
+	}
+	bufInit := testPacketBuffer(t)
+	defer bufInit.Release()
+	if err := g.Encode(13, []Block{{Delivery: DeliveryTunnel, Gateway: gatewayHash, TunnelID: 99, MessageID: 700, Last: false, Data: firstData}}, bufInit); err != nil {
+		t.Fatal(err)
+	}
+
+	// Out-of-order: follow-on arrives before initial fragment.
+	endpoint := NewEndpoint(4, 1024)
+	out := make([]Block, 1)
+	pFollow, _ := bufFollow.Payload()
+	pInit, _ := bufInit.Payload()
+	if n, err := endpoint.Parse(pFollow, out, 10); err != nil || n != 0 {
+		t.Fatalf("follow-on first = (%d, %v)", n, err)
+	}
+	n, err := endpoint.Parse(pInit, out, 20)
+	if err != nil || n != 1 {
+		t.Fatalf("initial second = (%d, %v)", n, err)
+	}
+	got := out[0]
+	if got.Delivery != DeliveryTunnel || got.Gateway != gatewayHash || got.TunnelID != 99 {
+		t.Fatalf("reassembled delivery = %#v", got)
+	}
+	if got.MessageID != 700 || !got.Last || string(got.Data) != "first-half-second-half" {
+		t.Fatalf("reassembled payload = %#v", got)
+	}
+
+	// Identical duplicate initial fragment succeeds and completes on follow-on.
+	if n, err := endpoint.Parse(pInit, out, 30); err != nil || n != 0 {
+		t.Fatalf("initial #1 = (%d, %v)", n, err)
+	}
+	if n, err := endpoint.Parse(pInit, out, 31); err != nil || n != 0 {
+		t.Fatalf("duplicate identical initial = (%d, %v)", n, err)
+	}
+	if n, err := endpoint.Parse(pFollow, out, 32); err != nil || n != 1 || string(out[0].Data) != "first-half-second-half" {
+		t.Fatalf("completion after duplicate initial = (%d, %q, %v)", n, out[0].Data, err)
+	}
+
+	// Conflicting metadata on duplicate initial fragment rejects and removes partial state.
+	bufConflict := testPacketBuffer(t)
+	defer bufConflict.Release()
+	if err := g.Encode(13, []Block{{Delivery: DeliveryLocal, MessageID: 700, Last: false, Data: firstData}}, bufConflict); err != nil {
+		t.Fatal(err)
+	}
+	pConflict, _ := bufConflict.Payload()
+	if n, err := endpoint.Parse(pInit, out, 40); err != nil || n != 0 {
+		t.Fatalf("initial before conflict = (%d, %v)", n, err)
+	}
+	if _, err := endpoint.Parse(pConflict, out, 41); !errors.Is(err, ErrFragment) {
+		t.Fatalf("conflicting metadata error = %v, want ErrFragment", err)
+	}
+	endpoint.reasm.mu.Lock()
+	remaining := len(endpoint.reasm.entries)
+	endpoint.reasm.mu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("conflicting metadata retained %d entries, want 0", remaining)
+	}
+}
+
+func BenchmarkGatewayEncodeDefaultEntropy(b *testing.B) {
+	g := NewGateway(nil)
+	blocks := []Block{{Delivery: DeliveryLocal, Last: true, Data: bytes.Repeat([]byte{0xab}, 64)}}
+	b.ReportAllocs()
+	for b.Loop() {
+		buf, ok := packet.Acquire(0, foundation.I2NPTunnelDataMessageLen)
+		if !ok {
+			b.Fatal("packet.Acquire failed")
+		}
+		if err := g.Encode(9, blocks, buf); err != nil {
+			buf.Release()
+			b.Fatal(err)
+		}
+		buf.Release()
+	}
+}
+
+func BenchmarkEndpointParseLeasedFragmented(b *testing.B) {
+	message := bytes.Repeat([]byte("fragmented tunnel payload "), 64)
+	g := NewGateway(bytes.NewReader(bytes.Repeat([]byte{0x7f}, 4*foundation.I2NPTunnelDataMessageLen)))
+	buffers := make([]*packet.Buffer, 4)
+	for i := range buffers {
+		buf, ok := packet.Acquire(0, foundation.I2NPTunnelDataMessageLen)
+		if !ok {
+			b.Fatal("packet.Acquire failed")
+		}
+		buffers[i] = buf
+		defer buf.Release()
+	}
+	n, err := g.Fragment(13, Block{Delivery: DeliveryLocal, MessageID: 77, Last: true, Data: message}, buffers)
+	if err != nil || n < 2 {
+		b.Fatalf("Fragment = (%d, %v)", n, err)
+	}
+	payloads := make([][]byte, n)
+	for i := range n {
+		p, _ := buffers[i].Payload()
+		payloads[i] = append([]byte(nil), p...)
+	}
+	endpoint := NewEndpoint(16, len(message)+64)
+	out := make([]Block, 2)
+	leases := make([]*pool.Lease, 2)
+	b.ReportAllocs()
+	for b.Loop() {
+		for i := range n {
+			count, err := endpoint.ParseLeased(payloads[i], out, leases, 100)
+			if err != nil {
+				b.Fatal(err)
+			}
+			for j := range count {
+				if leases[j] != nil {
+					leases[j].Release()
+					leases[j] = nil
+				}
+			}
+		}
 	}
 }

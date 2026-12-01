@@ -1,17 +1,27 @@
 package sam
 
 import (
+	"context"
 	"encoding/base32"
+	"encoding/base64"
+	"errors"
 	"io"
 	"math"
 	"strconv"
-	"strings"
 
 	"gosuda.org/ivnp/dataplane"
 	"gosuda.org/ivnp/foundation"
 	"gosuda.org/ivnp/interfaces/destination"
 	"gosuda.org/ivnp/internal/ingress"
 	"gosuda.org/ivnp/internal/pool"
+)
+
+const i2pBase64Alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-~"
+
+var (
+	i2pBase64Std        = base64.NewEncoding(i2pBase64Alphabet)
+	b32NoPadding        = base32.StdEncoding.WithPadding(base32.NoPadding)
+	errInvalidTargetKey = errors.New("sam: invalid target key")
 )
 
 func (s *Server) handleSend(connection *serverConnection, cmd command) error {
@@ -34,24 +44,57 @@ func (s *Server) handleSend(connection *serverConnection, cmd command) error {
 	if !sizePresent || err != nil || size > uint64(s.config.MaxDatagramBytes) {
 		return connection.writeLine(cmd.verb + " STATUS RESULT=I2P_ERROR MESSAGE=INVALID_SIZE")
 	}
-	bodyLease, ok := pool.AcquireLease(int(size))
-	if !ok {
-		return connection.writeLine(cmd.verb + " STATUS RESULT=I2P_ERROR MESSAGE=INVALID_SIZE")
+	bodySize := int(size)
+	var (
+		bodyLease *pool.Lease
+		frame     []byte
+		body      []byte
+		inPlace   bool
+	)
+	if cmd.verb == "DATAGRAM" {
+		overhead := session.datagramOverhead
+		if overhead > 0 && bodySize <= s.config.MaxDatagramBytes-overhead {
+			prefix := session.payloadOffset()
+			totalSize := overhead + bodySize
+			lease, ok := pool.AcquireLease(totalSize)
+			if !ok {
+				return connection.writeLine("DATAGRAM STATUS RESULT=I2P_ERROR MESSAGE=INVALID_SIZE")
+			}
+			frame, _ = lease.Bytes(totalSize)
+			body = frame[prefix : prefix+bodySize]
+			if _, err = io.ReadFull(connection.reader, body); err != nil {
+				lease.ReleaseSensitive()
+				return err
+			}
+			bodyLease = lease
+			inPlace = true
+		} else {
+			if _, err = io.CopyN(io.Discard, connection.reader, int64(bodySize)); err != nil {
+				return err
+			}
+		}
+	} else {
+		lease, ok := pool.AcquireLease(bodySize)
+		if !ok {
+			return connection.writeLine(cmd.verb + " STATUS RESULT=I2P_ERROR MESSAGE=INVALID_SIZE")
+		}
+		body, _ = lease.Bytes(bodySize)
+		if _, err = io.ReadFull(connection.reader, body); err != nil {
+			lease.ReleaseSensitive()
+			return err
+		}
+		bodyLease = lease
 	}
-	body, _ := bodyLease.Bytes(int(size))
-	if _, err = io.ReadFull(connection.reader, body); err != nil {
-		bodyLease.ReleaseSensitive()
-		return err
+	if bodyLease != nil {
+		defer bodyLease.ReleaseSensitive()
 	}
-	defer bodyLease.ReleaseSensitive()
 	target := cmd.values["DESTINATION"]
-	resolved, err := s.resolveTarget(session.ctx, target)
+	hash, err := s.resolveTargetHash(session.ctx, target)
 	if err != nil {
+		if errors.Is(err, errInvalidTargetKey) {
+			return connection.writeLine(cmd.verb + " STATUS RESULT=INVALID_KEY")
+		}
 		return connection.writeLine(cmd.verb + " STATUS RESULT=CANT_REACH_PEER")
-	}
-	hash, err := destinationHash(resolved)
-	if err != nil {
-		return connection.writeLine(cmd.verb + " STATUS RESULT=INVALID_KEY")
 	}
 	fromPort, err1 := uintValue(cmd.values, "FROM_PORT", 16, uint64(session.fromPort))
 	toPort, err2 := uintValue(cmd.values, "TO_PORT", 16, uint64(session.toPort))
@@ -60,19 +103,15 @@ func (s *Server) handleSend(connection *serverConnection, cmd command) error {
 	}
 	protocol := session.protocol
 	payload := body
-	var framedLease *pool.Lease
 	if cmd.verb == "DATAGRAM" {
-		framed, lease, frameOK := session.datagramFrame(len(body))
-		if !frameOK {
+		if !inPlace {
 			return connection.writeLine("DATAGRAM STATUS RESULT=I2P_ERROR")
 		}
-		framedLease = lease
-		defer framedLease.ReleaseSensitive()
-		n, marshalErr := marshalSessionDatagram(session, framed, hash, body)
-		if marshalErr != nil || n != len(framed) {
+		n, marshalErr := marshalSessionDatagram(session, frame, hash, body)
+		if marshalErr != nil || n != len(frame) {
 			return connection.writeLine("DATAGRAM STATUS RESULT=I2P_ERROR")
 		}
-		payload = framed
+		payload = frame
 	}
 	if cmd.verb == "RAW" {
 		if _, ok := cmd.values["PROTOCOL"]; ok {
@@ -142,7 +181,8 @@ func marshalSessionDatagram(session *samSession, dst []byte, target foundation.H
 }
 
 func (s *samSession) forwardDatagram(delivery dataplane.StreamingTunnelDelivery) {
-	source, payload, ok := s.parseReceivedDatagram(delivery)
+	var v3From foundation.Hash
+	sourceRaw, payload, ok := s.parseReceivedDatagram(delivery, &v3From)
 	if !ok {
 		return
 	}
@@ -151,7 +191,7 @@ func (s *samSession) forwardDatagram(delivery dataplane.StreamingTunnelDelivery)
 		if udp == nil {
 			return
 		}
-		wire, lease, ok := datagramUDPWire(source, delivery.FromPort, delivery.ToPort, payload)
+		wire, lease, ok := datagramUDPWireRaw(sourceRaw, delivery.FromPort, delivery.ToPort, payload)
 		if !ok {
 			return
 		}
@@ -159,7 +199,7 @@ func (s *samSession) forwardDatagram(delivery dataplane.StreamingTunnelDelivery)
 		_, _ = udp.WriteTo(wire, s.udpTarget)
 		return
 	}
-	header, lease, ok := datagramReceivedHeader(source, delivery.FromPort, delivery.ToPort, len(payload))
+	header, lease, ok := datagramReceivedHeaderRaw(sourceRaw, delivery.FromPort, delivery.ToPort, len(payload))
 	if !ok {
 		return
 	}
@@ -167,37 +207,38 @@ func (s *samSession) forwardDatagram(delivery dataplane.StreamingTunnelDelivery)
 	_ = s.control.writeFrame(header, payload)
 }
 
-func (s *samSession) parseReceivedDatagram(delivery dataplane.StreamingTunnelDelivery) (string, []byte, bool) {
+func (s *samSession) parseReceivedDatagram(delivery dataplane.StreamingTunnelDelivery, v3From *foundation.Hash) ([]byte, []byte, bool) {
 	packet, err := dataplane.DatagramParsePacket(s.protocol, delivery.Payload)
 	if err != nil {
-		return "", nil, false
+		return nil, nil, false
 	}
 	switch s.protocol {
 	case dataplane.DatagramProtocolDatagram1:
 		valid, err := packet.V1.Verify()
 		if err != nil || !valid || packet.V1.From.Hash() != delivery.From {
-			return "", nil, false
+			return nil, nil, false
 		}
-		return foundation.EncodeI2PBase64(packet.V1.From.Bytes()), packet.V1.Payload, true
+		return packet.V1.From.Bytes(), packet.V1.Payload, true
 	case dataplane.DatagramProtocolDatagram2:
 		now := s.now()
 		if now < 0 || now > math.MaxUint32 {
-			return "", nil, false
+			return nil, nil, false
 		}
 		valid, err := packet.V2.VerifyTargetAt(s.endpoint.Hash(), uint32(now))
 		if err != nil || !valid || packet.V2.From.Hash() != delivery.From {
-			return "", nil, false
+			return nil, nil, false
 		}
-		return foundation.EncodeI2PBase64(packet.V2.From.Bytes()), packet.V2.Payload, true
+		return packet.V2.From.Bytes(), packet.V2.Payload, true
 	case dataplane.DatagramProtocolDatagram3:
 		// Datagram3 is unauthenticated by spec: no signature to verify and the
 		// source is a bare 32-byte hash supplied by the sender. The FROM value
 		// delivered to SAM clients is attacker-controlled and must not be
 		// trusted for authorization decisions; use DATAGRAM or DATAGRAM2 when
 		// the source identity matters.
-		return foundation.EncodeI2PBase64(packet.V3.From[:]), packet.V3.Payload, true
+		*v3From = packet.V3.From
+		return v3From[:], packet.V3.Payload, true
 	}
-	return "", nil, false
+	return nil, nil, false
 }
 
 func (s *samSession) forwardRaw(delivery dataplane.StreamingTunnelDelivery) {
@@ -226,57 +267,231 @@ func (s *samSession) forwardRaw(delivery dataplane.StreamingTunnelDelivery) {
 	_, _ = udp.WriteTo(wire, s.udpTarget)
 }
 
-func destinationHash(value string) (foundation.Hash, error) {
-	if identity, err := foundation.ParseDestination([]byte(value)); err == nil {
-		return identity.Hash(), nil
+func (s *Server) resolveTargetHash(ctx context.Context, target string) (foundation.Hash, error) {
+	if hasB32SuffixString(target) {
+		if hash, ok := decodeB32HashString(target); ok {
+			return hash, nil
+		}
+		return foundation.Hash{}, errInvalidTargetKey
 	}
+	if hash, ok := decodeDestinationHashString(target); ok {
+		return hash, nil
+	}
+	if s.config.Resolver == nil {
+		return foundation.Hash{}, ErrProtocol
+	}
+	resolved, err := s.config.Resolver.ResolveDestination(ctx, target)
+	if err != nil {
+		return foundation.Hash{}, err
+	}
+	if hash, ok := decodeDirectTargetHashString(resolved); ok {
+		return hash, nil
+	}
+	return foundation.Hash{}, errInvalidTargetKey
+}
+
+func (s *Server) resolveTargetHashBytes(ctx context.Context, target []byte) (foundation.Hash, error) {
+	if hasB32SuffixBytes(target) {
+		if hash, ok := decodeB32HashBytes(target); ok {
+			return hash, nil
+		}
+		return foundation.Hash{}, errInvalidTargetKey
+	}
+	if hash, ok := decodeDestinationHashBytes(target); ok {
+		return hash, nil
+	}
+	if s.config.Resolver == nil {
+		return foundation.Hash{}, ErrProtocol
+	}
+	resolved, err := s.config.Resolver.ResolveDestination(ctx, string(target))
+	if err != nil {
+		return foundation.Hash{}, err
+	}
+	if hash, ok := decodeDirectTargetHashString(resolved); ok {
+		return hash, nil
+	}
+	return foundation.Hash{}, errInvalidTargetKey
+}
+
+func decodeDirectTargetHashString(value string) (foundation.Hash, bool) {
+	if hasB32SuffixString(value) {
+		return decodeB32HashString(value)
+	}
+	return decodeDestinationHashString(value)
+}
+
+func hasB32SuffixString(value string) bool {
+	const suffix = ".b32.i2p"
+	if len(value) < len(suffix) {
+		return false
+	}
+	tail := value[len(value)-len(suffix):]
+	for i := range len(suffix) {
+		c := tail[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != suffix[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func hasB32SuffixBytes(value []byte) bool {
+	const suffix = ".b32.i2p"
+	if len(value) < len(suffix) {
+		return false
+	}
+	tail := value[len(value)-len(suffix):]
+	for i := range len(suffix) {
+		c := tail[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != suffix[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func isUpperBase32Char(c byte) bool {
+	if c >= 'A' && c <= 'Z' {
+		return true
+	}
+	return c >= '2' && c <= '7'
+}
+
+func decodeB32HashString(value string) (foundation.Hash, bool) {
 	var hash foundation.Hash
-	lower := strings.ToLower(value)
-	if !strings.HasSuffix(lower, ".b32.i2p") {
-		return hash, ErrProtocol
+	if len(value) != 52+len(".b32.i2p") {
+		return hash, false
 	}
-	decoded, err := base32.StdEncoding.WithPadding(base32.NoPadding).DecodeString(strings.ToUpper(strings.TrimSuffix(lower, ".b32.i2p")))
-	if err != nil || len(decoded) != len(hash) {
-		return hash, ErrProtocol
+	var upper [52]byte
+	for i := range 52 {
+		c := value[i]
+		if c >= 'a' && c <= 'z' {
+			c -= 'a' - 'A'
+		}
+		if !isUpperBase32Char(c) {
+			return hash, false
+		}
+		upper[i] = c
 	}
-	copy(hash[:], decoded)
-	return hash, nil
+	n, err := b32NoPadding.Decode(hash[:], upper[:])
+	if err != nil || n != len(hash) {
+		return foundation.Hash{}, false
+	}
+	return hash, true
+}
+
+func decodeB32HashBytes(value []byte) (foundation.Hash, bool) {
+	var hash foundation.Hash
+	if len(value) != 52+len(".b32.i2p") {
+		return hash, false
+	}
+	var upper [52]byte
+	for i := range 52 {
+		c := value[i]
+		if c >= 'a' && c <= 'z' {
+			c -= 'a' - 'A'
+		}
+		if !isUpperBase32Char(c) {
+			return hash, false
+		}
+		upper[i] = c
+	}
+	n, err := b32NoPadding.Decode(hash[:], upper[:])
+	if err != nil || n != len(hash) {
+		return foundation.Hash{}, false
+	}
+	return hash, true
+}
+
+func decodeDestinationHashString(encoded string) (foundation.Hash, bool) {
+	if len(encoded) == 0 {
+		return foundation.Hash{}, false
+	}
+	var encBuf [1024]byte
+	if len(encoded) <= len(encBuf) {
+		n := copy(encBuf[:], encoded)
+		return decodeDestinationHashBytes(encBuf[:n])
+	}
+	return decodeDestinationHashBytes([]byte(encoded))
+}
+
+func decodeDestinationHashBytes(encoded []byte) (foundation.Hash, bool) {
+	if len(encoded) == 0 {
+		return foundation.Hash{}, false
+	}
+	var rawBuf [1024]byte
+	var raw []byte
+	var err error
+	if i2pBase64Std.DecodedLen(len(encoded)) <= len(rawBuf) {
+		raw, err = foundation.DecodeI2PBase64To(rawBuf[:], encoded)
+	} else {
+		raw, err = foundation.DecodeI2PBase64(encoded)
+	}
+	if err != nil {
+		return foundation.Hash{}, false
+	}
+	identity, consumed, err := foundation.ParseIdentity(raw)
+	if err != nil || consumed != len(raw) {
+		return foundation.Hash{}, false
+	}
+	return identity.Hash(), true
 }
 
 func datagramOverhead(protocol uint8, endpoint destination.DestinationEndpoint, offline *foundation.OfflineSignature) int {
+	overhead, _ := datagramLayout(protocol, endpoint, offline)
+	return overhead
+}
+
+func datagramLayout(protocol uint8, endpoint destination.DestinationEndpoint, offline *foundation.OfflineSignature) (overhead, prefix int) {
 	if endpoint == nil {
-		return 0
+		return 0, 0
 	}
 	if protocol == dataplane.DatagramProtocolDatagram3 {
-		return 34
+		return 34, 34
 	}
 	if protocol != dataplane.DatagramProtocolDatagram1 && protocol != dataplane.DatagramProtocolDatagram2 {
-		return 0
+		return 0, 0
 	}
 	identity, err := foundation.ParseDestination(endpoint.Destination())
 	if err != nil {
-		return 0
+		return 0, 0
 	}
 	signatureLen, ok := identity.SigningKeyType().SignatureLen()
 	if !ok {
-		return 0
+		return 0, 0
 	}
-	overhead := identity.EncodedLen() + signatureLen
-	if protocol == dataplane.DatagramProtocolDatagram2 {
-		// Flags word; options section is absent.
-		overhead += 2
-		if offline != nil {
-			transientLen, ok := offline.Type.SignatureLen()
-			if !ok {
-				return 0
-			}
-			// Expires, transient key type, transient public key, and the
-			// authorization signature; the payload signature uses the
-			// transient key.
-			overhead += 6 + len(offline.PublicKey) + transientLen
+	if protocol == dataplane.DatagramProtocolDatagram1 {
+		overhead = identity.EncodedLen() + signatureLen
+		return overhead, overhead
+	}
+	// Datagram2: header precedes payload and signature follows payload.
+	prefix = identity.EncodedLen() + 2
+	payloadSigLen := signatureLen
+	if offline != nil {
+		transientLen, ok := offline.Type.SignatureLen()
+		if !ok {
+			return 0, 0
 		}
+		// Expires, transient key type, transient public key, and the
+		// authorization signature; the payload signature uses the
+		// transient key.
+		prefix += 6 + len(offline.PublicKey) + signatureLen
+		payloadSigLen = transientLen
 	}
-	return overhead
+	return prefix + payloadSigLen, prefix
+}
+
+func (s *samSession) payloadOffset() int {
+	if s.datagramPrefix > 0 && s.datagramPrefix <= s.datagramOverhead {
+		return s.datagramPrefix
+	}
+	return s.datagramOverhead
 }
 
 func (s *samSession) datagramFrame(payloadLen int) ([]byte, *pool.Lease, bool) {
@@ -331,6 +546,26 @@ func datagramUDPWire(source string, fromPort, toPort uint16, payload []byte) ([]
 	return wire, lease, true
 }
 
+func datagramUDPWireRaw(sourceRaw []byte, fromPort, toPort uint16, payload []byte) ([]byte, *pool.Lease, bool) {
+	const fixed = "\nFROM_PORT=\nTO_PORT=\n\n"
+	encodedLen := i2pBase64Std.EncodedLen(len(sourceRaw))
+	headerLen := encodedLen + len(fixed) + decimalLen(uint64(fromPort)) + decimalLen(uint64(toPort))
+	lease, ok := pool.AcquireLease(headerLen + len(payload))
+	if !ok {
+		return nil, nil, false
+	}
+	wire, _ := lease.Bytes(headerLen + len(payload))
+	i2pBase64Std.Encode(wire[:encodedLen], sourceRaw)
+	offset := encodedLen
+	offset += copy(wire[offset:], "\nFROM_PORT=")
+	offset = appendDecimal(wire, offset, uint64(fromPort))
+	offset += copy(wire[offset:], "\nTO_PORT=")
+	offset = appendDecimal(wire, offset, uint64(toPort))
+	offset += copy(wire[offset:], "\n\n")
+	copy(wire[offset:], payload)
+	return wire, lease, true
+}
+
 func rawUDPWire(fromPort, toPort uint16, protocol uint8, payload []byte) ([]byte, *pool.Lease, bool) {
 	const fixed = "FROM_PORT=\nTO_PORT=\nPROTOCOL=\n\n"
 	headerLen := len(fixed) + decimalLen(uint64(fromPort)) + decimalLen(uint64(toPort)) + decimalLen(uint64(protocol))
@@ -361,6 +596,29 @@ func datagramReceivedHeader(source string, fromPort, toPort uint16, payloadLen i
 	header, _ := lease.Bytes(size)
 	offset := copy(header, prefix)
 	offset += copy(header[offset:], source)
+	offset += copy(header[offset:], " FROM_PORT=")
+	offset = appendDecimal(header, offset, uint64(fromPort))
+	offset += copy(header[offset:], " TO_PORT=")
+	offset = appendDecimal(header, offset, uint64(toPort))
+	offset += copy(header[offset:], " SIZE=")
+	offset = appendDecimal(header, offset, uint64(payloadLen))
+	header[offset] = '\n'
+	return header, lease, true
+}
+
+func datagramReceivedHeaderRaw(sourceRaw []byte, fromPort, toPort uint16, payloadLen int) ([]byte, *pool.Lease, bool) {
+	const prefix = "DATAGRAM RECEIVED DESTINATION="
+	const fixed = " FROM_PORT= TO_PORT= SIZE=\n"
+	encodedLen := i2pBase64Std.EncodedLen(len(sourceRaw))
+	size := len(prefix) + encodedLen + len(fixed) + decimalLen(uint64(fromPort)) + decimalLen(uint64(toPort)) + decimalLen(uint64(payloadLen))
+	lease, ok := pool.AcquireLease(size)
+	if !ok {
+		return nil, nil, false
+	}
+	header, _ := lease.Bytes(size)
+	offset := copy(header, prefix)
+	i2pBase64Std.Encode(header[offset:offset+encodedLen], sourceRaw)
+	offset += encodedLen
 	offset += copy(header[offset:], " FROM_PORT=")
 	offset = appendDecimal(header, offset, uint64(fromPort))
 	offset += copy(header[offset:], " TO_PORT=")

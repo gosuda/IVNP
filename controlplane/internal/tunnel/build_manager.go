@@ -12,6 +12,7 @@ import (
 	"hash"
 	"io"
 	"log/slog"
+	"math"
 	goruntime "runtime"
 	"slices"
 	"strconv"
@@ -22,6 +23,7 @@ import (
 	"gosuda.org/ivnp/cryptography"
 	"gosuda.org/ivnp/dataplane"
 	"gosuda.org/ivnp/foundation"
+	"gosuda.org/ivnp/internal/pool"
 	"gosuda.org/ivnp/observability"
 )
 
@@ -191,12 +193,30 @@ type synchronizedReader struct {
 	mu sync.Mutex
 	// +checklocks:mu
 	reader io.Reader
+	// +checklocks:mu
+	scratch [256]byte
 }
 
 func (r *synchronizedReader) Read(dst []byte) (int, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.reader.Read(dst)
+}
+
+func (r *synchronizedReader) readFull(dst []byte) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for len(dst) > 0 {
+		n := min(len(dst), len(r.scratch))
+		if _, err := io.ReadFull(r.reader, r.scratch[:n]); err != nil {
+			clear(r.scratch[:n])
+			return err
+		}
+		copy(dst[:n], r.scratch[:n])
+		clear(r.scratch[:n])
+		dst = dst[n:]
+	}
+	return nil
 }
 
 // BuildScheduleFunc schedules one bounded build-deadline callback and returns
@@ -210,41 +230,44 @@ type BuildScheduleFunc func(time.Duration, func()) func()
 // Lock order: lifecycleMu -> mu -> {creatorBudget.mu, pool.mu}.
 type BuildManager struct {
 	runtime     dataplane.TunnelCircuitRuntime
-	pool        *Pool
 	sender      dataplane.TunnelSender
 	replyKeys   dataplane.GarlicReplyKeyRegistryContract
 	replySender BuildReplySender
-	local       foundation.Hash
+	// +checklocks:lifecycleMu
+	random io.Reader
+	ctx    context.Context
+	pool   *Pool
 	// +checklocks:lifecycleMu
 	staticPrivateKey *ecdh.PrivateKey
 	// +checklocks:lifecycleMu
-	legacyPrivate cryptography.ElGamalPrivateKey
-	// +checklocks:lifecycleMu
-	legacyEnabled   bool
+	staticKey       *cryptography.X25519PrivateKey
 	admit           BuildAdmission
 	bandwidth       BuildBandwidth
 	staticKeyLookup BuildStaticKeyLookup
 	localDelivery   func(foundation.I2NPMessage) error
 	now             func() uint64
-	// +checklocks:lifecycleMu
-	random              io.Reader
-	profiles            *PeerProfiles
-	maxPending          int
-	maxParticipating    int
-	dropRejectedTransit bool
-	logger              *slog.Logger
-	metrics             *observability.Registry
-	onBuildEvent        func()
-	schedule            BuildScheduleFunc
-	creatorBudget       *CreatorBudget
-	stats               *BuildStatistics
+	profiles        *PeerProfiles
+	logger          *slog.Logger
+	metrics         *observability.Registry
+	onBuildEvent    func()
+	schedule        BuildScheduleFunc
+	deadlineFire    func()
+	creatorBudget   *CreatorBudget
+	stats           *BuildStatistics
+	cancel          context.CancelFunc
+	// +checklocks:mu
+	deadlineTimer *time.Timer
+	// +checklocks:mu
+	deadlineAt uint64
+	// +checklocks:mu
+	deadlineGen uint64
+	// +checklocks:mu
+	deadlineArmed     bool
+	deadlineActiveGen atomic.Uint64
 	// +checklocks:mu
 	creators map[*creatorAttempt]struct{}
 	// +checklocks:mu
 	claims map[*creatorClaim]struct{}
-
-	lifecycleMu sync.RWMutex
-	mu          sync.Mutex
 	// +checklocks:mu
 	pending map[uint32]*pendingOutboundBuild
 	// +checklocks:mu
@@ -261,16 +284,25 @@ type BuildManager struct {
 	transitSources map[foundation.Hash]int
 	// +checklocks:mu
 	participating map[uint32]uint64
-	// +checklocks:mu
-	draining bool
+
+	maxPending       int
+	maxParticipating int
 	// +checklocks:mu
 	transitSweepAt uint64
+	lifecycleMu    sync.RWMutex
+	mu             sync.Mutex
+	local          foundation.Hash
+	// +checklocks:lifecycleMu
+	legacyPrivate cryptography.ElGamalPrivateKey
+	// +checklocks:lifecycleMu
+	legacyEnabled       bool
+	dropRejectedTransit bool
+	// +checklocks:mu
+	draining bool
 	// +checklocks:mu
 	// +checklocks:lifecycleMu
 	// +checklocksreadany
 	released bool
-	ctx      context.Context
-	cancel   context.CancelFunc
 }
 
 type transitReplayRecord struct {
@@ -285,11 +317,17 @@ type pendingOutboundBuild struct {
 	replyID        uint32
 	replyTag       [8]byte
 	recordCount    uint8
+	hopCount       uint8
 	startedAt      uint64
 	sentAt         atomic.Uint64
 	deadline       uint64
 	timedOut       bool
+	pooled         bool
 	cancelDeadline func()
+
+	keyStorage      [foundation.I2NPMaxVariableBuildRecords]ShortBuildKeys
+	positionStorage [foundation.I2NPMaxVariableBuildRecords]uint8
+	hopStorage      [foundation.I2NPMaxVariableBuildRecords]ShortBuildHop
 }
 
 type pendingInboundBuild struct {
@@ -298,12 +336,107 @@ type pendingInboundBuild struct {
 	positions      []uint8
 	replyID        uint32
 	recordCount    uint8
+	hopCount       uint8
 	fakePosition   uint8
 	fakeHash       [32]byte
 	startedAt      uint64
 	sentAt         atomic.Uint64
 	deadline       uint64
+	pooled         bool
 	cancelDeadline func()
+
+	keyStorage      [foundation.I2NPMaxVariableBuildRecords]ShortBuildKeys
+	positionStorage [foundation.I2NPMaxVariableBuildRecords]uint8
+	hopStorage      [foundation.I2NPMaxVariableBuildRecords]ShortBuildHop
+}
+
+var (
+	pendingOutboundPool = sync.Pool{
+		New: func() any {
+			return &pendingOutboundBuild{pooled: true}
+		},
+	}
+	pendingInboundPool = sync.Pool{
+		New: func() any {
+			return &pendingInboundBuild{pooled: true}
+		},
+	}
+)
+
+func acquirePendingOutbound() *pendingOutboundBuild {
+	p := pendingOutboundPool.Get().(*pendingOutboundBuild)
+	p.pooled = true
+	return p
+}
+
+func releasePendingOutbound(p *pendingOutboundBuild) {
+	if p == nil {
+		return
+	}
+	clearBuildKeys(p.keys)
+	clear(p.keyStorage[:])
+	clear(p.positions)
+	clear(p.positionStorage[:])
+	clear(p.hopStorage[:])
+	clear(p.replyTag[:])
+	p.build.attempt = nil
+	p.cancelDeadline = nil
+	if !p.pooled {
+		return
+	}
+	*p = pendingOutboundBuild{pooled: true}
+	pendingOutboundPool.Put(p)
+}
+
+func acquirePendingInbound() *pendingInboundBuild {
+	p := pendingInboundPool.Get().(*pendingInboundBuild)
+	p.pooled = true
+	return p
+}
+
+func releasePendingInbound(p *pendingInboundBuild) {
+	if p == nil {
+		return
+	}
+	clearBuildKeys(p.keys)
+	clear(p.keyStorage[:])
+	clear(p.positions)
+	clear(p.positionStorage[:])
+	clear(p.hopStorage[:])
+	clear(p.fakeHash[:])
+	p.build.attempt = nil
+	p.cancelDeadline = nil
+	if !p.pooled {
+		return
+	}
+	*p = pendingInboundBuild{pooled: true}
+	pendingInboundPool.Put(p)
+}
+
+type expiredBuildSummary struct {
+	replyID       uint32
+	replyRouter   foundation.Hash
+	replyTunnelID uint32
+	hopCount      uint8
+	hops          [foundation.I2NPMaxVariableBuildRecords]foundation.Hash
+}
+
+func summarizeShortHops(hops []ShortBuildHop) (uint8, [foundation.I2NPMaxVariableBuildRecords]foundation.Hash) {
+	var out [foundation.I2NPMaxVariableBuildRecords]foundation.Hash
+	n := min(len(hops), len(out))
+	for index := range n {
+		out[index] = hops[index].Router
+	}
+	return uint8(n), out
+}
+
+func summarizeVariableHops(hops []VariableBuildHop) (uint8, [foundation.I2NPMaxVariableBuildRecords]foundation.Hash) {
+	var out [foundation.I2NPMaxVariableBuildRecords]foundation.Hash
+	n := min(len(hops), len(out))
+	for index := range n {
+		out[index] = hops[index].Router
+	}
+	return uint8(n), out
 }
 
 type pendingVariableBuild struct {
@@ -391,22 +524,23 @@ func NewBuildManager(config BuildManagerConfig) (*BuildManager, error) {
 	if config.MaxParticipating <= 0 {
 		config.MaxParticipating = defaultMaxParticipating
 	}
-	if config.Schedule == nil {
-		config.Schedule = func(delay time.Duration, callback func()) func() {
-			timer := time.AfterFunc(delay, callback)
-			return func() { timer.Stop() }
-		}
-	}
 	if config.CreatorBudget == nil {
 		config.CreatorBudget = NewCreatorBudget(config.MaxPending, 1)
 	}
 	if config.Stats == nil {
 		config.Stats = NewBuildStatistics()
 	}
-	var staticPrivateKey *ecdh.PrivateKey
+	var (
+		staticPrivateKey *ecdh.PrivateKey
+		staticKey        *cryptography.X25519PrivateKey
+	)
 	if len(config.StaticPrivate) != 0 {
 		var err error
 		staticPrivateKey, err = ecdh.X25519().NewPrivateKey(config.StaticPrivate)
+		if err != nil {
+			return nil, ErrBuildConfig
+		}
+		staticKey, err = cryptography.NewX25519PrivateKey(config.StaticPrivate)
 		if err != nil {
 			return nil, ErrBuildConfig
 		}
@@ -424,7 +558,7 @@ func NewBuildManager(config BuildManagerConfig) (*BuildManager, error) {
 		profiles:        config.Profiles,
 		maxPending:      config.MaxPending, pending: make(map[uint32]*pendingOutboundBuild),
 		pendingInbound: make(map[uint32]*pendingInboundBuild), pendingVariable: make(map[uint32]*pendingVariableBuild), recent: make(map[uint32]recentCreatorBuild),
-		transit: make(map[uint32]uint64), transitRecords: make(map[[32]byte]transitReplayRecord), staticPrivateKey: staticPrivateKey,
+		transit: make(map[uint32]uint64), transitRecords: make(map[[32]byte]transitReplayRecord), staticPrivateKey: staticPrivateKey, staticKey: staticKey,
 		logger: config.Logger, metrics: config.Metrics, onBuildEvent: config.OnBuildEvent, schedule: config.Schedule,
 		ctx: lifecycle, cancel: cancel,
 		creatorBudget: config.CreatorBudget, creators: make(map[*creatorAttempt]struct{}), claims: make(map[*creatorClaim]struct{}),
@@ -432,12 +566,17 @@ func NewBuildManager(config BuildManagerConfig) (*BuildManager, error) {
 		maxParticipating:    config.MaxParticipating,
 		dropRejectedTransit: config.DropRejectedTransit,
 	}
+	manager.deadlineFire = manager.handleDeadlineTimer
 	if len(config.LegacyPrivate) != 0 {
 		copy(manager.legacyPrivate[:], config.LegacyPrivate)
 		manager.legacyEnabled = true
 	}
 	if !manager.creatorBudget.register(manager) {
 		cancel()
+		if manager.staticKey != nil {
+			manager.staticKey.ReleaseSensitive()
+			manager.staticKey = nil
+		}
 		return nil, ErrBuildConfig
 	}
 	return manager, nil
@@ -462,6 +601,14 @@ func (m *BuildManager) ReleaseSensitive() {
 		return
 	}
 	m.released = true
+	if m.deadlineTimer != nil {
+		m.deadlineTimer.Stop()
+		m.deadlineTimer = nil
+	}
+	m.deadlineArmed = false
+	m.deadlineAt = 0
+	m.deadlineGen++
+	m.deadlineActiveGen.Store(m.deadlineGen)
 	for attempt := range m.creators {
 		m.finishCreatorLocked(attempt)
 	}
@@ -471,10 +618,8 @@ func (m *BuildManager) ReleaseSensitive() {
 		if pending.replyTag != ([8]byte{}) {
 			m.replyKeys.RemoveGarlicReplyKey(pending.replyTag)
 		}
-		clear(pending.keys)
-		clear(pending.positions)
-		clear(pending.replyTag[:])
 		cancelBuildDeadline(pending.cancelDeadline)
+		releasePendingOutbound(pending)
 		delete(m.pending, id)
 	}
 	for id, recent := range m.recent {
@@ -483,10 +628,8 @@ func (m *BuildManager) ReleaseSensitive() {
 		delete(m.recent, id)
 	}
 	for id, pending := range m.pendingInbound {
-		clear(pending.keys)
-		clear(pending.positions)
-		clear(pending.fakeHash[:])
 		cancelBuildDeadline(pending.cancelDeadline)
+		releasePendingInbound(pending)
 		delete(m.pendingInbound, id)
 	}
 	for id, pending := range m.pendingVariable {
@@ -500,6 +643,10 @@ func (m *BuildManager) ReleaseSensitive() {
 	clear(m.transitSources)
 	clear(m.participating)
 	m.staticPrivateKey = nil
+	if m.staticKey != nil {
+		m.staticKey.ReleaseSensitive()
+		m.staticKey = nil
+	}
 	clear(m.legacyPrivate[:])
 	m.legacyEnabled = false
 	m.random = nil
@@ -511,17 +658,13 @@ func (m *BuildManager) clearRecentCreatorBuild(recent recentCreatorBuild) {
 		if pending.replyTag != ([8]byte{}) {
 			m.replyKeys.RemoveGarlicReplyKey(pending.replyTag)
 		}
-		clearBuildKeys(pending.keys)
-		clear(pending.positions)
-		clear(pending.replyTag[:])
 		cancelBuildDeadline(pending.cancelDeadline)
+		releasePendingOutbound(pending)
 		return
 	}
 	if pending := recent.inbound; pending != nil {
-		clearBuildKeys(pending.keys)
-		clear(pending.positions)
-		clear(pending.fakeHash[:])
 		cancelBuildDeadline(pending.cancelDeadline)
+		releasePendingInbound(pending)
 		return
 	}
 	if pending := recent.variable; pending != nil {
@@ -567,17 +710,17 @@ func (m *BuildManager) StartOutbound(ctx context.Context, build OutboundBuild) (
 	if m.isReleased() {
 		return 0, ErrBuildConfig
 	}
-	if ctx == nil {
-		ctx = context.
-			Background()
+	if ctx == nil || ctx == context.Background() || ctx == context.TODO() {
+		ctx = m.ctx
+	} else {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithCancel(ctx)
+		stop := context.AfterFunc(m.ctx, cancel)
+		defer func() {
+			stop()
+			cancel()
+		}()
 	}
-
-	ctx, cancel := context.WithCancel(ctx)
-	stop := context.AfterFunc(m.ctx, cancel)
-	defer func() {
-		stop()
-		cancel()
-	}()
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
@@ -665,20 +808,38 @@ func (m *BuildManager) StartOutbound(ctx context.Context, build OutboundBuild) (
 		}
 		messageIDs[index] = id
 	}
-	recordCount := max(4, len(build.Hops))
-	positions, err := m.randomPositions(len(build.Hops), recordCount)
-	if err != nil {
+	hopCount := len(build.Hops)
+	recordCount := max(4, hopCount)
+	pending := acquirePendingOutbound()
+	installedInMap := false
+	defer func() {
+		if !installedInMap {
+			releasePendingOutbound(pending)
+		}
+	}()
+	pending.hopCount = uint8(hopCount)
+	pending.keys = pending.keyStorage[:hopCount]
+	pending.positions = pending.positionStorage[:hopCount]
+	if err := m.randomPositionsInto(pending.positions, recordCount); err != nil {
 		return 0, err
 	}
-	payload := make([]byte, 1+recordCount*ShortBuildRecordSize)
+	payloadLen := 1 + recordCount*ShortBuildRecordSize
+	payloadLease, ok := pool.AcquireLease(payloadLen)
+	if !ok {
+		return 0, ErrBuildConfig
+	}
+	defer payloadLease.ReleaseSensitive()
+	payload, ok := payloadLease.Bytes(payloadLen)
+	if !ok {
+		return 0, ErrBuildConfig
+	}
 	payload[0] = byte(recordCount)
-	if _, err = io.ReadFull(m.random, payload[1:]); err != nil {
+	if _, err := io.ReadFull(m.random, payload[1:]); err != nil {
 		return 0, err
 	}
-	keys := make([]ShortBuildKeys, len(build.Hops))
 	for index, hop := range build.Hops {
 		nextRouter, nextTunnel := build.ReplyRouter, build.ReplyTunnelID
-		if index+1 < len(build.Hops) {
+		if index+1 < hopCount {
 			nextRouter = build.Hops[index+1].Router
 			nextTunnel = build.Hops[index+1].ReceiveTunnelID
 		}
@@ -686,7 +847,7 @@ func (m *BuildManager) StartOutbound(ctx context.Context, build OutboundBuild) (
 			ReceiveTunnelID: hop.ReceiveTunnelID,
 			NextTunnelID:    nextTunnel,
 			NextRouter:      nextRouter,
-			Endpoint:        index+1 == len(build.Hops),
+			Endpoint:        index+1 == hopCount,
 			RequestMinutes:  uint32(now / 60_000),
 			LifetimeSeconds: shortBuildLifetime,
 			NextMessageID:   messageIDs[index+1],
@@ -694,23 +855,20 @@ func (m *BuildManager) StartOutbound(ctx context.Context, build OutboundBuild) (
 		var plaintext [ShortBuildRequestPlainSize]byte
 		options, optionsErr := marshalShortBuildOptions(hop.Options)
 		if optionsErr != nil {
-			clearBuildKeys(keys)
 			return 0, optionsErr
 		}
-		if err = marshalShortBuildRequest(plaintext[:], request, options, m.random); err != nil {
-			clearBuildKeys(keys)
+		if err := marshalShortBuildRequest(plaintext[:], request, options, m.random); err != nil {
 			return 0, err
 		}
-		offset := 1 + int(positions[index])*ShortBuildRecordSize
-		keys[index], err = encryptShortBuildRequest(payload[offset:offset+ShortBuildRecordSize], hop.Router, hop.StaticKey[:], plaintext[:], m.random)
+		offset := 1 + int(pending.positions[index])*ShortBuildRecordSize
+		var err error
+		pending.keys[index], err = encryptShortBuildRequest(payload[offset:offset+ShortBuildRecordSize], hop.Router, hop.StaticKey[:], plaintext[:], m.random)
 		clear(plaintext[:])
 		if err != nil {
-			clearBuildKeys(keys)
 			return 0, err
 		}
 	}
-	if err = PreprocessShortBuildRecords(payload[1:], keys, positions); err != nil {
-		clearBuildKeys(keys)
+	if err := PreprocessShortBuildRecords(payload[1:], pending.keys, pending.positions); err != nil {
 		return 0, err
 	}
 	deadlineRand := m.random
@@ -726,28 +884,33 @@ func (m *BuildManager) StartOutbound(ctx context.Context, build OutboundBuild) (
 	}
 	messageDeadline, err := randomizedBuildMessageDeadline(now, deadlineRand)
 	if err != nil {
-		clearBuildKeys(keys)
 		return 0, err
 	}
 
 	replyID := messageIDs[len(messageIDs)-1]
-	endpointKeys := keys[len(keys)-1]
+	endpointKeys := pending.keys[hopCount-1]
 	if !endpointKeys.HasGarlicKeys {
-		clearBuildKeys(keys)
 		return 0, ErrBuildConfig
 	}
-	pending := &pendingOutboundBuild{
-		build: cloneOutboundBuild(build), keys: keys, positions: positions, replyID: replyID, replyTag: endpointKeys.GarlicTag,
-		recordCount: uint8(recordCount), startedAt: now, deadline: build.ExpiresAt,
-	}
+	pending.build = build
+	pending.build.Hops = pending.hopStorage[:hopCount]
+	copy(pending.build.Hops, build.Hops)
+	pending.replyID = replyID
+	pending.replyTag = endpointKeys.GarlicTag
+	pending.recordCount = uint8(recordCount)
+	pending.startedAt = now
+	pending.sentAt.Store(0)
+	pending.deadline = build.ExpiresAt
+	pending.timedOut = false
+	pending.cancelDeadline = nil
+
 	m.mu.Lock()
 	if m.replyIDInUseLocked(replyID) {
 		m.mu.Unlock()
-		cancelBuildDeadline(pending.cancelDeadline)
-		clearBuildKeys(keys)
 		return 0, ErrBuildPending
 	}
 	m.pending[replyID] = pending
+	installedInMap = true
 	transferred = true
 	m.mu.Unlock()
 	replyKeyExpiresAt := saturatingDeadline(now, 2*buildMessageLifetime)
@@ -763,7 +926,7 @@ func (m *BuildManager) StartOutbound(ctx context.Context, build OutboundBuild) (
 	}
 	if m.logger != nil {
 		ownerKind, owner := m.logOwner()
-		m.logger.Info("tunnel build reply stage", "stage", "creator_registered", "owner_kind", ownerKind, "owner", owner, "direction", "outbound", "reply_id", replyID, "reply_router", foundation.EncodeI2PBase64(build.ReplyRouter[:]), "reply_tunnel_id", build.ReplyTunnelID, "hop_count", len(build.Hops), "peers", buildPeerDiagnostics(build.Hops))
+		m.logger.Info("tunnel build reply stage", "stage", "creator_registered", "owner_kind", ownerKind, "owner", owner, "direction", "outbound", "reply_id", replyID, "reply_router", foundation.EncodeI2PBase64(build.ReplyRouter[:]), "reply_tunnel_id", build.ReplyTunnelID, "hop_count", hopCount, "peers", buildPeerDiagnostics(build.Hops))
 	}
 	message := foundation.I2NPMessage{Header: foundation.I2NPHeader{Type: foundation.I2NPShortTunnelBuild, ID: messageIDs[0], Expiration: messageDeadline}, Payload: payload}
 	if err = m.sender.Send(ctx, build.Hops[0].Router, message); err != nil {
@@ -784,11 +947,11 @@ func (m *BuildManager) StartOutbound(ctx context.Context, build OutboundBuild) (
 		m.scheduleBuildRetry()
 		return 0, err
 	}
-	pending.sentAt.Store(m.now())
+	sentAt := m.now()
 	if m.profiles != nil {
-		m.profiles.RecordTransportSuccess(build.Hops[0].Router, m.now())
+		m.profiles.RecordTransportSuccess(build.Hops[0].Router, sentAt)
 	}
-	m.armOutboundDeadline(replyID)
+	m.armOutboundDeadline(replyID, sentAt)
 	return replyID, nil
 }
 
@@ -802,16 +965,17 @@ func (m *BuildManager) StartInbound(ctx context.Context, build InboundBuild) (ui
 	if m.isReleased() {
 		return 0, ErrBuildConfig
 	}
-	if ctx == nil {
-		ctx = context.Background()
+	if ctx == nil || ctx == context.Background() || ctx == context.TODO() {
+		ctx = m.ctx
+	} else {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithCancel(ctx)
+		stop := context.AfterFunc(m.ctx, cancel)
+		defer func() {
+			stop()
+			cancel()
+		}()
 	}
-
-	ctx, cancel := context.WithCancel(ctx)
-	stop := context.AfterFunc(m.ctx, cancel)
-	defer func() {
-		stop()
-		cancel()
-	}()
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
@@ -916,8 +1080,9 @@ func (m *BuildManager) StartInbound(ctx context.Context, build InboundBuild) (ui
 			return 0, err
 		}
 	}
+	hopCount := len(build.Hops)
 	var messageIDStorage [foundation.I2NPMaxVariableBuildRecords + 1]uint32
-	messageIDs := messageIDStorage[:len(build.Hops)+1]
+	messageIDs := messageIDStorage[:hopCount+1]
 	for index := range messageIDs {
 		id, err := m.uniqueMessageID(messageIDs[:index])
 		if err != nil {
@@ -925,33 +1090,65 @@ func (m *BuildManager) StartInbound(ctx context.Context, build InboundBuild) (ui
 		}
 		messageIDs[index] = id
 	}
-	recordCount := max(4, len(build.Hops)+1)
-	allPositions, err := m.randomPositions(len(build.Hops)+1, recordCount)
-	if err != nil {
+	recordCount := max(4, hopCount+1)
+	var allPositions [foundation.I2NPMaxVariableBuildRecords]uint8
+	if err := m.randomPositionsInto(allPositions[:hopCount+1], recordCount); err != nil {
 		return 0, err
 	}
-	positions := allPositions[:len(build.Hops)]
-	fakePosition := allPositions[len(build.Hops)]
-	payload := make([]byte, 1+recordCount*ShortBuildRecordSize)
+	pending := acquirePendingInbound()
+	installedInMap := false
+	defer func() {
+		if !installedInMap {
+			releasePendingInbound(pending)
+		}
+	}()
+	pending.hopCount = uint8(hopCount)
+	pending.keys = pending.keyStorage[:hopCount]
+	pending.positions = pending.positionStorage[:hopCount]
+	copy(pending.positions, allPositions[:hopCount])
+	fakePosition := allPositions[hopCount]
+
+	payloadLen := 1 + recordCount*ShortBuildRecordSize
+	payloadLease, ok := pool.AcquireLease(payloadLen)
+	if !ok {
+		return 0, ErrBuildConfig
+	}
+	defer payloadLease.ReleaseSensitive()
+	payload, ok := payloadLease.Bytes(payloadLen)
+	if !ok {
+		return 0, ErrBuildConfig
+	}
 	payload[0] = byte(recordCount)
-	if _, err = io.ReadFull(m.random, payload[1:]); err != nil {
+	if _, err := io.ReadFull(m.random, payload[1:]); err != nil {
 		return 0, err
 	}
 	fakeOffset := 1 + int(fakePosition)*ShortBuildRecordSize
 	fakeRecord := payload[fakeOffset : fakeOffset+ShortBuildRecordSize]
 	copy(fakeRecord[:shortBuildPeerSize], m.local[:shortBuildPeerSize])
-	fakePrivate, err := ecdh.X25519().GenerateKey(m.random)
+	var fakeScalar [shortBuildEphemeralSize]byte
+	if err := readRandomBytes(m.random, fakeScalar[:]); err != nil {
+		clear(fakeScalar[:])
+		return 0, err
+	}
+	var fakePrivate cryptography.X25519PrivateKey
+	err := cryptography.InitX25519PrivateKey(&fakePrivate, fakeScalar[:])
+	clear(fakeScalar[:])
 	if err != nil {
 		return 0, err
 	}
-	copy(fakeRecord[shortBuildPeerSize:shortBuildCipherOffset], fakePrivate.PublicKey().Bytes())
+	var fakePublic [shortBuildEphemeralSize]byte
+	err = fakePrivate.PublicKey(&fakePublic)
+	fakePrivate.ReleaseSensitive()
+	if err != nil {
+		return 0, err
+	}
+	copy(fakeRecord[shortBuildPeerSize:shortBuildCipherOffset], fakePublic[:])
 	var originalFake [ShortBuildRecordSize]byte
 	copy(originalFake[:], fakeRecord)
 	fakeHash := sha256.Sum256(originalFake[:])
-	keys := make([]ShortBuildKeys, len(build.Hops))
 	for index, hop := range build.Hops {
 		nextRouter, nextTunnel := m.local, build.CircuitID
-		if index+1 < len(build.Hops) {
+		if index+1 < hopCount {
 			nextRouter, nextTunnel = build.Hops[index+1].Router, build.Hops[index+1].ReceiveTunnelID
 		}
 		request := ShortBuildRequest{
@@ -966,46 +1163,52 @@ func (m *BuildManager) StartInbound(ctx context.Context, build InboundBuild) (ui
 		var plaintext [ShortBuildRequestPlainSize]byte
 		options, optionsErr := marshalShortBuildOptions(hop.Options)
 		if optionsErr != nil {
-			clearBuildKeys(keys)
+			clear(originalFake[:])
 			return 0, optionsErr
 		}
 		if err = marshalShortBuildRequest(plaintext[:], request, options, m.random); err != nil {
-			clearBuildKeys(keys)
+			clear(originalFake[:])
 			return 0, err
 		}
-		offset := 1 + int(positions[index])*ShortBuildRecordSize
-		keys[index], err = encryptShortBuildRequest(payload[offset:offset+ShortBuildRecordSize], hop.Router, hop.StaticKey[:], plaintext[:], m.random)
+		offset := 1 + int(pending.positions[index])*ShortBuildRecordSize
+		pending.keys[index], err = encryptShortBuildRequest(payload[offset:offset+ShortBuildRecordSize], hop.Router, hop.StaticKey[:], plaintext[:], m.random)
 		clear(plaintext[:])
 		if err != nil {
-			clearBuildKeys(keys)
+			clear(originalFake[:])
 			return 0, err
 		}
 	}
-	if err = PreprocessShortBuildRecords(payload[1:], keys, positions); err != nil {
-		clearBuildKeys(keys)
+	if err = PreprocessShortBuildRecords(payload[1:], pending.keys, pending.positions); err != nil {
+		clear(originalFake[:])
 		return 0, err
 	}
-	for _, key := range keys[:len(keys)-1] {
+	for _, key := range pending.keys[:hopCount-1] {
 		if err = TransformShortBuildRecord(fakeRecord, fakeRecord, key.ReplyKey, fakePosition); err != nil {
-			clearBuildKeys(keys)
+			clear(originalFake[:])
 			return 0, err
 		}
 	}
 	clear(originalFake[:])
 	replyID := messageIDs[len(messageIDs)-1]
-	pending := &pendingInboundBuild{
-		build: cloneInboundBuild(build), keys: keys, positions: positions, replyID: replyID,
-		recordCount: uint8(recordCount), fakePosition: fakePosition, fakeHash: fakeHash,
-		startedAt: now, deadline: build.ExpiresAt,
-	}
+	pending.build = build
+	pending.build.Hops = pending.hopStorage[:hopCount]
+	copy(pending.build.Hops, build.Hops)
+	pending.replyID = replyID
+	pending.recordCount = uint8(recordCount)
+	pending.fakePosition = fakePosition
+	pending.fakeHash = fakeHash
+	pending.startedAt = now
+	pending.sentAt.Store(0)
+	pending.deadline = build.ExpiresAt
+	pending.cancelDeadline = nil
+
 	m.mu.Lock()
 	if m.replyIDInUseLocked(replyID) {
 		m.mu.Unlock()
-		cancelBuildDeadline(pending.cancelDeadline)
-		clearBuildKeys(keys)
 		return 0, ErrBuildPending
 	}
 	m.pendingInbound[replyID] = pending
+	installedInMap = true
 	transferred = true
 	m.mu.Unlock()
 	if m.metrics != nil {
@@ -1013,7 +1216,7 @@ func (m *BuildManager) StartInbound(ctx context.Context, build InboundBuild) (ui
 	}
 	if m.logger != nil {
 		ownerKind, owner := m.logOwner()
-		m.logger.Info("tunnel build send", "owner_kind", ownerKind, "owner", owner, "direction", "inbound", "reply_id", replyID, "hop_count", len(build.Hops), "peers", buildPeerDiagnostics(build.Hops), "carrier_tunnel_id", build.OutboundTunnelID)
+		m.logger.Info("tunnel build send", "owner_kind", ownerKind, "owner", owner, "direction", "inbound", "reply_id", replyID, "hop_count", hopCount, "peers", buildPeerDiagnostics(build.Hops), "carrier_tunnel_id", build.OutboundTunnelID)
 	}
 	message := foundation.I2NPMessage{Header: foundation.I2NPHeader{Type: foundation.I2NPShortTunnelBuild, ID: messageIDs[0], Expiration: now + buildMessageLifetime}, Payload: payload}
 	if build.OutboundTunnelID == 0 {
@@ -1035,27 +1238,60 @@ func (m *BuildManager) StartInbound(ctx context.Context, build InboundBuild) (ui
 			m.scheduleBuildRetry()
 			return 0, err
 		}
-		pending.sentAt.Store(m.now())
+		sentAt := m.now()
 		if m.profiles != nil {
-			m.profiles.RecordTransportSuccess(build.Hops[0].Router, m.now())
+			m.profiles.RecordTransportSuccess(build.Hops[0].Router, sentAt)
 		}
-		m.armInboundDeadline(replyID)
+		m.armInboundDeadline(replyID, sentAt)
 		return replyID, nil
 	}
 	frameMessage := message
 	if carrierEndpoint != build.Hops[0].Router {
-		encrypted := make([]byte, 32+7+3+10+message.EncodedLen()+16)
+		encLen := 32 + 7 + 3 + 10 + message.EncodedLen() + 16
+		encLease, encOK := pool.AcquireLease(encLen)
+		if !encOK {
+			m.removeInboundPending(replyID)
+			return 0, ErrBuildConfig
+		}
+		defer encLease.ReleaseSensitive()
+		encrypted, encOK := encLease.Bytes(encLen)
+		if !encOK {
+			m.removeInboundPending(replyID)
+			return 0, ErrBuildConfig
+		}
 		sealed, wrapErr := dataplane.GarlicECIESSealRouterMessage(encrypted, build.Hops[0].StaticKey[:], message, now, m.random)
 		if wrapErr != nil {
 			m.removeInboundPending(replyID)
 			return 0, wrapErr
 		}
-		garlicPayload := make([]byte, 4+len(sealed))
+		garlicLen := 4 + len(sealed)
+		garlicLease, garlicOK := pool.AcquireLease(garlicLen)
+		if !garlicOK {
+			m.removeInboundPending(replyID)
+			return 0, ErrBuildConfig
+		}
+		defer garlicLease.ReleaseSensitive()
+		garlicPayload, garlicOK := garlicLease.Bytes(garlicLen)
+		if !garlicOK {
+			m.removeInboundPending(replyID)
+			return 0, ErrBuildConfig
+		}
 		binary.BigEndian.PutUint32(garlicPayload[:4], uint32(len(sealed)))
 		copy(garlicPayload[4:], sealed)
 		frameMessage = foundation.I2NPMessage{Header: foundation.I2NPHeader{Type: foundation.I2NPGarlic, ID: messageIDs[0] ^ replyID, Expiration: now + buildMessageLifetime}, Payload: garlicPayload}
 	}
-	frame := make([]byte, frameMessage.EncodedLen())
+	frameLen := frameMessage.EncodedLen()
+	frameLease, frameOK := pool.AcquireLease(frameLen)
+	if !frameOK {
+		m.removeInboundPending(replyID)
+		return 0, ErrBuildConfig
+	}
+	defer frameLease.ReleaseSensitive()
+	frame, frameOK := frameLease.Bytes(frameLen)
+	if !frameOK {
+		m.removeInboundPending(replyID)
+		return 0, ErrBuildConfig
+	}
 	if _, err = frameMessage.MarshalTo(frame); err != nil {
 		m.removeInboundPending(replyID)
 		return 0, err
@@ -1068,11 +1304,11 @@ func (m *BuildManager) StartInbound(ctx context.Context, build InboundBuild) (ui
 		m.scheduleBuildRetry()
 		return 0, err
 	}
-	pending.sentAt.Store(m.now())
+	sentAt := m.now()
 	if m.logger != nil {
 		m.logger.Debug("tunnel build sent", "direction", "inbound", "reply_id", replyID, "phase", "outbound_carrier")
 	}
-	m.armInboundDeadline(replyID)
+	m.armInboundDeadline(replyID, sentAt)
 	return replyID, nil
 }
 
@@ -1159,6 +1395,7 @@ func (m *BuildManager) handleInboundReply(message foundation.I2NPMessage) error 
 	if pending == nil {
 		return ErrBuildPending
 	}
+	defer releasePendingInbound(pending)
 	defer m.notifyBuildEvent()
 	defer pending.build.attempt.finish()
 	success := false
@@ -1172,7 +1409,6 @@ func (m *BuildManager) handleInboundReply(message foundation.I2NPMessage) error 
 			}
 		}
 	}()
-	defer clearBuildKeys(pending.keys)
 	records, err := foundation.I2NPParseBuildRecords(foundation.I2NPShortTunnelBuild, message.Payload)
 	if err != nil {
 		return err
@@ -1193,7 +1429,11 @@ func (m *BuildManager) handleInboundReply(message foundation.I2NPMessage) error 
 	if subtle.ConstantTimeCompare(actualFakeHash[:], pending.fakeHash[:]) != 1 {
 		return ErrBuildFakeRecord
 	}
-	replies := make([]byte, len(pending.keys)*ShortBuildReplyPlainSize)
+	if len(pending.keys) > foundation.I2NPMaxVariableBuildRecords {
+		return ErrShortBuildRecord
+	}
+	var replyBuf [foundation.I2NPMaxVariableBuildRecords * ShortBuildReplyPlainSize]byte
+	replies := replyBuf[:len(pending.keys)*ShortBuildReplyPlainSize]
 	defer clear(replies)
 	if err = OpenShortBuildReplies(records.Records, pending.keys, pending.positions, replies); err != nil {
 		return err
@@ -1274,7 +1514,7 @@ func (m *BuildManager) hasInboundPending(id uint32) bool {
 
 // +checklocksread:m.lifecycleMu
 func (m *BuildManager) handleTransit(ctx context.Context, source BuildSource, message foundation.I2NPMessage) (result error) {
-	if m.local == (foundation.Hash{}) || m.staticPrivateKey == nil {
+	if m.local == (foundation.Hash{}) || m.staticKey == nil {
 		return ErrBuildConfig
 	}
 	records, err := foundation.I2NPParseBuildRecords(foundation.I2NPShortTunnelBuild, message.Payload)
@@ -1301,7 +1541,7 @@ func (m *BuildManager) handleTransit(ctx context.Context, source BuildSource, me
 	}
 	record := records.Records[slot*ShortBuildRecordSize : (slot+1)*ShortBuildRecordSize]
 	replayHash := sha256.Sum256(record)
-	_, keys, err := decryptShortBuildRequestWithPrivate(plaintext[:], record, m.local, m.staticPrivateKey)
+	_, keys, err := decryptShortBuildRequestWithKey(plaintext[:], record, m.local, m.staticKey)
 	if err != nil {
 		clear(plaintext[:])
 		return err
@@ -1618,7 +1858,8 @@ func sealBuildReply(record []byte, keys ShortBuildKeys, slot uint8, random io.Re
 		}
 		optionsLen = n
 	}
-	if _, err := io.ReadFull(random, reply[optionsLen:len(reply)-1]); err != nil {
+	if err := readRandomBytes(random, reply[optionsLen:len(reply)-1]); err != nil {
+		clear(reply[:])
 		return err
 	}
 	reply[len(reply)-1] = code
@@ -1644,6 +1885,7 @@ func (m *BuildManager) HandleReply(message foundation.I2NPMessage) error {
 	if pending == nil {
 		return ErrBuildPending
 	}
+	defer releasePendingOutbound(pending)
 	if m.logger != nil {
 		ownerKind, owner := m.logOwner()
 		m.logger.Info("tunnel build reply stage", "stage", "creator_received", "owner_kind", ownerKind, "owner", owner, "direction", "outbound", "reply_id", message.Header.ID, "late", pending.timedOut)
@@ -1651,7 +1893,6 @@ func (m *BuildManager) HandleReply(message foundation.I2NPMessage) error {
 	defer m.notifyBuildEvent()
 	defer pending.build.attempt.finish()
 	m.replyKeys.RemoveGarlicReplyKey(pending.replyTag)
-	defer clearBuildKeys(pending.keys)
 	success := false
 	defer func() {
 		if !success {
@@ -1671,7 +1912,11 @@ func (m *BuildManager) HandleReply(message foundation.I2NPMessage) error {
 	if pending.deadline <= now || records.Count != pending.recordCount {
 		return ErrBuildPending
 	}
-	replies := make([]byte, len(pending.keys)*ShortBuildReplyPlainSize)
+	if len(pending.keys) > foundation.I2NPMaxVariableBuildRecords {
+		return ErrShortBuildRecord
+	}
+	var replyBuf [foundation.I2NPMaxVariableBuildRecords * ShortBuildReplyPlainSize]byte
+	replies := replyBuf[:len(pending.keys)*ShortBuildReplyPlainSize]
 	defer clear(replies)
 	if err = OpenShortBuildReplies(records.Records, pending.keys, pending.positions, replies); err != nil {
 		return err
@@ -1733,18 +1978,31 @@ func (m *BuildManager) HandleReply(message foundation.I2NPMessage) error {
 }
 
 func (m *BuildManager) Expire(nowMillis uint64) int {
+	return m.expire(nowMillis, false, 0)
+}
+
+func (m *BuildManager) expire(nowMillis uint64, fromTimer bool, firedGen uint64) int {
 	m.lifecycleMu.RLock()
 	defer m.lifecycleMu.RUnlock()
 	m.mu.Lock()
+	if m.released {
+		m.mu.Unlock()
+		return 0
+	}
+	if fromTimer && m.schedule == nil && m.deadlineGen == firedGen {
+		m.deadlineArmed = false
+	}
 	for claim := range m.claims {
 		if claim.done && claim.retire.Expires <= nowMillis {
 			delete(m.claims, claim)
 		}
 	}
-	expiredOutbound := make([]*pendingOutboundBuild, 0)
-	expiredInbound := make([]*pendingInboundBuild, 0)
-	expiredVariable := make([]*pendingVariableBuild, 0)
-	expiredRecent := make([]recentCreatorBuild, 0)
+	var (
+		expiredOutbound []expiredBuildSummary
+		expiredInbound  []expiredBuildSummary
+		expiredVariable []expiredBuildSummary
+		expiredRecent   []recentCreatorBuild
+	)
 	for id, recent := range m.recent {
 		if recent.deadline <= nowMillis {
 			delete(m.recent, id)
@@ -1757,63 +2015,93 @@ func (m *BuildManager) Expire(nowMillis uint64) int {
 			delete(m.pending, id)
 			m.timeoutCreatorLocked(pending.build.attempt)
 			pending.timedOut = true
+			hopCount, hops := summarizeShortHops(pending.build.Hops)
+			summary := expiredBuildSummary{
+				replyID:       pending.replyID,
+				replyRouter:   pending.build.ReplyRouter,
+				replyTunnelID: pending.build.ReplyTunnelID,
+				hopCount:      hopCount,
+				hops:          hops,
+			}
 			graceDeadline := saturatingDeadline(pending.deadline, buildReplyGracePeriod)
 			pending.deadline = graceDeadline
 			cancelBuildDeadline(pending.cancelDeadline)
+			pending.cancelDeadline = nil
 			recent := recentCreatorBuild{replyID: id, deadline: graceDeadline, outbound: pending}
 			if graceDeadline <= nowMillis {
 				m.finishRecentCreatorLocked(recent)
 				expiredRecent = append(expiredRecent, recent)
 			} else {
-				pending.cancelDeadline = m.scheduleBuildDeadline(nowMillis, graceDeadline)
+				if m.schedule != nil {
+					pending.cancelDeadline = m.scheduleBuildDeadline(nowMillis, graceDeadline)
+				}
 				m.recent[id] = recent
 			}
-			expiredOutbound = append(expiredOutbound, pending)
+			expiredOutbound = append(expiredOutbound, summary)
 		}
 	}
 	for id, pending := range m.pendingInbound {
 		if pending.deadline <= nowMillis {
 			delete(m.pendingInbound, id)
 			m.timeoutCreatorLocked(pending.build.attempt)
+			hopCount, hops := summarizeShortHops(pending.build.Hops)
+			summary := expiredBuildSummary{
+				replyID:  pending.replyID,
+				hopCount: hopCount,
+				hops:     hops,
+			}
 			graceDeadline := saturatingDeadline(pending.deadline, buildReplyGracePeriod)
 			pending.deadline = graceDeadline
 			cancelBuildDeadline(pending.cancelDeadline)
+			pending.cancelDeadline = nil
 			recent := recentCreatorBuild{replyID: id, deadline: graceDeadline, inbound: pending}
 			if graceDeadline <= nowMillis {
 				m.finishRecentCreatorLocked(recent)
 				expiredRecent = append(expiredRecent, recent)
 			} else {
-				pending.cancelDeadline = m.scheduleBuildDeadline(nowMillis, graceDeadline)
+				if m.schedule != nil {
+					pending.cancelDeadline = m.scheduleBuildDeadline(nowMillis, graceDeadline)
+				}
 				m.recent[id] = recent
 			}
-			expiredInbound = append(expiredInbound, pending)
+			expiredInbound = append(expiredInbound, summary)
 		}
 	}
 	for id, pending := range m.pendingVariable {
 		if pending.deadline <= nowMillis {
 			delete(m.pendingVariable, id)
 			m.timeoutCreatorLocked(pending.build.attempt)
+			hopCount, hops := summarizeVariableHops(pending.build.Hops)
+			summary := expiredBuildSummary{
+				replyID:  pending.replyID,
+				hopCount: hopCount,
+				hops:     hops,
+			}
 			graceDeadline := saturatingDeadline(pending.deadline, buildReplyGracePeriod)
 			pending.deadline = graceDeadline
 			cancelBuildDeadline(pending.cancelDeadline)
+			pending.cancelDeadline = nil
 			recent := recentCreatorBuild{replyID: id, deadline: graceDeadline, variable: pending}
 			if graceDeadline <= nowMillis {
 				m.finishRecentCreatorLocked(recent)
 				expiredRecent = append(expiredRecent, recent)
 			} else {
-				pending.cancelDeadline = m.scheduleBuildDeadline(nowMillis, graceDeadline)
+				if m.schedule != nil {
+					pending.cancelDeadline = m.scheduleBuildDeadline(nowMillis, graceDeadline)
+				}
 				m.recent[id] = recent
 			}
-			expiredVariable = append(expiredVariable, pending)
+			expiredVariable = append(expiredVariable, summary)
 		}
 	}
 	m.sweepTransitLocked(nowMillis)
+	m.resyncSharedDeadlineLocked(nowMillis)
 	m.mu.Unlock()
 
 	return m.finishExpiredBuilds(expiredOutbound, expiredInbound, expiredVariable, expiredRecent, nowMillis)
 }
 
-func (m *BuildManager) finishExpiredBuilds(expiredOutbound []*pendingOutboundBuild, expiredInbound []*pendingInboundBuild, expiredVariable []*pendingVariableBuild, expiredRecent []recentCreatorBuild, nowMillis uint64) int {
+func (m *BuildManager) finishExpiredBuilds(expiredOutbound, expiredInbound, expiredVariable []expiredBuildSummary, expiredRecent []recentCreatorBuild, nowMillis uint64) int {
 	expiredCount := len(expiredOutbound) + len(expiredInbound) + len(expiredVariable)
 	if expiredCount != 0 {
 		if m.stats != nil {
@@ -1834,24 +2122,24 @@ func (m *BuildManager) finishExpiredBuilds(expiredOutbound []*pendingOutboundBui
 		if m.logger != nil {
 			ownerKind, owner := m.logOwner()
 			m.logger.Warn("tunnel build reply timeout", "owner_kind", ownerKind, "owner", owner, "outbound", len(expiredOutbound), "inbound", len(expiredInbound), "legacy", len(expiredVariable), "now_ms", nowMillis)
-			for _, pending := range expiredOutbound {
-				m.logger.Warn("tunnel build reply stage", "stage", "creator_timeout", "owner_kind", ownerKind, "owner", owner, "direction", "outbound", "reply_id", pending.replyID, "reply_router", foundation.EncodeI2PBase64(pending.build.ReplyRouter[:]), "reply_tunnel_id", pending.build.ReplyTunnelID)
+			for _, summary := range expiredOutbound {
+				m.logger.Warn("tunnel build reply stage", "stage", "creator_timeout", "owner_kind", ownerKind, "owner", owner, "direction", "outbound", "reply_id", summary.replyID, "reply_router", foundation.EncodeI2PBase64(summary.replyRouter[:]), "reply_tunnel_id", summary.replyTunnelID)
 			}
 		}
 	}
-	for _, pending := range expiredOutbound {
-		for _, hop := range pending.build.Hops {
-			m.recordBuildPeer(hop.Router, false, 0, nowMillis)
+	for _, summary := range expiredOutbound {
+		for _, peer := range summary.hops[:summary.hopCount] {
+			m.recordBuildPeer(peer, false, 0, nowMillis)
 		}
 	}
-	for _, pending := range expiredInbound {
-		for _, hop := range pending.build.Hops {
-			m.recordBuildPeer(hop.Router, false, 0, nowMillis)
+	for _, summary := range expiredInbound {
+		for _, peer := range summary.hops[:summary.hopCount] {
+			m.recordBuildPeer(peer, false, 0, nowMillis)
 		}
 	}
-	for _, pending := range expiredVariable {
-		for _, hop := range pending.build.Hops {
-			m.recordBuildPeer(hop.Router, false, 0, nowMillis)
+	for _, summary := range expiredVariable {
+		for _, peer := range summary.hops[:summary.hopCount] {
+			m.recordBuildPeer(peer, false, 0, nowMillis)
 		}
 	}
 	for _, recent := range expiredRecent {
@@ -1913,9 +2201,9 @@ func (m *BuildManager) pendingDirectionLocked(direction Direction) int {
 }
 
 // +checklocksread:m.lifecycleMu
-func (m *BuildManager) randomPositions(hops, slots int) ([]uint8, error) {
-	if hops < 1 || hops > slots || slots > foundation.I2NPMaxVariableBuildRecords {
-		return nil, ErrBuildConfig
+func (m *BuildManager) randomPositionsInto(dst []uint8, slots int) error {
+	if len(dst) < 1 || len(dst) > slots || slots > foundation.I2NPMaxVariableBuildRecords {
+		return ErrBuildConfig
 	}
 	var shuffled [foundation.I2NPMaxVariableBuildRecords]uint8
 	for index := range slots {
@@ -1924,13 +2212,24 @@ func (m *BuildManager) randomPositions(hops, slots int) ([]uint8, error) {
 	for index := slots - 1; index > 0; index-- {
 		value, err := randomUint32(m.random)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		swap := int(value % uint32(index+1))
 		shuffled[index], shuffled[swap] = shuffled[swap], shuffled[index]
 	}
+	copy(dst, shuffled[:len(dst)])
+	return nil
+}
+
+// +checklocksread:m.lifecycleMu
+func (m *BuildManager) randomPositions(hops, slots int) ([]uint8, error) {
+	if hops < 1 || hops > slots || slots > foundation.I2NPMaxVariableBuildRecords {
+		return nil, ErrBuildConfig
+	}
 	positions := make([]uint8, hops)
-	copy(positions, shuffled[:hops])
+	if err := m.randomPositionsInto(positions, slots); err != nil {
+		return nil, err
+	}
 	return positions, nil
 }
 
@@ -1954,7 +2253,7 @@ func (m *BuildManager) uniqueMessageID(existing []uint32) (uint32, error) {
 
 func randomUint32(random io.Reader) (uint32, error) {
 	var wire [4]byte
-	if _, err := io.ReadFull(random, wire[:]); err != nil {
+	if err := readRandomBytes(random, wire[:]); err != nil {
 		return 0, err
 	}
 	return binary.BigEndian.Uint32(wire[:]), nil
@@ -2037,18 +2336,6 @@ func (m *BuildManager) validHopStaticKey(hop ShortBuildHop) bool {
 	return !ok || subtle.ConstantTimeCompare(identityKey[:], hop.StaticKey[:]) == 1
 }
 
-func cloneOutboundBuild(build OutboundBuild) OutboundBuild {
-	clone := build
-	clone.Hops = append([]ShortBuildHop(nil), build.Hops...)
-	return clone
-}
-
-func cloneInboundBuild(build InboundBuild) InboundBuild {
-	clone := build
-	clone.Hops = append([]ShortBuildHop(nil), build.Hops...)
-	return clone
-}
-
 func validateShortBuildHops(hops []ShortBuildHop) error {
 	for index, hop := range hops {
 		if hop.ReceiveTunnelID == 0 || hop.Router == (foundation.Hash{}) || hop.StaticKey == ([32]byte{}) {
@@ -2083,18 +2370,23 @@ func (m *BuildManager) takePending(id uint32) *pendingOutboundBuild {
 			delete(m.recent, id)
 		}
 	}
+	if pending != nil && m.schedule == nil {
+		m.stopSharedDeadlineIfEmptyLocked()
+	}
 	m.mu.Unlock()
 	if pending != nil {
 		cancelBuildDeadline(pending.cancelDeadline)
+		pending.cancelDeadline = nil
 	}
 	return pending
 }
+
 func (m *BuildManager) removePending(id uint32) {
 	pending := m.takePending(id)
 	if pending != nil {
 		pending.build.attempt.failPreparation()
 		m.replyKeys.RemoveGarlicReplyKey(pending.replyTag)
-		clearBuildKeys(pending.keys)
+		releasePendingOutbound(pending)
 	}
 }
 
@@ -2109,9 +2401,13 @@ func (m *BuildManager) takeInboundPending(id uint32) *pendingInboundBuild {
 			delete(m.recent, id)
 		}
 	}
+	if pending != nil && m.schedule == nil {
+		m.stopSharedDeadlineIfEmptyLocked()
+	}
 	m.mu.Unlock()
 	if pending != nil {
 		cancelBuildDeadline(pending.cancelDeadline)
+		pending.cancelDeadline = nil
 	}
 	return pending
 }
@@ -2120,7 +2416,7 @@ func (m *BuildManager) removeInboundPending(id uint32) {
 	pending := m.takeInboundPending(id)
 	if pending != nil {
 		pending.build.attempt.failPreparation()
-		clearBuildKeys(pending.keys)
+		releasePendingInbound(pending)
 	}
 }
 
@@ -2257,11 +2553,12 @@ func buildPeerDiagnostics(hops []ShortBuildHop) []string {
 }
 
 // +checklocksexclude:m.mu
-func (m *BuildManager) armOutboundDeadline(replyID uint32) {
+func (m *BuildManager) armOutboundDeadline(replyID uint32, sentAt uint64) {
 	now := m.now()
 	m.mu.Lock()
 	pending := m.pending[replyID]
 	if pending != nil {
+		pending.sentAt.Store(sentAt)
 		pending.deadline = min(pending.build.ExpiresAt, saturatingDeadline(now, buildRequestTimeout()))
 		pending.cancelDeadline = m.scheduleBuildDeadline(now, pending.deadline)
 	}
@@ -2269,25 +2566,143 @@ func (m *BuildManager) armOutboundDeadline(replyID uint32) {
 }
 
 // +checklocksexclude:m.mu
-func (m *BuildManager) armInboundDeadline(replyID uint32) {
+func (m *BuildManager) armInboundDeadline(replyID uint32, sentAt uint64) {
 	now := m.now()
 	m.mu.Lock()
 	pending := m.pendingInbound[replyID]
 	if pending != nil {
+		pending.sentAt.Store(sentAt)
 		pending.deadline = min(pending.build.ExpiresAt, saturatingDeadline(now, buildRequestTimeout()))
 		pending.cancelDeadline = m.scheduleBuildDeadline(now, pending.deadline)
 	}
 	m.mu.Unlock()
 }
 
+const maxSharedDeadlineDelayMillis = uint64(math.MaxInt64 / int64(time.Millisecond))
+
+func sharedDeadlineDelay(nowMillis, deadline uint64) time.Duration {
+	if deadline <= nowMillis {
+		return time.Millisecond
+	}
+	diff := deadline - nowMillis
+	if diff > maxSharedDeadlineDelayMillis {
+		return time.Duration(maxSharedDeadlineDelayMillis) * time.Millisecond
+	}
+	return time.Duration(diff) * time.Millisecond
+}
+
+func (m *BuildManager) handleDeadlineTimer() {
+	firedGen := m.deadlineActiveGen.Load()
+	m.expire(m.now(), true, firedGen)
+}
+
+// +checklocks:m.mu
 func (m *BuildManager) scheduleBuildDeadline(now, deadline uint64) func() {
+	if m.schedule == nil {
+		m.armSharedDeadlineLocked(now, deadline)
+		return nil
+	}
 	delay := time.Duration(0)
 	if deadline > now {
 		delay = time.Duration(deadline-now) * time.Millisecond
 	}
-	return m.schedule(delay, func() {
-		m.Expire(m.now())
-	})
+	return m.schedule(delay, m.deadlineFire)
+}
+
+// +checklocks:m.mu
+func (m *BuildManager) armSharedDeadlineLocked(now, deadline uint64) {
+	if m.released {
+		return
+	}
+	if m.deadlineArmed && deadline >= m.deadlineAt {
+		return
+	}
+	delay := sharedDeadlineDelay(now, deadline)
+	m.deadlineAt = deadline
+	m.deadlineArmed = true
+	m.deadlineGen++
+	m.deadlineActiveGen.Store(m.deadlineGen)
+	if m.deadlineTimer == nil {
+		m.deadlineTimer = time.AfterFunc(delay, m.deadlineFire)
+		return
+	}
+	m.deadlineTimer.Reset(delay)
+}
+
+// +checklocks:m.mu
+func (m *BuildManager) stopSharedDeadlineIfEmptyLocked() {
+	if len(m.pending) != 0 || len(m.pendingInbound) != 0 || len(m.pendingVariable) != 0 || len(m.recent) != 0 {
+		return
+	}
+	if m.deadlineTimer != nil && m.deadlineArmed {
+		m.deadlineTimer.Stop()
+	}
+	m.deadlineArmed = false
+	m.deadlineAt = 0
+	m.deadlineGen++
+	m.deadlineActiveGen.Store(m.deadlineGen)
+}
+
+// +checklocks:m.mu
+func (m *BuildManager) resyncSharedDeadlineLocked(nowMillis uint64) {
+	if m.schedule != nil || m.released {
+		return
+	}
+	nextDeadline, hasNext := m.earliestDeadlineLocked()
+	if !hasNext {
+		if m.deadlineTimer != nil && m.deadlineArmed {
+			m.deadlineTimer.Stop()
+		}
+		m.deadlineArmed = false
+		m.deadlineAt = 0
+		m.deadlineGen++
+		m.deadlineActiveGen.Store(m.deadlineGen)
+		return
+	}
+	if m.deadlineArmed && m.deadlineAt > nowMillis && nextDeadline >= m.deadlineAt {
+		return
+	}
+	delay := sharedDeadlineDelay(nowMillis, nextDeadline)
+	m.deadlineAt = nextDeadline
+	m.deadlineArmed = true
+	m.deadlineGen++
+	m.deadlineActiveGen.Store(m.deadlineGen)
+	if m.deadlineTimer == nil {
+		m.deadlineTimer = time.AfterFunc(delay, m.deadlineFire)
+		return
+	}
+	m.deadlineTimer.Reset(delay)
+}
+
+// +checklocks:m.mu
+func (m *BuildManager) earliestDeadlineLocked() (uint64, bool) {
+	var earliest uint64
+	found := false
+	for _, pending := range m.pending {
+		if !found || pending.deadline < earliest {
+			earliest = pending.deadline
+			found = true
+		}
+	}
+	for _, pending := range m.pendingInbound {
+		if !found || pending.deadline < earliest {
+			earliest = pending.deadline
+			found = true
+		}
+	}
+	for _, pending := range m.pendingVariable {
+		if !found || pending.deadline < earliest {
+			earliest = pending.deadline
+			found = true
+		}
+	}
+	for _, recent := range m.recent {
+		if !found || recent.deadline < earliest {
+			earliest = recent.deadline
+			found = true
+		}
+	}
+	return earliest, found
 }
 
 func (m *BuildManager) scheduleBuildRetry() {

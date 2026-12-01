@@ -1261,3 +1261,158 @@ func TestSOCKS5CloseWaitTerminatesSilentRemoteRelay(t *testing.T) {
 		}
 	})
 }
+
+func TestSOCKS5RelaysPipelinedBytesAfterDetachingReader(t *testing.T) {
+	proxy := startSOCKS5Proxy(t, pipeNetwork(func(connection net.Conn) {
+		defer connection.Close()
+		buffer := make([]byte, 4)
+		if _, err := io.ReadFull(connection, buffer); err == nil && string(buffer) == "ping" {
+			_, _ = io.WriteString(connection, "pong")
+		}
+	}), 1)
+	connection, err := net.Dial("tcp", proxy.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer connection.Close()
+	_, _ = connection.Write([]byte{5, 1, 0})
+	method := make([]byte, 2)
+	if _, err := io.ReadFull(connection, method); err != nil || method[1] != 0 {
+		t.Fatalf("SOCKS method = %v, %v", method, err)
+	}
+	request := append([]byte{5, 1, 0, 3, byte(len(testB32))}, []byte(testB32)...)
+	request = append(request, 0, 80)
+	request = append(request, []byte("ping")...)
+	_, _ = connection.Write(request)
+	reply := make([]byte, 10)
+	if _, err := io.ReadFull(connection, reply); err != nil || reply[1] != 0 {
+		t.Fatalf("SOCKS connect = %v, %v", reply, err)
+	}
+	buffer := make([]byte, 4)
+	if _, err := io.ReadFull(connection, buffer); err != nil || string(buffer) != "pong" {
+		t.Fatalf("pipelined SOCKS relay = %q, %v", buffer, err)
+	}
+}
+
+func TestHTTPProxyOutproxyConnectPreservesPipelinedServerBytes(t *testing.T) {
+	network := pipeNetwork(func(connection net.Conn) {
+		defer connection.Close()
+		if _, err := http.ReadRequest(bufio.NewReader(connection)); err != nil {
+			return
+		}
+		// Send 200 response and initial tunneled bytes in a single write so
+		// outproxyReader buffers "hello" before relayConnections starts.
+		_, _ = io.WriteString(connection, "HTTP/1.1 200 Connection Established\r\n\r\nhello")
+		buf := make([]byte, 5)
+		if _, err := io.ReadFull(connection, buf); err == nil && string(buf) == "world" {
+			_, _ = io.WriteString(connection, "!")
+		}
+	})
+	proxy, err := NewHTTPProxy(HTTPProxyConfig{
+		Network: network, Resolver: fixedDestinationResolver(testB32), ListenAddress: "127.0.0.1:0",
+		Outproxies: []string{"exit.stormycloud.i2p"}, OutproxyWarmupReady: func() bool { return false },
+		OutproxyWarmupInterval: time.Hour, OutproxyWarmupRetryInterval: time.Hour,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = proxy.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = proxy.Close()
+		_ = proxy.Wait()
+	})
+	connection, err := net.Dial("tcp", proxy.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer connection.Close()
+	_, _ = io.WriteString(connection, "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+	reader := bufio.NewReader(connection)
+	response, err := http.ReadResponse(reader, nil)
+	if err != nil || response.StatusCode != http.StatusOK {
+		t.Fatalf("outproxy CONNECT response = %v, %v", response, err)
+	}
+	first := make([]byte, 5)
+	if _, err := io.ReadFull(reader, first); err != nil || string(first) != "hello" {
+		t.Fatalf("pipelined outproxy bytes = %q, %v", first, err)
+	}
+	_, _ = io.WriteString(connection, "world")
+	bang := make([]byte, 1)
+	if _, err := io.ReadFull(reader, bang); err != nil || string(bang) != "!" {
+		t.Fatalf("subsequent outproxy byte = %q, %v", bang, err)
+	}
+}
+
+type benchSOCKS5Conn struct {
+	input []byte
+	pos   int
+}
+
+func (c *benchSOCKS5Conn) Read(p []byte) (int, error) {
+	if c.pos >= len(c.input) {
+		return 0, io.EOF
+	}
+	n := copy(p, c.input[c.pos:])
+	c.pos += n
+	return n, nil
+}
+func (*benchSOCKS5Conn) Write(p []byte) (int, error) { return len(p), nil }
+func (*benchSOCKS5Conn) Close() error                { return nil }
+func (*benchSOCKS5Conn) LocalAddr() net.Addr {
+	return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 4447}
+}
+func (*benchSOCKS5Conn) RemoteAddr() net.Addr {
+	return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 50000}
+}
+func (*benchSOCKS5Conn) SetDeadline(time.Time) error      { return nil }
+func (*benchSOCKS5Conn) SetReadDeadline(time.Time) error  { return nil }
+func (*benchSOCKS5Conn) SetWriteDeadline(time.Time) error { return nil }
+
+type benchRejectNetwork struct{}
+
+func (benchRejectNetwork) DialI2P(context.Context, string) (net.Conn, error) {
+	return nil, errTestDialFailed
+}
+func (benchRejectNetwork) ListenI2P(context.Context, string) (net.Listener, error) {
+	return nil, errTestListenNotImplemented
+}
+
+func BenchmarkSOCKS5Handshake(b *testing.B) {
+	handshake := make([]byte, 0, 3+4+1+len(testB32)+2)
+	handshake = append(handshake, 5, 1, 0)
+	handshake = append(handshake, 5, 1, 0, 3, byte(len(testB32)))
+	handshake = append(handshake, testB32...)
+	handshake = append(handshake, 0, 80)
+
+	// Reject at DialI2P so the benchmark isolates the SOCKS5 handshake parsing,
+	// reply writes, and bufio.Reader lifecycle without relay goroutines.
+	proxy, err := NewSOCKS5Proxy(SOCKS5Config{Network: benchRejectNetwork{}})
+	if err != nil {
+		b.Fatal(err)
+	}
+	conn := &benchSOCKS5Conn{input: handshake}
+
+	b.ReportAllocs()
+	for b.Loop() {
+		conn.pos = 0
+		proxy.serveConnection(conn)
+	}
+}
+
+func BenchmarkSOCKS5HandshakeInvalidCommand(b *testing.B) {
+	// Isolates pure SOCKS5 greeting + request parsing + reply without DialI2P goroutine.
+	handshake := []byte{5, 1, 0, 5, 2, 0, 3}
+	proxy, err := NewSOCKS5Proxy(SOCKS5Config{Network: benchRejectNetwork{}})
+	if err != nil {
+		b.Fatal(err)
+	}
+	conn := &benchSOCKS5Conn{input: handshake}
+
+	b.ReportAllocs()
+	for b.Loop() {
+		conn.pos = 0
+		proxy.serveConnection(conn)
+	}
+}

@@ -307,8 +307,8 @@ func xorHeaderBlock(dst, key, nonce []byte) {
 }
 
 // DataCipher owns one SSU2 data-direction AEAD and its two header keys. Its
-// methods serialize callers so the reusable nonce buffer never escapes to the
-// generic AEAD interface.
+// methods serialize callers so the reusable nonce and AAD buffers never escape
+// to the generic AEAD interface.
 type DataCipher struct {
 	// +checklocks:mu
 	aead *cryptography.ChaCha20Poly1305
@@ -319,6 +319,8 @@ type DataCipher struct {
 	mu         sync.Mutex
 	// +checklocks:mu
 	nonce [cryptography.ChaChaNonceSize]byte
+	// +checklocks:mu
+	aad [ShortHeaderLen]byte
 	// +checklocks:mu
 	released bool
 }
@@ -358,6 +360,7 @@ func (c *DataCipher) ReleaseSensitive() {
 	clear(c.headerKey1[:])
 	clear(c.headerKey2[:])
 	clear(c.nonce[:])
+	clear(c.aad[:])
 	c.released = true
 }
 
@@ -369,6 +372,24 @@ func (c *DataCipher) SealDataTo(dst []byte, header ShortHeader, plaintext []byte
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	return c.sealDataToLocked(dst, header, plaintext)
+}
+
+// SealDataToUnlocked writes an authenticated, header-protected SSU2 data packet
+// without acquiring c.mu. Callers must guarantee exclusive access to c (for
+// example by holding an enclosing directional session mutex) and must not
+// invoke ReleaseSensitive concurrently.
+//
+// +checklocksignore
+func (c *DataCipher) SealDataToUnlocked(dst []byte, header ShortHeader, plaintext []byte) ([]byte, error) {
+	if c == nil {
+		return nil, cryptography.ErrSensitiveReleased
+	}
+	return c.sealDataToLocked(dst, header, plaintext)
+}
+
+// +checklocks:c.mu
+func (c *DataCipher) sealDataToLocked(dst []byte, header ShortHeader, plaintext []byte) ([]byte, error) {
 	if c.released {
 		return nil, cryptography.ErrSensitiveReleased
 	}
@@ -396,24 +417,75 @@ func (c *DataCipher) SealDataTo(dst []byte, header ShortHeader, plaintext []byte
 	return dst[:total], nil
 }
 
-// OpenDataTo removes header protection in place, validates the short header,
-// and authenticates the encrypted data packet into dst.
+// OpenDataTo removes header protection, validates the short header, and
+// authenticates the encrypted data packet into dst without mutating packet's
+// header bytes.
 func (c *DataCipher) OpenDataTo(dst, packet []byte) (ShortHeader, []byte, error) {
 	if c == nil {
 		return ShortHeader{}, nil, cryptography.ErrSensitiveReleased
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	return c.openDataToLocked(dst, packet)
+}
+
+// OpenDataToUnlocked removes header protection, validates the short header, and
+// authenticates the encrypted data packet into dst without acquiring c.mu.
+// Callers must guarantee exclusive access to c and must not invoke
+// ReleaseSensitive concurrently.
+//
+// +checklocksignore
+func (c *DataCipher) OpenDataToUnlocked(dst, packet []byte) (ShortHeader, []byte, error) {
+	if c == nil {
+		return ShortHeader{}, nil, cryptography.ErrSensitiveReleased
+	}
+	return c.openDataToLocked(dst, packet)
+}
+
+// OpenDataToWithDestinationUnlocked authenticates and opens an SSU2 data packet
+// without acquiring c.mu, reusing a destinationID already unmasked under
+// headerKey1 so only headerKey2 requires a ChaCha20 mask block. packet's header
+// bytes are never mutated. Callers must guarantee exclusive access to c.
+//
+// +checklocksignore
+func (c *DataCipher) OpenDataToWithDestinationUnlocked(dst, packet []byte, destinationID uint64) (ShortHeader, []byte, error) {
+	if c == nil {
+		return ShortHeader{}, nil, cryptography.ErrSensitiveReleased
+	}
+	return c.openDataWithDestLocked(dst, packet, destinationID)
+}
+
+// +checklocks:c.mu
+func (c *DataCipher) openDataToLocked(dst, packet []byte) (ShortHeader, []byte, error) {
 	if c.released {
 		return ShortHeader{}, nil, cryptography.ErrSensitiveReleased
 	}
 	if len(packet) < MinPacketLen || len(packet) > MaxIPv4PacketLen {
 		return ShortHeader{}, nil, ErrPacketLength
 	}
-	if err := ProtectHeader(packet, c.headerKey1[:], c.headerKey2[:], 0); err != nil {
-		return ShortHeader{}, nil, err
+	copy(c.aad[:], packet[:ShortHeaderLen])
+	xorHeaderBlock(c.aad[:8], c.headerKey1[:], packet[len(packet)-24:len(packet)-12])
+	xorHeaderBlock(c.aad[8:16], c.headerKey2[:], packet[len(packet)-12:])
+	return c.openDataAADLocked(dst, packet)
+}
+
+// +checklocks:c.mu
+func (c *DataCipher) openDataWithDestLocked(dst, packet []byte, destinationID uint64) (ShortHeader, []byte, error) {
+	if c.released {
+		return ShortHeader{}, nil, cryptography.ErrSensitiveReleased
 	}
-	header, err := ParseShortHeader(packet[:ShortHeaderLen])
+	if len(packet) < MinPacketLen || len(packet) > MaxIPv4PacketLen {
+		return ShortHeader{}, nil, ErrPacketLength
+	}
+	binary.BigEndian.PutUint64(c.aad[:8], destinationID)
+	copy(c.aad[8:16], packet[8:16])
+	xorHeaderBlock(c.aad[8:16], c.headerKey2[:], packet[len(packet)-12:])
+	return c.openDataAADLocked(dst, packet)
+}
+
+// +checklocks:c.mu
+func (c *DataCipher) openDataAADLocked(dst, packet []byte) (ShortHeader, []byte, error) {
+	header, err := ParseShortHeader(c.aad[:])
 	if err != nil {
 		return ShortHeader{}, nil, err
 	}
@@ -422,7 +494,7 @@ func (c *DataCipher) OpenDataTo(dst, packet []byte) (ShortHeader, []byte, error)
 	}
 	clear(c.nonce[:])
 	binary.LittleEndian.PutUint64(c.nonce[4:], uint64(header.PacketNumber))
-	plain, err := c.aead.OpenTo(dst, c.nonce[:], packet[ShortHeaderLen:], packet[:ShortHeaderLen])
+	plain, err := c.aead.OpenTo(dst, c.nonce[:], packet[ShortHeaderLen:], c.aad[:])
 	if err != nil {
 		return ShortHeader{}, nil, err
 	}

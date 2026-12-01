@@ -1112,8 +1112,8 @@ func TestCalculatePackageStats(t *testing.T) {
 	}
 	var bucketTotal, bucketFFTotal int
 	for i := 0; i < 256; i++ {
-		bucketTotal += stats.BucketDistribution[i]
-		bucketFFTotal += stats.BucketFloodfill[i]
+		bucketTotal += int(stats.BucketDistribution[i])
+		bucketFFTotal += int(stats.BucketFloodfill[i])
 		if stats.BucketFloodfill[i] > stats.BucketDistribution[i] {
 			t.Fatalf("BucketFloodfill[%d] = %d exceeds BucketDistribution[%d] = %d",
 				i, stats.BucketFloodfill[i], i, stats.BucketDistribution[i])

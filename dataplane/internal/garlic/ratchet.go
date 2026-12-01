@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"sync"
+	"sync/atomic"
 
 	dataplanegarlicecies "gosuda.org/ivnp/dataplane/internal/garlic/ecies"
 	"gosuda.org/ivnp/foundation"
@@ -37,12 +38,13 @@ var (
 const ratchetTagShardCount = 64
 
 type ratchetTagShard struct {
-	mu sync.RWMutex
 	// The lowest live owner routes each tag; collisions retain the other owners.
 	// +checklocks:mu
 	routes map[dataplanegarlicecies.SessionTag]int
 	// +checklocks:mu
 	collisions map[dataplanegarlicecies.SessionTag]map[int]struct{}
+	mu         sync.RWMutex
+	_          parallelism.CacheLinePad
 }
 
 // RatchetManager coordinates sharded ECIES ratchet sessions across worker routines.
@@ -50,10 +52,15 @@ type ratchetTagShard struct {
 // Lock hierarchy: routeMu -> shards[i].mu -> tagShards[j].mu.
 // tagShards[j].mu is never held while acquiring routeMu or any shard mutex.
 type RatchetManager struct {
-	routeMu   sync.RWMutex
+	shards []*dataplanegarlicecies.RatchetManager
+	closed atomic.Bool
+	once   sync.Once
+
+	_       parallelism.CacheLinePad
+	routeMu sync.RWMutex
+	_       parallelism.CacheLinePad
+
 	tagShards [ratchetTagShardCount]ratchetTagShard
-	shards    []*dataplanegarlicecies.RatchetManager
-	once      sync.Once
 }
 
 type ratchetTagObserver struct {
@@ -305,41 +312,69 @@ func (m *RatchetManager) Stats() RatchetStats {
 }
 
 func (m *RatchetManager) Encrypt(dst []byte, peer foundation.Hash, remotePublic []byte, cryptoType uint16, payload []byte, now uint64) ([]byte, error) {
-	if m == nil {
+	if m == nil || m.closed.Load() || len(m.shards) == 0 {
 		return nil, ErrRatchetClosed
+	}
+	primary := m.naturalShardIndex(peer)
+	if len(m.shards) == 1 {
+		return m.shards[0].Encrypt(dst, peer, remotePublic, cryptoType, payload, now)
+	}
+	if packet, err := m.shards[primary].TryEncryptExisting(dst, nil, peer, payload, now); !errors.Is(err, ErrRatchetNoSession) {
+		return packet, err
 	}
 	m.routeMu.RLock()
 	defer m.routeMu.RUnlock()
+	if m.closed.Load() {
+		return nil, ErrRatchetClosed
+	}
 	_, shard := m.peerShardLocked(peer)
 	return shard.Encrypt(dst, peer, remotePublic, cryptoType, payload, now)
 }
 
 func (m *RatchetManager) EncryptWithScratch(dst, plain []byte, peer foundation.Hash, remotePublic []byte, cryptoType uint16, payload []byte, now uint64) ([]byte, error) {
-	if m == nil {
+	if m == nil || m.closed.Load() || len(m.shards) == 0 {
 		return nil, ErrRatchetClosed
+	}
+	primary := m.naturalShardIndex(peer)
+	if len(m.shards) == 1 {
+		return m.shards[0].EncryptWithScratch(dst, plain, peer, remotePublic, cryptoType, payload, now)
+	}
+	if packet, err := m.shards[primary].TryEncryptExisting(dst, plain, peer, payload, now); !errors.Is(err, ErrRatchetNoSession) {
+		return packet, err
 	}
 	m.routeMu.RLock()
 	defer m.routeMu.RUnlock()
+	if m.closed.Load() {
+		return nil, ErrRatchetClosed
+	}
 	_, shard := m.peerShardLocked(peer)
 	return shard.EncryptWithScratch(dst, plain, peer, remotePublic, cryptoType, payload, now)
 }
 
 func (m *RatchetManager) EncryptWithNewSessionPrefix(dst, plain []byte, peer foundation.Hash, remotePublic []byte, cryptoType uint16, newSessionPrefix, payload []byte, now uint64) ([]byte, bool, error) {
-	if m == nil {
+	if m == nil || m.closed.Load() || len(m.shards) == 0 {
 		return nil, false, ErrRatchetClosed
+	}
+	primary := m.naturalShardIndex(peer)
+	if len(m.shards) == 1 {
+		return m.shards[0].EncryptWithNewSessionPrefix(dst, plain, peer, remotePublic, cryptoType, newSessionPrefix, payload, now)
+	}
+	if packet, err := m.shards[primary].TryEncryptExisting(dst, plain, peer, payload, now); !errors.Is(err, ErrRatchetNoSession) {
+		return packet, false, err
 	}
 	m.routeMu.RLock()
 	defer m.routeMu.RUnlock()
+	if m.closed.Load() {
+		return nil, false, ErrRatchetClosed
+	}
 	_, shard := m.peerShardLocked(peer)
 	return shard.EncryptWithNewSessionPrefix(dst, plain, peer, remotePublic, cryptoType, newSessionPrefix, payload, now)
 }
 
 func (m *RatchetManager) EncryptUnbound(dst []byte, remotePublic []byte, cryptoType uint16, payload []byte, now uint64) ([]byte, error) {
-	if m == nil {
+	if m == nil || m.closed.Load() || len(m.shards) == 0 {
 		return nil, ErrRatchetClosed
 	}
-	m.routeMu.RLock()
-	defer m.routeMu.RUnlock()
 	index := uint64(0)
 	if len(remotePublic) >= 8 {
 		index = binary.LittleEndian.Uint64(remotePublic[:8])
@@ -347,16 +382,30 @@ func (m *RatchetManager) EncryptUnbound(dst []byte, remotePublic []byte, cryptoT
 	return m.shards[index%uint64(len(m.shards))].EncryptUnbound(dst, remotePublic, cryptoType, payload, now)
 }
 
-func (m *RatchetManager) EncryptExisting(dst []byte, peer foundation.Hash, payload []byte, options RatchetOptions, now uint64) ([]byte, error) {
-	if m == nil {
+func (m *RatchetManager) EncryptUnboundWithScratch(dst, plain, remoteStatic []byte, cryptoType uint16, payload []byte, now uint64) ([]byte, error) {
+	if m == nil || m.closed.Load() || len(m.shards) == 0 {
 		return nil, ErrRatchetClosed
+	}
+	index := uint64(0)
+	if len(remoteStatic) >= 8 {
+		index = binary.LittleEndian.Uint64(remoteStatic[:8])
+	}
+	return m.shards[index%uint64(len(m.shards))].EncryptUnboundWithScratch(dst, plain, remoteStatic, cryptoType, payload, now)
+}
+
+func (m *RatchetManager) EncryptExisting(dst []byte, peer foundation.Hash, payload []byte, options RatchetOptions, now uint64) ([]byte, error) {
+	if m == nil || m.closed.Load() || len(m.shards) == 0 {
+		return nil, ErrRatchetClosed
+	}
+	primary := m.naturalShardIndex(peer)
+	packet, err := m.shards[primary].EncryptExisting(dst, peer, payload, options, now)
+	if !errors.Is(err, ErrRatchetNoSession) || len(m.shards) == 1 {
+		return packet, err
 	}
 	m.routeMu.RLock()
 	defer m.routeMu.RUnlock()
-	primary := m.naturalShardIndex(peer)
-	packet, err := m.shards[primary].EncryptExisting(dst, peer, payload, options, now)
-	if !errors.Is(err, ErrRatchetNoSession) {
-		return packet, err
+	if m.closed.Load() {
+		return nil, ErrRatchetClosed
 	}
 	if shard, ok := m.locateOtherPeerLocked(peer, primary); ok {
 		return shard.EncryptExisting(dst, peer, payload, options, now)
@@ -365,15 +414,18 @@ func (m *RatchetManager) EncryptExisting(dst []byte, peer foundation.Hash, paylo
 }
 
 func (m *RatchetManager) EncryptExistingWithScratch(dst, plain []byte, peer foundation.Hash, payload []byte, options RatchetOptions, now uint64) ([]byte, error) {
-	if m == nil {
+	if m == nil || m.closed.Load() || len(m.shards) == 0 {
 		return nil, ErrRatchetClosed
+	}
+	primary := m.naturalShardIndex(peer)
+	packet, err := m.shards[primary].EncryptExistingWithScratch(dst, plain, peer, payload, options, now)
+	if !errors.Is(err, ErrRatchetNoSession) || len(m.shards) == 1 {
+		return packet, err
 	}
 	m.routeMu.RLock()
 	defer m.routeMu.RUnlock()
-	primary := m.naturalShardIndex(peer)
-	packet, err := m.shards[primary].EncryptExistingWithScratch(dst, plain, peer, payload, options, now)
-	if !errors.Is(err, ErrRatchetNoSession) {
-		return packet, err
+	if m.closed.Load() {
+		return nil, ErrRatchetClosed
 	}
 	if shard, ok := m.locateOtherPeerLocked(peer, primary); ok {
 		return shard.EncryptExistingWithScratch(dst, plain, peer, payload, options, now)
@@ -382,11 +434,22 @@ func (m *RatchetManager) EncryptExistingWithScratch(dst, plain []byte, peer foun
 }
 
 func (m *RatchetManager) Receive(dst, replyDst, packet []byte, now uint64) (RatchetResult, error) {
-	if m == nil || len(m.shards) == 0 {
+	if m == nil || m.closed.Load() || len(m.shards) == 0 {
 		return RatchetResult{}, ErrRatchetClosed
 	}
 	_, shard := m.packetShard(packet)
 	return shard.Receive(dst, replyDst, packet, now)
+}
+
+func (m *RatchetManager) ReceiveInto(out *RatchetResult, dst, replyDst, packet []byte, now uint64) error {
+	if out != nil {
+		*out = RatchetResult{}
+	}
+	if m == nil || m.closed.Load() || len(m.shards) == 0 {
+		return ErrRatchetClosed
+	}
+	_, shard := m.packetShard(packet)
+	return shard.ReceiveInto(out, dst, replyDst, packet, now)
 }
 
 func (m *RatchetManager) ReleaseSensitive() {
@@ -394,6 +457,7 @@ func (m *RatchetManager) ReleaseSensitive() {
 		return
 	}
 	m.once.Do(func() {
+		m.closed.Store(true)
 		m.routeMu.Lock()
 		defer m.routeMu.Unlock()
 		for _, shard := range m.shards {

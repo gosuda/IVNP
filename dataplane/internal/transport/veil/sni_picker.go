@@ -48,32 +48,34 @@ type affinityKey struct {
 }
 
 type affinityEntry struct {
-	profile   SNIProfile
-	expiresAt time.Time
-	lastUsed  time.Time
+	customHost    string // non-empty only when slotIdx < 0 (custom operator SNI)
+	expiresAtNano int64
+	lastUsedNano  int64
+	slotIdx       int32 // index into SNIPicker.database, or -1 for customHost
 }
 
 // SNIPicker maintains deterministic per-peer session affinity, domain cooldowns,
 // and optional one-shot MITM bypass promotion while weighting candidates by
 // diurnal timing and coherent service cohorts.
 type SNIPicker struct {
-	database        []SNIProfile
+	database []SNIProfile
+	location *time.Location
+
+	// +checklocks:mu
+	affinity map[affinityKey]affinityEntry
+	// +checklocks:mu
+	cooldowns map[string]int64
+	// +checklocks:mu
+	mitmBypassArmed map[affinityKey]bool
+
+	mu sync.Mutex
+	// +checklocks:mu
+	rotations       uint64
+	maxEntries      int
 	localSeed       [32]byte
 	allowedClasses  SNIClassMask
 	deniedProviders SNIProviderMask
 	allowMITMBypass bool
-	location        *time.Location
-	maxEntries      int
-
-	mu sync.Mutex
-	// +checklocks:mu
-	affinity map[affinityKey]affinityEntry
-	// +checklocks:mu
-	cooldowns map[string]time.Time
-	// +checklocks:mu
-	mitmBypassArmed map[affinityKey]bool
-	// +checklocks:mu
-	rotations uint64
 }
 
 // NewSNIPicker creates a bounded session-affinity, timing-aware SNI picker.
@@ -107,7 +109,7 @@ func NewSNIPicker(cfg SNIPickerConfig) *SNIPicker {
 		location:        loc,
 		maxEntries:      maxEntries,
 		affinity:        make(map[affinityKey]affinityEntry),
-		cooldowns:       make(map[string]time.Time),
+		cooldowns:       make(map[string]int64),
 		mitmBypassArmed: make(map[affinityKey]bool),
 	}
 }
@@ -140,6 +142,7 @@ func (p *SNIPicker) Pick(req SNIPickRequest) (SNIProfile, bool) {
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
+	nowNano := now.UnixNano()
 
 	key := affinityKey{peer: req.Peer, transport: req.Transport}
 	p.mu.Lock()
@@ -156,22 +159,23 @@ func (p *SNIPicker) Pick(req SNIPickRequest) (SNIProfile, bool) {
 		return SNIProfile{}, false
 	}
 
-	p.expireCooldownsLocked(now)
+	p.expireCooldownsLocked(nowNano)
 	prevCohort := ""
 	if existing, ok := p.affinity[key]; ok {
-		prevCohort = existing.profile.Cohort
-		stickyValid := !req.Rotate && !oneShotMITM && now.Before(existing.expiresAt) &&
-			!p.isCooledDownLocked(existing.profile.Host, now) &&
-			containsSNIHost(candidates, existing.profile.Host)
+		existingProfile := p.resolveAffinityProfile(existing, req.Transport)
+		prevCohort = existingProfile.Cohort
+		stickyValid := !req.Rotate && !oneShotMITM && nowNano < existing.expiresAtNano &&
+			!p.isCooledDownLocked(existingProfile.Host, nowNano) &&
+			containsSNIHost(candidates, existingProfile.Host)
 		if stickyValid {
-			existing.lastUsed = now
+			existing.lastUsedNano = nowNano
 			p.affinity[key] = existing
-			return cloneSNIProfile(existing.profile), true
+			return cloneSNIProfile(existingProfile), true
 		}
-		p.markCooldownLocked(existing.profile.Host, existing.profile.Cooldown, now)
+		p.markCooldownLocked(existingProfile.Host, existingProfile.Cooldown, nowNano)
 	}
 
-	eligible := p.excludeCooledDownLocked(candidates, now)
+	eligible := p.excludeCooledDownLocked(candidates, nowNano)
 	if len(eligible) == 0 {
 		eligible = candidates
 	}
@@ -179,12 +183,42 @@ func (p *SNIPicker) Pick(req SNIPickRequest) (SNIProfile, bool) {
 	hour := now.In(p.location).Hour()
 	chosen := weightedSNIChoice(eligible, p.localSeed, req.Peer, req.Transport, p.rotations, hour, prevCohort)
 	ttl := jitteredSessionTTL(chosen.SessionTTL, p.localSeed, req.Peer, p.rotations)
-	p.storeAffinityLocked(key, affinityEntry{
-		profile:   chosen,
-		expiresAt: now.Add(ttl),
-		lastUsed:  now,
-	})
+	entry := affinityEntry{
+		expiresAtNano: now.Add(ttl).UnixNano(),
+		lastUsedNano:  nowNano,
+		slotIdx:       p.findDatabaseIndex(chosen),
+	}
+	if entry.slotIdx < 0 {
+		entry.customHost = chosen.Host
+	}
+	p.storeAffinityLocked(key, entry)
 	return cloneSNIProfile(chosen), true
+}
+
+func (p *SNIPicker) findDatabaseIndex(profile SNIProfile) int32 {
+	if idx := int(profile.SlotID); idx < len(p.database) && p.database[idx].Host == profile.Host && p.database[idx].Flags == profile.Flags {
+		return int32(idx)
+	}
+	for i := range p.database {
+		if p.database[i].Host == profile.Host && p.database[i].Flags == profile.Flags {
+			return int32(i)
+		}
+	}
+	return -1
+}
+
+func (p *SNIPicker) resolveAffinityProfile(entry affinityEntry, transport TransportKind) SNIProfile {
+	if entry.slotIdx >= 0 && int(entry.slotIdx) < len(p.database) {
+		return p.database[entry.slotIdx]
+	}
+	return customSNIProfile(entry.customHost, transport)
+}
+
+func (p *SNIPicker) affinityHost(entry affinityEntry) string {
+	if entry.slotIdx >= 0 && int(entry.slotIdx) < len(p.database) {
+		return p.database[entry.slotIdx].Host
+	}
+	return entry.customHost
 }
 
 // ReportFailure places host on cooldown and evicts any sticky affinity binding
@@ -193,18 +227,19 @@ func (p *SNIPicker) ReportFailure(peer [32]byte, transport TransportKind, host s
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
+	nowNano := now.UnixNano()
 	normalized := strings.ToLower(strings.TrimSpace(host))
 	key := affinityKey{peer: peer, transport: transport}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if existing, ok := p.affinity[key]; ok && existing.profile.Host == normalized {
+	if existing, ok := p.affinity[key]; ok && p.affinityHost(existing) == normalized {
 		delete(p.affinity, key)
 	}
 	cooldown := defaultSNICooldown
 	if profile, ok := LookupSNIProfile(normalized); ok && profile.Cooldown > 0 {
 		cooldown = profile.Cooldown
 	}
-	p.markCooldownLocked(normalized, cooldown, now)
+	p.markCooldownLocked(normalized, cooldown, nowNano)
 }
 
 // ReportMITMSuspected cools down host and, when AllowMITMBypass is enabled,
@@ -214,60 +249,61 @@ func (p *SNIPicker) ReportMITMSuspected(peer [32]byte, transport TransportKind, 
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
+	nowNano := now.UnixNano()
 	normalized := strings.ToLower(strings.TrimSpace(host))
 	key := affinityKey{peer: peer, transport: transport}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if existing, ok := p.affinity[key]; ok && existing.profile.Host == normalized {
+	if existing, ok := p.affinity[key]; ok && p.affinityHost(existing) == normalized {
 		delete(p.affinity, key)
 	}
 	cooldown := defaultSNICooldown
 	if profile, ok := LookupSNIProfile(normalized); ok && profile.Cooldown > 0 {
 		cooldown = profile.Cooldown
 	}
-	p.markCooldownLocked(normalized, cooldown, now)
+	p.markCooldownLocked(normalized, cooldown, nowNano)
 	if p.allowMITMBypass && len(p.mitmBypassArmed) < p.maxEntries {
 		p.mitmBypassArmed[key] = true
 	}
 }
 
 // +checklocks:p.mu
-func (p *SNIPicker) expireCooldownsLocked(now time.Time) {
-	for host, until := range p.cooldowns {
-		if !now.Before(until) {
+func (p *SNIPicker) expireCooldownsLocked(nowNano int64) {
+	for host, untilNano := range p.cooldowns {
+		if nowNano >= untilNano {
 			delete(p.cooldowns, host)
 		}
 	}
 }
 
 // +checklocks:p.mu
-func (p *SNIPicker) isCooledDownLocked(host string, now time.Time) bool {
-	until, ok := p.cooldowns[host]
-	return ok && now.Before(until)
+func (p *SNIPicker) isCooledDownLocked(host string, nowNano int64) bool {
+	untilNano, ok := p.cooldowns[host]
+	return ok && nowNano < untilNano
 }
 
 // +checklocks:p.mu
-func (p *SNIPicker) markCooldownLocked(host string, cooldown time.Duration, now time.Time) {
+func (p *SNIPicker) markCooldownLocked(host string, cooldown time.Duration, nowNano int64) {
 	if host == "" {
 		return
 	}
 	if cooldown <= 0 {
 		cooldown = defaultSNICooldown
 	}
-	p.expireCooldownsLocked(now)
+	p.expireCooldownsLocked(nowNano)
 	if _, exists := p.cooldowns[host]; !exists && len(p.cooldowns) >= p.maxEntries {
 		p.evictSoonestCooldownLocked()
 	}
-	p.cooldowns[host] = now.Add(cooldown)
+	p.cooldowns[host] = nowNano + int64(cooldown)
 }
 
 // +checklocks:p.mu
 func (p *SNIPicker) evictSoonestCooldownLocked() {
 	var soonestHost string
-	var soonestUntil time.Time
+	var soonestUntil int64
 	first := true
 	for host, until := range p.cooldowns {
-		if first || until.Before(soonestUntil) {
+		if first || until < soonestUntil {
 			soonestHost = host
 			soonestUntil = until
 			first = false
@@ -279,10 +315,10 @@ func (p *SNIPicker) evictSoonestCooldownLocked() {
 }
 
 // +checklocks:p.mu
-func (p *SNIPicker) excludeCooledDownLocked(candidates []SNIProfile, now time.Time) []SNIProfile {
+func (p *SNIPicker) excludeCooledDownLocked(candidates []SNIProfile, nowNano int64) []SNIProfile {
 	out := make([]SNIProfile, 0, len(candidates))
 	for _, candidate := range candidates {
-		if !p.isCooledDownLocked(candidate.Host, now) {
+		if !p.isCooledDownLocked(candidate.Host, nowNano) {
 			out = append(out, candidate)
 		}
 	}
@@ -300,12 +336,12 @@ func (p *SNIPicker) storeAffinityLocked(key affinityKey, entry affinityEntry) {
 // +checklocks:p.mu
 func (p *SNIPicker) evictOldestAffinityLocked() {
 	var oldestKey affinityKey
-	var oldestTime time.Time
+	var oldestTime int64
 	first := true
 	for k, entry := range p.affinity {
-		if first || entry.lastUsed.Before(oldestTime) {
+		if first || entry.lastUsedNano < oldestTime {
 			oldestKey = k
-			oldestTime = entry.lastUsed
+			oldestTime = entry.lastUsedNano
 			first = false
 		}
 	}

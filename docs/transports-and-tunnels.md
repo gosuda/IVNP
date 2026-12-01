@@ -156,9 +156,9 @@ Offset   0            4            20          24                      24+pad   
 ```
 
 - **Checksum**: `SHA256(deliveryBlocks || iv)[:4]` (verified in constant time by the endpoint via `subtle.ConstantTimeCompare`).
-- **Double-IV AES-256-CBC Layer Transform (`LayerCipher`)**: Each hop holds two precomputed AES-256 `cipher.Block` schedules (`layerBlock` from `layerKey[32]`, `ivBlock` from `ivKey[32]`):
+- **Double-IV AES-256-CBC Layer Transform (`LayerCipher`)**: Each hop holds an AES-256 `ivBlock` schedule and two lazily initialized inline CBC mode slots (`atomic.Uint32` CAS fast path, falling back only when >2 goroutines transform the same hop concurrently):
   1. Encrypts (or decrypts) the 16-byte `IV` (`buf[0:16]`) using single-block AES-ECB with `ivBlock`.
-  2. Encrypts (or decrypts) the 1008-byte body (`buf[16:1024]`) using AES-256-CBC with `layerBlock` and the updated `buf[0:16]` as IV.
+  2. Encrypts (or decrypts) the 1008-byte body (`buf[16:1024]`) using AES-256-CBC with the hop's layer key and the updated `buf[0:16]` as IV.
   3. Encrypts (or decrypts) `buf[0:16]` a second time with `ivBlock` to prevent confirmation/tagging attacks across hops.
 - **Outbound vs. Inbound Layer Direction**:
   - For an **Inbound Tunnel**, the IBGW receives plaintext delivery blocks and each transit hop applies `EncryptInPlace`. The creator (IBEP) applies `DecryptInPlace` in reverse hop order (`len-1` down to `0`).
@@ -171,7 +171,7 @@ A single 1024-byte tunnel frame holds at most `maxBlockBytes = 1003` bytes of de
 - **Initial Fragment (`FirstFragment`)**: `flag[1]` (`(deliveryType << 5) | 0x08` if fragmented) `|| [toHash[32]] || [tunnelID[4]] || messageID[4, BE] || size[2, BE] || fragment0`.
 - **Follow-On Fragment (`FollowOnFragment`)**: `flag[1]` (`0x80 | (fragmentNum[1..63] << 1) | isLastBit`) `|| messageID[4, BE] || size[2, BE] || fragmentN`.
 
-At the tunnel endpoint (`Endpoint.Parse`), unfragmented blocks are emitted zero-copy directly from the 1024-byte buffer without acquiring `Endpoint.mu`. When a fragmented block arrives, `Endpoint.Parse` acquires `Endpoint.mu` and passes the fragment to `Reassembler` (`dataplane/internal/tunnel/reassembly.go`), which tracks up to `128` concurrent message IDs (`fragmentReassemblyLifetime = 45s`) using 64-bit `seen` and `terminal` bitmasks over fixed `[64]` fragment arrays, stores fragments in `pool.Lease` slabs, supports out-of-order arrival (follow-on fragments arriving before fragment 0), and rejects conflicting duplicate fragments (`ErrFragment`).
+At the tunnel endpoint (`Endpoint.Parse` / `Endpoint.ParseLeased`), unfragmented blocks are emitted zero-copy directly from the 1024-byte buffer without acquiring any mutex. When a fragmented block arrives, `Endpoint` delegates to its embedded `Reassembler` (`dataplane/internal/tunnel/reassembly.go`), which stores delivery metadata alongside fragments under a single mutex, tracks up to `128` concurrent message IDs (`fragmentReassemblyLifetime = 45s`) using 64-bit `seen` and `terminal` bitmasks over `[64]*pool.Lease` + `[64]uint16` length arrays, supports out-of-order arrival (follow-on fragments arriving before fragment 0), assembles directly into a pooled slab lease (`AddLeased`), and rejects conflicting duplicate fragments (`ErrFragment`).
 
 ### 4.3 Zero-Hop Tunnels & Transit Bandwidth Pacing (`runtime.go`)
 

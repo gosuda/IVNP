@@ -1,11 +1,11 @@
 package garlicecies
 
 import (
-	"bytes"
-	"crypto/ecdh"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
+	"sync"
 
 	"gosuda.org/ivnp/cryptography"
 	dataplanenoise "gosuda.org/ivnp/dataplane/internal/transport/noise"
@@ -18,6 +18,7 @@ const (
 	replyTagLen            = 8
 	replyKeySectionLen     = 16
 	minNewSessionPayload   = 7 // DateTime block header and timestamp
+	maxHybridSectionBytes  = 1568
 )
 
 var (
@@ -25,40 +26,72 @@ var (
 	ErrHandshakeClosed = errors.New("garlic/ecies: handshake already consumed")
 )
 
+type pooledRandBuf struct {
+	buf [32]byte
+	r   io.Reader
+}
+
+var randBufPool = sync.Pool{
+	New: func() any {
+		return new(pooledRandBuf)
+	},
+}
+
+func (p *pooledRandBuf) Read(b []byte) (int, error) {
+	return p.r.Read(b)
+}
+
+func (p *pooledRandBuf) ReadByte() (byte, error) {
+	if _, err := io.ReadFull(p.r, p.buf[:1]); err != nil {
+		return 0, err
+	}
+	b := p.buf[0]
+	p.buf[0] = 0
+	return b, nil
+}
+
 // Initiator is a one-use ECIES IK or IKhfs new-session state. It deliberately
 // contains no shared registry; a destination-scoped session manager owns one
 // instance per concurrent handshake.
 type Initiator struct {
-	state        *dataplanenoise.SymmetricState
-	static       *ecdh.PrivateKey
-	remoteStatic *ecdh.PublicKey
-	ephemeral    *ecdh.PrivateKey
-	ephemeralEnc [32]byte
-	hybrid       *HybridInitiator
-	bound        bool
-	created      bool
-	closed       bool
-	splitRoot    [32]byte
-	splitSend    *cryptography.ChaCha20Poly1305
-	splitReceive *cryptography.ChaCha20Poly1305
-	splitReady   bool
+	state           dataplanenoise.SymmetricState
+	static          cryptography.X25519PrivateKey
+	ephemeral       cryptography.X25519PrivateKey
+	remoteStatic    [32]byte
+	ephemeralEnc    [32]byte
+	hybrid          *HybridInitiator
+	hasState        bool
+	hasStatic       bool
+	hasRemoteStatic bool
+	hasEphemeral    bool
+	bound           bool
+	created         bool
+	closed          bool
+	splitRoot       [32]byte
+	splitSend       *cryptography.ChaCha20Poly1305
+	splitReceive    *cryptography.ChaCha20Poly1305
+	splitReady      bool
 }
 
 // Responder is the one-use peer state retained between a valid New Session and
 // the corresponding New Session Reply.
 type Responder struct {
-	state          *dataplanenoise.SymmetricState
-	static         *ecdh.PrivateKey
-	aliceEphemeral *ecdh.PublicKey
-	aliceStatic    *ecdh.PublicKey
-	hybrid         *HybridResponder
-	bound          bool
-	parsed         bool
-	closed         bool
-	splitRoot      [32]byte
-	splitSend      *cryptography.ChaCha20Poly1305
-	splitReceive   *cryptography.ChaCha20Poly1305
-	splitReady     bool
+	state             dataplanenoise.SymmetricState
+	static            cryptography.X25519PrivateKey
+	aliceEphemeral    [32]byte
+	aliceStatic       [32]byte
+	hybrid            *HybridResponder
+	hasState          bool
+	hasStatic         bool
+	hasAliceEphemeral bool
+	hasAliceStatic    bool
+	bound             bool
+	parsed            bool
+	closed            bool
+	splitRoot         [32]byte
+	splitSend         *cryptography.ChaCha20Poly1305
+	splitReceive      *cryptography.ChaCha20Poly1305
+	splitReady        bool
 }
 
 // ReleaseSensitive discards all IVNP-owned ECIES handshake state.
@@ -66,9 +99,17 @@ func (h *Initiator) ReleaseSensitive() {
 	if h == nil || h.closed {
 		return
 	}
-	if h.state != nil {
+	if h.hasState {
 		h.state.ReleaseSensitive()
-		h.state = nil
+		h.hasState = false
+	}
+	if h.hasStatic {
+		h.static.ReleaseSensitive()
+		h.hasStatic = false
+	}
+	if h.hasEphemeral {
+		h.ephemeral.ReleaseSensitive()
+		h.hasEphemeral = false
 	}
 	if h.splitSend != nil {
 		h.splitSend.ReleaseSensitive()
@@ -80,9 +121,11 @@ func (h *Initiator) ReleaseSensitive() {
 		h.hybrid.ReleaseSensitive()
 		h.hybrid = nil
 	}
+	clear(h.remoteStatic[:])
 	clear(h.ephemeralEnc[:])
 	clear(h.splitRoot[:])
-	h.static, h.remoteStatic, h.ephemeral, h.splitSend, h.splitReceive = nil, nil, nil, nil, nil
+	h.hasRemoteStatic = false
+	h.splitSend, h.splitReceive = nil, nil
 	h.closed = true
 }
 
@@ -91,9 +134,13 @@ func (h *Responder) ReleaseSensitive() {
 	if h == nil || h.closed {
 		return
 	}
-	if h.state != nil {
+	if h.hasState {
 		h.state.ReleaseSensitive()
-		h.state = nil
+		h.hasState = false
+	}
+	if h.hasStatic {
+		h.static.ReleaseSensitive()
+		h.hasStatic = false
 	}
 	if h.splitSend != nil {
 		h.splitSend.ReleaseSensitive()
@@ -105,8 +152,12 @@ func (h *Responder) ReleaseSensitive() {
 		h.hybrid.ReleaseSensitive()
 		h.hybrid = nil
 	}
+	clear(h.aliceEphemeral[:])
+	clear(h.aliceStatic[:])
 	clear(h.splitRoot[:])
-	h.static, h.aliceEphemeral, h.aliceStatic, h.splitSend, h.splitReceive = nil, nil, nil, nil, nil
+	h.hasAliceEphemeral = false
+	h.hasAliceStatic = false
+	h.splitSend, h.splitReceive = nil, nil
 	h.closed = true
 }
 
@@ -118,53 +169,103 @@ func NewInitiator(staticPrivate, remoteStatic []byte, cryptoType uint16, bound b
 }
 
 func newInitiator(staticPrivate, remoteStatic []byte, cryptoType uint16, bound bool, random io.Reader) (*Initiator, error) {
-	curve := ecdh.X25519()
-	static, err := curve.NewPrivateKey(staticPrivate)
-	if err != nil {
+	handshake := new(Initiator)
+	if err := initInitiator(handshake, staticPrivate, remoteStatic, cryptoType, bound, random); err != nil {
 		return nil, err
 	}
-	remote, err := curve.NewPublicKey(remoteStatic)
-	if err != nil {
-		return nil, err
+	return handshake, nil
+}
+
+func initInitiator(h *Initiator, staticPrivate, remoteStatic []byte, cryptoType uint16, bound bool, random io.Reader) error {
+	if h == nil {
+		return ErrHandshake
 	}
-	state, hybrid, err := initializeInitiatorState(cryptoType)
-	if err != nil {
-		return nil, err
+	*h = Initiator{bound: bound}
+	if len(remoteStatic) != 32 {
+		h.closed = true
+		return cryptography.ErrKeyLength
 	}
-	handshake := &Initiator{state: state, static: static, remoteStatic: remote, hybrid: hybrid, bound: bound}
-	keep := false
-	defer func() {
-		if !keep {
-			handshake.ReleaseSensitive()
+	if bound {
+		if err := cryptography.InitX25519PrivateKey(&h.static, staticPrivate); err != nil {
+			h.closed = true
+			return err
 		}
-	}()
+		h.hasStatic = true
+	}
+	copy(h.remoteStatic[:], remoteStatic)
+	h.hasRemoteStatic = true
+
+	if err := initInitiatorState(&h.state, &h.hybrid, cryptoType); err != nil {
+		h.ReleaseSensitive()
+		return err
+	}
+	h.hasState = true
 	// Java's IKelg2+hs2 engine mixes the raw responder static key here. The
 	// hs2 name does not change this pre-message input in Java I2P.
-	state.MixHash(remote.Bytes())
-	ephemeral, encoded, err := cryptography.GenerateElligator2X25519(random)
-	if err != nil {
-		return nil, err
+	if err := h.state.MixHash(h.remoteStatic[:]); err != nil {
+		h.ReleaseSensitive()
+		return err
 	}
-	handshake.ephemeral, handshake.ephemeralEnc = ephemeral, encoded
-	keep = true
-	return handshake, nil
+	if err := generateElligator2X25519To(&h.ephemeral, &h.ephemeralEnc, random); err != nil {
+		h.ReleaseSensitive()
+		return err
+	}
+	h.hasEphemeral = true
+	return nil
+}
+
+// CreateUnboundNewSessionTo writes an unbound ECIES New Session directly into
+// dst using stack-confined handshake state.
+func CreateUnboundNewSessionTo(dst, remoteStatic []byte, cryptoType uint16, payload []byte) (int, error) {
+	return createUnboundNewSessionTo(dst, remoteStatic, cryptoType, payload, nil)
+}
+
+func createUnboundNewSessionTo(dst, remoteStatic []byte, cryptoType uint16, payload []byte, random io.Reader) (int, error) {
+	var handshake Initiator
+	if err := initInitiator(&handshake, nil, remoteStatic, cryptoType, false, random); err != nil {
+		return 0, err
+	}
+	n, err := handshake.CreateNewSession(dst, payload)
+	handshake.ReleaseSensitive()
+	return n, err
 }
 
 // NewResponder prepares a local ECIES receive context. The received New
 // Session determines whether it is bound; callers should discard this value on
 // any ParseNewSession error rather than retry it with attacker-controlled data.
 func NewResponder(staticPrivate []byte, cryptoType uint16) (*Responder, error) {
-	curve := ecdh.X25519()
-	static, err := curve.NewPrivateKey(staticPrivate)
-	if err != nil {
+	responder := new(Responder)
+	if err := initResponder(responder, staticPrivate, cryptoType); err != nil {
 		return nil, err
 	}
-	state, hybrid, err := initializeResponderState(cryptoType)
-	if err != nil {
-		return nil, err
+	return responder, nil
+}
+
+func initResponder(h *Responder, staticPrivate []byte, cryptoType uint16) error {
+	if h == nil {
+		return ErrHandshake
 	}
-	state.MixHash(static.PublicKey().Bytes())
-	return &Responder{state: state, static: static, hybrid: hybrid}, nil
+	*h = Responder{}
+	if err := cryptography.InitX25519PrivateKey(&h.static, staticPrivate); err != nil {
+		h.closed = true
+		return err
+	}
+	h.hasStatic = true
+	if err := initResponderState(&h.state, &h.hybrid, cryptoType); err != nil {
+		h.ReleaseSensitive()
+		return err
+	}
+	h.hasState = true
+	var staticPub [32]byte
+	if err := h.static.PublicKey(&staticPub); err != nil {
+		h.ReleaseSensitive()
+		return err
+	}
+	if err := h.state.MixHash(staticPub[:]); err != nil {
+		h.ReleaseSensitive()
+		return err
+	}
+	return nil
 }
 
 // CreateNewSession writes an NS message: encoded Alice ephemeral, optional
@@ -172,7 +273,11 @@ func NewResponder(staticPrivate []byte, cryptoType uint16) (*Responder, error) {
 // payload must begin with a valid ECIES DateTime block; this layer enforces the
 // minimum structural size while block-level validation remains its caller's job.
 func (h *Initiator) CreateNewSession(dst, payload []byte) (int, error) {
-	if h == nil || h.closed || h.created {
+	notReady := h == nil || h.closed || h.created
+	if !notReady {
+		notReady = !h.hasState || !h.hasEphemeral || !h.hasRemoteStatic
+	}
+	if notReady {
 		return 0, ErrHandshakeClosed
 	}
 	if len(payload) < minNewSessionPayload {
@@ -187,14 +292,22 @@ func (h *Initiator) CreateNewSession(dst, payload []byte) (int, error) {
 		return 0, wire.ErrShortBuffer
 	}
 	copy(dst[:newSessionEphemeralLen], h.ephemeralEnc[:])
-	h.state.MixHash(h.ephemeral.PublicKey().Bytes())
-	if err := mixDH(h.state, h.ephemeral, h.remoteStatic); err != nil {
+	var ephPub [32]byte
+	if err := h.ephemeral.PublicKey(&ephPub); err != nil {
+		h.ReleaseSensitive()
+		return 0, err
+	}
+	if err := h.state.MixHash(ephPub[:]); err != nil {
+		h.ReleaseSensitive()
+		return 0, err
+	}
+	if err := mixDH(&h.state, &h.ephemeral, h.remoteStatic[:]); err != nil {
 		h.ReleaseSensitive()
 		return 0, err
 	}
 	off := newSessionEphemeralLen
 	if h.hybrid != nil {
-		section, err := h.hybrid.EncryptE1(h.state, dst[off:off+hybridLen])
+		section, err := h.hybrid.EncryptE1(&h.state, dst[off:off+hybridLen])
 		if err != nil || len(section) != hybridLen {
 			h.ReleaseSensitive()
 			return 0, handshakeError(err)
@@ -203,7 +316,10 @@ func (h *Initiator) CreateNewSession(dst, payload []byte) (int, error) {
 	}
 	var binding [32]byte
 	if h.bound {
-		copy(binding[:], h.static.PublicKey().Bytes())
+		if err := h.static.PublicKey(&binding); err != nil {
+			h.ReleaseSensitive()
+			return 0, err
+		}
 	}
 	section, err := h.state.EncryptAndHash(dst[off:off+staticSectionLen], binding[:])
 	if err != nil || len(section) != staticSectionLen {
@@ -212,7 +328,7 @@ func (h *Initiator) CreateNewSession(dst, payload []byte) (int, error) {
 	}
 	off += staticSectionLen
 	if h.bound {
-		if err = mixDH(h.state, h.static, h.remoteStatic); err != nil {
+		if err = mixDH(&h.state, &h.static, h.remoteStatic[:]); err != nil {
 			h.ReleaseSensitive()
 			return 0, err
 		}
@@ -230,7 +346,7 @@ func (h *Initiator) CreateNewSession(dst, payload []byte) (int, error) {
 // created New Session. It is derived from the authenticated handshake chain,
 // never chosen by the caller or sent in the New Session.
 func (h *Initiator) ReplyTag() ([replyTagLen]byte, error) {
-	if h == nil || h.closed || !h.created || h.state == nil {
+	if h == nil || h.closed || !h.created || !h.hasState {
 		return [replyTagLen]byte{}, ErrHandshakeClosed
 	}
 	return deriveReplyTag(h.state.ChainingKey()), nil
@@ -239,23 +355,20 @@ func (h *Initiator) ReplyTag() ([replyTagLen]byte, error) {
 // ParseNewSession authenticates an NS message and returns its plaintext
 // payload. payloadDst remains caller-owned and the returned view aliases it.
 func (h *Responder) ParseNewSession(src, payloadDst []byte) ([]byte, error) {
-	if h == nil || h.closed || h.parsed || len(src) < newSessionEphemeralLen+staticSectionLen+16+minNewSessionPayload {
+	notReady := h == nil || h.closed || h.parsed || !h.hasState || !h.hasStatic
+	if notReady || len(src) < newSessionEphemeralLen+staticSectionLen+16+minNewSessionPayload {
 		return nil, ErrHandshake
 	}
-	curve := ecdh.X25519()
-	var decoded [32]byte
-	if err := cryptography.DecodeElligator2(decoded[:], src[:newSessionEphemeralLen]); err != nil {
+	if err := cryptography.DecodeElligator2(h.aliceEphemeral[:], src[:newSessionEphemeralLen]); err != nil {
 		h.ReleaseSensitive()
 		return nil, err
 	}
-	aliceEphemeral, err := curve.NewPublicKey(decoded[:])
-	if err != nil {
+	h.hasAliceEphemeral = true
+	if err := h.state.MixHash(h.aliceEphemeral[:]); err != nil {
 		h.ReleaseSensitive()
 		return nil, err
 	}
-	h.aliceEphemeral = aliceEphemeral
-	h.state.MixHash(aliceEphemeral.Bytes())
-	if err = mixDH(h.state, h.static, aliceEphemeral); err != nil {
+	if err := mixDH(&h.state, &h.static, h.aliceEphemeral[:]); err != nil {
 		h.ReleaseSensitive()
 		return nil, err
 	}
@@ -266,7 +379,16 @@ func (h *Responder) ParseNewSession(src, payloadDst []byte) ([]byte, error) {
 			h.ReleaseSensitive()
 			return nil, ErrHandshake
 		}
-		if err = h.hybrid.ConsumeE1(h.state, make([]byte, h.hybrid.params.PublicKeySize), src[off:off+hybridLen]); err != nil {
+		var e1Stack [maxHybridSectionBytes]byte
+		var e1Dst []byte
+		if h.hybrid.params.PublicKeySize <= len(e1Stack) {
+			e1Dst = e1Stack[:h.hybrid.params.PublicKeySize]
+		} else {
+			e1Dst = make([]byte, h.hybrid.params.PublicKeySize)
+		}
+		err := h.hybrid.ConsumeE1(&h.state, e1Dst, src[off:off+hybridLen])
+		clear(e1Dst)
+		if err != nil {
 			h.ReleaseSensitive()
 			return nil, handshakeError(err)
 		}
@@ -279,14 +401,11 @@ func (h *Responder) ParseNewSession(src, payloadDst []byte) ([]byte, error) {
 		return nil, handshakeError(err)
 	}
 	off += staticSectionLen
-	if !bytes.Equal(binding[:], make([]byte, len(binding))) {
-		h.aliceStatic, err = curve.NewPublicKey(binding[:])
-		if err != nil {
-			h.ReleaseSensitive()
-			return nil, err
-		}
+	if binding != ([32]byte{}) {
+		h.aliceStatic = binding
+		h.hasAliceStatic = true
 		h.bound = true
-		if err = mixDH(h.state, h.static, h.aliceStatic); err != nil {
+		if err = mixDH(&h.state, &h.static, h.aliceStatic[:]); err != nil {
 			h.ReleaseSensitive()
 			return nil, err
 		}
@@ -307,7 +426,7 @@ func (h *Responder) ParseNewSession(src, payloadDst []byte) ([]byte, error) {
 // ReplyTag returns the first destination-scoped NSR dispatch tag for this
 // parsed New Session. It is available only after authentication succeeds.
 func (h *Responder) ReplyTag() ([replyTagLen]byte, error) {
-	if h == nil || h.closed || !h.parsed || h.state == nil {
+	if h == nil || h.closed || !h.parsed || !h.hasState {
 		return [replyTagLen]byte{}, ErrHandshakeClosed
 	}
 	return deriveReplyTag(h.state.ChainingKey()), nil
@@ -315,7 +434,7 @@ func (h *Responder) ReplyTag() ([replyTagLen]byte, error) {
 
 // CreateReply writes an NSR message for a successfully parsed bound session.
 func (h *Responder) CreateReply(dst []byte, tag [replyTagLen]byte, payload []byte) (int, error) {
-	createReplyRejected := h == nil || h.closed || !h.parsed || !h.bound || h.aliceStatic == nil || h.aliceEphemeral == nil
+	createReplyRejected := h == nil || h.closed || !h.parsed || !h.bound || !h.hasState || !h.hasAliceStatic || !h.hasAliceEphemeral
 	if !createReplyRejected {
 		createReplyRejected = h.splitReady
 	}
@@ -331,29 +450,42 @@ func (h *Responder) CreateReply(dst []byte, tag [replyTagLen]byte, payload []byt
 		return 0, wire.ErrShortBuffer
 	}
 	copy(dst[:replyTagLen], tag[:])
-	h.state.MixHash(tag[:])
-	ephemeral, encoded, err := cryptography.GenerateElligator2X25519(nil)
-	if err != nil {
+	if err := h.state.MixHash(tag[:]); err != nil {
 		h.ReleaseSensitive()
 		return 0, err
 	}
+	var ephemeral cryptography.X25519PrivateKey
+	var encoded [32]byte
+	if err := generateElligator2X25519To(&ephemeral, &encoded, nil); err != nil {
+		h.ReleaseSensitive()
+		return 0, err
+	}
+	defer ephemeral.ReleaseSensitive()
 	off := replyTagLen
 	copy(dst[off:off+newSessionEphemeralLen], encoded[:])
 	off += newSessionEphemeralLen
-	h.state.MixHash(ephemeral.PublicKey().Bytes())
-	if err = mixDH(h.state, ephemeral, h.aliceEphemeral); err != nil {
+	var ephPub [32]byte
+	if err := ephemeral.PublicKey(&ephPub); err != nil {
+		h.ReleaseSensitive()
+		return 0, err
+	}
+	if err := h.state.MixHash(ephPub[:]); err != nil {
+		h.ReleaseSensitive()
+		return 0, err
+	}
+	if err := mixDH(&h.state, &ephemeral, h.aliceEphemeral[:]); err != nil {
 		h.ReleaseSensitive()
 		return 0, err
 	}
 	if h.hybrid != nil {
-		section, hybridErr := h.hybrid.EncryptEKEM(h.state, dst[off:off+hybridLen])
+		section, hybridErr := h.hybrid.EncryptEKEM(&h.state, dst[off:off+hybridLen])
 		if hybridErr != nil || len(section) != hybridLen {
 			h.ReleaseSensitive()
 			return 0, handshakeError(hybridErr)
 		}
 		off += hybridLen
 	}
-	if err = mixDH(h.state, ephemeral, h.aliceStatic); err != nil {
+	if err := mixDH(&h.state, &ephemeral, h.aliceStatic[:]); err != nil {
 		h.ReleaseSensitive()
 		return 0, err
 	}
@@ -366,7 +498,7 @@ func (h *Responder) CreateReply(dst []byte, tag [replyTagLen]byte, payload []byt
 	hash := h.state.Hash()
 	h.splitRoot = h.state.ChainingKey()
 	first, second, err := h.state.Split()
-	h.state = nil
+	h.hasState = false
 	if err != nil {
 		h.ReleaseSensitive()
 		return 0, err
@@ -389,7 +521,7 @@ func (h *Responder) CreateReply(dst []byte, tag [replyTagLen]byte, payload []byt
 // ParseReply authenticates an NSR produced for this bound initiator and
 // returns its plaintext payload. The returned view aliases payloadDst.
 func (h *Initiator) ParseReply(src, payloadDst []byte) ([]byte, error) {
-	parseReplyRejected := h == nil || h.closed || !h.created || !h.bound || h.splitReady
+	parseReplyRejected := h == nil || h.closed || !h.created || !h.bound || !h.hasState || !h.hasStatic || !h.hasEphemeral || h.splitReady
 	if !parseReplyRejected {
 		parseReplyRejected = len(src) < replyTagLen+newSessionEphemeralLen+replyKeySectionLen+16
 	}
@@ -397,19 +529,20 @@ func (h *Initiator) ParseReply(src, payloadDst []byte) ([]byte, error) {
 		return nil, ErrHandshake
 	}
 	tag := src[:replyTagLen]
-	h.state.MixHash(tag)
-	var decoded [32]byte
-	if err := cryptography.DecodeElligator2(decoded[:], src[replyTagLen:replyTagLen+newSessionEphemeralLen]); err != nil {
+	if err := h.state.MixHash(tag); err != nil {
 		h.ReleaseSensitive()
 		return nil, err
 	}
-	bobEphemeral, err := ecdh.X25519().NewPublicKey(decoded[:])
-	if err != nil {
+	var bobEphemeral [32]byte
+	if err := cryptography.DecodeElligator2(bobEphemeral[:], src[replyTagLen:replyTagLen+newSessionEphemeralLen]); err != nil {
 		h.ReleaseSensitive()
 		return nil, err
 	}
-	h.state.MixHash(bobEphemeral.Bytes())
-	if err = mixDH(h.state, h.ephemeral, bobEphemeral); err != nil {
+	if err := h.state.MixHash(bobEphemeral[:]); err != nil {
+		h.ReleaseSensitive()
+		return nil, err
+	}
+	if err := mixDH(&h.state, &h.ephemeral, bobEphemeral[:]); err != nil {
 		h.ReleaseSensitive()
 		return nil, err
 	}
@@ -420,17 +553,26 @@ func (h *Initiator) ParseReply(src, payloadDst []byte) ([]byte, error) {
 			h.ReleaseSensitive()
 			return nil, ErrHandshake
 		}
-		if err = h.hybrid.ConsumeEKEM(h.state, make([]byte, h.hybrid.params.CiphertextSize), src[off:off+hybridLen]); err != nil {
+		var ekemStack [maxHybridSectionBytes]byte
+		var ekemDst []byte
+		if h.hybrid.params.CiphertextSize <= len(ekemStack) {
+			ekemDst = ekemStack[:h.hybrid.params.CiphertextSize]
+		} else {
+			ekemDst = make([]byte, h.hybrid.params.CiphertextSize)
+		}
+		err := h.hybrid.ConsumeEKEM(&h.state, ekemDst, src[off:off+hybridLen])
+		clear(ekemDst)
+		if err != nil {
 			h.ReleaseSensitive()
 			return nil, handshakeError(err)
 		}
 		off += hybridLen
 	}
-	if err = mixDH(h.state, h.static, bobEphemeral); err != nil {
+	if err := mixDH(&h.state, &h.static, bobEphemeral[:]); err != nil {
 		h.ReleaseSensitive()
 		return nil, err
 	}
-	empty, err := h.state.DecryptAndHash(make([]byte, 0), src[off:off+replyKeySectionLen])
+	empty, err := h.state.DecryptAndHash(nil, src[off:off+replyKeySectionLen])
 	if err != nil || len(empty) != 0 {
 		h.ReleaseSensitive()
 		return nil, fmt.Errorf("%w: NSR handshake section", handshakeError(err))
@@ -443,7 +585,7 @@ func (h *Initiator) ParseReply(src, payloadDst []byte) ([]byte, error) {
 	hash := h.state.Hash()
 	h.splitRoot = h.state.ChainingKey()
 	first, second, err := h.state.Split()
-	h.state = nil
+	h.hasState = false
 	if err != nil {
 		h.ReleaseSensitive()
 		return nil, err
@@ -480,8 +622,17 @@ func (h *Initiator) SplitWithRoot() (root [32]byte, send, receive *cryptography.
 	root, send, receive = h.splitRoot, h.splitSend, h.splitReceive
 	clear(h.splitRoot[:])
 	h.splitSend, h.splitReceive, h.splitReady = nil, nil, false
-	h.static, h.remoteStatic, h.ephemeral = nil, nil, nil
+	if h.hasStatic {
+		h.static.ReleaseSensitive()
+		h.hasStatic = false
+	}
+	if h.hasEphemeral {
+		h.ephemeral.ReleaseSensitive()
+		h.hasEphemeral = false
+	}
+	clear(h.remoteStatic[:])
 	clear(h.ephemeralEnc[:])
+	h.hasRemoteStatic = false
 	h.closed = true
 	return root, send, receive, nil
 }
@@ -502,7 +653,14 @@ func (h *Responder) SplitWithRoot() (root [32]byte, send, receive *cryptography.
 	root, send, receive = h.splitRoot, h.splitSend, h.splitReceive
 	clear(h.splitRoot[:])
 	h.splitSend, h.splitReceive, h.splitReady = nil, nil, false
-	h.static, h.aliceEphemeral, h.aliceStatic = nil, nil, nil
+	if h.hasStatic {
+		h.static.ReleaseSensitive()
+		h.hasStatic = false
+	}
+	clear(h.aliceEphemeral[:])
+	clear(h.aliceStatic[:])
+	h.hasAliceEphemeral = false
+	h.hasAliceStatic = false
 	h.closed = true
 	return root, send, receive, nil
 }
@@ -523,44 +681,108 @@ func deriveAttachPayloadKey(cipher *cryptography.ChaCha20Poly1305) ([32]byte, er
 	return key, nil
 }
 
-func initializeInitiatorState(cryptoType uint16) (*dataplanenoise.SymmetricState, *HybridInitiator, error) {
+func initInitiatorState(state *dataplanenoise.SymmetricState, hybridOut **HybridInitiator, cryptoType uint16) error {
 	name, err := protocolName(cryptoType)
 	if err != nil {
-		return nil, nil, err
+		return err
 	}
-	state := dataplanenoise.Initialize(name)
+	dataplanenoise.InitSymmetricStateString(state, name)
 	if err := state.MixHash(nil); err != nil {
 		state.ReleaseSensitive()
-		return nil, nil, err
+		return err
 	}
 	if cryptoType == 4 {
-		return state, nil, nil
+		*hybridOut = nil
+		return nil
 	}
 	hybrid, err := NewHybridInitiator(cryptoType)
 	if err != nil {
 		state.ReleaseSensitive()
+		return err
 	}
-	return state, hybrid, err
+	*hybridOut = hybrid
+	return nil
 }
 
-func initializeResponderState(cryptoType uint16) (*dataplanenoise.SymmetricState, *HybridResponder, error) {
+func initResponderState(state *dataplanenoise.SymmetricState, hybridOut **HybridResponder, cryptoType uint16) error {
 	name, err := protocolName(cryptoType)
 	if err != nil {
-		return nil, nil, err
+		return err
 	}
-	state := dataplanenoise.Initialize(name)
+	dataplanenoise.InitSymmetricStateString(state, name)
 	if err := state.MixHash(nil); err != nil {
 		state.ReleaseSensitive()
-		return nil, nil, err
+		return err
 	}
 	if cryptoType == 4 {
-		return state, nil, nil
+		*hybridOut = nil
+		return nil
 	}
 	hybrid, err := NewHybridResponder(cryptoType)
 	if err != nil {
 		state.ReleaseSensitive()
+		return err
 	}
-	return state, hybrid, err
+	*hybridOut = hybrid
+	return nil
+}
+
+func generateElligator2X25519To(ephemeral *cryptography.X25519PrivateKey, encoded *[32]byte, random io.Reader) error {
+	if random == nil {
+		random = rand.Reader
+	}
+	rb := randBufPool.Get().(*pooledRandBuf)
+	rb.r = random
+	var pub [32]byte
+	for range 128 {
+		if _, err := io.ReadFull(random, rb.buf[:]); err != nil {
+			clear(rb.buf[:])
+			rb.r = nil
+			randBufPool.Put(rb)
+			clear(pub[:])
+			ephemeral.ReleaseSensitive()
+			return err
+		}
+		err := cryptography.InitX25519PrivateKey(ephemeral, rb.buf[:])
+		clear(rb.buf[:])
+		if err != nil {
+			rb.r = nil
+			randBufPool.Put(rb)
+			clear(pub[:])
+			ephemeral.ReleaseSensitive()
+			return err
+		}
+		if err = ephemeral.PublicKey(&pub); err != nil {
+			rb.r = nil
+			randBufPool.Put(rb)
+			clear(pub[:])
+			ephemeral.ReleaseSensitive()
+			return err
+		}
+		ok, encErr := cryptography.EncodeElligator2(encoded[:], pub[:], rb)
+		if encErr != nil {
+			clear(rb.buf[:])
+			rb.r = nil
+			randBufPool.Put(rb)
+			clear(pub[:])
+			ephemeral.ReleaseSensitive()
+			return encErr
+		}
+		if ok {
+			clear(rb.buf[:])
+			rb.r = nil
+			randBufPool.Put(rb)
+			clear(pub[:])
+			return nil
+		}
+		ephemeral.ReleaseSensitive()
+	}
+	clear(rb.buf[:])
+	rb.r = nil
+	randBufPool.Put(rb)
+	clear(pub[:])
+	ephemeral.ReleaseSensitive()
+	return cryptography.ErrElligator
 }
 
 func protocolName(cryptoType uint16) (string, error) {
@@ -574,13 +796,14 @@ func protocolName(cryptoType uint16) (string, error) {
 	return params.NoiseIdentifier, nil
 }
 
-func mixDH(state *dataplanenoise.SymmetricState, private *ecdh.PrivateKey, public *ecdh.PublicKey) error {
-	secret, err := private.ECDH(public)
-	if err != nil {
+func mixDH(state *dataplanenoise.SymmetricState, private *cryptography.X25519PrivateKey, public []byte) error {
+	var secret [32]byte
+	if err := private.ECDH(&secret, public); err != nil {
 		return err
 	}
-	defer clear(secret)
-	return state.MixKey(secret)
+	err := state.MixKey(secret[:])
+	clear(secret[:])
+	return err
 }
 
 func handshakeError(err error) error {

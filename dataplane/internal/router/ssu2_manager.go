@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math/bits"
 	"net"
 	"net/netip"
 	"sort"
@@ -27,6 +28,7 @@ import (
 	"gosuda.org/ivnp/foundation"
 	"gosuda.org/ivnp/internal/ingress"
 	"gosuda.org/ivnp/internal/parallelism"
+	"gosuda.org/ivnp/internal/pool"
 	"gosuda.org/ivnp/observability"
 )
 
@@ -205,6 +207,19 @@ type ssu2BatchCapabilities interface {
 	KernelDropAccounting() bool
 }
 
+type ssu2Runtime struct {
+	bindings       TransportBindings
+	ctx            context.Context
+	ctxDone        <-chan struct{}
+	conn           UDPSocket
+	batchConn      ssu2BatchConnection
+	dispatchQueues []chan *ssu2DispatchBatch
+	dispatchFree   chan *ssu2DispatchBatch
+	egressFree     chan *ssu2EgressSlot
+	egressQueue    chan *ssu2EgressSlot
+	ackQueue       chan *ssu2TransportSession
+}
+
 // SSU2Manager is the native UDP SSU2 transport manager. It performs the
 // address-validation retry exchange, Noise XK setup, fragmented Session
 // Confirmed reassembly, RouterInfo/static-key binding validation, and delivery
@@ -213,34 +228,19 @@ type SSU2Manager struct {
 	peers                 TransportPeerSource
 	staticPrivate         []byte
 	introKey              []byte
-	tokenSecret           [sha256.Size]byte
-	networkID             uint8
-	timeout               time.Duration
-	maxClockSkew          time.Duration
-	tokenLifetime         time.Duration
-	idleTimeout           time.Duration
-	keepalive             time.Duration
-	maxSessions           int
-	maxPending            int
-	outboundOnly          bool
-	disableIntroducers    bool
-	disableRelayGrants    bool
-	disablePeerTestHelper bool
 	onPeerTest            func(dataplanessu2.PeerTestBlock, net.Addr)
 	onPeerTestResult      func(PeerTestResult)
 	publishPeerTestResult func(context.Context, PeerTestResult)
 	signControl           func([]byte) ([]byte, error)
 	introductionEndpoint  func() (netip.AddrPort, error)
-	mu                    sync.RWMutex
+	// runtime publishes immutable post-Start state for lock-free hot-path reads.
+	runtime atomic.Pointer[ssu2Runtime]
 	// +checklocks:mu
-	started bool
-	// +checklocks:mu
-	closed bool
-	// +checklocks:mu
-	conn          UDPSocket
-	ipv6Available atomic.Bool
+	conn UDPSocket
 	// +checklocks:mu
 	batchConn ssu2BatchConnection
+	// +checklocks:mu
+	directSocket directDeliverUDPSocket
 	// +checklocks:mu
 	bindings TransportBindings
 	// +checklocks:mu
@@ -248,47 +248,21 @@ type SSU2Manager struct {
 	// +checklocks:mu
 	cancel context.CancelFunc
 	// +checklocks:mu
-	err        error
-	done       chan struct{}
-	close      sync.Once
-	wg         sync.WaitGroup
-	setupSlots chan struct{}
-	egressMu   sync.RWMutex
-
-	receiveFree chan *ssu2ReceiveBatch
-	authQueue   chan ssu2ReceiveJob
-	setupFree   chan *ssu2SetupPacket
-	// setupFreeBudget bounds total ssu2SetupPacket values ever allocated for
-	// setupFree at maxPending, same as before, but lets them come into
-	// existence lazily under load instead of all at Start().
-	setupFreeBudget atomic.Int32
-	setupQueue      chan *ssu2SetupPacket
-	dispatchQueues  []chan *ssu2DispatchBatch
-	dispatchFree    chan *ssu2DispatchBatch
-	// dispatchFreeBudget bounds the number of ssu2DispatchBatch values ever
-	// allocated for dispatchFree at ssu2DispatchQueueSize, same as before, but
-	// lets them come into existence lazily under load instead of all at
-	// Start(); each holds a [ssu2ReceiveBatchSize*8]ssu2DispatchItem array, so
-	// eagerly filling the whole channel cost >1MB an idle manager never used.
-	dispatchFreeBudget atomic.Int32
-	ackQueue           chan *ssu2TransportSession
-	retransmitWake     chan struct{}
-	egressFree         chan *ssu2EgressSlot
-	egressQueue        chan *ssu2EgressSlot
-	// egressDrained, guarded by egressMu, is set once failQueuedEgress runs.
-	// Enqueues holding the read lock check it so a slot can never land in
-	// the queue after the final drain, where no sender would report done.
-	//
-	// +checklocks:egressMu
-	egressDrained bool
-	ioStats       ssu2IOStats
-	metrics       *observability.Registry
-	logger        *slog.Logger
-	kernelDrops   atomic.Uint64
-	// fragmentBytes is the reassembly memory held by all sessions.
-	fragmentBytes  atomic.Int64
-	activeSessions atomic.Int32
-
+	err            error
+	done           chan struct{}
+	setupSlots     chan struct{}
+	receiveFree    chan *ssu2ReceiveBatch
+	authQueue      chan ssu2ReceiveJob
+	setupFree      chan *ssu2SetupPacket
+	setupQueue     chan *ssu2SetupPacket
+	dispatchQueues []chan *ssu2DispatchBatch
+	dispatchFree   chan *ssu2DispatchBatch
+	ackQueue       chan *ssu2TransportSession
+	retransmitWake chan struct{}
+	egressFree     chan *ssu2EgressSlot
+	egressQueue    chan *ssu2EgressSlot
+	metrics        *observability.Registry
+	logger         *slog.Logger
 	// +checklocks:mu
 	sessionsByPeer map[foundation.Hash]*ssu2TransportSession
 	// +checklocks:mu
@@ -299,12 +273,11 @@ type SSU2Manager struct {
 	outboundAddr map[netip.AddrPort]*ssu2OutboundPending
 	// +checklocks:mu
 	inbound map[uint64]*ssu2InboundPending
-	// retryLimits bounds Retry packets per source; see allowRetryLocked.
+	// retryLimits bounds Retry packets per source; lazily allocated on first
+	// allowRetryLocked so outbound-only routers pay 0 bytes.
 	//
 	// +checklocks:mu
-	retryLimits ssu2RetryLimiter
-	// +checklocks:mu
-	inboundSequence uint64
+	retryLimits *ssu2RetryLimiter
 	// +checklocks:mu
 	introducers map[uint32]foundation.Hash
 	// +checklocks:mu
@@ -312,15 +285,8 @@ type SSU2Manager struct {
 	// +checklocks:mu
 	advertisedRelays map[foundation.Hash]ssu2RelayTagLease
 	// +checklocks:mu
-	relayTagPending map[foundation.Hash]time.Time
+	relayTagPending map[foundation.Hash]int64
 	relayPublish    chan struct{}
-	// +checklocks:mu
-	relayRevision uint64
-	// +checklocks:mu
-	// +checklocks:relayPublishMu
-	// +checklocksreadany
-	publishedRevision uint64
-	relayPublishMu    sync.Mutex
 	// +checklocks:mu
 	newTokens map[string]ssu2NewTokenLease
 	// +checklocks:mu
@@ -334,14 +300,70 @@ type SSU2Manager struct {
 	// +checklocks:mu
 	deferredRelayIntros map[uint32]ssu2DeferredRelayIntro
 	// +checklocks:mu
-	relayIntros        map[uint32]ssu2RelayIntroClaim
-	relayStoreJobs     chan ssu2RelayStoreJob
-	routerInfoStoresMu sync.RWMutex
+	relayIntros    map[uint32]ssu2RelayIntroClaim
+	relayStoreJobs chan ssu2RelayStoreJob
 	// +checklocks:routerInfoStoresMu
 	routerInfoStores map[foundation.Hash]ssu2RouterInfoStoreSnapshot
 	reporter         ingress.Reporter
 	admitPeer        PeerAdmissionFunc
-	addressPolicy    dialAddressPolicy
+
+	timeout       time.Duration
+	maxClockSkew  time.Duration
+	tokenLifetime time.Duration
+	idleTimeout   time.Duration
+	keepalive     time.Duration
+	maxSessions   int
+	maxPending    int
+	// +checklocks:mu
+	inboundSequence uint64
+	// +checklocks:mu
+	relayRevision uint64
+	// +checklocks:mu
+	// +checklocks:relayPublishMu
+	// +checklocksreadany
+	publishedRevision uint64
+	ioStats           ssu2IOStats
+	kernelDrops       atomic.Uint64
+	// fragmentBytes is the reassembly memory held by all sessions.
+	fragmentBytes      atomic.Int64
+	wg                 sync.WaitGroup
+	mu                 sync.RWMutex
+	directMu           sync.RWMutex
+	egressMu           sync.RWMutex
+	routerInfoStoresMu sync.RWMutex
+	relayPublishMu     sync.Mutex
+	close              sync.Once
+	// setupFreeBudget bounds total ssu2SetupPacket values ever allocated for
+	// setupFree at maxPending, same as before, but lets them come into
+	// existence lazily under load instead of all at Start().
+	setupFreeBudget atomic.Int32
+	// dispatchFreeBudget bounds the number of ssu2DispatchBatch values ever
+	// allocated for dispatchFree at ssu2DispatchQueueSize, same as before, but
+	// lets them come into existence lazily under load instead of all at
+	// Start().
+	dispatchFreeBudget    atomic.Int32
+	activeSessions        atomic.Int32
+	tokenSecret           [sha256.Size]byte
+	ipv6Available         atomic.Bool
+	closing               atomic.Bool
+	networkID             uint8
+	outboundOnly          bool
+	disableIntroducers    bool
+	disableRelayGrants    bool
+	disablePeerTestHelper bool
+	// +checklocks:mu
+	started bool
+	// +checklocks:mu
+	closed bool
+	// +checklocks:directMu
+	directDrained bool
+	// egressDrained, guarded by egressMu, is set once failQueuedEgress runs.
+	// Enqueues holding the read lock check it so a slot can never land in
+	// the queue after the final drain, where no sender would report done.
+	//
+	// +checklocks:egressMu
+	egressDrained bool
+	addressPolicy dialAddressPolicy
 }
 
 // IOStats is the single atomic source for SSU2 socket accounting.
@@ -383,25 +405,61 @@ func (a ssu2PacketAddr) String() string           { return a.value.String() }
 func (a ssu2PacketAddr) AddrPort() netip.AddrPort { return a.value }
 
 type ssu2ReceiveJob struct {
-	batch *ssu2ReceiveBatch
-	index uint8
+	batch   *ssu2ReceiveBatch
+	lease   *pool.Lease
+	session *ssu2TransportSession
+	remote  netip.AddrPort
+	destID  uint64
+	length  uint16
+	index   uint8
 }
 
-type ssu2DispatchItem struct {
-	peer    foundation.Hash
-	message foundation.I2NPMessage
+const (
+	ssu2DispatchInlineEntries = 16
+	ssu2DispatchMaxEntries    = ssu2ReceiveBatchSize * 8
+)
+
+// ssu2DispatchEntry is a 24-byte pointer-free descriptor for one I2NP message
+// inside an ssu2DispatchBatch. When ownedIdx < 0, the payload is
+// batch.arena[off : off+length]; otherwise it is batch.owned[ownedIdx].
+type ssu2DispatchEntry struct {
+	header   foundation.I2NPHeader
+	off      uint16
+	length   uint16
+	ownedIdx int16
 }
 
-// ssu2DispatchBatch is leased to one authenticated receive packet. Borrowed
-// I2NP payload views are copied into arena at append time so the batch is
-// self-owned and receive workers never wait on delivery. Its fixed storage
-// keeps the receive path allocation-free and makes buffer ownership explicit.
+// ssu2DispatchBatch is leased to one authenticated receive packet (always one
+// peer). Borrowed I2NP payload views are copied into arena at append time so
+// the batch is self-owned and receive workers never wait on delivery.
 type ssu2DispatchBatch struct {
-	items     [ssu2ReceiveBatchSize * 8]ssu2DispatchItem
-	count     uint8
 	done      chan error
+	overflow  []ssu2DispatchEntry
+	owned     [][]byte
+	peer      foundation.Hash
+	inline    [ssu2DispatchInlineEntries]ssu2DispatchEntry
 	arena     [dataplanessu2.MaxIPv4PacketLen]byte
-	arenaUsed int
+	arenaUsed uint16
+	count     uint16
+}
+
+func (batch *ssu2DispatchBatch) messageAt(index int) foundation.I2NPMessage {
+	var entry ssu2DispatchEntry
+	if index < len(batch.inline) {
+		entry = batch.inline[index]
+	} else {
+		entry = batch.overflow[index-len(batch.inline)]
+	}
+	var payload []byte
+	if entry.ownedIdx >= 0 {
+		payload = batch.owned[entry.ownedIdx]
+	} else if entry.length > 0 {
+		payload = batch.arena[entry.off : entry.off+entry.length]
+	}
+	return foundation.I2NPMessage{
+		Header:  entry.header,
+		Payload: payload,
+	}
 }
 
 var directDispatchBatchPool = sync.Pool{
@@ -429,15 +487,39 @@ func (batch *ssu2DispatchBatch) drainDone() {
 	}
 }
 
+func (batch *ssu2DispatchBatch) wipe() {
+	if batch == nil {
+		return
+	}
+	if batch.arenaUsed > 0 {
+		clear(batch.arena[:min(int(batch.arenaUsed), len(batch.arena))])
+		batch.arenaUsed = 0
+	}
+	for i, payload := range batch.owned {
+		clear(payload)
+		batch.owned[i] = nil
+	}
+	batch.owned = batch.owned[:0]
+	if len(batch.overflow) > 0 {
+		clear(batch.overflow)
+		batch.overflow = batch.overflow[:0]
+	}
+	if batch.count > 0 {
+		clear(batch.inline[:min(int(batch.count), len(batch.inline))])
+		batch.count = 0
+	}
+	batch.peer = foundation.Hash{}
+}
+
 type ssu2EgressSlot struct {
-	data   [dataplanessu2.MaxIPv4PacketLen]byte
-	length int
+	done   chan error
 	addr   netip.AddrPort
+	flow   uint64
+	length int
 	zone   uint32
 	relay  bool
 	wait   bool
-	flow   uint64
-	done   chan error
+	data   [dataplanessu2.MaxIPv4PacketLen]byte
 }
 
 type ssu2EgressOptions struct {
@@ -473,62 +555,103 @@ func (m *SSU2Manager) clearIOBuffers() {
 			slot.length = 0
 		}
 	}
+	clearDispatch := func(batch *ssu2DispatchBatch) {
+		if batch != nil {
+			batch.wipe()
+			clear(batch.arena[:])
+		}
+	}
+drainMain:
 	for {
 		select {
 		case received := <-m.receiveFree:
 			clearReceive(received)
 		case job := <-m.authQueue:
-			clearReceive(job.batch)
+			if job.lease != nil {
+				job.lease.ReleaseSensitive()
+			} else {
+				clearReceive(job.batch)
+			}
 		case job := <-m.setupFree:
 			clear(job.data[:])
 		case job := <-m.setupQueue:
 			clear(job.data[:])
+		case batch := <-m.dispatchFree:
+			clearDispatch(batch)
 		case slot := <-m.egressFree:
 			clearSlot(slot)
 		case slot := <-m.egressQueue:
 			clearSlot(slot)
 		default:
-			return
+			break drainMain
 		}
+	}
+	for _, queue := range m.dispatchQueues {
+		for {
+			select {
+			case batch := <-queue:
+				clearDispatch(batch)
+			default:
+				goto nextDispatchQueue
+			}
+		}
+	nextDispatchQueue:
 	}
 }
 
+func ssu2TimeNano(t time.Time) int64 {
+	if t.IsZero() {
+		return 0
+	}
+	return t.UnixNano()
+}
+
+func ssu2MonoNano(t time.Time) int64 {
+	return monoTimeNano(t, time.Time{})
+}
+
 type ssu2TransportSession struct {
-	peer      foundation.Hash
-	sendID    uint64
-	receiveID uint64
-	inbound   bool
-	remoteMu  sync.RWMutex
 	// +checklocks:remoteMu
 	remote net.Addr
 	// +checklocks:sendMu
 	send *dataplanessu2.DataCipher
 	// +checklocks:receiveMu
-	receive    *dataplanessu2.DataCipher
-	lifetimeMu sync.RWMutex
+	receive *dataplanessu2.DataCipher
+	// +checklocks:sendMu
+	sentSlots []ssu2SentSlot
+	// +checklocks:sendMu
+	sentChunks [][]byte
+	// +checklocks:sendMu
+	sendCapacityAvailable chan struct{}
+	// +checklocks:fragmentMu
+	fragments map[uint32]*ssu2FragmentAssembly
+	// fragmentPool is the manager-wide reassembly budget; nil disables it.
+	fragmentPool *atomic.Int64
+	// +checklocks:pathMu
+	candidate *ssu2PathCandidate
+	packetMu  ssu2SendMutex
 
-	sendMu   sync.Mutex
-	packetMu ssu2SendMutex
+	sendID    uint64
+	receiveID uint64
 	// +checklocks:sendMu
-	closing   bool
-	receiveMu sync.Mutex
-	// +checklocks:sendMu
-	nextPacket uint32
+	inUseMask [4]uint64
 	// +checklocks:sendMu
 	nextSentGen uint64
 	// +checklocks:sendMu
-	sendPacket [dataplanessu2.MaxIPv4PacketLen]byte
-	frameMu    ssu2SendMutex
-	// +checklocks:frameMu
-	frame [dataplanessu2.MaxIPv4PacketLen]byte
-	// +checklocks:receiveMu
-	received dataplanessu2.ACKTracker
+	rto time.Duration
 	// +checklocks:sendMu
-	sent map[uint32]*ssu2SentPacket
+	rtt time.Duration
 	// +checklocks:sendMu
-	sentSlots []*ssu2SentPacket
+	rttDeviation time.Duration
 	// +checklocks:sendMu
-	sentChunks [][]byte
+	lastCongestionNano int64
+	// +checklocks:sendMu
+	degradedUntilNano  int64
+	packetsTransmitted atomic.Uint64
+	// +checklocks:sendMu
+	packetsRetransmitted uint64
+	lastActivityNano     atomic.Int64
+	nextKeepaliveNano    atomic.Int64
 	// +checklocks:sendMu
 	sentIdleTicks int
 	// +checklocks:sendMu
@@ -539,50 +662,39 @@ type ssu2TransportSession struct {
 	slowStartThreshold int
 	// +checklocks:sendMu
 	cwndIncreaseAccum int
-	// +checklocks:sendMu
-	rto time.Duration
-	// +checklocks:sendMu
-	rtt time.Duration
-	// +checklocks:sendMu
-	rttDeviation time.Duration
-	// +checklocks:sendMu
-	lastCongestion time.Time
-	// +checklocks:sendMu
-	degradedUntil time.Time
-	// +checklocks:sendMu
-	sendCapacityAvailable chan struct{}
-	largeMTU              int
-	mtu                   atomic.Int32
-	// +checklocks:sendMu
-	packetsTransmitted uint64
-	// +checklocks:sendMu
-	packetsRetransmitted uint64
-	fragmentMu           sync.Mutex
-	ackMu                sync.Mutex
-	ackQueued            atomic.Bool
-	ackNeeded            atomic.Bool
-	unackedACKCount      atomic.Int32
-	// +checklocks:ackMu
-	ackPayload [3 + 5 + 2*dataplanessu2.MaxACKRanges]byte
-	// +checklocks:fragmentMu
-	fragments map[uint32]*ssu2FragmentAssembly
+	largeMTU          int
 	// +checklocks:fragmentMu
 	fragmentBytes int
-	// fragmentPool is the manager-wide reassembly budget; nil disables it.
-	fragmentPool *atomic.Int64
-
-	lastActivityNano  atomic.Int64
-	nextKeepaliveNano atomic.Int64
-	pathMu            sync.Mutex
-	// +checklocks:pathMu
-	candidate   *ssu2PathCandidate
-	releaseOnce sync.Once
+	remoteMu      sync.RWMutex
+	lifetimeMu    sync.RWMutex
+	sendMu        sync.Mutex
+	receiveMu     sync.Mutex
+	fragmentMu    sync.Mutex
+	ackMu         sync.Mutex
+	pathMu        sync.Mutex
+	releaseOnce   sync.Once
+	// +checklocks:sendMu
+	nextPacket      uint32
+	mtu             atomic.Int32
+	unackedACKCount atomic.Int32
+	ackQueued       atomic.Bool
+	ackNeeded       atomic.Bool
+	inbound         bool
+	// +checklocks:sendMu
+	closing bool
+	// +checklocks:receiveMu
+	received dataplanessu2.ACKTracker
+	peer     foundation.Hash
+	// +checklocks:sendMu
+	sendPacket [dataplanessu2.MaxIPv4PacketLen]byte
+	// +checklocks:ackMu
+	ackPayload [3 + 5 + 2*dataplanessu2.MaxACKRanges]byte
 }
 
 type ssu2PathCandidate struct {
-	remote    *net.UDPAddr
-	challenge [8]byte
-	expires   time.Time
+	remote      *net.UDPAddr
+	expiresNano int64
+	challenge   [8]byte
 }
 
 func (s *ssu2TransportSession) ReleaseSensitive() {
@@ -602,9 +714,8 @@ func (s *ssu2TransportSession) ReleaseSensitive() {
 		// users additionally serialize on their directional locks.
 		s.lifetimeMu.Lock()
 		defer s.lifetimeMu.Unlock()
-		// Terminal release follows the nested user order: framing, ACK,
+		// Terminal release follows the nested user order: ACK,
 		// receive, packet serialization, then send state.
-		s.frameMu.Lock()
 		s.ackMu.Lock()
 		s.receiveMu.Lock()
 		s.packetMu.Lock()
@@ -618,17 +729,11 @@ func (s *ssu2TransportSession) ReleaseSensitive() {
 			s.receive = nil
 		}
 		clear(s.sendPacket[:])
-		clear(s.frame[:])
-		for _, slot := range s.sentSlots {
-			slot.release()
-		}
-		for _, packet := range s.sent {
-			packet.release()
-		}
-		clear(s.sent)
+		clear(s.sentSlots)
 		for _, chunk := range s.sentChunks {
 			clear(chunk)
 		}
+		s.inUseMask = [4]uint64{}
 		s.sentSlots = nil
 		s.sentChunks = nil
 		s.sendMu.Unlock()
@@ -636,7 +741,6 @@ func (s *ssu2TransportSession) ReleaseSensitive() {
 		clear(s.ackPayload[:])
 		s.receiveMu.Unlock()
 		s.ackMu.Unlock()
-		s.frameMu.Unlock()
 		s.fragmentMu.Lock()
 		for _, fragment := range s.fragments {
 			clear(fragment.first)
@@ -676,29 +780,172 @@ func (s *ssu2TransportSession) setRemote(remote net.Addr) {
 	s.remoteMu.Unlock()
 }
 
-type ssu2SentPacket struct {
-	// storage is this slot's fixed backing buffer, sized once at
-	// growSentSlotsLocked time and never reallocated for the slot's
-	// lifetime; payload is always a reslice of storage. Keeping storage
-	// pinned per *ssu2SentPacket (rather than in one contiguous session-wide
-	// buffer indexed by position) lets sentSlots grow via append without
-	// invalidating slots already referenced from the session's sent map.
-	storage             []byte
-	payload             []byte
-	sentAt              time.Time
-	firstSentAt         time.Time
-	windowBytes         int
-	packetSize          int
-	latestPacket        uint32
-	nackThrough         uint32
-	attempts            uint8
-	nacks               uint8
-	fast                bool
-	requestImmediateACK bool
-	acknowledged        bool
-	ackNext             *ssu2SentPacket
-	gen                 uint64
-	inUse               bool
+const (
+	ssu2SentFlagFast                uint8 = 1 << 0
+	ssu2SentFlagRequestImmediateACK uint8 = 1 << 1
+)
+
+// ssu2SentSlot is a 64-byte pointer-free (noscan) retransmission descriptor.
+// Payload bytes live in ssu2TransportSession.sentChunks indexed by slot index.
+type ssu2SentSlot struct {
+	sentAtNano      int64
+	firstSentAtNano int64
+	gen             uint64
+	packetNumbers   [6]uint32
+	nackThrough     uint32
+	payloadLen      uint16
+	windowBytes     uint16
+	packetSize      uint16
+	attempts        uint8
+	nacks           uint8
+	flags           uint8
+	pnCount         uint8
+}
+
+func (slot *ssu2SentSlot) latestPacket() uint32 {
+	if slot.pnCount == 0 {
+		return 0
+	}
+	return slot.packetNumbers[slot.pnCount-1]
+}
+
+func ssu2SentSlotChunkPos(slotIdx int) (chunkIdx, off int) {
+	if slotIdx < ssu2InitialTrackedPackets {
+		return 0, slotIdx
+	}
+	bit := bits.Len(uint(slotIdx)) - 1
+	return bit - 3, slotIdx - (1 << bit)
+}
+
+// +checklocks:s.sendMu
+func (s *ssu2TransportSession) sentSlotStorageLocked(slotIdx int) []byte {
+	chunkIdx, off := ssu2SentSlotChunkPos(slotIdx)
+	start := off * dataplanessu2.MaxIPv4PacketLen
+	return s.sentChunks[chunkIdx][start : start+dataplanessu2.MaxIPv4PacketLen : start+dataplanessu2.MaxIPv4PacketLen]
+}
+
+// +checklocks:s.sendMu
+func (s *ssu2TransportSession) sentSlotPayloadLocked(slotIdx int) []byte {
+	return s.sentSlotStorageLocked(slotIdx)[:s.sentSlots[slotIdx].payloadLen]
+}
+
+// +checklocks:s.sendMu
+func (s *ssu2TransportSession) hasSentInUseLocked() bool {
+	return (s.inUseMask[0] | s.inUseMask[1] | s.inUseMask[2] | s.inUseMask[3]) != 0
+}
+
+// +checklocks:s.sendMu
+func (s *ssu2TransportSession) sentCountLocked() int {
+	return bits.OnesCount64(s.inUseMask[0]) +
+		bits.OnesCount64(s.inUseMask[1]) +
+		bits.OnesCount64(s.inUseMask[2]) +
+		bits.OnesCount64(s.inUseMask[3])
+}
+
+// +checklocksexclude:s.sendMu
+func (s *ssu2TransportSession) sentCount() int {
+	s.sendMu.Lock()
+	count := s.sentCountLocked()
+	s.sendMu.Unlock()
+	return count
+}
+
+// +checklocks:s.sendMu
+func (s *ssu2TransportSession) isSentSlotInUseLocked(slotIdx int) bool {
+	if slotIdx < 0 || slotIdx >= len(s.sentSlots) {
+		return false
+	}
+	return s.inUseMask[slotIdx>>6]&(uint64(1)<<(slotIdx&63)) != 0
+}
+
+// +checklocks:s.sendMu
+func (s *ssu2TransportSession) hasSentPacketLocked(pn uint32) bool {
+	for w := range s.inUseMask {
+		mask := s.inUseMask[w]
+		base := w * 64
+		for mask != 0 {
+			bit := bits.TrailingZeros64(mask)
+			mask &= mask - 1
+			slot := &s.sentSlots[base+bit]
+			for i := range int(slot.pnCount) {
+				if slot.packetNumbers[i] == pn {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// +checklocksexclude:s.sendMu
+func (s *ssu2TransportSession) hasSentPacket(pn uint32) bool {
+	s.sendMu.Lock()
+	found := s.hasSentPacketLocked(pn)
+	s.sendMu.Unlock()
+	return found
+}
+
+// +checklocks:s.sendMu
+func (s *ssu2TransportSession) recordSentPacketNumberLocked(slotIdx int, pn uint32) {
+	slot := &s.sentSlots[slotIdx]
+	if int(slot.pnCount) < len(slot.packetNumbers) {
+		slot.packetNumbers[slot.pnCount] = pn
+		slot.pnCount++
+		return
+	}
+	slot.packetNumbers[len(slot.packetNumbers)-1] = pn
+}
+
+// +checklocks:s.sendMu
+func (s *ssu2TransportSession) releaseSentSlotLocked(slotIdx int) {
+	slot := &s.sentSlots[slotIdx]
+	if slot.payloadLen > 0 {
+		clear(s.sentSlotStorageLocked(slotIdx)[:slot.payloadLen])
+	}
+	*slot = ssu2SentSlot{}
+	s.inUseMask[slotIdx>>6] &^= uint64(1) << (slotIdx & 63)
+}
+
+// +checklocks:s.sendMu
+func (s *ssu2TransportSession) firstFreeSentSlotLocked() int {
+	limit := len(s.sentSlots)
+	for w := range s.inUseMask {
+		base := w * 64
+		if base >= limit {
+			return -1
+		}
+		inv := ^s.inUseMask[w]
+		if inv == 0 {
+			continue
+		}
+		idx := base + bits.TrailingZeros64(inv)
+		if idx < limit {
+			return idx
+		}
+		return -1
+	}
+	return -1
+}
+
+// +checklocks:s.sendMu
+func (s *ssu2TransportSession) anySentSlotInUseRangeLocked(start, end int) bool {
+	for idx := start; idx < end; {
+		w := idx >> 6
+		bit := idx & 63
+		wordEnd := min(end, (w+1)*64)
+		width := wordEnd - idx
+		var rangeMask uint64
+		if width == 64 {
+			rangeMask = ^uint64(0)
+		} else {
+			rangeMask = ((uint64(1) << width) - 1) << bit
+		}
+		if s.inUseMask[w]&rangeMask != 0 {
+			return true
+		}
+		idx = wordEnd
+	}
+	return false
 }
 
 // +checklocksexclude:s.sendMu
@@ -712,7 +959,7 @@ func (s *ssu2TransportSession) initReliability(largeMTU int) {
 	s.sendWindowRemaining = s.sendWindowBytes
 	s.slowStartThreshold = ssu2InitialSlowStart
 	s.rto = ssu2RetransmitInterval
-	s.sent = make(map[uint32]*ssu2SentPacket, ssu2InitialTrackedPackets)
+	s.inUseMask = [4]uint64{}
 	// Retransmission tracking starts small (the initial congestion window is
 	// a handful of packets) and grows on demand in retainPayload, up to the
 	// same ssu2MaxTrackedPackets ceiling this replaced eager allocation
@@ -720,84 +967,61 @@ func (s *ssu2TransportSession) initReliability(largeMTU int) {
 	s.growSentSlotsLocked(ssu2InitialTrackedPackets)
 }
 
-// growSentSlotsLocked appends fresh, never-in-use slots until sentSlots
-// holds at least to (capped at ssu2MaxTrackedPackets). It only ever appends:
-// existing slots keep their identity and backing storage, so *ssu2SentPacket
-// values already held in s.sent stay valid across a grow. Callers hold
-// sendMu.
+// growSentSlotsLocked appends fresh, never-in-use slots in doubling steps
+// (16 -> 32 -> 64 -> 128 -> 256) until sentSlots holds at least to (capped at
+// ssu2MaxTrackedPackets). Doubling steps keep ssu2SentSlotChunkPos O(1).
+// Callers hold sendMu.
 //
 // +checklocks:s.sendMu
 func (s *ssu2TransportSession) growSentSlotsLocked(to int) {
 	to = min(to, ssu2MaxTrackedPackets)
-	add := to - len(s.sentSlots)
-	if add <= 0 {
-		return
-	}
-	chunk := make([]byte, add*dataplanessu2.MaxIPv4PacketLen)
-	s.sentChunks = append(s.sentChunks, chunk)
-	if s.sentSlots == nil {
-		s.sentSlots = make([]*ssu2SentPacket, 0, to)
-	}
-	for index := range add {
-		start := index * dataplanessu2.MaxIPv4PacketLen
-		storage := chunk[start : start+dataplanessu2.MaxIPv4PacketLen : start+dataplanessu2.MaxIPv4PacketLen]
-		s.sentSlots = append(s.sentSlots, &ssu2SentPacket{storage: storage, payload: storage[:0]})
+	for len(s.sentSlots) < to {
+		var nextLen int
+		if len(s.sentSlots) == 0 {
+			nextLen = ssu2InitialTrackedPackets
+		} else {
+			nextLen = min(len(s.sentSlots)*2, ssu2MaxTrackedPackets)
+		}
+		add := nextLen - len(s.sentSlots)
+		if add <= 0 {
+			return
+		}
+		chunk := make([]byte, add*dataplanessu2.MaxIPv4PacketLen)
+		s.sentChunks = append(s.sentChunks, chunk)
+		if cap(s.sentSlots) < nextLen {
+			grown := make([]ssu2SentSlot, len(s.sentSlots), nextLen)
+			copy(grown, s.sentSlots)
+			s.sentSlots = grown
+		}
+		s.sentSlots = s.sentSlots[:nextLen]
 	}
 }
 
 // +checklocks:s.sendMu
-func (s *ssu2TransportSession) retainPayload(payload []byte, now time.Time) *ssu2SentPacket {
+func (s *ssu2TransportSession) retainPayload(payload []byte, now time.Time) int {
 	if len(payload) > dataplanessu2.MaxIPv4PacketLen {
-		return nil
+		return -1
 	}
+	nowNano := ssu2MonoNano(now)
 	for {
-		for _, slot := range s.sentSlots {
-			if slot.inUse {
-				continue
-			}
-			slot.payload = slot.storage[:copy(slot.storage, payload)]
-			slot.sentAt = now
-			slot.firstSentAt = now
-			slot.windowBytes = 0
-			slot.packetSize = 0
-			slot.latestPacket = 0
-			slot.nackThrough = 0
-			slot.attempts = 0
-			slot.nacks = 0
-			slot.fast = false
-			slot.acknowledged = false
-			slot.ackNext = nil
+		if idx := s.firstFreeSentSlotLocked(); idx >= 0 {
+			storage := s.sentSlotStorageLocked(idx)
+			n := copy(storage, payload)
 			s.nextSentGen++
-			slot.gen = s.nextSentGen
-			slot.inUse = true
-			return slot
+			s.sentSlots[idx] = ssu2SentSlot{
+				sentAtNano:      nowNano,
+				firstSentAtNano: nowNano,
+				gen:             s.nextSentGen,
+				payloadLen:      uint16(n),
+			}
+			s.inUseMask[idx>>6] |= uint64(1) << (idx & 63)
+			return idx
 		}
 		if len(s.sentSlots) >= ssu2MaxTrackedPackets {
-			return nil
+			return -1
 		}
 		s.growSentSlotsLocked(max(ssu2InitialTrackedPackets, len(s.sentSlots)*2))
 	}
-}
-
-func (p *ssu2SentPacket) release() {
-	if p == nil {
-		return
-	}
-	clear(p.payload)
-	p.payload = p.payload[:0]
-	p.sentAt = time.Time{}
-	p.firstSentAt = time.Time{}
-	p.windowBytes = 0
-	p.packetSize = 0
-	p.latestPacket = 0
-	p.nackThrough = 0
-	p.attempts = 0
-	p.nacks = 0
-	p.fast = false
-	p.acknowledged = false
-	p.ackNext = nil
-	p.gen = 0
-	p.inUse = false
 }
 
 // maintainSentCapacity is retransmitLoop's per-tick hook for releasing
@@ -824,13 +1048,7 @@ func (s *ssu2TransportSession) shrinkSentSlotsLocked() {
 		s.sentIdleTicks = 0
 		return
 	}
-	inUse := 0
-	for _, slot := range s.sentSlots {
-		if slot.inUse {
-			inUse++
-		}
-	}
-	if inUse*2 >= len(s.sentSlots) {
+	if s.sentCountLocked()*2 >= len(s.sentSlots) {
 		s.sentIdleTicks = 0
 		return
 	}
@@ -842,13 +1060,10 @@ func (s *ssu2TransportSession) shrinkSentSlotsLocked() {
 	lastChunk := s.sentChunks[len(s.sentChunks)-1]
 	lastChunkSlots := len(lastChunk) / dataplanessu2.MaxIPv4PacketLen
 	tailStart := len(s.sentSlots) - lastChunkSlots
-	for _, slot := range s.sentSlots[tailStart:] {
-		if slot.inUse {
-			return
-		}
+	if s.anySentSlotInUseRangeLocked(tailStart, len(s.sentSlots)) {
+		return
 	}
 	clear(lastChunk)
-	// Reslicing alone leaves backing-array references visible to the GC.
 	clear(s.sentSlots[tailStart:])
 	s.sentChunks[len(s.sentChunks)-1] = nil
 	s.sentChunks = s.sentChunks[:len(s.sentChunks)-1]
@@ -856,63 +1071,64 @@ func (s *ssu2TransportSession) shrinkSentSlotsLocked() {
 }
 
 type ssu2FragmentAssembly struct {
-	header    foundation.I2NPTransportHeader
-	first     []byte
-	following map[uint8][]byte
-	last      uint8
-	size      int
-	created   time.Time
+	first       []byte
+	following   map[uint8][]byte
+	header      foundation.I2NPTransportHeader
+	size        int
+	createdNano int64
+	last        uint8
 }
+
 type ssu2OutboundPending struct {
-	peer    foundation.Hash
-	remote  *net.UDPAddr
-	address ssu2PeerAddress
+	remote *net.UDPAddr
 	// +checklocks:parseMu
-	initiator     *dataplanessu2.Initiator
-	destinationID uint64
-	sourceID      uint64
-	tokenSent     bool
-	retryAccepted bool
-	introduced    bool
-	confirming    bool
-	phase         string
-	parseMu       sync.Mutex
-	releaseOnExit atomic.Bool
-	releaseOnce   sync.Once
-	// +checklocks:parseMu
-	packet          [dataplanessu2.MaxIPv4PacketLen]byte
+	initiator       *dataplanessu2.Initiator
+	phase           string
 	ready           chan struct{}
 	err             error
 	timer           *time.Timer
 	retransmitTimer *time.Timer
-	retransmitGen   uint64
-	waiters         int
+	address         ssu2PeerAddress
+
+	destinationID uint64
+	sourceID      uint64
+	retransmitGen uint64
+	waiters       int
+	parseMu       sync.Mutex
+	releaseOnce   sync.Once
+	releaseOnExit atomic.Bool
+	tokenSent     bool
+	retryAccepted bool
+	introduced    bool
+	confirming    bool
+	peer          foundation.Hash
+	// +checklocks:parseMu
+	packet [dataplanessu2.MaxIPv4PacketLen]byte
 }
 
 const ssu2MaxStagedEarlyPackets = 8
 
 type ssu2StagedPacket struct {
+	lease  *pool.Lease
 	remote netip.AddrPort
-	length int
-	data   [dataplanessu2.MaxIPv4PacketLen]byte
+	length uint16
 }
 
 type ssu2InboundPending struct {
-	reassemblyMu sync.Mutex
-	remote       net.Addr
-	source       netip.Prefix
-	sendID       uint64
-	// sequence orders entries by admission for oldest-first eviction.
-	sequence uint64
+	remote net.Addr
+	source netip.Prefix
 	// +checklocks:reassemblyMu
 	responder *dataplanessu2.Responder
 	// +checklocks:reassemblyMu
 	reassembly *dataplanessu2.ConfirmedReassembler
 	timer      *time.Timer
 	// +checklocks:reassemblyMu
-	stagedPackets [ssu2MaxStagedEarlyPackets]ssu2StagedPacket
-	// +checklocks:reassemblyMu
-	stagedCount int
+	staged []ssu2StagedPacket
+
+	sendID uint64
+	// sequence orders entries by admission for oldest-first eviction.
+	sequence     uint64
+	reassemblyMu sync.Mutex
 }
 
 // +checklocks:p.reassemblyMu
@@ -925,11 +1141,11 @@ func (p *ssu2InboundPending) releaseSensitiveHeld() {
 		p.reassembly.ReleaseSensitive()
 		p.reassembly = nil
 	}
-	for i := range p.stagedPackets {
-		clear(p.stagedPackets[i].data[:])
-		p.stagedPackets[i].length = 0
+	for i := range p.staged {
+		p.staged[i].lease.ReleaseSensitive()
+		p.staged[i] = ssu2StagedPacket{}
 	}
-	p.stagedCount = 0
+	p.staged = nil
 }
 
 // +checklocksexclude:p.reassemblyMu
@@ -940,39 +1156,39 @@ func (p *ssu2InboundPending) releaseSensitive() {
 }
 
 type ssu2RelayRequest struct {
-	target     foundation.Hash
-	introducer foundation.Hash
-	address    ssu2PeerAddress
-	endpoint   netip.AddrPort
-	ready      chan struct{}
-	expires    time.Time
-	timer      *time.Timer
-	started    bool
-	completed  bool
-	err        error
+	ready       chan struct{}
+	err         error
+	timer       *time.Timer
+	endpoint    netip.AddrPort
+	address     ssu2PeerAddress
+	expiresNano int64
+	target      foundation.Hash
+	introducer  foundation.Hash
+	started     bool
+	completed   bool
 }
 
 type ssu2RelayForward struct {
 	alice   *ssu2TransportSession
 	charlie *ssu2TransportSession
 	// source is Alice's ssu2InboundSourceKey when the request arrived.
-	source  netip.Prefix
-	expires time.Time
+	source      netip.Prefix
+	expiresNano int64
 }
 
 type ssu2RelayTagLease struct {
-	peer     foundation.Hash
-	tag      uint32
-	expires  time.Time
-	renewing bool
+	expiresNano int64
+	peer        foundation.Hash
+	tag         uint32
+	renewing    bool
 }
 
 type ssu2NewTokenLease struct {
-	peer        foundation.Hash
 	endpoint    string
 	destination uint64
 	token       uint64
-	expires     time.Time
+	expiresNano int64
+	peer        foundation.Hash
 }
 
 // SSU2TokenSnapshot is a serializable view of one peer-issued SSU2 NewToken
@@ -987,23 +1203,23 @@ type SSU2TokenSnapshot struct {
 
 // ssu2PeerTestState records only authenticated observations. It is bounded by
 type ssu2PeerTestState struct {
-	nonce            uint32
-	bob              foundation.Hash
-	alice            foundation.Hash
-	charlie          foundation.Hash
-	message6Received bool
-	endpoint         netip.AddrPort
-	expires          time.Time
 	message4         *dataplanessu2.PeerTestBlock
 	message5         *dataplanessu2.PeerTestBlock
 	message7         *dataplanessu2.PeerTestBlock
-	message5Peer     foundation.Hash
-	message5Source   netip.AddrPort
-	message7Source   netip.AddrPort
-	message6Sent     bool
 	timer            *time.Timer
 	sixTimer         *time.Timer
 	diagnostic       string
+	endpoint         netip.AddrPort
+	message5Source   netip.AddrPort
+	message7Source   netip.AddrPort
+	expiresNano      int64
+	nonce            uint32
+	message6Received bool
+	message6Sent     bool
+	bob              foundation.Hash
+	alice            foundation.Hash
+	charlie          foundation.Hash
+	message5Peer     foundation.Hash
 }
 
 type ssu2PeerTestEvidence struct {
@@ -1015,16 +1231,16 @@ type ssu2PeerTestEvidence struct {
 // ssu2RelayIntroClaim records a RelayIntro nonce this router acted on as
 // Charlie, for replay suppression and the per-introducer rate limit.
 type ssu2RelayIntroClaim struct {
-	bob  foundation.Hash
-	seen time.Time
+	seenNano int64
+	bob      foundation.Hash
 }
 
 type ssu2DeferredRelayIntro struct {
-	bob     *ssu2TransportSession
-	intro   dataplanessu2.RelayIntro
-	attempt uint8
-	expires time.Time
-	timer   *time.Timer
+	bob         *ssu2TransportSession
+	timer       *time.Timer
+	intro       dataplanessu2.RelayIntro
+	expiresNano int64
+	attempt     uint8
 }
 
 // ssu2RelayStoreJob transfers a validated relay forward to the bounded
@@ -1040,19 +1256,19 @@ type ssu2RelayStoreJob struct {
 }
 
 // ssu2RouterInfoStoreSnapshot holds immutable RouterInfo-store bytes shared
-// through SSU2Manager.routerInfoStores. stored orders eviction once the cache
+// through SSU2Manager.routerInfoStores. storedNano orders eviction once the cache
 // reaches the session limit.
 type ssu2RouterInfoStoreSnapshot struct {
 	raw        []byte
 	compressed []byte
+	storedNano int64
 	hash       foundation.Hash
-	stored     time.Time
 }
 
 type ssu2PeerAddress struct {
 	host       string
-	port       uint16
 	mtu        int
+	port       uint16
 	introducer bool
 	static     [32]byte
 	intro      [32]byte
@@ -1133,7 +1349,7 @@ func NewSSU2Manager(config SSU2ManagerConfig) (*SSU2Manager, error) {
 		introducers:           make(map[uint32]foundation.Hash),
 		relayGrants:           make(map[foundation.Hash]ssu2RelayTagLease),
 		advertisedRelays:      make(map[foundation.Hash]ssu2RelayTagLease),
-		relayTagPending:       make(map[foundation.Hash]time.Time),
+		relayTagPending:       make(map[foundation.Hash]int64),
 		newTokens:             make(map[string]ssu2NewTokenLease),
 		peerTests:             make(map[uint32]*ssu2PeerTestState),
 		symmetricEvidence:     make(map[string]ssu2PeerTestEvidence),
@@ -1175,13 +1391,17 @@ func (m *SSU2Manager) Start(parent context.Context, bindings TransportBindings) 
 			return batchErr
 		}
 	}
-	receiveFree := make(chan *ssu2ReceiveBatch, ssu2ReceiveBatchCount)
-	for range ssu2ReceiveBatchCount {
-		batch, err := dataplanessu2.NewBatch(ssu2ReceiveBatchSize, dataplanessu2.MaxIPv4PacketLen)
-		if err != nil {
-			return err
+	directSock, useDirect := bindings.SSU2.(directDeliverUDPSocket)
+	var receiveFree chan *ssu2ReceiveBatch
+	if !useDirect {
+		receiveFree = make(chan *ssu2ReceiveBatch, ssu2ReceiveBatchCount)
+		for range ssu2ReceiveBatchCount {
+			batch, err := dataplanessu2.NewBatch(ssu2ReceiveBatchSize, dataplanessu2.MaxIPv4PacketLen)
+			if err != nil {
+				return err
+			}
+			receiveFree <- &ssu2ReceiveBatch{batch: batch}
 		}
-		receiveFree <- &ssu2ReceiveBatch{batch: batch}
 	}
 	egressFree := make(chan *ssu2EgressSlot, ssu2EgressSlots)
 	for range ssu2EgressSlots {
@@ -1196,6 +1416,9 @@ func (m *SSU2Manager) Start(parent context.Context, bindings TransportBindings) 
 	m.started = true
 	m.conn = bindings.SSU2
 	m.batchConn = batchConn
+	if useDirect {
+		m.directSocket = directSock
+	}
 	m.ipv6Available.Store(ssu2IPv6Available(bindings.SSU2))
 	m.bindings = bindings
 	m.ctx, m.cancel = context.WithCancel(parent)
@@ -1230,10 +1453,25 @@ func (m *SSU2Manager) Start(parent context.Context, bindings TransportBindings) 
 			m.metrics.SetSSU2KernelDropAccounting(1)
 		}
 	}
+	m.publishRuntimeLocked()
 	m.mu.Unlock()
 
-	m.wg.Add(6 + authWorkers + dispatchWorkers + relayWorkers + setupWorkers)
-	go m.readLoop()
+	m.directMu.Lock()
+	m.directDrained = false
+	m.directMu.Unlock()
+
+	if useDirect {
+		directSock.setDirectDeliver(m.enqueueInboundLease)
+	}
+
+	extraLoops := 5
+	if !useDirect {
+		extraLoops++
+	}
+	m.wg.Add(extraLoops + authWorkers + dispatchWorkers + relayWorkers + setupWorkers)
+	if !useDirect {
+		go m.readLoop()
+	}
 	for range authWorkers {
 		go m.authLoop()
 	}
@@ -1257,9 +1495,26 @@ func (m *SSU2Manager) Start(parent context.Context, bindings TransportBindings) 
 	}()
 	go func() {
 		m.wg.Wait()
+		m.drainDirectAuthQueue()
 		close(m.done)
 	}()
 	return nil
+}
+
+func (m *SSU2Manager) drainDirectAuthQueue() {
+	m.directMu.Lock()
+	m.directDrained = true
+	for {
+		select {
+		case job := <-m.authQueue:
+			if job.lease != nil {
+				job.lease.ReleaseSensitive()
+			}
+		default:
+			m.directMu.Unlock()
+			return
+		}
+	}
 }
 
 // Close unblocks UDP reception and releases all callers waiting for a pending
@@ -1267,6 +1522,7 @@ func (m *SSU2Manager) Start(parent context.Context, bindings TransportBindings) 
 func (m *SSU2Manager) Close() error {
 	var closeErr error
 	m.close.Do(func() {
+		m.closing.Store(true)
 		sessions := make(map[*ssu2TransportSession]struct{})
 		m.mu.Lock()
 		m.closed = true
@@ -1274,6 +1530,7 @@ func (m *SSU2Manager) Close() error {
 		inbounds := make([]*ssu2InboundPending, 0, len(m.inbound))
 		batchConn := m.batchConn
 		conn := m.conn
+		directSock := m.directSocket
 		cancel := m.cancel
 		for _, pending := range m.outbound {
 			if m.finishOutboundLocked(pending, ErrSSU2Session) {
@@ -1321,6 +1578,9 @@ func (m *SSU2Manager) Close() error {
 		clear(m.sessionsByID)
 		m.activeSessions.Store(0)
 		m.mu.Unlock()
+		if directSock != nil {
+			directSock.setDirectDeliver(nil)
+		}
 		if cancel != nil {
 			cancel()
 		}
@@ -1425,7 +1685,7 @@ func (m *SSU2Manager) PreparedViableSession(peer foundation.Hash) (SessionSender
 		return nil, false, false
 	}
 	session.sendMu.Lock()
-	viable := !session.closing && session.send != nil && !m.now().Before(session.degradedUntil)
+	viable := !session.closing && session.send != nil && (session.degradedUntilNano == 0 || ssu2TimeNano(m.now()) >= session.degradedUntilNano)
 	session.sendMu.Unlock()
 	return ssu2SessionSender{manager: m, session: session}, true, viable
 }
@@ -1448,7 +1708,7 @@ func (m *SSU2Manager) SessionViable(peer foundation.Hash) bool {
 	if session.closing || session.send == nil {
 		return false
 	}
-	return !m.now().Before(session.degradedUntil)
+	return session.degradedUntilNano == 0 || ssu2TimeNano(m.now()) >= session.degradedUntilNano
 }
 
 func (m *SSU2Manager) ActiveSessionCount() int {
@@ -1581,7 +1841,7 @@ func (m *SSU2Manager) sendSessionTermination(session *ssu2TransportSession, conn
 	if !session.closing && session.send != nil && session.nextPacket != 0 {
 		// SSU2 Termination block: type=6, len=9 (8B valid data count + 1B reason=0 normal close).
 		var term = [12]byte{dataplanessu2.BlockTermination, 0, 9}
-		if sealed, err := session.send.SealDataTo(wire[:], ssu2DataHeader(session.sendID, session.nextPacket, false), term[:]); err == nil {
+		if sealed, err := session.send.SealDataToUnlocked(wire[:], ssu2DataHeader(session.sendID, session.nextPacket, false), term[:]); err == nil {
 			session.nextPacket++
 			packet = sealed
 		}
@@ -1729,7 +1989,7 @@ func (m *SSU2Manager) StartPeerTest(ctx context.Context, bob foundation.Hash) er
 	}
 	state := &ssu2PeerTestState{
 		nonce: nonce, bob: bob, alice: bindings.LocalInfo.Hash(), endpoint: endpoint,
-		expires: m.now().Add(m.timeout),
+		expiresNano: ssu2TimeNano(m.now().Add(m.timeout)),
 	}
 	m.mu.Lock()
 	if !m.runningLocked() || len(m.peerTests) >= m.maxPending || m.peerTests[nonce] != nil {
@@ -1763,9 +2023,10 @@ func (m *SSU2Manager) handleRelayTagRequest(session *ssu2TransportSession) {
 		return
 	}
 	now := m.now()
+	nowNano := ssu2TimeNano(now)
 	m.mu.Lock()
 	lease, exists := m.relayGrants[session.peer]
-	if exists && !lease.expires.After(now) {
+	if exists && lease.expiresNano <= nowNano {
 		delete(m.relayGrants, session.peer)
 		if m.introducers[lease.tag] == session.peer {
 			delete(m.introducers, lease.tag)
@@ -1789,13 +2050,14 @@ func (m *SSU2Manager) handleRelayTagRequest(session *ssu2TransportSession) {
 		}
 	}
 	lease.peer = session.peer
-	lease.expires = now.Add(m.tokenLifetime)
+	expiresAt := now.Add(m.tokenLifetime)
+	lease.expiresNano = ssu2TimeNano(expiresAt)
 	m.relayGrants[session.peer] = lease
 	m.introducers[lease.tag] = session.peer
 	m.mu.Unlock()
 
 	var storage [32]byte
-	block, err := dataplanessu2.MarshalRelayTagBlock(storage[:0], dataplanessu2.RelayTag{Tag: lease.tag, Expiration: uint32(lease.expires.Unix())})
+	block, err := dataplanessu2.MarshalRelayTagBlock(storage[:0], dataplanessu2.RelayTag{Tag: lease.tag, Expiration: uint32(expiresAt.Unix())})
 	if err == nil {
 		_ = m.sendSessionData(session, block, true)
 	}
@@ -1807,18 +2069,20 @@ func (m *SSU2Manager) handleRelayTag(session *ssu2TransportSession, tag dataplan
 	if tag.Tag == 0 || !expires.After(now) || expires.Sub(now) > m.tokenLifetime {
 		return
 	}
+	nowNano := ssu2TimeNano(now)
+	expiresNano := ssu2TimeNano(expires)
 	changed := false
 	m.mu.Lock()
 	existing, exists := m.advertisedRelays[session.peer]
 	pendingUntil, requested := m.relayTagPending[session.peer]
-	handleRelayTagSelected := m.runningLocked() && requested && pendingUntil.After(now)
+	handleRelayTagSelected := m.runningLocked() && requested && pendingUntil > nowNano
 	if handleRelayTagSelected {
 		handleRelayTagSelected = (exists || len(m.advertisedRelays) < ssu2RelayTarget)
 	}
 	if handleRelayTagSelected {
 		delete(m.relayTagPending, session.peer)
-		m.advertisedRelays[session.peer] = ssu2RelayTagLease{peer: session.peer, tag: tag.Tag, expires: expires}
-		changed = !exists || existing.tag != tag.Tag || !existing.expires.Equal(expires)
+		m.advertisedRelays[session.peer] = ssu2RelayTagLease{peer: session.peer, tag: tag.Tag, expiresNano: expiresNano}
+		changed = !exists || existing.tag != tag.Tag || existing.expiresNano != expiresNano
 		if changed {
 			m.relayRevision++
 		}
@@ -1846,7 +2110,7 @@ func (m *SSU2Manager) RequestRelayTag(ctx context.Context, peer foundation.Hash)
 		m.mu.Unlock()
 		return ErrSSU2Session
 	}
-	m.relayTagPending[peer] = m.nowLocked().Add(m.timeout)
+	m.relayTagPending[peer] = ssu2TimeNano(m.nowLocked().Add(m.timeout))
 	m.mu.Unlock()
 	if err = m.requestRelayTagOnSession(session); err != nil {
 		m.mu.Lock()
@@ -1904,11 +2168,11 @@ func (m *SSU2Manager) relayPublicationSnapshot() (ssu2IntroducerPublisher, uint6
 		m.mu.RUnlock()
 		return nil, revision, nil
 	}
-	now := m.nowLocked()
+	nowNano := ssu2TimeNano(m.nowLocked())
 	leases := make([]SSU2Introducer, 0, ssu2RelayTarget)
 	for _, lease := range m.advertisedRelays {
-		if lease.expires.After(now) {
-			leases = append(leases, SSU2Introducer{Peer: lease.peer, RelayTag: lease.tag, Expiration: lease.expires})
+		if lease.expiresNano > nowNano {
+			leases = append(leases, SSU2Introducer{Peer: lease.peer, RelayTag: lease.tag, Expiration: time.Unix(0, lease.expiresNano)})
 		}
 	}
 	m.mu.RUnlock()
@@ -1996,15 +2260,16 @@ func (m *SSU2Manager) maintainIntroducers() {
 	}
 	var candidates []candidate
 	changed := false
+	nowNano := ssu2TimeNano(now)
 	m.mu.Lock()
 	for peer, lease := range m.advertisedRelays {
-		if m.disableIntroducers || !lease.expires.After(now) {
+		if m.disableIntroducers || lease.expiresNano <= nowNano {
 			delete(m.advertisedRelays, peer)
 			changed = true
 		}
 	}
 	for peer, until := range m.relayTagPending {
-		if m.disableIntroducers || !until.After(now) {
+		if m.disableIntroducers || until <= nowNano {
 			delete(m.relayTagPending, peer)
 		}
 	}
@@ -2037,8 +2302,9 @@ func (m *SSU2Manager) maintainIntroducers() {
 		if len(candidates) > needed {
 			candidates = candidates[:needed]
 		}
+		pendingUntilNano := ssu2TimeNano(now.Add(m.timeout))
 		for _, selected := range candidates {
-			m.relayTagPending[selected.peer] = now.Add(m.timeout)
+			m.relayTagPending[selected.peer] = pendingUntilNano
 		}
 	}
 	m.mu.Unlock()
@@ -2102,12 +2368,12 @@ func (m *SSU2Manager) Introduce(ctx context.Context, introducer, target foundati
 	}
 	responseTimeout := min(m.timeout, ssu2RelayResponseTimeout)
 	relay := &ssu2RelayRequest{
-		target:     target,
-		introducer: introducer,
-		address:    address,
-		endpoint:   endpoint,
-		ready:      make(chan struct{}),
-		expires:    m.now().Add(responseTimeout),
+		target:      target,
+		introducer:  introducer,
+		address:     address,
+		endpoint:    endpoint,
+		ready:       make(chan struct{}),
+		expiresNano: ssu2TimeNano(m.now().Add(responseTimeout)),
 	}
 	m.mu.Lock()
 	if !m.runningLocked() || len(m.relayRequests) >= m.maxPending {
@@ -2176,7 +2442,7 @@ func (m *SSU2Manager) establishWithClaim(ctx context.Context, peer foundation.Ha
 	m.mu.Unlock()
 	if existing != nil && !existing.idle(m.now(), m.idleTimeout) {
 		existing.sendMu.Lock()
-		viable := !existing.closing && existing.send != nil && !m.now().Before(existing.degradedUntil)
+		viable := !existing.closing && existing.send != nil && (existing.degradedUntilNano == 0 || ssu2TimeNano(m.now()) >= existing.degradedUntilNano)
 		existing.sendMu.Unlock()
 		if viable {
 			return existing, nil
@@ -2466,9 +2732,14 @@ func (m *SSU2Manager) scheduleOutboundRetransmit(pending *ssu2OutboundPending, p
 
 func (m *SSU2Manager) readLoop() {
 	defer m.wg.Done()
-	m.mu.RLock()
-	batchConn := m.batchConn
-	m.mu.RUnlock()
+	var batchConn ssu2BatchConnection
+	if rt := m.runtime.Load(); rt != nil {
+		batchConn = rt.batchConn
+	} else {
+		m.mu.RLock()
+		batchConn = m.batchConn
+		m.mu.RUnlock()
+	}
 	if batchConn == nil {
 		return
 	}
@@ -2510,20 +2781,28 @@ func (m *SSU2Manager) readBatch(batchConn ssu2BatchConnection, received *ssu2Rec
 }
 
 func (m *SSU2Manager) processReceivedBatch(batchConn ssu2BatchConnection, received *ssu2ReceiveBatch, count int) {
-	m.ioStats.datagramsReceived.Add(uint64(count))
-	m.recordReceivedBatchMetrics(batchConn, count)
 	packets := received.batch.Packets()
+	var totalBytes uint64
+	for index := range count {
+		totalBytes += uint64(packets[index].Len)
+	}
+	m.ioStats.datagramsReceived.Add(uint64(count))
+	m.ioStats.bytesReceived.Add(totalBytes)
+	m.recordReceivedBatchMetrics(batchConn, count, totalBytes)
 	received.remaining.Store(int32(count))
 	for index := range count {
 		m.enqueueReceivedPacket(received, index, packets[index])
 	}
 }
 
-func (m *SSU2Manager) recordReceivedBatchMetrics(batchConn ssu2BatchConnection, count int) {
+func (m *SSU2Manager) recordReceivedBatchMetrics(batchConn ssu2BatchConnection, count int, totalBytes uint64) {
 	if m.metrics == nil {
 		return
 	}
 	m.metrics.AddSSU2ReceivedDatagrams(uint64(count))
+	if totalBytes > 0 {
+		m.metrics.AddTransportReceivedBytes(totalBytes)
+	}
 	if count > 1 {
 		m.metrics.IncSSU2ReceiveMultiBatches()
 	}
@@ -2535,10 +2814,6 @@ func (m *SSU2Manager) recordReceivedBatchMetrics(batchConn ssu2BatchConnection, 
 }
 
 func (m *SSU2Manager) enqueueReceivedPacket(received *ssu2ReceiveBatch, index int, packet dataplanessu2.Datagram) {
-	m.ioStats.bytesReceived.Add(uint64(packet.Len))
-	if m.metrics != nil {
-		m.metrics.AddTransportReceivedBytes(uint64(packet.Len))
-	}
 	if packet.Len < dataplanessu2.MinPacketLen || packet.Len > len(packet.Data) || !packet.Addr.IsValid() {
 		m.ioStats.dropped.Add(1)
 		if m.metrics != nil {
@@ -2548,14 +2823,15 @@ func (m *SSU2Manager) enqueueReceivedPacket(received *ssu2ReceiveBatch, index in
 		m.receiveComplete(received)
 		return
 	}
-	if !m.establishedPacket(packet.Data[:packet.Len]) {
+	session, destID := m.resolveEstablishedSession(packet.Data[:packet.Len], packet.Addr)
+	if session == nil {
 		m.enqueueSetupPacket(packet)
 		m.receiveComplete(received)
 		return
 	}
 	received.addresses[index] = packet.Addr
 	select {
-	case m.authQueue <- ssu2ReceiveJob{batch: received, index: uint8(index)}:
+	case m.authQueue <- ssu2ReceiveJob{batch: received, session: session, destID: destID, index: uint8(index)}:
 		if m.metrics != nil {
 			m.metrics.AddSSU2EnqueuedDatagrams(1)
 			m.metrics.IncSSU2IngressQueueDepth()
@@ -2572,27 +2848,188 @@ func (m *SSU2Manager) enqueueReceivedPacket(received *ssu2ReceiveBatch, index in
 	}
 }
 
+func (m *SSU2Manager) enqueueInboundLease(lease *pool.Lease, n int, remote netip.AddrPort) {
+	if lease == nil {
+		return
+	}
+	if m.closing.Load() {
+		lease.Release()
+		return
+	}
+	m.directMu.RLock()
+	if m.directDrained || m.authQueue == nil {
+		m.directMu.RUnlock()
+		lease.Release()
+		return
+	}
+	m.ioStats.datagramsReceived.Add(1)
+	if m.metrics != nil {
+		m.metrics.AddSSU2ReceivedDatagrams(1)
+	}
+	m.ioStats.bytesReceived.Add(uint64(n))
+	if m.metrics != nil {
+		m.metrics.AddTransportReceivedBytes(uint64(n))
+	}
+	data, ok := lease.Bytes(n)
+	if remote.IsValid() {
+		remote = netip.AddrPortFrom(remote.Addr().Unmap(), remote.Port())
+	}
+	if !ok || n < dataplanessu2.MinPacketLen || n > dataplanessu2.MaxIPv4PacketLen || !remote.IsValid() {
+		m.ioStats.dropped.Add(1)
+		if m.metrics != nil {
+			m.metrics.AddSSU2EnqueuedDatagrams(1)
+			m.metrics.AddSSU2ProcessedDatagrams(1)
+		}
+		m.directMu.RUnlock()
+		lease.Release()
+		return
+	}
+	session, destID := m.resolveEstablishedSession(data, remote)
+	if session == nil {
+		m.enqueueSetupPacket(dataplanessu2.Datagram{Data: data, Len: n, Addr: remote})
+		m.directMu.RUnlock()
+		lease.Release()
+		return
+	}
+	select {
+	case m.authQueue <- ssu2ReceiveJob{lease: lease, session: session, destID: destID, remote: remote, length: uint16(n)}:
+		m.directMu.RUnlock()
+		if m.metrics != nil {
+			m.metrics.AddSSU2EnqueuedDatagrams(1)
+			m.metrics.IncSSU2IngressQueueDepth()
+		}
+	default:
+		m.directMu.RUnlock()
+		m.ioStats.dropped.Add(1)
+		if m.metrics != nil {
+			m.metrics.AddSSU2ReceiveQueueDrops(1)
+		}
+		if m.logger != nil {
+			m.logger.Debug("ssu2 receive queue full, dropping datagram", "remote", remote)
+		}
+		lease.Release()
+	}
+}
+
 func (m *SSU2Manager) authLoop() {
 	defer m.wg.Done()
+	// One worker-owned plaintext scratch keeps the raw packet immutable if
+	// fast-path AEAD fails and must fall back to SessionRequest/handshake checks.
+	plainBuf := make([]byte, dataplanessu2.MaxIPv4PacketLen)
+	defer clear(plainBuf)
 	for {
 		select {
 		case job := <-m.authQueue:
-			packet := job.batch.batch.Packets()[job.index]
-			if err := m.handlePacketRecovered(packet.Data[:packet.Len], job.batch.addresses[job.index]); err != nil && m.logger != nil {
-				// ingress.Report already records the recovered panic. The
-				// authenticated worker must drop only this datagram; closing the
-				// manager here would turn one hostile packet into router-wide
-				// loss of every SSU2 session.
-				m.logger.Warn("dropped SSU2 datagram after recovered panic", "remote", job.batch.addresses[job.index], "error", err)
-			}
-			if m.metrics != nil {
-				m.metrics.AddSSU2ProcessedDatagrams(1)
-				m.metrics.DecSSU2IngressQueueDepth()
-			}
-			m.receiveComplete(job.batch)
+			m.handleAuthJob(job, plainBuf)
 		case <-m.contextDone():
 			return
 		}
+	}
+}
+
+func (m *SSU2Manager) handleAuthJob(job ssu2ReceiveJob, plainBuf []byte) {
+	if job.lease != nil {
+		if data, ok := job.lease.Bytes(int(job.length)); ok {
+			var err error
+			if job.session != nil {
+				err = m.handleEstablishedPacketRecovered(job.session, job.destID, data, job.remote, plainBuf)
+			} else {
+				err = m.handlePacketRecovered(data, job.remote)
+			}
+			if err != nil && m.logger != nil {
+				m.logger.Warn("dropped SSU2 datagram after recovered panic", "remote", job.remote, "error", err)
+			}
+		}
+		job.lease.Release()
+		if m.metrics != nil {
+			m.metrics.AddSSU2ProcessedDatagrams(1)
+			m.metrics.DecSSU2IngressQueueDepth()
+		}
+		return
+	}
+	packet := job.batch.batch.Packets()[job.index]
+	remote := job.batch.addresses[job.index]
+	var err error
+	if job.session != nil {
+		err = m.handleEstablishedPacketRecovered(job.session, job.destID, packet.Data[:packet.Len], remote, plainBuf)
+	} else {
+		err = m.handlePacketRecovered(packet.Data[:packet.Len], remote)
+	}
+	if err != nil && m.logger != nil {
+		// ingress.Report already records the recovered panic. The
+		// authenticated worker must drop only this datagram; closing the
+		// manager here would turn one hostile packet into router-wide
+		// loss of every SSU2 session.
+		m.logger.Warn("dropped SSU2 datagram after recovered panic", "remote", remote, "error", err)
+	}
+	if m.metrics != nil {
+		m.metrics.AddSSU2ProcessedDatagrams(1)
+		m.metrics.DecSSU2IngressQueueDepth()
+	}
+	m.receiveComplete(job.batch)
+}
+
+func (m *SSU2Manager) handleEstablishedPacketRecovered(session *ssu2TransportSession, destID uint64, packet []byte, remote netip.AddrPort, plainBuf []byte) (err error) {
+	defer recoverSSU2Packet(&err, m, remote)
+	if m.handleDataFromFast(session, destID, packet, remote, plainBuf) {
+		return nil
+	}
+	m.handleEstablishedFallback(session, destID, packet, remote)
+	return nil
+}
+
+// handleEstablishedFallback preserves session-takeover and reconnect semantics
+// when a datagram routed by DestinationID fails fast-path data authentication
+// (for example a SessionRequest reusing a cached NewToken destination ID, a
+// superseded session, or a rare outbound Retry/SessionCreated collision).
+func (m *SSU2Manager) handleEstablishedFallback(failedSession *ssu2TransportSession, destID uint64, packet []byte, remote netip.AddrPort) {
+	endpoint := netip.AddrPortFrom(remote.Addr().Unmap(), remote.Port())
+	m.mu.RLock()
+	var outbound *ssu2OutboundPending
+	if len(m.outboundAddr) > 0 {
+		outbound = m.outboundAddr[endpoint]
+	}
+	m.mu.RUnlock()
+	if outbound != nil && m.handleOutbound(packet, outbound) {
+		return
+	}
+	if !m.outboundOnly {
+		if header, err := dataplanessu2.PeekSessionRequest(packet, m.introKey, m.networkID); err == nil {
+			m.handleSessionRequest(packet, ssu2PacketAddr{value: remote}, header)
+			return
+		}
+	}
+	m.mu.RLock()
+	pending := m.inbound[destID]
+	current := m.sessionsByID[destID]
+	m.mu.RUnlock()
+	acceptInboundPending := !m.outboundOnly && pending != nil
+	if acceptInboundPending && current != nil {
+		acceptInboundPending = sameUDPAddress(pending.remote, ssu2PacketAddr{value: remote})
+	}
+	if acceptInboundPending {
+		m.handleInboundPacket(packet, pending, destID, remote)
+		return
+	}
+	if current != nil && current != failedSession {
+		m.handleDataFrom(current, packet, remote)
+		return
+	}
+	if m.outboundOnly {
+		return
+	}
+	header, payload, err := dataplanessu2.ParseOutOfSession(packet, m.introKey, m.networkID)
+	if err != nil || !m.timestampValid(payload) {
+		return
+	}
+	remoteAddr := ssu2PacketAddr{value: remote}
+	switch header.Type {
+	case dataplanessu2.TokenRequest:
+		m.handleTokenRequest(header, remoteAddr)
+	case dataplanessu2.PeerTest:
+		m.handlePeerTest(header, payload, remoteAddr)
+	case dataplanessu2.HolePunch:
+		m.handleHolePunch(header, payload, remoteAddr)
 	}
 }
 
@@ -2757,62 +3194,88 @@ func (m *SSU2Manager) retransmitOne(session *ssu2TransportSession, now time.Time
 // +checklocksexclude:session.sendMu
 // +checklocksexclude:session.remoteMu
 func (m *SSU2Manager) retransmitAndNextDue(session *ssu2TransportSession, now time.Time) (bool, time.Time) {
-	session.packetMu.Lock()
-	defer session.packetMu.Unlock()
-
+	nowNano := ssu2MonoNano(now)
 	for {
+		session.packetMu.Lock()
 		session.sendMu.Lock()
-		var target *ssu2SentPacket
-		var nextDue time.Time
-		for number, sent := range session.sent {
-			if sent.latestPacket == 0 || number != sent.latestPacket {
-				continue
+		targetIdx := -1
+		var nextDueNano int64
+		for w := range session.inUseMask {
+			mask := session.inUseMask[w]
+			base := w * 64
+			for mask != 0 {
+				bit := bits.TrailingZeros64(mask)
+				mask &= mask - 1
+				idx := base + bit
+				slot := &session.sentSlots[idx]
+				if slot.pnCount == 0 {
+					continue
+				}
+				if slot.sentAtNano == 0 || time.Duration(nowNano-slot.sentAtNano) >= session.rto {
+					targetIdx = idx
+					break
+				}
+				dueNano := slot.sentAtNano + int64(session.rto)
+				if nextDueNano == 0 || dueNano < nextDueNano {
+					nextDueNano = dueNano
+				}
 			}
-			if sent.sentAt.IsZero() || now.Sub(sent.sentAt) >= session.rto {
-				target = sent
+			if targetIdx >= 0 {
 				break
 			}
-			due := sent.sentAt.Add(session.rto)
-			if nextDue.IsZero() || due.Before(nextDue) {
-				nextDue = due
-			}
 		}
-		if target == nil {
+		if targetIdx < 0 {
 			session.sendMu.Unlock()
-			return false, nextDue
+			session.packetMu.Unlock()
+			if nextDueNano == 0 {
+				return false, time.Time{}
+			}
+			return false, now.Add(time.Duration(nextDueNano - nowNano))
 		}
+		target := &session.sentSlots[targetIdx]
 		if target.attempts >= ssu2MaxRetransmits {
 			session.sendMu.Unlock()
+			session.packetMu.Unlock()
 			return true, time.Time{}
 		}
 		if session.closing || session.send == nil {
 			session.sendMu.Unlock()
+			session.packetMu.Unlock()
 			return false, time.Time{}
 		}
 		packetNumber := session.nextPacket
 		if packetNumber == 0 {
 			session.sendMu.Unlock()
+			session.packetMu.Unlock()
 			return true, time.Time{}
 		}
 		session.noteCongestionLocked(now, target)
-		immediateACK := target.requestImmediateACK || session.shouldRequestImmediateACKLocked()
-		packet, err := session.send.SealDataTo(session.sendPacket[:], ssu2DataHeader(session.sendID, packetNumber, immediateACK), target.payload)
+		immediateACK := target.flags&ssu2SentFlagRequestImmediateACK != 0 || session.shouldRequestImmediateACKLocked()
+		payload := session.sentSlotPayloadLocked(targetIdx)
+		packet, err := session.send.SealDataToUnlocked(session.sendPacket[:], ssu2DataHeader(session.sendID, packetNumber, immediateACK), payload)
 		if err != nil {
 			session.sendMu.Unlock()
+			session.packetMu.Unlock()
 			return false, time.Time{}
 		}
 		session.nextPacket++
-		target.sentAt = now
+		target.sentAtNano = nowNano
 		target.attempts++
-		target.latestPacket = packetNumber
 		target.nacks = 0
-		target.fast = false
-		session.sent[packetNumber] = target
+		target.flags &^= ssu2SentFlagFast
+		session.recordSentPacketNumberLocked(targetIdx, packetNumber)
 		remote := session.remoteAddr()
 		session.sendMu.Unlock()
 
-		if m.writeTo(packet, remote) != nil {
+		slot, _, submitErr := m.submitEgress(context.Background(), packet, remote, ssu2EgressOptions{wait: true})
+		session.packetMu.Unlock()
+		if submitErr != nil {
 			return true, time.Time{}
+		}
+		if slot != nil {
+			if _, waitErr := m.awaitEgressSlot(context.Background(), slot); waitErr != nil {
+				return true, time.Time{}
+			}
 		}
 		session.touch(now)
 	}
@@ -3061,7 +3524,7 @@ func (m *SSU2Manager) handlePeerTestOne(alice *ssu2TransportSession, test datapl
 	}
 	state := &ssu2PeerTestState{
 		nonce: test.Nonce, bob: bindings.LocalInfo.Hash(), alice: alice.peer,
-		charlie: charlie.peer, endpoint: test.Address, expires: m.now().Add(m.timeout),
+		charlie: charlie.peer, endpoint: test.Address, expiresNano: ssu2TimeNano(m.now().Add(m.timeout)),
 	}
 	m.mu.Lock()
 	if !m.runningLocked() || len(m.peerTests) >= m.maxPending || m.peerTests[test.Nonce] != nil {
@@ -3103,7 +3566,7 @@ func (m *SSU2Manager) handlePeerTestTwo(bob *ssu2TransportSession, test dataplan
 	}
 	state := &ssu2PeerTestState{
 		nonce: test.Nonce, bob: bob.peer, alice: test.Hash, charlie: bindings.LocalInfo.Hash(),
-		endpoint: test.Address, expires: m.now().Add(m.timeout),
+		endpoint: test.Address, expiresNano: ssu2TimeNano(m.now().Add(m.timeout)),
 	}
 	m.mu.Lock()
 	if !m.runningLocked() || len(m.peerTests) >= m.maxPending || m.peerTests[test.Nonce] != nil {
@@ -3189,7 +3652,7 @@ func (m *SSU2Manager) handleOutOfSessionPeerTest(test dataplanessu2.PeerTestBloc
 	}
 	m.mu.RLock()
 	state := m.peerTests[test.Nonce]
-	if state == nil || !state.expires.After(m.nowLocked()) || m.bindings.LocalInfo == nil {
+	if state == nil || state.expiresNano <= ssu2TimeNano(m.nowLocked()) || m.bindings.LocalInfo == nil {
 		m.mu.RUnlock()
 		return false
 	}
@@ -3232,7 +3695,7 @@ func (m *SSU2Manager) handleOutOfSessionPeerTest(test dataplanessu2.PeerTestBloc
 	test.Signature = nil
 	copy := test
 	m.mu.Lock()
-	if m.peerTests[test.Nonce] != state || !state.expires.After(m.nowLocked()) {
+	if m.peerTests[test.Nonce] != state || state.expiresNano <= ssu2TimeNano(m.nowLocked()) {
 		m.mu.Unlock()
 		return false
 	}
@@ -3862,12 +4325,19 @@ func (m *SSU2Manager) handleInboundPacket(packet []byte, pending *ssu2InboundPen
 		return
 	}
 	if !pending.reassembly.PeekSessionConfirmed(packet) {
-		if pending.stagedCount < ssu2MaxStagedEarlyPackets && len(packet) <= dataplanessu2.MaxIPv4PacketLen {
-			staged := &pending.stagedPackets[pending.stagedCount]
-			staged.remote = remote
-			staged.length = len(packet)
-			copy(staged.data[:staged.length], packet)
-			pending.stagedCount++
+		if len(pending.staged) < ssu2MaxStagedEarlyPackets && len(packet) <= dataplanessu2.MaxIPv4PacketLen {
+			if lease, ok := pool.AcquireLease(len(packet)); ok {
+				if dst, ok := lease.Bytes(len(packet)); ok {
+					copy(dst, packet)
+					pending.staged = append(pending.staged, ssu2StagedPacket{
+						lease:  lease,
+						remote: remote,
+						length: uint16(len(packet)),
+					})
+				} else {
+					lease.Release()
+				}
+			}
 		}
 		return
 	}
@@ -3907,7 +4377,7 @@ func (m *SSU2Manager) processSessionConfirmedLocked(packet []byte, pending *ssu2
 	session.touch(m.now())
 	session.initReliability(m.ssu2LargeMTU(remoteAddr, ssu2AdvertisedMTU(peer, remoteAddr)))
 	session.receiveMu.Lock()
-	session.received.Observe(0)
+	session.received.ObserveNewUnlocked(0)
 	session.receiveMu.Unlock()
 	m.mu.Lock()
 	var displaced, superseded *ssu2TransportSession
@@ -3957,13 +4427,15 @@ func (m *SSU2Manager) processSessionConfirmedLocked(packet []byte, pending *ssu2
 	}
 	m.queueACK(session)
 	_ = m.sendNewToken(session)
-	for i := 0; i < pending.stagedCount; i++ {
-		staged := &pending.stagedPackets[i]
-		m.handleDataFrom(session, staged.data[:staged.length], staged.remote)
-		clear(staged.data[:staged.length])
-		staged.length = 0
+	for i := range pending.staged {
+		staged := &pending.staged[i]
+		if data, ok := staged.lease.Bytes(int(staged.length)); ok {
+			m.handleDataFrom(session, data, staged.remote)
+		}
+		staged.lease.ReleaseSensitive()
+		*staged = ssu2StagedPacket{}
 	}
-	pending.stagedCount = 0
+	pending.staged = nil
 }
 
 // +checklocksexclude:m.mu
@@ -4019,27 +4491,27 @@ func (m *SSU2Manager) maybeSendKeepalive(session *ssu2TransportSession, now time
 	if lastNano == 0 {
 		return
 	}
-	last := time.Unix(0, lastNano)
+	nowNano := ssu2MonoNano(now)
 	nextNano := session.nextKeepaliveNano.Load()
 	if nextNano == 0 {
-		session.nextKeepaliveNano.Store(last.Add(jitteredKeepalive(m.keepalive)).UnixNano())
+		session.nextKeepaliveNano.Store(lastNano + int64(jitteredKeepalive(m.keepalive)))
 		return
 	}
-	if now.UnixNano() < nextNano {
+	if nowNano < nextNano {
 		return
 	}
-	if now.Sub(last) < m.keepalive*4/5 {
-		session.nextKeepaliveNano.Store(last.Add(jitteredKeepalive(m.keepalive)).UnixNano())
+	if time.Duration(nowNano-lastNano) < m.keepalive*4/5 {
+		session.nextKeepaliveNano.Store(lastNano + int64(jitteredKeepalive(m.keepalive)))
 		return
 	}
 	session.sendMu.Lock()
-	inFlight := len(session.sent) > 0 || session.closing || session.send == nil
+	inFlight := session.hasSentInUseLocked() || session.closing || session.send == nil
 	session.sendMu.Unlock()
 	if inFlight {
-		session.nextKeepaliveNano.Store(now.Add(jitteredKeepalive(m.keepalive)).UnixNano())
+		session.nextKeepaliveNano.Store(nowNano + int64(jitteredKeepalive(m.keepalive)))
 		return
 	}
-	session.nextKeepaliveNano.Store(now.Add(jitteredKeepalive(m.keepalive)).UnixNano())
+	session.nextKeepaliveNano.Store(nowNano + int64(jitteredKeepalive(m.keepalive)))
 	var keepalivePayload = [8]byte{dataplanessu2.BlockPadding, 0, 5}
 	_ = m.sendSessionDataContext(m.currentContext(), session, keepalivePayload[:], ssu2SessionDataOptions{
 		reliable:            true,
@@ -4100,17 +4572,26 @@ type ssu2ReceiveOutcome struct {
 // +checklocksexclude:session.lifetimeMu
 // +checklocksexclude:session.receiveMu
 func (m *SSU2Manager) handleDataFrom(session *ssu2TransportSession, packet []byte, remote netip.AddrPort) {
-	outcome := m.receiveDataFrame(session, packet, remote)
+	_ = m.handleDataFromFast(session, 0, packet, remote, nil)
+}
+
+// +checklocksexclude:session.lifetimeMu
+// +checklocksexclude:session.receiveMu
+func (m *SSU2Manager) handleDataFromFast(session *ssu2TransportSession, destID uint64, packet []byte, remote netip.AddrPort, plainBuf []byte) bool {
+	outcome, opened := m.receiveDataFrame(session, destID, packet, remote, plainBuf)
+	if !opened {
+		return false
+	}
 	if outcome.duplicateACK {
 		m.queueACK(session)
-		return
+		return true
 	}
 	if outcome.candidateRemote != nil {
 		var buf [16]byte
 		if outcome.candidateSendProbe {
 			if probe, err := dataplanessu2.MarshalPathChallengeBlock(buf[:0], dataplanessu2.PathChallenge{Data: outcome.candidateProbe}); err == nil {
 				if err = m.sendSessionDataTo(session, outcome.candidateRemote, probe); err != nil {
-					return
+					return true
 				}
 			}
 		}
@@ -4119,7 +4600,7 @@ func (m *SSU2Manager) handleDataFrom(session *ssu2TransportSession, packet []byt
 				_ = m.sendSessionDataTo(session, outcome.candidateRemote, resp)
 			}
 		}
-		return
+		return true
 	}
 	if outcome.wakeRetransmit {
 		m.wakeRetransmit()
@@ -4162,32 +4643,48 @@ func (m *SSU2Manager) handleDataFrom(session *ssu2TransportSession, packet []byt
 	if outcome.dispatch != nil {
 		_ = m.dispatchI2NPBatch(outcome.dispatch)
 	}
+	return true
 }
 
 // +checklocksexclude:session.lifetimeMu
 // +checklocksexclude:session.receiveMu
-func (m *SSU2Manager) receiveDataFrame(session *ssu2TransportSession, packet []byte, remote netip.AddrPort) ssu2ReceiveOutcome {
+func (m *SSU2Manager) receiveDataFrame(session *ssu2TransportSession, destID uint64, packet []byte, remote netip.AddrPort, plainBuf []byte) (ssu2ReceiveOutcome, bool) {
 	session.lifetimeMu.RLock()
 	defer session.lifetimeMu.RUnlock()
 
 	session.receiveMu.Lock()
-	if session.receive == nil {
+	if session.receive == nil || len(packet) < dataplanessu2.MinPacketLen {
 		session.receiveMu.Unlock()
-		return ssu2ReceiveOutcome{}
+		return ssu2ReceiveOutcome{}, false
 	}
-	// The receive loop owns packet until handleDataFrom returns. Open in place
-	// so authenticated payloads do not require a second datagram-sized buffer.
-	plaintext := packet[dataplanessu2.ShortHeaderLen : len(packet)-dataplanessu2.PacketTagLen]
-	header, payload, err := session.receive.OpenDataTo(plaintext, packet)
+	plainLen := len(packet) - dataplanessu2.ShortHeaderLen - dataplanessu2.PacketTagLen
+	var plaintext []byte
+	if len(plainBuf) >= plainLen {
+		plaintext = plainBuf[:plainLen]
+	} else {
+		// Direct callers own packet until handleDataFrom returns. Open in place
+		// so authenticated payloads do not require a second datagram-sized buffer.
+		plaintext = packet[dataplanessu2.ShortHeaderLen : len(packet)-dataplanessu2.PacketTagLen]
+	}
+	var (
+		header  dataplanessu2.ShortHeader
+		payload []byte
+		err     error
+	)
+	if destID != 0 {
+		header, payload, err = session.receive.OpenDataToWithDestinationUnlocked(plaintext, packet, destID)
+	} else {
+		header, payload, err = session.receive.OpenDataToUnlocked(plaintext, packet)
+	}
 	if err != nil || header.Type != dataplanessu2.Data || header.DestinationID != session.receiveID {
 		session.receiveMu.Unlock()
-		return ssu2ReceiveOutcome{}
+		return ssu2ReceiveOutcome{}, false
 	}
-	if !session.received.ObserveNew(header.PacketNumber) {
+	if !session.received.ObserveNewUnlocked(header.PacketNumber) {
 		session.receiveMu.Unlock()
 		// A retransmitted number still earns an ACK: the first ACK may have
 		// been lost, and the cumulative range already covers it.
-		return ssu2ReceiveOutcome{duplicateACK: true}
+		return ssu2ReceiveOutcome{duplicateACK: true}, true
 	}
 	session.receiveMu.Unlock()
 
@@ -4198,7 +4695,7 @@ func (m *SSU2Manager) receiveDataFrame(session *ssu2TransportSession, packet []b
 			if m.logger != nil {
 				m.logger.Debug("ssu2 session packet from unexpected remote", "peer", routerHashDiagnostic(session.peer), "expected", expected, "got", canonicalRemote)
 			}
-			return m.handleCandidatePathLocked(session, payload, net.UDPAddrFromAddrPort(canonicalRemote))
+			return m.handleCandidatePathLocked(session, payload, net.UDPAddrFromAddrPort(canonicalRemote)), true
 		}
 	}
 	now := m.now()
@@ -4214,7 +4711,7 @@ func (m *SSU2Manager) receiveDataFrame(session *ssu2TransportSession, packet []b
 		block, ok, err := iterator.Next()
 		if err != nil {
 			m.releaseDispatchBatch(dispatch)
-			return ssu2ReceiveOutcome{}
+			return ssu2ReceiveOutcome{}, true
 		}
 		if !ok {
 			break
@@ -4225,7 +4722,7 @@ func (m *SSU2Manager) receiveDataFrame(session *ssu2TransportSession, packet []b
 			acked, err := dataplanessu2.ParseACKRanges(block.Data, ranges[:0])
 			if err != nil {
 				m.releaseDispatchBatch(dispatch)
-				return ssu2ReceiveOutcome{}
+				return ssu2ReceiveOutcome{}, true
 			}
 			if session.acknowledge(acked, now) {
 				outcome.wakeRetransmit = true
@@ -4235,19 +4732,19 @@ func (m *SSU2Manager) receiveDataFrame(session *ssu2TransportSession, packet []b
 			message, err := decodeSSU2I2NP(block.Data)
 			if err != nil {
 				m.releaseDispatchBatch(dispatch)
-				return ssu2ReceiveOutcome{}
+				return ssu2ReceiveOutcome{}, true
 			}
 			dispatch, err = m.appendDispatchI2NP(dispatch, session.peer, message, true)
 			if err != nil {
 				m.releaseDispatchBatch(dispatch)
-				return ssu2ReceiveOutcome{}
+				return ssu2ReceiveOutcome{}, true
 			}
 		case dataplanessu2.BlockPeerTest:
 			outcome.ackEliciting = true
 			test, err := dataplanessu2.ParsePeerTestBlock(block.Data)
 			if err != nil {
 				m.releaseDispatchBatch(dispatch)
-				return ssu2ReceiveOutcome{}
+				return ssu2ReceiveOutcome{}, true
 			}
 			outcome.controls = append(outcome.controls, ssu2DeferredControl{kind: dataplanessu2.BlockPeerTest, peerTest: test})
 		case dataplanessu2.BlockFirstFragment, dataplanessu2.BlockFollowOnFragment:
@@ -4255,13 +4752,13 @@ func (m *SSU2Manager) receiveDataFrame(session *ssu2TransportSession, packet []b
 			message, complete, err := session.addFragment(block.Type, block.Data, now)
 			if err != nil {
 				m.releaseDispatchBatch(dispatch)
-				return ssu2ReceiveOutcome{}
+				return ssu2ReceiveOutcome{}, true
 			}
 			if complete {
 				dispatch, err = m.appendDispatchI2NP(dispatch, session.peer, message, false)
 				if err != nil {
 					m.releaseDispatchBatch(dispatch)
-					return ssu2ReceiveOutcome{}
+					return ssu2ReceiveOutcome{}, true
 				}
 			}
 		case dataplanessu2.BlockRelayTagRequest:
@@ -4272,7 +4769,7 @@ func (m *SSU2Manager) receiveDataFrame(session *ssu2TransportSession, packet []b
 			tag, err := dataplanessu2.ParseRelayTagBlock(block.Data)
 			if err != nil {
 				m.releaseDispatchBatch(dispatch)
-				return ssu2ReceiveOutcome{}
+				return ssu2ReceiveOutcome{}, true
 			}
 			outcome.controls = append(outcome.controls, ssu2DeferredControl{kind: dataplanessu2.BlockRelayTag, relayTag: tag})
 		case dataplanessu2.BlockNewToken:
@@ -4280,7 +4777,7 @@ func (m *SSU2Manager) receiveDataFrame(session *ssu2TransportSession, packet []b
 			token, err := dataplanessu2.ParseNewTokenBlock(block.Data)
 			if err != nil {
 				m.releaseDispatchBatch(dispatch)
-				return ssu2ReceiveOutcome{}
+				return ssu2ReceiveOutcome{}, true
 			}
 			outcome.controls = append(outcome.controls, ssu2DeferredControl{kind: dataplanessu2.BlockNewToken, newToken: token})
 		case dataplanessu2.BlockRelayRequest:
@@ -4288,7 +4785,7 @@ func (m *SSU2Manager) receiveDataFrame(session *ssu2TransportSession, packet []b
 			request, err := dataplanessu2.ParseRelayRequestBlock(block.Data)
 			if err != nil {
 				m.releaseDispatchBatch(dispatch)
-				return ssu2ReceiveOutcome{}
+				return ssu2ReceiveOutcome{}, true
 			}
 			outcome.controls = append(outcome.controls, ssu2DeferredControl{kind: dataplanessu2.BlockRelayRequest, relayRequest: request})
 		case dataplanessu2.BlockRelayIntro:
@@ -4296,7 +4793,7 @@ func (m *SSU2Manager) receiveDataFrame(session *ssu2TransportSession, packet []b
 			intro, err := dataplanessu2.ParseRelayIntroBlock(block.Data)
 			if err != nil {
 				m.releaseDispatchBatch(dispatch)
-				return ssu2ReceiveOutcome{}
+				return ssu2ReceiveOutcome{}, true
 			}
 			outcome.controls = append(outcome.controls, ssu2DeferredControl{kind: dataplanessu2.BlockRelayIntro, relayIntro: intro})
 		case dataplanessu2.BlockRelayResponse:
@@ -4304,7 +4801,7 @@ func (m *SSU2Manager) receiveDataFrame(session *ssu2TransportSession, packet []b
 			response, err := dataplanessu2.ParseRelayResponseBlock(block.Data)
 			if err != nil {
 				m.releaseDispatchBatch(dispatch)
-				return ssu2ReceiveOutcome{}
+				return ssu2ReceiveOutcome{}, true
 			}
 			outcome.controls = append(outcome.controls, ssu2DeferredControl{kind: dataplanessu2.BlockRelayResponse, relayResponse: response, rawData: block.Data})
 		case dataplanessu2.BlockPathChallenge:
@@ -4312,7 +4809,7 @@ func (m *SSU2Manager) receiveDataFrame(session *ssu2TransportSession, packet []b
 			challenge, err := dataplanessu2.ParsePathChallengeBlock(block.Data)
 			if err != nil {
 				m.releaseDispatchBatch(dispatch)
-				return ssu2ReceiveOutcome{}
+				return ssu2ReceiveOutcome{}, true
 			}
 			outcome.controls = append(outcome.controls, ssu2DeferredControl{kind: dataplanessu2.BlockPathChallenge, pathChallenge: challenge.Data})
 		case dataplanessu2.BlockPathResponse:
@@ -4326,7 +4823,7 @@ func (m *SSU2Manager) receiveDataFrame(session *ssu2TransportSession, packet []b
 		}
 	}
 	outcome.dispatch = dispatch
-	return outcome
+	return outcome, true
 }
 
 // +checklocksread:session.lifetimeMu
@@ -4337,9 +4834,10 @@ func (m *SSU2Manager) handleCandidatePathLocked(session *ssu2TransportSession, p
 		return ssu2ReceiveOutcome{}
 	}
 	now := m.now()
+	nowNano := ssu2MonoNano(now)
 	session.pathMu.Lock()
 	current := session.candidate
-	if current != nil && !current.expires.After(now) {
+	if current != nil && current.expiresNano <= nowNano {
 		clear(current.challenge[:])
 		session.candidate = nil
 		current = nil
@@ -4350,7 +4848,7 @@ func (m *SSU2Manager) handleCandidatePathLocked(session *ssu2TransportSession, p
 			session.pathMu.Unlock()
 			return ssu2ReceiveOutcome{}
 		}
-		current = &ssu2PathCandidate{remote: candidate, challenge: challenge, expires: now.Add(m.timeout)}
+		current = &ssu2PathCandidate{remote: candidate, challenge: challenge, expiresNano: nowNano + int64(m.timeout)}
 		session.candidate = current
 	} else if !sameUDPAddress(current.remote, candidate) {
 		session.pathMu.Unlock()
@@ -4385,7 +4883,7 @@ func (m *SSU2Manager) handleCandidatePathLocked(session *ssu2TransportSession, p
 			}
 			session.pathMu.Lock()
 			live := session.candidate
-			valid := live != nil && live.expires.After(now) &&
+			valid := live != nil && live.expiresNano > nowNano &&
 				sameUDPAddress(live.remote, candidate) && hmac.Equal(live.challenge[:], response.Data[:])
 			if valid {
 				// The source, challenge and bounded lifetime have all been
@@ -4412,7 +4910,7 @@ func (m *SSU2Manager) sendSessionDataTo(session *ssu2TransportSession, remote ne
 		return ErrSSU2Session
 	}
 	packetNumber := session.nextPacket
-	packet, err := session.send.SealDataTo(session.sendPacket[:], dataplanessu2.ShortHeader{
+	packet, err := session.send.SealDataToUnlocked(session.sendPacket[:], dataplanessu2.ShortHeader{
 		DestinationID: session.sendID,
 		PacketNumber:  packetNumber,
 		Type:          dataplanessu2.Data,
@@ -4449,9 +4947,14 @@ func (m *SSU2Manager) queueACK(session *ssu2TransportSession) {
 	if !session.ackQueued.CompareAndSwap(ssu2ACKIdle, ssu2ACKPending) {
 		return
 	}
-	m.mu.RLock()
-	queue := m.ackQueue
-	m.mu.RUnlock()
+	var queue chan *ssu2TransportSession
+	if rt := m.runtime.Load(); rt != nil {
+		queue = rt.ackQueue
+	} else {
+		m.mu.RLock()
+		queue = m.ackQueue
+		m.mu.RUnlock()
+	}
 	if queue == nil {
 		session.ackQueued.Store(ssu2ACKIdle)
 		_ = m.sendACK(session)
@@ -4520,7 +5023,7 @@ func (m *SSU2Manager) sendACK(session *ssu2TransportSession) error {
 		session.receiveMu.Unlock()
 		return ErrSSU2Session
 	}
-	ackData, err := dataplanessu2.MarshalACKRanges(payload[3:3], session.received.RangesInto(ranges[:0]))
+	ackData, err := dataplanessu2.MarshalACKRanges(payload[3:3], session.received.RangesIntoUnlocked(ranges[:0]))
 	session.receiveMu.Unlock()
 	if err != nil {
 		return err
@@ -4566,7 +5069,7 @@ func (m *SSU2Manager) sendSessionDataContext(ctx context.Context, session *ssu2T
 	var (
 		packetSize  int
 		remote      net.Addr
-		retained    *ssu2SentPacket
+		retainedIdx = -1
 		retainedGen uint64
 		windowBytes int
 	)
@@ -4584,9 +5087,9 @@ func (m *SSU2Manager) sendSessionDataContext(ctx context.Context, session *ssu2T
 		packetSize = ssu2NetworkPacketSize(remote, len(payload)+dataplanessu2.ShortHeaderLen+dataplanessu2.PacketTagLen)
 		capacityAvailable := !options.congestionControlled || session.sendWindowRemaining >= packetSize
 		if capacityAvailable && options.reliable {
-			retained = session.retainPayload(payload, m.now())
-			if retained != nil {
-				retainedGen = retained.gen
+			retainedIdx = session.retainPayload(payload, m.now())
+			if retainedIdx >= 0 {
+				retainedGen = session.sentSlots[retainedIdx].gen
 				capacityAvailable = true
 			} else {
 				retainedGen = 0
@@ -4598,7 +5101,7 @@ func (m *SSU2Manager) sendSessionDataContext(ctx context.Context, session *ssu2T
 				windowBytes = packetSize
 				session.sendWindowRemaining -= windowBytes
 			}
-			session.degradedUntil = time.Time{}
+			session.degradedUntilNano = 0
 			session.sendMu.Unlock()
 			break
 		}
@@ -4611,7 +5114,7 @@ func (m *SSU2Manager) sendSessionDataContext(ctx context.Context, session *ssu2T
 			available = make(chan struct{})
 			session.sendCapacityAvailable = available
 		}
-		remaining, tracked, window := session.sendWindowRemaining, len(session.sent), session.sendWindowBytes
+		remaining, tracked, window := session.sendWindowRemaining, session.sentCountLocked(), session.sendWindowBytes
 		sessionRTO := session.rto
 		session.sendMu.Unlock()
 		if m.logger != nil {
@@ -4633,7 +5136,7 @@ func (m *SSU2Manager) sendSessionDataContext(ctx context.Context, session *ssu2T
 			stall.Stop()
 		case <-stall.C:
 			session.sendMu.Lock()
-			session.degradedUntil = m.now().Add(ssu2SessionDegradedCooldown)
+			session.degradedUntilNano = ssu2TimeNano(m.now().Add(ssu2SessionDegradedCooldown))
 			session.sendMu.Unlock()
 			return ErrSSU2SendStalled
 		}
@@ -4642,82 +5145,96 @@ func (m *SSU2Manager) sendSessionDataContext(ctx context.Context, session *ssu2T
 	if options.nonBlocking {
 		if !session.packetMu.TryLock() {
 			session.sendMu.Lock()
-			session.releaseSendReservationLocked(retained, retainedGen, windowBytes)
+			session.releaseSendReservationLocked(retainedIdx, retainedGen, windowBytes)
 			session.sendMu.Unlock()
 			return ErrSSU2SendStalled
 		}
 	} else if options.interruptible {
 		if err := session.packetMu.LockContext(ctx); err != nil {
 			session.sendMu.Lock()
-			session.releaseSendReservationLocked(retained, retainedGen, windowBytes)
+			session.releaseSendReservationLocked(retainedIdx, retainedGen, windowBytes)
 			session.sendMu.Unlock()
 			return err
 		}
 	} else {
 		session.packetMu.Lock()
 	}
-	defer session.packetMu.Unlock() // +checklocksignore
 	session.sendMu.Lock()
 	if err := ctx.Err(); err != nil {
-		session.releaseSendReservationLocked(retained, retainedGen, windowBytes)
+		session.releaseSendReservationLocked(retainedIdx, retainedGen, windowBytes)
 		session.sendMu.Unlock()
+		session.packetMu.Unlock()
 		return err
 	}
 	if session.closing || !m.sessionLive(session) || session.send == nil {
-		session.releaseSendReservationLocked(retained, retainedGen, windowBytes)
+		session.releaseSendReservationLocked(retainedIdx, retainedGen, windowBytes)
 		session.sendMu.Unlock()
+		session.packetMu.Unlock()
 		return ErrSSU2Session
 	}
 	packetNumber := session.nextPacket
 	if packetNumber == 0 {
-		session.releaseSendReservationLocked(retained, retainedGen, windowBytes)
+		session.releaseSendReservationLocked(retainedIdx, retainedGen, windowBytes)
 		session.sendMu.Unlock()
+		session.packetMu.Unlock()
 		return ErrSSU2Session
 	}
 	requestImmediateACK := options.requestImmediateACK
 	if options.congestionControlled {
 		requestImmediateACK = session.shouldRequestImmediateACKLocked()
 	}
-	packet, err := session.send.SealDataTo(session.sendPacket[:], ssu2DataHeader(session.sendID, packetNumber, requestImmediateACK), payload)
+	packet, err := session.send.SealDataToUnlocked(session.sendPacket[:], ssu2DataHeader(session.sendID, packetNumber, requestImmediateACK), payload)
 	if err != nil {
-		session.releaseSendReservationLocked(retained, retainedGen, windowBytes)
+		session.releaseSendReservationLocked(retainedIdx, retainedGen, windowBytes)
 		session.sendMu.Unlock()
+		session.packetMu.Unlock()
 		return err
 	}
 	session.nextPacket++
 	now := m.now()
-	if options.reliable {
-		retained.sentAt = now
-		retained.firstSentAt = now
-		retained.latestPacket = packetNumber
-		retained.windowBytes = windowBytes
-		retained.packetSize = packetSize
-		retained.requestImmediateACK = requestImmediateACK
-		session.sent[packetNumber] = retained
+	if options.reliable && retainedIdx >= 0 {
+		nowNano := ssu2MonoNano(now)
+		retained := &session.sentSlots[retainedIdx]
+		retained.sentAtNano = nowNano
+		retained.firstSentAtNano = nowNano
+		retained.windowBytes = uint16(windowBytes)
+		retained.packetSize = uint16(packetSize)
+		if requestImmediateACK {
+			retained.flags |= ssu2SentFlagRequestImmediateACK
+		}
+		session.recordSentPacketNumberLocked(retainedIdx, packetNumber)
 	}
 	session.sendMu.Unlock()
 
-	var enqueued bool
+	var (
+		slot     *ssu2EgressSlot
+		enqueued bool
+	)
 	switch {
 	case options.waitEgress:
-		enqueued, err = m.writeToClassOutcome(ctx, packet, remote, ssu2EgressOptions{wait: true})
+		slot, enqueued, err = m.submitEgress(ctx, packet, remote, ssu2EgressOptions{wait: true})
 	case options.nonBlocking:
-		enqueued, err = m.writeToClassOutcome(context.Background(), packet, remote, ssu2EgressOptions{nonBlocking: true})
+		slot, enqueued, err = m.submitEgress(context.Background(), packet, remote, ssu2EgressOptions{nonBlocking: true})
 	default:
-		enqueued, err = m.writeToClassOutcome(context.Background(), packet, remote, ssu2EgressOptions{})
+		slot, enqueued, err = m.submitEgress(ctx, packet, remote, ssu2EgressOptions{})
+	}
+	// Release packetMu as soon as packet has been copied into the egress slot so
+	// concurrent senders and multi-fragment bursts batch into a single sendmmsg.
+	session.packetMu.Unlock()
+
+	if err == nil && slot != nil && options.waitEgress {
+		enqueued, err = m.awaitEgressSlot(ctx, slot)
 	}
 	if err != nil {
 		if !enqueued {
 			session.sendMu.Lock()
-			session.releaseSendReservationLocked(retained, retainedGen, windowBytes)
+			session.releaseSendReservationLocked(retainedIdx, retainedGen, windowBytes)
 			session.sendMu.Unlock()
 		}
 		return err
 	}
 	if options.congestionControlled {
-		session.sendMu.Lock()
-		session.packetsTransmitted++
-		session.sendMu.Unlock()
+		session.packetsTransmitted.Add(1)
 	}
 	session.touch(now)
 	return nil
@@ -4736,22 +5253,19 @@ func ssu2DataHeader(destinationID uint64, packetNumber uint32, requestImmediateA
 }
 
 func (s *ssu2TransportSession) touch(now time.Time) {
-	if now.IsZero() {
-		s.lastActivityNano.Store(0)
-		return
-	}
-	s.lastActivityNano.Store(now.UnixNano())
+	s.lastActivityNano.Store(ssu2MonoNano(now))
 }
 
 func (s *ssu2TransportSession) idle(now time.Time, timeout time.Duration) bool {
 	last := s.lastActivityNano.Load()
-	return last == 0 || now.Sub(time.Unix(0, last)) >= timeout
+	return last == 0 || time.Duration(ssu2MonoNano(now)-last) >= timeout
 }
 
 // +checklocksexclude:s.pathMu
 func (s *ssu2TransportSession) expirePath(now time.Time) {
+	nowNano := ssu2MonoNano(now)
 	s.pathMu.Lock()
-	if s.candidate != nil && !s.candidate.expires.After(now) {
+	if s.candidate != nil && s.candidate.expiresNano <= nowNano {
 		clear(s.candidate.challenge[:])
 		s.candidate.remote = nil
 		s.candidate = nil
@@ -4789,46 +5303,51 @@ func (m *SSU2Manager) sessionLive(session *ssu2TransportSession) bool {
 func (s *ssu2TransportSession) acknowledge(ranges []dataplanessu2.ACKRange, now time.Time) bool {
 	s.sendMu.Lock()
 	defer s.sendMu.Unlock()
+	if !s.hasSentInUseLocked() {
+		return false
+	}
 	highest := uint32(0)
 	for _, acked := range ranges {
 		highest = max(highest, acked.End)
 	}
-	var acknowledged *ssu2SentPacket
-	for number, sent := range s.sent {
-		if !sent.inUse || sent.acknowledged || !acknowledgedBy(ranges, number) {
-			continue
-		}
-		sent.acknowledged = true
-		sent.ackNext = acknowledged
-		acknowledged = sent
-		if sent.windowBytes != 0 {
-			s.messageACKedLocked(sent, now)
-		}
-	}
-	sendCapacityChanged := acknowledged != nil
-	if sendCapacityChanged {
-		for number, sent := range s.sent {
-			if sent.acknowledged {
-				delete(s.sent, number)
-			}
-		}
-		for acknowledged != nil {
-			next := acknowledged.ackNext
-			acknowledged.release()
-			acknowledged = next
-		}
-	}
+	sendCapacityChanged := false
 	fastRetransmit := false
-	for number, sent := range s.sent {
-		if !sent.inUse || number != sent.latestPacket || number >= highest || sent.nackThrough >= highest {
-			continue
-		}
-		sent.nackThrough = highest
-		sent.nacks++
-		if sent.nacks == 3 {
-			sent.fast = true
-			sent.sentAt = time.Time{}
-			fastRetransmit = true
+	for w := range s.inUseMask {
+		mask := s.inUseMask[w]
+		base := w * 64
+		for mask != 0 {
+			bit := bits.TrailingZeros64(mask)
+			mask &= mask - 1
+			idx := base + bit
+			slot := &s.sentSlots[idx]
+			if slot.pnCount == 0 {
+				continue
+			}
+			matched := false
+			for i := range int(slot.pnCount) {
+				if acknowledgedBy(ranges, slot.packetNumbers[i]) {
+					matched = true
+					break
+				}
+			}
+			if matched {
+				if slot.windowBytes != 0 {
+					s.messageACKedLocked(slot, now)
+				}
+				s.releaseSentSlotLocked(idx)
+				sendCapacityChanged = true
+				continue
+			}
+			latest := slot.packetNumbers[slot.pnCount-1]
+			if latest < highest && slot.nackThrough < highest {
+				slot.nackThrough = highest
+				slot.nacks++
+				if slot.nacks == 3 {
+					slot.flags |= ssu2SentFlagFast
+					slot.sentAtNano = 0
+					fastRetransmit = true
+				}
+			}
 		}
 	}
 	if sendCapacityChanged {
@@ -4839,7 +5358,7 @@ func (s *ssu2TransportSession) acknowledge(ranges []dataplanessu2.ACKRange, now 
 
 // +checklocks:s.sendMu
 func (s *ssu2TransportSession) shouldRequestImmediateACKLocked() bool {
-	return s.sendWindowRemaining < s.sendWindowBytes/3 || len(s.sent) >= ssu2MaxTrackedPackets/2
+	return s.sendWindowRemaining < s.sendWindowBytes/3 || s.sentCountLocked() >= ssu2MaxTrackedPackets/2
 }
 
 // +checklocks:s.sendMu
@@ -4852,22 +5371,12 @@ func (s *ssu2TransportSession) signalSendCapacityLocked() {
 }
 
 // +checklocks:s.sendMu
-func (s *ssu2TransportSession) removeSentAliasesLocked(sent *ssu2SentPacket) {
-	for packetNumber, candidate := range s.sent {
-		if candidate == sent {
-			delete(s.sent, packetNumber)
-		}
-	}
-}
-
-// +checklocks:s.sendMu
-func (s *ssu2TransportSession) releaseSendReservationLocked(sent *ssu2SentPacket, gen uint64, windowBytes int) {
-	if sent != nil {
-		if !sent.inUse || sent.gen != gen {
+func (s *ssu2TransportSession) releaseSendReservationLocked(slotIdx int, gen uint64, windowBytes int) {
+	if slotIdx >= 0 {
+		if slotIdx >= len(s.sentSlots) || !s.isSentSlotInUseLocked(slotIdx) || s.sentSlots[slotIdx].gen != gen {
 			return
 		}
-		s.removeSentAliasesLocked(sent)
-		sent.release()
+		s.releaseSentSlotLocked(slotIdx)
 	}
 	if windowBytes != 0 {
 		s.sendWindowRemaining = min(s.sendWindowBytes, s.sendWindowRemaining+windowBytes)
@@ -4876,8 +5385,8 @@ func (s *ssu2TransportSession) releaseSendReservationLocked(sent *ssu2SentPacket
 }
 
 // +checklocks:s.sendMu
-func (s *ssu2TransportSession) messageACKedLocked(sent *ssu2SentPacket, now time.Time) {
-	bytesACKed := sent.windowBytes
+func (s *ssu2TransportSession) messageACKedLocked(sent *ssu2SentSlot, now time.Time) {
+	bytesACKed := int(sent.windowBytes)
 	if sent.attempts == 0 {
 		grow := s.sendWindowBytes <= s.slowStartThreshold
 		if !grow {
@@ -4891,11 +5400,11 @@ func (s *ssu2TransportSession) messageACKedLocked(sent *ssu2SentPacket, now time
 			s.sendWindowBytes = min(ssu2MaximumSendWindow, s.sendWindowBytes+bytesACKed)
 			s.sendWindowRemaining += bytesACKed
 		}
-		lifetime := now.Sub(sent.firstSentAt)
+		lifetime := time.Duration(ssu2MonoNano(now) - sent.firstSentAtNano)
 		if lifetime > 0 {
 			s.recalculateRTOLocked(lifetime)
 		}
-		s.adjustMTULocked(sent.packetSize, true)
+		s.adjustMTULocked(int(sent.packetSize), true)
 	}
 	s.sendWindowRemaining = min(s.sendWindowBytes, s.sendWindowRemaining+bytesACKed)
 }
@@ -4917,23 +5426,23 @@ func (s *ssu2TransportSession) recalculateRTOLocked(sample time.Duration) {
 }
 
 // +checklocks:s.sendMu
-func (s *ssu2TransportSession) noteCongestionLocked(now time.Time, sent *ssu2SentPacket) {
+func (s *ssu2TransportSession) noteCongestionLocked(now time.Time, sent *ssu2SentSlot) {
 	mtu := int(s.mtu.Load())
 	s.packetsRetransmitted++
 	s.cwndIncreaseAccum = 0
 	remaining := s.sendWindowRemaining
-	if sent.fast {
+	if sent.flags&ssu2SentFlagFast != 0 {
 		s.slowStartThreshold = max(s.sendWindowBytes/2, 2*mtu)
 		s.sendWindowBytes = min(ssu2MaximumSendWindow, s.slowStartThreshold+3*mtu)
 		s.sendWindowRemaining = s.sendWindowBytes
-	} else if s.lastCongestion.IsZero() || now.Sub(s.lastCongestion) >= s.rto {
-		s.lastCongestion = now
+	} else if nowNano := ssu2MonoNano(now); s.lastCongestionNano == 0 || time.Duration(nowNano-s.lastCongestionNano) >= s.rto {
+		s.lastCongestionNano = nowNano
 		s.slowStartThreshold = max(s.sendWindowBytes/2, 2*mtu)
 		s.sendWindowBytes = ssu2MaximumNetworkMTU
 		s.sendWindowRemaining = min(s.sendWindowRemaining, s.sendWindowBytes)
 		s.rto = min(ssu2MaximumRTO, max(ssu2RetransmitInterval, 2*s.rto))
 	}
-	s.adjustMTULocked(sent.packetSize, false)
+	s.adjustMTULocked(int(sent.packetSize), false)
 	if s.sendWindowRemaining > remaining {
 		s.signalSendCapacityLocked()
 	}
@@ -4943,7 +5452,8 @@ func (s *ssu2TransportSession) noteCongestionLocked(now time.Time, sent *ssu2Sen
 func (s *ssu2TransportSession) adjustMTULocked(packetSize int, success bool) {
 	mtu := int(s.mtu.Load())
 	if success {
-		wantLarge := s.packetsTransmitted != 0 && s.packetsRetransmitted*10 < s.packetsTransmitted
+		transmitted := s.packetsTransmitted.Load()
+		wantLarge := transmitted != 0 && s.packetsRetransmitted*10 < transmitted
 		if wantLarge && mtu < s.largeMTU && packetSize > mtu-2*ssu2MTUStep {
 			s.mtu.Store(int32(min(mtu+ssu2MTUStep, s.largeMTU)))
 		}
@@ -5082,9 +5592,11 @@ func (m *SSU2Manager) expireExtensions(now time.Time) {
 		state *ssu2PeerTestState
 	}
 	publishChanged := false
+	nowNano := ssu2TimeNano(now)
+	renewPendingUntilNano := ssu2TimeNano(now.Add(m.timeout))
 	m.mu.Lock()
 	for peer, lease := range m.relayGrants {
-		if lease.expires.After(now) {
+		if lease.expiresNano > nowNano {
 			continue
 		}
 		if m.introducers[lease.tag] == peer {
@@ -5093,17 +5605,17 @@ func (m *SSU2Manager) expireExtensions(now time.Time) {
 		delete(m.relayGrants, peer)
 	}
 	for peer, lease := range m.advertisedRelays {
-		if m.disableIntroducers || !lease.expires.After(now) {
+		if m.disableIntroducers || lease.expiresNano <= nowNano {
 			delete(m.advertisedRelays, peer)
 			delete(m.relayTagPending, peer)
 			publishChanged = true
 			continue
 		}
-		if !m.disableIntroducers && !lease.renewing && lease.expires.Sub(now) <= m.tokenLifetime/3 {
+		if !m.disableIntroducers && !lease.renewing && time.Duration(lease.expiresNano-nowNano) <= m.tokenLifetime/3 {
 			if session := m.sessionsByPeer[peer]; session != nil {
 				lease.renewing = true
 				m.advertisedRelays[peer] = lease
-				m.relayTagPending[peer] = now.Add(m.timeout)
+				m.relayTagPending[peer] = renewPendingUntilNano
 				renew = append(renew, renewal{peer: peer, session: session})
 			}
 		}
@@ -5112,12 +5624,12 @@ func (m *SSU2Manager) expireExtensions(now time.Time) {
 		m.relayRevision++
 	}
 	for key, lease := range m.newTokens {
-		if !lease.expires.After(now) {
+		if lease.expiresNano <= nowNano {
 			delete(m.newTokens, key)
 		}
 	}
 	for nonce, state := range m.peerTests {
-		if !state.expires.After(now) {
+		if state.expiresNano <= nowNano {
 			expiredTests = append(expiredTests, struct {
 				nonce uint32
 				state *ssu2PeerTestState
@@ -5176,6 +5688,8 @@ func (m *SSU2Manager) storeNewToken(session *ssu2TransportSession, token datapla
 	if !expires.After(now) || expires.Sub(now) > m.tokenLifetime {
 		return
 	}
+	nowNano := ssu2TimeNano(now)
+	expiresNano := ssu2TimeNano(expires)
 	remote := session.remoteAddr()
 	key := newTokenCacheKey(session.peer, remote, session.sendID)
 	if key == "" {
@@ -5185,25 +5699,25 @@ func (m *SSU2Manager) storeNewToken(session *ssu2TransportSession, token datapla
 	if m.runningLocked() {
 		endpoint := remote.String()
 		for existingKey, lease := range m.newTokens {
-			if !lease.expires.After(now) || (lease.peer == session.peer && lease.endpoint == endpoint) {
+			if lease.expiresNano <= nowNano || (lease.peer == session.peer && lease.endpoint == endpoint) {
 				delete(m.newTokens, existingKey)
 			}
 		}
 		if len(m.newTokens) >= ssu2MaxNewTokens {
 			evictKey := ""
-			var evictExpiry time.Time
+			var evictExpiry int64
 			for existingKey, lease := range m.newTokens {
-				storeNewTokenSelected := evictKey == "" || lease.expires.Before(evictExpiry)
+				storeNewTokenSelected := evictKey == "" || lease.expiresNano < evictExpiry
 				if !storeNewTokenSelected {
-					storeNewTokenSelected = (lease.expires.Equal(evictExpiry) && existingKey < evictKey)
+					storeNewTokenSelected = (lease.expiresNano == evictExpiry && existingKey < evictKey)
 				}
 				if storeNewTokenSelected {
-					evictKey, evictExpiry = existingKey, lease.expires
+					evictKey, evictExpiry = existingKey, lease.expiresNano
 				}
 			}
 			delete(m.newTokens, evictKey)
 		}
-		m.newTokens[key] = ssu2NewTokenLease{peer: session.peer, endpoint: endpoint, destination: session.sendID, token: token.Token, expires: expires}
+		m.newTokens[key] = ssu2NewTokenLease{peer: session.peer, endpoint: endpoint, destination: session.sendID, token: token.Token, expiresNano: expiresNano}
 	}
 	m.mu.Unlock()
 }
@@ -5224,9 +5738,10 @@ func (m *SSU2Manager) ExportTokens(now time.Time) []SSU2TokenSnapshot {
 			now = time.Now()
 		}
 	}
+	nowNano := ssu2TimeNano(now)
 	snapshots := make([]SSU2TokenSnapshot, 0, len(m.newTokens))
 	for _, lease := range m.newTokens {
-		if !lease.expires.After(now) || lease.token == 0 || lease.destination == 0 || lease.endpoint == "" {
+		if lease.expiresNano <= nowNano || lease.token == 0 || lease.destination == 0 || lease.endpoint == "" {
 			continue
 		}
 		snapshots = append(snapshots, SSU2TokenSnapshot{
@@ -5234,7 +5749,7 @@ func (m *SSU2Manager) ExportTokens(now time.Time) []SSU2TokenSnapshot {
 			Endpoint:      lease.endpoint,
 			DestinationID: lease.destination,
 			Token:         lease.token,
-			ExpiresAt:     lease.expires.Unix(),
+			ExpiresAt:     time.Unix(0, lease.expiresNano).Unix(),
 		})
 	}
 	m.mu.RUnlock()
@@ -5267,8 +5782,9 @@ func (m *SSU2Manager) ImportTokens(tokens []SSU2TokenSnapshot, now time.Time) in
 			now = time.Now()
 		}
 	}
+	nowNano := ssu2TimeNano(now)
 	for existingKey, lease := range m.newTokens {
-		if !lease.expires.After(now) {
+		if lease.expiresNano <= nowNano {
 			delete(m.newTokens, existingKey)
 		}
 	}
@@ -5281,6 +5797,7 @@ func (m *SSU2Manager) ImportTokens(tokens []SSU2TokenSnapshot, now time.Time) in
 		if !expires.After(now) || expires.Sub(now) > m.tokenLifetime {
 			continue
 		}
+		expiresNano := ssu2TimeNano(expires)
 		endpoint, err := netip.ParseAddrPort(snap.Endpoint)
 		if err != nil || !endpoint.IsValid() || endpoint.Port() == 0 {
 			continue
@@ -5293,13 +5810,13 @@ func (m *SSU2Manager) ImportTokens(tokens []SSU2TokenSnapshot, now time.Time) in
 		}
 		endpointStr := udpAddr.String()
 		if existing, ok := m.newTokens[key]; ok {
-			if expires.After(existing.expires) {
+			if expiresNano > existing.expiresNano {
 				m.newTokens[key] = ssu2NewTokenLease{
 					peer:        snap.Peer,
 					endpoint:    endpointStr,
 					destination: snap.DestinationID,
 					token:       snap.Token,
-					expires:     expires,
+					expiresNano: expiresNano,
 				}
 			}
 			continue
@@ -5309,7 +5826,7 @@ func (m *SSU2Manager) ImportTokens(tokens []SSU2TokenSnapshot, now time.Time) in
 			if lease.peer != snap.Peer || lease.endpoint != endpointStr {
 				continue
 			}
-			if !expires.After(lease.expires) {
+			if expiresNano <= lease.expiresNano {
 				replacedSamePeer = true
 				break
 			}
@@ -5326,7 +5843,7 @@ func (m *SSU2Manager) ImportTokens(tokens []SSU2TokenSnapshot, now time.Time) in
 			endpoint:    endpointStr,
 			destination: snap.DestinationID,
 			token:       snap.Token,
-			expires:     expires,
+			expiresNano: expiresNano,
 		}
 		admitted++
 	}
@@ -5337,7 +5854,7 @@ func (m *SSU2Manager) ImportTokens(tokens []SSU2TokenSnapshot, now time.Time) in
 func (m *SSU2Manager) cachedNewTokenLocked(peer foundation.Hash, remote net.Addr, destination uint64) uint64 {
 	key := newTokenCacheKey(peer, remote, destination)
 	lease, ok := m.newTokens[key]
-	if !ok || lease.destination != destination || !lease.expires.After(m.nowLocked()) {
+	if !ok || lease.destination != destination || lease.expiresNano <= ssu2TimeNano(m.nowLocked()) {
 		if ok {
 			delete(m.newTokens, key)
 		}
@@ -5349,16 +5866,17 @@ func (m *SSU2Manager) cachedNewTokenLocked(peer foundation.Hash, remote net.Addr
 // +checklocksread:m.mu
 func (m *SSU2Manager) cachedNewTokenDestinationLocked(peer foundation.Hash, remote net.Addr) uint64 {
 	endpoint := remote.String()
+	nowNano := ssu2TimeNano(m.nowLocked())
 	best := uint64(0)
-	var bestExpiry time.Time
+	var bestExpiry int64
 	for _, lease := range m.newTokens {
-		if lease.peer != peer || lease.endpoint != endpoint || lease.destination == 0 || !lease.expires.After(m.nowLocked()) {
+		if lease.peer != peer || lease.endpoint != endpoint || lease.destination == 0 || lease.expiresNano <= nowNano {
 			continue
 		}
-		fresher := lease.expires.After(bestExpiry)
-		tieBreak := lease.expires.Equal(bestExpiry) && lease.destination < best
+		fresher := lease.expiresNano > bestExpiry
+		tieBreak := lease.expiresNano == bestExpiry && lease.destination < best
 		if best == 0 || fresher || tieBreak {
-			best, bestExpiry = lease.destination, lease.expires
+			best, bestExpiry = lease.destination, lease.expiresNano
 		}
 	}
 	return best
@@ -5590,6 +6108,30 @@ func (m *SSU2Manager) dispatchI2NP(peer foundation.Hash, message foundation.I2NP
 	return m.dispatchI2NPBatch(batch)
 }
 
+// +checklocks:m.mu
+func (m *SSU2Manager) publishRuntimeLocked() {
+	var ctxDone <-chan struct{}
+	if m.ctx != nil {
+		ctxDone = m.ctx.Done()
+	}
+	m.runtime.Store(&ssu2Runtime{
+		bindings:       m.bindings,
+		ctx:            m.ctx,
+		ctxDone:        ctxDone,
+		conn:           m.conn,
+		batchConn:      m.batchConn,
+		dispatchQueues: m.dispatchQueues,
+		dispatchFree:   m.dispatchFree,
+		egressFree:     m.egressFree,
+		egressQueue:    m.egressQueue,
+		ackQueue:       m.ackQueue,
+	})
+}
+
+func (m *SSU2Manager) runtimeRunning(rt *ssu2Runtime) bool {
+	return rt != nil && !m.closing.Load() && rt.ctx != nil && rt.ctx.Err() == nil
+}
+
 // +checklocksread:m.mu
 func (m *SSU2Manager) runningLocked() bool {
 	return m.started && !m.closed && m.ctx != nil && m.ctx.Err() == nil
@@ -5597,6 +6139,9 @@ func (m *SSU2Manager) runningLocked() bool {
 
 // +checklocksexclude:m.mu
 func (m *SSU2Manager) currentBindings() TransportBindings {
+	if rt := m.runtime.Load(); rt != nil {
+		return rt.bindings
+	}
 	m.mu.RLock()
 	bindings := m.bindings
 	m.mu.RUnlock()
@@ -5604,12 +6149,22 @@ func (m *SSU2Manager) currentBindings() TransportBindings {
 }
 
 func (m *SSU2Manager) borrowDispatchBatch() (*ssu2DispatchBatch, error) {
-	m.mu.RLock()
-	free, running := m.dispatchFree, m.runningLocked()
-	m.mu.RUnlock()
+	var (
+		free    chan *ssu2DispatchBatch
+		running bool
+	)
+	if rt := m.runtime.Load(); rt != nil {
+		free = rt.dispatchFree
+		running = m.runtimeRunning(rt)
+	} else {
+		m.mu.RLock()
+		free, running = m.dispatchFree, m.runningLocked()
+		m.mu.RUnlock()
+	}
 	if free == nil {
 		batch := directDispatchBatchPool.Get().(*ssu2DispatchBatch)
 		batch.count = 0
+		batch.arenaUsed = 0
 		batch.drainDone()
 		return batch, nil
 	}
@@ -5642,14 +6197,15 @@ func (m *SSU2Manager) releaseDispatchBatch(batch *ssu2DispatchBatch) {
 	if batch == nil {
 		return
 	}
-	for index := range int(batch.count) {
-		batch.items[index] = ssu2DispatchItem{}
+	batch.wipe()
+	var free chan *ssu2DispatchBatch
+	if rt := m.runtime.Load(); rt != nil {
+		free = rt.dispatchFree
+	} else {
+		m.mu.RLock()
+		free = m.dispatchFree
+		m.mu.RUnlock()
 	}
-	batch.count = 0
-	batch.arenaUsed = 0
-	m.mu.RLock()
-	free := m.dispatchFree
-	m.mu.RUnlock()
 	if free == nil {
 		directDispatchBatchPool.Put(batch)
 		return
@@ -5673,25 +6229,42 @@ func (m *SSU2Manager) appendDispatchI2NP(batch *ssu2DispatchBatch, peer foundati
 			return batch, err
 		}
 	}
-	if int(batch.count) == len(batch.items) {
+	if int(batch.count) >= ssu2DispatchMaxEntries {
 		return batch, ErrSSU2Session
+	}
+	if batch.count == 0 {
+		batch.peer = peer
+	}
+	entry := ssu2DispatchEntry{
+		header:   message.Header,
+		ownedIdx: -1,
 	}
 	// Borrowed payload views point into a receive buffer that is recycled as
 	// soon as the worker returns; copy them into the batch arena so dispatch
 	// can run asynchronously. The borrowed views from one packet always fit:
 	// their sum is bounded by MaxIPv4PacketLen. Owned payloads (fragment
-	// reassembly) already outlive the packet and are stored unmodified.
-	if borrowed && len(message.Payload) != 0 {
-		if len(batch.arena)-batch.arenaUsed >= len(message.Payload) {
-			view := batch.arena[batch.arenaUsed : batch.arenaUsed+len(message.Payload)]
-			copy(view, message.Payload)
-			message.Payload = view
-			batch.arenaUsed += len(message.Payload)
+	// reassembly) already outlive the packet and are stored in batch.owned.
+	if len(message.Payload) != 0 {
+		if borrowed && len(batch.arena)-int(batch.arenaUsed) >= len(message.Payload) {
+			off := int(batch.arenaUsed)
+			copy(batch.arena[off:off+len(message.Payload)], message.Payload)
+			entry.off = uint16(off)
+			entry.length = uint16(len(message.Payload))
+			batch.arenaUsed += uint16(len(message.Payload))
 		} else {
-			message.Payload = append([]byte(nil), message.Payload...)
+			payload := message.Payload
+			if borrowed {
+				payload = append([]byte(nil), payload...)
+			}
+			entry.ownedIdx = int16(len(batch.owned))
+			batch.owned = append(batch.owned, payload)
 		}
 	}
-	batch.items[batch.count] = ssu2DispatchItem{peer: peer, message: message}
+	if int(batch.count) < len(batch.inline) {
+		batch.inline[batch.count] = entry
+	} else {
+		batch.overflow = append(batch.overflow, entry)
+	}
 	batch.count++
 	return batch, nil
 }
@@ -5706,13 +6279,22 @@ func (m *SSU2Manager) dispatchI2NPBatch(batch *ssu2DispatchBatch) error {
 		m.releaseDispatchBatch(batch)
 		return nil
 	}
-	m.mu.RLock()
-	queues := m.dispatchQueues
-	running := m.runningLocked()
-	m.mu.RUnlock()
+	var (
+		queues  []chan *ssu2DispatchBatch
+		running bool
+	)
+	if rt := m.runtime.Load(); rt != nil {
+		queues = rt.dispatchQueues
+		running = m.runtimeRunning(rt)
+	} else {
+		m.mu.RLock()
+		queues = m.dispatchQueues
+		running = m.runningLocked()
+		m.mu.RUnlock()
+	}
 	if len(queues) == 0 {
 		for index := range int(batch.count) {
-			if err := m.deliverI2NPRecovered(batch.items[index].peer, batch.items[index].message); err != nil {
+			if err := m.deliverI2NPRecovered(batch.peer, batch.messageAt(index)); err != nil {
 				m.releaseDispatchBatch(batch)
 				return err
 			}
@@ -5720,7 +6302,7 @@ func (m *SSU2Manager) dispatchI2NPBatch(batch *ssu2DispatchBatch) error {
 		m.releaseDispatchBatch(batch)
 		return nil
 	}
-	queue := queues[int(batch.items[0].peer[0])%len(queues)]
+	queue := queues[int(batch.peer[0])%len(queues)]
 	if !running {
 		m.releaseDispatchBatch(batch)
 		return ErrSSU2Session
@@ -5741,7 +6323,7 @@ func (m *SSU2Manager) dispatchI2NPBatch(batch *ssu2DispatchBatch) error {
 		return nil
 	case <-timer.C:
 		if m.logger != nil {
-			m.logger.Debug("ssu2 dispatch queue saturated, dropping batch", "peer", routerHashDiagnostic(batch.items[0].peer), "items", batch.count)
+			m.logger.Debug("ssu2 dispatch queue saturated, dropping batch", "peer", routerHashDiagnostic(batch.peer), "items", batch.count)
 		}
 		m.metrics.AddSSU2DispatchDrops(uint64(batch.count))
 		m.releaseDispatchBatch(batch)
@@ -5768,9 +6350,10 @@ func (m *SSU2Manager) dispatchLoop(queue chan *ssu2DispatchBatch) {
 
 func (m *SSU2Manager) deliverDispatchBatch(batch *ssu2DispatchBatch) error {
 	for index := range int(batch.count) {
-		if err := m.deliverI2NPRecovered(batch.items[index].peer, batch.items[index].message); err != nil {
+		msg := batch.messageAt(index)
+		if err := m.deliverI2NPRecovered(batch.peer, msg); err != nil {
 			if m.logger != nil {
-				m.logger.Warn("ssu2 i2np delivery failed", "type", batch.items[index].message.Header.Type, "peer", routerHashDiagnostic(batch.items[index].peer), "error", err)
+				m.logger.Warn("ssu2 i2np delivery failed", "type", msg.Header.Type, "peer", routerHashDiagnostic(batch.peer), "error", err)
 			}
 			return err
 		}
@@ -5796,10 +6379,19 @@ func (m *SSU2Manager) deliverI2NPRecovered(peer foundation.Hash, message foundat
 }
 
 func (m *SSU2Manager) deliverI2NP(peer foundation.Hash, message foundation.I2NPMessage) error {
-	m.mu.RLock()
-	bindings := m.bindings
-	ctx := m.ctx
-	m.mu.RUnlock()
+	var (
+		bindings TransportBindings
+		ctx      context.Context
+	)
+	if rt := m.runtime.Load(); rt != nil {
+		bindings = rt.bindings
+		ctx = rt.ctx
+	} else {
+		m.mu.RLock()
+		bindings = m.bindings
+		ctx = m.ctx
+		m.mu.RUnlock()
+	}
 	if bindings.HandleI2NPContext == nil {
 		return ErrSSU2ManagerConfig
 	}
@@ -5809,6 +6401,9 @@ func (m *SSU2Manager) deliverI2NP(peer foundation.Hash, message foundation.I2NPM
 
 // +checklocksexclude:m.mu
 func (m *SSU2Manager) currentContext() context.Context {
+	if rt := m.runtime.Load(); rt != nil {
+		return rt.ctx
+	}
 	m.mu.RLock()
 	ctx := m.ctx
 	m.mu.RUnlock()
@@ -5816,6 +6411,12 @@ func (m *SSU2Manager) currentContext() context.Context {
 }
 
 func (m *SSU2Manager) contextDone() <-chan struct{} {
+	if rt := m.runtime.Load(); rt != nil {
+		if rt.ctx == nil {
+			return closedSSU2Context
+		}
+		return rt.ctxDone
+	}
 	m.mu.RLock()
 	ctx := m.ctx
 	m.mu.RUnlock()
@@ -5832,6 +6433,18 @@ var closedSSU2Context = func() <-chan struct{} {
 }()
 
 func (m *SSU2Manager) contextErr() error {
+	if rt := m.runtime.Load(); rt != nil {
+		if rt.ctx == nil {
+			return ErrSSU2Session
+		}
+		if err := rt.ctx.Err(); err != nil {
+			return err
+		}
+		if m.closing.Load() {
+			return ErrSSU2Session
+		}
+		return nil
+	}
 	m.mu.RLock()
 	ctx := m.ctx
 	m.mu.RUnlock()
@@ -5871,31 +6484,52 @@ func (m *SSU2Manager) writeToClass(ctx context.Context, packet []byte, remote ne
 }
 
 func (m *SSU2Manager) writeToClassOutcome(ctx context.Context, packet []byte, remote net.Addr, options ssu2EgressOptions) (bool, error) {
+	slot, enqueued, err := m.submitEgress(ctx, packet, remote, options)
+	if err != nil || slot == nil || !options.wait {
+		return enqueued, err
+	}
+	return m.awaitEgressSlot(ctx, slot)
+}
+
+func (m *SSU2Manager) submitEgress(ctx context.Context, packet []byte, remote net.Addr, options ssu2EgressOptions) (*ssu2EgressSlot, bool, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if err := ctx.Err(); err != nil {
-		return false, err
+		return nil, false, err
 	}
 	if len(packet) == 0 || len(packet) > dataplanessu2.MaxIPv4PacketLen {
-		return false, ErrSSU2Session
+		return nil, false, ErrSSU2Session
 	}
 	endpoint, ok := remote.(interface{ AddrPort() netip.AddrPort })
 	if !ok {
-		return false, ErrSSU2Session
+		return nil, false, ErrSSU2Session
 	}
 	addrPort := endpoint.AddrPort()
 	if !addrPort.IsValid() {
-		return false, ErrSSU2Session
+		return nil, false, ErrSSU2Session
 	}
-	m.mu.RLock()
-	free := m.egressFree
-	queue := m.egressQueue
-	running := m.runningLocked()
-	conn := m.conn
-	m.mu.RUnlock()
+	var (
+		free    chan *ssu2EgressSlot
+		queue   chan *ssu2EgressSlot
+		running bool
+		conn    UDPSocket
+	)
+	if rt := m.runtime.Load(); rt != nil {
+		free = rt.egressFree
+		queue = rt.egressQueue
+		running = m.runtimeRunning(rt)
+		conn = rt.conn
+	} else {
+		m.mu.RLock()
+		free = m.egressFree
+		queue = m.egressQueue
+		running = m.runningLocked()
+		conn = m.conn
+		m.mu.RUnlock()
+	}
 	if !running {
-		return false, ErrSSU2Session
+		return nil, false, ErrSSU2Session
 	}
 	if free == nil || queue == nil {
 		if conn != nil {
@@ -5908,30 +6542,34 @@ func (m *SSU2Manager) writeToClassOutcome(ctx context.Context, packet []byte, re
 					m.metrics.AddSSU2SentDatagrams(1)
 					m.metrics.AddTransportSentBytes(uint64(n))
 				}
-				return true, nil
+				return nil, true, nil
 			}
 			if m.metrics != nil {
 				m.metrics.AddSSU2SendFailedDatagrams(1)
 			}
 			if err == nil {
-				return false, ErrSSU2Session
+				return nil, false, ErrSSU2Session
 			}
-			return false, err
+			return nil, false, err
 		}
-		return false, ErrSSU2Session
+		return nil, false, ErrSSU2Session
 	}
 
 	m.egressMu.RLock()
 	slot, err := m.enqueueEgress(ctx, packet, addrPort, options, free, queue)
 	m.egressMu.RUnlock()
 	if err != nil {
-		return false, err
+		return nil, false, err
 	}
-	if !options.wait {
-		return true, nil
+	return slot, true, nil
+}
+
+func (m *SSU2Manager) awaitEgressSlot(ctx context.Context, slot *ssu2EgressSlot) (bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	select {
-	case err = <-slot.done:
+	case err := <-slot.done:
 		m.recycleEgressSlot(slot)
 		return err == nil, err
 	case <-ctx.Done():
@@ -6021,8 +6659,12 @@ func (m *SSU2Manager) recycleEgressSlot(slot *ssu2EgressSlot) {
 	slot.relay = false
 	slot.wait = false
 	slot.flow = 0
+	free := m.egressFree
+	if rt := m.runtime.Load(); rt != nil {
+		free = rt.egressFree
+	}
 	select {
-	case m.egressFree <- slot:
+	case free <- slot:
 	case <-m.contextDone():
 	}
 }
@@ -6030,13 +6672,18 @@ func (m *SSU2Manager) recycleEgressSlot(slot *ssu2EgressSlot) {
 func (m *SSU2Manager) egressLoop() {
 	defer m.wg.Done()
 	defer m.failQueuedEgress()
-	m.mu.RLock()
-	batchConn := m.batchConn
-	m.mu.RUnlock()
+	var batchConn ssu2BatchConnection
+	if rt := m.runtime.Load(); rt != nil {
+		batchConn = rt.batchConn
+	} else {
+		m.mu.RLock()
+		batchConn = m.batchConn
+		m.mu.RUnlock()
+	}
 	if batchConn == nil {
 		return
 	}
-	batch, err := dataplanessu2.NewBatch(ssu2EgressSlots, dataplanessu2.MaxIPv4PacketLen)
+	batch, err := dataplanessu2.NewBatch(ssu2EgressSlots, 1)
 	if err != nil {
 		m.recordSSU2Error(err)
 		_ = m.Close()
@@ -6055,6 +6702,9 @@ func (m *SSU2Manager) egressLoop() {
 			packets[index] = dataplanessu2.Datagram{Data: slot.data[:], Len: slot.length, Addr: slot.addr, Zone: slot.zone}
 		}
 		written, writeErr := batchConn.WriteBatchPrefix(batch, count)
+		for index := range count {
+			packets[index].Data = nil
+		}
 		m.recordEgressWrite(activeSlots, written)
 		m.completeEgressSlots(activeSlots, written, writeErr)
 		if errors.Is(writeErr, net.ErrClosed) {
@@ -6101,11 +6751,13 @@ func shuffleRelaySlots(slots []*ssu2EgressSlot) {
 }
 
 func (m *SSU2Manager) recordEgressWrite(slots []*ssu2EgressSlot, written int) {
+	var totalBytes uint64
+	for _, slot := range slots[:written] {
+		totalBytes += uint64(slot.length)
+	}
 	if written > 0 {
 		m.ioStats.datagramsSent.Add(uint64(written))
-		for _, slot := range slots[:written] {
-			m.ioStats.bytesSent.Add(uint64(slot.length))
-		}
+		m.ioStats.bytesSent.Add(totalBytes)
 	}
 	if m.metrics == nil {
 		return
@@ -6114,8 +6766,8 @@ func (m *SSU2Manager) recordEgressWrite(slots []*ssu2EgressSlot, written int) {
 	if written > 1 {
 		m.metrics.IncSSU2SendMultiBatches()
 	}
-	for _, slot := range slots[:written] {
-		m.metrics.AddTransportSentBytes(uint64(slot.length))
+	if totalBytes > 0 {
+		m.metrics.AddTransportSentBytes(totalBytes)
 	}
 	if written < len(slots) {
 		m.metrics.AddSSU2SendFailedDatagrams(uint64(len(slots) - written))
@@ -6238,6 +6890,9 @@ func (m *SSU2Manager) recordSSU2Error(err error) {
 }
 
 func (m *SSU2Manager) now() time.Time {
+	if rt := m.runtime.Load(); rt != nil {
+		return rt.bindings.Clock.Now()
+	}
 	return m.currentBindings().Clock.Now()
 }
 
@@ -6457,7 +7112,7 @@ func (s *ssu2TransportSession) addFragment(kind uint8, data []byte, now time.Tim
 			if len(s.fragments) >= ssu2MaxFragmentedMessages {
 				return foundation.I2NPMessage{}, false, ErrSSU2Session
 			}
-			assembly = &ssu2FragmentAssembly{header: header, following: make(map[uint8][]byte), created: now}
+			assembly = &ssu2FragmentAssembly{header: header, following: make(map[uint8][]byte), createdNano: ssu2MonoNano(now)}
 			s.fragments[id] = assembly
 		} else if assembly.first != nil && (assembly.header != header || !bytes.Equal(assembly.first, data[foundation.I2NPTransportHeaderLen:])) {
 			s.dropFragmentLocked(id, assembly)
@@ -6484,7 +7139,7 @@ func (s *ssu2TransportSession) addFragment(kind uint8, data []byte, now time.Tim
 			if len(s.fragments) >= ssu2MaxFragmentedMessages {
 				return foundation.I2NPMessage{}, false, ErrSSU2Session
 			}
-			assembly = &ssu2FragmentAssembly{following: make(map[uint8][]byte), created: now}
+			assembly = &ssu2FragmentAssembly{following: make(map[uint8][]byte), createdNano: ssu2MonoNano(now)}
 			s.fragments[id] = assembly
 		}
 		if existing := assembly.following[number]; existing != nil {
@@ -6562,6 +7217,12 @@ func (s *ssu2TransportSession) dropFragmentLocked(id uint32, assembly *ssu2Fragm
 	if s.fragments[id] == assembly {
 		delete(s.fragments, id)
 	}
+	clear(assembly.first)
+	assembly.first = nil
+	for _, data := range assembly.following {
+		clear(data)
+	}
+	clear(assembly.following)
 	s.releaseFragmentBytesLocked(assembly.size)
 	assembly.size = 0
 }
@@ -6578,10 +7239,11 @@ func (s *ssu2TransportSession) releaseFragmentBytesLocked(n int) {
 // lifetime is not extended by later fragments, so a peer cannot pin an
 // incomplete message by resending pieces of it.
 func (s *ssu2TransportSession) expireFragments(now time.Time) {
+	nowNano := ssu2MonoNano(now)
 	s.fragmentMu.Lock()
 	defer s.fragmentMu.Unlock()
 	for id, assembly := range s.fragments {
-		if now.Sub(assembly.created) >= ssu2FragmentLifetime {
+		if time.Duration(nowNano-assembly.createdNano) >= ssu2FragmentLifetime {
 			s.dropFragmentLocked(id, assembly)
 		}
 	}

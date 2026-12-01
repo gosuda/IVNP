@@ -1,5 +1,23 @@
 package tunnel
 
+import (
+	"sync"
+)
+
+var creatorAttemptPool = sync.Pool{
+	New: func() any {
+		return new(creatorAttempt)
+	},
+}
+
+func recycleCreatorAttempt(a *creatorAttempt) {
+	if a == nil {
+		return
+	}
+	*a = creatorAttempt{}
+	creatorAttemptPool.Put(a)
+}
+
 type creatorClaim struct {
 	direction Direction
 	retire    Entry
@@ -17,6 +35,7 @@ type creatorAttempt struct {
 	active     bool
 	finished   bool
 	maintained bool
+	pooled     bool
 	retire     Entry
 	// sessionSetup, when set, is called once the attempt must wait for a new
 	// transport session. It is set before the attempt starts.
@@ -72,7 +91,7 @@ func (m *BuildManager) reserveCreatorWithCap(direction Direction, target, claimC
 	if !m.creatorBudget.acquireOrWait(m) {
 		return nil, ErrBuildPending
 	}
-	attempt := m.newCreatorLocked(direction)
+	attempt := m.newCreatorLocked(direction, false)
 	attempt.maintained = true
 	if retry == nil {
 		retry = &creatorClaim{direction: direction, target: target, cutoff: cutoff}
@@ -103,7 +122,7 @@ func (m *BuildManager) acquireCreator(direction Direction, retireID uint32) (*cr
 	if !m.creatorBudget.tryAcquire(m) {
 		return nil, ErrBuildPending
 	}
-	attempt := m.newCreatorLocked(direction)
+	attempt := m.newCreatorLocked(direction, true)
 	if m.pool != nil {
 		if retireID != 0 {
 			attempt.retire, _ = m.pool.Get(retireID, m.now())
@@ -127,8 +146,14 @@ func (m *BuildManager) creatorAdmissionErrorLocked() error {
 }
 
 // +checklocks:m.mu
-func (m *BuildManager) newCreatorLocked(direction Direction) *creatorAttempt {
-	attempt := &creatorAttempt{manager: m, direction: direction, active: true}
+func (m *BuildManager) newCreatorLocked(direction Direction, pooled bool) *creatorAttempt {
+	var attempt *creatorAttempt
+	if pooled {
+		attempt = creatorAttemptPool.Get().(*creatorAttempt)
+		*attempt = creatorAttempt{manager: m, direction: direction, active: true, pooled: true}
+	} else {
+		attempt = &creatorAttempt{manager: m, direction: direction, active: true}
+	}
 	m.creators[attempt] = struct{}{}
 	return attempt
 }
@@ -168,8 +193,12 @@ func (a *creatorAttempt) finish() {
 	}
 	m := a.manager
 	m.mu.Lock()
+	recycle := !a.finished && a.pooled && !m.released
 	m.finishCreatorLocked(a)
 	m.mu.Unlock()
+	if recycle {
+		recycleCreatorAttempt(a)
+	}
 }
 
 // +checklocksexclude:a.manager.mu
@@ -179,15 +208,20 @@ func (a *creatorAttempt) failPreparation() {
 	}
 	m := a.manager
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if a.finished {
+		m.mu.Unlock()
 		return
 	}
 	// A failed preparation cannot consume the capacity its own release exposes.
 	if a.maintained {
 		m.creatorBudget.cancelWait(m)
 	}
+	recycle := a.pooled && !m.released
 	m.finishCreatorLocked(a)
+	m.mu.Unlock()
+	if recycle {
+		recycleCreatorAttempt(a)
+	}
 }
 
 // Replacement retires pool selection, not the runtime circuit: peers may still
@@ -218,15 +252,33 @@ func (m *BuildManager) installCreatorEntry(entry Entry, attempt *creatorAttempt,
 }
 
 // +checklocks:m.mu
+func (m *BuildManager) finishAndMaybeRecycleLocked(a *creatorAttempt) {
+	if a == nil {
+		return
+	}
+	recycle := !a.finished && a.pooled && !m.released
+	m.finishCreatorLocked(a)
+	if recycle {
+		recycleCreatorAttempt(a)
+	}
+}
+
+// +checklocks:m.mu
 func (m *BuildManager) finishRecentCreatorLocked(recent recentCreatorBuild) {
 	if recent.outbound != nil {
-		m.finishCreatorLocked(recent.outbound.build.attempt)
+		a := recent.outbound.build.attempt
+		recent.outbound.build.attempt = nil
+		m.finishAndMaybeRecycleLocked(a)
 	}
 	if recent.inbound != nil {
-		m.finishCreatorLocked(recent.inbound.build.attempt)
+		a := recent.inbound.build.attempt
+		recent.inbound.build.attempt = nil
+		m.finishAndMaybeRecycleLocked(a)
 	}
 	if recent.variable != nil {
-		m.finishCreatorLocked(recent.variable.build.attempt)
+		a := recent.variable.build.attempt
+		recent.variable.build.attempt = nil
+		m.finishAndMaybeRecycleLocked(a)
 	}
 }
 
@@ -234,14 +286,23 @@ func (m *BuildManager) finishRecentCreatorLocked(recent recentCreatorBuild) {
 func (p *Pool) replaceCreator(entry, retire Entry, target int, cutoff, now uint64) (Entry, bool, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.expireLocked(now)
+	expired := p.expireLocked(now)
 	if entry.ID == 0 || entry.Owner != p.owner {
+		if expired != 0 {
+			p.rebuildViewLocked()
+		}
 		return Entry{}, false, ErrPoolOwner
 	}
 	if _, exists := p.tunnels[entry.ID]; exists {
+		if expired != 0 {
+			p.rebuildViewLocked()
+		}
 		return Entry{}, false, ErrTunnelID
 	}
 	if current, exists := p.tunnels[retire.ID]; exists && current != retire {
+		if expired != 0 {
+			p.rebuildViewLocked()
+		}
 		return Entry{}, false, ErrBuildPending
 	}
 	if target > 0 {
@@ -252,17 +313,26 @@ func (p *Pool) replaceCreator(entry, retire Entry, target int, cutoff, now uint6
 			}
 		}
 		if usable >= target {
+			if expired != 0 {
+				p.rebuildViewLocked()
+			}
 			return Entry{}, false, ErrBuildPending
 		}
 	}
 	if len(p.tunnels) < p.max {
 		p.tunnels[entry.ID] = entry
+		p.rebuildViewLocked()
 		return Entry{}, false, nil
 	}
 	if current, exists := p.tunnels[retire.ID]; exists && current == retire {
 		delete(p.tunnels, retire.ID)
+		delete(p.activeOutbound, retire.ID)
 		p.tunnels[entry.ID] = entry
+		p.rebuildViewLocked()
 		return retire, true, nil
+	}
+	if expired != 0 {
+		p.rebuildViewLocked()
 	}
 	return Entry{}, false, ErrPoolFull
 }

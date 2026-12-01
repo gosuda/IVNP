@@ -73,12 +73,17 @@ func TestPersistedSourcesAreFilteredToCurrentHTTPSSubscriptions(t *testing.T) {
 	statePath := filepath.Join(t.TempDir(), "state.json")
 	current := "https://current.example/hosts.txt"
 	removed := "https://removed.example/hosts.txt"
-	sources := map[string]map[string]string{
-		current: {"current.i2p": currentDestination},
-		removed: {"stale.i2p": staleDestination},
+	persisted := persistedState{
+		Destinations: []string{currentDestination, staleDestination},
+		Entries:      map[string]uint32{"current.i2p": 0, "stale.i2p": 1},
+		Sources: map[string]map[string]uint32{
+			current: {"current.i2p": 0},
+			removed: {"stale.i2p": 1},
+		},
+		ETag:     map[string]string{current: "current-tag", removed: "stale-tag"},
+		Modified: map[string]string{removed: "yesterday"},
 	}
-	entries := map[string]string{"current.i2p": currentDestination, "stale.i2p": staleDestination}
-	if err := saveState(statePath, persistedState{Entries: entries, Sources: sources, ETag: map[string]string{current: "current-tag", removed: "stale-tag"}, Modified: map[string]string{removed: "yesterday"}}, 1<<20); err != nil {
+	if err := saveState(statePath, persisted, 1<<20); err != nil {
 		t.Fatal(err)
 	}
 	service, err := NewService(Config{StatePath: statePath, Subscriptions: []string{current}, MaxEntries: 100, MaxFileBytes: 1 << 20})
@@ -91,8 +96,8 @@ func TestPersistedSourcesAreFilteredToCurrentHTTPSSubscriptions(t *testing.T) {
 	if _, lookupErr := service.ResolveDestination(context.Background(), "stale.i2p"); !errors.Is(lookupErr, ErrNotFound) {
 		t.Fatalf("removed source remained resolvable: %v", lookupErr)
 	}
-	if len(service.sources) != 1 || service.sources[current] == nil || service.etag[current] != "current-tag" || service.modified[removed] != "" {
-		t.Fatalf("filtered state = sources %#v etag %#v modified %#v", service.sources, service.etag, service.modified)
+	if service.remote.presentSourceCount() != 1 || !service.remote.sources[0].present || service.remote.etag[0] != "current-tag" || service.remote.modified[0] != "" {
+		t.Fatalf("filtered state = sources %#v etag %#v modified %#v", service.remote.sources, service.remote.etag, service.remote.modified)
 	}
 	readded, err := NewService(Config{StatePath: statePath, Subscriptions: []string{removed}, MaxEntries: 100, MaxFileBytes: 1 << 20})
 	if err != nil {
@@ -109,8 +114,8 @@ func TestPersistedSourcesAreFilteredToCurrentHTTPSSubscriptions(t *testing.T) {
 	if _, lookupErr := localOnly.ResolveDestination(context.Background(), "current.i2p"); !errors.Is(lookupErr, ErrNotFound) {
 		t.Fatalf("local-only service loaded remote state: %v", lookupErr)
 	}
-	if len(localOnly.sources) != 0 || len(localOnly.remote) != 0 {
-		t.Fatalf("local-only persisted remote = %#v %#v", localOnly.sources, localOnly.remote)
+	if localOnly.remote.presentSourceCount() != 0 || len(localOnly.remote.entries) != 0 {
+		t.Fatalf("local-only persisted remote = %#v %#v", localOnly.remote.sources, localOnly.remote.entries)
 	}
 }
 
@@ -120,9 +125,10 @@ func TestPersistedNonHTTPSSourceIsNeverAuthoritative(t *testing.T) {
 	statePath := filepath.Join(t.TempDir(), "state.json")
 	insecure := "http://removed.example/hosts.txt"
 	if err := saveState(statePath, persistedState{
-		Entries: map[string]string{"stale.i2p": destination},
-		Sources: map[string]map[string]string{insecure: {"stale.i2p": destination}},
-		ETag:    map[string]string{insecure: "stale-tag"},
+		Destinations: []string{destination},
+		Entries:      map[string]uint32{"stale.i2p": 0},
+		Sources:      map[string]map[string]uint32{insecure: {"stale.i2p": 0}},
+		ETag:         map[string]string{insecure: "stale-tag"},
 	}, 1<<20); err != nil {
 		t.Fatal(err)
 	}
@@ -138,8 +144,8 @@ func TestPersistedNonHTTPSSourceIsNeverAuthoritative(t *testing.T) {
 	if _, lookupErr := service.ResolveDestination(context.Background(), "stale.i2p"); !errors.Is(lookupErr, ErrNotFound) {
 		t.Fatalf("insecure persisted source remained resolvable: %v", lookupErr)
 	}
-	if len(service.sources) != 0 || len(service.remote) != 0 || len(service.etag) != 0 {
-		t.Fatalf("insecure persisted state loaded: sources=%#v remote=%#v etag=%#v", service.sources, service.remote, service.etag)
+	if service.remote.presentSourceCount() != 0 || len(service.remote.entries) != 0 || service.remote.etag[0] != "" {
+		t.Fatalf("insecure persisted state loaded: sources=%#v remote=%#v etag=%#v", service.remote.sources, service.remote.entries, service.remote.etag)
 	}
 }
 
@@ -213,10 +219,12 @@ func TestCleanRestartSkipsRedundantStateRewrite(t *testing.T) {
 	dest := newDestinationString(t)
 	statePath := filepath.Join(t.TempDir(), "state.json")
 	if err := saveState(statePath, persistedState{
-		Entries: map[string]string{"clean.i2p": dest},
-		Owners:  map[string]string{"clean.i2p": feed},
-		Sources: map[string]map[string]string{feed: {"clean.i2p": dest}},
-		ETag:    map[string]string{feed: "v1"},
+		Destinations: []string{dest},
+		OwnerURLs:    []string{feed},
+		Entries:      map[string]uint32{"clean.i2p": 0},
+		Owners:       map[string]uint8{"clean.i2p": 0},
+		Sources:      map[string]map[string]uint32{feed: {"clean.i2p": 0}},
+		ETag:         map[string]string{feed: "v1"},
 	}, 1<<20); err != nil {
 		t.Fatal(err)
 	}

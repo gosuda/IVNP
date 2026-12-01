@@ -11,6 +11,7 @@ import (
 	"io"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 
 	"gosuda.org/ivnp/cryptography"
 	dataplanegarlic "gosuda.org/ivnp/dataplane/internal/garlic"
@@ -18,6 +19,7 @@ import (
 	dataplanestreaming "gosuda.org/ivnp/dataplane/internal/streaming"
 	dataplanestreamingtunnel "gosuda.org/ivnp/dataplane/internal/streaming/tunnel"
 	"gosuda.org/ivnp/foundation"
+	"gosuda.org/ivnp/internal/pool"
 	"gosuda.org/ivnp/observability"
 )
 
@@ -34,16 +36,24 @@ const (
 	dataPlaneEnvelopeLifetime uint64 = 60_000
 	destinationDataHeaderLen         = 23
 	maxGarlicDestinations            = 256
+	// maxGarlicNSRWireLen is the largest possible ECIES New Session Reply
+	// produced by RatchetManager.Receive: 8B reply tag + 32B Elligator2
+	// ephemeral + (1568B ML-KEM-1024 ciphertext + 16B tag) + 16B key section
+	// + 16B payload tag = 1656 bytes.
+	maxGarlicNSRWireLen  = 8 + 32 + (1568 + 16) + 16 + 16
+	maxGarlicNSRReplyLen = 2048
 )
+
+var _ [maxGarlicNSRReplyLen - maxGarlicNSRWireLen]byte
 
 // GarlicDestination identifies one local Garlic endpoint. ECIES state is
 // destination-scoped; legacy session state is optional remote compatibility.
 type GarlicDestination struct {
-	Private             cryptography.ElGamalPrivateKey
 	Sessions            *dataplanegarlic.SessionManager
 	Ratchet             *dataplanegarlic.RatchetManager
 	ReserveRatchetReply func(foundation.Hash) (RatchetReplyReservation, error)
 	Limiter             *DestinationBandwidthLimiter
+	Private             cryptography.ElGamalPrivateKey
 }
 
 // Activate pins commit admission against shutdown; callers must then immediately
@@ -72,119 +82,120 @@ type GarlicReceiverConfig struct {
 
 // GarlicReceiver authenticates ECIES or explicitly compatible legacy Garlic
 // before dispatching parsed cloves to the existing Service sinks.
-// Lock hierarchy: lifecycleMu -> destinationsMu -> garlicDestinationState.inFlightMu.
+// Lock hierarchy: lifecycleMu -> destinationsMu.
 type GarlicReceiver struct {
-	service *Service
+	service  *Service
+	destSnap atomic.Pointer[[]*garlicDestinationState]
 	// +checklocks:destinationsMu
 	destinations map[foundation.Hash]*garlicDestinationState
-	lifecycleMu  sync.RWMutex
-	// +checklocks:lifecycleMu
-	released       bool
-	destinationsMu sync.RWMutex
-	replyKeys      *dataplanegarlic.ReplyKeyRegistry
-	now            func() uint64
-	metrics        *observability.Registry
-	logger         *slog.Logger
+	replyKeys    *dataplanegarlic.ReplyKeyRegistry
+	now          func() uint64
+	metrics      *observability.Registry
+	logger       *slog.Logger
 	// +checklocks:lifecycleMu
 	staticKey *ecdh.PrivateKey
+
+	lifecycleMu    sync.RWMutex
+	destinationsMu sync.RWMutex
 	// +checklocks:lifecycleMu
 	staticPublic [32]byte
 	// +checklocks:lifecycleMu
-	hasStatic bool
+	released bool
 	// +checklocks:lifecycleMu
-	replyScratch *sync.Pool
+	hasStatic bool
+}
+
+// +checklocks:r.destinationsMu
+func (r *GarlicReceiver) publishDestinationsLocked() {
+	snap := make([]*garlicDestinationState, 0, len(r.destinations))
+	for _, state := range r.destinations {
+		snap = append(snap, state)
+	}
+	r.destSnap.Store(&snap)
 }
 
 func (r *GarlicReceiver) MatchesService(service *Service) bool {
 	return r.service == service
 }
 
-// getReplyScratch borrows a reply-decrypt buffer plus the pool it came from.
-// The caller holds the lifecycle read lock, so the field read is synchronized;
-// returning the captured pointer lets Put run after unlocking without racing
-// ReleaseSensitive replacing the field.
-//
-// +checklocksread:r.lifecycleMu
-func (r *GarlicReceiver) getReplyScratch() (*[foundation.I2NPI2PDMaxPayload]byte, *sync.Pool) {
-	pool := r.replyScratch
-	if v, ok := pool.Get().(*[foundation.I2NPI2PDMaxPayload]byte); ok {
-		return v, pool
+func acquirePlainLease(size int) (*pool.Lease, []byte, bool) {
+	if size == 0 {
+		return nil, nil, true
 	}
-	return new([foundation.I2NPI2PDMaxPayload]byte), pool
+	lease, ok := pool.AcquireLease(size)
+	if !ok {
+		return nil, nil, false
+	}
+	buf, ok := lease.Bytes(size)
+	if !ok {
+		lease.Release()
+		return nil, nil, false
+	}
+	return lease, buf[:size:size], true
 }
 
-type garlicReceiveScratch struct {
-	plaintext [foundation.I2NPI2PDMaxPayload]byte
-	reply     [foundation.I2NPI2PDMaxPayload]byte
-}
+const garlicDestRetiredBit int64 = 1 << 62
 
 type garlicDestinationState struct {
-	GarlicDestination
-	hash       foundation.Hash
-	scratch    sync.Pool
-	inFlightMu sync.Mutex
-	// +checklocks:inFlightMu
-	inFlight int
-	// +checklocks:inFlightMu
-	retired bool
-	// drained is created when retirement must wait and closed once the last
-	// in-flight user drops out. A channel (not sync.Cond) keeps the wait
-	// durable under testing/synctest.
+	// drained is lazily allocated only when retirement must wait for in-flight
+	// users and closed once the last user drops out. A channel (not sync.Cond)
+	// keeps the wait durable under testing/synctest.
 	//
-	// +checklocks:inFlightMu
-	drained   chan struct{}
-	clearOnce sync.Once
-}
-
-// getScratch borrows a receive-decrypt buffer pair from the pool, allocating
-// one lazily on a cold pool so idle destinations hold no scratch memory.
-func (s *garlicDestinationState) getScratch() *garlicReceiveScratch {
-	if v, ok := s.scratch.Get().(*garlicReceiveScratch); ok {
-		return v
-	}
-	return new(garlicReceiveScratch)
+	// +checklocks:retiredMu
+	drained chan struct{}
+	GarlicDestination
+	hash      foundation.Hash
+	refState  atomic.Int64 // low 62 bits = in-flight count; bit 62 = retired
+	retiredMu sync.Mutex   // only locked during retireAndWait() or final done() after retirement
 }
 
 func (s *garlicDestinationState) acquire() bool {
-	s.inFlightMu.Lock()
-	if s.retired {
-		s.inFlightMu.Unlock()
-		return false
+	for {
+		cur := s.refState.Load()
+		if cur&garlicDestRetiredBit != 0 {
+			return false
+		}
+		if s.refState.CompareAndSwap(cur, cur+1) {
+			return true
+		}
 	}
-	s.inFlight++
-	s.inFlightMu.Unlock()
-	return true
 }
 
 func (s *garlicDestinationState) done() {
-	s.inFlightMu.Lock()
-	s.inFlight--
-	if s.inFlight == 0 && s.drained != nil {
-		close(s.drained)
+	if s.refState.Add(-1) == garlicDestRetiredBit {
+		s.retiredMu.Lock()
+		if s.drained != nil {
+			close(s.drained)
+			s.drained = nil
+		}
+		s.retiredMu.Unlock()
 	}
-	s.inFlightMu.Unlock()
 }
 
 func (s *garlicDestinationState) retireAndWait() {
-	s.inFlightMu.Lock()
-	s.retired = true
-	if s.inFlight != 0 && s.drained == nil {
-		s.drained = make(chan struct{})
+	s.retiredMu.Lock()
+	for {
+		cur := s.refState.Load()
+		if cur&garlicDestRetiredBit != 0 {
+			drained := s.drained
+			s.retiredMu.Unlock()
+			if drained != nil {
+				<-drained
+			}
+			return
+		}
+		if s.refState.CompareAndSwap(cur, cur|garlicDestRetiredBit) {
+			break
+		}
 	}
-	drained := s.drained
-	s.inFlightMu.Unlock()
+	var drained chan struct{}
+	if s.refState.Load() != garlicDestRetiredBit {
+		drained = make(chan struct{})
+		s.drained = drained
+	}
+	s.retiredMu.Unlock()
 	if drained != nil {
 		<-drained
-	}
-	s.clearOnce.Do(func() {
-		// Buffers must be wiped before pooling because a GC may discard them.
-		s.scratch = sync.Pool{}
-	})
-}
-
-func releaseGarlicSnapshot(destinations []*garlicDestinationState) {
-	for _, destination := range destinations {
-		destination.done()
 	}
 }
 
@@ -199,8 +210,9 @@ func NewGarlicReceiver(config GarlicReceiverConfig) (*GarlicReceiver, error) {
 	receiver := &GarlicReceiver{
 		service: config.Service, destinations: make(map[foundation.Hash]*garlicDestinationState, len(config.Destinations)),
 		replyKeys: config.ReplyKeys, now: config.Now, metrics: config.Metrics, logger: config.Logger, hasStatic: len(config.StaticPrivate) == 32,
-		replyScratch: new(sync.Pool),
 	}
+	emptySnap := make([]*garlicDestinationState, 0)
+	receiver.destSnap.Store(&emptySnap)
 	if receiver.hasStatic {
 		key, keyErr := ecdh.X25519().NewPrivateKey(config.StaticPrivate)
 		if keyErr != nil {
@@ -244,6 +256,7 @@ func (r *GarlicReceiver) RegisterDestination(hash foundation.Hash, destination G
 	}
 	state := &garlicDestinationState{GarlicDestination: destination, hash: hash}
 	r.destinations[hash] = state
+	r.publishDestinationsLocked()
 	r.destinationsMu.Unlock()
 	var once sync.Once
 	return func() {
@@ -251,6 +264,7 @@ func (r *GarlicReceiver) RegisterDestination(hash foundation.Hash, destination G
 			r.destinationsMu.Lock()
 			if r.destinations[hash] == state {
 				delete(r.destinations, hash)
+				r.publishDestinationsLocked()
 			}
 			r.destinationsMu.Unlock()
 			state.retireAndWait()
@@ -279,14 +293,10 @@ func (r *GarlicReceiver) ReleaseSensitive() {
 		states = append(states, state)
 		delete(r.destinations, hash)
 	}
+	r.publishDestinationsLocked()
 	r.destinationsMu.Unlock()
 	clear(r.staticPublic[:])
 	r.staticKey = nil
-	// Every acquire path below clears its reply buffer before returning it to
-	// the pool, even on error, so dropping the pool here is safe; handlers
-	// capture the pool pointer under the read lock, so replacing the field
-	// cannot race their Put, and the GC reclaims the retired pool.
-	r.replyScratch = nil
 	r.hasStatic = false
 	r.lifecycleMu.Unlock()
 
@@ -344,16 +354,6 @@ func (r *GarlicReceiver) HandleGarlicFrom(source I2NPSource, message foundation.
 	if r.released {
 		return ErrDataPlaneConfig
 	}
-	r.destinationsMu.RLock()
-	var destinationStorage [maxGarlicDestinations]*garlicDestinationState
-	destinations := destinationStorage[:0]
-	for _, destination := range r.destinations {
-		if destination.acquire() {
-			destinations = append(destinations, destination)
-		}
-	}
-	r.destinationsMu.RUnlock()
-	defer releaseGarlicSnapshot(destinations)
 	now := r.now()
 	if len(outer.Encrypted) >= 8 {
 		var tag [8]byte
@@ -369,8 +369,11 @@ func (r *GarlicReceiver) HandleGarlicFrom(source I2NPSource, message foundation.
 			if plainLen > foundation.I2NPI2PDMaxPayload {
 				return foundation.I2NPErrPayloadTooLarge
 			}
-			scratch, scratchPool := r.getReplyScratch()
-			reply, unwrapErr := dataplanegarlicecies.OpenOneTimeReplyExistingSession(scratch[:plainLen], key.Key, key.Tag, outer.Encrypted)
+			plainLease, plainBuf, ok := acquirePlainLease(plainLen)
+			if !ok {
+				return foundation.I2NPErrPayloadTooLarge
+			}
+			reply, unwrapErr := dataplanegarlicecies.OpenOneTimeReplyExistingSession(plainBuf, key.Key, key.Tag, outer.Encrypted)
 			unlock()
 			if unwrapErr == nil {
 				if r.logger != nil {
@@ -383,10 +386,14 @@ func (r *GarlicReceiver) HandleGarlicFrom(source I2NPSource, message foundation.
 				r.logger.Warn("tunnel build reply stage", "stage", "creator_decrypt_failed", "garlic_id", message.Header.ID, "error", unwrapErr)
 			}
 
-			clear(scratch[:plainLen])
-			scratchPool.Put(scratch)
+			clear(plainBuf)
+			plainLease.Release()
 			return unwrapErr
 		}
+	}
+	var destinations []*garlicDestinationState
+	if snap := r.destSnap.Load(); snap != nil {
+		destinations = *snap
 	}
 	plainCap := min(len(outer.Encrypted), foundation.I2NPI2PDMaxPayload)
 	var tagMatched *garlicDestinationState
@@ -395,100 +402,139 @@ func (r *GarlicReceiver) HandleGarlicFrom(source I2NPSource, message foundation.
 			if destination.Ratchet == nil || !destination.Ratchet.HasTag(outer.Encrypted) {
 				continue
 			}
-			tagMatched = destination
-			scratch := destination.getScratch()
-			result, receiveErr := destination.Ratchet.Receive(scratch.plaintext[:plainCap], scratch.reply[:], outer.Encrypted, now)
+			if !destination.acquire() {
+				continue
+			}
+			plainLease, plainBuf, ok := acquirePlainLease(plainCap)
+			if !ok {
+				destination.done()
+				return foundation.I2NPErrPayloadTooLarge
+			}
+			// Existing-session and NSR-reply tag hits never produce a New Session Reply.
+			result, receiveErr := destination.Ratchet.Receive(plainBuf, nil, outer.Encrypted, now)
 			if receiveErr != nil {
-				clear(scratch.plaintext[:plainCap])
-				clear(scratch.reply[:])
-				destination.scratch.Put(scratch)
+				clear(plainBuf)
+				plainLease.Release()
+				destination.done()
+				// If Receive matched a tag (corrupted tagged packet), skip
+				// re-trying this destination in the untagged New-Session loop
+				// below; otherwise a concurrent goroutine consumed the tag
+				// first, so break without marking tagMatched to allow retry.
+				if result.TagMatched {
+					tagMatched = destination
+				}
 				break
 			}
+			defer destination.done()
 			if result.Candidate != nil {
 				defer result.Candidate.Discard()
 			}
 			if destination.Limiter != nil && !exemptInboundRatchetControl(len(outer.Encrypted), result) && !destination.Limiter.TryAcquire(uint64(len(outer.Encrypted))) {
-				clear(scratch.plaintext[:plainCap])
-				if len(result.Reply) > 0 {
-					clear(scratch.reply[:len(result.Reply)])
-				}
-				destination.scratch.Put(scratch)
+				clear(plainBuf)
+				plainLease.Release()
 				return ErrDestinationBandwidth
 			}
 			unlock()
 			receiveErr = r.handleRatchetResult(destination, result, now)
-			clear(scratch.plaintext[:plainCap])
-			if len(result.Reply) > 0 {
-				clear(scratch.reply[:len(result.Reply)])
-			}
-			destination.scratch.Put(scratch)
+			clear(plainBuf)
+			plainLease.Release()
 			return receiveErr
 		}
 	}
 	if r.hasStatic {
 		plainLen := len(outer.Encrypted) - 32 - 16
 		if plainLen > 0 && plainLen <= foundation.I2NPI2PDMaxPayload {
-			scratch, scratchPool := r.getReplyScratch()
-			inner, openErr := dataplanegarlicecies.OpenRouterMessageWithKey(scratch[:plainLen], r.staticKey, r.staticPublic[:], outer.Encrypted, now)
+			plainLease, plainBuf, ok := acquirePlainLease(plainLen)
+			if !ok {
+				return foundation.I2NPErrPayloadTooLarge
+			}
+			inner, openErr := dataplanegarlicecies.OpenRouterMessageWithKey(plainBuf, r.staticKey, r.staticPublic[:], outer.Encrypted, now)
 			if openErr == nil {
 				unlock()
 				openErr = r.service.
 					handleI2NP(inner, now, false, source)
-				clear(scratch[:plainLen])
-				scratchPool.Put(scratch)
+				clear(plainBuf)
+				plainLease.Release()
 				return openErr
 			}
 
-			clear(scratch[:plainLen])
-			scratchPool.Put(scratch)
+			clear(plainBuf)
+			plainLease.Release()
 		}
 	}
 	for _, destination := range destinations {
 		if destination == tagMatched || destination.Ratchet == nil || len(outer.Encrypted) > foundation.I2NPI2PDMaxPayload {
 			continue
 		}
-		scratch := destination.getScratch()
-		result, receiveErr := destination.Ratchet.Receive(scratch.plaintext[:plainCap], scratch.reply[:], outer.Encrypted, now)
-		if receiveErr != nil {
-			clear(scratch.plaintext[:plainCap])
-			clear(scratch.reply[:])
-			destination.scratch.Put(scratch)
+		if !destination.acquire() {
 			continue
 		}
+		plainLease, plainBuf, ok := acquirePlainLease(plainCap)
+		if !ok {
+			destination.done()
+			return foundation.I2NPErrPayloadTooLarge
+		}
+		replyLease, replyBuf, ok := acquirePlainLease(maxGarlicNSRReplyLen)
+		if !ok {
+			plainLease.Release()
+			destination.done()
+			return foundation.I2NPErrPayloadTooLarge
+		}
+		result, receiveErr := destination.Ratchet.Receive(plainBuf, replyBuf, outer.Encrypted, now)
+		if receiveErr != nil {
+			clear(plainBuf)
+			clear(replyBuf)
+			replyLease.Release()
+			plainLease.Release()
+			destination.done()
+			continue
+		}
+		defer destination.done()
 		if result.Candidate != nil {
 			defer result.Candidate.Discard()
 		}
 		if destination.Limiter != nil && !exemptInboundRatchetControl(len(outer.Encrypted), result) && !destination.Limiter.TryAcquire(uint64(len(outer.Encrypted))) {
-			clear(scratch.plaintext[:plainCap])
+			clear(plainBuf)
 			if len(result.Reply) > 0 {
-				clear(scratch.reply[:len(result.Reply)])
+				clear(replyBuf[:len(result.Reply)])
 			}
-			destination.scratch.Put(scratch)
+			replyLease.Release()
+			plainLease.Release()
 			return ErrDestinationBandwidth
 		}
 		unlock()
 		receiveErr = r.handleRatchetResult(destination, result, now)
-		clear(scratch.plaintext[:plainCap])
+		clear(plainBuf)
 		if len(result.Reply) > 0 {
-			clear(scratch.reply[:len(result.Reply)])
+			clear(replyBuf[:len(result.Reply)])
 		}
-		destination.scratch.Put(scratch)
+		replyLease.Release()
+		plainLease.Release()
 		return receiveErr
 	}
 	for _, destination := range destinations {
 		if destination.Sessions == nil || len(outer.Encrypted) > foundation.I2NPI2PDMaxPayload {
 			continue
 		}
-		scratch := destination.getScratch()
-		payload, _, _, receiveErr := destination.Sessions.Receive(scratch.plaintext[:plainCap], outer.Encrypted, destination.Private, now)
-		if receiveErr != nil {
-			clear(scratch.plaintext[:plainCap])
-			destination.scratch.Put(scratch)
+		if !destination.acquire() {
 			continue
 		}
+		plainLease, plainBuf, ok := acquirePlainLease(plainCap)
+		if !ok {
+			destination.done()
+			return foundation.I2NPErrPayloadTooLarge
+		}
+		payload, _, _, receiveErr := destination.Sessions.Receive(plainBuf, outer.Encrypted, destination.Private, now)
+		if receiveErr != nil {
+			clear(plainBuf)
+			plainLease.Release()
+			destination.done()
+			continue
+		}
+		defer destination.done()
 		if destination.Limiter != nil && len(outer.Encrypted) > inboundBandwidthControlExemptBytes && !destination.Limiter.TryAcquire(uint64(len(outer.Encrypted))) {
-			clear(scratch.plaintext[:plainCap])
-			destination.scratch.Put(scratch)
+			clear(plainBuf)
+			plainLease.Release()
 			return ErrDestinationBandwidth
 		}
 		set, parseErr := dataplanegarlic.ParseCloveSet(payload)
@@ -498,8 +544,8 @@ func (r *GarlicReceiver) HandleGarlicFrom(source I2NPSource, message foundation.
 			parseErr = r.service.handleDestinationGarlicCloveSet(destination.hash, set, now, false)
 		}
 
-		clear(scratch.plaintext[:plainCap])
-		destination.scratch.Put(scratch)
+		clear(plainBuf)
+		plainLease.Release()
 		return parseErr
 	}
 	return ErrGarlicDestination
@@ -601,9 +647,15 @@ func sendRatchetResponse(destination *garlicDestinationState, result dataplanega
 	defer reservation.Release()
 	// At most one ACK per packet and one NextKey per direction.
 	var plain [7 + 2*38]byte
-	var replyBuf [256]byte
-	defer clear(replyBuf[:])
-	packet, err := destination.Ratchet.EncryptExistingWithScratch(replyBuf[:], plain[:], result.Peer, nil, dataplanegarlic.RatchetOptions{ACKs: result.ACKRequests}, now)
+	replyLease, replyBuf, ok := acquirePlainLease(256)
+	if !ok {
+		return foundation.I2NPErrPayloadTooLarge
+	}
+	defer func() {
+		clear(replyBuf)
+		replyLease.Release()
+	}()
+	packet, err := destination.Ratchet.EncryptExistingWithScratch(replyBuf, plain[:], result.Peer, nil, dataplanegarlic.RatchetOptions{ACKs: result.ACKRequests}, now)
 	if err != nil {
 		return err
 	}
@@ -686,31 +738,18 @@ func marshalDestinationDataTo(dst []byte, delivery dataplanestreamingtunnel.Deli
 	return dst, nil
 }
 
-type pooledFlateReader struct {
-	source bytes.Reader
-	reader io.ReadCloser
-}
-
-var destinationDataFlatePool = sync.Pool{
-	New: func() any {
-		entry := new(pooledFlateReader)
-		entry.reader = flate.NewReader(&entry.source)
-		return entry
-	},
-}
-
-func parseDestinationData(payload []byte) (protocol uint8, fromPort, toPort uint16, decoded []byte, err error) {
+func parseDestinationData(payload []byte) (protocol uint8, fromPort, toPort uint16, decoded []byte, lease *pool.Lease, err error) {
 	data, err := foundation.I2NPParseData(payload)
 	if err != nil {
-		return 0, 0, 0, nil, err
+		return 0, 0, 0, nil, nil, err
 	}
 	gzip := data.Data
 	if len(gzip) < 18 || gzip[0] != 0x1f || gzip[1] != 0x8b || gzip[2] != 8 || gzip[3] != 0 {
-		return 0, 0, 0, nil, ErrGarlicPacket
+		return 0, 0, 0, nil, nil, ErrGarlicPacket
 	}
 	size := int(binary.LittleEndian.Uint32(gzip[len(gzip)-4:]))
 	if size > foundation.I2NPI2PDMaxPayload {
-		return 0, 0, 0, nil, foundation.I2NPErrPayloadTooLarge
+		return 0, 0, 0, nil, nil, foundation.I2NPErrPayloadTooLarge
 	}
 	expectedCRC := binary.LittleEndian.Uint32(gzip[len(gzip)-8 : len(gzip)-4])
 	deflate := gzip[10 : len(gzip)-8]
@@ -719,34 +758,40 @@ func parseDestinationData(payload []byte) (protocol uint8, fromPort, toPort uint
 		binary.LittleEndian.Uint16(deflate[3:5]) == ^uint16(size) {
 		decoded = deflate[5 : 5+size]
 		if crc32.ChecksumIEEE(decoded) != expectedCRC {
-			return 0, 0, 0, nil, ErrGarlicPacket
+			return 0, 0, 0, nil, nil, ErrGarlicPacket
 		}
-		return gzip[9], binary.BigEndian.Uint16(gzip[4:6]), binary.BigEndian.Uint16(gzip[6:8]), decoded, nil
+		return gzip[9], binary.BigEndian.Uint16(gzip[4:6]), binary.BigEndian.Uint16(gzip[6:8]), decoded, nil, nil
 	}
-	pooled := destinationDataFlatePool.Get().(*pooledFlateReader)
-	defer func() {
-		pooled.source.Reset(nil)
-		destinationDataFlatePool.Put(pooled)
-	}()
-	pooled.source.Reset(deflate)
-	if resetErr := pooled.reader.(flate.Resetter).Reset(&pooled.source, nil); resetErr != nil {
-		return 0, 0, 0, nil, ErrGarlicPacket
-	}
-	inflater := pooled.reader
-	decoded = make([]byte, size)
-	if _, err = io.ReadFull(inflater, decoded); err != nil {
-		_ = inflater.Close()
-		return 0, 0, 0, nil, ErrGarlicPacket
+	// Allocate a fresh flate reader on the rare compressed fallback path so
+	// flate's 32 KiB sliding-window history cannot leak across destinations.
+	inflater := flate.NewReader(bytes.NewReader(deflate))
+	if size > 0 {
+		var ok bool
+		lease, decoded, ok = acquirePlainLease(size)
+		if !ok {
+			_ = inflater.Close()
+			return 0, 0, 0, nil, nil, foundation.I2NPErrPayloadTooLarge
+		}
+		if _, err = io.ReadFull(inflater, decoded); err != nil {
+			_ = inflater.Close()
+			clear(decoded)
+			lease.Release()
+			return 0, 0, 0, nil, nil, ErrGarlicPacket
+		}
 	}
 	var extra [1]byte
 	if n, readErr := inflater.Read(extra[:]); n != 0 || readErr != io.EOF {
 		_ = inflater.Close()
-		return 0, 0, 0, nil, ErrGarlicPacket
+		clear(decoded)
+		lease.Release()
+		return 0, 0, 0, nil, nil, ErrGarlicPacket
 	}
 	if err = inflater.Close(); err != nil || crc32.ChecksumIEEE(decoded) != expectedCRC {
-		return 0, 0, 0, nil, ErrGarlicPacket
+		clear(decoded)
+		lease.Release()
+		return 0, 0, 0, nil, nil, ErrGarlicPacket
 	}
-	return gzip[9], binary.BigEndian.Uint16(gzip[4:6]), binary.BigEndian.Uint16(gzip[6:8]), decoded, nil
+	return gzip[9], binary.BigEndian.Uint16(gzip[4:6]), binary.BigEndian.Uint16(gzip[6:8]), decoded, lease, nil
 }
 
 func (r *GarlicReceiver) HandleDestinationData(from, to foundation.Hash, message foundation.I2NPMessage, destinations *DestinationManager) error {
@@ -759,9 +804,15 @@ func (r *GarlicReceiver) HandleDestinationData(from, to foundation.Hash, message
 	if !registered {
 		return ErrGarlicDestination
 	}
-	protocol, fromPort, toPort, payload, err := parseDestinationData(message.Payload)
+	protocol, fromPort, toPort, payload, lease, err := parseDestinationData(message.Payload)
 	if err != nil {
 		return err
+	}
+	if lease != nil {
+		defer func() {
+			clear(payload)
+			lease.Release()
+		}()
 	}
 	if protocol == dataplanestreamingtunnel.ProtocolStreaming {
 		packet, parseErr := dataplanestreaming.ParseWithLimit(payload, dataplanestreaming.MaxExtendedPacketSize)

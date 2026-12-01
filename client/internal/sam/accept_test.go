@@ -199,3 +199,116 @@ func TestStreamAcceptDeadFirstAttachmentDoesNotConsumeInbound(t *testing.T) {
 		}
 	})
 }
+
+func TestAcceptRingWraparoundZeroesPoppedSlots(t *testing.T) {
+	ring := newAcceptRing(3)
+	for round := range 4 {
+		ch1, ch2 := make(chan acceptResult), make(chan acceptResult)
+		ring.push(acceptRequest{ctx: t.Context(), result: ch1})
+		ring.push(acceptRequest{ctx: t.Context(), result: ch2})
+		if ring.len() != 2 {
+			t.Fatalf("round %d len = %d, want 2", round, ring.len())
+		}
+		firstHead := ring.head
+		if got := ring.pop(); got.result != ch1 {
+			t.Fatalf("round %d first pop mismatch", round)
+		}
+		if ring.buf[firstHead].ctx != nil || ring.buf[firstHead].result != nil {
+			t.Fatalf("round %d popped slot retained pointers", round)
+		}
+		ch3 := make(chan acceptResult)
+		ring.push(acceptRequest{ctx: t.Context(), result: ch3})
+		if ring.len() != 2 {
+			t.Fatalf("round %d len after wrap push = %d, want 2", round, ring.len())
+		}
+		if got := ring.pop(); got.result != ch2 {
+			t.Fatalf("round %d second pop mismatch", round)
+		}
+		if got := ring.pop(); got.result != ch3 {
+			t.Fatalf("round %d third pop mismatch", round)
+		}
+		if ring.len() != 0 {
+			t.Fatalf("round %d final len = %d, want 0", round, ring.len())
+		}
+	}
+	for i, slot := range ring.buf {
+		if slot.ctx != nil || slot.result != nil {
+			t.Fatalf("slot %d retained pointer after drain", i)
+		}
+	}
+}
+
+func TestStreamAcceptPreservesPipelinedApplicationBytes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		listener := newSAMPipeListener()
+		loop := &loopController{endpoints: make(map[foundation.Hash]*loopEndpoint)}
+		controller := &fifoController{loop: loop, endpoint: make(chan *fifoEndpoint, 1)}
+		server, err := NewServer(ServerConfig{
+			Address: "127.0.0.1:0", Controller: controller, SessionQueue: 4,
+			Listen: func(context.Context, string, string) (net.Listener, error) {
+				return listener, nil
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = server.Start(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = server.Close(); _ = server.Wait() }()
+
+		control, controlReader := listener.dial(t)
+		defer control.Close()
+		_, _ = io.WriteString(control, "SESSION CREATE STYLE=STREAM ID=pipe DESTINATION=TRANSIENT\n")
+		if line := readSAMLine(t, controlReader); line[:24] != "SESSION STATUS RESULT=OK" {
+			t.Fatal(line)
+		}
+		endpoint := <-controller.endpoint
+
+		attachment, attachReader := listener.dial(t)
+		defer attachment.Close()
+		const payload = "HELLO_PIPELINED_WORLD"
+		go func() {
+			_, _ = io.WriteString(attachment, "STREAM ACCEPT ID=pipe SILENT=true\n"+payload)
+		}()
+		synctest.Wait()
+
+		server.mu.RLock()
+		session := server.sessions["pipe"]
+		server.mu.RUnlock()
+		if session == nil || session.acceptAdmissions.Load() < 1 {
+			t.Fatal("pipelined STREAM ACCEPT request was not admitted")
+		}
+		if session.acceptCancellations.Load() != 0 {
+			t.Fatalf("pipelined bytes canceled STREAM ACCEPT: cancellations=%d", session.acceptCancellations.Load())
+		}
+
+		inbound, peer := net.Pipe()
+		defer peer.Close()
+		endpoint.listener.incoming <- &metadataConn{Conn: inbound, remote: []byte("PEER"), from: 51, to: 61}
+
+		if line := readSAMLine(t, attachReader); line != "STREAM STATUS RESULT=OK" {
+			t.Fatalf("STREAM ACCEPT reply = %q, want STREAM STATUS RESULT=OK", line)
+		}
+		got := make([]byte, len(payload))
+		if _, err = io.ReadFull(peer, got); err != nil {
+			t.Fatalf("ReadFull pipelined payload: %v", err)
+		}
+		if string(got) != payload {
+			t.Fatalf("relayed pipelined payload = %q, want %q", string(got), payload)
+		}
+
+		// Verify reverse direction stays intact after handing off buffered bytes.
+		const reply = "PONG_BACK"
+		go func() {
+			_, _ = io.WriteString(peer, reply)
+		}()
+		gotReply := make([]byte, len(reply))
+		if _, err = io.ReadFull(attachReader, gotReply); err != nil {
+			t.Fatalf("ReadFull reverse reply: %v", err)
+		}
+		if string(gotReply) != reply {
+			t.Fatalf("reverse payload = %q, want %q", string(gotReply), reply)
+		}
+	})
+}

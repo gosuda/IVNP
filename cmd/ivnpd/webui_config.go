@@ -193,7 +193,8 @@ func (s *WebUIServer) getConfig(w http.ResponseWriter, r *http.Request) {
 // configuration with command-line overrides applied against running.
 func configFieldViews(fileConfig, running, effective *state.ConfigurationOperating) []configFieldView {
 	views := make([]configFieldView, 0, len(configFields))
-	for _, field := range configFields {
+	for i := range configFields {
+		field := &configFields[i]
 		minimum, maximum, options := field.bounds()
 		view := configFieldView{
 			Key: field.key, Group: field.group, Label: field.label, Description: field.description,
@@ -201,16 +202,16 @@ func configFieldViews(fileConfig, running, effective *state.ConfigurationOperati
 			Apply: field.apply(), Requires: append([]string{}, field.requires...),
 		}
 		if running != nil {
-			view.Running = field.get(*running)
+			view.Running = field.get(running)
 		}
 		switch {
 		case fileConfig != nil:
-			view.Value = field.get(*fileConfig)
+			view.Value = field.get(fileConfig)
 		case running != nil:
 			view.Value = view.Running
 		}
 		if !field.live && effective != nil && running != nil {
-			view.Pending = !configValuesEqual(field.get(*effective), view.Running)
+			view.Pending = !configValuesEqual(field.get(effective), view.Running)
 		}
 		views = append(views, view)
 	}
@@ -315,9 +316,10 @@ func (s *WebUIServer) applyConfigPatch(remoteAddr string, request configPatchReq
 		updates = append(updates, iniUpdate{section: field.section(), key: field.name(), value: value, remove: remove})
 		// listen_port is valid only beside listen_host; pin the host already in effect.
 		if field.name() == "listen_port" && !iniHasKey(string(current), field.section(), "listen_host") {
-			base := previous
+			base := &previous
 			if previousErr != nil {
-				base = state.ConfigurationDefaultOperating()
+				defaultBase := state.ConfigurationDefaultOperating()
+				base = &defaultBase
 			}
 			updates = append(updates, iniUpdate{section: field.section(), key: "listen_host", value: listenHost(base, field.section())})
 		}
@@ -332,8 +334,8 @@ func (s *WebUIServer) applyConfigPatch(remoteAddr string, request configPatchReq
 	if previousErr == nil {
 		previousConfig = &previous
 	}
-	applied, restartRequired := changedConfigKeys(previousConfig, next, request.Changes)
-	return s.commitConfig(remoteAddr, actionConfig, current, []byte(nextText), next, applied, restartRequired)
+	applied, restartRequired := changedConfigKeys(previousConfig, &next, request.Changes)
+	return s.commitConfig(remoteAddr, actionConfig, current, []byte(nextText), &next, applied, restartRequired)
 }
 
 func (s *WebUIServer) handleConfigRollback(w http.ResponseWriter, r *http.Request) {
@@ -385,8 +387,8 @@ func (s *WebUIServer) applyConfigRollback(remoteAddr string, request configRollb
 	if previous, previousErr := state.ConfigurationParseOperating(string(current), s.config.ConfigPath); previousErr == nil {
 		previousConfig = &previous
 	}
-	applied, restartRequired := changedConfigKeys(previousConfig, restored, nil)
-	return s.commitConfig(remoteAddr, actionRollback, current, backup, restored, applied, restartRequired)
+	applied, restartRequired := changedConfigKeys(previousConfig, &restored, nil)
+	return s.commitConfig(remoteAddr, actionRollback, current, backup, &restored, applied, restartRequired)
 }
 
 // commitConfig writes the replaced bytes to the backup file, installs next,
@@ -394,7 +396,7 @@ func (s *WebUIServer) applyConfigRollback(remoteAddr string, request configRollb
 // must hold configMu.
 //
 // +checklocks:s.configMu
-func (s *WebUIServer) commitConfig(remoteAddr, action string, current, next []byte, nextConfig state.ConfigurationOperating, applied, restartRequired []string) jsonReply {
+func (s *WebUIServer) commitConfig(remoteAddr, action string, current, next []byte, nextConfig *state.ConfigurationOperating, applied, restartRequired []string) jsonReply {
 	if bytes.Equal(current, next) || len(applied)+len(restartRequired) == 0 {
 		return jsonReply{
 			status: http.StatusOK,
@@ -412,7 +414,7 @@ func (s *WebUIServer) commitConfig(remoteAddr, action string, current, next []by
 		return jsonReply{status: http.StatusInternalServerError, body: map[string]string{"error": "cannot save configuration"}}
 	}
 	if contains(applied, "log.level") && s.logLevel != nil {
-		setSlogLevel(s.logLevel, s.effectiveConfig(nextConfig).Log.Level)
+		setSlogLevel(s.logLevel, s.effectiveConfig(*nextConfig).Log.Level)
 	}
 	keys := append(append([]string{}, applied...), restartRequired...)
 	message := "webui configuration saved"
@@ -433,15 +435,16 @@ func (s *WebUIServer) commitConfig(remoteAddr, action string, current, next []by
 // and next, split by apply mode in schema order. When requested is non-nil
 // only those keys are considered. An unparseable previous file treats every
 // considered key as changed.
-func changedConfigKeys(previous *state.ConfigurationOperating, next state.ConfigurationOperating, requested map[string]json.RawMessage) (applied, restartRequired []string) {
+func changedConfigKeys(previous, next *state.ConfigurationOperating, requested map[string]json.RawMessage) (applied, restartRequired []string) {
 	applied, restartRequired = []string{}, []string{}
-	for _, field := range configFields {
+	for i := range configFields {
+		field := &configFields[i]
 		if requested != nil {
 			if _, ok := requested[field.key]; !ok {
 				continue
 			}
 		}
-		if previous != nil && configValuesEqual(field.get(*previous), field.get(next)) {
+		if previous != nil && configValuesEqual(field.get(previous), field.get(next)) {
 			continue
 		}
 		if field.live {
@@ -478,7 +481,7 @@ func configValidationKey(err error) string {
 	return ""
 }
 
-func listenHost(config state.ConfigurationOperating, section string) string {
+func listenHost(config *state.ConfigurationOperating, section string) string {
 	switch section {
 	case "http_proxy":
 		return config.HTTPProxy.Address.Host

@@ -106,11 +106,12 @@ func NewClient(gateway netip.Addr) *Client {
 
 // PublicAddress requests the gateway's public IPv4 address.
 func (c *Client) PublicAddress(ctx context.Context) (PublicAddress, error) {
-	response, receivedAt, _, err := c.exchange(ctx, publicAddressOpcode, []byte{protocolVersion, publicAddressOpcode}, 12)
+	req := [2]byte{protocolVersion, publicAddressOpcode}
+	response, receivedAt, _, err := c.exchange(ctx, publicAddressOpcode, req[:], 12)
 	if err != nil {
 		return PublicAddress{}, err
 	}
-	if err := validateResponse(response, publicAddressOpcode); err != nil {
+	if err := validateResponse(response[:12], publicAddressOpcode); err != nil {
 		return PublicAddress{}, err
 	}
 
@@ -134,18 +135,18 @@ func (c *Client) Map(ctx context.Context, request MappingRequest) (Mapping, erro
 		return Mapping{}, fmt.Errorf("%w: internal port and integral lifetime are required", ErrInvalidRequest)
 	}
 
-	packet := make([]byte, 12)
+	var packet [12]byte
 	packet[0] = protocolVersion
 	packet[1] = opcode
 	binary.BigEndian.PutUint16(packet[4:6], request.InternalPort)
 	binary.BigEndian.PutUint16(packet[6:8], request.ExternalPort)
 	binary.BigEndian.PutUint32(packet[8:12], uint32(request.Lifetime/time.Second))
 
-	response, receivedAt, gateway, err := c.exchange(ctx, opcode, packet, 16)
+	response, receivedAt, gateway, err := c.exchange(ctx, opcode, packet[:], 16)
 	if err != nil {
 		return Mapping{}, err
 	}
-	if err := validateResponse(response, opcode); err != nil {
+	if err := validateResponse(response[:16], opcode); err != nil {
 		return Mapping{}, err
 	}
 	if internalPort := binary.BigEndian.Uint16(response[8:10]); internalPort != request.InternalPort {
@@ -194,27 +195,28 @@ func (p Protocol) opcode() (byte, error) {
 	}
 }
 
-func (c *Client) exchange(ctx context.Context, opcode byte, request []byte, responseLength int) ([]byte, time.Time, netip.Addr, error) {
+func (c *Client) exchange(ctx context.Context, opcode byte, request []byte, responseLength int) ([16]byte, time.Time, netip.Addr, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.exchangeLocked(ctx, opcode, request, responseLength)
 }
 
 // +checklocks:c.mu
-func (c *Client) exchangeLocked(ctx context.Context, opcode byte, request []byte, responseLength int) ([]byte, time.Time, netip.Addr, error) {
+func (c *Client) exchangeLocked(ctx context.Context, opcode byte, request []byte, responseLength int) ([16]byte, time.Time, netip.Addr, error) {
+	var zero [16]byte
 	if err := ctx.Err(); err != nil {
-		return nil, time.Time{}, netip.Addr{}, err
+		return zero, time.Time{}, netip.Addr{}, err
 	}
 	gateway := c.Gateway.Unmap()
 	if !gateway.IsValid() || !gateway.Is4() {
-		return nil, time.Time{}, netip.Addr{}, ErrGatewayRequired
+		return zero, time.Time{}, netip.Addr{}, ErrGatewayRequired
 	}
 	timeout := c.Timeout
 
 	timeout = cmp.Or(timeout, DefaultTimeout)
 
 	if timeout < 0 {
-		return nil, time.Time{}, netip.Addr{}, fmt.Errorf("%w: negative timeout", ErrInvalidRequest)
+		return zero, time.Time{}, netip.Addr{}, fmt.Errorf("%w: negative timeout", ErrInvalidRequest)
 	}
 	deadline := time.Now().Add(timeout)
 	if contextDeadline, ok := ctx.Deadline(); ok && contextDeadline.Before(deadline) {
@@ -232,62 +234,65 @@ func (c *Client) exchangeLocked(ctx context.Context, opcode byte, request []byte
 	}
 	conn, err := dial(ctx, "udp4", endpoint)
 	if err != nil {
-		return nil, time.Time{}, netip.Addr{}, err
+		return zero, time.Time{}, netip.Addr{}, err
 	}
 	defer conn.Close()
 	stopCancel := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stopCancel()
+	var responseBuf [17]byte
+	response := responseBuf[:responseLength+1]
 	retry := 250 * time.Millisecond
 	for {
 		if err := ctx.Err(); err != nil {
-			return nil, time.Time{}, netip.Addr{}, err
+			return zero, time.Time{}, netip.Addr{}, err
 		}
 		now := time.Now()
 		if !now.Before(deadline) {
-			return nil, time.Time{}, netip.Addr{}, context.DeadlineExceeded
+			return zero, time.Time{}, netip.Addr{}, context.DeadlineExceeded
 		}
 		attemptDeadline := now.Add(retry)
 		if attemptDeadline.After(deadline) {
 			attemptDeadline = deadline
 		}
 		if err := conn.SetDeadline(attemptDeadline); err != nil {
-			return nil, time.Time{}, netip.Addr{}, err
+			return zero, time.Time{}, netip.Addr{}, err
 		}
 		n, err := conn.Write(request)
 		if err != nil {
 			if contextErr := ctx.Err(); contextErr != nil {
-				return nil, time.Time{}, netip.Addr{}, contextErr
+				return zero, time.Time{}, netip.Addr{}, contextErr
 			}
-			return nil, time.Time{}, netip.Addr{}, err
+			return zero, time.Time{}, netip.Addr{}, err
 		}
 		if n != len(request) {
-			return nil, time.Time{}, netip.Addr{}, fmt.Errorf("%w: wrote %d of %d bytes", ErrMalformedResponse, n, len(request))
+			return zero, time.Time{}, netip.Addr{}, fmt.Errorf("%w: wrote %d of %d bytes", ErrMalformedResponse, n, len(request))
 		}
 		for {
-			response := make([]byte, responseLength+1)
 			n, err := conn.Read(response)
 			if err != nil {
 				if contextErr := ctx.Err(); contextErr != nil {
-					return nil, time.Time{}, netip.Addr{}, contextErr
+					return zero, time.Time{}, netip.Addr{}, contextErr
 				}
 				if isTimeout(err) {
 					break
 				}
-				return nil, time.Time{}, netip.Addr{}, err
+				return zero, time.Time{}, netip.Addr{}, err
 			}
 			if n != responseLength {
-				return nil, time.Time{}, netip.Addr{}, fmt.Errorf("%w: received %d bytes, want %d", ErrMalformedResponse, n, responseLength)
+				return zero, time.Time{}, netip.Addr{}, fmt.Errorf("%w: received %d bytes, want %d", ErrMalformedResponse, n, responseLength)
 			}
 			if response[0] != protocolVersion {
-				return nil, time.Time{}, netip.Addr{}, fmt.Errorf("%w: version %d", ErrMalformedResponse, response[0])
+				return zero, time.Time{}, netip.Addr{}, fmt.Errorf("%w: version %d", ErrMalformedResponse, response[0])
 			}
 			if response[1] != opcode|responseBit {
 				continue
 			}
 			if err := validateResponse(response[:n], opcode); err != nil {
-				return nil, time.Time{}, netip.Addr{}, err
+				return zero, time.Time{}, netip.Addr{}, err
 			}
-			return response[:n], time.Now(), gateway, nil
+			var out [16]byte
+			copy(out[:], response[:n])
+			return out, time.Now(), gateway, nil
 		}
 		if retry < 64*time.Second {
 			retry *= 2

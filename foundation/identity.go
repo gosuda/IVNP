@@ -100,6 +100,14 @@ func DecodeI2PBase64(encoded []byte) ([]byte, error) {
 	return identity.DecodeI2PBase64(encoded)
 }
 
+func DecodedI2PBase64Len(encodedLen int) int {
+	return identity.DecodedI2PBase64Len(encodedLen)
+}
+
+func DecodeI2PBase64To(dst, encoded []byte) ([]byte, error) {
+	return identity.DecodeI2PBase64To(dst, encoded)
+}
+
 func ParseDestination(encoded []byte) (Identity, error) {
 	return identity.ParseDestination(encoded)
 }
@@ -162,6 +170,10 @@ func ParseIdentity(src []byte) (Identity, int, error) {
 
 func ParseMapping(src []byte) (Mapping, int, error) {
 	return identity.ParseMapping(src)
+}
+
+func ParseCanonicalMapping(src []byte) (Mapping, int, error) {
+	return identity.ParseCanonicalMapping(src)
 }
 
 func MappingEncodedLen(entries []MappingEntry) (int, error) {

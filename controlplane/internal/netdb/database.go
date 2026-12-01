@@ -3,7 +3,6 @@ package netdb
 import (
 	"bytes"
 	"compress/gzip"
-	"container/list"
 	"errors"
 	"io"
 	"sync"
@@ -36,22 +35,38 @@ var (
 	ErrRouterInfoNetworkMismatch = errors.New("netdb: RouterInfo netId does not match the database network")
 )
 
+const (
+	invalidLeaseSlot int32 = -1
+
+	leaseFlagPublished  uint8 = 1 << 0
+	leaseFlagHasOffline uint8 = 1 << 1
+)
+
 type leaseEntry struct {
-	legacy    foundation.NetworkDatabaseLeaseSet
-	v2        foundation.NetworkDatabaseLeaseSet2
-	meta      foundation.NetworkDatabaseMetaLeaseSet
-	encrypted foundation.NetworkDatabaseEncryptedLeaseSet
-	version   uint64
-	expires   uint64
-	published bool
-	typeID    foundation.I2NPStoreType
-	// stored is this entry's position in Database.leaseOrder.
-	stored *list.Element
+	raw            []byte
+	version        uint64
+	expires        uint64
+	offlineExpires uint32
+	typeID         foundation.I2NPStoreType
+	published      bool
+	hasOffline     bool
+}
+
+type leaseSlot struct {
+	key            foundation.Hash
+	version        uint64
+	expires        uint64
+	offlineExpires uint32
+	prev           int32
+	next           int32
+	heapIdx        int32
+	typeID         foundation.I2NPStoreType
+	flags          uint8
 }
 
 type leaseExpiry struct {
-	key     foundation.Hash
 	expires uint64
+	slot    uint32
 }
 
 // Database stores verified RouterInfos and LeaseSets with memory bounds and TTL expiration.
@@ -62,17 +77,23 @@ type Database struct {
 	routers  *Table
 	leasesMu sync.RWMutex
 	// +checklocks:leasesMu
-	leases map[foundation.Hash]leaseEntry
+	leases map[foundation.Hash]uint32
+	// +checklocks:leasesMu
+	leaseSlots []leaseSlot
+	// +checklocks:leasesMu
+	leaseWires [][]byte
+	// +checklocks:leasesMu
+	leaseFree []uint32
 	// +checklocks:leasesMu
 	leaseExpiries []leaseExpiry
-	// +checklocks:leasesMu
-	leaseExpiryIndex map[foundation.Hash]int
-	// leaseOrder lists keys from least to most recently stored. A full cache
-	// evicts from its front, so an attacker-chosen expiry cannot make an entry
-	// outlive honest ones.
+	// leaseHead and leaseTail form an intrusive doubly-linked list ordered from
+	// least to most recently stored. A full cache evicts leaseHead, so an
+	// attacker-chosen expiry cannot make an entry outlive honest ones.
 	//
 	// +checklocks:leasesMu
-	leaseOrder list.List
+	leaseHead int32
+	// +checklocks:leasesMu
+	leaseTail int32
 	// +checklocks:leasesMu
 	maxLeases int
 	networkID uint32
@@ -89,8 +110,10 @@ func NewDatabase(local foundation.Hash, bucketCapacity int) *Database {
 // networkID disables the check for tests and single-network callers.
 func NewDatabaseForNetwork(local foundation.Hash, bucketCapacity int, networkID uint32) *Database {
 	return &Database{
-		routers: NewTable(local, bucketCapacity), leases: make(map[foundation.Hash]leaseEntry),
-		leaseExpiryIndex: make(map[foundation.Hash]int), maxLeases: 4096,
+		routers:   NewTable(local, bucketCapacity),
+		leaseHead: invalidLeaseSlot,
+		leaseTail: invalidLeaseSlot,
+		maxLeases: 4096,
 		networkID: networkID,
 	}
 }
@@ -137,7 +160,7 @@ func (d *Database) eligibleFloodTargets(dst []RouterRef, key foundation.Hash, no
 	if !ok {
 		return d.FloodTargetsAt(dst, key, nowMillis)
 	}
-	return d.routers.closestInto(dst, RoutingKey(key, nowMillis), true, nil, eligibility.Eligible)
+	return d.routers.closestInto(dst, RoutingKey(key, nowMillis), true, nil, nil, eligibility.Eligible)
 }
 
 // FloodTargets finds the current UTC day's closest floodfill routers.
@@ -220,13 +243,11 @@ func (d *Database) admitRouterInfo(info foundation.NetworkDatabaseRouterInfo, se
 	if err := routerInfoFresh(info, seenAt, maxAgeMillis); err != nil {
 		return err
 	}
-	owned := make([]byte, len(info.Bytes()))
-	copy(owned, info.Bytes())
-	ownedInfo, err := foundation.NetworkDatabaseParseRouterInfo(owned)
-	if err != nil {
-		return err
-	}
-	d.routers.storeVerified(ownedInfo, floodfill, seenAt, trust)
+	inspected := inspectRouterInfo(info)
+	raw := info.Bytes()
+	owned := make([]byte, len(raw))
+	copy(owned, raw)
+	d.routers.storeInspected(owned, false, info.Hash(), info.Published, inspected, floodfill, seenAt, trust)
 	if metrics := d.Metrics(); metrics != nil {
 		metrics.SetNetDBRouters(uint64(d.routers.Len()))
 	}
@@ -280,29 +301,17 @@ func (d *Database) StoreMatchesCurrent(store foundation.I2NPDatabaseStoreMessage
 		if err != nil {
 			return false
 		}
-		current, ok := d.routers.Get(store.Key)
-		return ok && current.Info.Published == incoming.Published && bytes.Equal(current.Info.Bytes(), incoming.Bytes())
+		return d.routers.matchesWire(store.Key, incoming.Published, incoming.Bytes())
 	}
 	d.leasesMu.RLock()
-	entry, ok := d.leases[store.Key]
-	if !ok || entry.typeID != store.Type {
+	slot, ok := d.leases[store.Key]
+	if !ok || d.leaseSlots[slot].typeID != store.Type {
 		d.leasesMu.RUnlock()
 		return false
 	}
-	var data []byte
-	switch entry.typeID {
-	case foundation.I2NPStoreLeaseSet:
-		data = entry.legacy.Bytes()
-	case foundation.I2NPStoreLeaseSet2:
-		data = entry.v2.Bytes()
-	case foundation.I2NPStoreMetaLeaseSet:
-		data = entry.meta.Bytes()
-	case foundation.I2NPStoreEncryptedLeaseSet:
-		data = entry.encrypted.Bytes()
-	}
-	matches := bytes.Equal(data, store.Data)
+	wire := d.leaseWires[slot]
 	d.leasesMu.RUnlock()
-	return matches
+	return bytes.Equal(wire, store.Data)
 }
 
 func (d *Database) storeRouterInfo(store foundation.I2NPDatabaseStoreMessage, seenAt uint64, trust routerTrust) error {
@@ -343,21 +352,16 @@ func (d *Database) storeLeaseSet(store foundation.I2NPDatabaseStoreMessage, seen
 	if err = validateLeaseSetRange(earliest, latest, seenAt, LeaseSetMaxFutureMillis); err != nil {
 		return err
 	}
-	owned := append([]byte(nil), store.Data...)
-	parsed, err = foundation.NetworkDatabaseParseLeaseSet(owned)
-	if err != nil {
-		return err
-	}
 	d.leasesMu.Lock()
 	defer d.leasesMu.Unlock()
-	if old, exists := d.leases[store.Key]; exists && old.version >= earliest {
-		if published && !old.published {
-			old.published = true
-			d.leases[store.Key] = old
+	if slot, exists := d.leases[store.Key]; exists && d.leaseSlots[slot].version >= earliest {
+		if published {
+			d.leaseSlots[slot].flags |= leaseFlagPublished
 		}
 		return nil
 	}
-	d.storeLeaseEntry(store.Key, leaseEntry{legacy: parsed, version: earliest, expires: latest, published: published, typeID: store.Type})
+	owned := append([]byte(nil), store.Data...)
+	d.storeLeaseEntry(store.Key, leaseEntry{raw: owned, version: earliest, expires: latest, published: published, typeID: store.Type})
 	return nil
 }
 
@@ -369,7 +373,9 @@ func (d *Database) storeLeaseSet2(store foundation.I2NPDatabaseStoreMessage, see
 	if parsed.Hash() != store.Key {
 		return ErrStoreKeyMismatch
 	}
-	if parsed.Header.Offline.Present() && uint64(parsed.Header.Offline.Expires)*1000 < seenAt {
+	hasOffline := parsed.Header.Offline.Present()
+	offlineExpires := parsed.Header.Offline.Expires
+	if hasOffline && uint64(offlineExpires)*1000 < seenAt {
 		return ErrLeaseSetExpired
 	}
 	valid, err := parsed.Verify()
@@ -386,29 +392,24 @@ func (d *Database) storeLeaseSet2(store foundation.I2NPDatabaseStoreMessage, see
 	if err = validateLeaseSetRange(earliest, latest, seenAt, LeaseSetMaxFutureMillis); err != nil {
 		return err
 	}
-	owned := append([]byte(nil), store.Data...)
-	parsed, err = foundation.NetworkDatabaseParseLeaseSet2(owned)
-	if err != nil {
-		return err
-	}
 	version := uint64(parsed.Header.Published)
 	expires := min((uint64(parsed.Header.Published)+uint64(parsed.Header.Expires))*1000, latest)
-	if parsed.Header.Offline.Present() {
-		offlineExpiry := uint64(parsed.Header.Offline.Expires) * 1000
+	if hasOffline {
+		offlineExpiry := uint64(offlineExpires) * 1000
 		if expires > offlineExpiry {
 			expires = offlineExpiry
 		}
 	}
 	d.leasesMu.Lock()
 	defer d.leasesMu.Unlock()
-	if old, exists := d.leases[store.Key]; exists && old.version >= version {
-		if published && !old.published {
-			old.published = true
-			d.leases[store.Key] = old
+	if slot, exists := d.leases[store.Key]; exists && d.leaseSlots[slot].version >= version {
+		if published {
+			d.leaseSlots[slot].flags |= leaseFlagPublished
 		}
 		return nil
 	}
-	d.storeLeaseEntry(store.Key, leaseEntry{v2: parsed, version: version, expires: expires, published: published, typeID: store.Type})
+	owned := append([]byte(nil), store.Data...)
+	d.storeLeaseEntry(store.Key, leaseEntry{raw: owned, version: version, expires: expires, offlineExpires: offlineExpires, hasOffline: hasOffline, published: published, typeID: store.Type})
 	return nil
 }
 
@@ -420,7 +421,9 @@ func (d *Database) storeMetaLeaseSet(store foundation.I2NPDatabaseStoreMessage, 
 	if parsed.Hash() != store.Key {
 		return ErrStoreKeyMismatch
 	}
-	if parsed.Header.Offline.Present() && uint64(parsed.Header.Offline.Expires)*1000 < seenAt {
+	hasOffline := parsed.Header.Offline.Present()
+	offlineExpires := parsed.Header.Offline.Expires
+	if hasOffline && uint64(offlineExpires)*1000 < seenAt {
 		return ErrLeaseSetExpired
 	}
 	valid, err := parsed.Verify()
@@ -435,8 +438,8 @@ func (d *Database) storeMetaLeaseSet(store foundation.I2NPDatabaseStoreMessage, 
 		return err
 	}
 	headerExpires := (uint64(parsed.Header.Published) + uint64(parsed.Header.Expires)) * 1000
-	if parsed.Header.Offline.Present() {
-		offlineExpiry := uint64(parsed.Header.Offline.Expires) * 1000
+	if hasOffline {
+		offlineExpiry := uint64(offlineExpires) * 1000
 		if headerExpires > offlineExpiry {
 			headerExpires = offlineExpiry
 		}
@@ -447,22 +450,17 @@ func (d *Database) storeMetaLeaseSet(store foundation.I2NPDatabaseStoreMessage, 
 	if err = validateLeaseSetRange(earliest, latest, seenAt, MetaLeaseSetMaxFutureMillis); err != nil {
 		return err
 	}
-	owned := append([]byte(nil), store.Data...)
-	parsed, err = foundation.NetworkDatabaseParseMetaLeaseSet(owned)
-	if err != nil {
-		return err
-	}
 	version := uint64(parsed.Header.Published)
 	d.leasesMu.Lock()
 	defer d.leasesMu.Unlock()
-	if old, exists := d.leases[store.Key]; exists && old.version >= version {
-		if published && !old.published {
-			old.published = true
-			d.leases[store.Key] = old
+	if slot, exists := d.leases[store.Key]; exists && d.leaseSlots[slot].version >= version {
+		if published {
+			d.leaseSlots[slot].flags |= leaseFlagPublished
 		}
 		return nil
 	}
-	d.storeLeaseEntry(store.Key, leaseEntry{meta: parsed, version: version, expires: headerExpires, published: published, typeID: store.Type})
+	owned := append([]byte(nil), store.Data...)
+	d.storeLeaseEntry(store.Key, leaseEntry{raw: owned, version: version, expires: headerExpires, offlineExpires: offlineExpires, hasOffline: hasOffline, published: published, typeID: store.Type})
 	return nil
 }
 
@@ -471,13 +469,15 @@ func (d *Database) storeEncryptedLeaseSet(store foundation.I2NPDatabaseStoreMess
 	if err != nil {
 		return err
 	}
-	if parsed.Offline.Present() && uint64(parsed.Offline.Expires)*1000 < seenAt {
+	hasOffline := parsed.Offline.Present()
+	offlineExpires := parsed.Offline.Expires
+	if hasOffline && uint64(offlineExpires)*1000 < seenAt {
 		return ErrLeaseSetExpired
 	}
 	earliest := uint64(parsed.Published) * 1000
 	latest := (uint64(parsed.Published) + uint64(parsed.Expires)) * 1000
-	if parsed.Offline.Present() {
-		offlineLimit := uint64(parsed.Offline.Expires) * 1000
+	if hasOffline {
+		offlineLimit := uint64(offlineExpires) * 1000
 		if latest > offlineLimit {
 			latest = offlineLimit
 		}
@@ -495,22 +495,17 @@ func (d *Database) storeEncryptedLeaseSet(store foundation.I2NPDatabaseStoreMess
 	if !valid {
 		return ErrInvalidSignature
 	}
-	owned := append([]byte(nil), store.Data...)
-	parsed, err = foundation.NetworkDatabaseParseEncryptedLeaseSet(owned)
-	if err != nil {
-		return err
-	}
 	version := uint64(parsed.Published)
 	d.leasesMu.Lock()
 	defer d.leasesMu.Unlock()
-	if old, exists := d.leases[store.Key]; exists && old.version >= version {
-		if published && !old.published {
-			old.published = true
-			d.leases[store.Key] = old
+	if slot, exists := d.leases[store.Key]; exists && d.leaseSlots[slot].version >= version {
+		if published {
+			d.leaseSlots[slot].flags |= leaseFlagPublished
 		}
 		return nil
 	}
-	d.storeLeaseEntry(store.Key, leaseEntry{encrypted: parsed, version: version, expires: latest, published: published, typeID: store.Type})
+	owned := append([]byte(nil), store.Data...)
+	d.storeLeaseEntry(store.Key, leaseEntry{raw: owned, version: version, expires: latest, offlineExpires: offlineExpires, hasOffline: hasOffline, published: published, typeID: store.Type})
 	return nil
 }
 
@@ -600,79 +595,196 @@ func validateLeaseSetRange(earliest, latest, now, maxFuture uint64) error {
 	return nil
 }
 
+func (d *Database) leaseWire(key foundation.Hash, wantType foundation.I2NPStoreType) ([]byte, bool) {
+	d.leasesMu.RLock()
+	slot, ok := d.leases[key]
+	if !ok || d.leaseSlots[slot].typeID != wantType {
+		d.leasesMu.RUnlock()
+		return nil, false
+	}
+	wire := d.leaseWires[slot]
+	d.leasesMu.RUnlock()
+	return wire, len(wire) != 0
+}
+
+func (d *Database) hasUnexpiredLease(key foundation.Hash, now uint64) bool {
+	d.leasesMu.RLock()
+	slot, ok := d.leases[key]
+	unexpired := ok && d.leaseSlots[slot].expires > now
+	d.leasesMu.RUnlock()
+	return unexpired
+}
+
 // LeaseSet returns the newest legacy LeaseSet for key, when one is stored.
 func (d *Database) LeaseSet(key foundation.Hash) (foundation.NetworkDatabaseLeaseSet, bool) {
-	d.leasesMu.RLock()
-	entry, ok := d.leases[key]
-	d.leasesMu.RUnlock()
-	return entry.legacy, ok && entry.typeID == foundation.I2NPStoreLeaseSet
+	wire, ok := d.leaseWire(key, foundation.I2NPStoreLeaseSet)
+	if !ok {
+		return foundation.NetworkDatabaseLeaseSet{}, false
+	}
+	parsed, err := foundation.NetworkDatabaseParseLeaseSet(wire)
+	return parsed, err == nil
 }
 
 // LeaseSet2 returns the newest LS2 for key, when one is stored.
 func (d *Database) LeaseSet2(key foundation.Hash) (foundation.NetworkDatabaseLeaseSet2, bool) {
-	d.leasesMu.RLock()
-	entry, ok := d.leases[key]
-	d.leasesMu.RUnlock()
-	return entry.v2, ok && entry.typeID == foundation.I2NPStoreLeaseSet2
+	wire, ok := d.leaseWire(key, foundation.I2NPStoreLeaseSet2)
+	if !ok {
+		return foundation.NetworkDatabaseLeaseSet2{}, false
+	}
+	parsed, err := foundation.NetworkDatabaseParseLeaseSet2(wire)
+	return parsed, err == nil
 }
 
 // MetaLeaseSet returns the newest meta LeaseSet for key, when one is stored.
 func (d *Database) MetaLeaseSet(key foundation.Hash) (foundation.NetworkDatabaseMetaLeaseSet, bool) {
-	d.leasesMu.RLock()
-	entry, ok := d.leases[key]
-	d.leasesMu.RUnlock()
-	return entry.meta, ok && entry.typeID == foundation.I2NPStoreMetaLeaseSet
+	wire, ok := d.leaseWire(key, foundation.I2NPStoreMetaLeaseSet)
+	if !ok {
+		return foundation.NetworkDatabaseMetaLeaseSet{}, false
+	}
+	parsed, err := foundation.NetworkDatabaseParseMetaLeaseSet(wire)
+	return parsed, err == nil
 }
 
 // EncryptedLeaseSet returns the newest encrypted LeaseSet for key.
 func (d *Database) EncryptedLeaseSet(key foundation.Hash) (foundation.NetworkDatabaseEncryptedLeaseSet, bool) {
-	d.leasesMu.RLock()
-	entry, ok := d.leases[key]
-	d.leasesMu.RUnlock()
-	return entry.encrypted, ok && entry.typeID == foundation.I2NPStoreEncryptedLeaseSet
+	wire, ok := d.leaseWire(key, foundation.I2NPStoreEncryptedLeaseSet)
+	if !ok {
+		return foundation.NetworkDatabaseEncryptedLeaseSet{}, false
+	}
+	parsed, err := foundation.NetworkDatabaseParseEncryptedLeaseSet(wire)
+	return parsed, err == nil
+}
+
+// +checklocks:d.leasesMu
+func (d *Database) unlinkLeaseOrderLocked(slot int32) {
+	s := &d.leaseSlots[slot]
+	if s.prev != invalidLeaseSlot {
+		d.leaseSlots[s.prev].next = s.next
+	} else {
+		d.leaseHead = s.next
+	}
+	if s.next != invalidLeaseSlot {
+		d.leaseSlots[s.next].prev = s.prev
+	} else {
+		d.leaseTail = s.prev
+	}
+	s.prev = invalidLeaseSlot
+	s.next = invalidLeaseSlot
+}
+
+// +checklocks:d.leasesMu
+func (d *Database) pushBackLeaseOrderLocked(slot int32) {
+	s := &d.leaseSlots[slot]
+	s.prev = d.leaseTail
+	s.next = invalidLeaseSlot
+	if d.leaseTail != invalidLeaseSlot {
+		d.leaseSlots[d.leaseTail].next = slot
+	} else {
+		d.leaseHead = slot
+	}
+	d.leaseTail = slot
+}
+
+// +checklocks:d.leasesMu
+func (d *Database) moveToBackLeaseOrderLocked(slot int32) {
+	if d.leaseTail == slot {
+		return
+	}
+	d.unlinkLeaseOrderLocked(slot)
+	d.pushBackLeaseOrderLocked(slot)
 }
 
 // +checklocks:d.leasesMu
 // +checklocksexclude:d.routers.mu
 func (d *Database) storeLeaseEntry(key foundation.Hash, entry leaseEntry) {
-	if old, exists := d.leases[key]; exists {
-		entry.stored = old.stored
-		d.leaseOrder.MoveToBack(entry.stored)
-	} else {
-		if len(d.leases) >= d.maxLeases {
-			if front := d.leaseOrder.Front(); front != nil {
-				d.removeLeaseLocked(front.Value.(foundation.Hash))
-			}
+	var flags uint8
+	if entry.published {
+		flags |= leaseFlagPublished
+	}
+	if entry.hasOffline {
+		flags |= leaseFlagHasOffline
+	}
+	if slot, exists := d.leases[key]; exists {
+		s := &d.leaseSlots[slot]
+		s.version = entry.version
+		s.expires = entry.expires
+		s.offlineExpires = entry.offlineExpires
+		s.typeID = entry.typeID
+		s.flags = flags
+		d.leaseWires[slot] = entry.raw
+		d.moveToBackLeaseOrderLocked(int32(slot))
+		d.upsertLeaseExpiryLocked(slot, entry.expires)
+		return
+	}
+	if len(d.leases) >= d.maxLeases && d.leaseHead != invalidLeaseSlot {
+		d.removeLeaseSlotLocked(uint32(d.leaseHead))
+	}
+	if d.leases == nil {
+		d.leases = make(map[foundation.Hash]uint32)
+	}
+	var slot uint32
+	if n := len(d.leaseFree); n > 0 {
+		slot = d.leaseFree[n-1]
+		d.leaseFree = d.leaseFree[:n-1]
+		d.leaseSlots[slot] = leaseSlot{
+			key:            key,
+			version:        entry.version,
+			expires:        entry.expires,
+			offlineExpires: entry.offlineExpires,
+			prev:           invalidLeaseSlot,
+			next:           invalidLeaseSlot,
+			heapIdx:        invalidLeaseSlot,
+			typeID:         entry.typeID,
+			flags:          flags,
 		}
-		entry.stored = d.leaseOrder.PushBack(key)
+		d.leaseWires[slot] = entry.raw
+	} else {
+		slot = uint32(len(d.leaseSlots))
+		d.leaseSlots = append(d.leaseSlots, leaseSlot{
+			key:            key,
+			version:        entry.version,
+			expires:        entry.expires,
+			offlineExpires: entry.offlineExpires,
+			prev:           invalidLeaseSlot,
+			next:           invalidLeaseSlot,
+			heapIdx:        invalidLeaseSlot,
+			typeID:         entry.typeID,
+			flags:          flags,
+		})
+		d.leaseWires = append(d.leaseWires, entry.raw)
 	}
-	d.leases[key] = entry
-	d.upsertLeaseExpiryLocked(key, entry.expires)
+	d.leases[key] = slot
+	d.pushBackLeaseOrderLocked(int32(slot))
+	d.upsertLeaseExpiryLocked(slot, entry.expires)
 }
 
 // +checklocks:d.leasesMu
-func (d *Database) removeLeaseLocked(key foundation.Hash) {
-	entry, exists := d.leases[key]
-	if !exists {
-		return
+func (d *Database) removeLeaseSlotLocked(slot uint32) {
+	s := &d.leaseSlots[slot]
+	delete(d.leases, s.key)
+	d.unlinkLeaseOrderLocked(int32(slot))
+	if s.heapIdx != invalidLeaseSlot {
+		d.removeLeaseExpiryLocked(int(s.heapIdx))
 	}
-	delete(d.leases, key)
-	d.leaseOrder.Remove(entry.stored)
-	if index, ok := d.leaseExpiryIndex[key]; ok {
-		d.removeLeaseExpiryLocked(index)
+	d.leaseWires[slot] = nil
+	d.leaseSlots[slot] = leaseSlot{
+		prev:    invalidLeaseSlot,
+		next:    invalidLeaseSlot,
+		heapIdx: invalidLeaseSlot,
 	}
+	d.leaseFree = append(d.leaseFree, slot)
 }
 
 // +checklocks:d.leasesMu
-func (d *Database) upsertLeaseExpiryLocked(key foundation.Hash, expires uint64) {
-	if index, ok := d.leaseExpiryIndex[key]; ok {
+func (d *Database) upsertLeaseExpiryLocked(slot uint32, expires uint64) {
+	if index := d.leaseSlots[slot].heapIdx; index != invalidLeaseSlot {
 		d.leaseExpiries[index].expires = expires
-		d.fixLeaseExpiryLocked(index)
+		d.fixLeaseExpiryLocked(int(index))
 		return
 	}
-	d.leaseExpiries = append(d.leaseExpiries, leaseExpiry{key: key, expires: expires})
-	index := len(d.leaseExpiries) - 1
-	d.leaseExpiryIndex[key] = index
+	index := len(d.leaseExpiries)
+	d.leaseExpiries = append(d.leaseExpiries, leaseExpiry{expires: expires, slot: slot})
+	d.leaseSlots[slot].heapIdx = int32(index)
 	for index > 0 {
 		parent := (index - 1) / 2
 		if !d.lessLeaseExpiryLocked(index, parent) {
@@ -685,12 +797,13 @@ func (d *Database) upsertLeaseExpiryLocked(key foundation.Hash, expires uint64) 
 
 // +checklocks:d.leasesMu
 func (d *Database) removeLeaseExpiryLocked(index int) {
-	removed := d.leaseExpiries[index]
-	delete(d.leaseExpiryIndex, removed.key)
+	removedSlot := d.leaseExpiries[index].slot
+	d.leaseSlots[removedSlot].heapIdx = invalidLeaseSlot
 	last := len(d.leaseExpiries) - 1
 	if index != last {
-		d.leaseExpiries[index] = d.leaseExpiries[last]
-		d.leaseExpiryIndex[d.leaseExpiries[index].key] = index
+		moved := d.leaseExpiries[last]
+		d.leaseExpiries[index] = moved
+		d.leaseSlots[moved.slot].heapIdx = int32(index)
 	}
 	d.leaseExpiries[last] = leaseExpiry{}
 	d.leaseExpiries = d.leaseExpiries[:last]
@@ -737,7 +850,7 @@ func (d *Database) lessLeaseExpiryLocked(left, right int) bool {
 		return true
 	}
 	if leftExpiry == rightExpiry {
-		return bytes.Compare(d.leaseExpiries[left].key[:], d.leaseExpiries[right].key[:]) < 0
+		return bytes.Compare(d.leaseSlots[d.leaseExpiries[left].slot].key[:], d.leaseSlots[d.leaseExpiries[right].slot].key[:]) < 0
 	}
 	return leftExpiry < rightExpiry
 }
@@ -745,8 +858,8 @@ func (d *Database) lessLeaseExpiryLocked(left, right int) bool {
 // +checklocks:d.leasesMu
 func (d *Database) swapLeaseExpiryLocked(left, right int) {
 	d.leaseExpiries[left], d.leaseExpiries[right] = d.leaseExpiries[right], d.leaseExpiries[left]
-	d.leaseExpiryIndex[d.leaseExpiries[left].key] = left
-	d.leaseExpiryIndex[d.leaseExpiries[right].key] = right
+	d.leaseSlots[d.leaseExpiries[left].slot].heapIdx = int32(left)
+	d.leaseSlots[d.leaseExpiries[right].slot].heapIdx = int32(right)
 }
 
 // ExpireLeases removes stored lease entries that have passed their expiration time.
@@ -759,7 +872,7 @@ func (d *Database) ExpireLeases(nowMillis uint64) int {
 		if oldest.expires == 0 || oldest.expires >= nowMillis {
 			break
 		}
-		d.removeLeaseLocked(oldest.key)
+		d.removeLeaseSlotLocked(oldest.slot)
 		removed++
 	}
 	return removed

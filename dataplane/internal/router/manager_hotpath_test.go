@@ -4,6 +4,7 @@ import (
 	"context"
 	"net"
 	"net/netip"
+	"reflect"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -11,10 +12,11 @@ import (
 	dataplanentcp2 "gosuda.org/ivnp/dataplane/internal/transport/ntcp2"
 	dataplanessu2 "gosuda.org/ivnp/dataplane/internal/transport/ssu2"
 	"gosuda.org/ivnp/foundation"
+	"gosuda.org/ivnp/internal/parallelism"
 )
 
 func TestNTCP2ReplayAdmissionUsesBoundedRing(t *testing.T) {
-	manager := &NTCP2Manager{networkID: 2, replaySeen: make(map[[32]byte]struct{}, ntcp2ReplayEntries)}
+	manager := &NTCP2Manager{networkID: 2}
 	var ephemeral [32]byte
 	for index := range ntcp2ReplayEntries {
 		ephemeral[0] = byte(index)
@@ -146,7 +148,6 @@ func BenchmarkSSU2ManagerDataSendFraming(b *testing.B) {
 	send, _ := dataplanessu2.NewDataCipher(key[:], key[:], key[:])
 	session := &ssu2TransportSession{
 		sendID: 9, receiveID: 7, send: send, nextPacket: 1,
-		sent:   make(map[uint32]*ssu2SentPacket),
 		remote: net.UDPAddrFromAddrPort(netip.MustParseAddrPort("127.0.0.1:1")),
 	}
 	free := make(chan *ssu2EgressSlot, 1)
@@ -161,6 +162,9 @@ func BenchmarkSSU2ManagerDataSendFraming(b *testing.B) {
 		egressFree:     free,
 		egressQueue:    queue,
 	}
+	manager.mu.Lock()
+	manager.publishRuntimeLocked()
+	manager.mu.Unlock()
 	stop := make(chan struct{})
 	go func() {
 		for {
@@ -210,7 +214,10 @@ func BenchmarkSSU2ManagerDataReceiveFraming(b *testing.B) {
 	key[0] = 1
 	send, _ := dataplanessu2.NewDataCipher(key[:], key[:], key[:])
 	receive, _ := dataplanessu2.NewDataCipher(key[:], key[:], key[:])
-	manager := &SSU2Manager{networkID: 2, ctx: context.Background(), bindings: TransportBindings{Clock: transportTestClock{now: time.Unix(1, 0)}, HandleI2NPContext: func(context.Context, foundation.Hash, foundation.I2NPMessage, uint64, bool) error { return nil }}}
+	manager := &SSU2Manager{networkID: 2, started: true, ctx: context.Background(), bindings: TransportBindings{Clock: transportTestClock{now: time.Unix(1, 0)}, HandleI2NPContext: func(context.Context, foundation.Hash, foundation.I2NPMessage, uint64, bool) error { return nil }}}
+	manager.mu.Lock()
+	manager.publishRuntimeLocked()
+	manager.mu.Unlock()
 	session := &ssu2TransportSession{receiveID: 7, receive: receive}
 	packetBuffer := make([]byte, dataplanessu2.MaxIPv4PacketLen)
 	b.ReportAllocs()
@@ -221,6 +228,38 @@ func BenchmarkSSU2ManagerDataReceiveFraming(b *testing.B) {
 			b.Fatal(err)
 		}
 		manager.handleData(session, packet)
+	}
+}
+
+func BenchmarkSSU2ManagerDataReceiveEstablishedFast(b *testing.B) {
+	message := managerHotPathMessage()
+	var payloadStorage [dataplanessu2.MaxIPv4PacketLen]byte
+	payload, _ := marshalSSU2I2NPTo(payloadStorage[:], message)
+	var key [32]byte
+	key[0] = 1
+	send, _ := dataplanessu2.NewDataCipher(key[:], key[:], key[:])
+	receive, _ := dataplanessu2.NewDataCipher(key[:], key[:], key[:])
+	manager := &SSU2Manager{networkID: 2, introKey: key[:], started: true, ctx: context.Background(), bindings: TransportBindings{Clock: transportTestClock{now: time.Unix(1, 0)}, HandleI2NPContext: func(context.Context, foundation.Hash, foundation.I2NPMessage, uint64, bool) error { return nil }}}
+	manager.mu.Lock()
+	manager.publishRuntimeLocked()
+	manager.mu.Unlock()
+	session := &ssu2TransportSession{receiveID: 7, receive: receive}
+	packetBuffer := make([]byte, dataplanessu2.MaxIPv4PacketLen)
+	plainBuf := make([]byte, dataplanessu2.MaxIPv4PacketLen)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for packetNumber := range b.N {
+		packet, err := send.SealDataTo(packetBuffer, dataplanessu2.ShortHeader{DestinationID: 7, PacketNumber: uint32(packetNumber + 1), Type: dataplanessu2.Data}, payload)
+		if err != nil {
+			b.Fatal(err)
+		}
+		destID, err := dataplanessu2.PeekDestinationID(packet, manager.introKey)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if !manager.handleDataFromFast(session, destID, packet, netip.AddrPort{}, plainBuf) {
+			b.Fatal("handleDataFromFast failed")
+		}
 	}
 }
 
@@ -254,8 +293,39 @@ func BenchmarkNTCP2ManagerWriteFrame(b *testing.B) {
 	}
 }
 
+func BenchmarkNTCP2SessionSenderSendWithCancel(b *testing.B) {
+	message := managerHotPathMessage()
+	message.Payload = make([]byte, 1024)
+	direction, err := dataplanentcp2.NewDirection(make([]byte, 32), make([]byte, 16), make([]byte, 8))
+	if err != nil {
+		b.Fatal(err)
+	}
+	connection := &managerHotPathStreamConn{}
+	session := dataplanentcp2.NewSession(connection, direction, nil)
+	b.Cleanup(func() { _ = session.Close() })
+	peer := foundation.Hash{9}
+	manager := &NTCP2Manager{
+		networkID: 2,
+		sessions:  map[foundation.Hash]*dataplanentcp2.Session{peer: session},
+	}
+	manager.runtimeState.Store(&transportRuntimeState{
+		bindings: TransportBindings{Clock: WallClock{}},
+		ctx:      context.Background(),
+	})
+	sender := ntcp2SessionSender{manager: manager, peer: peer, session: session}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if err := sender.Send(ctx, message); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
 func BenchmarkNTCP2ReplayAdmission(b *testing.B) {
-	manager := &NTCP2Manager{networkID: 2, replaySeen: make(map[[32]byte]struct{}, ntcp2ReplayEntries)}
+	manager := &NTCP2Manager{networkID: 2}
 	for index := range ntcp2ReplayEntries {
 		input := managerHotReplayInput(index)
 		if manager.replayedRequest(input[:]) {
@@ -309,3 +379,108 @@ func (*managerHotPathPacketConn) LocalAddr() net.Addr              { return &net
 func (*managerHotPathPacketConn) SetDeadline(time.Time) error      { return nil }
 func (*managerHotPathPacketConn) SetReadDeadline(time.Time) error  { return nil }
 func (*managerHotPathPacketConn) SetWriteDeadline(time.Time) error { return nil }
+
+func routerReflectPtrSpan(t reflect.Type) uintptr {
+	switch t.Kind() {
+	case reflect.Pointer, reflect.UnsafePointer, reflect.Chan, reflect.Map, reflect.Func:
+		return t.Size()
+	case reflect.String, reflect.Slice:
+		return reflect.TypeFor[uintptr]().Size()
+	case reflect.Interface:
+		return t.Size()
+	case reflect.Array:
+		if t.Len() == 0 {
+			return 0
+		}
+		elemSpan := routerReflectPtrSpan(t.Elem())
+		if elemSpan == 0 {
+			return 0
+		}
+		return uintptr(t.Len()-1)*t.Elem().Size() + elemSpan
+	case reflect.Struct:
+		var maxEnd uintptr
+		for i := range t.NumField() {
+			f := t.Field(i)
+			if span := routerReflectPtrSpan(f.Type); span > 0 {
+				if end := f.Offset + span; end > maxEnd {
+					maxEnd = end
+				}
+			}
+		}
+		return maxEnd
+	default:
+		return 0
+	}
+}
+
+func TestRouterStructLayoutsAndPadding(t *testing.T) {
+	// 1. 100% noscan (ptrSpan == 0) hot tables/packets.
+	for _, tc := range []struct {
+		name string
+		typ  reflect.Type
+	}{
+		{"ntcp2ReplayRing", reflect.TypeFor[ntcp2ReplayRing]()},
+		{"ssu2RetryLimiter", reflect.TypeFor[ssu2RetryLimiter]()},
+		{"ssu2RetrySlot", reflect.TypeFor[ssu2RetrySlot]()},
+		{"ssu2SetupPacket", reflect.TypeFor[ssu2SetupPacket]()},
+		{"ssu2DispatchEntry", reflect.TypeFor[ssu2DispatchEntry]()},
+		{"ssu2HintTable", reflect.TypeFor[ssu2HintTable]()},
+		{"ssu2RelayTagLease", reflect.TypeFor[ssu2RelayTagLease]()},
+		{"ssu2RelayIntroClaim", reflect.TypeFor[ssu2RelayIntroClaim]()},
+		{"ssu2SentSlot", reflect.TypeFor[ssu2SentSlot]()},
+	} {
+		if span := routerReflectPtrSpan(tc.typ); span != 0 {
+			t.Errorf("%s ptrSpan = %d, want 0 (noscan)", tc.name, span)
+		}
+	}
+	if sz := reflect.TypeFor[ssu2SentSlot]().Size(); sz != 64 {
+		t.Errorf("ssu2SentSlot size = %dB, want exactly 64B", sz)
+	}
+
+	// 2. Cache-line stride padding invariants.
+	line := uintptr(parallelism.CacheLineSize)
+	for _, tc := range []struct {
+		name string
+		typ  reflect.Type
+	}{
+		{"replayShard", reflect.TypeFor[replayShard]()},
+		{"establishedCacheShard", reflect.TypeFor[establishedCacheShard]()},
+		{"vquicCIDShard", reflect.TypeFor[vquicCIDShard]()},
+		{"domainRouteSlot", reflect.TypeFor[domainRouteSlot]()},
+	} {
+		sz := tc.typ.Size()
+		if sz%line != 0 {
+			t.Errorf("%s size = %d, want multiple of CacheLineSize (%d)", tc.name, sz, line)
+		}
+	}
+
+	// 3. Pointer-span and size bounds for redesigned hot structs.
+	for _, tc := range []struct {
+		name       string
+		typ        reflect.Type
+		maxSize    uintptr
+		maxPtrSpan uintptr
+	}{
+		{"NTCP2Manager", reflect.TypeFor[NTCP2Manager](), 640, 420},
+		{"SSU2Manager", reflect.TypeFor[SSU2Manager](), 1200, 950},
+		{"ssu2TransportSession", reflect.TypeFor[ssu2TransportSession](), 3600, 160},
+		{"ssu2EgressSlot", reflect.TypeFor[ssu2EgressSlot](), 1600, 40},
+		{"ssu2OutboundPending", reflect.TypeFor[ssu2OutboundPending](), 1760, 120},
+		{"ssu2InboundPending", reflect.TypeFor[ssu2InboundPending](), 144, 96},
+		{"ssu2DispatchBatch", reflect.TypeFor[ssu2DispatchBatch](), 2048, 56},
+		{"PreparedRoute", reflect.TypeFor[PreparedRoute](), 480, 64},
+		{"PreparedRouteReceipt", reflect.TypeFor[PreparedRouteReceipt](), 160, 16},
+		{"GarlicDestination", reflect.TypeFor[GarlicDestination](), 304, 32},
+		{"vquicInFlightEntry", reflect.TypeFor[vquicInFlightEntry](), 48, 8},
+	} {
+		sz := tc.typ.Size()
+		span := routerReflectPtrSpan(tc.typ)
+		t.Logf("%-22s size=%5dB  ptrSpan=%4dB", tc.name, sz, span)
+		if sz > tc.maxSize {
+			t.Errorf("%s size = %dB, want <= %dB", tc.name, sz, tc.maxSize)
+		}
+		if span > tc.maxPtrSpan {
+			t.Errorf("%s ptrSpan = %dB, want <= %dB", tc.name, span, tc.maxPtrSpan)
+		}
+	}
+}

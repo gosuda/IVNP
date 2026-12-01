@@ -113,6 +113,29 @@ func TestMappingRoundTripAndCanonicalValidation(t *testing.T) {
 	if err != nil || !ok || string(key) != "caps" || string(value) != "f" {
 		t.Fatalf("first mapping entry = %q=%q, %t, %v", key, value, ok, err)
 	}
+	canonical, consumed, err := ParseCanonicalMapping(wire)
+	if err != nil || consumed != n {
+		t.Fatalf("ParseCanonicalMapping() = %d, %v", consumed, err)
+	}
+	if got, found, err := canonical.LookupCanonical([]byte("caps")); err != nil || !found || string(got) != "f" {
+		t.Fatalf("LookupCanonical(caps) = %q, %t, %v", got, found, err)
+	}
+	if got, found, err := canonical.LookupCanonical([]byte("netId")); err != nil || !found || string(got) != "2" {
+		t.Fatalf("LookupCanonical(netId) = %q, %t, %v", got, found, err)
+	}
+	for _, missing := range []string{"aaa", "host", "zzz"} {
+		if got, found, err := canonical.LookupCanonical([]byte(missing)); err != nil || found || got != nil {
+			t.Fatalf("LookupCanonical(%q) = %q, %t, %v", missing, got, found, err)
+		}
+	}
+	unsorted := []byte{0, 12, 1, 'z', '=', 1, '1', ';', 1, 'a', '=', 1, '2', ';'}
+	if _, _, err := ParseCanonicalMapping(unsorted); !errors.Is(err, ErrUnsortedMapping) {
+		t.Fatalf("ParseCanonicalMapping(unsorted) = %v, want ErrUnsortedMapping", err)
+	}
+	duplicate := []byte{0, 12, 1, 'a', '=', 1, '1', ';', 1, 'a', '=', 1, '2', ';'}
+	if _, _, err := ParseCanonicalMapping(duplicate); !errors.Is(err, ErrUnsortedMapping) {
+		t.Fatalf("ParseCanonicalMapping(duplicate) = %v, want ErrUnsortedMapping", err)
+	}
 }
 
 func TestMappingRejectsNonCanonicalEntries(t *testing.T) {
@@ -125,6 +148,56 @@ func TestMappingRejectsNonCanonicalEntries(t *testing.T) {
 	}
 	if _, _, err := ParseMapping([]byte{0, 3, 1, 'a', '='}); !errors.Is(err, ErrInvalidMapping) {
 		t.Fatalf("ParseMapping(truncated) error = %v, want ErrInvalidMapping", err)
+	}
+}
+
+func TestLookupCanonicalFallsBackToLinearScanOnNonCanonicalMapping(t *testing.T) {
+	unsorted := []byte{
+		0, 18,
+		1, 'z', '=', 1, '1', ';',
+		1, 'a', '=', 1, '2', ';',
+		1, 'm', '=', 1, '3', ';',
+	}
+	parsed, consumed, err := ParseMapping(unsorted)
+	if err != nil || consumed != len(unsorted) {
+		t.Fatalf("ParseMapping(unsorted) = %d, %v", consumed, err)
+	}
+	if parsed.canonical {
+		t.Fatal("ParseMapping marked unsorted mapping as canonical")
+	}
+	sliced, consumed, err := SliceMapping(unsorted)
+	if err != nil || consumed != len(unsorted) {
+		t.Fatalf("SliceMapping(unsorted) = %d, %v", consumed, err)
+	}
+	if sliced.canonical {
+		t.Fatal("SliceMapping marked mapping as canonical")
+	}
+	for name, m := range map[string]Mapping{"parsed": parsed, "sliced": sliced} {
+		for key, want := range map[string]string{"a": "2", "m": "3", "z": "1"} {
+			got, found, lookupErr := m.LookupCanonical([]byte(key))
+			if lookupErr != nil || !found || string(got) != want {
+				t.Fatalf("%s.LookupCanonical(%q) = %q, %t, %v; want %q, true, nil", name, key, got, found, lookupErr, want)
+			}
+		}
+		for _, missing := range []string{"0", "b", "zz"} {
+			got, found, lookupErr := m.LookupCanonical([]byte(missing))
+			if lookupErr != nil || found || got != nil {
+				t.Fatalf("%s.LookupCanonical(%q) = %q, %t, %v; want nil, false, nil", name, missing, got, found, lookupErr)
+			}
+		}
+	}
+
+	sorted := []byte{
+		0, 12,
+		1, 'a', '=', 1, '2', ';',
+		1, 'z', '=', 1, '1', ';',
+	}
+	canonical, _, err := ParseCanonicalMapping(sorted)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !canonical.canonical {
+		t.Fatal("ParseCanonicalMapping did not mark mapping as canonical")
 	}
 }
 

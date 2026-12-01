@@ -57,13 +57,20 @@ func NewControlDispatcher(database *controlplanenetdb.Database, sinks ControlSin
 }
 
 func (d *ControlDispatcher) Enqueue(incoming dataplane.RouterControlMessage) error {
-	if incoming.Message.Header.Type == foundation.I2NPDatabaseStore && d.sinks.DatabaseStoreExpected != nil {
-		store, err := foundation.I2NPParseDatabaseStore(incoming.Message.Payload)
-		if err != nil {
-			return err
+	if incoming.Message.Header.Type == foundation.I2NPDatabaseStore && !incoming.PrivateStore && d.sinks.DatabaseStoreExpected != nil {
+		// Classify expected replies from the 33-byte (Key, Type) header prefix so
+		// HandleControl performs full I2NPParseDatabaseStore validation only once.
+		if payload := incoming.Message.Payload; len(payload) >= 37 {
+			var header foundation.I2NPDatabaseStoreMessage
+			copy(header.Key[:], payload[:32])
+			header.RawType = payload[32]
+			header.Type = foundation.I2NPStoreType(header.RawType & 0x0f)
+			header.ReplyToken = binary.BigEndian.Uint32(payload[33:37])
+			if header.Key != (foundation.Hash{}) {
+				// A queued reply may outlive the request that made its contents private.
+				incoming.PrivateStore = d.sinks.DatabaseStoreExpected(header)
+			}
 		}
-		// A queued reply may outlive the request that made its contents private.
-		incoming.PrivateStore = incoming.PrivateStore || d.sinks.DatabaseStoreExpected(store)
 	}
 	return d.queue.Enqueue(incoming)
 }

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 var (
@@ -19,21 +20,20 @@ type command struct {
 }
 
 func parseCommand(line string, maxValues int) (command, error) {
-	tokens, err := tokenize(line)
-	if err != nil || len(tokens) == 0 || maxValues < 1 {
+	var tokenBuf [12]string
+	tokens, err := tokenizeInto(line, tokenBuf[:0])
+	if err != nil || len(tokens) == 0 || maxValues < 1 || len(tokens)-2 > maxValues {
 		return command{}, ErrProtocol
 	}
-	cmd := command{verb: strings.ToUpper(tokens[0]), values: make(map[string]string)}
-	if len(tokens) > 1 {
-		cmd.subverb, cmd.argument = strings.ToUpper(tokens[1]), tokens[1]
-		cmd.values = make(map[string]string, len(tokens)-2)
-	}
-	if len(tokens)-2 > maxValues {
-		return command{}, ErrProtocol
-	}
+	cmd := command{verb: strings.ToUpper(tokens[0])}
 	if len(tokens) < 2 {
 		return cmd, nil
 	}
+	cmd.subverb, cmd.argument = strings.ToUpper(tokens[1]), tokens[1]
+	if len(tokens) == 2 {
+		return cmd, nil
+	}
+	cmd.values = make(map[string]string, len(tokens)-2)
 	for _, token := range tokens[2:] {
 		key, value, ok := strings.Cut(token, "=")
 		key = strings.ToUpper(key)
@@ -48,39 +48,67 @@ func parseCommand(line string, maxValues int) (command, error) {
 	return cmd, nil
 }
 
-func tokenize(line string) ([]string, error) {
-	var tokens []string
-	var token strings.Builder
-	quoted, escaped, active := false, false, false
-	for _, r := range strings.TrimSpace(line) {
-		if escaped {
-			token.WriteRune(r)
-			escaped, active = false, true
-			continue
+func tokenizeInto(line string, dst []string) ([]string, error) {
+	s := strings.TrimSpace(line)
+	if s == "" {
+		return dst, nil
+	}
+	tokens := dst
+	i := 0
+	for i < len(s) {
+		for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
+			i++
 		}
-		if r == '\\' {
-			escaped, active = true, true
-			continue
+		if i >= len(s) {
+			break
 		}
-		if r == '"' {
-			quoted, active = !quoted, true
-			continue
-		}
-		if (r == ' ' || r == '\t') && !quoted {
-			if active {
-				tokens = append(tokens, token.String())
-				token.Reset()
-				active = false
+		start := i
+		needsBuilder := false
+		for i < len(s) {
+			c := s[i]
+			if c == ' ' || c == '\t' {
+				break
 			}
+			if c == '"' || c == '\\' {
+				needsBuilder = true
+				break
+			}
+			i++
+		}
+		if !needsBuilder {
+			tokens = append(tokens, s[start:i])
 			continue
 		}
-		token.WriteRune(r)
-		active = true
-	}
-	if escaped || quoted {
-		return nil, ErrProtocol
-	}
-	if active {
+		var token strings.Builder
+		token.WriteString(s[start:i])
+		quoted, escaped := false, false
+		for i < len(s) {
+			r, width := utf8.DecodeRuneInString(s[i:])
+			if escaped {
+				token.WriteRune(r)
+				escaped = false
+				i += width
+				continue
+			}
+			if r == '\\' {
+				escaped = true
+				i += width
+				continue
+			}
+			if r == '"' {
+				quoted = !quoted
+				i += width
+				continue
+			}
+			if (r == ' ' || r == '\t') && !quoted {
+				break
+			}
+			token.WriteRune(r)
+			i += width
+		}
+		if escaped || quoted {
+			return nil, ErrProtocol
+		}
 		tokens = append(tokens, token.String())
 	}
 	return tokens, nil

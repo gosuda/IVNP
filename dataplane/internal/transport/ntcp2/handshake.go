@@ -2,6 +2,7 @@ package ntcp2
 
 import (
 	"crypto/aes"
+	"crypto/cipher"
 	"crypto/ecdh"
 	"crypto/hmac"
 	"crypto/rand"
@@ -253,12 +254,52 @@ func ProbeSessionRequestHeader(header64, staticPrivate, remoteHash, remoteIV []b
 	if len(header64) != SessionRequestCiphertextLen || len(staticPrivate) != 32 || len(remoteHash) != 32 || len(remoteIV) != aes.BlockSize {
 		return false
 	}
-	responder, _, err := parseSessionRequestHeader(header64, staticPrivate, remoteHash, remoteIV, expectedNetwork)
+	private, err := ecdh.X25519().NewPrivateKey(staticPrivate)
 	if err != nil {
 		return false
 	}
-	responder.ReleaseSensitive()
-	return true
+	block, err := aes.NewCipher(remoteHash)
+	if err != nil {
+		return false
+	}
+	return ProbeSessionRequestHeaderWithKey(header64, private, block, remoteIV, expectedNetwork)
+}
+
+// ProbeSessionRequestHeaderWithKey reports whether header64 is an authentic NTCP2
+// message-1 header using a pre-parsed static X25519 key and pre-expanded AES-256
+// block cipher (keyed by routerHash). Temporary Noise state is wiped before returning.
+func ProbeSessionRequestHeaderWithKey(header64 []byte, staticKey *ecdh.PrivateKey, hashBlock cipher.Block, remoteIV []byte, expectedNetwork uint8) bool {
+	if len(header64) != SessionRequestCiphertextLen || staticKey == nil || hashBlock == nil || len(remoteIV) != aes.BlockSize {
+		return false
+	}
+	var peerBytes [32]byte
+	if err := aesCBCDecryptWithBlock(peerBytes[:], header64[:32], hashBlock, remoteIV); err != nil {
+		return false
+	}
+	peer, err := ecdh.X25519().NewPublicKey(peerBytes[:])
+	if err != nil {
+		return false
+	}
+	state := dataplanenoise.Initialize(HandshakeProtocol)
+	defer state.ReleaseSensitive()
+	state.MixHash(nil)
+	state.MixHash(staticKey.PublicKey().Bytes())
+	state.MixHash(peer.Bytes())
+	shared, err := staticKey.ECDH(peer)
+	if err != nil {
+		return false
+	}
+	defer clear(shared)
+	if err = state.MixKey(shared); err != nil {
+		return false
+	}
+	var plainOptions [16]byte
+	plain, err := state.DecryptAndHash(plainOptions[:], header64[32:64])
+	if err != nil {
+		return false
+	}
+	_, err = parseSessionRequestOptions(plain, expectedNetwork)
+	return err == nil
 }
 
 func parseSessionRequestHeader(src, staticPrivate, remoteHash, remoteIV []byte, expectedNetwork uint8) (*Responder, SessionRequestOptions, error) {
@@ -644,12 +685,19 @@ func aesCBCEncrypt(dst, plaintext, key, iv []byte) error {
 }
 
 func aesCBCDecrypt(dst, ciphertext, key, iv []byte) error {
-	if len(ciphertext) != len(dst) || len(ciphertext)%aes.BlockSize != 0 || len(key) != 32 || len(iv) != aes.BlockSize {
+	if len(key) != 32 {
 		return ErrHandshake
 	}
 	block, err := aes.NewCipher(key)
 	if err != nil {
 		return err
+	}
+	return aesCBCDecryptWithBlock(dst, ciphertext, block, iv)
+}
+
+func aesCBCDecryptWithBlock(dst, ciphertext []byte, block cipher.Block, iv []byte) error {
+	if block == nil || len(ciphertext) != len(dst) || len(ciphertext)%aes.BlockSize != 0 || len(iv) != aes.BlockSize {
+		return ErrHandshake
 	}
 	var previous, current [aes.BlockSize]byte
 	copy(previous[:], iv)

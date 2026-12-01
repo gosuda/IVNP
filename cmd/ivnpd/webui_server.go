@@ -35,6 +35,9 @@ var webUIStaticFS embed.FS
 const (
 	defaultWebUIListenAddress = "127.0.0.1:7070"
 	webUISSEWriteTimeout      = 15 * time.Second
+	defaultWebUICSPPrefix     = "default-src 'self'; base-uri 'none'; connect-src 'self'; font-src 'self'; form-action 'self'; frame-ancestors 'none'; img-src 'self' data:; object-src 'none'; script-src 'self'"
+	defaultWebUICSPSuffix     = "; style-src 'self'"
+	defaultWebUICSP           = defaultWebUICSPPrefix + defaultWebUICSPSuffix
 )
 
 var (
@@ -77,13 +80,13 @@ type webUIAccessPolicy struct {
 }
 
 type trafficSample struct {
-	initialized bool
 	at          time.Time
 	received    uint64
 	sent        uint64
 	inRate      uint64
 	outRate     uint64
 	peakRate    uint64
+	initialized bool
 }
 
 // WebUIServer hosts the static SvelteKit application and its administrative API.
@@ -105,16 +108,9 @@ type WebUIServer struct {
 	//
 	// nodeMu guards node. API handlers hold the read lock for their whole
 	// duration, so detachNode returns only after in-flight node calls finish.
-	nodeMu sync.RWMutex
 	// +checklocks:nodeMu
-	node       *node.Subsystem
-	restarting atomic.Bool
+	node *node.Subsystem
 
-	lifecycleMu sync.Mutex
-	// +checklocks:lifecycleMu
-	starting bool
-	// +checklocks:lifecycleMu
-	closed bool
 	// +checklocks:lifecycleMu
 	server *http.Server
 	// +checklocks:lifecycleMu
@@ -124,24 +120,33 @@ type WebUIServer struct {
 	// +checklocks:lifecycleMu
 	cancel context.CancelFunc
 
-	tokenHash     [32]byte
-	scriptSources string
+	cspHeader string
 
-	// configMu serializes reads and writes of ConfigPath and its backup file.
-	configMu sync.Mutex
-
-	trafficMu sync.RWMutex
 	// +checklocks:trafficMu
 	traffic trafficSample
 
-	history historyRing
-	actions actionLog
-
-	subscribersMu sync.Mutex
 	// +checklocks:subscribersMu
 	subscribers map[chan []byte]struct{}
 
-	wg sync.WaitGroup
+	actions actionLog
+
+	// Pointer-free fields follow all pointer-bearing fields so GC scanning
+	// terminates before the 57.6 KiB historyRing.
+	restarting      atomic.Bool
+	subscriberCount atomic.Int32
+	// +checklocks:lifecycleMu
+	starting bool
+	// +checklocks:lifecycleMu
+	closed      bool
+	tokenHash   [32]byte
+	nodeMu      sync.RWMutex
+	lifecycleMu sync.Mutex
+	// configMu serializes reads and writes of ConfigPath and its backup file.
+	configMu      sync.Mutex
+	trafficMu     sync.RWMutex
+	subscribersMu sync.Mutex
+	wg            sync.WaitGroup
+	history       historyRing
 }
 
 type webUINodeContextKey struct{}
@@ -181,6 +186,7 @@ func NewWebUIServer(cfg WebUIConfig, node *node.Subsystem, logger *slog.Logger, 
 		logger:      logger,
 		logLevel:    level,
 		started:     time.Now(),
+		cspHeader:   defaultWebUICSP,
 		tokenHash:   sha256.Sum256([]byte(cfg.BearerToken)),
 		subscribers: make(map[chan []byte]struct{}),
 	}, nil
@@ -571,7 +577,7 @@ func (s *WebUIServer) Start(parent context.Context) error {
 		cancel()
 		return net.ErrClosed
 	}
-	s.scriptSources = scriptSources
+	s.cspHeader = buildContentSecurityPolicy(scriptSources)
 	s.ctx, s.cancel = ctx, cancel
 	s.listener = listener
 	s.server = srv
@@ -694,6 +700,7 @@ func (s *WebUIServer) Close() error {
 		close(subscriber)
 		delete(s.subscribers, subscriber)
 	}
+	s.subscriberCount.Store(0)
 	s.subscribersMu.Unlock()
 	s.wg.Wait()
 	return result
@@ -785,16 +792,20 @@ func (s *WebUIServer) wrapMiddleware(next http.Handler) http.Handler {
 	})
 }
 
-func (s *WebUIServer) setSecurityHeaders(w http.ResponseWriter) {
-	scriptPolicy := "'self'"
-	if s.scriptSources != "" {
-		scriptPolicy += " " + s.scriptSources
+func buildContentSecurityPolicy(scriptSources string) string {
+	if scriptSources == "" {
+		return defaultWebUICSP
 	}
-	w.Header().Set("Content-Security-Policy", "default-src 'self'; base-uri 'none'; connect-src 'self'; font-src 'self'; form-action 'self'; frame-ancestors 'none'; img-src 'self' data:; object-src 'none'; script-src "+scriptPolicy+"; style-src 'self'")
-	w.Header().Set("Cross-Origin-Opener-Policy", "same-origin")
-	w.Header().Set("Referrer-Policy", "no-referrer")
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.Header().Set("X-Frame-Options", "DENY")
+	return defaultWebUICSPPrefix + " " + scriptSources + defaultWebUICSPSuffix
+}
+
+func (s *WebUIServer) setSecurityHeaders(w http.ResponseWriter) {
+	headers := w.Header()
+	headers.Set("Content-Security-Policy", cmp.Or(s.cspHeader, defaultWebUICSP))
+	headers.Set("Cross-Origin-Opener-Policy", "same-origin")
+	headers.Set("Referrer-Policy", "no-referrer")
+	headers.Set("X-Content-Type-Options", "nosniff")
+	headers.Set("X-Frame-Options", "DENY")
 }
 
 func inlineScriptCSPHashes(document []byte) (string, error) {
@@ -991,10 +1002,12 @@ func (s *WebUIServer) handleEvents(w http.ResponseWriter, r *http.Request) {
 	messages := make(chan []byte, 4)
 	s.subscribersMu.Lock()
 	s.subscribers[messages] = struct{}{}
+	s.subscriberCount.Store(int32(len(s.subscribers)))
 	s.subscribersMu.Unlock()
 	defer func() {
 		s.subscribersMu.Lock()
 		delete(s.subscribers, messages)
+		s.subscriberCount.Store(int32(len(s.subscribers)))
 		s.subscribersMu.Unlock()
 	}()
 
@@ -1049,29 +1062,38 @@ func (s *WebUIServer) broadcastLoop(ctx context.Context) {
 	defer s.wg.Done()
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
-	historyTicker := time.NewTicker(historyInterval)
-	defer historyTicker.Stop()
+	historyEvery := max(1, int(historyInterval/time.Second))
+	tickCount := 0
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case now := <-ticker.C:
+			tickCount++
+			recordHistory := tickCount%historyEvery == 0
+			hasSubscribers := s.subscriberCount.Load() > 0
 			var payload []byte
 			s.sampleNode(func(current *node.Subsystem) {
+				if !hasSubscribers && !recordHistory {
+					received, sent := current.Registry().TransportBytes()
+					s.sampleTrafficBytes(now, received, sent)
+					return
+				}
 				snapshot := current.RegistrySnapshot()
 				s.sampleTraffic(now, snapshot)
-				payload, _ = json.Marshal(struct {
-					Type    string          `json:"type"`
-					Metrics metricsResponse `json:"metrics"`
-				}{Type: "metrics", Metrics: s.metricsFromSnapshot(current.Config(), snapshot)})
+				if recordHistory {
+					s.recordHistory(now, snapshot)
+				}
+				if hasSubscribers {
+					payload, _ = json.Marshal(struct {
+						Type    string          `json:"type"`
+						Metrics metricsResponse `json:"metrics"`
+					}{Type: "metrics", Metrics: s.metricsFromSnapshot(current.Config(), snapshot)})
+				}
 			})
 			if payload != nil {
 				s.broadcast(payload)
 			}
-		case now := <-historyTicker.C:
-			s.sampleNode(func(current *node.Subsystem) {
-				s.recordHistory(now, current.RegistrySnapshot())
-			})
 		}
 	}
 }
@@ -1095,10 +1117,17 @@ func (s *WebUIServer) broadcast(payload []byte) {
 // +checklocksexclude:s.lifecycleMu
 // +checklocksexclude:s.subscribersMu
 func (s *WebUIServer) sampleTraffic(now time.Time, snapshot ivnpObservabilitySnapshot) {
+	s.sampleTrafficBytes(now, snapshot.Transport.ReceivedBytes, snapshot.Transport.SentBytes)
+}
+
+// +checklocksexclude:s.configMu
+// +checklocksexclude:s.lifecycleMu
+// +checklocksexclude:s.subscribersMu
+func (s *WebUIServer) sampleTrafficBytes(now time.Time, received, sent uint64) {
 	s.trafficMu.Lock()
 	defer s.trafficMu.Unlock()
 	if !s.traffic.initialized {
-		s.traffic = trafficSample{initialized: true, at: now, received: snapshot.Transport.ReceivedBytes, sent: snapshot.Transport.SentBytes}
+		s.traffic = trafficSample{initialized: true, at: now, received: received, sent: sent}
 		return
 	}
 	elapsed := now.Sub(s.traffic.at)
@@ -1106,11 +1135,11 @@ func (s *WebUIServer) sampleTraffic(now time.Time, snapshot ivnpObservabilitySna
 		return
 	}
 	seconds := elapsed.Seconds()
-	inRate := counterRate(snapshot.Transport.ReceivedBytes, s.traffic.received, seconds)
-	outRate := counterRate(snapshot.Transport.SentBytes, s.traffic.sent, seconds)
+	inRate := counterRate(received, s.traffic.received, seconds)
+	outRate := counterRate(sent, s.traffic.sent, seconds)
 	s.traffic.at = now
-	s.traffic.received = snapshot.Transport.ReceivedBytes
-	s.traffic.sent = snapshot.Transport.SentBytes
+	s.traffic.received = received
+	s.traffic.sent = sent
 	s.traffic.inRate = inRate
 	s.traffic.outRate = outRate
 	s.traffic.peakRate = max(s.traffic.peakRate, inRate, outRate)

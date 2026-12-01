@@ -127,7 +127,7 @@ func TestDataCipherReleaseZeroizesAndRejectsUse(t *testing.T) {
 	aead := cipher.aead
 	cipher.ReleaseSensitive()
 	cipher.ReleaseSensitive()
-	if cipher.headerKey1 != [32]byte{} || cipher.headerKey2 != [32]byte{} || cipher.nonce != [12]byte{} || !cipher.released {
+	if cipher.headerKey1 != [32]byte{} || cipher.headerKey2 != [32]byte{} || cipher.nonce != [12]byte{} || cipher.aad != [ShortHeaderLen]byte{} || !cipher.released {
 		t.Fatal("released data cipher retained key state")
 	}
 	if aead == nil {
@@ -239,5 +239,71 @@ func TestProtectHeaderBoundsAndOpenDataToTypeEnforcement(t *testing.T) {
 	}
 	if _, _, err := dc.OpenDataTo(make([]byte, 8), forged); !errors.Is(err, ErrPacketType) {
 		t.Fatalf("OpenDataTo(SessionConfirmed) = %v, want ErrPacketType", err)
+	}
+}
+
+func TestDataCipherUnlockedAndWithDestinationDoesNotMutatePacket(t *testing.T) {
+	dataKey := bytes.Repeat([]byte{0x41}, 32)
+	key1 := bytes.Repeat([]byte{0x42}, 32)
+	key2 := bytes.Repeat([]byte{0x43}, 32)
+	dc, err := NewDataCipher(dataKey, key1, key2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dc.ReleaseSensitive()
+
+	header := ShortHeader{DestinationID: 0x0102030405060708, PacketNumber: 99, Type: Data, Fragment: 1}
+	plaintext := []byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10}
+	buf := make([]byte, ShortHeaderLen+len(plaintext)+PacketTagLen)
+	sealed, err := dc.SealDataToUnlocked(buf, header, plaintext)
+	if err != nil {
+		t.Fatal(err)
+	}
+	orig := bytes.Clone(sealed)
+
+	out := make([]byte, len(plaintext))
+	gotHdr, gotPlain, err := dc.OpenDataToWithDestinationUnlocked(out, sealed, header.DestinationID)
+	if err != nil || gotHdr != header || !bytes.Equal(gotPlain, plaintext) {
+		t.Fatalf("OpenDataToWithDestinationUnlocked() = (%#v, %x, %v)", gotHdr, gotPlain, err)
+	}
+	if !bytes.Equal(sealed, orig) {
+		t.Fatal("OpenDataToWithDestinationUnlocked mutated packet bytes")
+	}
+
+	gotHdr, gotPlain, err = dc.OpenDataToUnlocked(out, sealed)
+	if err != nil || gotHdr != header || !bytes.Equal(gotPlain, plaintext) {
+		t.Fatalf("OpenDataToUnlocked() = (%#v, %x, %v)", gotHdr, gotPlain, err)
+	}
+	if !bytes.Equal(sealed, orig) {
+		t.Fatal("OpenDataToUnlocked mutated packet bytes")
+	}
+
+	// Wrong destination ID must fail auth without mutating packet bytes.
+	if _, _, err := dc.OpenDataToWithDestinationUnlocked(out, sealed, header.DestinationID^1); err == nil {
+		t.Fatal("OpenDataToWithDestinationUnlocked accepted mismatched destination ID")
+	}
+	if !bytes.Equal(sealed, orig) {
+		t.Fatal("failed OpenDataToWithDestinationUnlocked mutated packet bytes")
+	}
+}
+
+func BenchmarkOpenDataToWithDestinationUnlocked(b *testing.B) {
+	cipher, err := NewDataCipher(make([]byte, 32), make([]byte, 32), make([]byte, 32))
+	if err != nil {
+		b.Fatal(err)
+	}
+	plaintext := make([]byte, 1024)
+	packet := make([]byte, ShortHeaderLen+len(plaintext)+PacketTagLen)
+	header := ShortHeader{DestinationID: 42, PacketNumber: 1, Type: Data}
+	sealed, err := cipher.SealDataToUnlocked(packet, header, plaintext)
+	if err != nil {
+		b.Fatal(err)
+	}
+	out := make([]byte, len(plaintext))
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, _, err := cipher.OpenDataToWithDestinationUnlocked(out, sealed, 42); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

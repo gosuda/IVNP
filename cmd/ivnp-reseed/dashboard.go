@@ -6,6 +6,21 @@ import (
 	"strings"
 )
 
+var (
+	dashboardPrefix         []byte
+	dashboardSuffix         []byte
+	dashboardHasPlaceholder bool
+)
+
+func init() {
+	prefix, suffix, ok := strings.Cut(dashboardHTMLTemplate, "{{INITIAL_DATA}}")
+	dashboardPrefix = []byte(prefix)
+	dashboardHasPlaceholder = ok
+	if ok {
+		dashboardSuffix = []byte(suffix)
+	}
+}
+
 // RenderDashboard writes the standalone real-time web dashboard HTML to w.
 func RenderDashboard(w io.Writer, stats DetailedStatsResponse) error {
 	statsJSON, err := json.Marshal(stats)
@@ -13,9 +28,18 @@ func RenderDashboard(w io.Writer, stats DetailedStatsResponse) error {
 		statsJSON = []byte("{}")
 	}
 
-	html := strings.Replace(dashboardHTMLTemplate, "{{INITIAL_DATA}}", string(statsJSON), 1)
-	_, err = io.WriteString(w, html)
-	return err
+	if _, err = w.Write(dashboardPrefix); err != nil {
+		return err
+	}
+	if dashboardHasPlaceholder {
+		if _, err = w.Write(statsJSON); err != nil {
+			return err
+		}
+		if _, err = w.Write(dashboardSuffix); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 const dashboardHTMLTemplate = `<!DOCTYPE html>

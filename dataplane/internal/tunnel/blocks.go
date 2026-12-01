@@ -19,13 +19,13 @@ const (
 )
 
 type Block struct {
-	Delivery       DeliveryType
+	Data           []byte
 	Gateway        foundation.Hash
 	TunnelID       uint32
 	MessageID      uint32
+	Delivery       DeliveryType
 	Fragment       uint8
 	FollowOn, Last bool
-	Data           []byte
 }
 
 type BlockIterator struct{ rest []byte }

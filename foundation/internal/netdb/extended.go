@@ -108,11 +108,8 @@ func ParseMetaLeaseSet(src []byte) (MetaLeaseSet, error) {
 		return MetaLeaseSet{}, err
 	}
 	cursor := wire.NewCursor(src[n:])
-	options, used, err := foundation.ParseMapping(cursor.Bytes())
+	options, used, err := foundation.ParseCanonicalMapping(cursor.Bytes())
 	if err != nil {
-		return MetaLeaseSet{}, err
-	}
-	if err = options.ValidateCanonical(); err != nil {
 		return MetaLeaseSet{}, err
 	}
 	if err = cursor.Skip(used); err != nil {

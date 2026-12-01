@@ -6,13 +6,13 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"math/bits"
 	"math/rand/v2"
 	"net/http"
-	"net/netip"
 	"net/url"
 	"path"
 	"slices"
@@ -63,7 +63,8 @@ var (
 // Client fetches and processes reseed archives.
 type Client struct {
 	HTTPClient          *http.Client
-	NetworkID           uint8
+	SU3Signers          map[string]SU3Signer
+	Now                 func() time.Time
 	MaxArchiveBytes     int64
 	MaxRouterInfos      int
 	MaxTotalRouterBytes int64
@@ -72,19 +73,18 @@ type Client struct {
 	// (IPv4 /16 or IPv6 /48). BucketAdmitLimit caps admissions per bucket.
 	// VerifyAnchorCount bounds the floodfill anchors returned for post-reseed
 	// connectivity checks.
-	BucketSubnetQuota        int
-	DisableBucketSubnetQuota bool
-	BucketAdmitLimit         int
-	VerifyAnchorCount        int
+	BucketSubnetQuota int
+	BucketAdmitLimit  int
+	VerifyAnchorCount int
 	// MergeWait bounds how long FetchAny waits for outstanding priority-source
 	// responses before ingesting the merged candidate set. Zero selects
 	// DefaultMergeWait; a negative value disables merging and finishes on the
 	// first successful priority response.
-	MergeWait        time.Duration
-	SU3Signers       map[string]SU3Signer
-	Now              func() time.Time
-	AllowHTTP        bool // only for controlled tests or explicit local deployments
-	allowUnsignedZIP bool
+	MergeWait                time.Duration
+	NetworkID                uint8
+	DisableBucketSubnetQuota bool
+	AllowHTTP                bool // only for controlled tests or explicit local deployments
+	allowUnsignedZIP         bool
 }
 
 // ReseedResult reports the admission outcome plus floodfill anchors chosen
@@ -269,7 +269,7 @@ func (c Client) fetchCandidates(ctx context.Context, endpoint string, seenAt uin
 	if response.ContentLength > maxArchive {
 		return nil, ErrArchiveTooLarge
 	}
-	archive, err := io.ReadAll(io.LimitReader(response.Body, maxArchive+1))
+	archive, err := readAllBounded(response.Body, response.ContentLength, maxArchive)
 	if err != nil {
 		return nil, err
 	}
@@ -322,7 +322,7 @@ func (c Client) fetchCandidates(ctx context.Context, endpoint string, seenAt uin
 			return nil, ErrArchiveTooLarge
 		}
 	}
-	var candidates []reseedCandidate
+	candidates := make([]reseedCandidate, 0, len(files))
 	seen := make(map[foundation.Hash]struct{}, len(files))
 	for _, file := range files {
 		if err := ctx.Err(); err != nil {
@@ -409,15 +409,30 @@ func (slot *dedupSlot) verified() (reseedCandidate, bool) {
 // leadingZerosXOR mirrors distanceBucket: the number of shared leading bits
 // between two router hashes, i.e. the local K-bucket index of the candidate.
 func leadingZerosXOR(a, b foundation.Hash) int {
-	lz := 0
-	for i := 0; i < len(a); i++ {
-		delta := a[i] ^ b[i]
-		if delta != 0 {
-			return lz + bits.LeadingZeros8(delta)
-		}
-		lz += 8
+	if d := binary.BigEndian.Uint64(a[0:8]) ^ binary.BigEndian.Uint64(b[0:8]); d != 0 {
+		return bits.LeadingZeros64(d)
+	}
+	if d := binary.BigEndian.Uint64(a[8:16]) ^ binary.BigEndian.Uint64(b[8:16]); d != 0 {
+		return 64 + bits.LeadingZeros64(d)
+	}
+	if d := binary.BigEndian.Uint64(a[16:24]) ^ binary.BigEndian.Uint64(b[16:24]); d != 0 {
+		return 128 + bits.LeadingZeros64(d)
+	}
+	if d := binary.BigEndian.Uint64(a[24:32]) ^ binary.BigEndian.Uint64(b[24:32]); d != 0 {
+		return 192 + bits.LeadingZeros64(d)
 	}
 	return controlplanenetdb.BucketCount - 1
+}
+
+func hashLess(a, b foundation.Hash) bool {
+	for off := 0; off < foundation.HashLength; off += 8 {
+		av := binary.BigEndian.Uint64(a[off : off+8])
+		bv := binary.BigEndian.Uint64(b[off : off+8])
+		if av != bv {
+			return av < bv
+		}
+	}
+	return false
 }
 
 // ingressSubnet identifies one claimed subnet slot inside a local K-bucket.
@@ -498,8 +513,18 @@ func (g *ingressGuard) claim(bucket, source int, subnets []ingressSubnet) bool {
 // contact addresses: IPv4 /16 and IPv6 /48 prefixes. A RouterInfo without any
 // literal IP host claims hostlessIngressSubnet.
 func ingressSubnetsOf(info foundation.NetworkDatabaseRouterInfo) []ingressSubnet {
-	seen := make(map[ingressSubnet]struct{}, 4)
-	var subnets []ingressSubnet
+	var stack [4]ingressSubnet
+	subnets := ingressSubnetsInto(info, stack[:0])
+	if len(subnets) <= len(stack) && cap(subnets) == len(stack) {
+		out := make([]ingressSubnet, len(subnets))
+		copy(out, subnets)
+		return out
+	}
+	return subnets
+}
+
+func ingressSubnetsInto(info foundation.NetworkDatabaseRouterInfo, dst []ingressSubnet) []ingressSubnet {
+	subnets := dst[:0]
 	addresses := info.Addresses()
 	for {
 		address, ok, err := addresses.Next()
@@ -518,8 +543,8 @@ func ingressSubnetsOf(info foundation.NetworkDatabaseRouterInfo) []ingressSubnet
 				break
 			}
 		}
-		ip, err := netip.ParseAddr(string(host))
-		if err != nil {
+		ip, ok := controlplanenetdb.ParseIPBytes(host)
+		if !ok {
 			continue
 		}
 		var subnet ingressSubnet
@@ -532,8 +557,14 @@ func ingressSubnetsOf(info foundation.NetworkDatabaseRouterInfo) []ingressSubnet
 		} else {
 			continue
 		}
-		if _, dup := seen[subnet]; !dup {
-			seen[subnet] = struct{}{}
+		duplicate := false
+		for i := range subnets {
+			if subnets[i] == subnet {
+				duplicate = true
+				break
+			}
+		}
+		if !duplicate {
 			subnets = append(subnets, subnet)
 		}
 	}
@@ -547,12 +578,29 @@ func ingressSubnetsOf(info foundation.NetworkDatabaseRouterInfo) []ingressSubnet
 // dialable NTCP2/SSU2 address, or a dedicated-network VTLS/VQUIC v1 address
 // when netId != 2.
 func hasV2Transport(info foundation.NetworkDatabaseRouterInfo) bool {
-	allowVeil := !routerInfoIsPublicNet(info)
+	if info.AddressCount() == 0 {
+		return false
+	}
+	checkedPublicNet := false
+	allowVeil := false
 	addresses := info.Addresses()
 	for {
 		address, ok, err := addresses.Next()
 		if err != nil || !ok {
 			return false
+		}
+		style := address.TransportStyle
+		isVeil := bytes.Equal(style, []byte("VTLS")) || bytes.Equal(style, []byte("VQUIC"))
+		if isVeil {
+			if !checkedPublicNet {
+				checkedPublicNet = true
+				allowVeil = !routerInfoIsPublicNet(info)
+			}
+			if !allowVeil {
+				continue
+			}
+		} else if !bytes.Equal(style, []byte("NTCP2")) && !bytes.Equal(style, []byte("SSU2")) && !bytes.Equal(style, []byte("SSU")) {
+			continue
 		}
 		if addressIsDialableTransport(address, allowVeil) {
 			return true
@@ -727,25 +775,250 @@ func fpsOrderBucket(cands []bucketCandidate, picks int, out []reseedCandidate) [
 // pass fills every bucket's subspace evenly rather than clustering picks in
 // populated hash ranges. Bucket quotas make cross-bucket order irrelevant, so
 // buckets emit sequentially.
-func orderByLocalBuckets(slots map[foundation.Hash]*dedupSlot, local foundation.Hash, pickLimit int) []reseedCandidate {
-	var buckets [256][]bucketCandidate
+func orderByLocalBuckets(slots map[foundation.Hash]*dedupSlot, local foundation.Hash, pickLimit int) []foundation.Hash {
+	total := len(slots)
+	if total == 0 {
+		return nil
+	}
+	local0 := binary.BigEndian.Uint64(local[0:8])
+	var counts [256]int
+	for hash := range slots {
+		var b int
+		if d := local0 ^ binary.BigEndian.Uint64(hash[0:8]); d != 0 {
+			b = bits.LeadingZeros64(d)
+		} else {
+			b = leadingZerosXOR(local, hash)
+		}
+		counts[b]++
+	}
+	var offsets [256]int
+	maxBucketLen := 0
+	running := 0
+	for b, c := range counts {
+		offsets[b] = running
+		running += c
+		if c > maxBucketLen {
+			maxBucketLen = c
+		}
+	}
+
+	hashes := make([]foundation.Hash, total)
+	h0 := make([]uint64, total)
+	published := make([]uint64, total)
+	flags := make([]uint8, total)
+	writePos := offsets
 	for hash, slot := range slots {
-		newest := slot.candidates[0]
-		info := newest.info
-		b := leadingZerosXOR(local, hash)
-		buckets[b] = append(buckets[b], bucketCandidate{
-			candidate: newest,
-			hash:      hash,
-			floodfill: foundation.NetworkDatabaseIsFloodfill(info),
-			v2:        hasV2Transport(info),
-		})
+		w0 := binary.BigEndian.Uint64(hash[0:8])
+		var b int
+		if d := local0 ^ w0; d != 0 {
+			b = bits.LeadingZeros64(d)
+		} else {
+			b = leadingZerosXOR(local, hash)
+		}
+		pos := writePos[b]
+		writePos[b] = pos + 1
+		hashes[pos] = hash
+		h0[pos] = w0
+		info := slot.candidates[0].info
+		var fl uint8
+		if len(info.Options.Bytes()) != 0 && foundation.NetworkDatabaseIsFloodfill(info) {
+			fl |= 2
+		}
+		if info.AddressCount() != 0 && hasV2Transport(info) {
+			fl |= 1
+		}
+		flags[pos] = fl
+		published[pos] = info.Published
 	}
-	ordered := make([]reseedCandidate, 0, len(slots))
+
 	picks := max(1, pickLimit) * 4 // order a margin past the quota for rejections
-	for b := range buckets {
-		ordered = fpsOrderBucket(buckets[b], picks, ordered)
+	var maxLZ []uint8
+	if maxBucketLen > 1 && picks > 1 {
+		maxLZ = make([]uint8, maxBucketLen)
 	}
-	return ordered
+	for b, n := range counts {
+		if n <= 1 {
+			continue
+		}
+		start := offsets[b]
+		end := start + n
+		fpsOrderBucketSoA(hashes[start:end], h0[start:end], flags[start:end], published[start:end], picks, maxLZ[:n])
+	}
+	return hashes
+}
+
+func findBucketAnchor(hashes []foundation.Hash, h0 []uint64, flags []uint8, published []uint64) int {
+	n := len(hashes)
+	_ = h0[n-1]
+	_ = flags[n-1]
+	_ = published[n-1]
+	anchor := 0
+	anchorFlag := flags[0]
+	anchorPub := published[0]
+	anchorH0 := h0[0]
+	for i := 1; i < n; i++ {
+		fi := flags[i]
+		if fi != anchorFlag {
+			if fi > anchorFlag {
+				anchor, anchorFlag, anchorPub, anchorH0 = i, fi, published[i], h0[i]
+			}
+			continue
+		}
+		pi := published[i]
+		if pi != anchorPub {
+			if pi > anchorPub {
+				anchor, anchorPub, anchorH0 = i, pi, h0[i]
+			}
+			continue
+		}
+		hi := h0[i]
+		if hi < anchorH0 {
+			anchor, anchorH0 = i, hi
+			continue
+		}
+		if hi == anchorH0 && hashLess(hashes[i], hashes[anchor]) {
+			anchor = i
+		}
+	}
+	return anchor
+}
+
+func initBucketMaxLZ(hashes []foundation.Hash, h0 []uint64, flags []uint8, published []uint64, maxLZ []uint8) int {
+	n := len(hashes)
+	_ = h0[n-1]
+	_ = maxLZ[n-1]
+	_ = flags[n-1]
+	_ = published[n-1]
+	p0 := h0[0]
+	hj := h0[1]
+	lz := uint8(bits.LeadingZeros64(p0 ^ hj))
+	if lz == 64 {
+		lz = uint8(leadingZerosXOR(hashes[0], hashes[1]))
+	}
+	maxLZ[1] = lz
+	best, bestLZ, bestFlag, bestPub, bestH0 := 1, lz, flags[1], published[1], hj
+	for j := 2; j < n; j++ {
+		hj = h0[j]
+		lz = uint8(bits.LeadingZeros64(p0 ^ hj))
+		if lz == 64 {
+			lz = uint8(leadingZerosXOR(hashes[0], hashes[j]))
+		}
+		maxLZ[j] = lz
+		if lz > bestLZ {
+			continue
+		}
+		if lz < bestLZ {
+			best, bestLZ, bestFlag, bestPub, bestH0 = j, lz, flags[j], published[j], hj
+			continue
+		}
+		fj := flags[j]
+		if fj != bestFlag {
+			if fj > bestFlag {
+				best, bestFlag, bestPub, bestH0 = j, fj, published[j], hj
+			}
+			continue
+		}
+		pj := published[j]
+		if pj != bestPub {
+			if pj > bestPub {
+				best, bestPub, bestH0 = j, pj, hj
+			}
+			continue
+		}
+		if hj < bestH0 {
+			best, bestH0 = j, hj
+			continue
+		}
+		if hj == bestH0 && hashLess(hashes[j], hashes[best]) {
+			best = j
+		}
+	}
+	return best
+}
+
+func fpsPickNext(picked int, hashes []foundation.Hash, h0 []uint64, flags []uint8, published []uint64, maxLZ []uint8) int {
+	n := len(hashes)
+	nextStart := picked + 1
+	_ = h0[n-1]
+	_ = maxLZ[n-1]
+	_ = flags[n-1]
+	_ = published[n-1]
+	p0 := h0[picked]
+	hj := h0[nextStart]
+	lz := uint8(bits.LeadingZeros64(p0 ^ hj))
+	if lz == 64 {
+		lz = uint8(leadingZerosXOR(hashes[picked], hashes[nextStart]))
+	}
+	mlz := max(maxLZ[nextStart], lz)
+	maxLZ[nextStart] = mlz
+	best, bestLZ, bestFlag, bestPub, bestH0 := nextStart, mlz, flags[nextStart], published[nextStart], hj
+	for j := nextStart + 1; j < n; j++ {
+		hj = h0[j]
+		lz = uint8(bits.LeadingZeros64(p0 ^ hj))
+		if lz == 64 {
+			lz = uint8(leadingZerosXOR(hashes[picked], hashes[j]))
+		}
+		mlz = max(maxLZ[j], lz)
+		maxLZ[j] = mlz
+		if mlz > bestLZ {
+			continue
+		}
+		if mlz < bestLZ {
+			best, bestLZ, bestFlag, bestPub, bestH0 = j, mlz, flags[j], published[j], hj
+			continue
+		}
+		fj := flags[j]
+		if fj != bestFlag {
+			if fj > bestFlag {
+				best, bestFlag, bestPub, bestH0 = j, fj, published[j], hj
+			}
+			continue
+		}
+		pj := published[j]
+		if pj != bestPub {
+			if pj > bestPub {
+				best, bestPub, bestH0 = j, pj, hj
+			}
+			continue
+		}
+		if hj < bestH0 {
+			best, bestH0 = j, hj
+			continue
+		}
+		if hj == bestH0 && hashLess(hashes[j], hashes[best]) {
+			best = j
+		}
+	}
+	return best
+}
+
+func fpsOrderBucketSoA(hashes []foundation.Hash, h0 []uint64, flags []uint8, published []uint64, picks int, maxLZ []uint8) {
+	n := len(hashes)
+	k := min(picks, n)
+	anchor := findBucketAnchor(hashes, h0, flags, published)
+	if anchor != 0 {
+		hashes[0], hashes[anchor] = hashes[anchor], hashes[0]
+		h0[0], h0[anchor] = h0[anchor], h0[0]
+		flags[0], flags[anchor] = flags[anchor], flags[0]
+		published[0], published[anchor] = published[anchor], published[0]
+	}
+	if k <= 1 {
+		return
+	}
+	best := initBucketMaxLZ(hashes, h0, flags, published, maxLZ)
+	for picked := 1; picked < k; picked++ {
+		if best != picked {
+			hashes[picked], hashes[best] = hashes[best], hashes[picked]
+			h0[picked], h0[best] = h0[best], h0[picked]
+			flags[picked], flags[best] = flags[best], flags[picked]
+			published[picked], published[best] = published[best], published[picked]
+			maxLZ[picked], maxLZ[best] = maxLZ[best], maxLZ[picked]
+		}
+		if picked+1 >= k || picked+1 >= n {
+			return
+		}
+		best = fpsPickNext(picked, hashes, h0, flags, published, maxLZ)
+	}
 }
 
 // ingestCandidates is phase two of reseed admission: deduplicated candidates
@@ -867,8 +1140,7 @@ func (c Client) ingestCandidates(slots map[foundation.Hash]*dedupSlot, database 
 		batch = batch[:0]
 	}
 
-	for _, candidate := range ordered {
-		hash := candidate.info.Hash()
+	for _, hash := range ordered {
 		bucket := leadingZerosXOR(local, hash)
 		if guard.bucketUse[bucket] >= guard.bucketLimit {
 			continue // bucket already full: skip signature verification
@@ -879,9 +1151,16 @@ func (c Client) ingestCandidates(slots map[foundation.Hash]*dedupSlot, database 
 		}
 		var precomputedSubnets []ingressSubnet
 		if len(slot.candidates) == 1 {
-			precomputedSubnets = ingressSubnetsOf(slot.candidates[0].info)
-			if !guard.canClaim(bucket, slot.candidates[0].source, precomputedSubnets) {
+			var subnetStack [4]ingressSubnet
+			subnets := ingressSubnetsInto(slot.candidates[0].info, subnetStack[:0])
+			if !guard.canClaim(bucket, slot.candidates[0].source, subnets) {
 				continue // quota already exhausted for this source/subnet: skip signature verification
+			}
+			if len(subnets) <= len(subnetStack) && cap(subnets) == len(subnetStack) {
+				precomputedSubnets = make([]ingressSubnet, len(subnets))
+				copy(precomputedSubnets, subnets)
+			} else {
+				precomputedSubnets = subnets
 			}
 		}
 		batch = append(batch, pendingVerification{
@@ -1180,6 +1459,34 @@ func (c Client) FetchAny(ctx context.Context, endpoints []string, database *cont
 		return result, joinedFailures(true)
 	}
 	return ReseedResult{}, joinedFailures(false)
+}
+
+func readAllBounded(r io.Reader, contentLength, maxBytes int64) ([]byte, error) {
+	limit := maxBytes + 1
+	initCap := int64(4096)
+	if contentLength > 0 {
+		initCap = min(contentLength+1, limit)
+	}
+	buf := make([]byte, 0, initCap)
+	for {
+		if len(buf) == cap(buf) {
+			if int64(len(buf)) >= limit {
+				return buf, nil
+			}
+			nextCap := min(int64(cap(buf))*2, limit)
+			grown := make([]byte, len(buf), nextCap)
+			copy(grown, buf)
+			buf = grown
+		}
+		n, err := r.Read(buf[len(buf):cap(buf)])
+		buf = buf[:len(buf)+n]
+		if err != nil {
+			if err == io.EOF {
+				return buf, nil
+			}
+			return nil, err
+		}
+	}
 }
 
 func readRouterInfo(file *zip.File) ([]byte, *pool.Lease, error) {

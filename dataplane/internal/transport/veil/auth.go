@@ -195,62 +195,79 @@ func ValidateAuthClaims(claims AuthClaims, expectedNetID uint8, expectedShortID 
 
 // ReplayDigest computes the replay key for an authenticated ClientHello.
 func ReplayDigest(clientPub []byte, token [AuthTokenSize]byte) [32]byte {
+	if len(clientPub) == 32 {
+		var buf [32 + AuthTokenSize]byte
+		copy(buf[:32], clientPub)
+		copy(buf[32:], token[:])
+		return sha256.Sum256(buf[:])
+	}
 	h := sha256.New()
 	_, _ = h.Write(clientPub)
 	_, _ = h.Write(token[:])
 	var digest [32]byte
-	copy(digest[:], h.Sum(nil))
+	h.Sum(digest[:0])
 	return digest
 }
 
+const (
+	replayTableSize = ReplayRingSize * 2
+	replayTableMask = replayTableSize - 1
+)
+
 type replayEntry struct {
-	digest  [32]byte
-	expires time.Time
-	used    bool
+	digest          [32]byte
+	expiresUnixNano int64
 }
 
 // ReplayRing bounds memory for anti-replay tracking across VTLS and VQUIC servers.
+// All fields are pointer-free (noscan).
 type ReplayRing struct {
 	mu sync.Mutex
 	// +checklocks:mu
 	ring [ReplayRingSize]replayEntry
 	// +checklocks:mu
-	index map[[32]byte]int
+	used [ReplayRingSize / 64]uint64
 	// +checklocks:mu
-	cursor int
+	table [replayTableSize]uint16
+	// +checklocks:mu
+	cursor uint16
 }
 
 // NewReplayRing creates a bounded anti-replay ring.
 func NewReplayRing() *ReplayRing {
-	return &ReplayRing{index: make(map[[32]byte]int, 128)}
+	return &ReplayRing{}
 }
 
 // CheckAndRecord returns false if digest was already seen within ReplayWindowTTL.
 func (r *ReplayRing) CheckAndRecord(digest [32]byte, now time.Time) bool {
+	nowNano := now.UnixNano()
+	expiresNano := now.Add(ReplayWindowTTL).UnixNano()
+
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.index == nil {
-		r.index = make(map[[32]byte]int, 128)
-	}
-	if slot, exists := r.index[digest]; exists {
-		if r.ring[slot].used && now.Before(r.ring[slot].expires) {
+
+	if tableIdx, existingSlot, found := r.findLocked(digest); found {
+		if r.isUsedLocked(existingSlot) && nowNano < r.ring[existingSlot].expiresUnixNano {
 			return false
 		}
-		delete(r.index, digest)
+		r.deleteTableAtLocked(tableIdx)
 	}
-	slot := r.cursor
-	if old := r.ring[slot]; old.used {
-		if curSlot, ok := r.index[old.digest]; ok && curSlot == slot {
-			delete(r.index, old.digest)
+
+	slot := int(r.cursor)
+	if r.isUsedLocked(slot) {
+		oldDigest := r.ring[slot].digest
+		if oldTableIdx, oldSlot, found := r.findLocked(oldDigest); found && oldSlot == slot {
+			r.deleteTableAtLocked(oldTableIdx)
 		}
 	}
+
 	r.ring[slot] = replayEntry{
-		digest:  digest,
-		expires: now.Add(ReplayWindowTTL),
-		used:    true,
+		digest:          digest,
+		expiresUnixNano: expiresNano,
 	}
-	r.index[digest] = slot
-	r.cursor = (r.cursor + 1) % ReplayRingSize
+	r.setUsedLocked(slot)
+	r.insertLocked(digest, slot)
+	r.cursor = uint16((slot + 1) & (ReplayRingSize - 1))
 	return true
 }
 
@@ -261,7 +278,61 @@ func (r *ReplayRing) Wipe() {
 	}
 	r.mu.Lock()
 	clear(r.ring[:])
-	clear(r.index)
+	clear(r.used[:])
+	clear(r.table[:])
 	r.cursor = 0
 	r.mu.Unlock()
+}
+
+// +checklocks:r.mu
+func (r *ReplayRing) isUsedLocked(slot int) bool {
+	return (r.used[slot>>6] & (uint64(1) << (uint(slot) & 63))) != 0
+}
+
+// +checklocks:r.mu
+func (r *ReplayRing) setUsedLocked(slot int) {
+	r.used[slot>>6] |= uint64(1) << (uint(slot) & 63)
+}
+
+// +checklocks:r.mu
+func (r *ReplayRing) findLocked(digest [32]byte) (int, int, bool) {
+	idx := int(binary.LittleEndian.Uint16(digest[:2])) & replayTableMask
+	for {
+		entry := r.table[idx]
+		if entry == 0 {
+			return idx, -1, false
+		}
+		slot := int(entry - 1)
+		if r.ring[slot].digest == digest {
+			return idx, slot, true
+		}
+		idx = (idx + 1) & replayTableMask
+	}
+}
+
+// +checklocks:r.mu
+func (r *ReplayRing) insertLocked(digest [32]byte, slot int) {
+	idx := int(binary.LittleEndian.Uint16(digest[:2])) & replayTableMask
+	for r.table[idx] != 0 {
+		idx = (idx + 1) & replayTableMask
+	}
+	r.table[idx] = uint16(slot + 1)
+}
+
+// +checklocks:r.mu
+func (r *ReplayRing) deleteTableAtLocked(hole int) {
+	idx := (hole + 1) & replayTableMask
+	for {
+		entry := r.table[idx]
+		if entry == 0 {
+			r.table[hole] = 0
+			return
+		}
+		home := int(binary.LittleEndian.Uint16(r.ring[entry-1].digest[:2])) & replayTableMask
+		if (uint(hole-home) & replayTableMask) < (uint(idx-home) & replayTableMask) {
+			r.table[hole] = entry
+			hole = idx
+		}
+		idx = (idx + 1) & replayTableMask
+	}
 }

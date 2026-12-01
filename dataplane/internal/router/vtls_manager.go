@@ -49,63 +49,49 @@ var (
 type VTLSManagerConfig struct {
 	Peers                      TransportPeerSource
 	StaticPrivate              []byte
-	ShortID                    [veil.ShortIDSize]byte
-	NetworkID                  uint8
-	AllowPublicNetwork         bool
-	SNIPolicy                  veil.SNIServerPolicy
-	SNIClasses                 veil.SNIClassMask
-	SNISlots                   veil.SNISlotBitset
 	AllowedSNIs                []string
-	DeniedProviders            veil.SNIProviderMask
-	AllowMITMBypass            bool
-	DisableAutoPin             bool
 	FallbackAddr               string
 	FallbackDial               func(context.Context, string) (net.Conn, error)
-	FallbackPolicy             veil.FallbackPolicy
 	SNIPicker                  *veil.SNIPicker
+	PanicReporter              ingress.Reporter
+	Metrics                    *observability.Registry
+	Logger                     *slog.Logger
+	AdmitPeer                  PeerAdmissionFunc
+	SNIPolicy                  veil.SNIServerPolicy
+	FallbackPolicy             veil.FallbackPolicy
+	SNISlots                   veil.SNISlotBitset
 	HandshakeTimeout           time.Duration
 	IdleTimeout                time.Duration
 	Keepalive                  time.Duration
 	MaxClockSkew               time.Duration
 	MaxSessions                int
 	MaxPending                 int
-	PanicReporter              ingress.Reporter
-	Metrics                    *observability.Registry
-	Logger                     *slog.Logger
-	AdmitPeer                  PeerAdmissionFunc
+	SNIClasses                 veil.SNIClassMask
+	DeniedProviders            veil.SNIProviderMask
+	ShortID                    [veil.ShortIDSize]byte
+	NetworkID                  uint8
+	AllowPublicNetwork         bool
+	AllowMITMBypass            bool
+	DisableAutoPin             bool
 	RequirePublicPeerAddresses bool
 }
 
 type vtlsDialAttempt struct {
 	done    chan struct{}
 	err     error
-	waiters int
 	cancel  context.CancelCauseFunc
+	waiters int
 }
 
 // VTLSManager manages dedicated-network XTLS's REALITY-inspired TLS 1.3 TCP
 // sessions without TLS-over-TLS nesting.
 type VTLSManager struct {
-	peers              TransportPeerSource
-	staticPrivate      [32]byte
-	shortID            [veil.ShortIDSize]byte
-	networkID          uint8
-	allowPublicNetwork bool
-	sniPolicy          veil.SNIServerPolicy
-	fallbackDial       func(context.Context, string) (net.Conn, error)
-	fallbackLimiter    *veil.FallbackLimiter
-	sniPicker          *veil.SNIPicker
-	timeout            time.Duration
-	idleTimeout        time.Duration
-	keepalive          time.Duration
-	maxClockSkew       time.Duration
-	maxSessions        int
-
-	mu sync.RWMutex
-	// +checklocks:mu
-	started bool
-	// +checklocks:mu
-	closed bool
+	peers           TransportPeerSource
+	runtimeState    atomic.Pointer[transportRuntimeState]
+	sniPolicy       veil.SNIServerPolicy
+	fallbackDial    func(context.Context, string) (net.Conn, error)
+	fallbackLimiter *veil.FallbackLimiter
+	sniPicker       *veil.SNIPicker
 	// +checklocks:mu
 	listener net.Listener
 	// +checklocks:mu
@@ -115,27 +101,41 @@ type VTLSManager struct {
 	// +checklocks:mu
 	cancel context.CancelFunc
 	// +checklocks:mu
-	err   error
-	done  chan struct{}
-	close sync.Once
-	wg    sync.WaitGroup
-
+	err     error
+	done    chan struct{}
 	pending chan struct{}
 	// +checklocks:mu
 	sessions map[foundation.Hash]*dataplanevtls.Session
 	// +checklocks:mu
 	sessionsInbound map[foundation.Hash]bool
-	activeSessions  atomic.Int32
 	// +checklocks:mu
 	drainingSessions map[*dataplanevtls.Session]struct{}
 	// +checklocks:mu
-	dialing map[foundation.Hash]*vtlsDialAttempt
+	dialing   map[foundation.Hash]*vtlsDialAttempt
+	replay    *veil.ReplayRing
+	reporter  ingress.Reporter
+	metrics   *observability.Registry
+	logger    *slog.Logger
+	admitPeer PeerAdmissionFunc
 
-	replay        *veil.ReplayRing
-	reporter      ingress.Reporter
-	metrics       *observability.Registry
-	logger        *slog.Logger
-	admitPeer     PeerAdmissionFunc
+	timeout            time.Duration
+	idleTimeout        time.Duration
+	keepalive          time.Duration
+	maxClockSkew       time.Duration
+	maxSessions        int
+	wg                 sync.WaitGroup
+	mu                 sync.RWMutex
+	close              sync.Once
+	activeSessions     atomic.Int32
+	staticPrivate      [32]byte
+	shortID            [veil.ShortIDSize]byte
+	networkID          uint8
+	allowPublicNetwork bool
+	closedFlag         atomic.Bool
+	// +checklocks:mu
+	started bool
+	// +checklocks:mu
+	closed        bool
 	addressPolicy dialAddressPolicy
 }
 
@@ -266,6 +266,7 @@ func (m *VTLSManager) Start(parent context.Context, bindings TransportBindings) 
 	m.bindings = bindings
 	m.ctx, m.cancel = context.WithCancel(parent)
 	ctx := m.ctx
+	m.runtimeState.Store(&transportRuntimeState{bindings: bindings, ctx: ctx})
 	m.mu.Unlock()
 
 	m.wg.Go(func() {
@@ -293,6 +294,7 @@ func (m *VTLSManager) Start(parent context.Context, bindings TransportBindings) 
 func (m *VTLSManager) Close() error {
 	var closeErr error
 	m.close.Do(func() {
+		m.closedFlag.Store(true)
 		m.mu.Lock()
 		m.closed = true
 		listener := m.listener
@@ -654,9 +656,7 @@ func (m *VTLSManager) acceptOne(conn net.Conn) {
 		return
 	}
 	localHash := bindings.LocalInfo.Hash()
-	m.mu.RLock()
-	parentCtx := m.ctx
-	m.mu.RUnlock()
+	parentCtx := m.currentContext()
 	if parentCtx == nil {
 		return
 	}
@@ -1014,19 +1014,36 @@ func (m *VTLSManager) readSession(peer foundation.Hash, session *dataplanevtls.S
 }
 
 func (m *VTLSManager) handleVTLSI2NP(peer foundation.Hash, data []byte) bool {
-	message, err := decodeNTCP2I2NP(data)
-	if err != nil {
-		return false
-	}
 	bindings := m.currentBindings()
 	nowMillis := uint64(bindings.Clock.Now().UnixMilli())
-	var handleErr error
+	var (
+		message   foundation.I2NPMessage
+		err       error
+		handleErr error
+	)
 	switch {
 	case bindings.HandleI2NPFrom != nil:
+		message, err = decodeNTCP2I2NPView(data)
+		if err != nil {
+			return false
+		}
 		handleErr = bindings.HandleI2NPFrom(peer, message, nowMillis, false)
+	case bindings.HandleI2NP == nil && bindings.HandleI2NPContext != nil:
+		message, err = decodeNTCP2I2NPView(data)
+		if err != nil {
+			return false
+		}
+		handleErr = bindings.HandleI2NPContext(m.currentContext(), peer, message, nowMillis, false)
 	case bindings.HandleI2NP == nil:
+		if _, err = decodeNTCP2I2NPView(data); err != nil {
+			return false
+		}
 		handleErr = ErrVTLSSession
 	default:
+		message, err = decodeNTCP2I2NP(data)
+		if err != nil {
+			return false
+		}
 		handleErr = bindings.HandleI2NP(message, nowMillis, false)
 	}
 	if handleErr != nil && m.logger != nil {
@@ -1056,9 +1073,7 @@ func (m *VTLSManager) admitInboundPeer(peer foundation.NetworkDatabaseRouterInfo
 	if m.peers == nil || !routerInfoMatchesNetwork(peer, m.networkID) {
 		return false
 	}
-	m.mu.RLock()
-	ctx := m.ctx
-	m.mu.RUnlock()
+	ctx := m.currentContext()
 	request := PeerAdmission{Peer: peer.Hash(), RouterInfo: peer, Transport: PeerTransportVTLS, Inbound: true, RemoteAddr: remote}
 	if admitErr := runPeerAdmission(ctx, m.admitPeer, m.reporter, ingress.BoundaryVTLSHandshake, request); admitErr != nil {
 		if m.logger != nil {
@@ -1094,6 +1109,9 @@ func (m *VTLSManager) session(peer foundation.Hash) *dataplanevtls.Session {
 
 // +checklocksexclude:m.mu
 func (m *VTLSManager) currentBindings() TransportBindings {
+	if st := m.runtimeState.Load(); st != nil {
+		return st.bindings
+	}
 	m.mu.RLock()
 	bindings := m.bindings
 	m.mu.RUnlock()
@@ -1101,7 +1119,24 @@ func (m *VTLSManager) currentBindings() TransportBindings {
 }
 
 // +checklocksexclude:m.mu
+func (m *VTLSManager) currentContext() context.Context {
+	if st := m.runtimeState.Load(); st != nil {
+		return st.ctx
+	}
+	m.mu.RLock()
+	ctx := m.ctx
+	m.mu.RUnlock()
+	return ctx
+}
+
+// +checklocksexclude:m.mu
 func (m *VTLSManager) contextErr() error {
+	if m.closedFlag.Load() {
+		return ErrVTLSSession
+	}
+	if st := m.runtimeState.Load(); st != nil {
+		return st.ctx.Err()
+	}
 	m.mu.RLock()
 	ctx := m.ctx
 	m.mu.RUnlock()

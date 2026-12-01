@@ -33,6 +33,19 @@ func (a *ACKTracker) Observe(packet uint32) {
 func (a *ACKTracker) ObserveNew(packet uint32) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	return a.observeNewLocked(packet)
+}
+
+// ObserveNewUnlocked records packet without acquiring a.mu. Callers must
+// guarantee exclusive access to a (for example via an enclosing receive mutex).
+//
+// +checklocksignore
+func (a *ACKTracker) ObserveNewUnlocked(packet uint32) bool {
+	return a.observeNewLocked(packet)
+}
+
+// +checklocks:a.mu
+func (a *ACKTracker) observeNewLocked(packet uint32) bool {
 	if uint64(packet) < a.floor {
 		return false
 	}
@@ -84,6 +97,19 @@ func (a *ACKTracker) merge(index int) {
 func (a *ACKTracker) RangesInto(dst []ACKRange) []ACKRange {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	return a.rangesIntoLocked(dst)
+}
+
+// RangesIntoUnlocked copies tracked descending ACK ranges into dst without
+// acquiring a.mu. Callers must guarantee exclusive access to a.
+//
+// +checklocksignore
+func (a *ACKTracker) RangesIntoUnlocked(dst []ACKRange) []ACKRange {
+	return a.rangesIntoLocked(dst)
+}
+
+// +checklocks:a.mu
+func (a *ACKTracker) rangesIntoLocked(dst []ACKRange) []ACKRange {
 	n := min(cap(dst), a.count)
 	dst = dst[:n]
 	copy(dst, a.ranges[:n])

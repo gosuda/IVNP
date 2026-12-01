@@ -318,14 +318,35 @@ func (r *destinationPublisherRegistry) Maintain(ctx context.Context) (int, error
 	if r == nil {
 		return 0, nil
 	}
+	var inline [2]netdb.ConfirmedPublisher
+	var publishers []netdb.ConfirmedPublisher
 	r.mu.RLock()
-	publishers := make([]netdb.ConfirmedPublisher, 0, len(r.publishers))
-	for _, registration := range r.publishers {
-		publishers = append(publishers, registration.publisher)
+	n := len(r.publishers)
+	if n == 0 {
+		r.mu.RUnlock()
+		return 0, nil
+	}
+	if n <= len(inline) {
+		for i, registration := range r.publishers {
+			inline[i] = registration.publisher
+		}
+		publishers = inline[:n]
+	} else {
+		publishers = make([]netdb.ConfirmedPublisher, n)
+		for i, registration := range r.publishers {
+			publishers[i] = registration.publisher
+		}
 	}
 	r.mu.RUnlock()
-	if len(publishers) == 0 {
-		return 0, nil
+	if len(publishers) <= len(inline) {
+		var sent int
+		var result error
+		for _, publisher := range publishers {
+			count, err := publisher.Maintain(ctx)
+			sent += count
+			result = errors.Join(result, err)
+		}
+		return sent, result
 	}
 	workers := parallelism.Workers(len(publishers))
 	jobs := make(chan netdb.ConfirmedPublisher)
@@ -363,7 +384,7 @@ func (r *destinationPublisherRegistry) Maintain(ctx context.Context) (int, error
 }
 
 type destinationRuntimeFactory struct {
-	cfg                      state.ConfigurationOperating
+	cfg                      *state.ConfigurationOperating
 	database                 *netdb.Database
 	service                  *dataplane.RouterService
 	tunnels                  *dataplane.TunnelRuntime
@@ -372,13 +393,11 @@ type destinationRuntimeFactory struct {
 	creatorBudget            *tunnel.CreatorBudget
 	replySender              *router.BuildReplySender
 	transport                dataplane.TunnelSender
-	localRouter              foundation.Hash
 	staticPrivate            []byte
 	preferredPeers           []foundation.Hash
 	profiles                 *tunnel.PeerProfiles
 	eligible                 func(foundation.Hash) bool
 	connected                func(foundation.Hash) bool
-	allowUnknownTransports   bool
 	responders               *netdb.ResponderProfiles
 	now                      func() uint64
 	clockNow                 func() time.Time
@@ -395,6 +414,8 @@ type destinationRuntimeFactory struct {
 	seedRouterInfo           tunnel.RouterInfoSeeder
 	awaitControl             func(context.Context) error
 	stats                    *tunnel.BuildStatistics
+	localRouter              foundation.Hash
+	allowUnknownTransports   bool
 }
 
 type destinationRequestPath struct {
@@ -437,7 +458,7 @@ func effectiveAdvertisedBandwidth(cfg state.ConfigurationTunnel) int {
 }
 
 func (f *destinationRuntimeFactory) create(name string, local *foundation.LocalDestination, policy *state.SecureStateEncryptedLeaseSetPolicy, remotePolicies []state.SecureStateRemoteELSAuthorization, requestedCrypto []uint16, requestedTunnels *destination.TunnelPoolConfig, requestedBandwidth *destination.BandwidthLimit, dialOnly bool, routePolicy destination.RoutePolicy, attach *DestinationAttachment, onRelease func(*destinationRuntime)) (*destinationRuntime, error) {
-	createSelected := f == nil || local == nil || f.database == nil || f.service == nil || f.tunnels == nil || f.destinations == nil || f.replyKeys == nil || f.replySender == nil || f.transport == nil || f.profiles == nil || f.now == nil || f.clockNow == nil || f.garlicReceiver == nil || f.status == nil || f.buildReplies == nil || f.requests == nil
+	createSelected := f == nil || f.cfg == nil || local == nil || f.database == nil || f.service == nil || f.tunnels == nil || f.destinations == nil || f.replyKeys == nil || f.replySender == nil || f.transport == nil || f.profiles == nil || f.now == nil || f.clockNow == nil || f.garlicReceiver == nil || f.status == nil || f.buildReplies == nil || f.requests == nil
 	if !createSelected {
 		createSelected = f.publishers == nil
 	}
@@ -529,7 +550,7 @@ func (f *destinationRuntimeFactory) create(name string, local *foundation.LocalD
 			build.ReleaseSensitive()
 		}
 	}()
-	ipRestriction := tunnelIPRestriction(f.cfg)
+	ipRestriction := tunnelIPRestriction(*f.cfg)
 	inboundSource, err := tunnel.NewNetDBInboundBuildSource(tunnel.NetDBInboundBuildSourceConfig{
 		Table: f.database.Routers(), Profiles: profiles, LocalRouter: f.localRouter,
 		Hops: tunnelPolicy.Inbound.Hops, ZeroHop: tunnelPolicy.Inbound.ZeroHop,
@@ -583,8 +604,8 @@ func (f *destinationRuntimeFactory) create(name string, local *foundation.LocalD
 	}()
 	health, err := tunnel.NewHealth(tunnel.HealthConfig{
 		Runtime: f.tunnels, Pool: pool, Maintainer: maintainer, Profiles: profiles, Metrics: f.metrics, Now: f.now,
-		Timeout: healthProbeTimeout(f.cfg), MinProbeInterval: healthProbeMinInterval(f.cfg),
-		MaxPending: buildPending, FailureThreshold: healthProbeFailureThreshold(f.cfg),
+		Timeout: healthProbeTimeout(*f.cfg), MinProbeInterval: healthProbeMinInterval(*f.cfg),
+		MaxPending: buildPending, FailureThreshold: healthProbeFailureThreshold(*f.cfg),
 		ProbeBeforeActivity: f.cfg.Router.Transit,
 	})
 	if err != nil {

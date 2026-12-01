@@ -8,6 +8,8 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
+	"runtime/metrics"
 	"strings"
 	"sync"
 	"testing"
@@ -464,5 +466,161 @@ func TestLoggerValidation(t *testing.T) {
 	}
 	if _, err := NewLogger(LogConfig{Level: "trace"}); !errors.Is(err, ErrInvalidLogLevel) {
 		t.Fatalf("invalid level error = %v", err)
+	}
+}
+
+func TestTransportBytesAndLongBearerTokenAndConcurrentMetricsScrape(t *testing.T) {
+	reg := NewRegistry()
+	reg.AddTransportReceivedBytes(123)
+	reg.AddTransportSentBytes(456)
+	rx, tx := reg.TransportBytes()
+	if rx != 123 || tx != 456 {
+		t.Fatalf("TransportBytes() = (%d, %d), want (123, 456)", rx, tx)
+	}
+
+	// Verify runtime/metrics populates GC stats after a GC cycle.
+	runtime.GC()
+	reg2 := NewRegistry()
+	proc := reg2.Snapshot().Process
+	if proc.GCCyclesTotal == 0 {
+		t.Fatalf("expected GCCyclesTotal > 0 after runtime.GC(), got %+v", proc)
+	}
+
+	// Verify RequireBearer with token > 64 bytes (heap path) as well as short tokens.
+	longToken := strings.Repeat("a", 80)
+	protected := RequireBearer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}), longToken)
+	for _, auth := range []string{"Bearer " + strings.Repeat("b", 80), "Bearer " + longToken} {
+		req := httptest.NewRequest(http.MethodGet, MetricsPath, nil)
+		req.Header.Set("Authorization", auth)
+		rec := httptest.NewRecorder()
+		protected.ServeHTTP(rec, req)
+		want := http.StatusUnauthorized
+		if auth == "Bearer "+longToken {
+			want = http.StatusNoContent
+		}
+		if rec.Code != want {
+			t.Fatalf("long bearer code = %d, want %d", rec.Code, want)
+		}
+	}
+
+	// Concurrent /metrics scrapes exercising the pooled buffer.
+	h := NewHandler(reg, nil)
+	var wg sync.WaitGroup
+	for range 16 {
+		wg.Go(func() {
+			for range 16 {
+				rec := httptest.NewRecorder()
+				h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, MetricsPath, nil))
+				if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "ivnp_transport_received_bytes_total 123\n") {
+					t.Errorf("concurrent metrics scrape corrupted: code=%d len=%d", rec.Code, rec.Body.Len())
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
+}
+
+func TestProcessMetricsMallocsMatchesReadMemStats(t *testing.T) {
+	// Allocate tiny noscan objects so Go's tiny allocator increments /gc/heap/tiny/allocs:objects.
+	sink := make([]*[8]byte, 4096)
+	for i := range sink {
+		p := new([8]byte)
+		p[0] = byte(i)
+		sink[i] = p
+	}
+	defer runtime.KeepAlive(sink)
+
+	var before, after runtime.MemStats
+	beforeSamples := []metrics.Sample{
+		{Name: "/gc/heap/allocs:objects"},
+		{Name: "/gc/heap/tiny/allocs:objects"},
+	}
+	runtime.ReadMemStats(&before)
+	metrics.Read(beforeSamples)
+	snap := readProcessMetrics()
+	runtime.ReadMemStats(&after)
+
+	if snap.MallocsTotal < before.Mallocs || snap.MallocsTotal > after.Mallocs {
+		t.Fatalf("MallocsTotal = %d, want in [%d, %d] (runtime.ReadMemStats.Mallocs)", snap.MallocsTotal, before.Mallocs, after.Mallocs)
+	}
+	beforeSum := beforeSamples[0].Value.Uint64() + beforeSamples[1].Value.Uint64()
+	if snap.MallocsTotal < beforeSum {
+		t.Fatalf("MallocsTotal = %d < allocs:objects (%d) + tiny/allocs:objects (%d)", snap.MallocsTotal, beforeSamples[0].Value.Uint64(), beforeSamples[1].Value.Uint64())
+	}
+}
+
+func TestProcessSnapshotTryLockNonBlockingAndMonotonic(t *testing.T) {
+	reg := NewRegistry()
+	first := reg.Snapshot().Process
+
+	// While processSampleMu is held and the cache window is expired, Snapshot must
+	// not block and must return the cached snapshot via TryLock.
+	reg.state.processSampleMu.Lock()
+	reg.state.processSampleNano.Store(0)
+	cached := reg.Snapshot().Process
+	reg.state.processSampleMu.Unlock()
+	if cached.MallocsTotal != first.MallocsTotal || cached.AllocatedBytesTotal != first.AllocatedBytesTotal {
+		t.Fatalf("contended Snapshot returned %+v, want cached %+v", cached, first)
+	}
+
+	// Once unlocked, an expired cache refreshes monotonically.
+	sink := make([]byte, 4096)
+	sink[0] = 1
+	defer runtime.KeepAlive(sink)
+	refreshed := reg.Snapshot().Process
+	if refreshed.MallocsTotal < first.MallocsTotal || refreshed.AllocatedBytesTotal < first.AllocatedBytesTotal {
+		t.Fatalf("refreshed snapshot regressed: %+v < %+v", refreshed, first)
+	}
+	if reg.state.processSampleNano.Load() == 0 {
+		t.Fatal("processSampleNano was not updated after refresh")
+	}
+
+	// Concurrent refreshes with forced cache expirations must never regress cumulative counters.
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			prev := reg.Snapshot().Process
+			for i := range 200 {
+				if i%4 == 0 {
+					reg.state.processSampleNano.Store(0)
+				}
+				cur := reg.Snapshot().Process
+				if cur.MallocsTotal < prev.MallocsTotal ||
+					cur.AllocatedBytesTotal < prev.AllocatedBytesTotal ||
+					cur.GCCyclesTotal < prev.GCCyclesTotal {
+					t.Errorf("cumulative process counter regressed: prev=%+v cur=%+v", prev, cur)
+					return
+				}
+				prev = cur
+			}
+		})
+	}
+	wg.Wait()
+}
+
+func BenchmarkServeMetrics(b *testing.B) {
+	reg := NewRegistry()
+	reg.AddTransportReceivedBytes(123456)
+	reg.AddTransportSentBytes(654321)
+	h := NewHandler(reg, nil)
+	req := httptest.NewRequest(http.MethodGet, MetricsPath, nil)
+	b.ReportAllocs()
+	for b.Loop() {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+	}
+}
+
+func BenchmarkPrometheusText(b *testing.B) {
+	reg := NewRegistry()
+	snap := reg.Snapshot()
+	var buf []byte
+	buf = make([]byte, 0, prometheusPoolInitialCap)
+	b.ReportAllocs()
+	for b.Loop() {
+		buf = appendPrometheusText(buf[:0], snap)
 	}
 }

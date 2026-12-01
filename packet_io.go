@@ -1,7 +1,6 @@
 package ivnp
 
 import (
-	"context"
 	"errors"
 	"math"
 	"net"
@@ -13,14 +12,6 @@ import (
 	"gosuda.org/ivnp/internal/packet"
 )
 
-type packetOperation struct {
-	ctx    context.Context
-	cancel context.CancelCauseFunc
-	write  bool
-	// Guarded by packetSocket.mu.
-	timer *time.Timer
-}
-
 type packetDeadline uint8
 
 const (
@@ -29,96 +20,310 @@ const (
 	packetBothDeadlines = packetReadDeadline | packetWriteDeadline
 )
 
-// Timers are changed under the same lock as operation admission. A stale timer
-// callback rechecks the current deadline instead of cancelling an extended call.
-//
-// +checklocks:s.mu
-func (s *packetSocket) armLocked(op *packetOperation) {
-	if op.timer != nil {
-		op.timer.Stop()
-		op.timer = nil
-	}
-	deadline := s.readDeadline
-	if op.write {
-		deadline = s.writeDeadline
-	}
-	if deadline.IsZero() || op.ctx.Err() != nil {
-		return
-	}
-	if !time.Now().Before(deadline) {
-		op.cancel(os.ErrDeadlineExceeded)
-		return
-	}
-	op.timer = time.AfterFunc(time.Until(deadline), func() {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		if _, ok := s.operations[op]; ok {
-			s.armLocked(op)
+func (s *packetSocket) initDeadlines() {
+	readCtx := newSocketDeadlineContext(s, packetReadDeadline)
+	writeCtx := newSocketDeadlineContext(s, packetWriteDeadline)
+	s.mu.Lock()
+	s.readEpoch = readCtx
+	s.writeEpoch = writeCtx
+	s.mu.Unlock()
+	s.readCtx.Store(readCtx)
+	s.writeCtx.Store(writeCtx)
+}
+
+func (s *packetSocket) beginOp() error {
+	for {
+		v := s.opState.Load()
+		if v&(packetSocketClosingBit|packetSocketDrainingBit) != 0 {
+			return net.ErrClosed
 		}
-	})
+		if s.opState.CompareAndSwap(v, v+1) {
+			return nil
+		}
+	}
+}
+
+func (s *packetSocket) endOp() {
+	if s.opState.Add(-1)&(packetSocketDrainingBit|packetSocketActiveMask) == packetSocketDrainingBit {
+		close(s.opsDrained)
+	}
+}
+
+func (s *packetSocket) isClosing() bool {
+	return s.opState.Load()&(packetSocketClosingBit|packetSocketDrainingBit) != 0
+}
+
+func (s *packetSocket) markOwnerClosing() {
+	for {
+		v := s.opState.Load()
+		if v&packetSocketClosingBit != 0 {
+			return
+		}
+		if s.opState.CompareAndSwap(v, v|packetSocketClosingBit) {
+			return
+		}
+	}
+}
+
+// markDraining must be called at most once (guarded by s.closed under s.mu).
+func (s *packetSocket) markDraining() {
+	for {
+		v := s.opState.Load()
+		next := v | packetSocketClosingBit | packetSocketDrainingBit
+		if s.opState.CompareAndSwap(v, next) {
+			if next&packetSocketActiveMask == 0 {
+				close(s.opsDrained)
+			}
+			return
+		}
+	}
+}
+
+func (s *packetSocket) deadlineToNano(t time.Time) int64 {
+	if t.IsZero() {
+		return 0
+	}
+	rel := int64(t.Sub(s.baseTime))
+	if rel == 0 {
+		// 0 is reserved for "no deadline"; t == baseTime is already <= now.
+		return -1
+	}
+	return rel
+}
+
+func (s *packetSocket) deadlineFor(dir packetDeadline) (time.Time, bool) {
+	var dl int64
+	if dir == packetWriteDeadline {
+		dl = s.writeDeadlineNano.Load()
+	} else {
+		dl = s.readDeadlineNano.Load()
+	}
+	if dl == 0 {
+		return time.Time{}, false
+	}
+	return s.baseTime.Add(time.Duration(dl)), true
+}
+
+func (s *packetSocket) deadlineExpiredNow(dir packetDeadline) bool {
+	var dl int64
+	if dir == packetWriteDeadline {
+		dl = s.writeDeadlineNano.Load()
+	} else {
+		dl = s.readDeadlineNano.Load()
+	}
+	if dl == 0 {
+		return false
+	}
+	return int64(time.Since(s.baseTime)) >= dl
+}
+
+// +checklocks:s.mu
+func (s *packetSocket) expireDirectionLocked(dir packetDeadline, reason uint32) {
+	if dir == packetWriteDeadline {
+		if !s.writeEpochClosed && s.writeEpoch != nil {
+			s.writeEpoch.reason.CompareAndSwap(packetDeadlineNone, reason)
+			close(s.writeEpoch.done)
+			s.writeEpochClosed = true
+		}
+		return
+	}
+	if !s.readEpochClosed && s.readEpoch != nil {
+		s.readEpoch.reason.CompareAndSwap(packetDeadlineNone, reason)
+		close(s.readEpoch.done)
+		s.readEpochClosed = true
+	}
+}
+
+// +checklocks:s.mu
+func (s *packetSocket) stopTimersLocked() {
+	if s.readTimer != nil {
+		s.readTimer.Stop()
+	}
+	if s.writeTimer != nil {
+		s.writeTimer.Stop()
+	}
+}
+
+// +checklocks:s.mu
+func (s *packetSocket) closeContextsLocked() {
+	s.expireDirectionLocked(packetReadDeadline, packetDeadlineClosed)
+	s.expireDirectionLocked(packetWriteDeadline, packetDeadlineClosed)
+}
+
+// +checklocksexclude:s.owner.mu
+func (s *packetSocket) closeFromOwner() {
+	s.markOwnerClosing()
+	s.mu.Lock()
+	s.ownerClosed = true
+	s.closeContextsLocked()
+	s.stopTimersLocked()
+	s.mu.Unlock()
+}
+
+// +checklocks:s.mu
+func (s *packetSocket) armReadLocked(t, now time.Time) {
+	s.readDeadline = t
+	s.readDeadlineNano.Store(s.deadlineToNano(t))
+	if t.IsZero() {
+		if s.readTimer != nil {
+			s.readTimer.Stop()
+		}
+		if s.readEpochClosed {
+			fresh := newSocketDeadlineContext(s, packetReadDeadline)
+			s.readEpoch = fresh
+			s.readEpochClosed = false
+			s.readCtx.Store(fresh)
+		}
+		return
+	}
+	if !now.Before(t) {
+		if s.readTimer != nil {
+			s.readTimer.Stop()
+		}
+		s.expireDirectionLocked(packetReadDeadline, packetDeadlineExpired)
+		return
+	}
+	if s.readEpochClosed {
+		fresh := newSocketDeadlineContext(s, packetReadDeadline)
+		s.readEpoch = fresh
+		s.readEpochClosed = false
+		s.readCtx.Store(fresh)
+	}
+	delay := t.Sub(now)
+	if s.readTimer == nil {
+		s.readTimer = time.AfterFunc(delay, func() {
+			s.onDeadlineTimer(packetReadDeadline)
+		})
+	} else {
+		s.readTimer.Reset(delay)
+	}
+}
+
+// +checklocks:s.mu
+func (s *packetSocket) armWriteLocked(t, now time.Time) {
+	s.writeDeadline = t
+	s.writeDeadlineNano.Store(s.deadlineToNano(t))
+	if t.IsZero() {
+		if s.writeTimer != nil {
+			s.writeTimer.Stop()
+		}
+		if s.writeEpochClosed {
+			fresh := newSocketDeadlineContext(s, packetWriteDeadline)
+			s.writeEpoch = fresh
+			s.writeEpochClosed = false
+			s.writeCtx.Store(fresh)
+		}
+		return
+	}
+	if !now.Before(t) {
+		if s.writeTimer != nil {
+			s.writeTimer.Stop()
+		}
+		s.expireDirectionLocked(packetWriteDeadline, packetDeadlineExpired)
+		return
+	}
+	if s.writeEpochClosed {
+		fresh := newSocketDeadlineContext(s, packetWriteDeadline)
+		s.writeEpoch = fresh
+		s.writeEpochClosed = false
+		s.writeCtx.Store(fresh)
+	}
+	delay := t.Sub(now)
+	if s.writeTimer == nil {
+		s.writeTimer = time.AfterFunc(delay, func() {
+			s.onDeadlineTimer(packetWriteDeadline)
+		})
+	} else {
+		s.writeTimer.Reset(delay)
+	}
+}
+
+// Timers are rechecked under s.mu so a stale callback never cancels an
+// extended or cleared deadline.
+//
+// +checklocksexclude:s.owner.mu
+func (s *packetSocket) onDeadlineTimer(dir packetDeadline) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.ownerClosed {
+		return
+	}
+	if dir == packetWriteDeadline {
+		if s.writeEpochClosed || s.writeDeadline.IsZero() {
+			return
+		}
+		now := time.Now()
+		if now.Before(s.writeDeadline) {
+			if s.writeTimer != nil {
+				s.writeTimer.Reset(s.writeDeadline.Sub(now))
+			}
+			return
+		}
+		s.expireDirectionLocked(packetWriteDeadline, packetDeadlineExpired)
+		return
+	}
+	if s.readEpochClosed || s.readDeadline.IsZero() {
+		return
+	}
+	now := time.Now()
+	if now.Before(s.readDeadline) {
+		if s.readTimer != nil {
+			s.readTimer.Reset(s.readDeadline.Sub(now))
+		}
+		return
+	}
+	s.expireDirectionLocked(packetReadDeadline, packetDeadlineExpired)
 }
 
 // +checklocksexclude:s.owner.mu
 func (s *packetSocket) setDeadline(t time.Time, directions packetDeadline) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed || s.owner.ctx.Err() != nil {
+	if s.closed || s.ownerClosed || s.owner.ctx.Err() != nil {
 		return net.ErrClosed
 	}
+	var now time.Time
+	if !t.IsZero() {
+		now = time.Now()
+	}
 	if directions&packetReadDeadline != 0 {
-		s.readDeadline = t
+		s.armReadLocked(t, now)
 	}
 	if directions&packetWriteDeadline != 0 {
-		s.writeDeadline = t
-	}
-	for op := range s.operations {
-		direction := packetReadDeadline
-		if op.write {
-			direction = packetWriteDeadline
-		}
-		if directions&direction != 0 {
-			s.armLocked(op)
-		}
+		s.armWriteLocked(t, now)
 	}
 	return nil
 }
 
-// +checklocksexclude:s.owner.mu
-func (s *packetSocket) begin(write bool) (*packetOperation, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed || s.owner.ctx.Err() != nil {
-		return nil, net.ErrClosed
+func (s *packetSocket) checkContext(ctx *socketDeadlineContext, dir packetDeadline) error {
+	switch ctx.reason.Load() {
+	case packetDeadlineExpired:
+		return os.ErrDeadlineExceeded
+	case packetDeadlineClosed:
+		return net.ErrClosed
 	}
-	ctx, cancel := context.WithCancelCause(s.owner.ctx)
-	op := &packetOperation{ctx: ctx, cancel: cancel, write: write}
-	s.operations[op] = struct{}{}
-	s.active.Add(1)
-	s.armLocked(op)
-	return op, nil
-}
-
-// +checklocksexclude:s.owner.mu
-func (s *packetSocket) finish(op *packetOperation) {
-	s.mu.Lock()
-	delete(s.operations, op)
-	if op.timer != nil {
-		op.timer.Stop()
+	if s.isClosing() {
+		return net.ErrClosed
 	}
-	s.mu.Unlock()
-	op.cancel(context.Canceled)
-	s.active.Done()
-}
-func (s *packetSocket) operationError(op *packetOperation, err error) error {
-	if op.ctx.Err() == nil {
-		return err
-	}
-	cause := context.Cause(op.ctx)
-	if errors.Is(cause, os.ErrDeadlineExceeded) {
+	if s.deadlineExpiredNow(dir) {
 		return os.ErrDeadlineExceeded
 	}
-	return net.ErrClosed
+	return nil
 }
+
+func (s *packetSocket) operationError(ctx *socketDeadlineContext, err error) error {
+	switch ctx.reason.Load() {
+	case packetDeadlineExpired:
+		return os.ErrDeadlineExceeded
+	case packetDeadlineClosed:
+		return net.ErrClosed
+	}
+	if s.isClosing() {
+		return net.ErrClosed
+	}
+	return err
+}
+
 func (s *packetSocket) opError(op string, remote net.Addr, err error) error {
 	if err == nil {
 		return nil
@@ -133,24 +338,52 @@ func (c *PacketConn) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
 	}
 	return n, addr, err
 }
+
+// ReadFromAddr reads one datagram into p and returns the authenticated source
+// address directly without boxing Addr into a net.Addr interface.
+func (c *PacketConn) ReadFromAddr(p []byte) (int, Addr, error) {
+	n, source, _, err := c.socket.read(p)
+	if err != nil && !errors.Is(err, ErrMessageTruncated) {
+		return n, Addr{}, err
+	}
+	return n, source, err
+}
+
 func (c *UnauthPacketConn) ReadPacket(p []byte) (int, UnauthPacket, error) {
 	n, _, meta, err := c.socket.read(p)
 	return n, meta, err
 }
+
 func (s *packetSocket) read(p []byte) (n int, source Addr, meta UnauthPacket, err error) {
-	defer func() { err = s.opError("read", nil, err) }()
-	op, err := s.begin(false)
-	if err != nil {
+	defer func() {
+		if err != nil {
+			err = s.opError("read", nil, err)
+		}
+	}()
+	if err = s.beginOp(); err != nil {
 		return 0, source, meta, err
 	}
-	defer s.finish(op)
+	defer s.endOp()
+	ctx := s.readCtx.Load()
 	for {
-		if op.ctx.Err() != nil {
-			return 0, Addr{}, UnauthPacket{}, s.operationError(op, op.ctx.Err())
+		if err = s.checkContext(ctx, packetReadDeadline); err != nil {
+			return 0, Addr{}, UnauthPacket{}, err
 		}
-		message, receiveErr := s.subscription.Receive(op.ctx)
+		var (
+			message    *destination.ReceivedMessage
+			receiveErr error
+		)
+		if s.tryRecv != nil {
+			var ok bool
+			message, ok, receiveErr = s.tryRecv.TryReceive()
+			if !ok && receiveErr == nil {
+				message, receiveErr = s.subscription.Receive(ctx)
+			}
+		} else {
+			message, receiveErr = s.subscription.Receive(ctx)
+		}
 		if receiveErr != nil {
-			return 0, Addr{}, UnauthPacket{}, s.operationError(op, receiveErr)
+			return 0, Addr{}, UnauthPacket{}, s.operationError(ctx, receiveErr)
 		}
 		if message == nil {
 			continue
@@ -160,9 +393,9 @@ func (s *packetSocket) read(p []byte) (n int, source Addr, meta UnauthPacket, er
 			message.Release()
 			continue
 		}
-		if op.ctx.Err() != nil {
+		if err = s.checkContext(ctx, packetReadDeadline); err != nil {
 			message.Release()
-			return 0, Addr{}, UnauthPacket{}, s.operationError(op, op.ctx.Err())
+			return 0, Addr{}, UnauthPacket{}, err
 		}
 		n = copy(p, payload)
 		if n < len(payload) {
@@ -243,18 +476,30 @@ func (c *PacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	}
 	return c.socket.write(p, target)
 }
+
+// WriteToAddr writes one datagram to target directly without boxing Addr into
+// a net.Addr interface.
+func (c *PacketConn) WriteToAddr(p []byte, target Addr) (int, error) {
+	return c.socket.write(p, target)
+}
+
 func (c *UnauthPacketConn) WriteTo(p []byte, target Addr) (int, error) {
 	return c.socket.write(p, target)
 }
+
 func (s *packetSocket) write(p []byte, target Addr) (n int, err error) {
-	defer func() { err = s.opError("write", target, err) }()
-	op, err := s.begin(true)
-	if err != nil {
+	defer func() {
+		if err != nil {
+			err = s.opError("write", target, err)
+		}
+	}()
+	if err = s.beginOp(); err != nil {
 		return 0, err
 	}
-	defer s.finish(op)
-	if op.ctx.Err() != nil {
-		return 0, s.operationError(op, op.ctx.Err())
+	defer s.endOp()
+	ctx := s.writeCtx.Load()
+	if err = s.checkContext(ctx, packetWriteDeadline); err != nil {
+		return 0, err
 	}
 	if target.Hash == (Hash{}) || target.Port == 0 {
 		return 0, ErrAddressInvalid
@@ -268,20 +513,19 @@ func (s *packetSocket) write(p []byte, target Addr) (n int, err error) {
 	default:
 		return 0, ErrResourceLimit
 	}
-	if op.ctx.Err() != nil {
-		return 0, s.operationError(op, op.ctx.Err())
+	if err = s.checkContext(ctx, packetWriteDeadline); err != nil {
+		return 0, err
 	}
 	if target.Hash != s.local.Hash {
-		preparing, ok := s.endpoint.(destination.PreparingDestinationEndpoint)
-		if !ok {
+		if s.preparing == nil {
 			return 0, ErrUnsupportedIdentity
 		}
-		if err = preparing.PrepareDestination(op.ctx, target.Hash); err != nil {
-			return 0, s.operationError(op, err)
+		if err = s.preparing.PrepareDestination(ctx, target.Hash); err != nil {
+			return 0, s.operationError(ctx, err)
 		}
 	}
-	if op.ctx.Err() != nil {
-		return 0, s.operationError(op, op.ctx.Err())
+	if err = s.checkContext(ctx, packetWriteDeadline); err != nil {
+		return 0, err
 	}
 	frameSize := len(p) + MaxSendDatagramSize - s.maxPayload
 	storage, ok := packet.Acquire(0, frameSize)
@@ -299,24 +543,24 @@ func (s *packetSocket) write(p []byte, target Addr) (n int, err error) {
 	case 17:
 		encoded, err = s.endpoint.MarshalDatagramV1To(buffer[:], p)
 	case 19:
-		encoded, err = s.endpoint.(destination.ModernDatagramEndpoint).MarshalDatagramV2To(buffer[:], target.Hash, p)
+		encoded, err = s.modern.MarshalDatagramV2To(buffer[:], target.Hash, p)
 	case 20:
-		encoded, err = s.endpoint.(destination.ModernDatagramEndpoint).MarshalDatagramV3To(buffer[:], p)
+		encoded, err = s.modern.MarshalDatagramV3To(buffer[:], p)
 	case 18:
 		encoded = copy(buffer[:], p)
 	}
 	if err != nil {
-		return 0, s.operationError(op, err)
+		return 0, s.operationError(ctx, err)
 	}
 	if encoded < 0 || encoded > len(buffer) {
 		return 0, ErrMessageTooLarge
 	}
-	if op.ctx.Err() != nil {
-		return 0, s.operationError(op, op.ctx.Err())
+	if err = s.checkContext(ctx, packetWriteDeadline); err != nil {
+		return 0, err
 	}
-	err = s.endpoint.SendMessage(op.ctx, destination.Delivery{From: s.local.Hash, To: target.Hash, FromPort: s.local.Port, ToPort: target.Port, Protocol: s.protocol, Payload: buffer[:encoded]})
+	err = s.endpoint.SendMessage(ctx, destination.Delivery{From: s.local.Hash, To: target.Hash, FromPort: s.local.Port, ToPort: target.Port, Protocol: s.protocol, Payload: buffer[:encoded]})
 	if err != nil {
-		return 0, s.operationError(op, err)
+		return 0, s.operationError(ctx, err)
 	}
 	return len(p), nil
 }

@@ -2,11 +2,13 @@ package securestore
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"os"
 	"path/filepath"
 	"testing"
 
+	"gosuda.org/ivnp/cryptography"
 	"gosuda.org/ivnp/foundation"
 )
 
@@ -226,6 +228,15 @@ func TestSaveRejectsBoundsAndMismatchedIdentityKeys(t *testing.T) {
 	if err := store.Save(bundle); !errors.Is(err, ErrInvalidBundle) {
 		t.Fatalf("Save(overlong name) error = %v", err)
 	}
+
+	store.MaxNameBytes = DefaultMaxNameBytes
+	delete(bundle.Destinations, "long")
+	corruptLegacy := first
+	corruptLegacy.EncryptionPrivate[0] ^= 1
+	bundle.Destinations["one"] = corruptLegacy
+	if err := store.Save(bundle); !errors.Is(err, ErrInvalidBundle) {
+		t.Fatalf("Save(mismatched ElGamal private key) error = %v", err)
+	}
 }
 
 func TestLoadOrCreateRejectsOrphanedStateOrKey(t *testing.T) {
@@ -285,6 +296,188 @@ func TestLoadRejectsSwappedAndOversizeState(t *testing.T) {
 	if _, err := store.Load(); !errors.Is(err, ErrInvalidState) {
 		t.Fatalf("Load(oversize) error = %v, want invalid state", err)
 	}
+}
+
+func TestSaveAndDecodeRejectZeroElGamalPrivateKeyOnLegacyAddress(t *testing.T) {
+	store := NewMemoryStore()
+	t.Cleanup(func() { _ = store.Close() })
+
+	bundle, err := store.LoadOrCreate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(bundle.ReleaseSensitive)
+
+	legacy, err := foundation.GenerateLocalAddress()
+	if err != nil {
+		t.Fatal(err)
+	}
+	bundle.Destinations["legacy"] = legacy
+
+	encoded, err := store.encodeBundle(bundle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clear(encoded)
+
+	// Zeroing EncryptionPrivate on a legacy LocalAddress must fail Save.
+	zeroLegacy := legacy
+	zeroLegacy.EncryptionPrivate = cryptography.ElGamalPrivateKey{}
+	bundle.Destinations["legacy"] = zeroLegacy
+	if err := store.Save(bundle); !errors.Is(err, ErrInvalidBundle) {
+		t.Fatalf("Save(zero ElGamalPrivateKey) = %v, want ErrInvalidBundle", err)
+	}
+
+	// Zeroing the serialized 256-byte ElGamalPrivateKey in encoded state must fail decodeBundle.
+	idx := bytes.Index(encoded, legacy.EncryptionPrivate[:])
+	if idx < 0 {
+		t.Fatal("encoded bundle does not contain legacy ElGamalPrivateKey")
+	}
+	tampered := append([]byte(nil), encoded...)
+	defer clear(tampered)
+	clear(tampered[idx : idx+cryptography.ElGamalPrivateKeySize])
+	if _, err := store.decodeBundle(tampered); !errors.Is(err, ErrInvalidState) {
+		t.Fatalf("decodeBundle(zero ElGamalPrivateKey) = %v, want ErrInvalidState", err)
+	}
+}
+
+func TestDecodeBundleRejectsTruncatedDestinationAddressPolicies(t *testing.T) {
+	store := NewMemoryStore()
+	t.Cleanup(func() { _ = store.Close() })
+
+	bundle, err := store.LoadOrCreate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(bundle.ReleaseSensitive)
+
+	legacy, err := foundation.GenerateLocalAddress()
+	if err != nil {
+		t.Fatal(err)
+	}
+	bundle.Destinations["app"] = legacy
+	// Drop Veil keys so the DestinationAddressPolicies section sits directly at the tail.
+	bundle.VTLSStaticPrivate = nil
+	bundle.VQUICStaticPrivate = nil
+
+	base, err := store.encodeBundle(bundle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clear(base)
+
+	// Strip the trailing 2-byte addressPolicyCount (0) and append a truncated entry:
+	// addressPolicyCount=1, nameLen=3, name="app", followed by 0 or 1 bytes (missing 2-byte count).
+	prefix := base[:len(base)-2]
+	for _, trailing := range [][]byte{{}, {0x00}} {
+		truncated := make([]byte, 0, len(prefix)+2+1+len("app")+len(trailing))
+		truncated = append(truncated, prefix...)
+		truncated = binary.BigEndian.AppendUint16(truncated, 1)
+		truncated = append(truncated, byte(len("app")))
+		truncated = append(truncated, "app"...)
+		truncated = append(truncated, trailing...)
+		if _, err := store.decodeBundle(truncated); !errors.Is(err, ErrInvalidState) {
+			t.Fatalf("decodeBundle(truncated address policy, trailing=%d) = %v, want ErrInvalidState", len(trailing), err)
+		}
+		clear(truncated)
+	}
+}
+
+func TestEncodeBundlePreallocatesExactCapacity(t *testing.T) {
+	store := NewMemoryStore()
+	t.Cleanup(func() { _ = store.Close() })
+
+	bundle, err := store.LoadOrCreate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(bundle.ReleaseSensitive)
+
+	legacy, err := foundation.GenerateLocalAddress()
+	if err != nil {
+		t.Fatal(err)
+	}
+	modern, err := foundation.GenerateLocalDestination()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(modern.ReleaseSensitive)
+	modernPrivate := make([]byte, modern.PrivateEncodedLen())
+	if _, err := modern.MarshalPrivateTo(modernPrivate); err != nil {
+		t.Fatal(err)
+	}
+	defer clear(modernPrivate)
+
+	remote, err := foundation.GenerateLocalAddress()
+	if err != nil {
+		t.Fatal(err)
+	}
+	remoteID, err := remote.Identity()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	bundle.Destinations["legacy"] = legacy
+	bundle.DestinationPrivate["modern"] = modernPrivate
+	bundle.EncryptedLeaseSetPolicies["modern"] = EncryptedLeaseSetPolicy{
+		Secret:     []byte("secret"),
+		PSKClients: [][32]byte{{1}},
+	}
+	bundle.DestinationAddressPolicies["modern"] = []RemoteELSAuthorization{{
+		Identity: append([]byte(nil), remoteID.Bytes()...),
+		Secret:   []byte("remote-secret"),
+		Kind:     RemoteELSAuthorizationPSK,
+		PSK:      [32]byte{2},
+	}}
+
+	assertExactCapacity := func(name string, b Bundle) {
+		t.Helper()
+		store.MaxStateBytes = DefaultMaxStateBytes
+		encoded, encErr := store.encodeBundle(b)
+		if encErr != nil {
+			t.Fatalf("%s: encodeBundle() = %v", name, encErr)
+		}
+		exactLen := len(encoded)
+		wantCap := cap(make([]byte, 0, exactLen))
+		gotCap := cap(encoded)
+		clear(encoded)
+		if gotCap != wantCap {
+			t.Fatalf("%s: cap(encoded) = %d, want %d for len %d (growslice occurred)", name, gotCap, wantCap, exactLen)
+		}
+
+		// MaxStateBytes == exactLen must succeed, exactLen - 1 must fail.
+		store.MaxStateBytes = exactLen - 1
+		if _, encErr := store.encodeBundle(b); !errors.Is(encErr, ErrInvalidBundle) {
+			t.Fatalf("%s: encodeBundle with MaxStateBytes=%d = %v, want ErrInvalidBundle", name, exactLen-1, encErr)
+		}
+		store.MaxStateBytes = exactLen
+		exactEncoded, encErr := store.encodeBundle(b)
+		if encErr != nil {
+			t.Fatalf("%s: encodeBundle with MaxStateBytes=%d = %v", name, exactLen, encErr)
+		}
+		clear(exactEncoded)
+		store.MaxStateBytes = DefaultMaxStateBytes
+	}
+
+	assertExactCapacity("populated_with_veil", bundle)
+
+	// Pad secret so len(encoded) lands 4 bytes past a power-of-two Go size class (4096 + 4 = 4100),
+	// where a 4-byte under-allocation would force growslice from 4096 to 8192.
+	encodedNow, err := store.encodeBundle(bundle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	curLen := len(encodedNow)
+	clear(encodedNow)
+	targetLen := 4100
+	if curLen >= targetLen {
+		targetLen = 8196
+	}
+	pad := targetLen - curLen
+	policy := bundle.EncryptedLeaseSetPolicies["modern"]
+	policy.Secret = append(policy.Secret, make([]byte, pad)...)
+	bundle.EncryptedLeaseSetPolicies["modern"] = policy
+	assertExactCapacity("size_class_boundary_plus_4", bundle)
 }
 
 func testStore(t *testing.T) *Store {

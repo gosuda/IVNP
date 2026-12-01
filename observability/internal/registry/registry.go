@@ -1,12 +1,48 @@
 package registry
 
 import (
+	"math"
 	"runtime"
+	"runtime/metrics"
+	"sync"
 	"sync/atomic"
 	"time"
+
+	"gosuda.org/ivnp/internal/parallelism"
 )
 
 const processStatsCacheWindowNano = int64(250 * time.Millisecond)
+
+const (
+	processMetricHeapObjectsBytes = iota
+	processMetricHeapUnusedBytes
+	processMetricHeapObjects
+	processMetricAllocsBytes
+	processMetricAllocsObjects
+	processMetricTinyAllocsObjects
+	processMetricGCCycles
+	processMetricGCPauses
+	processMetricCount
+)
+
+type processMetricsSampler struct {
+	mu sync.Mutex
+	// +checklocks:mu
+	samples [processMetricCount]metrics.Sample
+}
+
+var globalProcessMetrics = processMetricsSampler{
+	samples: [processMetricCount]metrics.Sample{
+		processMetricHeapObjectsBytes:  {Name: "/memory/classes/heap/objects:bytes"},
+		processMetricHeapUnusedBytes:   {Name: "/memory/classes/heap/unused:bytes"},
+		processMetricHeapObjects:       {Name: "/gc/heap/objects:objects"},
+		processMetricAllocsBytes:       {Name: "/gc/heap/allocs:bytes"},
+		processMetricAllocsObjects:     {Name: "/gc/heap/allocs:objects"},
+		processMetricTinyAllocsObjects: {Name: "/gc/heap/tiny/allocs:objects"},
+		processMetricGCCycles:          {Name: "/gc/cycles/total:gc-cycles"},
+		processMetricGCPauses:          {Name: "/sched/pauses/total/gc:seconds"},
+	},
+}
 
 // Registry holds node-wide operational metrics tracked via atomic counters and gauges.
 type Registry struct{ state *registryState }
@@ -26,44 +62,60 @@ const (
 )
 
 type registryState struct {
-	lifecycle         lifecycleMetrics
-	reseed            reseedMetrics
-	transport         transportMetrics
-	netdb             netdbMetrics
-	tunnel            tunnelMetrics
-	admission         admissionMetrics
-	proxy             proxyMetrics
-	control           controlMetrics
-	bootstrap         bootstrapMetrics
-	publication       publicationMetrics
-	sam               samMetrics
-	garlic            garlicMetrics
-	ssu2              ssu2Metrics
-	streaming         streamingMetrics
-	route             routeMetrics
-	processSampleNano atomic.Int64
+	// Pointer-bearing field at offset 0 keeps GC pointer scan span at 8 bytes.
 	processSample     atomic.Pointer[ProcessSnapshot]
+	processSampleNano atomic.Int64
+	processSampleMu   sync.Mutex
+
+	lifecycle   lifecycleMetrics
+	reseed      reseedMetrics
+	netdb       netdbMetrics
+	admission   admissionMetrics
+	proxy       proxyMetrics
+	control     controlMetrics
+	bootstrap   bootstrapMetrics
+	publication publicationMetrics
+	sam         samMetrics
+	route       routeMetrics
+
+	_         parallelism.CacheLinePad
+	transport transportMetrics
+	_         parallelism.CacheLinePad
+	tunnel    tunnelMetrics
+	_         parallelism.CacheLinePad
+	garlic    garlicMetrics
+	_         parallelism.CacheLinePad
+	ssu2      ssu2Metrics
+	_         parallelism.CacheLinePad
+	streaming streamingMetrics
+	_         parallelism.CacheLinePad
 }
 
 type lifecycleMetrics struct{ starts, stops, failures, running, draining, ingressPanics atomic.Uint64 }
 type reseedMetrics struct{ attempts, successes, failures, bytes, sources atomic.Uint64 }
 type transportMetrics struct {
-	connections, disconnections, handshakeFailures, receivedBytes, sentBytes atomic.Uint64
+	connections, disconnections, handshakeFailures                           atomic.Uint64
 	ntcp2Sessions, ssu2Sessions                                              atomic.Uint64
 	raceAttempts, ssu2RaceWins, ntcp2RaceWins, sessionReuses, ssu2Promotions atomic.Uint64
+	_                                                                        parallelism.CacheLinePad
+	receivedBytes                                                            atomic.Uint64
+	_                                                                        parallelism.CacheLinePad
+	sentBytes                                                                atomic.Uint64
 }
 type netdbMetrics struct{ lookups, lookupFailures, stores, storeFailures, routers, floodfills atomic.Uint64 }
 type tunnelMetrics struct {
 	builds, buildSuccesses, buildFailures, active             atomic.Uint64
 	exploratoryInbound, exploratoryOutbound                   atomic.Uint64
 	clientInbound, clientOutbound                             atomic.Uint64
-	participatingActive, participatingForwarded               atomic.Uint64
+	participatingActive                                       atomic.Uint64
 	exploratoryInboundSuccesses, exploratoryOutboundSuccesses atomic.Uint64
 	clientInboundSuccesses, clientOutboundSuccesses           atomic.Uint64
 	exploratoryInboundTimeouts, exploratoryOutboundTimeouts   atomic.Uint64
 	clientInboundTimeouts, clientOutboundTimeouts             atomic.Uint64
 	probeSent, probeSuccess, probeTimeout                     atomic.Uint64
 	probeRTTSamples, probeRTTMicrosEWMA                       atomic.Uint64
+	_                                                         parallelism.CacheLinePad
+	participatingForwarded                                    atomic.Uint64
 }
 type admissionMetrics struct{ allowed, rejected, inFlight atomic.Uint64 }
 type proxyMetrics struct{ requests, failures, active atomic.Uint64 }
@@ -75,21 +127,29 @@ type publicationMetrics struct {
 	attempts, sendFailures, timeouts        atomic.Uint64
 }
 type garlicMetrics struct {
-	newSessionSent, newSessionReceived           atomic.Uint64
-	existingSessionSent, existingSessionReceived atomic.Uint64
-	dhStepsSent, dhStepsReceived                 atomic.Uint64
-	tunnelClovesForwarded                        atomic.Uint64
+	newSessionSent, existingSessionSent, dhStepsSent             atomic.Uint64
+	_                                                            parallelism.CacheLinePad
+	newSessionReceived, existingSessionReceived, dhStepsReceived atomic.Uint64
+	tunnelClovesForwarded                                        atomic.Uint64
 }
 type ssu2Metrics struct {
-	vectorIOEnabled, kernelDropAccounting                         atomic.Uint64
-	received, enqueued, processed, receiveQueueDrops, kernelDrops atomic.Uint64
-	sendEnqueued, sent, sendFailed, sendQueueDrops                atomic.Uint64
-	receiveMultiBatches, sendMultiBatches                         atomic.Uint64
-	ingressQueueDepth, egressQueueDepth                           atomic.Uint64
-	dispatchDrops                                                 atomic.Uint64
+	vectorIOEnabled, kernelDropAccounting                                   atomic.Uint64
+	_                                                                       parallelism.CacheLinePad
+	received, enqueued, receiveQueueDrops, kernelDrops, receiveMultiBatches atomic.Uint64
+	_                                                                       parallelism.CacheLinePad
+	processed, dispatchDrops                                                atomic.Uint64
+	_                                                                       parallelism.CacheLinePad
+	ingressQueueDepth                                                       atomic.Uint64
+	_                                                                       parallelism.CacheLinePad
+	sendEnqueued, sendQueueDrops                                            atomic.Uint64
+	_                                                                       parallelism.CacheLinePad
+	sent, sendFailed, sendMultiBatches                                      atomic.Uint64
+	_                                                                       parallelism.CacheLinePad
+	egressQueueDepth                                                        atomic.Uint64
 }
 type streamingMetrics struct {
 	packetsSent, packetsRetransmitted atomic.Uint64
+	_                                 parallelism.CacheLinePad
 	rttSamples, rttMicrosEWMA         atomic.Uint64
 }
 type routeMetrics struct {
@@ -181,30 +241,130 @@ func (r *Registry) metrics() *registryState {
 	return r.state
 }
 
+func readProcessMetrics() ProcessSnapshot {
+	globalProcessMetrics.mu.Lock()
+	defer globalProcessMetrics.mu.Unlock()
+	samples := globalProcessMetrics.samples[:]
+	metrics.Read(samples)
+	var sample ProcessSnapshot
+	sample.Goroutines = uint64(runtime.NumGoroutine())
+	if v := samples[processMetricHeapObjectsBytes].Value; v.Kind() == metrics.KindUint64 {
+		sample.HeapInuseBytes += v.Uint64()
+	}
+	if v := samples[processMetricHeapUnusedBytes].Value; v.Kind() == metrics.KindUint64 {
+		sample.HeapInuseBytes += v.Uint64()
+	}
+	if v := samples[processMetricHeapObjects].Value; v.Kind() == metrics.KindUint64 {
+		sample.HeapObjects = v.Uint64()
+	}
+	if v := samples[processMetricAllocsBytes].Value; v.Kind() == metrics.KindUint64 {
+		sample.AllocatedBytesTotal = v.Uint64()
+	}
+	if v := samples[processMetricAllocsObjects].Value; v.Kind() == metrics.KindUint64 {
+		sample.MallocsTotal += v.Uint64()
+	}
+	if v := samples[processMetricTinyAllocsObjects].Value; v.Kind() == metrics.KindUint64 {
+		sample.MallocsTotal += v.Uint64()
+	}
+	if v := samples[processMetricGCCycles].Value; v.Kind() == metrics.KindUint64 {
+		sample.GCCyclesTotal = v.Uint64()
+	}
+	if v := samples[processMetricGCPauses].Value; v.Kind() == metrics.KindFloat64Histogram {
+		sample.GCPauseNanosecondsTotal = histogramSumNanos(v.Float64Histogram())
+	}
+	return sample
+}
+
+func histogramSumNanos(h *metrics.Float64Histogram) uint64 {
+	if h == nil || len(h.Buckets) < len(h.Counts)+1 {
+		return 0
+	}
+	var totalSeconds float64
+	for i, count := range h.Counts {
+		if count == 0 {
+			continue
+		}
+		lo := h.Buckets[i]
+		hi := h.Buckets[i+1]
+		if math.IsInf(lo, -1) {
+			continue
+		}
+		var rep float64
+		if math.IsInf(hi, 1) {
+			rep = lo
+		} else {
+			rep = 0.5 * (lo + hi)
+		}
+		if rep > 0 {
+			totalSeconds += float64(count) * rep
+		}
+	}
+	if totalSeconds <= 0 {
+		return 0
+	}
+	return uint64(totalSeconds * 1e9)
+}
+
+func withinProcessStatsWindow(now, last int64) bool {
+	diff := now - last
+	return diff < processStatsCacheWindowNano && diff > -processStatsCacheWindowNano
+}
+
 func processSnapshot(s *registryState) ProcessSnapshot {
 	now := time.Now().UnixNano()
-	last := s.processSampleNano.Load()
-	cached := s.processSample.Load()
-	if cached != nil && now-last < processStatsCacheWindowNano {
+	if cached := s.processSample.Load(); cached != nil {
+		if withinProcessStatsWindow(now, s.processSampleNano.Load()) {
+			sample := *cached
+			sample.Goroutines = uint64(runtime.NumGoroutine())
+			return sample
+		}
+		return tryRefreshProcessSnapshot(s, cached)
+	}
+	s.processSampleMu.Lock()
+	defer s.processSampleMu.Unlock()
+	if cached := s.processSample.Load(); cached != nil {
 		sample := *cached
 		sample.Goroutines = uint64(runtime.NumGoroutine())
 		return sample
 	}
-	if cached == nil || s.processSampleNano.CompareAndSwap(last, now) {
-		var memory runtime.MemStats
-		runtime.ReadMemStats(&memory)
-		sample := ProcessSnapshot{
-			Goroutines: uint64(runtime.NumGoroutine()), HeapInuseBytes: memory.HeapInuse, HeapObjects: memory.HeapObjects,
-			AllocatedBytesTotal: memory.TotalAlloc, MallocsTotal: memory.Mallocs,
-			GCCyclesTotal: uint64(memory.NumGC), GCPauseNanosecondsTotal: memory.PauseTotalNs,
-		}
-		s.processSample.Store(&sample)
-		s.processSampleNano.Store(now)
+	sample := readProcessMetrics()
+	s.processSampleNano.Store(time.Now().UnixNano())
+	s.processSample.Store(&sample)
+	return sample
+}
+
+func tryRefreshProcessSnapshot(s *registryState, cached *ProcessSnapshot) ProcessSnapshot {
+	if !s.processSampleMu.TryLock() {
+		sample := *cached
+		sample.Goroutines = uint64(runtime.NumGoroutine())
 		return sample
 	}
-	sample := *cached
-	sample.Goroutines = uint64(runtime.NumGoroutine())
+	defer s.processSampleMu.Unlock()       // +checklocksignore
+	return refreshProcessSnapshotLocked(s) // +checklocksignore
+}
+
+// +checklocks:s.processSampleMu
+func refreshProcessSnapshotLocked(s *registryState) ProcessSnapshot {
+	if withinProcessStatsWindow(time.Now().UnixNano(), s.processSampleNano.Load()) {
+		if cached := s.processSample.Load(); cached != nil {
+			sample := *cached
+			sample.Goroutines = uint64(runtime.NumGoroutine())
+			return sample
+		}
+	}
+	sample := readProcessMetrics()
+	s.processSample.Store(&sample)
+	s.processSampleNano.Store(time.Now().UnixNano())
 	return sample
+}
+
+// TransportBytes returns received and sent transport byte counters without sampling process memory.
+func (r *Registry) TransportBytes() (received, sent uint64) {
+	s := r.metrics()
+	if s == nil {
+		return 0, 0
+	}
+	return s.transport.receivedBytes.Load(), s.transport.sentBytes.Load()
 }
 
 func (r *Registry) Snapshot() Snapshot {

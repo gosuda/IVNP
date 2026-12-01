@@ -104,11 +104,7 @@ func NewPairedPoolMaintainer(config PairedPoolMaintainerConfig) (*PairedPoolMain
 	if newPairedPoolMaintainerRejected {
 		return nil, ErrPairedMaintenanceConfig
 	}
-	config.Pool.mu.Lock()
-	config.Pool.outboundTarget = config.OutboundTarget
-	config.Pool.renewBefore = config.RenewBefore
-	config.Pool.activeOutbound = make(map[uint32]struct{}, config.OutboundTarget)
-	config.Pool.mu.Unlock()
+	config.Pool.configureOutboundPromotion(config.OutboundTarget, config.RenewBefore)
 	lifecycle, cancel := context.WithCancel(context.Background())
 	bootstrapLimit := config.BootstrapParallelLimit
 	if bootstrapLimit <= 0 {

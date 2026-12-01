@@ -5,8 +5,8 @@ import (
 	"context"
 	"fmt"
 	"net"
-	"reflect"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"gosuda.org/ivnp/controlplane/internal/netdb"
@@ -20,15 +20,23 @@ const (
 	replyRouterInfoSeedLifetime    = uint64(5 * time.Minute / time.Millisecond)
 )
 
+type replyRouterInfoPayloadKey struct {
+	router    foundation.Hash
+	published uint64
+	wireLen   uint32
+}
+
 type replyRouterInfoPayload struct {
 	wire []byte
+	raw  []byte
+	id   uint64
 	used uint64
 }
 
 type replyRouterInfoSeedKey struct {
-	endpoint foundation.Hash
-	snapshot foundation.Hash
-	session  dataplane.RouterSessionSender
+	session    dataplane.RouterSessionSender
+	endpoint   foundation.Hash
+	snapshotID uint64
 }
 
 type replyRouterInfoSeed struct {
@@ -43,15 +51,19 @@ type localRouterInfoSnapshotter interface {
 
 type replyRouterInfoSeeds struct {
 	local localRouterInfoSnapshotter
-	mu    sync.Mutex
+	// +checklocks:mu
+	payloads map[replyRouterInfoPayloadKey]replyRouterInfoPayload
+	// +checklocks:mu
+	seeds map[replyRouterInfoSeedKey]replyRouterInfoSeed
+
+	mu sync.Mutex
 	// +checklocks:mu
 	sequence uint64
 	// +checklocks:mu
-	payloads map[foundation.Hash]replyRouterInfoPayload
+	nextPayloadID uint64
 	// +checklocks:mu
-	seeds map[replyRouterInfoSeedKey]*replyRouterInfoSeed
-	// +checklocks:mu
-	nextSweep uint64
+	nextSweep  uint64
+	closedFlag atomic.Bool
 	// +checklocks:mu
 	closed bool
 }
@@ -60,30 +72,49 @@ type replyRouterInfoSessionPreparer interface {
 	PrepareSession(context.Context, foundation.Hash) (dataplane.RouterSessionSender, error)
 }
 
+func isComparableSession(session dataplane.RouterSessionSender) (comparable bool) {
+	if session == nil {
+		return false
+	}
+	defer func() {
+		if recover() != nil {
+			comparable = false
+		}
+	}()
+	a, b := session, session
+	return a == b
+}
+
+func sameRouterInfoBytes(a, b []byte) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	if len(a) == 0 {
+		return true
+	}
+	return &a[0] == &b[0] || bytes.Equal(a, b)
+}
+
 // close releases cached handles and wakes waiters. Transport owners drain active
 // sends separately; their borrowed payloads must remain intact until completion.
 func (s *replyRouterInfoSeeds) close() {
+	s.closedFlag.Store(true)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.closed = true
 	for _, entry := range s.seeds {
 		if entry.done != nil {
 			close(entry.done)
-			entry.done = nil
 		}
 	}
 	s.seeds = nil
 	s.payloads = nil
 }
 
-func (s *replyRouterInfoSeeds) expire(now uint64) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed {
-		return net.ErrClosed
-	}
+// +checklocks:s.mu
+func (s *replyRouterInfoSeeds) expireLocked(now uint64) {
 	if now < s.nextSweep {
-		return nil
+		return
 	}
 	for key, entry := range s.seeds {
 		if entry.done == nil && (now < entry.sent || now-entry.sent >= replyRouterInfoSeedLifetime) {
@@ -91,7 +122,58 @@ func (s *replyRouterInfoSeeds) expire(now uint64) error {
 		}
 	}
 	s.nextSweep = now + 60_000
-	return nil
+}
+
+// +checklocks:s.mu
+func (s *replyRouterInfoSeeds) payloadLookupLocked(router foundation.Hash, info foundation.NetworkDatabaseRouterInfo) (uint64, []byte, bool) {
+	raw := info.Bytes()
+	key := replyRouterInfoPayloadKey{router: router, published: info.Published, wireLen: uint32(len(raw))}
+	entry, ok := s.payloads[key]
+	if !ok || !sameRouterInfoBytes(entry.raw, raw) {
+		return 0, nil, false
+	}
+	if entry.used != s.sequence {
+		s.sequence++
+		entry.used = s.sequence
+		s.payloads[key] = entry
+	}
+	return entry.id, entry.wire, true
+}
+
+// +checklocks:s.mu
+func (s *replyRouterInfoSeeds) storePayloadLocked(router foundation.Hash, info foundation.NetworkDatabaseRouterInfo, wire []byte) (uint64, []byte) {
+	if id, existing, ok := s.payloadLookupLocked(router, info); ok {
+		return id, existing
+	}
+	raw := info.Bytes()
+	key := replyRouterInfoPayloadKey{router: router, published: info.Published, wireLen: uint32(len(raw))}
+	if s.payloads == nil {
+		s.payloads = make(map[replyRouterInfoPayloadKey]replyRouterInfoPayload)
+	}
+	if _, exists := s.payloads[key]; !exists && len(s.payloads) >= replyRouterInfoPayloadCapacity {
+		var oldest replyRouterInfoPayloadKey
+		used := s.sequence + 1
+		for candidate, value := range s.payloads {
+			if value.used < used {
+				oldest, used = candidate, value.used
+			}
+		}
+		delete(s.payloads, oldest)
+	}
+	s.sequence++
+	s.nextPayloadID++
+	id := s.nextPayloadID
+	s.payloads[key] = replyRouterInfoPayload{wire: wire, raw: raw, id: id, used: s.sequence}
+	return id, wire
+}
+
+func encodeReplyRouterInfo(router foundation.Hash, info foundation.NetworkDatabaseRouterInfo) ([]byte, error) {
+	// Table admission verifies signatures; the cache only owns the encoding.
+	compressed, err := foundation.NetworkDatabaseCompressRouterInfo(info.Bytes())
+	if err != nil {
+		return nil, err
+	}
+	return foundation.NetworkDatabaseMarshalDatabaseStore(router, foundation.I2NPStoreRouterInfo, compressed, 0, foundation.Hash{}, 0)
 }
 
 func (s *replyRouterInfoSeeds) seed(ctx context.Context, database *netdb.Database, sender dataplane.TunnelSender, now func() uint64, endpoint, replyRouter foundation.Hash) error {
@@ -99,9 +181,10 @@ func (s *replyRouterInfoSeeds) seed(ctx context.Context, database *netdb.Databas
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := s.expire(now()); err != nil {
-			return err
+		if s.closedFlag.Load() {
+			return net.ErrClosed
 		}
+		current := now()
 		var session dataplane.RouterSessionSender
 		if preparer, ok := sender.(replyRouterInfoSessionPreparer); ok {
 			var err error
@@ -123,27 +206,40 @@ func (s *replyRouterInfoSeeds) seed(ctx context.Context, database *netdb.Databas
 			}
 			info = ref.Info
 		}
-		if err := netdb.RouterInfoFresh(info, now()); err != nil {
-			return err
-		}
-		snapshot, payload, err := s.payload(info)
-		if err != nil {
+		if err := netdb.RouterInfoFresh(info, current); err != nil {
 			return err
 		}
 		// Native handles contain the exact manager and session pointers. Unknown
 		// handle representations cannot safely promise session-scoped suppression.
-		if session == nil || !reflect.ValueOf(session).Comparable() {
-			return sendReplyRouterInfo(ctx, sender, session, endpoint, payload, now)
-		}
-		key := replyRouterInfoSeedKey{endpoint: endpoint, snapshot: snapshot, session: session}
+		comparable := isComparableSession(session)
+
 		s.mu.Lock()
 		if s.closed {
 			s.mu.Unlock()
 			return net.ErrClosed
 		}
-		current := now()
-		entry := s.seeds[key]
-		if entry != nil && entry.done != nil {
+		s.expireLocked(current)
+		snapshotID, payload, hit := s.payloadLookupLocked(replyRouter, info)
+		if !hit {
+			s.mu.Unlock()
+			encoded, err := encodeReplyRouterInfo(replyRouter, info)
+			if err != nil {
+				return err
+			}
+			s.mu.Lock()
+			if s.closed {
+				s.mu.Unlock()
+				return net.ErrClosed
+			}
+			snapshotID, payload = s.storePayloadLocked(replyRouter, info, encoded)
+		}
+		if !comparable {
+			s.mu.Unlock()
+			return sendReplyRouterInfo(ctx, sender, session, endpoint, payload, now)
+		}
+		key := replyRouterInfoSeedKey{session: session, endpoint: endpoint, snapshotID: snapshotID}
+		entry, exists := s.seeds[key]
+		if exists && entry.done != nil {
 			done := entry.done
 			s.mu.Unlock()
 			select {
@@ -153,32 +249,33 @@ func (s *replyRouterInfoSeeds) seed(ctx context.Context, database *netdb.Databas
 				continue // Reacquire the current snapshot and transport session.
 			}
 		}
-		if entry != nil && current >= entry.sent && current-entry.sent < replyRouterInfoSeedLifetime {
+		if exists && current >= entry.sent && current-entry.sent < replyRouterInfoSeedLifetime {
 			s.mu.Unlock()
 			return ctx.Err()
 		}
 		if s.seeds == nil {
-			s.seeds = make(map[replyRouterInfoSeedKey]*replyRouterInfoSeed)
+			s.seeds = make(map[replyRouterInfoSeedKey]replyRouterInfoSeed)
 		}
-		if entry == nil && len(s.seeds) >= replyRouterInfoSeedCapacity {
+		if !exists && len(s.seeds) >= replyRouterInfoSeedCapacity {
 			var oldestKey replyRouterInfoSeedKey
-			var oldest *replyRouterInfoSeed
+			var oldestSent uint64
+			hasOldest := false
 			for candidate, value := range s.seeds {
-				if value.done == nil && (oldest == nil || value.sent < oldest.sent) {
-					oldestKey, oldest = candidate, value
+				if value.done == nil && (!hasOldest || value.sent < oldestSent) {
+					oldestKey, oldestSent, hasOldest = candidate, value.sent, true
 				}
 			}
-			if oldest == nil {
+			if !hasOldest {
 				s.mu.Unlock()
 				return sendReplyRouterInfo(ctx, sender, session, endpoint, payload, now)
 			}
 			delete(s.seeds, oldestKey)
 		}
-		entry = &replyRouterInfoSeed{done: make(chan struct{})}
-		s.seeds[key] = entry
+		done := make(chan struct{})
+		s.seeds[key] = replyRouterInfoSeed{done: done}
 		s.mu.Unlock()
 
-		err = sendReplyRouterInfo(ctx, sender, session, endpoint, payload, now)
+		err := sendReplyRouterInfo(ctx, sender, session, endpoint, payload, now)
 		s.mu.Lock()
 		if s.closed {
 			s.mu.Unlock()
@@ -190,52 +287,38 @@ func (s *replyRouterInfoSeeds) seed(ctx context.Context, database *netdb.Databas
 		if err != nil {
 			delete(s.seeds, key)
 		} else {
-			entry.sent = now()
+			s.seeds[key] = replyRouterInfoSeed{sent: now()}
 		}
-		close(entry.done)
-		entry.done = nil
+		close(done)
 		s.mu.Unlock()
 		return err
 	}
 }
 
-func (s *replyRouterInfoSeeds) payload(info foundation.NetworkDatabaseRouterInfo) (foundation.Hash, []byte, error) {
-	snapshot := foundation.Sum(info.Bytes())
+func (s *replyRouterInfoSeeds) payload(info foundation.NetworkDatabaseRouterInfo) (uint64, []byte, error) {
+	routerHash := info.Hash()
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return 0, nil, net.ErrClosed
+	}
+	if id, wire, ok := s.payloadLookupLocked(routerHash, info); ok {
+		s.mu.Unlock()
+		return id, wire, nil
+	}
+	s.mu.Unlock()
+
+	encoded, err := encodeReplyRouterInfo(routerHash, info)
+	if err != nil {
+		return 0, nil, err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
-		return snapshot, nil, net.ErrClosed
+		return 0, nil, net.ErrClosed
 	}
-	s.sequence++
-	if payload, ok := s.payloads[snapshot]; ok {
-		payload.used = s.sequence
-		s.payloads[snapshot] = payload
-		return snapshot, payload.wire, nil
-	}
-	// Table admission verifies signatures; the cache only owns the encoding.
-	compressed, err := foundation.NetworkDatabaseCompressRouterInfo(info.Bytes())
-	if err != nil {
-		return snapshot, nil, err
-	}
-	payload, err := foundation.NetworkDatabaseMarshalDatabaseStore(info.Hash(), foundation.I2NPStoreRouterInfo, compressed, 0, foundation.Hash{}, 0)
-	if err != nil {
-		return snapshot, nil, err
-	}
-	if s.payloads == nil {
-		s.payloads = make(map[foundation.Hash]replyRouterInfoPayload)
-	}
-	if len(s.payloads) >= replyRouterInfoPayloadCapacity {
-		var oldest foundation.Hash
-		used := s.sequence
-		for key, value := range s.payloads {
-			if value.used < used {
-				oldest, used = key, value.used
-			}
-		}
-		delete(s.payloads, oldest)
-	}
-	s.payloads[snapshot] = replyRouterInfoPayload{wire: payload, used: s.sequence}
-	return snapshot, payload, nil
+	id, wire := s.storePayloadLocked(routerHash, info, encoded)
+	return id, wire, nil
 }
 
 func sendReplyRouterInfo(ctx context.Context, sender dataplane.TunnelSender, session dataplane.RouterSessionSender, endpoint foundation.Hash, payload []byte, now func() uint64) error {

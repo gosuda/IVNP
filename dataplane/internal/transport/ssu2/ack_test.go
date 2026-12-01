@@ -86,3 +86,24 @@ func TestACKTrackerRejectsReplayBelowEvictedWindow(t *testing.T) {
 		t.Fatal("replay of in-window packet 6 was accepted")
 	}
 }
+
+func TestACKTrackerUnlockedMatchesLocked(t *testing.T) {
+	var locked, unlocked ACKTracker
+	for _, pn := range []uint32{5, 7, 6, 2, 5, 10, 9} {
+		gotL := locked.ObserveNew(pn)
+		gotU := unlocked.ObserveNewUnlocked(pn)
+		if gotL != gotU {
+			t.Fatalf("ObserveNew(%d): locked=%t unlocked=%t", pn, gotL, gotU)
+		}
+	}
+	rL := locked.RangesInto(make([]ACKRange, 0, MaxACKRanges))
+	rU := unlocked.RangesIntoUnlocked(make([]ACKRange, 0, MaxACKRanges))
+	if len(rL) != len(rU) {
+		t.Fatalf("ranges len: locked=%d unlocked=%d", len(rL), len(rU))
+	}
+	for i := range rL {
+		if rL[i] != rU[i] {
+			t.Fatalf("range[%d]: locked=%+v unlocked=%+v", i, rL[i], rU[i])
+		}
+	}
+}

@@ -189,6 +189,10 @@ func NetworkDatabaseCompressRouterInfo(raw []byte) ([]byte, error) {
 	return netdb.CompressRouterInfo(raw)
 }
 
+func NetworkDatabaseCompressRouterInfoTo(dst, raw []byte) ([]byte, error) {
+	return netdb.CompressRouterInfoTo(dst, raw)
+}
+
 func NetworkDatabaseIsFloodfill(r NetworkDatabaseRouterInfo) bool {
 	return netdb.IsFloodfill(r)
 }

@@ -7,6 +7,7 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"gosuda.org/ivnp/dataplane"
@@ -28,27 +29,112 @@ type UnauthPacket struct {
 
 var _ net.PacketConn = (*PacketConn)(nil)
 
+const (
+	packetSocketActiveMask  int64 = (1 << 60) - 1
+	packetSocketClosingBit  int64 = 1 << 60
+	packetSocketDrainingBit int64 = 1 << 61
+)
+
+const (
+	packetDeadlineNone    uint32 = 0
+	packetDeadlineExpired uint32 = 1
+	packetDeadlineClosed  uint32 = 2
+)
+
+type nonBlockingSubscription interface {
+	TryReceive() (*destination.ReceivedMessage, bool, error)
+}
+
+// socketDeadlineContext is a reusable, socket-owned context.Context for one
+// read or write deadline epoch. Boxing a pointer to this struct into
+// context.Context incurs zero per-packet heap allocations.
+type socketDeadlineContext struct {
+	socket *packetSocket
+	dir    packetDeadline
+	done   chan struct{}
+	reason atomic.Uint32
+}
+
+func newSocketDeadlineContext(s *packetSocket, dir packetDeadline) *socketDeadlineContext {
+	return &socketDeadlineContext{
+		socket: s,
+		dir:    dir,
+		done:   make(chan struct{}),
+	}
+}
+
+func (c *socketDeadlineContext) Deadline() (time.Time, bool) {
+	return c.socket.deadlineFor(c.dir)
+}
+
+func (c *socketDeadlineContext) Done() <-chan struct{} {
+	return c.done
+}
+
+func (c *socketDeadlineContext) Err() error {
+	switch c.reason.Load() {
+	case packetDeadlineExpired:
+		return context.DeadlineExceeded
+	case packetDeadlineClosed:
+		return context.Canceled
+	default:
+		return nil
+	}
+}
+
+func (c *socketDeadlineContext) Value(any) any {
+	return nil
+}
+
 type packetSocket struct {
 	owner        *Destination
 	endpoint     destination.DestinationEndpoint
+	preparing    destination.PreparingDestinationEndpoint
+	modern       destination.ModernDatagramEndpoint
+	subscription destination.MessageSubscription
+	tryRecv      nonBlockingSubscription
 	network      string
-	protocol     uint8
 	local        Addr
 	maxPayload   int
-	subscription destination.MessageSubscription
-	// mu guards closed, readDeadline, writeDeadline, and operations. Never held while acquiring owner.mu.
+	protocol     uint8
+	baseTime     time.Time
+
+	// opState packs active operation count in bits [0:59], closing in bit 60,
+	// and draining in bit 61.
+	opState           atomic.Int64
+	readDeadlineNano  atomic.Int64 // 0 = no deadline; else monotonic nanos relative to baseTime
+	writeDeadlineNano atomic.Int64 // 0 = no deadline; else monotonic nanos relative to baseTime
+	readCtx           atomic.Pointer[socketDeadlineContext]
+	writeCtx          atomic.Pointer[socketDeadlineContext]
+
+	opsDrained     chan struct{}
+	closeDone      chan struct{}
+	closeErr       error
+	stopOwnerWatch func() bool
+
+	// mu guards closed, ownerClosed, deadlines, timers, and deadline epochs.
+	// Never held while acquiring owner.mu.
 	mu sync.Mutex
 	// +checklocks:mu
-	closed    bool
-	closeDone chan struct{}
-	closeErr  error
+	closed bool
+	// +checklocks:mu
+	ownerClosed bool
 	// +checklocks:mu
 	readDeadline time.Time
 	// +checklocks:mu
 	writeDeadline time.Time
 	// +checklocks:mu
-	operations map[*packetOperation]struct{}
-	active     sync.WaitGroup
+	readTimer *time.Timer
+	// +checklocks:mu
+	writeTimer *time.Timer
+	// +checklocks:mu
+	readEpoch *socketDeadlineContext
+	// +checklocks:mu
+	writeEpoch *socketDeadlineContext
+	// +checklocks:mu
+	readEpochClosed bool
+	// +checklocks:mu
+	writeEpochClosed bool
 }
 
 // packetTarget splits a packet network name into a bound endpoint and a wire
@@ -220,7 +306,20 @@ func (d *Destination) listenPacket(ctx context.Context, network, address string,
 			return nil, ErrUnsupportedIdentity
 		}
 	}
-	s := &packetSocket{owner: d, endpoint: ep, network: network, protocol: protocol, local: local, maxPayload: maxPayload, closeDone: make(chan struct{}), operations: make(map[*packetOperation]struct{})}
+	s := &packetSocket{
+		owner:      d,
+		endpoint:   ep,
+		network:    network,
+		protocol:   protocol,
+		local:      local,
+		maxPayload: maxPayload,
+		baseTime:   time.Now(),
+		opsDrained: make(chan struct{}),
+		closeDone:  make(chan struct{}),
+	}
+	s.preparing, _ = ep.(destination.PreparingDestinationEndpoint)
+	s.modern, _ = ep.(destination.ModernDatagramEndpoint)
+	s.initDeadlines()
 	first, last := int(local.Port), int(local.Port)
 	if first == 0 {
 		first, last = 49152, 65535
@@ -247,10 +346,13 @@ func (d *Destination) listenPacket(ctx context.Context, network, address string,
 	if s.subscription == nil {
 		return nil, ErrNoPortsAvailable
 	}
+	s.tryRecv, _ = s.subscription.(nonBlockingSubscription)
 	if err = ctx.Err(); err != nil {
 		return nil, errors.Join(err, s.subscription.Close())
 	}
+	s.stopOwnerWatch = context.AfterFunc(d.ctx, s.closeFromOwner)
 	if err = d.registerResource(s); err != nil {
+		s.stopOwnerWatch()
 		return nil, errors.Join(err, s.subscription.Close())
 	}
 	return s, nil
@@ -290,15 +392,16 @@ func (s *packetSocket) Close() error {
 		return s.closeErr
 	}
 	s.closed = true
-	for op := range s.operations {
-		op.cancel(net.ErrClosed)
-		if op.timer != nil {
-			op.timer.Stop()
-		}
-	}
+	s.markDraining()
+	s.closeContextsLocked()
+	s.stopTimersLocked()
+	stopWatch := s.stopOwnerWatch
 	s.mu.Unlock()
+	if stopWatch != nil {
+		stopWatch()
+	}
 	err := s.subscription.Close()
-	s.active.Wait()
+	<-s.opsDrained
 	s.owner.unregisterResource(s)
 	s.closeErr = err
 	close(s.closeDone)
@@ -306,21 +409,46 @@ func (s *packetSocket) Close() error {
 }
 
 type packetByteBudget struct {
-	mu sync.Mutex
-	// +checklocks:mu
-	used int64
-	// +checklocks:mu
 	limit int64
+	used  atomic.Int64
 }
 
 func newPacketBudget(limit int64) destination.ByteBudget { return &packetByteBudget{limit: limit} }
+
 func (b *packetByteBudget) TryReserve(size int) bool {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if size < 0 || int64(size) > b.limit-b.used {
+	if b == nil || size < 0 {
 		return false
 	}
-	b.used += int64(size)
-	return true
+	n := int64(size)
+	if n > b.limit {
+		return false
+	}
+	if n == 0 {
+		return b.used.Load() <= b.limit
+	}
+	for {
+		used := b.used.Load()
+		if used > b.limit-n {
+			return false
+		}
+		if b.used.CompareAndSwap(used, used+n) {
+			return true
+		}
+	}
 }
-func (b *packetByteBudget) Release(size int) { b.mu.Lock(); b.used -= int64(size); b.mu.Unlock() }
+
+func (b *packetByteBudget) Release(size int) {
+	if b == nil || size <= 0 {
+		return
+	}
+	n := int64(size)
+	for {
+		used := b.used.Load()
+		if n > used {
+			return
+		}
+		if b.used.CompareAndSwap(used, used-n) {
+			return
+		}
+	}
+}

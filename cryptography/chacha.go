@@ -71,7 +71,7 @@ func (c *ChaCha20Poly1305) SealTo(dst, nonce, plaintext, additionalData []byte) 
 	if len(nonce) != ChaChaNonceSize {
 		return nil, ErrNonceLength
 	}
-	if len(dst) < len(plaintext)+ChaChaTagSize {
+	if len(dst) < ChaChaTagSize || len(dst)-ChaChaTagSize < len(plaintext) {
 		return nil, ErrDestination
 	}
 	return c.aead.Seal(dst[:0], nonce, plaintext, additionalData), nil
@@ -101,20 +101,20 @@ func SealChaCha20Poly1305To(dst, key, nonce, plaintext, additionalData []byte) (
 	if len(nonce) != ChaChaNonceSize {
 		return nil, ErrNonceLength
 	}
-	if len(dst) < len(plaintext)+ChaChaTagSize {
+	if len(dst) < ChaChaTagSize || len(dst)-ChaChaTagSize < len(plaintext) {
 		return nil, ErrDestination
 	}
 	var polyKey [32]byte
-	var zero [32]byte
 	stream, err := chacha20.NewUnauthenticatedCipher(key, nonce)
 	if err != nil {
 		return nil, err
 	}
-	stream.XORKeyStream(polyKey[:], zero[:])
+	stream.XORKeyStream(polyKey[:], polyKey[:])
 	stream.SetCounter(1)
 	ciphertext := dst[:len(plaintext)]
 	stream.XORKeyStream(ciphertext, plaintext)
-	tag := poly1305Tag(polyKey, additionalData, ciphertext)
+	*stream = chacha20.Cipher{}
+	tag := poly1305Tag(&polyKey, additionalData, ciphertext)
 	copy(dst[len(plaintext):], tag[:])
 	clear(polyKey[:])
 	clear(tag[:])
@@ -135,14 +135,14 @@ func OpenChaCha20Poly1305To(dst, key, nonce, ciphertext, additionalData []byte) 
 	}
 	body := ciphertext[:len(ciphertext)-ChaChaTagSize]
 	var polyKey [32]byte
-	var zero [32]byte
 	stream, err := chacha20.NewUnauthenticatedCipher(key, nonce)
 	if err != nil {
 		return nil, err
 	}
-	stream.XORKeyStream(polyKey[:], zero[:])
-	expected := poly1305Tag(polyKey, additionalData, body)
+	stream.XORKeyStream(polyKey[:], polyKey[:])
+	expected := poly1305Tag(&polyKey, additionalData, body)
 	if subtle.ConstantTimeCompare(expected[:], ciphertext[len(body):]) != 1 {
+		*stream = chacha20.Cipher{}
 		clear(polyKey[:])
 		clear(expected[:])
 		return nil, ErrAuthentication
@@ -150,13 +150,14 @@ func OpenChaCha20Poly1305To(dst, key, nonce, ciphertext, additionalData []byte) 
 	stream.SetCounter(1)
 	plain := dst[:len(body)]
 	stream.XORKeyStream(plain, body)
+	*stream = chacha20.Cipher{}
 	clear(polyKey[:])
 	clear(expected[:])
 	return plain, nil
 }
 
-func poly1305Tag(key [32]byte, additionalData, ciphertext []byte) [16]byte {
-	mac := poly1305.New(&key)
+func poly1305Tag(key *[32]byte, additionalData, ciphertext []byte) [16]byte {
+	mac := poly1305.New(key)
 	_, _ = mac.Write(additionalData)
 	if remainder := len(additionalData) & 15; remainder != 0 {
 		var padding [16]byte
@@ -172,7 +173,8 @@ func poly1305Tag(key [32]byte, additionalData, ciphertext []byte) [16]byte {
 	binary.LittleEndian.PutUint64(lengths[8:], uint64(len(ciphertext)))
 	_, _ = mac.Write(lengths[:])
 	var tag [16]byte
-	copy(tag[:], mac.Sum(tag[:0]))
+	mac.Sum(tag[:0])
+	*mac = poly1305.MAC{}
 	return tag
 }
 
@@ -200,4 +202,26 @@ func NewChaCha20Stream(key, nonce []byte) (*chacha20.Cipher, error) {
 		stream.SetCounter(1)
 	}
 	return stream, err
+}
+
+// XORChaCha20Stream XORs src into dst using a ChaCha20 stream initialized at block counter 1
+// while keeping the cipher state confined to the stack and zeroing it before return.
+func XORChaCha20Stream(dst, src, key, nonce []byte) error {
+	if len(key) != chacha20.KeySize {
+		return ErrKeyLength
+	}
+	if len(nonce) != chacha20.NonceSize {
+		return ErrNonceLength
+	}
+	if len(dst) < len(src) {
+		return ErrDestination
+	}
+	stream, err := chacha20.NewUnauthenticatedCipher(key, nonce)
+	if err != nil {
+		return err
+	}
+	stream.SetCounter(1)
+	stream.XORKeyStream(dst[:len(src)], src)
+	*stream = chacha20.Cipher{}
+	return nil
 }

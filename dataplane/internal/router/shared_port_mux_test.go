@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"io"
 	"net"
+	"net/netip"
 	"strconv"
 	"testing"
 	"time"
@@ -13,6 +14,7 @@ import (
 	"gosuda.org/ivnp/dataplane/internal/transport/veil"
 	dataplanevquic "gosuda.org/ivnp/dataplane/internal/transport/vquic"
 	"gosuda.org/ivnp/foundation"
+	"gosuda.org/ivnp/internal/pool"
 )
 
 func veilPolicyOptions(host string, port int, pubKey []byte, sid [veil.ShortIDSize]byte, policy veil.SNIServerPolicy) []transportTestOption {
@@ -605,6 +607,7 @@ func TestSharedPortMuxUDPMultiNetIDVQUICSSU2AndFallback(t *testing.T) {
 			LocalInfo: locS2,
 			Clock:     WallClock{},
 			HandleI2NPContext: func(_ context.Context, _ foundation.Hash, m foundation.I2NPMessage, _ uint64, _ bool) error {
+				m.Payload = append([]byte(nil), m.Payload...)
 				gotS2 <- m
 				return nil
 			},
@@ -616,6 +619,7 @@ func TestSharedPortMuxUDPMultiNetIDVQUICSSU2AndFallback(t *testing.T) {
 			LocalInfo: locS105,
 			Clock:     WallClock{},
 			HandleI2NPContext: func(_ context.Context, _ foundation.Hash, m foundation.I2NPMessage, _ uint64, _ bool) error {
+				m.Payload = append([]byte(nil), m.Payload...)
 				gotS105 <- m
 				return nil
 			},
@@ -770,5 +774,284 @@ func TestSharedPortMuxUDPMultiNetIDVQUICSSU2AndFallback(t *testing.T) {
 	}
 	if string(respBuf[:n]) != mockH3Resp {
 		t.Fatalf("shared-port UDP fallback got %q, want %q", string(respBuf[:n]), mockH3Resp)
+	}
+}
+
+func TestSharedPortMuxSingleVQUICAndSSU2DirectDeliver(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	now := time.Now().UTC()
+
+	mux := NewSharedPortMux(nil)
+	ep := Endpoint{Network: "udp4", Address: "127.0.0.1:0"}
+
+	// Single SSU2 route on a shared port must wire directDeliver and skip receiveFree batches.
+	sKey, err := veil.GenerateX25519Key()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sIntro [32]byte
+	_, _ = rand.Read(sIntro[:])
+	mgrSSU2, err := NewSSU2Manager(SSU2ManagerConfig{
+		Peers:                 newTransportTestPeers(),
+		StaticPrivate:         sKey.Bytes(),
+		IntroKey:              sIntro[:],
+		NetworkID:             2,
+		DisableIntroducers:    true,
+		DisableRelayGrants:    true,
+		DisablePeerTestHelper: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sockSSU2, err := mux.ListenUDPRoute(ctx, UDPPortRoute{
+		Endpoint:    ep,
+		ShareGroup:  "direct-ssu2-test",
+		Protocol:    UDPProtocolSSU2,
+		NetworkID:   2,
+		MatchPacket: mgrSSU2.MatchInboundPacket,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := sockSSU2.LocalAddr().(*net.UDPAddr).Port
+	locSSU2 := newVeilTestLocal(t, 2, []transportTestAddress{{
+		Transport: "SSU2",
+		Cost:      5,
+		Options: []transportTestOption{
+			{Key: "host", Value: "127.0.0.1"},
+			{Key: "i", Value: foundation.EncodeI2PBase64(sIntro[:])},
+			{Key: "port", Value: strconv.Itoa(port)},
+			{Key: "s", Value: foundation.EncodeI2PBase64(sKey.PublicKey().Bytes())},
+			{Key: "v", Value: "2"},
+		},
+	}}, now)
+	if err := mgrSSU2.Start(ctx, TransportBindings{
+		SSU2:      sockSSU2,
+		LocalInfo: locSSU2,
+		Clock:     WallClock{},
+		HandleI2NPContext: func(context.Context, foundation.Hash, foundation.I2NPMessage, uint64, bool) error {
+			return nil
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = mgrSSU2.Close(); _ = mgrSSU2.Wait() }()
+
+	mgrSSU2.mu.RLock()
+	hasDirect := mgrSSU2.directSocket != nil
+	hasReceiveFree := mgrSSU2.receiveFree != nil
+	mgrSSU2.mu.RUnlock()
+	if !hasDirect {
+		t.Fatal("SSU2Manager did not wire directDeliverUDPSocket on SharedPortMux")
+	}
+	if hasReceiveFree {
+		t.Fatal("SSU2Manager allocated receiveFree batches despite directDeliverUDPSocket")
+	}
+
+	// Single VQUIC route added to the same port must NOT spin up async Initial workers
+	// and must route Initial packets directly to snap.vquic[0].
+	vKey, err := veil.GenerateX25519Key()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sockVQUIC, err := mux.ListenUDPRoute(ctx, UDPPortRoute{
+		Endpoint:      ep,
+		ShareGroup:    "direct-ssu2-test",
+		Protocol:      UDPProtocolVQUIC,
+		NetworkID:     105,
+		StaticPrivate: vKey.Bytes(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sockVQUIC.Close()
+
+	sharedSock := sockVQUIC.(*sharedUDPSocket)
+	binding := sharedSock.binding
+	binding.vquicInitMu.RLock()
+	hasWorkers := binding.vquicInitCh != nil
+	binding.vquicInitMu.RUnlock()
+	if hasWorkers {
+		t.Fatal("single VQUIC route unexpectedly started multi-route Initial worker pool")
+	}
+	fakeInitial := make([]byte, dataplanevquic.MinInitialBytes)
+	fakeInitial[0] = 0xc0
+	fakeInitial[4] = 0x01 // QUIC v1
+	fakeInitial[5] = dataplanevquic.ConnIDLen
+	target, asyncInit := binding.dispatchDatagram(fakeInitial, netip.MustParseAddrPort("127.0.0.1:12345"))
+	if asyncInit || target != sharedSock {
+		t.Fatalf("single-VQUIC Initial dispatch = (target=%v, async=%t), want (single route, false)", target, asyncInit)
+	}
+}
+
+func BenchmarkSharedPortMuxSSU2OnlyDispatch(b *testing.B) {
+	route := &sharedUDPSocket{protocol: UDPProtocolSSU2}
+	binding := &sharedUDPBinding{}
+	binding.routesSnap.Store(&sharedUDPRouteSnapshot{
+		ssu2: []*sharedUDPSocket{route},
+	})
+	// Leading byte 0x40 mimics a QUIC Short Header to verify VQUIC path is skipped when len(snap.vquic)==0.
+	pkt := make([]byte, 1280)
+	pkt[0] = 0x40
+	remote := netip.MustParseAddrPort("198.51.100.1:12345")
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		target, asyncInit := binding.dispatchDatagram(pkt, remote)
+		if asyncInit || target != route {
+			b.Fatalf("unexpected dispatch: %v %t", target, asyncInit)
+		}
+	}
+}
+
+func TestSharedUDPSocketSetDirectDeliverDrainsBufferedPackets(t *testing.T) {
+	sock := &sharedUDPSocket{
+		protocol:     UDPProtocolVQUIC,
+		rx:           make(chan sharedUDPPacket, 16),
+		closeCh:      make(chan struct{}),
+		deadlineWake: make(chan struct{}, 1),
+	}
+	t.Cleanup(func() { _ = sock.Close() })
+
+	const preBuffered = 6
+	remote := netip.MustParseAddrPort("127.0.0.1:5000")
+	for i := range preBuffered {
+		lease, ok := pool.AcquireLease(32)
+		if !ok {
+			t.Fatal("AcquireLease failed")
+		}
+		buf, ok := lease.Bytes(32)
+		if !ok {
+			lease.Release()
+			t.Fatal("lease.Bytes failed")
+		}
+		buf[0] = byte(i + 1)
+		sock.deliverLease(lease, 32, remote)
+	}
+	if got := len(sock.rx); got != preBuffered {
+		t.Fatalf("buffered rx len before setDirectDeliver = %d, want %d", got, preBuffered)
+	}
+
+	var delivered []byte
+	sock.setDirectDeliver(func(lease *pool.Lease, n int, gotRemote netip.AddrPort) {
+		defer lease.Release()
+		if gotRemote != remote {
+			t.Errorf("remote = %v, want %v", gotRemote, remote)
+		}
+		data, ok := lease.Bytes(n)
+		if !ok {
+			t.Error("lease.Bytes failed")
+			return
+		}
+		delivered = append(delivered, data[0])
+	})
+
+	if got := len(sock.rx); got != 0 {
+		t.Fatalf("buffered rx len after setDirectDeliver = %d, want 0", got)
+	}
+	if len(delivered) != preBuffered {
+		t.Fatalf("drained packet count = %d, want %d", len(delivered), preBuffered)
+	}
+	for i := range preBuffered {
+		if delivered[i] != byte(i+1) {
+			t.Fatalf("drained packet[%d] = %d, want %d", i, delivered[i], i+1)
+		}
+	}
+
+	// Subsequent deliveries must bypass s.rx and reach fn directly.
+	lease, ok := pool.AcquireLease(32)
+	if !ok {
+		t.Fatal("AcquireLease failed")
+	}
+	buf, _ := lease.Bytes(32)
+	buf[0] = 0x99
+	sock.deliverLease(lease, 32, remote)
+	if len(sock.rx) != 0 || len(delivered) != preBuffered+1 || delivered[preBuffered] != 0x99 {
+		t.Fatalf("post-directDeliver delivery = (rx=%d, len=%d), want (0, %d)", len(sock.rx), len(delivered), preBuffered+1)
+	}
+}
+
+func TestSharedPortMuxVQUICCIDRefreshAndUnregister(t *testing.T) {
+	base := time.Unix(1_700_000_000, 0)
+	cur := base
+	binding := &sharedUDPBinding{
+		epoch: base,
+		now:   func() time.Time { return cur },
+	}
+	for i := range binding.vquicShards {
+		binding.vquicShards[i].entries = make(map[[dataplanevquic.ConnIDLen]byte]*vquicCIDEntry)
+	}
+	sock := &sharedUDPSocket{
+		protocol: UDPProtocolVQUIC,
+		binding:  binding,
+		rx:       make(chan sharedUDPPacket, 4),
+		closeCh:  make(chan struct{}),
+	}
+	binding.routesSnap.Store(&sharedUDPRouteSnapshot{
+		vquic: []*sharedUDPSocket{sock},
+	})
+
+	activeCID := [dataplanevquic.ConnIDLen]byte{0x03, 1, 2, 3, 4, 5, 6, 7}
+	binding.registerVQUICCID(activeCID, sock)
+	shard := &binding.vquicShards[activeCID[0]&(sharedUDPCIDShards-1)]
+
+	shortPkt := make([]byte, 1+dataplanevquic.ConnIDLen+1+16)
+	shortPkt[0] = 0x40
+	copy(shortPkt[1:1+dataplanevquic.ConnIDLen], activeCID[:])
+
+	shard.mu.RLock()
+	initialUsed := shard.entries[activeCID].lastUsed.Load()
+	shard.mu.RUnlock()
+
+	// Within the 30s refresh throttle interval, 1-RTT traffic must not rewrite lastUsed.
+	cur = base.Add(10 * time.Second)
+	if target, async := binding.dispatchDatagram(shortPkt, netip.MustParseAddrPort("127.0.0.1:4433")); async || target != sock {
+		t.Fatalf("1-RTT dispatch at +10s = (%v, %t), want (sock, false)", target, async)
+	}
+	shard.mu.RLock()
+	after10s := shard.entries[activeCID].lastUsed.Load()
+	shard.mu.RUnlock()
+	if after10s != initialUsed {
+		t.Fatalf("lastUsed refreshed too early at +10s: got %d, want %d", after10s, initialUsed)
+	}
+
+	// Past 15m TTL with periodic 1-RTT activity, lastUsed refreshes and the CID
+	// survives shard-full TTL eviction.
+	cur = base.Add(16 * time.Minute)
+	if target, async := binding.dispatchDatagram(shortPkt, netip.MustParseAddrPort("127.0.0.1:4433")); async || target != sock {
+		t.Fatalf("1-RTT dispatch at +16m = (%v, %t), want (sock, false)", target, async)
+	}
+	shard.mu.RLock()
+	refreshed := shard.entries[activeCID].lastUsed.Load()
+	shard.mu.RUnlock()
+	if refreshed != monoTimeNano(cur, base) {
+		t.Fatalf("lastUsed at +16m = %d, want %d", refreshed, monoTimeNano(cur, base))
+	}
+
+	// Fill the rest of the same shard with stale entries from base (age 16m > 15m TTL),
+	// then insert one more entry at cur: stale entries must be evicted while activeCID stays.
+	cur = base
+	for i := 1; i < sharedUDPMaxCIDPerShard; i++ {
+		var staleCID [dataplanevquic.ConnIDLen]byte
+		staleCID[0] = activeCID[0] // same shard
+		staleCID[1] = byte(i >> 8)
+		staleCID[2] = byte(i)
+		binding.registerVQUICCID(staleCID, sock)
+	}
+	cur = base.Add(16 * time.Minute)
+	var triggerCID [dataplanevquic.ConnIDLen]byte
+	triggerCID[0] = activeCID[0]
+	triggerCID[7] = 0xff
+	binding.registerVQUICCID(triggerCID, sock)
+
+	if got := binding.lookupVQUICCID(activeCID); got != sock {
+		t.Fatal("refreshed active VQUIC CID was evicted during shard TTL cleanup")
+	}
+
+	// Unregistering removes the CID promptly.
+	sock.UnregisterVQUICCID(activeCID)
+	if got := binding.lookupVQUICCID(activeCID); got != nil {
+		t.Fatal("UnregisterVQUICCID did not remove activeCID")
 	}
 }

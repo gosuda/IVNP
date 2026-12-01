@@ -145,7 +145,7 @@ func (c *Client) DiscoverWithConn(ctx context.Context, conn net.PacketConn, dest
 	finish := time.Now().Add(time.Duration(mx) * time.Second)
 	seen := make(map[string]struct{})
 	var responses []DiscoveryResponse
-	buffer := make([]byte, 64*1024)
+	buffer := make([]byte, 8*1024)
 	for time.Now().Before(finish) {
 		if err := ctx.Err(); err != nil {
 			return nil, err

@@ -7,7 +7,6 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
-	"strconv"
 
 	"gosuda.org/ivnp/foundation/internal/i2np"
 	foundation "gosuda.org/ivnp/foundation/internal/identity"
@@ -72,11 +71,41 @@ func ParseRouterAddress(src []byte) (RouterAddress, int, error) {
 	if err != nil {
 		return RouterAddress{}, 0, err
 	}
-	options, n, err := foundation.ParseMapping(cursor.Bytes())
+	options, n, err := foundation.ParseCanonicalMapping(cursor.Bytes())
 	if err != nil {
 		return RouterAddress{}, 0, err
 	}
-	if err = options.ValidateCanonical(); err != nil {
+	if err = cursor.Skip(n); err != nil {
+		return RouterAddress{}, 0, err
+	}
+	return RouterAddress{Cost: cost, Expiration: expiration, TransportStyle: style, Options: options, raw: src[:cursor.Offset()]}, cursor.Offset(), nil
+}
+
+// parseRouterAddressTrusted parses a RouterAddress from a region already
+// validated by ParseRouterInfo without re-scanning the options mapping.
+func parseRouterAddressTrusted(src []byte) (RouterAddress, int, error) {
+	cursor := wire.NewCursor(src)
+	cost, err := cursor.ReadU8()
+	if err != nil {
+		return RouterAddress{}, 0, err
+	}
+	expiration, err := cursor.ReadU64()
+	if err != nil {
+		return RouterAddress{}, 0, err
+	}
+	styleLen, err := cursor.ReadU8()
+	if err != nil {
+		return RouterAddress{}, 0, err
+	}
+	if styleLen == 0 {
+		return RouterAddress{}, 0, ErrMalformed
+	}
+	style, err := cursor.ReadBytes(int(styleLen))
+	if err != nil {
+		return RouterAddress{}, 0, err
+	}
+	options, n, err := foundation.SliceMapping(cursor.Bytes())
+	if err != nil {
 		return RouterAddress{}, 0, err
 	}
 	if err = cursor.Skip(n); err != nil {
@@ -95,7 +124,7 @@ func (it *RouterAddressIterator) Next() (RouterAddress, bool, error) {
 	if it.left == 0 {
 		return RouterAddress{}, false, nil
 	}
-	address, n, err := ParseRouterAddress(it.rest)
+	address, n, err := parseRouterAddressTrusted(it.rest)
 	if err != nil {
 		return RouterAddress{}, false, err
 	}
@@ -125,19 +154,16 @@ func (r RouterInfo) Addresses() RouterAddressIterator {
 }
 func (r RouterInfo) PeerCount() int { return len(r.PeerHashes) / foundation.HashLength }
 
+var (
+	optionCapsKey  = []byte("caps")
+	optionNetIDKey = []byte("netId")
+)
+
 // IsFloodfill reports the RouterInfo capability defined by I2P: the `caps`
 // option contains the ASCII capability letter `f`.
 func IsFloodfill(r RouterInfo) bool {
-	iterator := r.Options.Iterator()
-	for {
-		key, value, ok, err := iterator.Next()
-		if err != nil || !ok {
-			return false
-		}
-		if bytes.Equal(key, []byte("caps")) && bytes.IndexByte(value, 'f') >= 0 {
-			return true
-		}
-	}
+	value, ok, err := r.Options.LookupCanonical(optionCapsKey)
+	return err == nil && ok && bytes.IndexByte(value, 'f') >= 0
 }
 
 // Verify validates the RouterInfo signature with its RouterIdentity key.
@@ -148,24 +174,27 @@ func (r RouterInfo) Verify() (bool, error) {
 // NetID returns the declared netId option. I2P defines an absent netId as
 // the public network identifier 2.
 func (r RouterInfo) NetID() (uint32, error) {
-	iterator := r.Options.Iterator()
-	for {
-		key, value, ok, err := iterator.Next()
-		if err != nil {
-			return 0, err
-		}
-		if !ok {
-			return NativeNetID, nil
-		}
-		if !bytes.Equal(key, []byte("netId")) {
-			continue
-		}
-		n, err := strconv.ParseUint(string(value), 10, 32)
-		if err != nil || n > 255 {
+	value, ok, err := r.Options.LookupCanonical(optionNetIDKey)
+	if err != nil {
+		return 0, err
+	}
+	if !ok {
+		return NativeNetID, nil
+	}
+	if len(value) == 0 {
+		return 0, ErrInvalidNetID
+	}
+	var n uint32
+	for _, b := range value {
+		if b < '0' || b > '9' {
 			return 0, ErrInvalidNetID
 		}
-		return uint32(n), nil
+		n = n*10 + uint32(b-'0')
+		if n > 255 {
+			return 0, ErrInvalidNetID
+		}
 	}
+	return n, nil
 }
 
 // ParseRouterInfo accepts exactly one complete, signed RouterInfo.
@@ -206,11 +235,8 @@ func ParseRouterInfo(src []byte) (RouterInfo, error) {
 	if err != nil {
 		return RouterInfo{}, err
 	}
-	options, used, err := foundation.ParseMapping(cursor.Bytes())
+	options, used, err := foundation.ParseCanonicalMapping(cursor.Bytes())
 	if err != nil {
-		return RouterInfo{}, err
-	}
-	if err = options.ValidateCanonical(); err != nil {
 		return RouterInfo{}, err
 	}
 	if err = cursor.Skip(used); err != nil {
@@ -523,20 +549,33 @@ func (s LeaseSet2) Keys() EncryptionKeyIterator {
 // Callers pass 7, 6, 4 to prefer ML-KEM-1024/X25519, then
 // ML-KEM-768/X25519, then X25519.
 func (s LeaseSet2) SelectEncryptionKey(supported ...foundation.CryptoKeyType) (EncryptionKey, error) {
-	for _, preferred := range supported {
-		iterator := s.Keys()
-		for {
-			key, ok, err := iterator.Next()
-			if err != nil {
-				return EncryptionKey{}, err
-			}
-			if !ok {
+	if len(supported) == 0 {
+		return EncryptionKey{}, ErrNoSupportedEncryptionKey
+	}
+	bestRank := len(supported)
+	var bestKey EncryptionKey
+	iterator := s.Keys()
+	for {
+		key, ok, err := iterator.Next()
+		if err != nil {
+			return EncryptionKey{}, err
+		}
+		if !ok {
+			break
+		}
+		for rank := 0; rank < bestRank; rank++ {
+			if key.Type == supported[rank] {
+				if rank == 0 {
+					return key, nil
+				}
+				bestRank = rank
+				bestKey = key
 				break
 			}
-			if key.Type == preferred {
-				return key, nil
-			}
 		}
+	}
+	if bestRank < len(supported) {
+		return bestKey, nil
 	}
 	return EncryptionKey{}, ErrNoSupportedEncryptionKey
 }
@@ -613,11 +652,8 @@ func ParseLeaseSet2(src []byte) (LeaseSet2, error) {
 		return LeaseSet2{}, err
 	}
 	cursor := wire.NewCursor(src[n:])
-	options, used, err := foundation.ParseMapping(cursor.Bytes())
+	options, used, err := foundation.ParseCanonicalMapping(cursor.Bytes())
 	if err != nil {
-		return LeaseSet2{}, err
-	}
-	if err = options.ValidateCanonical(); err != nil {
 		return LeaseSet2{}, err
 	}
 	if err = cursor.Skip(used); err != nil {

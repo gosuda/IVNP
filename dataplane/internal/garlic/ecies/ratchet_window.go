@@ -70,7 +70,7 @@ func (m *RatchetManager) inboundPruneFloorLocked(set *tagSet, highWater, window 
 	if highWater > window+1 {
 		minimum = highWater - window - 1
 	}
-	available := m.config.MaxInboundTags - len(m.inbound)
+	available := m.config.MaxInboundTags - m.inbound.len()
 	for floor < minimum {
 		if _, present := set.inboundAt(floor); present {
 			available++
@@ -113,14 +113,47 @@ func (m *RatchetManager) advanceInboundWindowLocked(set *tagSet, received uint32
 	if err != nil {
 		return err
 	}
-	if needed > len(m.windowScratch) {
-		return ErrRatchetTagExhausted
+	if needed == 0 {
+		m.pruneInboundBeforeLocked(set, floor)
+		set.receivedHighWater, set.window = highWater, window
+		return nil
+	}
+	// Fast path for steady-state in-order packets (1 tag derived, no self-collision possible).
+	if needed == 1 {
+		preview := *set
+		preview.receiveTags = nil
+		preview.previous = nil
+		entry, deriveErr := preview.deriveEntry()
+		if deriveErr != nil {
+			releaseTagSet(&preview)
+			return deriveErr
+		}
+		tagU64 := tagToUint64(entry.tag)
+		_, pendingCollision := m.pending[entry.tag]
+		if m.inbound.contains(tagU64) || pendingCollision {
+			clear(entry.key[:])
+			releaseTagSet(&preview)
+			return ErrRatchet
+		}
+		m.pruneInboundBeforeLocked(set, floor)
+		set.tagChain, set.keyChain, set.next = preview.tagChain, preview.keyChain, preview.next
+		releaseTagSet(&preview)
+		set.receivedHighWater, set.window = highWater, window
+		m.addInboundTagLocked(set, entry)
+		clear(entry.key[:])
+		return nil
+	}
+	entries, err := m.scratchEntriesLocked(needed)
+	if err != nil {
+		return err
+	}
+	if m.windowTags == nil {
+		m.windowTags = make(map[[ratchetTagLen]byte]struct{}, needed)
 	}
 	preview := *set
 	preview.receiveTags = nil
 	preview.previous = nil
 	defer releaseTagSet(&preview)
-	entries := m.windowScratch[:0]
 	defer func() {
 		for index := range entries {
 			delete(m.windowTags, entries[index].tag)
@@ -128,12 +161,11 @@ func (m *RatchetManager) advanceInboundWindowLocked(set *tagSet, received uint32
 		clear(entries)
 	}()
 	for preview.next < target {
-		entry, err := preview.deriveEntry()
-		if err != nil {
-			return err
+		entry, deriveErr := preview.deriveEntry()
+		if deriveErr != nil {
+			return deriveErr
 		}
-		entry.set = set
-		_, inboundCollision := m.inbound[entry.tag]
+		inboundCollision := m.inbound.contains(tagToUint64(entry.tag))
 		_, pendingCollision := m.pending[entry.tag]
 		_, stagedCollision := m.windowTags[entry.tag]
 		if inboundCollision || pendingCollision || stagedCollision {
@@ -146,8 +178,9 @@ func (m *RatchetManager) advanceInboundWindowLocked(set *tagSet, received uint32
 	m.pruneInboundBeforeLocked(set, floor)
 	set.tagChain, set.keyChain, set.next = preview.tagChain, preview.keyChain, preview.next
 	set.receivedHighWater, set.window = highWater, window
+	m.inbound.ensureAdditional(len(entries))
 	for _, entry := range entries {
-		m.addInboundTagLocked(entry)
+		m.addInboundTagLocked(set, entry)
 	}
 	return nil
 }

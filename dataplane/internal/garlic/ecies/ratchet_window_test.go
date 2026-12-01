@@ -317,9 +317,9 @@ func TestRatchetWindowCollisionDoesNotPartiallyAdvance(t *testing.T) {
 	a, b, aPeer, bPeer, now := windowRatchetPair(t, RatchetConfig{TagLookahead: 4, MaxInboundTags: 16}, nil)
 	establishRatchet(t, a, b, aPeer, bPeer, now)
 	packets := windowPackets(t, a, bPeer, 8, now+1)
-	conflict := tagEntry{tag: [ratchetTagLen]byte(packets[6][:ratchetTagLen]), set: new(tagSet)}
+	conflict := tagEntry{tag: [ratchetTagLen]byte(packets[6][:ratchetTagLen])}
 	b.mu.Lock()
-	b.addInboundTagLocked(conflict)
+	b.addInboundTagLocked(new(tagSet), conflict)
 	b.mu.Unlock()
 	if _, err := b.Receive(make([]byte, 256), nil, packets[3], now+1); !errors.Is(err, ErrRatchet) {
 		t.Fatalf("colliding future tag = %v, want ErrRatchet", err)

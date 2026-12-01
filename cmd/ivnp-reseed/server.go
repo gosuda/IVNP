@@ -21,6 +21,16 @@ type ServerConfig struct {
 	SignerID      string
 }
 
+const statsCacheTTL = time.Second
+
+type cachedStats struct {
+	response   DetailedStatsResponse
+	pkg        *ReseedPackage
+	computedAt time.Time
+	storeGen   uint64
+	signingGen uint64
+}
+
 type ReseedServer struct {
 	cfg       ServerConfig
 	store     *PeerStore
@@ -28,12 +38,20 @@ type ReseedServer struct {
 
 	// pkg is swapped atomically once per epoch; readers load an immutable
 	// package pointer so the hot path never takes a lock.
-	pkg atomic.Pointer[ReseedPackage]
-	mu  sync.RWMutex
+	pkg        atomic.Pointer[ReseedPackage]
+	statsCache atomic.Pointer[cachedStats]
+	signingGen atomic.Uint64
+	statsMu    sync.Mutex
+
+	mu sync.RWMutex
 	// +checklocks:mu
 	certPEM []byte
 	// +checklocks:mu
 	pubKeyPEM []byte
+	// +checklocks:mu
+	certPEMStr string
+	// +checklocks:mu
+	pubKeyPEMStr string
 	// +checklocks:mu
 	dedicatedPkgs map[uint8]*ReseedPackage
 	handler       http.Handler
@@ -74,14 +92,14 @@ func (s *ReseedServer) UpdatePackage(pkg ReseedPackage) {
 // IVNP network (netID != 0, netID != 2, netID != primary). Dedicated archives
 // are served on /i2pseeds.su3?netid=<id> and /net/<id>/i2pseeds.su3 while
 // remaining completely invisible to /, /stats, /health, and public netId=2.
+// Callers transfer ownership of pkg.SU3Data and must not mutate it afterward.
 func (s *ReseedServer) RegisterDedicatedPackage(netID uint8, pkg ReseedPackage) error {
 	if netID == 0 || netID == 2 || netID == s.cfg.NetworkID {
 		return errInvalidDedicatedNetID
 	}
-	copied := pkg
-	copied.SU3Data = append([]byte(nil), pkg.SU3Data...)
+	stored := pkg
 	s.mu.Lock()
-	s.dedicatedPkgs[netID] = &copied
+	s.dedicatedPkgs[netID] = &stored
 	s.mu.Unlock()
 	return nil
 }
@@ -89,10 +107,16 @@ func (s *ReseedServer) RegisterDedicatedPackage(netID uint8, pkg ReseedPackage) 
 // SetSigningMaterial installs the reseed certificate and public key after
 // key initialization completes; endpoints report them unavailable until then.
 func (s *ReseedServer) SetSigningMaterial(certPEM, pubKeyPEM []byte) {
+	certStr := string(certPEM)
+	pubStr := string(pubKeyPEM)
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.certPEM = certPEM
 	s.pubKeyPEM = pubKeyPEM
+	s.certPEMStr = certStr
+	s.pubKeyPEMStr = pubStr
+	s.mu.Unlock()
+	s.signingGen.Add(1)
+	s.statsCache.Store(nil)
 }
 
 func (s *ReseedServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -240,22 +264,81 @@ func (s *ReseedServer) handlePubKey(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *ReseedServer) calculateStats() DetailedStatsResponse {
-	pkg := s.pkg.Load()
+	now := time.Now()
+	pkgPtr := s.pkg.Load()
+	var storeGen uint64
+	if s.store != nil {
+		storeGen = s.store.Generation()
+	}
+	signingGen := s.signingGen.Load()
+
+	if cached := s.statsCache.Load(); cached != nil &&
+		cached.pkg == pkgPtr &&
+		cached.storeGen == storeGen &&
+		cached.signingGen == signingGen &&
+		now.Sub(cached.computedAt) < statsCacheTTL {
+		resp := cached.response
+		resp.UptimeSeconds = int64(now.Sub(s.startedAt).Seconds())
+		resp.Package.NextRefreshETA = s.nextRefreshSeconds(now)
+		return resp
+	}
+
+	s.statsMu.Lock()
+	defer s.statsMu.Unlock()
+
+	now = time.Now()
+	pkgPtr = s.pkg.Load()
+	if s.store != nil {
+		storeGen = s.store.Generation()
+	}
+	signingGen = s.signingGen.Load()
+	if cached := s.statsCache.Load(); cached != nil &&
+		cached.pkg == pkgPtr &&
+		cached.storeGen == storeGen &&
+		cached.signingGen == signingGen &&
+		now.Sub(cached.computedAt) < statsCacheTTL {
+		resp := cached.response
+		resp.UptimeSeconds = int64(now.Sub(s.startedAt).Seconds())
+		resp.Package.NextRefreshETA = s.nextRefreshSeconds(now)
+		return resp
+	}
+
+	resp := s.computeStats(now, pkgPtr)
+	s.statsCache.Store(&cachedStats{
+		response:   resp,
+		pkg:        pkgPtr,
+		computedAt: now,
+		storeGen:   storeGen,
+		signingGen: signingGen,
+	})
+	return resp
+}
+
+func (s *ReseedServer) nextRefreshSeconds(now time.Time) int64 {
+	nextBoundary := nextEpochBoundary(now, s.cfg.CacheDuration)
+	if rem := nextBoundary.Sub(now); rem > 0 {
+		return int64(rem.Seconds())
+	}
+	return 0
+}
+
+func (s *ReseedServer) computeStats(now time.Time, pkgPtr *ReseedPackage) DetailedStatsResponse {
+	pkg := pkgPtr
 	if pkg == nil {
 		pkg = &ReseedPackage{}
 	}
 	s.mu.RLock()
-	certPEM := s.certPEM
-	pubKeyPEM := s.pubKeyPEM
+	certPEMStr := s.certPEMStr
+	pubKeyPEMStr := s.pubKeyPEMStr
 	s.mu.RUnlock()
 
-	peers := s.store.Snapshot()
+	totalIndexed := 0
 	reachable := 0
 	floodfills := 0
 	var rtts []time.Duration
 	var totalRTT time.Duration
 
-	var distribution [256]int
+	var distribution [256]uint16
 	coveredBuckets := 0
 
 	seenSubnets16 := make(map[[2]byte]struct{})
@@ -264,38 +347,42 @@ func (s *ReseedServer) calculateStats() DetailedStatsResponse {
 	seenV6 := make(map[netip.Addr]struct{})
 	seenFamilies := make(map[string]struct{})
 
-	for _, p := range peers {
-		bucket := int(p.Hash[0])
-		if distribution[bucket] == 0 {
-			coveredBuckets++
-		}
-		distribution[bucket]++
+	if s.store != nil {
+		s.store.Visit(func(p *PeerRecord) bool {
+			totalIndexed++
+			bucket := int(p.Hash[0])
+			if distribution[bucket] == 0 {
+				coveredBuckets++
+			}
+			distribution[bucket]++
 
-		if p.Stats.IsReachable {
-			reachable++
-		}
-		if p.IsFloodfill {
-			floodfills++
-		}
-		if p.Stats.IsReachable && p.Stats.EWMARTT >= 5*time.Millisecond {
-			rtts = append(rtts, p.Stats.EWMARTT)
-			totalRTT += p.Stats.EWMARTT
-		}
-		if p.Family != "" {
-			seenFamilies[p.Family] = struct{}{}
-		}
-		for _, ip := range p.IPv4 {
-			if ip.Is4() {
-				seenV4[ip] = struct{}{}
-				seenSubnets16[IPv4Subnet16(ip)] = struct{}{}
-				seenSubnets24[IPv4Subnet24(ip)] = struct{}{}
+			if p.Stats.IsReachable {
+				reachable++
 			}
-		}
-		for _, ip := range p.IPv6 {
-			if ip.Is6() {
-				seenV6[ip] = struct{}{}
+			if p.IsFloodfill {
+				floodfills++
 			}
-		}
+			if p.Stats.IsReachable && p.Stats.EWMARTT >= 5*time.Millisecond {
+				rtts = append(rtts, p.Stats.EWMARTT)
+				totalRTT += p.Stats.EWMARTT
+			}
+			if p.Family != "" {
+				seenFamilies[p.Family] = struct{}{}
+			}
+			for _, ip := range p.IPv4 {
+				if ip.Is4() {
+					seenV4[ip] = struct{}{}
+					seenSubnets16[IPv4Subnet16(ip)] = struct{}{}
+					seenSubnets24[IPv4Subnet24(ip)] = struct{}{}
+				}
+			}
+			for _, ip := range p.IPv6 {
+				if ip.Is6() {
+					seenV6[ip] = struct{}{}
+				}
+			}
+			return true
+		})
 	}
 
 	var rttStats RTTStats
@@ -312,11 +399,7 @@ func (s *ReseedServer) calculateStats() DetailedStatsResponse {
 		avgRTT = avgDuration
 	}
 
-	nextRefreshSec := int64(0)
-	nextBoundary := nextEpochBoundary(time.Now(), s.cfg.CacheDuration)
-	if rem := time.Until(nextBoundary); rem > 0 {
-		nextRefreshSec = int64(rem.Seconds())
-	}
+	nextRefreshSec := s.nextRefreshSeconds(now)
 
 	floodfillRatio := 0.0
 	if pkg.PeerCount > 0 {
@@ -345,17 +428,17 @@ func (s *ReseedServer) calculateStats() DetailedStatsResponse {
 	return DetailedStatsResponse{
 		Version:         version,
 		NetworkID:       s.cfg.NetworkID,
-		UptimeSeconds:   int64(time.Since(s.startedAt).Seconds()),
+		UptimeSeconds:   int64(now.Sub(s.startedAt).Seconds()),
 		ExplorationMode: mode,
-		TotalIndexed:    len(peers),
+		TotalIndexed:    totalIndexed,
 		ReachablePeers:  reachable,
 		FloodfillPeers:  floodfills,
 		PublishedPeers:  pkg.PeerCount,
 		AverageEWMARTT:  avgRTT / time.Millisecond,
 		LastGeneratedAt: pkg.GeneratedAt,
 		SignerID:        s.cfg.SignerID,
-		CertificatePEM:  string(certPEM),
-		PublicKeyPEM:    string(pubKeyPEM),
+		CertificatePEM:  certPEMStr,
+		PublicKeyPEM:    pubKeyPEMStr,
 		RTT:             rttStats,
 		Diversity: DiversityStats{
 			UniqueIPv4Subnets16: len(seenSubnets16),

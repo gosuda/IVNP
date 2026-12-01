@@ -1,6 +1,7 @@
 package garlic
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -644,8 +645,8 @@ func TestRatchetManagerConsumesIndexedTagOnAuthenticationFailure(t *testing.T) {
 	before := manager.Stats().InboundTags
 	corrupted := append([]byte(nil), packet...)
 	corrupted[len(corrupted)-1] ^= 1
-	if _, err = manager.Receive(make([]byte, 256), nil, corrupted, 1_001); err == nil {
-		t.Fatal("corrupted packet authenticated")
+	if res, err := manager.Receive(make([]byte, 256), nil, corrupted, 1_001); err == nil || !res.TagMatched {
+		t.Fatalf("corrupted Receive = TagMatched:%t err:%v, want true/non-nil", res.TagMatched, err)
 	}
 	if manager.HasTag(packet) {
 		t.Fatal("tag consumed by failed authentication remained routed")
@@ -653,8 +654,57 @@ func TestRatchetManagerConsumesIndexedTagOnAuthenticationFailure(t *testing.T) {
 	if got := manager.Stats().InboundTags; got != before-1 {
 		t.Fatalf("tags after failed authentication = %d, want %d", got, before-1)
 	}
-	if _, err = manager.Receive(make([]byte, 256), nil, packet, 1_001); err == nil {
-		t.Fatal("original packet authenticated after its tag was consumed")
+	if res, err := manager.Receive(make([]byte, 256), nil, packet, 1_001); err == nil || res.TagMatched {
+		t.Fatalf("consumed-tag Receive = TagMatched:%t err:%v, want false/non-nil", res.TagMatched, err)
+	}
+}
+
+func TestShardedRatchetReceiveIntoTagMatchedPropagation(t *testing.T) {
+	local := ratchetShardDestination(t)
+	remote := ratchetShardDestination(t)
+	manager, err := NewRatchetManager(local, RatchetConfig{MaxSessions: 8, TagLookahead: 16, InitialTagWindow: 16, MaxInboundTags: 1024})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer manager.ReleaseSensitive()
+	remoteManager, err := NewRatchetManager(remote, RatchetConfig{MaxSessions: 8, TagLookahead: 16, InitialTagWindow: 16, MaxInboundTags: 1024})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer remoteManager.ReleaseSensitive()
+
+	remotePub := remote.X25519Public()
+	ns, err := manager.Encrypt(make([]byte, 2048), remote.Hash(), remotePub[:], 4, []byte{11, 0, 1, 1}, 1_000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var res RatchetResult
+	if err := remoteManager.ReceiveInto(&res, make([]byte, 2048), make([]byte, 2048), ns, 1_000); err != nil {
+		t.Fatal(err)
+	}
+	if res.TagMatched {
+		t.Fatal("sharded NewSession ReceiveInto unexpectedly set TagMatched=true")
+	}
+	if _, err := remoteManager.CommitNew(res.Candidate, local.Hash(), 1_000); err != nil {
+		t.Fatal(err)
+	}
+	var repRes RatchetResult
+	if err := manager.ReceiveInto(&repRes, make([]byte, 2048), nil, res.Reply, 1_000); err != nil || !repRes.TagMatched {
+		t.Fatalf("sharded NSR ReceiveInto = TagMatched:%t err:%v, want true/nil", repRes.TagMatched, err)
+	}
+
+	pkt, err := remoteManager.EncryptExisting(make([]byte, 256), local.Hash(), []byte{11, 0, 1, 2}, RatchetOptions{}, 1_001)
+	if err != nil {
+		t.Fatal(err)
+	}
+	corrupted := bytes.Clone(pkt)
+	corrupted[len(corrupted)-1] ^= 0xff
+	var into RatchetResult
+	if err := manager.ReceiveInto(&into, make([]byte, 256), nil, corrupted, 1_001); err == nil || !into.TagMatched {
+		t.Fatalf("sharded corrupted ReceiveInto = TagMatched:%t err:%v, want true/non-nil", into.TagMatched, err)
+	}
+	if err := manager.ReceiveInto(&into, make([]byte, 256), nil, pkt, 1_001); err == nil || into.TagMatched {
+		t.Fatalf("sharded consumed-tag ReceiveInto = TagMatched:%t err:%v, want false/non-nil", into.TagMatched, err)
 	}
 }
 
@@ -747,4 +797,182 @@ func TestRatchetManagerDefaultConfigAdmitsMaxSessions(t *testing.T) {
 	if got := manager.Stats().Sessions; got != maxSessions {
 		t.Fatalf("sessions after reply = %d, want %d", got, maxSessions)
 	}
+}
+
+func TestRatchetManagerEncryptFindsNonNaturalShardPeer(t *testing.T) {
+	previous := runtime.GOMAXPROCS(2)
+	t.Cleanup(func() { runtime.GOMAXPROCS(previous) })
+
+	local := ratchetShardDestination(t)
+	remote := ratchetShardDestination(t)
+	manager, err := NewRatchetManager(local, RatchetConfig{MaxSessions: 4, MaxInboundTags: 64, TagLookahead: 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(manager.ReleaseSensitive)
+	if len(manager.shards) != 2 {
+		t.Fatalf("shards = %d, want 2", len(manager.shards))
+	}
+
+	// Choose a peer whose natural shard is 1, then install it on shard 0.
+	peer := foundation.Hash{1}
+	if got := manager.naturalShardIndex(peer); got != 1 {
+		t.Fatalf("naturalShardIndex = %d, want 1", got)
+	}
+	if err := establishRatchetShard(manager.shards[0], peer, remote, 1_000); err != nil {
+		t.Fatal(err)
+	}
+	remotePublic := remote.X25519Public()
+
+	// Encrypt, EncryptWithScratch, and EncryptWithNewSessionPrefix must find the
+	// existing session on shard 0 rather than opening a duplicate New Session on shard 1.
+	if _, err := manager.Encrypt(make([]byte, 2048), peer, remotePublic[:], 4, nil, 1_001); err != nil {
+		t.Fatalf("Encrypt on non-natural shard: %v", err)
+	}
+	if _, err := manager.EncryptWithScratch(make([]byte, 2048), make([]byte, 256), peer, remotePublic[:], 4, nil, 1_002); err != nil {
+		t.Fatalf("EncryptWithScratch on non-natural shard: %v", err)
+	}
+	_, isNew, err := manager.EncryptWithNewSessionPrefix(make([]byte, 2048), make([]byte, 256), peer, remotePublic[:], 4, []byte{1, 2}, nil, 1_003)
+	if err != nil || isNew {
+		t.Fatalf("EncryptWithNewSessionPrefix = isNew:%t err:%v, want existing session", isNew, err)
+	}
+	if stats := manager.shards[1].Stats(); stats.Sessions != 0 || stats.Pending != 0 {
+		t.Fatalf("natural shard 1 mutated: %+v", stats)
+	}
+}
+
+func TestRatchetManagerCloseConcurrentWithEncrypt(t *testing.T) {
+	previous := runtime.GOMAXPROCS(4)
+	t.Cleanup(func() { runtime.GOMAXPROCS(previous) })
+
+	manager, _, peer, _ := ratchetShardPair(t, RatchetConfig{MaxSessions: 16, MaxInboundTags: 256, TagLookahead: 4})
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			var dst, plain [256]byte
+			<-start
+			for i := range 256 {
+				_, err := manager.EncryptExistingWithScratch(dst[:], plain[:], peer, nil, RatchetOptions{}, uint64(1_001+i))
+				if err != nil && !errors.Is(err, ErrRatchetClosed) {
+					t.Errorf("unexpected encrypt error during close: %v", err)
+					return
+				}
+			}
+		}()
+	}
+	close(start)
+	manager.ReleaseSensitive()
+	wg.Wait()
+}
+
+func BenchmarkRatchetManagerEncryptWithScratchParallel(b *testing.B) {
+	local, err := foundation.GenerateLocalDestination()
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer local.ReleaseSensitive()
+	manager, err := NewRatchetManager(local, RatchetConfig{MaxSessions: 64})
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer manager.ReleaseSensitive()
+
+	type peerSlot struct {
+		peer       foundation.Hash
+		pub        [32]byte
+		remoteMgr  *dataplanegarlicecies.RatchetManager
+		remotePeer foundation.Hash
+		mu         sync.Mutex
+		sent       int
+		now        uint64
+	}
+
+	const peerCount = 16
+	slots := make([]*peerSlot, peerCount)
+	for i := range peerCount {
+		remote, genErr := foundation.GenerateLocalDestination()
+		if genErr != nil {
+			b.Fatal(genErr)
+		}
+		defer remote.ReleaseSensitive()
+		remoteMgr, mgrErr := dataplanegarlicecies.NewRatchetManager(remote, dataplanegarlicecies.RatchetConfig{})
+		if mgrErr != nil {
+			b.Fatal(mgrErr)
+		}
+		defer remoteMgr.ReleaseSensitive()
+		var peer foundation.Hash
+		binary.LittleEndian.PutUint64(peer[:8], uint64(i+1))
+		pub := remote.X25519Public()
+		pkt, encErr := manager.Encrypt(make([]byte, 2048), peer, pub[:], 4, nil, 1_000)
+		if encErr != nil {
+			b.Fatal(encErr)
+		}
+		res, recErr := remoteMgr.Receive(make([]byte, 2048), make([]byte, 2048), pkt, 1_000)
+		if recErr != nil {
+			b.Fatal(recErr)
+		}
+		if _, commitErr := remoteMgr.CommitNewSession(res.Candidate, local.Hash(), 1_000); commitErr != nil {
+			b.Fatal(commitErr)
+		}
+		if _, repErr := manager.Receive(make([]byte, 2048), nil, res.Reply, 1_000); repErr != nil {
+			b.Fatal(repErr)
+		}
+		slots[i] = &peerSlot{
+			peer:       peer,
+			pub:        pub,
+			remoteMgr:  remoteMgr,
+			remotePeer: local.Hash(),
+			now:        1_001,
+		}
+	}
+
+	payload := []byte{11, 0, 1, 9}
+	var workerID uint64
+	var idMu sync.Mutex
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		idMu.Lock()
+		idx := int(workerID % peerCount)
+		workerID++
+		idMu.Unlock()
+		slot := slots[idx]
+		var dst, plain, recv [256]byte
+		for pb.Next() {
+			slot.mu.Lock()
+			packet, encErr := manager.EncryptWithScratch(dst[:], plain[:], slot.peer, slot.pub[:], 4, payload, 1_001)
+			if encErr != nil {
+				slot.mu.Unlock()
+				b.Fatal(encErr)
+			}
+			slot.sent++
+			if slot.sent == 4097 {
+				if _, recErr := slot.remoteMgr.Receive(recv[:], nil, packet, slot.now); recErr != nil {
+					slot.mu.Unlock()
+					b.Fatal(recErr)
+				}
+				rev, revErr := slot.remoteMgr.EncryptExistingWithScratch(dst[:], plain[:], slot.remotePeer, nil, RatchetOptions{}, slot.now)
+				if revErr != nil {
+					slot.mu.Unlock()
+					b.Fatal(revErr)
+				}
+				if _, recErr := manager.Receive(recv[:], nil, rev, 1_001); recErr != nil {
+					slot.mu.Unlock()
+					b.Fatal(recErr)
+				}
+				slot.sent = 0
+				slot.now += 200_000
+			} else if slot.sent%32 == 0 {
+				// Keep remoteMgr's inbound lookahead window synchronized for the DH packet.
+				if _, recErr := slot.remoteMgr.Receive(recv[:], nil, packet, slot.now); recErr != nil {
+					slot.mu.Unlock()
+					b.Fatal(recErr)
+				}
+			}
+			slot.mu.Unlock()
+		}
+	})
 }

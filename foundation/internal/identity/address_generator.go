@@ -8,7 +8,6 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"io"
-	"strings"
 	"sync"
 	"time"
 
@@ -18,34 +17,42 @@ import (
 
 const i2pBase64Alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-~"
 
+var (
+	i2pBase64Std     = base64.NewEncoding(i2pBase64Alphabet)
+	i2pBase64Raw     = i2pBase64Std.WithPadding(base64.NoPadding)
+	b32LowerEncoding = base32.NewEncoding("abcdefghijklmnopqrstuvwxyz234567").WithPadding(base32.NoPadding)
+)
+
 const localDestinationCryptoCapabilities = byte(1<<0 | 1<<1 | 1<<2)
 
 // LocalDestination holds static private/public keys and encryption capabilities for a local I2P destination
 // (ECIES-X25519, ML-KEM-768/X25519, ML-KEM-1024/X25519).
 type LocalDestination struct {
-	mu sync.RWMutex
+	// Pointer-bearing fields first to keep GC pointer scan span at 80 bytes.
 	// +checklocks:mu
 	destination []byte
-	// +checklocks:mu
-	hash Hash
-	// +checklocks:mu
-	signingType SigningKeyType
 	// +checklocks:mu
 	signingPublic ed25519.PublicKey
 	// +checklocks:mu
 	signingPrivate []byte // Ed25519 expanded private key or Red25519 scalar
 	// +checklocks:mu
+	offline *offlineSigning
+
+	mu sync.RWMutex
+	// +checklocks:mu
+	hash Hash
+	// +checklocks:mu
 	x25519Public [32]byte
 	// +checklocks:mu
 	x25519Private [32]byte
 	// +checklocks:mu
-	identityCryptoType CryptoKeyType
-	// +checklocks:mu
 	elgamalPrivate cryptography.ElGamalPrivateKey
 	// +checklocks:mu
-	cryptoCapabilities byte
+	signingType SigningKeyType
 	// +checklocks:mu
-	offline *offlineSigning
+	identityCryptoType CryptoKeyType
+	// +checklocks:mu
+	cryptoCapabilities byte
 	// +checklocks:mu
 	released bool
 }
@@ -116,8 +123,8 @@ func generateLocalDestination(signingType SigningKeyType, signingPublic ed25519.
 		return nil, ErrInvalidIdentity
 	}
 	d.hash = identity.Hash()
-	d.destination = make([]byte, base64.NewEncoding(i2pBase64Alphabet).EncodedLen(len(raw)))
-	base64.NewEncoding(i2pBase64Alphabet).Encode(d.destination, raw)
+	d.destination = make([]byte, i2pBase64Std.EncodedLen(len(raw)))
+	i2pBase64Std.Encode(d.destination, raw)
 
 	return d, nil
 }
@@ -163,8 +170,8 @@ func generateLegacyLocalDestination(signingType SigningKeyType, signingPublic ed
 		return nil, ErrInvalidIdentity
 	}
 	d.hash = identity.Hash()
-	d.destination = make([]byte, base64.NewEncoding(i2pBase64Alphabet).EncodedLen(len(raw)))
-	base64.NewEncoding(i2pBase64Alphabet).Encode(d.destination, raw)
+	d.destination = make([]byte, i2pBase64Std.EncodedLen(len(raw)))
+	i2pBase64Std.Encode(d.destination, raw)
 	return d, nil
 }
 
@@ -691,7 +698,10 @@ func (a LocalRouterAddress) SigningKeyPair() (ed25519.PublicKey, ed25519.Private
 
 // B32 returns the canonical .b32.i2p hostname corresponding to an identity hash.
 func B32(hash Hash) string {
-	return strings.ToLower(base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(hash[:])) + ".b32.i2p"
+	var buf [60]byte
+	b32LowerEncoding.Encode(buf[:52], hash[:])
+	copy(buf[52:], ".b32.i2p")
+	return string(buf[:])
 }
 
 // B32 returns the canonical .b32.i2p hostname for this local destination.
@@ -699,20 +709,119 @@ func (a LocalAddress) B32() string { return B32(a.Hash) }
 
 // EncodeI2PBase64 encodes data using the I2P Base64 alphabet (with - and ~).
 func EncodeI2PBase64(raw []byte) string {
-	return base64.NewEncoding(i2pBase64Alphabet).EncodeToString(raw)
+	return i2pBase64Std.EncodeToString(raw)
+}
+
+func i2pBase64Encodings(encoded []byte) (primary, secondary *base64.Encoding) {
+	if len(encoded) == 0 || encoded[len(encoded)-1] == '=' || len(encoded)%4 == 0 {
+		return i2pBase64Std, i2pBase64Raw
+	}
+	return i2pBase64Raw, i2pBase64Std
+}
+
+// DecodedI2PBase64Len returns the maximum decoded byte length for an I2P Base64
+// input of length encodedLen, covering both padded and unpadded encodings.
+func DecodedI2PBase64Len(encodedLen int) int {
+	if encodedLen <= 0 {
+		return 0
+	}
+	return max(i2pBase64Std.DecodedLen(encodedLen), i2pBase64Raw.DecodedLen(encodedLen))
+}
+
+func slicesOverlap(a, b []byte) bool {
+	if len(a) == 0 || len(b) == 0 {
+		return false
+	}
+	a0 := &a[0]
+	b0 := &b[0]
+	if a0 == b0 {
+		return true
+	}
+	for i := 1; i < len(b); i++ {
+		if a0 == &b[i] {
+			return true
+		}
+	}
+	for j := 1; j < len(a); j++ {
+		if b0 == &a[j] {
+			return true
+		}
+	}
+	return false
+}
+
+// DecodeI2PBase64To decodes data in the I2P Base64 alphabet (with or without
+// padding) into caller-provided dst without dynamically growing dst.
+// Overlapping dst and encoded slices are decoded via a temporary copy so unread
+// input bytes are never overwritten.
+func DecodeI2PBase64To(dst, encoded []byte) ([]byte, error) {
+	if len(encoded) == 0 {
+		return dst[:0], nil
+	}
+	primary, secondary := i2pBase64Encodings(encoded)
+	if len(dst) < primary.DecodedLen(len(encoded)) {
+		return nil, ErrDestinationSmall
+	}
+	maxDecoded := DecodedI2PBase64Len(len(encoded))
+	if slicesOverlap(dst[:min(len(dst), maxDecoded)], encoded) {
+		return decodeI2PBase64OverlapTo(dst, encoded, primary, secondary)
+	}
+	return decodeI2PBase64DisjointTo(dst, encoded, primary, secondary)
+}
+
+func decodeI2PBase64OverlapTo(dst, encoded []byte, primary, secondary *base64.Encoding) ([]byte, error) {
+	var stackScratch [1024]byte
+	var copyBuf []byte
+	if len(encoded) <= len(stackScratch) {
+		copyBuf = stackScratch[:len(encoded)]
+	} else {
+		copyBuf = make([]byte, len(encoded))
+	}
+	copy(copyBuf, encoded)
+	decoded, err := decodeI2PBase64DisjointTo(dst, copyBuf, primary, secondary)
+	clear(copyBuf)
+	return decoded, err
+}
+
+func decodeI2PBase64DisjointTo(dst, encoded []byte, primary, secondary *base64.Encoding) ([]byte, error) {
+	n, err := primary.Decode(dst, encoded)
+	if err == nil {
+		return dst[:n], nil
+	}
+	clear(dst[:n])
+	if encoded[len(encoded)-1] == '=' {
+		return nil, err
+	}
+	if len(dst) < secondary.DecodedLen(len(encoded)) {
+		return nil, ErrDestinationSmall
+	}
+	n, err = secondary.Decode(dst, encoded)
+	if err != nil {
+		clear(dst[:n])
+		return nil, err
+	}
+	return dst[:n], nil
 }
 
 // DecodeI2PBase64 decodes data in the I2P Base64 alphabet (with or without padding).
 func DecodeI2PBase64(encoded []byte) ([]byte, error) {
-	encoding := base64.NewEncoding(i2pBase64Alphabet)
-	raw := make([]byte, encoding.DecodedLen(len(encoded)))
-	n, err := encoding.Decode(raw, encoded)
+	if len(encoded) == 0 {
+		return []byte{}, nil
+	}
+	primary, secondary := i2pBase64Encodings(encoded)
+	raw := make([]byte, primary.DecodedLen(len(encoded)))
+	n, err := primary.Decode(raw, encoded)
 	if err == nil {
 		return raw[:n], nil
 	}
-	encoding = encoding.WithPadding(base64.NoPadding)
-	raw = make([]byte, encoding.DecodedLen(len(encoded)))
-	n, err = encoding.Decode(raw, encoded)
+	if encoded[len(encoded)-1] == '=' {
+		return nil, err
+	}
+	needed := secondary.DecodedLen(len(encoded))
+	if len(raw) < needed {
+		raw = make([]byte, needed)
+	}
+	n, err = secondary.Decode(raw, encoded)
 	if err != nil {
 		return nil, err
 	}
@@ -770,9 +879,8 @@ func GenerateLocalAddress() (address LocalAddress, err error) {
 	}
 
 	address.Hash = identity.Hash()
-	encoding := base64.NewEncoding(i2pBase64Alphabet)
-	address.Destination = make([]byte, encoding.EncodedLen(len(raw)))
-	encoding.Encode(address.Destination, raw)
+	address.Destination = make([]byte, i2pBase64Std.EncodedLen(len(raw)))
+	i2pBase64Std.Encode(address.Destination, raw)
 	return address, nil
 }
 

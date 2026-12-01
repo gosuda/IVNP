@@ -27,15 +27,44 @@ func TestCursorReadsBigEndianWithoutCopy(t *testing.T) {
 }
 
 func TestCursorRejectsTruncationWithoutAdvancing(t *testing.T) {
-	c := NewCursor([]byte{1})
-	if _, err := c.ReadU16(); !errors.Is(err, ErrShortBuffer) {
-		t.Fatalf("ReadU16() error = %v, want ErrShortBuffer", err)
+	c := NewCursor([]byte{1, 2, 3})
+	if _, err := c.ReadU32(); !errors.Is(err, ErrShortBuffer) {
+		t.Fatalf("ReadU32() error = %v, want ErrShortBuffer", err)
 	}
-	if got := c.Offset(); got != 0 {
-		t.Fatalf("offset after rejected read = %d, want 0", got)
+	if _, err := c.ReadU64(); !errors.Is(err, ErrShortBuffer) {
+		t.Fatalf("ReadU64() error = %v, want ErrShortBuffer", err)
+	}
+	if _, err := c.ReadU16(); err != nil {
+		t.Fatalf("ReadU16() unexpected error = %v", err)
+	}
+	if _, err := c.ReadU16(); !errors.Is(err, ErrShortBuffer) {
+		t.Fatalf("second ReadU16() error = %v, want ErrShortBuffer", err)
+	}
+	if got := c.Offset(); got != 2 {
+		t.Fatalf("offset after rejected reads = %d, want 2", got)
 	}
 	if _, err := c.ReadBytes(-1); !errors.Is(err, ErrLargeField) {
 		t.Fatalf("ReadBytes(-1) error = %v, want ErrLargeField", err)
+	}
+}
+
+func TestWriterRejectsTruncationWithoutAdvancing(t *testing.T) {
+	var dst [3]byte
+	w := NewWriter(dst[:])
+	if err := w.PutU32(1); !errors.Is(err, ErrShortBuffer) {
+		t.Fatalf("PutU32() error = %v, want ErrShortBuffer", err)
+	}
+	if err := w.PutU64(1); !errors.Is(err, ErrShortBuffer) {
+		t.Fatalf("PutU64() error = %v, want ErrShortBuffer", err)
+	}
+	if err := w.PutU16(0x0102); err != nil {
+		t.Fatalf("PutU16() unexpected error = %v", err)
+	}
+	if err := w.PutU16(0x0304); !errors.Is(err, ErrShortBuffer) {
+		t.Fatalf("second PutU16() error = %v, want ErrShortBuffer", err)
+	}
+	if got := w.Offset(); got != 2 {
+		t.Fatalf("offset after rejected writes = %d, want 2", got)
 	}
 }
 
@@ -67,5 +96,14 @@ func BenchmarkCursorU32(b *testing.B) {
 	for b.Loop() {
 		c := NewCursor(input)
 		_, _ = c.ReadU32()
+	}
+}
+
+func BenchmarkWriterPutU32(b *testing.B) {
+	var dst [4]byte
+	b.ReportAllocs()
+	for b.Loop() {
+		w := NewWriter(dst[:])
+		_ = w.PutU32(1)
 	}
 }

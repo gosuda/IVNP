@@ -261,10 +261,8 @@ func (s *ReseedAdminServer) exportRouterInfo(netID uint8, hashParam string) ([]b
 		}
 	}
 	if s.cfg.PrimaryStore != nil {
-		for _, rec := range s.cfg.PrimaryStore.Snapshot() {
-			if rec.Hash == hash && len(rec.Raw) > 0 {
-				return append([]byte(nil), rec.Raw...), http.StatusOK, nil
-			}
+		if rec, ok := s.cfg.PrimaryStore.Get(hash); ok && len(rec.Raw) > 0 {
+			return append([]byte(nil), rec.Raw...), http.StatusOK, nil
 		}
 	}
 	return nil, http.StatusNotFound, errAdminRouterInfoNotFound
@@ -313,10 +311,23 @@ func (s *ReseedAdminServer) handlePeers(w http.ResponseWriter, r *http.Request) 
 		writeAdminError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	var records []PeerRecord
+	var items []adminPeerItem
 	if netID == s.cfg.PrimaryNetID {
 		if s.cfg.PrimaryStore != nil {
-			records = s.cfg.PrimaryStore.Snapshot()
+			items = make([]adminPeerItem, 0, s.cfg.PrimaryStore.Len())
+			s.cfg.PrimaryStore.Visit(func(rec *PeerRecord) bool {
+				items = append(items, adminPeerItem{
+					Hash:        foundation.EncodeI2PBase64(rec.Hash[:]),
+					B32:         foundation.B32(rec.Hash),
+					Floodfill:   rec.IsFloodfill,
+					Transports:  peerTransportsList(rec),
+					PublishedAt: rec.PublishedAt.UnixMilli(),
+					Reachable:   rec.Stats.IsReachable,
+				})
+				return true
+			})
+		} else {
+			items = make([]adminPeerItem, 0)
 		}
 	} else {
 		runner := s.cfg.Dedicated[netID]
@@ -324,23 +335,24 @@ func (s *ReseedAdminServer) handlePeers(w http.ResponseWriter, r *http.Request) 
 			writeAdminError(w, http.StatusBadRequest, fmt.Errorf("dedicated network %d is not configured", netID).Error())
 			return
 		}
-		records = runner.PeerSnapshot()
-	}
-	items := make([]adminPeerItem, 0, len(records))
-	for _, rec := range records {
-		items = append(items, adminPeerItem{
-			Hash:        foundation.EncodeI2PBase64(rec.Hash[:]),
-			B32:         foundation.B32(rec.Hash),
-			Floodfill:   rec.IsFloodfill,
-			Transports:  peerTransportsList(rec),
-			PublishedAt: rec.PublishedAt.UnixMilli(),
-			Reachable:   rec.Stats.IsReachable,
-		})
+		records := runner.PeerSnapshot()
+		items = make([]adminPeerItem, 0, len(records))
+		for i := range records {
+			rec := &records[i]
+			items = append(items, adminPeerItem{
+				Hash:        foundation.EncodeI2PBase64(rec.Hash[:]),
+				B32:         foundation.B32(rec.Hash),
+				Floodfill:   rec.IsFloodfill,
+				Transports:  peerTransportsList(rec),
+				PublishedAt: rec.PublishedAt.UnixMilli(),
+				Reachable:   rec.Stats.IsReachable,
+			})
+		}
 	}
 	writeAdminJSON(w, http.StatusOK, adminPeersResponse{NetworkID: netID, Count: len(items), Peers: items})
 }
 
-func peerTransportsList(rec PeerRecord) []string {
+func peerTransportsList(rec *PeerRecord) []string {
 	transports := make([]string, 0, 4)
 	if rec.HasNTCP2 {
 		transports = append(transports, "NTCP2")

@@ -10,8 +10,8 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
+	"math/bits"
 
-	"golang.org/x/crypto/chacha20"
 	"golang.org/x/crypto/chacha20poly1305"
 	"gosuda.org/ivnp/dataplane/internal/transport/veil"
 )
@@ -253,14 +253,117 @@ func (c *PacketCipher) HeaderMask(sample [HeaderSampleBytes]byte) ([5]byte, erro
 		copy(mask[:], c.hpOut[:5])
 		return mask, nil
 	}
+	return chacha20HeaderMask(c.hpKey, sample), nil
+}
+
+// chacha20HeaderMask computes the 5-byte RFC 9001 Section 5.4.4 ChaCha20 header
+// protection mask directly on the stack using a single RFC 8439 ChaCha20 block
+// with counter = LE32(sample[0:4]) and nonce = sample[4:16].
+func chacha20HeaderMask(key [32]byte, sample [HeaderSampleBytes]byte) [5]byte {
+	const (
+		c0 = 0x61707865
+		c1 = 0x3320646e
+		c2 = 0x79622d32
+		c3 = 0x6b206574
+	)
+	k0 := binary.LittleEndian.Uint32(key[0:4])
+	k1 := binary.LittleEndian.Uint32(key[4:8])
+	k2 := binary.LittleEndian.Uint32(key[8:12])
+	k3 := binary.LittleEndian.Uint32(key[12:16])
+	k4 := binary.LittleEndian.Uint32(key[16:20])
+	k5 := binary.LittleEndian.Uint32(key[20:24])
+	k6 := binary.LittleEndian.Uint32(key[24:28])
+	k7 := binary.LittleEndian.Uint32(key[28:32])
 	counter := binary.LittleEndian.Uint32(sample[0:4])
-	stream, err := chacha20.NewUnauthenticatedCipher(c.hpKey[:], sample[4:16])
-	if err != nil {
-		return mask, err
+	n0 := binary.LittleEndian.Uint32(sample[4:8])
+	n1 := binary.LittleEndian.Uint32(sample[8:12])
+	n2 := binary.LittleEndian.Uint32(sample[12:16])
+
+	x0, x1, x2, x3 := uint32(c0), uint32(c1), uint32(c2), uint32(c3)
+	x4, x5, x6, x7 := k0, k1, k2, k3
+	x8, x9, x10, x11 := k4, k5, k6, k7
+	x12, x13, x14, x15 := counter, n0, n1, n2
+
+	for range 10 {
+		// Column rounds.
+		x0 += x4
+		x12 = bits.RotateLeft32(x12^x0, 16)
+		x8 += x12
+		x4 = bits.RotateLeft32(x4^x8, 12)
+		x0 += x4
+		x12 = bits.RotateLeft32(x12^x0, 8)
+		x8 += x12
+		x4 = bits.RotateLeft32(x4^x8, 7)
+
+		x1 += x5
+		x13 = bits.RotateLeft32(x13^x1, 16)
+		x9 += x13
+		x5 = bits.RotateLeft32(x5^x9, 12)
+		x1 += x5
+		x13 = bits.RotateLeft32(x13^x1, 8)
+		x9 += x13
+		x5 = bits.RotateLeft32(x5^x9, 7)
+
+		x2 += x6
+		x14 = bits.RotateLeft32(x14^x2, 16)
+		x10 += x14
+		x6 = bits.RotateLeft32(x6^x10, 12)
+		x2 += x6
+		x14 = bits.RotateLeft32(x14^x2, 8)
+		x10 += x14
+		x6 = bits.RotateLeft32(x6^x10, 7)
+
+		x3 += x7
+		x15 = bits.RotateLeft32(x15^x3, 16)
+		x11 += x15
+		x7 = bits.RotateLeft32(x7^x11, 12)
+		x3 += x7
+		x15 = bits.RotateLeft32(x15^x3, 8)
+		x11 += x15
+		x7 = bits.RotateLeft32(x7^x11, 7)
+
+		// Diagonal rounds.
+		x0 += x5
+		x15 = bits.RotateLeft32(x15^x0, 16)
+		x10 += x15
+		x5 = bits.RotateLeft32(x5^x10, 12)
+		x0 += x5
+		x15 = bits.RotateLeft32(x15^x0, 8)
+		x10 += x15
+		x5 = bits.RotateLeft32(x5^x10, 7)
+
+		x1 += x6
+		x12 = bits.RotateLeft32(x12^x1, 16)
+		x11 += x12
+		x6 = bits.RotateLeft32(x6^x11, 12)
+		x1 += x6
+		x12 = bits.RotateLeft32(x12^x1, 8)
+		x11 += x12
+		x6 = bits.RotateLeft32(x6^x11, 7)
+
+		x2 += x7
+		x13 = bits.RotateLeft32(x13^x2, 16)
+		x8 += x13
+		x7 = bits.RotateLeft32(x7^x8, 12)
+		x2 += x7
+		x13 = bits.RotateLeft32(x13^x2, 8)
+		x8 += x13
+		x7 = bits.RotateLeft32(x7^x8, 7)
+
+		x3 += x4
+		x14 = bits.RotateLeft32(x14^x3, 16)
+		x9 += x14
+		x4 = bits.RotateLeft32(x4^x9, 12)
+		x3 += x4
+		x14 = bits.RotateLeft32(x14^x3, 8)
+		x9 += x14
+		x4 = bits.RotateLeft32(x4^x9, 7)
 	}
-	stream.SetCounter(counter)
-	stream.XORKeyStream(mask[:], mask[:])
-	return mask, nil
+
+	var mask [5]byte
+	binary.LittleEndian.PutUint32(mask[0:4], x0+c0)
+	mask[4] = byte(x1 + c1)
+	return mask
 }
 
 func (c *PacketCipher) fillPacketNonce(pn uint64) []byte {

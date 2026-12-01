@@ -11,25 +11,75 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"gosuda.org/ivnp/foundation"
 )
 
+// subnetBucket stores members of an IPv4 /16 contention group without
+// allocating an inner map for the common 1-member case.
+type subnetBucket struct {
+	extra      []foundation.Hash
+	primary    foundation.Hash
+	hasPrimary bool
+}
+
+func (b *subnetBucket) add(h foundation.Hash) {
+	if !b.hasPrimary {
+		b.primary = h
+		b.hasPrimary = true
+		return
+	}
+	if b.primary == h || slices.Contains(b.extra, h) {
+		return
+	}
+	b.extra = append(b.extra, h)
+}
+
+func (b *subnetBucket) remove(h foundation.Hash) (empty bool) {
+	if !b.hasPrimary {
+		return true
+	}
+	if b.primary == h {
+		if n := len(b.extra); n > 0 {
+			b.primary = b.extra[n-1]
+			b.extra[n-1] = foundation.Hash{}
+			b.extra = b.extra[:n-1]
+			return false
+		}
+		b.primary = foundation.Hash{}
+		b.hasPrimary = false
+		return true
+	}
+	for i, eh := range b.extra {
+		if eh == h {
+			last := len(b.extra) - 1
+			b.extra[i] = b.extra[last]
+			b.extra[last] = foundation.Hash{}
+			b.extra = b.extra[:last]
+			break
+		}
+	}
+	return false
+}
+
 // PeerStore provides thread-safe, memory-bounded peer indexing and snapshot persistence.
 type PeerStore struct {
-	mu sync.RWMutex
 	// +checklocks:mu
 	peers map[foundation.Hash]*PeerRecord
 	// +checklocks:mu
-	bySubnet16 map[[2]byte]map[foundation.Hash]struct{}
+	bySubnet16 map[[2]byte]subnetBucket
+
+	mu sync.RWMutex
 	// +checklocks:mu
 	maxPeers int
 	// +checklocks:mu
 	localHash foundation.Hash
 	// +checklocks:mu
-	evictions uint64
-	networkID uint8
+	evictions  uint64
+	generation atomic.Uint64
+	networkID  uint8
 }
 
 func NewPeerStore() *PeerStore {
@@ -41,7 +91,7 @@ func NewPeerStore() *PeerStore {
 func NewPeerStoreForNetwork(networkID uint8) *PeerStore {
 	return &PeerStore{
 		peers:      make(map[foundation.Hash]*PeerRecord),
-		bySubnet16: make(map[[2]byte]map[foundation.Hash]struct{}),
+		bySubnet16: make(map[[2]byte]subnetBucket),
 		maxPeers:   MaxStorePeers,
 		networkID:  networkID,
 	}
@@ -51,6 +101,38 @@ func (s *PeerStore) Evictions() uint64 {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.evictions
+}
+
+// Generation returns a monotonic counter incremented on PeerStore mutations.
+func (s *PeerStore) Generation() uint64 {
+	return s.generation.Load()
+}
+
+// Get returns a shallow copy of the PeerRecord for hash, if present.
+func (s *PeerStore) Get(hash foundation.Hash) (PeerRecord, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	rec, ok := s.peers[hash]
+	if !ok {
+		return PeerRecord{}, false
+	}
+	return *rec, true
+}
+
+// Visit invokes fn for each retained PeerRecord while holding a read lock,
+// stopping early when fn returns false. Callers must not mutate the record or
+// acquire write locks on PeerStore inside fn.
+func (s *PeerStore) Visit(fn func(*PeerRecord) bool) {
+	if fn == nil {
+		return
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, rec := range s.peers {
+		if !fn(rec) {
+			return
+		}
+	}
 }
 
 func (s *PeerStore) SetLocalHash(h foundation.Hash) {
@@ -151,6 +233,7 @@ func (s *PeerStore) AddOrUpdateWithSeen(info foundation.NetworkDatabaseRouterInf
 		s.peers[hash] = rec
 		s.indexPeerLocked(rec)
 		s.evictDominatedLocked(rec)
+		s.generation.Add(1)
 		return rec, true
 	}
 
@@ -190,6 +273,7 @@ func (s *PeerStore) AddOrUpdateWithSeen(info foundation.NetworkDatabaseRouterInf
 		s.evictDominatedLocked(existing)
 	}
 	existing.Score = calculateScore(existing)
+	s.generation.Add(1)
 	return existing, false
 }
 
@@ -240,6 +324,7 @@ func (s *PeerStore) RecordTunnelBuildResult(hash foundation.Hash, accepted bool)
 		rec.Stats.LastTunnelAccepted = time.Now()
 	}
 	rec.Score = calculateScore(rec)
+	s.generation.Add(1)
 }
 
 // +checklocks:s.mu
@@ -390,12 +475,9 @@ func (s *PeerStore) indexPeerLocked(rec *PeerRecord) {
 			continue
 		}
 		subnet := IPv4Subnet16(ip)
-		members, ok := s.bySubnet16[subnet]
-		if !ok {
-			members = make(map[foundation.Hash]struct{}, 1)
-			s.bySubnet16[subnet] = members
-		}
-		members[rec.Hash] = struct{}{}
+		bucket := s.bySubnet16[subnet]
+		bucket.add(rec.Hash)
+		s.bySubnet16[subnet] = bucket
 	}
 }
 
@@ -406,11 +488,14 @@ func (s *PeerStore) deindexPeerLocked(rec *PeerRecord) {
 			continue
 		}
 		subnet := IPv4Subnet16(ip)
-		if members, ok := s.bySubnet16[subnet]; ok {
-			delete(members, rec.Hash)
-			if len(members) == 0 {
-				delete(s.bySubnet16, subnet)
-			}
+		bucket, ok := s.bySubnet16[subnet]
+		if !ok {
+			continue
+		}
+		if bucket.remove(rec.Hash) {
+			delete(s.bySubnet16, subnet)
+		} else {
+			s.bySubnet16[subnet] = bucket
 		}
 	}
 }
@@ -424,6 +509,7 @@ func (s *PeerStore) deletePeerLocked(hash foundation.Hash) {
 	s.deindexPeerLocked(rec)
 	delete(s.peers, hash)
 	s.evictions++
+	s.generation.Add(1)
 }
 
 // topsAnyContentionLocked reports whether rec belongs to at least one
@@ -440,14 +526,26 @@ func (s *PeerStore) topsAnyContentionLocked(rec *PeerRecord) (hasGroup, tops boo
 		if tops {
 			continue
 		}
+		bucket := s.bySubnet16[IPv4Subnet16(ip)]
+		if !bucket.hasPrimary {
+			tops = true
+			continue
+		}
 		top := true
-		for h := range s.bySubnet16[IPv4Subnet16(ip)] {
-			if h == rec.Hash {
-				continue
-			}
-			if other, ok := s.peers[h]; ok && compareRetention(other, rec) < 0 {
+		if bucket.primary != rec.Hash {
+			if other, ok := s.peers[bucket.primary]; ok && compareRetention(other, rec) < 0 {
 				top = false
-				break
+			}
+		}
+		if top {
+			for _, h := range bucket.extra {
+				if h == rec.Hash {
+					continue
+				}
+				if other, ok := s.peers[h]; ok && compareRetention(other, rec) < 0 {
+					top = false
+					break
+				}
 			}
 		}
 		if top {
@@ -462,32 +560,68 @@ func (s *PeerStore) topsAnyContentionLocked(rec *PeerRecord) (hasGroup, tops boo
 //
 // +checklocks:s.mu
 func (s *PeerStore) evictDominatedLocked(rec *PeerRecord) {
-	seen := make(map[foundation.Hash]struct{})
-	var evict []foundation.Hash
+	var (
+		firstSubnet    [2]byte
+		hasFirstSubnet bool
+		multiSubnet    bool
+		seen           map[foundation.Hash]struct{}
+		evict          []foundation.Hash
+	)
 	for _, ip := range rec.IPv4 {
 		if !ip.Is4() {
 			continue
 		}
-		for h := range s.bySubnet16[IPv4Subnet16(ip)] {
+		subnet := IPv4Subnet16(ip)
+		switch {
+		case !hasFirstSubnet:
+			firstSubnet = subnet
+			hasFirstSubnet = true
+		case subnet == firstSubnet:
+			continue
+		default:
+			multiSubnet = true
+		}
+		bucket := s.bySubnet16[subnet]
+		if !bucket.hasPrimary {
+			continue
+		}
+		if h := bucket.primary; h != rec.Hash {
+			evict, seen = s.checkDominatedMemberLocked(h, multiSubnet, evict, seen)
+		}
+		for _, h := range bucket.extra {
 			if h == rec.Hash {
 				continue
 			}
-			if _, dup := seen[h]; dup {
-				continue
-			}
-			seen[h] = struct{}{}
-			other, ok := s.peers[h]
-			if !ok {
-				continue
-			}
-			if hasGroup, tops := s.topsAnyContentionLocked(other); hasGroup && !tops {
-				evict = append(evict, h)
-			}
+			evict, seen = s.checkDominatedMemberLocked(h, multiSubnet, evict, seen)
 		}
 	}
 	for _, h := range evict {
 		s.deletePeerLocked(h)
 	}
+}
+
+// +checklocks:s.mu
+func (s *PeerStore) checkDominatedMemberLocked(h foundation.Hash, multiSubnet bool, evict []foundation.Hash, seen map[foundation.Hash]struct{}) ([]foundation.Hash, map[foundation.Hash]struct{}) {
+	if multiSubnet {
+		if seen == nil {
+			seen = make(map[foundation.Hash]struct{}, 4)
+			for _, eh := range evict {
+				seen[eh] = struct{}{}
+			}
+		}
+		if _, dup := seen[h]; dup {
+			return evict, seen
+		}
+		seen[h] = struct{}{}
+	}
+	other, ok := s.peers[h]
+	if !ok {
+		return evict, seen
+	}
+	if hasGroup, tops := s.topsAnyContentionLocked(other); hasGroup && !tops {
+		evict = append(evict, h)
+	}
+	return evict, seen
 }
 
 // probeVerified reports whether a real probe to one of rec's advertised
@@ -590,10 +724,10 @@ func (s *PeerStore) RecordProbeResult(hash foundation.Hash, success bool, rtt ti
 		if rec.Stats.ConsecutiveFails >= 2 {
 			rec.Stats.IsReachable = false
 		}
-		s.evictions++
 	}
 
 	rec.Score = calculateScore(rec)
+	s.generation.Add(1)
 }
 
 func (s *PeerStore) Snapshot() []PeerRecord {
@@ -649,6 +783,9 @@ func (s *PeerStore) LoadFromFile(filePath string) error {
 		}
 		s.peers[rec.Hash] = rec
 		s.indexPeerLocked(rec)
+	}
+	if len(loaded) > 0 {
+		s.generation.Add(1)
 	}
 	return nil
 }

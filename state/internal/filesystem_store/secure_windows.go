@@ -124,11 +124,7 @@ func ownedSecurity(file *os.File) (*windows.SECURITY_DESCRIPTOR, error) {
 	return sd, nil
 }
 
-func validatePrivateSecurity(file *os.File) error {
-	sd, err := ownedSecurity(file)
-	if err != nil {
-		return err
-	}
+func validatePrivateSecurityDescriptor(sd *windows.SECURITY_DESCRIPTOR) error {
 	owner, _, err := sd.Owner()
 	if err != nil {
 		return err
@@ -157,17 +153,34 @@ func validatePrivateSecurity(file *os.File) error {
 	return nil
 }
 
-// ValidateOwnedFile rejects foreign ownership, hard links and non-regular files.
-func ValidateOwnedFile(file *os.File) error {
-	info, err := diskInfo(file)
+func validatePrivateSecurity(file *os.File) error {
+	sd, err := ownedSecurity(file)
 	if err != nil {
 		return err
 	}
-	if info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0 || info.NumberOfLinks != 1 {
-		return ErrUnsafePermissions
+	return validatePrivateSecurityDescriptor(sd)
+}
+
+func validateOwnedDisk(file *os.File) (*windows.SECURITY_DESCRIPTOR, error) {
+	info, err := diskInfo(file)
+	if err != nil {
+		return nil, err
 	}
-	_, err = ownedSecurity(file)
+	if info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0 || info.NumberOfLinks != 1 {
+		return nil, ErrUnsafePermissions
+	}
+	return ownedSecurity(file)
+}
+
+// ValidateOwnedFile rejects foreign ownership, hard links and non-regular files.
+func ValidateOwnedFile(file *os.File) error {
+	_, err := validateOwnedDisk(file)
 	return err
+}
+
+// ValidateOwnedFileInfo matches the Unix info-sharing signature on Windows.
+func ValidateOwnedFileInfo(file *os.File, _ os.FileInfo) error {
+	return ValidateOwnedFile(file)
 }
 
 // ValidateNoSharedWrite accepts every file on Windows, where Unix mode bits do not describe write access.
@@ -175,16 +188,32 @@ func ValidateNoSharedWrite(*os.File) error {
 	return nil
 }
 
+// ValidateNoSharedWriteInfo matches the Unix info-sharing signature on Windows.
+func ValidateNoSharedWriteInfo(*os.File, os.FileInfo) error {
+	return nil
+}
+
 // ValidatePrivateFile requires a DACL granting access only to the owner, SYSTEM or administrators.
 func ValidatePrivateFile(file *os.File) error {
-	if err := ValidateOwnedFile(file); err != nil {
+	sd, err := validateOwnedDisk(file)
+	if err != nil {
 		return err
 	}
-	return validatePrivateSecurity(file)
+	return validatePrivateSecurityDescriptor(sd)
+}
+
+// ValidatePrivateFileInfo matches the Unix info-sharing signature on Windows.
+func ValidatePrivateFileInfo(file *os.File, _ os.FileInfo) error {
+	return ValidatePrivateFile(file)
 }
 
 // ValidatePrivateAccess requires an owned regular file with a private DACL.
 func ValidatePrivateAccess(file *os.File) error {
+	return ValidatePrivateFile(file)
+}
+
+// ValidatePrivateAccessInfo matches the Unix info-sharing signature on Windows.
+func ValidatePrivateAccessInfo(file *os.File, _ os.FileInfo) error {
 	return ValidatePrivateFile(file)
 }
 

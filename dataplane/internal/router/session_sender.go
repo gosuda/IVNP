@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"net/netip"
-	"sync/atomic"
 
 	dataplanentcp2 "gosuda.org/ivnp/dataplane/internal/transport/ntcp2"
 	dataplanessu2 "gosuda.org/ivnp/dataplane/internal/transport/ssu2"
@@ -51,40 +50,10 @@ func (s ntcp2SessionSender) Send(ctx context.Context, message foundation.I2NPMes
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if ctx.Done() == nil {
-		return s.sendBulk(ctx, message)
-	}
-	var finished atomic.Bool
-	retired := make(chan struct{})
-	stop := context.AfterFunc(ctx, func() {
-		defer close(retired)
-		if finished.Swap(true) {
-			return
-		}
-		// A partial TCP frame consumes the cipher nonce. Retire exactly this
-		// session, never a replacement installed for the same peer.
-		_ = s.session.Close()
-	})
-	err := s.sendBulk(ctx, message)
-	if !finished.Swap(true) {
-		if !stop() {
-			<-retired
-		}
-		return err
-	}
-	stop()
-	<-retired
-	return errors.Join(ctx.Err(), err)
-}
-
-func (s ntcp2SessionSender) sendBulk(ctx context.Context, message foundation.I2NPMessage) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
 	if s.manager.contextErr() != nil || s.manager.session(s.peer) != s.session {
 		return ErrSessionUnavailable
 	}
-	return s.manager.writeI2NP(s.session, message)
+	return s.manager.writeI2NPContext(ctx, s.session, message)
 }
 
 type ssu2SessionSender struct {
@@ -124,7 +93,7 @@ func (s ssu2SessionSender) isViable() bool {
 		return false
 	}
 	s.session.sendMu.Lock()
-	viable := !s.session.closing && s.session.send != nil && !now.Before(s.session.degradedUntil)
+	viable := !s.session.closing && s.session.send != nil && (s.session.degradedUntilNano == 0 || ssu2TimeNano(now) >= s.session.degradedUntilNano)
 	s.session.sendMu.Unlock()
 	return viable
 }
@@ -145,9 +114,9 @@ func (s ssu2SessionSender) send(ctx context.Context, message foundation.I2NPMess
 	// sendSessionDataContext revalidates liveness after every wait and copies
 	// each fragment before returning, so the view never outlives the call.
 	var frame [dataplanessu2.MaxIPv4PacketLen]byte
-	return forEachSSU2I2NPFragment(frame[:], message, ssu2SessionPacketSize(s.session), func(payload []byte, _ bool) error {
+	return forEachSSU2I2NPFragment(frame[:], message, ssu2SessionPacketSize(s.session), func(payload []byte, last bool) error {
 		return s.manager.sendSessionDataContext(ctx, s.session, payload, ssu2SessionDataOptions{
-			reliable: true, congestionControlled: true, waitEgress: true, interruptible: interruptible,
+			reliable: true, congestionControlled: true, waitEgress: last, interruptible: interruptible,
 		})
 	})
 }

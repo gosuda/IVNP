@@ -40,26 +40,26 @@ L0 packages have zero internal dependencies and rely only on the Go standard lib
 
 ### `internal/pool`
 - **`slab.go`**:
-  - `Lease`: Pooled byte-slice wrapper across 9 power-of-two size classes (`256 B` to `64 KiB`, `minClass = 8`, `maxClass = 16`). Pools `*Lease` pointers (`leaseSlabs`) to avoid slice-header boxing allocations on `sync.Pool.Put`.
+  - `Lease`: Single-allocation co-located byte-slab wrapper (`slabN { lease Lease; data [N]byte }`, `ptrSpan = 8 B`) across 10 I2P-aligned size classes (`256 B`, `512 B`, `1,088 B`, `1,536 B`, `2,048 B`, `4,224 B`, `8 KiB`, `16 KiB`, `32 KiB`, `64 KiB`). Pools `*Lease` pointers (`leaseSlabs`) to avoid slice-header boxing allocations on `sync.Pool.Put`, and returns a shared immutable sentinel for `AcquireLease(0)`.
   - `AcquireLease(n)`, `Lease.Bytes(n)`, `Lease.Release()`, `Lease.ReleaseSensitive()` (wipes full backing capacity before returning to pool).
-  - `Acquire(n)`, `Release(buf)`, `ReleaseSensitive(buf)`: Direct slice pooling helpers.
 
 ### `internal/packet`
 - **`buffer.go`**:
-  - `Buffer`: Single-owner packet buffer backed by `bufferPool` and a `pool.Lease`. Pre-allocates `reserved` header headroom and `payloadCapacity` tail room so protocols can prepend headers via `Push(n)`, append payloads via `Append(n)`, and advance read cursors via `Consume(n)` without copying.
+  - `Buffer`: Single-owner 56-byte packet buffer backed by `bufferPool` and a `pool.Lease`. Pre-allocates `reserved` header headroom and `payloadCapacity` tail room so protocols can prepend headers via `Push(n)`, append payloads via `Append(n)`, and advance read cursors via `Consume(n)` without copying.
 
 ### `internal/ingress`
 - **`recover.go`**:
   - `Boundary` (`BoundaryNTCP2Handshake` through `BoundarySAMWorker`), `Panic`, `Reporter`, `Recover`, `Report`. Isolates panics at socket and worker boundaries, captures stack traces, and converts panics into `ErrRecoveredPanic`.
 
 ### `internal/parallelism`
-- **`parallelism.go`**:
+- **`parallelism.go`, `cacheline_64.go`, `cacheline_128.go`**:
   - `CPUs()`: Returns `max(runtime.GOMAXPROCS(0), 1)`.
   - `Workers(work)`: Bounds worker pool counts to `min(CPUs(), work)`.
+  - `CacheLineSize` & `CacheLinePad`: Architecture-selected cache-line padding constants (`64 B` on amd64/386/riscv64, `128 B` on arm64/ppc64/s390x).
 
 ### `internal/relay`
 - **`relay.go`**:
-  - `Bidirectional` and `BidirectionalContained`: Copies data in both directions between two `net.Conn` endpoints using pooled 32 KiB buffers (`clear()`ed on release), propagating `CloseWrite()` half-close on clean EOF and joining errors on failure.
+  - `Bidirectional` and `BidirectionalContained`: Copies data in both directions between two `net.Conn` endpoints using `io.WriterTo`/`io.ReaderFrom` fast paths when available and pooled 16 KiB buffers otherwise (wiping `scratch[:highWater]` on normal return), propagating `CloseWrite()` half-close on clean EOF and joining errors on failure.
 
 ### `internal/simnet` (`//go:build dst || synctest`)
 - **`entropy_dst.go`**: `PinSessionEntropy(seed)` replaces `crypto/rand.Reader` with a mutex-serialized `ChaCha8` stream so OS entropy syscalls cannot perturb `synctest` goroutine scheduling.
@@ -73,12 +73,12 @@ L0 packages have zero internal dependencies and rely only on the Go standard lib
 
 - **`cryptography_subsystem.go`**: Package doc and L1 boundary marker.
 - **`sensitive.go`**: `Sensitive` interface (`ReleaseSensitive()`) and `ErrSensitiveReleased`.
-- **`chacha.go`**: `ChaCha20Poly1305` stateful AEAD wrapper (`SealTo`, `OpenTo`, `ReleaseSensitive`), stateless zero-allocation `SealChaCha20Poly1305To` / `OpenChaCha20Poly1305To`, and `NewChaCha20Stream` (initializing block counter to `1`).
-- **`x25519.go`**: `X25519PrivateKey` holding a raw `[32]byte` scalar and precomputed `[32]byte` public key, executing zero-allocation `PublicKey` and `ECDH` via `x25519ScalarMult` and wiping both arrays on `ReleaseSensitive()`.
-- **`field25519.go`**: Constant-time 4-limb (`[4]uint64`) arithmetic in $\mathbb{F}_{2^{255}-19}$ (`add`, `sub`, `mul`, `square`, `mulA24`, `invert`, `pow22523`, `fieldSqrtRatio`) and RFC 7748 Montgomery ladder (`x25519ScalarMult`) using unrolled `math/bits.Mul64` and branchless bitmask selection.
-- **`elligator.go`**: Constant-time `EncodeElligator2`, `DecodeElligator2`, and `GenerateElligator2X25519` for indistinguishable 256-bit X25519 ephemeral public keys in NTCP2, SSU2, and ECIES NewSession messages.
-- **`elgamal.go`**: Legacy I2P 2048-bit MODP Group 14 `EncryptElGamal` and `DecryptElGamal` (514-byte wire ciphertext with `0xFF || SHA256(222B plaintext) || plaintext` framing).
-- **`mlkem.go`**: Post-quantum FIPS-203 `MLKEMPublicKey` and `MLKEMPrivateKey` (64-byte seed retention) for `MLKEM768X25519` (type 6, 1184B pubkey, 1088B ciphertext) and `MLKEM1024X25519` (type 7, 1568B pubkey, 1568B ciphertext).
+- **`chacha.go`**: `ChaCha20Poly1305` stateful AEAD wrapper (`SealTo`, `OpenTo`, `ReleaseSensitive`), stateless zero-allocation `SealChaCha20Poly1305To` / `OpenChaCha20Poly1305To` / `XORChaCha20Stream`, and `NewChaCha20Stream` (initializing block counter to `1`).
+- **`x25519.go`**: `X25519PrivateKey` holding a raw `[32]byte` scalar and precomputed `[32]byte` public key (`NewX25519PrivateKey`, caller-stack `InitX25519PrivateKey`), executing zero-allocation `PublicKey` and `ECDH` via `x25519ScalarBaseMult` / `x25519ScalarMult` and wiping both arrays on `ReleaseSensitive()`.
+- **`field25519.go`**: Constant-time unsaturated 5x51-bit limb arithmetic in $\mathbb{F}_{2^{255}-19}$ (`add`, `sub`, `feMul`, `feSquare`, `feMulA24`, `invert`, `pow22523`, `fieldInvSqrt`) and RFC 7748 Montgomery ladder (`x25519ScalarMult`, `x25519ScalarBaseMult`).
+- **`elligator.go`**: Single-exponentiation constant-time `EncodeElligator2`, `DecodeElligator2`, `GenerateElligator2X25519`, and stack-only `GenerateElligator2X25519Raw` (`0 allocs/op`) for indistinguishable 256-bit X25519 ephemeral public keys in NTCP2, SSU2, and ECIES NewSession messages.
+- **`elgamal.go`**: Legacy I2P 2048-bit MODP Group 14 `EncryptElGamal` and zero-allocation constant-time `DecryptElGamal` (514-byte wire ciphertext with `0xFF || SHA256(222B plaintext) || plaintext` framing).
+- **`mlkem.go`**: Post-quantum FIPS-203 `MLKEMPublicKey` (cached encapsulation key) and `MLKEMPrivateKey` (64-byte seed retention with cached decapsulation key wiped/dropped on `ReleaseSensitive()`) for `MLKEM768X25519` (type 6, 1184B pubkey, 1088B ciphertext) and `MLKEM1024X25519` (type 7, 1568B pubkey, 1568B ciphertext).
 - **`streebog.go` & `streebog_tables.go`**: GOST R 34.11-2012 256-bit (`Sum256`) and 512-bit (`Sum512`) hash functions using 8 precomputed 64-bit lookup tables.
 - **`curve.go`**: GOST R 34.10-2012 256-bit (`Verify256`) and 512-bit (`Verify512`) elliptic curve signature verification. The foundation verifier does not call these primitives for network identities.
 
@@ -99,7 +99,7 @@ L0 packages have zero internal dependencies and rely only on the Go standard lib
 - **`foundation/internal/netdb/`**:
   - `structures.go`: Zero-copy parsers and serializers for `RouterAddress`, `RouterInfo` (`MaxRouterInfoBytes = 4096`), `Lease`, `LeaseSet` (type 1), `Lease2`, `LeaseSet2Header`, and `LeaseSet2` (type 3, including `SelectUsableEncryptionKey`).
   - `extended.go`: `MetaLease`, `MetaLeaseSet` (type 7, prefix `0x07`), and `EncryptedLeaseSet` (type 5, prefix `0x05`, blinded key hash `SHA256(sigType[2] || blindedPubKey)`).
-  - `store.go`: `MarshalDatabaseStore` and deterministic `CompressRouterInfo` (`gzip.BestCompression` with zeroed header metadata).
+  - `store.go`: `MarshalDatabaseStore` and deterministic `CompressRouterInfo` / `CompressRouterInfoTo` (`gzip.DefaultCompression` level 6 with zeroed header metadata).
 
 ### `observability/`
 - **`observability_subsystem.go`**: Public facade for metrics, health probes, and structured logging.
@@ -145,12 +145,12 @@ L0 packages have zero internal dependencies and rely only on the Go standard lib
   - `introduction.go`, `peertest.go`, `path.go`: Signed `RelayRequest`/`RelayIntro`/`RelayResponse`, 7-message `PeerTestBlock`, and `PathValidator` migration challenges.
   - `batch.go`, `batch_linux_vector.go`, `batch_linux_amd64.go`, `batch_linux_arm64.go`, `batch_stub.go`, `batch_portable.go`, `dispatch.go`: Linux 64-bit (`amd64` and `arm64`) `recvmmsg`/`sendmmsg` + `SO_RXQ_OVFL` drop counter, portable UDP batching, and bounded `Dispatcher`.
 - **`dataplane/internal/tunnel/`**:
-  - `crypto.go`: Double-IV AES-256-CBC `LayerCipher` (`EncryptInPlace`, `DecryptInPlace`) with pooled CBC block modes.
-  - `blocks.go`, `gateway.go`, `reassembly.go`: `DeliveryBlock` codec, 1028-byte `Gateway` encoder/fragmenter (up to 64 fragments), `Endpoint` checksum verifier, and slab-backed out-of-order `Reassembler` (`maxEntries = 128`, `45s` TTL).
-  - `circuits.go` & `runtime.go`: 64-shard circuit table, generation-scoped `CircuitToken`, reference-counted `circuitLifetime` draining, and self-delivery fast paths.
+  - `crypto.go`: Double-IV AES-256-CBC `LayerCipher` (`EncryptInPlace`, `DecryptInPlace`, `ReleaseSensitive`) using two lazily initialized inline CBC slots guarded by `atomic.Uint32` CAS.
+  - `blocks.go`, `gateway.go`, `reassembly.go`: `DeliveryBlock` codec, 1028-byte `Gateway` encoder/fragmenter (up to 64 fragments, pooled `ChaCha8` padding in non-DST builds), `Endpoint` checksum verifier, and embedded slab-backed out-of-order `Reassembler` (`maxEntries = 128`, `45s` TTL, `AddLeased`).
+  - `circuits.go` & `runtime.go`: 64-shard cache-line-padded circuit table with dense `noscan` slot arenas, 16-byte pointer-free `CircuitToken`, reference-counted slot draining, and self-delivery fast paths.
 - **`dataplane/internal/garlic/` & `dataplane/internal/garlic/ecies/`**:
   - `ecies/handshake.go` & `ecies/hybrid.go`: `Noise_IKelg2+hs2_25519_ChaChaPoly_SHA256` and post-quantum hybrid `Noise_IKhfselg2+hs2_25519+MLKEM768/1024_ChaChaPoly_SHA256` `Initiator`/`Responder`, bound/unbound `NewSession`, and `NewSessionReply`.
-  - `ecies/ratchet.go` & `ecies/ratchet_window.go`: Two-phase `NewSessionCandidate` commit, DH ratchet (`NextKey` block `0x07`, auto-rotate at 4096 messages), symmetric tag/key ratchets, and circular `receiveTags` window (24 initial tags, growing with use to `lookahead = 512`), and LRU session eviction under the session and tag budgets.
+  - `ecies/ratchet.go` & `ecies/ratchet_window.go`: Two-phase `NewSessionCandidate` commit, DH ratchet (`NextKey` block `0x07`, auto-rotate at 4096 messages), symmetric tag/key ratchets, circular `receiveTags` window (64 initial tags via `DefaultInitialTagWindow = 64`, growing with use to `lookahead = 512`), and LRU session eviction under the session and tag budgets.
   - `ecies/one_time_reply.go` & `ecies/router_message.go`: Single-use 8-byte tag AEAD wrapper for lookup/build replies and `Noise_N` router-to-router garlic encryption.
   - `garlic/ratchet.go`, `reply_keys.go`, `lookup_reply.go`: Sharded `RatchetManager` with 64-shard `tagShards` index, `ReserveInboundReply` ordering gate, and `ReplyKeyRegistry`.
   - `garlic/clove.go`, `serialize.go`, `newsession.go`, `send.go`, `receive.go`, `session.go`, `manager.go`, `tags.go`: Legacy ElGamal/AES+SessionTag compatibility stack and clove codecs.
@@ -160,8 +160,8 @@ L0 packages have zero internal dependencies and rely only on the Go standard lib
 - **`dataplane/internal/datagram/`**:
   - `datagram.go` & `modern.go`: `Raw` (18), `V1` (17), replay-resistant target-bound `V2` (19), and `V3` (20) codecs and verifiers.
 - **`dataplane/internal/router/`**:
-  - `router.go`, `network.go`, `control_queue.go`: I2NP expiration check, isolated control and bulk 64-shard 8-way set-associative epoch-tagged replay caches, `SocketRuntime` (`NativeSocketRuntime`), and two-tier bounded `ControlQueue`.
-  - `data_plane.go`, `destination.go`, `destination_bandwidth.go`, `prepared_routes.go`, `prepared_sender.go`: `DataPlane` coordinator, `GarlicReceiver` (including I2CP 10-byte gzip payload framing, zero-allocation stored-block fast path, and pooled `flate.Resetter` fallback), `DestinationSession`, token-bucket bandwidth limiter, and `PreparedRouteSender`.
+  - `router.go`, `network.go`, `control_queue.go`: I2NP expiration check, isolated control and bulk dynamically sharded 8-way set-associative epoch-tagged replay caches (`replayFilter`), `SocketRuntime` (`NativeSocketRuntime`), and two-tier bounded `ControlQueue`.
+  - `data_plane.go`, `destination.go`, `destination_bandwidth.go`, `prepared_routes.go`, `prepared_sender.go`: `DataPlane` coordinator, `GarlicReceiver` (including I2CP 10-byte gzip payload framing, zero-allocation stored-block fast path, and per-message `flate.NewReader` fallback), `DestinationSession`, token-bucket bandwidth limiter, and `PreparedRouteSender`.
   - `ntcp2_manager.go` & `ssu2_manager.go` (+ `ssu2_introduction.go`, `ssu2_setup_queue.go`, `ssu2_send_mutex.go`): Full transport connection managers, crossed-connection tie-breaking, SSU2 `setupQueue` vs. `authQueue` isolation, sub-second RTO deadline timer (`retransmitAndNextDue`), introducer relay management, and Fisher-Yates relay packet shuffling.
   - `session_sender.go`, `established_sender.go`, `delivery_forwarder.go`: Control-capable vs. established-only packet senders.
 

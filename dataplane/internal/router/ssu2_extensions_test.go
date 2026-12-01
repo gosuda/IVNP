@@ -79,7 +79,7 @@ func TestSSU2RelayTagPublicationAndExpiry(t *testing.T) {
 	peer[0] = 9
 	manager.mu.Lock()
 	manager.bindings = TransportBindings{LocalInfo: local, Clock: WallClock{}}
-	manager.advertisedRelays[peer] = ssu2RelayTagLease{peer: peer, tag: 77, expires: now.Add(time.Minute)}
+	manager.advertisedRelays[peer] = ssu2RelayTagLease{peer: peer, tag: 77, expiresNano: ssu2TimeNano(now.Add(time.Minute))}
 	manager.mu.Unlock()
 	if _, err := manager.publishRelaySnapshot(context.Background()); err != nil {
 		t.Fatal(err)
@@ -89,7 +89,7 @@ func TestSSU2RelayTagPublicationAndExpiry(t *testing.T) {
 		t.Fatalf("published introducers = %#v, want relay tag 77 for peer", candidates)
 	}
 	manager.mu.Lock()
-	manager.advertisedRelays[peer] = ssu2RelayTagLease{peer: peer, tag: 77, expires: now.Add(-time.Second)}
+	manager.advertisedRelays[peer] = ssu2RelayTagLease{peer: peer, tag: 77, expiresNano: ssu2TimeNano(now.Add(-time.Second))}
 	manager.mu.Unlock()
 	manager.expireExtensions(now)
 	if _, err := manager.publishRelaySnapshot(context.Background()); err != nil {
@@ -108,7 +108,7 @@ func TestSSU2NewTokenCacheExpiryAndPathTimeout(t *testing.T) {
 	manager.mu.Lock()
 	manager.bindings = TransportBindings{Clock: transportTestClock{now: now}}
 	manager.newTokens[newTokenCacheKey(peer, remote, 2)] = ssu2NewTokenLease{
-		peer: peer, endpoint: remote.String(), destination: 2, token: 3, expires: now.Add(time.Second),
+		peer: peer, endpoint: remote.String(), destination: 2, token: 3, expiresNano: ssu2TimeNano(now.Add(time.Second)),
 	}
 	if token := manager.cachedNewTokenLocked(peer, remote, 2); token != 3 {
 		manager.mu.Unlock()
@@ -118,7 +118,7 @@ func TestSSU2NewTokenCacheExpiryAndPathTimeout(t *testing.T) {
 		manager.mu.Unlock()
 		t.Fatalf("destination-isolated 1-RTT token = %d, want 0", token)
 	}
-	manager.newTokens[newTokenCacheKey(peer, remote, 2)] = ssu2NewTokenLease{destination: 2, expires: now.Add(-time.Second)}
+	manager.newTokens[newTokenCacheKey(peer, remote, 2)] = ssu2NewTokenLease{destination: 2, expiresNano: ssu2TimeNano(now.Add(-time.Second))}
 	if token := manager.cachedNewTokenLocked(peer, remote, 2); token != 0 {
 		manager.mu.Unlock()
 		t.Fatalf("expired cached token = %d, want fallback token request", token)
@@ -702,7 +702,7 @@ func TestSSU2PeerTestOutOfSessionRolesRequireApprovedExactEndpoints(t *testing.T
 		t.Fatal(err)
 	}
 	state := &ssu2PeerTestState{
-		nonce: 41, alice: alice.Hash(), bob: foundation.Hash{9}, expires: now.Add(time.Minute),
+		nonce: 41, alice: alice.Hash(), bob: foundation.Hash{9}, expiresNano: ssu2TimeNano(now.Add(time.Minute)),
 	}
 	callbacks := 0
 	manager, _ := newSSU2ConfiguredManager(t, database)
@@ -751,7 +751,7 @@ func TestSSU2PeerTestOutOfSessionRolesRequireApprovedExactEndpoints(t *testing.T
 		t.Fatal(err)
 	}
 	charlieState := &ssu2PeerTestState{
-		nonce: 42, alice: remoteAlice.Hash(), bob: foundation.Hash{8}, charlie: charlie.Hash(), expires: now.Add(time.Minute),
+		nonce: 42, alice: remoteAlice.Hash(), bob: foundation.Hash{8}, charlie: charlie.Hash(), expiresNano: ssu2TimeNano(now.Add(time.Minute)),
 	}
 	charlieManager, _ := newSSU2ConfiguredManager(t, charlieDB)
 	charlieManager.mu.Lock()
@@ -777,7 +777,7 @@ func TestSSU2RelayTagDirectionsRenewPerPeerAndCapDistinctAdvertisements(t *testi
 	manager.started = true
 	manager.ctx = context.Background()
 	manager.bindings = TransportBindings{Clock: transportTestClock{now: now}}
-	manager.relayGrants[grantPeer] = ssu2RelayTagLease{peer: grantPeer, tag: 11, expires: now.Add(time.Second)}
+	manager.relayGrants[grantPeer] = ssu2RelayTagLease{peer: grantPeer, tag: 11, expiresNano: ssu2TimeNano(now.Add(time.Second))}
 	manager.introducers[11] = grantPeer
 	manager.mu.Unlock()
 	manager.handleRelayTagRequest(&ssu2TransportSession{peer: grantPeer})
@@ -794,7 +794,7 @@ func TestSSU2RelayTagDirectionsRenewPerPeerAndCapDistinctAdvertisements(t *testi
 	for index := range ssu2RelayTarget {
 		peer := foundation.Hash{byte(index + 2)}
 		manager.mu.Lock()
-		manager.relayTagPending[peer] = now.Add(time.Second)
+		manager.relayTagPending[peer] = ssu2TimeNano(now.Add(time.Second))
 		manager.mu.Unlock()
 		manager.handleRelayTag(&ssu2TransportSession{peer: peer}, dataplanessu2.RelayTag{Tag: uint32(20 + index), Expiration: uint32(now.Add(30 * time.Second).Unix())})
 	}
@@ -806,7 +806,7 @@ func TestSSU2RelayTagDirectionsRenewPerPeerAndCapDistinctAdvertisements(t *testi
 	}
 	renewPeer := foundation.Hash{2}
 	manager.mu.Lock()
-	manager.relayTagPending[renewPeer] = now.Add(time.Second)
+	manager.relayTagPending[renewPeer] = ssu2TimeNano(now.Add(time.Second))
 	manager.mu.Unlock()
 	manager.handleRelayTag(&ssu2TransportSession{peer: renewPeer}, dataplanessu2.RelayTag{Tag: 99, Expiration: uint32(now.Add(40 * time.Second).Unix())})
 	manager.mu.RLock()
@@ -824,7 +824,7 @@ func TestSSU2RelayTagDirectionsRenewPerPeerAndCapDistinctAdvertisements(t *testi
 	}
 	extra := foundation.Hash{9}
 	manager.mu.Lock()
-	manager.relayTagPending[extra] = now.Add(time.Second)
+	manager.relayTagPending[extra] = ssu2TimeNano(now.Add(time.Second))
 	manager.mu.Unlock()
 	manager.handleRelayTag(&ssu2TransportSession{peer: extra}, dataplanessu2.RelayTag{Tag: 100, Expiration: uint32(now.Add(40 * time.Second).Unix())})
 	manager.mu.RLock()
@@ -861,7 +861,7 @@ func TestSSU2RelayPublicationWorkerRetriesToExactSnapshot(t *testing.T) {
 		manager.mu.Lock()
 		for index := range ssu2RelayTarget {
 			peer := foundation.Hash{byte(index + 1)}
-			manager.advertisedRelays[peer] = ssu2RelayTagLease{peer: peer, tag: uint32(70 + index), expires: now.Add(time.Minute)}
+			manager.advertisedRelays[peer] = ssu2RelayTagLease{peer: peer, tag: uint32(70 + index), expiresNano: ssu2TimeNano(now.Add(time.Minute))}
 		}
 		manager.relayRevision++
 		revision := manager.relayRevision

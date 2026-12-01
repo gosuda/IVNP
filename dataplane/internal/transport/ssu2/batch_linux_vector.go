@@ -26,25 +26,27 @@ var (
 )
 
 type linuxBatchState struct {
-	msgs       []mmsghdr
-	iov        []syscall.Iovec
-	names      []syscall.RawSockaddrAny
-	controls   [][64]byte
-	readCount  int
-	readErr    error
-	readOp     func(uintptr) bool
-	writeCount int
-	writeErr   error
-	writeN     int
-	writeOp    func(uintptr) bool
+	msgs          []mmsghdr
+	iov           []syscall.Iovec
+	names         []syscall.RawSockaddrAny
+	controls      [][64]byte
+	prevReadCount int
+	readCount     int
+	readErr       error
+	readOp        func(uintptr) bool
+	writeCount    int
+	writeErr      error
+	writeN        int
+	writeOp       func(uintptr) bool
 }
 
 func newBatchState(count int) any {
 	return &linuxBatchState{
-		msgs:     make([]mmsghdr, count),
-		iov:      make([]syscall.Iovec, count),
-		names:    make([]syscall.RawSockaddrAny, count),
-		controls: make([][64]byte, count),
+		msgs:          make([]mmsghdr, count),
+		iov:           make([]syscall.Iovec, count),
+		names:         make([]syscall.RawSockaddrAny, count),
+		controls:      make([][64]byte, count),
+		prevReadCount: count,
 	}
 }
 
@@ -68,9 +70,11 @@ func readBatch(c *UDPBatchConn, b *Batch) (count int, err error) {
 		return readBatchPortable(c, b)
 	}
 	state := b.state.(*linuxBatchState)
-	for i := range b.packets {
+	initCount := min(state.prevReadCount, len(b.packets))
+	for i := range initCount {
 		packet := &b.packets[i]
 		if len(packet.Data) == 0 || len(packet.Data) > MaxDatagramSize {
+			state.prevReadCount = len(b.packets)
 			return 0, ErrInvalidDatagram
 		}
 		packet.Len = 0
@@ -111,6 +115,7 @@ func readBatch(c *UDPBatchConn, b *Batch) (count int, err error) {
 	}
 
 	count = state.readCount
+	state.prevReadCount = count
 	if err != nil || count == 0 {
 		return count, err
 	}
@@ -161,6 +166,7 @@ func writeBatchPrefix(c *UDPBatchConn, b *Batch, count int) (written int, err er
 		return writeBatchPrefixPortable(c, b, count)
 	}
 	state := b.state.(*linuxBatchState)
+	state.prevReadCount = max(state.prevReadCount, count)
 	packets := b.packets[:count]
 	for i := range packets {
 		packet := &b.packets[i]

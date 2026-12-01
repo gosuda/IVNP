@@ -33,6 +33,8 @@ const (
 	defaultNTCP2MaxPending       = 64
 	defaultNTCP2MaxClockSkew     = 2 * time.Minute
 	ntcp2ReplayEntries           = 4096
+	ntcp2ReplayTableSize         = ntcp2ReplayEntries * 2
+	ntcp2ReplayTableMask         = ntcp2ReplayTableSize - 1
 )
 
 var (
@@ -81,25 +83,100 @@ type ntcp2InitiatorFactory func([]byte) (*dataplanentcp2.Initiator, error)
 type ntcp2DialAttempt struct {
 	done    chan struct{}
 	err     error
-	waiters int
 	cancel  context.CancelCauseFunc
+	waiters int
+}
+
+// ntcp2ReplayRing is a pointer-free (noscan) open-addressed anti-replay ring
+// for NTCP2 SessionRequest ephemeral key digests.
+type ntcp2ReplayRing struct {
+	entries [ntcp2ReplayEntries][32]byte
+	table   [ntcp2ReplayTableSize]uint16 // 0 = empty, otherwise slot+1
+	count   uint16
+	next    uint16
+}
+
+func (r *ntcp2ReplayRing) seenOrInsert(key [32]byte) bool {
+	idx := int(binary.LittleEndian.Uint16(key[:2])) & ntcp2ReplayTableMask
+	for {
+		entry := r.table[idx]
+		if entry == 0 {
+			break
+		}
+		if r.entries[entry-1] == key {
+			return true
+		}
+		idx = (idx + 1) & ntcp2ReplayTableMask
+	}
+	slot := int(r.next)
+	if r.count == ntcp2ReplayEntries {
+		r.deleteSlot(r.entries[slot], slot)
+		r.entries[slot] = key
+		r.insertSlot(key, slot)
+	} else {
+		r.count++
+		r.entries[slot] = key
+		r.table[idx] = uint16(slot + 1)
+	}
+	r.next = uint16((slot + 1) & (ntcp2ReplayEntries - 1))
+	return false
+}
+
+func (r *ntcp2ReplayRing) insertSlot(key [32]byte, slot int) {
+	idx := int(binary.LittleEndian.Uint16(key[:2])) & ntcp2ReplayTableMask
+	for r.table[idx] != 0 {
+		idx = (idx + 1) & ntcp2ReplayTableMask
+	}
+	r.table[idx] = uint16(slot + 1)
+}
+
+func (r *ntcp2ReplayRing) deleteSlot(key [32]byte, slot int) {
+	target := uint16(slot + 1)
+	idx := int(binary.LittleEndian.Uint16(key[:2])) & ntcp2ReplayTableMask
+	for {
+		entry := r.table[idx]
+		if entry == 0 {
+			return
+		}
+		if entry == target {
+			r.deleteAt(idx)
+			return
+		}
+		idx = (idx + 1) & ntcp2ReplayTableMask
+	}
+}
+
+func (r *ntcp2ReplayRing) deleteAt(hole int) {
+	idx := (hole + 1) & ntcp2ReplayTableMask
+	for {
+		entry := r.table[idx]
+		if entry == 0 {
+			r.table[hole] = 0
+			return
+		}
+		home := int(binary.LittleEndian.Uint16(r.entries[entry-1][:2])) & ntcp2ReplayTableMask
+		if (uint(hole-home) & ntcp2ReplayTableMask) < (uint(idx-home) & ntcp2ReplayTableMask) {
+			r.table[hole] = entry
+			hole = idx
+		}
+		idx = (idx + 1) & ntcp2ReplayTableMask
+	}
+}
+
+func (r *ntcp2ReplayRing) wipe() {
+	clear(r.entries[:])
+	clear(r.table[:])
+	r.count, r.next = 0, 0
+}
+
+type transportRuntimeState struct {
+	bindings TransportBindings
+	ctx      context.Context
 }
 
 type NTCP2Manager struct {
-	peers         TransportPeerSource
-	staticPrivate [32]byte
-	staticIV      [aes.BlockSize]byte
-	networkID     uint8
-	timeout       time.Duration
-	idleTimeout   time.Duration
-	keepalive     time.Duration
-	maxClockSkew  time.Duration
-	maxSessions   int
-	mu            sync.RWMutex
-	// +checklocks:mu
-	started bool
-	// +checklocks:mu
-	closed bool
+	peers        TransportPeerSource
+	runtimeState atomic.Pointer[transportRuntimeState]
 	// +checklocks:mu
 	listener net.Listener
 	// +checklocks:mu
@@ -111,34 +188,43 @@ type NTCP2Manager struct {
 	// +checklocks:mu
 	err     error
 	done    chan struct{}
-	close   sync.Once
-	wg      sync.WaitGroup
 	pending chan struct{}
 	// +checklocks:mu
 	sessions map[foundation.Hash]*dataplanentcp2.Session
 	// +checklocks:mu
 	sessionsInbound map[foundation.Hash]bool
-	activeSessions  atomic.Int32
 	// +checklocks:mu
 	drainingSessions map[*dataplanentcp2.Session]struct{}
 	// +checklocks:mu
-	dialing  map[foundation.Hash]*ntcp2DialAttempt
-	replayMu sync.Mutex
+	dialing map[foundation.Hash]*ntcp2DialAttempt
 	// +checklocks:replayMu
-	replay [ntcp2ReplayEntries][32]byte
-	// +checklocks:replayMu
-	replaySeen map[[32]byte]struct{}
-	// +checklocks:replayMu
-	replayCount uint16
-	// +checklocks:replayMu
-	next               uint16
+	replay             *ntcp2ReplayRing
 	reporter           ingress.Reporter
 	metrics            *observability.Registry
 	logger             *slog.Logger
 	readSessionRequest ntcp2SessionRequestReader
 	newInitiator       ntcp2InitiatorFactory
 	admitPeer          PeerAdmissionFunc
-	addressPolicy      dialAddressPolicy
+
+	timeout        time.Duration
+	idleTimeout    time.Duration
+	keepalive      time.Duration
+	maxClockSkew   time.Duration
+	maxSessions    int
+	wg             sync.WaitGroup
+	mu             sync.RWMutex
+	replayMu       sync.Mutex
+	close          sync.Once
+	activeSessions atomic.Int32
+	staticPrivate  [32]byte
+	staticIV       [aes.BlockSize]byte
+	addressPolicy  dialAddressPolicy
+	networkID      uint8
+	closedFlag     atomic.Bool
+	// +checklocks:mu
+	started bool
+	// +checklocks:mu
+	closed bool
 }
 
 // +checklocksexclude:m.mu
@@ -147,9 +233,9 @@ func (m *NTCP2Manager) releaseSensitive() {
 	clear(m.staticPrivate[:])
 	clear(m.staticIV[:])
 	m.replayMu.Lock()
-	clear(m.replay[:])
-	clear(m.replaySeen)
-	m.replayCount, m.next = 0, 0
+	if m.replay != nil {
+		m.replay.wipe()
+	}
 	m.replayMu.Unlock()
 }
 
@@ -190,7 +276,6 @@ func NewNTCP2Manager(config NTCP2ManagerConfig) (*NTCP2Manager, error) {
 		sessionsInbound:    make(map[foundation.Hash]bool),
 		drainingSessions:   make(map[*dataplanentcp2.Session]struct{}),
 		dialing:            make(map[foundation.Hash]*ntcp2DialAttempt),
-		replaySeen:         make(map[[32]byte]struct{}, ntcp2ReplayEntries),
 		reporter:           config.PanicReporter,
 		metrics:            config.Metrics,
 		logger:             config.Logger,
@@ -241,6 +326,7 @@ func (m *NTCP2Manager) Start(parent context.Context, bindings TransportBindings)
 	m.bindings = bindings
 	m.ctx, m.cancel = context.WithCancel(parent)
 	ctx := m.ctx
+	m.runtimeState.Store(&transportRuntimeState{bindings: bindings, ctx: ctx})
 	m.mu.Unlock()
 
 	m.wg.Go(func() {
@@ -266,6 +352,7 @@ func (m *NTCP2Manager) Start(parent context.Context, bindings TransportBindings)
 func (m *NTCP2Manager) Close() error {
 	var closeErr error
 	m.close.Do(func() {
+		m.closedFlag.Store(true)
 		m.mu.Lock()
 		m.closed = true
 		listener := m.listener
@@ -539,7 +626,11 @@ func (m *NTCP2Manager) Send(ctx context.Context, peer foundation.Hash, message f
 }
 
 func (m *NTCP2Manager) writeI2NP(session *dataplanentcp2.Session, message foundation.I2NPMessage) error {
-	err := writeNTCP2I2NP(session, message)
+	return m.writeI2NPContext(context.Background(), session, message)
+}
+
+func (m *NTCP2Manager) writeI2NPContext(ctx context.Context, session *dataplanentcp2.Session, message foundation.I2NPMessage) error {
+	err := writeNTCP2I2NPContext(ctx, session, message)
 	if err == nil && m.metrics != nil {
 		m.metrics.AddTransportSentBytes(uint64(dataplanentcp2.BlockHeaderLen + foundation.I2NPTransportHeaderLen + len(message.Payload)))
 	}
@@ -902,10 +993,11 @@ func (m *NTCP2Manager) establishedConn(conn net.Conn) net.Conn {
 	if m.idleTimeout == 0 && m.keepalive == 0 {
 		return conn
 	}
-	idle := &ntcp2IdleConn{Conn: conn, timeout: m.idleTimeout}
+	now := time.Now()
+	idle := &ntcp2IdleConn{Conn: conn, epoch: now, timeout: m.idleTimeout}
 	idle.recordActivity()
 	if m.keepalive > 0 {
-		idle.nextKeepaliveNano.Store(time.Now().Add(jitteredKeepalive(m.keepalive)).UnixNano())
+		idle.nextKeepaliveNano.Store(monoTimeNano(now.Add(jitteredKeepalive(m.keepalive)), now))
 	}
 	if m.idleTimeout > 0 {
 		idle.mu.Lock()
@@ -917,6 +1009,8 @@ func (m *NTCP2Manager) establishedConn(conn net.Conn) net.Conn {
 
 type ntcp2IdleConn struct {
 	net.Conn
+	epochOnce         sync.Once
+	epoch             time.Time
 	mu                sync.Mutex
 	timeout           time.Duration
 	lastActivityNano  atomic.Int64
@@ -926,6 +1020,15 @@ type ntcp2IdleConn struct {
 	timer *time.Timer
 	// +checklocks:mu
 	closed bool
+}
+
+func (c *ntcp2IdleConn) monoBase() time.Time {
+	c.epochOnce.Do(func() {
+		if c.epoch.IsZero() {
+			c.epoch = time.Now()
+		}
+	})
+	return c.epoch
 }
 
 func (c *ntcp2IdleConn) Read(p []byte) (int, error) {
@@ -945,11 +1048,13 @@ func (c *ntcp2IdleConn) Write(p []byte) (int, error) {
 }
 
 func (c *ntcp2IdleConn) recordActivity() {
-	c.lastActivityNano.Store(time.Now().UnixNano())
+	base := c.monoBase()
+	c.lastActivityNano.Store(int64(time.Since(base)))
 }
 
 func (c *ntcp2IdleConn) lastActivity() time.Time {
-	return time.Unix(0, c.lastActivityNano.Load())
+	base := c.monoBase()
+	return base.Add(time.Duration(c.lastActivityNano.Load()))
 }
 
 func (c *ntcp2IdleConn) expire() {
@@ -958,8 +1063,7 @@ func (c *ntcp2IdleConn) expire() {
 		c.mu.Unlock()
 		return
 	}
-	lastActivity := time.Unix(0, c.lastActivityNano.Load())
-	if remaining := c.timeout - time.Since(lastActivity); remaining > 0 {
+	if remaining := c.timeout - time.Since(c.lastActivity()); remaining > 0 {
 		c.timer.Reset(remaining)
 		c.mu.Unlock()
 		return
@@ -1009,16 +1113,17 @@ func (m *NTCP2Manager) keepaliveLoop(ctx context.Context) {
 const ntcp2KeepaliveWriteTimeout = 10 * time.Second
 
 func (m *NTCP2Manager) sendKeepalives(ctx context.Context, now time.Time, sessions []*dataplanentcp2.Session) {
-	nowNano := now.UnixNano()
 	minIdle := m.keepalive * 4 / 5
 	for _, session := range sessions {
 		tracked, ok := session.Conn().(*ntcp2IdleConn)
 		if !ok {
 			continue
 		}
+		base := tracked.monoBase()
+		nowNano := monoTimeNano(now, base)
 		nextNano := tracked.nextKeepaliveNano.Load()
 		if nextNano == 0 {
-			tracked.nextKeepaliveNano.Store(now.Add(jitteredKeepalive(m.keepalive)).UnixNano())
+			tracked.nextKeepaliveNano.Store(nowNano + int64(jitteredKeepalive(m.keepalive)))
 			continue
 		}
 		if nowNano < nextNano {
@@ -1026,10 +1131,10 @@ func (m *NTCP2Manager) sendKeepalives(ctx context.Context, now time.Time, sessio
 		}
 		last := tracked.lastActivity()
 		if now.Sub(last) < minIdle {
-			tracked.nextKeepaliveNano.Store(last.Add(jitteredKeepalive(m.keepalive)).UnixNano())
+			tracked.nextKeepaliveNano.Store(monoTimeNano(last.Add(jitteredKeepalive(m.keepalive)), base))
 			continue
 		}
-		tracked.nextKeepaliveNano.Store(now.Add(jitteredKeepalive(m.keepalive)).UnixNano())
+		tracked.nextKeepaliveNano.Store(nowNano + int64(jitteredKeepalive(m.keepalive)))
 		if tracked.keepaliveInFlight.Swap(true) {
 			continue
 		}
@@ -1097,9 +1202,10 @@ func (m *NTCP2Manager) readSession(peer foundation.Hash, session *dataplanentcp2
 		m.mu.Unlock()
 		_ = session.Close()
 	}()
-	plaintext := make([]byte, dataplanentcp2.MaxPlaintextFrame)
+	frameBuf := make([]byte, dataplanentcp2.MaxEncryptedFrame)
+	defer clear(frameBuf)
 	for {
-		frame, err := session.Read(plaintext)
+		frame, err := session.Read(frameBuf)
 		if err != nil {
 			readErr = err
 			return
@@ -1145,19 +1251,36 @@ func (m *NTCP2Manager) handleNTCP2Frame(peer foundation.Hash, frame []byte) bool
 }
 
 func (m *NTCP2Manager) handleNTCP2I2NPBlock(peer foundation.Hash, data []byte) bool {
-	message, err := decodeNTCP2I2NP(data)
-	if err != nil {
-		return false
-	}
 	bindings := m.currentBindings()
 	nowMillis := uint64(bindings.Clock.Now().UnixMilli())
-	var handleErr error
+	var (
+		message   foundation.I2NPMessage
+		err       error
+		handleErr error
+	)
 	switch {
 	case bindings.HandleI2NPFrom != nil:
+		message, err = decodeNTCP2I2NPView(data)
+		if err != nil {
+			return false
+		}
 		handleErr = bindings.HandleI2NPFrom(peer, message, nowMillis, false)
+	case bindings.HandleI2NP == nil && bindings.HandleI2NPContext != nil:
+		message, err = decodeNTCP2I2NPView(data)
+		if err != nil {
+			return false
+		}
+		handleErr = bindings.HandleI2NPContext(m.currentContext(), peer, message, nowMillis, false)
 	case bindings.HandleI2NP == nil:
+		if _, err = decodeNTCP2I2NPView(data); err != nil {
+			return false
+		}
 		handleErr = ErrNTCP2Session
 	default:
+		message, err = decodeNTCP2I2NP(data)
+		if err != nil {
+			return false
+		}
 		handleErr = bindings.HandleI2NP(message, nowMillis, false)
 	}
 	if handleErr != nil && m.logger != nil {
@@ -1260,9 +1383,7 @@ func (m *NTCP2Manager) admitInboundPeer(peer foundation.NetworkDatabaseRouterInf
 	}
 	// Policy denial precedes NetDB admission so a rejected peer's RouterInfo
 	// is never stored by this context.
-	m.mu.RLock()
-	ctx := m.ctx
-	m.mu.RUnlock()
+	ctx := m.currentContext()
 	request := PeerAdmission{Peer: peer.Hash(), RouterInfo: peer, Transport: PeerTransportNTCP2, Inbound: true, RemoteAddr: remote}
 	if admitErr := runPeerAdmission(ctx, m.admitPeer, m.reporter, ingress.BoundaryNTCP2Handshake, request); admitErr != nil {
 		if m.logger != nil {
@@ -1506,26 +1627,49 @@ func decodeNTCP2I2NP(data []byte) (foundation.I2NPMessage, error) {
 	}, nil
 }
 
+// decodeNTCP2I2NPView returns a zero-copy I2NPMessage view backed by data.
+// Callers must not retain message.Payload beyond the synchronous dispatch call.
+func decodeNTCP2I2NPView(data []byte) (foundation.I2NPMessage, error) {
+	header, err := foundation.I2NPParseTransportHeader(data)
+	if err != nil {
+		return foundation.I2NPMessage{}, err
+	}
+	payload := data[foundation.I2NPTransportHeaderLen:]
+	return foundation.I2NPMessage{
+		Header:  foundation.I2NPHeader{Type: header.Type, ID: header.ID, Expiration: header.Expiration},
+		Payload: payload[:len(payload):len(payload)],
+	}, nil
+}
+
 func writeNTCP2I2NP(session *dataplanentcp2.Session, message foundation.I2NPMessage) error {
+	return writeNTCP2I2NPContext(context.Background(), session, message)
+}
+
+func writeNTCP2I2NPContext(ctx context.Context, session *dataplanentcp2.Session, message foundation.I2NPMessage) error {
 	if len(message.Payload) > foundation.I2NPI2PDMaxPayload {
 		return foundation.I2NPErrPayloadTooLarge
 	}
 	plaintextLen := dataplanentcp2.BlockHeaderLen + foundation.I2NPTransportHeaderLen + len(message.Payload)
-	lease, ok := pool.AcquireLease(plaintextLen)
+	wireLen := dataplanentcp2.FrameLengthLen + plaintextLen + dataplanentcp2.FrameTagLen
+	lease, ok := pool.AcquireLease(wireLen)
 	if !ok {
 		return foundation.I2NPErrPayloadTooLarge
 	}
 	defer lease.Release()
-	plaintext, ok := lease.Bytes(plaintextLen)
+	buf, ok := lease.Bytes(wireLen)
 	if !ok {
 		return io.ErrShortBuffer
 	}
+	plaintext := buf[dataplanentcp2.FrameLengthLen : dataplanentcp2.FrameLengthLen+plaintextLen]
 	plaintext[0] = dataplanentcp2.BlockI2NP
-	binary.BigEndian.PutUint16(plaintext[1:3], uint16(len(plaintext)-dataplanentcp2.BlockHeaderLen))
+	binary.BigEndian.PutUint16(plaintext[1:3], uint16(plaintextLen-dataplanentcp2.BlockHeaderLen))
 	if err := marshalNTCP2I2NPTo(plaintext[dataplanentcp2.BlockHeaderLen:], message); err != nil {
 		return err
 	}
-	return session.Write(plaintext)
+	if ctx == nil || ctx.Done() == nil {
+		return session.WriteInPlace(buf, plaintextLen)
+	}
+	return session.WriteInPlaceContext(ctx, buf, plaintextLen)
 }
 
 func writeAll(conn net.Conn, data []byte) error {
@@ -1552,6 +1696,9 @@ func (m *NTCP2Manager) session(peer foundation.Hash) *dataplanentcp2.Session {
 
 // +checklocksexclude:m.mu
 func (m *NTCP2Manager) currentBindings() TransportBindings {
+	if st := m.runtimeState.Load(); st != nil {
+		return st.bindings
+	}
 	m.mu.RLock()
 	bindings := m.bindings
 	m.mu.RUnlock()
@@ -1559,7 +1706,24 @@ func (m *NTCP2Manager) currentBindings() TransportBindings {
 }
 
 // +checklocksexclude:m.mu
+func (m *NTCP2Manager) currentContext() context.Context {
+	if st := m.runtimeState.Load(); st != nil {
+		return st.ctx
+	}
+	m.mu.RLock()
+	ctx := m.ctx
+	m.mu.RUnlock()
+	return ctx
+}
+
+// +checklocksexclude:m.mu
 func (m *NTCP2Manager) contextErr() error {
+	if m.closedFlag.Load() {
+		return ErrNTCP2Session
+	}
+	if st := m.runtimeState.Load(); st != nil {
+		return st.ctx.Err()
+	}
 	m.mu.RLock()
 	ctx := m.ctx
 	m.mu.RUnlock()
@@ -1590,21 +1754,10 @@ func (m *NTCP2Manager) replayedRequest(obfuscatedEphemeral []byte) bool {
 	key := foundation.Sum(obfuscatedEphemeral)
 	m.replayMu.Lock()
 	defer m.replayMu.Unlock()
-	if m.replaySeen == nil {
-		m.replaySeen = make(map[[32]byte]struct{}, ntcp2ReplayEntries)
+	if m.replay == nil {
+		m.replay = new(ntcp2ReplayRing)
 	}
-	if _, seen := m.replaySeen[key]; seen {
-		return true
-	}
-	if m.replayCount == ntcp2ReplayEntries {
-		delete(m.replaySeen, m.replay[m.next])
-	} else {
-		m.replayCount++
-	}
-	m.replay[m.next] = key
-	m.replaySeen[key] = struct{}{}
-	m.next = (m.next + 1) % ntcp2ReplayEntries
-	return false
+	return m.replay.seenOrInsert(key)
 }
 
 // +checklocksexclude:m.mu

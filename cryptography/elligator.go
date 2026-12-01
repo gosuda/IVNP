@@ -16,41 +16,30 @@ func EncodeElligator2(dst, public []byte, random io.Reader) (bool, error) {
 	if len(dst) < 32 || len(public) != 32 {
 		return false, ErrElligator
 	}
-	if random ==
-		nil {
-		random = rand.Reader
-	}
 
 	x := fieldLoad(public)
-	canonical := x.lessMask(fieldP)
+	canonical := fieldRawLessMask(x, fieldP)
 	valid := canonical &^ x.zeroMask() &^ x.equalMask(fieldNegA)
 	if valid != ^uint64(0) {
 		return false, ErrElligator
 	}
 
-	// r0² = x / (2 * (-x - A)). Check eligibility first to avoid consuming random bytes when ineligible.
+	// Both representatives share s = sqrt(1 / (2*x*(-x - A))):
+	// r0 = x*s satisfies r0^2 = x / (2*(-x - A)), and r1 = (-x - A)*s = 1 / (2*r0).
+	// Check eligibility first to avoid consuming random bytes when ineligible.
 	xA := x.add(fieldA).neg()
-	r0, square := fieldSqrtRatio(x, fieldTwo.mul(xA))
+	s, square := fieldInvSqrt(x.mul(xA.add(xA)))
 	if square != ^uint64(0) {
 		return false, nil
 	}
-	var entropy byte
-	if reader, ok := random.(interface{ ReadByte() (byte, error) }); ok {
-		var err error
-		entropy, err = reader.ReadByte()
-		if err != nil {
-			return false, err
-		}
-	} else {
-		var buffer [1]byte
-		if _, err := io.ReadFull(random, buffer[:]); err != nil {
-			return false, err
-		}
-		entropy = buffer[0]
+
+	entropy, err := readRandomByte(random)
+	if err != nil {
+		return false, err
 	}
-	r1 := fieldTwo.mul(r0).invert()
-	r := fieldSelect(r1, r0, 0-uint64(entropy&1))
-	r = fieldSelect(r.neg(), r, r.lessOrEqualMask(fieldHalf)^uint64(0xffffffffffffffff))
+
+	r := fieldSelect(xA, x, 0-uint64(entropy&1)).mul(s)
+	r = fieldSelect(r.neg(), r, ^r.lessOrEqualMask(fieldHalf))
 
 	var encoded [32]byte
 	r.store(encoded[:])
@@ -72,14 +61,23 @@ func DecodeElligator2(dst, encoded []byte) error {
 	r := fieldLoad(representative[:])
 	valid := r.lessOrEqualMask(fieldHalf)
 
-	d := fieldOne.add(fieldTwo.mul(r.square()))
-	v := fieldNegA.mul(d.invert())
-	vSquared := v.square()
-	t := vSquared.mul(v)
-	t = t.add(fieldA.mul(vSquared))
-	t = t.add(v)
-	other := v.neg().sub(fieldA)
-	x := fieldSelect(v, other, fieldIsSquareNonzero(t))
+	// With d = 1 + 2*r^2 and v = -A/d, the curve test value is t = N/d^3 where
+	// N = A*(A^2*2*r^2 - d^2). Letting g = N*d and w = g*d^2 = N*d^3 lets a single
+	// pow22523 produce X = g^((p-1)/2) * d^(p-2) = chi(t) * d^(-1):
+	//   d*X ==  1  => t is a square     => x = v = -A*X
+	//   d*X == -1  => t is a non-square => x = -v - A = -A*X - A
+	r2 := r.square()
+	twoR2 := r2.add(r2)
+	d := fieldOne.add(twoR2)
+	d2 := d.square()
+	n := fieldA.mul(fieldA2.mul(twoR2).sub(d2))
+	nd2 := n.mul(d2)
+	w := nd2.mul(d)
+	y4 := w.pow22523().squareN(2)
+	xInv := y4.mul(nd2).mul(w)
+	isSquare := d.mul(xInv).equalMask(fieldOne)
+	u := fieldNegA.mul(xInv)
+	x := fieldSelect(u, u.sub(fieldA), isSquare)
 
 	if valid != ^uint64(0) {
 		return ErrElligator
@@ -90,28 +88,80 @@ func DecodeElligator2(dst, encoded []byte) error {
 	return nil
 }
 
+// GenerateElligator2X25519Raw generates an ephemeral X25519 keypair whose public key
+// can be encoded with Elligator2, keeping all intermediates on the stack and wiping
+// failed candidate scalars immediately.
+func GenerateElligator2X25519Raw(random io.Reader) (priv, pub, rep [32]byte, err error) {
+	for range 128 {
+		if err = readRandom32(random, &priv); err != nil {
+			clear(priv[:])
+			clear(pub[:])
+			clear(rep[:])
+			return [32]byte{}, [32]byte{}, [32]byte{}, err
+		}
+		x25519ScalarBaseMult(&pub, &priv)
+		ok, encodeErr := EncodeElligator2(rep[:], pub[:], random)
+		if encodeErr != nil {
+			clear(priv[:])
+			clear(pub[:])
+			clear(rep[:])
+			return [32]byte{}, [32]byte{}, [32]byte{}, encodeErr
+		}
+		if ok {
+			return priv, pub, rep, nil
+		}
+		clear(priv[:])
+	}
+	clear(priv[:])
+	clear(pub[:])
+	clear(rep[:])
+	return [32]byte{}, [32]byte{}, [32]byte{}, ErrElligator
+}
+
 // GenerateElligator2X25519 generates an ephemeral X25519 key whose public key can be
 // encoded with Elligator2, retrying until an eligible key is found (up to 128 attempts).
 func GenerateElligator2X25519(random io.Reader) (*ecdh.PrivateKey, [32]byte, error) {
-	if random ==
-		nil {
-		random = rand.Reader
+	priv, _, rep, err := GenerateElligator2X25519Raw(random)
+	if err != nil {
+		return nil, [32]byte{}, err
 	}
+	defer clear(priv[:])
+	private, err := ecdh.X25519().NewPrivateKey(priv[:])
+	if err != nil {
+		return nil, [32]byte{}, err
+	}
+	return private, rep, nil
+}
 
-	curve := ecdh.X25519()
-	for range 128 {
-		private, err := curve.GenerateKey(random)
-		if err != nil {
-			return nil, [32]byte{}, err
+func readRandomByte(random io.Reader) (byte, error) {
+	if random == nil || random == rand.Reader {
+		var buffer [1]byte
+		if _, err := rand.Read(buffer[:]); err != nil {
+			return 0, err
 		}
-		var encoded [32]byte
-		ok, err := EncodeElligator2(encoded[:], private.PublicKey().Bytes(), random)
-		if err != nil {
-			return nil, [32]byte{}, err
-		}
-		if ok {
-			return private, encoded, nil
-		}
+		return buffer[0], nil
 	}
-	return nil, [32]byte{}, ErrElligator
+	if reader, ok := random.(interface{ ReadByte() (byte, error) }); ok {
+		return reader.ReadByte()
+	}
+	var buffer [1]byte
+	if _, err := io.ReadFull(random, buffer[:]); err != nil {
+		return 0, err
+	}
+	return buffer[0], nil
+}
+
+func readRandom32(random io.Reader, dst *[32]byte) error {
+	if random == nil || random == rand.Reader {
+		_, err := rand.Read(dst[:])
+		return err
+	}
+	var tmp [32]byte
+	if _, err := io.ReadFull(random, tmp[:]); err != nil {
+		clear(tmp[:])
+		return err
+	}
+	*dst = tmp
+	clear(tmp[:])
+	return nil
 }

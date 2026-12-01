@@ -348,10 +348,11 @@ func TestDestinationDataUsesI2CPGzipHeader(t *testing.T) {
 	data := make([]byte, 4+len(gzipPayload))
 	binary.BigEndian.PutUint32(data[:4], uint32(len(gzipPayload)))
 	copy(data[4:], gzipPayload)
-	protocol, fromPort, toPort, decoded, err := parseDestinationData(data)
+	protocol, fromPort, toPort, decoded, lease, err := parseDestinationData(data)
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer lease.Release()
 	if protocol != dataplanestreamingtunnel.ProtocolStreaming || fromPort != 1234 || toPort != 5678 || !bytes.Equal(decoded, payload) {
 		t.Fatalf("decoded Data = protocol %d ports %d/%d payload %q", protocol, fromPort, toPort, decoded)
 	}
@@ -365,18 +366,20 @@ func TestDestinationDataUsesI2CPGzipHeader(t *testing.T) {
 	if !bytes.Equal(encoded[4:8], []byte{0x1f, 0x8b, 0x08, 0x00}) || encoded[13] != dataplanestreamingtunnel.ProtocolStreaming {
 		t.Fatalf("I2CP gzip header = %x", encoded[4:14])
 	}
-	_, _, _, roundTrip, err := parseDestinationData(encoded)
+	_, _, _, roundTrip, storedLease, err := parseDestinationData(encoded)
 	if err != nil || !bytes.Equal(roundTrip, payload) {
 		t.Fatalf("stored-block round trip = %q, %v", roundTrip, err)
 	}
+	storedLease.Release()
 	if allocs := testing.AllocsPerRun(100, func() {
-		_, _, _, _, _ = parseDestinationData(encoded)
+		_, _, _, _, l, _ := parseDestinationData(encoded)
+		l.Release()
 	}); allocs != 0 {
 		t.Fatalf("stored-block parseDestinationData allocs = %v, want 0", allocs)
 	}
 	corrupted := append([]byte(nil), encoded...)
 	corrupted[len(corrupted)-5] ^= 0xff
-	if _, _, _, _, err = parseDestinationData(corrupted); !errors.Is(err, ErrGarlicPacket) {
+	if _, _, _, _, _, err = parseDestinationData(corrupted); !errors.Is(err, ErrGarlicPacket) {
 		t.Fatalf("corrupted stored-block CRC error = %v, want %v", err, ErrGarlicPacket)
 	}
 }
@@ -392,9 +395,11 @@ func BenchmarkParseDestinationDataStoredBlock(b *testing.B) {
 	b.ReportAllocs()
 	b.SetBytes(int64(len(payload)))
 	for b.Loop() {
-		if _, _, _, _, err := parseDestinationData(encoded); err != nil {
+		_, _, _, _, lease, err := parseDestinationData(encoded)
+		if err != nil {
 			b.Fatal(err)
 		}
+		lease.Release()
 	}
 }
 
@@ -418,9 +423,11 @@ func BenchmarkParseDestinationDataCompressed(b *testing.B) {
 	b.ReportAllocs()
 	b.SetBytes(int64(len(payload)))
 	for b.Loop() {
-		if _, _, _, _, err := parseDestinationData(data); err != nil {
+		_, _, _, _, lease, err := parseDestinationData(data)
+		if err != nil {
 			b.Fatal(err)
 		}
+		lease.Release()
 	}
 }
 
@@ -966,11 +973,50 @@ func TestGarlicReceiverUnregisterWaitsForInflightAndReleasesStaticKey(t *testing
 			t.Fatal(err)
 		}
 		defer local.ReleaseSensitive()
+		remote, err := foundation.GenerateLegacyLocalDestination()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer remote.ReleaseSensitive()
+		other, err := foundation.GenerateLegacyLocalDestination()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer other.ReleaseSensitive()
 		ratchet, err := dataplanegarlic.NewRatchetManager(local, dataplanegarlic.RatchetConfig{})
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer ratchet.ReleaseSensitive()
+		remoteRatchet, err := dataplanegarlic.NewRatchetManager(remote, dataplanegarlic.RatchetConfig{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer remoteRatchet.ReleaseSensitive()
+		otherRatchet, err := dataplanegarlic.NewRatchetManager(other, dataplanegarlic.RatchetConfig{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer otherRatchet.ReleaseSensitive()
+
+		// Establish an existing-session ratchet between local and remote.
+		remotePub := remote.X25519Public()
+		initPkt, err := ratchet.Encrypt(make([]byte, 2048), remote.Hash(), remotePub[:], uint16(foundation.CryptoX25519), nil, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		initRes, err := remoteRatchet.Receive(make([]byte, 2048), make([]byte, 2048), initPkt, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer initRes.Candidate.Discard()
+		if _, err := remoteRatchet.CommitNew(initRes.Candidate, local.Hash(), now); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ratchet.Receive(make([]byte, 2048), nil, initRes.Reply, now); err != nil {
+			t.Fatal(err)
+		}
+
 		staticBytes := bytes.Repeat([]byte{0x42}, 32)
 		private, err := ecdh.X25519().NewPrivateKey(staticBytes)
 		if err != nil {
@@ -979,7 +1025,7 @@ func TestGarlicReceiverUnregisterWaitsForInflightAndReleasesStaticKey(t *testing
 		inFlight := make(chan struct{})
 		releaseInFlight := make(chan struct{})
 		service := NewService(Sinks{})
-		service.SetGarlicSink(func(I2NPSource, foundation.I2NPMessage) error {
+		service.SetDestinationSink(func(_, _ foundation.Hash, _ foundation.I2NPMessage) error {
 			close(inFlight)
 			<-releaseInFlight
 			return nil
@@ -995,26 +1041,41 @@ func TestGarlicReceiverUnregisterWaitsForInflightAndReleasesStaticKey(t *testing
 		if err != nil {
 			t.Fatal(err)
 		}
-		innerMessage := foundation.I2NPMessage{
-			Header:  foundation.I2NPHeader{Type: foundation.I2NPGarlic, ID: 100, Expiration: now + 60_000},
-			Payload: []byte{0, 0, 0, 0},
-		}
-		sealed, err := dataplanegarlicecies.SealRouterMessage(make([]byte, 4096), private.PublicKey().Bytes(), innerMessage, now, bytes.NewReader(bytes.Repeat([]byte{0x77}, 32)))
+		removeOther, err := receiver.RegisterDestination(other.Hash(), GarlicDestination{Ratchet: otherRatchet})
 		if err != nil {
 			t.Fatal(err)
 		}
-		outerPayload := make([]byte, 4+len(sealed))
-		binary.BigEndian.PutUint32(outerPayload[:4], uint32(len(sealed)))
-		copy(outerPayload[4:], sealed)
-		outerGarlic := foundation.I2NPMessage{
-			Header:  foundation.I2NPHeader{Type: foundation.I2NPGarlic, ID: 1, Expiration: now + 60_000},
-			Payload: outerPayload,
+
+		dataBody := []byte{0, 0, 0, 4, 't', 'e', 's', 't'}
+		clovePayload, err := appendRatchetGarlicClove(make([]byte, 256), dataplanegarlic.Delivery{
+			Type: dataplanegarlic.DeliveryDestination, To: local.Hash(),
+		}, foundation.I2NPMessage{
+			Header:  foundation.I2NPHeader{Type: foundation.I2NPData, ID: 7, Expiration: now + 60_000},
+			Payload: dataBody,
+		})
+		if err != nil {
+			t.Fatal(err)
 		}
+		destPacket, err := remoteRatchet.EncryptExisting(make([]byte, 512), local.Hash(), clovePayload, dataplanegarlic.RatchetOptions{}, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		destOuterPayload := make([]byte, 4+len(destPacket))
+		binary.BigEndian.PutUint32(destOuterPayload[:4], uint32(len(destPacket)))
+		copy(destOuterPayload[4:], destPacket)
+		destGarlic := foundation.I2NPMessage{
+			Header:  foundation.I2NPHeader{Type: foundation.I2NPGarlic, ID: 1, Expiration: now + 60_000},
+			Payload: destOuterPayload,
+		}
+
 		handleDone := make(chan error, 1)
 		go func() {
-			handleDone <- receiver.HandleGarlic(outerGarlic)
+			handleDone <- receiver.HandleGarlic(destGarlic)
 		}()
 		<-inFlight
+
+		// Unregistering an unrelated destination must not wait for local's in-flight receive.
+		removeOther()
 
 		removeDone := make(chan struct{})
 		go func() {
@@ -1041,6 +1102,23 @@ func TestGarlicReceiverUnregisterWaitsForInflightAndReleasesStaticKey(t *testing
 		if _, ok := receiver.BandwidthSnapshot(local.Hash()); ok {
 			t.Fatal("unregistered destination remained visible in BandwidthSnapshot")
 		}
+
+		innerMessage := foundation.I2NPMessage{
+			Header:  foundation.I2NPHeader{Type: foundation.I2NPGarlic, ID: 100, Expiration: now + 60_000},
+			Payload: []byte{0, 0, 0, 0},
+		}
+		sealed, err := dataplanegarlicecies.SealRouterMessage(make([]byte, 4096), private.PublicKey().Bytes(), innerMessage, now, bytes.NewReader(bytes.Repeat([]byte{0x77}, 32)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		outerPayload := make([]byte, 4+len(sealed))
+		binary.BigEndian.PutUint32(outerPayload[:4], uint32(len(sealed)))
+		copy(outerPayload[4:], sealed)
+		outerGarlic := foundation.I2NPMessage{
+			Header:  foundation.I2NPHeader{Type: foundation.I2NPGarlic, ID: 2, Expiration: now + 60_000},
+			Payload: outerPayload,
+		}
+
 		receiver.ReleaseSensitive()
 		receiver.ReleaseSensitive()
 		if _, err := receiver.RegisterDestination(local.Hash(), GarlicDestination{Ratchet: ratchet}); !errors.Is(err, ErrDataPlaneConfig) {
@@ -1296,5 +1374,62 @@ func TestGarlicReceiverDeliversLocalDataClovesToDestination(t *testing.T) {
 	}
 	if gotFrom != f.remoteHash || gotTo != f.localHash || !bytes.Equal(gotBody, content) {
 		t.Fatalf("delivered = from %x to %x body %q, want from %x to %x body %q", gotFrom, gotTo, gotBody, f.remoteHash, f.localHash, content)
+	}
+}
+
+func TestGarlicReceiverCorruptedTaggedPacketSkipsNewSessionRetry(t *testing.T) {
+	f := newRatchetReceiverFixture(t)
+	f.establish(t)
+
+	content := []byte("tagged-auth-check")
+	data := make([]byte, 4+len(content))
+	binary.BigEndian.PutUint32(data, uint32(len(content)))
+	copy(data[4:], content)
+	payload, err := appendRatchetGarlicClove(make([]byte, 256), dataplanegarlic.Delivery{Type: dataplanegarlic.DeliveryLocal}, foundation.I2NPMessage{
+		Header: foundation.I2NPHeader{Type: foundation.I2NPData, ID: 91, Expiration: f.now + 1000}, Payload: data,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify Receive reports TagMatched=true on a corrupted existing-session packet.
+	badDirect, err := f.remote.EncryptExisting(make([]byte, 512), f.localHash, payload, dataplanegarlic.RatchetOptions{}, f.now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	badDirect[len(badDirect)-1] ^= 0xff
+	res, recvErr := f.local.Receive(make([]byte, 512), nil, badDirect, f.now)
+	if recvErr == nil || !res.TagMatched {
+		t.Fatalf("corrupted tagged Receive = (TagMatched=%t, err=%v), want (true, non-nil)", res.TagMatched, recvErr)
+	}
+
+	// Through HandleGarlic, a corrupted tagged packet must fail cleanly without
+	// corrupting session state for subsequent valid traffic.
+	badViaReceiver, err := f.remote.EncryptExisting(make([]byte, 512), f.localHash, payload, dataplanegarlic.RatchetOptions{}, f.now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	badViaReceiver[len(badViaReceiver)-1] ^= 0xff
+	if !f.local.HasTag(badViaReceiver) {
+		t.Fatal("expected live session tag before HandleGarlic")
+	}
+	if err := f.receive(badViaReceiver); !errors.Is(err, ErrGarlicDestination) {
+		t.Fatalf("corrupted tagged HandleGarlic error = %v, want %v", err, ErrGarlicDestination)
+	}
+
+	delivered := false
+	f.receiver.service.SetDestinationSink(func(_, _ foundation.Hash, _ foundation.I2NPMessage) error {
+		delivered = true
+		return nil
+	})
+	good, err := f.remote.EncryptExisting(make([]byte, 512), f.localHash, payload, dataplanegarlic.RatchetOptions{}, f.now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.receive(good); err != nil {
+		t.Fatalf("subsequent valid packet failed: %v", err)
+	}
+	if !delivered {
+		t.Fatal("subsequent valid packet was not delivered")
 	}
 }

@@ -8,7 +8,9 @@ import (
 	"errors"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"gosuda.org/ivnp/cryptography"
@@ -19,12 +21,25 @@ import (
 
 var errInboundBuildReturnSessionUnavailable = errors.New("creator has no inbound build return session")
 
-type buildCounterReader struct{ value byte }
+type buildCounterReader struct {
+	counter uint32
+	state   uint64
+}
 
 func (r *buildCounterReader) Read(dst []byte) (int, error) {
 	for index := range dst {
-		r.value++
-		dst[index] = r.value
+		r.counter++
+		if r.counter <= 255 {
+			dst[index] = byte(r.counter)
+			continue
+		}
+		if r.state == 0 {
+			r.state = 0x9e3779b97f4a7c15
+		}
+		r.state ^= r.state << 13
+		r.state ^= r.state >> 7
+		r.state ^= r.state << 17
+		dst[index] = byte(r.state >> 56)
 	}
 	return len(dst), nil
 }
@@ -521,7 +536,8 @@ func TestBuildManagerRetainsEveryTimedOutBuildUntilJavaGraceExpires(t *testing.T
 
 	now = start + buildRequestTimeout() + buildReplyGracePeriod
 	manager.Expire(now)
-	if retained[0].keys[0] != (ShortBuildKeys{}) || retained[1].keys[0] != (ShortBuildKeys{}) {
+	if len(retained[0].keys) != 0 || retained[0].keyStorage[0] != (ShortBuildKeys{}) ||
+		len(retained[1].keys) != 0 || retained[1].keyStorage[0] != (ShortBuildKeys{}) {
 		t.Fatal("oldest grace batch retained key material at expiry")
 	}
 	for _, tag := range retainedTags[:manager.maxPending] {
@@ -1691,4 +1707,149 @@ func TestBuildManagerReleaseSensitiveClearsOwnedKeys(t *testing.T) {
 	if _, err = manager.StartOutbound(context.Background(), OutboundBuild{}); !errors.Is(err, ErrBuildConfig) {
 		t.Fatalf("StartOutbound after release = %v", err)
 	}
+}
+
+func TestBuildManagerSharedTimerExpiresEarliestAndGraceInSynctest(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		hop, _ := testShortBuildHop(t, "shared-timer-hop", 501)
+		replyKeys := newBuildReplyRegistry()
+		now := func() uint64 { return uint64(time.Now().UnixMilli()) }
+		manager, err := NewBuildManager(BuildManagerConfig{
+			Runtime:   dataplane.TunnelNewRuntime(dataplane.TunnelRuntimeConfig{Now: now}),
+			Sender:    buildDiscardSender{},
+			ReplyKeys: replyKeys,
+			Now:       now,
+			Random:    &buildXorShiftReader{state: 77},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(manager.ReleaseSensitive)
+
+		// Start a later-expiring build first, then an earlier-expiring build;
+		// the single shared timer must reschedule to the earlier deadline.
+		start := now()
+		hopLater := hop
+		hopLater.ReceiveTunnelID = 502
+		laterID, err := manager.StartOutbound(t.Context(), OutboundBuild{
+			CircuitID: 601, Hops: []ShortBuildHop{hopLater},
+			ReplyRouter: foundation.Hash{5}, ReplyTunnelID: 61,
+			ExpiresAt: start + 2_000,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		earlierID, err := manager.StartOutbound(t.Context(), OutboundBuild{
+			CircuitID: 602, Hops: []ShortBuildHop{hop},
+			ReplyRouter: foundation.Hash{6}, ReplyTunnelID: 62,
+			ExpiresAt: start + 500,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if manager.Pending() != 2 {
+			t.Fatalf("pending = %d, want 2", manager.Pending())
+		}
+
+		<-time.After(500 * time.Millisecond)
+		synctest.Wait()
+		if manager.Pending() != 1 {
+			t.Fatalf("pending after earlier deadline = %d, want 1", manager.Pending())
+		}
+
+		// Cancel the later build before its deadline; grace entry for earlierID remains.
+		manager.removePending(laterID)
+		if manager.Pending() != 0 {
+			t.Fatalf("pending after removing later build = %d, want 0", manager.Pending())
+		}
+
+		// Advance to earlierID's grace expiry (start + 500ms + 60s).
+		<-time.After(time.Duration(buildReplyGracePeriod) * time.Millisecond)
+		synctest.Wait()
+
+		manager.mu.Lock()
+		recentCount := len(manager.recent)
+		armed := manager.deadlineArmed
+		manager.mu.Unlock()
+		if recentCount != 0 || armed {
+			t.Fatalf("after grace expiry: recent=%d armed=%t (earlierID=%d)", recentCount, armed, earlierID)
+		}
+		if len(replyKeys.entries) != 0 {
+			t.Fatalf("reply keys remaining after grace expiry = %d", len(replyKeys.entries))
+		}
+	})
+}
+
+func TestBuildManagerSharedTimerRecoversFromBackwardClockStepInSynctest(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		hop, _ := testShortBuildHop(t, "clock-slew-hop", 509)
+		replyKeys := newBuildReplyRegistry()
+		var clockSkewMillis atomic.Int64
+		now := func() uint64 { return uint64(time.Now().UnixMilli() + clockSkewMillis.Load()) }
+		manager, err := NewBuildManager(BuildManagerConfig{
+			Runtime:   dataplane.TunnelNewRuntime(dataplane.TunnelRuntimeConfig{Now: now}),
+			Sender:    buildDiscardSender{},
+			ReplyKeys: replyKeys,
+			Now:       now,
+			Random:    &buildXorShiftReader{state: 88},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(manager.ReleaseSensitive)
+
+		start := now()
+		if _, err = manager.StartOutbound(t.Context(), OutboundBuild{
+			CircuitID: 610, Hops: []ShortBuildHop{hop},
+			ReplyRouter: foundation.Hash{7}, ReplyTunnelID: 71,
+			ExpiresAt: start + 500,
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Step wall clock backward by 300ms before the initial 500ms timer fires.
+		// When the timer fires at +500ms monotonic, now() is only start+200ms, so
+		// the callback must re-arm the shared timer instead of wedging permanently.
+		clockSkewMillis.Store(-300)
+		<-time.After(500 * time.Millisecond)
+		synctest.Wait()
+
+		if manager.Pending() != 1 {
+			t.Fatalf("pending after early wake = %d, want 1", manager.Pending())
+		}
+		manager.mu.Lock()
+		armed := manager.deadlineArmed
+		manager.mu.Unlock()
+		if !armed {
+			t.Fatal("shared deadline timer stayed disarmed after backward wall-clock step")
+		}
+
+		// Advancing the remaining 300ms must fire the re-armed timer and expire the build.
+		<-time.After(300 * time.Millisecond)
+		synctest.Wait()
+		if manager.Pending() != 0 {
+			t.Fatalf("pending after re-armed deadline = %d, want 0", manager.Pending())
+		}
+
+		// A spurious early callback before the next deadline must also keep the timer armed.
+		hop2 := hop
+		hop2.ReceiveTunnelID = 510
+		start2 := now()
+		if _, err = manager.StartOutbound(t.Context(), OutboundBuild{
+			CircuitID: 611, Hops: []ShortBuildHop{hop2},
+			ReplyRouter: foundation.Hash{8}, ReplyTunnelID: 72,
+			ExpiresAt: start2 + 400,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		manager.handleDeadlineTimer()
+		if manager.Pending() != 1 {
+			t.Fatalf("pending after spurious early fire = %d, want 1", manager.Pending())
+		}
+		<-time.After(400 * time.Millisecond)
+		synctest.Wait()
+		if manager.Pending() != 0 {
+			t.Fatalf("pending after second deadline = %d, want 0", manager.Pending())
+		}
+	})
 }

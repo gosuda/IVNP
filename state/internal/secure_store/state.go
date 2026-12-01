@@ -278,11 +278,11 @@ func (s *Store) LoadOrCreate() (Bundle, error) {
 	if err != nil {
 		return Bundle{}, err
 	}
-	defer bundle.ReleaseSensitive()
 	if err := s.save(bundle); err != nil {
+		bundle.ReleaseSensitive()
 		return Bundle{}, err
 	}
-	return cloneBundle(bundle), nil
+	return bundle, nil
 }
 
 // +checklocks:s.mu
@@ -393,12 +393,12 @@ func (s *Store) save(bundle Bundle) error {
 }
 
 func (s *Store) readState() ([]byte, error) {
-	file, err := s.openPrivateFile(s.StatePath)
+	file, info, err := s.openPrivateFileInfo(s.StatePath)
 	if err != nil {
 		return nil, err
 	}
 	defer file.Close()
-	data, err := filesystemstore.ReadBoundedFile(file, int64(s.maxStateBytes()))
+	data, err := filesystemstore.ReadBoundedFileInfo(file, info, int64(s.maxStateBytes()))
 	if err != nil {
 		if errors.Is(err, filesystemstore.ErrTooLarge) {
 			return nil, fmt.Errorf("%w: file exceeds limit", ErrInvalidState)
@@ -409,12 +409,12 @@ func (s *Store) readState() ([]byte, error) {
 }
 
 func (s *Store) loadMasterKey() ([]byte, error) {
-	file, err := s.openPrivateFile(s.MasterKeyPath)
+	file, info, err := s.openPrivateFileInfo(s.MasterKeyPath)
 	if err != nil {
 		return nil, err
 	}
 	defer file.Close()
-	key, err := filesystemstore.ReadBoundedFile(file, masterKeySize)
+	key, err := filesystemstore.ReadBoundedFileInfo(file, info, masterKeySize)
 	if err != nil {
 		return nil, err
 	}
@@ -479,7 +479,7 @@ func (s *Store) encodeBundle(bundle Bundle) ([]byte, error) {
 	if err := s.validateBundle(bundle, false); err != nil {
 		return nil, err
 	}
-	capacity := 2 + len(bundle.Router.RouterIdentity) + ed25519.PrivateKeySize + 32 + 32 + aes.BlockSize + 32 + 32 + 2 + 2
+	capacity := 2 + len(bundle.Router.RouterIdentity) + ed25519.PrivateKeySize + 32 + 32 + aes.BlockSize + 32 + 32 + 2 + 2 + 2 + 2
 	for name, address := range bundle.Destinations {
 		capacity += 1 + len(name) + 2 + len(address.Destination) + ed25519.PrivateKeySize + cryptography.ElGamalPrivateKeySize
 	}
@@ -683,7 +683,7 @@ func (s *Store) decodeBundle(data []byte) (Bundle, error) {
 			}
 			nameLen := int(data[0])
 			data = data[1:]
-			if nameLen == 0 || nameLen > s.maxNameBytes() || nameLen > len(data) {
+			if nameLen == 0 || nameLen > s.maxNameBytes() || len(data) < nameLen+2 {
 				return Bundle{}, ErrInvalidState
 			}
 			name := string(data[:nameLen])
@@ -740,7 +740,7 @@ func (s *Store) decodeBundle(data []byte) (Bundle, error) {
 			}
 			nameLen := int(data[0])
 			data = data[1:]
-			if nameLen == 0 || nameLen > s.maxNameBytes() || nameLen > len(data) {
+			if nameLen == 0 || nameLen > s.maxNameBytes() || len(data) < nameLen+2 {
 				return Bundle{}, ErrInvalidState
 			}
 			name := string(data[:nameLen])
@@ -779,7 +779,7 @@ func (s *Store) decodeBundle(data []byte) (Bundle, error) {
 			}
 			nameLen := int(data[0])
 			data = data[1:]
-			if nameLen == 0 || nameLen > s.maxNameBytes() || nameLen > len(data) {
+			if nameLen == 0 || nameLen > s.maxNameBytes() || len(data) < nameLen+2 {
 				return Bundle{}, ErrInvalidState
 			}
 			name := string(data[:nameLen])
@@ -830,6 +830,9 @@ func (s *Store) decodeBundle(data []byte) (Bundle, error) {
 				copy(policies[index].DHPublic[:], data[32:64])
 				copy(policies[index].PSK[:], data[64:96])
 				data = data[96:]
+				if err := validateRemoteELSAuth(policies[index]); err != nil {
+					return Bundle{}, ErrInvalidState
+				}
 				hash := identity.Hash()
 				if _, exists := seen[hash]; exists {
 					return Bundle{}, ErrInvalidState
@@ -860,9 +863,11 @@ func (s *Store) decodeBundle(data []byte) (Bundle, error) {
 	return bundle, nil
 }
 
-func (s *Store) validateBundle(bundle Bundle, privateDestinationsVerified bool) error {
-	if err := validateRouterAddress(bundle.Router); err != nil {
-		return fmt.Errorf("router: %w", err)
+func (s *Store) validateBundle(bundle Bundle, fromDecode bool) error {
+	if !fromDecode {
+		if err := validateRouterAddress(bundle.Router); err != nil {
+			return fmt.Errorf("router: %w", err)
+		}
 	}
 	if len(bundle.NTCP2StaticPrivate) != 32 || len(bundle.NTCP2StaticIV) != aes.BlockSize || len(bundle.SSU2StaticPrivate) != 32 || len(bundle.SSU2IntroKey) != 32 {
 		return fmt.Errorf("transport length: %w", ErrInvalidBundle)
@@ -892,26 +897,25 @@ func (s *Store) validateBundle(bundle Bundle, privateDestinationsVerified bool) 
 	if len(bundle.Destinations)+len(bundle.DestinationPrivate) > s.maxDestinations() {
 		return fmt.Errorf("destination count: %w", ErrInvalidBundle)
 	}
-	for name, address := range bundle.Destinations {
-		if name == "" || len(name) > s.maxNameBytes() || !utf8.ValidString(name) || bundle.DestinationPrivate[name] != nil {
-			return fmt.Errorf("legacy destination name %q: %w", name, ErrInvalidBundle)
+	if !fromDecode {
+		for name, address := range bundle.Destinations {
+			if name == "" || len(name) > s.maxNameBytes() || !utf8.ValidString(name) || bundle.DestinationPrivate[name] != nil {
+				return fmt.Errorf("legacy destination name %q: %w", name, ErrInvalidBundle)
+			}
+			if err := validateAddress(address); err != nil {
+				return fmt.Errorf("legacy destination %q: %w", name, err)
+			}
 		}
-		if err := validateAddress(address); err != nil {
-			return fmt.Errorf("legacy destination %q: %w", name, err)
+		for name, private := range bundle.DestinationPrivate {
+			if name == "" || len(name) > s.maxNameBytes() || !utf8.ValidString(name) || len(private) == 0 || bundle.Destinations[name].Destination != nil {
+				return ErrInvalidBundle
+			}
+			destination, err := foundation.ImportLocalDestination(private)
+			if err != nil {
+				return ErrInvalidBundle
+			}
+			destination.ReleaseSensitive()
 		}
-	}
-	for name, private := range bundle.DestinationPrivate {
-		if name == "" || len(name) > s.maxNameBytes() || !utf8.ValidString(name) || len(private) == 0 || bundle.Destinations[name].Destination != nil {
-			return ErrInvalidBundle
-		}
-		if privateDestinationsVerified {
-			continue
-		}
-		destination, err := foundation.ImportLocalDestination(private)
-		if err != nil {
-			return ErrInvalidBundle
-		}
-		destination.ReleaseSensitive()
 	}
 	if len(bundle.EncryptedLeaseSetPolicies) > len(bundle.Destinations)+len(bundle.DestinationPrivate) {
 		return ErrInvalidBundle
@@ -931,45 +935,54 @@ func (s *Store) validateBundle(bundle Bundle, privateDestinationsVerified bool) 
 	if len(bundle.DestinationAddressPolicies) > len(bundle.Destinations)+len(bundle.DestinationPrivate) {
 		return ErrInvalidBundle
 	}
-	var zero [32]byte
-	for name, policies := range bundle.DestinationAddressPolicies {
-		validateBundleRejected := (bundle.Destinations[name].Destination == nil && bundle.DestinationPrivate[name] == nil) || len(policies) == 0
-		if !validateBundleRejected {
-			validateBundleRejected = len(policies) > s.maxDestinations()
+	if !fromDecode {
+		for name, policies := range bundle.DestinationAddressPolicies {
+			validateBundleRejected := (bundle.Destinations[name].Destination == nil && bundle.DestinationPrivate[name] == nil) || len(policies) == 0
+			if !validateBundleRejected {
+				validateBundleRejected = len(policies) > s.maxDestinations()
+			}
+			if validateBundleRejected {
+				return ErrInvalidBundle
+			}
+			seen := make(map[foundation.Hash]struct{}, len(policies))
+			for _, policy := range policies {
+				identity, consumed, err := foundation.ParseIdentity(policy.Identity)
+				if err != nil || consumed != len(policy.Identity) || len(policy.Secret) > 0xffff {
+					return ErrInvalidBundle
+				}
+				hash := identity.Hash()
+				if _, exists := seen[hash]; exists {
+					return ErrInvalidBundle
+				}
+				seen[hash] = struct{}{}
+				if err := validateRemoteELSAuth(policy); err != nil {
+					return err
+				}
+			}
 		}
-		if validateBundleRejected {
+	}
+	return nil
+}
+
+func validateRemoteELSAuth(policy RemoteELSAuthorization) error {
+	var zero [32]byte
+	switch policy.Kind {
+	case RemoteELSAuthorizationNone:
+		if policy.DHPrivate != zero || policy.DHPublic != zero || policy.PSK != zero {
 			return ErrInvalidBundle
 		}
-		seen := make(map[foundation.Hash]struct{}, len(policies))
-		for _, policy := range policies {
-			identity, consumed, err := foundation.ParseIdentity(policy.Identity)
-			if err != nil || consumed != len(policy.Identity) || len(policy.Secret) > 0xffff {
-				return ErrInvalidBundle
-			}
-			hash := identity.Hash()
-			if _, exists := seen[hash]; exists {
-				return ErrInvalidBundle
-			}
-			seen[hash] = struct{}{}
-			switch policy.Kind {
-			case RemoteELSAuthorizationNone:
-				if policy.DHPrivate != zero || policy.DHPublic != zero || policy.PSK != zero {
-					return ErrInvalidBundle
-				}
-			case RemoteELSAuthorizationDH:
-				private, privateErr := ecdh.X25519().NewPrivateKey(policy.DHPrivate[:])
-				public, publicErr := ecdh.X25519().NewPublicKey(policy.DHPublic[:])
-				if privateErr != nil || publicErr != nil || !bytes.Equal(private.PublicKey().Bytes(), public.Bytes()) || policy.PSK != zero {
-					return ErrInvalidBundle
-				}
-			case RemoteELSAuthorizationPSK:
-				if policy.DHPrivate != zero || policy.DHPublic != zero {
-					return ErrInvalidBundle
-				}
-			default:
-				return ErrInvalidBundle
-			}
+	case RemoteELSAuthorizationDH:
+		private, privateErr := ecdh.X25519().NewPrivateKey(policy.DHPrivate[:])
+		public, publicErr := ecdh.X25519().NewPublicKey(policy.DHPublic[:])
+		if privateErr != nil || publicErr != nil || !bytes.Equal(private.PublicKey().Bytes(), public.Bytes()) || policy.PSK != zero {
+			return ErrInvalidBundle
 		}
+	case RemoteELSAuthorizationPSK:
+		if policy.DHPrivate != zero || policy.DHPublic != zero {
+			return ErrInvalidBundle
+		}
+	default:
+		return ErrInvalidBundle
 	}
 	return nil
 }
@@ -987,22 +1000,18 @@ func validateAddress(address foundation.LocalAddress) error {
 	if len(signingRest) != 0 || len(cryptoRest) != 0 || !bytes.Equal(address.SigningPublic, signingFirst) || !bytes.Equal(address.EncryptionPublic[:], cryptoFirst) {
 		return ErrInvalidBundle
 	}
+	return validateAddressKeys(address)
+}
+
+func validateAddressKeys(address foundation.LocalAddress) error {
 	canonicalPrivate := ed25519.NewKeyFromSeed(address.SigningPrivate[:ed25519.SeedSize])
-	if !bytes.Equal(canonicalPrivate, address.SigningPrivate) || !bytes.Equal(canonicalPrivate[ed25519.SeedSize:], address.SigningPublic) {
+	validSigning := bytes.Equal(canonicalPrivate, address.SigningPrivate) && bytes.Equal(canonicalPrivate[ed25519.SeedSize:], address.SigningPublic)
+	clear(canonicalPrivate)
+	if !validSigning {
 		return ErrInvalidBundle
 	}
-	if address.EncryptionPrivate == (cryptography.ElGamalPrivateKey{}) {
-		return nil
-	}
-	// Encrypting and decrypting a fixed valid legacy block verifies the stored
-	// ElGamal exponent against the public key as well as validating its range.
-	plaintext := make([]byte, cryptography.ElGamalPlaintextSize)
-	ciphertext, err := cryptography.EncryptElGamal(make([]byte, cryptography.ElGamalCiphertextSize), address.EncryptionPublic, plaintext)
-	if err != nil {
-		return ErrInvalidBundle
-	}
-	decrypted, err := cryptography.DecryptElGamal(make([]byte, cryptography.ElGamalPlaintextSize), address.EncryptionPrivate, ciphertext)
-	if err != nil || !bytes.Equal(decrypted, plaintext) {
+	derived, err := cryptography.ElGamalPublicFromPrivate(address.EncryptionPrivate)
+	if err != nil || derived != address.EncryptionPublic {
 		return ErrInvalidBundle
 	}
 	return nil
@@ -1034,11 +1043,16 @@ func parseRouterAddress(data []byte) (foundation.LocalRouterAddress, []byte, err
 	data = data[identityLength+ed25519.PrivateKeySize+32:]
 	wipe := func() {
 		clear(address.RouterIdentity)
+		clear(address.SigningPublic)
 		clear(address.SigningPrivate)
+		clear(address.X25519Public[:])
 		clear(address.X25519Private[:])
 	}
 	identity, consumed, err := foundation.ParseIdentity(address.RouterIdentity)
-	if err != nil || consumed != len(address.RouterIdentity) {
+	if err != nil || consumed != len(address.RouterIdentity) ||
+		identity.Certificate().Type != foundation.CertificateKey ||
+		identity.SigningKeyType() != foundation.SigningEdDSASHA512Ed25519 ||
+		identity.CryptoKeyType() != foundation.CryptoX25519 {
 		wipe()
 		return foundation.LocalRouterAddress{}, nil, ErrInvalidState
 	}
@@ -1051,7 +1065,25 @@ func parseRouterAddress(data []byte) (foundation.LocalRouterAddress, []byte, err
 	address.Hash = identity.Hash()
 	address.SigningPublic = append(ed25519.PublicKey(nil), signing...)
 	copy(address.X25519Public[:], crypto)
+	if err := validateRouterKeys(address); err != nil {
+		wipe()
+		return foundation.LocalRouterAddress{}, nil, ErrInvalidState
+	}
 	return address, data, nil
+}
+
+func validateRouterKeys(address foundation.LocalRouterAddress) error {
+	canonicalPrivate := ed25519.NewKeyFromSeed(address.SigningPrivate[:ed25519.SeedSize])
+	validSigning := bytes.Equal(canonicalPrivate, address.SigningPrivate) && bytes.Equal(canonicalPrivate[ed25519.SeedSize:], address.SigningPublic)
+	clear(canonicalPrivate)
+	if !validSigning {
+		return ErrInvalidBundle
+	}
+	x25519, err := ecdh.X25519().NewPrivateKey(address.X25519Private[:])
+	if err != nil || !bytes.Equal(x25519.PublicKey().Bytes(), address.X25519Public[:]) {
+		return ErrInvalidBundle
+	}
+	return nil
 }
 
 func validateRouterAddress(address foundation.LocalRouterAddress) error {
@@ -1075,15 +1107,7 @@ func validateRouterAddress(address foundation.LocalRouterAddress) error {
 	if len(signingRest) != 0 || len(cryptoRest) != 0 || !bytes.Equal(address.SigningPublic, signing) || !bytes.Equal(address.X25519Public[:], crypto) {
 		return ErrInvalidBundle
 	}
-	canonicalPrivate := ed25519.NewKeyFromSeed(address.SigningPrivate[:ed25519.SeedSize])
-	if !bytes.Equal(canonicalPrivate, address.SigningPrivate) || !bytes.Equal(canonicalPrivate[ed25519.SeedSize:], address.SigningPublic) {
-		return ErrInvalidBundle
-	}
-	x25519, err := ecdh.X25519().NewPrivateKey(address.X25519Private[:])
-	if err != nil || !bytes.Equal(x25519.PublicKey().Bytes(), address.X25519Public[:]) {
-		return ErrInvalidBundle
-	}
-	return nil
+	return validateRouterKeys(address)
 }
 
 func appendAddress(dst []byte, address foundation.LocalAddress) []byte {
@@ -1112,11 +1136,16 @@ func parseAddress(data []byte) (foundation.LocalAddress, []byte, error) {
 	data = data[destinationLength+ed25519.PrivateKeySize+cryptography.ElGamalPrivateKeySize:]
 	wipe := func() {
 		clear(address.Destination)
+		clear(address.SigningPublic)
 		clear(address.SigningPrivate)
+		clear(address.EncryptionPublic[:])
 		clear(address.EncryptionPrivate[:])
 	}
 	identity, err := foundation.ParseDestination(address.Destination)
-	if err != nil {
+	if err != nil ||
+		!bytes.Equal(address.Destination, []byte(foundation.EncodeI2PBase64(identity.Bytes()))) ||
+		identity.SigningKeyType() != foundation.SigningEdDSASHA512Ed25519 ||
+		identity.CryptoKeyType() != foundation.CryptoElGamal {
 		wipe()
 		return foundation.LocalAddress{}, nil, ErrInvalidState
 	}
@@ -1129,6 +1158,10 @@ func parseAddress(data []byte) (foundation.LocalAddress, []byte, error) {
 	address.Hash = identity.Hash()
 	address.SigningPublic = append(ed25519.PublicKey(nil), signing...)
 	copy(address.EncryptionPublic[:], crypto)
+	if err := validateAddressKeys(address); err != nil {
+		wipe()
+		return foundation.LocalAddress{}, nil, ErrInvalidState
+	}
 	return address, data, nil
 }
 
@@ -1170,6 +1203,7 @@ func generateBundle() (Bundle, error) {
 	bundle.Destinations = make(map[string]foundation.LocalAddress)
 	bundle.DestinationPrivate = make(map[string][]byte)
 	bundle.EncryptedLeaseSetPolicies = make(map[string]EncryptedLeaseSetPolicy)
+	bundle.DestinationAddressPolicies = make(map[string][]RemoteELSAuthorization)
 	if _, err := io.ReadFull(rand.Reader, bundle.NTCP2StaticIV); err != nil {
 		return Bundle{}, err
 	}
@@ -1226,22 +1260,34 @@ func (s *Store) maxNameBytes() int {
 	return s.MaxNameBytes
 }
 func (s *Store) openPrivateFile(path string) (*os.File, error) {
+	file, _, err := s.openPrivateFileInfo(path)
+	return file, err
+}
+
+func (s *Store) openPrivateFileInfo(path string) (*os.File, os.FileInfo, error) {
 	if _, err := ensureParent(path); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	file, _, err := filesystemstore.OpenRegular(path)
+	file, info, err := filesystemstore.OpenRegular(path)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	if err := validatePrivateFile(file); err != nil {
+	if err := validatePrivateFileInfo(file, info); err != nil {
 		file.Close()
-		return nil, err
+		return nil, nil, err
 	}
-	return file, nil
+	return file, info, nil
 }
 
 func validatePrivateFile(file *os.File) error {
 	if err := filesystemstore.ValidatePrivateFile(file); err != nil {
+		return errors.Join(ErrUnsafePermissions, err)
+	}
+	return nil
+}
+
+func validatePrivateFileInfo(file *os.File, info os.FileInfo) error {
+	if err := filesystemstore.ValidatePrivateFileInfo(file, info); err != nil {
 		return errors.Join(ErrUnsafePermissions, err)
 	}
 	return nil
@@ -1256,75 +1302,6 @@ func ensureParent(path string) (string, error) {
 		return "", err
 	}
 	return dir, nil
-}
-
-func cloneBundle(bundle Bundle) Bundle {
-	cloned := Bundle{
-		Router:                     cloneRouterAddress(bundle.Router),
-		NTCP2StaticPrivate:         append([]byte(nil), bundle.NTCP2StaticPrivate...),
-		NTCP2StaticIV:              append([]byte(nil), bundle.NTCP2StaticIV...),
-		SSU2StaticPrivate:          append([]byte(nil), bundle.SSU2StaticPrivate...),
-		SSU2IntroKey:               append([]byte(nil), bundle.SSU2IntroKey...),
-		VTLSStaticPrivate:          append([]byte(nil), bundle.VTLSStaticPrivate...),
-		VTLSShortID:                bundle.VTLSShortID,
-		VQUICStaticPrivate:         append([]byte(nil), bundle.VQUICStaticPrivate...),
-		VQUICShortID:               bundle.VQUICShortID,
-		Destinations:               make(map[string]foundation.LocalAddress, len(bundle.Destinations)),
-		DestinationPrivate:         make(map[string][]byte, len(bundle.DestinationPrivate)),
-		EncryptedLeaseSetPolicies:  make(map[string]EncryptedLeaseSetPolicy, len(bundle.EncryptedLeaseSetPolicies)),
-		DestinationAddressPolicies: make(map[string][]RemoteELSAuthorization, len(bundle.DestinationAddressPolicies)),
-	}
-	for name, address := range bundle.Destinations {
-		cloned.Destinations[name] = cloneAddress(address)
-	}
-	for name, private := range bundle.DestinationPrivate {
-		cloned.DestinationPrivate[name] = append([]byte(nil), private...)
-	}
-	for name, policy := range bundle.EncryptedLeaseSetPolicies {
-		cloned.EncryptedLeaseSetPolicies[name] = EncryptedLeaseSetPolicy{
-			Secret:     append([]byte(nil), policy.Secret...),
-			DHClients:  append([][32]byte(nil), policy.DHClients...),
-			PSKClients: append([][32]byte(nil), policy.PSKClients...),
-		}
-	}
-	for name, policies := range bundle.DestinationAddressPolicies {
-		clonedPolicies := make([]RemoteELSAuthorization, len(policies))
-		for index, policy := range policies {
-			clonedPolicies[index] = RemoteELSAuthorization{
-				Identity:  append([]byte(nil), policy.Identity...),
-				Secret:    append([]byte(nil), policy.Secret...),
-				Kind:      policy.Kind,
-				DHPrivate: policy.DHPrivate,
-				DHPublic:  policy.DHPublic,
-				PSK:       policy.PSK,
-			}
-		}
-		cloned.DestinationAddressPolicies[name] = clonedPolicies
-	}
-	return cloned
-}
-
-func cloneRouterAddress(address foundation.LocalRouterAddress) foundation.LocalRouterAddress {
-	return foundation.LocalRouterAddress{
-		RouterIdentity: append([]byte(nil), address.RouterIdentity...),
-		Hash:           address.Hash,
-		SigningPublic:  append(ed25519.PublicKey(nil), address.SigningPublic...),
-		SigningPrivate: append(ed25519.PrivateKey(nil), address.SigningPrivate...),
-		X25519Public:   address.X25519Public,
-		X25519Private:  address.X25519Private,
-	}
-}
-
-func cloneAddress(address foundation.LocalAddress) foundation.LocalAddress {
-	cloned := foundation.LocalAddress{
-		Destination:       append([]byte(nil), address.Destination...),
-		Hash:              address.Hash,
-		SigningPublic:     append(ed25519.PublicKey(nil), address.SigningPublic...),
-		SigningPrivate:    append(ed25519.PrivateKey(nil), address.SigningPrivate...),
-		EncryptionPublic:  address.EncryptionPublic,
-		EncryptionPrivate: address.EncryptionPrivate,
-	}
-	return cloned
 }
 
 func clear(data []byte) {

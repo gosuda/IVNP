@@ -48,29 +48,34 @@ type outboundPeer struct {
 // Lock hierarchy: lifecycleMu -> {sessionManagerShard.mu, randomMu, TagStore.mu}.
 // sessionManagerShard.mu and randomMu are never held simultaneously.
 type SessionManager struct {
-	lifecycleMu sync.RWMutex
-	randomMu    sync.Mutex
-	inbound     *TagStore
-	shards      []sessionManagerShard
-	// +checklocks:lifecycleMu
-	closed bool
-
+	inbound *TagStore
+	shards  []sessionManagerShard
+	// +checklocks:randomMu
+	random io.Reader
 	// +checklocks:lifecycleMu
 	maxTagsPerPeer int
 	tagsPerMessage int
 	tagLifetime    uint64
-	// +checklocks:randomMu
-	random io.Reader
+	useGlobalRand  bool
+
+	lifecycleMu sync.RWMutex
+	// +checklocks:lifecycleMu
+	closed bool
+
+	_        parallelism.CacheLinePad
+	randomMu sync.Mutex
+	_        parallelism.CacheLinePad
 }
 
 type sessionManagerShard struct {
-	mu sync.Mutex
 	// +checklocks:mu
 	peers map[foundation.Hash]*outboundPeer
 	// +checklocks:mu
 	maxPeers int
 	// +checklocks:mu
 	nextExpiry uint64
+	mu         sync.Mutex
+	_          parallelism.CacheLinePad
 }
 
 // NewSessionManager creates a SessionManager initialized with default pool sizes and tag lifetimes.
@@ -93,8 +98,10 @@ func NewSessionManager(config SessionManagerConfig) *SessionManager {
 	if config.TagLifetime == 0 {
 		config.TagLifetime = defaultSessionTagLifetime
 	}
-	if config.Random == nil {
-		config.Random = rand.Reader
+	useGlobalRand := config.Random == nil || config.Random == rand.Reader
+	var customRandom io.Reader
+	if !useGlobalRand {
+		customRandom = config.Random
 	}
 	if config.InboundTags == nil {
 		maxInbound := config.MaxInboundTags
@@ -113,7 +120,7 @@ func NewSessionManager(config SessionManagerConfig) *SessionManager {
 	manager := &SessionManager{
 		inbound: config.InboundTags, shards: make([]sessionManagerShard, shardCount),
 		maxTagsPerPeer: config.MaxTagsPerPeer, tagsPerMessage: config.TagsPerMessage,
-		tagLifetime: config.TagLifetime, random: config.Random,
+		tagLifetime: config.TagLifetime, useGlobalRand: useGlobalRand, random: customRandom,
 	}
 	for index := range manager.shards {
 		manager.shards[index] = sessionManagerShard{peers: make(map[foundation.Hash]*outboundPeer), maxPeers: peersPerShard, nextExpiry: ^uint64(0)}
@@ -381,6 +388,10 @@ func (m *SessionManager) releaseReserved(shard *sessionManagerShard, peer founda
 // +checklocksread:m.lifecycleMu
 // +checklocksexclude:m.randomMu
 func (m *SessionManager) readTags(dst []byte) error {
+	if m.useGlobalRand {
+		_, err := io.ReadFull(rand.Reader, dst)
+		return err
+	}
 	m.randomMu.Lock()
 	defer m.randomMu.Unlock()
 	_, err := io.ReadFull(m.random, dst)

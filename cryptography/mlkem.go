@@ -38,10 +38,13 @@ func Parameters(cryptoType uint16) (MLKEMParameters, bool) {
 	}
 }
 
-// MLKEMPublicKey holds an encoded FIPS-203 public key.
+// MLKEMPublicKey holds an encoded FIPS-203 public key along with its validated
+// encapsulation key handle so Encapsulate avoids re-parsing on each call.
 type MLKEMPublicKey struct {
 	cryptoType uint16
 	bytes      []byte
+	ek768      *mlkem.EncapsulationKey768
+	ek1024     *mlkem.EncapsulationKey1024
 }
 
 func (k MLKEMPublicKey) CryptoType() uint16 { return k.cryptoType }
@@ -58,21 +61,37 @@ func NewMLKEMPublicKey(cryptoType uint16, encoded []byte) (MLKEMPublicKey, error
 	}
 	switch cryptoType {
 	case MLKEM768X25519:
-		if _, err := mlkem.NewEncapsulationKey768(encoded); err != nil {
+		ek, err := mlkem.NewEncapsulationKey768(encoded)
+		if err != nil {
 			return MLKEMPublicKey{}, ErrMLKEM
 		}
+		return MLKEMPublicKey{
+			cryptoType: cryptoType,
+			bytes:      append([]byte(nil), encoded...),
+			ek768:      ek,
+		}, nil
 	case MLKEM1024X25519:
-		if _, err := mlkem.NewEncapsulationKey1024(encoded); err != nil {
+		ek, err := mlkem.NewEncapsulationKey1024(encoded)
+		if err != nil {
 			return MLKEMPublicKey{}, ErrMLKEM
 		}
+		return MLKEMPublicKey{
+			cryptoType: cryptoType,
+			bytes:      append([]byte(nil), encoded...),
+			ek1024:     ek,
+		}, nil
+	default:
+		return MLKEMPublicKey{}, ErrMLKEMUnsupported
 	}
-	return MLKEMPublicKey{cryptoType: cryptoType, bytes: append([]byte(nil), encoded...)}, nil
 }
 
-// MLKEMPrivateKey stores the seed used to reconstruct standard library decapsulation keys on demand.
+// MLKEMPrivateKey stores the seed and pre-expanded decapsulation key handle.
+// ReleaseSensitive zeroes the seed and drops the expanded key reference.
 type MLKEMPrivateKey struct {
 	cryptoType uint16
 	seed       [mlkem.SeedSize]byte
+	dk768      *mlkem.DecapsulationKey768
+	dk1024     *mlkem.DecapsulationKey1024
 	released   bool
 }
 
@@ -96,29 +115,35 @@ func GenerateMLKEM(cryptoType uint16) (MLKEMPublicKey, *MLKEMPrivateKey, error) 
 		private.ReleaseSensitive()
 		return MLKEMPublicKey{}, nil, err
 	}
-	var public []byte
-	var err error
 	switch cryptoType {
 	case MLKEM768X25519:
-		key, keyErr := mlkem.NewDecapsulationKey768(private.seed[:])
-		if keyErr != nil {
-			err = keyErr
-		} else {
-			public = key.EncapsulationKey().Bytes()
+		dk, err := mlkem.NewDecapsulationKey768(private.seed[:])
+		if err != nil {
+			private.ReleaseSensitive()
+			return MLKEMPublicKey{}, nil, err
 		}
+		private.dk768 = dk
+		// Leave ek768 nil so dk.EncapsulationKey() stays on the stack;
+		// keypair generators transmit public.Bytes() and do not encapsulate to themselves.
+		return MLKEMPublicKey{
+			cryptoType: cryptoType,
+			bytes:      dk.EncapsulationKey().Bytes(),
+		}, private, nil
 	case MLKEM1024X25519:
-		key, keyErr := mlkem.NewDecapsulationKey1024(private.seed[:])
-		if keyErr != nil {
-			err = keyErr
-		} else {
-			public = key.EncapsulationKey().Bytes()
+		dk, err := mlkem.NewDecapsulationKey1024(private.seed[:])
+		if err != nil {
+			private.ReleaseSensitive()
+			return MLKEMPublicKey{}, nil, err
 		}
-	}
-	if err != nil {
+		private.dk1024 = dk
+		return MLKEMPublicKey{
+			cryptoType: cryptoType,
+			bytes:      dk.EncapsulationKey().Bytes(),
+		}, private, nil
+	default:
 		private.ReleaseSensitive()
-		return MLKEMPublicKey{}, nil, err
+		return MLKEMPublicKey{}, nil, ErrMLKEMUnsupported
 	}
-	return MLKEMPublicKey{cryptoType: cryptoType, bytes: append([]byte(nil), public...)}, private, nil
 }
 
 // Encapsulate generates a shared secret and ciphertext for the recipient's public key.
@@ -126,18 +151,26 @@ func Encapsulate(public MLKEMPublicKey) ([mlkem.SharedKeySize]byte, []byte, erro
 	var shared [mlkem.SharedKeySize]byte
 	switch public.cryptoType {
 	case MLKEM768X25519:
-		key, err := mlkem.NewEncapsulationKey768(public.bytes)
-		if err != nil {
-			return shared, nil, ErrMLKEM
+		key := public.ek768
+		if key == nil {
+			var err error
+			key, err = mlkem.NewEncapsulationKey768(public.bytes)
+			if err != nil {
+				return shared, nil, ErrMLKEM
+			}
 		}
 		secret, ciphertext := key.Encapsulate()
 		copy(shared[:], secret)
 		clear(secret)
 		return shared, ciphertext, nil
 	case MLKEM1024X25519:
-		key, err := mlkem.NewEncapsulationKey1024(public.bytes)
-		if err != nil {
-			return shared, nil, ErrMLKEM
+		key := public.ek1024
+		if key == nil {
+			var err error
+			key, err = mlkem.NewEncapsulationKey1024(public.bytes)
+			if err != nil {
+				return shared, nil, ErrMLKEM
+			}
 		}
 		secret, ciphertext := key.Encapsulate()
 		copy(shared[:], secret)
@@ -148,10 +181,14 @@ func Encapsulate(public MLKEMPublicKey) ([mlkem.SharedKeySize]byte, []byte, erro
 	}
 }
 
-// Decapsulate decapsulates a ciphertext using the private key seed to derive the shared secret.
+// Decapsulate decapsulates a ciphertext using the cached decapsulation key to
+// derive the shared secret.
 func (k *MLKEMPrivateKey) Decapsulate(ciphertext []byte) ([mlkem.SharedKeySize]byte, error) {
 	var shared [mlkem.SharedKeySize]byte
 	if k == nil || k.released {
+		return shared, ErrSensitiveReleased
+	}
+	if k.dk768 == nil && k.dk1024 == nil {
 		return shared, ErrSensitiveReleased
 	}
 	params, known := Parameters(k.cryptoType)
@@ -165,17 +202,15 @@ func (k *MLKEMPrivateKey) Decapsulate(ciphertext []byte) ([mlkem.SharedKeySize]b
 	var err error
 	switch k.cryptoType {
 	case MLKEM768X25519:
-		key, keyErr := mlkem.NewDecapsulationKey768(k.seed[:])
-		if keyErr != nil {
-			return shared, ErrMLKEM
+		if k.dk768 == nil {
+			return shared, ErrSensitiveReleased
 		}
-		secret, err = key.Decapsulate(ciphertext)
+		secret, err = k.dk768.Decapsulate(ciphertext)
 	case MLKEM1024X25519:
-		key, keyErr := mlkem.NewDecapsulationKey1024(k.seed[:])
-		if keyErr != nil {
-			return shared, ErrMLKEM
+		if k.dk1024 == nil {
+			return shared, ErrSensitiveReleased
 		}
-		secret, err = key.Decapsulate(ciphertext)
+		secret, err = k.dk1024.Decapsulate(ciphertext)
 	}
 	if err != nil || len(secret) != len(shared) {
 		clear(secret)
@@ -186,12 +221,15 @@ func (k *MLKEMPrivateKey) Decapsulate(ciphertext []byte) ([mlkem.SharedKeySize]b
 	return shared, nil
 }
 
-// ReleaseSensitive zeroes the private seed and marks the key as released.
+// ReleaseSensitive zeroes the private seed, drops the cached decapsulation key,
+// and marks the key as released.
 func (k *MLKEMPrivateKey) ReleaseSensitive() {
 	if k == nil || k.released {
 		return
 	}
 	clear(k.seed[:])
+	k.dk768 = nil
+	k.dk1024 = nil
 	k.cryptoType = 0
 	k.released = true
 }

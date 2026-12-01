@@ -414,9 +414,10 @@ func BenchmarkLookupResponderSearchReply(b *testing.B) {
 		Flags:    uint8(ExplorationLookup << 2),
 		Excluded: excluded,
 	}
+	var buf [576]byte
 	b.ReportAllocs()
 	for b.Loop() {
-		reply := responder.searchReply(lookup)
+		reply := responder.searchReplyInto(buf[:], lookup)
 		if len(reply) == 0 {
 			b.Fatal("empty search reply")
 		}

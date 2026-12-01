@@ -78,21 +78,42 @@ func (h *historyRing) since(cutoff int64) []historySample {
 // current counters. A counter decrease marks a node restart, so the value
 // after the reset counts as growth.
 func (h *historyRing) recentBuilds(now int64, successes, failures uint64) (windowSeconds int, successDelta, failureDelta uint64) {
-	samples := h.since(now - int64(recentBuildWindow/time.Millisecond))
-	if len(samples) == 0 {
+	cutoff := now - int64(recentBuildWindow/time.Millisecond)
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	if h.count == 0 {
 		return 0, 0, 0
 	}
-	previousSuccesses, previousFailures := samples[0].BuildSuccesses, samples[0].BuildFailures
-	accumulate := func(currentSuccesses, currentFailures uint64) {
-		successDelta += counterGrowth(currentSuccesses, previousSuccesses)
-		failureDelta += counterGrowth(currentFailures, previousFailures)
-		previousSuccesses, previousFailures = currentSuccesses, currentFailures
+	start := (h.next - h.count + historyCapacity) % historyCapacity
+	var (
+		hasFirst          bool
+		firstT            int64
+		previousSuccesses uint64
+		previousFailures  uint64
+	)
+	for offset := range h.count {
+		sample := &h.samples[(start+offset)%historyCapacity]
+		if sample.T < cutoff {
+			continue
+		}
+		if !hasFirst {
+			hasFirst = true
+			firstT = sample.T
+			previousSuccesses = sample.BuildSuccesses
+			previousFailures = sample.BuildFailures
+			continue
+		}
+		successDelta += counterGrowth(sample.BuildSuccesses, previousSuccesses)
+		failureDelta += counterGrowth(sample.BuildFailures, previousFailures)
+		previousSuccesses = sample.BuildSuccesses
+		previousFailures = sample.BuildFailures
 	}
-	for _, sample := range samples[1:] {
-		accumulate(sample.BuildSuccesses, sample.BuildFailures)
+	if !hasFirst {
+		return 0, 0, 0
 	}
-	accumulate(successes, failures)
-	return int(max(0, now-samples[0].T) / millisecondsPerSecond), successDelta, failureDelta
+	successDelta += counterGrowth(successes, previousSuccesses)
+	failureDelta += counterGrowth(failures, previousFailures)
+	return int(max(0, now-firstT) / millisecondsPerSecond), successDelta, failureDelta
 }
 
 func counterGrowth(current, previous uint64) uint64 {
@@ -115,9 +136,9 @@ type actionsLogResponse struct {
 
 // actionLog retains the most recent administrative actions in memory.
 type actionLog struct {
-	mu sync.Mutex
 	// +checklocks:mu
 	entries [actionLogCapacity]actionEntry
+	mu      sync.Mutex
 	// +checklocks:mu
 	next int
 	// +checklocks:mu

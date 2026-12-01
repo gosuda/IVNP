@@ -83,54 +83,55 @@ type activeNATMapping struct {
 }
 
 type natMappingPublisher struct {
-	base      []router.PublishedAddress
-	config    configTransports
-	localInfo *router.LocalRouterInfo
-	logger    *slog.Logger
-
-	newNATPMP      func(netip.AddrPort) natPMPClient
-	upnp           upnpClient
-	prefixes       func() ([]netip.Prefix, error)
-	now            func() time.Time
-	route          func(context.Context, string, uint16) (netip.Addr, error)
-	natPMPEndpoint netip.AddrPort
-	upnpLocation   *url.URL
-	retryInterval  time.Duration
-	wait           func(context.Context, time.Duration) bool
-
-	publishMu sync.Mutex
-	mu        sync.Mutex
-	// +checklocks:mu
-	started bool
-	// +checklocks:mu
-	closed bool
+	base         []router.PublishedAddress
+	localInfo    *router.LocalRouterInfo
+	logger       *slog.Logger
+	newNATPMP    func(netip.AddrPort) natPMPClient
+	upnp         upnpClient
+	prefixes     func() ([]netip.Prefix, error)
+	now          func() time.Time
+	route        func(context.Context, string, uint16) (netip.Addr, error)
+	upnpLocation *url.URL
+	wait         func(context.Context, time.Duration) bool
 	// +checklocks:mu
 	ctx context.Context
 	// +checklocks:mu
 	cancel context.CancelFunc
 	// +checklocks:mu
-	active map[int]*activeNATMapping
+	active []*activeNATMapping
+	// +checklocks:mu
+	activeInline [4]*activeNATMapping
 	// +checklocks:mu
 	overrides map[string]netip.AddrPort
 	// +checklocks:mu
 	cachedNAT natPMPClient
 	// +checklocks:mu
+	cachedUPnP upnp.Gateway
+
+	config         configTransports
+	natPMPEndpoint netip.AddrPort
+	// +checklocks:mu
 	cachedNATIP netip.Addr
 	// +checklocks:mu
 	cachedPublic netip.Addr
 	// +checklocks:mu
-	natPMPUnavailable bool
+	natPMPUnavailableBound netip.Addr
+	retryInterval          time.Duration
 	// +checklocks:mu
 	natPMPUnavailableEpoch uint64
+	publishMu              sync.Mutex
+	mu                     sync.Mutex
+	wg                     sync.WaitGroup
 	// +checklocks:mu
-	natPMPUnavailableBound netip.Addr
+	started bool
+	// +checklocks:mu
+	closed bool
+	// +checklocks:mu
+	natPMPUnavailable bool
 	// +checklocks:mu
 	natPMPUnavailableHasHint bool
 	// +checklocks:mu
-	cachedUPnP upnp.Gateway
-	// +checklocks:mu
 	upnpUnavailable bool
-	wg              sync.WaitGroup
 }
 
 type configTransports struct {
@@ -162,11 +163,15 @@ func newNATMappingPublisherAll(base staticAddressPublisher, transports configTra
 		upnp:           &upnp.Client{MX: 1},
 		prefixes:       interfacePrefixes,
 		now:            time.Now,
-		active:         make(map[int]*activeNATMapping, 4),
 		route:          routedLocalIPv4Host,
 		natPMPEndpoint: natPMPEndpoint,
 		retryInterval:  natRetryInterval,
 		wait:           waitFor,
+	}
+	if len(base) <= len(publisher.activeInline) {
+		publisher.active = publisher.activeInline[:len(base)]
+	} else {
+		publisher.active = make([]*activeNATMapping, len(base))
 	}
 	if upnpEndpoint != "" {
 		publisher.upnpLocation, _ = url.Parse(upnpEndpoint)
@@ -245,7 +250,7 @@ func (p *natMappingPublisher) AddressesForAllSockets(ctx context.Context, ntcp2,
 			return nil, net.ErrClosed
 		}
 		if mapping != nil {
-			p.active[specs[i].addressIndex] = mapping
+			p.setActiveSlotLocked(specs[i].addressIndex, mapping)
 		}
 		p.wg.Add(1)
 		p.mu.Unlock()
@@ -705,10 +710,31 @@ func adaptiveRenewDelay(granted time.Duration) time.Duration {
 	return delay
 }
 
+// +checklocks:p.mu
+func (p *natMappingPublisher) activeAtLocked(index int) *activeNATMapping {
+	if index < 0 || index >= len(p.active) {
+		return nil
+	}
+	return p.active[index]
+}
+
+// +checklocks:p.mu
+func (p *natMappingPublisher) setActiveSlotLocked(index int, mapping *activeNATMapping) {
+	if index < 0 {
+		return
+	}
+	if index >= len(p.active) {
+		grown := make([]*activeNATMapping, index+1)
+		copy(grown, p.active)
+		p.active = grown
+	}
+	p.active[index] = mapping
+}
+
 func (p *natMappingPublisher) setActive(ctx context.Context, mapping *activeNATMapping) {
 	p.mu.Lock()
-	old := p.active[mapping.spec.addressIndex]
-	p.active[mapping.spec.addressIndex] = mapping
+	old := p.activeAtLocked(mapping.spec.addressIndex)
+	p.setActiveSlotLocked(mapping.spec.addressIndex, mapping)
 	changed := old == nil || old.public != mapping.public || old.externalPort != mapping.externalPort
 	p.mu.Unlock()
 	if changed {
@@ -718,11 +744,11 @@ func (p *natMappingPublisher) setActive(ctx context.Context, mapping *activeNATM
 
 func (p *natMappingPublisher) clearActive(ctx context.Context, index int, expected *activeNATMapping) {
 	p.mu.Lock()
-	if p.active[index] != expected {
+	if p.activeAtLocked(index) != expected {
 		p.mu.Unlock()
 		return
 	}
-	delete(p.active, index)
+	p.active[index] = nil
 	p.mu.Unlock()
 	p.publish(ctx)
 }
@@ -790,7 +816,7 @@ func (p *natMappingPublisher) addressesLocked() []router.PublishedAddress {
 		}
 		if override, pinned := p.overrides[style]; pinned {
 			addresses[i].Options = overrideAddressOptions(p.base[i].Options, override)
-		} else if mapping := p.active[i]; mapping != nil {
+		} else if mapping := p.activeAtLocked(i); mapping != nil {
 			addresses[i].Options = mappedAddressOptions(p.base[i].Options, mapping)
 		} else {
 			addresses[i].Options = append([]router.MappingOption(nil), p.base[i].Options...)
@@ -850,7 +876,12 @@ func stripAddressFamilyCaps(caps string) string {
 
 // +checklocks:p.mu
 func (p *natMappingPublisher) reachableLocked() bool {
-	if len(p.active) != 0 || len(p.overrides) != 0 {
+	for _, mapping := range p.active {
+		if mapping != nil {
+			return true
+		}
+	}
+	if len(p.overrides) != 0 {
 		return true
 	}
 	for i := range p.base {

@@ -1,10 +1,11 @@
 package tunnel
 
 import (
+	"cmp"
 	"errors"
 	"slices"
-	"sort"
 	"sync"
+	"sync/atomic"
 
 	"gosuda.org/ivnp/dataplane"
 	"gosuda.org/ivnp/foundation"
@@ -47,15 +48,55 @@ type Entry struct {
 	forceRenew     bool
 }
 
+type poolView struct {
+	activeOutbound     []Entry
+	publishableInbound []Entry
+	minOutboundExpires uint64
+	maxStandbyExpires  uint64
+	minInboundExpires  uint64
+	renewBefore        uint64
+	outboundTarget     int
+	hasUnpromotedOut   bool
+	hasStandbyOutbound bool
+}
+
+func (v *poolView) outboundValid(now uint64) bool {
+	if v == nil {
+		return false
+	}
+	if v.outboundTarget == 0 {
+		return len(v.activeOutbound) == 0 || v.minOutboundExpires > now
+	}
+	if v.hasUnpromotedOut && v.maxStandbyExpires > now {
+		return false
+	}
+	if len(v.activeOutbound) == 0 {
+		return true
+	}
+	if v.minOutboundExpires <= now {
+		return false
+	}
+	if v.hasStandbyOutbound && v.maxStandbyExpires >= v.minOutboundExpires && v.minOutboundExpires <= saturatingDeadline(now, v.renewBefore) {
+		return false
+	}
+	return true
+}
+
+func (v *poolView) inboundValid(now uint64) bool {
+	return v != nil && (len(v.publishableInbound) == 0 || v.minInboundExpires > now)
+}
+
 // Pool stores active tunnel descriptors with capacity bounds and expiration tracking.
 type Pool struct {
-	mu    sync.RWMutex
-	max   int
-	owner foundation.Hash
 	// +checklocks:mu
 	tunnels map[uint32]Entry
 	// +checklocks:mu
 	activeOutbound map[uint32]struct{}
+	view           atomic.Pointer[poolView]
+
+	mu    sync.RWMutex
+	max   int
+	owner foundation.Hash
 	// +checklocks:mu
 	outboundTarget int
 	// +checklocks:mu
@@ -71,7 +112,93 @@ func NewOwnedPool(owner foundation.Hash, max int) *Pool {
 	if max <= 0 {
 		max = 64
 	}
-	return &Pool{max: max, owner: owner, tunnels: make(map[uint32]Entry)}
+	p := &Pool{max: max, owner: owner, tunnels: make(map[uint32]Entry)}
+	p.view.Store(&poolView{minOutboundExpires: ^uint64(0), minInboundExpires: ^uint64(0)})
+	return p
+}
+
+// configureOutboundPromotion sets active outbound promotion policy and refreshes
+// the copy-on-write snapshot atomically.
+func (p *Pool) configureOutboundPromotion(target int, renewBefore uint64) {
+	p.mu.Lock()
+	p.outboundTarget = target
+	p.renewBefore = renewBefore
+	p.activeOutbound = make(map[uint32]struct{}, target)
+	p.rebuildViewLocked()
+	p.mu.Unlock()
+}
+
+// +checklocks:p.mu
+func (p *Pool) rebuildViewLocked() *poolView {
+	var activeOut []Entry
+	var pubIn []Entry
+	totalOut := 0
+	minOut := ^uint64(0)
+	maxStandbyOut := uint64(0)
+	minIn := ^uint64(0)
+	for id, entry := range p.tunnels {
+		if entry.Direction == Inbound {
+			pubIn = append(pubIn, entry)
+			if entry.Expires < minIn {
+				minIn = entry.Expires
+			}
+			continue
+		}
+		totalOut++
+		if p.outboundTarget > 0 {
+			if _, active := p.activeOutbound[id]; !active {
+				if entry.Expires > maxStandbyOut {
+					maxStandbyOut = entry.Expires
+				}
+				continue
+			}
+		}
+		activeOut = append(activeOut, entry)
+		if entry.Expires < minOut {
+			minOut = entry.Expires
+		}
+	}
+	slices.SortFunc(activeOut, compareEntryByID)
+	sortPublishableInbound(pubIn)
+	hasStandby := p.outboundTarget > 0 && totalOut > len(activeOut)
+	v := &poolView{
+		activeOutbound:     activeOut,
+		publishableInbound: pubIn,
+		minOutboundExpires: minOut,
+		maxStandbyExpires:  maxStandbyOut,
+		minInboundExpires:  minIn,
+		renewBefore:        p.renewBefore,
+		outboundTarget:     p.outboundTarget,
+		hasUnpromotedOut:   hasStandby && len(activeOut) < p.outboundTarget,
+		hasStandbyOutbound: hasStandby,
+	}
+	p.view.Store(v)
+	return v
+}
+
+func compareEntryByID(a, b Entry) int {
+	return cmp.Compare(a.ID, b.ID)
+}
+
+func sortPublishableInbound(inbound []Entry) {
+	slices.SortFunc(inbound, func(a, b Entry) int {
+		// Keep non-forceRenew tunnels ahead of draining replacements.
+		if a.forceRenew != b.forceRenew {
+			if !a.forceRenew {
+				return -1
+			}
+			return 1
+		}
+		// When both have measured latency, prefer lower latency so LeaseSet2
+		// advertises nearby low-RTT IBGWs first.
+		if a.LatencyMicros > 0 && b.LatencyMicros > 0 && a.LatencyMicros != b.LatencyMicros {
+			return cmp.Compare(a.LatencyMicros, b.LatencyMicros)
+		}
+		if a.Expires != b.Expires {
+			return cmp.Compare(b.Expires, a.Expires)
+		}
+		return cmp.Compare(a.ID, b.ID)
+	})
 }
 
 // Owner is immutable for the life of a pool.
@@ -98,23 +225,35 @@ func (p *Pool) Replace(entry Entry, retireID uint32, now uint64) (retired Entry,
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.expireLocked(now)
+	expired := p.expireLocked(now)
 	if _, ok := p.tunnels[entry.ID]; ok {
+		if expired != 0 {
+			p.rebuildViewLocked()
+		}
 		return Entry{}, false, ErrTunnelID
 	}
 	if len(p.tunnels) < p.max {
 		p.tunnels[entry.ID] = entry
+		p.rebuildViewLocked()
 		return Entry{}, false, nil
 	}
 	if retireID == 0 {
+		if expired != 0 {
+			p.rebuildViewLocked()
+		}
 		return Entry{}, false, ErrPoolFull
 	}
 	retired, replaced = p.tunnels[retireID]
 	if !replaced {
+		if expired != 0 {
+			p.rebuildViewLocked()
+		}
 		return Entry{}, false, ErrPoolFull
 	}
 	delete(p.tunnels, retireID)
+	delete(p.activeOutbound, retireID)
 	p.tunnels[entry.ID] = entry
+	p.rebuildViewLocked()
 	return retired, true, nil
 }
 
@@ -126,10 +265,13 @@ func (p *Pool) RollbackReplace(entry, retired Entry, replaced bool, now uint64) 
 		return
 	}
 	delete(p.tunnels, entry.ID)
+	delete(p.activeOutbound, entry.ID)
 	if replaced && retired.Expires > now && len(p.tunnels) < p.max {
 		p.tunnels[retired.ID] = retired
 	}
+	p.rebuildViewLocked()
 }
+
 func (p *Pool) Remove(entry Entry) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -137,6 +279,8 @@ func (p *Pool) Remove(entry Entry) bool {
 		return false
 	}
 	delete(p.tunnels, entry.ID)
+	delete(p.activeOutbound, entry.ID)
+	p.rebuildViewLocked()
 	return true
 }
 
@@ -153,19 +297,62 @@ func (p *Pool) Clear() []uint32 {
 	slices.Sort(ids)
 	clear(p.tunnels)
 	clear(p.activeOutbound)
+	p.rebuildViewLocked()
 	p.mu.Unlock()
 	return ids
 }
+
 func (p *Pool) Get(id uint32, now uint64) (Entry, bool) {
 	p.mu.RLock()
 	e, ok := p.tunnels[id]
 	p.mu.RUnlock()
 	return e, ok && e.Expires > now
 }
+
+// HasOutbound reports whether token identifies a currently selectable outbound
+// tunnel and returns its Entry without locking on the steady-state fast path.
+func (p *Pool) HasOutbound(token dataplane.TunnelCircuitToken, now uint64) (Entry, bool) {
+	if p == nil || token == (dataplane.TunnelCircuitToken{}) {
+		return Entry{}, false
+	}
+	for _, entry := range p.SelectableOutbound(now) {
+		if entry.Circuit == token && entry.Expires > now {
+			return entry, true
+		}
+	}
+	return Entry{}, false
+}
+
+func selectBestExpiry(entries []Entry, now uint64) (Entry, bool) {
+	var best Entry
+	ok := false
+	for _, e := range entries {
+		if e.Expires <= now {
+			continue
+		}
+		laterExpiry := e.Expires > best.Expires
+		tieBreakID := e.Expires == best.Expires && e.ID < best.ID
+		if !ok || laterExpiry || tieBreakID {
+			best, ok = e, true
+		}
+	}
+	return best, ok
+}
+
 func (p *Pool) Select(direction Direction, now uint64) (Entry, bool) {
+	if v := p.view.Load(); v != nil {
+		if direction == Outbound && v.outboundValid(now) {
+			return selectBestExpiry(v.activeOutbound, now)
+		}
+		if direction == Inbound && v.inboundValid(now) {
+			return selectBestExpiry(v.publishableInbound, now)
+		}
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.promoteOutboundLocked(now)
+	if p.promoteOutboundLocked(now) {
+		p.rebuildViewLocked()
+	}
 	var best Entry
 	ok := false
 	for _, e := range p.tunnels {
@@ -185,6 +372,7 @@ func (p *Pool) Select(direction Direction, now uint64) (Entry, bool) {
 	}
 	return best, ok
 }
+
 func (p *Pool) Count(direction Direction, now uint64) int {
 	p.mu.RLock()
 	count := 0
@@ -240,6 +428,7 @@ func (p *Pool) UpdateProbeOutcome(id uint32, success bool, rttMicros uint64) {
 			entry.ProbeFailures++
 		}
 		p.tunnels[id] = entry
+		p.rebuildViewLocked()
 	}
 	p.mu.Unlock()
 }
@@ -252,6 +441,37 @@ func entryLossRate(e Entry) float64 {
 	return float64(e.ProbeFailures) / float64(total)
 }
 
+func selectBestLowestLatency(entries []Entry, now uint64) (Entry, bool) {
+	var best Entry
+	ok := false
+	for _, e := range entries {
+		if e.Expires <= now {
+			continue
+		}
+		if !ok {
+			best, ok = e, true
+			continue
+		}
+		eMeasured := e.LatencyMicros > 0
+		bMeasured := best.LatencyMicros > 0
+		better := false
+		switch {
+		case eMeasured && !bMeasured:
+			better = true
+		case !eMeasured && bMeasured:
+			better = false
+		case eMeasured && bMeasured && e.LatencyMicros != best.LatencyMicros:
+			better = e.LatencyMicros < best.LatencyMicros
+		default:
+			better = e.Expires > best.Expires || (e.Expires == best.Expires && e.ID < best.ID)
+		}
+		if better {
+			best = e
+		}
+	}
+	return best, ok
+}
+
 // SelectLowestLatency selects the unexpired tunnel in direction with the lowest
 // measured LatencyMicros (breaking ties by expiry then ID), falling back to
 // unmeasured unexpired tunnels when none have latency samples.
@@ -259,9 +479,19 @@ func (p *Pool) SelectLowestLatency(direction Direction, now uint64) (Entry, bool
 	if p == nil {
 		return Entry{}, false
 	}
+	if v := p.view.Load(); v != nil {
+		if direction == Outbound && v.outboundValid(now) {
+			return selectBestLowestLatency(v.activeOutbound, now)
+		}
+		if direction == Inbound && v.inboundValid(now) {
+			return selectBestLowestLatency(v.publishableInbound, now)
+		}
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.promoteOutboundLocked(now)
+	if p.promoteOutboundLocked(now) {
+		p.rebuildViewLocked()
+	}
 	var best Entry
 	ok := false
 	for _, e := range p.tunnels {
@@ -307,7 +537,7 @@ func (p *Pool) PromoteFasterBackup(now, minImproveMicros uint64, minImproveRatio
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.promoteOutboundLocked(now)
+	changed := p.promoteOutboundLocked(now)
 
 	// 1. Outbound proactive backup swap into activeOutbound.
 	if p.outboundTarget > 0 && len(p.activeOutbound) >= p.outboundTarget {
@@ -348,9 +578,13 @@ func (p *Pool) PromoteFasterBackup(now, minImproveMicros uint64, minImproveRatio
 					delete(p.activeOutbound, slowestActive.ID)
 					p.activeOutbound[fastestBackup.ID] = struct{}{}
 					promotedOutbound = true
+					changed = true
 				}
 			}
 		}
+	}
+	if changed {
+		p.rebuildViewLocked()
 	}
 
 	// 2. Inbound proactive promotion cooldown check (PublishableInbound orders
@@ -402,6 +636,9 @@ func (p *Pool) MarkRelayedForReplacement(now uint64) int {
 			marked++
 		}
 	}
+	if marked != 0 {
+		p.rebuildViewLocked()
+	}
 	return marked
 }
 
@@ -418,7 +655,7 @@ func (p *Pool) Snapshot(now uint64) []Entry {
 		}
 	}
 	p.mu.RUnlock()
-	sort.Slice(entries, func(i, j int) bool { return entries[i].ID < entries[j].ID })
+	slices.SortFunc(entries, compareEntryByID)
 	return entries
 }
 
@@ -434,11 +671,11 @@ func (p *Pool) renewalIDs(direction Direction, now, cutoff uint64) []uint32 {
 		}
 	}
 	p.mu.RUnlock()
-	sort.Slice(entries, func(i, j int) bool {
-		if entries[i].Expires == entries[j].Expires {
-			return entries[i].ID < entries[j].ID
+	slices.SortFunc(entries, func(a, b Entry) int {
+		if a.Expires != b.Expires {
+			return cmp.Compare(a.Expires, b.Expires)
 		}
-		return entries[i].Expires < entries[j].Expires
+		return cmp.Compare(a.ID, b.ID)
 	})
 	ids := make([]uint32, len(entries))
 	for index, entry := range entries {
@@ -450,9 +687,21 @@ func (p *Pool) renewalIDs(direction Direction, now, cutoff uint64) []uint32 {
 // SelectableOutbound excludes reserves while preserving the active set until
 // failure or renewal. Previously admitted circuit users retain their tokens.
 func (p *Pool) SelectableOutbound(now uint64) []Entry {
+	if p == nil {
+		return nil
+	}
+	if v := p.view.Load(); v.outboundValid(now) {
+		return v.activeOutbound[:len(v.activeOutbound):len(v.activeOutbound)]
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.promoteOutboundLocked(now)
+	if p.promoteOutboundLocked(now) {
+		v := p.rebuildViewLocked()
+		return v.activeOutbound[:len(v.activeOutbound):len(v.activeOutbound)]
+	}
+	if v := p.view.Load(); v != nil && (len(v.activeOutbound) == 0 || v.minOutboundExpires > now) {
+		return v.activeOutbound[:len(v.activeOutbound):len(v.activeOutbound)]
+	}
 	entries := make([]Entry, 0, p.outboundTarget)
 	for id, entry := range p.tunnels {
 		if entry.Direction != Outbound || entry.Expires <= now {
@@ -465,22 +714,27 @@ func (p *Pool) SelectableOutbound(now uint64) []Entry {
 		}
 		entries = append(entries, entry)
 	}
-	sort.Slice(entries, func(i, j int) bool { return entries[i].ID < entries[j].ID })
+	slices.SortFunc(entries, compareEntryByID)
 	return entries
 }
 
 // +checklocks:p.mu
-func (p *Pool) promoteOutboundLocked(now uint64) {
+func (p *Pool) promoteOutboundLocked(now uint64) bool {
 	if p.outboundTarget == 0 {
-		return
+		return false
 	}
 	cutoff := saturatingDeadline(now, p.renewBefore)
+	var removedBuf [16]uint32
+	removed := removedBuf[:0]
 	for id := range p.activeOutbound {
 		entry, exists := p.tunnels[id]
 		if !exists || entry.Expires <= cutoff {
 			delete(p.activeOutbound, id)
+			removed = append(removed, id)
 		}
 	}
+	addedNew := false
+	readded := 0
 	for len(p.activeOutbound) < p.outboundTarget {
 		var best Entry
 		for id, entry := range p.tunnels {
@@ -498,42 +752,45 @@ func (p *Pool) promoteOutboundLocked(now uint64) {
 			break
 		}
 		p.activeOutbound[best.ID] = struct{}{}
+		if slices.Contains(removed, best.ID) {
+			readded++
+		} else {
+			addedNew = true
+		}
 	}
+	return addedNew || readded != len(removed)
 }
 
 // PublishableInbound includes ready reserves but bounds renewal overlap to the
 // wire lease limit. Newer leases replace draining advertisements, not circuits.
 func (p *Pool) PublishableInbound(now uint64) []Entry {
-	entries := p.Snapshot(now)
-	inbound := entries[:0]
-	for _, entry := range entries {
-		if entry.Direction == Inbound {
+	if p == nil {
+		return nil
+	}
+	if v := p.view.Load(); v.inboundValid(now) {
+		n := min(len(v.publishableInbound), 16)
+		return v.publishableInbound[:n:n]
+	}
+	p.mu.RLock()
+	inbound := make([]Entry, 0, min(len(p.tunnels), 16))
+	for _, entry := range p.tunnels {
+		if entry.Direction == Inbound && entry.Expires > now {
 			inbound = append(inbound, entry)
 		}
 	}
-	sort.Slice(inbound, func(i, j int) bool {
-		// Keep non-forceRenew tunnels ahead of draining replacements.
-		if inbound[i].forceRenew != inbound[j].forceRenew {
-			return !inbound[i].forceRenew
-		}
-		// When both have measured latency, prefer lower latency so LeaseSet2
-		// advertises nearby low-RTT IBGWs first.
-		li, lj := inbound[i].LatencyMicros, inbound[j].LatencyMicros
-		if li > 0 && lj > 0 && li != lj {
-			return li < lj
-		}
-		if inbound[i].Expires == inbound[j].Expires {
-			return inbound[i].ID < inbound[j].ID
-		}
-		return inbound[i].Expires > inbound[j].Expires
-	})
+	p.mu.RUnlock()
+	sortPublishableInbound(inbound)
 	return inbound[:min(len(inbound), 16)]
 }
 
 func (p *Pool) Expire(now uint64) int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.expireLocked(now)
+	removed := p.expireLocked(now)
+	if removed != 0 {
+		p.rebuildViewLocked()
+	}
+	return removed
 }
 
 // +checklocks:p.mu
@@ -541,6 +798,7 @@ func (p *Pool) expireLocked(now uint64) (removed int) {
 	for id, entry := range p.tunnels {
 		if entry.Expires <= now {
 			delete(p.tunnels, id)
+			delete(p.activeOutbound, id)
 			removed++
 		}
 	}

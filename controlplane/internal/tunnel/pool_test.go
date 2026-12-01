@@ -155,3 +155,88 @@ func TestPoolClearResetsActiveOutboundCache(t *testing.T) {
 		t.Fatalf("activeOutbound retained %d entries after Clear(), want 0", remainingActive)
 	}
 }
+
+func TestPoolRenewalWindowWithoutStandbyStaysLockFreeFastPath(t *testing.T) {
+	p := NewPool(4)
+	p.configureOutboundPromotion(1, 10)
+
+	active := Entry{ID: 1, Direction: Outbound, Expires: 100}
+	if err := p.Add(active, 0); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := p.Select(Outbound, 0); !ok || got.ID != active.ID {
+		t.Fatalf("initial Select = (%v, %t), want ID %d", got.ID, ok, active.ID)
+	}
+	viewBefore := p.view.Load()
+	if viewBefore == nil {
+		t.Fatal("poolView not initialized")
+	}
+
+	// Inside the renewal window (90..99) with no standby, lookups must stay on
+	// the lock-free poolView fast path without rebuilding or allocating.
+	for _, now := range []uint64{90, 95, 99} {
+		if !viewBefore.outboundValid(now) {
+			t.Fatalf("outboundValid(%d) = false with no standby, want true", now)
+		}
+		if got, ok := p.Select(Outbound, now); !ok || got.ID != active.ID {
+			t.Fatalf("Select(%d) = (%d, %t), want ID %d", now, got.ID, ok, active.ID)
+		}
+		if got, ok := p.SelectLowestLatency(Outbound, now); !ok || got.ID != active.ID {
+			t.Fatalf("SelectLowestLatency(%d) = (%d, %t), want ID %d", now, got.ID, ok, active.ID)
+		}
+		if entries := p.SelectableOutbound(now); len(entries) != 1 || entries[0].ID != active.ID {
+			t.Fatalf("SelectableOutbound(%d) = %v, want [ID %d]", now, entries, active.ID)
+		}
+		if p.view.Load() != viewBefore {
+			t.Fatalf("poolView rebuilt unnecessarily at now=%d with no standby", now)
+		}
+	}
+	allocs := testing.AllocsPerRun(100, func() {
+		_ = p.SelectableOutbound(95)
+		_, _ = p.Select(Outbound, 95)
+		_, _ = p.SelectLowestLatency(Outbound, 95)
+	})
+	if allocs != 0 {
+		t.Fatalf("renewal window lookups allocated %.1f allocs/run, want 0", allocs)
+	}
+	p.mu.Lock()
+	changed := p.promoteOutboundLocked(95)
+	p.mu.Unlock()
+	if changed {
+		t.Fatal("promoteOutboundLocked(95) reported change when active set did not change")
+	}
+
+	// Adding a fresher standby during the renewal window must promote immediately.
+	backup := Entry{ID: 2, Direction: Outbound, Expires: 200}
+	if err := p.Add(backup, 95); err != nil {
+		t.Fatal(err)
+	}
+	if entries := p.SelectableOutbound(95); len(entries) != 1 || entries[0].ID != backup.ID {
+		t.Fatalf("SelectableOutbound(95) after backup add = %v, want [ID %d]", entries, backup.ID)
+	}
+	viewAfterBackup := p.view.Load()
+	if viewAfterBackup == viewBefore {
+		t.Fatal("poolView was not rebuilt after promoting backup")
+	}
+
+	// When backup enters its own renewal window (190..199), the older expired
+	// active entry still in p.tunnels must not trigger view thrashing.
+	if entries := p.SelectableOutbound(195); len(entries) != 1 || entries[0].ID != backup.ID {
+		t.Fatalf("SelectableOutbound(195) = %v, want [ID %d]", entries, backup.ID)
+	}
+	if p.view.Load() != viewAfterBackup {
+		t.Fatal("poolView rebuilt during backup renewal window with only older draining entry")
+	}
+
+	// True expiry at now=200 must retire backup.
+	if entries := p.SelectableOutbound(200); len(entries) != 0 {
+		t.Fatalf("SelectableOutbound(200) = %v, want empty after true expiry", entries)
+	}
+	if _, ok := p.Select(Outbound, 200); ok {
+		t.Fatal("Select(200) returned expired outbound tunnel")
+	}
+	viewAfterExpiry := p.view.Load()
+	if entries := p.SelectableOutbound(200); len(entries) != 0 || p.view.Load() != viewAfterExpiry {
+		t.Fatal("post-expiry lookups rebuilt poolView unexpectedly")
+	}
+}

@@ -33,21 +33,23 @@ type Writer struct {
 
 ### 1.2 `internal/pool` (`slab.go`)
 
-`pool` eliminates heap allocations on hot packet and decompression paths using power-of-two slab classes:
+`pool` eliminates heap allocations on hot packet and decompression paths using 10 I2P-aligned slab classes:
 
-| Class Index (`i`) | Exponent (`8 + i`) | Slab Capacity (`1 << exp`) | Typical Protocol Consumers |
-| :--- | :--- | :--- | :--- |
-| `0` | `8` | `256 B` | Short Tunnel Build records (`218 B`), small I2NP control messages |
-| `1` | `9` | `512 B` | `Identity` (`391 B`), `LeaseSet2` headers |
-| `2` | `10` | `1,024 B` | Variable Tunnel Build records (`528 B`), `LeaseSet2` payloads |
-| `3` | `11` | `2,048 B` | `TunnelData` (`1028 B`), SSU2 UDP datagrams (`1280..1500 B`) |
-| `4` | `12` | `4,096 B` | `RouterInfo` (`<= 4096 B`), I2P Streaming packets (`<= 3072 B`) |
-| `5`..`8` | `13`..`16` | `8 KiB`..`64 KiB` | NTCP2 frames (`<= 65,535 B`), multi-record tunnel builds, datagrams |
+| Class Index (`1..10`) | Slab Capacity | Typical Protocol Consumers |
+| :--- | :--- | :--- |
+| `1` | `256 B` | Short Tunnel Build records (`218 B`), small I2NP control messages |
+| `2` | `512 B` | `Identity` (`391 B`), `LeaseSet2` headers |
+| `3` | `1,088 B` | `TunnelData` (`1,028 B`), `LeaseSet2` payloads |
+| `4` | `1,536 B` | SSU2 and VQUIC UDP datagrams (`1,280..1,472 B`) |
+| `5` | `2,048 B` | Multi-block garlic payloads, streaming segments |
+| `6` | `4,224 B` | `RouterInfo` (`<= 4,097 B`), I2P Streaming packets (`<= 3,072 B`) |
+| `7`..`10` | `8 KiB`..`64 KiB` | NTCP2 frames (`<= 65,535 B`), multi-record tunnel builds, datagrams |
 
-- **Pointer-Pooled `Lease` (`leaseSlabs [9]sync.Pool`)**:
-  - Putting a value-type `[]byte` into `sync.Pool` allocates a 24-byte slice header on the heap to satisfy the `any` interface conversion. `pool.AcquireLease(n)` avoids this by pooling `*Lease` struct pointers (`struct { buf []byte; class int; released bool }`).
-  - For requests with `n > 65536`, `AcquireLease` returns an unpooled `&Lease{buf: make([]byte, n), class: -1}` that is garbage-collected after `Release()`.
-  - `Lease.ReleaseSensitive()` calls `clear(l.buf[:cap(l.buf)])` before returning `l` to `leaseSlabs[l.class]`.
+- **Co-Located Single-Allocation `Lease` (`leaseSlabs [10]sync.Pool`)**:
+  - Putting a value-type `[]byte` into `sync.Pool` allocates a 24-byte slice header on the heap to satisfy the `any` interface conversion. `pool.AcquireLease(n)` pools `*Lease` pointers embedded inside single-allocation `slabN { lease Lease; data [N]byte }` structs (`ptrSpan = 8 B`, co-locating the header and backing array).
+  - `AcquireLease(0)` returns a shared immutable `&emptyLease` sentinel without allocating.
+  - For requests with `n > 65536`, `AcquireLease` returns an unpooled `&Lease{buf: make([]byte, n)}` (`class == 0`) that is garbage-collected after `Release()`.
+  - `Lease.ReleaseSensitive()` calls `clear(l.buf[:cap(l.buf)])` before returning `l` to `leaseSlabs[l.class-1]`.
 
 ### 1.3 `internal/packet` (`buffer.go`)
 
@@ -71,8 +73,8 @@ Slab Backing Array: b.buf[0 : b.limit]
 ### 1.4 `internal/ingress`, `internal/parallelism`, `internal/relay`, `internal/simnet`
 
 - **`internal/ingress/recover.go`**: `Recover(errp *error, reporter Reporter, boundary Boundary, peer net.Addr)` catches panics inside `defer`, formats `ErrRecoveredPanic`, captures `debug.Stack()`, and invokes `reporter.ReportRecoveredPanic(Panic{...})` inside a secondary panic guard.
-- **`internal/parallelism/parallelism.go`**: `CPUs()` returns `max(runtime.GOMAXPROCS(0), 1)`; `Workers(work)` returns `min(CPUs(), work)` for `work > 0`.
-- **`internal/relay/relay.go`**: `BidirectionalContained` spawns two goroutines copying `leftReader -> right` and `right -> left` using pooled `[32768]byte` arrays (`clear()`ed on return), propagating half-close via `CloseWrite()` when one direction hits `io.EOF`.
+- **`internal/parallelism/`**: `CPUs()` returns `max(runtime.GOMAXPROCS(0), 1)`; `Workers(work)` returns `min(CPUs(), work)` for `work > 0`; `CacheLineSize` (`64` on amd64/386/riscv64, `128` on arm64/ppc64/s390x) and `CacheLinePad` pad sharded locks and hot atomic counters without `"unsafe"`.
+- **`internal/relay/relay.go`**: `BidirectionalContained` spawns two goroutines copying `leftReader -> right` and `right -> left` strictly through pooled `[16384]byte` arrays (never delegating to `io.WriterTo`/`io.ReaderFrom` so stdlib unpooled buffers cannot retain plaintext), wiping the full `scratch[:]` buffer whenever `Read` was invoked and propagating half-close via `CloseWrite()` when one direction hits `io.EOF`.
 - **`internal/simnet/` (`//go:build dst || synctest`)**: Implements `Network`, `Host`, `UDPConn`, `TCPConn`, and `TCPListener` over a deterministic min-heap event queue (`eventHeap` ordered by `(due, seq)`). Each directed link `(from, to)` owns a private PCG PRNG seeded with `SHA256(seed || from.As16() || to.As16())`.
 
 ---
@@ -84,12 +86,12 @@ All L1 files reside directly in `/Users/user/work/work3/IVNP/cryptography`:
 | File | Primary Types & Functions | Key Implementation Details |
 | :--- | :--- | :--- |
 | `sensitive.go` | `Sensitive`, `ErrSensitiveReleased` | Common interface (`ReleaseSensitive()`) implemented by all stateful key/cipher structs |
-| `chacha.go` | `ChaCha20Poly1305`, `SealChaCha20Poly1305To`, `OpenChaCha20Poly1305To`, `NewChaCha20Stream` | Zero-allocation AEAD sealing/opening into `dst[:0]`; stateless RFC 8439 Poly1305 authenticator with stack-buffer wiping |
-| `x25519.go` | `X25519PrivateKey`, `GenerateX25519PrivateKey` | Stores `[32]byte` `scalar` and precomputed `[32]byte` `public`; executes zero-allocation `PublicKey` and `ECDH` via `x25519ScalarMult` and zeroes both arrays on `ReleaseSensitive()` |
-| `field25519.go` | `field25519 [4]uint64`, `fieldSqrtRatio`, `x25519ScalarMult` | Unrolled constant-time $\mathbb{F}_{2^{255}-19}$ limb arithmetic (`add`, `sub`, `mul`, `square`, `mulA24`, `invert`, `pow22523`) and RFC 7748 Montgomery ladder |
-| `elligator.go` | `EncodeElligator2`, `DecodeElligator2`, `GenerateElligator2X25519` | Checks quadratic residue eligibility before drawing entropy; masks top 2 bits (`0xc0`) of byte 31 |
-| `elgamal.go` | `ElGamalPublicKey`, `ElGamalPrivateKey`, `EncryptElGamal`, `DecryptElGamal` | 2048-bit MODP Group 14; 222B plaintext -> 514B ciphertext (`0x00 \|\| a[256] \|\| 0x00 \|\| b[256]`); `DecryptElGamal` uses constant-time `filippo.io/bigmod` exponentiation so its timing does not depend on the private exponent |
-| `mlkem.go` | `MLKEMPublicKey`, `MLKEMPrivateKey`, `GenerateMLKEM`, `Encapsulate` | FIPS-203 ML-KEM-768 (type 6) and ML-KEM-1024 (type 7); stores 64-byte seed in `MLKEMPrivateKey` |
+| `chacha.go` | `ChaCha20Poly1305`, `SealChaCha20Poly1305To`, `OpenChaCha20Poly1305To`, `XORChaCha20Stream`, `NewChaCha20Stream` | Zero-allocation AEAD sealing/opening into `dst[:0]` and stack-confined ChaCha20 XOR (`XORChaCha20Stream`); stateless RFC 8439 Poly1305 authenticator with stack cipher/MAC wiping |
+| `x25519.go` | `X25519PrivateKey`, `InitX25519PrivateKey`, `GenerateX25519PrivateKey` | Stores `[32]byte` `scalar` and precomputed `[32]byte` `public`; supports caller-stack `InitX25519PrivateKey` and executes zero-allocation `PublicKey` and `ECDH` via `x25519ScalarBaseMult` / `x25519ScalarMult`, zeroing both arrays on `ReleaseSensitive()` |
+| `field25519.go` | `field25519` (unsaturated 5x51-bit limbs), `fieldInvSqrt`, `x25519ScalarMult`, `x25519ScalarBaseMult` | Constant-time radix-$2^{51}$ $\mathbb{F}_{2^{255}-19}$ arithmetic with carry-free `add`/`sub`, parallel carry reduction in `feMul`/`feSquare`/`feMulA24`, and RFC 7748 Montgomery ladder |
+| `elligator.go` | `EncodeElligator2`, `DecodeElligator2`, `GenerateElligator2X25519`, `GenerateElligator2X25519Raw` | Single-exponentiation constant-time encode/decode (`fieldInvSqrt`) and stack-only `GenerateElligator2X25519Raw` (`0 allocs/op`) wiping ineligible candidate scalars immediately |
+| `elgamal.go` | `ElGamalPublicKey`, `ElGamalPrivateKey`, `EncryptElGamal`, `DecryptElGamal` | 2048-bit MODP Group 14; 222B plaintext -> 514B ciphertext (`0x00 \|\| a[256] \|\| 0x00 \|\| b[256]`); `DecryptElGamal` runs zero-allocation constant-time `filippo.io/bigmod` exponentiation into stack buffers |
+| `mlkem.go` | `MLKEMPublicKey`, `MLKEMPrivateKey`, `GenerateMLKEM`, `Encapsulate` | FIPS-203 ML-KEM-768 (type 6) and ML-KEM-1024 (type 7); caches validated encapsulation handles on `MLKEMPublicKey` and decapsulation handles alongside the 64-byte seed on `MLKEMPrivateKey` (cleared on `ReleaseSensitive()`) |
 | `streebog.go`, `curve.go` | `Sum256`, `Sum512`, `Verify256`, `Verify512` | Table-driven GOST R 34.11-2012 hash and GOST R 34.10-2012 Weierstrass curve verification |
 
 ---
@@ -102,21 +104,21 @@ All L1 files reside directly in `/Users/user/work/work3/IVNP/cryptography`:
 
 1. **`foundation/internal/identity`**:
    - `Identity` (`types.go`): Zero-copy view (`raw []byte`, `cert Certificate`) over a 384+ byte `KeysAndCert` structure.
-   - `Mapping` & `MappingIterator` (`types.go`): Zero-copy view and iterator over I2P `key=value;` mappings; `ValidateCanonical()` enforces strict ascending byte order of keys.
-   - `LocalDestination` (`address_generator.go`): Thread-safe (`sync.RWMutex`) key container supporting Ed25519, Red25519, X25519, ElGamal, and `OfflineSignature` transient signing keys, advertising capability bitmask `0x07` (`CryptoMLKEM1024X25519`, `CryptoMLKEM768X25519`, `CryptoX25519`).
+   - `Mapping`, `MappingIterator`, `ParseCanonicalMapping` (`types.go`): Zero-copy single-pass parser enforcing strict ascending byte order of keys and early-exit `LookupCanonical(key)` lookup.
+   - `LocalDestination` (`address_generator.go`): Thread-safe (`sync.RWMutex`) key container supporting Ed25519, Red25519, X25519, ElGamal, and `OfflineSignature` transient signing keys, advertising capability bitmask `0x07` (`CryptoMLKEM1024X25519`, `CryptoMLKEM768X25519`, `CryptoX25519`). Package-level I2P Base64 (`DecodeI2PBase64To`) and lowercase Base32 (`B32`) encodings avoid per-call encoding allocation.
 2. **`foundation/internal/i2np`**:
    - `Header` and `Message` (`i2np.go`): Parsers and serializers for 16-byte standard headers (`Parse`, `ParseWire`, `ParseUnchecked`), 9-byte transport headers (`ParseTransport`), and typed message structs (`DatabaseStore`, `DatabaseLookup`, `DatabaseSearchReply`, `DeliveryStatus`, `TunnelData`, `TunnelGateway`, `VariableTunnelBuild`, `ShortTunnelBuild`).
 3. **`foundation/internal/netdb`**:
-   - `RouterInfo`, `RouterAddress` (`structures.go`): Zero-copy parsers (`ParseRouterInfo`) separated from `Verify()`.
+   - `RouterInfo`, `RouterAddress` (`structures.go`): Zero-copy parsers (`ParseRouterInfo`) separated from `Verify()`, with trusted iteration over pre-validated address blocks.
    - `LeaseSet`, `LeaseSet2`, `EncryptedLeaseSet`, `MetaLeaseSet` (`structures.go`, `extended.go`): Zero-copy parsers and prefixed signature verifiers (`0x03`, `0x05`, `0x07`).
-   - `CompressRouterInfo` (`store.go`): Deterministic `gzip.BestCompression` serializer using pooled writers (`ModTime = Unix(0,0)`, `OS = 255`).
+   - `CompressRouterInfo` & `CompressRouterInfoTo` (`store.go`): Deterministic `gzip.DefaultCompression` (level 6, O(1) `deflateFast` reset) serializer using pooled writers (`ModTime = Unix(0,0)`, `OS = 255`).
 
 ### 3.2 `observability` (`observability/internal/registry`)
 
-`observability.Registry` (`registry.go`) stores all telemetry counters and gauges as lock-free `atomic.Uint64` fields organized into 15 domain structs (`Lifecycle`, `Reseed`, `Transport`, `NetDB`, `Tunnel`, `Admission`, `Proxy`, `Control`, `Bootstrap`, `Publication`, `SAM`, `Garlic`, `SSU2`, `Streaming`, `Route`). `Tunnel` tracks probe attempts, successes, failures, and microsecond EWMA probe RTT; `Streaming` tracks packets sent, retransmissions, and microsecond EWMA RTT; `Route` tracks total migrations, failovers, upgrades, and responder return-path switches (each accounted once on the target network's registry).
+`observability.Registry` (`registry.go`) stores all telemetry counters and gauges as cache-line-isolated lock-free `atomic.Uint64` fields (`parallelism.CacheLinePad` separating hot RX, TX, SSU2, garlic, tunnel, and streaming domains) organized into 15 domain structs (`Lifecycle`, `Reseed`, `Transport`, `NetDB`, `Tunnel`, `Admission`, `Proxy`, `Control`, `Bootstrap`, `Publication`, `SAM`, `Garlic`, `SSU2`, `Streaming`, `Route`). `processSample` sits at offset 0 (`ptrSpan = 8 B`) and refreshes via STW-free `runtime/metrics.Read` (`250ms` cache window), while `TransportBytes()` exposes RX/TX byte totals without sampling process memory. `Tunnel` tracks probe attempts, successes, failures, and microsecond EWMA probe RTT; `Streaming` tracks packets sent, retransmissions, and microsecond EWMA RTT; `Route` tracks total migrations, failovers, upgrades, and responder return-path switches (each accounted once on the target network's registry).
 
-- **Nil-Receiver Safety**: Every metric accessor on `*Registry` checks `if r == nil` and falls back to a package-private `zeroRegistryState`, allowing subsystems in unit tests to record metrics with a `nil` registry without branching or panicking.
-- **Zero-Reflection Exposition (`http.go`)**: `NewMetricsHandler` writes Prometheus text format `0.0.4` into a pooled `*bytes.Buffer` (`metricsBufferPool`, 8 KiB initial capacity, 64 KiB pooling cap) using `strconv.AppendUint` and `strconv.AppendFloat`.
+- **Nil-Receiver Safety**: Every metric accessor on `*Registry` checks `if r == nil` and returns zero values, allowing subsystems in unit tests to record metrics with a `nil` registry without branching or panicking.
+- **Zero-Reflection Exposition (`http.go`)**: `NewMetricsHandler` writes Prometheus text format `0.0.4` using precomputed static metric prefixes and pooled 20 KiB byte slices (`strconv.AppendUint`).
 
 ---
 

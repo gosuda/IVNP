@@ -443,23 +443,26 @@ func TestTunnelPeerCapabilityRelaxationsAreIndependent(t *testing.T) {
 
 func TestPrefixConflictUsesJavaIPRestrictionAndPortRules(t *testing.T) {
 	selected := []hopCandidate{{
-		v4:    [][4]byte{{192, 0, 2, 1}},
-		v6:    [][16]byte{{0x20, 0x01, 0x0d, 0xb8, 1}},
-		ports: []uint16{12345},
+		v4:        [2][4]byte{{192, 0, 2, 1}},
+		v6:        [2][8]byte{{0x20, 0x01, 0x0d, 0xb8, 1}},
+		ports:     [4]uint16{12345},
+		v4Count:   1,
+		v6Count:   1,
+		portCount: 1,
 	}}
-	if !prefixConflict(selected, hopCandidate{v4: [][4]byte{{192, 0, 99, 1}}}, 2) {
+	if !prefixConflict(selected, hopCandidate{v4: [2][4]byte{{192, 0, 99, 1}}, v4Count: 1}, 2) {
 		t.Fatal("IPv4 /16 conflict was accepted")
 	}
-	if !prefixConflict(selected, hopCandidate{v6: [][16]byte{{0x20, 0x01, 0x0d, 0xb8, 2}}}, 2) {
+	if !prefixConflict(selected, hopCandidate{v6: [2][8]byte{{0x20, 0x01, 0x0d, 0xb8, 2}}, v6Count: 1}, 2) {
 		t.Fatal("IPv6 /32 conflict was accepted")
 	}
-	if prefixConflict(selected, hopCandidate{v6: [][16]byte{{0x20, 0x01, 0x0d, 0xb9}}}, 2) {
+	if prefixConflict(selected, hopCandidate{v6: [2][8]byte{{0x20, 0x01, 0x0d, 0xb9}}, v6Count: 1}, 2) {
 		t.Fatal("distinct IPv6 /32 prefix was rejected")
 	}
-	if !prefixConflict(selected, hopCandidate{v4: [][4]byte{{198, 51, 100, 1}}, ports: []uint16{12345}}, 2) {
+	if !prefixConflict(selected, hopCandidate{v4: [2][4]byte{{198, 51, 100, 1}}, v4Count: 1, ports: [4]uint16{12345}, portCount: 1}, 2) {
 		t.Fatal("shared transport port was accepted")
 	}
-	if prefixConflict(selected, hopCandidate{v4: [][4]byte{{192, 0, 2, 2}}}, 0) {
+	if prefixConflict(selected, hopCandidate{v4: [2][4]byte{{192, 0, 2, 2}}, v4Count: 1}, 0) {
 		t.Fatal("disabled IP restriction rejected a peer")
 	}
 }
@@ -847,6 +850,112 @@ func testTunnelSSU2RouterInfo(t *testing.T, marker byte, style, host, addressCap
 	info, err := owner.Publish(uint64(1_750_000_000_000 + int(marker)))
 	if err != nil {
 		t.Fatal(err)
+	}
+	return info
+}
+
+func BenchmarkNetDBOutboundBuildSourceSelect3Hop(b *testing.B) {
+	table := controlplanenetdb.NewTable(foundation.Hash{}, controlplanenetdb.DefaultBucketCapacity)
+	for i := range 256 {
+		info := verifiedX25519RouterTransportBenchmark(b, byte(i), byte(i>>4))
+		table.StoreVerified(info, i%10 == 0, 1_000)
+	}
+	profiles := NewPeerProfiles(PeerProfilesConfig{MaxPeers: 512, Window: 32})
+	var nextTunnel uint32 = 100
+	var nextCircuit uint32 = 1000
+	source, err := NewNetDBOutboundBuildSource(NetDBOutboundBuildSourceConfig{
+		Table:          table,
+		Profiles:       profiles,
+		LocalRouter:    foundation.Hash{0xff},
+		ReplyRouter:    foundation.Hash{0xfe},
+		ReplyTunnelID:  42,
+		Hops:           3,
+		CandidateLimit: 64,
+		Lifetime:       600_000,
+		SelectionKey:   foundation.Hash{1, 2, 3, 4},
+		CircuitID:      func() uint32 { nextCircuit++; return nextCircuit },
+		TunnelID:       func() uint32 { nextTunnel++; return nextTunnel },
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	ctx := context.Background()
+	b.ReportAllocs()
+	for b.Loop() {
+		build, buildErr := source.NextOutbound(ctx, 2_000)
+		if buildErr != nil || len(build.Hops) != 3 {
+			b.Fatalf("NextOutbound() = %d hops, %v", len(build.Hops), buildErr)
+		}
+	}
+}
+
+func verifiedX25519RouterTransportBenchmark(tb testing.TB, marker, salt byte) foundation.NetworkDatabaseRouterInfo {
+	tb.Helper()
+	seed := make([]byte, ed25519.SeedSize)
+	seed[0] = marker
+	seed[1] = salt
+	private := ed25519.NewKeyFromSeed(seed)
+	public := private.Public().(ed25519.PublicKey)
+	identity := make([]byte, foundation.IdentityBaseLength+foundation.CertificateHeader+4)
+	identity[0] = marker
+	identity[1] = salt
+	copy(identity[foundation.IdentityBaseLength-32:foundation.IdentityBaseLength], public)
+	identity[foundation.IdentityBaseLength] = byte(foundation.CertificateKey)
+	binary.BigEndian.PutUint16(identity[foundation.IdentityBaseLength+1:], 4)
+	binary.BigEndian.PutUint16(identity[foundation.IdentityBaseLength+3:], uint16(foundation.SigningEdDSASHA512Ed25519))
+	binary.BigEndian.PutUint16(identity[foundation.IdentityBaseLength+5:], uint16(foundation.CryptoX25519))
+
+	host := []byte{
+		'1', '9', '8', '.',
+		byte('0' + (int(marker)/10)%10), byte('0' + int(marker)%10), '.',
+		byte('0' + int(salt)%10), '.', '1',
+	}
+	port := []byte{'1', byte('0' + int(marker)/100), byte('0' + (int(marker)/10)%10), byte('0' + int(marker)%10), '5'}
+	addressEntries := []foundation.MappingEntry{
+		{Key: []byte("host"), Value: host},
+		{Key: []byte("port"), Value: port},
+		{Key: []byte("v"), Value: []byte("2")},
+	}
+	addressMappingLen, err := foundation.MappingEncodedLen(addressEntries)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	routerEntries := []foundation.MappingEntry{
+		{Key: []byte("caps"), Value: []byte("OR")},
+		{Key: []byte("router.version"), Value: []byte("0.9.70")},
+	}
+	routerMappingLen, err := foundation.MappingEncodedLen(routerEntries)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	style := "NTCP2"
+	addressLen := 1 + 8 + 1 + len(style) + addressMappingLen
+	unsigned := make([]byte, len(identity)+8+1+addressLen+1+routerMappingLen)
+	copy(unsigned, identity)
+	offset := len(identity)
+	binary.BigEndian.PutUint64(unsigned[offset:], 1_000)
+	offset += 8
+	unsigned[offset] = 1
+	offset++
+	unsigned[offset] = 10
+	offset++
+	offset += 8
+	unsigned[offset] = byte(len(style))
+	offset++
+	copy(unsigned[offset:], style)
+	offset += len(style)
+	if _, err = foundation.MarshalMappingTo(unsigned[offset:], addressEntries); err != nil {
+		tb.Fatal(err)
+	}
+	offset += addressMappingLen
+	offset++
+	if _, err = foundation.MarshalMappingTo(unsigned[offset:], routerEntries); err != nil {
+		tb.Fatal(err)
+	}
+	signature := ed25519.Sign(private, unsigned)
+	info, err := foundation.NetworkDatabaseParseRouterInfo(append(unsigned, signature...))
+	if err != nil {
+		tb.Fatal(err)
 	}
 	return info
 }

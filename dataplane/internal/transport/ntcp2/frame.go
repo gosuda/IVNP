@@ -58,11 +58,12 @@ func (s *SipState) nextMask() uint16 {
 // Direction owns one unidirectional post-handshake cipher state. It is not
 // safe for concurrent use; one transport goroutine must own each direction.
 type Direction struct {
-	cipher   *cryptography.ChaCha20Poly1305
-	sip      SipState
-	nonce    uint64
-	nonceBuf [cryptography.ChaChaNonceSize]byte
-	released bool
+	cipher    *cryptography.ChaCha20Poly1305
+	sip       SipState
+	nonce     uint64
+	nonceBuf  [cryptography.ChaChaNonceSize]byte
+	headerBuf [FrameLengthLen]byte
+	released  bool
 }
 
 var _ cryptography.Sensitive = (*Direction)(nil)
@@ -92,6 +93,7 @@ func (d *Direction) ReleaseSensitive() {
 	d.sip = SipState{}
 	d.nonce = 0
 	clear(d.nonceBuf[:])
+	clear(d.headerBuf[:])
 	d.released = true
 }
 
@@ -118,6 +120,36 @@ func (d *Direction) SealTo(dst, plaintext []byte) ([]byte, error) {
 	binary.BigEndian.PutUint16(dst[:FrameLengthLen], uint16(frameLen)^d.sip.nextMask())
 	d.nonce++
 	return dst[:FrameLengthLen+frameLen], nil
+}
+
+// SealInPlace encrypts plaintext already positioned at
+// frame[FrameLengthLen : FrameLengthLen+plaintextLen] in place, writing the
+// 2-byte obfuscated length prefix at frame[:FrameLengthLen] and the 16-byte
+// Poly1305 tag immediately following the ciphertext.
+func (d *Direction) SealInPlace(frame []byte, plaintextLen int) ([]byte, error) {
+	if d == nil || d.released {
+		return nil, cryptography.ErrSensitiveReleased
+	}
+	if plaintextLen < 0 || plaintextLen > MaxPlaintextFrame {
+		return nil, ErrFrameTooLarge
+	}
+	if d.nonce >= math.MaxUint64-1 {
+		return nil, ErrNonceExhausted
+	}
+	frameLen := plaintextLen + FrameTagLen
+	totalLen := FrameLengthLen + frameLen
+	if len(frame) < totalLen {
+		return nil, wire.ErrShortBuffer
+	}
+	clear(d.nonceBuf[:4])
+	binary.LittleEndian.PutUint64(d.nonceBuf[4:], d.nonce)
+	body := frame[FrameLengthLen:totalLen]
+	if _, err := d.cipher.SealTo(body, d.nonceBuf[:], body[:plaintextLen], nil); err != nil {
+		return nil, err
+	}
+	binary.BigEndian.PutUint16(frame[:FrameLengthLen], uint16(frameLen)^d.sip.nextMask())
+	d.nonce++
+	return frame[:totalLen], nil
 }
 
 // OpenTo authenticates and decrypts one complete obfuscated NTCP2 frame.

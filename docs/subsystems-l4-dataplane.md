@@ -12,7 +12,7 @@ This document provides a code-level walkthrough of Layer **L4 (`dataplane`)**, t
 
 ```
 DataPlane
- ├── service: *Service                   (I2NP expiration check + 64-shard 8-way set-associative replay cache)
+ ├── service: *Service                   (I2NP expiration check + sharded 8-way set-associative replay caches)
  ├── tunnels: *tunnel.Runtime            (64-shard circuit table + AES-256-CBC layer execution)
  ├── destinations: *DestinationManager   (Local DestinationSession registry + route tables)
  ├── replyKeys: *garlic.ReplyKeyRegistry (4096-entry single-use 8B tag store for lookup/build replies)
@@ -25,9 +25,9 @@ DataPlane
 When an I2NP message arrives from NTCP2, SSU2, VTLS, VQUIC, a tunnel endpoint, or a decrypted garlic clove, `Service.HandleFrom(ctx, msg, src)` executes three steps:
 
 1. **Clock Skew Validation**: Rejects messages whose `Header.Expiration` falls outside `[now - 60s, now + 180s]` (`pastSkew = 60s`, `futureSkew = 180s`).
-2. **Isolated Control & Bulk 64-Shard Set-Associative Replay Caches (`replayCache`)**:
-   - Partitioned across 64 mutex-guarded shards (`replayShardCount = 64`), with separate `controlReplay` and `bulkReplay` (`I2NPTunnelData`, `I2NPTunnelGateway`, `I2NPGarlic`) tables so sustained bulk traffic never evicts control-plane replay entries.
-   - Each set holds 8 epoch-tagged 48-bit fingerprints in a 64-byte cache line ($P_{\text{FP}} \le 8/2^{48} \approx 2.8 \times 10^{-14}$), eliminating Bloom-filter false-positive saturation at any throughput. Public I2P configures `65,536` entries per cache (`512 KiB` each); dedicated profiles configure `131,072` control (`1 MiB`) and `262,144` bulk (`2 MiB`) entries.
+2. **Isolated Control & Bulk Sharded Set-Associative Replay Caches (`replayFilter`)**:
+   - Partitioned across cache-line-padded mutex-guarded shards (`replayShard`) sized to a power of two via `nextPowerOfTwo(max(parallelism.Workers(totalSets), 1))` (capped at `totalSets`), with separate `replay` (control) and `bulkReplay` (`I2NPTunnelData`, `I2NPTunnelGateway`, `I2NPGarlic`) tables so sustained bulk traffic never evicts control-plane replay entries.
+   - Each 8-way set (`replaySetWays = 8`) holds 8 epoch-tagged 48-bit fingerprints (`replayTagBits = 48`) in a 64-byte cache line ($P_{\text{FP}} \le 8/2^{48} \approx 2.8 \times 10^{-14}$), eliminating Bloom-filter false-positive saturation at any throughput. Public I2P defaults to `65,536` entries per cache (`replayDefaultControlEntries`, `replayDefaultBulkEntries`, `512 KiB` each); dedicated profiles configure `131,072` control (`1 MiB`) and `262,144` bulk (`2 MiB`) entries.
    - `TunnelData` entries key directly on `(TunnelID, 16-byte IV, MessageID, Expiration)` without hashing the encrypted 1004-byte payload; `ExistingSession` garlic destination `I2NPData` cloves bypass redundant global I2NP replay checks (`dispatchAuthenticatedDestinationClove`) because single-use ECIES `SessionTag` consumption already enforces exact replay defense.
 3. **Sink Dispatch with Provenance (`InboundSource`)**:
    - Preserves `InboundSource{Peer: foundation.Hash, Authenticated: bool, FromGarlic: bool}` and `DatabaseLookupSource` across delivery to `Sinks.Database`, `Sinks.Garlic`, `Sinks.TunnelBuild`, `Sinks.TunnelData`, and `Sinks.DeliveryStatus`.
@@ -96,11 +96,11 @@ type PreparedRoute struct {
 
 When an application sends a streaming packet or datagram to a remote destination hash, `PreparedRouteSender` (`SendTunnel` / `SendRatchetReply`) first awaits any peer-specific L4 `RatchetReplyBarrier` (released immediately on `ReleaseSensitive()` so teardown never deadlocks), acquires `routesMu.RLock()` via `acquireRoute`, updates `route.used.Store(s.routeClock.Add(1))`, increments `route.active.Add(1)`, releases `routesMu.RUnlock()`, encrypts the I2CP-gzipped `I2NPData` message via `RatchetManager.EncryptWithNewSessionPrefix` (atomically prepending a `DatabaseStore(LeaseSet2)` clove under the ratchet shard lock only when opening a `NewSession`, or bundling in-payload whenever the local `LeaseSet2` generation advanced), and injects the resulting `I2NPGarlic` block directly into `tunnels.SendBlockPrepared(ctx, route.Circuit, block)`. `PreparedRouteSender.UpdateLocalLeaseSet` atomically swaps the active local `LeaseSet2` snapshot (`localLeaseSetSnapshot{raw, leaseSet2, generation, expires}`) in place without disturbing established routes or streams, computing effective expiry from `min(route.PathExpires, snap.expires)`.
 
-- **Cross-Network `DomainRouteTable` (`domain_route_table.go`)**: When a destination belongs to a `MigrationDomain`, a bounded L4 `DomainRouteTable` (`SendTunnel`) sits below a single shared `TunnelNetwork` and routes each `(remote, delivery.PinnedNetwork)` directly to the active member network's `*PreparedRouteSender` (or to the pinned member when `PinnedNetwork` is set), exposing `InstallSlot`, `SetActiveNetwork`, `ActiveNetwork`, `HasSlot`, `RetireRemoteSlot`, `RetireSlot`, and `RetireAll` plus non-blocking `OnSendFailure` hooks. `DestinationSession` supports `ExternalStreaming`, `NetworkName`, and `BeforeRelease` so domain members share one streaming owner cleanly.
+- **Cross-Network `DomainRouteTable` (`domain_route_table.go`)**: When a destination belongs to a `MigrationDomain`, a bounded L4 `DomainRouteTable` (`SendTunnel`) sits below a single shared `TunnelNetwork` and routes each `(remote, delivery.PinnedNetwork)` directly to the active member network's `*PreparedRouteSender` (or to the pinned member when `PinnedNetwork` is set), exposing `InstallSlot`, `SetActiveNetwork`, `ActiveNetwork`, `HasSlot`, `EvictionGen`, `RetireRemoteSlot`, `RetireSlot`, and `RetireAll` plus non-blocking `OnSendFailure` hooks. `DestinationSession` supports `ExternalStreaming`, `NetworkName`, and `BeforeRelease` so domain members share one streaming owner cleanly.
 
 ### 2.2 Bounded Subscriptions & Bandwidth Limiting (`destination.go`, `destination_bandwidth.go`)
 
-- **Demultiplexing by `(Protocol, ToPort)`**: Inbound destination payloads are parsed by `parseDestinationData` (`data_plane.go`), which validates the 10-byte I2CP gzip header (magic `1f 8b`, method `08`, and zero flags), checks the trailer CRC-32 and ISIZE, takes a zero-allocation slice fast path on single uncompressed DEFLATE stored blocks (`0x01 || LE16(len) || LE16(^len)`), and falls back to a pooled `flate.Resetter` reader (`destinationDataFlatePool`) for compressed blocks before dispatching to `SubscribeBounded(DestinationRoute{Protocol, ToPort}, maxPackets, maxBytes, budget)`. Exact `(Protocol, ToPort)` subscriptions take precedence over wildcard port (`ToPort = 0`) or wildcard protocol (`Protocol = 0`) subscriptions.
+- **Demultiplexing by `(Protocol, ToPort)`**: Inbound destination payloads are parsed by `parseDestinationData` (`data_plane.go`), which validates the 10-byte I2CP gzip header (magic `1f 8b`, method `08`, and zero flags), checks the trailer CRC-32 and ISIZE, takes a zero-allocation slice fast path on single uncompressed DEFLATE stored blocks (`0x01 || LE16(len) || LE16(^len)`), and allocates a fresh per-message `flate.NewReader(bytes.NewReader(deflate))` only on compressed fallback (preventing `flate`'s 32 KiB sliding-window history from leaking across destinations) before dispatching to `SubscribeBounded(DestinationRoute{Protocol, ToPort}, maxPackets, maxBytes, budget)`. Exact `(Protocol, ToPort)` subscriptions take precedence over wildcard port (`ToPort = 0`) or wildcard protocol (`Protocol = 0`) subscriptions.
 - **`DestinationBandwidthLimiter`**: Enforces independent TX and RX token-bucket rate limits (`bytesPerSecond`, `burstBytes`) on destination egress and ingress (`nil` when unlimited, which is the default on dedicated, direct, and client profiles). Small inbound streaming ACKs and ratchet control replies (`<= 192` bytes) are exempt from inbound limiter drops so reverse-direction ACKs cannot stall outbound congestion control.
 
 ---
@@ -136,20 +136,29 @@ All four transport managers (`NTCP2Manager`, `SSU2Manager`, `VTLSManager`, `VQUI
 
 ### 4.1 64-Shard Table & Lock-Free Transform Execution (`circuits.go`, `runtime.go`)
 
-`tunnel.Runtime` stores installed circuits across `circuitShards = 64` shards indexed by `tunnelID & 63`:
+`tunnel.Runtime` stores creator and participating transit circuits across `circuitShards = 64` cache-line-padded shards indexed by `tunnelID & 63`, splitting each shard into chunked inbound and outbound hot/cold slot arenas (`circuitChunkSize = 8` slots per fixed chunk so slot pointers never move on growth; `inboundIdx`, `outboundIdx`, `inboundCold`, and `outboundCold` are pointer-free `noscan` storage, and participating circuits set `participating: true`):
 
 ```go
 type circuitShard struct {
 	mu           sync.RWMutex
-	outbound     map[uint32]*outboundCircuit
-	inbound      map[uint32]*inboundCircuit
-	participants map[uint32]*participantCircuit
+	inboundIdx   map[uint32]uint32
+	inboundHot   []*[circuitChunkSize]inboundCircuitHot
+	inboundCold  []*[circuitChunkSize]inboundCircuitCold
+	inboundFree  []uint32
+	inboundLen   uint32
+	outboundIdx  map[uint32]uint32
+	outboundHot  []*[circuitChunkSize]outboundCircuitHot
+	outboundCold []*[circuitChunkSize]outboundCircuitCold
+	outboundFree []uint32
+	outboundLen  uint32
+	_            parallelism.CacheLinePad
 }
 ```
 
-- **Minimal Lock Hold Time**: Every hot-path method (`Send`, `SendRouter`, `SendTunnel`, `SendTunnelToken`, `HandleContext`) acquires `shard.mu.RLock()`, looks up the circuit, verifies `circuit.lifetime == token.generation` (when token-addressed), increments `circuit.lifetime.refs`, and **immediately releases `shard.mu.RUnlock()`**.
-- **In-Place Layer Encryption**: All double-IV AES-256-CBC transforms (`LayerCipher.EncryptInPlace` / `DecryptInPlace`), gateway block encoding, endpoint reassembly, and `EstablishedSender` network writes execute with zero locks held on the circuit shard.
-- **Reference-Counted Key Wiping**: When the control plane removes or replaces a circuit, `retireCircuitLocked` drops the table's base reference (`refs.Add(-1)`). The last worker goroutine to finish using the circuit (`refs == 0`) zeroes all `LayerCipher` key schedules (`ReleaseSensitive()`) and releases any pending `Reassembler` slab leases.
+- **16-Byte Installation Tokens (`CircuitToken`)**: `CircuitToken` is a pointer-free 16-byte value (`{gen uint64; id uint32; runtimeID uint32}`) identifying one specific circuit installation rather than a reusable 32-bit wire tunnel ID.
+- **Minimal Lock Hold Time**: Every hot-path method (`SendBlock`, `SendBlockPrepared`, `HandleGatewayContext`, `HandleContext`) acquires `shard.mu.RLock()`, resolves the slot index from `outboundIdx` or `inboundIdx` to a stable chunk slot pointer, verifies `hot.gen == token.gen` (when token-addressed), increments `hot.refs`, and **immediately releases `shard.mu.RUnlock()`**.
+- **In-Place Layer Encryption**: Up to `inlineTransformCap = 3` double-IV AES-256-CBC transforms live inline inside each hot slot (`inlineTransforms`). All layer transforms (`LayerCipher.EncryptInPlace` / `DecryptInPlace`), gateway block encoding, endpoint reassembly, and `Sender` network writes execute with zero locks held on the circuit shard.
+- **Reference-Counted Key Wiping & Slot Recycling**: When the control plane removes or replaces a circuit, `retireInboundLocked` / `retireOutboundLocked` marks the cold slot retired and drops the table's base reference (`hot.refs.Add(-1)`). The last worker goroutine to finish using the circuit (`refs == 0`) runs `hot.wipeSensitive()` (zeroing all `LayerCipher` key schedules via `ReleaseSensitive()` and draining any pending `Endpoint` fragments) and recycles the slot index onto `inboundFree` / `outboundFree`.
 
 ---
 

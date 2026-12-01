@@ -240,3 +240,71 @@ func BenchmarkElGamalDecrypt(b *testing.B) {
 		}
 	})
 }
+
+func TestElGamalDecryptZeroAlloc(t *testing.T) {
+	public, private, err := GenerateElGamalKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ciphertext, err := EncryptElGamal(make([]byte, ElGamalCiphertextSize), public, make([]byte, ElGamalPlaintextSize))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dst := make([]byte, ElGamalPlaintextSize)
+	if allocs := testing.AllocsPerRun(5, func() {
+		if _, err := DecryptElGamal(dst, private, ciphertext); err != nil {
+			t.Fatal(err)
+		}
+	}); allocs != 0 {
+		t.Fatalf("DecryptElGamal allocs = %v, want 0", allocs)
+	}
+}
+
+func TestElGamalDecryptRejectsInvalidPrefixAndDigestWithoutMutatingDst(t *testing.T) {
+	public, private, err := GenerateElGamalKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	plaintext := bytes.Repeat([]byte{0x42}, ElGamalPlaintextSize)
+	hash := sha256.Sum256(plaintext)
+
+	var validEncoded [255]byte
+	validEncoded[0] = 0xff
+	copy(validEncoded[1:33], hash[:])
+	copy(validEncoded[33:], plaintext)
+
+	// Case 1: representative[0] != 0 with representative[1] == 0xff and valid digest.
+	oversize := new(big.Int).SetBytes(validEncoded[:])
+	oversize.Add(oversize, new(big.Int).Lsh(big.NewInt(1), 255*8))
+
+	// Case 2: representative[0] == 0 with representative[1] == 0x00 and valid digest.
+	badPrefix := validEncoded
+	badPrefix[0] = 0x00
+
+	// Case 3: valid prefix bytes with corrupted digest.
+	badDigest := validEncoded
+	badDigest[1] ^= 0x01
+
+	cases := []struct {
+		name string
+		m    *big.Int
+	}{
+		{"oversize_rep0_nonzero", oversize},
+		{"bad_prefix_rep1_zero", new(big.Int).SetBytes(badPrefix[:])},
+		{"bad_digest", new(big.Int).SetBytes(badDigest[:])},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ct := elGamalCiphertextFor(t, public, tc.m)
+			dst := bytes.Repeat([]byte{0xaa}, ElGamalPlaintextSize)
+			wantDst := append([]byte(nil), dst...)
+			got, decErr := DecryptElGamal(dst, private, ct)
+			if decErr != ErrElGamal || got != nil {
+				t.Fatalf("DecryptElGamal(%s) = %x, %v; want nil, ErrElGamal", tc.name, got, decErr)
+			}
+			if !bytes.Equal(dst, wantDst) {
+				t.Fatalf("DecryptElGamal(%s) modified dst on error", tc.name)
+			}
+		})
+	}
+}

@@ -1,12 +1,13 @@
 package noderuntime
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"math"
+	"math/bits"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"gosuda.org/ivnp/controlplane"
@@ -31,6 +32,8 @@ const (
 	coordinatorEstablishedCap   = 64
 	rttEWMAAlpha                = 0.25
 	packetDecayThreshold        = 200
+	maxInlineDomainNets         = 8
+	noNet                       = uint8(0xFF)
 )
 
 // NetworkChangeKind classifies an OS-level network interface or routing event.
@@ -195,6 +198,7 @@ func NewDomainEndpoint(ctx context.Context, spec MigrationDomainSpec) (*DomainEn
 			BeforeRelease: func() {
 				coord.removeMember(memberName)
 				routeTable.RetireSlot(memberName)
+				coord.onSlotRetired(memberName)
 			},
 			OnPreparedRoute: func(remote foundation.Hash, exec *dataplane.RouterPreparedRouteSender) {
 				coord.onPreparedRoute(memberName, remote, exec)
@@ -399,19 +403,23 @@ func (d *DomainEndpoint) Close() error {
 // MigrationDomain. All L4 callbacks enter via non-blocking bounded channels;
 // all per-remote routing state is owned exclusively by the worker goroutine.
 type MigrationCoordinator struct {
-	name       string
-	networks   []string
-	networkSet map[string]int
-	registries map[string]*observability.Registry
-	policy     destination.RoutePolicy
-	maxRemotes int
+	name        string
+	netNames    []string
+	netIndex    map[string]uint8
+	registries  []*observability.Registry
+	policy      destination.RoutePolicy
+	maxRemotes  int
+	allNetsMask uint64
+	nowFn       func() time.Time
 
 	routeTable *dataplane.RouterDomainRouteTable
 	stream     *dataplane.StreamingTunnelTunnelNetwork
 
 	membersMu sync.RWMutex
 	// +checklocks:membersMu
-	members map[string]controlplane.AttachedDestination
+	members []controlplane.AttachedDestination
+
+	retiredSlotMask atomic.Uint64
 
 	telemetryCh   chan coordTelemetryEvent
 	failureCh     chan coordFailureEvent
@@ -434,13 +442,20 @@ type MigrationCoordinator struct {
 	wg      sync.WaitGroup
 
 	// Worker-owned state (never accessed outside runWorker).
-	remotes   map[foundation.Hash]*remoteTrack
-	downUntil map[string]time.Time
+	epoch                time.Time
+	remotes              []remoteTrack
+	extraNetTracks       []netTrack
+	remoteIdx            map[foundation.Hash]uint32
+	downUntilNano        [maxInlineDomainNets]int64
+	extraDownUntilNano   []int64
+	candidateScratch     []destination.PathCandidateSnapshot
+	memberSnapScratch    []netMemberSnapshot
+	lastRouteEvictionGen uint64
 }
 
 type prepareKey struct {
-	remote  foundation.Hash
-	network string
+	remote foundation.Hash
+	netIdx uint8
 }
 
 type telemetryKind uint8
@@ -452,51 +467,64 @@ const (
 )
 
 type coordTelemetryEvent struct {
-	kind          telemetryKind
 	remote        foundation.Hash
-	network       string
 	rtt           time.Duration
 	sent          uint64
 	retransmitted uint64
+	kind          telemetryKind
+	netIdx        uint8
 	current       bool
 }
 
 type coordFailureEvent struct {
-	remote  foundation.Hash
-	network string // empty indicates ReportRouteSilent on active network
-	err     error
+	remote foundation.Hash
+	err    error
+	netIdx uint8 // noNet indicates ReportRouteSilent on active network
 }
 
 type coordPreparedEvent struct {
-	remote  foundation.Hash
-	network string
+	remote foundation.Hash
+	netIdx uint8
 }
 
 type coordEstablishedEvent struct {
-	remote  foundation.Hash
-	network string
+	remote foundation.Hash
+	netIdx uint8
 }
 
 type remoteTrack struct {
-	activeNet         string
-	pendingReturnNet  string
-	pendingTargetNet  string
+	perNet            [maxInlineDomainNets]netTrack
+	lastUsedNano      int64
+	lastMigrationNano int64
+	slotMask          uint64
+	hash              foundation.Hash
+	activeNet         uint8
+	pendingReturnNet  uint8
+	pendingTargetNet  uint8
 	pendingIsFailover bool
-	lastUsed          time.Time
-	lastMigration     time.Time
-	perNet            map[string]*netTrack
+	dirty             bool
 }
 
 type netTrack struct {
-	ewmaMicros        float64
-	samples           uint64
-	sent              uint64
-	retransmitted     uint64
-	unhealthy         bool
-	lastInbound       time.Time
-	inboundOtherCount int
-	inboundOtherSince time.Time
-	lastWarmAttempt   time.Time
+	ewmaMicros            float64
+	samples               uint64
+	sent                  uint64
+	retransmitted         uint64
+	lastInboundNano       int64
+	inboundOtherSinceNano int64
+	lastWarmAttemptNano   int64
+	inboundOtherCount     uint32
+	unhealthy             bool
+	_                     [3]byte
+}
+
+type netMemberSnapshot struct {
+	inReady  int
+	outReady int
+	inHops   int
+	outHops  int
+	path     destination.ConnectionPath
+	down     bool
 }
 
 func newMigrationCoordinator(
@@ -507,35 +535,140 @@ func newMigrationCoordinator(
 	maxRemotes int,
 ) *MigrationCoordinator {
 	ctx, cancel := context.WithCancel(context.Background())
-	netSet := make(map[string]int, len(networks))
-	for i, n := range networks {
-		netSet[n] = i
+	if maxRemotes <= 0 {
+		maxRemotes = defaultDomainMaxRemotes
+	}
+	if len(networks) > int(noNet) {
+		networks = networks[:noNet]
+	}
+	netNames := append([]string(nil), networks...)
+	netIndex := make(map[string]uint8, len(netNames))
+	regs := make([]*observability.Registry, len(netNames))
+	for i, n := range netNames {
+		netIndex[n] = uint8(i)
+		if registries != nil {
+			regs[i] = registries[n]
+		}
+	}
+	var allNetsMask uint64
+	if len(netNames) > 0 && len(netNames) < 64 {
+		allNetsMask = (uint64(1) << uint(len(netNames))) - 1
+	} else if len(netNames) == 64 {
+		allNetsMask = ^uint64(0)
+	}
+	initCap := min(maxRemotes, 16)
+	var extraDownUntil []int64
+	var memberSnapScratch []netMemberSnapshot
+	if len(netNames) > maxInlineDomainNets {
+		extraDownUntil = make([]int64, len(netNames))
+		memberSnapScratch = make([]netMemberSnapshot, len(netNames))
 	}
 	return &MigrationCoordinator{
-		name:          name,
-		networks:      append([]string(nil), networks...),
-		networkSet:    netSet,
-		registries:    registries,
-		policy:        policy,
-		maxRemotes:    maxRemotes,
-		telemetryCh:   make(chan coordTelemetryEvent, coordinatorTelemetryCap),
-		failureCh:     make(chan coordFailureEvent, coordinatorFailureCap),
-		preparedCh:    make(chan coordPreparedEvent, coordinatorPreparedCap),
-		establishedCh: make(chan coordEstablishedEvent, coordinatorEstablishedCap),
-		netChangeCh:   make(chan NetworkChangeSignal, coordinatorNetChangeCap),
-		prepareSem:    make(chan struct{}, coordinatorMaxAsyncPrepares),
-		inFlight:      make(map[prepareKey]struct{}),
-		ctx:           ctx,
-		cancel:        cancel,
-		remotes:       make(map[foundation.Hash]*remoteTrack),
-		downUntil:     make(map[string]time.Time),
+		name:               name,
+		netNames:           netNames,
+		netIndex:           netIndex,
+		registries:         regs,
+		policy:             policy,
+		maxRemotes:         maxRemotes,
+		allNetsMask:        allNetsMask,
+		members:            make([]controlplane.AttachedDestination, len(netNames)),
+		telemetryCh:        make(chan coordTelemetryEvent, coordinatorTelemetryCap),
+		failureCh:          make(chan coordFailureEvent, coordinatorFailureCap),
+		preparedCh:         make(chan coordPreparedEvent, coordinatorPreparedCap),
+		establishedCh:      make(chan coordEstablishedEvent, coordinatorEstablishedCap),
+		netChangeCh:        make(chan NetworkChangeSignal, coordinatorNetChangeCap),
+		prepareSem:         make(chan struct{}, coordinatorMaxAsyncPrepares),
+		inFlight:           make(map[prepareKey]struct{}),
+		ctx:                ctx,
+		cancel:             cancel,
+		remotes:            make([]remoteTrack, 0, initCap),
+		remoteIdx:          make(map[foundation.Hash]uint32, initCap),
+		extraDownUntilNano: extraDownUntil,
+		candidateScratch:   make([]destination.PathCandidateSnapshot, len(netNames)),
+		memberSnapScratch:  memberSnapScratch,
 	}
 }
 
+func (c *MigrationCoordinator) now() time.Time {
+	if c.nowFn != nil {
+		return c.nowFn()
+	}
+	return time.Now()
+}
+
+// monoNano maps t to an epoch-relative monotonic nanosecond timestamp where 0
+// denotes unset.
+func (c *MigrationCoordinator) monoNano(t time.Time) int64 {
+	if t.IsZero() {
+		return 0
+	}
+	if c.epoch.IsZero() {
+		c.epoch = t
+	}
+	n := int64(t.Sub(c.epoch)) + 1
+	if n == 0 {
+		return -1
+	}
+	return n
+}
+
+func (c *MigrationCoordinator) validNetIdx(netIdx uint8) bool {
+	return int(netIdx) < len(c.netNames)
+}
+
+func (c *MigrationCoordinator) lookupNetIdx(network string) uint8 {
+	if network == "" {
+		return noNet
+	}
+	if idx, ok := c.netIndex[network]; ok {
+		return idx
+	}
+	return noNet
+}
+
+func (c *MigrationCoordinator) useExtraNetTracks() bool {
+	return len(c.netNames) > maxInlineDomainNets
+}
+
+func (c *MigrationCoordinator) netTrackAt(slot uint32, netIdx uint8) *netTrack {
+	if !c.useExtraNetTracks() {
+		return &c.remotes[slot].perNet[netIdx]
+	}
+	return &c.extraNetTracks[int(slot)*len(c.netNames)+int(netIdx)]
+}
+
+func (c *MigrationCoordinator) downUntilAt(netIdx uint8) int64 {
+	if !c.validNetIdx(netIdx) {
+		return 0
+	}
+	if c.extraDownUntilNano != nil {
+		return c.extraDownUntilNano[netIdx]
+	}
+	return c.downUntilNano[netIdx]
+}
+
+func (c *MigrationCoordinator) setDownUntil(netIdx uint8, untilNano int64) {
+	if !c.validNetIdx(netIdx) {
+		return
+	}
+	if c.extraDownUntilNano != nil {
+		c.extraDownUntilNano[netIdx] = untilNano
+		return
+	}
+	c.downUntilNano[netIdx] = untilNano
+}
+
+func (c *MigrationCoordinator) isDown(netIdx uint8, nowNano int64) bool {
+	until := c.downUntilAt(netIdx)
+	return until != 0 && nowNano < until
+}
+
 func (c *MigrationCoordinator) setMembers(members map[string]controlplane.AttachedDestination) {
-	copied := make(map[string]controlplane.AttachedDestination, len(members))
+	copied := make([]controlplane.AttachedDestination, len(c.netNames))
 	for k, v := range members {
-		copied[k] = v
+		if idx, ok := c.netIndex[k]; ok {
+			copied[idx] = v
+		}
 	}
 	c.membersMu.Lock()
 	c.members = copied
@@ -543,14 +676,37 @@ func (c *MigrationCoordinator) setMembers(members map[string]controlplane.Attach
 }
 
 func (c *MigrationCoordinator) removeMember(network string) {
+	idx, ok := c.netIndex[network]
+	if !ok {
+		return
+	}
 	c.membersMu.Lock()
-	delete(c.members, network)
+	if int(idx) < len(c.members) {
+		c.members[idx] = nil
+	}
 	c.membersMu.Unlock()
 }
 
+func (c *MigrationCoordinator) onSlotRetired(network string) {
+	if idx, ok := c.netIndex[network]; ok && idx < 64 {
+		c.retiredSlotMask.Or(uint64(1) << idx)
+	}
+}
+
 func (c *MigrationCoordinator) member(network string) controlplane.AttachedDestination {
+	idx, ok := c.netIndex[network]
+	if !ok {
+		return nil
+	}
+	return c.memberByIdx(idx)
+}
+
+func (c *MigrationCoordinator) memberByIdx(netIdx uint8) controlplane.AttachedDestination {
 	c.membersMu.RLock()
-	m := c.members[network]
+	var m controlplane.AttachedDestination
+	if int(netIdx) < len(c.members) {
+		m = c.members[netIdx]
+	}
 	c.membersMu.RUnlock()
 	return m
 }
@@ -622,7 +778,7 @@ func (c *MigrationCoordinator) ObserveRouteRTT(remote foundation.Hash, network s
 		return
 	}
 	select {
-	case c.telemetryCh <- coordTelemetryEvent{kind: telemetryRTT, remote: remote, network: network, rtt: rtt}:
+	case c.telemetryCh <- coordTelemetryEvent{kind: telemetryRTT, remote: remote, netIdx: c.lookupNetIdx(network), rtt: rtt}:
 	default:
 	}
 }
@@ -635,7 +791,7 @@ func (c *MigrationCoordinator) ObserveRoutePacketOutcome(remote foundation.Hash,
 		return
 	}
 	select {
-	case c.telemetryCh <- coordTelemetryEvent{kind: telemetryPacket, remote: remote, network: network, sent: sent, retransmitted: retransmitted}:
+	case c.telemetryCh <- coordTelemetryEvent{kind: telemetryPacket, remote: remote, netIdx: c.lookupNetIdx(network), sent: sent, retransmitted: retransmitted}:
 	default:
 	}
 }
@@ -646,11 +802,12 @@ func (c *MigrationCoordinator) ObserveInboundNetwork(remote foundation.Hash, inb
 	if c == nil || remote == (foundation.Hash{}) || inboundNetwork == "" {
 		return
 	}
-	if _, ok := c.networkSet[inboundNetwork]; !ok {
+	netIdx, ok := c.netIndex[inboundNetwork]
+	if !ok {
 		return
 	}
 	select {
-	case c.telemetryCh <- coordTelemetryEvent{kind: telemetryInbound, remote: remote, network: inboundNetwork, current: current}:
+	case c.telemetryCh <- coordTelemetryEvent{kind: telemetryInbound, remote: remote, netIdx: netIdx, current: current}:
 	default:
 	}
 }
@@ -662,7 +819,7 @@ func (c *MigrationCoordinator) ReportRouteSilent(remote foundation.Hash) {
 		return
 	}
 	select {
-	case c.failureCh <- coordFailureEvent{remote: remote}:
+	case c.failureCh <- coordFailureEvent{remote: remote, netIdx: noNet}:
 	default:
 	}
 }
@@ -671,8 +828,16 @@ func (c *MigrationCoordinator) onSendFailure(failure dataplane.RouterDomainRoute
 	if c == nil || failure.Remote == (foundation.Hash{}) {
 		return
 	}
+	netIdx := noNet
+	if failure.Network != "" {
+		idx, ok := c.netIndex[failure.Network]
+		if !ok {
+			return
+		}
+		netIdx = idx
+	}
 	select {
-	case c.failureCh <- coordFailureEvent{remote: failure.Remote, network: failure.Network, err: failure.Err}:
+	case c.failureCh <- coordFailureEvent{remote: failure.Remote, netIdx: netIdx, err: failure.Err}:
 	default:
 	}
 }
@@ -681,11 +846,17 @@ func (c *MigrationCoordinator) onPreparedRoute(network string, remote foundation
 	if c == nil || remote == (foundation.Hash{}) || exec == nil {
 		return
 	}
+	netIdx, ok := c.netIndex[network]
+	if !ok {
+		return
+	}
 	if c.routeTable != nil {
-		c.routeTable.InstallSlot(remote, network, exec, false)
+		if !c.routeTable.InstallSlot(remote, network, exec, false) {
+			return
+		}
 	}
 	select {
-	case c.preparedCh <- coordPreparedEvent{remote: remote, network: network}:
+	case c.preparedCh <- coordPreparedEvent{remote: remote, netIdx: netIdx}:
 	default:
 	}
 }
@@ -694,31 +865,37 @@ func (c *MigrationCoordinator) notifyEstablished(remote foundation.Hash, network
 	if c == nil || remote == (foundation.Hash{}) || network == "" {
 		return
 	}
+	netIdx, ok := c.netIndex[network]
+	if !ok {
+		return
+	}
 	select {
-	case c.establishedCh <- coordEstablishedEvent{remote: remote, network: network}:
+	case c.establishedCh <- coordEstablishedEvent{remote: remote, netIdx: netIdx}:
 	default:
 	}
 }
 
 // PrepareHandshake implements dataplane.StreamingTunnelHandshakeObserver.
 func (c *MigrationCoordinator) PrepareHandshake(ctx context.Context, remote foundation.Hash) (dataplane.StreamingTunnelHandshakeFeedback, error) {
-	if len(c.networks) == 0 {
+	if len(c.netNames) == 0 {
 		return nil, dataplane.StreamingTunnelErrTunnelSender
 	}
-	return c.PrepareInboundHandshake(ctx, remote, c.networks[0])
+	return c.PrepareInboundHandshake(ctx, remote, c.netNames[0])
 }
 
 // PrepareInboundHandshake implements dataplane.StreamingTunnelInboundHandshakeObserver.
 // When an inbound SYN arrives on inboundNetwork, Bob immediately prepares the
 // reply route on that exact network so SYN-ACK returns on the working link.
 func (c *MigrationCoordinator) PrepareInboundHandshake(ctx context.Context, remote foundation.Hash, inboundNetwork string) (dataplane.StreamingTunnelHandshakeFeedback, error) {
-	if _, ok := c.networkSet[inboundNetwork]; !ok {
-		if len(c.networks) == 0 {
+	netIdx, ok := c.netIndex[inboundNetwork]
+	if !ok {
+		if len(c.netNames) == 0 {
 			return nil, dataplane.StreamingTunnelErrTunnelSender
 		}
-		inboundNetwork = c.networks[0]
+		netIdx = 0
+		inboundNetwork = c.netNames[0]
 	}
-	m := c.member(inboundNetwork)
+	m := c.memberByIdx(netIdx)
 	if m == nil {
 		return nil, net.ErrClosed
 	}
@@ -743,7 +920,7 @@ func (c *MigrationCoordinator) PrepareInboundHandshake(ctx context.Context, remo
 // a lazy multi-leg plan running on one shared tunnelConn (one localID).
 func (c *MigrationCoordinator) PrepareMultiLeg(ctx context.Context, remote foundation.Hash, pinnedNetwork string) (dataplane.StreamingTunnelMultiLegPlan, error) {
 	if pinnedNetwork != "" {
-		if _, ok := c.networkSet[pinnedNetwork]; !ok {
+		if _, ok := c.netIndex[pinnedNetwork]; !ok {
 			return dataplane.StreamingTunnelMultiLegPlan{}, dataplane.StreamingTunnelErrTunnelSender
 		}
 		return dataplane.StreamingTunnelMultiLegPlan{
@@ -760,7 +937,7 @@ func (c *MigrationCoordinator) PrepareMultiLeg(ctx context.Context, remote found
 	if sched, ok := domainDialScheduleFromContext(ctx); ok && len(sched.Legs) > 0 {
 		legs := make([]dataplane.StreamingTunnelMultiLegDial, 0, len(sched.Legs))
 		for _, leg := range sched.Legs {
-			if _, valid := c.networkSet[leg.Network]; !valid {
+			if _, valid := c.netIndex[leg.Network]; !valid {
 				continue
 			}
 			legs = append(legs, dataplane.StreamingTunnelMultiLegDial{
@@ -777,8 +954,8 @@ func (c *MigrationCoordinator) PrepareMultiLeg(ctx context.Context, remote found
 		}
 	}
 
-	legs := make([]dataplane.StreamingTunnelMultiLegDial, 0, len(c.networks))
-	for _, netName := range c.networks {
+	legs := make([]dataplane.StreamingTunnelMultiLegDial, 0, len(c.netNames))
+	for _, netName := range c.netNames {
 		legs = append(legs, dataplane.StreamingTunnelMultiLegDial{
 			Network:  netName,
 			Feedback: newDomainLegFeedback(c, remote, netName, false),
@@ -966,19 +1143,25 @@ func (f *domainLegFeedback) Cancel() {
 	cancelHandshakeFeedback(inner)
 }
 
-func memberDefaultConnectionPath(m controlplane.AttachedDestination) destination.ConnectionPath {
-	if m == nil {
-		return destination.ConnectionPathUnknown
-	}
-	p := m.TunnelPolicy()
+func connectionPathFromPolicy(p destination.TunnelPoolConfig) destination.ConnectionPath {
 	if p.Inbound.ZeroHop && p.Outbound.ZeroHop {
 		return destination.ConnectionPathDirect
 	}
 	return destination.ConnectionPathRelayed
 }
 
+func memberDefaultConnectionPath(m controlplane.AttachedDestination) destination.ConnectionPath {
+	if m == nil {
+		return destination.ConnectionPathUnknown
+	}
+	return connectionPathFromPolicy(m.TunnelPolicy())
+}
+
 func (c *MigrationCoordinator) runWorker() {
 	defer c.wg.Done()
+	if c.epoch.IsZero() {
+		c.epoch = c.now()
+	}
 	ticker := time.NewTicker(defaultCoordinatorTick)
 	defer ticker.Stop()
 
@@ -987,86 +1170,252 @@ func (c *MigrationCoordinator) runWorker() {
 		case <-c.ctx.Done():
 			return
 		case sig := <-c.netChangeCh:
-			c.handleNetworkChange(sig, time.Now())
+			c.handleNetworkChange(sig, c.now())
 		case fail := <-c.failureCh:
-			c.handleFailure(fail, time.Now())
+			c.handleFailure(fail, c.now())
 		case est := <-c.establishedCh:
-			c.handleEstablished(est, time.Now())
+			c.handleEstablished(est, c.now())
 		case prep := <-c.preparedCh:
-			c.handlePrepared(prep, time.Now())
+			c.handlePrepared(prep, c.now())
 		case tel := <-c.telemetryCh:
-			c.handleTelemetry(tel, time.Now())
+			c.handleTelemetry(tel, c.now())
 		case now := <-ticker.C:
+			if c.nowFn != nil {
+				now = c.nowFn()
+			}
 			c.handleTick(now)
 		}
 	}
 }
 
-func (c *MigrationCoordinator) getOrCreateRemote(remote foundation.Hash, now time.Time) *remoteTrack {
-	rt, ok := c.remotes[remote]
-	if ok {
-		rt.lastUsed = now
-		return rt
+func (c *MigrationCoordinator) getOrCreateRemote(remote foundation.Hash, nowNano int64) uint32 {
+	if slot, ok := c.remoteIdx[remote]; ok {
+		c.remotes[slot].lastUsedNano = nowNano
+		return slot
 	}
 	if len(c.remotes) >= c.maxRemotes {
-		var oldestKey foundation.Hash
-		var oldestTime time.Time
-		first := true
-		for k, v := range c.remotes {
-			if first || v.lastUsed.Before(oldestTime) {
-				oldestKey, oldestTime, first = k, v.lastUsed, false
+		oldestSlot := uint32(0)
+		oldestNano := c.remotes[0].lastUsedNano
+		for i := 1; i < len(c.remotes); i++ {
+			if c.remotes[i].lastUsedNano < oldestNano {
+				oldestNano = c.remotes[i].lastUsedNano
+				oldestSlot = uint32(i)
 			}
 		}
-		if !first {
-			delete(c.remotes, oldestKey)
+		c.evictRemote(oldestSlot)
+	}
+	slot := uint32(len(c.remotes))
+	c.remotes = append(c.remotes, remoteTrack{
+		hash:             remote,
+		lastUsedNano:     nowNano,
+		activeNet:        noNet,
+		pendingReturnNet: noNet,
+		pendingTargetNet: noNet,
+		dirty:            true,
+	})
+	if c.useExtraNetTracks() {
+		n := len(c.netNames)
+		start := len(c.extraNetTracks)
+		need := start + n
+		if cap(c.extraNetTracks) < need {
+			grown := make([]netTrack, need, max(need, cap(c.extraNetTracks)*2))
+			copy(grown, c.extraNetTracks)
+			c.extraNetTracks = grown
+		} else {
+			c.extraNetTracks = c.extraNetTracks[:need]
+			clear(c.extraNetTracks[start:need])
 		}
 	}
-	perNet := make(map[string]*netTrack, len(c.networks))
-	for _, netName := range c.networks {
-		perNet[netName] = &netTrack{}
+	c.remoteIdx[remote] = slot
+	if c.routeTable != nil {
+		c.syncRemoteSlots(slot)
 	}
-	rt = &remoteTrack{
-		lastUsed: now,
-		perNet:   perNet,
+	return slot
+}
+
+func (c *MigrationCoordinator) evictRemote(slot uint32) {
+	last := uint32(len(c.remotes) - 1)
+	delete(c.remoteIdx, c.remotes[slot].hash)
+	if slot != last {
+		c.remotes[slot] = c.remotes[last]
+		c.remoteIdx[c.remotes[slot].hash] = slot
+		if c.useExtraNetTracks() {
+			n := len(c.netNames)
+			copy(
+				c.extraNetTracks[int(slot)*n:int(slot+1)*n],
+				c.extraNetTracks[int(last)*n:int(last+1)*n],
+			)
+		}
 	}
-	c.remotes[remote] = rt
-	return rt
+	c.remotes[last] = remoteTrack{}
+	c.remotes = c.remotes[:last]
+	if c.useExtraNetTracks() {
+		n := len(c.netNames)
+		clear(c.extraNetTracks[int(last)*n : int(last+1)*n])
+		c.extraNetTracks = c.extraNetTracks[:int(last)*n]
+	}
+}
+
+func (c *MigrationCoordinator) hasSlotBit(rt *remoteTrack, netIdx uint8) bool {
+	if netIdx < 64 {
+		return rt.slotMask&(uint64(1)<<netIdx) != 0
+	}
+	return c.routeTable != nil && c.routeTable.HasSlot(rt.hash, c.netNames[netIdx])
+}
+
+func (c *MigrationCoordinator) setSlotBit(rt *remoteTrack, netIdx uint8) {
+	if netIdx < 64 {
+		rt.slotMask |= uint64(1) << netIdx
+	}
+}
+
+func (c *MigrationCoordinator) clearSlotBit(rt *remoteTrack, netIdx uint8) {
+	if netIdx < 64 {
+		rt.slotMask &^= uint64(1) << netIdx
+	}
+}
+
+func (c *MigrationCoordinator) syncEvictionGen() {
+	if c.routeTable == nil {
+		return
+	}
+	gen := c.routeTable.EvictionGen()
+	if gen == c.lastRouteEvictionGen {
+		return
+	}
+	c.lastRouteEvictionGen = gen
+	for i := range c.remotes {
+		c.remotes[i].dirty = true
+	}
+}
+
+func (c *MigrationCoordinator) syncRemoteSlots(slot uint32) {
+	rt := &c.remotes[slot]
+	if c.routeTable == nil {
+		rt.slotMask = 0
+		rt.dirty = true
+		return
+	}
+	retired := c.retiredSlotMask.Load()
+	var mask uint64
+	limit := min(len(c.netNames), 64)
+	for i := range limit {
+		bit := uint64(1) << uint(i)
+		if retired&bit != 0 {
+			continue
+		}
+		if c.routeTable.HasSlot(rt.hash, c.netNames[i]) {
+			mask |= bit
+		}
+	}
+	rt.slotMask = mask
+	rt.dirty = false
+}
+
+func (c *MigrationCoordinator) syncSlot(slot uint32, netIdx uint8) bool {
+	rt := &c.remotes[slot]
+	if c.routeTable == nil || !c.validNetIdx(netIdx) {
+		return false
+	}
+	if netIdx < 64 && c.retiredSlotMask.Load()&(uint64(1)<<netIdx) != 0 {
+		rt.slotMask &^= uint64(1) << netIdx
+		return false
+	}
+	has := c.routeTable.HasSlot(rt.hash, c.netNames[netIdx])
+	if has {
+		c.setSlotBit(rt, netIdx)
+	} else {
+		c.clearSlotBit(rt, netIdx)
+	}
+	return has
+}
+
+func (c *MigrationCoordinator) resolveNetIdx(slot uint32, netIdx uint8) uint8 {
+	if c.validNetIdx(netIdx) {
+		return netIdx
+	}
+	if active := c.remotes[slot].activeNet; c.validNetIdx(active) {
+		return active
+	}
+	if c.routeTable != nil {
+		if activeNet, ok := c.routeTable.ActiveNetwork(c.remotes[slot].hash); ok {
+			return c.lookupNetIdx(activeNet)
+		}
+	}
+	return noNet
+}
+
+func (c *MigrationCoordinator) snapshotMembers(buf []netMemberSnapshot, nowNano int64) []netMemberSnapshot {
+	n := len(c.netNames)
+	var snaps []netMemberSnapshot
+	if n <= len(buf) {
+		snaps = buf[:n]
+	} else {
+		snaps = c.memberSnapScratch[:n]
+	}
+
+	var attachedBuf [maxInlineDomainNets]controlplane.AttachedDestination
+	var attached []controlplane.AttachedDestination
+	if n <= len(attachedBuf) {
+		attached = attachedBuf[:n]
+	} else {
+		attached = make([]controlplane.AttachedDestination, n)
+	}
+
+	c.membersMu.RLock()
+	copy(attached, c.members)
+	c.membersMu.RUnlock()
+
+	for i := range n {
+		m := attached[i]
+		snap := netMemberSnapshot{
+			path: destination.ConnectionPathUnknown,
+			down: c.isDown(uint8(i), nowNano),
+		}
+		if m != nil {
+			snap.inReady, snap.outReady = m.PoolReadyCounts()
+			tp := m.TunnelPolicy()
+			snap.inHops, snap.outHops = tp.Inbound.Hops, tp.Outbound.Hops
+			snap.path = connectionPathFromPolicy(tp)
+		}
+		snaps[i] = snap
+	}
+	return snaps
 }
 
 func (c *MigrationCoordinator) handleEstablished(ev coordEstablishedEvent, now time.Time) {
-	if _, ok := c.networkSet[ev.network]; !ok {
+	if !c.validNetIdx(ev.netIdx) {
 		return
 	}
-	if now.Before(c.downUntil[ev.network]) {
+	nowNano := c.monoNano(now)
+	if c.isDown(ev.netIdx, nowNano) {
 		return
 	}
-	rt := c.getOrCreateRemote(ev.remote, now)
-	if rt.activeNet == "" {
-		rt.activeNet = ev.network
-		if c.routeTable != nil && c.routeTable.HasSlot(ev.remote, ev.network) {
-			c.routeTable.SetActiveNetwork(ev.remote, ev.network)
+	slot := c.getOrCreateRemote(ev.remote, nowNano)
+	rt := &c.remotes[slot]
+	hasSlot := c.syncSlot(slot, ev.netIdx)
+	if rt.activeNet == noNet {
+		rt.activeNet = ev.netIdx
+		if c.routeTable != nil && hasSlot {
+			c.routeTable.SetActiveNetwork(ev.remote, c.netNames[ev.netIdx])
 		}
 	}
-	if nt := rt.perNet[ev.network]; nt != nil {
-		nt.unhealthy = false
-		nt.lastInbound = now
-	}
-	c.warmStandbys(rt, ev.remote, now, false)
+	nt := c.netTrackAt(slot, ev.netIdx)
+	nt.unhealthy = false
+	nt.lastInboundNano = nowNano
+	c.warmStandbys(slot, nowNano, false, c.retiredSlotMask.Load())
 }
 
 func (c *MigrationCoordinator) handleTelemetry(ev coordTelemetryEvent, now time.Time) {
 	switch ev.kind {
 	case telemetryRTT:
-		rt := c.getOrCreateRemote(ev.remote, now)
-		netName := ev.network
-		if _, ok := c.networkSet[netName]; !ok {
-			activeNet, _ := c.routeTable.ActiveNetwork(ev.remote)
-			netName = cmp.Or(rt.activeNet, activeNet)
-		}
-		nt := rt.perNet[netName]
-		if nt == nil {
+		nowNano := c.monoNano(now)
+		slot := c.getOrCreateRemote(ev.remote, nowNano)
+		netIdx := c.resolveNetIdx(slot, ev.netIdx)
+		if !c.validNetIdx(netIdx) {
 			return
 		}
+		nt := c.netTrackAt(slot, netIdx)
 		micros := float64(ev.rtt.Microseconds())
 		if micros <= 0 {
 			micros = 1
@@ -1078,73 +1427,75 @@ func (c *MigrationCoordinator) handleTelemetry(ev coordTelemetryEvent, now time.
 		}
 		nt.samples++
 		nt.unhealthy = false
-		if m := c.member(netName); m != nil {
+		if m := c.memberByIdx(netIdx); m != nil {
 			m.ObserveRouteRTT(ev.remote, ev.rtt)
 		}
-		c.evaluatePolicy(rt, ev.remote, now, false)
+		c.evaluatePolicy(slot, nowNano, false)
 
 	case telemetryPacket:
-		rt := c.getOrCreateRemote(ev.remote, now)
-		netName := ev.network
-		if _, ok := c.networkSet[netName]; !ok {
-			activeNet, _ := c.routeTable.ActiveNetwork(ev.remote)
-			netName = cmp.Or(rt.activeNet, activeNet)
-		}
-		nt := rt.perNet[netName]
-		if nt == nil {
+		nowNano := c.monoNano(now)
+		slot := c.getOrCreateRemote(ev.remote, nowNano)
+		netIdx := c.resolveNetIdx(slot, ev.netIdx)
+		if !c.validNetIdx(netIdx) {
 			return
 		}
+		nt := c.netTrackAt(slot, netIdx)
 		nt.sent += ev.sent
 		nt.retransmitted += ev.retransmitted
 		if nt.sent > packetDecayThreshold {
 			nt.sent /= 2
 			nt.retransmitted /= 2
 		}
-		if m := c.member(netName); m != nil {
+		if m := c.memberByIdx(netIdx); m != nil {
 			m.ObserveRoutePacketOutcome(ev.remote, ev.sent, ev.retransmitted)
 		}
 		if ev.retransmitted > 0 {
-			c.evaluatePolicy(rt, ev.remote, now, false)
+			c.evaluatePolicy(slot, nowNano, false)
 		}
 
 	case telemetryInbound:
-		c.handleInbound(ev.remote, ev.network, ev.current, now)
+		c.handleInbound(ev.remote, ev.netIdx, ev.current, now)
 	}
 }
 
-func (c *MigrationCoordinator) handleInbound(remote foundation.Hash, inboundNet string, current bool, now time.Time) {
-	if _, ok := c.networkSet[inboundNet]; !ok {
+func (c *MigrationCoordinator) handleInbound(remote foundation.Hash, inboundIdx uint8, current bool, now time.Time) {
+	if !c.validNetIdx(inboundIdx) {
 		return
 	}
-	rt := c.getOrCreateRemote(remote, now)
-	nt := rt.perNet[inboundNet]
-	if nt == nil {
-		return
-	}
+	nowNano := c.monoNano(now)
+	slot := c.getOrCreateRemote(remote, nowNano)
+	rt := &c.remotes[slot]
+	nt := c.netTrackAt(slot, inboundIdx)
 	if current {
-		delete(c.downUntil, inboundNet)
+		c.setDownUntil(inboundIdx, 0)
 		nt.unhealthy = false
-		nt.lastInbound = now
-	} else if now.Before(c.downUntil[inboundNet]) {
+		nt.lastInboundNano = nowNano
+	} else if c.isDown(inboundIdx, nowNano) {
 		return
 	}
-	if rt.activeNet == "" {
-		rt.activeNet = inboundNet
-		if c.routeTable.HasSlot(remote, inboundNet) {
-			c.routeTable.SetActiveNetwork(remote, inboundNet)
+	if rt.activeNet == noNet {
+		rt.activeNet = inboundIdx
+		if c.hasSlotBit(rt, inboundIdx) || c.syncSlot(slot, inboundIdx) {
+			if !c.routeTable.SetActiveNetwork(remote, c.netNames[inboundIdx]) {
+				c.clearSlotBit(rt, inboundIdx)
+				rt.pendingReturnNet = inboundIdx
+				c.asyncPrepare(remote, inboundIdx)
+			}
 		} else {
-			rt.pendingReturnNet = inboundNet
-			c.asyncPrepare(remote, inboundNet)
+			rt.pendingReturnNet = inboundIdx
+			c.asyncPrepare(remote, inboundIdx)
 		}
-		c.warmStandbys(rt, remote, now, false)
+		c.warmStandbys(slot, nowNano, false, c.retiredSlotMask.Load())
 		return
 	}
-	if inboundNet == rt.activeNet {
+	if inboundIdx == rt.activeNet {
 		if current {
-			for name, other := range rt.perNet {
-				if name != inboundNet {
+			for i := range c.netNames {
+				idx := uint8(i)
+				if idx != inboundIdx {
+					other := c.netTrackAt(slot, idx)
 					other.inboundOtherCount = 0
-					other.inboundOtherSince = time.Time{}
+					other.inboundOtherSinceNano = 0
 				}
 			}
 		}
@@ -1153,198 +1504,277 @@ func (c *MigrationCoordinator) handleInbound(remote foundation.Hash, inboundNet 
 
 	// Ignore trailing replies arriving on a previous network while the peer
 	// settles onto our newly promoted active network, preventing ping-pong.
-	if !rt.lastMigration.IsZero() && now.Sub(rt.lastMigration) < 500*time.Millisecond {
+	if rt.lastMigrationNano != 0 && nowNano-rt.lastMigrationNano < int64(500*time.Millisecond) {
 		return
 	}
 
 	// Inbound packet arrived on a sibling network different from active outbound.
-	if !c.routeTable.HasSlot(remote, inboundNet) {
-		c.asyncPrepare(remote, inboundNet)
+	hasSlot := c.hasSlotBit(rt, inboundIdx) || c.syncSlot(slot, inboundIdx)
+	if !hasSlot {
+		c.asyncPrepare(remote, inboundIdx)
 	}
-	nt.inboundOtherCount++
-	if nt.inboundOtherSince.IsZero() {
-		nt.inboundOtherSince = now
+	if nt.inboundOtherCount < math.MaxUint32 {
+		nt.inboundOtherCount++
 	}
-	activeTrack := rt.perNet[rt.activeNet]
-	activeQuiet := activeTrack == nil || activeTrack.lastInbound.IsZero() || now.Sub(activeTrack.lastInbound) >= defaultReturnSilenceWindow
+	if nt.inboundOtherSinceNano == 0 {
+		nt.inboundOtherSinceNano = nowNano
+	}
+	activeTrack := c.netTrackAt(slot, rt.activeNet)
+	activeQuiet := activeTrack.lastInboundNano == 0 || nowNano-activeTrack.lastInboundNano >= int64(defaultReturnSilenceWindow)
 	if nt.inboundOtherCount < 2 && !activeQuiet {
 		return
 	}
-	// Threshold satisfied: switch responder return path onto inboundNet.
-	if c.routeTable.HasSlot(remote, inboundNet) {
-		c.switchRemote(rt, remote, inboundNet, true, now)
+	// Threshold satisfied: switch responder return path onto inboundIdx.
+	if hasSlot && c.switchRemote(slot, inboundIdx, true, nowNano) {
 		return
 	}
-	rt.pendingReturnNet = inboundNet
-	c.asyncPrepare(remote, inboundNet)
+	rt.pendingReturnNet = inboundIdx
+	c.asyncPrepare(remote, inboundIdx)
 }
 
 func (c *MigrationCoordinator) handleFailure(ev coordFailureEvent, now time.Time) {
-	rt := c.getOrCreateRemote(ev.remote, now)
-	failedNet := ev.network
-	if failedNet == "" {
-		activeNet, _ := c.routeTable.ActiveNetwork(ev.remote)
-		failedNet = cmp.Or(rt.activeNet, activeNet)
-	}
-	if failedNet != "" {
-		if nt := rt.perNet[failedNet]; nt != nil {
-			nt.unhealthy = true
-		}
-		if m := c.member(failedNet); m != nil {
+	nowNano := c.monoNano(now)
+	slot := c.getOrCreateRemote(ev.remote, nowNano)
+	rt := &c.remotes[slot]
+	rt.dirty = true
+	failedIdx := c.resolveNetIdx(slot, ev.netIdx)
+	if c.validNetIdx(failedIdx) {
+		c.netTrackAt(slot, failedIdx).unhealthy = true
+		if m := c.memberByIdx(failedIdx); m != nil {
 			m.RetireFailedRemote(ev.remote, ev.err)
 		}
-		c.asyncPrepare(ev.remote, failedNet)
+		c.asyncPrepare(ev.remote, failedIdx)
 	}
-	c.warmStandbys(rt, ev.remote, now, true)
-	c.evaluatePolicy(rt, ev.remote, now, true)
+	if c.routeTable != nil {
+		c.syncRemoteSlots(slot)
+	}
+	c.warmStandbys(slot, nowNano, true, c.retiredSlotMask.Load())
+	c.evaluatePolicy(slot, nowNano, true)
 }
 
 func (c *MigrationCoordinator) handlePrepared(ev coordPreparedEvent, now time.Time) {
-	if now.Before(c.downUntil[ev.network]) {
+	if !c.validNetIdx(ev.netIdx) {
 		return
 	}
-	rt, ok := c.remotes[ev.remote]
+	nowNano := c.monoNano(now)
+	if c.isDown(ev.netIdx, nowNano) {
+		return
+	}
+	slot, ok := c.remoteIdx[ev.remote]
 	if !ok {
 		return
 	}
-	if nt := rt.perNet[ev.network]; nt != nil {
-		nt.unhealthy = false
-	}
-	if rt.pendingReturnNet == ev.network && c.routeTable.HasSlot(ev.remote, ev.network) {
-		c.switchRemote(rt, ev.remote, ev.network, true, now)
+	rt := &c.remotes[slot]
+	c.netTrackAt(slot, ev.netIdx).unhealthy = false
+	hasSlot := c.syncSlot(slot, ev.netIdx)
+	if rt.pendingReturnNet == ev.netIdx && hasSlot {
+		c.switchRemote(slot, ev.netIdx, true, nowNano)
 		return
 	}
-	if rt.pendingTargetNet == ev.network && c.routeTable.HasSlot(ev.remote, ev.network) {
+	if rt.pendingTargetNet == ev.netIdx && hasSlot {
 		isFailover := rt.pendingIsFailover
-		rt.pendingTargetNet = ""
+		rt.pendingTargetNet = noNet
 		rt.pendingIsFailover = false
-		c.switchRemote(rt, ev.remote, ev.network, isFailover, now)
+		c.switchRemote(slot, ev.netIdx, isFailover, nowNano)
 		return
 	}
-	c.evaluatePolicy(rt, ev.remote, now, false)
+	c.evaluatePolicy(slot, nowNano, false)
+}
+
+func maskHasNet(mask uint64, extra []bool, idx uint8) bool {
+	if idx == noNet {
+		return false
+	}
+	if idx < 64 {
+		return mask&(uint64(1)<<idx) != 0
+	}
+	return int(idx) < len(extra) && extra[idx]
 }
 
 func (c *MigrationCoordinator) handleNetworkChange(sig NetworkChangeSignal, now time.Time) {
 	targets := sig.Networks
 	if len(targets) == 0 {
-		targets = c.networks
+		targets = c.netNames
 	}
+	nowNano := c.monoNano(now)
 	switch sig.Kind {
 	case NetworkChangeDown:
-		affected := make(map[string]bool, len(targets))
+		var affectedMask uint64
+		var affectedExtra []bool
+		if len(c.netNames) > 64 {
+			affectedExtra = make([]bool, len(c.netNames))
+		}
+		hasAffected := false
+		untilNano := nowNano + int64(defaultDownHoldoff)
 		for _, netName := range targets {
-			if _, ok := c.networkSet[netName]; !ok {
+			netIdx, ok := c.netIndex[netName]
+			if !ok {
 				continue
 			}
-			affected[netName] = true
-			c.downUntil[netName] = now.Add(defaultDownHoldoff)
+			hasAffected = true
+			if netIdx < 64 {
+				affectedMask |= uint64(1) << netIdx
+			} else {
+				affectedExtra[netIdx] = true
+			}
+			c.setDownUntil(netIdx, untilNano)
 		}
-		if len(affected) == 0 {
+		if !hasAffected || len(c.remotes) == 0 {
 			return
 		}
-		for remote, rt := range c.remotes {
-			for netName := range affected {
-				if nt := rt.perNet[netName]; nt != nil {
-					nt.unhealthy = true
+		retiredMask := c.retiredSlotMask.Load()
+		var snapBuf [maxInlineDomainNets]netMemberSnapshot
+		snaps := c.snapshotMembers(snapBuf[:], nowNano)
+		for slot := range c.remotes {
+			rt := &c.remotes[slot]
+			for m := affectedMask; m != 0; m &= m - 1 {
+				idx := uint8(bits.TrailingZeros64(m))
+				c.netTrackAt(uint32(slot), idx).unhealthy = true
+			}
+			for i := 64; i < len(affectedExtra); i++ {
+				if affectedExtra[i] {
+					c.netTrackAt(uint32(slot), uint8(i)).unhealthy = true
 				}
 			}
-			if affected[rt.pendingTargetNet] {
-				rt.pendingTargetNet = ""
+			if maskHasNet(affectedMask, affectedExtra, rt.pendingTargetNet) {
+				rt.pendingTargetNet = noNet
 				rt.pendingIsFailover = false
 			}
-			if affected[rt.pendingReturnNet] {
-				rt.pendingReturnNet = ""
+			if maskHasNet(affectedMask, affectedExtra, rt.pendingReturnNet) {
+				rt.pendingReturnNet = noNet
 			}
-			if affected[rt.activeNet] {
-				c.warmStandbys(rt, remote, now, true)
-				c.evaluatePolicy(rt, remote, now, true)
+			if maskHasNet(affectedMask, affectedExtra, rt.activeNet) {
+				c.warmStandbys(uint32(slot), nowNano, true, retiredMask)
+				c.evaluatePolicyWithSnapshots(uint32(slot), nowNano, true, snaps, retiredMask)
 			}
 		}
 
 	case NetworkChangeUp:
-		for _, netName := range targets {
-			if _, ok := c.networkSet[netName]; !ok {
-				continue
-			}
-			delete(c.downUntil, netName)
-			for remote, rt := range c.remotes {
-				if nt := rt.perNet[netName]; nt != nil {
-					nt.unhealthy = false
-				}
-				c.asyncPrepare(remote, netName)
-				c.evaluatePolicy(rt, remote, now, false)
-			}
-		}
+		c.applyNetworkRecovery(targets, nowNano, true)
 
 	case NetworkChangeTopology:
-		for _, netName := range targets {
-			if _, ok := c.networkSet[netName]; !ok {
-				continue
-			}
-			if now.Before(c.downUntil[netName]) {
-				continue
-			}
-			for remote, rt := range c.remotes {
-				if nt := rt.perNet[netName]; nt != nil {
-					nt.unhealthy = false
-				}
-				c.asyncPrepare(remote, netName)
-				c.evaluatePolicy(rt, remote, now, false)
+		c.applyNetworkRecovery(targets, nowNano, false)
+	}
+}
+
+func (c *MigrationCoordinator) applyNetworkRecovery(targets []string, nowNano int64, clearDown bool) {
+	var affectedMask uint64
+	var affectedExtra []bool
+	if len(c.netNames) > 64 {
+		affectedExtra = make([]bool, len(c.netNames))
+	}
+	hasAffected := false
+	for _, netName := range targets {
+		netIdx, ok := c.netIndex[netName]
+		if !ok {
+			continue
+		}
+		if clearDown {
+			c.setDownUntil(netIdx, 0)
+		} else if c.isDown(netIdx, nowNano) {
+			continue
+		}
+		hasAffected = true
+		if netIdx < 64 {
+			affectedMask |= uint64(1) << netIdx
+		} else {
+			affectedExtra[netIdx] = true
+		}
+	}
+	if !hasAffected || len(c.remotes) == 0 {
+		return
+	}
+	retiredMask := c.retiredSlotMask.Load()
+	var snapBuf [maxInlineDomainNets]netMemberSnapshot
+	snaps := c.snapshotMembers(snapBuf[:], nowNano)
+	for slot := range c.remotes {
+		remote := c.remotes[slot].hash
+		for m := affectedMask; m != 0; m &= m - 1 {
+			idx := uint8(bits.TrailingZeros64(m))
+			c.netTrackAt(uint32(slot), idx).unhealthy = false
+			c.asyncPrepare(remote, idx)
+		}
+		for i := 64; i < len(affectedExtra); i++ {
+			if affectedExtra[i] {
+				idx := uint8(i)
+				c.netTrackAt(uint32(slot), idx).unhealthy = false
+				c.asyncPrepare(remote, idx)
 			}
 		}
+		c.evaluatePolicyWithSnapshots(uint32(slot), nowNano, false, snaps, retiredMask)
 	}
 }
 
 func (c *MigrationCoordinator) handleTick(now time.Time) {
-	for netName, until := range c.downUntil {
-		if !now.Before(until) {
-			delete(c.downUntil, netName)
-			for remote, rt := range c.remotes {
-				if nt := rt.perNet[netName]; nt != nil {
-					nt.unhealthy = false
-				}
-				c.asyncPrepare(remote, netName)
+	nowNano := c.monoNano(now)
+	c.syncEvictionGen()
+	for i := range c.netNames {
+		netIdx := uint8(i)
+		until := c.downUntilAt(netIdx)
+		if until != 0 && nowNano >= until {
+			c.setDownUntil(netIdx, 0)
+			for slot := range c.remotes {
+				c.netTrackAt(uint32(slot), netIdx).unhealthy = false
+				c.asyncPrepare(c.remotes[slot].hash, netIdx)
 			}
 		}
 	}
-	for remote, rt := range c.remotes {
-		c.warmStandbys(rt, remote, now, false)
-		c.evaluatePolicy(rt, remote, now, false)
-	}
-}
-
-func (c *MigrationCoordinator) warmStandbys(rt *remoteTrack, remote foundation.Hash, now time.Time, force bool) {
-	for _, netName := range c.networks {
-		if netName == rt.activeNet {
-			continue
-		}
-		if now.Before(c.downUntil[netName]) {
-			continue
-		}
-		if c.routeTable.HasSlot(remote, netName) {
-			continue
-		}
-		nt := rt.perNet[netName]
-		if nt == nil {
-			continue
-		}
-		if !force && !nt.lastWarmAttempt.IsZero() && now.Sub(nt.lastWarmAttempt) < defaultStandbyWarmInterval {
-			continue
-		}
-		nt.lastWarmAttempt = now
-		c.asyncPrepare(remote, netName)
-	}
-}
-
-func (c *MigrationCoordinator) asyncPrepare(remote foundation.Hash, network string) {
-	if c.ctx.Err() != nil {
+	if len(c.remotes) == 0 {
 		return
 	}
-	m := c.member(network)
+	retiredMask := c.retiredSlotMask.Load()
+	var snapBuf [maxInlineDomainNets]netMemberSnapshot
+	snaps := c.snapshotMembers(snapBuf[:], nowNano)
+	for slot := range c.remotes {
+		c.warmStandbys(uint32(slot), nowNano, false, retiredMask)
+		c.evaluatePolicyWithSnapshots(uint32(slot), nowNano, false, snaps, retiredMask)
+	}
+}
+
+func (c *MigrationCoordinator) warmStandbys(slot uint32, nowNano int64, force bool, retiredMask uint64) {
+	c.syncEvictionGen()
+	rt := &c.remotes[slot]
+	if rt.dirty && c.routeTable != nil {
+		c.syncRemoteSlots(slot)
+	}
+	if retiredMask != 0 {
+		rt.slotMask &^= retiredMask
+	}
+	if c.allNetsMask != 0 && (rt.slotMask&c.allNetsMask) == c.allNetsMask {
+		return
+	}
+	for i := range c.netNames {
+		netIdx := uint8(i)
+		if netIdx == rt.activeNet {
+			continue
+		}
+		if c.isDown(netIdx, nowNano) {
+			continue
+		}
+		if c.hasSlotBit(rt, netIdx) {
+			continue
+		}
+		nt := c.netTrackAt(slot, netIdx)
+		if !force && nt.lastWarmAttemptNano != 0 && nowNano-nt.lastWarmAttemptNano < int64(defaultStandbyWarmInterval) {
+			continue
+		}
+		if c.syncSlot(slot, netIdx) {
+			continue
+		}
+		nt.lastWarmAttemptNano = nowNano
+		c.asyncPrepare(rt.hash, netIdx)
+	}
+}
+
+func (c *MigrationCoordinator) asyncPrepare(remote foundation.Hash, netIdx uint8) {
+	if c.ctx.Err() != nil || !c.validNetIdx(netIdx) {
+		return
+	}
+	m := c.memberByIdx(netIdx)
 	if m == nil {
 		return
 	}
-	key := prepareKey{remote: remote, network: network}
+	key := prepareKey{remote: remote, netIdx: netIdx}
 	c.prepMu.Lock()
 	if _, active := c.inFlight[key]; active {
 		c.prepMu.Unlock()
@@ -1360,6 +1790,7 @@ func (c *MigrationCoordinator) asyncPrepare(remote foundation.Hash, network stri
 	c.wg.Add(1)
 	c.prepMu.Unlock()
 
+	netName := c.netNames[netIdx]
 	go func() {
 		defer c.wg.Done()
 		defer func() {
@@ -1372,27 +1803,34 @@ func (c *MigrationCoordinator) asyncPrepare(remote foundation.Hash, network stri
 		defer cancel()
 		if err := m.PrepareDestination(prepCtx, remote); err == nil {
 			if exec := m.Execution(); exec != nil {
-				c.onPreparedRoute(network, remote, exec)
+				c.onPreparedRoute(netName, remote, exec)
 			}
 		}
 	}()
 }
 
-func (c *MigrationCoordinator) evaluatePolicy(rt *remoteTrack, remote foundation.Hash, now time.Time, urgentFailover bool) {
-	if rt == nil || rt.activeNet == "" || c.policy == nil {
+func (c *MigrationCoordinator) evaluatePolicy(slot uint32, nowNano int64, urgentFailover bool) {
+	if !c.validNetIdx(c.remotes[slot].activeNet) || c.policy == nil {
 		return
 	}
-	candidates := c.buildCandidates(rt, remote, now, false)
-	currentIdx := -1
-	for i := range candidates {
-		if candidates[i].Current {
-			currentIdx = i
-			break
-		}
-	}
-	if currentIdx < 0 {
+	var snapBuf [maxInlineDomainNets]netMemberSnapshot
+	snaps := c.snapshotMembers(snapBuf[:], nowNano)
+	c.evaluatePolicyWithSnapshots(slot, nowNano, urgentFailover, snaps, c.retiredSlotMask.Load())
+}
+
+func (c *MigrationCoordinator) evaluatePolicyWithSnapshots(
+	slot uint32,
+	nowNano int64,
+	urgentFailover bool,
+	snaps []netMemberSnapshot,
+	retiredMask uint64,
+) {
+	rt := &c.remotes[slot]
+	if !c.validNetIdx(rt.activeNet) || c.policy == nil {
 		return
 	}
+	candidates := c.buildCandidatesWithSnapshots(slot, false, snaps, retiredMask)
+	currentIdx := int(rt.activeNet)
 	current := candidates[currentIdx]
 
 	// Emergency fallback: if current is unhealthy and every non-suppressed
@@ -1407,7 +1845,7 @@ func (c *MigrationCoordinator) evaluatePolicy(rt *remoteTrack, remote foundation
 			}
 		}
 		if !hasViable {
-			candidates = c.buildCandidates(rt, remote, now, true)
+			candidates = c.buildCandidatesWithSnapshots(slot, true, snaps, retiredMask)
 			current = candidates[currentIdx]
 		}
 	}
@@ -1417,101 +1855,108 @@ func (c *MigrationCoordinator) evaluatePolicy(rt *remoteTrack, remote foundation
 	if !ok || targetIdx < 0 || targetIdx >= len(candidates) {
 		return
 	}
-	target := candidates[targetIdx]
-	if target.Network == "" || target.Network == rt.activeNet {
+	targetNetIdx := uint8(targetIdx)
+	if c.netNames[targetNetIdx] == "" || targetNetIdx == rt.activeNet {
 		return
 	}
 	isFailover := urgentFailover || !current.Healthy || current.LossRate > 0.10
-	if !isFailover && !rt.lastMigration.IsZero() && now.Sub(rt.lastMigration) < defaultUpgradeCooldown {
+	if !isFailover && rt.lastMigrationNano != 0 && nowNano-rt.lastMigrationNano < int64(defaultUpgradeCooldown) {
 		return
 	}
-	if c.routeTable.HasSlot(remote, target.Network) {
-		c.switchRemote(rt, remote, target.Network, isFailover, now)
+	if (c.hasSlotBit(rt, targetNetIdx) || c.syncSlot(slot, targetNetIdx)) && c.switchRemote(slot, targetNetIdx, isFailover, nowNano) {
 		return
 	}
-	rt.pendingTargetNet = target.Network
+	rt.pendingTargetNet = targetNetIdx
 	rt.pendingIsFailover = isFailover
-	c.asyncPrepare(remote, target.Network)
+	c.asyncPrepare(rt.hash, targetNetIdx)
 }
 
-func (c *MigrationCoordinator) buildCandidates(rt *remoteTrack, remote foundation.Hash, now time.Time, allowSuppressed bool) []destination.PathCandidateSnapshot {
-	out := make([]destination.PathCandidateSnapshot, 0, len(c.networks))
-	for idx, netName := range c.networks {
-		m := c.member(netName)
-		var inReady, outReady int
-		var inHops, outHops int
-		path := destination.ConnectionPathUnknown
-		if m != nil {
-			inReady, outReady = m.PoolReadyCounts()
-			tp := m.TunnelPolicy()
-			inHops, outHops = tp.Inbound.Hops, tp.Outbound.Hops
-			path = memberDefaultConnectionPath(m)
-		}
-		nt := rt.perNet[netName]
+func (c *MigrationCoordinator) buildCandidatesWithSnapshots(
+	slot uint32,
+	allowSuppressed bool,
+	snaps []netMemberSnapshot,
+	retiredMask uint64,
+) []destination.PathCandidateSnapshot {
+	c.syncEvictionGen()
+	rt := &c.remotes[slot]
+	if rt.dirty && c.routeTable != nil {
+		c.syncRemoteSlots(slot)
+	}
+	if retiredMask != 0 {
+		rt.slotMask &^= retiredMask
+	}
+	out := c.candidateScratch[:len(c.netNames)]
+	for idx, netName := range c.netNames {
+		netIdx := uint8(idx)
+		snap := snaps[idx]
+		nt := c.netTrackAt(slot, netIdx)
 		var ewma time.Duration
 		var loss float64
-		var samples uint64
-		unhealthy := false
-		if nt != nil {
-			if nt.samples > 0 && nt.ewmaMicros > 0 {
-				ewma = time.Duration(nt.ewmaMicros) * time.Microsecond
-			}
-			if nt.sent > 0 {
-				loss = min(1.0, float64(nt.retransmitted)/float64(nt.sent))
-			}
-			samples = nt.samples
-			unhealthy = nt.unhealthy
+		if nt.samples > 0 && nt.ewmaMicros > 0 {
+			ewma = time.Duration(nt.ewmaMicros) * time.Microsecond
 		}
-		hasSlot := c.routeTable != nil && c.routeTable.HasSlot(remote, netName)
-		suppressed := !allowSuppressed && now.Before(c.downUntil[netName])
-		ready := hasSlot || (inReady > 0 && outReady > 0)
-		healthy := !unhealthy && !suppressed && ready
-		out = append(out, destination.PathCandidateSnapshot{
+		if nt.sent > 0 {
+			loss = min(1.0, float64(nt.retransmitted)/float64(nt.sent))
+		}
+		hasSlot := c.hasSlotBit(rt, netIdx)
+		suppressed := !allowSuppressed && snap.down
+		ready := hasSlot || (snap.inReady > 0 && snap.outReady > 0)
+		healthy := !nt.unhealthy && !suppressed && ready
+		out[idx] = destination.PathCandidateSnapshot{
 			Network:       netName,
-			Path:          path,
-			Current:       netName == rt.activeNet,
+			Path:          snap.path,
+			Current:       netIdx == rt.activeNet,
 			Healthy:       healthy,
 			Ready:         ready,
-			InboundReady:  inReady,
-			OutboundReady: outReady,
+			InboundReady:  snap.inReady,
+			OutboundReady: snap.outReady,
 			EWMARTT:       ewma,
 			LossRate:      loss,
-			Samples:       samples,
-			InboundHops:   inHops,
-			OutboundHops:  outHops,
+			Samples:       nt.samples,
+			InboundHops:   snap.inHops,
+			OutboundHops:  snap.outHops,
 			PreferenceIdx: idx,
-		})
+		}
 	}
-	return out
+	return out[:len(c.netNames):len(c.netNames)]
 }
 
-func (c *MigrationCoordinator) switchRemote(rt *remoteTrack, remote foundation.Hash, targetNet string, isFailover bool, now time.Time) bool {
-	if c.routeTable == nil || !c.routeTable.SetActiveNetwork(remote, targetNet) {
+func (c *MigrationCoordinator) switchRemote(slot uint32, targetIdx uint8, isFailover bool, nowNano int64) bool {
+	if !c.validNetIdx(targetIdx) {
 		return false
 	}
-	rt.activeNet = targetNet
-	rt.lastMigration = now
-	rt.pendingReturnNet = ""
-	rt.pendingTargetNet = ""
+	rt := &c.remotes[slot]
+	targetNet := c.netNames[targetIdx]
+	if c.routeTable == nil || !c.routeTable.SetActiveNetwork(rt.hash, targetNet) {
+		c.clearSlotBit(rt, targetIdx)
+		return false
+	}
+	c.setSlotBit(rt, targetIdx)
+	rt.activeNet = targetIdx
+	rt.lastMigrationNano = nowNano
+	rt.pendingReturnNet = noNet
+	rt.pendingTargetNet = noNet
 	rt.pendingIsFailover = false
-	for _, nt := range rt.perNet {
+	for i := range c.netNames {
+		nt := c.netTrackAt(slot, uint8(i))
 		nt.inboundOtherCount = 0
-		nt.inboundOtherSince = time.Time{}
+		nt.inboundOtherSinceNano = 0
 	}
-	if nt := rt.perNet[targetNet]; nt != nil {
-		nt.unhealthy = false
-		nt.lastInbound = now
-	}
-	path := memberDefaultConnectionPath(c.member(targetNet))
+	targetTrack := c.netTrackAt(slot, targetIdx)
+	targetTrack.unhealthy = false
+	targetTrack.sent = 0
+	targetTrack.retransmitted = 0
+	targetTrack.lastInboundNano = nowNano
+	path := memberDefaultConnectionPath(c.memberByIdx(targetIdx))
 	if c.stream != nil {
-		c.stream.NotifyPathMigrated(remote, targetNet, path)
+		c.stream.NotifyPathMigrated(rt.hash, targetNet, path)
 	}
 	// Single-owner accounting: increment strictly on target network's registry.
-	if reg := c.registries[targetNet]; reg != nil {
+	if int(targetIdx) < len(c.registries) && c.registries[targetIdx] != nil {
 		if isFailover {
-			reg.IncRouteMigrationFailover()
+			c.registries[targetIdx].IncRouteMigrationFailover()
 		} else {
-			reg.IncRouteMigrationUpgrade()
+			c.registries[targetIdx].IncRouteMigrationUpgrade()
 		}
 	}
 	return true

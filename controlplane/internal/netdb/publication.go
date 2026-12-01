@@ -10,6 +10,7 @@ import (
 
 	"gosuda.org/ivnp/foundation"
 	"gosuda.org/ivnp/internal/parallelism"
+	"gosuda.org/ivnp/internal/wire"
 )
 
 var ErrLeaseSetPublisherConfig = errors.New("netdb: invalid LeaseSet publisher configuration")
@@ -92,43 +93,43 @@ type LeaseSetPublisherConfig struct {
 // Lock hierarchy: opGate (channel) -> LeaseSetPublisher.mu ->
 // confirmedPublication.mu -> PublicationTokenRegistry.mu.
 type LeaseSetPublisher struct {
-	local           *LocalLeaseSet
-	local2          *LocalLeaseSet2
-	encrypted       *LocalEncryptedLeaseSet
-	database        *Database
-	inboundLeases   InboundLeaseSource
-	sender          LeaseSetPublishSender
-	discovery       *RequestManager
-	encryptionKey   []byte
-	signingKey      []byte
-	sign            func([]byte) ([]byte, error)
-	now             func() uint64
-	random          func() uint32
-	floodfillLimit  int
-	republishBefore uint64
-	localOnly       bool
+	local         *LocalLeaseSet
+	local2        *LocalLeaseSet2
+	encrypted     *LocalEncryptedLeaseSet
+	database      *Database
+	inboundLeases InboundLeaseSource
+	sender        LeaseSetPublishSender
+	discovery     *RequestManager
+	encryptionKey []byte
+	signingKey    []byte
+	sign          func([]byte) ([]byte, error)
+	now           func() uint64
+	random        func() uint32
 	// +checklocks:mu
 	confirmed   *confirmedPublication
 	onConfirmed func()
-	storeType   foundation.I2NPStoreType
-	hash        foundation.Hash
-
 	// opGate drains sends before mutation or Close; mu keeps ACK/readiness
 	// access independent of network I/O and protects confirmed replacement and
 	// closed. opGate is a channel rather than a mutex so that queuing behind a
 	// publisher blocked on network I/O stays durably blocked under
 	// testing/synctest instead of freezing the bubble clock.
 	opGate           chan struct{}
-	mu               sync.Mutex
 	leases           []foundation.NetworkDatabaseLease
 	storePayload     []byte // immutable signed LeaseSet bytes, not a Store envelope
-	expiresAt        uint64
-	nextPublication  uint64
 	discoveryResult  <-chan LookupResult
 	discoveryTargets []foundation.Hash
+
+	mu               sync.Mutex
+	floodfillLimit   int
+	republishBefore  uint64
+	expiresAt        uint64
+	nextPublication  uint64
 	discoveryDay     uint64
-	discoveryHash    foundation.Hash
 	discoveryRetryAt uint64
+	hash             foundation.Hash
+	discoveryHash    foundation.Hash
+	storeType        foundation.I2NPStoreType
+	localOnly        bool
 	// +checklocks:mu
 	localStored bool
 	// +checklocks:mu
@@ -593,26 +594,34 @@ func sameHashes(left, right []foundation.Hash) bool {
 }
 
 func (p *LeaseSetPublisher) marshalLeaseSet(now uint64) ([]byte, error) {
-	leaseSet := make([]byte, foundation.NetworkDatabaseMaxLeaseSetBytes)
-	var (
-		n   int
-		err error
-	)
-	if p.encrypted != nil {
-		n, err = p.encrypted.MarshalTo(leaseSet, now)
-	} else if p.local2 != nil {
-		n, err = p.local2.MarshalTo(leaseSet, now, p.sign)
-	} else {
-		snapshot, ok := p.local.Snapshot(now)
-		if !ok {
-			return nil, ErrLeaseSetPublisherConfig
-		}
-		n, err = snapshot.MarshalLegacy(leaseSet, p.encryptionKey, p.signingKey, p.sign)
+	var stack [4096]byte
+	n, err := p.marshalLeaseSetTo(stack[:], now)
+	if err == nil {
+		return append([]byte(nil), stack[:n]...), nil
 	}
+	if !errors.Is(err, foundation.ErrDestinationSmall) && !errors.Is(err, wire.ErrShortBuffer) {
+		return nil, err
+	}
+	heap := make([]byte, foundation.NetworkDatabaseMaxLeaseSetBytes)
+	n, err = p.marshalLeaseSetTo(heap, now)
 	if err != nil {
 		return nil, err
 	}
-	return append([]byte(nil), leaseSet[:n]...), nil
+	return append([]byte(nil), heap[:n]...), nil
+}
+
+func (p *LeaseSetPublisher) marshalLeaseSetTo(dst []byte, now uint64) (int, error) {
+	if p.encrypted != nil {
+		return p.encrypted.MarshalTo(dst, now)
+	}
+	if p.local2 != nil {
+		return p.local2.MarshalTo(dst, now, p.sign)
+	}
+	snapshot, ok := p.local.Snapshot(now)
+	if !ok {
+		return 0, ErrLeaseSetPublisherConfig
+	}
+	return snapshot.MarshalLegacy(dst, p.encryptionKey, p.signingKey, p.sign)
 }
 
 // HandleDeliveryStatus accepts only a current, timely acknowledgement for a

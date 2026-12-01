@@ -20,37 +20,37 @@ var (
 // PreparedRoute is a control-plane validated snapshot. InstallRoute copies its
 // byte slices; callers retain ownership of the supplied snapshot.
 type PreparedRoute struct {
-	Owner          foundation.Hash
-	Remote         foundation.Hash
-	Generation     uint64
-	KeyType        foundation.CryptoKeyType
 	KeyData        []byte
-	LegacyKey      cryptography.ElGamalPublicKey
-	Legacy         bool
-	Gateway        foundation.Hash
-	TunnelID       uint32
+	LocalLeaseSet  []byte
 	Circuit        dataplanetunnel.CircuitToken
+	Generation     uint64
 	Expires        uint64
 	PathExpires    uint64
-	LocalLeaseSet  []byte
+	TunnelID       uint32
+	KeyType        foundation.CryptoKeyType
+	Legacy         bool
 	LocalLeaseSet2 bool
 	Direct         bool
+	Owner          foundation.Hash
+	Remote         foundation.Hash
+	Gateway        foundation.Hash
+	LegacyKey      cryptography.ElGamalPublicKey
 }
 
 // PreparedRouteReceipt identifies one installation without retaining its keys.
 // Copies remain safe after replacement, eviction, or policy invalidation.
 type PreparedRouteReceipt struct {
-	Remote          foundation.Hash
-	Generation      uint64
 	Circuit         dataplanetunnel.CircuitToken
-	Gateway         foundation.Hash
-	TunnelID        uint32
+	Generation      uint64
 	Expires         uint64
-	Direct          bool
-	owner           foundation.Hash
 	installation    uint64
 	responseVersion uint64
+	TunnelID        uint32
+	Direct          bool
 	probe           bool
+	Remote          foundation.Hash
+	Gateway         foundation.Hash
+	owner           foundation.Hash
 }
 
 // IsProbe reports whether this receipt references a transient Happy Eyeballs
@@ -65,29 +65,34 @@ func (r PreparedRouteReceipt) Confirmed() bool {
 }
 
 type preparedRouteEntry struct {
+	// +checklocks:retireMu
+	drained         chan struct{}
 	route           PreparedRoute
 	active          sync.WaitGroup
 	used            atomic.Uint64
 	lastSentLS2Gen  atomic.Uint64
-	wiping          atomic.Bool
-	drained         chan struct{}
 	installation    uint64
 	responseVersion uint64
+	retireMu        sync.Mutex
+	// +checklocks:retireMu
+	wiping bool
+	// +checklocks:retireMu
+	wiped bool
 }
 
 type localLeaseSetSnapshot struct {
-	generation uint64
 	raw        []byte
-	leaseSet2  bool
+	generation uint64
 	expires    uint64
+	leaseSet2  bool
 }
 
 // RatchetReplyBarrier synchronizes outbound stream sends behind an in-flight
 // ECIES NewSessionReply without requiring L4 to import control-plane state.
 type RatchetReplyBarrier struct {
 	done chan struct{}
-	once sync.Once
 	err  error
+	once sync.Once
 }
 
 // NewRatchetReplyBarrier constructs an incomplete NSR ordering barrier.
@@ -108,14 +113,33 @@ func (b *RatchetReplyBarrier) Complete(err error) {
 
 func (r *preparedRouteEntry) retire() {
 	r.active.Wait()
-	if !r.wiping.Swap(true) {
-		clear(r.route.KeyData)
-		clear(r.route.LegacyKey[:])
-		clear(r.route.LocalLeaseSet)
-		close(r.drained)
+	r.retireMu.Lock()
+	if r.wiped {
+		r.retireMu.Unlock()
 		return
 	}
-	<-r.drained
+	if r.wiping {
+		if r.drained == nil {
+			r.drained = make(chan struct{})
+		}
+		ch := r.drained
+		r.retireMu.Unlock()
+		<-ch
+		return
+	}
+	r.wiping = true
+	r.retireMu.Unlock()
+
+	clear(r.route.KeyData)
+	clear(r.route.LegacyKey[:])
+	clear(r.route.LocalLeaseSet)
+
+	r.retireMu.Lock()
+	r.wiped = true
+	if r.drained != nil {
+		close(r.drained)
+	}
+	r.retireMu.Unlock()
 }
 
 func (s *PreparedRouteSender) validateRoute(route PreparedRoute) error {
@@ -143,10 +167,24 @@ func (s *PreparedRouteSender) validateRoute(route PreparedRoute) error {
 func (s *PreparedRouteSender) newRouteEntry(route PreparedRoute) *preparedRouteEntry {
 	route.KeyData = append([]byte(nil), route.KeyData...)
 	route.LocalLeaseSet = append([]byte(nil), route.LocalLeaseSet...)
-	clock := s.routeClock.Add(1)
-	entry := &preparedRouteEntry{route: route, installation: clock, drained: make(chan struct{})}
-	entry.used.Store(clock)
+	clock := s.routeClock.Add(2)
+	entry := &preparedRouteEntry{route: route, installation: clock}
+	entry.used.Store(clock - 1)
 	return entry
+}
+
+func (s *PreparedRouteSender) touchRouteUsed(entry *preparedRouteEntry, nowMillis uint64) {
+	tick := s.routeClock.Load()
+	if sec := nowMillis / 1000; sec != s.lastClockSec.Load() {
+		if s.lastClockSec.Swap(sec) != sec {
+			tick = s.routeClock.Add(2)
+		} else {
+			tick = s.routeClock.Load()
+		}
+	}
+	if entry.used.Load() != tick {
+		entry.used.Store(tick)
+	}
 }
 
 func (s *PreparedRouteSender) effectiveExpires(entry *preparedRouteEntry) uint64 {
@@ -288,7 +326,7 @@ func (s *PreparedRouteSender) PromoteProbeRoute(receipt PreparedRouteReceipt) (P
 	delete(s.probes, receipt.installation)
 	previous := s.evictForInstallLocked(entry.route.Remote)
 	entry.responseVersion++
-	entry.used.Store(s.routeClock.Add(1))
+	entry.used.Store(s.routeClock.Add(2) - 1)
 	s.routes[entry.route.Remote] = entry
 	promoted := s.receiptForEntry(entry, false)
 	s.routesMu.Unlock()
@@ -327,8 +365,15 @@ func (s *PreparedRouteSender) RetireProbeRoute(receipt PreparedRouteReceipt) boo
 
 // UpdateLocalLeaseSet atomically refreshes the local LeaseSet snapshot bundled
 // onto outbound Garlic messages without invalidating active peer routes.
+//
+// +checklocksexclude:s.lifecycleMu
 func (s *PreparedRouteSender) UpdateLocalLeaseSet(generation uint64, raw []byte, leaseSet2 bool, expires uint64) {
 	if s == nil {
+		return
+	}
+	s.lifecycleMu.RLock()
+	defer s.lifecycleMu.RUnlock()
+	if s.released {
 		return
 	}
 	if len(raw) == 0 {
@@ -356,6 +401,7 @@ func (s *PreparedRouteSender) SetRatchetReplyBarrier(remote foundation.Hash, bar
 		} else {
 			s.replyBarriers[remote] = barrier
 		}
+		s.replyBarrierCount.Store(int32(len(s.replyBarriers)))
 	}
 	s.replyBarrierMu.Unlock()
 }
@@ -368,11 +414,15 @@ func (s *PreparedRouteSender) ClearRatchetReplyBarrier(remote foundation.Hash, b
 	s.replyBarrierMu.Lock()
 	if s.replyBarriers != nil && (barrier == nil || s.replyBarriers[remote] == barrier) {
 		delete(s.replyBarriers, remote)
+		s.replyBarrierCount.Store(int32(len(s.replyBarriers)))
 	}
 	s.replyBarrierMu.Unlock()
 }
 
 func (s *PreparedRouteSender) waitRatchetReply(ctx context.Context, remote foundation.Hash) error {
+	if s.replyBarrierCount.Load() == 0 {
+		return nil
+	}
 	for {
 		s.replyBarrierMu.Lock()
 		barrier := s.replyBarriers[remote]
@@ -452,10 +502,11 @@ func (s *PreparedRouteSender) acquireRoute(remote foundation.Hash) (*preparedRou
 	s.routesMu.RLock()
 	defer s.routesMu.RUnlock()
 	route := s.routes[remote]
-	if route == nil || s.effectiveExpires(route) <= s.now() {
+	now := s.now()
+	if route == nil || s.effectiveExpires(route) <= now {
 		return nil, ErrPreparedRouteMissing
 	}
-	route.used.Store(s.routeClock.Add(1))
+	s.touchRouteUsed(route, now)
 	route.active.Add(1)
 	return route, nil
 }
@@ -473,10 +524,11 @@ func (s *PreparedRouteSender) acquireProbeRoute(receipt PreparedRouteReceipt) (*
 			entry = active
 		}
 	}
-	if !receipt.matches(s.owner, entry) || s.effectiveExpires(entry) <= s.now() {
+	now := s.now()
+	if !receipt.matches(s.owner, entry) || s.effectiveExpires(entry) <= now {
 		return nil, ErrPreparedRouteMissing
 	}
-	entry.used.Store(s.routeClock.Add(1))
+	s.touchRouteUsed(entry, now)
 	entry.active.Add(1)
 	return entry, nil
 }

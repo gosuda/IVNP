@@ -3,12 +3,12 @@ package router
 import (
 	"context"
 	"errors"
-	"sort"
 	"sync"
 	"sync/atomic"
 
 	dataplanestreamingtunnel "gosuda.org/ivnp/dataplane/internal/streaming/tunnel"
 	"gosuda.org/ivnp/foundation"
+	"gosuda.org/ivnp/internal/parallelism"
 )
 
 const defaultDomainRouteMaxRemotes = 64
@@ -28,13 +28,19 @@ type DomainRouteTableConfig struct {
 	OnSendFailure func(DomainRouteFailure)
 }
 
+const domainRouteSlotPaddedSize = ((89 + parallelism.CacheLineSize - 1) / parallelism.CacheLineSize) * parallelism.CacheLineSize
+
 type domainRouteSlot struct {
-	remote  foundation.Hash
-	network string
 	exec    *PreparedRouteSender
-	active  sync.WaitGroup
-	retired atomic.Bool
-	drained chan struct{}
+	network string
+	// +checklocks:retireMu
+	drained  chan struct{}
+	remote   foundation.Hash
+	active   sync.WaitGroup
+	retireMu sync.Mutex
+	// +checklocks:retireMu
+	retired bool
+	_       [domainRouteSlotPaddedSize - 89]byte
 }
 
 func newDomainRouteSlot(remote foundation.Hash, network string, exec *PreparedRouteSender) *domainRouteSlot {
@@ -42,24 +48,43 @@ func newDomainRouteSlot(remote foundation.Hash, network string, exec *PreparedRo
 		remote:  remote,
 		network: network,
 		exec:    exec,
-		drained: make(chan struct{}),
 	}
 }
 
 func (s *domainRouteSlot) drain() {
 	s.active.Wait()
-	if !s.retired.Swap(true) {
-		close(s.drained)
-		return
+	s.retireMu.Lock()
+	if !s.retired {
+		s.retired = true
+		if s.drained != nil {
+			close(s.drained)
+		}
 	}
-	<-s.drained
+	s.retireMu.Unlock()
 }
 
 type domainRemoteEntry struct {
-	remote        foundation.Hash
-	activeNetwork string
-	slots         map[string]*domainRouteSlot
-	used          atomic.Uint64
+	active      *domainRouteSlot
+	slots       []*domainRouteSlot
+	inlineSlots [2]*domainRouteSlot
+	used        atomic.Uint64
+	remote      foundation.Hash
+}
+
+func (e *domainRemoteEntry) findSlot(network string) (*domainRouteSlot, int) {
+	for i, slot := range e.slots {
+		if slot.network == network {
+			return slot, i
+		}
+	}
+	return nil, -1
+}
+
+func (e *domainRemoteEntry) removeSlotAt(idx int) {
+	last := len(e.slots) - 1
+	e.slots[idx] = e.slots[last]
+	e.slots[last] = nil
+	e.slots = e.slots[:last]
 }
 
 // DomainRouteTable is a pure L4 execution switch for a MigrationDomain. It
@@ -67,19 +92,31 @@ type domainRemoteEntry struct {
 // (network, *PreparedRouteSender) slots with WaitGroup drain guarantees before
 // key release, and never performs NetDB lookups or peer dialing.
 type DomainRouteTable struct {
-	maxRemotes    int
 	onSendFailure func(DomainRouteFailure)
-	clock         atomic.Uint64
-
-	mu sync.RWMutex
-	// +checklocks:mu
-	closed bool
 	// +checklocks:mu
 	remotes map[foundation.Hash]*domainRemoteEntry
 	// +checklocks:mu
 	retiring map[*domainRouteSlot]struct{}
 	// +checklocks:mu
 	retiredNetworks map[string]struct{}
+
+	maxRemotes int
+	mu         sync.RWMutex
+	// +checklocks:mu
+	closed bool
+
+	_           parallelism.CacheLinePad
+	clock       atomic.Uint64
+	evictionGen atomic.Uint64
+}
+
+// EvictionGen returns a monotonically increasing generation counter incremented
+// whenever any remote entry or slot is evicted or retired from the table.
+func (t *DomainRouteTable) EvictionGen() uint64 {
+	if t == nil {
+		return 0
+	}
+	return t.evictionGen.Load()
 }
 
 var _ dataplanestreamingtunnel.TunnelSender = (*DomainRouteTable)(nil)
@@ -122,17 +159,15 @@ func (t *DomainRouteTable) InstallSlot(remote foundation.Hash, network string, e
 		if len(t.remotes) >= t.maxRemotes {
 			toDrain = append(toDrain, t.evictLRULocked()...)
 		}
-		entry = &domainRemoteEntry{
-			remote: remote,
-			slots:  make(map[string]*domainRouteSlot, 2),
-		}
+		entry = &domainRemoteEntry{remote: remote}
+		entry.slots = entry.inlineSlots[:0]
 		t.remotes[remote] = entry
 	}
-	entry.used.Store(t.clock.Add(1))
-	if prev := entry.slots[network]; prev != nil {
+	entry.used.Store(t.clock.Add(2) - 1)
+	if prev, idx := entry.findSlot(network); prev != nil {
 		if prev.exec == exec {
-			if makeActive || entry.activeNetwork == "" {
-				entry.activeNetwork = network
+			if makeActive || entry.active == nil {
+				entry.active = prev
 			}
 			t.mu.Unlock()
 			t.drainRetiringSlots(toDrain)
@@ -140,10 +175,19 @@ func (t *DomainRouteTable) InstallSlot(remote foundation.Hash, network string, e
 		}
 		t.retiring[prev] = struct{}{}
 		toDrain = append(toDrain, prev)
+		slot := newDomainRouteSlot(remote, network, exec)
+		entry.slots[idx] = slot
+		if makeActive || entry.active == nil || entry.active == prev {
+			entry.active = slot
+		}
+		t.mu.Unlock()
+		t.drainRetiringSlots(toDrain)
+		return true
 	}
-	entry.slots[network] = newDomainRouteSlot(remote, network, exec)
-	if makeActive || entry.activeNetwork == "" {
-		entry.activeNetwork = network
+	slot := newDomainRouteSlot(remote, network, exec)
+	entry.slots = append(entry.slots, slot)
+	if makeActive || entry.active == nil {
+		entry.active = slot
 	}
 	t.mu.Unlock()
 	t.drainRetiringSlots(toDrain)
@@ -162,11 +206,15 @@ func (t *DomainRouteTable) SetActiveNetwork(remote foundation.Hash, network stri
 		return false
 	}
 	entry := t.remotes[remote]
-	if entry == nil || entry.slots[network] == nil {
+	if entry == nil {
 		return false
 	}
-	entry.activeNetwork = network
-	entry.used.Store(t.clock.Add(1))
+	slot, _ := entry.findSlot(network)
+	if slot == nil {
+		return false
+	}
+	entry.active = slot
+	entry.used.Store(t.clock.Add(2) - 1)
 	return true
 }
 
@@ -178,10 +226,10 @@ func (t *DomainRouteTable) ActiveNetwork(remote foundation.Hash) (string, bool) 
 	t.mu.RLock()
 	defer t.mu.RUnlock()
 	entry := t.remotes[remote]
-	if entry == nil || entry.activeNetwork == "" || entry.slots[entry.activeNetwork] == nil {
+	if entry == nil || entry.active == nil {
 		return "", false
 	}
-	return entry.activeNetwork, true
+	return entry.active.network, true
 }
 
 // HasSlot reports whether an execution slot is installed for (remote, network).
@@ -192,7 +240,11 @@ func (t *DomainRouteTable) HasSlot(remote foundation.Hash, network string) bool 
 	t.mu.RLock()
 	defer t.mu.RUnlock()
 	entry := t.remotes[remote]
-	return entry != nil && entry.slots[network] != nil
+	if entry == nil {
+		return false
+	}
+	slot, _ := entry.findSlot(network)
+	return slot != nil
 }
 
 // RetireRemoteSlot detaches and drains the slot for (remote, network).
@@ -203,15 +255,16 @@ func (t *DomainRouteTable) RetireRemoteSlot(remote foundation.Hash, network stri
 	var toDrain []*domainRouteSlot
 	t.mu.Lock()
 	if entry := t.remotes[remote]; entry != nil {
-		if existing, ok := entry.slots[network]; ok {
+		if existing, idx := entry.findSlot(network); existing != nil {
 			t.retiring[existing] = struct{}{}
-			delete(entry.slots, network)
-			if entry.activeNetwork == network {
-				entry.activeNetwork = pickFallbackSlotNetwork(entry.slots)
+			entry.removeSlotAt(idx)
+			if entry.active == existing {
+				entry.active = pickFallbackSlotExcluding(entry.slots, "")
 			}
 			if len(entry.slots) == 0 {
 				delete(t.remotes, remote)
 			}
+			t.evictionGen.Add(1)
 		}
 	}
 	for slot := range t.retiring {
@@ -232,17 +285,22 @@ func (t *DomainRouteTable) RetireSlot(network string) {
 	var toDrain []*domainRouteSlot
 	t.mu.Lock()
 	t.retiredNetworks[network] = struct{}{}
+	removed := false
 	for remote, entry := range t.remotes {
-		if slot, ok := entry.slots[network]; ok {
+		if slot, idx := entry.findSlot(network); slot != nil {
+			removed = true
 			t.retiring[slot] = struct{}{}
-			delete(entry.slots, network)
-			if entry.activeNetwork == network {
-				entry.activeNetwork = pickFallbackSlotNetwork(entry.slots)
+			entry.removeSlotAt(idx)
+			if entry.active == slot {
+				entry.active = pickFallbackSlotExcluding(entry.slots, "")
 			}
 			if len(entry.slots) == 0 {
 				delete(t.remotes, remote)
 			}
 		}
+	}
+	if removed {
+		t.evictionGen.Add(1)
 	}
 	for slot := range t.retiring {
 		if slot.network == network {
@@ -263,10 +321,16 @@ func (t *DomainRouteTable) RetireAll() {
 	if !t.closed {
 		t.closed = true
 	}
+	if len(t.remotes) > 0 {
+		t.evictionGen.Add(1)
+	}
 	for remote, entry := range t.remotes {
 		for _, slot := range entry.slots {
 			t.retiring[slot] = struct{}{}
 		}
+		clear(entry.slots)
+		entry.slots = nil
+		entry.active = nil
 		delete(t.remotes, remote)
 	}
 	for slot := range t.retiring {
@@ -355,11 +419,18 @@ func (t *DomainRouteTable) acquireSlot(remote foundation.Hash, network string) *
 	if entry == nil {
 		return nil
 	}
-	slot := entry.slots[network]
+	var slot *domainRouteSlot
+	if entry.active != nil && entry.active.network == network {
+		slot = entry.active
+	} else {
+		slot, _ = entry.findSlot(network)
+	}
 	if slot == nil {
 		return nil
 	}
-	entry.used.Store(t.clock.Add(1))
+	if tick := t.clock.Load(); entry.used.Load() != tick {
+		entry.used.Store(tick)
+	}
 	slot.active.Add(1)
 	return slot
 }
@@ -374,20 +445,16 @@ func (t *DomainRouteTable) acquireActiveSlot(remote foundation.Hash, excludeNetw
 	if entry == nil || len(entry.slots) == 0 {
 		return nil
 	}
-	var slot *domainRouteSlot
-	if entry.activeNetwork != "" && entry.activeNetwork != excludeNetwork {
-		slot = entry.slots[entry.activeNetwork]
-	}
-	if slot == nil {
-		alt := pickFallbackSlotNetworkExcluding(entry.slots, excludeNetwork)
-		if alt != "" {
-			slot = entry.slots[alt]
-		}
+	slot := entry.active
+	if slot == nil || slot.network == excludeNetwork {
+		slot = pickFallbackSlotExcluding(entry.slots, excludeNetwork)
 	}
 	if slot == nil {
 		return nil
 	}
-	entry.used.Store(t.clock.Add(1))
+	if tick := t.clock.Load(); entry.used.Load() != tick {
+		entry.used.Store(tick)
+	}
 	slot.active.Add(1)
 	return slot
 }
@@ -413,31 +480,27 @@ func (t *DomainRouteTable) evictLRULocked() []*domainRouteSlot {
 		return nil
 	}
 	delete(t.remotes, oldest.remote)
+	t.evictionGen.Add(1)
 	drained := make([]*domainRouteSlot, 0, len(oldest.slots))
 	for _, slot := range oldest.slots {
 		t.retiring[slot] = struct{}{}
 		drained = append(drained, slot)
 	}
+	clear(oldest.slots)
+	oldest.slots = nil
+	oldest.active = nil
 	return drained
 }
 
-func pickFallbackSlotNetwork(slots map[string]*domainRouteSlot) string {
-	return pickFallbackSlotNetworkExcluding(slots, "")
-}
-
-func pickFallbackSlotNetworkExcluding(slots map[string]*domainRouteSlot, exclude string) string {
-	if len(slots) == 0 {
-		return ""
-	}
-	names := make([]string, 0, len(slots))
-	for name := range slots {
-		if name != exclude {
-			names = append(names, name)
+func pickFallbackSlotExcluding(slots []*domainRouteSlot, exclude string) *domainRouteSlot {
+	var best *domainRouteSlot
+	for _, slot := range slots {
+		if slot.network == exclude {
+			continue
+		}
+		if best == nil || slot.network < best.network {
+			best = slot
 		}
 	}
-	if len(names) == 0 {
-		return ""
-	}
-	sort.Strings(names)
-	return names[0]
+	return best
 }

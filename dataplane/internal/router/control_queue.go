@@ -1,12 +1,12 @@
 package router
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"sync"
 
 	"gosuda.org/ivnp/foundation"
+	"gosuda.org/ivnp/internal/pool"
 )
 
 var (
@@ -58,19 +58,16 @@ type controlUsage struct {
 	bytes int
 }
 
+type queuedControlMessage struct {
+	message ControlMessage
+	lease   *pool.Lease
+}
+
 type ControlQueue struct {
 	handler  ControlHandler
-	limits   ControlQueueLimits
-	messages chan ControlMessage
-	mu       sync.Mutex
-	// +checklocks:mu
-	usage controlUsage
+	messages chan queuedControlMessage
 	// +checklocks:mu
 	sources map[I2NPSource]controlUsage
-	// +checklocks:mu
-	started bool
-	// +checklocks:mu
-	stopped bool
 	ctx     context.Context
 	// +checklocks:mu
 	cancel context.CancelFunc
@@ -80,11 +77,20 @@ type ControlQueue struct {
 	// +checklocks:mu
 	err error
 	// +checklocks:mu
+	progress chan struct{}
+
+	limits ControlQueueLimits
+	// +checklocks:mu
+	usage controlUsage
+	// +checklocks:mu
 	submitted uint64
 	// +checklocks:mu
 	completed uint64
+	mu        sync.Mutex
 	// +checklocks:mu
-	progress chan struct{}
+	started bool
+	// +checklocks:mu
+	stopped bool
 }
 
 func NewControlQueue(handler ControlHandler, limits ControlQueueLimits) (*ControlQueue, error) {
@@ -96,9 +102,7 @@ func NewControlQueue(handler ControlHandler, limits ControlQueueLimits) (*Contro
 	if !positiveLimits || !withinGlobalLimits {
 		return nil, errInvalidControlQueueLimits
 	}
-	idle := make(chan struct{})
-	close(idle)
-	return &ControlQueue{handler: handler, limits: limits, messages: make(chan ControlMessage, limits.Items), sources: make(map[I2NPSource]controlUsage), done: make(chan struct{}), idle: idle}, nil
+	return &ControlQueue{handler: handler, limits: limits, messages: make(chan queuedControlMessage, limits.Items), sources: make(map[I2NPSource]controlUsage), done: make(chan struct{})}, nil
 }
 
 func (q *ControlQueue) Accepts(message foundation.I2NPMessage) bool {
@@ -145,9 +149,22 @@ func (q *ControlQueue) Enqueue(message ControlMessage) error {
 	if q.usage.items >= q.limits.Items || size > q.limits.Bytes-q.usage.bytes || usage.items >= q.limits.SourceItems || size > q.limits.SourceBytes-usage.bytes {
 		return ErrControlOverloaded
 	}
-	message.Message.Payload = bytes.Clone(message.Message.Payload)
-	if q.usage.items == 0 {
-		q.idle = make(chan struct{})
+	var lease *pool.Lease
+	if size > 0 {
+		var ok bool
+		lease, ok = pool.AcquireLease(size)
+		if !ok {
+			return ErrControlOverloaded
+		}
+		dst, ok := lease.Bytes(size)
+		if !ok {
+			lease.Release()
+			return ErrControlOverloaded
+		}
+		copy(dst, message.Message.Payload)
+		message.Message.Payload = dst
+	} else {
+		message.Message.Payload = nil
 	}
 	q.usage.items++
 	q.usage.bytes += size
@@ -155,11 +172,16 @@ func (q *ControlQueue) Enqueue(message ControlMessage) error {
 	usage.bytes += size
 	q.sources[source] = usage
 	q.submitted++
-	q.messages <- message
+	q.messages <- queuedControlMessage{message: message, lease: lease}
 	return nil
 }
 
-func (q *ControlQueue) complete(message ControlMessage, err error) {
+func (q *ControlQueue) complete(item queuedControlMessage, err error) {
+	size := len(item.message.Message.Payload)
+	if item.lease != nil {
+		clear(item.message.Message.Payload)
+		item.lease.Release()
+	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if err != nil && !errors.Is(err, context.Canceled) && q.err == nil {
@@ -170,8 +192,7 @@ func (q *ControlQueue) complete(message ControlMessage, err error) {
 		close(q.progress)
 		q.progress = nil
 	}
-	size := len(message.Message.Payload)
-	source := controlAdmissionSource(message.Source)
+	source := controlAdmissionSource(item.message.Source)
 	usage := q.sources[source]
 	usage.items--
 	usage.bytes -= size
@@ -182,8 +203,9 @@ func (q *ControlQueue) complete(message ControlMessage, err error) {
 	}
 	q.usage.items--
 	q.usage.bytes -= size
-	if q.usage.items == 0 {
+	if q.usage.items == 0 && q.idle != nil {
 		close(q.idle)
+		q.idle = nil
 	}
 }
 
@@ -197,20 +219,18 @@ func (q *ControlQueue) run() {
 			q.mu.Unlock()
 			for {
 				select {
-				case message := <-q.messages:
-					clear(message.Message.Payload)
-					q.complete(message, nil)
+				case item := <-q.messages:
+					q.complete(item, nil)
 				default:
 					return
 				}
 			}
-		case message := <-q.messages:
+		case item := <-q.messages:
 			if q.ctx.Err() != nil {
-				clear(message.Message.Payload)
-				q.complete(message, nil)
+				q.complete(item, nil)
 				continue
 			}
-			q.complete(message, q.handler.HandleControl(q.ctx, message))
+			q.complete(item, q.handler.HandleControl(q.ctx, item.message))
 		}
 	}
 }
@@ -220,11 +240,16 @@ func (q *ControlQueue) run() {
 func (q *ControlQueue) WaitIdle(ctx context.Context) error {
 	for {
 		q.mu.Lock()
-		idle, pending, err := q.idle, q.usage.items, q.err
-		q.mu.Unlock()
-		if pending == 0 {
+		if q.usage.items == 0 {
+			err := q.err
+			q.mu.Unlock()
 			return err
 		}
+		if q.idle == nil {
+			q.idle = make(chan struct{})
+		}
+		idle := q.idle
+		q.mu.Unlock()
 		select {
 		case <-ctx.Done():
 			return ctx.Err()

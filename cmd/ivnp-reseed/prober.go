@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"net"
+	"net/netip"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -36,54 +37,86 @@ func defaultDialProbe(ctx context.Context, network, address string) (time.Durati
 }
 
 // TokenBucketRateLimiter ensures outgoing probe rate does not trigger DDoS / flood alerts.
+// Wait reserves a future emission slot under mu once and sleeps on a dedicated
+// timer, eliminating thundering-herd wakeups across concurrent probe workers.
 type TokenBucketRateLimiter struct {
+	interval    time.Duration
+	burstWindow time.Duration
+
+	mu sync.Mutex
 	// +checklocks:mu
-	rate float64
-	// +checklocks:mu
-	capacity float64
-	// +checklocks:mu
-	tokens float64
-	// +checklocks:mu
-	lastRefill time.Time
-	mu         sync.Mutex
+	nextSlot time.Time
 }
 
 func NewTokenBucketRateLimiter(rate, capacity float64) *TokenBucketRateLimiter {
+	if rate <= 0 {
+		rate = 1
+	}
+	if capacity < 1 {
+		capacity = 1
+	}
+	interval := time.Duration(float64(time.Second) / rate)
+	burstWindow := time.Duration(capacity / rate * float64(time.Second))
 	return &TokenBucketRateLimiter{
-		rate:       rate,
-		capacity:   capacity,
-		tokens:     capacity,
-		lastRefill: time.Now(),
+		interval:    interval,
+		burstWindow: burstWindow,
+		nextSlot:    time.Now().Add(-burstWindow),
 	}
 }
 
 func (tb *TokenBucketRateLimiter) Wait(ctx context.Context) error {
-	for {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-
-		tb.mu.Lock()
-		now := time.Now()
-		elapsed := now.Sub(tb.lastRefill).Seconds()
-		tb.lastRefill = now
-		tb.tokens = min(tb.capacity, tb.tokens+elapsed*tb.rate)
-
-		if tb.tokens >= 1.0 {
-			tb.tokens -= 1.0
-			tb.mu.Unlock()
-			return nil
-		}
-
-		sleepNeeded := time.Duration((1.0 - tb.tokens) / tb.rate * float64(time.Second))
-		tb.mu.Unlock()
-
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(sleepNeeded):
-		}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
+	if tb.interval <= 0 {
+		return nil
+	}
+
+	tb.mu.Lock()
+	now := time.Now()
+	earliest := now.Add(-tb.burstWindow)
+	slot := tb.nextSlot
+	if slot.Before(earliest) {
+		slot = earliest
+	}
+	slot = slot.Add(tb.interval)
+	if deadline, hasDeadline := ctx.Deadline(); hasDeadline && slot.After(deadline) {
+		tb.mu.Unlock()
+		return context.DeadlineExceeded
+	}
+	tb.nextSlot = slot
+	tb.mu.Unlock()
+
+	wait := slot.Sub(now)
+	if wait <= 0 {
+		return nil
+	}
+
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		tb.mu.Lock()
+		rolled := tb.nextSlot.Add(-tb.interval)
+		if floor := time.Now().Add(-tb.burstWindow); rolled.Before(floor) {
+			rolled = floor
+		}
+		tb.nextSlot = rolled
+		tb.mu.Unlock()
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+type probeTarget struct {
+	ipv4        []netip.Addr
+	ipv6        []netip.Addr
+	tcpPorts    []uint16
+	lastProbed  time.Time
+	hash        foundation.Hash
+	unprobed    bool
+	isFloodfill bool
 }
 
 // Prober runs rate-limited, non-disruptive connectivity probes across known peers.
@@ -118,38 +151,50 @@ func (p *Prober) ProbeAll(ctx context.Context) int {
 // ProbeBatch runs a rate-limited probing pass against up to limit eligible peers
 // (or all eligible peers when limit <= 0).
 func (p *Prober) ProbeBatch(ctx context.Context, limit int) int {
-	peers := p.store.Snapshot()
-	if len(peers) == 0 {
-		return 0
+	reachableDist := p.store.ReachableBucketDistribution()
+	reachableCount := 0
+	for _, n := range reachableDist {
+		reachableCount += n
 	}
 
-	reachableCount := p.store.ReachableCount()
 	now := time.Now()
-	var candidates []PeerRecord
-	for _, rec := range peers {
-		if isUDPOnly(&rec) {
-			continue
+	var candidates []probeTarget
+	p.store.Visit(func(rec *PeerRecord) bool {
+		if isUDPOnly(rec) {
+			return true
 		}
-		cooldown := CalculateProbeCooldown(rec, reachableCount)
-		if now.Sub(rec.Stats.LastProbed) >= cooldown {
-			candidates = append(candidates, rec)
+		cooldown := calculateProbeCooldownStats(rec.Stats.TotalProbes, rec.Stats.ConsecutiveFails, reachableCount)
+		if now.Sub(rec.Stats.LastProbed) < cooldown {
+			return true
 		}
-	}
+		tcpPorts := rec.TCPPorts
+		if len(tcpPorts) == 0 && len(rec.UDPPorts) == 0 {
+			tcpPorts = rec.Ports
+		}
+		candidates = append(candidates, probeTarget{
+			ipv4:        rec.IPv4,
+			ipv6:        rec.IPv6,
+			tcpPorts:    tcpPorts,
+			lastProbed:  rec.Stats.LastProbed,
+			hash:        rec.Hash,
+			unprobed:    rec.Stats.TotalProbes == 0,
+			isFloodfill: rec.IsFloodfill,
+		})
+		return true
+	})
 
 	if len(candidates) == 0 {
 		return 0
 	}
-
-	reachableDist := p.store.ReachableBucketDistribution()
 
 	// Prioritize:
 	// 1. Sparse bucket deficit: candidate in bucket with < 4 reachable peers prioritized
 	// 2. Unprobed newcomers first
 	// 3. Floodfills first
 	// 4. Longest elapsed since last probe
-	slices.SortFunc(candidates, func(a, b PeerRecord) int {
-		aBucketCount := reachableDist[a.Hash[0]]
-		bBucketCount := reachableDist[b.Hash[0]]
+	slices.SortFunc(candidates, func(a, b probeTarget) int {
+		aBucketCount := reachableDist[a.hash[0]]
+		bBucketCount := reachableDist[b.hash[0]]
 		aDeficit := aBucketCount < 4
 		bDeficit := bBucketCount < 4
 		if aDeficit != bDeficit {
@@ -162,30 +207,25 @@ func (p *Prober) ProbeBatch(ctx context.Context, limit int) int {
 			return cmp.Compare(aBucketCount, bBucketCount)
 		}
 
-		if (a.Stats.TotalProbes == 0) != (b.Stats.TotalProbes == 0) {
-			if a.Stats.TotalProbes == 0 {
+		if a.unprobed != b.unprobed {
+			if a.unprobed {
 				return -1
 			}
 			return 1
 		}
-		if a.IsFloodfill != b.IsFloodfill {
-			if a.IsFloodfill {
+		if a.isFloodfill != b.isFloodfill {
+			if a.isFloodfill {
 				return -1
 			}
 			return 1
 		}
-		return a.Stats.LastProbed.Compare(b.Stats.LastProbed)
+		return a.lastProbed.Compare(b.lastProbed)
 	})
 	if limit > 0 && len(candidates) > limit {
 		candidates = candidates[:limit]
 	}
 
-	jobs := make(chan PeerRecord, len(candidates))
-	for _, rec := range candidates {
-		jobs <- rec
-	}
-	close(jobs)
-
+	var nextIdx atomic.Int64
 	var wg sync.WaitGroup
 	workers := min(p.workers, len(candidates))
 	var successCount atomic.Int64
@@ -194,8 +234,9 @@ func (p *Prober) ProbeBatch(ctx context.Context, limit int) int {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for rec := range jobs {
-				if ctx.Err() != nil {
+			for {
+				idx := int(nextIdx.Add(1) - 1)
+				if idx >= len(candidates) || ctx.Err() != nil {
 					return
 				}
 				if p.limiter != nil {
@@ -203,8 +244,9 @@ func (p *Prober) ProbeBatch(ctx context.Context, limit int) int {
 						return
 					}
 				}
-				success, rtt := p.probePeer(ctx, rec)
-				p.store.RecordProbeResult(rec.Hash, success, rtt)
+				target := &candidates[idx]
+				success, rtt := p.probeEndpoints(ctx, target.ipv4, target.ipv6, target.tcpPorts)
+				p.store.RecordProbeResult(target.hash, success, rtt)
 				if success {
 					successCount.Add(1)
 				}
@@ -216,17 +258,11 @@ func (p *Prober) ProbeBatch(ctx context.Context, limit int) int {
 	return int(successCount.Load())
 }
 
-func (p *Prober) probePeer(ctx context.Context, rec PeerRecord) (bool, time.Duration) {
-	// If the peer has TCP ports (NTCP/NTCP2), or fallback to general Ports if unclassified:
-	tcpPorts := rec.TCPPorts
-	if len(tcpPorts) == 0 && len(rec.UDPPorts) == 0 {
-		tcpPorts = rec.Ports
-	}
-
+func (p *Prober) probeEndpoints(ctx context.Context, ipv4, ipv6 []netip.Addr, tcpPorts []uint16) (bool, time.Duration) {
 	if len(tcpPorts) > 0 {
-		targets := probeTargets(rec.IPv4, tcpPorts)
+		targets := probeTargets(ipv4, tcpPorts)
 		if len(targets) == 0 {
-			targets = probeTargets(rec.IPv6, tcpPorts)
+			targets = probeTargets(ipv6, tcpPorts)
 		}
 		for _, target := range targets {
 			if ctx.Err() != nil {
@@ -249,27 +285,30 @@ func (p *Prober) probePeer(ctx context.Context, rec PeerRecord) (bool, time.Dura
 // ProbeSingle probes one peer and records the result. Peers that advertise only
 // SSU2/UDP endpoints are left unchecked and report failure without a record.
 func (p *Prober) ProbeSingle(ctx context.Context, hash foundation.Hash) (bool, time.Duration) {
-	peers := p.store.Snapshot()
-	for _, rec := range peers {
-		if rec.Hash == hash {
-			if isUDPOnly(&rec) {
-				return false, 0
-			}
-			success, rtt := p.probePeer(ctx, rec)
-			p.store.RecordProbeResult(hash, success, rtt)
-			return success, rtt
-		}
+	rec, ok := p.store.Get(hash)
+	if !ok || isUDPOnly(&rec) {
+		return false, 0
 	}
-	return false, 0
+	tcpPorts := rec.TCPPorts
+	if len(tcpPorts) == 0 && len(rec.UDPPorts) == 0 {
+		tcpPorts = rec.Ports
+	}
+	success, rtt := p.probeEndpoints(ctx, rec.IPv4, rec.IPv6, tcpPorts)
+	p.store.RecordProbeResult(hash, success, rtt)
+	return success, rtt
 }
 
 // CalculateProbeCooldown determines the cooldown duration before a peer can be probed again,
 // applying exponential backoff for peers with repeated consecutive probe failures.
 func CalculateProbeCooldown(rec PeerRecord, reachableCount int) time.Duration {
-	if rec.Stats.TotalProbes == 0 {
+	return calculateProbeCooldownStats(rec.Stats.TotalProbes, rec.Stats.ConsecutiveFails, reachableCount)
+}
+
+func calculateProbeCooldownStats(totalProbes int64, consecutiveFails int, reachableCount int) time.Duration {
+	if totalProbes == 0 {
 		return 0
 	}
-	if rec.Stats.ConsecutiveFails == 0 {
+	if consecutiveFails == 0 {
 		return ProbeCooldownReachable
 	}
 	base := ProbeCooldownFailed
@@ -278,10 +317,10 @@ func CalculateProbeCooldown(rec PeerRecord, reachableCount int) time.Duration {
 	} else {
 		base = 3 * time.Minute // Conservative backoff in maintenance mode
 	}
-	if rec.Stats.ConsecutiveFails <= 1 {
+	if consecutiveFails <= 1 {
 		return base
 	}
-	shift := min(rec.Stats.ConsecutiveFails-1, 5) // max 2^5 = 32x
+	shift := min(consecutiveFails-1, 5) // max 2^5 = 32x
 	cooldown := base * time.Duration(1<<shift)
 	return min(cooldown, ProbeCooldownMaxFailed)
 }

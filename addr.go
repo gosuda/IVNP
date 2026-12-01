@@ -3,11 +3,27 @@ package ivnp
 import (
 	"context"
 	"encoding/base32"
-	"net"
 	"strconv"
 	"strings"
+)
 
-	"gosuda.org/ivnp/foundation"
+var (
+	lowerB32NoPad     = base32.NewEncoding("abcdefghijklmnopqrstuvwxyz234567").WithPadding(base32.NoPadding)
+	lowerB32DecodeMap = func() [256]byte {
+		var m [256]byte
+		for i := range m {
+			m[i] = 0xff
+		}
+		const alphabet = "abcdefghijklmnopqrstuvwxyz234567"
+		for i := 0; i < len(alphabet); i++ {
+			c := alphabet[i]
+			m[c] = byte(i)
+			if c >= 'a' && c <= 'z' {
+				m[c-('a'-'A')] = byte(i)
+			}
+		}
+		return m
+	}()
 )
 
 // Addr is a comparable net.Addr identifying a destination by its 32-byte
@@ -25,55 +41,133 @@ type Addr struct {
 func (a Addr) Network() string { return "i2p" }
 
 func (a Addr) String() string {
-	host := ""
+	var buf [66]byte
+	n := 0
 	if a.Hash != (Hash{}) {
-		host = foundation.B32(a.Hash)
+		lowerB32NoPad.Encode(buf[:52], a.Hash[:])
+		copy(buf[52:60], ".b32.i2p")
+		n = 60
 	}
-	return host + ":" + strconv.Itoa(int(a.Port))
+	buf[n] = ':'
+	out := strconv.AppendUint(buf[:n+1], uint64(a.Port), 10)
+	return string(out)
 }
 
 type NameResolver interface {
 	LookupDestination(context.Context, string) (Hash, error)
 }
 
-func splitAddress(address string) (string, uint16, error) {
-	if strings.TrimSpace(address) != address {
+func splitRawAddress(address string) (string, uint16, error) {
+	if strings.TrimSpace(address) != address || strings.ContainsAny(address, "[]") {
 		return "", 0, ErrAddressInvalid
 	}
-	host, text, err := net.SplitHostPort(address)
-	if err != nil || text == "" || strings.ContainsAny(address, "[]") {
+	colon := strings.LastIndexByte(address, ':')
+	if colon < 0 {
 		return "", 0, ErrAddressInvalid
 	}
-	for _, digit := range text {
+	host := address[:colon]
+	if strings.IndexByte(host, ':') >= 0 {
+		return "", 0, ErrAddressInvalid
+	}
+	text := address[colon+1:]
+	if text == "" {
+		return "", 0, ErrAddressInvalid
+	}
+	var port uint32
+	for i := 0; i < len(text); i++ {
+		digit := text[i]
 		if digit < '0' || digit > '9' {
 			return "", 0, ErrAddressInvalid
 		}
+		port = port*10 + uint32(digit-'0')
+		if port > 65535 {
+			return "", 0, ErrAddressInvalid
+		}
 	}
-	port, err := strconv.ParseUint(text, 10, 16)
+	return host, uint16(port), nil
+}
+
+func splitAddress(address string) (string, uint16, error) {
+	host, port, err := splitRawAddress(address)
 	if err != nil {
-		return "", 0, ErrAddressInvalid
+		return "", 0, err
 	}
-	return strings.ToLower(host), uint16(port), nil
+	return strings.ToLower(host), port, nil
+}
+
+func isB32Suffix(s string) bool {
+	return len(s) == 8 &&
+		s[0] == '.' &&
+		(s[1] == 'b' || s[1] == 'B') &&
+		s[2] == '3' &&
+		s[3] == '2' &&
+		s[4] == '.' &&
+		(s[5] == 'i' || s[5] == 'I') &&
+		s[6] == '2' &&
+		(s[7] == 'p' || s[7] == 'P')
+}
+
+func decodeCanonicalB32Hash(src string) (Hash, bool) {
+	if len(src) != 52 {
+		return Hash{}, false
+	}
+	var dec [32]byte
+	for bi := 0; bi < 6; bi++ {
+		off := bi * 8
+		v0 := lowerB32DecodeMap[src[off]]
+		v1 := lowerB32DecodeMap[src[off+1]]
+		v2 := lowerB32DecodeMap[src[off+2]]
+		v3 := lowerB32DecodeMap[src[off+3]]
+		v4 := lowerB32DecodeMap[src[off+4]]
+		v5 := lowerB32DecodeMap[src[off+5]]
+		v6 := lowerB32DecodeMap[src[off+6]]
+		v7 := lowerB32DecodeMap[src[off+7]]
+		if (v0|v1|v2|v3|v4|v5|v6|v7)&0x80 != 0 {
+			return Hash{}, false
+		}
+		dst := bi * 5
+		dec[dst] = (v0 << 3) | (v1 >> 2)
+		dec[dst+1] = (v1 << 6) | (v2 << 1) | (v3 >> 4)
+		dec[dst+2] = (v3 << 4) | (v4 >> 1)
+		dec[dst+3] = (v4 << 7) | (v5 << 2) | (v6 >> 3)
+		dec[dst+4] = (v6 << 5) | v7
+	}
+	v0 := lowerB32DecodeMap[src[48]]
+	v1 := lowerB32DecodeMap[src[49]]
+	v2 := lowerB32DecodeMap[src[50]]
+	v3 := lowerB32DecodeMap[src[51]]
+	if (v0|v1|v2|v3)&0x80 != 0 || v3&0x0f != 0 {
+		return Hash{}, false
+	}
+	dec[30] = (v0 << 3) | (v1 >> 2)
+	dec[31] = (v1 << 6) | (v2 << 1) | (v3 >> 4)
+	var enc [52]byte
+	lowerB32NoPad.Encode(enc[:], dec[:])
+	for i := 0; i < 52; i++ {
+		c := src[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if enc[i] != c {
+			return Hash{}, false
+		}
+	}
+	return Hash(dec), true
 }
 
 func ParseAddr(address string) (Addr, error) {
-	host, port, err := splitAddress(address)
+	host, port, err := splitRawAddress(address)
 	if err != nil {
 		return Addr{}, err
 	}
 	if host == "" {
 		return Addr{Port: port}, nil
 	}
-	if len(host) != 60 || !strings.HasSuffix(host, ".b32.i2p") {
+	if len(host) != 60 || !isB32Suffix(host[52:]) {
 		return Addr{}, ErrAddressInvalid
 	}
-	var hash Hash
-	decoded, err := base32.StdEncoding.WithPadding(base32.NoPadding).DecodeString(strings.ToUpper(host[:52]))
-	if err != nil || len(decoded) != len(hash) {
-		return Addr{}, ErrAddressInvalid
-	}
-	copy(hash[:], decoded)
-	if foundation.B32(hash) != host {
+	hash, ok := decodeCanonicalB32Hash(host[:52])
+	if !ok {
 		return Addr{}, ErrAddressInvalid
 	}
 	return Addr{Hash: hash, Port: port}, nil
@@ -107,7 +201,7 @@ func validI2PName(host string) bool {
 	if len(host) > 253 || !strings.HasSuffix(host, ".i2p") {
 		return false
 	}
-	for _, label := range strings.Split(host, ".") {
+	for label := range strings.SplitSeq(host, ".") {
 		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
 			return false
 		}

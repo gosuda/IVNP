@@ -29,7 +29,7 @@ func TestDomainRouteTableRetiresDrainingSlotsAndRejectsRetiredNetwork(t *testing
 		table.InstallSlot(remote, "netA", exec1, true)
 		// Simulate an in-flight SendTunnel holding active.Add(1) on slot1.
 		table.mu.Lock()
-		slot1 := table.remotes[remote].slots["netA"]
+		slot1, _ := table.remotes[remote].findSlot("netA")
 		slot1.active.Add(1)
 		table.mu.Unlock()
 
@@ -125,28 +125,30 @@ func TestPreparedRouteSenderWakesLimiterAndScratchOnRelease(t *testing.T) {
 			t.Fatalf("waitWithCancel after close = %v, want %v", err, ErrDataPlaneConfig)
 		}
 
-		// Also verify acquireScratch wakes immediately when closedCh closes.
+		// Also verify acquireSendPermit wakes immediately when closedCh closes.
+		gate := make(chan struct{}, 1)
+		gate <- struct{}{} // full -> blocks acquireSendPermit
 		s := &PreparedRouteSender{
 			now:      func() uint64 { return now },
 			closedCh: make(chan struct{}),
-			scratch:  make(chan *streamingSenderScratch, 1), // empty -> blocks acquireScratch
+			sendGate: gate,
 		}
-		scratchErr := make(chan error, 1)
+		permitErr := make(chan error, 1)
 		go func() {
 			s.lifecycleMu.RLock()
-			_, err := s.acquireScratch(context.Background())
+			_, err := s.acquireSendPermit(context.Background())
 			s.lifecycleMu.RUnlock()
-			scratchErr <- err
+			permitErr <- err
 		}()
 		synctest.Wait()
 		select {
-		case err := <-scratchErr:
-			t.Fatalf("acquireScratch returned early: %v", err)
+		case err := <-permitErr:
+			t.Fatalf("acquireSendPermit returned early: %v", err)
 		default:
 		}
 		close(s.closedCh)
-		if err := <-scratchErr; !errors.Is(err, ErrDataPlaneConfig) {
-			t.Fatalf("acquireScratch after close = %v, want %v", err, ErrDataPlaneConfig)
+		if err := <-permitErr; !errors.Is(err, ErrDataPlaneConfig) {
+			t.Fatalf("acquireSendPermit after close = %v, want %v", err, ErrDataPlaneConfig)
 		}
 	})
 }
@@ -155,42 +157,42 @@ func TestVQUICReassemblyRejectsOverlappingChunks(t *testing.T) {
 	sess := &vquicSession{
 		reassembly: make(map[uint32]*vquicReassemblyEntry),
 	}
-	now := time.Unix(100, 0)
+	nowNano := monoTimeNano(time.Unix(100, 0), time.Time{})
 	sess.mu.Lock()
 	defer sess.mu.Unlock()
 
 	if out := reassembleVQUICChunkLocked(sess, dataplanevquic.I2NPChunk{
 		MsgID: 1, Offset: 0, TotalLen: 12, Data: []byte("AAAA"),
-	}, now); out != nil {
+	}, nowNano); out != nil {
 		t.Fatal("premature reassembly after first chunk")
 	}
 	// Overlapping chunk [2, 6) must be ignored without corrupting [0, 4) or
 	// inflating entry.received.
 	if out := reassembleVQUICChunkLocked(sess, dataplanevquic.I2NPChunk{
 		MsgID: 1, Offset: 2, TotalLen: 12, Data: []byte("XXXX"),
-	}, now); out != nil {
+	}, nowNano); out != nil {
 		t.Fatal("overlapping chunk completed reassembly")
 	}
 	// Duplicate chunk [0, 4) and empty chunk must also be ignored.
 	if out := reassembleVQUICChunkLocked(sess, dataplanevquic.I2NPChunk{
 		MsgID: 1, Offset: 0, TotalLen: 12, Data: []byte("YYYY"),
-	}, now); out != nil {
+	}, nowNano); out != nil {
 		t.Fatal("duplicate chunk completed reassembly")
 	}
 	if out := reassembleVQUICChunkLocked(sess, dataplanevquic.I2NPChunk{
 		MsgID: 1, Offset: 4, TotalLen: 12, Data: nil,
-	}, now); out != nil {
+	}, nowNano); out != nil {
 		t.Fatal("empty chunk completed reassembly")
 	}
 	// Supply remaining disjoint chunks out of order: [8, 12) then [4, 8).
 	if out := reassembleVQUICChunkLocked(sess, dataplanevquic.I2NPChunk{
 		MsgID: 1, Offset: 8, TotalLen: 12, Data: []byte("CCCC"),
-	}, now); out != nil {
+	}, nowNano); out != nil {
 		t.Fatal("premature reassembly before middle chunk")
 	}
 	got := reassembleVQUICChunkLocked(sess, dataplanevquic.I2NPChunk{
 		MsgID: 1, Offset: 4, TotalLen: 12, Data: []byte("BBBB"),
-	}, now)
+	}, nowNano)
 	if !bytes.Equal(got, []byte("AAAABBBBCCCC")) {
 		t.Fatalf("reassembled payload = %q, want %q", got, "AAAABBBBCCCC")
 	}
@@ -203,37 +205,35 @@ func TestSSU2ReleaseSendReservationRejectsStaleGeneration(t *testing.T) {
 
 	now := time.Unix(10, 0)
 	session.sendMu.Lock()
-	first := session.retainPayload([]byte("packet-1"), now)
-	firstGen := first.gen
-	first.windowBytes = 100
-	first.latestPacket = 1
-	session.sent[1] = first
+	firstIdx := session.retainPayload([]byte("packet-1"), now)
+	firstGen := session.sentSlots[firstIdx].gen
+	session.sentSlots[firstIdx].windowBytes = 100
+	session.recordSentPacketNumberLocked(firstIdx, 1)
 	session.sendWindowRemaining -= 100
 	session.sendMu.Unlock()
 
 	// Packet 1 is ACKed, releasing the slot and crediting windowBytes.
 	session.acknowledge([]dataplanessu2.ACKRange{{Start: 1, End: 1}}, now.Add(time.Millisecond))
 
-	// A second packet immediately reuses the exact same *ssu2SentPacket slot.
+	// A second packet immediately reuses the exact same ssu2SentSlot index.
 	session.sendMu.Lock()
-	second := session.retainPayload([]byte("packet-2"), now.Add(2*time.Millisecond))
-	if second != first {
+	secondIdx := session.retainPayload([]byte("packet-2"), now.Add(2*time.Millisecond))
+	if secondIdx != firstIdx {
 		session.sendMu.Unlock()
 		t.Fatal("expected slot reuse for ABA regression test")
 	}
-	if second.gen == firstGen {
+	if session.sentSlots[secondIdx].gen == firstGen {
 		session.sendMu.Unlock()
 		t.Fatal("reused slot kept stale generation")
 	}
-	second.windowBytes = 200
-	second.latestPacket = 2
-	session.sent[2] = second
+	session.sentSlots[secondIdx].windowBytes = 200
+	session.recordSentPacketNumberLocked(secondIdx, 2)
 	session.sendWindowRemaining -= 200
 	windowBeforeStaleRollback := session.sendWindowRemaining
 
 	// Stale rollback from packet 1 must not release packet 2 or double-credit window.
-	session.releaseSendReservationLocked(first, firstGen, 100)
-	if !second.inUse || session.sent[2] != second {
+	session.releaseSendReservationLocked(firstIdx, firstGen, 100)
+	if !session.isSentSlotInUseLocked(secondIdx) || !session.hasSentPacketLocked(2) {
 		session.sendMu.Unlock()
 		t.Fatal("stale releaseSendReservationLocked corrupted reused slot")
 	}
@@ -279,7 +279,7 @@ func TestSharedPortMuxCloseDrainsAndRejectsClosedCID(t *testing.T) {
 	//    and registerVQUICCID rejects a closed route under shard.mu.
 	binding := &sharedUDPBinding{}
 	for i := range binding.vquicShards {
-		binding.vquicShards[i].entries = make(map[[dataplanevquic.ConnIDLen]byte]vquicCIDEntry)
+		binding.vquicShards[i].entries = make(map[[dataplanevquic.ConnIDLen]byte]*vquicCIDEntry)
 	}
 	sock := &sharedUDPSocket{
 		protocol: UDPProtocolVQUIC,

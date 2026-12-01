@@ -211,10 +211,7 @@ func waitForSSU2SentPackets(manager *SSU2Manager, peer foundation.Hash, timeout 
 		session := manager.sessionsByPeer[peer]
 		manager.mu.RUnlock()
 		if session != nil {
-			session.sendMu.Lock()
-			remaining := len(session.sent)
-			session.sendMu.Unlock()
-			if remaining == 0 {
+			if session.sentCount() == 0 {
 				return true
 			}
 		}

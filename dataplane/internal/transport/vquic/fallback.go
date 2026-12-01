@@ -22,8 +22,8 @@ type fallbackSlot struct {
 	release   func()
 	stopCh    chan struct{}
 	closeOnce sync.Once
-	// lastUsed is guarded by the owning UDPFallbackProxy.mu.
-	lastUsed time.Time
+	// lastUsedNano is guarded by the owning UDPFallbackProxy.mu.
+	lastUsedNano int64
 }
 
 func (s *fallbackSlot) close() {
@@ -48,6 +48,7 @@ type UDPFallbackProxy struct {
 	dial       func(context.Context, string) (net.Conn, error)
 	limiter    *veil.FallbackLimiter
 	closeCh    chan struct{}
+	epoch      time.Time
 
 	mu sync.Mutex
 	// +checklocks:mu
@@ -87,8 +88,16 @@ func NewUDPFallbackProxyWithLimiter(maxProxies int, idleTTL time.Duration, dial 
 		dial:       dial,
 		limiter:    limiter,
 		closeCh:    make(chan struct{}),
+		epoch:      time.Now(),
 		slots:      make(map[netip.AddrPort]*fallbackSlot),
 	}
+}
+
+func (p *UDPFallbackProxy) nowNano() int64 {
+	if p.epoch.IsZero() {
+		return time.Now().UnixNano()
+	}
+	return int64(time.Since(p.epoch))
 }
 
 // Forward relays rawDatagram from source to target and delivers upstream UDP
@@ -112,14 +121,14 @@ func (p *UDPFallbackProxy) Forward(ctx context.Context, source netip.AddrPort, t
 }
 
 func (p *UDPFallbackProxy) getOrOpenSlot(ctx context.Context, source netip.AddrPort, target string, reply func(netip.AddrPort, []byte)) (*fallbackSlot, error) {
-	now := time.Now()
+	nowNano := p.nowNano()
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
 		return nil, ErrClosed
 	}
 	if existing := p.slots[source]; existing != nil {
-		existing.lastUsed = now
+		existing.lastUsedNano = nowNano
 		p.mu.Unlock()
 		return existing, nil
 	}
@@ -147,7 +156,7 @@ func (p *UDPFallbackProxy) getOrOpenSlot(ctx context.Context, source netip.AddrP
 		return nil, ErrClosed
 	}
 	if existing := p.slots[source]; existing != nil {
-		existing.lastUsed = now
+		existing.lastUsedNano = nowNano
 		p.mu.Unlock()
 		_ = conn.Close()
 		release()
@@ -157,11 +166,11 @@ func (p *UDPFallbackProxy) getOrOpenSlot(ctx context.Context, source netip.AddrP
 		evicted = p.evictOldestLocked()
 	}
 	slot := &fallbackSlot{
-		conn:     conn,
-		flow:     p.limiter.NewFlow(),
-		release:  release,
-		stopCh:   make(chan struct{}),
-		lastUsed: now,
+		conn:         conn,
+		flow:         p.limiter.NewFlow(),
+		release:      release,
+		stopCh:       make(chan struct{}),
+		lastUsedNano: nowNano,
 	}
 	p.slots[source] = slot
 	p.wg.Add(1)
@@ -179,7 +188,7 @@ func (p *UDPFallbackProxy) evictOldestLocked() *fallbackSlot {
 	var oldestKey netip.AddrPort
 	var oldestSlot *fallbackSlot
 	for key, slot := range p.slots {
-		if oldestSlot == nil || slot.lastUsed.Before(oldestSlot.lastUsed) {
+		if oldestSlot == nil || slot.lastUsedNano < oldestSlot.lastUsedNano {
 			oldestKey = key
 			oldestSlot = slot
 		}
@@ -225,7 +234,7 @@ func (p *UDPFallbackProxy) readLoop(source netip.AddrPort, slot *fallbackSlot, r
 			}
 		}
 		p.mu.Lock()
-		slot.lastUsed = time.Now()
+		slot.lastUsedNano = p.nowNano()
 		p.mu.Unlock()
 		if reply != nil {
 			reply(source, append([]byte(nil), buf[:n]...))

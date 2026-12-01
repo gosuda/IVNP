@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"cmp"
+	"encoding/binary"
 	"math"
 	"math/bits"
 	"net/netip"
@@ -117,63 +118,75 @@ func SelectDiversePeersWithStats(peers []PeerRecord, cfg SelectorConfig) ([]Peer
 	now := time.Now()
 
 	// Stage 1: hard qualification with a deterministic relaxation ladder.
-	var qualified []PeerRecord
+	var qualifiedIdx []int
 	var lvl gateLevel
 	for lvl = gateStrict; ; lvl++ {
-		qualified = qualified[:0]
+		qualifiedIdx = qualifiedIdx[:0]
 		for i := range peers {
 			if qualify(&peers[i], lvl, now, &cfg) {
-				qualified = append(qualified, peers[i])
+				qualifiedIdx = append(qualifiedIdx, i)
 			}
 		}
-		if len(qualified) >= cfg.TargetCount || lvl == gateReachable {
+		if len(qualifiedIdx) >= cfg.TargetCount || lvl == gateReachable {
 			break
 		}
 	}
-	if len(qualified) == 0 {
+	if len(qualifiedIdx) == 0 {
 		return nil, SelectionStats{GateLevel: lvl}
 	}
 
 	// Stage 2: subnet diversity gate. Highest-quality candidate per IPv4 /16
 	// or IPv6 /48 claims the prefix. The RouterInfo "family" option is
 	// self-declared and unverified, so it neither groups nor excludes peers.
-	slices.SortFunc(qualified, func(a, b PeerRecord) int {
-		if c := cmp.Compare(qualityScore(&b, now), qualityScore(&a, now)); c != 0 {
+	type scoredCandidate struct {
+		idx   int
+		score float64
+	}
+	candidates := make([]scoredCandidate, len(qualifiedIdx))
+	for i, idx := range qualifiedIdx {
+		candidates[i] = scoredCandidate{
+			idx:   idx,
+			score: qualityScore(&peers[idx], now),
+		}
+	}
+	slices.SortFunc(candidates, func(a, b scoredCandidate) int {
+		if c := cmp.Compare(b.score, a.score); c != 0 {
 			return c
 		}
-		return bytes.Compare(a.Hash[:], b.Hash[:])
+		return bytes.Compare(peers[a.idx].Hash[:], peers[b.idx].Hash[:])
 	})
-	seenSubnets := make(map[subnetKey]struct{})
-	pool := make([]PeerRecord, 0, min(len(qualified), cfg.TargetCount*2))
-	for _, p := range qualified {
-		keys := subnetKeys(p)
-		blocked := false
-		for _, k := range keys {
-			if _, ok := seenSubnets[k]; ok {
-				blocked = true
-				break
-			}
-		}
-		if blocked {
+
+	seenSubnets := make(map[subnetKey]struct{}, min(len(candidates), cfg.TargetCount*2))
+	poolCap := min(len(candidates), cfg.TargetCount*2)
+	poolIdx := make([]int, 0, poolCap)
+	poolScores := make([]float64, 0, poolCap)
+	for _, c := range candidates {
+		p := &peers[c.idx]
+		if peerBlockedBySubnet(p, seenSubnets) {
 			continue
 		}
-		for _, k := range keys {
-			seenSubnets[k] = struct{}{}
+		recordPeerSubnets(p, seenSubnets)
+		poolIdx = append(poolIdx, c.idx)
+		poolScores = append(poolScores, c.score)
+	}
+	if len(poolIdx) == 0 {
+		return nil, SelectionStats{GateLevel: lvl, Qualified: len(qualifiedIdx)}
+	}
+	stats := SelectionStats{GateLevel: lvl, Qualified: len(qualifiedIdx), DiversePool: len(poolIdx)}
+	if len(poolIdx) <= cfg.TargetCount {
+		pool := make([]PeerRecord, len(poolIdx))
+		hashes := make([]foundation.Hash, len(poolIdx))
+		for i, idx := range poolIdx {
+			pool[i] = peers[idx]
+			hashes[i] = peers[idx].Hash
 		}
-		pool = append(pool, p)
-	}
-	if len(pool) == 0 {
-		return nil, SelectionStats{GateLevel: lvl, Qualified: len(qualified)}
-	}
-	stats := SelectionStats{GateLevel: lvl, Qualified: len(qualified), DiversePool: len(pool)}
-	if len(pool) <= cfg.TargetCount {
-		stats.CoverageGapLZ = coverageGapLZ(pool)
+		stats.CoverageGapLZ = coverageGapLZHashes(hashes)
 		return StratifyByBucketDiversity(pool), stats
 	}
 
 	// Stage 3: Max-Min XOR farthest-point sampling.
-	selected := farthestPointSample(pool, cfg, now)
-	stats.CoverageGapLZ = coverageGapLZ(selected)
+	selected, selectedHashes := farthestPointSample(peers, poolIdx, poolScores, cfg)
+	stats.CoverageGapLZ = coverageGapLZHashes(selectedHashes)
 
 	// Stage 4: interleave across first-byte buckets for partial readers.
 	return StratifyByBucketDiversity(selected), stats
@@ -186,20 +199,37 @@ func coverageGapLZ(peers []PeerRecord) int {
 	if len(peers) < 2 {
 		return foundation.HashLength * 8
 	}
-	gap := foundation.HashLength * 8
+	hashes := make([]foundation.Hash, len(peers))
 	for i := range peers {
-		nearest := 0
-		for j := range peers {
-			if i == j {
-				continue
-			}
-			if lz := leadingZerosXOR(peers[i].Hash, peers[j].Hash); lz > nearest {
-				nearest = lz
-			}
-		}
+		hashes[i] = peers[i].Hash
+	}
+	return coverageGapLZHashes(hashes)
+}
+
+// coverageGapLZHashes sorts hashes in place and scans adjacent pairs. In a
+// big-endian binary trie, a key's maximum shared prefix with any other key is
+// achieved by one of its immediate neighbors in lexicographic order, reducing
+// the computation from O(K^2) to O(K log K) with identical output.
+func coverageGapLZHashes(hashes []foundation.Hash) int {
+	n := len(hashes)
+	if n < 2 {
+		return foundation.HashLength * 8
+	}
+	slices.SortFunc(hashes, func(a, b foundation.Hash) int {
+		return bytes.Compare(a[:], b[:])
+	})
+	prev := leadingZerosXORPtr(&hashes[0], &hashes[1])
+	gap := prev
+	for i := 1; i < n-1; i++ {
+		next := leadingZerosXORPtr(&hashes[i], &hashes[i+1])
+		nearest := max(prev, next)
 		if nearest < gap {
 			gap = nearest
 		}
+		prev = next
+	}
+	if prev < gap {
+		gap = prev
 	}
 	return gap
 }
@@ -254,63 +284,99 @@ func qualityScore(p *PeerRecord, now time.Time) float64 {
 // subnetKey discriminates IPv4 /16 and IPv6 /48 prefixes in one map.
 type subnetKey [9]byte // [0] = '4'|'6', [1:] = prefix bytes
 
-func subnetKeys(p PeerRecord) []subnetKey {
-	keys := make([]subnetKey, 0, len(p.IPv4)+len(p.IPv6))
+func peerBlockedBySubnet(p *PeerRecord, seen map[subnetKey]struct{}) bool {
 	for _, ip := range p.IPv4 {
 		if !ip.Is4() {
 			continue
 		}
 		b := ip.As4()
-		keys = append(keys, subnetKey{'4', b[0], b[1]})
+		if _, ok := seen[subnetKey{'4', b[0], b[1]}]; ok {
+			return true
+		}
 	}
 	for _, ip := range p.IPv6 {
 		if !ip.Is6() {
 			continue
 		}
 		b := ip.As16()
-		keys = append(keys, subnetKey{'6', b[0], b[1], b[2], b[3], b[4], b[5]})
+		if _, ok := seen[subnetKey{'6', b[0], b[1], b[2], b[3], b[4], b[5]}]; ok {
+			return true
+		}
 	}
-	return keys
+	return false
+}
+
+func recordPeerSubnets(p *PeerRecord, seen map[subnetKey]struct{}) {
+	for _, ip := range p.IPv4 {
+		if !ip.Is4() {
+			continue
+		}
+		b := ip.As4()
+		seen[subnetKey{'4', b[0], b[1]}] = struct{}{}
+	}
+	for _, ip := range p.IPv6 {
+		if !ip.Is6() {
+			continue
+		}
+		b := ip.As16()
+		seen[subnetKey{'6', b[0], b[1], b[2], b[3], b[4], b[5]}] = struct{}{}
+	}
 }
 
 // leadingZerosXOR returns the shared prefix length of two 256-bit hashes; the
 // inverse of XOR distance. Equal hashes return 256.
 func leadingZerosXOR(a, b foundation.Hash) int {
-	for i := range a {
-		if d := a[i] ^ b[i]; d != 0 {
-			return i*8 + bits.LeadingZeros8(d)
+	return leadingZerosXORPtr(&a, &b)
+}
+
+func leadingZerosXORPtr(a, b *foundation.Hash) int {
+	for i := 0; i < foundation.HashLength; i += 8 {
+		if d := binary.BigEndian.Uint64(a[i:]) ^ binary.BigEndian.Uint64(b[i:]); d != 0 {
+			return i*8 + bits.LeadingZeros64(d)
 		}
 	}
 	return foundation.HashLength * 8
 }
 
 // farthestPointSample greedily picks K peers maximizing the minimum XOR
-// distance to the already-selected set. Floodfills are prioritized: the anchor
-// is the top-quality floodfill and the floodfill quota is filled first, then
-// remaining slots draw from the whole pool so the worst-case covering radius
-// stays minimal. Each candidate tracks only its max shared-prefix length to
-// the selected set, updated incrementally per pick for O(K*N) total cost.
-func farthestPointSample(pool []PeerRecord, cfg SelectorConfig, now time.Time) []PeerRecord {
-	k := min(cfg.TargetCount, len(pool))
-	used := make([]bool, len(pool))
-	maxLZ := make([]int, len(pool))
+// distance to the already-selected set using contiguous SoA arrays for cache
+// density. Floodfills are prioritized: the anchor is the top-quality floodfill
+// and the floodfill quota is filled first, then remaining slots draw from the
+// whole pool so the worst-case covering radius stays minimal.
+func farthestPointSample(peers []PeerRecord, poolIdx []int, scores []float64, cfg SelectorConfig) ([]PeerRecord, []foundation.Hash) {
+	n := len(poolIdx)
+	k := min(cfg.TargetCount, n)
+
+	hashes := make([]foundation.Hash, n)
+	rtts := make([]time.Duration, n)
+	isFF := make([]bool, n)
+	hasFloodfill := false
+	for i, idx := range poolIdx {
+		p := &peers[idx]
+		hashes[i] = p.Hash
+		rtts[i] = p.Stats.EWMARTT
+		if p.IsFloodfill {
+			isFF[i] = true
+			hasFloodfill = true
+		}
+	}
+
+	used := make([]bool, n)
+	maxLZ := make([]int16, n)
 	for i := range maxLZ {
 		maxLZ[i] = -1
-	}
-	scores := make([]float64, len(pool))
-	for i := range pool {
-		scores[i] = qualityScore(&pool[i], now)
 	}
 
 	selected := make([]int, 0, k)
 	commit := func(i int) {
 		selected = append(selected, i)
 		used[i] = true
-		for j := range pool {
+		pickedHash := hashes[i]
+		for j := range n {
 			if used[j] {
 				continue
 			}
-			if lz := leadingZerosXOR(pool[j].Hash, pool[i].Hash); lz > maxLZ[j] {
+			if lz := int16(leadingZerosXORPtr(&hashes[j], &pickedHash)); lz > maxLZ[j] {
 				maxLZ[j] = lz
 			}
 		}
@@ -321,21 +387,21 @@ func farthestPointSample(pool []PeerRecord, cfg SelectorConfig, now time.Time) [
 		if maxLZ[a] != maxLZ[b] {
 			return maxLZ[a] < maxLZ[b]
 		}
-		if pool[a].IsFloodfill != pool[b].IsFloodfill {
-			return pool[a].IsFloodfill
+		if isFF[a] != isFF[b] {
+			return isFF[a]
 		}
-		if pool[a].Stats.EWMARTT != pool[b].Stats.EWMARTT {
-			return pool[a].Stats.EWMARTT < pool[b].Stats.EWMARTT
+		if rtts[a] != rtts[b] {
+			return rtts[a] < rtts[b]
 		}
 		if scores[a] != scores[b] {
 			return scores[a] > scores[b]
 		}
-		return bytes.Compare(pool[a].Hash[:], pool[b].Hash[:]) < 0
+		return bytes.Compare(hashes[a][:], hashes[b][:]) < 0
 	}
-	pick := func(eligible func(i int) bool) int {
+	pick := func(floodfillOnly bool) int {
 		best := -1
-		for i := range pool {
-			if used[i] || !eligible(i) {
+		for i := range n {
+			if used[i] || (floodfillOnly && !isFF[i]) {
 				continue
 			}
 			if best == -1 || better(i, best) {
@@ -345,17 +411,10 @@ func farthestPointSample(pool []PeerRecord, cfg SelectorConfig, now time.Time) [
 		return best
 	}
 
-	isFloodfill := func(i int) bool { return pool[i].IsFloodfill }
-	anyPeer := func(int) bool { return true }
-
 	// Anchor: highest-quality floodfill when any exist, else highest quality.
-	anchorEligible := anyPeer
-	if slices.ContainsFunc(pool, func(p PeerRecord) bool { return p.IsFloodfill }) {
-		anchorEligible = isFloodfill
-	}
 	anchor := -1
-	for i := range pool {
-		if !anchorEligible(i) {
+	for i := range n {
+		if hasFloodfill && !isFF[i] {
 			continue
 		}
 		if anchor == -1 || scores[i] > scores[anchor] {
@@ -364,26 +423,26 @@ func farthestPointSample(pool []PeerRecord, cfg SelectorConfig, now time.Time) [
 	}
 	commit(anchor)
 	floodfills := 0
-	if pool[anchor].IsFloodfill {
+	if isFF[anchor] {
 		floodfills = 1
 	}
 
 	// Fill the floodfill quota first.
 	ffTarget := int(math.Round(float64(k) * cfg.PreferFloodfillRatio))
 	for floodfills < ffTarget && len(selected) < k {
-		i := pick(isFloodfill)
+		i := pick(true)
 		if i < 0 {
 			break
 		}
 		commit(i)
-		if pool[i].IsFloodfill {
+		if isFF[i] {
 			floodfills++
 		}
 	}
 	// Fill remaining slots from the full pool (floodfills may exceed their
 	// quota when non-floodfills are exhausted).
 	for len(selected) < k {
-		i := pick(anyPeer)
+		i := pick(false)
 		if i < 0 {
 			break
 		}
@@ -391,10 +450,12 @@ func farthestPointSample(pool []PeerRecord, cfg SelectorConfig, now time.Time) [
 	}
 
 	out := make([]PeerRecord, len(selected))
-	for n, i := range selected {
-		out[n] = pool[i]
+	outHashes := make([]foundation.Hash, len(selected))
+	for pos, i := range selected {
+		out[pos] = peers[poolIdx[i]]
+		outHashes[pos] = hashes[i]
 	}
-	return out
+	return out, outHashes
 }
 
 // StratifyByBucketDiversity organizes peers so that the first up to 256 entries

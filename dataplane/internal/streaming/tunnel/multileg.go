@@ -15,11 +15,11 @@ import (
 
 // +checklocks:c.mu
 func (c *tunnelConn) settleMultiLegsLocked(inboundNetwork string) (HandshakeFeedback, []HandshakeFeedback) {
-	if len(c.multiLegs) == 0 {
+	if len(c.coldState.multiLegs) == 0 {
 		return nil, nil
 	}
-	legs := c.multiLegs
-	c.multiLegs = nil
+	legs := c.coldState.multiLegs
+	c.coldState.multiLegs = nil
 
 	winIdx := -1
 	if inboundNetwork != "" {
@@ -54,7 +54,7 @@ func (c *tunnelConn) settleMultiLegsLocked(inboundNetwork string) (HandshakeFeed
 	c.setActiveNetwork(cmp.Or(win.network, inboundNetwork, c.network.networkName))
 	c.path.Store(uint32(feedbackConnectionPath(win.feedback)))
 	// Clear single-leg handshakeFeedback if it aliased any leg.
-	c.handshakeFeedback = nil
+	c.coldState.handshakeFeedback = nil
 
 	var losers []HandshakeFeedback
 	for i, leg := range legs {
@@ -110,7 +110,7 @@ func waitForMultiLegGroup(
 		return true
 	case <-earlyAdvance:
 		return true
-	case <-connection.established:
+	case <-connection.cold.established:
 		return false
 	case <-connection.done:
 		return false
@@ -129,8 +129,8 @@ func (n *TunnelNetwork) sendMultiLegSYN(
 	leg MultiLegDial,
 ) error {
 	connection.mu.Lock()
-	if idx < len(connection.multiLegs) {
-		connection.multiLegs[idx].launched = true
+	if idx < len(connection.coldState.multiLegs) {
+		connection.coldState.multiLegs[idx].launched = true
 	}
 	connection.mu.Unlock()
 
@@ -156,8 +156,8 @@ func (n *TunnelNetwork) sendMultiLegSYN(
 	}
 	if sendErr != nil {
 		connection.mu.Lock()
-		if idx < len(connection.multiLegs) {
-			connection.multiLegs[idx].failed = true
+		if idx < len(connection.coldState.multiLegs) {
+			connection.coldState.multiLegs[idx].failed = true
 		}
 		connection.mu.Unlock()
 	}
@@ -195,16 +195,16 @@ func (n *TunnelNetwork) runMultiLegSchedule(
 			return
 		}
 		select {
-		case <-connection.established:
+		case <-connection.cold.established:
 			return
 		default:
 		}
 
 		if gIdx == 0 {
 			connection.mu.Lock()
-			if connection.syncSent.IsZero() {
-				connection.syncSent = time.Now()
-				connection.syncRetries = 1
+			if connection.coldState.syncSentNano == 0 {
+				connection.coldState.syncSentNano = n.now()
+				connection.coldState.syncRetries = 1
 			}
 			connection.mu.Unlock()
 			n.scheduleRetry(connection)
@@ -270,11 +270,11 @@ func (n *TunnelNetwork) dialMultiLeg(
 		return nil, err
 	}
 	connection := n.newConn(localID, 0, target, foundation.Identity{}, localPort, port, true)
-	connection.exclusivePort = exclusive
-	connection.standardConn = exclusive
-	connection.pinnedNetwork = pinnedNetwork
+	connection.cold.exclusivePort = exclusive
+	connection.cold.standardConn = exclusive
+	connection.cold.pinnedNetwork = pinnedNetwork
 	connection.setActiveNetwork(cmp.Or(pinnedNetwork, legs[0].Network, n.networkName))
-	connection.handshakeCtx = handshake
+	connection.cold.handshakeCtx = handshake
 	if err = n.register(connection); err != nil {
 		cancelMultiLegPlan(plan)
 		return nil, err
@@ -304,10 +304,10 @@ func (n *TunnelNetwork) dialMultiLeg(
 		entries[i] = multiLegEntry{network: leg.Network, feedback: leg.Feedback}
 	}
 	connection.mu.Lock()
-	connection.multiLegs = entries
+	connection.coldState.multiLegs = entries
 	connection.releaseSynchronizeLocked()
-	connection.synchronize = synWire
-	connection.synchronizeLease = synLease
+	connection.coldState.synchronize = synWire
+	connection.coldState.synchronizeLease = synLease
 	connection.mu.Unlock()
 
 	groups := groupMultiLegs(legs)
@@ -319,7 +319,7 @@ func (n *TunnelNetwork) dialMultiLeg(
 	var lastSendErr error
 	var schedWG sync.WaitGroup
 	// Retain synLease across the entire schedule goroutine tree so a SYN-ACK
-	// releasing connection.synchronizeLease cannot recycle synWire while a
+	// releasing connection.coldState.synchronizeLease cannot recycle synWire while a
 	// delayed leg is still copying it in sendMultiLegSYN.
 	synLease.retain()
 	schedWG.Add(1)
@@ -329,7 +329,7 @@ func (n *TunnelNetwork) dialMultiLeg(
 	)
 
 	select {
-	case <-connection.established:
+	case <-connection.cold.established:
 	case <-connection.done:
 	case <-connection.peerClosed:
 	case <-handshake.Done():
@@ -341,12 +341,12 @@ func (n *TunnelNetwork) dialMultiLeg(
 
 	connection.mu.Lock()
 	unanswered := connection.remoteID == 0
-	retriesExhausted := connection.handshakeFailed
+	retriesExhausted := connection.coldState.handshakeFailed
 	reset := connection.reset
-	peerTimedOut := !reset && unanswered && (retriesExhausted || connection.syncRetries >= silentHandshakeEvidenceRetries ||
+	peerTimedOut := !reset && unanswered && (retriesExhausted || connection.coldState.syncRetries >= silentHandshakeEvidenceRetries ||
 		(errors.Is(handshake.Err(), context.DeadlineExceeded) && parentCtx.Err() == nil))
 	if peerTimedOut {
-		connection.handshakeFailed = true
+		connection.coldState.handshakeFailed = true
 	}
 	connection.mu.Unlock()
 

@@ -230,11 +230,71 @@ func TestTunnelKDFMatchesStandardHKDF(t *testing.T) {
 	}
 }
 
+func TestShortBuildRecordZeroAllocAndStdlibECDHCompatibility(t *testing.T) {
+	hopPrivateBytes := bytes.Repeat([]byte{0x2b}, 32)
+	hopPrivate, err := ecdh.X25519().NewPrivateKey(hopPrivateBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hopStatic := hopPrivate.PublicKey().Bytes()
+	local := sha256.Sum256([]byte("compat-hop"))
+	plaintext := make([]byte, ShortBuildRequestPlainSize)
+	binary.BigEndian.PutUint32(plaintext[0:4], 11)
+	binary.BigEndian.PutUint32(plaintext[4:8], 12)
+	binary.BigEndian.PutUint32(plaintext[48:52], shortBuildLifetime)
+	binary.BigEndian.PutUint32(plaintext[52:56], 13)
+
+	ephemeralBytes := bytes.Repeat([]byte{0x6c}, 32)
+	ephemeralStd, err := ecdh.X25519().NewPrivateKey(ephemeralBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record := make([]byte, ShortBuildRecordSize)
+	creatorKeys, err := encryptShortBuildRequest(record, local, hopStatic, plaintext, bytes.NewReader(ephemeralBytes))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(record[shortBuildPeerSize:shortBuildCipherOffset], ephemeralStd.PublicKey().Bytes()) {
+		t.Fatal("ephemeral public key does not match crypto/ecdh X25519")
+	}
+	dst := make([]byte, ShortBuildRequestPlainSize)
+	decrypted, hopKeys, err := DecryptShortBuildRequest(dst, record, local, hopPrivateBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(decrypted, plaintext) || creatorKeys != hopKeys {
+		t.Fatal("round-trip mismatch against crypto/ecdh X25519 key")
+	}
+
+	if allocs := testing.AllocsPerRun(50, func() {
+		if _, encErr := EncryptShortBuildRequest(record, local, hopStatic, plaintext); encErr != nil {
+			t.Fatal(encErr)
+		}
+	}); allocs != 0 {
+		t.Fatalf("EncryptShortBuildRequest allocs = %v, want 0", allocs)
+	}
+	if allocs := testing.AllocsPerRun(50, func() {
+		if _, _, decErr := DecryptShortBuildRequest(dst, record, local, hopPrivateBytes); decErr != nil {
+			t.Fatal(decErr)
+		}
+	}); allocs != 0 {
+		t.Fatalf("DecryptShortBuildRequest allocs = %v, want 0", allocs)
+	}
+	if allocs := testing.AllocsPerRun(50, func() {
+		if xErr := TransformShortBuildRecord(record, record, creatorKeys.ReplyKey, 2); xErr != nil {
+			t.Fatal(xErr)
+		}
+	}); allocs != 0 {
+		t.Fatalf("TransformShortBuildRecord allocs = %v, want 0", allocs)
+	}
+}
+
 func BenchmarkShortBuildRequestEncrypt(b *testing.B) {
 	private, err := ecdh.X25519().GenerateKey(bytes.NewReader(bytes.Repeat([]byte{0x41}, 32)))
 	if err != nil {
 		b.Fatal(err)
 	}
+	hopStatic := private.PublicKey().Bytes()
 	local := sha256.Sum256([]byte("benchmark-hop"))
 	plaintext := make([]byte, ShortBuildRequestPlainSize)
 	binary.BigEndian.PutUint32(plaintext[48:52], 600)
@@ -242,7 +302,7 @@ func BenchmarkShortBuildRequestEncrypt(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
-		if _, err = EncryptShortBuildRequest(record, local, private.PublicKey().Bytes(), plaintext); err != nil {
+		if _, err = EncryptShortBuildRequest(record, local, hopStatic, plaintext); err != nil {
 			b.Fatal(err)
 		}
 	}

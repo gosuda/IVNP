@@ -37,6 +37,9 @@ func MarshalDatabaseStore(key foundation.Hash, typeID i2np.StoreType, data []byt
 	if length > i2np.I2PDMaxPayload {
 		return nil, ErrInvalidDatabaseStore
 	}
+	if key == (foundation.Hash{}) {
+		return nil, i2np.ErrMalformed
+	}
 	payload := make([]byte, length)
 	copy(payload, key[:])
 	payload[32] = byte(typeID)
@@ -53,9 +56,6 @@ func MarshalDatabaseStore(key foundation.Hash, typeID i2np.StoreType, data []byt
 		off += 2
 	}
 	copy(payload[off:], data)
-	if _, err := i2np.ParseDatabaseStore(payload); err != nil {
-		return nil, err
-	}
 	return payload, nil
 }
 
@@ -68,26 +68,23 @@ type routerInfoCompressorEntry struct {
 	buffer bytes.Buffer
 }
 
-// CompressRouterInfo returns the deterministic gzip representation used in
-// RouterInfo stores. The explicit header avoids publication-generation drift.
-func CompressRouterInfo(raw []byte) ([]byte, error) {
-	if len(raw) == 0 || len(raw) > i2np.MaxRouterInfoBytes {
-		return nil, ErrInvalidDatabaseStore
-	}
+func acquireRouterInfoCompressor() (*routerInfoCompressorEntry, error) {
 	entry, ok := routerInfoCompressorPool.Get().(*routerInfoCompressorEntry)
 	if !ok || entry == nil {
 		entry = new(routerInfoCompressorEntry)
 		var err error
-		entry.writer, err = gzip.NewWriterLevel(&entry.buffer, gzip.BestCompression)
+		entry.writer, err = gzip.NewWriterLevel(&entry.buffer, gzip.DefaultCompression)
 		if err != nil {
 			return nil, err
 		}
-	} else {
-		entry.buffer.Reset()
-		entry.writer.Reset(&entry.buffer)
+		return entry, nil
 	}
-	defer routerInfoCompressorPool.Put(entry)
+	entry.buffer.Reset()
+	entry.writer.Reset(&entry.buffer)
+	return entry, nil
+}
 
+func compressRouterInfoInto(entry *routerInfoCompressorEntry, raw []byte) ([]byte, error) {
 	entry.writer.Header.ModTime = time.Unix(0, 0)
 	entry.writer.Header.OS = 255
 	_, err := entry.writer.Write(raw)
@@ -95,8 +92,51 @@ func CompressRouterInfo(raw []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if entry.buffer.Len() == 0 || entry.buffer.Len() > 0xffff {
+	compressed := entry.buffer.Bytes()
+	if len(compressed) == 0 || len(compressed) > 0xffff {
 		return nil, ErrInvalidDatabaseStore
 	}
-	return bytes.Clone(entry.buffer.Bytes()), nil
+	return compressed, nil
+}
+
+// CompressRouterInfo returns the deterministic gzip representation used in
+// RouterInfo stores. The explicit header avoids publication-generation drift.
+func CompressRouterInfo(raw []byte) ([]byte, error) {
+	if len(raw) == 0 || len(raw) > i2np.MaxRouterInfoBytes {
+		return nil, ErrInvalidDatabaseStore
+	}
+	entry, err := acquireRouterInfoCompressor()
+	if err != nil {
+		return nil, err
+	}
+	defer routerInfoCompressorPool.Put(entry)
+
+	compressed, err := compressRouterInfoInto(entry, raw)
+	if err != nil {
+		return nil, err
+	}
+	return bytes.Clone(compressed), nil
+}
+
+// CompressRouterInfoTo writes the deterministic gzip representation of raw into
+// caller-provided dst without dynamically growing dst.
+func CompressRouterInfoTo(dst, raw []byte) ([]byte, error) {
+	if len(raw) == 0 || len(raw) > i2np.MaxRouterInfoBytes {
+		return nil, ErrInvalidDatabaseStore
+	}
+	entry, err := acquireRouterInfoCompressor()
+	if err != nil {
+		return nil, err
+	}
+	defer routerInfoCompressorPool.Put(entry)
+
+	compressed, err := compressRouterInfoInto(entry, raw)
+	if err != nil {
+		return nil, err
+	}
+	if len(dst) < len(compressed) {
+		return nil, foundation.ErrDestinationSmall
+	}
+	n := copy(dst, compressed)
+	return dst[:n], nil
 }

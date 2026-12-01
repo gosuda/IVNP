@@ -2,12 +2,15 @@ package router
 
 import (
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
 	"crypto/ecdh"
 	"encoding/binary"
 	"errors"
 	"io"
 	"net"
 	"net/netip"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -18,23 +21,43 @@ import (
 	dataplanessu2 "gosuda.org/ivnp/dataplane/internal/transport/ssu2"
 	"gosuda.org/ivnp/dataplane/internal/transport/veil"
 	dataplanevquic "gosuda.org/ivnp/dataplane/internal/transport/vquic"
+	"gosuda.org/ivnp/internal/parallelism"
 	"gosuda.org/ivnp/internal/pool"
 )
 
 const (
-	sharedTCPPeekTimeout        = 5 * time.Second
-	sharedTCPMaxClassifyWorkers = 128
-	sharedTCPAcceptQueue        = 128
-	sharedTCPMaxClientHelloRec  = 16384
-	sharedUDPRouteQueue         = 2048
-	sharedUDPMaxVQUICCIDs       = 8192
-	sharedUDPCIDShards          = 16
-	sharedUDPMaxCIDPerShard     = sharedUDPMaxVQUICCIDs / sharedUDPCIDShards
-	sharedUDPBatchSize          = 32
-	sharedUDPSSU2Hints          = 256
-	sharedUDPVQUICCIDTTL        = 15 * time.Minute
-	sharedUDPMaxPacketBytes     = 4096
+	sharedTCPPeekTimeout             = 5 * time.Second
+	sharedTCPMaxClassifyWorkers      = 128
+	sharedTCPAcceptQueue             = 128
+	sharedTCPMaxClientHelloRec       = 16384
+	sharedUDPRouteQueue              = 2048
+	sharedUDPVQUICInitQueue          = 256
+	sharedUDPMaxVQUICCIDs            = 8192
+	sharedUDPCIDShards               = 16
+	sharedUDPMaxCIDPerShard          = sharedUDPMaxVQUICCIDs / sharedUDPCIDShards
+	sharedUDPBatchSize               = 32
+	sharedUDPSSU2Hints               = 256
+	sharedUDPVQUICCIDTTL             = 15 * time.Minute
+	sharedUDPVQUICCIDRefreshInterval = 30 * time.Second
+	sharedUDPMaxPacketBytes          = 4096
+
+	// routerMonoOffset (~146 years in ns) keeps epoch-relative monotonic
+	// timestamps strictly positive so 0 remains a safe "unset" sentinel across
+	// real, synctest, and post-1970 synthetic test clocks.
+	routerMonoOffset = int64(1 << 62)
 )
+
+var routerMonoEpoch = time.Now()
+
+func monoTimeNano(t, epoch time.Time) int64 {
+	if t.IsZero() {
+		return 0
+	}
+	if epoch.IsZero() {
+		epoch = routerMonoEpoch
+	}
+	return int64(t.Sub(epoch)) + routerMonoOffset
+}
 
 var (
 	errSharedStreamProtocol = errors.New("router: invalid shared stream protocol")
@@ -254,6 +277,22 @@ func (m *SharedPortMux) detachUDPBinding(key string, binding *sharedUDPBinding) 
 	m.mu.Unlock()
 }
 
+// UnregisterVQUICCID removes cid from all shared UDP bindings on m.
+func (m *SharedPortMux) UnregisterVQUICCID(cid [dataplanevquic.ConnIDLen]byte) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	bindings := make([]*sharedUDPBinding, 0, len(m.udps))
+	for _, b := range m.udps {
+		bindings = append(bindings, b)
+	}
+	m.mu.Unlock()
+	for _, b := range bindings {
+		b.unregisterVQUICCID(cid, nil)
+	}
+}
+
 func sharedBindKey(family string, endpoint Endpoint, shareGroup string) (string, bool) {
 	host, portStr, err := net.SplitHostPort(strings.TrimSpace(endpoint.Address))
 	if err != nil {
@@ -426,6 +465,13 @@ func preferFallback(candFallback bool, candPriority int, candNetID uint8, curFal
 	return candNetID < curNetID
 }
 
+func (b *sharedStreamBinding) snapshotRoutes(buf []*sharedStreamListener) []*sharedStreamListener {
+	b.mu.RLock()
+	routes := append(buf[:0], b.routes...)
+	b.mu.RUnlock()
+	return routes
+}
+
 func (b *sharedStreamBinding) matchTLSClientHello(payload, fullRecord []byte) *sharedStreamListener {
 	parsedCH, parseErr := veil.ParseClientHello(payload)
 	canAuthVTLS := parseErr == nil &&
@@ -438,36 +484,24 @@ func (b *sharedStreamBinding) matchTLSClientHello(payload, fullRecord []byte) *s
 		copy(token[:], parsedCH.LegacySessionID)
 	}
 
-	b.mu.RLock()
-	defer b.mu.RUnlock()
+	var stackRoutes [16]*sharedStreamListener
+	routes := b.snapshotRoutes(stackRoutes[:0])
 
 	var fallbackRoute *sharedStreamListener
 	if canAuthVTLS {
-		for _, route := range b.routes {
+		for _, route := range routes {
 			if route.protocol != StreamProtocolVTLS {
 				continue
 			}
 			if fallbackRoute == nil || preferFallback(route.fallback, route.fallbackPriority, route.networkID, fallbackRoute.fallback, fallbackRoute.fallbackPriority, fallbackRoute.networkID) {
 				fallbackRoute = route
 			}
-			if route.staticKey == nil {
-				continue
-			}
-			claims, authKey, err := veil.OpenAuthToken(
-				route.staticKey,
-				parsedCH.KeyShareX25519[:],
-				parsedCH.Random[:],
-				[]byte(parsedCH.SNI),
-				veil.LabelVTLSAuth,
-				token,
-			)
-			clear(authKey[:])
-			if err == nil && claims.Version == veil.ProtocolVersion && claims.NetworkID == route.networkID && claims.ShortID == route.shortID {
+			if route.openVTLSAuthToken(parsedCH.KeyShareX25519[:], parsedCH.Random[:], []byte(parsedCH.SNI), token) {
 				return route
 			}
 		}
 	} else {
-		for _, route := range b.routes {
+		for _, route := range routes {
 			if route.protocol != StreamProtocolVTLS {
 				continue
 			}
@@ -480,11 +514,11 @@ func (b *sharedStreamBinding) matchTLSClientHello(payload, fullRecord []byte) *s
 	// Guard against the ~1e-7 case where random NTCP2 AES-CBC ciphertext begins with 0x16 0x03 (0x01|0x03).
 	if len(fullRecord) >= ntcp2.SessionRequestCiphertextLen {
 		hdr64 := fullRecord[:ntcp2.SessionRequestCiphertextLen]
-		for _, route := range b.routes {
+		for _, route := range routes {
 			if route.protocol != StreamProtocolNTCP2 {
 				continue
 			}
-			if ntcp2.ProbeSessionRequestHeader(hdr64, route.staticPrivate, route.routerHash, route.staticIV, route.networkID) {
+			if route.probeNTCP2Header(hdr64) {
 				return route
 			}
 		}
@@ -493,14 +527,14 @@ func (b *sharedStreamBinding) matchTLSClientHello(payload, fullRecord []byte) *s
 }
 
 func (b *sharedStreamBinding) matchNTCP2OrFallback(hdr64 []byte) *sharedStreamListener {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
+	var stackRoutes [16]*sharedStreamListener
+	routes := b.snapshotRoutes(stackRoutes[:0])
 
 	var fallbackRoute *sharedStreamListener
-	for _, route := range b.routes {
+	for _, route := range routes {
 		switch route.protocol {
 		case StreamProtocolNTCP2:
-			if ntcp2.ProbeSessionRequestHeader(hdr64, route.staticPrivate, route.routerHash, route.staticIV, route.networkID) {
+			if route.probeNTCP2Header(hdr64) {
 				return route
 			}
 		case StreamProtocolVTLS:
@@ -515,13 +549,22 @@ func (b *sharedStreamBinding) matchNTCP2OrFallback(hdr64 []byte) *sharedStreamLi
 type sharedStreamListener struct {
 	protocol         StreamProtocolKind
 	networkID        uint8
-	staticPrivate    []byte
-	staticKey        *ecdh.PrivateKey
-	routerHash       []byte
-	staticIV         []byte
-	shortID          [veil.ShortIDSize]byte
 	fallback         bool
 	fallbackPriority int
+
+	keyMu sync.RWMutex
+	// +checklocks:keyMu
+	staticPrivate []byte
+	// +checklocks:keyMu
+	staticKey *ecdh.PrivateKey
+	// +checklocks:keyMu
+	aesBlock cipher.Block
+	// +checklocks:keyMu
+	routerHash []byte
+	// +checklocks:keyMu
+	staticIV []byte
+	// +checklocks:keyMu
+	shortID [veil.ShortIDSize]byte
 
 	binding *sharedStreamBinding
 	addr    net.Addr
@@ -539,6 +582,33 @@ type sharedStreamListener struct {
 	acceptErr error
 }
 
+func (l *sharedStreamListener) openVTLSAuthToken(ephemeralPub, random, sni []byte, token [veil.AuthTokenSize]byte) bool {
+	l.keyMu.RLock()
+	defer l.keyMu.RUnlock()
+	if l.staticKey == nil {
+		return false
+	}
+	claims, authKey, err := veil.OpenAuthToken(
+		l.staticKey,
+		ephemeralPub,
+		random,
+		sni,
+		veil.LabelVTLSAuth,
+		token,
+	)
+	clear(authKey[:])
+	return err == nil && claims.Version == veil.ProtocolVersion && claims.NetworkID == l.networkID && claims.ShortID == l.shortID
+}
+
+func (l *sharedStreamListener) probeNTCP2Header(hdr64 []byte) bool {
+	l.keyMu.RLock()
+	defer l.keyMu.RUnlock()
+	if l.staticKey == nil || l.aesBlock == nil {
+		return false
+	}
+	return ntcp2.ProbeSessionRequestHeaderWithKey(hdr64, l.staticKey, l.aesBlock, l.staticIV, l.networkID)
+}
+
 func newSharedStreamListener(route StreamPortRoute) (*sharedStreamListener, error) {
 	if route.Protocol != StreamProtocolNTCP2 && route.Protocol != StreamProtocolVTLS {
 		return nil, errSharedStreamProtocol
@@ -547,24 +617,29 @@ func newSharedStreamListener(route StreamPortRoute) (*sharedStreamListener, erro
 		return nil, errSharedStreamKey
 	}
 	privCopy := append([]byte(nil), route.StaticPrivate...)
-	var staticKey *ecdh.PrivateKey
-	if route.Protocol == StreamProtocolVTLS {
-		var err error
-		staticKey, err = ecdh.X25519().NewPrivateKey(privCopy)
+	staticKey, err := ecdh.X25519().NewPrivateKey(privCopy)
+	if err != nil {
+		clear(privCopy)
+		return nil, err
+	}
+	var aesBlock cipher.Block
+	if route.Protocol == StreamProtocolNTCP2 {
+		if len(route.RouterHash) != 32 || len(route.StaticIV) != 16 {
+			clear(privCopy)
+			return nil, errSharedNTCP2Identity
+		}
+		aesBlock, err = aes.NewCipher(route.RouterHash)
 		if err != nil {
 			clear(privCopy)
 			return nil, err
 		}
-	}
-	if route.Protocol == StreamProtocolNTCP2 && (len(route.RouterHash) != 32 || len(route.StaticIV) != 16) {
-		clear(privCopy)
-		return nil, errSharedNTCP2Identity
 	}
 	return &sharedStreamListener{
 		protocol:         route.Protocol,
 		networkID:        route.NetworkID,
 		staticPrivate:    privCopy,
 		staticKey:        staticKey,
+		aesBlock:         aesBlock,
 		routerHash:       append([]byte(nil), route.RouterHash...),
 		staticIV:         append([]byte(nil), route.StaticIV...),
 		shortID:          route.ShortID,
@@ -668,11 +743,14 @@ done:
 }
 
 func (l *sharedStreamListener) wipeSensitive() {
+	l.keyMu.Lock()
 	clear(l.staticPrivate)
 	l.staticKey = nil
+	l.aesBlock = nil
 	clear(l.routerHash)
 	clear(l.staticIV)
 	clear(l.shortID[:])
+	l.keyMu.Unlock()
 }
 
 type prefixedConn struct {
@@ -726,13 +804,14 @@ type sharedUDPPacket struct {
 
 type vquicCIDEntry struct {
 	route    *sharedUDPSocket
-	lastUsed int64 // UnixNano
+	lastUsed atomic.Int64 // monotonic nanos relative to binding.epoch
 }
 
 type vquicCIDShard struct {
-	mu sync.RWMutex
 	// +checklocks:mu
-	entries map[[dataplanevquic.ConnIDLen]byte]vquicCIDEntry
+	entries map[[dataplanevquic.ConnIDLen]byte]*vquicCIDEntry
+	mu      sync.RWMutex
+	_       [parallelism.CacheLineSize - 32]byte
 }
 
 type sharedUDPRouteSnapshot struct {
@@ -740,32 +819,77 @@ type sharedUDPRouteSnapshot struct {
 	ssu2  []*sharedUDPSocket
 }
 
+// ssu2RouteHint is pointer-free (noscan) and maps a remote endpoint to an
+// index into sharedUDPRouteSnapshot.ssu2.
 type ssu2RouteHint struct {
-	remote netip.AddrPort
-	route  *sharedUDPSocket
+	addr     [16]byte
+	port     uint16
+	routeIdx uint16
+	family   uint8 // 0=empty, 4=IPv4, 6=IPv6
+}
+
+type ssu2HintTable [sharedUDPSSU2Hints]ssu2RouteHint
+
+func makeSSU2RouteHint(remote netip.AddrPort, routeIdx uint16) ssu2RouteHint {
+	if !remote.IsValid() {
+		return ssu2RouteHint{}
+	}
+	addr := remote.Addr()
+	hint := ssu2RouteHint{
+		port:     remote.Port(),
+		routeIdx: routeIdx,
+	}
+	if addr.Is4() {
+		a4 := addr.As4()
+		copy(hint.addr[:4], a4[:])
+		hint.family = 4
+		return hint
+	}
+	hint.addr = addr.As16()
+	hint.family = 6
+	return hint
+}
+
+func (h ssu2RouteHint) matches(remote netip.AddrPort) bool {
+	if h.family == 0 || h.port != remote.Port() || !remote.IsValid() {
+		return false
+	}
+	addr := remote.Addr()
+	if h.family == 4 {
+		return addr.Is4() && [4]byte(h.addr[:4]) == addr.As4()
+	}
+	return h.family == 6 && addr.Is6() && h.addr == addr.As16()
 }
 
 type sharedUDPBinding struct {
-	mux       *SharedPortMux
-	key       string
-	raw       UDPSocket
-	batchConn *dataplanessu2.UDPBatchConn
-
-	closedFlag atomic.Bool
+	mux        *SharedPortMux
+	key        string
+	raw        UDPSocket
+	batchConn  *dataplanessu2.UDPBatchConn
+	epoch      time.Time
+	now        func() time.Time // optional clock seam for tests; nil uses time.Now
 	routesSnap atomic.Pointer[sharedUDPRouteSnapshot]
-
-	mu sync.RWMutex
-	// +checklocks:mu
-	closed bool
 	// +checklocks:mu
 	vquicRoutes []*sharedUDPSocket
 	// +checklocks:mu
 	ssu2Routes []*sharedUDPSocket
+	// ssu2Hints is owned exclusively by the single readLoop goroutine and
+	// lazily allocated only when len(snap.ssu2) > 1.
+	ssu2Hints *ssu2HintTable
+
+	vquicInitMu sync.RWMutex
+	// +checklocks:vquicInitMu
+	vquicInitCh chan sharedUDPPacket
+	// +checklocks:vquicInitMu
+	vquicInitClosed bool
+	vquicInitWG     sync.WaitGroup
+
+	mu         sync.RWMutex
+	closedFlag atomic.Bool
+	// +checklocks:mu
+	closed bool
 
 	vquicShards [sharedUDPCIDShards]vquicCIDShard
-
-	// ssu2Hints is owned exclusively by the single readLoop goroutine.
-	ssu2Hints [sharedUDPSSU2Hints]ssu2RouteHint
 }
 
 func newSharedUDPBinding(mux *SharedPortMux, key string, raw UDPSocket) *sharedUDPBinding {
@@ -775,12 +899,23 @@ func newSharedUDPBinding(mux *SharedPortMux, key string, raw UDPSocket) *sharedU
 		key:       key,
 		raw:       raw,
 		batchConn: batchConn,
+		epoch:     time.Now(),
 	}
 	for i := range b.vquicShards {
-		b.vquicShards[i].entries = make(map[[dataplanevquic.ConnIDLen]byte]vquicCIDEntry)
+		b.vquicShards[i].entries = make(map[[dataplanevquic.ConnIDLen]byte]*vquicCIDEntry)
 	}
 	b.routesSnap.Store(&sharedUDPRouteSnapshot{})
 	return b
+}
+
+func (b *sharedUDPBinding) nowMonoNano() int64 {
+	var now time.Time
+	if b.now != nil {
+		now = b.now()
+	} else {
+		now = time.Now()
+	}
+	return monoTimeNano(now, b.epoch)
 }
 
 // +checklocks:b.mu
@@ -789,6 +924,90 @@ func (b *sharedUDPBinding) publishRoutesLocked() {
 		vquic: slices.Clone(b.vquicRoutes),
 		ssu2:  slices.Clone(b.ssu2Routes),
 	})
+}
+
+func (b *sharedUDPBinding) ensureVQUICInitWorkers() {
+	b.vquicInitMu.Lock()
+	if b.vquicInitClosed || b.vquicInitCh != nil {
+		b.vquicInitMu.Unlock()
+		return
+	}
+	ch := make(chan sharedUDPPacket, sharedUDPVQUICInitQueue)
+	b.vquicInitCh = ch
+	workers := min(4, max(1, runtime.GOMAXPROCS(0)))
+	b.vquicInitWG.Add(workers)
+	for range workers {
+		go b.vquicInitWorker(ch)
+	}
+	b.vquicInitMu.Unlock()
+}
+
+func (b *sharedUDPBinding) closeVQUICInitWorkers() {
+	b.vquicInitMu.Lock()
+	if b.vquicInitClosed {
+		b.vquicInitMu.Unlock()
+		return
+	}
+	b.vquicInitClosed = true
+	ch := b.vquicInitCh
+	if ch != nil {
+		close(ch)
+	}
+	b.vquicInitMu.Unlock()
+	if ch != nil {
+		b.vquicInitWG.Wait()
+	}
+}
+
+func (b *sharedUDPBinding) vquicInitWorker(ch <-chan sharedUDPPacket) {
+	defer b.vquicInitWG.Done()
+	for pkt := range ch {
+		if b.closedFlag.Load() {
+			pkt.lease.Release()
+			continue
+		}
+		data, ok := pkt.lease.Bytes(pkt.n)
+		if !ok {
+			pkt.lease.Release()
+			continue
+		}
+		target := b.matchVQUICInitial(data)
+		if target == nil || target.closedFlag.Load() {
+			pkt.lease.Release()
+			continue
+		}
+		target.deliverLease(pkt.lease, pkt.n, pkt.remote)
+	}
+}
+
+func (b *sharedUDPBinding) enqueueVQUICInitial(pkt []byte, remote netip.AddrPort) {
+	if b.closedFlag.Load() {
+		return
+	}
+	lease, ok := pool.AcquireLease(len(pkt))
+	if !ok {
+		return
+	}
+	dst, ok := lease.Bytes(len(pkt))
+	if !ok {
+		lease.Release()
+		return
+	}
+	copy(dst, pkt)
+
+	b.vquicInitMu.RLock()
+	if b.vquicInitClosed || b.vquicInitCh == nil {
+		b.vquicInitMu.RUnlock()
+		lease.Release()
+		return
+	}
+	select {
+	case b.vquicInitCh <- sharedUDPPacket{lease: lease, n: len(pkt), remote: remote}:
+		b.vquicInitMu.RUnlock()
+	default:
+		b.vquicInitMu.RUnlock()
+		lease.Release()
+	}
 }
 
 func (b *sharedUDPBinding) addRoute(route *sharedUDPSocket) bool {
@@ -802,6 +1021,9 @@ func (b *sharedUDPBinding) addRoute(route *sharedUDPSocket) bool {
 	switch route.protocol {
 	case UDPProtocolVQUIC:
 		b.vquicRoutes = append(b.vquicRoutes, route)
+		if len(b.vquicRoutes) > 1 {
+			b.ensureVQUICInitWorkers()
+		}
 	case UDPProtocolSSU2:
 		b.ssu2Routes = append(b.ssu2Routes, route)
 	}
@@ -846,6 +1068,34 @@ func (b *sharedUDPBinding) removeRoute(route *sharedUDPSocket) {
 		} else {
 			_ = b.raw.Close()
 		}
+		b.closeVQUICInitWorkers()
+	}
+}
+
+// +checklocks:shard.mu
+func (shard *vquicCIDShard) evictForInsertLocked(nowNano int64) {
+	cutoff := nowNano - sharedUDPVQUICCIDTTL.Nanoseconds()
+	for k, entry := range shard.entries {
+		if entry.lastUsed.Load() < cutoff {
+			delete(shard.entries, k)
+		}
+	}
+	if len(shard.entries) < sharedUDPMaxCIDPerShard {
+		return
+	}
+	var oldestKey [dataplanevquic.ConnIDLen]byte
+	var oldestTime int64
+	first := true
+	for k, entry := range shard.entries {
+		used := entry.lastUsed.Load()
+		if first || used < oldestTime {
+			oldestKey = k
+			oldestTime = used
+			first = false
+		}
+	}
+	if !first {
+		delete(shard.entries, oldestKey)
 	}
 }
 
@@ -853,37 +1103,36 @@ func (b *sharedUDPBinding) registerVQUICCID(cid [dataplanevquic.ConnIDLen]byte, 
 	if route == nil || b.closedFlag.Load() || route.closedFlag.Load() {
 		return
 	}
-	nowNano := time.Now().UnixNano()
+	nowNano := b.nowMonoNano()
 	shard := &b.vquicShards[cid[0]&(sharedUDPCIDShards-1)]
 	shard.mu.Lock()
 	defer shard.mu.Unlock()
 	if b.closedFlag.Load() || route.closedFlag.Load() {
 		return
 	}
-	if _, exists := shard.entries[cid]; !exists && len(shard.entries) >= sharedUDPMaxCIDPerShard {
-		cutoff := nowNano - sharedUDPVQUICCIDTTL.Nanoseconds()
-		for k, entry := range shard.entries {
-			if entry.lastUsed < cutoff {
-				delete(shard.entries, k)
-			}
+	if existing, exists := shard.entries[cid]; exists {
+		if existing.route == route {
+			existing.lastUsed.Store(nowNano)
+			return
 		}
-		if len(shard.entries) >= sharedUDPMaxCIDPerShard {
-			var oldestKey [dataplanevquic.ConnIDLen]byte
-			var oldestTime int64
-			first := true
-			for k, entry := range shard.entries {
-				if first || entry.lastUsed < oldestTime {
-					oldestKey = k
-					oldestTime = entry.lastUsed
-					first = false
-				}
-			}
-			if !first {
-				delete(shard.entries, oldestKey)
-			}
-		}
+	} else if len(shard.entries) >= sharedUDPMaxCIDPerShard {
+		shard.evictForInsertLocked(nowNano)
 	}
-	shard.entries[cid] = vquicCIDEntry{route: route, lastUsed: nowNano}
+	entry := &vquicCIDEntry{route: route}
+	entry.lastUsed.Store(nowNano)
+	shard.entries[cid] = entry
+}
+
+func (b *sharedUDPBinding) unregisterVQUICCID(cid [dataplanevquic.ConnIDLen]byte, route *sharedUDPSocket) {
+	if b == nil {
+		return
+	}
+	shard := &b.vquicShards[cid[0]&(sharedUDPCIDShards-1)]
+	shard.mu.Lock()
+	if entry, ok := shard.entries[cid]; ok && (route == nil || entry.route == route) {
+		delete(shard.entries, cid)
+	}
+	shard.mu.Unlock()
 }
 
 func (b *sharedUDPBinding) lookupVQUICCID(cid [dataplanevquic.ConnIDLen]byte) *sharedUDPSocket {
@@ -893,6 +1142,21 @@ func (b *sharedUDPBinding) lookupVQUICCID(cid [dataplanevquic.ConnIDLen]byte) *s
 	shard.mu.RUnlock()
 	if !ok {
 		return nil
+	}
+	return entry.route
+}
+
+func (b *sharedUDPBinding) lookupVQUICCIDRefresh(cid [dataplanevquic.ConnIDLen]byte) *sharedUDPSocket {
+	shard := &b.vquicShards[cid[0]&(sharedUDPCIDShards-1)]
+	shard.mu.RLock()
+	entry, ok := shard.entries[cid]
+	shard.mu.RUnlock()
+	if !ok {
+		return nil
+	}
+	nowNano := b.nowMonoNano()
+	if prev := entry.lastUsed.Load(); nowNano-prev >= int64(sharedUDPVQUICCIDRefreshInterval) {
+		entry.lastUsed.CompareAndSwap(prev, nowNano)
 	}
 	return entry.route
 }
@@ -937,7 +1201,11 @@ func (b *sharedUDPBinding) readBatchLoop(batch *dataplanessu2.Batch) {
 }
 
 func (b *sharedUDPBinding) deliverDatagram(pkt []byte, remote netip.AddrPort) {
-	target := b.dispatchDatagram(pkt, remote)
+	target, asyncVQUICInit := b.dispatchDatagram(pkt, remote)
+	if asyncVQUICInit {
+		b.enqueueVQUICInitial(pkt, remote)
+		return
+	}
 	if target == nil || target.closedFlag.Load() {
 		return
 	}
@@ -951,15 +1219,7 @@ func (b *sharedUDPBinding) deliverDatagram(pkt []byte, remote netip.AddrPort) {
 		return
 	}
 	copy(dst, pkt)
-	if fn := target.directDeliver.Load(); fn != nil {
-		(*fn)(lease, len(pkt), remote)
-		return
-	}
-	target.enqueue(sharedUDPPacket{
-		lease:  lease,
-		n:      len(pkt),
-		remote: remote,
-	})
+	target.deliverLease(lease, len(pkt), remote)
 }
 
 func (b *sharedUDPBinding) failAllRoutes(err error) {
@@ -981,6 +1241,7 @@ func (b *sharedUDPBinding) failAllRoutes(err error) {
 	b.mu.Unlock()
 
 	b.mux.detachUDPBinding(b.key, b)
+	b.closeVQUICInitWorkers()
 	for _, route := range routes {
 		route.failRead(err)
 	}
@@ -999,54 +1260,82 @@ func ssu2HintIndex(remote netip.AddrPort) int {
 	return int(h & (sharedUDPSSU2Hints - 1))
 }
 
-func (b *sharedUDPBinding) dispatchDatagram(pkt []byte, remote netip.AddrPort) *sharedUDPSocket {
-	// 1. O(1) VQUIC 1-RTT Short Header dispatch by 8-byte DCID.
-	if len(pkt) >= 1+dataplanevquic.ConnIDLen+1+16 && pkt[0]&0xc0 == 0x40 {
-		var dcid [dataplanevquic.ConnIDLen]byte
-		copy(dcid[:], pkt[1:1+dataplanevquic.ConnIDLen])
-		if route := b.lookupVQUICCID(dcid); route != nil {
-			return route
-		}
+func (b *sharedUDPBinding) dispatchDatagram(pkt []byte, remote netip.AddrPort) (target *sharedUDPSocket, asyncVQUICInit bool) {
+	snap := b.routesSnap.Load()
+	if snap == nil {
+		return nil, false
 	}
 
-	// 2. VQUIC Long Header (Initial / Handshake).
-	if len(pkt) >= 24 && pkt[0]&0xc0 == 0xc0 {
-		if pktType, version, dcid, _, ok := dataplanevquic.PeekLongHeader(pkt); ok && version == dataplanevquic.QUICVersion1 {
-			if len(dcid) == dataplanevquic.ConnIDLen {
-				var dcidArr [dataplanevquic.ConnIDLen]byte
-				copy(dcidArr[:], dcid)
-				if route := b.lookupVQUICCID(dcidArr); route != nil {
-					return route
-				}
-			}
-			if pktType == dataplanevquic.PacketTypeInitial && len(pkt) >= dataplanevquic.MinInitialBytes {
-				if target := b.matchVQUICInitial(pkt); target != nil {
-					return target
-				}
-			}
+	if len(snap.vquic) > 0 {
+		if route, asyncInit := b.dispatchVQUICDatagram(snap.vquic, pkt); route != nil || asyncInit {
+			return route, asyncInit
 		}
 	}
 
 	// 3. SSU2 routes (lock-free atomic route snapshot).
-	snap := b.routesSnap.Load()
-	if snap == nil || len(snap.ssu2) == 0 {
-		return nil
+	if len(snap.ssu2) == 0 {
+		return nil, false
 	}
 	if len(snap.ssu2) == 1 {
 		// Single SSU2 route on this port: skip redundant pre-unmasking on the
 		// single readLoop goroutine; SSU2Manager.authLoop authenticates/drops
 		// packets in parallel.
-		return snap.ssu2[0]
+		return snap.ssu2[0], false
 	}
-	hintIdx := ssu2HintIndex(remote)
-	if hint := b.ssu2Hints[hintIdx]; hint.remote == remote && hint.route != nil && slices.Contains(snap.ssu2, hint.route) {
-		if hint.route.matchPacket != nil && hint.route.matchPacket(pkt, remote) {
-			return hint.route
+	return b.dispatchSSU2MultiRoute(snap.ssu2, pkt, remote), false
+}
+
+func (b *sharedUDPBinding) dispatchVQUICDatagram(vquicRoutes []*sharedUDPSocket, pkt []byte) (target *sharedUDPSocket, asyncVQUICInit bool) {
+	// 1. O(1) VQUIC 1-RTT Short Header dispatch by 8-byte DCID.
+	if len(pkt) >= 1+dataplanevquic.ConnIDLen+1+16 && pkt[0]&0xc0 == 0x40 {
+		var dcid [dataplanevquic.ConnIDLen]byte
+		copy(dcid[:], pkt[1:1+dataplanevquic.ConnIDLen])
+		if route := b.lookupVQUICCIDRefresh(dcid); route != nil {
+			return route, false
 		}
 	}
-	for _, route := range snap.ssu2 {
+
+	// 2. VQUIC Long Header (Initial / Handshake).
+	if len(pkt) < 24 || pkt[0]&0xc0 != 0xc0 {
+		return nil, false
+	}
+	pktType, version, dcid, _, ok := dataplanevquic.PeekLongHeader(pkt)
+	if !ok || version != dataplanevquic.QUICVersion1 {
+		return nil, false
+	}
+	if len(dcid) == dataplanevquic.ConnIDLen {
+		var dcidArr [dataplanevquic.ConnIDLen]byte
+		copy(dcidArr[:], dcid)
+		if route := b.lookupVQUICCID(dcidArr); route != nil {
+			return route, false
+		}
+	}
+	if pktType != dataplanevquic.PacketTypeInitial || len(pkt) < dataplanevquic.MinInitialBytes {
+		return nil, false
+	}
+	if len(vquicRoutes) == 1 {
+		// Single VQUIC route on this port: skip synchronous ProbeClientInitial
+		// and X25519 ECDH on readLoop; VQUICManager.authLoop authenticates in parallel.
+		return vquicRoutes[0], false
+	}
+	// Multiple VQUIC routes: offload Initial ECDH matching to bounded async workers.
+	return nil, true
+}
+
+func (b *sharedUDPBinding) dispatchSSU2MultiRoute(ssu2Routes []*sharedUDPSocket, pkt []byte, remote netip.AddrPort) *sharedUDPSocket {
+	if b.ssu2Hints == nil {
+		b.ssu2Hints = new(ssu2HintTable)
+	}
+	hintIdx := ssu2HintIndex(remote)
+	if hint := b.ssu2Hints[hintIdx]; hint.matches(remote) && int(hint.routeIdx) < len(ssu2Routes) {
+		route := ssu2Routes[hint.routeIdx]
 		if route.matchPacket != nil && route.matchPacket(pkt, remote) {
-			b.ssu2Hints[hintIdx] = ssu2RouteHint{remote: remote, route: route}
+			return route
+		}
+	}
+	for idx, route := range ssu2Routes {
+		if route.matchPacket != nil && route.matchPacket(pkt, remote) {
+			b.ssu2Hints[hintIdx] = makeSSU2RouteHint(remote, uint16(idx))
 			return route
 		}
 	}
@@ -1056,16 +1345,18 @@ func (b *sharedUDPBinding) dispatchDatagram(pkt []byte, remote netip.AddrPort) *
 func (b *sharedUDPBinding) matchVQUICInitial(pkt []byte) *sharedUDPSocket {
 	dcidArr, _, parsedCH, probed := dataplanevquic.ProbeClientInitial(pkt)
 
-	b.mu.RLock()
-	defer b.mu.RUnlock()
+	snap := b.routesSnap.Load()
+	if snap == nil || len(snap.vquic) == 0 {
+		return nil
+	}
 
 	var fallbackRoute *sharedUDPSocket
-	for _, route := range b.vquicRoutes {
+	for _, route := range snap.vquic {
 		if fallbackRoute == nil || preferFallback(route.fallback, route.fallbackPriority, route.networkID, fallbackRoute.fallback, fallbackRoute.fallbackPriority, fallbackRoute.networkID) {
 			fallbackRoute = route
 		}
 	}
-	if !probed || len(b.vquicRoutes) == 0 {
+	if !probed {
 		return fallbackRoute
 	}
 
@@ -1079,20 +1370,8 @@ func (b *sharedUDPBinding) matchVQUICInitial(pkt []byte) *sharedUDPSocket {
 	copy(aad, dcidArr[:])
 	copy(aad[dataplanevquic.ConnIDLen:], parsedCH.SNI)
 
-	for _, route := range b.vquicRoutes {
-		if route.staticKey == nil {
-			continue
-		}
-		claims, authKey, err := veil.OpenAuthToken(
-			route.staticKey,
-			parsedCH.KeyShareX25519[:],
-			dcidArr[:],
-			aad,
-			veil.LabelVQUICAuth,
-			parsedCH.Random,
-		)
-		clear(authKey[:])
-		if err == nil && claims.Version == veil.ProtocolVersion && claims.NetworkID == route.networkID && claims.ShortID == route.shortID {
+	for _, route := range snap.vquic {
+		if route.openVQUICAuthToken(parsedCH.KeyShareX25519[:], dcidArr[:], aad, parsedCH.Random) {
 			return route
 		}
 	}
@@ -1102,12 +1381,17 @@ func (b *sharedUDPBinding) matchVQUICInitial(pkt []byte) *sharedUDPSocket {
 type sharedUDPSocket struct {
 	protocol         UDPProtocolKind
 	networkID        uint8
-	staticPrivate    []byte
-	staticKey        *ecdh.PrivateKey
-	shortID          [veil.ShortIDSize]byte
 	matchPacket      func(packet []byte, remote netip.AddrPort) bool
 	fallback         bool
 	fallbackPriority int
+
+	keyMu sync.RWMutex
+	// +checklocks:keyMu
+	staticPrivate []byte
+	// +checklocks:keyMu
+	staticKey *ecdh.PrivateKey
+	// +checklocks:keyMu
+	shortID [veil.ShortIDSize]byte
 
 	binding *sharedUDPBinding
 	addr    net.Addr
@@ -1122,16 +1406,54 @@ type sharedUDPSocket struct {
 	// +checklocks:rxMu
 	rxClosed bool
 
-	readDeadlineNano atomic.Int64
-	deadlineWake     chan struct{}
+	readDeadline atomic.Pointer[time.Time]
+	deadlineWake chan struct{}
 
 	errMu sync.Mutex
 	// +checklocks:errMu
 	readErr error
 }
 
+func (s *sharedUDPSocket) openVQUICAuthToken(ephemeralPub, dcid, aad []byte, random [veil.AuthTokenSize]byte) bool {
+	s.keyMu.RLock()
+	defer s.keyMu.RUnlock()
+	if s.staticKey == nil {
+		return false
+	}
+	claims, authKey, err := veil.OpenAuthToken(
+		s.staticKey,
+		ephemeralPub,
+		dcid,
+		aad,
+		veil.LabelVQUICAuth,
+		random,
+	)
+	clear(authKey[:])
+	return err == nil && claims.Version == veil.ProtocolVersion && claims.NetworkID == s.networkID && claims.ShortID == s.shortID
+}
+
+func (s *sharedUDPSocket) deliverLease(lease *pool.Lease, n int, remote netip.AddrPort) {
+	if s == nil || s.closedFlag.Load() {
+		lease.Release()
+		return
+	}
+	if fn := s.directDeliver.Load(); fn != nil {
+		(*fn)(lease, n, remote)
+		return
+	}
+	s.enqueue(sharedUDPPacket{
+		lease:  lease,
+		n:      n,
+		remote: remote,
+	})
+}
+
 type directDeliverUDPSocket interface {
 	setDirectDeliver(fn func(lease *pool.Lease, n int, remote netip.AddrPort))
+}
+
+type vquicCIDUnregisterer interface {
+	UnregisterVQUICCID(cid [dataplanevquic.ConnIDLen]byte)
 }
 
 func (s *sharedUDPSocket) setDirectDeliver(fn func(lease *pool.Lease, n int, remote netip.AddrPort)) {
@@ -1139,11 +1461,47 @@ func (s *sharedUDPSocket) setDirectDeliver(fn func(lease *pool.Lease, n int, rem
 		s.directDeliver.Store(nil)
 		return
 	}
+	if s.closedFlag.Load() {
+		return
+	}
 	s.directDeliver.Store(&fn)
+	s.rxMu.Lock()
+	if s.rxClosed {
+		s.directDeliver.Store(nil)
+		s.rxMu.Unlock()
+		return
+	}
+	var drained []sharedUDPPacket
+	for {
+		select {
+		case pkt := <-s.rx:
+			drained = append(drained, pkt)
+		default:
+			goto done
+		}
+	}
+done:
+	s.rxMu.Unlock()
+	for _, pkt := range drained {
+		if s.closedFlag.Load() {
+			pkt.lease.Release()
+			continue
+		}
+		fn(pkt.lease, pkt.n, pkt.remote)
+	}
+}
+
+// UnregisterVQUICCID removes cid from this socket's shared UDP binding.
+func (s *sharedUDPSocket) UnregisterVQUICCID(cid [dataplanevquic.ConnIDLen]byte) {
+	if s == nil || s.binding == nil {
+		return
+	}
+	s.binding.unregisterVQUICCID(cid, s)
 }
 
 var _ UDPSocket = (*sharedUDPSocket)(nil)
 var _ ssu2BatchCapabilities = (*sharedUDPSocket)(nil)
+var _ vquicCIDUnregisterer = (*sharedUDPSocket)(nil)
 
 func newSharedUDPSocket(route UDPPortRoute) (*sharedUDPSocket, error) {
 	if route.Protocol != UDPProtocolSSU2 && route.Protocol != UDPProtocolVQUIC {
@@ -1192,6 +1550,11 @@ func (s *sharedUDPSocket) enqueue(pkt sharedUDPPacket) {
 	if s.rxClosed {
 		s.rxMu.Unlock()
 		pkt.lease.Release()
+		return
+	}
+	if fn := s.directDeliver.Load(); fn != nil {
+		s.rxMu.Unlock()
+		(*fn)(pkt.lease, pkt.n, pkt.remote)
 		return
 	}
 	select {
@@ -1245,11 +1608,11 @@ func (s *sharedUDPSocket) recvOne() (sharedUDPPacket, error) {
 		default:
 		}
 
-		dlNano := s.readDeadlineNano.Load()
+		dl := s.readDeadline.Load()
 		var timer *time.Timer
 		var timerC <-chan time.Time
-		if dlNano > 0 {
-			wait := time.Until(time.Unix(0, dlNano))
+		if dl != nil {
+			wait := time.Until(*dl)
 			if wait <= 0 {
 				return sharedUDPPacket{}, timeoutError{}
 			}
@@ -1447,9 +1810,10 @@ func (s *sharedUDPSocket) SetDeadline(t time.Time) error {
 
 func (s *sharedUDPSocket) SetReadDeadline(t time.Time) error {
 	if t.IsZero() {
-		s.readDeadlineNano.Store(0)
+		s.readDeadline.Store(nil)
 	} else {
-		s.readDeadlineNano.Store(t.UnixNano())
+		dl := t
+		s.readDeadline.Store(&dl)
 	}
 	select {
 	case s.deadlineWake <- struct{}{}:
@@ -1485,9 +1849,11 @@ func (s *sharedUDPSocket) closedErr() error {
 }
 
 func (s *sharedUDPSocket) wipeSensitive() {
+	s.keyMu.Lock()
 	clear(s.staticPrivate)
 	s.staticKey = nil
 	clear(s.shortID[:])
+	s.keyMu.Unlock()
 }
 
 type timeoutError struct{}

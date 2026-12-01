@@ -3,12 +3,10 @@ package sam
 import (
 	"context"
 	"errors"
+	"io"
 	"net"
-	"strings"
-	"sync"
 	"time"
 
-	"gosuda.org/ivnp/foundation"
 	"gosuda.org/ivnp/interfaces/destination"
 	"gosuda.org/ivnp/internal/ingress"
 	"gosuda.org/ivnp/internal/relay"
@@ -129,19 +127,30 @@ func (s *Server) handleStream(connection *serverConnection, cmd command) (bool, 
 			}
 		}
 		_ = connection.SetDeadline(timeZero)
-		return true, s.relay(connection.Conn, outbound, connection)
+		leftReader := connection.detachReader()
+		return true, s.relay(connection.Conn, outbound, leftReader)
 	case "ACCEPT":
-		acceptCtx, stopWatching := s.attachmentContext(session.ctx, connection.Conn)
+		acceptCtx, stopWatching := watchConnection(session.ctx, connection)
+		defer stopWatching()
 		inbound, acceptErr := session.acceptAttachment(acceptCtx)
-		stopWatching()
+		monitorErr := stopWatching()
+		if inbound != nil {
+			defer inbound.Close()
+		}
+		if errors.Is(monitorErr, net.ErrClosed) || session.ctx.Err() != nil {
+			return true, monitorErr
+		}
 		if acceptErr != nil {
 			message := "I2P_ERROR"
 			if errors.Is(acceptErr, errQueueBudget) {
 				message += " MESSAGE=BACKPRESSURE"
 			}
-			return true, connection.writeLine("STREAM STATUS RESULT=" + message)
+			writeErr := connection.writeLine("STREAM STATUS RESULT=" + message)
+			return true, errors.Join(writeErr, monitorErr)
 		}
-		defer inbound.Close()
+		if monitorErr != nil {
+			return true, monitorErr
+		}
 		if err = session.attach(inbound); err != nil {
 			_ = inbound.Close()
 			return true, err
@@ -164,7 +173,8 @@ func (s *Server) handleStream(connection *serverConnection, cmd command) (bool, 
 			}
 		}
 		_ = connection.SetDeadline(timeZero)
-		return true, s.relay(connection.Conn, inbound, connection)
+		leftReader := connection.detachReader()
+		return true, s.relay(connection.Conn, inbound, leftReader)
 	case "FORWARD":
 		if !session.beginForward() {
 			return true, connection.writeLine("STREAM STATUS RESULT=I2P_ERROR MESSAGE=FORWARD_EXISTS")
@@ -195,6 +205,7 @@ func (s *Server) handleStream(connection *serverConnection, cmd command) (bool, 
 		if err = connection.writeLine("STREAM STATUS RESULT=OK"); err != nil {
 			return true, err
 		}
+		connection.releaseReader()
 		if !session.addWorker() {
 			return true, net.ErrClosed
 		}
@@ -274,63 +285,19 @@ func (s *Server) forwardRelay(session *samSession, inbound, local net.Conn) {
 	_ = s.relay(inbound, local, inbound)
 }
 
-func (s *Server) relay(left, right net.Conn, leftReader net.Conn) error {
+func (s *Server) relay(left, right net.Conn, leftReader io.Reader) error {
 	return relay.BidirectionalContained(left, right, leftReader, func(value any) error {
 		return ingress.Report(value, s.config.PanicReporter, ingress.BoundarySAMWorker, right.RemoteAddr())
 	})
 }
 
-func (s *Server) attachmentContext(parent context.Context, connection net.Conn) (context.Context, func()) {
-	ctx, cancel := context.WithCancel(parent)
-	stop := make(chan struct{})
-	done := make(chan struct{})
-	var once sync.Once
-	go func() {
-		defer close(done)
-		defer func() {
-			if value := recover(); value != nil {
-				_ = ingress.Report(value, s.config.PanicReporter, ingress.BoundarySAMWorker, connection.RemoteAddr())
-				cancel()
-			}
-		}()
-		var scratch [1]byte
-		for {
-			select {
-			case <-stop:
-				return
-			default:
-			}
-			_ = connection.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
-			_, err := connection.Read(scratch[:])
-			if err == nil {
-				cancel()
-				return
-			}
-			if timeout, ok := err.(net.Error); ok && timeout.Timeout() {
-				continue
-			}
-			cancel()
-			return
-		}
-	}()
-	return ctx, func() {
-		once.Do(func() {
-			close(stop)
-			_ = connection.SetReadDeadline(time.Now())
-			<-done
-			_ = connection.SetReadDeadline(time.Time{})
-			cancel()
-		})
-	}
-}
-
 var timeZero = func() (zeroTime time.Time) { return }()
 
 func (s *Server) resolveTarget(ctx context.Context, target string) (string, error) {
-	if strings.HasSuffix(strings.ToLower(target), ".b32.i2p") {
+	if hasB32SuffixString(target) {
 		return target, nil
 	}
-	if _, err := foundation.ParseDestination([]byte(target)); err == nil {
+	if _, ok := decodeDestinationHashString(target); ok {
 		return target, nil
 	}
 	if s.config.Resolver == nil {

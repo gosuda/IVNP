@@ -42,7 +42,8 @@ func TestLeaseRetentionUpdateAtCapacityDoesNotEvictSibling(t *testing.T) {
 	if _, ok := database.leases[first]; !ok {
 		t.Fatal("updating an existing key evicted its sibling")
 	}
-	if got := database.leases[second]; got.version != 2 || got.expires != 30 {
+	slot := database.leases[second]
+	if got := database.leaseSlots[slot]; got.version != 2 || got.expires != 30 {
 		t.Fatalf("updated lease = %+v", got)
 	}
 }

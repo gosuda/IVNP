@@ -1,12 +1,16 @@
 package netdb
 
 import (
+	"bufio"
 	"bytes"
+	cryptorand "crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
+	"io"
 	"os"
-	"slices"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 
@@ -16,9 +20,11 @@ import (
 )
 
 const (
-	routerSnapshotVersion = uint16(1)
-	routerSnapshotHeader  = 8 + 2 + 4 + foundation.HashLength + 4
-	routerSnapshotDigest  = sha256.Size
+	routerSnapshotVersion   = uint16(1)
+	routerSnapshotHeader    = 8 + 2 + 4 + foundation.HashLength + 4
+	routerSnapshotDigest    = sha256.Size
+	routerSnapshotWriterBuf = 64 << 10
+	routerSnapshotSlabChunk = 128 << 10
 )
 
 var (
@@ -29,6 +35,12 @@ var (
 )
 
 var routerSnapshotMagic = [8]byte{'I', 'V', 'N', 'P', 'N', 'D', 'B', 0}
+
+var routerSnapshotWriterPool = sync.Pool{
+	New: func() any {
+		return bufio.NewWriterSize(nil, routerSnapshotWriterBuf)
+	},
+}
 
 // RouterInfoStore persists only verified remote RouterInfos. Its complete file
 // replacement format is intentionally independent of private router state.
@@ -126,9 +138,11 @@ type snapshotRecordFrame struct {
 }
 
 type verifiedSnapshotRecord struct {
-	info      foundation.NetworkDatabaseRouterInfo
-	floodfill bool
+	hash      foundation.Hash
+	published uint64
 	seenAt    uint64
+	inspected routerInspectResult
+	floodfill bool
 	valid     bool
 }
 
@@ -188,9 +202,8 @@ func (s *RouterInfoStore) loadLocked(data []byte, nowMillis uint64) (RouterInfoL
 		if expireCutoff != 0 && seenAt < expireCutoff {
 			return verifiedSnapshotRecord{}
 		}
-		owned := make([]byte, frame.wireLen)
-		copy(owned, data[frame.wireOffset:wireEnd])
-		info, parseErr := foundation.NetworkDatabaseParseRouterInfo(owned)
+		// Validate directly against the read buffer so rejected records never allocate.
+		info, parseErr := foundation.NetworkDatabaseParseRouterInfo(data[frame.wireOffset:wireEnd])
 		if parseErr != nil {
 			return verifiedSnapshotRecord{}
 		}
@@ -208,9 +221,11 @@ func (s *RouterInfoStore) loadLocked(data []byte, nowMillis uint64) (RouterInfoL
 			return verifiedSnapshotRecord{}
 		}
 		return verifiedSnapshotRecord{
-			info:      info,
-			floodfill: foundation.NetworkDatabaseIsFloodfill(info),
+			hash:      info.Hash(),
+			published: info.Published,
 			seenAt:    seenAt,
+			inspected: inspectRouterInfo(info),
+			floodfill: foundation.NetworkDatabaseIsFloodfill(info),
 			valid:     true,
 		}
 	}
@@ -239,13 +254,42 @@ func (s *RouterInfoStore) loadLocked(data []byte, nowMillis uint64) (RouterInfoL
 		wg.Wait()
 	}
 
+	totalValidBytes := 0
+	validCount := 0
+	for index := range verified {
+		if verified[index].valid {
+			totalValidBytes += frames[index].wireLen
+			validCount++
+		}
+	}
+	if validCount > 0 {
+		s.database.routers.reserve(validCount)
+	}
+
 	var result RouterInfoLoadResult
-	for _, record := range verified {
+	var slab []byte
+	slabOff := 0
+	remainingBytes := totalValidBytes
+	for index := range verified {
+		record := &verified[index]
 		if !record.valid {
 			result.Rejected++
 			continue
 		}
-		s.database.routers.storeVerified(record.info, record.floodfill, record.seenAt, routerTrusted)
+		frame := frames[index]
+		if len(slab)-slabOff < frame.wireLen {
+			chunkSize := min(remainingBytes, routerSnapshotSlabChunk)
+			if chunkSize < frame.wireLen {
+				chunkSize = frame.wireLen
+			}
+			slab = make([]byte, chunkSize)
+			slabOff = 0
+		}
+		owned := slab[slabOff : slabOff+frame.wireLen]
+		slabOff += frame.wireLen
+		remainingBytes -= frame.wireLen
+		copy(owned, data[frame.wireOffset:frame.wireOffset+frame.wireLen])
+		s.database.routers.storeInspected(owned, false, record.hash, record.published, record.inspected, record.floodfill, record.seenAt, routerTrusted)
 		result.Loaded++
 	}
 	if result.Loaded > 0 {
@@ -264,21 +308,19 @@ func (s *RouterInfoStore) Save() error {
 	if s.database.Routers().Generation() == s.savedGeneration {
 		return nil
 	}
-	generation, peers := s.database.Routers().Snapshot()
+	// Untrusted RouterInfos were pushed by peers; persisting them would let a
+	// flood survive a restart as trusted records.
+	generation, peers := s.database.Routers().snapshotTrustedWires()
 	if generation == s.savedGeneration {
 		return nil
 	}
-	// Untrusted RouterInfos were pushed by peers; persisting them would let a
-	// flood survive a restart as trusted records.
-	peers = slices.DeleteFunc(peers, func(peer RouterRef) bool { return !peer.Trusted })
 	if len(peers) > s.max {
 		return ErrRouterSnapshotOverflow
 	}
-	data, err := s.encode(peers)
-	if err != nil {
+	if err := s.validatePeers(peers); err != nil {
 		return err
 	}
-	if err := state.FilesystemStoreWriteAtomic(s.path, data, 0o600, s.MaxBytes()); err != nil {
+	if err := s.writeAtomicStream(peers); err != nil {
 		return err
 	}
 	if s.database.Routers().Generation() == generation {
@@ -287,33 +329,121 @@ func (s *RouterInfoStore) Save() error {
 	return nil
 }
 
-func (s *RouterInfoStore) encode(peers []RouterRef) ([]byte, error) {
+func (s *RouterInfoStore) validatePeers(peers []trustedWireSnapshot) error {
 	n := routerSnapshotHeader
+	maxBytes := s.MaxBytes()
 	for _, peer := range peers {
-		wire := peer.Info.Bytes()
+		wire := peer.wire
 		if len(wire) == 0 || len(wire) > foundation.NetworkDatabaseMaxRouterInfoBytes || len(wire) > int(^uint16(0)) {
-			return nil, ErrRouterSnapshotRecord
+			return ErrRouterSnapshotRecord
 		}
 		n += 8 + 2 + len(wire) + routerSnapshotDigest
-		if n > s.MaxBytes() {
-			return nil, ErrRouterSnapshotOverflow
+		if n > maxBytes {
+			return ErrRouterSnapshotOverflow
 		}
 	}
-	data := make([]byte, n)
-	copy(data[:8], routerSnapshotMagic[:])
-	binary.BigEndian.PutUint16(data[8:10], routerSnapshotVersion)
-	binary.BigEndian.PutUint32(data[10:14], s.networkID)
-	copy(data[14:14+foundation.HashLength], s.local[:])
-	binary.BigEndian.PutUint32(data[14+foundation.HashLength:routerSnapshotHeader], uint32(len(peers)))
-	cursor := routerSnapshotHeader
-	for _, peer := range peers {
-		wire := peer.Info.Bytes()
-		binary.BigEndian.PutUint64(data[cursor:cursor+8], peer.LastSeen)
-		binary.BigEndian.PutUint16(data[cursor+8:cursor+10], uint16(len(wire)))
-		copy(data[cursor+10:cursor+10+len(wire)], wire)
-		digest := sha256.Sum256(data[cursor : cursor+10+len(wire)])
-		copy(data[cursor+10+len(wire):cursor+10+len(wire)+routerSnapshotDigest], digest[:])
-		cursor += 10 + len(wire) + routerSnapshotDigest
+	return nil
+}
+
+func (s *RouterInfoStore) writeAtomicStream(peers []trustedWireSnapshot) error {
+	dir := filepath.Dir(s.path)
+	file, err := createPrivateTempFile(dir)
+	if err != nil {
+		return err
 	}
-	return data, nil
+	temporary := file.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(temporary)
+		}
+	}()
+
+	bw := routerSnapshotWriterPool.Get().(*bufio.Writer)
+	bw.Reset(file)
+	err = file.Chmod(0o600)
+	if err == nil {
+		err = s.encodeTo(bw, peers)
+	}
+	if err == nil {
+		err = bw.Flush()
+	}
+	bw.Reset(nil)
+	routerSnapshotWriterPool.Put(bw)
+
+	if err == nil {
+		err = file.Sync()
+	}
+	if closeErr := file.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return err
+	}
+	if err = os.Rename(temporary, s.path); err != nil {
+		return err
+	}
+	cleanup = false
+	syncDirBestEffort(dir)
+	return nil
+}
+
+func (s *RouterInfoStore) encodeTo(w io.Writer, peers []trustedWireSnapshot) error {
+	var header [routerSnapshotHeader]byte
+	copy(header[:8], routerSnapshotMagic[:])
+	binary.BigEndian.PutUint16(header[8:10], routerSnapshotVersion)
+	binary.BigEndian.PutUint32(header[10:14], s.networkID)
+	copy(header[14:14+foundation.HashLength], s.local[:])
+	binary.BigEndian.PutUint32(header[14+foundation.HashLength:routerSnapshotHeader], uint32(len(peers)))
+	if _, err := w.Write(header[:]); err != nil {
+		return err
+	}
+
+	hasher := sha256.New()
+	var recordHeader [10]byte
+	var digest [routerSnapshotDigest]byte
+	for _, peer := range peers {
+		wire := peer.wire
+		binary.BigEndian.PutUint64(recordHeader[:8], peer.lastSeen)
+		binary.BigEndian.PutUint16(recordHeader[8:10], uint16(len(wire)))
+		hasher.Reset()
+		_, _ = hasher.Write(recordHeader[:])
+		_, _ = hasher.Write(wire)
+		hasher.Sum(digest[:0])
+		if _, err := w.Write(recordHeader[:]); err != nil {
+			return err
+		}
+		if _, err := w.Write(wire); err != nil {
+			return err
+		}
+		if _, err := w.Write(digest[:]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func createPrivateTempFile(dir string) (*os.File, error) {
+	for range 100 {
+		var random [16]byte
+		if _, err := cryptorand.Read(random[:]); err != nil {
+			return nil, err
+		}
+		name := filepath.Join(dir, ".ivnp-netdb-"+hex.EncodeToString(random[:]))
+		file, err := os.OpenFile(name, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+		if errors.Is(err, os.ErrExist) {
+			continue
+		}
+		return file, err
+	}
+	return nil, os.ErrExist
+}
+
+func syncDirBestEffort(dir string) {
+	d, err := os.Open(dir)
+	if err != nil {
+		return
+	}
+	_ = d.Sync()
+	_ = d.Close()
 }

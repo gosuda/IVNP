@@ -2,11 +2,13 @@ package ntcp2
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"net"
 	"sync"
 	"testing"
+	"time"
 
 	"gosuda.org/ivnp/cryptography"
 )
@@ -148,5 +150,118 @@ func TestSessionConcurrentReadIsRaceFreeAndNilConnSafe(t *testing.T) {
 	}
 	if !nilSend.released || !nilRecv.released {
 		t.Fatal("Close(nil conn) did not release directions")
+	}
+}
+
+func TestSessionWriteInPlaceAndReadFrameInPlaceRoundTrip(t *testing.T) {
+	key, sipKey, sipIV := make([]byte, 32), make([]byte, 16), make([]byte, 8)
+	for i := range key {
+		key[i] = byte(i + 1)
+	}
+	leftSend, err := NewDirection(key, sipKey, sipIV)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leftRecv, err := NewDirection(key, sipKey, sipIV)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rightSend, err := NewDirection(key, sipKey, sipIV)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rightRecv, err := NewDirection(key, sipKey, sipIV)
+	if err != nil {
+		t.Fatal(err)
+	}
+	left, right := net.Pipe()
+	client := NewSession(left, leftSend, leftRecv)
+	server := NewSession(right, rightSend, rightRecv)
+	defer client.Close()
+	defer server.Close()
+
+	payload := bytes.Repeat([]byte("ntcp2-inplace-"), 100)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	done := make(chan error, 1)
+	go func() {
+		wireBuf := make([]byte, FrameLengthLen+len(payload)+FrameTagLen)
+		copy(wireBuf[FrameLengthLen:], payload)
+		done <- client.WriteInPlaceContext(ctx, wireBuf, len(payload))
+	}()
+
+	// Full MaxEncryptedFrame buffer exercises the in-place zero-pool ReadFrame path.
+	recvBuf := make([]byte, MaxEncryptedFrame)
+	got, err := server.Read(recvBuf)
+	if err != nil {
+		t.Fatalf("Read(MaxEncryptedFrame): %v", err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("in-place Read mismatch: len=%d want=%d", len(got), len(payload))
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("WriteInPlaceContext: %v", err)
+	}
+}
+
+type discardNetConn struct{}
+
+func (discardNetConn) Read([]byte) (int, error)         { return 0, net.ErrClosed }
+func (discardNetConn) Write(p []byte) (int, error)      { return len(p), nil }
+func (discardNetConn) Close() error                     { return nil }
+func (discardNetConn) LocalAddr() net.Addr              { return &net.TCPAddr{} }
+func (discardNetConn) RemoteAddr() net.Addr             { return &net.TCPAddr{} }
+func (discardNetConn) SetDeadline(time.Time) error      { return nil }
+func (discardNetConn) SetReadDeadline(time.Time) error  { return nil }
+func (discardNetConn) SetWriteDeadline(time.Time) error { return nil }
+
+func BenchmarkSessionWriteInPlaceContext(b *testing.B) {
+	key, sipKey, sipIV := make([]byte, 32), make([]byte, 16), make([]byte, 8)
+	send, err := NewDirection(key, sipKey, sipIV)
+	if err != nil {
+		b.Fatal(err)
+	}
+	sess := NewSession(discardNetConn{}, send, nil)
+	defer sess.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	const plainLen = 1024
+	buf := make([]byte, FrameLengthLen+plainLen+FrameTagLen)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if err := sess.WriteInPlaceContext(ctx, buf, plainLen); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkDirectionReadFrameInPlace(b *testing.B) {
+	key, sipKey, sipIV := make([]byte, 32), make([]byte, 16), make([]byte, 8)
+	sender, err := NewDirection(key, sipKey, sipIV)
+	if err != nil {
+		b.Fatal(err)
+	}
+	receiver, err := NewDirection(key, sipKey, sipIV)
+	if err != nil {
+		b.Fatal(err)
+	}
+	const plainLen = 1024
+	plain := make([]byte, plainLen)
+	wireBuf := make([]byte, FrameLengthLen+plainLen+FrameTagLen)
+	dst := make([]byte, MaxEncryptedFrame)
+	var reader bytes.Reader
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		encoded, err := sender.SealTo(wireBuf, plain)
+		if err != nil {
+			b.Fatal(err)
+		}
+		reader.Reset(encoded)
+		if _, err := receiver.ReadFrame(&reader, dst); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

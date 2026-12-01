@@ -15,6 +15,8 @@ import (
 	"gosuda.org/ivnp/foundation"
 	"gosuda.org/ivnp/interfaces/destination"
 	"gosuda.org/ivnp/internal/ingress"
+	"gosuda.org/ivnp/internal/parallelism"
+	"gosuda.org/ivnp/internal/pool"
 	"gosuda.org/ivnp/observability"
 )
 
@@ -24,10 +26,46 @@ var (
 )
 
 const (
-	defaultMaxCommandBytes  = 8192
-	defaultMaxDatagramBytes = 32768
-	defaultCleanupTimeout   = 30 * time.Second
+	defaultMaxCommandBytes   = 8192
+	defaultCommandReaderSize = defaultMaxCommandBytes + 1
+	defaultMaxDatagramBytes  = 32768
+	defaultCleanupTimeout    = 30 * time.Second
 )
+
+type zeroFillReader struct{}
+
+func (zeroFillReader) Read(p []byte) (int, error) {
+	clear(p)
+	return len(p), nil
+}
+
+var (
+	zeroFillSource    io.Reader = zeroFillReader{}
+	commandReaderPool           = sync.Pool{
+		New: func() any {
+			return bufio.NewReaderSize(nil, defaultCommandReaderSize)
+		},
+	}
+)
+
+func acquireCommandReader(r io.Reader, size int) (*bufio.Reader, bool) {
+	if size == defaultCommandReaderSize {
+		reader := commandReaderPool.Get().(*bufio.Reader)
+		reader.Reset(r)
+		return reader, true
+	}
+	return bufio.NewReaderSize(r, size), false
+}
+
+func releaseCommandReader(reader *bufio.Reader, pooled bool) {
+	if reader == nil || !pooled {
+		return
+	}
+	reader.Reset(zeroFillSource)
+	_, _ = reader.Peek(reader.Size())
+	reader.Reset(nil)
+	commandReaderPool.Put(reader)
+}
 
 type ListenFunc func(context.Context, string, string) (net.Listener, error)
 type ListenPacketFunc func(context.Context, string, string) (net.PacketConn, error)
@@ -76,9 +114,8 @@ type Server struct {
 	// +checklocks:mu
 	connections map[net.Conn]struct{}
 	// +checklocks:mu
-	udp        net.PacketConn
-	udpIngress chan udpPacket
-	ctx        context.Context
+	udp net.PacketConn
+	ctx context.Context
 	// +checklocks:mu
 	cancel context.CancelFunc
 	done   chan struct{}
@@ -191,7 +228,7 @@ func (s *Server) Start(parent context.Context) error {
 		return err
 	}
 	var udp net.PacketConn
-	var udpIngress chan udpPacket
+	var udpShards []chan udpPacket
 	if s.config.UDPAddress != "" {
 		udp, err = s.config.ListenPacket(ctx, "udp", s.config.UDPAddress)
 		if err != nil {
@@ -202,7 +239,11 @@ func (s *Server) Start(parent context.Context) error {
 			s.mu.Unlock()
 			return err
 		}
-		udpIngress = make(chan udpPacket, s.config.SessionQueue)
+		workerCount := min(4, parallelism.CPUs())
+		udpShards = make([]chan udpPacket, workerCount)
+		for i := range udpShards {
+			udpShards[i] = make(chan udpPacket, s.config.SessionQueue)
+		}
 	}
 
 	s.mu.Lock()
@@ -216,16 +257,18 @@ func (s *Server) Start(parent context.Context) error {
 		cancel()
 		return net.ErrClosed
 	}
-	s.ctx, s.cancel, s.listener, s.udp, s.udpIngress, s.started = ctx, cancel, listener, udp, udpIngress, true
+	s.ctx, s.cancel, s.listener, s.udp, s.started = ctx, cancel, listener, udp, true
 	s.wg.Add(1)
 	if udp != nil {
-		s.wg.Add(2)
+		s.wg.Add(1 + len(udpShards))
 	}
 	s.mu.Unlock()
 	go s.acceptLoop(listener)
 	if udp != nil {
-		go s.udpReadLoop(udp)
-		go s.udpSendLoop(udp)
+		go s.udpReadLoop(udp, udpShards)
+		for _, shard := range udpShards {
+			go s.udpSendLoop(udp, shard)
+		}
 	}
 	go func() {
 		select {
@@ -305,9 +348,12 @@ func (s *Server) acceptLoop(listener net.Listener) {
 
 type serverConnection struct {
 	net.Conn
-	reader *bufio.Reader
-	// writeMu serializes writes to Conn in writeLine and writeFrame.
-	writeMu         sync.Mutex
+	reader       *bufio.Reader
+	readerPooled bool
+	// writeMu serializes writes to Conn in writeLine and writeFrame and guards writeBuf.
+	writeMu sync.Mutex
+	// +checklocks:writeMu
+	writeBuf        [256]byte
 	root            *samSession
 	commandDeadline time.Time
 	panicReporter   ingress.Reporter
@@ -315,10 +361,70 @@ type serverConnection struct {
 
 func (c *serverConnection) Read(dst []byte) (int, error) { return c.reader.Read(dst) }
 
+type prefixReader struct {
+	prefix []byte
+	conn   net.Conn
+}
+
+func (r *prefixReader) Read(p []byte) (int, error) {
+	if len(r.prefix) > 0 {
+		n := copy(p, r.prefix)
+		clear(r.prefix[:n])
+		r.prefix = r.prefix[n:]
+		if len(r.prefix) == 0 {
+			r.prefix = nil
+		}
+		return n, nil
+	}
+	return r.conn.Read(p)
+}
+
+func (c *serverConnection) detachReader() io.Reader {
+	reader := c.reader
+	pooled := c.readerPooled
+	c.reader = nil
+	c.readerPooled = false
+	if reader == nil {
+		return c.Conn
+	}
+	n := reader.Buffered()
+	if n == 0 {
+		releaseCommandReader(reader, pooled)
+		return c.Conn
+	}
+	peeked, _ := reader.Peek(n)
+	staged := make([]byte, len(peeked))
+	copy(staged, peeked)
+	releaseCommandReader(reader, pooled)
+	return &prefixReader{prefix: staged, conn: c.Conn}
+}
+
+func (c *serverConnection) releaseReader() {
+	reader := c.reader
+	pooled := c.readerPooled
+	c.reader = nil
+	c.readerPooled = false
+	releaseCommandReader(reader, pooled)
+}
+
 // +checklocksexclude:c.writeMu
 func (c *serverConnection) writeLine(line string) error {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
+	if len(line) < len(c.writeBuf) {
+		n := copy(c.writeBuf[:], line)
+		c.writeBuf[n] = '\n'
+		_, err := c.Conn.Write(c.writeBuf[:n+1])
+		return err
+	}
+	if lease, ok := pool.AcquireLease(len(line) + 1); ok {
+		defer lease.ReleaseSensitive()
+		buf, _ := lease.Bytes(len(line) + 1)
+		n := copy(buf, line)
+		buf[n] = '\n'
+		_, err := c.Conn.Write(buf)
+		return err
+	}
 	_, err := io.WriteString(c.Conn, line+"\n")
 	return err
 }
@@ -337,7 +443,9 @@ func (c *serverConnection) writeFrame(header, body []byte) error {
 func (s *Server) serveConnection(raw net.Conn) (result error) {
 	defer ingress.Recover(&result, s.config.PanicReporter, ingress.BoundaryClientConnection, raw.RemoteAddr())
 	defer raw.Close()
-	connection := &serverConnection{Conn: raw, reader: bufio.NewReaderSize(raw, s.config.MaxCommandBytes+1), panicReporter: s.config.PanicReporter}
+	reader, pooled := acquireCommandReader(raw, s.config.MaxCommandBytes+1)
+	connection := &serverConnection{Conn: raw, reader: reader, readerPooled: pooled, panicReporter: s.config.PanicReporter}
+	defer connection.releaseReader()
 	_ = raw.SetReadDeadline(time.Now().Add(s.config.HandshakeTimeout))
 	line, err := connection.readLine(s.config.MaxCommandBytes)
 	if err != nil {
@@ -565,6 +673,13 @@ func (s *Server) session(id string) *samSession {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.sessions[id]
+}
+
+func (s *Server) sessionBytes(id []byte) *samSession {
+	s.mu.RLock()
+	session := s.sessions[string(id)]
+	s.mu.RUnlock()
+	return session
 }
 
 // +checklocksexclude:session.mu

@@ -4,10 +4,12 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"io"
 	"math/big"
+	"math/bits"
 	"sync"
 
 	"filippo.io/bigmod"
@@ -207,22 +209,45 @@ func DecryptElGamal(dst []byte, private ElGamalPrivateKey, ciphertext []byte) ([
 	exponent := p.Nat().SubOne(p)
 	defer clear(exponent.Bits())
 	exponent.Sub(x, p)
-	exponentBytes := exponent.Bytes(p)
-	defer clear(exponentBytes)
-	m := bigmod.NewNat().Exp(a, exponentBytes, p)
+	var exponentBytes [ElGamalPrivateKeySize]byte
+	writeNatBytes256(&exponentBytes, exponent.Bits())
+	defer clear(exponentBytes[:])
+	m := bigmod.NewNat().Exp(a, exponentBytes[:], p)
 	defer clear(m.Bits())
 	m.Mul(b, p)
-	representative := m.Bytes(p)
-	defer clear(representative)
+	var representative [ElGamalPrivateKeySize]byte
+	writeNatBytes256(&representative, m.Bits())
+	defer clear(representative[:])
 	// The 256-byte representative must be 0x00 || 0xff || SHA256(plaintext) || plaintext.
-	if representative[0] != 0 || representative[1] != 0xff {
-		return nil, ErrElGamal
-	}
+	// Always hash and combine prefix and digest checks in constant time to avoid
+	// leaking prefix validity via timing.
 	encoded := representative[1:]
 	hash := sha256.Sum256(encoded[33:])
-	if subtle.ConstantTimeCompare(encoded[1:33], hash[:]) != 1 {
+	defer clear(hash[:])
+	valid := subtle.ConstantTimeByteEq(representative[0], 0) &
+		subtle.ConstantTimeByteEq(representative[1], 0xff) &
+		subtle.ConstantTimeCompare(encoded[1:33], hash[:])
+	if valid != 1 {
 		return nil, ErrElGamal
 	}
 	copy(dst[:ElGamalPlaintextSize], encoded[33:])
 	return dst[:ElGamalPlaintextSize], nil
+}
+
+// writeNatBytes256 serializes little-endian bigmod.Nat uint limbs into a
+// caller-owned 256-byte big-endian buffer without heap allocation.
+func writeNatBytes256(dst *[ElGamalPrivateKeySize]byte, limbs []uint) {
+	const wordBytes = bits.UintSize / 8
+	i := len(dst)
+	for _, limb := range limbs {
+		if i < wordBytes {
+			break
+		}
+		i -= wordBytes
+		if wordBytes == 8 {
+			binary.BigEndian.PutUint64(dst[i:i+8], uint64(limb))
+		} else {
+			binary.BigEndian.PutUint32(dst[i:i+4], uint32(limb))
+		}
+	}
 }

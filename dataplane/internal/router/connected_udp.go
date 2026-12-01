@@ -4,12 +4,15 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"maps"
 	"net"
 	"net/netip"
 	"os"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"gosuda.org/ivnp/internal/pool"
 )
 
 const (
@@ -54,8 +57,9 @@ func (p *connectedUDPPeer) close() {
 }
 
 type connectedUDPPacket struct {
-	data      []byte
+	lease     *pool.Lease
 	remote    netip.AddrPort
+	n         int
 	truncated bool
 }
 
@@ -64,27 +68,28 @@ type connectedUDPPacket struct {
 // socket (net.DialUDP) bounded by MaxPeers, eliminating OS inbound firewall
 // prompts for client-only routers.
 type ConnectedUDPSocket struct {
-	maxPeers    int
-	idleTimeout time.Duration
-	localAddr   *net.UDPAddr
-	dialUDP     func(netip.AddrPort) (net.Conn, error)
-	dialCancel  context.CancelFunc
-	now         func() time.Time
+	localAddr    *net.UDPAddr
+	dialUDP      func(netip.AddrPort) (net.Conn, error)
+	dialCancel   context.CancelFunc
+	now          func() time.Time
+	peersSnap    atomic.Pointer[map[netip.AddrPort]*connectedUDPPeer]
+	readTimer    atomic.Pointer[time.Timer]
+	ingress      chan connectedUDPPacket
+	deadlineWake chan struct{}
+	done         chan struct{}
 
-	mu sync.Mutex
-	// +checklocks:mu
-	closed bool
 	// +checklocks:mu
 	peers map[netip.AddrPort]*connectedUDPPeer
-	// +checklocks:mu
-	readDeadline time.Time
-	// +checklocks:mu
-	readDeadlineCh chan struct{}
 
-	ingress   chan connectedUDPPacket
-	done      chan struct{}
-	closeOnce sync.Once
-	wg        sync.WaitGroup
+	maxPeers         int
+	idleTimeout      time.Duration
+	readDeadlineNano atomic.Int64
+	mu               sync.Mutex
+	closeOnce        sync.Once
+	wg               sync.WaitGroup
+	closedFlag       atomic.Bool
+	// +checklocks:mu
+	closed bool
 }
 
 var _ UDPSocket = (*ConnectedUDPSocket)(nil)
@@ -117,18 +122,27 @@ func NewConnectedUDPSocket(config ConnectedUDPSocketConfig) (*ConnectedUDPSocket
 	if config.IPv6 {
 		localIP = net.IPv6unspecified
 	}
-	return &ConnectedUDPSocket{
-		maxPeers:       maxPeers,
-		idleTimeout:    idleTimeout,
-		localAddr:      &net.UDPAddr{IP: localIP, Port: 0},
-		dialUDP:        dialFn,
-		dialCancel:     dialCancel,
-		now:            nowFn,
-		peers:          make(map[netip.AddrPort]*connectedUDPPeer, min(maxPeers, 32)),
-		readDeadlineCh: make(chan struct{}),
-		ingress:        make(chan connectedUDPPacket, ingressCap),
-		done:           make(chan struct{}),
-	}, nil
+	s := &ConnectedUDPSocket{
+		maxPeers:     maxPeers,
+		idleTimeout:  idleTimeout,
+		localAddr:    &net.UDPAddr{IP: localIP, Port: 0},
+		dialUDP:      dialFn,
+		dialCancel:   dialCancel,
+		now:          nowFn,
+		peers:        make(map[netip.AddrPort]*connectedUDPPeer, min(maxPeers, 32)),
+		ingress:      make(chan connectedUDPPacket, ingressCap),
+		deadlineWake: make(chan struct{}, 1),
+		done:         make(chan struct{}),
+	}
+	empty := make(map[netip.AddrPort]*connectedUDPPeer)
+	s.peersSnap.Store(&empty)
+	return s, nil
+}
+
+// +checklocks:s.mu
+func (s *ConnectedUDPSocket) publishPeersLocked() {
+	snap := maps.Clone(s.peers)
+	s.peersSnap.Store(&snap)
 }
 
 func dialNativeConnectedUDP(remote netip.AddrPort) (net.Conn, error) {
@@ -149,10 +163,10 @@ func (s *ConnectedUDPSocket) LocalAddr() net.Addr {
 
 // PeerCount returns the number of currently open per-peer connected sockets.
 func (s *ConnectedUDPSocket) PeerCount() int {
-	s.mu.Lock()
-	count := len(s.peers)
-	s.mu.Unlock()
-	return count
+	if snap := s.peersSnap.Load(); snap != nil {
+		return len(*snap)
+	}
+	return 0
 }
 
 // DropPeer closes and removes the connected socket for remote if present.
@@ -165,6 +179,7 @@ func (s *ConnectedUDPSocket) DropPeer(remote netip.AddrPort) {
 	peer := s.peers[canonical]
 	if peer != nil {
 		delete(s.peers, canonical)
+		s.publishPeersLocked()
 	}
 	s.mu.Unlock()
 	if peer != nil {
@@ -176,6 +191,7 @@ func (s *ConnectedUDPSocket) dropPeerEntry(remote netip.AddrPort, target *connec
 	s.mu.Lock()
 	if s.peers[remote] == target {
 		delete(s.peers, remote)
+		s.publishPeersLocked()
 	}
 	s.mu.Unlock()
 	target.close()
@@ -194,6 +210,9 @@ func (s *ConnectedUDPSocket) DropAllPeers() {
 		peers = append(peers, peer)
 		delete(s.peers, remote)
 	}
+	if len(peers) > 0 {
+		s.publishPeersLocked()
+	}
 	s.mu.Unlock()
 	for _, peer := range peers {
 		peer.close()
@@ -204,6 +223,7 @@ func (s *ConnectedUDPSocket) DropAllPeers() {
 // to exit.
 func (s *ConnectedUDPSocket) Close() error {
 	s.closeOnce.Do(func() {
+		s.closedFlag.Store(true)
 		if s.dialCancel != nil {
 			s.dialCancel()
 		}
@@ -215,15 +235,23 @@ func (s *ConnectedUDPSocket) Close() error {
 			peers = append(peers, peer)
 			delete(s.peers, remote)
 		}
-		if s.readDeadlineCh != nil {
-			close(s.readDeadlineCh)
-			s.readDeadlineCh = nil
-		}
+		s.publishPeersLocked()
 		s.mu.Unlock()
 		for _, peer := range peers {
 			peer.close()
 		}
 		s.wg.Wait()
+		for {
+			select {
+			case pkt := <-s.ingress:
+				pkt.lease.Release()
+			default:
+				if t := s.readTimer.Swap(nil); t != nil {
+					t.Stop()
+				}
+				return
+			}
+		}
 	})
 	return nil
 }
@@ -233,25 +261,23 @@ func (s *ConnectedUDPSocket) SetDeadline(t time.Time) error {
 }
 
 func (s *ConnectedUDPSocket) SetReadDeadline(t time.Time) error {
-	s.mu.Lock()
-	if s.closed {
-		s.mu.Unlock()
+	if s.closedFlag.Load() {
 		return net.ErrClosed
 	}
-	s.readDeadline = t
-	if s.readDeadlineCh != nil {
-		close(s.readDeadlineCh)
+	if t.IsZero() {
+		s.readDeadlineNano.Store(0)
+	} else {
+		s.readDeadlineNano.Store(cmp.Or(t.UnixNano(), int64(1)))
 	}
-	s.readDeadlineCh = make(chan struct{})
-	s.mu.Unlock()
+	select {
+	case s.deadlineWake <- struct{}{}:
+	default:
+	}
 	return nil
 }
 
 func (s *ConnectedUDPSocket) SetWriteDeadline(time.Time) error {
-	s.mu.Lock()
-	closed := s.closed
-	s.mu.Unlock()
-	if closed {
+	if s.closedFlag.Load() {
 		return net.ErrClosed
 	}
 	return nil
@@ -278,50 +304,89 @@ func (s *ConnectedUDPSocket) ReadFromUDPAddrPort(b []byte) (int, netip.AddrPort,
 	return n, addr, err
 }
 
+func deliverConnectedUDPPacket(b []byte, pkt connectedUDPPacket) (int, int, int, netip.AddrPort, error) {
+	var n int
+	flags := 0
+	if pkt.lease != nil {
+		if data, ok := pkt.lease.Bytes(pkt.n); ok {
+			n = copy(b, data)
+			if pkt.truncated || len(data) > len(b) {
+				flags = connectedUDPTruncatedFlag
+			}
+		}
+		pkt.lease.Release()
+	} else if pkt.truncated {
+		flags = connectedUDPTruncatedFlag
+	}
+	return n, 0, flags, pkt.remote, nil
+}
+
+func (s *ConnectedUDPSocket) acquireReadTimer(d time.Duration) *time.Timer {
+	if t := s.readTimer.Swap(nil); t != nil {
+		t.Reset(d)
+		return t
+	}
+	return time.NewTimer(d)
+}
+
+func (s *ConnectedUDPSocket) releaseReadTimer(t *time.Timer) {
+	if t == nil {
+		return
+	}
+	t.Stop()
+	s.readTimer.CompareAndSwap(nil, t)
+}
+
 func (s *ConnectedUDPSocket) ReadMsgUDPAddrPort(b, _ []byte) (int, int, int, netip.AddrPort, error) {
+	var timer *time.Timer
+	defer func() {
+		if timer != nil {
+			s.releaseReadTimer(timer)
+		}
+	}()
+
 	for {
-		s.mu.Lock()
-		if s.closed {
-			s.mu.Unlock()
+		if s.closedFlag.Load() {
 			return 0, 0, 0, netip.AddrPort{}, net.ErrClosed
 		}
-		deadline := s.readDeadline
-		deadlineCh := s.readDeadlineCh
-		s.mu.Unlock()
-
-		var timer *time.Timer
-		var timerC <-chan time.Time
-		if !deadline.IsZero() {
-			remaining := deadline.Sub(s.now())
+		dlNano := s.readDeadlineNano.Load()
+		var remaining time.Duration
+		if dlNano != 0 {
+			remaining = time.Duration(dlNano - s.now().UnixNano())
 			if remaining <= 0 {
 				return 0, 0, 0, netip.AddrPort{}, os.ErrDeadlineExceeded
 			}
-			timer = time.NewTimer(remaining)
+		}
+
+		// Non-blocking fast path when an inbound datagram is already queued.
+		select {
+		case pkt := <-s.ingress:
+			return deliverConnectedUDPPacket(b, pkt)
+		case <-s.done:
+			return 0, 0, 0, netip.AddrPort{}, net.ErrClosed
+		default:
+		}
+
+		var timerC <-chan time.Time
+		if dlNano != 0 {
+			if timer == nil {
+				timer = s.acquireReadTimer(remaining)
+			} else {
+				timer.Reset(remaining)
+			}
 			timerC = timer.C
+		} else if timer != nil {
+			timer.Stop()
 		}
 
 		select {
 		case pkt := <-s.ingress:
-			if timer != nil {
-				timer.Stop()
-			}
-			n := copy(b, pkt.data)
-			flags := 0
-			if pkt.truncated || len(pkt.data) > len(b) {
-				flags = connectedUDPTruncatedFlag
-			}
-			return n, 0, flags, pkt.remote, nil
+			return deliverConnectedUDPPacket(b, pkt)
 		case <-s.done:
-			if timer != nil {
-				timer.Stop()
-			}
 			return 0, 0, 0, netip.AddrPort{}, net.ErrClosed
 		case <-timerC:
 			return 0, 0, 0, netip.AddrPort{}, os.ErrDeadlineExceeded
-		case <-deadlineCh:
-			if timer != nil {
-				timer.Stop()
-			}
+		case <-s.deadlineWake:
 		}
 	}
 }
@@ -341,13 +406,6 @@ func (s *ConnectedUDPSocket) WriteToUDP(b []byte, addr *net.UDPAddr) (int, error
 	return s.WriteTo(b, addr)
 }
 
-func (s *ConnectedUDPSocket) isClosed() bool {
-	s.mu.Lock()
-	closed := s.closed
-	s.mu.Unlock()
-	return closed
-}
-
 func (s *ConnectedUDPSocket) WriteToUDPAddrPort(b []byte, addr netip.AddrPort) (int, error) {
 	if !addr.IsValid() || addr.Port() == 0 {
 		return 0, errConnectedUDPAddress
@@ -360,7 +418,7 @@ func (s *ConnectedUDPSocket) WriteToUDPAddrPort(b []byte, addr netip.AddrPort) (
 	n, writeErr := peer.conn.Write(b)
 	if writeErr != nil {
 		s.dropPeerEntry(remote, peer)
-		if s.isClosed() {
+		if s.closedFlag.Load() {
 			return 0, net.ErrClosed
 		}
 		// Never leak a single per-peer socket's net.ErrClosed as a fatal
@@ -376,6 +434,15 @@ func (s *ConnectedUDPSocket) WriteToUDPAddrPort(b []byte, addr netip.AddrPort) (
 }
 
 func (s *ConnectedUDPSocket) ensurePeer(remote netip.AddrPort) (*connectedUDPPeer, error) {
+	if s.closedFlag.Load() {
+		return nil, net.ErrClosed
+	}
+	if snap := s.peersSnap.Load(); snap != nil {
+		if existing := (*snap)[remote]; existing != nil {
+			return existing, nil
+		}
+	}
+
 	now := s.now()
 	nowNano := now.UnixNano()
 
@@ -390,6 +457,9 @@ func (s *ConnectedUDPSocket) ensurePeer(remote netip.AddrPort) (*connectedUDPPee
 		return existing, nil
 	}
 	expired := s.collectIdleLocked(now)
+	if len(expired) > 0 {
+		s.publishPeersLocked()
+	}
 	full := len(s.peers) >= s.maxPeers
 	s.mu.Unlock()
 
@@ -422,6 +492,9 @@ func (s *ConnectedUDPSocket) ensurePeer(remote netip.AddrPort) (*connectedUDPPee
 	}
 	expired = s.collectIdleLocked(s.now())
 	if len(s.peers) >= s.maxPeers {
+		if len(expired) > 0 {
+			s.publishPeersLocked()
+		}
 		s.mu.Unlock()
 		for _, stale := range expired {
 			stale.close()
@@ -430,6 +503,7 @@ func (s *ConnectedUDPSocket) ensurePeer(remote netip.AddrPort) (*connectedUDPPee
 		return nil, ErrConnectedUDPPeerLimit
 	}
 	s.peers[remote] = peer
+	s.publishPeersLocked()
 	s.wg.Add(1)
 	s.mu.Unlock()
 
@@ -479,15 +553,29 @@ func (s *ConnectedUDPSocket) readPeerLoop(peer *connectedUDPPeer) {
 			return
 		}
 		peer.lastUsed.Store(s.now().UnixNano())
-		pkt := make([]byte, n)
-		copy(pkt, buf[:n])
+		var lease *pool.Lease
+		if n > 0 {
+			var ok bool
+			lease, ok = pool.AcquireLease(n)
+			if !ok {
+				continue
+			}
+			dst, ok := lease.Bytes(n)
+			if !ok {
+				lease.Release()
+				continue
+			}
+			copy(dst, buf[:n])
+		}
 		select {
-		case s.ingress <- connectedUDPPacket{data: pkt, remote: peer.remote, truncated: truncated}:
+		case s.ingress <- connectedUDPPacket{lease: lease, remote: peer.remote, n: n, truncated: truncated}:
 		case <-s.done:
+			lease.Release()
 			return
 		default:
 			// UDP delivery is lossy; drop on ingress saturation instead of
 			// stalling peer socket cleanup or Close.
+			lease.Release()
 		}
 	}
 }

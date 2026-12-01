@@ -2,8 +2,11 @@ package noise
 
 import (
 	"bytes"
+	"crypto/hmac"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"hash"
 	"math"
 	"testing"
 
@@ -97,20 +100,27 @@ func TestSymmetricStateReleaseZeroizesAndRejectsUse(t *testing.T) {
 	if err := state.MixKey(bytes.Repeat([]byte{1}, 32)); err != nil {
 		t.Fatal(err)
 	}
-	cipher := state.cipher
+	if state.key == [32]byte{} {
+		t.Fatal("MixKey did not populate symmetric key")
+	}
 	state.ReleaseSensitive()
 	state.ReleaseSensitive()
-	if state.chainingKey != [32]byte{} || state.hash != [32]byte{} || state.nonce != 0 || state.hasKey || !state.released {
+	retainedKeys := state.chainingKey != [32]byte{} || state.hash != [32]byte{} || state.key != [32]byte{}
+	retainedFlags := state.nonce != 0 || state.hasKey || !state.released
+	if retainedKeys || retainedFlags {
 		t.Fatalf("released state retained key material: %#v", state)
-	}
-	if cipher == nil {
-		t.Fatal("released Noise child cipher was lost")
-	}
-	if _, err := cipher.SealTo(make([]byte, cryptography.ChaChaTagSize), make([]byte, cryptography.ChaChaNonceSize), nil, nil); !errors.Is(err, cryptography.ErrSensitiveReleased) {
-		t.Fatalf("released Noise child cipher remained usable: %v", err)
 	}
 	if _, err := state.EncryptAndHash(make([]byte, 16), nil); !errors.Is(err, cryptography.ErrSensitiveReleased) {
 		t.Fatalf("EncryptAndHash after release = %v", err)
+	}
+	if _, err := state.DecryptAndHash(make([]byte, 16), make([]byte, 16)); !errors.Is(err, cryptography.ErrSensitiveReleased) {
+		t.Fatalf("DecryptAndHash after release = %v", err)
+	}
+	if err := state.MixHash([]byte("late")); !errors.Is(err, cryptography.ErrSensitiveReleased) {
+		t.Fatalf("MixHash after release = %v", err)
+	}
+	if err := state.MixKey(make([]byte, 32)); !errors.Is(err, cryptography.ErrSensitiveReleased) {
+		t.Fatalf("MixKey after release = %v", err)
 	}
 }
 
@@ -171,5 +181,205 @@ func TestSymmetricStateAliasedDstPreservesTranscriptHash(t *testing.T) {
 	}
 	if aliasDec.Hash() != refDec.Hash() {
 		t.Fatalf("unkeyed aliased DecryptAndHash corrupted hash: got=%x want=%x", aliasDec.Hash(), refDec.Hash())
+	}
+}
+
+func TestInitSymmetricStateAndLargeInputsMatchStdlib(t *testing.T) {
+	proto := []byte("Noise_IKelg2+hs2_25519_ChaChaPoly_SHA256")
+	var byBytes, byString SymmetricState
+	InitSymmetricState(&byBytes, proto)
+	InitSymmetricStateString(&byString, string(proto))
+	heapState := Initialize(string(proto))
+	if byBytes.Hash() != heapState.Hash() || byString.Hash() != heapState.Hash() {
+		t.Fatalf("value-init hashes diverged: bytes=%x string=%x heap=%x", byBytes.Hash(), byString.Hash(), heapState.Hash())
+	}
+
+	// Verify large MixHash (>224 bytes) against stdlib sha256.
+	large := bytes.Repeat([]byte{0x42}, 8192)
+	prev := byBytes.Hash()
+	if err := byBytes.MixHash(large); err != nil {
+		t.Fatal(err)
+	}
+	h := sha256.New()
+	_, _ = h.Write(prev[:])
+	_, _ = h.Write(large)
+	var wantHash [32]byte
+	h.Sum(wantHash[:0])
+	if byBytes.Hash() != wantHash {
+		t.Fatalf("large MixHash = %x, want %x", byBytes.Hash(), wantHash)
+	}
+
+	// Verify large kdf2 input (>192 bytes) and key (>64 bytes) against stdlib hmac.
+	longKey := bytes.Repeat([]byte{0x11}, 96)
+	longInput := bytes.Repeat([]byte{0x22}, 512)
+	gotFirst, gotSecond := kdf2(longKey, longInput)
+	m := hmac.New(sha256.New, longKey)
+	_, _ = m.Write(longInput)
+	prk := m.Sum(nil)
+	m1 := hmac.New(sha256.New, prk)
+	_, _ = m1.Write([]byte{1})
+	wantFirst := m1.Sum(nil)
+	m2 := hmac.New(sha256.New, prk)
+	_, _ = m2.Write(wantFirst)
+	_, _ = m2.Write([]byte{2})
+	wantSecond := m2.Sum(nil)
+	if !bytes.Equal(gotFirst[:], wantFirst) || !bytes.Equal(gotSecond[:], wantSecond) {
+		t.Fatalf("large kdf2 mismatch:\nfirst  got=%x want=%x\nsecond got=%x want=%x", gotFirst, wantFirst, gotSecond, wantSecond)
+	}
+}
+
+type recordingHash struct {
+	hash.Hash
+	ops []string
+}
+
+func (r *recordingHash) Reset() {
+	r.ops = append(r.ops, "reset")
+	r.Hash.Reset()
+}
+
+func (r *recordingHash) Write(p []byte) (int, error) {
+	allZero := true
+	for _, b := range p {
+		if b != 0 {
+			allZero = false
+			break
+		}
+	}
+	if !allZero {
+		r.ops = append(r.ops, "nonzero")
+	} else {
+		switch len(p) {
+		case 63:
+			r.ops = append(r.ops, "zero63")
+		case 1:
+			r.ops = append(r.ops, "zero1")
+		default:
+			r.ops = append(r.ops, "zeroOther")
+		}
+	}
+	return r.Hash.Write(p)
+}
+
+func TestHashBlockAlignedInputsAndWipeSequence(t *testing.T) {
+	spy := &recordingHash{Hash: sha256.New()}
+	wipePooledSHA256(spy)
+	wantOps := []string{"reset", "zero63", "zero1", "reset"}
+	if len(spy.ops) != len(wantOps) {
+		t.Fatalf("wipePooledSHA256 ops = %v, want %v", spy.ops, wantOps)
+	}
+	for i := range wantOps {
+		if spy.ops[i] != wantOps[i] {
+			t.Fatalf("wipePooledSHA256 ops[%d] = %q, want %q (all=%v)", i, spy.ops[i], wantOps[i], spy.ops)
+		}
+	}
+
+	// Test hashChunksSensitive on exact 64-byte and 128-byte block-aligned inputs.
+	for _, tc := range []struct {
+		name    string
+		a, b, c []byte
+	}{
+		{name: "64B single", a: bytes.Repeat([]byte{0x11}, 64)},
+		{name: "64B split", a: bytes.Repeat([]byte{0x22}, 32), b: bytes.Repeat([]byte{0x33}, 32)},
+		{name: "128B single", a: bytes.Repeat([]byte{0x44}, 128)},
+		{name: "128B split", a: bytes.Repeat([]byte{0x55}, 64), b: bytes.Repeat([]byte{0x66}, 63), c: []byte{0x77}},
+		{name: "256B three-way", a: bytes.Repeat([]byte{0x88}, 64), b: bytes.Repeat([]byte{0x99}, 128), c: bytes.Repeat([]byte{0xaa}, 64)},
+	} {
+		t.Run("hashChunks/"+tc.name, func(t *testing.T) {
+			got := hashChunksSensitive(tc.a, tc.b, tc.c)
+			h := sha256.New()
+			_, _ = h.Write(tc.a)
+			_, _ = h.Write(tc.b)
+			_, _ = h.Write(tc.c)
+			var want [32]byte
+			h.Sum(want[:0])
+			if got != want {
+				t.Fatalf("hashChunksSensitive = %x, want %x", got, want)
+			}
+		})
+	}
+
+	// Test mixHashDigest on 64B, 128B, and >224B inputs aligned to 64-byte SHA-256 blocks
+	// (32 + 288 = 320 = 5*64, 32 + 352 = 384 = 6*64, plus 64B/128B fast paths).
+	var prev [32]byte
+	for i := range prev {
+		prev[i] = byte(i + 1)
+	}
+	for _, size := range []int{64, 128, 256, 288, 352, 4096} {
+		data := make([]byte, size)
+		for i := range data {
+			data[i] = byte(i*3 + 7)
+		}
+		got := mixHashDigest(prev, data)
+		h := sha256.New()
+		_, _ = h.Write(prev[:])
+		_, _ = h.Write(data)
+		var want [32]byte
+		h.Sum(want[:0])
+		if got != want {
+			t.Fatalf("mixHashDigest(len=%d) = %x, want %x", size, got, want)
+		}
+	}
+
+	// Test hmacSHA256Two when inner total (64 + len(part1) + len(part2)) > 192 and block-aligned.
+	key := bytes.Repeat([]byte{0x3c}, 32)
+	for _, payloadLen := range []int{192, 256} {
+		part1 := bytes.Repeat([]byte{0x5e}, payloadLen)
+		got := hmacSHA256Two(key, part1, nil)
+		mac := hmac.New(sha256.New, key)
+		_, _ = mac.Write(part1)
+		var want [32]byte
+		mac.Sum(want[:0])
+		if got != want {
+			t.Fatalf("hmacSHA256Two(len=%d) = %x, want %x", payloadLen, got, want)
+		}
+	}
+}
+
+func BenchmarkSymmetricStateMixAndEncrypt(b *testing.B) {
+	proto := []byte("Noise_IKelg2+hs2_25519_ChaChaPoly_SHA256")
+	var remoteStatic, ephemeral, shared [32]byte
+	for i := range remoteStatic {
+		remoteStatic[i] = byte(i + 1)
+		ephemeral[i] = byte(i + 33)
+		shared[i] = byte(i + 65)
+	}
+	for _, size := range []int{128, 48 * 1024} {
+		name := "small"
+		if size > 1024 {
+			name = "large"
+		}
+		b.Run(name, func(b *testing.B) {
+			plain := make([]byte, size)
+			dst := make([]byte, size+cryptography.ChaChaTagSize)
+			var staticSection [48]byte
+			var binding [32]byte
+			b.ReportAllocs()
+			b.SetBytes(int64(size))
+			b.ResetTimer()
+			for b.Loop() {
+				var s SymmetricState
+				InitSymmetricState(&s, proto)
+				if err := s.MixHash(nil); err != nil {
+					b.Fatal(err)
+				}
+				if err := s.MixHash(remoteStatic[:]); err != nil {
+					b.Fatal(err)
+				}
+				if err := s.MixHash(ephemeral[:]); err != nil {
+					b.Fatal(err)
+				}
+				if err := s.MixKey(shared[:]); err != nil {
+					b.Fatal(err)
+				}
+				if _, err := s.EncryptAndHash(staticSection[:], binding[:]); err != nil {
+					b.Fatal(err)
+				}
+				if _, err := s.EncryptAndHash(dst, plain); err != nil {
+					b.Fatal(err)
+				}
+				s.ReleaseSensitive()
+			}
+		})
 	}
 }
