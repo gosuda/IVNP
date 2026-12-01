@@ -119,6 +119,24 @@ jobs:
             exit 1
           fi
 
+          if [ "$BUILD_CONTAINER" = "true" ]; then
+            # Build ivnp-reseed while the git working tree is still completely
+            # clean (before creating dist/ or container-*/), so -buildvcs=true
+            # stamps the exact release tag identically in Build A and Clean B.
+            ./scripts/repro-build.sh "$reseed_a_bin" ./cmd/ivnp-reseed
+            GOCACHE="$clean_cache" "$clean_dir/scripts/repro-build.sh" "$reseed_clean_bin" ./cmd/ivnp-reseed
+            rsha_a=$(sha256sum -- "$reseed_a_bin" | awk '{ print $1 }')
+            rsha_b=$(sha256sum -- "$reseed_clean_bin" | awk '{ print $1 }')
+            echo "ivnp-reseed Build A SHA-256: $rsha_a"
+            echo "ivnp-reseed Clean B SHA-256: $rsha_b"
+            if [ "$rsha_a" != "$rsha_b" ]; then
+              echo "clean-room reproducibility mismatch for ivnp-reseed ${target}: ${rsha_a} != ${rsha_b}" >&2
+              go version -m "$reseed_a_bin" >&2 || true
+              go version -m "$reseed_clean_bin" >&2 || true
+              exit 1
+            fi
+          fi
+
           mkdir -p "dist/${name}"
           cp -- "$build_a_bin" "dist/${name}/${exe}"
 
@@ -149,17 +167,6 @@ jobs:
             mkdir -p "container-ivnpd/${GOOS}/${GOARCH}" "container-reseed/${GOOS}/${GOARCH}"
             cp -- "$build_a_bin" "container-ivnpd/${GOOS}/${GOARCH}/ivnpd"
             chmod 0755 "container-ivnpd/${GOOS}/${GOARCH}/ivnpd"
-
-            ./scripts/repro-build.sh "$reseed_a_bin" ./cmd/ivnp-reseed
-            GOCACHE="$clean_cache" "$clean_dir/scripts/repro-build.sh" "$reseed_clean_bin" ./cmd/ivnp-reseed
-            rsha_a=$(sha256sum -- "$reseed_a_bin" | awk '{ print $1 }')
-            rsha_b=$(sha256sum -- "$reseed_clean_bin" | awk '{ print $1 }')
-            echo "ivnp-reseed Build A SHA-256: $rsha_a"
-            echo "ivnp-reseed Clean B SHA-256: $rsha_b"
-            if [ "$rsha_a" != "$rsha_b" ]; then
-              echo "clean-room reproducibility mismatch for ivnp-reseed ${target}: ${rsha_a} != ${rsha_b}" >&2
-              exit 1
-            fi
             cp -- "$reseed_a_bin" "container-reseed/${GOOS}/${GOARCH}/ivnp-reseed"
             chmod 0755 "container-reseed/${GOOS}/${GOARCH}/ivnp-reseed"
             if [ "$(go env GOHOSTOS)/$(go env GOHOSTARCH)" = "${GOOS}/${GOARCH}" ]; then

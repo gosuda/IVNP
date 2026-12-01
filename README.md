@@ -31,7 +31,7 @@ Requires **Go 1.27+**.
 Each GitHub Release publishes reproducible static `ivnpd` binaries (with the embedded WebUI) for `linux/amd64`, `linux/arm64`, `darwin/amd64`, `darwin/arm64`, `windows/amd64`, and `windows/arm64`, alongside `SHA256SUMS`, a Sigstore provenance bundle (`ivnpd-<VERSION>.sigstore.json`), and multi-architecture Distroless OCI images (`ghcr.io/gosuda/ivnpd` and `ghcr.io/gosuda/ivnp-reseed`):
 
 ```sh
-VERSION="v0.9.0"
+VERSION="v0.9.1"
 ARCHIVE="ivnpd-${VERSION}-linux-amd64.tar.gz"
 BASE="https://github.com/gosuda/IVNP/releases/download/${VERSION}"
 

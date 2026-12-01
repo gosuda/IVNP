@@ -2,6 +2,13 @@
 
 This file records the observable changes of each `IVNP` release. The release workflow [`.github/workflows/release.yml`](.github/workflows/release.yml) publishes curated notes from `docs/releases/<tag>.md` when present and otherwise extracts the matching section from this file. A tag containing a hyphen (such as `v0.8.1-rc.1`) publishes a pre-release.
 
+## [v0.9.1] - 2026-12-01
+
+This patch release fixes clean-room VCS stamping order in `.github/workflows/release.yml` so `ivnp-reseed` container binaries build before `dist/` is created, publishing the full `v0.9.x` release artifact set (reproducible `ivnpd` binaries + SLSA v1.0 Build Level 2 multi-arch GHCR images for `ivnpd` and `ivnp-reseed`).
+
+### Release Pipeline
+- **Clean-room `ivnp-reseed` build order (`.github/workflows/release.yml`)**: Runs `scripts/repro-build.sh ./cmd/ivnp-reseed` (Build A and clean-room Build B) before creating `dist/` or `container-*/` directories inside the checkout so Go `-buildvcs=true` stamps identical clean release tags on both builds.
+
 ## [v0.9.0] - 2026-12-01
 
 This minor release adds graceful participating transit tunnel draining on shutdown across `controlplane`, `node`, the public `gosuda.org/ivnp` Go API, `ivnpd`, and `ivnp-reseed`, introduces per-network transport and Veil SNI/fallback controls in `cmd/ivnp-reseed`, adds relaxed loopback fallback limits for single-port `:443` HTTPS co-hosting, ships SLSA v1.0 Build Level 2 multi-architecture Distroless container images on GitHub Container Registry (GHCR), and adds contributor and white-label production node deployment documentation.
