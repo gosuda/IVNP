@@ -55,7 +55,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	webUIListen := flags.String("webui-listen", defaultWebUIListenAddress, "WebUI listen address")
 	webUIAuth := flags.Bool("webui-auth", true, "require authentication for non-loopback or proxied WebUI access")
 	webUIToken := flags.String("webui-token", "", "WebUI bearer token (overrides IVNPD_WEBUI_TOKEN)")
-	webUIAllowedHosts := flags.String("webui-allowed-hosts", "", "comma-separated public Host names allowed for reverse-proxied WebUI access (for example via Portal Tunnel)")
+	webUIAllowedHosts := flags.String("webui-allowed-hosts", "", "comma-separated public Host names allowed for reverse-proxied WebUI access")
 	webUIRemoteWrite := flags.Bool("webui-remote-write", false, "allow WebUI configuration writes and restarts from non-loopback or proxied clients")
 	webUIShowPeers := flags.Bool("webui-show-peers", false, "expose peer router identities for non-loopback or proxied WebUI clients")
 	httpProxyEnabled := flags.Bool("http-proxy", true, "enable local HTTP outproxy (default :4444)")

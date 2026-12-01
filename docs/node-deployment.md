@@ -474,8 +474,6 @@ sudo -u ivnp /usr/local/bin/ivnpd -config /etc/ivnp/ivnp.conf -test-config
 
 Port `443` is not required. Any reachable TCP/UDP port (such as `14443`, `24443`, or `39898`) works across all four transports (`VTLS`, `VQUIC`, `NTCP2`, `SSU2`): simply update `bind_port`, `advertise_port`, and your firewall rules.
 
-If your host sits behind CGNAT or cannot accept inbound port forwards, see [Deploying IVNP through Portal Tunnel](portal-tunnel-deployment.md) for publishing `ivnp-reseed` over Portal HTTPS, exposing loopback-bound `ivnpd` WebUI with `-webui-allowed-hosts`, and tunneling inbound `NTCP2`/`VTLS` over Portal raw TCP (`--tcp`).
-
 If you want to serve **both** your HTTPS reseed endpoint (or an existing website) **and** your IVNP router on port `443`, choose between two architectures:
 
 | Architecture | Front Door on `:443` | Tradeoffs |

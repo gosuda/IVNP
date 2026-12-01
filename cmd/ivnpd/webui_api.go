@@ -332,10 +332,11 @@ func (s *WebUIServer) capabilities(r *http.Request) statusCapabilities {
 }
 
 // peerIdentitiesVisible applies the peer identity policy: direct local
-// loopback requests on a loopback listener see peers; remote and
-// reverse-proxied requests require -webui-show-peers.
+// loopback requests on a loopback-only listener see peers; non-loopback
+// listeners and listeners with external allowed hosts require
+// -webui-show-peers because a local proxy shares the loopback peer address.
 func (s *WebUIServer) peerIdentitiesVisible(r *http.Request) bool {
-	return (s.policy.loopback && requestIsLocalLoopback(r)) || s.config.ShowPeers
+	return (s.policy.loopback && !s.policy.externalAllowed && requestIsLocalLoopback(r)) || s.config.ShowPeers
 }
 
 func (s *WebUIServer) handleMetrics(w http.ResponseWriter, r *http.Request) {

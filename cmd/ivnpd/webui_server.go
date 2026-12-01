@@ -19,6 +19,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -31,7 +32,10 @@ import (
 //go:embed all:webui/build
 var webUIStaticFS embed.FS
 
-const defaultWebUIListenAddress = "127.0.0.1:7070"
+const (
+	defaultWebUIListenAddress = "127.0.0.1:7070"
+	webUISSEWriteTimeout      = 15 * time.Second
+)
 
 var (
 	errWebUINodeRequired      = errors.New("webui: node is required")
@@ -51,7 +55,7 @@ type WebUIConfig struct {
 	ConfigPath    string
 	DisableAuth   bool
 	// AllowedHosts lists exact public Host names accepted when the WebUI is
-	// reached through a local reverse proxy or Portal Tunnel.
+	// reached through a local reverse proxy.
 	AllowedHosts []string
 	// AllowRemoteWrite permits configuration writes and restarts from
 	// non-loopback or reverse-proxied clients.
@@ -65,10 +69,11 @@ type WebUIConfig struct {
 }
 
 type webUIAccessPolicy struct {
-	loopback     bool
-	listenHost   string
-	requireAuth  bool
-	allowedHosts map[string]struct{}
+	loopback        bool
+	externalAllowed bool
+	listenHost      string
+	requireAuth     bool
+	allowedHosts    map[string]struct{}
 }
 
 type trafficSample struct {
@@ -155,7 +160,7 @@ func NewWebUIServer(cfg WebUIConfig, node *node.Subsystem, logger *slog.Logger, 
 			logger.Info("WebUI authentication token generated", "token", cfg.BearerToken)
 		}
 	}
-	policy, err := parseWebUIAccessPolicy(cfg.ListenAddress, cfg.BearerToken, cfg.DisableAuth, cfg.AllowedHosts)
+	policy, err := buildWebUIAccessPolicy(cfg.ListenAddress, cfg.BearerToken, cfg.DisableAuth, allowedHosts)
 	if err != nil {
 		return nil, err
 	}
@@ -260,6 +265,10 @@ func parseWebUIAccessPolicy(listenAddress, bearerToken string, disableAuth bool,
 	if err != nil {
 		return webUIAccessPolicy{}, err
 	}
+	return buildWebUIAccessPolicy(listenAddress, bearerToken, disableAuth, normalizedAllowed)
+}
+
+func buildWebUIAccessPolicy(listenAddress, bearerToken string, disableAuth bool, normalizedAllowed map[string]struct{}) (webUIAccessPolicy, error) {
 	host, _, err := net.SplitHostPort(listenAddress)
 	if err != nil {
 		return webUIAccessPolicy{}, fmt.Errorf("webui: listen address must include host and port: %w", err)
@@ -270,7 +279,13 @@ func parseWebUIAccessPolicy(listenAddress, bearerToken string, disableAuth bool,
 			return webUIAccessPolicy{}, errWebUITokenRequired
 		}
 		requireAuth := !disableAuth && (bearerToken != "" || externalAllowed)
-		return webUIAccessPolicy{loopback: true, listenHost: "localhost", requireAuth: requireAuth, allowedHosts: normalizedAllowed}, nil
+		return webUIAccessPolicy{
+			loopback:        true,
+			externalAllowed: externalAllowed,
+			listenHost:      "localhost",
+			requireAuth:     requireAuth,
+			allowedHosts:    normalizedAllowed,
+		}, nil
 	}
 	ip := net.ParseIP(host)
 	if ip != nil && ip.IsLoopback() {
@@ -278,10 +293,22 @@ func parseWebUIAccessPolicy(listenAddress, bearerToken string, disableAuth bool,
 			return webUIAccessPolicy{}, errWebUITokenRequired
 		}
 		requireAuth := !disableAuth && (bearerToken != "" || externalAllowed)
-		return webUIAccessPolicy{loopback: true, listenHost: host, requireAuth: requireAuth, allowedHosts: normalizedAllowed}, nil
+		return webUIAccessPolicy{
+			loopback:        true,
+			externalAllowed: externalAllowed,
+			listenHost:      host,
+			requireAuth:     requireAuth,
+			allowedHosts:    normalizedAllowed,
+		}, nil
 	}
 	if disableAuth {
-		return webUIAccessPolicy{loopback: false, listenHost: host, requireAuth: false, allowedHosts: normalizedAllowed}, nil
+		return webUIAccessPolicy{
+			loopback:        false,
+			externalAllowed: externalAllowed,
+			listenHost:      host,
+			requireAuth:     false,
+			allowedHosts:    normalizedAllowed,
+		}, nil
 	}
 	if ip == nil && host != "0.0.0.0" {
 		return webUIAccessPolicy{}, fmt.Errorf("webui: listen host %q is not a valid IP or hostname", host)
@@ -289,7 +316,13 @@ func parseWebUIAccessPolicy(listenAddress, bearerToken string, disableAuth bool,
 	if len(bearerToken) < 16 {
 		return webUIAccessPolicy{}, errWebUITokenRequired
 	}
-	return webUIAccessPolicy{loopback: false, listenHost: host, requireAuth: true, allowedHosts: normalizedAllowed}, nil
+	return webUIAccessPolicy{
+		loopback:        false,
+		externalAllowed: externalAllowed,
+		listenHost:      host,
+		requireAuth:     true,
+		allowedHosts:    normalizedAllowed,
+	}, nil
 }
 
 func parseWebUIAllowedHosts(raw string) ([]string, error) {
@@ -335,12 +368,15 @@ func normalizeWebUIAllowedHost(raw string) (string, error) {
 	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
 		inner := host[1 : len(host)-1]
 		addr, err := netip.ParseAddr(inner)
-		if err != nil || !addr.Is6() {
+		if err != nil || !addr.Is6() || !validAllowedHostIP(addr) {
 			return "", fmt.Errorf("%w: %q", errWebUIInvalidHost, raw)
 		}
 		return addr.Unmap().String(), nil
 	}
 	if addr, err := netip.ParseAddr(host); err == nil {
+		if !validAllowedHostIP(addr) {
+			return "", fmt.Errorf("%w: %q", errWebUIInvalidHost, raw)
+		}
 		return addr.Unmap().String(), nil
 	}
 	if strings.Contains(host, ":") {
@@ -365,6 +401,14 @@ func normalizeWebUIAllowedHost(raw string) (string, error) {
 	return host, nil
 }
 
+func validAllowedHostIP(addr netip.Addr) bool {
+	if addr.Zone() != "" {
+		return false
+	}
+	addr = addr.Unmap()
+	return !addr.IsUnspecified() && !addr.IsMulticast()
+}
+
 func hasExternalAllowedHost(allowed map[string]struct{}) bool {
 	for host := range allowed {
 		if !isLoopbackHost(host) {
@@ -378,8 +422,8 @@ func isLoopbackHost(host string) bool {
 	if strings.EqualFold(strings.TrimSuffix(host, "."), "localhost") {
 		return true
 	}
-	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
+	addr, err := netip.ParseAddr(host)
+	return err == nil && addr.Zone() == "" && addr.Unmap().IsLoopback()
 }
 
 func normalizedRequestHost(hostPort string) string {
@@ -390,6 +434,9 @@ func normalizedRequestHost(hostPort string) string {
 		host = host[1 : len(host)-1]
 	}
 	if addr, err := netip.ParseAddr(host); err == nil {
+		if addr.Zone() != "" {
+			return ""
+		}
 		return addr.Unmap().String()
 	}
 	return strings.ToLower(strings.TrimSuffix(host, "."))
@@ -734,14 +781,14 @@ func (p webUIAccessPolicy) allowsHost(hostPort string) bool {
 		_, ok := p.allowedHosts[host]
 		return ok
 	}
-	ip := net.ParseIP(host)
+	_, ipErr := netip.ParseAddr(host)
 	switch {
 	case p.loopback:
 		return false
 	case p.requireAuth:
 		return true
 	default:
-		return ip != nil
+		return ipErr == nil
 	}
 }
 
@@ -755,10 +802,76 @@ func sameOriginRequest(r *http.Request) bool {
 		return true
 	}
 	parsed, err := url.Parse(origin)
-	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") {
+	if err != nil || parsed.User != nil || parsed.Path != "" || parsed.RawQuery != "" || parsed.Fragment != "" {
 		return false
 	}
-	return strings.EqualFold(parsed.Host, r.Host)
+	var defaultPort string
+	switch strings.ToLower(parsed.Scheme) {
+	case "http":
+		defaultPort = "80"
+	case "https":
+		defaultPort = "443"
+	default:
+		return false
+	}
+	originHost, originPort, ok := canonicalHostPort(parsed.Host, defaultPort)
+	if !ok {
+		return false
+	}
+	reqHost, reqPort, ok := canonicalHostPort(r.Host, defaultPort)
+	if !ok {
+		return false
+	}
+	return originHost == reqHost && originPort == reqPort
+}
+
+func canonicalHostPort(hostPort, defaultPort string) (string, string, bool) {
+	trimmed := strings.TrimSpace(hostPort)
+	if trimmed == "" {
+		return "", "", false
+	}
+	var rawHost, port string
+	switch {
+	case strings.HasPrefix(trimmed, "["):
+		if h, p, err := net.SplitHostPort(trimmed); err == nil {
+			rawHost, port = h, p
+		} else if strings.HasSuffix(trimmed, "]") {
+			rawHost = trimmed[1 : len(trimmed)-1]
+			port = defaultPort
+		} else {
+			return "", "", false
+		}
+	case strings.Count(trimmed, ":") == 1:
+		h, p, err := net.SplitHostPort(trimmed)
+		if err != nil {
+			return "", "", false
+		}
+		rawHost, port = h, p
+	case strings.Contains(trimmed, ":"):
+		return "", "", false
+	default:
+		rawHost = trimmed
+		port = defaultPort
+	}
+	if rawHost == "" || port == "" {
+		return "", "", false
+	}
+	portNum, err := strconv.ParseUint(port, 10, 16)
+	if err != nil || portNum == 0 {
+		return "", "", false
+	}
+	canonicalPort := strconv.FormatUint(portNum, 10)
+	if addr, addrErr := netip.ParseAddr(rawHost); addrErr == nil {
+		if addr.Zone() != "" {
+			return "", "", false
+		}
+		return addr.Unmap().String(), canonicalPort, true
+	}
+	host := strings.ToLower(strings.TrimSuffix(rawHost, "."))
+	if host == "" {
+		return "", "", false
+	}
+	return host, canonicalPort, true
 }
 
 func (s *WebUIServer) isAuthorized(r *http.Request) bool {
@@ -783,8 +896,7 @@ func (s *WebUIServer) handleEvents(w http.ResponseWriter, r *http.Request) {
 		methodNotAllowed(w, http.MethodGet)
 		return
 	}
-	flusher, ok := w.(http.Flusher)
-	if !ok {
+	if _, ok := w.(http.Flusher); !ok {
 		http.Error(w, "streaming unavailable", http.StatusInternalServerError)
 		return
 	}
@@ -797,8 +909,7 @@ func (s *WebUIServer) handleEvents(w http.ResponseWriter, r *http.Request) {
 		writeRestarting(w)
 		return
 	}
-	// Clear the HTTP server WriteTimeout so long-lived SSE streams stay open.
-	_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
+	rc := http.NewResponseController(w)
 
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache, no-store")
@@ -822,10 +933,9 @@ func (s *WebUIServer) handleEvents(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "telemetry unavailable", http.StatusInternalServerError)
 		return
 	}
-	if _, err = fmt.Fprintf(w, "event: metrics\ndata: %s\n\n", initial); err != nil {
+	if err = writeSSEMetricsFrame(w, rc, initial); err != nil {
 		return
 	}
-	flusher.Flush()
 
 	var serverDone <-chan struct{}
 	if s.ctx != nil {
@@ -841,12 +951,25 @@ func (s *WebUIServer) handleEvents(w http.ResponseWriter, r *http.Request) {
 			if !open {
 				return
 			}
-			if _, err = fmt.Fprintf(w, "event: metrics\ndata: %s\n\n", message); err != nil {
+			if err = writeSSEMetricsFrame(w, rc, message); err != nil {
 				return
 			}
-			flusher.Flush()
 		}
 	}
+}
+
+// writeSSEMetricsFrame writes and flushes one SSE frame under a bounded write
+// deadline, then clears the deadline so the stream stays open while idle.
+func writeSSEMetricsFrame(w http.ResponseWriter, rc *http.ResponseController, payload []byte) error {
+	_ = rc.SetWriteDeadline(time.Now().Add(webUISSEWriteTimeout))
+	if _, err := fmt.Fprintf(w, "event: metrics\ndata: %s\n\n", payload); err != nil {
+		return err
+	}
+	if err := rc.Flush(); err != nil {
+		return err
+	}
+	_ = rc.SetWriteDeadline(time.Time{})
+	return nil
 }
 
 func (s *WebUIServer) broadcastLoop() {

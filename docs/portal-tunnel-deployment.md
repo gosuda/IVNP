@@ -1,6 +1,9 @@
 # Deploying IVNP through Portal Tunnel
 
-[Portal Tunnel](https://github.com/gosuda/portal-tunnel) (`portal`) publishes loopback-bound local services to the public Internet through self-hosted or community relays without inbound port forwarding, firewall rules, DNS API credentials, or external TLS reverse proxies. This guide documents which IVNP services and P2P router transports are compatible with Portal Tunnel (`v2.8.0+`), why specific wire-level boundaries apply, and how to deploy `ivnp-reseed`, `ivnpd` WebUI, and NAT-bypassed `ivnpd` P2P routers safely.
+[Portal Tunnel](https://github.com/gosuda/portal-tunnel) (`portal`) publishes loopback-bound local services to the public Internet through self-hosted or community relays without inbound port forwarding, firewall rules, DNS API credentials, or external TLS reverse proxies. This standalone reference documents which IVNP services and P2P router transports are compatible with Portal Tunnel (`v2.8.0+`), why specific wire-level boundaries apply, and how to deploy `ivnp-reseed`, `ivnpd` WebUI, and NAT-bypassed `ivnpd` P2P routers safely.
+
+> [!NOTE]
+> Direct deployment on a host with a public IP and open TCP/UDP ports ([Node Deployment Guide](node-deployment.md)) is the recommended production topology for IVNP relays, floodfills, and reseed servers. Use Portal Tunnel only as a constrained fallback when direct inbound port forwarding is unavailable, because relay hops cap concurrent TCP bridges (`128`), prevent inbound `SSU2`/`VQUIC` UDP traffic, and concentrate routers behind a shared relay IP.
 
 All examples use RFC 5737 documentation IP addresses (`203.0.113.10`) and generic hostnames (`portal.example.com`, `example.org`). Replace them with your relay URL, resolved public IP, and generated secrets.
 
@@ -21,7 +24,7 @@ Portal Tunnel offers three relay transport modes: **HTTPS stream** (default, por
 | **`VTLS` Router Transport** (`netId = 105`) | `127.0.0.1:<port>` | **Incompatible** | **Supported** | N/A | Cannot use Portal HTTPS `:443` (see below). Shares one `--tcp` lease port with `NTCP2` via `share_port = true` (`SharedPortMux`). |
 | **`SSU2` Router Transport** (`netId = 2` and `105`) | Outbound UDP | N/A | N/A | **Incompatible** | Exceeds Portal's `1238`-byte UDP datagram cap (see below). Keep `[ssu2] outbound_only = true` so direct outbound UDP works behind NAT without Portal. |
 | **`VQUIC` Router Transport** (`netId = 105`) | Outbound UDP | N/A | N/A | **Incompatible** | Exceeds Portal's `1238`-byte UDP datagram cap (see below). Keep `[vquic] outbound_only = true` or disable inbound `VQUIC`. |
-| **HTTP Proxy (`:4444`), SOCKS5 (`:4447`), SAM v3.3 (`:7656/:7655`)** | `127.0.0.1` | **Do not expose** | **Do not expose** | **Do not expose** | Unauthenticated local client bridges. Exposing them creates an open I2P/outproxy/SAM relay. |
+| **HTTP Proxy (`:4444`), SOCKS5 (`:4447`), SAM v3.3 (`:7656/:7655`)** | `127.0.0.1` | **Do not expose** | **Do not expose** | **Do not expose** | Local client bridges (unauthenticated by default). Exposing them creates an open I2P/outproxy/SAM relay. |
 
 ### Wire-Level Boundaries
 
@@ -162,9 +165,9 @@ By default, `ivnpd` binds its embedded Web Console to `127.0.0.1:7070` and rejec
 
 When `-webui-allowed-hosts` includes any non-loopback hostname on a loopback-bound listener:
 
-- **Exact hostname matching**: Wildcards (`*.portal.example.com`), schemes, paths, and ports are rejected at startup. On a multi-tenant Portal relay, exact host matching prevents another tenant's subdomain or a DNS-rebinding page from targeting your loopback WebUI.
+- **Exact hostname matching**: Wildcards (`*.portal.example.com`), schemes, paths, ports, IPv6 zones, unspecified IPs, and multicast IPs are rejected at startup. On a multi-tenant Portal relay, exact host matching prevents another tenant's subdomain or a DNS-rebinding page from targeting your loopback WebUI.
 - **Fail-closed authentication**: Unless `-webui-auth=false` is explicitly set, `ivnpd` enforces a Bearer token of at least `16` bytes on `/api/*` and `/varz` (auto-generating and logging one if `IVNPD_WEBUI_TOKEN` and `-webui-token` are empty).
-- **Proxied request isolation**: Requests arriving on `127.0.0.1` with a non-loopback `Host` header or reverse-proxy forwarding headers (`Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host`, `X-Forwarded-Proto`) are classified as remote. Configuration edits, rollbacks, peer imports, and router restarts remain blocked unless `-webui-remote-write` is explicitly enabled, and peer `.b32.i2p` identities remain hidden unless `-webui-show-peers` is explicitly enabled. Direct local access (`http://127.0.0.1:7070`) retains full local privileges.
+- **Fail-closed listener isolation**: Because a local TCP/TLS proxy shares the `127.0.0.1` peer address and can forward client-controlled `Host` headers without injecting `X-Forwarded-*` headers, configuring any non-loopback host in `-webui-allowed-hosts` classifies every request on that WebUI listener as remote. Configuration edits, rollbacks, peer imports, and router restarts remain blocked unless `-webui-remote-write` is explicitly enabled, and peer `.b32.i2p` identities remain hidden unless `-webui-show-peers` is explicitly enabled. For local administrative operations while keeping the remote WebUI read-only, use the loopback Control API (`127.0.0.1:7650`) or edit `ivnp.conf` directly on the host.
 
 ### 1. Start `ivnpd` with `-webui-allowed-hosts`
 
