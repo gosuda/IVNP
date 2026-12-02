@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/netip"
 	"sync"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -1363,4 +1364,85 @@ func TestTransportMuxSetupTimeoutIsTerminalWithoutSpinning(t *testing.T) {
 			t.Fatalf("NTCP2 EnsureSession attempts = %d, want 1 (no retry spin after shared timeout)", ntcp2Ensures)
 		}
 	})
+}
+
+func TestIsRetryableTransportErrorIncludesWriteRefusedAndReset(t *testing.T) {
+	for _, errno := range []syscall.Errno{
+		syscall.ECONNREFUSED,
+		syscall.ECONNRESET,
+		syscall.EPIPE,
+		syscall.EHOSTUNREACH,
+		syscall.ENETUNREACH,
+	} {
+		err := &net.OpError{Op: "write", Net: "udp", Err: errno}
+		if !IsRetryableTransportError(err) {
+			t.Fatalf("IsRetryableTransportError(write %v) = false, want true", errno)
+		}
+	}
+}
+
+type notifySendTransport struct {
+	*muxTestTransport
+	sent chan struct{}
+}
+
+func (n *notifySendTransport) Send(ctx context.Context, peer foundation.Hash, message foundation.I2NPMessage) error {
+	err := n.muxTestTransport.Send(ctx, peer, message)
+	select {
+	case n.sent <- struct{}{}:
+	default:
+	}
+	return err
+}
+
+func (n *notifySendTransport) PreparedSession(peer foundation.Hash) (dataplane.RouterSessionSender, error) {
+	n.mu.Lock()
+	authenticated := n.authenticated
+	n.mu.Unlock()
+	if !authenticated {
+		return nil, dataplane.RouterErrSessionUnavailable
+	}
+	return muxMessageSender(func(ctx context.Context, message foundation.I2NPMessage) error {
+		return n.Send(ctx, peer, message)
+	}), nil
+}
+
+func TestTransitSessionConnectorDialsKnownPeerAndDelivers(t *testing.T) {
+	database, peer := muxTestPeer(t, true, false)
+	ntcp2 := &notifySendTransport{muxTestTransport: new(muxTestTransport), sent: make(chan struct{}, 1)}
+	mux, err := NewTransportMux(TransportMuxConfig{Database: database, NTCP2: ntcp2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mux.Start(t.Context(), dataplane.RouterTransportBindings{}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = mux.Close() })
+
+	connector := NewTransitSessionConnector(mux, func() uint64 { return 1_000 }, nil, nil)
+	t.Cleanup(func() { _ = connector.Close() })
+
+	msg := foundation.I2NPMessage{
+		Header:  foundation.I2NPHeader{Type: foundation.I2NPTunnelGateway, ID: 7, Expiration: 60_000},
+		Payload: []byte("transit payload"),
+	}
+	// Non-RouterErrSessionUnavailable errors must not be enqueued.
+	if connector.Enqueue(peer, msg, errors.New("other error")) {
+		t.Fatal("Enqueue accepted non-SessionUnavailable error")
+	}
+	// Known NetDB peer enqueues, dials asynchronously, and flushes queued message.
+	if !connector.Enqueue(peer, msg, dataplane.RouterErrSessionUnavailable) {
+		t.Fatal("Enqueue rejected valid participating transit delivery")
+	}
+	timer := time.NewTimer(3 * time.Second)
+	defer timer.Stop()
+	select {
+	case <-ntcp2.sent:
+	case <-timer.C:
+		_, _, _, sends := ntcp2.counts()
+		t.Fatalf("TransitSessionConnector did not dial and flush queued frame (sends=%d)", sends)
+	}
+	if _, _, _, sends := ntcp2.counts(); sends != 1 {
+		t.Fatalf("TransitSessionConnector sends = %d, want 1", sends)
+	}
 }

@@ -39,29 +39,36 @@ type ExplorerConfig struct {
 	// IdleCheckInterval is the quiescence duration in milliseconds between idle
 	// sweeps when IdleRouterTarget is set. Zero defaults to 10 minutes.
 	IdleCheckInterval uint64
+	// MinFloodfillTarget triggers alternating RouterInfoLookup probes for random
+	// keys while the local routing table knows fewer floodfills than this target,
+	// because ExplorationLookup (type 3) replies intentionally exclude floodfills.
+	MinFloodfillTarget int
 }
 
 // Explorer starts enough type-3 lookups per Maintain call to fill its bounded
 // four-request window. Each target belongs to exactly one XOR bucket.
 type Explorer struct {
-	pendingDone       [explorerBootstrapMaxInflight]<-chan LookupResult
-	table             *Table
-	requests          *RequestManager
-	now               func() uint64
-	rand              io.Reader
-	aggressive        func() bool
-	nextAt            [BucketCount]uint64
-	idleCheckInterval uint64
-	quiescentUntil    uint64
-	idleRouterTarget  int
-	cursor            int
-	lastTableLen      int
-	dryCompletions    int
-	minimum           uint16
-	failures          [BucketCount]uint8
-	pendingBucket     [explorerBootstrapMaxInflight]uint8
-	inflight          uint8
-	closed            bool
+	pendingDone        [explorerBootstrapMaxInflight]<-chan LookupResult
+	table              *Table
+	requests           *RequestManager
+	now                func() uint64
+	rand               io.Reader
+	aggressive         func() bool
+	nextAt             [BucketCount]uint64
+	idleCheckInterval  uint64
+	quiescentUntil     uint64
+	idleRouterTarget   int
+	minFloodfillTarget int
+	cursor             int
+	lastTableLen       int
+	lastFloodfillCount int
+	dryCompletions     int
+	minimum            uint16
+	failures           [BucketCount]uint8
+	pendingBucket      [explorerBootstrapMaxInflight]uint8
+	inflight           uint8
+	probeFloodfill     bool
+	closed             bool
 }
 
 func NewExplorer(config ExplorerConfig) (*Explorer, error) {
@@ -82,11 +89,13 @@ func NewExplorer(config ExplorerConfig) (*Explorer, error) {
 	if config.IdleRouterTarget > 0 && idleInterval == 0 {
 		idleInterval = explorerDefaultIdleCheckMillis
 	}
+	initialRouters, initialFloodfills := config.Table.Counts()
 	return &Explorer{
 		table: config.Table, requests: config.Requests, now: config.Now, rand: config.Rand,
 		minimum: uint16(minimum), aggressive: config.Aggressive,
 		idleRouterTarget: config.IdleRouterTarget, idleCheckInterval: idleInterval,
-		lastTableLen: config.Table.Len(),
+		minFloodfillTarget: config.MinFloodfillTarget,
+		lastTableLen:       initialRouters, lastFloodfillCount: initialFloodfills,
 	}, nil
 }
 
@@ -109,27 +118,35 @@ func (e *Explorer) Maintain(ctx context.Context) error {
 	var occupancy [BucketCount]uint16
 	e.table.BucketOccupancy(&occupancy)
 	e.drain(now, &occupancy)
-	tableLen := e.table.Len()
+	tableLen, floodfillCount := e.table.Counts()
 	if tableLen == 0 {
 		return nil
 	}
 	aggressive := e.aggressive != nil && e.aggressive()
 	if e.idleRouterTarget > 0 {
-		if tableLen > e.lastTableLen {
+		if tableLen > e.lastTableLen || floodfillCount > e.lastFloodfillCount {
 			e.lastTableLen = tableLen
+			e.lastFloodfillCount = floodfillCount
 			e.dryCompletions = 0
 			e.quiescentUntil = 0
-		} else if tableLen < e.lastTableLen {
-			e.lastTableLen = tableLen
+		} else {
+			if tableLen < e.lastTableLen {
+				e.lastTableLen = tableLen
+			}
+			if floodfillCount < e.lastFloodfillCount {
+				e.lastFloodfillCount = floodfillCount
+			}
 		}
 		if aggressive || tableLen < e.idleRouterTarget {
 			e.lastTableLen = tableLen
+			e.lastFloodfillCount = floodfillCount
 			e.dryCompletions = 0
 			e.quiescentUntil = 0
 		} else if e.quiescentUntil > now {
 			return nil
 		}
 	}
+	needFloodfills := e.minFloodfillTarget > 0 && floodfillCount < e.minFloodfillTarget
 	maxInflight := explorerSteadyMaxInflight
 	minimum := e.minimum
 	if aggressive {
@@ -147,7 +164,17 @@ func (e *Explorer) Maintain(ctx context.Context) error {
 			e.deferBucket(bucket, now)
 			return err
 		}
-		done, err := e.requests.Explore(ctx, target)
+		var done <-chan LookupResult
+		if needFloodfills {
+			e.probeFloodfill = !e.probeFloodfill
+		} else {
+			e.probeFloodfill = false
+		}
+		if e.probeFloodfill {
+			done, err = e.requests.LookupRouterInfo(ctx, target)
+		} else {
+			done, err = e.requests.Explore(ctx, target)
+		}
 		if err != nil {
 			if errors.Is(err, ErrNoFloodfill) {
 				e.cursor = bucket
@@ -221,9 +248,10 @@ func (e *Explorer) recordCompletion(now uint64) {
 	if e.idleRouterTarget <= 0 {
 		return
 	}
-	tableLen := e.table.Len()
-	if tableLen > e.lastTableLen {
+	tableLen, floodfillCount := e.table.Counts()
+	if tableLen > e.lastTableLen || floodfillCount > e.lastFloodfillCount {
 		e.lastTableLen = tableLen
+		e.lastFloodfillCount = floodfillCount
 		e.dryCompletions = 0
 		e.quiescentUntil = 0
 		return
@@ -231,8 +259,12 @@ func (e *Explorer) recordCompletion(now uint64) {
 	if tableLen < e.lastTableLen {
 		e.lastTableLen = tableLen
 	}
+	if floodfillCount < e.lastFloodfillCount {
+		e.lastFloodfillCount = floodfillCount
+	}
 	if tableLen < e.idleRouterTarget || (e.aggressive != nil && e.aggressive()) {
 		e.lastTableLen = tableLen
+		e.lastFloodfillCount = floodfillCount
 		e.dryCompletions = 0
 		e.quiescentUntil = 0
 		return

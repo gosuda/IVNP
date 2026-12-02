@@ -1247,3 +1247,68 @@ func TestRequestManagerStoreCompletionDoesNotCancelInFlightSendContext(t *testin
 		t.Fatalf("request context after worker returned = %v, want context.Canceled", sendCtx.Err())
 	}
 }
+
+func TestRequestManagerSkipsNonFloodfillReferralsAndPromotesFallbackFloodfill(t *testing.T) {
+	database := NewDatabase(foundation.Hash{}, DefaultBucketCapacity)
+	ff1 := requestTestHash(0x10)
+	nonFF := requestTestHash(0x11) // closer to key than ff2, but NOT a floodfill
+	ff2 := requestTestHash(0x20)
+	key := requestTestHash(0x12)
+
+	addRequestTestFloodfill(database, ff1)
+	addRequestTestFloodfill(database, ff2)
+	// Store nonFF with Floodfill=false so it is known as a regular relay.
+	database.Routers().putSyntheticForTest(nonFF, 0, false)
+
+	sender := new(requestTestSender)
+	now := uint64(100)
+	manager, err := NewRequestManager(database, sender, requestTestRoute{gateway: requestTestHash(0x90)}, RequestManagerConfig{
+		Capacity:      4,
+		MaxCandidates: 4,
+		TimeoutMillis: 60_000,
+		Now:           func() uint64 { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer manager.Close()
+
+	waiter, err := manager.LookupLeaseSet(t.Context(), key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager.active.Wait()
+
+	// ff1 responds with a DSR referring only to nonFF (not a floodfill).
+	// RequestManager must skip nonFF and query ff2 (fallback floodfill) next.
+	manager.HandleDatabaseSearchReply(t.Context(), foundation.I2NPDatabaseSearchReplyMessage{
+		Key:   key,
+		From:  ff1,
+		Peers: nonFF[:],
+	})
+	manager.active.Wait()
+
+	sender.mu.Lock()
+	sentPeers := append([]foundation.Hash(nil), sender.peers...)
+	sender.mu.Unlock()
+	for _, peer := range sentPeers {
+		if peer == nonFF {
+			t.Fatalf("DatabaseLookup sent to non-floodfill referral %x; peers=%v", nonFF[:4], sentPeers)
+		}
+	}
+	foundFF2 := false
+	for _, peer := range sentPeers {
+		if peer == ff2 {
+			foundFF2 = true
+		}
+	}
+	if !foundFF2 {
+		t.Fatalf("fallback floodfill ff2 was not queried; peers=%v", sentPeers)
+	}
+
+	// Complete lookup cleanly.
+	manager.HandleDatabaseStore(t.Context(), foundation.I2NPDatabaseStoreMessage{Key: key, Type: foundation.I2NPStoreLeaseSet2})
+	if outcome := <-waiter; outcome.Err != nil {
+		t.Fatalf("lookup completion = %#v", outcome)
+	}
+}

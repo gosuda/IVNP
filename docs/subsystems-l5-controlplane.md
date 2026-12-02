@@ -74,13 +74,17 @@ type destinationRuntime struct {
 2. **Coalesced Route Preparation (`prepareRoute`)**:
    - Bounded by `PreparationCapacity = 16` concurrent preparations, `RouteCapacity = 64` cached routes, and `WaiterCapacity = 256` waiting callers (`PreparationTimeout = 30s`).
    - Looks up the target's `LeaseSet` via the destination's private `RequestManager` (or resolves and decrypts the daily `EncryptedLeaseSet` if a `RemoteELSContext` is installed for `target`).
-   - Selects the best usable encryption key (`CryptoMLKEM1024X25519` -> `CryptoMLKEM768X25519` -> `CryptoX25519`) and ranks candidate `Lease2` entries via composite RTT EWMA + packet loss scoring (`rankedLeases2`, seeded by `PeerProfiles.MeanRTTMicros`). Direct-fallback probing also classifies RFC 6598 CGNAT (`100.64.0.0/10`) gateways cleanly.
+   - Selects the best usable encryption key (`CryptoMLKEM1024X25519` -> `CryptoMLKEM768X25519` -> `CryptoX25519`), ranks candidate `Lease2` entries via composite RTT EWMA + packet loss scoring (`rankedLeases2`, seeded by `PeerProfiles.MeanRTTMicros`), enforces OBEP-to-IBGW transport compatibility across `{NTCP2, SSU2, VTLS, VQUIC}`, and verifies `FirstHop` reachability inside `selectRoutePass` (failing over past dead first hops and invoking `OnOutboundUnreachable` to penalize, evict, and replace unreachable outbound circuits). Direct-fallback probing also classifies RFC 6598 CGNAT (`100.64.0.0/10`) gateways cleanly.
+   - Exposes `TryPreparedHandshake` (`FastHandshakeObserver`) so concurrent inbound `SYN` bursts from peers with a confirmed usable route bypass the 2-per-peer async preparation limit inline, and `RotateSilent` (`SilentRouteRotator`) so unanswered outbound `SYN`s and duplicate inbound `SYN`s rotate routes and refresh cached plaintext or blinded `EncryptedLeaseSet2` entries mid-handshake.
    - Seeds the local outbound tunnel endpoint (OBEP) with the remote inbound gateway's `RouterInfo` (`seedLeaseGateway`).
    - Installs the resulting `PreparedRoute` snapshot into `DestinationSession`. `ResetPreparedRoutes()`, `ClearFailurePenalties()`, and `RetireFailedRemote()` support immediate recovery after OS network transitions and L4 send failures.
 3. **Silent Handshake Lease Exclusion (`ObserveSilentHandshake`)**:
    - When an outbound streaming `SYN` or ECIES `NewSession` goes unanswered, `ObserveSilentHandshake` marks `(remote, outboundCircuit, leaseGateway, leaseTunnelID)` failed for `10s`.
    - Once `silentLeaseCircuitThreshold = 2` distinct local outbound circuits fail against the same remote `(leaseGateway, leaseTunnelID)` pair, that remote lease is excluded across all local circuits.
-   - If every `(circuit, lease)` combination has failed, `refreshRemoteLeaseSet` triggers one forced fresh DHT lookup (`LookupLeaseSetFresh`) and clears failure marks if a newer `LeaseSet` arrives.
+   - If every compatible `(circuit, lease)` combination has failed, `refreshRemoteLeaseSet` triggers one forced fresh DHT lookup (`LookupLeaseSetFresh`, including blinded `EncryptedLeaseSet2` re-decryption) and clears failure marks if a newer `LeaseSet` arrives without falling back to transport-incompatible pairs.
+4. **Participating Transit Session Dialing (`transit_connector.go`)**:
+   - `TransitSessionConnector` handles `OnTransitSessionMissing` callbacks from `dataplane/internal/tunnel.Runtime` strictly on participating hops (`OBEP`, participating `IBGW`, and intermediate transit circuits, never on creator/zero-hop paths).
+   - It maintains bounded per-peer and global queues (`8` workers, `64` pending peers, `8` messages/peer, `256` total queued messages, `5s`/`8s` failure cooldowns), verifies local NetDB knowledge via `TransportMux.CanBuildTunnel` without triggering implicit DHT lookups, establishes the missing session asynchronously, and flushes queued unexpired frames while incrementing `ParticipatingForwarded`.
 
 ### 2.2 Session-Scoped Reply `RouterInfo` Seeding (`runtime/router_info_seeder.go`)
 

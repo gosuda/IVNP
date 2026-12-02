@@ -2,6 +2,7 @@ package streamingtunnel
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"io"
 	"net"
@@ -10,6 +11,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	dataplanestreaming "gosuda.org/ivnp/dataplane/internal/streaming"
 	"gosuda.org/ivnp/foundation"
 	"gosuda.org/ivnp/interfaces/stream"
 )
@@ -206,5 +208,153 @@ func TestStreamDrainsReceivedBytesAfterProtocolClose(t *testing.T) {
 	data, err := io.ReadAll(outbound)
 	if err != nil || string(data) != "final response" {
 		t.Fatalf("final buffered response = %q, %v", data, err)
+	}
+}
+
+func TestStreamWriteAllowedAfterPeerHalfClose(t *testing.T) {
+	fabric := &streamFabric{networks: make(map[foundation.Hash]*TunnelNetwork)}
+	client, server := newTunnelNetworkPair(t, fabric, DefaultRetransmitAfter)
+	listener, err := server.ListenStream(t.Context(), ":80")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	outbound, err := client.DialStream(t.Context(), listener.Addr().String(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer outbound.Close()
+	inbound, err := listener.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer inbound.Close()
+
+	// Client sends request and half-closes its write side.
+	if _, err := outbound.Write([]byte("request")); err != nil {
+		t.Fatal(err)
+	}
+	if err := outbound.(*tunnelConn).CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Server reads to EOF, then writes response on the still-open reverse half.
+	req, err := io.ReadAll(inbound)
+	if err != nil || string(req) != "request" {
+		t.Fatalf("server ReadAll = %q, %v; want %q, nil", req, err, "request")
+	}
+	const wantResp = "response after peer half-close"
+	if _, err := inbound.Write([]byte(wantResp)); err != nil {
+		t.Fatalf("server Write after peer CloseWrite failed: %v", err)
+	}
+	if err := inbound.(*tunnelConn).CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+
+	gotResp, err := io.ReadAll(outbound)
+	if err != nil || string(gotResp) != wantResp {
+		t.Fatalf("client ReadAll = %q, %v; want %q, nil", gotResp, err, wantResp)
+	}
+}
+
+func TestStreamSelectiveACKOfCloseRetransmitsEarlierNACKedData(t *testing.T) {
+	local, err := foundation.GenerateLegacyLocalDestination()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer local.ReleaseSensitive()
+	remote, err := foundation.GenerateLegacyLocalDestination()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer remote.ReleaseSensitive()
+
+	var sentCount int
+	sender := handshakeSendFunc(func(context.Context, Delivery) error {
+		sentCount++
+		return nil
+	})
+	network, err := NewTunnelNetwork(TunnelNetworkConfig{Destination: local, Sender: sender})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer network.Close()
+
+	remoteIdentity, err := remote.Identity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn := network.newConn(101, 202, remote.Hash(), remoteIdentity, 4242, 80, true)
+	if err := network.register(conn); err != nil {
+		t.Fatal(err)
+	}
+	// Mark peer as having half-closed cleanly while we write data (seq 1) and CLOSE (seq 2).
+	conn.mu.Lock()
+	conn.peerClosedOK = true
+	conn.mu.Unlock()
+	if _, err := conn.Write([]byte("critical tail")); err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Peer selectively ACKs CLOSE (seq 2) while NACKing data packet seq 1.
+	// Connection must NOT abort because pendingCount is still 1.
+	var nackBytes [4]byte
+	binary.BigEndian.PutUint32(nackBytes[:], 1)
+	nackPacket := dataplanestreaming.Packet{
+		SendStreamID:    101,
+		ReceiveStreamID: 202,
+		AckThrough:      2,
+		NACKCount:       1,
+		NACKs:           nackBytes[:],
+	}
+	var wire [256]byte
+	n, err := nackPacket.MarshalTo(wire[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := network.HandleDelivery(t.Context(), Delivery{From: remote.Hash(), To: local.Hash(), Protocol: ProtocolStreaming, Payload: wire[:n]}); err != nil {
+		t.Fatalf("HandleDelivery(selective ACK of CLOSE) = %v", err)
+	}
+	if conn.isDone() {
+		t.Fatal("connection aborted while seq 1 was still NACKed")
+	}
+	conn.mu.Lock()
+	remaining := conn.pendingCount
+	conn.mu.Unlock()
+	if remaining != 1 {
+		t.Fatalf("pendingCount after selective ACK = %d, want 1", remaining)
+	}
+
+	// Once peer ACKs through seq 2 with no NACKs, pendingCount drops to 0 and closes cleanly.
+	fullAck := dataplanestreaming.Packet{
+		SendStreamID:    101,
+		ReceiveStreamID: 202,
+		AckThrough:      2,
+	}
+	n, err = fullAck.MarshalTo(wire[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := network.HandleDelivery(t.Context(), Delivery{From: remote.Hash(), To: local.Hash(), Protocol: ProtocolStreaming, Payload: wire[:n]}); err != nil {
+		t.Fatalf("HandleDelivery(full ACK) = %v", err)
+	}
+	if !conn.isDone() {
+		t.Fatal("connection did not finish once all pending frames were acknowledged")
+	}
+	if sentCount == 0 {
+		t.Fatal("expected outbound frames to be sent")
+	}
+}
+
+func TestDedicatedStreamingProfileSetsFastInitialRTOAndRetryBudget(t *testing.T) {
+	p := DedicatedStreamingProfile()
+	if p.InitialRTO != 1500*time.Millisecond {
+		t.Fatalf("DedicatedStreamingProfile().InitialRTO = %v, want 1.5s", p.InitialRTO)
+	}
+	if p.MaxRetries != 10 {
+		t.Fatalf("DedicatedStreamingProfile().MaxRetries = %d, want 10", p.MaxRetries)
 	}
 }

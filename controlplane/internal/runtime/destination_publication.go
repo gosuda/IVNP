@@ -3,9 +3,11 @@ package noderuntime
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 
 	"gosuda.org/ivnp/controlplane/internal/netdb"
 	"gosuda.org/ivnp/controlplane/internal/router"
+	"gosuda.org/ivnp/dataplane"
 	"gosuda.org/ivnp/foundation"
 )
 
@@ -22,12 +24,33 @@ type destinationPublisher struct {
 	publisher     ownedLeaseSetPublisher
 	sender        *router.StreamingTunnelSender
 	onLocalStored func()
+	ctx           context.Context
+	cancel        context.CancelFunc
+	closed        atomic.Bool
 }
 
 func (p *destinationPublisher) Maintain(ctx context.Context) (int, error) {
+	if p.closed.Load() {
+		return 0, nil
+	}
+	if p.ctx != nil {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithCancel(ctx)
+		stop := context.AfterFunc(p.ctx, cancel)
+		defer func() {
+			stop()
+			cancel()
+		}()
+	}
 	hadLocal := p.publisher.HasLocalLeaseSet()
 	count, err := p.publisher.Maintain(ctx)
+	if p.closed.Load() {
+		return count, nil
+	}
 	refreshErr := p.sender.RefreshLocalLeaseSet()
+	if p.closed.Load() && errors.Is(refreshErr, dataplane.RouterErrDataPlaneConfig) {
+		refreshErr = nil
+	}
 	if !hadLocal && p.publisher.HasLocalLeaseSet() && p.onLocalStored != nil {
 		p.onLocalStored()
 	}
@@ -38,7 +61,13 @@ func (p *destinationPublisher) HandleDeliveryStatus(status foundation.I2NPDelive
 	return p.publisher.HandleDeliveryStatus(status)
 }
 
-func (p *destinationPublisher) Close() { p.publisher.Close() }
+func (p *destinationPublisher) Close() {
+	p.closed.Store(true)
+	if p.cancel != nil {
+		p.cancel()
+	}
+	p.publisher.Close()
+}
 
 func (p *destinationPublisher) Confirmed() bool { return p.publisher.Confirmed() }
 func (p *destinationPublisher) NeedsInitialConfirmation() bool {

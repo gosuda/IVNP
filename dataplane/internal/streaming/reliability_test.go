@@ -94,3 +94,67 @@ func TestCongestionWindowSlowStartAvoidanceAndLoss(t *testing.T) {
 		t.Fatalf("dedicated steady-state 360ms wide-margin RTO = %v, want >= %v", got, minWant)
 	}
 }
+
+func TestRTOEstimatorResetBackoffPreservesKarnAndRestoresBase(t *testing.T) {
+	// Before any unambiguous RTT observation, ResetBackoff is a no-op (Karn's rule)
+	// and does not fabricate SRTT/RTTVAR.
+	unsampled := NewRTOEstimator(1500 * time.Millisecond)
+	unsampled.Backoff()
+	unsampled.Backoff()
+	if got := unsampled.RTO(); got != 6*time.Second {
+		t.Fatalf("unsampled backed-off RTO = %v, want 6s", got)
+	}
+	unsampled.ResetBackoff()
+	if got := unsampled.RTO(); got != 6*time.Second {
+		t.Fatalf("unsampled ResetBackoff RTO = %v, want preserved 6s", got)
+	}
+	if unsampled.SRTT() != 0 || unsampled.RTTVAR() != 0 {
+		t.Fatalf("unsampled ResetBackoff mutated SRTT=%v RTTVAR=%v, want 0", unsampled.SRTT(), unsampled.RTTVAR())
+	}
+
+	// After RTT observation and repeated backoff, ResetBackoff restores the base
+	// Jacobson/Karels RTO while leaving SRTT and RTTVAR untouched (Karn's rule).
+	sampled := NewRTOEstimatorWithMin(time.Second, 50*time.Millisecond)
+	sampled.Observe(200 * time.Millisecond)
+	baseSRTT := sampled.SRTT()
+	baseRTTVAR := sampled.RTTVAR()
+	baseRTO := sampled.RTO()
+	for range 6 {
+		sampled.Backoff()
+	}
+	if sampled.RTO() <= baseRTO {
+		t.Fatalf("backed-off RTO = %v, want > base %v", sampled.RTO(), baseRTO)
+	}
+	sampled.ResetBackoff()
+	if got := sampled.RTO(); got != baseRTO {
+		t.Fatalf("sampled ResetBackoff RTO = %v, want base %v", got, baseRTO)
+	}
+	if sampled.SRTT() != baseSRTT || sampled.RTTVAR() != baseRTTVAR {
+		t.Fatalf("ResetBackoff altered SRTT/RTTVAR: got (%v, %v), want (%v, %v)", sampled.SRTT(), sampled.RTTVAR(), baseSRTT, baseRTTVAR)
+	}
+}
+
+func TestRTOEstimatorBackoffCappedBoundsGrowth(t *testing.T) {
+	estimator := NewRTOEstimator(1500 * time.Millisecond)
+	const capRTO = 6 * time.Second
+	for range 8 {
+		estimator.BackoffCapped(capRTO)
+	}
+	if got := estimator.RTO(); got != capRTO {
+		t.Fatalf("BackoffCapped(6s) RTO = %v, want %v", got, capRTO)
+	}
+
+	// A limit below minRTO clamps to minRTO; a limit above MaxRTO clamps to MaxRTO.
+	low := NewRTOEstimatorWithMin(time.Second, 50*time.Millisecond)
+	low.BackoffCapped(10 * time.Millisecond)
+	if got := low.RTO(); got != 50*time.Millisecond {
+		t.Fatalf("BackoffCapped(10ms) RTO = %v, want minRTO 50ms", got)
+	}
+	high := NewRTOEstimator(1500 * time.Millisecond)
+	for range 16 {
+		high.BackoffCapped(10 * time.Minute)
+	}
+	if got := high.RTO(); got != MaxRTO {
+		t.Fatalf("BackoffCapped(10m) RTO = %v, want MaxRTO %v", got, MaxRTO)
+	}
+}

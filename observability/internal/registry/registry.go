@@ -95,7 +95,7 @@ type lifecycleMetrics struct{ starts, stops, failures, running, draining, ingres
 type reseedMetrics struct{ attempts, successes, failures, bytes, sources atomic.Uint64 }
 type transportMetrics struct {
 	connections, disconnections, handshakeFailures                           atomic.Uint64
-	ntcp2Sessions, ssu2Sessions                                              atomic.Uint64
+	ntcp2Sessions, ssu2Sessions, vtlsSessions, vquicSessions                 atomic.Uint64
 	raceAttempts, ssu2RaceWins, ntcp2RaceWins, sessionReuses, ssu2Promotions atomic.Uint64
 	_                                                                        parallelism.CacheLinePad
 	receivedBytes                                                            atomic.Uint64
@@ -180,7 +180,7 @@ type LifecycleSnapshot struct{ Starts, Stops, Failures, Running, Draining, Ingre
 type ReseedSnapshot struct{ Attempts, Successes, Failures, Bytes, Sources uint64 }
 type TransportSnapshot struct {
 	Connections, Disconnections, HandshakeFailures, ReceivedBytes, SentBytes, Sessions uint64
-	NTCP2Sessions, SSU2Sessions                                                        uint64
+	NTCP2Sessions, SSU2Sessions, VTLSSessions, VQUICSessions                           uint64
 	RaceAttempts, SSU2RaceWins, NTCP2RaceWins, SessionReuses, SSU2Promotions           uint64
 }
 type NetDBSnapshot struct{ Lookups, LookupFailures, Stores, StoreFailures, Routers, Floodfills uint64 }
@@ -374,14 +374,17 @@ func (r *Registry) Snapshot() Snapshot {
 	}
 	ntcp2Sessions := s.transport.ntcp2Sessions.Load()
 	ssu2Sessions := s.transport.ssu2Sessions.Load()
+	vtlsSessions := s.transport.vtlsSessions.Load()
+	vquicSessions := s.transport.vquicSessions.Load()
 	return Snapshot{
 		Lifecycle: LifecycleSnapshot{s.lifecycle.starts.Load(), s.lifecycle.stops.Load(), s.lifecycle.failures.Load(), s.lifecycle.running.Load(), s.lifecycle.draining.Load(), s.lifecycle.ingressPanics.Load()},
 		Reseed:    ReseedSnapshot{s.reseed.attempts.Load(), s.reseed.successes.Load(), s.reseed.failures.Load(), s.reseed.bytes.Load(), s.reseed.sources.Load()},
 		Transport: TransportSnapshot{
 			Connections: s.transport.connections.Load(), Disconnections: s.transport.disconnections.Load(),
 			HandshakeFailures: s.transport.handshakeFailures.Load(), ReceivedBytes: s.transport.receivedBytes.Load(),
-			SentBytes: s.transport.sentBytes.Load(), Sessions: ntcp2Sessions + ssu2Sessions,
+			SentBytes: s.transport.sentBytes.Load(), Sessions: ntcp2Sessions + ssu2Sessions + vtlsSessions + vquicSessions,
 			NTCP2Sessions: ntcp2Sessions, SSU2Sessions: ssu2Sessions,
+			VTLSSessions: vtlsSessions, VQUICSessions: vquicSessions,
 			RaceAttempts: s.transport.raceAttempts.Load(), SSU2RaceWins: s.transport.ssu2RaceWins.Load(),
 			NTCP2RaceWins: s.transport.ntcp2RaceWins.Load(), SessionReuses: s.transport.sessionReuses.Load(),
 			SSU2Promotions: s.transport.ssu2Promotions.Load(),
@@ -508,6 +511,16 @@ func (r *Registry) SetTransportNTCP2Sessions(v uint64) {
 func (r *Registry) SetTransportSSU2Sessions(v uint64) {
 	if s := r.metrics(); s != nil {
 		s.transport.ssu2Sessions.Store(v)
+	}
+}
+func (r *Registry) SetTransportVTLSSessions(v uint64) {
+	if s := r.metrics(); s != nil {
+		s.transport.vtlsSessions.Store(v)
+	}
+}
+func (r *Registry) SetTransportVQUICSessions(v uint64) {
+	if s := r.metrics(); s != nil {
+		s.transport.vquicSessions.Store(v)
 	}
 }
 func (r *Registry) IncTransportRaceAttempts() {

@@ -53,9 +53,9 @@ const (
 	vquicMaintenanceTick        = 2 * time.Millisecond
 	vquicHeavySweepInterval     = 50 // 50 * 2ms = 100ms
 	vquicMaxACKRanges           = 32
-	vquicMaxReassemblyMessages  = 128
-	vquicMaxReassemblyBytes     = 8 * foundation.I2NPI2PDMaxPayload
-	vquicReassemblyTTL          = 30 * time.Second
+	vquicMaxReassemblyMessages  = 512
+	vquicMaxReassemblyBytes     = 4 << 20 // 4 MiB matching vquicMaxPendingBytes
+	vquicReassemblyTTL          = 10 * time.Second
 	vquicPendingInboundTTL      = 10 * time.Second
 	vquicKeyPhaseMinBytes       = 128 << 20
 	vquicKeyPhaseMaxBytes       = 512 << 20
@@ -63,8 +63,8 @@ const (
 	vquicFallbackIdleTTL        = 15 * time.Second
 	vquicPublicNetworkID        = 2
 	vquicBatchSize              = 32
-	vquicAuthQueuePerWorker     = 512
-	vquicDispatchQueuePerWorker = 512
+	vquicAuthQueuePerWorker     = 2048
+	vquicDispatchQueuePerWorker = 2048
 	vquicEgressQueueSize        = 1024
 	vquicMaxWireDatagram        = 2048
 	vquicInFlightInitialCap     = 64
@@ -1028,6 +1028,9 @@ func (m *VQUICManager) Close() error {
 		clear(m.sessionsByCID)
 		clear(m.sessionsByRemote)
 		m.activeSessions.Store(0)
+		if m.metrics != nil {
+			m.metrics.SetTransportVQUICSessions(0)
+		}
 		for _, pending := range m.inboundBySCID {
 			pending.state.Wipe()
 			if pending.state.Client1RTT != nil {
@@ -1159,6 +1162,7 @@ func (m *VQUICManager) DropSession(peer foundation.Hash) bool {
 		}
 		m.activeSessions.Store(int32(len(m.sessionsByPeer)))
 		if m.metrics != nil {
+			m.metrics.SetTransportVQUICSessions(uint64(len(m.sessionsByPeer)))
 			m.metrics.IncTransportDisconnections()
 		}
 	}
@@ -1198,6 +1202,7 @@ func (m *VQUICManager) ResetSessions() int {
 	conn := m.conn
 	m.activeSessions.Store(0)
 	if m.metrics != nil {
+		m.metrics.SetTransportVQUICSessions(0)
 		for range len(sessions) {
 			m.metrics.IncTransportDisconnections()
 		}
@@ -1352,7 +1357,17 @@ func (m *VQUICManager) Send(ctx context.Context, peer foundation.Hash, message f
 }
 
 func isVQUICPriorityMessage(message foundation.I2NPMessage) bool {
-	return message.Header.Type != foundation.I2NPTunnelData && message.Header.Type != foundation.I2NPGarlic
+	switch message.Header.Type {
+	case foundation.I2NPTunnelData, foundation.I2NPGarlic:
+		return false
+	case foundation.I2NPTunnelGateway:
+		// Bulk TunnelGateway deliveries (streaming/garlic payloads from OBEP
+		// to IBGW) belong in the BDP-sized bulk queue rather than the bounded
+		// control priority queue.
+		return len(message.Payload) <= 1024
+	default:
+		return true
+	}
 }
 
 func (m *VQUICManager) sendI2NP(ctx context.Context, sess *vquicSession, message foundation.I2NPMessage) error {
@@ -2020,6 +2035,7 @@ func (m *VQUICManager) installSession(ctx context.Context, sess *vquicSession) b
 		registerRoute(sess)
 		m.activeSessions.Store(int32(len(m.sessionsByPeer)))
 		if m.metrics != nil {
+			m.metrics.SetTransportVQUICSessions(uint64(len(m.sessionsByPeer)))
 			m.metrics.IncTransportConnections()
 		}
 		m.mu.Unlock()
@@ -2039,6 +2055,9 @@ func (m *VQUICManager) installSession(ctx context.Context, sess *vquicSession) b
 	m.sessionsByPeer[sess.peer] = sess
 	registerRoute(sess)
 	m.activeSessions.Store(int32(len(m.sessionsByPeer)))
+	if m.metrics != nil {
+		m.metrics.SetTransportVQUICSessions(uint64(len(m.sessionsByPeer)))
+	}
 	m.mu.Unlock()
 	displaced.close()
 	sameZeroRoute := displaced.zeroLocalCID && sess.zeroLocalCID && displaced.zeroCIDRemote == sess.zeroCIDRemote
@@ -2605,10 +2624,9 @@ func (m *VQUICManager) processShortHeaderForSession(sess *vquicSession, pkt []by
 		select {
 		case dispatch <- item:
 		default:
-			// Preserve delivery under burst by handling inline if dispatch queue is momentarily full.
-			if data, ok := item.lease.Bytes(item.n); ok {
-				m.handleVQUICI2NP(item.peer, data)
-			}
+			// Never invoke handleVQUICI2NP inline on the auth worker: downstream
+			// transit forwarding can wait on a session TX queue whose ACK
+			// processing is owned by this same auth worker, deadlocking both.
 			item.lease.ReleaseSensitive()
 		}
 	}
@@ -2775,6 +2793,23 @@ func reassembleVQUICChunkLocked(sess *vquicSession, chunk dataplanevquic.I2NPChu
 	}
 	entry := sess.reassembly[chunk.MsgID]
 	if entry == nil {
+		for len(sess.reassembly) > 0 && (len(sess.reassembly) >= vquicMaxReassemblyMessages || sess.reassemblyBytes+total > vquicMaxReassemblyBytes) {
+			var oldestID uint32
+			var oldestAt int64
+			hasOldest := false
+			for id, candidate := range sess.reassembly {
+				if !hasOldest || candidate.createdAtNano < oldestAt {
+					oldestID, oldestAt, hasOldest = id, candidate.createdAtNano, true
+				}
+			}
+			if !hasOldest {
+				break
+			}
+			evicted := sess.reassembly[oldestID]
+			clear(evicted.buf)
+			sess.reassemblyBytes -= evicted.totalLen
+			delete(sess.reassembly, oldestID)
+		}
 		if len(sess.reassembly) >= vquicMaxReassemblyMessages || sess.reassemblyBytes+total > vquicMaxReassemblyBytes {
 			return nil
 		}
@@ -3120,6 +3155,7 @@ func (m *VQUICManager) removeSession(sess *vquicSession) {
 		}
 		m.activeSessions.Store(int32(len(m.sessionsByPeer)))
 		if m.metrics != nil {
+			m.metrics.SetTransportVQUICSessions(uint64(len(m.sessionsByPeer)))
 			m.metrics.IncTransportDisconnections()
 		}
 		removed = true

@@ -822,3 +822,134 @@ func BenchmarkRuntimeHandleContextEndpointNonLocal(b *testing.B) {
 		}
 	}
 }
+
+func TestRuntimeParticipatingForwardedCountsAllHopRoles(t *testing.T) {
+	metrics := observability.NewRegistry()
+	sender := new(captureTunnelSender)
+	rt := NewRuntime(RuntimeConfig{
+		Sender:  sender,
+		Metrics: metrics,
+		Now:     func() uint64 { return 100 },
+	})
+
+	// 1) Participating IBGW (HandleGateway on participating outbound circuit).
+	if _, err := rt.RegisterOutbound(OutboundCircuit{
+		ID:            101,
+		FirstHop:      foundation.Hash{2},
+		NextTunnelID:  202,
+		Participating: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	inner := foundation.I2NPMessage{
+		Header:  foundation.I2NPHeader{Type: foundation.I2NPDeliveryStatus, ID: 11, Expiration: 60_000},
+		Payload: make([]byte, 12),
+	}
+	if err := rt.HandleGateway(101, inner); err != nil {
+		t.Fatalf("HandleGateway: %v", err)
+	}
+	ibgwSent := sender.take()
+	if len(ibgwSent) != 1 {
+		t.Fatalf("IBGW sent %d frames, want 1", len(ibgwSent))
+	}
+
+	// 2) Participating intermediate hop (Forward on participating inbound circuit).
+	if _, err := rt.RegisterInbound(InboundCircuit{
+		ID:            202,
+		Participating: true,
+		Forward:       &Forward{Peer: foundation.Hash{3}, TunnelID: 303},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.Handle(ibgwSent[0].message); err != nil {
+		t.Fatalf("Handle(intermediate): %v", err)
+	}
+	hopSent := sender.take()
+	if len(hopSent) != 1 {
+		t.Fatalf("intermediate hop sent %d frames, want 1", len(hopSent))
+	}
+
+	// 3) Participating OBEP (Endpoint delivering to remote router on participating inbound circuit).
+	frame := deliveryStatusFrame(t, 22)
+	buf, ok := packet.Acquire(0, foundation.I2NPTunnelDataMessageLen)
+	if !ok {
+		t.Fatal("packet.Acquire failed")
+	}
+	defer buf.Release()
+	gw := NewGateway(bytes.NewReader(bytes.Repeat([]byte{0x55}, foundation.I2NPTunnelDataMessageLen)))
+	if err := gw.Encode(404, []Block{{Delivery: DeliveryRouter, Gateway: foundation.Hash{4}, Last: true, Data: frame}}, buf); err != nil {
+		t.Fatal(err)
+	}
+	obepPayload, _ := buf.Payload()
+	if _, err := rt.RegisterInbound(InboundCircuit{
+		ID:            404,
+		Participating: true,
+		Endpoint:      NewEndpoint(8, 4096),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.Handle(foundation.I2NPMessage{Header: foundation.I2NPHeader{Type: foundation.I2NPTunnelData}, Payload: obepPayload}); err != nil {
+		t.Fatalf("Handle(OBEP): %v", err)
+	}
+
+	if got := metrics.Snapshot().Tunnel.ParticipatingForwarded; got != 3 {
+		t.Fatalf("ParticipatingForwarded = %d, want 3 (IBGW + intermediate + OBEP)", got)
+	}
+}
+
+type failingTunnelSender struct{ err error }
+
+func (f failingTunnelSender) Send(context.Context, foundation.Hash, foundation.I2NPMessage) error {
+	return f.err
+}
+
+func TestRuntimeTransitSessionMissingInvokedOnlyForParticipating(t *testing.T) {
+	sessionErr := errors.New("session unavailable")
+	var missingPeers []foundation.Hash
+	rt := NewRuntime(RuntimeConfig{
+		Sender: failingTunnelSender{err: sessionErr},
+		Now:    func() uint64 { return 100 },
+		OnTransitSessionMissing: func(peer foundation.Hash, _ foundation.I2NPMessage, err error) bool {
+			if !errors.Is(err, sessionErr) {
+				t.Errorf("OnTransitSessionMissing err = %v, want %v", err, sessionErr)
+			}
+			missingPeers = append(missingPeers, peer)
+			return true
+		},
+	})
+
+	// Creator outbound circuit (Participating: false) must NOT trigger OnTransitSessionMissing.
+	if _, err := rt.RegisterOutbound(OutboundCircuit{
+		ID:           10,
+		FirstHop:     foundation.Hash{1},
+		NextTunnelID: 11,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.SendBlock(context.Background(), 10, Block{Delivery: DeliveryLocal, Last: true, Data: deliveryStatusFrame(t, 1)}); !errors.Is(err, sessionErr) {
+		t.Fatalf("creator SendBlock err = %v, want %v", err, sessionErr)
+	}
+	if len(missingPeers) != 0 {
+		t.Fatalf("creator path invoked OnTransitSessionMissing: %v", missingPeers)
+	}
+
+	// Participating IBGW must invoke OnTransitSessionMissing and suppress send error when queued.
+	ibgwPeer := foundation.Hash{2}
+	if _, err := rt.RegisterOutbound(OutboundCircuit{
+		ID:            20,
+		FirstHop:      ibgwPeer,
+		NextTunnelID:  21,
+		Participating: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.HandleGateway(20, foundation.I2NPMessage{
+		Header:  foundation.I2NPHeader{Type: foundation.I2NPDeliveryStatus, ID: 2, Expiration: 60_000},
+		Payload: make([]byte, 12),
+	}); err != nil {
+		t.Fatalf("participating HandleGateway err = %v, want nil when queued", err)
+	}
+	if len(missingPeers) != 1 || missingPeers[0] != ibgwPeer {
+		t.Fatalf("participating missing peers = %v, want [%v]", missingPeers, ibgwPeer)
+	}
+}

@@ -915,3 +915,202 @@ func TestMultiLegDialRetainsSynLeaseSendsACKAndPrefersLaunchedLeg(t *testing.T) 
 		}
 	})
 }
+
+type fastPathTestObserver struct {
+	TunnelSender
+	tryHits      atomic.Int32
+	prepareCalls atomic.Int32
+}
+
+func (o *fastPathTestObserver) TryPreparedHandshake(foundation.Hash) (HandshakeFeedback, bool) {
+	o.tryHits.Add(1)
+	return &handshakeFeedbackRecorder{TunnelSender: o.TunnelSender}, true
+}
+
+func (o *fastPathTestObserver) PrepareHandshake(ctx context.Context, _ foundation.Hash) (HandshakeFeedback, error) {
+	o.prepareCalls.Add(1)
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func TestFastHandshakeObserverAdmitsBurstSYNsWithoutQueueDrop(t *testing.T) {
+	fabric := &streamFabric{networks: make(map[foundation.Hash]*TunnelNetwork)}
+	clientLocal, err := foundation.GenerateLegacyLocalDestination()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clientLocal.ReleaseSensitive()
+	serverLocal, err := foundation.GenerateLegacyLocalDestination()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer serverLocal.ReleaseSensitive()
+
+	client, err := NewTunnelNetwork(TunnelNetworkConfig{Destination: clientLocal, Sender: fabric})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	observer := &fastPathTestObserver{TunnelSender: fabric}
+	server, err := NewTunnelNetwork(TunnelNetworkConfig{Destination: serverLocal, Sender: fabric, HandshakeObserver: observer})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	fabric.mu.Lock()
+	fabric.networks[client.localHash] = client
+	fabric.networks[server.localHash] = server
+	fabric.mu.Unlock()
+
+	ln, err := server.ListenStream(t.Context(), ":80")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	// Exceed maxInboundSYNPrepPerPeer (2) with 12 concurrent SYNs from the same peer.
+	const burst = 12
+	var wg sync.WaitGroup
+	dialErrs := make(chan error, burst)
+	for range burst {
+		wg.Go(func() {
+			conn, dialErr := client.DialStream(t.Context(), ln.Addr().String(), 0)
+			if dialErr != nil {
+				dialErrs <- dialErr
+				return
+			}
+			_ = conn.Close()
+		})
+	}
+	for i := range burst {
+		conn, acceptErr := ln.Accept()
+		if acceptErr != nil {
+			t.Fatalf("Accept[%d]: %v", i, acceptErr)
+		}
+		_ = conn.Close()
+	}
+	wg.Wait()
+	close(dialErrs)
+	for dialErr := range dialErrs {
+		t.Fatalf("burst DialStream failed: %v", dialErr)
+	}
+	if got := observer.prepareCalls.Load(); got != 0 {
+		t.Fatalf("PrepareHandshake called %d times, want 0 when TryPreparedHandshake succeeds", got)
+	}
+	if got := observer.tryHits.Load(); got < burst {
+		t.Fatalf("TryPreparedHandshake hits = %d, want >= %d", got, burst)
+	}
+}
+
+type rotatingHandshakeFeedback struct {
+	TunnelSender
+	rotations atomic.Int32
+	noResp    atomic.Int32
+}
+
+func (f *rotatingHandshakeFeedback) PrepareHandshake(context.Context, foundation.Hash) (HandshakeFeedback, error) {
+	return f, nil
+}
+func (f *rotatingHandshakeFeedback) Established()  {}
+func (f *rotatingHandshakeFeedback) NoResponse()   { f.noResp.Add(1) }
+func (f *rotatingHandshakeFeedback) RotateSilent() { f.rotations.Add(1) }
+
+func TestSilentRouteRotatorRotatesOutboundAndCapsBackoff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		local, err := foundation.GenerateLegacyLocalDestination()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer local.ReleaseSensitive()
+
+		var sendTimes []time.Time
+		sender := handshakeSendFunc(func(context.Context, Delivery) error {
+			sendTimes = append(sendTimes, time.Now())
+			return nil
+		})
+		feedback := &rotatingHandshakeFeedback{TunnelSender: sender}
+		network, err := NewTunnelNetwork(TunnelNetworkConfig{
+			Destination:       local,
+			Sender:            sender,
+			HandshakeObserver: feedback,
+			Profile:           DedicatedStreamingProfile(),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer network.Close()
+
+		ctx, cancel := context.WithTimeout(t.Context(), 35*time.Second)
+		defer cancel()
+		_, err = network.DialI2P(ctx, net.JoinHostPort(foundation.B32(foundation.Hash{7}), "80"))
+		if err == nil {
+			t.Fatal("silent dial unexpectedly succeeded")
+		}
+		if got := feedback.rotations.Load(); got == 0 {
+			t.Fatal("RotateSilent was never invoked during consecutive silent SYN retries")
+		}
+		// Verify no inter-SYN gap exceeded 6s (+1s tolerance for scheduler/timer rounding).
+		for i := 1; i < len(sendTimes); i++ {
+			gap := sendTimes[i].Sub(sendTimes[i-1])
+			if gap > 7*time.Second {
+				t.Fatalf("SYN retransmit gap[%d] = %v, want <= 6s capped backoff during active rotation", i, gap)
+			}
+		}
+	})
+}
+
+func TestSilentRouteRotatorRotatesOnDuplicateInboundSYNs(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		serverLocal, err := foundation.GenerateLegacyLocalDestination()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer serverLocal.ReleaseSensitive()
+		clientLocal, err := foundation.GenerateLegacyLocalDestination()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer clientLocal.ReleaseSensitive()
+
+		// Drop all server SYN-ACKs so the client's SYN retransmissions keep
+		// arriving at the server while the server's SYN-ACK remains unacked.
+		dropSender := handshakeSendFunc(func(context.Context, Delivery) error { return nil })
+		feedback := &rotatingHandshakeFeedback{TunnelSender: dropSender}
+		server, err := NewTunnelNetwork(TunnelNetworkConfig{
+			Destination:       serverLocal,
+			Sender:            dropSender,
+			HandshakeObserver: feedback,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer server.Close()
+		ln, err := server.ListenStream(t.Context(), ":80")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+
+		clientSender := handshakeSendFunc(func(ctx context.Context, d Delivery) error {
+			return server.HandleDelivery(ctx, d)
+		})
+		client, err := NewTunnelNetwork(TunnelNetworkConfig{
+			Destination: clientLocal,
+			Sender:      clientSender,
+			Profile:     DedicatedStreamingProfile(),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer client.Close()
+
+		ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+		defer cancel()
+		_, _ = client.DialStream(ctx, ln.Addr().String(), 0)
+		synctest.Wait()
+
+		if got := feedback.rotations.Load(); got == 0 {
+			t.Fatal("server did not call RotateSilent on repeated duplicate SYNs while SYN-ACK remained unacked")
+		}
+	})
+}

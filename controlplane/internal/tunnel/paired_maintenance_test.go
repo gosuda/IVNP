@@ -671,3 +671,48 @@ func TestReplaceCreatorIgnoresProbeTelemetryMutationAndForceRenew(t *testing.T) 
 		t.Fatalf("Count(Inbound, cutoff) after replacement = %d, want 1", got)
 	}
 }
+
+func TestPairedMaintainerPairCoversAllCombinationsInSquarePool(t *testing.T) {
+	const now = uint64(1_700_000_000_000)
+	maintainer, pool, runtime, manager, _ := newPairedMaintainer(t, now, 2, 0, &pairedInboundSource{}, &pairedOutboundSource{})
+	defer manager.ReleaseSensitive()
+	defer maintainer.Close()
+
+	for _, id := range []uint32{101, 102} {
+		if err := pool.Add(Entry{
+			ID: id, Direction: Inbound, Expires: now + 60_000,
+			Gateway: foundation.Hash{byte(id)}, GatewayTunnelID: id + 1000,
+		}, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, id := range []uint32{201, 202} {
+		if _, err := runtime.RegisterOutbound(dataplane.TunnelOutboundCircuit{
+			ID: id, FirstHop: foundation.Hash{byte(id)}, NextTunnelID: id + 2000, ExpiresAt: now + 60_000,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := pool.Add(Entry{
+			Circuit: buildCircuitToken(t, runtime, id), ID: id, Direction: Outbound, Expires: now + 60_000,
+			HopCount: 1, Hops: [foundation.I2NPMaxVariableBuildRecords]foundation.Hash{{byte(id)}},
+		}, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	type pairKey struct {
+		out uint32
+		in  uint32
+	}
+	seen := make(map[pairKey]int)
+	for range 4 {
+		pair, ok := maintainer.Pair(now)
+		if !ok {
+			t.Fatal("Pair() returned false on populated 2x2 pool")
+		}
+		seen[pairKey{out: pair.OutboundID, in: pair.InboundLocalID}]++
+	}
+	if len(seen) != 4 {
+		t.Fatalf("4 consecutive Pair() calls covered %d distinct (out,in) pairs (%v), want all 4", len(seen), seen)
+	}
+}

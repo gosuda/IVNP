@@ -52,19 +52,21 @@ var (
 )
 
 const (
-	daemonHealthProbeTimeoutMillis            = uint64(time.Minute / time.Millisecond)
-	daemonHealthFailureThreshold              = 2
-	daemonRouterInfoRefreshIntervalMillis     = uint64((30 * time.Minute) / time.Millisecond)
-	daemonExplorerPublicIdleTarget            = 500
-	daemonExplorerIdleCheckIntervalMillis     = uint64((10 * time.Minute) / time.Millisecond)
-	daemonNetDBLookupTimeoutMillis            = uint64((30 * time.Second) / time.Millisecond)
-	daemonDestinationNetDBLookupTimeoutMillis = uint64((2 * time.Minute) / time.Millisecond)
-	daemonNetDBLookupCandidates               = 32
-	daemonTunnelBuildCandidates               = 512
-	daemonNetDBExplorationBootstrapDelay      = time.Second
-	daemonNetDBExplorationSteadyDelay         = 5 * time.Second
-	daemonNetDBSaveIntervalMillis             = uint64((30 * time.Second) / time.Millisecond)
-	daemonMaxDestinations                     = 256
+	daemonHealthProbeTimeoutMillis                 = uint64(time.Minute / time.Millisecond)
+	daemonHealthFailureThreshold                   = 2
+	daemonRouterInfoRefreshIntervalMillis          = uint64((30 * time.Minute) / time.Millisecond)
+	daemonExplorerPublicIdleTarget                 = 500
+	daemonExplorerDedicatedIdleTarget              = 64
+	daemonExplorerIdleCheckIntervalMillis          = uint64((10 * time.Minute) / time.Millisecond)
+	daemonExplorerDedicatedIdleCheckIntervalMillis = uint64((30 * time.Second) / time.Millisecond)
+	daemonNetDBLookupTimeoutMillis                 = uint64((30 * time.Second) / time.Millisecond)
+	daemonDestinationNetDBLookupTimeoutMillis      = uint64((2 * time.Minute) / time.Millisecond)
+	daemonNetDBLookupCandidates                    = 32
+	daemonTunnelBuildCandidates                    = 512
+	daemonNetDBExplorationBootstrapDelay           = time.Second
+	daemonNetDBExplorationSteadyDelay              = 5 * time.Second
+	daemonNetDBSaveIntervalMillis                  = uint64((30 * time.Second) / time.Millisecond)
+	daemonMaxDestinations                          = 256
 )
 
 func healthProbeTimeout(cfg state.ConfigurationOperating) uint64 {
@@ -77,7 +79,7 @@ func healthProbeMinInterval(cfg state.ConfigurationOperating) uint64 {
 	case state.ConfigurationNetworkProfileDirect:
 		return uint64((10 * time.Second) / time.Millisecond)
 	case state.ConfigurationNetworkProfileDedicated:
-		return uint64((15 * time.Second) / time.Millisecond)
+		return uint64((10 * time.Second) / time.Millisecond)
 	case state.ConfigurationNetworkProfileClient:
 		return uint64((30 * time.Second) / time.Millisecond)
 	default:
@@ -87,10 +89,32 @@ func healthProbeMinInterval(cfg state.ConfigurationOperating) uint64 {
 
 func explorerIdleTarget(cfg state.ConfigurationOperating) int {
 	switch cfg.Network.Profile {
-	case state.ConfigurationNetworkProfileDirect, state.ConfigurationNetworkProfileDedicated, state.ConfigurationNetworkProfileClient:
+	case state.ConfigurationNetworkProfileDedicated:
+		return max(cfg.NetDB.MinRouters, daemonExplorerDedicatedIdleTarget)
+	case state.ConfigurationNetworkProfileDirect, state.ConfigurationNetworkProfileClient:
 		return max(cfg.NetDB.MinRouters, 1)
 	default:
 		return daemonExplorerPublicIdleTarget
+	}
+}
+
+func explorerIdleCheckInterval(cfg state.ConfigurationOperating) uint64 {
+	switch cfg.Network.Profile {
+	case state.ConfigurationNetworkProfileDedicated, state.ConfigurationNetworkProfileDirect:
+		return daemonExplorerDedicatedIdleCheckIntervalMillis
+	default:
+		return daemonExplorerIdleCheckIntervalMillis
+	}
+}
+
+func explorerMinFloodfillTarget(cfg state.ConfigurationOperating) int {
+	switch cfg.Network.Profile {
+	case state.ConfigurationNetworkProfileDedicated, state.ConfigurationNetworkProfileDirect:
+		return max(cfg.NetDB.RouterInfoFloodfillK*2, 8)
+	case state.ConfigurationNetworkProfileClient:
+		return max(cfg.NetDB.RouterInfoFloodfillK*2, 16)
+	default:
+		return 64
 	}
 }
 
@@ -274,6 +298,8 @@ type destinationRuntime struct {
 	publishNext time.Time
 
 	tunnelPolicy            destination.TunnelPoolConfig
+	ctx                     context.Context
+	cancel                  context.CancelFunc
 	once                    sync.Once
 	maintenanceMu           sync.Mutex
 	publishMu               sync.Mutex
@@ -286,13 +312,31 @@ type destinationRuntime struct {
 	publishQueued           atomic.Bool
 }
 
+func (r *destinationRuntime) maintenanceContext(parent context.Context, timeout time.Duration) (context.Context, func()) {
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parent, timeout)
+	if r == nil || r.ctx == nil {
+		return ctx, cancel
+	}
+	stop := context.AfterFunc(r.ctx, cancel)
+	return ctx, func() {
+		stop()
+		cancel()
+	}
+}
+
 func (r *destinationRuntime) release() {
 	if r == nil {
 		return
 	}
 	r.once.Do(func() {
-		r.maintenanceMu.Lock()
 		r.released.Store(true)
+		if r.cancel != nil {
+			r.cancel()
+		}
+		r.maintenanceMu.Lock()
 		r.notifyChanged()
 		r.publishMu.Lock()
 		if r.publishTimer != nil {
@@ -508,21 +552,22 @@ type Controller struct {
 	logger         *slog.Logger
 	clock          dataplane.RouterClock
 	// +checklocks:mu
-	admitPeer      dataplane.RouterPeerAdmissionFunc
-	service        *dataplane.RouterService
-	tunnels        *dataplane.TunnelRuntime
-	pool           *tunnel.Pool
-	profiles       *tunnel.PeerProfiles
-	tunnelHealth   *tunnel.Health
-	replyKeys      *dataplane.GarlicReplyKeyRegistry
-	buildManager   *tunnel.BuildManager
-	maintainer     *tunnel.PairedPoolMaintainer
-	requests       *netdb.RequestManager
-	destinations   *dataplane.RouterDestinationManager
-	garlicSessions []*dataplane.GarlicSessionManager
-	garlicReceiver *dataplane.RouterGarlicReceiver
-	statusMux      *router.DeliveryStatusMux
-	publication    *router.PublicationMaintenance
+	admitPeer        dataplane.RouterPeerAdmissionFunc
+	service          *dataplane.RouterService
+	tunnels          *dataplane.TunnelRuntime
+	transitConnector *router.TransitSessionConnector
+	pool             *tunnel.Pool
+	profiles         *tunnel.PeerProfiles
+	tunnelHealth     *tunnel.Health
+	replyKeys        *dataplane.GarlicReplyKeyRegistry
+	buildManager     *tunnel.BuildManager
+	maintainer       *tunnel.PairedPoolMaintainer
+	requests         *netdb.RequestManager
+	destinations     *dataplane.RouterDestinationManager
+	garlicSessions   []*dataplane.GarlicSessionManager
+	garlicReceiver   *dataplane.RouterGarlicReceiver
+	statusMux        *router.DeliveryStatusMux
+	publication      *router.PublicationMaintenance
 	// +checklocks:destinationMu
 	destinationFactory     *destinationRuntimeFactory
 	releaseRouterInfoSeeds func()
@@ -1176,12 +1221,14 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 	}
 	allowUnknownTransports := options.Transport != nil
 	var mux dataplane.RouterTransportManager
+	var nativeMux *router.TransportMux
 	var dataSender dataplane.TunnelSender
 	if options.Transport != nil {
 		mux = options.Transport
 		dataSender = options.Transport
 	} else {
-		nativeMux, muxErr := router.NewTransportMux(router.TransportMuxConfig{
+		var muxErr error
+		nativeMux, muxErr = router.NewTransportMux(router.TransportMuxConfig{
 			Database: database, NTCP2: ntcp, SSU2: ssu, VTLS: vtlsMgr, VQUIC: vquicMgr, Metrics: registry,
 		})
 		if muxErr != nil {
@@ -1277,6 +1324,7 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 	service := dataplane.RouterNewServiceWithConfig(dataplane.RouterSinks{}, serviceCfg)
 	var (
 		tunnels               *dataplane.TunnelRuntime
+		transitConnector      *router.TransitSessionConnector
 		pool                  *tunnel.Pool
 		profiles              *tunnel.PeerProfiles
 		replyKeys             *dataplane.GarlicReplyKeyRegistry
@@ -1312,6 +1360,9 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 			if requests != nil {
 				resultErr = errors.Join(resultErr, requests.Close())
 			}
+			if transitConnector != nil {
+				resultErr = errors.Join(resultErr, transitConnector.Close())
+			}
 			if tunnels != nil {
 				tunnels.Expire(^uint64(0))
 			}
@@ -1343,11 +1394,20 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 		}
 	}
 	if cfg.Tunnel.Enabled {
+		var onTransitMiss func(foundation.Hash, foundation.I2NPMessage, error) bool
+		if nativeMux != nil {
+			transitConnector = router.NewTransitSessionConnector(nativeMux, now, registry, logger)
+			if transitConnector != nil {
+				onTransitMiss = transitConnector.Enqueue
+			}
+		}
 		tunnels = dataplane.TunnelNewRuntime(dataplane.TunnelRuntimeConfig{
 			Sender:                         dataSender,
 			Local:                          bundle.Router.Hash,
 			TransitBandwidthBytesPerSecond: cfg.Router.MaxTransitBandwidthBytesPerSecond,
+			OnTransitSessionMissing:        onTransitMiss,
 			Now:                            now,
+			Metrics:                        registry,
 			Logger:                         logger,
 		})
 		pool = tunnel.NewPool(cfg.Tunnel.ExploratoryPoolCapacity)
@@ -1457,9 +1517,10 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 		}
 		explorer, err = netdb.NewExplorer(netdb.ExplorerConfig{
 			Table: database.Routers(), Requests: requests, Now: now,
-			Aggressive:        func() bool { return registry.BootstrapStage() < 3 },
-			IdleRouterTarget:  explorerIdleTarget(cfg),
-			IdleCheckInterval: daemonExplorerIdleCheckIntervalMillis,
+			Aggressive:         func() bool { return registry.BootstrapStage() < 3 },
+			IdleRouterTarget:   explorerIdleTarget(cfg),
+			IdleCheckInterval:  explorerIdleCheckInterval(cfg),
+			MinFloodfillTarget: explorerMinFloodfillTarget(cfg),
 		})
 		if err != nil {
 			return nil, err
@@ -1667,7 +1728,7 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 		embedded:                  options.Embedded,
 		disableClientDestinations: options.DisableClientDestinations,
 		config:                    cfg, store: store, stateLock: stateLock, bundle: bundle, database: database, netdbStore: netdbStore, explorer: explorer, localInfo: localInfo, natPublisher: natPublisher, router: runtime, registry: registry, logger: logger, clock: clock,
-		service: service, tunnels: tunnels, pool: pool, profiles: profiles, tunnelHealth: health, replyKeys: replyKeys, buildManager: buildManager, maintainer: maintainer, requests: requests, destinations: destinations, garlicSessions: garlicSessions, garlicReceiver: garlicReceiver, statusMux: statusMux, publication: publication,
+		service: service, tunnels: tunnels, transitConnector: transitConnector, pool: pool, profiles: profiles, tunnelHealth: health, replyKeys: replyKeys, buildManager: buildManager, maintainer: maintainer, requests: requests, destinations: destinations, garlicSessions: garlicSessions, garlicReceiver: garlicReceiver, statusMux: statusMux, publication: publication,
 		destinationFactory: destinationFactory, buildReplies: buildReplies, requestHandlers: requestHandlers, destinationPublishers: destinationPublishers, clientRuntimes: clientRuntimes,
 		responderStore:         responderStore,
 		ssu2TokenStore:         ssu2TokenStore,
@@ -2155,16 +2216,18 @@ func (d *Controller) maintainDestinationTunnels(runtime *destinationRuntime) {
 	var result error
 	if runtime.active() {
 		runtime.tunnelMaintenanceDirty.Store(false)
-		maintenanceContext, cancel := context.WithTimeout(d.ctx, 30*time.Second)
+		maintenanceContext, cancel := runtime.maintenanceContext(d.ctx, 30*time.Second)
 		_, err := runtime.maintainTunnels(maintenanceContext)
 		cancel()
 		result = errors.Join(result, err)
 	}
 	runtime.tunnelMaintenanceQueued.Store(false)
-	if runtime.tunnelMaintenanceDirty.Load() {
+	if runtime.active() && runtime.tunnelMaintenanceDirty.Load() {
 		d.requestDestinationTunnelMaintenance(runtime)
 	}
-	d.recordMaintenanceError(result)
+	if runtime.active() {
+		d.recordMaintenanceError(result)
+	}
 }
 
 func (d *Controller) requestExploration() {
@@ -2227,21 +2290,25 @@ func (d *Controller) destinationMaintenanceLoop() {
 
 func (d *Controller) maintainDestination(runtime *destinationRuntime) {
 	var maintenanceErr, publicationErr error
-	var publicationTask sync.WaitGroup
-	if runtime.publisher != nil {
-		publicationTask.Go(func() {
-			publicationContext, publicationCancel := context.WithTimeout(d.ctx, 30*time.Second)
-			_, publicationErr = runtime.publisher.Maintain(publicationContext)
-			publicationCancel()
-		})
+	if runtime.active() {
+		var publicationTask sync.WaitGroup
+		if runtime.publisher != nil {
+			publicationTask.Go(func() {
+				publicationContext, publicationCancel := runtime.maintenanceContext(d.ctx, 30*time.Second)
+				_, publicationErr = runtime.publisher.Maintain(publicationContext)
+				publicationCancel()
+			})
+		}
+		maintenanceContext, maintenanceCancel := runtime.maintenanceContext(d.ctx, 30*time.Second)
+		maintenanceErr = runtime.maintain(maintenanceContext, uint64(d.clock.Now().UnixMilli()))
+		maintenanceCancel()
+		publicationTask.Wait()
 	}
-	maintenanceContext, maintenanceCancel := context.WithTimeout(d.ctx, 30*time.Second)
-	maintenanceErr = runtime.maintain(maintenanceContext, uint64(d.clock.Now().UnixMilli()))
-	maintenanceCancel()
-	publicationTask.Wait()
 	err := errors.Join(maintenanceErr, publicationErr)
 	runtime.maintenanceQueued.Store(destinationMaintenanceIdle)
-	d.recordMaintenanceError(err)
+	if runtime.active() {
+		d.recordMaintenanceError(err)
+	}
 }
 
 func (d *Controller) periodicMaintenanceLoop(interval time.Duration) {
@@ -2380,7 +2447,7 @@ func (d *Controller) maintainDestinationPublication(runtime *destinationRuntime)
 	var err error
 	runtime.publishDirty.Store(false)
 	if runtime.active() && runtime.publisher != nil {
-		publicationContext, cancel := context.WithTimeout(d.ctx, 30*time.Second)
+		publicationContext, cancel := runtime.maintenanceContext(d.ctx, 30*time.Second)
 		_, err = runtime.publisher.Maintain(publicationContext)
 		cancel()
 	}
@@ -2388,7 +2455,9 @@ func (d *Controller) maintainDestinationPublication(runtime *destinationRuntime)
 	if runtime.active() && runtime.publisher != nil && runtime.publishDirty.Load() {
 		d.enqueueDestinationPublication(runtime)
 	}
-	d.recordMaintenanceError(err)
+	if runtime.active() {
+		d.recordMaintenanceError(err)
+	}
 }
 
 func (d *Controller) requestDestinationTunnelMaintenance(runtime *destinationRuntime) {
@@ -2596,7 +2665,7 @@ func (d *Controller) expectedMaintenanceError(err error) bool {
 		}
 	}
 	switch {
-	case err == nil, errors.Is(err, tunnel.ErrBuildPending), errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded), errors.Is(err, net.ErrClosed):
+	case err == nil, errors.Is(err, tunnel.ErrBuildPending), errors.Is(err, tunnel.ErrPairedMaintenanceClosed), errors.Is(err, netdb.ErrRequestManagerClosed), errors.Is(err, netdb.ErrRequestExpired), errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded), errors.Is(err, net.ErrClosed):
 		return true
 	case errors.Is(err, tunnel.ErrNoEligiblePeers):
 		d.logger.Debug("tunnel bootstrap waiting for eligible peers", "error", err)
@@ -2764,6 +2833,9 @@ func (d *Controller) teardown() error {
 			d.ssu2TokenStore = nil
 		}
 		d.netdbSaveMu.Unlock()
+		if d.transitConnector != nil {
+			result = errors.Join(result, d.transitConnector.Close())
+		}
 		result = errors.Join(result, d.router.Close())
 		if d.maintenanceDone != nil {
 			<-d.maintenanceDone

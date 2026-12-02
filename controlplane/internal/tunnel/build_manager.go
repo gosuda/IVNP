@@ -1484,6 +1484,10 @@ func (m *BuildManager) handleInboundReply(message foundation.I2NPMessage) error 
 			if errors.Is(poolErr, ErrBuildPending) {
 				m.recordBuildSuccess(Inbound, pending.build.Hops, now-pending.startedAt)
 				success = true
+				if m.metrics != nil {
+					m.metrics.IncTunnelBuildSuccesses()
+					m.metrics.IncTunnelBuildSuccess(m.metricOwner(), observability.TunnelDirectionInbound)
+				}
 			}
 			return poolErr
 		}
@@ -1979,6 +1983,10 @@ func (m *BuildManager) HandleReply(message foundation.I2NPMessage) error {
 			if errors.Is(poolErr, ErrBuildPending) {
 				m.recordBuildSuccess(Outbound, pending.build.Hops, now-pending.startedAt)
 				success = true
+				if m.metrics != nil {
+					m.metrics.IncTunnelBuildSuccesses()
+					m.metrics.IncTunnelBuildSuccess(m.metricOwner(), observability.TunnelDirectionOutbound)
+				}
 			}
 			return poolErr
 		}

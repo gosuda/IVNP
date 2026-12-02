@@ -311,6 +311,8 @@ const (
 	promTransportSessions
 	promTransportNTCP2Sessions
 	promTransportSSU2Sessions
+	promTransportVTLSSessions
+	promTransportVQUICSessions
 	promTransportRaceAttempts
 	promTransportSSU2RaceWins
 	promTransportNTCP2RaceWins
@@ -430,6 +432,8 @@ var prometheusMetricDefs = [promMetricCount]prometheusMetricDef{
 	promTransportSessions:                  {"ivnp_transport_sessions", "Active transport sessions.", "gauge"},
 	promTransportNTCP2Sessions:             {"ivnp_transport_ntcp2_sessions", "Active NTCP2 sessions.", "gauge"},
 	promTransportSSU2Sessions:              {"ivnp_transport_ssu2_sessions", "Active SSU2 sessions.", "gauge"},
+	promTransportVTLSSessions:              {"ivnp_transport_vtls_sessions", "Active VTLS sessions.", "gauge"},
+	promTransportVQUICSessions:             {"ivnp_transport_vquic_sessions", "Active VQUIC sessions.", "gauge"},
 	promTransportRaceAttempts:              {"ivnp_transport_race_attempts_total", "Concurrent direct NTCP2 and SSU2 dial races.", "counter"},
 	promTransportSSU2RaceWins:              {"ivnp_transport_ssu2_race_wins_total", "Dial races retained as SSU2.", "counter"},
 	promTransportNTCP2RaceWins:             {"ivnp_transport_ntcp2_race_wins_total", "Dial races retained as NTCP2.", "counter"},
@@ -558,6 +562,8 @@ func appendPrometheusText(output []byte, snapshot Snapshot) []byte {
 		promTransportSessions:                  snapshot.Transport.Sessions,
 		promTransportNTCP2Sessions:             snapshot.Transport.NTCP2Sessions,
 		promTransportSSU2Sessions:              snapshot.Transport.SSU2Sessions,
+		promTransportVTLSSessions:              snapshot.Transport.VTLSSessions,
+		promTransportVQUICSessions:             snapshot.Transport.VQUICSessions,
 		promTransportRaceAttempts:              snapshot.Transport.RaceAttempts,
 		promTransportSSU2RaceWins:              snapshot.Transport.SSU2RaceWins,
 		promTransportNTCP2RaceWins:             snapshot.Transport.NTCP2RaceWins,

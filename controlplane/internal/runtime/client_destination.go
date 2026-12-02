@@ -233,11 +233,31 @@ type clientDestinationEndpoint struct {
 }
 
 func (e *clientDestinationEndpoint) DialStream(ctx context.Context, address string, localPort uint16) (net.Conn, error) {
-	session, err := e.waitForRequestPair(ctx)
-	if err != nil {
-		return nil, err
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	return session.DialStream(ctx, address, localPort)
+	const maxCircuitRetries = 6
+	for attempt := range maxCircuitRetries {
+		session, err := e.waitForRequestPair(ctx)
+		if err != nil {
+			return nil, err
+		}
+		conn, err := session.DialStream(ctx, address, localPort)
+		if err == nil || !errors.Is(err, dataplane.TunnelErrCircuitNotFound) || attempt == maxCircuitRetries-1 {
+			return conn, err
+		}
+		if e.wake != nil && e.runtime != nil {
+			e.wake(e.runtime)
+		}
+		timer := time.NewTimer(time.Duration(250*(attempt+1)) * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+	}
+	return nil, dataplane.TunnelErrCircuitNotFound
 }
 
 func (e *clientDestinationEndpoint) ListenStream(ctx context.Context, address string) (net.Listener, error) {

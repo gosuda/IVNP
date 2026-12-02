@@ -627,3 +627,186 @@ func TestHealthExpireProcessesAllFailedProbesAndJoinsErrors(t *testing.T) {
 		t.Fatalf("peer2 profile = %#v, %t; want 1 failure", p2, ok)
 	}
 }
+
+type stubHealthMaintainer struct {
+	started int
+	err     error
+	calls   int
+}
+
+func (m *stubHealthMaintainer) Maintain(context.Context) (int, error) {
+	m.calls++
+	return m.started, m.err
+}
+
+type errBuildTunnelSender struct{ err error }
+
+func (s errBuildTunnelSender) Send(context.Context, foundation.Hash, foundation.I2NPMessage) error {
+	return s.err
+}
+
+func TestHealthFailExplicitDoesNotReAddWhenReplacementStartedOrPending(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		started  int
+		err      error
+		wantKept bool
+	}{
+		{name: "replacement started despite partial err", started: 1, err: errRotationSource, wantKept: false},
+		{name: "replacement already pending", started: 0, err: ErrBuildPending, wantKept: false},
+		{name: "hard failure with zero builds keeps last circuit", started: 0, err: errRotationSource, wantKept: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			now := uint64(5_000)
+			runtime := dataplane.TunnelNewRuntime(dataplane.TunnelRuntimeConfig{Sender: new(buildCaptureSender), Now: func() uint64 { return now }})
+			pool := NewPool(4)
+			if _, err := runtime.RegisterOutbound(dataplane.TunnelOutboundCircuit{
+				ID: 1, FirstHop: foundation.Hash{9}, NextTunnelID: 2, ExpiresAt: now + 10_000,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			entry := Entry{Circuit: buildCircuitToken(t, runtime, 1), ID: 1, Direction: Outbound, Expires: now + 10_000}
+			if err := pool.Add(entry, now); err != nil {
+				t.Fatal(err)
+			}
+			builder, err := NewBuildManager(BuildManagerConfig{
+				Runtime: runtime, Pool: pool, Sender: new(buildCaptureSender), ReplyKeys: newBuildReplyRegistry(), Now: func() uint64 { return now }, Random: new(buildCounterReader),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer builder.ReleaseSensitive()
+			rotator, err := NewRotator(RotatorConfig{Pool: pool, Runtime: runtime, Builder: builder, Source: &rotationSource{err: errRotationSource}, Now: func() uint64 { return now }, Target: 1})
+			if err != nil {
+				t.Fatal(err)
+			}
+			maint := &stubHealthMaintainer{started: tc.started, err: tc.err}
+			health, err := NewHealth(HealthConfig{
+				Runtime: runtime, Pool: pool, Maintainer: rotator, Profiles: NewPeerProfiles(PeerProfilesConfig{Window: 4}),
+				Now: func() uint64 { return now }, Timeout: 10, MaxPending: 2, FailureThreshold: 1, ProbeBeforeActivity: true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = health.Close() })
+			health.maintainer = maint
+
+			_ = health.failExplicit(t.Context(), pendingProbe{outboundID: 1, circuit: entry.Circuit}, 1, 0)
+			_, present := pool.Get(1, now)
+			if present != tc.wantKept {
+				t.Fatalf("dead outbound present in pool = %v, want %v", present, tc.wantKept)
+			}
+		})
+	}
+}
+
+func TestHealthProbeSendFailurePenalizesOnlyOutboundCircuit(t *testing.T) {
+	now := uint64(5_000)
+	sendErr := errors.New("first hop refused")
+	runtime := dataplane.TunnelNewRuntime(dataplane.TunnelRuntimeConfig{Sender: errBuildTunnelSender{err: sendErr}, Now: func() uint64 { return now }})
+	pool := NewPool(4)
+	if _, err := runtime.RegisterOutbound(dataplane.TunnelOutboundCircuit{
+		ID: 1, FirstHop: foundation.Hash{9}, NextTunnelID: 2, ExpiresAt: now + 10_000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runtime.RegisterInbound(dataplane.TunnelInboundCircuit{
+		ID: 3, Endpoint: dataplane.TunnelNewEndpoint(8, 4096), ExpiresAt: now + 10_000,
+		Local: func(foundation.I2NPMessage) error { return nil },
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.Add(Entry{Circuit: buildCircuitToken(t, runtime, 1), ID: 1, Direction: Outbound, Expires: now + 10_000}, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.Add(Entry{Circuit: buildCircuitToken(t, runtime, 3), ID: 3, Direction: Inbound, Expires: now + 10_000}, now); err != nil {
+		t.Fatal(err)
+	}
+	builder, err := NewBuildManager(BuildManagerConfig{
+		Runtime: runtime, Pool: pool, Sender: new(buildCaptureSender), ReplyKeys: newBuildReplyRegistry(), Now: func() uint64 { return now }, Random: new(buildCounterReader),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer builder.ReleaseSensitive()
+	rotator, err := NewRotator(RotatorConfig{Pool: pool, Runtime: runtime, Builder: builder, Source: &rotationSource{err: errRotationSource}, Now: func() uint64 { return now }, Target: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	health, err := NewHealth(HealthConfig{
+		Runtime: runtime, Pool: pool, Maintainer: rotator, Profiles: NewPeerProfiles(PeerProfilesConfig{Window: 4}),
+		Now: func() uint64 { return now }, Timeout: 10, MaxPending: 2, FailureThreshold: 1, ProbeBeforeActivity: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = health.Close() })
+	health.maintainer = &stubHealthMaintainer{started: 1}
+
+	pair := CircuitPair{OutboundID: 1, InboundID: 700, InboundLocalID: 3, ReplyRouter: foundation.Hash{8}}
+	if _, err := health.Probe(t.Context(), pair, foundation.Hash{7}); !errors.Is(err, sendErr) {
+		t.Fatalf("Probe() err = %v, want %v", err, sendErr)
+	}
+	if _, ok := pool.Get(1, now); ok {
+		t.Fatal("broken outbound circuit was not removed after send failure")
+	}
+	if _, ok := pool.Get(3, now); !ok {
+		t.Fatal("innocent inbound circuit was falsely removed when outbound send failed")
+	}
+}
+
+func TestHealthPairActiveAllowsUnidirectionalActivity(t *testing.T) {
+	now := uint64(5_000)
+	owner := foundation.Hash{5}
+	sender := new(buildCaptureSender)
+	runtime := dataplane.TunnelNewRuntime(dataplane.TunnelRuntimeConfig{Sender: sender, Now: func() uint64 { return now }})
+	pool := NewOwnedPool(owner, 4)
+	if _, err := runtime.RegisterOutbound(dataplane.TunnelOutboundCircuit{
+		ID: 1, Owner: owner, FirstHop: foundation.Hash{9}, NextTunnelID: 2, ExpiresAt: now + 10_000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runtime.RegisterInbound(dataplane.TunnelInboundCircuit{
+		ID: 3, Owner: owner, Endpoint: dataplane.TunnelNewEndpoint(8, 4096), ExpiresAt: now + 10_000,
+		Local: func(foundation.I2NPMessage) error { return nil },
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.Add(Entry{Circuit: buildCircuitToken(t, runtime, 1), ID: 1, Owner: owner, Direction: Outbound, Expires: now + 10_000}, now); err != nil {
+		t.Fatal(err)
+	}
+	builder, err := NewBuildManager(BuildManagerConfig{
+		Runtime: runtime, Pool: pool, Sender: sender, ReplyKeys: newBuildReplyRegistry(), Now: func() uint64 { return now }, Random: new(buildCounterReader),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer builder.ReleaseSensitive()
+	rotator, err := NewRotator(RotatorConfig{Pool: pool, Runtime: runtime, Builder: builder, Source: &rotationSource{err: errRotationSource}, Now: func() uint64 { return now }, Target: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	health, err := NewHealth(HealthConfig{
+		Runtime: runtime, Pool: pool, Maintainer: rotator, Profiles: NewPeerProfiles(PeerProfilesConfig{Window: 4}),
+		Now: func() uint64 { return now }, Timeout: 10, MaxPending: 2, FailureThreshold: 2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = health.Close() })
+
+	pair := CircuitPair{OutboundID: 1, InboundID: 700, InboundLocalID: 3, ReplyRouter: foundation.Hash{8}}
+	// Before any traffic at all, probe is deferred (zero idle chatter).
+	if _, err := health.Probe(t.Context(), pair, foundation.Hash{7}); !errors.Is(err, ErrProbeNotReady) {
+		t.Fatalf("Probe before any traffic = %v, want ErrProbeNotReady", err)
+	}
+	// Sending unidirectional outbound traffic (e.g. unanswered SYN on a broken tunnel)
+	// must allow probing even while inbound activity remains 0.
+	if err := runtime.SendBlock(t.Context(), 1, dataplane.TunnelBlock{Delivery: dataplane.TunnelDeliveryLocal, Last: true, Data: buildStatusFrame(t, 1)}); err != nil {
+		t.Fatal(err)
+	}
+	sender.take()
+	if _, err := health.Probe(t.Context(), pair, foundation.Hash{7}); err != nil {
+		t.Fatalf("Probe after unidirectional outbound activity = %v, want nil", err)
+	}
+}

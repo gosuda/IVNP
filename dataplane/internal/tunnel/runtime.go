@@ -53,6 +53,7 @@ var (
 	ErrCircuitDirection = errors.New("tunnel: invalid circuit direction")
 	ErrTunnelSender     = errors.New("tunnel: sender unavailable")
 	ErrDeliveryHandler  = errors.New("tunnel: local delivery handler unavailable")
+	errTransitDeferred  = errors.New("tunnel: transit delivery deferred")
 )
 
 // Sender sends an I2NP message to a directly connected router.
@@ -185,9 +186,14 @@ type RuntimeConfig struct {
 	// TransitBandwidthBytesPerSecond caps aggregate forwarded transit tunnel
 	// traffic via a non-blocking token bucket. Zero disables transit pacing.
 	TransitBandwidthBytesPerSecond int64
-	Now                            func() uint64
-	Metrics                        *observability.Registry
-	Logger                         *slog.Logger
+	// OnTransitSessionMissing is invoked non-blockingly when a participating
+	// transit circuit fails to send on an established session. Returning true
+	// means the control plane accepted a bounded copy for asynchronous session
+	// establishment and delivery.
+	OnTransitSessionMissing func(peer foundation.Hash, message foundation.I2NPMessage, sendErr error) bool
+	Now                     func() uint64
+	Metrics                 *observability.Registry
+	Logger                  *slog.Logger
 }
 
 type transitRateLimiter struct {
@@ -237,16 +243,17 @@ func (l *transitRateLimiter) allow(nowMillis uint64, cost int64) bool {
 // Lock hierarchy: metricsMu -> shards[i].mu -> Reassembler.mu.
 // shards[i].mu is never held while acquiring metricsMu.
 type Runtime struct {
-	gateway          *Gateway
-	now              func() uint64
-	transitLimiter   *transitRateLimiter
-	metrics          *observability.Registry
-	logger           *slog.Logger
-	sender           atomic.Pointer[senderBox]
-	forwardTimeout   atomic.Pointer[forwardTimeoutBucket]
-	forwardTimeoutMu sync.Mutex
-	local            foundation.Hash
-	runtimeID        uint32
+	gateway                 *Gateway
+	now                     func() uint64
+	transitLimiter          *transitRateLimiter
+	onTransitSessionMissing func(peer foundation.Hash, message foundation.I2NPMessage, sendErr error) bool
+	metrics                 *observability.Registry
+	logger                  *slog.Logger
+	sender                  atomic.Pointer[senderBox]
+	forwardTimeout          atomic.Pointer[forwardTimeoutBucket]
+	forwardTimeoutMu        sync.Mutex
+	local                   foundation.Hash
+	runtimeID               uint32
 
 	_      parallelism.CacheLinePad
 	nextID atomic.Uint32
@@ -272,13 +279,14 @@ func NewRuntime(cfg RuntimeConfig) *Runtime {
 	}
 
 	runtime := &Runtime{
-		gateway:        gateway,
-		now:            now,
-		local:          cfg.Local,
-		runtimeID:      allocRuntimeID(),
-		transitLimiter: newTransitRateLimiter(cfg.TransitBandwidthBytesPerSecond),
-		metrics:        cfg.Metrics,
-		logger:         cfg.Logger,
+		gateway:                 gateway,
+		now:                     now,
+		local:                   cfg.Local,
+		runtimeID:               allocRuntimeID(),
+		transitLimiter:          newTransitRateLimiter(cfg.TransitBandwidthBytesPerSecond),
+		onTransitSessionMissing: cfg.OnTransitSessionMissing,
+		metrics:                 cfg.Metrics,
+		logger:                  cfg.Logger,
 	}
 	var seed [4]byte
 	if _, err := rand.Read(seed[:]); err == nil {
@@ -735,7 +743,7 @@ func (r *Runtime) sendBlockPinned(ctx context.Context, circuitID uint32, hot *ou
 		if block.Delivery == DeliveryTunnel && block.TunnelID == 0 {
 			return ErrGatewayBlock
 		}
-		if err := r.deliver(ctx, sender, hot.local, block, circuitID); err != nil {
+		if err := r.deliver(ctx, sender, hot.local, block, circuitID, false); err != nil {
 			return err
 		}
 		hot.activity.Add(1)
@@ -772,6 +780,7 @@ func (r *Runtime) sendBlockPinned(ctx context.Context, circuitID uint32, hot *ou
 		return err
 	}
 	count = written
+	deferred := false
 	for index := range count {
 		buffer := buffers[index]
 		payload, ok := buffer.Payload()
@@ -780,8 +789,12 @@ func (r *Runtime) sendBlockPinned(ctx context.Context, circuitID uint32, hot *ou
 			releaseBuffers(buffers[index+1 : count])
 			return ErrGatewayOutput
 		}
-		err = r.sendTunnelData(ctx, sender, hot.firstHop, hot.transforms, payload)
+		err = r.sendTunnelData(ctx, sender, hot.firstHop, hot.transforms, payload, hot.participating)
 		releaseBufferSensitive(buffer)
+		if errors.Is(err, errTransitDeferred) {
+			deferred = true
+			continue
+		}
 		if err != nil {
 			releaseBuffers(buffers[index+1 : count])
 			if r.debugEnabled(ctx) {
@@ -792,6 +805,9 @@ func (r *Runtime) sendBlockPinned(ctx context.Context, circuitID uint32, hot *ou
 		}
 	}
 	hot.activity.Add(1)
+	if deferred {
+		return errTransitDeferred
+	}
 	return nil
 }
 
@@ -872,6 +888,12 @@ func (r *Runtime) HandleGatewayContext(ctx context.Context, tunnelID uint32, mes
 	err := r.sendBlockPinned(sendCtx, tunnelID, outHot, Block{Delivery: DeliveryLocal, Last: true, Data: frame})
 	if cancel != nil {
 		cancel()
+	}
+	if errors.Is(err, errTransitDeferred) {
+		return nil
+	}
+	if err == nil && participating && r.metrics != nil {
+		r.metrics.IncTunnelParticipatingForwarded()
 	}
 	if err != nil && r.debugEnabled(ctx) {
 		r.logger.Debug("tunnel gateway splice failed", "tunnel", tunnelID, "message_type", message.Header.Type, "error", err)
@@ -962,9 +984,13 @@ func (r *Runtime) HandleContext(ctx context.Context, message foundation.I2NPMess
 			return ErrTunnelSender
 		}
 		sendCtx, cancel := r.forwardTimeoutContext(ctx)
-		err := r.sendTunnelData(sendCtx, sender, hot.forwardPeer, nil, payload)
+		err := r.sendTunnelData(sendCtx, sender, hot.forwardPeer, nil, payload, true)
 		if cancel != nil {
 			cancel()
+		}
+		if errors.Is(err, errTransitDeferred) {
+			hot.activity.Add(1)
+			return nil
 		}
 		if err != nil && r.debugEnabled(ctx) {
 			r.logger.Debug("tunnel forward failed", "tunnel", data.TunnelID, "next_tunnel", hot.forwardTunnelID,
@@ -979,6 +1005,7 @@ func (r *Runtime) HandleContext(ctx context.Context, message foundation.I2NPMess
 	var smallBlocks [8]Block
 	var smallLeases [8]*pool.Lease
 	blocks, leases, pooled, count, err := hot.endpoint.parseInto(payload, smallBlocks[:], smallLeases[:], r.now(), &r.blocks)
+	directDelivered := 0
 	if err == nil {
 		sender := r.currentSender()
 		var sendCtx context.Context
@@ -992,7 +1019,12 @@ func (r *Runtime) HandleContext(ctx context.Context, message foundation.I2NPMess
 				}
 				deliverCtx = sendCtx
 			}
-			if err = r.deliver(deliverCtx, sender, hot.local, block, data.TunnelID); err != nil {
+			deliverErr := r.deliver(deliverCtx, sender, hot.local, block, data.TunnelID, hot.participating)
+			if errors.Is(deliverErr, errTransitDeferred) {
+				continue
+			}
+			if deliverErr != nil {
+				err = deliverErr
 				if r.debugEnabled(ctx) {
 					r.logger.Debug("tunnel endpoint delivery failed", "tunnel", data.TunnelID,
 						"delivery", block.Delivery, "gateway", foundation.EncodeI2PBase64(block.Gateway[:]),
@@ -1000,6 +1032,7 @@ func (r *Runtime) HandleContext(ctx context.Context, message foundation.I2NPMess
 				}
 				break
 			}
+			directDelivered++
 		}
 		if cancel != nil {
 			cancel()
@@ -1019,6 +1052,9 @@ func (r *Runtime) HandleContext(ctx context.Context, message foundation.I2NPMess
 	}
 	if err == nil {
 		hot.activity.Add(1)
+		if hot.participating && directDelivered > 0 && r.metrics != nil {
+			r.metrics.IncTunnelParticipatingForwarded()
+		}
 	}
 	return err
 }
@@ -1064,7 +1100,7 @@ func (r *Runtime) debugEnabled(ctx context.Context) bool {
 	return r.logger != nil && r.logger.Enabled(ctx, slog.LevelDebug)
 }
 
-func (r *Runtime) deliver(ctx context.Context, sender Sender, local func(foundation.I2NPMessage) error, block Block, inboundTunnel uint32) error {
+func (r *Runtime) deliver(ctx context.Context, sender Sender, local func(foundation.I2NPMessage) error, block Block, inboundTunnel uint32, transitFallback bool) error {
 	message, used, err := foundation.I2NPParseUnchecked(block.Data)
 	if err != nil {
 		return err
@@ -1093,7 +1129,11 @@ func (r *Runtime) deliver(ctx context.Context, sender Sender, local func(foundat
 		if sender == nil {
 			return ErrTunnelSender
 		}
-		return sender.Send(ctx, block.Gateway, message)
+		sendErr := sender.Send(ctx, block.Gateway, message)
+		if sendErr != nil && transitFallback && r.onTransitSessionMissing != nil && r.onTransitSessionMissing(block.Gateway, message, sendErr) {
+			return errTransitDeferred
+		}
+		return sendErr
 	case DeliveryTunnel:
 		if r.local != (foundation.Hash{}) && block.Gateway == r.local {
 			// The endpoint is also the named gateway: splice the embedded
@@ -1119,13 +1159,13 @@ func (r *Runtime) deliver(ctx context.Context, sender Sender, local func(foundat
 		if _, err := message.MarshalTo(payload[6:]); err != nil {
 			return err
 		}
-		return r.sendMessage(ctx, sender, block.Gateway, foundation.I2NPTunnelGateway, payload)
+		return r.sendMessage(ctx, sender, block.Gateway, foundation.I2NPTunnelGateway, payload, transitFallback)
 	default:
 		return ErrGatewayBlock
 	}
 }
 
-func (r *Runtime) sendTunnelData(ctx context.Context, sender Sender, peer foundation.Hash, transforms []LayerCipher, payload []byte) error {
+func (r *Runtime) sendTunnelData(ctx context.Context, sender Sender, peer foundation.Hash, transforms []LayerCipher, payload []byte, transitFallback bool) error {
 	if len(payload) != foundation.I2NPTunnelDataMessageLen {
 		return ErrGatewayPayload
 	}
@@ -1134,18 +1174,23 @@ func (r *Runtime) sendTunnelData(ctx context.Context, sender Sender, peer founda
 			return err
 		}
 	}
-	return r.sendMessage(ctx, sender, peer, foundation.I2NPTunnelData, payload)
+	return r.sendMessage(ctx, sender, peer, foundation.I2NPTunnelData, payload, transitFallback)
 }
 
-func (r *Runtime) sendMessage(ctx context.Context, sender Sender, peer foundation.Hash, kind foundation.I2NPMessageType, payload []byte) error {
+func (r *Runtime) sendMessage(ctx context.Context, sender Sender, peer foundation.Hash, kind foundation.I2NPMessageType, payload []byte, transitFallback bool) error {
 	if sender == nil {
 		return ErrTunnelSender
 	}
-	return sender.Send(ctx, peer, foundation.I2NPMessage{Header: foundation.I2NPHeader{
+	msg := foundation.I2NPMessage{Header: foundation.I2NPHeader{
 		Type:       kind,
 		ID:         r.messageID(),
 		Expiration: r.now() + uint64(defaultTunnelTTL/time.Millisecond),
-	}, Payload: payload})
+	}, Payload: payload}
+	sendErr := sender.Send(ctx, peer, msg)
+	if sendErr != nil && transitFallback && r.onTransitSessionMissing != nil && r.onTransitSessionMissing(peer, msg, sendErr) {
+		return errTransitDeferred
+	}
+	return sendErr
 }
 
 func (r *Runtime) messageID() uint32 {

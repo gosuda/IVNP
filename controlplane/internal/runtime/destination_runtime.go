@@ -499,7 +499,15 @@ func (f *destinationRuntimeFactory) create(name string, local *foundation.LocalD
 		lifetime = 10 * time.Minute
 	}
 
-	ratchet, err := dataplane.GarlicNewRatchetManager(local, dataplane.GarlicRatchetConfig{Metrics: f.metrics})
+	ratchetCfg := dataplane.GarlicRatchetConfig{Metrics: f.metrics}
+	if useDedicatedThroughputProfile(f.cfg.Network) {
+		// DedicatedStreamingProfile starts at cwnd=16 and grows to 512; size
+		// the initial and maximum receive tag windows so burst loss + RTO
+		// waves cannot overrun a 64-tag initial window before highWater grows.
+		ratchetCfg.InitialTagWindow = 256
+		ratchetCfg.TagLookahead = 1024
+	}
+	ratchet, err := dataplane.GarlicNewRatchetManager(local, ratchetCfg)
 	if err != nil {
 		return nil, err
 	}
@@ -606,7 +614,7 @@ func (f *destinationRuntimeFactory) create(name string, local *foundation.LocalD
 		Runtime: f.tunnels, Pool: pool, Maintainer: maintainer, Profiles: profiles, Metrics: f.metrics, Now: f.now,
 		Timeout: healthProbeTimeout(*f.cfg), MinProbeInterval: healthProbeMinInterval(*f.cfg),
 		MaxPending: buildPending, FailureThreshold: healthProbeFailureThreshold(*f.cfg),
-		ProbeBeforeActivity: f.cfg.Router.Transit,
+		ProbeBeforeActivity: f.cfg.Router.Transit || useDedicatedThroughputProfile(f.cfg.Network),
 	})
 	if err != nil {
 		return nil, err
@@ -719,6 +727,24 @@ func (f *destinationRuntimeFactory) create(name string, local *foundation.LocalD
 		RoutePolicy:     routePolicy,
 		NetworkName:     attachNetworkName,
 		OnPreparedRoute: attachOnPrepared,
+		OnOutboundUnreachable: func(entry tunnel.Entry, firstHop foundation.Hash) {
+			if profiles != nil && firstHop != (foundation.Hash{}) {
+				profiles.Record(firstHop, tunnel.Observation{
+					Kind:     tunnel.DeliveryObservation,
+					Success:  false,
+					AtMillis: f.now(),
+				})
+			}
+			if pool.Remove(entry) {
+				f.tunnels.RemoveCircuit(entry.Circuit)
+			}
+			if runtime != nil {
+				runtime.notifyChanged()
+				if f.requestTunnelMaintenance != nil {
+					f.requestTunnelMaintenance(runtime)
+				}
+			}
+		},
 	})
 	if err != nil {
 		return nil, err
@@ -767,9 +793,13 @@ func (f *destinationRuntimeFactory) create(name string, local *foundation.LocalD
 		encrypted.ReleaseSensitive()
 		return nil, err
 	}
+	runtimeCtx, runtimeCancel := context.WithCancel(context.Background())
+	pubCtx, pubCancel := context.WithCancel(runtimeCtx)
 	published := &destinationPublisher{
 		publisher: publisher,
 		sender:    sender,
+		ctx:       pubCtx,
+		cancel:    pubCancel,
 		onLocalStored: func() {
 			if runtime != nil {
 				runtime.notifyChanged()
@@ -777,7 +807,7 @@ func (f *destinationRuntimeFactory) create(name string, local *foundation.LocalD
 		},
 	}
 
-	runtime = &destinationRuntime{name: name, local: local, tunnelPolicy: tunnelPolicy, ratchet: ratchet, pool: pool, direct: directPair, profiles: profiles, build: build, maintainer: maintainer, health: health, requests: requests, publisher: published, tunnels: f.tunnels, sender: sender, bandwidth: txBandwidth, rxBandwidth: rxBandwidth, onRelease: onRelease, now: f.now}
+	runtime = &destinationRuntime{name: name, local: local, tunnelPolicy: tunnelPolicy, ctx: runtimeCtx, cancel: runtimeCancel, ratchet: ratchet, pool: pool, direct: directPair, profiles: profiles, build: build, maintainer: maintainer, health: health, requests: requests, publisher: published, tunnels: f.tunnels, sender: sender, bandwidth: txBandwidth, rxBandwidth: rxBandwidth, onRelease: onRelease, now: f.now}
 	runtime.requestPath = requestPath
 	runtime.maintenanceMu.Lock()
 	runtime.unregister = append(runtime.unregister,

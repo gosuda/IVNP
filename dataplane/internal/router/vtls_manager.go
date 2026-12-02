@@ -306,6 +306,10 @@ func (m *VTLSManager) Close() error {
 		for session := range m.drainingSessions {
 			sessions = append(sessions, session)
 		}
+		m.activeSessions.Store(0)
+		if m.metrics != nil {
+			m.metrics.SetTransportVTLSSessions(0)
+		}
 		m.mu.Unlock()
 		if cancel != nil {
 			cancel()
@@ -409,6 +413,7 @@ func (m *VTLSManager) DropSession(peer foundation.Hash) bool {
 		delete(m.sessionsInbound, peer)
 		m.activeSessions.Store(int32(len(m.sessions)))
 		if m.metrics != nil {
+			m.metrics.SetTransportVTLSSessions(uint64(len(m.sessions)))
 			m.metrics.IncTransportDisconnections()
 		}
 	}
@@ -448,6 +453,7 @@ func (m *VTLSManager) ResetSessions() int {
 	}
 	m.activeSessions.Store(0)
 	if m.metrics != nil {
+		m.metrics.SetTransportVTLSSessions(0)
 		for range len(sessions) {
 			m.metrics.IncTransportDisconnections()
 		}
@@ -838,6 +844,7 @@ func (m *VTLSManager) installContext(ctx context.Context, peer foundation.Hash, 
 		m.sessionsInbound[peer] = inbound
 		m.activeSessions.Store(int32(len(m.sessions)))
 		if m.metrics != nil {
+			m.metrics.SetTransportVTLSSessions(uint64(len(m.sessions)))
 			m.metrics.IncTransportConnections()
 		}
 		m.wg.Add(1)
@@ -980,6 +987,7 @@ func (m *VTLSManager) readSession(peer foundation.Hash, session *dataplanevtls.S
 			delete(m.sessionsInbound, peer)
 			m.activeSessions.Store(int32(len(m.sessions)))
 			if m.metrics != nil {
+				m.metrics.SetTransportVTLSSessions(uint64(len(m.sessions)))
 				m.metrics.IncTransportDisconnections()
 			}
 			if m.logger != nil {

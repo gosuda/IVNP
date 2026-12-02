@@ -1210,6 +1210,9 @@ func (r *Router) stop(cause error, fatal bool) {
 		if cancel != nil {
 			cancel()
 		}
+		if canceler, ok := r.deps.Transport.(interface{ CancelSetups() }); ok {
+			canceler.CancelSetups()
+		}
 		if r.deps.RequestHandler != nil {
 			r.recordCloseError(r.deps.RequestHandler.Close())
 		}

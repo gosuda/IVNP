@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"slices"
 	"sync"
 	"time"
 
@@ -449,17 +450,7 @@ func (m *RequestManager) HandleDatabaseSearchReply(ctx context.Context, reply fo
 	if !req.hasUnsettledSent() {
 		req.responseDeadline = 0
 	}
-	for off := 0; off < len(reply.Peers) && len(req.candidates) < m.maxCandidates; off += foundation.HashLength {
-		var peer foundation.Hash
-		copy(peer[:], reply.Peers[off:off+foundation.HashLength])
-		if !m.addCandidateLocked(req, peer) {
-			continue
-		}
-		if current, known := m.database.Routers().Get(peer); !known || !targetEligible(m.sender, current) {
-			req.setRefreshing(peer, true)
-			refresh = append(refresh, peer)
-		}
-	}
+	refresh = m.collectSearchReplyPeersLocked(req, reply.Peers)
 	var work *sendWork
 	if req.inFlight {
 		m.addWakeupLocked(ctx, req)
@@ -490,25 +481,40 @@ func (m *RequestManager) HandleDatabaseSearchReply(ctx context.Context, reply fo
 		}
 	}
 	if len(refreshFailed) != 0 {
-		m.mu.Lock()
-		req = m.pending[lookupKey]
-		if req != nil {
-			for _, peer := range refreshFailed {
-				req.setRefreshing(peer, false)
-			}
-			if !req.inFlight {
-				var terminal error
-				work, terminal = m.prepareSendLocked(lookupKey, req)
-				if terminal != nil {
-					m.completeLocked(lookupKey, req, terminal)
-				}
-			}
-		}
-		m.mu.Unlock()
+		work = m.clearFailedRefreshes(lookupKey, refreshFailed)
 	}
 	if work != nil {
 		_ = m.dispatch(ctx, *work)
 	}
+}
+
+func (m *RequestManager) clearFailedRefreshes(lookupKey requestKey, failed []foundation.Hash) *sendWork {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	req := m.pending[lookupKey]
+	if req == nil {
+		return nil
+	}
+	for _, peer := range failed {
+		if !req.setRefreshing(peer, false) {
+			continue
+		}
+		if current, known := m.database.Routers().Get(peer); !known || !current.Floodfill || !targetEligible(m.sender, current) {
+			req.markSkipped(peer)
+		}
+	}
+	if req.inFlight {
+		return nil
+	}
+	work, terminal := m.prepareSendLocked(lookupKey, req)
+	if terminal != nil {
+		m.completeLocked(lookupKey, req, terminal)
+		return nil
+	}
+	if work == nil && m.explorationConvergedLocked(req) {
+		m.completeLocked(lookupKey, req, nil)
+	}
+	return work
 }
 
 // ExpectsDatabaseStore reports whether store can complete a live lookup.
@@ -539,25 +545,80 @@ func (m *RequestManager) HandleDatabaseStore(ctx context.Context, store foundati
 		}
 	}
 	if store.Type == foundation.I2NPStoreRouterInfo {
-		for key, req := range m.pending {
-			if !req.setRefreshing(store.Key, false) {
-				continue
-			}
-			if req.inFlight {
-				m.addWakeupLocked(ctx, req)
-				continue
-			}
-			if next, terminal := m.prepareSendLocked(key, req); terminal != nil {
-				m.completeLocked(key, req, terminal)
-			} else if next != nil {
-				work = append(work, *next)
-			}
-		}
+		work = m.wakeRouterInfoRefreshesLocked(ctx, store.Key)
 	}
 	m.mu.Unlock()
 	for i := range work {
 		_ = m.dispatch(ctx, work[i])
 	}
+}
+
+// +checklocks:m.mu
+func (m *RequestManager) collectSearchReplyPeersLocked(req *pendingRequest, peers []byte) []foundation.Hash {
+	var refresh []foundation.Hash
+	addRefresh := func(peer foundation.Hash) {
+		if !slices.Contains(refresh, peer) {
+			refresh = append(refresh, peer)
+		}
+	}
+	for off := 0; off < len(peers); off += foundation.HashLength {
+		var peer foundation.Hash
+		copy(peer[:], peers[off:off+foundation.HashLength])
+		current, known := m.database.Routers().Get(peer)
+		if known && !current.Floodfill {
+			continue
+		}
+		if req.typeID == ExplorationLookup {
+			if !known {
+				if len(refresh) < m.maxCandidates {
+					addRefresh(peer)
+				}
+				continue
+			}
+			if len(req.candidates) < m.maxCandidates && m.addCandidateLocked(req, peer) && !targetEligible(m.sender, current) {
+				req.setRefreshing(peer, true)
+				addRefresh(peer)
+			}
+			continue
+		}
+		if len(req.candidates) >= m.maxCandidates {
+			break
+		}
+		if !m.addCandidateLocked(req, peer) {
+			continue
+		}
+		if !known || !targetEligible(m.sender, current) {
+			req.setRefreshing(peer, true)
+			addRefresh(peer)
+		}
+	}
+	return refresh
+}
+
+// +checklocks:m.mu
+func (m *RequestManager) wakeRouterInfoRefreshesLocked(ctx context.Context, routerKey foundation.Hash) []sendWork {
+	var work []sendWork
+	stored, storedKnown := m.database.Routers().Get(routerKey)
+	for key, req := range m.pending {
+		if !req.setRefreshing(routerKey, false) {
+			continue
+		}
+		if storedKnown && !stored.Floodfill {
+			req.markSkipped(routerKey)
+		}
+		if req.inFlight {
+			m.addWakeupLocked(ctx, req)
+			continue
+		}
+		if next, terminal := m.prepareSendLocked(key, req); terminal != nil {
+			m.completeLocked(key, req, terminal)
+		} else if next != nil {
+			work = append(work, *next)
+		} else if m.explorationConvergedLocked(req) {
+			m.completeLocked(key, req, nil)
+		}
+	}
+	return work
 }
 
 // Expire retries a silent floodfill after the bounded per-attempt deadline and
@@ -689,6 +750,13 @@ func (r *pendingRequest) setRefreshing(peer foundation.Hash, refreshing bool) bo
 	return true
 }
 
+func (r *pendingRequest) markSkipped(peer foundation.Hash) {
+	idx := r.candidateIndex(peer)
+	if idx >= 0 {
+		r.candidates[idx].attempted = true
+	}
+}
+
 func (r *pendingRequest) unmarkSent(peer foundation.Hash) {
 	idx := r.candidateIndex(peer)
 	if idx >= 0 && r.candidates[idx].sent {
@@ -794,7 +862,7 @@ func (m *RequestManager) prepareSendLocked(key requestKey, req *pendingRequest) 
 	var peer RouterRef
 	if req.seed != (foundation.Hash{}) && !req.anyAttempted() {
 		if idx := req.candidateIndex(req.seed); idx >= 0 {
-			if current, known := m.database.Routers().Get(req.seed); known && responderRefEligible(current, m.now()) && targetEligible(m.sender, current) {
+			if current, known := m.database.Routers().Get(req.seed); known && current.Floodfill && responderRefEligible(current, m.now()) && targetEligible(m.sender, current) {
 				selectedIndex, peer = idx, current
 			}
 		}
@@ -806,6 +874,10 @@ func (m *RequestManager) prepareSendLocked(key requestKey, req *pendingRequest) 
 				continue
 			}
 			current, known := m.database.Routers().Get(candidate.hash)
+			if known && !current.Floodfill {
+				candidate.attempted = true
+				continue
+			}
 			if !known || !targetEligible(m.sender, current) {
 				continue
 			}
@@ -816,6 +888,21 @@ func (m *RequestManager) prepareSendLocked(key requestKey, req *pendingRequest) 
 				selectedIndex, peer = i, current
 			}
 		}
+	}
+	for selectedIndex < 0 && len(req.fallbacks) != 0 && len(req.candidates) < m.maxCandidates {
+		prevLen := len(req.candidates)
+		m.promoteFallbackLocked(req)
+		if len(req.candidates) == prevLen {
+			break
+		}
+		i := len(req.candidates) - 1
+		candidate := &req.candidates[i]
+		current, known := m.database.Routers().Get(candidate.hash)
+		if !known || !current.Floodfill || !targetEligible(m.sender, current) {
+			candidate.attempted = true
+			continue
+		}
+		selectedIndex, peer = i, current
 	}
 	if selectedIndex >= 0 {
 		req.candidates[selectedIndex].attempted = true
@@ -1053,6 +1140,26 @@ func (m *RequestManager) completeLocked(key requestKey, req *pendingRequest, err
 		req.cancel()
 	}
 	delete(m.pending, key)
+	if req.typeID == RouterInfoLookup && err != nil && !m.closed {
+		current, known := m.database.Routers().Get(req.key)
+		eligible := known && current.Floodfill && targetEligible(m.sender, current)
+		now := m.now()
+		for _, other := range m.pending {
+			idx := other.candidateIndex(req.key)
+			if idx < 0 || !other.candidates[idx].refreshing {
+				continue
+			}
+			other.candidates[idx].refreshing = false
+			if !eligible {
+				other.candidates[idx].attempted = true
+			}
+			if other.inFlight {
+				m.addWakeupLocked(m.ctx, other)
+			} else if other.responseDeadline == 0 {
+				other.responseDeadline = now
+			}
+		}
+	}
 	result := LookupResult{Key: req.key, Type: req.typeID, Err: err}
 	for _, waiter := range req.waiters {
 		waiter <- result

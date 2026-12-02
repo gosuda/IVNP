@@ -1371,3 +1371,149 @@ func TestReleaseSensitiveUnblocksBlockedHandshakeAndProbePreparation(t *testing.
 		<-releaseDone
 	})
 }
+
+func TestTryPreparedHandshakeFastPathRequiresConfirmedUsableRoute(t *testing.T) {
+	sender, deliveries, _ := routeControlFixture(t, nil)
+	remote := deliveries[0].To
+
+	if _, ok := sender.TryPreparedHandshake(remote); ok {
+		t.Fatal("TryPreparedHandshake returned true before any route was prepared")
+	}
+	fb, err := sender.PrepareHandshake(t.Context(), remote)
+	if err != nil {
+		t.Fatalf("PrepareHandshake: %v", err)
+	}
+	// Route is installed but not yet confirmed.
+	if _, ok := sender.TryPreparedHandshake(remote); ok {
+		t.Fatal("TryPreparedHandshake returned true for unconfirmed route")
+	}
+	fb.Established()
+	fast, ok := sender.TryPreparedHandshake(remote)
+	if !ok || fast == nil {
+		t.Fatal("TryPreparedHandshake returned false after route confirmation")
+	}
+}
+
+func TestSelectRoutePassFailsOverPastDeadFirstHopAndNotifiesUnreachable(t *testing.T) {
+	t.Run("fails over to healthy second outbound circuit", func(t *testing.T) {
+		deadHop := foundation.Hash{7}
+		liveHop := foundation.Hash{8}
+		dialErr := errors.New("connect: connection refused")
+		var unreachable []foundation.Hash
+
+		sender, deliveries, _ := routeControlFixture(t, func(_ context.Context, peer foundation.Hash) error {
+			if peer == deadHop {
+				return dialErr
+			}
+			return nil
+		})
+		sender.onOutboundUnreachable = func(_ controlplanetunnel.Entry, firstHop foundation.Hash) {
+			unreachable = append(unreachable, firstHop)
+		}
+		// Add a second healthy outbound circuit (expires later so deadHop is tried or liveHop succeeds).
+		liveToken, err := sender.tunnels.RegisterOutbound(dataplane.TunnelOutboundCircuit{
+			ID: 2, Owner: sender.owner, FirstHop: liveHop, NextTunnelID: 3, ExpiresAt: 90000,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { sender.tunnels.RemoveCircuit(liveToken) })
+		sender.pool = controlplanetunnel.NewOwnedPool(sender.owner, 4)
+		deadToken, ok := sender.tunnels.InspectCircuit(1)
+		if !ok {
+			t.Fatal("missing initial circuit 1")
+		}
+		if err := sender.pool.Add(controlplanetunnel.Entry{
+			ID: 1, Owner: sender.owner, Circuit: deadToken.Token, Direction: controlplanetunnel.Outbound, Expires: 100000,
+		}, 1000); err != nil {
+			t.Fatal(err)
+		}
+		if err := sender.pool.Add(controlplanetunnel.Entry{
+			ID: 2, Owner: sender.owner, Circuit: liveToken, Direction: controlplanetunnel.Outbound, Expires: 90000,
+		}, 1000); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := sender.PrepareDestination(t.Context(), deliveries[0].To); err != nil {
+			t.Fatalf("PrepareDestination with one dead and one live first hop failed: %v", err)
+		}
+		if len(unreachable) != 1 || unreachable[0] != deadHop {
+			t.Fatalf("OnOutboundUnreachable = %v, want [%v]", unreachable, deadHop)
+		}
+		receipt, ok := sender.execution.RouteReceipt(deliveries[0].To)
+		if !ok || receipt.Circuit != liveToken {
+			t.Fatalf("installed route circuit = %+v, want live circuit %v", receipt, liveToken)
+		}
+	})
+
+	t.Run("all outbound first hops dead returns CircuitNotFound joined with dial error", func(t *testing.T) {
+		dialErr := errors.New("connect: connection refused")
+		var called int
+		sender, deliveries, _ := routeControlFixture(t, func(context.Context, foundation.Hash) error {
+			return dialErr
+		})
+		sender.onOutboundUnreachable = func(_ controlplanetunnel.Entry, _ foundation.Hash) {
+			called++
+		}
+		err := sender.PrepareDestination(t.Context(), deliveries[0].To)
+		if !errors.Is(err, dataplane.TunnelErrCircuitNotFound) || !errors.Is(err, dialErr) {
+			t.Fatalf("PrepareDestination(all dead first hops) = %v, want join(TunnelErrCircuitNotFound, dialErr)", err)
+		}
+		if called != 1 {
+			t.Fatalf("OnOutboundUnreachable calls = %d, want 1", called)
+		}
+	})
+}
+
+func TestSelectRoutePassDoesNotFallbackToIncompatiblePairWhenExhausted(t *testing.T) {
+	sender, deliveries, _ := routeControlFixture(t, nil)
+	remote := deliveries[0].To
+	now := uint64(1000)
+
+	// Store two OBEPs: compatPeer (NTCP2-only) and incompatPeer (SSU2-only), and an NTCP2-only gateway.
+	addPeer := func(ntcp2, ssu2 bool) foundation.Hash {
+		db, h := muxTestPeer(t, ntcp2, ssu2)
+		ref, ok := db.Routers().Get(h)
+		if !ok {
+			t.Fatal("missing muxTestPeer RouterInfo")
+		}
+		sender.database.Routers().StoreVerified(ref.Info, false, now)
+		return h
+	}
+	compatPeer := addPeer(true, false)
+	incompatPeer := addPeer(false, true)
+	gwPeer := addPeer(true, false)
+
+	compatToken, err := sender.tunnels.RegisterOutbound(dataplane.TunnelOutboundCircuit{ID: 11, Owner: sender.owner, FirstHop: compatPeer, NextTunnelID: 12, ExpiresAt: 100000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { sender.tunnels.RemoveCircuit(compatToken) })
+	incompatToken, err := sender.tunnels.RegisterOutbound(dataplane.TunnelOutboundCircuit{ID: 13, Owner: sender.owner, FirstHop: incompatPeer, NextTunnelID: 14, ExpiresAt: 100000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { sender.tunnels.RemoveCircuit(incompatToken) })
+
+	entries := []controlplanetunnel.Entry{
+		{ID: 11, Owner: sender.owner, Circuit: compatToken, Direction: controlplanetunnel.Outbound, Expires: 100000, HopCount: 1, Hops: [foundation.I2NPMaxVariableBuildRecords]foundation.Hash{compatPeer}},
+		{ID: 13, Owner: sender.owner, Circuit: incompatToken, Direction: controlplanetunnel.Outbound, Expires: 100000, HopCount: 1, Hops: [foundation.I2NPMaxVariableBuildRecords]foundation.Hash{incompatPeer}},
+	}
+	lease := foundation.NetworkDatabaseLease{Gateway: gwPeer, TunnelID: 55, EndDate: 100000}
+
+	// Mark the only compatible pair as failed. selectRoutePass must report
+	// exhausted=true, found=false rather than falling back to incompatPeer.
+	sender.remoteMu.Lock()
+	sender.failedRoutes[failedRoutePath{remote: remote, circuit: compatToken, gateway: gwPeer, tunnelID: 55}] = 100000
+	sender.remoteMu.Unlock()
+
+	_, _, _, found, exhausted, _, _, _, err := sender.selectRoutePass(
+		t.Context(), remote, nil, nil, nil, lease, 1, 0, entries, now,
+	)
+	if err != nil {
+		t.Fatalf("selectRoutePass err = %v", err)
+	}
+	if found || !exhausted {
+		t.Fatalf("selectRoutePass(compat failed, incompat unmarked) = (found=%v, exhausted=%v), want (false, true)", found, exhausted)
+	}
+}

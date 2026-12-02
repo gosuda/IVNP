@@ -624,3 +624,32 @@ func BenchmarkPrometheusText(b *testing.B) {
 		buf = appendPrometheusText(buf[:0], snap)
 	}
 }
+
+func TestRegistryTransportVeilSessionsAndPrometheus(t *testing.T) {
+	reg := NewRegistry()
+	reg.SetTransportNTCP2Sessions(2)
+	reg.SetTransportSSU2Sessions(3)
+	reg.SetTransportVTLSSessions(5)
+	reg.SetTransportVQUICSessions(7)
+
+	snap := reg.Snapshot().Transport
+	if snap.NTCP2Sessions != 2 || snap.SSU2Sessions != 3 || snap.VTLSSessions != 5 || snap.VQUICSessions != 7 {
+		t.Fatalf("per-transport sessions = %+v, want ntcp2=2 ssu2=3 vtls=5 vquic=7", snap)
+	}
+	if snap.Sessions != 17 {
+		t.Fatalf("total transport sessions = %d, want 17", snap.Sessions)
+	}
+
+	wire := string(prometheusText(reg.Snapshot()))
+	for _, want := range []string{
+		"ivnp_transport_sessions 17\n",
+		"ivnp_transport_ntcp2_sessions 2\n",
+		"ivnp_transport_ssu2_sessions 3\n",
+		"ivnp_transport_vtls_sessions 5\n",
+		"ivnp_transport_vquic_sessions 7\n",
+	} {
+		if !strings.Contains(wire, want) {
+			t.Fatalf("prometheus output missing %q", want)
+		}
+	}
+}

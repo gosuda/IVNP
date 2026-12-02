@@ -405,8 +405,9 @@ func (m *PairedPoolMaintainer) pairActive(now uint64) (CircuitPair, bool) {
 			break
 		}
 	}
+	inOffset := idx + idx/uint64(len(outbounds))
 	for attempt := range inbounds {
-		cand := inbounds[(idx+uint64(attempt))%uint64(len(inbounds))]
+		cand := inbounds[(inOffset+uint64(attempt))%uint64(len(inbounds))]
 		if cand.Expires > now && cand.Gateway != (foundation.Hash{}) && cand.GatewayTunnelID != 0 {
 			inbound, haveInbound = cand, true
 			break

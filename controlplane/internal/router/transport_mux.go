@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/netip"
 	"sync"
+	"syscall"
 	"time"
 
 	controlplanenetdb "gosuda.org/ivnp/controlplane/internal/netdb"
@@ -231,6 +232,17 @@ func (m *TransportMux) ResetSessions() int {
 		}
 	}
 	return total
+}
+
+// CancelSetups cancels all in-flight session setup attempts and blocks new
+// setup starts without closing established sessions yet. Router.stop calls this
+// before joining control request managers so shutdown does not stall on dead
+// peer dials.
+func (m *TransportMux) CancelSetups() {
+	if m == nil {
+		return
+	}
+	m.cancelAllSetups()
 }
 
 func (m *TransportMux) cancelAllSetups() {
@@ -1075,5 +1087,21 @@ func IsRetryableTransportError(err error) bool {
 		return true
 	}
 	var operation *net.OpError
-	return errors.As(err, &operation) && operation.Op == "dial"
+	if errors.As(err, &operation) {
+		if operation.Op == "dial" {
+			return true
+		}
+		if operation.Op == "write" && isRetryableWriteErrno(err) {
+			return true
+		}
+	}
+	return false
+}
+
+func isRetryableWriteErrno(err error) bool {
+	return errors.Is(err, syscall.ECONNREFUSED) ||
+		errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, syscall.EPIPE) ||
+		errors.Is(err, syscall.EHOSTUNREACH) ||
+		errors.Is(err, syscall.ENETUNREACH)
 }

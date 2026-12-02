@@ -454,4 +454,10 @@ func TestVQUICHandshakeRTTSeedingPTOAndPriorityQueue(t *testing.T) {
 	if isVQUICPriorityMessage(foundation.I2NPMessage{Header: foundation.I2NPHeader{Type: foundation.I2NPTunnelData}}) {
 		t.Fatal("TunnelData must be classified as bulk VQUIC traffic")
 	}
+	if !isVQUICPriorityMessage(foundation.I2NPMessage{Header: foundation.I2NPHeader{Type: foundation.I2NPTunnelGateway}, Payload: make([]byte, 512)}) {
+		t.Fatal("small TunnelGateway (<=1024B) must be classified as VQUIC priority traffic")
+	}
+	if isVQUICPriorityMessage(foundation.I2NPMessage{Header: foundation.I2NPHeader{Type: foundation.I2NPTunnelGateway}, Payload: make([]byte, 2048)}) {
+		t.Fatal("bulk TunnelGateway (>1024B) must be classified as bulk VQUIC traffic")
+	}
 }

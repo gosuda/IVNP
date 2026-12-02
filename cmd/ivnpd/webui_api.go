@@ -74,6 +74,8 @@ type statusResponse struct {
 	Transports          struct {
 		NTCP2 transportStatus `json:"ntcp2"`
 		SSU2  transportStatus `json:"ssu2"`
+		VTLS  transportStatus `json:"vtls"`
+		VQUIC transportStatus `json:"vquic"`
 	} `json:"transports"`
 	Reseed struct {
 		Enabled   bool   `json:"enabled"`
@@ -254,7 +256,7 @@ func (s *WebUIServer) handleStatus(w http.ResponseWriter, r *http.Request) {
 	uptime := uint64(max(0, time.Since(s.started).Seconds()))
 	reachability := "firewalled"
 	switch {
-	case !config.NTCP2.Enabled && !config.SSU2.Enabled:
+	case !config.NTCP2.Enabled && !config.SSU2.Enabled && !config.VTLS.Enabled && !config.VQUIC.Enabled:
 		reachability = "disabled"
 	case snapshot.Bootstrap.RouterReachable != 0:
 		reachability = "reachable"
@@ -288,6 +290,16 @@ func (s *WebUIServer) handleStatus(w http.ResponseWriter, r *http.Request) {
 		Enabled: config.SSU2.Enabled, BindAddress: endpointString(config.SSU2.Bind),
 		AdvertisedAddress: endpointString(config.SSU2.Advertised), ActiveSessions: snapshot.Transport.SSU2Sessions,
 		MaxSessions: config.SSU2.MaxSessions,
+	}
+	response.Transports.VTLS = transportStatus{
+		Enabled: config.VTLS.Enabled, BindAddress: endpointString(config.VTLS.Bind),
+		AdvertisedAddress: endpointString(config.VTLS.Advertised), ActiveSessions: snapshot.Transport.VTLSSessions,
+		MaxSessions: config.VTLS.MaxSessions,
+	}
+	response.Transports.VQUIC = transportStatus{
+		Enabled: config.VQUIC.Enabled, BindAddress: endpointString(config.VQUIC.Bind),
+		AdvertisedAddress: endpointString(config.VQUIC.Advertised), ActiveSessions: snapshot.Transport.VQUICSessions,
+		MaxSessions: config.VQUIC.MaxSessions,
 	}
 	response.Reseed.Enabled = config.Reseed.Enabled
 	response.Reseed.Required = config.Reseed.Required

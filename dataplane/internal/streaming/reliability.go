@@ -65,6 +65,10 @@ func (r *RTOEstimator) Observe(sample time.Duration) {
 		r.rttvar = (3*r.rttvar + delta) / 4
 		r.srtt = (7*r.srtt + sample) / 8
 	}
+	r.rto = r.baseRTO()
+}
+
+func (r *RTOEstimator) baseRTO() time.Duration {
 	// RFC 6298 §2.4 clock granularity / delayed-ACK margin: keep RTO safely
 	// above SRTT even on constant-latency paths where RTTVAR approaches zero.
 	var floorMargin time.Duration
@@ -74,10 +78,28 @@ func (r *RTOEstimator) Observe(sample time.Duration) {
 		floorMargin = max(r.srtt/4, 10*time.Millisecond)
 	}
 	margin := max(4*r.rttvar, floorMargin)
-	r.rto = r.clampRTO(r.srtt + margin)
+	return r.clampRTO(r.srtt + margin)
 }
 
 func (r *RTOEstimator) Backoff() { r.rto = r.clampRTO(r.RTO() * 2) }
+
+// BackoffCapped doubles the current RTO without exceeding limit.
+func (r *RTOEstimator) BackoffCapped(limit time.Duration) {
+	next := r.clampRTO(r.RTO() * 2)
+	if limit > 0 && next > limit {
+		next = r.clampRTO(limit)
+	}
+	r.rto = next
+}
+
+// ResetBackoff restores the base Jacobson/Karels RTO after new data is
+// acknowledged without feeding retransmitted RTT samples into SRTT (Karn's rule).
+func (r *RTOEstimator) ResetBackoff() {
+	if !r.valid {
+		return
+	}
+	r.rto = r.baseRTO()
+}
 
 // SoftenForMigration widens RTTVAR on a mid-stream path switch so RTO adapts
 // rapidly to the new path's latency without premature retransmission storms.

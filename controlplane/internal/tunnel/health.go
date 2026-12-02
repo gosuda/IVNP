@@ -273,7 +273,7 @@ func (h *Health) probeActive(ctx context.Context, pair CircuitPair, peer foundat
 		Delivery: dataplane.TunnelDeliveryTunnel, Gateway: pair.ReplyRouter, TunnelID: pair.InboundID, Last: true, Data: frame[:],
 	}); err != nil {
 		h.dropPending(id)
-		_ = h.fail(ctx, probe)
+		_ = h.failExplicit(ctx, probe, 1, 0)
 		return 0, err
 	}
 	if h.metrics != nil {
@@ -431,7 +431,7 @@ func (h *Health) pairActive(pair CircuitPair) bool {
 	}
 	outbound, outboundOK := h.runtime.OutboundActivity(pair.OutboundID)
 	inbound, inboundOK := h.runtime.InboundActivity(pair.InboundLocalID)
-	return outboundOK && inboundOK && outbound != 0 && inbound != 0
+	return outboundOK && inboundOK && (outbound != 0 || inbound != 0)
 }
 
 // +checklocksexclude:h.mu
@@ -546,8 +546,8 @@ func (h *Health) failExplicit(ctx context.Context, probe pendingProbe, outIncrem
 	if !haveOutEntry && !haveInEntry {
 		return nil
 	}
-	_, err := h.maintainer.Maintain(ctx)
-	if err != nil {
+	started, err := h.maintainer.Maintain(ctx)
+	if err != nil && started == 0 && !errors.Is(err, ErrBuildPending) {
 		if haveOutEntry && h.pool.Count(outEntry.Direction, h.now()) == 0 {
 			_ = h.pool.Add(outEntry, h.now())
 			haveOutEntry = false

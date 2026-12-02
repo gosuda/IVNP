@@ -170,3 +170,54 @@ func TestDestinationMaintenanceSuppressesNodeShutdownErrors(t *testing.T) {
 		t.Fatalf("node shutdown recorded %d lifecycle failures", failures)
 	}
 }
+
+func TestDedicatedProfileExplorerAndProbeDefaults(t *testing.T) {
+	cfg := daemonTestConfig(t)
+	cfg.Network.Profile = "dedicated"
+	cfg.NetDB.MinRouters = 2
+	cfg.NetDB.RouterInfoFloodfillK = 5
+
+	if got := explorerIdleTarget(cfg); got != daemonExplorerDedicatedIdleTarget {
+		t.Fatalf("dedicated explorerIdleTarget = %d, want %d", got, daemonExplorerDedicatedIdleTarget)
+	}
+	if got := explorerIdleCheckInterval(cfg); got != daemonExplorerDedicatedIdleCheckIntervalMillis {
+		t.Fatalf("dedicated explorerIdleCheckInterval = %d, want %d", got, daemonExplorerDedicatedIdleCheckIntervalMillis)
+	}
+	if got := explorerMinFloodfillTarget(cfg); got != 10 {
+		t.Fatalf("dedicated explorerMinFloodfillTarget = %d, want 10", got)
+	}
+	if got := healthProbeMinInterval(cfg); got != 10_000 {
+		t.Fatalf("dedicated healthProbeMinInterval = %d, want 10000", got)
+	}
+}
+
+func TestDestinationCloseMidMaintenanceDoesNotPoisonController(t *testing.T) {
+	d, err := NewController(daemonTestConfig(t), ControllerOptions{
+		SocketRuntime: new(recordingSockets),
+		Logger:        slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if closeErr := d.Close(); closeErr != nil {
+			t.Error(closeErr)
+		}
+	})
+	d.ctx = t.Context()
+
+	var runtime *destinationRuntime
+	runtime = newMaintenanceErrorRuntime(t, maintenanceErrorSource{
+		err: errors.New("destination closed mid-maintenance"),
+		next: func() {
+			runtime.released.Store(true)
+		},
+	})
+	d.maintainDestination(runtime)
+	if statusErr := d.Status().Error; statusErr != nil {
+		t.Fatalf("destination release mid-maintenance poisoned status: %v", statusErr)
+	}
+	if failures := d.registry.Snapshot().Lifecycle.Failures; failures != 0 {
+		t.Fatalf("destination release mid-maintenance recorded %d lifecycle failures, want 0", failures)
+	}
+}

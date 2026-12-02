@@ -94,8 +94,8 @@ func TestStructLayoutsAndGCScanSpan(t *testing.T) {
 	}
 
 	profileType := reflect.TypeFor[StreamingProfile]()
-	if got := profileType.Size(); got != 56 {
-		t.Fatalf("StreamingProfile size = %d, want 56", got)
+	if got := profileType.Size(); got != 72 {
+		t.Fatalf("StreamingProfile size = %d, want 72", got)
 	}
 	if got := structPtrSpan(profileType); got != 0 {
 		t.Fatalf("StreamingProfile ptrSpan = %d, want 0", got)

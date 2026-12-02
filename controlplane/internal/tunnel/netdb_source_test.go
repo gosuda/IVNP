@@ -993,3 +993,22 @@ func verifiedX25519RouterTransportBenchmark(tb testing.TB, marker, salt byte) fo
 	}
 	return info
 }
+
+func TestPeerAllowedAtPositionRejectsConnectedIncompatibleOBEP(t *testing.T) {
+	candidate := hopCandidate{
+		hop:        ShortBuildHop{Router: foundation.Hash{1}},
+		transports: tunnelVTLSV4,
+	}
+	policy := peerSelectionPolicy{
+		direction:    Outbound,
+		endpointMask: tunnelVQUICV4,
+		connected:    func(foundation.Hash) bool { return true },
+	}
+	if peerAllowedAtPosition(candidate, 0, 1, policy) {
+		t.Fatal("connected VTLS-only peer was allowed as OBEP for VQUIC-only reply router")
+	}
+	policy.endpointMask = tunnelVTLSV4 | tunnelVQUICV4
+	if !peerAllowedAtPosition(candidate, 0, 1, policy) {
+		t.Fatal("compatible VTLS peer was rejected as OBEP")
+	}
+}

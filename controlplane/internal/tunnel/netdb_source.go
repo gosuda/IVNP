@@ -952,7 +952,7 @@ func peerAllowedAtPosition(candidate hopCandidate, selected, wanted int, policy 
 		return false
 	}
 	if selected+1 == wanted && policy.direction == Outbound &&
-		!connected && policy.endpointMask != 0 && candidate.transports&policy.endpointMask == 0 {
+		policy.endpointMask != 0 && candidate.transports&policy.endpointMask == 0 {
 		return false
 	}
 	return true

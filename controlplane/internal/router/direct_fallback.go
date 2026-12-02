@@ -365,15 +365,27 @@ func (s *StreamingTunnelSender) selectRelayedProbeCandidate(
 	if len(outbounds) == 0 {
 		return foundation.NetworkDatabaseLease{}, controlplanetunnel.Entry{}, dataplane.TunnelCircuitInfo{}, false
 	}
+	var (
+		incompatLease    foundation.NetworkDatabaseLease
+		incompatOutbound controlplanetunnel.Entry
+		incompatCircuit  dataplane.TunnelCircuitInfo
+		incompatFound    bool
+	)
 	for offset := range len(candidates) {
 		lease := candidates[(int(pick)+offset)%len(candidates)]
-		outbound, circuit, found, leaseExhausted, _ := s.selectOutboundFromCandidates(remote, lease, outbounds, now)
+		outbound, circuit, found, leaseExhausted, _, fbOut, fbCirc, fbFound := s.selectOutboundFromCandidates(remote, lease, outbounds, now)
+		if fbFound && !incompatFound {
+			incompatLease, incompatOutbound, incompatCircuit, incompatFound = lease, fbOut, fbCirc, true
+		}
 		if leaseExhausted {
 			continue
 		}
 		if found {
 			return lease, outbound, circuit, true
 		}
+	}
+	if incompatFound {
+		return incompatLease, incompatOutbound, incompatCircuit, true
 	}
 	return foundation.NetworkDatabaseLease{}, controlplanetunnel.Entry{}, dataplane.TunnelCircuitInfo{}, false
 }

@@ -186,7 +186,7 @@ L0 packages have zero internal dependencies and rely only on the Go standard lib
   - `natpmp/natpmp.go`: RFC 6886 NAT-PMP UDP client (`port 5351`).
   - `upnp/ssdp.go`, `description.go`, `soap.go`: UPnP IGD multicast SSDP discovery, XML service parsing (`WANIPConnection`/`WANPPPConnection`), and SOAP `AddPortMapping` / `GetExternalIPAddress`.
 - **`controlplane/internal/router/` & `controlplane/internal/runtime/`**:
-  - `router/runtime.go`, `control_dispatch.go`, `route_control.go`, `reply_control.go`, `transport_mux.go`: Control-plane router state machine, synchronous lookup privacy tagging, coalesced `StreamingTunnelSender` route preparation, `ReserveRatchetReply` gate, silent-handshake lease exclusion, and `TransportMux`.
+  - `router/runtime.go`, `control_dispatch.go`, `route_control.go`, `reply_control.go`, `transport_mux.go`, `transit_connector.go`: Control-plane router state machine, synchronous lookup privacy tagging, coalesced `StreamingTunnelSender` route preparation (with `TryPreparedHandshake` fast path, `SilentRouteRotator`, OBEP/IBGW transport matching, and `OnOutboundUnreachable` circuit retirement), `ReserveRatchetReply` gate, silent-handshake lease exclusion, `TransportMux`, and `TransitSessionConnector` bounded async session dialing for participating transit hops.
   - `runtime/controller.go`, `destination_runtime.go`, `client_destination.go`, `destination_publication.go`, `nat_mapping.go`, `router_info_seeder.go`: Top-level `Controller`, isolated per-destination control/data-plane runtime (`destinationRuntime`), tainted-copy master promotion, adaptive NAT renewal, and session-scoped OBEP `RouterInfo` seeding (`replyRouterInfoSeeds`).
 
 ---

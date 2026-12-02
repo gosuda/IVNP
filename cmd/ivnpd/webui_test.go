@@ -1050,3 +1050,93 @@ func TestWebUICloseRejectsNewReseedAction(t *testing.T) {
 		t.Fatalf("startReseedAction after Close = %v, want %v", gotErr, net.ErrClosed)
 	}
 }
+
+func TestWebUIStatusVeilOnlyReachabilityAndTransports(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "ivnp.conf")
+	configText := strings.Join([]string{
+		"[paths]",
+		"data_dir = data",
+		"",
+		"[network]",
+		"id = 105",
+		"profile = dedicated",
+		"",
+		"[ntcp2]",
+		"enabled = false",
+		"",
+		"[ssu2]",
+		"enabled = false",
+		"",
+		"[vtls]",
+		"enabled = true",
+		"bind_host = 127.0.0.1",
+		"bind_port = 14443",
+		"",
+		"[vquic]",
+		"enabled = true",
+		"bind_host = 127.0.0.1",
+		"bind_port = 14444",
+		"",
+		"[log]",
+		"level = info",
+		"",
+	}, "\n")
+	if err := os.WriteFile(configPath, []byte(configText), 0o600); err != nil {
+		t.Fatalf("write veil-only config: %v", err)
+	}
+	cfg, err := state.ConfigurationLoadOperating(configPath)
+	if err != nil {
+		t.Fatalf("load veil-only config: %v", err)
+	}
+	level := new(slog.LevelVar)
+	logger := slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: level}))
+	sub, err := node.NewSubsystem(cfg, node.Options{Logger: logger})
+	if err != nil {
+		t.Fatalf("create veil-only node: %v", err)
+	}
+	t.Cleanup(func() {
+		if closeErr := sub.Close(); closeErr != nil {
+			t.Errorf("close veil-only node: %v", closeErr)
+		}
+	})
+	metrics := sub.Registry()
+	metrics.SetTransportVTLSSessions(4)
+	metrics.SetTransportVQUICSessions(9)
+
+	server, err := NewWebUIServer(WebUIConfig{ListenAddress: "127.0.0.1:0", ConfigPath: configPath}, sub, logger, level)
+	if err != nil {
+		t.Fatalf("create WebUI server: %v", err)
+	}
+	queryStatus := func() statusResponse {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "http://localhost:7070/api/status", nil)
+		req.RemoteAddr = "127.0.0.1:42000"
+		req.Host = "localhost:7070"
+		server.wrapMiddleware(server.withNode(server.handleStatus)).ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /api/status = %d, body=%s", rec.Code, rec.Body.String())
+		}
+		var resp statusResponse
+		if decErr := json.Unmarshal(rec.Body.Bytes(), &resp); decErr != nil {
+			t.Fatalf("decode /api/status: %v", decErr)
+		}
+		return resp
+	}
+
+	before := queryStatus()
+	if before.Reachability != "testing" {
+		t.Fatalf("veil-only reachability before probe = %q, want testing (not disabled)", before.Reachability)
+	}
+	if !before.Transports.VTLS.Enabled || before.Transports.VTLS.ActiveSessions != 4 {
+		t.Fatalf("vtls status = %+v, want enabled=true active_sessions=4", before.Transports.VTLS)
+	}
+	if !before.Transports.VQUIC.Enabled || before.Transports.VQUIC.ActiveSessions != 9 {
+		t.Fatalf("vquic status = %+v, want enabled=true active_sessions=9", before.Transports.VQUIC)
+	}
+	if before.Transports.NTCP2.Enabled || before.Transports.SSU2.Enabled {
+		t.Fatalf("classic transports unexpectedly enabled: ntcp2=%+v ssu2=%+v", before.Transports.NTCP2, before.Transports.SSU2)
+	}
+}

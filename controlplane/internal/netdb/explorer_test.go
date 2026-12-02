@@ -191,3 +191,72 @@ func TestExplorerQuiescesAfterDryCompletionsAndWakesOnInterval(t *testing.T) {
 		t.Fatalf("explorer did not wake after idle interval: total=%d before=%d", got, beforeQuiescent)
 	}
 }
+
+func TestExplorerAlternatesRouterInfoLookupsUntilMinFloodfillTarget(t *testing.T) {
+	database := NewDatabase(foundation.Hash{}, DefaultBucketCapacity)
+	addRequestTestFloodfill(database, requestTestHash(0x80))
+	sender := new(requestTestSender)
+	now := uint64(1_000)
+	requests, err := NewRequestManager(database, sender, requestTestRoute{gateway: requestTestHash(0x81), tunnel: 7, viaTunnel: true}, RequestManagerConfig{
+		Capacity: 16, MaxCandidates: 1, TimeoutMillis: 1000, Now: func() uint64 { return now },
+		Rand: bytes.NewReader(bytes.Repeat([]byte{1}, 256)),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer requests.Close()
+
+	explorer, err := NewExplorer(ExplorerConfig{
+		Table: database.Routers(), Requests: requests, Now: func() uint64 { return now },
+		Rand:               bytes.NewReader(bytes.Repeat([]byte{3}, 32*foundation.HashLength)),
+		MinFloodfillTarget: 3,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = explorer.Maintain(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	requests.active.Wait()
+	sent := sender.snapshot()
+	var riCount, expCount int
+	for _, msg := range sent {
+		parsed, parseErr := foundation.I2NPParseDatabaseLookup(msg.Payload)
+		if parseErr != nil {
+			t.Fatalf("parse lookup: %v", parseErr)
+		}
+		switch LookupType(parsed.LookupType()) {
+		case RouterInfoLookup:
+			riCount++
+		case ExplorationLookup:
+			expCount++
+		}
+	}
+	if riCount == 0 || expCount == 0 {
+		t.Fatalf("below MinFloodfillTarget: RouterInfoLookup=%d ExplorationLookup=%d, want both > 0", riCount, expCount)
+	}
+
+	// Once floodfill count meets MinFloodfillTarget, subsequent sweeps emit only ExplorationLookup.
+	addRequestTestFloodfill(database, requestTestHash(0x82))
+	addRequestTestFloodfill(database, requestTestHash(0x83))
+	now += 2_000
+	requests.Expire(now)
+	before := len(sender.snapshot())
+	if err = explorer.Maintain(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	requests.active.Wait()
+	after := sender.snapshot()[before:]
+	if len(after) == 0 {
+		t.Fatal("expected steady-state exploration lookups after reaching MinFloodfillTarget")
+	}
+	for _, msg := range after {
+		parsed, parseErr := foundation.I2NPParseDatabaseLookup(msg.Payload)
+		if parseErr != nil {
+			t.Fatalf("parse steady lookup: %v", parseErr)
+		}
+		if LookupType(parsed.LookupType()) != ExplorationLookup {
+			t.Fatalf("lookup type = %d after reaching MinFloodfillTarget, want ExplorationLookup (%d)", parsed.LookupType(), ExplorationLookup)
+		}
+	}
+}

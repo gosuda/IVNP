@@ -160,6 +160,21 @@ type HandshakeObserver interface {
 	PrepareHandshake(context.Context, foundation.Hash) (HandshakeFeedback, error)
 }
 
+// FastHandshakeObserver is an optional capability on HandshakeObserver that
+// returns a HandshakeFeedback without blocking when a confirmed, usable route
+// to remote is already installed.
+type FastHandshakeObserver interface {
+	TryPreparedHandshake(remote foundation.Hash) (HandshakeFeedback, bool)
+}
+
+// SilentRouteRotator is an optional capability on HandshakeFeedback that
+// retires the currently pinned route after consecutive unanswered SYN
+// retransmissions so subsequent retries resolve another outbound circuit or
+// remote inbound lease within the same Dial call.
+type SilentRouteRotator interface {
+	RotateSilent()
+}
+
 // InboundHandshakeObserver is an optional capability on HandshakeObserver that
 // receives the authenticated InboundNetwork on which an inbound SYN arrived.
 type InboundHandshakeObserver interface {
@@ -210,7 +225,9 @@ type StreamingProfile struct {
 	ReadQueue           int
 	SendQueue           int
 	DelayedACKPackets   int
+	MaxRetries          int
 	DelayedACKTimeout   time.Duration
+	InitialRTO          time.Duration
 	MinRTO              time.Duration
 	InitialWindow       uint16
 	MaxWindow           uint16
@@ -234,7 +251,9 @@ func DedicatedStreamingProfile() StreamingProfile {
 		DelayedACKTimeout:   2 * time.Millisecond,
 		DisableMinPaceFloor: true,
 		GentleBackoff:       true,
+		InitialRTO:          1500 * time.Millisecond,
 		MinRTO:              50 * time.Millisecond,
+		MaxRetries:          10,
 		SoftBackpressure:    true,
 		WideRTOMargin:       true,
 	}
@@ -418,10 +437,18 @@ func NewTunnelNetwork(config TunnelNetworkConfig) (*TunnelNetwork, error) {
 		}
 	}
 	if config.RetransmitAfter <= 0 {
-		config.RetransmitAfter = DefaultRetransmitAfter
+		if profile.InitialRTO > 0 {
+			config.RetransmitAfter = profile.InitialRTO
+		} else {
+			config.RetransmitAfter = DefaultRetransmitAfter
+		}
 	}
 	if config.MaxRetries <= 0 {
-		config.MaxRetries = DefaultTunnelRetries
+		if profile.MaxRetries > 0 {
+			config.MaxRetries = profile.MaxRetries
+		} else {
+			config.MaxRetries = DefaultTunnelRetries
+		}
 	}
 	if config.HandshakeTimeout <= 0 {
 		config.HandshakeTimeout = DefaultHandshakeTimeout
@@ -1192,6 +1219,22 @@ func (n *TunnelNetwork) handleSynchronize(ctx context.Context, delivery Delivery
 	n.mu.RUnlock()
 	if existing != nil {
 		existing.setPeerMaxPayloadSize(peerMaxPayloadSize)
+		// Repeated SYNs while our SYN-ACK remains unacknowledged prove the
+		// reply route is silent (e.g. the peer rebuilt a dead inbound tunnel
+		// and bundled a fresh LeaseSet). Rotate the silent route before
+		// replying so the next SYN-ACK resolves a live outbound circuit/lease.
+		existing.mu.Lock()
+		rotate := len(existing.coldState.synchronize) != 0 && existing.coldState.syncRetries >= 2
+		var rotator SilentRouteRotator
+		if rotate {
+			rotator, _ = existing.coldState.handshakeFeedback.(SilentRouteRotator)
+		}
+		existing.mu.Unlock()
+		if rotator != nil {
+			rotator.RotateSilent()
+		} else if rotate && n.routeFailureObserver != nil {
+			n.routeFailureObserver.ReportRouteSilent(existing.peer)
+		}
 		return existing.sendSynchronize(ctx, false)
 	}
 	if peerFull {
@@ -1202,6 +1245,13 @@ func (n *TunnelNetwork) handleSynchronize(ctx context.Context, delivery Delivery
 	}
 	if n.handshakeObserver == nil {
 		return n.finishSynchronize(ctx, delivery, packet, key, listener, peer, peerMaxPayloadSize, nil)
+	}
+	if delivery.InboundNetwork == "" {
+		if fast, ok := n.handshakeObserver.(FastHandshakeObserver); ok {
+			if feedback, ready := fast.TryPreparedHandshake(delivery.From); ready {
+				return n.finishSynchronize(ctx, delivery, packet, key, listener, peer, peerMaxPayloadSize, feedback)
+			}
+		}
 	}
 	// Route preparation can block for the whole handshake timeout, so it runs
 	// off the delivery worker under a bounded permit. synPending dedups SYN
@@ -2937,7 +2987,7 @@ func (c *tunnelConn) handle(ctx context.Context, delivery Delivery, packet Packe
 		}
 	}
 	if c.localWriteClosed {
-		if !c.hasPendingLocked(c.coldState.localCloseSequence) {
+		if c.pendingCount == 0 {
 			finishClose = c.peerClosedOK
 			startCloseTimer = !finishClose
 		}
@@ -3307,6 +3357,7 @@ func (c *tunnelConn) acknowledgeWithRTTLocked(through uint32, nacks []byte, now 
 		if c.inRecovery && sequenceBeforeOrEqual(c.recoverySeq, through) {
 			c.inRecovery = false
 		}
+		c.rto.ResetBackoff()
 		c.congestion.Acknowledge(acknowledged)
 		c.signalWakeLocked()
 	}
@@ -3698,30 +3749,48 @@ func (c *tunnelConn) retry(now int64) []leasedSend {
 	return resend
 }
 
+// +checklocks:c.mu
+func (c *tunnelConn) retrySynchronizeLocked(now, rto int64) (resend []leasedSend, closeConnection, reportSilent bool, rotateHandshake SilentRouteRotator) {
+	if len(c.coldState.synchronize) == 0 || c.coldState.syncSentNano == 0 || now-c.coldState.syncSentNano < rto {
+		return nil, false, false, nil
+	}
+	if c.coldState.syncRetries >= c.network.maxRetries {
+		c.coldState.handshakeFailed = true
+		return nil, true, false, nil
+	}
+	const maxRotatingSyncRTO = 6 * time.Second
+	c.coldState.syncRetries++
+	c.coldState.syncSentNano = now
+	switch {
+	case c.remoteID != 0 && c.coldState.syncRetries >= 2:
+		reportSilent = true
+		c.rto.Backoff()
+	case c.remoteID == 0 && c.coldState.syncRetries >= 3:
+		if rotator, ok := c.coldState.handshakeFeedback.(SilentRouteRotator); ok {
+			rotateHandshake = rotator
+			c.rto.BackoffCapped(maxRotatingSyncRTO)
+		} else {
+			c.rto.Backoff()
+		}
+	default:
+		c.rto.Backoff()
+	}
+	c.coldState.synchronizeLease.retain()
+	resend = append(resend, leasedSend{wire: c.coldState.synchronize, lease: c.coldState.synchronizeLease})
+	return resend, false, reportSilent, rotateHandshake
+}
+
 func (c *tunnelConn) retryWithSchedule(now int64) (resend []leasedSend, deliveryCtx context.Context, paceDue, nextRetry int64) {
 	closeConnection := false
 	reportSilent := false
+	var rotateHandshake SilentRouteRotator
 	c.mu.Lock()
 	if c.isDoneLocked() {
 		c.mu.Unlock()
 		return nil, nil, 0, 0
 	}
 	rto := int64(c.rto.RTO())
-	if len(c.coldState.synchronize) != 0 && c.coldState.syncSentNano != 0 && now-c.coldState.syncSentNano >= rto {
-		if c.coldState.syncRetries >= c.network.maxRetries {
-			c.coldState.handshakeFailed = true
-			closeConnection = true
-		} else {
-			c.coldState.syncRetries++
-			c.coldState.syncSentNano = now
-			c.rto.Backoff()
-			c.coldState.synchronizeLease.retain()
-			resend = append(resend, leasedSend{wire: c.coldState.synchronize, lease: c.coldState.synchronizeLease})
-			if c.remoteID != 0 && c.coldState.syncRetries >= 2 {
-				reportSilent = true
-			}
-		}
-	}
+	resend, closeConnection, reportSilent, rotateHandshake = c.retrySynchronizeLocked(now, rto)
 	lost := false
 	repeatedLoss := false
 	if c.pendingCount > 0 && c.oldestSentNano != 0 && now-c.oldestSentNano >= rto {
@@ -3805,8 +3874,13 @@ func (c *tunnelConn) retryWithSchedule(now int64) (resend []leasedSend, delivery
 		}
 		resend = nil
 		c.abort(true)
-	} else if reportSilent && c.network.routeFailureObserver != nil {
-		c.network.routeFailureObserver.ReportRouteSilent(c.peer)
+	} else {
+		if rotateHandshake != nil {
+			rotateHandshake.RotateSilent()
+		}
+		if reportSilent && c.network.routeFailureObserver != nil {
+			c.network.routeFailureObserver.ReportRouteSilent(c.peer)
+		}
 	}
 	return resend, deliveryCtx, paceDue, nextRetry
 }
@@ -3899,7 +3973,7 @@ func (c *tunnelConn) Write(src []byte) (int, error) {
 			return written, err
 		}
 		c.mu.Lock()
-		if c.remoteID == 0 || c.isDoneLocked() || c.peerClosedOK || c.localWriteClosed {
+		if c.remoteID == 0 || c.isDoneLocked() || c.reset || c.localWriteClosed {
 			c.mu.Unlock()
 			return written, net.ErrClosed
 		}
@@ -4015,8 +4089,7 @@ func (c *tunnelConn) Close() error {
 	}
 	for {
 		c.mu.Lock()
-		pending := c.hasPendingLocked(c.coldState.localCloseSequence)
-		acknowledged := c.localWriteClosed && !pending
+		acknowledged := c.localWriteClosed && c.pendingCount == 0
 		peerClosed := c.peerClosedOK
 		done := c.isDoneLocked()
 		c.mu.Unlock()
