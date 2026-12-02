@@ -405,6 +405,7 @@ func (b *sharedStreamBinding) failAllRoutes(err error) {
 	b.mu.Unlock()
 
 	b.mux.detachStreamBinding(b.key, b)
+	_ = b.raw.Close()
 	for _, route := range routes {
 		route.failAccept(err)
 	}
@@ -1340,6 +1341,11 @@ func (b *sharedUDPBinding) failAllRoutes(err error) {
 	b.mu.Unlock()
 
 	b.mux.detachUDPBinding(b.key, b)
+	if b.batchConn != nil {
+		_ = b.batchConn.Close()
+	} else {
+		_ = b.raw.Close()
+	}
 	b.closeVQUICInitWorkers()
 	for _, route := range routes {
 		route.failRead(err)

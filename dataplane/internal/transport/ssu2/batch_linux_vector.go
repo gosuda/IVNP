@@ -65,8 +65,12 @@ func enableKernelDropAccounting(raw syscall.RawConn) bool {
 	return enabled
 }
 
+func isUnsupportedVectorErrno(err error) bool {
+	return err == syscall.ENOSYS || err == syscall.EOPNOTSUPP || err == syscall.EINVAL
+}
+
 func readBatch(c *UDPBatchConn, b *Batch) (count int, err error) {
-	if c.raw == nil {
+	if c.raw == nil || c.vectorDisabled.Load() {
 		return readBatchPortable(c, b)
 	}
 	state := b.state.(*linuxBatchState)
@@ -94,9 +98,12 @@ func readBatch(c *UDPBatchConn, b *Batch) (count int, err error) {
 
 	if state.readOp == nil {
 		state.readOp = func(fd uintptr) bool {
+			// Go's netpoller already waits for readability on an O_NONBLOCK fd;
+			// MSG_DONTWAIT avoids blocking and remains accepted by gVisor (which
+			// rejects MSG_WAITFORONE with EINVAL).
 			n, _, errno := syscall.Syscall6(syscall.SYS_RECVMMSG, fd,
 				uintptr(unsafe.Pointer(unsafe.SliceData(state.msgs))), uintptr(len(state.msgs)),
-				syscall.MSG_WAITFORONE, 0, 0)
+				syscall.MSG_DONTWAIT, 0, 0)
 			if errno == syscall.EAGAIN || errno == syscall.EWOULDBLOCK || errno == syscall.EINTR {
 				return false
 			}
@@ -112,6 +119,11 @@ func readBatch(c *UDPBatchConn, b *Batch) (count int, err error) {
 	err = c.raw.Read(state.readOp)
 	if err == nil {
 		err = state.readErr
+	}
+	if state.readCount == 0 && isUnsupportedVectorErrno(err) {
+		c.vectorDisabled.Store(true)
+		state.prevReadCount = len(b.packets)
+		return readBatchPortable(c, b)
 	}
 
 	count = state.readCount
@@ -162,7 +174,7 @@ func normalizeReadBatch(b *Batch, state *linuxBatchState, count int) (int, error
 }
 
 func writeBatchPrefix(c *UDPBatchConn, b *Batch, count int) (written int, err error) {
-	if c.raw == nil {
+	if c.raw == nil || c.vectorDisabled.Load() {
 		return writeBatchPrefixPortable(c, b, count)
 	}
 	state := b.state.(*linuxBatchState)
@@ -204,6 +216,10 @@ func writeBatchPrefix(c *UDPBatchConn, b *Batch, count int) (written int, err er
 	err = c.raw.Write(state.writeOp)
 	if err == nil {
 		err = state.writeErr
+	}
+	if state.writeCount == 0 && isUnsupportedVectorErrno(err) {
+		c.vectorDisabled.Store(true)
+		return writeBatchPrefixPortable(c, b, count)
 	}
 
 	return state.writeCount, err

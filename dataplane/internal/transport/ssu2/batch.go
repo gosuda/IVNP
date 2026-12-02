@@ -94,6 +94,7 @@ type UDPBatchConn struct {
 	raw                  syscall.RawConn
 	closeOnce            sync.Once
 	kernelDrops          atomic.Uint64
+	vectorDisabled       atomic.Bool
 	kernelDropAccounting bool
 }
 
@@ -149,7 +150,7 @@ func (c *UDPBatchConn) WriteBatchPrefix(b *Batch, count int) (int, error) {
 // rather than the portable per-datagram fallback. Only native *net.UDPConn
 // sockets with a syscall.RawConn qualify.
 func (c *UDPBatchConn) VectorIOEnabled() bool {
-	return c != nil && c.raw != nil && usesKernelVector()
+	return c != nil && c.raw != nil && usesKernelVector() && !c.vectorDisabled.Load()
 }
 
 // KernelDropAccounting reports whether SO_RXQ_OVFL was enabled on this socket.

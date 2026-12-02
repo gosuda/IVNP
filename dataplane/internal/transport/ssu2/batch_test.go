@@ -292,3 +292,45 @@ func isTimeout(err error) bool {
 	timeout, ok := err.(net.Error)
 	return ok && timeout.Timeout()
 }
+
+func TestUDPBatchPortableFallbackWhenVectorDisabled(t *testing.T) {
+	senderConn := listenUDP(t)
+	defer senderConn.Close()
+	receiverConn := listenUDP(t)
+	defer receiverConn.Close()
+
+	sender, err := NewUDPBatchConn(senderConn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	receiver, err := NewUDPBatchConn(receiverConn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sender.vectorDisabled.Store(true)
+	receiver.vectorDisabled.Store(true)
+	if sender.VectorIOEnabled() || receiver.VectorIOEnabled() {
+		t.Fatal("VectorIOEnabled() = true when vectorDisabled is set")
+	}
+
+	out, err := NewBatch(2, 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	toReceiver := addrPort(t, receiverConn.LocalAddr())
+	for i, payload := range []string{"fb-one", "fb-two"} {
+		pkt := &out.Packets()[i]
+		pkt.Len = copy(pkt.Data, payload)
+		pkt.Addr = toReceiver
+	}
+	if n, err := sender.WriteBatch(out); err != nil || n != 2 {
+		t.Fatalf("fallback WriteBatch = (%d, %v), want (2, nil)", n, err)
+	}
+	in := readFullBatch(t, receiver, 2, 32)
+	for i, want := range []string{"fb-one", "fb-two"} {
+		pkt := in.Packets()[i]
+		if got := string(pkt.Data[:pkt.Len]); got != want {
+			t.Fatalf("fallback packet %d = %q, want %q", i, got, want)
+		}
+	}
+}
