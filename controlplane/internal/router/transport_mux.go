@@ -42,6 +42,7 @@ const (
 	minimumSSU2IPv6Peers           = 30
 	minimumIntroducers             = 5
 	transportSessionAttemptTimeout = 10 * time.Second
+	transportPeerSetupTimeout      = 14 * time.Second
 	transportLocalFallbackStagger  = 250 * time.Millisecond
 	transportPublicFallbackStagger = 2 * time.Second
 )
@@ -413,7 +414,9 @@ func (m *TransportMux) acquireSetupAttempt(ctx context.Context, peer foundation.
 		m.setupMu.Unlock()
 		return existing
 	}
-	attemptCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	// Bound the shared setup attempt so an unreachable multi-transport peer
+	// cannot stall coalesced callers across sequential 10s cascades for 30s+.
+	attemptCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), transportPeerSetupTimeout)
 	var callerBudget time.Duration
 	if deadline, ok := ctx.Deadline(); ok {
 		callerBudget = time.Until(deadline)
@@ -513,19 +516,38 @@ func (m *TransportMux) establishPeerSession(ctx context.Context, peer foundation
 		return winner, err
 	}
 	// Cascade through any additional shared transports (e.g. VQUIC+VTLS failed -> try NTCP2/SSU2).
+	// Race pairs via Happy Eyeballs rather than waiting sequentially for full 10s timeouts.
 	errs := []error{err}
-	for _, next := range candidates[2:] {
+	rem := candidates[2:]
+	for len(rem) > 0 {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		nextErr := ensureTransportSession(ctx, next, peer, 1)
+		if len(rem) >= 2 {
+			var remBudget time.Duration
+			if dl, ok := ctx.Deadline(); ok {
+				remBudget = time.Until(dl)
+			}
+			w, wErr := m.establishSessionWithFallback(ctx, peer, rem[0], rem[1], remBudget)
+			if wErr == nil {
+				return w, nil
+			}
+			errs = append(errs, wErr)
+			if !IsRetryableTransportError(wErr) {
+				return nil, errors.Join(errs...)
+			}
+			rem = rem[2:]
+			continue
+		}
+		nextErr := ensureTransportSession(ctx, rem[0], peer, 1)
 		if nextErr == nil {
-			return next, nil
+			return rem[0], nil
 		}
 		errs = append(errs, nextErr)
 		if !IsRetryableTransportError(nextErr) {
 			return nil, errors.Join(errs...)
 		}
+		rem = rem[1:]
 	}
 	return nil, errors.Join(errs...)
 }

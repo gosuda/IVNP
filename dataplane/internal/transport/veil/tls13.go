@@ -2,10 +2,14 @@ package veil
 
 import (
 	"bytes"
+	"crypto"
 	"crypto/ecdh"
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/hkdf"
 	"crypto/hmac"
+	"crypto/mlkem"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -13,6 +17,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/asn1"
 	"encoding/binary"
+	"encoding/hex"
 	"math/big"
 	"time"
 
@@ -46,6 +51,7 @@ const (
 	GroupP384           = uint16(0x0018)
 	GroupX25519MLKEM768 = uint16(0x11ec)
 
+	SigSchemeRSAPKCS1SHA1    = uint16(0x0201)
 	SigSchemeECDSAP256SHA256 = uint16(0x0403)
 	SigSchemeRSAPSSSHA256    = uint16(0x0804)
 	SigSchemeRSAPKCS1SHA256  = uint16(0x0401)
@@ -55,25 +61,49 @@ const (
 	SigSchemeRSAPSSSHA512    = uint16(0x0806)
 	SigSchemeRSAPKCS1SHA512  = uint16(0x0601)
 	SigSchemeEd25519         = uint16(0x0807)
+	SigSchemeMLDSA44         = uint16(0x0904)
+	SigSchemeMLDSA65         = uint16(0x0905)
+	SigSchemeMLDSA87         = uint16(0x0906)
 
-	ExtServerName          = uint16(0x0000)
-	ExtStatusRequest       = uint16(0x0005)
-	ExtSupportedGroups     = uint16(0x000a)
-	ExtECPointFormats      = uint16(0x000b)
-	ExtSignatureAlgorithms = uint16(0x000d)
-	ExtALPN                = uint16(0x0010)
-	ExtSCT                 = uint16(0x0012)
-	ExtPadding             = uint16(0x0015)
-	ExtExtendedMasterSec   = uint16(0x0017)
-	ExtCompressCertificate = uint16(0x001b)
-	ExtSessionTicket       = uint16(0x0023)
-	ExtSupportedVersions   = uint16(0x002b)
-	ExtPSKKeyExchangeModes = uint16(0x002d)
-	ExtKeyShare            = uint16(0x0033)
-	ExtQUICTransportParams = uint16(0x0039)
-	ExtApplicationSettings = uint16(0x4469)
-	ExtRenegotiationInfo   = uint16(0xff01)
+	ExtServerName                = uint16(0x0000)
+	ExtStatusRequest             = uint16(0x0005)
+	ExtSupportedGroups           = uint16(0x000a)
+	ExtECPointFormats            = uint16(0x000b)
+	ExtSignatureAlgorithms       = uint16(0x000d)
+	ExtALPN                      = uint16(0x0010)
+	ExtSCT                       = uint16(0x0012)
+	ExtPadding                   = uint16(0x0015)
+	ExtExtendedMasterSec         = uint16(0x0017)
+	ExtCompressCertificate       = uint16(0x001b)
+	ExtSessionTicket             = uint16(0x0023)
+	ExtSupportedVersions         = uint16(0x002b)
+	ExtPSKKeyExchangeModes       = uint16(0x002d)
+	ExtKeyShare                  = uint16(0x0033)
+	ExtQUICTransportParams       = uint16(0x0039)
+	ExtApplicationSettingsLegacy = uint16(0x4469)
+	ExtApplicationSettings       = uint16(0x44cd)
+	ExtTrustAnchors              = uint16(0xca34)
+	ExtEncryptedClientHello      = uint16(0xfe0d)
+	ExtRenegotiationInfo         = uint16(0xff01)
 )
+
+// chromeTrustAnchorsPayload is the exact TLS Trust Anchor Identifiers (0xca34)
+// extension payload observed in Google Chrome 158 BoringSSL ClientHellos.
+var chromeTrustAnchorsPayload = mustDecodeHex(
+	"00b80582df1302010582df1302060582df13020d0582df13020e0582df13020f0582df130212" +
+		"0582df1302130582df13021408839a648c9b2d010708839a648c9b2d010808839a648c9b2d0109" +
+		"08839a648c9b2d010a08839a648c9b2d010b08839a648c9b2d010c08839a648c9b2d010d08839a" +
+		"648c9b2d011208839a648c9b2d011304d679090104d679090404d679090504d679090604d67909" +
+		"0704d679090804d679090a04d679090b04d679090c04d679090d04d679090f",
+)
+
+func mustDecodeHex(s string) []byte {
+	b, err := hex.DecodeString(s)
+	if err != nil {
+		panic(err)
+	}
+	return b
+}
 
 var (
 	serverBindExtensionOID = asn1.ObjectIdentifier{1, 3, 6, 1, 4, 1, 62499, 1, 1}
@@ -89,8 +119,9 @@ type ClientHelloParams struct {
 	Random              [32]byte
 	LegacySessionID     []byte // 32B for VTLS (TCP); 0B for VQUIC (RFC 9001 Section 8.4)
 	KeyShareX25519      [32]byte
+	KeyShareMLKEM768    []byte // optional 1184B FIPS 203 ML-KEM-768 encapsulation key; generated if empty
 	QUICTransportParams []byte // non-empty for VQUIC
-	GREASE              uint16 // e.g., 0x2a2a; 0 defaults to 0x2a2a
+	GREASE              uint16 // non-zero enables deterministic GREASE/ECH/order for tests
 }
 
 // ParsedClientHello holds zero-copy views extracted from a TLS 1.3 ClientHello.
@@ -105,6 +136,7 @@ type ParsedClientHello struct {
 	SupportsTLS13       bool
 	SupportsChaCha20    bool
 	SupportsAES128GCM   bool
+	OffersEd25519       bool
 }
 
 // ParsedServerHello holds fields extracted from a TLS 1.3 ServerHello.
@@ -117,16 +149,21 @@ type ParsedServerHello struct {
 	SelectedTLS13   bool
 }
 
-// BuildClientHello encodes a Chrome-aligned RFC 8446 / RFC 9001 TLS 1.3
-// ClientHello handshake message (leading 4-byte handshake header included)
-// with RFC 8701 per-connection GREASE values and Chrome BoringSSL extension
-// permutation.
+// BuildClientHello encodes a Chrome 158 BoringSSL / QUICHE-aligned RFC 8446 /
+// RFC 9001 TLS 1.3 ClientHello handshake message (leading 4-byte handshake
+// header included), including FIPS 203 X25519MLKEM768 hybrid key share, ALPS
+// (0x44cd), Trust Anchors (0xca34), ECH GREASE (0xfe0d), and per-connection
+// extension permutation.
 func BuildClientHello(params ClientHelloParams) ([]byte, error) {
 	if len(params.LegacySessionID) > 32 {
 		return nil, ErrMalformedTLS
 	}
 	isQUIC := len(params.QUICTransportParams) > 0
-	greaseCipher, greaseGroup, greaseVer, greaseExt1, greaseExt2 := resolveGREASESet(params.GREASE)
+	deterministic := params.GREASE != 0
+	mlkemEK, err := resolveMLKEM768EncapsulationKey(params.KeyShareMLKEM768, deterministic)
+	if err != nil {
+		return nil, err
+	}
 	alpn := params.ALPN
 	if len(alpn) == 0 {
 		if isQUIC {
@@ -136,104 +173,12 @@ func BuildClientHello(params ClientHelloParams) ([]byte, error) {
 		}
 	}
 
-	type rawExtension struct {
-		extType uint16
-		payload []byte
-	}
-	middle := make([]rawExtension, 0, 16)
-	if params.SNI != "" {
-		middle = append(middle, rawExtension{ExtServerName, encodeSNIExtension(params.SNI)})
-	}
-	if !isQUIC {
-		middle = append(middle,
-			rawExtension{ExtExtendedMasterSec, nil},
-			rawExtension{ExtRenegotiationInfo, []byte{0x00}},
-			rawExtension{ExtECPointFormats, []byte{0x01, 0x00}},
-		)
-	}
-	middle = append(middle,
-		rawExtension{ExtSupportedGroups, encodeUint16List(greaseGroup, GroupX25519, GroupP256, GroupP384)},
-		rawExtension{ExtSessionTicket, nil},
-		rawExtension{ExtALPN, encodeALPNExtension(alpn)},
-		rawExtension{ExtStatusRequest, []byte{0x01, 0x00, 0x00, 0x00, 0x00}},
-		rawExtension{ExtSignatureAlgorithms, encodeUint16List(
-			SigSchemeECDSAP256SHA256,
-			SigSchemeRSAPSSSHA256,
-			SigSchemeRSAPKCS1SHA256,
-			SigSchemeECDSAP384SHA384,
-			SigSchemeRSAPSSSHA384,
-			SigSchemeRSAPKCS1SHA384,
-			SigSchemeRSAPSSSHA512,
-			SigSchemeRSAPKCS1SHA512,
-			SigSchemeEd25519,
-		)},
-		rawExtension{ExtSCT, nil},
-		// RFC 8701 Section 3.1: GREASE key_share MUST match the GREASE entry in supported_groups.
-		rawExtension{ExtKeyShare, encodeClientKeyShare(greaseGroup, params.KeyShareX25519)},
-		rawExtension{ExtPSKKeyExchangeModes, []byte{0x01, 0x01}},
-		rawExtension{ExtCompressCertificate, []byte{0x02, 0x00, 0x02}},
-	)
-	if isQUIC {
-		middle = append(middle,
-			rawExtension{ExtSupportedVersions, []byte{0x04, byte(greaseVer >> 8), byte(greaseVer), 0x03, 0x04}},
-			rawExtension{ExtQUICTransportParams, params.QUICTransportParams},
-		)
-		if containsString(alpn, "h3") {
-			middle = append(middle, rawExtension{ExtApplicationSettings, encodeALPNExtension([]string{"h3"})})
-		}
-	} else {
-		middle = append(middle,
-			rawExtension{ExtSupportedVersions, []byte{0x06, byte(greaseVer >> 8), byte(greaseVer), 0x03, 0x04, 0x03, 0x03}},
-		)
-		if containsString(alpn, "h2") {
-			middle = append(middle, rawExtension{ExtApplicationSettings, encodeALPNExtension([]string{"h2"})})
-		}
-	}
-
-	// Permute middle extensions per connection (Chrome 110+ BoringSSL behavior)
-	// unless caller passed an explicit deterministic GREASE value for testing.
-	if params.GREASE == 0 && len(middle) > 1 {
-		permuteExtensions(middle)
-	}
-
-	exts := make([]byte, 0, 512)
-	exts = appendExtension(exts, greaseExt1, nil)
-	for _, ext := range middle {
-		exts = appendExtension(exts, ext.extType, ext.payload)
-	}
-	exts = appendExtension(exts, greaseExt2, []byte{0x00})
-
+	var exts []byte
 	var suites []uint16
 	if isQUIC {
-		suites = []uint16{
-			greaseCipher,
-			CipherSuiteAES128GCM,
-			CipherSuiteAES256GCM,
-			CipherSuiteChaCha20Poly1305,
-		}
+		exts, suites = buildChromeQUICClientHelloParts(params, alpn, mlkemEK, deterministic)
 	} else {
-		// Exact Chrome TLS 1.3 + TLS 1.2 cipher suite offer order (16 suites).
-		suites = []uint16{
-			greaseCipher,
-			CipherSuiteAES128GCM,
-			CipherSuiteAES256GCM,
-			CipherSuiteChaCha20Poly1305,
-			0xc02b, 0xc02f, 0xc02c, 0xc030,
-			0xcca9, 0xcca8, 0xc013, 0xc014,
-			0x009c, 0x009d, 0x002f, 0x0035,
-		}
-	}
-
-	// Chrome BoringSSL F5-bug avoidance: pad TCP ClientHello to 517 bytes when
-	// total handshake message length falls inside [256, 511].
-	if !isQUIC {
-		baseBodyLen := 2 + 32 + 1 + len(params.LegacySessionID) + 2 + len(suites)*2 + 2 + 2 + len(exts)
-		totalMsgLen := 4 + baseBodyLen
-		if totalMsgLen >= 256 && totalMsgLen < 512 {
-			const chromePaddedClientHelloLen = 517
-			padDataLen := max(chromePaddedClientHelloLen-totalMsgLen-4, 0)
-			exts = appendExtension(exts, ExtPadding, make([]byte, padDataLen))
-		}
+		exts, suites = buildChromeTCPClientHelloParts(params, alpn, mlkemEK, deterministic)
 	}
 
 	body := make([]byte, 0, 2+32+1+len(params.LegacySessionID)+2+len(suites)*2+2+2+len(exts))
@@ -251,6 +196,121 @@ func BuildClientHello(params ClientHelloParams) ([]byte, error) {
 	body = append(body, exts...)
 
 	return wrapHandshake(TLSHandshakeClientHello, body), nil
+}
+
+type rawTLSExtension struct {
+	extType uint16
+	payload []byte
+}
+
+func buildChromeTCPClientHelloParts(params ClientHelloParams, alpn []string, mlkemEK []byte, deterministic bool) ([]byte, []uint16) {
+	greaseCipher, greaseGroup, greaseVer, greaseSig, greaseExt1, greaseExt2 := resolveGREASESet(params.GREASE)
+	middle := make([]rawTLSExtension, 0, 17)
+	if params.SNI != "" {
+		middle = append(middle, rawTLSExtension{ExtServerName, encodeSNIExtension(params.SNI)})
+	}
+	middle = append(middle,
+		rawTLSExtension{ExtExtendedMasterSec, nil},
+		rawTLSExtension{ExtRenegotiationInfo, []byte{0x00}},
+		rawTLSExtension{ExtECPointFormats, []byte{0x01, 0x00}},
+		rawTLSExtension{ExtSupportedGroups, encodeUint16List(greaseGroup, GroupX25519MLKEM768, GroupX25519, GroupP256, GroupP384)},
+		rawTLSExtension{ExtSessionTicket, nil},
+		rawTLSExtension{ExtALPN, encodeALPNExtension(alpn)},
+		rawTLSExtension{ExtStatusRequest, []byte{0x01, 0x00, 0x00, 0x00, 0x00}},
+		rawTLSExtension{ExtSignatureAlgorithms, encodeUint16List(
+			greaseSig,
+			SigSchemeMLDSA44,
+			SigSchemeMLDSA65,
+			SigSchemeMLDSA87,
+			SigSchemeECDSAP256SHA256,
+			SigSchemeRSAPSSSHA256,
+			SigSchemeRSAPKCS1SHA256,
+			SigSchemeECDSAP384SHA384,
+			SigSchemeRSAPSSSHA384,
+			SigSchemeRSAPKCS1SHA384,
+			SigSchemeRSAPSSSHA512,
+			SigSchemeRSAPKCS1SHA512,
+		)},
+		rawTLSExtension{ExtSCT, nil},
+		// RFC 8701 Section 3.1: GREASE key_share MUST match the GREASE entry in supported_groups.
+		rawTLSExtension{ExtKeyShare, encodeClientKeyShareTCP(greaseGroup, mlkemEK, params.KeyShareX25519)},
+		rawTLSExtension{ExtPSKKeyExchangeModes, []byte{0x01, 0x01}},
+		rawTLSExtension{ExtCompressCertificate, []byte{0x02, 0x00, 0x02}},
+		rawTLSExtension{ExtSupportedVersions, []byte{0x06, byte(greaseVer >> 8), byte(greaseVer), 0x03, 0x04, 0x03, 0x03}},
+		rawTLSExtension{ExtTrustAnchors, chromeTrustAnchorsPayload},
+		rawTLSExtension{ExtEncryptedClientHello, encodeChromeECHGrease(deterministic)},
+	)
+	if containsString(alpn, "h2") {
+		middle = append(middle, rawTLSExtension{ExtApplicationSettings, encodeALPNExtension([]string{"h2"})})
+	}
+	if !deterministic && len(middle) > 1 {
+		permuteExtensions(middle)
+	}
+	exts := make([]byte, 0, 1920)
+	exts = appendExtension(exts, greaseExt1, nil)
+	for _, ext := range middle {
+		exts = appendExtension(exts, ext.extType, ext.payload)
+	}
+	exts = appendExtension(exts, greaseExt2, []byte{0x00})
+
+	// Exact Chrome TLS 1.3 + TLS 1.2 cipher suite offer order (16 suites).
+	suites := []uint16{
+		greaseCipher,
+		CipherSuiteAES128GCM,
+		CipherSuiteAES256GCM,
+		CipherSuiteChaCha20Poly1305,
+		0xc02b, 0xc02f, 0xc02c, 0xc030,
+		0xcca9, 0xcca8, 0xc013, 0xc014,
+		0x009c, 0x009d, 0x002f, 0x0035,
+	}
+	return exts, suites
+}
+
+func buildChromeQUICClientHelloParts(params ClientHelloParams, alpn []string, mlkemEK []byte, deterministic bool) ([]byte, []uint16) {
+	// Chrome QUICHE disables TLS GREASE in QUIC Initial ClientHellos and emits
+	// the exact 12 non-GREASE extensions matching JA4 q13d0312h3_55b375c5d22e_178839b6cec1.
+	middle := make([]rawTLSExtension, 0, 12)
+	if params.SNI != "" {
+		middle = append(middle, rawTLSExtension{ExtServerName, encodeSNIExtension(params.SNI)})
+	}
+	middle = append(middle,
+		rawTLSExtension{ExtSupportedGroups, encodeUint16List(GroupX25519MLKEM768, GroupX25519, GroupP256, GroupP384)},
+		rawTLSExtension{ExtALPN, encodeALPNExtension(alpn)},
+		rawTLSExtension{ExtSignatureAlgorithms, encodeUint16List(
+			SigSchemeECDSAP256SHA256,
+			SigSchemeRSAPSSSHA256,
+			SigSchemeRSAPKCS1SHA256,
+			SigSchemeECDSAP384SHA384,
+			SigSchemeRSAPSSSHA384,
+			SigSchemeRSAPKCS1SHA384,
+			SigSchemeRSAPSSSHA512,
+			SigSchemeRSAPKCS1SHA512,
+			SigSchemeRSAPKCS1SHA1,
+		)},
+		rawTLSExtension{ExtKeyShare, encodeClientKeyShareQUIC(mlkemEK, params.KeyShareX25519)},
+		rawTLSExtension{ExtPSKKeyExchangeModes, []byte{0x01, 0x01}},
+		rawTLSExtension{ExtCompressCertificate, []byte{0x02, 0x00, 0x02}},
+		rawTLSExtension{ExtSupportedVersions, []byte{0x02, 0x03, 0x04}},
+		rawTLSExtension{ExtQUICTransportParams, params.QUICTransportParams},
+		rawTLSExtension{ExtTrustAnchors, chromeTrustAnchorsPayload},
+		rawTLSExtension{ExtEncryptedClientHello, encodeChromeECHGrease(deterministic)},
+	)
+	if containsString(alpn, "h3") {
+		middle = append(middle, rawTLSExtension{ExtApplicationSettings, encodeALPNExtension([]string{"h3"})})
+	}
+	if !deterministic && len(middle) > 1 {
+		permuteExtensions(middle)
+	}
+	exts := make([]byte, 0, 1920)
+	for _, ext := range middle {
+		exts = appendExtension(exts, ext.extType, ext.payload)
+	}
+	suites := []uint16{
+		CipherSuiteAES128GCM,
+		CipherSuiteAES256GCM,
+		CipherSuiteChaCha20Poly1305,
+	}
+	return exts, suites
 }
 
 // ParseClientHello parses a TLS 1.3 ClientHello handshake message without heap
@@ -376,10 +436,28 @@ func applyClientHelloExtension(extType uint16, data []byte, parsed *ParsedClient
 			parsed.KeyShareX25519 = key
 			parsed.HasKeyShareX25519 = true
 		}
+	case ExtSignatureAlgorithms:
+		parsed.OffersEd25519 = signatureAlgorithmsContains(data, SigSchemeEd25519)
 	case ExtQUICTransportParams:
 		parsed.QUICTransportParams = data
 	}
 	return nil
+}
+
+func signatureAlgorithmsContains(data []byte, target uint16) bool {
+	if len(data) < 4 {
+		return false
+	}
+	listLen := int(binary.BigEndian.Uint16(data[0:2]))
+	if listLen%2 != 0 || 2+listLen > len(data) {
+		return false
+	}
+	for i := 2; i < 2+listLen; i += 2 {
+		if binary.BigEndian.Uint16(data[i:i+2]) == target {
+			return true
+		}
+	}
+	return false
 }
 
 // BuildServerHello encodes an RFC 8446 TLS 1.3 ServerHello handshake message.
@@ -500,7 +578,32 @@ func BuildEncryptedExtensions(alpn string, quicTransportParams []byte) []byte {
 // BuildBoundCertificate generates an ephemeral Ed25519 X.509 certificate carrying
 // an HMAC-SHA256 binding under authKey and wraps it in a TLS 1.3 Certificate message.
 func BuildBoundCertificate(sni string, authKey [32]byte, certPub ed25519.PublicKey, certPriv ed25519.PrivateKey, targetBytes int, now time.Time) ([]byte, error) {
-	bindTag := computeServerBindTag(authKey, certPub)
+	return buildBoundX509Certificate(sni, authKey, certPub, certPub, certPriv, targetBytes, now)
+}
+
+// BuildBoundECDSACertificate generates an ephemeral ECDSA P-256 X.509
+// certificate carrying an HMAC-SHA256 binding under authKey and wraps it in a
+// TLS 1.3 Certificate message, matching Chrome's preferred ecdsa_secp256r1_sha256
+// signature algorithm (0x0403).
+func BuildBoundECDSACertificate(sni string, authKey [32]byte, certPriv *ecdsa.PrivateKey, targetBytes int, now time.Time) ([]byte, error) {
+	if certPriv == nil {
+		return nil, ErrMalformedTLS
+	}
+	ecdhPub, err := certPriv.PublicKey.ECDH()
+	if err != nil {
+		return nil, err
+	}
+	return buildBoundX509Certificate(sni, authKey, ecdhPub.Bytes(), &certPriv.PublicKey, certPriv, targetBytes, now)
+}
+
+// GenerateECDSAP256Key generates an ephemeral P-256 signing key pair for bound
+// TLS 1.3 server certificates.
+func GenerateECDSAP256Key() (*ecdsa.PrivateKey, error) {
+	return ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+}
+
+func buildBoundX509Certificate(sni string, authKey [32]byte, bindPubBytes []byte, certPub any, certSigner crypto.Signer, targetBytes int, now time.Time) ([]byte, error) {
+	bindTag := computeServerBindTag(authKey, bindPubBytes)
 	extraExts := []pkix.Extension{{Id: serverBindExtensionOID, Value: bindTag[:]}}
 	if targetBytes > 700 {
 		padLen := min(targetBytes-650, 2400)
@@ -525,7 +628,7 @@ func BuildBoundCertificate(sni string, authKey [32]byte, certPub ed25519.PublicK
 		ExtKeyUsage:     []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 		ExtraExtensions: extraExts,
 	}
-	der, err := x509.CreateCertificate(rand.Reader, template, template, certPub, certPriv)
+	der, err := x509.CreateCertificate(rand.Reader, template, template, certPub, certSigner)
 	if err != nil {
 		return nil, err
 	}
@@ -539,9 +642,24 @@ func BuildBoundCertificate(sni string, authKey [32]byte, certPub ed25519.PublicK
 	return wrapHandshake(TLSHandshakeCertificate, body), nil
 }
 
-// VerifyBoundCertificate parses a TLS 1.3 Certificate message and verifies the
-// REALITY-inspired server HMAC binding under authKey.
+// VerifyBoundCertificate parses a TLS 1.3 Certificate message and verifies an
+// Ed25519 REALITY-inspired server HMAC binding under authKey.
 func VerifyBoundCertificate(certMsg []byte, authKey [32]byte) (ed25519.PublicKey, error) {
+	pubAny, err := VerifyBoundCertificateAny(certMsg, authKey)
+	if err != nil {
+		return nil, err
+	}
+	pub, ok := pubAny.(ed25519.PublicKey)
+	if !ok {
+		return nil, ErrServerBind
+	}
+	return pub, nil
+}
+
+// VerifyBoundCertificateAny parses a TLS 1.3 Certificate message and verifies a
+// REALITY-inspired server HMAC binding under authKey for either ECDSA P-256
+// (Chrome-aligned default) or legacy Ed25519 certificates.
+func VerifyBoundCertificateAny(certMsg []byte, authKey [32]byte) (crypto.PublicKey, error) {
 	cursor := wire.NewCursor(certMsg)
 	msgType, err := cursor.ReadU8()
 	if err != nil || msgType != TLSHandshakeCertificate {
@@ -579,20 +697,41 @@ func VerifyBoundCertificate(certMsg []byte, authKey [32]byte) (ed25519.PublicKey
 	if err != nil {
 		return nil, ErrMalformedTLS
 	}
-	pub, ok := cert.PublicKey.(ed25519.PublicKey)
-	if !ok || len(pub) != ed25519.PublicKeySize {
-		return nil, ErrServerBind
+	bindBytes, err := boundCertPublicBytes(cert.PublicKey)
+	if err != nil {
+		return nil, err
 	}
-	wantTag := computeServerBindTag(authKey, pub)
+	wantTag := computeServerBindTag(authKey, bindBytes)
 	for _, ext := range cert.Extensions {
 		if ext.Id.Equal(serverBindExtensionOID) && subtle.ConstantTimeCompare(ext.Value, wantTag[:]) == 1 {
-			return pub, nil
+			return cert.PublicKey, nil
 		}
 	}
 	return nil, ErrServerBind
 }
 
-// BuildCertificateVerify encodes an RFC 8446 Section 4.4.3 server CertificateVerify message.
+func boundCertPublicBytes(pub crypto.PublicKey) ([]byte, error) {
+	switch k := pub.(type) {
+	case *ecdsa.PublicKey:
+		if k == nil || k.Curve != elliptic.P256() {
+			return nil, ErrServerBind
+		}
+		ecdhPub, err := k.ECDH()
+		if err != nil {
+			return nil, ErrServerBind
+		}
+		return ecdhPub.Bytes(), nil
+	case ed25519.PublicKey:
+		if len(k) != ed25519.PublicKeySize {
+			return nil, ErrServerBind
+		}
+		return k, nil
+	default:
+		return nil, ErrServerBind
+	}
+}
+
+// BuildCertificateVerify encodes an RFC 8446 Section 4.4.3 server CertificateVerify message using Ed25519.
 func BuildCertificateVerify(certPriv ed25519.PrivateKey, transcriptHash [32]byte) []byte {
 	sigInput := certificateVerifyInput(transcriptHash)
 	sig := ed25519.Sign(certPriv, sigInput)
@@ -603,8 +742,32 @@ func BuildCertificateVerify(certPriv ed25519.PrivateKey, transcriptHash [32]byte
 	return wrapHandshake(TLSHandshakeCertificateVerify, body)
 }
 
-// VerifyCertificateVerify validates an RFC 8446 Section 4.4.3 server CertificateVerify signature.
+// BuildECDSACertificateVerify encodes an RFC 8446 Section 4.4.3 server
+// CertificateVerify message using ecdsa_secp256r1_sha256 (0x0403).
+func BuildECDSACertificateVerify(certPriv *ecdsa.PrivateKey, transcriptHash [32]byte) ([]byte, error) {
+	if certPriv == nil {
+		return nil, ErrMalformedTLS
+	}
+	digest := sha256.Sum256(certificateVerifyInput(transcriptHash))
+	sig, err := ecdsa.SignASN1(rand.Reader, certPriv, digest[:])
+	if err != nil {
+		return nil, err
+	}
+	body := make([]byte, 4+len(sig))
+	binary.BigEndian.PutUint16(body[0:2], SigSchemeECDSAP256SHA256)
+	binary.BigEndian.PutUint16(body[2:4], uint16(len(sig)))
+	copy(body[4:], sig)
+	return wrapHandshake(TLSHandshakeCertificateVerify, body), nil
+}
+
+// VerifyCertificateVerify validates an RFC 8446 Section 4.4.3 Ed25519 server CertificateVerify signature.
 func VerifyCertificateVerify(msg []byte, certPub ed25519.PublicKey, transcriptHash [32]byte) error {
+	return VerifyCertificateVerifyAny(msg, certPub, transcriptHash)
+}
+
+// VerifyCertificateVerifyAny validates an RFC 8446 Section 4.4.3 server
+// CertificateVerify signature for either ECDSA P-256 or legacy Ed25519 keys.
+func VerifyCertificateVerifyAny(msg []byte, certPub crypto.PublicKey, transcriptHash [32]byte) error {
 	cursor := wire.NewCursor(msg)
 	msgType, err := cursor.ReadU8()
 	if err != nil || msgType != TLSHandshakeCertificateVerify {
@@ -615,21 +778,40 @@ func VerifyCertificateVerify(msg []byte, certPub ed25519.PublicKey, transcriptHa
 		return ErrMalformedTLS
 	}
 	scheme, err := cursor.ReadU16()
-	if err != nil || scheme != SigSchemeEd25519 {
-		return ErrUnsupportedPeer
+	if err != nil {
+		return ErrMalformedTLS
 	}
 	sigLen, err := cursor.ReadU16()
-	if err != nil || int(sigLen) != ed25519.SignatureSize {
+	if err != nil || sigLen == 0 {
 		return ErrMalformedTLS
 	}
 	sig, err := cursor.ReadBytes(int(sigLen))
 	if err != nil || cursor.Remaining() != 0 {
 		return ErrMalformedTLS
 	}
-	if !ed25519.Verify(certPub, certificateVerifyInput(transcriptHash), sig) {
-		return ErrServerBind
+	switch scheme {
+	case SigSchemeECDSAP256SHA256:
+		pub, ok := certPub.(*ecdsa.PublicKey)
+		if !ok || pub == nil || pub.Curve != elliptic.P256() {
+			return ErrServerBind
+		}
+		digest := sha256.Sum256(certificateVerifyInput(transcriptHash))
+		if !ecdsa.VerifyASN1(pub, digest[:], sig) {
+			return ErrServerBind
+		}
+		return nil
+	case SigSchemeEd25519:
+		pub, ok := certPub.(ed25519.PublicKey)
+		if !ok || len(pub) != ed25519.PublicKeySize || len(sig) != ed25519.SignatureSize {
+			return ErrMalformedTLS
+		}
+		if !ed25519.Verify(pub, certificateVerifyInput(transcriptHash), sig) {
+			return ErrServerBind
+		}
+		return nil
+	default:
+		return ErrUnsupportedPeer
 	}
-	return nil
 }
 
 // BuildFinished encodes an RFC 8446 Finished handshake message.
@@ -813,10 +995,10 @@ func GenerateX25519Key() (*ecdh.PrivateKey, error) {
 	return ecdh.X25519().GenerateKey(rand.Reader)
 }
 
-func computeServerBindTag(authKey [32]byte, certPub ed25519.PublicKey) [32]byte {
+func computeServerBindTag(authKey [32]byte, certPubBytes []byte) [32]byte {
 	mac := hmac.New(sha256.New, authKey[:])
 	_, _ = mac.Write([]byte(LabelServerBind))
-	_, _ = mac.Write(certPub)
+	_, _ = mac.Write(certPubBytes)
 	var tag [32]byte
 	copy(tag[:], mac.Sum(nil))
 	return tag
@@ -842,23 +1024,95 @@ func isValidGREASE(value uint16) bool {
 	return value != 0 && (value&0x0f0f) == 0x0a0a && (value>>8) == (value&0xff)
 }
 
-func resolveGREASESet(explicit uint16) (cipher, group, version, ext1, ext2 uint16) {
+func resolveGREASESet(explicit uint16) (cipher, group, version, sig, ext1, ext2 uint16) {
 	if isValidGREASE(explicit) {
 		alt := greaseTable[((explicit>>12)+3)&0x0f]
-		return explicit, explicit, explicit, explicit, alt
+		sigVal := greaseTable[((explicit>>12)+5)&0x0f]
+		return explicit, explicit, explicit, sigVal, explicit, alt
 	}
-	var rnd [5]byte
+	var rnd [6]byte
 	_, _ = rand.Read(rnd[:])
 	cipher = greaseTable[rnd[0]&0x0f]
 	group = greaseTable[rnd[1]&0x0f]
 	version = greaseTable[rnd[2]&0x0f]
-	ext1 = greaseTable[rnd[3]&0x0f]
-	ext2Idx := rnd[4] & 0x0f
+	sig = greaseTable[rnd[3]&0x0f]
+	ext1 = greaseTable[rnd[4]&0x0f]
+	ext2Idx := rnd[5] & 0x0f
 	if greaseTable[ext2Idx] == ext1 {
 		ext2Idx = (ext2Idx + 1) & 0x0f
 	}
 	ext2 = greaseTable[ext2Idx]
-	return cipher, group, version, ext1, ext2
+	return cipher, group, version, sig, ext1, ext2
+}
+
+var deterministicMLKEM768Seed = [mlkem.SeedSize]byte{
+	0x43, 0x68, 0x72, 0x6f, 0x6d, 0x65, 0x31, 0x35,
+	0x38, 0x2d, 0x4d, 0x4c, 0x4b, 0x45, 0x4d, 0x37,
+	0x36, 0x38, 0x2d, 0x47, 0x6f, 0x6c, 0x64, 0x65,
+	0x6e, 0x2d, 0x53, 0x65, 0x65, 0x64, 0x2d, 0x31,
+	0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
+	0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10,
+	0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18,
+	0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0x20,
+}
+
+func resolveMLKEM768EncapsulationKey(explicit []byte, deterministic bool) ([]byte, error) {
+	if len(explicit) == mlkem.EncapsulationKeySize768 {
+		return explicit, nil
+	}
+	if len(explicit) != 0 {
+		return nil, ErrMalformedTLS
+	}
+	if deterministic {
+		dk, err := mlkem.NewDecapsulationKey768(deterministicMLKEM768Seed[:])
+		if err != nil {
+			return nil, err
+		}
+		return dk.EncapsulationKey().Bytes(), nil
+	}
+	dk, err := mlkem.GenerateKey768()
+	if err != nil {
+		return nil, err
+	}
+	return dk.EncapsulationKey().Bytes(), nil
+}
+
+// encodeChromeECHGrease emits a valid draft-ietf-tls-esni outer ECHClientHello
+// GREASE extension (0xfe0d) matching Chrome BoringSSL's HPKE cipher suite
+// (HKDF-SHA256 / AES-128-GCM), 32-byte X25519 enc, and {144, 176, 208}-byte
+// encrypted payload lengths (total 186, 218, or 250 bytes).
+func encodeChromeECHGrease(deterministic bool) []byte {
+	payloadLengths := [3]int{144, 176, 208}
+	payloadLen := payloadLengths[0]
+	var configID byte = 0xcf
+	var enc [32]byte
+	if deterministic {
+		for i := range enc {
+			enc[i] = byte(0x30 + i)
+		}
+	} else {
+		var rnd [2]byte
+		_, _ = rand.Read(rnd[:])
+		payloadLen = payloadLengths[int(rnd[0])%len(payloadLengths)]
+		configID = rnd[1]
+		_, _ = rand.Read(enc[:])
+	}
+	out := make([]byte, 1+2+2+1+2+len(enc)+2+payloadLen)
+	out[0] = 0x00 // ECHClientHelloType outer
+	binary.BigEndian.PutUint16(out[1:3], 0x0001)
+	binary.BigEndian.PutUint16(out[3:5], 0x0001)
+	out[5] = configID
+	binary.BigEndian.PutUint16(out[6:8], uint16(len(enc)))
+	copy(out[8:40], enc[:])
+	binary.BigEndian.PutUint16(out[40:42], uint16(payloadLen))
+	if deterministic {
+		for i := range payloadLen {
+			out[42+i] = byte(0xa0 ^ i)
+		}
+	} else {
+		_, _ = rand.Read(out[42:])
+	}
+	return out
 }
 
 func permuteExtensions[T any](items []T) {
@@ -1003,17 +1257,43 @@ func parseClientSupportedVersions(data []byte) bool {
 	return false
 }
 
-func encodeClientKeyShare(grease uint16, x25519Pub [32]byte) []byte {
-	// GREASE 1-byte key share + X25519 32-byte key share.
-	entriesLen := (4 + 1) + (4 + 32)
+func encodeClientKeyShareTCP(grease uint16, mlkemEK []byte, x25519Pub [32]byte) []byte {
+	// Chrome 158 TCP key_share: GREASE(1B) + X25519MLKEM768(1216B) + X25519(32B).
+	hybridLen := len(mlkemEK) + len(x25519Pub)
+	entriesLen := (4 + 1) + (4 + hybridLen) + (4 + len(x25519Pub))
 	out := make([]byte, 2+entriesLen)
 	binary.BigEndian.PutUint16(out[0:2], uint16(entriesLen))
-	binary.BigEndian.PutUint16(out[2:4], grease)
-	binary.BigEndian.PutUint16(out[4:6], 1)
-	out[6] = 0x00
-	binary.BigEndian.PutUint16(out[7:9], GroupX25519)
-	binary.BigEndian.PutUint16(out[9:11], 32)
-	copy(out[11:43], x25519Pub[:])
+	off := 2
+	binary.BigEndian.PutUint16(out[off:off+2], grease)
+	binary.BigEndian.PutUint16(out[off+2:off+4], 1)
+	out[off+4] = 0x00
+	off += 5
+	binary.BigEndian.PutUint16(out[off:off+2], GroupX25519MLKEM768)
+	binary.BigEndian.PutUint16(out[off+2:off+4], uint16(hybridLen))
+	off += 4
+	off += copy(out[off:], mlkemEK)
+	off += copy(out[off:], x25519Pub[:])
+	binary.BigEndian.PutUint16(out[off:off+2], GroupX25519)
+	binary.BigEndian.PutUint16(out[off+2:off+4], uint16(len(x25519Pub)))
+	copy(out[off+4:], x25519Pub[:])
+	return out
+}
+
+func encodeClientKeyShareQUIC(mlkemEK []byte, x25519Pub [32]byte) []byte {
+	// Chrome 158 QUIC key_share: X25519MLKEM768(1216B) + X25519(32B), no GREASE.
+	hybridLen := len(mlkemEK) + len(x25519Pub)
+	entriesLen := (4 + hybridLen) + (4 + len(x25519Pub))
+	out := make([]byte, 2+entriesLen)
+	binary.BigEndian.PutUint16(out[0:2], uint16(entriesLen))
+	off := 2
+	binary.BigEndian.PutUint16(out[off:off+2], GroupX25519MLKEM768)
+	binary.BigEndian.PutUint16(out[off+2:off+4], uint16(hybridLen))
+	off += 4
+	off += copy(out[off:], mlkemEK)
+	off += copy(out[off:], x25519Pub[:])
+	binary.BigEndian.PutUint16(out[off:off+2], GroupX25519)
+	binary.BigEndian.PutUint16(out[off+2:off+4], uint16(len(x25519Pub)))
+	copy(out[off+4:], x25519Pub[:])
 	return out
 }
 

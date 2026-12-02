@@ -20,10 +20,10 @@ const (
 	maxKeyUpdateBytes = 512 << 20 // 512 MiB maximum before automatic KeyUpdate
 
 	initialWriteQueueCap = 16
-	writeQueueCapacity   = 512
-	writeQueueMaxBytes   = 4 << 20 // 4 MiB per-session send queue budget
-	maxBatchRecords      = 3
-	wireBufPoolBytes     = 64 << 10                                             // 64 KiB pooled slab (holds 3 full 16405 B TLS records)
+	writeQueueCapacity   = 64
+	writeQueueMaxBytes   = 512 << 10                                            // 512 KiB per-session send queue budget (keeps kernel TCP backpressure tight)
+	maxBatchRecords      = 1                                                    // flush each authentic 16 KiB Chrome TLS 1.3 record directly to TCP
+	wireBufPoolBytes     = 64 << 10                                             // 64 KiB pooled slab
 	maxTLSRecordWire     = tlsRecordHeaderLen + maxRecordPlaintext + aeadTagLen // 16405 B
 	readBufferBytes      = 64 << 10                                             // 64 KiB sliding TCP read buffer
 )

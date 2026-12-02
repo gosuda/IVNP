@@ -2,6 +2,17 @@
 
 This file records the observable changes of each `IVNP` release. The release workflow [`.github/workflows/release.yml`](.github/workflows/release.yml) publishes curated notes from `docs/releases/<tag>.md` when present and otherwise extracts the matching section from this file. A tag containing a hyphen (such as `v0.8.1-rc.1`) publishes a pre-release.
 
+## [v0.10.6] - 2026-12-02
+
+This patch release aligns both `VTLS` (TCP) and `VQUIC` (UDP) wire fingerprints to real Google Chrome 158 (`BoringSSL` / `QUICHE`) captures backed by deterministic golden JA4 tests, enables high-throughput dedicated-network (`netId != 2`) defaults across `VQUIC`, `SSU2`, `VTLS`, and `Streaming` without altering public I2P (`netId == 2`) compatibility, hardens dedicated reseed and small-mesh peer filtering, and fixes three high-load data-plane protocol bugs.
+
+### Chrome 158 Wire Fingerprint Alignment & Golden Verification
+- **VTLS & VQUIC Chrome 158 fingerprints (`dataplane/internal/transport/{veil,vtls,vquic}`, `dataplane/internal/router/{vquic_manager.go,shared_port_mux.go}`)**: Aligned `VTLS` to Chrome 158 TCP JA4 `t13d1517h2_8daaf6152771_cb7bf5808d99` and `VQUIC` to Chrome 158 QUIC JA4 `q13d0312h3_55b375c5d22e_178839b6cec1` with FIPS 203 `X25519MLKEM768` (`0x11ec`), ALPS (`0x44cd`), `trust_anchors` (`0xca34`), ECH GREASE (`0xfe0d`), ECDSA P-256 (`0x0403`) bound certificates (with Ed25519 fallback for legacy `v0.10.5` peers), `1250B` x 2 `SCID = 0` QUIC Initial flights, Chrome 158's 13 shuffled QUIC transport parameters, bounded `vquic.InitialAssembler` multi-packet reassembly and active-probe fallback, exclusive `SharedPortMux` 0-byte-DCID remote claiming, and canonical `veil.ComputeJA4` golden tests.
+
+### Dedicated-Network High-Throughput Tuning & Data-Plane Fixes
+- **Transports & streaming (`dataplane/internal/{router,transport,streaming}`)**: Added handshake RTT seeding, RFC 9002 PTO probes, WAN pacing, and priority/BDP-bounded queues to `VQUIC`; fixed the SSU2 `MarshalACKRanges` >16,321-packet off-by-one and `borrowDispatchBatch` saturation deadlock, sharded SSU2 `authQueues` by `DestinationID`, and added a dedicated-network (`netId != 2`) fast SSU2 reliability profile while keeping `netId == 2` untouched; tightened `VTLS` userspace write buffering (`64` frames / `512 KiB`, `maxBatchRecords = 1`) preserving `16,383B` records; and added `DedicatedStreamingProfile`, `ackDeliveryQueues`, and a `lastAckAdvanceNano` guard against false `ReportRouteSilent` teardowns.
+- **Peer filtering & dial resilience (`cmd/ivnp-reseed`, `controlplane/internal/{tunnel,router}`)**: Added dedicated reseed unroutable/stale (`24h`) filtering and TCP reachability probing, fixed small-mesh `selectDiverseHops` livelock, raised `transportPeerSetupTimeout` to `14s`, and raced fallback transport pairs.
+
 ## [v0.10.5] - 2026-12-02
 
 This patch release completes a full-stack Data-Oriented Design (DOD), memory, GC `noscan`, and hot-path optimization pass across layers L0 through L9 without custom assembly or new `"unsafe"` imports, hardens all subsystems against findings from four independent adversarial reviews, and establishes a zero-cron 3-Gate CI pipeline with offline I2P Golden Wire Vectors, structural invariant guards, slab lease leak detection, and hermetic local `i2pd` container interoperability testing.

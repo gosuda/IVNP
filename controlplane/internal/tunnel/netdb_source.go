@@ -626,19 +626,45 @@ type peerSelectionPolicy struct {
 	relaxSubTier           bool
 }
 
+type candidateCollectionSpec struct {
+	allowFloodfill   bool
+	allowReseedFresh bool
+	ignoreCooldown   bool
+}
+
 // selectDiverseHops applies Java's keyed subtiers and ordering while keeping
 // strict correlation avoidance. It relaxes address-prefix conflicts first,
 // then signed router-family conflicts, then client subtier partitioning and
-// outbound reply-gateway exclusion when a small mesh cannot otherwise fill the
-// requested path.
+// outbound reply-gateway exclusion before falling back to stale reseed entries
+// or peers in cooldown.
 func selectDiverseHops(table *controlplanenetdb.Table, descs []controlplanenetdb.PeerDescriptor, profiles *PeerProfiles, local, excluded foundation.Hash, wanted int, nowMillis uint64, policy peerSelectionPolicy) []ShortBuildHop {
-	if hops := selectDiverseHopsWithExcluded(table, descs, profiles, local, excluded, wanted, nowMillis, policy); len(hops) == wanted || excluded == (foundation.Hash{}) {
+	freshSpecs := [...]candidateCollectionSpec{
+		{},
+		{allowFloodfill: true},
+	}
+	if hops := selectDiverseHopsWithExcluded(table, descs, profiles, local, excluded, wanted, nowMillis, policy, freshSpecs[:]); len(hops) == wanted {
 		return hops
 	}
-	return selectDiverseHopsWithExcluded(table, descs, profiles, local, foundation.Hash{}, wanted, nowMillis, policy)
+	// Prefer reusing an active, healthy reply gateway over falling back to
+	// stale 24h reseed peers or peers currently in transport/build cooldown.
+	if excluded != (foundation.Hash{}) {
+		if hops := selectDiverseHopsWithExcluded(table, descs, profiles, local, foundation.Hash{}, wanted, nowMillis, policy, freshSpecs[:]); len(hops) == wanted {
+			return hops
+		}
+	}
+	var fallbackBuf [2]candidateCollectionSpec
+	fallbackSpecs := fallbackBuf[:0]
+	if policy.exploratory {
+		fallbackSpecs = append(fallbackSpecs, candidateCollectionSpec{allowFloodfill: true, allowReseedFresh: true})
+	}
+	fallbackSpecs = append(fallbackSpecs, candidateCollectionSpec{allowFloodfill: true, allowReseedFresh: policy.exploratory, ignoreCooldown: true})
+	if hops := selectDiverseHopsWithExcluded(table, descs, profiles, local, excluded, wanted, nowMillis, policy, fallbackSpecs); len(hops) == wanted || excluded == (foundation.Hash{}) {
+		return hops
+	}
+	return selectDiverseHopsWithExcluded(table, descs, profiles, local, foundation.Hash{}, wanted, nowMillis, policy, fallbackSpecs)
 }
 
-func selectDiverseHopsWithExcluded(table *controlplanenetdb.Table, descs []controlplanenetdb.PeerDescriptor, profiles *PeerProfiles, local, excluded foundation.Hash, wanted int, nowMillis uint64, policy peerSelectionPolicy) []ShortBuildHop {
+func selectDiverseHopsWithExcluded(table *controlplanenetdb.Table, descs []controlplanenetdb.PeerDescriptor, profiles *PeerProfiles, local, excluded foundation.Hash, wanted int, nowMillis uint64, policy peerSelectionPolicy, specs []candidateCollectionSpec) []ShortBuildHop {
 	selectionKeys := newJavaPeerSelectionKeys(policy.selectionKey)
 	candBuf := hopCandidateSlicePool.Get().(*hopCandidateSlice)
 	defer func() {
@@ -646,11 +672,6 @@ func selectDiverseHopsWithExcluded(table *controlplanenetdb.Table, descs []contr
 		hopCandidateSlicePool.Put(candBuf)
 	}()
 
-	type candidateCollectionSpec struct {
-		allowFloodfill   bool
-		allowReseedFresh bool
-		ignoreCooldown   bool
-	}
 	collectCandidates := func(spec candidateCollectionSpec) []hopCandidate {
 		candidates := candBuf.items[:0]
 		for i := range descs {
@@ -750,20 +771,11 @@ func selectDiverseHopsWithExcluded(table *controlplanenetdb.Table, descs []contr
 		}
 		return selected, activePolicy
 	}
-	fallbackSpecs := [4]candidateCollectionSpec{
-		{},
-		{allowFloodfill: true},
-		{allowFloodfill: true, allowReseedFresh: policy.exploratory},
-		{allowFloodfill: true, allowReseedFresh: policy.exploratory, ignoreCooldown: true},
-	}
 	var (
 		selected     []hopCandidate
 		activePolicy peerSelectionPolicy
 	)
-	for index, spec := range fallbackSpecs {
-		if index == 2 && !policy.exploratory {
-			continue
-		}
+	for _, spec := range specs {
 		selected, activePolicy = selectFromSpec(spec)
 		if len(selected) == wanted {
 			break

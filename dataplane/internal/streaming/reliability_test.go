@@ -84,4 +84,13 @@ func TestCongestionWindowSlowStartAvoidanceAndLoss(t *testing.T) {
 	if got, minWant := steady.RTO(), 62*time.Millisecond; got < minWant {
 		t.Fatalf("steady-state 50ms RTO = %v, want >= %v to avoid spurious timeouts", got, minWant)
 	}
+
+	// Dedicated wide-margin RTO must absorb a single +0.5*SRTT TCP/TLS record stall without spurious RTO.
+	dedicated := NewRTOEstimatorWithOptions(time.Second, 50*time.Millisecond, true)
+	for range 64 {
+		dedicated.Observe(360 * time.Millisecond)
+	}
+	if got, minWant := dedicated.RTO(), 620*time.Millisecond; got < minWant {
+		t.Fatalf("dedicated steady-state 360ms wide-margin RTO = %v, want >= %v", got, minWant)
+	}
 }

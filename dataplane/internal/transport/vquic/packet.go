@@ -115,7 +115,7 @@ func BuildLongHeaderPacket(pktType uint8, dcid, scid, token []byte, pn uint64, p
 		paddedPayload = append(append([]byte(nil), paddedPayload...), make([]byte, minPayloadLen-len(paddedPayload))...)
 	}
 	if minDatagramLen > 0 {
-		estLenField := 2
+		estLenField := VarIntLen(uint64(max(minDatagramLen-len(headerPrefix)-2, 64)))
 		estTotal := len(headerPrefix) + estLenField + defaultPNLenBytes + len(paddedPayload) + AEADTagLen
 		if estTotal < minDatagramLen {
 			extra := minDatagramLen - estTotal
@@ -241,8 +241,18 @@ func BuildShortHeaderPacket(dcid [ConnIDLen]byte, pn uint64, spin bool, payload 
 // 1-RTT Short Header packet directly into dst (zero heap allocations when dst
 // has sufficient capacity). pnLen must be 2 or 4.
 func BuildShortHeaderPacketTo(dst []byte, dcid [ConnIDLen]byte, pn uint64, pnLen int, spin bool, payload []byte, cipher *PacketCipher) ([]byte, error) {
+	return BuildShortHeaderPacketSliceTo(dst, dcid[:], pn, pnLen, spin, payload, cipher)
+}
+
+// BuildShortHeaderPacketSliceTo encodes, encrypts, and header-protects one RFC
+// 9000 1-RTT Short Header packet with a variable-length (0..20 byte) DCID
+// directly into dst (zero heap allocations when dst has sufficient capacity).
+func BuildShortHeaderPacketSliceTo(dst, dcid []byte, pn uint64, pnLen int, spin bool, payload []byte, cipher *PacketCipher) ([]byte, error) {
 	if cipher == nil || cipher.aead == nil {
 		return nil, ErrClosed
+	}
+	if len(dcid) > 20 {
+		return nil, ErrMalformedPacket
 	}
 	if pnLen != 2 && pnLen != 4 {
 		pnLen = defaultPNLenBytes
@@ -256,7 +266,7 @@ func BuildShortHeaderPacketTo(dst []byte, dcid [ConnIDLen]byte, pn uint64, pnLen
 	}
 	minPayloadLen := max(4-pnLen+HeaderSampleBytes-AEADTagLen, 1)
 	plainLen := max(len(payload), minPayloadLen)
-	hdrLen := 1 + ConnIDLen + pnLen
+	hdrLen := 1 + len(dcid) + pnLen
 	total := hdrLen + plainLen + AEADTagLen
 
 	if cap(dst) < total {
@@ -266,8 +276,10 @@ func BuildShortHeaderPacketTo(dst []byte, dcid [ConnIDLen]byte, pn uint64, pnLen
 	}
 
 	dst[0] = firstByte
-	copy(dst[1:1+ConnIDLen], dcid[:])
-	pnOffset := 1 + ConnIDLen
+	if len(dcid) > 0 {
+		copy(dst[1:1+len(dcid)], dcid)
+	}
+	pnOffset := 1 + len(dcid)
 	if pnLen == 2 {
 		binary.BigEndian.PutUint16(dst[pnOffset:pnOffset+2], uint16(pn))
 	} else {
@@ -308,34 +320,57 @@ func OpenShortHeaderPacket(datagram []byte, hpCipher *PacketCipher, selectCipher
 	return OpenShortHeaderPacketInPlace(scratch, hpCipher, selectCipher, largestPN)
 }
 
+// OpenShortHeaderPacketWithDCIDLen removes header protection and decrypts a
+// 1-RTT Short Header packet with dcidLen bytes of Destination Connection ID
+// (0 for Chrome-aligned clients, ConnIDLen for servers/legacy) without mutating
+// datagram.
+func OpenShortHeaderPacketWithDCIDLen(datagram []byte, dcidLen int, hpCipher *PacketCipher, selectCipher func(keyPhase bool) *PacketCipher, largestPN uint64) (pn uint64, keyPhase bool, payload []byte, err error) {
+	scratch := append([]byte(nil), datagram...)
+	return OpenShortHeaderPacketInPlaceWithDCIDLen(scratch, dcidLen, hpCipher, selectCipher, largestPN)
+}
+
 // OpenShortHeaderPacketInPlace removes header protection, reconstructs the full
 // 64-bit packet number, and decrypts the 1-RTT payload IN PLACE inside datagram
 // with zero heap allocations. The returned payload aliases datagram.
 func OpenShortHeaderPacketInPlace(datagram []byte, hpCipher *PacketCipher, selectCipher func(keyPhase bool) *PacketCipher, largestPN uint64) (dcid [ConnIDLen]byte, pn uint64, keyPhase bool, payload []byte, err error) {
-	pnOffset := 1 + ConnIDLen
-	if hpCipher == nil || selectCipher == nil || len(datagram) < pnOffset+4+HeaderSampleBytes {
-		return dcid, 0, false, nil, ErrMalformedPacket
-	}
-	if datagram[0]&0x80 != 0 {
+	if len(datagram) < 1+ConnIDLen+4+HeaderSampleBytes {
 		return dcid, 0, false, nil, ErrMalformedPacket
 	}
 	copy(dcid[:], datagram[1:1+ConnIDLen])
+	pn, keyPhase, payload, err = OpenShortHeaderPacketInPlaceWithDCIDLen(datagram, ConnIDLen, hpCipher, selectCipher, largestPN)
+	return dcid, pn, keyPhase, payload, err
+}
+
+// OpenShortHeaderPacketInPlaceWithDCIDLen removes header protection and
+// decrypts a 1-RTT Short Header packet with dcidLen bytes of Destination
+// Connection ID IN PLACE inside datagram with zero heap allocations.
+func OpenShortHeaderPacketInPlaceWithDCIDLen(datagram []byte, dcidLen int, hpCipher *PacketCipher, selectCipher func(keyPhase bool) *PacketCipher, largestPN uint64) (pn uint64, keyPhase bool, payload []byte, err error) {
+	if dcidLen < 0 || dcidLen > 20 {
+		return 0, false, nil, ErrMalformedPacket
+	}
+	pnOffset := 1 + dcidLen
+	if hpCipher == nil || selectCipher == nil || len(datagram) < pnOffset+4+HeaderSampleBytes {
+		return 0, false, nil, ErrMalformedPacket
+	}
+	if datagram[0]&0x80 != 0 {
+		return 0, false, nil, ErrMalformedPacket
+	}
 
 	var sample [HeaderSampleBytes]byte
 	copy(sample[:], datagram[pnOffset+4:pnOffset+4+HeaderSampleBytes])
 	mask, err := hpCipher.HeaderMask(sample)
 	if err != nil {
-		return dcid, 0, false, nil, err
+		return 0, false, nil, err
 	}
 	firstByte := datagram[0] ^ (mask[0] & 0x1f)
 	if firstByte&0x40 == 0 {
-		return dcid, 0, false, nil, ErrMalformedPacket
+		return 0, false, nil, ErrMalformedPacket
 	}
 	keyPhase = firstByte&0x04 != 0
 	actualPNLen := int(firstByte&0x03) + 1
 	hdrLen := pnOffset + actualPNLen
 	if hdrLen+AEADTagLen > len(datagram) {
-		return dcid, 0, false, nil, ErrMalformedPacket
+		return 0, false, nil, ErrMalformedPacket
 	}
 
 	// Write unmasked AAD directly into datagram[:hdrLen] (safe because datagram
@@ -350,14 +385,14 @@ func OpenShortHeaderPacketInPlace(datagram []byte, hpCipher *PacketCipher, selec
 	pn = decodePacketNumber(largestPN, truncated, actualPNLen*8)
 	pktCipher := selectCipher(keyPhase)
 	if pktCipher == nil {
-		return dcid, 0, false, nil, ErrDecryptFailed
+		return 0, false, nil, ErrDecryptFailed
 	}
 	ct := datagram[hdrLen:]
 	opened, err := pktCipher.OpenPayload(ct[:0], pn, datagram[:hdrLen], ct)
 	if err != nil {
-		return dcid, 0, false, nil, err
+		return 0, false, nil, err
 	}
-	return dcid, pn, keyPhase, opened, nil
+	return pn, keyPhase, opened, nil
 }
 
 // decodePacketNumber implements RFC 9000 Appendix A.3 packet number reconstruction.
@@ -376,6 +411,12 @@ func decodePacketNumber(largestPN, truncated uint64, pnBits int) uint64 {
 	return candidate
 }
 
+// CryptoFrame represents one RFC 9000 Section 19.6 CRYPTO frame slice.
+type CryptoFrame struct {
+	Offset uint64
+	Data   []byte
+}
+
 // AppendCryptoFrame appends an RFC 9000 Section 19.6 CRYPTO frame.
 func AppendCryptoFrame(dst []byte, offset uint64, data []byte) []byte {
 	dst = append(dst, FrameCrypto)
@@ -384,9 +425,11 @@ func AppendCryptoFrame(dst []byte, offset uint64, data []byte) []byte {
 	return append(dst, data...)
 }
 
-// ExtractCryptoData parses all CRYPTO frames from a decrypted Initial/Handshake payload.
-func ExtractCryptoData(payload []byte) ([]byte, error) {
-	var out []byte
+// ExtractCryptoFrames parses all CRYPTO frames from a decrypted Initial or
+// Handshake payload without requiring offsets to start at zero, allowing
+// multi-packet Initial ClientHello reassembly.
+func ExtractCryptoFrames(payload []byte) ([]CryptoFrame, error) {
+	var frames []CryptoFrame
 	for len(payload) > 0 {
 		ft := payload[0]
 		payload = payload[1:]
@@ -401,7 +444,7 @@ func ExtractCryptoData(payload []byte) ([]byte, error) {
 			payload = payload[n:]
 		case FrameCrypto:
 			offset, n1, err := ReadVarInt(payload)
-			if err != nil || offset != uint64(len(out)) {
+			if err != nil {
 				return nil, ErrMalformedPacket
 			}
 			payload = payload[n1:]
@@ -410,11 +453,28 @@ func ExtractCryptoData(payload []byte) ([]byte, error) {
 				return nil, ErrMalformedPacket
 			}
 			payload = payload[n2:]
-			out = append(out, payload[:length]...)
+			frames = append(frames, CryptoFrame{Offset: offset, Data: payload[:length]})
 			payload = payload[length:]
 		default:
 			return nil, ErrMalformedPacket
 		}
+	}
+	return frames, nil
+}
+
+// ExtractCryptoData parses all contiguous offset-0 CRYPTO frames from a
+// decrypted Initial/Handshake payload.
+func ExtractCryptoData(payload []byte) ([]byte, error) {
+	frames, err := ExtractCryptoFrames(payload)
+	if err != nil {
+		return nil, err
+	}
+	var out []byte
+	for _, f := range frames {
+		if f.Offset != uint64(len(out)) {
+			return nil, ErrMalformedPacket
+		}
+		out = append(out, f.Data...)
 	}
 	return out, nil
 }

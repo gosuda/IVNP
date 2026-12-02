@@ -396,11 +396,11 @@ func TestTLS13ClientHelloServerHelloCertAndKeySchedule(t *testing.T) {
 	if !parsedVTLS.SupportsAES128GCM || !parsedVTLS.SupportsChaCha20 || !parsedVQUIC.SupportsAES128GCM || !parsedVQUIC.SupportsChaCha20 {
 		t.Fatalf("Chrome ClientHello missing expected TLS 1.3 cipher suites: vtls=%+v vquic=%+v", parsedVTLS, parsedVQUIC)
 	}
-	if len(chVTLS) < 512 {
-		t.Fatalf("Chrome TCP ClientHello len = %d, want >= 512 (F5 padding applied)", len(chVTLS))
+	if len(chVTLS) < 1800 {
+		t.Fatalf("Chrome 158 TCP ClientHello len = %d, want >= 1800 (with X25519MLKEM768 + ECH + TrustAnchors)", len(chVTLS))
 	}
-	if len(chVQUIC) > 900 {
-		t.Fatalf("Chrome QUIC ClientHello len = %d, want compact <= 900B to fit inside 1200B QUIC Initial", len(chVQUIC))
+	if len(chVQUIC) < 1800 || len(chVQUIC) > 2200 {
+		t.Fatalf("Chrome 158 QUIC ClientHello len = %d, want [1800..2200] (2-packet 1250B Initial)", len(chVQUIC))
 	}
 	// Verify per-connection random GREASE + extension permutation produce distinct ClientHello encodings.
 	chVTLS2, err := BuildClientHello(ClientHelloParams{
