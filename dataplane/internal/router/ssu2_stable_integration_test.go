@@ -3,6 +3,7 @@
 package router
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdh"
 	"net"
@@ -111,8 +112,10 @@ func TestStableRouterSSU2Interop(t *testing.T) {
 	if err = manager.Start(ctx, TransportBindings{
 		SSU2: connection, LocalInfo: local, Clock: WallClock{},
 		HandleI2NPContext: func(_ context.Context, source foundation.Hash, message foundation.I2NPMessage, _ uint64, _ bool) error {
+			cloned := message
+			cloned.Payload = bytes.Clone(message.Payload)
 			select {
-			case received <- stableSSU2Reply{source: source, message: message}:
+			case received <- stableSSU2Reply{source: source, message: cloned}:
 			default:
 			}
 			return nil
