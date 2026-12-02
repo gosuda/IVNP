@@ -44,31 +44,55 @@ docker network create \
   --gateway "$gateway_ip" \
   "$network_name" >/dev/null
 
-i2pd_args=(
-  --datadir=/home/i2pd/data
-  "--netid=${net_id}"
-  --floodfill=true
-  --bandwidth=X
-  --ipv4=true
-  --ipv6=false
-  --nat=false
-  "--host=${i2pd_ip}"
-  --port=17001
-  --ntcp2.enabled=true
-  --ntcp2.published=true
-  --ntcp2.port=17001
-  --ssu2.enabled=true
-  --ssu2.published=true
-  --ssu2.port=17001
-  --reseed.threshold=0
-  --sam.enabled=true
-  "--sam.address=${i2pd_ip}"
-  "--sam.port=${sam_port}"
-  --http.enabled=true
-  "--http.address=${i2pd_ip}"
-  --http.port=17070
-  --loglevel=warn
-)
+cat >"${data_dir}/i2pd.conf" <<EOF
+log = stdout
+loglevel = warn
+daemon = false
+netid = ${net_id}
+ipv4 = true
+ipv6 = false
+nat = false
+host = ${i2pd_ip}
+address4 = ${i2pd_ip}
+port = 17001
+bandwidth = X
+share = 100
+floodfill = true
+
+[ntcp2]
+enabled = true
+published = true
+port = 17001
+
+[ssu2]
+enabled = true
+published = true
+port = 17001
+
+[reseed]
+threshold = 0
+verify = false
+
+[upnp]
+enabled = false
+
+[http]
+enabled = true
+address = ${i2pd_ip}
+port = 17070
+
+[httpproxy]
+enabled = false
+
+[socksproxy]
+enabled = false
+
+[sam]
+enabled = true
+address = ${i2pd_ip}
+port = ${sam_port}
+EOF
+chmod 0644 -- "${data_dir}/i2pd.conf"
 
 # Clear DEFAULT_ARGS so the image entrypoint does not pass a duplicate --datadir flag.
 docker run -d \
@@ -78,7 +102,8 @@ docker run -d \
   -e DEFAULT_ARGS= \
   -v "${data_dir}:/home/i2pd/data" \
   "$i2pd_image" \
-  "${i2pd_args[@]}" >/dev/null
+  --conf=/home/i2pd/data/i2pd.conf \
+  --datadir=/home/i2pd/data >/dev/null
 
 sam_ready() {
   if command -v timeout >/dev/null 2>&1; then
