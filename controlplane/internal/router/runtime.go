@@ -1,6 +1,7 @@
 package router
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -14,6 +15,7 @@ import (
 	controlplanetunnel "gosuda.org/ivnp/controlplane/internal/tunnel"
 	"gosuda.org/ivnp/dataplane"
 	"gosuda.org/ivnp/foundation"
+	"gosuda.org/ivnp/internal/parallelism"
 )
 
 var (
@@ -30,9 +32,16 @@ var (
 )
 
 const (
-	reseedBootstrapMinimum = 150
-	reseedMaxJitterPrime   = 313 * time.Second // prime jitter ceiling (~5m13s)
+	reseedBootstrapMinimum    = 150
+	reseedMaxJitterPrime      = 313 * time.Second // prime jitter ceiling (~5m13s)
+	transitBuildQueueCapacity = 64
+	transitBuildMinWorkers    = 8
 )
+
+type transitBuildJob struct {
+	source  controlplanetunnel.BuildSource
+	message foundation.I2NPMessage
+}
 
 // Prime-second cooldown steps used after a successful reseed when the routing
 // table still has fewer than reseedBootstrapMinimum usable peers (for example
@@ -241,9 +250,11 @@ type Status struct {
 //
 // Lock order: startMu -> {mu, reseedMu}.
 type Router struct {
-	cfg     Config
-	deps    Dependencies
-	control *ControlDispatcher
+	cfg                 Config
+	deps                Dependencies
+	control             *ControlDispatcher
+	transitBuilds       chan transitBuildJob
+	transitBuildTimeout time.Duration
 	// +checklocks:mu
 	ctx context.Context
 	// +checklocks:mu
@@ -343,7 +354,9 @@ func New(cfg Config, deps Dependencies) (*Router, error) {
 		deps.Service.SetTunnelDataSink(deps.Tunnels.Handle)
 		deps.Service.SetTunnelGatewaySink(deps.Tunnels.HandleGateway)
 	}
+	r := &Router{cfg: cfg, deps: deps, state: StateNew, done: make(chan struct{})}
 	if deps.BuildManager != nil {
+		r.transitBuilds = make(chan transitBuildJob, transitBuildQueueCapacity)
 		handleReply := func(message foundation.I2NPMessage) error {
 			err := deps.BuildManager.HandleReply(message)
 			if !errors.Is(err, controlplanetunnel.ErrBuildPending) {
@@ -354,17 +367,23 @@ func New(cfg Config, deps Dependencies) (*Router, error) {
 			}
 			return controlplanetunnel.ErrBuildPending
 		}
-		controlSinks.TunnelBuild = func(ctx context.Context, source dataplane.RouterI2NPSource, _ foundation.I2NPBuildRecords, message foundation.I2NPMessage) error {
+		controlSinks.TunnelBuild = func(_ context.Context, source dataplane.RouterI2NPSource, _ foundation.I2NPBuildRecords, message foundation.I2NPMessage) error {
 			if message.Header.Type == foundation.I2NPVariableTunnelBuildReply {
 				return handleReply(message)
 			}
-			if message.Header.Type == foundation.I2NPShortTunnelBuild && deps.ClientBuildReplies != nil {
-				err := deps.ClientBuildReplies.HandleInboundReply(message)
+			if message.Header.Type == foundation.I2NPShortTunnelBuild {
+				if deps.ClientBuildReplies != nil {
+					err := deps.ClientBuildReplies.HandleInboundReply(message)
+					if !errors.Is(err, controlplanetunnel.ErrBuildPending) {
+						return err
+					}
+				}
+				err := deps.BuildManager.HandleInboundReply(message)
 				if !errors.Is(err, controlplanetunnel.ErrBuildPending) {
 					return err
 				}
 			}
-			return deps.BuildManager.HandleBuildContext(ctx, controlplanetunnel.BuildSource{Router: source.Peer, Direct: source.Direct}, message)
+			return r.enqueueTransitBuild(controlplanetunnel.BuildSource{Router: source.Peer, Direct: source.Direct}, message)
 		}
 		controlSinks.OutboundTunnelBuildReply = handleReply
 	}
@@ -421,8 +440,10 @@ func New(cfg Config, deps Dependencies) (*Router, error) {
 	if err != nil {
 		return nil, err
 	}
+	r.control = control
+	r.transitBuildTimeout = control.handlerTimeout
 	deps.Service.SetControlIngress(control)
-	return &Router{cfg: cfg, deps: deps, control: control, state: StateNew, done: make(chan struct{})}, nil
+	return r, nil
 }
 
 func (r *Router) wipeRouteCredentials() {
@@ -642,6 +663,22 @@ func (r *Router) Start(parent context.Context) error {
 			r.stop(err, false)
 			<-r.done
 			return err
+		}
+	}
+
+	if r.transitBuilds != nil {
+		workers := max(parallelism.Workers(transitBuildQueueCapacity), transitBuildMinWorkers)
+		r.mu.Lock()
+		if r.state != StateStarting {
+			r.mu.Unlock()
+			r.stop(net.ErrClosed, false)
+			<-r.done
+			return net.ErrClosed
+		}
+		r.wg.Add(workers)
+		r.mu.Unlock()
+		for range workers {
+			go r.transitBuildWorker(ctx)
 		}
 	}
 
@@ -1026,6 +1063,56 @@ func (r *Router) Wait() error {
 	err := r.err
 	r.mu.Unlock()
 	return err
+}
+
+func (r *Router) enqueueTransitBuild(source controlplanetunnel.BuildSource, message foundation.I2NPMessage) error {
+	if !source.Direct || source.Router == (foundation.Hash{}) {
+		return controlplanetunnel.ErrBuildRejected
+	}
+	if message.Header.Type != foundation.I2NPShortTunnelBuild && message.Header.Type != foundation.I2NPVariableTunnelBuild {
+		return controlplanetunnel.ErrBuildConfig
+	}
+	owned := bytes.Clone(message.Payload)
+	message.Payload = owned
+	select {
+	case r.transitBuilds <- transitBuildJob{source: source, message: message}:
+		return nil
+	default:
+		clear(owned)
+		return dataplane.RouterErrControlOverloaded
+	}
+}
+
+func (r *Router) transitBuildWorker(ctx context.Context) {
+	defer r.wg.Done()
+	for {
+		select {
+		case <-ctx.Done():
+			r.drainTransitBuilds()
+			return
+		case job := <-r.transitBuilds:
+			if ctx.Err() != nil {
+				clear(job.message.Payload)
+				r.drainTransitBuilds()
+				return
+			}
+			jobCtx, cancel := context.WithTimeout(ctx, r.transitBuildTimeout)
+			_ = r.deps.BuildManager.HandleBuildContext(jobCtx, job.source, job.message)
+			cancel()
+			clear(job.message.Payload)
+		}
+	}
+}
+
+func (r *Router) drainTransitBuilds() {
+	for {
+		select {
+		case job := <-r.transitBuilds:
+			clear(job.message.Payload)
+		default:
+			return
+		}
+	}
 }
 
 // WaitControl orders route preparation after already-admitted control work.

@@ -89,6 +89,7 @@ type PairedPoolMaintainer struct {
 	ctx              context.Context
 	cancel           context.CancelFunc
 	pairIndex        atomic.Uint64
+	replyIndex       atomic.Uint64
 	// attempts joins build attempts that outlive the pass that started them.
 	attempts sync.WaitGroup
 	// +checklocks:lifecycleMu
@@ -289,8 +290,12 @@ func (m *PairedPoolMaintainer) maintainActive(ctx context.Context, hooks []Maint
 				_, err = m.builder.StartInbound(runCtx, build)
 			}
 		} else {
+			replyRoute := ReplyRoute{Gateway: inbound.Gateway, TunnelID: inbound.GatewayTunnelID}
+			if selected, ok := m.selectReplyRoute(now); ok {
+				replyRoute = selected
+			}
 			m.outboundSourceMu.Lock()
-			build, sourceErr := m.outboundSource.NextOutboundForReply(runCtx, now, ReplyRoute{Gateway: inbound.Gateway, TunnelID: inbound.GatewayTunnelID})
+			build, sourceErr := m.outboundSource.NextOutboundForReply(runCtx, now, replyRoute)
 			m.outboundSourceMu.Unlock()
 			err = sourceErr
 			if err == nil {
@@ -337,6 +342,21 @@ func (m *PairedPoolMaintainer) maintainActive(ctx context.Context, hooks []Maint
 		}
 	}
 	return started, resultErr
+}
+
+func (m *PairedPoolMaintainer) selectReplyRoute(now uint64) (ReplyRoute, bool) {
+	inbounds := m.pool.PublishableInbound(now)
+	if len(inbounds) == 0 {
+		return ReplyRoute{}, false
+	}
+	idx := m.replyIndex.Add(1) - 1
+	for attempt := range inbounds {
+		cand := inbounds[(idx+uint64(attempt))%uint64(len(inbounds))]
+		if cand.Expires > now && cand.Gateway != (foundation.Hash{}) && cand.GatewayTunnelID != 0 {
+			return ReplyRoute{Gateway: cand.Gateway, TunnelID: cand.GatewayTunnelID}, true
+		}
+	}
+	return ReplyRoute{}, false
 }
 
 // Close cancels an active transition, rejects future maintenance, and waits

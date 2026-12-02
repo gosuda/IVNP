@@ -2,6 +2,8 @@ package router
 
 import (
 	"context"
+	"crypto/ecdh"
+	"crypto/rand"
 	"errors"
 	"net"
 	"net/netip"
@@ -13,6 +15,7 @@ import (
 
 	controlplanenetdb "gosuda.org/ivnp/controlplane/internal/netdb"
 	controlplanereseed "gosuda.org/ivnp/controlplane/internal/reseed"
+	controlplanetunnel "gosuda.org/ivnp/controlplane/internal/tunnel"
 	"gosuda.org/ivnp/dataplane"
 	"gosuda.org/ivnp/foundation"
 	"gosuda.org/ivnp/interfaces/stream"
@@ -1135,6 +1138,158 @@ func TestRouterCloseInterruptsBlockedStart(t *testing.T) {
 		}
 		if err := <-startErr; !errors.Is(err, context.Canceled) && !errors.Is(err, net.ErrClosed) {
 			t.Fatalf("blocked Start() error = %v, want context.Canceled or net.ErrClosed", err)
+		}
+	})
+}
+
+type blockingTransitSender struct {
+	entered chan foundation.Hash
+	exited  chan struct{}
+	once    sync.Once
+}
+
+func (s *blockingTransitSender) Send(ctx context.Context, peer foundation.Hash, _ foundation.I2NPMessage) error {
+	s.once.Do(func() { s.entered <- peer })
+	<-ctx.Done()
+	close(s.exited)
+	return ctx.Err()
+}
+
+type captureTransitSender struct {
+	sent chan foundation.I2NPMessage
+}
+
+func (s *captureTransitSender) Send(_ context.Context, _ foundation.Hash, msg foundation.I2NPMessage) error {
+	copyMsg := msg
+	copyMsg.Payload = append([]byte(nil), msg.Payload...)
+	s.sent <- copyMsg
+	return nil
+}
+
+func TestRouterOffloadsTransitBuildsWithoutBlockingControlQueue(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const now = uint64(1_700_000_000_000)
+		localHash := foundation.Hash{1}
+		deadNext := foundation.Hash{2}
+		sourcePeer := foundation.Hash{3}
+		staticKey, err := ecdh.X25519().GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var staticPub [32]byte
+		copy(staticPub[:], staticKey.PublicKey().Bytes())
+
+		// Build one valid 2-hop ShortTunnelBuild where hop 0 is localHash and hop 1 is deadNext.
+		creatorCapture := &captureTransitSender{sent: make(chan foundation.I2NPMessage, 1)}
+		creatorRuntime := dataplane.TunnelNewRuntime(dataplane.TunnelRuntimeConfig{Now: func() uint64 { return now }})
+		creatorManager, err := controlplanetunnel.NewBuildManager(controlplanetunnel.BuildManagerConfig{
+			Runtime: creatorRuntime, Sender: creatorCapture,
+			ReplyKeys:   dataplane.GarlicNewReplyKeyRegistry(8),
+			LocalRouter: sourcePeer, Now: func() uint64 { return now },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(creatorManager.ReleaseSensitive)
+		nextKey, err := ecdh.X25519().GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var nextPub [32]byte
+		copy(nextPub[:], nextKey.PublicKey().Bytes())
+		if _, err = creatorManager.StartOutbound(t.Context(), controlplanetunnel.OutboundBuild{
+			CircuitID: 100,
+			Hops: []controlplanetunnel.ShortBuildHop{
+				{Router: localHash, StaticKey: staticPub, ReceiveTunnelID: 201},
+				{Router: deadNext, StaticKey: nextPub, ReceiveTunnelID: 202},
+			},
+			ReplyRouter: sourcePeer, ReplyTunnelID: 301, ExpiresAt: now + 600_000,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		transitMsg := <-creatorCapture.sent
+
+		// Wire Router with a transit BuildManager whose next-hop sender blocks until canceled.
+		blockingSender := &blockingTransitSender{
+			entered: make(chan foundation.Hash, 1),
+			exited:  make(chan struct{}),
+		}
+		transitRuntime := dataplane.TunnelNewRuntime(dataplane.TunnelRuntimeConfig{Now: func() uint64 { return now }})
+		transitManager, err := controlplanetunnel.NewBuildManager(controlplanetunnel.BuildManagerConfig{
+			Runtime: transitRuntime, Sender: blockingSender,
+			ReplyKeys:     dataplane.GarlicNewReplyKeyRegistry(8),
+			LocalRouter:   localHash,
+			StaticPrivate: staticKey.Bytes(),
+			Now:           func() uint64 { return now },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(transitManager.ReleaseSensitive)
+
+		log := new(eventLog)
+		transport := newFakeTransport(log)
+		statusReceived := make(chan uint32, 1)
+		rt, err := New(Config{}, Dependencies{
+			Database:     controlplanenetdb.NewDatabase(localHash, 4),
+			LocalInfo:    &fakeLocalInfo{log: log},
+			Transport:    transport,
+			Sockets:      &fakeSockets{log: log},
+			Addresses:    &fakeAddresses{log: log},
+			Clock:        dataplane.RouterWallClock{},
+			BuildManager: transitManager,
+			ControlSinks: ControlSinks{
+				DeliveryStatus: func(status foundation.I2NPDeliveryStatusMessage) error {
+					statusReceived <- status.MessageID
+					return nil
+				},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = rt.Start(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			if closeErr := rt.Close(); closeErr != nil {
+				t.Error(closeErr)
+			}
+		}()
+
+		// Deliver transit build targeting deadNext; worker blocks in blockingSender.Send.
+		if err = transport.bindings.HandleI2NPContext(t.Context(), sourcePeer, transitMsg, now, false); err != nil {
+			t.Fatal(err)
+		}
+		if gotPeer := <-blockingSender.entered; gotPeer != deadNext {
+			t.Fatalf("transit forward target = %x, want %x", gotPeer, deadNext)
+		}
+
+		// Subsequent control messages MUST still be processed immediately while transit send is blocked.
+		statusPayload := make([]byte, 12)
+		statusPayload[3] = 42
+		statusMsg := foundation.I2NPMessage{
+			Header:  foundation.I2NPHeader{Type: foundation.I2NPDeliveryStatus, ID: 77, Expiration: now + 60_000},
+			Payload: statusPayload,
+		}
+		if err = transport.bindings.HandleI2NP(statusMsg, now, false); err != nil {
+			t.Fatal(err)
+		}
+		if gotID := <-statusReceived; gotID != 42 {
+			t.Fatalf("DeliveryStatus ID = %d, want 42", gotID)
+		}
+		if err = rt.WaitControl(t.Context()); err != nil {
+			t.Fatalf("WaitControl blocked on transit build worker: %v", err)
+		}
+
+		// Closing Router cancels and joins the blocked transit build worker cleanly.
+		if err = rt.Close(); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-blockingSender.exited:
+		default:
+			t.Fatal("Router.Close returned before blocked transit build worker exited")
 		}
 	})
 }

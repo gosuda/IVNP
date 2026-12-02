@@ -56,6 +56,11 @@ const (
 	transitSweepInterval = 1_000
 	// defaultMaxParticipating bounds concurrently installed transit tunnels.
 	defaultMaxParticipating = 2_048
+	// replyTunnelTimeoutThreshold is the number of consecutive outbound build
+	// timeouts on a remote reply tunnel (without an intervening reply) before
+	// that relayed inbound reply tunnel is retired and replaced.
+	replyTunnelTimeoutThreshold = 3
+	maxTrackedReplyTimeouts     = 64
 )
 
 var (
@@ -284,6 +289,8 @@ type BuildManager struct {
 	transitSources map[foundation.Hash]int
 	// +checklocks:mu
 	participating map[uint32]uint64
+	// +checklocks:mu
+	replyTimeouts map[uint32]uint8
 
 	maxPending       int
 	maxParticipating int
@@ -414,11 +421,12 @@ func releasePendingInbound(p *pendingInboundBuild) {
 }
 
 type expiredBuildSummary struct {
-	replyID       uint32
-	replyRouter   foundation.Hash
-	replyTunnelID uint32
-	hopCount      uint8
-	hops          [foundation.I2NPMaxVariableBuildRecords]foundation.Hash
+	replyID           uint32
+	replyRouter       foundation.Hash
+	replyTunnelID     uint32
+	hopCount          uint8
+	hops              [foundation.I2NPMaxVariableBuildRecords]foundation.Hash
+	retireReplyTunnel bool
 }
 
 func summarizeShortHops(hops []ShortBuildHop) (uint8, [foundation.I2NPMaxVariableBuildRecords]foundation.Hash) {
@@ -563,6 +571,7 @@ func NewBuildManager(config BuildManagerConfig) (*BuildManager, error) {
 		ctx: lifecycle, cancel: cancel,
 		creatorBudget: config.CreatorBudget, creators: make(map[*creatorAttempt]struct{}), claims: make(map[*creatorClaim]struct{}),
 		stats: config.Stats, transitSources: make(map[foundation.Hash]int), participating: make(map[uint32]uint64),
+		replyTimeouts:       make(map[uint32]uint8),
 		maxParticipating:    config.MaxParticipating,
 		dropRejectedTransit: config.DropRejectedTransit,
 	}
@@ -642,6 +651,7 @@ func (m *BuildManager) ReleaseSensitive() {
 	clear(m.transitRecords)
 	clear(m.transitSources)
 	clear(m.participating)
+	clear(m.replyTimeouts)
 	m.staticPrivateKey = nil
 	if m.staticKey != nil {
 		m.staticKey.ReleaseSensitive()
@@ -1624,6 +1634,9 @@ func (m *BuildManager) handleTransit(ctx context.Context, source BuildSource, me
 		reply := foundation.I2NPMessage{Header: foundation.I2NPHeader{Type: foundation.I2NPOutboundTunnelBuildReply, ID: request.NextMessageID, Expiration: saturatingDeadline(now, nextHopSendTimeout)}, Payload: message.Payload}
 		key := dataplane.GarlicReplyKey{Key: keys.GarlicKey, Tag: keys.GarlicTag, ExpiresAt: saturatingDeadline(now, nextHopSendTimeout)}
 		if err = m.replySender.SendBuildReply(ctx, request.NextRouter, request.NextTunnelID, key, reply); err != nil {
+			if m.profiles != nil && request.NextRouter != m.local && !errors.Is(err, context.Canceled) {
+				m.profiles.RecordTransportFailure(request.NextRouter, m.now())
+			}
 			return err
 		}
 		if !accept {
@@ -1633,6 +1646,9 @@ func (m *BuildManager) handleTransit(ctx context.Context, source BuildSource, me
 	}
 	forward := foundation.I2NPMessage{Header: foundation.I2NPHeader{Type: foundation.I2NPShortTunnelBuild, ID: request.NextMessageID, Expiration: saturatingDeadline(now, nextHopSendTimeout)}, Payload: message.Payload}
 	if err = m.sender.Send(ctx, request.NextRouter, forward); err != nil {
+		if m.profiles != nil && request.NextRouter != m.local && !errors.Is(err, context.Canceled) {
+			m.profiles.RecordTransportFailure(request.NextRouter, m.now())
+		}
 		return err
 	}
 	if !accept {
@@ -1921,6 +1937,9 @@ func (m *BuildManager) HandleReply(message foundation.I2NPMessage) error {
 	if err = OpenShortBuildReplies(records.Records, pending.keys, pending.positions, replies); err != nil {
 		return err
 	}
+	if pending.build.ReplyTunnelID != 0 {
+		m.clearReplyTimeouts(pending.build.ReplyTunnelID)
+	}
 	for hop := range pending.keys {
 		if replies[(hop+1)*ShortBuildReplyPlainSize-1] != 0 {
 			m.recordBuildPeer(pending.build.Hops[hop].Router, false, 0, now)
@@ -2022,6 +2041,18 @@ func (m *BuildManager) expire(nowMillis uint64, fromTimer bool, firedGen uint64)
 				replyTunnelID: pending.build.ReplyTunnelID,
 				hopCount:      hopCount,
 				hops:          hops,
+			}
+			if pending.build.ReplyTunnelID != 0 && pending.build.ReplyRouter != (foundation.Hash{}) && pending.build.ReplyRouter != m.local {
+				if len(m.replyTimeouts) >= maxTrackedReplyTimeouts {
+					clear(m.replyTimeouts)
+				}
+				count := m.replyTimeouts[pending.build.ReplyTunnelID] + 1
+				if count >= replyTunnelTimeoutThreshold {
+					delete(m.replyTimeouts, pending.build.ReplyTunnelID)
+					summary.retireReplyTunnel = true
+				} else {
+					m.replyTimeouts[pending.build.ReplyTunnelID] = count
+				}
 			}
 			graceDeadline := saturatingDeadline(pending.deadline, buildReplyGracePeriod)
 			pending.deadline = graceDeadline
@@ -2131,6 +2162,9 @@ func (m *BuildManager) finishExpiredBuilds(expiredOutbound, expiredInbound, expi
 		for _, peer := range summary.hops[:summary.hopCount] {
 			m.recordBuildPeer(peer, false, 0, nowMillis)
 		}
+		if summary.retireReplyTunnel {
+			m.retireUnresponsiveReplyTunnel(summary.replyRouter, summary.replyTunnelID, nowMillis)
+		}
 	}
 	for _, summary := range expiredInbound {
 		for _, peer := range summary.hops[:summary.hopCount] {
@@ -2153,6 +2187,38 @@ func (m *BuildManager) finishExpiredBuilds(expiredOutbound, expiredInbound, expi
 		m.scheduleBuildRetry()
 	}
 	return expiredCount
+}
+
+// +checklocksexclude:m.mu
+func (m *BuildManager) clearReplyTimeouts(replyTunnelID uint32) {
+	m.mu.Lock()
+	delete(m.replyTimeouts, replyTunnelID)
+	m.mu.Unlock()
+}
+
+func (m *BuildManager) retireUnresponsiveReplyTunnel(replyRouter foundation.Hash, replyTunnelID uint32, nowMillis uint64) {
+	if m.pool == nil || replyRouter == (foundation.Hash{}) || replyRouter == m.local || replyTunnelID == 0 {
+		return
+	}
+	entry, ok := m.pool.FindInboundByGateway(replyRouter, replyTunnelID, nowMillis)
+	if !ok || entry.HopCount == 0 || entry.Gateway == m.local {
+		return
+	}
+	if !m.pool.Remove(entry) {
+		return
+	}
+	m.runtime.RemoveCircuit(entry.Circuit)
+	if m.profiles != nil {
+		for _, hop := range entry.Hops[:entry.HopCount] {
+			if hop != (foundation.Hash{}) {
+				m.profiles.Record(hop, Observation{Kind: DeliveryObservation, Success: false, AtMillis: nowMillis})
+			}
+		}
+	}
+	if m.logger != nil {
+		ownerKind, owner := m.logOwner()
+		m.logger.Warn("retired unresponsive inbound reply tunnel", "owner_kind", ownerKind, "owner", owner, "tunnel_id", entry.ID, "reply_router", foundation.EncodeI2PBase64(entry.Gateway[:]), "reply_tunnel_id", entry.GatewayTunnelID)
+	}
 }
 
 // Pending counts creators preparing requests or awaiting replies, excluding grace.

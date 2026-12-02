@@ -494,3 +494,68 @@ func TestPairedMaintainerBootstrapSpeculativeOverProvisioningWithStats(t *testin
 		t.Fatalf("speculative bootstrap started=%d err=%v, want 4 nil", started, err)
 	}
 }
+
+func TestPairedMaintainerRotatesOutboundReplyRoutes(t *testing.T) {
+	const now = uint64(1_700_000_000_000)
+	sender := new(buildCaptureSender)
+	runtime := dataplane.TunnelNewRuntime(dataplane.TunnelRuntimeConfig{Sender: sender, Now: func() uint64 { return now }})
+	pool := NewPool(8)
+	for index, gw := range []struct {
+		id     uint32
+		router foundation.Hash
+		tid    uint32
+	}{
+		{id: 11, router: foundation.Hash{11}, tid: 101},
+		{id: 12, router: foundation.Hash{12}, tid: 202},
+	} {
+		token, err := runtime.RegisterInbound(dataplane.TunnelInboundCircuit{
+			ID: gw.id, Endpoint: dataplane.TunnelNewEndpoint(1, 1), ExpiresAt: now + 600_000 - uint64(index)*1_000,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = pool.Add(Entry{
+			Circuit: token, ID: gw.id, Direction: Inbound, Expires: now + 600_000 - uint64(index)*1_000,
+			Gateway: gw.router, GatewayTunnelID: gw.tid, HopCount: 1,
+		}, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	outboundSource := &pairedOutboundSource{builds: []OutboundBuild{
+		rotationBuild(t, 201, now+600_000),
+		rotationBuild(t, 202, now+600_000),
+	}}
+	manager, err := NewBuildManager(BuildManagerConfig{
+		Runtime: runtime, Pool: pool, Sender: sender, ReplyKeys: newBuildReplyRegistry(),
+		LocalRouter: foundation.Hash{1}, LocalDelivery: func(foundation.I2NPMessage) error { return nil },
+		Now: func() uint64 { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(manager.ReleaseSensitive)
+
+	maintainer, err := NewPairedPoolMaintainer(PairedPoolMaintainerConfig{
+		Pool: pool, Runtime: runtime, Builder: manager,
+		InboundSource: new(pairedInboundSource), OutboundSource: outboundSource,
+		Now: func() uint64 { return now }, InboundTarget: 2, OutboundTarget: 2,
+		BootstrapParallelLimit: 2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = maintainer.Close() })
+
+	started, err := maintainer.Maintain(t.Context())
+	if err != nil || started != 2 {
+		t.Fatalf("Maintain() = (%d, %v), want (2, nil)", started, err)
+	}
+	seen := make(map[uint32]bool, len(outboundSource.routes))
+	for _, route := range outboundSource.routes {
+		seen[route.TunnelID] = true
+	}
+	if !seen[101] || !seen[202] {
+		t.Fatalf("outbound reply routes = %+v, want both 101 and 202", outboundSource.routes)
+	}
+}

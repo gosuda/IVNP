@@ -1853,3 +1853,82 @@ func TestBuildManagerSharedTimerRecoversFromBackwardClockStepInSynctest(t *testi
 		}
 	})
 }
+
+func TestBuildManagerRetiresUnresponsiveInboundReplyTunnel(t *testing.T) {
+	now := uint64(1_700_000_000_000)
+	local := foundation.Hash{1}
+	deadGateway := foundation.Hash{9}
+	hop, _ := testShortBuildHop(t, "outbound-hop", 555)
+
+	runtime := dataplane.TunnelNewRuntime(dataplane.TunnelRuntimeConfig{Now: func() uint64 { return now }})
+	pool := NewPool(8)
+	profiles := NewPeerProfiles(PeerProfilesConfig{})
+	token, err := runtime.RegisterInbound(dataplane.TunnelInboundCircuit{
+		ID: 300, Endpoint: dataplane.TunnelNewEndpoint(1, 1), ExpiresAt: now + 600_000,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry := Entry{
+		Circuit: token, ID: 300, Direction: Inbound, Expires: now + 600_000,
+		Gateway: deadGateway, GatewayTunnelID: 777, HopCount: 1,
+	}
+	entry.Hops[0] = deadGateway
+	if err = pool.Add(entry, now); err != nil {
+		t.Fatal(err)
+	}
+
+	manager, err := NewBuildManager(BuildManagerConfig{
+		Runtime: runtime, Pool: pool, Sender: buildDiscardSender{}, ReplyKeys: newBuildReplyRegistry(),
+		LocalRouter: local, Profiles: profiles, Now: func() uint64 { return now },
+		Random: &buildXorShiftReader{state: 99},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(manager.ReleaseSensitive)
+
+	// Two consecutive timeouts stay below threshold so transient loss does not retire the reply tunnel.
+	for attempt := range replyTunnelTimeoutThreshold - 1 {
+		if _, err = manager.StartOutbound(t.Context(), OutboundBuild{
+			CircuitID: uint32(400 + attempt), Hops: []ShortBuildHop{hop},
+			ReplyRouter: deadGateway, ReplyTunnelID: 777, ExpiresAt: now + 600_000,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		now += normalBuildRequestTimeout + 1
+		if expired := manager.Expire(now); expired != 1 {
+			t.Fatalf("attempt %d expired = %d, want 1", attempt, expired)
+		}
+		if _, ok := pool.Get(300, now); !ok {
+			t.Fatalf("reply tunnel retired prematurely on timeout %d", attempt+1)
+		}
+	}
+
+	// Clearing replyTimeouts (as HandleReply does upon receiving a reply) resets the streak.
+	manager.clearReplyTimeouts(777)
+
+	// Now drive replyTunnelTimeoutThreshold consecutive timeouts to retire the dead inbound reply tunnel.
+	for attempt := range replyTunnelTimeoutThreshold {
+		if _, err = manager.StartOutbound(t.Context(), OutboundBuild{
+			CircuitID: uint32(500 + attempt), Hops: []ShortBuildHop{hop},
+			ReplyRouter: deadGateway, ReplyTunnelID: 777, ExpiresAt: now + 600_000,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		now += normalBuildRequestTimeout + 1
+		if expired := manager.Expire(now); expired != 1 {
+			t.Fatalf("retire attempt %d expired = %d, want 1", attempt, expired)
+		}
+	}
+
+	if _, ok := pool.Get(300, now); ok {
+		t.Fatal("unresponsive inbound reply tunnel was not retired from pool")
+	}
+	if _, exists := runtime.InspectCircuit(300); exists {
+		t.Fatal("unresponsive inbound reply tunnel circuit was not removed from runtime")
+	}
+	if score := profiles.Score(deadGateway); score >= 0 {
+		t.Fatalf("dead reply gateway score = %d, want < 0 after delivery penalty", score)
+	}
+}

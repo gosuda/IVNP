@@ -309,6 +309,22 @@ func (p *Pool) Get(id uint32, now uint64) (Entry, bool) {
 	return e, ok && e.Expires > now
 }
 
+// FindInboundByGateway returns an unexpired inbound tunnel matching gateway and
+// gatewayTunnelID, if present.
+func (p *Pool) FindInboundByGateway(gateway foundation.Hash, gatewayTunnelID uint32, now uint64) (Entry, bool) {
+	if p == nil || gateway == (foundation.Hash{}) || gatewayTunnelID == 0 {
+		return Entry{}, false
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	for _, entry := range p.tunnels {
+		if entry.Direction == Inbound && entry.Expires > now && entry.Gateway == gateway && entry.GatewayTunnelID == gatewayTunnelID {
+			return entry, true
+		}
+	}
+	return Entry{}, false
+}
+
 // HasOutbound reports whether token identifies a currently selectable outbound
 // tunnel and returns its Entry without locking on the steady-state fast path.
 func (p *Pool) HasOutbound(token dataplane.TunnelCircuitToken, now uint64) (Entry, bool) {
