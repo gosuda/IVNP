@@ -347,7 +347,11 @@ func (p *natMappingPublisher) attemptNATPMPEpoch(ctx context.Context, spec natMa
 	unavailable := p.natPMPUnavailable && p.natPMPUnavailableEpoch == epoch && p.natPMPUnavailableBound == spec.boundAddress && (!hasHint || p.natPMPUnavailableHasHint)
 	p.mu.Unlock()
 	if cachedClient != nil {
-		if mapping, err := p.mapNATPMP(ctx, cachedClient, cachedGateway, cachedPublic, spec, externalPort); err == nil {
+		public := cachedPublic
+		if epoch > 0 {
+			public = p.refreshNATPMPPublic(ctx, cachedClient, cachedPublic)
+		}
+		if mapping, err := p.mapNATPMP(ctx, cachedClient, cachedGateway, public, spec, externalPort); err == nil {
 			return mapping, nil
 		}
 	}
@@ -658,13 +662,22 @@ func (p *natMappingPublisher) maintain(ctx context.Context, spec natMappingSpec,
 			return
 		}
 		for current != nil {
-			renewed, err := p.renew(ctx, current)
+			renewCtx, cancel := context.WithTimeout(ctx, natRequestTimeout)
+			renewed, err := p.renew(renewCtx, current)
+			cancel()
 			if err == nil {
 				old := current
 				current = renewed
 				p.setActive(ctx, renewed)
-				p.logger.Debug("automatic port mapping renewed", "transport", spec.transport, "method", renewed.method, "port", renewed.externalPort, "lease", renewed.lifetime)
-				if old.externalPort != renewed.externalPort || old.method != renewed.method {
+				if old.public != renewed.public || old.externalPort != renewed.externalPort {
+					p.logger.Info("automatic port mapping updated", "transport", spec.transport, "method", renewed.method, "public", renewed.public.String(), "port", renewed.externalPort, "lease", renewed.lifetime)
+				} else {
+					p.logger.Debug("automatic port mapping renewed", "transport", spec.transport, "method", renewed.method, "port", renewed.externalPort, "lease", renewed.lifetime)
+				}
+				// RFC 6886 NAT-PMP unmapping deletes by (protocol, internal port), so
+				// removing old after a NAT-PMP external port rotation would destroy the
+				// renewed mapping itself.
+				if old.method != renewed.method || (old.method != "natpmp" && old.externalPort != renewed.externalPort) {
 					p.remove(old)
 				}
 				break
@@ -684,9 +697,28 @@ func (p *natMappingPublisher) maintain(ctx context.Context, spec natMappingSpec,
 	}
 }
 
+func (p *natMappingPublisher) refreshNATPMPPublic(ctx context.Context, client natPMPClient, fallback netip.Addr) netip.Addr {
+	observed, err := client.PublicAddress(ctx)
+	if err != nil || !validPublicIPv4(observed.Address) {
+		return fallback
+	}
+	public := observed.Address.Unmap()
+	p.mu.Lock()
+	if p.cachedNAT == client {
+		p.cachedPublic = public
+	}
+	p.mu.Unlock()
+	return public
+}
+
 func (p *natMappingPublisher) renew(ctx context.Context, current *activeNATMapping) (*activeNATMapping, error) {
 	if current.method == "natpmp" {
-		return p.mapNATPMP(ctx, current.natClient, current.natMapping.Gateway, current.public, current.spec, current.externalPort)
+		public := p.refreshNATPMPPublic(ctx, current.natClient, current.public)
+		return p.mapNATPMP(ctx, current.natClient, current.natMapping.Gateway, public, current.spec, current.externalPort)
+	}
+	public := current.public
+	if observed, err := current.upnpClient.ExternalAddress(ctx, current.upnpGateway); err == nil && validPublicIPv4(observed) {
+		public = observed.Unmap()
 	}
 	mapping := upnp.PortMapping{ExternalPort: current.externalPort, Protocol: current.spec.protocol, InternalPort: current.spec.internalPort, InternalClient: current.internalIP.String(), Enabled: true, Description: "ivnp " + strings.ToLower(current.spec.transport), LeaseDuration: uint32(natRequestedLifetime / time.Second)}
 	if err := current.upnpClient.AddPortMapping(ctx, current.upnpGateway, mapping); err != nil {
@@ -694,6 +726,7 @@ func (p *natMappingPublisher) renew(ctx context.Context, current *activeNATMappi
 	}
 	now := p.now()
 	copy := *current
+	copy.public = public
 	copy.lifetime = natRequestedLifetime
 	copy.expiresAt = now.Add(natRequestedLifetime)
 	return &copy, nil

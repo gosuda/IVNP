@@ -21,7 +21,7 @@ Choose the topology that fits your host memory budget and operational goals:
 | **Dedicated `ivnp_net` Only** | `netId = 105` | `VTLS`, `VQUIC`, `NTCP2`, `SSU2` (single shared port) | >= 384 MiB RAM, 1 vCPU | ~10 to 30 MiB (low load), capped at 180 to 220 MiB | Prebuilt static `ivnpd` binary or `ghcr.io/gosuda/ivnpd` |
 
 > [!NOTE]
-> Both topologies enable public-I2P-aligned Sybil and eclipse protections (`bucket_subnet_quota = 2`, `ip_restriction = 2`, `router_info_floodfill_k = 5`, `lease_set_floodfill_k = 4`), restrict outbound peer dials to global unicast space (`peer_address_policy = public`), and enable 10-minute graceful transit tunnel draining on shutdown (`graceful_shutdown_timeout = 10m`).
+> Both topologies enable public-I2P-aligned Sybil and eclipse protections (`bucket_subnet_quota = 2`, `ip_restriction = 2`, `router_info_floodfill_k = 5`, `lease_set_floodfill_k = 4`), restrict outbound peer dials to global unicast space (`peer_address_policy = public`), default to `100 Mbps` (`max_transit_bandwidth_bytes_per_second = 12500000`) and `4096` participating transit tunnels (`max_transit_tunnels = 4096`), and enable 10-minute graceful transit tunnel draining on shutdown (`graceful_shutdown_timeout = 10m`). Operators on heavily constrained 256 to 512 MiB hosts can lower these transit caps to match their NIC and memory budget.
 
 ---
 
@@ -32,7 +32,7 @@ Every GitHub Release publishes reproducible static `ivnpd` archives (`linux/amd6
 ### Static Binary Installation
 
 ```sh
-VERSION="v0.9.1"
+VERSION="v0.10.7"
 ARCH="linux-amd64" # or linux-arm64
 ARCHIVE="ivnpd-${VERSION}-${ARCH}.tar.gz"
 BASE="https://github.com/gosuda/IVNP/releases/download/${VERSION}"
@@ -66,7 +66,7 @@ install -d -o ivnp -g ivnp -m 0750 /etc/ivnp /var/lib/ivnp /var/lib/ivnp/tmp
 Verify the OCI provenance of `ghcr.io/gosuda/ivnpd` or `ghcr.io/gosuda/ivnp-reseed` directly against GitHub Attestations before pulling:
 
 ```sh
-VERSION="v0.9.1"
+VERSION="v0.10.7"
 gh attestation verify "oci://ghcr.io/gosuda/ivnp-reseed:${VERSION}" \
   --repo gosuda/IVNP \
   --signer-workflow gosuda/IVNP/.github/workflows/release.yml \
@@ -110,8 +110,8 @@ peer_address_policy = public
 [router]
 floodfill = true
 transit = true
-max_transit_tunnels = 256
-max_transit_bandwidth_bytes_per_second = 4194304
+max_transit_tunnels = 4096
+max_transit_bandwidth_bytes_per_second = 12500000
 graceful_shutdown_timeout = 10m
 
 [netdb]
@@ -140,7 +140,7 @@ bind_port = 443
 advertise_host = 203.0.113.10
 advertise_port = 443
 share_port = true
-max_sessions = 64
+max_sessions = 256
 idle_timeout = 5m
 
 [ssu2]
@@ -150,7 +150,7 @@ bind_port = 443
 advertise_host = 203.0.113.10
 advertise_port = 443
 share_port = true
-max_sessions = 64
+max_sessions = 256
 idle_timeout = 5m
 
 [vtls]
@@ -161,7 +161,7 @@ advertise_host = 203.0.113.10
 advertise_port = 443
 share_port = true
 auto_pin_sni = true
-max_sessions = 64
+max_sessions = 256
 idle_timeout = 5m
 
 [vquic]
@@ -172,7 +172,7 @@ advertise_host = 203.0.113.10
 advertise_port = 443
 share_port = true
 auto_pin_sni = true
-max_sessions = 64
+max_sessions = 256
 idle_timeout = 5m
 
 [reseed]
@@ -228,8 +228,8 @@ peer_address_policy = public
 [router]
 floodfill = true
 transit = true
-max_transit_tunnels = 512
-max_transit_bandwidth_bytes_per_second = 4194304
+max_transit_tunnels = 4096
+max_transit_bandwidth_bytes_per_second = 12500000
 graceful_shutdown_timeout = 10m
 
 [ntcp2]
@@ -322,9 +322,9 @@ docker run -d \
   -e RESEED_SEED_PHRASE="<SAVED_SEED_PHRASE>" \
   -e RESEED_DEDICATED_NETIDS="105" \
   -e RESEED_DEDICATED_TRANSIT="true" \
-  -e RESEED_DEDICATED_MAX_TRANSIT_TUNNELS="256" \
-  -e RESEED_DEDICATED_MAX_TRANSIT_BPS="4194304" \
-  -e RESEED_DEDICATED_MAX_SESSIONS="64" \
+  -e RESEED_DEDICATED_MAX_TRANSIT_TUNNELS="4096" \
+  -e RESEED_DEDICATED_MAX_TRANSIT_BPS="12500000" \
+  -e RESEED_DEDICATED_MAX_SESSIONS="256" \
   -e RESEED_ROUTER_PORT="14443" \
   -e RESEED_ROUTER_ADVERTISE_HOST="203.0.113.10" \
   -e RESEED_ROUTER_IPV6="true" \
@@ -333,7 +333,7 @@ docker run -d \
   -e RESEED_ADMIN_TOKEN="<SAVED_ADMIN_TOKEN>" \
   -e GOMEMLIMIT="320MiB" \
   -e GOGC="75" \
-  ghcr.io/gosuda/ivnp-reseed:v0.9.1
+  ghcr.io/gosuda/ivnp-reseed:v0.10.7
 ```
 
 Per-network transport controls are also available via `RESEED_NET_<ID>_DISABLE_TRANSPORTS` (for example `RESEED_NET_105_DISABLE_TRANSPORTS=ntcp2,ssu2`), `RESEED_NET_<ID>_VTLS_SNI`, `RESEED_NET_<ID>_VTLS_FALLBACK`, `RESEED_NET_<ID>_VQUIC_SNI`, and `RESEED_NET_<ID>_VQUIC_FALLBACK`. Public endpoints (`/`, `/stats`, `/health`, `/i2pseeds.su3?netid=2`) never expose dedicated `netId = 105` metadata. See [`cmd/ivnp-reseed/README.md`](../cmd/ivnp-reseed/README.md) for all flags and admin API routes.
@@ -361,8 +361,8 @@ peer_address_policy = public
 [router]
 floodfill = true
 transit = true
-max_transit_tunnels = 128
-max_transit_bandwidth_bytes_per_second = 2097152
+max_transit_tunnels = 4096
+max_transit_bandwidth_bytes_per_second = 12500000
 graceful_shutdown_timeout = 10m
 
 [netdb]
@@ -391,7 +391,7 @@ bind_port = 443
 advertise_host = 198.51.100.20
 advertise_port = 443
 share_port = true
-max_sessions = 32
+max_sessions = 256
 idle_timeout = 5m
 
 [ssu2]
@@ -401,7 +401,7 @@ bind_port = 443
 advertise_host = 198.51.100.20
 advertise_port = 443
 share_port = true
-max_sessions = 32
+max_sessions = 256
 idle_timeout = 5m
 
 [vtls]
@@ -412,7 +412,7 @@ advertise_host = 198.51.100.20
 advertise_port = 443
 share_port = true
 auto_pin_sni = true
-max_sessions = 32
+max_sessions = 256
 idle_timeout = 5m
 
 [vquic]
@@ -423,7 +423,7 @@ advertise_host = 198.51.100.20
 advertise_port = 443
 share_port = true
 auto_pin_sni = true
-max_sessions = 32
+max_sessions = 256
 idle_timeout = 5m
 
 [reseed]

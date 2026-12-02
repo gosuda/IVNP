@@ -931,3 +931,183 @@ func TestNATMappingCloseDuringAddressesForAllSocketsCleansUpWithoutPanic(t *test
 		t.Fatalf("unmap calls = %d, want 1 (acquired mapping leaked on close race)", unmaps)
 	}
 }
+
+func TestNATPMPRenewalPortAndPublicIPRotationRepublishesWithoutSelfUnmap(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		local := newNATMappingTestLocal(t)
+		base := staticAddressPublisher{{Transport: "NTCP2", Options: []router.MappingOption{{Key: "v", Value: "2"}}}}
+		if err := local.ReplaceAddresses([]router.PublishedAddress(base)); err != nil {
+			t.Fatal(err)
+		}
+		if err := local.Publish(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+
+		publisher := newNATMappingPublisher(
+			base,
+			autoTransportConfig{enabled: true, automatic: true},
+			autoTransportConfig{},
+			netip.MustParseAddrPort("10.2.0.1:5351"),
+			"",
+			local,
+			discardNATLogger(),
+		).(*natMappingPublisher)
+
+		client := &fakeNATPMPClient{
+			gateway:  netip.MustParseAddr("10.2.0.1"),
+			public:   netip.MustParseAddr("198.51.100.20"),
+			external: 42832,
+			lifetime: time.Minute,
+		}
+		publisher.route = func(context.Context, string, uint16) (netip.Addr, error) {
+			return netip.MustParseAddr("10.2.0.2"), nil
+		}
+		publisher.newNATPMP = func(netip.AddrPort) natPMPClient { return client }
+
+		renewGate := make(chan struct{})
+		renewDone := make(chan struct{}, 2)
+		var waitMu sync.Mutex
+		waitCalls := 0
+		publisher.wait = func(ctx context.Context, _ time.Duration) bool {
+			waitMu.Lock()
+			waitCalls++
+			call := waitCalls
+			waitMu.Unlock()
+			if call == 1 {
+				select {
+				case <-renewGate:
+					return true
+				case <-ctx.Done():
+					return false
+				}
+			}
+			select {
+			case renewDone <- struct{}{}:
+			default:
+			}
+			<-ctx.Done()
+			return false
+		}
+
+		listener, err := newSimSocketRuntime(t).ListenStream(t.Context(), dataplane.RouterEndpoint{Network: "tcp4", Address: "0.0.0.0:0"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer listener.Close()
+
+		addresses, err := publisher.AddressesForSockets(t.Context(), listener, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := local.ReplaceAddresses(addresses); err != nil {
+			t.Fatal(err)
+		}
+		if err := local.Publish(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		initialOpts := snapshotTransportOptions(t, local.Snapshot(), "NTCP2")
+		if initialOpts["host"] != "198.51.100.20" || initialOpts["port"] != "42832" {
+			t.Fatalf("initial RouterInfo options = %#v", initialOpts)
+		}
+
+		// Simulate VPN NAT-PMP rotating both external port and public IPv4 before renewal.
+		client.mu.Lock()
+		client.public = netip.MustParseAddr("203.0.113.77")
+		client.external = 51999
+		client.mu.Unlock()
+
+		close(renewGate)
+		synctest.Wait()
+		select {
+		case <-renewDone:
+		default:
+			t.Fatal("renewal loop did not complete")
+		}
+
+		// Active NAT-PMP rotation must NEVER send Unmap(old), because RFC 6886
+		// deletes by (protocol, internal port) and would destroy the new mapping.
+		client.mu.Lock()
+		unmapsWhileActive := client.unmapCalls
+		client.mu.Unlock()
+		if unmapsWhileActive != 0 {
+			t.Fatalf("NAT-PMP unmap calls during port rotation = %d, want 0", unmapsWhileActive)
+		}
+
+		snapshot := local.Snapshot()
+		valid, err := snapshot.Verify()
+		if err != nil || !valid {
+			t.Fatalf("republished RouterInfo verify = %t, %v", valid, err)
+		}
+		rotatedOpts := snapshotTransportOptions(t, snapshot, "NTCP2")
+		if rotatedOpts["host"] != "203.0.113.77" || rotatedOpts["port"] != "51999" {
+			t.Fatalf("republished RouterInfo options = %#v, want 203.0.113.77:51999", rotatedOpts)
+		}
+
+		// Retry on a subsequent epoch with cachedClient must also refresh public IPv4.
+		client.mu.Lock()
+		client.public = netip.MustParseAddr("198.51.100.99")
+		client.external = 54321
+		client.mu.Unlock()
+		retryMapping, err := publisher.attemptNATPMPEpoch(t.Context(), natMappingSpec{
+			addressIndex: 0,
+			transport:    "NTCP2",
+			protocol:     "TCP",
+			internalPort: 14443,
+			boundAddress: netip.IPv4Unspecified(),
+		}, 0, 1)
+		if err != nil {
+			t.Fatalf("attemptNATPMPEpoch(epoch=1) error = %v", err)
+		}
+		if retryMapping.public != netip.MustParseAddr("198.51.100.99") || retryMapping.externalPort != 54321 {
+			t.Fatalf("retry mapping = %s:%d, want 198.51.100.99:54321", retryMapping.public, retryMapping.externalPort)
+		}
+
+		if err := publisher.Close(); err != nil {
+			t.Fatal(err)
+		}
+		client.mu.Lock()
+		unmapsAfterClose := client.unmapCalls
+		client.mu.Unlock()
+		if unmapsAfterClose != 1 {
+			t.Fatalf("NAT-PMP unmap calls after Close = %d, want 1", unmapsAfterClose)
+		}
+	})
+}
+
+func TestUPnPRenewalRefreshesExternalPublicIP(t *testing.T) {
+	local := newNATMappingTestLocal(t)
+	base := staticAddressPublisher{{Transport: "NTCP2", Options: []router.MappingOption{{Key: "v", Value: "2"}}}}
+	publisher := newNATMappingPublisher(
+		base,
+		autoTransportConfig{enabled: true, automatic: true},
+		autoTransportConfig{},
+		netip.AddrPort{},
+		"",
+		local,
+		discardNATLogger(),
+	).(*natMappingPublisher)
+
+	control, _ := url.Parse("http://192.168.1.1/control")
+	gateway := upnp.Gateway{ControlURL: control, ServiceType: "urn:schemas-upnp-org:service:WANIPConnection:2"}
+	client := &fakeUPnPClient{
+		gateway: gateway,
+		public:  netip.MustParseAddr("203.0.113.88"),
+	}
+	current := &activeNATMapping{
+		spec:         natMappingSpec{addressIndex: 0, transport: "NTCP2", protocol: "TCP", internalPort: 14443},
+		method:       "upnp",
+		public:       netip.MustParseAddr("198.51.100.30"),
+		externalPort: 14443,
+		upnpClient:   client,
+		upnpGateway:  gateway,
+		internalIP:   netip.MustParseAddr("192.168.1.20"),
+	}
+
+	renewed, err := publisher.renew(t.Context(), current)
+	if err != nil {
+		t.Fatalf("UPnP renew() error = %v", err)
+	}
+	if renewed.public != netip.MustParseAddr("203.0.113.88") {
+		t.Fatalf("renewed UPnP public = %s, want 203.0.113.88", renewed.public)
+	}
+}

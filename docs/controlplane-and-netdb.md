@@ -153,8 +153,8 @@ On startup with cached or seeded peers, `startWarmStartPreDial` launches a bound
 
 ### 4.3 NAT-PMP & UPnP IGD Port Mapping (`controlplane/internal/nat`, `runtime/nat_mapping.go`)
 
-`natMappingPublisher` discovers external addresses and maps NTCP2 (TCP) and SSU2 (UDP) ports automatically (transports configured with `OutboundOnly = true` skip automatic port mapping completely):
-1. Probes candidate local gateways concurrently via RFC 6886 **NAT-PMP** (`UDP port 5351`, `500ms` probe timeout) and caches negative probe outcomes per bound address across transport specs until the next scheduled retry.
+`natMappingPublisher` discovers external addresses and maps enabled non-`OutboundOnly` transports (`NTCP2`, `SSU2`, `VTLS`, and `VQUIC`) automatically:
+1. Probes candidate local gateways concurrently via RFC 6886 **NAT-PMP** (`UDP port 5351`, `500ms` probe timeout) or queries an explicit `[nat] natpmp_endpoint` directly, caching negative probe outcomes per bound address across transport specs until the next scheduled retry.
 2. Falls back to **UPnP IGD** (`M-SEARCH` multicast to `239.255.255.250:1900` with `MX=1` and a `200ms` post-response grace window once an IGD responds, XML service discovery for `WANIPConnection` / `WANPPPConnection`, and SOAP `AddPortMapping` / `GetExternalIPAddress`).
-3. Renews mappings at `2/3` of the granted lease lifetime, updates `LocalRouterInfo` reachability (`Reachable` vs. `Firewalled`), and unmaps ports cleanly on `Close()`.
+3. Renews mappings at `2/3` of the granted lease lifetime under a bounded `5s` request timeout, refreshes the gateway's external IPv4 address on each renewal and post-expiry retry, skips redundant NAT-PMP `Unmap` calls when the gateway rotates the external port on the same internal port (because RFC 6886 deletes mappings by `(protocol, internal port)`), republishes `LocalRouterInfo` whenever the mapped IP or external port changes, updates reachability (`Reachable` vs. `Firewalled`), and unmaps ports cleanly on `Close()`.
 4. Publishes canonical `"SSU2"` and `"NTCP2"` base addresses with unpublished address-family `caps` (`"4"`, `"6"`, or `"46"`) whenever no mapping or static `host`/`port` is active, strips `"4"` and `"6"` from `caps` (`stripAddressFamilyCaps`) while adding `host` and `port` for an active mapping, and restores the base `caps` if the mapping expires or clears.
