@@ -190,18 +190,24 @@ func TestVTLSManagerBidirectionalI2NPAndActiveProbeFallback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer fallbackLn.Close()
 	const mockBanner = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"
+	fallbackDone := make(chan struct{})
 	go func() {
+		defer close(fallbackDone)
 		conn, acceptErr := fallbackLn.Accept()
 		if acceptErr != nil {
 			return
 		}
 		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
 		buf := make([]byte, 2048)
 		_, _ = conn.Read(buf)
 		_, _ = conn.Write([]byte(mockBanner))
 	}()
+	t.Cleanup(func() {
+		_ = fallbackLn.Close()
+		<-fallbackDone
+	})
 
 	addrA := lnA.Addr().(*net.TCPAddr)
 	addrB := lnB.Addr().(*net.TCPAddr)
@@ -324,12 +330,12 @@ func TestVTLSManagerBidirectionalI2NPAndActiveProbeFallback(t *testing.T) {
 	}
 
 	// Active prober sends unauthenticated TLS ClientHello to B -> spliced transparently to fallbackLn.
-	probeConn, err := net.DialTimeout("tcp4", lnB.Addr().String(), 2*time.Second)
+	probeConn, err := net.DialTimeout("tcp4", lnB.Addr().String(), 5*time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer probeConn.Close()
-	_ = probeConn.SetDeadline(time.Now().Add(3 * time.Second))
+	_ = probeConn.SetDeadline(time.Now().Add(5 * time.Second))
 	var fakeRand, fakeKey [32]byte
 	_, _ = rand.Read(fakeRand[:])
 	_, _ = rand.Read(fakeKey[:])
@@ -400,15 +406,20 @@ func TestVQUICManagerFragmentedI2NPLossRecoveryAndFallback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer fallbackUDP.Close()
 	const mockH3Resp = "mock-http3-server-initial"
+	fallbackDone := make(chan struct{})
 	go func() {
+		defer close(fallbackDone)
 		buf := make([]byte, 2048)
 		n, remote, readErr := fallbackUDP.ReadFromUDP(buf)
 		if readErr == nil && n >= dataplanevquic.MinInitialBytes {
 			_, _ = fallbackUDP.WriteToUDP([]byte(mockH3Resp), remote)
 		}
 	}()
+	t.Cleanup(func() {
+		_ = fallbackUDP.Close()
+		<-fallbackDone
+	})
 
 	addrA := sockA.LocalAddr().(*net.UDPAddr)
 	addrB := sockB.LocalAddr().(*net.UDPAddr)
@@ -540,7 +551,7 @@ func TestVQUICManagerFragmentedI2NPLossRecoveryAndFallback(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer probeSock.Close()
-	_ = probeSock.SetDeadline(time.Now().Add(3 * time.Second))
+	_ = probeSock.SetDeadline(time.Now().Add(5 * time.Second))
 	var probeDCID, probeSCID [dataplanevquic.ConnIDLen]byte
 	var probeRand, probeKey [32]byte
 	_, _ = rand.Read(probeDCID[:])

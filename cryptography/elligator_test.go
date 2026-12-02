@@ -259,13 +259,15 @@ func TestGenerateElligator2X25519RawZeroAllocAndRoundTrip(t *testing.T) {
 			t.Fatalf("decoded representative differs: %x != %x", decoded, pub)
 		}
 	}
-	if allocs := testing.AllocsPerRun(20, func() {
-		priv, _, _, err := GenerateElligator2X25519Raw(rand.Reader)
-		if err != nil {
-			t.Fatal(err)
+	if !raceEnabled {
+		if allocs := testing.AllocsPerRun(20, func() {
+			priv, _, _, err := GenerateElligator2X25519Raw(rand.Reader)
+			if err != nil {
+				t.Fatal(err)
+			}
+			clear(priv[:])
+		}); allocs != 0 {
+			t.Fatalf("GenerateElligator2X25519Raw allocs = %v, want 0", allocs)
 		}
-		clear(priv[:])
-	}); allocs != 0 {
-		t.Fatalf("GenerateElligator2X25519Raw allocs = %v, want 0", allocs)
 	}
 }

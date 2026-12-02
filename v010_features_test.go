@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"gosuda.org/ivnp/foundation"
@@ -129,76 +130,80 @@ func TestV010DialScheduleValidationAndFastFail(t *testing.T) {
 		t.Fatalf("WithDialSchedule did not clear legacy DialPolicy fields: %+v", cfg.DialPolicy)
 	}
 
-	// 1-leg schedule with After > 0 must honor its delay.
-	start := time.Now()
-	var dialedAt time.Time
-	eps1 := []namedEndpoint{{
-		name: "lan",
-		ep: fakeDialEndpoint{dialFn: func(context.Context, string, uint16) (net.Conn, error) {
-			dialedAt = time.Now()
-			c1, c2 := net.Pipe()
-			_ = c2.Close()
-			return c1, nil
-		}},
-	}}
-	conn, winNet, err := dialEndpoints(t.Context(), eps1, DialPolicy{
-		Legs: []DialLeg{{Network: "lan", After: 40 * time.Millisecond}},
-	}, "dummy", 0)
-	if err != nil {
-		t.Fatalf("1-leg delayed dial failed: %v", err)
-	}
-	_ = conn.Close()
-	if winNet != "lan" {
-		t.Fatalf("1-leg winNet = %q, want lan", winNet)
-	}
-	if elapsed := dialedAt.Sub(start); elapsed < 30*time.Millisecond {
-		t.Fatalf("1-leg After delay not honored: elapsed=%v", elapsed)
-	}
-
-	// FastFailAdvance wakes next group immediately when all earlier legs fail.
-	var i2pStarted time.Time
-	epsFast := []namedEndpoint{
-		{
+	// 1-leg schedule with After > 0 must honor its delay deterministically under virtual time.
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		var dialedAt time.Time
+		eps1 := []namedEndpoint{{
 			name: "lan",
 			ep: fakeDialEndpoint{dialFn: func(context.Context, string, uint16) (net.Conn, error) {
-				return nil, errTestLANUnreachable
-			}},
-		},
-		{
-			name: "ivnp_net",
-			ep: fakeDialEndpoint{dialFn: func(context.Context, string, uint16) (net.Conn, error) {
-				return nil, errTestIVNPUnreachable
-			}},
-		},
-		{
-			name: "i2p",
-			ep: fakeDialEndpoint{dialFn: func(context.Context, string, uint16) (net.Conn, error) {
-				i2pStarted = time.Now()
+				dialedAt = time.Now()
 				c1, c2 := net.Pipe()
 				_ = c2.Close()
 				return c1, nil
 			}},
-		},
-	}
-	t0 := time.Now()
-	conn, winNet, err = dialEndpoints(t.Context(), epsFast, DialPolicy{
-		Advance: DialAdvanceFastFail,
-		Legs: []DialLeg{
-			{Network: "lan", After: 0},
-			{Network: "ivnp_net", After: 0},
-			{Network: "i2p", After: 3 * time.Second},
-		},
-	}, "dummy", 0)
-	if err != nil {
-		t.Fatalf("FastFailAdvance dial failed: %v", err)
-	}
-	_ = conn.Close()
-	if winNet != "i2p" {
-		t.Fatalf("FastFailAdvance winNet = %q, want i2p", winNet)
-	}
-	if elapsed := i2pStarted.Sub(t0); elapsed > 500*time.Millisecond {
-		t.Fatalf("FastFailAdvance did not advance early: elapsed=%v", elapsed)
-	}
+		}}
+		conn, winNet, err := dialEndpoints(t.Context(), eps1, DialPolicy{
+			Legs: []DialLeg{{Network: "lan", After: 40 * time.Millisecond}},
+		}, "dummy", 0)
+		if err != nil {
+			t.Fatalf("1-leg delayed dial failed: %v", err)
+		}
+		_ = conn.Close()
+		if winNet != "lan" {
+			t.Fatalf("1-leg winNet = %q, want lan", winNet)
+		}
+		if elapsed := dialedAt.Sub(start); elapsed != 40*time.Millisecond {
+			t.Fatalf("1-leg After delay not honored: elapsed=%v, want 40ms", elapsed)
+		}
+	})
+
+	// FastFailAdvance wakes next group immediately when all earlier legs fail.
+	synctest.Test(t, func(t *testing.T) {
+		var i2pStarted time.Time
+		epsFast := []namedEndpoint{
+			{
+				name: "lan",
+				ep: fakeDialEndpoint{dialFn: func(context.Context, string, uint16) (net.Conn, error) {
+					return nil, errTestLANUnreachable
+				}},
+			},
+			{
+				name: "ivnp_net",
+				ep: fakeDialEndpoint{dialFn: func(context.Context, string, uint16) (net.Conn, error) {
+					return nil, errTestIVNPUnreachable
+				}},
+			},
+			{
+				name: "i2p",
+				ep: fakeDialEndpoint{dialFn: func(context.Context, string, uint16) (net.Conn, error) {
+					i2pStarted = time.Now()
+					c1, c2 := net.Pipe()
+					_ = c2.Close()
+					return c1, nil
+				}},
+			},
+		}
+		t0 := time.Now()
+		conn, winNet, err := dialEndpoints(t.Context(), epsFast, DialPolicy{
+			Advance: DialAdvanceFastFail,
+			Legs: []DialLeg{
+				{Network: "lan", After: 0},
+				{Network: "ivnp_net", After: 0},
+				{Network: "i2p", After: 3 * time.Second},
+			},
+		}, "dummy", 0)
+		if err != nil {
+			t.Fatalf("FastFailAdvance dial failed: %v", err)
+		}
+		_ = conn.Close()
+		if winNet != "i2p" {
+			t.Fatalf("FastFailAdvance winNet = %q, want i2p", winNet)
+		}
+		if elapsed := i2pStarted.Sub(t0); elapsed != 0 {
+			t.Fatalf("FastFailAdvance did not advance immediately: elapsed=%v, want 0", elapsed)
+		}
+	})
 }
 
 func TestV010PortGroupListenAddrsAndComposableTunnels(t *testing.T) {
@@ -506,21 +511,36 @@ func TestV010StreamResetAndZeroResourceLeak(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer ln.Close()
 
 	acceptedCh := make(chan net.Conn, 1)
+	acceptErrCh := make(chan error, 1)
+	acceptDone := make(chan struct{})
 	go func() {
+		defer close(acceptDone)
 		c, aErr := ln.Accept()
-		if aErr == nil {
-			acceptedCh <- c
+		if aErr != nil {
+			acceptErrCh <- aErr
+			return
 		}
+		acceptedCh <- c
 	}()
+	t.Cleanup(func() {
+		_ = ln.Close()
+		<-acceptDone
+	})
 
 	clientConn, err := cli.DialStream(ctx, srv.B32()+":5001")
 	if err != nil {
 		t.Fatalf("DialStream: %v", err)
 	}
-	serverConn := <-acceptedCh
+	var serverConn net.Conn
+	select {
+	case serverConn = <-acceptedCh:
+	case aErr := <-acceptErrCh:
+		t.Fatalf("Accept: %v", aErr)
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for server Accept")
+	}
 	defer serverConn.Close()
 
 	// Call Reset() WITHOUT calling Close() and verify peer observes ErrStreamReset and zero resource leak.
@@ -613,12 +633,7 @@ func TestV010SocketControlHooksAndValidation(t *testing.T) {
 
 	// OutboundOnly connected UDP + reseed HTTP dial invoke SocketControl.
 	var outboundControlCalls atomic.Int32
-	reseedCalled := make(chan struct{}, 1)
 	reseedSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		select {
-		case reseedCalled <- struct{}{}:
-		default:
-		}
 		w.WriteHeader(http.StatusNotFound)
 	}))
 	defer reseedSrv.Close()
@@ -692,12 +707,17 @@ func TestV010SocketControlHooksAndValidation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer ln1.Close()
+	ln1Done := make(chan struct{})
 	go func() {
+		defer close(ln1Done)
 		if c, aErr := ln1.Accept(); aErr == nil {
 			_ = c.Close()
 		}
 	}()
+	t.Cleanup(func() {
+		_ = ln1.Close()
+		<-ln1Done
+	})
 	c, err := dstC.DialStream(ctx, dst1.B32()+":5002")
 	if err != nil {
 		t.Fatalf("OutboundOnly UDP DialStream after setupCtx canceled: %v", err)
@@ -708,13 +728,16 @@ func TestV010SocketControlHooksAndValidation(t *testing.T) {
 	}
 
 	// Verify reseed HTTP client uses SocketControlFunc when HTTPClient is nil.
-	var reseedCtrlCalls atomic.Int32
+	reseedCtrlCalled := make(chan struct{}, 1)
 	reseedCfg := NewRouterConfig(
 		NewDedicatedNetwork("rs", 96,
 			WithOutboundOnly(),
 			WithReseedURLs(reseedSrv.URL+"/i2pseeds.su3?netid=96"),
 			WithSocketControl(func(network, address string, _ syscall.RawConn) error {
-				reseedCtrlCalls.Add(1)
+				select {
+				case reseedCtrlCalled <- struct{}{}:
+				default:
+				}
 				return nil
 			}),
 		),
@@ -725,9 +748,9 @@ func TestV010SocketControlHooksAndValidation(t *testing.T) {
 		t.Fatalf("NewRouter(reseed SocketControl): %v", err)
 	}
 	defer rReseed.Close()
-	if !waitCondition(5*time.Second, 25*time.Millisecond, func() bool {
-		return reseedCtrlCalls.Load() > 0
-	}) {
+	select {
+	case <-reseedCtrlCalled:
+	case <-time.After(5 * time.Second):
 		t.Fatal("reseed HTTP client did not invoke SocketControlFunc")
 	}
 }
@@ -970,12 +993,13 @@ func TestV010CrossNetworkRoamingLive(t *testing.T) {
 	if err != nil {
 		t.Fatalf("bob ListenStream: %v", err)
 	}
-	defer ln.Close()
 
 	// (a) Simultaneous netA@0ms + netB@0ms single-tunnelConn dial produces EXACTLY ONE Accept() on Bob.
 	var acceptCount atomic.Int32
 	acceptCh := make(chan net.Conn, 4)
+	acceptDone := make(chan struct{})
 	go func() {
+		defer close(acceptDone)
 		for {
 			c, aErr := ln.Accept()
 			if aErr != nil {
@@ -985,6 +1009,10 @@ func TestV010CrossNetworkRoamingLive(t *testing.T) {
 			acceptCh <- c
 		}
 	}()
+	t.Cleanup(func() {
+		_ = ln.Close()
+		<-acceptDone
+	})
 
 	// First dial using explicit netA@0ms + netB@0ms racing!
 	aConn, err := alice.DialStream(ctx, bob.B32()+":6100")
@@ -1002,6 +1030,8 @@ func TestV010CrossNetworkRoamingLive(t *testing.T) {
 	defer bConn.Close()
 
 	// Exchange initial ping to verify bidirectional flow & give duplicate SYN time to arrive (must be deduped).
+	_ = aConn.SetDeadline(time.Now().Add(5 * time.Second))
+	_ = bConn.SetDeadline(time.Now().Add(5 * time.Second))
 	if _, err := aConn.Write([]byte("hello-initial")); err != nil {
 		t.Fatalf("initial write: %v", err)
 	}
@@ -1017,6 +1047,9 @@ func TestV010CrossNetworkRoamingLive(t *testing.T) {
 	if err != nil || string(buf[:n]) != "ack-initial" {
 		t.Fatalf("initial reply read = (%q, %v)", string(buf[:n]), err)
 	}
+	_ = aConn.SetDeadline(time.Time{})
+	_ = bConn.SetDeadline(time.Time{})
+	// Bounded negative probe: no duplicate Accept may arrive from the losing race leg.
 	select {
 	case dup := <-acceptCh:
 		_ = dup.Close()
@@ -1038,8 +1071,14 @@ func TestV010CrossNetworkRoamingLive(t *testing.T) {
 	}
 
 	// (b) Trigger zero-RTO failover via NotifyNetworkChange(NetworkChangeDown, [downNet], ResetConnections: true).
-	// Allow standby slot warming on both ends, then drop downNet.
-	<-time.After(150 * time.Millisecond)
+	// Wait for the standby sibling network session to be established on both ends before dropping downNet.
+	if !waitCondition(5*time.Second, 15*time.Millisecond, func() bool {
+		mA, errA := routerAlice.Metrics(otherNet)
+		mB, errB := routerBob.Metrics(otherNet)
+		return errA == nil && errB == nil && mA.Transport.NTCP2Sessions > 0 && mB.Transport.NTCP2Sessions > 0
+	}) {
+		t.Fatalf("standby network %s did not establish transport sessions before failover", otherNet)
+	}
 	if err := routerAlice.NotifyNetworkChange(ctx, NetworkChangeEvent{
 		Kind:             NetworkChangeDown,
 		Networks:         []string{downNet},
@@ -1076,6 +1115,8 @@ func TestV010CrossNetworkRoamingLive(t *testing.T) {
 	if _, err := rand.Read(payload); err != nil {
 		t.Fatal(err)
 	}
+	_ = aConn.SetDeadline(time.Now().Add(10 * time.Second))
+	_ = bConn.SetDeadline(time.Now().Add(10 * time.Second))
 	echoErrCh := make(chan error, 1)
 	go func() {
 		recv := make([]byte, len(payload))
@@ -1100,6 +1141,8 @@ func TestV010CrossNetworkRoamingLive(t *testing.T) {
 	if err := <-echoErrCh; err != nil {
 		t.Fatalf("bob echo across migration: %v", err)
 	}
+	_ = aConn.SetDeadline(time.Time{})
+	_ = bConn.SetDeadline(time.Time{})
 	if !bytes.Equal(echoed, payload) {
 		t.Fatal("echoed bytes differed after migration")
 	}
@@ -1121,15 +1164,28 @@ func TestV010CrossNetworkRoamingLive(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("NotifyNetworkChange(Up): %v", err)
 		}
-		upgraded := waitCondition(6*time.Second, 100*time.Millisecond, func() bool {
-			// Send small keepalive frames so streaming stays active across upgrade check.
+		// Drain Bob continuously while Alice sends keepalive bytes so no tight read deadline
+		// can stall or drop bytes under CI CPU jitter during the 2s upgrade cooldown.
+		drainDone := make(chan struct{})
+		go func() {
+			defer close(drainDone)
+			var scratch [64]byte
+			for {
+				if _, rErr := bConn.Read(scratch[:]); rErr != nil {
+					return
+				}
+			}
+		}()
+		upgraded := waitCondition(10*time.Second, 50*time.Millisecond, func() bool {
+			_ = aConn.SetWriteDeadline(time.Now().Add(5 * time.Second))
 			_, _ = aConn.Write([]byte("u"))
-			b1 := make([]byte, 1)
-			_ = bConn.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
-			_, _ = bConn.Read(b1)
 			info, _ := ConnInfo(aConn)
 			return info.Network == "netA" && info.Migrations >= 2
 		})
+		_ = aConn.SetWriteDeadline(time.Time{})
+		_ = bConn.SetReadDeadline(time.Now())
+		<-drainDone
+		_ = bConn.SetReadDeadline(time.Time{})
 		if !upgraded {
 			info, _ := ConnInfo(aConn)
 			t.Fatalf("stream did not upgrade back to netA after NetworkChangeUp: ConnInfo=%+v", info)
@@ -1205,6 +1261,7 @@ func TestV010CrossNetworkRoamingLive(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	// Bounded negative probe: pinned connection must stay on netB after netB down notification.
 	<-time.After(250 * time.Millisecond)
 	pInfo, _ := ConnInfo(pinnedConn)
 	if pInfo.Network != "netB" || pInfo.Migrations != 0 {

@@ -21,6 +21,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -250,9 +251,9 @@ func TestProberWithRateLimiter(t *testing.T) {
 	rec.Ports = []uint16{8080}
 
 	prober := NewProber(store, 4)
-	mockDialerCalled := false
+	var mockDialerCalled atomic.Bool
 	prober.SetDialer(func(ctx context.Context, network, address string) (time.Duration, error) {
-		mockDialerCalled = true
+		mockDialerCalled.Store(true)
 		return 35 * time.Millisecond, nil
 	})
 
@@ -260,7 +261,7 @@ func TestProberWithRateLimiter(t *testing.T) {
 	if success != 1 {
 		t.Fatalf("successful probes = %d, want 1", success)
 	}
-	if !mockDialerCalled {
+	if !mockDialerCalled.Load() {
 		t.Fatal("expected mock dialer to be called")
 	}
 
@@ -838,19 +839,28 @@ func TestReseedServer(t *testing.T) {
 
 func TestHealthCheckFlag(t *testing.T) {
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/unhealthy" {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
 		w.WriteHeader(http.StatusOK)
 	}))
-	defer ts.Close()
+	closedURL := ts.URL
 
 	var stdout, stderr bytes.Buffer
-	code := run([]string{"-healthcheck", ts.URL}, &stdout, &stderr)
-	if code != 0 {
+	if code := run([]string{"-healthcheck", ts.URL}, &stdout, &stderr); code != 0 {
+		ts.Close()
 		t.Fatalf("expected healthcheck code 0, got %d", code)
 	}
+	if codeUnhealthy := run([]string{"-healthcheck", ts.URL + "/unhealthy"}, &stdout, &stderr); codeUnhealthy != 1 {
+		ts.Close()
+		t.Fatalf("expected unhealthy status healthcheck code 1, got %d", codeUnhealthy)
+	}
 
-	codeFail := run([]string{"-healthcheck", "http://127.0.0.1:0/unreachable"}, &stdout, &stderr)
-	if codeFail != 1 {
-		t.Fatalf("expected healthcheck failure code 1, got %d", codeFail)
+	// Closing the test server produces a deterministic connection refusal on loopback.
+	ts.Close()
+	if codeFail := run([]string{"-healthcheck", closedURL}, &stdout, &stderr); codeFail != 1 {
+		t.Fatalf("expected closed-listener healthcheck failure code 1, got %d", codeFail)
 	}
 }
 

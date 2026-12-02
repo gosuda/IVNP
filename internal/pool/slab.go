@@ -88,10 +88,13 @@ func AcquireLease(n int) (*Lease, bool) {
 	}
 	class := classFor(n)
 	if class < 0 {
-		return &Lease{buf: make([]byte, n)}, true
+		lease := &Lease{buf: make([]byte, n)}
+		recordLeaseAcquire()
+		return lease, true
 	}
 	lease := leaseSlabs[class].Get().(*Lease)
 	lease.released = false
+	recordLeaseAcquire()
 	return lease, true
 }
 
@@ -113,6 +116,10 @@ func (l *Lease) Release() {
 		return
 	}
 	l.released = true
+	if l.buf == nil {
+		return
+	}
+	recordLeaseRelease()
 	idx := l.class - 1
 	if idx >= numClasses {
 		l.buf = nil

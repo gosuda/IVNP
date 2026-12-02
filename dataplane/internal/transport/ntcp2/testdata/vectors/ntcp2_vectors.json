@@ -1,0 +1,156 @@
+{
+  "spec": "I2P NTCP2 (Spec 111) deterministic wire vectors: AES-256-CBC ephemeral obfuscation, Noise_XKaesobfse+hs2+hs3_25519_ChaChaPoly_SHA256 Msg1/Msg2/Msg3, HKDF-SHA256 data-phase key derivation, SipHash-2-4 frame length masking, and ChaCha20-Poly1305 TLV data frames.",
+  "aes_cbc_vectors": [
+    {
+      "name": "libi2pd_aes256_cbc_reference",
+      "spec": "FIPS-197 / libi2pd tests/test-aes.cpp single-block AES-256-CBC reference vector",
+      "key": "603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4",
+      "iv": "f58c4c04d6e5f1ba779eabfb5f7bfbd6",
+      "plaintext": "ae2d8a571e03ac9c9eb76fac45af8e51",
+      "ciphertext": "9cfc4e967edb808d679f777bc6702c7d"
+    },
+    {
+      "name": "msg1_ephemeral_x_obfuscation",
+      "spec": "NTCP2 Msg1 bytes 0..31: AES-256-CBC(X, key=BobRouterHash, iv=BobIV)",
+      "key": "101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f",
+      "iv": "303132333435363738393a3b3c3d3e3f",
+      "plaintext": "883186b800b41d5cf0429695da9b3cc4f328ebcd184a6e482fa578c103f06c77",
+      "ciphertext": "5c4a94a701556323ced0b352e4406ddf3168434bd6035cc4d9ae0d500761eb8d"
+    },
+    {
+      "name": "msg2_ephemeral_y_obfuscation",
+      "spec": "NTCP2 Msg2 bytes 0..31: AES-256-CBC(Y, key=BobRouterHash, iv=Msg1[16:32])",
+      "key": "101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f",
+      "iv": "3168434bd6035cc4d9ae0d500761eb8d",
+      "plaintext": "ad438bfae31f6c093d61d4339255ea798092c9fadd07b97827f4b0ae9dee7c1c",
+      "ciphertext": "52442ac532d647482fc2f5721650d8eb5b89219142855f3f8334a70b63828c73"
+    }
+  ],
+  "handshake": {
+    "spec": "Complete Noise XK Msg1 (80B) / Msg2 (76B) / Msg3 (92B) transcript for networkId=2, version=2",
+    "protocol": "Noise_XKaesobfse+hs2+hs3_25519_ChaChaPoly_SHA256",
+    "network_id": 2,
+    "version": 2,
+    "bob_router_hash": "101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f",
+    "bob_iv": "303132333435363738393a3b3c3d3e3f",
+    "alice_static_priv": "4142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f60",
+    "alice_static_pub": "64b101b1d0be5a8704bd078f9895001fc03e8e9f9522f188dd128d9846d48466",
+    "bob_static_priv": "6162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f80",
+    "bob_static_pub": "244fe3b963e899dd295baffce248d3530f3a9a7479ba063002680ebfe7adad49",
+    "alice_ephemeral_priv": "8182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0",
+    "alice_ephemeral_pub": "883186b800b41d5cf0429695da9b3cc4f328ebcd184a6e482fa578c103f06c77",
+    "bob_ephemeral_priv": "a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0",
+    "bob_ephemeral_pub": "ad438bfae31f6c093d61d4339255ea798092c9fadd07b97827f4b0ae9dee7c1c",
+    "msg1_timestamp": 1735689600,
+    "msg1_padding": "c0c1c2c3c4c5c6c7c8c9cacbcccdcecf",
+    "msg1_wire": "5c4a94a701556323ced0b352e4406ddf3168434bd6035cc4d9ae0d500761eb8d134bd54aee10c52d20fec2e28a4ece5a5d2ffd66c7feebf32ae1bfb5bb09d738c0c1c2c3c4c5c6c7c8c9cacbcccdcecf",
+    "msg2_timestamp": 1735689601,
+    "msg2_padding": "d0d1d2d3d4d5d6d7d8d9dadb",
+    "msg2_wire": "52442ac532d647482fc2f5721650d8eb5b89219142855f3f8334a70b63828c7320678885ddab9e838f39252d22c93dea376054c6a5605034d2eb989f1c731facd0d1d2d3d4d5d6d7d8d9dadb",
+    "msg3_payload": "0200060052493132330100080001020304050607fe0005aabbccddee",
+    "msg3_wire": "f932f596c661e359dd23025655a621c892c0901ca4c172d58a383e5a91b0306562dfbf5560bdbd2c689c5bda0762f06527592b98d9a155837e564d53e39fd85d3df42bcf2bce83b64caee762f562cf0d151258ed94a2b01484ce7746",
+    "chaining_key": "5ef61e9f3407fab3f5934e85bde0bf2a6607246f408a73262649594cac11ff7b",
+    "handshake_hash": "23bb10986492de953a82b4b4fbd57a8b22515610d71e3b55debb0928db4ddbb9",
+    "key_ab": "cd3bae5da23a49a8dd0e2a1a18fd60e19fb13dc1f6e8917d01110dcb51543234",
+    "key_ba": "5bcdd3435167fbc2477767733d6b4fa18bdc6ca13c0a995582416c0eedfc7f89",
+    "sip_ab": "a0cbf5f73c722f6c8b7d6659e19c3d9b04aca17e3849f11a90bbbba58a1ce1e4",
+    "sip_ba": "981b44cf91efebc167f155dc26c21a5f3ca554860ed4d307ffdb691a9c68b325"
+  },
+  "siphash_directions": [
+    {
+      "direction": "ab",
+      "spec": "Alice-to-Bob SipHash-2-4 chained IV masks (sipAB[0:16] LE key, sipAB[16:24] LE initial IV)",
+      "key": "a0cbf5f73c722f6c8b7d6659e19c3d9b",
+      "iv": "04aca17e3849f11a",
+      "masks": [
+        27387,
+        31004,
+        47446,
+        46326
+      ]
+    },
+    {
+      "direction": "ba",
+      "spec": "Bob-to-Alice SipHash-2-4 chained IV masks (sipBA[0:16] LE key, sipBA[16:24] LE initial IV)",
+      "key": "981b44cf91efebc167f155dc26c21a5f",
+      "iv": "3ca554860ed4d307",
+      "masks": [
+        60410,
+        47796,
+        45578,
+        63992
+      ]
+    }
+  ],
+  "data_frames": [
+    {
+      "name": "ab_nonce0_all_regular_blocks",
+      "spec": "Alice-to-Bob data frame nonce 0 carrying DateTime(0), Options(1), RouterInfo(2), I2NP(3), and trailing Padding(254)",
+      "direction": "ab",
+      "nonce": 0,
+      "blocks": [
+        {
+          "type": 0,
+          "data": "67748582"
+        },
+        {
+          "type": 1,
+          "data": "000102030405060708090a0b"
+        },
+        {
+          "type": 2,
+          "data": "0049564e505249"
+        },
+        {
+          "type": 3,
+          "data": "14000000016774859068656c6c6f"
+        },
+        {
+          "type": 254,
+          "data": "00010203"
+        }
+      ],
+      "plaintext": "0000046774858201000c000102030405060708090a0b0200070049564e50524903000e14000000016774859068656c6c6ffe000400010203",
+      "obfuscated_len": 27315,
+      "wire": "6ab3c53358fb943af52847ba092eaad20ee40c0c9443f9ed0f3379f78083c204f487504b51149f9c8bd83ca74bde78696551ab2917273cfc343435c76f891d0d7f7a635ac9a5e99123f7"
+    },
+    {
+      "name": "ab_nonce1_termination_and_padding",
+      "spec": "Alice-to-Bob data frame nonce 1 carrying Termination(4) with 8-byte valid frame count + reason code 0 followed by Padding(254)",
+      "direction": "ab",
+      "nonce": 1,
+      "blocks": [
+        {
+          "type": 4,
+          "data": "000000000000000100"
+        },
+        {
+          "type": 254,
+          "data": "deadbeef"
+        }
+      ],
+      "plaintext": "040009000000000000000100fe0004deadbeef",
+      "obfuscated_len": 31039,
+      "wire": "793f31bcf43e92f5cbe59cab96cdd9271db40f79e498972eb9277135409f70cb59e8517d62"
+    },
+    {
+      "name": "ba_nonce0_datetime_and_i2np",
+      "spec": "Bob-to-Alice data frame nonce 0 carrying DateTime(0) and I2NP(3) under responder transmit key kba and sipBA",
+      "direction": "ba",
+      "nonce": 0,
+      "blocks": [
+        {
+          "type": 0,
+          "data": "67748583"
+        },
+        {
+          "type": 3,
+          "data": "140000000267748591776f726c64"
+        }
+      ],
+      "plaintext": "0000046774858303000e140000000267748591776f726c64",
+      "obfuscated_len": 60370,
+      "wire": "ebd2b0e6e07f1ca166e4869670d1cf47ef4617765c18337c44591ded790e1fbe63971bf133f9d51fb29b"
+    }
+  ]
+}

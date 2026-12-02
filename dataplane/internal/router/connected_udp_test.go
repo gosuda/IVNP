@@ -76,7 +76,7 @@ func TestConnectedUDPSocketLazyDialBoundsAndCleanup(t *testing.T) {
 		t.Fatalf("PeerCount after 1st peer = %d, want 1", sock.PeerCount())
 	}
 
-	if err := sock.SetReadDeadline(time.Unix(0, currentNow.Load()).Add(2 * time.Second)); err != nil {
+	if err := sock.SetReadDeadline(time.Unix(0, currentNow.Load()).Add(5 * time.Second)); err != nil {
 		t.Fatal(err)
 	}
 	buf := make([]byte, 128)
@@ -88,7 +88,7 @@ func TestConnectedUDPSocketLazyDialBoundsAndCleanup(t *testing.T) {
 		t.Fatalf("received (%q, %v, flags=%d), want (%q, %v, 0)", buf[:n], from, flags, msg, echo1)
 	}
 
-	// Deadline with no traffic returns os.ErrDeadlineExceeded.
+	// Intentional negative deadline test with zero traffic on loopback.
 	if err := sock.SetReadDeadline(time.Unix(0, currentNow.Load()).Add(25 * time.Millisecond)); err != nil {
 		t.Fatal(err)
 	}
@@ -118,7 +118,7 @@ func TestConnectedUDPSocketLazyDialBoundsAndCleanup(t *testing.T) {
 
 	// Drain echoed replies from echo2 and echo3 before advancing the fake clock
 	// so neither readPeerLoop can stamp lastUsed with the advanced timestamp.
-	if err := sock.SetReadDeadline(time.Unix(0, currentNow.Load()).Add(2 * time.Second)); err != nil {
+	if err := sock.SetReadDeadline(time.Unix(0, currentNow.Load()).Add(5 * time.Second)); err != nil {
 		t.Fatal(err)
 	}
 	seen := make(map[netip.AddrPort]bool, 2)
@@ -284,7 +284,7 @@ func TestSSU2OutboundOnlyConnectedUDPHandshakeKeepaliveAndDropInbound(t *testing
 
 	// Verify idle keepalive emits ACK-eliciting BlockPadding and receives ACKs.
 	beforeBytes := serverMetrics.Snapshot().Transport.ReceivedBytes
-	waitForCondition(t, 2*time.Second, func() bool {
+	waitForCondition(t, 5*time.Second, func() bool {
 		return serverMetrics.Snapshot().Transport.ReceivedBytes > beforeBytes
 	}, "SSU2 keepalive did not transmit during idle window")
 
@@ -294,7 +294,7 @@ func TestSSU2OutboundOnlyConnectedUDPHandshakeKeepaliveAndDropInbound(t *testing
 	if clientSock.PeerCount() != 0 {
 		t.Fatalf("PeerCount after DropSession = %d, want 0", clientSock.PeerCount())
 	}
-	waitForCondition(t, 2*time.Second, func() bool {
+	waitForCondition(t, 5*time.Second, func() bool {
 		return !serverMgr.HasSession(clientLocal.Hash())
 	}, "server retained zombie SSU2 session after client DropSession")
 }
@@ -432,7 +432,7 @@ func TestNTCP2KeepaliveSendsPaddingOnIdle(t *testing.T) {
 
 	beforeSent := clientMetrics.Snapshot().Transport.SentBytes
 	beforeRecv := serverMetrics.Snapshot().Transport.ReceivedBytes
-	waitForCondition(t, 2*time.Second, func() bool {
+	waitForCondition(t, 5*time.Second, func() bool {
 		return clientMetrics.Snapshot().Transport.SentBytes > beforeSent &&
 			serverMetrics.Snapshot().Transport.ReceivedBytes > beforeRecv
 	}, "NTCP2 keepalive did not exchange padding")
@@ -533,7 +533,7 @@ func TestSSU2KeepaliveRetransmitPreservesImmediateACK(t *testing.T) {
 		t.Fatal("retransmitAndNextDue unexpectedly expired keepalive on first retransmit")
 	}
 
-	_ = captureConn.SetReadDeadline(time.Now().Add(time.Second))
+	_ = captureConn.SetReadDeadline(time.Now().Add(5 * time.Second))
 	buf := make([]byte, dataplanessu2.MaxIPv4PacketLen)
 	n, _, err := captureConn.ReadFromUDPAddrPort(buf)
 	if err != nil {

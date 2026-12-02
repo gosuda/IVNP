@@ -38,8 +38,226 @@ env:
   GOFLAGS: -mod=readonly
 
 jobs:
+  pre-release-dst-fuzz:
+    name: Pre-release DST, Fuzz & OS-socket race stress
+    runs-on: depot-ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Generate durable-sync overlay
+        run: go run ./tools/dstoverlay -write "$RUNNER_TEMP/dst_overlay.json" -dir "$RUNNER_TEMP/dst_overlay_src"
+
+      - name: Run 50-seed DST sweep
+        if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
+        shell: bash
+        env:
+          DST_LOG: '1'
+          GOMAXPROCS: '1'
+          GODEBUG: 'asyncpreemptoff=1,cryptocustomrand=1'
+          GOGC: 'off'
+        run: |
+          set -euo pipefail
+          for seed in $(seq 1 50); do
+            echo "::group::Pre-release DST seed $seed"
+            DST_SEED="$seed" go test -count=1 -tags dst -overlay="$RUNNER_TEMP/dst_overlay.json" -run 'TestSim|TestDeterministic' .
+            echo "::endgroup::"
+          done
+
+      - name: Run all 10 fuzz targets in parallel (30s each)
+        if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
+        shell: bash
+        run: |
+          set -euo pipefail
+          log_dir=$(mktemp -d "${RUNNER_TEMP}/fuzz-logs.XXXXXX")
+          trap 'rm -rf -- "$log_dir"' EXIT
+          targets=(
+            "./foundation/internal/identity:FuzzParseIdentity"
+            "./foundation/internal/i2np:FuzzParseI2NP"
+            "./foundation/internal/netdb:FuzzParseNetDB"
+            "./state/internal/configuration:FuzzParseConfiguration"
+            "./controlplane/internal/nat/upnp:FuzzParseSSDPResponse"
+            "./controlplane/internal/tunnel:FuzzParseBuildRequest"
+            "./dataplane/internal/transport/ssu2:FuzzParseSSU2Blocks"
+            "./dataplane/internal/streaming:FuzzParseStreamingPacket"
+            "./dataplane/internal/garlic:FuzzParseGarlic"
+            "./dataplane/internal/datagram:FuzzParseDatagram"
+          )
+          pids=()
+          for entry in "${targets[@]}"; do
+            pkg=${entry%%:*}
+            fn=${entry#*:}
+            (
+              go test -run '^$' -fuzz="^${fn}$" -fuzztime=30s "$pkg"
+            ) >"${log_dir}/${fn}.log" 2>&1 &
+            pids+=("$!")
+          done
+          failed=0
+          for i in "${!pids[@]}"; do
+            pkg=${targets[$i]%%:*}
+            fn=${targets[$i]#*:}
+            if ! wait "${pids[$i]}"; then
+              printf '::error::Fuzz target failed: %s %s\n' "$pkg" "$fn"
+              cat -- "${log_dir}/${fn}.log"
+              failed=1
+            else
+              printf 'PASS %s %s\n' "$pkg" "$fn"
+            fi
+          done
+          if [ "$failed" -ne 0 ]; then
+            exit 1
+          fi
+
+      - name: Run OS-socket race stress (-count=5)
+        if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
+        shell: bash
+        run: |
+          set -euo pipefail
+          go test -race -count=5 ./dataplane/internal/router ./client/internal/sam ./client/internal/frontend
+          go test -race -count=5 -run '^TestV010' .
+
+      - name: Collect non-blocking benchmark baseline summary
+        if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+            printf '### Pre-Release Benchmark Baseline\n\n```text\n'
+            go test -run '^$' -bench 'Benchmark(X25519|Elligator2|PreparedRoute|PreparedSender|LookupResponder)' -benchmem -count=3 ./cryptography ./dataplane/internal/router ./controlplane/internal/netdb
+            printf '```\n'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Run PR dry-run DST (2 seeds) and fuzz smoke (2 targets, 2s)
+        if: github.event_name == 'pull_request'
+        shell: bash
+        run: |
+          set -euo pipefail
+          for seed in 1 42; do
+            echo "::group::PR dry-run DST seed $seed"
+            DST_LOG=1 GOMAXPROCS=1 GODEBUG=asyncpreemptoff=1,cryptocustomrand=1 GOGC=off DST_SEED="$seed" \
+              go test -count=1 -tags dst -overlay="$RUNNER_TEMP/dst_overlay.json" -run 'TestSim|TestDeterministic' .
+            echo "::endgroup::"
+          done
+          log_dir=$(mktemp -d "${RUNNER_TEMP}/fuzz-smoke.XXXXXX")
+          trap 'rm -rf -- "$log_dir"' EXIT
+          smoke_targets=(
+            "./foundation/internal/i2np:FuzzParseI2NP"
+            "./dataplane/internal/transport/ssu2:FuzzParseSSU2Blocks"
+          )
+          pids=()
+          for entry in "${smoke_targets[@]}"; do
+            pkg=${entry%%:*}
+            fn=${entry#*:}
+            (
+              go test -run '^$' -fuzz="^${fn}$" -fuzztime=2s "$pkg"
+            ) >"${log_dir}/${fn}.log" 2>&1 &
+            pids+=("$!")
+          done
+          failed=0
+          for i in "${!pids[@]}"; do
+            pkg=${smoke_targets[$i]%%:*}
+            fn=${smoke_targets[$i]#*:}
+            if ! wait "${pids[$i]}"; then
+              printf '::error::Dry-run fuzz smoke failed: %s %s\n' "$pkg" "$fn"
+              cat -- "${log_dir}/${fn}.log"
+              failed=1
+            else
+              printf 'PASS %s %s\n' "$pkg" "$fn"
+            fi
+          done
+          if [ "$failed" -ne 0 ]; then
+            exit 1
+          fi
+
+  pre-release-macos:
+    name: Pre-release macOS / arm64
+    if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
+    runs-on: depot-macos-latest
+    timeout-minutes: 15
+    env:
+      GOARCH: arm64
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build packages natively on darwin/arm64
+        run: go build ./...
+
+      - name: Run Unix state and portable transport tests with race detector
+        run: go test -race -count=1 ./state/internal/filesystem_store ./state/internal/secure_store ./state/internal/configuration ./dataplane/internal/transport/ssu2
+
+  pre-release-live-smoke:
+    name: Pre-release Live I2P smoke
+    if: github.ref_type == 'tag'
+    runs-on: depot-ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Run pinned-router SSU2 interop (1-retry isolation)
+        shell: bash
+        run: |
+          set -euo pipefail
+          run_ssu2_interop() {
+            IVNP_STABLE_ROUTERINFO_ACQUIRE=1 \
+            IVNP_STABLE_ROUTER_INFO_OUTPUT="$RUNNER_TEMP/stable-router.info" \
+              go test -tags integration ./controlplane/internal/runtime \
+                -run '^TestAcquireStableRouterInfo$' -count=1 -timeout=3m -v
+            IVNP_STABLE_SSU2_INTEGRATION=1 \
+            IVNP_STABLE_SSU2_ROUTER_INFO="$RUNNER_TEMP/stable-router.info" \
+              go test -tags integration ./dataplane/internal/router \
+                -run '^TestStableRouterSSU2Interop$' -count=1 -timeout=90s -v
+          }
+          if ! run_ssu2_interop; then
+            printf 'Pinned-router SSU2 interop failed on attempt 1; retrying once.\n' >&2
+            run_ssu2_interop
+          fi
+
+      - name: Run in-memory daemon public eepsite fetch (1-retry isolation)
+        shell: bash
+        run: |
+          set -euo pipefail
+          run_eepsite_smoke() {
+            IVNP_LIVE_MEMORY_EEPSITE=1 \
+              go test -tags integration -v -count=1 -timeout=10m \
+                -run '^TestInMemoryDaemonFetchesPublicEepsite$' ./tests/integration
+          }
+          if ! run_eepsite_smoke; then
+            printf 'Public eepsite smoke failed on attempt 1; retrying once.\n' >&2
+            run_eepsite_smoke
+          fi
+
   build:
     name: build ${{ matrix.goos }}/${{ matrix.goarch }}
+    needs: [pre-release-dst-fuzz, pre-release-macos, pre-release-live-smoke]
+    if: ${{ !cancelled() && needs.pre-release-dst-fuzz.result == 'success' && (needs.pre-release-macos.result == 'success' || needs.pre-release-macos.result == 'skipped') && (needs.pre-release-live-smoke.result == 'success' || needs.pre-release-live-smoke.result == 'skipped') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     strategy:
@@ -223,6 +441,7 @@ jobs:
   publish-containers:
     name: Build & attest SLSA v1.0 L2 GHCR images
     needs: [build]
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -431,6 +650,7 @@ jobs:
   publish:
     name: Attest SLSA v1.0 L2 and publish
     needs: [build, publish-containers]
+    if: ${{ !cancelled() && needs.build.result == 'success' && needs.publish-containers.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
