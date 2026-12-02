@@ -64,8 +64,10 @@ Autonomous I2P network indexer and SU3 reseed server (`gosuda.org/ivnp/cmd/ivnp-
 
 | Method | Endpoint | Content-Type | Description |
 | :--- | :--- | :--- | :--- |
-| `GET` | `/` | `text/html; charset=utf-8` | Real-time web dashboard with 256-bucket DHT heatmap and probe telemetry |
-| `GET` | `/stats` | `application/json` | Operational telemetry (`DetailedStatsResponse`: RTT percentiles, bucket fill, diversity, signer metadata) |
+| `GET` | `/` | `text/html; charset=utf-8` | Real-time web dashboard with Public I2P and Dedicated IVNP network tabs, 256-bucket keyspace heatmaps, relay capacity meters, and client setup guides (zero external network origins, strict `script-src 'self'` CSP) |
+| `GET`, `HEAD` | `/assets/styles.css`, `/assets/app.js` | `text/css`, `application/javascript` | Embedded dashboard stylesheet and script served with ETag (`If-None-Match`) and `immutable` caching when `?v=<hash>` matches the asset hash (`max-age=300` otherwise) |
+| `GET` | `/stats` | `application/json` | Operational telemetry (`DetailedStatsResponse`: primary network metrics plus `dedicated_networks` aggregate telemetry when configured; `/stats?netid=<primary>` returns the same payload) |
+| `GET` | `/stats?netid=<id>` | `application/json` | Dedicated network aggregate telemetry (`DedicatedNetworkStats`: archive state, relay/transit limits, transport peer counts, keyspace coverage) for a configured dedicated network ID |
 | `GET` | `/i2pseeds.su3?netid=2` | `application/octet-stream` | Standard I2P SU3 reseed archive for the primary network (RSA-4096 / SHA-512 signed ZIP of `routerInfo-<hash>.dat` files) |
 | `GET` | `/i2pseeds.su3?netid=<id>` | `application/octet-stream` | Co-served dedicated IVNP network SU3 archive when `<id>` is listed in `-dedicated-netids` (`Cache-Control: private`) |
 | `GET` | `/net/<id>/i2pseeds.su3` | `application/octet-stream` | Path-scoped alias for a co-served dedicated IVNP network SU3 archive (`<id> != 2`, `Cache-Control: private`) |
@@ -73,7 +75,7 @@ Autonomous I2P network indexer and SU3 reseed server (`gosuda.org/ivnp/cmd/ivnp-
 | `GET` | `/reseed-rsa.pub.pem` | `text/plain` | 4096-bit RSA public key in PKIX PEM format (alias: `/reseed.pub`) |
 | `GET` | `/health` | `text/plain` | Container liveness probe (returns `OK\n`, HTTP `200`) |
 
-All `/i2pseeds.su3` responses include `Cache-Control: public, max-age=600` and an `ETag` header; conditional requests with a matching `If-None-Match` receive `304 Not Modified`. Certificate and public key endpoints set `Cache-Control: public, max-age=86400`.
+Primary `/i2pseeds.su3` responses set `Cache-Control: public, max-age=<interval>` (default `600`), while dedicated `/i2pseeds.su3?netid=<id>` and `/net/<id>/i2pseeds.su3` responses set `Cache-Control: private, max-age=<interval>`. Both include an `ETag` header and return `304 Not Modified` on matching `If-None-Match` headers (including weak `W/` tags). Configured networks whose initial archive is still building return `503 Service Unavailable`. Certificate and public key endpoints set `Cache-Control: public, max-age=86400`.
 
 Every `-listen` server bounds slow and oversized clients: request headers must arrive within `10s` and the full request within `30s`, each response must finish within `60s`, idle keep-alive connections close after `120s`, and request headers are limited to `16 KiB` (larger requests receive `431 Request Header Fields Too Large`). The listeners have no concurrent connection cap; deploy behind a reverse proxy or firewall rule when one is needed.
 
@@ -154,7 +156,7 @@ Usage of ivnp-reseed:
   -dedicated-netids string
         Comma-separated dedicated IVNP network IDs (1..255, != 2, != -netid)
         co-served on /i2pseeds.su3?netid=<id> and /net/<id>/i2pseeds.su3
-        without leaking metadata to public endpoints (env RESEED_DEDICATED_NETIDS)
+        with isolated peer stores (env RESEED_DEDICATED_NETIDS)
   -dedicated-seed-dir string
         Directory containing per-network net-<id>/*.dat (or *.info) signed
         RouterInfo seed files for dedicated IVNP networks
@@ -276,7 +278,7 @@ Usage of ivnp-reseed:
 `ivnp-reseed` can serve signed SU3 archives for one or more dedicated IVNP networks (for example, the official IVNP dedicated network `netId = 105` or testnet `106`, including peers advertising `VTLS`, `VQUIC`, `NTCP2`, or `SSU2` addresses) from the same server instance while maintaining strict isolation from public I2P (`netId = 2`):
 
 1. **Isolated Dedicated Floodfill Crawler (`-dedicated-crawl=true`)**: When `-dedicated-netids 105` runs alongside the embedded router, `DedicatedNetworkRunner` launches an isolated floodfill `node.Subsystem` per dedicated `netId` sharing the same `-router-port` TCP/UDP port via `SharedPortMux` (with `VTLS`, `VQUIC`, `NTCP2`, and `SSU2` enabled on the dedicated context and strictly `NTCP2`/`SSU2` on public `netId = 2`). Each runner preloads `<dedicated-seed-dir>/net-<id>/*.dat`, harvests newly discovered verified NetDB peers carrying dialable transport addresses, prunes records older than `24h`, runs rate-limited TCP reachability probes (`1500ms` timeout, excluding peers after `2` consecutive failures), and self-anchors its own signed `RouterInfo` when `-router-advertise-host` is set.
-2. **SU3 Packaging & Zero Public Leakage**: On startup, on every `-interval` pass, and immediately after a manual admin import, `DedicatedNetworkRunner.Refresh` verifies signatures and exact `netId` equality, filters out unroutable (`transports=[]`), stale (`> 24h`), and repeatedly unreachable peers, deduplicates by router hash, signs `<data-dir>/i2pseeds-net<id>.su3`, and publishes it on `/i2pseeds.su3?netid=<id>` and `/net/<id>/i2pseeds.su3` with `Cache-Control: private`. The primary public store (`NewPeerStoreForNetwork(2)`) rejects any `RouterInfo` with `netId != 2` or any `VTLS`/`VQUIC` address. Public endpoints (`/`, `/stats`, `/health`, and `/i2pseeds.su3?netid=2`) never expose dedicated `netId`s, peer counts, IP addresses, SNI bitsets, or ShortIDs.
+2. **SU3 Packaging, Isolated Peer Stores & Aggregate Telemetry**: On startup, on every `-interval` pass, and immediately after a manual admin import, `DedicatedNetworkRunner.Refresh` verifies signatures and exact `netId` equality, filters out unroutable (`transports=[]`), stale (`> 24h`), and repeatedly unreachable peers, deduplicates by router hash, signs `<data-dir>/i2pseeds-net<id>.su3`, and publishes it on `/i2pseeds.su3?netid=<id>` and `/net/<id>/i2pseeds.su3` with `Cache-Control: private`. The primary public store (`NewPeerStoreForNetwork(2)`) rejects any `RouterInfo` with `netId != 2` or any `VTLS`/`VQUIC` address. The web dashboard (`/`) and `/stats` (`dedicated_networks` array and `/stats?netid=<id>`) display aggregate operational counters (archive size, peer and floodfill counts, transport counts, transit capacity, and keyspace bucket totals) in dedicated network tabs while never exposing peer IP addresses, router hashes, Veil SNI hostnames, or ShortIDs.
 3. **Separate Admin Listener (`-admin-listen`) for Initial Network Bootstrap**: Bind `-admin-listen 127.0.0.1:8081` (or a non-loopback address with `-admin-token` of at least `16` bytes) to manually extract signed `RouterInfo` records or register bootstrap nodes without touching the public reseed listener:
 
 | Method & Endpoint | Description |

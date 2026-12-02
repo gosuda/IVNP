@@ -228,7 +228,7 @@ Fallback proxying enforces strict target pinning: `ResolveFallbackAddr` routes o
 `ivnp-reseed` serves dedicated IVNP network SU3 archives (including official `netId = 105`) alongside the primary public I2P (`netId = 2`) archive while enforcing strict isolation:
 
 - **Partitioned Stores & Archives**: Each dedicated network (`-dedicated-netids 105`, `-dedicated-seed-dir`) maintains an independent `PeerStore` and signed `ReseedPackage` (`i2pseeds-net105.su3`), served via `/i2pseeds.su3?netid=105` and `/net/105/i2pseeds.su3` with `Cache-Control: private`.
-- **Zero Public Leakage**:
+- **Strict Peer Isolation & Zero Secret Leakage**:
   - Public `netId == 2` stores and archives reject any `RouterInfo` whose `netId != 2` or that publishes non-public `VTLS`/`VQUIC` addresses.
-  - Public dashboard (`/`, `/stats`, `/health`) reports strictly the primary public `netId == 2` store and never exposes dedicated network IDs, peer lists, IPs, or SNI bitsets.
+  - The dashboard (`/`) and stats API (`/stats`, `/stats?netid=<id>`) keep public `netId == 2` top-level counts isolated from `dedicated_networks` aggregate telemetry and never expose peer IP addresses, router hashes, Veil SNIs, or ShortIDs.
   - Dedicated `netId != 2` stores admit verified `RouterInfo` records carrying dialable `VTLS`, `VQUIC`, `NTCP2`, or `SSU2` addresses matching that exact `netId`.

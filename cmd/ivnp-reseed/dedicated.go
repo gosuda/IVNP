@@ -220,12 +220,18 @@ func packageDedicatedPeerMap(byHash map[foundation.Hash]PeerRecord, signerID str
 	}
 	sum := sha256.Sum256(su3Data)
 	etag := `"` + hex.EncodeToString(sum[:8]) + `"`
+	pkgStats := CalculatePackageStats(peers, len(su3Data), etag, now, SelectionStats{
+		Qualified:   len(peers),
+		DiversePool: len(peers),
+	})
+	pkgStats.GateLevel = ""
 	return ReseedPackage{
 		GeneratedAt:    now,
 		PeerCount:      len(peers),
 		FloodfillCount: floodCount,
 		SU3Data:        su3Data,
 		ETag:           etag,
+		Stats:          pkgStats,
 	}, nil
 }
 
@@ -313,6 +319,7 @@ type DedicatedRunnerConfig struct {
 	PrivKey           *rsa.PrivateKey
 	Server            *ReseedServer
 	Logger            *slog.Logger
+	RefreshInterval   time.Duration
 	CrawlEnabled      bool
 	Transit           bool
 	MaxTransitTunnels int
@@ -342,6 +349,20 @@ type DedicatedNetworkRunner struct {
 	peers map[foundation.Hash]PeerRecord
 	// +checklocks:mu
 	subsystem *node.Subsystem
+	// +checklocks:mu
+	cachedLocalRaw []byte
+	// +checklocks:mu
+	cachedLocalRec PeerRecord
+	// +checklocks:mu
+	cachedLocalValid bool
+	// +checklocks:mu
+	cachedStatus controlplane.ManagementStatus
+	// +checklocks:mu
+	cachedStatusValid bool
+	// +checklocks:mu
+	cachedStatusAt time.Time
+	// +checklocks:mu
+	cachedRunning bool
 }
 
 func NewDedicatedNetworkRunner(cfg DedicatedRunnerConfig) (*DedicatedNetworkRunner, error) {
@@ -494,6 +515,7 @@ func (r *DedicatedNetworkRunner) Start(ctx context.Context) error {
 	r.mu.Lock()
 	r.subsystem = sub
 	r.mu.Unlock()
+	r.refreshCrawlerTelemetry(ctx, sub)
 	if r.cfg.Logger != nil {
 		localHash := sub.Hash()
 		r.cfg.Logger.Info("dedicated floodfill crawler started",
@@ -554,6 +576,7 @@ func (r *DedicatedNetworkRunner) CrawlStep(ctx context.Context) int {
 	added := r.harvestFromSubsystem(sub)
 	r.probeDedicatedPeers(ctx)
 	_ = sub.TriggerTunnelProbe(ctx)
+	r.refreshCrawlerTelemetry(ctx, sub)
 	return added
 }
 
@@ -772,6 +795,9 @@ func (r *DedicatedNetworkRunner) Refresh(ctx context.Context) {
 		}
 		return
 	}
+	if r.cfg.RefreshInterval > 0 {
+		pkg.Stats.EpochStartedAt = now.Truncate(r.cfg.RefreshInterval)
+	}
 	publishDedicatedPackage(r.cfg.NetID, r.su3Path, pkg, r.cfg.Server, r.cfg.Logger)
 	_ = ctx
 }
@@ -846,4 +872,236 @@ func (r *DedicatedNetworkRunner) PeerSnapshot() []PeerRecord {
 		return bytes.Compare(a.Hash[:], b.Hash[:])
 	})
 	return out
+}
+
+func dedicatedNetworkDisplayName(netID uint8) string {
+	switch netID {
+	case 105:
+		return "IVNP Dedicated"
+	case 106:
+		return "IVNP Testnet"
+	default:
+		return fmt.Sprintf("IVNP Net %d", netID)
+	}
+}
+
+func enabledDedicatedTransports(p NetworkTransportPolicy) []string {
+	transports := make([]string, 0, 4)
+	if !p.DisableVQUIC {
+		transports = append(transports, "VQUIC")
+	}
+	if !p.DisableVTLS {
+		transports = append(transports, "VTLS")
+	}
+	if !p.DisableNTCP2 {
+		transports = append(transports, "NTCP2")
+	}
+	if !p.DisableSSU2 {
+		transports = append(transports, "SSU2")
+	}
+	return transports
+}
+
+const (
+	dedicatedTelemetryCacheTTL              = 2 * time.Second
+	dedicatedRouterDefaultMaxTransitTunnels = 2048
+)
+
+// refreshCrawlerTelemetry updates the cached crawler readiness snapshot and
+// parsed local RouterInfo without holding r.mu across subsystem calls or
+// re-verifying unchanged RouterInfo bytes.
+func (r *DedicatedNetworkRunner) refreshCrawlerTelemetry(ctx context.Context, sub *node.Subsystem) {
+	if r == nil || sub == nil {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	running := sub.Status().Running
+	statusCtx, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
+	clientStatus, statusErr := sub.ClientStatus(statusCtx)
+	cancel()
+
+	localRaw, localErr := sub.ExportLocalRouterInfo()
+	var (
+		updateLocal bool
+		localValid  bool
+		localRec    PeerRecord
+	)
+	if localErr == nil && len(localRaw) > 0 {
+		r.mu.Lock()
+		unchanged := bytes.Equal(r.cachedLocalRaw, localRaw)
+		r.mu.Unlock()
+		if !unchanged {
+			updateLocal = true
+			if rec, ri, parseErr := parseAndVerifyRouterInfoForNet(localRaw, r.cfg.NetID); parseErr == nil && routerInfoHasRoutableAddress(ri) {
+				localValid = true
+				localRec = rec
+			}
+		}
+	}
+
+	now := time.Now()
+	r.mu.Lock()
+	r.cachedRunning = running
+	if statusErr == nil {
+		r.cachedStatus = clientStatus
+		r.cachedStatusValid = true
+	}
+	r.cachedStatusAt = now
+	if updateLocal {
+		r.cachedLocalRaw = bytes.Clone(localRaw)
+		r.cachedLocalRec = localRec
+		r.cachedLocalValid = localValid
+	}
+	r.mu.Unlock()
+}
+
+// StatsSnapshot computes aggregate operational metrics for this dedicated
+// network without exposing peer IP addresses, router hashes, SNIs, or ShortIDs.
+func (r *DedicatedNetworkRunner) StatsSnapshot(ctx context.Context) DedicatedNetworkStats {
+	if r == nil {
+		return DedicatedNetworkStats{}
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	r.mu.Lock()
+	sub := r.subsystem
+	needRefresh := sub != nil && (r.cachedStatusAt.IsZero() || time.Since(r.cachedStatusAt) >= dedicatedTelemetryCacheTTL)
+	r.mu.Unlock()
+	if needRefresh {
+		r.refreshCrawlerTelemetry(ctx, sub)
+	}
+
+	var (
+		totalIndexed   int
+		reachable      int
+		floodfills     int
+		transports     TransportBreakdown
+		distribution   [256]uint16
+		coveredBuckets int
+		seenSubnets16  = make(map[[2]byte]struct{})
+		seenSubnets24  = make(map[[3]byte]struct{})
+		seenV4         = make(map[netip.Addr]struct{})
+		seenV6         = make(map[netip.Addr]struct{})
+		seenFamilies   = make(map[string]struct{})
+	)
+	accumulate := func(p PeerRecord) {
+		totalIndexed++
+		bucket := int(p.Hash[0])
+		if distribution[bucket] == 0 {
+			coveredBuckets++
+		}
+		distribution[bucket]++
+		if p.Stats.IsReachable {
+			reachable++
+		}
+		if p.IsFloodfill {
+			floodfills++
+		}
+		if p.HasNTCP2 {
+			transports.NTCP2++
+		}
+		if p.HasSSU2 {
+			transports.SSU2++
+		}
+		if p.HasVTLS {
+			transports.VTLS++
+		}
+		if p.HasVQUIC {
+			transports.VQUIC++
+		}
+		if p.Family != "" {
+			seenFamilies[p.Family] = struct{}{}
+		}
+		for _, ip := range p.IPv4 {
+			if ip.Is4() {
+				seenV4[ip] = struct{}{}
+				seenSubnets16[IPv4Subnet16(ip)] = struct{}{}
+				seenSubnets24[IPv4Subnet24(ip)] = struct{}{}
+			}
+		}
+		for _, ip := range p.IPv6 {
+			if ip.Is6() {
+				seenV6[ip] = struct{}{}
+			}
+		}
+	}
+
+	r.mu.Lock()
+	cfg := r.cfg
+	hasLocal := r.subsystem != nil && r.cachedLocalValid
+	localRec := r.cachedLocalRec
+	cachedRunning := r.subsystem != nil && r.cachedRunning
+	cachedStatusValid := r.subsystem != nil && r.cachedStatusValid
+	cachedStatus := r.cachedStatus
+	for h, p := range r.peers {
+		if hasLocal && h == localRec.Hash {
+			continue
+		}
+		accumulate(p)
+	}
+	r.mu.Unlock()
+	if hasLocal {
+		accumulate(localRec)
+	}
+
+	var (
+		crawler        DedicatedCrawlerStats
+		enabledTrNames []string
+	)
+	if cfg.CrawlEnabled {
+		enabledTrNames = enabledDedicatedTransports(cfg.TransportPolicy)
+		crawler = DedicatedCrawlerStats{
+			Enabled:     true,
+			Running:     cachedRunning,
+			Floodfill:   true,
+			Transit:     cfg.Transit,
+			IPv6:        cfg.IPv6,
+			MaxSessions: cmp.Or(cfg.MaxSessions, defaultDedicatedMaxSessions),
+		}
+		if cfg.Transit {
+			crawler.MaxTransitTunnels = cmp.Or(cfg.MaxTransitTunnels, dedicatedRouterDefaultMaxTransitTunnels)
+			crawler.MaxTransitBPS = cfg.MaxTransitBPS
+		}
+		if cachedStatusValid {
+			crawler.Ready = cachedStatus.Ready
+			crawler.Floodfill = cachedStatus.Readiness.FloodfillConfigured
+			crawler.Transit = cachedStatus.Readiness.TransitConfigured
+			crawler.RouterReachable = cachedStatus.Readiness.RouterReachable
+			crawler.NetDBRouters = cachedStatus.Readiness.NetDBRouters
+			crawler.ExploratoryInboundTunnels = cachedStatus.Readiness.ExploratoryInboundTunnels
+			crawler.ExploratoryOutboundTunnels = cachedStatus.Readiness.ExploratoryOutboundTunnels
+			crawler.ParticipatingTunnels = cachedStatus.Readiness.ParticipatingTunnels
+		}
+	}
+
+	return DedicatedNetworkStats{
+		NetworkID:         cfg.NetID,
+		Name:              dedicatedNetworkDisplayName(cfg.NetID),
+		ArchivePath:       fmt.Sprintf("/i2pseeds.su3?netid=%d", cfg.NetID),
+		AltArchivePath:    fmt.Sprintf("/net/%d/i2pseeds.su3", cfg.NetID),
+		EnabledTransports: enabledTrNames,
+		TotalIndexed:      totalIndexed,
+		ReachablePeers:    reachable,
+		FloodfillPeers:    floodfills,
+		Transports:        transports,
+		Diversity: DiversityStats{
+			UniqueIPv4Subnets16: len(seenSubnets16),
+			UniqueIPv4Subnets24: len(seenSubnets24),
+			UniqueIPv4Count:     len(seenV4),
+			UniqueIPv6Count:     len(seenV6),
+			UniqueFamilies:      len(seenFamilies),
+		},
+		KBuckets: KBucketStats{
+			TotalBuckets:    256,
+			CoveredBuckets:  coveredBuckets,
+			CoveragePercent: float64(coveredBuckets) / 256.0 * 100.0,
+			Distribution:    distribution,
+		},
+		Crawler: crawler,
+	}
 }

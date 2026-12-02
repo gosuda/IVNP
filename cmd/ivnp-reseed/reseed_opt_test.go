@@ -411,6 +411,18 @@ func TestReseedServerStatsCacheInvalidation(t *testing.T) {
 	if s4.CertificatePEM != "CERT-PEM" || s4.PublicKeyPEM != "PUB-PEM" {
 		t.Fatalf("after SetSigningMaterial: cert=%q pub=%q", s4.CertificatePEM, s4.PublicKeyPEM)
 	}
+
+	// Registering a dedicated package invalidates cache immediately and stays sorted.
+	if err := srv.RegisterDedicatedPackage(106, ReseedPackage{PeerCount: 1, SU3Data: []byte("su3-106"), ETag: `"d106"`}); err != nil {
+		t.Fatalf("RegisterDedicatedPackage(106): %v", err)
+	}
+	if err := srv.RegisterDedicatedPackage(105, ReseedPackage{PeerCount: 2, SU3Data: []byte("su3-105"), ETag: `"d105"`}); err != nil {
+		t.Fatalf("RegisterDedicatedPackage(105): %v", err)
+	}
+	s5 := srv.calculateStats()
+	if len(s5.DedicatedNetworks) != 2 || s5.DedicatedNetworks[0].NetworkID != 105 || s5.DedicatedNetworks[1].NetworkID != 106 {
+		t.Fatalf("dedicated_networks = %+v, want sorted [105, 106]", s5.DedicatedNetworks)
+	}
 }
 
 func TestStatsStructLayouts(t *testing.T) {

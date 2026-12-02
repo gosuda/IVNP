@@ -136,7 +136,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	minProbeRate := flags.Float64("min-probe-rate", 0.85, "minimum probe success rate for the strict qualification gate (0-1)")
 	interval := flags.Duration("interval", 10*time.Minute, "refresh interval for harvesting, probing, and packaging")
 	netID := flags.Uint("netid", 2, "I2P network ID")
-	dedicatedNetIDsFlag := flags.String("dedicated-netids", envOr("RESEED_DEDICATED_NETIDS", ""), "comma-separated dedicated IVNP network IDs (1..255, != 2) co-served on /i2pseeds.su3?netid=<id> and /net/<id>/i2pseeds.su3 without leaking to public endpoints")
+	dedicatedNetIDsFlag := flags.String("dedicated-netids", envOr("RESEED_DEDICATED_NETIDS", ""), "comma-separated dedicated IVNP network IDs (1..255, != 2) co-served on /i2pseeds.su3?netid=<id> and /net/<id>/i2pseeds.su3 with isolated peer stores")
 	dedicatedSeedDir := flags.String("dedicated-seed-dir", envOr("RESEED_DEDICATED_SEED_DIR", ""), "directory containing per-network net-<id>/*.dat RouterInfo seed files for dedicated IVNP networks (default <data-dir>/dedicated-seeds)")
 	dedicatedCrawl := flags.Bool("dedicated-crawl", envBoolOr("RESEED_DEDICATED_CRAWL", true), "run isolated embedded floodfill crawler router(s) for -dedicated-netids sharing -router-port via SharedPortMux (env RESEED_DEDICATED_CRAWL; disabled when -no-router is set)")
 	dedicatedTransit := flags.Bool("dedicated-transit", envBoolOr("RESEED_DEDICATED_TRANSIT", false), "allow bounded transit tunnel participation on dedicated crawler routers for -dedicated-netids; primary public crawler always disables transit (env RESEED_DEDICATED_TRANSIT)")
@@ -443,6 +443,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 			PrivKey:           rsaPrivKey,
 			Server:            server,
 			Logger:            logger,
+			RefreshInterval:   *interval,
 			CrawlEnabled:      !*noRouter && *dedicatedCrawl,
 			Transit:           *dedicatedTransit,
 			MaxTransitTunnels: *dedicatedMaxTransitTunnels,
@@ -467,6 +468,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 			logger.Error("failed to start dedicated network runner", "netid", id, "error", startErr)
 			_ = runner.Close()
 			return 1
+		}
+		if regErr := server.RegisterDedicatedRunner(id, runner); regErr != nil {
+			logger.Warn("failed to register dedicated runner telemetry", "netid", id, "error", regErr)
 		}
 		dedicatedRunners[id] = runner
 		defer func(r *DedicatedNetworkRunner) {

@@ -224,21 +224,64 @@ func TestDedicatedReseedIsolationAndMultiNetworkServing(t *testing.T) {
 		t.Fatalf("GET /i2pseeds.su3?netid=99 status = %d, want 400", recUnknown.Code)
 	}
 
-	// Zero Public Leakage audit on /, /stats, and /health!
+	// Aggregate dedicated network stats appear in /stats and /stats?netid=105,
+	// while public netId=2 top-level counts stay uncontaminated and ZERO peer-level
+	// secrets (IPs, hashes, SNIs, ShortIDs) ever leak on any public endpoint.
+	recStats := httptest.NewRecorder()
+	srv.ServeHTTP(recStats, httptest.NewRequest(http.MethodGet, "/stats", nil))
+	if recStats.Code != http.StatusOK {
+		t.Fatalf("GET /stats status = %d", recStats.Code)
+	}
+	var allStats DetailedStatsResponse
+	if err := json.Unmarshal(recStats.Body.Bytes(), &allStats); err != nil {
+		t.Fatalf("decode /stats: %v", err)
+	}
+	if allStats.NetworkID != 2 || allStats.TotalIndexed != 1 || allStats.PublishedPeers != 1 {
+		t.Fatalf("public top-level stats contaminated: net=%d indexed=%d published=%d",
+			allStats.NetworkID, allStats.TotalIndexed, allStats.PublishedPeers)
+	}
+	if len(allStats.DedicatedNetworks) != 1 || allStats.DedicatedNetworks[0].NetworkID != 105 || allStats.DedicatedNetworks[0].PublishedPeers != 2 {
+		t.Fatalf("dedicated_networks = %+v, want 1 entry for netId=105 with 2 published peers", allStats.DedicatedNetworks)
+	}
+
+	// Dedicated query endpoint /stats?netid=105 returns that dedicated network's aggregate stats directly.
+	recDedStats := httptest.NewRecorder()
+	srv.ServeHTTP(recDedStats, httptest.NewRequest(http.MethodGet, "/stats?netid=105", nil))
+	if recDedStats.Code != http.StatusOK {
+		t.Fatalf("GET /stats?netid=105 status = %d", recDedStats.Code)
+	}
+	var dedOnlyStats DedicatedNetworkStats
+	if err := json.Unmarshal(recDedStats.Body.Bytes(), &dedOnlyStats); err != nil {
+		t.Fatalf("decode /stats?netid=105: %v", err)
+	}
+	if dedOnlyStats.NetworkID != 105 || dedOnlyStats.PublishedPeers != 2 || dedOnlyStats.ArchivePath != "/i2pseeds.su3?netid=105" {
+		t.Fatalf("GET /stats?netid=105 = %+v", dedOnlyStats)
+	}
+
+	// Unknown or invalid /stats?netid returns 400.
+	for _, bad := range []string{"/stats?netid=99", "/stats?netid=0", "/stats?netid=abc"} {
+		recBad := httptest.NewRecorder()
+		srv.ServeHTTP(recBad, httptest.NewRequest(http.MethodGet, bad, nil))
+		if recBad.Code != http.StatusBadRequest {
+			t.Fatalf("GET %s status = %d, want 400", bad, recBad.Code)
+		}
+	}
+
+	// Zero secret/peer-level leakage audit on /, /stats, /stats?netid=105, and /health!
 	h1 := dedVTLS.Hash()
 	h2 := dedVQUIC.Hash()
 	dedHash1 := foundation.EncodeI2PBase64(h1[:])
 	dedHash2 := foundation.EncodeI2PBase64(h2[:])
-	for _, endpoint := range []string{"/", "/stats", "/health"} {
+	for _, endpoint := range []string{"/", "/stats", "/stats?netid=105", "/health"} {
 		rec := httptest.NewRecorder()
 		srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, endpoint, nil))
 		if rec.Code != http.StatusOK {
 			t.Fatalf("GET %s status = %d", endpoint, rec.Code)
 		}
 		body := rec.Body.String()
-		for _, forbidden := range []string{"VTLS", "VQUIC", "deadbeef11223344", "swcdn.apple.com", "secret-dedicated-vquic.example", "203.0.113.", dedHash1, dedHash2, `"network_id":105`} {
+		for _, forbidden := range []string{"deadbeef11223344", "swcdn.apple.com", "secret-dedicated-vquic.example", "203.0.113.", dedHash1, dedHash2} {
 			if strings.Contains(body, forbidden) {
-				t.Fatalf("public endpoint %s leaked dedicated token %q", endpoint, forbidden)
+				t.Fatalf("endpoint %s leaked dedicated peer/veil secret %q", endpoint, forbidden)
 			}
 		}
 	}
@@ -398,11 +441,22 @@ func TestDedicatedReseedLiveCrawlerAndAdminAPI(t *testing.T) {
 		t.Fatalf("admin peer JSON export mismatch: status=%d err=%v", recPeerJSON.Code, err)
 	}
 
-	// 6. Verify public /stats still has zero dedicated leakage.
+	if err := srv.RegisterDedicatedRunner(105, runner); err != nil {
+		t.Fatalf("RegisterDedicatedRunner(105): %v", err)
+	}
+
+	// 6. Verify /stats and /stats?netid=105 expose live dedicated crawler aggregate stats with zero peer-secret leakage.
 	recStats := httptest.NewRecorder()
 	srv.ServeHTTP(recStats, httptest.NewRequest(http.MethodGet, "/stats", nil))
-	if strings.Contains(recStats.Body.String(), "cafebabe00112233") || strings.Contains(recStats.Body.String(), "203.0.113.55") {
-		t.Fatalf("public /stats leaked dedicated admin-imported peer")
+	if strings.Contains(recStats.Body.String(), "cafebabe00112233") || strings.Contains(recStats.Body.String(), "203.0.113.55") || strings.Contains(recStats.Body.String(), "swcdn.apple.com") {
+		t.Fatalf("public /stats leaked dedicated admin-imported peer secret")
+	}
+	var liveStats DetailedStatsResponse
+	if err := json.Unmarshal(recStats.Body.Bytes(), &liveStats); err != nil {
+		t.Fatalf("decode live /stats: %v", err)
+	}
+	if len(liveStats.DedicatedNetworks) != 1 || !liveStats.DedicatedNetworks[0].Crawler.Running || liveStats.DedicatedNetworks[0].Transports.VTLS < 1 {
+		t.Fatalf("unexpected live dedicated stats: %+v", liveStats.DedicatedNetworks)
 	}
 }
 
@@ -527,5 +581,121 @@ func TestDedicatedPackageFiltersUnroutableStaleAndFailedPeers(t *testing.T) {
 	}
 	if pkg.PeerCount != 1 {
 		t.Fatalf("packageDedicatedPeerMap PeerCount = %d, want 1 (only fresh routable reachable peer)", pkg.PeerCount)
+	}
+}
+
+func TestDedicatedStatsEdgeCasesConcurrencyAndSecretIsolation(t *testing.T) {
+	// 1. Nil receiver and nil context must not panic.
+	var nilRunner *DedicatedNetworkRunner
+	if st := nilRunner.StatsSnapshot(t.Context()); st.NetworkID != 0 {
+		t.Fatalf("nil StatsSnapshot = %+v, want zero", st)
+	}
+
+	// 2. Static-only dedicated runner (CrawlEnabled: false) zeroes transit/session/transports
+	// even if Transit is set in config, and returns 503 (not 400) before its first archive builds.
+	pubStore := NewPeerStoreForNetwork(2)
+	srv := NewReseedServer(ServerConfig{NetworkID: 2, SignerID: "reseed@ivnp.test", CacheDuration: time.Minute}, pubStore)
+
+	staticRunner, err := NewDedicatedNetworkRunner(DedicatedRunnerConfig{
+		NetID:             105,
+		CrawlEnabled:      false,
+		Transit:           true,
+		MaxTransitTunnels: 4096,
+		MaxTransitBPS:     12500000,
+		MaxSessions:       256,
+		Server:            srv,
+		TransportPolicy: NetworkTransportPolicy{
+			VTLSSNIs:      []string{"secret-vtls-sni.example"},
+			VTLSFallback:  "198.51.100.77:443",
+			VQUICSNIs:     []string{"secret-vquic-sni.example"},
+			VQUICFallback: "198.51.100.78:443",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.RegisterDedicatedRunner(105, staticRunner); err != nil {
+		t.Fatalf("RegisterDedicatedRunner(105): %v", err)
+	}
+
+	// Configured dedicated network with no SU3 yet returns 503 Service Unavailable.
+	for _, su3Path := range []string{"/i2pseeds.su3?netid=105", "/net/105/i2pseeds.su3"} {
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, su3Path, nil))
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("GET %s before build status = %d, want 503", su3Path, rec.Code)
+		}
+	}
+
+	// /stats?netid=105 reports static-only runner with transit disabled and zero secret leakage.
+	recStatic := httptest.NewRecorder()
+	srv.ServeHTTP(recStatic, httptest.NewRequest(http.MethodGet, "/stats?netid=105", nil))
+	if recStatic.Code != http.StatusOK {
+		t.Fatalf("GET /stats?netid=105 status = %d", recStatic.Code)
+	}
+	body := recStatic.Body.String()
+	for _, secret := range []string{"secret-vtls-sni.example", "secret-vquic-sni.example", "198.51.100.77", "198.51.100.78"} {
+		if strings.Contains(body, secret) {
+			t.Fatalf("/stats?netid=105 leaked secret %q", secret)
+		}
+	}
+	var st DedicatedNetworkStats
+	if err := json.Unmarshal(recStatic.Body.Bytes(), &st); err != nil {
+		t.Fatalf("decode /stats?netid=105: %v", err)
+	}
+	if st.Crawler.Enabled || st.Crawler.Running || st.Crawler.Transit {
+		t.Fatalf("static-only runner reported active crawler flags: %+v", st.Crawler)
+	}
+	if st.Crawler.MaxTransitTunnels != 0 || st.Crawler.MaxTransitBPS != 0 || st.Crawler.MaxSessions != 0 || len(st.EnabledTransports) != 0 {
+		t.Fatalf("static-only runner reported non-zero crawler limits: %+v (transports=%v)", st.Crawler, st.EnabledTransports)
+	}
+
+	// /stats?netid=2 returns primary DetailedStatsResponse.
+	recPrimary := httptest.NewRecorder()
+	srv.ServeHTTP(recPrimary, httptest.NewRequest(http.MethodGet, "/stats?netid=2", nil))
+	if recPrimary.Code != http.StatusOK {
+		t.Fatalf("GET /stats?netid=2 status = %d", recPrimary.Code)
+	}
+	var primaryResp DetailedStatsResponse
+	if err := json.Unmarshal(recPrimary.Body.Bytes(), &primaryResp); err != nil || primaryResp.NetworkID != 2 || len(primaryResp.DedicatedNetworks) != 1 {
+		t.Fatalf("GET /stats?netid=2 = %+v, err=%v", primaryResp, err)
+	}
+
+	// 3. Concurrent reads and writes across /stats, /, StatsSnapshot, and RegisterDedicatedPackage under -race.
+	done := make(chan struct{})
+	errCh := make(chan error, 8)
+	for range 4 {
+		go func() {
+			for {
+				select {
+				case <-done:
+					return
+				default:
+					r1 := httptest.NewRecorder()
+					srv.ServeHTTP(r1, httptest.NewRequest(http.MethodGet, "/stats", nil))
+					r2 := httptest.NewRecorder()
+					srv.ServeHTTP(r2, httptest.NewRequest(http.MethodGet, "/", nil))
+					_ = staticRunner.StatsSnapshot(t.Context())
+				}
+			}
+		}()
+	}
+	for i := range 20 {
+		if err := srv.RegisterDedicatedPackage(105, ReseedPackage{
+			GeneratedAt:    time.Now(),
+			PeerCount:      1 + (i % 3),
+			FloodfillCount: 1,
+			SU3Data:        []byte("concurrent-su3"),
+			ETag:           `"c` + strconv.Itoa(i) + `"`,
+		}); err != nil {
+			errCh <- err
+			break
+		}
+	}
+	close(done)
+	select {
+	case err := <-errCh:
+		t.Fatal(err)
+	default:
 	}
 }

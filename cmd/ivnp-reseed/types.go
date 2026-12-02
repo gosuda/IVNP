@@ -114,7 +114,7 @@ type KBucketStats struct {
 
 type PackageStats struct {
 	// Pointer-bearing fields first to minimize GC pointer scan span.
-	GateLevel       string    `json:"gate_level"`
+	GateLevel       string    `json:"gate_level,omitempty"`
 	ETag            string    `json:"etag"`
 	EpochStartedAt  time.Time `json:"epoch_started_at"`
 	LastGeneratedAt time.Time `json:"last_generated_at"`
@@ -150,26 +150,79 @@ type PackageStats struct {
 	BucketFloodfill    [256]uint16 `json:"bucket_floodfill"`
 }
 
+// TransportBreakdown summarizes advertised transport counts across indexed peers.
+type TransportBreakdown struct {
+	NTCP2 int `json:"ntcp2"`
+	SSU2  int `json:"ssu2"`
+	VTLS  int `json:"vtls"`
+	VQUIC int `json:"vquic"`
+}
+
+// DedicatedCrawlerStats exposes aggregate operational state for a dedicated
+// network's embedded floodfill/transit runner without revealing peer IPs,
+// router hashes, Veil SNIs, or ShortIDs.
+type DedicatedCrawlerStats struct {
+	NetDBRouters               uint64 `json:"netdb_routers"`
+	ExploratoryInboundTunnels  uint64 `json:"exploratory_inbound_tunnels"`
+	ExploratoryOutboundTunnels uint64 `json:"exploratory_outbound_tunnels"`
+	ParticipatingTunnels       uint64 `json:"participating_tunnels"`
+	MaxTransitBPS              int64  `json:"max_transit_bps"`
+	MaxTransitTunnels          int    `json:"max_transit_tunnels"`
+	MaxSessions                int    `json:"max_sessions"`
+	Enabled                    bool   `json:"enabled"`
+	Running                    bool   `json:"running"`
+	Ready                      bool   `json:"ready"`
+	Floodfill                  bool   `json:"floodfill"`
+	Transit                    bool   `json:"transit"`
+	IPv6                       bool   `json:"ipv6"`
+	RouterReachable            bool   `json:"router_reachable"`
+}
+
+// DedicatedNetworkStats captures aggregate telemetry and archive state for one
+// co-served dedicated IVNP network (for example netId 105).
+type DedicatedNetworkStats struct {
+	// Pointer-bearing fields first.
+	Name              string       `json:"name"`
+	ArchivePath       string       `json:"archive_path"`
+	AltArchivePath    string       `json:"alt_archive_path"`
+	EnabledTransports []string     `json:"enabled_transports,omitempty"`
+	LastGeneratedAt   time.Time    `json:"last_generated_at"`
+	Package           PackageStats `json:"package"`
+
+	// Pointer-free tail.
+	TotalIndexed   int                   `json:"total_indexed"`
+	ReachablePeers int                   `json:"reachable_peers"`
+	FloodfillPeers int                   `json:"floodfill_peers"`
+	PublishedPeers int                   `json:"published_peers"`
+	Transports     TransportBreakdown    `json:"transports"`
+	Diversity      DiversityStats        `json:"diversity"`
+	KBuckets       KBucketStats          `json:"kbuckets"`
+	Crawler        DedicatedCrawlerStats `json:"crawler"`
+	NetworkID      uint8                 `json:"network_id"`
+}
+
 type DetailedStatsResponse struct {
 	// Pointer-bearing fields first; Package's 4 pointer-bearing fields stay contiguous
 	// with these so GC stops scanning before the pointer-free metrics and KBuckets tail.
-	Version         string          `json:"version"`
-	ExplorationMode ExplorationMode `json:"exploration_mode,omitempty"`
-	SignerID        string          `json:"signer_id,omitempty"`
-	CertificatePEM  string          `json:"certificate_pem,omitempty"`
-	PublicKeyPEM    string          `json:"public_key_pem,omitempty"`
-	LastGeneratedAt time.Time       `json:"last_generated_at"`
-	Package         PackageStats    `json:"package"`
+	Version           string                  `json:"version"`
+	ExplorationMode   ExplorationMode         `json:"exploration_mode,omitempty"`
+	SignerID          string                  `json:"signer_id,omitempty"`
+	CertificatePEM    string                  `json:"certificate_pem,omitempty"`
+	PublicKeyPEM      string                  `json:"public_key_pem,omitempty"`
+	DedicatedNetworks []DedicatedNetworkStats `json:"dedicated_networks,omitempty"`
+	LastGeneratedAt   time.Time               `json:"last_generated_at"`
+	Package           PackageStats            `json:"package"`
 
 	// Pointer-free tail.
-	UptimeSeconds  int64          `json:"uptime_seconds"`
-	TotalIndexed   int            `json:"total_indexed"`
-	ReachablePeers int            `json:"reachable_peers"`
-	FloodfillPeers int            `json:"floodfill_peers"`
-	PublishedPeers int            `json:"published_peers"`
-	AverageEWMARTT time.Duration  `json:"average_ewma_rtt_ms"`
-	RTT            RTTStats       `json:"rtt"`
-	Diversity      DiversityStats `json:"diversity"`
-	KBuckets       KBucketStats   `json:"kbuckets"`
-	NetworkID      uint8          `json:"network_id"`
+	UptimeSeconds  int64              `json:"uptime_seconds"`
+	TotalIndexed   int                `json:"total_indexed"`
+	ReachablePeers int                `json:"reachable_peers"`
+	FloodfillPeers int                `json:"floodfill_peers"`
+	PublishedPeers int                `json:"published_peers"`
+	AverageEWMARTT time.Duration      `json:"average_ewma_rtt_ms"`
+	RTT            RTTStats           `json:"rtt"`
+	Transports     TransportBreakdown `json:"transports"`
+	Diversity      DiversityStats     `json:"diversity"`
+	KBuckets       KBucketStats       `json:"kbuckets"`
+	NetworkID      uint8              `json:"network_id"`
 }

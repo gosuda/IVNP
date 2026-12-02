@@ -1,0 +1,533 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>IVNP Reseed</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%231e4bd8'/%3E%3Cpath d='M9 22V10h3.2v12H9zm7.2 0V10h3.6l3.2 7.2V10H26v12h-3.4l-3.4-7.5V22h-3z' fill='%23ffffff'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/assets/styles.css?v={{STYLES_VERSION}}">
+</head>
+<body>
+  <header class="site-header" id="site-header">
+    <div class="header-inner">
+      <div class="header-brand-group">
+        <a class="wordmark" href="/">IVNP Reseed</a>
+        <nav class="network-tabs" id="network-tabs" role="tablist" aria-label="Networks" hidden></nav>
+      </div>
+      <div class="header-controls">
+        <span class="header-meta" id="header-uptime" title="Server uptime">Uptime -</span>
+        <div class="segmented-control" role="group" aria-label="Polling mode">
+          <button type="button" class="seg-btn is-active" id="btn-poll-auto" aria-pressed="true">Auto</button>
+          <button type="button" class="seg-btn" id="btn-poll-pause" aria-pressed="false">Pause</button>
+        </div>
+        <button type="button" class="btn-quiet" id="btn-refresh-now">Refresh</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="page-main">
+    <div class="band-wrap">
+      <section class="workspace-band" aria-labelledby="network-heading">
+        <div class="overview-col">
+          <h1 class="network-heading" id="network-heading">Public I2P reseed pool</h1>
+          <p class="network-summary" id="network-summary">Signed bootstrap archive refreshed on each epoch from the live floodfill crawl.</p>
+
+          <div class="lead-metric">
+            <span class="lead-number" id="hero-figure" aria-live="polite">0</span>
+            <span class="lead-unit" id="hero-unit">peers in current signed archive</span>
+          </div>
+
+          <dl class="summary-ledger">
+            <div class="ledger-cell">
+              <dt>Indexed peers</dt>
+              <dd id="stat-indexed">0</dd>
+            </div>
+            <div class="ledger-cell">
+              <dt>Reachable</dt>
+              <dd id="stat-reachable">0</dd>
+            </div>
+            <div class="ledger-cell">
+              <dt>Floodfills</dt>
+              <dd id="stat-floodfills">0</dd>
+            </div>
+            <div class="ledger-cell">
+              <dt>Next rebuild</dt>
+              <dd id="stat-next">Pending</dd>
+            </div>
+          </dl>
+        </div>
+
+        <aside class="archive-console" aria-label="Signed reseed archive">
+          <div class="console-head">
+            <span class="console-file" id="su3-name">i2pseeds.su3?netid=2</span>
+            <span class="console-format">SU3 / RSA-4096</span>
+          </div>
+          <dl class="console-ledger">
+            <div class="console-row">
+              <dt>Network ID</dt>
+              <dd id="su3-netid">2</dd>
+            </div>
+            <div class="console-row">
+              <dt>Archive peers</dt>
+              <dd id="su3-peers">0</dd>
+            </div>
+            <div class="console-row">
+              <dt>Archive size</dt>
+              <dd id="su3-size">Pending</dd>
+            </div>
+            <div class="console-row">
+              <dt>ETag</dt>
+              <dd id="su3-etag">Pending</dd>
+            </div>
+            <div class="console-row">
+              <dt>Generated</dt>
+              <dd id="su3-generated">Pending</dd>
+            </div>
+            <div class="console-row" id="row-su3-alt" hidden>
+              <dt>Alias path</dt>
+              <dd id="su3-alt-path"></dd>
+            </div>
+          </dl>
+          <a class="btn-primary" id="btn-dl-su3" href="/i2pseeds.su3?netid=2">Download signed archive</a>
+          <div class="console-url-row">
+            <code class="console-url" id="su3-url-console">/i2pseeds.su3?netid=2</code>
+            <button type="button" class="btn-console-copy" id="btn-copy-su3">Copy URL</button>
+          </div>
+        </aside>
+      </section>
+    </div>
+
+    <div class="band-wrap" id="view-public-posture">
+      <section class="content-band" aria-labelledby="bundle-heading">
+        <div class="section-head">
+          <h2 id="bundle-heading">Epoch bundle selection</h2>
+          <div class="section-meta-row">
+            <span class="meta-item" id="epoch-window">Epoch pending</span>
+            <span class="meta-item" id="epoch-eta">Next rebuild pending</span>
+          </div>
+        </div>
+
+        <div class="split-two">
+          <div class="split-pane">
+            <h3 class="pane-title">Selection funnel</h3>
+            <div class="meter-list">
+              <div class="meter-row">
+                <div class="meter-head">
+                  <span>Qualified pool</span>
+                  <span class="meter-val" id="funnel-qualified-n">0</span>
+                </div>
+                <div class="meter-track"><div class="meter-fill" id="funnel-qualified"></div></div>
+              </div>
+              <div class="meter-row">
+                <div class="meter-head">
+                  <span>Subnet-diverse pool</span>
+                  <span class="meter-val" id="funnel-diverse-n">0</span>
+                </div>
+                <div class="meter-track"><div class="meter-fill" id="funnel-diverse"></div></div>
+              </div>
+              <div class="meter-row">
+                <div class="meter-head">
+                  <span>Selected archive bundle</span>
+                  <span class="meter-val" id="funnel-selected-n">0</span>
+                </div>
+                <div class="meter-track"><div class="meter-fill meter-fill-strong" id="funnel-selected"></div></div>
+              </div>
+            </div>
+
+            <h3 class="pane-title pane-title-spaced">IP stack composition</h3>
+            <div class="stack-bar" id="public-stack-bar" aria-label="Archive IP stack composition">
+              <span class="stack-seg stack-v4" id="pub-seg-v4"></span>
+              <span class="stack-seg stack-dual" id="pub-seg-dual"></span>
+              <span class="stack-seg stack-v6" id="pub-seg-v6"></span>
+            </div>
+            <dl class="inline-metrics" id="bundle-composition">
+              <div><dt><span class="stack-dot stack-v4" aria-hidden="true"></span>IPv4 only</dt><dd id="comp-v4">0</dd></div>
+              <div><dt><span class="stack-dot stack-dual" aria-hidden="true"></span>Dual-stack</dt><dd id="comp-dual">0</dd></div>
+              <div><dt><span class="stack-dot stack-v6" aria-hidden="true"></span>IPv6 only</dt><dd id="comp-v6">0</dd></div>
+              <div><dt>Direct reach</dt><dd id="comp-reach">0</dd></div>
+            </dl>
+          </div>
+
+          <div class="split-pane">
+            <h3 class="pane-title">Archive quality</h3>
+            <dl class="kv-list">
+              <div class="kv-row">
+                <dt>Floodfill peers</dt>
+                <dd id="b-floodfill">0</dd>
+              </div>
+              <div class="kv-row">
+                <dt>Keyspace prefix balance</dt>
+                <dd id="b-gap" title="Minimum shared leading bits between any selected peer and its nearest sibling">Pending</dd>
+              </div>
+              <div class="kv-row">
+                <dt>v2 transports</dt>
+                <dd id="b-v2">0</dd>
+              </div>
+              <div class="kv-row">
+                <dt>Unique IPv4 /16 subnets</dt>
+                <dd id="b-sub4">0</dd>
+              </div>
+              <div class="kv-row">
+                <dt>Unique IPv6 /48 prefixes</dt>
+                <dd id="b-sub6">0</dd>
+              </div>
+              <div class="kv-row">
+                <dt>Router families</dt>
+                <dd id="b-fam">0</dd>
+              </div>
+            </dl>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <div class="band-wrap" id="view-dedicated-posture" hidden>
+      <section class="content-band" aria-labelledby="dedicated-heading">
+        <div class="section-head">
+          <h2 id="dedicated-heading">Dedicated relay and transport posture</h2>
+          <div class="section-meta-row">
+            <span class="meta-item" id="ded-epoch-window">Epoch pending</span>
+            <span class="meta-item" id="ded-crawler-summary">Status pending</span>
+          </div>
+        </div>
+
+        <div class="split-two">
+          <div class="split-pane">
+            <h3 class="pane-title">Embedded floodfill and transit relay</h3>
+            <dl class="kv-list">
+              <div class="kv-row">
+                <dt>Crawler state</dt>
+                <dd id="ded-crawler-state">Inactive</dd>
+              </div>
+              <div class="kv-row">
+                <dt>Router reachability</dt>
+                <dd id="ded-router-reach">Unverified</dd>
+              </div>
+              <div class="kv-row">
+                <dt>Relay role</dt>
+                <dd id="ded-relay-role">Archive only</dd>
+              </div>
+              <div class="kv-row">
+                <dt>Transit bandwidth cap</dt>
+                <dd id="ded-transit-bps">Disabled</dd>
+              </div>
+              <div class="kv-row">
+                <dt>Session cap per transport</dt>
+                <dd id="ded-max-sessions">0</dd>
+              </div>
+              <div class="kv-row">
+                <dt>Live NetDB routers</dt>
+                <dd id="ded-netdb-routers">0</dd>
+              </div>
+              <div class="kv-row">
+                <dt>Exploratory tunnels</dt>
+                <dd id="ded-expl-tunnels">0 in / 0 out</dd>
+              </div>
+            </dl>
+
+            <div class="capacity-block">
+              <div class="meter-head">
+                <span>Participating transit tunnels</span>
+                <span class="meter-val" id="ded-transit-tunnels">Disabled</span>
+              </div>
+              <div class="meter-track"><div class="meter-fill" id="ded-transit-fill"></div></div>
+            </div>
+          </div>
+
+          <div class="split-pane">
+            <h3 class="pane-title">Advertised transports across peers</h3>
+            <div class="meter-list" id="ded-transport-meters">
+              <div class="meter-row">
+                <div class="meter-head">
+                  <span>VQUIC <span class="transport-state" id="tr-state-vquic"></span></span>
+                  <span class="meter-val" id="tr-val-vquic">0 peers</span>
+                </div>
+                <div class="meter-track"><div class="meter-fill" id="tr-fill-vquic"></div></div>
+              </div>
+              <div class="meter-row">
+                <div class="meter-head">
+                  <span>VTLS <span class="transport-state" id="tr-state-vtls"></span></span>
+                  <span class="meter-val" id="tr-val-vtls">0 peers</span>
+                </div>
+                <div class="meter-track"><div class="meter-fill" id="tr-fill-vtls"></div></div>
+              </div>
+              <div class="meter-row">
+                <div class="meter-head">
+                  <span>NTCP2 <span class="transport-state" id="tr-state-ntcp2"></span></span>
+                  <span class="meter-val" id="tr-val-ntcp2">0 peers</span>
+                </div>
+                <div class="meter-track"><div class="meter-fill" id="tr-fill-ntcp2"></div></div>
+              </div>
+              <div class="meter-row">
+                <div class="meter-head">
+                  <span>SSU2 <span class="transport-state" id="tr-state-ssu2"></span></span>
+                  <span class="meter-val" id="tr-val-ssu2">0 peers</span>
+                </div>
+                <div class="meter-track"><div class="meter-fill" id="tr-fill-ssu2"></div></div>
+              </div>
+            </div>
+
+            <h3 class="pane-title pane-title-spaced">Archive IP stack</h3>
+            <div class="stack-bar" id="ded-stack-bar" aria-label="Dedicated archive IP stack composition">
+              <span class="stack-seg stack-v4" id="ded-seg-v4"></span>
+              <span class="stack-seg stack-dual" id="ded-seg-dual"></span>
+              <span class="stack-seg stack-v6" id="ded-seg-v6"></span>
+            </div>
+            <dl class="inline-metrics">
+              <div><dt><span class="stack-dot stack-v4" aria-hidden="true"></span>IPv4 only</dt><dd id="ded-comp-v4">0</dd></div>
+              <div><dt><span class="stack-dot stack-dual" aria-hidden="true"></span>Dual-stack</dt><dd id="ded-comp-dual">0</dd></div>
+              <div><dt><span class="stack-dot stack-v6" aria-hidden="true"></span>IPv6 only</dt><dd id="ded-comp-v6">0</dd></div>
+              <div><dt>Floodfill share</dt><dd id="ded-comp-ff">0%</dd></div>
+            </dl>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <div class="band-wrap band-no-bottom">
+      <section class="content-band" aria-labelledby="coverage-heading">
+        <div class="section-head">
+          <h2 id="coverage-heading">Keyspace distribution</h2>
+          <span class="meta-item" id="coverage-summary">0 / 256 buckets</span>
+        </div>
+        <p class="section-copy" id="coverage-copy">Peers indexed by first-byte router hash prefix from <code>0x00</code> to <code>0xFF</code>. Hover, tap, or focus any populated bucket to inspect counts.</p>
+
+        <div class="split-two">
+          <div class="heatmap-pane">
+            <div class="heatmap-head">
+              <h3 class="pane-title" id="heatmap-store-title">Indexed peer store</h3>
+              <span class="heatmap-max" id="legend-max">Max 0</span>
+            </div>
+            <div class="heatmap-grid" id="heatmap-grid" role="region" aria-label="Indexed peer keyspace distribution"></div>
+            <div class="heatmap-foot">
+              <div class="heatmap-legend" aria-hidden="true">
+                <span class="legend-swatch swatch-0"></span>
+                <span>0</span>
+                <span class="legend-swatch swatch-1"></span>
+                <span class="legend-swatch swatch-2"></span>
+                <span class="legend-swatch swatch-3"></span>
+                <span class="legend-swatch swatch-4"></span>
+                <span>Peak</span>
+              </div>
+              <span class="heatmap-inspect" id="heatmap-inspect-store" aria-live="polite"></span>
+            </div>
+          </div>
+
+          <div class="heatmap-pane">
+            <div class="heatmap-head">
+              <h3 class="pane-title" id="heatmap-bundle-title">Current signed archive</h3>
+              <span class="heatmap-max" id="bundle-legend-max">Max 0</span>
+            </div>
+            <div class="heatmap-grid" id="bundle-heatmap-grid" role="region" aria-label="Signed archive keyspace distribution"></div>
+            <div class="heatmap-foot">
+              <div class="heatmap-legend" aria-hidden="true">
+                <span class="legend-swatch swatch-0"></span>
+                <span>0</span>
+                <span class="legend-swatch swatch-1"></span>
+                <span class="legend-swatch swatch-2"></span>
+                <span class="legend-swatch swatch-3"></span>
+                <span class="legend-swatch swatch-4"></span>
+                <span>Peak</span>
+                <span class="legend-sep"></span>
+                <span class="legend-swatch swatch-noff"></span>
+                <span>No floodfill</span>
+              </div>
+              <span class="heatmap-inspect" id="heatmap-inspect-bundle" aria-live="polite"></span>
+            </div>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <section class="surface-band" aria-labelledby="telemetry-heading">
+      <div class="surface-inner">
+        <h2 id="telemetry-heading">Network telemetry</h2>
+        <div class="split-two">
+          <div class="split-pane">
+            <h3 class="pane-title" id="telemetry-left-title">Reachability and latency</h3>
+            <dl class="kv-list">
+              <div class="kv-row">
+                <dt>Reachable peers</dt>
+                <dd id="d-reachable">0</dd>
+              </div>
+              <div class="kv-row">
+                <dt>Floodfill peers</dt>
+                <dd id="d-floodfill">0</dd>
+              </div>
+              <div class="kv-row" id="row-rtt-p50">
+                <dt>Median RTT (p50)</dt>
+                <dd id="d-rtt-p50">Not sampled</dd>
+              </div>
+              <div class="kv-row" id="row-rtt-p90">
+                <dt>p90 RTT</dt>
+                <dd id="d-rtt-p90">Not sampled</dd>
+              </div>
+              <div class="kv-row" id="row-rtt-p99">
+                <dt>p99 RTT</dt>
+                <dd id="d-rtt-p99">Not sampled</dd>
+              </div>
+              <div class="kv-row">
+                <dt>Archive availability</dt>
+                <dd id="d-avail">Not sampled</dd>
+              </div>
+              <div class="kv-row">
+                <dt>Archive dual-stack share</dt>
+                <dd id="d-dual">0%</dd>
+              </div>
+            </dl>
+          </div>
+
+          <div class="split-pane">
+            <h3 class="pane-title">Diversity and indexing</h3>
+            <dl class="kv-list">
+              <div class="kv-row">
+                <dt>Bucket coverage</dt>
+                <dd id="d-coverage">0 / 256 (0%)</dd>
+              </div>
+              <div class="kv-row">
+                <dt>Unique IPv4 /16 subnets</dt>
+                <dd id="d-subnets">0</dd>
+              </div>
+              <div class="kv-row">
+                <dt>Unique IPv4 /24 subnets</dt>
+                <dd id="d-subnets-24">0</dd>
+              </div>
+              <div class="kv-row">
+                <dt>Unique IPv6 endpoints</dt>
+                <dd id="d-ipv6">0</dd>
+              </div>
+              <div class="kv-row">
+                <dt>Router families</dt>
+                <dd id="d-families">0</dd>
+              </div>
+              <div class="kv-row">
+                <dt id="d-mode-label">Crawl mode</dt>
+                <dd id="d-mode">Pending</dd>
+              </div>
+              <div class="kv-row">
+                <dt>Epoch started</dt>
+                <dd id="d-epoch">Pending</dd>
+              </div>
+            </dl>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <div class="band-wrap band-no-bottom">
+      <section class="content-band" aria-labelledby="setup-heading">
+        <h2 id="setup-heading">Router configuration and signer verification</h2>
+        <div class="setup-split">
+          <div class="signer-pane">
+            <h3 class="pane-title">Signer certificate</h3>
+            <p class="signer-id" id="signer-id-display">Pending</p>
+            <p class="section-copy">Clients verify every downloaded archive against this X.509 RSA-4096 SHA-512 certificate. Save it as <code class="code-break" id="cert-filename">reseed.crt</code> in your router certificate store.</p>
+            <div class="action-row">
+              <a class="btn-outline" href="/reseed-rsa.crt" id="btn-dl-cert" download>Download .crt</a>
+              <button type="button" class="btn-quiet" id="btn-copy-key">Copy cert PEM</button>
+              <button type="button" class="btn-quiet" id="btn-view-key">Inspect</button>
+            </div>
+          </div>
+
+          <div class="install-pane">
+            <h3 class="pane-title">Connect a router</h3>
+
+            <div id="setup-public-group">
+              <div class="segmented-tabs" role="tablist" aria-label="Public I2P clients">
+                <button type="button" class="tab-btn is-active" role="tab" id="tab-ivnp" aria-selected="true" aria-controls="panel-ivnp" data-tab-group="public" data-tab="ivnp" tabindex="0">IVNP</button>
+                <button type="button" class="tab-btn" role="tab" id="tab-i2pd" aria-selected="false" aria-controls="panel-i2pd" data-tab-group="public" data-tab="i2pd" tabindex="-1">i2pd</button>
+                <button type="button" class="tab-btn" role="tab" id="tab-java" aria-selected="false" aria-controls="panel-java" data-tab-group="public" data-tab="java" tabindex="-1">Java I2P</button>
+              </div>
+              <ol class="step-list is-active" id="panel-ivnp" role="tabpanel" aria-labelledby="tab-ivnp">
+                <li>Add the reseed URL below to <code>reseed.endpoints</code> in your IVNP configuration or open <strong>Config / Reseed</strong> in the router console.</li>
+                <li>Pre-trusted signers ship inside IVNP. Trigger an immediate bootstrap from <strong>Actions / Reseed</strong>.</li>
+              </ol>
+              <ol class="step-list" id="panel-i2pd" role="tabpanel" aria-labelledby="tab-i2pd">
+                <li>Place the signer certificate at <code class="code-break">~/.i2pd/certificates/reseed/<span class="js-cert-name">reseed.crt</span></code> (or <code class="code-break">/var/lib/i2pd/certificates/reseed/</code> for system services).</li>
+                <li>Run once with <code class="code-break">i2pd --reseed.urls=<span class="js-su3-url">/i2pseeds.su3?netid=2</span></code> or set <code>reseed.urls</code> in <code>i2pd.conf</code>.</li>
+              </ol>
+              <ol class="step-list" id="panel-java" role="tabpanel" aria-labelledby="tab-java">
+                <li>Save the signer certificate to <code class="code-break">~/.i2p/certificates/reseed/<span class="js-cert-name">reseed.crt</span></code>.</li>
+                <li>Open <code class="code-break">http://127.0.0.1:7657/configreseed</code>, add the reseed URL below, save changes, and trigger reseed.</li>
+              </ol>
+            </div>
+
+            <div id="setup-dedicated-group" hidden>
+              <div class="segmented-tabs" role="tablist" aria-label="IVNP dedicated client methods">
+                <button type="button" class="tab-btn is-active" role="tab" id="tab-ded-conf" aria-selected="true" aria-controls="panel-ded-conf" data-tab-group="dedicated" data-tab="ded-conf" tabindex="0">ivnp.conf</button>
+                <button type="button" class="tab-btn" role="tab" id="tab-ded-cli" aria-selected="false" aria-controls="panel-ded-cli" data-tab-group="dedicated" data-tab="ded-cli" tabindex="-1">Cert &amp; paths</button>
+                <button type="button" class="tab-btn" role="tab" id="tab-ded-go" aria-selected="false" aria-controls="panel-ded-go" data-tab-group="dedicated" data-tab="ded-go" tabindex="-1">Embedded Go</button>
+              </div>
+              <div class="step-list is-active" id="panel-ded-conf" role="tabpanel" aria-labelledby="tab-ded-conf">
+                <div class="snippet-bar">
+                  <p class="snippet-caption">Add to <code>ivnp.conf</code> to join this dedicated overlay:</p>
+                  <button type="button" class="btn-quiet" id="btn-copy-conf">Copy config</button>
+                </div>
+                <pre class="code-snippet" id="ded-snippet-conf"></pre>
+              </div>
+              <div class="step-list" id="panel-ded-cli" role="tabpanel" aria-labelledby="tab-ded-cli">
+                <ol class="step-list-inner">
+                  <li>Download the signer certificate as <code class="code-break js-cert-name">reseed.crt</code> if this signer is not already embedded in your IVNP build.</li>
+                  <li>Point your node to either <code class="code-break js-su3-url">/i2pseeds.su3?netid=105</code> or the path alias <code class="code-break js-su3-alt">/net/105/i2pseeds.su3</code>.</li>
+                </ol>
+              </div>
+              <div class="step-list" id="panel-ded-go" role="tabpanel" aria-labelledby="tab-ded-go">
+                <div class="snippet-bar">
+                  <p class="snippet-caption">Bootstrap an embedded Go router on this dedicated network:</p>
+                  <button type="button" class="btn-quiet" id="btn-copy-go">Copy Go snippet</button>
+                </div>
+                <pre class="code-snippet" id="ded-snippet-go"></pre>
+              </div>
+            </div>
+
+            <div class="url-copy-bar" id="setup-url-bar">
+              <code class="url-copy-value" id="su3-url-text">/i2pseeds.su3?netid=2</code>
+              <button type="button" class="btn-quiet" id="btn-copy-url">Copy URL</button>
+            </div>
+          </div>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="footer-inner">
+      <div class="footer-meta">
+        <span>IVNP Reseed</span>
+        <span id="footer-version">dev</span>
+        <span id="footer-networks">netId 2</span>
+        <span class="footer-uptime" id="footer-uptime">Uptime -</span>
+      </div>
+      <div class="footer-links">
+        <a href="/stats" id="footer-stats-link">/stats</a>
+        <a href="/stats" id="footer-ded-stats-link" hidden></a>
+        <a href="/reseed-rsa.crt">/reseed-rsa.crt</a>
+        <a href="/health">/health</a>
+      </div>
+    </div>
+  </footer>
+
+  <dialog id="key-modal" aria-labelledby="key-modal-title">
+    <div class="modal-body">
+      <div class="modal-head">
+        <h2 id="key-modal-title">Signer key material</h2>
+        <button type="button" class="btn-quiet" id="btn-modal-close">Close</button>
+      </div>
+      <div class="segmented-tabs" role="tablist" aria-label="Key format">
+        <button type="button" class="tab-btn is-active" role="tab" id="tab-cert" aria-selected="true" aria-controls="key-pem-display" data-mtab="cert" tabindex="0">Certificate (.crt)</button>
+        <button type="button" class="tab-btn" role="tab" id="tab-pubkey" aria-selected="false" aria-controls="key-pem-display" data-mtab="pubkey" tabindex="-1">Public key (PEM)</button>
+      </div>
+      <pre class="pem-display" id="key-pem-display" role="tabpanel" aria-labelledby="tab-cert">Loading...</pre>
+      <div class="modal-actions">
+        <button type="button" class="btn-outline" id="btn-copy-displayed" disabled>Copy to clipboard</button>
+      </div>
+    </div>
+  </dialog>
+
+  <div id="tooltip" role="tooltip"></div>
+  <div id="toast" role="status" aria-live="polite"></div>
+
+  <script id="initial-data" type="application/json">{{INITIAL_DATA}}</script>
+  <script src="/assets/app.js?v={{APP_VERSION}}" defer></script>
+</body>
+</html>

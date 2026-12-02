@@ -1192,6 +1192,24 @@ func TestRenderDashboardBundleSection(t *testing.T) {
 			UniqueIPv4Subnets16: 80,
 			EpochStartedAt:      now.Truncate(10 * time.Minute),
 		},
+		DedicatedNetworks: []DedicatedNetworkStats{
+			{
+				NetworkID:      105,
+				Name:           "IVNP Dedicated",
+				ArchivePath:    "/i2pseeds.su3?netid=105",
+				AltArchivePath: "/net/105/i2pseeds.su3",
+				TotalIndexed:   2,
+				PublishedPeers: 2,
+				Crawler: DedicatedCrawlerStats{
+					Enabled:           true,
+					Running:           true,
+					Floodfill:         true,
+					Transit:           true,
+					MaxTransitTunnels: 4096,
+					MaxTransitBPS:     12500000,
+				},
+			},
+		},
 	}
 	stats.Package.BucketDistribution[7] = 3
 	stats.Package.BucketFloodfill[7] = 2
@@ -1202,19 +1220,141 @@ func TestRenderDashboardBundleSection(t *testing.T) {
 	}
 	html := buf.String()
 	for _, id := range []string{
-		`id="gate-badge"`, `id="epoch-window"`, `id="funnel-qualified"`,
-		`id="funnel-diverse"`, `id="funnel-selected"`, `id="bundle-chips"`,
-		`id="b-gap"`, `id="bundle-heatmap-grid"`, `id="d-gate"`, `id="d-epoch"`,
+		`id="network-tabs"`, `id="epoch-window"`, `id="funnel-qualified"`,
+		`id="funnel-diverse"`, `id="funnel-selected"`, `id="bundle-composition"`,
+		`id="view-dedicated-posture"`, `id="ded-transit-tunnels"`,
+		`id="b-gap"`, `id="bundle-heatmap-grid"`, `id="d-epoch"`,
 	} {
 		if !strings.Contains(html, id) {
 			t.Fatalf("dashboard HTML missing %s", id)
 		}
 	}
 	for _, key := range []string{
-		`"epoch_started_at"`, `"bucket_distribution"`, `"gate_level"`, `"coverage_gap_lz"`,
+		`"epoch_started_at"`, `"bucket_distribution"`, `"coverage_gap_lz"`, `"dedicated_networks"`, `"max_transit_bps"`,
 	} {
 		if !strings.Contains(html, key) {
 			t.Fatalf("dashboard embedded JSON missing %s", key)
+		}
+	}
+	if strings.Contains(html, "\u2014") {
+		t.Fatal("dashboard HTML must not contain em-dashes")
+	}
+}
+
+func TestReseedServerDashboardAssetsAndSecurityHeaders(t *testing.T) {
+	store := NewPeerStoreForNetwork(2)
+	srv := NewReseedServer(ServerConfig{
+		NetworkID:     2,
+		SignerID:      "reseed@ivnp.test",
+		CacheDuration: 10 * time.Minute,
+	}, store)
+
+	recRoot := httptest.NewRecorder()
+	srv.ServeHTTP(recRoot, httptest.NewRequest(http.MethodGet, "/", nil))
+	if recRoot.Code != http.StatusOK {
+		t.Fatalf("GET / status = %d", recRoot.Code)
+	}
+	if csp := recRoot.Header().Get("Content-Security-Policy"); !strings.Contains(csp, "script-src 'self'") || !strings.Contains(csp, "object-src 'none'") || strings.Contains(csp, "googleapis") {
+		t.Fatalf("GET / Content-Security-Policy = %q, want strict zero-external-origin CSP", csp)
+	}
+	if nosniff := recRoot.Header().Get("X-Content-Type-Options"); nosniff != "nosniff" {
+		t.Fatalf("GET / X-Content-Type-Options = %q, want nosniff", nosniff)
+	}
+	if strings.Contains(recRoot.Body.String(), "fonts.googleapis.com") {
+		t.Fatal("GET / must not load external third-party fonts")
+	}
+
+	// Public-only deployment must omit dedicated_networks key from /stats JSON.
+	recStats := httptest.NewRecorder()
+	srv.ServeHTTP(recStats, httptest.NewRequest(http.MethodGet, "/stats", nil))
+	if strings.Contains(recStats.Body.String(), `"dedicated_networks"`) {
+		t.Fatalf("public-only /stats unexpectedly included dedicated_networks: %s", recStats.Body.String())
+	}
+
+	// RenderDashboard must safely escape HTML/script breakout sequences in initial JSON and handle zero structs.
+	var zeroBuf bytes.Buffer
+	if err := RenderDashboard(&zeroBuf, DetailedStatsResponse{}); err != nil {
+		t.Fatalf("RenderDashboard(zero): %v", err)
+	}
+	var xssBuf bytes.Buffer
+	evilSigner := `</script><script>alert(1)</script><!--`
+	if err := RenderDashboard(&xssBuf, DetailedStatsResponse{NetworkID: 2, SignerID: evilSigner}); err != nil {
+		t.Fatalf("RenderDashboard(xss): %v", err)
+	}
+	xssHTML := xssBuf.String()
+	_, afterStart, ok := strings.Cut(xssHTML, `<script id="initial-data" type="application/json">`)
+	if !ok {
+		t.Fatal("missing initial-data script tag")
+	}
+	jsonPayload, _, ok := strings.Cut(afterStart, `</script>`)
+	if !ok {
+		t.Fatal("missing closing script tag")
+	}
+	if strings.Contains(jsonPayload, "<script>") || strings.Contains(jsonPayload, "<!--") {
+		t.Fatalf("initial-data JSON was not HTML-escaped: %q", jsonPayload)
+	}
+	var roundTrip DetailedStatsResponse
+	if err := json.Unmarshal([]byte(jsonPayload), &roundTrip); err != nil || roundTrip.SignerID != evilSigner {
+		t.Fatalf("initial-data JSON round-trip failed: err=%v signer=%q", err, roundTrip.SignerID)
+	}
+
+	for _, tc := range []struct {
+		path        string
+		version     string
+		contentType string
+	}{
+		{"/assets/styles.css", dashboardStylesHash, "text/css"},
+		{"/assets/app.js", dashboardAppHash, "application/javascript"},
+	} {
+		// Exact version gets immutable caching.
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, tc.path+"?v="+tc.version, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s status = %d, want 200", tc.path, rec.Code)
+		}
+		if ct := rec.Header().Get("Content-Type"); !strings.Contains(ct, tc.contentType) {
+			t.Fatalf("GET %s Content-Type = %q, want %q", tc.path, ct, tc.contentType)
+		}
+		etag := rec.Header().Get("ETag")
+		if etag == "" {
+			t.Fatalf("GET %s missing ETag", tc.path)
+		}
+		if cc := rec.Header().Get("Cache-Control"); !strings.Contains(cc, "immutable") {
+			t.Fatalf("GET %s?v=%s Cache-Control = %q, want immutable", tc.path, tc.version, cc)
+		}
+
+		// Unversioned or mismatched ?v= must NOT receive immutable caching.
+		for _, nonImmPath := range []string{tc.path, tc.path + "?v=wrong"} {
+			recNonImm := httptest.NewRecorder()
+			srv.ServeHTTP(recNonImm, httptest.NewRequest(http.MethodGet, nonImmPath, nil))
+			if cc := recNonImm.Header().Get("Cache-Control"); strings.Contains(cc, "immutable") {
+				t.Fatalf("GET %s Cache-Control = %q, must not be immutable", nonImmPath, cc)
+			}
+		}
+
+		// HEAD returns 200 with Content-Length and empty body.
+		recHead := httptest.NewRecorder()
+		srv.ServeHTTP(recHead, httptest.NewRequest(http.MethodHead, tc.path+"?v="+tc.version, nil))
+		if recHead.Code != http.StatusOK || recHead.Body.Len() != 0 || recHead.Header().Get("Content-Length") == "" {
+			t.Fatalf("HEAD %s status=%d bodyLen=%d cl=%q", tc.path, recHead.Code, recHead.Body.Len(), recHead.Header().Get("Content-Length"))
+		}
+
+		// POST returns 405 Method Not Allowed.
+		recPost := httptest.NewRecorder()
+		srv.ServeHTTP(recPost, httptest.NewRequest(http.MethodPost, tc.path, nil))
+		if recPost.Code != http.StatusMethodNotAllowed || recPost.Header().Get("Allow") != "GET, HEAD" {
+			t.Fatalf("POST %s status=%d allow=%q", tc.path, recPost.Code, recPost.Header().Get("Allow"))
+		}
+
+		// Conditional 304 handles exact, weak W/, and comma-separated If-None-Match headers.
+		for _, inm := range []string{etag, "W/" + etag, `"other", W/` + etag} {
+			req304 := httptest.NewRequest(http.MethodGet, tc.path+"?v="+tc.version, nil)
+			req304.Header.Set("If-None-Match", inm)
+			rec304 := httptest.NewRecorder()
+			srv.ServeHTTP(rec304, req304)
+			if rec304.Code != http.StatusNotModified {
+				t.Fatalf("GET %s If-None-Match=%q status = %d, want 304", tc.path, inm, rec304.Code)
+			}
 		}
 	}
 }
