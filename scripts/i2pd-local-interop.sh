@@ -70,6 +70,7 @@ published = true
 port = 17001
 
 [reseed]
+file = /home/i2pd/data/disabled.su3
 threshold = 0
 verify = false
 
@@ -97,6 +98,7 @@ chmod 0644 -- "${data_dir}/i2pd.conf"
 # Clear DEFAULT_ARGS so the image entrypoint does not pass a duplicate --datadir flag.
 docker run -d \
   --name "$container_name" \
+  --user "$(id -u):$(id -g)" \
   --network "$network_name" \
   --ip "$i2pd_ip" \
   -e DEFAULT_ARGS= \
