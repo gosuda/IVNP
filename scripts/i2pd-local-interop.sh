@@ -3,9 +3,9 @@ set -euo pipefail
 
 readonly i2pd_image="${I2PD_IMAGE:-purplei2p/i2pd:release-3.0.0.1}"
 readonly network_name="ivnp-i2pd-interop"
-readonly subnet="198.51.100.0/24"
-readonly gateway_ip="198.51.100.1"
-readonly i2pd_ip="198.51.100.2"
+readonly subnet="198.51.101.0/24"
+readonly gateway_ip="198.51.101.1"
+readonly i2pd_ip="198.51.101.2"
 readonly net_id="109"
 readonly sam_port="17656"
 readonly container_name="ivnp-i2pd-interop-$$"

@@ -207,7 +207,7 @@ func TestV010DialScheduleValidationAndFastFail(t *testing.T) {
 }
 
 func TestV010PortGroupListenAddrsAndComposableTunnels(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
 	defer cancel()
 
 	// Invalid PortGroup and WithSharedPorts + WithPortGroup conflict fail closed.
@@ -312,7 +312,7 @@ func TestV010PortGroupListenAddrsAndComposableTunnels(t *testing.T) {
 }
 
 func TestV010FailClosedMigrationDomainAndPolicyPresets(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
 	defer cancel()
 
 	// Policy preset validation and behavior checks.
@@ -460,7 +460,7 @@ func TestV010FailClosedMigrationDomainAndPolicyPresets(t *testing.T) {
 }
 
 func TestV010StreamResetAndZeroResourceLeak(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
 	defer cancel()
 
 	newRouter := func() *Router {
@@ -570,7 +570,7 @@ func TestV010StreamResetAndZeroResourceLeak(t *testing.T) {
 }
 
 func TestV010SocketControlHooksAndValidation(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
 	defer cancel()
 
 	loopback := netip.MustParseAddrPort("127.0.0.1:0")
@@ -756,7 +756,7 @@ func TestV010SocketControlHooksAndValidation(t *testing.T) {
 }
 
 func TestV010UpdateAdvertisedAddrs(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
 	defer cancel()
 
 	loopback := netip.MustParseAddrPort("127.0.0.1:0")

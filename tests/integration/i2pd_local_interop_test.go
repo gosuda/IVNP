@@ -70,9 +70,9 @@ func TestLocalI2PDInterop(t *testing.T) {
 	if routerInfoPath == "" {
 		t.Fatal("IVNP_I2PD_ROUTER_INFO must point to the running i2pd router.info file")
 	}
-	i2pdHost := envOrDefault("IVNP_I2PD_HOST", "198.51.100.2")
-	samAddr := envOrDefault("IVNP_I2PD_SAM_ADDR", "198.51.100.2:17656")
-	localHost := envOrDefault("IVNP_LOCAL_HOST", "198.51.100.1")
+	i2pdHost := envOrDefault("IVNP_I2PD_HOST", "198.51.101.2")
+	samAddr := envOrDefault("IVNP_I2PD_SAM_ADDR", "198.51.101.2:17656")
+	localHost := envOrDefault("IVNP_LOCAL_HOST", "198.51.101.1")
 	netID := parseNetIDEnv(t, "IVNP_I2PD_NETID", 109)
 
 	localIP, err := netip.ParseAddr(localHost)
@@ -522,6 +522,10 @@ func startDirectNTCP2Peer(t *testing.T, ctx context.Context, localIP netip.Addr,
 		},
 		LocalInfo: owner,
 		Clock:     dataplane.RouterWallClock{},
+		HandleI2NP: func(msg foundation.I2NPMessage, _ uint64, _ bool) error {
+			record(foundation.Hash{}, msg)
+			return nil
+		},
 		HandleI2NPFrom: func(source foundation.Hash, msg foundation.I2NPMessage, _ uint64, _ bool) error {
 			record(source, msg)
 			return nil
@@ -636,6 +640,15 @@ func startDirectSSU2Peer(t *testing.T, ctx context.Context, localIP netip.Addr, 
 		SSU2:      udpConn,
 		LocalInfo: owner,
 		Clock:     dataplane.RouterWallClock{},
+		HandleI2NP: func(msg foundation.I2NPMessage, _ uint64, _ bool) error {
+			cloned := msg
+			cloned.Payload = bytes.Clone(msg.Payload)
+			select {
+			case received <- i2pdInboundI2NP{msg: cloned}:
+			default:
+			}
+			return nil
+		},
 		HandleI2NPContext: func(_ context.Context, source foundation.Hash, msg foundation.I2NPMessage, _ uint64, _ bool) error {
 			cloned := msg
 			cloned.Payload = bytes.Clone(msg.Payload)
@@ -897,7 +910,7 @@ func startIsolatedIVNPRouter(t *testing.T, ctx context.Context, localIP netip.Ad
 	cfg := ivnp.NewRouterConfig(netCfg).With(
 		ivnp.WithLogger(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn}))),
 	)
-	router, err := ivnp.NewRouter(ctx, cfg)
+	router, err := ivnp.NewRouter(context.Background(), cfg)
 	if err != nil {
 		t.Fatalf("start isolated IVNP router: %v", err)
 	}

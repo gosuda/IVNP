@@ -143,7 +143,7 @@ IVNP verifies interoperability against external I2P implementations at two isola
 
 ### 4.1 Local Isolated `i2pd` Container Interop (`scripts/i2pd-local-interop.sh`, `-tags i2pdinterop`)
 
-`scripts/i2pd-local-interop.sh` runs `tests/integration/i2pd_local_interop_test.go` against a pinned `purplei2p/i2pd:release-3.0.0.1` container attached to an `--internal` Docker bridge subnet (`198.51.100.0/24`, host gateway `198.51.100.1`, container `198.51.100.2`, `netId=109`, `--reseed.threshold=0`, zero external internet routing):
+`scripts/i2pd-local-interop.sh` runs `tests/integration/i2pd_local_interop_test.go` against a pinned `purplei2p/i2pd:release-3.0.0.1` container attached to an `--internal` Docker bridge subnet (`198.51.101.0/24`, outside `i2pd`'s `IsInReservedRange` bogon list, host gateway `198.51.101.1`, container `198.51.101.2`, `netId=109`, disabled remote reseed via mounted `i2pd.conf`, zero external internet routing):
 
 ```sh
 ./scripts/i2pd-local-interop.sh
@@ -155,7 +155,7 @@ The suite verifies `i2pd`'s signed `router.info` (Ed25519 signature, `netId=109`
 2. **SSU2 Retry Handshake & Fragmented I2NP Round-Trip**: Establishes a direct SSU2 session with Retry-token validation and exchanges a >1450-byte gzipped `RouterInfo` `DatabaseStore` and `DatabaseLookup` reply across `BlockFirstFragment` and `BlockFollowOnFragment`.
 3. **NetDB `RouterInfo` & `LeaseSet2` Store/Lookup**: Stores a signed `RouterInfo` and a signed `LeaseSet2` into the `i2pd` floodfill, waits for `DeliveryStatus` confirmations, and queries both records back via `DatabaseLookup`, checking signatures, hashes, and lease contents.
 4. **1-Hop STBM Tunnel Builds**: Boots an embedded IVNP `Router` (`netId=109`, `ParticipationWarm`, no public reseed), imports `i2pd`'s `RouterInfo`, and waits for 1-hop exploratory inbound and outbound STBM tunnels to reach readiness through `i2pd`.
-5. **ECIES-X25519-AEAD-Ratchet & I2P Streaming**: Creates a transient Ed25519/X25519 `STREAM` echo destination on `i2pd`'s SAM v3.1 bridge (`198.51.100.2:17656`), dials it from an IVNP 1-hop client destination via `dest.DialStream`, transfers 64 KiB of random bytes, and verifies exact SHA-256 round-trip integrity.
+5. **ECIES-X25519-AEAD-Ratchet & I2P Streaming**: Creates a transient Ed25519/X25519 `STREAM` echo destination on `i2pd`'s SAM v3.1 bridge (`198.51.101.2:17656`), dials it from an IVNP 1-hop client destination via `dest.DialStream`, transfers 64 KiB of random bytes, and verifies exact SHA-256 round-trip integrity.
 
 ### 4.2 Public Live-Network Integration Suites (`-tags integration`)
 
