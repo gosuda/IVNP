@@ -441,6 +441,7 @@ jobs:
   publish-containers:
     name: Build & attest SLSA v1.0 L2 GHCR images
     needs: [build]
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -649,6 +650,7 @@ jobs:
   publish:
     name: Attest SLSA v1.0 L2 and publish
     needs: [build, publish-containers]
+    if: ${{ !cancelled() && needs.build.result == 'success' && needs.publish-containers.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
