@@ -1332,3 +1332,35 @@ func TestTransportMuxCloseWaitNoRaceWithConcurrentPrepareSession(t *testing.T) {
 		workers.Wait()
 	}
 }
+
+func TestTransportMuxSetupTimeoutIsTerminalWithoutSpinning(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		database, peer := muxTestPeer(t, true, true)
+		ntcp2, ssu2 := newMuxSessionTransport(), newMuxSessionTransport()
+		mux, err := NewTransportMux(TransportMuxConfig{Database: database, NTCP2: ntcp2, SSU2: ssu2})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Caller has a 60s budget, well beyond transportPeerSetupTimeout (14s).
+		// When the shared setup times out on a dead peer, PrepareSession must
+		// return the timeout error immediately instead of spinning until 60s.
+		ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+		defer cancel()
+		start := time.Now()
+		err = mux.EnsureSession(ctx, peer)
+		elapsed := time.Since(start)
+		if err == nil {
+			t.Fatal("EnsureSession succeeded against hanging transports, want timeout error")
+		}
+		if elapsed >= 20*time.Second {
+			t.Fatalf("EnsureSession spun for %v on shared setup timeout, want <= %v", elapsed, transportPeerSetupTimeout+2*time.Second)
+		}
+		ntcp2.mu.Lock()
+		ntcp2Ensures := ntcp2.ensures
+		ntcp2.mu.Unlock()
+		if ntcp2Ensures != 1 {
+			t.Fatalf("NTCP2 EnsureSession attempts = %d, want 1 (no retry spin after shared timeout)", ntcp2Ensures)
+		}
+	})
+}

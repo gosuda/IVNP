@@ -121,12 +121,12 @@ type TransportMux struct {
 }
 
 type muxSetupAttempt struct {
-	done       chan struct{}
-	cancel     context.CancelFunc
-	winner     dataplane.RouterTransportManager
-	err        error
-	waiters    int
-	ctxExpired bool
+	done        chan struct{}
+	cancel      context.CancelFunc
+	winner      dataplane.RouterTransportManager
+	err         error
+	waiters     int
+	ctxCanceled bool
 }
 
 var _ dataplane.RouterTransportManager = (*TransportMux)(nil)
@@ -447,7 +447,9 @@ func (m *TransportMux) executeSetupAttempt(attemptCtx context.Context, peer foun
 	winner, err := m.establishPeerSession(attemptCtx, peer, callerBudget)
 	attempt.winner = winner
 	attempt.err = err
-	attempt.ctxExpired = err != nil && attemptCtx.Err() != nil
+	// Only signal a retry when another waiter canceled the shared attempt.
+	// A shared transportPeerSetupTimeout deadline expiry is a terminal dial failure.
+	attempt.ctxCanceled = err != nil && errors.Is(attemptCtx.Err(), context.Canceled)
 }
 
 func (m *TransportMux) awaitSetupAttempt(ctx context.Context, peer foundation.Hash, attempt *muxSetupAttempt) (dataplane.RouterSessionSender, bool, error) {
@@ -460,7 +462,7 @@ func (m *TransportMux) awaitSetupAttempt(ctx context.Context, peer foundation.Ha
 		if err := ctx.Err(); err != nil {
 			return nil, false, err
 		}
-		if attempt.ctxExpired && !m.isSetupClosed() {
+		if attempt.ctxCanceled && !m.isSetupClosed() {
 			return nil, true, nil
 		}
 		return nil, false, attempt.err
