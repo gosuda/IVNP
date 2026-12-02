@@ -137,8 +137,11 @@ func MarshalACKRanges(dst []byte, ranges []ACKRange) ([]byte, error) {
 	} else {
 		index++
 	}
+	// The leading (through, firstCount) header already occupies 1 of the
+	// MaxACKRanges decoded range slots, so emit at most MaxACKRanges-1 pairs.
+	const maxExtraPairs = MaxACKRanges - 1
 	pairs := 0
-	for pairs < MaxACKRanges {
+	for pairs < maxExtraPairs {
 		if index >= len(ranges) {
 			break
 		}
@@ -149,13 +152,13 @@ func MarshalACKRanges(dst []byte, ranges []ACKRange) ([]byte, error) {
 			return nil, ErrACK
 		}
 		gap := uint64(below) - uint64(currentEnd) - 1
-		for gap > 255 && pairs < MaxACKRanges {
+		for gap > 255 && pairs < maxExtraPairs {
 			dst = append(dst, 255, 0)
 			below -= 255
 			gap -= 255
 			pairs++
 		}
-		if pairs == MaxACKRanges {
+		if pairs == maxExtraPairs {
 			break
 		}
 		count := min(uint64(currentEnd)-uint64(currentStart)+1, uint64(255))

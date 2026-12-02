@@ -2,11 +2,13 @@ package vquic
 
 import (
 	"cmp"
+	"crypto"
 	"crypto/ecdh"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/binary"
 	"hash"
 	"runtime"
 	"strings"
@@ -23,6 +25,13 @@ type ClientConfig struct {
 	SNI                string
 	LocalRouterInfo    []byte
 	Clock              func() time.Time
+	// UseNonZeroSCID emits an 8-byte client SCID instead of Chrome's 0-byte SCID.
+	// Used only when multiple VQUIC routes share one local UDP port to the same remote endpoint.
+	UseNonZeroSCID bool
+	// DeterministicChrome pins GREASE, ML-KEM, and transport parameter ordering for golden tests.
+	DeterministicChrome bool
+	// KeyShareMLKEM768 optionally overrides the 1184-byte ML-KEM-768 encapsulation key.
+	KeyShareMLKEM768 []byte
 }
 
 // ServerConfig configures the responder side of a VQUIC QUIC v1 handshake.
@@ -41,6 +50,7 @@ type ServerConfig struct {
 type ClientHandshakeState struct {
 	dcid            [ConnIDLen]byte
 	scid            [ConnIDLen]byte
+	scidLen         uint8
 	eph             *ecdh.PrivateKey
 	authKey         [32]byte
 	localRouterInfo []byte
@@ -48,7 +58,7 @@ type ClientHandshakeState struct {
 	serverInit      *PacketCipher
 }
 
-// LocalSCID returns the client's 8-byte source connection ID echoed as DCID by the server.
+// LocalSCID returns the client's 8-byte source connection ID (zero array when SCID length is 0).
 func (c *ClientHandshakeState) LocalSCID() [ConnIDLen]byte {
 	if c == nil {
 		return [ConnIDLen]byte{}
@@ -56,10 +66,28 @@ func (c *ClientHandshakeState) LocalSCID() [ConnIDLen]byte {
 	return c.scid
 }
 
+// LocalSCIDLen returns the wire byte length of the client's source connection ID
+// (0 for Chrome-aligned connections, ConnIDLen when UseNonZeroSCID is set).
+func (c *ClientHandshakeState) LocalSCIDLen() int {
+	if c == nil {
+		return 0
+	}
+	return int(c.scidLen)
+}
+
+// LocalSCIDBytes returns the client's wire source connection ID slice (empty when SCID length is 0).
+func (c *ClientHandshakeState) LocalSCIDBytes() []byte {
+	if c == nil || c.scidLen == 0 {
+		return nil
+	}
+	return c.scid[:c.scidLen]
+}
+
 // ServerHandshakeState tracks one in-flight VQUIC server handshake.
 type ServerHandshakeState struct {
 	ClientDCID      [ConnIDLen]byte
 	ClientSCID      [ConnIDLen]byte
+	ClientSCIDLen   uint8
 	ServerSCID      [ConnIDLen]byte
 	SNI             string
 	ClientHS        *PacketCipher
@@ -97,18 +125,95 @@ func (s *ServerHandshakeState) Wipe() {
 	}
 }
 
-// minimalQUICTransportParams encodes minimal valid RFC 9000 Section 18 transport
-// parameters (max_idle_timeout=30000ms, max_udp_payload_size=1452, initial_max_data=1MiB).
-func minimalQUICTransportParams(scid []byte) []byte {
-	var p []byte
-	p = appendTPVarInt(p, 0x01, 30_000)  // max_idle_timeout
-	p = appendTPVarInt(p, 0x03, 1452)    // max_udp_payload_size
-	p = appendTPVarInt(p, 0x04, 1<<20)   // initial_max_data
-	p = appendTPVarInt(p, 0x05, 256<<10) // initial_max_stream_data_bidi_local
-	p = appendTPVarInt(p, 0x06, 256<<10) // initial_max_stream_data_bidi_remote
-	p = appendTPVarInt(p, 0x08, 100)     // initial_max_streams_bidi
-	p = appendTPBytes(p, 0x0f, scid)     // initial_source_connection_id
+type quicTPItem struct {
+	id  uint64
+	val []byte
+}
+
+// chromeQUICTransportParams encodes the exact 13 RFC 9000 / RFC 9221 / RFC 9368
+// QUIC transport parameters observed in Google Chrome 158 QUICHE Initial packets,
+// shuffled per connection unless deterministic is true.
+func chromeQUICTransportParams(scid []byte, deterministic bool) []byte {
+	var versionInfo [12]byte
+	binary.BigEndian.PutUint32(versionInfo[0:4], QUICVersion1)
+	binary.BigEndian.PutUint32(versionInfo[4:8], chromeGREASEQUICVersion(deterministic))
+	binary.BigEndian.PutUint32(versionInfo[8:12], QUICVersion1)
+
+	greaseID, greaseVal := chromeGREASETransportParam(deterministic)
+	items := []quicTPItem{
+		{id: 0x01, val: AppendVarInt(nil, 30_000)},     // max_idle_timeout
+		{id: 0x03, val: AppendVarInt(nil, 1472)},       // max_udp_payload_size
+		{id: 0x04, val: AppendVarInt(nil, 15_728_640)}, // initial_max_data (15 MiB)
+		{id: 0x05, val: AppendVarInt(nil, 6_291_456)},  // initial_max_stream_data_bidi_local (6 MiB)
+		{id: 0x06, val: AppendVarInt(nil, 6_291_456)},  // initial_max_stream_data_bidi_remote (6 MiB)
+		{id: 0x07, val: AppendVarInt(nil, 6_291_456)},  // initial_max_stream_data_uni (6 MiB)
+		{id: 0x08, val: AppendVarInt(nil, 100)},        // initial_max_streams_bidi
+		{id: 0x09, val: AppendVarInt(nil, 103)},        // initial_max_streams_uni
+		{id: 0x0f, val: scid},                          // initial_source_connection_id
+		{id: 0x11, val: versionInfo[:]},                // version_information (RFC 9368)
+		{id: 0x20, val: AppendVarInt(nil, 65_536)},     // max_datagram_frame_size (RFC 9221)
+		{id: 0x3128, val: []byte("ORIG")},              // Chrome Google QUIC ORIG tag
+		{id: greaseID, val: greaseVal},                 // RFC 9000 Section 18.1 GREASE TP (27 + 31*N)
+	}
+	if !deterministic {
+		shuffleQUICTPItems(items)
+	}
+	p := make([]byte, 0, 128)
+	for _, item := range items {
+		p = appendTPBytes(p, item.id, item.val)
+	}
 	return p
+}
+
+func chromeServerQUICTransportParams(origDCID, serverSCID []byte) []byte {
+	p := make([]byte, 0, 96)
+	p = appendTPBytes(p, 0x00, origDCID)    // original_destination_connection_id
+	p = appendTPVarInt(p, 0x01, 30_000)     // max_idle_timeout
+	p = appendTPVarInt(p, 0x03, 1472)       // max_udp_payload_size
+	p = appendTPVarInt(p, 0x04, 15_728_640) // initial_max_data
+	p = appendTPVarInt(p, 0x05, 6_291_456)  // initial_max_stream_data_bidi_local
+	p = appendTPVarInt(p, 0x06, 6_291_456)  // initial_max_stream_data_bidi_remote
+	p = appendTPVarInt(p, 0x07, 6_291_456)  // initial_max_stream_data_uni
+	p = appendTPVarInt(p, 0x08, 100)        // initial_max_streams_bidi
+	p = appendTPVarInt(p, 0x09, 103)        // initial_max_streams_uni
+	p = appendTPBytes(p, 0x0f, serverSCID)  // initial_source_connection_id
+	p = appendTPVarInt(p, 0x20, 65_536)     // max_datagram_frame_size
+	return p
+}
+
+func chromeGREASEQUICVersion(deterministic bool) uint32 {
+	if deterministic {
+		return 0x1a2a3a4a
+	}
+	var b [4]byte
+	_, _ = rand.Read(b[:])
+	// RFC 9000 Section 15 reserved GREASE version: 0x?a?a?a?a.
+	return uint32(b[0]&0xf0|0x0a)<<24 |
+		uint32(b[1]&0xf0|0x0a)<<16 |
+		uint32(b[2]&0xf0|0x0a)<<8 |
+		uint32(b[3]&0xf0|0x0a)
+}
+
+func chromeGREASETransportParam(deterministic bool) (uint64, []byte) {
+	if deterministic {
+		return 27 + 31*1000, []byte{0x41, 0x42, 0x43, 0x44}
+	}
+	var b [13]byte
+	_, _ = rand.Read(b[:])
+	// Keep 27 + 31*N comfortably within 4-byte QUIC varint range (< 2^30).
+	n := uint64(binary.BigEndian.Uint32(b[0:4]) % 30_000_000)
+	id := 27 + 31*n
+	valLen := 1 + int(b[4]%8)
+	return id, append([]byte(nil), b[5:5+valLen]...)
+}
+
+func shuffleQUICTPItems(items []quicTPItem) {
+	var r [16]byte
+	_, _ = rand.Read(r[:])
+	for i := len(items) - 1; i > 0; i-- {
+		j := int(r[i%len(r)]) % (i + 1)
+		items[i], items[j] = items[j], items[i]
+	}
 }
 
 func appendTPVarInt(dst []byte, id, val uint64) []byte {
@@ -122,10 +227,11 @@ func appendTPBytes(dst []byte, id uint64, val []byte) []byte {
 	return append(dst, val...)
 }
 
-// BuildClientInitial constructs an RFC 9000/9001 QUIC v1 Initial datagram
-// (>= 1200 bytes) hiding the 32-byte REALITY-inspired auth token in
+// BuildClientInitial constructs Chrome 158 QUICHE-aligned RFC 9000/9001 QUIC v1
+// Initial datagrams (two exact 1250-byte UDP packets with 8-byte DCID and
+// 0-byte SCID by default) hiding the 32-byte REALITY-inspired auth token in
 // ClientHello.random while keeping legacy_session_id empty per RFC 9001 Section 8.4.
-func BuildClientInitial(cfg ClientConfig) (*ClientHandshakeState, []byte, error) {
+func BuildClientInitial(cfg ClientConfig) (*ClientHandshakeState, [][]byte, error) {
 	if len(cfg.ServerStaticPublic) != 32 || len(cfg.LocalRouterInfo) == 0 {
 		return nil, nil, ErrHandshake
 	}
@@ -139,12 +245,18 @@ func BuildClientInitial(cfg ClientConfig) (*ClientHandshakeState, []byte, error)
 	}
 	var dcid [ConnIDLen]byte
 	var scid [ConnIDLen]byte
+	var scidLen uint8
 	if _, err = rand.Read(dcid[:]); err != nil {
 		return nil, nil, err
 	}
-	if _, err = rand.Read(scid[:]); err != nil {
-		return nil, nil, err
+	if cfg.UseNonZeroSCID {
+		if _, err = rand.Read(scid[:]); err != nil {
+			return nil, nil, err
+		}
+		scidLen = ConnIDLen
 	}
+	scidBytes := scid[:scidLen]
+
 	sni := cmp.Or(strings.ToLower(strings.TrimSpace(cfg.SNI)), "fonts.gstatic.com")
 	now := clockNow(cfg.Clock)
 	aad := make([]byte, len(dcid)+len(sni))
@@ -166,13 +278,19 @@ func BuildClientInitial(cfg ClientConfig) (*ClientHandshakeState, []byte, error)
 
 	var clientPub [32]byte
 	copy(clientPub[:], clientEph.PublicKey().Bytes())
+	var grease uint16
+	if cfg.DeterministicChrome {
+		grease = 0x2a2a
+	}
 	chMsg, err := veil.BuildClientHello(veil.ClientHelloParams{
 		SNI:                 sni,
 		ALPN:                []string{"h3"},
 		Random:              authToken, // RFC 9001: 32B auth carrier in ClientHello.random
 		LegacySessionID:     nil,       // RFC 9001 Section 8.4: MUST be empty in QUIC
 		KeyShareX25519:      clientPub,
-		QUICTransportParams: minimalQUICTransportParams(scid[:]),
+		KeyShareMLKEM768:    cfg.KeyShareMLKEM768,
+		QUICTransportParams: chromeQUICTransportParams(scidBytes, cfg.DeterministicChrome),
+		GREASE:              grease,
 	})
 	if err != nil {
 		clear(authKey[:])
@@ -186,8 +304,7 @@ func BuildClientInitial(cfg ClientConfig) (*ClientHandshakeState, []byte, error)
 	}
 	defer clientInit.Wipe()
 
-	cryptoPayload := AppendCryptoFrame(nil, 0, chMsg)
-	datagram, err := BuildLongHeaderPacket(PacketTypeInitial, dcid[:], scid[:], nil, 0, cryptoPayload, clientInit, MinInitialBytes)
+	datagrams, err := buildChromeInitialPackets(dcid[:], scidBytes, chMsg, clientInit)
 	if err != nil {
 		clear(authKey[:])
 		serverInit.Wipe()
@@ -199,82 +316,104 @@ func BuildClientInitial(cfg ClientConfig) (*ClientHandshakeState, []byte, error)
 	state := &ClientHandshakeState{
 		dcid:            dcid,
 		scid:            scid,
+		scidLen:         scidLen,
 		eph:             clientEph,
 		authKey:         authKey,
 		localRouterInfo: append([]byte(nil), cfg.LocalRouterInfo...),
 		transcript:      transcript,
 		serverInit:      serverInit,
 	}
-	return state, datagram, nil
+	return state, datagrams, nil
 }
 
-// ProbeClientInitial decodes and parses an RFC 9000/9001 QUIC v1 Initial
-// datagram without authenticating against a specific server key. Shared-port
-// UDP multiplexers use this to parse an incoming QUIC Initial once before
-// matching against registered VQUIC routes across multiple network IDs.
+// buildChromeInitialPackets splits chMsg across ChromeInitialBytes (1250B)
+// QUIC v1 Initial packets (PN 1, 2, ...), matching Chrome QUICHE's 2x 1250B
+// Initial flight for post-quantum X25519MLKEM768 ClientHellos.
+func buildChromeInitialPackets(dcid, scid, chMsg []byte, clientInit *PacketCipher) ([][]byte, error) {
+	// Long header overhead for a 1250-byte Initial with 0-byte token and 2-byte pktLen/PN:
+	// first(1) + ver(4) + dcidLen(1) + len(dcid) + scidLen(1) + len(scid) + tokLen(1) + pktLen(2) + pn(2).
+	hdrLen := 1 + 4 + 1 + len(dcid) + 1 + len(scid) + 1 + 2 + defaultPNLenBytes
+	maxPlain := ChromeInitialBytes - hdrLen - AEADTagLen
+	if maxPlain < 64 {
+		return nil, ErrMalformedPacket
+	}
+
+	var packets [][]byte
+	pn := uint64(1)
+	for offset := 0; offset < len(chMsg); {
+		frameHdrLen := 1 + VarIntLen(uint64(offset)) + 2 // worst-case 2-byte length varint
+		maxChunk := maxPlain - frameHdrLen
+		chunkLen := min(maxChunk, len(chMsg)-offset)
+		cryptoPayload := AppendCryptoFrame(nil, uint64(offset), chMsg[offset:offset+chunkLen])
+		pkt, err := BuildLongHeaderPacket(PacketTypeInitial, dcid, scid, nil, pn, cryptoPayload, clientInit, ChromeInitialBytes)
+		if err != nil {
+			return nil, err
+		}
+		packets = append(packets, pkt)
+		offset += chunkLen
+		pn++
+	}
+	return packets, nil
+}
+
+// ProbeClientInitial decodes and parses a single-datagram RFC 9000/9001 QUIC v1
+// Initial datagram without authenticating against a specific server key.
+// Multi-packet Chrome Initial flights should use InitialAssembler.
 func ProbeClientInitial(datagram []byte) (dcid, scid [ConnIDLen]byte, parsed veil.ParsedClientHello, ok bool) {
-	pktType, version, rawDCID, rawSCID, hdrOK := PeekLongHeader(datagram)
-	if !hdrOK || version != QUICVersion1 || pktType != PacketTypeInitial {
+	res := (*InitialAssembler)(nil).Push(datagram, time.Time{})
+	if res.Status != InitialAssemblyComplete {
 		return dcid, scid, parsed, false
 	}
-	if len(rawDCID) != ConnIDLen || len(rawSCID) != ConnIDLen || len(datagram) < MinInitialBytes {
+	if len(res.Parsed.LegacySessionID) != 0 || !res.Parsed.SupportsTLS13 || !res.Parsed.HasKeyShareX25519 {
 		return dcid, scid, parsed, false
 	}
-	clientInit, serverInit, err := DeriveInitialCiphers(rawDCID)
-	if err != nil {
-		return dcid, scid, parsed, false
-	}
-	defer clientInit.Wipe()
-	defer serverInit.Wipe()
-
-	_, _, _, _, plain, _, openErr := OpenLongHeaderPacket(datagram, clientInit)
-	if openErr != nil {
-		return dcid, scid, parsed, false
-	}
-	chMsg, extractErr := ExtractCryptoData(plain)
-	if extractErr != nil {
-		return dcid, scid, parsed, false
-	}
-	parsedCH, parseErr := veil.ParseClientHello(chMsg)
-	if parseErr != nil || len(parsedCH.LegacySessionID) != 0 || !parsedCH.SupportsTLS13 || !parsedCH.HasKeyShareX25519 {
-		return dcid, scid, parsed, false
-	}
-	copy(dcid[:], rawDCID)
-	copy(scid[:], rawSCID)
-	return dcid, scid, parsedCH, true
+	return res.DCID, res.SCID, res.Parsed, true
 }
 
-// AcceptClientInitial authenticates an incoming QUIC v1 Initial datagram.
+// AcceptClientInitial authenticates a single-packet QUIC v1 Initial datagram.
 // On any authentication, RFC 9001 compliance, clock-skew, or replay failure it
 // returns ErrFallbackProbe (with any parsed SNI) so the UDP manager forwards
 // the unmodified datagram to the configured fallback server.
 func AcceptClientInitial(datagram []byte, cfg ServerConfig) (state *ServerHandshakeState, serverFlight []byte, parsedSNI string, err error) {
+	return AcceptClientInitialPackets([][]byte{datagram}, cfg)
+}
+
+// AcceptClientInitialPackets reassembles and authenticates a 1-packet (legacy)
+// or multi-packet (Chrome 158 2x 1250B) QUIC v1 Initial flight.
+func AcceptClientInitialPackets(datagrams [][]byte, cfg ServerConfig) (state *ServerHandshakeState, serverFlight []byte, parsedSNI string, err error) {
 	if len(cfg.StaticPrivate) != 32 || len(cfg.LocalRouterInfo) == 0 {
 		return nil, nil, "", ErrHandshake
 	}
-	pktType, version, dcid, scid, ok := PeekLongHeader(datagram)
-	validHeader := ok && version == QUICVersion1 && pktType == PacketTypeInitial
-	validCIDs := len(dcid) == ConnIDLen && len(scid) == ConnIDLen
-	if !validHeader || !validCIDs || len(datagram) < MinInitialBytes {
+	if len(datagrams) == 0 {
 		return nil, nil, "", ErrFallbackProbe
 	}
-	clientInit, serverInit, err := DeriveInitialCiphers(dcid)
-	if err != nil {
+	now := clockNow(cfg.Clock)
+	asm := NewInitialAssembler()
+	var completed InitialAssemblyResult
+	for _, pkt := range datagrams {
+		res := asm.Push(pkt, now)
+		if res.Status == InitialAssemblyFallback {
+			return nil, nil, "", ErrFallbackProbe
+		}
+		if res.Status == InitialAssemblyComplete {
+			completed = res
+			break
+		}
+	}
+	if completed.Status != InitialAssemblyComplete {
 		return nil, nil, "", ErrFallbackProbe
 	}
-	defer clientInit.Wipe()
-	defer serverInit.Wipe()
+	return AcceptClientInitialClientHello(completed.DCID[:], completed.SCID[:completed.SCIDLen], completed.ClientHello, completed.Parsed, cfg)
+}
 
-	_, _, _, _, plain, _, openErr := OpenLongHeaderPacket(datagram, clientInit)
-	if openErr != nil {
-		return nil, nil, "", ErrFallbackProbe
+// AcceptClientInitialClientHello authenticates a reassembled QUIC v1 ClientHello
+// and constructs the server's coalesced Initial + Handshake response flight.
+func AcceptClientInitialClientHello(dcid, scid, chMsg []byte, parsedCH veil.ParsedClientHello, cfg ServerConfig) (state *ServerHandshakeState, serverFlight []byte, parsedSNI string, err error) {
+	if len(cfg.StaticPrivate) != 32 || len(cfg.LocalRouterInfo) == 0 {
+		return nil, nil, "", ErrHandshake
 	}
-	chMsg, extractErr := ExtractCryptoData(plain)
-	if extractErr != nil {
-		return nil, nil, "", ErrFallbackProbe
-	}
-	parsedCH, parseErr := veil.ParseClientHello(chMsg)
-	if parseErr != nil {
+	validCIDs := len(dcid) == ConnIDLen && (len(scid) == 0 || len(scid) == ConnIDLen)
+	if !validCIDs || len(chMsg) == 0 {
 		return nil, nil, "", ErrFallbackProbe
 	}
 	parsedSNI = parsedCH.SNI
@@ -309,7 +448,50 @@ func AcceptClientInitial(datagram []byte, cfg ServerConfig) (state *ServerHandsh
 		return nil, nil, parsedSNI, ErrFallbackProbe
 	}
 
+	clientInit, serverInit, err := DeriveInitialCiphers(dcid)
+	if err != nil {
+		return nil, nil, parsedSNI, ErrFallbackProbe
+	}
+	defer clientInit.Wipe()
+	defer serverInit.Wipe()
+
 	return buildServerFlight(dcid, scid, chMsg, parsedCH, authKey, serverInit, cfg.LocalRouterInfo, now)
+}
+
+func buildBoundServerCertAndVerify(parsedCH veil.ParsedClientHello, authKey [32]byte, transcript hash.Hash, now time.Time) (certMsg, cvMsg []byte, err error) {
+	if parsedCH.OffersEd25519 {
+		// Legacy v0.10.5 peer compatibility: client offered ed25519 (0x0807).
+		certPub, certPriv, genErr := ed25519.GenerateKey(rand.Reader)
+		if genErr != nil {
+			return nil, nil, genErr
+		}
+		defer clear(certPriv)
+		certMsg, err = veil.BuildBoundCertificate(parsedCH.SNI, authKey, certPub, certPriv, 650, now)
+		if err != nil {
+			return nil, nil, err
+		}
+		_, _ = transcript.Write(certMsg)
+		var cvHash [32]byte
+		copy(cvHash[:], transcript.Sum(nil))
+		cvMsg = veil.BuildCertificateVerify(certPriv, cvHash)
+		return certMsg, cvMsg, nil
+	}
+	certPriv, genErr := veil.GenerateECDSAP256Key()
+	if genErr != nil {
+		return nil, nil, genErr
+	}
+	certMsg, err = veil.BuildBoundECDSACertificate(parsedCH.SNI, authKey, certPriv, 650, now)
+	if err != nil {
+		return nil, nil, err
+	}
+	_, _ = transcript.Write(certMsg)
+	var cvHash [32]byte
+	copy(cvHash[:], transcript.Sum(nil))
+	cvMsg, err = veil.BuildECDSACertificateVerify(certPriv, cvHash)
+	if err != nil {
+		return nil, nil, err
+	}
+	return certMsg, cvMsg, nil
 }
 
 func buildServerFlight(clientDCID, clientSCID, chMsg []byte, parsedCH veil.ParsedClientHello, authKey [32]byte, serverInit *PacketCipher, localRI []byte, now time.Time) (*ServerHandshakeState, []byte, string, error) {
@@ -364,26 +546,14 @@ func buildServerFlight(clientDCID, clientSCID, chMsg []byte, parsedCH veil.Parse
 		return nil, nil, parsedCH.SNI, err
 	}
 
-	eeMsg := veil.BuildEncryptedExtensions("h3", minimalQUICTransportParams(serverSCID[:]))
-	certPub, certPriv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		clientHSCipher.Wipe()
-		clear(clientHS[:])
-		return nil, nil, parsedCH.SNI, err
-	}
-	defer clear(certPriv)
-	// Keep single-datagram coalesced Initial+Handshake compact while retaining real DER cert binding.
-	certMsg, err := veil.BuildBoundCertificate(parsedCH.SNI, authKey, certPub, certPriv, 650, now)
-	if err != nil {
-		clientHSCipher.Wipe()
-		clear(clientHS[:])
-		return nil, nil, parsedCH.SNI, err
-	}
+	eeMsg := veil.BuildEncryptedExtensions("h3", chromeServerQUICTransportParams(clientDCID, serverSCID[:]))
 	_, _ = transcript.Write(eeMsg)
-	_, _ = transcript.Write(certMsg)
-	var cvHash [32]byte
-	copy(cvHash[:], transcript.Sum(nil))
-	cvMsg := veil.BuildCertificateVerify(certPriv, cvHash)
+	certMsg, cvMsg, err := buildBoundServerCertAndVerify(parsedCH, authKey, transcript, now)
+	if err != nil {
+		clientHSCipher.Wipe()
+		clear(clientHS[:])
+		return nil, nil, parsedCH.SNI, err
+	}
 	_, _ = transcript.Write(cvMsg)
 	var finHash [32]byte
 	copy(finHash[:], transcript.Sum(nil))
@@ -454,6 +624,7 @@ func buildServerFlight(clientDCID, clientSCID, chMsg []byte, parsedCH veil.Parse
 	state := &ServerHandshakeState{
 		ClientDCID:      dcidArr,
 		ClientSCID:      clientSCIDArr,
+		ClientSCIDLen:   uint8(len(clientSCID)),
 		ServerSCID:      serverSCID,
 		SNI:             parsedCH.SNI,
 		ClientHS:        clientHSCipher,
@@ -473,7 +644,8 @@ func (c *ClientHandshakeState) ProcessServerFlight(datagram []byte) (clientFinis
 		return nil, nil, nil, peerDCID, ErrHandshake
 	}
 	pktType, dcid, scid, _, initPlain, consumed, err := OpenLongHeaderPacket(datagram, c.serverInit)
-	if err != nil || pktType != PacketTypeInitial || len(dcid) != ConnIDLen || len(scid) != ConnIDLen || subtle.ConstantTimeCompare(dcid, c.scid[:]) != 1 {
+	wantSCID := c.scid[:c.scidLen]
+	if err != nil || pktType != PacketTypeInitial || len(dcid) != len(wantSCID) || len(scid) != ConnIDLen || subtle.ConstantTimeCompare(dcid, wantSCID) != 1 {
 		return nil, nil, nil, peerDCID, ErrHandshake
 	}
 	copy(peerDCID[:], scid)
@@ -557,7 +729,7 @@ func (c *ClientHandshakeState) ProcessServerFlight(datagram []byte) (clientFinis
 		server1RTT.Wipe()
 		return nil, nil, nil, peerDCID, err
 	}
-	finPkt, err := BuildLongHeaderPacket(PacketTypeHandshake, peerDCID[:], c.scid[:], nil, 0, AppendCryptoFrame(nil, 0, veil.BuildFinished(clientVerify)), clientHSCipher, 0)
+	finPkt, err := BuildLongHeaderPacket(PacketTypeHandshake, peerDCID[:], wantSCID, nil, 0, AppendCryptoFrame(nil, 0, veil.BuildFinished(clientVerify)), clientHSCipher, 0)
 	if err != nil {
 		client1RTT.Wipe()
 		server1RTT.Wipe()
@@ -613,7 +785,7 @@ func (s *ServerHandshakeState) ProcessClientFinished(datagram []byte) (server1RT
 	}
 	replyPayload := AppendACKSingle(nil, pn, 0)
 	replyPayload = AppendRouterInfoFrame(replyPayload, s.localRouterInfo)
-	replyPkt, err := BuildShortHeaderPacket(s.ClientSCID, 0, false, replyPayload, s.Server1RTT)
+	replyPkt, err := BuildShortHeaderPacketSliceTo(nil, s.ClientSCID[:s.ClientSCIDLen], 0, defaultPNLenBytes, false, replyPayload, s.Server1RTT)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -636,7 +808,7 @@ func selectVQUICCipherSuite(ch veil.ParsedClientHello) uint16 {
 
 func verifyQUICServerHandshakeFlight(stream []byte, serverHS [32]byte, authKey [32]byte, transcript hash.Hash) error {
 	var gotEE, gotCert, gotCV, gotFin bool
-	var certPub ed25519.PublicKey
+	var certPub crypto.PublicKey
 	for len(stream) > 0 {
 		msgType, raw, rest, ok, err := veil.NextHandshakeMessage(stream)
 		if err != nil || !ok {
@@ -654,7 +826,7 @@ func verifyQUICServerHandshakeFlight(stream []byte, serverHS [32]byte, authKey [
 			if !gotEE || gotCert {
 				return ErrHandshake
 			}
-			pub, certErr := veil.VerifyBoundCertificate(raw, authKey)
+			pub, certErr := veil.VerifyBoundCertificateAny(raw, authKey)
 			if certErr != nil {
 				return certErr
 			}
@@ -667,7 +839,7 @@ func verifyQUICServerHandshakeFlight(stream []byte, serverHS [32]byte, authKey [
 			}
 			var cvHash [32]byte
 			copy(cvHash[:], transcript.Sum(nil))
-			if err := veil.VerifyCertificateVerify(raw, certPub, cvHash); err != nil {
+			if err := veil.VerifyCertificateVerifyAny(raw, certPub, cvHash); err != nil {
 				return err
 			}
 			gotCV = true

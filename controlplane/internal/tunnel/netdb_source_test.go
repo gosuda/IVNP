@@ -743,6 +743,40 @@ func TestConnectedPeerRespectsBuildFailureCooldownWhenAlternativesExist(t *testi
 	}
 }
 
+func TestOutboundSelectionReusesHealthyReplyGatewayBeforeCooldownPeer(t *testing.T) {
+	liveGateway := verifiedX25519RouterTransport(t, 1, "NTCP2", "192.0.2.1", "", "OR")
+	cooldownPeer := verifiedX25519RouterTransport(t, 2, "NTCP2", "198.51.100.1", "", "OR")
+	table := controlplanenetdb.NewTable(foundation.Hash{9}, 8)
+	table.StoreVerified(liveGateway, false, 1)
+	table.StoreVerified(cooldownPeer, false, 1)
+
+	profiles := NewPeerProfiles(PeerProfilesConfig{Window: 8})
+	now := uint64(1_000)
+	profiles.RecordTransportFailure(cooldownPeer.Hash(), now)
+
+	nextTunnel := uint32(100)
+	source, err := NewNetDBOutboundBuildSource(NetDBOutboundBuildSourceConfig{
+		Table: table, Profiles: profiles, LocalRouter: foundation.Hash{9},
+		ReplyRouter: liveGateway.Hash(), ReplyTunnelID: 10,
+		Hops: 1, CandidateLimit: 8, Lifetime: 100, Exploratory: true,
+		CircuitID: func() uint32 { return 70 },
+		TunnelID:  func() uint32 { nextTunnel++; return nextTunnel },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for attempt := range 8 {
+		build, buildErr := source.NextOutbound(context.Background(), now+1)
+		if buildErr != nil {
+			t.Fatalf("attempt %d failed: %v", attempt, buildErr)
+		}
+		if build.Hops[0].Router != liveGateway.Hash() {
+			t.Fatalf("attempt %d selected cooldown peer %x instead of reusing healthy gateway %x",
+				attempt, build.Hops[0].Router, liveGateway.Hash())
+		}
+	}
+}
+
 func TestExploratorySelectionFallsBackWhenReorderedPathIncompatible(t *testing.T) {
 	// Only hop0 is directly eligible; hop1 is reachable only via hop0.
 	// If post-selection exploratory re-sorting places hop1 at position 0,

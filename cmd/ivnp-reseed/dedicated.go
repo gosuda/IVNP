@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -33,6 +34,13 @@ const (
 	defaultDedicatedMaxTransitTunnels = 256
 	defaultDedicatedMaxTransitBPS     = 4 << 20
 	defaultDedicatedMaxSessions       = 64
+	dedicatedMaxPeerInfoAge           = 24 * time.Hour
+	dedicatedMaxPeerInfoFuture        = 2 * time.Minute
+	dedicatedProbeTimeout             = 1500 * time.Millisecond
+	dedicatedProbeCooldownReachable   = 3 * time.Minute
+	dedicatedProbeCooldownFailed      = 90 * time.Second
+	dedicatedMaxConsecutiveFails      = 2
+	dedicatedMaxProbesPerTick         = 8
 )
 
 var (
@@ -96,7 +104,7 @@ func parseAndVerifyRouterInfoForNet(raw []byte, expectedNetID uint8) (PeerRecord
 func peerRecordFromRouterInfo(ri foundation.NetworkDatabaseRouterInfo, raw []byte) PeerRecord {
 	contact := extractRouterAddresses(ri)
 	now := time.Now()
-	return PeerRecord{
+	rec := PeerRecord{
 		Hash:        ri.Hash(),
 		Raw:         bytes.Clone(raw),
 		PublishedAt: time.UnixMilli(int64(ri.Published)),
@@ -112,16 +120,37 @@ func peerRecordFromRouterInfo(ri foundation.NetworkDatabaseRouterInfo, raw []byt
 		HasVTLS:     contact.vtls,
 		HasVQUIC:    contact.vquic,
 		Stats: PeerStats{
-			FirstSeen:   now,
-			LastSeen:    now,
-			IsReachable: true,
+			FirstSeen: now,
+			LastSeen:  now,
 		},
 	}
+	rec.Stats.IsReachable = dedicatedPeerHasRoutableAddress(rec)
+	return rec
+}
+
+func dedicatedPeerHasRoutableAddress(rec PeerRecord) bool {
+	hasTransport := rec.HasNTCP2 || rec.HasSSU2 || rec.HasVTLS || rec.HasVQUIC
+	return hasTransport && (len(rec.IPv4) > 0 || len(rec.IPv6) > 0) && len(rec.Ports) > 0
+}
+
+func dedicatedPeerFresh(rec PeerRecord, now time.Time) bool {
+	if rec.PublishedAt.IsZero() {
+		return false
+	}
+	return now.Sub(rec.PublishedAt) <= dedicatedMaxPeerInfoAge && rec.PublishedAt.Sub(now) <= dedicatedMaxPeerInfoFuture
+}
+
+func dedicatedPeerPackageEligible(rec PeerRecord, now time.Time) bool {
+	if len(rec.Raw) == 0 || !dedicatedPeerHasRoutableAddress(rec) || !dedicatedPeerFresh(rec, now) {
+		return false
+	}
+	return rec.Stats.IsReachable && rec.Stats.ConsecutiveFails < dedicatedMaxConsecutiveFails
 }
 
 func routerInfoHasRoutableAddress(ri foundation.NetworkDatabaseRouterInfo) bool {
 	contact := extractRouterAddresses(ri)
-	return (len(contact.ipv4) > 0 || len(contact.ipv6) > 0) && len(contact.ports) > 0
+	hasTransport := contact.ntcp2 || contact.ssu2 || contact.vtls || contact.vquic
+	return hasTransport && (len(contact.ipv4) > 0 || len(contact.ipv6) > 0) && len(contact.ports) > 0
 }
 
 func loadVerifiedSeedDir(seedDir string, netID uint8) (map[foundation.Hash]PeerRecord, error) {
@@ -171,10 +200,16 @@ func packageDedicatedPeerMap(byHash map[foundation.Hash]PeerRecord, signerID str
 	peers := make([]PeerRecord, 0, len(byHash))
 	floodCount := 0
 	for _, rec := range byHash {
+		if !dedicatedPeerPackageEligible(rec, now) {
+			continue
+		}
 		if rec.IsFloodfill {
 			floodCount++
 		}
 		peers = append(peers, rec)
+	}
+	if len(peers) == 0 {
+		return ReseedPackage{}, errNoDedicatedSeeds
 	}
 	slices.SortFunc(peers, func(a, b PeerRecord) int {
 		return bytes.Compare(a.Hash[:], b.Hash[:])
@@ -503,8 +538,9 @@ func (r *DedicatedNetworkRunner) Close() error {
 	return sub.Close()
 }
 
-// CrawlStep harvests newly discovered peers from the live dedicated NetDB and
-// triggers tunnel probing without rewriting the SU3 archive on every tick.
+// CrawlStep harvests newly discovered peers from the live dedicated NetDB,
+// prunes stale records, probes dialable TCP endpoints, and triggers tunnel
+// probing without rewriting the SU3 archive on every tick.
 func (r *DedicatedNetworkRunner) CrawlStep(ctx context.Context) int {
 	if r == nil {
 		return 0
@@ -516,8 +552,82 @@ func (r *DedicatedNetworkRunner) CrawlStep(ctx context.Context) int {
 		return 0
 	}
 	added := r.harvestFromSubsystem(sub)
+	r.probeDedicatedPeers(ctx)
 	_ = sub.TriggerTunnelProbe(ctx)
 	return added
+}
+
+func (r *DedicatedNetworkRunner) probeDedicatedPeers(ctx context.Context) {
+	now := time.Now()
+	type probeItem struct {
+		hash    foundation.Hash
+		targets []string
+	}
+	r.mu.Lock()
+	items := make([]probeItem, 0, dedicatedMaxProbesPerTick)
+	for h, rec := range r.peers {
+		if len(items) >= dedicatedMaxProbesPerTick {
+			break
+		}
+		if len(rec.TCPPorts) == 0 {
+			continue
+		}
+		cooldown := dedicatedProbeCooldownReachable
+		if !rec.Stats.IsReachable || rec.Stats.ConsecutiveFails > 0 {
+			cooldown = dedicatedProbeCooldownFailed
+		}
+		if !rec.Stats.LastProbed.IsZero() && now.Sub(rec.Stats.LastProbed) < cooldown {
+			continue
+		}
+		ips := make([]netip.Addr, 0, len(rec.IPv4)+len(rec.IPv6))
+		ips = append(ips, rec.IPv4...)
+		ips = append(ips, rec.IPv6...)
+		targets := probeTargets(ips, rec.TCPPorts)
+		if len(targets) == 0 {
+			continue
+		}
+		items = append(items, probeItem{hash: h, targets: targets})
+	}
+	r.mu.Unlock()
+
+	if len(items) == 0 {
+		return
+	}
+	dialer := net.Dialer{Timeout: dedicatedProbeTimeout}
+	for _, item := range items {
+		if ctx.Err() != nil {
+			return
+		}
+		reachable := false
+		for _, target := range item.targets {
+			conn, err := dialer.DialContext(ctx, "tcp", target)
+			if err == nil {
+				_ = conn.Close()
+				reachable = true
+				break
+			}
+			if ctx.Err() != nil {
+				return
+			}
+		}
+		probeTime := time.Now()
+		r.mu.Lock()
+		if rec, ok := r.peers[item.hash]; ok {
+			rec.Stats.LastProbed = probeTime
+			if reachable {
+				rec.Stats.IsReachable = true
+				rec.Stats.ConsecutiveFails = 0
+				rec.Stats.LastSeen = probeTime
+			} else {
+				rec.Stats.ConsecutiveFails++
+				if rec.Stats.ConsecutiveFails >= dedicatedMaxConsecutiveFails {
+					rec.Stats.IsReachable = false
+				}
+			}
+			r.peers[item.hash] = rec
+		}
+		r.mu.Unlock()
+	}
 }
 
 func (r *DedicatedNetworkRunner) shouldVerifyPeer(hash foundation.Hash, publishedMillis uint64) bool {
@@ -533,6 +643,7 @@ func (r *DedicatedNetworkRunner) harvestFromSubsystem(sub *node.Subsystem) int {
 	if sub == nil {
 		return 0
 	}
+	now := time.Now()
 	localHash := sub.Hash()
 	var harvested []PeerRecord
 	sub.NetDBVisitRouters(func(ref controlplane.NetworkDatabaseRouterRef) bool {
@@ -554,14 +665,18 @@ func (r *DedicatedNetworkRunner) harvestFromSubsystem(sub *node.Subsystem) int {
 		if err != nil || rec.Hash == localHash {
 			return true
 		}
+		if !dedicatedPeerHasRoutableAddress(rec) || !dedicatedPeerFresh(rec, now) {
+			return true
+		}
 		harvested = append(harvested, rec)
 		return true
 	})
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.pruneStaleLocked(now)
 	if len(harvested) == 0 {
 		return 0
 	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
 	added := 0
 	for _, rec := range harvested {
 		if r.mergePeerLocked(rec) {
@@ -572,11 +687,21 @@ func (r *DedicatedNetworkRunner) harvestFromSubsystem(sub *node.Subsystem) int {
 }
 
 // +checklocks:r.mu
+func (r *DedicatedNetworkRunner) pruneStaleLocked(now time.Time) {
+	for h, rec := range r.peers {
+		if !dedicatedPeerHasRoutableAddress(rec) || !dedicatedPeerFresh(rec, now) {
+			delete(r.peers, h)
+		}
+	}
+}
+
+// +checklocks:r.mu
 func (r *DedicatedNetworkRunner) mergePeerLocked(rec PeerRecord) bool {
 	if prev, exists := r.peers[rec.Hash]; exists {
 		if !rec.PublishedAt.After(prev.PublishedAt) {
 			return false
 		}
+		rec.Stats.FirstSeen = prev.Stats.FirstSeen
 		r.peers[rec.Hash] = rec
 		return false
 	}
@@ -596,11 +721,14 @@ func (r *DedicatedNetworkRunner) Refresh(ctx context.Context) {
 	}
 	r.refreshMu.Lock()
 	defer r.refreshMu.Unlock()
+	now := time.Now()
 	if r.cfg.SeedDir != "" {
 		if seedPeers, err := loadVerifiedSeedDir(r.cfg.SeedDir, r.cfg.NetID); err == nil {
 			r.mu.Lock()
 			for _, rec := range seedPeers {
-				r.mergePeerLocked(rec)
+				if dedicatedPeerHasRoutableAddress(rec) && dedicatedPeerFresh(rec, now) {
+					r.mergePeerLocked(rec)
+				}
 			}
 			r.mu.Unlock()
 		}
@@ -612,11 +740,14 @@ func (r *DedicatedNetworkRunner) Refresh(ctx context.Context) {
 		r.harvestFromSubsystem(sub)
 	}
 
-	now := time.Now()
+	now = time.Now()
 	r.mu.Lock()
+	r.pruneStaleLocked(now)
 	snapshot := make(map[foundation.Hash]PeerRecord, len(r.peers)+1)
 	for h, rec := range r.peers {
-		snapshot[h] = rec
+		if dedicatedPeerPackageEligible(rec, now) {
+			snapshot[h] = rec
+		}
 	}
 	r.mu.Unlock()
 

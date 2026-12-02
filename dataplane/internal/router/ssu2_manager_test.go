@@ -2275,7 +2275,7 @@ func TestSSU2IdleShrinkReclaimsPayloadStorage(t *testing.T) {
 		session.releaseSentSlotLocked(idx)
 	}
 	session.sendMu.Unlock()
-	for range 4 * ssu2SentSlotIdleShrinkTicks {
+	for range len(chunks) * ssu2SentSlotIdleShrinkTicks {
 		session.maintainSentCapacity()
 	}
 	runtime.GC()

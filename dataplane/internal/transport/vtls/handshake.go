@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto"
 	"crypto/ecdh"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/binary"
 	"errors"
 	"io"
 	"net"
@@ -178,14 +180,14 @@ func ClientHandshake(ctx context.Context, conn net.Conn, cfg ClientConfig) (*Ses
 		return nil, nil, err
 	}
 	clientFinMsg := veil.BuildFinished(clientVerify)
-	if err = writePlainRecord(conn, veil.TLSRecordChangeCipherSpec, veil.TLSVersion12, changeCipherSpecPayload); err != nil {
-		return nil, nil, err
-	}
 	sealedFin, err := clientHSCipher.SealRecord(nil, veil.TLSRecordHandshake, clientFinMsg, 0)
 	if err != nil {
 		return nil, nil, err
 	}
-	if err = writeAll(conn, sealedFin); err != nil {
+	clientFlight := appendPlainTLSRecord(make([]byte, 0, tlsRecordHeaderLen+len(changeCipherSpecPayload)+len(sealedFin)),
+		veil.TLSRecordChangeCipherSpec, veil.TLSVersion12, changeCipherSpecPayload)
+	clientFlight = append(clientFlight, sealedFin...)
+	if err = writeAll(conn, clientFlight); err != nil {
 		return nil, nil, err
 	}
 
@@ -367,32 +369,28 @@ func authenticateServerClientHello(header [tlsRecordHeaderLen]byte, payload []by
 	return parsedCH, authKey, true
 }
 
+func appendPlainTLSRecord(dst []byte, recordType uint8, version uint16, payload []byte) []byte {
+	dst = append(dst, recordType)
+	dst = binary.BigEndian.AppendUint16(dst, version)
+	dst = binary.BigEndian.AppendUint16(dst, uint16(len(payload)))
+	return append(dst, payload...)
+}
+
 func sendServerFlight(conn net.Conn, shMsg []byte, parsedCH veil.ParsedClientHello, authKey [32]byte, serverHSCipher *TrafficCipher, serverHS [32]byte, transcript io.Writer, now time.Time) error {
 	selectedALPN := "h2"
 	if len(parsedCH.ALPN) > 0 {
 		selectedALPN = parsedCH.ALPN[0]
 	}
 	eeMsg := veil.BuildEncryptedExtensions(selectedALPN, nil)
-	certPub, certPriv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		return err
-	}
-	defer clear(certPriv)
 	targetBytes := 2600
 	if profile, ok := veil.LookupSNIProfile(parsedCH.SNI); ok && profile.CertChainBytes > 0 {
 		targetBytes = profile.CertChainBytes
 	}
-	certMsg, err := veil.BuildBoundCertificate(parsedCH.SNI, authKey, certPub, certPriv, targetBytes, now)
+	certMsg, cvMsg, err := buildServerCertAndVerify(parsedCH, authKey, targetBytes, eeMsg, transcript, now)
 	if err != nil {
 		return err
 	}
-	_, _ = transcript.Write(eeMsg)
-	_, _ = transcript.Write(certMsg)
 	hasher := transcript.(interface{ Sum([]byte) []byte })
-	var cvHash [32]byte
-	copy(cvHash[:], hasher.Sum(nil))
-	cvMsg := veil.BuildCertificateVerify(certPriv, cvHash)
-	_, _ = transcript.Write(cvMsg)
 	var finHash [32]byte
 	copy(finHash[:], hasher.Sum(nil))
 	finVerify, err := veil.ComputeFinished(serverHS, finHash)
@@ -408,17 +406,55 @@ func sendServerFlight(conn net.Conn, shMsg []byte, parsedCH veil.ParsedClientHel
 	flight = append(flight, cvMsg...)
 	flight = append(flight, finMsg...)
 
-	if err = writePlainRecord(conn, veil.TLSRecordHandshake, veil.TLSVersion12, shMsg); err != nil {
-		return err
-	}
-	if err = writePlainRecord(conn, veil.TLSRecordChangeCipherSpec, veil.TLSVersion12, changeCipherSpecPayload); err != nil {
-		return err
-	}
 	sealed, err := serverHSCipher.SealRecord(nil, veil.TLSRecordHandshake, flight, 0)
 	if err != nil {
 		return err
 	}
-	return writeAll(conn, sealed)
+	wireBuf := make([]byte, 0, tlsRecordHeaderLen+len(shMsg)+tlsRecordHeaderLen+len(changeCipherSpecPayload)+len(sealed))
+	wireBuf = appendPlainTLSRecord(wireBuf, veil.TLSRecordHandshake, veil.TLSVersion12, shMsg)
+	wireBuf = appendPlainTLSRecord(wireBuf, veil.TLSRecordChangeCipherSpec, veil.TLSVersion12, changeCipherSpecPayload)
+	wireBuf = append(wireBuf, sealed...)
+	return writeAll(conn, wireBuf)
+}
+
+func buildServerCertAndVerify(parsedCH veil.ParsedClientHello, authKey [32]byte, targetBytes int, eeMsg []byte, transcript io.Writer, now time.Time) (certMsg, cvMsg []byte, err error) {
+	hasher := transcript.(interface{ Sum([]byte) []byte })
+	if parsedCH.OffersEd25519 {
+		certPub, certPriv, keyErr := ed25519.GenerateKey(rand.Reader)
+		if keyErr != nil {
+			return nil, nil, keyErr
+		}
+		defer clear(certPriv)
+		certMsg, err = veil.BuildBoundCertificate(parsedCH.SNI, authKey, certPub, certPriv, targetBytes, now)
+		if err != nil {
+			return nil, nil, err
+		}
+		_, _ = transcript.Write(eeMsg)
+		_, _ = transcript.Write(certMsg)
+		var cvHash [32]byte
+		copy(cvHash[:], hasher.Sum(nil))
+		cvMsg = veil.BuildCertificateVerify(certPriv, cvHash)
+		_, _ = transcript.Write(cvMsg)
+		return certMsg, cvMsg, nil
+	}
+	certPriv, err := veil.GenerateECDSAP256Key()
+	if err != nil {
+		return nil, nil, err
+	}
+	certMsg, err = veil.BuildBoundECDSACertificate(parsedCH.SNI, authKey, certPriv, targetBytes, now)
+	if err != nil {
+		return nil, nil, err
+	}
+	_, _ = transcript.Write(eeMsg)
+	_, _ = transcript.Write(certMsg)
+	var cvHash [32]byte
+	copy(cvHash[:], hasher.Sum(nil))
+	cvMsg, err = veil.BuildECDSACertificateVerify(certPriv, cvHash)
+	if err != nil {
+		return nil, nil, err
+	}
+	_, _ = transcript.Write(cvMsg)
+	return certMsg, cvMsg, nil
 }
 
 func readServerHelloRecord(conn net.Conn) ([]byte, error) {
@@ -435,7 +471,7 @@ func readServerHelloRecord(conn net.Conn) ([]byte, error) {
 func verifyServerEncryptedFlight(conn net.Conn, serverHSCipher *TrafficCipher, serverHS [32]byte, authKey [32]byte, transcript io.Writer) error {
 	var stream []byte
 	var gotEE, gotCert, gotCV, gotFin, sawCCS bool
-	var certPub ed25519.PublicKey
+	var certPub crypto.PublicKey
 	hasher := transcript.(interface{ Sum([]byte) []byte })
 
 	for !gotFin {
@@ -475,7 +511,7 @@ func verifyServerEncryptedFlight(conn net.Conn, serverHSCipher *TrafficCipher, s
 				if !gotEE || gotCert {
 					return ErrHandshake
 				}
-				pub, certErr := veil.VerifyBoundCertificate(raw, authKey)
+				pub, certErr := veil.VerifyBoundCertificateAny(raw, authKey)
 				if certErr != nil {
 					return certErr
 				}
@@ -488,7 +524,7 @@ func verifyServerEncryptedFlight(conn net.Conn, serverHSCipher *TrafficCipher, s
 				}
 				var cvHash [32]byte
 				copy(cvHash[:], hasher.Sum(nil))
-				if err := veil.VerifyCertificateVerify(raw, certPub, cvHash); err != nil {
+				if err := veil.VerifyCertificateVerifyAny(raw, certPub, cvHash); err != nil {
 					return err
 				}
 				gotCV = true

@@ -217,6 +217,7 @@ type StreamingProfile struct {
 	DisableMinPaceFloor bool
 	GentleBackoff       bool
 	SoftBackpressure    bool
+	WideRTOMargin       bool
 }
 
 // DedicatedStreamingProfile returns the high-throughput, wire-compatible
@@ -225,7 +226,7 @@ type StreamingProfile struct {
 func DedicatedStreamingProfile() StreamingProfile {
 	return StreamingProfile{
 		MaxPacketSize:       dataplanestreaming.MaxExtendedPacketSize,
-		InitialWindow:       16,
+		InitialWindow:       32,
 		MaxWindow:           512,
 		ReadQueue:           1024,
 		SendQueue:           512,
@@ -235,6 +236,7 @@ func DedicatedStreamingProfile() StreamingProfile {
 		GentleBackoff:       true,
 		MinRTO:              50 * time.Millisecond,
 		SoftBackpressure:    true,
+		WideRTOMargin:       true,
 	}
 }
 
@@ -269,6 +271,7 @@ type TunnelNetwork struct {
 	completionPool       sync.Pool
 	localRaw             []byte
 	offlineAuthorization []byte
+	ackDeliveryQueues    []chan sendRequest
 	deliveryQueues       []chan sendRequest
 	epoch                time.Time
 	sender               TunnelSender
@@ -328,6 +331,7 @@ type TunnelNetwork struct {
 	disableMinPaceFloor bool
 	gentleBackoff       bool
 	softBackpressure    bool
+	wideRTOMargin       bool
 	// +checklocks:mu
 	closed bool
 }
@@ -472,6 +476,7 @@ func NewTunnelNetwork(config TunnelNetworkConfig) (*TunnelNetwork, error) {
 		gentleBackoff:        profile.GentleBackoff,
 		minRTO:               minRTO,
 		softBackpressure:     profile.SoftBackpressure,
+		wideRTOMargin:        profile.WideRTOMargin,
 		listeners:            make(map[uint16]*tunnelListener),
 		byID:                 make(map[uint32]*tunnelConn),
 		outboundPorts:        make(map[uint16]int),
@@ -486,12 +491,14 @@ func NewTunnelNetwork(config TunnelNetworkConfig) (*TunnelNetwork, error) {
 		outbound:             make(chan sendRequest, sendQueue),
 		retryUpdates:         make(chan *tunnelConn, sendQueue),
 		cleanup:              make(chan struct{}, 1),
+		ackDeliveryQueues:    make([]chan sendRequest, deliveryWorkers),
 		deliveryQueues:       make([]chan sendRequest, deliveryWorkers),
 	}
 	network.wg.Add(1 + deliveryWorkers)
 	for index := range network.deliveryQueues {
+		network.ackDeliveryQueues[index] = make(chan sendRequest, deliveryCapacity)
 		network.deliveryQueues[index] = make(chan sendRequest, deliveryCapacity)
-		go network.deliveryWorker(network.deliveryQueues[index])
+		go network.deliveryWorker(network.ackDeliveryQueues[index], network.deliveryQueues[index])
 	}
 	go network.maintain()
 	return network, nil
@@ -1428,7 +1435,7 @@ func (n *TunnelNetwork) newConn(localID, remoteID uint32, peer foundation.Hash, 
 		wake:               make(chan struct{}, 1),
 		syncCompletion:     sendCompletion{value: make(chan error, 1)},
 		peer:               peer,
-		rto:                dataplanestreaming.NewRTOEstimatorWithMin(n.retransmit, n.effectiveMinRTO()),
+		rto:                dataplanestreaming.NewRTOEstimatorWithOptions(n.retransmit, n.effectiveMinRTO(), n != nil && n.wideRTOMargin),
 		retryHeapIdx:       -1,
 		readQueueLimit:     int32(n.effectiveReadCapacity()),
 		peerMaxPayloadSize: defaultPeerMaxPayloadSize,
@@ -1608,6 +1615,9 @@ func (n *TunnelNetwork) allocateSequentialID() (uint32, error) {
 func (n *TunnelNetwork) maintain() {
 	defer n.wg.Done()
 	defer func() {
+		for _, queue := range n.ackDeliveryQueues {
+			close(queue)
+		}
 		for _, queue := range n.deliveryQueues {
 			close(queue)
 		}
@@ -1812,8 +1822,12 @@ func (n *TunnelNetwork) scheduleRetry(connection *tunnelConn) {
 
 func (n *TunnelNetwork) dispatchDelivery(request sendRequest) {
 	shard := int(binary.BigEndian.Uint64(request.connection.peer[:8]) % uint64(len(n.deliveryQueues)))
+	target := n.deliveryQueues[shard]
+	if request.unpaced && len(n.ackDeliveryQueues) > shard {
+		target = n.ackDeliveryQueues[shard]
+	}
 	select {
-	case n.deliveryQueues[shard] <- request:
+	case target <- request:
 	case <-n.done:
 		request.finish(net.ErrClosed)
 	default:
@@ -1821,15 +1835,44 @@ func (n *TunnelNetwork) dispatchDelivery(request sendRequest) {
 	}
 }
 
-func (n *TunnelNetwork) deliveryWorker(jobs <-chan sendRequest) {
+func (n *TunnelNetwork) runDeliveryRequest(request sendRequest) {
+	if err := request.ctx.Err(); err != nil {
+		request.finish(err)
+	} else if request.connection.isDone() && !request.allowClosed {
+		request.finish(net.ErrClosed)
+	} else {
+		request.finish(n.deliver(request.ctx, request.connection, request.wire, request.retransmit))
+	}
+}
+
+func (n *TunnelNetwork) deliveryWorker(ackJobs, bulkJobs <-chan sendRequest) {
 	defer n.wg.Done()
-	for request := range jobs {
-		if err := request.ctx.Err(); err != nil {
-			request.finish(err)
-		} else if request.connection.isDone() && !request.allowClosed {
-			request.finish(net.ErrClosed)
-		} else {
-			request.finish(n.deliver(request.ctx, request.connection, request.wire, request.retransmit))
+	for ackJobs != nil || bulkJobs != nil {
+		if ackJobs != nil {
+			select {
+			case request, ok := <-ackJobs:
+				if !ok {
+					ackJobs = nil
+					continue
+				}
+				n.runDeliveryRequest(request)
+				continue
+			default:
+			}
+		}
+		select {
+		case request, ok := <-ackJobs:
+			if !ok {
+				ackJobs = nil
+				continue
+			}
+			n.runDeliveryRequest(request)
+		case request, ok := <-bulkJobs:
+			if !ok {
+				bulkJobs = nil
+				continue
+			}
+			n.runDeliveryRequest(request)
 		}
 	}
 }
@@ -2187,6 +2230,7 @@ type tunnelConnState struct {
 	ackTimer          *time.Timer
 
 	syncSentNano       int64
+	lastAckAdvanceNano int64
 	syncRetries        int
 	peerOnce           sync.Once
 	localCloseSequence uint32
@@ -2838,6 +2882,7 @@ func (c *tunnelConn) handle(ctx context.Context, delivery Delivery, packet Packe
 		(packet.Flags&FlagNoACK == 0 && sequenceAfter(packet.AckThrough, c.highestAcked))
 	if packet.Flags&FlagNoACK == 0 && sequenceAfter(packet.AckThrough, c.highestAcked) {
 		c.highestAcked = packet.AckThrough
+		c.coldState.lastAckAdvanceNano = now
 	}
 	if packet.Flags&FlagDelayRequested != 0 {
 		if len(packet.Options) < 2 {
@@ -2870,7 +2915,11 @@ func (c *tunnelConn) handle(ctx context.Context, delivery Delivery, packet Packe
 				c.coldState.handshakeFeedback = nil
 			}
 		}
+		pendingBefore := c.pendingCount
 		fastRetransmit, rttSamples = c.acknowledgeWithRTTLocked(packet.AckThrough, packet.NACKs, now, rttSamples)
+		if c.pendingCount < pendingBefore {
+			c.coldState.lastAckAdvanceNano = now
+		}
 	}
 	if packet.Sequence != 0 {
 		var needACK, immediateACK bool
@@ -3674,6 +3723,7 @@ func (c *tunnelConn) retryWithSchedule(now int64) (resend []leasedSend, delivery
 		}
 	}
 	lost := false
+	repeatedLoss := false
 	if c.pendingCount > 0 && c.oldestSentNano != 0 && now-c.oldestSentNano >= rto {
 		meta := c.pendingMeta
 		leases := c.pendingLease
@@ -3704,13 +3754,17 @@ func (c *tunnelConn) retryWithSchedule(now int64) (resend []leasedSend, delivery
 			if m.retries < 255 {
 				m.retries++
 			}
+			if m.retries >= 2 {
+				repeatedLoss = true
+			}
 			m.flags |= pendingFlagRetransmitted
 			m.sentNano = now
 			lease := leases[slot]
 			lease.retain()
 			resend = append(resend, leasedSend{wire: lease.bytes(int(m.wireLen)), lease: lease})
 			lost = true
-			if m.retries >= 2 && !(c.localWriteClosed && seq == c.coldState.localCloseSequence) {
+			routeSilent := c.coldState.lastAckAdvanceNano == 0 || now-c.coldState.lastAckAdvanceNano >= rto
+			if routeSilent && m.retries >= 2 && !(c.localWriteClosed && seq == c.coldState.localCloseSequence) {
 				reportSilent = true
 			}
 		}
@@ -3730,7 +3784,11 @@ func (c *tunnelConn) retryWithSchedule(now int64) (resend []leasedSend, delivery
 		}
 	}
 	if lost {
-		c.congestion.Loss()
+		if c.network != nil && c.network.gentleBackoff && !repeatedLoss {
+			c.congestion.FastRecovery()
+		} else {
+			c.congestion.Loss()
+		}
 		c.rto.Backoff()
 	}
 	if !closeConnection {

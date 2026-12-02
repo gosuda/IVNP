@@ -39,9 +39,11 @@ const (
 	defaultSSU2MaxClockSkew     = 2 * time.Minute
 	defaultSSU2TokenLifetime    = 10 * time.Minute
 	ssu2RetransmitInterval      = time.Second
+	ssu2DedicatedMinRTO         = 50 * time.Millisecond
 	ssu2MaximumRTO              = time.Minute
 	ssu2MaxRetransmits          = 5
-	ssu2MaxTrackedPackets       = 256
+	ssu2MaxTrackedPackets       = 512
+	ssu2InUseMaskWords          = ssu2MaxTrackedPackets / 64
 	ssu2InitialTrackedPackets   = 16
 	// ssu2SentSlotIdleShrinkTicks bounds how many consecutive
 	// ssu2RetransmitInterval ticks a session's sentSlots must stay under-half
@@ -83,9 +85,10 @@ const (
 	// ssu2RetryLimiterSlots is the fixed number of per-source Retry counters.
 	ssu2RetryLimiterSlots = 1024
 
-	ssu2ReceiveBatchCount = 4
-	ssu2ReceiveBatchSize  = 32
-	ssu2DispatchQueueSize = 64
+	ssu2ReceiveBatchCount  = 8
+	ssu2ReceiveBatchSize   = 32
+	ssu2AuthQueuePerWorker = 512
+	ssu2DispatchQueueSize  = 512
 	// ssu2DispatchStall bounds the backpressure an authenticated receive worker
 	// applies when the dispatch shard is full. It must exceed the receiver's
 	// ACK cadence so bursts stay reliable, while staying short enough that a
@@ -252,7 +255,7 @@ type SSU2Manager struct {
 	done           chan struct{}
 	setupSlots     chan struct{}
 	receiveFree    chan *ssu2ReceiveBatch
-	authQueue      chan ssu2ReceiveJob
+	authQueues     []chan ssu2ReceiveJob
 	setupFree      chan *ssu2SetupPacket
 	setupQueue     chan *ssu2SetupPacket
 	dispatchQueues []chan *ssu2DispatchBatch
@@ -566,12 +569,6 @@ drainMain:
 		select {
 		case received := <-m.receiveFree:
 			clearReceive(received)
-		case job := <-m.authQueue:
-			if job.lease != nil {
-				job.lease.ReleaseSensitive()
-			} else {
-				clearReceive(job.batch)
-			}
 		case job := <-m.setupFree:
 			clear(job.data[:])
 		case job := <-m.setupQueue:
@@ -585,6 +582,21 @@ drainMain:
 		default:
 			break drainMain
 		}
+	}
+	for _, q := range m.authQueues {
+		for {
+			select {
+			case job := <-q:
+				if job.lease != nil {
+					job.lease.ReleaseSensitive()
+				} else {
+					clearReceive(job.batch)
+				}
+			default:
+				goto nextAuthQueue
+			}
+		}
+	nextAuthQueue:
 	}
 	for _, queue := range m.dispatchQueues {
 		for {
@@ -634,7 +646,7 @@ type ssu2TransportSession struct {
 	sendID    uint64
 	receiveID uint64
 	// +checklocks:sendMu
-	inUseMask [4]uint64
+	inUseMask [ssu2InUseMaskWords]uint64
 	// +checklocks:sendMu
 	nextSentGen uint64
 	// +checklocks:sendMu
@@ -680,6 +692,7 @@ type ssu2TransportSession struct {
 	ackQueued       atomic.Bool
 	ackNeeded       atomic.Bool
 	inbound         bool
+	dedicatedFast   bool
 	// +checklocks:sendMu
 	closing bool
 	// +checklocks:receiveMu
@@ -733,7 +746,7 @@ func (s *ssu2TransportSession) ReleaseSensitive() {
 		for _, chunk := range s.sentChunks {
 			clear(chunk)
 		}
-		s.inUseMask = [4]uint64{}
+		clear(s.inUseMask[:])
 		s.sentSlots = nil
 		s.sentChunks = nil
 		s.sendMu.Unlock()
@@ -831,15 +844,21 @@ func (s *ssu2TransportSession) sentSlotPayloadLocked(slotIdx int) []byte {
 
 // +checklocks:s.sendMu
 func (s *ssu2TransportSession) hasSentInUseLocked() bool {
-	return (s.inUseMask[0] | s.inUseMask[1] | s.inUseMask[2] | s.inUseMask[3]) != 0
+	for _, w := range s.inUseMask {
+		if w != 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // +checklocks:s.sendMu
 func (s *ssu2TransportSession) sentCountLocked() int {
-	return bits.OnesCount64(s.inUseMask[0]) +
-		bits.OnesCount64(s.inUseMask[1]) +
-		bits.OnesCount64(s.inUseMask[2]) +
-		bits.OnesCount64(s.inUseMask[3])
+	total := 0
+	for _, w := range s.inUseMask {
+		total += bits.OnesCount64(w)
+	}
+	return total
 }
 
 // +checklocksexclude:s.sendMu
@@ -950,16 +969,27 @@ func (s *ssu2TransportSession) anySentSlotInUseRangeLocked(start, end int) bool 
 
 // +checklocksexclude:s.sendMu
 func (s *ssu2TransportSession) initReliability(largeMTU int) {
+	s.initReliabilityProfile(largeMTU, false)
+}
+
+// +checklocksexclude:s.sendMu
+func (s *ssu2TransportSession) initReliabilityProfile(largeMTU int, dedicatedFast bool) {
 	largeMTU = min(max(largeMTU, ssu2MinimumNetworkMTU), ssu2MaximumNetworkMTU)
 	s.largeMTU = largeMTU
+	s.dedicatedFast = dedicatedFast
 	s.mtu.Store(ssu2MinimumNetworkMTU)
 	s.sendMu.Lock()
 	defer s.sendMu.Unlock()
-	s.sendWindowBytes = 3 * ssu2MinimumNetworkMTU
+	if dedicatedFast {
+		s.sendWindowBytes = 16 * ssu2MinimumNetworkMTU
+		s.rto = 400 * time.Millisecond
+	} else {
+		s.sendWindowBytes = 3 * ssu2MinimumNetworkMTU
+		s.rto = ssu2RetransmitInterval
+	}
 	s.sendWindowRemaining = s.sendWindowBytes
 	s.slowStartThreshold = ssu2InitialSlowStart
-	s.rto = ssu2RetransmitInterval
-	s.inUseMask = [4]uint64{}
+	clear(s.inUseMask[:])
 	// Retransmission tracking starts small (the initial congestion window is
 	// a handful of packets) and grows on demand in retainPayload, up to the
 	// same ssu2MaxTrackedPackets ceiling this replaced eager allocation
@@ -1426,13 +1456,16 @@ func (m *SSU2Manager) Start(parent context.Context, bindings TransportBindings) 
 	m.relayStoreJobs = make(chan ssu2RelayStoreJob, m.maxPending)
 	m.relayPublish = make(chan struct{}, 1)
 	m.receiveFree = receiveFree
-	m.authQueue = make(chan ssu2ReceiveJob, ssu2ReceiveBatchCount*ssu2ReceiveBatchSize)
+	authWorkers := parallelism.Workers(ssu2AuthQueuePerWorker)
+	m.authQueues = make([]chan ssu2ReceiveJob, authWorkers)
+	for i := range m.authQueues {
+		m.authQueues[i] = make(chan ssu2ReceiveJob, ssu2AuthQueuePerWorker)
+	}
 	m.setupFree = make(chan *ssu2SetupPacket, m.maxPending)
 	m.setupFreeBudget.Store(int32(m.maxPending))
 	m.setupQueue = make(chan *ssu2SetupPacket, m.maxPending)
 	m.ackQueue = make(chan *ssu2TransportSession, m.maxSessions)
 	m.retransmitWake = make(chan struct{}, 1)
-	authWorkers := parallelism.Workers(cap(m.authQueue))
 	dispatchWorkers := parallelism.Workers(ssu2DispatchQueueSize)
 	relayWorkers := parallelism.Workers(m.maxPending)
 	setupWorkers := parallelism.Workers(m.maxPending)
@@ -1472,8 +1505,8 @@ func (m *SSU2Manager) Start(parent context.Context, bindings TransportBindings) 
 	if !useDirect {
 		go m.readLoop()
 	}
-	for range authWorkers {
-		go m.authLoop()
+	for _, queue := range m.authQueues {
+		go m.authLoop(queue)
 	}
 	for range setupWorkers {
 		go m.setupLoop()
@@ -1504,17 +1537,20 @@ func (m *SSU2Manager) Start(parent context.Context, bindings TransportBindings) 
 func (m *SSU2Manager) drainDirectAuthQueue() {
 	m.directMu.Lock()
 	m.directDrained = true
-	for {
-		select {
-		case job := <-m.authQueue:
-			if job.lease != nil {
-				job.lease.ReleaseSensitive()
+	for _, q := range m.authQueues {
+		for {
+			select {
+			case job := <-q:
+				if job.lease != nil {
+					job.lease.ReleaseSensitive()
+				}
+			default:
+				goto nextQueue
 			}
-		default:
-			m.directMu.Unlock()
-			return
 		}
+	nextQueue:
 	}
+	m.directMu.Unlock()
 }
 
 // Close unblocks UDP reception and releases all callers waiting for a pending
@@ -2830,8 +2866,9 @@ func (m *SSU2Manager) enqueueReceivedPacket(received *ssu2ReceiveBatch, index in
 		return
 	}
 	received.addresses[index] = packet.Addr
+	authShard := m.authQueues[int(destID%uint64(len(m.authQueues)))]
 	select {
-	case m.authQueue <- ssu2ReceiveJob{batch: received, session: session, destID: destID, index: uint8(index)}:
+	case authShard <- ssu2ReceiveJob{batch: received, session: session, destID: destID, index: uint8(index)}:
 		if m.metrics != nil {
 			m.metrics.AddSSU2EnqueuedDatagrams(1)
 			m.metrics.IncSSU2IngressQueueDepth()
@@ -2857,7 +2894,7 @@ func (m *SSU2Manager) enqueueInboundLease(lease *pool.Lease, n int, remote netip
 		return
 	}
 	m.directMu.RLock()
-	if m.directDrained || m.authQueue == nil {
+	if m.directDrained || len(m.authQueues) == 0 {
 		m.directMu.RUnlock()
 		lease.Release()
 		return
@@ -2891,8 +2928,9 @@ func (m *SSU2Manager) enqueueInboundLease(lease *pool.Lease, n int, remote netip
 		lease.Release()
 		return
 	}
+	authShard := m.authQueues[int(destID%uint64(len(m.authQueues)))]
 	select {
-	case m.authQueue <- ssu2ReceiveJob{lease: lease, session: session, destID: destID, remote: remote, length: uint16(n)}:
+	case authShard <- ssu2ReceiveJob{lease: lease, session: session, destID: destID, remote: remote, length: uint16(n)}:
 		m.directMu.RUnlock()
 		if m.metrics != nil {
 			m.metrics.AddSSU2EnqueuedDatagrams(1)
@@ -2911,7 +2949,7 @@ func (m *SSU2Manager) enqueueInboundLease(lease *pool.Lease, n int, remote netip
 	}
 }
 
-func (m *SSU2Manager) authLoop() {
+func (m *SSU2Manager) authLoop(in <-chan ssu2ReceiveJob) {
 	defer m.wg.Done()
 	// One worker-owned plaintext scratch keeps the raw packet immutable if
 	// fast-path AEAD fails and must fall back to SessionRequest/handshake checks.
@@ -2919,7 +2957,7 @@ func (m *SSU2Manager) authLoop() {
 	defer clear(plainBuf)
 	for {
 		select {
-		case job := <-m.authQueue:
+		case job := <-in:
 			m.handleAuthJob(job, plainBuf)
 		case <-m.contextDone():
 			return
@@ -4061,7 +4099,7 @@ func (m *SSU2Manager) sendSessionConfirmed(pending *ssu2OutboundPending) {
 	}
 	session := &ssu2TransportSession{peer: pending.peer, sendID: pending.destinationID, receiveID: pending.sourceID, remote: pending.remote, send: send, receive: receive, nextPacket: 1, fragments: make(map[uint32]*ssu2FragmentAssembly), fragmentPool: &m.fragmentBytes}
 	session.touch(m.now())
-	session.initReliability(m.ssu2LargeMTU(pending.remote, pending.address.mtu))
+	session.initReliabilityProfile(m.ssu2LargeMTU(pending.remote, pending.address.mtu), m.networkID != 0 && m.networkID != 2)
 	installed := false
 	defer func() {
 		if !installed {
@@ -4375,7 +4413,7 @@ func (m *SSU2Manager) processSessionConfirmedLocked(packet []byte, pending *ssu2
 		fragmentPool: &m.fragmentBytes,
 	}
 	session.touch(m.now())
-	session.initReliability(m.ssu2LargeMTU(remoteAddr, ssu2AdvertisedMTU(peer, remoteAddr)))
+	session.initReliabilityProfile(m.ssu2LargeMTU(remoteAddr, ssu2AdvertisedMTU(peer, remoteAddr)), m.networkID != 0 && m.networkID != 2)
 	session.receiveMu.Lock()
 	session.received.ObserveNewUnlocked(0)
 	session.receiveMu.Unlock()
@@ -4735,7 +4773,7 @@ func (m *SSU2Manager) receiveDataFrame(session *ssu2TransportSession, destID uin
 				return ssu2ReceiveOutcome{}, true
 			}
 			dispatch, err = m.appendDispatchI2NP(dispatch, session.peer, message, true)
-			if err != nil {
+			if err != nil && !errors.Is(err, ErrSSU2DispatchSaturated) {
 				m.releaseDispatchBatch(dispatch)
 				return ssu2ReceiveOutcome{}, true
 			}
@@ -4754,12 +4792,13 @@ func (m *SSU2Manager) receiveDataFrame(session *ssu2TransportSession, destID uin
 				m.releaseDispatchBatch(dispatch)
 				return ssu2ReceiveOutcome{}, true
 			}
-			if complete {
-				dispatch, err = m.appendDispatchI2NP(dispatch, session.peer, message, false)
-				if err != nil {
-					m.releaseDispatchBatch(dispatch)
-					return ssu2ReceiveOutcome{}, true
-				}
+			if !complete {
+				continue
+			}
+			dispatch, err = m.appendDispatchI2NP(dispatch, session.peer, message, false)
+			if err != nil && !errors.Is(err, ErrSSU2DispatchSaturated) {
+				m.releaseDispatchBatch(dispatch)
+				return ssu2ReceiveOutcome{}, true
 			}
 		case dataplanessu2.BlockRelayTagRequest:
 			outcome.ackEliciting = true
@@ -5192,6 +5231,7 @@ func (m *SSU2Manager) sendSessionDataContext(ctx context.Context, session *ssu2T
 	}
 	session.nextPacket++
 	now := m.now()
+	wakeRetx := false
 	if options.reliable && retainedIdx >= 0 {
 		nowNano := ssu2MonoNano(now)
 		retained := &session.sentSlots[retainedIdx]
@@ -5203,8 +5243,12 @@ func (m *SSU2Manager) sendSessionDataContext(ctx context.Context, session *ssu2T
 			retained.flags |= ssu2SentFlagRequestImmediateACK
 		}
 		session.recordSentPacketNumberLocked(retainedIdx, packetNumber)
+		wakeRetx = session.dedicatedFast && session.sentCountLocked() == 1
 	}
 	session.sendMu.Unlock()
+	if wakeRetx {
+		m.wakeRetransmit()
+	}
 
 	var (
 		slot     *ssu2EgressSlot
@@ -5422,6 +5466,11 @@ func (s *ssu2TransportSession) recalculateRTOLocked(sample time.Duration) {
 		s.rttDeviation = (3*s.rttDeviation + deviation) / 4
 		s.rtt = (7*s.rtt + sample) / 8
 	}
+	if s.dedicatedFast {
+		margin := max(4*s.rttDeviation, max(s.rtt/2, 25*time.Millisecond))
+		s.rto = min(ssu2MaximumRTO, max(ssu2DedicatedMinRTO, s.rtt+margin))
+		return
+	}
 	s.rto = min(ssu2MaximumRTO, max(ssu2RetransmitInterval, s.rtt+4*s.rttDeviation))
 }
 
@@ -5430,17 +5479,39 @@ func (s *ssu2TransportSession) noteCongestionLocked(now time.Time, sent *ssu2Sen
 	mtu := int(s.mtu.Load())
 	s.packetsRetransmitted++
 	s.cwndIncreaseAccum = 0
+	prevWindow := s.sendWindowBytes
 	remaining := s.sendWindowRemaining
+	inFlight := max(prevWindow-remaining, 0)
+	nowNano := ssu2MonoNano(now)
 	if sent.flags&ssu2SentFlagFast != 0 {
-		s.slowStartThreshold = max(s.sendWindowBytes/2, 2*mtu)
-		s.sendWindowBytes = min(ssu2MaximumSendWindow, s.slowStartThreshold+3*mtu)
-		s.sendWindowRemaining = s.sendWindowBytes
-	} else if nowNano := ssu2MonoNano(now); s.lastCongestionNano == 0 || time.Duration(nowNano-s.lastCongestionNano) >= s.rto {
+		cooldown := max(s.rtt, 25*time.Millisecond)
+		if !s.dedicatedFast {
+			cooldown = max(s.rtt, ssu2RetransmitInterval/4)
+		}
+		if s.lastCongestionNano == 0 || time.Duration(nowNano-s.lastCongestionNano) >= cooldown {
+			s.lastCongestionNano = nowNano
+			if s.dedicatedFast {
+				s.slowStartThreshold = max((s.sendWindowBytes*7)/10, 4*mtu)
+				s.sendWindowBytes = min(ssu2MaximumSendWindow, s.slowStartThreshold)
+			} else {
+				s.slowStartThreshold = max(s.sendWindowBytes/2, 2*mtu)
+				s.sendWindowBytes = min(ssu2MaximumSendWindow, s.slowStartThreshold+3*mtu)
+			}
+			s.sendWindowRemaining = max(s.sendWindowBytes-inFlight, 0)
+		}
+	} else if s.lastCongestionNano == 0 || time.Duration(nowNano-s.lastCongestionNano) >= s.rto {
 		s.lastCongestionNano = nowNano
-		s.slowStartThreshold = max(s.sendWindowBytes/2, 2*mtu)
-		s.sendWindowBytes = ssu2MaximumNetworkMTU
-		s.sendWindowRemaining = min(s.sendWindowRemaining, s.sendWindowBytes)
-		s.rto = min(ssu2MaximumRTO, max(ssu2RetransmitInterval, 2*s.rto))
+		if s.dedicatedFast {
+			s.slowStartThreshold = max((s.sendWindowBytes*7)/10, 8*mtu)
+			s.sendWindowBytes = max(s.sendWindowBytes/2, 8*mtu)
+			s.sendWindowRemaining = min(s.sendWindowRemaining, s.sendWindowBytes)
+			s.rto = min(ssu2MaximumRTO, max(ssu2DedicatedMinRTO, 2*s.rto))
+		} else {
+			s.slowStartThreshold = max(s.sendWindowBytes/2, 2*mtu)
+			s.sendWindowBytes = ssu2MaximumNetworkMTU
+			s.sendWindowRemaining = min(s.sendWindowRemaining, s.sendWindowBytes)
+			s.rto = min(ssu2MaximumRTO, max(ssu2RetransmitInterval, 2*s.rto))
+		}
 	}
 	s.adjustMTULocked(int(sent.packetSize), false)
 	if s.sendWindowRemaining > remaining {
@@ -6184,13 +6255,13 @@ func (m *SSU2Manager) borrowDispatchBatch() (*ssu2DispatchBatch, error) {
 		return &ssu2DispatchBatch{done: make(chan error, 1)}, nil
 	}
 	m.dispatchFreeBudget.Add(1)
-	select {
-	case batch := <-free:
-		batch.drainDone()
-		return batch, nil
-	case <-m.contextDone():
-		return nil, ErrSSU2Session
+	// Never block an authLoop worker waiting for dispatchLoop to drain: a
+	// blocked dispatchLoop forwarding to a congested outbound SSU2 peer needs
+	// this authLoop worker alive to process the outbound peer's inbound ACKs.
+	if m.metrics != nil {
+		m.metrics.AddSSU2DispatchDrops(1)
 	}
+	return nil, ErrSSU2DispatchSaturated
 }
 
 func (m *SSU2Manager) releaseDispatchBatch(batch *ssu2DispatchBatch) {

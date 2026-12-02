@@ -14,11 +14,12 @@ const (
 // RTOEstimator implements the Jacobson/Karels RTT estimator. Call Observe only
 // for packets that were acknowledged without retransmission (Karn's rule).
 type RTOEstimator struct {
-	srtt   time.Duration
-	rttvar time.Duration
-	rto    time.Duration
-	minRTO time.Duration
-	valid  bool
+	srtt       time.Duration
+	rttvar     time.Duration
+	rto        time.Duration
+	minRTO     time.Duration
+	valid      bool
+	wideMargin bool
 }
 
 func NewRTOEstimator(initial time.Duration) RTOEstimator {
@@ -26,6 +27,14 @@ func NewRTOEstimator(initial time.Duration) RTOEstimator {
 }
 
 func NewRTOEstimatorWithMin(initial, minRTO time.Duration) RTOEstimator {
+	return NewRTOEstimatorWithOptions(initial, minRTO, false)
+}
+
+// NewRTOEstimatorWithOptions constructs an RTO estimator. When wideMargin is
+// true (dedicated IVNP profiles), the minimum margin above SRTT is widened to
+// 0.75*SRTT so a single underlying TCP/TLS record retransmit (+0.5*E2E_RTT)
+// does not trigger spurious Streaming RTO collapses.
+func NewRTOEstimatorWithOptions(initial, minRTO time.Duration, wideMargin bool) RTOEstimator {
 	if minRTO <= 0 {
 		minRTO = MinRTO
 	}
@@ -35,7 +44,7 @@ func NewRTOEstimatorWithMin(initial, minRTO time.Duration) RTOEstimator {
 	if initial <= 0 {
 		initial = InitialRTO
 	}
-	estimator := RTOEstimator{minRTO: minRTO}
+	estimator := RTOEstimator{minRTO: minRTO, wideMargin: wideMargin}
 	estimator.rto = estimator.clampRTO(initial)
 	return estimator
 }
@@ -58,7 +67,13 @@ func (r *RTOEstimator) Observe(sample time.Duration) {
 	}
 	// RFC 6298 §2.4 clock granularity / delayed-ACK margin: keep RTO safely
 	// above SRTT even on constant-latency paths where RTTVAR approaches zero.
-	margin := max(4*r.rttvar, max(r.srtt/4, 10*time.Millisecond))
+	var floorMargin time.Duration
+	if r.wideMargin {
+		floorMargin = max((r.srtt*3)/4, 25*time.Millisecond)
+	} else {
+		floorMargin = max(r.srtt/4, 10*time.Millisecond)
+	}
+	margin := max(4*r.rttvar, floorMargin)
 	r.rto = r.clampRTO(r.srtt + margin)
 }
 

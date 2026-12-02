@@ -107,3 +107,24 @@ func TestACKTrackerUnlockedMatchesLocked(t *testing.T) {
 		}
 	}
 }
+
+func TestACKRangesRoundTripBeyond16321Packets(t *testing.T) {
+	// A contiguous run beyond 256 + 63*255 = 16321 packets previously emitted
+	// 1 + 64 = 65 wire ranges, causing ParseACKRanges with cap=MaxACKRanges to
+	// fail with ErrACK on every subsequent ACK.
+	encoded, err := MarshalACKRanges(nil, []ACKRange{{Start: 0, End: 25000}})
+	if err != nil {
+		t.Fatalf("MarshalACKRanges(0..25000): %v", err)
+	}
+	var dst [MaxACKRanges]ACKRange
+	decoded, err := ParseACKRanges(encoded, dst[:0])
+	if err != nil {
+		t.Fatalf("ParseACKRanges(0..25000): %v", err)
+	}
+	if len(decoded) != MaxACKRanges {
+		t.Fatalf("decoded range count = %d, want %d", len(decoded), MaxACKRanges)
+	}
+	if decoded[0].End != 25000 {
+		t.Fatalf("highest acked = %d, want 25000", decoded[0].End)
+	}
+}

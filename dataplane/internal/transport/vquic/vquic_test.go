@@ -28,7 +28,7 @@ func TestVQUICInitialRFC9001ComplianceAndFullHandshakeWithKeyPhase(t *testing.T)
 	clientRI := bytes.Repeat([]byte("C"), 400)
 	serverRI := bytes.Repeat([]byte("S"), 400)
 
-	clientHS, clientInitial, err := BuildClientInitial(ClientConfig{
+	clientHS, clientInitials, err := BuildClientInitial(ClientConfig{
 		ServerStaticPublic: serverStatic.PublicKey().Bytes(),
 		NetworkID:          77,
 		ShortID:            shortID,
@@ -41,32 +41,29 @@ func TestVQUICInitialRFC9001ComplianceAndFullHandshakeWithKeyPhase(t *testing.T)
 	}
 	defer clientHS.Wipe()
 
-	// Verify strict RFC 9000 / RFC 9001 wire compliance on the raw Initial datagram.
-	if len(clientInitial) < MinInitialBytes {
-		t.Fatalf("client Initial length = %d, want >= %d", len(clientInitial), MinInitialBytes)
+	// Verify strict Chrome 158 + RFC 9000 / RFC 9001 wire compliance on the Initial flight.
+	if len(clientInitials) != 2 {
+		t.Fatalf("client Initial packet count = %d, want 2 (Chrome 158 2x 1250B flight)", len(clientInitials))
 	}
-	pktType, version, dcid, scid, ok := PeekLongHeader(clientInitial)
-	if !ok || pktType != PacketTypeInitial || version != QUICVersion1 || len(dcid) != ConnIDLen || len(scid) != ConnIDLen {
-		t.Fatalf("LongHeader = ok:%t type:%d ver:%#x dcid:%d scid:%d", ok, pktType, version, len(dcid), len(scid))
+	for i, pkt := range clientInitials {
+		if len(pkt) != ChromeInitialBytes {
+			t.Fatalf("client Initial[%d] length = %d, want %d", i, len(pkt), ChromeInitialBytes)
+		}
+		pktType, version, dcid, scid, ok := PeekLongHeader(pkt)
+		if !ok || pktType != PacketTypeInitial || version != QUICVersion1 || len(dcid) != ConnIDLen || len(scid) != 0 {
+			t.Fatalf("LongHeader[%d] = ok:%t type:%d ver:%#x dcid:%d scid:%d", i, ok, pktType, version, len(dcid), len(scid))
+		}
 	}
-	// Public RFC 9001 Initial keys must decrypt ClientHello and show empty legacy_session_id (Section 8.4).
-	pubClientInit, _, err := DeriveInitialCiphers(dcid)
-	if err != nil {
-		t.Fatal(err)
+	// Public RFC 9001 Initial keys must reassemble ClientHello and show empty legacy_session_id (Section 8.4).
+	asm := NewInitialAssembler()
+	if res := asm.Push(clientInitials[0], now); res.Status != InitialAssemblyPending {
+		t.Fatalf("InitialAssembler packet[0] status = %v, want Pending", res.Status)
 	}
-	defer pubClientInit.Wipe()
-	_, _, _, _, decryptedInit, _, err := OpenLongHeaderPacket(clientInitial, pubClientInit)
-	if err != nil {
-		t.Fatalf("RFC 9001 public Initial decrypt failed: %v", err)
+	res := asm.Push(clientInitials[1], now)
+	if res.Status != InitialAssemblyComplete {
+		t.Fatalf("InitialAssembler packet[1] status = %v, want Complete", res.Status)
 	}
-	chBytes, err := ExtractCryptoData(decryptedInit)
-	if err != nil {
-		t.Fatalf("ExtractCryptoData: %v", err)
-	}
-	parsedCH, err := veil.ParseClientHello(chBytes)
-	if err != nil {
-		t.Fatalf("ParseClientHello: %v", err)
-	}
+	parsedCH := res.Parsed
 	if len(parsedCH.LegacySessionID) != 0 {
 		t.Fatalf("QUIC ClientHello legacy_session_id len = %d, want 0 (RFC 9001 Section 8.4)", len(parsedCH.LegacySessionID))
 	}
@@ -74,7 +71,7 @@ func TestVQUICInitialRFC9001ComplianceAndFullHandshakeWithKeyPhase(t *testing.T)
 		t.Fatalf("QUIC ClientHello SNI=%q transportParams=%d", parsedCH.SNI, len(parsedCH.QUICTransportParams))
 	}
 
-	// Server accepts Client Initial and sends coalesced Initial + Handshake.
+	// Server accepts Client Initial flight and sends coalesced Initial + Handshake.
 	replay := veil.NewReplayRing()
 	serverCfg := ServerConfig{
 		StaticPrivate:   serverStatic.Bytes(),
@@ -85,9 +82,9 @@ func TestVQUICInitialRFC9001ComplianceAndFullHandshakeWithKeyPhase(t *testing.T)
 		Replay:          replay,
 		Clock:           clock,
 	}
-	serverHS, serverFlight, sni, err := AcceptClientInitial(clientInitial, serverCfg)
+	serverHS, serverFlight, sni, err := AcceptClientInitialPackets(clientInitials, serverCfg)
 	if err != nil {
-		t.Fatalf("AcceptClientInitial: %v", err)
+		t.Fatalf("AcceptClientInitialPackets: %v", err)
 	}
 	defer serverHS.Wipe()
 	defer serverHS.Client1RTT.Wipe()
@@ -97,7 +94,7 @@ func TestVQUICInitialRFC9001ComplianceAndFullHandshakeWithKeyPhase(t *testing.T)
 	}
 
 	// Replaying the exact same Initial must trigger ErrFallbackProbe.
-	if _, _, _, replayErr := AcceptClientInitial(clientInitial, serverCfg); !errors.Is(replayErr, ErrFallbackProbe) {
+	if _, _, _, replayErr := AcceptClientInitialPackets(clientInitials, serverCfg); !errors.Is(replayErr, ErrFallbackProbe) {
 		t.Fatalf("replayed Initial err = %v, want ErrFallbackProbe", replayErr)
 	}
 
@@ -117,8 +114,8 @@ func TestVQUICInitialRFC9001ComplianceAndFullHandshakeWithKeyPhase(t *testing.T)
 		t.Fatal("server received mismatched client RouterInfo")
 	}
 
-	// Client opens server's 1-RTT reply containing RouterInfo + ACK.
-	_, _, _, replyPlain, err := OpenShortHeaderPacket(serverReply, clientRecv1RTT, func(bool) *PacketCipher { return clientRecv1RTT }, 0)
+	// Client opens server's 1-RTT reply (0-byte DCID matching Chrome SCID=0) containing RouterInfo + ACK.
+	_, _, replyPlain, err := OpenShortHeaderPacketWithDCIDLen(serverReply, clientHS.LocalSCIDLen(), clientRecv1RTT, func(bool) *PacketCipher { return clientRecv1RTT }, 0)
 	if err != nil {
 		t.Fatalf("client open server 1-RTT reply: %v", err)
 	}
@@ -209,7 +206,7 @@ func TestVQUICRejectsTamperedDCIDNonEmptySessionIDAndForwardsFallbackProbe(t *te
 	}
 
 	// 1b. Re-encrypting a valid ClientHello under a tampered DCID must also fail auth binding.
-	validHS, validInitial, err := BuildClientInitial(ClientConfig{
+	validHS, validInitials, err := BuildClientInitial(ClientConfig{
 		ServerStaticPublic: serverStatic.PublicKey().Bytes(),
 		NetworkID:          77,
 		ShortID:            shortID,
@@ -221,7 +218,7 @@ func TestVQUICRejectsTamperedDCIDNonEmptySessionIDAndForwardsFallbackProbe(t *te
 		t.Fatal(err)
 	}
 	defer validHS.Wipe()
-	_, _, origDCID, origSCID, ok := PeekLongHeader(validInitial)
+	_, _, origDCID, origSCID, ok := PeekLongHeader(validInitials[0])
 	if !ok {
 		t.Fatal("PeekLongHeader failed on valid Initial")
 	}
@@ -230,10 +227,6 @@ func TestVQUICRejectsTamperedDCIDNonEmptySessionIDAndForwardsFallbackProbe(t *te
 		t.Fatal(err)
 	}
 	defer origInitCipher.Wipe()
-	_, _, _, _, origPlain, _, err := OpenLongHeaderPacket(validInitial, origInitCipher)
-	if err != nil {
-		t.Fatal(err)
-	}
 	tamperedDCID := append([]byte(nil), origDCID...)
 	tamperedDCID[0] ^= 0xff
 	tamperedCipher, _, err := DeriveInitialCiphers(tamperedDCID)
@@ -241,11 +234,19 @@ func TestVQUICRejectsTamperedDCIDNonEmptySessionIDAndForwardsFallbackProbe(t *te
 		t.Fatal(err)
 	}
 	defer tamperedCipher.Wipe()
-	tamperedInitial, err := BuildLongHeaderPacket(PacketTypeInitial, tamperedDCID, origSCID, nil, 0, origPlain, tamperedCipher, MinInitialBytes)
-	if err != nil {
-		t.Fatal(err)
+	tamperedInitials := make([][]byte, 0, len(validInitials))
+	for i, pkt := range validInitials {
+		_, _, _, pn, origPlain, _, openErr := OpenLongHeaderPacket(pkt, origInitCipher)
+		if openErr != nil {
+			t.Fatalf("OpenLongHeaderPacket[%d]: %v", i, openErr)
+		}
+		reenc, buildErr := BuildLongHeaderPacket(PacketTypeInitial, tamperedDCID, origSCID, nil, pn, origPlain, tamperedCipher, ChromeInitialBytes)
+		if buildErr != nil {
+			t.Fatal(buildErr)
+		}
+		tamperedInitials = append(tamperedInitials, reenc)
 	}
-	if _, _, _, tamperErr := AcceptClientInitial(tamperedInitial, serverCfg); !errors.Is(tamperErr, ErrFallbackProbe) {
+	if _, _, _, tamperErr := AcceptClientInitialPackets(tamperedInitials, serverCfg); !errors.Is(tamperErr, ErrFallbackProbe) {
 		t.Fatalf("DCID-tampered Initial err = %v, want ErrFallbackProbe", tamperErr)
 	}
 
@@ -294,7 +295,7 @@ func TestVQUICProbeClientInitialAndFallbackAntiAmplification(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	clientHS, initPkt, err := BuildClientInitial(ClientConfig{
+	clientHS, initPkts, err := BuildClientInitial(ClientConfig{
 		ServerStaticPublic: serverStatic.PublicKey().Bytes(),
 		NetworkID:          105,
 		ShortID:            shortID,
@@ -306,12 +307,16 @@ func TestVQUICProbeClientInitialAndFallbackAntiAmplification(t *testing.T) {
 	}
 	defer clientHS.Wipe()
 
-	dcid, scid, parsedCH, ok := ProbeClientInitial(initPkt)
-	if !ok {
-		t.Fatal("ProbeClientInitial returned ok=false on valid VQUIC Initial")
+	asm := NewInitialAssembler()
+	var res InitialAssemblyResult
+	for _, p := range initPkts {
+		res = asm.Push(p, time.Now())
 	}
-	if scid != clientHS.LocalSCID() || parsedCH.SNI != "cdn.kernel.org" || dcid == ([ConnIDLen]byte{}) {
-		t.Fatalf("ProbeClientInitial mismatch: scid=%x sni=%q", scid, parsedCH.SNI)
+	if res.Status != InitialAssemblyComplete {
+		t.Fatalf("InitialAssembler status = %v, want Complete", res.Status)
+	}
+	if res.SCIDLen != 0 || res.Parsed.SNI != "cdn.kernel.org" || res.DCID == ([ConnIDLen]byte{}) {
+		t.Fatalf("InitialAssembler mismatch: scidLen=%d sni=%q dcid=%x", res.SCIDLen, res.Parsed.SNI, res.DCID)
 	}
 
 	// Verify 3x anti-amplification: 200B inbound permits <= 600B outbound even if upstream blasts 6x500B.
@@ -557,7 +562,7 @@ func TestVQUICPacketBoundsCryptoOffsetAndWipeSafety(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	clientHS, clientInit, err := BuildClientInitial(ClientConfig{
+	clientHS, clientInits, err := BuildClientInitial(ClientConfig{
 		ServerStaticPublic: serverStatic.PublicKey().Bytes(),
 		NetworkID:          77,
 		SNI:                "fonts.gstatic.com",
@@ -566,7 +571,7 @@ func TestVQUICPacketBoundsCryptoOffsetAndWipeSafety(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	serverHS, _, _, err := AcceptClientInitial(clientInit, ServerConfig{
+	serverHS, _, _, err := AcceptClientInitialPackets(clientInits, ServerConfig{
 		StaticPrivate:   serverStatic.Bytes(),
 		NetworkID:       77,
 		AllowedSNIs:     []string{"fonts.gstatic.com"},
@@ -582,7 +587,7 @@ func TestVQUICPacketBoundsCryptoOffsetAndWipeSafety(t *testing.T) {
 	if clientHS.serverInit != nil || clientHS.eph != nil || clientHS.transcript != nil {
 		t.Fatal("ClientHandshakeState.Wipe retained references")
 	}
-	if _, _, _, _, err := clientHS.ProcessServerFlight(clientInit); !errors.Is(err, ErrHandshake) {
+	if _, _, _, _, err := clientHS.ProcessServerFlight(clientInits[0]); !errors.Is(err, ErrHandshake) {
 		t.Fatalf("ProcessServerFlight after Wipe = %v, want ErrHandshake", err)
 	}
 
@@ -590,7 +595,7 @@ func TestVQUICPacketBoundsCryptoOffsetAndWipeSafety(t *testing.T) {
 	if serverHS.ClientHS != nil || serverHS.serverFinHash != ([32]byte{}) {
 		t.Fatal("ServerHandshakeState.Wipe retained references or serverFinHash")
 	}
-	if _, _, err := serverHS.ProcessClientFinished(clientInit); !errors.Is(err, ErrHandshake) {
+	if _, _, err := serverHS.ProcessClientFinished(clientInits[0]); !errors.Is(err, ErrHandshake) {
 		t.Fatalf("ProcessClientFinished after Wipe = %v, want ErrHandshake", err)
 	}
 }

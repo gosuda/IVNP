@@ -243,14 +243,12 @@ func writePlainRecord(w io.Writer, recType uint8, legacyVer uint16, payload []by
 	if len(payload) > maxRecordCiphertext {
 		return ErrRecord
 	}
-	var header [tlsRecordHeaderLen]byte
-	header[0] = recType
-	binary.BigEndian.PutUint16(header[1:3], legacyVer)
-	binary.BigEndian.PutUint16(header[3:5], uint16(len(payload)))
-	if err := writeAll(w, header[:]); err != nil {
-		return err
-	}
-	return writeAll(w, payload)
+	rec := make([]byte, tlsRecordHeaderLen+len(payload))
+	rec[0] = recType
+	binary.BigEndian.PutUint16(rec[1:3], legacyVer)
+	binary.BigEndian.PutUint16(rec[3:5], uint16(len(payload)))
+	copy(rec[tlsRecordHeaderLen:], payload)
+	return writeAll(w, rec)
 }
 
 func readTLSRecord(r io.Reader, scratch []byte) (header [tlsRecordHeaderLen]byte, payload []byte, err error) {

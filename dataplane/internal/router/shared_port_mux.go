@@ -889,17 +889,23 @@ type sharedUDPBinding struct {
 	// +checklocks:mu
 	closed bool
 
+	vquicRemotesMu sync.RWMutex
+	// +checklocks:vquicRemotesMu
+	vquicRemotes      map[netip.AddrPort]*sharedUDPSocket
+	vquicZeroCIDCount atomic.Int32
+
 	vquicShards [sharedUDPCIDShards]vquicCIDShard
 }
 
 func newSharedUDPBinding(mux *SharedPortMux, key string, raw UDPSocket) *sharedUDPBinding {
 	batchConn, _ := dataplanessu2.NewUDPBatchConn(raw)
 	b := &sharedUDPBinding{
-		mux:       mux,
-		key:       key,
-		raw:       raw,
-		batchConn: batchConn,
-		epoch:     time.Now(),
+		mux:          mux,
+		key:          key,
+		raw:          raw,
+		batchConn:    batchConn,
+		epoch:        time.Now(),
+		vquicRemotes: make(map[netip.AddrPort]*sharedUDPSocket),
 	}
 	for i := range b.vquicShards {
 		b.vquicShards[i].entries = make(map[[dataplanevquic.ConnIDLen]byte]*vquicCIDEntry)
@@ -934,10 +940,11 @@ func (b *sharedUDPBinding) ensureVQUICInitWorkers() {
 	}
 	ch := make(chan sharedUDPPacket, sharedUDPVQUICInitQueue)
 	b.vquicInitCh = ch
+	asm := dataplanevquic.NewInitialAssembler()
 	workers := min(4, max(1, runtime.GOMAXPROCS(0)))
 	b.vquicInitWG.Add(workers)
 	for range workers {
-		go b.vquicInitWorker(ch)
+		go b.vquicInitWorker(ch, asm)
 	}
 	b.vquicInitMu.Unlock()
 }
@@ -959,7 +966,24 @@ func (b *sharedUDPBinding) closeVQUICInitWorkers() {
 	}
 }
 
-func (b *sharedUDPBinding) vquicInitWorker(ch <-chan sharedUDPPacket) {
+func deliverRawToUDPRoute(target *sharedUDPSocket, raw []byte, remote netip.AddrPort) {
+	if target == nil || target.closedFlag.Load() || len(raw) == 0 {
+		return
+	}
+	lease, ok := pool.AcquireLease(len(raw))
+	if !ok {
+		return
+	}
+	dst, ok := lease.Bytes(len(raw))
+	if !ok {
+		lease.Release()
+		return
+	}
+	copy(dst, raw)
+	target.deliverLease(lease, len(raw), remote)
+}
+
+func (b *sharedUDPBinding) vquicInitWorker(ch <-chan sharedUDPPacket, asm *dataplanevquic.InitialAssembler) {
 	defer b.vquicInitWG.Done()
 	for pkt := range ch {
 		if b.closedFlag.Load() {
@@ -971,12 +995,30 @@ func (b *sharedUDPBinding) vquicInitWorker(ch <-chan sharedUDPPacket) {
 			pkt.lease.Release()
 			continue
 		}
-		target := b.matchVQUICInitial(data)
+		res := asm.Push(data, time.Now())
+		if res.Status == dataplanevquic.InitialAssemblyPending {
+			pkt.lease.Release()
+			continue
+		}
+		var target *sharedUDPSocket
+		if res.Status == dataplanevquic.InitialAssemblyComplete {
+			target = b.matchVQUICInitialParsed(res.DCID, res.Parsed)
+		} else {
+			target = b.selectVQUICFallbackRoute()
+		}
 		if target == nil || target.closedFlag.Load() {
 			pkt.lease.Release()
 			continue
 		}
-		target.deliverLease(pkt.lease, pkt.n, pkt.remote)
+		if len(res.RawPackets) == 1 && len(res.RawPackets[0]) == pkt.n && pkt.n > 0 && &res.RawPackets[0][0] == &data[0] {
+			target.deliverLease(pkt.lease, pkt.n, pkt.remote)
+			continue
+		}
+		rawPackets := res.RawPackets
+		pkt.lease.Release()
+		for _, raw := range rawPackets {
+			deliverRawToUDPRoute(target, raw, pkt.remote)
+		}
 	}
 }
 
@@ -1048,6 +1090,14 @@ func (b *sharedUDPBinding) removeRoute(route *sharedUDPSocket) {
 			}
 			shard.mu.Unlock()
 		}
+		b.vquicRemotesMu.Lock()
+		for remote, owner := range b.vquicRemotes {
+			if owner == route {
+				delete(b.vquicRemotes, remote)
+			}
+		}
+		b.vquicZeroCIDCount.Store(int32(len(b.vquicRemotes)))
+		b.vquicRemotesMu.Unlock()
 	case UDPProtocolSSU2:
 		if idx := slices.Index(b.ssu2Routes, route); idx >= 0 {
 			b.ssu2Routes = slices.Delete(b.ssu2Routes, idx, idx+1)
@@ -1146,6 +1196,51 @@ func (b *sharedUDPBinding) lookupVQUICCID(cid [dataplanevquic.ConnIDLen]byte) *s
 	return entry.route
 }
 
+func (b *sharedUDPBinding) claimVQUICZeroCIDRemote(remote netip.AddrPort, route *sharedUDPSocket) bool {
+	if b == nil || route == nil || !remote.IsValid() || b.closedFlag.Load() || route.closedFlag.Load() {
+		return false
+	}
+	norm := netip.AddrPortFrom(remote.Addr().Unmap(), remote.Port())
+	b.vquicRemotesMu.Lock()
+	defer b.vquicRemotesMu.Unlock()
+	if b.closedFlag.Load() || route.closedFlag.Load() {
+		return false
+	}
+	if b.vquicRemotes == nil {
+		b.vquicRemotes = make(map[netip.AddrPort]*sharedUDPSocket)
+	}
+	if existing, ok := b.vquicRemotes[norm]; ok && existing != route {
+		return false
+	}
+	b.vquicRemotes[norm] = route
+	b.vquicZeroCIDCount.Store(int32(len(b.vquicRemotes)))
+	return true
+}
+
+func (b *sharedUDPBinding) releaseVQUICZeroCIDRemote(remote netip.AddrPort, route *sharedUDPSocket) {
+	if b == nil || !remote.IsValid() {
+		return
+	}
+	norm := netip.AddrPortFrom(remote.Addr().Unmap(), remote.Port())
+	b.vquicRemotesMu.Lock()
+	if existing, ok := b.vquicRemotes[norm]; ok && (route == nil || existing == route) {
+		delete(b.vquicRemotes, norm)
+		b.vquicZeroCIDCount.Store(int32(len(b.vquicRemotes)))
+	}
+	b.vquicRemotesMu.Unlock()
+}
+
+func (b *sharedUDPBinding) lookupVQUICZeroCIDRemote(remote netip.AddrPort) *sharedUDPSocket {
+	if b == nil || b.vquicZeroCIDCount.Load() == 0 || !remote.IsValid() {
+		return nil
+	}
+	norm := netip.AddrPortFrom(remote.Addr().Unmap(), remote.Port())
+	b.vquicRemotesMu.RLock()
+	route := b.vquicRemotes[norm]
+	b.vquicRemotesMu.RUnlock()
+	return route
+}
+
 func (b *sharedUDPBinding) lookupVQUICCIDRefresh(cid [dataplanevquic.ConnIDLen]byte) *sharedUDPSocket {
 	shard := &b.vquicShards[cid[0]&(sharedUDPCIDShards-1)]
 	shard.mu.RLock()
@@ -1238,6 +1333,10 @@ func (b *sharedUDPBinding) failAllRoutes(err error) {
 		clear(shard.entries)
 		shard.mu.Unlock()
 	}
+	b.vquicRemotesMu.Lock()
+	clear(b.vquicRemotes)
+	b.vquicZeroCIDCount.Store(0)
+	b.vquicRemotesMu.Unlock()
 	b.mu.Unlock()
 
 	b.mux.detachUDPBinding(b.key, b)
@@ -1267,8 +1366,19 @@ func (b *sharedUDPBinding) dispatchDatagram(pkt []byte, remote netip.AddrPort) (
 	}
 
 	if len(snap.vquic) > 0 {
-		if route, asyncInit := b.dispatchVQUICDatagram(snap.vquic, pkt); route != nil || asyncInit {
+		if route, asyncInit := b.dispatchVQUICDatagram(snap.vquic, pkt, remote); route != nil || asyncInit {
 			return route, asyncInit
+		}
+		// Chrome-aligned 0-byte DCID 1-RTT Short Header packets from a claimed VQUIC remote:
+		// when SSU2 coexists on the same port, verify SSU2's exact 64-bit DestinationID matcher
+		// first so SSU2 packets whose random leading bits match 0x40 are never misrouted.
+		if len(pkt) >= 1+4+dataplanevquic.HeaderSampleBytes && pkt[0]&0xc0 == 0x40 && b.vquicZeroCIDCount.Load() > 0 {
+			if zeroRoute := b.lookupVQUICZeroCIDRemote(remote); zeroRoute != nil {
+				if ssu2Route := b.matchSSU2Routes(snap.ssu2, pkt, remote); ssu2Route != nil {
+					return ssu2Route, false
+				}
+				return zeroRoute, false
+			}
 		}
 	}
 
@@ -1285,7 +1395,20 @@ func (b *sharedUDPBinding) dispatchDatagram(pkt []byte, remote netip.AddrPort) (
 	return b.dispatchSSU2MultiRoute(snap.ssu2, pkt, remote), false
 }
 
-func (b *sharedUDPBinding) dispatchVQUICDatagram(vquicRoutes []*sharedUDPSocket, pkt []byte) (target *sharedUDPSocket, asyncVQUICInit bool) {
+func (b *sharedUDPBinding) matchSSU2Routes(ssu2Routes []*sharedUDPSocket, pkt []byte, remote netip.AddrPort) *sharedUDPSocket {
+	if len(ssu2Routes) == 0 {
+		return nil
+	}
+	if len(ssu2Routes) == 1 {
+		if ssu2Routes[0].matchPacket != nil && ssu2Routes[0].matchPacket(pkt, remote) {
+			return ssu2Routes[0]
+		}
+		return nil
+	}
+	return b.dispatchSSU2MultiRoute(ssu2Routes, pkt, remote)
+}
+
+func (b *sharedUDPBinding) dispatchVQUICDatagram(vquicRoutes []*sharedUDPSocket, pkt []byte, remote netip.AddrPort) (target *sharedUDPSocket, asyncVQUICInit bool) {
 	// 1. O(1) VQUIC 1-RTT Short Header dispatch by 8-byte DCID.
 	if len(pkt) >= 1+dataplanevquic.ConnIDLen+1+16 && pkt[0]&0xc0 == 0x40 {
 		var dcid [dataplanevquic.ConnIDLen]byte
@@ -1307,6 +1430,10 @@ func (b *sharedUDPBinding) dispatchVQUICDatagram(vquicRoutes []*sharedUDPSocket,
 		var dcidArr [dataplanevquic.ConnIDLen]byte
 		copy(dcidArr[:], dcid)
 		if route := b.lookupVQUICCID(dcidArr); route != nil {
+			return route, false
+		}
+	} else if len(dcid) == 0 && b.vquicZeroCIDCount.Load() > 0 {
+		if route := b.lookupVQUICZeroCIDRemote(remote); route != nil {
 			return route, false
 		}
 	}
@@ -1342,9 +1469,21 @@ func (b *sharedUDPBinding) dispatchSSU2MultiRoute(ssu2Routes []*sharedUDPSocket,
 	return nil
 }
 
-func (b *sharedUDPBinding) matchVQUICInitial(pkt []byte) *sharedUDPSocket {
-	dcidArr, _, parsedCH, probed := dataplanevquic.ProbeClientInitial(pkt)
+func (b *sharedUDPBinding) selectVQUICFallbackRoute() *sharedUDPSocket {
+	snap := b.routesSnap.Load()
+	if snap == nil || len(snap.vquic) == 0 {
+		return nil
+	}
+	var fallbackRoute *sharedUDPSocket
+	for _, route := range snap.vquic {
+		if fallbackRoute == nil || preferFallback(route.fallback, route.fallbackPriority, route.networkID, fallbackRoute.fallback, fallbackRoute.fallbackPriority, fallbackRoute.networkID) {
+			fallbackRoute = route
+		}
+	}
+	return fallbackRoute
+}
 
+func (b *sharedUDPBinding) matchVQUICInitialParsed(dcidArr [dataplanevquic.ConnIDLen]byte, parsedCH veil.ParsedClientHello) *sharedUDPSocket {
 	snap := b.routesSnap.Load()
 	if snap == nil || len(snap.vquic) == 0 {
 		return nil
@@ -1356,7 +1495,7 @@ func (b *sharedUDPBinding) matchVQUICInitial(pkt []byte) *sharedUDPSocket {
 			fallbackRoute = route
 		}
 	}
-	if !probed {
+	if len(parsedCH.LegacySessionID) != 0 || !parsedCH.SupportsTLS13 || !parsedCH.HasKeyShareX25519 {
 		return fallbackRoute
 	}
 
@@ -1456,6 +1595,11 @@ type vquicCIDUnregisterer interface {
 	UnregisterVQUICCID(cid [dataplanevquic.ConnIDLen]byte)
 }
 
+type vquicZeroCIDRemoteClaimer interface {
+	ClaimVQUICZeroCIDRemote(remote netip.AddrPort) bool
+	ReleaseVQUICZeroCIDRemote(remote netip.AddrPort)
+}
+
 func (s *sharedUDPSocket) setDirectDeliver(fn func(lease *pool.Lease, n int, remote netip.AddrPort)) {
 	if fn == nil {
 		s.directDeliver.Store(nil)
@@ -1499,9 +1643,28 @@ func (s *sharedUDPSocket) UnregisterVQUICCID(cid [dataplanevquic.ConnIDLen]byte)
 	s.binding.unregisterVQUICCID(cid, s)
 }
 
+// ClaimVQUICZeroCIDRemote claims exclusive 0-byte-DCID routing for remote on
+// this shared UDP binding so Chrome-aligned VQUIC clients can use SCID=0
+// without colliding with overlapping VQUIC routes on the same 4-tuple.
+func (s *sharedUDPSocket) ClaimVQUICZeroCIDRemote(remote netip.AddrPort) bool {
+	if s == nil || s.binding == nil {
+		return false
+	}
+	return s.binding.claimVQUICZeroCIDRemote(remote, s)
+}
+
+// ReleaseVQUICZeroCIDRemote releases a previously claimed 0-byte-DCID remote.
+func (s *sharedUDPSocket) ReleaseVQUICZeroCIDRemote(remote netip.AddrPort) {
+	if s == nil || s.binding == nil {
+		return
+	}
+	s.binding.releaseVQUICZeroCIDRemote(remote, s)
+}
+
 var _ UDPSocket = (*sharedUDPSocket)(nil)
 var _ ssu2BatchCapabilities = (*sharedUDPSocket)(nil)
 var _ vquicCIDUnregisterer = (*sharedUDPSocket)(nil)
+var _ vquicZeroCIDRemoteClaimer = (*sharedUDPSocket)(nil)
 
 func newSharedUDPSocket(route UDPPortRoute) (*sharedUDPSocket, error) {
 	if route.Protocol != UDPProtocolSSU2 && route.Protocol != UDPProtocolVQUIC {

@@ -422,3 +422,36 @@ func TestVQUICManagerUnregistersCIDOnSessionClose(t *testing.T) {
 		t.Fatal("ResetSessions did not unregister cid3 from sharedUDPBinding")
 	}
 }
+
+func TestVQUICHandshakeRTTSeedingPTOAndPriorityQueue(t *testing.T) {
+	now := time.Unix(1_750_000_000, 0)
+	mgr := &VQUICManager{
+		bindings: TransportBindings{Clock: transportTestClock{now: now}},
+	}
+	sess := mgr.newSession(foundation.Hash{7}, false, [8]byte{1}, [8]byte{2}, netip.MustParseAddrPort("127.0.0.1:4433"), nil, nil, 1, 0, now)
+
+	// Unseeded PTO must use RFC 9002 initial RTT (333ms), not 60ms.
+	sess.mu.Lock()
+	unseededPTO := sess.currentPTOLocked()
+	sess.mu.Unlock()
+	if unseededPTO != vquicDataInitialRTO {
+		t.Fatalf("unseeded PTO = %v, want %v", unseededPTO, vquicDataInitialRTO)
+	}
+
+	// Seeding a 180ms handshake RTT prevents premature WAN PTO collapse.
+	sess.seedHandshakeRTT(180 * time.Millisecond)
+	sess.mu.Lock()
+	seededPTO := sess.currentPTOLocked()
+	sess.mu.Unlock()
+	if seededPTO <= 200*time.Millisecond {
+		t.Fatalf("180ms-seeded PTO = %v, want > 200ms", seededPTO)
+	}
+
+	// Control/probe I2NP messages must bypass bulk TunnelData/Garlic classification.
+	if !isVQUICPriorityMessage(foundation.I2NPMessage{Header: foundation.I2NPHeader{Type: foundation.I2NPDeliveryStatus}}) {
+		t.Fatal("DeliveryStatus must be classified as VQUIC priority traffic")
+	}
+	if isVQUICPriorityMessage(foundation.I2NPMessage{Header: foundation.I2NPHeader{Type: foundation.I2NPTunnelData}}) {
+		t.Fatal("TunnelData must be classified as bulk VQUIC traffic")
+	}
+}

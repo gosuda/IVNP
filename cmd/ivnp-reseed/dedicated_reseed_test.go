@@ -477,3 +477,55 @@ func TestConfigureDedicatedCrawlerRouterProfileTransitAndIPv6(t *testing.T) {
 		}
 	}
 }
+
+func TestDedicatedPackageFiltersUnroutableStaleAndFailedPeers(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	privKey, err := initSigningKey("test-dedicated-filter-phrase", seedKDFHKDF, "reseed@ivnp.test", logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	validRI, validRaw := buildSignedTestRouterInfo(t, 105, "VTLS", "203.0.113.10", 443, map[string]string{
+		"pk": foundation.EncodeI2PBase64(make([]byte, 32)),
+		"v":  "1",
+	})
+	validRec := peerRecordFromRouterInfo(validRI, validRaw)
+
+	// Hostless firewalled peer (transports=[]): must be rejected from SU3.
+	hostlessRI, hostlessRaw := buildSignedTestRouterInfo(t, 105, "NTCP2", "", 0, map[string]string{"v": "2"})
+	hostlessRec := peerRecordFromRouterInfo(hostlessRI, hostlessRaw)
+	if hostlessRec.Stats.IsReachable {
+		t.Fatal("hostless peer record must not default to IsReachable=true")
+	}
+
+	// Stale peer (> 24h old PublishedAt): must be rejected from SU3.
+	staleRI, staleRaw := buildSignedTestRouterInfo(t, 105, "VTLS", "203.0.113.20", 443, map[string]string{
+		"pk": foundation.EncodeI2PBase64(make([]byte, 32)),
+		"v":  "1",
+	})
+	staleRec := peerRecordFromRouterInfo(staleRI, staleRaw)
+	staleRec.PublishedAt = now.Add(-(dedicatedMaxPeerInfoAge + time.Hour))
+
+	// Repeatedly unreachable peer (ConsecutiveFails >= dedicatedMaxConsecutiveFails): must be excluded.
+	deadRI, deadRaw := buildSignedTestRouterInfo(t, 105, "VTLS", "203.0.113.30", 443, map[string]string{
+		"pk": foundation.EncodeI2PBase64(make([]byte, 32)),
+		"v":  "1",
+	})
+	deadRec := peerRecordFromRouterInfo(deadRI, deadRaw)
+	deadRec.Stats.ConsecutiveFails = dedicatedMaxConsecutiveFails
+	deadRec.Stats.IsReachable = false
+
+	byHash := map[foundation.Hash]PeerRecord{
+		validRec.Hash:    validRec,
+		hostlessRec.Hash: hostlessRec,
+		staleRec.Hash:    staleRec,
+		deadRec.Hash:     deadRec,
+	}
+	pkg, err := packageDedicatedPeerMap(byHash, "reseed@ivnp.test", privKey, now)
+	if err != nil {
+		t.Fatalf("packageDedicatedPeerMap: %v", err)
+	}
+	if pkg.PeerCount != 1 {
+		t.Fatalf("packageDedicatedPeerMap PeerCount = %d, want 1 (only fresh routable reachable peer)", pkg.PeerCount)
+	}
+}

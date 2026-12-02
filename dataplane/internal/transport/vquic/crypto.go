@@ -17,11 +17,12 @@ import (
 )
 
 const (
-	QUICVersion1      = uint32(0x00000001)
-	ConnIDLen         = 8
-	MinInitialBytes   = 1200
-	AEADTagLen        = 16
-	HeaderSampleBytes = 16
+	QUICVersion1       = uint32(0x00000001)
+	ConnIDLen          = 8
+	MinInitialBytes    = 1200
+	ChromeInitialBytes = 1250
+	AEADTagLen         = 16
+	HeaderSampleBytes  = 16
 )
 
 const (
