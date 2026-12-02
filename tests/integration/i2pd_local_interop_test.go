@@ -103,11 +103,7 @@ func TestLocalI2PDInterop(t *testing.T) {
 		}
 		waitI2PDDeliveryStatus(t, openCtx, peer.received, i2pdHash, replyToken)
 
-		lookupMsg := buildDatabaseLookupMessage(t, i2pdHash, controlplane.NetworkDatabaseRouterInfoLookup, peer.local.Hash(), 0x1002)
-		if err := peer.ntcp2.Send(openCtx, i2pdHash, lookupMsg); err != nil {
-			t.Fatalf("send RouterInfo DatabaseLookup over NTCP2: %v", err)
-		}
-		replyStore := waitI2PDDatabaseStore(t, openCtx, peer.received, i2pdHash, foundation.I2NPStoreRouterInfo, i2pdHash)
+		replyStore := lookupI2PDDatabaseStore(t, openCtx, peer.ntcp2.Send, peer.received, i2pdHash, i2pdHash, controlplane.NetworkDatabaseRouterInfoLookup, peer.local.Hash(), foundation.I2NPStoreRouterInfo, 0x1002)
 		gotRI := decompressAndVerifyRouterInfo(t, replyStore.Data)
 		if gotRI.Hash() != i2pdHash {
 			t.Fatalf("NTCP2 lookup returned RouterInfo hash %s, want %s", encodeHash(gotRI.Hash()), encodeHash(i2pdHash))
@@ -138,11 +134,7 @@ func TestLocalI2PDInterop(t *testing.T) {
 		}
 		waitI2PDDeliveryStatus(t, openCtx, peer.received, i2pdHash, replyToken)
 
-		lookupMsg := buildDatabaseLookupMessage(t, paddedRI.Hash(), controlplane.NetworkDatabaseRouterInfoLookup, peer.local.Hash(), 0x2002)
-		if err := peer.ssu2.Send(openCtx, i2pdHash, lookupMsg); err != nil {
-			t.Fatalf("send DatabaseLookup for stored RouterInfo over SSU2: %v", err)
-		}
-		replyStore := waitI2PDDatabaseStore(t, openCtx, peer.received, i2pdHash, foundation.I2NPStoreRouterInfo, paddedRI.Hash())
+		replyStore := lookupI2PDDatabaseStore(t, openCtx, peer.ssu2.Send, peer.received, i2pdHash, paddedRI.Hash(), controlplane.NetworkDatabaseRouterInfoLookup, peer.local.Hash(), foundation.I2NPStoreRouterInfo, 0x2002)
 		gotRI := decompressAndVerifyRouterInfo(t, replyStore.Data)
 		if gotRI.Hash() != paddedRI.Hash() {
 			t.Fatalf("SSU2 lookup returned RouterInfo hash %s, want %s", encodeHash(gotRI.Hash()), encodeHash(paddedRI.Hash()))
@@ -166,11 +158,7 @@ func TestLocalI2PDInterop(t *testing.T) {
 		}
 		waitI2PDDeliveryStatus(t, opCtx, peer.received, i2pdHash, riToken)
 
-		riLookupMsg := buildDatabaseLookupMessage(t, subjectRI.Hash(), controlplane.NetworkDatabaseRouterInfoLookup, peer.local.Hash(), 0x3002)
-		if err := peer.ntcp2.Send(opCtx, i2pdHash, riLookupMsg); err != nil {
-			t.Fatalf("lookup subject RouterInfo from i2pd floodfill: %v", err)
-		}
-		riReply := waitI2PDDatabaseStore(t, opCtx, peer.received, i2pdHash, foundation.I2NPStoreRouterInfo, subjectRI.Hash())
+		riReply := lookupI2PDDatabaseStore(t, opCtx, peer.ntcp2.Send, peer.received, i2pdHash, subjectRI.Hash(), controlplane.NetworkDatabaseRouterInfoLookup, peer.local.Hash(), foundation.I2NPStoreRouterInfo, 0x3002)
 		gotRI := decompressAndVerifyRouterInfo(t, riReply.Data)
 		if gotRI.Hash() != subjectRI.Hash() || gotRI.Published != subjectRI.Published {
 			t.Fatalf("RouterInfo round trip mismatch: got hash=%s published=%d, want hash=%s published=%d",
@@ -204,11 +192,7 @@ func TestLocalI2PDInterop(t *testing.T) {
 		}
 		waitI2PDDeliveryStatus(t, opCtx, peer.received, i2pdHash, ls2Token)
 
-		ls2LookupMsg := buildDatabaseLookupMessage(t, ls2Hash, controlplane.NetworkDatabaseLeaseSetLookup, peer.local.Hash(), 0x3004)
-		if err := peer.ntcp2.Send(opCtx, i2pdHash, ls2LookupMsg); err != nil {
-			t.Fatalf("lookup LeaseSet2 from i2pd floodfill: %v", err)
-		}
-		ls2Reply := waitI2PDDatabaseStore(t, opCtx, peer.received, i2pdHash, foundation.I2NPStoreLeaseSet2, ls2Hash)
+		ls2Reply := lookupI2PDDatabaseStore(t, opCtx, peer.ntcp2.Send, peer.received, i2pdHash, ls2Hash, controlplane.NetworkDatabaseLeaseSetLookup, peer.local.Hash(), foundation.I2NPStoreLeaseSet2, 0x3004)
 		gotLS2, err := foundation.NetworkDatabaseParseLeaseSet2(ls2Reply.Data)
 		if err != nil {
 			t.Fatalf("parse returned LeaseSet2: %v", err)
@@ -835,12 +819,45 @@ func waitI2PDDeliveryStatus(t *testing.T, ctx context.Context, received <-chan i
 	}
 }
 
-func waitI2PDDatabaseStore(t *testing.T, ctx context.Context, received <-chan i2pdInboundI2NP, wantSource foundation.Hash, wantType foundation.I2NPStoreType, wantKey foundation.Hash) foundation.I2NPDatabaseStoreMessage {
+func lookupI2PDDatabaseStore(
+	t *testing.T,
+	ctx context.Context,
+	sendFn func(context.Context, foundation.Hash, foundation.I2NPMessage) error,
+	received <-chan i2pdInboundI2NP,
+	i2pdHash foundation.Hash,
+	wantKey foundation.Hash,
+	lookupType controlplane.NetworkDatabaseLookupType,
+	replyFrom foundation.Hash,
+	wantType foundation.I2NPStoreType,
+	baseMsgID uint32,
+) foundation.I2NPDatabaseStoreMessage {
 	t.Helper()
+	// i2pd sends DeliveryStatus before inflating and inserting the stored record
+	// into NetDB, so a lookup sent immediately after DeliveryStatus can race ahead
+	// and receive a DatabaseSearchReply. Retry with a fresh I2NP ID until i2pd
+	// serves the stored DatabaseStore.
+	sendLookup := func(attempt uint32) {
+		msg := buildDatabaseLookupMessage(t, wantKey, lookupType, replyFrom, baseMsgID+attempt)
+		if err := sendFn(ctx, i2pdHash, msg); err != nil {
+			t.Fatalf("send DatabaseLookup (attempt=%d key=%s): %v", attempt, encodeHash(wantKey), err)
+		}
+	}
+	var attempt uint32
+	sendLookup(attempt)
+	retryTicker := time.NewTicker(250 * time.Millisecond)
+	defer retryTicker.Stop()
+	var searchReplies int
 	for {
 		select {
 		case item := <-received:
-			if item.source != wantSource || item.msg.Header.Type != foundation.I2NPDatabaseStore {
+			if item.source != i2pdHash {
+				continue
+			}
+			if item.msg.Header.Type == foundation.I2NPDatabaseSearchReply {
+				searchReplies++
+				continue
+			}
+			if item.msg.Header.Type != foundation.I2NPDatabaseStore {
 				continue
 			}
 			store, err := foundation.I2NPParseDatabaseStore(item.msg.Payload)
@@ -850,9 +867,12 @@ func waitI2PDDatabaseStore(t *testing.T, ctx context.Context, received <-chan i2
 			if store.Type == wantType && store.Key == wantKey {
 				return store
 			}
+		case <-retryTicker.C:
+			attempt++
+			sendLookup(attempt)
 		case <-ctx.Done():
-			t.Fatalf("timed out waiting for DatabaseStore (type=%d key=%s) from i2pd: %v",
-				wantType, foundation.EncodeI2PBase64(wantKey[:]), ctx.Err())
+			t.Fatalf("timed out waiting for DatabaseStore (type=%d key=%s attempts=%d searchReplies=%d) from i2pd: %v",
+				wantType, encodeHash(wantKey), attempt+1, searchReplies, ctx.Err())
 		}
 	}
 }
@@ -965,7 +985,7 @@ func startI2PDSAMEchoServer(t *testing.T, ctx context.Context, samAddr string) *
 		t.Fatalf("parse i2pd SAM public destination: %v", err)
 	}
 	destHash := destIdentity.Hash()
-	destB32 := foundation.B32(destHash) + ".b32.i2p"
+	destB32 := foundation.B32(destHash)
 	_ = ctrlConn.SetDeadline(time.Time{})
 
 	acceptConn, err := dialer.DialContext(ctx, "tcp", samAddr)
