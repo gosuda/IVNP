@@ -3916,10 +3916,11 @@ func (s inboundLeaseSource) CurrentInboundLeases(now uint64) []foundation.Networ
 	if s.pool == nil {
 		return nil
 	}
+	publishedSec := now / 1000
 	entries := s.pool.PublishableInbound(now)
 	relayed := make([]foundation.NetworkDatabaseLease, 0, len(entries))
 	for _, entry := range entries {
-		if entry.Direction == tunnel.Inbound && entry.Gateway != (foundation.Hash{}) && entry.GatewayTunnelID != 0 && entry.Expires > now {
+		if entry.Direction == tunnel.Inbound && entry.Gateway != (foundation.Hash{}) && entry.GatewayTunnelID != 0 && entry.Expires > now && entry.Expires/1000 > publishedSec {
 			relayed = append(relayed, foundation.NetworkDatabaseLease{Gateway: entry.Gateway, TunnelID: entry.GatewayTunnelID, EndDate: entry.Expires})
 			if len(relayed) == 16 {
 				break
@@ -3933,7 +3934,7 @@ func (s inboundLeaseSource) CurrentInboundLeases(now uint64) []foundation.Networ
 		return relayed
 	}
 	directLease, ok := s.direct.InboundLease(now)
-	if !ok {
+	if !ok || directLease.EndDate <= now || directLease.EndDate/1000 <= publishedSec {
 		return relayed
 	}
 	if len(relayed) == 16 {

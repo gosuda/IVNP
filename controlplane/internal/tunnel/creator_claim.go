@@ -299,7 +299,7 @@ func (p *Pool) replaceCreator(entry, retire Entry, target int, cutoff, now uint6
 		}
 		return Entry{}, false, ErrTunnelID
 	}
-	if current, exists := p.tunnels[retire.ID]; exists && current != retire {
+	if current, exists := p.tunnels[retire.ID]; exists && !current.sameInstallation(retire) {
 		if expired != 0 {
 			p.rebuildViewLocked()
 		}
@@ -308,7 +308,7 @@ func (p *Pool) replaceCreator(entry, retire Entry, target int, cutoff, now uint6
 	if target > 0 {
 		usable := 0
 		for _, current := range p.tunnels {
-			if current.Direction == entry.Direction && current.Expires > max(now, cutoff) {
+			if current.Direction == entry.Direction && current.Expires > max(now, cutoff) && !current.forceRenew {
 				usable++
 			}
 		}
@@ -324,12 +324,12 @@ func (p *Pool) replaceCreator(entry, retire Entry, target int, cutoff, now uint6
 		p.rebuildViewLocked()
 		return Entry{}, false, nil
 	}
-	if current, exists := p.tunnels[retire.ID]; exists && current == retire {
+	if current, exists := p.tunnels[retire.ID]; exists && current.sameInstallation(retire) {
 		delete(p.tunnels, retire.ID)
 		delete(p.activeOutbound, retire.ID)
 		p.tunnels[entry.ID] = entry
 		p.rebuildViewLocked()
-		return retire, true, nil
+		return current, true, nil
 	}
 	if expired != 0 {
 		p.rebuildViewLocked()

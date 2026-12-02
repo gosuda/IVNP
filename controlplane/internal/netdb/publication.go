@@ -345,6 +345,10 @@ func (p *LeaseSetPublisher) publish(ctx context.Context, force bool) (int, error
 		expiresAt uint64
 	)
 	if p.local2 != nil || p.encrypted != nil {
+		// LeaseSet2 wire leases encode EndDate in whole Unix seconds and require
+		// EndDate > published (now/1000). Drop leases expiring within the current
+		// second so millisecond-to-second truncation never triggers ErrLocalLeaseSet2.
+		inbound = filterLiveLeaseSet2Leases(inbound, now)
 		local2 := p.local2
 		if p.encrypted != nil {
 			local2 = p.encrypted.innerLeaseSet()
@@ -579,6 +583,29 @@ func (p *LeaseSetPublisher) discoveryTargetHashes(now uint64) []foundation.Hash 
 		hashes[index] = targets[index].Hash
 	}
 	return hashes
+}
+
+func filterLiveLeaseSet2Leases(inbound []foundation.NetworkDatabaseLease, now uint64) []foundation.NetworkDatabaseLease {
+	publishedSec := now / 1000
+	live := 0
+	for _, lease := range inbound {
+		if lease.EndDate/1000 > publishedSec {
+			live++
+		}
+	}
+	if live == len(inbound) {
+		return inbound
+	}
+	if live == 0 {
+		return nil
+	}
+	filtered := make([]foundation.NetworkDatabaseLease, 0, live)
+	for _, lease := range inbound {
+		if lease.EndDate/1000 > publishedSec {
+			filtered = append(filtered, lease)
+		}
+	}
+	return filtered
 }
 
 func sameHashes(left, right []foundation.Hash) bool {

@@ -854,3 +854,59 @@ func TestRouterInfoPublisherConcurrentPublishAndMaintain(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestLeaseSet2PublisherFiltersSubSecondExpiringLeases(t *testing.T) {
+	dest, err := foundation.GenerateLegacyLocalDestination()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dest.ReleaseSensitive()
+	local2, err := NewLocalLeaseSet2(dest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	database := NewDatabase(foundation.Hash{1}, DefaultBucketCapacity)
+	addRequestTestFloodfill(database, requestTestHash(3))
+	// now is 881ms into the second; subSecondLease expires 100ms later in the same Unix second.
+	now := uint64(1_796_205_068_881)
+	source := &publisherLeaseSource{leases: []foundation.NetworkDatabaseLease{
+		{Gateway: requestTestHash(5), TunnelID: 11, EndDate: now + 100},
+	}}
+	sender := new(publisherSender)
+	var seq atomic.Uint32
+	seq.Store(1)
+	publisher, err := NewLeaseSetPublisher(LeaseSetPublisherConfig{
+		Local2: local2, Database: database, Sender: sender,
+		InboundLeases:  source,
+		Sign:           dest.Sign,
+		Now:            func() uint64 { return now },
+		Random:         func() uint32 { return seq.Add(1) },
+		FloodfillLimit: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer publisher.Close()
+
+	// Case 1: Only a sub-second lease exists -> must not return ErrLocalLeaseSet2.
+	sent, err := publisher.Maintain(t.Context())
+	if err != nil || sent != 0 {
+		t.Fatalf("Maintain(sub-second lease only) = (%d, %v), want (0, nil)", sent, err)
+	}
+	if publisher.HasLocalLeaseSet() {
+		t.Fatal("HasLocalLeaseSet() = true when only sub-second lease remained")
+	}
+
+	// Case 2: Mixed sub-second and live leases -> drops sub-second lease and publishes cleanly.
+	source.leases = []foundation.NetworkDatabaseLease{
+		{Gateway: requestTestHash(5), TunnelID: 11, EndDate: now + 100},
+		{Gateway: requestTestHash(6), TunnelID: 22, EndDate: now + 300_000},
+	}
+	sent, err = publisher.Maintain(t.Context())
+	if err != nil || sent != 1 {
+		t.Fatalf("Maintain(mixed leases) = (%d, %v), want (1, nil)", sent, err)
+	}
+	if !publisher.HasLocalLeaseSet() {
+		t.Fatal("HasLocalLeaseSet() = false after publishing valid lease")
+	}
+}

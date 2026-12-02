@@ -32,7 +32,7 @@ Every GitHub Release publishes reproducible static `ivnpd` archives (`linux/amd6
 ### Static Binary Installation
 
 ```sh
-VERSION="v0.10.8"
+VERSION="v0.10.9"
 ARCH="linux-amd64" # or linux-arm64
 ARCHIVE="ivnpd-${VERSION}-${ARCH}.tar.gz"
 BASE="https://github.com/gosuda/IVNP/releases/download/${VERSION}"
@@ -66,7 +66,7 @@ install -d -o ivnp -g ivnp -m 0750 /etc/ivnp /var/lib/ivnp /var/lib/ivnp/tmp
 Verify the OCI provenance of `ghcr.io/gosuda/ivnpd` or `ghcr.io/gosuda/ivnp-reseed` directly against GitHub Attestations before pulling:
 
 ```sh
-VERSION="v0.10.8"
+VERSION="v0.10.9"
 gh attestation verify "oci://ghcr.io/gosuda/ivnp-reseed:${VERSION}" \
   --repo gosuda/IVNP \
   --signer-workflow gosuda/IVNP/.github/workflows/release.yml \
@@ -333,7 +333,7 @@ docker run -d \
   -e RESEED_ADMIN_TOKEN="<SAVED_ADMIN_TOKEN>" \
   -e GOMEMLIMIT="320MiB" \
   -e GOGC="75" \
-  ghcr.io/gosuda/ivnp-reseed:v0.10.8
+  ghcr.io/gosuda/ivnp-reseed:v0.10.9
 ```
 
 Per-network transport controls are also available via `RESEED_NET_<ID>_DISABLE_TRANSPORTS` (for example `RESEED_NET_105_DISABLE_TRANSPORTS=ntcp2,ssu2`), `RESEED_NET_<ID>_VTLS_SNI`, `RESEED_NET_<ID>_VTLS_FALLBACK`, `RESEED_NET_<ID>_VQUIC_SNI`, and `RESEED_NET_<ID>_VQUIC_FALLBACK`. Public endpoints (`/`, `/stats`, `/health`, `/i2pseeds.su3?netid=2`) never expose dedicated `netId = 105` metadata. See [`cmd/ivnp-reseed/README.md`](../cmd/ivnp-reseed/README.md) for all flags and admin API routes.

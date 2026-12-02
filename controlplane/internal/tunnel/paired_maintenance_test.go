@@ -559,3 +559,115 @@ func TestPairedMaintainerRotatesOutboundReplyRoutes(t *testing.T) {
 		t.Fatalf("outbound reply routes = %+v, want both 101 and 202", outboundSource.routes)
 	}
 }
+
+func TestReplaceCreatorIgnoresProbeTelemetryMutationAndForceRenew(t *testing.T) {
+	pool := NewPool(2)
+	const now = uint64(100_000)
+	const cutoff = uint64(280_000)
+	runtime := dataplane.TunnelNewRuntime(dataplane.TunnelRuntimeConfig{Sender: new(buildCaptureSender), Now: func() uint64 { return now }})
+	regToken := func(id uint32, expires uint64) dataplane.TunnelCircuitToken {
+		t.Helper()
+		tok, err := runtime.RegisterInbound(dataplane.TunnelInboundCircuit{
+			ID: id, Endpoint: dataplane.TunnelNewEndpoint(1, 1), ExpiresAt: expires,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tok
+	}
+
+	retiring := Entry{
+		Circuit:         regToken(11, 200_000),
+		ID:              11,
+		Direction:       Inbound,
+		Expires:         200_000, // <= cutoff, needs renewal
+		Gateway:         foundation.Hash{1},
+		GatewayTunnelID: 1011,
+		HopCount:        1,
+		LatencyMicros:   170_000,
+		ProbeSuccesses:  3,
+	}
+	other := Entry{
+		Circuit:   regToken(12, 600_000),
+		ID:        12,
+		Direction: Outbound,
+		Expires:   600_000,
+		HopCount:  1,
+	}
+	if err := pool.Add(retiring, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.Add(other, now); err != nil {
+		t.Fatal(err)
+	}
+
+	// Mutate retiring tunnel's probe telemetry in place while a renewal claim
+	// retains the pre-probe snapshot (reproduces the 171ms build-storm bug).
+	pool.UpdateProbeOutcome(retiring.ID, true, 172_000)
+
+	replacement := Entry{
+		Circuit:         regToken(21, 700_000),
+		ID:              21,
+		Direction:       Inbound,
+		Expires:         700_000,
+		Gateway:         foundation.Hash{2},
+		GatewayTunnelID: 2021,
+		HopCount:        1,
+	}
+	retired, replaced, err := pool.replaceCreator(replacement, retiring, 1, cutoff, now)
+	if err != nil {
+		t.Fatalf("replaceCreator after UpdateProbeOutcome = %v, want nil", err)
+	}
+	if !replaced || retired.ID != retiring.ID || retired.ProbeSuccesses != 4 {
+		t.Fatalf("replaceCreator retired = (%+v, replaced=%t), want ID=%d ProbeSuccesses=4", retired, replaced, retiring.ID)
+	}
+
+	// Remove must match installation identity after telemetry updates, while
+	// still rejecting a different circuit token for the same numeric tunnel ID.
+	pool.UpdateProbeOutcome(replacement.ID, true, 150_000)
+	wrongToken := replacement
+	wrongToken.Circuit = regToken(99, 700_000)
+	if pool.Remove(wrongToken) {
+		t.Fatal("Remove(wrongCircuitToken) = true, want false")
+	}
+	if !pool.Remove(replacement) {
+		t.Fatal("Remove(staleSnapshot) = false after UpdateProbeOutcome, want true")
+	}
+
+	// MarkRelayedForReplacement sets forceRenew=true; replaceCreator must match
+	// Pool.Count and exclude forceRenew tunnels from usable count.
+	forcePool := NewPool(4)
+	relayed := Entry{
+		Circuit:         regToken(31, 600_000),
+		ID:              31,
+		Direction:       Inbound,
+		Expires:         600_000, // > cutoff
+		Gateway:         foundation.Hash{3},
+		GatewayTunnelID: 3031,
+		HopCount:        1,
+	}
+	if err := forcePool.Add(relayed, now); err != nil {
+		t.Fatal(err)
+	}
+	if marked := forcePool.MarkRelayedForReplacement(now); marked != 1 {
+		t.Fatalf("MarkRelayedForReplacement = %d, want 1", marked)
+	}
+	if got := forcePool.Count(Inbound, cutoff); got != 0 {
+		t.Fatalf("Count(Inbound, cutoff) = %d, want 0 after MarkRelayedForReplacement", got)
+	}
+	fresh := Entry{
+		Circuit:         regToken(32, 700_000),
+		ID:              32,
+		Direction:       Inbound,
+		Expires:         700_000,
+		Gateway:         foundation.Hash{4},
+		GatewayTunnelID: 3032,
+		HopCount:        1,
+	}
+	if _, _, err := forcePool.replaceCreator(fresh, relayed, 1, cutoff, now); err != nil {
+		t.Fatalf("replaceCreator with forceRenew tunnel = %v, want nil", err)
+	}
+	if got := forcePool.Count(Inbound, cutoff); got != 1 {
+		t.Fatalf("Count(Inbound, cutoff) after replacement = %d, want 1", got)
+	}
+}

@@ -48,6 +48,16 @@ type Entry struct {
 	forceRenew     bool
 }
 
+// sameInstallation reports whether e and other refer to the same installed
+// tunnel circuit, ignoring mutable probe/health telemetry fields updated in place.
+func (e Entry) sameInstallation(other Entry) bool {
+	return e.ID == other.ID &&
+		e.Circuit == other.Circuit &&
+		e.Direction == other.Direction &&
+		e.Owner == other.Owner &&
+		e.Expires == other.Expires
+}
+
 type poolView struct {
 	activeOutbound     []Entry
 	publishableInbound []Entry
@@ -261,7 +271,7 @@ func (p *Pool) Replace(entry Entry, retireID uint32, now uint64) (retired Entry,
 func (p *Pool) RollbackReplace(entry, retired Entry, replaced bool, now uint64) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if current, ok := p.tunnels[entry.ID]; !ok || current != entry {
+	if current, ok := p.tunnels[entry.ID]; !ok || !current.sameInstallation(entry) {
 		return
 	}
 	delete(p.tunnels, entry.ID)
@@ -275,7 +285,7 @@ func (p *Pool) RollbackReplace(entry, retired Entry, replaced bool, now uint64) 
 func (p *Pool) Remove(entry Entry) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if current, ok := p.tunnels[entry.ID]; !ok || current != entry {
+	if current, ok := p.tunnels[entry.ID]; !ok || !current.sameInstallation(entry) {
 		return false
 	}
 	delete(p.tunnels, entry.ID)
