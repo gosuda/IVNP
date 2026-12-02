@@ -11,6 +11,10 @@ on:
         description: Run native macOS arm64 verification
         type: boolean
         default: true
+      main_gate:
+        description: Run Main CI gate (20-seed DST, DST+race, and local isolated i2pd interop)
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -23,7 +27,7 @@ jobs:
   test:
     name: Test, vet, lint
     runs-on: depot-ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -66,11 +70,16 @@ jobs:
           set -euo pipefail
           go vet -vettool="$(go env GOPATH)/bin/checklocks" -inferred=false ./...
           go vet -tags integration -vettool="$(go env GOPATH)/bin/checklocks" -inferred=false ./...
+          go vet -tags i2pdinterop -vettool="$(go env GOPATH)/bin/checklocks" -inferred=false ./tests/integration
           GOOS=windows go vet -vettool="$(go env GOPATH)/bin/checklocks" -inferred=false ./...
       - name: Run gojgp
         run: gojgp lint ./...
-      - name: Run all tests
-        run: go test -count=1 ./...
+      - name: Run all tests with race detector
+        run: go test -race -count=1 ./...
+      - name: Run deterministic alloc, noscan, and golden wire vector guards (non-race)
+        run: go test -count=1 -run 'ZeroAlloc|AllocGuard|NoScan|LayoutGuard|GoldenWireVectors' ./...
+      - name: Run slab lease leakcheck suite
+        run: go test -tags leakcheck -count=1 -run 'LeakCheck|Leak|ActiveLeases' ./internal/pool ./dataplane/internal/streaming/tunnel ./dataplane/internal/tunnel ./dataplane/internal/transport/vtls ./dataplane/internal/router
       - name: Cross-compile targets and integration tests
         shell: bash
         run: |
@@ -82,6 +91,7 @@ jobs:
           done
           CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go test -c -o /dev/null ./dataplane/internal/transport/ssu2
           go test -tags integration -run '^$' ./...
+          go test -tags i2pdinterop -run '^$' ./tests/integration
 
   dst:
     name: DST (10 seeds)
@@ -145,6 +155,63 @@ jobs:
         run: go test -count=1 ./state/internal/filesystem_store ./state/internal/secure_store ./state/internal/configuration -run 'Test(Windows|CreatePrivate|AtomicRoundTrip|ReadBoundedRejectsSymlink|StateLock|StateRejectsUnsafe|StateCiphertext|LoadOrCreatePersists|LoadOrCreateOperating|LoadOperatingRejects|LoadRejectsSwapped)'
       - name: Run portable transport tests
         run: go test -count=1 ./dataplane/internal/transport/ssu2
+
+  dst-main:
+    if: github.event_name == 'push' || github.event_name == 'merge_group' || (github.event_name == 'workflow_dispatch' && inputs.main_gate)
+    name: "Main: DST (20 seeds) & DST+race (3 seeds)"
+    runs-on: depot-ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      DST_LOG: '1'
+      GOMAXPROCS: '1'
+      GODEBUG: 'asyncpreemptoff=1,cryptocustomrand=1'
+      GOGC: 'off'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Generate durable-sync overlay
+        run: go run ./tools/dstoverlay -write "$RUNNER_TEMP/dst_overlay.json" -dir "$RUNNER_TEMP/dst_overlay_src"
+      - name: Run additional 10 DST seeds (20 seeds total on main)
+        shell: bash
+        run: |
+          set -euo pipefail
+          for seed in 101 202 303 404 505 606 707 808 909 1010; do
+            echo "::group::DST main seed $seed"
+            DST_SEED="$seed" go test -count=1 -tags dst -overlay="$RUNNER_TEMP/dst_overlay.json" -run 'TestSim|TestDeterministic' .
+            DST_SEED="$seed" go test -count=1 -tags dst -overlay="$RUNNER_TEMP/dst_overlay.json" ./internal/simnet ./dataplane/internal/streaming/tunnel ./dataplane/internal/router ./controlplane/internal/router
+            echo "::endgroup::"
+          done
+      - name: Run DST with race detector across 3 seeds
+        shell: bash
+        run: |
+          set -euo pipefail
+          for seed in 1 42 2026; do
+            echo "::group::DST+race seed $seed"
+            DST_SEED="$seed" go test -count=1 -tags dst -race -overlay="$RUNNER_TEMP/dst_overlay.json" -run 'TestSim|TestDeterministic' .
+            echo "::endgroup::"
+          done
+
+  i2pd-local-interop:
+    if: github.event_name == 'push' || github.event_name == 'merge_group' || (github.event_name == 'workflow_dispatch' && inputs.main_gate)
+    name: "Main: Local isolated i2pd interop"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Run local isolated i2pd container interop
+        shell: bash
+        run: ./scripts/i2pd-local-interop.sh
 
   macos:
     if: github.event_name == 'workflow_dispatch' && inputs.macos

@@ -1150,7 +1150,9 @@ func (n *TunnelNetwork) Close() error {
 			_ = listener.Close()
 		}
 		for _, connection := range connections {
+			connection.closeApplication()
 			connection.abort(false)
+			connection.drainReads()
 		}
 	})
 	n.wg.Wait()
@@ -2378,7 +2380,9 @@ func (c *tunnelConn) putPendingLocked(seq uint32, wireLen uint16, lease *wireLea
 		return
 	}
 	oldMask := uint32(len(c.pendingMeta) - 1)
-	if sentNano != 0 {
+	if seq != c.pendingEnd {
+		c.pendingNonMonotonic = true
+	} else if sentNano != 0 {
 		prevSent := c.pendingMeta[(c.pendingEnd-1)&oldMask].sentNano
 		if prevSent != 0 && sentNano < prevSent {
 			c.pendingNonMonotonic = true

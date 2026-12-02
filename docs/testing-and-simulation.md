@@ -1,19 +1,25 @@
 # Verification, Simulation & Tooling
 
-This document specifies the verification gates, static analysis tools, deterministic simulation testing (DST) infrastructure, and live-network integration suites used across **IVNP** (`gosuda.org/ivnp`).
+This document specifies the verification gates, static analysis tools, structural test suites, deterministic simulation testing (DST) infrastructure, local isolated `i2pd` container interop, and live-network integration suites used across **IVNP** (`gosuda.org/ivnp`). All CI gates are strictly event-driven with zero scheduled (`cron`) workflows.
 
 ---
 
 ## 1. Standard Test Suite, Race Detection & Static Analysis
 
-Run the unit test suite, race detector, canonical import formatter, lock analyzer, and static linter from the repository root:
+Run the race-enabled unit test suite, non-race allocation and golden vector guards, slab lease leak detector, canonical import formatter, lock analyzer, and static linter from the repository root:
 
 ```sh
-go test ./...
-go test -race ./...
+go test -race -count=1 ./...
+go test -count=1 -run 'ZeroAlloc|AllocGuard|NoScan|LayoutGuard|GoldenWireVectors' ./...
+go test -tags leakcheck -count=1 -run 'LeakCheck|Leak|ActiveLeases' \
+  ./internal/pool ./dataplane/internal/streaming/tunnel ./dataplane/internal/tunnel \
+  ./dataplane/internal/transport/vtls ./dataplane/internal/router
 go run gosuda.org/ivnp/tools/importformatter -write
 go vet ./...
 go vet -vettool="$(go env GOPATH)/bin/checklocks" -inferred=false ./...
+go vet -tags integration -vettool="$(go env GOPATH)/bin/checklocks" -inferred=false ./...
+go vet -tags i2pdinterop -vettool="$(go env GOPATH)/bin/checklocks" -inferred=false ./tests/integration
+GOOS=windows go vet -vettool="$(go env GOPATH)/bin/checklocks" -inferred=false ./...
 gojgp lint ./...
 ```
 
@@ -30,7 +36,7 @@ gojgp lint ./...
 
 ### 1.2 Static Lock & Atomic Verification (`checklocks`)
 
-`go vet -vettool="$(go env GOPATH)/bin/checklocks" -inferred=false ./...` runs gVisor's SSA lock and atomic analyzer across every package. CI runs `checklocks` across default Linux builds, `-tags integration`, and `GOOS=windows` targets. It verifies lock acquisition/release balance across all control-flow paths and enforces `// +checklocks:`, `// +checklocksread:`, `// +checklocksexclude:`, and `// +checklocksreadany` field/method guards on concurrent state machines (`Controller`, `destinationRuntime`, `MigrationCoordinator`, `DomainRouteTable`, `SSU2Manager`, `ssu2TransportSession`, `NTCP2Manager`, `VTLSManager`, `VQUICManager`, `vtls.Session`, `ntcp2.Session`, `PreparedRouteSender`, `TagStore`, `Reassembler`, `Conn`, `tunnelConn`, `BuildManager`, `CreatorBudget`, `Health`, `PairedPoolMaintainer`, `WebUIServer`, `ActiveCrawler`, and `simnet.Network`).
+`go vet -vettool="$(go env GOPATH)/bin/checklocks" -inferred=false ./...` runs gVisor's SSA lock and atomic analyzer across every package. CI runs `checklocks` across default Linux builds, `-tags integration`, `-tags i2pdinterop ./tests/integration`, and `GOOS=windows` targets. It verifies lock acquisition and release balance across all control-flow paths and enforces `// +checklocks:`, `// +checklocksread:`, `// +checklocksexclude:`, and `// +checklocksreadany` field and method guards on concurrent state machines (`Controller`, `destinationRuntime`, `MigrationCoordinator`, `DomainRouteTable`, `SSU2Manager`, `ssu2TransportSession`, `NTCP2Manager`, `VTLSManager`, `VQUICManager`, `vtls.Session`, `ntcp2.Session`, `PreparedRouteSender`, `TagStore`, `Reassembler`, `Conn`, `tunnelConn`, `BuildManager`, `CreatorBudget`, `Health`, `PairedPoolMaintainer`, `WebUIServer`, `ActiveCrawler`, and `simnet.Network`).
 
 ### 1.3 Canonical Import Formatter (`tools/importformatter/main.go`)
 
@@ -38,39 +44,68 @@ gojgp lint ./...
 
 ### 1.4 Embedded WebUI Verification (`cmd/ivnpd/webui`)
 
-When modifying the SvelteKit frontend under `cmd/ivnpd/webui`, run type/accessibility checks and rebuild the static bundle embedded by `cmd/ivnpd/webui_server.go` (`//go:embed all:webui/build`):
+When modifying the SvelteKit frontend under `cmd/ivnpd/webui`, run type and accessibility checks and rebuild the static bundle embedded by `cmd/ivnpd/webui_server.go` (`//go:embed all:webui/build`):
 
 ```sh
 npm --prefix cmd/ivnpd/webui run check
 npm --prefix cmd/ivnpd/webui run build
 ```
 
-### 1.5 Golden Protocol Wire Fixtures (`testdata/`)
+---
 
-Signed binary wire fixtures verify cross-implementation parsing and version-token boundaries without live network dependencies:
+## 2. Structural Invariant Suites & Offline Golden Wire Vectors
 
-- **Java I2P NetDB / I2NP / Tunnel / Garlic Corpora**: `foundation/internal/i2np/testdata/java-fda1ced/`, `foundation/internal/netdb/testdata/java-fda1ced/`, `controlplane/internal/tunnel/testdata/java-fda1ced/`, and `dataplane/internal/garlic/testdata/java-fda1ced/`.
-- **Native `i2pd` & SSU2 Format Fixtures (`dataplane/internal/router/testdata/`)**: `i2pd-2.50.0-router.info` and `ssu2-formats/` (`manifest.json` plus 12 signed `*.router.info` blobs exercised by `TestSSU2RouterInfoGoldenFormats`) cover legacy `"SSU"` (`v="2"`, `v="1,2"`, `router.version` `0.9.55` to `0.9.56`), canonical `"SSU2"` (`v="2"`, `v="2,3"`, IPv4/IPv6, unpublished `caps="4"`/`"46"` with introducers, `router.version` `0.9.64` to `0.9.70`), mixed SSU1+SSU2 records, and rejected SSU1 or non-matching version tokens (`v="12"`, `v="3"`). Regenerate fixtures deterministically with `go test ./dataplane/internal/router -run '^TestSSU2RouterInfoGoldenFormats$' -update-ssu2-golden`.
+To detect memory regressions, ring-buffer edge bugs, slab lease leaks, and wire incompatibilities deterministically on every pull request without shared-runner CPU timing noise, IVNP enforces five specialized test categories.
+
+### 2.1 Deterministic Allocation & `noscan` Layout Guards (Non-Race)
+
+Rather than asserting noisy `ns/op` wall-clock thresholds in CI, PR CI runs a dedicated non-race pass (`go test -count=1 -run 'ZeroAlloc|AllocGuard|NoScan|LayoutGuard|GoldenWireVectors' ./...`). Tests enforcing `testing.AllocsPerRun == 0` carry `//go:build !race` so race-detector instrumentation never causes false positives while non-race builds enforce strict zero-allocation invariants on hot paths (`PreparedRouteSender`, `BuildManager`, short build record crypto, `LookupResponder`, `StreamingTunnel` writes and out-of-order NACKs, `MigrationCoordinator`, `AddressBook.ResolveDestination`, SAM UDP parsing, `PacketConn`, `X25519`/`Elligator2`/`ElGamal`, and transport framing). Companion `reflect`-based `NoScan` and `LayoutGuard` tests assert zero GC-scanned pointers and bounded struct sizes on high-density pointer-free types (`ReplayRing`, `ntcp2ReplayRing`, `ssu2RetryLimiter`, `ssu2SentSlot`, `ecies.inboundTagTable`, `CircuitToken`, and migration slabs).
+
+### 2.2 Slab Lease Leak Detector (`-tags leakcheck`)
+
+`internal/pool/leakcheck_enabled.go` (`//go:build leakcheck`) activates an atomic acquire/release counter (`pool.ActiveLeases() int64`) compiled out of default builds (`internal/pool/leakcheck_disabled.go`, zero production cost). Tests in `internal/pool`, `dataplane/internal/streaming/tunnel`, `dataplane/internal/tunnel`, `dataplane/internal/transport/vtls`, and `dataplane/internal/router` assert that `pool.ActiveLeases()` returns to its exact baseline across error branches, cancellations, timeouts, and early-close paths.
+
+### 2.3 Differential Oracle & Stateful Property Suites
+
+High-density data-oriented structures and concurrent state machines are checked against reference models and randomized event sequences:
+
+- **Differential Oracles**: Feed identical seeded sequences of 5,000 to 10,000 random operations into both a simple `map`/slice reference implementation and the production DOD structure, asserting step-by-step equivalence (`ecies.inboundTagTable`, `streaming/tunnel` `pending`/`reordered` rings including `uint32` wraparound across `0xFFFFFFF0 -> 0x10`, `vquicSession` circular deque, `ssu2SentSlot` bitmask, `PeerProfiles` ring, `netdb` IP byte parser, and `netdb.Table` bucket-local Kademlia ordering).
+- **Stateful Property Suites**: Inject randomized `Send`, `Receive`, `Drop`, `Reorder`, `Duplicate`, `ACK`, `SetDeadline`, `Retire`, `ClockAdvance`, and `Close` sequences into `TunnelNetwork`, `vquicSession`, `ssu2TransportSession`, `ecies.RatchetManager`, `DomainRouteTable`, `MigrationCoordinator`, and `packetSocket`, checking four invariants: zero panics/deadlocks/goroutine leaks, zero negative byte-budget or refcount leaks, immediate unblocking and sensitive-buffer zeroization on `Close()`/`ReleaseSensitive()`, and exact SHA-256 stream integrity under loss and reordering.
+
+### 2.4 Golden Protocol Wire Vector Suite (`testdata/`)
+
+Signed binary wire fixtures and deterministic transcript vectors verify cross-implementation Java I2P and `i2pd` compatibility offline in under one second across eight protocol areas:
+
+1. **NTCP2**: Noise XK Msg1/2/3 transcripts, AES-CBC ephemeral key obfuscation, SipHash-2-4 frame length masking, and TLV block framing (`dataplane/internal/transport/ntcp2/testdata/`).
+2. **SSU2**: Long/Short header dual ChaCha20 masking, Retry token HMAC, SessionRequest/Created/Confirmed (including multi-fragment delivery), Data/ACK ranges, Relay/PeerTest signature preimages (`dataplane/internal/transport/ssu2/testdata/`), and signed RouterInfo format fixtures (`dataplane/internal/router/testdata/i2pd-2.50.0-router.info` and `ssu2-formats/manifest.json`, regenerable via `go test ./dataplane/internal/router -run '^TestSSU2RouterInfoGoldenFormats$' -update-ssu2-golden`).
+3. **ECIES-X25519-AEAD-Ratchet & PQ Hybrids**: Bound/Unbound NewSession, NewSessionReply, ExistingSession, DH ratchet `NextKey`, and ML-KEM-768/1024 hybrid transcripts (`dataplane/internal/garlic/ecies/testdata/`).
+4. **NetDB Wire, Blinding & SU3**: RouterInfo, LeaseSet2, EncryptedLeaseSet2 (Red25519 blinding, UTC daily routing keys, DH/PSK client authorization), MetaLeaseSet, and SU3 RSA-4096 signatures (`foundation/internal/netdb/testdata/`).
+5. **Tunnel Build & Framing**: STBM (218-byte) and VTBM (528-byte) request/reply encryption and layered decryption, 1024-byte dual-IV AES-256-CBC transforms, and 64-fragment reassembly (`controlplane/internal/tunnel/testdata/`).
+6. **I2NP Framing**: Standard, short, and transport headers plus message payload parsers (`foundation/internal/i2np/testdata/java-fda1ced/`).
+7. **Garlic Cloves**: Clove delivery instructions and clove-set marshaling (`dataplane/internal/garlic/testdata/java-fda1ced/`).
+8. **Streaming & Datagrams**: SYN/ACK/NACK/Reset/Close wire headers and Datagram1/2/3/Raw framing including offline signature binding preimages.
 
 ---
 
-## 2. Deterministic Simulation Testing (`internal/simnet`, `tools/dstoverlay`, `sim_*.go`)
+## 3. Deterministic Simulation Testing (`internal/simnet`, `tools/dstoverlay`, `sim_*.go`)
 
-IVNP includes a full-stack deterministic simulation suite (`//go:build dst || synctest`) that boots multi-router I2P meshes inside Go's `testing/synctest` virtual-time bubble. A 16-router mesh completes bootstrap, Kademlia NetDB discovery, 3-hop ECIES tunnel building, `LeaseSet2` publication, and end-to-end streaming / `Datagram2` transfers in seconds of wall-clock time with deterministic replay.
+IVNP includes a full-stack deterministic simulation suite (`//go:build dst || synctest`) that boots multi-router I2P meshes inside Go's `testing/synctest` virtual-time bubble. A 16-router mesh completes bootstrap, Kademlia NetDB discovery, 3-hop ECIES tunnel building, `LeaseSet2` publication, and end-to-end streaming and `Datagram2` transfers in seconds of wall-clock time with reproducible replay.
 
-### 2.1 Running the Deterministic Simulation Suite
+### 3.1 Running the Deterministic Simulation Suite
 
-Build the Go runtime source overlay first with `tools/dstoverlay`, then run the `dst`-tagged test binary with single-processor scheduling and pinned entropy:
+Build the Go runtime source overlay first with `tools/dstoverlay`, then run the `dst`-tagged test binary with single-processor scheduling and pinned entropy (optionally adding `-race` for virtual-time race verification):
 
 ```sh
 overlay=$(mktemp /tmp/ivnp-dst-overlay.XXXXXX.json)
 go run ./tools/dstoverlay -write "$overlay"
 GODEBUG=asyncpreemptoff=1,cryptocustomrand=1 GOGC=off \
   go test -tags=dst -overlay="$overlay" -run '^TestSim|^TestDeterministic' .
+GODEBUG=asyncpreemptoff=1,cryptocustomrand=1 GOGC=off \
+  go test -tags=dst -race -overlay="$overlay" -run '^TestSim|^TestDeterministic' .
 rm -f "$overlay"
 ```
 
-### 2.2 Runtime Compiler Overlay (`tools/dstoverlay/main.go`)
+### 3.2 Runtime Compiler Overlay (`tools/dstoverlay/main.go`)
 
 Stock Go `sync.Mutex` and `sync.RWMutex` contention waits are not marked as durably blocked inside a `testing/synctest` bubble, which would stall the virtual clock whenever a background goroutine contends on a lock. `tools/dstoverlay` generates a Go compiler `-overlay` JSON patching ten files in `GOROOT/src` and adding one marker file:
 
@@ -88,7 +123,7 @@ Stock Go `sync.Mutex` and `sync.RWMutex` contention waits are not marked as dura
 | `runtime/proc.go` | Skips spawning `sysmon` and makes `retake` return `0` | Eliminates wall-clock background thread scheduling and P retakes (`GODEBUG=asyncpreemptoff=1` disables signal preemption) |
 | `crypto/internal/randutil/randutil.go` | Turns `MaybeReadByte` into a no-op | Prevents non-deterministic 1-byte reads from `crypto/rand.Reader` during ECDSA/RSA/Ed25519 signing |
 
-### 2.3 Virtual Network Engine (`internal/simnet`) & Simulation Harness (`sim_*.go`)
+### 3.3 Virtual Network Engine (`internal/simnet`) & Simulation Harness (`sim_*.go`)
 
 1. **Process & Entropy Pinning (`sim_main_test.go`, `sim_harness_test.go`)**:
    - `TestMain` verifies `GODEBUG=asyncpreemptoff=1,cryptocustomrand=1` and pins `runtime.GOMAXPROCS(1)` so runnable goroutines execute in deterministic runqueue order.
@@ -102,9 +137,34 @@ Stock Go `sync.Mutex` and `sync.RWMutex` contention waits are not marked as dura
 
 ---
 
-## 3. Live Network Integration Tests (`tests/integration`)
+## 4. Local Isolated `i2pd` Interop & Live Network Integration Tests (`tests/integration`)
 
-Live integration tests (`//go:build integration`) verify end-to-end interoperability against running I2P routers and public eepsites:
+IVNP verifies interoperability against external I2P implementations at two isolated layers: a deterministic container-isolated `i2pd` suite on every `main` commit and opt-in public-network smoke suites prior to release.
+
+### 4.1 Local Isolated `i2pd` Container Interop (`scripts/i2pd-local-interop.sh`, `-tags i2pdinterop`)
+
+`scripts/i2pd-local-interop.sh` runs `tests/integration/i2pd_local_interop_test.go` against a pinned `purplei2p/i2pd:release-3.0.0.1` container attached to an `--internal` Docker bridge subnet (`198.51.100.0/24`, host gateway `198.51.100.1`, container `198.51.100.2`, `netId=109`, `--reseed.threshold=0`, zero external internet routing):
+
+```sh
+./scripts/i2pd-local-interop.sh
+```
+
+The suite verifies `i2pd`'s signed `router.info` (Ed25519 signature, `netId=109`, floodfill capability, published NTCP2 and SSU2 addresses) and executes five compatibility scenarios:
+
+1. **NTCP2 Handshake & I2NP Exchange**: Establishes a direct NTCP2 Noise XK session from IVNP to `i2pd`, sends a `DatabaseStore` with a reply token, receives `i2pd`'s `DeliveryStatus`, and completes a `DatabaseLookup` round-trip.
+2. **SSU2 Retry Handshake & Fragmented I2NP Round-Trip**: Establishes a direct SSU2 session with Retry-token validation and exchanges a >1450-byte gzipped `RouterInfo` `DatabaseStore` and `DatabaseLookup` reply across `BlockFirstFragment` and `BlockFollowOnFragment`.
+3. **NetDB `RouterInfo` & `LeaseSet2` Store/Lookup**: Stores a signed `RouterInfo` and a signed `LeaseSet2` into the `i2pd` floodfill, waits for `DeliveryStatus` confirmations, and queries both records back via `DatabaseLookup`, checking signatures, hashes, and lease contents.
+4. **1-Hop STBM Tunnel Builds**: Boots an embedded IVNP `Router` (`netId=109`, `ParticipationWarm`, no public reseed), imports `i2pd`'s `RouterInfo`, and waits for 1-hop exploratory inbound and outbound STBM tunnels to reach readiness through `i2pd`.
+5. **ECIES-X25519-AEAD-Ratchet & I2P Streaming**: Creates a transient Ed25519/X25519 `STREAM` echo destination on `i2pd`'s SAM v3.1 bridge (`198.51.100.2:17656`), dials it from an IVNP 1-hop client destination via `dest.DialStream`, transfers 64 KiB of random bytes, and verifies exact SHA-256 round-trip integrity.
+
+### 4.2 Public Live-Network Integration Suites (`-tags integration`)
+
+Live integration tests (`//go:build integration`) verify end-to-end interoperability against the public I2P network (`netId=2`):
+
+- `TestAcquireStableRouterInfo` + `TestStableRouterSSU2Interop`: Bootstraps NetDB via HTTPS reseed and runs an exact-hash SSU2 round-trip against a pinned public router.
+- `TestInMemoryDaemonFetchesPublicEepsite` (`IVNP_LIVE_MEMORY_EEPSITE=1`): Runs `ivnpd -memory`, waits for WebUI readiness, and fetches `http://i2p-projekt.i2p/` through the local HTTP proxy.
+- `TestLiveI2PRoundTrip` (`IVNP_LIVE_ROUNDTRIP=1`): Exercises dual-router B32 streaming, HTTP eepsite GET/POST, `Datagram2`, and `Datagram3` over live I2P.
+- `TestHTTPProxyCompletesI2PChallengeRoundTrip`: Verifies HTTP proxy challenge-response delivery against an external SAM bridge:
 
 ```sh
 IVNP_EEPSITE_PROXY=http://127.0.0.1:4444 IVNP_SAM_ADDRESS=127.0.0.1:7656 \
@@ -112,12 +172,16 @@ IVNP_EEPSITE_PROXY=http://127.0.0.1:4444 IVNP_SAM_ADDRESS=127.0.0.1:7656 \
   -count=1 -timeout=12m ./tests/integration
 ```
 
-## 4. CI Workflows and Triggers
+---
 
-No workflow runs on a cron schedule. Routine verification executes on every pull request, push to `main`, and merge group across three Depot jobs:
+## 5. Zero-Cron 3-Gate CI Architecture (`.github/workflows/`)
 
-- **`Test, vet, lint` (`depot-ubuntu-24.04`)**: Runs `tools/importformatter`, `go vet ./...`, `checklocks`, `gojgp lint ./...`, `go test -count=1 ./...`, `CGO_ENABLED=0` cross-compilation (`linux/arm64`, `darwin/arm64`, `windows/amd64`, `windows/arm64`), `linux/arm64` SSU2 test compilation, and `-tags integration` compile verification.
-- **`DST (10 seeds)` (`depot-ubuntu-24.04`)**: Generates the durable-sync overlay once and executes all ten simulation seeds (`1, 16, 42, 67, 1982, 1992, 2002, 2012, 2022, 2026`) in a single job.
-- **`Windows / amd64` (`depot-windows-2025`)**: Builds all packages natively on Windows and runs the Windows state security regressions alongside portable SSU2 transport tests.
+No workflow runs on a `cron` schedule. Verification is organized into three strictly event-driven gates across `.github/workflows/ci.yml` and `.github/workflows/release.yml`, with every workflow resolving its Go toolchain version from `go.mod`:
 
-Native macOS verification (`depot-macos-latest`), live I2P round-trip tests (`live-i2p-roundtrip.yml`), in-memory eepsite fetches (`in-memory-eepsite.yml`), and pinned-router SSU2 interop (`ssu2-interop.yml`) run on demand via `workflow_dispatch`. `sumdb-register.yml` registers every `main` commit and every `v*` release tag in `proxy.golang.org` and `sum.golang.org`. Every workflow resolves its Go toolchain version from `go.mod`.
+| Gate | Workflow & Trigger | Runner(s) | Verification Scope |
+| :--- | :--- | :--- | :--- |
+| **Gate 1: PR CI** | `ci.yml` (`pull_request`, `push: [main]`, `merge_group`, `workflow_dispatch`) | `depot-ubuntu-24.04`, `depot-windows-2025` | `test` (`importformatter`, `go vet`, `checklocks` across default/`integration`/`i2pdinterop`/`GOOS=windows`, `gojgp lint`, full `go test -race -count=1 ./...`, non-race `ZeroAlloc`/`NoScan`/`GoldenWireVectors` guards, `-tags leakcheck` slab leak suite, 5-target cross-compile, integration & `i2pdinterop` compile checks); `dst` (10 deterministic seeds); `windows` (native Windows build + state security & SSU2 regressions). |
+| **Gate 2: Main CI** | `ci.yml` (`push: [main]`, `merge_group`, `workflow_dispatch` with `main_gate=true`) | `depot-ubuntu-24.04`, `ubuntu-24.04` | All Gate 1 jobs plus `dst-main` (10 additional seeds `101..1010` for 20 total seeds on `main` + 3-seed `-tags dst -race` sweep) and `i2pd-local-interop` (`scripts/i2pd-local-interop.sh` against isolated `purplei2p/i2pd:release-3.0.0.1`). |
+| **Gate 3: Pre-Release CI** | `release.yml` (`push: tags: ['v*']`, `workflow_dispatch`; fast dry-run on `pull_request` touching release files) | `depot-ubuntu-24.04`, `depot-macos-latest`, `ubuntu-24.04` (SLSA L2 build/publish) | `pre-release-dst-fuzz` (50-seed DST sweep, parallel 30s time-boxed runs across all 10 `Fuzz*` targets, OS-socket `-race -count=5` stress, non-blocking benchmark baseline summary; 2-seed DST + 2-target 2s fuzz dry-run on PRs); `pre-release-macos` (native `darwin/arm64` build + `-race` tests); `pre-release-live-smoke` (on `v*` tags: pinned-router SSU2 interop + in-memory daemon public eepsite fetch with 1-retry public-peer flake isolation). Release artifact `build`, `publish-containers`, and `publish` remain on GitHub-hosted `ubuntu-24.04` runners so SLSA v1.0 Build Level 2 `--deny-self-hosted-runners` attestation verification holds. |
+
+Additional on-demand workflows (`workflow_dispatch`) cover manual native `macOS / arm64` verification in `ci.yml` (`inputs.macos`), live I2P round-trip tests (`live-i2p-roundtrip.yml`), in-memory eepsite fetches (`in-memory-eepsite.yml`), and pinned-router SSU2 interop (`ssu2-interop.yml`). `sumdb-register.yml` registers every `main` commit and `v*` release tag in `proxy.golang.org` and `sum.golang.org`.

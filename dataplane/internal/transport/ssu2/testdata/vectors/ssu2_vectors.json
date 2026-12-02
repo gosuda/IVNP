@@ -1,0 +1,230 @@
+{
+  "spec": "I2P SSU2 (Spec 159) deterministic wire vectors: dual-ChaCha20 (RFC 8439 counter=1) LongHeader/ShortHeader protection, stateless Retry Token HMAC, TokenRequest/Retry, Noise_XKchaobfse+hs1+hs2+hs3_25519_ChaChaPoly_SHA256 SessionRequest/SessionCreated/SessionConfirmed (single and multi-fragment), Data packet with ACK ranges, and Relay/PeerTest signature preimages.",
+  "header_protection": [
+    {
+      "name": "short_header_16b_extra0",
+      "spec": "16-byte ShortHeader dual-ChaCha20 masking (extra=0, k1 masks bytes 0..7 with last[-24:-12], k2 masks bytes 8..15 with last[-12:])",
+      "extra": 0,
+      "header_key1": "101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f",
+      "header_key2": "303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f",
+      "plain_wire": "01020304050607080000002a06000000505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f",
+      "masked_wire": "565cdf2584343194aa71bd6c4ce39c5f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f"
+    },
+    {
+      "name": "long_header_32b_extra16",
+      "spec": "32-byte LongHeader out-of-session masking (extra=16 masks bytes 16..31 under k2 with zero nonce, counter=1)",
+      "extra": 16,
+      "header_key1": "101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f",
+      "header_key2": "303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f",
+      "plain_wire": "1112131415161718000000070902020021222324252627283132333435363739707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f",
+      "masked_wire": "1bc4ad2e9a1306d27646694e29ca5202989a87f2a4b6e448f2dbcb84ff2ae61c707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f"
+    },
+    {
+      "name": "long_header_ephemeral_extra48",
+      "spec": "32-byte LongHeader plus 32-byte X25519 ephemeral key masking (extra=48 masks bytes 16..63 under k2 with zero nonce, counter=1)",
+      "extra": 48,
+      "header_key1": "101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f",
+      "header_key2": "303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f",
+      "plain_wire": "4142434445464748000000010002020051525354555657586162636465666769909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecf",
+      "masked_wire": "e668b16608bed1f0f08fd85c4edf0fa7e8eaf782d4c69438a28b9bd4af7ab64c2b166a9a1af44ce6fccbf6b4623d74f5acc8d0b202e3d41b606d87351eb24373b0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0c1c2c3c4c5c6c7c8c9cacbcccdcecf"
+    }
+  ],
+  "retry_tokens": [
+    {
+      "name": "ipv4_endpoint_bound",
+      "spec": "HMAC-SHA256(tokenSecret, 0x04 || ipv4 || portBE || destID || srcID || bucket)[:8] | 1",
+      "token_secret": "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf",
+      "endpoint": "198.51.100.42:9151",
+      "destination_id": 1234605616436508552,
+      "source_id": 9833440827789222417,
+      "bucket": 14464080,
+      "token": 4557172009259498635
+    },
+    {
+      "name": "ipv6_endpoint_bound",
+      "spec": "HMAC-SHA256(tokenSecret, 0x10 || ipv6 || portBE || destID || srcID || bucket)[:8] | 1",
+      "token_secret": "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf",
+      "endpoint": "[2001:db8::42]:9151",
+      "destination_id": 1234605616436508552,
+      "source_id": 9833440827789222417,
+      "bucket": 14464080,
+      "token": 13189021605620497517
+    }
+  ],
+  "out_of_session": [
+    {
+      "name": "java_i2pd_token_request_counter1_reference",
+      "spec": "TokenRequest packet matching Java I2P and i2pd counter=1 ChaCha20 header masking",
+      "type": 10,
+      "network_id": 2,
+      "intro_key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+      "destination_id": 72623859790382856,
+      "source_id": 1230066625199609624,
+      "packet_number": 555885348,
+      "token": 0,
+      "payload": "0000041f202122fe000142",
+      "wire": "d6516c12ef393bb82cc63ce16b4c178109aa5125b8f0b1c913615c61af434e2752213165ef3cf263d323f829de8c7f136a0bbccc54fb51994aab5e"
+    },
+    {
+      "name": "handshake_token_request",
+      "spec": "SSU2 TokenRequest (type=10) with DateTime + Padding payload under Bob intro key",
+      "type": 10,
+      "network_id": 2,
+      "intro_key": "22232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f4041",
+      "destination_id": 1234605616436508552,
+      "source_id": 9833440827789222417,
+      "packet_number": 1,
+      "token": 0,
+      "payload": "00000467748580fe0004aabbccdd",
+      "wire": "a3041734bd515c49dae1d42353128a2162b85908836bde23bac95c77108ffb25c76c9f9829811a1dc4e024563616713a9b602519ee020e247eed0a651f00"
+    },
+    {
+      "name": "handshake_retry_with_hmac_token",
+      "spec": "SSU2 Retry (type=9) returning IPv4 HMAC-bound retry token with swapped source/destination IDs",
+      "type": 9,
+      "network_id": 2,
+      "intro_key": "22232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f4041",
+      "destination_id": 9833440827789222417,
+      "source_id": 1234605616436508552,
+      "packet_number": 2,
+      "token": 4557172009259498635,
+      "payload": "00000467748580fe0004aabbccdd",
+      "wire": "b265b98ce57c87a2055ce2ef9befd3a9fbed0c19923e8bba85f70fbb38cc07ae27f383510001579eac61aedd3fb1e3080a7d8b0b13f778a580a1df34d27b"
+    }
+  ],
+  "handshake": {
+    "spec": "Complete SSU2 Noise XK SessionRequest/SessionCreated/SessionConfirmed handshake and HKDFSSU2DataKeys derivation",
+    "protocol": "Noise_XKchaobfse+hs1+hs2+hs3_25519_ChaChaPoly_SHA256",
+    "network_id": 2,
+    "destination_id": 1234605616436508552,
+    "source_id": 9833440827789222417,
+    "retry_token": 4557172009259498635,
+    "alice_static_priv": "3132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f50",
+    "alice_static_pub": "5f09b7f97a40b50220697064b43b27411b07a4aa1fe05370b27519826983d30d",
+    "bob_static_priv": "5152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f70",
+    "bob_static_pub": "0233f006ef4bed144ea0a5bb46c7067c7c2acec5f8cc811f3df59fdcd5ac7614",
+    "alice_intro_key": "1112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f30",
+    "bob_intro_key": "22232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f4041",
+    "alice_ephemeral_priv": "7172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f90",
+    "alice_ephemeral_pub": "d214723afdfe2cddbdc929b18a5e43017e44445fc5d6c8fcf88b1868c53f395c",
+    "bob_ephemeral_priv": "9192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0",
+    "bob_ephemeral_pub": "9cced751b301bbd16c4fb8deddd82f18925d71ed90c844fa0158f845b0fa7f4b",
+    "req_packet_number": 10,
+    "req_payload": "00000467748581fe00050102030405",
+    "req_wire": "3ab4518ee8db236ed832158e2521411462b85908836bde2385f70fbb38cc07ae10171c169bb14b99c54a3ed42937520c9fe2ed254f6115d4b80b3de193b6886efee9dbe77a8b5cc3fbc5bb62681a015dd35619f4f098281f15d722ad172b0f",
+    "req_header_key": "c9b2341545fd31a838598c14d45657d00366b2607dbb06981caf62b7ae3fab62",
+    "created_packet_number": 11,
+    "created_payload": "000004677485820d000623bfc633642a",
+    "created_wire": "c5cdd18e73beec78ad5b6841a4f742b58be46b0acd6ecf588d3a411ae023caccac60a9277968fad64d1cbd4cd559f2b6e64c354960894b885937326abfb9d8792c90c97acb1426bde0f7df6ab63452e298292aa38daa4317e72b2a8dd120168c",
+    "confirm_header_key": "683aa1effb466135c991b2a15c03f352b2e7b3712d4839a66012b768741177d5",
+    "confirmed_payload": "0200080001524931323334fe0004deadbeef",
+    "confirmed_wire": "e4a1ec9eb7f60dbbfe7177538ae3faeb883c725c814f968426355f2a6a2cfa1a7ca0ea5168b288f40a5f8257720a3892ac1c2e99cf64ddd9a269ce8d48b4d69355d6b7d7ffb007fce9ba29c198b3eb808bd06cd1473a82a65f5af56114dbb5296762",
+    "ab_data_key": "12f917412e08ad8ea4cfb69c8820372279b91581699fc4d5dfdc153500a2070f",
+    "ab_header_key2": "300072371fde0db86b4618f2dcfdd39a9f4c60a04fa8e607e5f79cbc8f475e4d",
+    "ba_data_key": "87a3318485f1461b60a11047b9a967e24234cf010e674306a2afeb7beee06199",
+    "ba_header_key2": "e83fc0ce1729595d2345776ff0b8f26f7c8e70485768a112cf1ccc07882265cd"
+  },
+  "multi_fragment_confirmed": {
+    "spec": "Multi-fragment SessionConfirmed (maxPacket=96 yields 3 fragments, packetNumber=0, fragment byte encodes index in high nibble and count in low nibble)",
+    "max_packet": 96,
+    "payload": "0200820001404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebffe000ce0e1e2e3e4e5e6e7e8e9eaeb",
+    "fragments": [
+      "234452b586aa5d84bcc1bf4ae73763b0883c725c814f968426355f2a6a2cfa1a7ca0ea5168b288f40a5f8257720a38921ee1a61b87b2e4b0cee70d1e739aaa1f55d63dd7ffa20f8f98cd5879dfff7c677e73c263575746dedfab44eda47f3041",
+      "faf121d4b1ae35ec5b7469db535b86d490daec0ab4eefb4585f373dac167759f1a3dbd169d8769af18a9ba0bf847fddad31deefb96bfe75f1518a00205f6887c24eca45e47562e354db002fcdb2623ac96af7ced84c5c0613907ad1f513a93ff",
+      "e8aeff88d5b7fd3168f9336c52683e9e831f0436f476c0228d4a9986d17285ea15e6388b44c8fe087d9b11b3775db653da3e052818ef20893ff8aa645b34b228dd3deeaa"
+    ]
+  },
+  "ack_ranges": {
+    "spec": "SSU2 ACK block body encoding descending ranges [500..505], [490..495], [100..102] including gap above 255 split into (255,0)",
+    "ranges": [
+      {
+        "Start": 500,
+        "End": 505
+      },
+      {
+        "Start": 490,
+        "End": 495
+      },
+      {
+        "Start": 100,
+        "End": 102
+      }
+    ],
+    "wire": "000001f9050406ff008403"
+  },
+  "data_packet": {
+    "spec": "SSU2 Data packet (type=6, packetNumber=1) carrying DateTime + ACK + I2NP + Padding blocks under derived AB DataCipher",
+    "destination_id": 1234605616436508552,
+    "packet_number": 1,
+    "flags": 0,
+    "plaintext": "000004677485830c000b000001f9050406ff00840303000b1400000007677485996f6bfe0003000102",
+    "wire": "e34e7d95202b584b7eafa13a3921a5fc3a156a347d6d81175a43777d8e1a6fba56dd38200e4866411144685435866874b8e1c8b457aff786db56ae9a2fba9d51ff66442b169f265a92"
+  },
+  "relay": {
+    "spec": "SSU2 RelayRequest ('RelayRequestData'), RelayIntro, and RelayResponse ('RelayAgreementOK', accept and reject) preimages, Ed25519 signatures, and wire blocks",
+    "alice_ed25519_seed": "15161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f3031323334",
+    "charlie_ed25519_seed": "25262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f4041424344",
+    "alice_hash": "35363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f5051525354",
+    "bob_hash": "55565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f7071727374",
+    "charlie_hash": "75767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f9091929394",
+    "nonce": 305419896,
+    "relay_tag": 48879,
+    "timestamp": 1735689700,
+    "alice_endpoint": "198.51.100.10:12345",
+    "charlie_endpoint": "203.0.113.20:23456",
+    "hole_punch_dest_id": 1311768465173141112,
+    "hole_punch_src_id": 17134975608536410503,
+    "request_preimage": "52656c6179526571756573744461746155565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f9091929394123456780000beef677485e402063039c633640a",
+    "request_signature": "30a301e75f06741c8f9c991df56a206da83a4caa2f39609354b1b65a7637dffc1fc0a66156bb28e29f9368a2034e478fdf5e395c034a6aab89faa240f26ca50d",
+    "request_block_wire": "07005500123456780000beef677485e402063039c633640a30a301e75f06741c8f9c991df56a206da83a4caa2f39609354b1b65a7637dffc1fc0a66156bb28e29f9368a2034e478fdf5e395c034a6aab89faa240f26ca50d",
+    "intro_block_wire": "0900750035363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f5051525354123456780000beef677485e402063039c633640a30a301e75f06741c8f9c991df56a206da83a4caa2f39609354b1b65a7637dffc1fc0a66156bb28e29f9368a2034e478fdf5e395c034a6aab89faa240f26ca50d",
+    "response_accept_token": 72623859790382857,
+    "response_accept_preimage": "52656c617941677265656d656e744f4b55565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737412345678677485e402065ba0cb007114",
+    "response_accept_signature": "93dbbfa133aa32263ad4ee9a24eb0e25b9fb50e5de1d24032164fced21aa0d0e1a39fe51d77239d04f5171e5f4a8eac596a850e8e2562f3c1639f8030dc8a20b",
+    "response_accept_block_wire": "08005a000012345678677485e402065ba0cb00711493dbbfa133aa32263ad4ee9a24eb0e25b9fb50e5de1d24032164fced21aa0d0e1a39fe51d77239d04f5171e5f4a8eac596a850e8e2562f3c1639f8030dc8a20b0102030405060709",
+    "response_reject_code": 64,
+    "response_reject_preimage": "52656c617941677265656d656e744f4b55565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737412345678677485e40200",
+    "response_reject_signature": "12d4601fa77e1b126cb69172791b2069bee420f4a00253a0c783c4975a75211aabdb09aca93a6e2de34f4c33584716fbc8144f8d7167d57bacf20eeb59d51e0e",
+    "response_reject_block_wire": "08004c004012345678677485e4020012d4601fa77e1b126cb69172791b2069bee420f4a00253a0c783c4975a75211aabdb09aca93a6e2de34f4c33584716fbc8144f8d7167d57bacf20eeb59d51e0e"
+  },
+  "peer_test": [
+    {
+      "name": "message1_alice_to_bob",
+      "spec": "PeerTest message 1 ('PeerTestValidate' || bobHash || version || nonce || timestamp || addrSize || port || ip)",
+      "signer_ed25519_seed": "15161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f3031323334",
+      "bob_hash": "55565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f7071727374",
+      "alice_hash": "",
+      "message": 1,
+      "code": 0,
+      "nonce": 2271560481,
+      "timestamp": 1735689710,
+      "endpoint": "198.51.100.10:12345",
+      "has_hash": false,
+      "hash": "",
+      "preimage": "506565725465737456616c696461746555565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f70717273740287654321677485ee063039c633640a",
+      "signature": "180fdb1539719ff214c864ac5c4a240be38df531d34df6a8abc24d05d31a889b16c0b49fdeec795c278c36380b718a5a86f862a7fada5fa0c380d4c80fb4570e",
+      "block_wire": "0a00530100000287654321677485ee063039c633640a180fdb1539719ff214c864ac5c4a240be38df531d34df6a8abc24d05d31a889b16c0b49fdeec795c278c36380b718a5a86f862a7fada5fa0c380d4c80fb4570e",
+      "oos_dest_id": 9756277979052589857,
+      "oos_src_id": 8690466094656961758
+    },
+    {
+      "name": "message3_charlie_to_bob",
+      "spec": "PeerTest message 3 ('PeerTestValidate' || bobHash || aliceHash || version || nonce || timestamp || addrSize || port || ip)",
+      "signer_ed25519_seed": "25262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f4041424344",
+      "bob_hash": "55565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f7071727374",
+      "alice_hash": "35363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f5051525354",
+      "message": 3,
+      "code": 0,
+      "nonce": 2271560481,
+      "timestamp": 1735689711,
+      "endpoint": "203.0.113.20:23456",
+      "has_hash": false,
+      "hash": "",
+      "preimage": "506565725465737456616c696461746555565758595a5b5c5d5e5f606162636465666768696a6b6c6d6e6f707172737435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f50515253540287654321677485ef065ba0cb007114",
+      "signature": "ff3109d6a2beac48c16f62eb71277f5b83b6ea96662d1193dd39a1dcca1175674c8576abe5cda9a474afd065289a604069071a2ed6b0915c9d50cac63cc78b09",
+      "block_wire": "0a00530300000287654321677485ef065ba0cb007114ff3109d6a2beac48c16f62eb71277f5b83b6ea96662d1193dd39a1dcca1175674c8576abe5cda9a474afd065289a604069071a2ed6b0915c9d50cac63cc78b09",
+      "oos_dest_id": 9756277979052589857,
+      "oos_src_id": 8690466094656961758
+    }
+  ]
+}
