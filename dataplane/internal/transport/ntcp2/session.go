@@ -64,6 +64,19 @@ func NewSession(conn net.Conn, send, receive *Direction) *Session {
 
 func (s *Session) Conn() net.Conn { return s.conn }
 
+// Closed reports whether Close has been initiated on this session.
+func (s *Session) Closed() bool {
+	if s == nil {
+		return true
+	}
+	select {
+	case <-s.closeCh:
+		return true
+	default:
+		return false
+	}
+}
+
 // +checklocksexclude:s.writeMu
 func (s *Session) Write(plaintext []byte) error {
 	if s == nil || s.conn == nil {

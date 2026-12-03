@@ -3,11 +3,13 @@ package router
 import (
 	"context"
 	"errors"
+	"io"
 	"net/netip"
 
 	dataplanentcp2 "gosuda.org/ivnp/dataplane/internal/transport/ntcp2"
 	dataplanessu2 "gosuda.org/ivnp/dataplane/internal/transport/ssu2"
 	"gosuda.org/ivnp/foundation"
+	"gosuda.org/ivnp/internal/wire"
 )
 
 var ErrSessionUnavailable = errors.New("router: authenticated session unavailable")
@@ -54,17 +56,28 @@ func (s ntcp2SessionSender) Send(ctx context.Context, message foundation.I2NPMes
 		return ErrSessionUnavailable
 	}
 	err := s.manager.writeI2NPContext(ctx, s.session, message)
-	if shouldRetireNTCP2WriteError(err) {
-		s.manager.retireSession(s.peer, s.session, err)
+	if err != nil {
+		if s.session.Closed() || shouldRetireNTCP2WriteError(err) {
+			s.manager.retireSession(s.peer, s.session, err)
+		}
 	}
 	return err
 }
 
 func shouldRetireNTCP2WriteError(err error) bool {
-	if err == nil || errors.Is(err, dataplanentcp2.ErrFrameTooLarge) {
+	if err == nil {
 		return false
 	}
-	return !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded)
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	if errors.Is(err, dataplanentcp2.ErrFrameTooLarge) || errors.Is(err, foundation.I2NPErrPayloadTooLarge) {
+		return false
+	}
+	if errors.Is(err, io.ErrShortBuffer) || errors.Is(err, wire.ErrShortBuffer) {
+		return false
+	}
+	return true
 }
 
 type ssu2SessionSender struct {

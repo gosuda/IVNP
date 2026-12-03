@@ -1682,21 +1682,23 @@ func (m *NTCP2Manager) retireSession(peer foundation.Hash, session *dataplanentc
 	if m == nil || session == nil {
 		return
 	}
+	removed := false
 	m.mu.Lock()
 	delete(m.drainingSessions, session)
 	if m.sessions[peer] == session {
 		delete(m.sessions, peer)
 		delete(m.sessionsInbound, peer)
 		m.activeSessions.Store(int32(len(m.sessions)))
+		removed = true
 		if m.metrics != nil {
 			m.metrics.IncTransportDisconnections()
 			m.metrics.SetTransportNTCP2Sessions(uint64(len(m.sessions)))
 		}
-		if m.logger != nil {
-			m.logger.Debug("ntcp2 session removed", "peer", routerHashDiagnostic(peer), "error", cause)
-		}
 	}
 	m.mu.Unlock()
+	if removed && m.logger != nil {
+		m.logger.Debug("ntcp2 session removed", "peer", routerHashDiagnostic(peer), "error", cause)
+	}
 	_ = session.Close()
 }
 

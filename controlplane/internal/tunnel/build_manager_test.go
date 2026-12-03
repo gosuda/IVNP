@@ -2080,3 +2080,93 @@ func TestBuildManagerSendFailureDefersAndCoalescesRetry(t *testing.T) {
 		}
 	})
 }
+
+func TestBuildManagerCustomScheduleRetryFireReArmAndCancel(t *testing.T) {
+	now := uint64(1_700_000_000_000)
+	var (
+		mu        sync.Mutex
+		durations []time.Duration
+		callbacks []func()
+		canceled  []int
+		wakes     atomic.Int32
+	)
+	failErr := errors.New("router: authenticated session unavailable")
+	sender := &failingTunnelSender{err: failErr}
+	manager, err := NewBuildManager(BuildManagerConfig{
+		Runtime:      dataplane.TunnelNewRuntime(dataplane.TunnelRuntimeConfig{Sender: sender, Now: func() uint64 { return now }}),
+		Sender:       sender,
+		ReplyKeys:    newBuildReplyRegistry(),
+		Now:          func() uint64 { return now },
+		OnBuildEvent: func() { wakes.Add(1) },
+		Schedule: func(d time.Duration, cb func()) func() {
+			mu.Lock()
+			idx := len(callbacks)
+			durations = append(durations, d)
+			callbacks = append(callbacks, cb)
+			mu.Unlock()
+			return func() {
+				mu.Lock()
+				canceled = append(canceled, idx)
+				mu.Unlock()
+			}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	hopPrivate, err := ecdh.X25519().GenerateKey(&buildCounterReader{state: 29})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hop := ShortBuildHop{Router: foundation.Hash{21}, ReceiveTunnelID: 801}
+	copy(hop.StaticKey[:], hopPrivate.PublicKey().Bytes())
+
+	// Two failures coalesce into one scheduled buildSendRetryDelay callback.
+	for i := range 2 {
+		_, _ = manager.StartOutbound(t.Context(), OutboundBuild{
+			CircuitID: uint32(3100 + i), Hops: []ShortBuildHop{hop},
+			ReplyRouter: foundation.Hash{22}, ReplyTunnelID: 555, ExpiresAt: now + 600_000,
+		})
+	}
+	mu.Lock()
+	if len(callbacks) != 1 || durations[0] != buildSendRetryDelay {
+		mu.Unlock()
+		t.Fatalf("scheduled = %v (%d), want 1 x %v", durations, len(callbacks), buildSendRetryDelay)
+	}
+	firstFire := callbacks[0]
+	mu.Unlock()
+	if wakes.Load() != 0 {
+		t.Fatalf("unexpected synchronous wake count = %d", wakes.Load())
+	}
+
+	// Firing timer 0 wakes owner and allows re-arming timer 1.
+	firstFire()
+	if wakes.Load() != 1 {
+		t.Fatalf("wake count after first fire = %d, want 1", wakes.Load())
+	}
+	_, _ = manager.StartOutbound(t.Context(), OutboundBuild{
+		CircuitID: 3102, Hops: []ShortBuildHop{hop},
+		ReplyRouter: foundation.Hash{22}, ReplyTunnelID: 555, ExpiresAt: now + 600_000,
+	})
+	mu.Lock()
+	if len(callbacks) != 2 {
+		mu.Unlock()
+		t.Fatalf("re-armed callbacks = %d, want 2", len(callbacks))
+	}
+	secondFire := callbacks[1]
+	mu.Unlock()
+
+	// ReleaseSensitive cancels armed timer 1 outside locks; late firing is a no-op.
+	manager.ReleaseSensitive()
+	mu.Lock()
+	gotCanceled := append([]int(nil), canceled...)
+	mu.Unlock()
+	if !slices.Equal(gotCanceled, []int{1}) {
+		t.Fatalf("canceled timers = %v, want [1]", gotCanceled)
+	}
+	secondFire()
+	if wakes.Load() != 1 {
+		t.Fatalf("wake count after post-release fire = %d, want 1", wakes.Load())
+	}
+}

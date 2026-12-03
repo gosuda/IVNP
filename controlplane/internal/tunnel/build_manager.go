@@ -228,8 +228,9 @@ func (r *synchronizedReader) readFull(dst []byte) error {
 	return nil
 }
 
-// BuildScheduleFunc schedules one bounded build-deadline callback and returns
-// an idempotent cancellation function. The callback must not run synchronously.
+// BuildScheduleFunc schedules one bounded build-deadline or retry-backoff
+// callback and returns an idempotent cancellation function. The callback must
+// not run synchronously.
 type BuildScheduleFunc func(time.Duration, func()) func()
 
 // BuildManager creates and processes short-record and compatibility variable
@@ -278,6 +279,8 @@ type BuildManager struct {
 	retryTimer *time.Timer
 	// +checklocks:mu
 	retryCancel func()
+	// +checklocks:mu
+	retryGen uint64
 	// +checklocks:mu
 	retryArmed bool
 	// +checklocks:mu
@@ -615,10 +618,10 @@ func (m *BuildManager) ReleaseSensitive() {
 		m.cancel()
 	}
 	m.lifecycleMu.Lock()
-	defer m.lifecycleMu.Unlock()
 	m.mu.Lock()
 	if m.released {
 		m.mu.Unlock()
+		m.lifecycleMu.Unlock()
 		return
 	}
 	m.released = true
@@ -680,6 +683,7 @@ func (m *BuildManager) ReleaseSensitive() {
 	m.legacyEnabled = false
 	m.random = nil
 	m.mu.Unlock()
+	m.lifecycleMu.Unlock()
 	if retryCancel != nil {
 		retryCancel()
 	}
@@ -2817,13 +2821,15 @@ func (m *BuildManager) scheduleBuildRetry() {
 		return
 	}
 	m.retryArmed = true
+	m.retryGen++
+	gen := m.retryGen
 	if m.schedule != nil {
 		schedule := m.schedule
 		fire := m.retryFire
 		m.mu.Unlock()
 		cancel := schedule(buildSendRetryDelay, fire)
 		m.mu.Lock()
-		if m.released || !m.retryArmed {
+		if m.released || !m.retryArmed || m.retryGen != gen {
 			m.mu.Unlock()
 			if cancel != nil {
 				cancel()
@@ -2842,8 +2848,11 @@ func (m *BuildManager) scheduleBuildRetry() {
 	m.mu.Unlock()
 }
 
+// +checklocksexclude:m.lifecycleMu
 // +checklocksexclude:m.mu
 func (m *BuildManager) handleRetryTimer() {
+	m.lifecycleMu.RLock()
+	defer m.lifecycleMu.RUnlock()
 	m.mu.Lock()
 	if m.released {
 		m.retryArmed = false
