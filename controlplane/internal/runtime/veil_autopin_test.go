@@ -13,6 +13,7 @@ import (
 
 func TestResolveNodeVeilSNIPoliciesMatrix(t *testing.T) {
 	routerHash := foundation.Hash{0x11, 0x22, 0x33, 0x44}
+	nodeSeed := deriveVeilNodeSeed(routerHash, [32]byte{})
 	emptySlots := dataplane.VeilSNISlotBitset{}
 
 	t.Run("both_listening_auto_pin_shares_dual_stack_cohort", func(t *testing.T) {
@@ -24,7 +25,7 @@ func TestResolveNodeVeilSNIPoliciesMatrix(t *testing.T) {
 		if err != nil || !zeroSlots.IsZero() {
 			t.Fatalf("VeilParseSNISlotBitset(\"00\") = (%v, %v), want zero", zeroSlots, err)
 		}
-		vtlsPol, vquicPol, vtlsDis, vquicDis := resolveNodeVeilSNIPolicies(cfg, routerHash, [32]byte{}, zeroSlots, emptySlots, nil)
+		vtlsPol, vquicPol, vtlsDis, vquicDis := resolveNodeVeilSNIPolicies(cfg, nodeSeed, false, zeroSlots, emptySlots, nil)
 		if vtlsDis || vquicDis {
 			t.Fatalf("DisableAutoPin = (%t,%t), want (false,false)", vtlsDis, vquicDis)
 		}
@@ -43,6 +44,15 @@ func TestResolveNodeVeilSNIPoliciesMatrix(t *testing.T) {
 				t.Fatalf("shared auto-pin picked non-dual-stack or non-PQ slot %d: %+v", slot, p)
 			}
 		}
+
+		// A VTLS-only sibling with preferDualStack=true and the same nodeSeed must
+		// select the exact same cohort and fallback origin as the VTLS+VQUIC primary.
+		var vtlsOnlyCfg state.ConfigurationOperating
+		vtlsOnlyCfg.VTLS.Enabled = true
+		siblingPol, _, _, _ := resolveNodeVeilSNIPolicies(vtlsOnlyCfg, nodeSeed, true, emptySlots, emptySlots, nil)
+		if siblingPol.Classes != vtlsPol.Classes || siblingPol.Slots != vtlsPol.Slots || siblingPol.FallbackAddr != vtlsPol.FallbackAddr {
+			t.Fatalf("VTLS-only preferDualStack sibling diverged: got=%+v want=%+v", siblingPol, vtlsPol)
+		}
 	})
 
 	t.Run("explicit_fallback_addr_overrides_pinned_fallback", func(t *testing.T) {
@@ -51,7 +61,7 @@ func TestResolveNodeVeilSNIPoliciesMatrix(t *testing.T) {
 		cfg.VTLS.FallbackAddr = "127.0.0.1:8443"
 		cfg.VQUIC.Enabled = true
 		cfg.VQUIC.FallbackAddr = "127.0.0.1:8444"
-		vtlsPol, vquicPol, _, _ := resolveNodeVeilSNIPolicies(cfg, routerHash, [32]byte{}, emptySlots, emptySlots, nil)
+		vtlsPol, vquicPol, _, _ := resolveNodeVeilSNIPolicies(cfg, nodeSeed, false, emptySlots, emptySlots, nil)
 		if vtlsPol.FallbackAddr != "127.0.0.1:8443" || vquicPol.FallbackAddr != "127.0.0.1:8444" {
 			t.Fatalf("explicit FallbackAddr not preserved: vtls=%q vquic=%q", vtlsPol.FallbackAddr, vquicPol.FallbackAddr)
 		}
@@ -66,28 +76,42 @@ func TestResolveNodeVeilSNIPoliciesMatrix(t *testing.T) {
 		cfg.VTLS.OutboundOnly = true
 		cfg.VQUIC.Enabled = true
 		cfg.VQUIC.OutboundOnly = true
-		vtlsPol, vquicPol, vtlsDis, vquicDis := resolveNodeVeilSNIPolicies(cfg, routerHash, [32]byte{}, emptySlots, emptySlots, nil)
+		vtlsPol, vquicPol, vtlsDis, vquicDis := resolveNodeVeilSNIPolicies(cfg, nodeSeed, false, emptySlots, emptySlots, nil)
 		if !vtlsDis || !vquicDis || !vtlsPol.Slots.IsZero() || !vquicPol.Slots.IsZero() {
 			t.Fatalf("OutboundOnly should disable auto-pin: vtls=(%+v,%t) vquic=(%+v,%t)", vtlsPol, vtlsDis, vquicPol, vquicDis)
 		}
 	})
 
-	t.Run("same_explicit_class_dual_stack_shared_and_tcp_only_warns", func(t *testing.T) {
+	t.Run("same_explicit_class_dual_stack_shared_and_disjoint_or_tcp_only_warns", func(t *testing.T) {
 		var cfg state.ConfigurationOperating
 		cfg.VTLS.Enabled = true
 		cfg.VQUIC.Enabled = true
 		cfg.VTLS.SNIClasses = uint16(dataplane.VeilSNIClassWebAssets)
 		cfg.VQUIC.SNIClasses = uint16(dataplane.VeilSNIClassWebAssets)
-		vtlsPol, vquicPol, _, _ := resolveNodeVeilSNIPolicies(cfg, routerHash, [32]byte{}, emptySlots, emptySlots, nil)
+		vtlsPol, vquicPol, _, _ := resolveNodeVeilSNIPolicies(cfg, nodeSeed, false, emptySlots, emptySlots, nil)
 		if vtlsPol.Classes != dataplane.VeilSNIClassWebAssets || vtlsPol.Slots != vquicPol.Slots || vtlsPol.FallbackAddr != vquicPol.FallbackAddr {
 			t.Fatalf("identical dual-stack class not shared: vtls=%+v vquic=%+v", vtlsPol, vquicPol)
+		}
+
+		// Disjoint DeniedProviders on the same dual-stack class must still pin
+		// both VTLS and VQUIC deterministically with nodeSeed.
+		var disjointCfg state.ConfigurationOperating
+		disjointCfg.VTLS.Enabled = true
+		disjointCfg.VQUIC.Enabled = true
+		disjointCfg.VTLS.SNIClasses = uint16(dataplane.VeilSNIClassWebAssets)
+		disjointCfg.VQUIC.SNIClasses = uint16(dataplane.VeilSNIClassWebAssets)
+		disjointCfg.VTLS.DeniedProviders = uint16(dataplane.VeilSNIProviderCloudflare | dataplane.VeilSNIProviderFastly)
+		disjointCfg.VQUIC.DeniedProviders = uint16(dataplane.VeilSNIProviderGoogle)
+		vtlsDisj, vquicDisj, _, _ := resolveNodeVeilSNIPolicies(disjointCfg, nodeSeed, false, emptySlots, emptySlots, nil)
+		if vtlsDisj.Slots.IsZero() || vquicDisj.Slots.IsZero() {
+			t.Fatalf("disjoint DeniedProviders must still pin both transports with nodeSeed: vtls=%+v vquic=%+v", vtlsDisj, vquicDisj)
 		}
 
 		var logs bytes.Buffer
 		logger := slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelWarn}))
 		cfg.VTLS.SNIClasses = uint16(dataplane.VeilSNIClassUpdateApple)
 		cfg.VQUIC.SNIClasses = uint16(dataplane.VeilSNIClassUpdateApple)
-		vtlsPol, vquicPol, _, _ = resolveNodeVeilSNIPolicies(cfg, routerHash, [32]byte{}, emptySlots, emptySlots, logger)
+		vtlsPol, vquicPol, _, _ = resolveNodeVeilSNIPolicies(cfg, nodeSeed, false, emptySlots, emptySlots, logger)
 		if vtlsPol.Slots.IsZero() || !vquicPol.Slots.IsZero() {
 			t.Fatalf("TCP-only class pin mismatch: vtls=%+v vquic=%+v", vtlsPol, vquicPol)
 		}
@@ -101,7 +125,7 @@ func TestResolveNodeVeilSNIPoliciesMatrix(t *testing.T) {
 		cfg.VTLS.Enabled = true
 		cfg.VQUIC.Enabled = true
 		cfg.VTLS.SNIClasses = uint16(dataplane.VeilSNIClassStandardsNet)
-		vtlsPol, vquicPol, _, _ := resolveNodeVeilSNIPolicies(cfg, routerHash, [32]byte{}, emptySlots, emptySlots, nil)
+		vtlsPol, vquicPol, _, _ := resolveNodeVeilSNIPolicies(cfg, nodeSeed, false, emptySlots, emptySlots, nil)
 		if vtlsPol.Classes != dataplane.VeilSNIClassStandardsNet || vtlsPol.Slots != vquicPol.Slots {
 			t.Fatalf("asymmetric dual-stack class did not unify: vtls=%+v vquic=%+v", vtlsPol, vquicPol)
 		}
@@ -109,7 +133,7 @@ func TestResolveNodeVeilSNIPoliciesMatrix(t *testing.T) {
 		var logs bytes.Buffer
 		logger := slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelWarn}))
 		cfg.VTLS.SNIClasses = uint16(dataplane.VeilSNIClassUpdateApple)
-		vtlsPol, vquicPol, _, _ = resolveNodeVeilSNIPolicies(cfg, routerHash, [32]byte{}, emptySlots, emptySlots, logger)
+		vtlsPol, vquicPol, _, _ = resolveNodeVeilSNIPolicies(cfg, nodeSeed, false, emptySlots, emptySlots, logger)
 		if vtlsPol.Slots.IsZero() || vquicPol.Slots.IsZero() {
 			t.Fatalf("asymmetric fallback pin returned empty slots: vtls=%+v vquic=%+v", vtlsPol, vquicPol)
 		}

@@ -26,7 +26,7 @@ Dedicated-network `RouterInfo` records advertise VTLS and VQUIC contacts using s
 | Field / Option | VTLS (`TransportStyle = "VTLS"`) | VQUIC (`TransportStyle = "VQUIC"`) | Notes |
 | :--- | :--- | :--- | :--- |
 | `caps` | `"4"`, `"6"`, or `"46"` when unpublished; omitted when `host`/`port` set | `"4"`, `"6"`, or `"46"` when unpublished; omitted when `host`/`port` set | Matches IVNP unpublished address-family rules |
-| `dv` | Decimal SNI catalog version (current `"1"`) | Decimal SNI catalog version (current `"1"`) | Append-only DB version for forward-compatible bitset intersection |
+| `dv` | Decimal SNI catalog version (current `"2"`) | Decimal SNI catalog version (current `"2"`) | Append-only DB version for forward-compatible bitset intersection |
 | `host` | IP literal (omitted when unpublished) | IP literal (omitted when unpublished) | Never a hostname; subject to `dialAddressPolicy` |
 | `pk` | 44-char I2P-Base64 of 32-byte X25519 static public key | 44-char I2P-Base64 of 32-byte X25519 static public key | Used for ClientHello ECDH authentication and peer binding |
 | `port` | TCP port (`1..65535`, omitted when unpublished) | UDP port (`1..65535`, omitted when unpublished) | Typically `443` or shared single port with NTCP2/SSU2 |
@@ -36,7 +36,7 @@ Dedicated-network `RouterInfo` records advertise VTLS and VQUIC contacts using s
 | `sni` | Optional comma-separated custom SNI hostnames | Optional comma-separated custom SNI hostnames | Emitted only for operator-supplied custom hostnames; built-in catalog policies encode compactly via `dv`/`sc`/`sb` |
 | `v` | `"1"` (comma-separated supported version list) | `"1"` (comma-separated supported version list) | Exact comma-delimited token `"1"` required |
 
-Unpublished (`OutboundOnly` or unmapped NAT) dedicated-network routers publish `{caps, dv, pk, sb, sc, sid, v}` without `host`/`port` so remote peers can verify the initiator's identity and bind its static key on inbound connections.
+Unpublished listening (unmapped NAT) dedicated-network routers publish `{caps, dv, pk, sb, sc, sid, v}` without `host`/`port` so remote peers can verify the initiator's identity and bind its static key on inbound connections; `OutboundOnly` transports suppress server auto-pinning (`DisableAutoPin = true`), omitting `sb` and `sc` unless explicitly configured.
 
 ---
 

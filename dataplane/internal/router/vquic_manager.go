@@ -2349,13 +2349,11 @@ func (m *VQUICManager) handleLongHeader(pkt []byte, remote netip.AddrPort) {
 			if hasDCID && m.handleInboundFinished(dcidArr, pkt, remote) {
 				return
 			}
-			if m.HasActiveFallbackFlow(remote) {
-				m.forwardFallback(remote, "", pkt)
-			}
+			m.forwardExistingFallback(remote, pkt)
 		}
 	default:
-		if !m.outboundOnly && m.HasActiveFallbackFlow(remote) {
-			m.forwardFallback(remote, "", pkt)
+		if !m.outboundOnly {
+			m.forwardExistingFallback(remote, pkt)
 		}
 	}
 }
@@ -2511,8 +2509,8 @@ func (m *VQUICManager) handleInboundFinished(serverSCID [dataplanevquic.ConnIDLe
 
 func (m *VQUICManager) handleShortHeader(pkt []byte, remote netip.AddrPort, parsed *dataplanevquic.ParsedFrames, dispatch chan<- vquicDispatchItem) {
 	if len(pkt) < 1+4+dataplanevquic.HeaderSampleBytes {
-		if !m.outboundOnly && m.HasActiveFallbackFlow(remote) {
-			m.forwardFallback(remote, "", pkt)
+		if !m.outboundOnly {
+			m.forwardExistingFallback(remote, pkt)
 		}
 		return
 	}
@@ -2546,8 +2544,8 @@ func (m *VQUICManager) handleShortHeader(pkt []byte, remote netip.AddrPort, pars
 			}
 			return
 		}
-		if !m.outboundOnly && m.HasActiveFallbackFlow(remote) {
-			m.forwardFallback(remote, "", pkt)
+		if !m.outboundOnly {
+			m.forwardExistingFallback(remote, pkt)
 		}
 		return
 	}
@@ -3291,6 +3289,30 @@ func (m *VQUICManager) HasActiveFallbackFlow(remote netip.AddrPort) bool {
 		return false
 	}
 	return m.fallback.HasFlow(remote)
+}
+
+// forwardExistingFallback relays follow-up QUIC packets (Handshake, 0-RTT,
+// 1-RTT Short Header) strictly through an already-open fallback slot. Passing
+// an empty target guarantees UDPFallbackProxy.Forward never opens a fresh
+// upstream socket or budget if the slot closed concurrently.
+func (m *VQUICManager) forwardExistingFallback(remote netip.AddrPort, pkt []byte) {
+	if m.fallback == nil || !m.fallback.HasFlow(remote) {
+		return
+	}
+	var ctx context.Context
+	if rt := m.runtimeState.Load(); rt != nil {
+		ctx = rt.ctx
+	} else {
+		m.mu.RLock()
+		ctx = m.ctx
+		m.mu.RUnlock()
+	}
+	if ctx == nil {
+		return
+	}
+	_ = m.fallback.Forward(ctx, remote, "", pkt, func(to netip.AddrPort, resp []byte) {
+		_ = m.writeUDP(to, resp)
+	})
 }
 
 func (m *VQUICManager) forwardFallback(remote netip.AddrPort, sni string, pkt []byte) {

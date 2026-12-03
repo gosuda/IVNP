@@ -132,6 +132,9 @@ func (p *UDPFallbackProxy) Forward(ctx context.Context, source netip.AddrPort, t
 	if !source.IsValid() || len(rawDatagram) == 0 {
 		return nil
 	}
+	if target == "" && p.activeCount.Load() == 0 {
+		return nil
+	}
 	normSource := normalizeFallbackSource(source)
 	slot, err := p.getOrOpenSlot(ctx, normSource, source, target, reply)
 	if err != nil || slot == nil {

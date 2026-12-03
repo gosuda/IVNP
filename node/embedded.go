@@ -2,13 +2,11 @@ package node
 
 import (
 	"context"
-	cryptorand "crypto/rand"
-	"crypto/sha256"
 	"errors"
 	"fmt"
 	"net"
 	"reflect"
-	"slices"
+	"strconv"
 	"sync"
 
 	"gosuda.org/ivnp/controlplane"
@@ -106,16 +104,30 @@ func NewEmbeddedRouterNetworks(ctx context.Context, specs []NetworkSpec, def str
 	effectiveSpecs := prepareSharedPortSpecs(specs)
 	controllers := make([]*controlplane.Controller, len(effectiveSpecs))
 	errs := make([]error, len(effectiveSpecs))
-	startSpec := func(index int, spec *NetworkSpec) {
-		options := spec.Options
-		options.Embedded = true
-		controller, err := controlplane.NewController(spec.Operating, options)
-		if err != nil {
-			errs[index] = fmt.Errorf("node: network %q: %w", spec.Name, err)
-			return
+	if seedErr := seedSharedVeilControllers(effectiveSpecs, controllers, errs); seedErr != nil {
+		for index := range specs {
+			if controllers[index] != nil {
+				router.contexts[specs[index].Name] = controllers[index]
+				router.order = append(router.order, specs[index].Name)
+			}
 		}
-		controllers[index] = controller
-		if err = controller.Start(lifetime); err != nil {
+		stop()
+		return nil, errors.Join(seedErr, router.Close())
+	}
+	startSpec := func(index int, spec *NetworkSpec) {
+		controller := controllers[index]
+		if controller == nil {
+			options := spec.Options
+			options.Embedded = true
+			var err error
+			controller, err = controlplane.NewController(spec.Operating, options)
+			if err != nil {
+				errs[index] = fmt.Errorf("node: network %q: %w", spec.Name, err)
+				return
+			}
+			controllers[index] = controller
+		}
+		if err := controller.Start(lifetime); err != nil {
 			errs[index] = fmt.Errorf("node: network %q: %w", spec.Name, err)
 		}
 	}
@@ -166,8 +178,13 @@ func NewEmbeddedRouterNetworks(ctx context.Context, specs []NetworkSpec, def str
 }
 
 func prepareSharedPortSpecs(specs []NetworkSpec) []NetworkSpec {
-	if len(specs) <= 1 || !specsNeedSharedPortMux(specs) {
+	if len(specs) <= 1 {
 		return specs
+	}
+	out := make([]NetworkSpec, len(specs))
+	copy(out, specs)
+	if !specsNeedSharedPortMux(specs) {
+		return out
 	}
 	type baseMuxPair struct {
 		base dataplane.RouterSocketRuntime
@@ -196,14 +213,11 @@ func prepareSharedPortSpecs(specs []NetworkSpec) []NetworkSpec {
 		}
 		return mux
 	}
-	out := make([]NetworkSpec, len(specs))
-	for i := range specs {
-		out[i] = specs[i]
+	for i := range out {
 		if _, alreadyShared := out[i].Options.SocketRuntime.(dataplane.RouterSharedPortSocketRuntime); !alreadyShared {
 			out[i].Options.SocketRuntime = getMux(out[i].Options.SocketRuntime)
 		}
 	}
-	assignSharedVeilNodeSeeds(out)
 	return out
 }
 
@@ -216,20 +230,28 @@ func specListensVeil(spec *NetworkSpec) bool {
 	return vtlsListening || vquicListening
 }
 
-func assignSharedVeilNodeSeeds(specs []NetworkSpec) {
-	type muxGroup struct {
-		rt      dataplane.RouterSocketRuntime
-		indices []int
-	}
-	var groups []muxGroup
+func specListensVQUIC(spec *NetworkSpec) bool {
+	return spec.Operating.Network.VeilAllowed() && spec.Operating.VQUIC.Enabled && !spec.Operating.VQUIC.OutboundOnly
+}
+
+type sharedVeilMuxGroup struct {
+	rt      dataplane.RouterSharedPortSocketRuntime
+	indices []int
+}
+
+func collectSharedVeilMuxGroups(specs []NetworkSpec) []sharedVeilMuxGroup {
+	var groups []sharedVeilMuxGroup
 	for i := range specs {
 		if !specListensVeil(&specs[i]) {
 			continue
 		}
-		rt := specs[i].Options.SocketRuntime
+		rt, ok := specs[i].Options.SocketRuntime.(dataplane.RouterSharedPortSocketRuntime)
+		if !ok || rt == nil {
+			continue
+		}
 		rtType := reflect.TypeOf(rt)
 		matched := false
-		if rt != nil && rtType.Comparable() {
+		if rtType.Comparable() {
 			for g := range groups {
 				if reflect.TypeOf(groups[g].rt) == rtType && groups[g].rt == rt {
 					groups[g].indices = append(groups[g].indices, i)
@@ -239,40 +261,51 @@ func assignSharedVeilNodeSeeds(specs []NetworkSpec) {
 			}
 		}
 		if !matched {
-			groups = append(groups, muxGroup{rt: rt, indices: []int{i}})
+			groups = append(groups, sharedVeilMuxGroup{rt: rt, indices: []int{i}})
 		}
 	}
-	for _, g := range groups {
+	return groups
+}
+
+// seedSharedVeilControllers ensures that multiple listening Veil networks
+// sharing one SharedPortSocketRuntime derive a single per-node cryptographic
+// VeilNodeSeed (from the canonical primary context's persistent router identity)
+// and share dual-stack cohort selection when any sibling listens on VQUIC.
+func seedSharedVeilControllers(specs []NetworkSpec, controllers []*controlplane.Controller, errs []error) error {
+	for _, g := range collectSharedVeilMuxGroups(specs) {
 		if len(g.indices) < 2 {
 			continue
 		}
-		var sharedSeed [32]byte
+		anyVQUIC := false
+		var explicitSeed [32]byte
+		primaryIdx := g.indices[0]
 		for _, idx := range g.indices {
-			if specs[idx].Options.VeilNodeSeed != ([32]byte{}) {
-				sharedSeed = specs[idx].Options.VeilNodeSeed
-				break
+			if specListensVQUIC(&specs[idx]) {
+				anyVQUIC = true
+			}
+			if explicitSeed == ([32]byte{}) && specs[idx].Options.VeilNodeSeed != ([32]byte{}) {
+				explicitSeed = specs[idx].Options.VeilNodeSeed
+			}
+			if specs[idx].Name < specs[primaryIdx].Name {
+				primaryIdx = idx
 			}
 		}
-		if sharedSeed == ([32]byte{}) {
-			stableKeys := make([]string, 0, len(g.indices))
+		if anyVQUIC {
 			for _, idx := range g.indices {
-				op := &specs[idx].Operating
-				if op.StatePath != "" || op.KeyPath != "" {
-					stableKeys = append(stableKeys, specs[idx].Name+"\x00"+op.StatePath+"\x00"+op.KeyPath)
-				}
+				specs[idx].Options.VeilPreferDualStack = true
 			}
-			if len(stableKeys) > 0 {
-				slices.Sort(stableKeys)
-				h := sha256.New()
-				_, _ = h.Write([]byte("ivnp-veil-shared-node-seed-v2"))
-				for _, k := range stableKeys {
-					_, _ = h.Write([]byte(k))
-					_, _ = h.Write([]byte{0})
-				}
-				h.Sum(sharedSeed[:0])
-			} else {
-				_, _ = cryptorand.Read(sharedSeed[:])
+		}
+		sharedSeed := explicitSeed
+		if sharedSeed == ([32]byte{}) {
+			opts := specs[primaryIdx].Options
+			opts.Embedded = true
+			primaryCtrl, err := controlplane.NewController(specs[primaryIdx].Operating, opts)
+			if err != nil {
+				errs[primaryIdx] = fmt.Errorf("node: network %q: %w", specs[primaryIdx].Name, err)
+				return errs[primaryIdx]
 			}
+			controllers[primaryIdx] = primaryCtrl
+			sharedSeed = primaryCtrl.VeilNodeSeed()
 		}
 		for _, idx := range g.indices {
 			if specs[idx].Options.VeilNodeSeed == ([32]byte{}) {
@@ -280,6 +313,15 @@ func assignSharedVeilNodeSeeds(specs []NetworkSpec) {
 			}
 		}
 	}
+	return nil
+}
+
+func normalizedBindShareKey(ep state.ConfigurationEndpoint) string {
+	host := ep.Host
+	if host == "" || host == "0.0.0.0" || host == "::" {
+		host = "*"
+	}
+	return host + ":" + strconv.Itoa(int(ep.Port))
 }
 
 func specsNeedSharedPortMux(specs []NetworkSpec) bool {
@@ -295,7 +337,7 @@ func specsNeedSharedPortMux(specs []NetworkSpec) bool {
 				return true
 			}
 			if t.Bind.Port != 0 {
-				key := t.Bind.String()
+				key := normalizedBindShareKey(t.Bind)
 				if _, dup := tcpPorts[key]; dup {
 					return true
 				}
@@ -310,7 +352,7 @@ func specsNeedSharedPortMux(specs []NetworkSpec) bool {
 				return true
 			}
 			if t.Bind.Port != 0 {
-				key := t.Bind.String()
+				key := normalizedBindShareKey(t.Bind)
 				if _, dup := udpPorts[key]; dup {
 					return true
 				}

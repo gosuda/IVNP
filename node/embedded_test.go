@@ -365,15 +365,24 @@ func TestPrepareSharedPortSpecsNonComparableSocketRuntime(t *testing.T) {
 	}
 }
 
-func TestAssignSharedVeilNodeSeeds(t *testing.T) {
-	mux := dataplane.RouterNewSharedPortMux(nil)
-	makeVeilSpec := func(name string, netID uint32, statePath string) NetworkSpec {
-		var op state.ConfigurationOperating
+func TestSeedSharedVeilControllersPerNodeEntropyAndMixedDualStack(t *testing.T) {
+	makeVeilSpec := func(name string, netID uint32, withVQUIC bool, mux dataplane.RouterSocketRuntime) NetworkSpec {
+		op := state.ConfigurationDefaultOperating()
+		op.DataDir, op.StateDir, op.StatePath, op.KeyPath = "", "", "", ""
 		op.Network.ID = netID
 		op.Network.Profile = state.ConfigurationNetworkProfileDedicated
+		op.Reseed.Enabled = false
+		op.SAM.Enabled, op.AddressBook.Enabled = false, false
+		op.NTCP2.Enabled = false
+		op.SSU2.Enabled = false
 		op.VTLS.Enabled = true
-		op.VQUIC.Enabled = true
-		op.StatePath = statePath
+		op.VTLS.Bind = state.ConfigurationEndpoint{Host: "127.0.0.1", Port: 0}
+		op.VTLS.Advertised = state.ConfigurationEndpoint{Host: "127.0.0.1", Port: 0}
+		op.VQUIC.Enabled = withVQUIC
+		if withVQUIC {
+			op.VQUIC.Bind = state.ConfigurationEndpoint{Host: "127.0.0.1", Port: 0}
+			op.VQUIC.Advertised = state.ConfigurationEndpoint{Host: "127.0.0.1", Port: 0}
+		}
 		return NetworkSpec{
 			Name:      name,
 			Operating: op,
@@ -381,31 +390,44 @@ func TestAssignSharedVeilNodeSeeds(t *testing.T) {
 		}
 	}
 
-	// Single Veil network + public I2P must leave VeilNodeSeed zero so Controller
-	// derives it deterministically from its persistent RouterHash.
-	var i2pOp state.ConfigurationOperating
-	i2pOp.Network.ID = 2
-	i2pOp.Network.Profile = state.ConfigurationNetworkProfilePublic
-	singleVeil := []NetworkSpec{
-		{Name: "i2p", Operating: i2pOp, Options: controlplane.ControllerOptions{SocketRuntime: mux}},
-		makeVeilSpec("ivnp", 105, "/tmp/a.state"),
-	}
-	assignSharedVeilNodeSeeds(singleVeil)
-	if singleVeil[1].Options.VeilNodeSeed != ([32]byte{}) {
-		t.Fatalf("single Veil spec unexpectedly assigned shared seed: %x", singleVeil[1].Options.VeilNodeSeed)
+	// Pre-injected SharedPortMux without SharePort=true must still unify seeds
+	// and set VeilPreferDualStack across mixed VTLS+VQUIC and VTLS-only siblings.
+	runPair := func() ([32]byte, [32]byte) {
+		mux := dataplane.RouterNewSharedPortMux(nil)
+		specs := []NetworkSpec{
+			makeVeilSpec("ivnp_net", 105, true, mux),
+			makeVeilSpec("ivnp_tcp", 106, false, mux),
+		}
+		effective := prepareSharedPortSpecs(specs)
+		controllers := make([]*controlplane.Controller, len(effective))
+		errs := make([]error, len(effective))
+		if err := seedSharedVeilControllers(effective, controllers, errs); err != nil {
+			t.Fatalf("seedSharedVeilControllers: %v", err)
+		}
+		defer func() {
+			for _, c := range controllers {
+				if c != nil {
+					_ = c.Close()
+				}
+			}
+		}()
+		if !effective[0].Options.VeilPreferDualStack || !effective[1].Options.VeilPreferDualStack {
+			t.Fatalf("VeilPreferDualStack not set on mixed VTLS+VQUIC/VTLS-only shared mux: %t, %t",
+				effective[0].Options.VeilPreferDualStack, effective[1].Options.VeilPreferDualStack)
+		}
+		if effective[0].Options.VeilNodeSeed == ([32]byte{}) || effective[0].Options.VeilNodeSeed != effective[1].Options.VeilNodeSeed {
+			t.Fatalf("shared VeilNodeSeed mismatch: %x vs %x",
+				effective[0].Options.VeilNodeSeed, effective[1].Options.VeilNodeSeed)
+		}
+		return effective[0].Options.VeilNodeSeed, controllers[0].VeilNodeSeed()
 	}
 
-	// Two Veil networks sharing one mux must receive an identical deterministic seed.
-	dualVeil := []NetworkSpec{
-		makeVeilSpec("ivnp_net", 105, "/tmp/a.state"),
-		makeVeilSpec("ivnp_test", 106, "/tmp/b.state"),
+	seedA, primarySeedA := runPair()
+	seedB, _ := runPair()
+	if seedA != primarySeedA {
+		t.Fatalf("shared seed %x != primary controller seed %x", seedA, primarySeedA)
 	}
-	assignSharedVeilNodeSeeds(dualVeil)
-	if dualVeil[0].Options.VeilNodeSeed == ([32]byte{}) {
-		t.Fatal("dual Veil specs did not receive shared VeilNodeSeed")
-	}
-	if dualVeil[0].Options.VeilNodeSeed != dualVeil[1].Options.VeilNodeSeed {
-		t.Fatalf("dual Veil specs received mismatched seeds: %x vs %x",
-			dualVeil[0].Options.VeilNodeSeed, dualVeil[1].Options.VeilNodeSeed)
+	if seedA == seedB {
+		t.Fatalf("two independent routers collided on identical VeilNodeSeed %x", seedA)
 	}
 }

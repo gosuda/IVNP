@@ -809,4 +809,23 @@ func TestVQUICActiveProbeFallbackFollowUpPacketsDirectAndSharedPortMux(t *testin
 
 	t.Run("direct_vquic_manager", func(t *testing.T) { runCase(t, false) })
 	t.Run("shared_port_mux_with_ssu2", func(t *testing.T) { runCase(t, true) })
+
+	// Verify sharedUDPSocket.failRead clears fallbackFlowChecker and rejects late installs.
+	sock := &sharedUDPSocket{
+		protocol: UDPProtocolVQUIC,
+		rx:       make(chan sharedUDPPacket, 1),
+		closeCh:  make(chan struct{}),
+	}
+	sock.setFallbackFlowChecker(func(netip.AddrPort) bool { return true })
+	if sock.fallbackFlowChecker.Load() == nil {
+		t.Fatal("setFallbackFlowChecker did not install checker on open socket")
+	}
+	sock.failRead(io.EOF)
+	if sock.fallbackFlowChecker.Load() != nil {
+		t.Fatal("failRead did not clear fallbackFlowChecker")
+	}
+	sock.setFallbackFlowChecker(func(netip.AddrPort) bool { return true })
+	if sock.fallbackFlowChecker.Load() != nil {
+		t.Fatal("setFallbackFlowChecker installed checker on closed socket")
+	}
 }

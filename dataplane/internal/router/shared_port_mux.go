@@ -1671,6 +1671,9 @@ func (s *sharedUDPSocket) setFallbackFlowChecker(fn func(remote netip.AddrPort) 
 		return
 	}
 	s.fallbackFlowChecker.Store(&fn)
+	if s.closedFlag.Load() {
+		s.fallbackFlowChecker.Store(nil)
+	}
 }
 
 // UnregisterVQUICCID removes cid from this socket's shared UDP binding.
@@ -1791,6 +1794,7 @@ func (s *sharedUDPSocket) failRead(err error) {
 	s.close.Do(func() {
 		s.closedFlag.Store(true)
 		s.directDeliver.Store(nil)
+		s.fallbackFlowChecker.Store(nil)
 		close(s.closeCh)
 		s.closeAndDrainRx()
 		s.wipeSensitive()

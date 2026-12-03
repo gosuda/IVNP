@@ -230,6 +230,11 @@ type ControllerOptions struct {
 	// multiple Veil networks sharing a port). When zero, NewController derives
 	// it deterministically from the router identity hash.
 	VeilNodeSeed [32]byte
+	// VeilPreferDualStack instructs a VTLS-only controller sharing a port with a
+	// VQUIC-listening sibling network to auto-pin from the dual-stack QUIC+TCP
+	// cohort pool so every Veil network on the shared port advertises the same
+	// cohort and fallback origin.
+	VeilPreferDualStack bool
 }
 
 type veilNonStandardPortWarner struct {
@@ -578,6 +583,7 @@ type Controller struct {
 	localInfo      *router.LocalRouterInfo
 	natPublisher   *natMappingPublisher
 	veilPortWarner *veilNonStandardPortWarner
+	veilNodeSeed   [32]byte
 	router         *router.Router
 	registry       *observability.Registry
 	logger         *slog.Logger
@@ -1168,8 +1174,9 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 			return nil, state.ConfigurationErrInvalidOperating
 		}
 	}
+	veilNodeSeed := deriveVeilNodeSeed(bundle.Router.Hash, options.VeilNodeSeed)
 	vtlsExplicitPolicy, vquicExplicitPolicy, vtlsDisableAutoPin, vquicDisableAutoPin := resolveNodeVeilSNIPolicies(
-		cfg, bundle.Router.Hash, options.VeilNodeSeed, vtlsSlots, vquicSlots, logger,
+		cfg, veilNodeSeed, options.VeilPreferDualStack, vtlsSlots, vquicSlots, logger,
 	)
 	veilPortWarner := &veilNonStandardPortWarner{logger: logger}
 	if cfg.VTLS.Enabled && !cfg.VTLS.OutboundOnly {
@@ -1782,7 +1789,7 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 		lockRetryInterval:         lockRetryInterval,
 		embedded:                  options.Embedded,
 		disableClientDestinations: options.DisableClientDestinations,
-		config:                    cfg, store: store, stateLock: stateLock, bundle: bundle, database: database, netdbStore: netdbStore, explorer: explorer, localInfo: localInfo, natPublisher: natPublisher, veilPortWarner: veilPortWarner, router: runtime, registry: registry, logger: logger, clock: clock,
+		config:                    cfg, store: store, stateLock: stateLock, bundle: bundle, database: database, netdbStore: netdbStore, explorer: explorer, localInfo: localInfo, natPublisher: natPublisher, veilPortWarner: veilPortWarner, veilNodeSeed: veilNodeSeed, router: runtime, registry: registry, logger: logger, clock: clock,
 		service: service, tunnels: tunnels, transitConnector: transitConnector, pool: pool, profiles: profiles, tunnelHealth: health, replyKeys: replyKeys, buildManager: buildManager, maintainer: maintainer, requests: requests, destinations: destinations, garlicSessions: garlicSessions, garlicReceiver: garlicReceiver, statusMux: statusMux, publication: publication,
 		destinationFactory: destinationFactory, buildReplies: buildReplies, requestHandlers: requestHandlers, destinationPublishers: destinationPublishers, clientRuntimes: clientRuntimes,
 		responderStore:         responderStore,
@@ -3101,6 +3108,16 @@ func (d *Controller) Registry() *observability.Registry {
 	return d.registry
 }
 
+// VeilNodeSeed returns the deterministic 32-byte public seed used to auto-pin
+// coherent Veil SNI cohorts on this controller (derived from its persistent
+// router identity hash unless overridden via ControllerOptions.VeilNodeSeed).
+func (d *Controller) VeilNodeSeed() [32]byte {
+	if d == nil {
+		return [32]byte{}
+	}
+	return d.veilNodeSeed
+}
+
 // UseDedicatedStreamingProfile reports whether this controller's network uses
 // the high-throughput dedicated streaming profile.
 func (d *Controller) UseDedicatedStreamingProfile() bool {
@@ -3190,9 +3207,7 @@ func (d *Controller) UpdateAdvertisedAddrs(ctx context.Context, addrs []dataplan
 		if port == 0 {
 			return fmt.Errorf("%w: unresolved port for %q", ErrInvalidAdvertisedAddr, entry.Transport)
 		}
-		style := entry.Transport.RouterStyle()
-		updates[style] = netip.AddrPortFrom(ip, port)
-		d.veilPortWarner.warnIfNon443(style, port)
+		updates[entry.Transport.RouterStyle()] = netip.AddrPortFrom(ip, port)
 	}
 
 	var changed bool
@@ -3204,6 +3219,9 @@ func (d *Controller) UpdateAdvertisedAddrs(ctx context.Context, addrs []dataplan
 	}
 	if err != nil {
 		return err
+	}
+	for style, addr := range updates {
+		d.veilPortWarner.warnIfNon443(style, addr.Port())
 	}
 	if changed && !cfg.Router.DisableRouterInfoPublish && d.publicationWake != nil {
 		select {
@@ -4494,7 +4512,8 @@ func resolveDualVeilSNIPolicies(
 		if logger != nil {
 			logger.Warn("configured VTLS/VQUIC SNI classes have no shared QUIC+TCP cohort; pinning transports independently", "classes", classes.FormatHex())
 		}
-		return pinSingleVeilTransport(cfg.VTLS, vtlsSlots, dataplane.VeilTransportVTLS, nodeSeed), dataplane.VeilSNIServerPolicy{}
+		return pinSingleVeilTransport(cfg.VTLS, vtlsSlots, dataplane.VeilTransportVTLS, nodeSeed),
+			pinSingleVeilTransport(cfg.VQUIC, vquicSlots, dataplane.VeilTransportVQUIC, nodeSeed)
 	}
 	if vtlsAuto {
 		return resolveAsymmetricVeilSNIPolicies(cfg.VTLS, cfg.VQUIC, vquicSlots, dataplane.VeilTransportVTLS, dataplane.VeilTransportVQUIC, nodeSeed, logger)
@@ -4509,8 +4528,8 @@ func resolveDualVeilSNIPolicies(
 
 func resolveNodeVeilSNIPolicies(
 	cfg state.ConfigurationOperating,
-	routerHash foundation.Hash,
-	explicitNodeSeed [32]byte,
+	nodeSeed [32]byte,
+	preferDualStack bool,
 	vtlsSlots dataplane.VeilSNISlotBitset,
 	vquicSlots dataplane.VeilSNISlotBitset,
 	logger *slog.Logger,
@@ -4522,13 +4541,17 @@ func resolveNodeVeilSNIPolicies(
 	if !vtlsListening && !vquicListening {
 		return vtlsPolicy, vquicPolicy, vtlsDisableAutoPin, vquicDisableAutoPin
 	}
-	nodeSeed := deriveVeilNodeSeed(routerHash, explicitNodeSeed)
 	if vtlsListening && vquicListening {
 		vtlsPolicy, vquicPolicy = resolveDualVeilSNIPolicies(cfg, nodeSeed, vtlsSlots, vquicSlots, logger)
 		return vtlsPolicy, vquicPolicy, vtlsDisableAutoPin, vquicDisableAutoPin
 	}
 	if vtlsListening {
-		vtlsPolicy = pinSingleVeilTransport(cfg.VTLS, vtlsSlots, dataplane.VeilTransportVTLS, nodeSeed)
+		if preferDualStack {
+			vtlsPolicy = pinSingleVeilTransport(cfg.VTLS, vtlsSlots, dataplane.VeilTransportVQUIC, nodeSeed)
+		}
+		if vtlsPolicy.Slots.IsZero() {
+			vtlsPolicy = pinSingleVeilTransport(cfg.VTLS, vtlsSlots, dataplane.VeilTransportVTLS, nodeSeed)
+		}
 	}
 	if vquicListening {
 		vquicPolicy = pinSingleVeilTransport(cfg.VQUIC, vquicSlots, dataplane.VeilTransportVQUIC, nodeSeed)
