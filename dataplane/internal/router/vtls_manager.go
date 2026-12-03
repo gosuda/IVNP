@@ -715,8 +715,9 @@ func (m *VTLSManager) acceptOne(conn net.Conn) {
 	if !m.installContext(context.Background(), peerInfo.Hash(), session, true) {
 		return
 	}
+	m.recordHandshakeGroup(session.NegotiatedGroup())
 	if m.logger != nil {
-		m.logger.Info("authenticated vtls session established", "transport", "VTLS", "peer", routerHashDiagnostic(peerInfo.Hash()), "direction", "inbound")
+		m.logger.Info("authenticated vtls session established", "transport", "VTLS", "peer", routerHashDiagnostic(peerInfo.Hash()), "direction", "inbound", "group", veil.KeyShareGroupName(session.NegotiatedGroup()))
 	}
 }
 
@@ -824,10 +825,23 @@ func (m *VTLSManager) openOutbound(ctx context.Context, peer foundation.Hash) er
 		}
 		return ErrVTLSSession
 	}
+	m.recordHandshakeGroup(session.NegotiatedGroup())
 	if m.logger != nil {
-		m.logger.Info("authenticated vtls session established", "transport", "VTLS", "peer", routerHashDiagnostic(peer), "direction", "outbound", "sni", picked.Host)
+		m.logger.Info("authenticated vtls session established", "transport", "VTLS", "peer", routerHashDiagnostic(peer), "direction", "outbound", "sni", picked.Host, "group", veil.KeyShareGroupName(session.NegotiatedGroup()))
 	}
 	return nil
+}
+
+func (m *VTLSManager) recordHandshakeGroup(group uint16) {
+	if m.metrics == nil {
+		return
+	}
+	switch group {
+	case veil.GroupX25519MLKEM768:
+		m.metrics.IncTransportVTLSHandshakeX25519MLKEM768()
+	case veil.GroupX25519:
+		m.metrics.IncTransportVTLSHandshakeX25519()
+	}
 }
 
 // +checklocksexclude:m.mu

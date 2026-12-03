@@ -4345,6 +4345,9 @@ func buildVeilPublishedAddress(style string, cost uint8, transport state.Configu
 		{Key: "pk", Value: foundation.EncodeI2PBase64(private.PublicKey().Bytes())},
 		{Key: "v", Value: "1"},
 	}
+	if style == "VTLS" {
+		options = append(options, router.MappingOption{Key: "pq", Value: "1"})
+	}
 	if sid != ([dataplane.VeilShortIDSize]byte{}) {
 		options = append(options, router.MappingOption{Key: "sid", Value: dataplane.VeilFormatShortID(sid)})
 	}

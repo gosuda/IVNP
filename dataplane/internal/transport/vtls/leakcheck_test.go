@@ -163,7 +163,7 @@ func TestLeakCheckSessionCloseWhileFramesQueued(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	cli, err := newSession(conn, veil.CipherSuiteAES128GCM, secretA, secretB)
+	cli, err := newSession(conn, veil.CipherSuiteAES128GCM, veil.GroupX25519, secretA, secretB)
 	if err != nil {
 		_ = p1.Close()
 		_ = p2.Close()

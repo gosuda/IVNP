@@ -18,6 +18,7 @@ import (
 	"gosuda.org/ivnp/dataplane/internal/transport/veil"
 	dataplanevquic "gosuda.org/ivnp/dataplane/internal/transport/vquic"
 	"gosuda.org/ivnp/foundation"
+	"gosuda.org/ivnp/observability"
 )
 
 type veilTestLocal struct {
@@ -248,8 +249,11 @@ func TestVTLSManagerBidirectionalI2NPAndActiveProbeFallback(t *testing.T) {
 	gotAtA := make(chan foundation.I2NPMessage, 4)
 	gotAtB := make(chan foundation.I2NPMessage, 4)
 
+	metricsA := observability.NewRegistry()
+	metricsB := observability.NewRegistry()
 	mgrA, err := NewVTLSManager(VTLSManagerConfig{
 		Peers:         peersA,
+		Metrics:       metricsA,
 		StaticPrivate: keyA.Bytes(),
 		ShortID:       shortID,
 		NetworkID:     netID,
@@ -260,6 +264,7 @@ func TestVTLSManagerBidirectionalI2NPAndActiveProbeFallback(t *testing.T) {
 	}
 	mgrB, err := NewVTLSManager(VTLSManagerConfig{
 		Peers:         peersB,
+		Metrics:       metricsB,
 		StaticPrivate: keyB.Bytes(),
 		ShortID:       shortID,
 		NetworkID:     netID,
@@ -295,6 +300,10 @@ func TestVTLSManagerBidirectionalI2NPAndActiveProbeFallback(t *testing.T) {
 	if err := mgrA.EnsureSession(ctx, localB.Hash()); err != nil {
 		t.Fatalf("VTLS EnsureSession A->B: %v", err)
 	}
+	snapA := metricsA.Snapshot().Transport
+	if snapA.VTLSHandshakeX25519MLKEM768 != 1 || snapA.VTLSHandshakeX25519 != 0 {
+		t.Fatalf("mgrA VTLS handshake metrics = (pq=%d, x25519=%d), want (1, 0)", snapA.VTLSHandshakeX25519MLKEM768, snapA.VTLSHandshakeX25519)
+	}
 	bigPayload := bytes.Repeat([]byte("vtls-payload-"), 1800) // ~23 KiB (multi-record TLS 1.3 chunking)
 	exp := uint64(time.Now().Add(time.Minute).UnixMilli())
 	if err := mgrA.Send(ctx, localB.Hash(), foundation.I2NPMessage{
@@ -310,6 +319,10 @@ func TestVTLSManagerBidirectionalI2NPAndActiveProbeFallback(t *testing.T) {
 		}
 	case <-ctx.Done():
 		t.Fatal("timed out waiting for VTLS message at B")
+	}
+	snapB := metricsB.Snapshot().Transport
+	if snapB.VTLSHandshakeX25519MLKEM768 != 1 || snapB.VTLSHandshakeX25519 != 0 {
+		t.Fatalf("mgrB VTLS handshake metrics = (pq=%d, x25519=%d), want (1, 0)", snapB.VTLSHandshakeX25519MLKEM768, snapB.VTLSHandshakeX25519)
 	}
 
 	// Reply B->A over the same established session.
