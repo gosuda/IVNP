@@ -24,6 +24,7 @@ const (
 	defaultOutproxyWarmupInterval = 5 * time.Minute
 	defaultOutproxyWarmupRetry    = 30 * time.Second
 	defaultOutproxyWarmupTimeout  = 30 * time.Second
+	maxHTTPCloseTeardownTimeout   = 2 * time.Second
 	maxHTTPOutproxies             = 16
 	i2pHTTPUserAgent              = "MYOB/6.66 (AN/ON)"
 	outproxyHTTPUserAgent         = "Mozilla/5.0 (Windows NT 10.0; rv:128.0) Gecko/20100101 Firefox/128.0"
@@ -242,6 +243,7 @@ func (p *HTTPProxy) forwardDirectRequest(w http.ResponseWriter, request *http.Re
 		return
 	}
 	defer outbound.Close()
+	defer p.capOutboundCloseDeadline(outbound)
 	stop := context.AfterFunc(p.server.runningContext(), func() { _ = outbound.Close() })
 	defer stop()
 
@@ -259,6 +261,7 @@ func (p *HTTPProxy) forwardOutproxyRequest(w http.ResponseWriter, request *http.
 		return
 	}
 	defer outbound.Close()
+	defer p.capOutboundCloseDeadline(outbound)
 	stop := context.AfterFunc(p.server.runningContext(), func() { _ = outbound.Close() })
 	defer stop()
 	p.exchangeHTTP(w, request, outbound, true)
@@ -271,6 +274,7 @@ func (p *HTTPProxy) forwardOutproxyConnect(w http.ResponseWriter, request *http.
 		return
 	}
 	defer outbound.Close()
+	defer p.capOutboundCloseDeadline(outbound)
 	stop := context.AfterFunc(p.server.runningContext(), func() { _ = outbound.Close() })
 	defer stop()
 	if err = outbound.SetDeadline(time.Now().Add(p.config.ReadTimeout)); err != nil {
@@ -348,6 +352,9 @@ func (p *HTTPProxy) relayDirectConnect(w http.ResponseWriter, request *http.Requ
 }
 
 func (p *HTTPProxy) exchangeHTTP(w http.ResponseWriter, request *http.Request, outbound net.Conn, outproxy bool) {
+	// Bound teardown Close() on exit so a peer that already disappeared cannot
+	// hold this proxy handler goroutine for the full ReadTimeout.
+	defer p.capOutboundCloseDeadline(outbound)
 	request.Close = true
 	removeHopByHopHeaders(request.Header)
 	request.Header.Del("Proxy-Authorization")
@@ -384,6 +391,10 @@ func (p *HTTPProxy) exchangeHTTP(w http.ResponseWriter, request *http.Request, o
 	writeHTTPResponse(w, response)
 }
 
+func (p *HTTPProxy) capOutboundCloseDeadline(outbound net.Conn) {
+	_ = outbound.SetWriteDeadline(time.Now().Add(min(p.config.ReadTimeout, maxHTTPCloseTeardownTimeout)))
+}
+
 func writeHTTPResponse(w http.ResponseWriter, response *http.Response) {
 	removeHopByHopHeaders(response.Header)
 	dst := w.Header()
@@ -393,6 +404,9 @@ func writeHTTPResponse(w http.ResponseWriter, response *http.Response) {
 	dst.Set("Connection", "close")
 	w.WriteHeader(response.StatusCode)
 	_, _ = io.Copy(w, response.Body)
+	if flusher, ok := w.(http.Flusher); ok {
+		flusher.Flush()
+	}
 }
 
 func (p *HTTPProxy) dialOutproxy(parent context.Context) (net.Conn, error) {
@@ -597,4 +611,7 @@ func rejectHTTP(w http.ResponseWriter, request *http.Request, message string, st
 	request.Close = true
 	w.Header().Set("Connection", "close")
 	http.Error(w, message, status)
+	if flusher, ok := w.(http.Flusher); ok {
+		flusher.Flush()
+	}
 }

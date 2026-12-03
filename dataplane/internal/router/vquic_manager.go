@@ -2593,8 +2593,9 @@ func (m *VQUICManager) handleInboundFinished(serverSCID [dataplanevquic.ConnIDLe
 		// Unauthenticated or corrupted Handshake packet carrying cleartext ServerSCID:
 		// restore pending handshake + cached serverFlight if still valid so an off-path
 		// or on-path spoofed packet cannot kill the handshake or force fallback leakage.
+		retryNowNano := m.nowNano()
 		m.mu.Lock()
-		restored := !m.closed && m.nowNano() <= pending.expiresAtNano && len(m.inboundBySCID) < m.maxPending
+		restored := !m.closed && retryNowNano <= pending.expiresAtNano && len(m.inboundBySCID) < m.maxPending
 		if restored {
 			m.inboundBySCID[serverSCID] = pending
 			m.inboundPendingCount.Store(int32(len(m.inboundBySCID)))

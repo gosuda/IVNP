@@ -1416,3 +1416,109 @@ func BenchmarkSOCKS5HandshakeInvalidCommand(b *testing.B) {
 		proxy.serveConnection(conn)
 	}
 }
+
+type blockingCloseConn struct {
+	net.Conn
+	closeEntered chan struct{}
+	releaseClose chan struct{}
+	closeOnce    sync.Once
+	mu           sync.Mutex
+	lastWriteDL  time.Time
+}
+
+func (c *blockingCloseConn) SetWriteDeadline(t time.Time) error {
+	c.mu.Lock()
+	c.lastWriteDL = t
+	c.mu.Unlock()
+	return c.Conn.SetWriteDeadline(t)
+}
+
+func (c *blockingCloseConn) Close() error {
+	c.closeOnce.Do(func() {
+		close(c.closeEntered)
+		<-c.releaseClose
+	})
+	return c.Conn.Close()
+}
+
+func TestHTTPProxyFlushesResponseBeforeBlockingOutboundClose(t *testing.T) {
+	closeEntered := make(chan struct{})
+	releaseClose := make(chan struct{})
+	var wrapped *blockingCloseConn
+	network := &testNetwork{dial: func(context.Context, string) (net.Conn, error) {
+		clientEnd, serverEnd := net.Pipe()
+		go func() {
+			defer serverEnd.Close()
+			req, err := http.ReadRequest(bufio.NewReader(serverEnd))
+			if err != nil {
+				return
+			}
+			_, _ = io.Copy(io.Discard, req.Body)
+			_ = req.Body.Close()
+			_, _ = io.WriteString(serverEnd, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 7\r\nConnection: close\r\n\r\nflushed")
+		}()
+		wrapped = &blockingCloseConn{
+			Conn:         clientEnd,
+			closeEntered: closeEntered,
+			releaseClose: releaseClose,
+		}
+		return wrapped, nil
+	}}
+
+	proxy, err := NewHTTPProxy(HTTPProxyConfig{
+		Network:       network,
+		ListenAddress: "127.0.0.1:0",
+		ReadTimeout:   30 * time.Second,
+		Outproxies:    []string{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = proxy.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		select {
+		case <-releaseClose:
+		default:
+			close(releaseClose)
+		}
+		_ = proxy.Close()
+		_ = proxy.Wait()
+	})
+
+	conn, err := net.Dial("tcp", proxy.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := io.WriteString(conn, "GET http://"+testB32+"/test HTTP/1.1\r\nHost: "+testB32+"\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+
+	// The complete HTTP response must arrive BEFORE outbound.Close() unblocks!
+	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil {
+		t.Fatalf("ReadResponse while outbound.Close() blocked: %v", err)
+	}
+	body, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if err != nil || resp.StatusCode != http.StatusOK || string(body) != "flushed" {
+		t.Fatalf("proxy response = %d %q err=%v, want 200 flushed", resp.StatusCode, string(body), err)
+	}
+
+	// Verify outbound.Close() was reached and had a bounded write deadline <= maxHTTPCloseTeardownTimeout.
+	select {
+	case <-closeEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("outbound.Close() was not entered")
+	}
+	wrapped.mu.Lock()
+	dl := wrapped.lastWriteDL
+	wrapped.mu.Unlock()
+	if dl.IsZero() || time.Until(dl) > maxHTTPCloseTeardownTimeout+time.Second {
+		t.Fatalf("teardown write deadline = %v (until=%v), want bounded <= %v", dl, time.Until(dl), maxHTTPCloseTeardownTimeout)
+	}
+	close(releaseClose)
+}
