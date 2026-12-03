@@ -246,7 +246,7 @@ func (s *LocalEncryptedLeaseSet) MarshalTo(dst []byte, nowMillis uint64) (writte
 		clear(authCookie[:])
 		clear(innerBuffer)
 		clear(innerPlaintext)
-		clear(layer1)
+		clear(layer1[:cap(layer1)])
 		clear(innerInput)
 		clear(innerCiphertext)
 		clear(outerInput)
@@ -277,8 +277,10 @@ func (s *LocalEncryptedLeaseSet) MarshalTo(dst []byte, nowMillis uint64) (writte
 	if err != nil {
 		return 0, err
 	}
+	innerCipherLen := 32 + len(innerPlaintext)
 	if len(s.dhClients) == 0 && len(s.pskClients) == 0 {
-		layer1 = []byte{elsAuthNone}
+		layer1 = make([]byte, 1, 1+innerCipherLen)
+		layer1[0] = elsAuthNone
 	} else {
 		if _, err = io.ReadFull(s.random, authCookie[:]); err != nil {
 			return 0, err
@@ -288,7 +290,8 @@ func (s *LocalEncryptedLeaseSet) MarshalTo(dst []byte, nowMillis uint64) (writte
 			if dhErr != nil {
 				return 0, dhErr
 			}
-			layer1 = make([]byte, 1+32+2+40*len(s.dhClients))
+			headerLen := 1 + 32 + 2 + 40*len(s.dhClients)
+			layer1 = make([]byte, headerLen, headerLen+innerCipherLen)
 			layer1[0] = elsAuthDH
 			dhPublic := privateDH.PublicKey().Bytes()
 			copy(layer1[1:33], dhPublic)
@@ -329,7 +332,8 @@ func (s *LocalEncryptedLeaseSet) MarshalTo(dst []byte, nowMillis uint64) (writte
 				off += 40
 			}
 		} else {
-			layer1 = make([]byte, 1+32+2+40*len(s.pskClients))
+			headerLen := 1 + 32 + 2 + 40*len(s.pskClients)
+			layer1 = make([]byte, headerLen, headerLen+innerCipherLen)
 			layer1[0] = elsAuthPSK
 			if _, err = io.ReadFull(s.random, layer1[1:33]); err != nil {
 				return 0, err

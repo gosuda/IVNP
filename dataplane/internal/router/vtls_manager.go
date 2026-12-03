@@ -154,7 +154,10 @@ func NewVTLSManager(config VTLSManagerConfig) (*VTLSManager, error) {
 	if err != nil {
 		return nil, ErrVTLSManagerConfig
 	}
-	if config.IdleTimeout < 0 || config.Keepalive < 0 {
+	if config.HandshakeTimeout < 0 || config.MaxClockSkew < 0 || config.IdleTimeout < 0 || config.Keepalive < 0 {
+		return nil, ErrVTLSManagerConfig
+	}
+	if config.MaxSessions < 0 || config.MaxPending < 0 {
 		return nil, ErrVTLSManagerConfig
 	}
 	policy := resolveManagerSNIPolicy(
@@ -764,9 +767,10 @@ func (m *VTLSManager) openOutbound(ctx context.Context, peer foundation.Hash) er
 	stopClose := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stopClose()
 	keep := false
+	closeConn := conn
 	defer func() {
 		if !keep {
-			_ = conn.Close()
+			_ = closeConn.Close()
 		}
 	}()
 
@@ -780,6 +784,7 @@ func (m *VTLSManager) openOutbound(ctx context.Context, peer foundation.Hash) er
 		Now:           now,
 	})
 	wrapped := m.establishedConn(conn)
+	closeConn = wrapped
 	session, serverRIBytes, err := dataplanevtls.ClientHandshake(ctx, wrapped, dataplanevtls.ClientConfig{
 		ServerStaticPublic: remote.static[:],
 		NetworkID:          m.networkID,

@@ -1645,7 +1645,7 @@ func writeNTCP2I2NP(session *dataplanentcp2.Session, message foundation.I2NPMess
 	return writeNTCP2I2NPContext(context.Background(), session, message)
 }
 
-func writeNTCP2I2NPContext(ctx context.Context, session *dataplanentcp2.Session, message foundation.I2NPMessage) error {
+func writeNTCP2I2NPContext(ctx context.Context, session *dataplanentcp2.Session, message foundation.I2NPMessage) (err error) {
 	if len(message.Payload) > foundation.I2NPI2PDMaxPayload {
 		return foundation.I2NPErrPayloadTooLarge
 	}
@@ -1655,7 +1655,13 @@ func writeNTCP2I2NPContext(ctx context.Context, session *dataplanentcp2.Session,
 	if !ok {
 		return foundation.I2NPErrPayloadTooLarge
 	}
-	defer lease.Release()
+	defer func() {
+		if err != nil {
+			lease.ReleaseSensitive()
+			return
+		}
+		lease.Release()
+	}()
 	buf, ok := lease.Bytes(wireLen)
 	if !ok {
 		return io.ErrShortBuffer
@@ -1663,7 +1669,7 @@ func writeNTCP2I2NPContext(ctx context.Context, session *dataplanentcp2.Session,
 	plaintext := buf[dataplanentcp2.FrameLengthLen : dataplanentcp2.FrameLengthLen+plaintextLen]
 	plaintext[0] = dataplanentcp2.BlockI2NP
 	binary.BigEndian.PutUint16(plaintext[1:3], uint16(plaintextLen-dataplanentcp2.BlockHeaderLen))
-	if err := marshalNTCP2I2NPTo(plaintext[dataplanentcp2.BlockHeaderLen:], message); err != nil {
+	if err = marshalNTCP2I2NPTo(plaintext[dataplanentcp2.BlockHeaderLen:], message); err != nil {
 		return err
 	}
 	if ctx == nil || ctx.Done() == nil {

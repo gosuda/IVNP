@@ -3803,6 +3803,7 @@ func (s muxRequestSender) Send(ctx context.Context, peer netdb.RouterRef, messag
 		}
 		replyTag, registered = replyKey.Tag, true
 		payload := make([]byte, len(message.Payload)+32+1+8)
+		defer clear(payload)
 		copy(payload, message.Payload)
 		payload[64] |= 1 << 4
 		copy(payload[len(message.Payload):], replyKey.Key[:])

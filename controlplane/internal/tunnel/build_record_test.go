@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/ecdh"
 	"crypto/hkdf"
+	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/binary"
 	"testing"
@@ -327,6 +328,24 @@ func BenchmarkShortBuildRequestDecrypt(b *testing.B) {
 	for b.Loop() {
 		if _, _, err = DecryptShortBuildRequest(dst, record, local, privateBytes); err != nil {
 			b.Fatal(err)
+		}
+	}
+}
+
+func TestShortBuildHMACBytesLargeInputMatchesStdlib(t *testing.T) {
+	var key [32]byte
+	for i := range key {
+		key[i] = byte(i + 1)
+	}
+	for _, n := range []int{0, 1, 32, 64, 65, 128, 257} {
+		data := bytes.Repeat([]byte{byte(n ^ 0x5a)}, n)
+		got := shortBuildHMACBytes(key, data)
+		mac := hmac.New(sha256.New, key[:])
+		_, _ = mac.Write(data)
+		var want [32]byte
+		copy(want[:], mac.Sum(nil))
+		if got != want {
+			t.Fatalf("shortBuildHMACBytes(len=%d) = %x, want %x", n, got, want)
 		}
 	}
 }

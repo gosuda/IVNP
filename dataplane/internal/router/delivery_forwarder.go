@@ -55,7 +55,7 @@ func (f *DeliveryForwarder) ForwardTunnel(target foundation.Hash, tunnelID uint3
 	if !ok {
 		return foundation.I2NPErrPayloadTooLarge
 	}
-	defer buffer.Release()
+	defer buffer.ReleaseSensitive()
 	frame, ok := buffer.Append(length)
 	if !ok {
 		return foundation.I2NPErrPayloadTooLarge

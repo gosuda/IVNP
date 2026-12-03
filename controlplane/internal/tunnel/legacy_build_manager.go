@@ -84,7 +84,31 @@ func (m *BuildManager) StartVariableOutbound(ctx context.Context, build Variable
 			nextRouter, nextTunnel = build.Hops[index+1].Router, build.Hops[index+1].ReceiveTunnelID
 		}
 		request := VariableBuildRequest{ReceiveTunnelID: hop.ReceiveTunnelID, NextTunnelID: nextTunnel, NextRouter: nextRouter, Endpoint: index+1 == len(build.Hops), RequestHours: uint32(now / 3_600_000), RequestMinutes: uint32(now / 60_000), LifetimeSeconds: legacyBuildLifetimeSeconds, NextMessageID: ids[index+1]}
-		if err = fillVariableRequest(payload[1+int(positions[index])*VariableBuildRecordSize:1+(int(positions[index])+1)*VariableBuildRecordSize], hop, request, m.local, m.random, &keys[index]); err != nil {
+		if hop.Kind == VariableBuildElGamal {
+			if _, err = io.ReadFull(m.random, request.LayerKey[:]); err == nil {
+				_, err = io.ReadFull(m.random, request.IVKey[:])
+			}
+			if err == nil {
+				_, err = io.ReadFull(m.random, request.ReplyKey[:])
+			}
+			if err == nil {
+				_, err = io.ReadFull(m.random, request.ReplyIV[:])
+			}
+			if err != nil {
+				clear(request.LayerKey[:])
+				clear(request.IVKey[:])
+				clear(request.ReplyKey[:])
+				clear(request.ReplyIV[:])
+				clearVariableBuildKeys(keys)
+				return 0, err
+			}
+		}
+		err = fillVariableRequest(payload[1+int(positions[index])*VariableBuildRecordSize:1+(int(positions[index])+1)*VariableBuildRecordSize], hop, request, m.local, m.random, &keys[index])
+		clear(request.LayerKey[:])
+		clear(request.IVKey[:])
+		clear(request.ReplyKey[:])
+		clear(request.ReplyIV[:])
+		if err != nil {
 			clearVariableBuildKeys(keys)
 			return 0, err
 		}
@@ -197,6 +221,7 @@ func (m *BuildManager) handleVariableTransit(ctx context.Context, source BuildSo
 	var staticPrivate []byte
 	if m.staticPrivateKey != nil {
 		staticPrivate = m.staticPrivateKey.Bytes()
+		defer clear(staticPrivate)
 	}
 	var plaintext [LongBuildRequestPlainSize]byte
 	// accept=false seals this router's slot with reply code 30 (rejected) and

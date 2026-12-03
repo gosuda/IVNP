@@ -359,6 +359,7 @@ func (r *GarlicReceiver) HandleGarlicFrom(source I2NPSource, message foundation.
 		var tag [8]byte
 		copy(tag[:], outer.Encrypted[:8])
 		if key, found := r.replyKeys.ConsumeGarlicReplyKey(tag, now); found {
+			defer clear(key.Key[:])
 			if r.logger != nil {
 				r.logger.Info("tunnel build reply stage", "stage", "creator_key_matched", "garlic_id", message.Header.ID)
 			}

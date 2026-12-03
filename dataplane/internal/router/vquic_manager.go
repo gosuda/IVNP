@@ -479,6 +479,14 @@ func (s *vquicSession) hasPendingTXLocked() bool {
 }
 
 // +checklocks:s.mu
+func (s *vquicSession) nextPendingFrameLenLocked(isPriority bool) int {
+	if isPriority {
+		return s.priorityFrames[s.priorityHead].n
+	}
+	return s.pendingFrames[s.pendingHead].n
+}
+
+// +checklocks:s.mu
 func (s *vquicSession) bulkQueueLimitsLocked() (maxBytes, maxFrames int) {
 	maxBytes = min(max(s.cwnd*2, 128<<10), 2<<20)
 	maxBytes = min(maxBytes, vquicMaxPendingBytes)
@@ -765,7 +773,10 @@ func NewVQUICManager(config VQUICManagerConfig) (*VQUICManager, error) {
 	if err != nil {
 		return nil, ErrVQUICManagerConfig
 	}
-	if config.IdleTimeout < 0 || config.Keepalive < 0 {
+	if config.HandshakeTimeout < 0 || config.MaxClockSkew < 0 || config.IdleTimeout < 0 || config.Keepalive < 0 {
+		return nil, ErrVQUICManagerConfig
+	}
+	if config.MaxSessions < 0 || config.MaxPending < 0 {
 		return nil, ErrVQUICManagerConfig
 	}
 	policy := resolveManagerSNIPolicy(
@@ -1499,6 +1510,59 @@ func writeVQUICSlice(dst, hdr, body []byte, offset int) {
 }
 
 // +checklocks:sess.mu
+func (m *VQUICManager) prepareTXACKLocked(
+	sess *vquicSession,
+	plainBuf []byte,
+	firstFrameLen int,
+	nowNano int64,
+	dst []vquicEgressPacket,
+	maxPlain *int,
+) (plain []byte, nextDst []vquicEgressPacket, piggybacked bool, stop bool) {
+	plain = plainBuf[:0]
+	if !sess.ackPending || len(sess.ackRanges) == 0 {
+		return plain, dst, false, false
+	}
+	ackDelayUs := uint64(max((nowNano-sess.largestRecvAtNano)/1000, 0))
+	plain = dataplanevquic.AppendACKRanges(plain, ackDelayUs, sess.ackRanges)
+	if len(plain) == 0 {
+		return plain, dst, false, false
+	}
+	if len(plain)+firstFrameLen <= vquicTargetPayload {
+		return plain, dst, true, false
+	}
+	ackPkt, ackErr := m.sealShortHeaderLocked(sess, plain, false, nowNano)
+	*maxPlain = max(*maxPlain, min(len(plain), len(plainBuf)))
+	if cap(plain) > len(plainBuf) {
+		clear(plain)
+	}
+	if ackErr != nil {
+		return plainBuf[:0], dst, false, true
+	}
+	dst = append(dst, ackPkt)
+	sess.ackPending = false
+	sess.unackedRecvCount = 0
+	return plainBuf[:0], dst, false, len(dst) >= vquicBatchSize
+}
+
+func packVQUICFrameQueue(plain []byte, frames []vquicPendingFrame, head *int, totalBytes *int, packed *int) []byte {
+	for *head < len(frames) {
+		f := &frames[*head]
+		if *packed > 0 && len(plain)+f.n > vquicTargetPayload {
+			break
+		}
+		if data, ok := f.lease.Bytes(f.n); ok {
+			plain = append(plain, data...)
+			*packed++
+		}
+		*totalBytes -= f.n
+		f.release()
+		frames[*head] = vquicPendingFrame{}
+		*head++
+	}
+	return plain
+}
+
+// +checklocks:sess.mu
 func (m *VQUICManager) flushSessionTXLocked(sess *vquicSession, nowNano int64, dst []vquicEgressPacket) []vquicEgressPacket {
 	if sess.closed || sess.sendCipher == nil {
 		return dst
@@ -1507,7 +1571,7 @@ func (m *VQUICManager) flushSessionTXLocked(sess *vquicSession, nowNano int64, d
 	maxPlain := 0
 	defer func() {
 		if maxPlain > 0 {
-			clear(plainBuf[:maxPlain])
+			clear(plainBuf[:min(maxPlain, len(plainBuf))])
 		}
 	}()
 	// Enable micro-burst pacing on WAN paths (srtt >= 15ms) so high CWND bursts
@@ -1531,52 +1595,35 @@ func (m *VQUICManager) flushSessionTXLocked(sess *vquicSession, nowNano int64, d
 		if !isPriority && wanPacing && sess.nextPaceNano > nowNano+burstAllowanceNano {
 			break
 		}
-		plain := plainBuf[:0]
-		// Piggyback pending RFC 9000 Range ACK into outbound data packet.
-		if sess.ackPending && len(sess.ackRanges) > 0 {
-			ackDelayUs := uint64(max((nowNano-sess.largestRecvAtNano)/1000, 0))
-			plain = dataplanevquic.AppendACKRanges(plain, ackDelayUs, sess.ackRanges)
-			sess.ackPending = false
-			sess.unackedRecvCount = 0
+		firstFrameLen := sess.nextPendingFrameLenLocked(isPriority)
+		var plain []byte
+		var hasPiggybackedACK, stop bool
+		plain, dst, hasPiggybackedACK, stop = m.prepareTXACKLocked(sess, plainBuf[:], firstFrameLen, nowNano, dst, &maxPlain)
+		if stop {
+			break
 		}
 		packed := 0
-		for sess.priorityHead < len(sess.priorityFrames) {
-			f := &sess.priorityFrames[sess.priorityHead]
-			if packed > 0 && len(plain)+f.n > vquicTargetPayload {
-				break
-			}
-			if data, ok := f.lease.Bytes(f.n); ok {
-				plain = append(plain, data...)
-			}
-			sess.priorityBytes -= f.n
-			f.release()
-			sess.priorityFrames[sess.priorityHead] = vquicPendingFrame{}
-			sess.priorityHead++
-			packed++
-		}
+		plain = packVQUICFrameQueue(plain, sess.priorityFrames, &sess.priorityHead, &sess.priorityBytes, &packed)
 		if !wanPacing || sess.nextPaceNano <= nowNano+burstAllowanceNano {
-			for sess.pendingHead < len(sess.pendingFrames) {
-				f := &sess.pendingFrames[sess.pendingHead]
-				if packed > 0 && len(plain)+f.n > vquicTargetPayload {
-					break
-				}
-				if data, ok := f.lease.Bytes(f.n); ok {
-					plain = append(plain, data...)
-				}
-				sess.pendingBytes -= f.n
-				f.release()
-				sess.pendingFrames[sess.pendingHead] = vquicPendingFrame{}
-				sess.pendingHead++
-				packed++
-			}
+			plain = packVQUICFrameQueue(plain, sess.pendingFrames, &sess.pendingHead, &sess.pendingBytes, &packed)
 		}
-		maxPlain = max(maxPlain, len(plain))
+		maxPlain = max(maxPlain, min(len(plain), len(plainBuf)))
 		if packed == 0 {
-			break
+			if cap(plain) > len(plainBuf) {
+				clear(plain)
+			}
+			continue
 		}
 		pkt, err := m.sealShortHeaderLocked(sess, plain, true, nowNano)
+		if cap(plain) > len(plainBuf) {
+			clear(plain)
+		}
 		if err != nil {
 			break
+		}
+		if hasPiggybackedACK {
+			sess.ackPending = false
+			sess.unackedRecvCount = 0
 		}
 		dst = append(dst, pkt)
 		if wanPacing && !isPriority {
@@ -1617,6 +1664,12 @@ func (m *VQUICManager) sealShortHeaderLocked(sess *vquicSession, payload []byte,
 	if sess.closed || sess.sendCipher == nil {
 		return vquicEgressPacket{}, ErrSessionUnavailable
 	}
+	peerCID := sess.peerCIDSlice()
+	pnLen := dataplanevquic.ChoosePNLen(sess.nextSendPN, sess.oldestUnackedPNLocked())
+	wireCap := 1 + len(peerCID) + pnLen + max(len(payload), 16) + dataplanevquic.AEADTagLen
+	if len(payload) > math.MaxUint16 || wireCap > math.MaxUint16 {
+		return vquicEgressPacket{}, ErrVQUICSession
+	}
 	var retxLease *pool.Lease
 	var retxBuf []byte
 	if trackReliable {
@@ -1649,10 +1702,7 @@ func (m *VQUICManager) sealShortHeaderLocked(sess *vquicSession, payload []byte,
 	}
 	pn := sess.nextSendPN
 	sess.nextSendPN++
-	pnLen := dataplanevquic.ChoosePNLen(pn, sess.oldestUnackedPNLocked())
 
-	peerCID := sess.peerCIDSlice()
-	wireCap := 1 + len(peerCID) + pnLen + max(len(payload), 16) + dataplanevquic.AEADTagLen
 	wireLease, ok := pool.AcquireLease(wireCap)
 	if !ok {
 		if retxLease != nil {
@@ -2599,13 +2649,15 @@ func (m *VQUICManager) processShortHeaderForSession(sess *vquicSession, pkt []by
 	// 5. Emit standalone ACK immediately only on threshold, OOO/gap, Ping, or RouterInfo.
 	immediateACK := sess.ackPending && !parsed.HasClose && (sess.unackedRecvCount >= vquicDelayedACKThreshold || outOfOrder || parsed.HasPing || len(parsed.RouterInfos) > 0)
 	if immediateACK && len(sess.ackRanges) > 0 {
-		var ackBuf [128]byte
+		var ackBuf [dataplanevquic.MaxACKFrameLen]byte
 		ackDelayUs := uint64(max((nowNano-sess.largestRecvAtNano)/1000, 0))
 		ackPayload := dataplanevquic.AppendACKRanges(ackBuf[:0], ackDelayUs, sess.ackRanges)
-		if ackPkt, ackErr := m.sealShortHeaderLocked(sess, ackPayload, false, nowNano); ackErr == nil {
-			toSend = append(toSend, ackPkt)
-			sess.ackPending = false
-			sess.unackedRecvCount = 0
+		if len(ackPayload) > 0 {
+			if ackPkt, ackErr := m.sealShortHeaderLocked(sess, ackPayload, false, nowNano); ackErr == nil {
+				toSend = append(toSend, ackPkt)
+				sess.ackPending = false
+				sess.unackedRecvCount = 0
+			}
 		}
 	}
 
@@ -3102,13 +3154,15 @@ func (m *VQUICManager) maintainSession(sess *vquicSession, nowNano int64) {
 		sweepSessionReassemblyLocked(sess, nowNano)
 	}
 	if sess.ackPending && len(sess.ackRanges) > 0 && nowNano-sess.ackPendingSinceNano >= int64(vquicDelayedACKTimeout) {
-		var ackBuf [128]byte
+		var ackBuf [dataplanevquic.MaxACKFrameLen]byte
 		ackDelayUs := uint64(max((nowNano-sess.largestRecvAtNano)/1000, 0))
 		ackPayload := dataplanevquic.AppendACKRanges(ackBuf[:0], ackDelayUs, sess.ackRanges)
-		if ackPkt, err := m.sealShortHeaderLocked(sess, ackPayload, false, nowNano); err == nil {
-			toSend = append(toSend, ackPkt)
-			sess.ackPending = false
-			sess.unackedRecvCount = 0
+		if len(ackPayload) > 0 {
+			if ackPkt, err := m.sealShortHeaderLocked(sess, ackPayload, false, nowNano); err == nil {
+				toSend = append(toSend, ackPkt)
+				sess.ackPending = false
+				sess.unackedRecvCount = 0
+			}
 		}
 	}
 	toSend, expired := m.processPTORetransmitsLocked(sess, nowNano, toSend)

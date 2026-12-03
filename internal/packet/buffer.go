@@ -61,6 +61,17 @@ func (b *Buffer) Release() {
 	bufferPool.Put(b)
 }
 
+// ReleaseSensitive zeroes the backing slab before returning the buffer to the pool.
+func (b *Buffer) ReleaseSensitive() {
+	if b == nil || b.released {
+		return
+	}
+	lease := b.lease
+	*b = Buffer{released: true}
+	lease.ReleaseSensitive()
+	bufferPool.Put(b)
+}
+
 // Push reserves n bytes in the header headroom and returns the writable slice.
 func (b *Buffer) Push(n int) ([]byte, bool) {
 	if !b.live() || n < 0 || n > b.availableHeader() {

@@ -1,7 +1,11 @@
 package router
 
 import (
+	"bytes"
+	"encoding/binary"
+	"errors"
 	"net/netip"
+	"slices"
 	"testing"
 	"time"
 
@@ -459,5 +463,289 @@ func TestVQUICHandshakeRTTSeedingPTOAndPriorityQueue(t *testing.T) {
 	}
 	if isVQUICPriorityMessage(foundation.I2NPMessage{Header: foundation.I2NPHeader{Type: foundation.I2NPTunnelGateway}, Payload: make([]byte, 2048)}) {
 		t.Fatal("bulk TunnelGateway (>1024B) must be classified as bulk VQUIC traffic")
+	}
+}
+
+func makeVQUICTestSessionWithCiphers(t *testing.T, now time.Time) (*VQUICManager, *vquicSession, *dataplanevquic.PacketCipher) {
+	t.Helper()
+	mgr, err := NewVQUICManager(VQUICManagerConfig{
+		NetworkID:     105,
+		StaticPrivate: make([]byte, 32),
+		IdleTimeout:   time.Minute,
+		Keepalive:     10 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var secret [32]byte
+	secret[0] = 0x7a
+	sendCipher, err := dataplanevquic.NewAESPacketCipher(secret, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	peerRecvCipher, err := dataplanevquic.NewAESPacketCipher(secret, false)
+	if err != nil {
+		sendCipher.Wipe()
+		t.Fatal(err)
+	}
+	t.Cleanup(peerRecvCipher.Wipe)
+	sess := mgr.newSession(
+		foundation.Hash{9},
+		false,
+		[dataplanevquic.ConnIDLen]byte{1, 2, 3, 4, 5, 6, 7, 8},
+		[dataplanevquic.ConnIDLen]byte{9, 8, 7, 6, 5, 4, 3, 2},
+		netip.MustParseAddrPort("127.0.0.1:4433"),
+		sendCipher,
+		nil,
+		1,
+		0,
+		now,
+	)
+	t.Cleanup(sess.close)
+	return mgr, sess, peerRecvCipher
+}
+
+func buildVQUICTestMaxFragFrame(t *testing.T) (*pool.Lease, int, []byte) {
+	t.Helper()
+	frameLen := 1 + 10 + vquicMaxFragPayload // 1291 bytes
+	lease, ok := pool.AcquireLease(frameLen)
+	if !ok {
+		t.Fatal("AcquireLease failed")
+	}
+	buf, ok := lease.Bytes(frameLen)
+	if !ok {
+		lease.Release()
+		t.Fatal("lease.Bytes failed")
+	}
+	buf[0] = dataplanevquic.FrameI2NPFrag
+	binary.BigEndian.PutUint32(buf[1:5], 42)
+	binary.BigEndian.PutUint16(buf[5:7], uint16(vquicMaxFragPayload+100))
+	binary.BigEndian.PutUint16(buf[7:9], 0)
+	binary.BigEndian.PutUint16(buf[9:11], uint16(vquicMaxFragPayload))
+	for i := 11; i < frameLen; i++ {
+		buf[i] = byte(i)
+	}
+	return lease, frameLen, append([]byte(nil), buf[11:frameLen]...)
+}
+
+func buildLargeVQUICACKRanges(base, step uint64) []dataplanevquic.ACKRange {
+	ranges := make([]dataplanevquic.ACKRange, vquicMaxACKRanges)
+	for i := range vquicMaxACKRanges {
+		pn := base - uint64(i)*step
+		ranges[i] = dataplanevquic.ACKRange{Start: pn, End: pn}
+	}
+	return ranges
+}
+
+func TestVQUICFlushSplitsLargeACKBeforeMaxFrame(t *testing.T) {
+	now := time.Unix(1_750_000_000, 0)
+	cases := []struct {
+		name string
+		base uint64
+		step uint64
+	}{
+		// ~110B ACK + 1291B frame = ~1401B (> 1384B plainBuf, reproducing issue #99).
+		{name: "medium_reordering_ack", base: 1_000_000, step: 200},
+		// Near-worst-case 8-byte VarInt ACK (~500B <= MaxACKFrameLen) + 1291B frame.
+		{name: "max_varint_ack", base: (1 << 50), step: (1 << 32) + 7},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			mgr, sess, peerRecv := makeVQUICTestSessionWithCiphers(t, now)
+			nowNano := mgr.monoNano(now)
+			wantRanges := buildLargeVQUICACKRanges(tc.base, tc.step)
+			ackBytes := dataplanevquic.AppendACKRanges(nil, 250, wantRanges)
+			if len(ackBytes) < 94 || len(ackBytes) > dataplanevquic.MaxACKFrameLen {
+				t.Fatalf("encoded ACK length = %d, want in [94, %d]", len(ackBytes), dataplanevquic.MaxACKFrameLen)
+			}
+
+			lease, frameLen, wantChunk := buildVQUICTestMaxFragFrame(t)
+			sess.mu.Lock()
+			sess.ackPending = true
+			sess.unackedRecvCount = 12
+			sess.largestRecvAtNano = nowNano - int64(250*time.Microsecond)
+			sess.ackRanges = wantRanges
+			sess.pendingFrames = append(sess.pendingFrames, vquicPendingFrame{lease: lease, n: frameLen})
+			sess.pendingBytes = frameLen
+			emitted := mgr.flushSessionTXLocked(sess, nowNano, nil)
+			ackPendingAfter := sess.ackPending
+			unackedAfter := sess.unackedRecvCount
+			inFlightAfter := sess.inFlightActive
+			pendingAfter := len(sess.pendingFrames) - sess.pendingHead
+			sess.mu.Unlock()
+			defer func() {
+				for _, pkt := range emitted {
+					if pkt.lease != nil {
+						pkt.lease.Release()
+					}
+				}
+			}()
+
+			if len(emitted) != 2 {
+				t.Fatalf("emitted %d packets, want 2 (standalone ACK + reliable data)", len(emitted))
+			}
+			if ackPendingAfter || unackedAfter != 0 || inFlightAfter != 1 || pendingAfter != 0 {
+				t.Fatalf("post-flush state: ackPending=%v unacked=%d inFlight=%d pending=%d, want false/0/1/0",
+					ackPendingAfter, unackedAfter, inFlightAfter, pendingAfter)
+			}
+
+			var largestPN uint64
+			selectCipher := func(bool) *dataplanevquic.PacketCipher { return peerRecv }
+			for i, pkt := range emitted {
+				wire, ok := pkt.lease.Bytes(pkt.n)
+				if !ok {
+					t.Fatalf("packet %d lease.Bytes(%d) failed", i, pkt.n)
+				}
+				if len(wire) > vquicMaxWireDatagram {
+					t.Fatalf("packet %d wire len = %d > %d", i, len(wire), vquicMaxWireDatagram)
+				}
+				_, pn, _, plain, openErr := dataplanevquic.OpenShortHeaderPacket(wire, peerRecv, selectCipher, largestPN)
+				if openErr != nil {
+					t.Fatalf("packet %d OpenShortHeaderPacket: %v", i, openErr)
+				}
+				largestPN = pn
+				if len(plain) > vquicTargetPayload {
+					t.Fatalf("packet %d plaintext len = %d > vquicTargetPayload (%d)", i, len(plain), vquicTargetPayload)
+				}
+				frames, parseErr := dataplanevquic.ParseFrames(plain)
+				if parseErr != nil {
+					t.Fatalf("packet %d ParseFrames: %v", i, parseErr)
+				}
+				if i == 0 {
+					if !frames.HasACK || len(frames.I2NPChunks) != 0 || len(frames.I2NPSingles) != 0 {
+						t.Fatalf("packet 0 = %+v, want standalone ACK only", frames)
+					}
+					if !slices.Equal(frames.ACKRanges, wantRanges) {
+						t.Fatalf("packet 0 ACK ranges count=%d, want exact %d ranges", len(frames.ACKRanges), len(wantRanges))
+					}
+				} else {
+					if frames.HasACK || len(frames.I2NPChunks) != 1 || !bytes.Equal(frames.I2NPChunks[0].Data, wantChunk) {
+						t.Fatalf("packet 1 = hasACK=%v chunks=%d, want data chunk only", frames.HasACK, len(frames.I2NPChunks))
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestVQUICFlushPiggybacksSmallACKWithinBudget(t *testing.T) {
+	now := time.Unix(1_750_000_000, 0)
+	mgr, sess, peerRecv := makeVQUICTestSessionWithCiphers(t, now)
+	nowNano := mgr.monoNano(now)
+
+	lease, frameLen, wantChunk := buildVQUICTestMaxFragFrame(t)
+	sess.mu.Lock()
+	sess.ackPending = true
+	sess.unackedRecvCount = 3
+	sess.largestRecvAtNano = nowNano
+	sess.ackRanges = []dataplanevquic.ACKRange{{Start: 10, End: 12}}
+	sess.pendingFrames = append(sess.pendingFrames, vquicPendingFrame{lease: lease, n: frameLen})
+	sess.pendingBytes = frameLen
+	emitted := mgr.flushSessionTXLocked(sess, nowNano, nil)
+	ackPendingAfter := sess.ackPending
+	inFlightAfter := sess.inFlightActive
+	sess.mu.Unlock()
+	defer func() {
+		for _, pkt := range emitted {
+			if pkt.lease != nil {
+				pkt.lease.Release()
+			}
+		}
+	}()
+
+	if len(emitted) != 1 || ackPendingAfter || inFlightAfter != 1 {
+		t.Fatalf("emitted=%d ackPending=%v inFlight=%d, want 1/false/1", len(emitted), ackPendingAfter, inFlightAfter)
+	}
+	wire, ok := emitted[0].lease.Bytes(emitted[0].n)
+	if !ok {
+		t.Fatal("lease.Bytes failed")
+	}
+	_, _, _, plain, err := dataplanevquic.OpenShortHeaderPacket(wire, peerRecv, func(bool) *dataplanevquic.PacketCipher { return peerRecv }, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(plain) > vquicTargetPayload {
+		t.Fatalf("piggybacked plaintext len = %d > %d", len(plain), vquicTargetPayload)
+	}
+	frames, err := dataplanevquic.ParseFrames(plain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !frames.HasACK || len(frames.I2NPChunks) != 1 || !bytes.Equal(frames.I2NPChunks[0].Data, wantChunk) {
+		t.Fatalf("combined packet frames = hasACK=%v chunks=%d", frames.HasACK, len(frames.I2NPChunks))
+	}
+}
+
+func TestVQUICFlushStandaloneACKRespectsBatchSizeAndHeapSpillNoPanic(t *testing.T) {
+	now := time.Unix(1_750_000_000, 0)
+	mgr, sess, _ := makeVQUICTestSessionWithCiphers(t, now)
+	nowNano := mgr.monoNano(now)
+
+	// Case 1: dst has room for only 1 more packet (vquicBatchSize-1).
+	// Splitting a large ACK must stop at vquicBatchSize without dropping the frame.
+	lease, frameLen, _ := buildVQUICTestMaxFragFrame(t)
+	preFilled := make([]vquicEgressPacket, vquicBatchSize-1)
+	sess.mu.Lock()
+	sess.ackPending = true
+	sess.ackRanges = buildLargeVQUICACKRanges(500_000, 200)
+	sess.pendingFrames = append(sess.pendingFrames, vquicPendingFrame{lease: lease, n: frameLen})
+	sess.pendingBytes = frameLen
+	out := mgr.flushSessionTXLocked(sess, nowNano, preFilled)
+	ackPendingAfter := sess.ackPending
+	pendingRemaining := len(sess.pendingFrames) - sess.pendingHead
+	sess.mu.Unlock()
+	if len(out) != vquicBatchSize {
+		t.Fatalf("len(out) = %d, want %d", len(out), vquicBatchSize)
+	}
+	if out[vquicBatchSize-1].lease != nil {
+		out[vquicBatchSize-1].lease.Release()
+	}
+	if ackPendingAfter || pendingRemaining != 1 {
+		t.Fatalf("after batch-limited ACK split: ackPending=%v pendingRemaining=%d, want false/1", ackPendingAfter, pendingRemaining)
+	}
+
+	// Case 2: synthetic oversized frame (> len(plainBuf) = 1384) must spill and
+	// clear cleanly without panicking in deferred clear(plainBuf[:...]).
+	bigLen := vquicTargetPayload + 180 // 1500 > 1384
+	bigLease, ok := pool.AcquireLease(bigLen)
+	if !ok {
+		t.Fatal("AcquireLease failed")
+	}
+	bigBuf, ok := bigLease.Bytes(bigLen)
+	if !ok {
+		bigLease.Release()
+		t.Fatal("bigLease.Bytes failed")
+	}
+	bigBuf[0] = dataplanevquic.FramePing
+	sess.mu.Lock()
+	sess.pendingFrames = append(sess.pendingFrames, vquicPendingFrame{lease: bigLease, n: bigLen})
+	sess.pendingBytes += bigLen
+	emitted := mgr.flushSessionTXLocked(sess, nowNano, nil)
+	sess.mu.Unlock()
+	for _, pkt := range emitted {
+		if pkt.lease != nil {
+			pkt.lease.Release()
+		}
+	}
+	if len(emitted) != 2 {
+		t.Fatalf("emitted %d packets, want 2", len(emitted))
+	}
+}
+
+func TestNewVQUICAndVTLSManagerRejectNegativeConfig(t *testing.T) {
+	priv := make([]byte, 32)
+	priv[0] = 1
+	if _, err := NewVQUICManager(VQUICManagerConfig{NetworkID: 105, StaticPrivate: priv, MaxPending: -1}); !errors.Is(err, ErrVQUICManagerConfig) {
+		t.Fatalf("NewVQUICManager(MaxPending=-1) = %v, want ErrVQUICManagerConfig", err)
+	}
+	if _, err := NewVQUICManager(VQUICManagerConfig{NetworkID: 105, StaticPrivate: priv, MaxSessions: -1}); !errors.Is(err, ErrVQUICManagerConfig) {
+		t.Fatalf("NewVQUICManager(MaxSessions=-1) = %v, want ErrVQUICManagerConfig", err)
+	}
+	if _, err := NewVTLSManager(VTLSManagerConfig{NetworkID: 105, StaticPrivate: priv, MaxPending: -1}); !errors.Is(err, ErrVTLSManagerConfig) {
+		t.Fatalf("NewVTLSManager(MaxPending=-1) = %v, want ErrVTLSManagerConfig", err)
+	}
+	if _, err := NewVTLSManager(VTLSManagerConfig{NetworkID: 105, StaticPrivate: priv, MaxSessions: -1}); !errors.Is(err, ErrVTLSManagerConfig) {
+		t.Fatalf("NewVTLSManager(MaxSessions=-1) = %v, want ErrVTLSManagerConfig", err)
 	}
 }

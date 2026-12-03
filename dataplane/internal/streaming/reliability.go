@@ -201,7 +201,7 @@ func (c *CongestionWindow) Loss() {
 func (c *CongestionWindow) FastRecovery() {
 	var threshold uint16
 	if c.gentleBackoff {
-		threshold = max((c.cwnd*7)/10, MinWindow)
+		threshold = max(uint16((uint32(c.cwnd)*7)/10), MinWindow)
 	} else {
 		threshold = max(c.cwnd/2, MinWindow)
 	}

@@ -160,3 +160,108 @@ func TestSSU2FragmentReassemblyHonorsGlobalBudgetAndReleases(t *testing.T) {
 		t.Fatalf("rejected message kept reassembly bytes: held=%d session=%d pool=%d", held, accounted, pool.Load())
 	}
 }
+
+func TestSSU2ForEachI2NPFragmentBounds(t *testing.T) {
+	msg := foundation.I2NPMessage{
+		Header:  foundation.I2NPHeader{Type: foundation.I2NPData, ID: 7, Expiration: uint64(time.Now().Add(time.Hour).UnixMilli())},
+		Payload: make([]byte, 200),
+	}
+	var scratch [dataplanessu2.MaxIPv4PacketLen]byte
+	for maxPacket := dataplanessu2.MinPacketLen; maxPacket <= 44; maxPacket++ {
+		err := forEachSSU2I2NPFragment(scratch[:], msg, maxPacket, func([]byte, bool) error { return nil })
+		if !errors.Is(err, ErrSSU2Session) {
+			t.Fatalf("forEachSSU2I2NPFragment(maxPacket=%d) = %v, want ErrSSU2Session", maxPacket, err)
+		}
+	}
+	// With maxPacket=45 (maxFirst=1, maxNext=5), a 700-byte payload requires
+	// >127 follow-on fragments and must reject before 7-bit number wraparound.
+	bigMsg := msg
+	bigMsg.Payload = make([]byte, 700)
+	err := forEachSSU2I2NPFragment(scratch[:], bigMsg, 45, func([]byte, bool) error { return nil })
+	if !errors.Is(err, foundation.I2NPErrPayloadTooLarge) {
+		t.Fatalf("forEachSSU2I2NPFragment(>127 frags) = %v, want I2NPErrPayloadTooLarge", err)
+	}
+}
+
+func TestSSU2AddFragmentOutOfOrderWaitsForAllParts(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	var pool atomic.Int64
+	s := newSSU2FragmentTestSession(&pool)
+
+	if _, complete, err := addSSU2TestFragment(s, dataplanessu2.BlockFirstFragment, ssu2TestFirstFragment(99, now), now); err != nil || complete {
+		t.Fatalf("first fragment: complete=%v err=%v", complete, err)
+	}
+	// Deliver last fragment (number 4) before 1..3.
+	if _, complete, err := addSSU2TestFragment(s, dataplanessu2.BlockFollowOnFragment, ssu2TestFollowOn(99, 4, true), now); err != nil || complete {
+		t.Fatalf("last fragment early: complete=%v err=%v", complete, err)
+	}
+	for num := uint8(1); num <= 2; num++ {
+		if _, complete, err := addSSU2TestFragment(s, dataplanessu2.BlockFollowOnFragment, ssu2TestFollowOn(99, num, false), now); err != nil || complete {
+			t.Fatalf("fragment %d: complete=%v err=%v", num, complete, err)
+		}
+	}
+	msg, complete, err := addSSU2TestFragment(s, dataplanessu2.BlockFollowOnFragment, ssu2TestFollowOn(99, 3, false), now)
+	if err != nil || !complete {
+		t.Fatalf("completing fragment 3: complete=%v err=%v", complete, err)
+	}
+	if want := 5 * ssu2TestFragmentChunk; len(msg.Payload) != want {
+		t.Fatalf("reassembled len = %d, want %d", len(msg.Payload), want)
+	}
+	if held, accounted := ssu2HeldFragmentBytes(s); held != 0 || accounted != 0 || pool.Load() != 0 {
+		t.Fatalf("completed message kept reassembly bytes: held=%d session=%d pool=%d", held, accounted, pool.Load())
+	}
+}
+
+func TestSSU2InstallSessionCapsNonCanonicalSessions(t *testing.T) {
+	mgr := &SSU2Manager{
+		started:        true,
+		ctx:            t.Context(),
+		maxSessions:    4,
+		sessionsByID:   make(map[uint64]*ssu2TransportSession),
+		sessionsByPeer: make(map[foundation.Hash]*ssu2TransportSession),
+	}
+	peer := foundation.Hash{0xaa}
+	canonical := &ssu2TransportSession{peer: peer, receiveID: 1, inbound: false}
+	mgr.mu.Lock()
+	if displaced, ok := mgr.installSessionLocked(canonical); !ok || displaced != nil {
+		mgr.mu.Unlock()
+		t.Fatalf("install canonical = %v, %v", displaced, ok)
+	}
+	// Repeated non-canonical inbound sessions for the same peer must replace
+	// the single prior non-canonical slot instead of growing sessionsByID unboundedly.
+	for id := uint64(2); id <= 10; id++ {
+		nonCanonical := &ssu2TransportSession{peer: peer, receiveID: id, inbound: true}
+		displaced, ok := mgr.installSessionLocked(nonCanonical)
+		if !ok {
+			mgr.mu.Unlock()
+			t.Fatalf("install non-canonical %d failed", id)
+		}
+		if id > 2 && displaced == nil {
+			mgr.mu.Unlock()
+			t.Fatalf("install non-canonical %d did not replace prior non-canonical session", id)
+		}
+		if len(mgr.sessionsByID) != 2 {
+			mgr.mu.Unlock()
+			t.Fatalf("len(sessionsByID) = %d after id=%d, want 2", len(mgr.sessionsByID), id)
+		}
+	}
+	// Fill remaining slots with other peers up to maxSessions, then verify a new
+	// peer's non-canonical install cannot push sessionsByID past maxSessions.
+	for i := byte(1); i <= 2; i++ {
+		other := &ssu2TransportSession{peer: foundation.Hash{i}, receiveID: 100 + uint64(i), inbound: false}
+		if _, ok := mgr.installSessionLocked(other); !ok {
+			mgr.mu.Unlock()
+			t.Fatalf("install other peer %d failed", i)
+		}
+	}
+	if len(mgr.sessionsByID) != mgr.maxSessions {
+		mgr.mu.Unlock()
+		t.Fatalf("len(sessionsByID) = %d, want %d", len(mgr.sessionsByID), mgr.maxSessions)
+	}
+	overflow := &ssu2TransportSession{peer: foundation.Hash{1}, receiveID: 999, inbound: true}
+	if _, ok := mgr.installSessionLocked(overflow); ok {
+		mgr.mu.Unlock()
+		t.Fatal("non-canonical install exceeded maxSessions")
+	}
+	mgr.mu.Unlock()
+}

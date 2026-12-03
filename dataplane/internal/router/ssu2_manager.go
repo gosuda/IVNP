@@ -2967,18 +2967,24 @@ func (m *SSU2Manager) authLoop(in <-chan ssu2ReceiveJob) {
 
 func (m *SSU2Manager) handleAuthJob(job ssu2ReceiveJob, plainBuf []byte) {
 	if job.lease != nil {
+		sensitive := false
 		if data, ok := job.lease.Bytes(int(job.length)); ok {
 			var err error
 			if job.session != nil {
-				err = m.handleEstablishedPacketRecovered(job.session, job.destID, data, job.remote, plainBuf)
+				sensitive, err = m.handleEstablishedPacketRecovered(job.session, job.destID, data, job.remote, plainBuf)
 			} else {
+				sensitive = true
 				err = m.handlePacketRecovered(data, job.remote)
 			}
 			if err != nil && m.logger != nil {
 				m.logger.Warn("dropped SSU2 datagram after recovered panic", "remote", job.remote, "error", err)
 			}
 		}
-		job.lease.Release()
+		if sensitive {
+			job.lease.ReleaseSensitive()
+		} else {
+			job.lease.Release()
+		}
 		if m.metrics != nil {
 			m.metrics.AddSSU2ProcessedDatagrams(1)
 			m.metrics.DecSSU2IngressQueueDepth()
@@ -2989,7 +2995,7 @@ func (m *SSU2Manager) handleAuthJob(job ssu2ReceiveJob, plainBuf []byte) {
 	remote := job.batch.addresses[job.index]
 	var err error
 	if job.session != nil {
-		err = m.handleEstablishedPacketRecovered(job.session, job.destID, packet.Data[:packet.Len], remote, plainBuf)
+		_, err = m.handleEstablishedPacketRecovered(job.session, job.destID, packet.Data[:packet.Len], remote, plainBuf)
 	} else {
 		err = m.handlePacketRecovered(packet.Data[:packet.Len], remote)
 	}
@@ -3007,13 +3013,13 @@ func (m *SSU2Manager) handleAuthJob(job ssu2ReceiveJob, plainBuf []byte) {
 	m.receiveComplete(job.batch)
 }
 
-func (m *SSU2Manager) handleEstablishedPacketRecovered(session *ssu2TransportSession, destID uint64, packet []byte, remote netip.AddrPort, plainBuf []byte) (err error) {
+func (m *SSU2Manager) handleEstablishedPacketRecovered(session *ssu2TransportSession, destID uint64, packet []byte, remote netip.AddrPort, plainBuf []byte) (usedFallback bool, err error) {
 	defer recoverSSU2Packet(&err, m, remote)
 	if m.handleDataFromFast(session, destID, packet, remote, plainBuf) {
-		return nil
+		return false, nil
 	}
 	m.handleEstablishedFallback(session, destID, packet, remote)
-	return nil
+	return true, nil
 }
 
 // handleEstablishedFallback preserves session-takeover and reconnect semantics
@@ -4796,9 +4802,12 @@ func (m *SSU2Manager) receiveDataFrame(session *ssu2TransportSession, destID uin
 				continue
 			}
 			dispatch, err = m.appendDispatchI2NP(dispatch, session.peer, message, false)
-			if err != nil && !errors.Is(err, ErrSSU2DispatchSaturated) {
-				m.releaseDispatchBatch(dispatch)
-				return ssu2ReceiveOutcome{}, true
+			if err != nil {
+				clear(message.Payload)
+				if !errors.Is(err, ErrSSU2DispatchSaturated) {
+					m.releaseDispatchBatch(dispatch)
+					return ssu2ReceiveOutcome{}, true
+				}
 			}
 		case dataplanessu2.BlockRelayTagRequest:
 			outcome.ackEliciting = true
@@ -6023,19 +6032,34 @@ func (m *SSU2Manager) installSessionLocked(session *ssu2TransportSession) (displ
 		return nil, false
 	}
 	previous := m.sessionsByPeer[session.peer]
-	if previous == nil && len(m.sessionsByID) >= m.maxSessions {
-		return nil, false
-	}
-	m.sessionsByID[session.receiveID] = session
 	if previous == nil {
+		if len(m.sessionsByID) >= m.maxSessions {
+			return nil, false
+		}
+		m.sessionsByID[session.receiveID] = session
 		m.sessionsByPeer[session.peer] = session
 		m.activeSessions.Store(int32(len(m.sessionsByPeer)))
 		return nil, true
 	}
 	if previous.inbound == preferInboundSession(m.bindings.LocalInfo, session.peer) && previous.inbound != session.inbound {
-		return nil, true
+		var priorNonCanonical *ssu2TransportSession
+		for _, candidate := range m.sessionsByID {
+			if candidate.peer == session.peer && candidate != previous {
+				priorNonCanonical = candidate
+				break
+			}
+		}
+		if priorNonCanonical == nil && len(m.sessionsByID) >= m.maxSessions {
+			return nil, false
+		}
+		if priorNonCanonical != nil {
+			delete(m.sessionsByID, priorNonCanonical.receiveID)
+		}
+		m.sessionsByID[session.receiveID] = session
+		return priorNonCanonical, true
 	}
 	delete(m.sessionsByID, previous.receiveID)
+	m.sessionsByID[session.receiveID] = session
 	m.sessionsByPeer[session.peer] = session
 	m.activeSessions.Store(int32(len(m.sessionsByPeer)))
 	return previous, true
@@ -7073,7 +7097,8 @@ func ssu2NetworkPacketSize(remote net.Addr, udpPayload int) int {
 // marker lets the transport request one ACK per I2NP burst, matching Java's
 // sparse immediate-ACK policy without applying it to reliable control blocks.
 func forEachSSU2I2NPFragment(scratch []byte, message foundation.I2NPMessage, maxPacket int, send func([]byte, bool) error) error {
-	if maxPacket > dataplanessu2.MaxIPv4PacketLen || maxPacket < dataplanessu2.MinPacketLen || len(scratch) < maxPacket {
+	const minFragmentPacket = dataplanessu2.ShortHeaderLen + dataplanessu2.PacketTagLen + 3 + foundation.I2NPTransportHeaderLen + 1
+	if maxPacket > dataplanessu2.MaxIPv4PacketLen || maxPacket < minFragmentPacket || len(scratch) < maxPacket {
 		return ErrSSU2Session
 	}
 	maxFirst := maxPacket - dataplanessu2.ShortHeaderLen - dataplanessu2.PacketTagLen - 3 - foundation.I2NPTransportHeaderLen
@@ -7104,7 +7129,7 @@ func forEachSSU2I2NPFragment(scratch []byte, message foundation.I2NPMessage, max
 		return err
 	}
 	for offset, number := maxFirst, uint8(1); offset < len(message.Payload); number++ {
-		if number == 0 {
+		if number > 127 {
 			return foundation.I2NPErrPayloadTooLarge
 		}
 		end := min(offset+maxNext, len(message.Payload))
@@ -7234,21 +7259,25 @@ func (s *ssu2TransportSession) addFragment(kind uint8, data []byte, now time.Tim
 	default:
 		return foundation.I2NPMessage{}, false, ErrSSU2Peer
 	}
-	if assembly.first == nil || assembly.last == 0 {
+	if assembly.first == nil || assembly.last == 0 || len(assembly.following) < int(assembly.last) {
 		return foundation.I2NPMessage{}, false, nil
 	}
-	payload := make([]byte, 0, assembly.size)
-	payload = append(payload, assembly.first...)
+	totalLen := len(assembly.first)
 	for number := uint8(1); number <= assembly.last; number++ {
 		part := assembly.following[number]
 		if part == nil {
 			return foundation.I2NPMessage{}, false, nil
 		}
-		payload = append(payload, part...)
+		totalLen += len(part)
 	}
-	if len(payload) != assembly.size {
+	if totalLen != assembly.size {
 		s.dropFragmentLocked(id, assembly)
 		return foundation.I2NPMessage{}, false, ErrSSU2Peer
+	}
+	payload := make([]byte, 0, totalLen)
+	payload = append(payload, assembly.first...)
+	for number := uint8(1); number <= assembly.last; number++ {
+		payload = append(payload, assembly.following[number]...)
 	}
 	message := foundation.I2NPMessage{
 		Header:  foundation.I2NPHeader{Type: assembly.header.Type, ID: assembly.header.ID, Expiration: assembly.header.Expiration},

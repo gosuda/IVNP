@@ -1186,7 +1186,7 @@ func parseSNIExtension(data []byte) (string, error) {
 	if err != nil || cursor.Remaining() < int(listLen) {
 		return "", ErrMalformedTLS
 	}
-	sub := wire.NewCursor(data[2 : 2+listLen])
+	sub := wire.NewCursor(data[2 : 2+int(listLen)])
 	for sub.Remaining() > 0 {
 		nameType, err := sub.ReadU8()
 		if err != nil {
@@ -1229,7 +1229,7 @@ func parseALPNExtension(data []byte) ([]string, error) {
 	if err != nil || cursor.Remaining() < int(listLen) {
 		return nil, ErrMalformedTLS
 	}
-	sub := wire.NewCursor(data[2 : 2+listLen])
+	sub := wire.NewCursor(data[2 : 2+int(listLen)])
 	var out []string
 	for sub.Remaining() > 0 {
 		l, err := sub.ReadU8()
@@ -1304,7 +1304,7 @@ func parseClientKeyShareX25519(data []byte) ([32]byte, bool) {
 	if err != nil || cursor.Remaining() < int(listLen) {
 		return out, false
 	}
-	sub := wire.NewCursor(data[2 : 2+listLen])
+	sub := wire.NewCursor(data[2 : 2+int(listLen)])
 	for sub.Remaining() > 0 {
 		group, err := sub.ReadU16()
 		if err != nil {

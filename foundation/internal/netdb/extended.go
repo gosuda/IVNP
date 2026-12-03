@@ -1,6 +1,7 @@
 package netdb
 
 import (
+	"crypto/sha256"
 	"encoding/binary"
 
 	foundation "gosuda.org/ivnp/foundation/internal/identity"
@@ -177,10 +178,20 @@ func (s EncryptedLeaseSet) Bytes() []byte { return s.raw }
 
 // Hash is the encrypted LeaseSet DHT key: SHA-256(sigtype || blinded key).
 func (s EncryptedLeaseSet) Hash() foundation.Hash {
-	var input [2 + 512]byte
-	binary.BigEndian.PutUint16(input[:2], uint16(s.SigningType))
-	copy(input[2:], s.BlindedPublicKey)
-	return foundation.Sum(input[:2+len(s.BlindedPublicKey)])
+	if len(s.BlindedPublicKey) <= 512 {
+		var input [2 + 512]byte
+		binary.BigEndian.PutUint16(input[:2], uint16(s.SigningType))
+		copy(input[2:], s.BlindedPublicKey)
+		return foundation.Sum(input[:2+len(s.BlindedPublicKey)])
+	}
+	var prefix [2]byte
+	binary.BigEndian.PutUint16(prefix[:], uint16(s.SigningType))
+	h := sha256.New()
+	_, _ = h.Write(prefix[:])
+	_, _ = h.Write(s.BlindedPublicKey)
+	var out foundation.Hash
+	h.Sum(out[:0])
+	return out
 }
 
 func (s EncryptedLeaseSet) Verify() (bool, error) {

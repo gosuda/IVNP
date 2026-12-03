@@ -480,6 +480,38 @@ func TestEncodeBundlePreallocatesExactCapacity(t *testing.T) {
 	assertExactCapacity("size_class_boundary_plus_4", bundle)
 }
 
+func TestStoreRejectsOversizedRemoteELSIdentity(t *testing.T) {
+	store := testStore(t)
+	bundle, err := store.LoadOrCreate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dest, err := foundation.GenerateLocalAddress()
+	if err != nil {
+		t.Fatal(err)
+	}
+	bundle.Destinations["svc"] = dest
+
+	// Construct a valid CertificateHashCash identity whose wire length is 65536
+	// (> uint16 max 65535). Store.Save must reject it with ErrInvalidBundle
+	// rather than silently truncating uint16(len(policy.Identity)) to 0.
+	const certPayloadLen = 65536 - foundation.IdentityBaseLength - 3
+	oversized := make([]byte, foundation.IdentityBaseLength+3+certPayloadLen)
+	oversized[foundation.IdentityBaseLength] = byte(foundation.CertificateHashCash)
+	binary.BigEndian.PutUint16(oversized[foundation.IdentityBaseLength+1:foundation.IdentityBaseLength+3], uint16(certPayloadLen))
+	if _, consumed, parseErr := foundation.ParseIdentity(oversized); parseErr != nil || consumed != len(oversized) {
+		t.Fatalf("ParseIdentity(oversized) = consumed %d/%d, err %v", consumed, len(oversized), parseErr)
+	}
+	bundle.DestinationAddressPolicies["svc"] = []RemoteELSAuthorization{{
+		Identity: oversized,
+		Kind:     RemoteELSAuthorizationPSK,
+		PSK:      [32]byte{1},
+	}}
+	if saveErr := store.Save(bundle); !errors.Is(saveErr, ErrInvalidBundle) {
+		t.Fatalf("Save(oversized RemoteELSAuthorization.Identity) = %v, want ErrInvalidBundle", saveErr)
+	}
+}
+
 func testStore(t *testing.T) *Store {
 	t.Helper()
 	store, err := NewStore(filepath.Join(t.TempDir(), "state", "router.bin"), filepath.Join(t.TempDir(), "keys", "master.bin"))

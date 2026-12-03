@@ -947,7 +947,7 @@ func (s *Store) validateBundle(bundle Bundle, fromDecode bool) error {
 			seen := make(map[foundation.Hash]struct{}, len(policies))
 			for _, policy := range policies {
 				identity, consumed, err := foundation.ParseIdentity(policy.Identity)
-				if err != nil || consumed != len(policy.Identity) || len(policy.Secret) > 0xffff {
+				if err != nil || consumed != len(policy.Identity) || len(policy.Identity) > 0xffff || len(policy.Secret) > 0xffff {
 					return ErrInvalidBundle
 				}
 				hash := identity.Hash()

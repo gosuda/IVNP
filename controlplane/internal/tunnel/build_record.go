@@ -520,15 +520,32 @@ func shortBuildKDF2(key [32]byte, input []byte) ([32]byte, [32]byte) {
 }
 
 func shortBuildHMACBytes(key [32]byte, data []byte) [32]byte {
-	var inner [128]byte
-	for i := range sha256.BlockSize {
-		inner[i] = 0x36
+	var innerHash [sha256.Size]byte
+	if len(data) <= sha256.BlockSize {
+		var inner [sha256.BlockSize * 2]byte
+		for i := range sha256.BlockSize {
+			inner[i] = 0x36
+		}
+		for i := range key {
+			inner[i] ^= key[i]
+		}
+		copy(inner[sha256.BlockSize:], data)
+		innerHash = sha256.Sum256(inner[:sha256.BlockSize+len(data)])
+		clear(inner[:])
+	} else {
+		var ipad [sha256.BlockSize]byte
+		for i := range sha256.BlockSize {
+			ipad[i] = 0x36
+		}
+		for i := range key {
+			ipad[i] ^= key[i]
+		}
+		h := sha256.New()
+		_, _ = h.Write(ipad[:])
+		_, _ = h.Write(data)
+		h.Sum(innerHash[:0])
+		clear(ipad[:])
 	}
-	for i := range key {
-		inner[i] ^= key[i]
-	}
-	copy(inner[sha256.BlockSize:], data)
-	innerHash := sha256.Sum256(inner[:sha256.BlockSize+len(data)])
 
 	var outer [sha256.BlockSize + sha256.Size]byte
 	for i := range sha256.BlockSize {
@@ -538,7 +555,10 @@ func shortBuildHMACBytes(key [32]byte, data []byte) [32]byte {
 		outer[i] ^= key[i]
 	}
 	copy(outer[sha256.BlockSize:], innerHash[:])
-	return sha256.Sum256(outer[:])
+	out := sha256.Sum256(outer[:])
+	clear(innerHash[:])
+	clear(outer[:])
+	return out
 }
 
 func shortBuildHMAC2(key, first [32]byte, counter byte) [32]byte {

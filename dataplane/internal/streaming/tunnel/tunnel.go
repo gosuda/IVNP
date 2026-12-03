@@ -1488,7 +1488,7 @@ func (n *TunnelNetwork) newConn(localID, remoteID uint32, peer foundation.Hash, 
 		rto:                dataplanestreaming.NewRTOEstimatorWithOptions(n.retransmit, n.effectiveMinRTO(), n != nil && n.wideRTOMargin),
 		retryHeapIdx:       -1,
 		readQueueLimit:     int32(n.effectiveReadCapacity()),
-		peerMaxPayloadSize: defaultPeerMaxPayloadSize,
+		peerMaxPayloadSize: uint16(min(defaultPeerMaxPayloadSize, n.effectiveLocalMaxPayloadSize())),
 		localID:            localID,
 		remoteID:           remoteID,
 		nextSequence:       1,
@@ -3544,13 +3544,21 @@ func (c *tunnelConn) sendACK(allowClosed bool) error {
 // +checklocksexclude:c.network.outboundMu
 func (c *tunnelConn) sendACKWithDelay(allowClosed bool, delayMs uint16) error {
 	var nackBuf [255 * 4]byte
+	optLen := 0
+	if delayMs > 0 {
+		optLen = 2
+	}
 	c.mu.Lock()
 	if c.remoteID == 0 || c.isDoneLocked() {
 		c.mu.Unlock()
 		return net.ErrClosed
 	}
+	wasPending := c.ackPending
+	prevUnacked := c.unackedInOrder
+	maxNACKBytes := max(min(int(c.peerMaxPayloadSize), c.network.effectiveLocalMaxPayloadSize())-optLen, 0)
+	maxNACKBytes = min(maxNACKBytes, len(nackBuf)) &^ 3
 	c.clearPendingACKLocked()
-	through, nacks := c.acknowledgmentsLocked(nackBuf[:])
+	through, nacks := c.acknowledgmentsLocked(nackBuf[:maxNACKBytes])
 	remoteID := c.remoteID
 	c.mu.Unlock()
 
@@ -3563,18 +3571,28 @@ func (c *tunnelConn) sendACKWithDelay(allowClosed bool, delayMs uint16) error {
 	}
 
 	wire, slabLease, err := c.network.marshalPacketSlab(packet)
-	if err != nil {
-		return err
+	if err == nil {
+		err = c.queueProtocolRequest(sendRequest{
+			connection:  c,
+			wire:        wire,
+			slabLease:   slabLease,
+			ctx:         c.network.ctx,
+			allowClosed: allowClosed,
+			unpaced:     true,
+			expendable:  true,
+		})
 	}
-	return c.queueProtocolRequest(sendRequest{
-		connection:  c,
-		wire:        wire,
-		slabLease:   slabLease,
-		ctx:         c.network.ctx,
-		allowClosed: allowClosed,
-		unpaced:     true,
-		expendable:  true,
-	})
+	if err != nil {
+		c.mu.Lock()
+		if c.remoteID != 0 && !c.isDoneLocked() && !c.ackPending {
+			if wasPending && c.unackedInOrder < prevUnacked {
+				c.unackedInOrder = prevUnacked
+			}
+			c.scheduleDelayedACKLocked()
+		}
+		c.mu.Unlock()
+	}
+	return err
 }
 
 // +checklocks:c.mu

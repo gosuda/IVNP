@@ -2,6 +2,7 @@ package sam
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -488,4 +489,43 @@ func testPrivateDestination(t *testing.T) string {
 	encoded := make([]byte, encoding.EncodedLen(len(identity)))
 	encoding.Encode(encoded, identity)
 	return string(encoded)
+}
+
+func TestPublicAddressModernDestinationDoesNotLeakPrivateKey(t *testing.T) {
+	publicKey, privateKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Modern Key-Certificate identity is 391 bytes (391 % 3 == 1), followed by
+	// private encryption and signing keys in SAM private destinations.
+	identity := make([]byte, foundation.IdentityBaseLength+7)
+	copy(identity[352:384], publicKey)
+	identity[384] = byte(foundation.CertificateKey)
+	identity[385], identity[386] = 0, 4
+	identity[387], identity[388] = 0, byte(foundation.SigningEdDSASHA512Ed25519)
+	identity[389], identity[390] = 0, byte(foundation.CryptoX25519)
+
+	encPriv := bytes.Repeat([]byte{0xab, 0xcd}, 16)
+	rawPrivate := append(append(append([]byte(nil), identity...), encPriv...), privateKey.Seed()...)
+	encoding := base64.NewEncoding("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-~")
+	privateDest := encoding.EncodeToString(rawPrivate)
+
+	gotPublic, addr, err := publicAddress(privateDest)
+	if err != nil {
+		t.Fatalf("publicAddress() error = %v", err)
+	}
+	decodedPublic, err := encoding.DecodeString(gotPublic)
+	if err != nil {
+		t.Fatalf("DecodeString(public) = %v", err)
+	}
+	if !bytes.Equal(decodedPublic, identity) {
+		t.Fatalf("decoded public len=%d, want exact %d-byte identity without trailing private key bytes", len(decodedPublic), len(identity))
+	}
+	parsed, consumed, err := foundation.ParseIdentity(decodedPublic)
+	if err != nil || consumed != len(decodedPublic) {
+		t.Fatalf("ParseIdentity(decodedPublic) = consumed %d/%d, err %v", consumed, len(decodedPublic), err)
+	}
+	if !strings.HasSuffix(addr.host, ".b32.i2p") || parsed.Hash() == (foundation.Hash{}) {
+		t.Fatalf("unexpected address %q / empty hash", addr.host)
+	}
 }

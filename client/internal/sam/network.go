@@ -802,6 +802,7 @@ func validSessionOption(key, value string) bool {
 func publicAddress(privateDestination string) (string, samAddr, error) {
 	encoding := base64.NewEncoding("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-~")
 	decoded := make([]byte, encoding.DecodedLen(len(privateDestination)))
+	defer clear(decoded)
 	n, err := encoding.Decode(decoded, []byte(privateDestination))
 	if err != nil {
 		return "", samAddr{}, err
@@ -810,7 +811,7 @@ func publicAddress(privateDestination string) (string, samAddr, error) {
 	if err != nil || used == 0 {
 		return "", samAddr{}, ErrProtocol
 	}
-	public := string(privateDestination[:encoding.EncodedLen(used)])
+	public := encoding.EncodeToString(identity.Bytes())
 	hash := identity.Hash()
 	b32 := strings.ToLower(base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(hash[:])) + ".b32.i2p"
 	return public, samAddr{host: b32}, nil

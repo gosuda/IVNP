@@ -1,6 +1,7 @@
 package router
 
 import (
+	"bytes"
 	"net"
 	"net/netip"
 	"sync"
@@ -278,4 +279,41 @@ func TestSSU2RelayIntroPublicPolicyRejectsNonPublicEndpoint(t *testing.T) {
 			t.Fatalf("public-policy Charlie hole-punched %d times for routable simnet endpoint, want 1", got)
 		}
 	})
+}
+
+func TestSSU2DeferRelayIntroClonesAliasedSignature(t *testing.T) {
+	mgr := &SSU2Manager{
+		started:             true,
+		ctx:                 t.Context(),
+		bindings:            TransportBindings{Clock: WallClock{}},
+		maxPending:          8,
+		timeout:             time.Second,
+		deferredRelayIntros: make(map[uint32]ssu2DeferredRelayIntro),
+	}
+	origSig := bytes.Repeat([]byte{0x5a}, 64)
+	aliasedBuf := append([]byte(nil), origSig...)
+	intro := dataplanessu2.RelayIntro{
+		Request: dataplanessu2.RelayRequest{
+			Nonce:     0x12345678,
+			Signature: aliasedBuf,
+		},
+	}
+	if !mgr.deferRelayIntro(nil, intro, 0) {
+		t.Fatal("deferRelayIntro = false, want true")
+	}
+	// Simulate authLoop overwriting/clearing plainBuf immediately after deferRelayIntro returns.
+	clear(aliasedBuf)
+	mgr.mu.Lock()
+	deferred, ok := mgr.deferredRelayIntros[0x12345678]
+	if ok {
+		deferred.timer.Stop()
+		delete(mgr.deferredRelayIntros, 0x12345678)
+	}
+	mgr.mu.Unlock()
+	if !ok {
+		t.Fatal("deferred RelayIntro missing")
+	}
+	if !bytes.Equal(deferred.intro.Request.Signature, origSig) {
+		t.Fatalf("deferred RelayIntro signature mutated after source buffer overwrite: got %x", deferred.intro.Request.Signature)
+	}
 }

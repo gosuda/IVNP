@@ -239,6 +239,7 @@ func (m *SSU2Manager) handleRelayRequest(alice *ssu2TransportSession, request da
 	m.relayForwards[request.Nonce] = ssu2RelayForward{alice: alice, charlie: charlie, source: source, expiresNano: ssu2TimeNano(m.nowLocked().Add(m.timeout))}
 	m.mu.Unlock()
 
+	request.Signature = bytes.Clone(request.Signature)
 	job := ssu2RelayStoreJob{nonce: request.Nonce, request: request, alice: alice, charlie: charlie, aliceInfo: aliceInfo, localHash: localHash}
 	select {
 	case jobs <- job:
@@ -444,6 +445,7 @@ func (m *SSU2Manager) deferRelayIntro(bob *ssu2TransportSession, intro dataplane
 			m.handleRelayIntroAttempt(deferred.bob, deferred.intro, deferred.attempt+1)
 		}
 	})
+	intro.Request.Signature = bytes.Clone(intro.Request.Signature)
 	m.deferredRelayIntros[nonce] = ssu2DeferredRelayIntro{
 		bob:         bob,
 		intro:       intro,

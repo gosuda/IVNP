@@ -1,6 +1,7 @@
 package netdb
 
 import (
+	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"testing"
@@ -64,5 +65,27 @@ func TestEncryptedLeaseSetAcceptsJavaMaximumEncryptedPayload(t *testing.T) {
 	set, err := ParseEncryptedLeaseSet(payload)
 	if err != nil || len(set.Bytes()) <= 4*1024 || len(set.EncryptedData) != MaxEncryptedLeaseSetDataBytes {
 		t.Fatalf("maximum Java Encrypted LS2 = %d total bytes, %d encrypted bytes, %v", len(set.Bytes()), len(set.EncryptedData), err)
+	}
+}
+
+func TestEncryptedLeaseSetHashLargePublicKeyNoPanic(t *testing.T) {
+	pub := make([]byte, 600)
+	for i := range pub {
+		pub[i] = byte(i)
+	}
+	set := EncryptedLeaseSet{
+		SigningType:      foundation.SigningRedDSASHA512Ed25519,
+		BlindedPublicKey: pub,
+	}
+	got := set.Hash()
+	h := sha256.New()
+	var prefix [2]byte
+	binary.BigEndian.PutUint16(prefix[:], uint16(set.SigningType))
+	_, _ = h.Write(prefix[:])
+	_, _ = h.Write(pub)
+	var want foundation.Hash
+	h.Sum(want[:0])
+	if got != want {
+		t.Fatalf("EncryptedLeaseSet.Hash(len=600) = %x, want %x", got, want)
 	}
 }

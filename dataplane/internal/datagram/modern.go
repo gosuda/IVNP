@@ -261,7 +261,7 @@ func (d V2) VerifyTargetAt(target foundation.Hash, now uint32) (bool, error) {
 	signed, _ := lease.Bytes(len(target) + len(d.signedRest))
 	copy(signed[:len(target)], target[:])
 	copy(signed[len(target):], d.signedRest)
-	defer lease.Release()
+	defer lease.ReleaseSensitive()
 	if d.Offline.Present() {
 		return foundation.VerifySignature(d.Offline.Type, d.Offline.PublicKey, nil, signed, d.Signature)
 	}
@@ -380,7 +380,7 @@ func marshalV2To(dst []byte, target foundation.Hash, from foundation.Identity, f
 	copy(signed[len(target):], dst[fromLen:off])
 	if signerTo != nil {
 		written, signErr := signerTo(dst[off:off+signatureLen], signed)
-		lease.Release()
+		lease.ReleaseSensitive()
 		if signErr != nil {
 			return 0, signErr
 		}
@@ -390,7 +390,7 @@ func marshalV2To(dst []byte, target foundation.Hash, from foundation.Identity, f
 		return total, nil
 	}
 	signature, err := signer(signed)
-	lease.Release()
+	lease.ReleaseSensitive()
 	if err != nil {
 		return 0, err
 	}

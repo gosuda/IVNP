@@ -17,6 +17,12 @@ const (
 
 	defaultPNLenBytes = 2
 	maxACKRanges      = 32
+
+	// MaxACKFrameLen is the worst-case RFC 9000 Section 19.3 encoded ACK frame
+	// size emitted by AppendACKRanges:
+	//   FrameACK(1) + Largest(8) + Delay(8) + RangeCount(1) + FirstRange(8)
+	//   + (maxACKRanges-1) * (Gap(8) + RangeLen(8)) = 522 bytes.
+	MaxACKFrameLen = 1 + 8 + 8 + 1 + 8 + (maxACKRanges-1)*16
 )
 
 // ACKRange represents an inclusive contiguous range [Start, End] of received

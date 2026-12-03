@@ -1517,3 +1517,135 @@ func TestDedicatedStreamingProfileSoftBackpressureAvoidsReset(t *testing.T) {
 		t.Fatal("expected at least one FlagDelayRequested backpressure signal")
 	}
 }
+
+func TestStreamingSendACKWithDelayRespectsPeerAndLocalMTU(t *testing.T) {
+	localDest, err := foundation.GenerateLegacyLocalDestination()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer localDest.ReleaseSensitive()
+
+	delivered := make(chan []byte, 4)
+	sender := captureTunnelSender(func(_ context.Context, delivery Delivery) error {
+		delivered <- append([]byte(nil), delivery.Payload...)
+		return nil
+	})
+
+	// DedicatedStreamingProfile has MaxPacketSize=15360 and MaxWindow=512
+	// (up to 1020 bytes of NACKs). With a peer advertising FlagMaxPacketSize=512
+	// and a 2-byte FlagDelayRequested option, standalone ACKs must stay within
+	// HeaderLen + 512 = 534 bytes so the peer's ParseWithLimit accepts them.
+	network, err := NewTunnelNetwork(TunnelNetworkConfig{
+		Destination:     localDest,
+		Sender:          sender,
+		RetransmitAfter: time.Second,
+		MaxRetries:      4,
+		Profile:         DedicatedStreamingProfile(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer network.Close()
+
+	conn := network.newConn(1, 2, foundation.Hash{1}, foundation.Identity{}, 1, 2, true)
+	defer conn.abort(false)
+	conn.mu.Lock()
+	conn.peerMaxPayloadSize = minPeerMaxPayloadSize // 512 bytes
+	conn.expect = 1
+	// Create 200 out-of-order holes so unbounded NACKs would be 800 bytes > 512.
+	conn.putReorderedLocked(201, []byte("tail"), false)
+	conn.mu.Unlock()
+
+	if err := conn.sendACKWithDelay(false, 50); err != nil {
+		t.Fatalf("sendACKWithDelay(50) = %v, want nil", err)
+	}
+	select {
+	case wire := <-delivered:
+		const peerLimit = HeaderLen + minPeerMaxPayloadSize
+		if len(wire) > peerLimit {
+			t.Fatalf("ACK wire len = %d > peer limit %d", len(wire), peerLimit)
+		}
+		pkt, parseErr := dataplanestreaming.ParseWithLimit(wire, peerLimit)
+		if parseErr != nil {
+			t.Fatalf("peer ParseWithLimit(%d): %v", peerLimit, parseErr)
+		}
+		if len(pkt.NACKs)+len(pkt.Options) > minPeerMaxPayloadSize {
+			t.Fatalf("NACKs(%d) + Options(%d) > %d", len(pkt.NACKs), len(pkt.Options), minPeerMaxPayloadSize)
+		}
+		if pkt.Flags&FlagDelayRequested == 0 || len(pkt.Options) != 2 {
+			t.Fatalf("expected 2-byte delay option, got flags=0x%x optLen=%d", pkt.Flags, len(pkt.Options))
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for standalone ACK packet")
+	}
+}
+
+func TestStreamingSendACKReArmsOnBackpressure(t *testing.T) {
+	network := &TunnelNetwork{
+		ctx:               t.Context(),
+		done:              make(chan struct{}),
+		outbound:          make(chan sendRequest, 1),
+		maxPacketSize:     MaxPacketSize,
+		delayedACKTimeout: time.Hour,
+	}
+	// Pre-fill the 1-slot outbound queue with no draining worker so
+	// sendACKWithDelay deterministically hits ErrTunnelBackpressure.
+	network.outbound <- sendRequest{}
+
+	conn := network.newConn(1, 2, foundation.Hash{1}, foundation.Identity{}, 1, 2, true)
+	defer conn.abort(false)
+
+	conn.mu.Lock()
+	conn.ackPending = true
+	conn.unackedInOrder = 5
+	conn.mu.Unlock()
+
+	err := conn.sendACKWithDelay(false, 0)
+	if !errors.Is(err, ErrTunnelBackpressure) {
+		t.Fatalf("sendACKWithDelay under saturation = %v, want ErrTunnelBackpressure", err)
+	}
+	conn.mu.Lock()
+	pendingAfter := conn.ackPending
+	unackedAfter := conn.unackedInOrder
+	conn.mu.Unlock()
+	if !pendingAfter || unackedAfter < 5 {
+		t.Fatalf("after backpressure: ackPending=%v unackedInOrder=%d, want true/>=5", pendingAfter, unackedAfter)
+	}
+}
+
+func TestStreamingNewConnClampsInitialPeerMaxPayloadSizeToLocalProfile(t *testing.T) {
+	localDest, err := foundation.GenerateLegacyLocalDestination()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer localDest.ReleaseSensitive()
+
+	sender := captureTunnelSender(func(_ context.Context, _ Delivery) error {
+		return nil
+	})
+	profile := StreamingProfile{MaxPacketSize: HeaderLen + 578} // 600 < defaultPeerMaxPayloadSize (1730) + HeaderLen
+	network, err := NewTunnelNetwork(TunnelNetworkConfig{
+		Destination:     localDest,
+		Sender:          sender,
+		RetransmitAfter: time.Second,
+		MaxRetries:      4,
+		Profile:         profile,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer network.Close()
+
+	conn := network.newConn(1, 2, foundation.Hash{1}, foundation.Identity{}, 1, 2, true)
+	defer conn.abort(false)
+	conn.mu.Lock()
+	gotMax := int(conn.peerMaxPayloadSize)
+	conn.mu.Unlock()
+	if gotMax != 578 {
+		t.Fatalf("initial peerMaxPayloadSize = %d, want 578", gotMax)
+	}
+	payload := bytes.Repeat([]byte("z"), 1500)
+	if n, writeErr := conn.Write(payload); writeErr != nil || n != len(payload) {
+		t.Fatalf("Write() with small local MaxPacketSize = %d, %v; want %d, nil", n, writeErr, len(payload))
+	}
+}

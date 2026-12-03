@@ -114,6 +114,7 @@ func (s ssu2SessionSender) send(ctx context.Context, message foundation.I2NPMess
 	// sendSessionDataContext revalidates liveness after every wait and copies
 	// each fragment before returning, so the view never outlives the call.
 	var frame [dataplanessu2.MaxIPv4PacketLen]byte
+	defer clear(frame[:])
 	return forEachSSU2I2NPFragment(frame[:], message, ssu2SessionPacketSize(s.session), func(payload []byte, last bool) error {
 		return s.manager.sendSessionDataContext(ctx, s.session, payload, ssu2SessionDataOptions{
 			reliable: true, congestionControlled: true, waitEgress: last, interruptible: interruptible,
