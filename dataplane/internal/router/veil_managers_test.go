@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/netip"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -599,8 +600,11 @@ func TestVQUICManagerFragmentedI2NPLossRecoveryAndFallback(t *testing.T) {
 	gotAtA := make(chan foundation.I2NPMessage, 4)
 	gotAtB := make(chan foundation.I2NPMessage, 4)
 
+	metricsA := observability.NewRegistry()
+	metricsB := observability.NewRegistry()
 	mgrA, err := NewVQUICManager(VQUICManagerConfig{
 		Peers:         peersA,
+		Metrics:       metricsA,
 		StaticPrivate: keyA.Bytes(),
 		ShortID:       shortID,
 		NetworkID:     netID,
@@ -611,6 +615,7 @@ func TestVQUICManagerFragmentedI2NPLossRecoveryAndFallback(t *testing.T) {
 	}
 	mgrB, err := NewVQUICManager(VQUICManagerConfig{
 		Peers:         peersB,
+		Metrics:       metricsB,
 		StaticPrivate: keyB.Bytes(),
 		ShortID:       shortID,
 		NetworkID:     netID,
@@ -646,6 +651,14 @@ func TestVQUICManagerFragmentedI2NPLossRecoveryAndFallback(t *testing.T) {
 
 	if err := mgrA.EnsureSession(ctx, localB.Hash()); err != nil {
 		t.Fatalf("VQUIC EnsureSession A->B: %v", err)
+	}
+	snapA := metricsA.Snapshot().Transport
+	snapB := metricsB.Snapshot().Transport
+	if snapA.VQUICHandshakeX25519MLKEM768 != 1 || snapA.VQUICHandshakeX25519 != 0 {
+		t.Fatalf("mgrA VQUIC handshake metrics = (pq=%d, x25519=%d), want (1, 0)", snapA.VQUICHandshakeX25519MLKEM768, snapA.VQUICHandshakeX25519)
+	}
+	if snapB.VQUICHandshakeX25519MLKEM768 != 1 || snapB.VQUICHandshakeX25519 != 0 {
+		t.Fatalf("mgrB VQUIC handshake metrics = (pq=%d, x25519=%d), want (1, 0)", snapB.VQUICHandshakeX25519MLKEM768, snapB.VQUICHandshakeX25519)
 	}
 	bigPayload := bytes.Repeat([]byte("vquic-chunked-i2np-"), 800) // ~15.2 KiB -> 14 UDP chunks + 1 dropped & retransmitted
 	exp := uint64(time.Now().Add(time.Minute).UnixMilli())
@@ -966,5 +979,286 @@ func TestVQUICActiveProbeFallbackFollowUpPacketsDirectAndSharedPortMux(t *testin
 	sock.setFallbackFlowChecker(func(netip.AddrPort) bool { return true })
 	if sock.fallbackFlowChecker.Load() != nil {
 		t.Fatal("setFallbackFlowChecker installed checker on closed socket")
+	}
+}
+
+type captureClientInitialUDPSocket struct {
+	UDPSocket
+	mu       sync.Mutex
+	captured [][]byte
+}
+
+func (c *captureClientInitialUDPSocket) WriteToUDPAddrPort(b []byte, addr netip.AddrPort) (int, error) {
+	if len(b) >= dataplanevquic.MinInitialBytes && b[0]&0xc0 == 0xc0 {
+		if pktType, ver, _, _, ok := dataplanevquic.PeekLongHeader(b); ok && ver == dataplanevquic.QUICVersion1 && pktType == dataplanevquic.PacketTypeInitial {
+			c.mu.Lock()
+			if len(c.captured) < 2 {
+				c.captured = append(c.captured, append([]byte(nil), b...))
+			}
+			c.mu.Unlock()
+		}
+	}
+	return c.UDPSocket.WriteToUDPAddrPort(b, addr)
+}
+
+// chaosServerFlightUDPSocket intercepts a VQUIC server's outbound 2-datagram PQ
+// server flight to exercise:
+//  1. Dropping the first PacketTypeHandshake (forcing client Initial retransmit
+//     -> server ErrReplayDetected -> cached flight retransmission).
+//  2. Reordering the retransmitted [Initial, Handshake] flight into [Handshake, Initial]
+//     preceded by spoofed garbage Initial and Handshake packets.
+type chaosServerFlightUDPSocket struct {
+	UDPSocket
+	mu               sync.Mutex
+	droppedFirstHS   bool
+	reorderedRetx    bool
+	bufferedRetxInit []byte
+}
+
+func (c *chaosServerFlightUDPSocket) WriteToUDPAddrPort(b []byte, addr netip.AddrPort) (int, error) {
+	if len(b) >= 24 && b[0]&0xc0 == 0xc0 {
+		if pktType, ver, _, _, ok := dataplanevquic.PeekLongHeader(b); ok && ver == dataplanevquic.QUICVersion1 {
+			c.mu.Lock()
+			// Phase 1: Drop the very first server Handshake packet so the client must retransmit Initial.
+			if pktType == dataplanevquic.PacketTypeHandshake && !c.droppedFirstHS {
+				c.droppedFirstHS = true
+				c.mu.Unlock()
+				return len(b), nil
+			}
+			// Phase 2: On the server's cached flight retransmission, hold Initial until Handshake arrives,
+			// then inject spoofed garbage and deliver [Handshake, Initial] out of order.
+			if c.droppedFirstHS && !c.reorderedRetx {
+				if pktType == dataplanevquic.PacketTypeInitial && c.bufferedRetxInit == nil {
+					c.bufferedRetxInit = append([]byte(nil), b...)
+					c.mu.Unlock()
+					return len(b), nil
+				}
+				if pktType == dataplanevquic.PacketTypeHandshake && c.bufferedRetxInit != nil {
+					heldInit := c.bufferedRetxInit
+					c.bufferedRetxInit = nil
+					c.reorderedRetx = true
+					c.mu.Unlock()
+
+					spoofInit := append([]byte(nil), heldInit...)
+					spoofInit[len(spoofInit)-1] ^= 0xff
+					spoofHS := append([]byte(nil), b...)
+					spoofHS[len(spoofHS)-1] ^= 0xff
+					_, _ = c.UDPSocket.WriteToUDPAddrPort(spoofInit, addr)
+					_, _ = c.UDPSocket.WriteToUDPAddrPort(spoofHS, addr)
+					_, _ = c.UDPSocket.WriteToUDPAddrPort(b, addr)
+					return c.UDPSocket.WriteToUDPAddrPort(heldInit, addr)
+				}
+			}
+			c.mu.Unlock()
+		}
+	}
+	return c.UDPSocket.WriteToUDPAddrPort(b, addr)
+}
+
+func TestVQUICManagerPQReorderLossRetransmitCacheAndNoFallbackLeak(t *testing.T) {
+	now := time.Now().UTC()
+	const netID uint8 = 77
+	shortID, err := veil.ParseShortID("1122334455667788")
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyA, err := veil.GenerateX25519Key()
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyB, err := veil.GenerateX25519Key()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sockA, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sockA.Close()
+	sockB, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sockB.Close()
+
+	// Fallback UDP sink counts every datagram leaked to fallback.
+	fallbackUDP, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fallbackRecv atomic.Int32
+	fallbackSignal := make(chan struct{}, 8)
+	fallbackDone := make(chan struct{})
+	go func() {
+		defer close(fallbackDone)
+		buf := make([]byte, 2048)
+		for {
+			_, _, readErr := fallbackUDP.ReadFromUDP(buf)
+			if readErr != nil {
+				return
+			}
+			fallbackRecv.Add(1)
+			select {
+			case fallbackSignal <- struct{}{}:
+			default:
+			}
+		}
+	}()
+	t.Cleanup(func() {
+		_ = fallbackUDP.Close()
+		<-fallbackDone
+	})
+
+	addrA := sockA.LocalAddr().(*net.UDPAddr)
+	addrB := sockB.LocalAddr().(*net.UDPAddr)
+	localA := newVeilTestLocal(t, netID, []transportTestAddress{{
+		Transport: "VQUIC",
+		Cost:      3,
+		Options: []transportTestOption{
+			{Key: "host", Value: "127.0.0.1"},
+			{Key: "port", Value: strconv.Itoa(addrA.Port)},
+			{Key: "pk", Value: foundation.EncodeI2PBase64(keyA.PublicKey().Bytes())},
+			{Key: "sid", Value: veil.FormatShortID(shortID)},
+			{Key: "sni", Value: "fonts.gstatic.com"},
+			{Key: "v", Value: "1"},
+		},
+	}}, now)
+	localB := newVeilTestLocal(t, netID, []transportTestAddress{{
+		Transport: "VQUIC",
+		Cost:      3,
+		Options: []transportTestOption{
+			{Key: "host", Value: "127.0.0.1"},
+			{Key: "port", Value: strconv.Itoa(addrB.Port)},
+			{Key: "pk", Value: foundation.EncodeI2PBase64(keyB.PublicKey().Bytes())},
+			{Key: "sid", Value: veil.FormatShortID(shortID)},
+			{Key: "sni", Value: "fonts.gstatic.com"},
+			{Key: "v", Value: "1"},
+		},
+	}}, now)
+
+	peersA := newTransportTestPeers()
+	peersB := newTransportTestPeers()
+	if err := peersA.AdmitRouterInfo(localB.Snapshot(), uint64(now.UnixMilli())); err != nil {
+		t.Fatal(err)
+	}
+	if err := peersB.AdmitRouterInfo(localA.Snapshot(), uint64(now.UnixMilli())); err != nil {
+		t.Fatal(err)
+	}
+
+	metricsA := observability.NewRegistry()
+	metricsB := observability.NewRegistry()
+	mgrA, err := NewVQUICManager(VQUICManagerConfig{
+		Peers:         peersA,
+		Metrics:       metricsA,
+		StaticPrivate: keyA.Bytes(),
+		ShortID:       shortID,
+		NetworkID:     netID,
+		AllowedSNIs:   []string{"fonts.gstatic.com"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgrB, err := NewVQUICManager(VQUICManagerConfig{
+		Peers:         peersB,
+		Metrics:       metricsB,
+		StaticPrivate: keyB.Bytes(),
+		ShortID:       shortID,
+		NetworkID:     netID,
+		AllowedSNIs:   []string{"fonts.gstatic.com"},
+		FallbackAddr:  fallbackUDP.LocalAddr().String(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	captureA := &captureClientInitialUDPSocket{UDPSocket: sockA}
+	chaosB := &chaosServerFlightUDPSocket{UDPSocket: sockB}
+	if err := mgrA.Start(ctx, TransportBindings{
+		VQUIC:      captureA,
+		LocalInfo:  localA,
+		Clock:      WallClock{},
+		HandleI2NP: func(foundation.I2NPMessage, uint64, bool) error { return nil },
+	}); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = mgrA.Close(); _ = mgrA.Wait() }()
+	gotAtB := make(chan foundation.I2NPMessage, 2)
+	if err := mgrB.Start(ctx, TransportBindings{
+		VQUIC:      chaosB,
+		LocalInfo:  localB,
+		Clock:      WallClock{},
+		HandleI2NP: func(msg foundation.I2NPMessage, _ uint64, _ bool) error { gotAtB <- msg; return nil },
+	}); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = mgrB.Close(); _ = mgrB.Wait() }()
+
+	// 1. Handshake must survive dropped HS[0] -> client Initial retransmit -> server
+	// ErrReplayDetected cache retransmit -> spoofed + reordered [HS, Initial] delivery!
+	if err := mgrA.EnsureSession(ctx, localB.Hash()); err != nil {
+		t.Fatalf("VQUIC EnsureSession under loss+reorder+spoof chaos: %v", err)
+	}
+	chaosB.mu.Lock()
+	droppedFirst := chaosB.droppedFirstHS
+	reordered := chaosB.reorderedRetx
+	chaosB.mu.Unlock()
+	captureA.mu.Lock()
+	captured := append([][]byte(nil), captureA.captured...)
+	captureA.mu.Unlock()
+	if !droppedFirst || !reordered || len(captured) != 2 {
+		t.Fatalf("chaos assertions failed: droppedFirst=%t reordered=%t captured=%d", droppedFirst, reordered, len(captured))
+	}
+	if got := fallbackRecv.Load(); got != 0 {
+		t.Fatalf("client Initial retransmit leaked %d packets to external fallback", got)
+	}
+	snapA := metricsA.Snapshot().Transport
+	snapB := metricsB.Snapshot().Transport
+	if snapA.VQUICHandshakeX25519MLKEM768 != 1 || snapB.VQUICHandshakeX25519MLKEM768 != 1 {
+		t.Fatalf("expected PQ VQUIC handshake metrics = 1 on both peers, got A=%d B=%d",
+			snapA.VQUICHandshakeX25519MLKEM768, snapB.VQUICHandshakeX25519MLKEM768)
+	}
+
+	// 2. Late duplicate ClientInitial from the SAME IP:port during the 5s completed stub
+	// window must be silently dropped (ZERO fallback leak).
+	for _, pkt := range captured {
+		if _, err := sockA.WriteToUDPAddrPort(pkt, addrB.AddrPort()); err != nil {
+			t.Fatalf("same-source post-completion replay write: %v", err)
+		}
+	}
+	// Send a valid I2NP message over the same remote-sharded authLoop worker and
+	// wait for B's HandleI2NP delivery before asserting zero fallback leakage.
+	if err := mgrA.Send(ctx, localB.Hash(), foundation.I2NPMessage{
+		Header:  foundation.I2NPHeader{Type: foundation.I2NPData, ID: 901, Expiration: uint64(time.Now().Add(time.Minute).UnixMilli())},
+		Payload: []byte("sync-check"),
+	}); err != nil {
+		t.Fatalf("sync Send: %v", err)
+	}
+	select {
+	case <-gotAtB:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for sync I2NP delivery at B")
+	}
+	if got := fallbackRecv.Load(); got != 0 {
+		t.Fatalf("same-source post-completion duplicate Initial leaked %d packets to fallback", got)
+	}
+
+	// 3. Replaying the same captured ClientInitial from a DIFFERENT source endpoint
+	// must forward to fallback (preserving active-probing indistinguishability).
+	otherSock, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer otherSock.Close()
+	for _, pkt := range captured {
+		if _, err := otherSock.WriteToUDPAddrPort(pkt, addrB.AddrPort()); err != nil {
+			t.Fatalf("different-source replay write: %v", err)
+		}
+	}
+	select {
+	case <-fallbackSignal:
+	case <-ctx.Done():
+		t.Fatal("different-source Initial replay was not forwarded to fallback")
 	}
 }

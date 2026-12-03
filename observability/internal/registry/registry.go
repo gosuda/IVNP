@@ -97,6 +97,7 @@ type transportMetrics struct {
 	connections, disconnections, handshakeFailures                           atomic.Uint64
 	ntcp2Sessions, ssu2Sessions, vtlsSessions, vquicSessions                 atomic.Uint64
 	vtlsHandshakeX25519, vtlsHandshakeX25519MLKEM768                         atomic.Uint64
+	vquicHandshakeX25519, vquicHandshakeX25519MLKEM768                       atomic.Uint64
 	raceAttempts, ssu2RaceWins, ntcp2RaceWins, sessionReuses, ssu2Promotions atomic.Uint64
 	_                                                                        parallelism.CacheLinePad
 	receivedBytes                                                            atomic.Uint64
@@ -185,6 +186,7 @@ type TransportSnapshot struct {
 	Connections, Disconnections, HandshakeFailures, ReceivedBytes, SentBytes, Sessions uint64
 	NTCP2Sessions, SSU2Sessions, VTLSSessions, VQUICSessions                           uint64
 	VTLSHandshakeX25519, VTLSHandshakeX25519MLKEM768                                   uint64
+	VQUICHandshakeX25519, VQUICHandshakeX25519MLKEM768                                 uint64
 	RaceAttempts, SSU2RaceWins, NTCP2RaceWins, SessionReuses, SSU2Promotions           uint64
 }
 type NetDBSnapshot struct{ Lookups, LookupFailures, Stores, StoreFailures, Routers, Floodfills uint64 }
@@ -391,9 +393,11 @@ func (r *Registry) Snapshot() Snapshot {
 			SentBytes: s.transport.sentBytes.Load(), Sessions: ntcp2Sessions + ssu2Sessions + vtlsSessions + vquicSessions,
 			NTCP2Sessions: ntcp2Sessions, SSU2Sessions: ssu2Sessions,
 			VTLSSessions: vtlsSessions, VQUICSessions: vquicSessions,
-			VTLSHandshakeX25519:         s.transport.vtlsHandshakeX25519.Load(),
-			VTLSHandshakeX25519MLKEM768: s.transport.vtlsHandshakeX25519MLKEM768.Load(),
-			RaceAttempts:                s.transport.raceAttempts.Load(), SSU2RaceWins: s.transport.ssu2RaceWins.Load(),
+			VTLSHandshakeX25519:          s.transport.vtlsHandshakeX25519.Load(),
+			VTLSHandshakeX25519MLKEM768:  s.transport.vtlsHandshakeX25519MLKEM768.Load(),
+			VQUICHandshakeX25519:         s.transport.vquicHandshakeX25519.Load(),
+			VQUICHandshakeX25519MLKEM768: s.transport.vquicHandshakeX25519MLKEM768.Load(),
+			RaceAttempts:                 s.transport.raceAttempts.Load(), SSU2RaceWins: s.transport.ssu2RaceWins.Load(),
 			NTCP2RaceWins: s.transport.ntcp2RaceWins.Load(), SessionReuses: s.transport.sessionReuses.Load(),
 			SSU2Promotions: s.transport.ssu2Promotions.Load(),
 		},
@@ -553,6 +557,16 @@ func (r *Registry) IncTransportVTLSHandshakeX25519() {
 func (r *Registry) IncTransportVTLSHandshakeX25519MLKEM768() {
 	if s := r.metrics(); s != nil {
 		s.transport.vtlsHandshakeX25519MLKEM768.Add(1)
+	}
+}
+func (r *Registry) IncTransportVQUICHandshakeX25519() {
+	if s := r.metrics(); s != nil {
+		s.transport.vquicHandshakeX25519.Add(1)
+	}
+}
+func (r *Registry) IncTransportVQUICHandshakeX25519MLKEM768() {
+	if s := r.metrics(); s != nil {
+		s.transport.vquicHandshakeX25519MLKEM768.Add(1)
 	}
 }
 func (r *Registry) IncTransportRaceAttempts() {

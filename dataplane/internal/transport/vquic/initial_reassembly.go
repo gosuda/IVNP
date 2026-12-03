@@ -3,6 +3,7 @@ package vquic
 import (
 	"bytes"
 	"cmp"
+	"net/netip"
 	"slices"
 	"sync"
 	"time"
@@ -58,19 +59,33 @@ type initialAssemblyEntry struct {
 	rawPackets [][]byte
 }
 
+type initialAssemblyKey struct {
+	remote netip.AddrPort
+	dcid   [ConnIDLen]byte
+}
+
+func normalizeAssemblyRemote(remote netip.AddrPort) netip.AddrPort {
+	if !remote.IsValid() {
+		return netip.AddrPort{}
+	}
+	return netip.AddrPortFrom(remote.Addr().Unmap(), remote.Port())
+}
+
 // InitialAssembler reassembles single-packet (legacy v0.10.5) and multi-packet
 // (Chrome QUICHE 2x 1250B) QUIC v1 Initial ClientHellos in bounded memory while
 // retaining the original raw datagrams for verbatim active-probe fallback.
+// Entries are keyed by normalized (remote, DCID) so an off-path spoofer cannot
+// disrupt an in-progress assembly by injecting forged fragments for the same DCID.
 type InitialAssembler struct {
 	mu sync.Mutex
 	// +checklocks:mu
-	entries map[[ConnIDLen]byte]*initialAssemblyEntry
+	entries map[initialAssemblyKey]*initialAssemblyEntry
 }
 
 // NewInitialAssembler creates a bounded multi-packet QUIC Initial reassembler.
 func NewInitialAssembler() *InitialAssembler {
 	return &InitialAssembler{
-		entries: make(map[[ConnIDLen]byte]*initialAssemblyEntry),
+		entries: make(map[initialAssemblyKey]*initialAssemblyEntry),
 	}
 }
 
@@ -79,7 +94,7 @@ func NewInitialAssembler() *InitialAssembler {
 // ClientHello is available.
 //
 // +checklocksexclude:a.mu
-func (a *InitialAssembler) Push(datagram []byte, now time.Time) InitialAssemblyResult {
+func (a *InitialAssembler) Push(remote netip.AddrPort, datagram []byte, now time.Time) InitialAssemblyResult {
 	fallbackSingle := func() InitialAssemblyResult {
 		return InitialAssemblyResult{
 			Status:     InitialAssemblyFallback,
@@ -143,7 +158,7 @@ func (a *InitialAssembler) Push(datagram []byte, now time.Time) InitialAssemblyR
 	if a == nil {
 		return fallbackSingle()
 	}
-	return a.pushMultiPacket(dcidArr, scidArr, scidLen, frames, datagram, now)
+	return a.pushMultiPacket(normalizeAssemblyRemote(remote), dcidArr, scidArr, scidLen, frames, datagram, now)
 }
 
 func tryCompleteSinglePacketCH(frames []CryptoFrame) (chMsg []byte, complete bool, invalid bool) {
@@ -183,6 +198,7 @@ func tryCompleteSinglePacketCH(frames []CryptoFrame) (chMsg []byte, complete boo
 
 // +checklocksexclude:a.mu
 func (a *InitialAssembler) pushMultiPacket(
+	remote netip.AddrPort,
 	dcid [ConnIDLen]byte,
 	scid [ConnIDLen]byte,
 	scidLen uint8,
@@ -193,13 +209,14 @@ func (a *InitialAssembler) pushMultiPacket(
 	if now.IsZero() {
 		now = time.Now()
 	}
+	key := initialAssemblyKey{remote: remote, dcid: dcid}
 	a.mu.Lock()
 	if a.entries == nil {
-		a.entries = make(map[[ConnIDLen]byte]*initialAssemblyEntry)
+		a.entries = make(map[initialAssemblyKey]*initialAssemblyEntry)
 	}
 	a.sweepExpiredLocked(now)
 
-	entry := a.entries[dcid]
+	entry := a.entries[key]
 	if entry == nil {
 		if len(a.entries) >= maxInitialAssemblerEntries {
 			a.evictOldestLocked()
@@ -209,10 +226,10 @@ func (a *InitialAssembler) pushMultiPacket(
 			scidLen:   scidLen,
 			createdAt: now,
 		}
-		a.entries[dcid] = entry
+		a.entries[key] = entry
 	} else if entry.scidLen != scidLen || !bytes.Equal(entry.scid[:entry.scidLen], scid[:scidLen]) {
 		raw := append(entry.rawPackets, append([]byte(nil), datagram...))
-		delete(a.entries, dcid)
+		delete(a.entries, key)
 		a.mu.Unlock()
 		return InitialAssemblyResult{Status: InitialAssemblyFallback, RawPackets: raw}
 	}
@@ -227,7 +244,7 @@ func (a *InitialAssembler) pushMultiPacket(
 		}
 		if f.Offset > maxInitialClientHelloBytes || uint64(len(f.Data)) > maxInitialClientHelloBytes-f.Offset {
 			raw := entry.rawPackets
-			delete(a.entries, dcid)
+			delete(a.entries, key)
 			a.mu.Unlock()
 			return InitialAssemblyResult{Status: InitialAssemblyFallback, RawPackets: raw}
 		}
@@ -245,21 +262,21 @@ func (a *InitialAssembler) pushMultiPacket(
 	if len(entry.ranges) > 0 && entry.ranges[0].start == 0 && entry.ranges[0].end >= 4 {
 		if entry.buf[0] != veil.TLSHandshakeClientHello {
 			raw := entry.rawPackets
-			delete(a.entries, dcid)
+			delete(a.entries, key)
 			a.mu.Unlock()
 			return InitialAssemblyResult{Status: InitialAssemblyFallback, RawPackets: raw}
 		}
 		wantTotal := 4 + (int(entry.buf[1])<<16 | int(entry.buf[2])<<8 | int(entry.buf[3]))
 		if wantTotal < 42 || wantTotal > maxInitialClientHelloBytes {
 			raw := entry.rawPackets
-			delete(a.entries, dcid)
+			delete(a.entries, key)
 			a.mu.Unlock()
 			return InitialAssemblyResult{Status: InitialAssemblyFallback, RawPackets: raw}
 		}
 		if entry.ranges[0].end >= wantTotal {
 			chMsg := append([]byte(nil), entry.buf[:wantTotal]...)
 			raw := entry.rawPackets
-			delete(a.entries, dcid)
+			delete(a.entries, key)
 			a.mu.Unlock()
 
 			parsed, parseErr := veil.ParseClientHello(chMsg)
@@ -280,7 +297,7 @@ func (a *InitialAssembler) pushMultiPacket(
 
 	if len(entry.rawPackets) >= maxInitialPacketsPerDCID {
 		raw := entry.rawPackets
-		delete(a.entries, dcid)
+		delete(a.entries, key)
 		a.mu.Unlock()
 		return InitialAssemblyResult{Status: InitialAssemblyFallback, RawPackets: raw}
 	}
@@ -299,7 +316,7 @@ func (a *InitialAssembler) sweepExpiredLocked(now time.Time) {
 
 // +checklocks:a.mu
 func (a *InitialAssembler) evictOldestLocked() {
-	var oldestKey [ConnIDLen]byte
+	var oldestKey initialAssemblyKey
 	var oldestTime time.Time
 	first := true
 	for k, e := range a.entries {

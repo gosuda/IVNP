@@ -996,7 +996,7 @@ func (b *sharedUDPBinding) vquicInitWorker(ch <-chan sharedUDPPacket, asm *datap
 			pkt.lease.Release()
 			continue
 		}
-		res := asm.Push(data, time.Now())
+		res := asm.Push(pkt.remote, data, time.Now())
 		if res.Status == dataplanevquic.InitialAssemblyPending {
 			pkt.lease.Release()
 			continue

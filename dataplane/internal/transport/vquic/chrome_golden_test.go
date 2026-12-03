@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/binary"
+	"net/netip"
 	"testing"
 	"time"
 
@@ -86,11 +87,11 @@ func TestGoldenChrome158VQUICWireInitialAndTransportParams(t *testing.T) {
 		if i%2 == 1 {
 			order = [][]byte{initPkts[1], initPkts[0]}
 		}
-		if r0 := asm.Push(order[0], now); r0.Status != InitialAssemblyPending {
+		if r0 := asm.Push(netip.AddrPort{}, order[0], now); r0.Status != InitialAssemblyPending {
 			clientHS.Wipe()
 			t.Fatalf("run[%d] push[0] status = %v, want Pending", i, r0.Status)
 		}
-		r1 := asm.Push(order[1], now)
+		r1 := asm.Push(netip.AddrPort{}, order[1], now)
 		if r1.Status != InitialAssemblyComplete || r1.SCIDLen != 0 {
 			clientHS.Wipe()
 			t.Fatalf("run[%d] push[1] status=%v scidLen=%d, want Complete/0", i, r1.Status, r1.SCIDLen)
@@ -125,8 +126,17 @@ func TestGoldenChrome158VQUICWireInitialAndTransportParams(t *testing.T) {
 				clientHS.Wipe()
 				t.Fatalf("AcceptClientInitialPackets: %v", acceptErr)
 			}
+			// PQ SNI fonts.gstatic.com negotiates X25519MLKEM768 across 2 MTU-safe UDP datagrams.
+			if len(srvFlight) != 2 || len(srvFlight[0]) > 1232 || srvHS.NegotiatedGroup != veil.GroupX25519MLKEM768 {
+				srvHS.Wipe()
+				srvHS.Client1RTT.Wipe()
+				srvHS.Server1RTT.Wipe()
+				clientHS.Wipe()
+				t.Fatalf("PQ server flight = (count=%d initLen=%d group=0x%04x), want (2, <=1232, X25519MLKEM768)",
+					len(srvFlight), len(srvFlight[0]), srvHS.NegotiatedGroup)
+			}
 			// Server flight echoes client SCID=0 as DCID=0 and carries 8B server SCID.
-			sType, sVer, sDCID, sSCID, sOK := PeekLongHeader(srvFlight)
+			sType, sVer, sDCID, sSCID, sOK := PeekLongHeader(srvFlight[0])
 			if !sOK || sType != PacketTypeInitial || sVer != QUICVersion1 || len(sDCID) != 0 || len(sSCID) != ConnIDLen {
 				srvHS.Wipe()
 				srvHS.Client1RTT.Wipe()
@@ -134,13 +144,21 @@ func TestGoldenChrome158VQUICWireInitialAndTransportParams(t *testing.T) {
 				clientHS.Wipe()
 				t.Fatalf("server Initial header ok=%t type=%d ver=%#x dcid=%d scid=%d", sOK, sType, sVer, len(sDCID), len(sSCID))
 			}
-			cliFin, c1, s1, _, psfErr := clientHS.ProcessServerFlight(srvFlight)
-			if psfErr != nil {
+			complete, cliFin, c1, s1, _, psfErr := clientHS.ConsumeServerFlightDatagram(srvFlight[0])
+			if psfErr != nil || complete {
 				srvHS.Wipe()
 				srvHS.Client1RTT.Wipe()
 				srvHS.Server1RTT.Wipe()
 				clientHS.Wipe()
-				t.Fatalf("ProcessServerFlight: %v", psfErr)
+				t.Fatalf("ConsumeServerFlightDatagram[0]: complete=%t err=%v", complete, psfErr)
+			}
+			complete, cliFin, c1, s1, _, psfErr = clientHS.ConsumeServerFlightDatagram(srvFlight[1])
+			if psfErr != nil || !complete || clientHS.NegotiatedGroup() != veil.GroupX25519MLKEM768 {
+				srvHS.Wipe()
+				srvHS.Client1RTT.Wipe()
+				srvHS.Server1RTT.Wipe()
+				clientHS.Wipe()
+				t.Fatalf("ConsumeServerFlightDatagram[1]: complete=%t group=0x%04x err=%v", complete, clientHS.NegotiatedGroup(), psfErr)
 			}
 			srvReply, _, pcfErr := srvHS.ProcessClientFinished(cliFin)
 			if pcfErr != nil {
@@ -231,9 +249,12 @@ func TestGoldenVQUICLegacyV0105SinglePacketSCID8Ed25519Compat(t *testing.T) {
 	if gotSNI != sni || srvHS.ClientSCIDLen != ConnIDLen || srvHS.ClientSCID != scid {
 		t.Fatalf("legacy server state mismatch: sni=%q scidLen=%d", gotSNI, srvHS.ClientSCIDLen)
 	}
+	if len(srvFlight) != 1 || srvHS.NegotiatedGroup != veil.GroupX25519 {
+		t.Fatalf("legacy v0.10.5 client must get 1 coalesced X25519 datagram: count=%d group=0x%04x", len(srvFlight), srvHS.NegotiatedGroup)
+	}
 
 	// Verify server echoes 8-byte client SCID and signs bound cert with Ed25519!
-	pktType, gotDCID, gotSCID, _, initPlain, consumed, err := OpenLongHeaderPacket(srvFlight, serverInit)
+	pktType, gotDCID, gotSCID, _, initPlain, consumed, err := OpenLongHeaderPacket(srvFlight[0], serverInit)
 	if err != nil || pktType != PacketTypeInitial || !bytes.Equal(gotDCID, scid[:]) || len(gotSCID) != ConnIDLen {
 		t.Fatalf("open legacy server Initial: type=%d dcidMatch=%t err=%v", pktType, bytes.Equal(gotDCID, scid[:]), err)
 	}
@@ -273,7 +294,7 @@ func TestGoldenVQUICLegacyV0105SinglePacketSCID8Ed25519Compat(t *testing.T) {
 	}
 	defer cliHSCipher.Wipe()
 
-	_, _, _, _, hsPlain, _, err := OpenLongHeaderPacket(srvFlight[consumed:], srvHSCipher)
+	_, _, _, _, hsPlain, _, err := OpenLongHeaderPacket(srvFlight[0][consumed:], srvHSCipher)
 	if err != nil {
 		t.Fatal(err)
 	}
