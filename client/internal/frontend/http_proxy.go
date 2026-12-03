@@ -24,6 +24,7 @@ const (
 	defaultOutproxyWarmupInterval = 5 * time.Minute
 	defaultOutproxyWarmupRetry    = 30 * time.Second
 	defaultOutproxyWarmupTimeout  = 30 * time.Second
+	maxHTTPCloseTeardownTimeout   = 2 * time.Second
 	maxHTTPOutproxies             = 16
 	i2pHTTPUserAgent              = "MYOB/6.66 (AN/ON)"
 	outproxyHTTPUserAgent         = "Mozilla/5.0 (Windows NT 10.0; rv:128.0) Gecko/20100101 Firefox/128.0"
@@ -295,6 +296,7 @@ func (p *HTTPProxy) forwardOutproxyConnect(w http.ResponseWriter, request *http.
 	if response.StatusCode != http.StatusOK {
 		defer response.Body.Close()
 		writeHTTPResponse(w, response)
+		_ = outbound.SetWriteDeadline(time.Now().Add(min(p.config.ReadTimeout, maxHTTPCloseTeardownTimeout)))
 		return
 	}
 	if err = outbound.SetDeadline(time.Time{}); err != nil {
@@ -382,6 +384,9 @@ func (p *HTTPProxy) exchangeHTTP(w http.ResponseWriter, request *http.Request, o
 	}
 	defer response.Body.Close()
 	writeHTTPResponse(w, response)
+	// Bound teardown Close() after the complete response is flushed so a peer
+	// that already disappeared cannot hold this proxy slot for ReadTimeout.
+	_ = outbound.SetWriteDeadline(time.Now().Add(min(p.config.ReadTimeout, maxHTTPCloseTeardownTimeout)))
 }
 
 func writeHTTPResponse(w http.ResponseWriter, response *http.Response) {
@@ -393,6 +398,9 @@ func writeHTTPResponse(w http.ResponseWriter, response *http.Response) {
 	dst.Set("Connection", "close")
 	w.WriteHeader(response.StatusCode)
 	_, _ = io.Copy(w, response.Body)
+	if flusher, ok := w.(http.Flusher); ok {
+		flusher.Flush()
+	}
 }
 
 func (p *HTTPProxy) dialOutproxy(parent context.Context) (net.Conn, error) {
