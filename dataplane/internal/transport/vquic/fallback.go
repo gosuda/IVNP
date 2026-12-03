@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"gosuda.org/ivnp/dataplane/internal/transport/veil"
@@ -54,8 +55,9 @@ type UDPFallbackProxy struct {
 	// +checklocks:mu
 	closed bool
 	// +checklocks:mu
-	slots map[netip.AddrPort]*fallbackSlot
-	wg    sync.WaitGroup
+	slots       map[netip.AddrPort]*fallbackSlot
+	activeCount atomic.Int32
+	wg          sync.WaitGroup
 }
 
 // NewUDPFallbackProxy creates a bounded UDP active-probe relay with default
@@ -100,19 +102,46 @@ func (p *UDPFallbackProxy) nowNano() int64 {
 	return int64(time.Since(p.epoch))
 }
 
+func normalizeFallbackSource(source netip.AddrPort) netip.AddrPort {
+	if !source.IsValid() {
+		return source
+	}
+	return netip.AddrPortFrom(source.Addr().Unmap(), source.Port())
+}
+
+// HasFlow reports whether source currently owns an active fallback UDP relay
+// slot, allowing follow-up QUIC Handshake/0-RTT/1-RTT packets (with arbitrary
+// upstream CDN SCID lengths) to be relayed without opening new sockets.
+func (p *UDPFallbackProxy) HasFlow(source netip.AddrPort) bool {
+	if p == nil || !source.IsValid() || p.activeCount.Load() == 0 {
+		return false
+	}
+	norm := normalizeFallbackSource(source)
+	p.mu.Lock()
+	_, ok := p.slots[norm]
+	p.mu.Unlock()
+	return ok
+}
+
 // Forward relays rawDatagram from source to target and delivers upstream UDP
 // replies back via reply(source, datagram), enforcing per-subnet concurrency,
-// anti-amplification, byte/packet caps, and Gear-2 slow-rate pacing.
+// anti-amplification, byte/packet caps, and Gear-2 slow-rate pacing. When
+// target is empty, Forward reuses an existing active slot for source if present
+// and never opens a new upstream socket.
 func (p *UDPFallbackProxy) Forward(ctx context.Context, source netip.AddrPort, target string, rawDatagram []byte, reply func(netip.AddrPort, []byte)) error {
-	if target == "" || !source.IsValid() || len(rawDatagram) == 0 {
+	if !source.IsValid() || len(rawDatagram) == 0 {
 		return nil
 	}
-	slot, err := p.getOrOpenSlot(ctx, source, target, reply)
-	if err != nil {
+	if target == "" && p.activeCount.Load() == 0 {
+		return nil
+	}
+	normSource := normalizeFallbackSource(source)
+	slot, err := p.getOrOpenSlot(ctx, normSource, source, target, reply)
+	if err != nil || slot == nil {
 		return err
 	}
 	if !slot.flow.RecordUDPInbound(int64(len(rawDatagram))) {
-		p.removeSlot(source, slot)
+		p.removeSlot(normSource, slot)
 		return veil.ErrFallbackBudgetEnd
 	}
 	_ = slot.conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
@@ -120,21 +149,25 @@ func (p *UDPFallbackProxy) Forward(ctx context.Context, source netip.AddrPort, t
 	return err
 }
 
-func (p *UDPFallbackProxy) getOrOpenSlot(ctx context.Context, source netip.AddrPort, target string, reply func(netip.AddrPort, []byte)) (*fallbackSlot, error) {
+func (p *UDPFallbackProxy) getOrOpenSlot(ctx context.Context, normSource, replySource netip.AddrPort, target string, reply func(netip.AddrPort, []byte)) (*fallbackSlot, error) {
 	nowNano := p.nowNano()
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
 		return nil, ErrClosed
 	}
-	if existing := p.slots[source]; existing != nil {
+	if existing := p.slots[normSource]; existing != nil {
 		existing.lastUsedNano = nowNano
 		p.mu.Unlock()
 		return existing, nil
 	}
+	if target == "" {
+		p.mu.Unlock()
+		return nil, nil
+	}
 	p.mu.Unlock()
 
-	release, ok := p.limiter.Acquire(net.UDPAddrFromAddrPort(source))
+	release, ok := p.limiter.Acquire(net.UDPAddrFromAddrPort(normSource))
 	if !ok {
 		return nil, veil.ErrFallbackRejected
 	}
@@ -155,7 +188,7 @@ func (p *UDPFallbackProxy) getOrOpenSlot(ctx context.Context, source netip.AddrP
 		release()
 		return nil, ErrClosed
 	}
-	if existing := p.slots[source]; existing != nil {
+	if existing := p.slots[normSource]; existing != nil {
 		existing.lastUsedNano = nowNano
 		p.mu.Unlock()
 		_ = conn.Close()
@@ -172,14 +205,15 @@ func (p *UDPFallbackProxy) getOrOpenSlot(ctx context.Context, source netip.AddrP
 		stopCh:       make(chan struct{}),
 		lastUsedNano: nowNano,
 	}
-	p.slots[source] = slot
+	p.slots[normSource] = slot
+	p.activeCount.Store(int32(len(p.slots)))
 	p.wg.Add(1)
 	p.mu.Unlock()
 
 	if evicted != nil {
 		evicted.close()
 	}
-	go p.readLoop(source, slot, reply)
+	go p.readLoop(normSource, replySource, slot, reply)
 	return slot, nil
 }
 
@@ -195,13 +229,14 @@ func (p *UDPFallbackProxy) evictOldestLocked() *fallbackSlot {
 	}
 	if oldestSlot != nil {
 		delete(p.slots, oldestKey)
+		p.activeCount.Store(int32(len(p.slots)))
 	}
 	return oldestSlot
 }
 
-func (p *UDPFallbackProxy) readLoop(source netip.AddrPort, slot *fallbackSlot, reply func(netip.AddrPort, []byte)) {
+func (p *UDPFallbackProxy) readLoop(normSource, replySource netip.AddrPort, slot *fallbackSlot, reply func(netip.AddrPort, []byte)) {
 	defer p.wg.Done()
-	defer p.removeSlot(source, slot)
+	defer p.removeSlot(normSource, slot)
 	buf := make([]byte, maxFallbackUDPBytes)
 	for {
 		rem := slot.flow.Remaining()
@@ -237,15 +272,16 @@ func (p *UDPFallbackProxy) readLoop(source netip.AddrPort, slot *fallbackSlot, r
 		slot.lastUsedNano = p.nowNano()
 		p.mu.Unlock()
 		if reply != nil {
-			reply(source, append([]byte(nil), buf[:n]...))
+			reply(replySource, append([]byte(nil), buf[:n]...))
 		}
 	}
 }
 
-func (p *UDPFallbackProxy) removeSlot(source netip.AddrPort, slot *fallbackSlot) {
+func (p *UDPFallbackProxy) removeSlot(normSource netip.AddrPort, slot *fallbackSlot) {
 	p.mu.Lock()
-	if cur := p.slots[source]; cur == slot {
-		delete(p.slots, source)
+	if cur := p.slots[normSource]; cur == slot {
+		delete(p.slots, normSource)
+		p.activeCount.Store(int32(len(p.slots)))
 	}
 	p.mu.Unlock()
 	slot.close()
@@ -263,6 +299,7 @@ func (p *UDPFallbackProxy) Close() error {
 		slots = append(slots, slot)
 		delete(p.slots, key)
 	}
+	p.activeCount.Store(0)
 	p.mu.Unlock()
 	for _, slot := range slots {
 		slot.close()

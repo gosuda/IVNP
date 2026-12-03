@@ -597,3 +597,235 @@ func TestVQUICManagerFragmentedI2NPLossRecoveryAndFallback(t *testing.T) {
 		t.Fatalf("VQUIC fallback probe got %q, want %q", string(respBuf[:n]), mockH3Resp)
 	}
 }
+
+func TestDefaultPinnedFallbackSkipsDeprecatedSlots(t *testing.T) {
+	var slots veil.SNISlotBitset
+	slots.Set(1) // oscdn.apple.com (deprecated in v2)
+	slots.Set(2) // mesu.apple.com (active in v2)
+	policy := veil.SNIServerPolicy{
+		DBVersion: veil.SNIDBVersion,
+		Slots:     slots,
+	}
+	if got := defaultPinnedFallback(policy, veil.TransportVTLS); got != "mesu.apple.com:443" {
+		t.Fatalf("defaultPinnedFallback(v2 slots {1,2}) = %q, want mesu.apple.com:443", got)
+	}
+	customPolicy := veil.SNIServerPolicy{
+		DBVersion:  veil.SNIDBVersion,
+		CustomSNIs: []string{"oscdn.apple.com", "mesu.apple.com"},
+	}
+	if got := defaultPinnedFallback(customPolicy, veil.TransportVTLS); got != "mesu.apple.com:443" {
+		t.Fatalf("defaultPinnedFallback(v2 custom {oscdn,mesu}) = %q, want mesu.apple.com:443", got)
+	}
+}
+
+func TestVQUICActiveProbeFallbackFollowUpPacketsDirectAndSharedPortMux(t *testing.T) {
+	runCase := func(t *testing.T, useSharedMux bool) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+
+		// Mock external HTTP/3 origin using a non-8B (12-byte) CDN SCID so
+		// follow-up Handshake, small Initial ACK, and 1-RTT Short Header packets
+		// cannot match VQUIC's 8-byte SCID table.
+		cdnSCID := []byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c}
+		fallbackConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer fallbackConn.Close()
+
+		var upstreamPackets atomic.Int32
+		go func() {
+			buf := make([]byte, 2048)
+			for {
+				n, from, readErr := fallbackConn.ReadFromUDP(buf)
+				if readErr != nil {
+					return
+				}
+				idx := upstreamPackets.Add(1)
+				reply := append([]byte("h3-reply-"+strconv.Itoa(int(idx))+"-len="+strconv.Itoa(n)+"-"), cdnSCID...)
+				_, _ = fallbackConn.WriteToUDP(reply, from)
+			}
+		}()
+
+		priv, err := veil.GenerateX25519Key()
+		if err != nil {
+			t.Fatal(err)
+		}
+		mgr, err := NewVQUICManager(VQUICManagerConfig{
+			StaticPrivate: priv.Bytes(),
+			NetworkID:     105,
+			FallbackAddr:  fallbackConn.LocalAddr().String(),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		var vquicSock UDPSocket
+		var ssu2Sock UDPSocket
+		var targetAddr *net.UDPAddr
+		if useSharedMux {
+			mux := NewSharedPortMux(nil)
+			ep := Endpoint{Network: "udp4", Address: "127.0.0.1:0"}
+			ssu2Sock, err = mux.ListenUDPRoute(ctx, UDPPortRoute{
+				Endpoint:    ep,
+				ShareGroup:  "udp-test",
+				Protocol:    UDPProtocolSSU2,
+				NetworkID:   2,
+				MatchPacket: func([]byte, netip.AddrPort) bool { return false },
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ssu2Sock.Close()
+			vquicSock, err = mux.ListenUDPRoute(ctx, UDPPortRoute{
+				Endpoint:      ep,
+				ShareGroup:    "udp-test",
+				Protocol:      UDPProtocolVQUIC,
+				NetworkID:     105,
+				StaticPrivate: priv.Bytes(),
+				Fallback:      true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			targetAddr = vquicSock.LocalAddr().(*net.UDPAddr)
+		} else {
+			raw, listenErr := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+			if listenErr != nil {
+				t.Fatal(listenErr)
+			}
+			vquicSock = raw
+			targetAddr = raw.LocalAddr().(*net.UDPAddr)
+		}
+
+		local := newVeilTestLocal(t, 105, []transportTestAddress{
+			{
+				Transport: "VQUIC",
+				Cost:      3,
+				Options: []transportTestOption{
+					{Key: "host", Value: "127.0.0.1"},
+					{Key: "port", Value: strconv.Itoa(targetAddr.Port)},
+					{Key: "pk", Value: foundation.EncodeI2PBase64(priv.PublicKey().Bytes())},
+					{Key: "v", Value: "1"},
+				},
+			},
+		}, time.Now().UTC())
+
+		if err := mgr.Start(ctx, TransportBindings{
+			VQUIC:      vquicSock,
+			LocalInfo:  local,
+			Clock:      WallClock{},
+			HandleI2NP: func(foundation.I2NPMessage, uint64, bool) error { return nil },
+		}); err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = mgr.Close(); _ = mgr.Wait() }()
+
+		probeSock, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer probeSock.Close()
+		_ = probeSock.SetDeadline(time.Now().Add(5 * time.Second))
+
+		// Build a realistic unauthenticated QUIC v1 Initial probe.
+		var probeDCID, probeSCID [dataplanevquic.ConnIDLen]byte
+		var probeRand, probeKey [32]byte
+		_, _ = rand.Read(probeDCID[:])
+		_, _ = rand.Read(probeSCID[:])
+		_, _ = rand.Read(probeRand[:])
+		_, _ = rand.Read(probeKey[:])
+		probeCH, err := veil.BuildClientHello(veil.ClientHelloParams{
+			SNI:            "fonts.gstatic.com",
+			ALPN:           []string{"h3"},
+			Random:         probeRand,
+			KeyShareX25519: probeKey,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cInit, _, err := dataplanevquic.DeriveInitialCiphers(probeDCID[:])
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cInit.Wipe()
+		probeInitial, err := dataplanevquic.BuildLongHeaderPacket(
+			dataplanevquic.PacketTypeInitial,
+			probeDCID[:], probeSCID[:], nil, 0,
+			dataplanevquic.AppendCryptoFrame(nil, 0, probeCH),
+			cInit, dataplanevquic.MinInitialBytes,
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Build follow-up QUIC v1 Handshake, small Initial ACK, and 1-RTT Short
+		// Header packets addressed to the upstream CDN's 12-byte SCID.
+		makeLongHeader := func(pktType byte, dcid []byte, bodyLen int) []byte {
+			out := make([]byte, 0, 64+bodyLen)
+			out = append(out, 0xc0|(pktType<<4)|0x01)
+			out = binary.BigEndian.AppendUint32(out, dataplanevquic.QUICVersion1)
+			out = append(out, byte(len(dcid)))
+			out = append(out, dcid...)
+			out = append(out, byte(len(probeSCID)))
+			out = append(out, probeSCID[:]...)
+			if pktType == dataplanevquic.PacketTypeInitial {
+				out = append(out, 0) // token len = 0
+			}
+			out = append(out, byte(bodyLen))
+			out = append(out, bytes.Repeat([]byte{0xaa}, bodyLen)...)
+			return out
+		}
+		handshakePkt := makeLongHeader(dataplanevquic.PacketTypeHandshake, cdnSCID, 48)
+		smallInitACK := makeLongHeader(dataplanevquic.PacketTypeInitial, cdnSCID, 24)
+		shortHeaderPkt := append([]byte{0x41}, cdnSCID...)
+		shortHeaderPkt = append(shortHeaderPkt, bytes.Repeat([]byte{0xbb}, 32)...)
+
+		steps := []struct {
+			name string
+			pkt  []byte
+		}{
+			{name: "initial", pkt: probeInitial},
+			{name: "handshake-12B-dcid", pkt: handshakePkt},
+			{name: "small-initial-ack-12B-dcid", pkt: smallInitACK},
+			{name: "short-header-1rtt-12B-dcid", pkt: shortHeaderPkt},
+		}
+		buf := make([]byte, 512)
+		for i, step := range steps {
+			if _, err := probeSock.WriteToUDP(step.pkt, targetAddr); err != nil {
+				t.Fatalf("step %s write: %v", step.name, err)
+			}
+			n, _, err := probeSock.ReadFromUDP(buf)
+			if err != nil {
+				t.Fatalf("step %s waiting for relayed fallback reply: %v", step.name, err)
+			}
+			wantPrefix := "h3-reply-" + strconv.Itoa(i+1) + "-len=" + strconv.Itoa(len(step.pkt)) + "-"
+			if !bytes.HasPrefix(buf[:n], []byte(wantPrefix)) {
+				t.Fatalf("step %s reply = %q, want prefix %q", step.name, string(buf[:n]), wantPrefix)
+			}
+		}
+	}
+
+	t.Run("direct_vquic_manager", func(t *testing.T) { runCase(t, false) })
+	t.Run("shared_port_mux_with_ssu2", func(t *testing.T) { runCase(t, true) })
+
+	// Verify sharedUDPSocket.failRead clears fallbackFlowChecker and rejects late installs.
+	sock := &sharedUDPSocket{
+		protocol: UDPProtocolVQUIC,
+		rx:       make(chan sharedUDPPacket, 1),
+		closeCh:  make(chan struct{}),
+	}
+	sock.setFallbackFlowChecker(func(netip.AddrPort) bool { return true })
+	if sock.fallbackFlowChecker.Load() == nil {
+		t.Fatal("setFallbackFlowChecker did not install checker on open socket")
+	}
+	sock.failRead(io.EOF)
+	if sock.fallbackFlowChecker.Load() != nil {
+		t.Fatal("failRead did not clear fallbackFlowChecker")
+	}
+	sock.setFallbackFlowChecker(func(netip.AddrPort) bool { return true })
+	if sock.fallbackFlowChecker.Load() != nil {
+		t.Fatal("setFallbackFlowChecker installed checker on closed socket")
+	}
+}

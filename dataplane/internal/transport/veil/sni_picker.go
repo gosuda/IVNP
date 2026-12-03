@@ -363,13 +363,75 @@ func filterSNICandidates(database []SNIProfile, req SNIPickRequest, localClasses
 		effectiveClasses |= ClassPinnedEnterprise
 	}
 
+	// Pass 1: exclude slots retired in the current catalog version even when
+	// dialing an older PeerDBVersion so clients avoid broken hosts whenever
+	// healthy slots exist.
+	out, mitmOut, matchedAllowed := collectFilteredSNICandidates(
+		database, req, allowedSet, hasBitsetPolicy, effectiveClasses, deniedProviders, preferMITMBypass, maxVersion, false,
+	)
+
+	// Preserve truly custom operator-owned SNI hostnames advertised by a peer
+	// outside the built-in catalog, while never re-injecting catalog hosts that
+	// were filtered out for deprecation or transport mismatch.
+	if len(req.AllowedSNIs) > 0 {
+		for _, raw := range req.AllowedSNIs {
+			host := strings.ToLower(strings.TrimSpace(raw))
+			if host == "" {
+				continue
+			}
+			if _, already := matchedAllowed[host]; already {
+				continue
+			}
+			if databaseContainsHost(database, host) {
+				continue
+			}
+			matchedAllowed[host] = struct{}{}
+			out = append(out, customSNIProfile(host, req.Transport))
+		}
+	}
+
+	// Pass 2: emergency legacy fallback when an older peer advertises ONLY
+	// slots that were active in its PeerDBVersion but retired in SNIDBVersion
+	// (e.g., a v1 relay pinned exclusively to slot 30 over VQUIC).
+	if len(out) == 0 && maxVersion < SNIDBVersion {
+		out, mitmOut, _ = collectFilteredSNICandidates(
+			database, req, allowedSet, hasBitsetPolicy, effectiveClasses, deniedProviders, preferMITMBypass, maxVersion, true,
+		)
+	}
+
+	if preferMITMBypass && len(mitmOut) > 0 {
+		return mitmOut
+	}
+	return out
+}
+
+func collectFilteredSNICandidates(
+	database []SNIProfile,
+	req SNIPickRequest,
+	allowedSet map[string]struct{},
+	hasBitsetPolicy bool,
+	effectiveClasses SNIClassMask,
+	deniedProviders SNIProviderMask,
+	preferMITMBypass bool,
+	maxVersion uint16,
+	allowLegacyDeprecated bool,
+) ([]SNIProfile, []SNIProfile, map[string]struct{}) {
 	out := make([]SNIProfile, 0, min(len(database), 16))
 	mitmOut := make([]SNIProfile, 0, 8)
 	matchedAllowed := make(map[string]struct{}, len(allowedSet))
 
 	for _, profile := range database {
-		if !profile.MatchesTransport(req.Transport) || !profile.ActiveInVersion(maxVersion) {
+		if !profile.MatchesTransport(req.Transport) {
 			continue
+		}
+		if allowLegacyDeprecated {
+			if !profile.ActiveInVersion(maxVersion) {
+				continue
+			}
+		} else {
+			if !profile.ActiveInVersion(SNIDBVersion) || profile.AddedInVersion > maxVersion {
+				continue
+			}
 		}
 		if len(allowedSet) > 0 {
 			if _, ok := allowedSet[profile.Host]; ok {
@@ -406,25 +468,20 @@ func filterSNICandidates(database []SNIProfile, req SNIPickRequest, localClasses
 			mitmOut = append(mitmOut, profile)
 		}
 	}
+	return out, mitmOut, matchedAllowed
+}
 
-	// Preserve custom operator-owned SNI hostnames advertised by a peer even
-	// when they are not in the built-in versioned catalog.
-	for _, raw := range req.AllowedSNIs {
-		host := strings.ToLower(strings.TrimSpace(raw))
-		if host == "" {
-			continue
-		}
-		if _, already := matchedAllowed[host]; already {
-			continue
-		}
-		matchedAllowed[host] = struct{}{}
-		out = append(out, customSNIProfile(host, req.Transport))
+func databaseContainsHost(database []SNIProfile, host string) bool {
+	if len(database) == len(defaultSNIDatabase) && len(database) > 0 && &database[0] == &defaultSNIDatabase[0] {
+		_, ok := sniIndexByHost[host]
+		return ok
 	}
-
-	if preferMITMBypass && len(mitmOut) > 0 {
-		return mitmOut
+	for _, profile := range database {
+		if profile.Host == host {
+			return true
+		}
 	}
-	return out
+	return false
 }
 
 func customSNIProfile(host string, transport TransportKind) SNIProfile {

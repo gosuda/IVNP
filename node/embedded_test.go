@@ -364,3 +364,70 @@ func TestPrepareSharedPortSpecsNonComparableSocketRuntime(t *testing.T) {
 		t.Fatalf("prepareSharedPortSpecs len = %d, want 2", len(out))
 	}
 }
+
+func TestSeedSharedVeilControllersPerNodeEntropyAndMixedDualStack(t *testing.T) {
+	makeVeilSpec := func(name string, netID uint32, withVQUIC bool, mux dataplane.RouterSocketRuntime) NetworkSpec {
+		op := state.ConfigurationDefaultOperating()
+		op.DataDir, op.StateDir, op.StatePath, op.KeyPath = "", "", "", ""
+		op.Network.ID = netID
+		op.Network.Profile = state.ConfigurationNetworkProfileDedicated
+		op.Reseed.Enabled = false
+		op.SAM.Enabled, op.AddressBook.Enabled = false, false
+		op.NTCP2.Enabled = false
+		op.SSU2.Enabled = false
+		op.VTLS.Enabled = true
+		op.VTLS.Bind = state.ConfigurationEndpoint{Host: "127.0.0.1", Port: 0}
+		op.VTLS.Advertised = state.ConfigurationEndpoint{Host: "127.0.0.1", Port: 0}
+		op.VQUIC.Enabled = withVQUIC
+		if withVQUIC {
+			op.VQUIC.Bind = state.ConfigurationEndpoint{Host: "127.0.0.1", Port: 0}
+			op.VQUIC.Advertised = state.ConfigurationEndpoint{Host: "127.0.0.1", Port: 0}
+		}
+		return NetworkSpec{
+			Name:      name,
+			Operating: op,
+			Options:   controlplane.ControllerOptions{SocketRuntime: mux},
+		}
+	}
+
+	// Pre-injected SharedPortMux without SharePort=true must still unify seeds
+	// and set VeilPreferDualStack across mixed VTLS+VQUIC and VTLS-only siblings.
+	runPair := func() ([32]byte, [32]byte) {
+		mux := dataplane.RouterNewSharedPortMux(nil)
+		specs := []NetworkSpec{
+			makeVeilSpec("ivnp_net", 105, true, mux),
+			makeVeilSpec("ivnp_tcp", 106, false, mux),
+		}
+		effective := prepareSharedPortSpecs(specs)
+		controllers := make([]*controlplane.Controller, len(effective))
+		errs := make([]error, len(effective))
+		if err := seedSharedVeilControllers(effective, controllers, errs); err != nil {
+			t.Fatalf("seedSharedVeilControllers: %v", err)
+		}
+		defer func() {
+			for _, c := range controllers {
+				if c != nil {
+					_ = c.Close()
+				}
+			}
+		}()
+		if !effective[0].Options.VeilPreferDualStack || !effective[1].Options.VeilPreferDualStack {
+			t.Fatalf("VeilPreferDualStack not set on mixed VTLS+VQUIC/VTLS-only shared mux: %t, %t",
+				effective[0].Options.VeilPreferDualStack, effective[1].Options.VeilPreferDualStack)
+		}
+		if effective[0].Options.VeilNodeSeed == ([32]byte{}) || effective[0].Options.VeilNodeSeed != effective[1].Options.VeilNodeSeed {
+			t.Fatalf("shared VeilNodeSeed mismatch: %x vs %x",
+				effective[0].Options.VeilNodeSeed, effective[1].Options.VeilNodeSeed)
+		}
+		return effective[0].Options.VeilNodeSeed, controllers[0].VeilNodeSeed()
+	}
+
+	seedA, primarySeedA := runPair()
+	seedB, _ := runPair()
+	if seedA != primarySeedA {
+		t.Fatalf("shared seed %x != primary controller seed %x", seedA, primarySeedA)
+	}
+	if seedA == seedB {
+		t.Fatalf("two independent routers collided on identical VeilNodeSeed %x", seedA)
+	}
+}

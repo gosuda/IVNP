@@ -132,6 +132,7 @@ type natMappingPublisher struct {
 	natPMPUnavailableHasHint bool
 	// +checklocks:mu
 	upnpUnavailable bool
+	veilPortWarner  *veilNonStandardPortWarner
 }
 
 type configTransports struct {
@@ -256,6 +257,7 @@ func (p *natMappingPublisher) AddressesForAllSockets(ctx context.Context, ntcp2,
 		p.mu.Unlock()
 		if mapping != nil {
 			p.logger.Info("automatic port mapping established", "transport", specs[i].transport, "method", mapping.method, "public", mapping.public.String(), "port", mapping.externalPort, "lease", mapping.lifetime)
+			p.veilPortWarner.warnIfNon443(specs[i].transport, mapping.externalPort)
 		}
 		go p.maintain(workerCtx, specs[i], mapping)
 	}
@@ -771,6 +773,7 @@ func (p *natMappingPublisher) setActive(ctx context.Context, mapping *activeNATM
 	changed := old == nil || old.public != mapping.public || old.externalPort != mapping.externalPort
 	p.mu.Unlock()
 	if changed {
+		p.veilPortWarner.warnIfNon443(mapping.spec.transport, mapping.externalPort)
 		p.publish(ctx)
 	}
 }

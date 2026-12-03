@@ -472,7 +472,7 @@ sudo -u ivnp /usr/local/bin/ivnpd -config /etc/ivnp/ivnp.conf -test-config
 
 ## Port Selection, Co-Hosting on `:443`, and SNI Reverse Proxies
 
-Port `443` is not required. Any reachable TCP/UDP port (such as `14443`, `24443`, or `39898`) works across all four transports (`VTLS`, `VQUIC`, `NTCP2`, `SSU2`): simply update `bind_port`, `advertise_port`, and your firewall rules.
+Port `443` with `SharedPorts` (`share_port = true` and `net.ipv4.ip_unprivileged_port_start = 443` or `CAP_NET_BIND_SERVICE`) is strongly recommended for production Veil (`VTLS`/`VQUIC`) relays because all catalog fallback origins serve HTTPS and HTTP/3 on `:443`. Non-443 ports (such as `14443`, `24443`, or `39898`) remain supported across all four transports (`VTLS`, `VQUIC`, `NTCP2`, `SSU2`) by updating `bind_port`, `advertise_port`, and firewall rules, and listening Veil transports emit a one-time `WARN` log when bound or advertised on a non-443 port. When multiple Veil networks share a port via `SharedPortMux`, `node` injects a shared `VeilNodeSeed` so every Veil context on that host auto-pins to the same SNI cohort and fallback origin.
 
 If you want to serve **both** your HTTPS reseed endpoint (or an existing website) **and** your IVNP router on port `443`, choose between two architectures:
 

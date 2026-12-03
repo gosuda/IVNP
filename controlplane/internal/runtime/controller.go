@@ -7,6 +7,7 @@ import (
 	"crypto/ecdh"
 	"crypto/ed25519"
 	cryptorand "crypto/rand"
+	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -224,6 +225,40 @@ type ControllerOptions struct {
 	// verified and netId-matched; nil admits every authenticated peer. It does
 	// not apply to a caller-injected Transport.
 	PeerAdmission dataplane.RouterPeerAdmissionFunc
+	// VeilNodeSeed optionally overrides the deterministic 32-byte seed used to
+	// auto-pin coherent VTLS and VQUIC SNI cohorts across transports (and across
+	// multiple Veil networks sharing a port). When zero, NewController derives
+	// it deterministically from the router identity hash.
+	VeilNodeSeed [32]byte
+	// VeilPreferDualStack instructs a VTLS-only controller sharing a port with a
+	// VQUIC-listening sibling network to auto-pin from the dual-stack QUIC+TCP
+	// cohort pool so every Veil network on the shared port advertises the same
+	// cohort and fallback origin.
+	VeilPreferDualStack bool
+}
+
+type veilNonStandardPortWarner struct {
+	logger      *slog.Logger
+	vtlsWarned  atomic.Bool
+	vquicWarned atomic.Bool
+}
+
+func (w *veilNonStandardPortWarner) warnIfNon443(transport string, port uint16) {
+	if w == nil || w.logger == nil || port == 0 || port == 443 {
+		return
+	}
+	var warned *atomic.Bool
+	switch transport {
+	case "VTLS":
+		warned = &w.vtlsWarned
+	case "VQUIC":
+		warned = &w.vquicWarned
+	default:
+		return
+	}
+	if !warned.Swap(true) {
+		w.logger.Warn("Veil transport using non-standard port; port 443 with SharedPorts is recommended for realistic HTTPS/HTTP3 camouflage", "transport", transport, "port", port)
+	}
 }
 
 type slogPanicReporter struct{ logger *slog.Logger }
@@ -547,6 +582,8 @@ type Controller struct {
 	explorer       *netdb.Explorer
 	localInfo      *router.LocalRouterInfo
 	natPublisher   *natMappingPublisher
+	veilPortWarner *veilNonStandardPortWarner
+	veilNodeSeed   [32]byte
 	router         *router.Router
 	registry       *observability.Registry
 	logger         *slog.Logger
@@ -1106,6 +1143,7 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 			}
 		}
 	}
+	var vtlsSlots, vquicSlots dataplane.VeilSNISlotBitset
 	if cfg.VTLS.Enabled {
 		if !cfg.Network.VeilAllowed() {
 			return nil, state.ConfigurationErrInvalidOperating
@@ -1115,22 +1153,52 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 		if veilErr != nil {
 			return nil, veilErr
 		}
-		vtlsSlots, slotErr := dataplane.VeilParseSNISlotBitset(cfg.VTLS.SNISlots)
+		var slotErr error
+		vtlsSlots, slotErr = dataplane.VeilParseSNISlotBitset(cfg.VTLS.SNISlots)
 		if slotErr != nil {
 			return nil, state.ConfigurationErrInvalidOperating
 		}
+	}
+	if cfg.VQUIC.Enabled {
+		if !cfg.Network.VeilAllowed() {
+			return nil, state.ConfigurationErrInvalidOperating
+		}
+		var veilErr error
+		vquicKey, vquicSID, veilErr = resolveVeilCredentials(bundle.VQUICStaticPrivate, bundle.VQUICShortID, cfg.VQUIC.ShortID)
+		if veilErr != nil {
+			return nil, veilErr
+		}
+		var slotErr error
+		vquicSlots, slotErr = dataplane.VeilParseSNISlotBitset(cfg.VQUIC.SNISlots)
+		if slotErr != nil {
+			return nil, state.ConfigurationErrInvalidOperating
+		}
+	}
+	veilNodeSeed := deriveVeilNodeSeed(bundle.Router.Hash, options.VeilNodeSeed)
+	vtlsExplicitPolicy, vquicExplicitPolicy, vtlsDisableAutoPin, vquicDisableAutoPin := resolveNodeVeilSNIPolicies(
+		cfg, veilNodeSeed, options.VeilPreferDualStack, vtlsSlots, vquicSlots, logger,
+	)
+	veilPortWarner := &veilNonStandardPortWarner{logger: logger}
+	if cfg.VTLS.Enabled && !cfg.VTLS.OutboundOnly {
+		veilPortWarner.warnIfNon443("VTLS", cmp.Or(cfg.VTLS.Advertised.Port, cfg.VTLS.Bind.Port))
+	}
+	if cfg.VQUIC.Enabled && !cfg.VQUIC.OutboundOnly {
+		veilPortWarner.warnIfNon443("VQUIC", cmp.Or(cfg.VQUIC.Advertised.Port, cfg.VQUIC.Bind.Port))
+	}
+	if cfg.VTLS.Enabled {
 		vtlsConcrete, mgrErr := dataplane.RouterNewVTLSManager(dataplane.RouterVTLSManagerConfig{
 			Peers:                      router.NewTransportPeerSource(database),
 			StaticPrivate:              vtlsKey,
 			ShortID:                    vtlsSID,
 			NetworkID:                  uint8(cfg.Network.ID),
 			AllowPublicNetwork:         cfg.Network.VeilAllowed(),
+			SNIPolicy:                  vtlsExplicitPolicy,
 			SNIClasses:                 dataplane.VeilSNIClassMask(cfg.VTLS.SNIClasses),
 			SNISlots:                   vtlsSlots,
 			AllowedSNIs:                cfg.VTLS.SNIs,
 			DeniedProviders:            dataplane.VeilSNIProviderMask(cfg.VTLS.DeniedProviders),
 			AllowMITMBypass:            cfg.VTLS.AllowMITMBypass,
-			DisableAutoPin:             cfg.VTLS.DisableAutoPin,
+			DisableAutoPin:             vtlsDisableAutoPin,
 			FallbackAddr:               cfg.VTLS.FallbackAddr,
 			IdleTimeout:                cfg.VTLS.IdleTimeout,
 			Keepalive:                  cfg.VTLS.Keepalive,
@@ -1148,30 +1216,19 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 		vtlsPolicy = vtlsConcrete.EffectiveSNIPolicy()
 	}
 	if cfg.VQUIC.Enabled {
-		if !cfg.Network.VeilAllowed() {
-			return nil, state.ConfigurationErrInvalidOperating
-		}
-		var veilErr error
-		vquicKey, vquicSID, veilErr = resolveVeilCredentials(bundle.VQUICStaticPrivate, bundle.VQUICShortID, cfg.VQUIC.ShortID)
-		if veilErr != nil {
-			return nil, veilErr
-		}
-		vquicSlots, slotErr := dataplane.VeilParseSNISlotBitset(cfg.VQUIC.SNISlots)
-		if slotErr != nil {
-			return nil, state.ConfigurationErrInvalidOperating
-		}
 		vquicConcrete, mgrErr := dataplane.RouterNewVQUICManager(dataplane.RouterVQUICManagerConfig{
 			Peers:                      router.NewTransportPeerSource(database),
 			StaticPrivate:              vquicKey,
 			ShortID:                    vquicSID,
 			NetworkID:                  uint8(cfg.Network.ID),
 			AllowPublicNetwork:         cfg.Network.VeilAllowed(),
+			SNIPolicy:                  vquicExplicitPolicy,
 			SNIClasses:                 dataplane.VeilSNIClassMask(cfg.VQUIC.SNIClasses),
 			SNISlots:                   vquicSlots,
 			AllowedSNIs:                cfg.VQUIC.SNIs,
 			DeniedProviders:            dataplane.VeilSNIProviderMask(cfg.VQUIC.DeniedProviders),
 			AllowMITMBypass:            cfg.VQUIC.AllowMITMBypass,
-			DisableAutoPin:             cfg.VQUIC.DisableAutoPin,
+			DisableAutoPin:             vquicDisableAutoPin,
 			FallbackAddr:               cfg.VQUIC.FallbackAddr,
 			IdleTimeout:                cfg.VQUIC.IdleTimeout,
 			Keepalive:                  cfg.VQUIC.Keepalive,
@@ -1193,7 +1250,7 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 	if err != nil {
 		return nil, err
 	}
-	var addresses router.AddressPublisher = embeddedSocketAddressPublisher{base: staticAddresses, cfg: &cfg, localInfo: localInfo}
+	var addresses router.AddressPublisher = embeddedSocketAddressPublisher{base: staticAddresses, cfg: &cfg, localInfo: localInfo, veilPortWarner: veilPortWarner}
 	if !options.Embedded || options.AutoNAT {
 		addresses = newNATMappingPublisherAll(
 			staticAddresses,
@@ -1212,6 +1269,7 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 	var natPublisher *natMappingPublisher
 	if publisher, ok := addresses.(*natMappingPublisher); ok {
 		natPublisher = publisher
+		natPublisher.veilPortWarner = veilPortWarner
 		if options.NAT != nil {
 			publisher.newNATPMP = options.NAT.NewNATPMP
 			publisher.upnp = options.NAT.UPnP()
@@ -1731,7 +1789,7 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 		lockRetryInterval:         lockRetryInterval,
 		embedded:                  options.Embedded,
 		disableClientDestinations: options.DisableClientDestinations,
-		config:                    cfg, store: store, stateLock: stateLock, bundle: bundle, database: database, netdbStore: netdbStore, explorer: explorer, localInfo: localInfo, natPublisher: natPublisher, router: runtime, registry: registry, logger: logger, clock: clock,
+		config:                    cfg, store: store, stateLock: stateLock, bundle: bundle, database: database, netdbStore: netdbStore, explorer: explorer, localInfo: localInfo, natPublisher: natPublisher, veilPortWarner: veilPortWarner, veilNodeSeed: veilNodeSeed, router: runtime, registry: registry, logger: logger, clock: clock,
 		service: service, tunnels: tunnels, transitConnector: transitConnector, pool: pool, profiles: profiles, tunnelHealth: health, replyKeys: replyKeys, buildManager: buildManager, maintainer: maintainer, requests: requests, destinations: destinations, garlicSessions: garlicSessions, garlicReceiver: garlicReceiver, statusMux: statusMux, publication: publication,
 		destinationFactory: destinationFactory, buildReplies: buildReplies, requestHandlers: requestHandlers, destinationPublishers: destinationPublishers, clientRuntimes: clientRuntimes,
 		responderStore:         responderStore,
@@ -3050,6 +3108,16 @@ func (d *Controller) Registry() *observability.Registry {
 	return d.registry
 }
 
+// VeilNodeSeed returns the deterministic 32-byte public seed used to auto-pin
+// coherent Veil SNI cohorts on this controller (derived from its persistent
+// router identity hash unless overridden via ControllerOptions.VeilNodeSeed).
+func (d *Controller) VeilNodeSeed() [32]byte {
+	if d == nil {
+		return [32]byte{}
+	}
+	return d.veilNodeSeed
+}
+
 // UseDedicatedStreamingProfile reports whether this controller's network uses
 // the high-throughput dedicated streaming profile.
 func (d *Controller) UseDedicatedStreamingProfile() bool {
@@ -3151,6 +3219,9 @@ func (d *Controller) UpdateAdvertisedAddrs(ctx context.Context, addrs []dataplan
 	}
 	if err != nil {
 		return err
+	}
+	for style, addr := range updates {
+		d.veilPortWarner.warnIfNon443(style, addr.Port())
 	}
 	if changed && !cfg.Router.DisableRouterInfoPublish && d.publicationWake != nil {
 		select {
@@ -4334,10 +4405,165 @@ func needsSingleContextSharedPortMux(cfg state.ConfigurationOperating) bool {
 	return transportsShareExplicitBind(cfg.SSU2, cfg.VQUIC)
 }
 
+func applyVeilFallbackOverride(policy dataplane.VeilSNIServerPolicy, fallbackAddr string) dataplane.VeilSNIServerPolicy {
+	if trimmed := strings.TrimSpace(fallbackAddr); trimmed != "" {
+		policy.FallbackAddr = trimmed
+	}
+	return policy
+}
+
+func isVeilAutoPinTransport(t state.ConfigurationTransport, slots dataplane.VeilSNISlotBitset) bool {
+	return !t.DisableAutoPin && t.SNIClasses == 0 && slots.IsZero() && len(t.SNIs) == 0
+}
+
+func isVeilClassOnlyTransport(t state.ConfigurationTransport, slots dataplane.VeilSNISlotBitset) bool {
+	return t.SNIClasses != 0 && slots.IsZero() && len(t.SNIs) == 0
+}
+
+func deriveVeilNodeSeed(routerHash foundation.Hash, explicit [32]byte) [32]byte {
+	if explicit != ([32]byte{}) {
+		return explicit
+	}
+	const domain = "ivnp-veil-node-seed-v2"
+	var input [len(domain) + len(routerHash)]byte
+	copy(input[:], domain)
+	copy(input[len(domain):], routerHash[:])
+	return sha256.Sum256(input[:])
+}
+
+func pinSingleVeilTransport(
+	t state.ConfigurationTransport,
+	slots dataplane.VeilSNISlotBitset,
+	kind dataplane.VeilTransportKind,
+	nodeSeed [32]byte,
+) dataplane.VeilSNIServerPolicy {
+	denied := dataplane.VeilSNIProviderMask(t.DeniedProviders)
+	if isVeilAutoPinTransport(t, slots) {
+		return applyVeilFallbackOverride(dataplane.VeilAutoPinServerPolicy(nodeSeed, kind, denied), t.FallbackAddr)
+	}
+	if !isVeilClassOnlyTransport(t, slots) {
+		return dataplane.VeilSNIServerPolicy{}
+	}
+	p := dataplane.VeilPinClassPolicy(dataplane.VeilSNIClassMask(t.SNIClasses), kind, nodeSeed, denied)
+	if p.Slots.IsZero() {
+		return dataplane.VeilSNIServerPolicy{}
+	}
+	return applyVeilFallbackOverride(p, t.FallbackAddr)
+}
+
+func resolveAsymmetricVeilSNIPolicies(
+	autoT, explicitT state.ConfigurationTransport,
+	explicitSlots dataplane.VeilSNISlotBitset,
+	autoKind, explicitKind dataplane.VeilTransportKind,
+	nodeSeed [32]byte,
+	logger *slog.Logger,
+) (autoPolicy, explicitPolicy dataplane.VeilSNIServerPolicy) {
+	autoDenied := dataplane.VeilSNIProviderMask(autoT.DeniedProviders)
+	combinedDenied := autoDenied | dataplane.VeilSNIProviderMask(explicitT.DeniedProviders)
+	if explicitT.SNIClasses != 0 {
+		explicitClasses := dataplane.VeilSNIClassMask(explicitT.SNIClasses)
+		shared := dataplane.VeilPinClassPolicy(explicitClasses, dataplane.VeilTransportVQUIC, nodeSeed, combinedDenied)
+		if !shared.Slots.IsZero() {
+			autoPolicy = applyVeilFallbackOverride(shared, autoT.FallbackAddr)
+			if isVeilClassOnlyTransport(explicitT, explicitSlots) {
+				explicitPolicy = applyVeilFallbackOverride(shared, explicitT.FallbackAddr)
+				return autoPolicy, explicitPolicy
+			}
+			if logger != nil {
+				logger.Warn("asymmetric Veil auto-pin and explicit SNI slot/host constraints may expose differing TCP/UDP camouflage")
+			}
+			return autoPolicy, explicitPolicy
+		}
+		explicitPolicy = pinSingleVeilTransport(explicitT, explicitSlots, explicitKind, nodeSeed)
+	}
+	if logger != nil {
+		logger.Warn("asymmetric Veil auto-pin and explicit SNI configuration may expose mismatched TCP/UDP camouflage vendors")
+	}
+	autoPolicy = applyVeilFallbackOverride(dataplane.VeilAutoPinServerPolicy(nodeSeed, autoKind, autoDenied), autoT.FallbackAddr)
+	return autoPolicy, explicitPolicy
+}
+
+func resolveDualVeilSNIPolicies(
+	cfg state.ConfigurationOperating,
+	nodeSeed [32]byte,
+	vtlsSlots dataplane.VeilSNISlotBitset,
+	vquicSlots dataplane.VeilSNISlotBitset,
+	logger *slog.Logger,
+) (vtlsPolicy, vquicPolicy dataplane.VeilSNIServerPolicy) {
+	vtlsAuto := isVeilAutoPinTransport(cfg.VTLS, vtlsSlots)
+	vquicAuto := isVeilAutoPinTransport(cfg.VQUIC, vquicSlots)
+	combinedDenied := dataplane.VeilSNIProviderMask(cfg.VTLS.DeniedProviders | cfg.VQUIC.DeniedProviders)
+
+	if vtlsAuto && vquicAuto {
+		shared := dataplane.VeilAutoPinServerPolicy(nodeSeed, dataplane.VeilTransportVQUIC, combinedDenied)
+		return applyVeilFallbackOverride(shared, cfg.VTLS.FallbackAddr),
+			applyVeilFallbackOverride(shared, cfg.VQUIC.FallbackAddr)
+	}
+	sameClassOnly := isVeilClassOnlyTransport(cfg.VTLS, vtlsSlots) &&
+		isVeilClassOnlyTransport(cfg.VQUIC, vquicSlots) &&
+		cfg.VTLS.SNIClasses == cfg.VQUIC.SNIClasses
+	if sameClassOnly {
+		classes := dataplane.VeilSNIClassMask(cfg.VTLS.SNIClasses)
+		shared := dataplane.VeilPinClassPolicy(classes, dataplane.VeilTransportVQUIC, nodeSeed, combinedDenied)
+		if !shared.Slots.IsZero() {
+			return applyVeilFallbackOverride(shared, cfg.VTLS.FallbackAddr),
+				applyVeilFallbackOverride(shared, cfg.VQUIC.FallbackAddr)
+		}
+		if logger != nil {
+			logger.Warn("configured VTLS/VQUIC SNI classes have no shared QUIC+TCP cohort; pinning transports independently", "classes", classes.FormatHex())
+		}
+		return pinSingleVeilTransport(cfg.VTLS, vtlsSlots, dataplane.VeilTransportVTLS, nodeSeed),
+			pinSingleVeilTransport(cfg.VQUIC, vquicSlots, dataplane.VeilTransportVQUIC, nodeSeed)
+	}
+	if vtlsAuto {
+		return resolveAsymmetricVeilSNIPolicies(cfg.VTLS, cfg.VQUIC, vquicSlots, dataplane.VeilTransportVTLS, dataplane.VeilTransportVQUIC, nodeSeed, logger)
+	}
+	if vquicAuto {
+		vquicPol, vtlsPol := resolveAsymmetricVeilSNIPolicies(cfg.VQUIC, cfg.VTLS, vtlsSlots, dataplane.VeilTransportVQUIC, dataplane.VeilTransportVTLS, nodeSeed, logger)
+		return vtlsPol, vquicPol
+	}
+	return pinSingleVeilTransport(cfg.VTLS, vtlsSlots, dataplane.VeilTransportVTLS, nodeSeed),
+		pinSingleVeilTransport(cfg.VQUIC, vquicSlots, dataplane.VeilTransportVQUIC, nodeSeed)
+}
+
+func resolveNodeVeilSNIPolicies(
+	cfg state.ConfigurationOperating,
+	nodeSeed [32]byte,
+	preferDualStack bool,
+	vtlsSlots dataplane.VeilSNISlotBitset,
+	vquicSlots dataplane.VeilSNISlotBitset,
+	logger *slog.Logger,
+) (vtlsPolicy, vquicPolicy dataplane.VeilSNIServerPolicy, vtlsDisableAutoPin, vquicDisableAutoPin bool) {
+	vtlsDisableAutoPin = cfg.VTLS.DisableAutoPin || (cfg.VTLS.Enabled && cfg.VTLS.OutboundOnly)
+	vquicDisableAutoPin = cfg.VQUIC.DisableAutoPin || (cfg.VQUIC.Enabled && cfg.VQUIC.OutboundOnly)
+	vtlsListening := cfg.VTLS.Enabled && !cfg.VTLS.OutboundOnly
+	vquicListening := cfg.VQUIC.Enabled && !cfg.VQUIC.OutboundOnly
+	if !vtlsListening && !vquicListening {
+		return vtlsPolicy, vquicPolicy, vtlsDisableAutoPin, vquicDisableAutoPin
+	}
+	if vtlsListening && vquicListening {
+		vtlsPolicy, vquicPolicy = resolveDualVeilSNIPolicies(cfg, nodeSeed, vtlsSlots, vquicSlots, logger)
+		return vtlsPolicy, vquicPolicy, vtlsDisableAutoPin, vquicDisableAutoPin
+	}
+	if vtlsListening {
+		if preferDualStack {
+			vtlsPolicy = pinSingleVeilTransport(cfg.VTLS, vtlsSlots, dataplane.VeilTransportVQUIC, nodeSeed)
+		}
+		if vtlsPolicy.Slots.IsZero() {
+			vtlsPolicy = pinSingleVeilTransport(cfg.VTLS, vtlsSlots, dataplane.VeilTransportVTLS, nodeSeed)
+		}
+	}
+	if vquicListening {
+		vquicPolicy = pinSingleVeilTransport(cfg.VQUIC, vquicSlots, dataplane.VeilTransportVQUIC, nodeSeed)
+	}
+	return vtlsPolicy, vquicPolicy, vtlsDisableAutoPin, vquicDisableAutoPin
+}
+
 type embeddedSocketAddressPublisher struct {
-	base      staticAddressPublisher
-	cfg       *state.ConfigurationOperating
-	localInfo router.LocalInfo
+	base           staticAddressPublisher
+	cfg            *state.ConfigurationOperating
+	localInfo      router.LocalInfo
+	veilPortWarner *veilNonStandardPortWarner
 }
 
 func (p embeddedSocketAddressPublisher) Addresses(ctx context.Context) ([]router.PublishedAddress, error) {
@@ -4398,6 +4624,7 @@ func (p embeddedSocketAddressPublisher) AddressesForAllSockets(_ context.Context
 		if needsEphemeralPort {
 			if _, port, err := socketEndpoint(boundAddr); err == nil && port != 0 {
 				copied.Options = applyResolvedPublishedPort(copied.Options, transport.Advertised.Host, port)
+				p.veilPortWarner.warnIfNon443(addr.Transport, port)
 				resolvedPort = true
 			}
 		}

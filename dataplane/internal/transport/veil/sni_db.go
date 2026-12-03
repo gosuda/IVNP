@@ -21,7 +21,7 @@ import (
 // Existing SlotIDs are permanent and never reordered or reused across versions;
 // retired entries keep their slot marked with FlagDeprecated.
 const (
-	SNIDBVersion     uint16 = 1
+	SNIDBVersion     uint16 = 2
 	MaxSNISlots             = 128
 	sniSlotBitsetLen        = MaxSNISlots / 8 // 16 bytes = [2]uint64
 )
@@ -73,7 +73,7 @@ const (
 		ClassAppMedia | ClassWebAssets | ClassDevRegistry |
 		ClassVendorBuckets | ClassStandardsNet
 
-	// ClassAll covers every defined bit in SNIDBVersion 1.
+	// ClassAll covers every defined bit in SNIDBVersion 2.
 	ClassAll = ClassAllDefault | ClassPinnedEnterprise
 )
 
@@ -119,6 +119,7 @@ const (
 	FlagHighVolumeNatural                         // Sustained multi-megabyte transfers match normal usage
 	FlagVendorReadOnlyBucket                      // Verified vendor-controlled read-only binary bucket (no user uploads)
 	FlagDeprecated                                // Append-only tombstone: retired in DeprecatedInVersion
+	FlagServerPQ                                  // Live fallback host negotiates TLS 1.3 X25519MLKEM768 (0x11ec)
 )
 
 // SNISlotBitset is a zero-allocation 128-bit bitset over permanent SlotIDs.
@@ -234,13 +235,14 @@ func (p SNIProfile) SupportsQUIC() bool { return p.Flags&FlagQUIC != 0 }
 // Do-Not-Inspect exclusion lists.
 func (p SNIProfile) LikelyBypassMITM() bool { return p.Flags&FlagLikelyBypassMITM != 0 }
 
+// SupportsServerPQ reports whether the real upstream fallback host negotiates
+// TLS 1.3 X25519MLKEM768 (0x11ec) in ServerHello.
+func (p SNIProfile) SupportsServerPQ() bool { return p.Flags&FlagServerPQ != 0 }
+
 // ActiveInVersion reports whether this slot existed and was not deprecated in version.
 func (p SNIProfile) ActiveInVersion(version uint16) bool {
-	if p.Flags&FlagDeprecated != 0 {
-		return false
-	}
 	if version == 0 {
-		return true
+		return p.Flags&FlagDeprecated == 0
 	}
 	if p.AddedInVersion > version {
 		return false
@@ -248,7 +250,7 @@ func (p SNIProfile) ActiveInVersion(version uint16) bool {
 	if p.DeprecatedInVersion != 0 && p.DeprecatedInVersion <= version {
 		return false
 	}
-	return true
+	return p.DeprecatedInVersion != 0 || p.Flags&FlagDeprecated == 0
 }
 
 // MatchesTransport reports whether the profile supports the requested transport.
@@ -335,58 +337,76 @@ func (p SNIServerPolicy) ResolveFallbackAddr(probedSNI string, kind TransportKin
 	return ""
 }
 
+type sniCohortGroup struct {
+	name     string
+	class    SNIClassMask
+	provider SNIProviderMask
+	entries  []SNIProfile
+}
+
 // AutoPinServerPolicy deterministically pins a relay (from its stable 32-byte
-// key seed) to one transport-compatible default class and a compact 2..4 domain
-// subset inside that class, plus one fixed FallbackAddr from that same cohort.
-// This defends against multi-SNI active probing while keeping global network
-// traffic evenly spread across classes and providers.
+// node seed) to one transport-compatible, cross-SNI-verified cohort (1..4
+// domains) inside ClassAllDefault, preferring FlagServerPQ cohorts while
+// balancing neutrally across providers.
 func AutoPinServerPolicy(seed [32]byte, kind TransportKind, deniedProviders SNIProviderMask) SNIServerPolicy {
-	defaultClasses := [...]SNIClassMask{
-		ClassUpdateApple,
-		ClassUpdateMS,
-		ClassUpdateOSS,
-		ClassAppMedia,
-		ClassWebAssets,
-		ClassDevRegistry,
-		ClassVendorBuckets,
-		ClassStandardsNet,
+	tiers := [4]struct {
+		denied    SNIProviderMask
+		requirePQ bool
+	}{
+		{denied: deniedProviders, requirePQ: true},
+		{denied: deniedProviders, requirePQ: false},
+		{denied: 0, requirePQ: true},
+		{denied: 0, requirePQ: false},
 	}
-	eligibleClasses := make([]SNIClassMask, 0, len(defaultClasses))
-	for _, cls := range defaultClasses {
-		if countClassCandidates(cls, kind, deniedProviders) > 0 {
-			eligibleClasses = append(eligibleClasses, cls)
+	var cohorts []sniCohortGroup
+	for _, tier := range tiers {
+		if c := collectCohorts(ClassAllDefault, kind, tier.denied, tier.requirePQ); len(c) > 0 {
+			cohorts = c
+			break
 		}
 	}
-	if len(eligibleClasses) == 0 {
-		// Fall back ignoring provider denials so startup never yields an empty set.
-		for _, cls := range defaultClasses {
-			if countClassCandidates(cls, kind, 0) > 0 {
-				eligibleClasses = append(eligibleClasses, cls)
-			}
-		}
-		deniedProviders = 0
-	}
-	if len(eligibleClasses) == 0 {
+	if len(cohorts) == 0 {
 		return SNIServerPolicy{DBVersion: SNIDBVersion, Classes: ClassAllDefault}
 	}
 
-	var input [len("ivnp-veil-autopin-v1") + 32 + 1]byte
-	copy(input[:], "ivnp-veil-autopin-v1")
-	copy(input[len("ivnp-veil-autopin-v1"):], seed[:])
+	var input [len("ivnp-veil-autopin-v2") + 32 + 1]byte
+	copy(input[:], "ivnp-veil-autopin-v2")
+	copy(input[len("ivnp-veil-autopin-v2"):], seed[:])
 	input[len(input)-1] = byte(kind)
 	digest := sha256.Sum256(input[:])
 
-	chosenClass := eligibleClasses[binary.BigEndian.Uint64(digest[0:8])%uint64(len(eligibleClasses))]
-	return PinClassPolicy(chosenClass, kind, seed, deniedProviders)
+	chosen := pickWeightedCohort(cohorts, binary.BigEndian.Uint64(digest[0:8]))
+	return pinCohortPolicy(chosen.class, chosen, binary.BigEndian.Uint64(digest[8:16]))
 }
 
 // PinClassPolicy builds a coherent SNIServerPolicy restricted to the specified
-// class mask, selecting a single deterministic fallback host from the pinned set.
+// class mask, selecting one cross-SNI-verified cohort (preferring FlagServerPQ)
+// and one deterministic fallback host from that cohort.
 func PinClassPolicy(classes SNIClassMask, kind TransportKind, seed [32]byte, deniedProviders SNIProviderMask) SNIServerPolicy {
 	if classes == 0 {
 		return AutoPinServerPolicy(seed, kind, deniedProviders)
 	}
-	candidates := make([]SNIProfile, 0, 8)
+	cohorts := collectCohorts(classes, kind, deniedProviders, true)
+	if len(cohorts) == 0 {
+		cohorts = collectCohorts(classes, kind, deniedProviders, false)
+	}
+	if len(cohorts) == 0 {
+		return SNIServerPolicy{DBVersion: SNIDBVersion, Classes: classes}
+	}
+	var input [len("ivnp-veil-cohort-v2") + 32 + 3]byte
+	copy(input[:], "ivnp-veil-cohort-v2")
+	copy(input[len("ivnp-veil-cohort-v2"):], seed[:])
+	binary.BigEndian.PutUint16(input[len(input)-3:len(input)-1], uint16(classes))
+	input[len(input)-1] = byte(kind)
+	digest := sha256.Sum256(input[:])
+
+	chosen := pickWeightedCohort(cohorts, binary.BigEndian.Uint64(digest[0:8]))
+	return pinCohortPolicy(chosen.class, chosen, binary.BigEndian.Uint64(digest[8:16]))
+}
+
+func collectCohorts(classes SNIClassMask, kind TransportKind, denied SNIProviderMask, requirePQ bool) []sniCohortGroup {
+	var groups []sniCohortGroup
+	indexByName := make(map[string]int, 16)
 	for _, entry := range defaultSNIDatabase {
 		if !entry.ActiveInVersion(SNIDBVersion) || !entry.MatchesTransport(kind) {
 			continue
@@ -394,42 +414,62 @@ func PinClassPolicy(classes SNIClassMask, kind TransportKind, seed [32]byte, den
 		if entry.Class&classes == 0 {
 			continue
 		}
-		if deniedProviders != 0 && entry.Provider&deniedProviders != 0 {
+		if denied != 0 && entry.Provider&denied != 0 {
 			continue
 		}
-		candidates = append(candidates, entry)
+		if requirePQ && !entry.SupportsServerPQ() {
+			continue
+		}
+		if idx, exists := indexByName[entry.Cohort]; exists {
+			groups[idx].entries = append(groups[idx].entries, entry)
+			continue
+		}
+		indexByName[entry.Cohort] = len(groups)
+		groups = append(groups, sniCohortGroup{
+			name:     entry.Cohort,
+			class:    entry.Class,
+			provider: entry.Provider,
+			entries:  []SNIProfile{entry},
+		})
 	}
-	if len(candidates) == 0 {
-		return SNIServerPolicy{DBVersion: SNIDBVersion, Classes: classes}
-	}
-	var input [len("ivnp-veil-cohort-v1") + 32 + 3]byte
-	copy(input[:], "ivnp-veil-cohort-v1")
-	copy(input[len("ivnp-veil-cohort-v1"):], seed[:])
-	binary.BigEndian.PutUint16(input[len(input)-3:len(input)-1], uint16(classes))
-	input[len(input)-1] = byte(kind)
-	digest := sha256.Sum256(input[:])
+	return groups
+}
 
-	// When pinning a single class, narrow to one coherent cohort (2..4 hosts)
-	// so one relay IP never claims multiple unrelated vendors.
-	selected := candidates
-	if bits.OnesCount16(uint16(classes)) == 1 {
-		primary := candidates[binary.BigEndian.Uint64(digest[0:8])%uint64(len(candidates))]
-		cohortGroup := make([]SNIProfile, 0, len(candidates))
-		for _, c := range candidates {
-			if c.Cohort == primary.Cohort {
-				cohortGroup = append(cohortGroup, c)
-			}
-		}
-		if len(cohortGroup) > 0 {
-			selected = cohortGroup
+func pickWeightedCohort(cohorts []sniCohortGroup, roll uint64) sniCohortGroup {
+	if len(cohorts) == 1 {
+		return cohorts[0]
+	}
+	providerCounts := make(map[SNIProviderMask]int, len(cohorts))
+	for _, c := range cohorts {
+		providerCounts[c.provider]++
+	}
+	totalWeight := 0
+	weights := make([]int, len(cohorts))
+	for i, c := range cohorts {
+		// Distribute neutrally across providers while capping single-cohort
+		// providers so no individual domain dominates auto-pinned traffic.
+		w := max(min(60, 120/max(providerCounts[c.provider], 1)), 1)
+		weights[i] = w
+		totalWeight += w
+	}
+	target := int(roll % uint64(totalWeight))
+	acc := 0
+	for i, w := range weights {
+		acc += w
+		if target < acc {
+			return cohorts[i]
 		}
 	}
+	return cohorts[len(cohorts)-1]
+}
+
+func pinCohortPolicy(classes SNIClassMask, cohort sniCohortGroup, offsetRoll uint64) SNIServerPolicy {
 	var slots SNISlotBitset
-	limit := min(len(selected), 4)
-	offset := int(binary.BigEndian.Uint64(digest[8:16]) % uint64(len(selected)))
+	limit := min(len(cohort.entries), 4)
+	offset := int(offsetRoll % uint64(len(cohort.entries)))
 	fallback := ""
 	for i := range limit {
-		entry := selected[(offset+i)%len(selected)]
+		entry := cohort.entries[(offset+i)%len(cohort.entries)]
 		slots.Set(entry.SlotID)
 		fallback = cmp.Or(fallback, entry.FallbackAddr)
 	}
@@ -441,67 +481,52 @@ func PinClassPolicy(classes SNIClassMask, kind TransportKind, seed [32]byte, den
 	}
 }
 
-func countClassCandidates(cls SNIClassMask, kind TransportKind, denied SNIProviderMask) int {
-	n := 0
-	for _, entry := range defaultSNIDatabase {
-		if !entry.ActiveInVersion(SNIDBVersion) || !entry.MatchesTransport(kind) {
-			continue
-		}
-		if entry.Class&cls == 0 {
-			continue
-		}
-		if denied != 0 && entry.Provider&denied != 0 {
-			continue
-		}
-		n++
-	}
-	return n
-}
-
-// defaultSNIDatabase is the append-only versioned SNI catalog (SNIDBVersion = 1).
-// SlotIDs 0..48 are immutable. Weights are balanced neutrally across providers.
+// defaultSNIDatabase is the append-only versioned SNI catalog (SNIDBVersion = 2).
+// SlotIDs 0..48 are immutable. Every active cohort shares identical
+// (Class, Provider, FlagTCP, FlagQUIC, FlagServerPQ) and bidirectional cross-SNI
+// certificate validity on live port 443 endpoints.
 var defaultSNIDatabase = []SNIProfile{
 	// --- ClassUpdateApple (Slots 0..5): Apple Enterprise Do-Not-Inspect OS/software updates ---
 	{
 		SlotID: 0, AddedInVersion: 1, Host: "swcdn.apple.com", FallbackAddr: "swcdn.apple.com:443",
 		Class: ClassUpdateApple, Provider: ProviderApple,
-		Flags:  FlagTCP | FlagLikelyBypassMITM | FlagHighVolumeNatural,
-		Cohort: "apple-swupdate", ALPN: []string{"http/1.1"}, Weight: 16,
+		Flags:  FlagTCP | FlagLikelyBypassMITM | FlagHighVolumeNatural | FlagServerPQ,
+		Cohort: "apple-swcdn", ALPN: []string{"http/1.1"}, Weight: 16,
 		PeakStartHour: 0, PeakEndHour: 24, SessionTTL: 55 * time.Minute, Cooldown: 15 * time.Minute, CertChainBytes: 2600,
 	},
 	{
-		SlotID: 1, AddedInVersion: 1, Host: "oscdn.apple.com", FallbackAddr: "oscdn.apple.com:443",
+		SlotID: 1, AddedInVersion: 1, DeprecatedInVersion: 2, Host: "oscdn.apple.com", FallbackAddr: "oscdn.apple.com:443",
 		Class: ClassUpdateApple, Provider: ProviderApple,
-		Flags:  FlagTCP | FlagLikelyBypassMITM | FlagHighVolumeNatural,
+		Flags:  FlagTCP | FlagLikelyBypassMITM | FlagHighVolumeNatural | FlagDeprecated,
 		Cohort: "apple-swupdate", ALPN: []string{"http/1.1"}, Weight: 16,
 		PeakStartHour: 0, PeakEndHour: 24, SessionTTL: 55 * time.Minute, Cooldown: 15 * time.Minute, CertChainBytes: 2600,
 	},
 	{
 		SlotID: 2, AddedInVersion: 1, Host: "mesu.apple.com", FallbackAddr: "mesu.apple.com:443",
 		Class: ClassUpdateApple, Provider: ProviderApple,
-		Flags:  FlagTCP | FlagLikelyBypassMITM | FlagHighVolumeNatural,
-		Cohort: "apple-swupdate", ALPN: []string{"http/1.1"}, Weight: 14,
+		Flags:  FlagTCP | FlagLikelyBypassMITM | FlagHighVolumeNatural | FlagServerPQ,
+		Cohort: "apple-mesu", ALPN: []string{"http/1.1"}, Weight: 14,
 		PeakStartHour: 0, PeakEndHour: 24, SessionTTL: 45 * time.Minute, Cooldown: 15 * time.Minute, CertChainBytes: 2600,
 	},
 	{
 		SlotID: 3, AddedInVersion: 1, Host: "updates.cdn-apple.com", FallbackAddr: "updates.cdn-apple.com:443",
 		Class: ClassUpdateApple, Provider: ProviderApple,
-		Flags:  FlagTCP | FlagLikelyBypassMITM | FlagHighVolumeNatural,
-		Cohort: "apple-swupdate", ALPN: []string{"http/1.1"}, Weight: 16,
+		Flags:  FlagTCP | FlagLikelyBypassMITM | FlagHighVolumeNatural | FlagServerPQ,
+		Cohort: "apple-updates", ALPN: []string{"http/1.1"}, Weight: 16,
 		PeakStartHour: 0, PeakEndHour: 24, SessionTTL: 60 * time.Minute, Cooldown: 20 * time.Minute, CertChainBytes: 2600,
 	},
 	{
 		SlotID: 4, AddedInVersion: 1, Host: "gdmf.apple.com", FallbackAddr: "gdmf.apple.com:443",
 		Class: ClassUpdateApple, Provider: ProviderApple,
-		Flags:  FlagTCP | FlagLikelyBypassMITM | FlagHighVolumeNatural,
-		Cohort: "apple-swupdate", ALPN: []string{"h2", "http/1.1"}, Weight: 12,
+		Flags:  FlagTCP | FlagLikelyBypassMITM | FlagHighVolumeNatural | FlagServerPQ,
+		Cohort: "apple-gdmf", ALPN: []string{"h2", "http/1.1"}, Weight: 12,
 		PeakStartHour: 0, PeakEndHour: 24, SessionTTL: 45 * time.Minute, Cooldown: 15 * time.Minute, CertChainBytes: 2600,
 	},
 	{
 		SlotID: 5, AddedInVersion: 1, Host: "gs.apple.com", FallbackAddr: "gs.apple.com:443",
 		Class: ClassUpdateApple, Provider: ProviderApple,
-		Flags:  FlagTCP | FlagLikelyBypassMITM,
-		Cohort: "apple-swupdate", ALPN: []string{"h2", "http/1.1"}, Weight: 12,
+		Flags:  FlagTCP | FlagLikelyBypassMITM | FlagServerPQ,
+		Cohort: "apple-gs", ALPN: []string{"h2", "http/1.1"}, Weight: 12,
 		PeakStartHour: 0, PeakEndHour: 24, SessionTTL: 40 * time.Minute, Cooldown: 15 * time.Minute, CertChainBytes: 2600,
 	},
 
@@ -509,36 +534,36 @@ var defaultSNIDatabase = []SNIProfile{
 	{
 		SlotID: 6, AddedInVersion: 1, Host: "officecdn.microsoft.com", FallbackAddr: "officecdn.microsoft.com:443",
 		Class: ClassUpdateMS, Provider: ProviderMicrosoft,
-		Flags:  FlagTCP | FlagLikelyBypassMITM | FlagHighVolumeNatural,
-		Cohort: "ms-update", ALPN: []string{"h2", "http/1.1"}, Weight: 16,
+		Flags:  FlagTCP | FlagLikelyBypassMITM | FlagHighVolumeNatural | FlagServerPQ,
+		Cohort: "ms-office", ALPN: []string{"h2", "http/1.1"}, Weight: 16,
 		PeakStartHour: 0, PeakEndHour: 24, SessionTTL: 55 * time.Minute, Cooldown: 15 * time.Minute, CertChainBytes: 2700,
 	},
 	{
 		SlotID: 7, AddedInVersion: 1, Host: "packages.microsoft.com", FallbackAddr: "packages.microsoft.com:443",
 		Class: ClassUpdateMS, Provider: ProviderMicrosoft,
-		Flags:  FlagTCP | FlagLikelyBypassMITM | FlagHighVolumeNatural,
-		Cohort: "ms-update", ALPN: []string{"h2", "http/1.1"}, Weight: 16,
+		Flags:  FlagTCP | FlagLikelyBypassMITM | FlagHighVolumeNatural | FlagServerPQ,
+		Cohort: "ms-packages", ALPN: []string{"h2", "http/1.1"}, Weight: 16,
 		PeakStartHour: 0, PeakEndHour: 24, SessionTTL: 50 * time.Minute, Cooldown: 15 * time.Minute, CertChainBytes: 2700,
 	},
 	{
 		SlotID: 8, AddedInVersion: 1, Host: "download.visualstudio.microsoft.com", FallbackAddr: "download.visualstudio.microsoft.com:443",
 		Class: ClassUpdateMS, Provider: ProviderMicrosoft,
-		Flags:  FlagTCP | FlagLikelyBypassMITM | FlagHighVolumeNatural,
-		Cohort: "ms-update", ALPN: []string{"h2", "http/1.1"}, Weight: 14,
+		Flags:  FlagTCP | FlagLikelyBypassMITM | FlagHighVolumeNatural | FlagServerPQ,
+		Cohort: "ms-visualstudio", ALPN: []string{"h2", "http/1.1"}, Weight: 14,
 		PeakStartHour: 7, PeakEndHour: 23, SessionTTL: 55 * time.Minute, Cooldown: 15 * time.Minute, CertChainBytes: 2700,
 	},
 	{
-		SlotID: 9, AddedInVersion: 1, Host: "dl.delivery.mp.microsoft.com", FallbackAddr: "dl.delivery.mp.microsoft.com:443",
+		SlotID: 9, AddedInVersion: 1, DeprecatedInVersion: 2, Host: "dl.delivery.mp.microsoft.com", FallbackAddr: "dl.delivery.mp.microsoft.com:443",
 		Class: ClassUpdateMS, Provider: ProviderMicrosoft,
-		Flags:  FlagTCP | FlagLikelyBypassMITM | FlagHighVolumeNatural,
+		Flags:  FlagTCP | FlagLikelyBypassMITM | FlagHighVolumeNatural | FlagDeprecated,
 		Cohort: "ms-update", ALPN: []string{"h2", "http/1.1"}, Weight: 16,
 		PeakStartHour: 0, PeakEndHour: 24, SessionTTL: 60 * time.Minute, Cooldown: 20 * time.Minute, CertChainBytes: 2700,
 	},
 	{
 		SlotID: 10, AddedInVersion: 1, Host: "res.cdn.office.net", FallbackAddr: "res.cdn.office.net:443",
 		Class: ClassUpdateMS, Provider: ProviderMicrosoft,
-		Flags:  FlagTCP | FlagQUIC | FlagLikelyBypassMITM | FlagHighVolumeNatural,
-		Cohort: "ms-update", ALPN: []string{"h2", "http/1.1"}, Weight: 16,
+		Flags:  FlagTCP | FlagQUIC | FlagLikelyBypassMITM | FlagHighVolumeNatural | FlagServerPQ,
+		Cohort: "ms-update-h3", ALPN: []string{"h2", "http/1.1"}, Weight: 16,
 		PeakStartHour: 7, PeakEndHour: 23, SessionTTL: 50 * time.Minute, Cooldown: 15 * time.Minute, CertChainBytes: 2700,
 	},
 
@@ -546,36 +571,36 @@ var defaultSNIDatabase = []SNIProfile{
 	{
 		SlotID: 11, AddedInVersion: 1, Host: "www.kernel.org", FallbackAddr: "www.kernel.org:443",
 		Class: ClassUpdateOSS, Provider: ProviderFastly,
-		Flags:  FlagTCP | FlagQUIC | FlagHighVolumeNatural,
+		Flags:  FlagTCP | FlagQUIC | FlagHighVolumeNatural | FlagServerPQ,
 		Cohort: "oss-kernel", ALPN: []string{"h2", "http/1.1"}, Weight: 16,
 		PeakStartHour: 0, PeakEndHour: 24, SessionTTL: 50 * time.Minute, Cooldown: 15 * time.Minute, CertChainBytes: 2500,
 	},
 	{
-		SlotID: 12, AddedInVersion: 1, Host: "cdn.kernel.org", FallbackAddr: "cdn.kernel.org:443",
+		SlotID: 12, AddedInVersion: 1, DeprecatedInVersion: 2, Host: "cdn.kernel.org", FallbackAddr: "cdn.kernel.org:443",
 		Class: ClassUpdateOSS, Provider: ProviderFastly,
-		Flags:  FlagTCP | FlagQUIC | FlagHighVolumeNatural,
+		Flags:  FlagTCP | FlagQUIC | FlagHighVolumeNatural | FlagDeprecated,
 		Cohort: "oss-kernel", ALPN: []string{"h2", "http/1.1"}, Weight: 16,
 		PeakStartHour: 0, PeakEndHour: 24, SessionTTL: 55 * time.Minute, Cooldown: 15 * time.Minute, CertChainBytes: 2500,
 	},
 	{
 		SlotID: 13, AddedInVersion: 1, Host: "deb.debian.org", FallbackAddr: "deb.debian.org:443",
 		Class: ClassUpdateOSS, Provider: ProviderFastly,
-		Flags:  FlagTCP | FlagQUIC | FlagHighVolumeNatural,
-		Cohort: "oss-packages", ALPN: []string{"h2", "http/1.1"}, Weight: 16,
+		Flags:  FlagTCP | FlagQUIC | FlagHighVolumeNatural | FlagServerPQ,
+		Cohort: "oss-debian", ALPN: []string{"h2", "http/1.1"}, Weight: 16,
 		PeakStartHour: 0, PeakEndHour: 24, SessionTTL: 50 * time.Minute, Cooldown: 15 * time.Minute, CertChainBytes: 2500,
 	},
 	{
 		SlotID: 14, AddedInVersion: 1, Host: "archive.ubuntu.com", FallbackAddr: "archive.ubuntu.com:443",
 		Class: ClassUpdateOSS, Provider: ProviderOSS,
 		Flags:  FlagTCP | FlagHighVolumeNatural,
-		Cohort: "oss-packages", ALPN: []string{"h2", "http/1.1"}, Weight: 14,
+		Cohort: "oss-ubuntu", ALPN: []string{"h2", "http/1.1"}, Weight: 14,
 		PeakStartHour: 0, PeakEndHour: 24, SessionTTL: 50 * time.Minute, Cooldown: 15 * time.Minute, CertChainBytes: 2500,
 	},
 	{
 		SlotID: 15, AddedInVersion: 1, Host: "static.rust-lang.org", FallbackAddr: "static.rust-lang.org:443",
 		Class: ClassUpdateOSS, Provider: ProviderFastly,
-		Flags:  FlagTCP | FlagQUIC | FlagHighVolumeNatural,
-		Cohort: "oss-packages", ALPN: []string{"h2", "http/1.1"}, Weight: 14,
+		Flags:  FlagTCP | FlagQUIC | FlagHighVolumeNatural | FlagServerPQ,
+		Cohort: "oss-rust", ALPN: []string{"h2", "http/1.1"}, Weight: 14,
 		PeakStartHour: 0, PeakEndHour: 24, SessionTTL: 50 * time.Minute, Cooldown: 15 * time.Minute, CertChainBytes: 2500,
 	},
 
@@ -583,56 +608,56 @@ var defaultSNIDatabase = []SNIProfile{
 	{
 		SlotID: 16, AddedInVersion: 1, Host: "amp-api.music.apple.com", FallbackAddr: "amp-api.music.apple.com:443",
 		Class: ClassAppMedia, Provider: ProviderApple,
-		Flags:  FlagTCP | FlagHighVolumeNatural,
-		Cohort: "apple-music", ALPN: []string{"h2", "http/1.1"}, Weight: 16,
+		Flags:  FlagTCP | FlagHighVolumeNatural | FlagServerPQ,
+		Cohort: "apple-music-api", ALPN: []string{"h2", "http/1.1"}, Weight: 16,
 		PeakStartHour: 8, PeakEndHour: 24, SessionTTL: 45 * time.Minute, Cooldown: 15 * time.Minute, CertChainBytes: 2800,
 	},
 	{
 		SlotID: 17, AddedInVersion: 1, Host: "audio-ssl.itunes.apple.com", FallbackAddr: "audio-ssl.itunes.apple.com:443",
 		Class: ClassAppMedia, Provider: ProviderApple,
-		Flags:  FlagTCP | FlagHighVolumeNatural,
+		Flags:  FlagTCP | FlagHighVolumeNatural | FlagServerPQ,
 		Cohort: "apple-music", ALPN: []string{"h2", "http/1.1"}, Weight: 16,
 		PeakStartHour: 8, PeakEndHour: 24, SessionTTL: 60 * time.Minute, Cooldown: 20 * time.Minute, CertChainBytes: 2800,
 	},
 	{
 		SlotID: 18, AddedInVersion: 1, Host: "aod.itunes.apple.com", FallbackAddr: "aod.itunes.apple.com:443",
 		Class: ClassAppMedia, Provider: ProviderApple,
-		Flags:  FlagTCP | FlagHighVolumeNatural,
-		Cohort: "apple-music", ALPN: []string{"h2", "http/1.1"}, Weight: 14,
+		Flags:  FlagTCP | FlagHighVolumeNatural | FlagServerPQ,
+		Cohort: "apple-aod", ALPN: []string{"h2", "http/1.1"}, Weight: 14,
 		PeakStartHour: 8, PeakEndHour: 24, SessionTTL: 50 * time.Minute, Cooldown: 15 * time.Minute, CertChainBytes: 2800,
 	},
 	{
 		SlotID: 19, AddedInVersion: 1, Host: "is1-ssl.mzstatic.com", FallbackAddr: "is1-ssl.mzstatic.com:443",
 		Class: ClassAppMedia, Provider: ProviderApple,
-		Flags:  FlagTCP | FlagHighVolumeNatural,
-		Cohort: "apple-music", ALPN: []string{"h2", "http/1.1"}, Weight: 16,
+		Flags:  FlagTCP | FlagHighVolumeNatural | FlagServerPQ,
+		Cohort: "apple-mzstatic", ALPN: []string{"h2", "http/1.1"}, Weight: 16,
 		PeakStartHour: 7, PeakEndHour: 24, SessionTTL: 40 * time.Minute, Cooldown: 10 * time.Minute, CertChainBytes: 2700,
 	},
 	{
 		SlotID: 20, AddedInVersion: 1, Host: "play.googleapis.com", FallbackAddr: "play.googleapis.com:443",
 		Class: ClassAppMedia, Provider: ProviderGoogle,
-		Flags:  FlagTCP | FlagQUIC | FlagLikelyBypassMITM | FlagHighVolumeNatural,
+		Flags:  FlagTCP | FlagQUIC | FlagLikelyBypassMITM | FlagHighVolumeNatural | FlagServerPQ,
 		Cohort: "android-sync", ALPN: []string{"h2", "http/1.1"}, Weight: 16,
 		PeakStartHour: 0, PeakEndHour: 24, SessionTTL: 45 * time.Minute, Cooldown: 15 * time.Minute, CertChainBytes: 3000,
 	},
 	{
 		SlotID: 21, AddedInVersion: 1, Host: "android.googleapis.com", FallbackAddr: "android.googleapis.com:443",
 		Class: ClassAppMedia, Provider: ProviderGoogle,
-		Flags:  FlagTCP | FlagQUIC | FlagLikelyBypassMITM | FlagHighVolumeNatural,
+		Flags:  FlagTCP | FlagQUIC | FlagLikelyBypassMITM | FlagHighVolumeNatural | FlagServerPQ,
 		Cohort: "android-sync", ALPN: []string{"h2", "http/1.1"}, Weight: 16,
 		PeakStartHour: 0, PeakEndHour: 24, SessionTTL: 50 * time.Minute, Cooldown: 15 * time.Minute, CertChainBytes: 3000,
 	},
 	{
 		SlotID: 22, AddedInVersion: 1, Host: "update.googleapis.com", FallbackAddr: "update.googleapis.com:443",
 		Class: ClassAppMedia, Provider: ProviderGoogle,
-		Flags:  FlagTCP | FlagQUIC | FlagHighVolumeNatural,
+		Flags:  FlagTCP | FlagQUIC | FlagHighVolumeNatural | FlagServerPQ,
 		Cohort: "android-sync", ALPN: []string{"h2", "http/1.1"}, Weight: 14,
 		PeakStartHour: 0, PeakEndHour: 24, SessionTTL: 40 * time.Minute, Cooldown: 15 * time.Minute, CertChainBytes: 3000,
 	},
 	{
 		SlotID: 23, AddedInVersion: 1, Host: "dl.google.com", FallbackAddr: "dl.google.com:443",
 		Class: ClassAppMedia, Provider: ProviderGoogle,
-		Flags:  FlagTCP | FlagQUIC | FlagHighVolumeNatural,
+		Flags:  FlagTCP | FlagQUIC | FlagHighVolumeNatural | FlagServerPQ,
 		Cohort: "android-sync", ALPN: []string{"h2", "http/1.1"}, Weight: 14,
 		PeakStartHour: 0, PeakEndHour: 24, SessionTTL: 60 * time.Minute, Cooldown: 20 * time.Minute, CertChainBytes: 3000,
 	},
@@ -641,79 +666,79 @@ var defaultSNIDatabase = []SNIProfile{
 	{
 		SlotID: 24, AddedInVersion: 1, Host: "cdnjs.cloudflare.com", FallbackAddr: "cdnjs.cloudflare.com:443",
 		Class: ClassWebAssets, Provider: ProviderCloudflare,
-		Flags:  FlagTCP | FlagQUIC,
+		Flags:  FlagTCP | FlagQUIC | FlagServerPQ,
 		Cohort: "web-cdn-cf", ALPN: []string{"h2", "http/1.1"}, Weight: 16,
 		PeakStartHour: 0, PeakEndHour: 24, SessionTTL: 40 * time.Minute, Cooldown: 10 * time.Minute, CertChainBytes: 2400,
 	},
 	{
 		SlotID: 25, AddedInVersion: 1, Host: "unpkg.com", FallbackAddr: "unpkg.com:443",
 		Class: ClassWebAssets, Provider: ProviderCloudflare,
-		Flags:  FlagTCP | FlagQUIC,
+		Flags:  FlagTCP | FlagQUIC | FlagServerPQ,
 		Cohort: "web-cdn-cf", ALPN: []string{"h2", "http/1.1"}, Weight: 14,
 		PeakStartHour: 0, PeakEndHour: 24, SessionTTL: 35 * time.Minute, Cooldown: 10 * time.Minute, CertChainBytes: 2400,
 	},
 	{
 		SlotID: 26, AddedInVersion: 1, Host: "cdn.jsdelivr.net", FallbackAddr: "cdn.jsdelivr.net:443",
 		Class: ClassWebAssets, Provider: ProviderFastly,
-		Flags:  FlagTCP | FlagQUIC,
+		Flags:  FlagTCP | FlagQUIC | FlagServerPQ,
 		Cohort: "web-cdn-fastly", ALPN: []string{"h2", "http/1.1"}, Weight: 16,
 		PeakStartHour: 0, PeakEndHour: 24, SessionTTL: 40 * time.Minute, Cooldown: 10 * time.Minute, CertChainBytes: 2500,
 	},
 	{
 		SlotID: 27, AddedInVersion: 1, Host: "fonts.gstatic.com", FallbackAddr: "fonts.gstatic.com:443",
 		Class: ClassWebAssets, Provider: ProviderGoogle,
-		Flags:  FlagTCP | FlagQUIC,
+		Flags:  FlagTCP | FlagQUIC | FlagServerPQ,
 		Cohort: "web-fonts", ALPN: []string{"h2", "http/1.1"}, Weight: 16,
 		PeakStartHour: 0, PeakEndHour: 24, SessionTTL: 35 * time.Minute, Cooldown: 10 * time.Minute, CertChainBytes: 3000,
 	},
 	{
 		SlotID: 28, AddedInVersion: 1, Host: "fonts.googleapis.com", FallbackAddr: "fonts.googleapis.com:443",
 		Class: ClassWebAssets, Provider: ProviderGoogle,
-		Flags:  FlagTCP | FlagQUIC,
+		Flags:  FlagTCP | FlagQUIC | FlagServerPQ,
 		Cohort: "web-fonts", ALPN: []string{"h2", "http/1.1"}, Weight: 14,
 		PeakStartHour: 0, PeakEndHour: 24, SessionTTL: 35 * time.Minute, Cooldown: 10 * time.Minute, CertChainBytes: 3000,
 	},
 	{
 		SlotID: 29, AddedInVersion: 1, Host: "ajax.googleapis.com", FallbackAddr: "ajax.googleapis.com:443",
 		Class: ClassWebAssets, Provider: ProviderGoogle,
-		Flags:  FlagTCP | FlagQUIC,
+		Flags:  FlagTCP | FlagQUIC | FlagServerPQ,
 		Cohort: "web-fonts", ALPN: []string{"h2", "http/1.1"}, Weight: 14,
 		PeakStartHour: 0, PeakEndHour: 24, SessionTTL: 30 * time.Minute, Cooldown: 10 * time.Minute, CertChainBytes: 3000,
 	},
 
 	// --- ClassDevRegistry (Slots 30..34): Package & module registries ---
 	{
-		SlotID: 30, AddedInVersion: 1, Host: "registry.npmjs.org", FallbackAddr: "registry.npmjs.org:443",
+		SlotID: 30, AddedInVersion: 1, DeprecatedInVersion: 2, Host: "registry.npmjs.org", FallbackAddr: "registry.npmjs.org:443",
 		Class: ClassDevRegistry, Provider: ProviderCloudflare,
-		Flags:  FlagTCP | FlagQUIC | FlagHighVolumeNatural,
+		Flags:  FlagTCP | FlagQUIC | FlagHighVolumeNatural | FlagDeprecated,
 		Cohort: "dev-pkg-js", ALPN: []string{"h2", "http/1.1"}, Weight: 16,
 		PeakStartHour: 8, PeakEndHour: 22, SessionTTL: 40 * time.Minute, Cooldown: 15 * time.Minute, CertChainBytes: 2500,
 	},
 	{
 		SlotID: 31, AddedInVersion: 1, Host: "pypi.org", FallbackAddr: "pypi.org:443",
 		Class: ClassDevRegistry, Provider: ProviderFastly,
-		Flags:  FlagTCP | FlagQUIC | FlagHighVolumeNatural,
+		Flags:  FlagTCP | FlagQUIC | FlagHighVolumeNatural | FlagServerPQ,
 		Cohort: "dev-pkg-py", ALPN: []string{"h2", "http/1.1"}, Weight: 14,
 		PeakStartHour: 8, PeakEndHour: 22, SessionTTL: 40 * time.Minute, Cooldown: 15 * time.Minute, CertChainBytes: 2500,
 	},
 	{
 		SlotID: 32, AddedInVersion: 1, Host: "files.pythonhosted.org", FallbackAddr: "files.pythonhosted.org:443",
 		Class: ClassDevRegistry, Provider: ProviderFastly,
-		Flags:  FlagTCP | FlagQUIC | FlagHighVolumeNatural,
+		Flags:  FlagTCP | FlagQUIC | FlagHighVolumeNatural | FlagServerPQ,
 		Cohort: "dev-pkg-py", ALPN: []string{"h2", "http/1.1"}, Weight: 16,
 		PeakStartHour: 8, PeakEndHour: 22, SessionTTL: 45 * time.Minute, Cooldown: 15 * time.Minute, CertChainBytes: 2500,
 	},
 	{
 		SlotID: 33, AddedInVersion: 1, Host: "index.crates.io", FallbackAddr: "index.crates.io:443",
 		Class: ClassDevRegistry, Provider: ProviderAWSVendor,
-		Flags:  FlagTCP | FlagQUIC | FlagHighVolumeNatural,
+		Flags:  FlagTCP | FlagQUIC | FlagHighVolumeNatural | FlagServerPQ,
 		Cohort: "dev-pkg-rust", ALPN: []string{"h2", "http/1.1"}, Weight: 14,
 		PeakStartHour: 8, PeakEndHour: 22, SessionTTL: 40 * time.Minute, Cooldown: 15 * time.Minute, CertChainBytes: 2500,
 	},
 	{
 		SlotID: 34, AddedInVersion: 1, Host: "proxy.golang.org", FallbackAddr: "proxy.golang.org:443",
 		Class: ClassDevRegistry, Provider: ProviderGoogle,
-		Flags:  FlagTCP | FlagQUIC | FlagHighVolumeNatural,
+		Flags:  FlagTCP | FlagQUIC | FlagHighVolumeNatural | FlagServerPQ,
 		Cohort: "dev-pkg-go", ALPN: []string{"h2", "http/1.1"}, Weight: 14,
 		PeakStartHour: 8, PeakEndHour: 22, SessionTTL: 40 * time.Minute, Cooldown: 15 * time.Minute, CertChainBytes: 3000,
 	},
@@ -724,36 +749,36 @@ var defaultSNIDatabase = []SNIProfile{
 	{
 		SlotID: 35, AddedInVersion: 1, Host: "awscli.amazonaws.com", FallbackAddr: "awscli.amazonaws.com:443",
 		Class: ClassVendorBuckets, Provider: ProviderAWSVendor,
-		Flags:  FlagTCP | FlagQUIC | FlagVendorReadOnlyBucket | FlagHighVolumeNatural,
-		Cohort: "vendor-s3-aws", ALPN: []string{"h2", "http/1.1"}, Weight: 16,
+		Flags:  FlagTCP | FlagQUIC | FlagVendorReadOnlyBucket | FlagHighVolumeNatural | FlagServerPQ,
+		Cohort: "vendor-aws-cf", ALPN: []string{"h2", "http/1.1"}, Weight: 16,
 		PeakStartHour: 0, PeakEndHour: 24, SessionTTL: 50 * time.Minute, Cooldown: 15 * time.Minute, CertChainBytes: 2600,
 	},
 	{
 		SlotID: 36, AddedInVersion: 1, Host: "rust-lang-ci2.s3.amazonaws.com", FallbackAddr: "rust-lang-ci2.s3.amazonaws.com:443",
 		Class: ClassVendorBuckets, Provider: ProviderAWSVendor,
-		Flags:  FlagTCP | FlagVendorReadOnlyBucket | FlagHighVolumeNatural,
-		Cohort: "vendor-s3-aws", ALPN: []string{"http/1.1"}, Weight: 12,
+		Flags:  FlagTCP | FlagVendorReadOnlyBucket | FlagHighVolumeNatural | FlagServerPQ,
+		Cohort: "vendor-aws-s3", ALPN: []string{"http/1.1"}, Weight: 12,
 		PeakStartHour: 0, PeakEndHour: 24, SessionTTL: 50 * time.Minute, Cooldown: 20 * time.Minute, CertChainBytes: 2600,
 	},
 	{
 		SlotID: 37, AddedInVersion: 1, Host: "releases.hashicorp.com", FallbackAddr: "releases.hashicorp.com:443",
 		Class: ClassVendorBuckets, Provider: ProviderFastly,
-		Flags:  FlagTCP | FlagQUIC | FlagVendorReadOnlyBucket | FlagHighVolumeNatural,
-		Cohort: "vendor-releases", ALPN: []string{"h2", "http/1.1"}, Weight: 16,
+		Flags:  FlagTCP | FlagQUIC | FlagVendorReadOnlyBucket | FlagHighVolumeNatural | FlagServerPQ,
+		Cohort: "vendor-hashicorp", ALPN: []string{"h2", "http/1.1"}, Weight: 16,
 		PeakStartHour: 0, PeakEndHour: 24, SessionTTL: 50 * time.Minute, Cooldown: 15 * time.Minute, CertChainBytes: 2500,
 	},
 	{
 		SlotID: 38, AddedInVersion: 1, Host: "dl.k8s.io", FallbackAddr: "dl.k8s.io:443",
 		Class: ClassVendorBuckets, Provider: ProviderOSS,
-		Flags:  FlagTCP | FlagQUIC | FlagVendorReadOnlyBucket | FlagHighVolumeNatural,
-		Cohort: "vendor-releases", ALPN: []string{"h2", "http/1.1"}, Weight: 16,
+		Flags:  FlagTCP | FlagQUIC | FlagVendorReadOnlyBucket | FlagHighVolumeNatural | FlagServerPQ,
+		Cohort: "vendor-k8s", ALPN: []string{"h2", "http/1.1"}, Weight: 16,
 		PeakStartHour: 0, PeakEndHour: 24, SessionTTL: 50 * time.Minute, Cooldown: 15 * time.Minute, CertChainBytes: 2600,
 	},
 	{
-		SlotID: 39, AddedInVersion: 1, Host: "cdn.dl.k8s.io", FallbackAddr: "cdn.dl.k8s.io:443",
+		SlotID: 39, AddedInVersion: 1, DeprecatedInVersion: 2, Host: "cdn.dl.k8s.io", FallbackAddr: "cdn.dl.k8s.io:443",
 		Class: ClassVendorBuckets, Provider: ProviderOSS,
-		Flags:  FlagTCP | FlagQUIC | FlagVendorReadOnlyBucket | FlagHighVolumeNatural,
-		Cohort: "vendor-releases", ALPN: []string{"h2", "http/1.1"}, Weight: 14,
+		Flags:  FlagTCP | FlagQUIC | FlagVendorReadOnlyBucket | FlagHighVolumeNatural | FlagDeprecated,
+		Cohort: "vendor-k8s", ALPN: []string{"h2", "http/1.1"}, Weight: 14,
 		PeakStartHour: 0, PeakEndHour: 24, SessionTTL: 50 * time.Minute, Cooldown: 15 * time.Minute, CertChainBytes: 2600,
 	},
 
@@ -761,29 +786,29 @@ var defaultSNIDatabase = []SNIProfile{
 	{
 		SlotID: 40, AddedInVersion: 1, Host: "www.ietf.org", FallbackAddr: "www.ietf.org:443",
 		Class: ClassStandardsNet, Provider: ProviderCloudflare,
-		Flags:  FlagTCP | FlagQUIC,
-		Cohort: "standards-net", ALPN: []string{"h2", "http/1.1"}, Weight: 14,
+		Flags:  FlagTCP | FlagQUIC | FlagServerPQ,
+		Cohort: "standards-cf", ALPN: []string{"h2", "http/1.1"}, Weight: 14,
 		PeakStartHour: 0, PeakEndHour: 24, SessionTTL: 45 * time.Minute, Cooldown: 15 * time.Minute, CertChainBytes: 2400,
 	},
 	{
 		SlotID: 41, AddedInVersion: 1, Host: "www.w3.org", FallbackAddr: "www.w3.org:443",
 		Class: ClassStandardsNet, Provider: ProviderCloudflare,
-		Flags:  FlagTCP | FlagQUIC,
-		Cohort: "standards-net", ALPN: []string{"h2", "http/1.1"}, Weight: 14,
+		Flags:  FlagTCP | FlagQUIC | FlagServerPQ,
+		Cohort: "standards-cf", ALPN: []string{"h2", "http/1.1"}, Weight: 14,
 		PeakStartHour: 0, PeakEndHour: 24, SessionTTL: 45 * time.Minute, Cooldown: 15 * time.Minute, CertChainBytes: 2400,
 	},
 	{
 		SlotID: 42, AddedInVersion: 1, Host: "one.one.one.one", FallbackAddr: "one.one.one.one:443",
 		Class: ClassStandardsNet, Provider: ProviderCloudflare,
-		Flags:  FlagTCP | FlagQUIC | FlagLikelyBypassMITM,
-		Cohort: "standards-net", ALPN: []string{"h2", "http/1.1"}, Weight: 16,
+		Flags:  FlagTCP | FlagQUIC | FlagLikelyBypassMITM | FlagServerPQ,
+		Cohort: "standards-cf", ALPN: []string{"h2", "http/1.1"}, Weight: 16,
 		PeakStartHour: 0, PeakEndHour: 24, SessionTTL: 45 * time.Minute, Cooldown: 15 * time.Minute, CertChainBytes: 2400,
 	},
 	{
 		SlotID: 43, AddedInVersion: 1, Host: "dns.quad9.net", FallbackAddr: "dns.quad9.net:443",
 		Class: ClassStandardsNet, Provider: ProviderOSS,
 		Flags:  FlagTCP | FlagQUIC | FlagLikelyBypassMITM,
-		Cohort: "standards-net", ALPN: []string{"h2", "http/1.1"}, Weight: 14,
+		Cohort: "standards-quad9", ALPN: []string{"h2", "http/1.1"}, Weight: 14,
 		PeakStartHour: 0, PeakEndHour: 24, SessionTTL: 45 * time.Minute, Cooldown: 15 * time.Minute, CertChainBytes: 2500,
 	},
 
@@ -793,36 +818,36 @@ var defaultSNIDatabase = []SNIProfile{
 	{
 		SlotID: 44, AddedInVersion: 1, Host: "configuration.apple.com", FallbackAddr: "configuration.apple.com:443",
 		Class: ClassPinnedEnterprise, Provider: ProviderApple,
-		Flags:  FlagTCP | FlagLikelyBypassMITM,
-		Cohort: "pinned-apple", ALPN: []string{"h2", "http/1.1"}, Weight: 14,
+		Flags:  FlagTCP | FlagLikelyBypassMITM | FlagServerPQ,
+		Cohort: "pinned-config", ALPN: []string{"h2", "http/1.1"}, Weight: 14,
 		PeakStartHour: 0, PeakEndHour: 24, SessionTTL: 35 * time.Minute, Cooldown: 20 * time.Minute, CertChainBytes: 2600,
 	},
 	{
 		SlotID: 45, AddedInVersion: 1, Host: "setup.icloud.com", FallbackAddr: "setup.icloud.com:443",
 		Class: ClassPinnedEnterprise, Provider: ProviderApple,
-		Flags:  FlagTCP | FlagLikelyBypassMITM,
-		Cohort: "pinned-apple", ALPN: []string{"h2", "http/1.1"}, Weight: 14,
+		Flags:  FlagTCP | FlagLikelyBypassMITM | FlagServerPQ,
+		Cohort: "pinned-icloud", ALPN: []string{"h2", "http/1.1"}, Weight: 14,
 		PeakStartHour: 0, PeakEndHour: 24, SessionTTL: 35 * time.Minute, Cooldown: 20 * time.Minute, CertChainBytes: 2600,
 	},
 	{
 		SlotID: 46, AddedInVersion: 1, Host: "statics.teams.cdn.office.net", FallbackAddr: "statics.teams.cdn.office.net:443",
 		Class: ClassPinnedEnterprise, Provider: ProviderMicrosoft,
-		Flags:  FlagTCP | FlagQUIC | FlagLikelyBypassMITM,
+		Flags:  FlagTCP | FlagQUIC | FlagLikelyBypassMITM | FlagServerPQ,
 		Cohort: "pinned-ms", ALPN: []string{"h2", "http/1.1"}, Weight: 14,
 		PeakStartHour: 7, PeakEndHour: 22, SessionTTL: 40 * time.Minute, Cooldown: 20 * time.Minute, CertChainBytes: 2700,
 	},
 	{
 		SlotID: 47, AddedInVersion: 1, Host: "ocsp2.apple.com", FallbackAddr: "ocsp2.apple.com:443",
 		Class: ClassPinnedEnterprise, Provider: ProviderApple,
-		Flags:  FlagTCP | FlagLikelyBypassMITM,
-		Cohort: "pinned-apple", ALPN: []string{"http/1.1"}, Weight: 10,
+		Flags:  FlagTCP | FlagLikelyBypassMITM | FlagServerPQ,
+		Cohort: "pinned-ocsp", ALPN: []string{"http/1.1"}, Weight: 10,
 		PeakStartHour: 0, PeakEndHour: 24, SessionTTL: 25 * time.Minute, Cooldown: 25 * time.Minute, CertChainBytes: 2600,
 	},
 	{
 		SlotID: 48, AddedInVersion: 1, Host: "crl.apple.com", FallbackAddr: "crl.apple.com:443",
 		Class: ClassPinnedEnterprise, Provider: ProviderApple,
-		Flags:  FlagTCP | FlagLikelyBypassMITM,
-		Cohort: "pinned-apple", ALPN: []string{"http/1.1"}, Weight: 10,
+		Flags:  FlagTCP | FlagLikelyBypassMITM | FlagServerPQ,
+		Cohort: "pinned-crl", ALPN: []string{"http/1.1"}, Weight: 10,
 		PeakStartHour: 0, PeakEndHour: 24, SessionTTL: 25 * time.Minute, Cooldown: 25 * time.Minute, CertChainBytes: 2600,
 	},
 }

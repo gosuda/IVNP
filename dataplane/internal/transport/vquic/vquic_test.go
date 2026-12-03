@@ -8,6 +8,7 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"runtime"
 	"testing"
 	"time"
 
@@ -677,5 +678,82 @@ func TestVQUICUDPFallbackProxyEvictionWakesPacedReadLoop(t *testing.T) {
 	case <-closed:
 	case <-time.After(3 * time.Second):
 		t.Fatal("UDPFallbackProxy.Close hung waiting for evicted slot's paced readLoop")
+	}
+}
+
+func TestUDPFallbackProxyEmptyTargetReusesExistingSlotOnly(t *testing.T) {
+	var dials int
+	var peerConns []net.Conn
+	received := make(chan string, 4)
+	proxy := NewUDPFallbackProxy(4, 5*time.Second, func(context.Context, string) (net.Conn, error) {
+		dials++
+		c1, c2 := net.Pipe()
+		peerConns = append(peerConns, c2)
+		go func() {
+			buf := make([]byte, 256)
+			for {
+				n, err := c2.Read(buf)
+				if err != nil {
+					return
+				}
+				received <- string(buf[:n])
+			}
+		}()
+		return c1, nil
+	})
+	defer func() {
+		_ = proxy.Close()
+		for _, c := range peerConns {
+			_ = c.Close()
+		}
+	}()
+
+	src := netip.MustParseAddrPort("198.51.100.9:51234")
+	// Empty target with no active slot must never dial a new upstream socket.
+	if err := proxy.Forward(t.Context(), src, "", []byte("unsolicited-short-hdr"), nil); err != nil {
+		t.Fatalf("Forward(empty target, no slot) err = %v", err)
+	}
+	if dials != 0 || proxy.HasFlow(src) {
+		t.Fatalf("empty target opened slot: dials=%d hasFlow=%t", dials, proxy.HasFlow(src))
+	}
+
+	// Open slot via non-empty target, then verify empty target reuses it.
+	if err := proxy.Forward(t.Context(), src, "fallback.invalid:443", []byte("initial"), nil); err != nil {
+		t.Fatalf("Forward(initial) err = %v", err)
+	}
+	if dials != 1 || !proxy.HasFlow(src) {
+		t.Fatalf("expected active slot after initial: dials=%d hasFlow=%t", dials, proxy.HasFlow(src))
+	}
+	if err := proxy.Forward(t.Context(), src, "", []byte("followup-handshake"), nil); err != nil {
+		t.Fatalf("Forward(followup) err = %v", err)
+	}
+	if dials != 1 {
+		t.Fatalf("empty target opened extra dial: dials=%d, want 1", dials)
+	}
+	for _, want := range []string{"initial", "followup-handshake"} {
+		select {
+		case got := <-received:
+			if got != want {
+				t.Fatalf("upstream received %q, want %q", got, want)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for %q", want)
+		}
+	}
+
+	// Once upstream closes and slot is removed, empty target must never re-open.
+	_ = peerConns[0].Close()
+	deadline := time.Now().Add(2 * time.Second)
+	for proxy.HasFlow(src) && time.Now().Before(deadline) {
+		runtime.Gosched()
+	}
+	if proxy.HasFlow(src) {
+		t.Fatal("slot did not close after upstream peer close")
+	}
+	if err := proxy.Forward(t.Context(), src, "", []byte("late-followup"), nil); err != nil {
+		t.Fatalf("Forward(late followup) err = %v", err)
+	}
+	if dials != 1 {
+		t.Fatalf("empty target reopened closed slot: dials=%d, want 1", dials)
 	}
 }

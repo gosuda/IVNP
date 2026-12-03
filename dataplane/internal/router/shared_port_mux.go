@@ -1386,6 +1386,16 @@ func (b *sharedUDPBinding) dispatchDatagram(pkt []byte, remote netip.AddrPort) (
 				return zeroRoute, false
 			}
 		}
+		// Active-probe HTTP/3 fallback follow-up packets (Handshake, 0-RTT, small Initial,
+		// or 1-RTT Short Header with arbitrary upstream CDN SCID lengths): check SSU2's
+		// exact matcher first when SSU2 shares the port, then deliver to the VQUIC route
+		// holding the active fallback flow for remote.
+		if fallbackRoute := b.matchVQUICFallbackFlow(snap.vquic, remote); fallbackRoute != nil {
+			if ssu2Route := b.matchSSU2Routes(snap.ssu2, pkt, remote); ssu2Route != nil {
+				return ssu2Route, false
+			}
+			return fallbackRoute, false
+		}
 	}
 
 	// 3. SSU2 routes (lock-free atomic route snapshot).
@@ -1475,6 +1485,15 @@ func (b *sharedUDPBinding) dispatchSSU2MultiRoute(ssu2Routes []*sharedUDPSocket,
 	return nil
 }
 
+func (b *sharedUDPBinding) matchVQUICFallbackFlow(vquicRoutes []*sharedUDPSocket, remote netip.AddrPort) *sharedUDPSocket {
+	for _, route := range vquicRoutes {
+		if fn := route.fallbackFlowChecker.Load(); fn != nil && (*fn)(remote) {
+			return route
+		}
+	}
+	return nil
+}
+
 func (b *sharedUDPBinding) selectVQUICFallbackRoute() *sharedUDPSocket {
 	snap := b.routesSnap.Load()
 	if snap == nil || len(snap.vquic) == 0 {
@@ -1541,11 +1560,12 @@ type sharedUDPSocket struct {
 	binding *sharedUDPBinding
 	addr    net.Addr
 
-	rx            chan sharedUDPPacket
-	directDeliver atomic.Pointer[func(*pool.Lease, int, netip.AddrPort)]
-	closedFlag    atomic.Bool
-	closeCh       chan struct{}
-	close         sync.Once
+	rx                  chan sharedUDPPacket
+	directDeliver       atomic.Pointer[func(*pool.Lease, int, netip.AddrPort)]
+	fallbackFlowChecker atomic.Pointer[func(netip.AddrPort) bool]
+	closedFlag          atomic.Bool
+	closeCh             chan struct{}
+	close               sync.Once
 
 	rxMu sync.Mutex
 	// +checklocks:rxMu
@@ -1597,6 +1617,10 @@ type directDeliverUDPSocket interface {
 	setDirectDeliver(fn func(lease *pool.Lease, n int, remote netip.AddrPort))
 }
 
+type vquicFallbackFlowRegistrar interface {
+	setFallbackFlowChecker(fn func(remote netip.AddrPort) bool)
+}
+
 type vquicCIDUnregisterer interface {
 	UnregisterVQUICCID(cid [dataplanevquic.ConnIDLen]byte)
 }
@@ -1641,6 +1665,17 @@ done:
 	}
 }
 
+func (s *sharedUDPSocket) setFallbackFlowChecker(fn func(remote netip.AddrPort) bool) {
+	if fn == nil || s.closedFlag.Load() {
+		s.fallbackFlowChecker.Store(nil)
+		return
+	}
+	s.fallbackFlowChecker.Store(&fn)
+	if s.closedFlag.Load() {
+		s.fallbackFlowChecker.Store(nil)
+	}
+}
+
 // UnregisterVQUICCID removes cid from this socket's shared UDP binding.
 func (s *sharedUDPSocket) UnregisterVQUICCID(cid [dataplanevquic.ConnIDLen]byte) {
 	if s == nil || s.binding == nil {
@@ -1671,6 +1706,7 @@ var _ UDPSocket = (*sharedUDPSocket)(nil)
 var _ ssu2BatchCapabilities = (*sharedUDPSocket)(nil)
 var _ vquicCIDUnregisterer = (*sharedUDPSocket)(nil)
 var _ vquicZeroCIDRemoteClaimer = (*sharedUDPSocket)(nil)
+var _ vquicFallbackFlowRegistrar = (*sharedUDPSocket)(nil)
 
 func newSharedUDPSocket(route UDPPortRoute) (*sharedUDPSocket, error) {
 	if route.Protocol != UDPProtocolSSU2 && route.Protocol != UDPProtocolVQUIC {
@@ -1758,6 +1794,7 @@ func (s *sharedUDPSocket) failRead(err error) {
 	s.close.Do(func() {
 		s.closedFlag.Store(true)
 		s.directDeliver.Store(nil)
+		s.fallbackFlowChecker.Store(nil)
 		close(s.closeCh)
 		s.closeAndDrainRx()
 		s.wipeSensitive()
@@ -1997,6 +2034,7 @@ func (s *sharedUDPSocket) Close() error {
 	s.close.Do(func() {
 		s.closedFlag.Store(true)
 		s.directDeliver.Store(nil)
+		s.fallbackFlowChecker.Store(nil)
 		if s.binding != nil {
 			s.binding.removeRoute(s)
 		}

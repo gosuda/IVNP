@@ -8,12 +8,14 @@ import (
 	"log/slog"
 	"net"
 	"net/netip"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"gosuda.org/ivnp/foundation"
 	"gosuda.org/ivnp/state"
+	"gosuda.org/ivnp/veil"
 )
 
 func TestVTLSAndVQUICRejectedOnPublicNetworkAndZeroLeakage(t *testing.T) {
@@ -411,11 +413,15 @@ func TestOfficialIVNP105DualHomedSharedPortAndHappyEyeballs(t *testing.T) {
 	}
 	ivnpPorts, ivnpOpts := extractPortsAndOpts(t, "official-ivnp", rawOfficialIVNP)
 	i2pPorts, _ := extractPortsAndOpts(t, "official-i2p", rawOfficialI2P)
+	wantDV := strconv.Itoa(int(veil.SNIDBVersion))
 	for _, style := range []string{"VTLS", "VQUIC"} {
 		opts := ivnpOpts[style]
-		if opts["dv"] != "1" || strings.TrimSpace(opts["sc"]) == "" || strings.TrimSpace(opts["sb"]) == "" {
-			t.Fatalf("official %s missing auto-pinned SNI bitset options: %+v", style, opts)
+		if opts["dv"] != wantDV || strings.TrimSpace(opts["sc"]) == "" || strings.TrimSpace(opts["sb"]) == "" {
+			t.Fatalf("official %s missing auto-pinned SNI bitset options (want dv=%s): %+v", style, wantDV, opts)
 		}
+	}
+	if ivnpOpts["VTLS"]["sc"] != ivnpOpts["VQUIC"]["sc"] || ivnpOpts["VTLS"]["sb"] != ivnpOpts["VQUIC"]["sb"] {
+		t.Fatalf("official VTLS and VQUIC auto-pin diverged on same node: vtls=%+v vquic=%+v", ivnpOpts["VTLS"], ivnpOpts["VQUIC"])
 	}
 	if tcpPort := ivnpPorts["VTLS"]; tcpPort == "" || ivnpPorts["NTCP2"] != tcpPort || i2pPorts["NTCP2"] != tcpPort {
 		t.Fatalf("official dual-homed TCP ports not shared across netId 105 & 2: ivnp=%+v i2p=%+v", ivnpPorts, i2pPorts)
@@ -477,9 +483,12 @@ func TestOfficialIVNP105DualHomedSharedPortAndHappyEyeballs(t *testing.T) {
 		p105, o105 := extractPortsAndOpts(t, label+"-105", raw105)
 		p106, _ := extractPortsAndOpts(t, label+"-106", raw106)
 		for _, style := range []string{"VTLS", "VQUIC"} {
-			if o105[style]["dv"] != "1" || o105[style]["sc"] == "" || o105[style]["sb"] == "" {
-				t.Fatalf("%s %s missing auto-pinned bitset options: %+v", label, style, o105[style])
+			if o105[style]["dv"] != wantDV || o105[style]["sc"] == "" || o105[style]["sb"] == "" {
+				t.Fatalf("%s %s missing auto-pinned bitset options (want dv=%s): %+v", label, style, wantDV, o105[style])
 			}
+		}
+		if o105["VTLS"]["sc"] != o105["VQUIC"]["sc"] || o105["VTLS"]["sb"] != o105["VQUIC"]["sb"] {
+			t.Fatalf("%s VTLS and VQUIC auto-pin diverged on same node: vtls=%+v vquic=%+v", label, o105["VTLS"], o105["VQUIC"])
 		}
 		if tcpPort := p105["VTLS"]; tcpPort == "" || p105["NTCP2"] != tcpPort || p106["NTCP2"] != tcpPort {
 			t.Fatalf("%s TCP port not shared: 105=%+v 106=%+v", label, p105, p106)

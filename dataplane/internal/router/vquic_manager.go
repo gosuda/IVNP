@@ -934,6 +934,9 @@ func (m *VQUICManager) Start(parent context.Context, bindings TransportBindings)
 	if useDirect {
 		directSock.setDirectDeliver(m.enqueueInboundLease)
 	}
+	if fallbackReg, ok := bindings.VQUIC.(vquicFallbackFlowRegistrar); ok && !m.outboundOnly {
+		fallbackReg.setFallbackFlowChecker(m.HasActiveFallbackFlow)
+	}
 
 	m.wg.Go(func() {
 		<-ctx.Done()
@@ -1057,6 +1060,9 @@ func (m *VQUICManager) Close() error {
 
 		if directSock != nil {
 			directSock.setDirectDeliver(nil)
+		}
+		if fallbackReg, ok := conn.(vquicFallbackFlowRegistrar); ok {
+			fallbackReg.setFallbackFlowChecker(nil)
 		}
 		if cancel != nil {
 			cancel()
@@ -2339,8 +2345,15 @@ func (m *VQUICManager) handleLongHeader(pkt []byte, remote netip.AddrPort) {
 			m.handleInboundInitial(pkt, remote)
 		}
 	case dataplanevquic.PacketTypeHandshake:
-		if hasDCID && !m.outboundOnly {
-			m.handleInboundFinished(dcidArr, pkt, remote)
+		if !m.outboundOnly {
+			if hasDCID && m.handleInboundFinished(dcidArr, pkt, remote) {
+				return
+			}
+			m.forwardExistingFallback(remote, pkt)
+		}
+	default:
+		if !m.outboundOnly {
+			m.forwardExistingFallback(remote, pkt)
 		}
 	}
 }
@@ -2408,18 +2421,18 @@ func (m *VQUICManager) handleInboundInitial(pkt []byte, remote netip.AddrPort) {
 	_ = m.writeUDP(remote, serverFlight)
 }
 
-func (m *VQUICManager) handleInboundFinished(serverSCID [dataplanevquic.ConnIDLen]byte, pkt []byte, remote netip.AddrPort) {
+func (m *VQUICManager) handleInboundFinished(serverSCID [dataplanevquic.ConnIDLen]byte, pkt []byte, remote netip.AddrPort) bool {
 	m.mu.Lock()
 	pending := m.inboundBySCID[serverSCID]
 	if pending == nil {
 		m.mu.Unlock()
-		return
+		return false
 	}
 	if len(pending.completedReply) != 0 {
 		reply := pending.completedReply
 		m.mu.Unlock()
 		_ = m.writeUDP(remote, reply)
-		return
+		return true
 	}
 	state := pending.state
 	pendingCreatedAtNano := pending.createdAtNano
@@ -2433,7 +2446,7 @@ func (m *VQUICManager) handleInboundFinished(serverSCID [dataplanevquic.ConnIDLe
 		state.Client1RTT.Wipe()
 		state.Server1RTT.Wipe()
 		m.unregisterCID(serverSCID)
-		return
+		return true
 	}
 	state.Wipe()
 
@@ -2442,28 +2455,28 @@ func (m *VQUICManager) handleInboundFinished(serverSCID [dataplanevquic.ConnIDLe
 		state.Client1RTT.Wipe()
 		state.Server1RTT.Wipe()
 		m.unregisterCID(serverSCID)
-		return
+		return true
 	}
 	peerInfo, err := foundation.NetworkDatabaseParseRouterInfo(clientRIBytes)
 	if err != nil {
 		state.Client1RTT.Wipe()
 		state.Server1RTT.Wipe()
 		m.unregisterCID(serverSCID)
-		return
+		return true
 	}
 	valid, err := peerInfo.Verify()
 	if err != nil || !valid || peerInfo.Hash() == bindings.LocalInfo.Hash() {
 		state.Client1RTT.Wipe()
 		state.Server1RTT.Wipe()
 		m.unregisterCID(serverSCID)
-		return
+		return true
 	}
 	now := bindings.Clock.Now()
 	if !m.admitInboundPeer(peerInfo, uint64(now.UnixMilli()), net.UDPAddrFromAddrPort(remote)) {
 		state.Client1RTT.Wipe()
 		state.Server1RTT.Wipe()
 		m.unregisterCID(serverSCID)
-		return
+		return true
 	}
 
 	sess := m.newSession(peerInfo.Hash(), true, state.ServerSCID, state.ClientSCID, remote, state.Server1RTT, state.Client1RTT, 1, 0, now)
@@ -2474,7 +2487,7 @@ func (m *VQUICManager) handleInboundFinished(serverSCID [dataplanevquic.ConnIDLe
 	if !m.installSession(context.Background(), sess) {
 		sess.close()
 		m.unregisterCID(serverSCID)
-		return
+		return true
 	}
 	m.mu.Lock()
 	if !m.closed && len(m.inboundBySCID) < m.maxPending {
@@ -2491,10 +2504,14 @@ func (m *VQUICManager) handleInboundFinished(serverSCID [dataplanevquic.ConnIDLe
 	if m.logger != nil {
 		m.logger.Info("authenticated vquic session established", "transport", "VQUIC", "peer", routerHashDiagnostic(peerInfo.Hash()), "direction", "inbound")
 	}
+	return true
 }
 
 func (m *VQUICManager) handleShortHeader(pkt []byte, remote netip.AddrPort, parsed *dataplanevquic.ParsedFrames, dispatch chan<- vquicDispatchItem) {
 	if len(pkt) < 1+4+dataplanevquic.HeaderSampleBytes {
+		if !m.outboundOnly {
+			m.forwardExistingFallback(remote, pkt)
+		}
 		return
 	}
 	var sess *vquicSession
@@ -2525,6 +2542,10 @@ func (m *VQUICManager) handleShortHeader(pkt []byte, remote netip.AddrPort, pars
 			case outbound.replyCh <- owned:
 			default:
 			}
+			return
+		}
+		if !m.outboundOnly {
+			m.forwardExistingFallback(remote, pkt)
 		}
 		return
 	}
@@ -3261,12 +3282,45 @@ func (m *VQUICManager) unregisterCID(cid [dataplanevquic.ConnIDLen]byte) {
 	}
 }
 
+// HasActiveFallbackFlow reports whether remote currently has an active
+// HTTP/3 fallback relay slot on this VQUICManager.
+func (m *VQUICManager) HasActiveFallbackFlow(remote netip.AddrPort) bool {
+	if m == nil || m.outboundOnly || m.fallback == nil {
+		return false
+	}
+	return m.fallback.HasFlow(remote)
+}
+
+// forwardExistingFallback relays follow-up QUIC packets (Handshake, 0-RTT,
+// 1-RTT Short Header) strictly through an already-open fallback slot. Passing
+// an empty target guarantees UDPFallbackProxy.Forward never opens a fresh
+// upstream socket or budget if the slot closed concurrently.
+func (m *VQUICManager) forwardExistingFallback(remote netip.AddrPort, pkt []byte) {
+	if m.fallback == nil || !m.fallback.HasFlow(remote) {
+		return
+	}
+	var ctx context.Context
+	if rt := m.runtimeState.Load(); rt != nil {
+		ctx = rt.ctx
+	} else {
+		m.mu.RLock()
+		ctx = m.ctx
+		m.mu.RUnlock()
+	}
+	if ctx == nil {
+		return
+	}
+	_ = m.fallback.Forward(ctx, remote, "", pkt, func(to netip.AddrPort, resp []byte) {
+		_ = m.writeUDP(to, resp)
+	})
+}
+
 func (m *VQUICManager) forwardFallback(remote netip.AddrPort, sni string, pkt []byte) {
 	if m.fallback == nil {
 		return
 	}
 	target := m.resolveFallbackTarget(sni)
-	if target == "" {
+	if target == "" && !m.fallback.HasFlow(remote) {
 		return
 	}
 	var ctx context.Context
