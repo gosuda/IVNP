@@ -49,15 +49,15 @@ type ClientConfig struct {
 // ServerConfig configures the responder side of a VQUIC QUIC v1 handshake.
 type ServerConfig struct {
 	StaticPrivate   []byte
-	NetworkID       uint8
-	ShortID         [veil.ShortIDSize]byte
 	SNIPolicy       veil.SNIServerPolicy
 	AllowedSNIs     []string
 	FallbackAddr    string
-	ForceServerPQ   bool
 	LocalRouterInfo []byte
 	Replay          *veil.ReplayRing
 	Clock           func() time.Time
+	ShortID         [veil.ShortIDSize]byte
+	NetworkID       uint8
+	ForceServerPQ   bool
 }
 
 type vquicCandidateInitial struct {
@@ -653,17 +653,16 @@ func buildServerFlight(
 		return nil, nil, parsedCH.SNI, err
 	}
 	defer clear(hsSecret[:])
+	defer clear(clientHS[:])
 	defer clear(serverHS[:])
 
 	serverHSCipher, err := NewPacketCipher(cipherSuite, serverHS, false)
 	if err != nil {
-		clear(clientHS[:])
 		return nil, nil, parsedCH.SNI, err
 	}
 	defer serverHSCipher.Wipe()
 	clientHSCipher, err := NewPacketCipher(cipherSuite, clientHS, false)
 	if err != nil {
-		clear(clientHS[:])
 		return nil, nil, parsedCH.SNI, err
 	}
 
@@ -672,7 +671,6 @@ func buildServerFlight(
 	certMsg, cvMsg, err := buildBoundServerCertAndVerify(parsedCH, authKey, transcript, now)
 	if err != nil {
 		clientHSCipher.Wipe()
-		clear(clientHS[:])
 		return nil, nil, parsedCH.SNI, err
 	}
 	_, _ = transcript.Write(cvMsg)
@@ -681,7 +679,6 @@ func buildServerFlight(
 	serverVerify, err := veil.ComputeFinished(serverHS, finHash)
 	if err != nil {
 		clientHSCipher.Wipe()
-		clear(clientHS[:])
 		return nil, nil, parsedCH.SNI, err
 	}
 	finMsg := veil.BuildFinished(serverVerify)
@@ -692,7 +689,6 @@ func buildServerFlight(
 	clientApp, serverApp, err := veil.DeriveAppSecrets(hsSecret, serverFinHash)
 	if err != nil {
 		clientHSCipher.Wipe()
-		clear(clientHS[:])
 		return nil, nil, parsedCH.SNI, err
 	}
 	defer clear(clientApp[:])
@@ -701,14 +697,12 @@ func buildServerFlight(
 	client1RTT, err := NewPacketCipher(cipherSuite, clientApp, false)
 	if err != nil {
 		clientHSCipher.Wipe()
-		clear(clientHS[:])
 		return nil, nil, parsedCH.SNI, err
 	}
 	server1RTT, err := NewPacketCipher(cipherSuite, serverApp, false)
 	if err != nil {
 		client1RTT.Wipe()
 		clientHSCipher.Wipe()
-		clear(clientHS[:])
 		return nil, nil, parsedCH.SNI, err
 	}
 
@@ -717,7 +711,6 @@ func buildServerFlight(
 		client1RTT.Wipe()
 		server1RTT.Wipe()
 		clientHSCipher.Wipe()
-		clear(clientHS[:])
 		return nil, nil, parsedCH.SNI, err
 	}
 	hsCrypto := make([]byte, 0, len(eeMsg)+len(certMsg)+len(cvMsg)+len(finMsg))
@@ -730,7 +723,6 @@ func buildServerFlight(
 		client1RTT.Wipe()
 		server1RTT.Wipe()
 		clientHSCipher.Wipe()
-		clear(clientHS[:])
 		return nil, nil, parsedCH.SNI, err
 	}
 
@@ -813,10 +805,28 @@ func (c *ClientHandshakeState) ConsumeServerFlightDatagram(datagram []byte) (
 	case PacketTypeInitial:
 		return c.consumeServerInitial(datagram, wantSCID)
 	case PacketTypeHandshake:
-		return c.consumeServerHandshake(datagram)
+		return c.consumeServerHandshake(datagram, wantSCID)
 	default:
 		return false, nil, nil, nil, peerDCID, nil
 	}
+}
+
+func hasValidLongHeaderHandshakeShape(datagram, wantSCID []byte) bool {
+	pktType, version, dcid, scid, ok := PeekLongHeader(datagram)
+	if !ok || version != QUICVersion1 || pktType != PacketTypeHandshake {
+		return false
+	}
+	if len(dcid) != len(wantSCID) || subtle.ConstantTimeCompare(dcid, wantSCID) != 1 || len(scid) != ConnIDLen {
+		return false
+	}
+	offset := 7 + len(dcid) + len(scid)
+	pktLen, n, err := ReadVarInt(datagram[offset:])
+	if err != nil || pktLen < 4+AEADTagLen || pktLen > uint64(len(datagram)-offset-n) {
+		return false
+	}
+	pnOffset := offset + n
+	total := pnOffset + int(pktLen)
+	return pnOffset+4+HeaderSampleBytes <= total
 }
 
 func (c *ClientHandshakeState) parseServerInitialCandidate(datagram, wantSCID []byte) (cand vquicCandidateInitial, consumed int, ok bool) {
@@ -836,7 +846,9 @@ func (c *ClientHandshakeState) parseServerInitialCandidate(datagram, wantSCID []
 	validSuite := parsedSH.CipherSuite == veil.CipherSuiteAES128GCM || parsedSH.CipherSuite == veil.CipherSuiteChaCha20Poly1305
 	validGroup := parsedSH.KeyShareGroup == veil.GroupX25519 ||
 		(parsedSH.KeyShareGroup == veil.GroupX25519MLKEM768 && c.offerHybridPQ && c.mlkemDK != nil)
-	if parseErr != nil || !parsedSH.SelectedTLS13 || !parsedSH.HasKeyShare || !validSuite || !validGroup {
+	// RFC 9001 Section 8.4 / RFC 8446 Section 4.1.3: ServerHello MUST echo empty legacy_session_id in QUIC.
+	validHeader := parseErr == nil && parsedSH.SelectedTLS13 && parsedSH.HasKeyShare && len(parsedSH.LegacySessionID) == 0
+	if !validHeader || !validSuite || !validGroup {
 		return vquicCandidateInitial{}, 0, false
 	}
 	cand = vquicCandidateInitial{
@@ -881,10 +893,13 @@ func (c *ClientHandshakeState) consumeServerInitial(datagram, wantSCID []byte) (
 	return false, nil, nil, nil, zeroCID, nil
 }
 
-func (c *ClientHandshakeState) consumeServerHandshake(datagram []byte) (
+func (c *ClientHandshakeState) consumeServerHandshake(datagram, wantSCID []byte) (
 	bool, []byte, *PacketCipher, *PacketCipher, [ConnIDLen]byte, error,
 ) {
 	var zeroCID [ConnIDLen]byte
+	if !hasValidLongHeaderHandshakeShape(datagram, wantSCID) {
+		return false, nil, nil, nil, zeroCID, nil
+	}
 	c.storeCandidateHandshake(datagram)
 	for _, cand := range c.candidateInitials {
 		matched, fin, c1, s1, pairErr := c.tryCompletePair(cand, datagram)
@@ -904,9 +919,16 @@ func (c *ClientHandshakeState) storeCandidateInitial(cand vquicCandidateInitial)
 			return
 		}
 	}
-	if len(c.candidateInitials) < maxClientCandidateInitials {
-		c.candidateInitials = append(c.candidateInitials, cand)
+	// FIFO eviction prevents a burst of forged public-key Initials from permanently
+	// wedging subsequent genuine 2-datagram PQ server flights.
+	if len(c.candidateInitials) >= maxClientCandidateInitials {
+		clear(c.candidateInitials[0].shMsg)
+		clear(c.candidateInitials[0].shHash[:])
+		copy(c.candidateInitials, c.candidateInitials[1:])
+		c.candidateInitials[len(c.candidateInitials)-1] = cand
+		return
 	}
+	c.candidateInitials = append(c.candidateInitials, cand)
 }
 
 func (c *ClientHandshakeState) storeCandidateHandshake(datagram []byte) {
@@ -915,9 +937,15 @@ func (c *ClientHandshakeState) storeCandidateHandshake(datagram []byte) {
 			return
 		}
 	}
-	if len(c.candidateHandshakes) < maxClientCandidateHandshakes {
-		c.candidateHandshakes = append(c.candidateHandshakes, append([]byte(nil), datagram...))
+	owned := append([]byte(nil), datagram...)
+	// FIFO eviction prevents spoofed Handshake packets from wedging reordered PQ flights.
+	if len(c.candidateHandshakes) >= maxClientCandidateHandshakes {
+		clear(c.candidateHandshakes[0])
+		copy(c.candidateHandshakes, c.candidateHandshakes[1:])
+		c.candidateHandshakes[len(c.candidateHandshakes)-1] = owned
+		return
 	}
+	c.candidateHandshakes = append(c.candidateHandshakes, owned)
 }
 
 func (c *ClientHandshakeState) openCandidateHandshakeCrypto(cand vquicCandidateInitial, hsDatagram, wantSCID []byte) (

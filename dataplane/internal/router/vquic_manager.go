@@ -2014,7 +2014,12 @@ func (m *VQUICManager) awaitServerFlight(
 				return nil, nil, nil, peerDCID, 0, consumeErr
 			}
 			if complete {
-				return fin, c1, s1, pDCID, time.Duration(m.nowNano() - hsStartNano), nil
+				// Karn's rule: only seed handshake RTT when no Initial retransmission occurred.
+				var rtt time.Duration
+				if retransmits == 0 {
+					rtt = time.Duration(m.nowNano() - hsStartNano)
+				}
+				return fin, c1, s1, pDCID, rtt, nil
 			}
 		case <-ctx.Done():
 			return nil, nil, nil, peerDCID, 0, ctx.Err()
@@ -2461,6 +2466,15 @@ func (m *VQUICManager) handleInboundInitial(pkt []byte, remote netip.AddrPort) {
 		}
 		return
 	}
+	normRemote := normalizeVQUICRemote(remote)
+	chHash := sha256.Sum256(asmRes.ClientHello)
+	if m.inboundPendingCount.Load() >= int32(m.maxPending) {
+		// Shed excess new handshakes before touching ReplayRing so legitimate retries
+		// are not poisoned into ErrReplayDetected -> fallback leak; still service
+		// retransmits matching an already-admitted pending/completed (remote, chHash).
+		m.tryHandleMatchedPendingReplay(remote, normRemote, chHash)
+		return
+	}
 	state, serverFlight, sni, err := dataplanevquic.AcceptClientInitialClientHello(
 		asmRes.DCID[:],
 		asmRes.SCID[:asmRes.SCIDLen],
@@ -2476,10 +2490,9 @@ func (m *VQUICManager) handleInboundInitial(pkt []byte, remote netip.AddrPort) {
 			Clock:           bindings.Clock.Now,
 		},
 	)
-	normRemote := normalizeVQUICRemote(remote)
 	if err != nil {
 		if errors.Is(err, veil.ErrReplayDetected) {
-			m.handleInboundInitialReplay(remote, normRemote, sni, asmRes)
+			m.handleInboundInitialReplay(remote, normRemote, sni, chHash, asmRes)
 			return
 		}
 		if errors.Is(err, dataplanevquic.ErrFallbackProbe) {
@@ -2489,7 +2502,6 @@ func (m *VQUICManager) handleInboundInitial(pkt []byte, remote netip.AddrPort) {
 		}
 		return
 	}
-	chHash := sha256.Sum256(asmRes.ClientHello)
 	nowNano := m.monoNano(bindings.Clock.Now())
 	m.mu.Lock()
 	if m.closed || len(m.inboundBySCID) >= m.maxPending {
@@ -2514,13 +2526,13 @@ func (m *VQUICManager) handleInboundInitial(pkt []byte, remote netip.AddrPort) {
 	}
 }
 
-func (m *VQUICManager) handleInboundInitialReplay(remote, normRemote netip.AddrPort, sni string, asmRes dataplanevquic.InitialAssemblyResult) {
-	chHash := sha256.Sum256(asmRes.ClientHello)
+func (m *VQUICManager) tryHandleMatchedPendingReplay(remote, normRemote netip.AddrPort, chHash [32]byte) bool {
+	nowNano := m.nowNano()
 	var retransmitFlight [][]byte
 	matched := false
 	m.mu.Lock()
 	for _, pending := range m.inboundBySCID {
-		if pending.remote != normRemote || pending.clientHelloHash != chHash {
+		if pending.remote != normRemote || pending.clientHelloHash != chHash || nowNano > pending.expiresAtNano {
 			continue
 		}
 		matched = true
@@ -2531,22 +2543,25 @@ func (m *VQUICManager) handleInboundInitialReplay(remote, normRemote netip.AddrP
 		break
 	}
 	m.mu.Unlock()
-	if !matched {
-		// Unmatched replay (different source IP or expired handshake): preserve active-probing indistinguishability.
-		for _, raw := range asmRes.RawPackets {
-			m.forwardFallback(remote, sni, raw)
-		}
-		return
-	}
-	// Matched pending or recently completed authenticated client: resend cached
-	// server flight within budget, or drop silently once exhausted/completed so
-	// an authenticated authToken never leaks to external fallback.
 	for _, dg := range retransmitFlight {
 		_ = m.writeUDP(remote, dg)
+	}
+	return matched
+}
+
+func (m *VQUICManager) handleInboundInitialReplay(remote, normRemote netip.AddrPort, sni string, chHash [32]byte, asmRes dataplanevquic.InitialAssemblyResult) {
+	if m.tryHandleMatchedPendingReplay(remote, normRemote, chHash) {
+		return
+	}
+	// Unmatched replay (different source IP or expired handshake): preserve active-probing indistinguishability.
+	for _, raw := range asmRes.RawPackets {
+		m.forwardFallback(remote, sni, raw)
 	}
 }
 
 func (m *VQUICManager) handleInboundFinished(serverSCID [dataplanevquic.ConnIDLen]byte, pkt []byte, remote netip.AddrPort) bool {
+	normRemote := normalizeVQUICRemote(remote)
+	nowNano := m.nowNano()
 	m.mu.Lock()
 	pending := m.inboundBySCID[serverSCID]
 	if pending == nil {
@@ -2554,9 +2569,15 @@ func (m *VQUICManager) handleInboundFinished(serverSCID [dataplanevquic.ConnIDLe
 		return false
 	}
 	if len(pending.completedReply) != 0 {
-		reply := pending.completedReply
+		var reply []byte
+		if pending.remote == normRemote && nowNano <= pending.expiresAtNano && pending.retransmitCount < vquicMaxServerFlightRetransmits {
+			pending.retransmitCount++
+			reply = pending.completedReply
+		}
 		m.mu.Unlock()
-		_ = m.writeUDP(remote, reply)
+		if len(reply) != 0 {
+			_ = m.writeUDP(remote, reply)
+		}
 		return true
 	}
 	state := pending.state
@@ -2569,10 +2590,22 @@ func (m *VQUICManager) handleInboundFinished(serverSCID [dataplanevquic.ConnIDLe
 
 	replyPkt, clientRIBytes, err := state.ProcessClientFinished(pkt)
 	if err != nil {
-		state.Wipe()
-		state.Client1RTT.Wipe()
-		state.Server1RTT.Wipe()
-		m.unregisterCID(serverSCID)
+		// Unauthenticated or corrupted Handshake packet carrying cleartext ServerSCID:
+		// restore pending handshake + cached serverFlight if still valid so an off-path
+		// or on-path spoofed packet cannot kill the handshake or force fallback leakage.
+		m.mu.Lock()
+		restored := !m.closed && m.nowNano() <= pending.expiresAtNano && len(m.inboundBySCID) < m.maxPending
+		if restored {
+			m.inboundBySCID[serverSCID] = pending
+			m.inboundPendingCount.Store(int32(len(m.inboundBySCID)))
+		}
+		m.mu.Unlock()
+		if !restored {
+			state.Wipe()
+			state.Client1RTT.Wipe()
+			state.Server1RTT.Wipe()
+			m.unregisterCID(serverSCID)
+		}
 		return true
 	}
 	negotiatedGroup := state.NegotiatedGroup

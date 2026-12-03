@@ -1213,4 +1213,151 @@ func TestVQUICX25519MLKEM768CompatMatrixSpoofReorderAndSecurity(t *testing.T) {
 			t.Fatalf("victim P2 status = %v after off-path spoof, want Complete", r1.Status)
 		}
 	})
+
+	// 7. 8-byte client SCID (UseNonZeroSCID: true) PQ server Initial stays <= 1232B IPv6 min MTU.
+	t.Run("UseNonZeroSCID_8B_PQ_Initial_within_IPv6_MTU", func(t *testing.T) {
+		cliHS, initPkts, err := BuildClientInitial(ClientConfig{
+			ServerStaticPublic: serverStatic.PublicKey().Bytes(),
+			NetworkID:          77,
+			ShortID:            shortID,
+			SNI:                "fonts.gstatic.com",
+			LocalRouterInfo:    clientRI,
+			UseNonZeroSCID:     true,
+			Clock:              clock,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cliHS.Wipe()
+		srvHS, srvFlight, _, err := AcceptClientInitialPackets(initPkts, ServerConfig{
+			StaticPrivate:   serverStatic.Bytes(),
+			NetworkID:       77,
+			ShortID:         shortID,
+			AllowedSNIs:     []string{"fonts.gstatic.com"},
+			LocalRouterInfo: serverRI,
+			Replay:          veil.NewReplayRing(),
+			Clock:           clock,
+		})
+		if err != nil {
+			t.Fatalf("AcceptClientInitialPackets(SCID=8): %v", err)
+		}
+		defer srvHS.Wipe()
+		defer srvHS.Client1RTT.Wipe()
+		defer srvHS.Server1RTT.Wipe()
+		if len(srvFlight) != 2 || len(srvFlight[0]) > 1232 || srvHS.NegotiatedGroup != veil.GroupX25519MLKEM768 {
+			t.Fatalf("SCID=8 PQ flight = (count=%d initLen=%d group=0x%04x), want (2, <=1232, X25519MLKEM768)",
+				len(srvFlight), len(srvFlight[0]), srvHS.NegotiatedGroup)
+		}
+		cliFin, c1, s1, _ := feedVQUICServerFlight(t, cliHS, srvFlight)
+		defer c1.Wipe()
+		defer s1.Wipe()
+		if _, gotRI, err := srvHS.ProcessClientFinished(cliFin); err != nil || !bytes.Equal(gotRI, clientRI) {
+			t.Fatalf("SCID=8 ProcessClientFinished: err=%v riMatch=%t", err, bytes.Equal(gotRI, clientRI))
+		}
+	})
+
+	// 8. Candidate saturation DoS defense (FIFO eviction + structural Handshake filter):
+	// injecting 3 valid-RFC-9001 forged Initials + 4 valid-shape forged Handshakes
+	// must NOT wedge subsequent genuine [realInit, realHS] or [realHS, realInit] flights.
+	for _, reorder := range []bool{false, true} {
+		name := "candidate_saturation_FIFO_in_order"
+		if reorder {
+			name = "candidate_saturation_FIFO_reordered"
+		}
+		t.Run(name, func(t *testing.T) {
+			cliHS, initPkts, err := BuildClientInitial(ClientConfig{
+				ServerStaticPublic: serverStatic.PublicKey().Bytes(),
+				NetworkID:          77,
+				ShortID:            shortID,
+				SNI:                "fonts.gstatic.com",
+				LocalRouterInfo:    clientRI,
+				Clock:              clock,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer cliHS.Wipe()
+			srvHS, srvFlight, _, err := AcceptClientInitialPackets(initPkts, ServerConfig{
+				StaticPrivate:   serverStatic.Bytes(),
+				NetworkID:       77,
+				ShortID:         shortID,
+				AllowedSNIs:     []string{"fonts.gstatic.com"},
+				LocalRouterInfo: serverRI,
+				Replay:          veil.NewReplayRing(),
+				Clock:           clock,
+			})
+			if err != nil || len(srvFlight) != 2 {
+				t.Fatalf("AcceptClientInitialPackets: len=%d err=%v", len(srvFlight), err)
+			}
+			defer srvHS.Wipe()
+			defer srvHS.Client1RTT.Wipe()
+			defer srvHS.Server1RTT.Wipe()
+
+			// First verify a truncated 15-byte Handshake header is rejected before storage.
+			truncHS := make([]byte, 15)
+			truncHS[0] = 0xe0
+			binary.BigEndian.PutUint32(truncHS[1:5], QUICVersion1)
+			truncHS[5] = 0
+			truncHS[6] = ConnIDLen
+			if c, _, _, _, _, e := cliHS.ConsumeServerFlightDatagram(truncHS); c || e != nil {
+				t.Fatalf("truncated HS unexpected outcome: c=%t e=%v", c, e)
+			}
+			if len(cliHS.candidateHandshakes) != 0 {
+				t.Fatalf("truncated HS stored into candidateHandshakes: len=%d", len(cliHS.candidateHandshakes))
+			}
+
+			// Inject 3 valid public-RFC-9001 forged Initials (filling maxClientCandidateInitials=3).
+			_, srvInit, err := DeriveInitialCiphers(cliHS.dcid[:])
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer srvInit.Wipe()
+			for i := range maxClientCandidateInitials {
+				fakeEph, eErr := veil.GenerateX25519Key()
+				if eErr != nil {
+					t.Fatal(eErr)
+				}
+				var fakeRand, fakePub [32]byte
+				var fakeSCID [ConnIDLen]byte
+				_, _ = rand.Read(fakeRand[:])
+				_, _ = rand.Read(fakeSCID[:])
+				copy(fakePub[:], fakeEph.PublicKey().Bytes())
+				fakeSH := veil.BuildServerHello(fakeRand, nil, veil.CipherSuiteAES128GCM, fakePub)
+				forgedInit, fErr := BuildLongHeaderPacket(PacketTypeInitial, nil, fakeSCID[:], nil, uint64(i+1), AppendCryptoFrame(nil, 0, fakeSH), srvInit, 0)
+				if fErr != nil {
+					t.Fatal(fErr)
+				}
+				if c, _, _, _, _, e := cliHS.ConsumeServerFlightDatagram(forgedInit); c || e != nil {
+					t.Fatalf("forged Initial[%d]: c=%t e=%v", i, c, e)
+				}
+			}
+
+			// Inject 4 valid-shape forged Handshakes (filling maxClientCandidateHandshakes=4).
+			for i := range maxClientCandidateHandshakes {
+				forgedHS := append([]byte(nil), srvFlight[1]...)
+				forgedHS[len(forgedHS)-1] ^= byte(i + 1)
+				if c, _, _, _, _, e := cliHS.ConsumeServerFlightDatagram(forgedHS); c || e != nil {
+					t.Fatalf("forged HS[%d]: c=%t e=%v", i, c, e)
+				}
+			}
+			if len(cliHS.candidateInitials) != maxClientCandidateInitials || len(cliHS.candidateHandshakes) != maxClientCandidateHandshakes {
+				t.Fatalf("expected saturated buffers: inits=%d hs=%d", len(cliHS.candidateInitials), len(cliHS.candidateHandshakes))
+			}
+
+			// Genuine 2-datagram PQ flight must STILL complete immediately on Round 1 via FIFO eviction!
+			flight := srvFlight
+			if reorder {
+				flight = [][]byte{srvFlight[1], srvFlight[0]}
+			}
+			cliFin, c1, s1, _ := feedVQUICServerFlight(t, cliHS, flight)
+			defer c1.Wipe()
+			defer s1.Wipe()
+			if cliHS.NegotiatedGroup() != veil.GroupX25519MLKEM768 {
+				t.Fatalf("NegotiatedGroup = 0x%04x, want X25519MLKEM768", cliHS.NegotiatedGroup())
+			}
+			if _, gotRI, err := srvHS.ProcessClientFinished(cliFin); err != nil || !bytes.Equal(gotRI, clientRI) {
+				t.Fatalf("ProcessClientFinished after saturation: err=%v riMatch=%t", err, bytes.Equal(gotRI, clientRI))
+			}
+		})
+	}
 }
