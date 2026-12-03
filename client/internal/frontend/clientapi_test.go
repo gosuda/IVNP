@@ -1469,6 +1469,7 @@ func TestHTTPProxyFlushesResponseBeforeBlockingOutboundClose(t *testing.T) {
 		Network:       network,
 		ListenAddress: "127.0.0.1:0",
 		ReadTimeout:   30 * time.Second,
+		Outproxies:    []string{},
 	})
 	if err != nil {
 		t.Fatal(err)

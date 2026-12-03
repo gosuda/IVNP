@@ -2287,6 +2287,7 @@ type tunnelConnState struct {
 	localCloseSequence uint32
 	peerSigningType    foundation.SigningKeyType
 	handshakeFailed    bool
+	localReset         bool
 }
 
 // tunnelConnCold holds cold connection metadata, deadlines, handshake/close
@@ -2994,7 +2995,7 @@ func (c *tunnelConn) handle(ctx context.Context, delivery Delivery, packet Packe
 			startCloseTimer = !finishClose
 		}
 	}
-	peerClosedOK = c.peerClosedOK && !c.reset
+	peerClosedOK = c.peerClosedOK && !c.reset && !c.coldState.localReset
 	if finishClose && c.ackPending {
 		sendACK = true
 	}
@@ -3554,10 +3555,11 @@ func (c *tunnelConn) sendACKWithDelay(allowClosed bool, delayMs uint16) error {
 		optLen = 2
 	}
 	c.mu.Lock()
-	peerClosedGracefully := c.peerClosedOK && !c.reset
+	wasReset := c.reset || c.coldState.localReset
+	peerClosedGracefully := c.peerClosedOK && !wasReset
 	allowClosed = allowClosed || peerClosedGracefully
 	closedRejected := c.isDoneLocked() && !peerClosedGracefully
-	if c.remoteID == 0 || closedRejected {
+	if c.remoteID == 0 || wasReset || closedRejected {
 		c.mu.Unlock()
 		return net.ErrClosed
 	}
@@ -4117,12 +4119,13 @@ func (c *tunnelConn) Close() error {
 		c.mu.Lock()
 		acknowledged := c.localWriteClosed && c.pendingCount == 0
 		peerClosed := c.peerClosedOK
+		wasReset := c.reset || c.coldState.localReset
 		ackPending := c.ackPending
 		done := c.isDoneLocked()
 		c.mu.Unlock()
 		if acknowledged {
 			if peerClosed {
-				if ackPending {
+				if ackPending && !wasReset {
 					_ = c.sendACK(true)
 				}
 				c.abort(false)
@@ -4186,6 +4189,7 @@ func (c *tunnelConn) abort(sendReset bool) {
 	}
 	if sendReset {
 		c.mu.Lock()
+		c.coldState.localReset = true
 		var wire []byte
 		if c.remoteID != 0 && !c.isDoneLocked() {
 			packet := Packet{SendStreamID: c.remoteID, ReceiveStreamID: c.localID, Flags: FlagReset | FlagSignatureIncluded}

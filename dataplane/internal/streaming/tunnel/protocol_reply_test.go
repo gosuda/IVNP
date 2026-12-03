@@ -274,43 +274,55 @@ func TestSimultaneousClosePreservesPeerFINACKBeforeAbort(t *testing.T) {
 		}
 		synctest.Wait()
 
-		// Deterministically create the simultaneous-close interleaving:
-		// 1. Server (standardConn=true) closes -> queues FIN_S (seq=2), held at finGate.
-		// 2. Client (standardConn=false) calls Close() -> sends FIN_C (seq=2) and blocks
-		//    waiting for Server's ACK of FIN_C.
-		// 3. Server handles FIN_C -> queues ACK(ack=2) while FIN_S is still pending
-		//    (so finishClose==false on FIN_C). Hold Server's outbound worker from sending
-		//    ACK(ack=2) until FIN_S is delivered, Client ACKs FIN_S, and Server runs
-		//    finishClose -> c.abort(false).
-		// 4. Release the gate -> Server's queued ACK(ack=2) must NOT be dropped by
-		//    c.isDone() because it acknowledges a peer FlagClose (allowClosed=true).
+		// Deterministically create the simultaneous-close race through the real
+		// deliveryWorker pipeline:
+		// 1. Server (standardConn=true) closes -> queues FIN_S (seq=2). Server's
+		//    deliveryWorker enters server.sender, captures a copy of FIN_S, and
+		//    blocks on releaseServerDelivery.
+		// 2. Client (standardConn=false) calls Close() -> sends FIN_C (seq=2)
+		//    and waits for Server's ACK(ack=2).
+		// 3. Server handles FIN_C while FIN_S is still pending (finishClose==false)
+		//    and queues ACK(ack=2) into ackDeliveryQueues behind the blocked
+		//    deliveryWorker.
+		// 4. Deliver the captured FIN_S to Client -> Client ACKs FIN_S -> Server
+		//    runs finishClose -> abort(false) (Connections == 0, isDone == true)
+		//    while ACK(ack=2) is STILL queued in ackDeliveryQueues.
+		// 5. Release releaseServerDelivery -> deliveryWorker drains the queued
+		//    ACK(ack=2) after conn.isDone()==true; without allowClosed=true,
+		//    runDeliveryRequest drops it and Client's Close() stalls.
 		var (
-			mu          sync.Mutex
-			heldServer  []Delivery
-			holdServer  = true
-			finReceived = make(chan struct{})
-			finOnce     sync.Once
+			mu                    sync.Mutex
+			serverFIN             Delivery
+			finSBlocked           = make(chan struct{})
+			finSOnce              sync.Once
+			releaseServerDelivery = make(chan struct{})
 		)
 		server.sender = handshakeSendFunc(func(ctx context.Context, delivery Delivery) error {
-			mu.Lock()
-			if holdServer {
-				copied := delivery
-				copied.Payload = append([]byte(nil), delivery.Payload...)
-				heldServer = append(heldServer, copied)
-				pkt, parseErr := dataplanestreaming.ParseWithLimit(delivery.Payload, MaxPacketSize)
-				if parseErr == nil && pkt.Flags&FlagClose == 0 && pkt.AckThrough >= 2 {
-					finOnce.Do(func() { close(finReceived) })
+			pkt, parseErr := dataplanestreaming.ParseWithLimit(delivery.Payload, MaxPacketSize)
+			if parseErr == nil && pkt.Flags&FlagClose != 0 {
+				var block bool
+				finSOnce.Do(func() {
+					copied := delivery
+					copied.Payload = append([]byte(nil), delivery.Payload...)
+					mu.Lock()
+					serverFIN = copied
+					mu.Unlock()
+					close(finSBlocked)
+					block = true
+				})
+				if block {
+					<-releaseServerDelivery
+					// FIN_S was already delivered manually before releaseServerDelivery closed.
+					return nil
 				}
-				mu.Unlock()
-				return nil
 			}
-			mu.Unlock()
 			return fabric.SendTunnel(ctx, delivery)
 		})
 
 		if err := inbound.Close(); err != nil {
 			t.Fatalf("server Close: %v", err)
 		}
+		<-finSBlocked
 		synctest.Wait()
 
 		clientCloseDone := make(chan error, 1)
@@ -318,48 +330,30 @@ func TestSimultaneousClosePreservesPeerFINACKBeforeAbort(t *testing.T) {
 		go func() {
 			clientCloseDone <- outbound.Close()
 		}()
-
-		// Wait until Server has received FIN_C and emitted its ACK(ack=2) into heldServer.
-		<-finReceived
+		// Wait until Client has sent FIN_C and Server has queued ACK(ack=2) into
+		// ackDeliveryQueues behind the blocked deliveryWorker.
 		synctest.Wait()
 
-		// Now deliver ONLY Server's FIN_S to Client so Client ACKs FIN_S, causing Server
-		// to hit finishClose -> abort(false) BEFORE Server's ACK(ack=2) reaches Client,
-		// and also verify direct handleOutboundRequest / deliveryWorker behavior.
+		// Deliver FIN_S so Client sends ACK(FIN_S) -> Server tears down (finishClose -> abort(false))
+		// while Server's ACK(ack=2) is still queued in deliveryWorker.
 		mu.Lock()
-		var serverFIN Delivery
-		var serverFINACK Delivery
-		var foundFIN, foundACK bool
-		for _, d := range heldServer {
-			pkt, pErr := dataplanestreaming.ParseWithLimit(d.Payload, MaxPacketSize)
-			if pErr != nil {
-				continue
-			}
-			if pkt.Flags&FlagClose != 0 {
-				serverFIN = d
-				foundFIN = true
-			} else if pkt.AckThrough >= 2 {
-				serverFINACK = d
-				foundACK = true
-			}
-		}
-		holdServer = false
+		capturedFIN := serverFIN
 		mu.Unlock()
-		if !foundFIN || !foundACK {
-			t.Fatalf("expected server FIN (%t) and FIN-ACK (%t) to be emitted", foundFIN, foundACK)
-		}
-		// Deliver FIN_S so Client sends ACK(FIN_S) -> Server tears down (finishClose).
-		if err := fabric.SendTunnel(context.Background(), serverFIN); err != nil {
+		if err := fabric.SendTunnel(context.Background(), capturedFIN); err != nil {
 			t.Fatalf("deliver server FIN_S: %v", err)
 		}
 		synctest.Wait()
 		if count := server.Stats().Connections; count != 0 {
 			t.Fatalf("server connections after ACK(FIN_S) = %d, want 0", count)
 		}
-		// Deliver the FIN-ACK that was queued before Server aborted.
-		if err := fabric.SendTunnel(context.Background(), serverFINACK); err != nil {
-			t.Fatalf("deliver server FIN-ACK: %v", err)
+		select {
+		case err := <-clientCloseDone:
+			t.Fatalf("client Close() unexpectedly completed before server FIN-ACK drained: %v", err)
+		default:
 		}
+
+		// Unblock Server's deliveryWorker so the queued ACK(ack=2) drains after abort(false).
+		close(releaseServerDelivery)
 		synctest.Wait()
 
 		select {
@@ -368,7 +362,7 @@ func TestSimultaneousClosePreservesPeerFINACKBeforeAbort(t *testing.T) {
 				t.Fatalf("client Close() failed: %v", err)
 			}
 		default:
-			t.Fatal("client Close() remained blocked after simultaneous close")
+			t.Fatal("client Close() remained blocked because queued peer FIN-ACK was dropped after abort")
 		}
 	})
 }
@@ -376,6 +370,8 @@ func TestSimultaneousClosePreservesPeerFINACKBeforeAbort(t *testing.T) {
 func TestQueuedPeerFINACKDrainsAfterGracefulAbort(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var delivered atomic.Int32
+		senderEntered := make(chan struct{})
+		senderOnce := sync.Once{}
 		gate := make(chan struct{})
 		local, err := foundation.GenerateLegacyLocalDestination()
 		if err != nil {
@@ -385,6 +381,7 @@ func TestQueuedPeerFINACKDrainsAfterGracefulAbort(t *testing.T) {
 		netw, err := NewTunnelNetwork(TunnelNetworkConfig{
 			Destination: local,
 			Sender: handshakeSendFunc(func(_ context.Context, delivery Delivery) error {
+				senderOnce.Do(func() { close(senderEntered) })
 				<-gate
 				pkt, pErr := dataplanestreaming.ParseWithLimit(delivery.Payload, MaxPacketSize)
 				if pErr == nil && pkt.AckThrough == 2 {
@@ -401,25 +398,40 @@ func TestQueuedPeerFINACKDrainsAfterGracefulAbort(t *testing.T) {
 
 		conn := netw.newConn(10, 20, foundation.Hash{9}, foundation.Identity{}, 80, 1234, false)
 		conn.mu.Lock()
-		conn.expect = 3
-		conn.peerClosedOK = true
+		conn.expect = 1
 		conn.mu.Unlock()
 		if err := netw.register(conn); err != nil {
 			t.Fatal(err)
 		}
 
+		// Park deliveryWorker inside Sender with a sentinel ACK (AckThrough == 0)
+		// so subsequent queued ACKs deterministically sit behind it until gate opens.
+		if err := conn.sendACKWithDelay(false, 0); err != nil {
+			t.Fatalf("sentinel sendACKWithDelay: %v", err)
+		}
+		<-senderEntered
+		synctest.Wait()
+
 		// Queue FIN-ACK with allowClosed=false (simulating Packet 1 before finishClose);
-		// sendACKWithDelay must upgrade allowClosed because peerClosedOK && !reset.
+		// sendACKWithDelay must upgrade allowClosed because peerClosedOK && !reset && !localReset.
+		conn.mu.Lock()
+		conn.expect = 3
+		conn.peerClosedOK = true
+		conn.mu.Unlock()
 		if err := conn.sendACKWithDelay(false, 0); err != nil {
 			t.Fatalf("sendACKWithDelay(peerClosedOK): %v", err)
 		}
-		// Now abort gracefully BEFORE deliveryWorker runs (simulating Packet 2 finishClose).
+		synctest.Wait()
+
+		// Abort gracefully while the queued FIN-ACK is still waiting behind the
+		// parked deliveryWorker (simulating Packet 2 finishClose).
 		conn.abort(false)
 
 		// Also verify Interleaving B: sendACKWithDelay called AFTER graceful abort still sends.
 		if err := conn.sendACKWithDelay(true, 0); err != nil {
 			t.Fatalf("sendACKWithDelay(after graceful abort): %v", err)
 		}
+		synctest.Wait()
 
 		close(gate)
 		synctest.Wait()
@@ -427,19 +439,38 @@ func TestQueuedPeerFINACKDrainsAfterGracefulAbort(t *testing.T) {
 			t.Fatalf("delivered FIN-ACKs after graceful abort = %d, want 2", got)
 		}
 
-		// Contrast: after Reset(), sendACKWithDelay must NOT emit a post-abort ACK.
-		resetConn := netw.newConn(11, 21, foundation.Hash{8}, foundation.Identity{}, 81, 1235, false)
-		resetConn.mu.Lock()
-		resetConn.expect = 3
-		resetConn.peerClosedOK = true
-		resetConn.reset = true
-		resetConn.mu.Unlock()
-		if err := netw.register(resetConn); err != nil {
+		// Contrast 1: after local Reset() on a half-closed stream, sendACKWithDelay must NOT emit an ACK.
+		localResetConn := netw.newConn(11, 21, foundation.Hash{8}, foundation.Identity{}, 81, 1235, false)
+		localResetConn.mu.Lock()
+		localResetConn.expect = 3
+		localResetConn.peerClosedOK = true
+		localResetConn.mu.Unlock()
+		if err := netw.register(localResetConn); err != nil {
 			t.Fatal(err)
 		}
-		resetConn.abort(false)
-		if err := resetConn.sendACKWithDelay(true, 0); !errors.Is(err, net.ErrClosed) {
-			t.Fatalf("sendACKWithDelay after Reset = %v, want net.ErrClosed", err)
+		if err := localResetConn.Reset(); err != nil {
+			t.Fatalf("localResetConn.Reset(): %v", err)
+		}
+		if err := localResetConn.sendACKWithDelay(true, 0); !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("sendACKWithDelay after local Reset() = %v, want net.ErrClosed", err)
+		}
+
+		// Contrast 2: after remote FlagReset (both before and after abort), sendACKWithDelay must reject.
+		remoteResetConn := netw.newConn(12, 22, foundation.Hash{7}, foundation.Identity{}, 82, 1236, false)
+		remoteResetConn.mu.Lock()
+		remoteResetConn.expect = 3
+		remoteResetConn.peerClosedOK = true
+		remoteResetConn.reset = true
+		remoteResetConn.mu.Unlock()
+		if err := netw.register(remoteResetConn); err != nil {
+			t.Fatal(err)
+		}
+		if err := remoteResetConn.sendACKWithDelay(true, 0); !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("sendACKWithDelay during remote FlagReset window = %v, want net.ErrClosed", err)
+		}
+		remoteResetConn.abort(false)
+		if err := remoteResetConn.sendACKWithDelay(true, 0); !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("sendACKWithDelay after remote FlagReset abort = %v, want net.ErrClosed", err)
 		}
 	})
 }

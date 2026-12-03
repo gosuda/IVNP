@@ -243,6 +243,7 @@ func (p *HTTPProxy) forwardDirectRequest(w http.ResponseWriter, request *http.Re
 		return
 	}
 	defer outbound.Close()
+	defer p.capOutboundCloseDeadline(outbound)
 	stop := context.AfterFunc(p.server.runningContext(), func() { _ = outbound.Close() })
 	defer stop()
 
@@ -260,6 +261,7 @@ func (p *HTTPProxy) forwardOutproxyRequest(w http.ResponseWriter, request *http.
 		return
 	}
 	defer outbound.Close()
+	defer p.capOutboundCloseDeadline(outbound)
 	stop := context.AfterFunc(p.server.runningContext(), func() { _ = outbound.Close() })
 	defer stop()
 	p.exchangeHTTP(w, request, outbound, true)
@@ -272,6 +274,7 @@ func (p *HTTPProxy) forwardOutproxyConnect(w http.ResponseWriter, request *http.
 		return
 	}
 	defer outbound.Close()
+	defer p.capOutboundCloseDeadline(outbound)
 	stop := context.AfterFunc(p.server.runningContext(), func() { _ = outbound.Close() })
 	defer stop()
 	if err = outbound.SetDeadline(time.Now().Add(p.config.ReadTimeout)); err != nil {
@@ -296,7 +299,6 @@ func (p *HTTPProxy) forwardOutproxyConnect(w http.ResponseWriter, request *http.
 	if response.StatusCode != http.StatusOK {
 		defer response.Body.Close()
 		writeHTTPResponse(w, response)
-		_ = outbound.SetWriteDeadline(time.Now().Add(min(p.config.ReadTimeout, maxHTTPCloseTeardownTimeout)))
 		return
 	}
 	if err = outbound.SetDeadline(time.Time{}); err != nil {
@@ -350,6 +352,9 @@ func (p *HTTPProxy) relayDirectConnect(w http.ResponseWriter, request *http.Requ
 }
 
 func (p *HTTPProxy) exchangeHTTP(w http.ResponseWriter, request *http.Request, outbound net.Conn, outproxy bool) {
+	// Bound teardown Close() on exit so a peer that already disappeared cannot
+	// hold this proxy handler goroutine for the full ReadTimeout.
+	defer p.capOutboundCloseDeadline(outbound)
 	request.Close = true
 	removeHopByHopHeaders(request.Header)
 	request.Header.Del("Proxy-Authorization")
@@ -384,8 +389,9 @@ func (p *HTTPProxy) exchangeHTTP(w http.ResponseWriter, request *http.Request, o
 	}
 	defer response.Body.Close()
 	writeHTTPResponse(w, response)
-	// Bound teardown Close() after the complete response is flushed so a peer
-	// that already disappeared cannot hold this proxy slot for ReadTimeout.
+}
+
+func (p *HTTPProxy) capOutboundCloseDeadline(outbound net.Conn) {
 	_ = outbound.SetWriteDeadline(time.Now().Add(min(p.config.ReadTimeout, maxHTTPCloseTeardownTimeout)))
 }
 
@@ -605,4 +611,7 @@ func rejectHTTP(w http.ResponseWriter, request *http.Request, message string, st
 	request.Close = true
 	w.Header().Set("Connection", "close")
 	http.Error(w, message, status)
+	if flusher, ok := w.(http.Flusher); ok {
+		flusher.Flush()
+	}
 }
