@@ -357,6 +357,7 @@ func (n *TunnelNetwork) dialMultiLeg(
 		return nil, ErrTunnelReset
 	}
 	if !unanswered && !connection.isDone() {
+		<-connection.cold.established
 		if ackErr := connection.sendACK(false); ackErr != nil && !errors.Is(ackErr, ErrTunnelBackpressure) {
 			return nil, ackErr
 		}
