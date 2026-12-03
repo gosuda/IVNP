@@ -37,8 +37,17 @@ func TestLocalLeaseSet2BuildsVerifiedECIESAdvertisement(t *testing.T) {
 	if ok, err := set.Verify(); err != nil || !ok {
 		t.Fatalf("verified LS2 = %t, %v", ok, err)
 	}
-	if set.KeyCount() != 1 {
-		t.Fatalf("advertised key count = %d, want 1", set.KeyCount())
+	if set.KeyCount() != 2 {
+		t.Fatalf("advertised key count = %d, want 2 ({6, 4})", set.KeyCount())
+	}
+	keys := set.Keys()
+	firstKey, ok, err := keys.Next()
+	if err != nil || !ok || firstKey.Type != foundation.CryptoMLKEM768X25519 {
+		t.Fatalf("first default key = %+v, %t, %v; want MLKEM768", firstKey, ok, err)
+	}
+	secondKey, ok, err := keys.Next()
+	if err != nil || !ok || secondKey.Type != foundation.CryptoX25519 {
+		t.Fatalf("second default key = %+v, %t, %v; want X25519", secondKey, ok, err)
 	}
 	key, err := set.SelectEncryptionKey(foundation.CryptoX25519)
 	if err != nil || key.Type != foundation.CryptoX25519 {

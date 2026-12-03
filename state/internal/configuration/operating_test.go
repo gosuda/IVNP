@@ -746,3 +746,39 @@ func TestParseOperatingGracefulShutdownAndVTLSOnlySNIProxy(t *testing.T) {
 		}
 	}
 }
+
+func TestParseOperatingRouterLeaseSetEncTypes(t *testing.T) {
+	for _, tc := range []struct {
+		raw  string
+		want []uint16
+	}{
+		{raw: "6,4", want: []uint16{6, 4}},
+		{raw: "4", want: []uint16{4}},
+		{raw: "7,6,4", want: []uint16{7, 6, 4}},
+	} {
+		cfg, err := ParseOperating("[router]\nlease_set_enc_types = "+tc.raw+"\n", "/etc/ivnp/ivnp.conf")
+		if err != nil {
+			t.Fatalf("ParseOperating(%q) = %v", tc.raw, err)
+		}
+		if len(cfg.Router.LeaseSetEncTypes) != len(tc.want) {
+			t.Fatalf("LeaseSetEncTypes(%q) = %v, want %v", tc.raw, cfg.Router.LeaseSetEncTypes, tc.want)
+		}
+		for i := range tc.want {
+			if cfg.Router.LeaseSetEncTypes[i] != tc.want[i] {
+				t.Fatalf("LeaseSetEncTypes(%q) = %v, want %v", tc.raw, cfg.Router.LeaseSetEncTypes, tc.want)
+			}
+		}
+	}
+	for _, bad := range []string{
+		"[router]\nlease_set_enc_types =\n",
+		"[router]\nlease_set_enc_types = 5,4\n",
+		"[router]\nlease_set_enc_types = 6,6\n",
+		"[router]\nlease_set_enc_types = 6,7,4,0\n",
+		"[router]\nlease_set_enc_types = 6, 4\n",
+		"[router]\nlease_set_enc_types = 0\n",
+	} {
+		if _, err := ParseOperating(bad, "/etc/ivnp/ivnp.conf"); !errors.Is(err, ErrInvalidOperating) {
+			t.Fatalf("ParseOperating(%q) err = %v, want ErrInvalidOperating", bad, err)
+		}
+	}
+}

@@ -41,10 +41,11 @@ const (
 
 // DestinationPolicy configures access control and publication settings for a local destination.
 type DestinationPolicy struct {
-	Kind       DestinationPolicyKind
-	Secret     []byte
-	DHClients  [][32]byte
-	PSKClients [][32]byte
+	Kind        DestinationPolicyKind
+	Secret      []byte
+	DHClients   [][32]byte
+	PSKClients  [][32]byte
+	CryptoTypes []foundation.CryptoKeyType
 }
 
 // DestinationAttachment attaches a destination runtime to an externally owned
@@ -82,6 +83,21 @@ func (p DestinationPolicy) Validate() error {
 	clients := len(p.DHClients) + len(p.PSKClients)
 	if clients > 0xffff || 1+32+2+40*clients+33 >= foundation.NetworkDatabaseMaxLeaseSetBytes {
 		return ErrDestinationPolicy
+	}
+	if len(p.CryptoTypes) > 3 {
+		return ErrDestinationPolicy
+	}
+	if len(p.CryptoTypes) > 0 {
+		var seen [8]bool
+		for _, ct := range p.CryptoTypes {
+			if ct != foundation.CryptoX25519 && ct != foundation.CryptoMLKEM768X25519 && ct != foundation.CryptoMLKEM1024X25519 {
+				return ErrDestinationPolicy
+			}
+			if seen[ct] {
+				return ErrDestinationPolicy
+			}
+			seen[ct] = true
+		}
 	}
 	switch p.Kind {
 	case DestinationPublicLS2:
@@ -499,7 +515,16 @@ func (f *destinationRuntimeFactory) create(name string, local *foundation.LocalD
 		lifetime = 10 * time.Minute
 	}
 
+	var effectiveCrypto []uint16
+	if len(requestedCrypto) > 0 {
+		effectiveCrypto = append([]uint16(nil), requestedCrypto...)
+	} else if len(f.cfg.Router.LeaseSetEncTypes) > 0 {
+		effectiveCrypto = append([]uint16(nil), f.cfg.Router.LeaseSetEncTypes...)
+	}
 	ratchetCfg := dataplane.GarlicRatchetConfig{Metrics: f.metrics}
+	if len(effectiveCrypto) > 0 {
+		ratchetCfg.CryptoTypes = append([]uint16(nil), effectiveCrypto...)
+	}
 	if useDedicatedThroughputProfile(f.cfg.Network) {
 		// DedicatedStreamingProfile starts at cwnd=16 and grows to 512; size
 		// the initial and maximum receive tag windows so burst loss + RTO
@@ -755,8 +780,8 @@ func (f *destinationRuntimeFactory) create(name string, local *foundation.LocalD
 			sender.ReleaseSensitive()
 		}
 	}()
-	cryptoTypes := make([]foundation.CryptoKeyType, len(requestedCrypto))
-	for index, cryptoType := range requestedCrypto {
+	cryptoTypes := make([]foundation.CryptoKeyType, len(effectiveCrypto))
+	for index, cryptoType := range effectiveCrypto {
 		cryptoTypes[index] = foundation.CryptoKeyType(cryptoType)
 	}
 	localLeaseSet, err := netdb.NewLocalLeaseSet2WithTypes(local, cryptoTypes)
@@ -907,6 +932,11 @@ func (d *Controller) CreateDestination(ctx context.Context, name string, policy 
 	}
 	if err := policy.Validate(); err != nil {
 		return DestinationSummary{}, err
+	}
+	if len(policy.CryptoTypes) != 0 {
+		// Durable router.state does not store per-destination crypto-type overrides;
+		// persisted daemon destinations inherit [router] lease_set_enc_types.
+		return DestinationSummary{}, ErrDestinationPolicy
 	}
 	if name == "" || !utf8.ValidString(name) || len(name) > d.config.State.MaxNameBytes {
 		return DestinationSummary{}, ErrDestinationName

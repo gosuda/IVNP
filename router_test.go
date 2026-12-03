@@ -10,6 +10,8 @@ import (
 	"os"
 	"testing"
 	"time"
+
+	"gosuda.org/ivnp/foundation"
 )
 
 func isolatedRouterConfig() RouterConfig {
@@ -307,5 +309,22 @@ func TestRouterUnknownNetworkReturnsErrUnsupportedNetwork(t *testing.T) {
 	}
 	if err := r.WaitReadyNetwork(t.Context(), "missing"); !errors.Is(err, ErrUnsupportedNetwork) {
 		t.Fatalf("WaitReadyNetwork(missing) err = %v, want ErrUnsupportedNetwork", err)
+	}
+}
+
+func TestDestinationConfigClonesAndPropagatesPolicyCryptoTypes(t *testing.T) {
+	base := DefaultDestinationConfig()
+	base.Policy.CryptoTypes = []foundation.CryptoKeyType{foundation.CryptoMLKEM1024X25519, foundation.CryptoX25519}
+	cloned := base.With()
+	base.Policy.CryptoTypes[0] = foundation.CryptoElGamal
+	if cloned.Policy.CryptoTypes[0] != foundation.CryptoMLKEM1024X25519 {
+		t.Fatalf("DestinationConfig.With() did not clone Policy.CryptoTypes")
+	}
+	spec, err := destinationSpec(cloned)
+	if err != nil {
+		t.Fatalf("destinationSpec() = %v", err)
+	}
+	if len(spec.Policy.CryptoTypes) != 2 || spec.Policy.CryptoTypes[0] != uint16(foundation.CryptoMLKEM1024X25519) || spec.Policy.CryptoTypes[1] != uint16(foundation.CryptoX25519) {
+		t.Fatalf("spec.Policy.CryptoTypes = %v, want [7 4]", spec.Policy.CryptoTypes)
 	}
 }

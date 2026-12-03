@@ -213,7 +213,13 @@ func TestSoakMetricsStateAndProcessGauges(t *testing.T) {
 	registry.SetTunnelClientOutboundActive(4)
 	registry.IncIngressRecoveredPanics()
 	registry.IncGarlicECIESNewSessionSent()
+	registry.IncGarlicECIESNewSessionSentByType(4)
+	registry.IncGarlicECIESNewSessionSentByType(6)
+	registry.IncGarlicECIESNewSessionSentByType(7)
 	registry.IncGarlicECIESNewSessionReceived()
+	registry.IncGarlicECIESNewSessionReceivedByType(4)
+	registry.IncGarlicECIESNewSessionReceivedByType(6)
+	registry.IncGarlicECIESNewSessionReceivedByType(7)
 	registry.IncGarlicECIESExistingSessionSent()
 	registry.IncGarlicECIESExistingSessionReceived()
 	registry.IncGarlicECIESDHStepsSent()
@@ -272,6 +278,12 @@ func TestSoakMetricsStateAndProcessGauges(t *testing.T) {
 		"ivnp_sam_udp_backpressure_rejections_total",
 		"ivnp_sam_protocol_failures_total",
 		"ivnp_ingress_recovered_panics_total",
+		"ivnp_garlic_ecies_new_session_sent_x25519_total",
+		"ivnp_garlic_ecies_new_session_sent_mlkem768_total",
+		"ivnp_garlic_ecies_new_session_sent_mlkem1024_total",
+		"ivnp_garlic_ecies_new_session_received_x25519_total",
+		"ivnp_garlic_ecies_new_session_received_mlkem768_total",
+		"ivnp_garlic_ecies_new_session_received_mlkem1024_total",
 		"ivnp_garlic_ecies_dh_steps_received_total",
 		"ivnp_tunnel_participating_forwarded_total",
 		"ivnp_ssu2_received_datagrams_total",
@@ -282,6 +294,25 @@ func TestSoakMetricsStateAndProcessGauges(t *testing.T) {
 		if !strings.Contains(wire, "\n"+name+" ") {
 			t.Errorf("integer sample missing for %s", name)
 		}
+	}
+	if len(wire) >= maxMetricsResponse {
+		t.Fatalf("rendered Prometheus metrics size = %d, want < %d", len(wire), maxMetricsResponse)
+	}
+	if snapshot.Garlic.NewSessionSentX25519 != 1 || snapshot.Garlic.NewSessionSentMLKEM768 != 1 || snapshot.Garlic.NewSessionSentMLKEM1024 != 1 {
+		t.Fatalf("per-suite garlic sent snapshot = %+v, want 1 each", snapshot.Garlic)
+	}
+	if snapshot.Garlic.NewSessionReceivedX25519 != 1 || snapshot.Garlic.NewSessionReceivedMLKEM768 != 1 || snapshot.Garlic.NewSessionReceivedMLKEM1024 != 1 {
+		t.Fatalf("per-suite garlic received snapshot = %+v, want 1 each", snapshot.Garlic)
+	}
+	// Worst-case size guard: every single Prometheus metric at max 20-digit
+	// uint64 must still fit inside prometheusPoolInitialCap and maxMetricsResponse.
+	var maxPrefixBytes int
+	for _, p := range prometheusPrefixes {
+		maxPrefixBytes += len(p) + 21 // 20 digits for math.MaxUint64 + '\n'
+	}
+	if maxPrefixBytes > prometheusPoolInitialCap || maxPrefixBytes >= maxMetricsResponse {
+		t.Fatalf("worst-case Prometheus text size = %d, want <= %d and < %d",
+			maxPrefixBytes, prometheusPoolInitialCap, maxMetricsResponse)
 	}
 }
 

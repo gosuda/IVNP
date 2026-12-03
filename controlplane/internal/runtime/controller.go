@@ -657,6 +657,10 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 	if cfg.State.MaxDestinations < 1 {
 		return nil, fmt.Errorf("%w: state max_destinations must be at least 1", state.ConfigurationErrInvalidOperating)
 	}
+	if err := validateRouterLeaseSetEncTypes(cfg.Router.LeaseSetEncTypes); err != nil {
+		return nil, err
+	}
+	cfg.Router.LeaseSetEncTypes = slices.Clone(cfg.Router.LeaseSetEncTypes)
 	if cfg.Network.ID > 255 {
 		return nil, fmt.Errorf("daemon: network id %d cannot be used by native transports", cfg.Network.ID)
 	}
@@ -3005,6 +3009,23 @@ func (d *Controller) ClientStatus(context.Context) (ManagementStatus, error) {
 	}, status.Error
 }
 
+func validateRouterLeaseSetEncTypes(types []uint16) error {
+	if len(types) > 3 {
+		return fmt.Errorf("%w: router lease_set_enc_types exceeds maximum length", state.ConfigurationErrInvalidOperating)
+	}
+	var seen [8]bool
+	for _, ct := range types {
+		if ct != 4 && ct != 6 && ct != 7 {
+			return fmt.Errorf("%w: router lease_set_enc_types contains unsupported type %d", state.ConfigurationErrInvalidOperating, ct)
+		}
+		if seen[ct] {
+			return fmt.Errorf("%w: router lease_set_enc_types contains duplicate type %d", state.ConfigurationErrInvalidOperating, ct)
+		}
+		seen[ct] = true
+	}
+	return nil
+}
+
 // Config returns an independent operating configuration snapshot.
 func (d *Controller) Config() state.ConfigurationOperating {
 	if d == nil {
@@ -3013,6 +3034,7 @@ func (d *Controller) Config() state.ConfigurationOperating {
 	d.mu.Lock()
 	config := d.config
 	d.mu.Unlock()
+	config.Router.LeaseSetEncTypes = slices.Clone(config.Router.LeaseSetEncTypes)
 	config.NetDB.BootstrapRouterInfoPaths = slices.Clone(config.NetDB.BootstrapRouterInfoPaths)
 	config.Reseed.Endpoints = slices.Clone(config.Reseed.Endpoints)
 	config.Reseed.TrustedCertPaths = slices.Clone(config.Reseed.TrustedCertPaths)

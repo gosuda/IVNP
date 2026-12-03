@@ -405,6 +405,18 @@ func (c DestinationConfig) With(opts ...DestinationOption) DestinationConfig {
 		}
 		c.NetworkTunnels = cloned
 	}
+	if c.Policy.CryptoTypes != nil {
+		c.Policy.CryptoTypes = append([]foundation.CryptoKeyType(nil), c.Policy.CryptoTypes...)
+	}
+	if c.Policy.Secret != nil {
+		c.Policy.Secret = append([]byte(nil), c.Policy.Secret...)
+	}
+	if c.Policy.DHClients != nil {
+		c.Policy.DHClients = append([][32]byte(nil), c.Policy.DHClients...)
+	}
+	if c.Policy.PSKClients != nil {
+		c.Policy.PSKClients = append([][32]byte(nil), c.Policy.PSKClients...)
+	}
 	return applyDestinationOptions(c, opts)
 }
 
@@ -1052,7 +1064,14 @@ func destinationSpec(cfg DestinationConfig) (destination.DestinationSpec, error)
 		copied := *cfg.Bandwidth
 		bandwidth = &copied
 	}
-	spec := destination.DestinationSpec{Local: cfg.Identity, Tunnels: &pool, Bandwidth: bandwidth, RoutePolicy: cfg.RoutePolicy, Policy: destination.LeaseSetPolicy{Encrypted: cfg.Policy.Kind != DestinationPublicLS2, DialOnly: cfg.DialOnly, Secret: append([]byte(nil), cfg.Policy.Secret...), DHClients: append([][32]byte(nil), cfg.Policy.DHClients...), PSKClients: append([][32]byte(nil), cfg.Policy.PSKClients...)}, RemoteAccess: make([]RemoteLeaseSetAccess, len(cfg.RemoteAccess))}
+	var cryptoTypes []uint16
+	if len(cfg.Policy.CryptoTypes) > 0 {
+		cryptoTypes = make([]uint16, len(cfg.Policy.CryptoTypes))
+		for i, ct := range cfg.Policy.CryptoTypes {
+			cryptoTypes[i] = uint16(ct)
+		}
+	}
+	spec := destination.DestinationSpec{Local: cfg.Identity, Tunnels: &pool, Bandwidth: bandwidth, RoutePolicy: cfg.RoutePolicy, Policy: destination.LeaseSetPolicy{Encrypted: cfg.Policy.Kind != DestinationPublicLS2, DialOnly: cfg.DialOnly, CryptoTypes: cryptoTypes, Secret: append([]byte(nil), cfg.Policy.Secret...), DHClients: append([][32]byte(nil), cfg.Policy.DHClients...), PSKClients: append([][32]byte(nil), cfg.Policy.PSKClients...)}, RemoteAccess: make([]RemoteLeaseSetAccess, len(cfg.RemoteAccess))}
 	for i, access := range cfg.RemoteAccess {
 		spec.RemoteAccess[i] = access
 		spec.RemoteAccess[i].Identity = append([]byte(nil), access.Identity...)

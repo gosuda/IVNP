@@ -57,9 +57,10 @@ func NewLocalLeaseSet2WithTypes(destination *foundation.LocalDestination, reques
 	}
 	types := append([]foundation.CryptoKeyType(nil), requested...)
 	if len(types) == 0 {
-		// X25519 is the universal Java-I2P LS2 baseline. Hybrid keys remain
-		// explicit opt-in until their deployed interoperability is equivalent.
-		types = append(types, foundation.CryptoX25519)
+		// Proposal 169 default: advertise ML-KEM-768 hybrid alongside X25519 so
+		// post-quantum peers upgrade automatically while legacy peers retain
+		// full X25519 interoperability and anonymity-set parity.
+		types = append(types, foundation.CryptoMLKEM768X25519, foundation.CryptoX25519)
 	}
 	if len(types) > len(supported) {
 		return nil, ErrLocalLeaseSet2

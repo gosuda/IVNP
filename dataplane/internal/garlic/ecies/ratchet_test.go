@@ -2085,3 +2085,59 @@ func BenchmarkRatchetReceiveNewParallel(b *testing.B) {
 		})
 	}
 }
+
+func TestRatchetPerSuiteNewSessionMetrics(t *testing.T) {
+	metrics := observability.NewRegistry()
+	bLocal, err := foundation.GenerateLocalDestination()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bLocal.ReleaseSensitive()
+	b, err := NewRatchetManager(bLocal, RatchetConfig{TagLookahead: 4, Metrics: metrics})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.ReleaseSensitive()
+	bPeer := bLocal.Hash()
+	bPub := ratchetPublic(t, b)
+	const now = uint64(1_000_000)
+
+	for _, cryptoType := range []uint16{4, cryptography.MLKEM768X25519, cryptography.MLKEM1024X25519} {
+		senderLocal, err := foundation.GenerateLocalDestination()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer senderLocal.ReleaseSensitive()
+		sender, err := NewRatchetManager(senderLocal, RatchetConfig{TagLookahead: 4, Metrics: metrics})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sender.ReleaseSensitive()
+
+		pkt, err := sender.Encrypt(make([]byte, 4096), bPeer, bPub, cryptoType, []byte("ping"), now)
+		if err != nil {
+			t.Fatalf("Encrypt(type %d): %v", cryptoType, err)
+		}
+		res, err := b.Receive(make([]byte, 4096), make([]byte, 4096), pkt, now)
+		if err != nil {
+			t.Fatalf("Receive(type %d): %v", cryptoType, err)
+		}
+		if _, err := b.CommitNewSession(res.Candidate, senderLocal.Hash(), now); err != nil {
+			t.Fatalf("CommitNewSession(type %d): %v", cryptoType, err)
+		}
+		// Receiving the NSR on sender must NOT increment received per-suite NS counters.
+		if _, err := sender.Receive(make([]byte, 4096), nil, res.Reply, now); err != nil {
+			t.Fatalf("Receive(NSR type %d): %v", cryptoType, err)
+		}
+	}
+
+	snap := metrics.Snapshot().Garlic
+	if snap.NewSessionSentX25519 != 1 || snap.NewSessionSentMLKEM768 != 1 || snap.NewSessionSentMLKEM1024 != 1 {
+		t.Fatalf("sent suite counters = (%d, %d, %d), want (1, 1, 1)",
+			snap.NewSessionSentX25519, snap.NewSessionSentMLKEM768, snap.NewSessionSentMLKEM1024)
+	}
+	if snap.NewSessionReceivedX25519 != 1 || snap.NewSessionReceivedMLKEM768 != 1 || snap.NewSessionReceivedMLKEM1024 != 1 {
+		t.Fatalf("received suite counters = (%d, %d, %d), want (1, 1, 1)",
+			snap.NewSessionReceivedX25519, snap.NewSessionReceivedMLKEM768, snap.NewSessionReceivedMLKEM1024)
+	}
+}

@@ -27,7 +27,7 @@ const (
 	prometheusContentType    = "text/plain; version=0.0.4; charset=utf-8"
 	jsonContentType          = "application/json; charset=utf-8"
 	maxMetricsResponse       = 32768
-	prometheusPoolInitialCap = 20 * 1024
+	prometheusPoolInitialCap = 24 * 1024
 )
 
 // HealthStatus represents the node's health state.
@@ -238,7 +238,13 @@ const (
 	promControlFailures
 	promControlActive
 	promGarlicNewSessionSent
+	promGarlicNewSessionSentX25519
+	promGarlicNewSessionSentMLKEM768
+	promGarlicNewSessionSentMLKEM1024
 	promGarlicNewSessionReceived
+	promGarlicNewSessionReceivedX25519
+	promGarlicNewSessionReceivedMLKEM768
+	promGarlicNewSessionReceivedMLKEM1024
 	promGarlicExistingSessionSent
 	promGarlicExistingSessionReceived
 	promGarlicDHStepsSent
@@ -359,7 +365,13 @@ var prometheusMetricDefs = [promMetricCount]prometheusMetricDef{
 	promControlFailures:                    {"ivnp_control_failures_total", "Total failed control requests.", "counter"},
 	promControlActive:                      {"ivnp_control_active", "Active control requests.", "gauge"},
 	promGarlicNewSessionSent:               {"ivnp_garlic_ecies_new_session_sent_total", "ECIES new-session messages sent.", "counter"},
+	promGarlicNewSessionSentX25519:         {"ivnp_garlic_ecies_new_session_sent_x25519_total", "ECIES X25519 new-session messages sent.", "counter"},
+	promGarlicNewSessionSentMLKEM768:       {"ivnp_garlic_ecies_new_session_sent_mlkem768_total", "ECIES ML-KEM-768 hybrid new-session messages sent.", "counter"},
+	promGarlicNewSessionSentMLKEM1024:      {"ivnp_garlic_ecies_new_session_sent_mlkem1024_total", "ECIES ML-KEM-1024 hybrid new-session messages sent.", "counter"},
 	promGarlicNewSessionReceived:           {"ivnp_garlic_ecies_new_session_received_total", "ECIES new-session messages received.", "counter"},
+	promGarlicNewSessionReceivedX25519:     {"ivnp_garlic_ecies_new_session_received_x25519_total", "ECIES X25519 new-session messages received.", "counter"},
+	promGarlicNewSessionReceivedMLKEM768:   {"ivnp_garlic_ecies_new_session_received_mlkem768_total", "ECIES ML-KEM-768 hybrid new-session messages received.", "counter"},
+	promGarlicNewSessionReceivedMLKEM1024:  {"ivnp_garlic_ecies_new_session_received_mlkem1024_total", "ECIES ML-KEM-1024 hybrid new-session messages received.", "counter"},
 	promGarlicExistingSessionSent:          {"ivnp_garlic_ecies_existing_session_sent_total", "ECIES existing-session messages sent.", "counter"},
 	promGarlicExistingSessionReceived:      {"ivnp_garlic_ecies_existing_session_received_total", "ECIES existing-session messages received.", "counter"},
 	promGarlicDHStepsSent:                  {"ivnp_garlic_ecies_dh_steps_sent_total", "ECIES DH ratchet steps sent.", "counter"},
@@ -489,7 +501,13 @@ func appendPrometheusText(output []byte, snapshot Snapshot) []byte {
 		promControlFailures:                    snapshot.Control.Failures,
 		promControlActive:                      snapshot.Control.Active,
 		promGarlicNewSessionSent:               snapshot.Garlic.NewSessionSent,
+		promGarlicNewSessionSentX25519:         snapshot.Garlic.NewSessionSentX25519,
+		promGarlicNewSessionSentMLKEM768:       snapshot.Garlic.NewSessionSentMLKEM768,
+		promGarlicNewSessionSentMLKEM1024:      snapshot.Garlic.NewSessionSentMLKEM1024,
 		promGarlicNewSessionReceived:           snapshot.Garlic.NewSessionReceived,
+		promGarlicNewSessionReceivedX25519:     snapshot.Garlic.NewSessionReceivedX25519,
+		promGarlicNewSessionReceivedMLKEM768:   snapshot.Garlic.NewSessionReceivedMLKEM768,
+		promGarlicNewSessionReceivedMLKEM1024:  snapshot.Garlic.NewSessionReceivedMLKEM1024,
 		promGarlicExistingSessionSent:          snapshot.Garlic.ExistingSessionSent,
 		promGarlicExistingSessionReceived:      snapshot.Garlic.ExistingSessionReceived,
 		promGarlicDHStepsSent:                  snapshot.Garlic.DHStepsSent,

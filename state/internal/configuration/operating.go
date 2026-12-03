@@ -153,6 +153,7 @@ type Router struct {
 	GracefulShutdownTimeout           time.Duration
 	Family                            string
 	Version                           string
+	LeaseSetEncTypes                  []uint16
 }
 
 // NetDB configures Kademlia bucket limits, publication replication targets, and bootstrap RouterInfo files.
@@ -888,7 +889,42 @@ func applyRouter(operating *Operating, values map[entryKey]string) error {
 		}
 		operating.Router.Version = value
 	}
+	if value, ok := valueOf(values, "router", "lease_set_enc_types"); ok {
+		parsed, err := parseLeaseSetEncTypes(value)
+		if err != nil {
+			return invalid("router", "lease_set_enc_types")
+		}
+		operating.Router.LeaseSetEncTypes = parsed
+	}
 	return nil
+}
+
+func parseLeaseSetEncTypes(raw string) ([]uint16, error) {
+	if raw == "" {
+		return nil, ErrInvalidOperating
+	}
+	parts := strings.Split(raw, ",")
+	if len(parts) > 3 {
+		return nil, ErrInvalidOperating
+	}
+	out := make([]uint16, 0, len(parts))
+	var seen [8]bool
+	for _, part := range parts {
+		parsed, err := strconv.ParseUint(part, 10, 16)
+		if err != nil {
+			return nil, ErrInvalidOperating
+		}
+		ct := uint16(parsed)
+		if ct != 4 && ct != 6 && ct != 7 {
+			return nil, ErrInvalidOperating
+		}
+		if seen[ct] {
+			return nil, ErrInvalidOperating
+		}
+		seen[ct] = true
+		out = append(out, ct)
+	}
+	return out, nil
 }
 
 func applyState(operating *Operating, values map[entryKey]string) error {
@@ -2031,7 +2067,7 @@ func knownOperatingKey(section, key string) bool {
 var operatingKeys = map[string]map[string]bool{
 	"paths":       {"data_dir": true, "state_dir": true, "state_path": true, "key_path": true, "temp_dir": true},
 	"network":     {"id": true, "profile": true, "ipv4": true, "ipv6": true, "peer_address_policy": true, "allow_veil": true},
-	"router":      {"identity_type": true, "floodfill": true, "transit": true, "publish_router_info": true, "max_transit_tunnels": true, "max_transit_bandwidth_bytes_per_second": true, "graceful_shutdown_timeout": true, "family": true, "version": true},
+	"router":      {"identity_type": true, "floodfill": true, "transit": true, "publish_router_info": true, "max_transit_tunnels": true, "max_transit_bandwidth_bytes_per_second": true, "graceful_shutdown_timeout": true, "family": true, "version": true, "lease_set_enc_types": true},
 	"state":       {"max_bytes": true, "max_destinations": true, "max_name_bytes": true, "tainted_copy": true, "promote_to_master": true, "lock_retry_interval": true},
 	"netdb":       {"bucket_capacity": true, "bucket_subnet_quota": true, "lookup_capacity": true, "bootstrap_router_info_files": true, "min_routers": true, "router_info_floodfill_k": true, "lease_set_floodfill_k": true, "exploration_bootstrap_delay": true, "exploration_steady_delay": true},
 	"tunnel":      {"enabled": true, "hops": true, "outbound_zero_hop": true, "allow_zero_hop": true, "allow_zero_hop_on_public": true, "ip_restriction": true, "exploratory_inbound_target": true, "exploratory_outbound_target": true, "exploratory_pool_capacity": true, "client_inbound_target": true, "client_outbound_target": true, "client_pool_capacity": true, "build_pending_capacity": true, "lifetime": true, "renew_before": true, "maintenance_interval": true, "probe_timeout": true, "probe_failure_threshold": true, "bandwidth_rate_bytes_per_second": true, "bandwidth_burst_bytes": true},

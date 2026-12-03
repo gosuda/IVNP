@@ -51,7 +51,7 @@ var (
 // RatchetConfig limits destination-local ratchet state. SessionLifetime is an
 // idle timeout. Times are Unix milliseconds; durations are milliseconds.
 // CryptoTypes orders the accepted New Session formats. An empty set enables
-// ML-KEM-1024/X25519, ML-KEM-768/X25519, then X25519.
+// ML-KEM-768/X25519, ML-KEM-1024/X25519, then X25519.
 type RatchetConfig struct {
 	CryptoTypes []uint16
 	MaxSessions int
@@ -333,6 +333,7 @@ type parsedNewSession struct {
 	session     *session
 	peer        foundation.Hash
 	acceptUntil uint64
+	cryptoType  uint16
 	bound       bool
 }
 
@@ -428,7 +429,7 @@ func newRatchetManager(local *foundation.LocalDestination, config RatchetConfig,
 		return nil, ErrRatchet
 	}
 	if len(config.CryptoTypes) == 0 {
-		config.CryptoTypes = []uint16{7, 6, 4}
+		config.CryptoTypes = []uint16{6, 7, 4}
 	}
 	if len(config.CryptoTypes) > 3 {
 		return nil, ErrRatchet
@@ -968,6 +969,7 @@ func (m *RatchetManager) finishEncryptNew(dst, scratch []byte, peer foundation.H
 	m.addPendingTagLocked(tag, pendingInitiator{handshake: initiator, peer: peer, seq: m.sessionSeq, expires: now + replayLifetime})
 	if m.metrics != nil {
 		m.metrics.IncGarlicECIESNewSessionSent()
+		m.metrics.IncGarlicECIESNewSessionSentByType(cryptoType)
 	}
 	return dst[:n], nil
 }
@@ -1025,6 +1027,7 @@ func (m *RatchetManager) EncryptUnboundWithScratch(dst, plain, remoteStatic []by
 	}
 	if m.metrics != nil {
 		m.metrics.IncGarlicECIESNewSessionSent()
+		m.metrics.IncGarlicECIESNewSessionSentByType(cryptoType)
 	}
 	return dst[:n], nil
 }
@@ -1491,6 +1494,7 @@ func (m *RatchetManager) finishReceiveNew(dst, replyDst, packet []byte, priv, st
 	m.newSessions++
 	if m.metrics != nil {
 		m.metrics.IncGarlicECIESNewSessionReceived()
+		m.metrics.IncGarlicECIESNewSessionReceivedByType(parsed.cryptoType)
 	}
 	if !parsed.bound {
 		return RatchetResult{Payload: parsed.application, NewSession: true}, nil
@@ -1508,6 +1512,7 @@ func (m *RatchetManager) finishReceiveNew(dst, replyDst, packet []byte, priv, st
 func parseAndReplyNewSession(priv, staticPub *[32]byte, cryptoTypes []uint16, dst, replyDst, packet []byte, now, sessionLifetime uint64, initialWindow int) (parsedNewSession, error) {
 	var responder *Responder
 	var payload []byte
+	var matchedType uint16
 	var parseErr error
 	for _, cryptoType := range cryptoTypes {
 		minLen, ok := minNewSessionLen(cryptoType)
@@ -1522,6 +1527,7 @@ func parseAndReplyNewSession(priv, staticPub *[32]byte, cryptoTypes []uint16, ds
 		payload, err = candidate.ParseNewSession(packet, dst)
 		if err == nil {
 			responder = candidate
+			matchedType = cryptoType
 			break
 		}
 		candidate.ReleaseSensitive()
@@ -1544,6 +1550,7 @@ func parseAndReplyNewSession(priv, staticPub *[32]byte, cryptoTypes []uint16, ds
 		return parsedNewSession{
 			application: application,
 			acceptUntil: acceptUntil,
+			cryptoType:  matchedType,
 			bound:       false,
 		}, nil
 	}
@@ -1577,6 +1584,7 @@ func parseAndReplyNewSession(priv, staticPub *[32]byte, cryptoTypes []uint16, ds
 		session:     s,
 		peer:        peer,
 		acceptUntil: acceptUntil,
+		cryptoType:  matchedType,
 		bound:       true,
 	}, nil
 }

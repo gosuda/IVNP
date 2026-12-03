@@ -18,6 +18,7 @@ import (
 	"gosuda.org/ivnp/dataplane"
 	"gosuda.org/ivnp/foundation"
 	"gosuda.org/ivnp/interfaces/destination"
+	"gosuda.org/ivnp/state"
 )
 
 func TestNeutralDestinationControllerUsesDaemonOwnedIsolatedGraph(t *testing.T) {
@@ -449,5 +450,188 @@ func TestValidateDestinationTunnelsBuildPendingCapacity(t *testing.T) {
 	invalidTooHigh.BuildPendingCapacity = 257
 	if err := validateDestinationTunnels(invalidTooHigh); !errors.Is(err, tunnel.ErrPairedMaintenanceConfig) {
 		t.Fatalf("validate too high BuildPendingCapacity: want ErrPairedMaintenanceConfig, got %v", err)
+	}
+}
+
+func TestDestinationPolicyCryptoTypesValidationAndDurableRejection(t *testing.T) {
+	if err := (DestinationPolicy{CryptoTypes: []foundation.CryptoKeyType{foundation.CryptoMLKEM768X25519, foundation.CryptoX25519}}).Validate(); err != nil {
+		t.Fatalf("valid CryptoTypes rejected: %v", err)
+	}
+	for _, bad := range [][]foundation.CryptoKeyType{
+		{foundation.CryptoMLKEM512X25519},
+		{foundation.CryptoElGamal},
+		{foundation.CryptoX25519, foundation.CryptoX25519},
+		{foundation.CryptoMLKEM768X25519, foundation.CryptoMLKEM1024X25519, foundation.CryptoX25519, foundation.CryptoMLKEM512X25519},
+	} {
+		if err := (DestinationPolicy{CryptoTypes: bad}).Validate(); !errors.Is(err, ErrDestinationPolicy) {
+			t.Fatalf("DestinationPolicy(%v).Validate() = %v, want ErrDestinationPolicy", bad, err)
+		}
+	}
+	controller := &Controller{destinationFactory: new(destinationRuntimeFactory)}
+	if _, err := controller.CreateDestination(t.Context(), "durable", DestinationPolicy{
+		Kind:        DestinationPublicLS2,
+		CryptoTypes: []foundation.CryptoKeyType{foundation.CryptoX25519},
+	}); !errors.Is(err, ErrDestinationPolicy) {
+		t.Fatalf("durable CreateDestination(CryptoTypes) = %v, want ErrDestinationPolicy", err)
+	}
+}
+
+func TestRouterLeaseSetEncTypesInheritanceOverrideAndIsolation(t *testing.T) {
+	now := uint64(time.Now().UnixMilli())
+	flood := daemonProductionFloodfill(t, now)
+	network := newDaemonMemoryNetwork(flood, func() uint64 { return uint64(time.Now().UnixMilli()) })
+
+	// 1. NewController rejects invalid Go-constructed Router.LeaseSetEncTypes.
+	for _, bad := range [][]uint16{{5}, {0}, {6, 6}, {4, 6, 7, 4}} {
+		badCfg := daemonTestConfig(t)
+		badCfg.StateDir = filepath.Dir(badCfg.StatePath)
+		badCfg.Tunnel.Enabled = false
+		badCfg.NTCP2.Enabled = false
+		badCfg.Router.LeaseSetEncTypes = bad
+		if _, err := NewController(badCfg, ControllerOptions{Transport: network.transport()}); !errors.Is(err, state.ConfigurationErrInvalidOperating) {
+			t.Fatalf("NewController(LeaseSetEncTypes=%v) err = %v, want ConfigurationErrInvalidOperating", bad, err)
+		}
+	}
+
+	// 2. NewController and Config() isolate Router.LeaseSetEncTypes from caller mutation.
+	cfg := daemonTestConfig(t)
+	cfg.StateDir = filepath.Dir(cfg.StatePath)
+	cfg.Tunnel.Enabled = true
+	cfg.NTCP2.Enabled = false
+	cfg.Tunnel.MaintenanceInterval = time.Hour
+	callerTypes := []uint16{4}
+	cfg.Router.LeaseSetEncTypes = callerTypes
+	d, err := NewController(cfg, ControllerOptions{Transport: network.transport()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	callerTypes[0] = 99
+	snapCfg := d.Config()
+	if len(snapCfg.Router.LeaseSetEncTypes) != 1 || snapCfg.Router.LeaseSetEncTypes[0] != 4 {
+		t.Fatalf("Controller.Config() Router.LeaseSetEncTypes = %v, want [4]", snapCfg.Router.LeaseSetEncTypes)
+	}
+	snapCfg.Router.LeaseSetEncTypes[0] = 88
+	if got := d.Config().Router.LeaseSetEncTypes; len(got) != 1 || got[0] != 4 {
+		t.Fatalf("mutating Config() snapshot leaked into Controller: %v", got)
+	}
+
+	inspectLS2Keys := func(t *testing.T, rt *destinationRuntime) []foundation.CryptoKeyType {
+		t.Helper()
+		rt.pool.Add(tunnel.Entry{
+			ID:              9,
+			Owner:           rt.local.Hash(),
+			Direction:       tunnel.Inbound,
+			Gateway:         foundation.Hash{1},
+			GatewayTunnelID: 9,
+			Expires:         now + 120_000,
+		}, now)
+		if _, err := rt.publisher.Maintain(t.Context()); err != nil {
+			t.Fatalf("publish local LS2: %v", err)
+		}
+		set, ok := d.database.LeaseSet2(rt.local.Hash())
+		if !ok {
+			t.Fatal("published LeaseSet2 missing from local NetDB")
+		}
+		var out []foundation.CryptoKeyType
+		it := set.Keys()
+		for {
+			k, hasNext, keyErr := it.Next()
+			if keyErr != nil {
+				t.Fatal(keyErr)
+			}
+			if !hasNext {
+				break
+			}
+			out = append(out, k.Type)
+		}
+		return out
+	}
+
+	controller := clientDestinationController{daemon: d}
+
+	// 3. Destination without explicit CryptoTypes inherits Router.LeaseSetEncTypes ([4])
+	// in both LocalLeaseSet2 and RatchetManager.
+	inheritedDest, err := foundation.GenerateLegacyLocalDestination()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer inheritedDest.ReleaseSensitive()
+	inheritedEndpoint, err := controller.CreateDestination(context.Background(), destination.DestinationSpec{
+		Local:  inheritedDest,
+		Policy: destination.LeaseSetPolicy{DialOnly: true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer inheritedEndpoint.Close()
+	inheritedRT := inheritedEndpoint.(*clientDestinationEndpoint).runtime
+	if keys := inspectLS2Keys(t, inheritedRT); len(keys) != 1 || keys[0] != foundation.CryptoX25519 {
+		t.Fatalf("inherited LS2 keys = %v, want [4]", keys)
+	}
+	peerDest, err := foundation.GenerateLocalDestination()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peerDest.ReleaseSensitive()
+	peerRatchet, err := dataplane.GarlicNewRatchetManager(peerDest, dataplane.GarlicRatchetConfig{TagLookahead: 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peerRatchet.ReleaseSensitive()
+	inheritedPub, err := inheritedDest.CryptoPublic(foundation.CryptoX25519)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inheritedRT.maintenanceMu.Lock()
+	inheritedRatchet := inheritedRT.ratchet
+	inheritedRT.maintenanceMu.Unlock()
+	pqPacket, err := peerRatchet.Encrypt(make([]byte, 4096), inheritedDest.Hash(), inheritedPub[:], uint16(foundation.CryptoMLKEM768X25519), []byte("pq"), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := inheritedRatchet.Receive(make([]byte, 4096), make([]byte, 4096), pqPacket, now); err == nil {
+		t.Fatal("X25519-only inherited RatchetManager accepted ML-KEM-768 NewSession")
+	}
+	xPacket, err := peerRatchet.EncryptUnbound(make([]byte, 4096), inheritedPub[:], uint16(foundation.CryptoX25519), []byte("x25519"), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := inheritedRatchet.Receive(make([]byte, 4096), make([]byte, 4096), xPacket, now); err != nil {
+		t.Fatalf("X25519-only inherited RatchetManager rejected X25519 NewSession: %v", err)
+	}
+
+	// 4. Per-destination CryptoTypes overrides Router.LeaseSetEncTypes in both LS2 and RatchetManager.
+	overrideDest, err := foundation.GenerateLegacyLocalDestination()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer overrideDest.ReleaseSensitive()
+	overrideEndpoint, err := controller.CreateDestination(context.Background(), destination.DestinationSpec{
+		Local:  overrideDest,
+		Policy: destination.LeaseSetPolicy{DialOnly: true, CryptoTypes: []uint16{7, 4}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer overrideEndpoint.Close()
+	overrideRT := overrideEndpoint.(*clientDestinationEndpoint).runtime
+	if keys := inspectLS2Keys(t, overrideRT); len(keys) != 2 || keys[0] != foundation.CryptoMLKEM1024X25519 || keys[1] != foundation.CryptoX25519 {
+		t.Fatalf("override LS2 keys = %v, want [7 4]", keys)
+	}
+	overridePub, err := overrideDest.CryptoPublic(foundation.CryptoX25519)
+	if err != nil {
+		t.Fatal(err)
+	}
+	overrideRT.maintenanceMu.Lock()
+	overrideRatchet := overrideRT.ratchet
+	overrideRT.maintenanceMu.Unlock()
+	mlkem1024Pkt, err := peerRatchet.Encrypt(make([]byte, 4096), overrideDest.Hash(), overridePub[:], uint16(foundation.CryptoMLKEM1024X25519), []byte("pq1024"), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := overrideRatchet.Receive(make([]byte, 4096), make([]byte, 4096), mlkem1024Pkt, now); err != nil {
+		t.Fatalf("override {7,4} RatchetManager rejected ML-KEM-1024 NewSession: %v", err)
 	}
 }
