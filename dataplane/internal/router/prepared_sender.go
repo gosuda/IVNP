@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/binary"
+	"errors"
 	"log/slog"
 	"sync"
 	"sync/atomic"
@@ -273,10 +274,11 @@ func (s *PreparedRouteSender) encryptAndFrameRatchetDelivery(
 		return nil, nil, 0, ErrUnsupportedEncryption
 	}
 	repliable := destinationProtocolRepliable(delivery.Protocol)
+	hasLS2 := lsIsLS2 && len(lsRaw) != 0
 	basePayloadLen := 3 + 1 + foundation.HashLength + 9 + 4 + destinationDataHeaderLen + len(delivery.Payload)
 	lsCloveLen := 3 + 1 + 9 + len(lsRaw)
 	bundleInPayload, bundleInPrefix := decideLS2Bundling(
-		lsIsLS2 && len(lsRaw) != 0,
+		hasLS2,
 		shouldBundleLeaseSet(delivery),
 		lsGen > 0 && entry.lastSentLS2Gen.Load() < lsGen,
 		repliable,
@@ -293,16 +295,21 @@ func (s *PreparedRouteSender) encryptAndFrameRatchetDelivery(
 	if bundleInPrefix {
 		prefixLen = lsCloveLen
 	}
-	packetLen, plainLen, err := dataplanegarlic.RatchetEncryptBufferSizes(prefixLen+payloadLen, uint16(route.KeyType))
-	if err != nil {
-		return nil, nil, 0, err
-	}
-	if !repliable && packetLen > foundation.I2NPI2PDMaxPayload-4 {
-		return nil, nil, 0, foundation.I2NPErrPayloadTooLarge
-	}
-
 	const headroom = foundation.I2NPStandardHeaderLen + 4
 	if !repliable {
+		unboundKeyType := route.KeyType
+		unboundKeyData := route.KeyData
+		if route.HasUnboundX25519 {
+			unboundKeyType = foundation.CryptoX25519
+			unboundKeyData = route.UnboundKeyData[:]
+		}
+		packetLen, _, err := dataplanegarlic.RatchetEncryptBufferSizes(payloadLen, uint16(unboundKeyType))
+		if err != nil {
+			return nil, nil, 0, err
+		}
+		if packetLen > foundation.I2NPI2PDMaxPayload-4 {
+			return nil, nil, 0, foundation.I2NPErrPayloadTooLarge
+		}
 		const dateTimeLen = 7
 		plainLease, plainBuf, ok := acquirePlainLease(dateTimeLen + payloadLen)
 		if !ok {
@@ -320,7 +327,7 @@ func (s *PreparedRouteSender) encryptAndFrameRatchetDelivery(
 		}
 		encrypted, encErr := s.ratchet.EncryptUnboundWithScratch(
 			frameBuf[headroom:headroom+packetLen], plainBuf,
-			route.KeyData, uint16(route.KeyType), ratchetPayload, now,
+			unboundKeyData, uint16(unboundKeyType), ratchetPayload, now,
 		)
 		if encErr != nil {
 			frameLease.ReleaseSensitive()
@@ -332,6 +339,19 @@ func (s *PreparedRouteSender) encryptAndFrameRatchetDelivery(
 			return nil, nil, 0, frameErr
 		}
 		return encoded, frameLease, 0, nil
+	}
+
+	// When a repliable delivery plus the mandatory LS2 clove exceeds the I2NP
+	// ceiling for a NewSession, allow it only on an established session instead
+	// of emitting a NewSession without LS2 that the receiver must reject.
+	requireExistingSession := hasLS2 && !bundleInPayload && !bundleInPrefix
+	sizeKeyType := uint16(route.KeyType)
+	if requireExistingSession {
+		sizeKeyType = uint16(foundation.CryptoX25519)
+	}
+	packetLen, plainLen, err := dataplanegarlic.RatchetEncryptBufferSizes(prefixLen+payloadLen, sizeKeyType)
+	if err != nil {
+		return nil, nil, 0, err
 	}
 
 	ratchetLease, ratchetBuf, ok := acquirePlainLease(payloadLen)
@@ -375,10 +395,23 @@ func (s *PreparedRouteSender) encryptAndFrameRatchetDelivery(
 	if !ok {
 		return nil, nil, 0, foundation.I2NPErrPayloadTooLarge
 	}
-	encrypted, usedNewSession, err := s.ratchet.EncryptWithNewSessionPrefix(
-		frameBuf[headroom:headroom+packetLen], plainBuf,
-		delivery.To, route.KeyData, uint16(route.KeyType), newSessionPrefix, ratchetPayload, now,
-	)
+	var encrypted []byte
+	var usedNewSession bool
+	if requireExistingSession {
+		encrypted, err = s.ratchet.TryEncryptExisting(
+			frameBuf[headroom:headroom+packetLen], plainBuf,
+			delivery.To, ratchetPayload, now,
+		)
+		if errors.Is(err, dataplanegarlic.ErrRatchetNoSession) {
+			frameLease.ReleaseSensitive()
+			return nil, nil, 0, foundation.I2NPErrPayloadTooLarge
+		}
+	} else {
+		encrypted, usedNewSession, err = s.ratchet.EncryptWithNewSessionPrefix(
+			frameBuf[headroom:headroom+packetLen], plainBuf,
+			delivery.To, route.KeyData, uint16(route.KeyType), newSessionPrefix, ratchetPayload, now,
+		)
+	}
 	if err != nil {
 		frameLease.ReleaseSensitive()
 		return nil, nil, 0, err

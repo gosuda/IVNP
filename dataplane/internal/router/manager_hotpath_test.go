@@ -468,7 +468,7 @@ func TestRouterStructLayoutsAndPadding(t *testing.T) {
 		{"ssu2OutboundPending", reflect.TypeFor[ssu2OutboundPending](), 1760, 120},
 		{"ssu2InboundPending", reflect.TypeFor[ssu2InboundPending](), 144, 96},
 		{"ssu2DispatchBatch", reflect.TypeFor[ssu2DispatchBatch](), 2048, 56},
-		{"PreparedRoute", reflect.TypeFor[PreparedRoute](), 480, 64},
+		{"PreparedRoute", reflect.TypeFor[PreparedRoute](), 512, 64},
 		{"PreparedRouteReceipt", reflect.TypeFor[PreparedRouteReceipt](), 160, 16},
 		{"GarlicDestination", reflect.TypeFor[GarlicDestination](), 304, 32},
 		{"vquicInFlightEntry", reflect.TypeFor[vquicInFlightEntry](), 48, 8},

@@ -34,6 +34,7 @@ const (
 	CertificateSigned           = identity.CertificateSigned
 	CryptoElGamal               = identity.CryptoElGamal
 	CryptoMLKEM1024X25519       = identity.CryptoMLKEM1024X25519
+	CryptoMLKEM512X25519        = identity.CryptoMLKEM512X25519
 	CryptoMLKEM768X25519        = identity.CryptoMLKEM768X25519
 	CryptoP256                  = identity.CryptoP256
 	CryptoP384                  = identity.CryptoP384

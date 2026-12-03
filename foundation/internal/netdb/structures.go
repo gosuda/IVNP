@@ -508,14 +508,11 @@ func (it *EncryptionKeyIterator) Next() (EncryptionKey, bool, error) {
 		return EncryptionKey{}, false, wire.ErrShortBuffer
 	}
 	keyType := foundation.CryptoKeyType(binary.BigEndian.Uint16(it.rest[:2]))
-	if keyType == foundation.CryptoKeyType(5) {
-		return EncryptionKey{}, false, ErrNoSupportedEncryptionKey
-	}
 	keyLen := int(binary.BigEndian.Uint16(it.rest[2:4]))
 	if keyLen > len(it.rest)-4 {
 		return EncryptionKey{}, false, wire.ErrShortBuffer
 	}
-	if expected, known := keyType.PublicKeyLen(); known && expected != keyLen {
+	if expected, known := keyType.LeaseSetPublicKeyLen(); known && expected != keyLen {
 		return EncryptionKey{}, false, ErrInvalidKeyLength
 	}
 	key := EncryptionKey{Type: keyType, Data: it.rest[4 : 4+keyLen]}

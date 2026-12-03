@@ -243,6 +243,104 @@ func TestUnboundNewSessionToInteropsAndDeterminism(t *testing.T) {
 	}
 }
 
+func TestECIESHandshakeSplitWithRootReleasesHybridState(t *testing.T) {
+	curve := ecdh.X25519()
+	alice, err := curve.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bob, err := curve.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, cryptoType := range []uint16{cryptography.MLKEM768X25519, cryptography.MLKEM1024X25519} {
+		t.Run(handshakeName(cryptoType), func(t *testing.T) {
+			initH, err := NewInitiator(alice.Bytes(), bob.PublicKey().Bytes(), cryptoType, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer initH.ReleaseSensitive()
+			respH, err := NewResponder(bob.Bytes(), cryptoType)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer respH.ReleaseSensitive()
+
+			ns := make([]byte, 4096)
+			nsLen, err := initH.CreateNewSession(ns, []byte{0, 0, 4, 1, 2, 3, 4})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := respH.ParseNewSession(ns[:nsLen], make([]byte, 64)); err != nil {
+				t.Fatal(err)
+			}
+			tag, err := respH.ReplyTag()
+			if err != nil {
+				t.Fatal(err)
+			}
+			nsr := make([]byte, 4096)
+			nsrLen, err := respH.CreateReply(nsr, tag, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := initH.ParseReply(nsr[:nsrLen], make([]byte, 64)); err != nil {
+				t.Fatal(err)
+			}
+
+			_, iSend, iRecv, err := initH.SplitWithRoot()
+			if err != nil {
+				t.Fatal(err)
+			}
+			iSend.ReleaseSensitive()
+			iRecv.ReleaseSensitive()
+			if initH.hybrid != nil || initH.hasState || !initH.closed {
+				t.Fatalf("Initiator.SplitWithRoot retained state: hybrid=%v hasState=%t closed=%t", initH.hybrid != nil, initH.hasState, initH.closed)
+			}
+
+			_, rSend, rRecv, err := respH.SplitWithRoot()
+			if err != nil {
+				t.Fatal(err)
+			}
+			rSend.ReleaseSensitive()
+			rRecv.ReleaseSensitive()
+			if respH.hybrid != nil || respH.hasState || !respH.closed {
+				t.Fatalf("Responder.SplitWithRoot retained state: hybrid=%v hasState=%t closed=%t", respH.hybrid != nil, respH.hasState, respH.closed)
+			}
+		})
+	}
+}
+
+func TestECIESParseNewSessionRejectsShortPacketAndReleases(t *testing.T) {
+	curve := ecdh.X25519()
+	bob, err := curve.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		cryptoType uint16
+		wantMin    int
+	}{
+		{4, 103},
+		{cryptography.MLKEM768X25519, 1303},
+		{cryptography.MLKEM1024X25519, 1687},
+	} {
+		gotMin, ok := minNewSessionLen(tc.cryptoType)
+		if !ok || gotMin != tc.wantMin {
+			t.Fatalf("minNewSessionLen(%d) = (%d, %t), want (%d, true)", tc.cryptoType, gotMin, ok, tc.wantMin)
+		}
+		resp, err := NewResponder(bob.Bytes(), tc.cryptoType)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := resp.ParseNewSession(make([]byte, tc.wantMin-1), make([]byte, 64)); !errors.Is(err, ErrHandshake) {
+			t.Fatalf("ParseNewSession(type %d, len %d) = %v, want ErrHandshake", tc.cryptoType, tc.wantMin-1, err)
+		}
+		if !resp.closed || resp.hasState || resp.hasStatic || resp.hybrid != nil {
+			t.Fatalf("ParseNewSession short packet did not release responder state for type %d", tc.cryptoType)
+		}
+	}
+}
+
 func BenchmarkCreateUnboundNewSessionTo(b *testing.B) {
 	curve := ecdh.X25519()
 	bob, err := curve.GenerateKey(rand.Reader)

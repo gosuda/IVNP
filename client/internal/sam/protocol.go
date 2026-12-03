@@ -493,7 +493,7 @@ func reservedRawProtocol(protocol uint8) bool {
 func quoteToken(value string) string { return fmt.Sprintf("%q", value) }
 
 func sessionPolicy(values map[string]string) (destination.LeaseSetPolicy, error) {
-	policy := destination.LeaseSetPolicy{CryptoTypes: []uint16{7, 6, 4}}
+	policy := destination.LeaseSetPolicy{}
 	if value := values["I2CP.LEASESETTYPE"]; value != "" {
 		switch value {
 		case "3":
@@ -505,23 +505,27 @@ func sessionPolicy(values map[string]string) (destination.LeaseSetPolicy, error)
 	}
 	if value := values["I2CP.LEASESETENCTYPE"]; value != "" {
 		parts := strings.Split(value, ",")
-		if len(parts) == 0 || len(parts) > 3 {
+		if len(parts) == 0 || len(parts) > 8 {
 			return policy, ErrUnsupported
 		}
-		types := make([]uint16, 0, len(parts))
+		types := make([]uint16, 0, min(len(parts), 3))
 		seen := make(map[uint16]bool, len(parts))
 		for _, part := range parts {
 			parsed, err := strconv.ParseUint(part, 10, 16)
-			cryptoType := uint16(parsed)
-			sessionPolicyRejected := err != nil || (cryptoType != 7 && cryptoType != 6 && cryptoType != 4)
-			if !sessionPolicyRejected {
-				sessionPolicyRejected = seen[cryptoType]
+			if err != nil {
+				return policy, ErrUnsupported
 			}
-			if sessionPolicyRejected {
+			cryptoType := uint16(parsed)
+			if seen[cryptoType] {
 				return policy, ErrUnsupported
 			}
 			seen[cryptoType] = true
-			types = append(types, cryptoType)
+			if cryptoType == 7 || cryptoType == 6 || cryptoType == 4 {
+				types = append(types, cryptoType)
+			}
+		}
+		if len(types) == 0 {
+			return policy, ErrUnsupported
 		}
 		policy.CryptoTypes = types
 	}

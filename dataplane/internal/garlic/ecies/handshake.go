@@ -19,7 +19,23 @@ const (
 	replyKeySectionLen     = 16
 	minNewSessionPayload   = 7 // DateTime block header and timestamp
 	maxHybridSectionBytes  = 1568
+	minX25519NewSessionLen = newSessionEphemeralLen + staticSectionLen + 16 + minNewSessionPayload
 )
+
+// minNewSessionLen returns the minimum wire length of a valid New Session
+// message for cryptoType: 103B (X25519), 1303B (MLKEM768), or 1687B (MLKEM1024).
+func minNewSessionLen(cryptoType uint16) (int, bool) {
+	switch cryptoType {
+	case 4:
+		return minX25519NewSessionLen, true
+	case 6:
+		return minX25519NewSessionLen + 1184 + 16, true
+	case 7:
+		return minX25519NewSessionLen + 1568 + 16, true
+	default:
+		return 0, false
+	}
+}
 
 var (
 	ErrHandshake       = errors.New("garlic/ecies: invalid ECIES handshake")
@@ -242,6 +258,18 @@ func NewResponder(staticPrivate []byte, cryptoType uint16) (*Responder, error) {
 }
 
 func initResponder(h *Responder, staticPrivate []byte, cryptoType uint16) error {
+	return initResponderWithStaticPub(h, staticPrivate, nil, cryptoType)
+}
+
+func newResponderWithStaticPub(staticPrivate, staticPub []byte, cryptoType uint16) (*Responder, error) {
+	responder := new(Responder)
+	if err := initResponderWithStaticPub(responder, staticPrivate, staticPub, cryptoType); err != nil {
+		return nil, err
+	}
+	return responder, nil
+}
+
+func initResponderWithStaticPub(h *Responder, staticPrivate, staticPub []byte, cryptoType uint16) error {
 	if h == nil {
 		return ErrHandshake
 	}
@@ -256,12 +284,16 @@ func initResponder(h *Responder, staticPrivate []byte, cryptoType uint16) error 
 		return err
 	}
 	h.hasState = true
-	var staticPub [32]byte
-	if err := h.static.PublicKey(&staticPub); err != nil {
-		h.ReleaseSensitive()
-		return err
+	var derivedPub [32]byte
+	pub := staticPub
+	if len(pub) != 32 {
+		if err := h.static.PublicKey(&derivedPub); err != nil {
+			h.ReleaseSensitive()
+			return err
+		}
+		pub = derivedPub[:]
 	}
-	if err := h.state.MixHash(staticPub[:]); err != nil {
+	if err := h.state.MixHash(pub); err != nil {
 		h.ReleaseSensitive()
 		return err
 	}
@@ -356,7 +388,15 @@ func (h *Initiator) ReplyTag() ([replyTagLen]byte, error) {
 // payload. payloadDst remains caller-owned and the returned view aliases it.
 func (h *Responder) ParseNewSession(src, payloadDst []byte) ([]byte, error) {
 	notReady := h == nil || h.closed || h.parsed || !h.hasState || !h.hasStatic
-	if notReady || len(src) < newSessionEphemeralLen+staticSectionLen+16+minNewSessionPayload {
+	if notReady {
+		return nil, ErrHandshake
+	}
+	minLen := minX25519NewSessionLen
+	if h.hybrid != nil {
+		minLen += h.hybrid.params.PublicKeySize + 16
+	}
+	if len(src) < minLen {
+		h.ReleaseSensitive()
 		return nil, ErrHandshake
 	}
 	if err := cryptography.DecodeElligator2(h.aliceEphemeral[:], src[:newSessionEphemeralLen]); err != nil {
@@ -622,6 +662,10 @@ func (h *Initiator) SplitWithRoot() (root [32]byte, send, receive *cryptography.
 	root, send, receive = h.splitRoot, h.splitSend, h.splitReceive
 	clear(h.splitRoot[:])
 	h.splitSend, h.splitReceive, h.splitReady = nil, nil, false
+	if h.hasState {
+		h.state.ReleaseSensitive()
+		h.hasState = false
+	}
 	if h.hasStatic {
 		h.static.ReleaseSensitive()
 		h.hasStatic = false
@@ -629,6 +673,10 @@ func (h *Initiator) SplitWithRoot() (root [32]byte, send, receive *cryptography.
 	if h.hasEphemeral {
 		h.ephemeral.ReleaseSensitive()
 		h.hasEphemeral = false
+	}
+	if h.hybrid != nil {
+		h.hybrid.ReleaseSensitive()
+		h.hybrid = nil
 	}
 	clear(h.remoteStatic[:])
 	clear(h.ephemeralEnc[:])
@@ -653,9 +701,17 @@ func (h *Responder) SplitWithRoot() (root [32]byte, send, receive *cryptography.
 	root, send, receive = h.splitRoot, h.splitSend, h.splitReceive
 	clear(h.splitRoot[:])
 	h.splitSend, h.splitReceive, h.splitReady = nil, nil, false
+	if h.hasState {
+		h.state.ReleaseSensitive()
+		h.hasState = false
+	}
 	if h.hasStatic {
 		h.static.ReleaseSensitive()
 		h.hasStatic = false
+	}
+	if h.hybrid != nil {
+		h.hybrid.ReleaseSensitive()
+		h.hybrid = nil
 	}
 	clear(h.aliceEphemeral[:])
 	clear(h.aliceStatic[:])

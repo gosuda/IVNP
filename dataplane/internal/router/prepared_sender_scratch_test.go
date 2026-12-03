@@ -588,6 +588,45 @@ func TestPreparedSenderUnboundMixedTrafficAndFrameLimits(t *testing.T) {
 	}
 }
 
+func TestPreparedSenderUnboundUsesX25519OnPQRoute(t *testing.T) {
+	f := newRatchetScratchTraffic(t)
+	var x25519Pub [32]byte
+	copy(x25519Pub[:], f.route.KeyData)
+	f.route.KeyType = foundation.CryptoMLKEM768X25519
+	f.route.UnboundKeyData = x25519Pub
+	f.route.HasUnboundX25519 = true
+	if err := f.sender.InstallRoute(f.route); err != nil {
+		t.Fatal(err)
+	}
+
+	x25519Overhead, _, err := dataplanegarlic.RatchetEncryptBufferSizes(0, uint16(foundation.CryptoX25519))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A raw datagram near the X25519 ceiling succeeds because unbound sends use
+	// X25519 instead of sending a useless 1184B ML-KEM e1 public key.
+	maxX25519Payload := foundation.I2NPI2PDMaxPayload - 4 - x25519Overhead - (3 + 1 + foundation.HashLength + 9) - (4 + destinationDataHeaderLen)
+	if err := f.send(t, dataplanedatagram.ProtocolRaw, maxX25519Payload); err != nil {
+		t.Fatalf("unbound raw datagram on PQ route with HasUnboundX25519 failed: %v", err)
+	}
+}
+
+func TestPreparedSenderOversizedRepliableRequiresExistingSessionForLS2(t *testing.T) {
+	f := newRatchetScratchTraffic(t)
+	f.route.KeyType = foundation.CryptoMLKEM768X25519
+	f.route.LocalLeaseSet = make([]byte, 900)
+	f.route.LocalLeaseSet2 = true
+	if err := f.sender.InstallRoute(f.route); err != nil {
+		t.Fatal(err)
+	}
+	// Choose a payload that fits alone in ExistingSession but exceeds
+	// I2NPI2PDMaxPayload-4 once ML-KEM-768 NS overhead + 900B LS2 clove are added.
+	oversized := foundation.I2NPI2PDMaxPayload - 1800
+	if err := f.send(t, dataplanestreamingtunnel.ProtocolStreaming, oversized); !errors.Is(err, foundation.I2NPErrPayloadTooLarge) {
+		t.Fatalf("cold oversized repliable send = %v, want I2NPErrPayloadTooLarge", err)
+	}
+}
+
 func TestPreparedSenderZeroIdleScratch(t *testing.T) {
 	local, err := foundation.GenerateLocalDestination()
 	if err != nil {
