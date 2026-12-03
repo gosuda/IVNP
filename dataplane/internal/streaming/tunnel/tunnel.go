@@ -1017,6 +1017,7 @@ func (n *TunnelNetwork) dialLegPinned(
 		return nil, ErrTunnelReset
 	}
 	if !unanswered && !connection.isDone() {
+		<-connection.cold.established
 		connection.mu.Lock()
 		activeFeedback := connection.coldState.handshakeFeedback
 		connection.coldState.handshakeFeedback = nil
@@ -2899,10 +2900,15 @@ func (c *tunnelConn) handle(ctx context.Context, delivery Delivery, packet Packe
 	}
 	// A repeated SYN reply means the peer may have lost our initial ACK.
 	sendACK = c.remoteID != 0 && packet.Flags&FlagSynchronize != 0
+	if packet.Flags&FlagReset == 0 && packet.Flags&FlagDelayRequested != 0 && len(packet.Options) < 2 {
+		c.mu.Unlock()
+		return invalidTunnelPacket("truncated delay option", packet)
+	}
 	var peerSynRTT time.Duration
 	var peerWinFeedback HandshakeFeedback
+	var becameEstablished bool
 	var err error
-	peerSynRTT, peerWinFeedback, canceledMultiLegs, err = c.preparePeerLocked(delivery, packet, now)
+	peerSynRTT, peerWinFeedback, canceledMultiLegs, becameEstablished, err = c.preparePeerLocked(delivery, packet, now)
 	if err != nil {
 		c.mu.Unlock()
 		return err
@@ -2935,10 +2941,6 @@ func (c *tunnelConn) handle(ctx context.Context, delivery Delivery, packet Packe
 		c.coldState.lastAckAdvanceNano = now
 	}
 	if packet.Flags&FlagDelayRequested != 0 {
-		if len(packet.Options) < 2 {
-			c.mu.Unlock()
-			return invalidTunnelPacket("truncated delay option", packet)
-		}
 		delayMs := binary.BigEndian.Uint16(packet.Options[:2])
 		if delayMs > 0 {
 			pauseMs := min(uint32(delayMs), 200)
@@ -3003,6 +3005,9 @@ func (c *tunnelConn) handle(ctx context.Context, delivery Delivery, packet Packe
 	for _, losing := range canceledMultiLegs {
 		cancelHandshakeFeedback(losing)
 	}
+	if becameEstablished {
+		c.markEstablished()
+	}
 	if len(rttSamples) != 0 {
 		activeNet := c.ActiveNetwork()
 		for _, sample := range rttSamples {
@@ -3059,14 +3064,14 @@ func (c *tunnelConn) handle(ctx context.Context, delivery Delivery, packet Packe
 // +checklocksexclude:c.readMu
 // +checklocksexclude:c.network.mu
 // +checklocksexclude:c.network.outboundMu
-func (c *tunnelConn) preparePeerLocked(delivery Delivery, packet Packet, now int64) (time.Duration, HandshakeFeedback, []HandshakeFeedback, error) {
+func (c *tunnelConn) preparePeerLocked(delivery Delivery, packet Packet, now int64) (time.Duration, HandshakeFeedback, []HandshakeFeedback, bool, error) {
 	if c.remoteID != 0 || packet.Flags&FlagReset != 0 {
 		// Java authenticates RESET by recipient ID and signature, not reply ID.
 		if packet.SendStreamID != c.localID || (packet.Flags&FlagReset == 0 && packet.ReceiveStreamID != c.remoteID) {
-			return 0, nil, nil, invalidTunnelPacket("stream ID mismatch", packet)
+			return 0, nil, nil, false, invalidTunnelPacket("stream ID mismatch", packet)
 		}
 		if packet.Flags&(FlagSynchronize|FlagClose|FlagReset) == 0 {
-			return 0, nil, nil, nil
+			return 0, nil, nil, false, nil
 		}
 		known := controlPeer{
 			identity: c.coldState.peerIdentity, signingType: c.coldState.peerSigningType,
@@ -3074,26 +3079,26 @@ func (c *tunnelConn) preparePeerLocked(delivery Delivery, packet Packet, now int
 		}
 		_, peerMaxPayloadSize, err := verifyControl(packet, delivery.Payload, delivery.From, &known, c.remoteID == 0 || packet.Flags&FlagSynchronize != 0)
 		if err != nil {
-			return 0, nil, nil, err
+			return 0, nil, nil, false, err
 		}
 		c.updatePeerMaxPayloadSizeLocked(peerMaxPayloadSize)
-		return 0, nil, nil, nil
+		return 0, nil, nil, false, nil
 	}
 	if packet.Flags&FlagSynchronize == 0 {
-		return 0, nil, nil, invalidTunnelPacket("invalid packet before SYN reply", packet)
+		return 0, nil, nil, false, invalidTunnelPacket("invalid packet before SYN reply", packet)
 	}
 	invalidSynchronize := packet.Flags&FlagNoACK != 0 ||
 		packet.SendStreamID != c.localID || packet.ReceiveStreamID == 0 ||
 		packet.Sequence != 0 || packet.NACKCount != 0
 	if invalidSynchronize {
-		return 0, nil, nil, invalidTunnelPacket("invalid SYN reply", packet)
+		return 0, nil, nil, false, invalidTunnelPacket("invalid SYN reply", packet)
 	}
 	peer, peerMaxPayloadSize, err := verifyControl(packet, delivery.Payload, delivery.From, nil, true)
 	if err != nil {
-		return 0, nil, nil, fmt.Errorf("streaming SYN reply control: %w", err)
+		return 0, nil, nil, false, fmt.Errorf("streaming SYN reply control: %w", err)
 	}
 	if !c.enqueuePayloadLocked(packet.Payload) {
-		return 0, nil, nil, ErrTunnelBackpressure
+		return 0, nil, nil, false, ErrTunnelBackpressure
 	}
 	c.setPeerControlLocked(peer)
 	c.updatePeerMaxPayloadSizeLocked(peerMaxPayloadSize)
@@ -3104,8 +3109,7 @@ func (c *tunnelConn) preparePeerLocked(delivery Delivery, packet Packet, now int
 	if winFeedback == nil && delivery.InboundNetwork != "" {
 		c.setActiveNetwork(delivery.InboundNetwork)
 	}
-	c.markEstablished()
-	return synRTT, winFeedback, loseFeedbacks, nil
+	return synRTT, winFeedback, loseFeedbacks, true, nil
 }
 
 type deferredDelivery struct {

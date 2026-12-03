@@ -684,14 +684,20 @@ func TestTunnelNetworkCloseWithPendingAbortOnFailureDoesNotDeadlock(t *testing.T
 type lazyPathHandshakeFeedback struct {
 	TunnelSender
 	established atomic.Bool
+	onEstablish func()
 }
 
 func (f *lazyPathHandshakeFeedback) PrepareHandshake(context.Context, foundation.Hash) (HandshakeFeedback, error) {
 	return f, nil
 }
 
-func (f *lazyPathHandshakeFeedback) Established() { f.established.Store(true) }
-func (f *lazyPathHandshakeFeedback) NoResponse()  {}
+func (f *lazyPathHandshakeFeedback) Established() {
+	if f.onEstablish != nil {
+		f.onEstablish()
+	}
+	f.established.Store(true)
+}
+func (f *lazyPathHandshakeFeedback) NoResponse() {}
 func (f *lazyPathHandshakeFeedback) ConnectionPath() destination.ConnectionPath {
 	if f.established.Load() {
 		return destination.ConnectionPathDirect
@@ -744,6 +750,99 @@ func TestDialLegPinnedRefreshesConnectionPathAfterEstablished(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer conn.Close()
+		inConn, err := ln.Accept()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer inConn.Close()
+
+		var gotPath destination.ConnectionPath
+		client.mu.RLock()
+		for _, c := range client.byID {
+			gotPath = destination.ConnectionPath(c.path.Load())
+		}
+		client.mu.RUnlock()
+		if gotPath != destination.ConnectionPathDirect {
+			t.Fatalf("connection path after Established() = %v, want %v", gotPath, destination.ConnectionPathDirect)
+		}
+	})
+}
+
+func TestDialLegPinnedWaitsForEstablishedCallbackBeforeReturning(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		fabric := &streamFabric{networks: make(map[foundation.Hash]*TunnelNetwork)}
+		clientLocal, err := foundation.GenerateLegacyLocalDestination()
+		if err != nil {
+			t.Fatal(err)
+		}
+		serverLocal, err := foundation.GenerateLegacyLocalDestination()
+		if err != nil {
+			t.Fatal(err)
+		}
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		fb := &lazyPathHandshakeFeedback{
+			TunnelSender: fabric,
+			onEstablish: func() {
+				close(entered)
+				<-release
+			},
+		}
+		client, err := NewTunnelNetwork(TunnelNetworkConfig{
+			Destination:       clientLocal,
+			Sender:            fabric,
+			HandshakeObserver: fb,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer client.Close()
+		server, err := NewTunnelNetwork(TunnelNetworkConfig{
+			Destination: serverLocal,
+			Sender:      fabric,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer server.Close()
+		fabric.mu.Lock()
+		fabric.networks[client.localHash] = client
+		fabric.networks[server.localHash] = server
+		fabric.mu.Unlock()
+
+		ln, err := server.ListenI2P(t.Context(), ":80")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+
+		type dialResult struct {
+			conn net.Conn
+			err  error
+		}
+		dialDone := make(chan dialResult, 1)
+		go func() {
+			c, dialErr := client.DialI2P(t.Context(), net.JoinHostPort(server.B32(), "80"))
+			dialDone <- dialResult{conn: c, err: dialErr}
+		}()
+
+		<-entered
+		synctest.Wait()
+		select {
+		case res := <-dialDone:
+			if res.conn != nil {
+				_ = res.conn.Close()
+			}
+			t.Fatal("DialI2P returned before HandshakeFeedback.Established() completed")
+		default:
+		}
+		close(release)
+
+		res := <-dialDone
+		if res.err != nil {
+			t.Fatal(res.err)
+		}
+		defer res.conn.Close()
 		inConn, err := ln.Accept()
 		if err != nil {
 			t.Fatal(err)
