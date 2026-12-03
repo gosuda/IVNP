@@ -1185,22 +1185,7 @@ func (m *NTCP2Manager) readSession(peer foundation.Hash, session *dataplanentcp2
 	}()
 	var readErr error
 	defer func() {
-		m.mu.Lock()
-		delete(m.drainingSessions, session)
-		if m.sessions[peer] == session {
-			delete(m.sessions, peer)
-			delete(m.sessionsInbound, peer)
-			m.activeSessions.Store(int32(len(m.sessions)))
-			if m.metrics != nil {
-				m.metrics.IncTransportDisconnections()
-				m.metrics.SetTransportNTCP2Sessions(uint64(len(m.sessions)))
-			}
-			if m.logger != nil {
-				m.logger.Debug("ntcp2 session removed", "peer", routerHashDiagnostic(peer), "error", readErr)
-			}
-		}
-		m.mu.Unlock()
-		_ = session.Close()
+		m.retireSession(peer, session, readErr)
 	}()
 	frameBuf := make([]byte, dataplanentcp2.MaxEncryptedFrame)
 	defer clear(frameBuf)
@@ -1690,6 +1675,31 @@ func writeAll(conn net.Conn, data []byte) error {
 		data = data[n:]
 	}
 	return nil
+}
+
+// +checklocksexclude:m.mu
+func (m *NTCP2Manager) retireSession(peer foundation.Hash, session *dataplanentcp2.Session, cause error) {
+	if m == nil || session == nil {
+		return
+	}
+	removed := false
+	m.mu.Lock()
+	delete(m.drainingSessions, session)
+	if m.sessions[peer] == session {
+		delete(m.sessions, peer)
+		delete(m.sessionsInbound, peer)
+		m.activeSessions.Store(int32(len(m.sessions)))
+		removed = true
+		if m.metrics != nil {
+			m.metrics.IncTransportDisconnections()
+			m.metrics.SetTransportNTCP2Sessions(uint64(len(m.sessions)))
+		}
+	}
+	m.mu.Unlock()
+	if removed && m.logger != nil {
+		m.logger.Debug("ntcp2 session removed", "peer", routerHashDiagnostic(peer), "error", cause)
+	}
+	_ = session.Close()
 }
 
 // +checklocksexclude:m.mu

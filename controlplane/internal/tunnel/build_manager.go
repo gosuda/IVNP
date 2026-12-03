@@ -61,6 +61,10 @@ const (
 	// that relayed inbound reply tunnel is retired and replaced.
 	replyTunnelTimeoutThreshold = 3
 	maxTrackedReplyTimeouts     = 64
+	// buildSendRetryDelay bounds immediate re-wake after a synchronous build
+	// send or session-setup failure so tunnelMaintenanceLoop cannot spin in a
+	// zero-delay loop against a dead carrier or unreachable peer.
+	buildSendRetryDelay = 100 * time.Millisecond
 )
 
 var (
@@ -224,8 +228,9 @@ func (r *synchronizedReader) readFull(dst []byte) error {
 	return nil
 }
 
-// BuildScheduleFunc schedules one bounded build-deadline callback and returns
-// an idempotent cancellation function. The callback must not run synchronously.
+// BuildScheduleFunc schedules one bounded build-deadline or retry-backoff
+// callback and returns an idempotent cancellation function. The callback must
+// not run synchronously.
 type BuildScheduleFunc func(time.Duration, func()) func()
 
 // BuildManager creates and processes short-record and compatibility variable
@@ -257,6 +262,7 @@ type BuildManager struct {
 	onBuildEvent    func()
 	schedule        BuildScheduleFunc
 	deadlineFire    func()
+	retryFire       func()
 	creatorBudget   *CreatorBudget
 	stats           *BuildStatistics
 	cancel          context.CancelFunc
@@ -269,6 +275,14 @@ type BuildManager struct {
 	// +checklocks:mu
 	deadlineArmed     bool
 	deadlineActiveGen atomic.Uint64
+	// +checklocks:mu
+	retryTimer *time.Timer
+	// +checklocks:mu
+	retryCancel func()
+	// +checklocks:mu
+	retryGen uint64
+	// +checklocks:mu
+	retryArmed bool
 	// +checklocks:mu
 	creators map[*creatorAttempt]struct{}
 	// +checklocks:mu
@@ -576,6 +590,7 @@ func NewBuildManager(config BuildManagerConfig) (*BuildManager, error) {
 		dropRejectedTransit: config.DropRejectedTransit,
 	}
 	manager.deadlineFire = manager.handleDeadlineTimer
+	manager.retryFire = manager.handleRetryTimer
 	if len(config.LegacyPrivate) != 0 {
 		copy(manager.legacyPrivate[:], config.LegacyPrivate)
 		manager.legacyEnabled = true
@@ -603,10 +618,10 @@ func (m *BuildManager) ReleaseSensitive() {
 		m.cancel()
 	}
 	m.lifecycleMu.Lock()
-	defer m.lifecycleMu.Unlock()
 	m.mu.Lock()
 	if m.released {
 		m.mu.Unlock()
+		m.lifecycleMu.Unlock()
 		return
 	}
 	m.released = true
@@ -618,6 +633,13 @@ func (m *BuildManager) ReleaseSensitive() {
 	m.deadlineAt = 0
 	m.deadlineGen++
 	m.deadlineActiveGen.Store(m.deadlineGen)
+	if m.retryTimer != nil {
+		m.retryTimer.Stop()
+		m.retryTimer = nil
+	}
+	retryCancel := m.retryCancel
+	m.retryCancel = nil
+	m.retryArmed = false
 	for attempt := range m.creators {
 		m.finishCreatorLocked(attempt)
 	}
@@ -661,6 +683,10 @@ func (m *BuildManager) ReleaseSensitive() {
 	m.legacyEnabled = false
 	m.random = nil
 	m.mu.Unlock()
+	m.lifecycleMu.Unlock()
+	if retryCancel != nil {
+		retryCancel()
+	}
 }
 
 func (m *BuildManager) clearRecentCreatorBuild(recent recentCreatorBuild) {
@@ -2192,7 +2218,9 @@ func (m *BuildManager) finishExpiredBuilds(expiredOutbound, expiredInbound, expi
 		}
 	}
 	if expiredCount != 0 {
-		m.scheduleBuildRetry()
+		if m.ctx == nil || m.ctx.Err() == nil {
+			m.notifyBuildEvent()
+		}
 	}
 	return expiredCount
 }
@@ -2779,7 +2807,62 @@ func (m *BuildManager) earliestDeadlineLocked() (uint64, bool) {
 	return earliest, found
 }
 
+// +checklocksexclude:m.mu
 func (m *BuildManager) scheduleBuildRetry() {
+	if m == nil || m.onBuildEvent == nil {
+		return
+	}
+	if m.ctx != nil && m.ctx.Err() != nil {
+		return
+	}
+	m.mu.Lock()
+	if m.released || m.retryArmed {
+		m.mu.Unlock()
+		return
+	}
+	m.retryArmed = true
+	m.retryGen++
+	gen := m.retryGen
+	if m.schedule != nil {
+		schedule := m.schedule
+		fire := m.retryFire
+		m.mu.Unlock()
+		cancel := schedule(buildSendRetryDelay, fire)
+		m.mu.Lock()
+		if m.released || !m.retryArmed || m.retryGen != gen {
+			m.mu.Unlock()
+			if cancel != nil {
+				cancel()
+			}
+			return
+		}
+		m.retryCancel = cancel
+		m.mu.Unlock()
+		return
+	}
+	if m.retryTimer == nil {
+		m.retryTimer = time.AfterFunc(buildSendRetryDelay, m.retryFire)
+	} else {
+		m.retryTimer.Reset(buildSendRetryDelay)
+	}
+	m.mu.Unlock()
+}
+
+// +checklocksexclude:m.lifecycleMu
+// +checklocksexclude:m.mu
+func (m *BuildManager) handleRetryTimer() {
+	m.lifecycleMu.RLock()
+	defer m.lifecycleMu.RUnlock()
+	m.mu.Lock()
+	if m.released {
+		m.retryArmed = false
+		m.retryCancel = nil
+		m.mu.Unlock()
+		return
+	}
+	m.retryArmed = false
+	m.retryCancel = nil
+	m.mu.Unlock()
 	if m.ctx == nil || m.ctx.Err() == nil {
 		m.notifyBuildEvent()
 	}

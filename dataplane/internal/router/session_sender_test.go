@@ -3,6 +3,7 @@ package router
 import (
 	"context"
 	"errors"
+	"net"
 	"net/netip"
 	"sync"
 	"sync/atomic"
@@ -10,7 +11,9 @@ import (
 	"testing/synctest"
 	"time"
 
+	dataplanentcp2 "gosuda.org/ivnp/dataplane/internal/transport/ntcp2"
 	"gosuda.org/ivnp/foundation"
+	"gosuda.org/ivnp/observability"
 )
 
 type blockedTransportPeers struct {
@@ -220,4 +223,169 @@ func TestPreparedSSU2SenderCannotUseRetiredSession(t *testing.T) {
 			t.Fatalf("retired session reacquired: %v", err)
 		}
 	})
+}
+
+type failWriteNTCP2Conn struct {
+	net.Conn
+	writeErr error
+	closed   chan struct{}
+	once     sync.Once
+}
+
+func (c *failWriteNTCP2Conn) Write([]byte) (int, error) {
+	return 0, c.writeErr
+}
+
+func (c *failWriteNTCP2Conn) Read([]byte) (int, error) {
+	<-c.closed
+	return 0, net.ErrClosed
+}
+
+func (c *failWriteNTCP2Conn) Close() error {
+	c.once.Do(func() { close(c.closed) })
+	return nil
+}
+
+func TestNTCP2SendRetiresBrokenSessionOnWriteError(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var key [32]byte
+		var sipIV [8]byte
+		sendDir, err := dataplanentcp2.NewDirection(key[:], key[:16], sipIV[:])
+		if err != nil {
+			t.Fatal(err)
+		}
+		recvDir, err := dataplanentcp2.NewDirection(key[:], key[:16], sipIV[:])
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeErr := errors.New("connection reset by peer")
+		fakeConn := &failWriteNTCP2Conn{writeErr: writeErr, closed: make(chan struct{})}
+		session := dataplanentcp2.NewSession(fakeConn, sendDir, recvDir)
+		t.Cleanup(func() { _ = session.Close() })
+
+		metrics := observability.NewRegistry()
+		ntcp := newConfiguredNTCP2Manager(t, new(blockedTransportPeers))
+		peer := foundation.Hash{0x42}
+		ntcp.mu.Lock()
+		ntcp.started = true
+		ntcp.ctx = t.Context()
+		ntcp.metrics = metrics
+		ntcp.sessions[peer] = session
+		ntcp.activeSessions.Store(1)
+		ntcp.mu.Unlock()
+
+		sender, err := ntcp.PreparedSession(peer)
+		if err != nil {
+			t.Fatalf("PreparedSession: %v", err)
+		}
+
+		// Pre-write context cancellation must leave the healthy session installed.
+		canceledCtx, cancel := context.WithCancel(t.Context())
+		cancel()
+		if err := sender.Send(canceledCtx, managerHotPathMessage()); !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled send = %v, want context.Canceled", err)
+		}
+		if _, err := ntcp.PreparedSession(peer); err != nil {
+			t.Fatalf("session evicted on pre-write cancel: %v", err)
+		}
+
+		// Pre-write I2NP validation error (oversized payload) must also preserve the healthy session.
+		oversized := managerHotPathMessage()
+		oversized.Payload = make([]byte, foundation.I2NPI2PDMaxPayload+1)
+		if err := sender.Send(t.Context(), oversized); !errors.Is(err, foundation.I2NPErrPayloadTooLarge) {
+			t.Fatalf("oversized send = %v, want foundation.I2NPErrPayloadTooLarge", err)
+		}
+		if _, err := ntcp.PreparedSession(peer); err != nil {
+			t.Fatalf("session evicted on pre-write oversized payload: %v", err)
+		}
+
+		// Real transport write error must retire and close the session immediately.
+		if err := sender.Send(t.Context(), managerHotPathMessage()); !errors.Is(err, writeErr) {
+			t.Fatalf("broken write send = %v, want %v", err, writeErr)
+		}
+		if _, err := ntcp.PreparedSession(peer); !errors.Is(err, ErrSessionUnavailable) {
+			t.Fatalf("PreparedSession after write failure = %v, want ErrSessionUnavailable", err)
+		}
+		select {
+		case <-fakeConn.closed:
+		default:
+			t.Fatal("underlying NTCP2 conn was not closed after write failure")
+		}
+		if got := metrics.Snapshot().Transport.Disconnections; got != 1 {
+			t.Fatalf("transport disconnections = %d, want 1", got)
+		}
+		// Calling retireSession again (as readSession's defer does) must not double-count.
+		ntcp.retireSession(peer, session, net.ErrClosed)
+		if got := metrics.Snapshot().Transport.Disconnections; got != 1 {
+			t.Fatalf("transport disconnections after duplicate retire = %d, want 1", got)
+		}
+
+		// In-flight write cancellation closes the NTCP2 session to protect nonce sync
+		// and must immediately evict it from NTCP2Manager.sessions.
+		sendDir2, err := dataplanentcp2.NewDirection(key[:], key[:16], sipIV[:])
+		if err != nil {
+			t.Fatal(err)
+		}
+		recvDir2, err := dataplanentcp2.NewDirection(key[:], key[:16], sipIV[:])
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeEntered := make(chan struct{})
+		blockingConn := &blockingWriteNTCP2Conn{
+			entered: writeEntered,
+			closed:  make(chan struct{}),
+		}
+		session2 := dataplanentcp2.NewSession(blockingConn, sendDir2, recvDir2)
+		t.Cleanup(func() { _ = session2.Close() })
+		peer2 := foundation.Hash{0x43}
+		ntcp.mu.Lock()
+		ntcp.sessions[peer2] = session2
+		ntcp.activeSessions.Store(1)
+		ntcp.mu.Unlock()
+
+		sender2, err := ntcp.PreparedSession(peer2)
+		if err != nil {
+			t.Fatalf("PreparedSession(peer2): %v", err)
+		}
+		inFlightCtx, cancelInFlight := context.WithCancel(t.Context())
+		sendDone := make(chan error, 1)
+		go func() {
+			sendDone <- sender2.Send(inFlightCtx, managerHotPathMessage())
+		}()
+		<-writeEntered
+		cancelInFlight()
+		if err := <-sendDone; !errors.Is(err, context.Canceled) {
+			t.Fatalf("in-flight cancel send = %v, want context.Canceled", err)
+		}
+		if !session2.Closed() {
+			t.Fatal("session2 not marked closed after in-flight cancel")
+		}
+		if _, err := ntcp.PreparedSession(peer2); !errors.Is(err, ErrSessionUnavailable) {
+			t.Fatalf("PreparedSession(peer2) after in-flight cancel = %v, want ErrSessionUnavailable", err)
+		}
+	})
+}
+
+type blockingWriteNTCP2Conn struct {
+	net.Conn
+	entered   chan struct{}
+	enterOnce sync.Once
+	closed    chan struct{}
+	closeOnce sync.Once
+}
+
+func (c *blockingWriteNTCP2Conn) Write([]byte) (int, error) {
+	c.enterOnce.Do(func() { close(c.entered) })
+	<-c.closed
+	return 0, net.ErrClosed
+}
+
+func (c *blockingWriteNTCP2Conn) Read([]byte) (int, error) {
+	<-c.closed
+	return 0, net.ErrClosed
+}
+
+func (c *blockingWriteNTCP2Conn) Close() error {
+	c.closeOnce.Do(func() { close(c.closed) })
+	return nil
 }
