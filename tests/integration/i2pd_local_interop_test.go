@@ -354,10 +354,6 @@ func TestLocalI2PDInterop(t *testing.T) {
 	})
 
 	t.Run("ecies_mlkem768_and_type5_ls2_interop", func(t *testing.T) {
-		samServer, supported := startI2PDSAMEchoServerWithEncType(t, ctx, samAddr, "ivnp-local-interop-pq", "6,5,4")
-		if !supported {
-			t.Skip("local i2pd build does not advertise ML-KEM SAM encType 6,5,4")
-		}
 		destCtx, destCancel := context.WithTimeout(ctx, 60*time.Second)
 		defer destCancel()
 		dest, err := router.NewDestination(destCtx, ivnp.DefaultDestinationConfig(ivnp.WithHops(1, 1)))
@@ -369,6 +365,28 @@ func TestLocalI2PDInterop(t *testing.T) {
 				t.Errorf("close IVNP destination: %v", closeErr)
 			}
 		}()
+
+		samServer, supported := startI2PDSAMEchoServerWithEncType(t, ctx, samAddr, "ivnp-local-interop-pq", "6,5,4")
+		if !supported {
+			t.Skip("local i2pd build does not advertise ML-KEM SAM encType 6,5,4")
+		}
+
+		// Verify i2pd's published LeaseSet2 actually contains CryptoMLKEM768X25519
+		// rather than silently ignoring type 6 and publishing X25519-only.
+		probePeer := startDirectNTCP2Peer(t, ctx, localIP, netID, i2pdRI)
+		probeCtx, probeCancel := context.WithTimeout(ctx, 25*time.Second)
+		defer probeCancel()
+		if err := probePeer.ntcp2.EnsureSession(probeCtx, i2pdHash); err != nil {
+			t.Fatalf("establish NTCP2 session to inspect i2pd PQ LeaseSet2: %v", err)
+		}
+		ls2Reply := lookupI2PDDatabaseStore(t, probeCtx, probePeer.ntcp2.Send, probePeer.received, i2pdHash, samServer.hash, controlplane.NetworkDatabaseLeaseSetLookup, probePeer.local.Hash(), foundation.I2NPStoreLeaseSet2, 0x6001)
+		samLS2, err := foundation.NetworkDatabaseParseLeaseSet2(ls2Reply.Data)
+		if err != nil {
+			t.Fatalf("parse i2pd SAM PQ LeaseSet2: %v", err)
+		}
+		if _, err := samLS2.SelectEncryptionKey(foundation.CryptoMLKEM768X25519); err != nil {
+			t.Skipf("local i2pd published LeaseSet2 without CryptoMLKEM768X25519 (keys=%d): %v", samLS2.KeyCount(), err)
+		}
 
 		const payloadLen = 16 << 10
 		payload := make([]byte, payloadLen)

@@ -1068,15 +1068,8 @@ func (m *RatchetManager) prepareExistingEncryptLocked(dstLen int, s *session, pa
 	if s.expires < now || s.outbound == nil || s.outbound.expires < now || s.inbound == nil || s.inbound.expires < now {
 		return existingEncryptPlan{}, ErrRatchetExpired
 	}
-	if options.RequestDH && !s.forwardDHSending() {
-		if err := s.beginForwardDH(); err != nil {
-			if s.terminated {
-				m.hasTerminated = true
-			}
-			return existingEncryptPlan{}, err
-		}
-	}
-	hasForward := s.forwardDHSending()
+	willBeginForward := options.RequestDH && !s.forwardDHSending()
+	hasForward := s.forwardDHSending() || willBeginForward
 	hasReverse := s.reverseDHSending()
 	blocksLen := payloadLen
 	if len(options.ACKs) != 0 {
@@ -1088,8 +1081,14 @@ func (m *RatchetManager) prepareExistingEncryptLocked(dstLen int, s *session, pa
 	if options.Terminate {
 		blocksLen += 4
 	}
-	if hasForward {
+	if s.forwardDHSending() {
 		blocksLen += s.dh.forward.pending.size()
+	} else if willBeginForward {
+		if s.outbound.id == 0 || s.outbound.id&1 != 0 {
+			blocksLen += ratchetNextKeyBlockLen
+		} else {
+			blocksLen += 6
+		}
 	}
 	if hasReverse {
 		blocksLen += s.dh.reverse.pending.size()
@@ -1099,6 +1098,14 @@ func (m *RatchetManager) prepareExistingEncryptLocked(dstLen int, s *session, pa
 	}
 	if dstLen < ratchetTagLen+blocksLen+cryptography.ChaChaTagSize {
 		return existingEncryptPlan{}, cryptography.ErrDestination
+	}
+	if willBeginForward {
+		if err := s.beginForwardDH(); err != nil {
+			if s.terminated {
+				m.hasTerminated = true
+			}
+			return existingEncryptPlan{}, err
+		}
 	}
 	entry, err := s.outbound.deriveEntry()
 	if err != nil {

@@ -160,7 +160,7 @@ func (s *PreparedRouteSender) validateRoute(route PreparedRoute) error {
 	if !supportedKey {
 		return ErrUnsupportedEncryption
 	}
-	length, ok := route.KeyType.PublicKeyLen()
+	length, ok := route.KeyType.LeaseSetPublicKeyLen()
 	if !ok || len(route.KeyData) != length {
 		return ErrUnsupportedEncryption
 	}

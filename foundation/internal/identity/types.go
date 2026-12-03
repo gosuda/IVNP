@@ -188,9 +188,8 @@ const (
 )
 
 // PublicKeyLen returns the expected byte length for an encryption public key
-// in KeysAndCert structures. Proposal 169 forbids ML-KEM types in KeysAndCert
-// identities, while type 5 (MLKEM512_X25519) is handled exclusively by
-// LeaseSetPublicKeyLen for remote LeaseSet2 parsing.
+// in KeysAndCert structures. Proposal 169 forbids ML-KEM types (5, 6, 7) in
+// KeysAndCert identities; LeaseSet2 encryption keys use LeaseSetPublicKeyLen.
 func (t CryptoKeyType) PublicKeyLen() (int, bool) {
 	switch t {
 	case CryptoElGamal:
@@ -201,7 +200,7 @@ func (t CryptoKeyType) PublicKeyLen() (int, bool) {
 		return 96, true
 	case CryptoP521:
 		return 132, true
-	case CryptoX25519, CryptoMLKEM768X25519, CryptoMLKEM1024X25519:
+	case CryptoX25519:
 		return 32, true
 	default:
 		return 0, false
@@ -209,12 +208,15 @@ func (t CryptoKeyType) PublicKeyLen() (int, bool) {
 }
 
 // LeaseSetPublicKeyLen returns the expected byte length for a LeaseSet2
-// encryption public key of type t, including Proposal 169 MLKEM512_X25519 (5).
+// encryption public key of type t, including Proposal 169 ML-KEM hybrid types
+// (5, 6, and 7).
 func (t CryptoKeyType) LeaseSetPublicKeyLen() (int, bool) {
-	if t == CryptoMLKEM512X25519 {
+	switch t {
+	case CryptoMLKEM512X25519, CryptoMLKEM768X25519, CryptoMLKEM1024X25519:
 		return 32, true
+	default:
+		return t.PublicKeyLen()
 	}
-	return t.PublicKeyLen()
 }
 
 // Identity represents a parsed RouterIdentity or Destination wire structure.

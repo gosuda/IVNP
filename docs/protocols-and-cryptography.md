@@ -83,8 +83,8 @@ IVNP implements I2P's post-quantum hybrid LeaseSet2 encryption types using FIPS-
 | `3` | `CryptoP521` | `132` | `132` | ECDH P-521 |
 | `4` | `CryptoX25519` | `32` | `32` | X25519 |
 | `5` | `CryptoMLKEM512X25519` | Rejected | `32` | X25519 + ML-KEM-512 hybrid (parsed in remote `LeaseSet2` only; rejected in `KeysAndCert` and local publishing) |
-| `6` | `CryptoMLKEM768X25519` | `32` | `32` | X25519 + ML-KEM-768 hybrid (ephemeral ML-KEM key `e1` is sent in `NewSession`) |
-| `7` | `CryptoMLKEM1024X25519` | `32` | `32` | X25519 + ML-KEM-1024 hybrid (ephemeral ML-KEM key `e1` is sent in `NewSession`) |
+| `6` | `CryptoMLKEM768X25519` | Rejected | `32` | X25519 + ML-KEM-768 hybrid (ephemeral ML-KEM key `e1` is sent in `NewSession`; rejected in `KeysAndCert`) |
+| `7` | `CryptoMLKEM1024X25519` | Rejected | `32` | X25519 + ML-KEM-1024 hybrid (ephemeral ML-KEM key `e1` is sent in `NewSession`; rejected in `KeysAndCert`) |
 
 ### 2.2 `Identity` (`KeysAndCert`) 384-Byte Inline Alignment
 

@@ -407,8 +407,8 @@ func (m *RatchetManager) TryEncryptExisting(dst, plain []byte, peer foundation.H
 	if m.closed.Load() {
 		return nil, ErrRatchetClosed
 	}
-	if shard, ok := m.locateOtherPeerLocked(peer, primary); ok {
-		return shard.TryEncryptExisting(dst, plain, peer, payload, now)
+	if index, ok := m.locatePeerLocked(peer); ok {
+		return m.shards[index].TryEncryptExisting(dst, plain, peer, payload, now)
 	}
 	return nil, err
 }

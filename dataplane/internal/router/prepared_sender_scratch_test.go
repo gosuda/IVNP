@@ -625,6 +625,20 @@ func TestPreparedSenderOversizedRepliableRequiresExistingSessionForLS2(t *testin
 	if err := f.send(t, dataplanestreamingtunnel.ProtocolStreaming, oversized); !errors.Is(err, foundation.I2NPErrPayloadTooLarge) {
 		t.Fatalf("cold oversized repliable send = %v, want I2NPErrPayloadTooLarge", err)
 	}
+	// forceBundle (Datagram1) must also reject without leaking a pending NewSession.
+	if err := f.send(t, dataplanedatagram.ProtocolDatagram1, oversized); !errors.Is(err, foundation.I2NPErrPayloadTooLarge) {
+		t.Fatalf("cold oversized forceBundle send = %v, want I2NPErrPayloadTooLarge", err)
+	}
+	if pending := f.sender.ratchet.Stats().Pending; pending != 0 {
+		t.Fatalf("oversized cold sends leaked %d pending ratchet sessions", pending)
+	}
+	// Boundary payloads just below the raw frame cap must return
+	// I2NPErrPayloadTooLarge rather than ecies.ErrRatchet.
+	for _, proto := range []uint8{dataplanedatagram.ProtocolRaw, dataplanedatagram.ProtocolDatagram1, dataplanestreamingtunnel.ProtocolStreaming} {
+		if err := f.send(t, proto, foundation.I2NPI2PDMaxPayload-50); !errors.Is(err, foundation.I2NPErrPayloadTooLarge) {
+			t.Fatalf("boundary oversized proto=%d err = %v, want I2NPErrPayloadTooLarge", proto, err)
+		}
+	}
 }
 
 func TestPreparedSenderZeroIdleScratch(t *testing.T) {

@@ -123,6 +123,9 @@ func New(cfg Config) (*Network, error) {
 				return nil, ErrAddress
 			}
 			if strings.EqualFold(key, "i2cp.leaseSetEncType") {
+				if hasOptionEncType {
+					return nil, ErrAddress
+				}
 				hasOptionEncType = true
 			}
 			cloned[key] = value

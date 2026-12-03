@@ -272,6 +272,7 @@ func (s *StreamingTunnelSender) resolveDirectFallbackSnapshot(ctx context.Contex
 		return resolvedLeaseSet2Snapshot{}, false, err
 	}
 	var unboundKeyData [32]byte
+	defer clear(unboundKeyData[:])
 	hasUnboundX25519 := false
 	if key.Type != foundation.CryptoX25519 {
 		if xKey, xErr := set2.SelectEncryptionKey(foundation.CryptoX25519); xErr == nil && len(xKey.Data) == 32 {
@@ -523,6 +524,7 @@ func (s *StreamingTunnelSender) prepareDirectFallbackOnce(
 		return dataplane.StreamingTunnelDirectFallbackPlan{}, false, err
 	}
 	primaryReceipt, err := s.execution.InstallProbeRoute(primaryRoute)
+	clear(primaryRoute.UnboundKeyData[:])
 	if err != nil {
 		return dataplane.StreamingTunnelDirectFallbackPlan{}, errors.Is(err, dataplane.RouterErrRouteGeneration), err
 	}
@@ -564,6 +566,7 @@ func (s *StreamingTunnelSender) installRelayedProbe(
 		return nil, false, err
 	}
 	receipt, err := s.execution.InstallProbeRoute(route)
+	clear(route.UnboundKeyData[:])
 	if err != nil {
 		return nil, errors.Is(err, dataplane.RouterErrRouteGeneration), err
 	}
@@ -648,7 +651,9 @@ func (s *StreamingTunnelSender) tryPrepareConnectedDirectReply(ctx context.Conte
 	if err != nil {
 		return nil, false
 	}
-	if err := s.execution.InstallRoute(route); err != nil {
+	err = s.execution.InstallRoute(route)
+	clear(route.UnboundKeyData[:])
+	if err != nil {
 		return nil, false
 	}
 	s.notifyPreparedRoute(remote)

@@ -860,10 +860,7 @@ func ratchetReplyTarget(cloves []dataplanegarlic.Clove, observed foundation.Hash
 		if err != nil || set.Hash() != store.Key {
 			continue
 		}
-		valid, verifyErr := set.Verify()
-		if verifyErr != nil || !valid {
-			continue
-		}
+		matched := false
 		keys := set.Keys()
 		for {
 			key, ok, keyErr := keys.Next()
@@ -874,9 +871,18 @@ func ratchetReplyTarget(cloves []dataplanegarlic.Clove, observed foundation.Hash
 				continue
 			}
 			if foundation.Sum(key.Data) == observed {
-				return store.Key, nil
+				matched = true
+				break
 			}
 		}
+		if !matched {
+			continue
+		}
+		valid, verifyErr := set.Verify()
+		if verifyErr != nil || !valid {
+			continue
+		}
+		return store.Key, nil
 	}
 	return foundation.Hash{}, ErrGarlicPacket
 }

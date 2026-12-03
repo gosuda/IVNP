@@ -326,6 +326,14 @@ func TestNetworkLeaseSetEncTypesValidation(t *testing.T) {
 	}); !errors.Is(err, ErrAddress) {
 		t.Fatalf("conflicting LeaseSetEncTypes and SessionOptions error = %v, want ErrAddress", err)
 	}
+	if _, err := New(Config{
+		SessionOptions: map[string]string{
+			"i2cp.leaseSetEncType": "6,4",
+			"I2CP.LEASESETENCTYPE": "4",
+		},
+	}); !errors.Is(err, ErrAddress) {
+		t.Fatalf("duplicate case-variant SessionOptions encType error = %v, want ErrAddress", err)
+	}
 	types := []foundation.CryptoKeyType{foundation.CryptoMLKEM768X25519, foundation.CryptoX25519}
 	network, err := New(Config{LeaseSetEncTypes: types})
 	if err != nil {

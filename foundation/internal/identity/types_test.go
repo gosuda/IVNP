@@ -75,16 +75,21 @@ func TestParseIdentityRejectsBadKeyCertificateLength(t *testing.T) {
 }
 
 func TestParseIdentityRejectsRemovedCryptoType5(t *testing.T) {
-	if _, ok := CryptoKeyType(5).PublicKeyLen(); ok {
-		t.Fatal("removed crypto type 5 has a public-key length")
-	}
-	wire := make([]byte, IdentityBaseLength+7)
-	wire[384] = byte(CertificateKey)
-	wire[385], wire[386] = 0, 4
-	wire[387], wire[388] = 0, byte(SigningEdDSASHA512Ed25519)
-	wire[389], wire[390] = 0, 5
-	if _, _, err := ParseIdentity(wire); !errors.Is(err, ErrUnknownKeyType) {
-		t.Fatalf("ParseIdentity(type 5) error = %v, want ErrUnknownKeyType", err)
+	for _, kt := range []CryptoKeyType{CryptoMLKEM512X25519, CryptoMLKEM768X25519, CryptoMLKEM1024X25519} {
+		if _, ok := kt.PublicKeyLen(); ok {
+			t.Fatalf("ML-KEM crypto type %d has a KeysAndCert public-key length", kt)
+		}
+		if n, ok := kt.LeaseSetPublicKeyLen(); !ok || n != 32 {
+			t.Fatalf("LeaseSetPublicKeyLen(%d) = (%d, %t), want (32, true)", kt, n, ok)
+		}
+		wire := make([]byte, IdentityBaseLength+7)
+		wire[384] = byte(CertificateKey)
+		wire[385], wire[386] = 0, 4
+		wire[387], wire[388] = 0, byte(SigningEdDSASHA512Ed25519)
+		wire[389], wire[390] = 0, byte(kt)
+		if _, _, err := ParseIdentity(wire); !errors.Is(err, ErrUnknownKeyType) {
+			t.Fatalf("ParseIdentity(type %d) error = %v, want ErrUnknownKeyType", kt, err)
+		}
 	}
 }
 
