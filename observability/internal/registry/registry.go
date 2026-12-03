@@ -127,10 +127,12 @@ type publicationMetrics struct {
 	attempts, sendFailures, timeouts        atomic.Uint64
 }
 type garlicMetrics struct {
-	newSessionSent, existingSessionSent, dhStepsSent             atomic.Uint64
-	_                                                            parallelism.CacheLinePad
-	newSessionReceived, existingSessionReceived, dhStepsReceived atomic.Uint64
-	tunnelClovesForwarded                                        atomic.Uint64
+	newSessionSent, existingSessionSent, dhStepsSent                                  atomic.Uint64
+	newSessionSentX25519, newSessionSentMLKEM768, newSessionSentMLKEM1024             atomic.Uint64
+	_                                                                                 parallelism.CacheLinePad
+	newSessionReceived, existingSessionReceived, dhStepsReceived                      atomic.Uint64
+	newSessionReceivedX25519, newSessionReceivedMLKEM768, newSessionReceivedMLKEM1024 atomic.Uint64
+	tunnelClovesForwarded                                                             atomic.Uint64
 }
 type ssu2Metrics struct {
 	vectorIOEnabled, kernelDropAccounting                                   atomic.Uint64
@@ -206,10 +208,12 @@ type PublicationSnapshot struct {
 }
 type SAMSnapshot struct{ UDPInvalid, UDPBackpressureRejections, ProtocolFailures uint64 }
 type GarlicSnapshot struct {
-	NewSessionSent, NewSessionReceived           uint64
-	ExistingSessionSent, ExistingSessionReceived uint64
-	DHStepsSent, DHStepsReceived                 uint64
-	TunnelClovesForwarded                        uint64
+	NewSessionSent, NewSessionReceived                                                uint64
+	NewSessionSentX25519, NewSessionSentMLKEM768, NewSessionSentMLKEM1024             uint64
+	NewSessionReceivedX25519, NewSessionReceivedMLKEM768, NewSessionReceivedMLKEM1024 uint64
+	ExistingSessionSent, ExistingSessionReceived                                      uint64
+	DHStepsSent, DHStepsReceived                                                      uint64
+	TunnelClovesForwarded                                                             uint64
 }
 type SSU2Snapshot struct {
 	VectorIOEnabled, KernelDropAccounting                                     uint64
@@ -415,11 +419,25 @@ func (r *Registry) Snapshot() Snapshot {
 		Bootstrap:   BootstrapSnapshot{s.bootstrap.stage.Load(), s.bootstrap.routerReachable.Load()},
 		Publication: PublicationSnapshot{s.publication.routerInfoSuccesses.Load(), s.publication.leaseSet2Successes.Load(), s.publication.attempts.Load(), s.publication.sendFailures.Load(), s.publication.timeouts.Load()},
 		SAM:         SAMSnapshot{s.sam.udpInvalid.Load(), s.sam.udpBackpressure.Load(), s.sam.protocolFailures.Load()},
-		Garlic:      GarlicSnapshot{s.garlic.newSessionSent.Load(), s.garlic.newSessionReceived.Load(), s.garlic.existingSessionSent.Load(), s.garlic.existingSessionReceived.Load(), s.garlic.dhStepsSent.Load(), s.garlic.dhStepsReceived.Load(), s.garlic.tunnelClovesForwarded.Load()},
-		SSU2:        SSU2Snapshot{s.ssu2.vectorIOEnabled.Load(), s.ssu2.kernelDropAccounting.Load(), s.ssu2.received.Load(), s.ssu2.enqueued.Load(), s.ssu2.processed.Load(), s.ssu2.receiveQueueDrops.Load(), s.ssu2.kernelDrops.Load(), s.ssu2.sendEnqueued.Load(), s.ssu2.sent.Load(), s.ssu2.sendFailed.Load(), s.ssu2.sendQueueDrops.Load(), s.ssu2.receiveMultiBatches.Load(), s.ssu2.sendMultiBatches.Load(), s.ssu2.ingressQueueDepth.Load(), s.ssu2.egressQueueDepth.Load(), s.ssu2.dispatchDrops.Load()},
-		Streaming:   StreamingSnapshot{s.streaming.packetsSent.Load(), s.streaming.packetsRetransmitted.Load(), s.streaming.rttSamples.Load(), s.streaming.rttMicrosEWMA.Load()},
-		Route:       RouteSnapshot{s.route.migrations.Load(), s.route.failovers.Load(), s.route.upgrades.Load()},
-		Process:     processSnapshot(s),
+		Garlic: GarlicSnapshot{
+			NewSessionSent:              s.garlic.newSessionSent.Load(),
+			NewSessionReceived:          s.garlic.newSessionReceived.Load(),
+			NewSessionSentX25519:        s.garlic.newSessionSentX25519.Load(),
+			NewSessionSentMLKEM768:      s.garlic.newSessionSentMLKEM768.Load(),
+			NewSessionSentMLKEM1024:     s.garlic.newSessionSentMLKEM1024.Load(),
+			NewSessionReceivedX25519:    s.garlic.newSessionReceivedX25519.Load(),
+			NewSessionReceivedMLKEM768:  s.garlic.newSessionReceivedMLKEM768.Load(),
+			NewSessionReceivedMLKEM1024: s.garlic.newSessionReceivedMLKEM1024.Load(),
+			ExistingSessionSent:         s.garlic.existingSessionSent.Load(),
+			ExistingSessionReceived:     s.garlic.existingSessionReceived.Load(),
+			DHStepsSent:                 s.garlic.dhStepsSent.Load(),
+			DHStepsReceived:             s.garlic.dhStepsReceived.Load(),
+			TunnelClovesForwarded:       s.garlic.tunnelClovesForwarded.Load(),
+		},
+		SSU2:      SSU2Snapshot{s.ssu2.vectorIOEnabled.Load(), s.ssu2.kernelDropAccounting.Load(), s.ssu2.received.Load(), s.ssu2.enqueued.Load(), s.ssu2.processed.Load(), s.ssu2.receiveQueueDrops.Load(), s.ssu2.kernelDrops.Load(), s.ssu2.sendEnqueued.Load(), s.ssu2.sent.Load(), s.ssu2.sendFailed.Load(), s.ssu2.sendQueueDrops.Load(), s.ssu2.receiveMultiBatches.Load(), s.ssu2.sendMultiBatches.Load(), s.ssu2.ingressQueueDepth.Load(), s.ssu2.egressQueueDepth.Load(), s.ssu2.dispatchDrops.Load()},
+		Streaming: StreamingSnapshot{s.streaming.packetsSent.Load(), s.streaming.packetsRetransmitted.Load(), s.streaming.rttSamples.Load(), s.streaming.rttMicrosEWMA.Load()},
+		Route:     RouteSnapshot{s.route.migrations.Load(), s.route.failovers.Load(), s.route.upgrades.Load()},
+		Process:   processSnapshot(s),
 	}
 }
 
@@ -778,9 +796,37 @@ func (r *Registry) IncGarlicECIESNewSessionSent() {
 		s.garlic.newSessionSent.Add(1)
 	}
 }
+func (r *Registry) IncGarlicECIESNewSessionSentByType(cryptoType uint16) {
+	s := r.metrics()
+	if s == nil {
+		return
+	}
+	switch cryptoType {
+	case 4:
+		s.garlic.newSessionSentX25519.Add(1)
+	case 6:
+		s.garlic.newSessionSentMLKEM768.Add(1)
+	case 7:
+		s.garlic.newSessionSentMLKEM1024.Add(1)
+	}
+}
 func (r *Registry) IncGarlicECIESNewSessionReceived() {
 	if s := r.metrics(); s != nil {
 		s.garlic.newSessionReceived.Add(1)
+	}
+}
+func (r *Registry) IncGarlicECIESNewSessionReceivedByType(cryptoType uint16) {
+	s := r.metrics()
+	if s == nil {
+		return
+	}
+	switch cryptoType {
+	case 4:
+		s.garlic.newSessionReceivedX25519.Add(1)
+	case 6:
+		s.garlic.newSessionReceivedMLKEM768.Add(1)
+	case 7:
+		s.garlic.newSessionReceivedMLKEM1024.Add(1)
 	}
 }
 func (r *Registry) IncGarlicECIESExistingSessionSent() {

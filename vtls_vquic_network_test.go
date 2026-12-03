@@ -600,6 +600,20 @@ func TestOfficialIVNP105DualHomedSharedPortAndHappyEyeballs(t *testing.T) {
 		if string(buf) != msg {
 			t.Fatalf("echo = %q, want %q", string(buf), msg)
 		}
+		snapA, err := routerA.Metrics(NetworkNameIVNP)
+		if err != nil {
+			t.Fatalf("routerA.Metrics: %v", err)
+		}
+		snapB, err := routerB.Metrics(NetworkNameIVNP)
+		if err != nil {
+			t.Fatalf("routerB.Metrics: %v", err)
+		}
+		if snapA.Garlic.NewSessionSentMLKEM768 == 0 || snapB.Garlic.NewSessionReceivedMLKEM768 == 0 {
+			t.Fatalf("expected ML-KEM-768 Garlic NewSession between default IVNP destinations: A=%+v B=%+v", snapA.Garlic, snapB.Garlic)
+		}
+		if snapA.Garlic.NewSessionSentX25519 != 0 || snapB.Garlic.NewSessionReceivedX25519 != 0 {
+			t.Fatalf("unexpected X25519 Garlic fallback between default IVNP destinations: A=%+v B=%+v", snapA.Garlic, snapB.Garlic)
+		}
 	})
 
 	// 3. Explicit dial to the EXACT SAME .b32.i2p address over secondary_net (netId 106) on the SAME port!
@@ -622,6 +636,20 @@ func TestOfficialIVNP105DualHomedSharedPortAndHappyEyeballs(t *testing.T) {
 		}
 		if string(buf) != msg {
 			t.Fatalf("echo = %q, want %q", string(buf), msg)
+		}
+		snapA, err := routerA.Metrics(secondaryName)
+		if err != nil {
+			t.Fatalf("routerA.Metrics(%s): %v", secondaryName, err)
+		}
+		snapB, err := routerB.Metrics(secondaryName)
+		if err != nil {
+			t.Fatalf("routerB.Metrics(%s): %v", secondaryName, err)
+		}
+		if snapA.Garlic.NewSessionSentMLKEM768 == 0 || snapB.Garlic.NewSessionReceivedMLKEM768 == 0 {
+			t.Fatalf("expected ML-KEM-768 Garlic NewSession on %s: A=%+v B=%+v", secondaryName, snapA.Garlic, snapB.Garlic)
+		}
+		if snapA.Garlic.NewSessionSentX25519 != 0 || snapB.Garlic.NewSessionReceivedX25519 != 0 {
+			t.Fatalf("unexpected X25519 Garlic fallback on %s: A=%+v B=%+v", secondaryName, snapA.Garlic, snapB.Garlic)
 		}
 	})
 }

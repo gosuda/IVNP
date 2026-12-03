@@ -13,8 +13,10 @@ End-to-end garlic sessions between destinations (and anonymous Noise-N garlic wr
 | LeaseSet2 Key Type | Suite Constant | Noise Protocol Name |
 | :--- | :--- | :--- |
 | `4` (`CryptoX25519`) | Standard ECIES | `Noise_IKelg2+hs2_25519_ChaChaPoly_SHA256` |
-| `6` (`CryptoMLKEM768X25519`) | PQ Hybrid 768 | `Noise_IKhfselg2+hs2_25519+MLKEM768_ChaChaPoly_SHA256` |
-| `7` (`CryptoMLKEM1024X25519`) | PQ Hybrid 1024 | `Noise_IKhfselg2+hs2_25519+MLKEM1024_ChaChaPoly_SHA256` |
+| `6` (`CryptoMLKEM768X25519`) | PQ Hybrid 768 | `Noise_IKhfselg2_25519+MLKEM768_ChaChaPoly_SHA256` |
+| `7` (`CryptoMLKEM1024X25519`) | PQ Hybrid 1024 | `Noise_IKhfselg2_25519+MLKEM1024_ChaChaPoly_SHA256` |
+
+Local destinations advertise `{CryptoMLKEM768X25519 (6), CryptoX25519 (4)}` by default in `LeaseSet2` (matching Proposal 169 anonymity-set conventions while maintaining legacy X25519 interoperability), accept inbound `NewSession` packets in `{6, 7, 4}` order, and select outbound keys in `{6, 7, 4}` priority. Callers may override per-destination keys via `DestinationPolicy.CryptoTypes` (ephemeral embedded destinations) or router-wide defaults via `[router] lease_set_enc_types`. Unbound one-way datagrams (`ProtocolRaw` / `!repliable`) continue using the remote `CryptoX25519` key when present because unbound messages receive no `NewSessionReply` ciphertext. Per-suite handshake telemetry is exported via `ivnp_garlic_ecies_new_session_{sent,received}_{x25519,mlkem768,mlkem1024}_total`.
 
 ### 1.2 Handshake Message Formats: New Session (NS) & New Session Reply (NSR)
 

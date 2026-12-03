@@ -451,3 +451,26 @@ func TestValidateDestinationTunnelsBuildPendingCapacity(t *testing.T) {
 		t.Fatalf("validate too high BuildPendingCapacity: want ErrPairedMaintenanceConfig, got %v", err)
 	}
 }
+
+func TestDestinationPolicyCryptoTypesValidationAndDurableRejection(t *testing.T) {
+	if err := (DestinationPolicy{CryptoTypes: []foundation.CryptoKeyType{foundation.CryptoMLKEM768X25519, foundation.CryptoX25519}}).Validate(); err != nil {
+		t.Fatalf("valid CryptoTypes rejected: %v", err)
+	}
+	for _, bad := range [][]foundation.CryptoKeyType{
+		{foundation.CryptoMLKEM512X25519},
+		{foundation.CryptoElGamal},
+		{foundation.CryptoX25519, foundation.CryptoX25519},
+		{foundation.CryptoMLKEM768X25519, foundation.CryptoMLKEM1024X25519, foundation.CryptoX25519, foundation.CryptoMLKEM512X25519},
+	} {
+		if err := (DestinationPolicy{CryptoTypes: bad}).Validate(); !errors.Is(err, ErrDestinationPolicy) {
+			t.Fatalf("DestinationPolicy(%v).Validate() = %v, want ErrDestinationPolicy", bad, err)
+		}
+	}
+	controller := &Controller{destinationFactory: new(destinationRuntimeFactory)}
+	if _, err := controller.CreateDestination(t.Context(), "durable", DestinationPolicy{
+		Kind:        DestinationPublicLS2,
+		CryptoTypes: []foundation.CryptoKeyType{foundation.CryptoX25519},
+	}); !errors.Is(err, ErrDestinationPolicy) {
+		t.Fatalf("durable CreateDestination(CryptoTypes) = %v, want ErrDestinationPolicy", err)
+	}
+}
