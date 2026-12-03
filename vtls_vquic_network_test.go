@@ -314,6 +314,14 @@ func TestDedicatedHeterogeneousProtocolSetsInteroperateEndToEnd(t *testing.T) {
 		t.Fatalf("routerA VTLS handshake metrics = (pq=%d, x25519=%d), want pq>0 x25519=0",
 			snapA.Transport.VTLSHandshakeX25519MLKEM768, snapA.Transport.VTLSHandshakeX25519)
 	}
+	snapB, err := routerB.Metrics(netName)
+	if err != nil {
+		t.Fatalf("routerB.Metrics: %v", err)
+	}
+	if snapB.Transport.VQUICHandshakeX25519MLKEM768 == 0 || snapB.Transport.VQUICHandshakeX25519 != 0 {
+		t.Fatalf("routerB VQUIC handshake metrics = (pq=%d, x25519=%d), want pq>0 x25519=0",
+			snapB.Transport.VQUICHandshakeX25519MLKEM768, snapB.Transport.VQUICHandshakeX25519)
+	}
 }
 
 func TestOfficialIVNP105DualHomedSharedPortAndHappyEyeballs(t *testing.T) {
@@ -431,8 +439,8 @@ func TestOfficialIVNP105DualHomedSharedPortAndHappyEyeballs(t *testing.T) {
 	if ivnpOpts["VTLS"]["pq"] != "1" {
 		t.Fatalf("official VTLS RouterAddress missing pq=1 option: %+v", ivnpOpts["VTLS"])
 	}
-	if ivnpOpts["VQUIC"]["pq"] != "" {
-		t.Fatalf("official VQUIC RouterAddress unexpectedly emitted pq=%q: %+v", ivnpOpts["VQUIC"]["pq"], ivnpOpts["VQUIC"])
+	if ivnpOpts["VQUIC"]["pq"] != "1" {
+		t.Fatalf("official VQUIC RouterAddress missing pq=1 option: %+v", ivnpOpts["VQUIC"])
 	}
 	if ivnpOpts["VTLS"]["sc"] != ivnpOpts["VQUIC"]["sc"] || ivnpOpts["VTLS"]["sb"] != ivnpOpts["VQUIC"]["sb"] {
 		t.Fatalf("official VTLS and VQUIC auto-pin diverged on same node: vtls=%+v vquic=%+v", ivnpOpts["VTLS"], ivnpOpts["VQUIC"])

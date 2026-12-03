@@ -58,10 +58,10 @@ func TestVQUICInitialRFC9001ComplianceAndFullHandshakeWithKeyPhase(t *testing.T)
 	}
 	// Public RFC 9001 Initial keys must reassemble ClientHello and show empty legacy_session_id (Section 8.4).
 	asm := NewInitialAssembler()
-	if res := asm.Push(clientInitials[0], now); res.Status != InitialAssemblyPending {
+	if res := asm.Push(netip.AddrPort{}, clientInitials[0], now); res.Status != InitialAssemblyPending {
 		t.Fatalf("InitialAssembler packet[0] status = %v, want Pending", res.Status)
 	}
-	res := asm.Push(clientInitials[1], now)
+	res := asm.Push(netip.AddrPort{}, clientInitials[1], now)
 	if res.Status != InitialAssemblyComplete {
 		t.Fatalf("InitialAssembler packet[1] status = %v, want Complete", res.Status)
 	}
@@ -73,7 +73,7 @@ func TestVQUICInitialRFC9001ComplianceAndFullHandshakeWithKeyPhase(t *testing.T)
 		t.Fatalf("QUIC ClientHello SNI=%q transportParams=%d", parsedCH.SNI, len(parsedCH.QUICTransportParams))
 	}
 
-	// Server accepts Client Initial flight and sends coalesced Initial + Handshake.
+	// Server accepts Client Initial flight and sends 2 MTU-safe X25519MLKEM768 datagrams.
 	replay := veil.NewReplayRing()
 	serverCfg := ServerConfig{
 		StaticPrivate:   serverStatic.Bytes(),
@@ -94,16 +94,27 @@ func TestVQUICInitialRFC9001ComplianceAndFullHandshakeWithKeyPhase(t *testing.T)
 	if sni != "fonts.gstatic.com" {
 		t.Fatalf("parsed SNI = %q, want fonts.gstatic.com", sni)
 	}
-
-	// Replaying the exact same Initial must trigger ErrFallbackProbe.
-	if _, _, _, replayErr := AcceptClientInitialPackets(clientInitials, serverCfg); !errors.Is(replayErr, ErrFallbackProbe) {
-		t.Fatalf("replayed Initial err = %v, want ErrFallbackProbe", replayErr)
+	if len(serverFlight) != 2 || len(serverFlight[0]) > 1232 || serverHS.NegotiatedGroup != veil.GroupX25519MLKEM768 {
+		t.Fatalf("serverFlight = (count=%d initLen=%d group=0x%04x), want (2, <=1232, X25519MLKEM768)",
+			len(serverFlight), len(serverFlight[0]), serverHS.NegotiatedGroup)
 	}
 
-	// Client validates coalesced server flight and produces Handshake(Finished) + 1-RTT(RouterInfo).
-	clientFin, clientSend1RTT, clientRecv1RTT, peerDCID, err := clientHS.ProcessServerFlight(serverFlight)
-	if err != nil {
-		t.Fatalf("ProcessServerFlight: %v", err)
+	// Replaying the exact same authenticated Initial must return veil.ErrReplayDetected.
+	if _, _, _, replayErr := AcceptClientInitialPackets(clientInitials, serverCfg); !errors.Is(replayErr, veil.ErrReplayDetected) {
+		t.Fatalf("replayed Initial err = %v, want veil.ErrReplayDetected", replayErr)
+	}
+
+	// Client validates 2-datagram server flight and produces Handshake(Finished) + 1-RTT(RouterInfo).
+	complete, clientFin, clientSend1RTT, clientRecv1RTT, peerDCID, err := clientHS.ConsumeServerFlightDatagram(serverFlight[0])
+	if err != nil || complete {
+		t.Fatalf("ConsumeServerFlightDatagram[0]: complete=%t err=%v", complete, err)
+	}
+	complete, clientFin, clientSend1RTT, clientRecv1RTT, peerDCID, err = clientHS.ConsumeServerFlightDatagram(serverFlight[1])
+	if err != nil || !complete {
+		t.Fatalf("ConsumeServerFlightDatagram[1]: complete=%t err=%v", complete, err)
+	}
+	if clientHS.NegotiatedGroup() != veil.GroupX25519MLKEM768 || clientHS.mlkemDK != nil {
+		t.Fatalf("post-handshake client state: group=0x%04x dkNil=%t", clientHS.NegotiatedGroup(), clientHS.mlkemDK == nil)
 	}
 	defer clientSend1RTT.Wipe()
 	defer clientRecv1RTT.Wipe()
@@ -312,7 +323,7 @@ func TestVQUICProbeClientInitialAndFallbackAntiAmplification(t *testing.T) {
 	asm := NewInitialAssembler()
 	var res InitialAssemblyResult
 	for _, p := range initPkts {
-		res = asm.Push(p, time.Now())
+		res = asm.Push(netip.AddrPort{}, p, time.Now())
 	}
 	if res.Status != InitialAssemblyComplete {
 		t.Fatalf("InitialAssembler status = %v, want Complete", res.Status)
@@ -586,7 +597,7 @@ func TestVQUICPacketBoundsCryptoOffsetAndWipeSafety(t *testing.T) {
 	defer serverHS.Server1RTT.Wipe()
 
 	clientHS.Wipe()
-	if clientHS.serverInit != nil || clientHS.eph != nil || clientHS.transcript != nil {
+	if clientHS.serverInit != nil || clientHS.eph != nil || clientHS.mlkemDK != nil || clientHS.clientHello != nil {
 		t.Fatal("ClientHandshakeState.Wipe retained references")
 	}
 	if _, _, _, _, err := clientHS.ProcessServerFlight(clientInits[0]); !errors.Is(err, ErrHandshake) {
@@ -770,6 +781,7 @@ func TestVQUICRejectsUnexpectedMLKEMServerHello(t *testing.T) {
 		NetworkID:          77,
 		SNI:                "fonts.gstatic.com",
 		LocalRouterInfo:    bytes.Repeat([]byte("C"), 128),
+		DisableHybridPQ:    true,
 		Clock:              func() time.Time { return now },
 	})
 	if err != nil {
@@ -796,5 +808,556 @@ func TestVQUICRejectsUnexpectedMLKEMServerHello(t *testing.T) {
 	}
 	if _, _, _, _, err := cliState.ProcessServerFlight(forgedInit); !errors.Is(err, ErrHandshake) {
 		t.Fatalf("ProcessServerFlight(unexpected 0x11ec) err = %v, want ErrHandshake", err)
+	}
+}
+
+func feedVQUICServerFlight(t *testing.T, cli *ClientHandshakeState, datagrams [][]byte) ([]byte, *PacketCipher, *PacketCipher, [ConnIDLen]byte) {
+	t.Helper()
+	for i, dg := range datagrams {
+		complete, fin, c1, s1, peerDCID, err := cli.ConsumeServerFlightDatagram(dg)
+		if err != nil {
+			t.Fatalf("ConsumeServerFlightDatagram[%d]: %v", i, err)
+		}
+		if complete {
+			return fin, c1, s1, peerDCID
+		}
+	}
+	t.Fatalf("server flight (%d datagrams) did not complete client handshake", len(datagrams))
+	return nil, nil, nil, [ConnIDLen]byte{}
+}
+
+func TestVQUICX25519MLKEM768CompatMatrixSpoofReorderAndSecurity(t *testing.T) {
+	serverStatic, err := veil.GenerateX25519Key()
+	if err != nil {
+		t.Fatal(err)
+	}
+	shortID, err := veil.ParseShortID("deadbeef0102")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(1_750_000_000, 0).UTC()
+	clock := func() time.Time { return now }
+	clientRI := bytes.Repeat([]byte("C"), 256)
+	serverRI := bytes.Repeat([]byte("S"), 256)
+	_, externalEK, err := veil.GenerateMLKEM768Key(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. 4-way compatibility matrix + custom SNI policy.
+	cases := []struct {
+		name            string
+		sni             string
+		allowedSNIs     []string
+		fallbackAddr    string
+		forceServerPQ   bool
+		disableCliPQ    bool
+		externalEK      []byte
+		wantGroup       uint16
+		wantFlightCount int
+	}{
+		{
+			name:            "NewC_to_NewS_PQ_SNI",
+			sni:             "fonts.gstatic.com",
+			allowedSNIs:     []string{"fonts.gstatic.com"},
+			wantGroup:       veil.GroupX25519MLKEM768,
+			wantFlightCount: 2,
+		},
+		{
+			name:            "NewC_to_NewS_nonPQ_SNI_quad9",
+			sni:             "dns.quad9.net",
+			allowedSNIs:     []string{"dns.quad9.net"},
+			wantGroup:       veil.GroupX25519,
+			wantFlightCount: 1,
+		},
+		{
+			name:            "LegacyC_DisableHybridPQ_to_NewS",
+			sni:             "fonts.gstatic.com",
+			allowedSNIs:     []string{"fonts.gstatic.com"},
+			disableCliPQ:    true,
+			wantGroup:       veil.GroupX25519,
+			wantFlightCount: 1,
+		},
+		{
+			name:            "ExternalEKOverride_omits_PQ_flag",
+			sni:             "fonts.gstatic.com",
+			allowedSNIs:     []string{"fonts.gstatic.com"},
+			externalEK:      externalEK,
+			wantGroup:       veil.GroupX25519,
+			wantFlightCount: 1,
+		},
+		{
+			name:            "CustomSNI_external_defaults_X25519",
+			sni:             "custom-h3.example",
+			allowedSNIs:     []string{"custom-h3.example"},
+			fallbackAddr:    "203.0.113.10:443",
+			wantGroup:       veil.GroupX25519,
+			wantFlightCount: 1,
+		},
+		{
+			name:            "CustomSNI_loopback_uses_PQ",
+			sni:             "custom-h3.example",
+			allowedSNIs:     []string{"custom-h3.example"},
+			fallbackAddr:    "127.0.0.1:443",
+			wantGroup:       veil.GroupX25519MLKEM768,
+			wantFlightCount: 2,
+		},
+		{
+			name:            "CustomSNI_external_ForceServerPQ",
+			sni:             "custom-h3.example",
+			allowedSNIs:     []string{"custom-h3.example"},
+			fallbackAddr:    "203.0.113.10:443",
+			forceServerPQ:   true,
+			wantGroup:       veil.GroupX25519MLKEM768,
+			wantFlightCount: 2,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cliHS, initPkts, err := BuildClientInitial(ClientConfig{
+				ServerStaticPublic: serverStatic.PublicKey().Bytes(),
+				NetworkID:          77,
+				ShortID:            shortID,
+				SNI:                tc.sni,
+				LocalRouterInfo:    clientRI,
+				DisableHybridPQ:    tc.disableCliPQ,
+				KeyShareMLKEM768:   tc.externalEK,
+				Clock:              clock,
+			})
+			if err != nil {
+				t.Fatalf("BuildClientInitial: %v", err)
+			}
+			defer cliHS.Wipe()
+
+			srvHS, srvFlight, _, err := AcceptClientInitialPackets(initPkts, ServerConfig{
+				StaticPrivate:   serverStatic.Bytes(),
+				NetworkID:       77,
+				ShortID:         shortID,
+				AllowedSNIs:     tc.allowedSNIs,
+				FallbackAddr:    tc.fallbackAddr,
+				ForceServerPQ:   tc.forceServerPQ,
+				LocalRouterInfo: serverRI,
+				Replay:          veil.NewReplayRing(),
+				Clock:           clock,
+			})
+			if err != nil {
+				t.Fatalf("AcceptClientInitialPackets: %v", err)
+			}
+			defer srvHS.Wipe()
+			defer srvHS.Client1RTT.Wipe()
+			defer srvHS.Server1RTT.Wipe()
+
+			if len(srvFlight) != tc.wantFlightCount {
+				t.Fatalf("server flight datagram count = %d, want %d", len(srvFlight), tc.wantFlightCount)
+			}
+			if tc.wantFlightCount == 2 && len(srvFlight[0]) > 1232 {
+				t.Fatalf("PQ server Initial len = %d, want <= 1232 (IPv6 min MTU)", len(srvFlight[0]))
+			}
+			if srvHS.NegotiatedGroup != tc.wantGroup {
+				t.Fatalf("server NegotiatedGroup = 0x%04x, want 0x%04x", srvHS.NegotiatedGroup, tc.wantGroup)
+			}
+
+			cliFin, c1, s1, _ := feedVQUICServerFlight(t, cliHS, srvFlight)
+			defer c1.Wipe()
+			defer s1.Wipe()
+			if cliHS.NegotiatedGroup() != tc.wantGroup {
+				t.Fatalf("client NegotiatedGroup = 0x%04x, want 0x%04x", cliHS.NegotiatedGroup(), tc.wantGroup)
+			}
+			if _, gotRI, err := srvHS.ProcessClientFinished(cliFin); err != nil || !bytes.Equal(gotRI, clientRI) {
+				t.Fatalf("ProcessClientFinished: err=%v riMatch=%t", err, bytes.Equal(gotRI, clientRI))
+			}
+		})
+	}
+
+	// 2. Spoofed + reordered + duplicated 2-datagram PQ server flight must still complete cleanly.
+	t.Run("spoof_reorder_duplicate_resilience", func(t *testing.T) {
+		cliHS, initPkts, err := BuildClientInitial(ClientConfig{
+			ServerStaticPublic: serverStatic.PublicKey().Bytes(),
+			NetworkID:          77,
+			ShortID:            shortID,
+			SNI:                "fonts.gstatic.com",
+			LocalRouterInfo:    clientRI,
+			Clock:              clock,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cliHS.Wipe()
+		srvHS, srvFlight, _, err := AcceptClientInitialPackets(initPkts, ServerConfig{
+			StaticPrivate:   serverStatic.Bytes(),
+			NetworkID:       77,
+			ShortID:         shortID,
+			AllowedSNIs:     []string{"fonts.gstatic.com"},
+			LocalRouterInfo: serverRI,
+			Replay:          veil.NewReplayRing(),
+			Clock:           clock,
+		})
+		if err != nil || len(srvFlight) != 2 {
+			t.Fatalf("AcceptClientInitialPackets: len=%d err=%v", len(srvFlight), err)
+		}
+		defer srvHS.Wipe()
+		defer srvHS.Client1RTT.Wipe()
+		defer srvHS.Server1RTT.Wipe()
+
+		// Forge a spoofed Initial (wrong AEAD key) and spoofed Handshake with matching header shape.
+		spoofInit := append([]byte(nil), srvFlight[0]...)
+		spoofInit[len(spoofInit)-1] ^= 0xff
+		spoofHS := append([]byte(nil), srvFlight[1]...)
+		spoofHS[len(spoofHS)-1] ^= 0xff
+
+		// Feed: [spoofInit, spoofHS, realHS (reordered before realInit!), dupRealHS, realInit].
+		sequence := [][]byte{spoofInit, spoofHS, srvFlight[1], srvFlight[1], srvFlight[0]}
+		cliFin, c1, s1, _ := feedVQUICServerFlight(t, cliHS, sequence)
+		defer c1.Wipe()
+		defer s1.Wipe()
+		if cliHS.NegotiatedGroup() != veil.GroupX25519MLKEM768 || cliHS.mlkemDK != nil {
+			t.Fatalf("post-reorder client state: group=0x%04x dkNil=%t", cliHS.NegotiatedGroup(), cliHS.mlkemDK == nil)
+		}
+		if _, gotRI, err := srvHS.ProcessClientFinished(cliFin); err != nil || !bytes.Equal(gotRI, clientRI) {
+			t.Fatalf("ProcessClientFinished after reorder+spoof: err=%v", err)
+		}
+	})
+
+	// 3. 1-bit flip inside ML-KEM ciphertext breaks Handshake AEAD decryption (proves mlkemSS enters key schedule).
+	t.Run("MLKEM_ciphertext_1bit_flip_breaks_key_schedule", func(t *testing.T) {
+		cliHS, initPkts, err := BuildClientInitial(ClientConfig{
+			ServerStaticPublic: serverStatic.PublicKey().Bytes(),
+			NetworkID:          77,
+			ShortID:            shortID,
+			SNI:                "fonts.gstatic.com",
+			LocalRouterInfo:    clientRI,
+			Clock:              clock,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cliHS.Wipe()
+		srvHS, srvFlight, _, err := AcceptClientInitialPackets(initPkts, ServerConfig{
+			StaticPrivate:   serverStatic.Bytes(),
+			NetworkID:       77,
+			ShortID:         shortID,
+			AllowedSNIs:     []string{"fonts.gstatic.com"},
+			LocalRouterInfo: serverRI,
+			Replay:          veil.NewReplayRing(),
+			Clock:           clock,
+		})
+		if err != nil || len(srvFlight) != 2 {
+			t.Fatalf("AcceptClientInitialPackets: len=%d err=%v", len(srvFlight), err)
+		}
+		defer srvHS.Wipe()
+		defer srvHS.Client1RTT.Wipe()
+		defer srvHS.Server1RTT.Wipe()
+
+		// Open server Initial using public Initial cipher, flip 1 bit in ML-KEM CT, re-seal.
+		_, srvInit, err := DeriveInitialCiphers(cliHS.dcid[:])
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer srvInit.Wipe()
+		_, dcid, scid, pn, initPlain, _, err := OpenLongHeaderPacket(srvFlight[0], srvInit)
+		if err != nil {
+			t.Fatal(err)
+		}
+		shMsg, err := ExtractCryptoData(initPlain)
+		if err != nil {
+			t.Fatal(err)
+		}
+		parsedSH, err := veil.ParseServerHello(shMsg)
+		if err != nil || parsedSH.KeyShareGroup != veil.GroupX25519MLKEM768 {
+			t.Fatalf("unexpected ServerHello: group=0x%04x err=%v", parsedSH.KeyShareGroup, err)
+		}
+		tamperedSH := append([]byte(nil), shMsg...)
+		ctIdx := bytes.Index(tamperedSH, parsedSH.KeyShareMLKEM768CT[:32])
+		if ctIdx < 0 {
+			t.Fatal("failed to locate ML-KEM CT inside ServerHello")
+		}
+		tamperedSH[ctIdx] ^= 0x01
+		tamperedInit, err := BuildLongHeaderPacket(PacketTypeInitial, dcid, scid, nil, pn, AppendCryptoFrame(nil, 0, tamperedSH), srvInit, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		c0, _, _, _, _, e0 := cliHS.ConsumeServerFlightDatagram(tamperedInit)
+		c1, _, _, _, _, e1 := cliHS.ConsumeServerFlightDatagram(srvFlight[1])
+		if e0 != nil || e1 != nil || c0 || c1 {
+			t.Fatalf("tampered ML-KEM CT must not complete handshake: c0=%t e0=%v c1=%t e1=%v", c0, e0, c1, e1)
+		}
+	})
+
+	// 4. On-path MITM substituting an unbound server cert returns fatal veil.ErrServerBind.
+	t.Run("MITM_unbound_cert_returns_ErrServerBind", func(t *testing.T) {
+		mitmStatic, err := veil.GenerateX25519Key()
+		if err != nil {
+			t.Fatal(err)
+		}
+		cliHS, initPkts, err := BuildClientInitial(ClientConfig{
+			ServerStaticPublic: serverStatic.PublicKey().Bytes(),
+			NetworkID:          77,
+			ShortID:            shortID,
+			SNI:                "fonts.gstatic.com",
+			LocalRouterInfo:    clientRI,
+			Clock:              clock,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cliHS.Wipe()
+
+		// Assemble ClientHello and build a server flight with WRONG authKey (MITM lacks server_sk).
+		asm := NewInitialAssembler()
+		var res InitialAssemblyResult
+		for _, p := range initPkts {
+			res = asm.Push(netip.AddrPort{}, p, now)
+		}
+		var wrongAuthKey [32]byte
+		copy(wrongAuthKey[:], mitmStatic.PublicKey().Bytes())
+		_, srvInit, err := DeriveInitialCiphers(res.DCID[:])
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer srvInit.Wipe()
+		mitmClaims := veil.AuthClaims{Version: veil.ProtocolVersion, Flags: veil.AuthFlagFastPath | veil.AuthFlagHybridMLKEM768}
+		mitmHS, mitmFlight, _, err := buildServerFlight(
+			res.DCID[:], res.SCID[:res.SCIDLen], res.ClientHello, res.Parsed,
+			mitmClaims, veil.SNIServerPolicy{CustomSNIs: []string{"fonts.gstatic.com"}}, false,
+			wrongAuthKey, srvInit, serverRI, now,
+		)
+		if err != nil || len(mitmFlight) != 2 {
+			t.Fatalf("buildServerFlight(MITM): len=%d err=%v", len(mitmFlight), err)
+		}
+		defer mitmHS.Wipe()
+		defer mitmHS.Client1RTT.Wipe()
+		defer mitmHS.Server1RTT.Wipe()
+
+		if complete, _, _, _, _, err := cliHS.ConsumeServerFlightDatagram(mitmFlight[0]); err != nil || complete {
+			t.Fatalf("MITM Initial: complete=%t err=%v", complete, err)
+		}
+		if _, _, _, _, _, err := cliHS.ConsumeServerFlightDatagram(mitmFlight[1]); !errors.Is(err, veil.ErrServerBind) {
+			t.Fatalf("MITM Handshake err = %v, want veil.ErrServerBind", err)
+		}
+	})
+
+	// 5. Authenticated PQ client with invalid ML-KEM EK returns ErrHandshake (not ErrFallbackProbe).
+	t.Run("authenticated_PQ_client_invalid_mlkem_ek_no_fallback", func(t *testing.T) {
+		cliHS, initPkts, err := BuildClientInitial(ClientConfig{
+			ServerStaticPublic: serverStatic.PublicKey().Bytes(),
+			NetworkID:          77,
+			ShortID:            shortID,
+			SNI:                "fonts.gstatic.com",
+			LocalRouterInfo:    clientRI,
+			Clock:              clock,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cliHS.Wipe()
+		asm := NewInitialAssembler()
+		var res InitialAssemblyResult
+		for _, p := range initPkts {
+			res = asm.Push(netip.AddrPort{}, p, now)
+		}
+		res.Parsed.KeyShareMLKEM768 = bytes.Repeat([]byte{0xff}, mlkem.EncapsulationKeySize768)
+		_, _, _, err = AcceptClientInitialClientHello(res.DCID[:], res.SCID[:res.SCIDLen], res.ClientHello, res.Parsed, ServerConfig{
+			StaticPrivate:   serverStatic.Bytes(),
+			NetworkID:       77,
+			ShortID:         shortID,
+			AllowedSNIs:     []string{"fonts.gstatic.com"},
+			LocalRouterInfo: serverRI,
+			Replay:          veil.NewReplayRing(),
+			Clock:           clock,
+		})
+		if !errors.Is(err, ErrHandshake) {
+			t.Fatalf("AcceptClientInitialClientHello(invalid ML-KEM EK) err = %v, want ErrHandshake", err)
+		}
+	})
+
+	// 6. InitialAssembler keyed by (remote, dcid): off-path spoofer using same DCID cannot disrupt victim.
+	t.Run("InitialAssembler_isolated_by_remote_addr", func(t *testing.T) {
+		cliHS, initPkts, err := BuildClientInitial(ClientConfig{
+			ServerStaticPublic: serverStatic.PublicKey().Bytes(),
+			NetworkID:          77,
+			ShortID:            shortID,
+			SNI:                "fonts.gstatic.com",
+			LocalRouterInfo:    clientRI,
+			Clock:              clock,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cliHS.Wipe()
+
+		victimRemote := netip.MustParseAddrPort("198.51.100.10:40000")
+		attackerRemote := netip.MustParseAddrPort("203.0.113.99:55555")
+		asm := NewInitialAssembler()
+		if r0 := asm.Push(victimRemote, initPkts[0], now); r0.Status != InitialAssemblyPending {
+			t.Fatalf("victim P1 status = %v, want Pending", r0.Status)
+		}
+		// Off-path attacker injects a conflicting 8-byte SCID packet with the SAME DCID from another IP.
+		cInit, sInit, err := DeriveInitialCiphers(cliHS.dcid[:])
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cInit.Wipe()
+		defer sInit.Wipe()
+		var fakeSCID [ConnIDLen]byte
+		_, _ = rand.Read(fakeSCID[:])
+		spoofPkt, err := BuildLongHeaderPacket(PacketTypeInitial, cliHS.dcid[:], fakeSCID[:], nil, 1, AppendCryptoFrame(nil, 0, []byte{0x01, 0x00, 0x05, 0x00, 0xaa}), cInit, MinInitialBytes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = asm.Push(attackerRemote, spoofPkt, now)
+
+		// Victim's P2 must STILL complete cleanly without interference from attackerRemote!
+		r1 := asm.Push(victimRemote, initPkts[1], now)
+		if r1.Status != InitialAssemblyComplete {
+			t.Fatalf("victim P2 status = %v after off-path spoof, want Complete", r1.Status)
+		}
+	})
+
+	// 7. 8-byte client SCID (UseNonZeroSCID: true) PQ server Initial stays <= 1232B IPv6 min MTU.
+	t.Run("UseNonZeroSCID_8B_PQ_Initial_within_IPv6_MTU", func(t *testing.T) {
+		cliHS, initPkts, err := BuildClientInitial(ClientConfig{
+			ServerStaticPublic: serverStatic.PublicKey().Bytes(),
+			NetworkID:          77,
+			ShortID:            shortID,
+			SNI:                "fonts.gstatic.com",
+			LocalRouterInfo:    clientRI,
+			UseNonZeroSCID:     true,
+			Clock:              clock,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cliHS.Wipe()
+		srvHS, srvFlight, _, err := AcceptClientInitialPackets(initPkts, ServerConfig{
+			StaticPrivate:   serverStatic.Bytes(),
+			NetworkID:       77,
+			ShortID:         shortID,
+			AllowedSNIs:     []string{"fonts.gstatic.com"},
+			LocalRouterInfo: serverRI,
+			Replay:          veil.NewReplayRing(),
+			Clock:           clock,
+		})
+		if err != nil {
+			t.Fatalf("AcceptClientInitialPackets(SCID=8): %v", err)
+		}
+		defer srvHS.Wipe()
+		defer srvHS.Client1RTT.Wipe()
+		defer srvHS.Server1RTT.Wipe()
+		if len(srvFlight) != 2 || len(srvFlight[0]) > 1232 || srvHS.NegotiatedGroup != veil.GroupX25519MLKEM768 {
+			t.Fatalf("SCID=8 PQ flight = (count=%d initLen=%d group=0x%04x), want (2, <=1232, X25519MLKEM768)",
+				len(srvFlight), len(srvFlight[0]), srvHS.NegotiatedGroup)
+		}
+		cliFin, c1, s1, _ := feedVQUICServerFlight(t, cliHS, srvFlight)
+		defer c1.Wipe()
+		defer s1.Wipe()
+		if _, gotRI, err := srvHS.ProcessClientFinished(cliFin); err != nil || !bytes.Equal(gotRI, clientRI) {
+			t.Fatalf("SCID=8 ProcessClientFinished: err=%v riMatch=%t", err, bytes.Equal(gotRI, clientRI))
+		}
+	})
+
+	// 8. Candidate saturation DoS defense (FIFO eviction + structural Handshake filter):
+	// injecting 3 valid-RFC-9001 forged Initials + 4 valid-shape forged Handshakes
+	// must NOT wedge subsequent genuine [realInit, realHS] or [realHS, realInit] flights.
+	for _, reorder := range []bool{false, true} {
+		name := "candidate_saturation_FIFO_in_order"
+		if reorder {
+			name = "candidate_saturation_FIFO_reordered"
+		}
+		t.Run(name, func(t *testing.T) {
+			cliHS, initPkts, err := BuildClientInitial(ClientConfig{
+				ServerStaticPublic: serverStatic.PublicKey().Bytes(),
+				NetworkID:          77,
+				ShortID:            shortID,
+				SNI:                "fonts.gstatic.com",
+				LocalRouterInfo:    clientRI,
+				Clock:              clock,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer cliHS.Wipe()
+			srvHS, srvFlight, _, err := AcceptClientInitialPackets(initPkts, ServerConfig{
+				StaticPrivate:   serverStatic.Bytes(),
+				NetworkID:       77,
+				ShortID:         shortID,
+				AllowedSNIs:     []string{"fonts.gstatic.com"},
+				LocalRouterInfo: serverRI,
+				Replay:          veil.NewReplayRing(),
+				Clock:           clock,
+			})
+			if err != nil || len(srvFlight) != 2 {
+				t.Fatalf("AcceptClientInitialPackets: len=%d err=%v", len(srvFlight), err)
+			}
+			defer srvHS.Wipe()
+			defer srvHS.Client1RTT.Wipe()
+			defer srvHS.Server1RTT.Wipe()
+
+			// First verify a truncated 15-byte Handshake header is rejected before storage.
+			truncHS := make([]byte, 15)
+			truncHS[0] = 0xe0
+			binary.BigEndian.PutUint32(truncHS[1:5], QUICVersion1)
+			truncHS[5] = 0
+			truncHS[6] = ConnIDLen
+			if c, _, _, _, _, e := cliHS.ConsumeServerFlightDatagram(truncHS); c || e != nil {
+				t.Fatalf("truncated HS unexpected outcome: c=%t e=%v", c, e)
+			}
+			if len(cliHS.candidateHandshakes) != 0 {
+				t.Fatalf("truncated HS stored into candidateHandshakes: len=%d", len(cliHS.candidateHandshakes))
+			}
+
+			// Inject 3 valid public-RFC-9001 forged Initials (filling maxClientCandidateInitials=3).
+			_, srvInit, err := DeriveInitialCiphers(cliHS.dcid[:])
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer srvInit.Wipe()
+			for i := range maxClientCandidateInitials {
+				fakeEph, eErr := veil.GenerateX25519Key()
+				if eErr != nil {
+					t.Fatal(eErr)
+				}
+				var fakeRand, fakePub [32]byte
+				var fakeSCID [ConnIDLen]byte
+				_, _ = rand.Read(fakeRand[:])
+				_, _ = rand.Read(fakeSCID[:])
+				copy(fakePub[:], fakeEph.PublicKey().Bytes())
+				fakeSH := veil.BuildServerHello(fakeRand, nil, veil.CipherSuiteAES128GCM, fakePub)
+				forgedInit, fErr := BuildLongHeaderPacket(PacketTypeInitial, nil, fakeSCID[:], nil, uint64(i+1), AppendCryptoFrame(nil, 0, fakeSH), srvInit, 0)
+				if fErr != nil {
+					t.Fatal(fErr)
+				}
+				if c, _, _, _, _, e := cliHS.ConsumeServerFlightDatagram(forgedInit); c || e != nil {
+					t.Fatalf("forged Initial[%d]: c=%t e=%v", i, c, e)
+				}
+			}
+
+			// Inject 4 valid-shape forged Handshakes (filling maxClientCandidateHandshakes=4).
+			for i := range maxClientCandidateHandshakes {
+				forgedHS := append([]byte(nil), srvFlight[1]...)
+				forgedHS[len(forgedHS)-1] ^= byte(i + 1)
+				if c, _, _, _, _, e := cliHS.ConsumeServerFlightDatagram(forgedHS); c || e != nil {
+					t.Fatalf("forged HS[%d]: c=%t e=%v", i, c, e)
+				}
+			}
+			if len(cliHS.candidateInitials) != maxClientCandidateInitials || len(cliHS.candidateHandshakes) != maxClientCandidateHandshakes {
+				t.Fatalf("expected saturated buffers: inits=%d hs=%d", len(cliHS.candidateInitials), len(cliHS.candidateHandshakes))
+			}
+
+			// Genuine 2-datagram PQ flight must STILL complete immediately on Round 1 via FIFO eviction!
+			flight := srvFlight
+			if reorder {
+				flight = [][]byte{srvFlight[1], srvFlight[0]}
+			}
+			cliFin, c1, s1, _ := feedVQUICServerFlight(t, cliHS, flight)
+			defer c1.Wipe()
+			defer s1.Wipe()
+			if cliHS.NegotiatedGroup() != veil.GroupX25519MLKEM768 {
+				t.Fatalf("NegotiatedGroup = 0x%04x, want X25519MLKEM768", cliHS.NegotiatedGroup())
+			}
+			if _, gotRI, err := srvHS.ProcessClientFinished(cliFin); err != nil || !bytes.Equal(gotRI, clientRI) {
+				t.Fatalf("ProcessClientFinished after saturation: err=%v riMatch=%t", err, bytes.Equal(gotRI, clientRI))
+			}
+		})
 	}
 }

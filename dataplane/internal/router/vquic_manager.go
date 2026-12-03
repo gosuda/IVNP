@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"log/slog"
@@ -32,43 +33,45 @@ const (
 	defaultVQUICMaxClockSkew     = 2 * time.Minute
 	defaultVQUICIdleTimeout      = 10 * time.Minute
 
-	vquicTargetPayload          = 1320 // 1-RTT plaintext target (1320 + 11 hdr + 16 tag = 1347 B UDP)
-	vquicMaxFragPayload         = 1280 // Max chunk data per FrameI2NPFrag
-	vquicHandshakeRetransmit    = 400 * time.Millisecond
-	vquicDataInitialRTO         = 333 * time.Millisecond // RFC 9002 §6.2.2 initial RTT
-	vquicDataMinPTO             = 8 * time.Millisecond
-	vquicMaxAckDelay            = 4 * time.Millisecond // vquicDelayedACKTimeout (1ms) + scheduler slack
-	vquicDataMaxRTO             = 2 * time.Second
-	vquicDataMaxRetries         = 8
-	vquicFastRetransmitGap      = 4
-	vquicInitialCWND            = 256 << 10 // 256 KiB
-	vquicMinCWND                = 64 << 10  // 64 KiB
-	vquicMaxCWND                = 8 << 20   // 8 MiB
-	vquicMaxPendingBytes        = 4 << 20   // 4 MiB hard cap per-session bulk send queue
-	vquicMaxPendingFrames       = 1024
-	vquicMaxPriorityBytes       = 512 << 10 // 512 KiB dedicated control/probe queue headroom
-	vquicMaxPriorityFrames      = 256
-	vquicDelayedACKThreshold    = 8
-	vquicDelayedACKTimeout      = 1 * time.Millisecond
-	vquicMaintenanceTick        = 2 * time.Millisecond
-	vquicHeavySweepInterval     = 50 // 50 * 2ms = 100ms
-	vquicMaxACKRanges           = 32
-	vquicMaxReassemblyMessages  = 512
-	vquicMaxReassemblyBytes     = 4 << 20 // 4 MiB matching vquicMaxPendingBytes
-	vquicReassemblyTTL          = 10 * time.Second
-	vquicPendingInboundTTL      = 10 * time.Second
-	vquicKeyPhaseMinBytes       = 128 << 20
-	vquicKeyPhaseMaxBytes       = 512 << 20
-	vquicFallbackMaxFlows       = 128
-	vquicFallbackIdleTTL        = 15 * time.Second
-	vquicPublicNetworkID        = 2
-	vquicBatchSize              = 32
-	vquicAuthQueuePerWorker     = 2048
-	vquicDispatchQueuePerWorker = 2048
-	vquicEgressQueueSize        = 1024
-	vquicMaxWireDatagram        = 2048
-	vquicInFlightInitialCap     = 64
-	vquicInFlightMaxCap         = 8192
+	vquicTargetPayload              = 1320 // 1-RTT plaintext target (1320 + 11 hdr + 16 tag = 1347 B UDP)
+	vquicMaxFragPayload             = 1280 // Max chunk data per FrameI2NPFrag
+	vquicHandshakeRetransmit        = 400 * time.Millisecond
+	vquicMaxServerFlightRetransmits = 6
+	vquicMaxOutboundRecvEvents      = 24
+	vquicDataInitialRTO             = 333 * time.Millisecond // RFC 9002 §6.2.2 initial RTT
+	vquicDataMinPTO                 = 8 * time.Millisecond
+	vquicMaxAckDelay                = 4 * time.Millisecond // vquicDelayedACKTimeout (1ms) + scheduler slack
+	vquicDataMaxRTO                 = 2 * time.Second
+	vquicDataMaxRetries             = 8
+	vquicFastRetransmitGap          = 4
+	vquicInitialCWND                = 256 << 10 // 256 KiB
+	vquicMinCWND                    = 64 << 10  // 64 KiB
+	vquicMaxCWND                    = 8 << 20   // 8 MiB
+	vquicMaxPendingBytes            = 4 << 20   // 4 MiB hard cap per-session bulk send queue
+	vquicMaxPendingFrames           = 1024
+	vquicMaxPriorityBytes           = 512 << 10 // 512 KiB dedicated control/probe queue headroom
+	vquicMaxPriorityFrames          = 256
+	vquicDelayedACKThreshold        = 8
+	vquicDelayedACKTimeout          = 1 * time.Millisecond
+	vquicMaintenanceTick            = 2 * time.Millisecond
+	vquicHeavySweepInterval         = 50 // 50 * 2ms = 100ms
+	vquicMaxACKRanges               = 32
+	vquicMaxReassemblyMessages      = 512
+	vquicMaxReassemblyBytes         = 4 << 20 // 4 MiB matching vquicMaxPendingBytes
+	vquicReassemblyTTL              = 10 * time.Second
+	vquicPendingInboundTTL          = 10 * time.Second
+	vquicKeyPhaseMinBytes           = 128 << 20
+	vquicKeyPhaseMaxBytes           = 512 << 20
+	vquicFallbackMaxFlows           = 128
+	vquicFallbackIdleTTL            = 15 * time.Second
+	vquicPublicNetworkID            = 2
+	vquicBatchSize                  = 32
+	vquicAuthQueuePerWorker         = 2048
+	vquicDispatchQueuePerWorker     = 2048
+	vquicEgressQueueSize            = 1024
+	vquicMaxWireDatagram            = 2048
+	vquicInFlightInitialCap         = 64
+	vquicInFlightMaxCap             = 8192
 )
 
 var (
@@ -126,11 +129,14 @@ type vquicOutboundHandshake struct {
 }
 
 type vquicInboundPending struct {
-	state          *dataplanevquic.ServerHandshakeState
-	completedReply []byte
-	remote         netip.AddrPort
-	createdAtNano  int64
-	expiresAtNano  int64
+	state           *dataplanevquic.ServerHandshakeState
+	completedReply  []byte
+	serverFlight    [][]byte
+	remote          netip.AddrPort
+	clientHelloHash [32]byte
+	createdAtNano   int64
+	expiresAtNano   int64
+	retransmitCount uint8
 }
 
 // vquicInFlightEntry is a 40-byte value-stored entry (ptrSpan = 8B) held in
@@ -294,14 +300,15 @@ type vquicSession struct {
 	reassemblyBytes int
 	mu              sync.Mutex
 	// +checklocks:mu
-	nextMsgID     uint32
-	peer          foundation.Hash
-	localCID      [dataplanevquic.ConnIDLen]byte
-	peerCID       [dataplanevquic.ConnIDLen]byte
-	zeroCIDRemote netip.AddrPort // immutable remote key when zeroLocalCID is true
-	inbound       bool
-	zeroLocalCID  bool
-	zeroPeerCID   bool
+	nextMsgID       uint32
+	peer            foundation.Hash
+	localCID        [dataplanevquic.ConnIDLen]byte
+	peerCID         [dataplanevquic.ConnIDLen]byte
+	zeroCIDRemote   netip.AddrPort // immutable remote key when zeroLocalCID is true
+	negotiatedGroup uint16
+	inbound         bool
+	zeroLocalCID    bool
+	zeroPeerCID     bool
 	// +checklocks:mu
 	closed bool
 	// +checklocks:mu
@@ -1883,7 +1890,7 @@ func (m *VQUICManager) openOutbound(ctx context.Context, peer foundation.Hash) e
 		scid:           localSCID,
 		remote:         remoteAddr,
 		zeroSCID:       zeroSCID,
-		serverFlightCh: make(chan []byte, 4),
+		serverFlightCh: make(chan []byte, 8),
 		replyCh:        make(chan []byte, 4),
 	}
 	m.mu.Lock()
@@ -1913,16 +1920,7 @@ func (m *VQUICManager) openOutbound(ctx context.Context, peer foundation.Hash) e
 		}
 	}()
 
-	hsStartNano := m.nowNano()
-	serverFlight, err := m.sendAndAwaitMulti(ctx, remoteAddr, initDatagrams, tracker.serverFlightCh)
-	if err != nil {
-		if ctx.Err() == nil {
-			m.sniPicker.ReportFailure(peer, veil.TransportVQUIC, picked.Host, bindings.Clock.Now())
-		}
-		return err
-	}
-	hsRTT := time.Duration(m.nowNano() - hsStartNano)
-	clientFin, client1RTT, server1RTT, peerDCID, err := clientHS.ProcessServerFlight(serverFlight)
+	clientFin, client1RTT, server1RTT, peerDCID, hsRTT, err := m.awaitServerFlight(ctx, remoteAddr, initDatagrams, tracker.serverFlightCh, clientHS)
 	if err != nil {
 		if ctx.Err() == nil {
 			if errors.Is(err, veil.ErrServerBind) {
@@ -1964,7 +1962,9 @@ func (m *VQUICManager) openOutbound(ctx context.Context, peer foundation.Hash) e
 	if m.peers != nil {
 		_ = m.peers.AdmitRouterInfo(serverRI, uint64(bindings.Clock.Now().UnixMilli()))
 	}
+	negotiatedGroup := clientHS.NegotiatedGroup()
 	sess := m.newSession(peer, false, localSCID, peerDCID, remoteAddr, client1RTT, server1RTT, 1, replyPN, bindings.Clock.Now())
+	sess.negotiatedGroup = negotiatedGroup
 	sess.configureZeroCID(zeroSCID, false, remoteAddr)
 	sess.seedHandshakeRTT(hsRTT)
 	keepCiphers = true
@@ -1977,9 +1977,75 @@ func (m *VQUICManager) openOutbound(ctx context.Context, peer foundation.Hash) e
 	}
 	installed = true
 	if m.logger != nil {
-		m.logger.Info("authenticated vquic session established", "transport", "VQUIC", "peer", routerHashDiagnostic(peer), "direction", "outbound", "sni", picked.Host)
+		m.logger.Info("authenticated vquic session established", "transport", "VQUIC", "peer", routerHashDiagnostic(peer), "direction", "outbound", "sni", picked.Host, "group", veil.KeyShareGroupName(negotiatedGroup))
 	}
 	return nil
+}
+
+func (m *VQUICManager) awaitServerFlight(
+	ctx context.Context,
+	remote netip.AddrPort,
+	initDatagrams [][]byte,
+	ch <-chan []byte,
+	clientHS *dataplanevquic.ClientHandshakeState,
+) (clientFin []byte, client1RTT, server1RTT *dataplanevquic.PacketCipher, peerDCID [dataplanevquic.ConnIDLen]byte, hsRTT time.Duration, err error) {
+	sendAll := func() error {
+		for _, dg := range initDatagrams {
+			if sendErr := m.writeUDP(remote, dg); sendErr != nil {
+				return sendErr
+			}
+		}
+		return nil
+	}
+	hsStartNano := m.nowNano()
+	if err := sendAll(); err != nil {
+		return nil, nil, nil, peerDCID, 0, err
+	}
+	ticker := time.NewTicker(vquicHandshakeRetransmit)
+	defer ticker.Stop()
+	retransmits := 0
+	recvEvents := 0
+	for retransmits < vquicMaxServerFlightRetransmits && recvEvents < vquicMaxOutboundRecvEvents {
+		select {
+		case resp := <-ch:
+			recvEvents++
+			complete, fin, c1, s1, pDCID, consumeErr := clientHS.ConsumeServerFlightDatagram(resp)
+			if consumeErr != nil {
+				return nil, nil, nil, peerDCID, 0, consumeErr
+			}
+			if complete {
+				// Karn's rule: only seed handshake RTT when no Initial retransmission occurred.
+				var rtt time.Duration
+				if retransmits == 0 {
+					rtt = time.Duration(m.nowNano() - hsStartNano)
+				}
+				return fin, c1, s1, pDCID, rtt, nil
+			}
+		case <-ctx.Done():
+			return nil, nil, nil, peerDCID, 0, ctx.Err()
+		case <-ticker.C:
+			retransmits++
+			if retransmits >= vquicMaxServerFlightRetransmits {
+				return nil, nil, nil, peerDCID, 0, ErrVQUICPeer
+			}
+			if err := sendAll(); err != nil {
+				return nil, nil, nil, peerDCID, 0, err
+			}
+		}
+	}
+	return nil, nil, nil, peerDCID, 0, ErrVQUICPeer
+}
+
+func (m *VQUICManager) recordHandshakeGroup(group uint16) {
+	if m.metrics == nil {
+		return
+	}
+	switch group {
+	case veil.GroupX25519MLKEM768:
+		m.metrics.IncTransportVQUICHandshakeX25519MLKEM768()
+	case veil.GroupX25519:
+		m.metrics.IncTransportVQUICHandshakeX25519()
+	}
 }
 
 func (m *VQUICManager) sendAndAwait(ctx context.Context, remote netip.AddrPort, datagram []byte, ch <-chan []byte) ([]byte, error) {
@@ -2093,6 +2159,7 @@ func (m *VQUICManager) installSession(ctx context.Context, sess *vquicSession) b
 		if m.metrics != nil {
 			m.metrics.SetTransportVQUICSessions(uint64(len(m.sessionsByPeer)))
 			m.metrics.IncTransportConnections()
+			m.recordHandshakeGroup(sess.negotiatedGroup)
 		}
 		m.mu.Unlock()
 		return true
@@ -2113,6 +2180,7 @@ func (m *VQUICManager) installSession(ctx context.Context, sess *vquicSession) b
 	m.activeSessions.Store(int32(len(m.sessionsByPeer)))
 	if m.metrics != nil {
 		m.metrics.SetTransportVQUICSessions(uint64(len(m.sessionsByPeer)))
+		m.recordHandshakeGroup(sess.negotiatedGroup)
 	}
 	m.mu.Unlock()
 	displaced.close()
@@ -2308,6 +2376,23 @@ func (m *VQUICManager) handleDatagram(pkt []byte, remote netip.AddrPort, parsed 
 	m.handleShortHeader(pkt, remote, parsed, dispatch)
 }
 
+func (m *VQUICManager) lookupOutboundHandshake(hasDCID bool, dcidArr [dataplanevquic.ConnIDLen]byte, dcidLen int, remote netip.AddrPort) *vquicOutboundHandshake {
+	if hasDCID {
+		m.mu.RLock()
+		outbound := m.outboundBySCID[dcidArr]
+		m.mu.RUnlock()
+		return outbound
+	}
+	if dcidLen == 0 && remote.IsValid() {
+		normRemote := netip.AddrPortFrom(remote.Addr().Unmap(), remote.Port())
+		m.mu.RLock()
+		outbound := m.outboundByRemote[normRemote]
+		m.mu.RUnlock()
+		return outbound
+	}
+	return nil
+}
+
 func (m *VQUICManager) handleLongHeader(pkt []byte, remote netip.AddrPort) {
 	pktType, version, dcid, _, ok := dataplanevquic.PeekLongHeader(pkt)
 	if !ok || version != dataplanevquic.QUICVersion1 {
@@ -2323,18 +2408,7 @@ func (m *VQUICManager) handleLongHeader(pkt []byte, remote netip.AddrPort) {
 	}
 	switch pktType {
 	case dataplanevquic.PacketTypeInitial:
-		var outbound *vquicOutboundHandshake
-		if hasDCID {
-			m.mu.RLock()
-			outbound = m.outboundBySCID[dcidArr]
-			m.mu.RUnlock()
-		} else if len(dcid) == 0 && remote.IsValid() {
-			normRemote := netip.AddrPortFrom(remote.Addr().Unmap(), remote.Port())
-			m.mu.RLock()
-			outbound = m.outboundByRemote[normRemote]
-			m.mu.RUnlock()
-		}
-		if outbound != nil {
+		if outbound := m.lookupOutboundHandshake(hasDCID, dcidArr, len(dcid), remote); outbound != nil {
 			select {
 			case outbound.serverFlightCh <- pkt:
 			default:
@@ -2345,6 +2419,13 @@ func (m *VQUICManager) handleLongHeader(pkt []byte, remote netip.AddrPort) {
 			m.handleInboundInitial(pkt, remote)
 		}
 	case dataplanevquic.PacketTypeHandshake:
+		if outbound := m.lookupOutboundHandshake(hasDCID, dcidArr, len(dcid), remote); outbound != nil {
+			select {
+			case outbound.serverFlightCh <- pkt:
+			default:
+			}
+			return
+		}
 		if !m.outboundOnly {
 			if hasDCID && m.handleInboundFinished(dcidArr, pkt, remote) {
 				return
@@ -2358,6 +2439,13 @@ func (m *VQUICManager) handleLongHeader(pkt []byte, remote netip.AddrPort) {
 	}
 }
 
+func normalizeVQUICRemote(remote netip.AddrPort) netip.AddrPort {
+	if !remote.IsValid() {
+		return netip.AddrPort{}
+	}
+	return netip.AddrPortFrom(remote.Addr().Unmap(), remote.Port())
+}
+
 func (m *VQUICManager) handleInboundInitial(pkt []byte, remote netip.AddrPort) {
 	bindings := m.currentBindings()
 	if bindings.LocalInfo == nil {
@@ -2368,7 +2456,7 @@ func (m *VQUICManager) handleInboundInitial(pkt []byte, remote netip.AddrPort) {
 		return
 	}
 	now := bindings.Clock.Now()
-	asmRes := m.initialAssembler.Push(pkt, now)
+	asmRes := m.initialAssembler.Push(remote, pkt, now)
 	switch asmRes.Status {
 	case dataplanevquic.InitialAssemblyPending:
 		return
@@ -2376,6 +2464,15 @@ func (m *VQUICManager) handleInboundInitial(pkt []byte, remote netip.AddrPort) {
 		for _, raw := range asmRes.RawPackets {
 			m.forwardFallback(remote, asmRes.Parsed.SNI, raw)
 		}
+		return
+	}
+	normRemote := normalizeVQUICRemote(remote)
+	chHash := sha256.Sum256(asmRes.ClientHello)
+	if m.inboundPendingCount.Load() >= int32(m.maxPending) {
+		// Shed excess new handshakes before touching ReplayRing so legitimate retries
+		// are not poisoned into ErrReplayDetected -> fallback leak; still service
+		// retransmits matching an already-admitted pending/completed (remote, chHash).
+		m.tryHandleMatchedPendingReplay(remote, normRemote, chHash)
 		return
 	}
 	state, serverFlight, sni, err := dataplanevquic.AcceptClientInitialClientHello(
@@ -2394,6 +2491,10 @@ func (m *VQUICManager) handleInboundInitial(pkt []byte, remote netip.AddrPort) {
 		},
 	)
 	if err != nil {
+		if errors.Is(err, veil.ErrReplayDetected) {
+			m.handleInboundInitialReplay(remote, normRemote, sni, chHash, asmRes)
+			return
+		}
 		if errors.Is(err, dataplanevquic.ErrFallbackProbe) {
 			for _, raw := range asmRes.RawPackets {
 				m.forwardFallback(remote, sni, raw)
@@ -2411,17 +2512,56 @@ func (m *VQUICManager) handleInboundInitial(pkt []byte, remote netip.AddrPort) {
 		return
 	}
 	m.inboundBySCID[state.ServerSCID] = &vquicInboundPending{
-		state:         state,
-		remote:        remote,
-		createdAtNano: nowNano,
-		expiresAtNano: nowNano + int64(vquicPendingInboundTTL),
+		state:           state,
+		serverFlight:    serverFlight,
+		remote:          normRemote,
+		clientHelloHash: chHash,
+		createdAtNano:   nowNano,
+		expiresAtNano:   nowNano + int64(vquicPendingInboundTTL),
 	}
 	m.inboundPendingCount.Store(int32(len(m.inboundBySCID)))
 	m.mu.Unlock()
-	_ = m.writeUDP(remote, serverFlight)
+	for _, dg := range serverFlight {
+		_ = m.writeUDP(remote, dg)
+	}
+}
+
+func (m *VQUICManager) tryHandleMatchedPendingReplay(remote, normRemote netip.AddrPort, chHash [32]byte) bool {
+	nowNano := m.nowNano()
+	var retransmitFlight [][]byte
+	matched := false
+	m.mu.Lock()
+	for _, pending := range m.inboundBySCID {
+		if pending.remote != normRemote || pending.clientHelloHash != chHash || nowNano > pending.expiresAtNano {
+			continue
+		}
+		matched = true
+		if len(pending.completedReply) == 0 && pending.retransmitCount < vquicMaxServerFlightRetransmits && len(pending.serverFlight) > 0 {
+			pending.retransmitCount++
+			retransmitFlight = pending.serverFlight
+		}
+		break
+	}
+	m.mu.Unlock()
+	for _, dg := range retransmitFlight {
+		_ = m.writeUDP(remote, dg)
+	}
+	return matched
+}
+
+func (m *VQUICManager) handleInboundInitialReplay(remote, normRemote netip.AddrPort, sni string, chHash [32]byte, asmRes dataplanevquic.InitialAssemblyResult) {
+	if m.tryHandleMatchedPendingReplay(remote, normRemote, chHash) {
+		return
+	}
+	// Unmatched replay (different source IP or expired handshake): preserve active-probing indistinguishability.
+	for _, raw := range asmRes.RawPackets {
+		m.forwardFallback(remote, sni, raw)
+	}
 }
 
 func (m *VQUICManager) handleInboundFinished(serverSCID [dataplanevquic.ConnIDLen]byte, pkt []byte, remote netip.AddrPort) bool {
+	normRemote := normalizeVQUICRemote(remote)
+	nowNano := m.nowNano()
 	m.mu.Lock()
 	pending := m.inboundBySCID[serverSCID]
 	if pending == nil {
@@ -2429,25 +2569,46 @@ func (m *VQUICManager) handleInboundFinished(serverSCID [dataplanevquic.ConnIDLe
 		return false
 	}
 	if len(pending.completedReply) != 0 {
-		reply := pending.completedReply
+		var reply []byte
+		if pending.remote == normRemote && nowNano <= pending.expiresAtNano && pending.retransmitCount < vquicMaxServerFlightRetransmits {
+			pending.retransmitCount++
+			reply = pending.completedReply
+		}
 		m.mu.Unlock()
-		_ = m.writeUDP(remote, reply)
+		if len(reply) != 0 {
+			_ = m.writeUDP(remote, reply)
+		}
 		return true
 	}
 	state := pending.state
 	pendingCreatedAtNano := pending.createdAtNano
+	pendingRemote := pending.remote
+	pendingCHHash := pending.clientHelloHash
 	delete(m.inboundBySCID, serverSCID)
 	m.inboundPendingCount.Store(int32(len(m.inboundBySCID)))
 	m.mu.Unlock()
 
 	replyPkt, clientRIBytes, err := state.ProcessClientFinished(pkt)
 	if err != nil {
-		state.Wipe()
-		state.Client1RTT.Wipe()
-		state.Server1RTT.Wipe()
-		m.unregisterCID(serverSCID)
+		// Unauthenticated or corrupted Handshake packet carrying cleartext ServerSCID:
+		// restore pending handshake + cached serverFlight if still valid so an off-path
+		// or on-path spoofed packet cannot kill the handshake or force fallback leakage.
+		m.mu.Lock()
+		restored := !m.closed && m.nowNano() <= pending.expiresAtNano && len(m.inboundBySCID) < m.maxPending
+		if restored {
+			m.inboundBySCID[serverSCID] = pending
+			m.inboundPendingCount.Store(int32(len(m.inboundBySCID)))
+		}
+		m.mu.Unlock()
+		if !restored {
+			state.Wipe()
+			state.Client1RTT.Wipe()
+			state.Server1RTT.Wipe()
+			m.unregisterCID(serverSCID)
+		}
 		return true
 	}
+	negotiatedGroup := state.NegotiatedGroup
 	state.Wipe()
 
 	bindings := m.currentBindings()
@@ -2480,6 +2641,7 @@ func (m *VQUICManager) handleInboundFinished(serverSCID [dataplanevquic.ConnIDLe
 	}
 
 	sess := m.newSession(peerInfo.Hash(), true, state.ServerSCID, state.ClientSCID, remote, state.Server1RTT, state.Client1RTT, 1, 0, now)
+	sess.negotiatedGroup = negotiatedGroup
 	sess.configureZeroCID(false, state.ClientSCIDLen == 0, remote)
 	if pendingCreatedAtNano > 0 {
 		sess.seedHandshakeRTT(time.Duration(m.monoNano(now) - pendingCreatedAtNano))
@@ -2492,17 +2654,18 @@ func (m *VQUICManager) handleInboundFinished(serverSCID [dataplanevquic.ConnIDLe
 	m.mu.Lock()
 	if !m.closed && len(m.inboundBySCID) < m.maxPending {
 		m.inboundBySCID[serverSCID] = &vquicInboundPending{
-			state:          &dataplanevquic.ServerHandshakeState{},
-			remote:         remote,
-			expiresAtNano:  m.monoNano(now) + int64(5*time.Second),
-			completedReply: replyPkt,
+			state:           &dataplanevquic.ServerHandshakeState{},
+			remote:          pendingRemote,
+			clientHelloHash: pendingCHHash,
+			expiresAtNano:   m.monoNano(now) + int64(5*time.Second),
+			completedReply:  replyPkt,
 		}
 		m.inboundPendingCount.Store(int32(len(m.inboundBySCID)))
 	}
 	m.mu.Unlock()
 	_ = m.writeUDP(remote, replyPkt)
 	if m.logger != nil {
-		m.logger.Info("authenticated vquic session established", "transport", "VQUIC", "peer", routerHashDiagnostic(peerInfo.Hash()), "direction", "inbound")
+		m.logger.Info("authenticated vquic session established", "transport", "VQUIC", "peer", routerHashDiagnostic(peerInfo.Hash()), "direction", "inbound", "group", veil.KeyShareGroupName(negotiatedGroup))
 	}
 	return true
 }
