@@ -27,7 +27,7 @@ const (
 	prometheusContentType    = "text/plain; version=0.0.4; charset=utf-8"
 	jsonContentType          = "application/json; charset=utf-8"
 	maxMetricsResponse       = 32768
-	prometheusPoolInitialCap = 20 * 1024
+	prometheusPoolInitialCap = 24 * 1024
 )
 
 // HealthStatus represents the node's health state.

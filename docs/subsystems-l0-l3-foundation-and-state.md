@@ -118,7 +118,7 @@ All L1 files reside directly in `/Users/user/work/work3/IVNP/cryptography`:
 `observability.Registry` (`registry.go`) stores all telemetry counters and gauges as cache-line-isolated lock-free `atomic.Uint64` fields (`parallelism.CacheLinePad` separating hot RX, TX, SSU2, garlic, tunnel, and streaming domains) organized into 15 domain structs (`Lifecycle`, `Reseed`, `Transport`, `NetDB`, `Tunnel`, `Admission`, `Proxy`, `Control`, `Bootstrap`, `Publication`, `SAM`, `Garlic`, `SSU2`, `Streaming`, `Route`). `processSample` sits at offset 0 (`ptrSpan = 8 B`) and refreshes via STW-free `runtime/metrics.Read` (`250ms` cache window), while `TransportBytes()` exposes RX/TX byte totals without sampling process memory. `Tunnel` tracks probe attempts, successes, failures, and microsecond EWMA probe RTT; `Streaming` tracks packets sent, retransmissions, and microsecond EWMA RTT; `Route` tracks total migrations, failovers, upgrades, and responder return-path switches (each accounted once on the target network's registry).
 
 - **Nil-Receiver Safety**: Every metric accessor on `*Registry` checks `if r == nil` and returns zero values, allowing subsystems in unit tests to record metrics with a `nil` registry without branching or panicking.
-- **Zero-Reflection Exposition (`http.go`)**: `NewMetricsHandler` writes Prometheus text format `0.0.4` using precomputed static metric prefixes and pooled 20 KiB byte slices (`strconv.AppendUint`).
+- **Zero-Reflection Exposition (`http.go`)**: `NewMetricsHandler` writes Prometheus text format `0.0.4` using precomputed static metric prefixes and pooled 24 KiB byte slices (`strconv.AppendUint`).
 
 ---
 

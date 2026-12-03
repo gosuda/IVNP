@@ -51,7 +51,7 @@ var (
 // RatchetConfig limits destination-local ratchet state. SessionLifetime is an
 // idle timeout. Times are Unix milliseconds; durations are milliseconds.
 // CryptoTypes orders the accepted New Session formats. An empty set enables
-// ML-KEM-1024/X25519, ML-KEM-768/X25519, then X25519.
+// ML-KEM-768/X25519, ML-KEM-1024/X25519, then X25519.
 type RatchetConfig struct {
 	CryptoTypes []uint16
 	MaxSessions int

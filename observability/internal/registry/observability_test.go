@@ -304,6 +304,16 @@ func TestSoakMetricsStateAndProcessGauges(t *testing.T) {
 	if snapshot.Garlic.NewSessionReceivedX25519 != 1 || snapshot.Garlic.NewSessionReceivedMLKEM768 != 1 || snapshot.Garlic.NewSessionReceivedMLKEM1024 != 1 {
 		t.Fatalf("per-suite garlic received snapshot = %+v, want 1 each", snapshot.Garlic)
 	}
+	// Worst-case size guard: every single Prometheus metric at max 20-digit
+	// uint64 must still fit inside prometheusPoolInitialCap and maxMetricsResponse.
+	var maxPrefixBytes int
+	for _, p := range prometheusPrefixes {
+		maxPrefixBytes += len(p) + 21 // 20 digits for math.MaxUint64 + '\n'
+	}
+	if maxPrefixBytes > prometheusPoolInitialCap || maxPrefixBytes >= maxMetricsResponse {
+		t.Fatalf("worst-case Prometheus text size = %d, want <= %d and < %d",
+			maxPrefixBytes, prometheusPoolInitialCap, maxMetricsResponse)
+	}
 }
 
 func TestHandlerContentTypesAndHealthMapping(t *testing.T) {

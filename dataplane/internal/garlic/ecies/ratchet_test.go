@@ -2088,10 +2088,19 @@ func BenchmarkRatchetReceiveNewParallel(b *testing.B) {
 
 func TestRatchetPerSuiteNewSessionMetrics(t *testing.T) {
 	metrics := observability.NewRegistry()
-	a, b, aPeer, bPeer, now := ratchetPairWithMetrics(t, metrics)
-	defer a.ReleaseSensitive()
+	bLocal, err := foundation.GenerateLocalDestination()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bLocal.ReleaseSensitive()
+	b, err := NewRatchetManager(bLocal, RatchetConfig{TagLookahead: 4, Metrics: metrics})
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer b.ReleaseSensitive()
+	bPeer := bLocal.Hash()
 	bPub := ratchetPublic(t, b)
+	const now = uint64(1_000_000)
 
 	for _, cryptoType := range []uint16{4, cryptography.MLKEM768X25519, cryptography.MLKEM1024X25519} {
 		senderLocal, err := foundation.GenerateLocalDestination()
@@ -2120,7 +2129,6 @@ func TestRatchetPerSuiteNewSessionMetrics(t *testing.T) {
 		if _, err := sender.Receive(make([]byte, 4096), nil, res.Reply, now); err != nil {
 			t.Fatalf("Receive(NSR type %d): %v", cryptoType, err)
 		}
-		_ = aPeer
 	}
 
 	snap := metrics.Snapshot().Garlic

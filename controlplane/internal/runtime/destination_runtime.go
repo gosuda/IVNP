@@ -515,9 +515,11 @@ func (f *destinationRuntimeFactory) create(name string, local *foundation.LocalD
 		lifetime = 10 * time.Minute
 	}
 
-	effectiveCrypto := requestedCrypto
-	if len(effectiveCrypto) == 0 && len(f.cfg.Router.LeaseSetEncTypes) > 0 {
-		effectiveCrypto = f.cfg.Router.LeaseSetEncTypes
+	var effectiveCrypto []uint16
+	if len(requestedCrypto) > 0 {
+		effectiveCrypto = append([]uint16(nil), requestedCrypto...)
+	} else if len(f.cfg.Router.LeaseSetEncTypes) > 0 {
+		effectiveCrypto = append([]uint16(nil), f.cfg.Router.LeaseSetEncTypes...)
 	}
 	ratchetCfg := dataplane.GarlicRatchetConfig{Metrics: f.metrics}
 	if len(effectiveCrypto) > 0 {
