@@ -30,13 +30,14 @@ Dedicated-network `RouterInfo` records advertise VTLS and VQUIC contacts using s
 | `host` | IP literal (omitted when unpublished) | IP literal (omitted when unpublished) | Never a hostname; subject to `dialAddressPolicy` |
 | `pk` | 44-char I2P-Base64 of 32-byte X25519 static public key | 44-char I2P-Base64 of 32-byte X25519 static public key | Used for ClientHello ECDH authentication and peer binding |
 | `port` | TCP port (`1..65535`, omitted when unpublished) | UDP port (`1..65535`, omitted when unpublished) | Typically `443` or shared single port with NTCP2/SSU2 |
+| `pq` | `"1"` (indicates VTLS `X25519MLKEM768` implementation capability; per-handshake negotiation still follows per-SNI `FlagServerPQ` origin parity) | Omitted (pending VQUIC PQ flight) | Optional capability hint ignored by legacy `v0.10.x` peers |
 | `sb` | Little-endian lowercase hex `SNISlotBitset` (trailing zero bytes omitted) | Little-endian lowercase hex `SNISlotBitset` (trailing zero bytes omitted) | Compact 2 to 16 byte encoding of pinned permanent `SlotID`s (`0..127`) |
 | `sc` | Lowercase hex `SNIClassMask` (`"1"`..`"1ff"`) | Lowercase hex `SNIClassMask` (`"1"`..`"1ff"`) | Relay's accepted camouflage class bitmask |
 | `sid` | Lowercase hex ShortID (`2..16` hex chars, 1 to 8 bytes) | Lowercase hex ShortID (`2..16` hex chars, 1 to 8 bytes) | Optional per-listener deployment identifier (`""` = all-zero 8B) |
 | `sni` | Optional comma-separated custom SNI hostnames | Optional comma-separated custom SNI hostnames | Emitted only for operator-supplied custom hostnames; built-in catalog policies encode compactly via `dv`/`sc`/`sb` |
 | `v` | `"1"` (comma-separated supported version list) | `"1"` (comma-separated supported version list) | Exact comma-delimited token `"1"` required |
 
-Unpublished listening (unmapped NAT) dedicated-network routers publish `{caps, dv, pk, sb, sc, sid, v}` without `host`/`port` so remote peers can verify the initiator's identity and bind its static key on inbound connections; `OutboundOnly` transports suppress server auto-pinning (`DisableAutoPin = true`), omitting `sb` and `sc` unless explicitly configured.
+Unpublished listening (unmapped NAT) dedicated-network routers publish `{caps, dv, pk, sb, sc, sid, v}` (plus `pq="1"` on `VTLS`) without `host`/`port` so remote peers can verify the initiator's identity and bind its static key on inbound connections; `OutboundOnly` transports suppress server auto-pinning (`DisableAutoPin = true`), omitting `sb` and `sc` unless explicitly configured.
 
 ---
 
@@ -58,6 +59,9 @@ AuthPlaintext (16 bytes):
      - **VTLS**: `contextSalt = ClientHello.random[0:32]`, `domainLabel = "ivnp-vtls-auth-v1"`, `aad = []byte(sni)`.
      - **VQUIC**: `contextSalt = Initial.DCID`, `domainLabel = "ivnp-vquic-auth-v1"`, `aad = DCID || []byte(sni)`.
   4. `authToken[0:32] = ChaCha20Poly1305_Seal(authKey, nonce = 0, aad = aad, plaintext = AuthPlaintext[16])` (16-byte ciphertext followed by 16-byte Poly1305 tag).
+- **Auth Flags (`AuthPlaintext[1]`)**:
+  - Bit `0` (`AuthFlagFastPath = 1 << 0`): Standard Veil fast-path handshake.
+  - Bit `1` (`AuthFlagHybridMLKEM768 = 1 << 1`): Client generated a live ML-KEM-768 decapsulation key matching the `X25519MLKEM768` (`0x11ec`) `ClientHello` key share and accepts a `GroupX25519MLKEM768` (`1120`-byte) `ServerHello`. Legacy `v0.10.x` servers ignore unknown flag bits and respond with `X25519`, preserving bidirectional compatibility.
 - **Verification & Replay Defense**:
   - Server verifies AEAD authentication, `Ver == 1`, `NetID == localNetID`, `ShortID == expectedShortID` (constant time), and `|nowUnix - UnixTimestamp| <= 60s`.
   - Server records `SHA-256(e_pub || authToken)` in a bounded sliding-window replay ring (`4096` entries, `120s` TTL). Any duplicate token fails verification immediately and falls through to the active-probe fallback proxy.
@@ -80,7 +84,7 @@ sequenceDiagram
         S->>F: Raw TCP connect + replay exact peeked bytes
         C<-->F: Transparent bidirectional TCP splice (no TLS termination)
     else Auth succeeds
-        S->>C: ServerHello (echoes legacy_session_id, s_pub) + CCS + Encrypted(EE, Cert, CV, Finished)
+        S->>C: ServerHello (echoes legacy_session_id; X25519MLKEM768 1120B or X25519 32B) + CCS + Encrypted(EE, Cert, CV, Finished)
         C->>S: CCS + Encrypted(Finished) + AppData(MutualAuth: Signed RouterInfo)
         S->>C: AppData(MutualAuthAck: Signed RouterInfo)
         C<-->S: Non-ratcheting TLS 1.3 ApplicationData records (I2NP frames + periodic KeyUpdate)
@@ -92,7 +96,13 @@ sequenceDiagram
    - Chrome's exact 16-entry TCP cipher suite list (leading GREASE, `0x1301`, `0x1302`, `0x1303`, followed by 12 TLS 1.2 fallback suites).
    - Chrome's exact 17 non-GREASE extensions permuted per connection, including FIPS 203 `X25519MLKEM768` (`0x11ec`, `1184`-byte ML-KEM-768 encapsulation key concatenated with the 32-byte ephemeral X25519 key) alongside `X25519` (`0x001d`), `application_settings` ALPS (`0x44cd`), `trust_anchors` (`0xca34`), ECH GREASE (`0xfe0d`, `186`/`218`/`250` bytes), `compress_certificate` brotli, `extended_master_secret`, `renegotiation_info`, `ec_point_formats`, `session_ticket`, `status_request`, `sct`, and Chrome 158's `signature_algorithms` list (`GREASE`, `ML-DSA-44/65/87`, `ecdsa_secp256r1_sha256`, RSA-PSS/PKCS1, omitting `ed25519`).
    - VTLS places the 32-byte `authToken` in `ClientHello.legacy_session_id` (RFC 8446 middlebox compatibility mode); `ClientHello.random` holds 32 CSPRNG bytes.
-2. **RFC 8446 Key Schedule & Cipher Selection**: Server generates an ephemeral X25519 key `s_pub`, computes `tlsShared = X25519(s_priv, e_pub)`, and runs the standard RFC 8446 `HKDF-Extract` / `HKDF-Expand-Label` (`"tls13 "`) transcript schedule. On `amd64` and `arm64`, servers prefer hardware-accelerated `TLS_AES_128_GCM_SHA256` (`0x1301`) when offered, falling back to `TLS_CHACHA20_POLY1305_SHA256` (`0x1303`).
+2. **RFC 10024 `X25519MLKEM768` Key Exchange, RFC 8446 Key Schedule & Cipher Selection**:
+   - By default (`ClientConfig.DisableHybridPQ == false`), the client generates an ephemeral FIPS 203 ML-KEM-768 key pair (`veil.GenerateMLKEM768Key`), places its `1184`-byte encapsulation key concatenated with the `32`-byte ephemeral X25519 public key into `GroupX25519MLKEM768` (`0x11ec`, preserving Chrome 158 TCP JA4 `t13d1517h2_8daaf6152771_cb7bf5808d99`), and sets `AuthFlagHybridMLKEM768` in `AuthPlaintext.Flags`.
+   - `veil.ParseClientHello` validates all `key_share` entries strictly, rejecting duplicate `key_share` extensions, duplicate named groups, invalid share lengths, or mismatched X25519 public keys between `0x11ec` and `0x001d` with `ErrMalformedTLS` (while preserving `SNI` extraction for unauthenticated active-probe fallback routing).
+   - After authenticating `ClientHello`, the server checks `claims.Flags&AuthFlagHybridMLKEM768 != 0 && veil.ServerAllowsPQForSNI(sni, fallbackTarget, cfg.ForceServerPQ)`. Built-in catalog hosts follow `SNIProfile.Flags&FlagServerPQ` (`42` verified PQ hosts vs. `X25519`-only `archive.ubuntu.com` and `dns.quad9.net`); non-catalog custom domains enable PQ only for loopback fallbacks or explicit `ServerConfig.ForceServerPQ = true`.
+   - When PQ is selected, the server enforces that `0x11ec` is present and passes `mlkem.NewEncapsulationKey768` FIPS 203 modulus validation (returning `ErrHandshake` immediately without X25519 downgrade or fallback splice on violation), encapsulates `(mlkemSS[32], mlkemCT[1088])`, replies with `GroupX25519MLKEM768` (`mlkemCT || s_pub`, `1120` bytes), and feeds `tlsShared = mlkemSS[32] || x25519SS[32]` (`64` bytes, ML-KEM first per RFC 10024) into the RFC 8446 `HKDF-Extract` / `HKDF-Expand-Label` (`"tls13 "`) transcript schedule. When the peer is a legacy `v0.10.x` client or the SNI is non-PQ, the server replies with `GroupX25519` (`32` bytes) and `tlsShared = x25519SS`.
+   - Both sides wipe all ephemeral shared secrets (`x25519SS`, `mlkemSS`, combined `64`-byte secret) and drop the client's ML-KEM decapsulation key immediately after key derivation. `X25519MLKEM768` provides post-quantum forward secrecy (PQ-FS) for post-handshake `RouterInfo` and all I2NP traffic; the 32-byte `authToken` and server certificate `authKey` binding retain X25519 0-RTT authentication.
+   - `VTLSManager` increments `ivnp_transport_vtls_handshake_x25519mlkem768_total` or `ivnp_transport_vtls_handshake_x25519_total` per established session (`Session.NegotiatedGroup()`). On `amd64` and `arm64`, servers prefer hardware-accelerated `TLS_AES_128_GCM_SHA256` (`0x1301`) when offered, falling back to `TLS_CHACHA20_POLY1305_SHA256` (`0x1303`).
 3. **Server Authentication Binding & Coalesced Flights**: By default, the server signs the RFC 8446 `CertificateVerify` transcript with an ephemeral ECDSA P-256 (`ecdsa_secp256r1_sha256`, `0x0403`) key matching Chrome's advertised `signature_algorithms` (falling back to Ed25519 `0x0807` when a legacy peer explicitly offers `ed25519`). The X.509 certificate carries an extension binding `HMAC-SHA256(authKey, "ivnp-veil-server-bind-v1" || certPubKey)` (verifiable only by a client holding `server_pk` and `e_priv`) and pads the certificate chain to match the target profile's typical byte range. Both `ServerHello + CCS + EncryptedFlight` and `CCS + ClientFinished` are coalesced into single TCP writes. After ClientHello verification, authenticated connections unwrap any drained `SharedPortMux` `prefixedConn` wrapper so steady-state I/O reads and writes directly on the underlying TCP socket.
 4. **Mutual RouterInfo Binding**: Inside the first encrypted `ApplicationData` frame in each direction, both peers exchange their signed I2P `RouterInfo` (`FrameRouterInfo = 0x02`). Each side verifies the signature, matching `netId`, and (when the peer publishes a VTLS address) matching `pk`.
 5. **Continuous Byte-Stream Framing & `KeyUpdate`**:

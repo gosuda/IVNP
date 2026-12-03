@@ -95,6 +95,7 @@ type Session struct {
 	recvRotations    atomic.Uint64
 	closed           atomic.Bool
 	pendingKeyUpdate atomic.Bool
+	negotiatedGroup  uint16
 	closeOnce        sync.Once
 }
 
@@ -105,7 +106,7 @@ func nextKeyUpdateTarget() uint64 {
 	return minKeyUpdateBytes + (binary.LittleEndian.Uint64(b[:]) % span)
 }
 
-func newSession(conn net.Conn, suite uint16, sendSecret, recvSecret [32]byte) (*Session, error) {
+func newSession(conn net.Conn, suite uint16, negotiatedGroup uint16, sendSecret, recvSecret [32]byte) (*Session, error) {
 	sendCipher, err := newTrafficCipher(suite, sendSecret)
 	if err != nil {
 		return nil, err
@@ -117,6 +118,7 @@ func newSession(conn net.Conn, suite uint16, sendSecret, recvSecret [32]byte) (*
 	}
 	s := &Session{
 		conn:            conn,
+		negotiatedGroup: negotiatedGroup,
 		sendCipher:      sendCipher,
 		keyUpdateTarget: nextKeyUpdateTarget(),
 		writeQueue: vtlsWriteQueue{
@@ -134,6 +136,15 @@ func newSession(conn net.Conn, suite uint16, sendSecret, recvSecret [32]byte) (*
 
 // Conn returns the underlying TCP connection.
 func (s *Session) Conn() net.Conn { return s.conn }
+
+// NegotiatedGroup returns the TLS 1.3 key_share group negotiated during the
+// handshake (veil.GroupX25519MLKEM768 or veil.GroupX25519).
+func (s *Session) NegotiatedGroup() uint16 {
+	if s == nil {
+		return 0
+	}
+	return s.negotiatedGroup
+}
 
 // RemoteAddr returns the remote TCP address.
 func (s *Session) RemoteAddr() net.Addr { return s.conn.RemoteAddr() }

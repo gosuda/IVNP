@@ -3,7 +3,11 @@ package vtls
 import (
 	"bytes"
 	"context"
+	"crypto/ecdh"
+	"crypto/mlkem"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"io"
 	"math"
@@ -540,12 +544,12 @@ func TestVTLSCloseInsideReadFramesHandlerDoesNotDeadlock(t *testing.T) {
 	_, _ = rand.Read(secretA[:])
 	_, _ = rand.Read(secretB[:])
 
-	cli, err := newSession(cConn, veil.CipherSuiteChaCha20Poly1305, secretA, secretB)
+	cli, err := newSession(cConn, veil.CipherSuiteChaCha20Poly1305, veil.GroupX25519, secretA, secretB)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer cli.Close()
-	srv, err := newSession(sConn, veil.CipherSuiteChaCha20Poly1305, secretB, secretA)
+	srv, err := newSession(sConn, veil.CipherSuiteChaCha20Poly1305, veil.GroupX25519, secretB, secretA)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -623,7 +627,7 @@ func TestVTLSWriteShutdownVsFailLoopAndClose(t *testing.T) {
 	var secretA, secretB [32]byte
 	_, _ = rand.Read(secretA[:])
 	_, _ = rand.Read(secretB[:])
-	sess, err := newSession(conn, veil.CipherSuiteChaCha20Poly1305, secretA, secretB)
+	sess, err := newSession(conn, veil.CipherSuiteChaCha20Poly1305, veil.GroupX25519, secretA, secretB)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -704,7 +708,7 @@ func TestVTLSTrafficCipherWipeRotateSeqLimitAndValidation(t *testing.T) {
 	p1, p2 := net.Pipe()
 	defer p1.Close()
 	defer p2.Close()
-	sess, err := newSession(p1, veil.CipherSuiteAES128GCM, secret, secret)
+	sess, err := newSession(p1, veil.CipherSuiteAES128GCM, veil.GroupX25519, secret, secret)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -832,12 +836,12 @@ func TestVTLSGrowableWriteQueueBackpressureCancelKeepsSessionAlive(t *testing.T)
 	var secretA, secretB [32]byte
 	_, _ = rand.Read(secretA[:])
 	_, _ = rand.Read(secretB[:])
-	cli, err := newSession(conn, veil.CipherSuiteAES128GCM, secretA, secretB)
+	cli, err := newSession(conn, veil.CipherSuiteAES128GCM, veil.GroupX25519, secretA, secretB)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer cli.Close()
-	srv, err := newSession(p2, veil.CipherSuiteAES128GCM, secretB, secretA)
+	srv, err := newSession(p2, veil.CipherSuiteAES128GCM, veil.GroupX25519, secretB, secretA)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -880,12 +884,12 @@ func TestVTLSReadFramesConcurrentReadFrameAndCloseWipesRawBuf(t *testing.T) {
 	_, _ = rand.Read(secretA[:])
 	_, _ = rand.Read(secretB[:])
 
-	cli, err := newSession(cConn, veil.CipherSuiteChaCha20Poly1305, secretA, secretB)
+	cli, err := newSession(cConn, veil.CipherSuiteChaCha20Poly1305, veil.GroupX25519, secretA, secretB)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer cli.Close()
-	srv, err := newSession(sConn, veil.CipherSuiteChaCha20Poly1305, secretB, secretA)
+	srv, err := newSession(sConn, veil.CipherSuiteChaCha20Poly1305, veil.GroupX25519, secretB, secretA)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -965,7 +969,7 @@ func TestVTLSWriteQueueByteCap(t *testing.T) {
 	var secretA, secretB [32]byte
 	_, _ = rand.Read(secretA[:])
 	_, _ = rand.Read(secretB[:])
-	cli, err := newSession(conn, veil.CipherSuiteAES128GCM, secretA, secretB)
+	cli, err := newSession(conn, veil.CipherSuiteAES128GCM, veil.GroupX25519, secretA, secretB)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1040,7 +1044,7 @@ func BenchmarkVTLSWriteFramePartsContext(b *testing.B) {
 	for i := range secret {
 		secret[i] = byte(i + 1)
 	}
-	sess, err := newSession(discardVTLSConn{}, veil.CipherSuiteAES128GCM, secret, secret)
+	sess, err := newSession(discardVTLSConn{}, veil.CipherSuiteAES128GCM, veil.GroupX25519, secret, secret)
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -1055,4 +1059,694 @@ func BenchmarkVTLSWriteFramePartsContext(b *testing.B) {
 			b.Fatal(err)
 		}
 	}
+}
+
+func runVTLSHandshakePair(t *testing.T, clientCfg ClientConfig, serverCfg ServerConfig) (*Session, *Session, uint16, uint16) {
+	t.Helper()
+	clientConn, serverConn := net.Pipe()
+	t.Cleanup(func() {
+		_ = clientConn.Close()
+		_ = serverConn.Close()
+	})
+	type srvResult struct {
+		sess *Session
+		ri   []byte
+		err  error
+	}
+	srvDone := make(chan srvResult, 1)
+	go func() {
+		s, ri, err := ServerHandshake(t.Context(), serverConn, serverCfg)
+		srvDone <- srvResult{sess: s, ri: ri, err: err}
+	}()
+
+	cliSess, gotSrvRI, cliErr := ClientHandshake(t.Context(), clientConn, clientCfg)
+	if cliErr != nil {
+		t.Fatalf("ClientHandshake: %v", cliErr)
+	}
+	t.Cleanup(func() { _ = cliSess.Close() })
+
+	srv := <-srvDone
+	if srv.err != nil {
+		t.Fatalf("ServerHandshake: %v", srv.err)
+	}
+	t.Cleanup(func() { _ = srv.sess.Close() })
+
+	if !bytes.Equal(gotSrvRI, serverCfg.LocalRouterInfo) || !bytes.Equal(srv.ri, clientCfg.LocalRouterInfo) {
+		t.Fatal("mutual RouterInfo mismatch")
+	}
+	// Verify post-handshake encrypted application data round-trip.
+	msg := []byte("vtls-pq-roundtrip-check")
+	errCh := make(chan error, 1)
+	go func() { errCh <- cliSess.WriteFrameSync(t.Context(), FrameI2NP, msg) }()
+	ft, got, err := srv.sess.ReadFrame()
+	if err != nil || ft != FrameI2NP || !bytes.Equal(got, msg) {
+		t.Fatalf("post-handshake ReadFrame = (ft=%d, len=%d, err=%v)", ft, len(got), err)
+	}
+	if err := <-errCh; err != nil {
+		t.Fatalf("post-handshake WriteFrameSync: %v", err)
+	}
+	return cliSess, srv.sess, cliSess.NegotiatedGroup(), srv.sess.NegotiatedGroup()
+}
+
+func TestVTLSX25519MLKEM768CompatMatrixAndCustomSNIPolicy(t *testing.T) {
+	serverStatic, err := veil.GenerateX25519Key()
+	if err != nil {
+		t.Fatal(err)
+	}
+	shortID, err := veil.ParseShortID("deadbeef0102")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(1_750_000_000, 0).UTC()
+	clock := func() time.Time { return now }
+	clientRI := bytes.Repeat([]byte("C"), 256)
+	serverRI := bytes.Repeat([]byte("S"), 256)
+
+	cases := []struct {
+		name          string
+		sni           string
+		allowedSNIs   []string
+		fallbackAddr  string
+		forceServerPQ bool
+		disableCliPQ  bool
+		wantGroup     uint16
+	}{
+		{
+			name:        "NewC_to_NewS_PQ_SNI",
+			sni:         "fonts.gstatic.com",
+			allowedSNIs: []string{"fonts.gstatic.com"},
+			wantGroup:   veil.GroupX25519MLKEM768,
+		},
+		{
+			name:        "NewC_to_NewS_nonPQ_SNI_quad9",
+			sni:         "dns.quad9.net",
+			allowedSNIs: []string{"dns.quad9.net"},
+			wantGroup:   veil.GroupX25519,
+		},
+		{
+			name:         "LegacyC_to_NewS_PQ_SNI",
+			sni:          "fonts.gstatic.com",
+			allowedSNIs:  []string{"fonts.gstatic.com"},
+			disableCliPQ: true,
+			wantGroup:    veil.GroupX25519,
+		},
+		{
+			name:         "CustomSNI_external_fallback_defaults_X25519",
+			sni:          "custom-origin.example",
+			allowedSNIs:  []string{"custom-origin.example"},
+			fallbackAddr: "203.0.113.10:443",
+			wantGroup:    veil.GroupX25519,
+		},
+		{
+			name:         "CustomSNI_loopback_fallback_uses_PQ",
+			sni:          "custom-origin.example",
+			allowedSNIs:  []string{"custom-origin.example"},
+			fallbackAddr: "127.0.0.1:443",
+			wantGroup:    veil.GroupX25519MLKEM768,
+		},
+		{
+			name:          "CustomSNI_external_ForceServerPQ_uses_PQ",
+			sni:           "custom-origin.example",
+			allowedSNIs:   []string{"custom-origin.example"},
+			fallbackAddr:  "203.0.113.10:443",
+			forceServerPQ: true,
+			wantGroup:     veil.GroupX25519MLKEM768,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cliCfg := ClientConfig{
+				ServerStaticPublic: serverStatic.PublicKey().Bytes(),
+				NetworkID:          77,
+				ShortID:            shortID,
+				SNI:                tc.sni,
+				LocalRouterInfo:    clientRI,
+				DisableHybridPQ:    tc.disableCliPQ,
+				Clock:              clock,
+			}
+			srvCfg := ServerConfig{
+				StaticPrivate:   serverStatic.Bytes(),
+				NetworkID:       77,
+				ShortID:         shortID,
+				AllowedSNIs:     tc.allowedSNIs,
+				FallbackAddr:    tc.fallbackAddr,
+				ForceServerPQ:   tc.forceServerPQ,
+				LocalRouterInfo: serverRI,
+				Replay:          veil.NewReplayRing(),
+				Clock:           clock,
+			}
+			_, _, cliGroup, srvGroup := runVTLSHandshakePair(t, cliCfg, srvCfg)
+			if cliGroup != tc.wantGroup || srvGroup != tc.wantGroup {
+				t.Fatalf("negotiated groups = (cli=0x%04x, srv=0x%04x), want 0x%04x", cliGroup, srvGroup, tc.wantGroup)
+			}
+		})
+	}
+
+	// 4th matrix quadrant: NewC -> LegacyS (server always responds with X25519 ServerHello).
+	t.Run("NewC_to_LegacyS_X25519", func(t *testing.T) {
+		clientConn, serverConn := net.Pipe()
+		defer clientConn.Close()
+		defer serverConn.Close()
+
+		srvErrCh := make(chan error, 1)
+		go func() {
+			srvErrCh <- runLegacyX25519VTLSServer(t.Context(), serverConn, serverStatic, 77, shortID, serverRI, now)
+		}()
+		cliSess, gotSrvRI, err := ClientHandshake(t.Context(), clientConn, ClientConfig{
+			ServerStaticPublic: serverStatic.PublicKey().Bytes(),
+			NetworkID:          77,
+			ShortID:            shortID,
+			SNI:                "fonts.gstatic.com",
+			LocalRouterInfo:    clientRI,
+			Clock:              clock,
+		})
+		if err != nil {
+			t.Fatalf("ClientHandshake against legacy X25519 server: %v", err)
+		}
+		defer cliSess.Close()
+		if err := <-srvErrCh; err != nil {
+			t.Fatalf("legacy X25519 server: %v", err)
+		}
+		if cliSess.NegotiatedGroup() != veil.GroupX25519 {
+			t.Fatalf("NegotiatedGroup = 0x%04x, want GroupX25519", cliSess.NegotiatedGroup())
+		}
+		if !bytes.Equal(gotSrvRI, serverRI) {
+			t.Fatal("legacy server RouterInfo mismatch")
+		}
+	})
+}
+
+func runLegacyX25519VTLSServer(ctx context.Context, conn net.Conn, serverStatic *ecdh.PrivateKey, netID uint8, shortID [veil.ShortIDSize]byte, localRI []byte, now time.Time) error {
+	header, payload, err := readTLSRecord(conn, nil)
+	if err != nil || header[0] != veil.TLSRecordHandshake {
+		return ErrHandshake
+	}
+	parsedCH, err := veil.ParseClientHello(payload)
+	if err != nil || !parsedCH.HasKeyShareX25519 || len(parsedCH.LegacySessionID) != veil.AuthTokenSize {
+		return ErrHandshake
+	}
+	var token [veil.AuthTokenSize]byte
+	copy(token[:], parsedCH.LegacySessionID)
+	claims, authKey, err := veil.OpenAuthToken(serverStatic, parsedCH.KeyShareX25519[:], parsedCH.Random[:], []byte(parsedCH.SNI), veil.LabelVTLSAuth, token)
+	if err != nil {
+		return err
+	}
+	defer clear(authKey[:])
+	if err := veil.ValidateAuthClaims(claims, netID, shortID, now); err != nil {
+		return err
+	}
+	cipherSuite := selectCipherSuite(parsedCH)
+	serverEph, err := veil.GenerateX25519Key()
+	if err != nil {
+		return err
+	}
+	clientEphPub, err := ecdh.X25519().NewPublicKey(parsedCH.KeyShareX25519[:])
+	if err != nil {
+		return err
+	}
+	tlsShared, err := serverEph.ECDH(clientEphPub)
+	if err != nil {
+		return err
+	}
+	defer clear(tlsShared)
+
+	var serverRandom, serverEphBytes [32]byte
+	_, _ = rand.Read(serverRandom[:])
+	copy(serverEphBytes[:], serverEph.PublicKey().Bytes())
+	// Legacy server ignores AuthFlagHybridMLKEM768 and replies with X25519.
+	shMsg := veil.BuildServerHello(serverRandom, parsedCH.LegacySessionID, cipherSuite, serverEphBytes)
+
+	transcript := sha256.New()
+	_, _ = transcript.Write(payload)
+	_, _ = transcript.Write(shMsg)
+	var helloHash [32]byte
+	copy(helloHash[:], transcript.Sum(nil))
+	hsSecret, clientHS, serverHS, err := veil.DeriveHandshakeSecrets(tlsShared, helloHash)
+	if err != nil {
+		return err
+	}
+	serverHSCipher, err := newTrafficCipher(cipherSuite, serverHS)
+	if err != nil {
+		return err
+	}
+	defer serverHSCipher.Wipe()
+	clientHSCipher, err := newTrafficCipher(cipherSuite, clientHS)
+	if err != nil {
+		return err
+	}
+	defer clientHSCipher.Wipe()
+	if err := sendServerFlight(conn, shMsg, parsedCH, authKey, serverHSCipher, serverHS, transcript, now); err != nil {
+		return err
+	}
+	var serverFinHash [32]byte
+	copy(serverFinHash[:], transcript.Sum(nil))
+	clientApp, serverApp, err := veil.DeriveAppSecrets(hsSecret, serverFinHash)
+	if err != nil {
+		return err
+	}
+	if err := verifyClientFinished(conn, clientHSCipher, clientHS, serverFinHash); err != nil {
+		return err
+	}
+	sess, err := newSession(conn, cipherSuite, veil.GroupX25519, serverApp, clientApp)
+	if err != nil {
+		return err
+	}
+	defer sess.Close()
+	ft, peerInfo, err := sess.ReadFrame()
+	if err != nil || ft != FrameRouterInfo || len(peerInfo) == 0 {
+		return ErrHandshake
+	}
+	return sess.WriteFrameSync(ctx, FrameRouterInfo, localRI)
+}
+
+func buildCustomVTLSClientHello(sni string, random [32]byte, authToken []byte, keyShareEntries ...[]byte) []byte {
+	var exts []byte
+	appendExt := func(extType uint16, payload []byte) {
+		exts = binary.BigEndian.AppendUint16(exts, extType)
+		exts = binary.BigEndian.AppendUint16(exts, uint16(len(payload)))
+		exts = append(exts, payload...)
+	}
+	// SNI extension.
+	sniPayload := make([]byte, 2+1+2+len(sni))
+	binary.BigEndian.PutUint16(sniPayload[0:2], uint16(1+2+len(sni)))
+	sniPayload[2] = 0
+	binary.BigEndian.PutUint16(sniPayload[3:5], uint16(len(sni)))
+	copy(sniPayload[5:], sni)
+	appendExt(veil.ExtServerName, sniPayload)
+	appendExt(veil.ExtSupportedVersions, []byte{0x02, 0x03, 0x04})
+
+	totalKS := 0
+	for _, e := range keyShareEntries {
+		totalKS += len(e)
+	}
+	ksPayload := make([]byte, 2+totalKS)
+	binary.BigEndian.PutUint16(ksPayload[0:2], uint16(totalKS))
+	off := 2
+	for _, e := range keyShareEntries {
+		off += copy(ksPayload[off:], e)
+	}
+	appendExt(veil.ExtKeyShare, ksPayload)
+
+	var body []byte
+	body = binary.BigEndian.AppendUint16(body, veil.TLSVersion12)
+	body = append(body, random[:]...)
+	body = append(body, byte(len(authToken)))
+	body = append(body, authToken...)
+	body = binary.BigEndian.AppendUint16(body, 2)
+	body = binary.BigEndian.AppendUint16(body, veil.CipherSuiteAES128GCM)
+	body = append(body, 0x01, 0x00)
+	body = binary.BigEndian.AppendUint16(body, uint16(len(exts)))
+	body = append(body, exts...)
+	out := make([]byte, 4+len(body))
+	out[0] = veil.TLSHandshakeClientHello
+	out[1] = byte(len(body) >> 16)
+	out[2] = byte(len(body) >> 8)
+	out[3] = byte(len(body))
+	copy(out[4:], body)
+	return out
+}
+
+func makeVTLSKeyShareEntry(group uint16, key []byte) []byte {
+	out := make([]byte, 4+len(key))
+	binary.BigEndian.PutUint16(out[0:2], group)
+	binary.BigEndian.PutUint16(out[2:4], uint16(len(key)))
+	copy(out[4:], key)
+	return out
+}
+
+var errUnexpectedFallbackDial = errors.New("vtls test: fallback must not be called")
+
+func TestVTLSX25519MLKEM768SecurityNegatives(t *testing.T) {
+	serverStatic, err := veil.GenerateX25519Key()
+	if err != nil {
+		t.Fatal(err)
+	}
+	shortID, err := veil.ParseShortID("deadbeef0102")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(1_750_000_000, 0).UTC()
+	clock := func() time.Time { return now }
+	serverRI := bytes.Repeat([]byte("S"), 256)
+
+	sealPQClientHello := func(t *testing.T, sni string, entriesFn func(clientPub [32]byte) [][]byte) []byte {
+		t.Helper()
+		clientEph, err := veil.GenerateX25519Key()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var clientRandom, clientPub [32]byte
+		_, _ = rand.Read(clientRandom[:])
+		copy(clientPub[:], clientEph.PublicKey().Bytes())
+		claims := veil.AuthClaims{
+			Version:   veil.ProtocolVersion,
+			Flags:     veil.AuthFlagFastPath | veil.AuthFlagHybridMLKEM768,
+			NetworkID: 77,
+			Mode:      1,
+			Timestamp: uint32(now.Unix()),
+			ShortID:   shortID,
+		}
+		authToken, _, err := veil.SealAuthToken(clientEph, serverStatic.PublicKey(), clientRandom[:], []byte(sni), veil.LabelVTLSAuth, claims)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return buildCustomVTLSClientHello(sni, clientRandom, authToken[:], entriesFn(clientPub)...)
+	}
+
+	// 1 & 2: Authenticated PQ client missing 0x11ec OR sending invalid FIPS 203 ML-KEM EK
+	// must be rejected with ErrHandshake (NO X25519 downgrade, NO fallback splice leak).
+	for _, tc := range []struct {
+		name      string
+		entriesFn func(clientPub [32]byte) [][]byte
+	}{
+		{
+			name: "authenticated_PQ_client_missing_0x11ec",
+			entriesFn: func(clientPub [32]byte) [][]byte {
+				return [][]byte{makeVTLSKeyShareEntry(veil.GroupX25519, clientPub[:])}
+			},
+		},
+		{
+			name: "authenticated_PQ_client_invalid_mlkem_ek",
+			entriesFn: func(clientPub [32]byte) [][]byte {
+				// All 0xff violates FIPS 203 ML-KEM-768 modulus q=3329 validation.
+				badEK := bytes.Repeat([]byte{0xff}, mlkem.EncapsulationKeySize768)
+				hybrid := append(badEK, clientPub[:]...)
+				return [][]byte{
+					makeVTLSKeyShareEntry(veil.GroupX25519MLKEM768, hybrid),
+					makeVTLSKeyShareEntry(veil.GroupX25519, clientPub[:]),
+				}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ch := sealPQClientHello(t, "fonts.gstatic.com", tc.entriesFn)
+			c1, c2 := net.Pipe()
+			defer c1.Close()
+			defer c2.Close()
+
+			var fallbackCalled atomic.Int32
+			srvErrCh := make(chan error, 1)
+			go func() {
+				_, _, hsErr := ServerHandshake(t.Context(), c2, ServerConfig{
+					StaticPrivate:   serverStatic.Bytes(),
+					NetworkID:       77,
+					ShortID:         shortID,
+					AllowedSNIs:     []string{"fonts.gstatic.com"},
+					FallbackAddr:    "127.0.0.1:443",
+					LocalRouterInfo: serverRI,
+					Replay:          veil.NewReplayRing(),
+					Clock:           clock,
+					FallbackDial: func(context.Context, string) (net.Conn, error) {
+						fallbackCalled.Add(1)
+						return nil, errUnexpectedFallbackDial
+					},
+				})
+				srvErrCh <- hsErr
+			}()
+			if err := writePlainRecord(c1, veil.TLSRecordHandshake, veil.TLSVersion10, ch); err != nil {
+				t.Fatal(err)
+			}
+			_ = c1.Close()
+			err := <-srvErrCh
+			if !errors.Is(err, ErrHandshake) {
+				t.Fatalf("ServerHandshake(%s) err = %v, want ErrHandshake", tc.name, err)
+			}
+			if fallbackCalled.Load() != 0 {
+				t.Fatalf("ServerHandshake(%s) leaked authenticated PQ client to fallback (%d calls)", tc.name, fallbackCalled.Load())
+			}
+		})
+	}
+
+	// 3: DisableHybridPQ client must reject a forged X25519MLKEM768 ServerHello.
+	t.Run("DisableHybridPQ_client_rejects_0x11ec_ServerHello", func(t *testing.T) {
+		c1, c2 := net.Pipe()
+		defer c1.Close()
+		defer c2.Close()
+
+		go func() {
+			defer c2.Close()
+			_, payload, err := readTLSRecord(c2, nil)
+			if err != nil {
+				return
+			}
+			parsedCH, err := veil.ParseClientHello(payload)
+			if err != nil {
+				return
+			}
+			var srvRand [32]byte
+			_, _ = rand.Read(srvRand[:])
+			forgedShare := make([]byte, mlkem.CiphertextSize768+32)
+			_, _ = rand.Read(forgedShare)
+			sh := veil.BuildServerHelloWithKeyShare(srvRand, parsedCH.LegacySessionID, veil.CipherSuiteAES128GCM, veil.GroupX25519MLKEM768, forgedShare)
+			_ = writePlainRecord(c2, veil.TLSRecordHandshake, veil.TLSVersion12, sh)
+		}()
+
+		_, _, err := ClientHandshake(t.Context(), c1, ClientConfig{
+			ServerStaticPublic: serverStatic.PublicKey().Bytes(),
+			NetworkID:          77,
+			ShortID:            shortID,
+			SNI:                "fonts.gstatic.com",
+			LocalRouterInfo:    bytes.Repeat([]byte("C"), 128),
+			DisableHybridPQ:    true,
+			Clock:              clock,
+		})
+		if !errors.Is(err, ErrHandshake) {
+			t.Fatalf("ClientHandshake(DisableHybridPQ vs 0x11ec SH) err = %v, want ErrHandshake", err)
+		}
+	})
+
+	// 4: Tampering 1 bit inside ServerHello's 1088B ML-KEM ciphertext (while keeping
+	// the X25519 key share untouched) must break key derivation and fail ClientHandshake,
+	// proving mlkemSS genuinely enters the TLS 1.3 handshake key schedule.
+	t.Run("MLKEM_ciphertext_1bit_flip_breaks_handshake", func(t *testing.T) {
+		cliToMitm, mitmFromCli := net.Pipe()
+		mitmToSrv, srvFromMitm := net.Pipe()
+		defer cliToMitm.Close()
+		defer mitmFromCli.Close()
+		defer mitmToSrv.Close()
+		defer srvFromMitm.Close()
+
+		srvErrCh := make(chan error, 1)
+		go func() {
+			s, _, hsErr := ServerHandshake(t.Context(), srvFromMitm, ServerConfig{
+				StaticPrivate:   serverStatic.Bytes(),
+				NetworkID:       77,
+				ShortID:         shortID,
+				AllowedSNIs:     []string{"fonts.gstatic.com"},
+				LocalRouterInfo: serverRI,
+				Replay:          veil.NewReplayRing(),
+				Clock:           clock,
+			})
+			if s != nil {
+				_ = s.Close()
+			}
+			srvErrCh <- hsErr
+		}()
+
+		go func() {
+			// Forward ClientHello verbatim to server.
+			hdr, chPayload, err := readTLSRecord(mitmFromCli, nil)
+			if err != nil {
+				_ = mitmToSrv.Close()
+				return
+			}
+			if err := writePlainRecord(mitmToSrv, hdr[0], binary.BigEndian.Uint16(hdr[1:3]), chPayload); err != nil {
+				_ = mitmToSrv.Close()
+				return
+			}
+			// Intercept ServerHello record and flip 1 bit inside the 1088B ML-KEM ciphertext.
+			shHdr, shPayload, err := readTLSRecord(mitmToSrv, nil)
+			if err != nil {
+				_ = mitmFromCli.Close()
+				return
+			}
+			parsedSH, parseErr := veil.ParseServerHello(shPayload)
+			if parseErr != nil || parsedSH.KeyShareGroup != veil.GroupX25519MLKEM768 {
+				_ = mitmFromCli.Close()
+				return
+			}
+			ctIdx := bytes.Index(shPayload, parsedSH.KeyShareMLKEM768CT[:32])
+			if ctIdx < 0 {
+				_ = mitmFromCli.Close()
+				return
+			}
+			shPayload[ctIdx] ^= 0x01
+			_ = writePlainRecord(mitmFromCli, shHdr[0], binary.BigEndian.Uint16(shHdr[1:3]), shPayload)
+			_, _ = io.Copy(mitmFromCli, mitmToSrv)
+		}()
+
+		_, _, cliErr := ClientHandshake(t.Context(), cliToMitm, ClientConfig{
+			ServerStaticPublic: serverStatic.PublicKey().Bytes(),
+			NetworkID:          77,
+			ShortID:            shortID,
+			SNI:                "fonts.gstatic.com",
+			LocalRouterInfo:    bytes.Repeat([]byte("C"), 128),
+			Clock:              clock,
+		})
+		_ = cliToMitm.Close()
+		_ = mitmToSrv.Close()
+		if cliErr == nil {
+			t.Fatal("ClientHandshake succeeded despite 1-bit flip in ML-KEM ciphertext")
+		}
+		<-srvErrCh
+	})
+
+	// 5: Authenticated client offering no supported TLS 1.3 cipher suite (cipherSuite == 0)
+	// must fail with ErrHandshake and never leak to fallback.
+	t.Run("authenticated_client_unsupported_cipher_suite_no_fallback", func(t *testing.T) {
+		ch := sealPQClientHello(t, "fonts.gstatic.com", func(clientPub [32]byte) [][]byte {
+			return [][]byte{makeVTLSKeyShareEntry(veil.GroupX25519, clientPub[:])}
+		})
+		// Replace the single cipher suite (0x1301) with TLS 1.2 0x002f.
+		suiteIdx := bytes.Index(ch, []byte{0x00, 0x02, 0x13, 0x01})
+		if suiteIdx < 0 {
+			t.Fatal("failed to locate cipher suite in custom ClientHello")
+		}
+		ch[suiteIdx+2] = 0x00
+		ch[suiteIdx+3] = 0x2f
+
+		c1, c2 := net.Pipe()
+		defer c1.Close()
+		defer c2.Close()
+		var fallbackCalled atomic.Int32
+		srvErrCh := make(chan error, 1)
+		go func() {
+			_, _, hsErr := ServerHandshake(t.Context(), c2, ServerConfig{
+				StaticPrivate:   serverStatic.Bytes(),
+				NetworkID:       77,
+				ShortID:         shortID,
+				AllowedSNIs:     []string{"fonts.gstatic.com"},
+				FallbackAddr:    "127.0.0.1:443",
+				LocalRouterInfo: serverRI,
+				Replay:          veil.NewReplayRing(),
+				Clock:           clock,
+				FallbackDial: func(context.Context, string) (net.Conn, error) {
+					fallbackCalled.Add(1)
+					return nil, errUnexpectedFallbackDial
+				},
+			})
+			srvErrCh <- hsErr
+		}()
+		if err := writePlainRecord(c1, veil.TLSRecordHandshake, veil.TLSVersion10, ch); err != nil {
+			t.Fatal(err)
+		}
+		_ = c1.Close()
+		if err := <-srvErrCh; !errors.Is(err, ErrHandshake) {
+			t.Fatalf("ServerHandshake(unsupported suite) err = %v, want ErrHandshake", err)
+		}
+		if fallbackCalled.Load() != 0 {
+			t.Fatalf("unsupported cipher suite leaked authenticated client to fallback (%d calls)", fallbackCalled.Load())
+		}
+	})
+
+	// 6: Unauthenticated active probe with distinct X25519 shares in 0x11ec vs 0x001d
+	// (Firefox/OpenSSL behavior) and ExtKeyShare preceding ExtServerName must still
+	// extract SNI and splice cleanly to SNI-resolved fallback when FallbackAddr == "".
+	t.Run("active_probe_distinct_x25519_shares_splices_by_SNI", func(t *testing.T) {
+		var rnd, fakeTok, pubA, pubB [32]byte
+		_, _ = rand.Read(rnd[:])
+		_, _ = rand.Read(fakeTok[:])
+		_, _ = rand.Read(pubA[:])
+		pubB = pubA
+		pubB[0] ^= 0xff
+		_, ek, err := veil.GenerateMLKEM768Key(false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hybrid := append(append([]byte(nil), ek...), pubB[:]...)
+
+		// Build ClientHello with ExtKeyShare BEFORE ExtServerName.
+		var exts []byte
+		appendExt := func(extType uint16, payload []byte) {
+			exts = binary.BigEndian.AppendUint16(exts, extType)
+			exts = binary.BigEndian.AppendUint16(exts, uint16(len(payload)))
+			exts = append(exts, payload...)
+		}
+		ks1 := makeVTLSKeyShareEntry(veil.GroupX25519MLKEM768, hybrid)
+		ks2 := makeVTLSKeyShareEntry(veil.GroupX25519, pubA[:])
+		ks := make([]byte, 2+len(ks1)+len(ks2))
+		binary.BigEndian.PutUint16(ks[:2], uint16(len(ks1)+len(ks2)))
+		copy(ks[2:], ks1)
+		copy(ks[2+len(ks1):], ks2)
+		appendExt(veil.ExtKeyShare, ks)
+		const probeSNI = "fonts.gstatic.com"
+		sniExt := make([]byte, 2+1+2+len(probeSNI))
+		binary.BigEndian.PutUint16(sniExt[:2], uint16(1+2+len(probeSNI)))
+		binary.BigEndian.PutUint16(sniExt[3:5], uint16(len(probeSNI)))
+		copy(sniExt[5:], probeSNI)
+		appendExt(veil.ExtServerName, sniExt)
+		appendExt(veil.ExtSupportedVersions, []byte{0x02, 0x03, 0x04})
+
+		var body []byte
+		body = binary.BigEndian.AppendUint16(body, veil.TLSVersion12)
+		body = append(body, rnd[:]...)
+		body = append(body, byte(len(fakeTok)))
+		body = append(body, fakeTok[:]...)
+		body = binary.BigEndian.AppendUint16(body, 2)
+		body = binary.BigEndian.AppendUint16(body, veil.CipherSuiteAES128GCM)
+		body = append(body, 0x01, 0x00)
+		body = binary.BigEndian.AppendUint16(body, uint16(len(exts)))
+		body = append(body, exts...)
+		probeCH := make([]byte, 4+len(body))
+		probeCH[0] = veil.TLSHandshakeClientHello
+		probeCH[1] = byte(len(body) >> 16)
+		probeCH[2] = byte(len(body) >> 8)
+		probeCH[3] = byte(len(body))
+		copy(probeCH[4:], body)
+
+		c1, c2 := net.Pipe()
+		defer c1.Close()
+		defer c2.Close()
+		fbClient, fbServer := net.Pipe()
+		defer fbClient.Close()
+		defer fbServer.Close()
+
+		var dialedAddr string
+		var dialedMu sync.Mutex
+		go func() {
+			buf := make([]byte, 4096)
+			_, _ = fbServer.Read(buf)
+			_, _ = fbServer.Write([]byte("ORIGIN-OK"))
+			_ = fbServer.Close()
+		}()
+
+		srvErrCh := make(chan error, 1)
+		go func() {
+			_, _, hsErr := ServerHandshake(t.Context(), c2, ServerConfig{
+				StaticPrivate:   serverStatic.Bytes(),
+				NetworkID:       77,
+				ShortID:         shortID,
+				AllowedSNIs:     []string{probeSNI},
+				LocalRouterInfo: serverRI,
+				Replay:          veil.NewReplayRing(),
+				Clock:           clock,
+				FallbackDial: func(_ context.Context, addr string) (net.Conn, error) {
+					dialedMu.Lock()
+					dialedAddr = addr
+					dialedMu.Unlock()
+					return fbClient, nil
+				},
+			})
+			srvErrCh <- hsErr
+		}()
+		if err := writePlainRecord(c1, veil.TLSRecordHandshake, veil.TLSVersion10, probeCH); err != nil {
+			t.Fatal(err)
+		}
+		resp, err := io.ReadAll(c1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(resp) != "ORIGIN-OK" {
+			t.Fatalf("fallback response = %q, want ORIGIN-OK", string(resp))
+		}
+		if err := <-srvErrCh; !errors.Is(err, ErrFallbackSplice) {
+			t.Fatalf("ServerHandshake err = %v, want ErrFallbackSplice", err)
+		}
+		dialedMu.Lock()
+		gotDial := dialedAddr
+		dialedMu.Unlock()
+		if gotDial != "fonts.gstatic.com:443" {
+			t.Fatalf("FallbackDial target = %q, want fonts.gstatic.com:443", gotDial)
+		}
+	})
 }

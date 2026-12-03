@@ -30,7 +30,8 @@ const (
 )
 
 const (
-	AuthFlagFastPath uint8 = 1 << 0
+	AuthFlagFastPath       uint8 = 1 << 0
+	AuthFlagHybridMLKEM768 uint8 = 1 << 1
 )
 
 var (

@@ -18,6 +18,7 @@ import (
 	"gosuda.org/ivnp/dataplane/internal/transport/veil"
 	dataplanevquic "gosuda.org/ivnp/dataplane/internal/transport/vquic"
 	"gosuda.org/ivnp/foundation"
+	"gosuda.org/ivnp/observability"
 )
 
 type veilTestLocal struct {
@@ -248,8 +249,11 @@ func TestVTLSManagerBidirectionalI2NPAndActiveProbeFallback(t *testing.T) {
 	gotAtA := make(chan foundation.I2NPMessage, 4)
 	gotAtB := make(chan foundation.I2NPMessage, 4)
 
+	metricsA := observability.NewRegistry()
+	metricsB := observability.NewRegistry()
 	mgrA, err := NewVTLSManager(VTLSManagerConfig{
 		Peers:         peersA,
+		Metrics:       metricsA,
 		StaticPrivate: keyA.Bytes(),
 		ShortID:       shortID,
 		NetworkID:     netID,
@@ -260,6 +264,7 @@ func TestVTLSManagerBidirectionalI2NPAndActiveProbeFallback(t *testing.T) {
 	}
 	mgrB, err := NewVTLSManager(VTLSManagerConfig{
 		Peers:         peersB,
+		Metrics:       metricsB,
 		StaticPrivate: keyB.Bytes(),
 		ShortID:       shortID,
 		NetworkID:     netID,
@@ -295,6 +300,10 @@ func TestVTLSManagerBidirectionalI2NPAndActiveProbeFallback(t *testing.T) {
 	if err := mgrA.EnsureSession(ctx, localB.Hash()); err != nil {
 		t.Fatalf("VTLS EnsureSession A->B: %v", err)
 	}
+	snapA := metricsA.Snapshot().Transport
+	if snapA.VTLSHandshakeX25519MLKEM768 != 1 || snapA.VTLSHandshakeX25519 != 0 {
+		t.Fatalf("mgrA VTLS handshake metrics = (pq=%d, x25519=%d), want (1, 0)", snapA.VTLSHandshakeX25519MLKEM768, snapA.VTLSHandshakeX25519)
+	}
 	bigPayload := bytes.Repeat([]byte("vtls-payload-"), 1800) // ~23 KiB (multi-record TLS 1.3 chunking)
 	exp := uint64(time.Now().Add(time.Minute).UnixMilli())
 	if err := mgrA.Send(ctx, localB.Hash(), foundation.I2NPMessage{
@@ -310,6 +319,10 @@ func TestVTLSManagerBidirectionalI2NPAndActiveProbeFallback(t *testing.T) {
 		}
 	case <-ctx.Done():
 		t.Fatal("timed out waiting for VTLS message at B")
+	}
+	snapB := metricsB.Snapshot().Transport
+	if snapB.VTLSHandshakeX25519MLKEM768 != 1 || snapB.VTLSHandshakeX25519 != 0 {
+		t.Fatalf("mgrB VTLS handshake metrics = (pq=%d, x25519=%d), want (1, 0)", snapB.VTLSHandshakeX25519MLKEM768, snapB.VTLSHandshakeX25519)
 	}
 
 	// Reply B->A over the same established session.
@@ -359,6 +372,132 @@ func TestVTLSManagerBidirectionalI2NPAndActiveProbeFallback(t *testing.T) {
 	}
 	if string(resp) != mockBanner {
 		t.Fatalf("fallback probe got %q, want %q", string(resp), mockBanner)
+	}
+}
+
+func TestVTLSManagerNonPQSNIRecordsX25519HandshakeMetric(t *testing.T) {
+	now := time.Now().UTC()
+	const netID uint8 = 77
+	keyA, err := veil.GenerateX25519Key()
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyB, err := veil.GenerateX25519Key()
+	if err != nil {
+		t.Fatal(err)
+	}
+	lnA, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lnA.Close()
+	lnB, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lnB.Close()
+
+	addrA := lnA.Addr().(*net.TCPAddr)
+	addrB := lnB.Addr().(*net.TCPAddr)
+	localA := newVeilTestLocal(t, netID, []transportTestAddress{{
+		Transport: "VTLS",
+		Cost:      4,
+		Options: []transportTestOption{
+			{Key: "host", Value: "127.0.0.1"},
+			{Key: "port", Value: strconv.Itoa(addrA.Port)},
+			{Key: "pk", Value: foundation.EncodeI2PBase64(keyA.PublicKey().Bytes())},
+			{Key: "sni", Value: "dns.quad9.net"},
+			{Key: "v", Value: "1"},
+		},
+	}}, now)
+	localB := newVeilTestLocal(t, netID, []transportTestAddress{{
+		Transport: "VTLS",
+		Cost:      4,
+		Options: []transportTestOption{
+			{Key: "host", Value: "127.0.0.1"},
+			{Key: "port", Value: strconv.Itoa(addrB.Port)},
+			{Key: "pk", Value: foundation.EncodeI2PBase64(keyB.PublicKey().Bytes())},
+			{Key: "sni", Value: "dns.quad9.net"},
+			{Key: "v", Value: "1"},
+		},
+	}}, now)
+
+	peersA := newTransportTestPeers()
+	peersB := newTransportTestPeers()
+	if err := peersA.AdmitRouterInfo(localB.Snapshot(), uint64(now.UnixMilli())); err != nil {
+		t.Fatal(err)
+	}
+	if err := peersB.AdmitRouterInfo(localA.Snapshot(), uint64(now.UnixMilli())); err != nil {
+		t.Fatal(err)
+	}
+
+	metricsA := observability.NewRegistry()
+	metricsB := observability.NewRegistry()
+	mgrA, err := NewVTLSManager(VTLSManagerConfig{
+		Peers:         peersA,
+		Metrics:       metricsA,
+		StaticPrivate: keyA.Bytes(),
+		NetworkID:     netID,
+		AllowedSNIs:   []string{"dns.quad9.net"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgrB, err := NewVTLSManager(VTLSManagerConfig{
+		Peers:         peersB,
+		Metrics:       metricsB,
+		StaticPrivate: keyB.Bytes(),
+		NetworkID:     netID,
+		AllowedSNIs:   []string{"dns.quad9.net"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	gotAtB := make(chan foundation.I2NPMessage, 1)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	if err := mgrA.Start(ctx, TransportBindings{
+		VTLS:       lnA,
+		LocalInfo:  localA,
+		Clock:      WallClock{},
+		HandleI2NP: func(foundation.I2NPMessage, uint64, bool) error { return nil },
+	}); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = mgrA.Close(); _ = mgrA.Wait() }()
+	if err := mgrB.Start(ctx, TransportBindings{
+		VTLS:       lnB,
+		LocalInfo:  localB,
+		Clock:      WallClock{},
+		HandleI2NP: func(msg foundation.I2NPMessage, _ uint64, _ bool) error { gotAtB <- msg; return nil },
+	}); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = mgrB.Close(); _ = mgrB.Wait() }()
+
+	if err := mgrA.EnsureSession(ctx, localB.Hash()); err != nil {
+		t.Fatalf("VTLS EnsureSession A->B (dns.quad9.net): %v", err)
+	}
+	if err := mgrA.Send(ctx, localB.Hash(), foundation.I2NPMessage{
+		Header:  foundation.I2NPHeader{Type: foundation.I2NPData, ID: 303, Expiration: uint64(time.Now().Add(time.Minute).UnixMilli())},
+		Payload: []byte("quad9-x25519"),
+	}); err != nil {
+		t.Fatalf("VTLS Send A->B: %v", err)
+	}
+	select {
+	case <-gotAtB:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for VTLS message at B")
+	}
+
+	snapA := metricsA.Snapshot().Transport
+	snapB := metricsB.Snapshot().Transport
+	if snapA.VTLSHandshakeX25519 != 1 || snapA.VTLSHandshakeX25519MLKEM768 != 0 {
+		t.Fatalf("mgrA metrics = (x25519=%d pq=%d), want (1, 0)", snapA.VTLSHandshakeX25519, snapA.VTLSHandshakeX25519MLKEM768)
+	}
+	if snapB.VTLSHandshakeX25519 != 1 || snapB.VTLSHandshakeX25519MLKEM768 != 0 {
+		t.Fatalf("mgrB metrics = (x25519=%d pq=%d), want (1, 0)", snapB.VTLSHandshakeX25519, snapB.VTLSHandshakeX25519MLKEM768)
 	}
 }
 

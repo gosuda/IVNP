@@ -3,6 +3,7 @@ package veil
 import (
 	"bytes"
 	"crypto/ed25519"
+	"crypto/mlkem"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
@@ -948,5 +949,327 @@ func TestVeilNoscanAndCompactLayouts(t *testing.T) {
 	}
 	if span := reflectPtrSpan(reflect.TypeFor[FallbackFlow]()); span > 16 {
 		t.Fatalf("FallbackFlow ptrSpan = %d, want <= 16", span)
+	}
+}
+
+func buildRawClientHelloWithExtensions(random [32]byte, sessID []byte, exts []byte) []byte {
+	var body []byte
+	body = binary.BigEndian.AppendUint16(body, TLSVersion12)
+	body = append(body, random[:]...)
+	body = append(body, byte(len(sessID)))
+	body = append(body, sessID...)
+	body = binary.BigEndian.AppendUint16(body, 2)
+	body = binary.BigEndian.AppendUint16(body, CipherSuiteAES128GCM)
+	body = append(body, 0x01, 0x00)
+	body = binary.BigEndian.AppendUint16(body, uint16(len(exts)))
+	body = append(body, exts...)
+	return wrapHandshake(TLSHandshakeClientHello, body)
+}
+
+func encodeKeyShareEntry(group uint16, key []byte) []byte {
+	out := make([]byte, 4+len(key))
+	binary.BigEndian.PutUint16(out[0:2], group)
+	binary.BigEndian.PutUint16(out[2:4], uint16(len(key)))
+	copy(out[4:], key)
+	return out
+}
+
+func encodeKeyShareExt(entries ...[]byte) []byte {
+	total := 0
+	for _, e := range entries {
+		total += len(e)
+	}
+	out := make([]byte, 2+total)
+	binary.BigEndian.PutUint16(out[0:2], uint16(total))
+	off := 2
+	for _, e := range entries {
+		off += copy(out[off:], e)
+	}
+	return out
+}
+
+func TestTLS13HybridMLKEM768KeyShareParsingAndValidation(t *testing.T) {
+	dk, ek, err := GenerateMLKEM768Key(false)
+	if err != nil {
+		t.Fatalf("GenerateMLKEM768Key(false): %v", err)
+	}
+	if len(ek) != mlkem.EncapsulationKeySize768 {
+		t.Fatalf("ek len = %d, want %d", len(ek), mlkem.EncapsulationKeySize768)
+	}
+	parsedEK, err := mlkem.NewEncapsulationKey768(ek)
+	if err != nil {
+		t.Fatalf("NewEncapsulationKey768: %v", err)
+	}
+	encSS, ct := parsedEK.Encapsulate()
+	decSS, err := dk.Decapsulate(ct)
+	if err != nil || !bytes.Equal(encSS, decSS) {
+		t.Fatalf("ML-KEM round-trip failed: eq=%t err=%v", bytes.Equal(encSS, decSS), err)
+	}
+
+	detDK1, detEK1, err := GenerateMLKEM768Key(true)
+	if err != nil {
+		t.Fatalf("GenerateMLKEM768Key(true) #1: %v", err)
+	}
+	_, detEK2, err := GenerateMLKEM768Key(true)
+	if err != nil {
+		t.Fatalf("GenerateMLKEM768Key(true) #2: %v", err)
+	}
+	if !bytes.Equal(detEK1, detEK2) || bytes.Equal(detEK1, ek) {
+		t.Fatal("GenerateMLKEM768Key deterministic/random invariants failed")
+	}
+	detParsedEK, err := mlkem.NewEncapsulationKey768(detEK1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	detSS, detCT := detParsedEK.Encapsulate()
+	detDec, err := detDK1.Decapsulate(detCT)
+	if err != nil || !bytes.Equal(detSS, detDec) {
+		t.Fatalf("deterministic ML-KEM round-trip failed: err=%v", err)
+	}
+
+	// RFC 10024 combined shared secret: mlkemSS || x25519SS.
+	var x25519SS [32]byte
+	for i := range x25519SS {
+		x25519SS[i] = byte(0x40 + i)
+	}
+	combined, err := CombineX25519MLKEM768SharedSecret(encSS, x25519SS[:])
+	if err != nil {
+		t.Fatalf("CombineX25519MLKEM768SharedSecret: %v", err)
+	}
+	if !bytes.Equal(combined[:32], encSS) || !bytes.Equal(combined[32:], x25519SS[:]) {
+		t.Fatal("CombineX25519MLKEM768SharedSecret ordering mismatch (must be mlkemSS || x25519SS)")
+	}
+	if _, err := CombineX25519MLKEM768SharedSecret(encSS[:31], x25519SS[:]); !errors.Is(err, ErrMalformedTLS) {
+		t.Fatalf("short mlkemSS err = %v, want ErrMalformedTLS", err)
+	}
+	if _, err := CombineX25519MLKEM768SharedSecret(encSS, x25519SS[:31]); !errors.Is(err, ErrMalformedTLS) {
+		t.Fatalf("short x25519SS err = %v, want ErrMalformedTLS", err)
+	}
+
+	if KeyShareGroupName(GroupX25519MLKEM768) != "X25519MLKEM768" ||
+		KeyShareGroupName(GroupX25519) != "X25519" ||
+		KeyShareGroupName(0x9999) != "unknown" {
+		t.Fatal("KeyShareGroupName mismatch")
+	}
+
+	var random, x25519Pub, otherX25519 [32]byte
+	_, _ = rand.Read(random[:])
+	_, _ = rand.Read(x25519Pub[:])
+	otherX25519 = x25519Pub
+	otherX25519[0] ^= 0xff
+
+	hybridShare := append(append([]byte(nil), ek...), x25519Pub[:]...)
+	mismatchedHybrid := append(append([]byte(nil), ek...), otherX25519[:]...)
+	svPayload := []byte{0x02, 0x03, 0x04}
+
+	// Valid ClientHello with both 0x11ec and 0x001d extracts zero-copy ML-KEM EK.
+	ch, err := BuildClientHello(ClientHelloParams{
+		SNI:              "fonts.gstatic.com",
+		Random:           random,
+		LegacySessionID:  random[:],
+		KeyShareX25519:   x25519Pub,
+		KeyShareMLKEM768: ek,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsed, err := ParseClientHello(ch)
+	if err != nil {
+		t.Fatalf("ParseClientHello valid hybrid: %v", err)
+	}
+	if !parsed.HasKeyShareX25519 || !parsed.HasKeyShareMLKEM768 ||
+		parsed.KeyShareX25519 != x25519Pub || !bytes.Equal(parsed.KeyShareMLKEM768, ek) {
+		t.Fatalf("parsed hybrid ClientHello mismatch: hasX=%t hasPQ=%t ekLen=%d", parsed.HasKeyShareX25519, parsed.HasKeyShareMLKEM768, len(parsed.KeyShareMLKEM768))
+	}
+
+	// Hybrid-only ClientHello (0x11ec without standalone 0x001d) fills KeyShareX25519 from trailing 32B.
+	var hybridOnlyExts []byte
+	hybridOnlyExts = appendExtension(hybridOnlyExts, ExtSupportedVersions, svPayload)
+	hybridOnlyExts = appendExtension(hybridOnlyExts, ExtKeyShare, encodeKeyShareExt(encodeKeyShareEntry(GroupX25519MLKEM768, hybridShare)))
+	hybridOnlyExts = appendExtension(hybridOnlyExts, ExtServerName, encodeSNIExtension("fonts.gstatic.com"))
+	parsedHybridOnly, err := ParseClientHello(buildRawClientHelloWithExtensions(random, random[:], hybridOnlyExts))
+	if err != nil {
+		t.Fatalf("ParseClientHello hybrid-only: %v", err)
+	}
+	if !parsedHybridOnly.HasKeyShareX25519 || !parsedHybridOnly.HasKeyShareMLKEM768 ||
+		parsedHybridOnly.KeyShareX25519 != x25519Pub || !bytes.Equal(parsedHybridOnly.KeyShareMLKEM768, ek) {
+		t.Fatalf("hybrid-only ClientHello failed to populate X25519 + ML-KEM: %+v", parsedHybridOnly)
+	}
+
+	// Negative ClientHello key_share cases: all rejected with ErrMalformedTLS,
+	// key shares cleared, and SNI still extracted even when ExtKeyShare precedes ExtServerName.
+	negCases := []struct {
+		name string
+		exts func() []byte
+	}{
+		{
+			name: "mismatched_0x11ec_vs_0x001d",
+			exts: func() []byte {
+				var e []byte
+				e = appendExtension(e, ExtKeyShare, encodeKeyShareExt(
+					encodeKeyShareEntry(GroupX25519MLKEM768, mismatchedHybrid),
+					encodeKeyShareEntry(GroupX25519, x25519Pub[:]),
+				))
+				e = appendExtension(e, ExtServerName, encodeSNIExtension("fonts.gstatic.com"))
+				e = appendExtension(e, ExtSupportedVersions, svPayload)
+				return e
+			},
+		},
+		{
+			name: "duplicate_key_share_extension",
+			exts: func() []byte {
+				var e []byte
+				e = appendExtension(e, ExtKeyShare, encodeKeyShareExt(encodeKeyShareEntry(GroupX25519, x25519Pub[:])))
+				e = appendExtension(e, ExtKeyShare, encodeKeyShareExt(encodeKeyShareEntry(GroupX25519MLKEM768, hybridShare)))
+				e = appendExtension(e, ExtServerName, encodeSNIExtension("fonts.gstatic.com"))
+				e = appendExtension(e, ExtSupportedVersions, svPayload)
+				return e
+			},
+		},
+		{
+			name: "duplicate_x25519_group",
+			exts: func() []byte {
+				var e []byte
+				e = appendExtension(e, ExtKeyShare, encodeKeyShareExt(
+					encodeKeyShareEntry(GroupX25519, x25519Pub[:]),
+					encodeKeyShareEntry(GroupX25519, x25519Pub[:]),
+				))
+				e = appendExtension(e, ExtServerName, encodeSNIExtension("fonts.gstatic.com"))
+				e = appendExtension(e, ExtSupportedVersions, svPayload)
+				return e
+			},
+		},
+		{
+			name: "duplicate_hybrid_group",
+			exts: func() []byte {
+				var e []byte
+				e = appendExtension(e, ExtKeyShare, encodeKeyShareExt(
+					encodeKeyShareEntry(GroupX25519MLKEM768, hybridShare),
+					encodeKeyShareEntry(GroupX25519MLKEM768, hybridShare),
+				))
+				e = appendExtension(e, ExtServerName, encodeSNIExtension("fonts.gstatic.com"))
+				e = appendExtension(e, ExtSupportedVersions, svPayload)
+				return e
+			},
+		},
+		{
+			name: "wrong_x25519_length",
+			exts: func() []byte {
+				var e []byte
+				e = appendExtension(e, ExtKeyShare, encodeKeyShareExt(encodeKeyShareEntry(GroupX25519, x25519Pub[:31])))
+				e = appendExtension(e, ExtServerName, encodeSNIExtension("fonts.gstatic.com"))
+				e = appendExtension(e, ExtSupportedVersions, svPayload)
+				return e
+			},
+		},
+		{
+			name: "wrong_hybrid_length",
+			exts: func() []byte {
+				var e []byte
+				e = appendExtension(e, ExtKeyShare, encodeKeyShareExt(encodeKeyShareEntry(GroupX25519MLKEM768, hybridShare[:len(hybridShare)-1])))
+				e = appendExtension(e, ExtServerName, encodeSNIExtension("fonts.gstatic.com"))
+				e = appendExtension(e, ExtSupportedVersions, svPayload)
+				return e
+			},
+		},
+	}
+	for _, tc := range negCases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, parseErr := ParseClientHello(buildRawClientHelloWithExtensions(random, random[:], tc.exts()))
+			if !errors.Is(parseErr, ErrMalformedTLS) {
+				t.Fatalf("ParseClientHello(%s) err = %v, want ErrMalformedTLS", tc.name, parseErr)
+			}
+			if got.HasKeyShareX25519 || got.HasKeyShareMLKEM768 || got.KeyShareMLKEM768 != nil {
+				t.Fatalf("ParseClientHello(%s) leaked key shares after error: %+v", tc.name, got)
+			}
+			if got.SNI != "fonts.gstatic.com" {
+				t.Fatalf("ParseClientHello(%s) SNI = %q, want fonts.gstatic.com preserved for fallback routing", tc.name, got.SNI)
+			}
+		})
+	}
+
+	// ServerHello X25519MLKEM768 (1120B) and X25519 (32B) round-trip + malformed rejections.
+	var serverHybridKS [mlkem.CiphertextSize768 + 32]byte
+	copy(serverHybridKS[:mlkem.CiphertextSize768], ct)
+	copy(serverHybridKS[mlkem.CiphertextSize768:], x25519Pub[:])
+	shPQ := BuildServerHelloWithKeyShare(random, random[:], CipherSuiteAES128GCM, GroupX25519MLKEM768, serverHybridKS[:])
+	parsedSHPQ, err := ParseServerHello(shPQ)
+	if err != nil {
+		t.Fatalf("ParseServerHello(PQ): %v", err)
+	}
+	validPQHeader := parsedSHPQ.SelectedTLS13 && parsedSHPQ.HasKeyShare && parsedSHPQ.KeyShareGroup == GroupX25519MLKEM768
+	validPQKeys := bytes.Equal(parsedSHPQ.KeyShareMLKEM768CT, ct) && parsedSHPQ.KeyShareX25519 == x25519Pub
+	if !validPQHeader || !validPQKeys {
+		t.Fatalf("ParseServerHello(PQ) mismatch: %+v", parsedSHPQ)
+	}
+	shX := BuildServerHello(random, random[:], CipherSuiteChaCha20Poly1305, x25519Pub)
+	parsedSHX, err := ParseServerHello(shX)
+	if err != nil || !parsedSHX.HasKeyShare || parsedSHX.KeyShareGroup != GroupX25519 || parsedSHX.KeyShareX25519 != x25519Pub {
+		t.Fatalf("ParseServerHello(X25519) = %+v err=%v", parsedSHX, err)
+	}
+	// Wrong 0x11ec length in ServerHello must fail.
+	badSHLen := BuildServerHelloWithKeyShare(random, random[:], CipherSuiteAES128GCM, GroupX25519MLKEM768, serverHybridKS[:mlkem.CiphertextSize768+31])
+	if _, err := ParseServerHello(badSHLen); !errors.Is(err, ErrMalformedTLS) {
+		t.Fatalf("ParseServerHello(short 0x11ec) err = %v, want ErrMalformedTLS", err)
+	}
+	// Duplicate ExtKeyShare in ServerHello must fail.
+	var dupSHExts []byte
+	dupSHExts = appendExtension(dupSHExts, ExtSupportedVersions, []byte{0x03, 0x04})
+	dupSHExts = appendExtension(dupSHExts, ExtKeyShare, encodeKeyShareEntry(GroupX25519, x25519Pub[:]))
+	dupSHExts = appendExtension(dupSHExts, ExtKeyShare, encodeKeyShareEntry(GroupX25519, x25519Pub[:]))
+	var dupSHBody []byte
+	dupSHBody = binary.BigEndian.AppendUint16(dupSHBody, TLSVersion12)
+	dupSHBody = append(dupSHBody, random[:]...)
+	dupSHBody = append(dupSHBody, 0)
+	dupSHBody = binary.BigEndian.AppendUint16(dupSHBody, CipherSuiteAES128GCM)
+	dupSHBody = append(dupSHBody, 0)
+	dupSHBody = binary.BigEndian.AppendUint16(dupSHBody, uint16(len(dupSHExts)))
+	dupSHBody = append(dupSHBody, dupSHExts...)
+	if gotDup, err := ParseServerHello(wrapHandshake(TLSHandshakeServerHello, dupSHBody)); !errors.Is(err, ErrMalformedTLS) || gotDup.SelectedTLS13 || gotDup.HasKeyShare {
+		t.Fatalf("ParseServerHello(duplicate ExtKeyShare) = %+v err=%v, want zero + ErrMalformedTLS", gotDup, err)
+	}
+	// Duplicate ExtSupportedVersions (including conflicting 0x0304 then 0x0303) must fail with zero struct.
+	var dupSVExts []byte
+	dupSVExts = appendExtension(dupSVExts, ExtSupportedVersions, []byte{0x03, 0x04})
+	dupSVExts = appendExtension(dupSVExts, ExtKeyShare, encodeKeyShareEntry(GroupX25519, x25519Pub[:]))
+	dupSVExts = appendExtension(dupSVExts, ExtSupportedVersions, []byte{0x03, 0x03})
+	var dupSVBody []byte
+	dupSVBody = binary.BigEndian.AppendUint16(dupSVBody, TLSVersion12)
+	dupSVBody = append(dupSVBody, random[:]...)
+	dupSVBody = append(dupSVBody, 0)
+	dupSVBody = binary.BigEndian.AppendUint16(dupSVBody, CipherSuiteAES128GCM)
+	dupSVBody = append(dupSVBody, 0)
+	dupSVBody = binary.BigEndian.AppendUint16(dupSVBody, uint16(len(dupSVExts)))
+	dupSVBody = append(dupSVBody, dupSVExts...)
+	if gotSV, err := ParseServerHello(wrapHandshake(TLSHandshakeServerHello, dupSVBody)); !errors.Is(err, ErrMalformedTLS) || gotSV.SelectedTLS13 || gotSV.HasKeyShare {
+		t.Fatalf("ParseServerHello(duplicate ExtSupportedVersions) = %+v err=%v, want zero + ErrMalformedTLS", gotSV, err)
+	}
+}
+
+func TestServerAllowsPQForSNI(t *testing.T) {
+	cases := []struct {
+		name         string
+		sni          string
+		fallbackAddr string
+		forceCustom  bool
+		want         bool
+	}{
+		{"catalog_pq_host", "fonts.gstatic.com", "fonts.gstatic.com:443", false, true},
+		{"catalog_pq_apple", "swcdn.apple.com", "swcdn.apple.com:443", false, true},
+		{"catalog_non_pq_quad9_external", "dns.quad9.net", "dns.quad9.net:443", false, false},
+		{"catalog_non_pq_quad9_loopback_force", "dns.quad9.net", "127.0.0.1:443", true, false},
+		{"catalog_non_pq_ubuntu", "archive.ubuntu.com", "127.0.0.1:443", true, false},
+		{"custom_sni_external_default", "custom-origin.example", "203.0.113.10:443", false, false},
+		{"custom_sni_empty_fallback_default", "custom-origin.example", "", false, false},
+		{"custom_sni_loopback_v4", "custom-origin.example", "127.0.0.1:8443", false, true},
+		{"custom_sni_loopback_v6", "custom-origin.example", "[::1]:8443", false, true},
+		{"custom_sni_external_force", "custom-origin.example", "203.0.113.10:443", true, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ServerAllowsPQForSNI(tc.sni, tc.fallbackAddr, tc.forceCustom); got != tc.want {
+				t.Fatalf("ServerAllowsPQForSNI(%q, %q, %t) = %t, want %t", tc.sni, tc.fallbackAddr, tc.forceCustom, got, tc.want)
+			}
+		})
 	}
 }

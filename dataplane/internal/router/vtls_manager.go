@@ -716,7 +716,7 @@ func (m *VTLSManager) acceptOne(conn net.Conn) {
 		return
 	}
 	if m.logger != nil {
-		m.logger.Info("authenticated vtls session established", "transport", "VTLS", "peer", routerHashDiagnostic(peerInfo.Hash()), "direction", "inbound")
+		m.logger.Info("authenticated vtls session established", "transport", "VTLS", "peer", routerHashDiagnostic(peerInfo.Hash()), "direction", "inbound", "group", veil.KeyShareGroupName(session.NegotiatedGroup()))
 	}
 }
 
@@ -825,9 +825,21 @@ func (m *VTLSManager) openOutbound(ctx context.Context, peer foundation.Hash) er
 		return ErrVTLSSession
 	}
 	if m.logger != nil {
-		m.logger.Info("authenticated vtls session established", "transport", "VTLS", "peer", routerHashDiagnostic(peer), "direction", "outbound", "sni", picked.Host)
+		m.logger.Info("authenticated vtls session established", "transport", "VTLS", "peer", routerHashDiagnostic(peer), "direction", "outbound", "sni", picked.Host, "group", veil.KeyShareGroupName(session.NegotiatedGroup()))
 	}
 	return nil
+}
+
+func (m *VTLSManager) recordHandshakeGroup(group uint16) {
+	if m.metrics == nil {
+		return
+	}
+	switch group {
+	case veil.GroupX25519MLKEM768:
+		m.metrics.IncTransportVTLSHandshakeX25519MLKEM768()
+	case veil.GroupX25519:
+		m.metrics.IncTransportVTLSHandshakeX25519()
+	}
 }
 
 // +checklocksexclude:m.mu
@@ -851,6 +863,7 @@ func (m *VTLSManager) installContext(ctx context.Context, peer foundation.Hash, 
 		if m.metrics != nil {
 			m.metrics.SetTransportVTLSSessions(uint64(len(m.sessions)))
 			m.metrics.IncTransportConnections()
+			m.recordHandshakeGroup(session.NegotiatedGroup())
 		}
 		m.wg.Add(1)
 		m.mu.Unlock()
@@ -874,6 +887,9 @@ func (m *VTLSManager) installContext(ctx context.Context, peer foundation.Hash, 
 	now := m.clockNowLocked()
 	m.sessions[peer] = session
 	m.sessionsInbound[peer] = inbound
+	if m.metrics != nil {
+		m.recordHandshakeGroup(session.NegotiatedGroup())
+	}
 	drainDisplaced := len(m.drainingSessions) < vtlsMaxDrainingSessions
 	if drainDisplaced {
 		m.drainingSessions[displaced] = struct{}{}

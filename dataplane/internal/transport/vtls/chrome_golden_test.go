@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/ecdh"
 	"crypto/ed25519"
+	"crypto/mlkem"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -138,6 +139,14 @@ func TestGoldenChrome158VTLSWireHandshakeAndRecordShape(t *testing.T) {
 	ccsOff := 5 + shRecLen
 	if len(srvFlight) <= ccsOff+6 || srvFlight[ccsOff] != veil.TLSRecordChangeCipherSpec || srvFlight[ccsOff+6] != veil.TLSRecordApplicationData {
 		t.Fatalf("server flight not coalesced as ServerHello + CCS + AppData (len=%d ccsOff=%d)", len(srvFlight), ccsOff)
+	}
+	parsedSH, err := veil.ParseServerHello(srvFlight[5:ccsOff])
+	if err != nil {
+		t.Fatalf("ParseServerHello on wire server flight: %v", err)
+	}
+	if parsedSH.KeyShareGroup != veil.GroupX25519MLKEM768 || len(parsedSH.KeyShareMLKEM768CT) != mlkem.CiphertextSize768 {
+		t.Fatalf("wire ServerHello key_share = (group=0x%04x ctLen=%d), want X25519MLKEM768 (%dB)",
+			parsedSH.KeyShareGroup, len(parsedSH.KeyShareMLKEM768CT), mlkem.CiphertextSize768)
 	}
 
 	// 3. Post-handshake TLS 1.3 ApplicationData records stay aligned to 16,383B inner payload chunks.

@@ -662,6 +662,9 @@ func TestRegistryTransportVeilSessionsAndPrometheus(t *testing.T) {
 	reg.SetTransportSSU2Sessions(3)
 	reg.SetTransportVTLSSessions(5)
 	reg.SetTransportVQUICSessions(7)
+	reg.IncTransportVTLSHandshakeX25519()
+	reg.IncTransportVTLSHandshakeX25519MLKEM768()
+	reg.IncTransportVTLSHandshakeX25519MLKEM768()
 
 	snap := reg.Snapshot().Transport
 	if snap.NTCP2Sessions != 2 || snap.SSU2Sessions != 3 || snap.VTLSSessions != 5 || snap.VQUICSessions != 7 {
@@ -669,6 +672,9 @@ func TestRegistryTransportVeilSessionsAndPrometheus(t *testing.T) {
 	}
 	if snap.Sessions != 17 {
 		t.Fatalf("total transport sessions = %d, want 17", snap.Sessions)
+	}
+	if snap.VTLSHandshakeX25519 != 1 || snap.VTLSHandshakeX25519MLKEM768 != 2 {
+		t.Fatalf("vtls handshake group counters = (x25519=%d pq=%d), want (1, 2)", snap.VTLSHandshakeX25519, snap.VTLSHandshakeX25519MLKEM768)
 	}
 
 	wire := string(prometheusText(reg.Snapshot()))
@@ -678,6 +684,8 @@ func TestRegistryTransportVeilSessionsAndPrometheus(t *testing.T) {
 		"ivnp_transport_ssu2_sessions 3\n",
 		"ivnp_transport_vtls_sessions 5\n",
 		"ivnp_transport_vquic_sessions 7\n",
+		"ivnp_transport_vtls_handshake_x25519_total 1\n",
+		"ivnp_transport_vtls_handshake_x25519mlkem768_total 2\n",
 	} {
 		if !strings.Contains(wire, want) {
 			t.Fatalf("prometheus output missing %q", want)

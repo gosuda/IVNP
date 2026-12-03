@@ -3,6 +3,7 @@ package vquic
 import (
 	"bytes"
 	"context"
+	"crypto/mlkem"
 	"crypto/rand"
 	"encoding/binary"
 	"errors"
@@ -755,5 +756,45 @@ func TestUDPFallbackProxyEmptyTargetReusesExistingSlotOnly(t *testing.T) {
 	}
 	if dials != 1 {
 		t.Fatalf("empty target reopened closed slot: dials=%d, want 1", dials)
+	}
+}
+
+func TestVQUICRejectsUnexpectedMLKEMServerHello(t *testing.T) {
+	serverStatic, err := veil.GenerateX25519Key()
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(1_750_000_000, 0).UTC()
+	cliState, _, err := BuildClientInitial(ClientConfig{
+		ServerStaticPublic: serverStatic.PublicKey().Bytes(),
+		NetworkID:          77,
+		SNI:                "fonts.gstatic.com",
+		LocalRouterInfo:    bytes.Repeat([]byte("C"), 128),
+		Clock:              func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("BuildClientInitial: %v", err)
+	}
+	defer cliState.Wipe()
+
+	serverEph, err := veil.GenerateX25519Key()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var srvRand [32]byte
+	_, _ = rand.Read(srvRand[:])
+	forgedShare := make([]byte, mlkem.CiphertextSize768+32)
+	_, _ = rand.Read(forgedShare[:mlkem.CiphertextSize768])
+	copy(forgedShare[mlkem.CiphertextSize768:], serverEph.PublicKey().Bytes())
+	shMsg := veil.BuildServerHelloWithKeyShare(srvRand, nil, veil.CipherSuiteAES128GCM, veil.GroupX25519MLKEM768, forgedShare)
+
+	var srvSCID [ConnIDLen]byte
+	_, _ = rand.Read(srvSCID[:])
+	forgedInit, err := BuildLongHeaderPacket(PacketTypeInitial, cliState.scid[:cliState.scidLen], srvSCID[:], nil, 1, AppendCryptoFrame(nil, 0, shMsg), cliState.serverInit, 0)
+	if err != nil {
+		t.Fatalf("BuildLongHeaderPacket: %v", err)
+	}
+	if _, _, _, _, err := cliState.ProcessServerFlight(forgedInit); !errors.Is(err, ErrHandshake) {
+		t.Fatalf("ProcessServerFlight(unexpected 0x11ec) err = %v, want ErrHandshake", err)
 	}
 }

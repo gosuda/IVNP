@@ -132,6 +132,8 @@ type ParsedClientHello struct {
 	ALPN                []string
 	KeyShareX25519      [32]byte
 	HasKeyShareX25519   bool
+	KeyShareMLKEM768    []byte // zero-copy 1184B ML-KEM-768 encapsulation key view
+	HasKeyShareMLKEM768 bool
 	QUICTransportParams []byte
 	SupportsTLS13       bool
 	SupportsChaCha20    bool
@@ -141,12 +143,51 @@ type ParsedClientHello struct {
 
 // ParsedServerHello holds fields extracted from a TLS 1.3 ServerHello.
 type ParsedServerHello struct {
-	Random          [32]byte
-	LegacySessionID []byte
-	CipherSuite     uint16
-	KeyShareX25519  [32]byte
-	HasKeyShare     bool
-	SelectedTLS13   bool
+	Random             [32]byte
+	LegacySessionID    []byte
+	CipherSuite        uint16
+	KeyShareGroup      uint16
+	KeyShareX25519     [32]byte
+	KeyShareMLKEM768CT []byte // zero-copy 1088B ML-KEM-768 ciphertext view
+	HasKeyShare        bool
+	SelectedTLS13      bool
+}
+
+// KeyShareGroupName returns a canonical human-readable name for group.
+func KeyShareGroupName(group uint16) string {
+	switch group {
+	case GroupX25519MLKEM768:
+		return "X25519MLKEM768"
+	case GroupX25519:
+		return "X25519"
+	default:
+		return "unknown"
+	}
+}
+
+// CombineX25519MLKEM768SharedSecret concatenates the 32-byte ML-KEM-768 shared
+// secret followed by the 32-byte X25519 shared secret per RFC 10024. Callers
+// must wipe the returned array with clear after HKDF derivation.
+func CombineX25519MLKEM768SharedSecret(mlkemSS, x25519SS []byte) ([64]byte, error) {
+	var combined [64]byte
+	if len(mlkemSS) != mlkem.SharedKeySize || len(x25519SS) != 32 {
+		return combined, ErrMalformedTLS
+	}
+	copy(combined[:mlkem.SharedKeySize], mlkemSS)
+	copy(combined[mlkem.SharedKeySize:], x25519SS)
+	return combined, nil
+}
+
+// ServerAllowsPQForSNI reports whether a Veil server should negotiate
+// X25519MLKEM768 (0x11ec) for sni so its ServerHello matches the real fallback
+// origin's post-quantum capability. Built-in catalog hosts follow FlagServerPQ;
+// non-catalog operator domains enable PQ only for loopback fallback targets or
+// explicit forceCustomPQ opt-in.
+func ServerAllowsPQForSNI(sni, fallbackAddr string, forceCustomPQ bool) bool {
+	if profile, ok := LookupSNIProfile(sni); ok {
+		return profile.SupportsServerPQ()
+	}
+	return IsLoopbackFallbackAddr(fallbackAddr) || forceCustomPQ
 }
 
 // BuildClientHello encodes a Chrome 158 BoringSSL / QUICHE-aligned RFC 8446 /
@@ -393,6 +434,8 @@ func ParseClientHello(handshakeMsg []byte) (ParsedClientHello, error) {
 
 func parseClientHelloExtensions(extSlice []byte, parsed *ParsedClientHello) error {
 	cursor := wire.NewCursor(extSlice)
+	seenKeyShareExt := false
+	var keyShareErr error
 	for cursor.Remaining() > 0 {
 		extType, err := cursor.ReadU16()
 		if err != nil {
@@ -406,11 +449,31 @@ func parseClientHelloExtensions(extSlice []byte, parsed *ParsedClientHello) erro
 		if err != nil {
 			return ErrMalformedTLS
 		}
+		if extType == ExtKeyShare {
+			if seenKeyShareExt {
+				clearParsedClientKeyShares(parsed)
+				keyShareErr = ErrMalformedTLS
+				continue
+			}
+			seenKeyShareExt = true
+			if err := parseClientKeyShares(data, parsed); err != nil {
+				clearParsedClientKeyShares(parsed)
+				keyShareErr = err
+			}
+			continue
+		}
 		if err := applyClientHelloExtension(extType, data, parsed); err != nil {
 			return err
 		}
 	}
-	return nil
+	return keyShareErr
+}
+
+func clearParsedClientKeyShares(parsed *ParsedClientHello) {
+	clear(parsed.KeyShareX25519[:])
+	parsed.HasKeyShareX25519 = false
+	parsed.KeyShareMLKEM768 = nil
+	parsed.HasKeyShareMLKEM768 = false
 }
 
 func applyClientHelloExtension(extType uint16, data []byte, parsed *ParsedClientHello) error {
@@ -430,11 +493,6 @@ func applyClientHelloExtension(extType uint16, data []byte, parsed *ParsedClient
 	case ExtSupportedVersions:
 		if parseClientSupportedVersions(data) {
 			parsed.SupportsTLS13 = true
-		}
-	case ExtKeyShare:
-		if key, ok := parseClientKeyShareX25519(data); ok {
-			parsed.KeyShareX25519 = key
-			parsed.HasKeyShareX25519 = true
 		}
 	case ExtSignatureAlgorithms:
 		parsed.OffersEd25519 = signatureAlgorithmsContains(data, SigSchemeEd25519)
@@ -460,14 +518,21 @@ func signatureAlgorithmsContains(data []byte, target uint16) bool {
 	return false
 }
 
-// BuildServerHello encodes an RFC 8446 TLS 1.3 ServerHello handshake message.
+// BuildServerHello encodes an RFC 8446 TLS 1.3 ServerHello with an X25519 key share.
 func BuildServerHello(random [32]byte, legacySessionID []byte, cipherSuite uint16, serverKeyShare [32]byte) []byte {
+	return BuildServerHelloWithKeyShare(random, legacySessionID, cipherSuite, GroupX25519, serverKeyShare[:])
+}
+
+// BuildServerHelloWithKeyShare encodes an RFC 8446 TLS 1.3 ServerHello carrying
+// an arbitrary named group key_share entry (32B for GroupX25519 or 1120B
+// mlkem768_ct || x25519_pub for GroupX25519MLKEM768).
+func BuildServerHelloWithKeyShare(random [32]byte, legacySessionID []byte, cipherSuite uint16, group uint16, serverKeyShare []byte) []byte {
 	var exts []byte
 	exts = appendExtension(exts, ExtSupportedVersions, []byte{0x03, 0x04})
-	keyShare := make([]byte, 4+32)
-	binary.BigEndian.PutUint16(keyShare[0:2], GroupX25519)
-	binary.BigEndian.PutUint16(keyShare[2:4], 32)
-	copy(keyShare[4:], serverKeyShare[:])
+	keyShare := make([]byte, 4+len(serverKeyShare))
+	binary.BigEndian.PutUint16(keyShare[0:2], group)
+	binary.BigEndian.PutUint16(keyShare[2:4], uint16(len(serverKeyShare)))
+	copy(keyShare[4:], serverKeyShare)
 	exts = appendExtension(exts, ExtKeyShare, keyShare)
 
 	var body []byte
@@ -488,76 +553,122 @@ func ParseServerHello(handshakeMsg []byte) (ParsedServerHello, error) {
 	cursor := wire.NewCursor(handshakeMsg)
 	msgType, err := cursor.ReadU8()
 	if err != nil || msgType != TLSHandshakeServerHello {
-		return parsed, ErrMalformedTLS
+		return ParsedServerHello{}, ErrMalformedTLS
 	}
 	bodyLen, err := readUint24(&cursor)
 	if err != nil || cursor.Remaining() != bodyLen {
-		return parsed, ErrMalformedTLS
+		return ParsedServerHello{}, ErrMalformedTLS
 	}
 	bodySlice, err := cursor.ReadBytes(bodyLen)
 	if err != nil {
-		return parsed, ErrMalformedTLS
+		return ParsedServerHello{}, ErrMalformedTLS
 	}
 	body := wire.NewCursor(bodySlice)
 	if _, err := body.ReadU16(); err != nil {
-		return parsed, ErrMalformedTLS
+		return ParsedServerHello{}, ErrMalformedTLS
 	}
 	randomSlice, err := body.ReadBytes(32)
 	if err != nil {
-		return parsed, ErrMalformedTLS
+		return ParsedServerHello{}, ErrMalformedTLS
 	}
 	copy(parsed.Random[:], randomSlice)
 	sessionIDLen, err := body.ReadU8()
 	if err != nil || sessionIDLen > 32 {
-		return parsed, ErrMalformedTLS
+		return ParsedServerHello{}, ErrMalformedTLS
 	}
 	parsed.LegacySessionID, err = body.ReadBytes(int(sessionIDLen))
 	if err != nil {
-		return parsed, ErrMalformedTLS
+		return ParsedServerHello{}, ErrMalformedTLS
 	}
 	parsed.CipherSuite, err = body.ReadU16()
 	if err != nil {
-		return parsed, ErrMalformedTLS
+		return ParsedServerHello{}, ErrMalformedTLS
 	}
 	if _, err := body.ReadU8(); err != nil {
-		return parsed, ErrMalformedTLS
+		return ParsedServerHello{}, ErrMalformedTLS
 	}
 	extTotalLen, err := body.ReadU16()
-	if err != nil || body.Remaining() < int(extTotalLen) {
-		return parsed, ErrMalformedTLS
+	if err != nil || body.Remaining() != int(extTotalLen) {
+		return ParsedServerHello{}, ErrMalformedTLS
 	}
 	extSlice, err := body.ReadBytes(int(extTotalLen))
 	if err != nil {
-		return parsed, ErrMalformedTLS
+		return ParsedServerHello{}, ErrMalformedTLS
 	}
 	extCur := wire.NewCursor(extSlice)
+	seenKeyShareExt := false
+	seenSupportedVersionsExt := false
 	for extCur.Remaining() > 0 {
 		extType, err := extCur.ReadU16()
 		if err != nil {
-			return parsed, ErrMalformedTLS
+			return ParsedServerHello{}, ErrMalformedTLS
 		}
 		extLen, err := extCur.ReadU16()
 		if err != nil {
-			return parsed, ErrMalformedTLS
+			return ParsedServerHello{}, ErrMalformedTLS
 		}
 		data, err := extCur.ReadBytes(int(extLen))
 		if err != nil {
-			return parsed, ErrMalformedTLS
+			return ParsedServerHello{}, ErrMalformedTLS
 		}
-		applyServerHelloExtension(extType, data, &parsed)
+		switch extType {
+		case ExtKeyShare:
+			if seenKeyShareExt {
+				return ParsedServerHello{}, ErrMalformedTLS
+			}
+			seenKeyShareExt = true
+		case ExtSupportedVersions:
+			if seenSupportedVersionsExt {
+				return ParsedServerHello{}, ErrMalformedTLS
+			}
+			seenSupportedVersionsExt = true
+		}
+		if err := applyServerHelloExtension(extType, data, &parsed); err != nil {
+			return ParsedServerHello{}, err
+		}
 	}
 	return parsed, nil
 }
 
-func applyServerHelloExtension(extType uint16, data []byte, parsed *ParsedServerHello) {
-	if extType == ExtSupportedVersions && len(data) == 2 && binary.BigEndian.Uint16(data) == TLSVersion13 {
-		parsed.SelectedTLS13 = true
+func applyServerHelloExtension(extType uint16, data []byte, parsed *ParsedServerHello) error {
+	switch extType {
+	case ExtSupportedVersions:
+		if len(data) != 2 {
+			return ErrMalformedTLS
+		}
+		if binary.BigEndian.Uint16(data) == TLSVersion13 {
+			parsed.SelectedTLS13 = true
+		}
+	case ExtKeyShare:
+		if len(data) < 4 {
+			return ErrMalformedTLS
+		}
+		group := binary.BigEndian.Uint16(data[0:2])
+		keyLen := int(binary.BigEndian.Uint16(data[2:4]))
+		if 4+keyLen != len(data) {
+			return ErrMalformedTLS
+		}
+		switch group {
+		case GroupX25519:
+			if keyLen != 32 {
+				return ErrMalformedTLS
+			}
+			parsed.KeyShareGroup = GroupX25519
+			copy(parsed.KeyShareX25519[:], data[4:36])
+			parsed.HasKeyShare = true
+		case GroupX25519MLKEM768:
+			if keyLen != mlkem.CiphertextSize768+32 {
+				return ErrMalformedTLS
+			}
+			parsed.KeyShareGroup = GroupX25519MLKEM768
+			parsed.KeyShareMLKEM768CT = data[4 : 4+mlkem.CiphertextSize768]
+			copy(parsed.KeyShareX25519[:], data[4+mlkem.CiphertextSize768:4+mlkem.CiphertextSize768+32])
+			parsed.HasKeyShare = true
+		default:
+			parsed.KeyShareGroup = group
+		}
 	}
-	isX25519KeyShare := extType == ExtKeyShare && len(data) == 36 && binary.BigEndian.Uint16(data[0:2]) == GroupX25519
-	if isX25519KeyShare && binary.BigEndian.Uint16(data[2:4]) == 32 {
-		copy(parsed.KeyShareX25519[:], data[4:36])
-		parsed.HasKeyShare = true
-	}
+	return nil
 }
 
 // BuildEncryptedExtensions encodes TLS 1.3 EncryptedExtensions with ALPN and optional QUIC params.
@@ -1056,6 +1167,27 @@ var deterministicMLKEM768Seed = [mlkem.SeedSize]byte{
 	0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0x20,
 }
 
+// GenerateMLKEM768Key generates a FIPS 203 ML-KEM-768 decapsulation key and
+// its 1184-byte encapsulation key, immediately wiping any intermediate seed
+// bytes before returning.
+func GenerateMLKEM768Key(deterministic bool) (*mlkem.DecapsulationKey768, []byte, error) {
+	if deterministic {
+		var seed [mlkem.SeedSize]byte
+		copy(seed[:], deterministicMLKEM768Seed[:])
+		defer clear(seed[:])
+		dk, err := mlkem.NewDecapsulationKey768(seed[:])
+		if err != nil {
+			return nil, nil, err
+		}
+		return dk, dk.EncapsulationKey().Bytes(), nil
+	}
+	dk, err := mlkem.GenerateKey768()
+	if err != nil {
+		return nil, nil, err
+	}
+	return dk, dk.EncapsulationKey().Bytes(), nil
+}
+
 func resolveMLKEM768EncapsulationKey(explicit []byte, deterministic bool) ([]byte, error) {
 	if len(explicit) == mlkem.EncapsulationKeySize768 {
 		return explicit, nil
@@ -1063,18 +1195,8 @@ func resolveMLKEM768EncapsulationKey(explicit []byte, deterministic bool) ([]byt
 	if len(explicit) != 0 {
 		return nil, ErrMalformedTLS
 	}
-	if deterministic {
-		dk, err := mlkem.NewDecapsulationKey768(deterministicMLKEM768Seed[:])
-		if err != nil {
-			return nil, err
-		}
-		return dk.EncapsulationKey().Bytes(), nil
-	}
-	dk, err := mlkem.GenerateKey768()
-	if err != nil {
-		return nil, err
-	}
-	return dk.EncapsulationKey().Bytes(), nil
+	_, ek, err := GenerateMLKEM768Key(deterministic)
+	return ek, err
 }
 
 // encodeChromeECHGrease emits a valid draft-ietf-tls-esni outer ECHClientHello
@@ -1297,36 +1419,61 @@ func encodeClientKeyShareQUIC(mlkemEK []byte, x25519Pub [32]byte) []byte {
 	return out
 }
 
-func parseClientKeyShareX25519(data []byte) ([32]byte, bool) {
-	var out [32]byte
+func parseClientKeyShares(data []byte, parsed *ParsedClientHello) error {
 	cursor := wire.NewCursor(data)
 	listLen, err := cursor.ReadU16()
-	if err != nil || cursor.Remaining() < int(listLen) {
-		return out, false
+	if err != nil || cursor.Remaining() != int(listLen) {
+		return ErrMalformedTLS
 	}
 	sub := wire.NewCursor(data[2 : 2+int(listLen)])
+	var x25519Key [32]byte
+	var hybridX25519 [32]byte
+	var mlkemEK []byte
+	seenX25519 := false
+	seenHybrid := false
 	for sub.Remaining() > 0 {
 		group, err := sub.ReadU16()
 		if err != nil {
-			return out, false
+			return ErrMalformedTLS
 		}
 		keyLen, err := sub.ReadU16()
 		if err != nil {
-			return out, false
+			return ErrMalformedTLS
 		}
 		keyBytes, err := sub.ReadBytes(int(keyLen))
 		if err != nil {
-			return out, false
+			return ErrMalformedTLS
 		}
-		if group == GroupX25519 && len(keyBytes) == 32 {
-			copy(out[:], keyBytes)
-			return out, true
-		}
-		// Hybrid X25519MLKEM768 carries MLKEM768_ek[1184] || X25519_pk[32].
-		if group == GroupX25519MLKEM768 && len(keyBytes) == 1184+32 {
-			copy(out[:], keyBytes[1184:])
-			return out, true
+		switch group {
+		case GroupX25519:
+			if seenX25519 || len(keyBytes) != 32 {
+				return ErrMalformedTLS
+			}
+			copy(x25519Key[:], keyBytes)
+			seenX25519 = true
+		case GroupX25519MLKEM768:
+			// Hybrid X25519MLKEM768 carries MLKEM768_ek[1184] || X25519_pk[32].
+			if seenHybrid || len(keyBytes) != mlkem.EncapsulationKeySize768+32 {
+				return ErrMalformedTLS
+			}
+			mlkemEK = keyBytes[:mlkem.EncapsulationKeySize768]
+			copy(hybridX25519[:], keyBytes[mlkem.EncapsulationKeySize768:])
+			seenHybrid = true
 		}
 	}
-	return out, false
+	if seenHybrid && seenX25519 && subtle.ConstantTimeCompare(hybridX25519[:], x25519Key[:]) != 1 {
+		return ErrMalformedTLS
+	}
+	if seenX25519 {
+		parsed.KeyShareX25519 = x25519Key
+		parsed.HasKeyShareX25519 = true
+	} else if seenHybrid {
+		parsed.KeyShareX25519 = hybridX25519
+		parsed.HasKeyShareX25519 = true
+	}
+	if seenHybrid {
+		parsed.KeyShareMLKEM768 = mlkemEK
+		parsed.HasKeyShareMLKEM768 = true
+	}
+	return nil
 }

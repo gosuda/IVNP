@@ -656,7 +656,7 @@ func (c *ClientHandshakeState) ProcessServerFlight(datagram []byte) (clientFinis
 	}
 	parsedSH, err := veil.ParseServerHello(shMsg)
 	validSuite := parsedSH.CipherSuite == veil.CipherSuiteAES128GCM || parsedSH.CipherSuite == veil.CipherSuiteChaCha20Poly1305
-	if err != nil || !parsedSH.SelectedTLS13 || !parsedSH.HasKeyShare || !validSuite {
+	if err != nil || !parsedSH.SelectedTLS13 || !parsedSH.HasKeyShare || parsedSH.KeyShareGroup != veil.GroupX25519 || !validSuite {
 		return nil, nil, nil, peerDCID, ErrHandshake
 	}
 	_, _ = c.transcript.Write(shMsg)

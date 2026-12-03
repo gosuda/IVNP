@@ -7,6 +7,7 @@ import (
 	"crypto"
 	"crypto/ecdh"
 	"crypto/ed25519"
+	"crypto/mlkem"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -29,6 +30,7 @@ type ClientConfig struct {
 	SNI                string
 	ALPN               []string
 	LocalRouterInfo    []byte
+	DisableHybridPQ    bool
 	Clock              func() time.Time
 }
 
@@ -42,6 +44,7 @@ type ServerConfig struct {
 	AllowedSNIs     []string
 	LocalRouterInfo []byte
 	FallbackAddr    string
+	ForceServerPQ   bool
 	FallbackDial    func(context.Context, string) (net.Conn, error)
 	FallbackLimiter *veil.FallbackLimiter
 	WrapEstablished func(net.Conn) net.Conn
@@ -82,9 +85,20 @@ func ClientHandshake(ctx context.Context, conn net.Conn, cfg ClientConfig) (*Ses
 	if len(alpn) == 0 {
 		alpn = []string{"h2", "http/1.1"}
 	}
+	var mlkemDK *mlkem.DecapsulationKey768
+	var mlkemEK []byte
+	authFlags := veil.AuthFlagFastPath
+	if !cfg.DisableHybridPQ {
+		mlkemDK, mlkemEK, err = veil.GenerateMLKEM768Key(false)
+		if err != nil {
+			return nil, nil, err
+		}
+		authFlags |= veil.AuthFlagHybridMLKEM768
+	}
+
 	claims := veil.AuthClaims{
 		Version:   veil.ProtocolVersion,
-		Flags:     veil.AuthFlagFastPath,
+		Flags:     authFlags,
 		NetworkID: cfg.NetworkID,
 		Mode:      1,
 		Timestamp: uint32(now.Unix()),
@@ -99,11 +113,12 @@ func ClientHandshake(ctx context.Context, conn net.Conn, cfg ClientConfig) (*Ses
 	var clientPub [32]byte
 	copy(clientPub[:], clientEph.PublicKey().Bytes())
 	chMsg, err := veil.BuildClientHello(veil.ClientHelloParams{
-		SNI:             sni,
-		ALPN:            alpn,
-		Random:          clientRandom,
-		LegacySessionID: authToken[:],
-		KeyShareX25519:  clientPub,
+		SNI:              sni,
+		ALPN:             alpn,
+		Random:           clientRandom,
+		LegacySessionID:  authToken[:],
+		KeyShareX25519:   clientPub,
+		KeyShareMLKEM768: mlkemEK,
 	})
 	if err != nil {
 		return nil, nil, err
@@ -135,15 +150,46 @@ func ClientHandshake(ctx context.Context, conn net.Conn, cfg ClientConfig) (*Ses
 	if err != nil {
 		return nil, nil, ErrHandshake
 	}
-	tlsShared, err := clientEph.ECDH(serverEphPub)
+	x25519SS, err := clientEph.ECDH(serverEphPub)
 	if err != nil {
 		return nil, nil, ErrHandshake
 	}
-	defer clear(tlsShared)
+	defer clear(x25519SS)
+
+	var combinedHybrid [64]byte
+	defer clear(combinedHybrid[:])
+	var mlkemSS []byte
+	defer func() { clear(mlkemSS) }()
+	var tlsShared []byte
+	switch parsedSH.KeyShareGroup {
+	case veil.GroupX25519:
+		mlkemDK = nil
+		tlsShared = x25519SS
+	case veil.GroupX25519MLKEM768:
+		if cfg.DisableHybridPQ || mlkemDK == nil {
+			return nil, nil, ErrHandshake
+		}
+		var decErr error
+		mlkemSS, decErr = mlkemDK.Decapsulate(parsedSH.KeyShareMLKEM768CT)
+		mlkemDK = nil
+		if decErr != nil {
+			return nil, nil, ErrHandshake
+		}
+		combinedHybrid, err = veil.CombineX25519MLKEM768SharedSecret(mlkemSS, x25519SS)
+		if err != nil {
+			return nil, nil, ErrHandshake
+		}
+		tlsShared = combinedHybrid[:]
+	default:
+		return nil, nil, ErrHandshake
+	}
 
 	var helloHash [32]byte
 	copy(helloHash[:], transcript.Sum(nil))
 	hsSecret, clientHS, serverHS, err := veil.DeriveHandshakeSecrets(tlsShared, helloHash)
+	clear(x25519SS)
+	clear(mlkemSS)
+	clear(combinedHybrid[:])
 	if err != nil {
 		return nil, nil, err
 	}
@@ -191,7 +237,7 @@ func ClientHandshake(ctx context.Context, conn net.Conn, cfg ClientConfig) (*Ses
 		return nil, nil, err
 	}
 
-	session, err := newSession(conn, parsedSH.CipherSuite, clientApp, serverApp)
+	session, err := newSession(conn, parsedSH.CipherSuite, parsedSH.KeyShareGroup, clientApp, serverApp)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -238,7 +284,7 @@ func ServerHandshake(ctx context.Context, conn net.Conn, cfg ServerConfig) (*Ses
 	copy(rawPeek[tlsRecordHeaderLen:], payload)
 
 	policy := effectiveServerSNIPolicy(cfg)
-	parsedCH, authKey, ok := authenticateServerClientHello(header, payload, serverStatic, cfg, policy, now)
+	parsedCH, claims, authKey, ok := authenticateServerClientHello(header, payload, serverStatic, cfg, policy, now)
 	if !ok {
 		fallbackAddr := policy.ResolveFallbackAddr(parsedCH.SNI, veil.TransportVTLS)
 		_ = spliceFallback(ctx, conn, rawPeek, fallbackAddr, cfg.FallbackDial, cfg.FallbackLimiter)
@@ -248,9 +294,7 @@ func ServerHandshake(ctx context.Context, conn net.Conn, cfg ServerConfig) (*Ses
 
 	cipherSuite := selectCipherSuite(parsedCH)
 	if cipherSuite == 0 {
-		fallbackAddr := policy.ResolveFallbackAddr(parsedCH.SNI, veil.TransportVTLS)
-		_ = spliceFallback(ctx, conn, rawPeek, fallbackAddr, cfg.FallbackDial, cfg.FallbackLimiter)
-		return nil, nil, ErrFallbackSplice
+		return nil, nil, ErrHandshake
 	}
 
 	serverEph, err := veil.GenerateX25519Key()
@@ -261,11 +305,11 @@ func ServerHandshake(ctx context.Context, conn net.Conn, cfg ServerConfig) (*Ses
 	if err != nil {
 		return nil, nil, ErrHandshake
 	}
-	tlsShared, err := serverEph.ECDH(clientEphPub)
+	x25519SS, err := serverEph.ECDH(clientEphPub)
 	if err != nil {
 		return nil, nil, ErrHandshake
 	}
-	defer clear(tlsShared)
+	defer clear(x25519SS)
 
 	var serverRandom [32]byte
 	if _, err = rand.Read(serverRandom[:]); err != nil {
@@ -273,7 +317,44 @@ func ServerHandshake(ctx context.Context, conn net.Conn, cfg ServerConfig) (*Ses
 	}
 	var serverEphBytes [32]byte
 	copy(serverEphBytes[:], serverEph.PublicKey().Bytes())
-	shMsg := veil.BuildServerHello(serverRandom, parsedCH.LegacySessionID, cipherSuite, serverEphBytes)
+
+	var combinedHybrid [64]byte
+	defer clear(combinedHybrid[:])
+	var mlkemSS []byte
+	defer func() { clear(mlkemSS) }()
+	var tlsShared []byte
+	var shMsg []byte
+	negotiatedGroup := veil.GroupX25519
+
+	fallbackTarget := policy.ResolveFallbackAddr(parsedCH.SNI, veil.TransportVTLS)
+	wantPQ := claims.Flags&veil.AuthFlagHybridMLKEM768 != 0 &&
+		veil.ServerAllowsPQForSNI(parsedCH.SNI, fallbackTarget, cfg.ForceServerPQ)
+	if wantPQ {
+		// Authenticated PQ client: never downgrade to X25519 or leak authToken
+		// to fallback if the ML-KEM-768 key share is missing or fails FIPS 203 validation.
+		if !parsedCH.HasKeyShareMLKEM768 {
+			return nil, nil, ErrHandshake
+		}
+		ek, ekErr := mlkem.NewEncapsulationKey768(parsedCH.KeyShareMLKEM768)
+		if ekErr != nil {
+			return nil, nil, ErrHandshake
+		}
+		var mlkemCT []byte
+		mlkemSS, mlkemCT = ek.Encapsulate()
+		combinedHybrid, err = veil.CombineX25519MLKEM768SharedSecret(mlkemSS, x25519SS)
+		if err != nil {
+			return nil, nil, ErrHandshake
+		}
+		tlsShared = combinedHybrid[:]
+		var serverKeyShare [mlkem.CiphertextSize768 + 32]byte
+		copy(serverKeyShare[:mlkem.CiphertextSize768], mlkemCT)
+		copy(serverKeyShare[mlkem.CiphertextSize768:], serverEphBytes[:])
+		negotiatedGroup = veil.GroupX25519MLKEM768
+		shMsg = veil.BuildServerHelloWithKeyShare(serverRandom, parsedCH.LegacySessionID, cipherSuite, negotiatedGroup, serverKeyShare[:])
+	} else {
+		tlsShared = x25519SS
+		shMsg = veil.BuildServerHello(serverRandom, parsedCH.LegacySessionID, cipherSuite, serverEphBytes)
+	}
 
 	transcript := sha256.New()
 	_, _ = transcript.Write(payload)
@@ -282,6 +363,9 @@ func ServerHandshake(ctx context.Context, conn net.Conn, cfg ServerConfig) (*Ses
 	copy(helloHash[:], transcript.Sum(nil))
 
 	hsSecret, clientHS, serverHS, err := veil.DeriveHandshakeSecrets(tlsShared, helloHash)
+	clear(x25519SS)
+	clear(mlkemSS)
+	clear(combinedHybrid[:])
 	if err != nil {
 		return nil, nil, err
 	}
@@ -321,7 +405,7 @@ func ServerHandshake(ctx context.Context, conn net.Conn, cfg ServerConfig) (*Ses
 	if cfg.WrapEstablished != nil {
 		established = cfg.WrapEstablished(conn)
 	}
-	session, err := newSession(established, cipherSuite, serverApp, clientApp)
+	session, err := newSession(established, cipherSuite, negotiatedGroup, serverApp, clientApp)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -340,33 +424,34 @@ func ServerHandshake(ctx context.Context, conn net.Conn, cfg ServerConfig) (*Ses
 	return session, peerInfo, nil
 }
 
-func authenticateServerClientHello(header [tlsRecordHeaderLen]byte, payload []byte, serverStatic *ecdh.PrivateKey, cfg ServerConfig, policy veil.SNIServerPolicy, now time.Time) (veil.ParsedClientHello, [32]byte, bool) {
+func authenticateServerClientHello(header [tlsRecordHeaderLen]byte, payload []byte, serverStatic *ecdh.PrivateKey, cfg ServerConfig, policy veil.SNIServerPolicy, now time.Time) (veil.ParsedClientHello, veil.AuthClaims, [32]byte, bool) {
+	var zeroClaims veil.AuthClaims
 	var zeroKey [32]byte
 	if header[0] != veil.TLSRecordHandshake {
-		return veil.ParsedClientHello{}, zeroKey, false
+		return veil.ParsedClientHello{}, zeroClaims, zeroKey, false
 	}
 	parsedCH, err := veil.ParseClientHello(payload)
 	if err != nil || !parsedCH.SupportsTLS13 || !parsedCH.HasKeyShareX25519 || len(parsedCH.LegacySessionID) != veil.AuthTokenSize {
-		return parsedCH, zeroKey, false
+		return parsedCH, zeroClaims, zeroKey, false
 	}
 	if !policy.AllowsHost(parsedCH.SNI, veil.TransportVTLS) {
-		return parsedCH, zeroKey, false
+		return parsedCH, zeroClaims, zeroKey, false
 	}
 	var token [veil.AuthTokenSize]byte
 	copy(token[:], parsedCH.LegacySessionID)
 	claims, authKey, err := veil.OpenAuthToken(serverStatic, parsedCH.KeyShareX25519[:], parsedCH.Random[:], []byte(parsedCH.SNI), veil.LabelVTLSAuth, token)
 	if err != nil {
-		return parsedCH, zeroKey, false
+		return parsedCH, zeroClaims, zeroKey, false
 	}
 	if err := veil.ValidateAuthClaims(claims, cfg.NetworkID, cfg.ShortID, now); err != nil {
 		clear(authKey[:])
-		return parsedCH, zeroKey, false
+		return parsedCH, zeroClaims, zeroKey, false
 	}
 	if cfg.Replay != nil && !cfg.Replay.CheckAndRecord(veil.ReplayDigest(parsedCH.KeyShareX25519[:], token), now) {
 		clear(authKey[:])
-		return parsedCH, zeroKey, false
+		return parsedCH, zeroClaims, zeroKey, false
 	}
-	return parsedCH, authKey, true
+	return parsedCH, claims, authKey, true
 }
 
 func appendPlainTLSRecord(dst []byte, recordType uint8, version uint16, payload []byte) []byte {
