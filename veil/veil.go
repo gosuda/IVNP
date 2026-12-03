@@ -50,6 +50,7 @@ const (
 	SNIFlagHighVolumeNatural    = dataplane.VeilSNIFlagHighVolumeNatural
 	SNIFlagVendorReadOnlyBucket = dataplane.VeilSNIFlagVendorReadOnlyBucket
 	SNIFlagDeprecated           = dataplane.VeilSNIFlagDeprecated
+	SNIFlagServerPQ             = dataplane.VeilSNIFlagServerPQ
 )
 
 var (

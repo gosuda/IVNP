@@ -604,7 +604,7 @@ conn, err := dest.DialStream(ctx, net.JoinHostPort(remoteB32, "8080"))
 
 ### Custom Dedicated Network & Explicit SNI Bitset Policy (Go API)
 
-When `SNIs`, `SNIClasses`, and `SNISlots` are omitted (and `DisableAutoPin` is false), each relay deterministically auto-pins one coherent class (`2..4` hosts) and one `FallbackAddr` from `SHA256(staticPublicKey)`. Operators can override class masks, denied providers, or one-shot MITM bypass explicitly:
+When `SNIs`, `SNIClasses`, and non-zero `SNISlots` are omitted (and `DisableAutoPin` is false), each relay deterministically auto-pins one cross-SNI-verified, PQ-preferred cohort (`1..4` hosts) and one `FallbackAddr` from a shared node seed (`SHA256("ivnp-veil-node-seed-v2" || routerHash)`) across both `VTLS` and `VQUIC`. Operators can override class masks, denied providers, or one-shot MITM bypass explicitly:
 
 ```go
 // Import "gosuda.org/ivnp/veil" for explicit SNI class and provider masks.

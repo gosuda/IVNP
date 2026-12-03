@@ -2,10 +2,13 @@ package node
 
 import (
 	"context"
+	cryptorand "crypto/rand"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"net"
 	"reflect"
+	"slices"
 	"sync"
 
 	"gosuda.org/ivnp/controlplane"
@@ -200,7 +203,83 @@ func prepareSharedPortSpecs(specs []NetworkSpec) []NetworkSpec {
 			out[i].Options.SocketRuntime = getMux(out[i].Options.SocketRuntime)
 		}
 	}
+	assignSharedVeilNodeSeeds(out)
 	return out
+}
+
+func specListensVeil(spec *NetworkSpec) bool {
+	if !spec.Operating.Network.VeilAllowed() {
+		return false
+	}
+	vtlsListening := spec.Operating.VTLS.Enabled && !spec.Operating.VTLS.OutboundOnly
+	vquicListening := spec.Operating.VQUIC.Enabled && !spec.Operating.VQUIC.OutboundOnly
+	return vtlsListening || vquicListening
+}
+
+func assignSharedVeilNodeSeeds(specs []NetworkSpec) {
+	type muxGroup struct {
+		rt      dataplane.RouterSocketRuntime
+		indices []int
+	}
+	var groups []muxGroup
+	for i := range specs {
+		if !specListensVeil(&specs[i]) {
+			continue
+		}
+		rt := specs[i].Options.SocketRuntime
+		rtType := reflect.TypeOf(rt)
+		matched := false
+		if rt != nil && rtType.Comparable() {
+			for g := range groups {
+				if reflect.TypeOf(groups[g].rt) == rtType && groups[g].rt == rt {
+					groups[g].indices = append(groups[g].indices, i)
+					matched = true
+					break
+				}
+			}
+		}
+		if !matched {
+			groups = append(groups, muxGroup{rt: rt, indices: []int{i}})
+		}
+	}
+	for _, g := range groups {
+		if len(g.indices) < 2 {
+			continue
+		}
+		var sharedSeed [32]byte
+		for _, idx := range g.indices {
+			if specs[idx].Options.VeilNodeSeed != ([32]byte{}) {
+				sharedSeed = specs[idx].Options.VeilNodeSeed
+				break
+			}
+		}
+		if sharedSeed == ([32]byte{}) {
+			stableKeys := make([]string, 0, len(g.indices))
+			for _, idx := range g.indices {
+				op := &specs[idx].Operating
+				if op.StatePath != "" || op.KeyPath != "" {
+					stableKeys = append(stableKeys, specs[idx].Name+"\x00"+op.StatePath+"\x00"+op.KeyPath)
+				}
+			}
+			if len(stableKeys) > 0 {
+				slices.Sort(stableKeys)
+				h := sha256.New()
+				_, _ = h.Write([]byte("ivnp-veil-shared-node-seed-v2"))
+				for _, k := range stableKeys {
+					_, _ = h.Write([]byte(k))
+					_, _ = h.Write([]byte{0})
+				}
+				h.Sum(sharedSeed[:0])
+			} else {
+				_, _ = cryptorand.Read(sharedSeed[:])
+			}
+		}
+		for _, idx := range g.indices {
+			if specs[idx].Options.VeilNodeSeed == ([32]byte{}) {
+				specs[idx].Options.VeilNodeSeed = sharedSeed
+			}
+		}
+	}
 }
 
 func specsNeedSharedPortMux(specs []NetworkSpec) bool {

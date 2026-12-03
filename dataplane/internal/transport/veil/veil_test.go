@@ -20,7 +20,7 @@ func TestDefaultSNIDatabaseInvariants(t *testing.T) {
 	}
 	seen := make(map[string]bool, len(db))
 	var classesSeen SNIClassMask
-	var hasMITMBypass, hasVendorBucket, hasQUIC bool
+	var hasMITMBypass, hasVendorBucket, hasQUIC, hasServerPQ bool
 	for i, profile := range db {
 		if profile.SlotID != uint16(i) {
 			t.Fatalf("entry %d (%q) SlotID = %d, want contiguous append-only index %d", i, profile.Host, profile.SlotID, i)
@@ -38,16 +38,10 @@ func TestDefaultSNIDatabaseInvariants(t *testing.T) {
 		}
 		seen[profile.Host] = true
 		classesSeen |= profile.Class
-		if profile.LikelyBypassMITM() {
-			hasMITMBypass = true
-		}
-		if profile.Flags&FlagVendorReadOnlyBucket != 0 {
-			hasVendorBucket = true
-		}
-		if profile.SupportsQUIC() {
-			hasQUIC = true
-		}
-		// O(1) lookups by host and slot must match.
+		hasMITMBypass = hasMITMBypass || profile.LikelyBypassMITM()
+		hasVendorBucket = hasVendorBucket || (profile.Flags&FlagVendorReadOnlyBucket != 0)
+		hasQUIC = hasQUIC || profile.SupportsQUIC()
+		hasServerPQ = hasServerPQ || profile.SupportsServerPQ()
 		byHost, ok := LookupSNIProfile(profile.Host)
 		if !ok || byHost.SlotID != profile.SlotID {
 			t.Fatalf("LookupSNIProfile(%q) mismatch: ok=%t got=%+v", profile.Host, ok, byHost)
@@ -57,9 +51,219 @@ func TestDefaultSNIDatabaseInvariants(t *testing.T) {
 			t.Fatalf("LookupSNISlot(%d) mismatch: ok=%t got=%+v", profile.SlotID, ok, bySlot)
 		}
 	}
-	if classesSeen != ClassAll || !hasMITMBypass || !hasVendorBucket || !hasQUIC {
-		t.Fatalf("missing expected coverage: classes=0x%x mitm=%t vendorBucket=%t quic=%t",
-			classesSeen, hasMITMBypass, hasVendorBucket, hasQUIC)
+	if classesSeen != ClassAll || !hasMITMBypass || !hasVendorBucket || !hasQUIC || !hasServerPQ {
+		t.Fatalf("missing expected coverage: classes=0x%x mitm=%t vendorBucket=%t quic=%t serverPQ=%t",
+			classesSeen, hasMITMBypass, hasVendorBucket, hasQUIC, hasServerPQ)
+	}
+}
+
+func TestDefaultSNIDatabaseV2CohortsAndDeprecations(t *testing.T) {
+	db := DefaultSNIDatabase()
+	type cohortSignature struct {
+		class    SNIClassMask
+		provider SNIProviderMask
+		tcp      bool
+		quic     bool
+		serverPQ bool
+	}
+	activeCohorts := make(map[string]cohortSignature, len(db))
+	for _, profile := range db {
+		depFlag := profile.Flags&FlagDeprecated != 0
+		depVer := profile.DeprecatedInVersion != 0
+		if depFlag != depVer {
+			t.Fatalf("entry %q deprecation metadata mismatch: FlagDeprecated=%t DeprecatedInVersion=%d",
+				profile.Host, depFlag, profile.DeprecatedInVersion)
+		}
+		if depVer && profile.DeprecatedInVersion <= profile.AddedInVersion {
+			t.Fatalf("entry %q DeprecatedInVersion=%d <= AddedInVersion=%d",
+				profile.Host, profile.DeprecatedInVersion, profile.AddedInVersion)
+		}
+		if profile.SupportsQUIC() && !profile.SupportsTCP() {
+			t.Fatalf("entry %q sets FlagQUIC without FlagTCP", profile.Host)
+		}
+		if depFlag && profile.SupportsServerPQ() {
+			t.Fatalf("deprecated entry %q must not set FlagServerPQ", profile.Host)
+		}
+		if !profile.ActiveInVersion(SNIDBVersion) {
+			continue
+		}
+		sig := cohortSignature{
+			class:    profile.Class,
+			provider: profile.Provider,
+			tcp:      profile.SupportsTCP(),
+			quic:     profile.SupportsQUIC(),
+			serverPQ: profile.SupportsServerPQ(),
+		}
+		if prev, exists := activeCohorts[profile.Cohort]; exists && prev != sig {
+			t.Fatalf("active cohort %q mixes mismatched profile attributes: prev=%+v cur=%+v (%s)",
+				profile.Cohort, prev, sig, profile.Host)
+		}
+		activeCohorts[profile.Cohort] = sig
+	}
+	// Verify retired v1 slots preserve legacy transport bits and ActiveInVersion semantics.
+	for _, retired := range []struct {
+		slot     uint16
+		wantQUIC bool
+	}{
+		{slot: 1, wantQUIC: false},
+		{slot: 9, wantQUIC: false},
+		{slot: 12, wantQUIC: true},
+		{slot: 30, wantQUIC: true},
+		{slot: 39, wantQUIC: true},
+	} {
+		p, ok := LookupSNISlot(retired.slot)
+		if !ok {
+			t.Fatalf("retired slot %d missing", retired.slot)
+		}
+		if !p.ActiveInVersion(1) || p.ActiveInVersion(2) || p.ActiveInVersion(0) {
+			t.Fatalf("slot %d (%s) ActiveInVersion(1,2,0)=(%t,%t,%t), want (true,false,false)",
+				retired.slot, p.Host, p.ActiveInVersion(1), p.ActiveInVersion(2), p.ActiveInVersion(0))
+		}
+		if p.SupportsQUIC() != retired.wantQUIC {
+			t.Fatalf("retired slot %d (%s) FlagQUIC=%t, want %t preserved for v1 fallback",
+				retired.slot, p.Host, p.SupportsQUIC(), retired.wantQUIC)
+		}
+	}
+}
+
+func TestSNICatalogV2AutoPinDistributionAndBackwardCompat(t *testing.T) {
+	// 1. 1000-seed AutoPinServerPolicy distribution over VQUIC & VTLS:
+	// PQ-first, single cohort/provider per relay, no single domain > 13%.
+	for _, kind := range []TransportKind{TransportVQUIC, TransportVTLS} {
+		cohortHits := make(map[string]int)
+		providerHits := make(map[SNIProviderMask]int)
+		const seeds = 1000
+		for i := range seeds {
+			var seed [32]byte
+			binary.BigEndian.PutUint32(seed[:4], uint32(i+1))
+			policy := AutoPinServerPolicy(seed, kind, 0)
+			if policy.DBVersion != SNIDBVersion || policy.Slots.Count() == 0 || policy.Slots.Count() > 4 {
+				t.Fatalf("%s seed %d invalid policy: %+v", kind, i, policy)
+			}
+			var cohort string
+			var provider SNIProviderMask
+			fallbackMatched := false
+			for slot := range uint16(MaxSNISlots) {
+				if !policy.Slots.Has(slot) {
+					continue
+				}
+				p, ok := LookupSNISlot(slot)
+				if !ok || !p.ActiveInVersion(SNIDBVersion) || !p.MatchesTransport(kind) || !p.SupportsServerPQ() {
+					t.Fatalf("%s seed %d pinned non-active/non-PQ slot %d: %+v", kind, i, slot, p)
+				}
+				if p.Class != policy.Classes {
+					t.Fatalf("%s seed %d slot %d class %#x != policy class %#x", kind, i, slot, p.Class, policy.Classes)
+				}
+				if cohort == "" {
+					cohort = p.Cohort
+					provider = p.Provider
+				} else if p.Cohort != cohort || p.Provider != provider {
+					t.Fatalf("%s seed %d mixed cohorts/providers: (%q,%#x) vs (%q,%#x)",
+						kind, i, cohort, provider, p.Cohort, p.Provider)
+				}
+				if p.FallbackAddr == policy.FallbackAddr {
+					fallbackMatched = true
+				}
+			}
+			if !fallbackMatched {
+				t.Fatalf("%s seed %d FallbackAddr %q not from pinned cohort %q", kind, i, policy.FallbackAddr, cohort)
+			}
+			cohortHits[cohort]++
+			providerHits[provider]++
+		}
+		for cohort, count := range cohortHits {
+			if count > 130 {
+				t.Fatalf("%s cohort %q over-concentrated: %d/%d (>13%%)", kind, cohort, count, seeds)
+			}
+		}
+		for prov, count := range providerHits {
+			if count > 260 {
+				t.Fatalf("%s provider %#x over-concentrated: %d/%d (>26%%)", kind, prov, count, seeds)
+			}
+		}
+	}
+
+	// 2. 4-tier fallback: denying every PQ provider falls back to active non-PQ
+	// ProviderOSS (or ignores denied when all providers are denied).
+	allExceptOSS := ProviderApple | ProviderMicrosoft | ProviderGoogle | ProviderCloudflare | ProviderFastly | ProviderAWSVendor
+	ossOnly := AutoPinServerPolicy([32]byte{0x11}, TransportVTLS, allExceptOSS)
+	if ossOnly.Slots.IsZero() || ossOnly.FallbackAddr == "" {
+		t.Fatalf("AutoPinServerPolicy(OSS-only) returned empty policy: %+v", ossOnly)
+	}
+	allProviders := allExceptOSS | ProviderOSS
+	neverEmpty := AutoPinServerPolicy([32]byte{0x22}, TransportVQUIC, allProviders)
+	if neverEmpty.Slots.IsZero() || neverEmpty.FallbackAddr == "" {
+		t.Fatalf("AutoPinServerPolicy(all denied) returned empty policy: %+v", neverEmpty)
+	}
+
+	// 3. v2 client dialing v1 peer (PeerDBVersion=1):
+	// Pass 1 skips deprecated slot 1 (oscdn.apple.com) when healthy slots exist.
+	picker := NewSNIPicker(SNIPickerConfig{LocalSeed: [32]byte{3, 4, 5}})
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	var mixedV1 SNISlotBitset
+	mixedV1.Set(0)
+	mixedV1.Set(1) // deprecated oscdn.apple.com
+	mixedV1.Set(2)
+	for i := range 32 {
+		var peer [32]byte
+		peer[0] = byte(i + 1)
+		picked, ok := picker.Pick(SNIPickRequest{
+			Peer:          peer,
+			Transport:     TransportVTLS,
+			PeerDBVersion: 1,
+			PeerClasses:   ClassUpdateApple,
+			PeerSlots:     mixedV1,
+			Now:           now,
+		})
+		if !ok || picked.SlotID == 1 {
+			t.Fatalf("v2->v1 mixed slots picked deprecated slot 1 or failed: ok=%t profile=%+v", ok, picked)
+		}
+	}
+
+	// 4. v2 client dialing v1 peer pinned EXCLUSIVELY to retired slot 30 (dev-pkg-js VQUIC):
+	// Pass 2 emergency fallback succeeds so v2->v1 connectivity never breaks.
+	var legacyOnly30 SNISlotBitset
+	legacyOnly30.Set(30)
+	legacyPick, ok := picker.Pick(SNIPickRequest{
+		Peer:          [32]byte{0x77},
+		Transport:     TransportVQUIC,
+		PeerDBVersion: 1,
+		PeerClasses:   ClassDevRegistry,
+		PeerSlots:     legacyOnly30,
+		Now:           now,
+	})
+	if !ok || legacyPick.SlotID != 30 || legacyPick.Host != "registry.npmjs.org" {
+		t.Fatalf("v2->v1 emergency fallback for slot 30 VQUIC failed: ok=%t profile=%+v", ok, legacyPick)
+	}
+
+	// 5. Built-in deprecated or transport-mismatched hosts in AllowedSNIs must NOT
+	// be re-injected via customSNIProfile on v2.
+	if got, ok := picker.Pick(SNIPickRequest{
+		Peer:          [32]byte{0x88},
+		Transport:     TransportVTLS,
+		PeerDBVersion: SNIDBVersion,
+		AllowedSNIs:   []string{"oscdn.apple.com"},
+		Now:           now,
+	}); ok {
+		t.Fatalf("deprecated built-in host oscdn.apple.com was re-injected: %+v", got)
+	}
+	if got, ok := picker.Pick(SNIPickRequest{
+		Peer:          [32]byte{0x89},
+		Transport:     TransportVQUIC,
+		PeerDBVersion: SNIDBVersion,
+		AllowedSNIs:   []string{"swcdn.apple.com"},
+		Now:           now,
+	}); ok {
+		t.Fatalf("TCP-only built-in host swcdn.apple.com was re-injected for VQUIC: %+v", got)
+	}
+	if got, ok := picker.Pick(SNIPickRequest{
+		Peer:          [32]byte{0x8a},
+		Transport:     TransportVQUIC,
+		PeerDBVersion: SNIDBVersion,
+		AllowedSNIs:   []string{"custom.operator.example"},
+		Now:           now,
+	}); !ok || got.Host != "custom.operator.example" {
+		t.Fatalf("custom non-catalog host rejected: ok=%t got=%+v", ok, got)
 	}
 }
 

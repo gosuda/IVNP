@@ -1257,7 +1257,7 @@ func resolveManagerSNIPolicy(
 
 func defaultPinnedFallback(policy veil.SNIServerPolicy, kind veil.TransportKind) string {
 	for _, host := range policy.CustomSNIs {
-		if profile, ok := veil.LookupSNIProfile(host); ok && profile.MatchesTransport(kind) {
+		if profile, ok := veil.LookupSNIProfile(host); ok && profile.MatchesTransport(kind) && profile.ActiveInVersion(policy.DBVersion) {
 			return profile.FallbackAddr
 		}
 	}
@@ -1266,7 +1266,7 @@ func defaultPinnedFallback(policy veil.SNIServerPolicy, kind veil.TransportKind)
 			if !policy.Slots.Has(slot) {
 				continue
 			}
-			if profile, ok := veil.LookupSNISlot(slot); ok && profile.MatchesTransport(kind) {
+			if profile, ok := veil.LookupSNISlot(slot); ok && profile.MatchesTransport(kind) && profile.ActiveInVersion(policy.DBVersion) {
 				return profile.FallbackAddr
 			}
 		}

@@ -329,6 +329,7 @@ const (
 	VeilSNIFlagHighVolumeNatural            = veil.FlagHighVolumeNatural
 	VeilSNIFlagVendorReadOnlyBucket         = veil.FlagVendorReadOnlyBucket
 	VeilSNIFlagDeprecated                   = veil.FlagDeprecated
+	VeilSNIFlagServerPQ                     = veil.FlagServerPQ
 	RouterPeerTestFirewalled                = router.PeerTestFirewalled
 	RouterPeerTestOK                        = router.PeerTestOK
 	RouterPeerTestSymmetricNAT              = router.PeerTestSymmetricNAT

@@ -364,3 +364,48 @@ func TestPrepareSharedPortSpecsNonComparableSocketRuntime(t *testing.T) {
 		t.Fatalf("prepareSharedPortSpecs len = %d, want 2", len(out))
 	}
 }
+
+func TestAssignSharedVeilNodeSeeds(t *testing.T) {
+	mux := dataplane.RouterNewSharedPortMux(nil)
+	makeVeilSpec := func(name string, netID uint32, statePath string) NetworkSpec {
+		var op state.ConfigurationOperating
+		op.Network.ID = netID
+		op.Network.Profile = state.ConfigurationNetworkProfileDedicated
+		op.VTLS.Enabled = true
+		op.VQUIC.Enabled = true
+		op.StatePath = statePath
+		return NetworkSpec{
+			Name:      name,
+			Operating: op,
+			Options:   controlplane.ControllerOptions{SocketRuntime: mux},
+		}
+	}
+
+	// Single Veil network + public I2P must leave VeilNodeSeed zero so Controller
+	// derives it deterministically from its persistent RouterHash.
+	var i2pOp state.ConfigurationOperating
+	i2pOp.Network.ID = 2
+	i2pOp.Network.Profile = state.ConfigurationNetworkProfilePublic
+	singleVeil := []NetworkSpec{
+		{Name: "i2p", Operating: i2pOp, Options: controlplane.ControllerOptions{SocketRuntime: mux}},
+		makeVeilSpec("ivnp", 105, "/tmp/a.state"),
+	}
+	assignSharedVeilNodeSeeds(singleVeil)
+	if singleVeil[1].Options.VeilNodeSeed != ([32]byte{}) {
+		t.Fatalf("single Veil spec unexpectedly assigned shared seed: %x", singleVeil[1].Options.VeilNodeSeed)
+	}
+
+	// Two Veil networks sharing one mux must receive an identical deterministic seed.
+	dualVeil := []NetworkSpec{
+		makeVeilSpec("ivnp_net", 105, "/tmp/a.state"),
+		makeVeilSpec("ivnp_test", 106, "/tmp/b.state"),
+	}
+	assignSharedVeilNodeSeeds(dualVeil)
+	if dualVeil[0].Options.VeilNodeSeed == ([32]byte{}) {
+		t.Fatal("dual Veil specs did not receive shared VeilNodeSeed")
+	}
+	if dualVeil[0].Options.VeilNodeSeed != dualVeil[1].Options.VeilNodeSeed {
+		t.Fatalf("dual Veil specs received mismatched seeds: %x vs %x",
+			dualVeil[0].Options.VeilNodeSeed, dualVeil[1].Options.VeilNodeSeed)
+	}
+}
