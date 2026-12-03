@@ -131,6 +131,60 @@ func TestLeaseSet2SelectsCallerPreferenceIndependentOfAdvertisementOrder(t *test
 	}
 }
 
+func TestLeaseSet2ParsesMixedType5AndValidatesLength(t *testing.T) {
+	buildLS2 := func(types []foundation.CryptoKeyType, keyLen uint16) []byte {
+		identity := legacyIdentity()
+		payload := make([]byte, len(identity)+8+2+1+len(types)*(4+int(keyLen))+1+40+40)
+		off := copy(payload, identity)
+		off += 8 // published, expires, flags
+		off += 2 // empty options mapping
+		payload[off] = byte(len(types))
+		off++
+		for i, kt := range types {
+			binary.BigEndian.PutUint16(payload[off:off+2], uint16(kt))
+			binary.BigEndian.PutUint16(payload[off+2:off+4], keyLen)
+			payload[off+4] = byte(i + 1)
+			off += 4 + int(keyLen)
+		}
+		payload[off] = 1
+		off++
+		binary.BigEndian.PutUint32(payload[off+32:off+36], 1)
+		return payload
+	}
+
+	for _, tc := range []struct {
+		name    string
+		types   []foundation.CryptoKeyType
+		want    foundation.CryptoKeyType
+		wantErr error
+	}{
+		{name: "type5_and_x25519", types: []foundation.CryptoKeyType{foundation.CryptoMLKEM512X25519, foundation.CryptoX25519}, want: foundation.CryptoX25519},
+		{name: "mlkem768_type5_x25519", types: []foundation.CryptoKeyType{foundation.CryptoMLKEM768X25519, foundation.CryptoMLKEM512X25519, foundation.CryptoX25519}, want: foundation.CryptoMLKEM768X25519},
+		{name: "type5_only", types: []foundation.CryptoKeyType{foundation.CryptoMLKEM512X25519}, wantErr: ErrNoSupportedEncryptionKey},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			set, err := ParseLeaseSet2(buildLS2(tc.types, 32))
+			if err != nil {
+				t.Fatalf("ParseLeaseSet2(%s) = %v", tc.name, err)
+			}
+			key, err := set.SelectEncryptionKey(foundation.CryptoMLKEM768X25519, foundation.CryptoMLKEM1024X25519, foundation.CryptoX25519)
+			if tc.wantErr != nil {
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("SelectEncryptionKey(%s) err = %v, want %v", tc.name, err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil || key.Type != tc.want {
+				t.Fatalf("SelectEncryptionKey(%s) = %v (%v), want %v", tc.name, key.Type, err, tc.want)
+			}
+		})
+	}
+
+	if _, err := ParseLeaseSet2(buildLS2([]foundation.CryptoKeyType{foundation.CryptoMLKEM512X25519}, 31)); !errors.Is(err, ErrInvalidKeyLength) {
+		t.Fatalf("ParseLeaseSet2(type 5 len 31) = %v, want ErrInvalidKeyLength", err)
+	}
+}
+
 func TestLeaseSet2RejectsExcessLeasesBeforeSlicing(t *testing.T) {
 	identity := legacyIdentity()
 	payload := make([]byte, len(identity)+8+2+1+4+32+1)

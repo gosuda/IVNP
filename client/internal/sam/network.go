@@ -94,21 +94,46 @@ func New(cfg Config) (*Network, error) {
 	if cfg.SignatureType == 0 {
 		cfg.SignatureType = foundation.SigningEdDSASHA512Ed25519
 	}
-	if len(cfg.LeaseSetEncTypes) == 0 {
-		cfg.LeaseSetEncTypes = []foundation.CryptoKeyType{foundation.CryptoX25519}
+	if len(cfg.LeaseSetEncTypes) > 3 {
+		return nil, ErrAddress
 	}
-	for _, cryptoType := range cfg.LeaseSetEncTypes {
-		if cryptoType != foundation.CryptoX25519 && cryptoType != foundation.CryptoMLKEM768X25519 && cryptoType != foundation.CryptoMLKEM1024X25519 {
-			return nil, ErrAddress
+	if len(cfg.LeaseSetEncTypes) > 0 {
+		copied := make([]foundation.CryptoKeyType, len(cfg.LeaseSetEncTypes))
+		seen := make(map[foundation.CryptoKeyType]bool, len(cfg.LeaseSetEncTypes))
+		for i, cryptoType := range cfg.LeaseSetEncTypes {
+			if cryptoType != foundation.CryptoX25519 && cryptoType != foundation.CryptoMLKEM768X25519 && cryptoType != foundation.CryptoMLKEM1024X25519 {
+				return nil, ErrAddress
+			}
+			if seen[cryptoType] {
+				return nil, ErrAddress
+			}
+			seen[cryptoType] = true
+			copied[i] = cryptoType
 		}
+		cfg.LeaseSetEncTypes = copied
 	}
-	for key, value := range cfg.SessionOptions {
-		if !validSessionOption(key, value) {
-			return nil, ErrAddress
+	hasOptionEncType := false
+	if len(cfg.SessionOptions) > 0 {
+		cloned := make(map[string]string, len(cfg.SessionOptions))
+		for key, value := range cfg.SessionOptions {
+			if !validSessionOption(key, value) {
+				return nil, ErrAddress
+			}
+			if strings.EqualFold(key, "IVNP_PREPARE") {
+				return nil, ErrAddress
+			}
+			if strings.EqualFold(key, "i2cp.leaseSetEncType") {
+				if hasOptionEncType {
+					return nil, ErrAddress
+				}
+				hasOptionEncType = true
+			}
+			cloned[key] = value
 		}
-		if strings.EqualFold(key, "IVNP_PREPARE") {
-			return nil, ErrAddress
-		}
+		cfg.SessionOptions = cloned
+	}
+	if hasOptionEncType && len(cfg.LeaseSetEncTypes) > 0 {
+		return nil, ErrAddress
 	}
 	return &Network{cfg: cfg, done: make(chan struct{}), keepaliveInterval: time.Minute}, nil
 }
@@ -182,7 +207,20 @@ func (n *Network) Start(ctx context.Context) error {
 	if control.prepareDestination && n.cfg.PrepareDestination != "" {
 		line.WriteString(" IVNP_PREPARE=" + n.cfg.PrepareDestination)
 	}
-	line.WriteString(" i2cp.leaseSetEncType=" + cryptoTypes(n.cfg.LeaseSetEncTypes))
+	hasOptionEncType := false
+	for key := range n.cfg.SessionOptions {
+		if strings.EqualFold(key, "i2cp.leaseSetEncType") {
+			hasOptionEncType = true
+			break
+		}
+	}
+	if len(n.cfg.LeaseSetEncTypes) > 0 {
+		line.WriteString(" i2cp.leaseSetEncType=" + cryptoTypes(n.cfg.LeaseSetEncTypes))
+	} else if !hasOptionEncType && !control.prepareDestination {
+		// External non-IVNP SAM bridges (for example older Java I2P routers)
+		// may default to ElGamal (0) when i2cp.leaseSetEncType is omitted.
+		line.WriteString(" i2cp.leaseSetEncType=4")
+	}
 	if n.cfg.LeaseSetType != 0 {
 		line.WriteString(" i2cp.leaseSetType=" + strconv.Itoa(int(n.cfg.LeaseSetType)))
 	}

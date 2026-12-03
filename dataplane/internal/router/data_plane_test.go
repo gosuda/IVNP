@@ -1433,3 +1433,99 @@ func TestGarlicReceiverCorruptedTaggedPacketSkipsNewSessionRetry(t *testing.T) {
 		t.Fatal("subsequent valid packet was not delivered")
 	}
 }
+
+func TestRatchetReplyTargetHandlesMixedType5AndMultipleLS2Cloves(t *testing.T) {
+	buildLS2WithKeys := func(t *testing.T, dest *foundation.LocalDestination, types []foundation.CryptoKeyType) []byte {
+		t.Helper()
+		id, err := dest.Identity()
+		if err != nil {
+			t.Fatal(err)
+		}
+		pub, err := dest.CryptoPublic(foundation.CryptoX25519)
+		if err != nil {
+			t.Fatal(err)
+		}
+		buf := make([]byte, 0, id.EncodedLen()+8+2+1+len(types)*36+1+40+64)
+		buf = append(buf, id.Bytes()...)
+		var hdr [8]byte
+		binary.BigEndian.PutUint32(hdr[0:4], 1_000)
+		binary.BigEndian.PutUint16(hdr[4:6], 600)
+		buf = append(buf, hdr[:]...)
+		buf = append(buf, 0, 0) // empty options
+		buf = append(buf, byte(len(types)))
+		for _, kt := range types {
+			var k [4]byte
+			binary.BigEndian.PutUint16(k[0:2], uint16(kt))
+			binary.BigEndian.PutUint16(k[2:4], 32)
+			buf = append(buf, k[:]...)
+			buf = append(buf, pub[:]...)
+		}
+		buf = append(buf, 1) // 1 lease
+		var lease [40]byte
+		lease[0] = 1
+		binary.BigEndian.PutUint32(lease[32:36], 9)
+		binary.BigEndian.PutUint32(lease[36:40], 1_600)
+		buf = append(buf, lease[:]...)
+		toSign := append([]byte{3}, buf...)
+		sig, err := dest.Sign(toSign)
+		if err != nil {
+			t.Fatal(err)
+		}
+		buf = append(buf, sig...)
+		return buf
+	}
+	ls2Clove := func(t *testing.T, dest *foundation.LocalDestination, types []foundation.CryptoKeyType) dataplanegarlic.Clove {
+		t.Helper()
+		raw := buildLS2WithKeys(t, dest, types)
+		store, err := foundation.NetworkDatabaseMarshalDatabaseStore(dest.Hash(), foundation.I2NPStoreLeaseSet2, raw, 0, foundation.Hash{}, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return dataplanegarlic.Clove{
+			Delivery: dataplanegarlic.Delivery{Type: dataplanegarlic.DeliveryLocal},
+			Message: foundation.I2NPMessage{
+				Header:  foundation.I2NPHeader{Type: foundation.I2NPDatabaseStore, ID: 1, Expiration: 2_000_000},
+				Payload: store,
+			},
+		}
+	}
+
+	other, err := foundation.GenerateLocalDestination()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.ReleaseSensitive()
+	sender, err := foundation.GenerateLocalDestination()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sender.ReleaseSensitive()
+	senderPub, err := sender.CryptoPublic(foundation.CryptoX25519)
+	if err != nil {
+		t.Fatal(err)
+	}
+	observed := foundation.Sum(senderPub[:])
+
+	// Two LS2 cloves: first belongs to an unrelated destination, second belongs
+	// to sender with mixed type 5 + type 4. Must scan past the first clove.
+	got, err := ratchetReplyTarget([]dataplanegarlic.Clove{
+		ls2Clove(t, other, []foundation.CryptoKeyType{foundation.CryptoX25519}),
+		ls2Clove(t, sender, []foundation.CryptoKeyType{foundation.CryptoMLKEM512X25519, foundation.CryptoX25519}),
+	}, observed)
+	if err != nil || got != sender.Hash() {
+		t.Fatalf("ratchetReplyTarget(other + {5,4}) = %x, %v; want %x", got, err, sender.Hash())
+	}
+
+	got, err = ratchetReplyTarget([]dataplanegarlic.Clove{
+		ls2Clove(t, sender, []foundation.CryptoKeyType{foundation.CryptoMLKEM768X25519, foundation.CryptoMLKEM512X25519, foundation.CryptoX25519}),
+	}, observed)
+	if err != nil || got != sender.Hash() {
+		t.Fatalf("ratchetReplyTarget({6,5,4}) = %x, %v; want %x", got, err, sender.Hash())
+	}
+
+	if _, err := ratchetReplyTarget([]dataplanegarlic.Clove{
+		ls2Clove(t, sender, []foundation.CryptoKeyType{foundation.CryptoMLKEM512X25519}),
+	}, observed); !errors.Is(err, ErrGarlicPacket) {
+		t.Fatalf("ratchetReplyTarget({5} only) = %v, want ErrGarlicPacket", err)
+	}
+}

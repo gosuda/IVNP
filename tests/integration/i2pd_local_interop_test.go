@@ -217,6 +217,40 @@ func TestLocalI2PDInterop(t *testing.T) {
 				encodeHash(lease.Gateway), lease.TunnelID,
 				encodeHash(i2pdHash), wantLeaseTunnelID)
 		}
+
+		const wantPQLeaseTunnelID uint32 = 0x23456789
+		pqLS2Hash, pqLS2Wire := buildSignedLeaseSet2FixtureWithTypes(t, i2pdHash, wantPQLeaseTunnelID, []foundation.CryptoKeyType{foundation.CryptoMLKEM768X25519, foundation.CryptoX25519})
+		const pqLS2Token uint32 = 0x55667788
+		pqLS2StorePayload, err := foundation.NetworkDatabaseMarshalDatabaseStore(
+			pqLS2Hash, foundation.I2NPStoreLeaseSet2, pqLS2Wire, pqLS2Token, peer.local.Hash(), 0,
+		)
+		if err != nil {
+			t.Fatalf("marshal PQ LeaseSet2 DatabaseStore: %v", err)
+		}
+		pqLS2StoreMsg := foundation.I2NPMessage{
+			Header: foundation.I2NPHeader{
+				Type:       foundation.I2NPDatabaseStore,
+				ID:         0x3005,
+				Expiration: uint64(time.Now().Add(time.Minute).UnixMilli()),
+			},
+			Payload: pqLS2StorePayload,
+		}
+		if err := peer.ntcp2.Send(opCtx, i2pdHash, pqLS2StoreMsg); err != nil {
+			t.Fatalf("store PQ {6,4} LeaseSet2 in i2pd floodfill: %v", err)
+		}
+		waitI2PDDeliveryStatus(t, opCtx, peer.received, i2pdHash, pqLS2Token)
+
+		pqReply := lookupI2PDDatabaseStore(t, opCtx, peer.ntcp2.Send, peer.received, i2pdHash, pqLS2Hash, controlplane.NetworkDatabaseLeaseSetLookup, peer.local.Hash(), foundation.I2NPStoreLeaseSet2, 0x3006)
+		gotPQLS2, err := foundation.NetworkDatabaseParseLeaseSet2(pqReply.Data)
+		if err != nil {
+			t.Fatalf("parse returned PQ LeaseSet2: %v", err)
+		}
+		if valid, verifyErr := gotPQLS2.Verify(); verifyErr != nil || !valid {
+			t.Fatalf("verify returned PQ LeaseSet2: valid=%t err=%v", valid, verifyErr)
+		}
+		if key, keyErr := gotPQLS2.SelectEncryptionKey(foundation.CryptoMLKEM768X25519, foundation.CryptoX25519); keyErr != nil || key.Type != foundation.CryptoMLKEM768X25519 {
+			t.Fatalf("returned PQ LeaseSet2 selected key = (%v, %v), want MLKEM768", key.Type, keyErr)
+		}
 	})
 
 	router := startIsolatedIVNPRouter(t, ctx, localIP, netID, i2pdWire, i2pdHash)
@@ -317,6 +351,84 @@ func TestLocalI2PDInterop(t *testing.T) {
 			t.Fatal("timed out waiting for i2pd SAM echo server shutdown after stream close")
 		}
 		t.Logf("ECIES-X25519-AEAD-Ratchet + I2P Streaming 64 KiB round trip verified (sha256=%x)", gotSum)
+	})
+
+	t.Run("ecies_mlkem768_and_type5_ls2_interop", func(t *testing.T) {
+		destCtx, destCancel := context.WithTimeout(ctx, 60*time.Second)
+		defer destCancel()
+		dest, err := router.NewDestination(destCtx, ivnp.DefaultDestinationConfig(ivnp.WithHops(1, 1)))
+		if err != nil {
+			t.Fatalf("create 1-hop IVNP client destination for PQ interop: %v", err)
+		}
+		defer func() {
+			if closeErr := dest.Close(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
+				t.Errorf("close IVNP destination: %v", closeErr)
+			}
+		}()
+
+		samServer, supported := startI2PDSAMEchoServerWithEncType(t, ctx, samAddr, "ivnp-local-interop-pq", "6,5,4")
+		if !supported {
+			t.Skip("local i2pd build does not advertise ML-KEM SAM encType 6,5,4")
+		}
+
+		// Verify i2pd's published LeaseSet2 actually contains CryptoMLKEM768X25519
+		// rather than silently ignoring type 6 and publishing X25519-only.
+		probePeer := startDirectNTCP2Peer(t, ctx, localIP, netID, i2pdRI)
+		probeCtx, probeCancel := context.WithTimeout(ctx, 25*time.Second)
+		defer probeCancel()
+		if err := probePeer.ntcp2.EnsureSession(probeCtx, i2pdHash); err != nil {
+			t.Fatalf("establish NTCP2 session to inspect i2pd PQ LeaseSet2: %v", err)
+		}
+		ls2Reply := lookupI2PDDatabaseStore(t, probeCtx, probePeer.ntcp2.Send, probePeer.received, i2pdHash, samServer.hash, controlplane.NetworkDatabaseLeaseSetLookup, probePeer.local.Hash(), foundation.I2NPStoreLeaseSet2, 0x6001)
+		samLS2, err := foundation.NetworkDatabaseParseLeaseSet2(ls2Reply.Data)
+		if err != nil {
+			t.Fatalf("parse i2pd SAM PQ LeaseSet2: %v", err)
+		}
+		if _, err := samLS2.SelectEncryptionKey(foundation.CryptoMLKEM768X25519); err != nil {
+			t.Skipf("local i2pd published LeaseSet2 without CryptoMLKEM768X25519 (keys=%d): %v", samLS2.KeyCount(), err)
+		}
+
+		const payloadLen = 16 << 10
+		payload := make([]byte, payloadLen)
+		if _, err := rand.Read(payload); err != nil {
+			t.Fatalf("generate PQ stream payload: %v", err)
+		}
+		wantSum := sha256.Sum256(payload)
+
+		conn := dialStreamWithRetry(t, ctx, dest, net.JoinHostPort(samServer.b32, "8080"), 6)
+		defer func() {
+			_ = conn.Close()
+		}()
+		if err := conn.SetDeadline(time.Now().Add(60 * time.Second)); err != nil {
+			t.Fatalf("set PQ stream deadline: %v", err)
+		}
+		writeErrCh := make(chan error, 1)
+		go func() {
+			_, wErr := conn.Write(payload)
+			writeErrCh <- wErr
+		}()
+		echoed := make([]byte, payloadLen)
+		if _, err := io.ReadFull(conn, echoed); err != nil {
+			t.Fatalf("read echoed PQ stream payload from i2pd: %v", err)
+		}
+		if wErr := <-writeErrCh; wErr != nil {
+			t.Fatalf("write PQ stream payload to i2pd: %v", wErr)
+		}
+		if gotSum := sha256.Sum256(echoed); gotSum != wantSum || !bytes.Equal(echoed, payload) {
+			t.Fatalf("PQ stream SHA-256 mismatch: got %x, want %x", gotSum, wantSum)
+		}
+		if err := conn.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("close IVNP PQ stream: %v", err)
+		}
+		select {
+		case echoErr := <-samServer.done:
+			if echoErr != nil && !errors.Is(echoErr, net.ErrClosed) {
+				t.Fatalf("i2pd PQ SAM echo server error: %v", echoErr)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("timed out waiting for i2pd PQ SAM echo server shutdown")
+		}
+		t.Logf("ECIES-MLKEM768 + type-5 mixed LS2 streaming round trip verified against i2pd")
 	})
 }
 
@@ -723,6 +835,10 @@ func buildSignedRouterInfoFixture(t *testing.T, localIP netip.Addr, port int, ne
 }
 
 func buildSignedLeaseSet2Fixture(t *testing.T, gateway foundation.Hash, tunnelID uint32) (foundation.Hash, []byte) {
+	return buildSignedLeaseSet2FixtureWithTypes(t, gateway, tunnelID, nil)
+}
+
+func buildSignedLeaseSet2FixtureWithTypes(t *testing.T, gateway foundation.Hash, tunnelID uint32, cryptoTypes []foundation.CryptoKeyType) (foundation.Hash, []byte) {
 	t.Helper()
 	dest, err := foundation.GenerateLegacyLocalDestination()
 	if err != nil {
@@ -730,7 +846,7 @@ func buildSignedLeaseSet2Fixture(t *testing.T, gateway foundation.Hash, tunnelID
 	}
 	defer dest.ReleaseSensitive()
 
-	localLS2, err := controlplane.NetworkDatabaseNewLocalLeaseSet2(dest)
+	localLS2, err := controlplane.NetworkDatabaseNewLocalLeaseSet2WithTypes(dest, cryptoTypes)
 	if err != nil {
 		t.Fatalf("create LocalLeaseSet2: %v", err)
 	}
@@ -959,6 +1075,15 @@ func startIsolatedIVNPRouter(t *testing.T, ctx context.Context, localIP netip.Ad
 
 func startI2PDSAMEchoServer(t *testing.T, ctx context.Context, samAddr string) *i2pdSAMEchoServer {
 	t.Helper()
+	server, ok := startI2PDSAMEchoServerWithEncType(t, ctx, samAddr, "ivnp-local-interop-echo", "4")
+	if !ok {
+		t.Fatal("i2pd SAM rejected baseline i2cp.leaseSetEncType=4")
+	}
+	return server
+}
+
+func startI2PDSAMEchoServerWithEncType(t *testing.T, ctx context.Context, samAddr, sessionID, encType string) (*i2pdSAMEchoServer, bool) {
+	t.Helper()
 	dialer := &net.Dialer{Timeout: 10 * time.Second}
 	ctrlConn, err := dialer.DialContext(ctx, "tcp", samAddr)
 	if err != nil {
@@ -971,12 +1096,26 @@ func startI2PDSAMEchoServer(t *testing.T, ctx context.Context, samAddr string) *
 	ctrlReader := bufio.NewReader(ctrlConn)
 
 	samRoundTrip(t, ctrlConn, ctrlReader, "HELLO VERSION MIN=3.1 MAX=3.1", "HELLO REPLY RESULT=OK")
-	const sessionID = "ivnp-local-interop-echo"
 	createCmd := fmt.Sprintf(
-		"SESSION CREATE STYLE=STREAM ID=%s DESTINATION=TRANSIENT SIGNATURE_TYPE=7 i2cp.leaseSetEncType=4 inbound.length=0 outbound.length=0",
-		sessionID,
+		"SESSION CREATE STYLE=STREAM ID=%s DESTINATION=TRANSIENT SIGNATURE_TYPE=7 i2cp.leaseSetEncType=%s inbound.length=0 outbound.length=0",
+		sessionID, encType,
 	)
-	samRoundTrip(t, ctrlConn, ctrlReader, createCmd, "SESSION STATUS RESULT=OK")
+	if _, err := io.WriteString(ctrlConn, createCmd+"\n"); err != nil {
+		t.Fatalf("write SAM command %q: %v", createCmd, err)
+	}
+	createLine, err := ctrlReader.ReadString('\n')
+	if err != nil {
+		t.Fatalf("read SAM reply for %q: %v", createCmd, err)
+	}
+	createLine = strings.TrimSpace(createLine)
+	if !strings.HasPrefix(createLine, "SESSION STATUS RESULT=OK") {
+		if encType != "4" {
+			t.Logf("i2pd SAM SESSION CREATE encType=%s rejected: %s", encType, createLine)
+			_ = ctrlConn.Close()
+			return nil, false
+		}
+		t.Fatalf("SAM reply for %q = %q, want prefix %q", createCmd, createLine, "SESSION STATUS RESULT=OK")
+	}
 
 	namingReply := samRoundTrip(t, ctrlConn, ctrlReader, "NAMING LOOKUP NAME=ME", "NAMING REPLY RESULT=OK")
 	pubDestB64 := extractSAMValue(t, namingReply, "VALUE")
@@ -1033,7 +1172,7 @@ func startI2PDSAMEchoServer(t *testing.T, ctx context.Context, samAddr string) *
 		control: ctrlConn,
 		accept:  acceptConn,
 		done:    done,
-	}
+	}, true
 }
 
 func samRoundTrip(t *testing.T, conn net.Conn, reader *bufio.Reader, command, wantPrefix string) string {

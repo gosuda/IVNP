@@ -399,6 +399,8 @@ type RatchetManager struct {
 	// +checklocks:mu
 	private [32]byte
 	// +checklocks:mu
+	staticPub [32]byte
+	// +checklocks:mu
 	cryptoTypes [3]uint16
 	// +checklocks:mu
 	closed bool
@@ -475,11 +477,17 @@ func newRatchetManager(local *foundation.LocalDestination, config RatchetConfig,
 	if err := local.CopyCryptoPrivate(foundation.CryptoX25519, private[:]); err != nil {
 		return nil, err
 	}
+	staticPub, err := local.CryptoPublic(foundation.CryptoX25519)
+	if err != nil {
+		clear(private[:])
+		return nil, err
+	}
 	cryptoCount := len(config.CryptoTypes)
 	config.CryptoTypes = nil
 	return &RatchetManager{
 		owner:       local.Hash(),
 		private:     private,
+		staticPub:   staticPub,
 		cryptoTypes: cryptoTypes,
 		cryptoCount: cryptoCount,
 		config:      config,
@@ -1060,15 +1068,8 @@ func (m *RatchetManager) prepareExistingEncryptLocked(dstLen int, s *session, pa
 	if s.expires < now || s.outbound == nil || s.outbound.expires < now || s.inbound == nil || s.inbound.expires < now {
 		return existingEncryptPlan{}, ErrRatchetExpired
 	}
-	if options.RequestDH && !s.forwardDHSending() {
-		if err := s.beginForwardDH(); err != nil {
-			if s.terminated {
-				m.hasTerminated = true
-			}
-			return existingEncryptPlan{}, err
-		}
-	}
-	hasForward := s.forwardDHSending()
+	willBeginForward := options.RequestDH && !s.forwardDHSending()
+	hasForward := s.forwardDHSending() || willBeginForward
 	hasReverse := s.reverseDHSending()
 	blocksLen := payloadLen
 	if len(options.ACKs) != 0 {
@@ -1080,8 +1081,14 @@ func (m *RatchetManager) prepareExistingEncryptLocked(dstLen int, s *session, pa
 	if options.Terminate {
 		blocksLen += 4
 	}
-	if hasForward {
+	if s.forwardDHSending() {
 		blocksLen += s.dh.forward.pending.size()
+	} else if willBeginForward {
+		if s.outbound.id == 0 || s.outbound.id&1 != 0 {
+			blocksLen += ratchetNextKeyBlockLen
+		} else {
+			blocksLen += 6
+		}
 	}
 	if hasReverse {
 		blocksLen += s.dh.reverse.pending.size()
@@ -1091,6 +1098,14 @@ func (m *RatchetManager) prepareExistingEncryptLocked(dstLen int, s *session, pa
 	}
 	if dstLen < ratchetTagLen+blocksLen+cryptography.ChaChaTagSize {
 		return existingEncryptPlan{}, cryptography.ErrDestination
+	}
+	if willBeginForward {
+		if err := s.beginForwardDH(); err != nil {
+			if s.terminated {
+				m.hasTerminated = true
+			}
+			return existingEncryptPlan{}, err
+		}
 	}
 	entry, err := s.outbound.deriveEntry()
 	if err != nil {
@@ -1235,6 +1250,7 @@ func (m *RatchetManager) receive(dst, replyDst, packet []byte, acksBuf, ackReqBu
 		existingN       uint16
 		pending         pendingInitiator
 		priv            [32]byte
+		staticPub       [32]byte
 		cryptoTypes     [3]uint16
 		cryptoCount     int
 		sessionLifetime uint64
@@ -1300,6 +1316,7 @@ func (m *RatchetManager) receive(dst, replyDst, packet []byte, acksBuf, ackReqBu
 			return RatchetResult{}, ErrRatchet
 		}
 		priv = m.private
+		staticPub = m.staticPub
 		cryptoTypes = m.cryptoTypes
 		cryptoCount = m.cryptoCount
 		sessionLifetime = m.config.SessionLifetime
@@ -1316,7 +1333,7 @@ func (m *RatchetManager) receive(dst, replyDst, packet []byte, acksBuf, ackReqBu
 	case receiveDispatchReply:
 		return m.finishReceiveReply(dst, packet, pending, sessionLifetime, initialWindow, now)
 	case receiveDispatchNew:
-		return m.finishReceiveNew(dst, replyDst, packet, &priv, cryptoTypes[:cryptoCount], sessionLifetime, replayLifetime, initialWindow, now)
+		return m.finishReceiveNew(dst, replyDst, packet, &priv, &staticPub, cryptoTypes[:cryptoCount], sessionLifetime, replayLifetime, initialWindow, now)
 	default:
 		return RatchetResult{}, ErrRatchet
 	}
@@ -1403,7 +1420,7 @@ func NewSessionKey(packet []byte) ([32]byte, bool) {
 	return key, true
 }
 
-func (m *RatchetManager) finishReceiveNew(dst, replyDst, packet []byte, priv *[32]byte, cryptoTypes []uint16, sessionLifetime, replayLifetime uint64, initialWindow int, now uint64) (RatchetResult, error) {
+func (m *RatchetManager) finishReceiveNew(dst, replyDst, packet []byte, priv, staticPub *[32]byte, cryptoTypes []uint16, sessionLifetime, replayLifetime uint64, initialWindow int, now uint64) (RatchetResult, error) {
 	ephemeral, ok := NewSessionKey(packet)
 	if !ok {
 		clear(priv[:])
@@ -1436,7 +1453,7 @@ func (m *RatchetManager) finishReceiveNew(dst, replyDst, packet []byte, priv *[3
 	}
 	m.mu.Unlock()
 
-	parsed, parseErr := parseAndReplyNewSession(priv, cryptoTypes, dst, replyDst, packet, now, sessionLifetime, initialWindow)
+	parsed, parseErr := parseAndReplyNewSession(priv, staticPub, cryptoTypes, dst, replyDst, packet, now, sessionLifetime, initialWindow)
 	clear(priv[:])
 
 	m.mu.Lock()
@@ -1488,12 +1505,17 @@ func (m *RatchetManager) finishReceiveNew(dst, replyDst, packet []byte, priv *[3
 	}, nil
 }
 
-func parseAndReplyNewSession(priv *[32]byte, cryptoTypes []uint16, dst, replyDst, packet []byte, now, sessionLifetime uint64, initialWindow int) (parsedNewSession, error) {
+func parseAndReplyNewSession(priv, staticPub *[32]byte, cryptoTypes []uint16, dst, replyDst, packet []byte, now, sessionLifetime uint64, initialWindow int) (parsedNewSession, error) {
 	var responder *Responder
 	var payload []byte
 	var parseErr error
 	for _, cryptoType := range cryptoTypes {
-		candidate, err := NewResponder(priv[:], cryptoType)
+		minLen, ok := minNewSessionLen(cryptoType)
+		if !ok || len(packet) < minLen {
+			parseErr = ErrHandshake
+			continue
+		}
+		candidate, err := newResponderWithStaticPub(priv[:], staticPub[:], cryptoType)
 		if err != nil {
 			return parsedNewSession{}, err
 		}
@@ -2250,6 +2272,7 @@ func (m *RatchetManager) ReleaseSensitive() {
 		m.mu.Lock()
 	}
 	clear(m.private[:])
+	clear(m.staticPub[:])
 	m.mu.Unlock()
 }
 

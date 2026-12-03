@@ -182,11 +182,14 @@ const (
 	CryptoP384            CryptoKeyType = 2
 	CryptoP521            CryptoKeyType = 3
 	CryptoX25519          CryptoKeyType = 4
+	CryptoMLKEM512X25519  CryptoKeyType = 5
 	CryptoMLKEM768X25519  CryptoKeyType = 6
 	CryptoMLKEM1024X25519 CryptoKeyType = 7
 )
 
-// PublicKeyLen returns the expected byte length for an encryption public key.
+// PublicKeyLen returns the expected byte length for an encryption public key
+// in KeysAndCert structures. Proposal 169 forbids ML-KEM types (5, 6, 7) in
+// KeysAndCert identities; LeaseSet2 encryption keys use LeaseSetPublicKeyLen.
 func (t CryptoKeyType) PublicKeyLen() (int, bool) {
 	switch t {
 	case CryptoElGamal:
@@ -197,10 +200,22 @@ func (t CryptoKeyType) PublicKeyLen() (int, bool) {
 		return 96, true
 	case CryptoP521:
 		return 132, true
-	case CryptoX25519, CryptoMLKEM768X25519, CryptoMLKEM1024X25519:
+	case CryptoX25519:
 		return 32, true
 	default:
 		return 0, false
+	}
+}
+
+// LeaseSetPublicKeyLen returns the expected byte length for a LeaseSet2
+// encryption public key of type t, including Proposal 169 ML-KEM hybrid types
+// (5, 6, and 7).
+func (t CryptoKeyType) LeaseSetPublicKeyLen() (int, bool) {
+	switch t {
+	case CryptoMLKEM512X25519, CryptoMLKEM768X25519, CryptoMLKEM1024X25519:
+		return 32, true
+	default:
+		return t.PublicKeyLen()
 	}
 }
 

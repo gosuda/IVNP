@@ -20,21 +20,23 @@ var (
 // PreparedRoute is a control-plane validated snapshot. InstallRoute copies its
 // byte slices; callers retain ownership of the supplied snapshot.
 type PreparedRoute struct {
-	KeyData        []byte
-	LocalLeaseSet  []byte
-	Circuit        dataplanetunnel.CircuitToken
-	Generation     uint64
-	Expires        uint64
-	PathExpires    uint64
-	TunnelID       uint32
-	KeyType        foundation.CryptoKeyType
-	Legacy         bool
-	LocalLeaseSet2 bool
-	Direct         bool
-	Owner          foundation.Hash
-	Remote         foundation.Hash
-	Gateway        foundation.Hash
-	LegacyKey      cryptography.ElGamalPublicKey
+	KeyData          []byte
+	LocalLeaseSet    []byte
+	Circuit          dataplanetunnel.CircuitToken
+	Generation       uint64
+	Expires          uint64
+	PathExpires      uint64
+	TunnelID         uint32
+	KeyType          foundation.CryptoKeyType
+	Legacy           bool
+	LocalLeaseSet2   bool
+	Direct           bool
+	HasUnboundX25519 bool
+	Owner            foundation.Hash
+	Remote           foundation.Hash
+	Gateway          foundation.Hash
+	UnboundKeyData   [32]byte
+	LegacyKey        cryptography.ElGamalPublicKey
 }
 
 // PreparedRouteReceipt identifies one installation without retaining its keys.
@@ -131,6 +133,7 @@ func (r *preparedRouteEntry) retire() {
 	r.retireMu.Unlock()
 
 	clear(r.route.KeyData)
+	clear(r.route.UnboundKeyData[:])
 	clear(r.route.LegacyKey[:])
 	clear(r.route.LocalLeaseSet)
 
@@ -157,7 +160,7 @@ func (s *PreparedRouteSender) validateRoute(route PreparedRoute) error {
 	if !supportedKey {
 		return ErrUnsupportedEncryption
 	}
-	length, ok := route.KeyType.PublicKeyLen()
+	length, ok := route.KeyType.LeaseSetPublicKeyLen()
 	if !ok || len(route.KeyData) != length {
 		return ErrUnsupportedEncryption
 	}

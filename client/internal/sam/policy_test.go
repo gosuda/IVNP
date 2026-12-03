@@ -31,7 +31,39 @@ func TestSessionPolicyPreservesCryptoOrderAndAuthorizationMode(t *testing.T) {
 	if string(policy.Secret) != "not-returned-in-status" {
 		t.Fatal("LeaseSet secret was not retained for controller consumption")
 	}
-	for _, invalid := range []string{"7,7", "4,6,9", "6,,4", " 6,4"} {
+
+	omitted, err := sessionPolicy(map[string]string{})
+	if err != nil {
+		t.Fatalf("sessionPolicy(empty) = %v", err)
+	}
+	if omitted.CryptoTypes != nil {
+		t.Fatalf("omitted encType = %#v, want nil (inherit router default)", omitted.CryptoTypes)
+	}
+
+	for _, tc := range []struct {
+		raw  string
+		want []uint16
+	}{
+		{raw: "4,0", want: []uint16{4}},
+		{raw: "5,4", want: []uint16{4}},
+		{raw: "6,5,7,4", want: []uint16{6, 7, 4}},
+		{raw: "4,6,9", want: []uint16{4, 6}},
+	} {
+		got, err := sessionPolicy(map[string]string{"I2CP.LEASESETENCTYPE": tc.raw})
+		if err != nil {
+			t.Fatalf("sessionPolicy(%q) = %v", tc.raw, err)
+		}
+		if len(got.CryptoTypes) != len(tc.want) {
+			t.Fatalf("sessionPolicy(%q) = %#v, want %#v", tc.raw, got.CryptoTypes, tc.want)
+		}
+		for i := range tc.want {
+			if got.CryptoTypes[i] != tc.want[i] {
+				t.Fatalf("sessionPolicy(%q) = %#v, want %#v", tc.raw, got.CryptoTypes, tc.want)
+			}
+		}
+	}
+
+	for _, invalid := range []string{"0", "5", "9", "0,5", "7,7", "6,,4", " 6,4", "4,6,7,5,0,1,2,3,8"} {
 		if _, err = sessionPolicy(map[string]string{"I2CP.LEASESETENCTYPE": invalid}); err == nil {
 			t.Fatalf("accepted invalid crypto order %q", invalid)
 		}

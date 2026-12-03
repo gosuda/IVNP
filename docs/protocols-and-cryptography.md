@@ -82,8 +82,9 @@ IVNP implements I2P's post-quantum hybrid LeaseSet2 encryption types using FIPS-
 | `2` | `CryptoP384` | `96` | `96` | ECDH P-384 |
 | `3` | `CryptoP521` | `132` | `132` | ECDH P-521 |
 | `4` | `CryptoX25519` | `32` | `32` | X25519 |
-| `6` | `CryptoMLKEM768X25519` | `32` | `1216` (`32 + 1184`) | X25519 + ML-KEM-768 hybrid |
-| `7` | `CryptoMLKEM1024X25519` | `32` | `1600` (`32 + 1568`) | X25519 + ML-KEM-1024 hybrid |
+| `5` | `CryptoMLKEM512X25519` | Rejected | `32` | X25519 + ML-KEM-512 hybrid (parsed in remote `LeaseSet2` only; rejected in `KeysAndCert` and local publishing) |
+| `6` | `CryptoMLKEM768X25519` | Rejected | `32` | X25519 + ML-KEM-768 hybrid (ephemeral ML-KEM key `e1` is sent in `NewSession`; rejected in `KeysAndCert`) |
+| `7` | `CryptoMLKEM1024X25519` | Rejected | `32` | X25519 + ML-KEM-1024 hybrid (ephemeral ML-KEM key `e1` is sent in `NewSession`; rejected in `KeysAndCert`) |
 
 ### 2.2 `Identity` (`KeysAndCert`) 384-Byte Inline Alignment
 
@@ -153,7 +154,7 @@ size[2, BE] || (keyLen[1] || key[keyLen] || '=' (0x3d) || valLen[1] || val[valLe
 
 #### `LeaseSet2` Multi-Key Selection (`SelectUsableEncryptionKey`)
 
-A `LeaseSet2` advertises one or more `(CryptoKeyType, KeyData)` pairs. When preparing an outbound garlic session, `SelectUsableEncryptionKey(nowMillis, supported...)` checks that the `LeaseSet2` header and at least one `Lease2` are unexpired at `nowMillis`, then picks the highest-priority supported encryption key (`CryptoMLKEM1024X25519` -> `CryptoMLKEM768X25519` -> `CryptoX25519`).
+A `LeaseSet2` advertises one or more `(CryptoKeyType, KeyData)` pairs. When preparing an outbound garlic session, `SelectUsableEncryptionKey(nowMillis, supported...)` checks that the `LeaseSet2` header and at least one `Lease2` are unexpired at `nowMillis`, skips unsupported remote types (such as `CryptoMLKEM512X25519`), and picks the highest-priority supported encryption key (`CryptoMLKEM768X25519` -> `CryptoMLKEM1024X25519` -> `CryptoX25519`). Unbound one-way datagrams (`ProtocolRaw` / `!repliable`) continue using the remote `CryptoX25519` key when advertised, because unbound sends receive no `NewSessionReply` ciphertext (`ekem1`).
 
 #### Offline Signatures (`OfflineSignature`)
 

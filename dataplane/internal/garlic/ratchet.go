@@ -393,6 +393,26 @@ func (m *RatchetManager) EncryptUnboundWithScratch(dst, plain, remoteStatic []by
 	return m.shards[index%uint64(len(m.shards))].EncryptUnboundWithScratch(dst, plain, remoteStatic, cryptoType, payload, now)
 }
 
+func (m *RatchetManager) TryEncryptExisting(dst, plain []byte, peer foundation.Hash, payload []byte, now uint64) ([]byte, error) {
+	if m == nil || m.closed.Load() || len(m.shards) == 0 {
+		return nil, ErrRatchetClosed
+	}
+	primary := m.naturalShardIndex(peer)
+	packet, err := m.shards[primary].TryEncryptExisting(dst, plain, peer, payload, now)
+	if !errors.Is(err, ErrRatchetNoSession) || len(m.shards) == 1 {
+		return packet, err
+	}
+	m.routeMu.RLock()
+	defer m.routeMu.RUnlock()
+	if m.closed.Load() {
+		return nil, ErrRatchetClosed
+	}
+	if index, ok := m.locatePeerLocked(peer); ok {
+		return m.shards[index].TryEncryptExisting(dst, plain, peer, payload, now)
+	}
+	return nil, err
+}
+
 func (m *RatchetManager) EncryptExisting(dst []byte, peer foundation.Hash, payload []byte, options RatchetOptions, now uint64) ([]byte, error) {
 	if m == nil || m.closed.Load() || len(m.shards) == 0 {
 		return nil, ErrRatchetClosed

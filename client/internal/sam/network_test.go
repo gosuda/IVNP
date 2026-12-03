@@ -296,7 +296,52 @@ func TestPreparationHintRequiresBridgeCapability(t *testing.T) {
 			if capability != "" && got != "irc.example.i2p" {
 				t.Fatalf("capable bridge preparation target = %q", got)
 			}
+			gotEnc, hasEnc := cmd.values["I2CP.LEASESETENCTYPE"]
+			if capability == "" && (!hasEnc || gotEnc != "4") {
+				t.Fatalf("external bridge i2cp.leaseSetEncType = (%q, %t), want (\"4\", true)", gotEnc, hasEnc)
+			}
+			if capability != "" && hasEnc {
+				t.Fatalf("IVNP bridge received unexpected default i2cp.leaseSetEncType=%q, want omitted", gotEnc)
+			}
 		})
+	}
+}
+
+func TestNetworkLeaseSetEncTypesValidation(t *testing.T) {
+	if _, err := New(Config{
+		LeaseSetEncTypes: []foundation.CryptoKeyType{foundation.CryptoX25519, foundation.CryptoX25519},
+	}); !errors.Is(err, ErrAddress) {
+		t.Fatalf("duplicate LeaseSetEncTypes error = %v, want ErrAddress", err)
+	}
+	if _, err := New(Config{
+		LeaseSetEncTypes: []foundation.CryptoKeyType{
+			foundation.CryptoMLKEM768X25519, foundation.CryptoMLKEM1024X25519, foundation.CryptoX25519, foundation.CryptoMLKEM512X25519,
+		},
+	}); !errors.Is(err, ErrAddress) {
+		t.Fatalf("oversized LeaseSetEncTypes error = %v, want ErrAddress", err)
+	}
+	if _, err := New(Config{
+		LeaseSetEncTypes: []foundation.CryptoKeyType{foundation.CryptoMLKEM768X25519},
+		SessionOptions:   map[string]string{"I2CP.leaseSetEncType": "6,4"},
+	}); !errors.Is(err, ErrAddress) {
+		t.Fatalf("conflicting LeaseSetEncTypes and SessionOptions error = %v, want ErrAddress", err)
+	}
+	if _, err := New(Config{
+		SessionOptions: map[string]string{
+			"i2cp.leaseSetEncType": "6,4",
+			"I2CP.LEASESETENCTYPE": "4",
+		},
+	}); !errors.Is(err, ErrAddress) {
+		t.Fatalf("duplicate case-variant SessionOptions encType error = %v, want ErrAddress", err)
+	}
+	types := []foundation.CryptoKeyType{foundation.CryptoMLKEM768X25519, foundation.CryptoX25519}
+	network, err := New(Config{LeaseSetEncTypes: types})
+	if err != nil {
+		t.Fatalf("New(valid LeaseSetEncTypes) = %v", err)
+	}
+	types[0] = foundation.CryptoElGamal
+	if network.cfg.LeaseSetEncTypes[0] != foundation.CryptoMLKEM768X25519 {
+		t.Fatalf("New did not defensively copy LeaseSetEncTypes")
 	}
 }
 

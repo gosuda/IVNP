@@ -1517,3 +1517,65 @@ func TestSelectRoutePassDoesNotFallbackToIncompatiblePairWhenExhausted(t *testin
 		t.Fatalf("selectRoutePass(compat failed, incompat unmarked) = (found=%v, exhausted=%v), want (false, true)", found, exhausted)
 	}
 }
+
+func TestResolveRoutePrefersMLKEMAndPopulatesUnboundX25519(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		remoteTypes    []foundation.CryptoKeyType
+		wantKeyType    foundation.CryptoKeyType
+		wantHasUnbound bool
+	}{
+		{name: "mlkem768_and_x25519", remoteTypes: []foundation.CryptoKeyType{foundation.CryptoX25519, foundation.CryptoMLKEM768X25519}, wantKeyType: foundation.CryptoMLKEM768X25519, wantHasUnbound: true},
+		{name: "mlkem768_over_mlkem1024", remoteTypes: []foundation.CryptoKeyType{foundation.CryptoMLKEM1024X25519, foundation.CryptoMLKEM768X25519, foundation.CryptoX25519}, wantKeyType: foundation.CryptoMLKEM768X25519, wantHasUnbound: true},
+		{name: "mlkem1024_over_x25519", remoteTypes: []foundation.CryptoKeyType{foundation.CryptoX25519, foundation.CryptoMLKEM1024X25519}, wantKeyType: foundation.CryptoMLKEM1024X25519, wantHasUnbound: true},
+		{name: "x25519_only", remoteTypes: []foundation.CryptoKeyType{foundation.CryptoX25519}, wantKeyType: foundation.CryptoX25519, wantHasUnbound: false},
+		{name: "mlkem768_only", remoteTypes: []foundation.CryptoKeyType{foundation.CryptoMLKEM768X25519}, wantKeyType: foundation.CryptoMLKEM768X25519, wantHasUnbound: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sender, _, _ := routeControlFixture(t, nil)
+			remote, err := foundation.GenerateLocalDestination()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer remote.ReleaseSensitive()
+			remoteLS2, err := controlplanenetdb.NewLocalLeaseSet2WithTypes(remote, tc.remoteTypes)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := remoteLS2.ReplaceInboundLeases([]foundation.NetworkDatabaseLease{
+				{Gateway: foundation.Hash{9}, TunnelID: 42, EndDate: 100_000},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			raw := make([]byte, foundation.NetworkDatabaseMaxLeaseSetBytes)
+			n, err := remoteLS2.MarshalTo(raw, 1_000, remote.Sign)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := sender.database.HandleDatabaseStore(foundation.I2NPDatabaseStoreMessage{
+				Key: remote.Hash(), Type: foundation.I2NPStoreLeaseSet2, Data: raw[:n],
+			}, false, 1_000); err != nil {
+				t.Fatal(err)
+			}
+			route, err := sender.resolveRoute(t.Context(), remote.Hash(), 0, RemoteELSContext{}, false)
+			if err != nil {
+				t.Fatalf("resolveRoute(%s) = %v", tc.name, err)
+			}
+			if route.KeyType != tc.wantKeyType {
+				t.Fatalf("route.KeyType = %d, want %d", route.KeyType, tc.wantKeyType)
+			}
+			if route.HasUnboundX25519 != tc.wantHasUnbound {
+				t.Fatalf("route.HasUnboundX25519 = %t, want %t", route.HasUnboundX25519, tc.wantHasUnbound)
+			}
+			if tc.wantHasUnbound {
+				wantX, err := remote.CryptoPublic(foundation.CryptoX25519)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if route.UnboundKeyData != wantX {
+					t.Fatalf("route.UnboundKeyData mismatch")
+				}
+			}
+		})
+	}
+}

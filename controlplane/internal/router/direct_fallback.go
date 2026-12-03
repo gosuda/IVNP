@@ -182,20 +182,24 @@ func (s *StreamingTunnelSender) clearPathEvidence(remote, gateway foundation.Has
 }
 
 type resolvedLeaseSet2Snapshot struct {
-	keyType       foundation.CryptoKeyType
-	keyData       []byte
-	expires       uint64
-	pathExpires   uint64
-	leases        []foundation.NetworkDatabaseLease
-	localLeaseSet []byte
-	localLS2      bool
-	generation    uint64
+	keyType          foundation.CryptoKeyType
+	keyData          []byte
+	unboundKeyData   [32]byte
+	hasUnboundX25519 bool
+	expires          uint64
+	pathExpires      uint64
+	leases           []foundation.NetworkDatabaseLease
+	localLeaseSet    []byte
+	localLS2         bool
+	generation       uint64
 }
 
 func (snap *resolvedLeaseSet2Snapshot) releaseSensitive() {
 	clear(snap.keyData)
+	clear(snap.unboundKeyData[:])
 	clear(snap.localLeaseSet)
 	snap.keyData = nil
+	snap.hasUnboundX25519 = false
 	snap.localLeaseSet = nil
 }
 
@@ -263,9 +267,18 @@ func (s *StreamingTunnelSender) resolveDirectFallbackSnapshot(ctx context.Contex
 		defer clear(set2.Bytes())
 	}
 	now := s.now()
-	key, err := set2.SelectUsableEncryptionKey(now, foundation.CryptoX25519, foundation.CryptoMLKEM1024X25519, foundation.CryptoMLKEM768X25519)
+	key, err := set2.SelectUsableEncryptionKey(now, foundation.CryptoMLKEM768X25519, foundation.CryptoMLKEM1024X25519, foundation.CryptoX25519)
 	if err != nil {
 		return resolvedLeaseSet2Snapshot{}, false, err
+	}
+	var unboundKeyData [32]byte
+	defer clear(unboundKeyData[:])
+	hasUnboundX25519 := false
+	if key.Type != foundation.CryptoX25519 {
+		if xKey, xErr := set2.SelectEncryptionKey(foundation.CryptoX25519); xErr == nil && len(xKey.Data) == 32 {
+			copy(unboundKeyData[:], xKey.Data)
+			hasUnboundX25519 = true
+		}
 	}
 	leases, err := collectUsableLeases2(*set2, now)
 	if err != nil {
@@ -276,12 +289,14 @@ func (s *StreamingTunnelSender) resolveDirectFallbackSnapshot(ctx context.Contex
 		expires = min(expires, encryptedExpires)
 	}
 	snap := resolvedLeaseSet2Snapshot{
-		keyType:     key.Type,
-		keyData:     append([]byte(nil), key.Data...),
-		expires:     expires,
-		pathExpires: expires,
-		leases:      leases,
-		generation:  generation,
+		keyType:          key.Type,
+		keyData:          append([]byte(nil), key.Data...),
+		unboundKeyData:   unboundKeyData,
+		hasUnboundX25519: hasUnboundX25519,
+		expires:          expires,
+		pathExpires:      expires,
+		leases:           leases,
+		generation:       generation,
 	}
 	if storeType, stored, ok := s.database.StoredLeaseSet(s.owner); ok && storeType == foundation.I2NPStoreLeaseSet2 {
 		localExpires, deadlineErr := localLeaseSetDeadline(storeType, stored, now)
@@ -323,19 +338,21 @@ func (s *StreamingTunnelSender) buildRouteFromSnapshot(
 		return dataplane.RouterPreparedRoute{}, dataplane.RouterErrLeaseSetExpired
 	}
 	return dataplane.RouterPreparedRoute{
-		Owner:          s.owner,
-		Remote:         remote,
-		Generation:     snap.generation,
-		KeyType:        snap.keyType,
-		KeyData:        snap.keyData,
-		Gateway:        lease.Gateway,
-		TunnelID:       lease.TunnelID,
-		Circuit:        outbound.Circuit,
-		Expires:        expires,
-		PathExpires:    pathExpires,
-		LocalLeaseSet:  snap.localLeaseSet,
-		LocalLeaseSet2: snap.localLS2,
-		Direct:         direct,
+		Owner:            s.owner,
+		Remote:           remote,
+		Generation:       snap.generation,
+		KeyType:          snap.keyType,
+		KeyData:          snap.keyData,
+		UnboundKeyData:   snap.unboundKeyData,
+		HasUnboundX25519: snap.hasUnboundX25519,
+		Gateway:          lease.Gateway,
+		TunnelID:         lease.TunnelID,
+		Circuit:          outbound.Circuit,
+		Expires:          expires,
+		PathExpires:      pathExpires,
+		LocalLeaseSet:    snap.localLeaseSet,
+		LocalLeaseSet2:   snap.localLS2,
+		Direct:           direct,
 	}, nil
 }
 
@@ -507,6 +524,7 @@ func (s *StreamingTunnelSender) prepareDirectFallbackOnce(
 		return dataplane.StreamingTunnelDirectFallbackPlan{}, false, err
 	}
 	primaryReceipt, err := s.execution.InstallProbeRoute(primaryRoute)
+	clear(primaryRoute.UnboundKeyData[:])
 	if err != nil {
 		return dataplane.StreamingTunnelDirectFallbackPlan{}, errors.Is(err, dataplane.RouterErrRouteGeneration), err
 	}
@@ -548,6 +566,7 @@ func (s *StreamingTunnelSender) installRelayedProbe(
 		return nil, false, err
 	}
 	receipt, err := s.execution.InstallProbeRoute(route)
+	clear(route.UnboundKeyData[:])
 	if err != nil {
 		return nil, errors.Is(err, dataplane.RouterErrRouteGeneration), err
 	}
@@ -632,7 +651,9 @@ func (s *StreamingTunnelSender) tryPrepareConnectedDirectReply(ctx context.Conte
 	if err != nil {
 		return nil, false
 	}
-	if err := s.execution.InstallRoute(route); err != nil {
+	err = s.execution.InstallRoute(route)
+	clear(route.UnboundKeyData[:])
+	if err != nil {
 		return nil, false
 	}
 	s.notifyPreparedRoute(remote)

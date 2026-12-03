@@ -1041,6 +1041,7 @@ func (s *StreamingTunnelSender) startPreparation(remote foundation.Hash) (*route
 			}
 		}
 		clear(route.KeyData)
+		clear(route.UnboundKeyData[:])
 		clear(route.LegacyKey[:])
 		clear(route.LocalLeaseSet)
 		s.remoteMu.Lock()
@@ -1092,11 +1093,19 @@ func (s *StreamingTunnelSender) resolveRoute(ctx context.Context, remote foundat
 		var leaseBuf [16]foundation.NetworkDatabaseLease
 		var ranked2 []foundation.NetworkDatabaseLease
 		if set2 != nil {
-			key, keyErr := set2.SelectUsableEncryptionKey(now, foundation.CryptoX25519, foundation.CryptoMLKEM1024X25519, foundation.CryptoMLKEM768X25519)
+			key, keyErr := set2.SelectUsableEncryptionKey(now, foundation.CryptoMLKEM768X25519, foundation.CryptoMLKEM1024X25519, foundation.CryptoX25519)
 			if keyErr != nil {
 				return route, keyErr
 			}
 			route.KeyType, route.KeyData = key.Type, append([]byte(nil), key.Data...)
+			clear(route.UnboundKeyData[:])
+			route.HasUnboundX25519 = false
+			if key.Type != foundation.CryptoX25519 {
+				if xKey, xErr := set2.SelectEncryptionKey(foundation.CryptoX25519); xErr == nil && len(xKey.Data) == 32 {
+					copy(route.UnboundKeyData[:], xKey.Data)
+					route.HasUnboundX25519 = true
+				}
+			}
 			ranked2, err = s.rankedLeases2Into(leaseBuf[:0], *set2, remote, now, pick)
 			leaseCount = len(ranked2)
 			if err == nil && leaseCount > 0 {
@@ -1107,6 +1116,8 @@ func (s *StreamingTunnelSender) resolveRoute(ctx context.Context, remote foundat
 				route.Expires = min(route.Expires, encryptedExpires)
 			}
 		} else {
+			clear(route.UnboundKeyData[:])
+			route.HasUnboundX25519 = false
 			route.Legacy = true
 			lease, route.LegacyKey, err = selectLegacyLease(*legacy, now, pick)
 			leaseCount = legacy.LeaseCount()

@@ -107,13 +107,13 @@ func TestLocalLeaseSet2PreservesConfiguredCryptoTypeOrder(t *testing.T) {
 	}
 }
 
-func TestLeaseSet2RejectsRemovedCryptoType5AtConfigurationAndParsing(t *testing.T) {
+func TestLeaseSet2RejectsLocalType5AndParsesRemoteType5(t *testing.T) {
 	destination, err := foundation.GenerateLocalDestination()
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer destination.ReleaseSensitive()
-	if local, err := NewLocalLeaseSet2WithTypes(destination, []foundation.CryptoKeyType{foundation.CryptoKeyType(5)}); err == nil || local != nil {
+	if local, err := NewLocalLeaseSet2WithTypes(destination, []foundation.CryptoKeyType{foundation.CryptoMLKEM512X25519}); err == nil || local != nil {
 		t.Fatalf("NewLocalLeaseSet2WithTypes(type 5) = %#v, %v", local, err)
 	}
 	local, err := NewLocalLeaseSet2WithTypes(destination, []foundation.CryptoKeyType{foundation.CryptoX25519})
@@ -133,13 +133,17 @@ func TestLeaseSet2RejectsRemovedCryptoType5AtConfigurationAndParsing(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = set.SelectEncryptionKey(foundation.CryptoKeyType(5)); !errors.Is(err, foundation.NetworkDatabaseErrNoSupportedEncryptionKey) {
+	if _, err = set.SelectEncryptionKey(foundation.CryptoMLKEM512X25519); !errors.Is(err, foundation.NetworkDatabaseErrNoSupportedEncryptionKey) {
 		t.Fatalf("SelectEncryptionKey(type 5) = %v", err)
 	}
 	keyOffset := set.Header.Destination.EncodedLen() + 8 + set.Options.EncodedLen() + 1
 	payload[keyOffset], payload[keyOffset+1] = 0, 5
-	if _, err = foundation.NetworkDatabaseParseLeaseSet2(payload[:n]); !errors.Is(err, foundation.NetworkDatabaseErrNoSupportedEncryptionKey) {
-		t.Fatalf("ParseLeaseSet2(type 5) = %v", err)
+	parsedType5, err := foundation.NetworkDatabaseParseLeaseSet2(payload[:n])
+	if err != nil {
+		t.Fatalf("ParseLeaseSet2(type 5) = %v, want nil", err)
+	}
+	if _, err = parsedType5.SelectEncryptionKey(foundation.CryptoMLKEM768X25519, foundation.CryptoMLKEM1024X25519, foundation.CryptoX25519); !errors.Is(err, foundation.NetworkDatabaseErrNoSupportedEncryptionKey) {
+		t.Fatalf("SelectEncryptionKey(supported on type-5-only LS2) = %v, want ErrNoSupportedEncryptionKey", err)
 	}
 }
 

@@ -860,27 +860,29 @@ func ratchetReplyTarget(cloves []dataplanegarlic.Clove, observed foundation.Hash
 		if err != nil || set.Hash() != store.Key {
 			continue
 		}
+		matched := false
+		keys := set.Keys()
+		for {
+			key, ok, keyErr := keys.Next()
+			if keyErr != nil || !ok {
+				break
+			}
+			if key.Type != foundation.CryptoX25519 && key.Type != foundation.CryptoMLKEM768X25519 && key.Type != foundation.CryptoMLKEM1024X25519 {
+				continue
+			}
+			if foundation.Sum(key.Data) == observed {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			continue
+		}
 		valid, verifyErr := set.Verify()
 		if verifyErr != nil || !valid {
 			continue
 		}
-		keys := set.Keys()
-		for {
-			key, ok, keyErr := keys.Next()
-			if keyErr != nil {
-				break
-			}
-			if !ok {
-				return foundation.Hash{}, ErrGarlicPacket
-			}
-			ratchetReplyTargetRejected := (key.Type == foundation.CryptoX25519 || key.Type == foundation.CryptoMLKEM768X25519 || key.Type == foundation.CryptoMLKEM1024X25519)
-			if ratchetReplyTargetRejected {
-				ratchetReplyTargetRejected = foundation.Sum(key.Data) == observed
-			}
-			if ratchetReplyTargetRejected {
-				return store.Key, nil
-			}
-		}
+		return store.Key, nil
 	}
 	return foundation.Hash{}, ErrGarlicPacket
 }
