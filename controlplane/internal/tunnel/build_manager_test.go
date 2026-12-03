@@ -1932,3 +1932,151 @@ func TestBuildManagerRetiresUnresponsiveInboundReplyTunnel(t *testing.T) {
 		t.Fatalf("dead reply gateway score = %d, want < 0 after delivery penalty", score)
 	}
 }
+
+type failingTunnelSender struct {
+	err   error
+	calls atomic.Int32
+}
+
+func (s *failingTunnelSender) Send(context.Context, foundation.Hash, foundation.I2NPMessage) error {
+	s.calls.Add(1)
+	return s.err
+}
+
+func TestBuildManagerSendFailureDefersAndCoalescesRetry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var now atomic.Uint64
+		now.Store(1_700_000_000_000)
+		wake := make(chan struct{}, 8)
+		failErr := errors.New("router: authenticated session unavailable")
+		sender := &failingTunnelSender{err: failErr}
+		runtime := dataplane.TunnelNewRuntime(dataplane.TunnelRuntimeConfig{
+			Sender: sender,
+			Now:    func() uint64 { return now.Load() },
+		})
+		pool := NewPool(2)
+		replyKeys := newBuildReplyRegistry()
+		manager, err := NewBuildManager(BuildManagerConfig{
+			Runtime:       runtime,
+			Pool:          pool,
+			Sender:        sender,
+			ReplyKeys:     replyKeys,
+			LocalRouter:   foundation.Hash{1},
+			LocalDelivery: func(foundation.I2NPMessage) error { return nil },
+			Now:           func() uint64 { return now.Load() },
+			OnBuildEvent: func() {
+				select {
+				case wake <- struct{}{}:
+				default:
+				}
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(manager.ReleaseSensitive)
+
+		// Install an outbound carrier tunnel whose next-hop send fails immediately.
+		carrierHop := foundation.Hash{11}
+		carrierToken, err := runtime.RegisterOutbound(dataplane.TunnelOutboundCircuit{
+			ID: 301, FirstHop: carrierHop, NextTunnelID: 302, ExpiresAt: now.Load() + 600_000,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := pool.Add(Entry{
+			Circuit: carrierToken, ID: 301, Direction: Outbound, Expires: now.Load() + 600_000,
+			HopCount: 1, Hops: [foundation.I2NPMaxVariableBuildRecords]foundation.Hash{carrierHop},
+		}, now.Load()); err != nil {
+			t.Fatal(err)
+		}
+
+		hopPrivate, err := ecdh.X25519().GenerateKey(&buildCounterReader{state: 19})
+		if err != nil {
+			t.Fatal(err)
+		}
+		hop := ShortBuildHop{Router: foundation.Hash{12}, ReceiveTunnelID: 800}
+		copy(hop.StaticKey[:], hopPrivate.PublicKey().Bytes())
+
+		// Burst multiple failing StartInbound(carrier) calls; none may wake synchronously.
+		for i := range 3 {
+			if _, sendErr := manager.StartInbound(t.Context(), InboundBuild{
+				CircuitID: uint32(900 + i), Hops: []ShortBuildHop{hop},
+				OutboundTunnelID: 301, CarrierEndpoint: carrierHop,
+				ExpiresAt: now.Load() + 600_000,
+			}); !errors.Is(sendErr, failErr) {
+				t.Fatalf("carrier StartInbound #%d err = %v, want %v", i, sendErr, failErr)
+			}
+		}
+		select {
+		case <-wake:
+			t.Fatal("synchronous send failure triggered immediate zero-delay wake")
+		default:
+		}
+
+		// Advancing virtual time by buildSendRetryDelay delivers exactly one coalesced wake.
+		<-time.After(buildSendRetryDelay)
+		synctest.Wait()
+		select {
+		case <-wake:
+		default:
+			t.Fatal("deferred retry wake did not fire after buildSendRetryDelay")
+		}
+		select {
+		case <-wake:
+			t.Fatal("burst send failures were not coalesced into a single wake")
+		default:
+		}
+
+		// Drive a tunnelMaintenanceLoop-style loop over 500ms of virtual time against
+		// the permanently failing carrier: must park durably and stay rate-bounded.
+		loopCtx, stopLoop := context.WithCancel(t.Context())
+		var attempts atomic.Int32
+		loopDone := make(chan struct{})
+		go func() {
+			defer close(loopDone)
+			for {
+				select {
+				case <-loopCtx.Done():
+					return
+				case <-wake:
+					n := attempts.Add(1)
+					_, _ = manager.StartInbound(loopCtx, InboundBuild{
+						CircuitID: uint32(1000 + n), Hops: []ShortBuildHop{hop},
+						OutboundTunnelID: 301, CarrierEndpoint: carrierHop,
+						ExpiresAt: now.Load() + 600_000,
+					})
+				}
+			}
+		}()
+		wake <- struct{}{}
+		<-time.After(500 * time.Millisecond)
+		synctest.Wait()
+		stopLoop()
+		<-loopDone
+
+		gotAttempts := attempts.Load()
+		if gotAttempts < 2 || gotAttempts > 7 {
+			t.Fatalf("bounded retry attempts over 500ms = %d, want in [2, 7]", gotAttempts)
+		}
+
+		// Drain any queued wake, trigger one more failure, release immediately, and
+		// verify ReleaseSensitive cancels the armed retry timer cleanly.
+		for len(wake) > 0 {
+			<-wake
+		}
+		_, _ = manager.StartOutbound(t.Context(), OutboundBuild{
+			CircuitID: 2000, Hops: []ShortBuildHop{hop},
+			ReplyRouter: foundation.Hash{13}, ReplyTunnelID: 444,
+			ExpiresAt: now.Load() + 600_000,
+		})
+		manager.ReleaseSensitive()
+		<-time.After(2 * buildSendRetryDelay)
+		synctest.Wait()
+		select {
+		case <-wake:
+			t.Fatal("retry timer fired after ReleaseSensitive")
+		default:
+		}
+	})
+}

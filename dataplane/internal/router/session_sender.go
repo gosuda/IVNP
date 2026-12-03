@@ -53,7 +53,18 @@ func (s ntcp2SessionSender) Send(ctx context.Context, message foundation.I2NPMes
 	if s.manager.contextErr() != nil || s.manager.session(s.peer) != s.session {
 		return ErrSessionUnavailable
 	}
-	return s.manager.writeI2NPContext(ctx, s.session, message)
+	err := s.manager.writeI2NPContext(ctx, s.session, message)
+	if shouldRetireNTCP2WriteError(err) {
+		s.manager.retireSession(s.peer, s.session, err)
+	}
+	return err
+}
+
+func shouldRetireNTCP2WriteError(err error) bool {
+	if err == nil || errors.Is(err, dataplanentcp2.ErrFrameTooLarge) {
+		return false
+	}
+	return !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded)
 }
 
 type ssu2SessionSender struct {

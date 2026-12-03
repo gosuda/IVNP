@@ -61,6 +61,10 @@ const (
 	// that relayed inbound reply tunnel is retired and replaced.
 	replyTunnelTimeoutThreshold = 3
 	maxTrackedReplyTimeouts     = 64
+	// buildSendRetryDelay bounds immediate re-wake after a synchronous build
+	// send or session-setup failure so tunnelMaintenanceLoop cannot spin in a
+	// zero-delay loop against a dead carrier or unreachable peer.
+	buildSendRetryDelay = 100 * time.Millisecond
 )
 
 var (
@@ -257,6 +261,7 @@ type BuildManager struct {
 	onBuildEvent    func()
 	schedule        BuildScheduleFunc
 	deadlineFire    func()
+	retryFire       func()
 	creatorBudget   *CreatorBudget
 	stats           *BuildStatistics
 	cancel          context.CancelFunc
@@ -269,6 +274,12 @@ type BuildManager struct {
 	// +checklocks:mu
 	deadlineArmed     bool
 	deadlineActiveGen atomic.Uint64
+	// +checklocks:mu
+	retryTimer *time.Timer
+	// +checklocks:mu
+	retryCancel func()
+	// +checklocks:mu
+	retryArmed bool
 	// +checklocks:mu
 	creators map[*creatorAttempt]struct{}
 	// +checklocks:mu
@@ -576,6 +587,7 @@ func NewBuildManager(config BuildManagerConfig) (*BuildManager, error) {
 		dropRejectedTransit: config.DropRejectedTransit,
 	}
 	manager.deadlineFire = manager.handleDeadlineTimer
+	manager.retryFire = manager.handleRetryTimer
 	if len(config.LegacyPrivate) != 0 {
 		copy(manager.legacyPrivate[:], config.LegacyPrivate)
 		manager.legacyEnabled = true
@@ -618,6 +630,13 @@ func (m *BuildManager) ReleaseSensitive() {
 	m.deadlineAt = 0
 	m.deadlineGen++
 	m.deadlineActiveGen.Store(m.deadlineGen)
+	if m.retryTimer != nil {
+		m.retryTimer.Stop()
+		m.retryTimer = nil
+	}
+	retryCancel := m.retryCancel
+	m.retryCancel = nil
+	m.retryArmed = false
 	for attempt := range m.creators {
 		m.finishCreatorLocked(attempt)
 	}
@@ -661,6 +680,9 @@ func (m *BuildManager) ReleaseSensitive() {
 	m.legacyEnabled = false
 	m.random = nil
 	m.mu.Unlock()
+	if retryCancel != nil {
+		retryCancel()
+	}
 }
 
 func (m *BuildManager) clearRecentCreatorBuild(recent recentCreatorBuild) {
@@ -2192,7 +2214,9 @@ func (m *BuildManager) finishExpiredBuilds(expiredOutbound, expiredInbound, expi
 		}
 	}
 	if expiredCount != 0 {
-		m.scheduleBuildRetry()
+		if m.ctx == nil || m.ctx.Err() == nil {
+			m.notifyBuildEvent()
+		}
 	}
 	return expiredCount
 }
@@ -2779,7 +2803,57 @@ func (m *BuildManager) earliestDeadlineLocked() (uint64, bool) {
 	return earliest, found
 }
 
+// +checklocksexclude:m.mu
 func (m *BuildManager) scheduleBuildRetry() {
+	if m == nil || m.onBuildEvent == nil {
+		return
+	}
+	if m.ctx != nil && m.ctx.Err() != nil {
+		return
+	}
+	m.mu.Lock()
+	if m.released || m.retryArmed {
+		m.mu.Unlock()
+		return
+	}
+	m.retryArmed = true
+	if m.schedule != nil {
+		schedule := m.schedule
+		fire := m.retryFire
+		m.mu.Unlock()
+		cancel := schedule(buildSendRetryDelay, fire)
+		m.mu.Lock()
+		if m.released || !m.retryArmed {
+			m.mu.Unlock()
+			if cancel != nil {
+				cancel()
+			}
+			return
+		}
+		m.retryCancel = cancel
+		m.mu.Unlock()
+		return
+	}
+	if m.retryTimer == nil {
+		m.retryTimer = time.AfterFunc(buildSendRetryDelay, m.retryFire)
+	} else {
+		m.retryTimer.Reset(buildSendRetryDelay)
+	}
+	m.mu.Unlock()
+}
+
+// +checklocksexclude:m.mu
+func (m *BuildManager) handleRetryTimer() {
+	m.mu.Lock()
+	if m.released {
+		m.retryArmed = false
+		m.retryCancel = nil
+		m.mu.Unlock()
+		return
+	}
+	m.retryArmed = false
+	m.retryCancel = nil
+	m.mu.Unlock()
 	if m.ctx == nil || m.ctx.Err() == nil {
 		m.notifyBuildEvent()
 	}
