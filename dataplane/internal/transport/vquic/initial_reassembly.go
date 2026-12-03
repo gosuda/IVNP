@@ -123,7 +123,11 @@ func (a *InitialAssembler) Push(datagram []byte, now time.Time) InitialAssemblyR
 	if complete {
 		parsed, parseErr := veil.ParseClientHello(chMsg)
 		if parseErr != nil {
-			return fallbackSingle()
+			return InitialAssemblyResult{
+				Status:     InitialAssemblyFallback,
+				Parsed:     parsed,
+				RawPackets: [][]byte{datagram},
+			}
 		}
 		return InitialAssemblyResult{
 			Status:      InitialAssemblyComplete,
@@ -260,7 +264,7 @@ func (a *InitialAssembler) pushMultiPacket(
 
 			parsed, parseErr := veil.ParseClientHello(chMsg)
 			if parseErr != nil {
-				return InitialAssemblyResult{Status: InitialAssemblyFallback, RawPackets: raw}
+				return InitialAssemblyResult{Status: InitialAssemblyFallback, Parsed: parsed, RawPackets: raw}
 			}
 			return InitialAssemblyResult{
 				Status:      InitialAssemblyComplete,

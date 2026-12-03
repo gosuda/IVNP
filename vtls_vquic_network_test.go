@@ -431,6 +431,9 @@ func TestOfficialIVNP105DualHomedSharedPortAndHappyEyeballs(t *testing.T) {
 	if ivnpOpts["VTLS"]["pq"] != "1" {
 		t.Fatalf("official VTLS RouterAddress missing pq=1 option: %+v", ivnpOpts["VTLS"])
 	}
+	if ivnpOpts["VQUIC"]["pq"] != "" {
+		t.Fatalf("official VQUIC RouterAddress unexpectedly emitted pq=%q: %+v", ivnpOpts["VQUIC"]["pq"], ivnpOpts["VQUIC"])
+	}
 	if ivnpOpts["VTLS"]["sc"] != ivnpOpts["VQUIC"]["sc"] || ivnpOpts["VTLS"]["sb"] != ivnpOpts["VQUIC"]["sb"] {
 		t.Fatalf("official VTLS and VQUIC auto-pin diverged on same node: vtls=%+v vquic=%+v", ivnpOpts["VTLS"], ivnpOpts["VQUIC"])
 	}

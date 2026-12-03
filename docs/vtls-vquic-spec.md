@@ -30,7 +30,7 @@ Dedicated-network `RouterInfo` records advertise VTLS and VQUIC contacts using s
 | `host` | IP literal (omitted when unpublished) | IP literal (omitted when unpublished) | Never a hostname; subject to `dialAddressPolicy` |
 | `pk` | 44-char I2P-Base64 of 32-byte X25519 static public key | 44-char I2P-Base64 of 32-byte X25519 static public key | Used for ClientHello ECDH authentication and peer binding |
 | `port` | TCP port (`1..65535`, omitted when unpublished) | UDP port (`1..65535`, omitted when unpublished) | Typically `443` or shared single port with NTCP2/SSU2 |
-| `pq` | `"1"` (indicates server `X25519MLKEM768` support) | Omitted (pending VQUIC PQ flight) | Optional capability hint ignored by legacy `v0.10.x` peers |
+| `pq` | `"1"` (indicates VTLS `X25519MLKEM768` implementation capability; per-handshake negotiation still follows per-SNI `FlagServerPQ` origin parity) | Omitted (pending VQUIC PQ flight) | Optional capability hint ignored by legacy `v0.10.x` peers |
 | `sb` | Little-endian lowercase hex `SNISlotBitset` (trailing zero bytes omitted) | Little-endian lowercase hex `SNISlotBitset` (trailing zero bytes omitted) | Compact 2 to 16 byte encoding of pinned permanent `SlotID`s (`0..127`) |
 | `sc` | Lowercase hex `SNIClassMask` (`"1"`..`"1ff"`) | Lowercase hex `SNIClassMask` (`"1"`..`"1ff"`) | Relay's accepted camouflage class bitmask |
 | `sid` | Lowercase hex ShortID (`2..16` hex chars, 1 to 8 bytes) | Lowercase hex ShortID (`2..16` hex chars, 1 to 8 bytes) | Optional per-listener deployment identifier (`""` = all-zero 8B) |

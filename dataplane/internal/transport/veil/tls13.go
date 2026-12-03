@@ -494,10 +494,6 @@ func applyClientHelloExtension(extType uint16, data []byte, parsed *ParsedClient
 		if parseClientSupportedVersions(data) {
 			parsed.SupportsTLS13 = true
 		}
-	case ExtKeyShare:
-		if err := parseClientKeyShares(data, parsed); err != nil {
-			return err
-		}
 	case ExtSignatureAlgorithms:
 		parsed.OffersEd25519 = signatureAlgorithmsContains(data, SigSchemeEd25519)
 	case ExtQUICTransportParams:
@@ -557,71 +553,78 @@ func ParseServerHello(handshakeMsg []byte) (ParsedServerHello, error) {
 	cursor := wire.NewCursor(handshakeMsg)
 	msgType, err := cursor.ReadU8()
 	if err != nil || msgType != TLSHandshakeServerHello {
-		return parsed, ErrMalformedTLS
+		return ParsedServerHello{}, ErrMalformedTLS
 	}
 	bodyLen, err := readUint24(&cursor)
 	if err != nil || cursor.Remaining() != bodyLen {
-		return parsed, ErrMalformedTLS
+		return ParsedServerHello{}, ErrMalformedTLS
 	}
 	bodySlice, err := cursor.ReadBytes(bodyLen)
 	if err != nil {
-		return parsed, ErrMalformedTLS
+		return ParsedServerHello{}, ErrMalformedTLS
 	}
 	body := wire.NewCursor(bodySlice)
 	if _, err := body.ReadU16(); err != nil {
-		return parsed, ErrMalformedTLS
+		return ParsedServerHello{}, ErrMalformedTLS
 	}
 	randomSlice, err := body.ReadBytes(32)
 	if err != nil {
-		return parsed, ErrMalformedTLS
+		return ParsedServerHello{}, ErrMalformedTLS
 	}
 	copy(parsed.Random[:], randomSlice)
 	sessionIDLen, err := body.ReadU8()
 	if err != nil || sessionIDLen > 32 {
-		return parsed, ErrMalformedTLS
+		return ParsedServerHello{}, ErrMalformedTLS
 	}
 	parsed.LegacySessionID, err = body.ReadBytes(int(sessionIDLen))
 	if err != nil {
-		return parsed, ErrMalformedTLS
+		return ParsedServerHello{}, ErrMalformedTLS
 	}
 	parsed.CipherSuite, err = body.ReadU16()
 	if err != nil {
-		return parsed, ErrMalformedTLS
+		return ParsedServerHello{}, ErrMalformedTLS
 	}
 	if _, err := body.ReadU8(); err != nil {
-		return parsed, ErrMalformedTLS
+		return ParsedServerHello{}, ErrMalformedTLS
 	}
 	extTotalLen, err := body.ReadU16()
 	if err != nil || body.Remaining() != int(extTotalLen) {
-		return parsed, ErrMalformedTLS
+		return ParsedServerHello{}, ErrMalformedTLS
 	}
 	extSlice, err := body.ReadBytes(int(extTotalLen))
 	if err != nil {
-		return parsed, ErrMalformedTLS
+		return ParsedServerHello{}, ErrMalformedTLS
 	}
 	extCur := wire.NewCursor(extSlice)
 	seenKeyShareExt := false
+	seenSupportedVersionsExt := false
 	for extCur.Remaining() > 0 {
 		extType, err := extCur.ReadU16()
 		if err != nil {
-			return parsed, ErrMalformedTLS
+			return ParsedServerHello{}, ErrMalformedTLS
 		}
 		extLen, err := extCur.ReadU16()
 		if err != nil {
-			return parsed, ErrMalformedTLS
+			return ParsedServerHello{}, ErrMalformedTLS
 		}
 		data, err := extCur.ReadBytes(int(extLen))
 		if err != nil {
-			return parsed, ErrMalformedTLS
+			return ParsedServerHello{}, ErrMalformedTLS
 		}
-		if extType == ExtKeyShare {
+		switch extType {
+		case ExtKeyShare:
 			if seenKeyShareExt {
-				return parsed, ErrMalformedTLS
+				return ParsedServerHello{}, ErrMalformedTLS
 			}
 			seenKeyShareExt = true
+		case ExtSupportedVersions:
+			if seenSupportedVersionsExt {
+				return ParsedServerHello{}, ErrMalformedTLS
+			}
+			seenSupportedVersionsExt = true
 		}
 		if err := applyServerHelloExtension(extType, data, &parsed); err != nil {
-			return parsed, err
+			return ParsedServerHello{}, err
 		}
 	}
 	return parsed, nil

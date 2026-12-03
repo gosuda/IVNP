@@ -1225,8 +1225,24 @@ func TestTLS13HybridMLKEM768KeyShareParsingAndValidation(t *testing.T) {
 	dupSHBody = append(dupSHBody, 0)
 	dupSHBody = binary.BigEndian.AppendUint16(dupSHBody, uint16(len(dupSHExts)))
 	dupSHBody = append(dupSHBody, dupSHExts...)
-	if _, err := ParseServerHello(wrapHandshake(TLSHandshakeServerHello, dupSHBody)); !errors.Is(err, ErrMalformedTLS) {
-		t.Fatalf("ParseServerHello(duplicate ExtKeyShare) err = %v, want ErrMalformedTLS", err)
+	if gotDup, err := ParseServerHello(wrapHandshake(TLSHandshakeServerHello, dupSHBody)); !errors.Is(err, ErrMalformedTLS) || gotDup.SelectedTLS13 || gotDup.HasKeyShare {
+		t.Fatalf("ParseServerHello(duplicate ExtKeyShare) = %+v err=%v, want zero + ErrMalformedTLS", gotDup, err)
+	}
+	// Duplicate ExtSupportedVersions (including conflicting 0x0304 then 0x0303) must fail with zero struct.
+	var dupSVExts []byte
+	dupSVExts = appendExtension(dupSVExts, ExtSupportedVersions, []byte{0x03, 0x04})
+	dupSVExts = appendExtension(dupSVExts, ExtKeyShare, encodeKeyShareEntry(GroupX25519, x25519Pub[:]))
+	dupSVExts = appendExtension(dupSVExts, ExtSupportedVersions, []byte{0x03, 0x03})
+	var dupSVBody []byte
+	dupSVBody = binary.BigEndian.AppendUint16(dupSVBody, TLSVersion12)
+	dupSVBody = append(dupSVBody, random[:]...)
+	dupSVBody = append(dupSVBody, 0)
+	dupSVBody = binary.BigEndian.AppendUint16(dupSVBody, CipherSuiteAES128GCM)
+	dupSVBody = append(dupSVBody, 0)
+	dupSVBody = binary.BigEndian.AppendUint16(dupSVBody, uint16(len(dupSVExts)))
+	dupSVBody = append(dupSVBody, dupSVExts...)
+	if gotSV, err := ParseServerHello(wrapHandshake(TLSHandshakeServerHello, dupSVBody)); !errors.Is(err, ErrMalformedTLS) || gotSV.SelectedTLS13 || gotSV.HasKeyShare {
+		t.Fatalf("ParseServerHello(duplicate ExtSupportedVersions) = %+v err=%v, want zero + ErrMalformedTLS", gotSV, err)
 	}
 }
 

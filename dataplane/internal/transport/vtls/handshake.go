@@ -93,7 +93,6 @@ func ClientHandshake(ctx context.Context, conn net.Conn, cfg ClientConfig) (*Ses
 		if err != nil {
 			return nil, nil, err
 		}
-		defer func() { mlkemDK = nil }()
 		authFlags |= veil.AuthFlagHybridMLKEM768
 	}
 
@@ -159,6 +158,8 @@ func ClientHandshake(ctx context.Context, conn net.Conn, cfg ClientConfig) (*Ses
 
 	var combinedHybrid [64]byte
 	defer clear(combinedHybrid[:])
+	var mlkemSS []byte
+	defer func() { clear(mlkemSS) }()
 	var tlsShared []byte
 	switch parsedSH.KeyShareGroup {
 	case veil.GroupX25519:
@@ -168,12 +169,12 @@ func ClientHandshake(ctx context.Context, conn net.Conn, cfg ClientConfig) (*Ses
 		if cfg.DisableHybridPQ || mlkemDK == nil {
 			return nil, nil, ErrHandshake
 		}
-		mlkemSS, decErr := mlkemDK.Decapsulate(parsedSH.KeyShareMLKEM768CT)
+		var decErr error
+		mlkemSS, decErr = mlkemDK.Decapsulate(parsedSH.KeyShareMLKEM768CT)
 		mlkemDK = nil
 		if decErr != nil {
 			return nil, nil, ErrHandshake
 		}
-		defer clear(mlkemSS)
 		combinedHybrid, err = veil.CombineX25519MLKEM768SharedSecret(mlkemSS, x25519SS)
 		if err != nil {
 			return nil, nil, ErrHandshake
@@ -186,6 +187,9 @@ func ClientHandshake(ctx context.Context, conn net.Conn, cfg ClientConfig) (*Ses
 	var helloHash [32]byte
 	copy(helloHash[:], transcript.Sum(nil))
 	hsSecret, clientHS, serverHS, err := veil.DeriveHandshakeSecrets(tlsShared, helloHash)
+	clear(x25519SS)
+	clear(mlkemSS)
+	clear(combinedHybrid[:])
 	if err != nil {
 		return nil, nil, err
 	}
@@ -316,6 +320,8 @@ func ServerHandshake(ctx context.Context, conn net.Conn, cfg ServerConfig) (*Ses
 
 	var combinedHybrid [64]byte
 	defer clear(combinedHybrid[:])
+	var mlkemSS []byte
+	defer func() { clear(mlkemSS) }()
 	var tlsShared []byte
 	var shMsg []byte
 	negotiatedGroup := veil.GroupX25519
@@ -333,8 +339,8 @@ func ServerHandshake(ctx context.Context, conn net.Conn, cfg ServerConfig) (*Ses
 		if ekErr != nil {
 			return nil, nil, ErrHandshake
 		}
-		mlkemSS, mlkemCT := ek.Encapsulate()
-		defer clear(mlkemSS)
+		var mlkemCT []byte
+		mlkemSS, mlkemCT = ek.Encapsulate()
 		combinedHybrid, err = veil.CombineX25519MLKEM768SharedSecret(mlkemSS, x25519SS)
 		if err != nil {
 			return nil, nil, ErrHandshake
@@ -357,6 +363,9 @@ func ServerHandshake(ctx context.Context, conn net.Conn, cfg ServerConfig) (*Ses
 	copy(helloHash[:], transcript.Sum(nil))
 
 	hsSecret, clientHS, serverHS, err := veil.DeriveHandshakeSecrets(tlsShared, helloHash)
+	clear(x25519SS)
+	clear(mlkemSS)
+	clear(combinedHybrid[:])
 	if err != nil {
 		return nil, nil, err
 	}

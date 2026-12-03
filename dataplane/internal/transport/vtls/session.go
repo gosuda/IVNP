@@ -60,8 +60,7 @@ type vtlsWriteQueue struct {
 // carrying a continuous 3-byte-framed byte stream across full 16 KiB TLS 1.3
 // ApplicationData records.
 type Session struct {
-	conn            net.Conn
-	negotiatedGroup uint16
+	conn net.Conn
 
 	// Owned exclusively by writeLoop until writeDone closes.
 	sendCipher      *TrafficCipher
@@ -96,6 +95,7 @@ type Session struct {
 	recvRotations    atomic.Uint64
 	closed           atomic.Bool
 	pendingKeyUpdate atomic.Bool
+	negotiatedGroup  uint16
 	closeOnce        sync.Once
 }
 

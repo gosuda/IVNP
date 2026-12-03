@@ -2374,7 +2374,7 @@ func (m *VQUICManager) handleInboundInitial(pkt []byte, remote netip.AddrPort) {
 		return
 	case dataplanevquic.InitialAssemblyFallback:
 		for _, raw := range asmRes.RawPackets {
-			m.forwardFallback(remote, "", raw)
+			m.forwardFallback(remote, asmRes.Parsed.SNI, raw)
 		}
 		return
 	}

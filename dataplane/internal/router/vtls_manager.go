@@ -715,7 +715,6 @@ func (m *VTLSManager) acceptOne(conn net.Conn) {
 	if !m.installContext(context.Background(), peerInfo.Hash(), session, true) {
 		return
 	}
-	m.recordHandshakeGroup(session.NegotiatedGroup())
 	if m.logger != nil {
 		m.logger.Info("authenticated vtls session established", "transport", "VTLS", "peer", routerHashDiagnostic(peerInfo.Hash()), "direction", "inbound", "group", veil.KeyShareGroupName(session.NegotiatedGroup()))
 	}
@@ -825,7 +824,6 @@ func (m *VTLSManager) openOutbound(ctx context.Context, peer foundation.Hash) er
 		}
 		return ErrVTLSSession
 	}
-	m.recordHandshakeGroup(session.NegotiatedGroup())
 	if m.logger != nil {
 		m.logger.Info("authenticated vtls session established", "transport", "VTLS", "peer", routerHashDiagnostic(peer), "direction", "outbound", "sni", picked.Host, "group", veil.KeyShareGroupName(session.NegotiatedGroup()))
 	}
@@ -865,6 +863,7 @@ func (m *VTLSManager) installContext(ctx context.Context, peer foundation.Hash, 
 		if m.metrics != nil {
 			m.metrics.SetTransportVTLSSessions(uint64(len(m.sessions)))
 			m.metrics.IncTransportConnections()
+			m.recordHandshakeGroup(session.NegotiatedGroup())
 		}
 		m.wg.Add(1)
 		m.mu.Unlock()
@@ -888,6 +887,9 @@ func (m *VTLSManager) installContext(ctx context.Context, peer foundation.Hash, 
 	now := m.clockNowLocked()
 	m.sessions[peer] = session
 	m.sessionsInbound[peer] = inbound
+	if m.metrics != nil {
+		m.recordHandshakeGroup(session.NegotiatedGroup())
+	}
 	drainDisplaced := len(m.drainingSessions) < vtlsMaxDrainingSessions
 	if drainDisplaced {
 		m.drainingSessions[displaced] = struct{}{}
