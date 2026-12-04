@@ -3,6 +3,7 @@ package router
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"sync"
 	"sync/atomic"
@@ -625,9 +626,17 @@ func TestPreparedSenderOversizedRepliableRequiresExistingSessionForLS2(t *testin
 	if err := f.send(t, dataplanestreamingtunnel.ProtocolStreaming, oversized); !errors.Is(err, foundation.I2NPErrPayloadTooLarge) {
 		t.Fatalf("cold oversized repliable send = %v, want I2NPErrPayloadTooLarge", err)
 	}
-	// forceBundle (Datagram1) must also reject without leaking a pending NewSession.
+	// Datagram1 (repliable) and forceBundle Streaming SYN must also reject
+	// without leaking a pending NewSession.
 	if err := f.send(t, dataplanedatagram.ProtocolDatagram1, oversized); !errors.Is(err, foundation.I2NPErrPayloadTooLarge) {
-		t.Fatalf("cold oversized forceBundle send = %v, want I2NPErrPayloadTooLarge", err)
+		t.Fatalf("cold oversized Datagram1 send = %v, want I2NPErrPayloadTooLarge", err)
+	}
+	synOversized := make([]byte, oversized)
+	binary.BigEndian.PutUint16(synOversized[18:20], dataplanestreamingtunnel.FlagSynchronize)
+	if err := f.sender.SendTunnel(t.Context(), dataplanestreamingtunnel.Delivery{
+		From: f.route.Owner, To: f.route.Remote, Protocol: dataplanestreamingtunnel.ProtocolStreaming, Payload: synOversized,
+	}); !errors.Is(err, foundation.I2NPErrPayloadTooLarge) {
+		t.Fatalf("cold oversized forceBundle Streaming SYN send = %v, want I2NPErrPayloadTooLarge", err)
 	}
 	if pending := f.sender.ratchet.Stats().Pending; pending != 0 {
 		t.Fatalf("oversized cold sends leaked %d pending ratchet sessions", pending)
@@ -638,6 +647,110 @@ func TestPreparedSenderOversizedRepliableRequiresExistingSessionForLS2(t *testin
 		if err := f.send(t, proto, foundation.I2NPI2PDMaxPayload-50); !errors.Is(err, foundation.I2NPErrPayloadTooLarge) {
 			t.Fatalf("boundary oversized proto=%d err = %v, want I2NPErrPayloadTooLarge", proto, err)
 		}
+	}
+}
+
+func TestPreparedSenderDatagram3SkipsRedundantLeaseSet2OnExistingSession(t *testing.T) {
+	f := newRatchetScratchTraffic(t)
+	now := uint64(1_000)
+	f.sender.now = func() uint64 { return now }
+	f.route.Expires = 1_000_000
+	if err := f.sender.InstallRoute(f.route); err != nil {
+		t.Fatal(err)
+	}
+	ls1 := bytes.Repeat([]byte{'L'}, 600)
+	ls2 := bytes.Repeat([]byte{'M'}, 600)
+	f.sender.UpdateLocalLeaseSet(1, ls1, true, 1_000_000)
+
+	var decryptedPayloads [][]byte
+	baseDecrypt := f.decrypt
+	f.decrypt = func(packet []byte) ([]byte, error) {
+		plain, err := baseDecrypt(packet)
+		if err == nil {
+			decryptedPayloads = append(decryptedPayloads, append([]byte(nil), plain...))
+		}
+		return plain, err
+	}
+
+	// 1. Cold Datagram3 (lastSentLS2Gen==0 < lsGen==1) bundles LS2 and establishes ExistingSession.
+	if err := f.send(t, dataplanedatagram.ProtocolDatagram3, 64); err != nil {
+		t.Fatalf("cold Datagram3 send: %v", err)
+	}
+	if !bytes.Contains(decryptedPayloads[0], ls1) {
+		t.Fatal("cold Datagram3 NewSession missing LeaseSet2 clove")
+	}
+
+	// 2. Established Datagram3 with same generation within refresh interval omits LS2.
+	now += 1_000
+	if err := f.send(t, dataplanedatagram.ProtocolDatagram3, 64); err != nil {
+		t.Fatalf("established Datagram3 send: %v", err)
+	}
+	if bytes.Contains(decryptedPayloads[1], ls1) {
+		t.Fatal("established Datagram3 redundantly bundled unchanged LeaseSet2")
+	}
+
+	// 3. Rotating LocalLeaseSet generation triggers a single LS2 refresh on ExistingSession.
+	now += 1_000
+	f.sender.UpdateLocalLeaseSet(2, ls2, true, 1_000_000)
+	if err := f.send(t, dataplanedatagram.ProtocolDatagram3, 64); err != nil {
+		t.Fatalf("refreshed Datagram3 send: %v", err)
+	}
+	if !bytes.Contains(decryptedPayloads[2], ls2) {
+		t.Fatal("Datagram3 after LeaseSet2 rotation did not bundle refreshed LeaseSet2")
+	}
+
+	// 4. Subsequent Datagram3 at the same generation omits LS2 again.
+	now += 1_000
+	if err := f.send(t, dataplanedatagram.ProtocolDatagram3, 64); err != nil {
+		t.Fatalf("post-refresh Datagram3 send: %v", err)
+	}
+	if bytes.Contains(decryptedPayloads[3], ls2) {
+		t.Fatal("post-refresh Datagram3 redundantly re-bundled LeaseSet2")
+	}
+
+	// 5. After datagramLS2RefreshInterval, unreliable Datagram3 periodically re-bundles LS2
+	// once to recover from single-packet loss for LocalOnly peers, then omits again.
+	now += datagramLS2RefreshInterval
+	if err := f.send(t, dataplanedatagram.ProtocolDatagram3, 64); err != nil {
+		t.Fatalf("periodic refresh Datagram3 send: %v", err)
+	}
+	if !bytes.Contains(decryptedPayloads[4], ls2) {
+		t.Fatal("Datagram3 did not perform periodic LS2 refresh after datagramLS2RefreshInterval")
+	}
+	now += 1_000
+	if err := f.send(t, dataplanedatagram.ProtocolDatagram3, 64); err != nil {
+		t.Fatalf("post-periodic Datagram3 send: %v", err)
+	}
+	if bytes.Contains(decryptedPayloads[5], ls2) {
+		t.Fatal("Datagram3 immediately after periodic refresh redundantly bundled LS2")
+	}
+
+	// 6. Retire the peer ratchet session while lastSentLS2Gen == lsGen: TryEncryptExisting
+	// falls back to EncryptWithNewSessionPrefix and bundles LS2 in the NewSession prefix.
+	f.sender.ratchet.RetirePeer(f.route.Remote)
+	now += 1_000
+	if err := f.send(t, dataplanedatagram.ProtocolDatagram3, 64); err != nil {
+		t.Fatalf("post-retire Datagram3 send: %v", err)
+	}
+	if !bytes.Contains(decryptedPayloads[6], ls2) {
+		t.Fatal("post-retire NewSession Datagram3 missing LeaseSet2 in NewSessionPrefix")
+	}
+
+	// 7. Streaming SYN still forces LS2 bundling on Ratchet, while Legacy ElGamal
+	// Datagram1 preserves shouldBundleLeaseSet == true.
+	synPayload := make([]byte, 22)
+	binary.BigEndian.PutUint16(synPayload[18:20], dataplanestreamingtunnel.FlagSynchronize)
+	if !shouldForceBundleRatchetLeaseSet(dataplanestreamingtunnel.Delivery{
+		Protocol: dataplanestreamingtunnel.ProtocolStreaming,
+		Payload:  synPayload,
+	}) {
+		t.Fatal("shouldForceBundleRatchetLeaseSet(Streaming SYN) = false, want true")
+	}
+	if !shouldBundleLeaseSet(dataplanestreamingtunnel.Delivery{
+		Protocol: dataplanedatagram.ProtocolDatagram1,
+		Payload:  []byte("legacy"),
+	}) {
+		t.Fatal("shouldBundleLeaseSet(legacy Datagram1) = false, want true")
 	}
 }
 

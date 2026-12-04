@@ -33,6 +33,8 @@ const (
 	defaultSessionLife            = 10 * 60 * 1000
 	defaultReplayLife             = 5 * 60 * 1000
 	previousSetLife               = 3 * 60 * 1000
+	maxPreviousInboundSets        = 2
+	maxReceiveTagPool             = 16
 	automaticDHRatchetMessages    = 4096
 	newSessionRestartAge          = 2 * 60 * 1000
 	unconfirmedNewSessionBurstAge = 1 * 1000
@@ -365,6 +367,8 @@ type RatchetManager struct {
 	// +checklocks:mu
 	freeTagSets []uint32
 	// +checklocks:mu
+	freeReceiveTags [][]receiveTag
+	// +checklocks:mu
 	pending map[[ratchetTagLen]byte]pendingInitiator
 	// +checklocks:mu
 	tagObserver TagObserver
@@ -574,7 +578,7 @@ func (m *RatchetManager) addInboundTagLocked(set *tagSet, entry tagEntry) {
 	}
 	m.inbound.put(tagToUint64(entry.tag), entry.key, packTagMeta(setID, gen, entry.n))
 	if set != nil {
-		set.recordInbound(entry.tag, entry.n)
+		m.recordInboundLocked(set, entry.tag, entry.n)
 	}
 	if m.tagObserver != nil {
 		m.tagObserver.TagAdded(SessionTag(entry.tag))
@@ -1938,6 +1942,15 @@ func (m *RatchetManager) prepareRatchetDirectionLocked(s *session, outbound bool
 	if outbound {
 		return next, nil, nil
 	}
+	// Reclaim superseded previous tagsets on s before sizing the replacement
+	// window so rapid DH rotations never collapse next.window or evict sibling
+	// sessions.
+	m.trimPreviousInboundSetsLocked(s, maxPreviousInboundSets-1)
+	for m.config.MaxInboundTags-m.inbound.len() < int(old.window) {
+		if !m.reclaimOldestPreviousTagSetLocked(s) {
+			break
+		}
+	}
 	// The replacement keeps the grown window when the budget allows, and may
 	// evict other sessions only for its initial window.
 	window := min(int(old.window), max(m.config.InitialTagWindow, m.config.MaxInboundTags-m.inbound.len()))
@@ -2001,6 +2014,7 @@ func (m *RatchetManager) commitRatchetDirectionLocked(s *session, outbound bool,
 	}
 	next.previous = s.inbound
 	s.inbound = next
+	m.trimPreviousInboundSetsLocked(s, maxPreviousInboundSets)
 	m.registerInboundTagSetLocked(next)
 	m.noteExpiryLocked(next.expires)
 	m.inbound.ensureAdditional(len(entries))
@@ -2105,12 +2119,15 @@ func (m *RatchetManager) installSessionLocked(s *session, now uint64) error {
 	return nil
 }
 
-// reserveInboundTagsLocked evicts sessions other than keep until needed more
-// receive tags fit the budget.
+// reserveInboundTagsLocked reclaims superseded previous tagsets on keep first,
+// then evicts other sessions until needed more receive tags fit the budget.
 //
 // +checklocks:m.mu
 func (m *RatchetManager) reserveInboundTagsLocked(needed int, keep *session) bool {
 	for m.inbound.len()+needed > m.config.MaxInboundTags {
+		if keep != nil && m.reclaimOldestPreviousTagSetLocked(keep) {
+			continue
+		}
 		victim := m.sessionVictimLocked(keep)
 		if victim == nil {
 			return false
@@ -2118,6 +2135,55 @@ func (m *RatchetManager) reserveInboundTagsLocked(needed int, keep *session) boo
 		m.discardSessionLocked(victim.peer, victim)
 	}
 	return true
+}
+
+// reclaimOldestPreviousTagSetLocked unlinks and releases the oldest retained
+// previous inbound tagSet on s, leaving s.inbound intact.
+//
+// +checklocks:m.mu
+func (m *RatchetManager) reclaimOldestPreviousTagSetLocked(s *session) bool {
+	if s == nil || s.inbound == nil || s.inbound.previous == nil {
+		return false
+	}
+	prev := s.inbound
+	for prev.previous.previous != nil {
+		prev = prev.previous
+	}
+	tail := prev.previous
+	prev.previous = nil
+	m.removeTagSetTagsLocked(tail)
+	m.unregisterInboundTagSetLocked(tail)
+	m.releaseTagSetLocked(tail)
+	return true
+}
+
+// trimPreviousInboundSetsLocked enforces maxDepth retained entries on
+// s.inbound.previous by immediately releasing older tail tagSets.
+//
+// +checklocks:m.mu
+func (m *RatchetManager) trimPreviousInboundSetsLocked(s *session, maxDepth int) {
+	if s == nil || s.inbound == nil {
+		return
+	}
+	if maxDepth < 0 {
+		maxDepth = 0
+	}
+	prev := s.inbound
+	for range maxDepth {
+		if prev.previous == nil {
+			return
+		}
+		prev = prev.previous
+	}
+	for tail := prev.previous; tail != nil; {
+		next := tail.previous
+		tail.previous = nil
+		m.removeTagSetTagsLocked(tail)
+		m.unregisterInboundTagSetLocked(tail)
+		m.releaseTagSetLocked(tail)
+		tail = next
+	}
+	prev.previous = nil
 }
 
 // +checklocks:m.mu
@@ -2182,7 +2248,7 @@ func (m *RatchetManager) expireOldTagsLocked(s *session, now uint64) uint64 {
 		previous.previous = set.previous
 		m.removeTagSetTagsLocked(set)
 		m.unregisterInboundTagSetLocked(set)
-		releaseTagSet(set)
+		m.releaseTagSetLocked(set)
 	}
 	return nextExpiry
 }
@@ -2233,7 +2299,7 @@ func (m *RatchetManager) discardSessionLocked(peer foundation.Hash, s *session) 
 	}
 	m.removeSessionTagsLocked(s)
 	delete(m.sessions, peer)
-	releaseSession(s)
+	m.releaseSessionLocked(s)
 }
 
 // RetirePeer removes an established session and its inbound tags. A subsequent
@@ -2266,6 +2332,11 @@ func (m *RatchetManager) ReleaseSensitive() {
 			m.discardSessionLocked(peer, s)
 		}
 		m.clearAllInboundLocked()
+		for i := range m.freeReceiveTags {
+			clear(m.freeReceiveTags[i][:cap(m.freeReceiveTags[i])])
+			m.freeReceiveTags[i] = nil
+		}
+		m.freeReceiveTags = nil
 		clear(m.windowScratch)
 		clear(m.windowTags)
 		m.replays.reset()
@@ -2285,6 +2356,41 @@ func (m *RatchetManager) ReleaseSensitive() {
 }
 
 func (m *RatchetManager) Close() error { m.ReleaseSensitive(); return nil }
+
+// +checklocks:m.mu
+func (m *RatchetManager) releaseSessionLocked(s *session) {
+	if s == nil {
+		return
+	}
+	releaseTagSet(s.outbound)
+	for set := s.inbound; set != nil; {
+		previous := set.previous
+		m.releaseTagSetLocked(set)
+		set = previous
+	}
+	if s.dh != nil {
+		s.dh.forward.localKey.ReleaseSensitive()
+		s.dh.reverse.localKey.ReleaseSensitive()
+		clear(s.dh.forward.received.key[:])
+		clear(s.dh.forward.pending.key[:])
+		clear(s.dh.reverse.received.key[:])
+		clear(s.dh.reverse.pending.key[:])
+		*s.dh = sessionDH{}
+		s.dh = nil
+	}
+	s.terminated = true
+}
+
+// +checklocks:m.mu
+func (m *RatchetManager) releaseTagSetLocked(s *tagSet) {
+	if s == nil {
+		return
+	}
+	tags := s.receiveTags
+	s.receiveTags = nil
+	m.recycleReceiveTagsLocked(tags)
+	releaseTagSet(s)
+}
 
 func releaseSession(s *session) {
 	if s == nil {
