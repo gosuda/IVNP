@@ -3,6 +3,7 @@ package netdb
 import (
 	"bytes"
 	"compress/gzip"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"testing"
@@ -239,6 +240,198 @@ func BenchmarkDatabaseGetLeaseSet2(b *testing.B) {
 	for b.Loop() {
 		if _, ok := database.LeaseSet2(key); !ok {
 			b.Fatal("missing LeaseSet2")
+		}
+	}
+}
+
+func TestDatabaseStoreLeaseSet2IdenticalFastPathAndExpiry(t *testing.T) {
+	const now = uint64(1_750_000_000_000)
+	db := NewDatabase(foundation.Hash{}, DefaultBucketCapacity)
+	dest, err := foundation.GenerateLocalDestination()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(dest.ReleaseSensitive)
+	local, err := NewLocalLeaseSet2(dest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := local.ReplaceInboundLeases([]foundation.NetworkDatabaseLease{
+		{Gateway: foundation.Hash{1}, TunnelID: 10, EndDate: now + 60_000},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	raw := make([]byte, foundation.NetworkDatabaseMaxLeaseSetBytes)
+	n, err := local.MarshalTo(raw, now, dest.Sign)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wire := append([]byte(nil), raw[:n]...)
+	store := foundation.I2NPDatabaseStoreMessage{
+		Key:  dest.Hash(),
+		Type: foundation.I2NPStoreLeaseSet2,
+		Data: wire,
+	}
+
+	// 1. Initial store (explicitly unpublished).
+	if err := db.HandleDatabaseStoreAsPublished(store, false, now, false); err != nil {
+		t.Fatalf("initial store: %v", err)
+	}
+	// 2. Identical active re-store (unpublished) hits fast path without setting published flag.
+	if err := db.HandleDatabaseStoreAsPublished(store, false, now+1_000, false); err != nil {
+		t.Fatalf("identical unpublished re-store: %v", err)
+	}
+	db.leasesMu.RLock()
+	slot, ok := db.leases[store.Key]
+	pubFlagBefore := ok && db.leaseSlots[slot].flags&leaseFlagPublished != 0
+	db.leasesMu.RUnlock()
+	if pubFlagBefore {
+		t.Fatal("unpublished fast path unexpectedly set leaseFlagPublished")
+	}
+	// 3. Identical active re-store with published=true promotes leaseFlagPublished.
+	if err := db.HandleDatabaseStoreAsPublished(store, false, now+2_000, true); err != nil {
+		t.Fatalf("identical published re-store: %v", err)
+	}
+	db.leasesMu.RLock()
+	slot, ok = db.leases[store.Key]
+	pubFlag := ok && db.leaseSlots[slot].flags&leaseFlagPublished != 0
+	db.leasesMu.RUnlock()
+	if !pubFlag {
+		t.Fatal("identical fast path failed to promote leaseFlagPublished")
+	}
+
+	// 4. Corrupted signature byte must miss fast path and fail verification.
+	corrupt := append([]byte(nil), wire...)
+	corrupt[len(corrupt)-1] ^= 0xff
+	if err := db.HandleDatabaseStore(foundation.I2NPDatabaseStoreMessage{
+		Key:  dest.Hash(),
+		Type: foundation.I2NPStoreLeaseSet2,
+		Data: corrupt,
+	}, false, now+3_000); !errors.Is(err, ErrInvalidSignature) {
+		t.Fatalf("corrupted LeaseSet2 err = %v, want ErrInvalidSignature", err)
+	}
+
+	// 5. Expired identical LeaseSet2 must NOT bypass expiry validation.
+	if err := db.HandleDatabaseStore(store, false, now+120_000); !errors.Is(err, ErrLeaseSetExpired) {
+		t.Fatalf("expired identical LeaseSet2 err = %v, want ErrLeaseSetExpired", err)
+	}
+
+	// 6. Mixed-lifetime leases: earliest <= seenAt - LeaseSetMaxPastMillis must reject
+	// even while s.expires > seenAt, and clock step-back must reject with ErrLeaseSetFuture.
+	destMix, err := foundation.GenerateLocalDestination()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(destMix.ReleaseSensitive)
+	localMix, err := NewLocalLeaseSet2(destMix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := localMix.ReplaceInboundLeases([]foundation.NetworkDatabaseLease{
+		{Gateway: foundation.Hash{2}, TunnelID: 21, EndDate: now + 10_000},
+		{Gateway: foundation.Hash{3}, TunnelID: 22, EndDate: now + 12*60_000},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	nMix, err := localMix.MarshalTo(raw, now, destMix.Sign)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mixStore := foundation.I2NPDatabaseStoreMessage{
+		Key:  destMix.Hash(),
+		Type: foundation.I2NPStoreLeaseSet2,
+		Data: append([]byte(nil), raw[:nMix]...),
+	}
+	if err := db.HandleDatabaseStoreAsPublished(mixStore, false, now, false); err != nil {
+		t.Fatalf("initial mixed LS2 store: %v", err)
+	}
+	// At now + 10m20s: s.expires (now+12m) > seenAt, but earliest (now+10s) <= seenAt-10m.
+	if err := db.HandleDatabaseStoreAsPublished(mixStore, false, now+10*60_000+20_000, false); !errors.Is(err, ErrLeaseSetExpired) {
+		t.Fatalf("mixed-lease earliest-expired identical LS2 err = %v, want ErrLeaseSetExpired", err)
+	}
+	// Clock step-back: latest (now+12m) > seenAt (now-5m) + 16m = now+11m -> ErrLeaseSetFuture.
+	if err := db.HandleDatabaseStoreAsPublished(mixStore, false, now-5*60_000, false); !errors.Is(err, ErrLeaseSetFuture) {
+		t.Fatalf("clock step-back identical LS2 err = %v, want ErrLeaseSetFuture", err)
+	}
+
+	// 7. MetaLeaseSet with headerExpires >> meta-lease end date must not bypass latest expiry.
+	destMeta, err := foundation.GenerateLocalDestination()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(destMeta.ReleaseSensitive)
+	metaID, err := destMeta.Identity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	metaRaw := metaID.Bytes()
+	metaBody := make([]byte, 0, len(metaRaw)+8+2+1+40+1+64)
+	metaBody = append(metaBody, metaRaw...)
+	metaBody = binary.BigEndian.AppendUint32(metaBody, uint32(now/1000)) // Published
+	metaBody = binary.BigEndian.AppendUint16(metaBody, 3600)             // Expires (1h >> meta-lease)
+	metaBody = binary.BigEndian.AppendUint16(metaBody, 0)                // Flags
+	metaBody = binary.BigEndian.AppendUint16(metaBody, 0)                // Options (empty mapping)
+	metaBody = append(metaBody, 1)                                       // 1 MetaLease
+	var leaseHash foundation.Hash
+	leaseHash[0] = 9
+	metaBody = append(metaBody, leaseHash[:]...)
+	metaBody = append(metaBody, 0, 0, 3, 1)                                       // Flags (type=3 LS2), Cost=1
+	metaBody = binary.BigEndian.AppendUint32(metaBody, uint32((now+60_000)/1000)) // EndDate = now + 60s
+	metaBody = append(metaBody, 0)                                                // 0 Revocations
+	prefixed := append([]byte{byte(foundation.I2NPStoreMetaLeaseSet)}, metaBody...)
+	sig, err := destMeta.Sign(prefixed)
+	if err != nil {
+		t.Fatalf("sign MetaLeaseSet: %v", err)
+	}
+	metaWire := append(metaBody, sig...)
+	metaStore := foundation.I2NPDatabaseStoreMessage{
+		Key:  destMeta.Hash(),
+		Type: foundation.I2NPStoreMetaLeaseSet,
+		Data: metaWire,
+	}
+	if err := db.HandleDatabaseStoreAsPublished(metaStore, false, now, false); err != nil {
+		t.Fatalf("initial MetaLeaseSet store: %v", err)
+	}
+	// At now + 3m: headerExpires (now+1h) > seenAt, but latest (now+60s) <= seenAt - 1m.
+	if err := db.HandleDatabaseStoreAsPublished(metaStore, false, now+3*60_000, false); !errors.Is(err, ErrLeaseSetExpired) {
+		t.Fatalf("expired identical MetaLeaseSet err = %v, want ErrLeaseSetExpired", err)
+	}
+}
+
+func BenchmarkDatabaseStoreIdenticalLeaseSet2(b *testing.B) {
+	const now = uint64(1_750_000_000_000)
+	db := NewDatabase(foundation.Hash{}, DefaultBucketCapacity)
+	dest, err := foundation.GenerateLocalDestination()
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer dest.ReleaseSensitive()
+	local, err := NewLocalLeaseSet2(dest)
+	if err != nil {
+		b.Fatal(err)
+	}
+	if err := local.ReplaceInboundLeases([]foundation.NetworkDatabaseLease{
+		{Gateway: foundation.Hash{1}, TunnelID: 10, EndDate: now + 60_000},
+	}); err != nil {
+		b.Fatal(err)
+	}
+	raw := make([]byte, foundation.NetworkDatabaseMaxLeaseSetBytes)
+	n, err := local.MarshalTo(raw, now, dest.Sign)
+	if err != nil {
+		b.Fatal(err)
+	}
+	store := foundation.I2NPDatabaseStoreMessage{
+		Key:  dest.Hash(),
+		Type: foundation.I2NPStoreLeaseSet2,
+		Data: append([]byte(nil), raw[:n]...),
+	}
+	if err := db.HandleDatabaseStoreAsPublished(store, false, now, true); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		if err := db.HandleDatabaseStoreAsPublished(store, false, now+1_000, true); err != nil {
+			b.Fatal(err)
 		}
 	}
 }

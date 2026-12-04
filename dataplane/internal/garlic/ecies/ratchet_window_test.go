@@ -428,3 +428,325 @@ func TestRatchetAdmissionEvictsUnconfirmedThenLeastRecentlyUsed(t *testing.T) {
 	peers[4] = establishRatchet(t, initiators[4], b, hashes[4], responder.Hash(), now+40)
 	live(2, 3, 4)
 }
+
+func TestRatchetSurvivesSustainedDHRatchetRotationsWithoutDeadlock(t *testing.T) {
+	config := RatchetConfig{
+		MaxSessions:      8,
+		TagLookahead:     128,
+		InitialTagWindow: 32,
+		MaxInboundTags:   1024,
+	}
+	initA, err := foundation.GenerateLocalDestination()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(initA.ReleaseSensitive)
+	initSibling, err := foundation.GenerateLocalDestination()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(initSibling.ReleaseSensitive)
+	resp, err := foundation.GenerateLocalDestination()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(resp.ReleaseSensitive)
+
+	a, err := NewRatchetManager(initA, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(a.ReleaseSensitive)
+	sibling, err := NewRatchetManager(initSibling, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(sibling.ReleaseSensitive)
+	b, err := NewRatchetManager(resp, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(b.ReleaseSensitive)
+
+	now := uint64(1_800_000_000_000)
+	peerA := establishRatchet(t, a, b, initA.Hash(), resp.Hash(), now)
+	peerSib := establishRatchet(t, sibling, b, initSibling.Hash(), resp.Hash(), now+1)
+
+	pktBuf := make([]byte, 512)
+	plainBuf := make([]byte, 512)
+
+	// Confirm the sibling session and keep it idle while A drives rapid DH rotations.
+	sibPkt, err := sibling.EncryptExisting(pktBuf, resp.Hash(), clove("sib"), RatchetOptions{}, now+2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.Receive(plainBuf, nil, sibPkt, now+2); err != nil {
+		t.Fatal(err)
+	}
+
+	// Grow A->B receive window to full TagLookahead, then force 30 consecutive DH
+	// rotations well inside the 3-minute previousSetLife window.
+	now += 10
+	for i := range 200 {
+		now++
+		pkt, encErr := a.EncryptExisting(pktBuf, resp.Hash(), clove("grow"), RatchetOptions{}, now)
+		if encErr != nil {
+			t.Fatalf("grow encrypt %d: %v", i, encErr)
+		}
+		if _, decErr := b.Receive(plainBuf, nil, pkt, now); decErr != nil {
+			t.Fatalf("grow decrypt %d: %v", i, decErr)
+		}
+	}
+
+	for rot := range 30 {
+		now++
+		pkt, encErr := a.EncryptExisting(pktBuf, resp.Hash(), clove("dh-fwd"), RatchetOptions{RequestDH: true}, now)
+		if encErr != nil {
+			t.Fatalf("rot %d fwd encrypt: %v", rot, encErr)
+		}
+		if _, decErr := b.Receive(plainBuf, nil, pkt, now); decErr != nil {
+			t.Fatalf("rot %d fwd decrypt: %v", rot, decErr)
+		}
+		// B replies with reverse NextKey so A advances its outbound keyset.
+		now++
+		revPkt, encErr := b.EncryptExisting(pktBuf, peerA, clove("dh-rev"), RatchetOptions{}, now)
+		if encErr != nil {
+			t.Fatalf("rot %d rev encrypt: %v", rot, encErr)
+		}
+		if _, decErr := a.Receive(plainBuf, nil, revPkt, now); decErr != nil {
+			t.Fatalf("rot %d rev decrypt: %v", rot, decErr)
+		}
+		// Send one more message on the new outbound keyset to advance the epoch.
+		now++
+		msgPkt, encErr := a.EncryptExisting(pktBuf, resp.Hash(), clove("post-dh"), RatchetOptions{}, now)
+		if encErr != nil {
+			t.Fatalf("rot %d post encrypt: %v", rot, encErr)
+		}
+		if _, decErr := b.Receive(plainBuf, nil, msgPkt, now); decErr != nil {
+			t.Fatalf("rot %d post decrypt: %v", rot, decErr)
+		}
+
+		b.mu.Lock()
+		sessA := b.sessions[peerA]
+		if sessA == nil || sessA.terminated || sessA.inbound == nil {
+			b.mu.Unlock()
+			t.Fatalf("rot %d: session A unexpectedly missing or terminated", rot)
+		}
+		prevDepth := 0
+		for p := sessA.inbound.previous; p != nil; p = p.previous {
+			prevDepth++
+		}
+		win := int(sessA.inbound.window)
+		sibAlive := b.sessions[peerSib] != nil
+		tagCount := b.inbound.len()
+		b.mu.Unlock()
+
+		if prevDepth > maxPreviousInboundSets {
+			t.Fatalf("rot %d: previous depth = %d, want <= %d", rot, prevDepth, maxPreviousInboundSets)
+		}
+		if win != config.TagLookahead {
+			t.Fatalf("rot %d: inbound window collapsed to %d, want %d", rot, win, config.TagLookahead)
+		}
+		if !sibAlive {
+			t.Fatalf("rot %d: sibling idle session was evicted by A's own previous tagsets", rot)
+		}
+		if tagCount > config.MaxInboundTags {
+			t.Fatalf("rot %d: inbound tags = %d > MaxInboundTags %d", rot, tagCount, config.MaxInboundTags)
+		}
+	}
+}
+
+func TestRatchetReceiveTagsGeometricGrowthAndPoolReuse(t *testing.T) {
+	config := RatchetConfig{
+		MaxSessions:      4,
+		TagLookahead:     512,
+		InitialTagWindow: 64,
+	}
+	initDest, err := foundation.GenerateLocalDestination()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(initDest.ReleaseSensitive)
+	respDest, err := foundation.GenerateLocalDestination()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(respDest.ReleaseSensitive)
+
+	a, err := NewRatchetManager(initDest, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(a.ReleaseSensitive)
+	b, err := NewRatchetManager(respDest, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(b.ReleaseSensitive)
+
+	now := uint64(1_800_000_000_000)
+	peerA := establishRatchet(t, a, b, initDest.Hash(), respDest.Hash(), now)
+	pktBuf := make([]byte, 512)
+	plainBuf := make([]byte, 512)
+
+	// Grow window from 64 -> 512 and count backing-array reallocations.
+	var prevPtr *receiveTag
+	reallocs := 0
+	for i := range 600 {
+		now++
+		pkt, encErr := a.EncryptExisting(pktBuf, respDest.Hash(), clove("x"), RatchetOptions{}, now)
+		if encErr != nil {
+			t.Fatalf("encrypt %d: %v", i, encErr)
+		}
+		if _, decErr := b.Receive(plainBuf, nil, pkt, now); decErr != nil {
+			t.Fatalf("decrypt %d: %v", i, decErr)
+		}
+		b.mu.Lock()
+		tags := b.sessions[peerA].inbound.receiveTags
+		var curPtr *receiveTag
+		if len(tags) > 0 {
+			curPtr = &tags[0]
+		}
+		b.mu.Unlock()
+		if curPtr != prevPtr {
+			reallocs++
+			prevPtr = curPtr
+		}
+	}
+	// Initial allocation + at most 3 geometric doublings (129 -> 258 -> 516 -> 1025).
+	if reallocs > 5 {
+		t.Fatalf("receiveTags reallocated %d times during 64->512 growth, want <= 5", reallocs)
+	}
+
+	// Drive 6 DH rotations and verify actual full-window backing-array pointer reuse
+	// once trimmed tagSets enter freeReceiveTags (starting from rotation 2).
+	seenPtrs := make(map[*receiveTag]bool)
+	reused := 0
+	for rot := range 6 {
+		now++
+		pkt, encErr := a.EncryptExisting(pktBuf, respDest.Hash(), clove("dh"), RatchetOptions{RequestDH: true}, now)
+		if encErr != nil {
+			t.Fatalf("rot %d fwd enc: %v", rot, encErr)
+		}
+		if _, decErr := b.Receive(plainBuf, nil, pkt, now); decErr != nil {
+			t.Fatalf("rot %d fwd dec: %v", rot, decErr)
+		}
+		b.mu.Lock()
+		tags := b.sessions[peerA].inbound.receiveTags
+		var ptr *receiveTag
+		if len(tags) > 0 {
+			ptr = &tags[0]
+		}
+		b.mu.Unlock()
+		if ptr != nil {
+			if seenPtrs[ptr] {
+				reused++
+			}
+			seenPtrs[ptr] = true
+		}
+		now++
+		rev, encErr := b.EncryptExisting(pktBuf, peerA, clove("rev"), RatchetOptions{}, now)
+		if encErr != nil {
+			t.Fatalf("rot %d rev enc: %v", rot, encErr)
+		}
+		if _, decErr := a.Receive(plainBuf, nil, rev, now); decErr != nil {
+			t.Fatalf("rot %d rev dec: %v", rot, decErr)
+		}
+	}
+	if reused == 0 {
+		t.Fatal("expected full-window receiveTags backing array pointer to be reused across DH rotations")
+	}
+}
+
+func TestRatchetReceiveTagsPoolSurvivesConcurrentRampUp(t *testing.T) {
+	config := RatchetConfig{
+		MaxSessions:      32,
+		TagLookahead:     256,
+		InitialTagWindow: 32,
+	}
+	respDest, err := foundation.GenerateLocalDestination()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(respDest.ReleaseSensitive)
+	b, err := NewRatchetManager(respDest, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(b.ReleaseSensitive)
+
+	const numPeers = 18 // > maxReceiveTagPool (16)
+	inits := make([]*RatchetManager, numPeers)
+	peerHashes := make([]foundation.Hash, numPeers)
+	now := uint64(1_800_000_000_000)
+	for i := range numPeers {
+		d, genErr := foundation.GenerateLocalDestination()
+		if genErr != nil {
+			t.Fatal(genErr)
+		}
+		t.Cleanup(d.ReleaseSensitive)
+		m, newErr := NewRatchetManager(d, config)
+		if newErr != nil {
+			t.Fatal(newErr)
+		}
+		t.Cleanup(m.ReleaseSensitive)
+		inits[i] = m
+		peerHashes[i] = establishRatchet(t, m, b, d.Hash(), respDest.Hash(), now+uint64(i))
+	}
+
+	pktBuf := make([]byte, 512)
+	plainBuf := make([]byte, 512)
+	now += 100
+	// All 18 peers ramp up together, filling freeReceiveTags with small intermediate slices.
+	for step := range 270 {
+		for i := range numPeers {
+			now++
+			pkt, encErr := inits[i].EncryptExisting(pktBuf, respDest.Hash(), clove("r"), RatchetOptions{}, now)
+			if encErr != nil {
+				t.Fatalf("peer %d step %d enc: %v", i, step, encErr)
+			}
+			if _, decErr := b.Receive(plainBuf, nil, pkt, now); decErr != nil {
+				t.Fatalf("peer %d step %d dec: %v", i, step, decErr)
+			}
+		}
+	}
+
+	// Steady-state DH rotations on peer 0 must displace small ramp-up slices and
+	// reuse a full-window (513-slot) slice from freeReceiveTags.
+	seenFull := make(map[*receiveTag]bool)
+	reusedFull := 0
+	for rot := range 6 {
+		now++
+		pkt, encErr := inits[0].EncryptExisting(pktBuf, respDest.Hash(), clove("dh"), RatchetOptions{RequestDH: true}, now)
+		if encErr != nil {
+			t.Fatalf("rot %d enc: %v", rot, encErr)
+		}
+		if _, decErr := b.Receive(plainBuf, nil, pkt, now); decErr != nil {
+			t.Fatalf("rot %d dec: %v", rot, decErr)
+		}
+		b.mu.Lock()
+		tags := b.sessions[peerHashes[0]].inbound.receiveTags
+		var ptr *receiveTag
+		if len(tags) > 0 {
+			ptr = &tags[0]
+		}
+		b.mu.Unlock()
+		if ptr != nil {
+			if seenFull[ptr] {
+				reusedFull++
+			}
+			seenFull[ptr] = true
+		}
+		now++
+		rev, encErr := b.EncryptExisting(pktBuf, peerHashes[0], clove("rev"), RatchetOptions{}, now)
+		if encErr != nil {
+			t.Fatalf("rot %d rev enc: %v", rot, encErr)
+		}
+		if _, decErr := inits[0].Receive(plainBuf, nil, rev, now); decErr != nil {
+			t.Fatalf("rot %d rev dec: %v", rot, decErr)
+		}
+	}
+	if reusedFull == 0 {
+		t.Fatal("freeReceiveTags pool was wedged by small ramp-up slices and never reused a full-window slice")
+	}
+}

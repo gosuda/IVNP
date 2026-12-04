@@ -8,17 +8,78 @@ type receiveTag struct {
 	present bool
 }
 
-// The ring grows with the window so idle sessions keep only a small ring.
-func (s *tagSet) recordInbound(tag [ratchetTagLen]byte, index uint16) {
+// +checklocks:m.mu
+func (m *RatchetManager) acquireReceiveTagsLocked(minSize int) []receiveTag {
+	maxSize := 2*m.config.TagLookahead + 1
+	target := 2*m.config.InitialTagWindow + 1
+	for target < minSize && target < maxSize {
+		target *= 2
+	}
+	target = min(max(target, minSize), maxSize)
+	bestIdx := -1
+	bestCap := 0
+	for i, buf := range m.freeReceiveTags {
+		c := cap(buf)
+		if c >= target && (bestIdx < 0 || c < bestCap) {
+			bestIdx = i
+			bestCap = c
+		}
+	}
+	if bestIdx >= 0 {
+		buf := m.freeReceiveTags[bestIdx]
+		last := len(m.freeReceiveTags) - 1
+		m.freeReceiveTags[bestIdx] = m.freeReceiveTags[last]
+		m.freeReceiveTags[last] = nil
+		m.freeReceiveTags = m.freeReceiveTags[:last]
+		return buf[:target]
+	}
+	return make([]receiveTag, target)
+}
+
+// +checklocks:m.mu
+func (m *RatchetManager) recycleReceiveTagsLocked(tags []receiveTag) {
+	if cap(tags) == 0 {
+		return
+	}
+	full := tags[:cap(tags)]
+	clear(full)
+	if m.closed {
+		return
+	}
+	if len(m.freeReceiveTags) < maxReceiveTagPool {
+		m.freeReceiveTags = append(m.freeReceiveTags, full[:0])
+		return
+	}
+	// Replace the smallest pooled slice when recycling a larger one so
+	// intermediate ramp-up buffers cannot wedge steady-state full-window reuse.
+	smallestIdx := 0
+	smallestCap := cap(m.freeReceiveTags[0])
+	for i := 1; i < len(m.freeReceiveTags); i++ {
+		if c := cap(m.freeReceiveTags[i]); c < smallestCap {
+			smallestIdx = i
+			smallestCap = c
+		}
+	}
+	if cap(full) > smallestCap {
+		m.freeReceiveTags[smallestIdx] = full[:0]
+	}
+}
+
+// The ring grows geometrically with the window and recycles slices across DH
+// rotations so steady-state traffic avoids per-packet reallocations.
+//
+// +checklocks:m.mu
+func (m *RatchetManager) recordInboundLocked(s *tagSet, tag [ratchetTagLen]byte, index uint16) {
 	if size := 2*int(s.window) + 1; len(s.receiveTags) < size {
-		grown := make([]receiveTag, size)
-		for _, slot := range s.receiveTags {
+		old := s.receiveTags
+		grown := m.acquireReceiveTagsLocked(size)
+		for _, slot := range old {
 			if slot.present {
-				grown[slot.index%uint32(size)] = slot
+				grown[slot.index%uint32(len(grown))] = slot
 			}
 		}
-		clear(s.receiveTags)
 		s.receiveTags = grown
+		m.recycleReceiveTagsLocked(old)
 	}
 	s.receiveTags[uint32(index)%uint32(len(s.receiveTags))] = receiveTag{tag: tag, index: uint32(index), present: true}
 }
@@ -106,6 +167,11 @@ func (m *RatchetManager) advanceInboundWindowLocked(set *tagSet, received uint32
 	// because the received and skipped tags are released first.
 	window := min(uint32(m.config.TagLookahead), max(set.window, highWater))
 	target, needed, floor, err := plan(window)
+	if err != nil && set.owner != nil && set == set.owner.inbound {
+		for err != nil && m.reclaimOldestPreviousTagSetLocked(set.owner) {
+			target, needed, floor, err = plan(window)
+		}
+	}
 	if err != nil && window > set.window {
 		window = set.window
 		target, needed, floor, err = plan(window)

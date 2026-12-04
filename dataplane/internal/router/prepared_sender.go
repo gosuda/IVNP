@@ -253,6 +253,7 @@ func (s *PreparedRouteSender) sendTunnel(ctx context.Context, delivery dataplane
 	if err == nil {
 		if sentLSGen > 0 {
 			advanceAtomicUint64(&entry.lastSentLS2Gen, sentLSGen)
+			advanceAtomicUint64(&entry.lastSentLS2At, now)
 		}
 		if s.metrics != nil {
 			s.metrics.IncGarlicTunnelClovesForwarded()
@@ -263,6 +264,13 @@ func (s *PreparedRouteSender) sendTunnel(ctx context.Context, delivery dataplane
 	}
 	return err
 }
+
+const (
+	// datagramLS2RefreshInterval periodically re-bundles the active LeaseSet2 on
+	// unreliable repliable datagrams (Datagram1/2/3, DirectControl) so single
+	// packet loss during LeaseSet rotation never starves LocalOnly peers.
+	datagramLS2RefreshInterval = 30_000
+)
 
 func (s *PreparedRouteSender) encryptAndFrameRatchetDelivery(
 	entry *preparedRouteEntry,
@@ -279,10 +287,15 @@ func (s *PreparedRouteSender) encryptAndFrameRatchetDelivery(
 	hasLS2 := lsIsLS2 && len(lsRaw) != 0
 	basePayloadLen := 3 + 1 + foundation.HashLength + 9 + 4 + destinationDataHeaderLen + len(delivery.Payload)
 	lsCloveLen := 3 + 1 + 9 + len(lsRaw)
+	lastLS2Gen := entry.lastSentLS2Gen.Load()
+	lastLS2At := entry.lastSentLS2At.Load()
+	periodicDatagramRefresh := repliable && delivery.Protocol != dataplanestreamingtunnel.ProtocolStreaming &&
+		lastLS2At > 0 && now >= lastLS2At+datagramLS2RefreshInterval
+	needsLSRefresh := lsGen > 0 && (lastLS2Gen < lsGen || periodicDatagramRefresh)
 	bundleInPayload, bundleInPrefix := decideLS2Bundling(
 		hasLS2,
-		shouldBundleLeaseSet(delivery),
-		lsGen > 0 && entry.lastSentLS2Gen.Load() < lsGen,
+		shouldForceBundleRatchetLeaseSet(delivery),
+		needsLSRefresh,
 		repliable,
 		basePayloadLen, lsCloveLen, uint16(route.KeyType),
 	)
@@ -354,7 +367,7 @@ func (s *PreparedRouteSender) encryptAndFrameRatchetDelivery(
 	if payloadLen > maxGarlicCiphertext-24 {
 		return nil, nil, 0, foundation.I2NPErrPayloadTooLarge
 	}
-	// When a repliable delivery (including forceBundle datagrams/SYN) cannot fit
+	// When a repliable delivery (including forceBundle SYN) cannot fit
 	// a NewSession with its mandatory LS2 clove under maxGarlicCiphertext,
 	// require an established session so cold peers fail before mutating ratchet
 	// state or emitting an LS2-less NewSession.
@@ -388,26 +401,6 @@ func (s *PreparedRouteSender) encryptAndFrameRatchetDelivery(
 		return nil, nil, 0, err
 	}
 
-	var newSessionPrefix []byte
-	if bundleInPrefix {
-		storeID, idErr := s.id()
-		if idErr != nil {
-			return nil, nil, 0, idErr
-		}
-		lsPrefixLease, lsPrefixBuf, ok := acquirePlainLease(lsCloveLen)
-		if !ok {
-			return nil, nil, 0, foundation.I2NPErrPayloadTooLarge
-		}
-		defer lsPrefixLease.ReleaseSensitive()
-		newSessionPrefix, err = appendRatchetGarlicClove(lsPrefixBuf, dataplanegarlic.Delivery{Type: dataplanegarlic.DeliveryLocal}, foundation.I2NPMessage{
-			Header:  foundation.I2NPHeader{Type: foundation.I2NPDatabaseStore, ID: storeID, Expiration: expires},
-			Payload: lsRaw,
-		})
-		if err != nil {
-			return nil, nil, 0, err
-		}
-	}
-
 	plainLease, plainBuf, ok := acquirePlainLease(plainLen)
 	if !ok {
 		return nil, nil, 0, foundation.I2NPErrPayloadTooLarge
@@ -430,10 +423,40 @@ func (s *PreparedRouteSender) encryptAndFrameRatchetDelivery(
 			return nil, nil, 0, foundation.I2NPErrPayloadTooLarge
 		}
 	} else {
-		encrypted, usedNewSession, err = s.ratchet.EncryptWithNewSessionPrefix(
+		// Try ExistingSession first when only bundleInPrefix needs an LS2 clove
+		// so steady-state packets skip RandomMessageID + prefix lease work.
+		encrypted, err = s.ratchet.TryEncryptExisting(
 			frameBuf[headroom:headroom+dstLen], plainBuf,
-			delivery.To, route.KeyData, uint16(route.KeyType), newSessionPrefix, ratchetPayload, now,
+			delivery.To, ratchetPayload, now,
 		)
+		if errors.Is(err, dataplanegarlic.ErrRatchetNoSession) {
+			var newSessionPrefix []byte
+			if bundleInPrefix {
+				storeID, idErr := s.id()
+				if idErr != nil {
+					frameLease.ReleaseSensitive()
+					return nil, nil, 0, idErr
+				}
+				lsPrefixLease, lsPrefixBuf, ok := acquirePlainLease(lsCloveLen)
+				if !ok {
+					frameLease.ReleaseSensitive()
+					return nil, nil, 0, foundation.I2NPErrPayloadTooLarge
+				}
+				defer lsPrefixLease.ReleaseSensitive()
+				newSessionPrefix, err = appendRatchetGarlicClove(lsPrefixBuf, dataplanegarlic.Delivery{Type: dataplanegarlic.DeliveryLocal}, foundation.I2NPMessage{
+					Header:  foundation.I2NPHeader{Type: foundation.I2NPDatabaseStore, ID: storeID, Expiration: expires},
+					Payload: lsRaw,
+				})
+				if err != nil {
+					frameLease.ReleaseSensitive()
+					return nil, nil, 0, err
+				}
+			}
+			encrypted, usedNewSession, err = s.ratchet.EncryptWithNewSessionPrefix(
+				frameBuf[headroom:headroom+dstLen], plainBuf,
+				delivery.To, route.KeyData, uint16(route.KeyType), newSessionPrefix, ratchetPayload, now,
+			)
+		}
 	}
 	if err != nil {
 		frameLease.ReleaseSensitive()
@@ -856,16 +879,31 @@ func destinationProtocolRepliable(protocol uint8) bool {
 	}
 }
 
+// shouldForceBundleRatchetLeaseSet forces an in-payload LeaseSet2 clove only on
+// Streaming SYN frames. Repliable datagrams (Datagram1/2/3) and DirectControl
+// rely on NewSession prefix bundling and generation-triggered LeaseSet refresh
+// once an ExistingSession is established.
+func shouldForceBundleRatchetLeaseSet(delivery dataplanestreamingtunnel.Delivery) bool {
+	if delivery.Protocol != dataplanestreamingtunnel.ProtocolStreaming {
+		return false
+	}
+	return isStreamingSYN(delivery.Payload)
+}
+
 func shouldBundleLeaseSet(delivery dataplanestreamingtunnel.Delivery) bool {
 	if delivery.Protocol != dataplanestreamingtunnel.ProtocolStreaming {
 		return destinationProtocolRepliable(delivery.Protocol)
 	}
+	return isStreamingSYN(delivery.Payload)
+}
+
+func isStreamingSYN(payload []byte) bool {
 	// Fast-reject non-SYN packets: I2P streaming SendStreamID occupies bytes [0:4]
 	// and is always non-zero after the initial SYN.
-	if len(delivery.Payload) < 4 || binary.BigEndian.Uint32(delivery.Payload[:4]) != 0 {
+	if len(payload) < 4 || binary.BigEndian.Uint32(payload[:4]) != 0 {
 		return false
 	}
-	packet, err := dataplanestreaming.ParseWithLimit(delivery.Payload, dataplanestreaming.MaxExtendedPacketSize)
+	packet, err := dataplanestreaming.ParseWithLimit(payload, dataplanestreaming.MaxExtendedPacketSize)
 	return err == nil && packet.SendStreamID == 0 && packet.Flags&dataplanestreamingtunnel.FlagSynchronize != 0
 }
 

@@ -205,6 +205,11 @@ func (d *Destination) ListenUnauthPacket(network, address string) (*UnauthPacket
 
 // ListenUnauthPacketContext serves the claimed-source datagram protocols
 // (18, raw; 20, datagram3) only; see listenPacket.
+//
+// For high-rate or low-latency datagrams, prefer datagram3 (protocol 20): it
+// reuses an established ECIES-X25519-AEAD-Ratchet ExistingSession without
+// per-packet Ed25519 signatures. Raw (protocol 18) intentionally encrypts every
+// packet with an unbound X25519 NewSession to preserve sender unlinkability.
 func (d *Destination) ListenUnauthPacketContext(ctx context.Context, network, address string) (*UnauthPacketConn, error) {
 	s, err := d.listenPacket(ctx, network, address, packetClaimedSource)
 	if err != nil {

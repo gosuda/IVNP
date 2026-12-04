@@ -73,6 +73,7 @@ type preparedRouteEntry struct {
 	active          sync.WaitGroup
 	used            atomic.Uint64
 	lastSentLS2Gen  atomic.Uint64
+	lastSentLS2At   atomic.Uint64
 	installation    uint64
 	responseVersion uint64
 	retireMu        sync.Mutex

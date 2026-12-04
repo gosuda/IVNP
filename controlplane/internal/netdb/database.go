@@ -45,6 +45,8 @@ const (
 type leaseEntry struct {
 	raw            []byte
 	version        uint64
+	earliest       uint64
+	latest         uint64
 	expires        uint64
 	offlineExpires uint32
 	typeID         foundation.I2NPStoreType
@@ -55,6 +57,8 @@ type leaseEntry struct {
 type leaseSlot struct {
 	key            foundation.Hash
 	version        uint64
+	earliest       uint64
+	latest         uint64
 	expires        uint64
 	offlineExpires uint32
 	prev           int32
@@ -330,7 +334,66 @@ func (d *Database) storeRouterInfo(store foundation.I2NPDatabaseStoreMessage, se
 	return d.admitRouterInfo(parsed, seenAt, RouterInfoMaxAgeMillis, true, trust)
 }
 
+func leaseSetMaxFutureMillis(typeID foundation.I2NPStoreType) uint64 {
+	if typeID == foundation.I2NPStoreMetaLeaseSet {
+		return MetaLeaseSetMaxFutureMillis
+	}
+	return LeaseSetMaxFutureMillis
+}
+
+func isIdenticalActiveLeaseSlot(s *leaseSlot, wire []byte, store foundation.I2NPDatabaseStoreMessage, seenAt uint64) bool {
+	if s.typeID != store.Type || s.expires <= seenAt {
+		return false
+	}
+	if s.flags&leaseFlagHasOffline != 0 && uint64(s.offlineExpires)*1000 < seenAt {
+		return false
+	}
+	if validateLeaseSetRange(s.earliest, s.latest, seenAt, leaseSetMaxFutureMillis(s.typeID)) != nil {
+		return false
+	}
+	return bytes.Equal(wire, store.Data)
+}
+
+// hasIdenticalActiveLease reports whether d already holds a non-expired,
+// previously verified LeaseSet with the exact same key, store type, and wire
+// bytes. Byte equality against an admitted entry avoids redundant Ed25519
+// verification on repeated datagram/garlic LeaseSet deliveries while preserving
+// expiry and type checks.
+func (d *Database) hasIdenticalActiveLease(store foundation.I2NPDatabaseStoreMessage, seenAt uint64, published bool) bool {
+	d.leasesMu.RLock()
+	slot, exists := d.leases[store.Key]
+	if !exists {
+		d.leasesMu.RUnlock()
+		return false
+	}
+	s := &d.leaseSlots[slot]
+	match := isIdenticalActiveLeaseSlot(s, d.leaseWires[slot], store, seenAt)
+	needsPublishFlag := match && published && s.flags&leaseFlagPublished == 0
+	d.leasesMu.RUnlock()
+	if !match {
+		return false
+	}
+	if !needsPublishFlag {
+		return true
+	}
+	d.leasesMu.Lock()
+	defer d.leasesMu.Unlock()
+	slot, exists = d.leases[store.Key]
+	if !exists {
+		return false
+	}
+	s = &d.leaseSlots[slot]
+	if !isIdenticalActiveLeaseSlot(s, d.leaseWires[slot], store, seenAt) {
+		return false
+	}
+	s.flags |= leaseFlagPublished
+	return true
+}
+
 func (d *Database) storeLeaseSet(store foundation.I2NPDatabaseStoreMessage, seenAt uint64, published bool) error {
+	if d.hasIdenticalActiveLease(store, seenAt, published) {
+		return nil
+	}
 	parsed, err := foundation.NetworkDatabaseParseLeaseSet(store.Data)
 	if err != nil {
 		return err
@@ -361,11 +424,14 @@ func (d *Database) storeLeaseSet(store foundation.I2NPDatabaseStoreMessage, seen
 		return nil
 	}
 	owned := append([]byte(nil), store.Data...)
-	d.storeLeaseEntry(store.Key, leaseEntry{raw: owned, version: earliest, expires: latest, published: published, typeID: store.Type})
+	d.storeLeaseEntry(store.Key, leaseEntry{raw: owned, version: earliest, earliest: earliest, latest: latest, expires: latest, published: published, typeID: store.Type})
 	return nil
 }
 
 func (d *Database) storeLeaseSet2(store foundation.I2NPDatabaseStoreMessage, seenAt uint64, published bool) error {
+	if d.hasIdenticalActiveLease(store, seenAt, published) {
+		return nil
+	}
 	parsed, err := foundation.NetworkDatabaseParseLeaseSet2(store.Data)
 	if err != nil {
 		return err
@@ -409,11 +475,14 @@ func (d *Database) storeLeaseSet2(store foundation.I2NPDatabaseStoreMessage, see
 		return nil
 	}
 	owned := append([]byte(nil), store.Data...)
-	d.storeLeaseEntry(store.Key, leaseEntry{raw: owned, version: version, expires: expires, offlineExpires: offlineExpires, hasOffline: hasOffline, published: published, typeID: store.Type})
+	d.storeLeaseEntry(store.Key, leaseEntry{raw: owned, version: version, earliest: earliest, latest: latest, expires: expires, offlineExpires: offlineExpires, hasOffline: hasOffline, published: published, typeID: store.Type})
 	return nil
 }
 
 func (d *Database) storeMetaLeaseSet(store foundation.I2NPDatabaseStoreMessage, seenAt uint64, published bool) error {
+	if d.hasIdenticalActiveLease(store, seenAt, published) {
+		return nil
+	}
 	parsed, err := foundation.NetworkDatabaseParseMetaLeaseSet(store.Data)
 	if err != nil {
 		return err
@@ -460,11 +529,14 @@ func (d *Database) storeMetaLeaseSet(store foundation.I2NPDatabaseStoreMessage, 
 		return nil
 	}
 	owned := append([]byte(nil), store.Data...)
-	d.storeLeaseEntry(store.Key, leaseEntry{raw: owned, version: version, expires: headerExpires, offlineExpires: offlineExpires, hasOffline: hasOffline, published: published, typeID: store.Type})
+	d.storeLeaseEntry(store.Key, leaseEntry{raw: owned, version: version, earliest: earliest, latest: latest, expires: headerExpires, offlineExpires: offlineExpires, hasOffline: hasOffline, published: published, typeID: store.Type})
 	return nil
 }
 
 func (d *Database) storeEncryptedLeaseSet(store foundation.I2NPDatabaseStoreMessage, seenAt uint64, published bool) error {
+	if d.hasIdenticalActiveLease(store, seenAt, published) {
+		return nil
+	}
 	parsed, err := foundation.NetworkDatabaseParseEncryptedLeaseSet(store.Data)
 	if err != nil {
 		return err
@@ -505,7 +577,7 @@ func (d *Database) storeEncryptedLeaseSet(store foundation.I2NPDatabaseStoreMess
 		return nil
 	}
 	owned := append([]byte(nil), store.Data...)
-	d.storeLeaseEntry(store.Key, leaseEntry{raw: owned, version: version, expires: latest, offlineExpires: offlineExpires, hasOffline: hasOffline, published: published, typeID: store.Type})
+	d.storeLeaseEntry(store.Key, leaseEntry{raw: owned, version: version, earliest: earliest, latest: latest, expires: latest, offlineExpires: offlineExpires, hasOffline: hasOffline, published: published, typeID: store.Type})
 	return nil
 }
 
@@ -707,6 +779,8 @@ func (d *Database) storeLeaseEntry(key foundation.Hash, entry leaseEntry) {
 	if slot, exists := d.leases[key]; exists {
 		s := &d.leaseSlots[slot]
 		s.version = entry.version
+		s.earliest = entry.earliest
+		s.latest = entry.latest
 		s.expires = entry.expires
 		s.offlineExpires = entry.offlineExpires
 		s.typeID = entry.typeID
@@ -729,6 +803,8 @@ func (d *Database) storeLeaseEntry(key foundation.Hash, entry leaseEntry) {
 		d.leaseSlots[slot] = leaseSlot{
 			key:            key,
 			version:        entry.version,
+			earliest:       entry.earliest,
+			latest:         entry.latest,
 			expires:        entry.expires,
 			offlineExpires: entry.offlineExpires,
 			prev:           invalidLeaseSlot,
@@ -743,6 +819,8 @@ func (d *Database) storeLeaseEntry(key foundation.Hash, entry leaseEntry) {
 		d.leaseSlots = append(d.leaseSlots, leaseSlot{
 			key:            key,
 			version:        entry.version,
+			earliest:       entry.earliest,
+			latest:         entry.latest,
 			expires:        entry.expires,
 			offlineExpires: entry.offlineExpires,
 			prev:           invalidLeaseSlot,
