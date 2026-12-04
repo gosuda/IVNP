@@ -412,7 +412,20 @@ def swap_to(tag: str, layout: Layout) -> bool:
 def recover_interrupted_swap(layout: Layout) -> None:
     if not layout.swap_marker.exists():
         return
-    if container_exists(CONTAINER) and container_running():
+    replacement_launched = (
+        container_exists(PREVIOUS)
+        and container_exists(CONTAINER)
+        and container_running()
+    )
+    if replacement_launched and wait_healthy():
+        log(f"replacement {CONTAINER} is healthy; clearing swap marker")
+    elif replacement_launched:
+        log(
+            "replacement failed its health check after an interrupted swap; rolling back"
+        )
+        layout.failed_tag.write_text(current_tag() + "\n", encoding="utf-8")
+        restore_previous()
+    elif container_exists(CONTAINER) and container_running():
         log(f"swap marker found but {CONTAINER} is running; clearing marker")
     else:
         log(f"interrupted swap found; restoring {CONTAINER}")
