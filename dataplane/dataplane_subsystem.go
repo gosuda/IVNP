@@ -163,6 +163,7 @@ type (
 	RouterVQUICManagerConfig                   = router.VQUICManagerConfig
 	RouterVQUICNATMappingKind                  = router.VQUICNATMappingKind
 	RouterVQUICNATSnapshot                     = router.VQUICNATSnapshot
+	RouterVQUICPunchDialRequest                = router.VQUICPunchDialRequest
 	RouterVTLSManager                          = router.VTLSManager
 	RouterVTLSManagerConfig                    = router.VTLSManagerConfig
 	RouterWallClock                            = router.WallClock
@@ -421,6 +422,7 @@ const (
 	StreamingTunnelInitialWindow            = streamingtunnel.InitialWindow
 	StreamingTunnelMaxPacketSize            = streamingtunnel.MaxPacketSize
 	StreamingTunnelMaxWindow                = streamingtunnel.MaxWindow
+	StreamingTunnelProtocolDirectControl    = streamingtunnel.ProtocolDirectControl
 	StreamingTunnelProtocolStreaming        = streamingtunnel.ProtocolStreaming
 	TunnelDeliveryLocal                     = tunnel.DeliveryLocal
 	TunnelDeliveryRouter                    = tunnel.DeliveryRouter
@@ -551,6 +553,7 @@ var (
 	RouterErrVTLSManagerConfig                  = router.ErrVTLSManagerConfig
 	RouterErrVTLSPeer                           = router.ErrVTLSPeer
 	RouterErrVTLSSession                        = router.ErrVTLSSession
+	RouterHasPublishedVQUICAddress              = router.HasPublishedVQUICAddress
 	RouterInspectSSU2Peer                       = router.InspectSSU2Peer
 	RouterNTCP2PeerCapable                      = router.NTCP2PeerCapable
 	RouterNewConnectedUDPSocket                 = router.NewConnectedUDPSocket

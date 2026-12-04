@@ -849,7 +849,7 @@ func (s *PreparedRouteSender) destinationRatchetPayloadTo(dst, dataPayload []byt
 }
 func destinationProtocolRepliable(protocol uint8) bool {
 	switch protocol {
-	case dataplanestreamingtunnel.ProtocolStreaming, dataplanedatagram.ProtocolDatagram1, dataplanedatagram.ProtocolDatagram2, dataplanedatagram.ProtocolDatagram3:
+	case dataplanestreamingtunnel.ProtocolStreaming, dataplanestreamingtunnel.ProtocolDirectControl, dataplanedatagram.ProtocolDatagram1, dataplanedatagram.ProtocolDatagram2, dataplanedatagram.ProtocolDatagram3:
 		return true
 	default:
 		return false

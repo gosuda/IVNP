@@ -839,7 +839,7 @@ func (r *GarlicReceiver) HandleDestinationData(from, to foundation.Hash, message
 			from = claimed
 		}
 	}
-	if from == (foundation.Hash{}) && protocol == dataplanestreamingtunnel.ProtocolStreaming {
+	if from == (foundation.Hash{}) && (protocol == dataplanestreamingtunnel.ProtocolStreaming || protocol == dataplanestreamingtunnel.ProtocolDirectControl) {
 		return ErrGarlicDestination
 	}
 	return destinations.HandleStreaming(context.Background(), dataplanestreamingtunnel.Delivery{

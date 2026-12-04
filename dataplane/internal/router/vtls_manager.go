@@ -57,6 +57,7 @@ type VTLSManagerConfig struct {
 	Metrics                    *observability.Registry
 	Logger                     *slog.Logger
 	AdmitPeer                  PeerAdmissionFunc
+	OnSessionEstablished       func(peer foundation.Hash, inbound bool)
 	SNIPolicy                  veil.SNIServerPolicy
 	FallbackPolicy             veil.FallbackPolicy
 	SNISlots                   veil.SNISlotBitset
@@ -111,12 +112,13 @@ type VTLSManager struct {
 	// +checklocks:mu
 	drainingSessions map[*dataplanevtls.Session]struct{}
 	// +checklocks:mu
-	dialing   map[foundation.Hash]*vtlsDialAttempt
-	replay    *veil.ReplayRing
-	reporter  ingress.Reporter
-	metrics   *observability.Registry
-	logger    *slog.Logger
-	admitPeer PeerAdmissionFunc
+	dialing              map[foundation.Hash]*vtlsDialAttempt
+	replay               *veil.ReplayRing
+	reporter             ingress.Reporter
+	metrics              *observability.Registry
+	logger               *slog.Logger
+	admitPeer            PeerAdmissionFunc
+	onSessionEstablished atomic.Pointer[func(foundation.Hash, bool)]
 
 	timeout            time.Duration
 	idleTimeout        time.Duration
@@ -211,6 +213,10 @@ func NewVTLSManager(config VTLSManagerConfig) (*VTLSManager, error) {
 		addressPolicy:      dialAddressPolicyFor(config.RequirePublicPeerAddresses),
 	}
 	copy(manager.staticPrivate[:], config.StaticPrivate)
+	if config.OnSessionEstablished != nil {
+		fn := config.OnSessionEstablished
+		manager.onSessionEstablished.Store(&fn)
+	}
 	return manager, nil
 }
 
@@ -871,6 +877,7 @@ func (m *VTLSManager) installContext(ctx context.Context, peer foundation.Hash, 
 		m.wg.Add(1)
 		m.mu.Unlock()
 		go m.readSession(peer, session)
+		m.notifySessionEstablished(peer, inbound)
 		return true
 	}
 	if m.sessionsInbound[peer] == preferInboundSession(m.bindings.LocalInfo, peer) && m.sessionsInbound[peer] != inbound {
@@ -905,7 +912,27 @@ func (m *VTLSManager) installContext(ctx context.Context, peer foundation.Hash, 
 	} else {
 		_ = displaced.Close()
 	}
+	m.notifySessionEstablished(peer, inbound)
 	return true
+}
+
+// SetOnSessionEstablished registers a callback fired outside locks whenever an
+// authenticated VTLS session is installed.
+func (m *VTLSManager) SetOnSessionEstablished(fn func(peer foundation.Hash, inbound bool)) {
+	if m == nil {
+		return
+	}
+	if fn == nil {
+		m.onSessionEstablished.Store(nil)
+		return
+	}
+	m.onSessionEstablished.Store(&fn)
+}
+
+func (m *VTLSManager) notifySessionEstablished(peer foundation.Hash, inbound bool) {
+	if cb := m.onSessionEstablished.Load(); cb != nil && *cb != nil {
+		(*cb)(peer, inbound)
+	}
 }
 
 func retireCrossedVTLSSession(session *dataplanevtls.Session, now time.Time) {
@@ -1325,7 +1352,7 @@ func selectVeilAddressForNetwork(info foundation.NetworkDatabaseRouterInfo, styl
 	}
 }
 
-func parseVeilAddressOptions(mapping foundation.Mapping, policy dialAddressPolicy) (veilAddress, bool) {
+func parseVeilCryptoOptions(mapping foundation.Mapping) (veilAddress, string, string, bool) {
 	var host, port, pk, sid, sni, dv, sc, sb, version string
 	options := mapping.Iterator()
 	for {
@@ -1354,44 +1381,40 @@ func parseVeilAddressOptions(mapping foundation.Mapping, policy dialAddressPolic
 			version = string(value)
 		}
 	}
-	portNumber, err := strconv.ParseUint(port, 10, 16)
-	ip, ipErr := netip.ParseAddr(host)
-	if err != nil || ipErr != nil || portNumber == 0 || !supportsVeilVersion(version) || !policy.allows(ip) {
-		return veilAddress{}, false
+	if !supportsVeilVersion(version) {
+		return veilAddress{}, "", "", false
 	}
 	staticKey, staticErr := foundation.DecodeI2PBase64([]byte(pk))
 	if staticErr != nil || len(staticKey) != 32 {
-		return veilAddress{}, false
+		return veilAddress{}, "", "", false
 	}
 	var parsed veilAddress
-	parsed.host = host
-	parsed.port = uint16(portNumber)
 	copy(parsed.static[:], staticKey)
 	if sid != "" {
 		rawSID, sidErr := hex.DecodeString(strings.TrimSpace(sid))
 		if sidErr != nil || len(rawSID) > veil.ShortIDSize {
-			return veilAddress{}, false
+			return veilAddress{}, "", "", false
 		}
 		copy(parsed.shortID[:], rawSID)
 	}
 	if dv != "" {
 		parsedDV, dvErr := strconv.ParseUint(strings.TrimSpace(dv), 10, 16)
 		if dvErr != nil || parsedDV == 0 {
-			return veilAddress{}, false
+			return veilAddress{}, "", "", false
 		}
 		parsed.dbVersion = uint16(parsedDV)
 	}
 	if sc != "" {
 		parsedClasses, scErr := veil.ParseSNIClassMask(sc)
 		if scErr != nil {
-			return veilAddress{}, false
+			return veilAddress{}, "", "", false
 		}
 		parsed.classes = parsedClasses
 	}
 	if sb != "" {
 		parsedSlots, sbErr := veil.ParseSNISlotBitset(sb)
 		if sbErr != nil {
-			return veilAddress{}, false
+			return veilAddress{}, "", "", false
 		}
 		parsed.slots = parsedSlots
 	}
@@ -1402,6 +1425,40 @@ func parseVeilAddressOptions(mapping foundation.Mapping, policy dialAddressPolic
 			}
 		}
 	}
+	return parsed, host, port, true
+}
+
+func selectVeilCryptoOptions(info foundation.NetworkDatabaseRouterInfo, style []byte, notFoundErr error) (veilAddress, error) {
+	addresses := info.Addresses()
+	for {
+		address, ok, err := addresses.Next()
+		if err != nil {
+			return veilAddress{}, err
+		}
+		if !ok {
+			return veilAddress{}, notFoundErr
+		}
+		if !bytes.Equal(address.TransportStyle, style) {
+			continue
+		}
+		if parsed, _, _, valid := parseVeilCryptoOptions(address.Options); valid {
+			return parsed, nil
+		}
+	}
+}
+
+func parseVeilAddressOptions(mapping foundation.Mapping, policy dialAddressPolicy) (veilAddress, bool) {
+	parsed, host, port, ok := parseVeilCryptoOptions(mapping)
+	if !ok {
+		return veilAddress{}, false
+	}
+	portNumber, err := strconv.ParseUint(port, 10, 16)
+	ip, ipErr := netip.ParseAddr(host)
+	if err != nil || ipErr != nil || portNumber == 0 || !policy.allows(ip) {
+		return veilAddress{}, false
+	}
+	parsed.host = host
+	parsed.port = uint16(portNumber)
 	return parsed, true
 }
 

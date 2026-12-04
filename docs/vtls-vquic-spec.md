@@ -245,3 +245,32 @@ Fallback proxying enforces strict target pinning: `ResolveFallbackAddr` routes o
   - Public `netId == 2` stores and archives reject any `RouterInfo` whose `netId != 2` or that publishes non-public `VTLS`/`VQUIC` addresses.
   - The dashboard (`/`) and stats API (`/stats`, `/stats?netid=<id>`) keep public `netId == 2` top-level counts isolated from `dedicated_networks` aggregate telemetry and never expose peer IP addresses, router hashes, Veil SNIs, or ShortIDs.
   - Dedicated `netId != 2` stores admit verified `RouterInfo` records carrying dialable `VTLS`, `VQUIC`, `NTCP2`, or `SSU2` addresses matching that exact `netId`.
+
+---
+
+## 10. VQUIC Passive NAT Observation & Coordinated 1:1 Hole Punching
+
+Firewalled `PathDirectFirst` nodes on dedicated Veil networks (`netId != 2`) discover their external NAT mapping passively over established VQUIC sessions and upgrade relayed streams to 0-hop direct VQUIC (or VTLS for `UDPBlocked` peers) without third-party STUN/ICE servers or spray-style port guessing.
+
+### 10.1 Passive Observed-Address NAT Classifier (`dataplane/internal/router/vquic_nat_observer.go`)
+
+Every VQUIC server appends one `FrameObservedAddr` (`0x0b`: `0x0b || family(1B: 4 or 6) || ip(4B or 16B) || port(2B BE)`) onto the initial authenticated 1-RTT packet immediately after handshake completion (`1` frame per session, zero extra round trips, zero heap allocations on parse). Clients ingest `FrameObservedAddr` into independent IPv4 and IPv6 16-entry `vquicNATObserver` tables (`90s` sample TTL), keyed by distinct remote `/16` IPv4 prefix (`/32` IPv6; full `AddrPort` on loopback testbeds when `PeerAddressPolicyAny` is active):
+
+| `VQUICNATMappingKind` | Condition | Behavior |
+| :--- | :--- | :--- |
+| `VQUICNATMappingUnknown` (`0`) | Fewer than `2` fresh distinct-prefix reporters, or `OutboundOnly == true` | Does not initiate Cone hole punching; accepts `SenderReachable` reverse-connect offers |
+| `VQUICNATMappingEIM` (`1`) | Strict majority (`>= 2` prefixes and `> total/2`) agrees on one external `IP:Port` | Eligible for 1:1 coordinated hole punching via `DirectPunchOffer` / `DirectPunchAccept` |
+| `VQUICNATMappingIncompatible` (`2`) | `>= 2` fresh distinct-prefix reporters with no strict majority (Symmetric EDM or multi-WAN) | Emits `0` pinholes and `0` punch offers; relies on Public-to-NAT reverse-connect or relayed tunnels |
+
+`VQUICManager.AllowsPeerAddress` and `AllowsPeerAddrPort` enforce an unconditional SSRF floor (rejecting unspecified, multicast, link-local including `169.254.169.254`, and IPv4-mapped IPv6 addresses) layered with the network's `PeerAddressPolicy` (`PeerAddressPolicyPublicOnly` by default on `IVNPNetwork()`) and self-socket / self-EIM reflection checks. `NotifyNetworkChange` resets the observer tables so WAN IP handovers re-classify cleanly.
+
+### 10.2 Coordinated 1:1 Hole Punching & Reverse-Connect (`controlplane/internal/router/direct_punch.go`, `dataplane/internal/router/vquic_punch.go`)
+
+When a `PathDirectFirst` destination (outside shared `MigrationDomain` attachments) finishes establishing a relayed stream, `StreamingTunnelSender` invokes `DirectPunchCoordinator.MaybeStartPunch` over reserved end-to-end Garlic Ratchet protocol `ProtocolDirectControl` (`240`, rejected by `DestinationSession.SubscribeBounded`, `DestinationSession.SendMessage`, SAM `STYLE=RAW`, and unbound `from == Hash{}` deliveries):
+
+- **Wire Format (`version = 1`, `max 3584 B`)**: `version(1B) || msgType(1B: 1=Offer, 2=Accept) || flags(1B: bit0=SenderReachable) || family(1B: 4|6) || ip(4B|16B) || port(2B BE) || riLen(2B BE) || routerInfo(<= 3072 B)`.
+- **Path Cases & Glare Precedence**:
+  1. **Public-to-NAT Reverse-Connect (`SenderReachable = 1`)**: A publicly reachable router sends `Offer(SenderReachable)` with its verified `RouterInfo` over a relayed tunnel (`SendRelayed`). The firewalled peer verifies the `RouterInfo` signature, `netId`, and `Lease[0].Gateway` hash binding, establishes a fresh outbound VQUIC (or VTLS) session (`25s` freshness window), and both sides promote active streams via `StreamingTunnelSender.PromoteDirectRoute` -> `PreparedRouteSender.InstallConfirmedRoute` -> `TunnelNetwork.NotifyPathMigrated`.
+  2. **Cone-to-Cone 1:1 Hole Punching**: An `EIM` Initiator sends `Offer(!SenderReachable)` with its observed external endpoint. An `EIM` Responder (capped at `8` concurrent responder slots, `2` per peer router, `24/min` global rate limit, and `2m` per-pair cooldown) sends at most `2` randomized RFC 9000 1-RTT Short Header pinholes (`43..148 B`, `0x40 | (r & 0x3f)`) at `t = 0` and `+550ms` (cancelled immediately when `ClientInitial` arrives) and replies with `Accept` carrying its external endpoint and signed `RouterInfo` over a relayed tunnel (`SendRelayed`). The Initiator runs `VQUICManager.DialPunched` (`3` flights at `0ms`, `+350ms`, `+900ms`, `2.5s` timeout, `8` concurrent punch cap). Simultaneous glare resolves deterministically: Reachable wins over Firewalled (Precedence 1), and lower router hash stays Initiator when both are firewalled and committed to an Offer (Precedence 2).
+- **NAT Keepalive & Authenticated Session Replacement**: Punched sessions and inbound sessions from unpublished peers use a `20s` NAT keepalive interval (`vquicNATKeepaliveInterval`), preserving typical `30s` residential NAT conntrack mappings across idle periods. Unauthenticated offers never tear down existing transport sessions; `VQUICManager.installSession` replaces stale or mismatched-endpoint sessions only after a new X25519/ML-KEM-768 and Ed25519 handshake completes.
+- **Observability Counters (`observability/internal/registry`)**: `ivnp_vquic_observed_addr_recorded_total`, `ivnp_vquic_nat_mapping_kind`, `ivnp_vquic_direct_punch_attempts_total`, `ivnp_vquic_direct_punch_success_total`, `ivnp_vquic_direct_punch_failures_total`, `ivnp_vquic_direct_punch_duration_samples_total`, and `ivnp_vquic_direct_punch_duration_micros_ewma`.

@@ -49,6 +49,9 @@ type StreamingTunnelSenderConfig struct {
 	Logger                *slog.Logger
 	DirectOutbound        func(uint64) (controlplanetunnel.Entry, bool)
 	HasSession            func(foundation.Hash) bool
+	CanDialDirect         func(foundation.Hash) bool
+	OnRelayedEstablished  func(remote foundation.Hash)
+	OnPathMigrated        func(remote foundation.Hash, path destination.ConnectionPath)
 	NetworkName           string
 	Profiles              *controlplanetunnel.PeerProfiles
 	RoutePolicy           destination.RoutePolicy
@@ -93,6 +96,9 @@ type StreamingTunnelSender struct {
 	cancelPreparation     context.CancelFunc
 	directOutbound        func(uint64) (controlplanetunnel.Entry, bool)
 	hasSession            func(foundation.Hash) bool
+	canDialDirect         func(foundation.Hash) bool
+	onRelayedEstablished  func(remote foundation.Hash)
+	onPathMigrated        atomic.Pointer[func(foundation.Hash, destination.ConnectionPath)]
 	networkName           string
 	profiles              *controlplanetunnel.PeerProfiles
 	routePolicy           destination.RoutePolicy
@@ -391,6 +397,9 @@ func (f *streamingHandshakeFeedback) Established() {
 	}
 	s.remoteMu.Unlock()
 	s.execution.MarkRouteResponsive(receipt)
+	if !receipt.Direct && s.pathPolicy.Mode == destination.PathDirectFirst && s.onRelayedEstablished != nil {
+		s.onRelayedEstablished(receipt.Remote)
+	}
 }
 
 func (f *streamingHandshakeFeedback) NoResponse() {
@@ -563,21 +572,46 @@ func NewStreamingTunnelSender(config StreamingTunnelSenderConfig) (*StreamingTun
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	publication, publicationType := localPublicationFingerprint(config.Database, config.Owner)
-	return &StreamingTunnelSender{
+	sender := &StreamingTunnelSender{
 		execution: execution, owner: config.Owner, localRouter: config.LocalRouter, database: config.Database, requests: config.Requests, pool: config.Pool,
 		tunnels: config.Tunnels, prepareTunnel: config.PrepareTunnel, replySlots: make(chan struct{}, config.PreparationCapacity), logger: config.Logger,
 		awaitControl: config.AwaitControl,
 		replyGates:   make(map[foundation.Hash]*ratchetReplyGate), replyGateCapacity: config.RouteCapacity,
 		failedRoutes: make(map[failedRoutePath]uint64), failedLeases: make(map[failedLeasePath]failedLeaseEvidence),
 		directFailed: make(map[foundation.Hash]uint64), failedRouteCapacity: config.RouteCapacity,
-		pathPolicy: config.PathPolicy, directOutbound: config.DirectOutbound, hasSession: config.HasSession, directByDefault: config.DirectByDefault,
+		pathPolicy: config.PathPolicy, directOutbound: config.DirectOutbound, hasSession: config.HasSession, canDialDirect: config.CanDialDirect,
+		onRelayedEstablished: config.OnRelayedEstablished, directByDefault: config.DirectByDefault,
 		networkName: config.NetworkName, profiles: config.Profiles, routePolicy: config.RoutePolicy, onPreparedRoute: config.OnPreparedRoute, onOutboundUnreachable: config.OnOutboundUnreachable,
 		metrics: config.Metrics, pathTelemetry: make(map[failedLeasePath]leaseTelemetry, config.RouteCapacity), telemetryCap: max(config.RouteCapacity*2, 128),
 		seedRouterInfo: config.SeedRouterInfo, now: config.Now, remoteELS: policies, generation: 1, policyGeneration: 1,
 		localPublication: publication, localPublicationType: publicationType,
 		pending: make(map[routePreparationKey]*routePreparation), pendingCapacity: config.PreparationCapacity,
 		waiterCapacity: config.WaiterCapacity, preparationTimeout: config.PreparationTimeout, preparationCtx: ctx, cancelPreparation: cancel,
-	}, nil
+	}
+	if config.OnPathMigrated != nil {
+		sender.SetOnPathMigrated(config.OnPathMigrated)
+	}
+	return sender, nil
+}
+
+// SetOnPathMigrated registers a callback fired outside locks whenever
+// PromoteDirectRoute switches active streaming connections for remote onto a
+// newly installed path.
+func (s *StreamingTunnelSender) SetOnPathMigrated(fn func(remote foundation.Hash, path destination.ConnectionPath)) {
+	if s == nil {
+		return
+	}
+	if fn == nil {
+		s.onPathMigrated.Store(nil)
+		return
+	}
+	s.onPathMigrated.Store(&fn)
+}
+
+func (s *StreamingTunnelSender) notifyPathMigrated(remote foundation.Hash, path destination.ConnectionPath) {
+	if cb := s.onPathMigrated.Load(); cb != nil && *cb != nil {
+		(*cb)(remote, path)
+	}
 }
 
 func (s *StreamingTunnelSender) BandwidthSnapshot() dataplane.RouterDestinationBandwidthSnapshot {

@@ -43,6 +43,9 @@ const (
 const (
 	// ProtocolStreaming is the I2CP protocol number for streaming packets (6).
 	ProtocolStreaming uint8 = 6
+	// ProtocolDirectControl is the private-use I2CP protocol number (240) for
+	// bound PathDirectFirst direct-connect coordination messages.
+	ProtocolDirectControl uint8 = 240
 
 	DefaultTunnelAcceptQueue  = 64
 	DefaultTunnelReadQueue    = 256
@@ -618,7 +621,8 @@ func (n *TunnelNetwork) NotifyPathMigrated(remote foundation.Hash, network strin
 	n.mu.RLock()
 	var matched []*tunnelConn
 	for _, conn := range n.byID {
-		if conn.peer == remote && conn.cold.pinnedNetwork == "" && !conn.isDone() {
+		networkMatches := network == "" || conn.cold.pinnedNetwork == ""
+		if conn.peer == remote && networkMatches && !conn.isDone() {
 			matched = append(matched, conn)
 		}
 	}
@@ -1024,7 +1028,12 @@ func (n *TunnelNetwork) dialLegPinned(
 		connection.mu.Unlock()
 		if activeFeedback != nil {
 			activeFeedback.Established()
-			connection.path.Store(uint32(feedbackConnectionPath(activeFeedback)))
+			nextPath := feedbackConnectionPath(activeFeedback)
+			connection.mu.Lock()
+			if connection.cold.migrations.Load() == 0 {
+				connection.path.Store(uint32(nextPath))
+			}
+			connection.mu.Unlock()
 		}
 		if err = connection.sendACK(false); err != nil && !errors.Is(err, ErrTunnelBackpressure) {
 			connection.closeApplication()
@@ -3002,7 +3011,12 @@ func (c *tunnelConn) handle(ctx context.Context, delivery Delivery, packet Packe
 	c.mu.Unlock()
 	if establishedFeedback != nil {
 		establishedFeedback.Established()
-		c.path.Store(uint32(feedbackConnectionPath(establishedFeedback)))
+		nextPath := feedbackConnectionPath(establishedFeedback)
+		c.mu.Lock()
+		if c.cold.migrations.Load() == 0 {
+			c.path.Store(uint32(nextPath))
+		}
+		c.mu.Unlock()
 	}
 	for _, losing := range canceledMultiLegs {
 		cancelHandshakeFeedback(losing)

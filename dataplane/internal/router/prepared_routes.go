@@ -245,6 +245,22 @@ func (s *PreparedRouteSender) evictForInstallLocked(remote foundation.Hash) *pre
 // +checklocksexclude:s.lifecycleMu
 // +checklocksexclude:s.routesMu
 func (s *PreparedRouteSender) InstallRoute(route PreparedRoute) error {
+	return s.installRoute(route, false)
+}
+
+// InstallConfirmedRoute atomically installs route with responseVersion = 1 so
+// callers observe receipt.Confirmed() == true immediately and subsequent
+// PrepareHandshake or PrepareDirectFallback calls retain the direct route.
+//
+// +checklocksexclude:s.lifecycleMu
+// +checklocksexclude:s.routesMu
+func (s *PreparedRouteSender) InstallConfirmedRoute(route PreparedRoute) error {
+	return s.installRoute(route, true)
+}
+
+// +checklocksexclude:s.lifecycleMu
+// +checklocksexclude:s.routesMu
+func (s *PreparedRouteSender) installRoute(route PreparedRoute, confirmed bool) error {
 	if err := s.validateRoute(route); err != nil {
 		return err
 	}
@@ -264,7 +280,11 @@ func (s *PreparedRouteSender) InstallRoute(route PreparedRoute) error {
 		return ErrRoutePreparationBusy
 	}
 	previous := s.evictForInstallLocked(route.Remote)
-	s.routes[route.Remote] = s.newRouteEntry(route)
+	entry := s.newRouteEntry(route)
+	if confirmed {
+		entry.responseVersion = 1
+	}
+	s.routes[route.Remote] = entry
 	s.routesMu.Unlock()
 	if previous != nil {
 		s.retireRouteEntry(previous)

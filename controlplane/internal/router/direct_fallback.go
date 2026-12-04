@@ -78,16 +78,25 @@ func (f *probeHandshakeFeedback) SendTunnel(ctx context.Context, delivery datapl
 func (f *probeHandshakeFeedback) Established() {
 	s := f.sender
 	s.lifecycleMu.RLock()
-	defer s.lifecycleMu.RUnlock()
 	if s.released {
+		s.lifecycleMu.RUnlock()
 		return
 	}
+	var notifyRelayed foundation.Hash
 	if promoted, ok := s.execution.PromoteProbeRoute(f.receipt); ok {
 		s.clearPathEvidence(promoted.Remote, promoted.Gateway, promoted.TunnelID, promoted.Direct)
 		s.notifyPreparedRoute(promoted.Remote)
+		if !promoted.Direct && s.pathPolicy.Mode == destination.PathDirectFirst {
+			notifyRelayed = promoted.Remote
+		}
+		s.lifecycleMu.RUnlock()
+		if notifyRelayed != (foundation.Hash{}) && s.onRelayedEstablished != nil {
+			s.onRelayedEstablished(notifyRelayed)
+		}
 		return
 	}
 	s.execution.RetireProbeRoute(f.receipt)
+	s.lifecycleMu.RUnlock()
 }
 
 func (f *probeHandshakeFeedback) NoResponse() {
@@ -504,7 +513,11 @@ func (s *StreamingTunnelSender) prepareDirectFallbackOnce(
 		hasRelayed = false
 	}
 
-	if !hasDirect {
+	// If no live session exists to Lease[0] and the transport mux reports no
+	// directly dialable address for that gateway, start the relayed probe
+	// immediately instead of stalling FallbackDelay and poisoning directFailed.
+	directDialBlocked := s.canDialDirect != nil && (s.hasSession == nil || !s.hasSession(directLease.Gateway)) && !s.canDialDirect(directLease.Gateway)
+	if !hasDirect || (directDialBlocked && hasRelayed) {
 		if !hasRelayed {
 			feedback, fbErr := s.prepareSingleHandshakeLocked(ctx, remote)
 			if fbErr != nil {
@@ -676,6 +689,242 @@ func (s *StreamingTunnelSender) shouldDeferDirectLease0(set foundation.NetworkDa
 	}
 	first, err := selectLease2(set, now, 0)
 	return err == nil && !s.hasSession(first.Gateway)
+}
+
+// CachedLease0Gateway returns the remote destination's primary LeaseSet2
+// gateway router hash from local caches without blocking on NetDB lookups.
+func (s *StreamingTunnelSender) CachedLease0Gateway(remote foundation.Hash) (foundation.Hash, bool) {
+	if s == nil || remote == (foundation.Hash{}) {
+		return foundation.Hash{}, false
+	}
+	return s.cachedLease0Gateway(remote)
+}
+
+func (s *StreamingTunnelSender) cachedLease0Gateway(remote foundation.Hash) (foundation.Hash, bool) {
+	s.remoteMu.RLock()
+	policy, encrypted := s.remoteELS[remote]
+	if encrypted {
+		policy.Secret = append([]byte(nil), policy.Secret...)
+	}
+	s.remoteMu.RUnlock()
+	defer func() {
+		clear(policy.Secret)
+		clear(policy.Authorization.DHPrivate[:])
+		clear(policy.Authorization.PSK[:])
+	}()
+	now := s.now()
+	if encrypted {
+		key, err := encryptedLeaseSetDHTKey(policy.Identity, policy.Secret, now)
+		if err != nil {
+			return foundation.Hash{}, false
+		}
+		set2, _, err := s.decryptCachedEncryptedLeaseSet(key, policy)
+		if err != nil || set2 == nil {
+			return foundation.Hash{}, false
+		}
+		defer clear(set2.Bytes())
+		leases, err := collectUsableLeases2(*set2, now)
+		if err != nil || len(leases) == 0 {
+			return foundation.Hash{}, false
+		}
+		return leases[0].Gateway, true
+	}
+	set2, ok := s.database.LeaseSet2(remote)
+	if !ok {
+		return foundation.Hash{}, false
+	}
+	leases, err := collectUsableLeases2(set2, now)
+	if err != nil || len(leases) == 0 {
+		return foundation.Hash{}, false
+	}
+	return leases[0].Gateway, true
+}
+
+// ResolveLease0Gateway resolves the remote destination's primary LeaseSet2
+// gateway router hash, checking local NetDB/ELS caches first, draining any
+// pending ControlQueue bundled LeaseSet2 ingestion via awaitControl on a miss,
+// and falling back to one bounded NetDB lookup.
+//
+// +checklocksexclude:s.lifecycleMu
+func (s *StreamingTunnelSender) ResolveLease0Gateway(ctx context.Context, remote foundation.Hash) (foundation.Hash, error) {
+	if s == nil || remote == (foundation.Hash{}) {
+		return foundation.Hash{}, dataplane.RouterErrDataPlaneConfig
+	}
+	if gw, ok := s.cachedLease0Gateway(remote); ok {
+		return gw, nil
+	}
+	lookupCtx, cancel := s.prepareContext(ctx)
+	defer cancel()
+	if s.awaitControl != nil {
+		if err := s.awaitControl(lookupCtx); err != nil {
+			return foundation.Hash{}, err
+		}
+		if gw, ok := s.cachedLease0Gateway(remote); ok {
+			return gw, nil
+		}
+	}
+	netdbCtx, netdbCancel := context.WithTimeout(lookupCtx, directPunchLookupTimeout)
+	defer netdbCancel()
+	s.lifecycleMu.RLock()
+	if s.released {
+		s.lifecycleMu.RUnlock()
+		return foundation.Hash{}, dataplane.RouterErrDataPlaneConfig
+	}
+	snap, isLS2, err := s.resolveDirectFallbackSnapshot(netdbCtx, remote)
+	s.lifecycleMu.RUnlock()
+	if err != nil {
+		return foundation.Hash{}, err
+	}
+	if !isLS2 || len(snap.leases) == 0 {
+		snap.releaseSensitive()
+		return foundation.Hash{}, dataplane.RouterErrLeaseSetUnavailable
+	}
+	gw := snap.leases[0].Gateway
+	snap.releaseSensitive()
+	return gw, nil
+}
+
+// PromoteDirectRoute atomically promotes remote onto a confirmed 0-hop direct
+// route after an authenticated transport session to peerRouter is established,
+// verifying that a fresh LeaseSet2 lease matches peerRouter before installing
+// the confirmed route, clearing prior direct-failure cooldowns, and notifying
+// live streaming connections of the path upgrade.
+//
+// +checklocksexclude:s.lifecycleMu
+func (s *StreamingTunnelSender) PromoteDirectRoute(ctx context.Context, remote, peerRouter foundation.Hash) error {
+	if s == nil || s.pathPolicy.Mode != destination.PathDirectFirst || s.directOutbound == nil || remote == (foundation.Hash{}) || peerRouter == (foundation.Hash{}) {
+		return dataplane.RouterErrDataPlaneConfig
+	}
+	if s.hasSession == nil || !s.hasSession(peerRouter) {
+		return dataplane.RouterErrSessionUnavailable
+	}
+	prepCtx, cancel := s.prepareContext(ctx)
+	defer cancel()
+	if s.awaitControl != nil {
+		if err := s.awaitControl(prepCtx); err != nil {
+			return err
+		}
+	}
+	for range 3 {
+		retry, err := s.promoteDirectRouteOnce(prepCtx, remote, peerRouter)
+		if err == nil {
+			s.notifyPathMigrated(remote, destination.ConnectionPathDirect)
+			return nil
+		}
+		if !retry {
+			return err
+		}
+	}
+	return dataplane.RouterErrRouteGeneration
+}
+
+// +checklocksexclude:s.lifecycleMu
+func (s *StreamingTunnelSender) promoteDirectRouteOnce(ctx context.Context, remote, peerRouter foundation.Hash) (bool, error) {
+	s.lifecycleMu.RLock()
+	defer s.lifecycleMu.RUnlock()
+	if s.released {
+		return false, dataplane.RouterErrDataPlaneConfig
+	}
+	if s.hasSession == nil || !s.hasSession(peerRouter) {
+		return false, dataplane.RouterErrSessionUnavailable
+	}
+	snap, isLS2, err := s.resolveDirectFallbackSnapshot(ctx, remote)
+	if err != nil {
+		return false, err
+	}
+	if !isLS2 {
+		snap.releaseSensitive()
+		return false, dataplane.RouterErrLeaseSetUnavailable
+	}
+	defer snap.releaseSensitive()
+
+	var matchedLease foundation.NetworkDatabaseLease
+	found := false
+	for _, lease := range snap.leases {
+		if lease.Gateway == peerRouter {
+			matchedLease = lease
+			found = true
+			break
+		}
+	}
+	if !found {
+		return false, dataplane.RouterErrLeaseSetUnavailable
+	}
+	now := s.now()
+	directOutbound, ok := s.directOutbound(now)
+	if !ok {
+		return false, dataplane.TunnelErrCircuitNotFound
+	}
+	directCircuit, ok := s.tunnels.InspectCircuit(directOutbound.ID)
+	validCircuit := ok && directCircuit.Token == directOutbound.Circuit && directCircuit.Owner == s.owner
+	if !validCircuit || (directCircuit.ExpiresAt != 0 && directCircuit.ExpiresAt <= now) {
+		return false, dataplane.TunnelErrCircuitNotFound
+	}
+	route, err := s.buildRouteFromSnapshot(remote, snap, matchedLease, directOutbound, directCircuit, true)
+	if err != nil {
+		return false, err
+	}
+	if s.hasSession == nil || !s.hasSession(peerRouter) {
+		clear(route.UnboundKeyData[:])
+		return false, dataplane.RouterErrSessionUnavailable
+	}
+	installErr := s.execution.InstallConfirmedRoute(route)
+	clear(route.UnboundKeyData[:])
+	if installErr != nil {
+		return errors.Is(installErr, dataplane.RouterErrRouteGeneration), installErr
+	}
+	s.clearPathEvidence(remote, matchedLease.Gateway, matchedLease.TunnelID, true)
+	s.notifyPreparedRoute(remote)
+	return false, nil
+}
+
+// SendRelayed transmits a single control delivery over a relayed outbound
+// tunnel without modifying or retiring any active direct prepared route for
+// delivery.To. Falls back to SendTunnel when the current route is already
+// relayed or when no separate relayed path is available.
+//
+// +checklocksexclude:s.lifecycleMu
+func (s *StreamingTunnelSender) SendRelayed(ctx context.Context, delivery dataplane.StreamingTunnelDelivery) error {
+	if s == nil || delivery.Protocol == 0 {
+		return dataplane.StreamingTunnelErrTunnelProtocol
+	}
+	if delivery.From != s.owner {
+		return dataplane.RouterErrGarlicDestination
+	}
+	if receipt, ok := s.execution.RouteReceipt(delivery.To); ok && !receipt.Direct {
+		return s.SendTunnel(ctx, delivery)
+	}
+	prepCtx, cancel := s.prepareContext(ctx)
+	defer cancel()
+	s.lifecycleMu.RLock()
+	if s.released {
+		s.lifecycleMu.RUnlock()
+		return dataplane.RouterErrDataPlaneConfig
+	}
+	snap, isLS2, err := s.resolveDirectFallbackSnapshot(prepCtx, delivery.To)
+	if err != nil || !isLS2 || len(snap.leases) == 0 {
+		if isLS2 {
+			snap.releaseSensitive()
+		}
+		s.lifecycleMu.RUnlock()
+		return s.SendTunnel(ctx, delivery)
+	}
+	now := s.now()
+	entries := s.pool.SelectableOutbound(now)
+	relayedLease, relayedOutbound, relayedCircuit, hasRelayed := s.selectRelayedProbeCandidate(delivery.To, snap.leases, snap.leases[0].Gateway, entries, now)
+	if !hasRelayed {
+		snap.releaseSensitive()
+		s.lifecycleMu.RUnlock()
+		return s.SendTunnel(ctx, delivery)
+	}
+	fb, _, probeErr := s.installRelayedProbe(delivery.To, snap, relayedLease, relayedOutbound, relayedCircuit)
+	snap.releaseSensitive()
+	s.lifecycleMu.RUnlock()
+	if probeErr != nil {
+		return s.SendTunnel(ctx, delivery)
+	}
+	defer fb.Cancel()
+	return fb.SendTunnel(prepCtx, delivery)
 }
 
 var (
