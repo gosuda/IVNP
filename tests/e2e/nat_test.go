@@ -22,6 +22,7 @@ import (
 
 	"gosuda.org/ivnp/controlplane"
 	"gosuda.org/ivnp/dataplane"
+	"gosuda.org/ivnp/foundation"
 	"gosuda.org/ivnp/interfaces/destination"
 	"gosuda.org/ivnp/internal/simnet"
 	"gosuda.org/ivnp/node"
@@ -500,8 +501,15 @@ func buildE2ENATOperating(public, floodfill bool) state.ConfigurationOperating {
 }
 
 func startE2ENATNode(t *testing.T, ctx context.Context, name string, public, floodfill bool, mode natProxyMode, seed uint64) *e2eNATNode {
+	return startE2ENATNodeWithFallback(t, ctx, name, public, floodfill, mode, seed, "")
+}
+
+func startE2ENATNodeWithFallback(t *testing.T, ctx context.Context, name string, public, floodfill bool, mode natProxyMode, seed uint64, fallbackAddr string) *e2eNATNode {
 	t.Helper()
 	cfg := buildE2ENATOperating(public, floodfill)
+	if fallbackAddr != "" {
+		cfg.VQUIC.FallbackAddr = fallbackAddr
+	}
 	opts := controlplane.ControllerOptions{
 		Logger: slog.New(slog.DiscardHandler),
 	}
@@ -755,11 +763,33 @@ func TestE2ENATTraversal(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()
 
+	// Mock HTTP/3 UDP fallback server attached to pub to verify 0 probe leakage.
+	mockH3Conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("mock H3 UDP listener: %v", err)
+	}
+	var mockH3Hits atomic.Int32
+	mockH3Done := make(chan struct{})
+	go func() {
+		defer close(mockH3Done)
+		buf := make([]byte, 2048)
+		for {
+			if _, _, readErr := mockH3Conn.ReadFromUDP(buf); readErr != nil {
+				return
+			}
+			mockH3Hits.Add(1)
+		}
+	}()
+	t.Cleanup(func() {
+		_ = mockH3Conn.Close()
+		<-mockH3Done
+	})
+
 	// Start 3 public floodfills and 1 public non-floodfill peer on real OS loopback sockets.
 	ff1 := startE2ENATNode(t, ctx, "ff1", true, true, 0, 0)
 	ff2 := startE2ENATNode(t, ctx, "ff2", true, true, 0, 0)
 	ff3 := startE2ENATNode(t, ctx, "ff3", true, true, 0, 0)
-	pub := startE2ENATNode(t, ctx, "pub", true, false, 0, 0)
+	pub := startE2ENATNodeWithFallback(t, ctx, "pub", true, false, 0, 0, mockH3Conn.LocalAddr().String())
 
 	// Start NATted peers behind rootless real-OS loopback NAT proxies.
 	coneA := startE2ENATNode(t, ctx, "coneA", false, false, natProxyCone, 101)
@@ -966,5 +996,69 @@ func TestE2ENATTraversal(t *testing.T) {
 			t.Fatalf("Symmetric<->Symmetric sent unexpected pinhole datagrams")
 		}
 		t.Logf("SymmetricEDM<->SymmetricEDM stayed relayed cleanly across 2 streams with 0 punch attempts and 0 pinholes")
+	})
+
+	t.Run("VQUICPeerTestOverSharedPortMuxAndNAT", func(t *testing.T) {
+		// 1. Public node on SharedPortMux (VQUIC + SSU2 sharing a single OS UDP port)
+		// must verify reachability via 3-party VQUIC Peer Test with zero fallback leakage.
+		hitsBefore := mockH3Hits.Load()
+		if !pub.router.Default().TriggerVQUICPeerTest() {
+			t.Fatal("pub TriggerVQUICPeerTest returned false")
+		}
+		okDeadline := time.Now().Add(10 * time.Second)
+		for {
+			snap, err := pub.router.MetricsSnapshot(e2eNATNetworkName)
+			if err != nil {
+				t.Fatalf("pub MetricsSnapshot: %v", err)
+			}
+			if snap.Transport.VQUICPeerTestOK > 0 {
+				break
+			}
+			if time.Now().After(okDeadline) {
+				t.Fatalf("pub VQUIC PeerTest timed out: ok=%d firewalled=%d rejected=%d",
+					snap.Transport.VQUICPeerTestOK, snap.Transport.VQUICPeerTestFirewalled, snap.Transport.VQUICPeerTestRejected)
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		if hits := mockH3Hits.Load() - hitsBefore; hits != 0 {
+			t.Fatalf("pub VQUIC PeerTest probe leaked %d datagram(s) to HTTP/3 UDP fallback proxy", hits)
+		}
+
+		// 2. Port-Restricted Cone node behind real-OS SafeNATTable must reach 2-Bob
+		// quorum -> PeerTestFirewalled and publish 'U' in its RouterInfo.
+		if !coneA.router.Default().TriggerVQUICPeerTest() {
+			t.Fatal("coneA TriggerVQUICPeerTest returned false")
+		}
+		fwDeadline := time.Now().Add(20 * time.Second)
+		for {
+			snap, err := coneA.router.MetricsSnapshot(e2eNATNetworkName)
+			if err != nil {
+				t.Fatalf("coneA MetricsSnapshot: %v", err)
+			}
+			if snap.Transport.VQUICPeerTestFirewalled > 0 {
+				if snap.Transport.VQUICPeerTestOK != 0 {
+					t.Fatalf("coneA unexpected VQUICPeerTestOK = %d", snap.Transport.VQUICPeerTestOK)
+				}
+				break
+			}
+			if time.Now().After(fwDeadline) {
+				t.Fatalf("coneA VQUIC PeerTestFirewalled timed out: ok=%d firewalled=%d rejected=%d",
+					snap.Transport.VQUICPeerTestOK, snap.Transport.VQUICPeerTestFirewalled, snap.Transport.VQUICPeerTestRejected)
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		wire, err := coneA.router.ExportLocalRouterInfo(e2eNATNetworkName)
+		if err != nil {
+			t.Fatalf("coneA ExportLocalRouterInfo: %v", err)
+		}
+		ri, err := foundation.NetworkDatabaseParseRouterInfo(wire)
+		if err != nil {
+			t.Fatalf("coneA ParseRouterInfo: %v", err)
+		}
+		caps, _, _ := ri.Options.LookupCanonical([]byte("caps"))
+		if foundation.NetworkDatabaseIsFloodfill(ri) || !bytes.Contains(caps, []byte{'U'}) {
+			t.Fatalf("coneA RouterInfo after PeerTestFirewalled: caps=%q floodfill=%t, want 'U' and non-floodfill", string(caps), foundation.NetworkDatabaseIsFloodfill(ri))
+		}
+		t.Logf("Real-OS VQUIC PeerTest verified: pub=PeerTestOK (0 H3 fallback hits), coneA=PeerTestFirewalled (caps=%q)", string(caps))
 	})
 }

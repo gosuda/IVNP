@@ -15,11 +15,19 @@ const (
 	FrameI2NPFrag        uint8 = 0x09 // Fragmented I2NP: 0x09 || MsgID(4B) || TotalLen(2B) || Offset(2B) || ChunkLen(2B) || Data
 	FrameRouterInfo      uint8 = 0x0a // Signed RouterInfo: 0x0a || Len(2B) || Data
 	FrameObservedAddr    uint8 = 0x0b // Observed client endpoint: 0x0b || Family(1B:4|6) || Addr(4|16B) || Port(2B) || Flags(1B)
+	FramePeerTest        uint8 = 0x0c // 3-party VQUIC Peer Test: 0x0c || SubType(1B) || Len(2B BE <= 128) || Body
 	FrameConnectionClose uint8 = 0x1c
 
 	// ObservedAddrFlagPeerTestHelper advertises that the sender is a transit-enabled
 	// non-outbound-only router willing to assist with 3-party VQUIC Peer Tests.
 	ObservedAddrFlagPeerTestHelper uint8 = 1 << 0
+
+	// FramePeerTest subtypes and bounds.
+	PeerTestMaxBodyLen       = 128
+	PeerTestMsgRequest uint8 = 1
+	PeerTestMsgRelay   uint8 = 2
+	PeerTestMsgAck     uint8 = 3
+	PeerTestMsgProbe   uint8 = 4
 
 	defaultPNLenBytes = 2
 	maxACKRanges      = 32
@@ -511,6 +519,9 @@ type ParsedFrames struct {
 	HasObservedAddr   bool
 	ObservedAddr      netip.AddrPort
 	ObservedAddrFlags uint8
+	HasPeerTest       bool
+	PeerTestSubType   uint8
+	PeerTestBody      []byte
 	RouterInfos       [][]byte
 	I2NPSingles       [][]byte
 	I2NPChunks        []I2NPChunk
@@ -532,6 +543,9 @@ func (p *ParsedFrames) Reset() {
 	p.HasObservedAddr = false
 	p.ObservedAddr = netip.AddrPort{}
 	p.ObservedAddrFlags = 0
+	p.HasPeerTest = false
+	p.PeerTestSubType = 0
+	p.PeerTestBody = nil
 	p.RouterInfos = p.riBuf[:0]
 	p.I2NPSingles = p.singleBuf[:0]
 	p.I2NPChunks = p.chunkBuf[:0]
@@ -709,6 +723,26 @@ func AppendObservedAddrFrame(dst []byte, addr netip.AddrPort, flags uint8) []byt
 	return append(dst, flags)
 }
 
+// PeerTestFrameLen returns the encoded byte length of FramePeerTest (0x0c) for
+// a body of length bodyLen, or 0 if bodyLen exceeds PeerTestMaxBodyLen.
+func PeerTestFrameLen(bodyLen int) int {
+	if bodyLen < 0 || bodyLen > PeerTestMaxBodyLen {
+		return 0
+	}
+	return 1 + 1 + 2 + bodyLen
+}
+
+// AppendPeerTestFrame appends one FramePeerTest (0x0c) frame when subType and
+// body length are valid.
+func AppendPeerTestFrame(dst []byte, subType uint8, body []byte) []byte {
+	if subType < PeerTestMsgRequest || subType > PeerTestMsgProbe || len(body) > PeerTestMaxBodyLen {
+		return dst
+	}
+	dst = append(dst, FramePeerTest, subType)
+	dst = binary.BigEndian.AppendUint16(dst, uint16(len(body)))
+	return append(dst, body...)
+}
+
 // AppendCloseFrame appends a graceful ConnectionClose frame.
 func AppendCloseFrame(dst []byte) []byte {
 	return append(dst, FrameConnectionClose, 0x00)
@@ -790,6 +824,23 @@ func ParseFramesInto(payload []byte, out *ParsedFrames, copyData bool) error {
 			out.ObservedAddr = addr
 			out.ObservedAddrFlags = flags
 			payload = payload[n:]
+		case FramePeerTest:
+			if out.HasPeerTest || len(payload) < 3 {
+				return ErrMalformedPacket
+			}
+			subType := payload[0]
+			bodyLen := int(binary.BigEndian.Uint16(payload[1:3]))
+			if subType < PeerTestMsgRequest || subType > PeerTestMsgProbe || bodyLen > PeerTestMaxBodyLen || len(payload) < 3+bodyLen {
+				return ErrMalformedPacket
+			}
+			body := payload[3 : 3+bodyLen]
+			if copyData {
+				body = append([]byte(nil), body...)
+			}
+			out.HasPeerTest = true
+			out.PeerTestSubType = subType
+			out.PeerTestBody = body
+			payload = payload[3+bodyLen:]
 		case FrameConnectionClose:
 			out.HasClose = true
 			return nil

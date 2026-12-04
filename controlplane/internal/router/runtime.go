@@ -639,6 +639,7 @@ func (r *Router) Start(parent context.Context) error {
 
 	bindings := dataplane.RouterTransportBindings{
 		DialStream:        r.deps.Sockets.DialStream,
+		ListenUDP:         r.deps.Sockets.ListenUDP,
 		LocalInfo:         r.deps.LocalInfo,
 		HandleI2NP:        r.deps.Service.HandleI2NP,
 		HandleI2NPFrom:    r.deps.Service.HandleI2NPFrom,

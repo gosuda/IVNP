@@ -675,6 +675,9 @@ func TestRegistryTransportVeilSessionsAndPrometheus(t *testing.T) {
 	reg.IncTransportVQUICDirectPunchAttempts()
 	reg.IncTransportVQUICDirectPunchSuccess(12500)
 	reg.IncTransportVQUICDirectPunchFailures()
+	reg.IncTransportVQUICPeerTestOK()
+	reg.IncTransportVQUICPeerTestFirewalled()
+	reg.IncTransportVQUICPeerTestRejected()
 
 	snap := reg.Snapshot().Transport
 	if snap.NTCP2Sessions != 2 || snap.SSU2Sessions != 3 || snap.VTLSSessions != 5 || snap.VQUICSessions != 7 {
@@ -695,6 +698,9 @@ func TestRegistryTransportVeilSessionsAndPrometheus(t *testing.T) {
 	if snap.VQUICDirectPunchAttempts != 1 || snap.VQUICDirectPunchSuccess != 1 || snap.VQUICDirectPunchFailures != 1 || snap.VQUICDirectPunchDurationSamples != 1 || snap.VQUICDirectPunchDurationMicrosEWMA != 12500 {
 		t.Fatalf("vquic punch metrics = %+v, want attempts=1 success=1 failures=1 samples=1 ewma=12500", snap)
 	}
+	if snap.VQUICPeerTestOK != 1 || snap.VQUICPeerTestFirewalled != 1 || snap.VQUICPeerTestRejected != 1 {
+		t.Fatalf("vquic peer test metrics = %+v, want ok=1 firewalled=1 rejected=1", snap)
+	}
 
 	wire := string(prometheusText(reg.Snapshot()))
 	for _, want := range []string{
@@ -714,6 +720,9 @@ func TestRegistryTransportVeilSessionsAndPrometheus(t *testing.T) {
 		"ivnp_vquic_direct_punch_failures_total 1\n",
 		"ivnp_vquic_direct_punch_duration_samples_total 1\n",
 		"ivnp_vquic_direct_punch_duration_micros_ewma 12500\n",
+		"ivnp_vquic_peertest_ok_total 1\n",
+		"ivnp_vquic_peertest_firewalled_total 1\n",
+		"ivnp_vquic_peertest_rejected_total 1\n",
 	} {
 		if !strings.Contains(wire, want) {
 			t.Fatalf("prometheus output missing %q", want)

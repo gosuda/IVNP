@@ -200,6 +200,82 @@ func (l *LocalRouterInfo) PromoteReachabilityUnlessFirewalled() {
 	}
 }
 
+// SetReachabilityAndPublish atomically updates reachability, signs the new
+// RouterInfo via ReplaceContactsAndPublish, and admits it to the local netdb
+// without exposing an intermediate empty Snapshot window.
+func (l *LocalRouterInfo) SetReachabilityAndPublish(ctx context.Context, reachability Reachability) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	contacts, err := l.contactsLocked(l.addresses, reachability)
+	if err != nil {
+		return err
+	}
+	now := uint64(l.clock.Now().UnixMilli())
+	info, err := l.info.ReplaceContactsAndPublish(contacts, now)
+	if err != nil {
+		return err
+	}
+	l.reachability = reachability
+	if l.metrics != nil {
+		if reachability == ReachabilityReachable {
+			l.metrics.SetRouterReachable(1)
+		} else {
+			l.metrics.SetRouterReachable(0)
+		}
+	}
+	if err = ctx.Err(); err != nil {
+		return err
+	}
+	if l.database != nil {
+		return l.database.AdmitRouterInfo(info, false, now)
+	}
+	return nil
+}
+
+// PromoteReachabilityUnlessFirewalledAndPublish atomically promotes
+// ReachabilityUnknown to ReachabilityReachable, signs the updated RouterInfo,
+// and admits it to the local netdb. Existing ReachabilityReachable or
+// ReachabilityFirewalled states are preserved as a no-op.
+func (l *LocalRouterInfo) PromoteReachabilityUnlessFirewalledAndPublish(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.reachability != ReachabilityUnknown {
+		return nil
+	}
+	contacts, err := l.contactsLocked(l.addresses, ReachabilityReachable)
+	if err != nil {
+		return err
+	}
+	now := uint64(l.clock.Now().UnixMilli())
+	info, err := l.info.ReplaceContactsAndPublish(contacts, now)
+	if err != nil {
+		return err
+	}
+	l.reachability = ReachabilityReachable
+	if l.metrics != nil {
+		l.metrics.SetRouterReachable(1)
+	}
+	if err = ctx.Err(); err != nil {
+		return err
+	}
+	if l.database != nil {
+		return l.database.AdmitRouterInfo(info, false, now)
+	}
+	return nil
+}
+
 // SetNoTransit updates whether the router advertises non-transit capabilities
 // ('K' bandwidth and 'H' hidden) in its RouterInfo. Returns true when the state
 // changed so callers can trigger immediate re-publication.

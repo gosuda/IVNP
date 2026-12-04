@@ -40,16 +40,17 @@ import (
 )
 
 var (
-	ErrStarted                    = errors.New("daemon: already started")
-	ErrProxyWithoutTunnels        = errors.New("daemon: proxies require enabled tunnels")
-	ErrTooManyDestinations        = errors.New("daemon: too many destinations")
-	ErrDuplicateDestination       = errors.New("daemon: duplicate destination identity")
-	ErrReseedUnavailable          = errors.New("daemon: reseed is unavailable")
-	ErrTunnelProbeUnavailable     = errors.New("daemon: tunnel probe is unavailable")
-	ErrExplorationUnavailable     = errors.New("daemon: exploration is unavailable")
-	ErrStateConflict              = errors.New("router: persistent state conflicts with embedded ownership")
-	ErrLocalRouterInfoUnpublished = errors.New("controlplane: local router info not yet published")
-	ErrInvalidAdvertisedAddr      = errors.New("controlplane: invalid advertised transport address")
+	ErrStarted                     = errors.New("daemon: already started")
+	ErrProxyWithoutTunnels         = errors.New("daemon: proxies require enabled tunnels")
+	ErrTooManyDestinations         = errors.New("daemon: too many destinations")
+	ErrDuplicateDestination        = errors.New("daemon: duplicate destination identity")
+	ErrReseedUnavailable           = errors.New("daemon: reseed is unavailable")
+	ErrTunnelProbeUnavailable      = errors.New("daemon: tunnel probe is unavailable")
+	ErrExplorationUnavailable      = errors.New("daemon: exploration is unavailable")
+	ErrStateConflict               = errors.New("router: persistent state conflicts with embedded ownership")
+	ErrLocalRouterInfoUnpublished  = errors.New("controlplane: local router info not yet published")
+	ErrInvalidAdvertisedAddr       = errors.New("controlplane: invalid advertised transport address")
+	errRouterSigningKeyUnavailable = errors.New("daemon: router signing key unavailable")
 )
 
 const (
@@ -198,16 +199,17 @@ type NATRuntime interface {
 
 // ControllerOptions supplies the core router's host-owned dependencies.
 type ControllerOptions struct {
-	Embedded                  bool
-	AutoNAT                   bool
-	DisableClientDestinations bool
-	RouterLimit               int
-	TaintedCopy               bool
-	PromoteToMaster           *bool
-	LockRetryInterval         time.Duration
-	BootstrapRouterInfos      [][]byte
-	ReseedTrustedCerts        [][]byte
-	Exploratory               *destination.TunnelPoolConfig
+	Embedded                   bool
+	AutoNAT                    bool
+	DisableClientDestinations  bool
+	DisableVQUICPeerTestHelper bool
+	RouterLimit                int
+	TaintedCopy                bool
+	PromoteToMaster            *bool
+	LockRetryInterval          time.Duration
+	BootstrapRouterInfos       [][]byte
+	ReseedTrustedCerts         [][]byte
+	Exploratory                *destination.TunnelPoolConfig
 	// SocketRuntime provides low-level network socket creation.
 	SocketRuntime dataplane.RouterSocketRuntime
 	// SocketControl configures the Control hook on fallback reseed HTTP dials
@@ -575,21 +577,22 @@ type Controller struct {
 	ssu2TokenStore *router.SSU2TokenStore
 	ssu2TokenCache router.SSU2TokenCache
 	// +checklocks:stateMu
-	responders     *netdb.ResponderProfiles
-	transport      dataplane.RouterTransportManager
-	vquic          *dataplane.RouterVQUICManager
-	punchCoord     *router.DirectPunchCoordinator
-	bootstrapPeers []foundation.Hash
-	warmTokenPeers []foundation.Hash
-	explorer       *netdb.Explorer
-	localInfo      *router.LocalRouterInfo
-	natPublisher   *natMappingPublisher
-	veilPortWarner *veilNonStandardPortWarner
-	veilNodeSeed   [32]byte
-	router         *router.Router
-	registry       *observability.Registry
-	logger         *slog.Logger
-	clock          dataplane.RouterClock
+	responders       *netdb.ResponderProfiles
+	transport        dataplane.RouterTransportManager
+	vquic            *dataplane.RouterVQUICManager
+	punchCoord       *router.DirectPunchCoordinator
+	bootstrapPeers   []foundation.Hash
+	warmTokenPeers   []foundation.Hash
+	explorer         *netdb.Explorer
+	localInfo        *router.LocalRouterInfo
+	natPublisher     *natMappingPublisher
+	explicitEndpoint *atomic.Bool
+	veilPortWarner   *veilNonStandardPortWarner
+	veilNodeSeed     [32]byte
+	router           *router.Router
+	registry         *observability.Registry
+	logger           *slog.Logger
+	clock            dataplane.RouterClock
 	// +checklocks:mu
 	admitPeer        dataplane.RouterPeerAdmissionFunc
 	service          *dataplane.RouterService
@@ -1229,27 +1232,45 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 		vtlsMgr = vtlsConcrete
 		vtlsPolicy = vtlsConcrete.EffectiveSNIPolicy()
 	}
+	var natPublisher *natMappingPublisher
+	explicitEndpoint := &atomic.Bool{}
+	explicitEndpoint.Store(hasConfiguredAdvertisedHost(cfg))
+	enableAutoNAT := !options.Embedded || options.AutoNAT
 	if cfg.VQUIC.Enabled {
 		var mgrErr error
 		vquicConcrete, mgrErr = dataplane.RouterNewVQUICManager(dataplane.RouterVQUICManagerConfig{
-			Peers:                      router.NewTransportPeerSource(database),
-			StaticPrivate:              vquicKey,
-			ShortID:                    vquicSID,
-			NetworkID:                  uint8(cfg.Network.ID),
-			AllowPublicNetwork:         cfg.Network.VeilAllowed(),
-			SNIPolicy:                  vquicExplicitPolicy,
-			SNIClasses:                 dataplane.VeilSNIClassMask(cfg.VQUIC.SNIClasses),
-			SNISlots:                   vquicSlots,
-			AllowedSNIs:                cfg.VQUIC.SNIs,
-			DeniedProviders:            dataplane.VeilSNIProviderMask(cfg.VQUIC.DeniedProviders),
-			AllowMITMBypass:            cfg.VQUIC.AllowMITMBypass,
-			DisableAutoPin:             vquicDisableAutoPin,
-			FallbackAddr:               cfg.VQUIC.FallbackAddr,
-			IdleTimeout:                cfg.VQUIC.IdleTimeout,
-			Keepalive:                  cfg.VQUIC.Keepalive,
-			MaxSessions:                cfg.VQUIC.MaxSessions,
-			OutboundOnly:               cfg.VQUIC.OutboundOnly,
-			DisablePeerTestHelper:      !cfg.Router.Transit || cfg.VQUIC.OutboundOnly,
+			Peers:                 router.NewTransportPeerSource(database),
+			StaticPrivate:         vquicKey,
+			ShortID:               vquicSID,
+			NetworkID:             uint8(cfg.Network.ID),
+			AllowPublicNetwork:    cfg.Network.VeilAllowed(),
+			SNIPolicy:             vquicExplicitPolicy,
+			SNIClasses:            dataplane.VeilSNIClassMask(cfg.VQUIC.SNIClasses),
+			SNISlots:              vquicSlots,
+			AllowedSNIs:           cfg.VQUIC.SNIs,
+			DeniedProviders:       dataplane.VeilSNIProviderMask(cfg.VQUIC.DeniedProviders),
+			AllowMITMBypass:       cfg.VQUIC.AllowMITMBypass,
+			DisableAutoPin:        vquicDisableAutoPin,
+			FallbackAddr:          cfg.VQUIC.FallbackAddr,
+			IdleTimeout:           cfg.VQUIC.IdleTimeout,
+			Keepalive:             cfg.VQUIC.Keepalive,
+			MaxSessions:           cfg.VQUIC.MaxSessions,
+			OutboundOnly:          cfg.VQUIC.OutboundOnly,
+			DisablePeerTestHelper: !cfg.Router.Transit || cfg.VQUIC.OutboundOnly || options.DisableVQUICPeerTestHelper,
+			EnableStartupPeerTest: enableAutoNAT && !cfg.VQUIC.OutboundOnly && !explicitEndpoint.Load(),
+			SignControl: func(message []byte) ([]byte, error) {
+				sig := localInfo.Sign(message)
+				if len(sig) != ed25519.SignatureSize {
+					return nil, errRouterSigningKeyUnavailable
+				}
+				return sig, nil
+			},
+			PublishPeerTestResult: func(ctx context.Context, result dataplane.RouterPeerTestResult) {
+				publishVQUICPeerTestResult(ctx, natPublisher, explicitEndpoint, localInfo, result, logger)
+			},
+			OnPeerTestUnavailable: func(ctx context.Context) {
+				publishVQUICPeerTestUnavailable(ctx, natPublisher, explicitEndpoint, localInfo, logger)
+			},
 			PanicReporter:              reporter,
 			Metrics:                    registry,
 			Logger:                     logger,
@@ -1267,7 +1288,7 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 		return nil, err
 	}
 	var addresses router.AddressPublisher = embeddedSocketAddressPublisher{base: staticAddresses, cfg: &cfg, localInfo: localInfo, veilPortWarner: veilPortWarner}
-	if !options.Embedded || options.AutoNAT {
+	if enableAutoNAT {
 		addresses = newNATMappingPublisherAll(
 			staticAddresses,
 			configTransports{
@@ -1282,13 +1303,20 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 			logger,
 		)
 	}
-	var natPublisher *natMappingPublisher
 	if publisher, ok := addresses.(*natMappingPublisher); ok {
 		natPublisher = publisher
 		natPublisher.veilPortWarner = veilPortWarner
 		if ssuConcrete != nil && !cfg.SSU2.OutboundOnly {
 			natPublisher.onSSU2MappingReady = func() {
 				ssuConcrete.TriggerPeerTest()
+			}
+		}
+		if vquicConcrete != nil && !cfg.VQUIC.OutboundOnly {
+			natPublisher.onVQUICMappingReady = func() {
+				vquicConcrete.TriggerPeerTest()
+			}
+			natPublisher.onVQUICMappingCleared = func() {
+				vquicConcrete.DisarmPeerTest()
 			}
 		}
 		if options.NAT != nil {
@@ -1837,7 +1865,7 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 		lockRetryInterval:         lockRetryInterval,
 		embedded:                  options.Embedded,
 		disableClientDestinations: options.DisableClientDestinations,
-		config:                    cfg, store: store, stateLock: stateLock, bundle: bundle, database: database, netdbStore: netdbStore, explorer: explorer, localInfo: localInfo, natPublisher: natPublisher, veilPortWarner: veilPortWarner, veilNodeSeed: veilNodeSeed, router: runtime, registry: registry, logger: logger, clock: clock,
+		config:                    cfg, store: store, stateLock: stateLock, bundle: bundle, database: database, netdbStore: netdbStore, explorer: explorer, localInfo: localInfo, natPublisher: natPublisher, explicitEndpoint: explicitEndpoint, veilPortWarner: veilPortWarner, veilNodeSeed: veilNodeSeed, router: runtime, registry: registry, logger: logger, clock: clock,
 		service: service, tunnels: tunnels, transitConnector: transitConnector, pool: pool, profiles: profiles, tunnelHealth: health, replyKeys: replyKeys, buildManager: buildManager, maintainer: maintainer, requests: requests, destinations: destinations, garlicSessions: garlicSessions, garlicReceiver: garlicReceiver, statusMux: statusMux, publication: publication,
 		destinationFactory: destinationFactory, buildReplies: buildReplies, requestHandlers: requestHandlers, destinationPublishers: destinationPublishers, clientRuntimes: clientRuntimes,
 		responderStore:         responderStore,
@@ -1932,6 +1960,64 @@ func routerFamilyOption(family string) []router.MappingOption {
 // by configuration: an enabled transport with a complete advertised host and
 // port is an operator's claim of public reachability. Unconfigured transports
 // keep the unknown state until NAT mapping or a peer test result reports.
+func hasConfiguredAdvertisedHost(cfg state.ConfigurationOperating) bool {
+	for _, transport := range []state.ConfigurationTransport{cfg.NTCP2, cfg.SSU2, cfg.VTLS, cfg.VQUIC} {
+		if transport.Enabled && !transport.OutboundOnly && transport.Advertised.Host != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func publishVQUICPeerTestResult(
+	ctx context.Context,
+	natPublisher *natMappingPublisher,
+	explicitEndpoint *atomic.Bool,
+	localInfo *router.LocalRouterInfo,
+	result dataplane.RouterPeerTestResult,
+	logger *slog.Logger,
+) {
+	if natPublisher != nil {
+		if err := natPublisher.PublishVQUICPeerTestResult(ctx, result); err != nil && ctx.Err() == nil {
+			logger.Warn("publish vquic peer test result", "error", err)
+		}
+		return
+	}
+	if explicitEndpoint != nil && explicitEndpoint.Load() {
+		return
+	}
+	if result.Outcome == dataplane.RouterPeerTestOK && !dataplane.RouterHasPublishedVQUICAddress(localInfo.Snapshot()) {
+		return
+	}
+	if err := router.PublishPeerTestResult(ctx, localInfo, result); err != nil && ctx.Err() == nil {
+		logger.Warn("publish vquic peer test result", "error", err)
+	}
+}
+
+func publishVQUICPeerTestUnavailable(
+	ctx context.Context,
+	natPublisher *natMappingPublisher,
+	explicitEndpoint *atomic.Bool,
+	localInfo *router.LocalRouterInfo,
+	logger *slog.Logger,
+) {
+	if natPublisher != nil {
+		if err := natPublisher.PublishVQUICPeerTestUnavailable(ctx); err != nil && ctx.Err() == nil {
+			logger.Warn("publish vquic peer test unavailable fallback", "error", err)
+		}
+		return
+	}
+	if explicitEndpoint != nil && explicitEndpoint.Load() {
+		return
+	}
+	if !dataplane.RouterHasPublishedVQUICAddress(localInfo.Snapshot()) {
+		return
+	}
+	if err := localInfo.PromoteReachabilityUnlessFirewalledAndPublish(ctx); err != nil && ctx.Err() == nil {
+		logger.Warn("publish vquic peer test unavailable fallback", "error", err)
+	}
+}
+
 func advertisedReachability(cfg state.ConfigurationOperating) router.Reachability {
 	for _, transport := range []state.ConfigurationTransport{cfg.NTCP2, cfg.SSU2, cfg.VTLS, cfg.VQUIC} {
 		if transport.Enabled && !transport.OutboundOnly && transport.Advertised.Host != "" && transport.Advertised.Port != 0 {
@@ -3277,6 +3363,9 @@ func (d *Controller) UpdateAdvertisedAddrs(ctx context.Context, addrs []dataplan
 	if natPub != nil {
 		changed, err = natPub.SetEndpointOverrides(ctx, updates)
 	} else {
+		if d.explicitEndpoint != nil {
+			d.explicitEndpoint.Store(true)
+		}
 		changed, err = localInfo.UpdateTransportEndpointsAndPublish(ctx, updates)
 	}
 	if err != nil {
@@ -3319,6 +3408,23 @@ func isPublicAdvertisedAddr(ip netip.Addr) bool {
 		}
 	}
 	return true
+}
+
+// TriggerVQUICPeerTest arms the authenticated 3-party VQUIC Peer Test on the
+// active VQUIC transport manager, returning false if VQUIC is disabled,
+// outbound-only, or not started.
+func (d *Controller) TriggerVQUICPeerTest() bool {
+	if d == nil {
+		return false
+	}
+	d.mu.Lock()
+	running := d.started && !d.closed
+	vquic := d.vquic
+	d.mu.Unlock()
+	if !running || vquic == nil {
+		return false
+	}
+	return vquic.TriggerPeerTest()
 }
 
 // NotifyNetworkChange reacts to OS-level network topology changes. When

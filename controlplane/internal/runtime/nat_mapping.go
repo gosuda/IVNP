@@ -19,6 +19,7 @@ import (
 	"gosuda.org/ivnp/controlplane/internal/nat/natpmp"
 	"gosuda.org/ivnp/controlplane/internal/nat/upnp"
 	"gosuda.org/ivnp/controlplane/internal/router"
+	"gosuda.org/ivnp/dataplane"
 )
 
 const (
@@ -136,6 +137,8 @@ type natMappingPublisher struct {
 	// +checklocks:mu
 	autoNATForcedFirewalled bool
 	onSSU2MappingReady      func()
+	onVQUICMappingReady     func()
+	onVQUICMappingCleared   func()
 	veilPortWarner          *veilNonStandardPortWarner
 }
 
@@ -814,6 +817,9 @@ func (p *natMappingPublisher) setActive(ctx context.Context, mapping *activeNATM
 		if (mapping.spec.transport == "SSU2" || mapping.spec.transport == "SSU") && p.onSSU2MappingReady != nil {
 			p.onSSU2MappingReady()
 		}
+		if mapping.spec.transport == "VQUIC" && p.onVQUICMappingReady != nil {
+			p.onVQUICMappingReady()
+		}
 	}
 }
 
@@ -824,8 +830,56 @@ func (p *natMappingPublisher) clearActive(ctx context.Context, index int, expect
 		return
 	}
 	p.active[index] = nil
+	vquicCleared := expected != nil && expected.spec.transport == "VQUIC" && !p.hasActiveVQUICMappingLocked()
 	p.mu.Unlock()
 	p.publish(ctx)
+	if vquicCleared && p.onVQUICMappingCleared != nil {
+		p.onVQUICMappingCleared()
+	}
+}
+
+// PublishVQUICPeerTestResult publishes a VQUIC Peer Test verdict atomically
+// serialized with AutoNAT publication and SetEndpointOverrides. Explicit static
+// or overridden endpoints are never downgraded, and expired VQUIC mappings are
+// never promoted to Reachable.
+func (p *natMappingPublisher) PublishVQUICPeerTestResult(ctx context.Context, result dataplane.RouterPeerTestResult) error {
+	if p == nil || p.localInfo == nil {
+		return nil
+	}
+	p.publishMu.Lock()
+	defer p.publishMu.Unlock()
+
+	p.mu.Lock()
+	explicit := p.explicitEndpointConfiguredLocked()
+	hasVQUIC := p.hasActiveVQUICMappingLocked()
+	p.mu.Unlock()
+	if explicit {
+		return nil
+	}
+	if result.Outcome == dataplane.RouterPeerTestOK && !hasVQUIC {
+		return nil
+	}
+	return router.PublishPeerTestResult(ctx, p.localInfo, result)
+}
+
+// PublishVQUICPeerTestUnavailable applies the 30-second mixed rollout fallback
+// atomically under publishMu only while an active AutoNAT VQUIC mapping exists
+// and no explicit endpoint override is configured.
+func (p *natMappingPublisher) PublishVQUICPeerTestUnavailable(ctx context.Context) error {
+	if p == nil || p.localInfo == nil {
+		return nil
+	}
+	p.publishMu.Lock()
+	defer p.publishMu.Unlock()
+
+	p.mu.Lock()
+	explicit := p.explicitEndpointConfiguredLocked()
+	hasVQUIC := p.hasActiveVQUICMappingLocked()
+	p.mu.Unlock()
+	if explicit || !hasVQUIC {
+		return nil
+	}
+	return p.localInfo.PromoteReachabilityUnlessFirewalledAndPublish(ctx)
 }
 
 // SetEndpointOverrides pins operator-supplied advertised endpoints so future
@@ -982,10 +1036,39 @@ func (p *natMappingPublisher) explicitEndpointConfiguredLocked() bool {
 	return false
 }
 
+// HasExplicitEndpoint reports whether static advertised addresses or operator
+// endpoint overrides are active so dynamic Peer Test verdicts never downgrade
+// operator-pinned endpoints.
+func (p *natMappingPublisher) HasExplicitEndpoint() bool {
+	if p == nil {
+		return false
+	}
+	p.mu.Lock()
+	explicit := p.explicitEndpointConfiguredLocked()
+	p.mu.Unlock()
+	return explicit
+}
+
 // +checklocks:p.mu
 func (p *natMappingPublisher) hasActiveMappingLocked() bool {
 	for _, mapping := range p.active {
 		if mapping != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// +checklocks:p.mu
+func (p *natMappingPublisher) hasActiveVQUICMappingLocked() bool {
+	if !p.config.vquic.enabled || p.config.vquic.outboundOnly {
+		return false
+	}
+	for i, mapping := range p.active {
+		if mapping == nil || i >= len(p.base) {
+			continue
+		}
+		if p.base[i].Transport == "VQUIC" {
 			return true
 		}
 	}
@@ -1010,7 +1093,12 @@ func (p *natMappingPublisher) hasActiveSSU2MappingLocked() bool {
 }
 
 // +checklocks:p.mu
-func (p *natMappingPublisher) canExpectSSU2PeerTestLocked() bool {
+func (p *natMappingPublisher) canExpectUDPPeerTestLocked() bool {
+	// Active VQUIC mapping expects authenticated 3-party VQUIC Peer Test
+	// (with a 30s mixed-rollout fallback in VQUICManager).
+	if p.hasActiveVQUICMappingLocked() {
+		return true
+	}
 	// SSU2 Peer Test requires both an active published SSU2 endpoint
 	// (localSSU2Endpoint rejects unpublished SSU2) and a non-Veil transport
 	// stack (when VTLS or VQUIC is enabled, TransportMux selects Veil ahead of
@@ -1031,10 +1119,10 @@ func (p *natMappingPublisher) reachabilityUpdateLocked() natReachabilityUpdate {
 		p.autoNATForcedFirewalled = true
 		return natReachabilityUpdate{mode: natReachabilitySet, value: router.ReachabilityFirewalled}
 	}
-	if p.canExpectSSU2PeerTestLocked() {
+	if p.canExpectUDPPeerTestLocked() {
 		if p.autoNATForcedFirewalled {
 			// Recovering from AutoNAT's own zero-mapping Firewalled state: reset
-			// to Unknown so SSU2 Peer Test evaluates the newly mapped endpoint.
+			// to Unknown so UDP Peer Test evaluates the newly mapped endpoint.
 			p.autoNATForcedFirewalled = false
 			return natReachabilityUpdate{mode: natReachabilitySet, value: router.ReachabilityUnknown}
 		}
@@ -1042,7 +1130,9 @@ func (p *natMappingPublisher) reachabilityUpdateLocked() natReachabilityUpdate {
 	}
 	wasAutoNATFirewalled := p.autoNATForcedFirewalled
 	p.autoNATForcedFirewalled = false
-	if wasAutoNATFirewalled || !p.config.ssu2.enabled || p.config.ssu2.outboundOnly {
+	ssu2Inactive := !p.config.ssu2.enabled || p.config.ssu2.outboundOnly
+	vquicInactive := !p.config.vquic.enabled || p.config.vquic.outboundOnly
+	if wasAutoNATFirewalled || (ssu2Inactive && vquicInactive) {
 		return natReachabilityUpdate{mode: natReachabilitySet, value: router.ReachabilityReachable}
 	}
 	return natReachabilityUpdate{mode: natReachabilityPromoteUnlessFirewalled}

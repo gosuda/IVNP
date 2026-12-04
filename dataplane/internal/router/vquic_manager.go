@@ -95,6 +95,10 @@ type VQUICManagerConfig struct {
 	Logger                     *slog.Logger
 	AdmitPeer                  PeerAdmissionFunc
 	OnSessionEstablished       func(peer foundation.Hash, inbound bool)
+	SignControl                func([]byte) ([]byte, error)
+	PublishPeerTestResult      func(context.Context, PeerTestResult)
+	OnPeerTestResult           func(PeerTestResult)
+	OnPeerTestUnavailable      func(context.Context)
 	SNIPolicy                  veil.SNIServerPolicy
 	FallbackPolicy             veil.FallbackPolicy
 	SNISlots                   veil.SNISlotBitset
@@ -113,6 +117,7 @@ type VQUICManagerConfig struct {
 	DisableAutoPin             bool
 	OutboundOnly               bool
 	DisablePeerTestHelper      bool
+	EnableStartupPeerTest      bool
 	RequirePublicPeerAddresses bool
 }
 
@@ -164,8 +169,9 @@ func (e *vquicInFlightEntry) release() {
 }
 
 type vquicPendingFrame struct {
-	lease *pool.Lease
-	n     int
+	lease     *pool.Lease
+	n         int
+	singleton bool
 }
 
 func (f *vquicPendingFrame) release() {
@@ -747,16 +753,23 @@ type VQUICManager struct {
 	// +checklocks:mu
 	inboundBySCID map[[dataplanevquic.ConnIDLen]byte]*vquicInboundPending
 	// +checklocks:mu
-	pendingPinholes      map[netip.AddrPort]*vquicPendingPinhole
-	nextProbeWorkNano    atomic.Int64
-	initialAssembler     *dataplanevquic.InitialAssembler
-	replay               *veil.ReplayRing
-	fallback             *dataplanevquic.UDPFallbackProxy
-	reporter             ingress.Reporter
-	metrics              *observability.Registry
-	logger               *slog.Logger
-	admitPeer            PeerAdmissionFunc
-	onSessionEstablished atomic.Pointer[func(foundation.Hash, bool)]
+	pendingPinholes       map[netip.AddrPort]*vquicPendingPinhole
+	nextProbeWorkNano     atomic.Int64
+	initialAssembler      *dataplanevquic.InitialAssembler
+	replay                *veil.ReplayRing
+	fallback              *dataplanevquic.UDPFallbackProxy
+	reporter              ingress.Reporter
+	metrics               *observability.Registry
+	logger                *slog.Logger
+	admitPeer             PeerAdmissionFunc
+	onSessionEstablished  atomic.Pointer[func(foundation.Hash, bool)]
+	signControl           func([]byte) ([]byte, error)
+	publishPeerTestResult func(context.Context, PeerTestResult)
+	onPeerTestResult      func(PeerTestResult)
+	onPeerTestUnavailable func(context.Context)
+	peerTestPending       atomic.Bool
+	// +checklocks:mu
+	peerTest vquicPeerTestState
 
 	timeout               time.Duration
 	idleTimeout           time.Duration
@@ -779,6 +792,7 @@ type VQUICManager struct {
 	allowPublicNetwork    bool
 	outboundOnly          bool
 	disablePeerTestHelper bool
+	enableStartupPeerTest bool
 	// +checklocks:mu
 	started bool
 	// +checklocks:mu
@@ -859,6 +873,7 @@ func NewVQUICManager(config VQUICManagerConfig) (*VQUICManager, error) {
 		maxPending:            maxPending,
 		outboundOnly:          config.OutboundOnly,
 		disablePeerTestHelper: config.DisablePeerTestHelper || config.OutboundOnly,
+		enableStartupPeerTest: config.EnableStartupPeerTest,
 		done:                  make(chan struct{}),
 		pending:               make(chan struct{}, maxPending),
 		punchPending:          make(chan struct{}, vquicMaxPunchPending),
@@ -870,6 +885,7 @@ func NewVQUICManager(config VQUICManagerConfig) (*VQUICManager, error) {
 		outboundByRemote:      make(map[netip.AddrPort]*vquicOutboundHandshake),
 		inboundBySCID:         make(map[[dataplanevquic.ConnIDLen]byte]*vquicInboundPending),
 		pendingPinholes:       make(map[netip.AddrPort]*vquicPendingPinhole),
+		peerTest:              newVQUICPeerTestState(),
 		initialAssembler:      dataplanevquic.NewInitialAssembler(),
 		replay:                veil.NewReplayRing(),
 		fallback:              dataplanevquic.NewUDPFallbackProxyWithLimiter(vquicFallbackMaxFlows, vquicFallbackIdleTTL, config.FallbackDial, fbLimiter),
@@ -877,6 +893,10 @@ func NewVQUICManager(config VQUICManagerConfig) (*VQUICManager, error) {
 		metrics:               config.Metrics,
 		logger:                config.Logger,
 		admitPeer:             config.AdmitPeer,
+		signControl:           config.SignControl,
+		publishPeerTestResult: config.PublishPeerTestResult,
+		onPeerTestResult:      config.OnPeerTestResult,
+		onPeerTestUnavailable: config.OnPeerTestUnavailable,
 		addressPolicy:         dialAddressPolicyFor(config.RequirePublicPeerAddresses),
 	}
 	copy(m.staticPrivate[:], config.StaticPrivate)
@@ -958,8 +978,14 @@ func (m *VQUICManager) Start(parent context.Context, bindings TransportBindings)
 	m.bindings = bindings
 	m.ctx, m.cancel = context.WithCancel(parent)
 	ctx := m.ctx
-	m.monoNano(bindings.Clock.Now())
+	startNano := m.monoNano(bindings.Clock.Now())
 	m.resetNATStateLocked()
+	if m.enableStartupPeerTest && !m.outboundOnly && HasPublishedVQUICAddress(bindings.LocalInfo.Snapshot()) {
+		m.peerTestPending.Store(true)
+		m.peerTest.armedAtNano = startNano
+		m.peerTest.unavailableFired = false
+		m.recomputeNextProbeWorkLocked()
+	}
 	m.ipv6Available.Store(udpSocketSupportsIPv6(bindings.VQUIC))
 	m.runtimeState.Store(&vquicRuntimeState{
 		bindings:       bindings,
@@ -1097,8 +1123,17 @@ func (m *VQUICManager) Close() error {
 		clear(m.inboundBySCID)
 		m.inboundPendingCount.Store(0)
 		m.clearPendingPinholesLocked()
+		pendingProbes := m.drainPendingProbesLocked()
+		m.peerTestPending.Store(false)
+		m.peerTest.armedAtNano = 0
+		m.peerTest.unavailableFired = false
+		clear(m.peerTest.failedBobs)
+		clear(m.peerTest.rejectedBobs)
+		m.recomputeNextProbeWorkLocked()
 		m.resetNATStateLocked()
 		m.mu.Unlock()
+
+		m.wipeAndUnregisterProbes(pendingProbes)
 
 		if directSock != nil {
 			directSock.setDirectDeliver(nil)
@@ -1267,8 +1302,10 @@ func (m *VQUICManager) ResetSessions() int {
 		}
 	}
 	m.clearPendingPinholesLocked()
+	resetProbes := m.resetPeerTestStateLocked()
 	m.resetNATStateLocked()
 	m.mu.Unlock()
+	m.wipeAndUnregisterProbes(resetProbes)
 	for _, cancel := range cancels {
 		cancel(context.Canceled)
 	}
@@ -1606,15 +1643,21 @@ func (m *VQUICManager) prepareTXACKLocked(
 	return plainBuf[:0], dst, false, len(dst) >= vquicBatchSize
 }
 
-func packVQUICFrameQueue(plain []byte, frames []vquicPendingFrame, head *int, totalBytes *int, packed *int) []byte {
+func packVQUICFrameQueue(plain []byte, frames []vquicPendingFrame, head *int, totalBytes *int, packed *int, hasSingleton *bool) []byte {
 	for *head < len(frames) {
 		f := &frames[*head]
+		if f.singleton && *hasSingleton {
+			break
+		}
 		if *packed > 0 && len(plain)+f.n > vquicTargetPayload {
 			break
 		}
 		if data, ok := f.lease.Bytes(f.n); ok {
 			plain = append(plain, data...)
 			*packed++
+			if f.singleton {
+				*hasSingleton = true
+			}
 		}
 		*totalBytes -= f.n
 		f.release()
@@ -1665,9 +1708,10 @@ func (m *VQUICManager) flushSessionTXLocked(sess *vquicSession, nowNano int64, d
 			break
 		}
 		packed := 0
-		plain = packVQUICFrameQueue(plain, sess.priorityFrames, &sess.priorityHead, &sess.priorityBytes, &packed)
+		hasSingleton := false
+		plain = packVQUICFrameQueue(plain, sess.priorityFrames, &sess.priorityHead, &sess.priorityBytes, &packed, &hasSingleton)
 		if !wanPacing || sess.nextPaceNano <= nowNano+burstAllowanceNano {
-			plain = packVQUICFrameQueue(plain, sess.pendingFrames, &sess.pendingHead, &sess.pendingBytes, &packed)
+			plain = packVQUICFrameQueue(plain, sess.pendingFrames, &sess.pendingHead, &sess.pendingBytes, &packed, &hasSingleton)
 		}
 		maxPlain = max(maxPlain, min(len(plain), len(plainBuf)))
 		if packed == 0 {
@@ -2030,6 +2074,7 @@ func (m *VQUICManager) openOutbound(ctx context.Context, peer foundation.Hash) e
 	if hasObserved && !m.outboundOnly {
 		m.recordObservedAddr(remoteAddr, observedAddr, sessNow, dialResetGen)
 	}
+	m.recordPeerTestOutboundCompleted(peer, sess.peerSupportsPeerTestHelper)
 	m.notifySessionEstablished(peer, false)
 	if m.logger != nil {
 		m.logger.Info("authenticated vquic session established", "transport", "VQUIC", "peer", routerHashDiagnostic(peer), "direction", "outbound", "sni", picked.Host, "group", veil.KeyShareGroupName(negotiatedGroup))
@@ -2841,6 +2886,7 @@ func (m *VQUICManager) handleShortHeader(pkt []byte, remote netip.AddrPort, pars
 	}
 	var sess *vquicSession
 	var outbound *vquicOutboundHandshake
+	var pendingProbe *vquicPendingProbe
 
 	m.mu.RLock()
 	if len(pkt) >= 1+dataplanevquic.ConnIDLen+4+dataplanevquic.HeaderSampleBytes {
@@ -2850,8 +2896,11 @@ func (m *VQUICManager) handleShortHeader(pkt []byte, remote netip.AddrPort, pars
 		if sess == nil {
 			outbound = m.outboundBySCID[dcid]
 		}
+		if sess == nil && outbound == nil {
+			pendingProbe = m.peerTest.pendingProbes[dcid]
+		}
 	}
-	if sess == nil && outbound == nil && remote.IsValid() {
+	if sess == nil && outbound == nil && pendingProbe == nil && remote.IsValid() {
 		normRemote := netip.AddrPortFrom(remote.Addr().Unmap(), remote.Port())
 		sess = m.sessionsByRemote[normRemote]
 		if sess == nil {
@@ -2859,6 +2908,11 @@ func (m *VQUICManager) handleShortHeader(pkt []byte, remote netip.AddrPort, pars
 		}
 	}
 	m.mu.RUnlock()
+
+	if pendingProbe != nil {
+		m.handleInboundPeerTestProbe(pendingProbe, pkt, remote)
+		return
+	}
 
 	if sess == nil {
 		if outbound != nil {
@@ -2976,9 +3030,19 @@ func (m *VQUICManager) processShortHeaderForSession(sess *vquicSession, pkt []by
 	for _, ri := range parsed.RouterInfos {
 		toRI = append(toRI, append([]byte(nil), ri...))
 	}
+	hasPeerTest := parsed.HasPeerTest
+	var ptSubType uint8
+	var ptBody []byte
+	var ptRemote netip.AddrPort
+	if hasPeerTest {
+		ptSubType = parsed.PeerTestSubType
+		ptBody = slices.Clone(parsed.PeerTestBody)
+		ptRemote = sess.remote
+		clear(plain)
+	}
 
 	// 3. Delayed & piggybacked ACK logic (no 1:1 synchronous ACK storm!).
-	ackEliciting := parsed.HasPing || parsed.HasObservedAddr || len(parsed.I2NPSingles) > 0 || len(parsed.I2NPChunks) > 0 || len(parsed.RouterInfos) > 0
+	ackEliciting := parsed.HasPing || parsed.HasObservedAddr || hasPeerTest || len(parsed.I2NPSingles) > 0 || len(parsed.I2NPChunks) > 0 || len(parsed.RouterInfos) > 0
 	if ackEliciting && !parsed.HasClose {
 		if !sess.ackPending {
 			sess.ackPending = true
@@ -2992,8 +3056,8 @@ func (m *VQUICManager) processShortHeaderForSession(sess *vquicSession, pkt []by
 		toSend = m.flushSessionTXLocked(sess, nowNano, toSend)
 	}
 
-	// 5. Emit standalone ACK immediately only on threshold, OOO/gap, Ping, or RouterInfo.
-	immediateACK := sess.ackPending && !parsed.HasClose && (sess.unackedRecvCount >= vquicDelayedACKThreshold || outOfOrder || parsed.HasPing || len(parsed.RouterInfos) > 0)
+	// 5. Emit standalone ACK immediately only on threshold, OOO/gap, Ping, RouterInfo, or PeerTest.
+	immediateACK := sess.ackPending && !parsed.HasClose && (sess.unackedRecvCount >= vquicDelayedACKThreshold || outOfOrder || parsed.HasPing || hasPeerTest || len(parsed.RouterInfos) > 0)
 	if immediateACK && len(sess.ackRanges) > 0 {
 		var ackBuf [dataplanevquic.MaxACKFrameLen]byte
 		ackDelayUs := uint64(max((nowNano-sess.largestRecvAtNano)/1000, 0))
@@ -3027,6 +3091,9 @@ func (m *VQUICManager) processShortHeaderForSession(sess *vquicSession, pkt []by
 			// processing is owned by this same auth worker, deadlocking both.
 			item.lease.ReleaseSensitive()
 		}
+	}
+	if hasPeerTest {
+		m.handlePeerTestFrame(peer, ptRemote, ptSubType, ptBody, toRI)
 	}
 	for _, rawRI := range toRI {
 		m.handleVQUICRouterInfo(peer, rawRI)
@@ -3293,7 +3360,13 @@ func (m *VQUICManager) handleVQUICI2NP(peer foundation.Hash, data []byte) {
 
 func (m *VQUICManager) handleVQUICRouterInfo(peer foundation.Hash, data []byte) {
 	info, err := foundation.NetworkDatabaseParseRouterInfo(data)
-	if err != nil || info.Hash() != peer || !routerInfoMatchesNetwork(info, m.networkID) {
+	if err != nil || !routerInfoMatchesNetwork(info, m.networkID) {
+		return
+	}
+	infoHash := info.Hash()
+	isSelf := infoHash == peer
+	isExpectedCharlie := !isSelf && m.isExpectedPeerTestCharlie(peer, infoHash)
+	if !isSelf && !isExpectedCharlie {
 		return
 	}
 	valid, err := info.Verify()
@@ -3301,6 +3374,9 @@ func (m *VQUICManager) handleVQUICRouterInfo(peer foundation.Hash, data []byte) 
 		return
 	}
 	_ = m.peers.AdmitRouterInfo(info, uint64(m.now().UnixMilli()))
+	if isExpectedCharlie {
+		m.retryDeferredPeerTestProbeForCharlie(peer, infoHash)
+	}
 }
 
 func (m *VQUICManager) maintenanceLoop(ctx context.Context) {
