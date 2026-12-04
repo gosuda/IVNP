@@ -683,6 +683,7 @@ def install(
 
 def uninstall(layout: Layout) -> int:
     run("systemctl", "--user", "disable", "--now", f"{UPDATER_UNIT}.timer", check=False)
+    run("systemctl", "--user", "stop", f"{UPDATER_UNIT}.service", check=False)
     for name in unit_texts(layout):
         (unit_dir() / name).unlink(missing_ok=True)
     run("systemctl", "--user", "daemon-reload", check=False)
