@@ -524,10 +524,21 @@ def unprivileged_port_start() -> int:
     return int(path.read_text(encoding="ascii")) if path.exists() else 1024
 
 
+def require_timer_python() -> None:
+    probe = run(
+        "python3", "-c", "import sys; sys.exit(sys.version_info < (3, 11))", check=False
+    )
+    if probe.returncode != 0:
+        raise RuntimeError(
+            "python3 on PATH is older than 3.11; the update timer runs this script through it"
+        )
+
+
 def preflight(port: int, advertise_host: str | None) -> None:
-    for tool in ("docker", "gh", "systemctl"):
+    for tool in ("docker", "gh", "systemctl", "python3"):
         if shutil.which(tool) is None:
             raise RuntimeError(f"required command not found: {tool}")
+    require_timer_python()
     run("docker", "info")
     if not container_exists(CONTAINER):
         if port < unprivileged_port_start():

@@ -105,6 +105,7 @@ Design points:
 - The updater writes `<dir>/updater/swap-in-progress` before it stops the running container. A run that finds the marker after a crash or reboot restores the previous container. A container that you stopped by hand, without a marker, stays stopped. After a host reboot during a swap, the node stays down until the next timer run (at most 6 hours between runs plus 6 hours of random delay).
 - Back up `<dir>/data/state/router.keys`, `<dir>/data/state/router.state`, and `<dir>/data/ivnp.conf`; they hold the RouterHash identity.
 - The script installs a user unit named `ivnpd-updater`, the same name as the binary updater's system unit. Do not run it on a host that already runs the binary updater: both timers would run, and the host would carry a binary node and a container node on `ivnp_net`.
+- The timer runs the copied script through the `python3` that is on `PATH` when you run `install`. Preflight rejects a `python3` older than 3.11, because the script needs `datetime.UTC` and ISO timestamps that end in `Z`.
 
 ---
 
