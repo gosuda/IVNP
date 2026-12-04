@@ -465,8 +465,8 @@ func (m *NTCP2Manager) EnsureSession(ctx context.Context, peer foundation.Hash) 
 			err = nil
 		}
 		result := err
-		if err != nil {
-			result = errors.Join(ErrNTCP2Peer, err)
+		if err != nil && !errors.Is(err, ErrNTCP2Peer) && !errors.Is(err, ErrNTCP2Session) {
+			result = wrapTransportError(ErrNTCP2Peer, err)
 		}
 		m.mu.Lock()
 		if m.dialing[peer] == pending {
@@ -774,7 +774,7 @@ func (m *NTCP2Manager) openOutbound(ctx context.Context, peer foundation.Hash) e
 	}
 	info, err := m.peers.DialRouterInfo(peer, uint64(bindings.Clock.Now().UnixMilli()))
 	if err != nil {
-		return errors.Join(ErrNTCP2Peer, err)
+		return wrapTransportError(ErrNTCP2Peer, err)
 	}
 	if !routerInfoMatchesNetwork(info, m.networkID) {
 		return ErrNTCP2Peer
@@ -787,7 +787,7 @@ func (m *NTCP2Manager) openOutbound(ctx context.Context, peer foundation.Hash) e
 		remoteAddr := &net.TCPAddr{IP: net.ParseIP(remote.host), Port: int(remote.port)}
 		request := PeerAdmission{Peer: peer, RouterInfo: info, Transport: PeerTransportNTCP2, RemoteAddr: remoteAddr}
 		if admitErr := runPeerAdmission(ctx, m.admitPeer, m.reporter, ingress.BoundaryNTCP2Handshake, request); admitErr != nil {
-			return errors.Join(ErrNTCP2Peer, admitErr)
+			return wrapTransportError(ErrNTCP2Peer, admitErr)
 		}
 	}
 	if m.logger != nil {

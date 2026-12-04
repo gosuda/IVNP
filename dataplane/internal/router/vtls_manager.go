@@ -521,8 +521,8 @@ func (m *VTLSManager) EnsureSession(ctx context.Context, peer foundation.Hash) e
 			err = nil
 		}
 		result := err
-		if err != nil {
-			result = errors.Join(ErrVTLSPeer, err)
+		if err != nil && !errors.Is(err, ErrVTLSPeer) && !errors.Is(err, ErrVTLSSession) {
+			result = wrapTransportError(ErrVTLSPeer, err)
 		}
 		m.mu.Lock()
 		if m.dialing[peer] == pending {
@@ -734,7 +734,7 @@ func (m *VTLSManager) openOutbound(ctx context.Context, peer foundation.Hash) er
 	now := bindings.Clock.Now()
 	info, err := m.peers.DialRouterInfo(peer, uint64(now.UnixMilli()))
 	if err != nil {
-		return errors.Join(ErrVTLSPeer, err)
+		return wrapTransportError(ErrVTLSPeer, err)
 	}
 	if !routerInfoMatchesNetwork(info, m.networkID) {
 		return ErrVTLSPeer
@@ -747,7 +747,7 @@ func (m *VTLSManager) openOutbound(ctx context.Context, peer foundation.Hash) er
 		remoteAddr := &net.TCPAddr{IP: net.ParseIP(remote.host), Port: int(remote.port)}
 		request := PeerAdmission{Peer: peer, RouterInfo: info, Transport: PeerTransportVTLS, RemoteAddr: remoteAddr}
 		if admitErr := runPeerAdmission(ctx, m.admitPeer, m.reporter, ingress.BoundaryVTLSHandshake, request); admitErr != nil {
-			return errors.Join(ErrVTLSPeer, admitErr)
+			return wrapTransportError(ErrVTLSPeer, admitErr)
 		}
 	}
 	localRI, err := m.localRouterInfoBytes(bindings.LocalInfo)
@@ -807,7 +807,7 @@ func (m *VTLSManager) openOutbound(ctx context.Context, peer foundation.Hash) er
 	serverRI, err := foundation.NetworkDatabaseParseRouterInfo(serverRIBytes)
 	if err != nil {
 		_ = session.Close()
-		return errors.Join(ErrVTLSPeer, err)
+		return wrapTransportError(ErrVTLSPeer, err)
 	}
 	valid, err := serverRI.Verify()
 	if err != nil || !valid || serverRI.Hash() != peer || !routerInfoMatchesNetwork(serverRI, m.networkID) || !hasVTLSStatic(serverRI, remote.static[:]) {

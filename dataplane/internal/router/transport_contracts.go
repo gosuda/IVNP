@@ -60,6 +60,39 @@ type PeerAdmission struct {
 // ctx carries the handshake or dial deadline.
 type PeerAdmissionFunc func(context.Context, PeerAdmission) error
 
+// transportClassifiedError attaches a retryable transport category sentinel
+// (such as ErrVQUICPeer, ErrVTLSPeer, or ErrNTCP2Peer) to a single underlying
+// cause without creating a multi-error tree. Callers can inspect both the
+// category sentinel and the underlying cause with errors.Is / errors.As while
+// composite error classifiers still distinguish one classified transport
+// failure from joined independent failures.
+type transportClassifiedError struct {
+	class error
+	cause error
+}
+
+func (e transportClassifiedError) Error() string {
+	return e.class.Error() + ": " + e.cause.Error()
+}
+
+func (e transportClassifiedError) Unwrap() error {
+	return e.cause
+}
+
+func (e transportClassifiedError) Is(target error) bool {
+	return target == e.class
+}
+
+func wrapTransportError(class, cause error) error {
+	if cause == nil {
+		return nil
+	}
+	if class == nil || errors.Is(cause, class) {
+		return cause
+	}
+	return transportClassifiedError{class: class, cause: cause}
+}
+
 // runPeerAdmission invokes fn with panic containment: a panicking callback is
 // reported through reporter and treated as denial. Every denial (callback
 // error or panic) carries ErrPeerDenied so classification and callers can
@@ -70,11 +103,11 @@ func runPeerAdmission(ctx context.Context, fn PeerAdmissionFunc, reporter ingres
 	}
 	defer func() {
 		if recovered := recover(); recovered != nil {
-			err = errors.Join(ingress.Report(recovered, reporter, boundary, request.RemoteAddr), ErrPeerDenied)
+			err = wrapTransportError(ErrPeerDenied, ingress.Report(recovered, reporter, boundary, request.RemoteAddr))
 		}
 	}()
 	if err = fn(ctx, request); err != nil {
-		err = errors.Join(err, ErrPeerDenied)
+		err = wrapTransportError(ErrPeerDenied, err)
 	}
 	return err
 }

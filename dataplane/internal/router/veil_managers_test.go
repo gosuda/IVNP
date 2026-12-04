@@ -1442,3 +1442,296 @@ func TestVQUICManagerNonPQSNIRecordsX25519HandshakeMetric(t *testing.T) {
 		t.Fatalf("mgrB VQUIC metrics = (x25519=%d pq=%d), want (1, 0)", snapB.VQUICHandshakeX25519, snapB.VQUICHandshakeX25519MLKEM768)
 	}
 }
+
+type staleShortHeaderUDPSocket struct {
+	UDPSocket
+	mu                   sync.Mutex
+	injectedPreFinished  int
+	injectedPostFinished int
+}
+
+func (s *staleShortHeaderUDPSocket) WriteToUDPAddrPort(b []byte, addr netip.AddrPort) (int, error) {
+	if len(b) > 0 {
+		if b[0]&0x80 != 0 {
+			if pktType, ver, _, _, ok := dataplanevquic.PeekLongHeader(b); ok && ver == dataplanevquic.QUICVersion1 && pktType == dataplanevquic.PacketTypeInitial {
+				s.mu.Lock()
+				shouldInject := s.injectedPreFinished == 0
+				if shouldInject {
+					s.injectedPreFinished = 4
+				}
+				s.mu.Unlock()
+				if shouldInject {
+					for i := range 4 {
+						stale := make([]byte, 64)
+						stale[0] = 0x41 // Short Header, fixed bit set
+						stale[1] = byte(i + 1)
+						stale[len(stale)-1] = 0xa5
+						_, _ = s.UDPSocket.WriteToUDPAddrPort(stale, addr)
+					}
+				}
+			}
+		} else {
+			s.mu.Lock()
+			shouldInject := s.injectedPostFinished == 0
+			if shouldInject {
+				s.injectedPostFinished = 4
+			}
+			s.mu.Unlock()
+			if shouldInject {
+				for i := range 4 {
+					stale := make([]byte, 64)
+					stale[0] = 0x41 // Short Header, fixed bit set (undecryptable 1-RTT)
+					stale[1] = byte(0x80 + i)
+					stale[len(stale)-1] = 0x5a
+					_, _ = s.UDPSocket.WriteToUDPAddrPort(stale, addr)
+				}
+			}
+		}
+	}
+	return s.UDPSocket.WriteToUDPAddrPort(b, addr)
+}
+
+func TestVQUICZeroCIDIgnoresStaleShortHeaderPacketsDuringHandshake(t *testing.T) {
+	now := time.Now().UTC()
+	const netID uint8 = 77
+	keyA, err := veil.GenerateX25519Key()
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyB, err := veil.GenerateX25519Key()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sockA, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sockA.Close()
+	sockB, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sockB.Close()
+
+	addrA := sockA.LocalAddr().(*net.UDPAddr)
+	addrB := sockB.LocalAddr().(*net.UDPAddr)
+	localA := newVeilTestLocal(t, netID, []transportTestAddress{{
+		Transport: "VQUIC",
+		Cost:      3,
+		Options: []transportTestOption{
+			{Key: "host", Value: "127.0.0.1"},
+			{Key: "port", Value: strconv.Itoa(addrA.Port)},
+			{Key: "pk", Value: foundation.EncodeI2PBase64(keyA.PublicKey().Bytes())},
+			{Key: "sni", Value: "fonts.gstatic.com"},
+			{Key: "v", Value: "1"},
+		},
+	}}, now)
+	localB := newVeilTestLocal(t, netID, []transportTestAddress{{
+		Transport: "VQUIC",
+		Cost:      3,
+		Options: []transportTestOption{
+			{Key: "host", Value: "127.0.0.1"},
+			{Key: "port", Value: strconv.Itoa(addrB.Port)},
+			{Key: "pk", Value: foundation.EncodeI2PBase64(keyB.PublicKey().Bytes())},
+			{Key: "sni", Value: "fonts.gstatic.com"},
+			{Key: "v", Value: "1"},
+		},
+	}}, now)
+
+	peersA := newTransportTestPeers()
+	peersB := newTransportTestPeers()
+	if err := peersA.AdmitRouterInfo(localB.Snapshot(), uint64(now.UnixMilli())); err != nil {
+		t.Fatal(err)
+	}
+	if err := peersB.AdmitRouterInfo(localA.Snapshot(), uint64(now.UnixMilli())); err != nil {
+		t.Fatal(err)
+	}
+
+	mgrA, err := NewVQUICManager(VQUICManagerConfig{
+		Peers:         peersA,
+		StaticPrivate: keyA.Bytes(),
+		NetworkID:     netID,
+		AllowedSNIs:   []string{"fonts.gstatic.com"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgrB, err := NewVQUICManager(VQUICManagerConfig{
+		Peers:         peersB,
+		StaticPrivate: keyB.Bytes(),
+		NetworkID:     netID,
+		AllowedSNIs:   []string{"fonts.gstatic.com"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	staleSockB := &staleShortHeaderUDPSocket{UDPSocket: sockB}
+	if err := mgrA.Start(ctx, TransportBindings{
+		VQUIC:      sockA,
+		LocalInfo:  localA,
+		Clock:      WallClock{},
+		HandleI2NP: func(foundation.I2NPMessage, uint64, bool) error { return nil },
+	}); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = mgrA.Close(); _ = mgrA.Wait() }()
+	if err := mgrB.Start(ctx, TransportBindings{
+		VQUIC:      staleSockB,
+		LocalInfo:  localB,
+		Clock:      WallClock{},
+		HandleI2NP: func(foundation.I2NPMessage, uint64, bool) error { return nil },
+	}); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = mgrB.Close(); _ = mgrB.Wait() }()
+
+	if err := mgrA.EnsureSession(ctx, localB.Hash()); err != nil {
+		t.Fatalf("VQUIC EnsureSession failed when stale 1-RTT Short Header packets arrived: %v", err)
+	}
+	staleSockB.mu.Lock()
+	pre := staleSockB.injectedPreFinished
+	post := staleSockB.injectedPostFinished
+	staleSockB.mu.Unlock()
+	if pre != 4 || post != 4 {
+		t.Fatalf("stale packet injections = (pre=%d post=%d), want (4, 4)", pre, post)
+	}
+}
+
+func TestVQUICEnsureSessionWrapsFailureAsSingleClassifiedError(t *testing.T) {
+	now := time.Now().UTC()
+	const netID uint8 = 77
+	keyA, err := veil.GenerateX25519Key()
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyB, err := veil.GenerateX25519Key()
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrongKeyB, err := veil.GenerateX25519Key()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sockA, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sockA.Close()
+	sockB, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sockB.Close()
+
+	addrA := sockA.LocalAddr().(*net.UDPAddr)
+	addrB := sockB.LocalAddr().(*net.UDPAddr)
+	localA := newVeilTestLocal(t, netID, []transportTestAddress{{
+		Transport: "VQUIC",
+		Cost:      3,
+		Options: []transportTestOption{
+			{Key: "host", Value: "127.0.0.1"},
+			{Key: "port", Value: strconv.Itoa(addrA.Port)},
+			{Key: "pk", Value: foundation.EncodeI2PBase64(keyA.PublicKey().Bytes())},
+			{Key: "sni", Value: "fonts.gstatic.com"},
+			{Key: "v", Value: "1"},
+		},
+	}}, now)
+	localB := newVeilTestLocal(t, netID, []transportTestAddress{{
+		Transport: "VQUIC",
+		Cost:      3,
+		Options: []transportTestOption{
+			{Key: "host", Value: "127.0.0.1"},
+			{Key: "port", Value: strconv.Itoa(addrB.Port)},
+			{Key: "pk", Value: foundation.EncodeI2PBase64(keyB.PublicKey().Bytes())},
+			{Key: "sni", Value: "fonts.gstatic.com"},
+			{Key: "v", Value: "1"},
+		},
+	}}, now)
+	// Give peer A a RouterInfo pointing to addrB with wrongKeyB so handshake authentication fails.
+	staleB := newVeilTestLocal(t, netID, []transportTestAddress{{
+		Transport: "VQUIC",
+		Cost:      3,
+		Options: []transportTestOption{
+			{Key: "host", Value: "127.0.0.1"},
+			{Key: "port", Value: strconv.Itoa(addrB.Port)},
+			{Key: "pk", Value: foundation.EncodeI2PBase64(wrongKeyB.PublicKey().Bytes())},
+			{Key: "sni", Value: "fonts.gstatic.com"},
+			{Key: "v", Value: "1"},
+		},
+	}}, now)
+
+	peersA := newTransportTestPeers()
+	if err := peersA.AdmitRouterInfo(staleB.Snapshot(), uint64(now.UnixMilli())); err != nil {
+		t.Fatal(err)
+	}
+	metricsA := observability.NewRegistry()
+	mgrA, err := NewVQUICManager(VQUICManagerConfig{
+		Peers:            peersA,
+		Metrics:          metricsA,
+		StaticPrivate:    keyA.Bytes(),
+		NetworkID:        netID,
+		AllowedSNIs:      []string{"fonts.gstatic.com"},
+		HandshakeTimeout: 600 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgrB, err := NewVQUICManager(VQUICManagerConfig{
+		Peers:         newTransportTestPeers(),
+		StaticPrivate: keyB.Bytes(),
+		NetworkID:     netID,
+		AllowedSNIs:   []string{"fonts.gstatic.com"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if err := mgrA.Start(ctx, TransportBindings{
+		VQUIC:      sockA,
+		LocalInfo:  localA,
+		Clock:      WallClock{},
+		HandleI2NP: func(foundation.I2NPMessage, uint64, bool) error { return nil },
+	}); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = mgrA.Close(); _ = mgrA.Wait() }()
+	if err := mgrB.Start(ctx, TransportBindings{
+		VQUIC:      sockB,
+		LocalInfo:  localB,
+		Clock:      WallClock{},
+		HandleI2NP: func(foundation.I2NPMessage, uint64, bool) error { return nil },
+	}); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = mgrB.Close(); _ = mgrB.Wait() }()
+
+	hsErr := mgrA.EnsureSession(ctx, staleB.Hash())
+	if hsErr == nil {
+		t.Fatal("expected VQUIC EnsureSession with mismatched server key to fail")
+	}
+	if !errors.Is(hsErr, ErrVQUICPeer) {
+		t.Fatalf("VQUIC EnsureSession err = %v, want errors.Is(_, ErrVQUICPeer)", hsErr)
+	}
+	for cause := hsErr; cause != nil; cause = errors.Unwrap(cause) {
+		if _, multi := cause.(interface{ Unwrap() []error }); multi {
+			t.Fatalf("VQUIC EnsureSession error unexpectedly exposed multi-error chain: %v", hsErr)
+		}
+	}
+	if got := metricsA.Snapshot().Transport.HandshakeFailures; got != 1 {
+		t.Fatalf("HandshakeFailures = %d, want 1", got)
+	}
+
+	wrapped := wrapTransportError(ErrVQUICPeer, dataplanevquic.ErrDecryptFailed)
+	if !errors.Is(wrapped, ErrVQUICPeer) || !errors.Is(wrapped, dataplanevquic.ErrDecryptFailed) {
+		t.Fatalf("wrapTransportError did not preserve class and cause: %v", wrapped)
+	}
+	for cause := wrapped; cause != nil; cause = errors.Unwrap(cause) {
+		if _, multi := cause.(interface{ Unwrap() []error }); multi {
+			t.Fatalf("wrapTransportError unexpectedly exposed multi-error chain: %v", wrapped)
+		}
+	}
+}

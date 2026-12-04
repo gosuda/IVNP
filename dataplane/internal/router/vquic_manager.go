@@ -1316,13 +1316,29 @@ func (m *VQUICManager) EnsureSession(ctx context.Context, peer foundation.Hash) 
 		dialTimeoutCtx, stopTimeout := context.WithTimeout(dialCtx, m.timeout)
 		defer stopTimeout()
 		err := m.openOutbound(dialTimeoutCtx, peer)
+		if m.session(peer) != nil {
+			err = nil
+		}
+		result := err
+		if err != nil && !errors.Is(err, ErrVQUICPeer) && !errors.Is(err, ErrVQUICSession) {
+			result = wrapTransportError(ErrVQUICPeer, err)
+		}
 		m.mu.Lock()
-		pending.err = err
+		pending.err = result
 		if m.dialing[peer] == pending {
 			delete(m.dialing, peer)
 		}
 		close(pending.done)
 		m.mu.Unlock()
+		canceled := errors.Is(context.Cause(dialCtx), context.Canceled) || (dialCtx.Err() == nil && errors.Is(err, context.Canceled))
+		if err != nil && !canceled {
+			if m.metrics != nil {
+				m.metrics.IncTransportHandshakeFailures()
+			}
+			if m.logger != nil {
+				m.logger.Warn("vquic transport handshake failed", "transport", "VQUIC", "peer", routerHashDiagnostic(peer), "error", err)
+			}
+		}
 	}()
 
 	select {
@@ -1816,7 +1832,7 @@ func (m *VQUICManager) openOutbound(ctx context.Context, peer foundation.Hash) e
 	now := bindings.Clock.Now()
 	info, err := m.peers.DialRouterInfo(peer, uint64(now.UnixMilli()))
 	if err != nil {
-		return errors.Join(ErrVQUICPeer, err)
+		return wrapTransportError(ErrVQUICPeer, err)
 	}
 	if !routerInfoMatchesNetwork(info, m.networkID) {
 		return ErrVQUICPeer
@@ -1838,7 +1854,7 @@ func (m *VQUICManager) openOutbound(ctx context.Context, peer foundation.Hash) e
 		udpAddr := net.UDPAddrFromAddrPort(remoteAddr)
 		request := PeerAdmission{Peer: peer, RouterInfo: info, Transport: PeerTransportVQUIC, RemoteAddr: udpAddr}
 		if admitErr := runPeerAdmission(ctx, m.admitPeer, m.reporter, ingress.BoundaryVQUICPacket, request); admitErr != nil {
-			return errors.Join(ErrVQUICPeer, admitErr)
+			return wrapTransportError(ErrVQUICPeer, admitErr)
 		}
 	}
 	localRI, err := m.localRouterInfoBytes(bindings.LocalInfo)
@@ -1891,7 +1907,7 @@ func (m *VQUICManager) openOutbound(ctx context.Context, peer foundation.Hash) e
 		remote:         remoteAddr,
 		zeroSCID:       zeroSCID,
 		serverFlightCh: make(chan []byte, 8),
-		replyCh:        make(chan []byte, 4),
+		replyCh:        make(chan []byte, 16),
 	}
 	m.mu.Lock()
 	if zeroSCID {
@@ -1939,11 +1955,7 @@ func (m *VQUICManager) openOutbound(ctx context.Context, peer foundation.Hash) e
 		}
 	}()
 
-	serverReply, err := m.sendAndAwait(ctx, remoteAddr, clientFin, tracker.replyCh)
-	if err != nil {
-		return err
-	}
-	replyPN, _, replyPlain, err := dataplanevquic.OpenShortHeaderPacketWithDCIDLen(serverReply, clientHS.LocalSCIDLen(), server1RTT, func(bool) *dataplanevquic.PacketCipher { return server1RTT }, 0)
+	replyPN, replyPlain, err := m.awaitServerReply(ctx, remoteAddr, clientFin, tracker.replyCh, clientHS.LocalSCIDLen(), server1RTT)
 	if err != nil {
 		return err
 	}
@@ -1953,7 +1965,7 @@ func (m *VQUICManager) openOutbound(ctx context.Context, peer foundation.Hash) e
 	}
 	serverRI, err := foundation.NetworkDatabaseParseRouterInfo(replyFrames.RouterInfos[0])
 	if err != nil {
-		return errors.Join(ErrVQUICPeer, err)
+		return wrapTransportError(ErrVQUICPeer, err)
 	}
 	valid, err := serverRI.Verify()
 	if err != nil || !valid || serverRI.Hash() != peer || !routerInfoMatchesNetwork(serverRI, m.networkID) || !hasVQUICStatic(serverRI, remoteInfo.static[:]) {
@@ -2048,37 +2060,57 @@ func (m *VQUICManager) recordHandshakeGroup(group uint16) {
 	}
 }
 
-func (m *VQUICManager) sendAndAwait(ctx context.Context, remote netip.AddrPort, datagram []byte, ch <-chan []byte) ([]byte, error) {
-	return m.sendAndAwaitMulti(ctx, remote, [][]byte{datagram}, ch)
-}
-
-func (m *VQUICManager) sendAndAwaitMulti(ctx context.Context, remote netip.AddrPort, datagrams [][]byte, ch <-chan []byte) ([]byte, error) {
-	sendAll := func() error {
-		for _, dg := range datagrams {
-			if err := m.writeUDP(remote, dg); err != nil {
-				return err
-			}
+func (m *VQUICManager) awaitServerReply(
+	ctx context.Context,
+	remote netip.AddrPort,
+	clientFin []byte,
+	ch <-chan []byte,
+	dcidLen int,
+	server1RTT *dataplanevquic.PacketCipher,
+) (replyPN uint64, replyPlain []byte, err error) {
+	// Discard any Short Header packets queued before ClientFinished is sent
+	// (such as stale zero-CID 1-RTT retransmits from a previous session).
+drain:
+	for {
+		select {
+		case <-ch:
+		default:
+			break drain
 		}
-		return nil
 	}
-	if err := sendAll(); err != nil {
-		return nil, err
+	if err := m.writeUDP(remote, clientFin); err != nil {
+		return 0, nil, err
 	}
 	ticker := time.NewTicker(vquicHandshakeRetransmit)
 	defer ticker.Stop()
-	for range 6 {
+	selectCipher := func(bool) *dataplanevquic.PacketCipher { return server1RTT }
+	retransmits := 0
+	recvEvents := 0
+	for retransmits < vquicMaxServerFlightRetransmits && recvEvents < vquicMaxOutboundRecvEvents {
 		select {
 		case resp := <-ch:
-			return resp, nil
+			recvEvents++
+			pn, _, plain, openErr := dataplanevquic.OpenShortHeaderPacketWithDCIDLen(resp, dcidLen, server1RTT, selectCipher, 0)
+			if openErr != nil {
+				// Ignore undecryptable or malformed 1-RTT packets from the peer
+				// address (stale zero-CID retransmits or spoofed UDP datagrams)
+				// and keep waiting for the authenticated server reply.
+				continue
+			}
+			return pn, plain, nil
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			return 0, nil, ctx.Err()
 		case <-ticker.C:
-			if err := sendAll(); err != nil {
-				return nil, err
+			retransmits++
+			if retransmits >= vquicMaxServerFlightRetransmits {
+				return 0, nil, ErrVQUICPeer
+			}
+			if err := m.writeUDP(remote, clientFin); err != nil {
+				return 0, nil, err
 			}
 		}
 	}
-	return nil, ErrVQUICPeer
+	return 0, nil, ErrVQUICPeer
 }
 
 func (s *vquicSession) seedHandshakeRTT(sample time.Duration) {

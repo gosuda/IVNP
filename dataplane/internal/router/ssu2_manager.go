@@ -2609,7 +2609,7 @@ func (m *SSU2Manager) resolveOutbound(peer foundation.Hash) (ssu2PeerAddress, *n
 	}
 	info, err := m.peers.DialRouterInfo(peer, uint64(m.now().UnixMilli()))
 	if err != nil {
-		return ssu2PeerAddress{}, nil, errors.Join(ErrSSU2Peer, err)
+		return ssu2PeerAddress{}, nil, wrapTransportError(ErrSSU2Peer, err)
 	}
 	if !routerInfoMatchesNetwork(info, m.networkID) {
 		return ssu2PeerAddress{}, nil, ErrSSU2Peer
