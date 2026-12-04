@@ -276,14 +276,14 @@ func (s *StreamingTunnelSender) resolveDirectFallbackSnapshot(ctx context.Contex
 		defer clear(set2.Bytes())
 	}
 	now := s.now()
-	key, err := set2.SelectUsableEncryptionKey(now, foundation.CryptoMLKEM768X25519, foundation.CryptoMLKEM1024X25519, foundation.CryptoX25519)
+	key, err := set2.SelectUsableEncryptionKey(now, s.outboundCryptoTypes...)
 	if err != nil {
 		return resolvedLeaseSet2Snapshot{}, false, err
 	}
 	var unboundKeyData [32]byte
 	defer clear(unboundKeyData[:])
 	hasUnboundX25519 := false
-	if key.Type != foundation.CryptoX25519 {
+	if key.Type != foundation.CryptoX25519 && s.allowsOutboundX25519() {
 		if xKey, xErr := set2.SelectEncryptionKey(foundation.CryptoX25519); xErr == nil && len(xKey.Data) == 32 {
 			copy(unboundKeyData[:], xKey.Data)
 			hasUnboundX25519 = true

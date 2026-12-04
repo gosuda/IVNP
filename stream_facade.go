@@ -3,6 +3,7 @@ package ivnp
 import (
 	"cmp"
 	"context"
+	"crypto"
 	"crypto/ed25519"
 	"errors"
 	"io"
@@ -917,6 +918,36 @@ func ParseDestinationPublicKey(encoded []byte) (ed25519.PublicKey, error) {
 // from RemoteDestination.
 func (s StreamInfo) RemoteSigningKey() (ed25519.PublicKey, error) {
 	return ParseDestinationPublicKey(s.RemoteDestination)
+}
+
+// ParseDestinationSigningKey extracts the validated signing public key from an
+// I2P-base64 encoded public destination identity (such as
+// Destination.Destination() or StreamInfo.RemoteDestination). It returns
+// ed25519.PublicKey for Ed25519/Red25519 destinations and *ecdsa.PublicKey for
+// ECDSA P-256/P-384/P-521 destinations.
+func ParseDestinationSigningKey(encoded []byte) (crypto.PublicKey, error) {
+	if len(encoded) == 0 {
+		return nil, ErrUnsupportedIdentity
+	}
+	raw, err := foundation.DecodeI2PBase64(encoded)
+	if err != nil {
+		return nil, errors.Join(ErrUnsupportedIdentity, err)
+	}
+	id, n, err := foundation.ParseIdentity(raw)
+	if err != nil || n != len(raw) {
+		return nil, errors.Join(ErrUnsupportedIdentity, err)
+	}
+	pub, err := foundation.ParseSigningPublicKey(id)
+	if err != nil {
+		return nil, errors.Join(ErrUnsupportedIdentity, err)
+	}
+	return pub, nil
+}
+
+// RemoteSigningPublicKey extracts the authenticated peer's validated signing
+// public key (ed25519.PublicKey or *ecdsa.PublicKey) from RemoteDestination.
+func (s StreamInfo) RemoteSigningPublicKey() (crypto.PublicKey, error) {
+	return ParseDestinationSigningKey(s.RemoteDestination)
 }
 
 // ConnInfo reports IVNP metadata for a stream connection returned by

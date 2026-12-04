@@ -794,13 +794,15 @@ func (s *vquicSession) recomputeNextWorkNanoLocked(idleTimeout, keepalive time.D
 		next = min(next, s.earliestPTONano)
 	}
 	cwndOpen := s.bytesInFlight < s.cwnd || s.bytesInFlight == 0
-	if s.priorityHead < len(s.priorityFrames) && s.inFlightActive < vquicInFlightMaxCap && cwndOpen {
-		next = 0
-	} else if s.pendingHead < len(s.pendingFrames) && s.inFlightActive < vquicInFlightMaxCap && cwndOpen {
-		if s.nextPaceNano > 0 {
-			next = min(next, s.nextPaceNano)
-		} else {
+	if !s.txQueued {
+		if s.priorityHead < len(s.priorityFrames) && s.inFlightActive < vquicInFlightMaxCap && cwndOpen {
 			next = 0
+		} else if s.pendingHead < len(s.pendingFrames) && s.inFlightActive < vquicInFlightMaxCap && cwndOpen {
+			if s.nextPaceNano > 0 {
+				next = min(next, s.nextPaceNano)
+			} else {
+				next = 0
+			}
 		}
 	}
 	if len(s.reassembly) > 0 {
@@ -2151,6 +2153,7 @@ func (m *VQUICManager) scheduleSessionTX(sess *vquicSession) {
 	if rt == nil || rt.egressRing == nil {
 		sess.mu.Lock()
 		sess.txQueued = false
+		sess.recomputeNextWorkNanoLocked(m.idleTimeout, sess.effectiveKeepaliveLocked(m.keepalive))
 		sess.mu.Unlock()
 		return
 	}
@@ -2164,15 +2167,15 @@ func (m *VQUICManager) scheduleSessionTX(sess *vquicSession) {
 	if queued {
 		return
 	}
-	// Fallback inline flush if the dirty-session ring is momentarily saturated.
-	nowNano := m.nowNano()
-	var egressScratch [vquicBatchSize]vquicEgressPacket
+	// Never seal pending TX frames inline outside egressLoop: concurrent sealing
+	// across goroutines can emit higher packet numbers onto the wire ahead of
+	// earlier sealed packets still waiting to be enqueued. Clear txQueued so
+	// maintenanceLoop re-schedules the session onto egressLoop once ring space
+	// frees up.
 	sess.mu.Lock()
 	sess.txQueued = false
-	toSend := m.flushSessionTXLocked(sess, nowNano, egressScratch[:0])
 	sess.recomputeNextWorkNanoLocked(m.idleTimeout, sess.effectiveKeepaliveLocked(m.keepalive))
 	sess.mu.Unlock()
-	m.enqueueEgressBatch(toSend)
 }
 
 func releaseVQUICEgressPackets(pkts []vquicEgressPacket) {
@@ -2674,7 +2677,17 @@ func (m *VQUICManager) installSession(ctx context.Context, sess *vquicSession) b
 			m.metrics.IncTransportConnections()
 			m.recordHandshakeGroup(sess.negotiatedGroup)
 		}
+		var cancelDial context.CancelCauseFunc
+		if sess.inbound && preferInboundSession(m.bindings.LocalInfo, sess.peer) {
+			if pending := m.dialing[sess.peer]; pending != nil {
+				delete(m.dialing, sess.peer)
+				cancelDial = pending.cancel
+			}
+		}
 		m.mu.Unlock()
+		if cancelDial != nil {
+			cancelDial(context.Canceled)
+		}
 		return true
 	}
 	if displaced.inbound == preferInboundSession(m.bindings.LocalInfo, sess.peer) && displaced.inbound != sess.inbound {
@@ -2708,7 +2721,17 @@ func (m *VQUICManager) installSession(ctx context.Context, sess *vquicSession) b
 		m.metrics.SetTransportVQUICSessions(uint64(len(m.sessionsByPeer)))
 		m.recordHandshakeGroup(sess.negotiatedGroup)
 	}
+	var cancelDial context.CancelCauseFunc
+	if sess.inbound && preferInboundSession(m.bindings.LocalInfo, sess.peer) {
+		if pending := m.dialing[sess.peer]; pending != nil {
+			delete(m.dialing, sess.peer)
+			cancelDial = pending.cancel
+		}
+	}
 	m.mu.Unlock()
+	if cancelDial != nil {
+		cancelDial(context.Canceled)
+	}
 	displaced.close()
 	sameZeroRoute := displaced.zeroLocalCID && sess.zeroLocalCID && displaced.zeroCIDRemote == sess.zeroCIDRemote
 	sameCIDRoute := !displaced.zeroLocalCID && !sess.zeroLocalCID && displaced.localCID == sess.localCID
@@ -2861,8 +2884,8 @@ func (m *VQUICManager) flushDirtySessionForEgress(sess *vquicSession, nowNano in
 	sess.mu.Lock()
 	sess.txQueued = false
 	toSend = m.flushSessionTXLocked(sess, nowNano, toSend)
-	// If an inline flush drained pending frames before egressLoop ran, emit any
-	// threshold-due ACK that deferred piggybacking to egressLoop.
+	// If CWND, in-flight cap, or pacing kept flushSessionTXLocked from emitting,
+	// emit any threshold-due ACK that deferred piggybacking to egressLoop.
 	if len(toSend) == before && len(toSend) < vquicBatchSize && sess.unackedRecvCount >= vquicDelayedACKThreshold {
 		toSend = m.appendStandaloneACKLocked(sess, nowNano, toSend)
 	}
@@ -4050,8 +4073,10 @@ func (m *VQUICManager) maintainSession(sess *vquicSession, nowNano int64) {
 		}
 	}
 	toSend, expired := m.processPTORetransmitsLocked(sess, nowNano, toSend)
-	if !expired && sess.hasPendingTXLocked() {
-		toSend = m.flushSessionTXLocked(sess, nowNano, toSend)
+	scheduleTX := false
+	if !expired && !sess.txQueued && sess.canFlushTXNowLocked(nowNano) {
+		sess.txQueued = true
+		scheduleTX = true
 	}
 	effKeepalive := sess.effectiveKeepaliveLocked(m.keepalive)
 	if !expired && effKeepalive > 0 && sess.nextKeepaliveNano > 0 && nowNano >= sess.nextKeepaliveNano {
@@ -4080,6 +4105,9 @@ func (m *VQUICManager) maintainSession(sess *vquicSession, nowNano int64) {
 		return
 	}
 	m.enqueueEgressBatch(toSend)
+	if scheduleTX {
+		m.scheduleSessionTX(sess)
+	}
 }
 
 // +checklocksexclude:m.mu

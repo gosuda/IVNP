@@ -154,7 +154,7 @@ size[2, BE] || (keyLen[1] || key[keyLen] || '=' (0x3d) || valLen[1] || val[valLe
 
 #### `LeaseSet2` Multi-Key Selection (`SelectUsableEncryptionKey`)
 
-A `LeaseSet2` advertises one or more `(CryptoKeyType, KeyData)` pairs. When preparing an outbound garlic session, `SelectUsableEncryptionKey(nowMillis, supported...)` checks that the `LeaseSet2` header and at least one `Lease2` are unexpired at `nowMillis`, skips unsupported remote types (such as `CryptoMLKEM512X25519`), and picks the highest-priority supported encryption key (`CryptoMLKEM768X25519` -> `CryptoMLKEM1024X25519` -> `CryptoX25519`). Unbound one-way datagrams (`ProtocolRaw` / `!repliable`) continue using the remote `CryptoX25519` key when advertised, because unbound sends receive no `NewSessionReply` ciphertext (`ekem1`).
+A `LeaseSet2` advertises one or more `(CryptoKeyType, KeyData)` pairs. When preparing an outbound garlic session, `SelectUsableEncryptionKey(nowMillis, supported...)` checks that the `LeaseSet2` header and at least one `Lease2` are unexpired at `nowMillis`, skips unsupported remote types (such as `CryptoMLKEM512X25519`), and picks the highest-priority supported encryption key in the destination's `OutboundCryptoTypes` order (defaulting to `CryptoMLKEM768X25519` -> `CryptoMLKEM1024X25519` -> `CryptoX25519`, promoting `CryptoMLKEM1024X25519` first when preferred by a mixed policy, or failing closed when a PQ-only policy excludes `CryptoX25519`). Unbound one-way datagrams (`ProtocolRaw` / `!repliable`) continue using the remote `CryptoX25519` key when advertised and permitted by outbound policy, because unbound sends receive no `NewSessionReply` ciphertext (`ekem1`).
 
 #### Offline Signatures (`OfflineSignature`)
 

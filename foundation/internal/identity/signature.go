@@ -1,8 +1,10 @@
 package identity
 
 import (
+	"bytes"
 	"crypto"
 	"crypto/dsa"
+	"crypto/ecdh"
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
@@ -14,6 +16,7 @@ import (
 	"math/big"
 	"sync"
 
+	"filippo.io/edwards25519"
 	"gosuda.org/ivnp/internal/pool"
 )
 
@@ -86,6 +89,59 @@ func VerifySignaturePrefixed(prefix byte, kind SigningKeyType, first, rest, mess
 func (i Identity) Verify(message, signature []byte) (bool, error) {
 	first, rest := i.SigningKeyParts()
 	return VerifySignature(i.SigningKeyType(), first, rest, message, signature)
+}
+
+// ParseSigningPublicKey extracts a validated Go standard-library signing public
+// key (ed25519.PublicKey or *ecdsa.PublicKey) from identity.
+func ParseSigningPublicKey(id Identity) (crypto.PublicKey, error) {
+	first, rest := id.SigningKeyParts()
+	return parseSigningPublicKey(id.SigningKeyType(), first, rest)
+}
+
+func parseSigningPublicKey(kind SigningKeyType, first, rest []byte) (crypto.PublicKey, error) {
+	keyLen, ok := kind.PublicKeyLen()
+	if !ok || len(first)+len(rest) != keyLen {
+		return nil, ErrInvalidIdentity
+	}
+	switch kind {
+	case SigningEdDSASHA512Ed25519, SigningEdDSASHA512Ed25519ph, SigningRedDSASHA512Ed25519:
+		key := make(ed25519.PublicKey, 0, ed25519.PublicKeySize)
+		key = append(key, first...)
+		key = append(key, rest...)
+		pt, err := new(edwards25519.Point).SetBytes(key)
+		if err != nil || !bytes.Equal(pt.Bytes(), key) {
+			return nil, ErrInvalidIdentity
+		}
+		return key, nil
+	case SigningECDSASHA256P256:
+		return parseECDSAPublicKey(elliptic.P256(), ecdh.P256(), first, rest)
+	case SigningECDSASHA384P384:
+		return parseECDSAPublicKey(elliptic.P384(), ecdh.P384(), first, rest)
+	case SigningECDSASHA512P521:
+		return parseECDSAPublicKey(elliptic.P521(), ecdh.P521(), first, rest)
+	default:
+		return nil, ErrUnsupportedSignature
+	}
+}
+
+func parseECDSAPublicKey(curve elliptic.Curve, ecdhCurve ecdh.Curve, first, rest []byte) (*ecdsa.PublicKey, error) {
+	coordLen := (curve.Params().BitSize + 7) / 8
+	keyLen := 2 * coordLen
+	if len(first)+len(rest) != keyLen {
+		return nil, ErrInvalidIdentity
+	}
+	var uncompressed [1 + 132]byte
+	uncompressed[0] = 0x04
+	n := copy(uncompressed[1:], first)
+	copy(uncompressed[1+n:], rest)
+	if _, err := ecdhCurve.NewPublicKey(uncompressed[:1+keyLen]); err != nil {
+		return nil, ErrInvalidIdentity
+	}
+	return &ecdsa.PublicKey{
+		Curve: curve,
+		X:     new(big.Int).SetBytes(uncompressed[1 : 1+coordLen]),
+		Y:     new(big.Int).SetBytes(uncompressed[1+coordLen : 1+keyLen]),
+	}, nil
 }
 
 var ErrMalformedSignature = errors.New("i2p: malformed signature")

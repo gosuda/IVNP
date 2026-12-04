@@ -36,3 +36,25 @@ func x25519Key(r io.Reader) (*ecdh.PrivateKey, error) {
 	defer clear(raw[:])
 	return ecdh.X25519().NewPrivateKey(raw[:])
 }
+
+// p384Key derives a P-384 signing keypair from fixed-size private-scalar reads
+// using crypto/ecdh validation so deterministic-test streams stay synchronized.
+func p384Key(r io.Reader) (pub [ecdsaP384PublicKeySize]byte, priv [ecdsaP384PrivateKeySize]byte, err error) {
+	for {
+		if _, err = io.ReadFull(r, priv[:]); err != nil {
+			clear(priv[:])
+			return pub, priv, err
+		}
+		key, keyErr := ecdh.P384().NewPrivateKey(priv[:])
+		if keyErr != nil {
+			continue
+		}
+		uncompressed := key.PublicKey().Bytes()
+		if len(uncompressed) != 1+ecdsaP384PublicKeySize || uncompressed[0] != 0x04 {
+			clear(priv[:])
+			return pub, priv, ErrInvalidIdentity
+		}
+		copy(pub[:], uncompressed[1:])
+		return pub, priv, nil
+	}
+}

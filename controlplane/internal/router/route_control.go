@@ -58,6 +58,11 @@ type StreamingTunnelSenderConfig struct {
 	OnPreparedRoute       func(remote foundation.Hash, exec *dataplane.RouterPreparedRouteSender)
 	OnOutboundUnreachable func(entry controlplanetunnel.Entry, firstHop foundation.Hash)
 
+	// OutboundCryptoTypes orders the remote LeaseSet2 encryption key types
+	// accepted when initiating outbound garlic sessions. When empty, defaults to
+	// [CryptoMLKEM768X25519, CryptoMLKEM1024X25519, CryptoX25519].
+	OutboundCryptoTypes []foundation.CryptoKeyType
+
 	Owner               foundation.Hash
 	LocalRouter         foundation.Hash
 	PathPolicy          destination.PathPolicy
@@ -104,6 +109,7 @@ type StreamingTunnelSender struct {
 	routePolicy           destination.RoutePolicy
 	onPreparedRoute       func(remote foundation.Hash, exec *dataplane.RouterPreparedRouteSender)
 	onOutboundUnreachable func(entry controlplanetunnel.Entry, firstHop foundation.Hash)
+	outboundCryptoTypes   []foundation.CryptoKeyType
 	metrics               *observability.Registry
 	// +checklocks:remoteMu
 	replyGates map[foundation.Hash]*ratchetReplyGate
@@ -539,12 +545,48 @@ func (s *StreamingTunnelSender) clearFailureMarks(remote foundation.Hash) {
 	}
 }
 
+var defaultOutboundCryptoTypes = [...]foundation.CryptoKeyType{
+	foundation.CryptoMLKEM768X25519,
+	foundation.CryptoMLKEM1024X25519,
+	foundation.CryptoX25519,
+}
+
+func normalizeOutboundCryptoTypes(requested []foundation.CryptoKeyType) ([]foundation.CryptoKeyType, error) {
+	if len(requested) == 0 {
+		return append([]foundation.CryptoKeyType(nil), defaultOutboundCryptoTypes[:]...), nil
+	}
+	if len(requested) > 3 {
+		return nil, dataplane.RouterErrDataPlaneConfig
+	}
+	out := make([]foundation.CryptoKeyType, 0, len(requested))
+	for _, ct := range requested {
+		switch ct {
+		case foundation.CryptoX25519, foundation.CryptoMLKEM768X25519, foundation.CryptoMLKEM1024X25519:
+		default:
+			return nil, dataplane.RouterErrDataPlaneConfig
+		}
+		if slices.Contains(out, ct) {
+			return nil, dataplane.RouterErrDataPlaneConfig
+		}
+		out = append(out, ct)
+	}
+	return out, nil
+}
+
+func (s *StreamingTunnelSender) allowsOutboundX25519() bool {
+	return slices.Contains(s.outboundCryptoTypes, foundation.CryptoX25519)
+}
+
 func NewStreamingTunnelSender(config StreamingTunnelSenderConfig) (*StreamingTunnelSender, error) {
 	missingResolution := config.Database == nil || config.Requests == nil
 	missingTunnels := config.Tunnels == nil || config.Pool == nil
 	invalidBounds := config.PreparationCapacity < 0 || config.WaiterCapacity < 0 || config.PreparationTimeout < 0
 	if missingResolution || missingTunnels || invalidBounds {
 		return nil, dataplane.RouterErrDataPlaneConfig
+	}
+	outboundCryptoTypes, err := normalizeOutboundCryptoTypes(config.OutboundCryptoTypes)
+	if err != nil {
+		return nil, err
 	}
 	policies, err := cloneValidatedRemoteELS(config.RemoteELS)
 	if err != nil {
@@ -582,7 +624,8 @@ func NewStreamingTunnelSender(config StreamingTunnelSenderConfig) (*StreamingTun
 		pathPolicy: config.PathPolicy, directOutbound: config.DirectOutbound, hasSession: config.HasSession, canDialDirect: config.CanDialDirect,
 		onRelayedEstablished: config.OnRelayedEstablished, directByDefault: config.DirectByDefault,
 		networkName: config.NetworkName, profiles: config.Profiles, routePolicy: config.RoutePolicy, onPreparedRoute: config.OnPreparedRoute, onOutboundUnreachable: config.OnOutboundUnreachable,
-		metrics: config.Metrics, pathTelemetry: make(map[failedLeasePath]leaseTelemetry, config.RouteCapacity), telemetryCap: max(config.RouteCapacity*2, 128),
+		outboundCryptoTypes: outboundCryptoTypes,
+		metrics:             config.Metrics, pathTelemetry: make(map[failedLeasePath]leaseTelemetry, config.RouteCapacity), telemetryCap: max(config.RouteCapacity*2, 128),
 		seedRouterInfo: config.SeedRouterInfo, now: config.Now, remoteELS: policies, generation: 1, policyGeneration: 1,
 		localPublication: publication, localPublicationType: publicationType,
 		pending: make(map[routePreparationKey]*routePreparation), pendingCapacity: config.PreparationCapacity,
@@ -1127,14 +1170,14 @@ func (s *StreamingTunnelSender) resolveRoute(ctx context.Context, remote foundat
 		var leaseBuf [16]foundation.NetworkDatabaseLease
 		var ranked2 []foundation.NetworkDatabaseLease
 		if set2 != nil {
-			key, keyErr := set2.SelectUsableEncryptionKey(now, foundation.CryptoMLKEM768X25519, foundation.CryptoMLKEM1024X25519, foundation.CryptoX25519)
+			key, keyErr := set2.SelectUsableEncryptionKey(now, s.outboundCryptoTypes...)
 			if keyErr != nil {
 				return route, keyErr
 			}
 			route.KeyType, route.KeyData = key.Type, append([]byte(nil), key.Data...)
 			clear(route.UnboundKeyData[:])
 			route.HasUnboundX25519 = false
-			if key.Type != foundation.CryptoX25519 {
+			if key.Type != foundation.CryptoX25519 && s.allowsOutboundX25519() {
 				if xKey, xErr := set2.SelectEncryptionKey(foundation.CryptoX25519); xErr == nil && len(xKey.Data) == 32 {
 					copy(route.UnboundKeyData[:], xKey.Data)
 					route.HasUnboundX25519 = true
@@ -1150,6 +1193,9 @@ func (s *StreamingTunnelSender) resolveRoute(ctx context.Context, remote foundat
 				route.Expires = min(route.Expires, encryptedExpires)
 			}
 		} else {
+			if !s.allowsOutboundX25519() {
+				return route, foundation.NetworkDatabaseErrNoSupportedEncryptionKey
+			}
 			clear(route.UnboundKeyData[:])
 			route.HasUnboundX25519 = false
 			route.Legacy = true

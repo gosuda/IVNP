@@ -26,9 +26,23 @@ import (
 type (
 	Hash              = foundation.Hash
 	Identity          = foundation.LocalDestination
+	SigningKeyType    = foundation.SigningKeyType
+	CryptoKeyType     = foundation.CryptoKeyType
 	DestinationPolicy = controlplane.DestinationPolicy
 	DestinationKind   = controlplane.DestinationPolicyKind
 	MetricsSnapshot   = observability.Snapshot
+)
+
+const (
+	// Signing key types supported for local destination identities.
+	SigningECDSASHA384P384     SigningKeyType = foundation.SigningECDSASHA384P384
+	SigningEdDSASHA512Ed25519  SigningKeyType = foundation.SigningEdDSASHA512Ed25519
+	SigningRedDSASHA512Ed25519 SigningKeyType = foundation.SigningRedDSASHA512Ed25519
+
+	// LeaseSet2 E2E encryption key types supported by IVNP destinations.
+	CryptoX25519          CryptoKeyType = foundation.CryptoX25519
+	CryptoMLKEM768X25519  CryptoKeyType = foundation.CryptoMLKEM768X25519
+	CryptoMLKEM1024X25519 CryptoKeyType = foundation.CryptoMLKEM1024X25519
 )
 
 // GenerateIdentity creates a new Ed25519 + X25519 destination identity suitable
@@ -41,6 +55,28 @@ func GenerateIdentity() (*Identity, error) {
 // identity suitable for EncryptedLeaseSet2 services.
 func GenerateEncryptedIdentity() (*Identity, error) {
 	return foundation.GenerateEncryptedLocalDestination()
+}
+
+// GenerateP384Identity creates a new ECDSA P-384 (SigType 2) + X25519/ML-KEM
+// destination identity suitable for public LeaseSet2 services.
+func GenerateP384Identity() (*Identity, error) {
+	return foundation.GenerateP384LocalDestination()
+}
+
+// GenerateIdentityWithSigningType creates a new destination identity using the
+// specified signing algorithm (SigningEdDSASHA512Ed25519,
+// SigningRedDSASHA512Ed25519, or SigningECDSASHA384P384).
+func GenerateIdentityWithSigningType(sigType SigningKeyType) (*Identity, error) {
+	switch sigType {
+	case SigningEdDSASHA512Ed25519:
+		return GenerateIdentity()
+	case SigningRedDSASHA512Ed25519:
+		return GenerateEncryptedIdentity()
+	case SigningECDSASHA384P384:
+		return GenerateP384Identity()
+	default:
+		return nil, ErrUnsupportedIdentity
+	}
 }
 
 // ImportIdentity validates and reconstructs an Identity from serialized private

@@ -1579,3 +1579,147 @@ func TestResolveRoutePrefersMLKEMAndPopulatesUnboundX25519(t *testing.T) {
 		})
 	}
 }
+
+func TestResolveRouteRespectsOutboundCryptoTypesPreferenceAndFailClosed(t *testing.T) {
+	newSenderWithCrypto := func(t *testing.T, outbound []foundation.CryptoKeyType) *StreamingTunnelSender {
+		t.Helper()
+		const now = uint64(1_000)
+		local, err := foundation.GenerateLocalAddress()
+		if err != nil {
+			t.Fatal(err)
+		}
+		database := controlplanenetdb.NewDatabase(local.Hash, controlplanenetdb.DefaultBucketCapacity)
+		storeControlLegacyLeaseSet(t, database, local, foundation.NetworkDatabaseLease{Gateway: foundation.Hash{6}, TunnelID: 7, EndDate: 90_000})
+		wire := new(controlPlaneTunnelSender)
+		runtime := dataplane.TunnelNewRuntime(dataplane.TunnelRuntimeConfig{Sender: wire, Now: func() uint64 { return now }})
+		token, err := runtime.RegisterOutbound(dataplane.TunnelOutboundCircuit{ID: 1, Owner: local.Hash, FirstHop: foundation.Hash{7}, NextTunnelID: 2, ExpiresAt: 100_000})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { runtime.RemoveCircuit(token) })
+		pool := controlplanetunnel.NewOwnedPool(local.Hash, 1)
+		if err := pool.Add(controlplanetunnel.Entry{ID: 1, Owner: local.Hash, Circuit: token, Direction: controlplanetunnel.Outbound, Expires: 100_000}, now); err != nil {
+			t.Fatal(err)
+		}
+		requests, err := controlplanenetdb.NewRequestManager(database, dataPlaneRequestSender{}, dataPlaneReplyRoute{}, controlplanenetdb.RequestManagerConfig{Capacity: 4, TimeoutMillis: 60_000, Now: func() uint64 { return now }})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = requests.Close() })
+		sender, err := NewStreamingTunnelSender(StreamingTunnelSenderConfig{
+			Owner: local.Hash, Database: database, Requests: requests, Pool: pool, Tunnels: runtime,
+			Garlic: dataplane.GarlicNewSessionManager(dataplane.GarlicSessionManagerConfig{}), Now: func() uint64 { return now },
+			OutboundCryptoTypes: outbound,
+		})
+		if err != nil {
+			t.Fatalf("NewStreamingTunnelSender(%v): %v", outbound, err)
+		}
+		t.Cleanup(sender.ReleaseSensitive)
+		return sender
+	}
+
+	storeRemote := func(t *testing.T, sender *StreamingTunnelSender, remoteTypes []foundation.CryptoKeyType) foundation.Hash {
+		t.Helper()
+		remote, err := foundation.GenerateLocalDestination()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer remote.ReleaseSensitive()
+		remoteLS2, err := controlplanenetdb.NewLocalLeaseSet2WithTypes(remote, remoteTypes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := remoteLS2.ReplaceInboundLeases([]foundation.NetworkDatabaseLease{
+			{Gateway: foundation.Hash{9}, TunnelID: 42, EndDate: 100_000},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		raw := make([]byte, foundation.NetworkDatabaseMaxLeaseSetBytes)
+		n, err := remoteLS2.MarshalTo(raw, 1_000, remote.Sign)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := sender.database.HandleDatabaseStore(foundation.I2NPDatabaseStoreMessage{
+			Key: remote.Hash(), Type: foundation.I2NPStoreLeaseSet2, Data: raw[:n],
+		}, false, 1_000); err != nil {
+			t.Fatal(err)
+		}
+		return remote.Hash()
+	}
+
+	t.Run("prefers_mlkem1024_over_mlkem768", func(t *testing.T) {
+		sender := newSenderWithCrypto(t, []foundation.CryptoKeyType{
+			foundation.CryptoMLKEM1024X25519,
+			foundation.CryptoMLKEM768X25519,
+			foundation.CryptoX25519,
+		})
+		remote := storeRemote(t, sender, []foundation.CryptoKeyType{
+			foundation.CryptoMLKEM768X25519,
+			foundation.CryptoMLKEM1024X25519,
+			foundation.CryptoX25519,
+		})
+		route, err := sender.resolveRoute(t.Context(), remote, 0, RemoteELSContext{}, false)
+		if err != nil {
+			t.Fatalf("resolveRoute: %v", err)
+		}
+		if route.KeyType != foundation.CryptoMLKEM1024X25519 || !route.HasUnboundX25519 {
+			t.Fatalf("route = type:%d unbound:%t, want 7/true", route.KeyType, route.HasUnboundX25519)
+		}
+		sender.lifecycleMu.RLock()
+		snap, ok, snapErr := sender.resolveDirectFallbackSnapshot(t.Context(), remote)
+		sender.lifecycleMu.RUnlock()
+		if snapErr != nil || !ok || snap.keyType != foundation.CryptoMLKEM1024X25519 || !snap.hasUnboundX25519 {
+			t.Fatalf("directFallbackSnapshot = ok:%t type:%d unbound:%t err:%v, want true/7/true/nil", ok, snap.keyType, snap.hasUnboundX25519, snapErr)
+		}
+	})
+
+	t.Run("strict_mlkem1024_blocks_unbound_x25519_and_rejects_downgrade", func(t *testing.T) {
+		sender := newSenderWithCrypto(t, []foundation.CryptoKeyType{foundation.CryptoMLKEM1024X25519})
+		remote1024 := storeRemote(t, sender, []foundation.CryptoKeyType{
+			foundation.CryptoMLKEM1024X25519,
+			foundation.CryptoX25519,
+		})
+		route, err := sender.resolveRoute(t.Context(), remote1024, 0, RemoteELSContext{}, false)
+		if err != nil {
+			t.Fatalf("resolveRoute(1024): %v", err)
+		}
+		if route.KeyType != foundation.CryptoMLKEM1024X25519 || route.HasUnboundX25519 {
+			t.Fatalf("strict 1024 route = type:%d unbound:%t, want 7/false", route.KeyType, route.HasUnboundX25519)
+		}
+		sender.lifecycleMu.RLock()
+		snap, ok, snapErr := sender.resolveDirectFallbackSnapshot(t.Context(), remote1024)
+		sender.lifecycleMu.RUnlock()
+		if snapErr != nil || !ok || snap.keyType != foundation.CryptoMLKEM1024X25519 || snap.hasUnboundX25519 {
+			t.Fatalf("strict directFallbackSnapshot = ok:%t type:%d unbound:%t err:%v, want true/7/false/nil", ok, snap.keyType, snap.hasUnboundX25519, snapErr)
+		}
+
+		remote768 := storeRemote(t, sender, []foundation.CryptoKeyType{
+			foundation.CryptoMLKEM768X25519,
+			foundation.CryptoX25519,
+		})
+		if _, err := sender.resolveRoute(t.Context(), remote768, 0, RemoteELSContext{}, false); !errors.Is(err, foundation.NetworkDatabaseErrNoSupportedEncryptionKey) {
+			t.Fatalf("strict 1024 against 768/x25519 peer err = %v, want ErrNoSupportedEncryptionKey", err)
+		}
+
+		legacyRemote, err := foundation.GenerateLocalAddress()
+		if err != nil {
+			t.Fatal(err)
+		}
+		storeControlLegacyLeaseSet(t, sender.database, legacyRemote, foundation.NetworkDatabaseLease{Gateway: foundation.Hash{9}, TunnelID: 43, EndDate: 100_000})
+		if _, err := sender.resolveRoute(t.Context(), legacyRemote.Hash, 0, RemoteELSContext{}, false); !errors.Is(err, foundation.NetworkDatabaseErrNoSupportedEncryptionKey) {
+			t.Fatalf("strict 1024 against legacy ElGamal LS1 err = %v, want ErrNoSupportedEncryptionKey", err)
+		}
+	})
+
+	t.Run("rejects_invalid_outbound_crypto_types", func(t *testing.T) {
+		for _, bad := range [][]foundation.CryptoKeyType{
+			{foundation.CryptoMLKEM512X25519},
+			{foundation.CryptoX25519, foundation.CryptoX25519},
+			{foundation.CryptoMLKEM1024X25519, foundation.CryptoMLKEM768X25519, foundation.CryptoX25519, foundation.CryptoX25519},
+		} {
+			if _, err := normalizeOutboundCryptoTypes(bad); !errors.Is(err, dataplane.RouterErrDataPlaneConfig) {
+				t.Fatalf("normalizeOutboundCryptoTypes(%v) = %v, want RouterErrDataPlaneConfig", bad, err)
+			}
+		}
+	})
+}

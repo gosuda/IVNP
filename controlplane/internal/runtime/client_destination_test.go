@@ -635,3 +635,32 @@ func TestRouterLeaseSetEncTypesInheritanceOverrideAndIsolation(t *testing.T) {
 		t.Fatalf("override {7,4} RatchetManager rejected ML-KEM-1024 NewSession: %v", err)
 	}
 }
+
+func TestDeriveOutboundCryptoTypes(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		in   []foundation.CryptoKeyType
+		want []foundation.CryptoKeyType
+	}{
+		{name: "unset_default", in: nil, want: nil},
+		{name: "x25519_sam_keeps_pq_outbound", in: []foundation.CryptoKeyType{foundation.CryptoX25519}, want: []foundation.CryptoKeyType{foundation.CryptoMLKEM768X25519, foundation.CryptoMLKEM1024X25519, foundation.CryptoX25519}},
+		{name: "default_6_4_keeps_pq_order", in: []foundation.CryptoKeyType{foundation.CryptoMLKEM768X25519, foundation.CryptoX25519}, want: []foundation.CryptoKeyType{foundation.CryptoMLKEM768X25519, foundation.CryptoMLKEM1024X25519, foundation.CryptoX25519}},
+		{name: "7_4_promotes_1024_without_dropping_768", in: []foundation.CryptoKeyType{foundation.CryptoMLKEM1024X25519, foundation.CryptoX25519}, want: []foundation.CryptoKeyType{foundation.CryptoMLKEM1024X25519, foundation.CryptoMLKEM768X25519, foundation.CryptoX25519}},
+		{name: "7_6_4_promotes_1024", in: []foundation.CryptoKeyType{foundation.CryptoMLKEM1024X25519, foundation.CryptoMLKEM768X25519, foundation.CryptoX25519}, want: []foundation.CryptoKeyType{foundation.CryptoMLKEM1024X25519, foundation.CryptoMLKEM768X25519, foundation.CryptoX25519}},
+		{name: "6_7_4_keeps_768_first", in: []foundation.CryptoKeyType{foundation.CryptoMLKEM768X25519, foundation.CryptoMLKEM1024X25519, foundation.CryptoX25519}, want: []foundation.CryptoKeyType{foundation.CryptoMLKEM768X25519, foundation.CryptoMLKEM1024X25519, foundation.CryptoX25519}},
+		{name: "strict_1024_only_fail_closed", in: []foundation.CryptoKeyType{foundation.CryptoMLKEM1024X25519}, want: []foundation.CryptoKeyType{foundation.CryptoMLKEM1024X25519}},
+		{name: "strict_pq_only_7_6", in: []foundation.CryptoKeyType{foundation.CryptoMLKEM1024X25519, foundation.CryptoMLKEM768X25519}, want: []foundation.CryptoKeyType{foundation.CryptoMLKEM1024X25519, foundation.CryptoMLKEM768X25519}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := deriveOutboundCryptoTypes(tc.in)
+			if len(got) != len(tc.want) {
+				t.Fatalf("deriveOutboundCryptoTypes(%v) = %v, want %v", tc.in, got, tc.want)
+			}
+			for i := range got {
+				if got[i] != tc.want[i] {
+					t.Fatalf("deriveOutboundCryptoTypes(%v) = %v, want %v", tc.in, got, tc.want)
+				}
+			}
+		})
+	}
+}

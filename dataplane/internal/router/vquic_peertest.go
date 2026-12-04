@@ -814,8 +814,6 @@ func (m *VQUICManager) sendPeerTestFrameWithOptionalRI(sess *vquicSession, subTy
 	}
 
 	nowNano := m.nowNano()
-	var egressScratch [4]vquicEgressPacket
-	toSend := egressScratch[:0]
 
 	addFrames := 1
 	addBytes := frameLen
@@ -840,11 +838,17 @@ func (m *VQUICManager) sendPeerTestFrameWithOptionalRI(sess *vquicSession, subTy
 		sess.priorityFrames = append(sess.priorityFrames, vquicPendingFrame{lease: riLease, n: riFrameLen})
 		sess.priorityBytes += riFrameLen
 	}
-	toSend = m.flushSessionTXLocked(sess, nowNano, toSend)
+	scheduleTX := false
+	if !sess.txQueued && sess.canFlushTXNowLocked(nowNano) {
+		sess.txQueued = true
+		scheduleTX = true
+	}
 	sess.recomputeNextWorkNanoLocked(m.idleTimeout, sess.effectiveKeepaliveLocked(m.keepalive))
 	sess.mu.Unlock()
 
-	m.enqueueEgressBatch(toSend)
+	if scheduleTX {
+		m.scheduleSessionTX(sess)
+	}
 	return nil
 }
 
