@@ -394,7 +394,8 @@ func (m *VQUICManager) resetNATStateLocked() {
 	}
 }
 
-// ResetNATState clears passive NAT observations (e.g., on network handover).
+// ResetNATState clears passive NAT observations and in-flight Peer Test state
+// (e.g., on network handover).
 //
 // +checklocksexclude:m.mu
 func (m *VQUICManager) ResetNATState() {
@@ -403,7 +404,9 @@ func (m *VQUICManager) ResetNATState() {
 	}
 	m.mu.Lock()
 	m.resetNATStateLocked()
+	probes := m.resetPeerTestStateLocked()
 	m.mu.Unlock()
+	m.wipeAndUnregisterProbes(probes)
 }
 
 // +checklocksexclude:m.mu

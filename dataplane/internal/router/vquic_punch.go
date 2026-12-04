@@ -213,6 +213,20 @@ func (m *VQUICManager) recomputeNextProbeWorkLocked() {
 			next = entry.sendAtNano
 		}
 	}
+	for _, probe := range m.peerTest.pendingProbes {
+		if probe == nil {
+			continue
+		}
+		if next == 0 || probe.expiresAtNano < next {
+			next = probe.expiresAtNano
+		}
+	}
+	if m.peerTestPending.Load() && !m.peerTest.unavailableFired && !m.peerTest.rolloutEvaluated && m.peerTest.armedAtNano > 0 {
+		fallbackAt := m.peerTest.armedAtNano + int64(vquicPeerTestRolloutFallback)
+		if next == 0 || fallbackAt < next {
+			next = fallbackAt
+		}
+	}
 	m.nextProbeWorkNano.Store(next)
 }
 
@@ -241,6 +255,7 @@ func (m *VQUICManager) processPendingProbeWork(nowNano int64) {
 		_ = m.writeUDP(due[i].remote, due[i].pkt)
 		clear(due[i].pkt)
 	}
+	m.processPendingPeerTestWork(nowNano)
 }
 
 // HasFreshSession reports whether an active, non-closed VQUIC session to peer
@@ -571,6 +586,7 @@ func (m *VQUICManager) openPunchedOutbound(ctx context.Context, req VQUICPunchDi
 	if reply.hasObserved && !m.outboundOnly {
 		m.recordObservedAddr(remoteAddr, reply.observedAddr, sessNow, dialResetGen)
 	}
+	m.recordPeerTestOutboundCompleted(req.Peer, sess.peerSupportsPeerTestHelper)
 	m.notifySessionEstablished(req.Peer, false)
 	if m.logger != nil {
 		m.logger.Info("authenticated punched vquic session established", "transport", "VQUIC", "peer", routerHashDiagnostic(req.Peer), "remote", remoteAddr.String(), "sni", picked.Host, "group", veil.KeyShareGroupName(negotiatedGroup))

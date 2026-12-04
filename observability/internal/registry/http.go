@@ -330,6 +330,9 @@ const (
 	promTransportVQUICDirectPunchFailures
 	promTransportVQUICDirectPunchDurationSamples
 	promTransportVQUICDirectPunchDurationMicrosEWMA
+	promTransportVQUICPeerTestOK
+	promTransportVQUICPeerTestFirewalled
+	promTransportVQUICPeerTestRejected
 	promTransportRaceAttempts
 	promTransportSSU2RaceWins
 	promTransportNTCP2RaceWins
@@ -468,6 +471,9 @@ var prometheusMetricDefs = [promMetricCount]prometheusMetricDef{
 	promTransportVQUICDirectPunchFailures:           {"ivnp_vquic_direct_punch_failures_total", "Coordinated VQUIC direct hole-punch attempts failed or timed out.", "counter"},
 	promTransportVQUICDirectPunchDurationSamples:    {"ivnp_vquic_direct_punch_duration_samples_total", "Successful VQUIC direct hole-punch duration samples recorded.", "counter"},
 	promTransportVQUICDirectPunchDurationMicrosEWMA: {"ivnp_vquic_direct_punch_duration_micros_ewma", "EWMA duration of successful VQUIC direct hole-punch upgrades in microseconds.", "gauge"},
+	promTransportVQUICPeerTestOK:                    {"ivnp_vquic_peertest_ok_total", "VQUIC Peer Tests reachable.", "counter"},
+	promTransportVQUICPeerTestFirewalled:            {"ivnp_vquic_peertest_firewalled_total", "VQUIC Peer Tests firewalled.", "counter"},
+	promTransportVQUICPeerTestRejected:              {"ivnp_vquic_peertest_rejected_total", "VQUIC Peer Tests rejected.", "counter"},
 	promTransportRaceAttempts:                       {"ivnp_transport_race_attempts_total", "Concurrent direct NTCP2 and SSU2 dial races.", "counter"},
 	promTransportSSU2RaceWins:                       {"ivnp_transport_ssu2_race_wins_total", "Dial races retained as SSU2.", "counter"},
 	promTransportNTCP2RaceWins:                      {"ivnp_transport_ntcp2_race_wins_total", "Dial races retained as NTCP2.", "counter"},
@@ -615,6 +621,9 @@ func appendPrometheusText(output []byte, snapshot Snapshot) []byte {
 		promTransportVQUICDirectPunchFailures:           snapshot.Transport.VQUICDirectPunchFailures,
 		promTransportVQUICDirectPunchDurationSamples:    snapshot.Transport.VQUICDirectPunchDurationSamples,
 		promTransportVQUICDirectPunchDurationMicrosEWMA: snapshot.Transport.VQUICDirectPunchDurationMicrosEWMA,
+		promTransportVQUICPeerTestOK:                    snapshot.Transport.VQUICPeerTestOK,
+		promTransportVQUICPeerTestFirewalled:            snapshot.Transport.VQUICPeerTestFirewalled,
+		promTransportVQUICPeerTestRejected:              snapshot.Transport.VQUICPeerTestRejected,
 		promTransportRaceAttempts:                       snapshot.Transport.RaceAttempts,
 		promTransportSSU2RaceWins:                       snapshot.Transport.SSU2RaceWins,
 		promTransportNTCP2RaceWins:                      snapshot.Transport.NTCP2RaceWins,

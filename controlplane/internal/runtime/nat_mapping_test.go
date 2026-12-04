@@ -12,6 +12,7 @@ import (
 	"net/netip"
 	"net/url"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -1553,7 +1554,7 @@ func TestAutoNATReachabilityWhenSSU2PeerTestUnavailable(t *testing.T) {
 		}
 	})
 
-	t.Run("veil-first ivnp_net converges to reachable and still preserves peer-test firewalled", func(t *testing.T) {
+	t.Run("veil-first ivnp_net defers reachability to VQUIC peer test and preserves verdict", func(t *testing.T) {
 		identity, err := foundation.GenerateLocalRouterAddress()
 		if err != nil {
 			t.Fatal(err)
@@ -1588,6 +1589,8 @@ func TestAutoNATReachabilityWhenSSU2PeerTestUnavailable(t *testing.T) {
 			netip.MustParseAddrPort("10.2.0.1:5351"), "", local, discardNATLogger(),
 		).(*natMappingPublisher)
 		t.Cleanup(func() { _ = pub.Close() })
+		var vquicReadyCalls atomic.Int32
+		pub.onVQUICMappingReady = func() { vquicReadyCalls.Add(1) }
 		pub.route = func(context.Context, string, uint16) (netip.Addr, error) { return netip.MustParseAddr("10.2.0.2"), nil }
 		pub.newNATPMP = func(netip.AddrPort) natPMPClient {
 			return &fakeNATPMPClient{gateway: netip.MustParseAddr("10.2.0.1"), public: netip.MustParseAddr("198.51.100.64"), external: 41004, lifetime: time.Minute}
@@ -1613,13 +1616,25 @@ func TestAutoNATReachabilityWhenSSU2PeerTestUnavailable(t *testing.T) {
 		if err := local.Publish(ctx); err != nil {
 			t.Fatal(err)
 		}
+		// Active VQUIC mapping holds Unknown until 3-party VQUIC Peer Test verifies reachability.
+		if got := local.Reachability(); got != router.ReachabilityUnknown {
+			t.Fatalf("initial Veil+VQUIC AutoNAT Reachability = %v, want ReachabilityUnknown", got)
+		}
+		if foundation.NetworkDatabaseIsFloodfill(local.Snapshot()) {
+			t.Fatal("unverified Veil+VQUIC AutoNAT router advertised floodfill before Peer Test")
+		}
+		// Peer Test OK promotes to Reachable and enables floodfill.
+		if err := router.PublishPeerTestResult(ctx, local, dataplane.RouterPeerTestResult{Outcome: dataplane.RouterPeerTestOK}); err != nil {
+			t.Fatal(err)
+		}
 		if got := local.Reachability(); got != router.ReachabilityReachable {
-			t.Fatalf("Veil+SSU2 AutoNAT Reachability = %v, want ReachabilityReachable", got)
+			t.Fatalf("Veil+VQUIC Reachability after Peer Test OK = %v, want ReachabilityReachable", got)
 		}
 		if !foundation.NetworkDatabaseIsFloodfill(local.Snapshot()) {
-			t.Fatal("Veil+SSU2 AutoNAT floodfill did not advertise floodfill")
+			t.Fatal("Veil+VQUIC AutoNAT floodfill did not advertise floodfill after Peer Test OK")
 		}
-		// If SSU2 Peer Test later reports Firewalled, subsequent NAT refresh must NOT clobber it.
+		// If Peer Test later reports Firewalled, subsequent NAT refreshes must NOT clobber it,
+		// while a VQUIC mapping endpoint change fires onVQUICMappingReady.
 		if err := router.PublishPeerTestResult(ctx, local, dataplane.RouterPeerTestResult{Outcome: dataplane.RouterPeerTestFirewalled}); err != nil {
 			t.Fatal(err)
 		}
@@ -1627,7 +1642,107 @@ func TestAutoNATReachabilityWhenSSU2PeerTestUnavailable(t *testing.T) {
 			spec: natMappingSpec{addressIndex: 2, transport: "VTLS"}, public: netip.MustParseAddr("198.51.100.65"), externalPort: 41005,
 		})
 		if got := local.Reachability(); got != router.ReachabilityFirewalled {
-			t.Fatalf("Veil+SSU2 Reachability after Peer Test Firewalled + NAT refresh = %v, want ReachabilityFirewalled", got)
+			t.Fatalf("Veil+VQUIC Reachability after Peer Test Firewalled + VTLS refresh = %v, want ReachabilityFirewalled", got)
+		}
+		pub.setActive(ctx, &activeNATMapping{
+			spec: natMappingSpec{addressIndex: 3, transport: "VQUIC"}, public: netip.MustParseAddr("198.51.100.65"), externalPort: 41006,
+		})
+		if got := local.Reachability(); got != router.ReachabilityFirewalled {
+			t.Fatalf("Veil+VQUIC Reachability after VQUIC refresh = %v, want ReachabilityFirewalled", got)
+		}
+		if vquicReadyCalls.Load() != 1 {
+			t.Fatalf("onVQUICMappingReady calls = %d, want 1", vquicReadyCalls.Load())
+		}
+
+		// Clearing VQUIC mapping fires onVQUICMappingCleared and blocks stale PeerTestOK promotion.
+		var vquicClearedCalls atomic.Int32
+		pub.onVQUICMappingCleared = func() { vquicClearedCalls.Add(1) }
+		pub.mu.Lock()
+		vquicActive := pub.activeAtLocked(3)
+		pub.mu.Unlock()
+		pub.clearActive(ctx, 3, vquicActive)
+		if vquicClearedCalls.Load() != 1 {
+			t.Fatalf("onVQUICMappingCleared calls = %d, want 1", vquicClearedCalls.Load())
+		}
+		if err := pub.PublishVQUICPeerTestResult(ctx, dataplane.RouterPeerTestResult{Outcome: dataplane.RouterPeerTestOK}); err != nil {
+			t.Fatal(err)
+		}
+		if got := local.Reachability(); got != router.ReachabilityFirewalled {
+			t.Fatalf("stale PeerTestOK promoted cleared VQUIC mapping: got %v, want ReachabilityFirewalled", got)
+		}
+
+		// Explicit endpoint overrides protect Reachable from later PeerTestFirewalled verdicts.
+		if _, err := pub.SetEndpointOverrides(ctx, map[string]netip.AddrPort{
+			"VQUIC": netip.MustParseAddrPort("198.51.100.70:443"),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if !pub.HasExplicitEndpoint() {
+			t.Fatal("HasExplicitEndpoint() = false after SetEndpointOverrides")
+		}
+		if err := pub.PublishVQUICPeerTestResult(ctx, dataplane.RouterPeerTestResult{Outcome: dataplane.RouterPeerTestFirewalled}); err != nil {
+			t.Fatal(err)
+		}
+		if got := local.Reachability(); got != router.ReachabilityReachable {
+			t.Fatalf("PeerTestFirewalled downgraded explicit endpoint override: got %v, want ReachabilityReachable", got)
+		}
+	})
+
+	t.Run("veil-first VTLS-only with outbound-only VQUIC converges to reachable", func(t *testing.T) {
+		identity, err := foundation.GenerateLocalRouterAddress()
+		if err != nil {
+			t.Fatal(err)
+		}
+		local, err := router.NewLocalRouterInfo(router.LocalRouterInfoConfig{
+			NetworkID: 105, Local: identity, RouterVersion: "veil-vtls-only-test", Floodfill: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(local.ReleaseSensitive)
+		base := staticAddressPublisher{
+			{Transport: "VTLS", Options: []router.MappingOption{{Key: "caps", Value: "4"}}},
+		}
+		if err := local.ReplaceAddresses(base); err != nil {
+			t.Fatal(err)
+		}
+		if err := local.Publish(ctx); err != nil {
+			t.Fatal(err)
+		}
+		pub := newNATMappingPublisherAll(
+			base,
+			configTransports{
+				vtls:  autoTransportConfig{enabled: true, automatic: true},
+				vquic: autoTransportConfig{enabled: true, outboundOnly: true},
+			},
+			netip.MustParseAddrPort("10.2.0.1:5351"), "", local, discardNATLogger(),
+		).(*natMappingPublisher)
+		t.Cleanup(func() { _ = pub.Close() })
+		pub.route = func(context.Context, string, uint16) (netip.Addr, error) { return netip.MustParseAddr("10.2.0.2"), nil }
+		pub.newNATPMP = func(netip.AddrPort) natPMPClient {
+			return &fakeNATPMPClient{gateway: netip.MustParseAddr("10.2.0.1"), public: netip.MustParseAddr("198.51.100.66"), external: 41007, lifetime: time.Minute}
+		}
+		sim := newSimSocketRuntime(t)
+		tcpSock, err := sim.ListenStream(ctx, dataplane.RouterEndpoint{Network: "tcp4", Address: "0.0.0.0:0"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tcpSock.Close()
+		addrs, err := pub.AddressesForAllSockets(ctx, nil, tcpSock, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := local.ReplaceAddresses(addrs); err != nil {
+			t.Fatal(err)
+		}
+		if err := local.Publish(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if got := local.Reachability(); got != router.ReachabilityReachable {
+			t.Fatalf("VTLS-only Veil AutoNAT Reachability = %v, want ReachabilityReachable", got)
+		}
+		if !foundation.NetworkDatabaseIsFloodfill(local.Snapshot()) {
+			t.Fatal("VTLS-only Veil AutoNAT floodfill did not advertise floodfill")
 		}
 	})
 }

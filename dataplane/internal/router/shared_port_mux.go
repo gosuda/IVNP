@@ -1174,6 +1174,29 @@ func (b *sharedUDPBinding) registerVQUICCID(cid [dataplanevquic.ConnIDLen]byte, 
 	shard.entries[cid] = entry
 }
 
+func (b *sharedUDPBinding) registerVQUICCIDUnique(cid [dataplanevquic.ConnIDLen]byte, route *sharedUDPSocket) bool {
+	if b == nil || route == nil || b.closedFlag.Load() || route.closedFlag.Load() {
+		return false
+	}
+	nowNano := b.nowMonoNano()
+	shard := &b.vquicShards[cid[0]&(sharedUDPCIDShards-1)]
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
+	if b.closedFlag.Load() || route.closedFlag.Load() {
+		return false
+	}
+	if _, exists := shard.entries[cid]; exists {
+		return false
+	}
+	if len(shard.entries) >= sharedUDPMaxCIDPerShard {
+		shard.evictForInsertLocked(nowNano)
+	}
+	entry := &vquicCIDEntry{route: route}
+	entry.lastUsed.Store(nowNano)
+	shard.entries[cid] = entry
+	return true
+}
+
 func (b *sharedUDPBinding) unregisterVQUICCID(cid [dataplanevquic.ConnIDLen]byte, route *sharedUDPSocket) {
 	if b == nil {
 		return
@@ -1621,6 +1644,10 @@ type vquicFallbackFlowRegistrar interface {
 	setFallbackFlowChecker(fn func(remote netip.AddrPort) bool)
 }
 
+type vquicCIDRegistrar interface {
+	RegisterVQUICCID(cid [dataplanevquic.ConnIDLen]byte) bool
+}
+
 type vquicCIDUnregisterer interface {
 	UnregisterVQUICCID(cid [dataplanevquic.ConnIDLen]byte)
 }
@@ -1675,6 +1702,17 @@ func (s *sharedUDPSocket) setFallbackFlowChecker(fn func(remote netip.AddrPort) 
 		s.fallbackFlowChecker.Store(nil)
 	}
 }
+
+// RegisterVQUICCID claims an 8-byte VQUIC Destination Connection ID on this
+// shared UDP binding without overwriting an existing claimed CID.
+func (s *sharedUDPSocket) RegisterVQUICCID(cid [dataplanevquic.ConnIDLen]byte) bool {
+	if s == nil || s.binding == nil {
+		return false
+	}
+	return s.binding.registerVQUICCIDUnique(cid, s)
+}
+
+var _ vquicCIDRegistrar = (*sharedUDPSocket)(nil)
 
 // UnregisterVQUICCID removes cid from this socket's shared UDP binding.
 func (s *sharedUDPSocket) UnregisterVQUICCID(cid [dataplanevquic.ConnIDLen]byte) {

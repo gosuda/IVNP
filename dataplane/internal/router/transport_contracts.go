@@ -159,7 +159,11 @@ type TransportBindings struct {
 	// DialStream creates outbound stream connections for transports that dial
 	// (NTCP2). Router wires it to its SocketRuntime so simulated socket
 	// runtimes observe dials; nil falls back to a zero net.Dialer.
-	DialStream     func(context.Context, Endpoint) (net.Conn, error)
+	DialStream func(context.Context, Endpoint) (net.Conn, error)
+	// ListenUDP opens an ephemeral UDP socket via the router's SocketRuntime
+	// (used by VQUIC Peer Test Charlie helpers to emit out-of-session probes
+	// from a distinct source port). Nil falls back to the primary VQUIC socket.
+	ListenUDP      func(context.Context, Endpoint) (UDPSocket, error)
 	LocalInfo      TransportLocalInfo
 	HandleI2NP     func(foundation.I2NPMessage, uint64, bool) error
 	HandleI2NPFrom func(foundation.Hash, foundation.I2NPMessage, uint64, bool) error

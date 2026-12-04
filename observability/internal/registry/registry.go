@@ -101,6 +101,7 @@ type transportMetrics struct {
 	vquicNATMappingKind, vquicObservedAddrRecorded                              atomic.Uint64
 	vquicDirectPunchAttempts, vquicDirectPunchSuccess, vquicDirectPunchFailures atomic.Uint64
 	vquicDirectPunchDurationSamples, vquicDirectPunchDurationMicrosEWMA         atomic.Uint64
+	vquicPeerTestOK, vquicPeerTestFirewalled, vquicPeerTestRejected             atomic.Uint64
 	raceAttempts, ssu2RaceWins, ntcp2RaceWins, sessionReuses, ssu2Promotions    atomic.Uint64
 	_                                                                           parallelism.CacheLinePad
 	receivedBytes                                                               atomic.Uint64
@@ -193,6 +194,7 @@ type TransportSnapshot struct {
 	VQUICNATMappingKind, VQUICObservedAddrRecorded                                     uint64
 	VQUICDirectPunchAttempts, VQUICDirectPunchSuccess, VQUICDirectPunchFailures        uint64
 	VQUICDirectPunchDurationSamples, VQUICDirectPunchDurationMicrosEWMA                uint64
+	VQUICPeerTestOK, VQUICPeerTestFirewalled, VQUICPeerTestRejected                    uint64
 	RaceAttempts, SSU2RaceWins, NTCP2RaceWins, SessionReuses, SSU2Promotions           uint64
 }
 type NetDBSnapshot struct{ Lookups, LookupFailures, Stores, StoreFailures, Routers, Floodfills uint64 }
@@ -410,6 +412,9 @@ func (r *Registry) Snapshot() Snapshot {
 			VQUICDirectPunchFailures:           s.transport.vquicDirectPunchFailures.Load(),
 			VQUICDirectPunchDurationSamples:    s.transport.vquicDirectPunchDurationSamples.Load(),
 			VQUICDirectPunchDurationMicrosEWMA: s.transport.vquicDirectPunchDurationMicrosEWMA.Load(),
+			VQUICPeerTestOK:                    s.transport.vquicPeerTestOK.Load(),
+			VQUICPeerTestFirewalled:            s.transport.vquicPeerTestFirewalled.Load(),
+			VQUICPeerTestRejected:              s.transport.vquicPeerTestRejected.Load(),
 			RaceAttempts:                       s.transport.raceAttempts.Load(), SSU2RaceWins: s.transport.ssu2RaceWins.Load(),
 			NTCP2RaceWins: s.transport.ntcp2RaceWins.Load(), SessionReuses: s.transport.sessionReuses.Load(),
 			SSU2Promotions: s.transport.ssu2Promotions.Load(),
@@ -613,6 +618,21 @@ func (r *Registry) IncTransportVQUICDirectPunchSuccess(durationMicros uint64) {
 func (r *Registry) IncTransportVQUICDirectPunchFailures() {
 	if s := r.metrics(); s != nil {
 		s.transport.vquicDirectPunchFailures.Add(1)
+	}
+}
+func (r *Registry) IncTransportVQUICPeerTestOK() {
+	if s := r.metrics(); s != nil {
+		s.transport.vquicPeerTestOK.Add(1)
+	}
+}
+func (r *Registry) IncTransportVQUICPeerTestFirewalled() {
+	if s := r.metrics(); s != nil {
+		s.transport.vquicPeerTestFirewalled.Add(1)
+	}
+}
+func (r *Registry) IncTransportVQUICPeerTestRejected() {
+	if s := r.metrics(); s != nil {
+		s.transport.vquicPeerTestRejected.Add(1)
 	}
 }
 func (r *Registry) IncTransportRaceAttempts() {

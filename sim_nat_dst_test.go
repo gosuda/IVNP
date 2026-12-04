@@ -237,6 +237,10 @@ func newSimNATLab(tb testing.TB, seed uint64, defaultLink simnet.LinkConfig) *si
 }
 
 func (l *simNATLab) addFloodfill(name, wanIP string) *simNATNode {
+	return l.addFloodfillWithOptions(name, wanIP, false)
+}
+
+func (l *simNATLab) addFloodfillWithOptions(name, wanIP string, disablePeerTestHelper bool) *simNATNode {
 	l.tb.Helper()
 	ip := netip.MustParseAddr(wanIP)
 	host := l.net.HostAt(name, ip)
@@ -244,7 +248,7 @@ func (l *simNATLab) addFloodfill(name, wanIP string) *simNATNode {
 		l.tb.Fatalf("HostAt(%s, %s) failed", name, wanIP)
 	}
 	ep := netip.AddrPortFrom(ip, 443)
-	r := l.startIVNPRouter(name, host, ep, ep, ParticipationContributor, false)
+	r := l.startIVNPRouterWithOptions(name, host, ep, ep, ParticipationContributor, false, disablePeerTestHelper)
 	node := &simNATNode{
 		name:     name,
 		arch:     natArchPublicStatic,
@@ -404,6 +408,10 @@ func (l *simNATLab) addArchetypeNode(name string, arch natArchetype, site uint8)
 }
 
 func (l *simNATLab) startIVNPRouter(name string, host *simnet.Host, bind, advertised netip.AddrPort, part Participation, vquicOutboundOnly bool) *Router {
+	return l.startIVNPRouterWithOptions(name, host, bind, advertised, part, vquicOutboundOnly, false)
+}
+
+func (l *simNATLab) startIVNPRouterWithOptions(name string, host *simnet.Host, bind, advertised netip.AddrPort, part Participation, vquicOutboundOnly, disablePeerTestHelper bool) *Router {
 	l.tb.Helper()
 	tr := TransportConfig{
 		Enabled:     true,
@@ -445,6 +453,7 @@ func (l *simNATLab) startIVNPRouter(name string, host *simnet.Host, bind, advert
 	rt := &simSocketRuntime{host: host}
 	for i := range specs {
 		specs[i].Options.SocketRuntime = rt
+		specs[i].Options.DisableVQUICPeerTestHelper = disablePeerTestHelper
 		specs[i].Operating.Tunnel.MaintenanceInterval = simMaintenanceInterval
 		specs[i].Operating.Tunnel.ProbeTimeout = simHealthProbeTimeout
 		specs[i].Operating.Tunnel.ProbeFailureThreshold = simHealthProbeFailureThreshold
@@ -1389,6 +1398,156 @@ func TestDSTNATPathPrivacyIsolation(t *testing.T) {
 					t.Fatalf("%s emitted direct WAN packet to %s, leaking IP despite non-PathDirectFirst mode", peer.name, ev.To)
 				}
 			}
+		}
+	})
+}
+
+func waitDSTVQUICPeerTestMetric(t *testing.T, node *simNATNode, wantOK bool, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for {
+		snap := node.metrics(t).Transport
+		if wantOK && snap.VQUICPeerTestOK > 0 {
+			return
+		}
+		if !wantOK && snap.VQUICPeerTestFirewalled > 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%s PeerTest timeout (wantOK=%t): ok=%d firewalled=%d rejected=%d",
+				node.name, wantOK, snap.VQUICPeerTestOK, snap.VQUICPeerTestFirewalled, snap.VQUICPeerTestRejected)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+func routerInfoCaps(t *testing.T, r *Router) (string, bool) {
+	t.Helper()
+	wire, err := r.ExportLocalRouterInfo(NetworkNameIVNP)
+	if err != nil {
+		t.Fatalf("ExportLocalRouterInfo: %v", err)
+	}
+	info, err := foundation.NetworkDatabaseParseRouterInfo(wire)
+	if err != nil {
+		t.Fatalf("ParseRouterInfo: %v", err)
+	}
+	caps, _, _ := info.Options.LookupCanonical([]byte("caps"))
+	return string(caps), foundation.NetworkDatabaseIsFloodfill(info)
+}
+
+// TestDSTNATVQUICPeerTestMatrix verifies authenticated 3-party VQUIC Peer Test
+// end-to-end across PublicStatic, PortForwardedStatic, FullCone,
+// AddrRestrictedCone, PortRestrictedCone, and Double-NAT CGNAT archetypes over
+// distinct /16 WAN prefixes with real PeerAddressPolicyPublicOnly enforced.
+// A 4th non-floodfill transit helper (helper4) is connected only to the
+// floodfills and NOT pre-imported into peer NetDBs, exercising Bob's in-band
+// Charlie RouterInfo delivery and uncontacted-IP Address-Restricted Cone testing.
+func TestDSTNATVQUICPeerTestMatrix(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		lab := newSimNATLab(t, 7051, simnet.LinkConfig{Latency: 8 * time.Millisecond})
+		lab.addFloodfill("ff1", "11.1.0.1")
+		lab.addFloodfill("ff2", "11.2.0.1")
+		lab.addFloodfill("ff3", "11.3.0.1")
+
+		// Non-floodfill published transit helper (distinct /16) connected to all floodfills.
+		helperIP := netip.MustParseAddr("11.4.0.1")
+		helperHost := lab.net.HostAt("helper4", helperIP)
+		helperEP := netip.AddrPortFrom(helperIP, 443)
+		helperRouter := lab.startIVNPRouter("helper4", helperHost, helperEP, helperEP, ParticipationWarm, false)
+		helperNode := &simNATNode{
+			name:     "helper4",
+			arch:     natArchPublicStatic,
+			host:     helperHost,
+			wanAddrs: []netip.Addr{helperIP},
+			pubPort:  443,
+			router:   helperRouter,
+		}
+		lab.nodes = append(lab.nodes, helperNode)
+
+		pub := lab.addArchetypeNode("pub", natArchPublicStatic, 10)
+		fwd := lab.addArchetypeNode("fwd", natArchPortForwardedStatic, 20)
+		full := lab.addArchetypeNode("full", natArchFullCone, 30)
+		addrCone := lab.addArchetypeNode("addrCone", natArchAddrRestrictedCone, 35)
+		cone := lab.addArchetypeNode("cone", natArchPortRestrictedCone, 40)
+		cgnat := lab.addArchetypeNode("cgnat", natArchDoubleNATEIMCGNAT, 50)
+
+		lab.bootstrapFromFloodfills()
+		lab.warmNATClassification([]*simNATNode{helperNode, pub, fwd, full, addrCone, cone, cgnat})
+
+		// Reachable archetypes (PublicStatic, PortForwardedStatic with random outbound
+		// ephemeral port, and FullCone) must pass authenticated 3-party Peer Test.
+		for _, node := range []*simNATNode{pub, fwd, full} {
+			if !node.router.core.Default().TriggerVQUICPeerTest() {
+				t.Fatalf("%s TriggerVQUICPeerTest returned false", node.name)
+			}
+			waitDSTVQUICPeerTestMetric(t, node, true, 12*time.Second)
+			if got := node.metrics(t).Transport.VQUICPeerTestFirewalled; got != 0 {
+				t.Fatalf("%s unexpected VQUICPeerTestFirewalled = %d", node.name, got)
+			}
+		}
+
+		// Firewalled archetypes (AddrRestrictedCone, PortRestrictedCone, and
+		// Double-NAT CGNAT) must reach the 2-Bob distinct-/16 quorum ->
+		// PeerTestFirewalled and publish 'U'.
+		for _, node := range []*simNATNode{addrCone, cone, cgnat} {
+			if !node.router.core.Default().TriggerVQUICPeerTest() {
+				t.Fatalf("%s TriggerVQUICPeerTest returned false", node.name)
+			}
+			waitDSTVQUICPeerTestMetric(t, node, false, 20*time.Second)
+			if got := node.metrics(t).Transport.VQUICPeerTestOK; got != 0 {
+				t.Fatalf("%s unexpected VQUICPeerTestOK = %d", node.name, got)
+			}
+			caps, isFF := routerInfoCaps(t, node.router)
+			if isFF || !slices.Contains([]byte(caps), 'U') {
+				t.Fatalf("%s RouterInfo after PeerTestFirewalled: caps=%q isFloodfill=%t, want 'U' and non-floodfill", node.name, caps, isFF)
+			}
+		}
+	})
+}
+
+// TestDSTNATVQUICPeerTestMixedRolloutFallback verifies that an unpublished
+// v0.13 router (zero published VQUIC addresses) connected only to legacy v0.12
+// helpers does NOT falsely promote to Reachable floodfill ('fR') when the 30s
+// rollout fallback fires, nor emit false PeerTestFirewalled verdicts.
+func TestDSTNATVQUICPeerTestMixedRolloutFallback(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		lab := newSimNATLab(t, 7052, simnet.LinkConfig{Latency: 5 * time.Millisecond})
+		lab.addFloodfillWithOptions("legacy-ff1", "11.1.0.1", true)
+		lab.addFloodfillWithOptions("legacy-ff2", "11.2.0.1", true)
+
+		wan := netip.MustParseAddr("11.60.0.1")
+		host := lab.net.HostAt("v013-unpub", wan)
+		// Omit Advertised so no VQUIC host:port is published in RouterInfo.
+		r := lab.startIVNPRouter("v013-unpub", host, netip.AddrPortFrom(wan, 443), netip.AddrPort{}, ParticipationContributor, false)
+		node := &simNATNode{
+			name:     "v013-unpub",
+			arch:     natArchPublicStatic,
+			host:     host,
+			wanAddrs: []netip.Addr{wan},
+			router:   r,
+		}
+		lab.nodes = append(lab.nodes, node)
+
+		lab.bootstrapFromFloodfills()
+		lab.warmNATClassification([]*simNATNode{node})
+
+		capsBefore, ffBefore := routerInfoCaps(t, node.router)
+		if ffBefore || slices.Contains([]byte(capsBefore), 'R') || slices.Contains([]byte(capsBefore), 'U') {
+			t.Fatalf("initial caps = %q (ff=%t), want Unknown", capsBefore, ffBefore)
+		}
+		if !node.router.core.Default().TriggerVQUICPeerTest() {
+			t.Fatal("TriggerVQUICPeerTest returned false")
+		}
+
+		// After 32s on legacy mesh, unpublished router must NOT promote to 'fR' or 'U'.
+		time.Sleep(32 * time.Second)
+		capsAfter, ffAfter := routerInfoCaps(t, node.router)
+		if ffAfter || slices.Contains([]byte(capsAfter), 'R') || slices.Contains([]byte(capsAfter), 'U') {
+			t.Fatalf("unpublished router after 32s legacy rollout: caps=%q ff=%t, want Unknown (no dialable VQUIC address)", capsAfter, ffAfter)
+		}
+		snap := node.metrics(t).Transport
+		if snap.VQUICPeerTestFirewalled != 0 || snap.VQUICPeerTestOK != 0 {
+			t.Fatalf("unexpected PeerTest verdicts on legacy mesh: ok=%d firewalled=%d", snap.VQUICPeerTestOK, snap.VQUICPeerTestFirewalled)
 		}
 	})
 }

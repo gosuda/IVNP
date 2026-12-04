@@ -1,6 +1,7 @@
 package vquic
 
 import (
+	"bytes"
 	"crypto/ecdh"
 	"crypto/rand"
 	"net/netip"
@@ -159,5 +160,91 @@ func TestVQUICObservedAddrHandshakeNegotiationAndCompat(t *testing.T) {
 	gotObs, _, _, srvNAT, _ = runHandshake(true, false, false, netip.AddrPort{})
 	if gotObs || !srvNAT {
 		t.Fatalf("v0.13->legacy compat mismatch: gotObs=%t srvNAT=%t", gotObs, srvNAT)
+	}
+}
+
+func TestFramePeerTestRoundTripZeroAllocAndValidation(t *testing.T) {
+	cases := []struct {
+		name    string
+		subType uint8
+		bodyLen int
+	}{
+		{"Request", PeerTestMsgRequest, 42},
+		{"RelayV4", PeerTestMsgRelay, 47},
+		{"RelayV6", PeerTestMsgRelay, 59},
+		{"AckReject", PeerTestMsgAck, 9},
+		{"AckAccept", PeerTestMsgAck, 41},
+		{"Probe", PeerTestMsgProbe, 64},
+		{"MaxBody", PeerTestMsgProbe, PeerTestMaxBodyLen},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			body := make([]byte, tc.bodyLen)
+			for i := range body {
+				body[i] = byte(i*17 + int(tc.subType))
+			}
+			wantLen := 4 + tc.bodyLen
+			if got := PeerTestFrameLen(tc.bodyLen); got != wantLen {
+				t.Fatalf("PeerTestFrameLen(%d) = %d, want %d", tc.bodyLen, got, wantLen)
+			}
+			wire := AppendPeerTestFrame(nil, tc.subType, body)
+			if len(wire) != wantLen {
+				t.Fatalf("encoded len = %d, want %d", len(wire), wantLen)
+			}
+
+			var parsed ParsedFrames
+			if err := ParseFramesInto(wire, &parsed, false); err != nil {
+				t.Fatalf("ParseFramesInto: %v", err)
+			}
+			if !parsed.HasPeerTest || parsed.PeerTestSubType != tc.subType || !bytes.Equal(parsed.PeerTestBody, body) {
+				t.Fatalf("decoded = (%t, %d, %x), want (true, %d, %x)", parsed.HasPeerTest, parsed.PeerTestSubType, parsed.PeerTestBody, tc.subType, body)
+			}
+			// Zero-copy aliasing check when copyData == false.
+			if len(body) > 0 && &parsed.PeerTestBody[0] != &wire[4] {
+				t.Fatal("ParseFramesInto(..., false) did not alias input slice")
+			}
+			allocs := testing.AllocsPerRun(200, func() {
+				if err := ParseFramesInto(wire, &parsed, false); err != nil {
+					t.Fatal(err)
+				}
+			})
+			if allocs != 0 {
+				t.Fatalf("ParseFramesInto allocs = %v, want 0", allocs)
+			}
+
+			// Copy mode returns independent slice.
+			copied, err := ParseFrames(wire)
+			if err != nil {
+				t.Fatalf("ParseFrames: %v", err)
+			}
+			if !copied.HasPeerTest || !bytes.Equal(copied.PeerTestBody, body) {
+				t.Fatalf("copied decode mismatch")
+			}
+			if len(body) > 0 && &copied.PeerTestBody[0] == &wire[4] {
+				t.Fatal("ParseFrames (copyData=true) aliased input slice")
+			}
+		})
+	}
+
+	if got := PeerTestFrameLen(PeerTestMaxBodyLen + 1); got != 0 {
+		t.Fatalf("PeerTestFrameLen(>max) = %d, want 0", got)
+	}
+	if got := PeerTestFrameLen(-1); got != 0 {
+		t.Fatalf("PeerTestFrameLen(-1) = %d, want 0", got)
+	}
+
+	valid := AppendPeerTestFrame(nil, PeerTestMsgAck, make([]byte, 9))
+	dup := append(append([]byte(nil), valid...), valid...)
+	badSub0 := []byte{FramePeerTest, 0, 0, 1, 0xff}
+	badSub5 := []byte{FramePeerTest, 5, 0, 1, 0xff}
+	tooLong := append([]byte{FramePeerTest, PeerTestMsgProbe, 0, PeerTestMaxBodyLen + 1}, make([]byte, PeerTestMaxBodyLen+1)...)
+	truncHdr := []byte{FramePeerTest, PeerTestMsgAck, 0}
+	truncBody := valid[:len(valid)-1]
+
+	for _, bad := range [][]byte{dup, badSub0, badSub5, tooLong, truncHdr, truncBody} {
+		var p ParsedFrames
+		if err := ParseFramesInto(bad, &p, false); err == nil {
+			t.Fatalf("expected ErrMalformedPacket for %x", bad)
+		}
 	}
 }

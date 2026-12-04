@@ -885,6 +885,106 @@ func TestSharedPortMuxSingleVQUICAndSSU2DirectDeliver(t *testing.T) {
 	}
 }
 
+func TestSharedPortMuxRegisterVQUICCIDCollisionAndDelivery(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	mux := NewSharedPortMux(nil)
+	ep := Endpoint{Network: "udp4", Address: "127.0.0.1:0"}
+
+	sKey, err := veil.GenerateX25519Key()
+	if err != nil {
+		t.Fatal(err)
+	}
+	vKeyA, err := veil.GenerateX25519Key()
+	if err != nil {
+		t.Fatal(err)
+	}
+	vKeyB, err := veil.GenerateX25519Key()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sockSSU2, err := mux.ListenUDPRoute(ctx, UDPPortRoute{
+		Endpoint:    ep,
+		ShareGroup:  "peertest-cid-mux",
+		Protocol:    UDPProtocolSSU2,
+		NetworkID:   2,
+		MatchPacket: func([]byte, netip.AddrPort) bool { return false },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sockSSU2.Close()
+
+	sockA, err := mux.ListenUDPRoute(ctx, UDPPortRoute{
+		Endpoint:      ep,
+		ShareGroup:    "peertest-cid-mux",
+		Protocol:      UDPProtocolVQUIC,
+		NetworkID:     105,
+		StaticPrivate: vKeyA.Bytes(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sockA.Close()
+
+	sockB, err := mux.ListenUDPRoute(ctx, UDPPortRoute{
+		Endpoint:      ep,
+		ShareGroup:    "peertest-cid-mux",
+		Protocol:      UDPProtocolVQUIC,
+		NetworkID:     106,
+		StaticPrivate: vKeyB.Bytes(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sockB.Close()
+	_ = sKey
+
+	regA := sockA.(vquicCIDRegistrar)
+	regB := sockB.(vquicCIDRegistrar)
+	unregA := sockA.(*sharedUDPSocket)
+	unregB := sockB.(*sharedUDPSocket)
+
+	var cid [dataplanevquic.ConnIDLen]byte
+	cid = [8]byte{0xde, 0xad, 0xbe, 0xef, 0x11, 0x22, 0x33, 0x44}
+
+	if !regA.RegisterVQUICCID(cid) {
+		t.Fatal("route A failed initial RegisterVQUICCID")
+	}
+	// Duplicate claim by either Route A or Route B must be rejected without overwriting.
+	if regA.RegisterVQUICCID(cid) {
+		t.Fatal("route A unexpectedly re-claimed already-registered CID")
+	}
+	if regB.RegisterVQUICCID(cid) {
+		t.Fatal("route B unexpectedly overwrote Route A CID registration")
+	}
+	// Route B cannot unregister Route A's CID.
+	unregB.UnregisterVQUICCID(cid)
+
+	binding := sockA.(*sharedUDPSocket).binding
+	shortPkt := make([]byte, 120)
+	shortPkt[0] = 0x41 // Short Header (Fixed Bit = 1)
+	copy(shortPkt[1:1+dataplanevquic.ConnIDLen], cid[:])
+	remote := netip.MustParseAddrPort("198.51.100.9:443")
+	target, asyncInit := binding.dispatchDatagram(shortPkt, remote)
+	if asyncInit || target != sockA.(*sharedUDPSocket) {
+		t.Fatalf("Short Header dispatch for Route A CID = (target=%v, async=%t), want (sockA, false)", target, asyncInit)
+	}
+
+	// Unregister from Route A releases the CID so Route B can claim it.
+	unregA.UnregisterVQUICCID(cid)
+	if !regB.RegisterVQUICCID(cid) {
+		t.Fatal("route B failed to register CID after Route A unregistered")
+	}
+	target, asyncInit = binding.dispatchDatagram(shortPkt, remote)
+	if asyncInit || target != sockB.(*sharedUDPSocket) {
+		t.Fatalf("Short Header dispatch for Route B CID = (target=%v, async=%t), want (sockB, false)", target, asyncInit)
+	}
+	unregB.UnregisterVQUICCID(cid)
+}
+
 func BenchmarkSharedPortMuxSSU2OnlyDispatch(b *testing.B) {
 	route := &sharedUDPSocket{protocol: UDPProtocolSSU2}
 	binding := &sharedUDPBinding{}
