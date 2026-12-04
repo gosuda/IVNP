@@ -1,6 +1,7 @@
 package noderuntime
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdh"
 	"crypto/ed25519"
@@ -2310,5 +2311,120 @@ func TestControllerTryPromoteToMasterConcurrentMutationsPersistAtomically(t *tes
 	}
 	if len(defaultPolicies) != 1 || string(defaultPolicies[0].Secret) != "promo-secret" {
 		t.Fatalf("promoted master state lost default address policy: %#v", defaultPolicies)
+	}
+}
+
+func TestControllerCloseSkipsRedundantStateSave(t *testing.T) {
+	cfg := daemonTestConfig(t)
+	d, err := NewController(cfg, ControllerOptions{SocketRuntime: new(recordingSockets)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.mu.Lock()
+	wantHash := d.bundle.Router.Hash
+	d.mu.Unlock()
+
+	beforeBytes, err := os.ReadFile(cfg.StatePath)
+	if err != nil {
+		_ = d.Close()
+		t.Fatalf("ReadFile before Close: %v", err)
+	}
+	if err := d.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	afterBytes, err := os.ReadFile(cfg.StatePath)
+	if err != nil {
+		t.Fatalf("ReadFile after Close: %v", err)
+	}
+	if !bytes.Equal(beforeBytes, afterBytes) {
+		t.Fatal("Close rewrote unchanged durable state bundle (AES-GCM nonce changed)")
+	}
+
+	reopened, err := NewController(cfg, ControllerOptions{SocketRuntime: new(recordingSockets)})
+	if err != nil {
+		t.Fatalf("reopen after Close: %v", err)
+	}
+	defer reopened.Close()
+	reopened.mu.Lock()
+	gotHash := reopened.bundle.Router.Hash
+	reopened.mu.Unlock()
+	if gotHash != wantHash {
+		t.Fatalf("reopened router hash = %x, want %x", gotHash, wantHash)
+	}
+}
+
+func TestControllerStartupPersistsBackfilledVeilKeysBeforeClose(t *testing.T) {
+	cfg := daemonTestConfig(t)
+	cfg.Network.ID = 105
+	cfg.Network.Profile = state.ConfigurationNetworkProfileDedicated
+	// Enable only VTLS (not VQUIC) to verify both Veil keys are backfilled
+	// together so secure_store.encodeBundle persists the Veil tail atomically.
+	cfg.VTLS.Enabled = true
+	cfg.VTLS.Bind = state.ConfigurationEndpoint{Host: "127.0.0.1", Port: 41443}
+	cfg.VTLS.Advertised = cfg.VTLS.Bind
+	cfg.VQUIC.Enabled = false
+
+	seedStore, err := state.SecureStateNewStore(cfg.StatePath, cfg.KeyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyBundle, err := seedStore.LoadOrCreate()
+	if err != nil {
+		_ = seedStore.Close()
+		t.Fatal(err)
+	}
+	clear(legacyBundle.VTLSStaticPrivate)
+	clear(legacyBundle.VQUICStaticPrivate)
+	legacyBundle.VTLSStaticPrivate = nil
+	legacyBundle.VQUICStaticPrivate = nil
+	legacyBundle.VTLSShortID = [8]byte{}
+	legacyBundle.VQUICShortID = [8]byte{}
+	if err := seedStore.Save(legacyBundle); err != nil {
+		legacyBundle.ReleaseSensitive()
+		_ = seedStore.Close()
+		t.Fatal(err)
+	}
+	legacyBundle.ReleaseSensitive()
+	if err := seedStore.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	d, err := NewController(cfg, ControllerOptions{SocketRuntime: new(recordingSockets)})
+	if err != nil {
+		t.Fatalf("NewController with pre-Veil state: %v", err)
+	}
+	defer d.Close()
+
+	d.mu.Lock()
+	wantVTLS := append([]byte(nil), d.bundle.VTLSStaticPrivate...)
+	wantVQUIC := append([]byte(nil), d.bundle.VQUICStaticPrivate...)
+	wantVTLSSID := d.bundle.VTLSShortID
+	wantVQUICSID := d.bundle.VQUICShortID
+	d.mu.Unlock()
+	defer clear(wantVTLS)
+	defer clear(wantVQUIC)
+
+	// Verify durability BEFORE Close() so a crash cannot rotate backfilled keys.
+	reader, err := state.SecureStateNewStore(cfg.StatePath, cfg.KeyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	persisted, err := reader.Load()
+	if err != nil {
+		t.Fatalf("Load persisted state before Close: %v", err)
+	}
+	defer persisted.ReleaseSensitive()
+	if len(wantVTLS) != 32 || len(wantVQUIC) != 32 {
+		t.Fatalf("backfilled Veil key lengths = (%d, %d), want (32, 32)", len(wantVTLS), len(wantVQUIC))
+	}
+	if wantVTLSSID == ([8]byte{}) || wantVQUICSID == ([8]byte{}) {
+		t.Fatalf("backfilled Veil short IDs were unexpectedly zero")
+	}
+	if !bytes.Equal(persisted.VTLSStaticPrivate, wantVTLS) || !bytes.Equal(persisted.VQUICStaticPrivate, wantVQUIC) {
+		t.Fatal("backfilled Veil static private keys were not persisted during NewController")
+	}
+	if persisted.VTLSShortID != wantVTLSSID || persisted.VQUICShortID != wantVQUICSID {
+		t.Fatal("backfilled Veil short IDs were not persisted during NewController")
 	}
 }
