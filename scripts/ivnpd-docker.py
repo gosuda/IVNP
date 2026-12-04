@@ -698,7 +698,8 @@ def uninstall(layout: Layout) -> int:
 
 
 def archive_entry(router_hash: str) -> bytes:
-    return f"routerInfo-{router_hash.replace('+', '-').replace('/', '_').rstrip('=')}.dat".encode()
+    raw_url_hash = router_hash.replace("~", "_").rstrip("=")
+    return f"routerInfo-{raw_url_hash}.dat".encode()
 
 
 def run_checks(checks: list[tuple[str, Callable[[], bool]]]) -> int:
