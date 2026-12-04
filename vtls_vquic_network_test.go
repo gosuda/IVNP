@@ -768,6 +768,147 @@ func TestVTLSOnlyForcedSNIAndRouterDrain(t *testing.T) {
 	}
 }
 
+func TestVQUICOneHopColdStartSmallDatagram3ReplyOrdering(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	makeNode := func() (*Router, *Destination) {
+		netCfg := IVNPNetwork(
+			WithListen(netip.MustParseAddrPort("127.0.0.1:0")),
+			WithAdvertise(netip.MustParseAddrPort("127.0.0.1:0")),
+			WithDisableNTCP2(),
+			WithDisableSSU2(),
+			WithDisableVTLS(),
+			WithParticipation(ParticipationContributor),
+			WithPeerAddressPolicy(PeerAddressPolicyAny),
+			WithBucketSubnetQuota(0),
+			WithIPRestriction(0),
+			WithDisableReseed(),
+			WithNetDBConfig(NetDBConfig{MinRouters: 1, RouterInfoFloodfillK: 1, LeaseSetFloodfillK: 1}),
+		)
+		cfg := NewRouterConfig(netCfg).With(WithLogger(logger))
+		r, err := NewRouter(ctx, cfg)
+		if err != nil {
+			t.Fatalf("NewRouter: %v", err)
+		}
+		d, err := r.NewDestination(ctx, DefaultDestinationConfig(
+			WithReadyMode(ReadyAsync),
+			WithHopsOn(NetworkNameIVNP, 1, 1),
+			WithTunnelsOn(NetworkNameIVNP, TunnelPoolConfig{
+				Inbound:  TunnelDirectionConfig{Count: 2, Backup: 2},
+				Outbound: TunnelDirectionConfig{Count: 2, Backup: 2},
+			}),
+		))
+		if err != nil {
+			_ = r.Close()
+			t.Fatalf("NewDestination: %v", err)
+		}
+		return r, d
+	}
+
+	routerA, destA := makeNode()
+	defer routerA.Close()
+	defer destA.Close()
+	routerB, destB := makeNode()
+	defer routerB.Close()
+	defer destB.Close()
+
+	riA, err := routerA.ExportLocalRouterInfo(NetworkNameIVNP)
+	if err != nil {
+		t.Fatalf("ExportLocalRouterInfo(A): %v", err)
+	}
+	riB, err := routerB.ExportLocalRouterInfo(NetworkNameIVNP)
+	if err != nil {
+		t.Fatalf("ExportLocalRouterInfo(B): %v", err)
+	}
+	if _, err := routerA.ImportRouterInfo(ctx, NetworkNameIVNP, riB); err != nil {
+		t.Fatalf("ImportRouterInfo(A<-B): %v", err)
+	}
+	if _, err := routerB.ImportRouterInfo(ctx, NetworkNameIVNP, riA); err != nil {
+		t.Fatalf("ImportRouterInfo(B<-A): %v", err)
+	}
+	if err := routerA.WaitReady(ctx); err != nil {
+		t.Fatalf("routerA.WaitReady: %v", err)
+	}
+	if err := routerB.WaitReady(ctx); err != nil {
+		t.Fatalf("routerB.WaitReady: %v", err)
+	}
+	if err := destA.WaitReady(ctx); err != nil {
+		t.Fatalf("destA.WaitReady: %v", err)
+	}
+	if err := destB.WaitReady(ctx); err != nil {
+		t.Fatalf("destB.WaitReady: %v", err)
+	}
+
+	dgA, err := destA.ListenUnauthPacketContext(ctx, NetworkNameIVNP+"-datagram3", ":4020")
+	if err != nil {
+		t.Fatalf("ListenUnauthPacketContext(A): %v", err)
+	}
+	dgB, err := destB.ListenUnauthPacketContext(ctx, NetworkNameIVNP+"-datagram3", ":0")
+	if err != nil {
+		_ = dgA.Close()
+		t.Fatalf("ListenUnauthPacketContext(B): %v", err)
+	}
+	defer dgB.Close()
+
+	addrA, err := ParseAddr(destA.B32() + ":4020")
+	if err != nil {
+		_ = dgA.Close()
+		t.Fatalf("ParseAddr(A): %v", err)
+	}
+	addrB, err := ParseAddr(destB.B32() + ":" + strconv.Itoa(int(dgB.LocalAddr().Port)))
+	if err != nil {
+		_ = dgA.Close()
+		t.Fatalf("ParseAddr(B): %v", err)
+	}
+
+	echoErr := make(chan error, 1)
+	go func() {
+		buf := make([]byte, 512)
+		n, _, readErr := dgA.ReadPacket(buf)
+		if readErr != nil {
+			echoErr <- readErr
+			return
+		}
+		_, writeErr := dgA.WriteTo(buf[:n], addrB)
+		echoErr <- writeErr
+	}()
+	echoJoined := false
+	defer func() {
+		_ = dgA.Close()
+		if !echoJoined {
+			<-echoErr
+		}
+	}()
+
+	payload := []byte("ivnp-datagram3-proto20-ratchet-ping")
+	if _, err := dgB.WriteTo(payload, addrA); err != nil {
+		t.Fatalf("WriteTo(B->A): %v", err)
+	}
+	_ = dgB.SetReadDeadline(time.Now().Add(10 * time.Second))
+	buf := make([]byte, 512)
+	n, _, err := dgB.ReadPacket(buf)
+	if err != nil {
+		t.Fatalf("cold-start Datagram3 reply lost or timed out: %v", err)
+	}
+	if !bytes.Equal(buf[:n], payload) {
+		t.Fatalf("echo = %q, want %q", buf[:n], payload)
+	}
+	echoJoined = true
+	if err := <-echoErr; err != nil {
+		t.Fatalf("responder echo error: %v", err)
+	}
+
+	snapB, err := routerB.Metrics(NetworkNameIVNP)
+	if err != nil {
+		t.Fatalf("routerB.Metrics: %v", err)
+	}
+	if snapB.Transport.VQUICHandshakeX25519MLKEM768+snapB.Transport.VQUICHandshakeX25519 == 0 {
+		t.Fatalf("expected VQUIC transport session, metrics = %+v", snapB.Transport)
+	}
+}
+
 func inspectVTLSAddresses(t *testing.T, raw []byte) (map[string]string, map[string]map[string]string) {
 	t.Helper()
 	ri, err := foundation.NetworkDatabaseParseRouterInfo(raw)

@@ -1312,3 +1312,288 @@ func TestRequestManagerSkipsNonFloodfillReferralsAndPromotesFallbackFloodfill(t 
 		t.Fatalf("lookup completion = %#v", outcome)
 	}
 }
+
+func TestRequestManagerCompletesLeaseSetLookupOnNegativeSearchReplyAndSkipsLocalReferral(t *testing.T) {
+	local := requestTestHash(0xaa)
+	database := NewDatabase(local, DefaultBucketCapacity)
+	ff := requestTestHash(1)
+	key := requestTestHash(9)
+	addRequestTestFloodfill(database, ff)
+	sender := new(requestTestSender)
+	manager, err := NewRequestManager(database, sender, requestTestRoute{gateway: local}, RequestManagerConfig{
+		Capacity: 4, MaxCandidates: 4, TimeoutMillis: 60_000, Now: func() uint64 { return 100 },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer manager.Close()
+
+	waiter, err := manager.LookupLeaseSet(t.Context(), key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager.active.Wait()
+
+	// The sole floodfill responds with a DSR referring only to the local router hash.
+	// RequestManager must ignore the self-referral and complete immediately rather than
+	// stranding the lookup until TimeoutMillis.
+	manager.HandleDatabaseSearchReply(t.Context(), foundation.I2NPDatabaseSearchReplyMessage{
+		Key:   key,
+		From:  ff,
+		Peers: local[:],
+	})
+	select {
+	case outcome := <-waiter:
+		if !errors.Is(outcome.Err, ErrRequestExpired) {
+			t.Fatalf("negative search reply outcome = %#v, want ErrRequestExpired", outcome)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("LeaseSet lookup did not complete immediately after exhausting all floodfills")
+	}
+	manager.active.Wait()
+	if got := len(sender.snapshot()); got != 1 {
+		t.Fatalf("sent lookups = %d, want 1 (no self RouterInfo refresh)", got)
+	}
+	if pending := manager.Pending(); pending != 0 {
+		t.Fatalf("pending lookups = %d, want 0", pending)
+	}
+}
+
+func TestRequestManagerCompletesExhaustedLookupWhenFastSearchReplyArrivesInFlight(t *testing.T) {
+	local := requestTestHash(0xab)
+	database := NewDatabase(local, DefaultBucketCapacity)
+	ff := requestTestHash(1)
+	key := requestTestHash(9)
+	addRequestTestFloodfill(database, ff)
+	sender := &interleavingRequestTestSender{
+		blockPeer: ff,
+		entered:   make(chan struct{}),
+		release:   make(chan struct{}),
+	}
+	manager, err := NewRequestManager(database, sender, requestTestRoute{gateway: local}, RequestManagerConfig{
+		Capacity: 4, MaxCandidates: 4, TimeoutMillis: 60_000, Now: func() uint64 { return 100 },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer manager.Close()
+
+	waiter, err := manager.LookupLeaseSet(t.Context(), key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-sender.entered:
+	case <-time.After(time.Second):
+		t.Fatal("lookup did not enter Send")
+	}
+
+	// Deliver negative DSR before Send returns (fast loopback interleaving).
+	manager.HandleDatabaseSearchReply(t.Context(), foundation.I2NPDatabaseSearchReplyMessage{
+		Key:  key,
+		From: ff,
+	})
+	close(sender.release)
+	select {
+	case outcome := <-waiter:
+		if !errors.Is(outcome.Err, ErrRequestExpired) {
+			t.Fatalf("in-flight negative search reply outcome = %#v, want ErrRequestExpired", outcome)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("LeaseSet lookup did not complete after in-flight negative search reply")
+	}
+	if pending := manager.Pending(); pending != 0 {
+		t.Fatalf("pending lookups = %d, want 0", pending)
+	}
+}
+
+func TestRequestManagerCompletesLookupWhenUnknownReferralRefreshIsNonFloodfill(t *testing.T) {
+	database := NewDatabase(requestTestHash(0xac), DefaultBucketCapacity)
+	ff := requestTestHash(1)
+	referred := requestTestHash(2)
+	key := requestTestHash(9)
+	addRequestTestFloodfill(database, ff)
+	sender := new(requestTestSender)
+	manager, err := NewRequestManager(database, sender, requestTestRoute{gateway: requestTestHash(0xac)}, RequestManagerConfig{
+		Capacity: 4, MaxCandidates: 4, TimeoutMillis: 60_000, Now: func() uint64 { return 100 },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer manager.Close()
+
+	waiter, err := manager.LookupLeaseSet(t.Context(), key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager.active.Wait()
+
+	// Unknown referral keeps the parent lookup alive while RouterInfoLookup runs.
+	manager.HandleDatabaseSearchReply(t.Context(), foundation.I2NPDatabaseSearchReplyMessage{
+		Key:   key,
+		From:  ff,
+		Peers: referred[:],
+	})
+	manager.active.Wait()
+	select {
+	case outcome := <-waiter:
+		t.Fatalf("lookup completed prematurely while referral refresh pending: %#v", outcome)
+	default:
+	}
+
+	// Admitting referred as a non-floodfill exhausts all candidates and completes immediately.
+	database.Routers().putSyntheticForTest(referred, 100, false)
+	manager.HandleDatabaseStore(t.Context(), foundation.I2NPDatabaseStoreMessage{
+		Key:  referred,
+		Type: foundation.I2NPStoreRouterInfo,
+	})
+	select {
+	case outcome := <-waiter:
+		if !errors.Is(outcome.Err, ErrRequestExpired) {
+			t.Fatalf("post-refresh exhausted outcome = %#v, want ErrRequestExpired", outcome)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("LeaseSet lookup did not complete after referral resolved as non-floodfill")
+	}
+}
+
+func TestRequestManagerSkipsSelfKeyReferralInRouterInfoLookup(t *testing.T) {
+	local := requestTestHash(0xad)
+	database := NewDatabase(local, DefaultBucketCapacity)
+	ff := requestTestHash(1)
+	target := requestTestHash(9)
+	addRequestTestFloodfill(database, ff)
+	sender := new(requestTestSender)
+	manager, err := NewRequestManager(database, sender, requestTestRoute{gateway: local}, RequestManagerConfig{
+		Capacity: 4, MaxCandidates: 4, TimeoutMillis: 60_000, Now: func() uint64 { return 100 },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer manager.Close()
+
+	waiter, err := manager.LookupRouterInfo(t.Context(), target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager.active.Wait()
+
+	// Floodfill refers the target key itself; lookup must not coalesce onto itself and hang.
+	manager.HandleDatabaseSearchReply(t.Context(), foundation.I2NPDatabaseSearchReplyMessage{
+		Key:   target,
+		From:  ff,
+		Peers: target[:],
+	})
+	select {
+	case outcome := <-waiter:
+		if !errors.Is(outcome.Err, ErrRequestExpired) {
+			t.Fatalf("self-key referral outcome = %#v, want ErrRequestExpired", outcome)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("RouterInfo lookup wedged on self-key search referral")
+	}
+	if pending := manager.Pending(); pending != 0 {
+		t.Fatalf("pending = %d, want 0", pending)
+	}
+}
+
+func TestRequestManagerMarksIneligibleSeedAttemptedAndCompletesWhenExhausted(t *testing.T) {
+	local := requestTestHash(0xae)
+	database := NewDatabase(local, DefaultBucketCapacity)
+	staleSeed := signedResponderRouter(t, 4, 100, true)
+	if err := database.AdmitRouterInfo(staleSeed, false, 100); err != nil {
+		t.Fatal(err)
+	}
+	eligibleFF := requestTestHash(2)
+	key := requestTestHash(9)
+	database.Routers().putSyntheticForTest(eligibleFF, 100, true)
+
+	now := uint64(100)
+	responders := NewResponderProfiles(ResponderProfilesConfig{MaxPeers: 4, Now: func() uint64 { return now }})
+	responders.Record(staleSeed.Hash())
+
+	// Use refreshedRequestSender which rejects Published==0; staleSeed is responder-eligible
+	// at lookup start, then expires past responderRefEligible before selection if clock advances,
+	// or becomes ineligible when its Published timestamp fails TargetEligible.
+	sender := new(refreshedRequestSender)
+	// Make staleSeed ineligible for sender while still in responders by overwriting with Published=0.
+	database.Routers().putSyntheticForTest(staleSeed.Hash(), 0, true)
+	manager, err := NewRequestManager(database, sender, requestTestRoute{gateway: local}, RequestManagerConfig{
+		Capacity: 4, MaxCandidates: 4, TimeoutMillis: 60_000, Now: func() uint64 { return now }, Responders: responders,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer manager.Close()
+
+	waiter, err := manager.LookupLeaseSet(t.Context(), key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager.active.Wait()
+
+	manager.HandleDatabaseSearchReply(t.Context(), foundation.I2NPDatabaseSearchReplyMessage{
+		Key:  key,
+		From: eligibleFF,
+	})
+	select {
+	case outcome := <-waiter:
+		if !errors.Is(outcome.Err, ErrRequestExpired) {
+			t.Fatalf("ineligible seed exhausted outcome = %#v, want ErrRequestExpired", outcome)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("LeaseSet lookup stalled on non-refreshing ineligible seed candidate")
+	}
+}
+
+func TestRequestManagerCompletesExhaustedParentImmediatelyWhenChildRefreshFails(t *testing.T) {
+	local := requestTestHash(0xaf)
+	database := NewDatabase(local, DefaultBucketCapacity)
+	ff := requestTestHash(1)
+	referred := requestTestHash(2)
+	key := requestTestHash(9)
+	addRequestTestFloodfill(database, ff)
+	sender := new(requestTestSender)
+	manager, err := NewRequestManager(database, sender, requestTestRoute{gateway: local}, RequestManagerConfig{
+		Capacity: 4, MaxCandidates: 4, TimeoutMillis: 60_000, Now: func() uint64 { return 0 },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer manager.Close()
+
+	waiter, err := manager.LookupLeaseSet(t.Context(), key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager.active.Wait()
+
+	// Sole floodfill refers unknown peer -> spawns child RouterInfoLookup(referred).
+	manager.HandleDatabaseSearchReply(t.Context(), foundation.I2NPDatabaseSearchReplyMessage{
+		Key:   key,
+		From:  ff,
+		Peers: referred[:],
+	})
+	manager.active.Wait()
+	if pending := manager.Pending(); pending != 2 {
+		t.Fatalf("pending with child refresh = %d, want 2", pending)
+	}
+
+	// Child RouterInfoLookup receives negative DSR -> fails immediately and must
+	// cascade completion to the exhausted parent LeaseSetLookup without waiting for Expire.
+	manager.HandleDatabaseSearchReply(t.Context(), foundation.I2NPDatabaseSearchReplyMessage{
+		Key:  referred,
+		From: ff,
+	})
+	select {
+	case outcome := <-waiter:
+		if !errors.Is(outcome.Err, ErrRequestExpired) {
+			t.Fatalf("cascaded parent outcome = %#v, want ErrRequestExpired", outcome)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("exhausted parent lookup did not complete immediately when child RouterInfoLookup failed")
+	}
+	if pending := manager.Pending(); pending != 0 {
+		t.Fatalf("pending after cascade = %d, want 0", pending)
+	}
+}

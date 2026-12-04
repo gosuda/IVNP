@@ -510,6 +510,13 @@ type I2NPChunk struct {
 	Data     []byte
 }
 
+// I2NPFrameRef records the wire order of one decoded FrameI2NPSingle or
+// FrameI2NPFrag entry within ParsedFrames.
+type I2NPFrameRef struct {
+	Index uint32
+	Chunk bool
+}
+
 // ParsedFrames holds decoded 1-RTT frames from one decrypted VQUIC packet.
 // Inline scratch arrays eliminate heap allocations when reused via ParseFramesInto.
 type ParsedFrames struct {
@@ -528,10 +535,12 @@ type ParsedFrames struct {
 	RouterInfos       [][]byte
 	I2NPSingles       [][]byte
 	I2NPChunks        []I2NPChunk
+	I2NPOrder         []I2NPFrameRef
 
 	ackRangeBuf [16]ACKRange
 	singleBuf   [8][]byte
 	chunkBuf    [4]I2NPChunk
+	orderBuf    [12]I2NPFrameRef
 	riBuf       [2][]byte
 }
 
@@ -552,6 +561,7 @@ func (p *ParsedFrames) Reset() {
 	p.RouterInfos = p.riBuf[:0]
 	p.I2NPSingles = p.singleBuf[:0]
 	p.I2NPChunks = p.chunkBuf[:0]
+	p.I2NPOrder = p.orderBuf[:0]
 }
 
 // AppendACKRanges appends an RFC 9000 Section 19.3 range ACK frame.
@@ -792,6 +802,7 @@ func ParseFramesInto(payload []byte, out *ParsedFrames, copyData bool) error {
 			if copyData {
 				data = append([]byte(nil), data...)
 			}
+			out.I2NPOrder = append(out.I2NPOrder, I2NPFrameRef{Index: uint32(len(out.I2NPSingles))})
 			out.I2NPSingles = append(out.I2NPSingles, data)
 			payload = payload[n+int(length):]
 		case FrameI2NPFrag:
@@ -799,6 +810,7 @@ func ParseFramesInto(payload []byte, out *ParsedFrames, copyData bool) error {
 			if err != nil {
 				return err
 			}
+			out.I2NPOrder = append(out.I2NPOrder, I2NPFrameRef{Index: uint32(len(out.I2NPChunks)), Chunk: true})
 			out.I2NPChunks = append(out.I2NPChunks, chunk)
 			payload = payload[n:]
 		case FrameRouterInfo:

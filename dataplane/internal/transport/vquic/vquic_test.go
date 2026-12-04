@@ -1361,3 +1361,59 @@ func TestVQUICX25519MLKEM768CompatMatrixSpoofReorderAndSecurity(t *testing.T) {
 		})
 	}
 }
+
+func TestParseFramesIntoPreservesInterleavedI2NPOrderZeroAlloc(t *testing.T) {
+	wire := AppendI2NPFragFrame(nil, I2NPChunk{MsgID: 10, TotalLen: 400, Offset: 200, Data: []byte("frag-tail-1")})
+	wire = AppendI2NPSingleFrame(wire, []byte("single-1"))
+	wire = AppendI2NPFragFrame(wire, I2NPChunk{MsgID: 11, TotalLen: 300, Offset: 0, Data: []byte("frag-head-2")})
+	wire = AppendI2NPSingleFrame(wire, []byte("single-2"))
+
+	var parsed ParsedFrames
+	if err := ParseFramesInto(wire, &parsed, false); err != nil {
+		t.Fatalf("ParseFramesInto: %v", err)
+	}
+	wantOrder := []I2NPFrameRef{
+		{Index: 0, Chunk: true},
+		{Index: 0, Chunk: false},
+		{Index: 1, Chunk: true},
+		{Index: 1, Chunk: false},
+	}
+	if len(parsed.I2NPOrder) != len(wantOrder) {
+		t.Fatalf("I2NPOrder len = %d, want %d", len(parsed.I2NPOrder), len(wantOrder))
+	}
+	for i, want := range wantOrder {
+		if parsed.I2NPOrder[i] != want {
+			t.Fatalf("I2NPOrder[%d] = %+v, want %+v", i, parsed.I2NPOrder[i], want)
+		}
+	}
+	if string(parsed.I2NPChunks[0].Data) != "frag-tail-1" || string(parsed.I2NPSingles[0]) != "single-1" ||
+		string(parsed.I2NPChunks[1].Data) != "frag-head-2" || string(parsed.I2NPSingles[1]) != "single-2" {
+		t.Fatalf("decoded payloads mismatch: chunks=%+v singles=%q", parsed.I2NPChunks, parsed.I2NPSingles)
+	}
+
+	// Spill beyond the inline 12-entry orderBuf, then verify Reset() reattaches
+	// the inline backing array and returns to zero allocations on normal packets.
+	var spillover []byte
+	for i := range 15 {
+		if i%2 == 0 {
+			spillover = AppendI2NPFragFrame(spillover, I2NPChunk{MsgID: uint32(i + 1), TotalLen: 64, Offset: 0, Data: []byte("f")})
+		} else {
+			spillover = AppendI2NPSingleFrame(spillover, []byte("s"))
+		}
+	}
+	if err := ParseFramesInto(spillover, &parsed, false); err != nil {
+		t.Fatalf("ParseFramesInto(spillover): %v", err)
+	}
+	if len(parsed.I2NPOrder) != 15 {
+		t.Fatalf("spillover I2NPOrder len = %d, want 15", len(parsed.I2NPOrder))
+	}
+
+	allocs := testing.AllocsPerRun(100, func() {
+		if err := ParseFramesInto(wire, &parsed, false); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("ParseFramesInto allocs after spillover reset = %v, want 0", allocs)
+	}
+}

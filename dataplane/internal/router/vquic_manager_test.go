@@ -458,11 +458,11 @@ func TestVQUICHandshakeRTTSeedingPTOAndPriorityQueue(t *testing.T) {
 	if isVQUICPriorityMessage(foundation.I2NPMessage{Header: foundation.I2NPHeader{Type: foundation.I2NPTunnelData}}) {
 		t.Fatal("TunnelData must be classified as bulk VQUIC traffic")
 	}
-	if !isVQUICPriorityMessage(foundation.I2NPMessage{Header: foundation.I2NPHeader{Type: foundation.I2NPTunnelGateway}, Payload: make([]byte, 512)}) {
-		t.Fatal("small TunnelGateway (<=1024B) must be classified as VQUIC priority traffic")
+	if isVQUICPriorityMessage(foundation.I2NPMessage{Header: foundation.I2NPHeader{Type: foundation.I2NPTunnelGateway}, Payload: make([]byte, 512)}) {
+		t.Fatal("small TunnelGateway must be classified as bulk FIFO VQUIC traffic")
 	}
 	if isVQUICPriorityMessage(foundation.I2NPMessage{Header: foundation.I2NPHeader{Type: foundation.I2NPTunnelGateway}, Payload: make([]byte, 2048)}) {
-		t.Fatal("bulk TunnelGateway (>1024B) must be classified as bulk VQUIC traffic")
+		t.Fatal("bulk TunnelGateway must be classified as bulk FIFO VQUIC traffic")
 	}
 }
 
@@ -747,5 +747,109 @@ func TestNewVQUICAndVTLSManagerRejectNegativeConfig(t *testing.T) {
 	}
 	if _, err := NewVTLSManager(VTLSManagerConfig{NetworkID: 105, StaticPrivate: priv, MaxSessions: -1}); !errors.Is(err, ErrVTLSManagerConfig) {
 		t.Fatalf("NewVTLSManager(MaxSessions=-1) = %v, want ErrVTLSManagerConfig", err)
+	}
+}
+
+func TestVQUICCoalescedFragmentAndSingleDispatchInWireOrder(t *testing.T) {
+	now := time.Unix(1_750_000_000, 0)
+	mgr, sess, peerSendCipher := makeVQUICTestSessionWithCiphers(t, now)
+
+	var recvSecret [32]byte
+	recvSecret[0] = 0x7a
+	recvCipher, err := dataplanevquic.NewAESPacketCipher(recvSecret, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess.mu.Lock()
+	sess.recvCipher = recvCipher
+	localCID := sess.localCID
+	remote := sess.remote
+	sess.mu.Unlock()
+
+	fullFragMsg := bytes.Repeat([]byte{0x41}, 1600)
+	fullFragMsg[0] = byte(foundation.I2NPTunnelGateway)
+	singleMsg := bytes.Repeat([]byte{0x42}, 113)
+	singleMsg[0] = byte(foundation.I2NPTunnelGateway)
+
+	// Packet 1 carries the first fragment of the multi-fragment message.
+	pkt1Plain := dataplanevquic.AppendI2NPFragFrame(nil, dataplanevquic.I2NPChunk{
+		MsgID:    77,
+		TotalLen: uint16(len(fullFragMsg)),
+		Offset:   0,
+		Data:     fullFragMsg[:1280],
+	})
+	pkt1, err := dataplanevquic.BuildShortHeaderPacket(localCID, 1, false, pkt1Plain, peerSendCipher)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Packet 2 coalesces the completing fragment BEFORE a trailing single frame.
+	pkt2Plain := dataplanevquic.AppendI2NPFragFrame(nil, dataplanevquic.I2NPChunk{
+		MsgID:    77,
+		TotalLen: uint16(len(fullFragMsg)),
+		Offset:   1280,
+		Data:     fullFragMsg[1280:],
+	})
+	pkt2Plain = dataplanevquic.AppendI2NPSingleFrame(pkt2Plain, singleMsg)
+	pkt2, err := dataplanevquic.BuildShortHeaderPacket(localCID, 2, false, pkt2Plain, peerSendCipher)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	dispatch := make(chan vquicDispatchItem, 4)
+	t.Cleanup(func() {
+		for {
+			select {
+			case item := <-dispatch:
+				if item.lease != nil {
+					item.lease.ReleaseSensitive()
+				}
+			default:
+				return
+			}
+		}
+	})
+	var parsed dataplanevquic.ParsedFrames
+	mgr.processShortHeaderForSession(sess, pkt1, remote, &parsed, dispatch)
+	if got := len(dispatch); got != 0 {
+		t.Fatalf("dispatch len after first fragment = %d, want 0", got)
+	}
+	sess.mu.Lock()
+	ackAfterPkt1 := sess.ackPending
+	sess.ackPending = false
+	sess.unackedRecvCount = 0
+	sess.mu.Unlock()
+	if !ackAfterPkt1 {
+		t.Fatal("packet 1 carrying FrameI2NPFrag did not mark ackPending")
+	}
+	mgr.processShortHeaderForSession(sess, pkt2, remote, &parsed, dispatch)
+	if got := len(dispatch); got != 2 {
+		t.Fatalf("dispatch len after coalesced packet = %d, want 2", got)
+	}
+	sess.mu.Lock()
+	ackAfterPkt2 := sess.ackPending
+	sess.mu.Unlock()
+	if !ackAfterPkt2 {
+		t.Fatal("packet 2 carrying coalesced I2NP frames did not mark ackPending")
+	}
+
+	first := <-dispatch
+	defer first.lease.ReleaseSensitive()
+	second := <-dispatch
+	defer second.lease.ReleaseSensitive()
+
+	firstBytes, ok := first.lease.Bytes(first.n)
+	if !ok {
+		t.Fatal("first lease.Bytes failed")
+	}
+	secondBytes, ok := second.lease.Bytes(second.n)
+	if !ok {
+		t.Fatal("second lease.Bytes failed")
+	}
+	if !bytes.Equal(firstBytes, fullFragMsg) {
+		t.Fatalf("first dispatched len = %d, want completing fragmented message (%d)", len(firstBytes), len(fullFragMsg))
+	}
+	if !bytes.Equal(secondBytes, singleMsg) {
+		t.Fatalf("second dispatched len = %d, want trailing single message (%d)", len(secondBytes), len(singleMsg))
 	}
 }
