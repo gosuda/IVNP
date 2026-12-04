@@ -616,6 +616,16 @@ func WithDialOnly() DestinationOption {
 	}
 }
 
+// WithCryptoTypes configures the ordered LeaseSet2 E2E encryption key types for
+// both inbound advertisement/decryption and outbound peer key negotiation
+// (CryptoMLKEM1024X25519, CryptoMLKEM768X25519, CryptoX25519).
+func WithCryptoTypes(types ...CryptoKeyType) DestinationOption {
+	cloned := append([]CryptoKeyType(nil), types...)
+	return func(c *DestinationConfig) {
+		c.Policy.CryptoTypes = append([]CryptoKeyType(nil), cloned...)
+	}
+}
+
 // WithEncryptedLeaseSetDH configures EncryptedLeaseSet2 publication authorized
 // by the listed client X25519 public keys.
 func WithEncryptedLeaseSetDH(clientPubKeys ...[32]byte) DestinationOption {
@@ -1015,8 +1025,15 @@ func destinationSpec(cfg DestinationConfig) (destination.DestinationSpec, error)
 			return destination.DestinationSpec{}, &ConfigError{Field: "Identity", Err: err}
 		}
 		supportedCrypto := identity.CryptoKeyType() == foundation.CryptoX25519 || identity.CryptoKeyType() == foundation.CryptoElGamal
-		supportedSigning := identity.SigningKeyType() == foundation.SigningEdDSASHA512Ed25519 || identity.SigningKeyType() == foundation.SigningRedDSASHA512Ed25519
+		signingType := identity.SigningKeyType()
+		supportedSigning := signingType == foundation.SigningEdDSASHA512Ed25519 ||
+			signingType == foundation.SigningRedDSASHA512Ed25519 ||
+			signingType == foundation.SigningECDSASHA384P384
 		if !supportedCrypto || !supportedSigning {
+			return destination.DestinationSpec{}, &ConfigError{Field: "Identity", Err: ErrUnsupportedIdentity}
+		}
+		// I2P Proposal 123 EncryptedLeaseSet2 blinding is defined only for Ed25519/Red25519.
+		if signingType == foundation.SigningECDSASHA384P384 && cfg.Policy.Kind != DestinationPublicLS2 {
 			return destination.DestinationSpec{}, &ConfigError{Field: "Identity", Err: ErrUnsupportedIdentity}
 		}
 		if _, offline := cfg.Identity.OfflineSignature(); offline && cfg.Policy.Kind != DestinationPublicLS2 {
@@ -1030,6 +1047,7 @@ func destinationSpec(cfg DestinationConfig) (destination.DestinationSpec, error)
 		if err != nil || n != len(access.Identity) || identity.Hash() == (Hash{}) {
 			return destination.DestinationSpec{}, invalidConfig(field + ".Identity")
 		}
+		// RemoteAccess configures EncryptedLeaseSet2 blinding, which requires Ed25519/Red25519.
 		if identity.SigningKeyType() != foundation.SigningEdDSASHA512Ed25519 && identity.SigningKeyType() != foundation.SigningRedDSASHA512Ed25519 {
 			return destination.DestinationSpec{}, &ConfigError{Field: field + ".Identity", Err: ErrUnsupportedIdentity}
 		}

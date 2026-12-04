@@ -2,6 +2,7 @@ package router
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"net/netip"
@@ -851,5 +852,189 @@ func TestVQUICCoalescedFragmentAndSingleDispatchInWireOrder(t *testing.T) {
 	}
 	if !bytes.Equal(secondBytes, singleMsg) {
 		t.Fatalf("second dispatched len = %d, want trailing single message (%d)", len(secondBytes), len(singleMsg))
+	}
+}
+
+type staticLocalInfo struct {
+	hash foundation.Hash
+}
+
+func (s staticLocalInfo) Hash() foundation.Hash { return s.hash }
+func (s staticLocalInfo) Snapshot() foundation.NetworkDatabaseRouterInfo {
+	return foundation.NetworkDatabaseRouterInfo{}
+}
+
+func TestVQUICMaintainSessionDelegatesTXFlushToEgressLoop(t *testing.T) {
+	now := time.Unix(1_750_000_000, 0)
+	mgr, sess, _ := makeVQUICTestSessionWithCiphers(t, now)
+	ring := newVQUICEgressRing(16, 2)
+	mgr.runtimeState.Store(&vquicRuntimeState{egressRing: ring})
+	t.Cleanup(func() {
+		ring.closeAndDrain()
+	})
+
+	lease, ok := pool.AcquireLease(16)
+	if !ok {
+		t.Fatal("AcquireLease failed")
+	}
+	buf, ok := lease.Bytes(16)
+	if !ok {
+		lease.Release()
+		t.Fatal("lease.Bytes failed")
+	}
+	buf[0] = dataplanevquic.FramePing
+	sess.mu.Lock()
+	sess.pendingFrames = append(sess.pendingFrames, vquicPendingFrame{lease: lease, n: 16})
+	sess.pendingBytes += 16
+	sess.mu.Unlock()
+
+	// maintainSession must schedule sess on egressRing.txBuf instead of sealing
+	// pendingFrames inline into egressRing.buf (which can race with egressLoop
+	// and emit higher packet numbers ahead of earlier ones).
+	nowNano := mgr.monoNano(now)
+	mgr.maintainSession(sess, nowNano)
+
+	var popped [4]vquicEgressPacket
+	var dirty [4]*vquicSession
+	nPkts, nTX := ring.popWork(popped[:], dirty[:])
+	for i := range nPkts {
+		if popped[i].lease != nil {
+			popped[i].lease.Release()
+		}
+	}
+	if nPkts != 0 {
+		t.Fatalf("maintainSession sealed %d packets inline, want 0", nPkts)
+	}
+	if nTX != 1 || dirty[0] != sess {
+		t.Fatalf("maintainSession scheduled %d dirty sessions (%v), want 1 (%p)", nTX, dirty[:nTX], sess)
+	}
+
+	// Verify saturated txBuf retry clears txQueued and arms nextWorkNano instead
+	// of falling back to inline sealing outside egressLoop.
+	fill1 := &vquicSession{peer: foundation.Hash{2}}
+	fill2 := &vquicSession{peer: foundation.Hash{3}}
+	if q, _ := ring.pushTXSession(fill1); !q {
+		t.Fatal("expected room for fill1")
+	}
+	if q, _ := ring.pushTXSession(fill2); !q {
+		t.Fatal("expected room for fill2")
+	}
+	sess.mu.Lock()
+	sess.txQueued = true
+	sess.mu.Unlock()
+	mgr.scheduleSessionTX(sess)
+
+	sess.mu.Lock()
+	txQueued := sess.txQueued
+	pendingCount := len(sess.pendingFrames) - sess.pendingHead
+	nextWork := sess.nextWorkNano.Load()
+	sess.mu.Unlock()
+	if txQueued {
+		t.Fatal("txQueued remained true after saturated pushTXSession")
+	}
+	if pendingCount != 1 {
+		t.Fatalf("pendingFrames count = %d, want 1 (must not flush inline)", pendingCount)
+	}
+	if nextWork != 0 {
+		t.Fatalf("nextWorkNano = %d, want 0 so maintenanceLoop reschedules promptly", nextWork)
+	}
+	nPkts, _ = ring.popWork(popped[:], dirty[:])
+	if nPkts != 0 {
+		t.Fatalf("saturated scheduleSessionTX sealed %d packets inline, want 0", nPkts)
+	}
+}
+
+func TestVQUICInstallPreferredInboundCancelsPendingOutboundDial(t *testing.T) {
+	now := time.Unix(1_750_000_000, 0)
+	mgr, err := NewVQUICManager(VQUICManagerConfig{
+		NetworkID:     105,
+		StaticPrivate: make([]byte, 32),
+		IdleTimeout:   time.Minute,
+		Keepalive:     10 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	localHash := foundation.Hash{0x80}
+	mgr.mu.Lock()
+	mgr.ctx = ctx
+	mgr.bindings = TransportBindings{LocalInfo: staticLocalInfo{hash: localHash}}
+	mgr.mu.Unlock()
+
+	// Case 1: local > peer => preferInboundSession == true. Installing the
+	// canonical inbound session must cancel the losing outbound dial attempt.
+	preferredPeer := foundation.Hash{0x10}
+	dialCtx1, dialCancel1 := context.WithCancelCause(ctx)
+	defer dialCancel1(nil)
+	mgr.mu.Lock()
+	mgr.dialing[preferredPeer] = &vquicDialAttempt{done: make(chan struct{}), cancel: dialCancel1}
+	mgr.mu.Unlock()
+	sess1 := mgr.newSession(preferredPeer, true, [dataplanevquic.ConnIDLen]byte{1}, [dataplanevquic.ConnIDLen]byte{2}, netip.MustParseAddrPort("127.0.0.1:4431"), nil, nil, 1, 0, now)
+	defer sess1.close()
+	if !mgr.installSession(ctx, sess1) {
+		t.Fatal("installSession(preferred inbound) = false, want true")
+	}
+	if !errors.Is(context.Cause(dialCtx1), context.Canceled) {
+		t.Fatalf("losing outbound dial cause = %v, want context.Canceled", context.Cause(dialCtx1))
+	}
+	mgr.mu.RLock()
+	remaining1 := mgr.dialing[preferredPeer]
+	mgr.mu.RUnlock()
+	if remaining1 != nil {
+		t.Fatalf("m.dialing[preferredPeer] = %v, want nil after cancellation", remaining1)
+	}
+
+	// Case 1b: displaced != nil branch (replacing an existing non-preferred
+	// outbound session with a preferred inbound session) must also delete and
+	// cancel m.dialing[peer] atomically.
+	replacedPeer := foundation.Hash{0x20}
+	priorOut := mgr.newSession(replacedPeer, false, [dataplanevquic.ConnIDLen]byte{5}, [dataplanevquic.ConnIDLen]byte{6}, netip.MustParseAddrPort("127.0.0.1:4433"), nil, nil, 1, 0, now)
+	defer priorOut.close()
+	if !mgr.installSession(ctx, priorOut) {
+		t.Fatal("installSession(prior outbound) = false, want true")
+	}
+	dialCtx1b, dialCancel1b := context.WithCancelCause(ctx)
+	defer dialCancel1b(nil)
+	mgr.mu.Lock()
+	mgr.dialing[replacedPeer] = &vquicDialAttempt{done: make(chan struct{}), cancel: dialCancel1b}
+	mgr.mu.Unlock()
+	sess1b := mgr.newSession(replacedPeer, true, [dataplanevquic.ConnIDLen]byte{7}, [dataplanevquic.ConnIDLen]byte{8}, netip.MustParseAddrPort("127.0.0.1:4433"), nil, nil, 1, 0, now)
+	defer sess1b.close()
+	if !mgr.installSession(ctx, sess1b) {
+		t.Fatal("installSession(preferred inbound replacing outbound) = false, want true")
+	}
+	if !errors.Is(context.Cause(dialCtx1b), context.Canceled) {
+		t.Fatalf("displaced-branch losing dial cause = %v, want context.Canceled", context.Cause(dialCtx1b))
+	}
+	mgr.mu.RLock()
+	remaining1b := mgr.dialing[replacedPeer]
+	mgr.mu.RUnlock()
+	if remaining1b != nil {
+		t.Fatalf("m.dialing[replacedPeer] = %v, want nil after displaced cancellation", remaining1b)
+	}
+
+	// Case 2: local < peer => preferInboundSession == false. Installing a
+	// non-preferred inbound session must leave the preferred outbound dial live.
+	nonPreferredPeer := foundation.Hash{0xf0}
+	dialCtx2, dialCancel2 := context.WithCancelCause(ctx)
+	defer dialCancel2(nil)
+	mgr.mu.Lock()
+	mgr.dialing[nonPreferredPeer] = &vquicDialAttempt{done: make(chan struct{}), cancel: dialCancel2}
+	mgr.mu.Unlock()
+	sess2 := mgr.newSession(nonPreferredPeer, true, [dataplanevquic.ConnIDLen]byte{3}, [dataplanevquic.ConnIDLen]byte{4}, netip.MustParseAddrPort("127.0.0.1:4432"), nil, nil, 1, 0, now)
+	defer sess2.close()
+	if !mgr.installSession(ctx, sess2) {
+		t.Fatal("installSession(non-preferred inbound) = false, want true")
+	}
+	if dialCtx2.Err() != nil {
+		t.Fatalf("preferred outbound dial unexpectedly canceled: %v", dialCtx2.Err())
+	}
+	mgr.mu.RLock()
+	remaining2 := mgr.dialing[nonPreferredPeer]
+	mgr.mu.RUnlock()
+	if remaining2 == nil {
+		t.Fatal("m.dialing[nonPreferredPeer] unexpectedly deleted")
 	}
 }

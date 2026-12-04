@@ -37,8 +37,13 @@ func NewLocalLeaseSet2WithTypes(destination *foundation.LocalDestination, reques
 		return nil, ErrLocalLeaseSet2
 	}
 	identity, err := destination.Identity()
-	newLocalLeaseSet2WithTypesRejected := err != nil || (identity.CryptoKeyType() != foundation.CryptoX25519 && identity.CryptoKeyType() != foundation.CryptoElGamal) ||
-		(identity.SigningKeyType() != foundation.SigningEdDSASHA512Ed25519 && identity.SigningKeyType() != foundation.SigningRedDSASHA512Ed25519)
+	signingType := identity.SigningKeyType()
+	supportedSigning := signingType == foundation.SigningEdDSASHA512Ed25519 ||
+		signingType == foundation.SigningRedDSASHA512Ed25519 ||
+		signingType == foundation.SigningECDSASHA384P384
+	newLocalLeaseSet2WithTypesRejected := err != nil ||
+		(identity.CryptoKeyType() != foundation.CryptoX25519 && identity.CryptoKeyType() != foundation.CryptoElGamal) ||
+		!supportedSigning
 	if newLocalLeaseSet2WithTypesRejected {
 		return nil, ErrLocalLeaseSet2
 	}

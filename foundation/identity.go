@@ -1,6 +1,7 @@
 package foundation
 
 import (
+	"crypto"
 	"crypto/ed25519"
 	"time"
 
@@ -81,6 +82,10 @@ func GenerateEncryptedLocalDestination() (*LocalDestination, error) {
 	return identity.GenerateEncryptedLocalDestination()
 }
 
+func GenerateP384LocalDestination() (*LocalDestination, error) {
+	return identity.GenerateP384LocalDestination()
+}
+
 func ImportLocalDestination(src []byte) (*LocalDestination, error) {
 	return identity.ImportLocalDestination(src)
 }
@@ -155,6 +160,10 @@ func VerifySignature(kind SigningKeyType, first, rest, message, signature []byte
 
 func VerifySignaturePrefixed(prefix byte, kind SigningKeyType, first, rest, message, signature []byte) (bool, error) {
 	return identity.VerifySignaturePrefixed(prefix, kind, first, rest, message, signature)
+}
+
+func ParseSigningPublicKey(id Identity) (crypto.PublicKey, error) {
+	return identity.ParseSigningPublicKey(id)
 }
 
 func Sum(src []byte) Hash {

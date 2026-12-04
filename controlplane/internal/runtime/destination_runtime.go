@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"slices"
 	"sync"
 	"time"
 	"unicode/utf8"
@@ -475,6 +476,32 @@ func effectiveAdvertisedBandwidth(cfg state.ConfigurationTunnel) int {
 	return cmp.Or(cfg.BandwidthRateBytesPerSecond, 1<<20)
 }
 
+func deriveOutboundCryptoTypes(configured []foundation.CryptoKeyType) []foundation.CryptoKeyType {
+	if len(configured) == 0 {
+		return nil
+	}
+	hasX25519 := slices.Contains(configured, foundation.CryptoX25519)
+	if !hasX25519 {
+		// PQ-only configuration explicitly excludes classical X25519: enforce the
+		// configured PQ suite order fail-closed on outbound negotiations as well.
+		return append([]foundation.CryptoKeyType(nil), configured...)
+	}
+	idx7 := slices.Index(configured, foundation.CryptoMLKEM1024X25519)
+	idx6 := slices.Index(configured, foundation.CryptoMLKEM768X25519)
+	if idx7 >= 0 && (idx6 < 0 || idx7 < idx6) {
+		return []foundation.CryptoKeyType{
+			foundation.CryptoMLKEM1024X25519,
+			foundation.CryptoMLKEM768X25519,
+			foundation.CryptoX25519,
+		}
+	}
+	return []foundation.CryptoKeyType{
+		foundation.CryptoMLKEM768X25519,
+		foundation.CryptoMLKEM1024X25519,
+		foundation.CryptoX25519,
+	}
+}
+
 func (f *destinationRuntimeFactory) create(name string, local *foundation.LocalDestination, policy *state.SecureStateEncryptedLeaseSetPolicy, remotePolicies []state.SecureStateRemoteELSAuthorization, requestedCrypto []uint16, requestedTunnels *destination.TunnelPoolConfig, requestedBandwidth *destination.BandwidthLimit, dialOnly bool, routePolicy destination.RoutePolicy, attach *DestinationAttachment, onRelease func(*destinationRuntime)) (*destinationRuntime, error) {
 	createSelected := f == nil || f.cfg == nil || local == nil || f.database == nil || f.service == nil || f.tunnels == nil || f.destinations == nil || f.replyKeys == nil || f.replySender == nil || f.transport == nil || f.profiles == nil || f.now == nil || f.clockNow == nil || f.garlicReceiver == nil || f.status == nil || f.buildReplies == nil || f.requests == nil
 	if !createSelected {
@@ -750,6 +777,11 @@ func (f *destinationRuntimeFactory) create(name string, local *foundation.LocalD
 			f.punchCoord.MaybeStartPunch(owner, remote)
 		}
 	}
+	cryptoTypes := make([]foundation.CryptoKeyType, len(effectiveCrypto))
+	for index, cryptoType := range effectiveCrypto {
+		cryptoTypes[index] = foundation.CryptoKeyType(cryptoType)
+	}
+	outboundCryptoTypes := deriveOutboundCryptoTypes(cryptoTypes)
 	sender, err := router.NewStreamingTunnelSender(router.StreamingTunnelSenderConfig{
 		Owner: owner, LocalRouter: f.localRouter, PrepareTunnel: f.prepareTunnel, AwaitControl: f.awaitControl,
 		Database: f.database, Requests: requests, Ratchet: ratchet, RemoteELS: remoteELS,
@@ -759,6 +791,7 @@ func (f *destinationRuntimeFactory) create(name string, local *foundation.LocalD
 		OnRelayedEstablished: onRelayedEstablished,
 		DirectByDefault:      tunnelPolicy.Inbound.ZeroHop && tunnelPolicy.Outbound.ZeroHop,
 		RoutePolicy:          routePolicy,
+		OutboundCryptoTypes:  outboundCryptoTypes,
 		NetworkName:          attachNetworkName,
 		OnPreparedRoute:      attachOnPrepared,
 		OnOutboundUnreachable: func(entry tunnel.Entry, firstHop foundation.Hash) {
@@ -789,10 +822,6 @@ func (f *destinationRuntimeFactory) create(name string, local *foundation.LocalD
 			sender.ReleaseSensitive()
 		}
 	}()
-	cryptoTypes := make([]foundation.CryptoKeyType, len(effectiveCrypto))
-	for index, cryptoType := range effectiveCrypto {
-		cryptoTypes[index] = foundation.CryptoKeyType(cryptoType)
-	}
 	localLeaseSet, err := netdb.NewLocalLeaseSet2WithTypes(local, cryptoTypes)
 	if err != nil {
 		return nil, err

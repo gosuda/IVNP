@@ -196,3 +196,40 @@ func TestLeaseSetPublisherPublishesLocalLeaseSet2(t *testing.T) {
 		t.Fatalf("published LS2 verification = %t, %v", ok, err)
 	}
 }
+
+func TestLocalLeaseSet2PublishesAndVerifiesP384Destination(t *testing.T) {
+	destination, err := foundation.GenerateP384LocalDestination()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer destination.ReleaseSensitive()
+
+	local, err := NewLocalLeaseSet2WithTypes(destination, []foundation.CryptoKeyType{
+		foundation.CryptoMLKEM1024X25519,
+		foundation.CryptoX25519,
+	})
+	if err != nil {
+		t.Fatalf("NewLocalLeaseSet2WithTypes(P-384): %v", err)
+	}
+	now := uint64(10_000)
+	if err := local.ReplaceInboundLeases([]foundation.NetworkDatabaseLease{
+		{Gateway: foundation.Hash{5}, TunnelID: 11, EndDate: now + 60_000},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, foundation.NetworkDatabaseMaxLeaseSetBytes)
+	n, err := local.MarshalTo(buf, now, destination.Sign)
+	if err != nil {
+		t.Fatalf("MarshalTo(P-384 LS2): %v", err)
+	}
+	set, err := foundation.NetworkDatabaseParseLeaseSet2(buf[:n])
+	if err != nil {
+		t.Fatalf("ParseLeaseSet2: %v", err)
+	}
+	if valid, verifyErr := set.Verify(); verifyErr != nil || !valid {
+		t.Fatalf("P-384 LS2 Verify = %t, %v", valid, verifyErr)
+	}
+	if set.Header.Destination.SigningKeyType() != foundation.SigningECDSASHA384P384 {
+		t.Fatalf("LS2 signing type = %d, want %d", set.Header.Destination.SigningKeyType(), foundation.SigningECDSASHA384P384)
+	}
+}

@@ -2,12 +2,18 @@ package identity
 
 import (
 	"bytes"
+	"crypto"
 	"crypto/ecdh"
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
+	cryptorand "crypto/rand"
+	"crypto/sha512"
 	"encoding/base32"
 	"encoding/base64"
 	"encoding/binary"
 	"io"
+	"math/big"
 	"sync"
 	"time"
 
@@ -23,7 +29,12 @@ var (
 	b32LowerEncoding = base32.NewEncoding("abcdefghijklmnopqrstuvwxyz234567").WithPadding(base32.NoPadding)
 )
 
-const localDestinationCryptoCapabilities = byte(1<<0 | 1<<1 | 1<<2)
+const (
+	localDestinationCryptoCapabilities = byte(1<<0 | 1<<1 | 1<<2)
+	ecdsaP384PrivateKeySize            = 48
+	ecdsaP384PublicKeySize             = 96
+	ecdsaP384SignatureSize             = 96
+)
 
 // LocalDestination holds static private/public keys and encryption capabilities for a local I2P destination
 // (ECIES-X25519, ML-KEM-768/X25519, ML-KEM-1024/X25519).
@@ -32,9 +43,9 @@ type LocalDestination struct {
 	// +checklocks:mu
 	destination []byte
 	// +checklocks:mu
-	signingPublic ed25519.PublicKey
+	signingPublic []byte
 	// +checklocks:mu
-	signingPrivate []byte // Ed25519 expanded private key or Red25519 scalar
+	signingPrivate []byte // Ed25519 expanded key (64B), Red25519 scalar (32B), or P-384 scalar (48B)
 	// +checklocks:mu
 	offline *offlineSigning
 
@@ -85,6 +96,17 @@ func GenerateEncryptedLocalDestination() (*LocalDestination, error) {
 	return generateLegacyLocalDestination(SigningRedDSASHA512Ed25519, ed25519.PublicKey(public[:]), private[:])
 }
 
+// GenerateP384LocalDestination creates an ECDSA P-384 (type 2) destination with
+// Proposal 144 LeaseSet2 X25519/ML-KEM encryption keys for public LeaseSet2 services.
+func GenerateP384LocalDestination() (*LocalDestination, error) {
+	pubBytes, privBytes, err := p384Key(randomSource)
+	if err != nil {
+		return nil, err
+	}
+	defer clear(privBytes[:])
+	return generateLegacyLocalDestination(SigningECDSASHA384P384, pubBytes[:], privBytes[:])
+}
+
 func generateLocalDestination(signingType SigningKeyType, signingPublic ed25519.PublicKey, signingPrivate []byte) (*LocalDestination, error) {
 	defer clear(signingPrivate)
 	if len(signingPublic) != ed25519.PublicKeySize || (signingType != SigningEdDSASHA512Ed25519 && signingType != SigningRedDSASHA512Ed25519) {
@@ -129,8 +151,10 @@ func generateLocalDestination(signingType SigningKeyType, signingPublic ed25519.
 	return d, nil
 }
 
-func generateLegacyLocalDestination(signingType SigningKeyType, signingPublic ed25519.PublicKey, signingPrivate []byte) (*LocalDestination, error) {
-	if len(signingPublic) != ed25519.PublicKeySize || (signingType != SigningEdDSASHA512Ed25519 && signingType != SigningRedDSASHA512Ed25519) {
+func generateLegacyLocalDestination(signingType SigningKeyType, signingPublic, signingPrivate []byte) (*LocalDestination, error) {
+	pubLen, ok := signingType.PublicKeyLen()
+	validType := signingType == SigningEdDSASHA512Ed25519 || signingType == SigningRedDSASHA512Ed25519 || signingType == SigningECDSASHA384P384
+	if !validType || !ok || len(signingPublic) != pubLen || pubLen > 128 {
 		clear(signingPrivate)
 		return nil, ErrInvalidIdentity
 	}
@@ -145,7 +169,7 @@ func generateLegacyLocalDestination(signingType SigningKeyType, signingPublic ed
 	// padding and elgamalPrivate stays zeroed, avoiding 2048-bit modexp.
 	d := &LocalDestination{
 		signingType:        signingType,
-		signingPublic:      append(ed25519.PublicKey(nil), signingPublic...),
+		signingPublic:      append([]byte(nil), signingPublic...),
 		signingPrivate:     append([]byte(nil), signingPrivate...),
 		identityCryptoType: CryptoElGamal,
 		cryptoCapabilities: localDestinationCryptoCapabilities,
@@ -159,7 +183,7 @@ func generateLegacyLocalDestination(signingType SigningKeyType, signingPublic ed
 		d.ReleaseSensitive()
 		return nil, err
 	}
-	copy(raw[IdentityBaseLength-ed25519.PublicKeySize:IdentityBaseLength], d.signingPublic)
+	copy(raw[IdentityBaseLength-pubLen:IdentityBaseLength], d.signingPublic)
 	raw[IdentityBaseLength] = byte(CertificateKey)
 	binary.BigEndian.PutUint16(raw[IdentityBaseLength+1:IdentityBaseLength+3], 4)
 	binary.BigEndian.PutUint16(raw[IdentityBaseLength+3:IdentityBaseLength+5], uint16(signingType))
@@ -342,18 +366,63 @@ func (d *LocalDestination) Sign(message []byte) ([]byte, error) {
 		copy(private[:], d.signingPrivate)
 		defer clear(private[:])
 		return Red25519Sign(private, message)
+	case SigningECDSASHA384P384:
+		return signECDSAP384(d.signingPrivate, d.signingPublic, message)
 	default:
 		return nil, ErrEncryptedSigningKey
 	}
 }
 
+func signECDSAP384(private, public, message []byte) ([]byte, error) {
+	if len(private) != ecdsaP384PrivateKeySize || len(public) != ecdsaP384PublicKeySize {
+		return nil, ErrInvalidIdentity
+	}
+	d := new(big.Int).SetBytes(private)
+	defer clear(d.Bits())
+	priv := &ecdsa.PrivateKey{
+		PublicKey: ecdsa.PublicKey{
+			Curve: elliptic.P384(),
+			X:     new(big.Int).SetBytes(public[:48]),
+			Y:     new(big.Int).SetBytes(public[48:]),
+		},
+		D: d,
+	}
+	digest := sha512.Sum384(message)
+	r, s, err := ecdsa.Sign(cryptorand.Reader, priv, digest[:])
+	if err != nil {
+		return nil, err
+	}
+	sig := make([]byte, ecdsaP384SignatureSize)
+	r.FillBytes(sig[:48])
+	s.FillBytes(sig[48:])
+	return sig, nil
+}
+
+// SigningPublic returns a copy of the Ed25519/Red25519 signing public key, or
+// nil for destinations using non-Ed25519 signing algorithms.
 func (d *LocalDestination) SigningPublic() ed25519.PublicKey {
 	if d == nil {
 		return nil
 	}
 	d.mu.RLock()
 	defer d.mu.RUnlock()
+	if d.signingType != SigningEdDSASHA512Ed25519 && d.signingType != SigningRedDSASHA512Ed25519 {
+		return nil
+	}
 	return append(ed25519.PublicKey(nil), d.signingPublic...)
+}
+
+// SigningPublicKey returns the destination's validated typed signing public key
+// (ed25519.PublicKey for Ed25519/Red25519 or *ecdsa.PublicKey for ECDSA P-384).
+func (d *LocalDestination) SigningPublicKey() (crypto.PublicKey, error) {
+	if d == nil {
+		return nil, ErrInvalidIdentity
+	}
+	d.mu.RLock()
+	signingType := d.signingType
+	pub := append([]byte(nil), d.signingPublic...)
+	d.mu.RUnlock()
+	return parseSigningPublicKey(signingType, pub, nil)
 }
 
 // SigningKeyType returns the destination's signing key type.
@@ -403,7 +472,7 @@ func (d *LocalDestination) Clone() (*LocalDestination, error) {
 		destination:        append([]byte(nil), d.destination...),
 		hash:               d.hash,
 		signingType:        d.signingType,
-		signingPublic:      append(ed25519.PublicKey(nil), d.signingPublic...),
+		signingPublic:      append([]byte(nil), d.signingPublic...),
 		signingPrivate:     append([]byte(nil), d.signingPrivate...),
 		x25519Public:       d.x25519Public,
 		x25519Private:      d.x25519Private,
@@ -535,6 +604,8 @@ func importLocalDestination(src []byte, offline *offlineSigning) (*LocalDestinat
 		privateLen = ed25519.PrivateKeySize
 	case SigningRedDSASHA512Ed25519:
 		privateLen = 32
+	case SigningECDSASHA384P384:
+		privateLen = ecdsaP384PrivateKeySize
 	default:
 		return nil, ErrInvalidIdentity
 	}
@@ -552,7 +623,7 @@ func importLocalDestination(src []byte, offline *offlineSigning) (*LocalDestinat
 	}
 	off := 2 + n
 	private := append([]byte(nil), src[off:off+privateLen]...)
-	var public ed25519.PublicKey
+	var public []byte
 	if offline != nil {
 		// The long-term signing private key stays offline; only zero padding
 		// occupies its slot in the serialized state.
@@ -567,7 +638,7 @@ func importLocalDestination(src []byte, offline *offlineSigning) (*LocalDestinat
 			clear(private)
 			return nil, ErrInvalidIdentity
 		}
-		public = append(ed25519.PublicKey(nil), signing...)
+		public = append([]byte(nil), signing...)
 	} else {
 		switch signingType {
 		case SigningEdDSASHA512Ed25519:
@@ -578,7 +649,19 @@ func importLocalDestination(src []byte, offline *offlineSigning) (*LocalDestinat
 				clear(private)
 				return nil, ErrInvalidIdentity
 			}
-			public = append(ed25519.PublicKey(nil), new(edwards25519.Point).ScalarBaseMult(scalar).Bytes()...)
+			public = append([]byte(nil), new(edwards25519.Point).ScalarBaseMult(scalar).Bytes()...)
+		case SigningECDSASHA384P384:
+			p384Key, keyErr := ecdh.P384().NewPrivateKey(private)
+			if keyErr != nil {
+				clear(private)
+				return nil, ErrInvalidIdentity
+			}
+			uncompressed := p384Key.PublicKey().Bytes()
+			if len(uncompressed) != 1+ecdsaP384PublicKeySize || uncompressed[0] != 0x04 {
+				clear(private)
+				return nil, ErrInvalidIdentity
+			}
+			public = append([]byte(nil), uncompressed[1:]...)
 		}
 		signing, rest := identity.SigningKeyParts()
 		if len(rest) != 0 || !bytes.Equal(signing, public) {
@@ -621,7 +704,7 @@ func importLocalDestination(src []byte, offline *offlineSigning) (*LocalDestinat
 		destination:        append([]byte(nil), src[2:2+n]...),
 		hash:               identity.Hash(),
 		signingType:        signingType,
-		signingPublic:      append(ed25519.PublicKey(nil), public...),
+		signingPublic:      append([]byte(nil), public...),
 		signingPrivate:     private,
 		x25519Public:       [32]byte(x25519.PublicKey().Bytes()),
 		identityCryptoType: identity.CryptoKeyType(),

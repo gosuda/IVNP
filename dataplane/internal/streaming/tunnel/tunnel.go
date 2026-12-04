@@ -3,7 +3,6 @@ package streamingtunnel
 import (
 	"cmp"
 	"context"
-	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/base32"
 	"encoding/binary"
@@ -91,13 +90,12 @@ const (
 )
 
 const (
-	FlagSignatureIncluded  = 0x0008
-	FlagFromIncluded       = 0x0020
-	FlagDelayRequested     = 0x0040
-	FlagMaxPacketSize      = 0x0080
-	FlagOfflineSignature   = 0x0800
-	streamingKnownFlags    = FlagSynchronize | FlagClose | FlagReset | FlagSignatureIncluded | FlagFromIncluded | FlagDelayRequested | FlagMaxPacketSize | FlagNoACK | FlagOfflineSignature
-	streamingSignatureSize = ed25519.SignatureSize
+	FlagSignatureIncluded = 0x0008
+	FlagFromIncluded      = 0x0020
+	FlagDelayRequested    = 0x0040
+	FlagMaxPacketSize     = 0x0080
+	FlagOfflineSignature  = 0x0800
+	streamingKnownFlags   = FlagSynchronize | FlagClose | FlagReset | FlagSignatureIncluded | FlagFromIncluded | FlagDelayRequested | FlagMaxPacketSize | FlagNoACK | FlagOfflineSignature
 )
 
 var (
@@ -329,18 +327,19 @@ type TunnelNetwork struct {
 	synPeerPending map[foundation.Hash]int
 
 	// Non-pointer scalar fields below this line (not scanned by GC).
-	localHash         foundation.Hash
-	mu                sync.RWMutex
-	outboundMu        sync.RWMutex
-	acceptCapacity    int
-	readCapacity      int
-	retransmit        time.Duration
-	maxRetries        int
-	handshakeTimeout  time.Duration
-	maxPacketSize     int
-	delayedACKPackets int
-	delayedACKTimeout time.Duration
-	minRTO            time.Duration
+	localHash          foundation.Hash
+	mu                 sync.RWMutex
+	outboundMu         sync.RWMutex
+	localSignatureSize int
+	acceptCapacity     int
+	readCapacity       int
+	retransmit         time.Duration
+	maxRetries         int
+	handshakeTimeout   time.Duration
+	maxPacketSize      int
+	delayedACKPackets  int
+	delayedACKTimeout  time.Duration
+	minRTO             time.Duration
 	// +checklocks:mu
 	synRunning int
 	// +checklocks:mu
@@ -394,6 +393,7 @@ func NewTunnelNetwork(config TunnelNetworkConfig) (*TunnelNetwork, error) {
 		return nil, ErrTunnelIdentity
 	}
 	raw, localHash, sign := identity.Bytes(), config.Destination.Hash(), config.Destination.Sign
+	signingType := identity.SigningKeyType()
 	var offlineAuthorization []byte
 	if offline, ok := config.Destination.OfflineSignature(); ok {
 		offlineAuthorization = make([]byte, offline.SignedContentLen()+len(offline.Signature))
@@ -402,6 +402,11 @@ func NewTunnelNetwork(config TunnelNetworkConfig) (*TunnelNetwork, error) {
 			return nil, ErrTunnelIdentity
 		}
 		copy(offlineAuthorization[written:], offline.Signature)
+		signingType = offline.Type
+	}
+	localSignatureSize, ok := signingType.SignatureLen()
+	if !ok {
+		return nil, ErrTunnelIdentity
 	}
 	profile := config.Profile
 	maxPacketSize := profile.MaxPacketSize
@@ -485,6 +490,7 @@ func NewTunnelNetwork(config TunnelNetworkConfig) (*TunnelNetwork, error) {
 		localRaw:             raw,
 		localB32:             hashB32(localHash),
 		sign:                 sign,
+		localSignatureSize:   localSignatureSize,
 		offlineAuthorization: offlineAuthorization,
 		sender:               config.Sender,
 		acceptCapacity:       config.AcceptQueue,
@@ -4565,7 +4571,7 @@ type controlOptions struct {
 }
 
 func (n *TunnelNetwork) signedControl(packet Packet, options controlOptions) ([]byte, error) {
-	if n.sign == nil {
+	if n.sign == nil || n.localSignatureSize <= 0 {
 		return nil, ErrTunnelIdentity
 	}
 	if options.includeFrom {
@@ -4582,13 +4588,13 @@ func (n *TunnelNetwork) signedControl(packet Packet, options controlOptions) ([]
 		packet.Options = append(packet.Options, n.offlineAuthorization...)
 	}
 	packet.Flags |= FlagSignatureIncluded
-	packet.Options = append(packet.Options, make([]byte, streamingSignatureSize)...)
+	packet.Options = append(packet.Options, make([]byte, n.localSignatureSize)...)
 	wire, err := n.marshalPacket(packet)
 	if err != nil {
 		return nil, err
 	}
 	signature, err := n.sign(wire)
-	if err != nil || len(signature) != streamingSignatureSize {
+	if err != nil || len(signature) != n.localSignatureSize {
 		return nil, ErrTunnelIdentity
 	}
 	signatureOffset := 17 + len(packet.NACKs) + 5 + len(packet.Options) - len(signature)
