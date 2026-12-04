@@ -412,7 +412,20 @@ def swap_to(tag: str, layout: Layout) -> bool:
 def recover_interrupted_swap(layout: Layout) -> None:
     if not layout.swap_marker.exists():
         return
-    if container_exists(CONTAINER) and container_running():
+    replacement_launched = (
+        container_exists(PREVIOUS)
+        and container_exists(CONTAINER)
+        and container_running()
+    )
+    if replacement_launched and wait_healthy():
+        log(f"replacement {CONTAINER} is healthy; clearing swap marker")
+    elif replacement_launched:
+        log(
+            "replacement failed its health check after an interrupted swap; rolling back"
+        )
+        layout.failed_tag.write_text(current_tag() + "\n", encoding="utf-8")
+        restore_previous()
+    elif container_exists(CONTAINER) and container_running():
         log(f"swap marker found but {CONTAINER} is running; clearing marker")
     else:
         log(f"interrupted swap found; restoring {CONTAINER}")
@@ -524,10 +537,21 @@ def unprivileged_port_start() -> int:
     return int(path.read_text(encoding="ascii")) if path.exists() else 1024
 
 
+def require_timer_python() -> None:
+    probe = run(
+        "python3", "-c", "import sys; sys.exit(sys.version_info < (3, 11))", check=False
+    )
+    if probe.returncode != 0:
+        raise RuntimeError(
+            "python3 on PATH is older than 3.11; the update timer runs this script through it"
+        )
+
+
 def preflight(port: int, advertise_host: str | None) -> None:
-    for tool in ("docker", "gh", "systemctl"):
+    for tool in ("docker", "gh", "systemctl", "python3"):
         if shutil.which(tool) is None:
             raise RuntimeError(f"required command not found: {tool}")
+    require_timer_python()
     run("docker", "info")
     if not container_exists(CONTAINER):
         if port < unprivileged_port_start():
@@ -659,6 +683,7 @@ def install(
 
 def uninstall(layout: Layout) -> int:
     run("systemctl", "--user", "disable", "--now", f"{UPDATER_UNIT}.timer", check=False)
+    run("systemctl", "--user", "stop", f"{UPDATER_UNIT}.service", check=False)
     for name in unit_texts(layout):
         (unit_dir() / name).unlink(missing_ok=True)
     run("systemctl", "--user", "daemon-reload", check=False)
@@ -674,7 +699,8 @@ def uninstall(layout: Layout) -> int:
 
 
 def archive_entry(router_hash: str) -> bytes:
-    return f"routerInfo-{router_hash.replace('+', '-').replace('/', '_').rstrip('=')}.dat".encode()
+    raw_url_hash = router_hash.replace("~", "_").rstrip("=")
+    return f"routerInfo-{raw_url_hash}.dat".encode()
 
 
 def run_checks(checks: list[tuple[str, Callable[[], bool]]]) -> int:

@@ -88,7 +88,7 @@ python3 scripts/ivnpd-docker.py check
 | `install` | Verifies the release with `gh attestation verify`, pulls the image, writes `<dir>/data/ivnp.conf` if missing, validates it with `ivnpd -test-config`, starts the container, copies the script to `<dir>/bin`, and enables `ivnpd-updater.timer`. A rerun keeps the existing config and container. |
 | `update` | Run by the timer. Applies the newest stable release after the rollout delay below, with attestation, `-test-config` preflight, graceful drain, health wait, and rollback. `--dry-run` reports the decision; `--force` skips the delay and the failed-release guard. |
 | `check` | Prints PASS or FAIL for restart policy, boot enablement, lingering, timer state, `/healthz`, `network_id` 105, `/readyz` (`ready`, `floodfill_advertised`, `router_reachable`), log hygiene, and presence in the `netid=105` reseed archive and stats. Exits 1 on any failure. |
-| `uninstall` | Disables the timer, drains and removes the containers, and keeps the data directory. |
+| `uninstall` | Disables the timer, stops a running updater, drains and removes the containers, and keeps the data directory. |
 
 | Option | Default | Meaning |
 | :--- | :--- | :--- |
@@ -102,9 +102,10 @@ Design points:
 - The container uses `--network host` so that NAT-PMP and UPnP discovery reach the router. Without `advertise_host`, the node learns the public IPv4 from the gateway, maps the port, and republishes `RouterInfo` when the address changes.
 - The control API listens on `127.0.0.1:7650` with a generated bearer token, and metrics on `127.0.0.1:19090`. The image `HEALTHCHECK` is disabled because it probes port 9090 of the host under host networking; the updater polls `/healthz` on 19090 instead.
 - Update timing follows the [binary updater](#automated-updates--fleet-desynchronization): a release must be 4 hours old plus a per-release offset in `[0, 24h)` derived from a random local salt. The timer fires every 6 hours with up to 6 hours of random delay.
-- The updater writes `<dir>/updater/swap-in-progress` before it stops the running container. A run that finds the marker after a crash or reboot restores the previous container. A container that you stopped by hand, without a marker, stays stopped. After a host reboot during a swap, the node stays down until the next timer run (at most 6 hours between runs plus 6 hours of random delay).
+- The updater writes `<dir>/updater/swap-in-progress` before it stops the running container. A run that finds the marker after a crash or reboot restores the previous container. If the replacement container is already running, that run waits for `/healthz` first: it keeps a healthy replacement, and rolls back to the previous container and records the release as failed when the check fails. A container that you stopped by hand, without a marker, stays stopped. After a host reboot during a swap, the node stays down until the next timer run (at most 6 hours between runs plus 6 hours of random delay).
 - Back up `<dir>/data/state/router.keys`, `<dir>/data/state/router.state`, and `<dir>/data/ivnp.conf`; they hold the RouterHash identity.
 - The script installs a user unit named `ivnpd-updater`, the same name as the binary updater's system unit. Do not run it on a host that already runs the binary updater: both timers would run, and the host would carry a binary node and a container node on `ivnp_net`.
+- The timer runs the copied script through the `python3` that is on `PATH` when you run `install`. Preflight rejects a `python3` older than 3.11, because the script needs `datetime.UTC` and ISO timestamps that end in `Z`.
 
 ---
 
