@@ -950,7 +950,7 @@ func (m *VTLSManager) establishedConn(conn net.Conn) net.Conn {
 	idle := &ntcp2IdleConn{Conn: conn, timeout: m.idleTimeout}
 	idle.recordActivity()
 	if m.keepalive > 0 {
-		idle.nextKeepaliveNano.Store(time.Now().Add(jitteredKeepalive(m.keepalive)).UnixNano())
+		idle.nextKeepaliveNano.Store(time.Now().Add(idle.keepaliveJitter.Next(m.keepalive)).UnixNano())
 	}
 	if m.idleTimeout > 0 {
 		idle.mu.Lock()
@@ -985,7 +985,7 @@ func (m *VTLSManager) keepaliveLoop(ctx context.Context) {
 
 func (m *VTLSManager) sendKeepalives(ctx context.Context, now time.Time, sessions []*dataplanevtls.Session) {
 	nowNano := now.UnixNano()
-	minIdle := m.keepalive * 4 / 5
+	minIdle := keepaliveMinIdle(m.keepalive)
 	for _, session := range sessions {
 		tracked, ok := session.Conn().(*ntcp2IdleConn)
 		if !ok {
@@ -993,7 +993,7 @@ func (m *VTLSManager) sendKeepalives(ctx context.Context, now time.Time, session
 		}
 		nextNano := tracked.nextKeepaliveNano.Load()
 		if nextNano == 0 {
-			tracked.nextKeepaliveNano.Store(now.Add(jitteredKeepalive(m.keepalive)).UnixNano())
+			tracked.nextKeepaliveNano.Store(now.Add(tracked.keepaliveJitter.Next(m.keepalive)).UnixNano())
 			continue
 		}
 		if nowNano < nextNano {
@@ -1001,10 +1001,10 @@ func (m *VTLSManager) sendKeepalives(ctx context.Context, now time.Time, session
 		}
 		last := tracked.lastActivity()
 		if now.Sub(last) < minIdle {
-			tracked.nextKeepaliveNano.Store(last.Add(jitteredKeepalive(m.keepalive)).UnixNano())
+			tracked.nextKeepaliveNano.Store(last.Add(tracked.keepaliveJitter.Next(m.keepalive)).UnixNano())
 			continue
 		}
-		tracked.nextKeepaliveNano.Store(now.Add(jitteredKeepalive(m.keepalive)).UnixNano())
+		tracked.nextKeepaliveNano.Store(now.Add(tracked.keepaliveJitter.Next(m.keepalive)).UnixNano())
 		if tracked.keepaliveInFlight.Swap(true) {
 			continue
 		}
@@ -1013,7 +1013,9 @@ func (m *VTLSManager) sendKeepalives(ctx context.Context, now time.Time, session
 			writeCtx, cancel := context.WithTimeout(ctx, vtlsKeepaliveWriteTimeout)
 			defer cancel()
 			stop := context.AfterFunc(writeCtx, func() { _ = session.Close() })
-			err := session.WriteKeepalive()
+			var pad [vtlsKeepaliveMaxPad]byte
+			padLen := keepalivePaddingLen(vtlsKeepalivePadMean, vtlsKeepalivePadStd, 0, vtlsKeepaliveMaxPad)
+			err := session.WriteFrame(dataplanevtls.FrameKeepalive, pad[:padLen])
 			stopped := stop()
 			if err != nil || !stopped {
 				_ = session.Close()

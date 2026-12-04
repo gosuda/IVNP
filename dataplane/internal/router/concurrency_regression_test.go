@@ -161,40 +161,50 @@ func TestVQUICReassemblyRejectsOverlappingChunks(t *testing.T) {
 	sess.mu.Lock()
 	defer sess.mu.Unlock()
 
-	if out := reassembleVQUICChunkLocked(sess, dataplanevquic.I2NPChunk{
+	if out, _ := reassembleVQUICChunkLocked(sess, dataplanevquic.I2NPChunk{
 		MsgID: 1, Offset: 0, TotalLen: 12, Data: []byte("AAAA"),
 	}, nowNano); out != nil {
+		out.ReleaseSensitive()
 		t.Fatal("premature reassembly after first chunk")
 	}
 	// Overlapping chunk [2, 6) must be ignored without corrupting [0, 4) or
 	// inflating entry.received.
-	if out := reassembleVQUICChunkLocked(sess, dataplanevquic.I2NPChunk{
+	if out, _ := reassembleVQUICChunkLocked(sess, dataplanevquic.I2NPChunk{
 		MsgID: 1, Offset: 2, TotalLen: 12, Data: []byte("XXXX"),
 	}, nowNano); out != nil {
+		out.ReleaseSensitive()
 		t.Fatal("overlapping chunk completed reassembly")
 	}
 	// Duplicate chunk [0, 4) and empty chunk must also be ignored.
-	if out := reassembleVQUICChunkLocked(sess, dataplanevquic.I2NPChunk{
+	if out, _ := reassembleVQUICChunkLocked(sess, dataplanevquic.I2NPChunk{
 		MsgID: 1, Offset: 0, TotalLen: 12, Data: []byte("YYYY"),
 	}, nowNano); out != nil {
+		out.ReleaseSensitive()
 		t.Fatal("duplicate chunk completed reassembly")
 	}
-	if out := reassembleVQUICChunkLocked(sess, dataplanevquic.I2NPChunk{
+	if out, _ := reassembleVQUICChunkLocked(sess, dataplanevquic.I2NPChunk{
 		MsgID: 1, Offset: 4, TotalLen: 12, Data: nil,
 	}, nowNano); out != nil {
+		out.ReleaseSensitive()
 		t.Fatal("empty chunk completed reassembly")
 	}
 	// Supply remaining disjoint chunks out of order: [8, 12) then [4, 8).
-	if out := reassembleVQUICChunkLocked(sess, dataplanevquic.I2NPChunk{
+	if out, _ := reassembleVQUICChunkLocked(sess, dataplanevquic.I2NPChunk{
 		MsgID: 1, Offset: 8, TotalLen: 12, Data: []byte("CCCC"),
 	}, nowNano); out != nil {
+		out.ReleaseSensitive()
 		t.Fatal("premature reassembly before middle chunk")
 	}
-	got := reassembleVQUICChunkLocked(sess, dataplanevquic.I2NPChunk{
+	lease, gotLen := reassembleVQUICChunkLocked(sess, dataplanevquic.I2NPChunk{
 		MsgID: 1, Offset: 4, TotalLen: 12, Data: []byte("BBBB"),
 	}, nowNano)
-	if !bytes.Equal(got, []byte("AAAABBBBCCCC")) {
-		t.Fatalf("reassembled payload = %q, want %q", got, "AAAABBBBCCCC")
+	if lease == nil {
+		t.Fatal("expected completed reassembly lease")
+	}
+	defer lease.ReleaseSensitive()
+	got, ok := lease.Bytes(gotLen)
+	if !ok || !bytes.Equal(got, []byte("AAAABBBBCCCC")) {
+		t.Fatalf("reassembled payload = %q (ok=%t), want %q", got, ok, "AAAABBBBCCCC")
 	}
 }
 
