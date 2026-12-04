@@ -134,6 +134,7 @@ func verifyMultiHopLargeStream(t *testing.T, ctx context.Context, cliDest *ivnp.
 		t.Fatalf("2-hop dial echo: %v", err)
 	}
 	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(45 * time.Second))
 
 	info, ok := ivnp.ConnInfo(conn)
 	sigKey, sigErr := info.RemoteSigningKey()
@@ -153,6 +154,9 @@ func verifyMultiHopLargeStream(t *testing.T, ctx context.Context, cliDest *ivnp.
 			if cw, ok := conn.(interface{ CloseWrite() error }); ok {
 				werr = cw.CloseWrite()
 			}
+		}
+		if werr != nil {
+			_ = conn.Close()
 		}
 		writeErr <- werr
 	}()
@@ -183,6 +187,7 @@ func verifyConcurrentStreams(t *testing.T, ctx context.Context, cliDest *ivnp.De
 				return
 			}
 			defer c.Close()
+			_ = c.SetDeadline(time.Now().Add(30 * time.Second))
 			msg := fmt.Sprintf("concurrent-stream-%02d-%s", idx, strings.Repeat("x", 1024))
 			if _, err := c.Write([]byte(msg)); err != nil {
 				errCh <- err
@@ -238,6 +243,7 @@ func verifyOutboundOnlyClientStream(t *testing.T, ctx context.Context, outboundC
 		t.Fatalf("outbound-only client dial: %v", err)
 	}
 	defer c.Close()
+	_ = c.SetDeadline(time.Now().Add(30 * time.Second))
 
 	const msg = "hello-from-outbound-only-veil-client"
 	_, werr := c.Write([]byte(msg))
@@ -283,6 +289,7 @@ func verifyDirectFirstStream(t *testing.T, ctx context.Context, appServer, appCl
 		t.Fatalf("DirectFirst dial: %v", err)
 	}
 	defer c.Close()
+	_ = c.SetDeadline(time.Now().Add(30 * time.Second))
 
 	const msg = "direct-first-ok"
 	_, _ = c.Write([]byte(msg))
@@ -323,6 +330,7 @@ func verifyGarlicMLKEM1024Stream(t *testing.T, ctx context.Context, cliDest *ivn
 		t.Fatalf("dial MLKEM1024 dest: %v", err)
 	}
 	defer c.Close()
+	_ = c.SetDeadline(time.Now().Add(30 * time.Second))
 
 	const msg = "garlic-mlkem1024-ok"
 	_, _ = c.Write([]byte(msg))
@@ -566,6 +574,7 @@ func verifyEncryptedLeaseSets(t *testing.T, ctx context.Context, appServer, appC
 		if err != nil {
 			t.Fatalf("ELS2-DH authorized dial failed: %v", err)
 		}
+		_ = c.SetDeadline(time.Now().Add(30 * time.Second))
 		const msg = "els2-dh-secret-ok"
 		_, _ = c.Write([]byte(msg))
 		buf := make([]byte, len(msg))
@@ -642,6 +651,7 @@ func verifyEncryptedLeaseSets(t *testing.T, ctx context.Context, appServer, appC
 		if err != nil {
 			t.Fatalf("ELS2-PSK authorized dial failed: %v", err)
 		}
+		_ = c.SetDeadline(time.Now().Add(30 * time.Second))
 		const msg = "els2-psk-secret-ok"
 		_, _ = c.Write([]byte(msg))
 		buf := make([]byte, len(msg))

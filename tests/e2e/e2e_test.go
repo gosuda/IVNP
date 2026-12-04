@@ -45,6 +45,17 @@ func totalNodeCount(fullRelays int) int {
 	return numFloodfills + fullRelays + numSpecialRelays + numEdgeNodes + numDaemons
 }
 
+func suiteContext(t *testing.T) (context.Context, context.CancelFunc) {
+	t.Helper()
+	const cleanupHeadroom = 30 * time.Second
+	if deadline, ok := t.Deadline(); ok {
+		if remaining := time.Until(deadline); remaining > cleanupHeadroom+15*time.Second {
+			return context.WithDeadline(t.Context(), deadline.Add(-cleanupHeadroom))
+		}
+	}
+	return context.WithTimeout(t.Context(), 5*time.Minute+30*time.Second)
+}
+
 func TestE2EFullMesh(t *testing.T) {
 	startTime := time.Now()
 	baseGoroutines := runtime.NumGoroutine()
@@ -57,7 +68,7 @@ func TestE2EFullMesh(t *testing.T) {
 	t.Logf("Subnet /16 restrictions: DISABLED (BucketSubnetQuota=0, IPRestriction=0, PeerAddressPolicyAny)")
 	t.Logf("Baseline goroutines: %d", baseGoroutines)
 
-	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Minute)
+	ctx, cancel := suiteContext(t)
 	defer cancel()
 
 	cluster := startE2ECluster(t, ctx, fullRelays)

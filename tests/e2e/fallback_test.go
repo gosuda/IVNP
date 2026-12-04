@@ -35,13 +35,12 @@ func startMockTCPFallback() (string, *atomic.Int64, func(), error) {
 			go func(conn net.Conn) {
 				defer conn.Close()
 				_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
-				buf := make([]byte, 4096)
-				n, err := conn.Read(buf)
-				if err != nil || n == 0 {
+				var hdr [2]byte
+				if _, err := io.ReadFull(conn, hdr[:]); err != nil {
 					return
 				}
 				// Verify we received the raw TLS record starting with 0x16 0x03.
-				if n >= 2 && buf[0] == 0x16 && buf[1] == 0x03 {
+				if hdr[0] == 0x16 && hdr[1] == 0x03 {
 					_, _ = conn.Write([]byte("MOCK-HTTP2-FALLBACK-OK\r\n"))
 					return
 				}
@@ -107,12 +106,11 @@ func verifyActiveProbeFallback(t *testing.T, ctx context.Context, cluster *e2eCl
 		if _, err := conn.Write(ch); err != nil {
 			t.Fatalf("write VTLS probe: %v", err)
 		}
-		resp := make([]byte, 128)
-		n, err := conn.Read(resp)
+		resp, err := io.ReadAll(conn)
 		if err != nil {
 			t.Fatalf("read VTLS fallback reply: %v", err)
 		}
-		got := string(resp[:n])
+		got := string(resp)
 		if !strings.Contains(got, "MOCK-HTTP2-FALLBACK-OK") {
 			t.Fatalf("VTLS fallback reply = %q, want MOCK-HTTP2-FALLBACK-OK", got)
 		}
@@ -226,20 +224,57 @@ func buildUnauthTLSClientHello(sni string) []byte {
 func verifyNonPQVeilHandshakes(t *testing.T, ctx context.Context, cluster *e2eCluster) {
 	t.Helper()
 
-	vtlsOnly := cluster.vtlsOnly.router
-	vquicOnly := cluster.vquicOnly.router
 	quad9Router := cluster.nonPQQuad9.router
-
 	riQuad9, err := quad9Router.ExportLocalRouterInfo(ivnp.NetworkNameIVNP)
 	if err != nil {
 		t.Fatalf("export quad9 RI: %v", err)
 	}
-	if _, err := vtlsOnly.ImportRouterInfo(ctx, ivnp.NetworkNameIVNP, riQuad9); err != nil {
-		t.Fatalf("vtls-only import quad9 RI: %v", err)
+
+	// Snapshot dns.quad9.net counters BEFORE creating the probe clients so handshakes triggered
+	// either during exploratory bootstrap or during DirectDestination dial are both accounted for.
+	beforeQuad9, err := quad9Router.Metrics(ivnp.NetworkNameIVNP)
+	if err != nil {
+		t.Fatalf("quad9 metrics before: %v", err)
 	}
-	if _, err := vquicOnly.ImportRouterInfo(ctx, ivnp.NetworkNameIVNP, riQuad9); err != nil {
-		t.Fatalf("vquic-only import quad9 RI: %v", err)
+
+	// Use fresh outbound-only single-transport clients (zero listeners) seeded with the cluster
+	// floodfills and riQuad9. Zero listeners ensure nonPQQuad9 can never open a reverse PQ session
+	// to them, while floodfill seeds allow NetDB LeaseSet2 resolution for destQuad9 before dialing
+	// dns.quad9.net directly via X25519.
+	probeSeeds := make([][]byte, 0, len(cluster.seedRIs)+1)
+	probeSeeds = append(probeSeeds, cluster.seedRIs...)
+	probeSeeds = append(probeSeeds, riQuad9)
+	newProbeClient := func(extra ...ivnp.NetworkOption) *ivnp.Router {
+		opts := []ivnp.NetworkOption{
+			ivnp.WithDisableReseed(),
+			ivnp.WithOutboundOnly(),
+			ivnp.WithParticipation(ivnp.ParticipationClient),
+			ivnp.WithPeerAddressPolicy(ivnp.PeerAddressPolicyAny),
+			ivnp.WithBucketSubnetQuota(0),
+			ivnp.WithIPRestriction(0),
+			ivnp.WithNetDBConfig(ivnp.NetDBConfig{
+				DisableBucketSubnetQuota:  true,
+				MinRouters:                4,
+				RouterInfoFloodfillK:      3,
+				LeaseSetFloodfillK:        3,
+				ExplorationBootstrapDelay: 250 * time.Millisecond,
+				ExplorationSteadyDelay:    2 * time.Second,
+			}),
+			ivnp.WithTunnelTiming(2*time.Second, 5*time.Second, 2),
+			ivnp.WithPeerSeeds(probeSeeds...),
+		}
+		opts = append(opts, extra...)
+		r, err := ivnp.NewRouter(ctx, ivnp.NewRouterConfig(ivnp.IVNPNetwork(opts...)).With(ivnp.WithLogger(cluster.logger)))
+		if err != nil {
+			t.Fatalf("start non-PQ probe client: %v", err)
+		}
+		return r
 	}
+
+	vtlsProbe := newProbeClient(ivnp.WithDisableNTCP2(), ivnp.WithDisableSSU2(), ivnp.WithDisableVQUIC())
+	defer vtlsProbe.Close()
+	vquicProbe := newProbeClient(ivnp.WithDisableNTCP2(), ivnp.WithDisableSSU2(), ivnp.WithDisableVTLS())
+	defer vquicProbe.Close()
 
 	destQuad9, err := quad9Router.NewDestination(ctx, ivnp.DirectDestinationConfig())
 	if err != nil {
@@ -260,31 +295,34 @@ func verifyNonPQVeilHandshakes(t *testing.T, ctx context.Context, cluster *e2eCl
 			}
 			go func(conn net.Conn) {
 				defer conn.Close()
+				_ = conn.SetDeadline(time.Now().Add(15 * time.Second))
 				_, _ = io.Copy(conn, conn)
 			}(c)
 		}
 	}()
-
-	beforeVTLS, _ := vtlsOnly.Metrics(ivnp.NetworkNameIVNP)
-	beforeVQUIC, _ := vquicOnly.Metrics(ivnp.NetworkNameIVNP)
 
 	target := net.JoinHostPort(destQuad9.B32(), "9024")
 	for _, tc := range []struct {
 		name string
 		r    *ivnp.Router
 	}{
-		{"vtls-only->quad9", vtlsOnly},
-		{"vquic-only->quad9", vquicOnly},
+		{"vtls-probe->quad9", vtlsProbe},
+		{"vquic-probe->quad9", vquicProbe},
 	} {
-		cd, err := tc.r.NewDestination(ctx, ivnp.DirectDestinationConfig())
+		destCtx, cancelDest := context.WithTimeout(ctx, 30*time.Second)
+		cd, err := tc.r.NewDestination(destCtx, ivnp.DirectDestinationConfig())
+		cancelDest()
 		if err != nil {
 			t.Fatalf("%s dest: %v", tc.name, err)
 		}
-		c, err := cd.DialContext(ctx, ivnp.NetworkNameIVNP, target)
+		dialCtx, cancelDial := context.WithTimeout(ctx, 30*time.Second)
+		c, err := cd.DialContext(dialCtx, ivnp.NetworkNameIVNP, target)
+		cancelDial()
 		if err != nil {
 			_ = cd.Close()
 			t.Fatalf("%s dial: %v", tc.name, err)
 		}
+		_ = c.SetDeadline(time.Now().Add(15 * time.Second))
 		msg := "non-pq-check:" + tc.name
 		_, werr := c.Write([]byte(msg))
 		buf := make([]byte, len(msg))
@@ -299,30 +337,37 @@ func verifyNonPQVeilHandshakes(t *testing.T, ctx context.Context, cluster *e2eCl
 		}
 	}
 
-	snapVTLS, _ := vtlsOnly.Metrics(ivnp.NetworkNameIVNP)
-	snapVQUIC, _ := vquicOnly.Metrics(ivnp.NetworkNameIVNP)
+	snapVTLS, err := vtlsProbe.Metrics(ivnp.NetworkNameIVNP)
+	if err != nil {
+		t.Fatalf("vtls probe metrics: %v", err)
+	}
+	snapVQUIC, err := vquicProbe.Metrics(ivnp.NetworkNameIVNP)
+	if err != nil {
+		t.Fatalf("vquic probe metrics: %v", err)
+	}
 	snapQuad9, err := quad9Router.Metrics(ivnp.NetworkNameIVNP)
 	if err != nil {
-		t.Fatalf("quad9 metrics: %v", err)
+		t.Fatalf("quad9 metrics after: %v", err)
 	}
-	t.Logf("dns.quad9.net relay counters: VTLS(x25519=%d, pq=%d) VQUIC(x25519=%d, pq=%d) | client deltas: VTLS-x25519=+%d VQUIC-x25519=+%d",
-		snapQuad9.Transport.VTLSHandshakeX25519, snapQuad9.Transport.VTLSHandshakeX25519MLKEM768,
-		snapQuad9.Transport.VQUICHandshakeX25519, snapQuad9.Transport.VQUICHandshakeX25519MLKEM768,
-		snapVTLS.Transport.VTLSHandshakeX25519-beforeVTLS.Transport.VTLSHandshakeX25519,
-		snapVQUIC.Transport.VQUICHandshakeX25519-beforeVQUIC.Transport.VQUICHandshakeX25519)
+	quad9VTLSDelta := snapQuad9.Transport.VTLSHandshakeX25519 - beforeQuad9.Transport.VTLSHandshakeX25519
+	quad9VQUICDelta := snapQuad9.Transport.VQUICHandshakeX25519 - beforeQuad9.Transport.VQUICHandshakeX25519
+	t.Logf("dns.quad9.net relay deltas: VTLS-x25519=+%d VQUIC-x25519=+%d | probe client totals: VTLS(x25519=%d pq=%d) VQUIC(x25519=%d pq=%d)",
+		quad9VTLSDelta, quad9VQUICDelta,
+		snapVTLS.Transport.VTLSHandshakeX25519, snapVTLS.Transport.VTLSHandshakeX25519MLKEM768,
+		snapVQUIC.Transport.VQUICHandshakeX25519, snapVQUIC.Transport.VQUICHandshakeX25519MLKEM768)
 
-	if snapQuad9.Transport.VTLSHandshakeX25519 == 0 {
-		t.Fatal("expected VTLS X25519 handshake on dns.quad9.net relay, got 0")
+	if quad9VTLSDelta == 0 {
+		t.Fatal("expected VTLS X25519 handshake increment on dns.quad9.net relay, got +0")
 	}
-	if snapQuad9.Transport.VQUICHandshakeX25519 == 0 {
-		t.Fatal("expected VQUIC X25519 handshake on dns.quad9.net relay, got 0")
+	if quad9VQUICDelta == 0 {
+		t.Fatal("expected VQUIC X25519 handshake increment on dns.quad9.net relay, got +0")
 	}
 	if snapVTLS.Transport.VTLSHandshakeX25519 == 0 {
-		t.Fatalf("expected VTLS-only client to record X25519 handshake with dns.quad9.net (before=%d after=%d)",
-			beforeVTLS.Transport.VTLSHandshakeX25519, snapVTLS.Transport.VTLSHandshakeX25519)
+		t.Fatalf("expected VTLS probe client to record X25519 handshake with dns.quad9.net: x25519=%d pq=%d",
+			snapVTLS.Transport.VTLSHandshakeX25519, snapVTLS.Transport.VTLSHandshakeX25519MLKEM768)
 	}
 	if snapVQUIC.Transport.VQUICHandshakeX25519 == 0 {
-		t.Fatalf("expected VQUIC-only client to record X25519 handshake with dns.quad9.net (before=%d after=%d)",
-			beforeVQUIC.Transport.VQUICHandshakeX25519, snapVQUIC.Transport.VQUICHandshakeX25519)
+		t.Fatalf("expected VQUIC probe client to record X25519 handshake with dns.quad9.net: x25519=%d pq=%d",
+			snapVQUIC.Transport.VQUICHandshakeX25519, snapVQUIC.Transport.VQUICHandshakeX25519MLKEM768)
 	}
 }

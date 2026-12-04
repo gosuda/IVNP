@@ -23,38 +23,55 @@ import (
 	"gosuda.org/ivnp/foundation"
 )
 
-func pickFreePort(network string) (int, error) {
+func reserveFreePort(network string) (int, io.Closer, error) {
 	if network == "udp" {
 		pc, err := net.ListenPacket("udp", "127.0.0.1:0")
 		if err != nil {
-			return 0, err
+			return 0, nil, err
 		}
-		port := pc.LocalAddr().(*net.UDPAddr).Port
-		_ = pc.Close()
-		return port, nil
+		return pc.LocalAddr().(*net.UDPAddr).Port, pc, nil
 	}
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
-	port := ln.Addr().(*net.TCPAddr).Port
-	_ = ln.Close()
-	return port, nil
+	return ln.Addr().(*net.TCPAddr).Port, ln, nil
 }
 
 func startDaemon(ctx context.Context, id int, name, binPath, dir string, seedFiles []string, leaseSetEncTypes string, enableProxiesAndWebUI bool) (*daemonProc, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
-	samPort, err := pickFreePort("tcp")
+
+	// Hold reserved sockets open until after -test-config completes so two listeners on the
+	// same daemon never collide and the TOCTOU window before ivnpd binds is minimized.
+	var reserved []io.Closer
+	releaseReserved := func() {
+		for _, c := range reserved {
+			_ = c.Close()
+		}
+		reserved = nil
+	}
+	defer releaseReserved()
+
+	reserve := func(network string) (int, error) {
+		port, c, err := reserveFreePort(network)
+		if err != nil {
+			return 0, err
+		}
+		reserved = append(reserved, c)
+		return port, nil
+	}
+
+	samPort, err := reserve("tcp")
 	if err != nil {
 		return nil, err
 	}
-	samUDPPort, err := pickFreePort("udp")
+	samUDPPort, err := reserve("udp")
 	if err != nil {
 		return nil, err
 	}
-	metricsPort, err := pickFreePort("tcp")
+	metricsPort, err := reserve("tcp")
 	if err != nil {
 		return nil, err
 	}
@@ -62,23 +79,15 @@ func startDaemon(ctx context.Context, id int, name, binPath, dir string, seedFil
 	socks5Port := 0
 	webuiPort := 0
 	if enableProxiesAndWebUI {
-		if httpProxyPort, err = pickFreePort("tcp"); err != nil {
+		if httpProxyPort, err = reserve("tcp"); err != nil {
 			return nil, err
 		}
-		if socks5Port, err = pickFreePort("tcp"); err != nil {
+		if socks5Port, err = reserve("tcp"); err != nil {
 			return nil, err
 		}
-		if webuiPort, err = pickFreePort("tcp"); err != nil {
+		if webuiPort, err = reserve("tcp"); err != nil {
 			return nil, err
 		}
-	}
-	tcpPort, err := pickFreePort("tcp")
-	if err != nil {
-		return nil, err
-	}
-	udpPort, err := pickFreePort("udp")
-	if err != nil {
-		return nil, err
 	}
 
 	var conf bytes.Buffer
@@ -91,10 +100,11 @@ func startDaemon(ctx context.Context, id int, name, binPath, dir string, seedFil
 	fmt.Fprintf(&conf, "\n[netdb]\nbucket_subnet_quota = 0\nmin_routers = 4\nrouter_info_floodfill_k = 3\nlease_set_floodfill_k = 3\nexploration_bootstrap_delay = 250ms\nexploration_steady_delay = 2s\nbootstrap_router_info_files = %s\n\n",
 		strings.Join(seedFiles, ","))
 	fmt.Fprintf(&conf, "[tunnel]\nhops = 1\nip_restriction = 0\nmaintenance_interval = 2s\nprobe_timeout = 5s\n\n")
-	fmt.Fprintf(&conf, "[ntcp2]\nenabled = true\nbind_host = 127.0.0.1\nbind_port = %d\nadvertise_host = 127.0.0.1\nadvertise_port = %d\nshare_port = true\n\n", tcpPort, tcpPort)
-	fmt.Fprintf(&conf, "[ssu2]\nenabled = true\nbind_host = 127.0.0.1\nbind_port = %d\nadvertise_host = 127.0.0.1\nadvertise_port = %d\nshare_port = true\n\n", udpPort, udpPort)
-	fmt.Fprintf(&conf, "[vtls]\nenabled = true\nbind_host = 127.0.0.1\nbind_port = %d\nadvertise_host = 127.0.0.1\nadvertise_port = %d\nshare_port = true\n\n", tcpPort, tcpPort)
-	fmt.Fprintf(&conf, "[vquic]\nenabled = true\nbind_host = 127.0.0.1\nbind_port = %d\nadvertise_host = 127.0.0.1\nadvertise_port = %d\nshare_port = true\n\n", udpPort, udpPort)
+	// Ephemeral OS-assigned shared transport ports eliminate pre-pick port races entirely.
+	fmt.Fprintf(&conf, "[ntcp2]\nenabled = true\nbind_host = 127.0.0.1\nbind_port = 0\nadvertise_host = 127.0.0.1\nadvertise_port = 0\nshare_port = true\n\n")
+	fmt.Fprintf(&conf, "[ssu2]\nenabled = true\nbind_host = 127.0.0.1\nbind_port = 0\nadvertise_host = 127.0.0.1\nadvertise_port = 0\nshare_port = true\n\n")
+	fmt.Fprintf(&conf, "[vtls]\nenabled = true\nbind_host = 127.0.0.1\nbind_port = 0\nadvertise_host = 127.0.0.1\nadvertise_port = 0\nshare_port = true\n\n")
+	fmt.Fprintf(&conf, "[vquic]\nenabled = true\nbind_host = 127.0.0.1\nbind_port = 0\nadvertise_host = 127.0.0.1\nadvertise_port = 0\nshare_port = true\n\n")
 	fmt.Fprintf(&conf, "[reseed]\nenabled = false\n\n")
 	fmt.Fprintf(&conf, "[sam]\nenabled = true\nlisten_host = 127.0.0.1\nlisten_port = %d\nudp_host = 127.0.0.1\nudp_port = %d\n\n", samPort, samUDPPort)
 	fmt.Fprintf(&conf, "[metrics]\nenabled = true\nlisten_host = 127.0.0.1\nlisten_port = %d\n\n", metricsPort)
@@ -112,17 +122,22 @@ func startDaemon(ctx context.Context, id int, name, binPath, dir string, seedFil
 		return nil, err
 	}
 
-	checkCmd := exec.CommandContext(ctx, binPath, "-config", confPath, "-test-config")
-	if out, err := checkCmd.CombinedOutput(); err != nil {
-		return nil, fmt.Errorf("%s -test-config failed: %w (%s)", name, err, string(out))
-	}
-
 	args := []string{"-config", confPath}
 	if enableProxiesAndWebUI {
 		args = append(args, "-webui=true", "-webui-listen", fmt.Sprintf("127.0.0.1:%d", webuiPort), "-http-proxy=true", "-socks5=true")
 	} else {
 		args = append(args, "-webui=false", "-http-proxy=false", "-socks5=false")
 	}
+
+	checkArgs := append(append([]string(nil), args...), "-test-config")
+	checkCmd := exec.CommandContext(ctx, binPath, checkArgs...)
+	if out, err := checkCmd.CombinedOutput(); err != nil {
+		return nil, fmt.Errorf("%s -test-config failed: %w (%s)", name, err, string(out))
+	}
+
+	// Release reserved client service ports immediately before launching ivnpd.
+	releaseReserved()
+
 	cmd := exec.Command(binPath, args...)
 	logs := &lockedBuffer{}
 	cmd.Stdout = logs
@@ -139,7 +154,12 @@ func startDaemon(ctx context.Context, id int, name, binPath, dir string, seedFil
 		samAddr:    fmt.Sprintf("127.0.0.1:%d", samPort),
 		metricsURL: fmt.Sprintf("http://127.0.0.1:%d", metricsPort),
 		logBuf:     logs,
+		waitDone:   make(chan struct{}),
 	}
+	go func() {
+		dp.waitErr = cmd.Wait()
+		close(dp.waitDone)
+	}()
 	if enableProxiesAndWebUI {
 		dp.httpProxy = fmt.Sprintf("http://127.0.0.1:%d", httpProxyPort)
 		dp.socks5Proxy = fmt.Sprintf("127.0.0.1:%d", socks5Port)
@@ -283,13 +303,23 @@ func verifySOCKS5Proxy(t *testing.T, ctx context.Context, d0 *daemonProc, eepsit
 	}
 	switch repHdr[3] {
 	case 0x01:
-		_, _ = io.ReadFull(conn, make([]byte, 6))
+		if _, err := io.ReadFull(conn, make([]byte, 6)); err != nil {
+			t.Fatalf("read SOCKS5 IPv4 bind addr: %v", err)
+		}
 	case 0x03:
 		lb := make([]byte, 1)
-		_, _ = io.ReadFull(conn, lb)
-		_, _ = io.ReadFull(conn, make([]byte, int(lb[0])+2))
+		if _, err := io.ReadFull(conn, lb); err != nil {
+			t.Fatalf("read SOCKS5 domain len: %v", err)
+		}
+		if _, err := io.ReadFull(conn, make([]byte, int(lb[0])+2)); err != nil {
+			t.Fatalf("read SOCKS5 domain bind addr: %v", err)
+		}
 	case 0x04:
-		_, _ = io.ReadFull(conn, make([]byte, 18))
+		if _, err := io.ReadFull(conn, make([]byte, 18)); err != nil {
+			t.Fatalf("read SOCKS5 IPv6 bind addr: %v", err)
+		}
+	default:
+		t.Fatalf("SOCKS5 unexpected ATYP: 0x%02x", repHdr[3])
 	}
 
 	httpReq := fmt.Sprintf("GET %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n", e2eEepsitePath, eepsiteB32)
@@ -426,6 +456,7 @@ func verifySAMv33(t *testing.T, ctx context.Context, d0, d1 *daemonProc, embedde
 	if _, err := io.WriteString(accConn, "STREAM ACCEPT ID=e2e-s0 SILENT=false\n"); err != nil {
 		t.Fatalf("write SAM d0 STREAM ACCEPT: %v", err)
 	}
+	const samMsg = "sam-v33-pqc-e2e-echo"
 	accErrCh := make(chan error, 1)
 	go func() {
 		statusLine, err := rdAcc.ReadString('\n')
@@ -437,13 +468,12 @@ func verifySAMv33(t *testing.T, ctx context.Context, d0, d1 *daemonProc, embedde
 			accErrCh <- err
 			return
 		}
-		buf := make([]byte, 256)
-		n, err := rdAcc.Read(buf)
-		if err != nil {
+		buf := make([]byte, len(samMsg))
+		if _, err := io.ReadFull(rdAcc, buf); err != nil {
 			accErrCh <- err
 			return
 		}
-		_, werr := accConn.Write(buf[:n])
+		_, werr := accConn.Write(buf)
 		accErrCh <- werr
 	}()
 
@@ -476,7 +506,6 @@ func verifySAMv33(t *testing.T, ctx context.Context, d0, d1 *daemonProc, embedde
 	if line, err := samCommand(dialConn, rdDial, "STREAM CONNECT ID=e2e-s1 DESTINATION="+destA+" SILENT=false"); err != nil || !strings.Contains(line, "RESULT=OK") {
 		t.Fatalf("SAM d1 STREAM CONNECT: %q err=%v", line, err)
 	}
-	const samMsg = "sam-v33-pqc-e2e-echo"
 	if _, err := io.WriteString(dialConn, samMsg); err != nil {
 		t.Fatalf("SAM d1 write: %v", err)
 	}
@@ -533,6 +562,7 @@ func verifySAMv33(t *testing.T, ctx context.Context, d0, d1 *daemonProc, embedde
 	if _, err := io.WriteString(accC, "STREAM ACCEPT ID=e2e-s1-1024 SILENT=false\n"); err != nil {
 		t.Fatalf("write SAM d1-C STREAM ACCEPT: %v", err)
 	}
+	const msgC = "embedded->ivnpd1-mlkem1024-ok"
 	accCErr := make(chan error, 1)
 	go func() {
 		statusLine, err := rdAccC.ReadString('\n')
@@ -544,13 +574,12 @@ func verifySAMv33(t *testing.T, ctx context.Context, d0, d1 *daemonProc, embedde
 			accCErr <- err
 			return
 		}
-		b := make([]byte, 128)
-		n, err := rdAccC.Read(b)
-		if err != nil {
+		b := make([]byte, len(msgC))
+		if _, err := io.ReadFull(rdAccC, b); err != nil {
 			accCErr <- err
 			return
 		}
-		_, werr := accC.Write(b[:n])
+		_, werr := accC.Write(b)
 		accCErr <- werr
 	}()
 
@@ -563,7 +592,7 @@ func verifySAMv33(t *testing.T, ctx context.Context, d0, d1 *daemonProc, embedde
 	if err != nil {
 		t.Fatalf("embedded dial ivnpd-1 SAM MLKEM1024 session: %v", err)
 	}
-	const msgC = "embedded->ivnpd1-mlkem1024-ok"
+	_ = ec.SetDeadline(time.Now().Add(30 * time.Second))
 	_, _ = ec.Write([]byte(msgC))
 	bufC := make([]byte, len(msgC))
 	_, rerrC := io.ReadFull(ec, bufC)

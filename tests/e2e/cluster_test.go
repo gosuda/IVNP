@@ -47,7 +47,30 @@ type daemonProc struct {
 	metricsURL  string
 	webuiURL    string
 	logBuf      *lockedBuffer
-	reaped      bool
+	waitDone    chan struct{}
+	waitErr     error
+}
+
+func (d *daemonProc) hasExited() (bool, error) {
+	select {
+	case <-d.waitDone:
+		return true, d.waitErr
+	default:
+		return false, nil
+	}
+}
+
+func (d *daemonProc) killAndWait() {
+	if d == nil || d.cmd == nil || d.cmd.Process == nil {
+		return
+	}
+	select {
+	case <-d.waitDone:
+		return
+	default:
+		_ = d.cmd.Process.Kill()
+		<-d.waitDone
+	}
 }
 
 type lockedBuffer struct {
@@ -72,6 +95,7 @@ type e2eCluster struct {
 	totalNodes int
 	nodes      []*e2eNode
 	fullRelays []*e2eNode
+	seedRIs    [][]byte
 
 	vtlsOnly       *e2eNode
 	vquicOnly      *e2eNode
@@ -86,6 +110,7 @@ type e2eCluster struct {
 
 	daemons []*daemonProc
 
+	logger        *slog.Logger
 	warnLogs      *lockedBuffer
 	appServerLogs *lockedBuffer
 
@@ -134,12 +159,7 @@ func (c *e2eCluster) cleanupSafetyNet() {
 	c.stopEepsite()
 	c.stopFallbacks()
 	for _, d := range c.daemons {
-		if d == nil || d.reaped || d.cmd == nil || d.cmd.Process == nil {
-			continue
-		}
-		_ = d.cmd.Process.Kill()
-		_ = d.cmd.Wait()
-		d.reaped = true
+		d.killAndWait()
 	}
 	for _, n := range c.nodes {
 		if n != nil && n.router != nil {
@@ -177,6 +197,7 @@ func startE2ECluster(t *testing.T, ctx context.Context, fullRelays int) *e2eClus
 		totalNodes:    totalNodeCount(fullRelays),
 		nodes:         make([]*e2eNode, 0, totalNodeCount(fullRelays)-numDaemons),
 		fullRelays:    make([]*e2eNode, 0, fullRelays),
+		logger:        logger,
 		warnLogs:      warnLogs,
 		appServerLogs: appServerLogs,
 	}
@@ -242,13 +263,15 @@ func startE2ECluster(t *testing.T, ctx context.Context, fullRelays int) *e2eClus
 		if err != nil {
 			t.Fatalf("start floodfill %d: %v", i, err)
 		}
+		node := addNode("floodfill", true, true, r)
 		ri, err := r.ExportLocalRouterInfo(ivnp.NetworkNameIVNP)
 		if err != nil {
 			t.Fatalf("export floodfill %d RI: %v", i, err)
 		}
 		seedRIs = append(seedRIs, ri)
-		floodfills = append(floodfills, addNode("floodfill", true, true, r))
+		floodfills = append(floodfills, node)
 	}
+	cluster.seedRIs = seedRIs
 	for i := 0; i < numFloodfills; i++ {
 		for j := 0; j < numFloodfills; j++ {
 			if i == j {
@@ -633,7 +656,7 @@ func auditDualVeilAutoPin(t *testing.T, n *e2eNode, optsByStyle map[string]map[s
 		}
 	}
 	classCounts[vo["sc"]]++
-	for slot := uint16(0); slot < 64; slot++ {
+	for slot := uint16(0); slot < 128; slot++ {
 		if !bs.Has(slot) {
 			continue
 		}
@@ -755,6 +778,9 @@ func (c *e2eCluster) waitConvergence(t *testing.T, ctx context.Context) {
 		daemonsReady := true
 		daemonRouters := make([]uint64, len(c.daemons))
 		for i, d := range c.daemons {
+			if exited, exitErr := d.hasExited(); exited {
+				t.Fatalf("%s exited prematurely during convergence (err=%v)\nlogs:\n%s", d.name, exitErr, d.logBuf.String())
+			}
 			status, err := httpGetStatus(ctx, httpClient, d.metricsURL+"/readyz")
 			if err != nil || status != http.StatusOK {
 				daemonsReady = false
@@ -890,20 +916,15 @@ func (c *e2eCluster) shutdownAndCheckLeaks(t *testing.T, baseGoroutines int) {
 		if err != nil {
 			t.Fatalf("stop %s: %v", d.name, err)
 		}
-		done := make(chan error, 1)
-		go func(cmd *exec.Cmd) { done <- cmd.Wait() }(d.cmd)
 		timer := time.NewTimer(15 * time.Second)
 		select {
-		case waitErr := <-done:
+		case <-d.waitDone:
 			timer.Stop()
-			d.reaped = true
-			if expectClean && waitErr != nil {
-				t.Fatalf("%s exit error: %v\nlogs:\n%s", d.name, waitErr, d.logBuf.String())
+			if expectClean && d.waitErr != nil {
+				t.Fatalf("%s exit error: %v\nlogs:\n%s", d.name, d.waitErr, d.logBuf.String())
 			}
 		case <-timer.C:
-			_ = d.cmd.Process.Kill()
-			<-done
-			d.reaped = true
+			d.killAndWait()
 			t.Fatalf("%s did not exit within 15s", d.name)
 		}
 		if logs := strings.TrimSpace(d.logBuf.String()); logs != "" {
