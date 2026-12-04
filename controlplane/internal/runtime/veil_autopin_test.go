@@ -164,3 +164,31 @@ func TestVeilNonStandardPortWarnerLogsOncePerTransport(t *testing.T) {
 		t.Fatalf("expected exactly one warning per transport, got:\n%s", out)
 	}
 }
+
+func TestLegacyCompatSNIsForPinnedSlots(t *testing.T) {
+	// Pure v1 slots (0..48) emit no sni= overhead.
+	var v1Only dataplane.VeilSNISlotBitset
+	v1Only.Set(27) // fonts.gstatic.com (AddedInVersion=1)
+	v1Only.Set(38) // dl.k8s.io (AddedInVersion=1)
+	if got := legacyCompatSNIsForPinnedSlots(v1Only); len(got) != 0 {
+		t.Fatalf("pure v1 slots emitted compat SNIs %v, want empty", got)
+	}
+
+	// Mixed v1+v3 cohort (apple-music-api: slot 16 + slot 55) emits v3 hostnames only.
+	var mixed dataplane.VeilSNISlotBitset
+	mixed.Set(16) // amp-api.music.apple.com (AddedInVersion=1)
+	mixed.Set(55) // amp-api-edge.music.apple.com (AddedInVersion=3)
+	gotMixed := legacyCompatSNIsForPinnedSlots(mixed)
+	if len(gotMixed) != 1 || gotMixed[0] != "amp-api-edge.music.apple.com" {
+		t.Fatalf("mixed v1+v3 slots compat SNIs = %v, want [amp-api-edge.music.apple.com]", gotMixed)
+	}
+
+	// Large manual slot sets remain bounded to maxLegacyCompatSNIs.
+	var many dataplane.VeilSNISlotBitset
+	for slot := uint16(49); slot < 65; slot++ {
+		many.Set(slot)
+	}
+	if gotMany := legacyCompatSNIsForPinnedSlots(many); len(gotMany) != maxLegacyCompatSNIs {
+		t.Fatalf("bounded compat SNIs len = %d, want %d", len(gotMany), maxLegacyCompatSNIs)
+	}
+}

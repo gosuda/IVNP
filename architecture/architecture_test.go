@@ -255,6 +255,7 @@ func packageLayer(path string) (int, bool) {
 	relative := strings.TrimPrefix(path, modulePath+"/")
 	switch {
 	case strings.HasPrefix(relative, "cmd/"),
+		strings.HasPrefix(relative, "tools/"),
 		relative == "integration", strings.HasPrefix(relative, "integration/"),
 		relative == "tests/integration", strings.HasPrefix(relative, "tests/integration/"),
 		relative == "tests/e2e", strings.HasPrefix(relative, "tests/e2e/"):
