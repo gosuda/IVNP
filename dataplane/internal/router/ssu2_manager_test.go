@@ -2551,14 +2551,19 @@ func TestSSU2RetransmitLoopSubSecondDeadlineAvoidsTickQuantization(t *testing.T)
 			cancel()
 			manager.wg.Wait()
 		})
+		manager.wg.Add(1)
 		go func() {
+			defer manager.wg.Done()
 			for {
 				select {
 				case <-ctx.Done():
 					return
 				case slot := <-manager.egressQueue:
-					slot.done <- nil
-					manager.egressFree <- slot
+					if slot.wait {
+						slot.done <- nil
+					} else {
+						manager.recycleEgressSlot(slot)
+					}
 				}
 			}
 		}()
@@ -2608,14 +2613,19 @@ func TestSSU2FastRetransmitWakesLoopImmediately(t *testing.T) {
 			cancel()
 			manager.wg.Wait()
 		})
+		manager.wg.Add(1)
 		go func() {
+			defer manager.wg.Done()
 			for {
 				select {
 				case <-ctx.Done():
 					return
 				case slot := <-manager.egressQueue:
-					slot.done <- nil
-					manager.egressFree <- slot
+					if slot.wait {
+						slot.done <- nil
+					} else {
+						manager.recycleEgressSlot(slot)
+					}
 				}
 			}
 		}()
