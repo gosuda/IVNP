@@ -166,7 +166,7 @@ func ComputePeerDescriptor(info foundation.NetworkDatabaseRouterInfo) PeerDescri
 		TunnelTransports: inspected.tunnelTransports,
 		TunnelFlags:      inspected.tunnelFlags,
 		TransportCaps:    inspected.transportCaps,
-		Floodfill:        inspected.tunnelFlags&PeerFlagCapsFloodfill != 0,
+		Floodfill:        inspected.tunnelFlags&PeerFlagCapsFloodfill != 0 && inspected.tunnelFlags&PeerFlagUnreachable == 0,
 	}
 }
 

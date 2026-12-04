@@ -2046,3 +2046,53 @@ func TestDashboardOmitsNoUptime(t *testing.T) {
 		t.Fatal("rendered dashboard contains 'no-uptime' string")
 	}
 }
+
+func TestPeerStoreLoadFromFileNormalizesFirewalledFloodfill(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "peers.json")
+
+	infoU, rawU := createTestRouterInfo(t, "PfU")
+	infoR, rawR := createTestRouterInfo(t, "PfR")
+
+	// Simulate legacy persisted peers.json where PfU was saved with IsFloodfill: true.
+	store := NewPeerStore()
+	now := time.Now().UTC()
+	recU := &PeerRecord{
+		Hash:        infoU.Hash(),
+		Raw:         rawU,
+		PublishedAt: now,
+		IsFloodfill: true,
+		HasNTCP2:    true,
+		Stats:       PeerStats{FirstSeen: now, LastSeen: now},
+	}
+	recR := &PeerRecord{
+		Hash:        infoR.Hash(),
+		Raw:         rawR,
+		PublishedAt: now,
+		IsFloodfill: true,
+		HasNTCP2:    true,
+		Stats:       PeerStats{FirstSeen: now, LastSeen: now},
+	}
+	store.mu.Lock()
+	store.peers[recU.Hash] = recU
+	store.peers[recR.Hash] = recR
+	store.mu.Unlock()
+	if err := store.SaveToFile(path); err != nil {
+		t.Fatalf("SaveToFile: %v", err)
+	}
+
+	reloaded := NewPeerStore()
+	if err := reloaded.LoadFromFile(path); err != nil {
+		t.Fatalf("LoadFromFile: %v", err)
+	}
+	reloaded.mu.RLock()
+	gotU := reloaded.peers[infoU.Hash()]
+	gotR := reloaded.peers[infoR.Hash()]
+	reloaded.mu.RUnlock()
+	if gotU == nil || gotU.IsFloodfill {
+		t.Fatalf("reloaded PfU peer IsFloodfill = %v, want false", gotU)
+	}
+	if gotR == nil || !gotR.IsFloodfill {
+		t.Fatalf("reloaded PfR peer IsFloodfill = %v, want true", gotR)
+	}
+}

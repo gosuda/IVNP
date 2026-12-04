@@ -770,11 +770,14 @@ func (s *PeerStore) LoadFromFile(filePath string) error {
 		if rec.Stats.FirstSeen.IsZero() {
 			rec.Stats.FirstSeen = rec.Stats.LastSeen
 		}
-		if !rec.HasNTCP2 && !rec.HasSSU2 && len(rec.Raw) > 0 {
+		if len(rec.Raw) > 0 {
 			if info, err := foundation.NetworkDatabaseParseRouterInfo(rec.Raw); err == nil {
-				contact := extractRouterAddresses(info)
-				rec.HasNTCP2 = contact.ntcp2
-				rec.HasSSU2 = contact.ssu2
+				if !rec.HasNTCP2 && !rec.HasSSU2 {
+					contact := extractRouterAddresses(info)
+					rec.HasNTCP2 = contact.ntcp2
+					rec.HasSSU2 = contact.ssu2
+				}
+				rec.IsFloodfill = foundation.NetworkDatabaseIsReachableFloodfill(info)
 			}
 		}
 		dropUnverifiedReachability(rec)

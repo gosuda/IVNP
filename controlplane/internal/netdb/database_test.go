@@ -190,6 +190,9 @@ func TestDatabaseRejectsFirewalledFloodfillPeers(t *testing.T) {
 	if got := db.Routers().ClosestFloodfillsInto(make([]RouterRef, 4), firewalledFF.Hash()); len(got) != 0 {
 		t.Fatalf("ClosestFloodfillsInto after PfU = %d, want 0", len(got))
 	}
+	if desc := ComputePeerDescriptor(firewalledFF); desc.Floodfill {
+		t.Fatal("ComputePeerDescriptor(PfU).Floodfill = true, want false")
+	}
 
 	reachableFF := signedWithCaps("PfR")
 	if err := db.AdmitRouterInfo(reachableFF, true, now); err != nil {
@@ -201,6 +204,9 @@ func TestDatabaseRejectsFirewalledFloodfillPeers(t *testing.T) {
 	}
 	if got := db.Routers().ClosestFloodfillsInto(make([]RouterRef, 4), reachableFF.Hash()); len(got) != 1 || got[0].Hash != reachableFF.Hash() {
 		t.Fatalf("ClosestFloodfillsInto after PfR = %#v, want only reachable floodfill", got)
+	}
+	if desc := ComputePeerDescriptor(reachableFF); !desc.Floodfill {
+		t.Fatal("ComputePeerDescriptor(PfR).Floodfill = false, want true")
 	}
 }
 
