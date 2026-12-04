@@ -79,6 +79,10 @@ const (
 	// EventRefused records a stream dial refused by missing listener or
 	// backlog.
 	EventRefused
+	// EventNATMap records an outbound NAT translation (From=internal, To=external).
+	EventNATMap
+	// EventNATDrop records a packet dropped by a virtual NAT gateway filter or firewall.
+	EventNATDrop
 )
 
 // Event describes one simulated network occurrence. At carries the network's
@@ -265,6 +269,10 @@ type Network struct {
 	// +checklocks:mu
 	hosts map[netip.Addr]*Host
 	// +checklocks:mu
+	nats map[netip.Addr]*NATGateway
+	// +checklocks:mu
+	hostNAT map[netip.Addr]*NATGateway
+	// +checklocks:mu
 	udp map[netip.AddrPort]*UDPConn
 	// +checklocks:mu
 	tcp map[netip.AddrPort]*TCPListener
@@ -318,6 +326,8 @@ func NewNetwork(cfg Config) *Network {
 		hook:      cfg.Hook,
 		cfg:       cfg,
 		hosts:     make(map[netip.Addr]*Host),
+		nats:      make(map[netip.Addr]*NATGateway),
+		hostNAT:   make(map[netip.Addr]*NATGateway),
 		udp:       make(map[netip.AddrPort]*UDPConn),
 		tcp:       make(map[netip.AddrPort]*TCPListener),
 		conns:     make(map[*TCPConn]struct{}),
@@ -361,6 +371,9 @@ func (n *Network) HostAt(name string, addr netip.Addr) *Host {
 	if _, used := n.hosts[addr]; used {
 		return nil
 	}
+	if _, used := n.nats[addr]; used {
+		return nil
+	}
 	h := &Host{net: n, name: name, addr: addr, nextPort: 32768, nextDial: 61000}
 	n.hosts[addr] = h
 	return h
@@ -373,7 +386,9 @@ func (n *Network) allocAddrLocked() (netip.Addr, bool) {
 		addr := addAddr(base, n.nextAddr)
 		n.nextAddr++
 		if _, used := n.hosts[addr]; !used {
-			return addr, true
+			if _, natUsed := n.nats[addr]; !natUsed {
+				return addr, true
+			}
 		}
 	}
 	return netip.Addr{}, false
@@ -760,21 +775,32 @@ func (n *Network) sendDatagram(from, to netip.AddrPort, payload []byte) {
 		return
 	}
 	n.emitLocked(EventSent, ProtoUDP, from, to, len(payload))
-	link := n.linkLocked(from.Addr(), to.Addr())
-	if link.down {
+	now := n.now()
+	wireFrom, wireTo, sameLAN, hairpinGW, natOK := n.translateOutboundUDPLocked(from, to, now)
+	if !natOK {
 		n.emitLocked(EventDrop, ProtoUDP, from, to, len(payload))
 		n.mu.Unlock()
 		return
 	}
-	delay := link.delayLocked(n.now(), len(payload))
+	linkFrom := wireFrom.Addr()
+	linkTo := wireTo.Addr()
+	if hairpinGW != nil {
+		linkTo = wireFrom.Addr()
+	}
+	link := n.linkLocked(linkFrom, linkTo)
+	if link.down {
+		n.emitLocked(EventDrop, ProtoUDP, wireFrom, wireTo, len(payload))
+		n.mu.Unlock()
+		return
+	}
+	delay := link.delayLocked(now, len(payload))
 	if link.shouldDrop(ProtoUDP) {
-		n.emitLocked(EventDrop, ProtoUDP, from, to, len(payload))
+		n.emitLocked(EventDrop, ProtoUDP, wireFrom, wireTo, len(payload))
 		n.mu.Unlock()
 		return
 	}
 	data := append([]byte(nil), payload...)
-	now := n.now()
-	n.scheduleLocked(now.Add(delay), func() { n.deliverDatagram(from, to, data, false) })
+	n.scheduleLocked(now.Add(delay), func() { n.deliverDatagram(wireFrom, wireTo, sameLAN, hairpinGW, data, false) })
 	duplicate := false
 	if link.cfg.DuplicateEvery > 0 {
 		link.dupSeq++
@@ -794,25 +820,35 @@ func (n *Network) sendDatagram(from, to netip.AddrPort, payload []byte) {
 			if dupDelay < 0 {
 				dupDelay = 0
 			}
-			n.scheduleLocked(now.Add(dupDelay), func() { n.deliverDatagram(from, to, data, true) })
+			n.scheduleLocked(now.Add(dupDelay), func() { n.deliverDatagram(wireFrom, wireTo, sameLAN, hairpinGW, data, true) })
 		}
 	}
 	n.mu.Unlock()
 }
 
-func (n *Network) deliverDatagram(from, to netip.AddrPort, data []byte, duplicate bool) {
+func (n *Network) deliverDatagram(from, to netip.AddrPort, sameLAN bool, hairpinGW *NATGateway, data []byte, duplicate bool) {
 	n.mu.Lock()
 	if n.closed {
 		n.mu.Unlock()
 		return
 	}
-	link := n.linkLocked(from.Addr(), to.Addr())
+	linkTo := to.Addr()
+	if hairpinGW != nil {
+		linkTo = from.Addr()
+	}
+	link := n.linkLocked(from.Addr(), linkTo)
 	if link.down {
 		n.emitLocked(EventDrop, ProtoUDP, from, to, len(data))
 		n.mu.Unlock()
 		return
 	}
-	sock := n.udp[to]
+	finalTo, natOK := n.translateInboundUDPLocked(from, to, sameLAN, n.now())
+	if !natOK {
+		n.emitLocked(EventDrop, ProtoUDP, from, to, len(data))
+		n.mu.Unlock()
+		return
+	}
+	sock := n.udp[finalTo]
 	n.mu.Unlock()
 	if sock == nil {
 		return
