@@ -267,6 +267,7 @@ func BuildShortHeaderPacketTo(dst []byte, dcid [ConnIDLen]byte, pn uint64, pnLen
 // BuildShortHeaderPacketSliceTo encodes, encrypts, and header-protects one RFC
 // 9000 1-RTT Short Header packet with a variable-length (0..20 byte) DCID
 // directly into dst (zero heap allocations when dst has sufficient capacity).
+// dst and payload must not overlap.
 func BuildShortHeaderPacketSliceTo(dst, dcid []byte, pn uint64, pnLen int, spin bool, payload []byte, cipher *PacketCipher) ([]byte, error) {
 	if cipher == nil || cipher.aead == nil {
 		return nil, ErrClosed
@@ -306,14 +307,16 @@ func BuildShortHeaderPacketSliceTo(dst, dcid []byte, pn uint64, pnLen int, spin 
 		binary.BigEndian.PutUint32(dst[pnOffset:pnOffset+4], uint32(pn))
 	}
 
-	// Copy plaintext into dst[hdrLen:hdrLen+plainLen] (zero-padding tail if short)
-	// and encrypt in place so SealPayload never allocates.
-	plainDst := dst[hdrLen : hdrLen+plainLen]
-	copy(plainDst, payload)
 	if len(payload) < plainLen {
+		// Zero-pad short payloads to satisfy the header-protection sample length.
+		plainDst := dst[hdrLen : hdrLen+plainLen]
+		copy(plainDst, payload)
 		clear(plainDst[len(payload):])
+		cipher.SealPayload(plainDst[:0], pn, dst[:hdrLen], plainDst)
+	} else {
+		// Encrypt directly from payload into dst[hdrLen:] without an extra copy.
+		cipher.SealPayload(dst[hdrLen:hdrLen], pn, dst[:hdrLen], payload)
 	}
-	cipher.SealPayload(plainDst[:0], pn, dst[:hdrLen], plainDst)
 
 	sampleOffset := pnOffset + 4
 	if sampleOffset+HeaderSampleBytes > total {

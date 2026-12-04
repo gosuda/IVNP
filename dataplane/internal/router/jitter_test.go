@@ -341,12 +341,12 @@ func TestVQUICKeepaliveIdleSuppressionAndVariablePadding(t *testing.T) {
 	}
 	defer sendCipher.Wipe()
 
-	egress := make(chan vquicEgressPacket, 64)
+	egress := newVQUICEgressRing(64, 16)
 	mgr := &VQUICManager{
 		keepalive:   20 * time.Second,
 		idleTimeout: 10 * time.Minute,
 	}
-	mgr.runtimeState.Store(&vquicRuntimeState{egressQueue: egress})
+	mgr.runtimeState.Store(&vquicRuntimeState{egressRing: egress})
 
 	sess := &vquicSession{
 		peer:              foundation.Hash{1},
@@ -359,7 +359,8 @@ func TestVQUICKeepaliveIdleSuppressionAndVariablePadding(t *testing.T) {
 
 	// 1. Active session (idle = 5s < minIdle = 10s): must defer without sending FramePing.
 	mgr.maintainSession(sess, int64(105*time.Second))
-	if got := len(egress); got != 0 {
+	var popped [4]vquicEgressPacket
+	if got := egress.popBatch(popped[:]); got != 0 {
 		t.Fatalf("active session emitted %d keepalive packets, want 0", got)
 	}
 	sess.mu.Lock()
@@ -380,13 +381,12 @@ func TestVQUICKeepaliveIdleSuppressionAndVariablePadding(t *testing.T) {
 		sess.nextKeepaliveNano = nowNano
 		sess.mu.Unlock()
 		mgr.maintainSession(sess, nowNano)
-		select {
-		case pkt := <-egress:
-			wireLens[pkt.n] = true
-			pkt.lease.Release()
-		default:
+		if got := egress.popBatch(popped[:1]); got != 1 {
 			t.Fatal("idle session did not emit keepalive packet")
 		}
+		wireLens[popped[0].n] = true
+		popped[0].lease.Release()
+		popped[0] = vquicEgressPacket{}
 		nowNano += int64(20 * time.Second)
 	}
 	if len(wireLens) < 8 {
