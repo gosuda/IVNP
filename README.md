@@ -122,7 +122,7 @@ Full guides and wire specifications live under [`docs/`](docs/README.md):
 | [**Private Networks & Presets**](docs/private-networks-and-presets.md) | `public`, `dedicated`, `direct`, and `client` profiles, custom meshes, and tuning |
 | [**Architecture & Codebase**](docs/architecture.md) | L0-L9 layered DAG, plane separation, memory pools, and [package map](docs/codebase-guide.md) |
 | [**Protocols & Transports**](docs/transports-and-tunnels.md) | NTCP2, SSU2, [VTLS/VQUIC spec](docs/vtls-vquic-spec.md), [Garlic/Streaming/Datagrams](docs/garlic-streaming-and-datagrams.md), and [NetDB](docs/controlplane-and-netdb.md) |
-| [**Testing & Simulation**](docs/testing-and-simulation.md) | Verification commands, deterministic simulation (`simnet`), and integration tests |
+| [**Testing & Simulation**](docs/testing-and-simulation.md) | Verification commands, deterministic simulation (`simnet`), multi-node E2E (`tests/e2e`), and integration tests |
 | [**Reseed Server (`ivnp-reseed`)**](cmd/ivnp-reseed/README.md) | Autonomous crawler, prober, SU3 signer, and multi-network reseed HTTP server |
 
 ---

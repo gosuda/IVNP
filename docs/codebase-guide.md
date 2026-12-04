@@ -23,7 +23,9 @@ IVNP/
 │   ├── ivnpd/              # [L9] Standalone router daemon and embedded SvelteKit WebUI
 │   └── ivnp-reseed/        # [L9] Autonomous DHT crawler, TCP prober, Max-Min XOR selector, and SU3 reseed server
 ├── architecture/           # [L9] Automated DAG layer and canonical import enforcement tests
-├── tests/integration/      # [L9] Live I2P eepsite and end-to-end round-trip integration tests
+├── tests/
+│   ├── e2e/                # [L9] Loopback 24-to-55 node ivnp_net full-feature E2E mesh suite (//go:build e2e)
+│   └── integration/        # [L9] Isolated i2pd container interop and live I2P integration tests
 └── tools/                  # Build tooling: canonical importformatter and synctest dstoverlay generator
 ```
 
@@ -232,11 +234,14 @@ L0 packages have zero internal dependencies and rely only on the Go standard lib
   - `webui_server.go`, `webui_api.go`, `webui_config.go`, `webui_config_schema.go`, `webui_history.go`, `webui/`: Embedded SvelteKit web console (`127.0.0.1:7070`), CSP script-hash calculation, Bearer/Origin/write-policy enforcement, schema-driven INI patching and `.bak` rollback, 60-minute history ring buffer, `/api/*` REST handlers, and `/api/events` 1-second SSE stream.
 - **`cmd/ivnp-reseed/`**:
   - `main.go`, `crawler.go`, `prober.go`, `selector.go`, `store.go`, `packager.go`, `server.go`, `dashboard.go`: Standalone floodfill DHT crawler, token-bucket TCP prober, 4-stage Max-Min XOR peer selector, deterministic HKDF/RSA-4096 SU3 packager, and HTTP server.
-- **`tests/integration/`**: Live network eepsite proxy and two-router round-trip tests (`//go:build integration`).
+- **`tests/e2e/`**: Reusable 24-to-55 node loopback `ivnp_net` full-feature E2E mesh suite (`//go:build e2e`, invoked via `scripts/e2e.sh`).
+- **`tests/integration/`**: Local isolated `i2pd` container interop (`//go:build i2pdinterop`, invoked via `scripts/i2pd-local-interop.sh`) and live public-network integration tests (`//go:build integration`).
 - **`sim_main_test.go`, `sim_harness_test.go`, `sim_dst_test.go`**: Deterministic multi-router simulation suite running inside `testing/synctest` bubbles over `internal/simnet`.
 - **`tools/dstoverlay/main.go`**: Generates a Go runtime `-overlay` JSON patching `sync.Mutex`, `runtime/rand.go`, `sysmon`, and `randutil` for 100% deterministic `synctest` replay.
 - **`tools/importformatter/main.go`**: AST-based canonical single-block Go import formatter.
 - **`scripts/` & Release Automation**:
+  - `scripts/e2e.sh`: Runs the `//go:build e2e` multi-node `ivnp_net` full-feature mesh suite (`tests/e2e`), validating optional `IVNP_E2E_FULL_RELAYS` (`6..37`) and forwarding extra `go test` flags.
+  - `scripts/i2pd-local-interop.sh`: Runs `tests/integration` (`//go:build i2pdinterop`) against an isolated `purplei2p/i2pd` container on an `--internal` Docker subnet.
   - `scripts/repro-build.sh`: Environment-scrubbed deterministic static builder for `cmd/ivnpd` (`CGO_ENABLED=0`, `-trimpath`, `-mod=readonly`, `-pgo=off`, `-buildvcs=true`, `-ldflags="-s -w -buildid="`, pinned `GOAMD64`/`GOARM64`).
   - `scripts/extract-release-notes.sh`: Extracts curated `docs/releases/<tag>.md` notes or falls back to `CHANGELOG.md`, rewriting relative Markdown links to the built commit SHA.
   - `.github/workflows/release.yml`: Cross-compiles six `ivnpd` release archives, verifies clean-room byte-for-byte reproducibility, packages deterministic `.tar.gz`/`.zip` archives (`SOURCE_DATE_EPOCH`), generates and verifies SLSA v1.0 Build Level 2 provenance (`actions/attest-build-provenance`), and publishes GitHub Releases with attestation links.

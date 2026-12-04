@@ -10,7 +10,7 @@ Every package in `gosuda.org/ivnp` maps to a numeric layer (`0` through `9`) in 
 
 | Layer | Subsystem / Package Path | Core Responsibility | Permitted Internal Imports |
 | :--- | :--- | :--- | :--- |
-| **L9** | `cmd/ivnpd`, `cmd/ivnp-reseed`, `tests/integration` | Daemon binaries, standalone reseed indexer, and live integration tests | L0 through L8 |
+| **L9** | `cmd/ivnpd`, `cmd/ivnp-reseed`, `tests/e2e`, `tests/integration` | Daemon binaries, standalone reseed indexer, multi-node E2E suite, and live integration tests | L0 through L8 |
 | **L8** | `gosuda.org/ivnp` (root package) | Public embedded Go API (`Router`, `Destination`, `Dialer`, `PacketConn`, `UnauthPacketConn`) | L0 through L7 |
 | **L7** | `node` | Coordinated startup and shutdown of `controlplane` and `client` services; multi-network `EmbeddedRouter` | L0 through L6 |
 | **L6** | `client` | Client-facing protocols: SAM v3.3, HTTP/HTTPS-CONNECT proxy, SOCKS5 proxy, management control API, and AddressBook | L0 through L5 |
@@ -23,7 +23,7 @@ Every package in `gosuda.org/ivnp` maps to a numeric layer (`0` through `9`) in 
 
 ```mermaid
 flowchart TD
-    L9["L9: CLI & Integration (cmd/ivnpd, cmd/ivnp-reseed, tests/integration)"]
+    L9["L9: CLI, E2E & Integration (cmd/ivnpd, cmd/ivnp-reseed, tests/e2e, tests/integration)"]
     L8["L8: Root Facade (gosuda.org/ivnp)"]
     L7["L7: Node Lifecycle (node)"]
     L6["L6: Client Services (client)"]

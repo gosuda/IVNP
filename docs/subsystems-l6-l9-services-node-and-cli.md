@@ -1,6 +1,6 @@
 # Subsystem Code Reference: Layers L6 to L9 (Client Services, Node, Root API & CLI)
 
-This document provides a code-level structural reference for Layers **L6** (`client`), **L7** (`node`), **L8** (root package `gosuda.org/ivnp`), and **L9** (`cmd/ivnpd`, `cmd/ivnp-reseed`, `architecture`, `tests/integration`, `tools/*`, and `sim_*.go`).
+This document provides a code-level structural reference for Layers **L6** (`client`), **L7** (`node`), **L8** (root package `gosuda.org/ivnp`), and **L9** (`cmd/ivnpd`, `cmd/ivnp-reseed`, `architecture`, `tests/e2e`, `tests/integration`, `tools/*`, and `sim_*.go`).
 
 ---
 
