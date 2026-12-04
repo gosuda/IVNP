@@ -82,6 +82,19 @@ func (r ReconcileResult) HasDrift() bool {
 	return len(r.Changes) > 0 || len(r.CrossFailures) > 0
 }
 
+// RequiresVersionBump reports whether the reconciled changes modify wire-visible
+// slot liveness, transport capability, or slot count and therefore require
+// incrementing SNIDBVersion before writing.
+func (r ReconcileResult) RequiresVersionBump() bool {
+	for _, ch := range r.Changes {
+		switch ch.Kind {
+		case "deprecate", "remove_flag_quic", "promote_flag_quic", "append_slot":
+			return true
+		}
+	}
+	return false
+}
+
 // LoadCandidates reads a JSON array of CandidateSpec entries from path.
 func LoadCandidates(path string) ([]CandidateSpec, error) {
 	raw, err := os.ReadFile(path)
@@ -119,7 +132,10 @@ func Reconcile(ctx context.Context, current []veil.SNIProfile, prober Prober, op
 	if len(opts.Candidates) > 0 && opts.TargetVersion <= opts.CurrentVersion {
 		return ReconcileResult{}, errCandidatesNeedBump
 	}
-	workers := cmp.Or(opts.Workers, 12)
+	workers := opts.Workers
+	if workers <= 0 {
+		workers = 12
+	}
 
 	profiles := make([]veil.SNIProfile, len(current))
 	existingHosts := make(map[string]int, len(current))
@@ -212,15 +228,15 @@ func reconcileSingleExistingSlot(ctx context.Context, p *veil.SNIProfile, pr End
 		return
 	}
 
+	// Confirm PQ transitions first so a mixed-ECMP host (e.g. dns.quad9.net)
+	// does not prematurely strip FlagQUIC on an unconfirmed single PQ hit.
+	if p.SupportsServerPQ() != pr.TLSServerPQ {
+		reconcileSlotPQFlag(ctx, p, pr, pr.TLSServerPQ, prober, res)
+	}
 	wantQUIC := pr.QUICSupported
-	wantPQ := pr.TLSServerPQ
-	if wantQUIC && wantPQ && !quicSupportsPQOrOpaque(pr) {
+	if wantQUIC && p.SupportsServerPQ() && !quicSupportsPQOrOpaque(pr) {
 		wantQUIC = false
 		res.Warnings = append(res.Warnings, fmt.Sprintf("slot %d (%s): TCP negotiated PQ but QUIC returned %s; keeping TCP-only", p.SlotID, p.Host, pr.QUICStatus))
-	}
-
-	if p.SupportsServerPQ() != wantPQ {
-		reconcileSlotPQFlag(ctx, p, pr, wantPQ, prober, res)
 	}
 	reconcileSlotQUICFlag(p, pr, wantQUIC, opts.AllowQUICPromotion, res)
 }
@@ -660,19 +676,22 @@ func buildCandidateProfile(slotID, addedInVersion uint16, cand CandidateSpec, pr
 	if peakStart == 0 && peakEnd == 0 {
 		peakEnd = 24
 	}
+	if peakStart < 0 || peakStart > 24 || peakEnd < 0 || peakEnd > 24 {
+		return veil.SNIProfile{}, fmt.Errorf("candidate %q peak hours (%d..%d) out of range 0..24", host, peakStart, peakEnd)
+	}
 	sessionTTL := 45 * time.Minute
 	if strings.TrimSpace(cand.SessionTTL) != "" {
 		parsed, dErr := time.ParseDuration(cand.SessionTTL)
-		if dErr != nil {
-			return veil.SNIProfile{}, fmt.Errorf("candidate %q session_ttl: %w", host, dErr)
+		if dErr != nil || parsed <= 0 {
+			return veil.SNIProfile{}, fmt.Errorf("candidate %q invalid session_ttl %q", host, cand.SessionTTL)
 		}
 		sessionTTL = parsed
 	}
 	cooldown := 15 * time.Minute
 	if strings.TrimSpace(cand.Cooldown) != "" {
 		parsed, dErr := time.ParseDuration(cand.Cooldown)
-		if dErr != nil {
-			return veil.SNIProfile{}, fmt.Errorf("candidate %q cooldown: %w", host, dErr)
+		if dErr != nil || parsed <= 0 {
+			return veil.SNIProfile{}, fmt.Errorf("candidate %q invalid cooldown %q", host, cand.Cooldown)
 		}
 		cooldown = parsed
 	}

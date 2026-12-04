@@ -192,6 +192,7 @@ func liveDialTLSWithRetry(fallbackAddr, sniHost string, attempts int) (uint16, t
 func liveProbeQUICWithRetry(fallbackAddr, sniHost string, attempts int) (ok, pq bool, status string) {
 	targets := liveResolveQUICTargets(fallbackAddr)
 	total := max(attempts, len(targets))
+	sawHSOnly := false
 	for attempt := range total {
 		target := fallbackAddr
 		if len(targets) > 0 {
@@ -204,11 +205,15 @@ func liveProbeQUICWithRetry(fallbackAddr, sniHost string, attempts int) (ok, pq 
 		case st == "SH(X25519)" || st == "RETRY" || strings.HasPrefix(st, "SH("):
 			return true, false, st
 		case st == "HS_ONLY":
+			sawHSOnly = true
 			status = st
 		case st == "TIMEOUT" || st == "NO_SH(0B)":
 			stX := liveProbeQUICOnce(target, sniHost, false)
 			if stX == "SH(X25519)" || stX == "RETRY" || strings.HasPrefix(stX, "SH(") {
 				return true, false, stX
+			}
+			if stX == "HS_ONLY" {
+				sawHSOnly = true
 			}
 			status = st
 		default:
@@ -221,8 +226,8 @@ func liveProbeQUICWithRetry(fallbackAddr, sniHost string, attempts int) (ok, pq 
 			time.Sleep(150 * time.Millisecond)
 		}
 	}
-	if status == "HS_ONLY" {
-		return true, false, status
+	if sawHSOnly {
+		return true, false, "HS_ONLY"
 	}
 	return false, false, status
 }
@@ -487,13 +492,21 @@ func liveProbeQUICOnce(target, sni string, withPQ bool) string {
 	for _, dg := range dgs {
 		off := 0
 		for off < len(dg) && dg[off]&0x80 != 0 {
+			if off+5 > len(dg) || binary.BigEndian.Uint32(dg[off+1:off+5]) != 0x00000001 {
+				break
+			}
 			ptype := (dg[off] >> 4) & 0x03
 			if ptype == 3 {
-				return "RETRY"
+				if off+6+len(scid) < len(dg) && int(dg[off+5]) == len(scid) && bytes.Equal(dg[off+6:off+6+len(scid)], scid[:]) {
+					scidOff := off + 6 + len(scid)
+					if scidOff+1+int(dg[scidOff])+16 <= len(dg) {
+						return "RETRY"
+					}
+				}
+				break
 			}
 			if ptype == 2 {
 				if off+6+len(scid) <= len(dg) &&
-					binary.BigEndian.Uint32(dg[off+1:off+5]) == 0x00000001 &&
 					int(dg[off+5]) == len(scid) &&
 					bytes.Equal(dg[off+6:off+6+len(scid)], scid[:]) {
 					sawMatchingHandshake = true
@@ -512,18 +525,21 @@ func liveProbeQUICOnce(target, sni string, withPQ bool) string {
 				break
 			}
 			p += 1 + int(dg[p])
+			if p >= len(dg) {
+				break
+			}
 			tl, n := liveReadQUICVarint(dg[p:])
-			if n == 0 {
+			if n == 0 || tl > uint64(len(dg)-p-n) {
 				break
 			}
 			p += n + int(tl)
 			pl, n := liveReadQUICVarint(dg[p:])
-			if n == 0 {
+			if n == 0 || pl > uint64(len(dg)-p-n) {
 				break
 			}
 			p += n
 			pktEnd := p + int(pl)
-			if pktEnd > len(dg) || p+20 > pktEnd {
+			if p+20 > pktEnd {
 				break
 			}
 			pkt := append([]byte(nil), dg[off:pktEnd]...)
@@ -552,34 +568,75 @@ func liveProbeQUICOnce(target, sni string, withPQ bool) string {
 				case 0x00, 0x01:
 				case 0x02, 0x03:
 					_, n1 := liveReadQUICVarint(plain[fo:])
+					if n1 == 0 {
+						fo = len(plain)
+						break
+					}
 					fo += n1
 					_, n2 := liveReadQUICVarint(plain[fo:])
+					if n2 == 0 {
+						fo = len(plain)
+						break
+					}
 					fo += n2
 					rc, n3 := liveReadQUICVarint(plain[fo:])
+					if n3 == 0 {
+						fo = len(plain)
+						break
+					}
 					fo += n3
 					_, n4 := liveReadQUICVarint(plain[fo:])
+					if n4 == 0 {
+						fo = len(plain)
+						break
+					}
 					fo += n4
+					if rc > uint64(len(plain)-fo)/2 {
+						fo = len(plain)
+						break
+					}
+					badAck := false
 					for range rc {
 						_, a := liveReadQUICVarint(plain[fo:])
+						if a == 0 {
+							badAck = true
+							break
+						}
 						fo += a
 						_, b := liveReadQUICVarint(plain[fo:])
+						if b == 0 {
+							badAck = true
+							break
+						}
 						fo += b
+					}
+					if badAck {
+						fo = len(plain)
+						break
 					}
 					if ft == 0x03 {
 						for range 3 {
 							_, a := liveReadQUICVarint(plain[fo:])
+							if a == 0 {
+								fo = len(plain)
+								break
+							}
 							fo += a
 						}
 					}
 				case 0x06:
 					cOff, n1 := liveReadQUICVarint(plain[fo:])
-					fo += n1
-					cl, n2 := liveReadQUICVarint(plain[fo:])
-					fo += n2
-					if n1 == 0 || n2 == 0 || fo+int(cl) > len(plain) {
+					if n1 == 0 {
 						fo = len(plain)
 						break
 					}
+					fo += n1
+					cl, n2 := liveReadQUICVarint(plain[fo:])
+					if n2 == 0 || cl > uint64(len(plain)-fo-n2) {
+						fo = len(plain)
+						break
+					}
+					fo += n2
 					cryptoChunks = append(cryptoChunks, struct {
 						off  uint64
 						data []byte

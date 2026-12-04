@@ -15,8 +15,10 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -181,6 +183,7 @@ func (p LiveProber) probeTLS(ctx context.Context, fallbackAddr, sniHost string) 
 func (p LiveProber) probeQUICWithRetry(ctx context.Context, fallbackAddr, sniHost string) (supported, serverPQ bool, status string) {
 	targets := resolveQUICTargets(ctx, fallbackAddr)
 	totalAttempts := max(p.attempts(), len(targets))
+	sawHSOnly := false
 	for attempt := range totalAttempts {
 		if ctx.Err() != nil {
 			return false, false, "CANCELED"
@@ -204,7 +207,8 @@ func (p LiveProber) probeQUICWithRetry(ctx context.Context, fallbackAddr, sniHos
 			// as DCID, proving it accepted our ClientInitial and SNI, while the
 			// preceding full-size Initial datagram was dropped on the UDP path.
 			// Retry once to decrypt ServerHello directly; keep HS_ONLY as a
-			// confirmed QUIC fallback if all retries drop the Initial datagram.
+			// confirmed QUIC fallback even if a later retry times out.
+			sawHSOnly = true
 			status = st
 		case st == "NO_SH(0B)" || st == "TIMEOUT":
 			// Retry with classical X25519 only once per attempt to distinguish
@@ -213,6 +217,9 @@ func (p LiveProber) probeQUICWithRetry(ctx context.Context, fallbackAddr, sniHos
 			switch {
 			case stX == "SH(X25519)" || stX == "RETRY" || strings.HasPrefix(stX, "SH("):
 				return true, false, stX
+			case stX == "HS_ONLY":
+				sawHSOnly = true
+				status = stX
 			default:
 				status = st
 			}
@@ -232,8 +239,8 @@ func (p LiveProber) probeQUICWithRetry(ctx context.Context, fallbackAddr, sniHos
 			}
 		}
 	}
-	if status == "HS_ONLY" {
-		return true, false, status
+	if sawHSOnly {
+		return true, false, "HS_ONLY"
 	}
 	return false, false, status
 }
@@ -270,6 +277,9 @@ func resolveQUICTargets(ctx context.Context, fallbackAddr string) []string {
 func isTransientNetErr(err error) bool {
 	if err == nil {
 		return false
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, syscall.ECONNRESET) {
+		return true
 	}
 	var netErr net.Error
 	if errors.As(err, &netErr) && netErr.Timeout() {
@@ -573,7 +583,10 @@ func parseQUICServerDatagram(dg, scid []byte, gcm cipher.AEAD, iv []byte, hpBloc
 	for off := 0; off < len(dg) && dg[off]&0x80 != 0; {
 		ptype := (dg[off] >> 4) & 0x03
 		if ptype == 3 {
-			return nil, false, "RETRY"
+			if isValidQUICRetryPacket(dg[off:], scid) {
+				return nil, false, "RETRY"
+			}
+			break
 		}
 		if ptype == 2 {
 			matchedHS = matchesHandshakeSCID(dg[off:], scid)
@@ -608,7 +621,24 @@ func matchesHandshakeSCID(pkt, scid []byte) bool {
 		bytes.Equal(pkt[6:6+len(scid)], scid)
 }
 
+func isValidQUICRetryPacket(pkt, scid []byte) bool {
+	// RFC 9000 Section 17.2.5: Version(4) + DCIDLen(1) + DCID + SCIDLen(1) + SCID + RetryToken + RetryIntegrityTag(16).
+	if !matchesHandshakeSCID(pkt, scid) {
+		return false
+	}
+	scidLenOff := 6 + len(scid)
+	if scidLenOff >= len(pkt) {
+		return false
+	}
+	serverSCIDLen := int(pkt[scidLenOff])
+	const retryIntegrityTagLen = 16
+	return scidLenOff+1+serverSCIDLen+retryIntegrityTagLen <= len(pkt)
+}
+
 func openQUICInitialPacket(dg []byte, off int, gcm cipher.AEAD, iv []byte, hpBlock cipher.Block) ([]byte, int, string) {
+	if off+5 > len(dg) || binary.BigEndian.Uint32(dg[off+1:off+5]) != quicVersion1 {
+		return nil, 0, ""
+	}
 	p := off + 5
 	if p >= len(dg) {
 		return nil, 0, ""
@@ -618,18 +648,21 @@ func openQUICInitialPacket(dg []byte, off int, gcm cipher.AEAD, iv []byte, hpBlo
 		return nil, 0, ""
 	}
 	p += 1 + int(dg[p])
+	if p >= len(dg) {
+		return nil, 0, ""
+	}
 	tl, n := readQUICVarint(dg[p:])
-	if n == 0 {
+	if n == 0 || tl > uint64(len(dg)-p-n) {
 		return nil, 0, ""
 	}
 	p += n + int(tl)
 	pl, n := readQUICVarint(dg[p:])
-	if n == 0 {
+	if n == 0 || pl > uint64(len(dg)-p-n) {
 		return nil, 0, ""
 	}
 	p += n
 	pktEnd := p + int(pl)
-	if pktEnd > len(dg) || p+20 > pktEnd {
+	if p+20 > pktEnd {
 		return nil, 0, ""
 	}
 	pkt := append([]byte(nil), dg[off:pktEnd]...)
@@ -665,12 +698,15 @@ func parseQUICInitialFrames(plain []byte) ([]quicCryptoChunk, string) {
 			fo = skipQUICACKFrame(plain, fo, ft == 0x03)
 		case 0x06:
 			cOff, n1 := readQUICVarint(plain[fo:])
-			fo += n1
-			cl, n2 := readQUICVarint(plain[fo:])
-			fo += n2
-			if n1 == 0 || n2 == 0 || fo+int(cl) > len(plain) {
+			if n1 == 0 {
 				return chunks, ""
 			}
+			fo += n1
+			cl, n2 := readQUICVarint(plain[fo:])
+			if n2 == 0 || cl > uint64(len(plain)-fo-n2) {
+				return chunks, ""
+			}
+			fo += n2
 			chunks = append(chunks, quicCryptoChunk{off: cOff, data: append([]byte(nil), plain[fo:fo+int(cl)]...)})
 			fo += int(cl)
 		case 0x1c, 0x1d:
@@ -685,22 +721,46 @@ func parseQUICInitialFrames(plain []byte) ([]quicCryptoChunk, string) {
 
 func skipQUICACKFrame(plain []byte, fo int, hasECN bool) int {
 	_, n1 := readQUICVarint(plain[fo:])
+	if n1 == 0 {
+		return len(plain)
+	}
 	fo += n1
 	_, n2 := readQUICVarint(plain[fo:])
+	if n2 == 0 {
+		return len(plain)
+	}
 	fo += n2
 	rc, n3 := readQUICVarint(plain[fo:])
+	if n3 == 0 {
+		return len(plain)
+	}
 	fo += n3
 	_, n4 := readQUICVarint(plain[fo:])
+	if n4 == 0 {
+		return len(plain)
+	}
 	fo += n4
+	if rc > uint64(len(plain)-fo)/2 {
+		return len(plain)
+	}
 	for range rc {
 		_, a := readQUICVarint(plain[fo:])
+		if a == 0 {
+			return len(plain)
+		}
 		fo += a
 		_, b := readQUICVarint(plain[fo:])
+		if b == 0 {
+			return len(plain)
+		}
 		fo += b
 	}
 	if hasECN {
 		for range 3 {
 			_, a := readQUICVarint(plain[fo:])
+			if a == 0 {
+				return len(plain)
+			}
 			fo += a
 		}
 	}

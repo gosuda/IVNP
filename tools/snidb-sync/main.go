@@ -78,6 +78,10 @@ func run(args []string) int {
 	}
 
 	if *writeMode {
+		if res.TargetVersion == res.CurrentVersion && res.RequiresVersionBump() {
+			fmt.Fprintf(os.Stderr, "snidb-sync: wire-visible slot changes require -bump-version (current SNIDBVersion=%d)\n", res.CurrentVersion)
+			return 1
+		}
 		src, renderErr := RenderCatalog(res.TargetVersion, res.Profiles)
 		if renderErr != nil {
 			fmt.Fprintf(os.Stderr, "snidb-sync: %v\n", renderErr)

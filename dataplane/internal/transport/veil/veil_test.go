@@ -293,6 +293,17 @@ func TestSNICatalogV2AutoPinDistributionAndBackwardCompat(t *testing.T) {
 		if !ok || gotLegacy.SlotID != demoted {
 			t.Fatalf("v3->v2 Pass 2 VQUIC fallback for demoted slot %d failed: ok=%t got=%+v", demoted, ok, gotLegacy)
 		}
+		// Legacy v2 peer explicitly naming demoted host via AllowedSNIs (no PeerSlots) -> Pass 2 succeeds.
+		gotLegacySNI, ok := picker.Pick(SNIPickRequest{
+			Peer:          [32]byte{0x93, byte(demoted)},
+			Transport:     TransportVQUIC,
+			PeerDBVersion: 2,
+			AllowedSNIs:   []string{p.Host},
+			Now:           now,
+		})
+		if !ok || gotLegacySNI.SlotID != demoted {
+			t.Fatalf("v3->v2 Pass 2 VQUIC fallback for AllowedSNIs %q failed: ok=%t got=%+v", p.Host, ok, gotLegacySNI)
+		}
 		// Current v3 peer must NOT dial a TCP-only slot over VQUIC.
 		if gotCurrent, ok := picker.Pick(SNIPickRequest{
 			Peer:          [32]byte{0x92, byte(demoted)},

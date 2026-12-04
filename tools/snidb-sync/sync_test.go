@@ -182,21 +182,79 @@ func TestReconcileMixedECMPDoesNotFlapFlagServerPQ(t *testing.T) {
 	}
 	prober := &sequenceProber{
 		seq: []EndpointProbe{
-			{TLSOk: true, TLSVersion: tls.VersionTLS13, TLSCurve: tls.X25519MLKEM768, TLSServerPQ: true, QUICSupported: true, QUICStatus: "RETRY"},
-			{TLSOk: true, TLSVersion: tls.VersionTLS13, TLSCurve: tls.X25519, TLSServerPQ: false, QUICSupported: true, QUICStatus: "RETRY"},
+			// Probe 0 hits a PQ TCP backend while QUIC speaks X25519; confirmation
+			// probe 1 returns X25519 so neither FlagServerPQ nor FlagQUIC may flap.
+			{TLSOk: true, TLSVersion: tls.VersionTLS13, TLSCurve: tls.X25519MLKEM768, TLSServerPQ: true, QUICSupported: true, QUICServerPQ: false, QUICStatus: "SH(X25519)"},
+			{TLSOk: true, TLSVersion: tls.VersionTLS13, TLSCurve: tls.X25519, TLSServerPQ: false, QUICSupported: true, QUICServerPQ: false, QUICStatus: "SH(X25519)"},
 		},
 	}
-	res, err := Reconcile(t.Context(), base, prober, ReconcileOptions{CurrentVersion: 3, TargetVersion: 3, Workers: 1})
+	res, err := Reconcile(t.Context(), base, prober, ReconcileOptions{CurrentVersion: 3, TargetVersion: 3, Workers: -1})
 	if err != nil {
 		t.Fatalf("Reconcile: %v", err)
 	}
-	if res.HasDrift() {
+	if res.HasDrift() || res.RequiresVersionBump() {
 		t.Fatalf("mixed ECMP host unexpectedly reported drift: changes=%+v", res.Changes)
 	}
-	if res.Profiles[0].SupportsServerPQ() {
-		t.Fatalf("mixed ECMP host flipped FlagServerPQ to true")
+	if res.Profiles[0].SupportsServerPQ() || !res.Profiles[0].SupportsQUIC() {
+		t.Fatalf("mixed ECMP host flapped flags: pq=%t quic=%t", res.Profiles[0].SupportsServerPQ(), res.Profiles[0].SupportsQUIC())
 	}
 	if len(res.Warnings) != 1 || !strings.Contains(res.Warnings[0], "mixed ECMP") {
 		t.Fatalf("expected mixed ECMP warning, got %v", res.Warnings)
+	}
+}
+
+func TestQUICPacketParserRejectsMalformedAndSpoofedInputs(t *testing.T) {
+	scid := []byte{1, 2, 3, 4, 5, 6, 7, 8}
+	gcm, iv, hp, err := deriveQUICInitialAEAD(scid, "server in")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Spoofed 1-byte 0xf0 and QUIC Version Negotiation (Version=0) must NOT match RETRY.
+	for _, bogus := range [][]byte{
+		{0xf0},
+		{0xf0, 0x00, 0x00, 0x00, 0x00, 8, 1, 2, 3, 4, 5, 6, 7, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+		// Valid v1 Retry header with matching SCID but truncated (< 16-byte Retry Integrity Tag).
+		{0xf0, 0x00, 0x00, 0x00, 0x01, 8, 1, 2, 3, 4, 5, 6, 7, 8, 4, 9, 9, 9, 9, 1, 2, 3},
+	} {
+		if got := parseQUICServerFlight([][]byte{bogus}, scid, gcm, iv, hp); got == "RETRY" {
+			t.Fatalf("bogus packet %x falsely classified as RETRY", bogus)
+		}
+	}
+
+	// 2. Valid RFC 9000 v1 Retry echoing SCID + >= 16-byte Retry Integrity Tag succeeds.
+	validRetry := append([]byte{0xf0, 0x00, 0x00, 0x00, 0x01, 8}, scid...)
+	validRetry = append(validRetry, 4, 9, 9, 9, 9) // server SCID
+	validRetry = append(validRetry, make([]byte, 20)...)
+	if got := parseQUICServerFlight([][]byte{validRetry}, scid, gcm, iv, hp); got != "RETRY" {
+		t.Fatalf("valid Retry classified as %q, want RETRY", got)
+	}
+
+	// 3. Truncated Initial with SCID overflow or huge varint token/packet length must not panic.
+	malformedInitials := [][]byte{
+		{0xc0, 0x00, 0x00, 0x00, 0x01, 0, 200, 1, 2},                                            // SCID length exceeds buffer
+		{0xc0, 0x00, 0x00, 0x00, 0x01, 0, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff},    // 62-bit token length overflow
+		{0xc0, 0x00, 0x00, 0x00, 0x01, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}, // 62-bit packet length overflow
+	}
+	for _, dg := range malformedInitials {
+		_ = parseQUICServerFlight([][]byte{dg}, scid, gcm, iv, hp)
+	}
+
+	// 4. ACK frame with huge rangeCount (0x3fffffffffffffff) must terminate immediately without hanging.
+	ackBomb := []byte{
+		0x02,                                           // ACK frame
+		0x00,                                           // largest acked
+		0x00,                                           // ack delay
+		0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, // rangeCount = 2^62 - 1
+		0x00, // first ack range
+	}
+	if chunks, closeSt := parseQUICInitialFrames(ackBomb); len(chunks) != 0 || closeSt != "" {
+		t.Fatalf("ackBomb = (%v, %q), want empty", chunks, closeSt)
+	}
+
+	// 5. CRYPTO frame with huge 62-bit length must not panic.
+	cryptoBomb := []byte{0x06, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}
+	if chunks, closeSt := parseQUICInitialFrames(cryptoBomb); len(chunks) != 0 || closeSt != "" {
+		t.Fatalf("cryptoBomb = (%v, %q), want empty", chunks, closeSt)
 	}
 }

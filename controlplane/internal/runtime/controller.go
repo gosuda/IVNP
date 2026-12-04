@@ -4372,7 +4372,11 @@ func buildVeilPublishedAddress(style string, cost uint8, transport state.Configu
 		customSNIs = transport.SNIs
 	}
 	if len(customSNIs) == 0 && !policy.Slots.IsZero() {
-		customSNIs = legacyCompatSNIsForPinnedSlots(policy.Slots)
+		kind := dataplane.VeilTransportVTLS
+		if style == "VQUIC" {
+			kind = dataplane.VeilTransportVQUIC
+		}
+		customSNIs = legacyCompatSNIsForPinnedSlots(policy, kind)
 	}
 	if len(customSNIs) > 0 {
 		options = append(options, router.MappingOption{Key: "sni", Value: strings.Join(customSNIs, ",")})
@@ -4391,17 +4395,18 @@ func buildVeilPublishedAddress(style string, cost uint8, transport state.Configu
 const maxLegacyCompatSNIs = 4
 
 // legacyCompatSNIsForPinnedSlots returns hostnames for pinned catalog slots
-// introduced after SNIDBVersion 1 so older clients (whose embedded catalog only
-// knows v1/v2 slots 0..48) can still dial relays pinned to newer cohorts via
-// RouterAddress sni fallback without changing newer clients' catalog lookup.
-func legacyCompatSNIsForPinnedSlots(slots dataplane.VeilSNISlotBitset) []string {
+// introduced after SNIDBVersion 1 that are permitted by policy for kind, so
+// older clients (whose embedded catalog only knows v1/v2 slots 0..48) can still
+// dial relays pinned to newer cohorts via RouterAddress sni fallback without
+// emitting transport-mismatched, class-excluded, or deprecated hostnames.
+func legacyCompatSNIsForPinnedSlots(policy dataplane.VeilSNIServerPolicy, kind dataplane.VeilTransportKind) []string {
 	var out []string
 	for slot := range uint16(dataplane.VeilMaxSNISlots) {
-		if !slots.Has(slot) {
+		if !policy.Slots.Has(slot) {
 			continue
 		}
 		profile, ok := dataplane.VeilLookupSNISlot(slot)
-		if !ok || profile.AddedInVersion <= 1 {
+		if !ok || profile.AddedInVersion <= 1 || !policy.AllowsHost(profile.Host, kind) {
 			continue
 		}
 		out = append(out, profile.Host)

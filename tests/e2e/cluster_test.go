@@ -689,7 +689,14 @@ func auditSingleVeilAutoPin(t *testing.T, n *e2eNode, optsByStyle map[string]map
 	}
 	for _, retired := range retiredSlots {
 		if bs.Has(retired) {
-			t.Fatalf("node %d advertised retired v2 slot %d", n.id, retired)
+			t.Fatalf("node %d advertised retired slot %d", n.id, retired)
+		}
+	}
+	if st == "VQUIC" {
+		for _, tcpOnly := range []uint16{13, 15, 33, 35, 37, 46} {
+			if bs.Has(tcpOnly) {
+				t.Fatalf("node %d VQUIC-only auto-pin selected TCP-only slot %d", n.id, tcpOnly)
+			}
 		}
 	}
 }

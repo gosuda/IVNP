@@ -26,7 +26,7 @@ Dedicated-network `RouterInfo` records advertise VTLS and VQUIC contacts using s
 | Field / Option | VTLS (`TransportStyle = "VTLS"`) | VQUIC (`TransportStyle = "VQUIC"`) | Notes |
 | :--- | :--- | :--- | :--- |
 | `caps` | `"4"`, `"6"`, or `"46"` when unpublished; omitted when `host`/`port` set | `"4"`, `"6"`, or `"46"` when unpublished; omitted when `host`/`port` set | Matches IVNP unpublished address-family rules |
-| `dv` | Decimal SNI catalog version (current `"2"`) | Decimal SNI catalog version (current `"2"`) | Append-only DB version for forward-compatible bitset intersection |
+| `dv` | Decimal SNI catalog version (current `"3"`) | Decimal SNI catalog version (current `"3"`) | Append-only DB version for forward-compatible bitset intersection |
 | `host` | IP literal (omitted when unpublished) | IP literal (omitted when unpublished) | Never a hostname; subject to `dialAddressPolicy` |
 | `pk` | 44-char I2P-Base64 of 32-byte X25519 static public key | 44-char I2P-Base64 of 32-byte X25519 static public key | Used for ClientHello ECDH authentication and peer binding |
 | `port` | TCP port (`1..65535`, omitted when unpublished) | UDP port (`1..65535`, omitted when unpublished) | Typically `443` or shared single port with NTCP2/SSU2 |
@@ -34,10 +34,10 @@ Dedicated-network `RouterInfo` records advertise VTLS and VQUIC contacts using s
 | `sb` | Little-endian lowercase hex `SNISlotBitset` (trailing zero bytes omitted) | Little-endian lowercase hex `SNISlotBitset` (trailing zero bytes omitted) | Compact 2 to 16 byte encoding of pinned permanent `SlotID`s (`0..127`) |
 | `sc` | Lowercase hex `SNIClassMask` (`"1"`..`"1ff"`) | Lowercase hex `SNIClassMask` (`"1"`..`"1ff"`) | Relay's accepted camouflage class bitmask |
 | `sid` | Lowercase hex ShortID (`2..16` hex chars, 1 to 8 bytes) | Lowercase hex ShortID (`2..16` hex chars, 1 to 8 bytes) | Optional per-listener deployment identifier (`""` = all-zero 8B) |
-| `sni` | Optional comma-separated custom SNI hostnames | Optional comma-separated custom SNI hostnames | Emitted only for operator-supplied custom hostnames; built-in catalog policies encode compactly via `dv`/`sc`/`sb` |
+| `sni` | Optional comma-separated custom or v3+ compatibility SNI hostnames | Optional comma-separated custom or v3+ compatibility SNI hostnames | Emitted for operator-supplied custom hostnames, or up to 4 pinned `AddedInVersion > 1` hostnames so `dv=1`/`dv=2` peers can dial v3+ cohorts; pure v1/v2 policies encode compactly via `dv`/`sc`/`sb` |
 | `v` | `"1"` (comma-separated supported version list) | `"1"` (comma-separated supported version list) | Exact comma-delimited token `"1"` required |
 
-Unpublished listening (unmapped NAT) dedicated-network routers publish `{caps, dv, pk, pq, sb, sc, sid, v}` without `host`/`port` so remote peers can verify the initiator's identity and bind its static key on inbound connections; `OutboundOnly` transports suppress server auto-pinning (`DisableAutoPin = true`), omitting `sb` and `sc` unless explicitly configured.
+Unpublished listening (unmapped NAT) dedicated-network routers publish `{caps, dv, pk, pq, sb, sc, sid, v}` (plus optional `sni`) without `host`/`port` so remote peers can verify the initiator's identity and bind its static key on inbound connections; `OutboundOnly` transports suppress server auto-pinning (`DisableAutoPin = true`), omitting `sb` and `sc` unless explicitly configured.
 
 ---
 

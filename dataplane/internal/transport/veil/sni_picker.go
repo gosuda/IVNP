@@ -422,8 +422,9 @@ func collectFilteredSNICandidates(
 	matchedAllowed := make(map[string]struct{}, len(allowedSet))
 
 	for _, profile := range database {
-		legacyVQUICFallback := allowLegacyDeprecated && req.Transport == TransportVQUIC && profile.SupportsTCP() &&
-			!req.PeerSlots.IsZero() && req.PeerSlots.Has(profile.SlotID)
+		_, explicitlyAllowed := allowedSet[profile.Host]
+		peerPinned := (!req.PeerSlots.IsZero() && req.PeerSlots.Has(profile.SlotID)) || explicitlyAllowed
+		legacyVQUICFallback := allowLegacyDeprecated && req.Transport == TransportVQUIC && profile.SupportsTCP() && peerPinned
 		if !profile.MatchesTransport(req.Transport) && !legacyVQUICFallback {
 			continue
 		}
@@ -535,7 +536,7 @@ func containsSNIHost(candidates []SNIProfile, host string) bool {
 
 func weightedSNIChoice(candidates []SNIProfile, seed, peer [32]byte, transport TransportKind, salt uint64, hour int, preferCohort string) SNIProfile {
 	total := 0
-	var stackWeights [64]int
+	var stackWeights [MaxSNISlots]int
 	weights := stackWeights[:0]
 	if len(candidates) > len(stackWeights) {
 		weights = make([]int, 0, len(candidates))
