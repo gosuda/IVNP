@@ -309,8 +309,12 @@ func verifyNonPQVeilHandshakes(t *testing.T, ctx context.Context, cluster *e2eCl
 		{"vtls-probe->quad9", vtlsProbe},
 		{"vquic-probe->quad9", vquicProbe},
 	} {
+		// Outbound-only (zero-listener) probe clients must use ClientDestinationConfig
+		// (1-hop inbound, 0-hop outbound) so floodfills replying through 1-hop
+		// exploratory outbound tunnels can reach a dialable IBGW, while the 0-hop
+		// outbound tunnel still dials dns.quad9.net directly over VTLS/VQUIC.
 		destCtx, cancelDest := context.WithTimeout(ctx, 30*time.Second)
-		cd, err := tc.r.NewDestination(destCtx, ivnp.DirectDestinationConfig())
+		cd, err := tc.r.NewDestination(destCtx, ivnp.ClientDestinationConfig())
 		cancelDest()
 		if err != nil {
 			t.Fatalf("%s dest: %v", tc.name, err)
