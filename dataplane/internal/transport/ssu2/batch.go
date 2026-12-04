@@ -95,6 +95,7 @@ type UDPBatchConn struct {
 	closeOnce            sync.Once
 	kernelDrops          atomic.Uint64
 	vectorDisabled       atomic.Bool
+	gsoDisabled          atomic.Bool
 	kernelDropAccounting bool
 }
 
@@ -114,6 +115,9 @@ func NewUDPBatchConn(conn UDPSocket) (*UDPBatchConn, error) {
 		}
 		result.raw = raw
 		result.kernelDropAccounting = enableKernelDropAccounting(raw)
+		if !probeUDPGSO(raw) {
+			result.gsoDisabled.Store(true)
+		}
 	}
 	return result, nil
 }
@@ -151,6 +155,12 @@ func (c *UDPBatchConn) WriteBatchPrefix(b *Batch, count int) (int, error) {
 // sockets with a syscall.RawConn qualify.
 func (c *UDPBatchConn) VectorIOEnabled() bool {
 	return c != nil && c.raw != nil && usesKernelVector() && !c.vectorDisabled.Load()
+}
+
+// GSOEnabled reports whether this connection may coalesce uniform
+// same-destination UDP trains with Linux UDP_SEGMENT (GSO).
+func (c *UDPBatchConn) GSOEnabled() bool {
+	return c.VectorIOEnabled() && !c.gsoDisabled.Load()
 }
 
 // KernelDropAccounting reports whether SO_RXQ_OVFL was enabled on this socket.

@@ -225,13 +225,185 @@ func (e *vquicReassemblyEntry) release() {
 	e.buf = nil
 }
 
+type vquicEgressRing struct {
+	mu sync.Mutex
+	// +checklocks:mu
+	buf []vquicEgressPacket
+	// +checklocks:mu
+	head int
+	// +checklocks:mu
+	count int
+	// +checklocks:mu
+	txBuf []*vquicSession
+	// +checklocks:mu
+	txHead int
+	// +checklocks:mu
+	txCount int
+	// +checklocks:mu
+	closed bool
+	notify chan struct{}
+}
+
+func newVQUICEgressRing(pktCap, txCap int) *vquicEgressRing {
+	return &vquicEgressRing{
+		buf:    make([]vquicEgressPacket, nextPowerOfTwo(max(pktCap, 1))),
+		txBuf:  make([]*vquicSession, nextPowerOfTwo(max(txCap, 1))),
+		notify: make(chan struct{}, 1),
+	}
+}
+
+func (r *vquicEgressRing) pushBatch(pkts []vquicEgressPacket, overflow []vquicEgressPacket) ([]vquicEgressPacket, bool) {
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return overflow, true
+	}
+	wasIdle := r.count == 0 && r.txCount == 0
+	mask := len(r.buf) - 1
+	for _, pkt := range pkts {
+		if pkt.lease == nil {
+			continue
+		}
+		if r.count == len(r.buf) {
+			overflow = append(overflow, pkt)
+			continue
+		}
+		tail := (r.head + r.count) & mask
+		r.buf[tail] = pkt
+		r.count++
+	}
+	shouldNotify := wasIdle && r.count > 0
+	r.mu.Unlock()
+	if shouldNotify {
+		select {
+		case r.notify <- struct{}{}:
+		default:
+		}
+	}
+	return overflow, false
+}
+
+func (r *vquicEgressRing) pushTXSession(sess *vquicSession) (queued, closed bool) {
+	if sess == nil {
+		return false, false
+	}
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return false, true
+	}
+	if r.txCount == len(r.txBuf) {
+		r.mu.Unlock()
+		return false, false
+	}
+	wasIdle := r.count == 0 && r.txCount == 0
+	mask := len(r.txBuf) - 1
+	tail := (r.txHead + r.txCount) & mask
+	r.txBuf[tail] = sess
+	r.txCount++
+	r.mu.Unlock()
+	if wasIdle {
+		select {
+		case r.notify <- struct{}{}:
+		default:
+		}
+	}
+	return true, false
+}
+
+func (r *vquicEgressRing) requeueTXSessions(sessions []*vquicSession, overflow []*vquicSession) ([]*vquicSession, bool) {
+	if len(sessions) == 0 {
+		return overflow, false
+	}
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return overflow, true
+	}
+	mask := len(r.txBuf) - 1
+	for _, sess := range sessions {
+		if sess == nil {
+			continue
+		}
+		if r.txCount == len(r.txBuf) {
+			overflow = append(overflow, sess)
+			continue
+		}
+		tail := (r.txHead + r.txCount) & mask
+		r.txBuf[tail] = sess
+		r.txCount++
+	}
+	r.mu.Unlock()
+	return overflow, false
+}
+
+func (r *vquicEgressRing) popBatch(dst []vquicEgressPacket) int {
+	n, _ := r.popWork(dst, nil)
+	return n
+}
+
+func (r *vquicEgressRing) popWork(pktDst []vquicEgressPacket, txDst []*vquicSession) (nPkts, nTX int) {
+	r.mu.Lock()
+	nPkts = min(len(pktDst), r.count)
+	if nPkts > 0 {
+		mask := len(r.buf) - 1
+		for i := range nPkts {
+			idx := (r.head + i) & mask
+			pktDst[i] = r.buf[idx]
+			r.buf[idx] = vquicEgressPacket{}
+		}
+		r.head = (r.head + nPkts) & mask
+		r.count -= nPkts
+	}
+	// Skip popping dirty sessions when pre-sealed packets already fill the batch
+	// so queued sessions do not churn unnecessarily through requeueTXSessions.
+	if len(pktDst) == 0 || nPkts < len(pktDst) {
+		nTX = min(len(txDst), r.txCount)
+		if nTX > 0 {
+			mask := len(r.txBuf) - 1
+			for i := range nTX {
+				idx := (r.txHead + i) & mask
+				txDst[i] = r.txBuf[idx]
+				r.txBuf[idx] = nil
+			}
+			r.txHead = (r.txHead + nTX) & mask
+			r.txCount -= nTX
+		}
+	}
+	r.mu.Unlock()
+	return nPkts, nTX
+}
+
+func (r *vquicEgressRing) closeAndDrain() {
+	r.mu.Lock()
+	r.closed = true
+	mask := len(r.buf) - 1
+	for i := range r.count {
+		idx := (r.head + i) & mask
+		if r.buf[idx].lease != nil {
+			r.buf[idx].lease.Release()
+		}
+		r.buf[idx] = vquicEgressPacket{}
+	}
+	r.head = 0
+	r.count = 0
+	txMask := len(r.txBuf) - 1
+	for i := range r.txCount {
+		idx := (r.txHead + i) & txMask
+		r.txBuf[idx] = nil
+	}
+	r.txHead = 0
+	r.txCount = 0
+	r.mu.Unlock()
+}
+
 type vquicRuntimeState struct {
 	bindings       TransportBindings
 	ctx            context.Context
 	conn           UDPSocket
 	authQueues     []chan vquicInboundJob
 	dispatchQueues []chan vquicDispatchItem
-	egressQueue    chan vquicEgressPacket
+	egressRing     *vquicEgressRing
 }
 
 type vquicSession struct {
@@ -348,6 +520,10 @@ type vquicSession struct {
 	hasAckedPN bool
 	// +checklocks:mu
 	hasRTT bool
+	// +checklocks:mu
+	txQueued bool
+	// +checklocks:mu
+	txPlainBuf [vquicTargetPayload + 64]byte
 }
 
 func (s *vquicSession) localCIDLen() int {
@@ -512,6 +688,70 @@ func (s *vquicSession) inFlightLowerBoundLocked(targetPN uint64) int {
 // +checklocks:s.mu
 func (s *vquicSession) hasPendingTXLocked() bool {
 	return s.priorityHead < len(s.priorityFrames) || s.pendingHead < len(s.pendingFrames)
+}
+
+// +checklocks:s.mu
+func (s *vquicSession) canFlushTXNowLocked(nowNano int64) bool {
+	if s.closed || s.sendCipher == nil || !s.hasPendingTXLocked() {
+		return false
+	}
+	if s.inFlightActive >= vquicInFlightMaxCap {
+		return false
+	}
+	if s.bytesInFlight >= s.cwnd && s.bytesInFlight > 0 {
+		return false
+	}
+	if s.priorityHead < len(s.priorityFrames) {
+		return true
+	}
+	if s.hasRTT && s.srtt >= 15*time.Millisecond && s.cwnd > 0 {
+		burstAllowanceNano := min(int64(s.srtt/8), int64(10*time.Millisecond))
+		if s.nextPaceNano > nowNano+burstAllowanceNano {
+			return false
+		}
+	}
+	return true
+}
+
+// +checklocks:s.mu
+func (s *vquicSession) popSingleFrameForDirectSealLocked(isPriority, allowBulk bool) (*pool.Lease, int, bool) {
+	canCoalesce := func(first, next *vquicPendingFrame) bool {
+		return !(first.singleton && next.singleton) && first.n+next.n <= vquicTargetPayload
+	}
+	if isPriority {
+		f := &s.priorityFrames[s.priorityHead]
+		if f.lease == nil || f.n <= 0 {
+			return nil, 0, false
+		}
+		if s.priorityHead+1 < len(s.priorityFrames) {
+			if canCoalesce(f, &s.priorityFrames[s.priorityHead+1]) {
+				return nil, 0, false
+			}
+		} else if allowBulk && s.pendingHead < len(s.pendingFrames) {
+			if canCoalesce(f, &s.pendingFrames[s.pendingHead]) {
+				return nil, 0, false
+			}
+		}
+		lease, n := f.lease, f.n
+		s.priorityBytes -= n
+		s.priorityFrames[s.priorityHead] = vquicPendingFrame{}
+		s.priorityHead++
+		return lease, n, true
+	}
+	f := &s.pendingFrames[s.pendingHead]
+	if f.lease == nil || f.n <= 0 {
+		return nil, 0, false
+	}
+	if s.pendingHead+1 < len(s.pendingFrames) {
+		if canCoalesce(f, &s.pendingFrames[s.pendingHead+1]) {
+			return nil, 0, false
+		}
+	}
+	lease, n := f.lease, f.n
+	s.pendingBytes -= n
+	s.pendingFrames[s.pendingHead] = vquicPendingFrame{}
+	s.pendingHead++
+	return lease, n, true
 }
 
 // +checklocks:s.mu
@@ -723,6 +963,7 @@ func (s *vquicSession) close() {
 	clear(s.reassembly)
 	s.freeReassembly = nil
 	s.reassemblyBytes = 0
+	clear(s.txPlainBuf[:])
 	s.notifySpaceLocked()
 	s.mu.Unlock()
 }
@@ -977,7 +1218,7 @@ func (m *VQUICManager) Start(parent context.Context, bindings TransportBindings)
 		authQueues[i] = make(chan vquicInboundJob, vquicAuthQueuePerWorker)
 		dispatchQueues[i] = make(chan vquicDispatchItem, vquicDispatchQueuePerWorker)
 	}
-	egressQueue := make(chan vquicEgressPacket, vquicEgressQueueSize)
+	egressRing := newVQUICEgressRing(vquicEgressQueueSize, max(m.maxSessions*2, 512))
 
 	directSock, useDirect := bindings.VQUIC.(directDeliverUDPSocket)
 
@@ -1010,7 +1251,7 @@ func (m *VQUICManager) Start(parent context.Context, bindings TransportBindings)
 		conn:           bindings.VQUIC,
 		authQueues:     authQueues,
 		dispatchQueues: dispatchQueues,
-		egressQueue:    egressQueue,
+		egressRing:     egressRing,
 	})
 	m.mu.Unlock()
 
@@ -1037,7 +1278,7 @@ func (m *VQUICManager) Start(parent context.Context, bindings TransportBindings)
 		go m.authLoop(ctx, authQueues[i], dispatchQueues[i])
 		go m.dispatchLoop(ctx, dispatchQueues[i])
 	}
-	go m.egressLoop(ctx, batchConn, egressQueue)
+	go m.egressLoop(ctx, batchConn, egressRing)
 	go m.maintenanceLoop(ctx)
 	go func() {
 		m.wg.Wait()
@@ -1052,17 +1293,6 @@ func drainVQUICAuthQueue(q chan vquicInboundJob) {
 		select {
 		case job := <-q:
 			job.lease.Release()
-		default:
-			return
-		}
-	}
-}
-
-func drainVQUICEgressQueue(q chan vquicEgressPacket) {
-	for {
-		select {
-		case pkt := <-q:
-			pkt.lease.Release()
 		default:
 			return
 		}
@@ -1088,8 +1318,8 @@ func (m *VQUICManager) drainPipelineQueues() {
 		}
 	nextDisp:
 	}
-	if rt.egressQueue != nil {
-		drainVQUICEgressQueue(rt.egressQueue)
+	if rt.egressRing != nil {
+		rt.egressRing.closeAndDrain()
 	}
 }
 
@@ -1160,6 +1390,9 @@ func (m *VQUICManager) Close() error {
 		}
 		if cancel != nil {
 			cancel()
+		}
+		if rt := m.runtimeState.Load(); rt != nil && rt.egressRing != nil {
+			rt.egressRing.closeAndDrain()
 		}
 		if m.fallback != nil {
 			m.fallback.Close()
@@ -1602,13 +1835,16 @@ func (m *VQUICManager) sendI2NP(ctx context.Context, sess *vquicSession, message
 	}
 
 	nowNano := m.nowNano()
-	var egressScratch [16]vquicEgressPacket
-	toSend := m.flushSessionTXLocked(sess, nowNano, egressScratch[:0])
+	scheduleTX := false
+	if !sess.txQueued && sess.canFlushTXNowLocked(nowNano) {
+		sess.txQueued = true
+		scheduleTX = true
+	}
 	sess.recomputeNextWorkNanoLocked(m.idleTimeout, sess.effectiveKeepaliveLocked(m.keepalive))
 	sess.mu.Unlock()
 
-	for _, pkt := range toSend {
-		m.enqueueEgress(pkt)
+	if scheduleTX {
+		m.scheduleSessionTX(sess)
 	}
 	if m.metrics != nil {
 		m.metrics.AddTransportSentBytes(uint64(totalLen))
@@ -1689,13 +1925,8 @@ func (m *VQUICManager) flushSessionTXLocked(sess *vquicSession, nowNano int64, d
 	if sess.closed || sess.sendCipher == nil {
 		return dst
 	}
-	var plainBuf [vquicTargetPayload + 64]byte
+	plainBuf := sess.txPlainBuf[:]
 	maxPlain := 0
-	defer func() {
-		if maxPlain > 0 {
-			clear(plainBuf[:min(maxPlain, len(plainBuf))])
-		}
-	}()
 	// Enable micro-burst pacing on WAN paths (srtt >= 15ms) so high CWND bursts
 	// spread smoothly across the RTT without overflowing intermediate queues.
 	wanPacing := sess.hasRTT && sess.srtt >= 15*time.Millisecond && sess.cwnd > 0
@@ -1720,14 +1951,35 @@ func (m *VQUICManager) flushSessionTXLocked(sess *vquicSession, nowNano int64, d
 		firstFrameLen := sess.nextPendingFrameLenLocked(isPriority)
 		var plain []byte
 		var hasPiggybackedACK, stop bool
-		plain, dst, hasPiggybackedACK, stop = m.prepareTXACKLocked(sess, plainBuf[:], firstFrameLen, nowNano, dst, &maxPlain)
+		plain, dst, hasPiggybackedACK, stop = m.prepareTXACKLocked(sess, plainBuf, firstFrameLen, nowNano, dst, &maxPlain)
 		if stop {
 			break
+		}
+		allowBulk := !wanPacing || sess.nextPaceNano <= nowNano+burstAllowanceNano
+		var pkt vquicEgressPacket
+		var err error
+		if !hasPiggybackedACK {
+			if lease, frameLen, direct := sess.popSingleFrameForDirectSealLocked(isPriority, allowBulk); direct {
+				payload, bytesOK := lease.Bytes(frameLen)
+				if !bytesOK {
+					lease.ReleaseSensitive()
+					continue
+				}
+				pkt, err = m.sealShortHeaderWithRetxLocked(sess, payload, lease, nowNano)
+				if err != nil {
+					break
+				}
+				dst = append(dst, pkt)
+				if wanPacing && !isPriority {
+					sess.advanceWANPacingLocked(pkt.n)
+				}
+				continue
+			}
 		}
 		packed := 0
 		hasSingleton := false
 		plain = packVQUICFrameQueue(plain, sess.priorityFrames, &sess.priorityHead, &sess.priorityBytes, &packed, &hasSingleton)
-		if !wanPacing || sess.nextPaceNano <= nowNano+burstAllowanceNano {
+		if allowBulk {
 			plain = packVQUICFrameQueue(plain, sess.pendingFrames, &sess.pendingHead, &sess.pendingBytes, &packed, &hasSingleton)
 		}
 		maxPlain = max(maxPlain, min(len(plain), len(plainBuf)))
@@ -1737,7 +1989,7 @@ func (m *VQUICManager) flushSessionTXLocked(sess *vquicSession, nowNano int64, d
 			}
 			continue
 		}
-		pkt, err := m.sealShortHeaderLocked(sess, plain, true, nowNano)
+		pkt, err = m.sealShortHeaderLocked(sess, plain, true, nowNano)
 		if cap(plain) > len(plainBuf) {
 			clear(plain)
 		}
@@ -1750,16 +2002,11 @@ func (m *VQUICManager) flushSessionTXLocked(sess *vquicSession, nowNano int64, d
 		}
 		dst = append(dst, pkt)
 		if wanPacing && !isPriority {
-			// RFC 9002 §7.7 pacing gain: 2x in slow start, 1.25x in congestion avoidance.
-			effectiveCWND := max(sess.cwnd, vquicMinCWND)
-			if sess.cwnd < sess.ssthresh {
-				effectiveCWND *= 2
-			} else {
-				effectiveCWND = (effectiveCWND * 5) / 4
-			}
-			paceDelta := (int64(pkt.n) * int64(sess.srtt)) / int64(max(effectiveCWND, 1))
-			sess.nextPaceNano += max(paceDelta, 1)
+			sess.advanceWANPacingLocked(pkt.n)
 		}
+	}
+	if maxPlain > 0 {
+		clear(plainBuf[:min(maxPlain, len(plainBuf))])
 	}
 	if sess.priorityHead > 0 && (sess.priorityHead == len(sess.priorityFrames) || sess.priorityHead >= 64) {
 		remaining := copy(sess.priorityFrames, sess.priorityFrames[sess.priorityHead:])
@@ -1782,40 +2029,73 @@ func (m *VQUICManager) flushSessionTXLocked(sess *vquicSession, nowNano int64, d
 	return dst
 }
 
+// +checklocks:s.mu
+func (s *vquicSession) advanceWANPacingLocked(wireLen int) {
+	// RFC 9002 §7.7 pacing gain: 2x in slow start, 1.25x in congestion avoidance.
+	effectiveCWND := max(s.cwnd, vquicMinCWND)
+	if s.cwnd < s.ssthresh {
+		effectiveCWND *= 2
+	} else {
+		effectiveCWND = (effectiveCWND * 5) / 4
+	}
+	paceDelta := (int64(wireLen) * int64(s.srtt)) / int64(max(effectiveCWND, 1))
+	s.nextPaceNano += max(paceDelta, 1)
+}
+
 // +checklocks:sess.mu
 func (m *VQUICManager) sealShortHeaderLocked(sess *vquicSession, payload []byte, trackReliable bool, nowNano int64) (vquicEgressPacket, error) {
 	if sess.closed || sess.sendCipher == nil {
+		return vquicEgressPacket{}, ErrSessionUnavailable
+	}
+	if !trackReliable {
+		return m.sealShortHeaderWithRetxLocked(sess, payload, nil, nowNano)
+	}
+	if sess.inFlightActive >= vquicInFlightMaxCap {
+		return vquicEgressPacket{}, ErrVQUICSession
+	}
+	retxLease, ok := pool.AcquireLease(len(payload))
+	if !ok {
+		return vquicEgressPacket{}, ErrVQUICSession
+	}
+	retxBuf, ok := retxLease.Bytes(len(payload))
+	if !ok {
+		retxLease.Release()
+		return vquicEgressPacket{}, ErrVQUICSession
+	}
+	copy(retxBuf, payload)
+	return m.sealShortHeaderWithRetxLocked(sess, retxBuf, retxLease, nowNano)
+}
+
+// sealShortHeaderWithRetxLocked encrypts payload into a wire packet and, when
+// retxLease is non-nil, takes ownership of retxLease for reliable in-flight
+// tracking (releasing it sensitively on any error).
+//
+// +checklocks:sess.mu
+func (m *VQUICManager) sealShortHeaderWithRetxLocked(sess *vquicSession, payload []byte, retxLease *pool.Lease, nowNano int64) (vquicEgressPacket, error) {
+	releaseRetx := func() {
+		if retxLease != nil {
+			retxLease.ReleaseSensitive()
+		}
+	}
+	if sess.closed || sess.sendCipher == nil {
+		releaseRetx()
 		return vquicEgressPacket{}, ErrSessionUnavailable
 	}
 	peerCID := sess.peerCIDSlice()
 	pnLen := dataplanevquic.ChoosePNLen(sess.nextSendPN, sess.oldestUnackedPNLocked())
 	wireCap := 1 + len(peerCID) + pnLen + max(len(payload), 16) + dataplanevquic.AEADTagLen
 	if len(payload) > math.MaxUint16 || wireCap > math.MaxUint16 {
+		releaseRetx()
 		return vquicEgressPacket{}, ErrVQUICSession
 	}
-	var retxLease *pool.Lease
-	var retxBuf []byte
-	if trackReliable {
-		if sess.inFlightActive >= vquicInFlightMaxCap {
-			return vquicEgressPacket{}, ErrVQUICSession
-		}
-		var ok bool
-		retxLease, ok = pool.AcquireLease(len(payload))
-		if !ok {
-			return vquicEgressPacket{}, ErrVQUICSession
-		}
-		retxBuf, ok = retxLease.Bytes(len(payload))
-		if !ok {
-			retxLease.Release()
-			return vquicEgressPacket{}, ErrVQUICSession
-		}
+	if retxLease != nil && sess.inFlightActive >= vquicInFlightMaxCap {
+		releaseRetx()
+		return vquicEgressPacket{}, ErrVQUICSession
 	}
 	if sess.sendBytesPhase >= sess.keyPhaseTarget {
 		next, err := sess.sendCipher.NextKeyPhase()
 		if err != nil {
-			if retxLease != nil {
-				retxLease.Release()
-			}
+			releaseRetx()
 			return vquicEgressPacket{}, err
 		}
 		sess.sendCipher.Wipe()
@@ -1828,31 +2108,24 @@ func (m *VQUICManager) sealShortHeaderLocked(sess *vquicSession, payload []byte,
 
 	wireLease, ok := pool.AcquireLease(wireCap)
 	if !ok {
-		if retxLease != nil {
-			retxLease.Release()
-		}
+		releaseRetx()
 		return vquicEgressPacket{}, ErrVQUICSession
 	}
 	wireBuf, ok := wireLease.Bytes(wireCap)
 	if !ok {
 		wireLease.Release()
-		if retxLease != nil {
-			retxLease.Release()
-		}
+		releaseRetx()
 		return vquicEgressPacket{}, ErrVQUICSession
 	}
 	wire, err := dataplanevquic.BuildShortHeaderPacketSliceTo(wireBuf[:0], peerCID, pn, pnLen, sess.sendCipher.KeyPhase(), payload, sess.sendCipher)
 	if err != nil {
 		wireLease.Release()
-		if retxLease != nil {
-			retxLease.Release()
-		}
+		releaseRetx()
 		return vquicEgressPacket{}, err
 	}
 	sess.sendBytesPhase += uint64(len(payload))
 	sess.lastActivityNano = nowNano
-	if trackReliable {
-		copy(retxBuf, payload)
+	if retxLease != nil {
 		pto := sess.currentPTOLocked()
 		entry := vquicInFlightEntry{
 			payloadLease: retxLease,
@@ -1863,7 +2136,7 @@ func (m *VQUICManager) sealShortHeaderLocked(sess *vquicSession, payload []byte,
 			wireLen:      uint16(len(wire)),
 		}
 		if !sess.pushInFlightLocked(entry) {
-			retxLease.ReleaseSensitive()
+			releaseRetx()
 			wireLease.Release()
 			return vquicEgressPacket{}, ErrVQUICSession
 		}
@@ -1872,29 +2145,74 @@ func (m *VQUICManager) sealShortHeaderLocked(sess *vquicSession, payload []byte,
 	return vquicEgressPacket{lease: wireLease, n: len(wire), remote: sess.remote}, nil
 }
 
-func (m *VQUICManager) enqueueEgress(pkt vquicEgressPacket) {
-	if pkt.lease == nil {
+func (m *VQUICManager) scheduleSessionTX(sess *vquicSession) {
+	rt := m.runtimeState.Load()
+	if m.closing.Load() {
+		return
+	}
+	if rt == nil || rt.egressRing == nil {
+		sess.mu.Lock()
+		sess.txQueued = false
+		sess.mu.Unlock()
+		return
+	}
+	queued, closed := rt.egressRing.pushTXSession(sess)
+	if closed || m.closing.Load() {
+		if m.closing.Load() {
+			rt.egressRing.closeAndDrain()
+		}
+		return
+	}
+	if queued {
+		return
+	}
+	// Fallback inline flush if the dirty-session ring is momentarily saturated.
+	nowNano := m.nowNano()
+	var egressScratch [vquicBatchSize]vquicEgressPacket
+	sess.mu.Lock()
+	sess.txQueued = false
+	toSend := m.flushSessionTXLocked(sess, nowNano, egressScratch[:0])
+	sess.recomputeNextWorkNanoLocked(m.idleTimeout, sess.effectiveKeepaliveLocked(m.keepalive))
+	sess.mu.Unlock()
+	m.enqueueEgressBatch(toSend)
+}
+
+func releaseVQUICEgressPackets(pkts []vquicEgressPacket) {
+	for _, pkt := range pkts {
+		if pkt.lease != nil {
+			pkt.lease.Release()
+		}
+	}
+}
+
+func (m *VQUICManager) enqueueEgressBatch(pkts []vquicEgressPacket) {
+	if len(pkts) == 0 {
 		return
 	}
 	rt := m.runtimeState.Load()
-	if rt == nil || m.closing.Load() || rt.egressQueue == nil {
-		pkt.lease.Release()
+	if rt == nil || m.closing.Load() || rt.egressRing == nil {
+		releaseVQUICEgressPackets(pkts)
 		return
 	}
-	select {
-	case rt.egressQueue <- pkt:
-		if m.closing.Load() {
-			drainVQUICEgressQueue(rt.egressQueue)
-		}
+	var overflowScratch [vquicBatchSize]vquicEgressPacket
+	overflow, closed := rt.egressRing.pushBatch(pkts, overflowScratch[:0])
+	if closed {
+		releaseVQUICEgressPackets(pkts)
 		return
-	default:
 	}
-	// Fallback to direct write if egress queue momentarily saturated so
+	if m.closing.Load() {
+		releaseVQUICEgressPackets(overflow)
+		rt.egressRing.closeAndDrain()
+		return
+	}
+	// Fallback to direct write if egress ring momentarily saturated so
 	// control/retransmit packets are never silently dropped.
-	if data, ok := pkt.lease.Bytes(pkt.n); ok {
-		_ = m.writeUDP(pkt.remote, data)
+	for _, pkt := range overflow {
+		if data, ok := pkt.lease.Bytes(pkt.n); ok {
+			_ = m.writeUDP(pkt.remote, data)
+		}
+		pkt.lease.Release()
 	}
-	pkt.lease.Release()
 }
 
 func (m *VQUICManager) sendCloseFrame(sess *vquicSession) {
@@ -2521,45 +2839,116 @@ func (m *VQUICManager) dispatchLoop(ctx context.Context, in <-chan vquicDispatch
 	}
 }
 
-func (m *VQUICManager) egressLoop(ctx context.Context, batchConn ssu2BatchCapabilities, in <-chan vquicEgressPacket) {
+// +checklocks:sess.mu
+func (m *VQUICManager) appendStandaloneACKLocked(sess *vquicSession, nowNano int64, toSend []vquicEgressPacket) []vquicEgressPacket {
+	if sess.closed || !sess.ackPending || len(sess.ackRanges) == 0 {
+		return toSend
+	}
+	ackDelayUs := uint64(max((nowNano-sess.largestRecvAtNano)/1000, 0))
+	ackPayload := dataplanevquic.AppendACKRanges(sess.txPlainBuf[:0], ackDelayUs, sess.ackRanges)
+	if len(ackPayload) == 0 {
+		return toSend
+	}
+	ackPkt, ackErr := m.sealShortHeaderLocked(sess, ackPayload, false, nowNano)
+	if ackErr != nil {
+		return toSend
+	}
+	sess.ackPending = false
+	sess.unackedRecvCount = 0
+	return append(toSend, ackPkt)
+}
+
+func (m *VQUICManager) flushDirtySessionForEgress(sess *vquicSession, nowNano int64, toSend []vquicEgressPacket) ([]vquicEgressPacket, bool) {
+	before := len(toSend)
+	sess.mu.Lock()
+	sess.txQueued = false
+	toSend = m.flushSessionTXLocked(sess, nowNano, toSend)
+	// If an inline flush drained pending frames before egressLoop ran, emit any
+	// threshold-due ACK that deferred piggybacking to egressLoop.
+	if len(toSend) == before && len(toSend) < vquicBatchSize && sess.unackedRecvCount >= vquicDelayedACKThreshold {
+		toSend = m.appendStandaloneACKLocked(sess, nowNano, toSend)
+	}
+	needsRequeue := sess.canFlushTXNowLocked(nowNano)
+	if needsRequeue {
+		sess.txQueued = true
+	}
+	sess.recomputeNextWorkNanoLocked(m.idleTimeout, sess.effectiveKeepaliveLocked(m.keepalive))
+	sess.mu.Unlock()
+	return toSend, needsRequeue
+}
+
+func (m *VQUICManager) clearOverflowedTXSessions(overflow []*vquicSession) {
+	for _, sess := range overflow {
+		sess.mu.Lock()
+		sess.txQueued = false
+		sess.recomputeNextWorkNanoLocked(m.idleTimeout, sess.effectiveKeepaliveLocked(m.keepalive))
+		sess.mu.Unlock()
+	}
+}
+
+func (m *VQUICManager) egressLoop(ctx context.Context, batchConn ssu2BatchCapabilities, ring *vquicEgressRing) {
 	defer m.wg.Done()
 	batch, err := dataplanessu2.NewBatch(vquicBatchSize, 1)
 	if err != nil {
 		return
 	}
 	pkts := batch.Packets()
+	var popped [vquicBatchSize]vquicEgressPacket
+	var dirtySess [8]*vquicSession
+	var requeueScratch [8]*vquicSession
+	var overflowScratch [8]*vquicSession
 	var leases [vquicBatchSize]*pool.Lease
 	for {
-		var first vquicEgressPacket
-		select {
-		case <-ctx.Done():
-			return
-		case first = <-in:
+		nPkts, nTX := ring.popWork(popped[:], dirtySess[:])
+		if nPkts == 0 && nTX == 0 {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ring.notify:
+				continue
+			}
+		}
+		toSend := popped[:nPkts]
+		requeue := requeueScratch[:0]
+		if nTX > 0 {
+			nowNano := m.nowNano()
+			for i := range nTX {
+				sess := dirtySess[i]
+				dirtySess[i] = nil
+				if sess == nil {
+					continue
+				}
+				if len(toSend) >= vquicBatchSize {
+					requeue = append(requeue, sess)
+					continue
+				}
+				var needsRequeue bool
+				toSend, needsRequeue = m.flushDirtySessionForEgress(sess, nowNano, toSend)
+				if needsRequeue {
+					requeue = append(requeue, sess)
+				}
+			}
 		}
 		count := 0
-		pack := func(pkt vquicEgressPacket) {
-			if data, ok := pkt.lease.Bytes(pkt.n); ok && len(data) <= vquicMaxWireDatagram {
-				pkts[count] = dataplanessu2.Datagram{
-					Data: data,
-					Len:  len(data),
-					Addr: pkt.remote,
-				}
-				leases[count] = pkt.lease
-				count++
-				return
+		for i := range toSend {
+			pkt := toSend[i]
+			popped[i] = vquicEgressPacket{}
+			if pkt.lease == nil {
+				continue
 			}
-			pkt.lease.Release()
-		}
-		pack(first)
-		for count < vquicBatchSize {
-			select {
-			case next := <-in:
-				pack(next)
-			default:
-				goto flush
+			data, ok := pkt.lease.Bytes(pkt.n)
+			if !ok || len(data) > vquicMaxWireDatagram {
+				pkt.lease.Release()
+				continue
 			}
+			pkts[count] = dataplanessu2.Datagram{
+				Data: data,
+				Len:  len(data),
+				Addr: pkt.remote,
+			}
+			leases[count] = pkt.lease
+			count++
 		}
-	flush:
 		if count > 0 {
 			_, _ = batchConn.WriteBatchPrefix(batch, count)
 			for i := range count {
@@ -2567,6 +2956,14 @@ func (m *VQUICManager) egressLoop(ctx context.Context, batchConn ssu2BatchCapabi
 				leases[i].Release()
 				leases[i] = nil
 			}
+		}
+		if len(requeue) > 0 {
+			overflow, closed := ring.requeueTXSessions(requeue, overflowScratch[:0])
+			if !closed && len(overflow) > 0 {
+				m.clearOverflowedTXSessions(overflow)
+			}
+			clear(overflow)
+			clear(requeue)
 		}
 	}
 }
@@ -2947,7 +3344,7 @@ func (m *VQUICManager) handleShortHeader(pkt []byte, remote netip.AddrPort, pars
 
 func (m *VQUICManager) processShortHeaderForSession(sess *vquicSession, pkt []byte, remote netip.AddrPort, parsed *dataplanevquic.ParsedFrames, dispatch chan<- vquicDispatchItem) {
 	nowNano := m.nowNano()
-	var egressScratch [16]vquicEgressPacket
+	var egressScratch [vquicBatchSize]vquicEgressPacket
 	toSend := egressScratch[:0]
 	var dispatchScratch [8]vquicDispatchItem
 	toDispatch := dispatchScratch[:0]
@@ -3057,17 +3454,21 @@ func (m *VQUICManager) processShortHeaderForSession(sess *vquicSession, pkt []by
 		sess.unackedRecvCount++
 	}
 
-	// 4. Flush pending outbound TX frames (piggybacking ACK if pending).
-	if !parsed.HasClose && sess.hasPendingTXLocked() {
-		toSend = m.flushSessionTXLocked(sess, nowNano, toSend)
+	// 4. Schedule pending outbound TX frames on egressLoop (offloading AES-GCM sealing
+	// from the RX auth worker). Piggyback ACK onto TX only when egressLoop can flush now.
+	canFlushTX := !parsed.HasClose && sess.canFlushTXNowLocked(nowNano)
+	scheduleTX := false
+	if canFlushTX && !sess.txQueued {
+		sess.txQueued = true
+		scheduleTX = true
 	}
 
-	// 5. Emit standalone ACK immediately only on threshold, OOO/gap, Ping, RouterInfo, or PeerTest.
-	immediateACK := sess.ackPending && !parsed.HasClose && (sess.unackedRecvCount >= vquicDelayedACKThreshold || outOfOrder || parsed.HasPing || hasPeerTest || len(parsed.RouterInfos) > 0)
+	// 5. Emit standalone ACK immediately on threshold, OOO/gap, Ping, RouterInfo, or PeerTest
+	// whenever no immediate TX flush is ready to piggyback it.
+	immediateACK := sess.ackPending && !parsed.HasClose && !canFlushTX && (sess.unackedRecvCount >= vquicDelayedACKThreshold || outOfOrder || parsed.HasPing || hasPeerTest || len(parsed.RouterInfos) > 0)
 	if immediateACK && len(sess.ackRanges) > 0 {
-		var ackBuf [dataplanevquic.MaxACKFrameLen]byte
 		ackDelayUs := uint64(max((nowNano-sess.largestRecvAtNano)/1000, 0))
-		ackPayload := dataplanevquic.AppendACKRanges(ackBuf[:0], ackDelayUs, sess.ackRanges)
+		ackPayload := dataplanevquic.AppendACKRanges(sess.txPlainBuf[:0], ackDelayUs, sess.ackRanges)
 		if len(ackPayload) > 0 {
 			if ackPkt, ackErr := m.sealShortHeaderLocked(sess, ackPayload, false, nowNano); ackErr == nil {
 				toSend = append(toSend, ackPkt)
@@ -3082,8 +3483,9 @@ func (m *VQUICManager) processShortHeaderForSession(sess *vquicSession, pkt []by
 	sess.recomputeNextWorkNanoLocked(m.idleTimeout, sess.effectiveKeepaliveLocked(m.keepalive))
 	sess.mu.Unlock()
 
-	for _, pktOut := range toSend {
-		m.enqueueEgress(pktOut)
+	m.enqueueEgressBatch(toSend)
+	if scheduleTX {
+		m.scheduleSessionTX(sess)
 	}
 	if m.metrics != nil {
 		m.metrics.AddTransportReceivedBytes(uint64(plainLen))
@@ -3619,7 +4021,7 @@ func (m *VQUICManager) processPTORetransmitsLocked(sess *vquicSession, nowNano i
 }
 
 func (m *VQUICManager) maintainSession(sess *vquicSession, nowNano int64) {
-	var egressScratch [16]vquicEgressPacket
+	var egressScratch [vquicBatchSize]vquicEgressPacket
 	toSend := egressScratch[:0]
 
 	sess.mu.Lock()
@@ -3636,9 +4038,8 @@ func (m *VQUICManager) maintainSession(sess *vquicSession, nowNano int64) {
 		sweepSessionReassemblyLocked(sess, nowNano)
 	}
 	if sess.ackPending && len(sess.ackRanges) > 0 && nowNano-sess.ackPendingSinceNano >= int64(vquicDelayedACKTimeout) {
-		var ackBuf [dataplanevquic.MaxACKFrameLen]byte
 		ackDelayUs := uint64(max((nowNano-sess.largestRecvAtNano)/1000, 0))
-		ackPayload := dataplanevquic.AppendACKRanges(ackBuf[:0], ackDelayUs, sess.ackRanges)
+		ackPayload := dataplanevquic.AppendACKRanges(sess.txPlainBuf[:0], ackDelayUs, sess.ackRanges)
 		if len(ackPayload) > 0 {
 			if ackPkt, err := m.sealShortHeaderLocked(sess, ackPayload, false, nowNano); err == nil {
 				toSend = append(toSend, ackPkt)
@@ -3658,10 +4059,11 @@ func (m *VQUICManager) maintainSession(sess *vquicSession, nowNano int64) {
 			sess.nextKeepaliveNano = sess.lastActivityNano + int64(sess.keepaliveJitter.Next(effKeepalive))
 		} else {
 			sess.nextKeepaliveNano = nowNano + int64(sess.keepaliveJitter.Next(effKeepalive))
-			var pingBuf [1 + vquicKeepaliveMaxPad]byte
-			pingBuf[0] = dataplanevquic.FramePing
 			padLen := keepalivePaddingLen(vquicKeepalivePadMean, vquicKeepalivePadStd, 0, vquicKeepaliveMaxPad)
-			if pingPkt, err := m.sealShortHeaderLocked(sess, pingBuf[:1+padLen], false, nowNano); err == nil {
+			pingBuf := sess.txPlainBuf[:1+padLen]
+			clear(pingBuf)
+			pingBuf[0] = dataplanevquic.FramePing
+			if pingPkt, err := m.sealShortHeaderLocked(sess, pingBuf, false, nowNano); err == nil {
 				toSend = append(toSend, pingPkt)
 			}
 		}
@@ -3672,17 +4074,11 @@ func (m *VQUICManager) maintainSession(sess *vquicSession, nowNano int64) {
 	sess.mu.Unlock()
 
 	if expired {
-		for _, pkt := range toSend {
-			if pkt.lease != nil {
-				pkt.lease.Release()
-			}
-		}
+		releaseVQUICEgressPackets(toSend)
 		m.removeSession(sess)
 		return
 	}
-	for _, pkt := range toSend {
-		m.enqueueEgress(pkt)
-	}
+	m.enqueueEgressBatch(toSend)
 }
 
 // +checklocksexclude:m.mu

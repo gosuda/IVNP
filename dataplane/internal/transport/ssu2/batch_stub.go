@@ -13,6 +13,8 @@ func newBatchState(count int) any { return newBatchStatePortable(count) }
 
 func enableKernelDropAccounting(syscall.RawConn) bool { return false }
 
+func probeUDPGSO(syscall.RawConn) bool { return false }
+
 func readBatch(c *UDPBatchConn, b *Batch) (int, error) {
 	return readBatchPortable(c, b)
 }

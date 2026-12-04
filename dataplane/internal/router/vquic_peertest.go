@@ -844,9 +844,7 @@ func (m *VQUICManager) sendPeerTestFrameWithOptionalRI(sess *vquicSession, subTy
 	sess.recomputeNextWorkNanoLocked(m.idleTimeout, sess.effectiveKeepaliveLocked(m.keepalive))
 	sess.mu.Unlock()
 
-	for _, pkt := range toSend {
-		m.enqueueEgress(pkt)
-	}
+	m.enqueueEgressBatch(toSend)
 	return nil
 }
 
