@@ -1073,6 +1073,37 @@ func (m *TransportMux) directSSU2RouterInfoCapable(info foundation.NetworkDataba
 	return inspector.InspectPeer(info, now).Direct
 }
 
+// IsDirectRetryableTransportClassifier reports whether err itself (without
+// unwrapping its underlying cause or multi-error children) directly classifies
+// a retryable transport setup or delivery error.
+func IsDirectRetryableTransportClassifier(err error) bool {
+	if err == nil {
+		return false
+	}
+	match := func(target error) bool {
+		if err == target {
+			return true
+		}
+		if direct, ok := err.(interface{ Is(error) bool }); ok {
+			return direct.Is(target)
+		}
+		return false
+	}
+	return match(errTransportSessionAttemptTimeout) ||
+		match(ErrTransportUnavailable) ||
+		match(dataplane.RouterErrSessionUnavailable) ||
+		match(dataplane.RouterErrNTCP2Peer) ||
+		match(dataplane.RouterErrNTCP2Session) ||
+		match(dataplane.RouterErrSSU2Peer) ||
+		match(dataplane.RouterErrSSU2Session) ||
+		match(dataplane.RouterErrSSU2Introduction) ||
+		match(dataplane.RouterErrSSU2SendStalled) ||
+		match(dataplane.RouterErrVTLSPeer) ||
+		match(dataplane.RouterErrVTLSSession) ||
+		match(dataplane.RouterErrVQUICPeer) ||
+		match(dataplane.RouterErrVQUICSession)
+}
+
 // IsRetryableTransportError reports failures that occurred before an I2NP
 // message could be delivered and are expected while selecting live peers.
 func IsRetryableTransportError(err error) bool {

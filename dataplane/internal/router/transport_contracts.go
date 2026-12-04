@@ -60,6 +60,53 @@ type PeerAdmission struct {
 // ctx carries the handshake or dial deadline.
 type PeerAdmissionFunc func(context.Context, PeerAdmission) error
 
+// transportClassifiedError attaches a retryable transport category sentinel
+// (such as ErrVQUICPeer, ErrVTLSPeer, or ErrNTCP2Peer) to a single underlying
+// cause without creating a multi-error tree. Callers can inspect both the
+// category sentinel and the underlying cause with errors.Is / errors.As while
+// composite error classifiers still distinguish one classified transport
+// failure from joined independent failures.
+type transportClassifiedError struct {
+	class error
+	cause error
+}
+
+func (e *transportClassifiedError) Error() string {
+	return e.class.Error() + ": " + e.cause.Error()
+}
+
+func (e *transportClassifiedError) Unwrap() error {
+	return e.cause
+}
+
+func (e *transportClassifiedError) Is(target error) bool {
+	return errors.Is(e.class, target)
+}
+
+func wrapTransportError(class, cause error) error {
+	if cause == nil {
+		return nil
+	}
+	if class == nil || cause == class {
+		return cause
+	}
+	if classified, ok := cause.(*transportClassifiedError); ok && errors.Is(classified.class, class) {
+		return cause
+	}
+	return &transportClassifiedError{class: class, cause: cause}
+}
+
+func shouldWrapOutboundTransportError(err, peerSentinel, sessionSentinel, configSentinel error) bool {
+	if err == nil {
+		return false
+	}
+	return !errors.Is(err, peerSentinel) &&
+		!errors.Is(err, sessionSentinel) &&
+		!errors.Is(err, configSentinel) &&
+		!errors.Is(err, ErrPeerDenied) &&
+		!errors.Is(err, ingress.ErrRecoveredPanic)
+}
+
 // runPeerAdmission invokes fn with panic containment: a panicking callback is
 // reported through reporter and treated as denial. Every denial (callback
 // error or panic) carries ErrPeerDenied so classification and callers can
@@ -74,7 +121,7 @@ func runPeerAdmission(ctx context.Context, fn PeerAdmissionFunc, reporter ingres
 		}
 	}()
 	if err = fn(ctx, request); err != nil {
-		err = errors.Join(err, ErrPeerDenied)
+		err = wrapTransportError(ErrPeerDenied, err)
 	}
 	return err
 }

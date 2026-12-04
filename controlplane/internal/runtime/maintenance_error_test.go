@@ -14,6 +14,7 @@ import (
 	"gosuda.org/ivnp/controlplane/internal/router"
 	"gosuda.org/ivnp/controlplane/internal/tunnel"
 	"gosuda.org/ivnp/dataplane"
+	"gosuda.org/ivnp/internal/ingress"
 )
 
 type maintenanceErrorSource struct {
@@ -61,11 +62,39 @@ func newMaintenanceErrorRuntime(t *testing.T, source maintenanceErrorSource) *de
 	return &destinationRuntime{maintainer: maintainer}
 }
 
+type testClassifiedTransportError struct {
+	class error
+	cause error
+}
+
+func (e *testClassifiedTransportError) Error() string {
+	return e.class.Error() + ": " + e.cause.Error()
+}
+func (e *testClassifiedTransportError) Unwrap() error        { return e.cause }
+func (e *testClassifiedTransportError) Is(target error) bool { return errors.Is(e.class, target) }
+
 func TestMaintenanceErrorsPreserveIndependentFailures(t *testing.T) {
 	failure := errors.New("invalid destination tunnel configuration")
+	classifiedVQUIC := &testClassifiedTransportError{
+		class: dataplane.RouterErrVQUICPeer,
+		cause: errors.New("vquic: packet authentication failed"),
+	}
+	classifiedVQUICMultiCause := &testClassifiedTransportError{
+		class: dataplane.RouterErrVQUICPeer,
+		cause: errors.Join(context.DeadlineExceeded, io.EOF),
+	}
+	classifiedVTLS := &testClassifiedTransportError{
+		class: dataplane.RouterErrVTLSPeer,
+		cause: io.EOF,
+	}
+	classifiedRecoveredPanic := &testClassifiedTransportError{
+		class: dataplane.RouterErrVQUICPeer,
+		cause: ingress.ErrRecoveredPanic,
+	}
 	transients := errors.Join(
 		tunnel.ErrBuildPending, context.Canceled, context.DeadlineExceeded, net.ErrClosed,
 		tunnel.ErrNoEligiblePeers, netdb.ErrNoFloodfill, router.ErrTransportUnavailable,
+		classifiedVQUIC, classifiedVQUICMultiCause, classifiedVTLS,
 		&net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")},
 	)
 	tests := []struct {
@@ -75,8 +104,15 @@ func TestMaintenanceErrorsPreserveIndependentFailures(t *testing.T) {
 	}{
 		{name: "pending", err: tunnel.ErrBuildPending},
 		{name: "wrapped pending", err: fmt.Errorf("renew destination: %w", tunnel.ErrBuildPending)},
+		{name: "classified vquic handshake error", err: classifiedVQUIC},
+		{name: "classified vquic multi-cause error", err: fmt.Errorf("dial peer: %w", classifiedVQUICMultiCause)},
+		{name: "classified vtls handshake error", err: classifiedVTLS},
 		{name: "transient siblings", err: fmt.Errorf("renew destination: %w", transients)},
 		{name: "pending with failure", err: errors.Join(tunnel.ErrBuildPending, failure), want: failure},
+		{name: "classified vquic with failure", err: errors.Join(classifiedVQUIC, failure), want: failure},
+		{name: "classified multi-cause with failure", err: errors.Join(classifiedVQUICMultiCause, failure), want: failure},
+		{name: "local vquic config failure", err: dataplane.RouterErrVQUICManagerConfig, want: dataplane.RouterErrVQUICManagerConfig},
+		{name: "recovered panic never suppressed", err: classifiedRecoveredPanic, want: ingress.ErrRecoveredPanic},
 		{name: "wrapper over join", err: fmt.Errorf("renew destination: %w", errors.Join(tunnel.ErrBuildPending, failure)), want: failure},
 		{name: "transient siblings with failure", err: fmt.Errorf("renew destination: %w", errors.Join(transients, fmt.Errorf("select inbound path: %w", failure))), want: failure},
 	}
