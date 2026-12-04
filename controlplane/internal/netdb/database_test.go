@@ -153,6 +153,63 @@ func TestLeaseSlotsReuseFreedSlotsAndReparseZeroAlloc(t *testing.T) {
 	}
 }
 
+func TestDatabaseRejectsFirewalledFloodfillPeers(t *testing.T) {
+	const now = uint64(1_750_000_000_000)
+	signedWithCaps := func(caps string) foundation.NetworkDatabaseRouterInfo {
+		t.Helper()
+		local, err := foundation.GenerateLocalRouterAddress()
+		if err != nil {
+			t.Fatal(err)
+		}
+		ri, err := NewLocalRouterInfo(LocalRouterInfoConfig{
+			Local: local,
+			Contacts: RouterInfoContacts{
+				Options: []foundation.MappingEntry{{Key: []byte("caps"), Value: []byte(caps)}},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(ri.ReleaseSensitive)
+		info, err := ri.Publish(now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return info
+	}
+
+	db := NewDatabase(foundation.Hash{}, DefaultBucketCapacity)
+	firewalledFF := signedWithCaps("PfU")
+	if err := db.AdmitRouterInfo(firewalledFF, true, now); err != nil {
+		t.Fatalf("AdmitRouterInfo(PfU): %v", err)
+	}
+	routers, floodfills := db.Routers().Counts()
+	if routers != 1 || floodfills != 0 {
+		t.Fatalf("after PfU admission: routers=%d floodfills=%d, want 1/0", routers, floodfills)
+	}
+	if got := db.Routers().ClosestFloodfillsInto(make([]RouterRef, 4), firewalledFF.Hash()); len(got) != 0 {
+		t.Fatalf("ClosestFloodfillsInto after PfU = %d, want 0", len(got))
+	}
+	if desc := ComputePeerDescriptor(firewalledFF); desc.Floodfill {
+		t.Fatal("ComputePeerDescriptor(PfU).Floodfill = true, want false")
+	}
+
+	reachableFF := signedWithCaps("PfR")
+	if err := db.AdmitRouterInfo(reachableFF, true, now); err != nil {
+		t.Fatalf("AdmitRouterInfo(PfR): %v", err)
+	}
+	routers, floodfills = db.Routers().Counts()
+	if routers != 2 || floodfills != 1 {
+		t.Fatalf("after PfR admission: routers=%d floodfills=%d, want 2/1", routers, floodfills)
+	}
+	if got := db.Routers().ClosestFloodfillsInto(make([]RouterRef, 4), reachableFF.Hash()); len(got) != 1 || got[0].Hash != reachableFF.Hash() {
+		t.Fatalf("ClosestFloodfillsInto after PfR = %#v, want only reachable floodfill", got)
+	}
+	if desc := ComputePeerDescriptor(reachableFF); !desc.Floodfill {
+		t.Fatal("ComputePeerDescriptor(PfR).Floodfill = false, want true")
+	}
+}
+
 func BenchmarkDatabaseGetLeaseSet2(b *testing.B) {
 	const now = uint64(1_750_000_000_000)
 	database := NewDatabase(foundation.Hash{}, DefaultBucketCapacity)

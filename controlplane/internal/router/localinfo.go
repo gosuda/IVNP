@@ -178,6 +178,28 @@ func (l *LocalRouterInfo) SetReachability(reachability Reachability) {
 	}
 }
 
+// PromoteReachabilityUnlessFirewalled promotes ReachabilityUnknown to
+// ReachabilityReachable while preserving an already-set ReachabilityFirewalled
+// or ReachabilityReachable state atomically under l.mu.
+func (l *LocalRouterInfo) PromoteReachabilityUnlessFirewalled() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.reachability != ReachabilityUnknown {
+		return
+	}
+	contacts, err := l.contactsLocked(l.addresses, ReachabilityReachable)
+	if err != nil {
+		return
+	}
+	if l.info.ReplaceContacts(contacts) != nil {
+		return
+	}
+	l.reachability = ReachabilityReachable
+	if l.metrics != nil {
+		l.metrics.SetRouterReachable(1)
+	}
+}
+
 // SetNoTransit updates whether the router advertises non-transit capabilities
 // ('K' bandwidth and 'H' hidden) in its RouterInfo. Returns true when the state
 // changed so callers can trigger immediate re-publication.
@@ -412,11 +434,39 @@ func (l *LocalRouterInfo) UpdateTransportEndpointsAndPublish(ctx context.Context
 	return true, nil
 }
 
+type reachabilityUpdateMode uint8
+
+const (
+	reachabilityModeSet reachabilityUpdateMode = iota
+	reachabilityModePreserve
+	reachabilityModePromoteUnlessFirewalled
+)
+
 // ReplaceAddressesPreservingIntroducersAndPublish atomically replaces the
 // published address set and reachability while preserving any active SSU/SSU2
 // introducer options (ih*, itag*, iexp*) currently installed on the router,
 // signs a fresh RouterInfo, and admits it into NetDB under one l.mu hold.
 func (l *LocalRouterInfo) ReplaceAddressesPreservingIntroducersAndPublish(ctx context.Context, addresses []PublishedAddress, reachability Reachability) error {
+	return l.replaceAddressesPreservingIntroducersAndPublish(ctx, addresses, reachability, reachabilityModeSet)
+}
+
+// ReplaceAddressesPreservingStateAndPublish atomically replaces the published
+// address set while preserving active SSU/SSU2 introducer options and the
+// current reachability state (such as an SSU2 Peer Test verdict) under one
+// l.mu hold.
+func (l *LocalRouterInfo) ReplaceAddressesPreservingStateAndPublish(ctx context.Context, addresses []PublishedAddress) error {
+	return l.replaceAddressesPreservingIntroducersAndPublish(ctx, addresses, ReachabilityUnknown, reachabilityModePreserve)
+}
+
+// ReplaceAddressesPromotingUnlessFirewalledAndPublish atomically replaces the
+// published address set while preserving active SSU/SSU2 introducer options,
+// promoting ReachabilityUnknown to ReachabilityReachable without clobbering an
+// already-verified ReachabilityFirewalled verdict.
+func (l *LocalRouterInfo) ReplaceAddressesPromotingUnlessFirewalledAndPublish(ctx context.Context, addresses []PublishedAddress) error {
+	return l.replaceAddressesPreservingIntroducersAndPublish(ctx, addresses, ReachabilityReachable, reachabilityModePromoteUnlessFirewalled)
+}
+
+func (l *LocalRouterInfo) replaceAddressesPreservingIntroducersAndPublish(ctx context.Context, addresses []PublishedAddress, reachability Reachability, mode reachabilityUpdateMode) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -456,7 +506,16 @@ func (l *LocalRouterInfo) ReplaceAddressesPreservingIntroducersAndPublish(ctx co
 			cloned[index].Options = filtered
 		}
 	}
-	contacts, err := l.contactsLocked(cloned, reachability)
+	nextReachability := l.reachability
+	switch mode {
+	case reachabilityModeSet:
+		nextReachability = reachability
+	case reachabilityModePromoteUnlessFirewalled:
+		if nextReachability == ReachabilityUnknown {
+			nextReachability = ReachabilityReachable
+		}
+	}
+	contacts, err := l.contactsLocked(cloned, nextReachability)
 	if err != nil {
 		return err
 	}
@@ -466,7 +525,7 @@ func (l *LocalRouterInfo) ReplaceAddressesPreservingIntroducersAndPublish(ctx co
 		return err
 	}
 	l.addresses = cloned
-	l.reachability = reachability
+	l.reachability = nextReachability
 	if err = ctx.Err(); err != nil {
 		return err
 	}
@@ -562,7 +621,7 @@ func localRouterCapabilities(base []foundation.MappingEntry, reachability Reacha
 	if noTransit {
 		capabilities = append(capabilities, 'H')
 	}
-	if floodfill {
+	if floodfill && reachability == ReachabilityReachable {
 		capabilities = append(capabilities, 'f')
 	}
 	if reachability == ReachabilityFirewalled {

@@ -821,7 +821,7 @@ func orderByLocalBuckets(slots map[foundation.Hash]*dedupSlot, local foundation.
 		h0[pos] = w0
 		info := slot.candidates[0].info
 		var fl uint8
-		if len(info.Options.Bytes()) != 0 && foundation.NetworkDatabaseIsFloodfill(info) {
+		if len(info.Options.Bytes()) != 0 && foundation.NetworkDatabaseIsReachableFloodfill(info) {
 			fl |= 2
 		}
 		if info.AddressCount() != 0 && hasV2Transport(info) {
@@ -1132,7 +1132,7 @@ func (c Client) ingestCandidates(slots map[foundation.Hash]*dedupSlot, database 
 				continue
 			}
 			admitted++
-			if foundation.NetworkDatabaseIsFloodfill(item.candidate.info) {
+			if foundation.NetworkDatabaseIsReachableFloodfill(item.candidate.info) {
 				anchors = insertAnchor(anchors, local, item.hash, anchorLimit)
 			}
 		}

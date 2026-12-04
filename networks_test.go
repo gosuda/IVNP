@@ -1026,7 +1026,51 @@ func TestConfigurableNetworkPolicies(t *testing.T) {
 		t.Fatalf("opt-in AllowVeil netId=2 RouterInfo missing Veil addresses: vtls=%t vquic=%t", hasVTLS, hasVQUIC)
 	}
 
-	// 2. Dedicated network hardened with PublicOnly, DisallowVeil, DisallowZeroHop, and bandwidth cap.
+	// 2. Official IVNPNetwork enforces PeerAddressPolicyPublicOnly by default
+	// (SSRF defense on the public internet overlay), respects WithPeerAddressPolicy(PeerAddressPolicyAny),
+	// and keeps NewDedicatedNetwork/NewDirectNetwork defaulting to Any.
+	ivnpDefaultSpecs, _, err := networkSpecs(NewRouterConfig(IVNPNetwork(WithDisableReseed())))
+	if err != nil {
+		t.Fatalf("networkSpecs(IVNPNetwork): %v", err)
+	}
+	if !ivnpDefaultSpecs[0].Operating.Network.RequirePublicPeerAddresses() {
+		t.Fatal("IVNPNetwork() did not enforce RequirePublicPeerAddresses by default")
+	}
+	if _, _, err := networkSpecs(NewRouterConfig(IVNPNetwork(
+		WithListen(loopback),
+		WithAdvertise(loopback),
+		WithDisableReseed(),
+	))); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("IVNPNetwork + loopback advertise without PeerAddressPolicyAny err = %v, want ErrInvalidConfig", err)
+	}
+	ivnpAnySpecs, _, err := networkSpecs(NewRouterConfig(IVNPNetwork(
+		WithListen(loopback),
+		WithAdvertise(loopback),
+		WithPeerAddressPolicy(PeerAddressPolicyAny),
+		WithDisableReseed(),
+	)))
+	if err != nil {
+		t.Fatalf("networkSpecs(IVNPNetwork + PeerAddressPolicyAny): %v", err)
+	}
+	if ivnpAnySpecs[0].Operating.Network.RequirePublicPeerAddresses() {
+		t.Fatal("IVNPNetwork(WithPeerAddressPolicy(PeerAddressPolicyAny)) still enforced RequirePublicPeerAddresses")
+	}
+	dedDefaultSpecs, _, err := networkSpecs(NewRouterConfig(NewDedicatedNetwork("priv_ded", 76, WithListen(loopback), WithAdvertise(loopback))))
+	if err != nil {
+		t.Fatalf("networkSpecs(NewDedicatedNetwork): %v", err)
+	}
+	if dedDefaultSpecs[0].Operating.Network.RequirePublicPeerAddresses() {
+		t.Fatal("NewDedicatedNetwork unexpectedly enforced RequirePublicPeerAddresses")
+	}
+	dirDefaultSpecs, _, err := networkSpecs(NewRouterConfig(NewDirectNetwork("priv_dir", 75, WithListen(loopback), WithAdvertise(loopback))))
+	if err != nil {
+		t.Fatalf("networkSpecs(NewDirectNetwork): %v", err)
+	}
+	if dirDefaultSpecs[0].Operating.Network.RequirePublicPeerAddresses() {
+		t.Fatal("NewDirectNetwork unexpectedly enforced RequirePublicPeerAddresses")
+	}
+
+	// 3. Dedicated network hardened with PublicOnly, DisallowVeil, DisallowZeroHop, and bandwidth cap.
 	if _, _, err := networkSpecs(NewRouterConfig(NewDedicatedNetwork("strict_loop", 77,
 		WithListen(loopback),
 		WithAdvertise(loopback),

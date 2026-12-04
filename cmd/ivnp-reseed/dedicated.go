@@ -108,7 +108,7 @@ func peerRecordFromRouterInfo(ri foundation.NetworkDatabaseRouterInfo, raw []byt
 		Hash:        ri.Hash(),
 		Raw:         bytes.Clone(raw),
 		PublishedAt: time.UnixMilli(int64(ri.Published)),
-		IsFloodfill: foundation.NetworkDatabaseIsFloodfill(ri),
+		IsFloodfill: foundation.NetworkDatabaseIsReachableFloodfill(ri),
 		Family:      contact.family,
 		IPv4:        contact.ipv4,
 		IPv6:        contact.ipv6,

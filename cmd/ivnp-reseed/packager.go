@@ -279,7 +279,7 @@ func InspectSU3Archive(su3Data []byte) (peerCount int, floodfillCount int, err e
 			continue
 		}
 		if info, parseErr := foundation.NetworkDatabaseParseRouterInfo(raw); parseErr == nil {
-			if foundation.NetworkDatabaseIsFloodfill(info) {
+			if foundation.NetworkDatabaseIsReachableFloodfill(info) {
 				floodfillCount++
 			}
 		}

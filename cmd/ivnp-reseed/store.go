@@ -193,7 +193,7 @@ func (s *PeerStore) AddOrUpdateWithSeen(info foundation.NetworkDatabaseRouterInf
 			Raw:         raw,
 			PublishedAt: time.UnixMilli(int64(info.Published)),
 			Family:      contact.family,
-			IsFloodfill: foundation.NetworkDatabaseIsFloodfill(info),
+			IsFloodfill: foundation.NetworkDatabaseIsReachableFloodfill(info),
 			IPv4:        contact.ipv4,
 			IPv6:        contact.ipv6,
 			Ports:       contact.ports,
@@ -263,7 +263,7 @@ func (s *PeerStore) AddOrUpdateWithSeen(info foundation.NetworkDatabaseRouterInf
 		existing.HasSSU2 = contact.ssu2
 		existing.HasVTLS = contact.vtls
 		existing.HasVQUIC = contact.vquic
-		existing.IsFloodfill = foundation.NetworkDatabaseIsFloodfill(info)
+		existing.IsFloodfill = foundation.NetworkDatabaseIsReachableFloodfill(info)
 		existing.Score = calculateScore(existing)
 		s.indexPeerLocked(existing)
 		if hasGroup, tops := s.topsAnyContentionLocked(existing); hasGroup && !tops {
@@ -770,11 +770,14 @@ func (s *PeerStore) LoadFromFile(filePath string) error {
 		if rec.Stats.FirstSeen.IsZero() {
 			rec.Stats.FirstSeen = rec.Stats.LastSeen
 		}
-		if !rec.HasNTCP2 && !rec.HasSSU2 && len(rec.Raw) > 0 {
+		if len(rec.Raw) > 0 {
 			if info, err := foundation.NetworkDatabaseParseRouterInfo(rec.Raw); err == nil {
-				contact := extractRouterAddresses(info)
-				rec.HasNTCP2 = contact.ntcp2
-				rec.HasSSU2 = contact.ssu2
+				if !rec.HasNTCP2 && !rec.HasSSU2 {
+					contact := extractRouterAddresses(info)
+					rec.HasNTCP2 = contact.ntcp2
+					rec.HasSSU2 = contact.ssu2
+				}
+				rec.IsFloodfill = foundation.NetworkDatabaseIsReachableFloodfill(info)
 			}
 		}
 		dropUnverifiedReachability(rec)

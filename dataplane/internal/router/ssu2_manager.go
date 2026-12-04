@@ -1984,6 +1984,44 @@ func (m *SSU2Manager) maybeStartPeerTest(bob foundation.Hash) {
 	}
 }
 
+// TriggerPeerTest starts a bounded Alice-side SSU2 Peer Test over an existing
+// active session (if any) that does not already have a Peer Test in flight.
+// Callers invoke this after publishing a newly mapped or rotated SSU2 endpoint
+// so reachability is re-verified without waiting for brand-new outbound dials.
+func (m *SSU2Manager) TriggerPeerTest() bool {
+	if m == nil || m.outboundOnly {
+		return false
+	}
+	var bob foundation.Hash
+	var found bool
+	m.mu.RLock()
+	if m.runningLocked() {
+		for peer, session := range m.sessionsByPeer {
+			if !m.sessionActiveLocked(session) {
+				continue
+			}
+			inFlight := false
+			for _, state := range m.peerTests {
+				if state.bob == peer {
+					inFlight = true
+					break
+				}
+			}
+			if !inFlight {
+				bob = peer
+				found = true
+				break
+			}
+		}
+	}
+	m.mu.RUnlock()
+	if !found {
+		return false
+	}
+	m.maybeStartPeerTest(bob)
+	return true
+}
+
 // StartPeerTest begins the Alice side of the SSU2 Peer Test process over an
 // existing authenticated session with Bob.
 func (m *SSU2Manager) StartPeerTest(ctx context.Context, bob foundation.Hash) error {

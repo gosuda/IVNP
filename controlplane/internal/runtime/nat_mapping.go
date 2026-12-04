@@ -39,6 +39,7 @@ var (
 	errMappingSocketUnassignedPort = errors.New("daemon: mapping socket has no assigned port")
 	errNoNATPMPGatewayCandidates   = errors.New("daemon: no NAT-PMP gateway candidates")
 	errEmptyNATPMPMapping          = errors.New("daemon: NAT-PMP returned an empty mapping")
+	errNATPMPPublicIPv4Unavailable = errors.New("daemon: NAT-PMP gateway did not report a public IPv4 address")
 	errUPnPPublicIPv4Unavailable   = errors.New("daemon: UPnP gateway did not report a public IPv4 address")
 	errUPnPInternalAddressRejected = errors.New("daemon: transport listener does not accept the UPnP internal address")
 	errMappingInterfaceUnavailable = errors.New("daemon: cannot determine mapping interface")
@@ -132,7 +133,10 @@ type natMappingPublisher struct {
 	natPMPUnavailableHasHint bool
 	// +checklocks:mu
 	upnpUnavailable bool
-	veilPortWarner  *veilNonStandardPortWarner
+	// +checklocks:mu
+	autoNATForcedFirewalled bool
+	onSSU2MappingReady      func()
+	veilPortWarner          *veilNonStandardPortWarner
 }
 
 type configTransports struct {
@@ -143,9 +147,10 @@ type configTransports struct {
 }
 
 type autoTransportConfig struct {
-	enabled    bool
-	automatic  bool
-	publicHint netip.Addr
+	enabled      bool
+	outboundOnly bool
+	automatic    bool
+	publicHint   netip.Addr
 }
 
 func newNATMappingPublisher(base staticAddressPublisher, ntcp2, ssu2 autoTransportConfig, natPMPEndpoint netip.AddrPort, upnpEndpoint string, localInfo *router.LocalRouterInfo, logger *slog.Logger) router.AddressPublisher {
@@ -262,18 +267,21 @@ func (p *natMappingPublisher) AddressesForAllSockets(ctx context.Context, ntcp2,
 		go p.maintain(workerCtx, specs[i], mapping)
 	}
 
+	p.publishMu.Lock()
+	defer p.publishMu.Unlock()
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
 		return nil, net.ErrClosed
 	}
 	addresses := p.addressesLocked()
-	reachable := p.reachableLocked()
+	update := p.reachabilityUpdateLocked()
 	p.mu.Unlock()
-	if reachable {
-		p.localInfo.SetReachability(router.ReachabilityReachable)
-	} else {
-		p.localInfo.SetReachability(router.ReachabilityFirewalled)
+	switch update.mode {
+	case natReachabilitySet:
+		p.localInfo.SetReachability(update.value)
+	case natReachabilityPromoteUnlessFirewalled:
+		p.localInfo.PromoteReachabilityUnlessFirewalled()
 	}
 	return addresses, nil
 }
@@ -350,11 +358,14 @@ func (p *natMappingPublisher) attemptNATPMPEpoch(ctx context.Context, spec natMa
 	p.mu.Unlock()
 	if cachedClient != nil {
 		public := cachedPublic
+		publicOK := validPublicIPv4(public)
 		if epoch > 0 {
-			public = p.refreshNATPMPPublic(ctx, cachedClient, cachedPublic)
+			public, publicOK = p.refreshNATPMPPublic(ctx, cachedClient, cachedPublic, spec.publicHint)
 		}
-		if mapping, err := p.mapNATPMP(ctx, cachedClient, cachedGateway, public, spec, externalPort); err == nil {
-			return mapping, nil
+		if publicOK {
+			if mapping, err := p.mapNATPMP(ctx, cachedClient, cachedGateway, public, spec, externalPort); err == nil {
+				return mapping, nil
+			}
 		}
 	}
 	if cachedClient == nil && unavailable {
@@ -699,28 +710,53 @@ func (p *natMappingPublisher) maintain(ctx context.Context, spec natMappingSpec,
 	}
 }
 
-func (p *natMappingPublisher) refreshNATPMPPublic(ctx context.Context, client natPMPClient, fallback netip.Addr) netip.Addr {
+func (p *natMappingPublisher) refreshNATPMPPublic(ctx context.Context, client natPMPClient, fallback, publicHint netip.Addr) (netip.Addr, bool) {
 	observed, err := client.PublicAddress(ctx)
-	if err != nil || !validPublicIPv4(observed.Address) {
-		return fallback
+	if err != nil {
+		return fallback, validPublicIPv4(fallback)
 	}
-	public := observed.Address.Unmap()
+	if validPublicIPv4(observed.Address) {
+		public := observed.Address.Unmap()
+		p.mu.Lock()
+		if p.cachedNAT == client {
+			p.cachedPublic = public
+		}
+		p.mu.Unlock()
+		return public, true
+	}
+	// The gateway authoritatively reported a non-public WAN address (e.g.
+	// CGNAT 100.64.0.0/10, 0.0.0.0/8, or RFC 1918). Invalidate cached gateway
+	// state so retries cannot resurrect the stale public IPv4.
 	p.mu.Lock()
 	if p.cachedNAT == client {
-		p.cachedPublic = public
+		p.cachedNAT = nil
+		p.cachedNATIP = netip.Addr{}
+		p.cachedPublic = netip.Addr{}
 	}
 	p.mu.Unlock()
-	return public
+	if validPublicIPv4(publicHint) {
+		return publicHint.Unmap(), true
+	}
+	return netip.Addr{}, false
 }
 
 func (p *natMappingPublisher) renew(ctx context.Context, current *activeNATMapping) (*activeNATMapping, error) {
 	if current.method == "natpmp" {
-		public := p.refreshNATPMPPublic(ctx, current.natClient, current.public)
+		public, ok := p.refreshNATPMPPublic(ctx, current.natClient, current.public, current.spec.publicHint)
+		if !ok {
+			return nil, errNATPMPPublicIPv4Unavailable
+		}
 		return p.mapNATPMP(ctx, current.natClient, current.natMapping.Gateway, public, current.spec, current.externalPort)
 	}
 	public := current.public
-	if observed, err := current.upnpClient.ExternalAddress(ctx, current.upnpGateway); err == nil && validPublicIPv4(observed) {
-		public = observed.Unmap()
+	if observed, err := current.upnpClient.ExternalAddress(ctx, current.upnpGateway); err == nil {
+		if validPublicIPv4(observed) {
+			public = observed.Unmap()
+		} else if validPublicIPv4(current.spec.publicHint) {
+			public = current.spec.publicHint.Unmap()
+		} else {
+			return nil, errUPnPPublicIPv4Unavailable
+		}
 	}
 	mapping := upnp.PortMapping{ExternalPort: current.externalPort, Protocol: current.spec.protocol, InternalPort: current.spec.internalPort, InternalClient: current.internalIP.String(), Enabled: true, Description: "ivnp " + strings.ToLower(current.spec.transport), LeaseDuration: uint32(natRequestedLifetime / time.Second)}
 	if err := current.upnpClient.AddPortMapping(ctx, current.upnpGateway, mapping); err != nil {
@@ -775,6 +811,9 @@ func (p *natMappingPublisher) setActive(ctx context.Context, mapping *activeNATM
 	if changed {
 		p.veilPortWarner.warnIfNon443(mapping.spec.transport, mapping.externalPort)
 		p.publish(ctx)
+		if (mapping.spec.transport == "SSU2" || mapping.spec.transport == "SSU") && p.onSSU2MappingReady != nil {
+			p.onSSU2MappingReady()
+		}
 	}
 }
 
@@ -830,13 +869,18 @@ func (p *natMappingPublisher) publish(ctx context.Context) {
 	defer p.publishMu.Unlock()
 	p.mu.Lock()
 	addresses := p.addressesLocked()
-	reachable := p.reachableLocked()
+	update := p.reachabilityUpdateLocked()
 	p.mu.Unlock()
-	reachability := router.ReachabilityFirewalled
-	if reachable {
-		reachability = router.ReachabilityReachable
+	var err error
+	switch update.mode {
+	case natReachabilitySet:
+		err = p.localInfo.ReplaceAddressesPreservingIntroducersAndPublish(ctx, addresses, update.value)
+	case natReachabilityPromoteUnlessFirewalled:
+		err = p.localInfo.ReplaceAddressesPromotingUnlessFirewalledAndPublish(ctx, addresses)
+	default:
+		err = p.localInfo.ReplaceAddressesPreservingStateAndPublish(ctx, addresses)
 	}
-	if err := p.localInfo.ReplaceAddressesPreservingIntroducersAndPublish(ctx, addresses, reachability); err != nil && ctx.Err() == nil {
+	if err != nil && ctx.Err() == nil {
 		p.logger.Error("automatic mapping RouterInfo publication failed", "error", err)
 	}
 }
@@ -910,13 +954,21 @@ func stripAddressFamilyCaps(caps string) string {
 	return b.String()
 }
 
+type natReachabilityMode uint8
+
+const (
+	natReachabilityPreserve natReachabilityMode = iota
+	natReachabilitySet
+	natReachabilityPromoteUnlessFirewalled
+)
+
+type natReachabilityUpdate struct {
+	mode  natReachabilityMode
+	value router.Reachability
+}
+
 // +checklocks:p.mu
-func (p *natMappingPublisher) reachableLocked() bool {
-	for _, mapping := range p.active {
-		if mapping != nil {
-			return true
-		}
-	}
+func (p *natMappingPublisher) explicitEndpointConfiguredLocked() bool {
 	if len(p.overrides) != 0 {
 		return true
 	}
@@ -928,6 +980,72 @@ func (p *natMappingPublisher) reachableLocked() bool {
 		}
 	}
 	return false
+}
+
+// +checklocks:p.mu
+func (p *natMappingPublisher) hasActiveMappingLocked() bool {
+	for _, mapping := range p.active {
+		if mapping != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// +checklocks:p.mu
+func (p *natMappingPublisher) hasActiveSSU2MappingLocked() bool {
+	if !p.config.ssu2.enabled || p.config.ssu2.outboundOnly {
+		return false
+	}
+	for i, mapping := range p.active {
+		if mapping == nil || i >= len(p.base) {
+			continue
+		}
+		transport := p.base[i].Transport
+		if transport == "SSU2" || transport == "SSU" {
+			return true
+		}
+	}
+	return false
+}
+
+// +checklocks:p.mu
+func (p *natMappingPublisher) canExpectSSU2PeerTestLocked() bool {
+	// SSU2 Peer Test requires both an active published SSU2 endpoint
+	// (localSSU2Endpoint rejects unpublished SSU2) and a non-Veil transport
+	// stack (when VTLS or VQUIC is enabled, TransportMux selects Veil ahead of
+	// SSU2 so remote relays do not maintain active SSU2 Charlie helpers).
+	if p.config.vtls.enabled || p.config.vquic.enabled {
+		return false
+	}
+	return p.hasActiveSSU2MappingLocked()
+}
+
+// +checklocks:p.mu
+func (p *natMappingPublisher) reachabilityUpdateLocked() natReachabilityUpdate {
+	if p.explicitEndpointConfiguredLocked() {
+		p.autoNATForcedFirewalled = false
+		return natReachabilityUpdate{mode: natReachabilitySet, value: router.ReachabilityReachable}
+	}
+	if !p.hasActiveMappingLocked() {
+		p.autoNATForcedFirewalled = true
+		return natReachabilityUpdate{mode: natReachabilitySet, value: router.ReachabilityFirewalled}
+	}
+	if p.canExpectSSU2PeerTestLocked() {
+		if p.autoNATForcedFirewalled {
+			// Recovering from AutoNAT's own zero-mapping Firewalled state: reset
+			// to Unknown so SSU2 Peer Test evaluates the newly mapped endpoint.
+			p.autoNATForcedFirewalled = false
+			return natReachabilityUpdate{mode: natReachabilitySet, value: router.ReachabilityUnknown}
+		}
+		return natReachabilityUpdate{mode: natReachabilityPreserve}
+	}
+	wasAutoNATFirewalled := p.autoNATForcedFirewalled
+	p.autoNATForcedFirewalled = false
+	if wasAutoNATFirewalled || !p.config.ssu2.enabled || p.config.ssu2.outboundOnly {
+		return natReachabilityUpdate{mode: natReachabilitySet, value: router.ReachabilityReachable}
+	}
+	return natReachabilityUpdate{mode: natReachabilityPromoteUnlessFirewalled}
 }
 
 func (p *natMappingPublisher) remove(mapping *activeNATMapping) {
@@ -1079,8 +1197,18 @@ func boundAccepts(bound, internal netip.Addr) bool {
 }
 
 func validPublicIPv4(address netip.Addr) bool {
+	if !address.IsValid() || address.Zone() != "" {
+		return false
+	}
 	address = address.Unmap()
-	return address.Is4() && address.IsGlobalUnicast() && !address.IsPrivate() && !address.IsLoopback() && !address.IsLinkLocalUnicast()
+	if !address.Is4() || !address.IsGlobalUnicast() || address.IsPrivate() || address.IsLoopback() || address.IsLinkLocalUnicast() {
+		return false
+	}
+	octets := address.As4()
+	if octets[0] == 0 || (octets[0] == 100 && octets[1]&0xc0 == 64) {
+		return false
+	}
+	return true
 }
 
 var _ router.SocketAddressPublisher = (*natMappingPublisher)(nil)

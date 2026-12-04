@@ -1270,6 +1270,11 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 	if publisher, ok := addresses.(*natMappingPublisher); ok {
 		natPublisher = publisher
 		natPublisher.veilPortWarner = veilPortWarner
+		if ssuConcrete != nil && !cfg.SSU2.OutboundOnly {
+			natPublisher.onSSU2MappingReady = func() {
+				ssuConcrete.TriggerPeerTest()
+			}
+		}
 		if options.NAT != nil {
 			publisher.newNATPMP = options.NAT.NewNATPMP
 			publisher.upnp = options.NAT.UPnP()
@@ -4712,7 +4717,8 @@ func automaticTransportConfig(transport state.ConfigurationTransport) autoTransp
 		}
 	}
 	return autoTransportConfig{
-		enabled: transport.Enabled,
+		enabled:      transport.Enabled,
+		outboundOnly: transport.OutboundOnly,
 		automatic: transport.Enabled && !transport.OutboundOnly && transport.Advertised.Port == 0 &&
 			!loopbackEndpoint(transport.Bind),
 		publicHint: publicHint,
