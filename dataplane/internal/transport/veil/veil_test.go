@@ -266,6 +266,104 @@ func TestSNICatalogV2AutoPinDistributionAndBackwardCompat(t *testing.T) {
 	}); !ok || got.Host != "custom.operator.example" {
 		t.Fatalf("custom non-catalog host rejected: ok=%t got=%+v", ok, got)
 	}
+
+	// 6. SNIDBVersion 3 transport accuracy and mixed-version compatibility:
+	// - Demoted slots {13, 15, 33, 35, 37, 46} are TCP-only in v3, yet Pass 2
+	//   still dials un-upgraded v1/v2 peers pinned exclusively to them on VQUIC.
+	// - Promoted Apple slots {16, 19, 45} support QUIC+PQ in v3.
+	if SNIDBVersion != 3 {
+		t.Fatalf("SNIDBVersion = %d, want 3", SNIDBVersion)
+	}
+	for _, demoted := range []uint16{13, 15, 33, 35, 37, 46} {
+		p, ok := LookupSNISlot(demoted)
+		if !ok || !p.ActiveInVersion(SNIDBVersion) || !p.SupportsTCP() || p.SupportsQUIC() {
+			t.Fatalf("demoted slot %d want active TCP-only in v3, got ok=%t profile=%+v", demoted, ok, p)
+		}
+		var onlyDemoted SNISlotBitset
+		onlyDemoted.Set(demoted)
+		// Legacy v2 peer explicitly pinned to demoted slot on VQUIC -> Pass 2 succeeds.
+		gotLegacy, ok := picker.Pick(SNIPickRequest{
+			Peer:          [32]byte{0x91, byte(demoted)},
+			Transport:     TransportVQUIC,
+			PeerDBVersion: 2,
+			PeerClasses:   p.Class,
+			PeerSlots:     onlyDemoted,
+			Now:           now,
+		})
+		if !ok || gotLegacy.SlotID != demoted {
+			t.Fatalf("v3->v2 Pass 2 VQUIC fallback for demoted slot %d failed: ok=%t got=%+v", demoted, ok, gotLegacy)
+		}
+		// Legacy v2 peer explicitly naming demoted host via AllowedSNIs (no PeerSlots) -> Pass 2 succeeds.
+		gotLegacySNI, ok := picker.Pick(SNIPickRequest{
+			Peer:          [32]byte{0x93, byte(demoted)},
+			Transport:     TransportVQUIC,
+			PeerDBVersion: 2,
+			AllowedSNIs:   []string{p.Host},
+			Now:           now,
+		})
+		if !ok || gotLegacySNI.SlotID != demoted {
+			t.Fatalf("v3->v2 Pass 2 VQUIC fallback for AllowedSNIs %q failed: ok=%t got=%+v", p.Host, ok, gotLegacySNI)
+		}
+		// Current v3 peer must NOT dial a TCP-only slot over VQUIC.
+		if gotCurrent, ok := picker.Pick(SNIPickRequest{
+			Peer:          [32]byte{0x92, byte(demoted)},
+			Transport:     TransportVQUIC,
+			PeerDBVersion: SNIDBVersion,
+			PeerClasses:   p.Class,
+			PeerSlots:     onlyDemoted,
+			Now:           now,
+		}); ok {
+			t.Fatalf("v3->v3 unexpectedly selected TCP-only slot %d over VQUIC: %+v", demoted, gotCurrent)
+		}
+	}
+	for _, promoted := range []uint16{16, 19, 45} {
+		p, ok := LookupSNISlot(promoted)
+		if !ok || !p.ActiveInVersion(SNIDBVersion) || !p.SupportsTCP() || !p.SupportsQUIC() || !p.SupportsServerPQ() {
+			t.Fatalf("promoted Apple QUIC slot %d mismatch: ok=%t profile=%+v", promoted, ok, p)
+		}
+	}
+
+	// 7. Forward compatibility (v2 49-slot client -> v3 103-slot auto-pinned server):
+	// Simulate an un-upgraded v2 client holding only slots 0..48 (with slots 16, 19, 45
+	// still TCP-only as in v2). When a v3 server publishes sni= for pinned AddedInVersion > 1
+	// slots alongside sb=, the v2 client must pick a valid server-accepted SNI for 100% of seeds!
+	v2DB := DefaultSNIDatabase()[:49]
+	for _, idx := range []int{16, 19, 45} {
+		v2DB[idx].Flags &^= FlagQUIC
+	}
+	v2Picker := NewSNIPicker(SNIPickerConfig{
+		Database:  v2DB,
+		LocalSeed: [32]byte{0xaa, 0xbb},
+	})
+	for _, kind := range []TransportKind{TransportVQUIC, TransportVTLS} {
+		for i := range 256 {
+			var seed [32]byte
+			binary.BigEndian.PutUint32(seed[:4], uint32(i+1))
+			srvPolicy := AutoPinServerPolicy(seed, kind, 0)
+			var compatSNIs []string
+			for slot := range uint16(MaxSNISlots) {
+				if !srvPolicy.Slots.Has(slot) {
+					continue
+				}
+				if prof, ok := LookupSNISlot(slot); ok && prof.AddedInVersion > 1 {
+					compatSNIs = append(compatSNIs, prof.Host)
+				}
+			}
+			picked, ok := v2Picker.Pick(SNIPickRequest{
+				Peer:          seed,
+				Transport:     kind,
+				PeerDBVersion: SNIDBVersion,
+				PeerClasses:   srvPolicy.Classes,
+				PeerSlots:     srvPolicy.Slots,
+				AllowedSNIs:   compatSNIs,
+				Now:           now,
+			})
+			if !ok || !srvPolicy.AllowsHost(picked.Host, kind) {
+				t.Fatalf("v2 client failed to dial v3 %s server (seed=%d slots=%s compatSNIs=%v): ok=%t picked=%+v",
+					kind, i, srvPolicy.Slots.FormatHex(), compatSNIs, ok, picked)
+			}
+		}
+	}
 }
 
 func TestSNIBitsetVersioningAutoPinAndMITMBypass(t *testing.T) {
@@ -450,22 +548,29 @@ func TestSNIPickerSessionAffinityCooldownAndDiurnalTiming(t *testing.T) {
 		t.Fatalf("PeerClasses(ClassUpdateMS) picked %+v ok=%t", msOnly, ok)
 	}
 
-	// Diurnal timing: evening peak window increases Apple Music frequency vs 03:00 off-peak.
-	countAppleMusic := func(hour int) int {
+	// Diurnal timing: evening peak window increases peak-window Apple media
+	// frequency vs 03:00 off-peak relative to 24h ClassAppMedia hosts.
+	countPeakAppleMedia := func(hour int) int {
 		at := time.Date(2026, 11, 29, hour, 0, 0, 0, time.UTC)
 		hits := 0
-		for i := range 200 {
+		for i := range 400 {
 			var p [32]byte
 			binary.BigEndian.PutUint32(p[:4], uint32(i+1))
-			profile, ok := PickSNI(SNIPickRequest{Peer: p, Transport: TransportVTLS, Now: at}, [32]byte{7}, 0)
-			if ok && profile.Cohort == "apple-music" {
+			profile, ok := PickSNI(SNIPickRequest{
+				Peer:          p,
+				Transport:     TransportVTLS,
+				PeerDBVersion: SNIDBVersion,
+				PeerClasses:   ClassAppMedia,
+				Now:           at,
+			}, [32]byte{7}, 0)
+			if ok && profile.Provider == ProviderApple && profile.PeakStartHour > 0 {
 				hits++
 			}
 		}
 		return hits
 	}
-	peakHits := countAppleMusic(19)
-	offPeakHits := countAppleMusic(3)
+	peakHits := countPeakAppleMedia(19)
+	offPeakHits := countPeakAppleMedia(3)
 	if peakHits <= offPeakHits {
 		t.Fatalf("diurnal peak weighting ineffective: peak(19:00)=%d offPeak(03:00)=%d", peakHits, offPeakHits)
 	}

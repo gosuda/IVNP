@@ -635,10 +635,10 @@ func auditDualVeilAutoPin(t *testing.T, n *e2eNode, optsByStyle map[string]map[s
 	if vo["pq"] != "1" || qo["pq"] != "1" {
 		t.Fatalf("node %d expected pq=1 on VTLS and VQUIC: vtls=%+v vquic=%+v", n.id, vo, qo)
 	}
-	samePolicy := vo["sc"] != "" && vo["sb"] != "" && vo["sc"] == qo["sc"] && vo["sb"] == qo["sb"]
+	samePolicy := vo["sc"] != "" && vo["sb"] != "" && vo["sc"] == qo["sc"] && vo["sb"] == qo["sb"] && vo["sni"] == qo["sni"]
 	if !samePolicy {
-		t.Fatalf("node %d VTLS/VQUIC auto-pin diverged: vtls=(sc=%q sb=%q) vquic=(sc=%q sb=%q)",
-			n.id, vo["sc"], vo["sb"], qo["sc"], qo["sb"])
+		t.Fatalf("node %d VTLS/VQUIC auto-pin diverged: vtls=(sc=%q sb=%q sni=%q) vquic=(sc=%q sb=%q sni=%q)",
+			n.id, vo["sc"], vo["sb"], vo["sni"], qo["sc"], qo["sb"], qo["sni"])
 	}
 	if no := optsByStyle["NTCP2"]; no != nil && no["port"] != vo["port"] {
 		t.Fatalf("node %d TCP port not shared: VTLS=%q NTCP2=%q", n.id, vo["port"], no["port"])
@@ -652,7 +652,12 @@ func auditDualVeilAutoPin(t *testing.T, n *e2eNode, optsByStyle map[string]map[s
 	}
 	for _, retired := range retiredSlots {
 		if bs.Has(retired) {
-			t.Fatalf("node %d advertised retired v2 slot %d (sb=%q)", n.id, retired, vo["sb"])
+			t.Fatalf("node %d advertised retired slot %d (sb=%q)", n.id, retired, vo["sb"])
+		}
+	}
+	for _, tcpOnly := range []uint16{13, 15, 33, 35, 37, 46} {
+		if bs.Has(tcpOnly) {
+			t.Fatalf("node %d dual-stack auto-pin selected TCP-only slot %d (sb=%q)", n.id, tcpOnly, vo["sb"])
 		}
 	}
 	classCounts[vo["sc"]]++
@@ -684,7 +689,14 @@ func auditSingleVeilAutoPin(t *testing.T, n *e2eNode, optsByStyle map[string]map
 	}
 	for _, retired := range retiredSlots {
 		if bs.Has(retired) {
-			t.Fatalf("node %d advertised retired v2 slot %d", n.id, retired)
+			t.Fatalf("node %d advertised retired slot %d", n.id, retired)
+		}
+	}
+	if st == "VQUIC" {
+		for _, tcpOnly := range []uint16{13, 15, 33, 35, 37, 46} {
+			if bs.Has(tcpOnly) {
+				t.Fatalf("node %d VQUIC-only auto-pin selected TCP-only slot %d", n.id, tcpOnly)
+			}
 		}
 	}
 }

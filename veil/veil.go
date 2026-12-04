@@ -26,6 +26,7 @@ const (
 	TransportVTLS               = dataplane.VeilTransportVTLS
 	TransportVQUIC              = dataplane.VeilTransportVQUIC
 	SNIDBVersion                = dataplane.VeilSNIDBVersion
+	MaxSNISlots                 = dataplane.VeilMaxSNISlots
 	SNIClassUpdateApple         = dataplane.VeilSNIClassUpdateApple
 	SNIClassUpdateMS            = dataplane.VeilSNIClassUpdateMS
 	SNIClassUpdateOSS           = dataplane.VeilSNIClassUpdateOSS

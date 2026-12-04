@@ -26,7 +26,7 @@ IVNP/
 ├── tests/
 │   ├── e2e/                # [L9] Loopback 24-to-55 node ivnp_net full-feature E2E mesh suite (//go:build e2e)
 │   └── integration/        # [L9] Isolated i2pd container interop and live I2P integration tests
-└── tools/                  # Build tooling: canonical importformatter and synctest dstoverlay generator
+└── tools/                  # [L9] Build and catalog tooling: importformatter, dstoverlay, and snidb-sync
 ```
 
 ---
@@ -239,6 +239,7 @@ L0 packages have zero internal dependencies and rely only on the Go standard lib
 - **`sim_main_test.go`, `sim_harness_test.go`, `sim_dst_test.go`**: Deterministic multi-router simulation suite running inside `testing/synctest` bubbles over `internal/simnet`.
 - **`tools/dstoverlay/main.go`**: Generates a Go runtime `-overlay` JSON patching `sync.Mutex`, `runtime/rand.go`, `sysmon`, and `randutil` for 100% deterministic `synctest` replay.
 - **`tools/importformatter/main.go`**: AST-based canonical single-block Go import formatter.
+- **`tools/snidb-sync/`**: Live TLS 1.3 (`X25519MLKEM768`) and RFC 9001 QUIC v1 Initial (`ServerHello` decryption) auditor and append-only code generator for `dataplane/internal/transport/veil/sni_db_catalog.go`, enforcing wire-compatible `SlotID`s, tombstone deprecations, mixed-ECMP PQ stability, and bidirectional TCP+QUIC cross-SNI cohort validity.
 - **`scripts/` & Release Automation**:
   - `scripts/e2e.sh`: Runs the `//go:build e2e` multi-node `ivnp_net` full-feature mesh suite (`tests/e2e`), validating optional `IVNP_E2E_FULL_RELAYS` (`6..37`) and forwarding extra `go test` flags.
   - `scripts/i2pd-local-interop.sh`: Runs `tests/integration` (`//go:build i2pdinterop`) against an isolated `purplei2p/i2pd` container on an `--internal` Docker subnet.

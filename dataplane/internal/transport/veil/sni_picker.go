@@ -391,8 +391,9 @@ func filterSNICandidates(database []SNIProfile, req SNIPickRequest, localClasses
 	}
 
 	// Pass 2: emergency legacy fallback when an older peer advertises ONLY
-	// slots that were active in its PeerDBVersion but retired in SNIDBVersion
-	// (e.g., a v1 relay pinned exclusively to slot 30 over VQUIC).
+	// slots that were active in its PeerDBVersion but retired or demoted to
+	// TCP-only in SNIDBVersion (e.g., a v1 relay pinned exclusively to slot 30
+	// or a v2 relay pinned exclusively to slot 13/15/33/35/37/46 over VQUIC).
 	if len(out) == 0 && maxVersion < SNIDBVersion {
 		out, mitmOut, _ = collectFilteredSNICandidates(
 			database, req, allowedSet, hasBitsetPolicy, effectiveClasses, deniedProviders, preferMITMBypass, maxVersion, true,
@@ -421,7 +422,10 @@ func collectFilteredSNICandidates(
 	matchedAllowed := make(map[string]struct{}, len(allowedSet))
 
 	for _, profile := range database {
-		if !profile.MatchesTransport(req.Transport) {
+		_, explicitlyAllowed := allowedSet[profile.Host]
+		peerPinned := (!req.PeerSlots.IsZero() && req.PeerSlots.Has(profile.SlotID)) || explicitlyAllowed
+		legacyVQUICFallback := allowLegacyDeprecated && req.Transport == TransportVQUIC && profile.SupportsTCP() && peerPinned
+		if !profile.MatchesTransport(req.Transport) && !legacyVQUICFallback {
 			continue
 		}
 		if allowLegacyDeprecated {
@@ -532,7 +536,7 @@ func containsSNIHost(candidates []SNIProfile, host string) bool {
 
 func weightedSNIChoice(candidates []SNIProfile, seed, peer [32]byte, transport TransportKind, salt uint64, hour int, preferCohort string) SNIProfile {
 	total := 0
-	var stackWeights [64]int
+	var stackWeights [MaxSNISlots]int
 	weights := stackWeights[:0]
 	if len(candidates) > len(stackWeights) {
 		weights = make([]int, 0, len(candidates))

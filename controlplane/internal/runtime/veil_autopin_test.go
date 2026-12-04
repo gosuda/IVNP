@@ -164,3 +164,50 @@ func TestVeilNonStandardPortWarnerLogsOncePerTransport(t *testing.T) {
 		t.Fatalf("expected exactly one warning per transport, got:\n%s", out)
 	}
 }
+
+func TestLegacyCompatSNIsForPinnedSlots(t *testing.T) {
+	// Pure v1 slots (0..48) emit no sni= overhead.
+	var v1Only dataplane.VeilSNISlotBitset
+	v1Only.Set(27) // fonts.gstatic.com (AddedInVersion=1)
+	v1Only.Set(38) // dl.k8s.io (AddedInVersion=1)
+	v1Pol := dataplane.VeilSNIServerPolicy{DBVersion: dataplane.VeilSNIDBVersion, Slots: v1Only}
+	if got := legacyCompatSNIsForPinnedSlots(v1Pol, dataplane.VeilTransportVQUIC); len(got) != 0 {
+		t.Fatalf("pure v1 slots emitted compat SNIs %v, want empty", got)
+	}
+
+	// Mixed v1+v3 cohort (apple-music-api: slot 16 + slot 55) emits v3 hostnames only.
+	var mixed dataplane.VeilSNISlotBitset
+	mixed.Set(16) // amp-api.music.apple.com (AddedInVersion=1)
+	mixed.Set(55) // amp-api-edge.music.apple.com (AddedInVersion=3)
+	mixedPol := dataplane.VeilSNIServerPolicy{DBVersion: dataplane.VeilSNIDBVersion, Classes: dataplane.VeilSNIClassAppMedia, Slots: mixed}
+	gotMixed := legacyCompatSNIsForPinnedSlots(mixedPol, dataplane.VeilTransportVQUIC)
+	if len(gotMixed) != 1 || gotMixed[0] != "amp-api-edge.music.apple.com" {
+		t.Fatalf("mixed v1+v3 slots compat SNIs = %v, want [amp-api-edge.music.apple.com]", gotMixed)
+	}
+
+	// Manual VQUIC policy containing a TCP-only v3 slot (slot 75: www.apple.com) or
+	// a v3 slot outside policy.Classes (slot 59: ClassVendorBuckets) must NOT emit them.
+	var manual dataplane.VeilSNISlotBitset
+	manual.Set(55) // amp-api-edge.music.apple.com (ClassAppMedia, QUIC+TCP)
+	manual.Set(75) // www.apple.com (ClassAppMedia, TCP-only)
+	manual.Set(59) // d1.awsstatic.com (ClassVendorBuckets, QUIC+TCP)
+	manualPol := dataplane.VeilSNIServerPolicy{DBVersion: dataplane.VeilSNIDBVersion, Classes: dataplane.VeilSNIClassAppMedia, Slots: manual}
+	gotVQUIC := legacyCompatSNIsForPinnedSlots(manualPol, dataplane.VeilTransportVQUIC)
+	if len(gotVQUIC) != 1 || gotVQUIC[0] != "amp-api-edge.music.apple.com" {
+		t.Fatalf("VQUIC compat SNIs = %v, want [amp-api-edge.music.apple.com]", gotVQUIC)
+	}
+	gotVTLS := legacyCompatSNIsForPinnedSlots(manualPol, dataplane.VeilTransportVTLS)
+	if len(gotVTLS) != 2 || gotVTLS[0] != "amp-api-edge.music.apple.com" || gotVTLS[1] != "www.apple.com" {
+		t.Fatalf("VTLS compat SNIs = %v, want [amp-api-edge.music.apple.com www.apple.com]", gotVTLS)
+	}
+
+	// Large manual slot sets remain bounded to maxLegacyCompatSNIs.
+	var many dataplane.VeilSNISlotBitset
+	for slot := uint16(49); slot < 65; slot++ {
+		many.Set(slot)
+	}
+	manyPol := dataplane.VeilSNIServerPolicy{DBVersion: dataplane.VeilSNIDBVersion, Slots: many}
+	if gotMany := legacyCompatSNIsForPinnedSlots(manyPol, dataplane.VeilTransportVQUIC); len(gotMany) != maxLegacyCompatSNIs {
+		t.Fatalf("bounded compat SNIs len = %d, want %d", len(gotMany), maxLegacyCompatSNIs)
+	}
+}
