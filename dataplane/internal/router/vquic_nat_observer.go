@@ -306,7 +306,10 @@ func (m *VQUICManager) AllowsPeerAddress(ip netip.Addr) bool {
 }
 
 // AllowsPeerAddrPort reports whether ap passes SSRF checks, dialAddressPolicy,
-// has a non-zero port, and does not point at this VQUICManager's own socket.
+// has a non-zero port, and does not point at this VQUICManager's own socket or
+// observed external EIM endpoint.
+//
+// +checklocksexclude:m.mu
 func (m *VQUICManager) AllowsPeerAddrPort(ap netip.AddrPort) bool {
 	if m == nil || !ap.IsValid() || ap.Port() == 0 {
 		return false
@@ -317,8 +320,27 @@ func (m *VQUICManager) AllowsPeerAddrPort(ap netip.AddrPort) bool {
 	}
 	norm := netip.AddrPortFrom(rawIP.Unmap(), ap.Port())
 	local := m.localBoundAddrPort()
-	if local.IsValid() && norm == local {
-		return false
+	if local.IsValid() {
+		if norm == local {
+			return false
+		}
+		if local.Addr().IsUnspecified() && norm.Port() == local.Port() && norm.Addr().IsLoopback() {
+			return false
+		}
+	}
+	if !m.outboundOnly {
+		nowNano := m.nowNano()
+		m.mu.Lock()
+		var selfSnap VQUICNATSnapshot
+		if norm.Addr().Is6() {
+			selfSnap = m.natObserver.v6.snapshot(nowNano)
+		} else {
+			selfSnap = m.natObserver.v4.snapshot(nowNano)
+		}
+		m.mu.Unlock()
+		if selfSnap.Kind == VQUICNATMappingEIM && selfSnap.External == norm {
+			return false
+		}
 	}
 	return safeVQUICExternalAddr(norm.Addr(), local.Addr()) && m.addressPolicy.allows(norm.Addr())
 }

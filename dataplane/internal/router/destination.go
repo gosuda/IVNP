@@ -328,6 +328,9 @@ func (s *DestinationSession) SendMessage(ctx context.Context, delivery dataplane
 	if s == nil || s.sender == nil {
 		return net.ErrClosed
 	}
+	if delivery.Protocol == dataplanestreamingtunnel.ProtocolDirectControl {
+		return ErrDestinationRoute
+	}
 	if delivery.From == (foundation.Hash{}) {
 		delivery.From = s.hash
 	}
@@ -354,9 +357,32 @@ func (s *DestinationSession) Subscribe(route destination.DestinationRoute, capac
 // SubscribeBounded installs a count- and byte-bounded authenticated message
 // route. maxBytes zero retains count-only behavior for non-SAM callers.
 func (s *DestinationSession) SubscribeBounded(route destination.DestinationRoute, capacity int, maxBytes int64, shared destination.ByteBudget) (destination.MessageSubscription, error) {
-	if s == nil || route.Protocol == dataplanestreamingtunnel.ProtocolStreaming || capacity < 1 || maxBytes < 0 {
+	invalidProto := route.Protocol == dataplanestreamingtunnel.ProtocolStreaming || route.Protocol == dataplanestreamingtunnel.ProtocolDirectControl
+	if s == nil || invalidProto || capacity < 1 || maxBytes < 0 {
 		return nil, ErrDestinationRoute
 	}
+	return s.subscribeRoute(route, capacity, maxBytes, shared)
+}
+
+// SubscribeDirectControl installs an internal control-plane subscription for
+// ProtocolDirectControl messages on PathDirectFirst destinations.
+func (s *DestinationSession) SubscribeDirectControl(capacity int) (destination.MessageSubscription, error) {
+	if s == nil || capacity < 1 {
+		return nil, ErrDestinationRoute
+	}
+	return s.subscribeRoute(destination.DestinationRoute{Protocol: dataplanestreamingtunnel.ProtocolDirectControl}, capacity, 0, nil)
+}
+
+// NotifyPathMigrated notifies active streaming connections to remote that the
+// active path transitioned (for example from relayed to 0-hop direct).
+func (s *DestinationSession) NotifyPathMigrated(remote foundation.Hash, network string, path destination.ConnectionPath) {
+	if s == nil || s.stream == nil {
+		return
+	}
+	s.stream.NotifyPathMigrated(remote, network, path)
+}
+
+func (s *DestinationSession) subscribeRoute(route destination.DestinationRoute, capacity int, maxBytes int64, shared destination.ByteBudget) (destination.MessageSubscription, error) {
 	subscription := &destinationSubscription{owner: s, route: route, messages: make(chan *destination.ReceivedMessage, capacity), done: make(chan struct{}), maxBytes: maxBytes, shared: shared}
 	subscription.releaseFn = subscription.release
 	s.routeMu.Lock()

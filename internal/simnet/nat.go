@@ -190,6 +190,11 @@ type natMapping struct {
 	allowedTargets map[netip.AddrPort]struct{}
 }
 
+type natStaticReply struct {
+	external  netip.AddrPort
+	expiresAt time.Time
+}
+
 // NATTable implements a pure-Go RFC 4787 UDP/TCP NAT state machine shared by
 // both simnet.NATGateway and userspace loopback NAT proxies in tests/e2e.
 // Not goroutine-safe on its own; callers synchronize externally (or use SafeNATTable).
@@ -203,8 +208,9 @@ type NATTable struct {
 	conntrackLimit int
 	udpBlocked     bool
 
-	staticUDP map[uint16]netip.AddrPort
-	staticTCP map[uint16]netip.AddrPort
+	staticUDP     map[uint16]netip.AddrPort
+	staticTCP     map[uint16]netip.AddrPort
+	staticReplies map[natFlowKey]natStaticReply
 
 	byFlow map[natFlowKey]*natMapping
 	byExt  map[netip.AddrPort]*natMapping
@@ -261,6 +267,7 @@ func NewNATTable(cfg NATConfig) *NATTable {
 		udpBlocked:     cfg.UDPBlocked,
 		staticUDP:      staticUDP,
 		staticTCP:      staticTCP,
+		staticReplies:  make(map[natFlowKey]natStaticReply),
 		byFlow:         make(map[natFlowKey]*natMapping),
 		byExt:          make(map[netip.AddrPort]*natMapping),
 		rng:            rand.New(rand.NewPCG(seed, seed^0x9e3779b97f4a7c15)),
@@ -314,6 +321,7 @@ func (t *NATTable) ForceRebind() {
 	t.stats.Expired += uint64(len(t.byFlow))
 	clear(t.byFlow)
 	clear(t.byExt)
+	clear(t.staticReplies)
 	t.stats.ActiveMappings = 0
 	t.nextSeqPort += 137
 	if t.nextSeqPort > natMaxExternalPort || t.nextSeqPort < natMinExternalPort {
@@ -338,7 +346,7 @@ func (t *NATTable) ChangeWANIP(newWAN netip.Addr) {
 // Stats returns a snapshot of NAT table counters.
 func (t *NATTable) Stats() NATStats {
 	s := t.stats
-	s.ActiveMappings = len(t.byFlow)
+	s.ActiveMappings = len(t.byFlow) + len(t.staticReplies)
 	return s
 }
 
@@ -351,15 +359,21 @@ func (t *NATTable) expire(now time.Time) int {
 			expired++
 		}
 	}
+	for k, r := range t.staticReplies {
+		if !now.Before(r.expiresAt) {
+			delete(t.staticReplies, k)
+			expired++
+		}
+	}
 	if expired > 0 {
 		t.stats.Expired += uint64(expired)
-		t.stats.ActiveMappings = len(t.byFlow)
+		t.stats.ActiveMappings = len(t.byFlow) + len(t.staticReplies)
 	}
 	return expired
 }
 
 func (t *NATTable) evictOldestIfFull() {
-	for len(t.byFlow) >= t.conntrackLimit {
+	for len(t.byFlow)+len(t.staticReplies) >= t.conntrackLimit {
 		var oldestKey natFlowKey
 		var oldest *natMapping
 		for k, m := range t.byFlow {
@@ -371,7 +385,23 @@ func (t *NATTable) evictOldestIfFull() {
 			}
 		}
 		if oldest == nil {
-			return
+			// Fall back to evicting the earliest-expiring static reply entry.
+			var oldestReplyKey natFlowKey
+			var oldestReply natStaticReply
+			hasReply := false
+			for k, r := range t.staticReplies {
+				if !hasReply || r.expiresAt.Before(oldestReply.expiresAt) {
+					oldestReplyKey = k
+					oldestReply = r
+					hasReply = true
+				}
+			}
+			if !hasReply {
+				return
+			}
+			delete(t.staticReplies, oldestReplyKey)
+			t.stats.Evicted++
+			continue
 		}
 		delete(t.byFlow, oldestKey)
 		delete(t.byExt, oldest.external)
@@ -458,6 +488,12 @@ func (t *NATTable) TranslateOutbound(internal, remote netip.AddrPort, now time.T
 	t.expire(now)
 	normInt := netip.AddrPortFrom(internal.Addr().Unmap(), internal.Port())
 	normRem := netip.AddrPortFrom(remote.Addr().Unmap(), remote.Port())
+	replyKey := natFlowKey{internal: normInt, remote: normRem}
+	if reply, ok := t.staticReplies[replyKey]; ok {
+		reply.expiresAt = now.Add(t.ttl)
+		t.staticReplies[replyKey] = reply
+		return reply.external, true
+	}
 	key := t.flowKey(normInt, normRem)
 
 	m, ok := t.byFlow[key]
@@ -476,7 +512,7 @@ func (t *NATTable) TranslateOutbound(internal, remote netip.AddrPort, now time.T
 		t.byFlow[key] = m
 		t.byExt[ext] = m
 		t.stats.OutboundMapped++
-		t.stats.ActiveMappings = len(t.byFlow)
+		t.stats.ActiveMappings = len(t.byFlow) + len(t.staticReplies)
 		if t.stats.ActiveMappings > t.stats.PeakMappings {
 			t.stats.PeakMappings = t.stats.ActiveMappings
 		}
@@ -504,6 +540,20 @@ func (t *NATTable) TranslateInbound(remote, external netip.AddrPort, now time.Ti
 	normExt := netip.AddrPortFrom(external.Addr().Unmap(), external.Port())
 
 	if target, ok := t.staticUDP[normExt.Port()]; ok && t.OwnsWAN(normExt.Addr()) {
+		replyKey := natFlowKey{internal: target, remote: normRem}
+		if _, exists := t.staticReplies[replyKey]; !exists && len(t.byFlow)+len(t.staticReplies) >= t.conntrackLimit {
+			t.evictOldestIfFull()
+		}
+		if len(t.byFlow)+len(t.staticReplies) < t.conntrackLimit || t.staticReplies[replyKey].external.IsValid() {
+			t.staticReplies[replyKey] = natStaticReply{
+				external:  normExt,
+				expiresAt: now.Add(t.ttl),
+			}
+			t.stats.ActiveMappings = len(t.byFlow) + len(t.staticReplies)
+			if t.stats.ActiveMappings > t.stats.PeakMappings {
+				t.stats.PeakMappings = t.stats.ActiveMappings
+			}
+		}
 		t.stats.InboundAllowed++
 		return target, true
 	}

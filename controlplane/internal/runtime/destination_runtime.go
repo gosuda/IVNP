@@ -414,6 +414,8 @@ type destinationRuntimeFactory struct {
 	profiles                 *tunnel.PeerProfiles
 	eligible                 func(foundation.Hash) bool
 	connected                func(foundation.Hash) bool
+	canDialDirect            func(foundation.Hash) bool
+	punchCoord               *router.DirectPunchCoordinator
 	responders               *netdb.ResponderProfiles
 	now                      func() uint64
 	clockNow                 func() time.Time
@@ -742,16 +744,23 @@ func (f *destinationRuntimeFactory) create(name string, local *foundation.LocalD
 		attachSharedStreaming = attach.SharedStreaming
 		attachSharedSender = attach.SharedSender
 	}
+	var onRelayedEstablished func(foundation.Hash)
+	if tunnelPolicy.Path.Mode == destination.PathDirectFirst && f.punchCoord != nil {
+		onRelayedEstablished = func(remote foundation.Hash) {
+			f.punchCoord.MaybeStartPunch(owner, remote)
+		}
+	}
 	sender, err := router.NewStreamingTunnelSender(router.StreamingTunnelSenderConfig{
 		Owner: owner, LocalRouter: f.localRouter, PrepareTunnel: f.prepareTunnel, AwaitControl: f.awaitControl,
 		Database: f.database, Requests: requests, Ratchet: ratchet, RemoteELS: remoteELS,
 		Tunnels: f.tunnels, Pool: pool, Profiles: profiles, SeedRouterInfo: f.seedRouterInfo,
 		Now: f.now, NextID: randomMessageID, Limiter: txBandwidth, Metrics: f.metrics, Logger: f.logger,
-		PathPolicy: tunnelPolicy.Path, DirectOutbound: directOutbound, HasSession: f.connected,
-		DirectByDefault: tunnelPolicy.Inbound.ZeroHop && tunnelPolicy.Outbound.ZeroHop,
-		RoutePolicy:     routePolicy,
-		NetworkName:     attachNetworkName,
-		OnPreparedRoute: attachOnPrepared,
+		PathPolicy: tunnelPolicy.Path, DirectOutbound: directOutbound, HasSession: f.connected, CanDialDirect: f.canDialDirect,
+		OnRelayedEstablished: onRelayedEstablished,
+		DirectByDefault:      tunnelPolicy.Inbound.ZeroHop && tunnelPolicy.Outbound.ZeroHop,
+		RoutePolicy:          routePolicy,
+		NetworkName:          attachNetworkName,
+		OnPreparedRoute:      attachOnPrepared,
 		OnOutboundUnreachable: func(entry tunnel.Entry, firstHop foundation.Hash) {
 			if profiles != nil && firstHop != (foundation.Hash{}) {
 				profiles.Record(firstHop, tunnel.Observation{
@@ -881,6 +890,25 @@ func (f *destinationRuntimeFactory) create(name string, local *foundation.LocalD
 		return nil, createErr
 	}
 	runtime.session = session
+	if tunnelPolicy.Path.Mode == destination.PathDirectFirst && attachSharedStreaming == nil {
+		sender.SetOnPathMigrated(func(remote foundation.Hash, path destination.ConnectionPath) {
+			session.NotifyPathMigrated(remote, "", path)
+		})
+		if f.punchCoord != nil {
+			if regErr := f.punchCoord.RegisterDestination(owner, sender, session); regErr != nil {
+				_ = f.destinations.Destroy(owner)
+				releaseDestination, releaseRatchet = false, false
+				releaseBuild, releaseSender, releaseDirect = false, false, false
+				releaseMaintainer, releaseHealth, releaseRequests = false, false, false
+				return nil, regErr
+			}
+			runtime.maintenanceMu.Lock()
+			runtime.unregister = append(runtime.unregister, func() {
+				f.punchCoord.UnregisterDestination(owner)
+			})
+			runtime.maintenanceMu.Unlock()
+		}
+	}
 	releaseDestination, releaseRatchet = false, false
 	releaseBuild, releaseSender, releaseDirect = false, false, false
 	releaseMaintainer, releaseHealth, releaseRequests = false, false, false

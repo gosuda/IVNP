@@ -94,16 +94,18 @@ type registryState struct {
 type lifecycleMetrics struct{ starts, stops, failures, running, draining, ingressPanics atomic.Uint64 }
 type reseedMetrics struct{ attempts, successes, failures, bytes, sources atomic.Uint64 }
 type transportMetrics struct {
-	connections, disconnections, handshakeFailures                           atomic.Uint64
-	ntcp2Sessions, ssu2Sessions, vtlsSessions, vquicSessions                 atomic.Uint64
-	vtlsHandshakeX25519, vtlsHandshakeX25519MLKEM768                         atomic.Uint64
-	vquicHandshakeX25519, vquicHandshakeX25519MLKEM768                       atomic.Uint64
-	vquicNATMappingKind, vquicObservedAddrRecorded                           atomic.Uint64
-	raceAttempts, ssu2RaceWins, ntcp2RaceWins, sessionReuses, ssu2Promotions atomic.Uint64
-	_                                                                        parallelism.CacheLinePad
-	receivedBytes                                                            atomic.Uint64
-	_                                                                        parallelism.CacheLinePad
-	sentBytes                                                                atomic.Uint64
+	connections, disconnections, handshakeFailures                              atomic.Uint64
+	ntcp2Sessions, ssu2Sessions, vtlsSessions, vquicSessions                    atomic.Uint64
+	vtlsHandshakeX25519, vtlsHandshakeX25519MLKEM768                            atomic.Uint64
+	vquicHandshakeX25519, vquicHandshakeX25519MLKEM768                          atomic.Uint64
+	vquicNATMappingKind, vquicObservedAddrRecorded                              atomic.Uint64
+	vquicDirectPunchAttempts, vquicDirectPunchSuccess, vquicDirectPunchFailures atomic.Uint64
+	vquicDirectPunchDurationSamples, vquicDirectPunchDurationMicrosEWMA         atomic.Uint64
+	raceAttempts, ssu2RaceWins, ntcp2RaceWins, sessionReuses, ssu2Promotions    atomic.Uint64
+	_                                                                           parallelism.CacheLinePad
+	receivedBytes                                                               atomic.Uint64
+	_                                                                           parallelism.CacheLinePad
+	sentBytes                                                                   atomic.Uint64
 }
 type netdbMetrics struct{ lookups, lookupFailures, stores, storeFailures, routers, floodfills atomic.Uint64 }
 type tunnelMetrics struct {
@@ -189,6 +191,8 @@ type TransportSnapshot struct {
 	VTLSHandshakeX25519, VTLSHandshakeX25519MLKEM768                                   uint64
 	VQUICHandshakeX25519, VQUICHandshakeX25519MLKEM768                                 uint64
 	VQUICNATMappingKind, VQUICObservedAddrRecorded                                     uint64
+	VQUICDirectPunchAttempts, VQUICDirectPunchSuccess, VQUICDirectPunchFailures        uint64
+	VQUICDirectPunchDurationSamples, VQUICDirectPunchDurationMicrosEWMA                uint64
 	RaceAttempts, SSU2RaceWins, NTCP2RaceWins, SessionReuses, SSU2Promotions           uint64
 }
 type NetDBSnapshot struct{ Lookups, LookupFailures, Stores, StoreFailures, Routers, Floodfills uint64 }
@@ -395,13 +399,18 @@ func (r *Registry) Snapshot() Snapshot {
 			SentBytes: s.transport.sentBytes.Load(), Sessions: ntcp2Sessions + ssu2Sessions + vtlsSessions + vquicSessions,
 			NTCP2Sessions: ntcp2Sessions, SSU2Sessions: ssu2Sessions,
 			VTLSSessions: vtlsSessions, VQUICSessions: vquicSessions,
-			VTLSHandshakeX25519:          s.transport.vtlsHandshakeX25519.Load(),
-			VTLSHandshakeX25519MLKEM768:  s.transport.vtlsHandshakeX25519MLKEM768.Load(),
-			VQUICHandshakeX25519:         s.transport.vquicHandshakeX25519.Load(),
-			VQUICHandshakeX25519MLKEM768: s.transport.vquicHandshakeX25519MLKEM768.Load(),
-			VQUICNATMappingKind:          s.transport.vquicNATMappingKind.Load(),
-			VQUICObservedAddrRecorded:    s.transport.vquicObservedAddrRecorded.Load(),
-			RaceAttempts:                 s.transport.raceAttempts.Load(), SSU2RaceWins: s.transport.ssu2RaceWins.Load(),
+			VTLSHandshakeX25519:                s.transport.vtlsHandshakeX25519.Load(),
+			VTLSHandshakeX25519MLKEM768:        s.transport.vtlsHandshakeX25519MLKEM768.Load(),
+			VQUICHandshakeX25519:               s.transport.vquicHandshakeX25519.Load(),
+			VQUICHandshakeX25519MLKEM768:       s.transport.vquicHandshakeX25519MLKEM768.Load(),
+			VQUICNATMappingKind:                s.transport.vquicNATMappingKind.Load(),
+			VQUICObservedAddrRecorded:          s.transport.vquicObservedAddrRecorded.Load(),
+			VQUICDirectPunchAttempts:           s.transport.vquicDirectPunchAttempts.Load(),
+			VQUICDirectPunchSuccess:            s.transport.vquicDirectPunchSuccess.Load(),
+			VQUICDirectPunchFailures:           s.transport.vquicDirectPunchFailures.Load(),
+			VQUICDirectPunchDurationSamples:    s.transport.vquicDirectPunchDurationSamples.Load(),
+			VQUICDirectPunchDurationMicrosEWMA: s.transport.vquicDirectPunchDurationMicrosEWMA.Load(),
+			RaceAttempts:                       s.transport.raceAttempts.Load(), SSU2RaceWins: s.transport.ssu2RaceWins.Load(),
 			NTCP2RaceWins: s.transport.ntcp2RaceWins.Load(), SessionReuses: s.transport.sessionReuses.Load(),
 			SSU2Promotions: s.transport.ssu2Promotions.Load(),
 		},
@@ -583,6 +592,27 @@ func (r *Registry) SetTransportVQUICNATMappingKind(v uint64) {
 func (r *Registry) IncTransportVQUICObservedAddrRecorded() {
 	if s := r.metrics(); s != nil {
 		s.transport.vquicObservedAddrRecorded.Add(1)
+	}
+}
+
+func (r *Registry) IncTransportVQUICDirectPunchAttempts() {
+	if s := r.metrics(); s != nil {
+		s.transport.vquicDirectPunchAttempts.Add(1)
+	}
+}
+
+func (r *Registry) IncTransportVQUICDirectPunchSuccess(durationMicros uint64) {
+	s := r.metrics()
+	if s == nil {
+		return
+	}
+	s.transport.vquicDirectPunchSuccess.Add(1)
+	recordEWMA(&s.transport.vquicDirectPunchDurationSamples, &s.transport.vquicDirectPunchDurationMicrosEWMA, durationMicros)
+}
+
+func (r *Registry) IncTransportVQUICDirectPunchFailures() {
+	if s := r.metrics(); s != nil {
+		s.transport.vquicDirectPunchFailures.Add(1)
 	}
 }
 func (r *Registry) IncTransportRaceAttempts() {

@@ -488,7 +488,12 @@ func onlyOptions(values map[string]string, allowed ...string) bool {
 	return true
 }
 func reservedRawProtocol(protocol uint8) bool {
-	return protocol == 0 || protocol == 6 || protocol == 17 || protocol == 19 || protocol == 20
+	switch protocol {
+	case 0, 6, 17, 19, 20, 240:
+		return true
+	default:
+		return false
+	}
 }
 func quoteToken(value string) string { return fmt.Sprintf("%q", value) }
 

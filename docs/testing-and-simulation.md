@@ -147,6 +147,10 @@ IVNP verifies full-stack runtime behavior across three layers: an isolated loopb
 
 `tests/e2e` (`//go:build e2e`) boots a real loopback `ivnp_net` (`netId=105`) mesh over OS sockets with `/16` subnet limits disabled (`BucketSubnetQuota=0`, `IPRestriction=0`, `PeerAddressPolicyAny`), combining embedded `ivnp.Router` instances and two compiled `cmd/ivnpd` daemon processes (`ivnpd-0` with default PQ settings plus HTTP/SOCKS5 proxies and WebUI, and `ivnpd-1` with `lease_set_enc_types = 7,4`).
 
+In addition to `TestE2EFullMesh`, `tests/e2e/nat_test.go` (`TestE2ENATTraversal`) runs rootless real-OS `*net.UDPConn` + `SharedPortMux` NAT traversal verification through `simnet.SafeNATTable` loopback NAT proxies, validating mid-stream `PortRestrictedCone <-> PortRestrictedCone` hole punching (with unsolicited packet drop proof, 64 KiB bidirectional SHA-256 stream integrity, `<= 2` pinhole budget, and 2nd-stream route reuse), `Public -> SymmetricEDM` reverse-connect with `0` pinholes, and `SymmetricEDM <-> SymmetricEDM` relayed-only isolation with `0` punch attempts.
+
+In deterministic simulation (`sim_nat_dst_test.go`, `-tags dst`), `TestDSTNATPairwiseMatrix10x10` exercises all 100 ordered pairs across 10 RFC 4787 virtual NAT archetypes (`PublicStatic`, `PortForwardedStatic`, `FullCone`, `AddrRestrictedCone`, `PortRestrictedCone`, `CGNATDoubleCone`, `SymmetricEDM`, `MultiWAN`, `OutboundOnly`, `UDPBlocked`) over `internal/simnet/nat.go` under default `IVNPNetwork()` `PeerAddressPolicyPublicOnly`, verifying exact path classification, 64 KiB SHA-256 mid-stream upgrades, 75s idle keepalive survival past 30s NAT `MappingTTL`, packet/conntrack budgets, plus dedicated fault suites (`TestDSTNATImpairedWANPunch`, `TestDSTNATSynchronizedGlare`, `TestDSTNATForceRebindAndWANHandover`, `TestDSTNATDisabledHairpinning`, and `TestDSTNATPathPrivacyIsolation`).
+
 ```sh
 ./scripts/e2e.sh
 ./scripts/e2e.sh -race

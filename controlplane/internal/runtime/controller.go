@@ -578,6 +578,7 @@ type Controller struct {
 	responders     *netdb.ResponderProfiles
 	transport      dataplane.RouterTransportManager
 	vquic          *dataplane.RouterVQUICManager
+	punchCoord     *router.DirectPunchCoordinator
 	bootstrapPeers []foundation.Hash
 	warmTokenPeers []foundation.Hash
 	explorer       *netdb.Explorer
@@ -1196,8 +1197,10 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 	if cfg.VQUIC.Enabled && !cfg.VQUIC.OutboundOnly {
 		veilPortWarner.warnIfNon443("VQUIC", cmp.Or(cfg.VQUIC.Advertised.Port, cfg.VQUIC.Bind.Port))
 	}
+	var vtlsConcrete *dataplane.RouterVTLSManager
 	if cfg.VTLS.Enabled {
-		vtlsConcrete, mgrErr := dataplane.RouterNewVTLSManager(dataplane.RouterVTLSManagerConfig{
+		var mgrErr error
+		vtlsConcrete, mgrErr = dataplane.RouterNewVTLSManager(dataplane.RouterVTLSManagerConfig{
 			Peers:                      router.NewTransportPeerSource(database),
 			StaticPrivate:              vtlsKey,
 			ShortID:                    vtlsSID,
@@ -1422,6 +1425,7 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 		requestHandlers       *destinationRequestRegistry
 		destinationPublishers *destinationPublisherRegistry
 		destinationFactory    *destinationRuntimeFactory
+		punchCoord            *router.DirectPunchCoordinator
 		publication           *router.PublicationMaintenance
 		clientRuntimes        []*destinationRuntime
 		d                     *Controller
@@ -1450,6 +1454,10 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 	}()
 	defer func() {
 		if !newOK {
+			if punchCoord != nil {
+				punchCoord.Close()
+				punchCoord.Wait()
+			}
 			if destinations != nil {
 				resultErr = errors.Join(resultErr, destinations.Close())
 			}
@@ -1618,12 +1626,34 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 		requestHandlers = new(destinationRequestRegistry)
 		requestHandlers.register(requests)
 		destinationPublishers = new(destinationPublisherRegistry)
+		var canDialDirect func(foundation.Hash) bool
+		if nativeMux != nil {
+			canDialDirect = nativeMux.CanSend
+		}
+		if vquicConcrete != nil {
+			punchCoord = router.NewDirectPunchCoordinator(router.DirectPunchCoordinatorConfig{
+				LocalRouter:   bundle.Router.Hash,
+				NetworkID:     uint8(cfg.Network.ID),
+				LocalInfo:     localInfo,
+				Database:      database,
+				VQUIC:         vquicConcrete,
+				EnsureSession: prepareSession,
+				HasSession:    connected,
+				Clock:         clock.Now,
+				Metrics:       registry,
+				Logger:        logger,
+			})
+			vquicConcrete.SetOnSessionEstablished(punchCoord.NotifySessionEstablished)
+			if vtlsConcrete != nil {
+				vtlsConcrete.SetOnSessionEstablished(punchCoord.NotifySessionEstablished)
+			}
+		}
 		destinationFactory = &destinationRuntimeFactory{
 			cfg: &cfg, database: database, service: service, tunnels: tunnels, destinations: destinations,
 			replyKeys: replyKeys, replySender: replySender, transport: mux,
 			creatorBudget: creatorBudget, stats: buildManager.Statistics(),
 			localRouter: bundle.Router.Hash, staticPrivate: bundle.Router.X25519Private[:],
-			profiles: profiles, eligible: eligible, connected: connected, allowUnknownTransports: allowUnknownTransports,
+			profiles: profiles, eligible: eligible, connected: connected, canDialDirect: canDialDirect, punchCoord: punchCoord, allowUnknownTransports: allowUnknownTransports,
 			now: now, clockNow: clock.Now, garlicReceiver: garlicReceiver, status: statusMux,
 			buildReplies: buildReplies, requests: requestHandlers, publishers: destinationPublishers,
 			publicationTokens: publicationTokens,
@@ -1816,6 +1846,7 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 		responders:             responders,
 		transport:              mux,
 		vquic:                  vquicConcrete,
+		punchCoord:             punchCoord,
 		bootstrapPeers:         append([]foundation.Hash(nil), bootstrapPeers...),
 		warmTokenPeers:         warmTokenPeers,
 		closeNativeTransports:  closeNativeTransports,
@@ -2906,6 +2937,10 @@ func (d *Controller) beginClose() (bool, <-chan struct{}) {
 func (d *Controller) teardown() error {
 	d.teardownOnce.Do(func() {
 		var result error
+		if d.punchCoord != nil {
+			d.punchCoord.Close()
+			d.punchCoord.Wait()
+		}
 		if d.destinations != nil {
 			result = errors.Join(result, d.destinations.Close())
 		}
@@ -3305,6 +3340,7 @@ func (d *Controller) NotifyNetworkChange(ctx context.Context, resetConnections b
 	running := d.started && !d.closed
 	transport := d.transport
 	vquic := d.vquic
+	punchCoord := d.punchCoord
 	maintainer := d.maintainer
 	health := d.tunnelHealth
 	d.mu.Unlock()
@@ -3323,6 +3359,9 @@ func (d *Controller) NotifyNetworkChange(ctx context.Context, resetConnections b
 	}
 	if health != nil {
 		health.ResetCooldowns()
+	}
+	if punchCoord != nil {
+		punchCoord.ResetCooldowns()
 	}
 	for _, runtime := range d.clientRuntimeSnapshot() {
 		if !runtime.active() {
