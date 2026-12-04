@@ -2,10 +2,8 @@ package router
 
 import (
 	"context"
-	"math/rand/v2"
 	"net"
 	"net/netip"
-	"time"
 
 	"gosuda.org/ivnp/dataplane/internal/transport/ssu2"
 )
@@ -94,16 +92,3 @@ func (n *NativeSocketRuntime) OpenOutboundUDP(_ context.Context, cfg ConnectedUD
 
 var _ SocketRuntime = (*NativeSocketRuntime)(nil)
 var _ OutboundUDPSocketRuntime = (*NativeSocketRuntime)(nil)
-
-// jitteredKeepalive returns base jittered uniformly across [80%, 120%].
-func jitteredKeepalive(base time.Duration) time.Duration {
-	if base <= 0 {
-		return 0
-	}
-	span := base / 5
-	if span <= 0 {
-		return base
-	}
-	minInterval := base - span
-	return minInterval + time.Duration(rand.Int64N(int64(2*span)+1))
-}

@@ -114,8 +114,8 @@ func buildRandomQUICPinhole() ([]byte, error) {
 
 // SendPinhole transmits one randomized RFC 9000 QUIC 1-RTT Short Header
 // datagram to remote to open the local NAT mapping and schedules one backup
-// pinhole at +550ms inside tickMaintenance. The backup is cancelled
-// automatically if remote's ClientInitial arrives first.
+// pinhole after a jittered 550ms base delay inside tickMaintenance. The backup
+// is cancelled automatically if remote's ClientInitial arrives first.
 //
 // +checklocksexclude:m.mu
 func (m *VQUICManager) SendPinhole(remote netip.AddrPort) error {
@@ -143,7 +143,7 @@ func (m *VQUICManager) SendPinhole(remote netip.AddrPort) error {
 	clear(pkt1)
 
 	nowNano := m.nowNano()
-	sendAtNano := nowNano + int64(vquicBackupPinholeDelay)
+	sendAtNano := nowNano + int64(jitteredNormalDuration(vquicBackupPinholeDelay))
 	m.mu.Lock()
 	if m.closed || !m.started {
 		m.mu.Unlock()
@@ -317,7 +317,7 @@ func (m *VQUICManager) EnableNATKeepalive(peer foundation.Hash) {
 	if !sess.closed {
 		sess.natKeepalive = vquicNATKeepaliveInterval
 		eff := sess.effectiveKeepaliveLocked(m.keepalive)
-		target := nowNano + int64(jitteredKeepalive(eff))
+		target := nowNano + int64(sess.keepaliveJitter.Next(eff))
 		if sess.nextKeepaliveNano == 0 || sess.nextKeepaliveNano > target {
 			sess.nextKeepaliveNano = target
 		}
@@ -360,7 +360,7 @@ func (m *VQUICManager) DialPunched(ctx context.Context, req VQUICPunchDialReques
 		if fresh {
 			staleExisting.natKeepalive = vquicNATKeepaliveInterval
 			eff := staleExisting.effectiveKeepaliveLocked(m.keepalive)
-			target := nowNano + int64(jitteredKeepalive(eff))
+			target := nowNano + int64(staleExisting.keepaliveJitter.Next(eff))
 			if staleExisting.nextKeepaliveNano == 0 || staleExisting.nextKeepaliveNano > target {
 				staleExisting.nextKeepaliveNano = target
 			}

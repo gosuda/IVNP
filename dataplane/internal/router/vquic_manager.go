@@ -205,11 +205,24 @@ type vquicChunkRange struct {
 }
 
 type vquicReassemblyEntry struct {
+	lease         *pool.Lease
 	buf           []byte
 	ranges        []vquicChunkRange
+	rangesBuf     [4]vquicChunkRange
 	createdAtNano int64
 	totalLen      int
 	received      int
+}
+
+func (e *vquicReassemblyEntry) release() {
+	if e == nil {
+		return
+	}
+	if e.lease != nil {
+		e.lease.ReleaseSensitive()
+		e.lease = nil
+	}
+	e.buf = nil
 }
 
 type vquicRuntimeState struct {
@@ -245,6 +258,8 @@ type vquicSession struct {
 	// +checklocks:mu
 	reassembly map[uint32]*vquicReassemblyEntry
 	// +checklocks:mu
+	freeReassembly []*vquicReassemblyEntry
+	// +checklocks:mu
 	remote netip.AddrPort
 
 	// nextWorkNano is a lock-free lower bound on the next maintenance timestamp
@@ -260,7 +275,8 @@ type vquicSession struct {
 	// +checklocks:mu
 	nextKeepaliveNano int64
 	// +checklocks:mu
-	natKeepalive time.Duration
+	natKeepalive    time.Duration
+	keepaliveJitter keepaliveJitterState
 	// +checklocks:mu
 	lastLossReductionNano int64
 	// +checklocks:mu
@@ -702,9 +718,10 @@ func (s *vquicSession) close() {
 	s.pendingHead = 0
 	s.pendingBytes = 0
 	for _, entry := range s.reassembly {
-		clear(entry.buf)
+		entry.release()
 	}
 	clear(s.reassembly)
+	s.freeReassembly = nil
 	s.reassemblyBytes = 0
 	s.notifySpaceLocked()
 	s.mu.Unlock()
@@ -2112,18 +2129,13 @@ func (m *VQUICManager) awaitServerFlightWithSchedule(
 	if err := sendAll(); err != nil {
 		return nil, nil, nil, peerDCID, 0, err
 	}
-	var ticker *time.Ticker
-	var timer *time.Timer
-	var retryCh <-chan time.Time
+	firstDelay := jitteredNormalDuration(vquicHandshakeRetransmit)
 	if len(retrySchedule) > 0 {
-		timer = time.NewTimer(retrySchedule[0])
-		defer timer.Stop()
-		retryCh = timer.C
-	} else {
-		ticker = time.NewTicker(vquicHandshakeRetransmit)
-		defer ticker.Stop()
-		retryCh = ticker.C
+		firstDelay = jitteredNormalDuration(retrySchedule[0])
 	}
+	timer := time.NewTimer(firstDelay)
+	defer timer.Stop()
+	retryCh := timer.C
 	retransmits := 0
 	recvEvents := 0
 	for recvEvents < vquicMaxOutboundRecvEvents {
@@ -2151,7 +2163,7 @@ func (m *VQUICManager) awaitServerFlightWithSchedule(
 					return nil, nil, nil, peerDCID, 0, err
 				}
 				if retransmits < len(retrySchedule) {
-					timer.Reset(retrySchedule[retransmits])
+					timer.Reset(jitteredNormalDuration(retrySchedule[retransmits]))
 				} else {
 					retryCh = nil
 				}
@@ -2163,6 +2175,7 @@ func (m *VQUICManager) awaitServerFlightWithSchedule(
 			if err := sendAll(); err != nil {
 				return nil, nil, nil, peerDCID, 0, err
 			}
+			timer.Reset(jitteredNormalDuration(vquicHandshakeRetransmit))
 		}
 	}
 	return nil, nil, nil, peerDCID, 0, ErrVQUICPeer
@@ -2210,8 +2223,8 @@ drain:
 	if err := m.writeUDP(remote, clientFin); err != nil {
 		return vquicServerReply{}, err
 	}
-	ticker := time.NewTicker(vquicHandshakeRetransmit)
-	defer ticker.Stop()
+	timer := time.NewTimer(jitteredNormalDuration(vquicHandshakeRetransmit))
+	defer timer.Stop()
 	selectCipher := func(bool) *dataplanevquic.PacketCipher { return server1RTT }
 	retransmits := 0
 	recvEvents := 0
@@ -2241,7 +2254,7 @@ drain:
 			}, nil
 		case <-ctx.Done():
 			return vquicServerReply{}, ctx.Err()
-		case <-ticker.C:
+		case <-timer.C:
 			retransmits++
 			if retransmits >= vquicMaxServerFlightRetransmits {
 				return vquicServerReply{}, ErrVQUICPeer
@@ -2249,6 +2262,7 @@ drain:
 			if err := m.writeUDP(remote, clientFin); err != nil {
 				return vquicServerReply{}, err
 			}
+			timer.Reset(jitteredNormalDuration(vquicHandshakeRetransmit))
 		}
 	}
 	return vquicServerReply{}, ErrVQUICPeer
@@ -2305,7 +2319,7 @@ func (m *VQUICManager) newSessionWithKeepalive(peer foundation.Hash, inbound boo
 	sess.mu.Lock()
 	effKeepalive := sess.effectiveKeepaliveLocked(m.keepalive)
 	if effKeepalive > 0 {
-		sess.nextKeepaliveNano = nowNano + int64(jitteredKeepalive(effKeepalive))
+		sess.nextKeepaliveNano = nowNano + int64(sess.keepaliveJitter.Next(effKeepalive))
 	}
 	sess.recomputeNextWorkNanoLocked(m.idleTimeout, effKeepalive)
 	sess.mu.Unlock()
@@ -3015,16 +3029,8 @@ func (m *VQUICManager) processShortHeaderForSession(sess *vquicSession, pkt []by
 		}
 	}
 	for _, chunk := range parsed.I2NPChunks {
-		if assembled := reassembleVQUICChunkLocked(sess, chunk, nowNano); assembled != nil {
-			if lease, ok := pool.AcquireLease(len(assembled)); ok {
-				if dst, ok := lease.Bytes(len(assembled)); ok {
-					copy(dst, assembled)
-					toDispatch = append(toDispatch, vquicDispatchItem{peer: sess.peer, lease: lease, n: len(assembled)})
-				} else {
-					lease.Release()
-				}
-			}
-			clear(assembled)
+		if lease, n := reassembleVQUICChunkLocked(sess, chunk, nowNano); lease != nil {
+			toDispatch = append(toDispatch, vquicDispatchItem{peer: sess.peer, lease: lease, n: n})
 		}
 	}
 	for _, ri := range parsed.RouterInfos {
@@ -3243,18 +3249,53 @@ func (m *VQUICManager) processACKLocked(sess *vquicSession, parsed *dataplanevqu
 	return m.fastRetransmitLostLocked(sess, nowNano, toSend)
 }
 
+const vquicMaxFreeReassemblyEntries = 64
+
 // +checklocks:sess.mu
-func reassembleVQUICChunkLocked(sess *vquicSession, chunk dataplanevquic.I2NPChunk, nowNano int64) []byte {
+func recycleReassemblyEntryLocked(sess *vquicSession, entry *vquicReassemblyEntry) {
+	if entry == nil {
+		return
+	}
+	entry.release()
+	*entry = vquicReassemblyEntry{}
+	if len(sess.freeReassembly) < vquicMaxFreeReassemblyEntries {
+		sess.freeReassembly = append(sess.freeReassembly, entry)
+	}
+}
+
+// +checklocks:sess.mu
+func acquireReassemblyEntryLocked(sess *vquicSession) *vquicReassemblyEntry {
+	if n := len(sess.freeReassembly); n > 0 {
+		entry := sess.freeReassembly[n-1]
+		sess.freeReassembly[n-1] = nil
+		sess.freeReassembly = sess.freeReassembly[:n-1]
+		return entry
+	}
+	return &vquicReassemblyEntry{}
+}
+
+// +checklocks:sess.mu
+func reassembleVQUICChunkLocked(sess *vquicSession, chunk dataplanevquic.I2NPChunk, nowNano int64) (*pool.Lease, int) {
 	total := int(chunk.TotalLen)
 	offset := int(chunk.Offset)
 	chunkLen := len(chunk.Data)
 	invalidTotal := total == 0 || total > foundation.I2NPTransportHeaderLen+foundation.I2NPI2PDMaxPayload
 	invalidRange := chunkLen == 0 || offset < 0 || chunkLen > total || offset > total-chunkLen
 	if invalidTotal || invalidRange {
-		return nil
+		return nil, 0
 	}
 	if offset == 0 && chunkLen == total {
-		return chunk.Data
+		lease, ok := pool.AcquireLease(total)
+		if !ok {
+			return nil, 0
+		}
+		dst, ok := lease.Bytes(total)
+		if !ok {
+			lease.Release()
+			return nil, 0
+		}
+		copy(dst, chunk.Data)
+		return lease, total
 	}
 	entry := sess.reassembly[chunk.MsgID]
 	if entry == nil {
@@ -3271,33 +3312,44 @@ func reassembleVQUICChunkLocked(sess *vquicSession, chunk dataplanevquic.I2NPChu
 				break
 			}
 			evicted := sess.reassembly[oldestID]
-			clear(evicted.buf)
 			sess.reassemblyBytes -= evicted.totalLen
 			delete(sess.reassembly, oldestID)
+			recycleReassemblyEntryLocked(sess, evicted)
 		}
 		if len(sess.reassembly) >= vquicMaxReassemblyMessages || sess.reassemblyBytes+total > vquicMaxReassemblyBytes {
-			return nil
+			return nil, 0
 		}
-		entry = &vquicReassemblyEntry{
-			totalLen:      total,
-			buf:           make([]byte, total),
-			createdAtNano: nowNano,
+		lease, ok := pool.AcquireLease(total)
+		if !ok {
+			return nil, 0
 		}
+		buf, ok := lease.Bytes(total)
+		if !ok {
+			lease.Release()
+			return nil, 0
+		}
+		entry = acquireReassemblyEntryLocked(sess)
+		entry.lease = lease
+		entry.buf = buf
+		entry.ranges = entry.rangesBuf[:0]
+		entry.totalLen = total
+		entry.received = 0
+		entry.createdAtNano = nowNano
 		sess.reassembly[chunk.MsgID] = entry
 		sess.reassemblyBytes += total
 	}
 	if entry.totalLen != total {
-		return nil
+		return nil, 0
 	}
 	end := offset + chunkLen
 	pos, _ := slices.BinarySearchFunc(entry.ranges, offset, func(r vquicChunkRange, target int) int {
 		return cmp.Compare(r.start, target)
 	})
 	if pos > 0 && entry.ranges[pos-1].end > offset {
-		return nil
+		return nil, 0
 	}
 	if pos < len(entry.ranges) && end > entry.ranges[pos].start {
-		return nil
+		return nil, 0
 	}
 	copy(entry.buf[offset:], chunk.Data)
 	entry.received += chunkLen
@@ -3315,11 +3367,16 @@ func reassembleVQUICChunkLocked(sess *vquicSession, chunk dataplanevquic.I2NPChu
 		entry.ranges = slices.Insert(entry.ranges, pos, vquicChunkRange{start: offset, end: end})
 	}
 	if entry.received < entry.totalLen {
-		return nil
+		return nil, 0
 	}
 	delete(sess.reassembly, chunk.MsgID)
 	sess.reassemblyBytes -= entry.totalLen
-	return entry.buf
+	lease := entry.lease
+	completedLen := entry.totalLen
+	entry.lease = nil
+	entry.buf = nil
+	recycleReassemblyEntryLocked(sess, entry)
+	return lease, completedLen
 }
 
 func (m *VQUICManager) handleVQUICI2NP(peer foundation.Hash, data []byte) {
@@ -3461,9 +3518,9 @@ func (m *VQUICManager) tickMaintenance(heavySweep bool, sessions []*vquicSession
 func sweepSessionReassemblyLocked(sess *vquicSession, nowNano int64) {
 	for msgID, entry := range sess.reassembly {
 		if nowNano-entry.createdAtNano >= int64(vquicReassemblyTTL) {
-			clear(entry.buf)
 			sess.reassemblyBytes -= entry.totalLen
 			delete(sess.reassembly, msgID)
+			recycleReassemblyEntryLocked(sess, entry)
 		}
 	}
 }
@@ -3596,9 +3653,17 @@ func (m *VQUICManager) maintainSession(sess *vquicSession, nowNano int64) {
 	}
 	effKeepalive := sess.effectiveKeepaliveLocked(m.keepalive)
 	if !expired && effKeepalive > 0 && sess.nextKeepaliveNano > 0 && nowNano >= sess.nextKeepaliveNano {
-		sess.nextKeepaliveNano = nowNano + int64(jitteredKeepalive(effKeepalive))
-		if pingPkt, err := m.sealShortHeaderLocked(sess, []byte{dataplanevquic.FramePing}, false, nowNano); err == nil {
-			toSend = append(toSend, pingPkt)
+		minIdle := int64(keepaliveMinIdle(effKeepalive))
+		if sess.lastActivityNano > 0 && nowNano-sess.lastActivityNano < minIdle {
+			sess.nextKeepaliveNano = sess.lastActivityNano + int64(sess.keepaliveJitter.Next(effKeepalive))
+		} else {
+			sess.nextKeepaliveNano = nowNano + int64(sess.keepaliveJitter.Next(effKeepalive))
+			var pingBuf [1 + vquicKeepaliveMaxPad]byte
+			pingBuf[0] = dataplanevquic.FramePing
+			padLen := keepalivePaddingLen(vquicKeepalivePadMean, vquicKeepalivePadStd, 0, vquicKeepaliveMaxPad)
+			if pingPkt, err := m.sealShortHeaderLocked(sess, pingBuf[:1+padLen], false, nowNano); err == nil {
+				toSend = append(toSend, pingPkt)
+			}
 		}
 	}
 	if !expired {

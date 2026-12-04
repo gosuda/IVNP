@@ -56,7 +56,7 @@ type NTCP2ManagerConfig struct {
 	HandshakeTimeout time.Duration
 	// IdleTimeout closes established connections after inactivity. Zero disables it.
 	IdleTimeout time.Duration
-	// Keepalive sends minimal BlockPadding frames after inactivity to refresh
+	// Keepalive sends variable-length BlockPadding frames after inactivity to refresh
 	// NAT/firewall state on established sessions. Zero disables it.
 	Keepalive     time.Duration
 	MaxClockSkew  time.Duration
@@ -1000,7 +1000,7 @@ func (m *NTCP2Manager) establishedConn(conn net.Conn) net.Conn {
 	idle := &ntcp2IdleConn{Conn: conn, epoch: now, timeout: m.idleTimeout}
 	idle.recordActivity()
 	if m.keepalive > 0 {
-		idle.nextKeepaliveNano.Store(monoTimeNano(now.Add(jitteredKeepalive(m.keepalive)), now))
+		idle.nextKeepaliveNano.Store(monoTimeNano(now.Add(idle.keepaliveJitter.Next(m.keepalive)), now))
 	}
 	if m.idleTimeout > 0 {
 		idle.mu.Lock()
@@ -1018,6 +1018,7 @@ type ntcp2IdleConn struct {
 	timeout           time.Duration
 	lastActivityNano  atomic.Int64
 	nextKeepaliveNano atomic.Int64
+	keepaliveJitter   keepaliveJitterState
 	keepaliveInFlight atomic.Bool
 	// +checklocks:mu
 	timer *time.Timer
@@ -1116,7 +1117,7 @@ func (m *NTCP2Manager) keepaliveLoop(ctx context.Context) {
 const ntcp2KeepaliveWriteTimeout = 10 * time.Second
 
 func (m *NTCP2Manager) sendKeepalives(ctx context.Context, now time.Time, sessions []*dataplanentcp2.Session) {
-	minIdle := m.keepalive * 4 / 5
+	minIdle := keepaliveMinIdle(m.keepalive)
 	for _, session := range sessions {
 		tracked, ok := session.Conn().(*ntcp2IdleConn)
 		if !ok {
@@ -1126,7 +1127,7 @@ func (m *NTCP2Manager) sendKeepalives(ctx context.Context, now time.Time, sessio
 		nowNano := monoTimeNano(now, base)
 		nextNano := tracked.nextKeepaliveNano.Load()
 		if nextNano == 0 {
-			tracked.nextKeepaliveNano.Store(nowNano + int64(jitteredKeepalive(m.keepalive)))
+			tracked.nextKeepaliveNano.Store(nowNano + int64(tracked.keepaliveJitter.Next(m.keepalive)))
 			continue
 		}
 		if nowNano < nextNano {
@@ -1134,10 +1135,10 @@ func (m *NTCP2Manager) sendKeepalives(ctx context.Context, now time.Time, sessio
 		}
 		last := tracked.lastActivity()
 		if now.Sub(last) < minIdle {
-			tracked.nextKeepaliveNano.Store(monoTimeNano(last.Add(jitteredKeepalive(m.keepalive)), base))
+			tracked.nextKeepaliveNano.Store(monoTimeNano(last.Add(tracked.keepaliveJitter.Next(m.keepalive)), base))
 			continue
 		}
-		tracked.nextKeepaliveNano.Store(nowNano + int64(jitteredKeepalive(m.keepalive)))
+		tracked.nextKeepaliveNano.Store(nowNano + int64(tracked.keepaliveJitter.Next(m.keepalive)))
 		if tracked.keepaliveInFlight.Swap(true) {
 			continue
 		}
@@ -1149,20 +1150,25 @@ func (m *NTCP2Manager) sendKeepalives(ctx context.Context, now time.Time, sessio
 }
 
 func (m *NTCP2Manager) writeKeepaliveFrame(ctx context.Context, session *dataplanentcp2.Session) {
-	var paddingFrame = [dataplanentcp2.BlockHeaderLen]byte{dataplanentcp2.BlockPadding, 0, 0}
+	padLen := keepalivePaddingLen(ntcp2KeepalivePadMean, ntcp2KeepalivePadStd, 0, ntcp2KeepaliveMaxPad)
+	var paddingFrame [dataplanentcp2.BlockHeaderLen + ntcp2KeepaliveMaxPad]byte
+	paddingFrame[0] = dataplanentcp2.BlockPadding
+	paddingFrame[1] = byte(padLen >> 8)
+	paddingFrame[2] = byte(padLen)
+	frame := paddingFrame[:dataplanentcp2.BlockHeaderLen+padLen]
 	writeCtx, cancel := context.WithTimeout(ctx, ntcp2KeepaliveWriteTimeout)
 	defer cancel()
 	stop := context.AfterFunc(writeCtx, func() {
 		_ = session.Close()
 	})
-	err := session.Write(paddingFrame[:])
+	err := session.Write(frame)
 	stopped := stop()
 	if err != nil || !stopped {
 		_ = session.Close()
 		return
 	}
 	if m.metrics != nil {
-		m.metrics.AddTransportSentBytes(uint64(len(paddingFrame)))
+		m.metrics.AddTransportSentBytes(uint64(len(frame)))
 	}
 }
 

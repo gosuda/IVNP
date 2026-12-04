@@ -664,6 +664,7 @@ type ssu2TransportSession struct {
 	packetsRetransmitted uint64
 	lastActivityNano     atomic.Int64
 	nextKeepaliveNano    atomic.Int64
+	keepaliveJitter      keepaliveJitterState
 	// +checklocks:sendMu
 	sentIdleTicks int
 	// +checklocks:sendMu
@@ -4576,26 +4577,30 @@ func (m *SSU2Manager) maybeSendKeepalive(session *ssu2TransportSession, now time
 	nowNano := ssu2MonoNano(now)
 	nextNano := session.nextKeepaliveNano.Load()
 	if nextNano == 0 {
-		session.nextKeepaliveNano.Store(lastNano + int64(jitteredKeepalive(m.keepalive)))
+		session.nextKeepaliveNano.Store(lastNano + int64(session.keepaliveJitter.Next(m.keepalive)))
 		return
 	}
 	if nowNano < nextNano {
 		return
 	}
-	if time.Duration(nowNano-lastNano) < m.keepalive*4/5 {
-		session.nextKeepaliveNano.Store(lastNano + int64(jitteredKeepalive(m.keepalive)))
+	if time.Duration(nowNano-lastNano) < keepaliveMinIdle(m.keepalive) {
+		session.nextKeepaliveNano.Store(lastNano + int64(session.keepaliveJitter.Next(m.keepalive)))
 		return
 	}
 	session.sendMu.Lock()
 	inFlight := session.hasSentInUseLocked() || session.closing || session.send == nil
 	session.sendMu.Unlock()
 	if inFlight {
-		session.nextKeepaliveNano.Store(nowNano + int64(jitteredKeepalive(m.keepalive)))
+		session.nextKeepaliveNano.Store(nowNano + int64(session.keepaliveJitter.Next(m.keepalive)))
 		return
 	}
-	session.nextKeepaliveNano.Store(nowNano + int64(jitteredKeepalive(m.keepalive)))
-	var keepalivePayload = [8]byte{dataplanessu2.BlockPadding, 0, 5}
-	_ = m.sendSessionDataContext(m.currentContext(), session, keepalivePayload[:], ssu2SessionDataOptions{
+	session.nextKeepaliveNano.Store(nowNano + int64(session.keepaliveJitter.Next(m.keepalive)))
+	padLen := keepalivePaddingLen(ssu2KeepalivePadMean, ssu2KeepalivePadStd, ssu2KeepaliveMinPad, ssu2KeepaliveMaxPad)
+	var keepalivePayload [3 + ssu2KeepaliveMaxPad]byte
+	keepalivePayload[0] = dataplanessu2.BlockPadding
+	keepalivePayload[1] = byte(padLen >> 8)
+	keepalivePayload[2] = byte(padLen)
+	_ = m.sendSessionDataContext(m.currentContext(), session, keepalivePayload[:3+padLen], ssu2SessionDataOptions{
 		reliable:            true,
 		requestImmediateACK: true,
 		nonBlocking:         true,
