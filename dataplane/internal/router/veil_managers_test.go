@@ -19,6 +19,7 @@ import (
 	"gosuda.org/ivnp/dataplane/internal/transport/veil"
 	dataplanevquic "gosuda.org/ivnp/dataplane/internal/transport/vquic"
 	"gosuda.org/ivnp/foundation"
+	"gosuda.org/ivnp/internal/ingress"
 	"gosuda.org/ivnp/observability"
 )
 
@@ -1448,6 +1449,7 @@ type staleShortHeaderUDPSocket struct {
 	mu                   sync.Mutex
 	injectedPreFinished  int
 	injectedPostFinished int
+	droppedFirstReply    bool
 }
 
 func (s *staleShortHeaderUDPSocket) WriteToUDPAddrPort(b []byte, addr netip.AddrPort) (int, error) {
@@ -1476,6 +1478,10 @@ func (s *staleShortHeaderUDPSocket) WriteToUDPAddrPort(b []byte, addr netip.Addr
 			if shouldInject {
 				s.injectedPostFinished = 4
 			}
+			dropFirst := !s.droppedFirstReply
+			if dropFirst {
+				s.droppedFirstReply = true
+			}
 			s.mu.Unlock()
 			if shouldInject {
 				for i := range 4 {
@@ -1485,6 +1491,11 @@ func (s *staleShortHeaderUDPSocket) WriteToUDPAddrPort(b []byte, addr netip.Addr
 					stale[len(stale)-1] = 0x5a
 					_, _ = s.UDPSocket.WriteToUDPAddrPort(stale, addr)
 				}
+			}
+			if dropFirst {
+				// Drop the first server 1-RTT reply so awaitServerReply must
+				// retransmit ClientFinished and recover via completedReply.
+				return len(b), nil
 			}
 		}
 	}
@@ -1591,13 +1602,137 @@ func TestVQUICZeroCIDIgnoresStaleShortHeaderPacketsDuringHandshake(t *testing.T)
 	if err := mgrA.EnsureSession(ctx, localB.Hash()); err != nil {
 		t.Fatalf("VQUIC EnsureSession failed when stale 1-RTT Short Header packets arrived: %v", err)
 	}
+	sess := mgrA.session(localB.Hash())
+	if sess == nil || !sess.zeroLocalCID {
+		t.Fatalf("expected installed zero-CID session on mgrA, got sess=%v zeroLocalCID=%t", sess != nil, sess != nil && sess.zeroLocalCID)
+	}
 	staleSockB.mu.Lock()
 	pre := staleSockB.injectedPreFinished
 	post := staleSockB.injectedPostFinished
+	dropped := staleSockB.droppedFirstReply
 	staleSockB.mu.Unlock()
-	if pre != 4 || post != 4 {
-		t.Fatalf("stale packet injections = (pre=%d post=%d), want (4, 4)", pre, post)
+	if pre != 4 || post != 4 || !dropped {
+		t.Fatalf("stale packet injections = (pre=%d post=%d droppedFirstReply=%t), want (4, 4, true)", pre, post, dropped)
 	}
+}
+
+type nonComparableTestError []string
+
+func (e nonComparableTestError) Error() string { return "non-comparable slice error" }
+
+func TestVQUICAwaitServerReplyEdgeCases(t *testing.T) {
+	priv, err := veil.GenerateX25519Key()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sock, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sock.Close()
+	mgr, err := NewVQUICManager(VQUICManagerConfig{
+		Peers:         newTransportTestPeers(),
+		StaticPrivate: priv.Bytes(),
+		NetworkID:     77,
+		AllowedSNIs:   []string{"fonts.gstatic.com"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr.runtimeState.Store(&vquicRuntimeState{
+		ctx:      t.Context(),
+		conn:     sock,
+		bindings: TransportBindings{VQUIC: sock, Clock: WallClock{}},
+	})
+	remote := sock.LocalAddr().(*net.UDPAddr).AddrPort()
+	var secret [32]byte
+	for i := range secret {
+		secret[i] = byte(i + 1)
+	}
+	serverSend, err := dataplanevquic.NewPacketCipher(veil.CipherSuiteAES128GCM, secret, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer serverSend.Wipe()
+	clientRecv, err := dataplanevquic.NewPacketCipher(veil.CipherSuiteAES128GCM, secret, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clientRecv.Wipe()
+
+	t.Run("ignores_non_routerinfo_1rtt_and_pre_drained_packets", func(t *testing.T) {
+		ch := make(chan []byte, 4)
+		// Fill pre-send buffer with undecryptable stale packets.
+		for range cap(ch) {
+			stale := make([]byte, 48)
+			stale[0] = 0x41
+			ch <- stale
+		}
+		// Seal a valid 1-RTT ACK-only packet (PN=1, no RouterInfo) and a real reply (PN=0, with RouterInfo).
+		ackPayload := dataplanevquic.AppendACKSingle(nil, 0, 0)
+		pingPkt, err := dataplanevquic.BuildShortHeaderPacketSliceTo(make([]byte, 0, 128), nil, 1, 2, false, ackPayload, serverSend)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantRI := []byte("router-info-payload")
+		riPayload := dataplanevquic.AppendRouterInfoFrame(nil, wantRI)
+		riPkt, err := dataplanevquic.BuildShortHeaderPacketSliceTo(make([]byte, 0, 128), nil, 0, 2, false, riPayload, serverSend)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		go func() {
+			// Wait until awaitServerReply finishes pre-drain and transmits clientFin.
+			var rxBuf [64]byte
+			_, _, _ = sock.ReadFromUDPAddrPort(rxBuf[:])
+			bad := make([]byte, 48)
+			bad[0] = 0x41
+			ch <- bad
+			ch <- pingPkt
+			ch <- riPkt
+		}()
+
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancel()
+		pn, gotRI, err := mgr.awaitServerReply(ctx, remote, []byte{0xe1, 0, 0, 0, 1}, ch, 0, clientRecv)
+		if err != nil {
+			t.Fatalf("awaitServerReply: %v", err)
+		}
+		if pn != 0 || !bytes.Equal(gotRI, wantRI) {
+			t.Fatalf("awaitServerReply = (pn=%d ri=%q), want (0, %q)", pn, gotRI, wantRI)
+		}
+	})
+
+	t.Run("cancels_on_ctx_done", func(t *testing.T) {
+		ch := make(chan []byte, 4)
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		if _, _, err := mgr.awaitServerReply(ctx, remote, []byte{0xe1, 0, 0, 0, 1}, ch, 0, clientRecv); !errors.Is(err, context.Canceled) {
+			t.Fatalf("awaitServerReply(canceled) = %v, want context.Canceled", err)
+		}
+	})
+
+	t.Run("bounds_undecryptable_recv_events", func(t *testing.T) {
+		ch := make(chan []byte, 16)
+		stop := make(chan struct{})
+		defer close(stop)
+		go func() {
+			for {
+				bad := make([]byte, 48)
+				bad[0] = 0x41
+				select {
+				case ch <- bad:
+				case <-stop:
+					return
+				}
+			}
+		}()
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancel()
+		if _, _, err := mgr.awaitServerReply(ctx, remote, []byte{0xe1, 0, 0, 0, 1}, ch, 0, clientRecv); !errors.Is(err, ErrVQUICPeer) {
+			t.Fatalf("awaitServerReply(flood) = %v, want ErrVQUICPeer", err)
+		}
+	})
 }
 
 func TestVQUICEnsureSessionWrapsFailureAsSingleClassifiedError(t *testing.T) {
@@ -1733,5 +1868,32 @@ func TestVQUICEnsureSessionWrapsFailureAsSingleClassifiedError(t *testing.T) {
 		if _, multi := cause.(interface{ Unwrap() []error }); multi {
 			t.Fatalf("wrapTransportError unexpectedly exposed multi-error chain: %v", wrapped)
 		}
+	}
+	// Pointer-backed transportClassifiedError must not panic in errors.Is when
+	// wrapping non-comparable value errors (e.g. slice-backed error types).
+	nonCompA := wrapTransportError(ErrVQUICPeer, nonComparableTestError{"a"})
+	nonCompB := wrapTransportError(ErrVTLSPeer, nonComparableTestError{"b"})
+	if errors.Is(nonCompA, nonCompB) {
+		t.Fatal("distinct transportClassifiedError values unexpectedly matched")
+	}
+	if !errors.Is(nonCompA, ErrVQUICPeer) || !errors.Is(nonCompB, ErrVTLSPeer) {
+		t.Fatalf("wrapped non-comparable errors lost transport class: %v / %v", nonCompA, nonCompB)
+	}
+	// Local configuration faults, peer denials, and recovered panics must never
+	// be reclassified as retryable peer failures.
+	if shouldWrapOutboundTransportError(ErrVQUICManagerConfig, ErrVQUICPeer, ErrVQUICSession, ErrVQUICManagerConfig) {
+		t.Fatal("ErrVQUICManagerConfig must not be wrapped in ErrVQUICPeer")
+	}
+	if shouldWrapOutboundTransportError(ErrVTLSManagerConfig, ErrVTLSPeer, ErrVTLSSession, ErrVTLSManagerConfig) {
+		t.Fatal("ErrVTLSManagerConfig must not be wrapped in ErrVTLSPeer")
+	}
+	if shouldWrapOutboundTransportError(ErrNTCP2ManagerConfig, ErrNTCP2Peer, ErrNTCP2Session, ErrNTCP2ManagerConfig) {
+		t.Fatal("ErrNTCP2ManagerConfig must not be wrapped in ErrNTCP2Peer")
+	}
+	if shouldWrapOutboundTransportError(ErrPeerDenied, ErrVQUICPeer, ErrVQUICSession, ErrVQUICManagerConfig) {
+		t.Fatal("ErrPeerDenied must not be wrapped in ErrVQUICPeer")
+	}
+	if shouldWrapOutboundTransportError(ingress.ErrRecoveredPanic, ErrVQUICPeer, ErrVQUICSession, ErrVQUICManagerConfig) {
+		t.Fatal("ingress.ErrRecoveredPanic must not be wrapped in ErrVQUICPeer")
 	}
 }

@@ -71,26 +71,40 @@ type transportClassifiedError struct {
 	cause error
 }
 
-func (e transportClassifiedError) Error() string {
+func (e *transportClassifiedError) Error() string {
 	return e.class.Error() + ": " + e.cause.Error()
 }
 
-func (e transportClassifiedError) Unwrap() error {
+func (e *transportClassifiedError) Unwrap() error {
 	return e.cause
 }
 
-func (e transportClassifiedError) Is(target error) bool {
-	return target == e.class
+func (e *transportClassifiedError) Is(target error) bool {
+	return errors.Is(e.class, target)
 }
 
 func wrapTransportError(class, cause error) error {
 	if cause == nil {
 		return nil
 	}
-	if class == nil || errors.Is(cause, class) {
+	if class == nil || cause == class {
 		return cause
 	}
-	return transportClassifiedError{class: class, cause: cause}
+	if classified, ok := cause.(*transportClassifiedError); ok && errors.Is(classified.class, class) {
+		return cause
+	}
+	return &transportClassifiedError{class: class, cause: cause}
+}
+
+func shouldWrapOutboundTransportError(err, peerSentinel, sessionSentinel, configSentinel error) bool {
+	if err == nil {
+		return false
+	}
+	return !errors.Is(err, peerSentinel) &&
+		!errors.Is(err, sessionSentinel) &&
+		!errors.Is(err, configSentinel) &&
+		!errors.Is(err, ErrPeerDenied) &&
+		!errors.Is(err, ingress.ErrRecoveredPanic)
 }
 
 // runPeerAdmission invokes fn with panic containment: a panicking callback is
@@ -103,7 +117,7 @@ func runPeerAdmission(ctx context.Context, fn PeerAdmissionFunc, reporter ingres
 	}
 	defer func() {
 		if recovered := recover(); recovered != nil {
-			err = wrapTransportError(ErrPeerDenied, ingress.Report(recovered, reporter, boundary, request.RemoteAddr))
+			err = errors.Join(ingress.Report(recovered, reporter, boundary, request.RemoteAddr), ErrPeerDenied)
 		}
 	}()
 	if err = fn(ctx, request); err != nil {

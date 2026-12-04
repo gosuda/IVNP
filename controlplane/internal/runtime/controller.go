@@ -2714,8 +2714,17 @@ func (d *Controller) recordMaintenanceError(err error) {
 }
 
 func (d *Controller) expectedMaintenanceError(err error) bool {
-	// Classify independent causes before errors.Is/As can match a sibling.
+	if errors.Is(err, ingress.ErrRecoveredPanic) {
+		return false
+	}
+	// Classify independent causes before errors.Is/As can match a sibling,
+	// while honoring direct single-cause transport classifiers before descending
+	// into an underlying multi-error cause (such as dual-stack dial errors).
 	for cause := err; cause != nil; cause = errors.Unwrap(cause) {
+		if router.IsDirectRetryableTransportClassifier(cause) {
+			d.logger.Debug("tunnel bootstrap transport attempt failed", "error", err)
+			return true
+		}
 		if joined, ok := cause.(interface{ Unwrap() []error }); ok {
 			expected := true
 			for _, child := range joined.Unwrap() {

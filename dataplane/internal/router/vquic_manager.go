@@ -38,6 +38,7 @@ const (
 	vquicHandshakeRetransmit        = 400 * time.Millisecond
 	vquicMaxServerFlightRetransmits = 6
 	vquicMaxOutboundRecvEvents      = 24
+	vquicMaxServerReplyRecvEvents   = 256
 	vquicDataInitialRTO             = 333 * time.Millisecond // RFC 9002 §6.2.2 initial RTT
 	vquicDataMinPTO                 = 8 * time.Millisecond
 	vquicMaxAckDelay                = 4 * time.Millisecond // vquicDelayedACKTimeout (1ms) + scheduler slack
@@ -1274,24 +1275,9 @@ func (m *VQUICManager) EnsureSession(ctx context.Context, peer foundation.Hash) 
 	pending := m.dialing[peer]
 	if pending != nil {
 		pending.waiters++
+		done := pending.done
 		m.mu.Unlock()
-		defer func() {
-			m.mu.Lock()
-			pending.waiters--
-			if pending.waiters == 0 && pending.cancel != nil {
-				pending.cancel(context.Canceled)
-			}
-			m.mu.Unlock()
-		}()
-		select {
-		case <-pending.done:
-			if m.session(peer) != nil {
-				return nil
-			}
-			return pending.err
-		case <-ctx.Done():
-			return ctx.Err()
-		}
+		return m.waitForDialAttempt(ctx, peer, pending, done)
 	}
 	if len(m.sessionsByPeer)+len(m.dialing) >= m.maxSessions {
 		m.mu.Unlock()
@@ -1306,6 +1292,7 @@ func (m *VQUICManager) EnsureSession(ctx context.Context, peer foundation.Hash) 
 	dialCtx, cancel := context.WithCancelCause(m.ctx)
 	pending = &vquicDialAttempt{done: make(chan struct{}), waiters: 1, cancel: cancel}
 	m.dialing[peer] = pending
+	done := pending.done
 	m.wg.Add(1)
 	m.mu.Unlock()
 
@@ -1320,16 +1307,9 @@ func (m *VQUICManager) EnsureSession(ctx context.Context, peer foundation.Hash) 
 			err = nil
 		}
 		result := err
-		if err != nil && !errors.Is(err, ErrVQUICPeer) && !errors.Is(err, ErrVQUICSession) {
+		if shouldWrapOutboundTransportError(err, ErrVQUICPeer, ErrVQUICSession, ErrVQUICManagerConfig) {
 			result = wrapTransportError(ErrVQUICPeer, err)
 		}
-		m.mu.Lock()
-		pending.err = result
-		if m.dialing[peer] == pending {
-			delete(m.dialing, peer)
-		}
-		close(pending.done)
-		m.mu.Unlock()
 		canceled := errors.Is(context.Cause(dialCtx), context.Canceled) || (dialCtx.Err() == nil && errors.Is(err, context.Canceled))
 		if err != nil && !canceled {
 			if m.metrics != nil {
@@ -1339,10 +1319,22 @@ func (m *VQUICManager) EnsureSession(ctx context.Context, peer foundation.Hash) 
 				m.logger.Warn("vquic transport handshake failed", "transport", "VQUIC", "peer", routerHashDiagnostic(peer), "error", err)
 			}
 		}
+		m.mu.Lock()
+		pending.err = result
+		if m.dialing[peer] == pending {
+			delete(m.dialing, peer)
+		}
+		close(pending.done)
+		m.mu.Unlock()
 	}()
 
+	return m.waitForDialAttempt(ctx, peer, pending, done)
+}
+
+// +checklocksexclude:m.mu
+func (m *VQUICManager) waitForDialAttempt(ctx context.Context, peer foundation.Hash, pending *vquicDialAttempt, done <-chan struct{}) error {
 	select {
-	case <-pending.done:
+	case <-done:
 		m.mu.Lock()
 		pending.waiters--
 		m.mu.Unlock()
@@ -1353,10 +1345,15 @@ func (m *VQUICManager) EnsureSession(ctx context.Context, peer foundation.Hash) 
 	case <-ctx.Done():
 		m.mu.Lock()
 		pending.waiters--
-		if pending.waiters == 0 && pending.cancel != nil {
-			pending.cancel(context.Canceled)
+		installed := m.sessionsByPeer[peer] != nil
+		if pending.waiters == 0 && m.dialing[peer] == pending && pending.cancel != nil {
+			delete(m.dialing, peer)
+			pending.cancel(ctx.Err())
 		}
 		m.mu.Unlock()
+		if installed {
+			return nil
+		}
 		return ctx.Err()
 	}
 }
@@ -1854,6 +1851,9 @@ func (m *VQUICManager) openOutbound(ctx context.Context, peer foundation.Hash) e
 		udpAddr := net.UDPAddrFromAddrPort(remoteAddr)
 		request := PeerAdmission{Peer: peer, RouterInfo: info, Transport: PeerTransportVQUIC, RemoteAddr: udpAddr}
 		if admitErr := runPeerAdmission(ctx, m.admitPeer, m.reporter, ingress.BoundaryVQUICPacket, request); admitErr != nil {
+			if errors.Is(admitErr, ingress.ErrRecoveredPanic) {
+				return admitErr
+			}
 			return wrapTransportError(ErrVQUICPeer, admitErr)
 		}
 	}
@@ -1955,15 +1955,11 @@ func (m *VQUICManager) openOutbound(ctx context.Context, peer foundation.Hash) e
 		}
 	}()
 
-	replyPN, replyPlain, err := m.awaitServerReply(ctx, remoteAddr, clientFin, tracker.replyCh, clientHS.LocalSCIDLen(), server1RTT)
+	replyPN, serverRIBytes, err := m.awaitServerReply(ctx, remoteAddr, clientFin, tracker.replyCh, clientHS.LocalSCIDLen(), server1RTT)
 	if err != nil {
 		return err
 	}
-	replyFrames, err := dataplanevquic.ParseFrames(replyPlain)
-	if err != nil || len(replyFrames.RouterInfos) == 0 {
-		return ErrVQUICPeer
-	}
-	serverRI, err := foundation.NetworkDatabaseParseRouterInfo(replyFrames.RouterInfos[0])
+	serverRI, err := foundation.NetworkDatabaseParseRouterInfo(serverRIBytes)
 	if err != nil {
 		return wrapTransportError(ErrVQUICPeer, err)
 	}
@@ -2067,11 +2063,12 @@ func (m *VQUICManager) awaitServerReply(
 	ch <-chan []byte,
 	dcidLen int,
 	server1RTT *dataplanevquic.PacketCipher,
-) (replyPN uint64, replyPlain []byte, err error) {
+) (replyPN uint64, serverRIBytes []byte, err error) {
 	// Discard any Short Header packets queued before ClientFinished is sent
-	// (such as stale zero-CID 1-RTT retransmits from a previous session).
+	// (such as stale zero-CID 1-RTT retransmits from a previous session),
+	// bounded to cap(ch) so a continuous packet stream cannot starve send.
 drain:
-	for {
+	for range cap(ch) {
 		select {
 		case <-ch:
 		default:
@@ -2086,18 +2083,24 @@ drain:
 	selectCipher := func(bool) *dataplanevquic.PacketCipher { return server1RTT }
 	retransmits := 0
 	recvEvents := 0
-	for retransmits < vquicMaxServerFlightRetransmits && recvEvents < vquicMaxOutboundRecvEvents {
+	for retransmits < vquicMaxServerFlightRetransmits && recvEvents < vquicMaxServerReplyRecvEvents {
 		select {
 		case resp := <-ch:
 			recvEvents++
-			pn, _, plain, openErr := dataplanevquic.OpenShortHeaderPacketWithDCIDLen(resp, dcidLen, server1RTT, selectCipher, 0)
+			pn, _, plain, openErr := dataplanevquic.OpenShortHeaderPacketInPlaceWithDCIDLen(resp, dcidLen, server1RTT, selectCipher, 0)
 			if openErr != nil {
 				// Ignore undecryptable or malformed 1-RTT packets from the peer
 				// address (stale zero-CID retransmits or spoofed UDP datagrams)
 				// and keep waiting for the authenticated server reply.
 				continue
 			}
-			return pn, plain, nil
+			frames, parseErr := dataplanevquic.ParseFrames(plain)
+			if parseErr != nil || len(frames.RouterInfos) == 0 {
+				// A reordered 1-RTT data/PING packet sent after server session
+				// installation must not abort waiting for the RouterInfo reply.
+				continue
+			}
+			return pn, frames.RouterInfos[0], nil
 		case <-ctx.Done():
 			return 0, nil, ctx.Err()
 		case <-ticker.C:

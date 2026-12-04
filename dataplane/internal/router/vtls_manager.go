@@ -521,16 +521,9 @@ func (m *VTLSManager) EnsureSession(ctx context.Context, peer foundation.Hash) e
 			err = nil
 		}
 		result := err
-		if err != nil && !errors.Is(err, ErrVTLSPeer) && !errors.Is(err, ErrVTLSSession) {
+		if shouldWrapOutboundTransportError(err, ErrVTLSPeer, ErrVTLSSession, ErrVTLSManagerConfig) {
 			result = wrapTransportError(ErrVTLSPeer, err)
 		}
-		m.mu.Lock()
-		if m.dialing[peer] == pending {
-			delete(m.dialing, peer)
-		}
-		pending.err = result
-		close(pending.done)
-		m.mu.Unlock()
 		canceled := errors.Is(context.Cause(setupCtx), context.Canceled) || (setupCtx.Err() == nil && errors.Is(err, context.Canceled))
 		if err != nil && !canceled {
 			if m.metrics != nil {
@@ -540,6 +533,13 @@ func (m *VTLSManager) EnsureSession(ctx context.Context, peer foundation.Hash) e
 				m.logger.Warn("vtls transport handshake failed", "transport", "VTLS", "peer", routerHashDiagnostic(peer), "error", err)
 			}
 		}
+		m.mu.Lock()
+		if m.dialing[peer] == pending {
+			delete(m.dialing, peer)
+		}
+		pending.err = result
+		close(pending.done)
+		m.mu.Unlock()
 	}()
 	return m.waitForDialAttempt(ctx, peer, pending, done)
 }
@@ -747,6 +747,9 @@ func (m *VTLSManager) openOutbound(ctx context.Context, peer foundation.Hash) er
 		remoteAddr := &net.TCPAddr{IP: net.ParseIP(remote.host), Port: int(remote.port)}
 		request := PeerAdmission{Peer: peer, RouterInfo: info, Transport: PeerTransportVTLS, RemoteAddr: remoteAddr}
 		if admitErr := runPeerAdmission(ctx, m.admitPeer, m.reporter, ingress.BoundaryVTLSHandshake, request); admitErr != nil {
+			if errors.Is(admitErr, ingress.ErrRecoveredPanic) {
+				return admitErr
+			}
 			return wrapTransportError(ErrVTLSPeer, admitErr)
 		}
 	}
