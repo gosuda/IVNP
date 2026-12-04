@@ -1718,13 +1718,11 @@ func (m *VQUICManager) Send(ctx context.Context, peer foundation.Hash, message f
 
 func isVQUICPriorityMessage(message foundation.I2NPMessage) bool {
 	switch message.Header.Type {
-	case foundation.I2NPTunnelData, foundation.I2NPGarlic:
+	case foundation.I2NPTunnelData, foundation.I2NPGarlic, foundation.I2NPTunnelGateway:
+		// Route all TunnelGateway payloads through the FIFO bulk queue regardless
+		// of size so small ExistingSession replies cannot overtake a preceding
+		// multi-fragment NewSessionReply on the same tunnel.
 		return false
-	case foundation.I2NPTunnelGateway:
-		// Bulk TunnelGateway deliveries (streaming/garlic payloads from OBEP
-		// to IBGW) belong in the BDP-sized bulk queue rather than the bounded
-		// control priority queue.
-		return len(message.Payload) <= 1024
 	default:
 		return true
 	}
@@ -3414,8 +3412,16 @@ func (m *VQUICManager) processShortHeaderForSession(sess *vquicSession, pkt []by
 		toSend = m.processACKLocked(sess, parsed, nowNano, toSend)
 	}
 
-	// 2. Extract compact single-frame I2NP messages + reassemble fragmented messages.
-	for _, single := range parsed.I2NPSingles {
+	// 2. Dispatch single-frame and reassembled I2NP messages in wire order so
+	// coalesced trailing frames never overtake a completing fragment.
+	for _, ref := range parsed.I2NPOrder {
+		if ref.Chunk {
+			if lease, n := reassembleVQUICChunkLocked(sess, parsed.I2NPChunks[ref.Index], nowNano); lease != nil {
+				toDispatch = append(toDispatch, vquicDispatchItem{peer: sess.peer, lease: lease, n: n})
+			}
+			continue
+		}
+		single := parsed.I2NPSingles[ref.Index]
 		if lease, ok := pool.AcquireLease(len(single)); ok {
 			if dst, ok := lease.Bytes(len(single)); ok {
 				copy(dst, single)
@@ -3423,11 +3429,6 @@ func (m *VQUICManager) processShortHeaderForSession(sess *vquicSession, pkt []by
 			} else {
 				lease.Release()
 			}
-		}
-	}
-	for _, chunk := range parsed.I2NPChunks {
-		if lease, n := reassembleVQUICChunkLocked(sess, chunk, nowNano); lease != nil {
-			toDispatch = append(toDispatch, vquicDispatchItem{peer: sess.peer, lease: lease, n: n})
 		}
 	}
 	for _, ri := range parsed.RouterInfos {
@@ -3445,7 +3446,7 @@ func (m *VQUICManager) processShortHeaderForSession(sess *vquicSession, pkt []by
 	}
 
 	// 3. Delayed & piggybacked ACK logic (no 1:1 synchronous ACK storm!).
-	ackEliciting := parsed.HasPing || parsed.HasObservedAddr || hasPeerTest || len(parsed.I2NPSingles) > 0 || len(parsed.I2NPChunks) > 0 || len(parsed.RouterInfos) > 0
+	ackEliciting := parsed.HasPing || parsed.HasObservedAddr || hasPeerTest || len(parsed.I2NPOrder) > 0 || len(parsed.RouterInfos) > 0
 	if ackEliciting && !parsed.HasClose {
 		if !sess.ackPending {
 			sess.ackPending = true

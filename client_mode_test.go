@@ -420,6 +420,9 @@ func TestWarmStartSSU2TokenPersistenceAndPreDial(t *testing.T) {
 	if err := serverRouter.WaitReadyNetwork(ctx, "warm"); err != nil {
 		t.Fatalf("server WaitReadyNetwork: %v", err)
 	}
+	if err := relay.WaitReadyNetwork(ctx, "warm"); err != nil {
+		t.Fatalf("relay WaitReadyNetwork: %v", err)
+	}
 	serverDest, err := serverRouter.NewDestination(ctx, DestinationConfig{})
 	if err != nil {
 		t.Fatalf("server dest: %v", err)
