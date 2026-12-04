@@ -12,7 +12,7 @@ on:
         type: boolean
         default: true
       main_gate:
-        description: Run Main CI gate (20-seed DST, DST+race, and local isolated i2pd interop)
+        description: Run Main CI gate (20-seed DST, DST+race, local isolated i2pd interop, and 32-node E2E)
         type: boolean
         default: true
 
@@ -71,7 +71,9 @@ jobs:
           go vet -vettool="$(go env GOPATH)/bin/checklocks" -inferred=false ./...
           go vet -tags integration -vettool="$(go env GOPATH)/bin/checklocks" -inferred=false ./...
           go vet -tags i2pdinterop -vettool="$(go env GOPATH)/bin/checklocks" -inferred=false ./tests/integration
+          go vet -tags e2e -vettool="$(go env GOPATH)/bin/checklocks" -inferred=false ./tests/e2e
           GOOS=windows go vet -vettool="$(go env GOPATH)/bin/checklocks" -inferred=false ./...
+          GOOS=windows go vet -tags e2e -vettool="$(go env GOPATH)/bin/checklocks" -inferred=false ./tests/e2e
       - name: Run gojgp
         run: gojgp lint ./...
       - name: Run all tests with race detector
@@ -92,6 +94,8 @@ jobs:
           CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go test -c -o /dev/null ./dataplane/internal/transport/ssu2
           go test -tags integration -run '^$' ./...
           go test -tags i2pdinterop -run '^$' ./tests/integration
+          go test -tags e2e -run '^$' ./tests/e2e
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go test -tags e2e -c -o /dev/null ./tests/e2e
 
   dst:
     name: DST (10 seeds)
@@ -212,6 +216,23 @@ jobs:
       - name: Run local isolated i2pd container interop
         shell: bash
         run: ./scripts/i2pd-local-interop.sh
+
+  e2e-mesh:
+    if: github.event_name == 'push' || github.event_name == 'merge_group' || (github.event_name == 'workflow_dispatch' && inputs.main_gate)
+    name: "Main: 32-node ivnp_net E2E"
+    runs-on: depot-ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Run 32-node ivnp_net full-feature E2E suite
+        shell: bash
+        run: ./scripts/e2e.sh
 
   macos:
     if: github.event_name == 'workflow_dispatch' && inputs.macos
