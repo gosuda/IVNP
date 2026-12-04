@@ -136,8 +136,8 @@ func TestLocalRouterInfoAdvertisesConfiguredFloodfillWithReachabilityState(t *te
 	if err = owner.Publish(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if info := owner.Snapshot(); !foundation.NetworkDatabaseIsFloodfill(info) || mappingValue(t, info.Options, "caps") != "KfU" {
-		t.Fatalf("firewalled floodfill caps = %q, want KfU", mappingValue(t, info.Options, "caps"))
+	if info := owner.Snapshot(); foundation.NetworkDatabaseIsFloodfill(info) || mappingValue(t, info.Options, "caps") != "KU" {
+		t.Fatalf("firewalled floodfill caps = %q (isFloodfill=%t), want KU (false)", mappingValue(t, info.Options, "caps"), foundation.NetworkDatabaseIsFloodfill(info))
 	}
 	owner.SetReachability(ReachabilityReachable)
 	if err = owner.Publish(context.Background()); err != nil {

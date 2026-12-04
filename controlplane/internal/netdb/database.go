@@ -230,7 +230,7 @@ func (d *Database) admitRouterInfo(info foundation.NetworkDatabaseRouterInfo, se
 			return ErrRouterInfoNetworkMismatch
 		}
 	}
-	floodfill := foundation.NetworkDatabaseIsFloodfill(info)
+	floodfill := foundation.NetworkDatabaseIsReachableFloodfill(info)
 	if verify {
 		valid, err := info.Verify()
 		if err != nil {

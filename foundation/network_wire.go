@@ -197,6 +197,10 @@ func NetworkDatabaseIsFloodfill(r NetworkDatabaseRouterInfo) bool {
 	return netdb.IsFloodfill(r)
 }
 
+func NetworkDatabaseIsReachableFloodfill(r NetworkDatabaseRouterInfo) bool {
+	return netdb.IsReachableFloodfill(r)
+}
+
 // NetworkDatabaseNetID returns the netId declared in the RouterInfo options,
 // or the public I2P netId 2 when absent.
 func NetworkDatabaseNetID(r NetworkDatabaseRouterInfo) (uint32, error) {

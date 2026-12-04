@@ -874,24 +874,26 @@ func I2PNetwork(opts ...NetworkOption) NetworkConfig {
 
 // IVNPNetwork returns the official IVNP dedicated overlay network preset:
 // netId 105 (NetworkIDIVNP), handle "ivnp_net", Profile NetworkProfileDedicated,
-// VQUIC + VTLS + NTCP2 + SSU2 enabled with deterministic SNI class auto-pinning,
-// single-port transport multiplexing, and client-safe ParticipationOnDemand by
-// default. Dedicated relays and floodfills opt in with
-// WithParticipation(ParticipationContributor).
+// PeerAddressPolicyPublicOnly (overrideable via WithPeerAddressPolicy for
+// loopback or private testbeds), VQUIC + VTLS + NTCP2 + SSU2 enabled with
+// deterministic SNI class auto-pinning, single-port transport multiplexing, and
+// client-safe ParticipationOnDemand by default. Dedicated relays and floodfills
+// opt in with WithParticipation(ParticipationContributor).
 func IVNPNetwork(opts ...NetworkOption) NetworkConfig {
 	defaults := state.ConfigurationDefaultOperating()
 	transport := defaultPublicTransport()
 	direction := TunnelDirectionConfig{Hops: 1, Count: 2}
 	veilBase := VeilTransportConfig{TransportConfig: transport}
 	cfg := NetworkConfig{
-		Name:      NetworkNameIVNP,
-		NetworkID: NetworkIDIVNP,
-		Profile:   NetworkProfileDedicated,
-		NTCP2:     transport,
-		SSU2:      transport,
-		VTLS:      veilBase,
-		VQUIC:     veilBase,
-		SharePort: true,
+		Name:              NetworkNameIVNP,
+		NetworkID:         NetworkIDIVNP,
+		Profile:           NetworkProfileDedicated,
+		PeerAddressPolicy: PeerAddressPolicyPublicOnly,
+		NTCP2:             transport,
+		SSU2:              transport,
+		VTLS:              veilBase,
+		VQUIC:             veilBase,
+		SharePort:         true,
 		Bootstrap: BootstrapConfig{
 			PriorityReseedURLs:    []string{OfficialIVNPReseedURL},
 			PriorityReseedTimeout: 2 * time.Second,

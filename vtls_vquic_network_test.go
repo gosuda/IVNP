@@ -392,11 +392,11 @@ func TestOfficialIVNP105DualHomedSharedPortAndHappyEyeballs(t *testing.T) {
 		WithAllNetworks(
 			WithListen(zero),
 			WithAdvertise(zero),
+			WithPeerAddressPolicy(PeerAddressPolicyAny),
 			WithDisableReseed(),
 		),
 		WithNetwork(NetworkNamePublicI2P,
 			WithNetworkProfile(NetworkProfileDirect),
-			WithPeerAddressPolicy(PeerAddressPolicyAny),
 			WithAllowZeroHop(),
 			WithListen(zero),
 			WithAdvertise(zero),
@@ -461,6 +461,7 @@ func TestOfficialIVNP105DualHomedSharedPortAndHappyEyeballs(t *testing.T) {
 		primary := IVNPNetwork(
 			WithListen(zero),
 			WithAdvertise(zero),
+			WithPeerAddressPolicy(PeerAddressPolicyAny),
 			WithParticipation(ParticipationContributor),
 			WithDisableReseed(),
 		)

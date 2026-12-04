@@ -143,9 +143,10 @@ type configTransports struct {
 }
 
 type autoTransportConfig struct {
-	enabled    bool
-	automatic  bool
-	publicHint netip.Addr
+	enabled      bool
+	outboundOnly bool
+	automatic    bool
+	publicHint   netip.Addr
 }
 
 func newNATMappingPublisher(base staticAddressPublisher, ntcp2, ssu2 autoTransportConfig, natPMPEndpoint netip.AddrPort, upnpEndpoint string, localInfo *router.LocalRouterInfo, logger *slog.Logger) router.AddressPublisher {
@@ -268,12 +269,10 @@ func (p *natMappingPublisher) AddressesForAllSockets(ctx context.Context, ntcp2,
 		return nil, net.ErrClosed
 	}
 	addresses := p.addressesLocked()
-	reachable := p.reachableLocked()
+	reachability, updateReachability := p.reachabilityOverrideLocked()
 	p.mu.Unlock()
-	if reachable {
-		p.localInfo.SetReachability(router.ReachabilityReachable)
-	} else {
-		p.localInfo.SetReachability(router.ReachabilityFirewalled)
+	if updateReachability {
+		p.localInfo.SetReachability(reachability)
 	}
 	return addresses, nil
 }
@@ -830,13 +829,15 @@ func (p *natMappingPublisher) publish(ctx context.Context) {
 	defer p.publishMu.Unlock()
 	p.mu.Lock()
 	addresses := p.addressesLocked()
-	reachable := p.reachableLocked()
+	reachability, updateReachability := p.reachabilityOverrideLocked()
 	p.mu.Unlock()
-	reachability := router.ReachabilityFirewalled
-	if reachable {
-		reachability = router.ReachabilityReachable
+	var err error
+	if updateReachability {
+		err = p.localInfo.ReplaceAddressesPreservingIntroducersAndPublish(ctx, addresses, reachability)
+	} else {
+		err = p.localInfo.ReplaceAddressesPreservingStateAndPublish(ctx, addresses)
 	}
-	if err := p.localInfo.ReplaceAddressesPreservingIntroducersAndPublish(ctx, addresses, reachability); err != nil && ctx.Err() == nil {
+	if err != nil && ctx.Err() == nil {
 		p.logger.Error("automatic mapping RouterInfo publication failed", "error", err)
 	}
 }
@@ -911,12 +912,7 @@ func stripAddressFamilyCaps(caps string) string {
 }
 
 // +checklocks:p.mu
-func (p *natMappingPublisher) reachableLocked() bool {
-	for _, mapping := range p.active {
-		if mapping != nil {
-			return true
-		}
-	}
+func (p *natMappingPublisher) explicitEndpointConfiguredLocked() bool {
 	if len(p.overrides) != 0 {
 		return true
 	}
@@ -928,6 +924,35 @@ func (p *natMappingPublisher) reachableLocked() bool {
 		}
 	}
 	return false
+}
+
+// +checklocks:p.mu
+func (p *natMappingPublisher) hasActiveMappingLocked() bool {
+	for _, mapping := range p.active {
+		if mapping != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// +checklocks:p.mu
+func (p *natMappingPublisher) reachabilityOverrideLocked() (router.Reachability, bool) {
+	if p.explicitEndpointConfiguredLocked() {
+		return router.ReachabilityReachable, true
+	}
+	if !p.hasActiveMappingLocked() {
+		return router.ReachabilityFirewalled, true
+	}
+	// Active UPnP/NAT-PMP mappings prove only that a local gateway accepted a
+	// port forward, not that inbound packets reach this router from the public
+	// internet. When inbound SSU2 is enabled, leave reachability to SSU2 Peer
+	// Test rather than optimistically advertising R or clobbering a verified
+	// Firewalled verdict on later refreshes.
+	if !p.config.ssu2.enabled || p.config.ssu2.outboundOnly {
+		return router.ReachabilityReachable, true
+	}
+	return router.ReachabilityUnknown, false
 }
 
 func (p *natMappingPublisher) remove(mapping *activeNATMapping) {
@@ -1079,8 +1104,18 @@ func boundAccepts(bound, internal netip.Addr) bool {
 }
 
 func validPublicIPv4(address netip.Addr) bool {
+	if !address.IsValid() || address.Zone() != "" {
+		return false
+	}
 	address = address.Unmap()
-	return address.Is4() && address.IsGlobalUnicast() && !address.IsPrivate() && !address.IsLoopback() && !address.IsLinkLocalUnicast()
+	if !address.Is4() || !address.IsGlobalUnicast() || address.IsPrivate() || address.IsLoopback() || address.IsLinkLocalUnicast() {
+		return false
+	}
+	octets := address.As4()
+	if octets[0] == 0 || (octets[0] == 100 && octets[1]&0xc0 == 64) {
+		return false
+	}
+	return true
 }
 
 var _ router.SocketAddressPublisher = (*natMappingPublisher)(nil)

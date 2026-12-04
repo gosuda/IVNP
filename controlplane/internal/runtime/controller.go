@@ -4712,7 +4712,8 @@ func automaticTransportConfig(transport state.ConfigurationTransport) autoTransp
 		}
 	}
 	return autoTransportConfig{
-		enabled: transport.Enabled,
+		enabled:      transport.Enabled,
+		outboundOnly: transport.OutboundOnly,
 		automatic: transport.Enabled && !transport.OutboundOnly && transport.Advertised.Port == 0 &&
 			!loopbackEndpoint(transport.Bind),
 		publicHint: publicHint,

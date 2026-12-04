@@ -193,7 +193,7 @@ func (s *PeerStore) AddOrUpdateWithSeen(info foundation.NetworkDatabaseRouterInf
 			Raw:         raw,
 			PublishedAt: time.UnixMilli(int64(info.Published)),
 			Family:      contact.family,
-			IsFloodfill: foundation.NetworkDatabaseIsFloodfill(info),
+			IsFloodfill: foundation.NetworkDatabaseIsReachableFloodfill(info),
 			IPv4:        contact.ipv4,
 			IPv6:        contact.ipv6,
 			Ports:       contact.ports,
@@ -263,7 +263,7 @@ func (s *PeerStore) AddOrUpdateWithSeen(info foundation.NetworkDatabaseRouterInf
 		existing.HasSSU2 = contact.ssu2
 		existing.HasVTLS = contact.vtls
 		existing.HasVQUIC = contact.vquic
-		existing.IsFloodfill = foundation.NetworkDatabaseIsFloodfill(info)
+		existing.IsFloodfill = foundation.NetworkDatabaseIsReachableFloodfill(info)
 		existing.Score = calculateScore(existing)
 		s.indexPeerLocked(existing)
 		if hasGroup, tops := s.topsAnyContentionLocked(existing); hasGroup && !tops {

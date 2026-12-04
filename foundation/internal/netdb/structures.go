@@ -159,11 +159,20 @@ var (
 	optionNetIDKey = []byte("netId")
 )
 
-// IsFloodfill reports the RouterInfo capability defined by I2P: the `caps`
-// option contains the ASCII capability letter `f`.
+// IsFloodfill reports the raw RouterInfo capability bit defined by I2P: the
+// `caps` option contains the ASCII capability letter `f`.
 func IsFloodfill(r RouterInfo) bool {
 	value, ok, err := r.Options.LookupCanonical(optionCapsKey)
 	return err == nil && ok && bytes.IndexByte(value, 'f') >= 0
+}
+
+// IsReachableFloodfill reports whether the RouterInfo advertises floodfill
+// capability (`f` in the `caps` option) without also advertising unreachable
+// (`U`). NetDB admission and reseed selection use this predicate so firewalled
+// `fU` peers are not admitted into the floodfill routing table.
+func IsReachableFloodfill(r RouterInfo) bool {
+	value, ok, err := r.Options.LookupCanonical(optionCapsKey)
+	return err == nil && ok && bytes.IndexByte(value, 'f') >= 0 && bytes.IndexByte(value, 'U') < 0
 }
 
 // Verify validates the RouterInfo signature with its RouterIdentity key.

@@ -225,7 +225,7 @@ func (s *RouterInfoStore) loadLocked(data []byte, nowMillis uint64) (RouterInfoL
 			published: info.Published,
 			seenAt:    seenAt,
 			inspected: inspectRouterInfo(info),
-			floodfill: foundation.NetworkDatabaseIsFloodfill(info),
+			floodfill: foundation.NetworkDatabaseIsReachableFloodfill(info),
 			valid:     true,
 		}
 	}

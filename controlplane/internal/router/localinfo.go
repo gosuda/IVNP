@@ -417,6 +417,18 @@ func (l *LocalRouterInfo) UpdateTransportEndpointsAndPublish(ctx context.Context
 // introducer options (ih*, itag*, iexp*) currently installed on the router,
 // signs a fresh RouterInfo, and admits it into NetDB under one l.mu hold.
 func (l *LocalRouterInfo) ReplaceAddressesPreservingIntroducersAndPublish(ctx context.Context, addresses []PublishedAddress, reachability Reachability) error {
+	return l.replaceAddressesPreservingIntroducersAndPublish(ctx, addresses, reachability, true)
+}
+
+// ReplaceAddressesPreservingStateAndPublish atomically replaces the published
+// address set while preserving active SSU/SSU2 introducer options and the
+// current reachability state (such as an SSU2 Peer Test verdict) under one
+// l.mu hold.
+func (l *LocalRouterInfo) ReplaceAddressesPreservingStateAndPublish(ctx context.Context, addresses []PublishedAddress) error {
+	return l.replaceAddressesPreservingIntroducersAndPublish(ctx, addresses, ReachabilityUnknown, false)
+}
+
+func (l *LocalRouterInfo) replaceAddressesPreservingIntroducersAndPublish(ctx context.Context, addresses []PublishedAddress, reachability Reachability, setReachability bool) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -456,7 +468,11 @@ func (l *LocalRouterInfo) ReplaceAddressesPreservingIntroducersAndPublish(ctx co
 			cloned[index].Options = filtered
 		}
 	}
-	contacts, err := l.contactsLocked(cloned, reachability)
+	nextReachability := l.reachability
+	if setReachability {
+		nextReachability = reachability
+	}
+	contacts, err := l.contactsLocked(cloned, nextReachability)
 	if err != nil {
 		return err
 	}
@@ -466,7 +482,7 @@ func (l *LocalRouterInfo) ReplaceAddressesPreservingIntroducersAndPublish(ctx co
 		return err
 	}
 	l.addresses = cloned
-	l.reachability = reachability
+	l.reachability = nextReachability
 	if err = ctx.Err(); err != nil {
 		return err
 	}
@@ -562,7 +578,7 @@ func localRouterCapabilities(base []foundation.MappingEntry, reachability Reacha
 	if noTransit {
 		capabilities = append(capabilities, 'H')
 	}
-	if floodfill {
+	if floodfill && reachability == ReachabilityReachable {
 		capabilities = append(capabilities, 'f')
 	}
 	if reachability == ReachabilityFirewalled {

@@ -1111,3 +1111,236 @@ func TestUPnPRenewalRefreshesExternalPublicIP(t *testing.T) {
 		t.Fatalf("renewed UPnP public = %s, want 203.0.113.88", renewed.public)
 	}
 }
+
+func TestValidPublicIPv4RejectsCGNATAndThisNetwork(t *testing.T) {
+	cases := []struct {
+		addr string
+		want bool
+	}{
+		{addr: "198.51.100.20", want: true},
+		{addr: "100.63.255.254", want: true},
+		{addr: "100.128.0.1", want: true},
+		{addr: "::ffff:198.51.100.20", want: true},
+		{addr: "100.64.0.1", want: false},
+		{addr: "100.100.50.10", want: false},
+		{addr: "100.127.255.254", want: false},
+		{addr: "::ffff:100.64.0.1", want: false},
+		{addr: "0.0.0.0", want: false},
+		{addr: "0.1.2.3", want: false},
+		{addr: "10.0.0.1", want: false},
+		{addr: "192.168.1.1", want: false},
+		{addr: "127.0.0.1", want: false},
+		{addr: "169.254.169.254", want: false},
+		{addr: "fe80::1%eth0", want: false},
+		{addr: "2001:db8::1", want: false},
+	}
+	for _, tc := range cases {
+		addr := netip.MustParseAddr(tc.addr)
+		if got := validPublicIPv4(addr); got != tc.want {
+			t.Errorf("validPublicIPv4(%q) = %t, want %t", tc.addr, got, tc.want)
+		}
+	}
+	if validPublicIPv4(netip.Addr{}) {
+		t.Error("validPublicIPv4(invalid) = true, want false")
+	}
+}
+
+func TestAutoNATRejectsCGNATExternalAddressAndStaysFirewalled(t *testing.T) {
+	local := newNATMappingTestLocal(t)
+	base := staticAddressPublisher{
+		{Transport: "NTCP2", Options: []router.MappingOption{{Key: "caps", Value: "4"}, {Key: "v", Value: "2"}}},
+	}
+	publisher := newNATMappingPublisher(
+		base,
+		autoTransportConfig{enabled: true, automatic: true},
+		autoTransportConfig{},
+		netip.MustParseAddrPort("10.2.0.1:5351"),
+		"",
+		local,
+		discardNATLogger(),
+	).(*natMappingPublisher)
+	t.Cleanup(func() { _ = publisher.Close() })
+
+	// Both NAT-PMP and UPnP return an RFC 6598 CGNAT WAN address.
+	natClient := &fakeNATPMPClient{
+		gateway:  netip.MustParseAddr("10.2.0.1"),
+		public:   netip.MustParseAddr("100.64.12.34"),
+		external: 42832,
+		lifetime: time.Minute,
+	}
+	location, _ := url.Parse("http://192.168.1.1/igd.xml")
+	control, _ := url.Parse("http://192.168.1.1/control")
+	upnpClient := &fakeUPnPClient{
+		responses: []upnp.DiscoveryResponse{{Location: location}},
+		gateway:   upnp.Gateway{ControlURL: control, ServiceType: "urn:schemas-upnp-org:service:WANIPConnection:2"},
+		public:    netip.MustParseAddr("100.100.0.1"),
+	}
+	publisher.prefixes = func() ([]netip.Prefix, error) {
+		return []netip.Prefix{netip.MustParsePrefix("10.2.0.2/32")}, nil
+	}
+	publisher.route = func(context.Context, string, uint16) (netip.Addr, error) {
+		return netip.MustParseAddr("10.2.0.2"), nil
+	}
+	publisher.newNATPMP = func(netip.AddrPort) natPMPClient { return natClient }
+	publisher.upnp = upnpClient
+
+	listener, err := newSimSocketRuntime(t).ListenStream(t.Context(), dataplane.RouterEndpoint{Network: "tcp4", Address: "0.0.0.0:0"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+
+	addresses, err := publisher.AddressesForSockets(t.Context(), listener, nil)
+	if err != nil {
+		t.Fatalf("AddressesForSockets: %v", err)
+	}
+	options := addressOptions(addresses[0])
+	if options["host"] != "" || options["port"] != "" {
+		t.Fatalf("CGNAT external IP was published into RouterInfo: %#v", options)
+	}
+	if got := local.Reachability(); got != router.ReachabilityFirewalled {
+		t.Fatalf("Reachability after CGNAT rejection = %v, want ReachabilityFirewalled", got)
+	}
+	if upnpClient.addCalls != 0 {
+		t.Fatalf("UPnP AddPortMapping calls = %d, want 0 for CGNAT external IP", upnpClient.addCalls)
+	}
+}
+
+func TestAutoNATWithSSU2DefersReachabilityToPeerTestAndPreservesVerdict(t *testing.T) {
+	ctx := t.Context()
+	identity, err := foundation.GenerateLocalRouterAddress()
+	if err != nil {
+		t.Fatal(err)
+	}
+	local, err := router.NewLocalRouterInfo(router.LocalRouterInfoConfig{
+		NetworkID:     105,
+		Local:         identity,
+		RouterVersion: "nat-reachability-test",
+		Floodfill:     true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(local.ReleaseSensitive)
+	base := staticAddressPublisher{
+		{Transport: "NTCP2", Options: []router.MappingOption{{Key: "caps", Value: "4"}, {Key: "v", Value: "2"}}},
+		{Transport: "SSU2", Options: []router.MappingOption{{Key: "caps", Value: "4"}, {Key: "v", Value: "2"}}},
+	}
+	if err := local.ReplaceAddresses(base); err != nil {
+		t.Fatal(err)
+	}
+	if err := local.Publish(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	publisher := newNATMappingPublisher(
+		base,
+		autoTransportConfig{enabled: true, automatic: true},
+		autoTransportConfig{enabled: true, automatic: true},
+		netip.MustParseAddrPort("10.2.0.1:5351"),
+		"",
+		local,
+		discardNATLogger(),
+	).(*natMappingPublisher)
+	t.Cleanup(func() { _ = publisher.Close() })
+
+	client := &fakeNATPMPClient{
+		gateway:  netip.MustParseAddr("10.2.0.1"),
+		public:   netip.MustParseAddr("198.51.100.44"),
+		external: 44444,
+		lifetime: time.Minute,
+	}
+	publisher.prefixes = func() ([]netip.Prefix, error) {
+		return []netip.Prefix{netip.MustParsePrefix("10.2.0.2/32")}, nil
+	}
+	publisher.route = func(context.Context, string, uint16) (netip.Addr, error) {
+		return netip.MustParseAddr("10.2.0.2"), nil
+	}
+	publisher.newNATPMP = func(netip.AddrPort) natPMPClient { return client }
+
+	sim := newSimSocketRuntime(t)
+	listener, err := sim.ListenStream(ctx, dataplane.RouterEndpoint{Network: "tcp4", Address: "0.0.0.0:0"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	packetConn, err := sim.ListenUDP(ctx, dataplane.RouterEndpoint{Network: "udp4", Address: "0.0.0.0:0"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer packetConn.Close()
+
+	// 1. Initial AutoNAT mapping with SSU2 enabled publishes host:port without
+	// optimistically asserting ReachabilityReachable before SSU2 Peer Test runs.
+	addresses, err := publisher.AddressesForSockets(ctx, listener, packetConn)
+	if err != nil {
+		t.Fatalf("AddressesForSockets: %v", err)
+	}
+	if err := local.ReplaceAddresses(addresses); err != nil {
+		t.Fatal(err)
+	}
+	if err := local.Publish(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := local.Reachability(); got != router.ReachabilityUnknown {
+		t.Fatalf("initial AutoNAT Reachability with SSU2 enabled = %v, want ReachabilityUnknown", got)
+	}
+	if foundation.NetworkDatabaseIsFloodfill(local.Snapshot()) {
+		t.Fatal("unverified AutoNAT router advertised floodfill capability before Peer Test")
+	}
+
+	// 2. SSU2 Peer Test reports Firewalled; a later NAT publish (e.g. renewal or
+	// another transport mapping) MUST preserve ReachabilityFirewalled and keep
+	// floodfill suppressed.
+	if err := router.PublishPeerTestResult(ctx, local, dataplane.RouterPeerTestResult{
+		Outcome: dataplane.RouterPeerTestFirewalled,
+	}); err != nil {
+		t.Fatalf("PublishPeerTestResult(Firewalled): %v", err)
+	}
+	if got := local.Reachability(); got != router.ReachabilityFirewalled {
+		t.Fatalf("Reachability after Peer Test Firewalled = %v, want ReachabilityFirewalled", got)
+	}
+	publisher.setActive(ctx, &activeNATMapping{
+		spec:         natMappingSpec{addressIndex: 0, transport: "NTCP2"},
+		public:       netip.MustParseAddr("198.51.100.45"),
+		externalPort: 44445,
+	})
+	if got := local.Reachability(); got != router.ReachabilityFirewalled {
+		t.Fatalf("Reachability after subsequent NAT publish = %v, want ReachabilityFirewalled (clobbered)", got)
+	}
+	if foundation.NetworkDatabaseIsFloodfill(local.Snapshot()) {
+		t.Fatal("firewalled AutoNAT router advertised floodfill after NAT refresh")
+	}
+
+	// 3. SSU2 Peer Test reports OK; reachability becomes Reachable (and advertises
+	// floodfill), and a later NAT publish preserves ReachabilityReachable.
+	if err := router.PublishPeerTestResult(ctx, local, dataplane.RouterPeerTestResult{
+		Outcome: dataplane.RouterPeerTestOK,
+	}); err != nil {
+		t.Fatalf("PublishPeerTestResult(OK): %v", err)
+	}
+	if got := local.Reachability(); got != router.ReachabilityReachable {
+		t.Fatalf("Reachability after Peer Test OK = %v, want ReachabilityReachable", got)
+	}
+	if !foundation.NetworkDatabaseIsFloodfill(local.Snapshot()) {
+		t.Fatal("verified reachable floodfill router did not advertise floodfill")
+	}
+	publisher.publish(ctx)
+	if got := local.Reachability(); got != router.ReachabilityReachable {
+		t.Fatalf("Reachability after NAT publish following Peer Test OK = %v, want ReachabilityReachable", got)
+	}
+
+	// 4. Clearing all active AutoNAT mappings transitions to Firewalled and drops floodfill.
+	publisher.mu.Lock()
+	ntcpActive := publisher.active[0]
+	ssuActive := publisher.active[1]
+	publisher.mu.Unlock()
+	publisher.clearActive(ctx, 0, ntcpActive)
+	publisher.clearActive(ctx, 1, ssuActive)
+	if got := local.Reachability(); got != router.ReachabilityFirewalled {
+		t.Fatalf("Reachability after clearing all mappings = %v, want ReachabilityFirewalled", got)
+	}
+	if foundation.NetworkDatabaseIsFloodfill(local.Snapshot()) {
+		t.Fatal("router with zero active mappings still advertised floodfill")
+	}
+}
