@@ -1043,14 +1043,23 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 	if err != nil {
 		return nil, err
 	}
-	if err := ensureVeilBundleKeys(&bundle, cfg); err != nil {
-		return nil, err
-	}
 	defer func() {
 		if !keepBundle {
 			localInfo.ReleaseSensitive()
 		}
 	}()
+	if (cfg.VTLS.Enabled || cfg.VQUIC.Enabled) && !cfg.Network.VeilAllowed() {
+		return nil, state.ConfigurationErrInvalidOperating
+	}
+	veilKeysAdded, err := ensureVeilBundleKeys(&bundle, cfg)
+	if err != nil {
+		return nil, err
+	}
+	if veilKeysAdded {
+		if saveErr := store.Save(bundle); saveErr != nil {
+			return nil, saveErr
+		}
+	}
 	var ntcp dataplane.RouterTransportManager
 	var ssu dataplane.RouterTransportManager
 	var ssuConcrete *dataplane.RouterSSU2Manager
@@ -2966,7 +2975,6 @@ func (d *Controller) teardown() error {
 		d.mu.Lock()
 		d.stateMu.Lock()
 		if d.store != nil {
-			result = errors.Join(result, d.store.Save(d.bundle))
 			result = errors.Join(result, d.store.Close())
 			d.store = nil
 		}
@@ -4258,22 +4266,61 @@ func destinationPrivate(destination *foundation.LocalDestination) ([]byte, error
 	return private[:n], nil
 }
 
-func ensureVeilBundleKeys(bundle *state.SecureStateBundle, cfg state.ConfigurationOperating) error {
-	if cfg.VTLS.Enabled && len(bundle.VTLSStaticPrivate) != 32 {
+func ensureVeilBundleKeys(bundle *state.SecureStateBundle, cfg state.ConfigurationOperating) (bool, error) {
+	if !cfg.VTLS.Enabled && !cfg.VQUIC.Enabled {
+		return false, nil
+	}
+	var newVTLS, newVQUIC []byte
+	vtlsSID := bundle.VTLSShortID
+	vquicSID := bundle.VQUICShortID
+	needVTLS := len(bundle.VTLSStaticPrivate) != 32
+	needVQUIC := len(bundle.VQUICStaticPrivate) != 32
+	if !needVTLS && !needVQUIC {
+		return false, nil
+	}
+	ok := false
+	defer func() {
+		if !ok {
+			clear(newVTLS)
+			clear(newVQUIC)
+		}
+	}()
+	if needVTLS {
 		key, err := ecdh.X25519().GenerateKey(cryptorand.Reader)
 		if err != nil {
-			return err
+			return false, err
 		}
-		bundle.VTLSStaticPrivate = append([]byte(nil), key.Bytes()...)
+		newVTLS = key.Bytes()
+		if vtlsSID == ([dataplane.VeilShortIDSize]byte{}) {
+			if _, err := io.ReadFull(cryptorand.Reader, vtlsSID[:]); err != nil {
+				return false, err
+			}
+		}
 	}
-	if cfg.VQUIC.Enabled && len(bundle.VQUICStaticPrivate) != 32 {
+	if needVQUIC {
 		key, err := ecdh.X25519().GenerateKey(cryptorand.Reader)
 		if err != nil {
-			return err
+			return false, err
 		}
-		bundle.VQUICStaticPrivate = append([]byte(nil), key.Bytes()...)
+		newVQUIC = key.Bytes()
+		if vquicSID == ([dataplane.VeilShortIDSize]byte{}) {
+			if _, err := io.ReadFull(cryptorand.Reader, vquicSID[:]); err != nil {
+				return false, err
+			}
+		}
 	}
-	return nil
+	if needVTLS {
+		clear(bundle.VTLSStaticPrivate)
+		bundle.VTLSStaticPrivate = newVTLS
+		bundle.VTLSShortID = vtlsSID
+	}
+	if needVQUIC {
+		clear(bundle.VQUICStaticPrivate)
+		bundle.VQUICStaticPrivate = newVQUIC
+		bundle.VQUICShortID = vquicSID
+	}
+	ok = true
+	return true, nil
 }
 
 func resolveVeilCredentials(bundlePriv []byte, bundleSID [dataplane.VeilShortIDSize]byte, configuredSID string) ([]byte, [dataplane.VeilShortIDSize]byte, error) {
