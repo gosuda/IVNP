@@ -323,6 +323,8 @@ const (
 	promTransportVTLSHandshakeX25519MLKEM768
 	promTransportVQUICHandshakeX25519
 	promTransportVQUICHandshakeX25519MLKEM768
+	promTransportVQUICNATMappingKind
+	promTransportVQUICObservedAddrRecorded
 	promTransportRaceAttempts
 	promTransportSSU2RaceWins
 	promTransportNTCP2RaceWins
@@ -454,6 +456,8 @@ var prometheusMetricDefs = [promMetricCount]prometheusMetricDef{
 	promTransportVTLSHandshakeX25519MLKEM768:  {"ivnp_transport_vtls_handshake_x25519mlkem768_total", "VTLS handshakes negotiated with X25519MLKEM768.", "counter"},
 	promTransportVQUICHandshakeX25519:         {"ivnp_transport_vquic_handshake_x25519_total", "VQUIC handshakes negotiated with X25519.", "counter"},
 	promTransportVQUICHandshakeX25519MLKEM768: {"ivnp_transport_vquic_handshake_x25519mlkem768_total", "VQUIC handshakes negotiated with X25519MLKEM768.", "counter"},
+	promTransportVQUICNATMappingKind:          {"ivnp_vquic_nat_mapping_kind", "Passive VQUIC NAT mapping classification (0=unknown, 1=eim, 2=incompatible).", "gauge"},
+	promTransportVQUICObservedAddrRecorded:    {"ivnp_vquic_observed_addr_recorded_total", "Valid VQUIC FrameObservedAddr observations recorded.", "counter"},
 	promTransportRaceAttempts:                 {"ivnp_transport_race_attempts_total", "Concurrent direct NTCP2 and SSU2 dial races.", "counter"},
 	promTransportSSU2RaceWins:                 {"ivnp_transport_ssu2_race_wins_total", "Dial races retained as SSU2.", "counter"},
 	promTransportNTCP2RaceWins:                {"ivnp_transport_ntcp2_race_wins_total", "Dial races retained as NTCP2.", "counter"},
@@ -594,6 +598,8 @@ func appendPrometheusText(output []byte, snapshot Snapshot) []byte {
 		promTransportVTLSHandshakeX25519MLKEM768:  snapshot.Transport.VTLSHandshakeX25519MLKEM768,
 		promTransportVQUICHandshakeX25519:         snapshot.Transport.VQUICHandshakeX25519,
 		promTransportVQUICHandshakeX25519MLKEM768: snapshot.Transport.VQUICHandshakeX25519MLKEM768,
+		promTransportVQUICNATMappingKind:          snapshot.Transport.VQUICNATMappingKind,
+		promTransportVQUICObservedAddrRecorded:    snapshot.Transport.VQUICObservedAddrRecorded,
 		promTransportRaceAttempts:                 snapshot.Transport.RaceAttempts,
 		promTransportSSU2RaceWins:                 snapshot.Transport.SSU2RaceWins,
 		promTransportNTCP2RaceWins:                snapshot.Transport.NTCP2RaceWins,

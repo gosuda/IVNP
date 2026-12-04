@@ -3,6 +3,7 @@ package vquic
 import (
 	"encoding/binary"
 	"math"
+	"net/netip"
 )
 
 const (
@@ -13,7 +14,12 @@ const (
 	FrameI2NPSingle      uint8 = 0x08 // Compact unfragmented I2NP: 0x08 || Len(varint) || Data
 	FrameI2NPFrag        uint8 = 0x09 // Fragmented I2NP: 0x09 || MsgID(4B) || TotalLen(2B) || Offset(2B) || ChunkLen(2B) || Data
 	FrameRouterInfo      uint8 = 0x0a // Signed RouterInfo: 0x0a || Len(2B) || Data
+	FrameObservedAddr    uint8 = 0x0b // Observed client endpoint: 0x0b || Family(1B:4|6) || Addr(4|16B) || Port(2B) || Flags(1B)
 	FrameConnectionClose uint8 = 0x1c
+
+	// ObservedAddrFlagPeerTestHelper advertises that the sender is a transit-enabled
+	// non-outbound-only router willing to assist with 3-party VQUIC Peer Tests.
+	ObservedAddrFlagPeerTestHelper uint8 = 1 << 0
 
 	defaultPNLenBytes = 2
 	maxACKRanges      = 32
@@ -496,15 +502,18 @@ type I2NPChunk struct {
 // ParsedFrames holds decoded 1-RTT frames from one decrypted VQUIC packet.
 // Inline scratch arrays eliminate heap allocations when reused via ParseFramesInto.
 type ParsedFrames struct {
-	HasACK         bool
-	ACKLargest     uint64
-	ACKDelayMicros uint64
-	ACKRanges      []ACKRange // descending [Start, End] inclusive ranges
-	HasPing        bool
-	HasClose       bool
-	RouterInfos    [][]byte
-	I2NPSingles    [][]byte
-	I2NPChunks     []I2NPChunk
+	HasACK            bool
+	ACKLargest        uint64
+	ACKDelayMicros    uint64
+	ACKRanges         []ACKRange // descending [Start, End] inclusive ranges
+	HasPing           bool
+	HasClose          bool
+	HasObservedAddr   bool
+	ObservedAddr      netip.AddrPort
+	ObservedAddrFlags uint8
+	RouterInfos       [][]byte
+	I2NPSingles       [][]byte
+	I2NPChunks        []I2NPChunk
 
 	ackRangeBuf [16]ACKRange
 	singleBuf   [8][]byte
@@ -520,6 +529,9 @@ func (p *ParsedFrames) Reset() {
 	p.ACKRanges = p.ackRangeBuf[:0]
 	p.HasPing = false
 	p.HasClose = false
+	p.HasObservedAddr = false
+	p.ObservedAddr = netip.AddrPort{}
+	p.ObservedAddrFlags = 0
 	p.RouterInfos = p.riBuf[:0]
 	p.I2NPSingles = p.singleBuf[:0]
 	p.I2NPChunks = p.chunkBuf[:0]
@@ -649,6 +661,54 @@ func AppendRouterInfoFrame(dst, routerInfo []byte) []byte {
 	return append(dst, routerInfo...)
 }
 
+// ValidObservedAddr reports whether addr can be encoded in FrameObservedAddr.
+func ValidObservedAddr(addr netip.AddrPort) bool {
+	if !addr.IsValid() || addr.Port() == 0 {
+		return false
+	}
+	rawIP := addr.Addr()
+	if !rawIP.IsValid() || rawIP.Zone() != "" {
+		return false
+	}
+	ip := rawIP.Unmap()
+	if ip.IsUnspecified() || ip.IsMulticast() {
+		return false
+	}
+	return ip.Is4() || ip.Is6()
+}
+
+// ObservedAddrFrameLen returns the encoded byte length of FrameObservedAddr for
+// addr (9 for IPv4, 21 for IPv6, or 0 if addr is not encodable).
+func ObservedAddrFrameLen(addr netip.AddrPort) int {
+	if !ValidObservedAddr(addr) {
+		return 0
+	}
+	if addr.Addr().Unmap().Is4() {
+		return 1 + 1 + 4 + 2 + 1
+	}
+	return 1 + 1 + 16 + 2 + 1
+}
+
+// AppendObservedAddrFrame appends a FrameObservedAddr (0x0b) frame when addr is valid.
+func AppendObservedAddrFrame(dst []byte, addr netip.AddrPort, flags uint8) []byte {
+	if !ValidObservedAddr(addr) {
+		return dst
+	}
+	ip := addr.Addr().Unmap()
+	dst = append(dst, FrameObservedAddr)
+	if ip.Is4() {
+		a4 := ip.As4()
+		dst = append(dst, 4)
+		dst = append(dst, a4[:]...)
+	} else {
+		a16 := ip.As16()
+		dst = append(dst, 6)
+		dst = append(dst, a16[:]...)
+	}
+	dst = binary.BigEndian.AppendUint16(dst, addr.Port())
+	return append(dst, flags)
+}
+
 // AppendCloseFrame appends a graceful ConnectionClose frame.
 func AppendCloseFrame(dst []byte) []byte {
 	return append(dst, FrameConnectionClose, 0x00)
@@ -718,6 +778,18 @@ func ParseFramesInto(payload []byte, out *ParsedFrames, copyData bool) error {
 			}
 			out.RouterInfos = append(out.RouterInfos, ri)
 			payload = payload[2+riLen:]
+		case FrameObservedAddr:
+			if out.HasObservedAddr {
+				return ErrMalformedPacket
+			}
+			addr, flags, n, err := parseObservedAddrBody(payload)
+			if err != nil {
+				return err
+			}
+			out.HasObservedAddr = true
+			out.ObservedAddr = addr
+			out.ObservedAddrFlags = flags
+			payload = payload[n:]
 		case FrameConnectionClose:
 			out.HasClose = true
 			return nil
@@ -798,4 +870,37 @@ func parseI2NPFragBody(src []byte, copyData bool) (I2NPChunk, int, error) {
 		Offset:   offset,
 		Data:     data,
 	}, 10 + chunkLen, nil
+}
+
+func parseObservedAddrBody(src []byte) (netip.AddrPort, uint8, int, error) {
+	if len(src) < 1 {
+		return netip.AddrPort{}, 0, 0, ErrMalformedPacket
+	}
+	var ip netip.Addr
+	var consumed int
+	switch src[0] {
+	case 4:
+		if len(src) < 1+4+2+1 {
+			return netip.AddrPort{}, 0, 0, ErrMalformedPacket
+		}
+		ip = netip.AddrFrom4([4]byte(src[1:5]))
+		consumed = 1 + 4 + 2 + 1
+	case 6:
+		if len(src) < 1+16+2+1 {
+			return netip.AddrPort{}, 0, 0, ErrMalformedPacket
+		}
+		ip = netip.AddrFrom16([16]byte(src[1:17]))
+		if ip.Is4In6() {
+			return netip.AddrPort{}, 0, 0, ErrMalformedPacket
+		}
+		consumed = 1 + 16 + 2 + 1
+	default:
+		return netip.AddrPort{}, 0, 0, ErrMalformedPacket
+	}
+	port := binary.BigEndian.Uint16(src[consumed-3 : consumed-1])
+	flags := src[consumed-1]
+	if port == 0 || ip.IsUnspecified() || ip.IsMulticast() {
+		return netip.AddrPort{}, 0, 0, ErrMalformedPacket
+	}
+	return netip.AddrPortFrom(ip, port), flags, consumed, nil
 }

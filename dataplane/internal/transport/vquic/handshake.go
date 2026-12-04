@@ -44,6 +44,12 @@ type ClientConfig struct {
 	DisableHybridPQ bool
 	// KeyShareMLKEM768 optionally overrides the 1184-byte ML-KEM-768 encapsulation key.
 	KeyShareMLKEM768 []byte
+	// RequestObservedAddr sets veil.AuthFlagVQUICNAT so v0.13+ servers include
+	// FrameObservedAddr in their encrypted 1-RTT handshake reply.
+	RequestObservedAddr bool
+	// OfferPeerTestHelper sets veil.AuthFlagVQUICPeerTestHelper advertising that
+	// this client is a transit-enabled non-outbound-only Peer Test helper.
+	OfferPeerTestHelper bool
 }
 
 // ServerConfig configures the responder side of a VQUIC QUIC v1 handshake.
@@ -122,18 +128,20 @@ func (c *ClientHandshakeState) LocalSCIDBytes() []byte {
 
 // ServerHandshakeState tracks one in-flight VQUIC server handshake.
 type ServerHandshakeState struct {
-	SNI             string
-	ClientHS        *PacketCipher
-	Client1RTT      *PacketCipher
-	Server1RTT      *PacketCipher
-	localRouterInfo []byte
-	ClientDCID      [ConnIDLen]byte
-	ClientSCID      [ConnIDLen]byte
-	ServerSCID      [ConnIDLen]byte
-	clientHSSecret  [32]byte
-	serverFinHash   [32]byte
-	NegotiatedGroup uint16
-	ClientSCIDLen   uint8
+	SNI                          string
+	ClientHS                     *PacketCipher
+	Client1RTT                   *PacketCipher
+	Server1RTT                   *PacketCipher
+	localRouterInfo              []byte
+	ClientDCID                   [ConnIDLen]byte
+	ClientSCID                   [ConnIDLen]byte
+	ServerSCID                   [ConnIDLen]byte
+	clientHSSecret               [32]byte
+	serverFinHash                [32]byte
+	NegotiatedGroup              uint16
+	ClientSCIDLen                uint8
+	ClientSupportsNATControl     bool
+	ClientSupportsPeerTestHelper bool
 }
 
 // Wipe clears sensitive handshake keys.
@@ -325,6 +333,12 @@ func BuildClientInitial(cfg ClientConfig) (*ClientHandshakeState, [][]byte, erro
 		}
 		authFlags |= veil.AuthFlagHybridMLKEM768
 		offerHybridPQ = true
+	}
+	if cfg.RequestObservedAddr {
+		authFlags |= veil.AuthFlagVQUICNAT
+	}
+	if cfg.OfferPeerTestHelper {
+		authFlags |= veil.AuthFlagVQUICPeerTestHelper
 	}
 
 	claims := veil.AuthClaims{
@@ -743,18 +757,20 @@ func buildServerFlight(
 	copy(dcidArr[:], clientDCID)
 	copy(clientSCIDArr[:], clientSCID)
 	state := &ServerHandshakeState{
-		ClientDCID:      dcidArr,
-		ClientSCID:      clientSCIDArr,
-		ClientSCIDLen:   uint8(len(clientSCID)),
-		ServerSCID:      serverSCID,
-		SNI:             parsedCH.SNI,
-		ClientHS:        clientHSCipher,
-		Client1RTT:      client1RTT,
-		Server1RTT:      server1RTT,
-		clientHSSecret:  clientHS,
-		serverFinHash:   serverFinHash,
-		localRouterInfo: append([]byte(nil), localRI...),
-		NegotiatedGroup: negotiatedGroup,
+		ClientDCID:                   dcidArr,
+		ClientSCID:                   clientSCIDArr,
+		ClientSCIDLen:                uint8(len(clientSCID)),
+		ServerSCID:                   serverSCID,
+		SNI:                          parsedCH.SNI,
+		ClientHS:                     clientHSCipher,
+		Client1RTT:                   client1RTT,
+		Server1RTT:                   server1RTT,
+		clientHSSecret:               clientHS,
+		serverFinHash:                serverFinHash,
+		localRouterInfo:              append([]byte(nil), localRI...),
+		NegotiatedGroup:              negotiatedGroup,
+		ClientSupportsNATControl:     claims.Flags&veil.AuthFlagVQUICNAT != 0,
+		ClientSupportsPeerTestHelper: claims.Flags&veil.AuthFlagVQUICNAT != 0 && claims.Flags&veil.AuthFlagVQUICPeerTestHelper != 0,
 	}
 	return state, flight, parsedCH.SNI, nil
 }
@@ -1127,6 +1143,14 @@ func (c *ClientHandshakeState) tryCompletePair(cand vquicCandidateInitial, hsDat
 // ProcessClientFinished verifies the client's Handshake(Finished) + 1-RTT(RouterInfo)
 // datagram and produces the server's 1-RTT(RouterInfo + ACK) response packet.
 func (s *ServerHandshakeState) ProcessClientFinished(datagram []byte) (server1RTTReply, clientRouterInfo []byte, err error) {
+	return s.ProcessClientFinishedWithRemote(datagram, netip.AddrPort{}, false)
+}
+
+// ProcessClientFinishedWithRemote verifies the client's Handshake(Finished) +
+// 1-RTT(RouterInfo) datagram and produces the server's 1-RTT reply. When the
+// client negotiated veil.AuthFlagVQUICNAT and observedRemote is valid, the reply
+// includes FrameObservedAddr (unless doing so would exceed the wire MTU budget).
+func (s *ServerHandshakeState) ProcessClientFinishedWithRemote(datagram []byte, observedRemote netip.AddrPort, peerTestHelper bool) (server1RTTReply, clientRouterInfo []byte, err error) {
 	if s == nil || s.ClientHS == nil || s.Client1RTT == nil || s.Server1RTT == nil {
 		return nil, nil, ErrHandshake
 	}
@@ -1162,6 +1186,16 @@ func (s *ServerHandshakeState) ProcessClientFinished(datagram []byte) (server1RT
 	}
 	replyPayload := AppendACKSingle(nil, pn, 0)
 	replyPayload = AppendRouterInfoFrame(replyPayload, s.localRouterInfo)
+	if s.ClientSupportsNATControl && ValidObservedAddr(observedRemote) {
+		obsLen := ObservedAddrFrameLen(observedRemote)
+		if obsLen > 0 && len(replyPayload)+obsLen <= maxServerFlightDatagramBytes-32 {
+			var obsFlags uint8
+			if peerTestHelper {
+				obsFlags |= ObservedAddrFlagPeerTestHelper
+			}
+			replyPayload = AppendObservedAddrFrame(replyPayload, observedRemote, obsFlags)
+		}
+	}
 	replyPkt, err := BuildShortHeaderPacketSliceTo(nil, s.ClientSCID[:s.ClientSCIDLen], 0, defaultPNLenBytes, false, replyPayload, s.Server1RTT)
 	if err != nil {
 		return nil, nil, err

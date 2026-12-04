@@ -1694,12 +1694,12 @@ func TestVQUICAwaitServerReplyEdgeCases(t *testing.T) {
 
 		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 		defer cancel()
-		pn, gotRI, err := mgr.awaitServerReply(ctx, remote, []byte{0xe1, 0, 0, 0, 1}, ch, 0, clientRecv)
+		reply, err := mgr.awaitServerReply(ctx, remote, []byte{0xe1, 0, 0, 0, 1}, ch, 0, clientRecv)
 		if err != nil {
 			t.Fatalf("awaitServerReply: %v", err)
 		}
-		if pn != 0 || !bytes.Equal(gotRI, wantRI) {
-			t.Fatalf("awaitServerReply = (pn=%d ri=%q), want (0, %q)", pn, gotRI, wantRI)
+		if reply.pn != 0 || !bytes.Equal(reply.routerInfo, wantRI) {
+			t.Fatalf("awaitServerReply = (pn=%d ri=%q), want (0, %q)", reply.pn, reply.routerInfo, wantRI)
 		}
 	})
 
@@ -1707,7 +1707,7 @@ func TestVQUICAwaitServerReplyEdgeCases(t *testing.T) {
 		ch := make(chan []byte, 4)
 		ctx, cancel := context.WithCancel(t.Context())
 		cancel()
-		if _, _, err := mgr.awaitServerReply(ctx, remote, []byte{0xe1, 0, 0, 0, 1}, ch, 0, clientRecv); !errors.Is(err, context.Canceled) {
+		if _, err := mgr.awaitServerReply(ctx, remote, []byte{0xe1, 0, 0, 0, 1}, ch, 0, clientRecv); !errors.Is(err, context.Canceled) {
 			t.Fatalf("awaitServerReply(canceled) = %v, want context.Canceled", err)
 		}
 	})
@@ -1729,7 +1729,7 @@ func TestVQUICAwaitServerReplyEdgeCases(t *testing.T) {
 		}()
 		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 		defer cancel()
-		if _, _, err := mgr.awaitServerReply(ctx, remote, []byte{0xe1, 0, 0, 0, 1}, ch, 0, clientRecv); !errors.Is(err, ErrVQUICPeer) {
+		if _, err := mgr.awaitServerReply(ctx, remote, []byte{0xe1, 0, 0, 0, 1}, ch, 0, clientRecv); !errors.Is(err, ErrVQUICPeer) {
 			t.Fatalf("awaitServerReply(flood) = %v, want ErrVQUICPeer", err)
 		}
 	})

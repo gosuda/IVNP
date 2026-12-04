@@ -577,6 +577,7 @@ type Controller struct {
 	// +checklocks:stateMu
 	responders     *netdb.ResponderProfiles
 	transport      dataplane.RouterTransportManager
+	vquic          *dataplane.RouterVQUICManager
 	bootstrapPeers []foundation.Hash
 	warmTokenPeers []foundation.Hash
 	explorer       *netdb.Explorer
@@ -1065,6 +1066,7 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 	var ssuConcrete *dataplane.RouterSSU2Manager
 	var vtlsMgr dataplane.RouterTransportManager
 	var vquicMgr dataplane.RouterTransportManager
+	var vquicConcrete *dataplane.RouterVQUICManager
 	var vtlsPolicy dataplane.VeilSNIServerPolicy
 	var vquicPolicy dataplane.VeilSNIServerPolicy
 	var vtlsKey []byte
@@ -1225,7 +1227,8 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 		vtlsPolicy = vtlsConcrete.EffectiveSNIPolicy()
 	}
 	if cfg.VQUIC.Enabled {
-		vquicConcrete, mgrErr := dataplane.RouterNewVQUICManager(dataplane.RouterVQUICManagerConfig{
+		var mgrErr error
+		vquicConcrete, mgrErr = dataplane.RouterNewVQUICManager(dataplane.RouterVQUICManagerConfig{
 			Peers:                      router.NewTransportPeerSource(database),
 			StaticPrivate:              vquicKey,
 			ShortID:                    vquicSID,
@@ -1243,6 +1246,7 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 			Keepalive:                  cfg.VQUIC.Keepalive,
 			MaxSessions:                cfg.VQUIC.MaxSessions,
 			OutboundOnly:               cfg.VQUIC.OutboundOnly,
+			DisablePeerTestHelper:      !cfg.Router.Transit || cfg.VQUIC.OutboundOnly,
 			PanicReporter:              reporter,
 			Metrics:                    registry,
 			Logger:                     logger,
@@ -1811,6 +1815,7 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 		ssu2TokenCache:         ssu2TokenCache,
 		responders:             responders,
 		transport:              mux,
+		vquic:                  vquicConcrete,
 		bootstrapPeers:         append([]foundation.Hash(nil), bootstrapPeers...),
 		warmTokenPeers:         warmTokenPeers,
 		closeNativeTransports:  closeNativeTransports,
@@ -3299,6 +3304,7 @@ func (d *Controller) NotifyNetworkChange(ctx context.Context, resetConnections b
 	d.mu.Lock()
 	running := d.started && !d.closed
 	transport := d.transport
+	vquic := d.vquic
 	maintainer := d.maintainer
 	health := d.tunnelHealth
 	d.mu.Unlock()
@@ -3312,6 +3318,8 @@ func (d *Controller) NotifyNetworkChange(ctx context.Context, resetConnections b
 		if maintainer != nil {
 			maintainer.ForceReplaceRelayed()
 		}
+	} else if vquic != nil {
+		vquic.ResetNATState()
 	}
 	if health != nil {
 		health.ResetCooldowns()

@@ -96,10 +96,11 @@ func (l *TCPListener) Close() error {
 // no retransmission, so stream tests should prefer Partition/ResetLink over
 // DropRate for fault injection.
 type TCPConn struct {
-	net    *Network
-	local  netip.AddrPort
-	remote netip.AddrPort
-	peer   *TCPConn
+	net      *Network
+	local    netip.AddrPort
+	remote   netip.AddrPort
+	wanLocal netip.AddrPort // non-zero when NAT translated local onto a WAN ephemeral port
+	peer     *TCPConn
 
 	// mu guards receive queue and flow-control counters. Never held while acquiring net.mu.
 	mu sync.Mutex
@@ -194,7 +195,12 @@ func (n *Network) scheduleSYN(h *Host, remote netip.AddrPort, res *dialResult) {
 		n.mu.Unlock()
 		return
 	}
-	link := n.linkLocked(h.addr, remote.Addr())
+	sameLAN := len(n.hostNAT) > 0 && n.hostNAT[h.addr.Unmap()] != nil && n.hostNAT[h.addr.Unmap()] == n.hostNAT[remote.Addr().Unmap()]
+	linkFrom := h.addr
+	if !sameLAN {
+		linkFrom = n.wanAddrLocked(h.addr)
+	}
+	link := n.linkLocked(linkFrom, remote.Addr())
 	if link.down {
 		// The SYN is dropped; retry on a bounded interval until the dialer
 		// cancels, mirroring retransmission.
@@ -203,7 +209,7 @@ func (n *Network) scheduleSYN(h *Host, remote netip.AddrPort, res *dialResult) {
 		return
 	}
 	if link.shouldDrop(ProtoTCP) {
-		n.emitLocked(EventDrop, ProtoTCP, netip.AddrPortFrom(h.addr, 0), remote, 64)
+		n.emitLocked(EventDrop, ProtoTCP, netip.AddrPortFrom(linkFrom, 0), remote, 64)
 		n.scheduleLocked(n.now().Add(synRetry), func() { n.scheduleSYN(h, remote, res) })
 		n.mu.Unlock()
 		return
@@ -224,34 +230,46 @@ func (n *Network) completeSYN(h *Host, remote netip.AddrPort, res *dialResult) {
 	if res.canceled.Load() {
 		return
 	}
-	link := n.linkLocked(h.addr, remote.Addr())
+	sameLAN := len(n.hostNAT) > 0 && n.hostNAT[h.addr.Unmap()] != nil && n.hostNAT[h.addr.Unmap()] == n.hostNAT[remote.Addr().Unmap()]
+	linkFrom := h.addr
+	if !sameLAN {
+		linkFrom = n.wanAddrLocked(h.addr)
+	}
+	link := n.linkLocked(linkFrom, remote.Addr())
 	if link.down {
 		n.scheduleLocked(n.now().Add(synRetry), func() { n.scheduleSYN(h, remote, res) })
 		return
 	}
-	l := n.tcp[remote]
+	targetRemote, fwdOK := n.resolveInboundTCPLocked(h.addr, remote)
+	var l *TCPListener
+	if fwdOK {
+		l = n.tcp[targetRemote]
+	}
 	if l == nil {
-		n.emitLocked(EventRefused, ProtoTCP, netip.AddrPortFrom(h.addr, 0), remote, 0)
+		n.emitLocked(EventRefused, ProtoTCP, netip.AddrPortFrom(linkFrom, 0), remote, 0)
 		res.err = ErrConnRefused
 		close(res.done)
 		return
 	}
 	select {
 	case <-l.closed:
-		n.emitLocked(EventRefused, ProtoTCP, netip.AddrPortFrom(h.addr, 0), remote, 0)
+		n.emitLocked(EventRefused, ProtoTCP, netip.AddrPortFrom(linkFrom, 0), remote, 0)
 		res.err = ErrConnRefused
 		close(res.done)
 		return
 	default:
 	}
-	local := n.allocDialPortLocked(h)
+	local, serverRemote := n.allocDialPortForWANLocked(h, linkFrom)
 	if !local.IsValid() {
 		res.err = ErrBound
 		close(res.done)
 		return
 	}
 	client := newTCPConn(n, local, remote)
-	server := newTCPConn(n, remote, local)
+	if serverRemote != local {
+		client.wanLocal = serverRemote
+	}
+	server := newTCPConn(n, targetRemote, serverRemote)
 	client.peer, server.peer = server, client
 	select {
 	case l.pending <- server:
@@ -264,6 +282,9 @@ func (n *Network) completeSYN(h *Host, remote netip.AddrPort, res *dialResult) {
 	n.conns[client] = struct{}{}
 	n.conns[server] = struct{}{}
 	n.dialUsed[local] = struct{}{}
+	if client.wanLocal.IsValid() {
+		n.dialUsed[client.wanLocal] = struct{}{}
+	}
 	n.emitLocked(EventDeliver, ProtoTCP, local, remote, 0)
 	if res.canceled.Load() {
 		// The dialer abandoned after the SYN was admitted. Tear the pair
@@ -287,11 +308,12 @@ func newTCPConn(n *Network, local, remote netip.AddrPort) *TCPConn {
 	}
 }
 
-// allocDialPortLocked picks an ephemeral stream port not used by listeners or
-// live dialer ports. Caller holds n.mu.
+// allocDialPortForWANLocked picks an ephemeral stream port unused on both the
+// host's local IP and its NAT WAN IP (preventing duplicate 4-tuples across LAN
+// hosts sharing one NAT). Caller holds n.mu.
 //
 // +checklocks:n.mu
-func (n *Network) allocDialPortLocked(h *Host) netip.AddrPort {
+func (n *Network) allocDialPortForWANLocked(h *Host, wanFrom netip.Addr) (netip.AddrPort, netip.AddrPort) {
 	for range 20000 {
 		port := h.nextDial
 		h.nextDial--
@@ -305,9 +327,16 @@ func (n *Network) allocDialPortLocked(h *Host) netip.AddrPort {
 		if _, taken := n.dialUsed[local]; taken {
 			continue
 		}
-		return local
+		serverRemote := local
+		if wanFrom != h.addr {
+			serverRemote = netip.AddrPortFrom(wanFrom, port)
+			if _, taken := n.dialUsed[serverRemote]; taken {
+				continue
+			}
+		}
+		return local, serverRemote
 	}
-	return netip.AddrPort{}
+	return netip.AddrPort{}, netip.AddrPort{}
 }
 
 // LocalAddr returns the connection's local endpoint.
@@ -470,7 +499,7 @@ func (n *Network) sendSegment(c, peer *TCPConn, chunk []byte) {
 	n.emitLocked(EventSent, ProtoTCP, c.local, c.remote, len(chunk))
 	seq := c.sendSeq
 	c.sendSeq++
-	link := n.linkLocked(c.local.Addr(), c.remote.Addr())
+	link := n.linkLocked(n.wanAddrLocked(c.local.Addr()), n.wanAddrLocked(c.remote.Addr()))
 	dropped := link.down
 	if !dropped && link.shouldDrop(ProtoTCP) {
 		dropped = true
@@ -498,7 +527,7 @@ func (n *Network) sendSegment(c, peer *TCPConn, chunk []byte) {
 // the segment is discarded.
 func (c *TCPConn) deliverSegment(seq uint64, data []byte) {
 	c.net.mu.Lock()
-	down := c.net.linkLocked(c.remote.Addr(), c.local.Addr()).down
+	down := c.net.linkLocked(c.net.wanAddrLocked(c.remote.Addr()), c.net.wanAddrLocked(c.local.Addr())).down
 	c.net.mu.Unlock()
 	c.mu.Lock()
 	c.inflight -= len(data)
@@ -604,6 +633,9 @@ func (c *TCPConn) remove() {
 		c.net.mu.Lock()
 		delete(c.net.conns, c)
 		delete(c.net.dialUsed, c.local)
+		if c.wanLocal.IsValid() {
+			delete(c.net.dialUsed, c.wanLocal)
+		}
 		c.net.mu.Unlock()
 	})
 }
@@ -644,7 +676,9 @@ func (n *Network) ResetLink(a, b netip.Addr) {
 	n.mu.Lock()
 	var doomed []*TCPConn
 	for c := range n.conns {
-		pair := [2]netip.Addr{c.local.Addr(), c.remote.Addr()}
+		localWAN := n.wanAddrLocked(c.local.Addr())
+		remoteWAN := n.wanAddrLocked(c.remote.Addr())
+		pair := [2]netip.Addr{localWAN, remoteWAN}
 		if pair == [2]netip.Addr{a, b} || pair == [2]netip.Addr{b, a} {
 			doomed = append(doomed, c)
 		}

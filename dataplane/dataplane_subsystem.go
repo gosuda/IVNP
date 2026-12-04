@@ -161,6 +161,8 @@ type (
 	RouterTransportStatus                      = router.TransportStatus
 	RouterVQUICManager                         = router.VQUICManager
 	RouterVQUICManagerConfig                   = router.VQUICManagerConfig
+	RouterVQUICNATMappingKind                  = router.VQUICNATMappingKind
+	RouterVQUICNATSnapshot                     = router.VQUICNATSnapshot
 	RouterVTLSManager                          = router.VTLSManager
 	RouterVTLSManagerConfig                    = router.VTLSManagerConfig
 	RouterWallClock                            = router.WallClock
@@ -300,6 +302,9 @@ const (
 	RouterTransportVQUIC                    = router.TransportVQUIC
 	RouterUDPProtocolSSU2                   = router.UDPProtocolSSU2
 	RouterUDPProtocolVQUIC                  = router.UDPProtocolVQUIC
+	RouterVQUICNATMappingUnknown            = router.VQUICNATMappingUnknown
+	RouterVQUICNATMappingEIM                = router.VQUICNATMappingEIM
+	RouterVQUICNATMappingIncompatible       = router.VQUICNATMappingIncompatible
 	VeilMaxSNISlots                         = veil.MaxSNISlots
 	VeilSNIDBVersion                        = veil.SNIDBVersion
 	VeilShortIDSize                         = veil.ShortIDSize

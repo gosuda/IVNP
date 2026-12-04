@@ -313,6 +313,7 @@ type simSocketRuntime struct {
 }
 
 var _ dataplane.RouterSocketRuntime = (*simSocketRuntime)(nil)
+var _ dataplane.RouterOutboundUDPSocketRuntime = (*simSocketRuntime)(nil)
 var _ dataplane.RouterUDPSocket = (*simnet.UDPConn)(nil)
 var _ net.Listener = (*simnet.TCPListener)(nil)
 var _ net.Conn = (*simnet.TCPConn)(nil)
@@ -339,4 +340,223 @@ func (s *simSocketRuntime) ListenUDP(_ context.Context, endpoint dataplane.Route
 		return nil, err
 	}
 	return s.host.ListenUDP(addr)
+}
+
+func (s *simSocketRuntime) OpenOutboundUDP(_ context.Context, _ dataplane.RouterConnectedUDPSocketConfig) (dataplane.RouterUDPSocket, error) {
+	return newSimOutboundUDPSocket(s.host), nil
+}
+
+type simOutboundDatagram struct {
+	from netip.AddrPort
+	data []byte
+}
+
+// simOutboundUDPSocket models ConnectedUDPSocket over simnet: each remote peer
+// gets its own ephemeral simnet.UDPConn (so EIM NAT observes distinct ports per
+// peer), unsolicited third-party packets are filtered, LocalAddr reports port 0
+// (matching ConnectedUDPSocket so Router.ListenAddrs excludes it), and
+// DropAllPeers tears down all per-peer sockets on ResetSessions.
+type simOutboundUDPSocket struct {
+	host   *simnet.Host
+	rx     chan simOutboundDatagram
+	closed chan struct{}
+	wg     sync.WaitGroup
+
+	mu sync.Mutex
+	// +checklocks:mu
+	deadline chan struct{}
+	// +checklocks:mu
+	peers map[netip.AddrPort]*simnet.UDPConn
+	// +checklocks:mu
+	readDeadline time.Time
+	// +checklocks:mu
+	isClosed bool
+}
+
+var _ dataplane.RouterUDPSocket = (*simOutboundUDPSocket)(nil)
+
+func newSimOutboundUDPSocket(host *simnet.Host) *simOutboundUDPSocket {
+	return &simOutboundUDPSocket{
+		host:     host,
+		rx:       make(chan simOutboundDatagram, 256),
+		closed:   make(chan struct{}),
+		deadline: make(chan struct{}),
+		peers:    make(map[netip.AddrPort]*simnet.UDPConn),
+	}
+}
+
+func (s *simOutboundUDPSocket) LocalAddr() net.Addr {
+	return net.UDPAddrFromAddrPort(netip.AddrPortFrom(netip.IPv4Unspecified(), 0))
+}
+
+func (s *simOutboundUDPSocket) SetReadDeadline(t time.Time) error {
+	s.mu.Lock()
+	s.readDeadline = t
+	close(s.deadline)
+	s.deadline = make(chan struct{})
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *simOutboundUDPSocket) SetWriteDeadline(time.Time) error { return nil }
+
+func (s *simOutboundUDPSocket) SetDeadline(t time.Time) error { return s.SetReadDeadline(t) }
+
+func (s *simOutboundUDPSocket) ReadFrom(b []byte) (int, net.Addr, error) {
+	return s.ReadFromUDP(b)
+}
+
+func (s *simOutboundUDPSocket) ReadFromUDP(b []byte) (int, *net.UDPAddr, error) {
+	n, ap, err := s.ReadFromUDPAddrPort(b)
+	if err != nil {
+		return n, nil, err
+	}
+	return n, net.UDPAddrFromAddrPort(ap), nil
+}
+
+func (s *simOutboundUDPSocket) ReadMsgUDPAddrPort(b, _ []byte) (int, int, int, netip.AddrPort, error) {
+	n, ap, err := s.ReadFromUDPAddrPort(b)
+	return n, 0, 0, ap, err
+}
+
+func (s *simOutboundUDPSocket) WriteTo(b []byte, addr net.Addr) (int, error) {
+	udpAddr, ok := addr.(*net.UDPAddr)
+	if !ok || udpAddr == nil {
+		return 0, simnet.ErrNoRoute
+	}
+	return s.WriteToUDPAddrPort(b, udpAddr.AddrPort())
+}
+
+func (s *simOutboundUDPSocket) WriteToUDP(b []byte, addr *net.UDPAddr) (int, error) {
+	if addr == nil {
+		return 0, simnet.ErrNoRoute
+	}
+	return s.WriteToUDPAddrPort(b, addr.AddrPort())
+}
+
+func (s *simOutboundUDPSocket) WriteToUDPAddrPort(b []byte, addr netip.AddrPort) (int, error) {
+	if !addr.IsValid() {
+		return 0, simnet.ErrNoRoute
+	}
+	norm := netip.AddrPortFrom(addr.Addr().Unmap(), addr.Port())
+	s.mu.Lock()
+	if s.isClosed {
+		s.mu.Unlock()
+		return 0, net.ErrClosed
+	}
+	conn := s.peers[norm]
+	if conn == nil {
+		var err error
+		conn, err = s.host.ListenUDP(netip.AddrPortFrom(s.host.Addr(), 0))
+		if err != nil {
+			s.mu.Unlock()
+			return 0, err
+		}
+		s.peers[norm] = conn
+		s.wg.Add(1)
+		go s.readPeerLoop(conn, norm)
+	}
+	s.mu.Unlock()
+	return conn.WriteToUDPAddrPort(b, norm)
+}
+
+func (s *simOutboundUDPSocket) readPeerLoop(conn *simnet.UDPConn, expected netip.AddrPort) {
+	defer s.wg.Done()
+	buf := make([]byte, 4096)
+	for {
+		n, from, err := conn.ReadFromUDPAddrPort(buf)
+		if err != nil {
+			return
+		}
+		if netip.AddrPortFrom(from.Addr().Unmap(), from.Port()) != expected {
+			continue
+		}
+		pkt := append([]byte(nil), buf[:n]...)
+		select {
+		case s.rx <- simOutboundDatagram{from: expected, data: pkt}:
+		case <-s.closed:
+			return
+		default:
+		}
+	}
+}
+
+func (s *simOutboundUDPSocket) ReadFromUDPAddrPort(b []byte) (int, netip.AddrPort, error) {
+	for {
+		select {
+		case pkt := <-s.rx:
+			return copy(b, pkt.data), pkt.from, nil
+		default:
+		}
+		s.mu.Lock()
+		closed := s.isClosed
+		dl := s.readDeadline
+		wake := s.deadline
+		s.mu.Unlock()
+		if closed {
+			return 0, netip.AddrPort{}, net.ErrClosed
+		}
+		var timer *time.Timer
+		var timerC <-chan time.Time
+		if !dl.IsZero() {
+			wait := time.Until(dl)
+			if wait <= 0 {
+				return 0, netip.AddrPort{}, os.ErrDeadlineExceeded
+			}
+			timer = time.NewTimer(wait)
+			timerC = timer.C
+		}
+		select {
+		case pkt := <-s.rx:
+			if timer != nil {
+				timer.Stop()
+			}
+			return copy(b, pkt.data), pkt.from, nil
+		case <-s.closed:
+			if timer != nil {
+				timer.Stop()
+			}
+			return 0, netip.AddrPort{}, net.ErrClosed
+		case <-wake:
+			if timer != nil {
+				timer.Stop()
+			}
+		case <-timerC:
+			return 0, netip.AddrPort{}, os.ErrDeadlineExceeded
+		}
+	}
+}
+
+func (s *simOutboundUDPSocket) DropAllPeers() {
+	s.mu.Lock()
+	conns := make([]*simnet.UDPConn, 0, len(s.peers))
+	for k, c := range s.peers {
+		conns = append(conns, c)
+		delete(s.peers, k)
+	}
+	s.mu.Unlock()
+	for _, c := range conns {
+		_ = c.Close()
+	}
+}
+
+func (s *simOutboundUDPSocket) Close() error {
+	s.mu.Lock()
+	if s.isClosed {
+		s.mu.Unlock()
+		return nil
+	}
+	s.isClosed = true
+	conns := make([]*simnet.UDPConn, 0, len(s.peers))
+	for k, c := range s.peers {
+		conns = append(conns, c)
+		delete(s.peers, k)
+	}
+	close(s.closed)
+	s.mu.Unlock()
+	for _, c := range conns {
+		_ = c.Close()
+	}
+	s.wg.Wait()
+	return nil
 }

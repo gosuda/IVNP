@@ -30,8 +30,10 @@ const (
 )
 
 const (
-	AuthFlagFastPath       uint8 = 1 << 0
-	AuthFlagHybridMLKEM768 uint8 = 1 << 1
+	AuthFlagFastPath            uint8 = 1 << 0
+	AuthFlagHybridMLKEM768      uint8 = 1 << 1
+	AuthFlagVQUICNAT            uint8 = 1 << 2
+	AuthFlagVQUICPeerTestHelper uint8 = 1 << 3
 )
 
 var (
