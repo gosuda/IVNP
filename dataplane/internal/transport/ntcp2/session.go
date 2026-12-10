@@ -6,7 +6,13 @@ import (
 	"errors"
 	"net"
 	"sync"
+	"sync/atomic"
 )
+
+// ErrWriteClosed is returned strictly before writing any bytes when outbound
+// writes on an NTCP2 session have been sealed (for example, during crossed-dial
+// draining while the read half remains open).
+var ErrWriteClosed = errors.New("ntcp2: session writes closed")
 
 const sessionReadBufferSize = 64 * 1024
 
@@ -43,6 +49,9 @@ type Session struct {
 	writeLoopStarted bool
 	// +checklocks:writeLoopMu
 	closed bool
+	// +checklocks:writeMu
+	writeClosed     bool
+	writeClosedFlag atomic.Bool
 }
 
 func NewSession(conn net.Conn, send, receive *Direction) *Session {
@@ -77,9 +86,13 @@ func (s *Session) Closed() bool {
 	}
 }
 
+// CloseWrites atomically seals outbound writes against subsequent callers and
+// transmits finalPlaintext (such as a BlockTermination frame) as the final
+// outbound NTCP2 frame while keeping the read half open for crossed-dial drain.
+//
 // +checklocksexclude:s.writeMu
-func (s *Session) Write(plaintext []byte) error {
-	if s == nil || s.conn == nil {
+func (s *Session) CloseWrites(finalPlaintext []byte) error {
+	if s == nil || s.conn == nil || s.Closed() {
 		return net.ErrClosed
 	}
 	select {
@@ -93,7 +106,44 @@ func (s *Session) Write(plaintext []byte) error {
 	}
 	s.writeMu.Lock()
 	var err error
-	if s.send == nil {
+	if s.send == nil || s.Closed() {
+		err = net.ErrClosed
+	} else if s.writeClosed {
+		err = ErrWriteClosed
+	} else {
+		s.writeClosed = true
+		s.writeClosedFlag.Store(true)
+		if len(finalPlaintext) > 0 {
+			err = s.send.WriteFrame(s.conn, finalPlaintext)
+		}
+	}
+	s.writeMu.Unlock()
+	<-s.writeSem
+	return err
+}
+
+// +checklocksexclude:s.writeMu
+func (s *Session) Write(plaintext []byte) error {
+	if s == nil || s.conn == nil {
+		return net.ErrClosed
+	}
+	if s.writeClosedFlag.Load() {
+		return ErrWriteClosed
+	}
+	select {
+	case s.writeSem <- struct{}{}:
+	default:
+		select {
+		case s.writeSem <- struct{}{}:
+		case <-s.closeCh:
+			return net.ErrClosed
+		}
+	}
+	s.writeMu.Lock()
+	var err error
+	if s.writeClosed {
+		err = ErrWriteClosed
+	} else if s.send == nil {
 		err = net.ErrClosed
 	} else {
 		err = s.send.WriteFrame(s.conn, plaintext)
@@ -111,6 +161,9 @@ func (s *Session) Write(plaintext []byte) error {
 func (s *Session) WriteInPlace(frame []byte, plaintextLen int) error {
 	if s == nil || s.conn == nil {
 		return net.ErrClosed
+	}
+	if s.writeClosedFlag.Load() {
+		return ErrWriteClosed
 	}
 	select {
 	case s.writeSem <- struct{}{}:
@@ -130,6 +183,9 @@ func (s *Session) WriteInPlace(frame []byte, plaintextLen int) error {
 func (s *Session) writeInPlaceLocked(frame []byte, plaintextLen int) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
+	if s.writeClosed {
+		return ErrWriteClosed
+	}
 	if s.send == nil {
 		return net.ErrClosed
 	}
@@ -153,6 +209,9 @@ func (s *Session) WriteInPlaceContext(ctx context.Context, frame []byte, plainte
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if s.writeClosedFlag.Load() {
+		return ErrWriteClosed
+	}
 	select {
 	case s.writeSem <- struct{}{}:
 	default:
@@ -167,6 +226,10 @@ func (s *Session) WriteInPlaceContext(ctx context.Context, frame []byte, plainte
 	if err := ctx.Err(); err != nil {
 		<-s.writeSem
 		return err
+	}
+	if s.writeClosedFlag.Load() {
+		<-s.writeSem
+		return ErrWriteClosed
 	}
 	done, ok := s.ensureWriteLoop()
 	if !ok {

@@ -25,6 +25,40 @@ type SessionProvider interface {
 	PreparedSession(foundation.Hash) (SessionSender, error)
 }
 
+// sameBorrowedSession identifies whether two borrowed SessionSender values pin
+// the same underlying session without panicking on incomparable interface
+// values (such as func-typed test doubles or structs holding them).
+func sameBorrowedSession(a, b SessionSender) (same bool) {
+	if a == nil || b == nil {
+		return false
+	}
+	defer func() {
+		if recover() != nil {
+			same = false
+		}
+	}()
+	return a == b
+}
+
+// sendPreparedSession borrows peer's established session and retries once if a
+// pre-delivery ErrSessionUnavailable indicates crossed-dial displacement onto a
+// distinct replacement session.
+func sendPreparedSession(ctx context.Context, provider SessionProvider, peer foundation.Hash, message foundation.I2NPMessage) error {
+	sender, err := provider.PreparedSession(peer)
+	if err != nil {
+		return err
+	}
+	err = sender.Send(ctx, message)
+	if err == nil || !errors.Is(err, ErrSessionUnavailable) || ctx.Err() != nil {
+		return err
+	}
+	replacement, repErr := provider.PreparedSession(peer)
+	if repErr != nil || replacement == nil || sameBorrowedSession(sender, replacement) {
+		return err
+	}
+	return replacement.Send(ctx, message)
+}
+
 // TransportPeerSource supplies verified setup inputs and owns admission policy.
 // Implementations must not retain packet payloads or execute bulk delivery.
 type TransportPeerSource interface {
@@ -57,6 +91,9 @@ func (s ntcp2SessionSender) Send(ctx context.Context, message foundation.I2NPMes
 	}
 	err := s.manager.writeI2NPContext(ctx, s.session, message)
 	if err != nil {
+		if errors.Is(err, dataplanentcp2.ErrWriteClosed) && s.manager.contextErr() == nil && s.manager.session(s.peer) != s.session {
+			return ErrSessionUnavailable
+		}
 		if s.session.Closed() || shouldRetireNTCP2WriteError(err) {
 			s.manager.retireSession(s.peer, s.session, err)
 		}
@@ -68,7 +105,7 @@ func shouldRetireNTCP2WriteError(err error) bool {
 	if err == nil {
 		return false
 	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, dataplanentcp2.ErrWriteClosed) {
 		return false
 	}
 	if errors.Is(err, dataplanentcp2.ErrFrameTooLarge) || errors.Is(err, foundation.I2NPErrPayloadTooLarge) {
@@ -129,7 +166,7 @@ func (s ssu2SessionSender) send(ctx context.Context, message foundation.I2NPMess
 	if len(message.Payload) > foundation.I2NPI2PDMaxPayload {
 		return foundation.I2NPErrPayloadTooLarge
 	}
-	if !s.manager.sessionLive(s.session) || s.manager.contextErr() != nil {
+	if s.manager.sessionForSend(s.session.peer) != s.session || !s.manager.sessionLive(s.session) {
 		return ErrSessionUnavailable
 	}
 	// Per-call fragment scratch keeps the send path off session.frame: a
@@ -139,9 +176,18 @@ func (s ssu2SessionSender) send(ctx context.Context, message foundation.I2NPMess
 	// each fragment before returning, so the view never outlives the call.
 	var frame [dataplanessu2.MaxIPv4PacketLen]byte
 	defer clear(frame[:])
+	fragIdx := 0
 	return forEachSSU2I2NPFragment(frame[:], message, ssu2SessionPacketSize(s.session), func(payload []byte, last bool) error {
-		return s.manager.sendSessionDataContext(ctx, s.session, payload, ssu2SessionDataOptions{
+		err := s.manager.sendSessionDataContext(ctx, s.session, payload, ssu2SessionDataOptions{
 			reliable: true, congestionControlled: true, waitEgress: last, interruptible: interruptible,
 		})
+		firstFragSessionErr := err != nil && fragIdx == 0 && errors.Is(err, ErrSSU2Session)
+		if firstFragSessionErr && s.manager.contextErr() == nil {
+			if replacement := s.manager.sessionForSend(s.session.peer); replacement != nil && replacement != s.session {
+				return ErrSessionUnavailable
+			}
+		}
+		fragIdx++
+		return err
 	})
 }

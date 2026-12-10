@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"reflect"
 	"sync"
 	"sync/atomic"
@@ -1310,7 +1311,276 @@ func TestRatchetSimultaneousNewSessionConverges(t *testing.T) {
 		}
 		checkBidirectional(t, a, b, aPeer, bPeer, now+10)
 	})
+
+	t.Run("glare_loser_drains_in_flight_peer_reply_without_mutating_canonical_session", func(t *testing.T) {
+		a, b, aPeer, bPeer, now := ratchetPair(t)
+		defer a.ReleaseSensitive()
+		defer b.ReleaseSensitive()
+		winner, loser := a, b
+		winnerHash, loserHash := aPeer, bPeer
+		if string(aPeer[:]) > string(bPeer[:]) {
+			winner, loser = b, a
+			winnerHash, loserHash = bPeer, aPeer
+		}
+
+		// Attach a strict TagObserver on loser BEFORE loser.Encrypt so every
+		// pending, canonical, and glare-drain tag add/remove is checked for exact
+		// 1:1 balance without hiding double-removes.
+		var obsMu sync.Mutex
+		obsTags := make(map[SessionTag]int)
+		var obsErr error
+		loser.mu.Lock()
+		loser.tagObserver = glareTestTagObserver{
+			add: func(tag SessionTag) {
+				obsMu.Lock()
+				if obsTags[tag] != 0 && obsErr == nil {
+					obsErr = fmt.Errorf("duplicate TagAdded for %x (prev=%d)", tag, obsTags[tag])
+				}
+				obsTags[tag]++
+				obsMu.Unlock()
+			},
+			remove: func(tag SessionTag) {
+				obsMu.Lock()
+				if obsTags[tag] != 1 && obsErr == nil {
+					obsErr = fmt.Errorf("unmatched TagRemoved for %x (prev=%d)", tag, obsTags[tag])
+				}
+				delete(obsTags, tag)
+				obsMu.Unlock()
+			},
+		}
+		loser.mu.Unlock()
+
+		// Both peers send NewSession concurrently (symmetric glare).
+		nsW, err := winner.Encrypt(make([]byte, 2048), loserHash, ratchetPublic(t, loser), 4, clove("syn-w"), now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		nsL, err := loser.Encrypt(make([]byte, 2048), winnerHash, ratchetPublic(t, winner), 4, clove("syn-l"), now)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Winner receives NS_L, commits temporary responder R_W, emits NSR_L, and
+		// immediately sends an in-flight ExistingSession reply (e.g. streaming SYN-ACK)
+		// under R_W before winner ever observes NSR_W.
+		gotAtW, err := winner.Receive(make([]byte, 2048), make([]byte, 2048), nsL, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := winner.CommitNewSession(gotAtW.Candidate, loserHash, now); err != nil {
+			t.Fatal(err)
+		}
+		inFlightSynAck, err := winner.EncryptExisting(make([]byte, 2048), loserHash, clove("syn-ack-w-to-l"), RatchetOptions{
+			ACKs:       []ACK{{TagSet: 0, Message: 0}},
+			ACKRequest: true,
+		}, now+1)
+		if err != nil {
+			t.Fatalf("winner EncryptExisting under temporary responder: %v", err)
+		}
+		inFlightTerm, err := winner.EncryptExisting(make([]byte, 2048), loserHash, clove("term-on-dying"), RatchetOptions{Terminate: true}, now+2)
+		if err != nil {
+			t.Fatalf("winner EncryptExisting termination on dying session: %v", err)
+		}
+
+		// Loser commits NS_W (canonical responder R_L), emits NSR_W, then receives
+		// NSR_L and keeps R_L while adopting I_L.inbound for glare drain.
+		gotAtL, err := loser.Receive(make([]byte, 2048), make([]byte, 2048), nsW, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := loser.CommitNewSession(gotAtL.Candidate, winnerHash, now); err != nil {
+			t.Fatal(err)
+		}
+		tagsBeforeGlare := loser.Stats().InboundTags
+		resNSRL, err := loser.Receive(make([]byte, 2048), make([]byte, 2048), gotAtW.Reply, now+1)
+		if err != nil {
+			t.Fatalf("loser receive NSR_L: %v", err)
+		}
+		if resNSRL.ReplyRequested {
+			t.Fatal("loser requested reply on discarded glare session")
+		}
+		// Verify adoptGlareInboundLocked wiped windowScratch (all key bytes zero).
+		loser.mu.Lock()
+		for idx, entry := range loser.windowScratch {
+			if entry != (tagEntry{}) {
+				loser.mu.Unlock()
+				t.Fatalf("windowScratch[%d] retained non-zero key/tag material after glare adoption", idx)
+			}
+		}
+		loser.mu.Unlock()
+
+		// Out-of-order: deliver packet #1 (inFlightTerm) before packet #0 (inFlightSynAck)
+		// and verify neither prunes #0 nor leaks Terminated / ACKs / ACKRequests.
+		gotTerm, err := loser.Receive(make([]byte, 2048), make([]byte, 2048), inFlightTerm, now+2)
+		if err != nil {
+			t.Fatalf("loser receive out-of-order glare packet #1: %v", err)
+		}
+		if gotTerm.Terminated {
+			t.Fatal("glare drain packet surfaced Terminated on canonical session")
+		}
+
+		// In-flight SYN-ACK (#0) encrypted under winner's temporary responder R_W must
+		// decrypt cleanly on loser without leaking ACKs, ReplyRequested, or confirming R_L.
+		gotSynAck, err := loser.Receive(make([]byte, 2048), make([]byte, 2048), inFlightSynAck, now+3)
+		if err != nil {
+			t.Fatalf("loser receive in-flight glare SYN-ACK: %v", err)
+		}
+		if gotSynAck.Peer != winnerHash || !bytes.HasPrefix(gotSynAck.Payload, clove("syn-ack-w-to-l")) {
+			t.Fatalf("glare SYN-ACK = (peer=%x, payload=%q), want peer=%x prefix=%q", gotSynAck.Peer, gotSynAck.Payload, winnerHash, clove("syn-ack-w-to-l"))
+		}
+		if gotSynAck.ReplyRequested || len(gotSynAck.ACKRequests) != 0 || len(gotSynAck.ACKs) != 0 {
+			t.Fatalf("glare drain packet leaked control state: reply=%v ackReq=%v acks=%v", gotSynAck.ReplyRequested, gotSynAck.ACKRequests, gotSynAck.ACKs)
+		}
+		loser.mu.Lock()
+		confirmedAfterGlare := loser.sessions[winnerHash].confirmed
+		loser.mu.Unlock()
+		if confirmedAfterGlare {
+			t.Fatal("glare drain packet falsely marked canonical responder session confirmed")
+		}
+
+		// Winner receives NSR_W, converges onto I_W, and bidirectional traffic works.
+		if _, err := winner.Receive(make([]byte, 2048), make([]byte, 2048), gotAtL.Reply, now+4); err != nil {
+			t.Fatalf("winner receive NSR_W: %v", err)
+		}
+		checkBidirectional(t, winner, loser, winnerHash, loserHash, now+10)
+
+		// After glareInboundDrainLife, the glare drain tagset expires cleanly and
+		// TagObserver / InboundTags accounting stays exact.
+		loser.mu.Lock()
+		_ = loser.checkLocked(now + glareInboundDrainLife + 100)
+		hasPrev := loser.sessions[winnerHash].inbound.previous != nil
+		inboundLen := loser.inbound.len()
+		pendingLen := len(loser.pending)
+		loser.mu.Unlock()
+		if hasPrev {
+			t.Fatal("glare drain tagset did not expire after glareInboundDrainLife")
+		}
+		if inboundLen < tagsBeforeGlare {
+			t.Fatalf("inbound tags shrunk below canonical session baseline: got %d, baseline %d", inboundLen, tagsBeforeGlare)
+		}
+		obsMu.Lock()
+		obsCount := len(obsTags)
+		gotObsErr := obsErr
+		obsMu.Unlock()
+		if gotObsErr != nil {
+			t.Fatalf("TagObserver invariant violation: %v", gotObsErr)
+		}
+		if obsCount != inboundLen+pendingLen {
+			t.Fatalf("TagObserver count = %d, want exact match with inbound+pending = %d", obsCount, inboundLen+pendingLen)
+		}
+	})
+
+	t.Run("glare_drain_respects_tight_tag_budget_without_evicting_sessions", func(t *testing.T) {
+		winner, loser, winnerHash, loserHash, now := windowRatchetPair(t, RatchetConfig{
+			TagLookahead:     4,
+			InitialTagWindow: 4,
+			MaxInboundTags:   4, // exact budget for 1 live session only
+		}, nil)
+		defer winner.ReleaseSensitive()
+		defer loser.ReleaseSensitive()
+		if string(winnerHash[:]) > string(loserHash[:]) {
+			winner, loser = loser, winner
+			winnerHash, loserHash = loserHash, winnerHash
+		}
+
+		nsW, err := winner.Encrypt(make([]byte, 2048), loserHash, ratchetPublic(t, loser), 4, clove("syn-w"), now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		nsL, err := loser.Encrypt(make([]byte, 2048), winnerHash, ratchetPublic(t, winner), 4, clove("syn-l"), now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		gotAtW, err := winner.Receive(make([]byte, 2048), make([]byte, 2048), nsL, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := winner.CommitNewSession(gotAtW.Candidate, loserHash, now); err != nil {
+			t.Fatal(err)
+		}
+		gotAtL, err := loser.Receive(make([]byte, 2048), make([]byte, 2048), nsW, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := loser.CommitNewSession(gotAtL.Candidate, winnerHash, now); err != nil {
+			t.Fatal(err)
+		}
+		// Budget is full (4/4): receiving NSR_L must still succeed without evicting canonical R_L.
+		if _, err := loser.Receive(make([]byte, 2048), make([]byte, 2048), gotAtW.Reply, now+1); err != nil {
+			t.Fatalf("loser receive NSR_L under tight tag budget: %v", err)
+		}
+		if stats := loser.Stats(); stats.Sessions != 1 || stats.InboundTags != 4 {
+			t.Fatalf("tight-budget loser stats = %+v, want Sessions=1 InboundTags=4", stats)
+		}
+	})
+
+	t.Run("glare_seq_allocated_before_unlocked_encrypt_prevents_split_brain", func(t *testing.T) {
+		winner, loser, winnerHash, loserHash, now := ratchetPair(t)
+		defer winner.ReleaseSensitive()
+		defer loser.ReleaseSensitive()
+		if string(winnerHash[:]) > string(loserHash[:]) {
+			winner, loser = loser, winner
+			winnerHash, loserHash = loserHash, winnerHash
+		}
+
+		// Simulate loser starting NewSession (allocating seq under loser.mu), then
+		// winner's NS_W arriving and committing R_L while loser is still in
+		// unlocked finishEncryptNew crypto.
+		nsW, err := winner.Encrypt(make([]byte, 2048), loserHash, ratchetPublic(t, loser), 4, clove("syn-w"), now)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		loser.mu.Lock()
+		loser.sessionSeq++
+		causalSeq := loser.sessionSeq
+		priv := loser.private
+		replayLifetime := loser.config.ReplayLifetime
+		loser.inFlight++
+		loser.mu.Unlock()
+
+		// While loser's finishEncryptNew is unlocked, NS_W commits R_L on loser.
+		gotAtL, err := loser.Receive(make([]byte, 2048), make([]byte, 2048), nsW, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := loser.CommitNewSession(gotAtL.Candidate, winnerHash, now); err != nil {
+			t.Fatal(err)
+		}
+
+		// Now loser finishes finishEncryptNew with the pre-allocated causalSeq.
+		nsL, err := loser.finishEncryptNew(make([]byte, 2048), nil, winnerHash, &priv, ratchetPublic(t, winner), 4, nil, clove("syn-l"), causalSeq, replayLifetime, now)
+		if err != nil {
+			t.Fatalf("loser finishEncryptNew: %v", err)
+		}
+
+		// Winner receives NS_L -> commits R_W -> emits NSR_L, then receives NSR_W -> installs I_W.
+		gotAtW, err := winner.Receive(make([]byte, 2048), make([]byte, 2048), nsL, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := winner.CommitNewSession(gotAtW.Candidate, loserHash, now); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := winner.Receive(make([]byte, 2048), make([]byte, 2048), gotAtL.Reply, now+1); err != nil {
+			t.Fatalf("winner receive NSR_W: %v", err)
+		}
+
+		// Loser receives NSR_L -> old.seq > causalSeq MUST hold so loser keeps R_L!
+		if _, err := loser.Receive(make([]byte, 2048), make([]byte, 2048), gotAtW.Reply, now+1); err != nil {
+			t.Fatalf("loser receive NSR_L: %v", err)
+		}
+		checkBidirectional(t, winner, loser, winnerHash, loserHash, now+10)
+	})
 }
+
+type glareTestTagObserver struct {
+	add    func(SessionTag)
+	remove func(SessionTag)
+}
+
+func (o glareTestTagObserver) TagAdded(tag SessionTag)   { o.add(tag) }
+func (o glareTestTagObserver) TagRemoved(tag SessionTag) { o.remove(tag) }
 
 func TestRatchetEncryptExistingShortDstDoesNotConsumeTag(t *testing.T) {
 	a, b, aPeer, bPeer, now := ratchetPair(t)

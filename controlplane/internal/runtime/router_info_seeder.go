@@ -3,6 +3,7 @@ package noderuntime
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"sync"
@@ -72,16 +73,48 @@ type replyRouterInfoSessionPreparer interface {
 	PrepareSession(context.Context, foundation.Hash) (dataplane.RouterSessionSender, error)
 }
 
-func isComparableSession(session dataplane.RouterSessionSender) (comparable bool) {
-	if session == nil {
+type replyRouterInfoSessionBorrower interface {
+	BorrowExistingSession(foundation.Hash) (dataplane.RouterSessionSender, bool)
+}
+
+func acquireReplyRouterInfoSession(
+	ctx context.Context,
+	sender dataplane.TunnelSender,
+	endpoint foundation.Hash,
+	displacedRetries int,
+	displacedSession dataplane.RouterSessionSender,
+) (dataplane.RouterSessionSender, error) {
+	if displacedRetries > 0 {
+		if borrower, ok := sender.(replyRouterInfoSessionBorrower); ok {
+			replacement, exists := borrower.BorrowExistingSession(endpoint)
+			if !exists || replacement == nil || sameRouterInfoSession(displacedSession, replacement) {
+				return nil, dataplane.RouterErrSessionUnavailable
+			}
+			return replacement, nil
+		}
+	}
+	if preparer, ok := sender.(replyRouterInfoSessionPreparer); ok {
+		session, err := preparer.PrepareSession(ctx, endpoint)
+		if err != nil {
+			return nil, err
+		}
+		if displacedRetries > 0 && sameRouterInfoSession(displacedSession, session) {
+			return nil, dataplane.RouterErrSessionUnavailable
+		}
+		return session, nil
+	}
+	return nil, nil
+}
+
+func sameRouterInfoSession(a, b dataplane.RouterSessionSender) (same bool) {
+	if a == nil || b == nil {
 		return false
 	}
 	defer func() {
 		if recover() != nil {
-			comparable = false
+			same = false
 		}
 	}()
-	a, b := session, session
 	return a == b
 }
 
@@ -177,6 +210,19 @@ func encodeReplyRouterInfo(router foundation.Hash, info foundation.NetworkDataba
 }
 
 func (s *replyRouterInfoSeeds) seed(ctx context.Context, database *netdb.Database, sender dataplane.TunnelSender, now func() uint64, endpoint, replyRouter foundation.Hash) error {
+	displacedRetries := 0
+	var displacedSession dataplane.RouterSessionSender
+	shouldRetryDisplaced := func(session dataplane.RouterSessionSender, err error) bool {
+		if session == nil || !errors.Is(err, dataplane.RouterErrSessionUnavailable) {
+			return false
+		}
+		if displacedRetries >= 1 || ctx.Err() != nil || s.closedFlag.Load() {
+			return false
+		}
+		displacedRetries++
+		displacedSession = session
+		return true
+	}
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -185,13 +231,9 @@ func (s *replyRouterInfoSeeds) seed(ctx context.Context, database *netdb.Databas
 			return net.ErrClosed
 		}
 		current := now()
-		var session dataplane.RouterSessionSender
-		if preparer, ok := sender.(replyRouterInfoSessionPreparer); ok {
-			var err error
-			session, err = preparer.PrepareSession(ctx, endpoint)
-			if err != nil {
-				return err
-			}
+		session, err := acquireReplyRouterInfoSession(ctx, sender, endpoint, displacedRetries, displacedSession)
+		if err != nil {
+			return err
 		}
 		var info foundation.NetworkDatabaseRouterInfo
 		if s.local != nil && replyRouter == s.local.Hash() {
@@ -211,7 +253,7 @@ func (s *replyRouterInfoSeeds) seed(ctx context.Context, database *netdb.Databas
 		}
 		// Native handles contain the exact manager and session pointers. Unknown
 		// handle representations cannot safely promise session-scoped suppression.
-		comparable := isComparableSession(session)
+		comparable := sameRouterInfoSession(session, session)
 
 		s.mu.Lock()
 		if s.closed {
@@ -235,7 +277,11 @@ func (s *replyRouterInfoSeeds) seed(ctx context.Context, database *netdb.Databas
 		}
 		if !comparable {
 			s.mu.Unlock()
-			return sendReplyRouterInfo(ctx, sender, session, endpoint, payload, now)
+			err = sendReplyRouterInfo(ctx, sender, session, endpoint, payload, now)
+			if shouldRetryDisplaced(session, err) {
+				continue
+			}
+			return err
 		}
 		key := replyRouterInfoSeedKey{session: session, endpoint: endpoint, snapshotID: snapshotID}
 		entry, exists := s.seeds[key]
@@ -267,7 +313,11 @@ func (s *replyRouterInfoSeeds) seed(ctx context.Context, database *netdb.Databas
 			}
 			if !hasOldest {
 				s.mu.Unlock()
-				return sendReplyRouterInfo(ctx, sender, session, endpoint, payload, now)
+				err = sendReplyRouterInfo(ctx, sender, session, endpoint, payload, now)
+				if shouldRetryDisplaced(session, err) {
+					continue
+				}
+				return err
 			}
 			delete(s.seeds, oldestKey)
 		}
@@ -275,7 +325,7 @@ func (s *replyRouterInfoSeeds) seed(ctx context.Context, database *netdb.Databas
 		s.seeds[key] = replyRouterInfoSeed{done: done}
 		s.mu.Unlock()
 
-		err := sendReplyRouterInfo(ctx, sender, session, endpoint, payload, now)
+		err = sendReplyRouterInfo(ctx, sender, session, endpoint, payload, now)
 		s.mu.Lock()
 		if s.closed {
 			s.mu.Unlock()
@@ -291,6 +341,9 @@ func (s *replyRouterInfoSeeds) seed(ctx context.Context, database *netdb.Databas
 		}
 		close(done)
 		s.mu.Unlock()
+		if shouldRetryDisplaced(session, err) {
+			continue
+		}
 		return err
 	}
 }

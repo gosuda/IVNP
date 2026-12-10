@@ -189,6 +189,7 @@ type routePreparation struct {
 	done    chan struct{}
 	err     error
 	cancel  context.CancelFunc
+	receipt dataplane.RouterPreparedRouteReceipt
 	waiters int
 }
 
@@ -232,7 +233,13 @@ func (e *failedLeaseEvidence) recordCircuit(circuit dataplane.TunnelCircuitToken
 
 // silentLeaseCircuitThreshold is how many distinct local circuits must each
 // produce a silent handshake before the remote lease itself is excluded.
-const silentLeaseCircuitThreshold = 2
+const (
+	silentLeaseCircuitThreshold = 2
+	// maxHandshakeRouteReacquire bounds pre-delivery route re-acquisition when
+	// concurrent PrepareHandshake calls detach an unconfirmed route or policy
+	// generation advances before the receipt is pinned or used.
+	maxHandshakeRouteReacquire = 8
+)
 
 type streamingHandshakeFeedback struct {
 	sender *StreamingTunnelSender
@@ -260,6 +267,9 @@ func (s *StreamingTunnelSender) PrepareHandshake(ctx context.Context, remote fou
 	if s == nil {
 		return nil, dataplane.RouterErrDataPlaneConfig
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if receipt, ok := s.execution.RouteReceipt(remote); ok {
 		if !s.routeStillUsable(receipt) {
 			s.retireUnresponsiveRoute(receipt, receipt.Expires)
@@ -277,7 +287,7 @@ func (s *StreamingTunnelSender) PrepareHandshake(ctx context.Context, remote fou
 		cancel()
 		if err != nil {
 			senderReleased := s.preparationCtx != nil && s.preparationCtx.Err() != nil
-			callerAlive := ctx == nil || ctx.Err() == nil
+			callerAlive := ctx.Err() == nil
 			if senderReleased && callerAlive {
 				return nil, dataplane.RouterErrDataPlaneConfig
 			}
@@ -288,26 +298,28 @@ func (s *StreamingTunnelSender) PrepareHandshake(ctx context.Context, remote fou
 		prepCtx, cancel := s.prepareContext(ctx)
 		s.lifecycleMu.RLock()
 		released := s.released
-		var directReply dataplane.StreamingTunnelHandshakeFeedback
+		var directReceipt dataplane.RouterPreparedRouteReceipt
 		var ok bool
 		if !released {
-			directReply, ok = s.tryPrepareConnectedDirectReply(prepCtx, remote)
+			directReceipt, ok = s.tryPrepareConnectedDirectReplyReceipt(prepCtx, remote)
 		}
 		s.lifecycleMu.RUnlock()
 		cancel()
 		if ok {
-			return directReply, nil
+			return &streamingHandshakeFeedback{sender: s, receipt: directReceipt}, nil
 		}
 		if released {
 			return nil, dataplane.RouterErrDataPlaneConfig
 		}
 	}
-	if err := s.PrepareDestination(ctx, remote); err != nil {
-		return nil, err
+	s.lifecycleMu.RLock()
+	defer s.lifecycleMu.RUnlock()
+	if s.released {
+		return nil, dataplane.RouterErrDataPlaneConfig
 	}
-	receipt, ok := s.execution.RouteReceipt(remote)
-	if !ok {
-		return nil, dataplane.RouterErrPreparedRouteMissing
+	receipt, err := s.prepareCurrentGeneration(ctx, remote)
+	if err != nil {
+		return nil, err
 	}
 	return &streamingHandshakeFeedback{sender: s, receipt: receipt}, nil
 }
@@ -345,6 +357,9 @@ func (f *streamingHandshakeFeedback) ConnectionPath() destination.ConnectionPath
 }
 
 func (f *streamingHandshakeFeedback) SendTunnel(ctx context.Context, delivery dataplane.StreamingTunnelDelivery) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	s := f.sender
 	s.lifecycleMu.RLock()
 	defer s.lifecycleMu.RUnlock()
@@ -354,36 +369,62 @@ func (f *streamingHandshakeFeedback) SendTunnel(ctx context.Context, delivery da
 	if err := s.waitForRatchetReply(ctx, delivery.To); err != nil {
 		return err
 	}
-	f.mu.Lock()
-	receipt := f.receipt
-	f.mu.Unlock()
-	err := s.execution.SendTunnelOnRoute(ctx, delivery, receipt)
-	if err == nil {
-		return nil
+	var (
+		prepCtx    context.Context
+		cancelPrep context.CancelFunc
+	)
+	defer func() {
+		if cancelPrep != nil {
+			cancelPrep()
+		}
+	}()
+	var lastErr error
+	for attempt := range maxHandshakeRouteReacquire {
+		f.mu.Lock()
+		receipt := f.receipt
+		f.mu.Unlock()
+		err := s.execution.SendTunnelOnRoute(ctx, delivery, receipt)
+		if err == nil {
+			return nil
+		}
+		if !errors.Is(err, dataplane.RouterErrPreparedRouteMissing) {
+			// The payload was admitted to the failed installation; replaying it on
+			// a replacement route would duplicate the delivery.
+			return s.retireFailedRoute(receipt, err)
+		}
+		lastErr = err
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		if attempt == maxHandshakeRouteReacquire-1 {
+			break
+		}
+		// The pinned installation may churn between preparation and SYN
+		// transmission (e.g., concurrent PrepareHandshake route retirement or
+		// publication renewal); refresh the receipt onto the current route so
+		// terminal feedback still retires the installation actually used.
+		if prepCtx == nil {
+			prepCtx, cancelPrep = s.prepareContext(ctx)
+		}
+		nextReceipt, ok := s.tryPrepareConnectedDirectReplyReceipt(prepCtx, delivery.To)
+		if !ok {
+			if s.preparationCtx != nil && s.preparationCtx.Err() != nil && ctx.Err() == nil {
+				return dataplane.RouterErrDataPlaneConfig
+			}
+			var prepErr error
+			nextReceipt, prepErr = s.prepareCurrentGeneration(prepCtx, delivery.To)
+			if prepErr != nil {
+				if s.preparationCtx != nil && s.preparationCtx.Err() != nil && ctx.Err() == nil {
+					return dataplane.RouterErrDataPlaneConfig
+				}
+				return prepErr
+			}
+		}
+		f.mu.Lock()
+		f.receipt = nextReceipt
+		f.mu.Unlock()
 	}
-	if !errors.Is(err, dataplane.RouterErrPreparedRouteMissing) {
-		// The payload was admitted to the failed installation; replaying it on
-		// a replacement route would duplicate the delivery.
-		return s.retireFailedRoute(receipt, err)
-	}
-	// The pinned installation may churn between preparation and SYN
-	// retransmission; refresh the receipt onto the current route so terminal
-	// feedback still retires the installation actually used.
-	if err = s.prepare(ctx, delivery.To); err != nil && !errors.Is(err, dataplane.RouterErrRouteGeneration) {
-		return err
-	}
-	receipt, ok := s.execution.RouteReceipt(delivery.To)
-	if !ok {
-		return dataplane.RouterErrPreparedRouteMissing
-	}
-	f.mu.Lock()
-	f.receipt = receipt
-	f.mu.Unlock()
-	err = s.execution.SendTunnelOnRoute(ctx, delivery, receipt)
-	if err != nil {
-		s.retireUnresponsiveRoute(receipt, min(receipt.Expires, s.now()+sendFailureMarkMillis))
-	}
-	return err
+	return lastErr
 }
 
 func (f *streamingHandshakeFeedback) Established() {
@@ -993,7 +1034,7 @@ func (s *StreamingTunnelSender) SendTunnel(ctx context.Context, delivery datapla
 		}
 		// A missing or superseded route has not transmitted this payload.
 		// Publication renewal may replace it while preparation is in flight.
-		if err = s.prepare(ctx, delivery.To); err != nil && !errors.Is(err, dataplane.RouterErrRouteGeneration) {
+		if _, err = s.prepare(ctx, delivery.To); err != nil && !errors.Is(err, dataplane.RouterErrRouteGeneration) {
 			if s.logger != nil {
 				s.logger.Debug("streaming route preparation failed", "target", foundation.EncodeI2PBase64(delivery.To[:]), "error", err)
 			}
@@ -1021,33 +1062,40 @@ func (s *StreamingTunnelSender) PrepareDestination(ctx context.Context, remote f
 	if s.released {
 		return dataplane.RouterErrDataPlaneConfig
 	}
+	_, err := s.prepareCurrentGeneration(ctx, remote)
+	return err
+}
+
+// +checklocksread:s.lifecycleMu
+// +checklocksexclude:s.remoteMu
+func (s *StreamingTunnelSender) prepareCurrentGeneration(ctx context.Context, remote foundation.Hash) (dataplane.RouterPreparedRouteReceipt, error) {
 	for {
-		err := s.prepare(ctx, remote)
+		receipt, err := s.prepare(ctx, remote)
 		if !errors.Is(err, dataplane.RouterErrRouteGeneration) {
-			return err
+			return receipt, err
 		}
 	}
 }
 
 // +checklocksexclude:s.remoteMu
-func (s *StreamingTunnelSender) prepare(ctx context.Context, remote foundation.Hash) error {
+func (s *StreamingTunnelSender) prepare(ctx context.Context, remote foundation.Hash) (dataplane.RouterPreparedRouteReceipt, error) {
 	if err := ctx.Err(); err != nil {
-		return err
+		return dataplane.RouterPreparedRouteReceipt{}, err
 	}
 	s.remoteMu.Lock()
 	if s.waiters >= s.waiterCapacity {
 		s.remoteMu.Unlock()
-		return dataplane.RouterErrRoutePreparationBusy
+		return dataplane.RouterPreparedRouteReceipt{}, dataplane.RouterErrRoutePreparationBusy
 	}
 	s.waiters++
 	s.remoteMu.Unlock()
 	defer func() { s.remoteMu.Lock(); s.waiters--; s.remoteMu.Unlock() }()
-	pending, err := s.startPreparation(remote)
+	pending, receipt, err := s.startPreparation(remote)
 	if err != nil {
-		return err
+		return dataplane.RouterPreparedRouteReceipt{}, err
 	}
 	if pending == nil {
-		return nil
+		return receipt, nil
 	}
 	defer func() {
 		s.remoteMu.Lock()
@@ -1063,33 +1111,33 @@ func (s *StreamingTunnelSender) prepare(ctx context.Context, remote foundation.H
 	}()
 	select {
 	case <-pending.done:
-		return pending.err
+		return pending.receipt, pending.err
 	case <-ctx.Done():
-		return ctx.Err()
+		return dataplane.RouterPreparedRouteReceipt{}, ctx.Err()
 	}
 }
 
 // +checklocksexclude:s.remoteMu
-func (s *StreamingTunnelSender) startPreparation(remote foundation.Hash) (*routePreparation, error) {
+func (s *StreamingTunnelSender) startPreparation(remote foundation.Hash) (*routePreparation, dataplane.RouterPreparedRouteReceipt, error) {
 	s.remoteMu.Lock()
 	defer s.remoteMu.Unlock()
 	key := routePreparationKey{remote: remote, generation: s.generation}
 	if pending, ok := s.pending[key]; ok {
 		pending.waiters++
-		return pending, nil
+		return pending, dataplane.RouterPreparedRouteReceipt{}, nil
 	}
 	if s.execution.HasRoute(remote, s.generation) {
-		if receipt, ok := s.execution.RouteReceipt(remote); ok && s.routeStillUsable(receipt) {
-			return nil, nil
-		}
 		if receipt, ok := s.execution.RouteReceipt(remote); ok {
+			if s.routeStillUsable(receipt) {
+				return nil, receipt, nil
+			}
 			if s.execution.RetireUnresponsiveRoute(receipt) {
 				s.recordFailedRouteLocked(receipt, receipt.Expires)
 			}
 		}
 	}
 	if len(s.pending) >= s.pendingCapacity {
-		return nil, dataplane.RouterErrRoutePreparationBusy
+		return nil, dataplane.RouterPreparedRouteReceipt{}, dataplane.RouterErrRoutePreparationBusy
 	}
 	policy, encrypted := s.remoteELS[remote]
 	if encrypted {
@@ -1107,6 +1155,7 @@ func (s *StreamingTunnelSender) startPreparation(remote foundation.Hash) (*route
 		defer clear(policy.Authorization.PSK[:])
 		defer cancel()
 		route, err := s.resolveRoute(ctx, remote, key.generation, policy, encrypted)
+		var receipt dataplane.RouterPreparedRouteReceipt
 		if err == nil {
 			s.remoteMu.RLock()
 			if s.generation != key.generation {
@@ -1114,7 +1163,7 @@ func (s *StreamingTunnelSender) startPreparation(remote foundation.Hash) (*route
 			}
 			s.remoteMu.RUnlock()
 			if err == nil {
-				err = s.execution.InstallRoute(route)
+				receipt, err = s.execution.InstallRouteWithReceipt(route)
 			}
 		}
 		clear(route.KeyData)
@@ -1122,6 +1171,7 @@ func (s *StreamingTunnelSender) startPreparation(remote foundation.Hash) (*route
 		clear(route.LegacyKey[:])
 		clear(route.LocalLeaseSet)
 		s.remoteMu.Lock()
+		pending.receipt = receipt
 		pending.err = err
 		delete(s.pending, key)
 		s.remoteMu.Unlock()
@@ -1129,7 +1179,7 @@ func (s *StreamingTunnelSender) startPreparation(remote foundation.Hash) (*route
 			s.notifyPreparedRoute(remote)
 		}
 	}()
-	return pending, nil
+	return pending, dataplane.RouterPreparedRouteReceipt{}, nil
 }
 
 func (s *StreamingTunnelSender) resolveRoute(ctx context.Context, remote foundation.Hash, generation uint64, policy RemoteELSContext, encrypted bool) (dataplane.RouterPreparedRoute, error) {

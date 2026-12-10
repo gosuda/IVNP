@@ -203,3 +203,104 @@ func TestLeakCheckSessionCloseWhileFramesQueued(t *testing.T) {
 
 	assertVTLSZeroLeaseDelta(t, before, "VTLS Session.Close with queued frames")
 }
+
+func TestLeakCheckCloseWritesFullQueueAndAbort(t *testing.T) {
+	t.Run("full_queue_flush_zero_leaks", func(t *testing.T) {
+		before := pool.ActiveLeases()
+		p1, p2 := net.Pipe()
+		gated := &gatedPassConn{
+			Conn:    p1,
+			started: make(chan struct{}),
+			release: make(chan struct{}),
+		}
+		var secretA, secretB [32]byte
+		if _, err := rand.Read(secretA[:]); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := rand.Read(secretB[:]); err != nil {
+			t.Fatal(err)
+		}
+		cli, err := newSession(gated, veil.CipherSuiteAES128GCM, veil.GroupX25519, secretA, secretB)
+		if err != nil {
+			_ = p1.Close()
+			_ = p2.Close()
+			t.Fatal(err)
+		}
+		srv, err := newSession(p2, veil.CipherSuiteAES128GCM, veil.GroupX25519, secretB, secretA)
+		if err != nil {
+			_ = cli.Close()
+			_ = p2.Close()
+			t.Fatal(err)
+		}
+
+		if err := cli.WriteFrame(FrameI2NP, bytes.Repeat([]byte{0x11}, 128)); err != nil {
+			t.Fatal(err)
+		}
+		<-gated.started
+		for i := range writeQueueCapacity {
+			if err := cli.WriteFrame(FrameI2NP, bytes.Repeat([]byte{byte(i)}, 64)); err != nil {
+				t.Fatalf("queued WriteFrame(%d): %v", i, err)
+			}
+		}
+		if err := cli.CloseWrites(FrameClose); err != nil {
+			t.Fatalf("CloseWrites: %v", err)
+		}
+		stopRead := errors.New("done")
+		readDone := make(chan error, 1)
+		go func() {
+			readDone <- srv.ReadFrames(func(ft uint8, _ []byte) error {
+				if ft == FrameClose {
+					return stopRead
+				}
+				return nil
+			})
+		}()
+		gated.unblock()
+		if err := <-readDone; !errors.Is(err, stopRead) {
+			t.Fatalf("srv.ReadFrames: %v", err)
+		}
+		<-cli.writeDone
+		_ = cli.Close()
+		_ = srv.Close()
+		assertVTLSZeroLeaseDelta(t, before, "VTLS CloseWrites full queue flush")
+	})
+
+	t.Run("full_queue_aborted_by_close_zero_leaks", func(t *testing.T) {
+		before := pool.ActiveLeases()
+		p1, p2 := net.Pipe()
+		conn := &blockingFailConn{
+			Conn:    p1,
+			started: make(chan struct{}),
+			release: make(chan struct{}),
+			failErr: errors.New("synthetic-abort"),
+		}
+		var secretA, secretB [32]byte
+		if _, err := rand.Read(secretA[:]); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := rand.Read(secretB[:]); err != nil {
+			t.Fatal(err)
+		}
+		cli, err := newSession(conn, veil.CipherSuiteAES128GCM, veil.GroupX25519, secretA, secretB)
+		if err != nil {
+			_ = p1.Close()
+			_ = p2.Close()
+			t.Fatal(err)
+		}
+		if err := cli.WriteFrame(FrameI2NP, bytes.Repeat([]byte{0x22}, 128)); err != nil {
+			t.Fatal(err)
+		}
+		<-conn.started
+		for i := range writeQueueCapacity {
+			if err := cli.WriteFrame(FrameI2NP, bytes.Repeat([]byte{byte(i)}, 64)); err != nil {
+				t.Fatalf("queued WriteFrame(%d): %v", i, err)
+			}
+		}
+		if err := cli.CloseWrites(FrameClose); err != nil {
+			t.Fatalf("CloseWrites: %v", err)
+		}
+		_ = cli.Close()
+		_ = p2.Close()
+		assertVTLSZeroLeaseDelta(t, before, "VTLS CloseWrites full queue aborted by Close")
+	})
+}

@@ -499,6 +499,7 @@ var (
 	NTCP2ErrHandshake                           = ntcp2.ErrHandshake
 	NTCP2ErrNetwork                             = ntcp2.ErrNetwork
 	NTCP2ErrNonceExhausted                      = ntcp2.ErrNonceExhausted
+	NTCP2ErrWriteClosed                         = ntcp2.ErrWriteClosed
 	NTCP2NewBlockIterator                       = ntcp2.NewBlockIterator
 	NTCP2NewDirection                           = ntcp2.NewDirection
 	NTCP2NewInitiator                           = ntcp2.NewInitiator

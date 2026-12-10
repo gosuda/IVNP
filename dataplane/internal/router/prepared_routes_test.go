@@ -362,3 +362,122 @@ func TestHandshakeRetirementDoesNotWaitForAdmittedWrite(t *testing.T) {
 		}
 	})
 }
+
+func TestInstallRouteWithReceiptReturnsAtomicInstallationIdentity(t *testing.T) {
+	var sent int
+	now := func() uint64 { return 1000 }
+	localDest, err := foundation.GenerateLocalDestination()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer localDest.ReleaseSensitive()
+	remoteDest, err := foundation.GenerateLocalDestination()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer remoteDest.ReleaseSensitive()
+	ratchet, err := dataplanegarlic.NewRatchetManager(localDest, dataplanegarlic.RatchetConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ratchet.ReleaseSensitive()
+	runtime := dataplanetunnel.NewRuntime(dataplanetunnel.RuntimeConfig{Now: now})
+	token, err := runtime.RegisterOutbound(dataplanetunnel.OutboundCircuit{ID: 1, NextTunnelID: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { runtime.RemoveCircuit(token) })
+	sender, err := NewPreparedRouteSender(PreparedRouteSenderConfig{
+		Owner:         localDest.Hash(),
+		Ratchet:       ratchet,
+		Tunnels:       preparedTestWriter(func(context.Context, dataplanetunnel.CircuitToken, dataplanetunnel.Block) error { sent++; return nil }),
+		Now:           now,
+		RouteCapacity: 2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(sender.ReleaseSensitive)
+	remotePub := remoteDest.X25519Public()
+	route := PreparedRoute{
+		Owner:         localDest.Hash(),
+		Remote:        remoteDest.Hash(),
+		Generation:    1,
+		KeyType:       foundation.CryptoX25519,
+		KeyData:       append([]byte(nil), remotePub[:]...),
+		Circuit:       token,
+		Gateway:       foundation.Hash{3},
+		TunnelID:      4,
+		Expires:       2000,
+		LocalLeaseSet: []byte("private local bundle"),
+	}
+	first, err := sender.InstallRouteWithReceipt(route)
+	if err != nil {
+		t.Fatalf("InstallRouteWithReceipt(first) = %v", err)
+	}
+	got, ok := sender.RouteReceipt(route.Remote)
+	if !ok || got != first {
+		t.Fatalf("RouteReceipt = (%+v, %v), want %+v", got, ok, first)
+	}
+	if first.Confirmed() {
+		t.Fatal("InstallRouteWithReceipt marked unconfirmed route as confirmed")
+	}
+	delivery := dataplanestreamingtunnel.Delivery{From: route.Owner, To: route.Remote, Protocol: 6, Payload: []byte{1}}
+	if err := sender.SendTunnelOnRoute(t.Context(), delivery, first); err != nil {
+		t.Fatalf("SendTunnelOnRoute(first) = %v", err)
+	}
+	// Re-installing the same route produces a distinct installation receipt,
+	// so the old receipt can neither send nor retire the newer installation.
+	second, err := sender.InstallRouteWithReceipt(route)
+	if err != nil {
+		t.Fatalf("InstallRouteWithReceipt(second) = %v", err)
+	}
+	if second == first {
+		t.Fatal("re-installed route reused the previous installation identity")
+	}
+	if err := sender.SendTunnelOnRoute(t.Context(), delivery, first); !errors.Is(err, ErrPreparedRouteMissing) {
+		t.Fatalf("SendTunnelOnRoute(stale first) = %v, want ErrPreparedRouteMissing", err)
+	}
+	if sender.RetireUnresponsiveRoute(first) {
+		t.Fatal("stale first receipt retired second installation")
+	}
+	if err := sender.SendTunnelOnRoute(t.Context(), delivery, second); err != nil {
+		t.Fatalf("SendTunnelOnRoute(second) = %v", err)
+	}
+	if sent != 2 {
+		t.Fatalf("sent = %d, want 2", sent)
+	}
+	sender.InvalidateRoutes(2)
+	if stale, err := sender.InstallRouteWithReceipt(route); !errors.Is(err, ErrRouteGeneration) || stale != (PreparedRouteReceipt{}) {
+		t.Fatalf("stale generation InstallRouteWithReceipt = (%+v, %v), want zero receipt + ErrRouteGeneration", stale, err)
+	}
+}
+
+func TestRetireUnresponsiveRouteWipesIdleEntrySynchronously(t *testing.T) {
+	sender, route := preparedTestSender(t, func() uint64 { return 1000 }, 1, func(context.Context, dataplanetunnel.CircuitToken, dataplanetunnel.Block) error {
+		return nil
+	})
+	for i := range 16 {
+		receipt, err := sender.InstallRouteWithReceipt(route)
+		if err != nil {
+			t.Fatalf("iter %d InstallRouteWithReceipt = %v", i, err)
+		}
+		sender.routesMu.RLock()
+		retained := sender.routes[route.Remote].route
+		sender.routesMu.RUnlock()
+		if !sender.RetireUnresponsiveRoute(receipt) {
+			t.Fatalf("iter %d RetireUnresponsiveRoute returned false", i)
+		}
+		sender.routesMu.RLock()
+		retiringLen := len(sender.retiring)
+		sender.routesMu.RUnlock()
+		if retiringLen != 0 {
+			t.Fatalf("iter %d idle retirement left len(retiring) = %d, want 0", i, retiringLen)
+		}
+		for _, b := range retained.KeyData {
+			if b != 0 {
+				t.Fatalf("iter %d idle retirement did not wipe KeyData synchronously", i)
+			}
+		}
+	}
+}

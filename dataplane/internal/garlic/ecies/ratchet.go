@@ -33,6 +33,7 @@ const (
 	defaultSessionLife            = 10 * 60 * 1000
 	defaultReplayLife             = 5 * 60 * 1000
 	previousSetLife               = 3 * 60 * 1000
+	glareInboundDrainLife         = 10 * 1000
 	maxPreviousInboundSets        = 2
 	maxReceiveTagPool             = 16
 	automaticDHRatchetMessages    = 4096
@@ -205,6 +206,7 @@ type tagSet struct {
 	handleID          uint32
 	handleGen         uint32
 	id                uint16
+	glareDrain        bool
 	root              [32]byte
 	nextRoot          [32]byte
 	tagChain          [32]byte
@@ -896,17 +898,19 @@ func (m *RatchetManager) encrypt(dst, scratch []byte, peer foundation.Hash, remo
 		m.mu.Unlock()
 		return nil, false, ErrRatchet
 	}
+	m.sessionSeq++
+	seq := m.sessionSeq
 	priv = m.private
 	replayLifetime = m.config.ReplayLifetime
 	m.inFlight++
 	m.mu.Unlock()
 
-	packet, err := m.finishEncryptNew(dst, scratch, peer, &priv, remotePublic, cryptoType, newSessionPrefix, payload, replayLifetime, now)
+	packet, err := m.finishEncryptNew(dst, scratch, peer, &priv, remotePublic, cryptoType, newSessionPrefix, payload, seq, replayLifetime, now)
 	clear(priv[:])
 	return packet, err == nil, err
 }
 
-func (m *RatchetManager) finishEncryptNew(dst, scratch []byte, peer foundation.Hash, priv *[32]byte, remotePublic []byte, cryptoType uint16, newSessionPrefix, payload []byte, replayLifetime, now uint64) ([]byte, error) {
+func (m *RatchetManager) finishEncryptNew(dst, scratch []byte, peer foundation.Hash, priv *[32]byte, remotePublic []byte, cryptoType uint16, newSessionPrefix, payload []byte, seq, replayLifetime, now uint64) ([]byte, error) {
 	initiator, err := NewInitiator(priv[:], remotePublic, cryptoType, true)
 	clear(priv[:])
 	if err != nil {
@@ -969,8 +973,7 @@ func (m *RatchetManager) finishEncryptNew(dst, scratch []byte, peer foundation.H
 		clear(dst[:n])
 		return nil, ErrRatchet
 	}
-	m.sessionSeq++
-	m.addPendingTagLocked(tag, pendingInitiator{handshake: initiator, peer: peer, seq: m.sessionSeq, expires: now + replayLifetime})
+	m.addPendingTagLocked(tag, pendingInitiator{handshake: initiator, peer: peer, seq: seq, expires: now + replayLifetime})
 	if m.metrics != nil {
 		m.metrics.IncGarlicECIESNewSessionSent()
 		m.metrics.IncGarlicECIESNewSessionSentByType(cryptoType)
@@ -1373,6 +1376,7 @@ func (m *RatchetManager) finishReceiveReply(dst, packet []byte, pending pendingI
 	// destination hash win with its initiator session.
 	if old := m.sessions[pending.peer]; old != nil && !old.terminated && old.expires >= now && !old.initiator && old.seq > pending.seq {
 		if old.confirmed || bytes.Compare(m.owner[:], pending.peer[:]) > 0 {
+			m.adoptGlareInboundLocked(old, s, now)
 			releaseSession(s)
 			m.newSessionReplies++
 			if m.metrics != nil {
@@ -1647,40 +1651,50 @@ func (m *RatchetManager) finishReceiveExisting(dst, packet []byte, key *[32]byte
 		ReplyRequested: parsed.replyRequested,
 		TagMatched:     true,
 	}
-	for i := range parsed.inlineNextKeyCount {
-		nk := parsed.inlineNextKeys[i]
-		if err := m.applyNextKeyLocked(set, nk, now); err != nil {
-			clear(plain)
-			return RatchetResult{TagMatched: true}, err
+	if set.glareDrain {
+		out.ACKs = nil
+		out.ACKRequests = nil
+		out.ReplyRequested = false
+		out.Terminated = false
+		if set.owner != nil {
+			out.Peer = set.owner.peer
 		}
-		out.DHStep = true
-		if nk.flags&2 == 0 && set.owner != nil && set.owner.reverseDHSending() {
-			out.ReplyRequested = true
+	} else {
+		for i := range parsed.inlineNextKeyCount {
+			nk := parsed.inlineNextKeys[i]
+			if err := m.applyNextKeyLocked(set, nk, now); err != nil {
+				clear(plain)
+				return RatchetResult{TagMatched: true}, err
+			}
+			out.DHStep = true
+			if nk.flags&2 == 0 && set.owner != nil && set.owner.reverseDHSending() {
+				out.ReplyRequested = true
+			}
 		}
-	}
-	for _, nk := range parsed.extraNextKeys {
-		if err := m.applyNextKeyLocked(set, nk, now); err != nil {
-			clear(plain)
-			return RatchetResult{TagMatched: true}, err
+		for _, nk := range parsed.extraNextKeys {
+			if err := m.applyNextKeyLocked(set, nk, now); err != nil {
+				clear(plain)
+				return RatchetResult{TagMatched: true}, err
+			}
+			out.DHStep = true
+			if nk.flags&2 == 0 && set.owner != nil && set.owner.reverseDHSending() {
+				out.ReplyRequested = true
+			}
 		}
-		out.DHStep = true
-		if nk.flags&2 == 0 && set.owner != nil && set.owner.reverseDHSending() {
-			out.ReplyRequested = true
+		if out.Terminated && set.owner != nil {
+			set.owner.terminated = true
+			m.hasTerminated = true
 		}
-	}
-	if out.Terminated && set.owner != nil {
-		set.owner.terminated = true
-		m.hasTerminated = true
-	}
-	// Only authenticated traffic renews receive keys; old DH sets still obey oldUntil.
-	set.expires = max(set.expires, now+m.config.SessionLifetime)
-	if set.owner != nil {
-		set.owner.expires = max(set.owner.expires, set.expires)
-		set.owner.confirmed = true
-		if set == set.owner.inbound && set.owner.dh != nil {
-			set.owner.dh.reverse.send = false
+		// Only authenticated traffic renews receive keys; old DH sets still obey oldUntil.
+		set.expires = max(set.expires, now+m.config.SessionLifetime)
+		if set.owner != nil {
+			set.owner.expires = max(set.owner.expires, set.expires)
+			set.owner.confirmed = true
+			if set == set.owner.inbound && set.owner.dh != nil {
+				set.owner.dh.reverse.send = false
+			}
+			out.Peer = set.owner.peer
 		}
-		out.Peer = set.owner.peer
 	}
 	m.existingSessions++
 	if m.metrics != nil {
@@ -2057,6 +2071,82 @@ func sessionFromCiphers(peer foundation.Hash, root [32]byte, send, recv *cryptog
 	out.owner, in.owner = s, s
 	in.window = uint32(initialWindow)
 	return s, nil
+}
+
+// adoptGlareInboundLocked retains a glare-discarded initiator session's inbound
+// tagset on old.inbound.previous for glareInboundDrainLife so in-flight peer
+// replies (e.g. a streaming SYN-ACK encrypted under the peer's temporary
+// responder session before it saw our NSR) still decrypt without tripping an
+// application RTO stall. Best-effort: never evicts live sessions and never
+// fails NSR processing on tag-budget pressure.
+//
+// +checklocks:m.mu
+func (m *RatchetManager) adoptGlareInboundLocked(old, discarded *session, now uint64) {
+	if old == nil || old.inbound == nil || discarded == nil || discarded.inbound == nil {
+		return
+	}
+	// Never evict live DH-ratchet previous tagsets on an already-confirmed
+	// session just to drain a late glare NSR.
+	if old.confirmed {
+		nonGlarePrev := 0
+		for cur := old.inbound.previous; cur != nil; cur = cur.previous {
+			if !cur.glareDrain {
+				nonGlarePrev++
+			}
+		}
+		if nonGlarePrev >= maxPreviousInboundSets {
+			return
+		}
+	}
+	needed := int(discarded.inbound.window)
+	if needed <= 0 || m.inbound.len()+needed > m.config.MaxInboundTags {
+		return
+	}
+	entries, err := m.scratchEntriesLocked(needed)
+	if err != nil {
+		return
+	}
+	defer func() {
+		clear(entries)
+	}()
+	drainSet := discarded.inbound
+	for range needed {
+		entry, deriveErr := drainSet.deriveEntry()
+		if deriveErr != nil {
+			return
+		}
+		if m.inbound.contains(tagToUint64(entry.tag)) {
+			clear(entry.key[:])
+			return
+		}
+		if _, exists := m.pending[entry.tag]; exists {
+			clear(entry.key[:])
+			return
+		}
+		entries = append(entries, entry)
+	}
+	m.trimPreviousInboundSetsLocked(old, maxPreviousInboundSets-1)
+	discarded.inbound = nil
+	drainSet.owner = old
+	drainSet.glareDrain = true
+	drainSet.oldUntil = now + glareInboundDrainLife
+	if drainSet.expires > drainSet.oldUntil {
+		drainSet.expires = drainSet.oldUntil
+	}
+	// Append at the tail of old.inbound.previous so reclaimOldestPreviousTagSetLocked
+	// always evicts dying glare-drain sets ahead of legitimate DH-ratchet sets.
+	drainSet.previous = nil
+	tail := old.inbound
+	for tail.previous != nil {
+		tail = tail.previous
+	}
+	tail.previous = drainSet
+	m.registerInboundTagSetLocked(drainSet)
+	m.noteExpiryLocked(drainSet.expires)
+	m.inbound.ensureAdditional(len(entries))
+	for i := range entries {
+		m.addInboundTagLocked(drainSet, entries[i])
+	}
 }
 
 // Installing never fails for lack of capacity: the session limit and the tag

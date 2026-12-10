@@ -8,6 +8,7 @@ import (
 	"net"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"gosuda.org/ivnp/cryptography"
@@ -264,4 +265,160 @@ func BenchmarkDirectionReadFrameInPlace(b *testing.B) {
 			b.Fatal(err)
 		}
 	}
+}
+
+func TestSessionCloseWritesSealsWritesAndPreservesReadHalf(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		key, sipKey, sipIV := make([]byte, 32), make([]byte, 16), make([]byte, 8)
+		for i := range key {
+			key[i] = byte(i + 7)
+		}
+		leftSend, err := NewDirection(key, sipKey, sipIV)
+		if err != nil {
+			t.Fatal(err)
+		}
+		leftRecv, err := NewDirection(key, sipKey, sipIV)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rightSend, err := NewDirection(key, sipKey, sipIV)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rightRecv, err := NewDirection(key, sipKey, sipIV)
+		if err != nil {
+			t.Fatal(err)
+		}
+		left, right := net.Pipe()
+		client := NewSession(left, leftSend, leftRecv)
+		server := NewSession(right, rightSend, rightRecv)
+		t.Cleanup(func() {
+			_ = client.Close()
+			_ = server.Close()
+		})
+
+		// First exercise the writeSem contention window: WriteInPlaceContext passes
+		// the pre-semaphore check, parks on writeSem, and must observe writeClosedFlag
+		// immediately upon acquiring writeSem without spawning writeLoop.
+		client.writeSem <- struct{}{}
+		queuedCtx, cancelQueued := context.WithCancel(t.Context())
+		defer cancelQueued()
+		queuedFrame := make([]byte, FrameLengthLen+8+FrameTagLen)
+		queuedDone := make(chan error, 1)
+		go func() {
+			queuedDone <- client.WriteInPlaceContext(queuedCtx, queuedFrame, 8)
+		}()
+		synctest.Wait()
+
+		term := [BlockHeaderLen + 9]byte{BlockTermination, 0, 9}
+		closeWritesDone := make(chan error, 1)
+		go func() {
+			closeWritesDone <- client.CloseWrites(term[:])
+		}()
+		synctest.Wait()
+
+		// Release writeSem so one of the waiters runs; if CloseWrites wins first it
+		// blocks in net.Pipe Write while writeClosedFlag is set. To test the exact
+		// post-writeSem check deterministically without scheduler dependence, test
+		// CloseWrites on the primary session and post-writeSem re-check on a second
+		// session below.
+		<-client.writeSem
+		// Drain whichever frames arrive on server until we observe term.
+		gotTermCh := make(chan []byte, 1)
+		go func() {
+			buf := make([]byte, 64)
+			for {
+				got, readErr := server.Read(buf)
+				if readErr != nil {
+					return
+				}
+				if bytes.Equal(got, term[:]) {
+					gotTermCh <- bytes.Clone(got)
+					return
+				}
+			}
+		}()
+		if err := <-closeWritesDone; err != nil {
+			t.Fatalf("CloseWrites: %v", err)
+		}
+		<-gotTermCh
+		qErr := <-queuedDone
+		if qErr != nil && !errors.Is(qErr, ErrWriteClosed) {
+			t.Fatalf("concurrent WriteInPlaceContext = %v, want nil or ErrWriteClosed", qErr)
+		}
+
+		// All write entrypoints must return ErrWriteClosed; duplicate CloseWrites is idempotent.
+		if err := client.Write([]byte("after")); !errors.Is(err, ErrWriteClosed) {
+			t.Fatalf("Write after CloseWrites = %v, want ErrWriteClosed", err)
+		}
+		if err := client.WriteInPlace(make([]byte, FrameLengthLen+5+FrameTagLen), 5); !errors.Is(err, ErrWriteClosed) {
+			t.Fatalf("WriteInPlace after CloseWrites = %v, want ErrWriteClosed", err)
+		}
+		if err := client.WriteInPlaceContext(queuedCtx, make([]byte, FrameLengthLen+5+FrameTagLen), 5); !errors.Is(err, ErrWriteClosed) {
+			t.Fatalf("WriteInPlaceContext after CloseWrites = %v, want ErrWriteClosed", err)
+		}
+		if err := client.CloseWrites(term[:]); !errors.Is(err, ErrWriteClosed) {
+			t.Fatalf("duplicate CloseWrites = %v, want ErrWriteClosed", err)
+		}
+
+		// CloseWrites on an already-closed session must return net.ErrClosed and must
+		// NOT flip writeClosedFlag (so subsequent Write still returns net.ErrClosed).
+		sendClosed, err := NewDirection(key, sipKey, sipIV)
+		if err != nil {
+			t.Fatal(err)
+		}
+		closedSess := NewSession(discardNetConn{}, sendClosed, nil)
+		if err := closedSess.Close(); err != nil {
+			t.Fatalf("closedSess.Close: %v", err)
+		}
+		if err := closedSess.CloseWrites(term[:]); !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("CloseWrites on closed session = %v, want net.ErrClosed", err)
+		}
+		if err := closedSess.Write([]byte("after-close")); !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("Write after Close+CloseWrites = %v, want net.ErrClosed", err)
+		}
+
+		// Read half must remain open so peer frames drain cleanly after CloseWrites.
+		drainPayload := []byte("peer-drain-after-closewrites")
+		srvWriteDone := make(chan error, 1)
+		go func() {
+			srvWriteDone <- server.Write(drainPayload)
+		}()
+		gotDrain, err := client.Read(make([]byte, 64))
+		if err != nil {
+			t.Fatalf("client.Read after CloseWrites: %v", err)
+		}
+		if !bytes.Equal(gotDrain, drainPayload) {
+			t.Fatalf("client.Read = %q, want %q", gotDrain, drainPayload)
+		}
+		if err := <-srvWriteDone; err != nil {
+			t.Fatalf("server.Write after client CloseWrites: %v", err)
+		}
+
+		// Deterministic post-writeSem writeClosedFlag re-check: parked caller sees
+		// ErrWriteClosed immediately after acquiring writeSem without spawning writeLoop.
+		send2, err := NewDirection(key, sipKey, sipIV)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sess2 := NewSession(discardNetConn{}, send2, nil)
+		t.Cleanup(func() { _ = sess2.Close() })
+		sess2.writeSem <- struct{}{}
+		waiterDone := make(chan error, 1)
+		go func() {
+			waiterDone <- sess2.WriteInPlaceContext(queuedCtx, make([]byte, FrameLengthLen+8+FrameTagLen), 8)
+		}()
+		synctest.Wait()
+		sess2.writeClosedFlag.Store(true)
+		<-sess2.writeSem
+		if err := <-waiterDone; !errors.Is(err, ErrWriteClosed) {
+			t.Fatalf("post-writeSem WriteInPlaceContext = %v, want ErrWriteClosed", err)
+		}
+		sess2.writeLoopMu.Lock()
+		loopStarted := sess2.writeLoopDone != nil
+		sess2.writeLoopMu.Unlock()
+		if loopStarted {
+			t.Fatal("WriteInPlaceContext spawned writeLoop after writeClosedFlag was set")
+		}
+	})
 }

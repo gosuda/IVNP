@@ -664,6 +664,8 @@ type ssu2TransportSession struct {
 	packetsRetransmitted uint64
 	lastActivityNano     atomic.Int64
 	nextKeepaliveNano    atomic.Int64
+	drainUntilNano       atomic.Int64
+	createdAtNano        int64
 	keepaliveJitter      keepaliveJitterState
 	// +checklocks:sendMu
 	sentIdleTicks int
@@ -1810,9 +1812,28 @@ func (m *SSU2Manager) DropSession(peer foundation.Hash) bool {
 		remote, hasRemote = addrPortKey(session.remoteAddr())
 		m.removeSessionLocked(session)
 	}
+	type drainedSSU2 struct {
+		session   *ssu2TransportSession
+		remote    netip.AddrPort
+		hasRemote bool
+	}
+	var drained []drainedSSU2
+	for _, candidate := range m.sessionsByID {
+		if candidate.peer == peer {
+			candRemote, candHasRemote := addrPortKey(candidate.remoteAddr())
+			m.removeSessionLocked(candidate)
+			drained = append(drained, drainedSSU2{session: candidate, remote: candRemote, hasRemote: candHasRemote})
+		}
+	}
 	m.mu.Unlock()
+	for _, extra := range drained {
+		extra.session.ReleaseSensitive()
+		if extra.hasRemote && (!hasRemote || extra.remote != remote) {
+			m.dropPeerSocketIfUnused(extra.remote)
+		}
+	}
 	if session == nil {
-		return false
+		return len(drained) > 0
 	}
 	if hasRemote {
 		m.sendSessionTermination(session, conn, remote)
@@ -1893,11 +1914,10 @@ func (m *SSU2Manager) sendSessionTermination(session *ssu2TransportSession, conn
 
 // Send consumes an installed authenticated session without initiating setup.
 func (m *SSU2Manager) Send(ctx context.Context, peer foundation.Hash, message foundation.I2NPMessage) error {
-	session := m.sessionForSend(peer)
-	if session == nil {
-		return ErrSessionUnavailable
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	return (ssu2SessionSender{manager: m, session: session}).send(ctx, message, true)
+	return sendPreparedSession(ctx, m, peer, message)
 }
 
 // SendPeerTest sends an authenticated out-of-session phase-5, -6, or -7 Peer
@@ -3189,7 +3209,8 @@ func (m *SSU2Manager) retransmitLoop() {
 			m.mu.RUnlock()
 			var nextDue time.Time
 			for _, session := range sessions {
-				if session.idle(now, m.idleTimeout) {
+				drainUntil := session.drainUntilNano.Load()
+				if session.idle(now, m.idleTimeout) || (drainUntil != 0 && ssu2MonoNano(now) >= drainUntil) {
 					m.removeSession(session)
 					continue
 				}
@@ -3198,7 +3219,7 @@ func (m *SSU2Manager) retransmitLoop() {
 					m.removeSession(session)
 					continue
 				}
-				if m.keepalive > 0 {
+				if m.keepalive > 0 && drainUntil == 0 {
 					m.maybeSendKeepalive(session, now)
 				}
 				if !sessionDue.IsZero() && (nextDue.IsZero() || sessionDue.Before(nextDue)) {
@@ -4490,7 +4511,19 @@ func (m *SSU2Manager) processSessionConfirmedLocked(packet []byte, pending *ssu2
 	}
 	delete(m.inbound, destinationID)
 	canonical := m.sessionsByPeer[session.peer] == session
+	var canceledOutbound *ssu2OutboundPending
+	if canonical && preferInboundSession(m.bindings.LocalInfo, session.peer) {
+		if out := m.outbound[session.peer]; out != nil && !out.confirming && m.finishOutboundLocked(out, nil) {
+			canceledOutbound = out
+		}
+	}
 	m.mu.Unlock()
+	if canceledOutbound != nil {
+		canceledOutbound.releaseSensitive()
+		if remote, ok := addrPortKey(canceledOutbound.remote); ok {
+			m.dropPeerSocketIfUnused(remote)
+		}
+	}
 	if displaced != nil {
 		displaced.ReleaseSensitive()
 	}
@@ -6068,11 +6101,17 @@ func (m *SSU2Manager) retryToken(remote net.Addr, destinationID, sourceID, bucke
 // can drain its congestion window before discarding it. A displaced session
 // is removed from sessionsByID and returned so callers can release it after
 // dropping m.mu.
-//
+const ssu2CrossedDrainTTL = 3 * time.Second
+
 // +checklocks:m.mu
 func (m *SSU2Manager) installSessionLocked(session *ssu2TransportSession) (displaced *ssu2TransportSession, ok bool) {
 	if !m.runningLocked() || m.sessionsByID[session.receiveID] != nil {
 		return nil, false
+	}
+	now := m.nowLocked()
+	nowNano := ssu2MonoNano(now)
+	if session.createdAtNano == 0 {
+		session.createdAtNano = nowNano
 	}
 	previous := m.sessionsByPeer[session.peer]
 	if previous == nil {
@@ -6084,28 +6123,59 @@ func (m *SSU2Manager) installSessionLocked(session *ssu2TransportSession) (displ
 		m.activeSessions.Store(int32(len(m.sessionsByPeer)))
 		return nil, true
 	}
-	if previous.inbound == preferInboundSession(m.bindings.LocalInfo, session.peer) && previous.inbound != session.inbound {
-		var priorNonCanonical *ssu2TransportSession
-		for _, candidate := range m.sessionsByID {
-			if candidate.peer == session.peer && candidate != previous {
-				priorNonCanonical = candidate
-				break
-			}
-		}
+	drainDeadline := ssu2MonoNano(now.Add(ssu2CrossedDrainTTL))
+	freshOpposite := previous.inbound != session.inbound && previous.createdAtNano > 0 && nowNano-previous.createdAtNano < int64(ssu2CrossedDrainTTL)
+	if freshOpposite && sameSSU2RemoteEndpoint(previous.remoteAddr(), session.remoteAddr()) && previous.inbound == preferInboundSession(m.bindings.LocalInfo, session.peer) {
+		priorNonCanonical := m.findNonCanonicalSessionLocked(session.peer, previous)
 		if priorNonCanonical == nil && len(m.sessionsByID) >= m.maxSessions {
 			return nil, false
 		}
 		if priorNonCanonical != nil {
 			delete(m.sessionsByID, priorNonCanonical.receiveID)
 		}
+		session.drainUntilNano.Store(drainDeadline)
 		m.sessionsByID[session.receiveID] = session
 		return priorNonCanonical, true
+	}
+	if freshOpposite {
+		priorNonCanonical := m.findNonCanonicalSessionLocked(session.peer, previous)
+		if priorNonCanonical != nil || len(m.sessionsByID) < m.maxSessions {
+			if priorNonCanonical != nil {
+				delete(m.sessionsByID, priorNonCanonical.receiveID)
+			}
+			// Retain the freshly displaced opposite-direction session in
+			// sessionsByID with a bounded 3s drain deadline and keepalive
+			// suppression so in-flight packets and ACKs drain cleanly without
+			// creating immortal keepalive zombie sessions.
+			previous.drainUntilNano.Store(drainDeadline)
+			m.sessionsByID[session.receiveID] = session
+			m.sessionsByPeer[session.peer] = session
+			m.activeSessions.Store(int32(len(m.sessionsByPeer)))
+			return priorNonCanonical, true
+		}
 	}
 	delete(m.sessionsByID, previous.receiveID)
 	m.sessionsByID[session.receiveID] = session
 	m.sessionsByPeer[session.peer] = session
 	m.activeSessions.Store(int32(len(m.sessionsByPeer)))
 	return previous, true
+}
+
+// +checklocks:m.mu
+func (m *SSU2Manager) findNonCanonicalSessionLocked(peer foundation.Hash, exclude *ssu2TransportSession) *ssu2TransportSession {
+	for _, candidate := range m.sessionsByID {
+		if candidate.peer == peer && candidate != exclude {
+			return candidate
+		}
+	}
+	return nil
+}
+
+func sameSSU2RemoteEndpoint(a, b net.Addr) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	return sameUDPAddress(a, b)
 }
 
 // preferInboundSession reports whether the canonical session to peer should
@@ -7036,7 +7106,10 @@ func (m *SSU2Manager) now() time.Time {
 
 // +checklocksread:m.mu
 func (m *SSU2Manager) nowLocked() time.Time {
-	return m.bindings.Clock.Now()
+	if m.bindings.Clock != nil {
+		return m.bindings.Clock.Now()
+	}
+	return time.Now()
 }
 
 func (m *SSU2Manager) timestampValid(payload []byte) bool {

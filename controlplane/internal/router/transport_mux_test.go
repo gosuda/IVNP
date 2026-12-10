@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"testing/synctest"
@@ -1446,3 +1447,356 @@ func TestTransitSessionConnectorDialsKnownPeerAndDelivers(t *testing.T) {
 		t.Fatalf("TransitSessionConnector sends = %d, want 1", sends)
 	}
 }
+
+type displacingMuxTransport struct {
+	*muxTestTransport
+	mu              sync.Mutex
+	hasSession      bool
+	failPrepareOnce bool
+	failSendOnce    bool
+	prepareCalls    int
+	sendAttempts    int
+	ensureCalls     int
+	deliveredCh     chan struct{}
+}
+
+func (m *displacingMuxTransport) HasSession(foundation.Hash) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.hasSession
+}
+
+func (m *displacingMuxTransport) EnsureSession(context.Context, foundation.Hash) error {
+	m.mu.Lock()
+	m.ensureCalls++
+	m.hasSession = true
+	m.mu.Unlock()
+	return nil
+}
+
+func (m *displacingMuxTransport) PreparedSession(peer foundation.Hash) (dataplane.RouterSessionSender, error) {
+	m.mu.Lock()
+	m.prepareCalls++
+	if m.failPrepareOnce {
+		m.failPrepareOnce = false
+		m.mu.Unlock()
+		return nil, dataplane.RouterErrSessionUnavailable
+	}
+	has := m.hasSession
+	failSend := m.failSendOnce
+	if failSend {
+		m.failSendOnce = false
+	}
+	m.mu.Unlock()
+	if !has {
+		return nil, dataplane.RouterErrSessionUnavailable
+	}
+	return muxMessageSender(func(ctx context.Context, message foundation.I2NPMessage) error {
+		m.mu.Lock()
+		m.sendAttempts++
+		m.mu.Unlock()
+		if failSend {
+			return dataplane.RouterErrSessionUnavailable
+		}
+		err := m.Send(ctx, peer, message)
+		if err == nil && m.deliveredCh != nil {
+			select {
+			case m.deliveredCh <- struct{}{}:
+			default:
+			}
+		}
+		return err
+	}), nil
+}
+
+func (m *displacingMuxTransport) DropSession(foundation.Hash) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.hasSession {
+		return false
+	}
+	m.hasSession = false
+	return true
+}
+
+// Property under attack: pre-delivery RouterErrSessionUnavailable caused by
+// crossed-dial session displacement between PrepareSession and sender.Send, or
+// between session lookup/establishment and prepareTransportSession, must recover
+// onto the surviving session instead of surfacing ErrSessionUnavailable.
+func TestTransportMuxRecoversFromPreDeliverySessionDisplacement(t *testing.T) {
+	t.Run("send_reborrows_on_displaced_sender", func(t *testing.T) {
+		database, peer := muxTestPeer(t, true, false)
+		ntcp2 := &displacingMuxTransport{
+			muxTestTransport: new(muxTestTransport),
+			hasSession:       true,
+			failSendOnce:     true,
+		}
+		mux, err := NewTransportMux(TransportMuxConfig{Database: database, NTCP2: ntcp2})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := mux.Send(t.Context(), peer, foundation.I2NPMessage{}); err != nil {
+			t.Fatalf("mux.Send after pre-delivery displacement = %v, want nil", err)
+		}
+		_, _, _, sends := ntcp2.counts()
+		ntcp2.mu.Lock()
+		attempts := ntcp2.sendAttempts
+		prepares := ntcp2.prepareCalls
+		ntcp2.mu.Unlock()
+		if sends != 1 || attempts != 2 || prepares != 2 {
+			t.Fatalf("counts = (delivered=%d, attempts=%d, prepares=%d), want (1, 2, 2)", sends, attempts, prepares)
+		}
+	})
+
+	t.Run("prepare_session_retries_existing_session_displacement", func(t *testing.T) {
+		database, peer := muxTestPeer(t, true, false)
+		ntcp2 := &displacingMuxTransport{
+			muxTestTransport: new(muxTestTransport),
+			hasSession:       true,
+			failPrepareOnce:  true,
+		}
+		mux, err := NewTransportMux(TransportMuxConfig{Database: database, NTCP2: ntcp2})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sender, err := mux.PrepareSession(t.Context(), peer)
+		if err != nil {
+			t.Fatalf("PrepareSession(existing displaced) = %v, want nil", err)
+		}
+		if err := sender.Send(t.Context(), foundation.I2NPMessage{}); err != nil {
+			t.Fatalf("sender.Send = %v, want nil", err)
+		}
+	})
+
+	t.Run("prepare_session_retries_single_transport_post_dial_displacement", func(t *testing.T) {
+		database, peer := muxTestPeer(t, true, false)
+		ntcp2 := &displacingMuxTransport{
+			muxTestTransport: new(muxTestTransport),
+			hasSession:       false,
+			failPrepareOnce:  true,
+		}
+		mux, err := NewTransportMux(TransportMuxConfig{Database: database, NTCP2: ntcp2})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sender, err := mux.PrepareSession(t.Context(), peer)
+		if err != nil {
+			t.Fatalf("PrepareSession(single-transport displaced) = %v, want nil", err)
+		}
+		if err := sender.Send(t.Context(), foundation.I2NPMessage{}); err != nil {
+			t.Fatalf("sender.Send = %v, want nil", err)
+		}
+	})
+
+	t.Run("prepare_session_retries_coalesced_setup_post_dial_displacement", func(t *testing.T) {
+		database, peer := muxTestPeer(t, true, true)
+		ntcp2 := &displacingMuxTransport{
+			muxTestTransport: new(muxTestTransport),
+			hasSession:       false,
+			failPrepareOnce:  true,
+		}
+		ssu2 := &displacingMuxTransport{
+			muxTestTransport: new(muxTestTransport),
+			hasSession:       false,
+			failPrepareOnce:  true,
+		}
+		mux, err := NewTransportMux(TransportMuxConfig{Database: database, NTCP2: ntcp2, SSU2: ssu2})
+		if err != nil {
+			t.Fatal(err)
+		}
+		mux.random = bytes.NewReader([]byte{0}).Read
+		sender, err := mux.PrepareSession(t.Context(), peer)
+		if err != nil {
+			t.Fatalf("PrepareSession(coalesced displaced) = %v, want nil", err)
+		}
+		if err := sender.Send(t.Context(), foundation.I2NPMessage{}); err != nil {
+			t.Fatalf("sender.Send = %v, want nil", err)
+		}
+	})
+
+	t.Run("prepare_session_bounds_persistent_unavailable_without_spinning", func(t *testing.T) {
+		database, peer := muxTestPeer(t, true, false)
+		ntcp2 := &alwaysUnavailableMuxTransport{muxTestTransport: new(muxTestTransport)}
+		mux, err := NewTransportMux(TransportMuxConfig{Database: database, NTCP2: ntcp2})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := mux.PrepareSession(t.Context(), peer); !errors.Is(err, dataplane.RouterErrSessionUnavailable) {
+			t.Fatalf("PrepareSession(persistent unavailable) = %v, want RouterErrSessionUnavailable", err)
+		}
+		if got := ntcp2.prepareCalls.Load(); got > 2 {
+			t.Fatalf("PrepareSession spun %d times on persistent ErrSessionUnavailable, want <= 2", got)
+		}
+	})
+}
+
+type alwaysUnavailableMuxTransport struct {
+	*muxTestTransport
+	prepareCalls atomic.Int32
+}
+
+func (m *alwaysUnavailableMuxTransport) HasSession(foundation.Hash) bool { return true }
+
+func (m *alwaysUnavailableMuxTransport) PreparedSession(foundation.Hash) (dataplane.RouterSessionSender, error) {
+	m.prepareCalls.Add(1)
+	return nil, dataplane.RouterErrSessionUnavailable
+}
+
+func (m *alwaysUnavailableMuxTransport) DropSession(foundation.Hash) bool { return false }
+
+// Property under attack: when TransitSessionConnector flushes a queued batch
+// and its borrowed session is displaced before delivery (RouterErrSessionUnavailable),
+// it must re-borrow the winning replacement session and deliver the batch instead
+// of dropping queued transit frames.
+func TestTransitSessionConnectorRecoversFromPreDeliverySessionDisplacement(t *testing.T) {
+	database, peer := muxTestPeer(t, true, false)
+	deliveredCh := make(chan struct{}, 1)
+	ntcp2 := &displacingMuxTransport{
+		muxTestTransport: new(muxTestTransport),
+		hasSession:       false,
+		failSendOnce:     true,
+		deliveredCh:      deliveredCh,
+	}
+	mux, err := NewTransportMux(TransportMuxConfig{Database: database, NTCP2: ntcp2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mux.Start(t.Context(), dataplane.RouterTransportBindings{}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = mux.Close() })
+
+	connector := NewTransitSessionConnector(mux, func() uint64 { return 1_000 }, nil, nil)
+	t.Cleanup(func() { _ = connector.Close() })
+
+	msg := foundation.I2NPMessage{
+		Header:  foundation.I2NPHeader{Type: foundation.I2NPTunnelGateway, ID: 9, Expiration: 60_000},
+		Payload: []byte("transit-displaced"),
+	}
+	if !connector.Enqueue(peer, msg, dataplane.RouterErrSessionUnavailable) {
+		t.Fatal("Enqueue rejected valid transit delivery")
+	}
+	timer := time.NewTimer(3 * time.Second)
+	defer timer.Stop()
+	select {
+	case <-deliveredCh:
+	case <-timer.C:
+		t.Fatal("timed out waiting for transit flush after session displacement")
+	}
+	_, _, _, sends := ntcp2.counts()
+	ntcp2.mu.Lock()
+	attempts := ntcp2.sendAttempts
+	ntcp2.mu.Unlock()
+	if sends != 1 || attempts != 2 {
+		t.Fatalf("transit flush after displacement = (delivered=%d, attempts=%d), want (1, 2)", sends, attempts)
+	}
+
+	// Non-glare dead peer during flush: when no replacement session exists,
+	// sendTransitMessage must abort the entire coalesced batch immediately and
+	// enter cooldown without launching a second outbound dial cascade.
+	deadPeerDB, deadPeer := muxTestPeer(t, true, false)
+	firstDialStarted := make(chan struct{}, 1)
+	releaseFirstDial := make(chan struct{})
+	firstSendDone := make(chan struct{}, 1)
+	deadTransport := &deadAfterFirstSessionTransport{
+		muxTestTransport: new(muxTestTransport),
+		firstDialStarted: firstDialStarted,
+		releaseFirstDial: releaseFirstDial,
+		firstSendDone:    firstSendDone,
+	}
+	deadMux, err := NewTransportMux(TransportMuxConfig{Database: deadPeerDB, NTCP2: deadTransport})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := deadMux.Start(t.Context(), dataplane.RouterTransportBindings{}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = deadMux.Close() })
+	deadConn := NewTransitSessionConnector(deadMux, func() uint64 { return 2_000 }, nil, nil)
+	t.Cleanup(func() { _ = deadConn.Close() })
+
+	// Enqueue first message and wait until worker pauses inside EnsureSession #1,
+	// then enqueue messages 1..3 so all 4 deterministically coalesce into one batch.
+	firstDeadMsg := foundation.I2NPMessage{
+		Header:  foundation.I2NPHeader{Type: foundation.I2NPTunnelGateway, ID: 100, Expiration: 60_000},
+		Payload: []byte("drop-on-dead-peer"),
+	}
+	if !deadConn.Enqueue(deadPeer, firstDeadMsg, dataplane.RouterErrSessionUnavailable) {
+		t.Fatal("Enqueue(0) rejected valid transit message")
+	}
+	deadTimer := time.NewTimer(3 * time.Second)
+	defer deadTimer.Stop()
+	select {
+	case <-firstDialStarted:
+	case <-deadTimer.C:
+		t.Fatal("timed out waiting for initial transit EnsureSession")
+	}
+	for idx := 1; idx < 4; idx++ {
+		deadMsg := foundation.I2NPMessage{
+			Header:  foundation.I2NPHeader{Type: foundation.I2NPTunnelGateway, ID: uint32(100 + idx), Expiration: 60_000},
+			Payload: []byte("drop-on-dead-peer"),
+		}
+		if !deadConn.Enqueue(deadPeer, deadMsg, dataplane.RouterErrSessionUnavailable) {
+			t.Fatalf("Enqueue(%d) rejected valid transit message while dial paused", idx)
+		}
+	}
+	close(releaseFirstDial)
+	select {
+	case <-firstSendDone:
+	case <-deadTimer.C:
+		t.Fatal("timed out waiting for displaced transit send")
+	}
+	// Close waits for connectAndFlush to finish aborting batch[1:] and recording cooldown.
+	if err := deadConn.Close(); err != nil {
+		t.Fatalf("deadConn.Close: %v", err)
+	}
+	if got := deadTransport.ensureCalls.Load(); got != 1 {
+		t.Fatalf("dead peer ensureCalls = %d, want 1 (borrowReplacementSession must not launch a second dial)", got)
+	}
+	if got := deadTransport.sendAttempts.Load(); got != 1 {
+		t.Fatalf("dead peer sendAttempts = %d, want 1 (aborted remaining 3 batch messages immediately)", got)
+	}
+}
+
+type deadAfterFirstSessionTransport struct {
+	*muxTestTransport
+	ensureCalls      atomic.Int32
+	sendAttempts     atomic.Int32
+	firstDialStarted chan struct{}
+	releaseFirstDial chan struct{}
+	firstSendDone    chan struct{}
+}
+
+func (m *deadAfterFirstSessionTransport) HasSession(foundation.Hash) bool {
+	return m.ensureCalls.Load() == 1 && m.sendAttempts.Load() == 0
+}
+
+var errTestPeerUnreachable = errors.New("peer unreachable")
+
+func (m *deadAfterFirstSessionTransport) EnsureSession(context.Context, foundation.Hash) error {
+	if m.ensureCalls.Add(1) == 1 {
+		select {
+		case m.firstDialStarted <- struct{}{}:
+		default:
+		}
+		<-m.releaseFirstDial
+		return nil
+	}
+	return errTestPeerUnreachable
+}
+
+func (m *deadAfterFirstSessionTransport) PreparedSession(foundation.Hash) (dataplane.RouterSessionSender, error) {
+	if !m.HasSession(foundation.Hash{}) {
+		return nil, dataplane.RouterErrSessionUnavailable
+	}
+	return muxMessageSender(func(context.Context, foundation.I2NPMessage) error {
+		m.sendAttempts.Add(1)
+		select {
+		case m.firstSendDone <- struct{}{}:
+		default:
+		}
+		return dataplane.RouterErrSessionUnavailable
+	}), nil
+}
+
+func (m *deadAfterFirstSessionTransport) DropSession(foundation.Hash) bool { return false }

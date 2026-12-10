@@ -1750,3 +1750,170 @@ func TestVTLSX25519MLKEM768SecurityNegatives(t *testing.T) {
 		}
 	})
 }
+
+type gatedPassConn struct {
+	net.Conn
+	started     chan struct{}
+	release     chan struct{}
+	once        sync.Once
+	releaseOnce sync.Once
+}
+
+func (c *gatedPassConn) unblock() {
+	c.releaseOnce.Do(func() { close(c.release) })
+}
+
+func (c *gatedPassConn) Write(p []byte) (int, error) {
+	c.once.Do(func() {
+		close(c.started)
+		<-c.release
+	})
+	return c.Conn.Write(p)
+}
+
+func (c *gatedPassConn) Close() error {
+	c.unblock()
+	return c.Conn.Close()
+}
+
+// Property under attack: CloseWrites at full 64/64 writeQueueCapacity must never
+// overflow q.ring or drop/leak queued leases, must deliver all 64 queued frames
+// in strict FIFO order followed by FrameClose, must unblock waiting writers with
+// ErrClosed, and must keep the read half open after writeLoop exits.
+func TestVTLSCloseWritesFullQueueOrderAndHalfOpenRead(t *testing.T) {
+	p1, p2 := net.Pipe()
+	gated := &gatedPassConn{
+		Conn:    p1,
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	var secretA, secretB [32]byte
+	if _, err := rand.Read(secretA[:]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rand.Read(secretB[:]); err != nil {
+		t.Fatal(err)
+	}
+	cli, err := newSession(gated, veil.CipherSuiteAES128GCM, veil.GroupX25519, secretA, secretB)
+	if err != nil {
+		_ = p1.Close()
+		_ = p2.Close()
+		t.Fatal(err)
+	}
+	srv, err := newSession(p2, veil.CipherSuiteAES128GCM, veil.GroupX25519, secretB, secretA)
+	if err != nil {
+		_ = cli.Close()
+		_ = p2.Close()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = cli.Close()
+		_ = srv.Close()
+	})
+
+	if err := cli.WriteFrame(FrameI2NP, []byte("trigger")); err != nil {
+		t.Fatalf("trigger WriteFrame: %v", err)
+	}
+	<-gated.started
+
+	for i := range writeQueueCapacity {
+		payload := []byte{byte(i), byte(i ^ 0x5a), 0xaa, 0xbb}
+		if err := cli.WriteFrame(FrameI2NP, payload); err != nil {
+			t.Fatalf("queued WriteFrame(%d): %v", i, err)
+		}
+	}
+	if got := cli.writeQueueLen(); got != writeQueueCapacity {
+		t.Fatalf("writeQueueLen = %d, want %d", got, writeQueueCapacity)
+	}
+
+	blockedErr := make(chan error, 1)
+	go func() {
+		blockedErr <- cli.WriteFrameContext(t.Context(), FrameI2NP, []byte("over-capacity"))
+	}()
+	for {
+		cli.writeQueue.mu.Lock()
+		waiting := cli.writeQueue.notFull != nil
+		cli.writeQueue.mu.Unlock()
+		if waiting {
+			break
+		}
+		runtime.Gosched()
+	}
+
+	if err := cli.CloseWrites(FrameClose); err != nil {
+		t.Fatalf("CloseWrites at full queue: %v", err)
+	}
+	if err := <-blockedErr; !errors.Is(err, ErrClosed) {
+		t.Fatalf("blocked writer after CloseWrites = %v, want ErrClosed", err)
+	}
+	if !cli.WriteClosed() {
+		t.Fatal("WriteClosed() = false after CloseWrites")
+	}
+	if cli.closed.Load() {
+		t.Fatal("CloseWrites prematurely set closed=true")
+	}
+	if err := cli.WriteFrame(FrameI2NP, []byte("after-close")); !errors.Is(err, ErrClosed) {
+		t.Fatalf("WriteFrame after CloseWrites = %v, want ErrClosed", err)
+	}
+	if err := cli.CloseWrites(FrameClose); !errors.Is(err, ErrClosed) {
+		t.Fatalf("duplicate CloseWrites = %v, want ErrClosed", err)
+	}
+
+	type receivedFrame struct {
+		ft      uint8
+		payload []byte
+	}
+	var gotFrames []receivedFrame
+	stopRead := errors.New("saw-close")
+	readErrCh := make(chan error, 1)
+	go func() {
+		readErrCh <- srv.ReadFrames(func(ft uint8, payload []byte) error {
+			gotFrames = append(gotFrames, receivedFrame{ft: ft, payload: bytes.Clone(payload)})
+			if ft == FrameClose {
+				return stopRead
+			}
+			return nil
+		})
+	}()
+
+	gated.unblock()
+	if err := <-readErrCh; !errors.Is(err, stopRead) {
+		t.Fatalf("srv.ReadFrames = %v, want stopRead", err)
+	}
+	<-cli.writeDone
+
+	wantTotal := 1 + writeQueueCapacity + 1
+	if len(gotFrames) != wantTotal {
+		t.Fatalf("received %d frames, want %d", len(gotFrames), wantTotal)
+	}
+	if gotFrames[0].ft != FrameI2NP || !bytes.Equal(gotFrames[0].payload, []byte("trigger")) {
+		t.Fatalf("frame[0] = (%d, %q), want trigger", gotFrames[0].ft, gotFrames[0].payload)
+	}
+	for i := range writeQueueCapacity {
+		want := []byte{byte(i), byte(i ^ 0x5a), 0xaa, 0xbb}
+		got := gotFrames[i+1]
+		if got.ft != FrameI2NP || !bytes.Equal(got.payload, want) {
+			t.Fatalf("frame[%d] = (%d, %x), want (%d, %x)", i+1, got.ft, got.payload, FrameI2NP, want)
+		}
+	}
+	last := gotFrames[len(gotFrames)-1]
+	if last.ft != FrameClose || len(last.payload) != 0 {
+		t.Fatalf("final frame = (%d, len=%d), want FrameClose empty", last.ft, len(last.payload))
+	}
+
+	// Verify cli's read half remains open after CloseWrites flushed and writeLoop exited.
+	for i := range 3 {
+		msg := []byte{0x90, byte(i), 0x11, 0x22}
+		writeErrCh := make(chan error, 1)
+		go func() {
+			writeErrCh <- srv.WriteFrameSync(t.Context(), FrameI2NP, msg)
+		}()
+		ft, got, err := cli.ReadFrame()
+		if err != nil || ft != FrameI2NP || !bytes.Equal(got, msg) {
+			t.Fatalf("half-open ReadFrame(%d) = (%d, %x, %v), want (%d, %x, nil)", i, ft, got, err, FrameI2NP, msg)
+		}
+		if err := <-writeErrCh; err != nil {
+			t.Fatalf("srv.WriteFrameSync(%d): %v", i, err)
+		}
+	}
+}

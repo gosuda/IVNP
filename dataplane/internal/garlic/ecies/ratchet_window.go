@@ -153,6 +153,14 @@ func (m *RatchetManager) inboundPruneFloorLocked(set *tagSet, highWater, window 
 // +checklocks:m.mu
 func (m *RatchetManager) advanceInboundWindowLocked(set *tagSet, received uint32) error {
 	highWater := max(set.receivedHighWater, received+1)
+	// Dying glare-drain tagsets pre-derive InitialTagWindow tags on adoption
+	// and never derive speculative lookahead tags, so out-of-order delayed
+	// packets are never pruned and authenticated deliveries never fail on
+	// tag-budget exhaustion.
+	if set.glareDrain {
+		set.receivedHighWater = highWater
+		return nil
+	}
 	plan := func(window uint32) (uint32, int, uint32, error) {
 		target := min(uint32(65536), highWater+window)
 		needed := 0

@@ -578,3 +578,120 @@ func TestLeakCheckSSU2ManagerSessionLifecycle(t *testing.T) {
 	})
 	assertRouterZeroLeaseDelta(t, before, "SSU2Manager session lifecycle and staged early packet teardown")
 }
+
+func TestLeakCheckVQUICCrossedDialMigrationZeroLeaks(t *testing.T) {
+	before := pool.ActiveLeases()
+
+	now := time.Unix(1_750_000_000, 0)
+	mgr, err := NewVQUICManager(VQUICManagerConfig{
+		NetworkID:     105,
+		StaticPrivate: make([]byte, 32),
+		IdleTimeout:   time.Minute,
+		Keepalive:     10 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	localHash := foundation.Hash{0x80}
+	peer := foundation.Hash{0x10}
+	remote := netip.MustParseAddrPort("127.0.0.1:4455")
+	ring := newVQUICEgressRing(16, 4)
+	mgr.mu.Lock()
+	mgr.ctx = ctx
+	mgr.bindings = TransportBindings{LocalInfo: staticLocalInfo{hash: localHash}, Clock: transportTestClock{now: now}}
+	mgr.mu.Unlock()
+	mgr.runtimeState.Store(&vquicRuntimeState{egressRing: ring})
+
+	displaced := mgr.newSession(peer, false, [dataplanevquic.ConnIDLen]byte{11}, [dataplanevquic.ConnIDLen]byte{12}, remote, nil, nil, 1, 0, now)
+	if !mgr.installSession(ctx, displaced) {
+		t.Fatal("installSession(displaced) = false")
+	}
+	acquire := func(b []byte) *pool.Lease {
+		lease, ok := pool.AcquireLease(len(b))
+		if !ok {
+			t.Fatal("AcquireLease failed")
+		}
+		dst, ok := lease.Bytes(len(b))
+		if !ok {
+			lease.Release()
+			t.Fatal("lease.Bytes failed")
+		}
+		copy(dst, b)
+		return lease
+	}
+
+	var singleHdr [foundation.I2NPTransportHeaderLen]byte
+	singleHdr[0] = uint8(foundation.I2NPDatabaseLookup)
+	singleBody := append(singleHdr[:], []byte("leak-check")...)
+	singleFrame := make([]byte, 0, 1+dataplanevquic.VarIntLen(uint64(len(singleBody)))+len(singleBody))
+	singleFrame = append(singleFrame, dataplanevquic.FrameI2NPSingle)
+	singleFrame = dataplanevquic.AppendVarInt(singleFrame, uint64(len(singleBody)))
+	singleFrame = append(singleFrame, singleBody...)
+
+	var fragHdr [foundation.I2NPTransportHeaderLen]byte
+	fragHdr[0] = uint8(foundation.I2NPTunnelGateway)
+	fragFull := append(fragHdr[:], bytes.Repeat([]byte("X"), 32)...)
+	makeFrag := func(msgID uint32, totalLen, offset uint16, chunk []byte) []byte {
+		out := make([]byte, 1+10+len(chunk))
+		out[0] = dataplanevquic.FrameI2NPFrag
+		binary.BigEndian.PutUint32(out[1:5], msgID)
+		binary.BigEndian.PutUint16(out[5:7], totalLen)
+		binary.BigEndian.PutUint16(out[7:9], offset)
+		binary.BigEndian.PutUint16(out[9:11], uint16(len(chunk)))
+		copy(out[11:], chunk)
+		return out
+	}
+	chunk0 := makeFrag(5, uint16(len(fragFull)), 0, fragFull[:20])
+	chunk1 := makeFrag(5, uint16(len(fragFull)), 20, fragFull[20:])
+	orphan := makeFrag(6, 40, 20, bytes.Repeat([]byte("Y"), 20))
+	ri := []byte{dataplanevquic.FrameRouterInfo, 0, 2, 1, 2}
+
+	nowNano := mgr.monoNano(now)
+	displaced.mu.Lock()
+	displaced.nextMsgID = 6
+	displaced.lastActivityNano = nowNano
+	for idx, raw := range [][]byte{singleFrame, chunk0, orphan} {
+		lease := acquire(raw)
+		if !displaced.pushInFlightLocked(vquicInFlightEntry{
+			payloadLease: lease,
+			pn:           uint64(idx + 1),
+			sentAtNano:   nowNano,
+			nextSendNano: nowNano + int64(vquicDataInitialRTO),
+			payloadLen:   uint16(len(raw)),
+			wireLen:      uint16(len(raw) + 32),
+		}) {
+			lease.Release()
+			t.Fatal("pushInFlightLocked failed")
+		}
+		displaced.bytesInFlight += len(raw) + 32
+	}
+	displaced.priorityFrames = append(displaced.priorityFrames,
+		vquicPendingFrame{lease: acquire(singleFrame), n: len(singleFrame)},
+		vquicPendingFrame{lease: acquire(ri), n: len(ri), singleton: true},
+	)
+	displaced.priorityBytes = len(singleFrame) + len(ri)
+	displaced.pendingFrames = append(displaced.pendingFrames,
+		vquicPendingFrame{lease: acquire(chunk1), n: len(chunk1)},
+	)
+	displaced.pendingBytes = len(chunk1)
+	displaced.mu.Unlock()
+
+	winner := mgr.newSession(peer, true, [dataplanevquic.ConnIDLen]byte{13}, [dataplanevquic.ConnIDLen]byte{14}, remote, nil, nil, 1, 0, now)
+	if !mgr.installSession(ctx, winner) {
+		t.Fatal("installSession(winner) = false")
+	}
+	winner.mu.Lock()
+	migratedPrio := len(winner.priorityFrames) - winner.priorityHead
+	migratedBulk := len(winner.pendingFrames) - winner.pendingHead
+	winner.mu.Unlock()
+	if migratedPrio != 2 || migratedBulk != 2 {
+		winner.close()
+		ring.closeAndDrain()
+		t.Fatalf("migrated frames = (prio=%d, bulk=%d), want (2, 2)", migratedPrio, migratedBulk)
+	}
+	ring.closeAndDrain()
+	winner.close()
+	assertRouterZeroLeaseDelta(t, before, "VQUIC crossed-dial frame migration and teardown")
+}

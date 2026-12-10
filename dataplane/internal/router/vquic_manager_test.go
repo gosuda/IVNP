@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"net"
 	"net/netip"
 	"slices"
 	"testing"
@@ -960,7 +961,7 @@ func TestVQUICInstallPreferredInboundCancelsPendingOutboundDial(t *testing.T) {
 	localHash := foundation.Hash{0x80}
 	mgr.mu.Lock()
 	mgr.ctx = ctx
-	mgr.bindings = TransportBindings{LocalInfo: staticLocalInfo{hash: localHash}}
+	mgr.bindings = TransportBindings{LocalInfo: staticLocalInfo{hash: localHash}, Clock: transportTestClock{now: now}}
 	mgr.mu.Unlock()
 
 	// Case 1: local > peer => preferInboundSession == true. Installing the
@@ -1036,5 +1037,457 @@ func TestVQUICInstallPreferredInboundCancelsPendingOutboundDial(t *testing.T) {
 	mgr.mu.RUnlock()
 	if remaining2 == nil {
 		t.Fatal("m.dialing[nonPreferredPeer] unexpectedly deleted")
+	}
+}
+
+// Property under attack: when installSession replaces a live non-preferred
+// crossed-dial VQUIC session with the canonical winning session, complete
+// un-ACKed in-flight and queued I2NP frames (both FrameI2NPSingle and multi-
+// chunk FrameI2NPFrag) must migrate onto the winning session in FIFO order with
+// non-colliding msgID, while control/ACK frames and partially-ACKed orphan
+// fragments must not migrate.
+func TestVQUICInstallSessionMigratesCrossedDialI2NPFrames(t *testing.T) {
+	now := time.Unix(1_750_000_000, 0)
+	mgr, err := NewVQUICManager(VQUICManagerConfig{
+		NetworkID:     105,
+		StaticPrivate: make([]byte, 32),
+		IdleTimeout:   time.Minute,
+		Keepalive:     10 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	localHash := foundation.Hash{0x80}
+	peer := foundation.Hash{0x10} // local > peer => preferInboundSession == true
+	remote := netip.MustParseAddrPort("127.0.0.1:4441")
+
+	ring := newVQUICEgressRing(16, 4)
+	mgr.mu.Lock()
+	mgr.ctx = ctx
+	mgr.bindings = TransportBindings{LocalInfo: staticLocalInfo{hash: localHash}, Clock: transportTestClock{now: now}}
+	mgr.mu.Unlock()
+	mgr.runtimeState.Store(&vquicRuntimeState{egressRing: ring})
+
+	// Install non-preferred outbound session first.
+	displaced := mgr.newSession(peer, false, [dataplanevquic.ConnIDLen]byte{1}, [dataplanevquic.ConnIDLen]byte{2}, remote, nil, nil, 1, 0, now)
+	defer displaced.close()
+	if !mgr.installSession(ctx, displaced) {
+		t.Fatal("installSession(non-preferred outbound) = false, want true")
+	}
+
+	makeSingleFrame := func(i2npType foundation.I2NPMessageType, body []byte) []byte {
+		var hdr [foundation.I2NPTransportHeaderLen]byte
+		hdr[0] = uint8(i2npType)
+		total := len(hdr) + len(body)
+		out := make([]byte, 0, 1+dataplanevquic.VarIntLen(uint64(total))+total)
+		out = append(out, dataplanevquic.FrameI2NPSingle)
+		out = dataplanevquic.AppendVarInt(out, uint64(total))
+		out = append(out, hdr[:]...)
+		out = append(out, body...)
+		return out
+	}
+	makeFragFrame := func(msgID uint32, totalLen, offset uint16, chunk []byte) []byte {
+		out := make([]byte, 1+10+len(chunk))
+		out[0] = dataplanevquic.FrameI2NPFrag
+		binary.BigEndian.PutUint32(out[1:5], msgID)
+		binary.BigEndian.PutUint16(out[5:7], totalLen)
+		binary.BigEndian.PutUint16(out[7:9], offset)
+		binary.BigEndian.PutUint16(out[9:11], uint16(len(chunk)))
+		copy(out[11:], chunk)
+		return out
+	}
+	acquireCopy := func(b []byte) *pool.Lease {
+		lease, ok := pool.AcquireLease(len(b))
+		if !ok {
+			t.Fatal("AcquireLease failed")
+		}
+		dst, ok := lease.Bytes(len(b))
+		if !ok {
+			lease.Release()
+			t.Fatal("lease.Bytes failed")
+		}
+		copy(dst, b)
+		return lease
+	}
+
+	// Build:
+	// 1. Un-ACKed inFlight packet containing FrameACK (must NOT migrate) + priority FrameI2NPSingle (DatabaseLookup)
+	// 2. Un-ACKed inFlight packet containing chunk 0 of complete 2-chunk fragmented TunnelGateway (SYN), while chunk 1 is still in pendingFrames
+	// 3. Un-ACKed inFlight packet containing orphaned chunk 1 of msgID 99 (chunk 0 already ACKed -> must NOT migrate)
+	// 4. Queued priorityFrames: FrameI2NPSingle (DatabaseStore) + singleton FrameRouterInfo (must NOT migrate)
+	// 5. Queued pendingFrames: chunk 1 of msgID 7 + trailing bulk FrameI2NPSingle (Garlic)
+	lookupFrame := makeSingleFrame(foundation.I2NPDatabaseLookup, []byte("lookup-1"))
+	var ackPlusLookup []byte
+	ackPlusLookup = dataplanevquic.AppendACKRanges(ackPlusLookup, 0, []dataplanevquic.ACKRange{{Start: 0, End: 0}})
+	ackPlusLookup = append(ackPlusLookup, lookupFrame...)
+
+	var synHdr [foundation.I2NPTransportHeaderLen]byte
+	synHdr[0] = uint8(foundation.I2NPTunnelGateway)
+	synFull := append(synHdr[:], bytes.Repeat([]byte("S"), 40)...)
+	synChunk0 := makeFragFrame(7, uint16(len(synFull)), 0, synFull[:25])
+	synChunk1 := makeFragFrame(7, uint16(len(synFull)), 25, synFull[25:])
+	orphanChunk1 := makeFragFrame(99, 60, 30, bytes.Repeat([]byte("O"), 30))
+
+	storeFrame := makeSingleFrame(foundation.I2NPDatabaseStore, []byte("store-2"))
+	riFrame := []byte{dataplanevquic.FrameRouterInfo, 0, 2, 0xaa, 0xbb}
+	garlicFrame := makeSingleFrame(foundation.I2NPGarlic, []byte("garlic-3"))
+
+	nowNano := mgr.monoNano(now)
+	displaced.mu.Lock()
+	displaced.nextMsgID = 99
+	displaced.lastActivityNano = nowNano
+	pushInFlight := func(pn uint64, raw []byte) {
+		lease := acquireCopy(raw)
+		if !displaced.pushInFlightLocked(vquicInFlightEntry{
+			payloadLease: lease,
+			pn:           pn,
+			sentAtNano:   nowNano,
+			nextSendNano: nowNano + int64(vquicDataInitialRTO),
+			payloadLen:   uint16(len(raw)),
+			wireLen:      uint16(len(raw) + 32),
+		}) {
+			lease.Release()
+			t.Fatal("pushInFlightLocked failed")
+		}
+		displaced.bytesInFlight += len(raw) + 32
+	}
+	pushInFlight(1, ackPlusLookup)
+	pushInFlight(2, synChunk0)
+	pushInFlight(3, orphanChunk1)
+
+	displaced.priorityFrames = append(displaced.priorityFrames,
+		vquicPendingFrame{lease: acquireCopy(storeFrame), n: len(storeFrame)},
+		vquicPendingFrame{lease: acquireCopy(riFrame), n: len(riFrame), singleton: true},
+	)
+	displaced.priorityBytes = len(storeFrame) + len(riFrame)
+
+	displaced.pendingFrames = append(displaced.pendingFrames,
+		vquicPendingFrame{lease: acquireCopy(synChunk1), n: len(synChunk1)},
+		vquicPendingFrame{lease: acquireCopy(garlicFrame), n: len(garlicFrame)},
+	)
+	displaced.pendingBytes = len(synChunk1) + len(garlicFrame)
+	displaced.mu.Unlock()
+
+	// Replace with canonical preferred inbound session.
+	winner := mgr.newSession(peer, true, [dataplanevquic.ConnIDLen]byte{3}, [dataplanevquic.ConnIDLen]byte{4}, remote, nil, nil, 1, 0, now)
+	defer winner.close()
+	if !mgr.installSession(ctx, winner) {
+		t.Fatal("installSession(preferred inbound winner) = false, want true")
+	}
+
+	winner.mu.Lock()
+	gotNextMsgID := winner.nextMsgID
+	var prioRaw, bulkRaw [][]byte
+	for i := winner.priorityHead; i < len(winner.priorityFrames); i++ {
+		f := winner.priorityFrames[i]
+		b, ok := f.lease.Bytes(f.n)
+		if !ok {
+			winner.mu.Unlock()
+			t.Fatal("priority migrated lease invalid")
+		}
+		prioRaw = append(prioRaw, slices.Clone(b))
+	}
+	for i := winner.pendingHead; i < len(winner.pendingFrames); i++ {
+		f := winner.pendingFrames[i]
+		b, ok := f.lease.Bytes(f.n)
+		if !ok {
+			winner.mu.Unlock()
+			t.Fatal("bulk migrated lease invalid")
+		}
+		bulkRaw = append(bulkRaw, slices.Clone(b))
+	}
+	winner.mu.Unlock()
+
+	if gotNextMsgID < 99 {
+		t.Fatalf("winner.nextMsgID = %d, want >= 99 to prevent msgID collision", gotNextMsgID)
+	}
+	if len(prioRaw) != 2 {
+		t.Fatalf("migrated priority frames = %d, want 2 (lookup from inFlight + store from priorityFrames; no ACK/RouterInfo)", len(prioRaw))
+	}
+	if !bytes.Equal(prioRaw[0], lookupFrame) || !bytes.Equal(prioRaw[1], storeFrame) {
+		t.Fatalf("priority migrated payloads mismatch:\n got[0]=%x want=%x\n got[1]=%x want=%x", prioRaw[0], lookupFrame, prioRaw[1], storeFrame)
+	}
+	if len(bulkRaw) != 3 {
+		t.Fatalf("migrated bulk frames = %d, want 3 (synChunk0 + synChunk1 + garlicFrame; no orphanChunk1)", len(bulkRaw))
+	}
+	if !bytes.Equal(bulkRaw[0], synChunk0) || !bytes.Equal(bulkRaw[1], synChunk1) || !bytes.Equal(bulkRaw[2], garlicFrame) {
+		t.Fatalf("bulk migrated payloads mismatch:\n got[0]=%x want=%x\n got[1]=%x want=%x\n got[2]=%x want=%x",
+			bulkRaw[0], synChunk0, bulkRaw[1], synChunk1, bulkRaw[2], garlicFrame)
+	}
+
+	// Same-direction replacement (peer restart) must NOT migrate stale frames.
+	restart := mgr.newSession(peer, true, [dataplanevquic.ConnIDLen]byte{5}, [dataplanevquic.ConnIDLen]byte{6}, remote, nil, nil, 1, 0, now)
+	defer restart.close()
+	if !mgr.installSession(ctx, restart) {
+		t.Fatal("installSession(same-direction restart) = false, want true")
+	}
+	restart.mu.Lock()
+	restartPrio := len(restart.priorityFrames) - restart.priorityHead
+	restartBulk := len(restart.pendingFrames) - restart.pendingHead
+	restart.mu.Unlock()
+	if restartPrio != 0 || restartBulk != 0 {
+		t.Fatalf("same-direction replacement unexpectedly migrated frames: prio=%d bulk=%d", restartPrio, restartBulk)
+	}
+
+	// Long-lived active opposite-direction session (createdAtNano older than 3s
+	// grace even though lastActivityNano is fresh) must NOT migrate stale frames.
+	oldOutbound := mgr.newSession(peer, false, [dataplanevquic.ConnIDLen]byte{7}, [dataplanevquic.ConnIDLen]byte{8}, remote, nil, nil, 1, 0, now.Add(-10*time.Second))
+	defer oldOutbound.close()
+	oldOutbound.mu.Lock()
+	oldOutbound.lastActivityNano = nowNano
+	oldOutbound.pendingFrames = append(oldOutbound.pendingFrames, vquicPendingFrame{lease: acquireCopy(garlicFrame), n: len(garlicFrame)})
+	oldOutbound.pendingBytes = len(garlicFrame)
+	oldOutbound.mu.Unlock()
+	mgr.mu.Lock()
+	mgr.sessionsByPeer[peer] = oldOutbound
+	mgr.mu.Unlock()
+	freshInbound := mgr.newSession(peer, true, [dataplanevquic.ConnIDLen]byte{9}, [dataplanevquic.ConnIDLen]byte{10}, remote, nil, nil, 1, 0, now)
+	defer freshInbound.close()
+	if !mgr.installSession(ctx, freshInbound) {
+		t.Fatal("installSession(freshInbound over oldOutbound) = false, want true")
+	}
+	freshInbound.mu.Lock()
+	oldMigBulk := len(freshInbound.pendingFrames) - freshInbound.pendingHead
+	freshInbound.mu.Unlock()
+	if oldMigBulk != 0 {
+		t.Fatalf("long-lived active session migrated %d stale frames, want 0", oldMigBulk)
+	}
+	oldOutbound.mu.Lock()
+	oldClosed := oldOutbound.closed
+	oldOutbound.mu.Unlock()
+	if !oldClosed {
+		t.Fatal("replaced session was not closed atomically during installSessionDeferredTX")
+	}
+
+	// Bulk FIFO stop-on-overflow + live-cipher scheduleTX verification:
+	// fill 63 KiB of bulk frames, then a 2 KiB fragmented bulk message (exceeds
+	// 64 KiB cap), followed by a small 32B trailing bulk frame. The trailing
+	// bulk frame must NOT overtake the skipped 2 KiB predecessor.
+	var liveSecret [32]byte
+	for i := range liveSecret {
+		liveSecret[i] = 0x42
+	}
+	liveSendCipher, err := dataplanevquic.NewAESPacketCipher(liveSecret, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	overflowSrc := mgr.newSession(peer, false, [dataplanevquic.ConnIDLen]byte{11}, [dataplanevquic.ConnIDLen]byte{12}, remote, nil, nil, 1, 0, now)
+	defer overflowSrc.close()
+	bigSingle := makeSingleFrame(foundation.I2NPTunnelGateway, bytes.Repeat([]byte("B"), 1260))
+	overflowSrc.mu.Lock()
+	// 50 * ~1273 B = ~63,650 B (leaves < 2 KiB headroom in 64 KiB cap).
+	for range 50 {
+		overflowSrc.pendingFrames = append(overflowSrc.pendingFrames, vquicPendingFrame{lease: acquireCopy(bigSingle), n: len(bigSingle)})
+		overflowSrc.pendingBytes += len(bigSingle)
+	}
+	var skippedHdr [foundation.I2NPTransportHeaderLen]byte
+	skippedHdr[0] = uint8(foundation.I2NPTunnelGateway)
+	skippedFull := append(skippedHdr[:], bytes.Repeat([]byte("K"), 2200)...)
+	skippedC0 := makeFragFrame(77, uint16(len(skippedFull)), 0, skippedFull[:1100])
+	skippedC1 := makeFragFrame(77, uint16(len(skippedFull)), 1100, skippedFull[1100:])
+	trailingSmall := makeSingleFrame(foundation.I2NPTunnelGateway, []byte("tail-must-not-overtake"))
+	overflowSrc.pendingFrames = append(overflowSrc.pendingFrames,
+		vquicPendingFrame{lease: acquireCopy(skippedC0), n: len(skippedC0)},
+		vquicPendingFrame{lease: acquireCopy(skippedC1), n: len(skippedC1)},
+		vquicPendingFrame{lease: acquireCopy(trailingSmall), n: len(trailingSmall)},
+	)
+	overflowSrc.pendingBytes += len(skippedC0) + len(skippedC1) + len(trailingSmall)
+	overflowSrc.mu.Unlock()
+	mgr.mu.Lock()
+	mgr.sessionsByPeer[peer] = overflowSrc
+	mgr.mu.Unlock()
+
+	liveWinner := mgr.newSession(peer, true, [dataplanevquic.ConnIDLen]byte{13}, [dataplanevquic.ConnIDLen]byte{14}, remote, liveSendCipher, nil, 1, 0, now)
+	defer liveWinner.close()
+	installed, scheduleTX := mgr.installSessionDeferredTX(ctx, liveWinner)
+	if !installed || !scheduleTX {
+		t.Fatalf("installSessionDeferredTX(liveWinner) = (installed=%v, scheduleTX=%v), want (true, true)", installed, scheduleTX)
+	}
+	liveWinner.mu.Lock()
+	migratedBulkCount := len(liveWinner.pendingFrames) - liveWinner.pendingHead
+	liveWinner.mu.Unlock()
+	if migratedBulkCount != 50 {
+		t.Fatalf("overflow migrated bulk frames = %d, want exactly 50 (trailing small frame must not overtake skipped 2 KiB predecessor)", migratedBulkCount)
+	}
+}
+
+func TestVQUICAwaitServerReplyBuffersEarlyReorderedDataPacket(t *testing.T) {
+	mgr, err := NewVQUICManager(VQUICManagerConfig{
+		NetworkID:     105,
+		StaticPrivate: make([]byte, 32),
+		IdleTimeout:   time.Minute,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var secret [32]byte
+	for i := range secret {
+		secret[i] = 0x33
+	}
+	serverSend, err := dataplanevquic.NewAESPacketCipher(secret, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer serverSend.Wipe()
+	clientRecv, err := dataplanevquic.NewAESPacketCipher(secret, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clientRecv.Wipe()
+
+	dcid := [dataplanevquic.ConnIDLen]byte{1, 2, 3, 4, 5, 6, 7, 8}
+	// Packet 1 (PN=1): migrated I2NP frame arriving ahead of ServerRouterInfo.
+	var earlyPlain []byte
+	earlyPlain = append(earlyPlain, dataplanevquic.FrameI2NPSingle)
+	earlyPlain = dataplanevquic.AppendVarInt(earlyPlain, 12)
+	earlyPlain = append(earlyPlain, bytes.Repeat([]byte{0xab}, 12)...)
+	earlyWire, err := dataplanevquic.BuildShortHeaderPacket(dcid, 1, false, earlyPlain, serverSend)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Packet 0 (PN=0): ServerRouterInfo reply.
+	riBytes := []byte("router-info-payload")
+	var riPlain []byte
+	riPlain = append(riPlain, dataplanevquic.FrameRouterInfo, 0, byte(len(riBytes)))
+	riPlain = append(riPlain, riBytes...)
+	riWire, err := dataplanevquic.BuildShortHeaderPacket(dcid, 0, false, riPlain, serverSend)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	udpConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer udpConn.Close()
+	mgr.mu.Lock()
+	mgr.conn = udpConn
+	mgr.mu.Unlock()
+
+	// Unbuffered channel has cap == 0 so awaitServerReply's initial drain is a
+	// no-op and our goroutine deterministically feeds earlyWire then riWire
+	// right after writeUDP(clientFin).
+	replyCh := make(chan []byte)
+	go func() {
+		replyCh <- slices.Clone(earlyWire)
+		replyCh <- slices.Clone(riWire)
+	}()
+	remote := udpConn.LocalAddr().(*net.UDPAddr).AddrPort()
+	reply, err := mgr.awaitServerReply(t.Context(), remote, []byte("fin"), replyCh, dataplanevquic.ConnIDLen, clientRecv)
+	if err != nil {
+		t.Fatalf("awaitServerReply = %v", err)
+	}
+	if !bytes.Equal(reply.routerInfo, riBytes) {
+		t.Fatalf("routerInfo = %q, want %q", reply.routerInfo, riBytes)
+	}
+	if len(reply.earlyPackets) != 1 || !bytes.Equal(reply.earlyPackets[0], earlyWire) {
+		t.Fatalf("earlyPackets = %d (first match=%v), want 1 exact raw ciphertext packet", len(reply.earlyPackets), len(reply.earlyPackets) == 1 && bytes.Equal(reply.earlyPackets[0], earlyWire))
+	}
+
+	// Verify installOutboundSession atomically detaches tracker, drains replyCh
+	// into sess.earlyInbound, and processShortHeaderForSession delivers early
+	// packets [PN=1, PN=2] strictly ahead of live PN=3.
+	makeI2NPWire := func(pn uint64, id uint32) []byte {
+		var hdr [foundation.I2NPTransportHeaderLen]byte
+		hdr[0] = uint8(foundation.I2NPDatabaseLookup)
+		binary.BigEndian.PutUint32(hdr[1:5], id)
+		var p []byte
+		p = append(p, dataplanevquic.FrameI2NPSingle)
+		p = dataplanevquic.AppendVarInt(p, uint64(len(hdr)))
+		p = append(p, hdr[:]...)
+		w, wErr := dataplanevquic.BuildShortHeaderPacket(dcid, pn, false, p, serverSend)
+		if wErr != nil {
+			t.Fatal(wErr)
+		}
+		return w
+	}
+	pkt1 := makeI2NPWire(1, 101)
+	pkt2 := makeI2NPWire(2, 102)
+	pkt3 := makeI2NPWire(3, 103)
+
+	recvCipher2, err := dataplanevquic.NewAESPacketCipher(secret, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	now := time.Unix(1_750_000_000, 0)
+	mgr.mu.Lock()
+	mgr.ctx = ctx
+	mgr.bindings = TransportBindings{Clock: transportTestClock{now: now}}
+	tracker := &vquicOutboundHandshake{
+		serverFlightCh: make(chan []byte, 4),
+		replyCh:        make(chan []byte, 4),
+		remote:         remote,
+		scid:           dcid,
+	}
+	tracker.replyCh <- slices.Clone(pkt2)
+	mgr.outboundBySCID[dcid] = tracker
+	mgr.mu.Unlock()
+
+	sess := mgr.newSession(foundation.Hash{0x44}, false, dcid, dcid, remote, nil, recvCipher2, 1, 0, now)
+	defer sess.close()
+	if !mgr.installOutboundSession(ctx, sess, tracker, false, dcid, remote, [][]byte{slices.Clone(pkt1)}) {
+		t.Fatal("installOutboundSession = false, want true")
+	}
+	tracker.mu.Lock()
+	detached := tracker.detached
+	tracker.mu.Unlock()
+	if !detached {
+		t.Fatal("tracker.detached = false after installOutboundSession")
+	}
+	if gotNext := sess.nextWorkNano.Load(); gotNext != 0 {
+		t.Fatalf("sess.nextWorkNano after installOutboundSession with earlyInbound = %d, want 0", gotNext)
+	}
+
+	// Verify tickMaintenance runs maintainSession immediately (since nextWorkNano == 0)
+	// and re-enqueues an early-inbound wake onto authQueues when the initial wake dropped.
+	authQ := make(chan vquicInboundJob, 2)
+	mgr.runtimeState.Store(&vquicRuntimeState{
+		bindings:   TransportBindings{Clock: transportTestClock{now: now}},
+		authQueues: []chan vquicInboundJob{authQ},
+	})
+	mgr.tickMaintenance(false, nil)
+	select {
+	case wake := <-authQ:
+		if wake.earlySess != sess {
+			t.Fatalf("maintenance earlySess = %p, want %p", wake.earlySess, sess)
+		}
+	default:
+		t.Fatal("tickMaintenance did not re-enqueue early-inbound wake despite pending earlyInbound")
+	}
+
+	dispatchCh := make(chan vquicDispatchItem, 8)
+	var parsed dataplanevquic.ParsedFrames
+	// Deliver live pkt3 first: processShortHeaderForSession must drain pkt1 and pkt2 ahead of pkt3.
+	mgr.processShortHeaderForSession(sess, slices.Clone(pkt3), remote, &parsed, dispatchCh)
+	var gotIDs []uint32
+	for len(dispatchCh) > 0 {
+		item := <-dispatchCh
+		if data, ok := item.lease.Bytes(item.n); ok && len(data) >= foundation.I2NPTransportHeaderLen {
+			gotIDs = append(gotIDs, binary.BigEndian.Uint32(data[1:5]))
+		}
+		item.lease.Release()
+	}
+	if !slices.Equal(gotIDs, []uint32{101, 102, 103}) {
+		t.Fatalf("early+live dispatch order = %v, want [101 102 103]", gotIDs)
+	}
+
+	// Verify drainEarlyInboundForSession restores nextWorkNano even when all drained
+	// early packets fail AEAD and exit before normal packet processing updates nextWorkNano.
+	sess.mu.Lock()
+	sess.earlyInbound = [][]byte{[]byte("invalid-short-header")}
+	sess.hasEarlyInbound.Store(true)
+	sess.recomputeNextWorkNanoLocked(mgr.idleTimeout, sess.effectiveKeepaliveLocked(mgr.keepalive))
+	armed := sess.nextWorkNano.Load()
+	sess.mu.Unlock()
+	if armed != 0 {
+		t.Fatalf("recomputeNextWorkNanoLocked with earlyInbound = %d, want 0", armed)
+	}
+	mgr.drainEarlyInboundForSession(sess, remote, &parsed, dispatchCh)
+	if restored := sess.nextWorkNano.Load(); restored == 0 {
+		t.Fatal("drainEarlyInboundForSession left nextWorkNano = 0 after clearing earlyInbound")
 	}
 }

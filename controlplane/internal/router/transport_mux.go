@@ -349,13 +349,35 @@ func (m *TransportMux) Status() dataplane.RouterTransportStatus {
 }
 
 // Send uses the prepared handle's cancellation contract through serialized I/O.
-// A write attempt is terminal for this message, including cancellation.
+// A pre-delivery RouterErrSessionUnavailable (zero bytes written, e.g. crossed-
+// dial session displacement) re-borrows an already-installed replacement
+// session once without launching a second dial cascade; any write attempt is
+// terminal.
 func (m *TransportMux) Send(ctx context.Context, peer foundation.Hash, message foundation.I2NPMessage) error {
 	sender, err := m.PrepareSession(ctx, peer)
 	if err != nil {
 		return err
 	}
-	return sender.Send(ctx, message)
+	err = sender.Send(ctx, message)
+	if err == nil || !errors.Is(err, dataplane.RouterErrSessionUnavailable) || ctx.Err() != nil || m.isSetupClosed() {
+		return err
+	}
+	if replacement, ok := m.borrowReplacementSession(peer, sender); ok {
+		return replacement.Send(ctx, message)
+	}
+	return err
+}
+
+func sameRouterSessionSender(a, b dataplane.RouterSessionSender) (same bool) {
+	if a == nil || b == nil {
+		return false
+	}
+	defer func() {
+		if recover() != nil {
+			same = false
+		}
+	}()
+	return a == b
 }
 
 // EnsureSession authenticates one selected public transport without sending an
@@ -365,12 +387,55 @@ func (m *TransportMux) EnsureSession(ctx context.Context, peer foundation.Hash) 
 	return err
 }
 
+// BorrowExistingSession borrows a currently installed viable session for peer
+// without initiating any outbound dial cascade.
+func (m *TransportMux) BorrowExistingSession(peer foundation.Hash) (dataplane.RouterSessionSender, bool) {
+	return m.borrowExistingSession(peer, true)
+}
+
+func (m *TransportMux) borrowReplacementSession(peer foundation.Hash, displaced dataplane.RouterSessionSender) (dataplane.RouterSessionSender, bool) {
+	replacement, ok := m.borrowExistingSession(peer, false)
+	if !ok || sameRouterSessionSender(displaced, replacement) {
+		return nil, false
+	}
+	return replacement, true
+}
+
+func (m *TransportMux) borrowExistingSession(peer foundation.Hash, recordReuse bool) (dataplane.RouterSessionSender, bool) {
+	if m == nil {
+		return nil, false
+	}
+	ordered := [4]dataplane.RouterTransportManager{m.vquic, m.vtls, m.ntcp2, m.ssu2}
+	for _, manager := range ordered {
+		if manager == nil {
+			continue
+		}
+		preferred, ok := manager.(preferredSessionManager)
+		if !ok || !m.sessionViable(manager, peer) {
+			continue
+		}
+		sender, err := m.prepareTransportSession(preferred, peer)
+		if err != nil {
+			continue
+		}
+		if recordReuse && m.metrics != nil {
+			m.metrics.IncTransportSessionReuses()
+			if manager == m.ssu2 {
+				m.metrics.IncTransportSSU2Promotions()
+			}
+		}
+		return sender, true
+	}
+	return nil, false
+}
+
 // PrepareSession performs bounded setup and returns a borrowed delivery handle.
 // Dual-transport peers coalesce concurrent setups per peer so parallel callers
 // cannot race Happy Eyeballs and drop each other's winning transport; single-
 // transport peers delegate directly to the child manager's own dial coalescing.
 // Retry ends before the first write; the handle never reselects a transport.
 func (m *TransportMux) PrepareSession(ctx context.Context, peer foundation.Hash) (dataplane.RouterSessionSender, error) {
+	existingDisplacedRetries := 0
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -379,7 +444,12 @@ func (m *TransportMux) PrepareSession(ctx context.Context, peer foundation.Hash)
 			if err != nil {
 				return nil, err
 			}
-			return m.prepareTransportSession(manager, peer)
+			sender, err := m.prepareTransportSession(manager, peer)
+			if err != nil && errors.Is(err, dataplane.RouterErrSessionUnavailable) && existingDisplacedRetries < 1 && !m.isSetupClosed() && ctx.Err() == nil {
+				existingDisplacedRetries++
+				continue
+			}
+			return sender, err
 		}
 		caps, ok := m.capabilities(peer)
 		if !ok {
@@ -389,17 +459,34 @@ func (m *TransportMux) PrepareSession(ctx context.Context, peer foundation.Hash)
 			if err := m.establishSingleTransport(ctx, primary, peer); err != nil {
 				return nil, err
 			}
-			return m.prepareTransportSession(primary, peer)
+			sender, err := m.prepareTransportSession(primary, peer)
+			return m.recoverPostDialDisplacement(ctx, peer, sender, err)
 		}
 		attempt := m.acquireSetupAttempt(ctx, peer)
 		if attempt == nil {
 			return nil, ErrTransportUnavailable
 		}
 		sender, retry, err := m.awaitSetupAttempt(ctx, peer, attempt)
-		if !retry {
-			return sender, err
+		if retry {
+			continue
 		}
+		return m.recoverPostDialDisplacement(ctx, peer, sender, err)
 	}
+}
+
+func (m *TransportMux) recoverPostDialDisplacement(
+	ctx context.Context,
+	peer foundation.Hash,
+	sender dataplane.RouterSessionSender,
+	err error,
+) (dataplane.RouterSessionSender, error) {
+	if err == nil || !errors.Is(err, dataplane.RouterErrSessionUnavailable) || m.isSetupClosed() || ctx.Err() != nil {
+		return sender, err
+	}
+	if replacement, ok := m.borrowExistingSession(peer, false); ok {
+		return replacement, nil
+	}
+	return sender, err
 }
 
 func (m *TransportMux) establishSingleTransport(ctx context.Context, primary dataplane.RouterTransportManager, peer foundation.Hash) error {

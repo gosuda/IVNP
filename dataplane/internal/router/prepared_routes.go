@@ -77,10 +77,21 @@ type preparedRouteEntry struct {
 	installation    uint64
 	responseVersion uint64
 	retireMu        sync.Mutex
+	activeCount     atomic.Int32
 	// +checklocks:retireMu
 	wiping bool
 	// +checklocks:retireMu
 	wiped bool
+}
+
+func (r *preparedRouteEntry) acquire() {
+	r.active.Add(1)
+	r.activeCount.Add(1)
+}
+
+func (r *preparedRouteEntry) release() {
+	r.active.Done()
+	r.activeCount.Add(-1)
 }
 
 type localLeaseSetSnapshot struct {
@@ -246,6 +257,17 @@ func (s *PreparedRouteSender) evictForInstallLocked(remote foundation.Hash) *pre
 // +checklocksexclude:s.lifecycleMu
 // +checklocksexclude:s.routesMu
 func (s *PreparedRouteSender) InstallRoute(route PreparedRoute) error {
+	_, err := s.installRoute(route, false)
+	return err
+}
+
+// InstallRouteWithReceipt atomically installs route and returns its
+// PreparedRouteReceipt under routesMu, eliminating InstallRoute -> RouteReceipt
+// TOCTOU windows under concurrent handshake preparation.
+//
+// +checklocksexclude:s.lifecycleMu
+// +checklocksexclude:s.routesMu
+func (s *PreparedRouteSender) InstallRouteWithReceipt(route PreparedRoute) (PreparedRouteReceipt, error) {
 	return s.installRoute(route, false)
 }
 
@@ -256,29 +278,30 @@ func (s *PreparedRouteSender) InstallRoute(route PreparedRoute) error {
 // +checklocksexclude:s.lifecycleMu
 // +checklocksexclude:s.routesMu
 func (s *PreparedRouteSender) InstallConfirmedRoute(route PreparedRoute) error {
-	return s.installRoute(route, true)
+	_, err := s.installRoute(route, true)
+	return err
 }
 
 // +checklocksexclude:s.lifecycleMu
 // +checklocksexclude:s.routesMu
-func (s *PreparedRouteSender) installRoute(route PreparedRoute, confirmed bool) error {
+func (s *PreparedRouteSender) installRoute(route PreparedRoute, confirmed bool) (PreparedRouteReceipt, error) {
 	if err := s.validateRoute(route); err != nil {
-		return err
+		return PreparedRouteReceipt{}, err
 	}
 	s.lifecycleMu.RLock()
 	defer s.lifecycleMu.RUnlock()
 	if s.released {
-		return ErrDataPlaneConfig
+		return PreparedRouteReceipt{}, ErrDataPlaneConfig
 	}
 	s.routesMu.Lock()
 	if route.Generation != s.generation {
 		s.routesMu.Unlock()
-		return ErrRouteGeneration
+		return PreparedRouteReceipt{}, ErrRouteGeneration
 	}
 	// Detached snapshots retain keys until their admitted writes finish.
 	if len(s.routes)+len(s.retiring) >= 2*s.routeCapacity {
 		s.routesMu.Unlock()
-		return ErrRoutePreparationBusy
+		return PreparedRouteReceipt{}, ErrRoutePreparationBusy
 	}
 	previous := s.evictForInstallLocked(route.Remote)
 	entry := s.newRouteEntry(route)
@@ -286,11 +309,12 @@ func (s *PreparedRouteSender) installRoute(route PreparedRoute, confirmed bool) 
 		entry.responseVersion = 1
 	}
 	s.routes[route.Remote] = entry
+	receipt := s.receiptForEntry(entry, false)
 	s.routesMu.Unlock()
 	if previous != nil {
 		s.retireRouteEntry(previous)
 	}
-	return nil
+	return receipt, nil
 }
 
 // InstallProbeRoute installs a transient route slot for a concurrent Happy
@@ -531,7 +555,7 @@ func (s *PreparedRouteSender) acquireRoute(remote foundation.Hash) (*preparedRou
 		return nil, ErrPreparedRouteMissing
 	}
 	s.touchRouteUsed(route, now)
-	route.active.Add(1)
+	route.acquire()
 	return route, nil
 }
 
@@ -553,7 +577,7 @@ func (s *PreparedRouteSender) acquireProbeRoute(receipt PreparedRouteReceipt) (*
 		return nil, ErrPreparedRouteMissing
 	}
 	s.touchRouteUsed(entry, now)
-	entry.active.Add(1)
+	entry.acquire()
 	return entry, nil
 }
 
@@ -638,6 +662,17 @@ func (s *PreparedRouteSender) RetireUnresponsiveRoute(receipt PreparedRouteRecei
 		return false
 	}
 	delete(s.routes, receipt.Remote)
+	// Fast path: once detached under routesMu, no future caller can acquire
+	// entry. When activeCount is already zero, active.Done() happened-before
+	// activeCount.Add(-1), so entry.retire() is strictly non-blocking. Running
+	// it before routesMu.Unlock() preserves the InvalidateRoutes key-wipe
+	// barrier without occupying retiring capacity or spawning a goroutine.
+	if entry.activeCount.Load() == 0 {
+		entry.retire()
+		s.routesMu.Unlock()
+		s.lifecycleMu.RUnlock()
+		return true
+	}
 	s.retiring[entry] = struct{}{}
 	s.routesMu.Unlock()
 	// The route-capacity bound also bounds these draining retirements. Release
