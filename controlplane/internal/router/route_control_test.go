@@ -1723,3 +1723,107 @@ func TestResolveRouteRespectsOutboundCryptoTypesPreferenceAndFailClosed(t *testi
 		}
 	})
 }
+
+// Property under attack: concurrent PrepareHandshake calls for the same remote
+// (e.g. outbound DialStream racing an inbound SYN) must not fail with
+// RouterErrPreparedRouteMissing when one caller detaches an unconfirmed route
+// between PrepareDestination and RouteReceipt or before feedback.SendTunnel.
+func TestPrepareHandshakeSurvivesConcurrentUnconfirmedRouteRetirement(t *testing.T) {
+	t.Run("deterministic_retirement_between_prepare_and_receipt", func(t *testing.T) {
+		sender, deliveries, _ := routeControlFixture(t, nil)
+		remote := deliveries[0].To
+
+		var retiredOnce atomic.Bool
+		sender.onPreparedRoute = func(r foundation.Hash, _ *dataplane.RouterPreparedRouteSender) {
+			if r != remote || !retiredOnce.CompareAndSwap(false, true) {
+				return
+			}
+			// Simulate concurrent inbound SYN PrepareHandshake retiring the
+			// freshly installed unconfirmed route strictly before the outbound
+			// caller executes s.execution.RouteReceipt(remote).
+			if receipt, ok := sender.execution.RouteReceipt(remote); ok && !receipt.Confirmed() {
+				sender.execution.RetireUnresponsiveRoute(receipt)
+			}
+		}
+
+		feedback, err := sender.PrepareHandshake(t.Context(), remote)
+		if err != nil {
+			t.Fatalf("PrepareHandshake after concurrent unconfirmed retirement = %v, want nil", err)
+		}
+		if !retiredOnce.Load() {
+			t.Fatal("test hook did not fire concurrent route retirement")
+		}
+		if err := feedback.SendTunnel(t.Context(), deliveries[0]); err != nil {
+			t.Fatalf("feedback.SendTunnel = %v, want nil", err)
+		}
+	})
+
+	t.Run("feedback_send_survives_repeated_pre_delivery_route_churn", func(t *testing.T) {
+		sender, deliveries, _ := routeControlFixture(t, nil)
+		remote := deliveries[0].To
+
+		feedback, err := sender.PrepareHandshake(t.Context(), remote)
+		if err != nil {
+			t.Fatalf("PrepareHandshake = %v", err)
+		}
+		// Retire initial route before first SendTunnel, AND retire the first
+		// re-prepared route immediately on installation before SendTunnelOnRoute.
+		if receipt, ok := sender.execution.RouteReceipt(remote); ok {
+			sender.execution.RetireUnresponsiveRoute(receipt)
+		}
+		var churnCount atomic.Int32
+		sender.onPreparedRoute = func(r foundation.Hash, _ *dataplane.RouterPreparedRouteSender) {
+			if r != remote || churnCount.Add(1) > 2 {
+				return
+			}
+			if receipt, ok := sender.execution.RouteReceipt(remote); ok && !receipt.Confirmed() {
+				sender.execution.RetireUnresponsiveRoute(receipt)
+			}
+		}
+
+		if err := feedback.SendTunnel(t.Context(), deliveries[0]); err != nil {
+			t.Fatalf("feedback.SendTunnel under repeated pre-delivery churn = %v, want nil", err)
+		}
+		if churnCount.Load() < 2 {
+			t.Fatalf("churnCount = %d, want >= 2", churnCount.Load())
+		}
+	})
+
+	t.Run("concurrent_prepare_handshake_race_stress", func(t *testing.T) {
+		sender, deliveries, _ := routeControlFixture(t, nil)
+		sender.remoteMu.Lock()
+		sender.waiterCapacity = 32
+		sender.remoteMu.Unlock()
+		remote := deliveries[0].To
+
+		const workers = 4
+		const iterations = 40
+		errCh := make(chan error, workers*iterations)
+		var wg sync.WaitGroup
+		for id := range workers {
+			wg.Add(1)
+			go func(workerID int) {
+				defer wg.Done()
+				for iter := range iterations {
+					fb, err := sender.PrepareHandshake(t.Context(), remote)
+					if err != nil {
+						errCh <- err
+						return
+					}
+					if err := fb.SendTunnel(t.Context(), deliveries[0]); err != nil {
+						errCh <- err
+						return
+					}
+					if (workerID+iter)%4 == 0 {
+						fb.Established()
+					}
+				}
+			}(id)
+		}
+		wg.Wait()
+		close(errCh)
+		for err := range errCh {
+			t.Fatalf("concurrent PrepareHandshake/SendTunnel failed: %v", err)
+		}
+	})
+}

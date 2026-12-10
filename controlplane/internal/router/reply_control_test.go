@@ -90,7 +90,7 @@ func replyExchange(t *testing.T, writer replyTestWriter) (*StreamingTunnelSender
 		t.Fatal(err)
 	}
 	t.Cleanup(sender.ReleaseSensitive)
-	if err := sender.prepare(t.Context(), remote.Hash()); err != nil {
+	if _, err := sender.prepare(t.Context(), remote.Hash()); err != nil {
 		t.Fatal(err)
 	}
 	reservation, err := sender.ReserveRatchetReply(remote.Hash())

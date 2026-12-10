@@ -194,6 +194,8 @@ type NTCP2Manager struct {
 	// +checklocks:mu
 	sessionsInbound map[foundation.Hash]bool
 	// +checklocks:mu
+	sessionsCreated map[foundation.Hash]time.Time
+	// +checklocks:mu
 	drainingSessions map[*dataplanentcp2.Session]struct{}
 	// +checklocks:mu
 	dialing map[foundation.Hash]*ntcp2DialAttempt
@@ -274,6 +276,7 @@ func NewNTCP2Manager(config NTCP2ManagerConfig) (*NTCP2Manager, error) {
 		pending:            make(chan struct{}, config.MaxPending),
 		sessions:           make(map[foundation.Hash]*dataplanentcp2.Session),
 		sessionsInbound:    make(map[foundation.Hash]bool),
+		sessionsCreated:    make(map[foundation.Hash]time.Time),
 		drainingSessions:   make(map[*dataplanentcp2.Session]struct{}),
 		dialing:            make(map[foundation.Hash]*ntcp2DialAttempt),
 		reporter:           config.PanicReporter,
@@ -495,7 +498,7 @@ func (m *NTCP2Manager) waitForDialAttempt(ctx context.Context, peer foundation.H
 		m.mu.Lock()
 		pending.waiters--
 		installed := m.sessions[peer] != nil
-		if pending.waiters == 0 && m.dialing[peer] == pending {
+		if !installed && pending.waiters == 0 && m.dialing[peer] == pending {
 			delete(m.dialing, peer)
 			pending.cancel(ctx.Err())
 		}
@@ -545,6 +548,7 @@ func (m *NTCP2Manager) DropSession(peer foundation.Hash) bool {
 	if session != nil {
 		delete(m.sessions, peer)
 		delete(m.sessionsInbound, peer)
+		delete(m.sessionsCreated, peer)
 		m.activeSessions.Store(int32(len(m.sessions)))
 		deadline = m.clockNowLocked().Add(50 * time.Millisecond)
 		if m.metrics != nil {
@@ -583,6 +587,7 @@ func (m *NTCP2Manager) ResetSessions() int {
 		sessions = append(sessions, session)
 		delete(m.sessions, peer)
 		delete(m.sessionsInbound, peer)
+		delete(m.sessionsCreated, peer)
 	}
 	for session := range m.drainingSessions {
 		sessions = append(sessions, session)
@@ -614,15 +619,10 @@ func (m *NTCP2Manager) ResetSessions() int {
 
 // Send consumes an installed authenticated session without initiating setup.
 func (m *NTCP2Manager) Send(ctx context.Context, peer foundation.Hash, message foundation.I2NPMessage) error {
-
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	sender, err := m.PreparedSession(peer)
-	if err != nil {
-		return err
-	}
-	return sender.Send(ctx, message)
+	return sendPreparedSession(ctx, m, peer, message)
 }
 
 func (m *NTCP2Manager) writeI2NP(session *dataplanentcp2.Session, message foundation.I2NPMessage) error {
@@ -889,6 +889,13 @@ func (m *NTCP2Manager) openOutbound(ctx context.Context, peer foundation.Hash) e
 		return err
 	}
 	keep = true
+	if !stopClose() {
+		_ = session.Close()
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return ErrNTCP2Session
+	}
 	if !m.installContext(ctx, peer, session, false) {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -914,6 +921,7 @@ func (m *NTCP2Manager) install(peer foundation.Hash, session *dataplanentcp2.Ses
 }
 
 const (
+	ntcp2CrossedDialGrace    = 3 * time.Second
 	ntcp2CrossedDrainTimeout = 250 * time.Millisecond
 	ntcp2MaxDrainingSessions = 64
 )
@@ -926,6 +934,10 @@ func (m *NTCP2Manager) installContext(ctx context.Context, peer foundation.Hash,
 		_ = session.Close()
 		return false
 	}
+	now := m.clockNowLocked()
+	if m.sessionsCreated == nil {
+		m.sessionsCreated = make(map[foundation.Hash]time.Time)
+	}
 	displaced := m.sessions[peer]
 	if displaced == nil {
 		if len(m.sessions) >= m.maxSessions {
@@ -935,19 +947,25 @@ func (m *NTCP2Manager) installContext(ctx context.Context, peer foundation.Hash,
 		}
 		m.sessions[peer] = session
 		m.sessionsInbound[peer] = inbound
+		m.sessionsCreated[peer] = now
 		m.activeSessions.Store(int32(len(m.sessions)))
 		if m.metrics != nil {
 			m.metrics.IncTransportConnections()
 			m.metrics.SetTransportNTCP2Sessions(uint64(len(m.sessions)))
 		}
 		m.wg.Add(1)
+		cancelDial := m.takePreferredInboundDialCancelLocked(peer, inbound)
 		m.mu.Unlock()
+		if cancelDial != nil {
+			cancelDial(context.Canceled)
+		}
 		go m.readSession(peer, session)
 		return true
 	}
-	if m.sessionsInbound[peer] == preferInboundSession(m.bindings.LocalInfo, peer) && m.sessionsInbound[peer] != inbound {
+	createdAt := m.sessionsCreated[peer]
+	freshOpposite := m.sessionsInbound[peer] != inbound && !createdAt.IsZero() && now.Sub(createdAt) < ntcp2CrossedDialGrace
+	if freshOpposite && m.sessionsInbound[peer] == preferInboundSession(m.bindings.LocalInfo, peer) {
 		if len(m.drainingSessions) < ntcp2MaxDrainingSessions {
-			now := m.clockNowLocked()
 			m.drainingSessions[session] = struct{}{}
 			m.wg.Add(1)
 			m.mu.Unlock()
@@ -959,15 +977,19 @@ func (m *NTCP2Manager) installContext(ctx context.Context, peer foundation.Hash,
 		_ = session.Close()
 		return false
 	}
-	now := m.clockNowLocked()
 	m.sessions[peer] = session
 	m.sessionsInbound[peer] = inbound
-	drainDisplaced := len(m.drainingSessions) < ntcp2MaxDrainingSessions
+	m.sessionsCreated[peer] = now
+	drainDisplaced := freshOpposite && len(m.drainingSessions) < ntcp2MaxDrainingSessions
 	if drainDisplaced {
 		m.drainingSessions[displaced] = struct{}{}
 	}
 	m.wg.Add(1)
+	cancelDial := m.takePreferredInboundDialCancelLocked(peer, inbound)
 	m.mu.Unlock()
+	if cancelDial != nil {
+		cancelDial(context.Canceled)
+	}
 	go m.readSession(peer, session)
 	if drainDisplaced {
 		retireCrossedNTCP2Session(displaced, now)
@@ -977,16 +999,28 @@ func (m *NTCP2Manager) installContext(ctx context.Context, peer foundation.Hash,
 	return true
 }
 
-// retireCrossedNTCP2Session notifies the peer via a normal-close Termination
-// block and bounds remaining reads on the losing crossed-dial socket so any
-// I2NP frames already sent right after SessionConfirmed are processed instead
-// of being discarded by an immediate TCP RST.
+// +checklocks:m.mu
+func (m *NTCP2Manager) takePreferredInboundDialCancelLocked(peer foundation.Hash, inbound bool) context.CancelCauseFunc {
+	if !inbound || !preferInboundSession(m.bindings.LocalInfo, peer) {
+		return nil
+	}
+	pending := m.dialing[peer]
+	if pending == nil {
+		return nil
+	}
+	delete(m.dialing, peer)
+	return pending.cancel
+}
+
+// retireCrossedNTCP2Session seals subsequent outbound writes and notifies the
+// peer via a normal-close Termination block while bounding remaining reads on
+// the losing crossed-dial socket so in-flight I2NP frames drain cleanly.
 func retireCrossedNTCP2Session(session *dataplanentcp2.Session, now time.Time) {
 	if conn := session.Conn(); conn != nil {
 		_ = conn.SetReadDeadline(now.Add(ntcp2CrossedDrainTimeout))
 		_ = conn.SetWriteDeadline(now.Add(50 * time.Millisecond))
 		var term = [dataplanentcp2.BlockHeaderLen + 9]byte{dataplanentcp2.BlockTermination, 0, 9}
-		_ = session.Write(term[:])
+		_ = session.CloseWrites(term[:])
 	}
 }
 
@@ -1164,6 +1198,9 @@ func (m *NTCP2Manager) writeKeepaliveFrame(ctx context.Context, session *datapla
 	err := session.Write(frame)
 	stopped := stop()
 	if err != nil || !stopped {
+		if stopped && errors.Is(err, dataplanentcp2.ErrWriteClosed) {
+			return
+		}
 		_ = session.Close()
 		return
 	}
@@ -1697,6 +1734,7 @@ func (m *NTCP2Manager) retireSession(peer foundation.Hash, session *dataplanentc
 	if m.sessions[peer] == session {
 		delete(m.sessions, peer)
 		delete(m.sessionsInbound, peer)
+		delete(m.sessionsCreated, peer)
 		m.activeSessions.Store(int32(len(m.sessions)))
 		removed = true
 		if m.metrics != nil {

@@ -597,19 +597,11 @@ func (s *StreamingTunnelSender) installRelayedProbe(
 }
 
 // +checklocksread:s.lifecycleMu
+// +checklocksexclude:s.remoteMu
 func (s *StreamingTunnelSender) prepareSingleHandshakeLocked(ctx context.Context, remote foundation.Hash) (dataplane.StreamingTunnelHandshakeFeedback, error) {
-	for {
-		err := s.prepare(ctx, remote)
-		if !errors.Is(err, dataplane.RouterErrRouteGeneration) {
-			if err != nil {
-				return nil, err
-			}
-			break
-		}
-	}
-	receipt, ok := s.execution.RouteReceipt(remote)
-	if !ok {
-		return nil, dataplane.RouterErrPreparedRouteMissing
+	receipt, err := s.prepareCurrentGeneration(ctx, remote)
+	if err != nil {
+		return nil, err
 	}
 	return &streamingHandshakeFeedback{sender: s, receipt: receipt}, nil
 }
@@ -626,55 +618,61 @@ func (s *StreamingTunnelSender) installConnectedDirectReplyRoute(ctx context.Con
 	if s.released {
 		return false
 	}
-	_, ok := s.tryPrepareConnectedDirectReply(ctx, remote)
+	_, ok := s.tryPrepareConnectedDirectReplyReceipt(ctx, remote)
 	return ok
 }
 
-// tryPrepareConnectedDirectReply installs a 0-hop direct reply route for an
-// incoming SYN when this destination runs PathDirectFirst or PathDirectOutbound
-// and already holds a live transport session to the peer's Lease[0] gateway.
+// tryPrepareConnectedDirectReplyReceipt installs (or reuses) a 0-hop direct
+// reply route for an incoming SYN when this destination runs PathDirectFirst or
+// PathDirectOutbound and already holds a live transport session to the peer's
+// Lease[0] gateway.
 // +checklocksread:s.lifecycleMu
-func (s *StreamingTunnelSender) tryPrepareConnectedDirectReply(ctx context.Context, remote foundation.Hash) (dataplane.StreamingTunnelHandshakeFeedback, bool) {
+func (s *StreamingTunnelSender) tryPrepareConnectedDirectReplyReceipt(ctx context.Context, remote foundation.Hash) (dataplane.RouterPreparedRouteReceipt, bool) {
 	if s.pathPolicy.Mode == destination.PathRelayed || s.directOutbound == nil || s.hasSession == nil {
-		return nil, false
+		return dataplane.RouterPreparedRouteReceipt{}, false
 	}
 	now := s.now()
 	if s.isDirectFailed(remote, now) {
-		return nil, false
+		return dataplane.RouterPreparedRouteReceipt{}, false
 	}
 	snap, isLS2, err := s.resolveDirectFallbackSnapshot(ctx, remote)
 	if err != nil || !isLS2 {
-		return nil, false
+		return dataplane.RouterPreparedRouteReceipt{}, false
 	}
 	defer snap.releaseSensitive()
 
 	directLease := snap.leases[0]
 	if directLease.Gateway == (foundation.Hash{}) || !s.hasSession(directLease.Gateway) {
-		return nil, false
+		return dataplane.RouterPreparedRouteReceipt{}, false
+	}
+	// Reuse a live usable direct installation for the same (generation, gateway,
+	// tunnelID) so concurrent direct handshakes converge on one receipt instead
+	// of mutually evicting each other.
+	if existing, ok := s.execution.RouteReceipt(remote); ok && existing.Direct {
+		sameDirectTarget := existing.Generation == snap.generation && existing.Gateway == directLease.Gateway && existing.TunnelID == directLease.TunnelID
+		if sameDirectTarget && s.routeStillUsable(existing) {
+			return existing, true
+		}
 	}
 	directOutbound, ok := s.directOutbound(now)
 	if !ok {
-		return nil, false
+		return dataplane.RouterPreparedRouteReceipt{}, false
 	}
 	directCircuit, ok := s.tunnels.InspectCircuit(directOutbound.ID)
 	if !ok || directCircuit.Token != directOutbound.Circuit || directCircuit.Owner != s.owner {
-		return nil, false
+		return dataplane.RouterPreparedRouteReceipt{}, false
 	}
 	route, err := s.buildRouteFromSnapshot(remote, snap, directLease, directOutbound, directCircuit, true)
 	if err != nil {
-		return nil, false
+		return dataplane.RouterPreparedRouteReceipt{}, false
 	}
-	err = s.execution.InstallRoute(route)
+	receipt, err := s.execution.InstallRouteWithReceipt(route)
 	clear(route.UnboundKeyData[:])
 	if err != nil {
-		return nil, false
+		return dataplane.RouterPreparedRouteReceipt{}, false
 	}
 	s.notifyPreparedRoute(remote)
-	receipt, ok := s.execution.RouteReceipt(remote)
-	if !ok {
-		return nil, false
-	}
-	return &streamingHandshakeFeedback{sender: s, receipt: receipt}, true
+	return receipt, true
 }
 
 func (s *StreamingTunnelSender) shouldDeferDirectLease0(set foundation.NetworkDatabaseLeaseSet2, remote foundation.Hash, now uint64, leaseCount int) bool {

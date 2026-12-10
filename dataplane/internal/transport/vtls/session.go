@@ -43,6 +43,8 @@ type vtlsWriteQueue struct {
 	// +checklocks:mu
 	ring []vtlsWriteReq
 	// +checklocks:mu
+	finalReq vtlsWriteReq
+	// +checklocks:mu
 	notFull chan struct{}
 	notify  chan struct{}
 	// +checklocks:mu
@@ -54,6 +56,8 @@ type vtlsWriteQueue struct {
 	mu           sync.Mutex
 	// +checklocks:mu
 	closed bool
+	// +checklocks:mu
+	hasFinalReq bool
 }
 
 // Session is an established, non-ratcheting VTLS TLS 1.3 transport session
@@ -94,6 +98,7 @@ type Session struct {
 
 	recvRotations    atomic.Uint64
 	closed           atomic.Bool
+	writeClosed      atomic.Bool
 	pendingKeyUpdate atomic.Bool
 	negotiatedGroup  uint16
 	closeOnce        sync.Once
@@ -152,6 +157,46 @@ func (s *Session) RemoteAddr() net.Addr { return s.conn.RemoteAddr() }
 // LocalAddr returns the local TCP address.
 func (s *Session) LocalAddr() net.Addr { return s.conn.LocalAddr() }
 
+// WriteClosed reports whether outbound writes have been sealed via CloseWrites
+// or Close.
+func (s *Session) WriteClosed() bool {
+	return s == nil || s.closed.Load() || s.writeClosed.Load()
+}
+
+// CloseWrites atomically seals the outbound write queue against subsequent
+// callers and schedules one final control frame (such as FrameClose) to be
+// transmitted strictly after all already-queued frames while keeping the read
+// half open for crossed-dial draining.
+func (s *Session) CloseWrites(frameType uint8) error {
+	if s == nil || s.closed.Load() {
+		return ErrClosed
+	}
+	req := vtlsWriteReq{
+		inline:    [frameHeaderLen]byte{frameType, 0, 0},
+		useInline: true,
+	}
+	q := &s.writeQueue
+	q.mu.Lock()
+	if q.closed || s.closed.Load() {
+		q.mu.Unlock()
+		return s.closedWriteErr()
+	}
+	q.closed = true
+	s.writeClosed.Store(true)
+	q.finalReq = req
+	q.hasFinalReq = true
+	if q.notFull != nil {
+		close(q.notFull)
+		q.notFull = nil
+	}
+	q.mu.Unlock()
+	select {
+	case q.notify <- struct{}{}:
+	default:
+	}
+	return nil
+}
+
 // SetReadDeadline sets the read deadline on the underlying TCP connection.
 func (s *Session) SetReadDeadline(t time.Time) error { return s.conn.SetReadDeadline(t) }
 
@@ -193,11 +238,8 @@ func (s *Session) WriteFramePartsContext(ctx context.Context, frameType uint8, p
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if s.closed.Load() {
-		if werr := s.loadWriteErr(); werr != nil {
-			return werr
-		}
-		return ErrClosed
+	if s.closed.Load() || s.writeClosed.Load() {
+		return s.closedWriteErr()
 	}
 	totalLen := len(part1) + len(part2)
 	if totalLen > maxAssembledFrame {
@@ -216,11 +258,8 @@ func (s *Session) WriteFrameSync(ctx context.Context, frameType uint8, payload [
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if s.closed.Load() {
-		if werr := s.loadWriteErr(); werr != nil {
-			return werr
-		}
-		return ErrClosed
+	if s.closed.Load() || s.writeClosed.Load() {
+		return s.closedWriteErr()
 	}
 	if len(payload) > maxAssembledFrame {
 		return ErrFrame
@@ -339,6 +378,11 @@ func (s *Session) drainWriteQueue(err error) {
 	q.head = 0
 	q.pendingBytes = 0
 	q.ring = nil
+	if q.hasFinalReq {
+		q.finalReq.release()
+		q.finalReq = vtlsWriteReq{}
+		q.hasFinalReq = false
+	}
 	if q.notFull != nil {
 		close(q.notFull)
 		q.notFull = nil
@@ -350,7 +394,7 @@ func (s *Session) enqueueWrite(ctx context.Context, req vtlsWriteReq) error {
 	q := &s.writeQueue
 	reqBytes := req.queuedBytes()
 	for {
-		if s.closed.Load() {
+		if s.closed.Load() || s.writeClosed.Load() {
 			req.release()
 			return s.closedWriteErr()
 		}
@@ -419,6 +463,13 @@ func (s *Session) popWriteReq() (vtlsWriteReq, bool) {
 			q.mu.Unlock()
 			return req, true
 		}
+		if q.hasFinalReq {
+			req := q.finalReq
+			q.finalReq = vtlsWriteReq{}
+			q.hasFinalReq = false
+			q.mu.Unlock()
+			return req, true
+		}
 		closed := q.closed
 		q.mu.Unlock()
 		if closed {
@@ -439,6 +490,13 @@ func (s *Session) tryPopWriteReq() (vtlsWriteReq, bool) {
 	q := &s.writeQueue
 	q.mu.Lock()
 	if q.count == 0 {
+		if q.hasFinalReq {
+			req := q.finalReq
+			q.finalReq = vtlsWriteReq{}
+			q.hasFinalReq = false
+			q.mu.Unlock()
+			return req, true
+		}
 		q.mu.Unlock()
 		return vtlsWriteReq{}, false
 	}
@@ -479,11 +537,8 @@ func (s *Session) WriteKeepalive() error {
 // RotateSendKey sends an RFC 8446 KeyUpdate handshake record and advances the
 // outbound traffic secret without DH ratcheting.
 func (s *Session) RotateSendKey(requestPeerUpdate bool) error {
-	if s.closed.Load() {
-		if werr := s.loadWriteErr(); werr != nil {
-			return werr
-		}
-		return ErrClosed
+	if s.closed.Load() || s.writeClosed.Load() {
+		return s.closedWriteErr()
 	}
 	req := vtlsWriteReq{
 		keyUpdate:  true,
@@ -694,7 +749,10 @@ func (w *vtlsWriterState) runBurst(first vtlsWriteReq) error {
 
 func (s *Session) writeLoop() {
 	defer func() {
-		s.closed.Store(true)
+		// Mark only outbound writes closed here so a clean CloseWrites exit
+		// keeps the read half open for crossed-dial draining; fatal write
+		// errors (failLoop) and full teardown (Close) set s.closed directly.
+		s.writeClosed.Store(true)
 		close(s.writeStop)
 		s.drainWriteQueue(s.closedWriteErr())
 		close(s.writeDone)

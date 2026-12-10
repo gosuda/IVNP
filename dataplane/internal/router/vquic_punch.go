@@ -517,16 +517,8 @@ func (m *VQUICManager) openPunchedOutbound(ctx context.Context, req VQUICPunchDi
 	m.mu.Unlock()
 	installed := false
 	defer func() {
-		m.mu.Lock()
-		if zeroSCID {
-			if m.outboundByRemote[remoteAddr] == tracker {
-				delete(m.outboundByRemote, remoteAddr)
-			}
-		} else {
-			delete(m.outboundBySCID, localSCID)
-		}
-		m.mu.Unlock()
 		if !installed {
+			m.detachOutboundTracker(tracker, zeroSCID, localSCID, remoteAddr)
 			if claimedZeroCIDRemote {
 				m.releaseZeroCIDRemote(remoteAddr)
 			} else if !zeroSCID {
@@ -575,7 +567,7 @@ func (m *VQUICManager) openPunchedOutbound(ctx context.Context, req VQUICPunchDi
 	sess.configureZeroCID(zeroSCID, false, remoteAddr)
 	sess.seedHandshakeRTT(hsRTT)
 	keepCiphers = true
-	if !m.installSession(ctx, sess) {
+	if !m.installOutboundSession(ctx, sess, tracker, zeroSCID, localSCID, remoteAddr, reply.earlyPackets) {
 		sess.close()
 		if err := ctx.Err(); err != nil {
 			return err

@@ -216,7 +216,7 @@ func (s *PreparedRouteSender) sendTunnel(ctx context.Context, delivery dataplane
 	if err != nil {
 		return err
 	}
-	defer entry.active.Done()
+	defer entry.release()
 	if receipt != nil && (!receipt.matches(s.owner, entry) || receipt.Remote != delivery.To) {
 		return ErrPreparedRouteMissing
 	}
@@ -587,7 +587,7 @@ func (s *PreparedRouteSender) sendRatchetReply(ctx context.Context, target found
 	if err != nil {
 		return err
 	}
-	defer entry.active.Done()
+	defer entry.release()
 	if receipt != nil && (!receipt.matches(s.owner, entry) || receipt.Remote != target) {
 		return ErrPreparedRouteMissing
 	}

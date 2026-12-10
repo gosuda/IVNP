@@ -32,6 +32,7 @@ const (
 	defaultVTLSMaxPending       = 64
 	defaultVTLSMaxClockSkew     = 2 * time.Minute
 	vtlsKeepaliveWriteTimeout   = 10 * time.Second
+	vtlsCrossedDialGrace        = 3 * time.Second
 	vtlsCrossedDrainTimeout     = 250 * time.Millisecond
 	vtlsMaxDrainingSessions     = 64
 	vtlsPublicNetworkID         = 2
@@ -109,6 +110,8 @@ type VTLSManager struct {
 	sessions map[foundation.Hash]*dataplanevtls.Session
 	// +checklocks:mu
 	sessionsInbound map[foundation.Hash]bool
+	// +checklocks:mu
+	sessionsCreated map[foundation.Hash]time.Time
 	// +checklocks:mu
 	drainingSessions map[*dataplanevtls.Session]struct{}
 	// +checklocks:mu
@@ -203,6 +206,7 @@ func NewVTLSManager(config VTLSManagerConfig) (*VTLSManager, error) {
 		pending:            make(chan struct{}, cmp.Or(config.MaxPending, defaultVTLSMaxPending)),
 		sessions:           make(map[foundation.Hash]*dataplanevtls.Session),
 		sessionsInbound:    make(map[foundation.Hash]bool),
+		sessionsCreated:    make(map[foundation.Hash]time.Time),
 		drainingSessions:   make(map[*dataplanevtls.Session]struct{}),
 		dialing:            make(map[foundation.Hash]*vtlsDialAttempt),
 		replay:             veil.NewReplayRing(),
@@ -420,6 +424,7 @@ func (m *VTLSManager) DropSession(peer foundation.Hash) bool {
 	if session != nil {
 		delete(m.sessions, peer)
 		delete(m.sessionsInbound, peer)
+		delete(m.sessionsCreated, peer)
 		m.activeSessions.Store(int32(len(m.sessions)))
 		if m.metrics != nil {
 			m.metrics.SetTransportVTLSSessions(uint64(len(m.sessions)))
@@ -448,6 +453,7 @@ func (m *VTLSManager) ResetSessions() int {
 		sessions = append(sessions, session)
 		delete(m.sessions, peer)
 		delete(m.sessionsInbound, peer)
+		delete(m.sessionsCreated, peer)
 	}
 	for session := range m.drainingSessions {
 		sessions = append(sessions, session)
@@ -557,7 +563,7 @@ func (m *VTLSManager) waitForDialAttempt(ctx context.Context, peer foundation.Ha
 		m.mu.Lock()
 		pending.waiters--
 		installed := m.sessions[peer] != nil
-		if pending.waiters == 0 && m.dialing[peer] == pending {
+		if !installed && pending.waiters == 0 && m.dialing[peer] == pending {
 			delete(m.dialing, peer)
 			pending.cancel(ctx.Err())
 		}
@@ -592,21 +598,32 @@ func (s vtlsSessionSender) Send(ctx context.Context, message foundation.I2NPMess
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if len(message.Payload) > foundation.I2NPI2PDMaxPayload {
+		return foundation.I2NPErrPayloadTooLarge
+	}
 	if s.manager.contextErr() != nil || s.manager.session(s.peer) != s.session {
 		return ErrSessionUnavailable
 	}
-	return s.manager.writeI2NP(ctx, s.session, message)
+	err := s.manager.writeI2NP(ctx, s.session, message)
+	if err == nil {
+		return nil
+	}
+	// WriteFramePartsContext is strictly async enqueue-only: any non-canceled,
+	// non-framing error observed after the session closed/write-closed and was
+	// displaced guarantees zero bytes of message were enqueued.
+	ctxOrFrameErr := errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, dataplanevtls.ErrFrame) || errors.Is(err, foundation.I2NPErrPayloadTooLarge)
+	displacedClosed := !ctxOrFrameErr && s.session.WriteClosed() && s.manager.contextErr() == nil && s.manager.session(s.peer) != s.session
+	if displacedClosed {
+		return ErrSessionUnavailable
+	}
+	return err
 }
 
 func (m *VTLSManager) Send(ctx context.Context, peer foundation.Hash, message foundation.I2NPMessage) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	sender, err := m.PreparedSession(peer)
-	if err != nil {
-		return err
-	}
-	return sender.Send(ctx, message)
+	return sendPreparedSession(ctx, m, peer, message)
 }
 
 func (m *VTLSManager) writeI2NP(ctx context.Context, session *dataplanevtls.Session, message foundation.I2NPMessage) error {
@@ -827,6 +844,13 @@ func (m *VTLSManager) openOutbound(ctx context.Context, peer foundation.Hash) er
 		_ = m.peers.AdmitRouterInfo(serverRI, uint64(bindings.Clock.Now().UnixMilli()))
 	}
 	keep = true
+	if !stopClose() {
+		_ = session.Close()
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return ErrVTLSSession
+	}
 	if !m.installContext(ctx, peer, session, false) {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -859,6 +883,10 @@ func (m *VTLSManager) installContext(ctx context.Context, peer foundation.Hash, 
 		_ = session.Close()
 		return false
 	}
+	now := m.clockNowLocked()
+	if m.sessionsCreated == nil {
+		m.sessionsCreated = make(map[foundation.Hash]time.Time)
+	}
 	displaced := m.sessions[peer]
 	if displaced == nil {
 		if len(m.sessions) >= m.maxSessions {
@@ -868,6 +896,7 @@ func (m *VTLSManager) installContext(ctx context.Context, peer foundation.Hash, 
 		}
 		m.sessions[peer] = session
 		m.sessionsInbound[peer] = inbound
+		m.sessionsCreated[peer] = now
 		m.activeSessions.Store(int32(len(m.sessions)))
 		if m.metrics != nil {
 			m.metrics.SetTransportVTLSSessions(uint64(len(m.sessions)))
@@ -875,14 +904,19 @@ func (m *VTLSManager) installContext(ctx context.Context, peer foundation.Hash, 
 			m.recordHandshakeGroup(session.NegotiatedGroup())
 		}
 		m.wg.Add(1)
+		cancelDial := m.takePreferredInboundDialCancelLocked(peer, inbound)
 		m.mu.Unlock()
+		if cancelDial != nil {
+			cancelDial(context.Canceled)
+		}
 		go m.readSession(peer, session)
 		m.notifySessionEstablished(peer, inbound)
 		return true
 	}
-	if m.sessionsInbound[peer] == preferInboundSession(m.bindings.LocalInfo, peer) && m.sessionsInbound[peer] != inbound {
+	createdAt := m.sessionsCreated[peer]
+	freshOpposite := m.sessionsInbound[peer] != inbound && !createdAt.IsZero() && now.Sub(createdAt) < vtlsCrossedDialGrace
+	if freshOpposite && m.sessionsInbound[peer] == preferInboundSession(m.bindings.LocalInfo, peer) {
 		if len(m.drainingSessions) < vtlsMaxDrainingSessions {
-			now := m.clockNowLocked()
 			m.drainingSessions[session] = struct{}{}
 			m.wg.Add(1)
 			m.mu.Unlock()
@@ -894,18 +928,22 @@ func (m *VTLSManager) installContext(ctx context.Context, peer foundation.Hash, 
 		_ = session.Close()
 		return false
 	}
-	now := m.clockNowLocked()
 	m.sessions[peer] = session
 	m.sessionsInbound[peer] = inbound
+	m.sessionsCreated[peer] = now
 	if m.metrics != nil {
 		m.recordHandshakeGroup(session.NegotiatedGroup())
 	}
-	drainDisplaced := len(m.drainingSessions) < vtlsMaxDrainingSessions
+	drainDisplaced := freshOpposite && len(m.drainingSessions) < vtlsMaxDrainingSessions
 	if drainDisplaced {
 		m.drainingSessions[displaced] = struct{}{}
 	}
 	m.wg.Add(1)
+	cancelDial := m.takePreferredInboundDialCancelLocked(peer, inbound)
 	m.mu.Unlock()
+	if cancelDial != nil {
+		cancelDial(context.Canceled)
+	}
 	go m.readSession(peer, session)
 	if drainDisplaced {
 		retireCrossedVTLSSession(displaced, now)
@@ -914,6 +952,19 @@ func (m *VTLSManager) installContext(ctx context.Context, peer foundation.Hash, 
 	}
 	m.notifySessionEstablished(peer, inbound)
 	return true
+}
+
+// +checklocks:m.mu
+func (m *VTLSManager) takePreferredInboundDialCancelLocked(peer foundation.Hash, inbound bool) context.CancelCauseFunc {
+	if !inbound || !preferInboundSession(m.bindings.LocalInfo, peer) {
+		return nil
+	}
+	pending := m.dialing[peer]
+	if pending == nil {
+		return nil
+	}
+	delete(m.dialing, peer)
+	return pending.cancel
 }
 
 // SetOnSessionEstablished registers a callback fired outside locks whenever an
@@ -939,7 +990,7 @@ func retireCrossedVTLSSession(session *dataplanevtls.Session, now time.Time) {
 	if conn := session.Conn(); conn != nil {
 		_ = conn.SetReadDeadline(now.Add(vtlsCrossedDrainTimeout))
 		_ = conn.SetWriteDeadline(now.Add(50 * time.Millisecond))
-		_ = session.WriteFrame(dataplanevtls.FrameClose, nil)
+		_ = session.CloseWrites(dataplanevtls.FrameClose)
 	}
 }
 
@@ -1005,22 +1056,29 @@ func (m *VTLSManager) sendKeepalives(ctx context.Context, now time.Time, session
 			continue
 		}
 		tracked.nextKeepaliveNano.Store(now.Add(tracked.keepaliveJitter.Next(m.keepalive)).UnixNano())
-		if tracked.keepaliveInFlight.Swap(true) {
+		if session.WriteClosed() || tracked.keepaliveInFlight.Swap(true) {
 			continue
 		}
 		m.wg.Go(func() {
 			defer tracked.keepaliveInFlight.Store(false)
-			writeCtx, cancel := context.WithTimeout(ctx, vtlsKeepaliveWriteTimeout)
-			defer cancel()
-			stop := context.AfterFunc(writeCtx, func() { _ = session.Close() })
-			var pad [vtlsKeepaliveMaxPad]byte
-			padLen := keepalivePaddingLen(vtlsKeepalivePadMean, vtlsKeepalivePadStd, 0, vtlsKeepaliveMaxPad)
-			err := session.WriteFrame(dataplanevtls.FrameKeepalive, pad[:padLen])
-			stopped := stop()
-			if err != nil || !stopped {
-				_ = session.Close()
-			}
+			m.writeKeepaliveFrame(ctx, session)
 		})
+	}
+}
+
+func (m *VTLSManager) writeKeepaliveFrame(ctx context.Context, session *dataplanevtls.Session) {
+	writeCtx, cancel := context.WithTimeout(ctx, vtlsKeepaliveWriteTimeout)
+	defer cancel()
+	stop := context.AfterFunc(writeCtx, func() { _ = session.Close() })
+	var pad [vtlsKeepaliveMaxPad]byte
+	padLen := keepalivePaddingLen(vtlsKeepalivePadMean, vtlsKeepalivePadStd, 0, vtlsKeepaliveMaxPad)
+	err := session.WriteFrame(dataplanevtls.FrameKeepalive, pad[:padLen])
+	stopped := stop()
+	if err != nil || !stopped {
+		if stopped && session.WriteClosed() && errors.Is(err, dataplanevtls.ErrClosed) {
+			return
+		}
+		_ = session.Close()
 	}
 }
 
@@ -1038,6 +1096,7 @@ func (m *VTLSManager) readSession(peer foundation.Hash, session *dataplanevtls.S
 		if m.sessions[peer] == session {
 			delete(m.sessions, peer)
 			delete(m.sessionsInbound, peer)
+			delete(m.sessionsCreated, peer)
 			m.activeSessions.Store(int32(len(m.sessions)))
 			if m.metrics != nil {
 				m.metrics.SetTransportVTLSSessions(uint64(len(m.sessions)))

@@ -218,15 +218,43 @@ func (c *TransitSessionConnector) connectAndFlush(target foundation.Hash) {
 				clear(msg.Payload)
 				continue
 			}
-			sendCtx, sendCancel := context.WithTimeout(c.ctx, transitConnectorSendTimeout)
-			sendErr := sender.Send(sendCtx, msg)
-			sendCancel()
+			nextSender, sendErr, abortBatch := c.sendTransitMessage(target, sender, msg)
+			sender = nextSender
 			clear(msg.Payload)
+			if abortBatch {
+				for j := i + 1; j < len(batch); j++ {
+					clear(batch[j].message.Payload)
+				}
+				c.dropTarget(target, transitConnectorDialFailCooldownMS)
+				return
+			}
 			if sendErr == nil && c.metrics != nil {
 				c.metrics.IncTunnelParticipatingForwarded()
 			}
 		}
 	}
+}
+
+func (c *TransitSessionConnector) sendTransitMessage(
+	target foundation.Hash,
+	sender dataplane.RouterSessionSender,
+	msg foundation.I2NPMessage,
+) (dataplane.RouterSessionSender, error, bool) {
+	sendCtx, sendCancel := context.WithTimeout(c.ctx, transitConnectorSendTimeout)
+	defer sendCancel()
+	sendErr := sender.Send(sendCtx, msg)
+	if !errors.Is(sendErr, dataplane.RouterErrSessionUnavailable) || c.ctx.Err() != nil || sendCtx.Err() != nil {
+		return sender, sendErr, false
+	}
+	replacement, ok := c.mux.borrowReplacementSession(target, sender)
+	if !ok {
+		return sender, sendErr, true
+	}
+	sendErr = replacement.Send(sendCtx, msg)
+	if errors.Is(sendErr, dataplane.RouterErrSessionUnavailable) {
+		return replacement, sendErr, true
+	}
+	return replacement, sendErr, false
 }
 
 func (c *TransitSessionConnector) popBatch(target foundation.Hash) []transitQueuedMessage {

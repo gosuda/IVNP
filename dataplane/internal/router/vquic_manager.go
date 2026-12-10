@@ -1,6 +1,7 @@
 package router
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"crypto/rand"
@@ -132,8 +133,11 @@ type vquicOutboundHandshake struct {
 	serverFlightCh chan []byte
 	replyCh        chan []byte
 	remote         netip.AddrPort
+	mu             sync.Mutex
 	scid           [dataplanevquic.ConnIDLen]byte
 	zeroSCID       bool
+	// +checklocks:mu
+	detached bool
 }
 
 type vquicInboundPending struct {
@@ -182,9 +186,10 @@ func (f *vquicPendingFrame) release() {
 }
 
 type vquicInboundJob struct {
-	lease  *pool.Lease
-	remote netip.AddrPort
-	n      int
+	lease     *pool.Lease
+	earlySess *vquicSession
+	remote    netip.AddrPort
+	n         int
 }
 
 type vquicDispatchItem struct {
@@ -426,6 +431,8 @@ type vquicSession struct {
 	// +checklocks:mu
 	pendingFrames []vquicPendingFrame
 	// +checklocks:mu
+	earlyInbound [][]byte
+	// +checklocks:mu
 	spaceWait chan struct{}
 	// +checklocks:mu
 	reassembly map[uint32]*vquicReassemblyEntry
@@ -444,6 +451,7 @@ type vquicSession struct {
 	ackPendingSinceNano int64
 	// +checklocks:mu
 	lastActivityNano int64
+	createdAtNano    int64
 	// +checklocks:mu
 	nextKeepaliveNano int64
 	// +checklocks:mu
@@ -517,7 +525,8 @@ type vquicSession struct {
 	// +checklocks:mu
 	ackPending bool
 	// +checklocks:mu
-	hasAckedPN bool
+	hasAckedPN      bool
+	hasEarlyInbound atomic.Bool
 	// +checklocks:mu
 	hasRTT bool
 	// +checklocks:mu
@@ -805,6 +814,9 @@ func (s *vquicSession) recomputeNextWorkNanoLocked(idleTimeout, keepalive time.D
 			}
 		}
 	}
+	if len(s.earlyInbound) > 0 {
+		next = 0
+	}
 	if len(s.reassembly) > 0 {
 		for _, entry := range s.reassembly {
 			due := entry.createdAtNano + int64(vquicReassemblyTTL)
@@ -911,8 +923,13 @@ func (s *vquicSession) recordRecvPNLocked(pn uint64, nowNano int64) (outOfOrder 
 // +checklocksexclude:s.mu
 func (s *vquicSession) close() {
 	s.mu.Lock()
+	s.closeLocked()
+	s.mu.Unlock()
+}
+
+// +checklocks:s.mu
+func (s *vquicSession) closeLocked() {
 	if s.closed {
-		s.mu.Unlock()
 		return
 	}
 	s.closed = true
@@ -965,9 +982,13 @@ func (s *vquicSession) close() {
 	clear(s.reassembly)
 	s.freeReassembly = nil
 	s.reassemblyBytes = 0
+	for i := range s.earlyInbound {
+		clear(s.earlyInbound[i])
+	}
+	s.earlyInbound = nil
+	s.hasEarlyInbound.Store(false)
 	clear(s.txPlainBuf[:])
 	s.notifySpaceLocked()
-	s.mu.Unlock()
 }
 
 // VQUICManager is the dedicated-network QUIC v1 UDP transport manager.
@@ -1294,7 +1315,9 @@ func drainVQUICAuthQueue(q chan vquicInboundJob) {
 	for {
 		select {
 		case job := <-q:
-			job.lease.Release()
+			if job.lease != nil {
+				job.lease.Release()
+			}
 		default:
 			return
 		}
@@ -1671,7 +1694,7 @@ func (m *VQUICManager) waitForDialAttempt(ctx context.Context, peer foundation.H
 		m.mu.Lock()
 		pending.waiters--
 		installed := m.sessionsByPeer[peer] != nil
-		if pending.waiters == 0 && m.dialing[peer] == pending && pending.cancel != nil {
+		if !installed && pending.waiters == 0 && m.dialing[peer] == pending && pending.cancel != nil {
 			delete(m.dialing, peer)
 			pending.cancel(ctx.Err())
 		}
@@ -1711,15 +1734,11 @@ func (m *VQUICManager) Send(ctx context.Context, peer foundation.Hash, message f
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	sender, err := m.PreparedSession(peer)
-	if err != nil {
-		return err
-	}
-	return sender.Send(ctx, message)
+	return sendPreparedSession(ctx, m, peer, message)
 }
 
-func isVQUICPriorityMessage(message foundation.I2NPMessage) bool {
-	switch message.Header.Type {
+func isVQUICPriorityType(msgType foundation.I2NPMessageType) bool {
+	switch msgType {
 	case foundation.I2NPTunnelData, foundation.I2NPGarlic, foundation.I2NPTunnelGateway:
 		// Route all TunnelGateway payloads through the FIFO bulk queue regardless
 		// of size so small ExistingSession replies cannot overtake a preceding
@@ -1728,6 +1747,10 @@ func isVQUICPriorityMessage(message foundation.I2NPMessage) bool {
 	default:
 		return true
 	}
+}
+
+func isVQUICPriorityMessage(message foundation.I2NPMessage) bool {
+	return isVQUICPriorityType(message.Header.Type)
 }
 
 func (m *VQUICManager) sendI2NP(ctx context.Context, sess *vquicSession, message foundation.I2NPMessage) error {
@@ -1747,7 +1770,9 @@ func (m *VQUICManager) sendI2NP(ctx context.Context, sess *vquicSession, message
 
 	// Wait for BDP-bounded queue budget honoring ctx.Done() so standing queue
 	// delay stays bounded instead of inflating Streaming/probe RTTs.
+	var nowNano int64
 	for {
+		nowNano = m.nowNano()
 		sess.mu.Lock()
 		if sess.closed || sess.sendCipher == nil {
 			sess.mu.Unlock()
@@ -1834,7 +1859,6 @@ func (m *VQUICManager) sendI2NP(ctx context.Context, sess *vquicSession, message
 		}
 	}
 
-	nowNano := m.nowNano()
 	scheduleTX := false
 	if !sess.txQueued && sess.canFlushTXNowLocked(nowNano) {
 		sess.txQueued = true
@@ -2337,16 +2361,8 @@ func (m *VQUICManager) openOutbound(ctx context.Context, peer foundation.Hash) e
 	m.mu.Unlock()
 	installed := false
 	defer func() {
-		m.mu.Lock()
-		if zeroSCID {
-			if m.outboundByRemote[remoteAddr] == tracker {
-				delete(m.outboundByRemote, remoteAddr)
-			}
-		} else {
-			delete(m.outboundBySCID, localSCID)
-		}
-		m.mu.Unlock()
 		if !installed {
+			m.detachOutboundTracker(tracker, zeroSCID, localSCID, remoteAddr)
 			if claimedZeroCIDRemote {
 				m.releaseZeroCIDRemote(remoteAddr)
 			} else if !zeroSCID {
@@ -2399,7 +2415,7 @@ func (m *VQUICManager) openOutbound(ctx context.Context, peer foundation.Hash) e
 	sess.configureZeroCID(zeroSCID, false, remoteAddr)
 	sess.seedHandshakeRTT(hsRTT)
 	keepCiphers = true
-	if !m.installSession(ctx, sess) {
+	if !m.installOutboundSession(ctx, sess, tracker, zeroSCID, localSCID, remoteAddr, reply.earlyPackets) {
 		sess.close()
 		if err := ctx.Err(); err != nil {
 			return err
@@ -2515,6 +2531,7 @@ func (m *VQUICManager) recordHandshakeGroup(group uint16) {
 type vquicServerReply struct {
 	pn            uint64
 	routerInfo    []byte
+	earlyPackets  [][]byte
 	observedAddr  netip.AddrPort
 	observedFlags uint8
 	hasObserved   bool
@@ -2547,26 +2564,62 @@ drain:
 	selectCipher := func(bool) *dataplanevquic.PacketCipher { return server1RTT }
 	retransmits := 0
 	recvEvents := 0
+	var decryptScratch [2048]byte
+	defer clear(decryptScratch[:])
+	var frames dataplanevquic.ParsedFrames
+	var earlyPackets [][]byte
 	for retransmits < vquicMaxServerFlightRetransmits && recvEvents < vquicMaxServerReplyRecvEvents {
 		select {
 		case resp := <-ch:
 			recvEvents++
-			pn, _, plain, openErr := dataplanevquic.OpenShortHeaderPacketInPlaceWithDCIDLen(resp, dcidLen, server1RTT, selectCipher, 0)
+			var work []byte
+			heapWork := false
+			if len(resp) <= len(decryptScratch) {
+				work = decryptScratch[:len(resp)]
+				copy(work, resp)
+			} else {
+				work = bytes.Clone(resp)
+				heapWork = true
+			}
+			pn, _, plain, openErr := dataplanevquic.OpenShortHeaderPacketInPlaceWithDCIDLen(work, dcidLen, server1RTT, selectCipher, 0)
 			if openErr != nil {
+				if heapWork {
+					clear(work)
+				}
 				// Ignore undecryptable or malformed 1-RTT packets from the peer
 				// address (stale zero-CID retransmits or spoofed UDP datagrams)
 				// and keep waiting for the authenticated server reply.
 				continue
 			}
-			frames, parseErr := dataplanevquic.ParseFrames(plain)
-			if parseErr != nil || len(frames.RouterInfos) == 0 {
-				// A reordered 1-RTT data/PING packet sent after server session
-				// installation must not abort waiting for the RouterInfo reply.
+			// Parse zero-copy against work/decryptScratch so decrypted early
+			// I2NP/garlic payloads are never copied onto the heap unwiped.
+			parseErr := dataplanevquic.ParseFramesInto(plain, &frames, false)
+			if parseErr != nil {
+				if heapWork {
+					clear(work)
+				}
 				continue
+			}
+			if len(frames.RouterInfos) == 0 {
+				if heapWork {
+					clear(work)
+				}
+				// Buffer authenticated 1-RTT data packets (e.g. migrated frames
+				// reordered ahead of ServerRouterInfo) so openOutbound replays
+				// them strictly before live traffic once the session installs.
+				if len(earlyPackets) < vquicMaxEarlyServerPackets {
+					earlyPackets = append(earlyPackets, resp)
+				}
+				continue
+			}
+			riCopy := bytes.Clone(frames.RouterInfos[0])
+			if heapWork {
+				clear(work)
 			}
 			return vquicServerReply{
 				pn:            pn,
-				routerInfo:    frames.RouterInfos[0],
+				routerInfo:    riCopy,
+				earlyPackets:  earlyPackets,
 				observedAddr:  frames.ObservedAddr,
 				observedFlags: frames.ObservedAddrFlags,
 				hasObserved:   frames.HasObservedAddr,
@@ -2629,6 +2682,7 @@ func (m *VQUICManager) newSessionWithKeepalive(peer foundation.Hash, inbound boo
 		hasRecvPN:         true,
 		ackRanges:         []dataplanevquic.ACKRange{{Start: initialRecvPN, End: initialRecvPN}},
 		lastActivityNano:  nowNano,
+		createdAtNano:     nowNano,
 		natKeepalive:      natKeepalive,
 		cwnd:              vquicInitialCWND,
 		ssthresh:          vquicMaxCWND,
@@ -2647,6 +2701,66 @@ func (m *VQUICManager) newSessionWithKeepalive(peer foundation.Hash, inbound boo
 
 // +checklocksexclude:m.mu
 func (m *VQUICManager) installSession(ctx context.Context, sess *vquicSession) bool {
+	installed, scheduleTX := m.installSessionDeferredTX(ctx, sess)
+	if installed && scheduleTX {
+		m.scheduleSessionTX(sess)
+	}
+	return installed
+}
+
+// installOutboundSession atomically installs an outbound session, detaches its
+// handshake tracker, transfers early 1-RTT packets from awaitServerReply and
+// tracker.replyCh into sess.earlyInbound ahead of live traffic, and wakes the
+// endpoint auth worker when early packets are present.
+//
+// +checklocksexclude:m.mu
+func (m *VQUICManager) installOutboundSession(
+	ctx context.Context,
+	sess *vquicSession,
+	tracker *vquicOutboundHandshake,
+	zeroSCID bool,
+	localSCID [dataplanevquic.ConnIDLen]byte,
+	remoteAddr netip.AddrPort,
+	earlyPackets [][]byte,
+) bool {
+	if len(earlyPackets) > 0 {
+		sess.mu.Lock()
+		sess.earlyInbound = append(sess.earlyInbound, earlyPackets...)
+		sess.hasEarlyInbound.Store(true)
+		sess.nextWorkNano.Store(0)
+		sess.mu.Unlock()
+	}
+	installed, scheduleTX := m.installSessionCore(ctx, sess, tracker, zeroSCID, localSCID, remoteAddr)
+	if !installed {
+		return false
+	}
+	if scheduleTX {
+		m.scheduleSessionTX(sess)
+	}
+	if sess.hasEarlyInbound.Load() {
+		m.enqueueEarlyInboundWake(sess, remoteAddr)
+	}
+	return true
+}
+
+// installSessionDeferredTX installs sess and returns whether migrated TX frames
+// must be scheduled on egressLoop by the caller (allowing inbound handshake
+// completion to emit replyPkt before flushing migrated 1-RTT data).
+//
+// +checklocksexclude:m.mu
+func (m *VQUICManager) installSessionDeferredTX(ctx context.Context, sess *vquicSession) (bool, bool) {
+	return m.installSessionCore(ctx, sess, nil, false, [dataplanevquic.ConnIDLen]byte{}, netip.AddrPort{})
+}
+
+// +checklocksexclude:m.mu
+func (m *VQUICManager) installSessionCore(
+	ctx context.Context,
+	sess *vquicSession,
+	tracker *vquicOutboundHandshake,
+	zeroSCID bool,
+	localSCID [dataplanevquic.ConnIDLen]byte,
+	remoteAddr netip.AddrPort,
+) (bool, bool) {
 	sess.mu.Lock()
 	sessRemote := sess.remote
 	sess.mu.Unlock()
@@ -2654,7 +2768,7 @@ func (m *VQUICManager) installSession(ctx context.Context, sess *vquicSession) b
 	m.mu.Lock()
 	if m.closed || m.ctx == nil || m.ctx.Err() != nil || ctx.Err() != nil {
 		m.mu.Unlock()
-		return false
+		return false, false
 	}
 	registerRoute := func(s *vquicSession) {
 		if s.zeroLocalCID {
@@ -2667,45 +2781,58 @@ func (m *VQUICManager) installSession(ctx context.Context, sess *vquicSession) b
 	if displaced == nil {
 		if len(m.sessionsByPeer) >= m.maxSessions {
 			m.mu.Unlock()
-			return false
+			return false, false
 		}
 		m.sessionsByPeer[sess.peer] = sess
 		registerRoute(sess)
+		m.detachAndDrainOutboundTrackerLocked(sess, tracker, zeroSCID, localSCID, remoteAddr)
 		m.activeSessions.Store(int32(len(m.sessionsByPeer)))
 		if m.metrics != nil {
 			m.metrics.SetTransportVQUICSessions(uint64(len(m.sessionsByPeer)))
 			m.metrics.IncTransportConnections()
 			m.recordHandshakeGroup(sess.negotiatedGroup)
 		}
-		var cancelDial context.CancelCauseFunc
-		if sess.inbound && preferInboundSession(m.bindings.LocalInfo, sess.peer) {
-			if pending := m.dialing[sess.peer]; pending != nil {
-				delete(m.dialing, sess.peer)
-				cancelDial = pending.cancel
-			}
-		}
+		cancelDial := m.takePreferredInboundDialCancelLocked(sess.peer, sess.inbound)
 		m.mu.Unlock()
 		if cancelDial != nil {
 			cancelDial(context.Canceled)
 		}
-		return true
+		return true, false
 	}
-	if displaced.inbound == preferInboundSession(m.bindings.LocalInfo, sess.peer) && displaced.inbound != sess.inbound {
-		nowNano := m.nowNano()
-		displaced.mu.Lock()
-		displacedRemote := displaced.remote
-		displacedLast := displaced.lastActivityNano
-		displacedClosed := displaced.closed
+	const crossedDialGrace = int64(3 * time.Second)
+	nowNano := m.nowNanoLocked()
+	var prioScratch [8]vquicPendingFrame
+	var bulkScratch [16]vquicPendingFrame
+	var migratedPrio, migratedBulk []vquicPendingFrame
+	var migratedNextMsgID uint32
+	displaced.mu.Lock()
+	// Enforce the simultaneous crossed-dial tie-breaker only for freshly
+	// established sessions on the same remote endpoint so NAT WAN rebinds
+	// within crossedDialGrace still supersede dead 5-tuples immediately.
+	// When replacement proceeds for a fresh opposite-direction session,
+	// migrate un-ACKed/queued I2NP frames even across NAT port translation.
+	freshOpposite := displaced.inbound != sess.inbound && !displaced.closed && nowNano-displaced.createdAtNano < crossedDialGrace
+	tieBreakReject := freshOpposite && displaced.remote == sessRemote && displaced.inbound == preferInboundSession(m.bindings.LocalInfo, sess.peer)
+	if tieBreakReject {
 		displaced.mu.Unlock()
-		// Enforce the simultaneous crossed-dial tie-breaker only while the
-		// existing session is live, recently active, and on the same remote
-		// endpoint. A peer that changed WAN address or restarted has already
-		// cryptographically authenticated sess and replaces the stale session.
-		const crossedDialGrace = int64(3 * time.Second)
-		if !displacedClosed && displacedRemote == sessRemote && nowNano-displacedLast < crossedDialGrace {
-			m.mu.Unlock()
-			return false
-		}
+		m.mu.Unlock()
+		return false, false
+	}
+	if freshOpposite {
+		migratedPrio, migratedBulk, migratedNextMsgID = extractCrossedDialI2NPFramesLocked(displaced, prioScratch[:0], bulkScratch[:0])
+	}
+	// Close displaced atomically inside the same displaced.mu critical section
+	// right after extraction so racing sendI2NP callers observe closed == true
+	// and return ErrSessionUnavailable instead of silently enqueueing into a
+	// doomed session, and egressLoop cannot transmit extracted frames twice.
+	displaced.closeLocked()
+	displaced.mu.Unlock()
+
+	scheduleTX := false
+	if len(migratedPrio) > 0 || len(migratedBulk) > 0 {
+		sess.mu.Lock()
+		scheduleTX = m.installMigratedFramesLocked(sess, migratedPrio, migratedBulk, migratedNextMsgID, nowNano)
+		sess.mu.Unlock()
 	}
 	if displaced.zeroLocalCID {
 		if m.sessionsByRemote[displaced.zeroCIDRemote] == displaced {
@@ -2716,29 +2843,36 @@ func (m *VQUICManager) installSession(ctx context.Context, sess *vquicSession) b
 	}
 	m.sessionsByPeer[sess.peer] = sess
 	registerRoute(sess)
+	m.detachAndDrainOutboundTrackerLocked(sess, tracker, zeroSCID, localSCID, remoteAddr)
 	m.activeSessions.Store(int32(len(m.sessionsByPeer)))
 	if m.metrics != nil {
 		m.metrics.SetTransportVQUICSessions(uint64(len(m.sessionsByPeer)))
 		m.recordHandshakeGroup(sess.negotiatedGroup)
 	}
-	var cancelDial context.CancelCauseFunc
-	if sess.inbound && preferInboundSession(m.bindings.LocalInfo, sess.peer) {
-		if pending := m.dialing[sess.peer]; pending != nil {
-			delete(m.dialing, sess.peer)
-			cancelDial = pending.cancel
-		}
-	}
+	cancelDial := m.takePreferredInboundDialCancelLocked(sess.peer, sess.inbound)
 	m.mu.Unlock()
 	if cancelDial != nil {
 		cancelDial(context.Canceled)
 	}
-	displaced.close()
 	sameZeroRoute := displaced.zeroLocalCID && sess.zeroLocalCID && displaced.zeroCIDRemote == sess.zeroCIDRemote
 	sameCIDRoute := !displaced.zeroLocalCID && !sess.zeroLocalCID && displaced.localCID == sess.localCID
 	if !sameZeroRoute && !sameCIDRoute {
 		m.releaseSessionRoute(displaced)
 	}
-	return true
+	return true, scheduleTX
+}
+
+// +checklocks:m.mu
+func (m *VQUICManager) takePreferredInboundDialCancelLocked(peer foundation.Hash, inbound bool) context.CancelCauseFunc {
+	if !inbound || !preferInboundSession(m.bindings.LocalInfo, peer) {
+		return nil
+	}
+	pending := m.dialing[peer]
+	if pending == nil {
+		return nil
+	}
+	delete(m.dialing, peer)
+	return pending.cancel
 }
 
 func vquicRemoteWorkerIdx(remote netip.AddrPort, workers int) int {
@@ -2836,6 +2970,10 @@ func (m *VQUICManager) authLoop(ctx context.Context, in <-chan vquicInboundJob, 
 		case <-ctx.Done():
 			return
 		case job := <-in:
+			if job.earlySess != nil {
+				m.drainEarlyInboundRecovered(job.earlySess, job.remote, &parsed, dispatch)
+				continue
+			}
 			data, ok := job.lease.Bytes(job.n)
 			if ok {
 				m.handleDatagram(data, job.remote, &parsed, dispatch)
@@ -3284,7 +3422,8 @@ func (m *VQUICManager) handleInboundFinished(serverSCID [dataplanevquic.ConnIDLe
 	if pendingCreatedAtNano > 0 {
 		sess.seedHandshakeRTT(time.Duration(m.monoNano(now) - pendingCreatedAtNano))
 	}
-	if !m.installSession(context.Background(), sess) {
+	installed, scheduleTX := m.installSessionDeferredTX(context.Background(), sess)
+	if !installed {
 		sess.close()
 		m.unregisterCID(serverSCID)
 		return true
@@ -3302,6 +3441,9 @@ func (m *VQUICManager) handleInboundFinished(serverSCID [dataplanevquic.ConnIDLe
 	}
 	m.mu.Unlock()
 	_ = m.writeUDP(remote, replyPkt)
+	if scheduleTX {
+		m.scheduleSessionTX(sess)
+	}
 	m.notifySessionEstablished(peerInfo.Hash(), true)
 	if m.logger != nil {
 		m.logger.Info("authenticated vquic session established", "transport", "VQUIC", "peer", routerHashDiagnostic(peerInfo.Hash()), "direction", "inbound", "group", veil.KeyShareGroupName(negotiatedGroup))
@@ -3348,22 +3490,88 @@ func (m *VQUICManager) handleShortHeader(pkt []byte, remote netip.AddrPort, pars
 
 	if sess == nil {
 		if outbound != nil {
-			owned := append([]byte(nil), pkt...)
-			select {
-			case outbound.replyCh <- owned:
-			default:
+			outbound.mu.Lock()
+			if !outbound.detached {
+				owned := append([]byte(nil), pkt...)
+				select {
+				case outbound.replyCh <- owned:
+				default:
+				}
+				outbound.mu.Unlock()
+				return
+			}
+			outbound.mu.Unlock()
+			// Tracker was detached atomically as the outbound session installed;
+			// re-resolve the newly installed session so this packet is never dropped.
+			sess = m.lookupShortHeaderSession(pkt, remote)
+			if sess == nil {
+				return
+			}
+		} else {
+			if !m.outboundOnly {
+				m.forwardExistingFallback(remote, pkt)
 			}
 			return
 		}
-		if !m.outboundOnly {
-			m.forwardExistingFallback(remote, pkt)
-		}
-		return
 	}
 	m.processShortHeaderForSession(sess, pkt, remote, parsed, dispatch)
 }
 
+func (m *VQUICManager) lookupShortHeaderSession(pkt []byte, remote netip.AddrPort) *vquicSession {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if len(pkt) >= 1+dataplanevquic.ConnIDLen+4+dataplanevquic.HeaderSampleBytes {
+		var dcid [dataplanevquic.ConnIDLen]byte
+		copy(dcid[:], pkt[1:1+dataplanevquic.ConnIDLen])
+		if sess := m.sessionsByCID[dcid]; sess != nil {
+			return sess
+		}
+	}
+	if remote.IsValid() {
+		return m.sessionsByRemote[netip.AddrPortFrom(remote.Addr().Unmap(), remote.Port())]
+	}
+	return nil
+}
+
+func (m *VQUICManager) drainEarlyInboundRecovered(sess *vquicSession, remote netip.AddrPort, parsed *dataplanevquic.ParsedFrames, dispatch chan<- vquicDispatchItem) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			_ = ingress.Report(recovered, m.reporter, ingress.BoundaryVQUICPacket, net.UDPAddrFromAddrPort(remote))
+		}
+	}()
+	m.drainEarlyInboundForSession(sess, remote, parsed, dispatch)
+}
+
+func (m *VQUICManager) drainEarlyInboundForSession(sess *vquicSession, remote netip.AddrPort, parsed *dataplanevquic.ParsedFrames, dispatch chan<- vquicDispatchItem) {
+	sess.mu.Lock()
+	if sess.closed || len(sess.earlyInbound) == 0 {
+		sess.hasEarlyInbound.Store(false)
+		sess.mu.Unlock()
+		return
+	}
+	early := sess.earlyInbound
+	sess.earlyInbound = nil
+	sess.hasEarlyInbound.Store(false)
+	sess.recomputeNextWorkNanoLocked(m.idleTimeout, sess.effectiveKeepaliveLocked(m.keepalive))
+	sess.mu.Unlock()
+	defer func() {
+		for _, ep := range early {
+			clear(ep)
+		}
+	}()
+	for _, ep := range early {
+		m.processShortHeaderPacketForSession(sess, ep, remote, parsed, dispatch)
+	}
+}
+
 func (m *VQUICManager) processShortHeaderForSession(sess *vquicSession, pkt []byte, remote netip.AddrPort, parsed *dataplanevquic.ParsedFrames, dispatch chan<- vquicDispatchItem) {
+	if sess.hasEarlyInbound.Load() {
+		m.drainEarlyInboundForSession(sess, remote, parsed, dispatch)
+	}
+	m.processShortHeaderPacketForSession(sess, pkt, remote, parsed, dispatch)
+}
+
+func (m *VQUICManager) processShortHeaderPacketForSession(sess *vquicSession, pkt []byte, remote netip.AddrPort, parsed *dataplanevquic.ParsedFrames, dispatch chan<- vquicDispatchItem) {
 	nowNano := m.nowNano()
 	var egressScratch [vquicBatchSize]vquicEgressPacket
 	toSend := egressScratch[:0]
@@ -4097,6 +4305,10 @@ func (m *VQUICManager) maintainSession(sess *vquicSession, nowNano int64) {
 	if !expired {
 		sess.recomputeNextWorkNanoLocked(m.idleTimeout, effKeepalive)
 	}
+	var earlyWakeRemote netip.AddrPort
+	if !expired && sess.hasEarlyInbound.Load() {
+		earlyWakeRemote = sess.remote
+	}
 	sess.mu.Unlock()
 
 	if expired {
@@ -4107,6 +4319,9 @@ func (m *VQUICManager) maintainSession(sess *vquicSession, nowNano int64) {
 	m.enqueueEgressBatch(toSend)
 	if scheduleTX {
 		m.scheduleSessionTX(sess)
+	}
+	if earlyWakeRemote.IsValid() {
+		m.enqueueEarlyInboundWake(sess, earlyWakeRemote)
 	}
 }
 
@@ -4356,6 +4571,14 @@ func (m *VQUICManager) monoNano(t time.Time) int64 {
 
 func (m *VQUICManager) nowNano() int64 {
 	return m.monoNano(m.now())
+}
+
+// +checklocksread:m.mu
+func (m *VQUICManager) nowNanoLocked() int64 {
+	if m.bindings.Clock != nil {
+		return m.monoNano(m.bindings.Clock.Now())
+	}
+	return m.monoNano(time.Now())
 }
 
 // +checklocksexclude:m.mu

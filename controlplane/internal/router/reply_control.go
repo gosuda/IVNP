@@ -210,7 +210,7 @@ func (r *ratchetReplyReservation) sendOwned(packet []byte) {
 		if s.installConnectedDirectReplyRoute(ctx, r.target) {
 			continue
 		}
-		if err = s.prepare(ctx, r.target); err != nil && !errors.Is(err, dataplane.RouterErrRouteGeneration) {
+		if _, err = s.prepare(ctx, r.target); err != nil && !errors.Is(err, dataplane.RouterErrRouteGeneration) {
 			break
 		}
 	}

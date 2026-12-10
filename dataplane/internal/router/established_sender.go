@@ -103,12 +103,14 @@ func (s *EstablishedSender) Send(ctx context.Context, peer foundation.Hash, mess
 				degradedSent = append(degradedSent, sender)
 				continue
 			}
-			err := sender.Send(ctx, message)
+			degradedReplacement, err := s.sendPreparedViable(ctx, idx, provider, sender, peer, message)
 			if err == nil {
-				if idx <= 255 {
-					s.storeCache(peer, establishedCacheEntry{sender: sender, regIdx: uint8(idx)})
-				}
 				return nil
+			}
+			if degradedReplacement != nil {
+				degraded = append(degraded, registry)
+				degradedSent = append(degradedSent, degradedReplacement)
+				continue
 			}
 			if !isPreDeliverySessionError(err) {
 				return err
@@ -137,12 +139,7 @@ func (s *EstablishedSender) Send(ctx context.Context, peer foundation.Hash, mess
 		lastErr = err
 	}
 	for i, registry := range degraded {
-		var err error
-		if degradedSent[i] != nil {
-			err = degradedSent[i].Send(ctx, message)
-		} else {
-			err = registry.Send(ctx, peer, message)
-		}
+		err := sendDegradedRegistry(ctx, registry, degradedSent[i], peer, message)
 		if err == nil {
 			return nil
 		}
@@ -155,6 +152,66 @@ func (s *EstablishedSender) Send(ctx context.Context, peer foundation.Hash, mess
 		return lastErr
 	}
 	return fmt.Errorf("%w: %s", ErrSessionUnavailable, foundation.EncodeI2PBase64(peer[:]))
+}
+
+func (s *EstablishedSender) sendPreparedViable(
+	ctx context.Context,
+	idx int,
+	provider preparedViableSessionProvider,
+	sender SessionSender,
+	peer foundation.Hash,
+	message foundation.I2NPMessage,
+) (SessionSender, error) {
+	err := sender.Send(ctx, message)
+	if err == nil {
+		if idx <= 255 {
+			s.storeCache(peer, establishedCacheEntry{sender: sender, regIdx: uint8(idx)})
+		}
+		return nil, nil
+	}
+	if !errors.Is(err, ErrSessionUnavailable) || ctx.Err() != nil {
+		return nil, err
+	}
+	replacement, repExists, repViable := provider.PreparedViableSession(peer)
+	if !repExists || replacement == nil || sameBorrowedSession(sender, replacement) {
+		return nil, err
+	}
+	if !repViable {
+		return replacement, err
+	}
+	repErr := replacement.Send(ctx, message)
+	if repErr == nil {
+		if idx <= 255 {
+			s.storeCache(peer, establishedCacheEntry{sender: replacement, regIdx: uint8(idx)})
+		}
+		return nil, nil
+	}
+	return nil, repErr
+}
+
+func sendDegradedRegistry(
+	ctx context.Context,
+	registry EstablishedSessionRegistry,
+	borrowed SessionSender,
+	peer foundation.Hash,
+	message foundation.I2NPMessage,
+) error {
+	if borrowed == nil {
+		return registry.Send(ctx, peer, message)
+	}
+	err := borrowed.Send(ctx, message)
+	if err == nil || !errors.Is(err, ErrSessionUnavailable) || ctx.Err() != nil {
+		return err
+	}
+	provider, ok := registry.(preparedViableSessionProvider)
+	if !ok {
+		return err
+	}
+	replacement, repExists, _ := provider.PreparedViableSession(peer)
+	if !repExists || replacement == nil || sameBorrowedSession(borrowed, replacement) {
+		return err
+	}
+	return replacement.Send(ctx, message)
 }
 
 func (s *EstablishedSender) hasHigherPrioritySession(peer foundation.Hash, regIdx int) bool {

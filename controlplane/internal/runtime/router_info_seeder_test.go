@@ -476,3 +476,199 @@ func TestReplyRouterInfoSeedAllowsUncomparableSessionWithoutSuppression(t *testi
 		t.Fatalf("uncomparable session entered seeds cache: %d", len(cache.seeds))
 	}
 }
+
+type scriptedSeedTransport struct {
+	mu       sync.Mutex
+	sessions []dataplane.RouterSessionSender
+	prepareN atomic.Int32
+}
+
+func (s *scriptedSeedTransport) PrepareSession(context.Context, foundation.Hash) (dataplane.RouterSessionSender, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	idx := int(s.prepareN.Add(1)) - 1
+	if idx >= len(s.sessions) {
+		return s.sessions[len(s.sessions)-1], nil
+	}
+	return s.sessions[idx], nil
+}
+
+func (*scriptedSeedTransport) Send(context.Context, foundation.Hash, foundation.I2NPMessage) error {
+	return errSeedBypassedPreparedSession
+}
+
+func TestReplyRouterInfoSeedRecoversFromPreDeliverySessionDisplacement(t *testing.T) {
+	t.Run("comparable_session_migrates_and_records_winner_suppression", func(t *testing.T) {
+		info := seedTestRouterInfo(t, 1_000_000)
+		database := seedTestDatabase(t, info)
+		var cache replyRouterInfoSeeds
+		displaced := &seedTestSession{send: func(context.Context, foundation.I2NPMessage) error {
+			return dataplane.RouterErrSessionUnavailable
+		}}
+		winner := &seedTestSession{}
+		transport := &scriptedSeedTransport{sessions: []dataplane.RouterSessionSender{displaced, winner}}
+		now := func() uint64 { return info.Published }
+		endpoint := foundation.Hash{9}
+
+		if err := cache.seed(t.Context(), database, transport, now, endpoint, info.Hash()); err != nil {
+			t.Fatalf("seed after pre-delivery displacement = %v, want nil", err)
+		}
+		if displaced.calls.Load() != 1 || winner.calls.Load() != 1 {
+			t.Fatalf("calls displaced=%d winner=%d, want 1 and 1", displaced.calls.Load(), winner.calls.Load())
+		}
+		// Subsequent seed on the winning session must be suppressed by cache.
+		if err := cache.seed(t.Context(), database, transport, now, endpoint, info.Hash()); err != nil {
+			t.Fatalf("repeat seed on winner = %v", err)
+		}
+		if winner.calls.Load() != 1 {
+			t.Fatalf("winner calls after cached repeat = %d, want 1", winner.calls.Load())
+		}
+		if len(cache.seeds) != 1 {
+			t.Fatalf("seeds cache size = %d, want 1 (stale entry removed)", len(cache.seeds))
+		}
+	})
+
+	t.Run("uncomparable_session_retries_once_and_bounds_repeated_displacement", func(t *testing.T) {
+		info := seedTestRouterInfo(t, 1_000_000)
+		database := seedTestDatabase(t, info)
+		var cache replyRouterInfoSeeds
+		var firstCalls, secondCalls atomic.Int32
+		displaced := uncomparableSeedSession(func(context.Context, foundation.I2NPMessage) error {
+			firstCalls.Add(1)
+			return dataplane.RouterErrSessionUnavailable
+		})
+		winner := uncomparableSeedSession(func(context.Context, foundation.I2NPMessage) error {
+			secondCalls.Add(1)
+			return nil
+		})
+		transport := &scriptedSeedTransport{sessions: []dataplane.RouterSessionSender{displaced, winner}}
+		now := func() uint64 { return info.Published }
+
+		if err := cache.seed(t.Context(), database, transport, now, foundation.Hash{10}, info.Hash()); err != nil {
+			t.Fatalf("uncomparable seed recovery = %v, want nil", err)
+		}
+		if firstCalls.Load() != 1 || secondCalls.Load() != 1 {
+			t.Fatalf("uncomparable calls = (%d, %d), want (1, 1)", firstCalls.Load(), secondCalls.Load())
+		}
+
+		// Bounded to one pre-delivery retry when distinct replacement sessions remain unavailable.
+		var multiCalls atomic.Int32
+		mkUnavailable := func() *seedTestSession {
+			return &seedTestSession{send: func(context.Context, foundation.I2NPMessage) error {
+				multiCalls.Add(1)
+				return dataplane.RouterErrSessionUnavailable
+			}}
+		}
+		multiTransport := &scriptedSeedTransport{sessions: []dataplane.RouterSessionSender{mkUnavailable(), mkUnavailable(), mkUnavailable()}}
+		err := cache.seed(t.Context(), database, multiTransport, now, foundation.Hash{11}, info.Hash())
+		if !errors.Is(err, dataplane.RouterErrSessionUnavailable) {
+			t.Fatalf("repeated displacement err = %v, want RouterErrSessionUnavailable", err)
+		}
+		if multiCalls.Load() != 2 {
+			t.Fatalf("repeated displacement attempts = %d, want 2 (1 initial + 1 retry)", multiCalls.Load())
+		}
+
+		// Identical session returned by PrepareSession suppresses duplicate retry immediately.
+		var stuckCalls atomic.Int32
+		stuck := &seedTestSession{send: func(context.Context, foundation.I2NPMessage) error {
+			stuckCalls.Add(1)
+			return dataplane.RouterErrSessionUnavailable
+		}}
+		stuckTransport := &scriptedSeedTransport{sessions: []dataplane.RouterSessionSender{stuck}}
+		err = cache.seed(t.Context(), database, stuckTransport, now, foundation.Hash{12}, info.Hash())
+		if !errors.Is(err, dataplane.RouterErrSessionUnavailable) {
+			t.Fatalf("same-session displacement err = %v, want RouterErrSessionUnavailable", err)
+		}
+		if stuckCalls.Load() != 1 {
+			t.Fatalf("same-session PrepareSession attempts = %d, want 1", stuckCalls.Load())
+		}
+	})
+}
+
+type borrowingSeedTransport struct {
+	prepareSession dataplane.RouterSessionSender
+	borrowSession  dataplane.RouterSessionSender
+	borrowExists   bool
+	prepareN       atomic.Int32
+	borrowN        atomic.Int32
+}
+
+func (s *borrowingSeedTransport) PrepareSession(context.Context, foundation.Hash) (dataplane.RouterSessionSender, error) {
+	s.prepareN.Add(1)
+	return s.prepareSession, nil
+}
+
+func (s *borrowingSeedTransport) BorrowExistingSession(foundation.Hash) (dataplane.RouterSessionSender, bool) {
+	s.borrowN.Add(1)
+	return s.borrowSession, s.borrowExists
+}
+
+func (*borrowingSeedTransport) Send(context.Context, foundation.Hash, foundation.I2NPMessage) error {
+	return errSeedBypassedPreparedSession
+}
+
+func TestReplyRouterInfoSeedUsesBorrowExistingSessionOnDisplacement(t *testing.T) {
+	info := seedTestRouterInfo(t, 1_000_000)
+	database := seedTestDatabase(t, info)
+	now := func() uint64 { return info.Published }
+
+	t.Run("borrows_winner_without_second_prepare", func(t *testing.T) {
+		var cache replyRouterInfoSeeds
+		displaced := &seedTestSession{send: func(context.Context, foundation.I2NPMessage) error {
+			return dataplane.RouterErrSessionUnavailable
+		}}
+		winner := &seedTestSession{}
+		transport := &borrowingSeedTransport{
+			prepareSession: displaced,
+			borrowSession:  winner,
+			borrowExists:   true,
+		}
+		if err := cache.seed(t.Context(), database, transport, now, foundation.Hash{21}, info.Hash()); err != nil {
+			t.Fatalf("seed with BorrowExistingSession winner = %v, want nil", err)
+		}
+		if transport.prepareN.Load() != 1 || transport.borrowN.Load() != 1 {
+			t.Fatalf("prepareN=%d borrowN=%d, want 1 and 1", transport.prepareN.Load(), transport.borrowN.Load())
+		}
+		if displaced.calls.Load() != 1 || winner.calls.Load() != 1 {
+			t.Fatalf("calls displaced=%d winner=%d, want 1 and 1", displaced.calls.Load(), winner.calls.Load())
+		}
+	})
+
+	t.Run("no_replacement_does_not_redial", func(t *testing.T) {
+		var cache replyRouterInfoSeeds
+		displaced := &seedTestSession{send: func(context.Context, foundation.I2NPMessage) error {
+			return dataplane.RouterErrSessionUnavailable
+		}}
+		transport := &borrowingSeedTransport{
+			prepareSession: displaced,
+			borrowSession:  nil,
+			borrowExists:   false,
+		}
+		err := cache.seed(t.Context(), database, transport, now, foundation.Hash{22}, info.Hash())
+		if !errors.Is(err, dataplane.RouterErrSessionUnavailable) {
+			t.Fatalf("seed without replacement = %v, want RouterErrSessionUnavailable", err)
+		}
+		if transport.prepareN.Load() != 1 || transport.borrowN.Load() != 1 {
+			t.Fatalf("prepareN=%d borrowN=%d, want 1 and 1 (must not trigger second dial)", transport.prepareN.Load(), transport.borrowN.Load())
+		}
+	})
+
+	t.Run("same_session_from_borrow_rejected", func(t *testing.T) {
+		var cache replyRouterInfoSeeds
+		displaced := &seedTestSession{send: func(context.Context, foundation.I2NPMessage) error {
+			return dataplane.RouterErrSessionUnavailable
+		}}
+		transport := &borrowingSeedTransport{
+			prepareSession: displaced,
+			borrowSession:  displaced,
+			borrowExists:   true,
+		}
+		err := cache.seed(t.Context(), database, transport, now, foundation.Hash{23}, info.Hash())
+		if !errors.Is(err, dataplane.RouterErrSessionUnavailable) {
+			t.Fatalf("seed with identical borrowed session = %v, want RouterErrSessionUnavailable", err)
+		}
+		if displaced.calls.Load() != 1 || transport.prepareN.Load() != 1 || transport.borrowN.Load() != 1 {
+			t.Fatalf("calls=%d prepareN=%d borrowN=%d, want 1, 1, 1", displaced.calls.Load(), transport.prepareN.Load(), transport.borrowN.Load())
+		}
+	})
+}
