@@ -2,6 +2,14 @@
 
 This file records the observable changes of each `IVNP` release. The release workflow [`.github/workflows/release.yml`](.github/workflows/release.yml) publishes curated notes from `docs/releases/<tag>.md` when present and otherwise extracts the matching section from this file. A tag containing a hyphen (such as `v0.8.1-rc.1`) publishes a pre-release.
 
+## [v0.15.0] - 2026-12-11
+
+This minor release defaults `IVNPNetwork` (`netId=105`) and all private and dedicated network profiles (`dedicated`, `direct`, `client`) to post-quantum-only `[7, 6]` (`CryptoMLKEM1024X25519`, `CryptoMLKEM768X25519`) E2E LeaseSet2 encryption while keeping public I2P (`I2PNetwork`, `netId=2`, `NetworkProfilePublic`) at `{6, 4}`, adds `NetworkConfig.LeaseSetEncTypes` and `WithLeaseSetEncTypes`, and preserves backward compatibility with `v0.14.x` `{6, 4}` peers via ML-KEM-768 (`6`) plus an opt-in `{6, 4}` override for `i2pd` or classical X25519 peers (`gosuda/IVNP#132`).
+
+### Post-Quantum-Only Dedicated & Private LeaseSet2 Defaults
+- **Profile & preset `[7, 6]` defaults (`state/internal/configuration/operating.go`, `networks.go`)**: Set `Router.LeaseSetEncTypes = []uint16{7, 6}` in `DefaultOperatingForProfile` (`applyNetworkProfile`) for `dedicated`, `direct`, and `client` profiles (overridable via `[router] lease_set_enc_types`) and defaulted `IVNPNetwork`, `NewDedicatedNetwork`, `NewDirectNetwork`, `NewClientNetwork`, and `WithNetworkProfile` (`dedicated`/`direct`/`client`) to `[7, 6]`, while preserving public `I2PNetwork` / `NewNetwork` (`NetworkProfilePublic`) at `{6, 4}`.
+- **Root facade `LeaseSetEncTypes` option & validation (`networks.go`, `config.go`)**: Added `NetworkConfig.LeaseSetEncTypes` and `WithLeaseSetEncTypes(types ...CryptoKeyType)` with defensive slice cloning (`cloneNetworkConfig`), strict validation (`validateLeaseSetEncTypes`: types `4`/`6`/`7`, no duplicates, max 3 entries), and explicit-override precedence over `WithNetworkProfile`; updated unit, facade, `i2pd` interop, VTLS/VQUIC dual-homed, and 32-node E2E tests plus documentation.
+
 ## [v0.14.1] - 2026-12-10
 
 This patch release fixes simultaneous bidirectional peer dial drops and stalls (`gosuda/IVNP#129`, `ErrSessionUnavailable` and `ErrPreparedRouteMissing` during concurrent `DialStream`) across ECIES-X25519-AEAD-Ratchet, all four transports (`VQUIC`, `VTLS`, `NTCP2`, `SSU2`), `PreparedRouteSender`, and L4/L5 session and route recovery without adding hot-path overhead or secondary dial cascades.
