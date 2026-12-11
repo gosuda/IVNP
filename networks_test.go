@@ -1218,3 +1218,141 @@ func TestConfigWithAndWithDialPolicyPreventSliceAliasing(t *testing.T) {
 		t.Fatalf("WithDialPolicy aliased slices across configs: %+v", cfg2.DialPolicy)
 	}
 }
+
+func TestDedicatedPresetsDefaultLeaseSetEncTypesAndOverrides(t *testing.T) {
+	wantPQ := []CryptoKeyType{CryptoMLKEM1024X25519, CryptoMLKEM768X25519}
+	assertTypes := func(t *testing.T, label string, got, want []CryptoKeyType) {
+		t.Helper()
+		if len(got) != len(want) {
+			t.Fatalf("%s LeaseSetEncTypes = %v, want %v", label, got, want)
+		}
+		for i := range want {
+			if got[i] != want[i] {
+				t.Fatalf("%s LeaseSetEncTypes = %v, want %v", label, got, want)
+			}
+		}
+	}
+
+	for _, tc := range []struct {
+		name string
+		net  NetworkConfig
+	}{
+		{name: "IVNPNetwork", net: IVNPNetwork()},
+		{name: "NewDedicatedNetwork", net: NewDedicatedNetwork("corp", 77)},
+		{name: "NewDirectNetwork", net: NewDirectNetwork("lan", 88)},
+		{name: "NewClientNetwork", net: NewClientNetwork("edge", 99)},
+		{name: "WithNetworkProfile(dedicated)", net: NewNetwork("ded", 78, WithNetworkProfile(NetworkProfileDedicated))},
+		{name: "WithNetworkProfile(direct)", net: NewNetwork("dir", 79, WithNetworkProfile(NetworkProfileDirect))},
+		{name: "WithNetworkProfile(client)", net: NewNetwork("cli", 80, WithNetworkProfile(NetworkProfileClient))},
+	} {
+		assertTypes(t, tc.name, tc.net.LeaseSetEncTypes, wantPQ)
+		specs, _, err := networkSpecs(NewRouterConfig(tc.net))
+		if err != nil {
+			t.Fatalf("networkSpecs(%s): %v", tc.name, err)
+		}
+		gotOp := specs[0].Operating.Router.LeaseSetEncTypes
+		if len(gotOp) != 2 || gotOp[0] != 7 || gotOp[1] != 6 {
+			t.Fatalf("%s operating LeaseSetEncTypes = %v, want [7 6]", tc.name, gotOp)
+		}
+	}
+
+	// Public presets keep nil (deferring to public default {6, 4}).
+	for _, tc := range []struct {
+		name string
+		net  NetworkConfig
+	}{
+		{name: "I2PNetwork", net: I2PNetwork()},
+		{name: "NewNetwork(public)", net: NewNetwork("pub", 2)},
+	} {
+		if len(tc.net.LeaseSetEncTypes) != 0 {
+			t.Fatalf("%s LeaseSetEncTypes = %v, want empty", tc.name, tc.net.LeaseSetEncTypes)
+		}
+		specs, _, err := networkSpecs(NewRouterConfig(tc.net))
+		if err != nil {
+			t.Fatalf("networkSpecs(%s): %v", tc.name, err)
+		}
+		if len(specs[0].Operating.Router.LeaseSetEncTypes) != 0 {
+			t.Fatalf("%s operating LeaseSetEncTypes = %v, want empty", tc.name, specs[0].Operating.Router.LeaseSetEncTypes)
+		}
+	}
+
+	// Explicit WithLeaseSetEncTypes overrides preset defaults and survives WithNetworkProfile.
+	override := []CryptoKeyType{CryptoMLKEM768X25519, CryptoX25519}
+	overridden := IVNPNetwork(WithLeaseSetEncTypes(override...))
+	override[0] = CryptoMLKEM1024X25519 // mutating caller slice must not affect config
+	assertTypes(t, "IVNPNetwork(WithLeaseSetEncTypes)", overridden.LeaseSetEncTypes, []CryptoKeyType{CryptoMLKEM768X25519, CryptoX25519})
+	specs, _, err := networkSpecs(NewRouterConfig(overridden))
+	if err != nil {
+		t.Fatalf("networkSpecs(overridden): %v", err)
+	}
+	if got := specs[0].Operating.Router.LeaseSetEncTypes; len(got) != 2 || got[0] != 6 || got[1] != 4 {
+		t.Fatalf("overridden operating LeaseSetEncTypes = %v, want [6 4]", got)
+	}
+
+	preserved := NewNetwork("ded2", 81, WithLeaseSetEncTypes(CryptoMLKEM768X25519, CryptoX25519), WithNetworkProfile(NetworkProfileDedicated))
+	assertTypes(t, "WithLeaseSetEncTypes+WithNetworkProfile", preserved.LeaseSetEncTypes, []CryptoKeyType{CryptoMLKEM768X25519, CryptoX25519})
+
+	// Switching a dedicated preset back to public resets implicit [7, 6] to empty ({6, 4} public default),
+	// while an explicit WithLeaseSetEncTypes override is preserved across WithNetworkProfile(NetworkProfilePublic).
+	resetPublic := IVNPNetwork(WithNetworkProfile(NetworkProfilePublic))
+	if len(resetPublic.LeaseSetEncTypes) != 0 {
+		t.Fatalf("IVNPNetwork(WithNetworkProfile(NetworkProfilePublic)) LeaseSetEncTypes = %v, want empty", resetPublic.LeaseSetEncTypes)
+	}
+	WithDisableVTLS()(&resetPublic)
+	WithDisableVQUIC()(&resetPublic)
+	specs, _, err = networkSpecs(NewRouterConfig(resetPublic))
+	if err != nil {
+		t.Fatalf("networkSpecs(resetPublic): %v", err)
+	}
+	if len(specs[0].Operating.Router.LeaseSetEncTypes) != 0 {
+		t.Fatalf("resetPublic operating LeaseSetEncTypes = %v, want empty", specs[0].Operating.Router.LeaseSetEncTypes)
+	}
+
+	explicitPublic := NewNetwork("x", 2, WithLeaseSetEncTypes(CryptoMLKEM1024X25519), WithNetworkProfile(NetworkProfilePublic))
+	assertTypes(t, "WithLeaseSetEncTypes+WithNetworkProfile(public)", explicitPublic.LeaseSetEncTypes, []CryptoKeyType{CryptoMLKEM1024X25519})
+	specs, _, err = networkSpecs(NewRouterConfig(explicitPublic))
+	if err != nil {
+		t.Fatalf("networkSpecs(explicitPublic): %v", err)
+	}
+	if got := specs[0].Operating.Router.LeaseSetEncTypes; len(got) != 1 || got[0] != 7 {
+		t.Fatalf("explicitPublic operating LeaseSetEncTypes = %v, want [7]", got)
+	}
+
+	// Empty WithLeaseSetEncTypes clears explicit override and defers to profile default.
+	cleared := IVNPNetwork(WithLeaseSetEncTypes())
+	if len(cleared.LeaseSetEncTypes) != 0 {
+		t.Fatalf("IVNPNetwork(WithLeaseSetEncTypes()) = %v, want empty", cleared.LeaseSetEncTypes)
+	}
+	specs, _, err = networkSpecs(NewRouterConfig(cleared))
+	if err != nil {
+		t.Fatalf("networkSpecs(cleared): %v", err)
+	}
+	if got := specs[0].Operating.Router.LeaseSetEncTypes; len(got) != 2 || got[0] != 7 || got[1] != 6 {
+		t.Fatalf("cleared dedicated operating LeaseSetEncTypes = %v, want [7 6]", got)
+	}
+
+	// RouterConfig.With must deep-copy LeaseSetEncTypes without aliasing.
+	baseCfg := NewRouterConfig(IVNPNetwork())
+	derivedCfg := baseCfg.With(WithNetwork(NetworkNameIVNP, WithLeaseSetEncTypes(CryptoMLKEM768X25519, CryptoX25519)))
+	assertTypes(t, "baseCfg", baseCfg.Networks[0].LeaseSetEncTypes, wantPQ)
+	assertTypes(t, "derivedCfg", derivedCfg.Networks[0].LeaseSetEncTypes, []CryptoKeyType{CryptoMLKEM768X25519, CryptoX25519})
+
+	// Dual-homed IVNPRouterConfig splits ivnp_net [7, 6] vs i2p empty (public {6, 4}).
+	dual := IVNPRouterConfig()
+	assertTypes(t, "IVNPRouterConfig.ivnp_net", dual.Networks[0].LeaseSetEncTypes, wantPQ)
+	if len(dual.Networks[1].LeaseSetEncTypes) != 0 {
+		t.Fatalf("IVNPRouterConfig.i2p LeaseSetEncTypes = %v, want empty", dual.Networks[1].LeaseSetEncTypes)
+	}
+
+	// Validation rejects duplicates, unsupported types, and >3 entries.
+	for _, bad := range [][]CryptoKeyType{
+		{CryptoMLKEM1024X25519, CryptoMLKEM1024X25519},
+		{CryptoKeyType(5)},
+		{CryptoMLKEM1024X25519, CryptoMLKEM768X25519, CryptoX25519, CryptoMLKEM1024X25519},
+	} {
+		badNet := IVNPNetwork(WithLeaseSetEncTypes(bad...))
+		if _, _, err := networkSpecs(NewRouterConfig(badNet)); !errors.Is(err, ErrInvalidConfig) {
+			t.Fatalf("networkSpecs(bad=%v) err = %v, want ErrInvalidConfig", bad, err)
+		}
+	}
+}

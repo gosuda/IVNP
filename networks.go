@@ -389,6 +389,12 @@ type NetworkConfig struct {
 	// created on this network context. Zero value inherits Profile defaults
 	// (1 MiB/s on public netId 2; unlimited on dedicated, direct, and client).
 	Bandwidth BandwidthLimit
+	// LeaseSetEncTypes overrides the ordered LeaseSet2 E2E encryption key types
+	// advertised and negotiated by destinations on this network context
+	// (CryptoMLKEM1024X25519, CryptoMLKEM768X25519, CryptoX25519). Empty defers
+	// to Profile defaults ([7, 6] on dedicated, direct, and client; [6, 4] on
+	// public).
+	LeaseSetEncTypes []CryptoKeyType
 	// AdmitPeer gates transport sessions for this context. When non-nil it
 	// runs after the peer RouterInfo is cryptographically verified and
 	// netId-matched, before the session is installed: inbound denial closes
@@ -399,7 +405,8 @@ type NetworkConfig struct {
 	// AdmitPeers or a custom policy.
 	AdmitPeer PeerAdmissionFunc
 
-	socketControl *socketControlToken
+	socketControl            *socketControlToken
+	leaseSetEncTypesExplicit bool
 }
 
 // NetworkOption configures a NetworkConfig component.
@@ -415,10 +422,16 @@ func WithNetworkProfile(profile NetworkProfile) NetworkOption {
 			direction := TunnelDirectionConfig{Hops: 1, Count: 2}
 			c.Exploratory = TunnelPoolConfig{Inbound: direction, Outbound: direction, RenewBefore: 180 * time.Second}
 			c.Participation = ParticipationContributor
+			if !c.leaseSetEncTypesExplicit {
+				c.LeaseSetEncTypes = defaultDedicatedLeaseSetEncTypes()
+			}
 		case NetworkProfileDirect:
 			direction := TunnelDirectionConfig{ZeroHop: true, Count: 2}
 			c.Exploratory = TunnelPoolConfig{Inbound: direction, Outbound: direction, RenewBefore: 180 * time.Second}
 			c.Participation = ParticipationContributor
+			if !c.leaseSetEncTypesExplicit {
+				c.LeaseSetEncTypes = defaultDedicatedLeaseSetEncTypes()
+			}
 		case NetworkProfileClient:
 			c.Exploratory = TunnelPoolConfig{
 				Inbound:     TunnelDirectionConfig{Hops: 1, Count: 1},
@@ -428,6 +441,13 @@ func WithNetworkProfile(profile NetworkProfile) NetworkOption {
 			c.Participation = ParticipationClient
 			c.NTCP2 = TransportConfig{Enabled: true, OutboundOnly: true, MaxSessions: 16, IdleTimeout: 10 * time.Minute, Keepalive: 45 * time.Second}
 			c.SSU2 = TransportConfig{Enabled: true, OutboundOnly: true, MaxSessions: 16, IdleTimeout: 10 * time.Minute, Keepalive: 22 * time.Second}
+			if !c.leaseSetEncTypesExplicit {
+				c.LeaseSetEncTypes = defaultDedicatedLeaseSetEncTypes()
+			}
+		case NetworkProfilePublic, "":
+			if !c.leaseSetEncTypesExplicit {
+				c.LeaseSetEncTypes = nil
+			}
 		}
 	}
 }
@@ -455,6 +475,29 @@ func WithDefaultBandwidth(limit BandwidthLimit) NetworkOption {
 	return func(c *NetworkConfig) {
 		c.Bandwidth = limit
 	}
+}
+
+// WithLeaseSetEncTypes overrides the ordered LeaseSet2 E2E encryption key
+// types for destinations on this network context. Passing no arguments clears
+// the override and defers to Profile defaults.
+func WithLeaseSetEncTypes(types ...CryptoKeyType) NetworkOption {
+	var cloned []CryptoKeyType
+	if len(types) > 0 {
+		cloned = append([]CryptoKeyType(nil), types...)
+	}
+	return func(c *NetworkConfig) {
+		if len(cloned) == 0 {
+			c.LeaseSetEncTypes = nil
+			c.leaseSetEncTypesExplicit = false
+			return
+		}
+		c.LeaseSetEncTypes = append([]CryptoKeyType(nil), cloned...)
+		c.leaseSetEncTypesExplicit = true
+	}
+}
+
+func defaultDedicatedLeaseSetEncTypes() []CryptoKeyType {
+	return []CryptoKeyType{CryptoMLKEM1024X25519, CryptoMLKEM768X25519}
 }
 
 // WithOutboundOnly disables inbound listening sockets on enabled transports,
@@ -900,9 +943,10 @@ func IVNPNetwork(opts ...NetworkOption) NetworkConfig {
 			ReseedURLs:            OfficialIVNPReseedURLs(),
 			ReseedTimeout:         defaults.Reseed.Timeout,
 		},
-		Exploratory:   TunnelPoolConfig{Inbound: direction, Outbound: direction, RenewBefore: 180 * time.Second},
-		Participation: ParticipationOnDemand,
-		Bandwidth:     BandwidthLimit{Unlimited: true},
+		Exploratory:      TunnelPoolConfig{Inbound: direction, Outbound: direction, RenewBefore: 180 * time.Second},
+		Participation:    ParticipationOnDemand,
+		Bandwidth:        BandwidthLimit{Unlimited: true},
+		LeaseSetEncTypes: defaultDedicatedLeaseSetEncTypes(),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -962,14 +1006,15 @@ func NewDedicatedNetwork(name string, netID uint32, opts ...NetworkOption) Netwo
 	transport := defaultPublicTransport()
 	direction := TunnelDirectionConfig{Hops: 1, Count: 2}
 	cfg := NetworkConfig{
-		Name:          name,
-		NetworkID:     netID,
-		Profile:       NetworkProfileDedicated,
-		NTCP2:         transport,
-		SSU2:          transport,
-		Exploratory:   TunnelPoolConfig{Inbound: direction, Outbound: direction, RenewBefore: 180 * time.Second},
-		Participation: ParticipationContributor,
-		Bandwidth:     BandwidthLimit{Unlimited: true},
+		Name:             name,
+		NetworkID:        netID,
+		Profile:          NetworkProfileDedicated,
+		NTCP2:            transport,
+		SSU2:             transport,
+		Exploratory:      TunnelPoolConfig{Inbound: direction, Outbound: direction, RenewBefore: 180 * time.Second},
+		Participation:    ParticipationContributor,
+		Bandwidth:        BandwidthLimit{Unlimited: true},
+		LeaseSetEncTypes: defaultDedicatedLeaseSetEncTypes(),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -987,14 +1032,15 @@ func NewDirectNetwork(name string, netID uint32, opts ...NetworkOption) NetworkC
 	transport := defaultPublicTransport()
 	direction := TunnelDirectionConfig{ZeroHop: true, Count: 2}
 	cfg := NetworkConfig{
-		Name:          name,
-		NetworkID:     netID,
-		Profile:       NetworkProfileDirect,
-		NTCP2:         transport,
-		SSU2:          transport,
-		Exploratory:   TunnelPoolConfig{Inbound: direction, Outbound: direction, RenewBefore: 180 * time.Second},
-		Participation: ParticipationContributor,
-		Bandwidth:     BandwidthLimit{Unlimited: true},
+		Name:             name,
+		NetworkID:        netID,
+		Profile:          NetworkProfileDirect,
+		NTCP2:            transport,
+		SSU2:             transport,
+		Exploratory:      TunnelPoolConfig{Inbound: direction, Outbound: direction, RenewBefore: 180 * time.Second},
+		Participation:    ParticipationContributor,
+		Bandwidth:        BandwidthLimit{Unlimited: true},
+		LeaseSetEncTypes: defaultDedicatedLeaseSetEncTypes(),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -1033,8 +1079,9 @@ func NewClientNetwork(name string, netID uint32, opts ...NetworkOption) NetworkC
 			Outbound:    TunnelDirectionConfig{ZeroHop: true, Count: 1},
 			RenewBefore: 180 * time.Second,
 		},
-		Participation: ParticipationClient,
-		Bandwidth:     BandwidthLimit{Unlimited: true},
+		Participation:    ParticipationClient,
+		Bandwidth:        BandwidthLimit{Unlimited: true},
+		LeaseSetEncTypes: defaultDedicatedLeaseSetEncTypes(),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -1180,6 +1227,9 @@ func networkPlan(cfg RouterConfig) ([]NetworkConfig, string, error) {
 		if err := validateBandwidthLimit(field+".Bandwidth", networks[i].Bandwidth); err != nil {
 			return nil, "", err
 		}
+		if err := validateLeaseSetEncTypes(field+".LeaseSetEncTypes", networks[i].LeaseSetEncTypes); err != nil {
+			return nil, "", err
+		}
 		if err := validateBootstrap(field+".Bootstrap", networks[i].Bootstrap, networks[i].NetworkID); err != nil {
 			return nil, "", err
 		}
@@ -1262,6 +1312,23 @@ func validateBandwidthLimit(field string, limit BandwidthLimit) error {
 	}
 	if limit.BurstBytes != 0 && (limit.BurstBytes < 1<<10 || limit.BurstBytes > 1<<30) {
 		return invalidConfig(field + ".BurstBytes")
+	}
+	return nil
+}
+
+func validateLeaseSetEncTypes(field string, types []CryptoKeyType) error {
+	if len(types) > 3 {
+		return invalidConfig(field)
+	}
+	var seen [8]bool
+	for _, ct := range types {
+		if ct != CryptoX25519 && ct != CryptoMLKEM768X25519 && ct != CryptoMLKEM1024X25519 {
+			return invalidConfig(field)
+		}
+		if seen[ct] {
+			return invalidConfig(field)
+		}
+		seen[ct] = true
 	}
 	return nil
 }
@@ -1662,5 +1729,12 @@ func applyNetworkConfigOverrides(operating *state.ConfigurationOperating, nc Net
 		operating.Tunnel.BandwidthRateBytesPerSecond = int(nc.Bandwidth.RateBytesPerSecond)
 		burst := cmp.Or(nc.Bandwidth.BurstBytes, min(max(nc.Bandwidth.RateBytesPerSecond*2, uint64(1<<10)), uint64(1<<30)))
 		operating.Tunnel.BandwidthBurstBytes = int(burst)
+	}
+	if len(nc.LeaseSetEncTypes) > 0 {
+		encTypes := make([]uint16, len(nc.LeaseSetEncTypes))
+		for i, ct := range nc.LeaseSetEncTypes {
+			encTypes[i] = uint16(ct)
+		}
+		operating.Router.LeaseSetEncTypes = encTypes
 	}
 }

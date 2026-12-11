@@ -640,8 +640,8 @@ func TestOfficialIVNP105DualHomedSharedPortAndHappyEyeballs(t *testing.T) {
 		if err != nil {
 			t.Fatalf("routerB.Metrics: %v", err)
 		}
-		if snapA.Garlic.NewSessionSentMLKEM768 == 0 || snapB.Garlic.NewSessionReceivedMLKEM768 == 0 {
-			t.Fatalf("expected ML-KEM-768 Garlic NewSession between default IVNP destinations: A=%+v B=%+v", snapA.Garlic, snapB.Garlic)
+		if snapA.Garlic.NewSessionSentMLKEM1024 == 0 || snapB.Garlic.NewSessionReceivedMLKEM1024 == 0 {
+			t.Fatalf("expected ML-KEM-1024 Garlic NewSession between default IVNP destinations: A=%+v B=%+v", snapA.Garlic, snapB.Garlic)
 		}
 		if snapA.Garlic.NewSessionSentX25519 != 0 || snapB.Garlic.NewSessionReceivedX25519 != 0 {
 			t.Fatalf("unexpected X25519 Garlic fallback between default IVNP destinations: A=%+v B=%+v", snapA.Garlic, snapB.Garlic)
@@ -677,8 +677,8 @@ func TestOfficialIVNP105DualHomedSharedPortAndHappyEyeballs(t *testing.T) {
 		if err != nil {
 			t.Fatalf("routerB.Metrics(%s): %v", secondaryName, err)
 		}
-		if snapA.Garlic.NewSessionSentMLKEM768 == 0 || snapB.Garlic.NewSessionReceivedMLKEM768 == 0 {
-			t.Fatalf("expected ML-KEM-768 Garlic NewSession on %s: A=%+v B=%+v", secondaryName, snapA.Garlic, snapB.Garlic)
+		if snapA.Garlic.NewSessionSentMLKEM1024 == 0 || snapB.Garlic.NewSessionReceivedMLKEM1024 == 0 {
+			t.Fatalf("expected ML-KEM-1024 Garlic NewSession on %s: A=%+v B=%+v", secondaryName, snapA.Garlic, snapB.Garlic)
 		}
 		if snapA.Garlic.NewSessionSentX25519 != 0 || snapB.Garlic.NewSessionReceivedX25519 != 0 {
 			t.Fatalf("unexpected X25519 Garlic fallback on %s: A=%+v B=%+v", secondaryName, snapA.Garlic, snapB.Garlic)

@@ -407,3 +407,152 @@ func TestRootFacadeP384AndMLKEM1024OutboundPreferenceEndToEnd(t *testing.T) {
 		t.Fatalf("datagram2 responder error: %v", err)
 	}
 }
+
+func TestDefaultIVNPNetworkNegotiatesMLKEM1024AndRejectsX25519Only(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	newNode := func() *ivnp.Router {
+		netCfg := ivnp.IVNPNetwork(
+			ivnp.WithListen(netip.MustParseAddrPort("127.0.0.1:0")),
+			ivnp.WithAdvertise(netip.MustParseAddrPort("127.0.0.1:0")),
+			ivnp.WithDisableNTCP2(),
+			ivnp.WithDisableSSU2(),
+			ivnp.WithDisableVTLS(),
+			ivnp.WithParticipation(ivnp.ParticipationContributor),
+			ivnp.WithPeerAddressPolicy(ivnp.PeerAddressPolicyAny),
+			ivnp.WithBucketSubnetQuota(0),
+			ivnp.WithIPRestriction(0),
+			ivnp.WithDisableReseed(),
+			ivnp.WithNetDBConfig(ivnp.NetDBConfig{MinRouters: 1, RouterInfoFloodfillK: 1, LeaseSetFloodfillK: 1}),
+		)
+		r, err := ivnp.NewRouter(ctx, ivnp.NewRouterConfig(netCfg).With(ivnp.WithLogger(logger)))
+		if err != nil {
+			t.Fatalf("NewRouter: %v", err)
+		}
+		return r
+	}
+
+	routerA := newNode()
+	defer routerA.Close()
+	routerB := newNode()
+	defer routerB.Close()
+
+	riA, err := routerA.ExportLocalRouterInfo(ivnp.NetworkNameIVNP)
+	if err != nil {
+		t.Fatal(err)
+	}
+	riB, err := routerB.ExportLocalRouterInfo(ivnp.NetworkNameIVNP)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := routerA.ImportRouterInfo(ctx, ivnp.NetworkNameIVNP, riB); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := routerB.ImportRouterInfo(ctx, ivnp.NetworkNameIVNP, riA); err != nil {
+		t.Fatal(err)
+	}
+	if err := routerA.WaitReady(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := routerB.WaitReady(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Default destinations on IVNPNetwork (no explicit WithCryptoTypes) must negotiate ML-KEM-1024 (type 7).
+	destA, err := routerA.NewDestination(ctx, ivnp.DefaultDestinationConfig(
+		ivnp.WithHopsOn(ivnp.NetworkNameIVNP, 1, 1),
+	))
+	if err != nil {
+		t.Fatalf("NewDestination(A default): %v", err)
+	}
+	defer destA.Close()
+
+	destB, err := routerB.NewDestination(ctx, ivnp.DefaultDestinationConfig(
+		ivnp.WithHopsOn(ivnp.NetworkNameIVNP, 1, 1),
+	))
+	if err != nil {
+		t.Fatalf("NewDestination(B default): %v", err)
+	}
+	defer destB.Close()
+
+	ln, err := destB.ListenContext(ctx, ivnp.NetworkNameIVNP, ":9101")
+	if err != nil {
+		t.Fatalf("ListenContext: %v", err)
+	}
+	acceptDone := make(chan struct{})
+	defer func() {
+		_ = ln.Close()
+		<-acceptDone
+	}()
+	go func() {
+		defer close(acceptDone)
+		c, aErr := ln.Accept()
+		if aErr != nil {
+			return
+		}
+		defer c.Close()
+		_, _ = io.Copy(c, c)
+	}()
+
+	conn, err := destA.DialContext(ctx, ivnp.NetworkNameIVNP, net.JoinHostPort(destB.B32(), "9101"))
+	if err != nil {
+		t.Fatalf("DialContext(default IVNP): %v", err)
+	}
+	const msg = "default-ivnp-mlkem1024"
+	if _, err := conn.Write([]byte(msg)); err != nil {
+		_ = conn.Close()
+		t.Fatal(err)
+	}
+	buf := make([]byte, len(msg))
+	if _, err := io.ReadFull(conn, buf); err != nil {
+		_ = conn.Close()
+		t.Fatal(err)
+	}
+	_ = conn.Close()
+	if string(buf) != msg {
+		t.Fatalf("echo = %q, want %q", string(buf), msg)
+	}
+
+	snapA, err := routerA.Metrics(ivnp.NetworkNameIVNP)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapB, err := routerB.Metrics(ivnp.NetworkNameIVNP)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snapA.Garlic.NewSessionSentMLKEM1024 == 0 || snapB.Garlic.NewSessionReceivedMLKEM1024 == 0 {
+		t.Fatalf("expected ML-KEM-1024 default handshake: A=%+v B=%+v", snapA.Garlic, snapB.Garlic)
+	}
+	if snapA.Garlic.NewSessionSentMLKEM768 != 0 || snapA.Garlic.NewSessionSentX25519 != 0 {
+		t.Fatalf("unexpected fallback from ML-KEM-1024 on default IVNP destinations: A=%+v", snapA.Garlic)
+	}
+
+	// 2. Default PQ-only [7, 6] IVNP client must fail-closed when dialing an X25519-only peer.
+	destXOnly, err := routerB.NewDestination(ctx, ivnp.DefaultDestinationConfig(
+		ivnp.WithCryptoTypes(ivnp.CryptoX25519),
+		ivnp.WithHopsOn(ivnp.NetworkNameIVNP, 1, 1),
+	))
+	if err != nil {
+		t.Fatalf("NewDestination(X25519-only): %v", err)
+	}
+	defer destXOnly.Close()
+	lnX, err := destXOnly.ListenContext(ctx, ivnp.NetworkNameIVNP, ":9102")
+	if err != nil {
+		t.Fatalf("ListenContext(X25519-only): %v", err)
+	}
+	defer lnX.Close()
+
+	dialCtx, dialCancel := context.WithTimeout(ctx, 5*time.Second)
+	defer dialCancel()
+	c, dErr := destA.DialContext(dialCtx, ivnp.NetworkNameIVNP, net.JoinHostPort(destXOnly.B32(), "9102"))
+	if dErr == nil {
+		_ = c.Close()
+		t.Fatal("default PQ-only IVNP client unexpectedly connected to X25519-only destination")
+	}
+	if errors.Is(dErr, context.DeadlineExceeded) {
+		t.Fatalf("expected immediate fail-closed PQ rejection, got timeout: %v", dErr)
+	}
+}

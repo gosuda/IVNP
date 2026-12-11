@@ -305,47 +305,65 @@ func verifyDirectFirstStream(t *testing.T, ctx context.Context, appServer, appCl
 func verifyGarlicMLKEM1024Stream(t *testing.T, ctx context.Context, cliDest *ivnp.Destination, appServer, appClient *ivnp.Router) {
 	t.Helper()
 
-	ml1024Cfg := ivnp.DefaultDestinationConfig()
-	ml1024Cfg.Policy.CryptoTypes = []foundation.CryptoKeyType{foundation.CryptoMLKEM1024X25519, foundation.CryptoX25519}
-	srv1024, err := appServer.NewDestination(ctx, ml1024Cfg)
-	if err != nil {
-		t.Fatalf("MLKEM1024 dest: %v", err)
+	// 1. Default IVNP destinations negotiate ML-KEM-1024 (type 7) without explicit override.
+	snapCli, _ := appClient.Metrics(ivnp.NetworkNameIVNP)
+	snapSrv, _ := appServer.Metrics(ivnp.NetworkNameIVNP)
+	if snapCli.Garlic.NewSessionSentMLKEM1024 == 0 || snapSrv.Garlic.NewSessionReceivedMLKEM1024 == 0 {
+		t.Fatalf("expected ML-KEM-1024 Garlic counters > 0 on default IVNP destinations: cli=%+v srv=%+v", snapCli.Garlic, snapSrv.Garlic)
 	}
-	defer srv1024.Close()
-	ln1024, err := srv1024.ListenContext(ctx, ivnp.NetworkNameIVNP, ":7003")
+	t.Logf("Garlic ML-KEM-1024 default stream + counters: OK (sent1024=%d recv1024=%d)",
+		snapCli.Garlic.NewSessionSentMLKEM1024, snapSrv.Garlic.NewSessionReceivedMLKEM1024)
+
+	// 2. Verify backward-compatible ML-KEM-768 negotiation when dialing a peer advertising only {6, 4}.
+	ml768Cfg := ivnp.DefaultDestinationConfig()
+	ml768Cfg.Policy.CryptoTypes = []foundation.CryptoKeyType{foundation.CryptoMLKEM768X25519, foundation.CryptoX25519}
+	srv768, err := appServer.NewDestination(ctx, ml768Cfg)
 	if err != nil {
-		t.Fatalf("MLKEM1024 listen: %v", err)
+		t.Fatalf("MLKEM768 dest: %v", err)
 	}
-	defer ln1024.Close()
+	defer srv768.Close()
+	ln768, err := srv768.ListenContext(ctx, ivnp.NetworkNameIVNP, ":7003")
+	if err != nil {
+		t.Fatalf("MLKEM768 listen: %v", err)
+	}
+	acceptDone := make(chan struct{})
+	defer func() {
+		_ = ln768.Close()
+		<-acceptDone
+	}()
 	go func() {
-		c, err := ln1024.Accept()
+		defer close(acceptDone)
+		c, err := ln768.Accept()
 		if err == nil {
 			defer c.Close()
 			_, _ = io.Copy(c, c)
 		}
 	}()
 
-	c, err := cliDest.DialContext(ctx, ivnp.NetworkNameIVNP, net.JoinHostPort(srv1024.B32(), "7003"))
+	beforeCli768, _ := appClient.Metrics(ivnp.NetworkNameIVNP)
+	beforeSrv768, _ := appServer.Metrics(ivnp.NetworkNameIVNP)
+	c, err := cliDest.DialContext(ctx, ivnp.NetworkNameIVNP, net.JoinHostPort(srv768.B32(), "7003"))
 	if err != nil {
-		t.Fatalf("dial MLKEM1024 dest: %v", err)
+		t.Fatalf("dial MLKEM768 dest: %v", err)
 	}
 	defer c.Close()
 	_ = c.SetDeadline(time.Now().Add(30 * time.Second))
 
-	const msg = "garlic-mlkem1024-ok"
+	const msg = "garlic-mlkem768-compat-ok"
 	_, _ = c.Write([]byte(msg))
 	buf := make([]byte, len(msg))
 	_, rerr := io.ReadFull(c, buf)
 	if rerr != nil || string(buf) != msg {
-		t.Fatalf("MLKEM1024 echo err=%v got=%q", rerr, string(buf))
+		t.Fatalf("MLKEM768 echo err=%v got=%q", rerr, string(buf))
 	}
-	snapCli, _ := appClient.Metrics(ivnp.NetworkNameIVNP)
-	snapSrv, _ := appServer.Metrics(ivnp.NetworkNameIVNP)
-	if snapCli.Garlic.NewSessionSentMLKEM1024 == 0 || snapSrv.Garlic.NewSessionReceivedMLKEM1024 == 0 {
-		t.Fatalf("expected ML-KEM-1024 Garlic counters > 0: cli=%+v srv=%+v", snapCli.Garlic, snapSrv.Garlic)
+	afterCli768, _ := appClient.Metrics(ivnp.NetworkNameIVNP)
+	afterSrv768, _ := appServer.Metrics(ivnp.NetworkNameIVNP)
+	if afterCli768.Garlic.NewSessionSentMLKEM768 <= beforeCli768.Garlic.NewSessionSentMLKEM768 ||
+		afterSrv768.Garlic.NewSessionReceivedMLKEM768 <= beforeSrv768.Garlic.NewSessionReceivedMLKEM768 {
+		t.Fatalf("expected ML-KEM-768 Garlic counters to increment: cli=%+v srv=%+v", afterCli768.Garlic, afterSrv768.Garlic)
 	}
-	t.Logf("Garlic ML-KEM-1024 ({7,4}) stream + counters: OK (sent1024=%d recv1024=%d)",
-		snapCli.Garlic.NewSessionSentMLKEM1024, snapSrv.Garlic.NewSessionReceivedMLKEM1024)
+	t.Logf("Garlic ML-KEM-768 ({6,4} peer compat) stream + counters: OK (sent768=%d recv768=%d)",
+		afterCli768.Garlic.NewSessionSentMLKEM768, afterSrv768.Garlic.NewSessionReceivedMLKEM768)
 }
 
 func verifyAllDatagrams(t *testing.T, ctx context.Context, srvDest, cliDest *ivnp.Destination, appServer, appClient *ivnp.Router) {
@@ -445,19 +463,19 @@ func verifyAllDatagrams(t *testing.T, ctx context.Context, srvDest, cliDest *ivn
 		}
 	}
 
-	// Unbound Raw Datagram on fresh destinations must use classic X25519 NewSession (never ML-KEM-768 NS).
+	// Unbound Raw Datagram on explicit {6, 4} destinations must use classic X25519 NewSession.
 	{
-		rawSrv, err := appServer.NewDestination(ctx, ivnp.DefaultDestinationConfig())
+		rawCfg := ivnp.DefaultDestinationConfig(ivnp.WithCryptoTypes(ivnp.CryptoMLKEM768X25519, ivnp.CryptoX25519))
+		rawSrv, err := appServer.NewDestination(ctx, rawCfg)
 		if err != nil {
 			t.Fatalf("raw srv dest: %v", err)
 		}
 		defer rawSrv.Close()
-		rawCli, err := appClient.NewDestination(ctx, ivnp.DefaultDestinationConfig())
+		rawCli, err := appClient.NewDestination(ctx, rawCfg)
 		if err != nil {
 			t.Fatalf("raw cli dest: %v", err)
 		}
 		defer rawCli.Close()
-
 		beforeCli, _ := appClient.Metrics(ivnp.NetworkNameIVNP)
 		beforeSrv, _ := appServer.Metrics(ivnp.NetworkNameIVNP)
 

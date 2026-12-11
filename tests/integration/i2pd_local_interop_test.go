@@ -1028,6 +1028,7 @@ func startIsolatedIVNPRouter(t *testing.T, ctx context.Context, localIP netip.Ad
 		ivnp.WithIPRestriction(0),
 		ivnp.WithBucketSubnetQuota(0),
 		ivnp.WithDisableReseed(),
+		ivnp.WithLeaseSetEncTypes(ivnp.CryptoMLKEM768X25519, ivnp.CryptoX25519),
 		ivnp.WithListen(netip.AddrPortFrom(localIP, 0)),
 		ivnp.WithExploratoryPool(ivnp.TunnelPoolConfig{
 			Inbound:     ivnp.TunnelDirectionConfig{Hops: 1, Count: 2},

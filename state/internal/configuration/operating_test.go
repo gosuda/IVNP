@@ -782,3 +782,41 @@ func TestParseOperatingRouterLeaseSetEncTypes(t *testing.T) {
 		}
 	}
 }
+
+func TestDefaultOperatingForProfileLeaseSetEncTypes(t *testing.T) {
+	for _, profile := range []NetworkProfile{
+		NetworkProfileDedicated,
+		NetworkProfileDirect,
+		NetworkProfileClient,
+	} {
+		cfg := DefaultOperatingForProfile(profile)
+		if len(cfg.Router.LeaseSetEncTypes) != 2 || cfg.Router.LeaseSetEncTypes[0] != 7 || cfg.Router.LeaseSetEncTypes[1] != 6 {
+			t.Fatalf("DefaultOperatingForProfile(%q).Router.LeaseSetEncTypes = %v, want [7 6]", profile, cfg.Router.LeaseSetEncTypes)
+		}
+	}
+
+	pub := DefaultOperatingForProfile(NetworkProfilePublic)
+	if len(pub.Router.LeaseSetEncTypes) != 0 {
+		t.Fatalf("DefaultOperatingForProfile(public).Router.LeaseSetEncTypes = %v, want empty", pub.Router.LeaseSetEncTypes)
+	}
+
+	// INI profile = dedicated inherits [7, 6], while explicit [router] lease_set_enc_types overrides it.
+	dedINI, err := ParseOperating("[network]\nid = 105\nprofile = dedicated\n", "/etc/ivnp/ivnp.conf")
+	if err != nil {
+		t.Fatalf("ParseOperating(dedicated) err = %v", err)
+	}
+	if len(dedINI.Router.LeaseSetEncTypes) != 2 || dedINI.Router.LeaseSetEncTypes[0] != 7 || dedINI.Router.LeaseSetEncTypes[1] != 6 {
+		t.Fatalf("ParseOperating(dedicated) LeaseSetEncTypes = %v, want [7 6]", dedINI.Router.LeaseSetEncTypes)
+	}
+
+	overrideINI, err := ParseOperating(
+		"[network]\nid = 105\nprofile = dedicated\n[router]\nlease_set_enc_types = 6,4\n",
+		"/etc/ivnp/ivnp.conf",
+	)
+	if err != nil {
+		t.Fatalf("ParseOperating(dedicated override) err = %v", err)
+	}
+	if len(overrideINI.Router.LeaseSetEncTypes) != 2 || overrideINI.Router.LeaseSetEncTypes[0] != 6 || overrideINI.Router.LeaseSetEncTypes[1] != 4 {
+		t.Fatalf("ParseOperating(dedicated override) LeaseSetEncTypes = %v, want [6 4]", overrideINI.Router.LeaseSetEncTypes)
+	}
+}
