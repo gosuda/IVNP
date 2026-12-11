@@ -481,8 +481,13 @@ func TestDefaultIVNPNetworkNegotiatesMLKEM1024AndRejectsX25519Only(t *testing.T)
 	if err != nil {
 		t.Fatalf("ListenContext: %v", err)
 	}
-	defer ln.Close()
+	acceptDone := make(chan struct{})
+	defer func() {
+		_ = ln.Close()
+		<-acceptDone
+	}()
 	go func() {
+		defer close(acceptDone)
 		c, aErr := ln.Accept()
 		if aErr != nil {
 			return
@@ -542,8 +547,12 @@ func TestDefaultIVNPNetworkNegotiatesMLKEM1024AndRejectsX25519Only(t *testing.T)
 
 	dialCtx, dialCancel := context.WithTimeout(ctx, 5*time.Second)
 	defer dialCancel()
-	if c, dErr := destA.DialContext(dialCtx, ivnp.NetworkNameIVNP, net.JoinHostPort(destXOnly.B32(), "9102")); dErr == nil {
+	c, dErr := destA.DialContext(dialCtx, ivnp.NetworkNameIVNP, net.JoinHostPort(destXOnly.B32(), "9102"))
+	if dErr == nil {
 		_ = c.Close()
 		t.Fatal("default PQ-only IVNP client unexpectedly connected to X25519-only destination")
+	}
+	if errors.Is(dErr, context.DeadlineExceeded) {
+		t.Fatalf("expected immediate fail-closed PQ rejection, got timeout: %v", dErr)
 	}
 }

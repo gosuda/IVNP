@@ -405,7 +405,8 @@ type NetworkConfig struct {
 	// AdmitPeers or a custom policy.
 	AdmitPeer PeerAdmissionFunc
 
-	socketControl *socketControlToken
+	socketControl            *socketControlToken
+	leaseSetEncTypesExplicit bool
 }
 
 // NetworkOption configures a NetworkConfig component.
@@ -421,14 +422,14 @@ func WithNetworkProfile(profile NetworkProfile) NetworkOption {
 			direction := TunnelDirectionConfig{Hops: 1, Count: 2}
 			c.Exploratory = TunnelPoolConfig{Inbound: direction, Outbound: direction, RenewBefore: 180 * time.Second}
 			c.Participation = ParticipationContributor
-			if len(c.LeaseSetEncTypes) == 0 {
+			if !c.leaseSetEncTypesExplicit {
 				c.LeaseSetEncTypes = defaultDedicatedLeaseSetEncTypes()
 			}
 		case NetworkProfileDirect:
 			direction := TunnelDirectionConfig{ZeroHop: true, Count: 2}
 			c.Exploratory = TunnelPoolConfig{Inbound: direction, Outbound: direction, RenewBefore: 180 * time.Second}
 			c.Participation = ParticipationContributor
-			if len(c.LeaseSetEncTypes) == 0 {
+			if !c.leaseSetEncTypesExplicit {
 				c.LeaseSetEncTypes = defaultDedicatedLeaseSetEncTypes()
 			}
 		case NetworkProfileClient:
@@ -440,8 +441,12 @@ func WithNetworkProfile(profile NetworkProfile) NetworkOption {
 			c.Participation = ParticipationClient
 			c.NTCP2 = TransportConfig{Enabled: true, OutboundOnly: true, MaxSessions: 16, IdleTimeout: 10 * time.Minute, Keepalive: 45 * time.Second}
 			c.SSU2 = TransportConfig{Enabled: true, OutboundOnly: true, MaxSessions: 16, IdleTimeout: 10 * time.Minute, Keepalive: 22 * time.Second}
-			if len(c.LeaseSetEncTypes) == 0 {
+			if !c.leaseSetEncTypesExplicit {
 				c.LeaseSetEncTypes = defaultDedicatedLeaseSetEncTypes()
+			}
+		case NetworkProfilePublic, "":
+			if !c.leaseSetEncTypesExplicit {
+				c.LeaseSetEncTypes = nil
 			}
 		}
 	}
@@ -483,9 +488,11 @@ func WithLeaseSetEncTypes(types ...CryptoKeyType) NetworkOption {
 	return func(c *NetworkConfig) {
 		if len(cloned) == 0 {
 			c.LeaseSetEncTypes = nil
+			c.leaseSetEncTypesExplicit = false
 			return
 		}
 		c.LeaseSetEncTypes = append([]CryptoKeyType(nil), cloned...)
+		c.leaseSetEncTypesExplicit = true
 	}
 }
 

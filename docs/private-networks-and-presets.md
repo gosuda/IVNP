@@ -127,6 +127,7 @@ The table below lists every parameter affected by `NetworkProfile` (`state/inter
 | **Router Role** | `Router.DisableRouterInfoPublish` | `[router] publish_router_info` | `ParticipationClient` | `false` (publishes) | `false` | `false` | `true` (local only) | `bool` |
 | **Router Role** | `Router.MaxTransitTunnels` | `[router] max_transit_tunnels` | `WithTransitLimits(TransitLimits)` | `0` (`2048` default) | `0` (`2048` default) | `0` (`2048` default) | `0` (`8` in `ParticipationLight`) | `0..65536` |
 | **Router Role** | `Router.MaxTransitBandwidthBytesPerSecond` | `[router] max_transit_bandwidth_bytes_per_second` | `WithTransitLimits(TransitLimits)` | `0` (uncapped) | `0` | `0` | `0` (`128 KiB/s` in `ParticipationLight`) | `0..1 GiB/s` |
+| **Router** | `Router.LeaseSetEncTypes` | `[router] lease_set_enc_types` | `WithLeaseSetEncTypes(...)` / `NetworkConfig.LeaseSetEncTypes` | empty (`{6, 4}`) | `[7, 6]` | `[7, 6]` | `[7, 6]` | `1..3` unique values from `{4, 6, 7}` |
 | **NetDB** | `NetDB.BucketCapacity` | `[netdb] bucket_capacity` | `(fixed at 24 in embedded)` | `24` | `24` | `24` | `24` | `5..1024` (INI) |
 | **NetDB** | `NetDB.BucketSubnetQuota` | `[netdb] bucket_subnet_quota` | `WithBucketSubnetQuota(q)` | `2` (per `/16` IPv4, `/48` IPv6) | `16` | `0` (disabled) | `0` (disabled) | `0..1024` (INI) / `0..64` (Go) |
 | **NetDB** | `NetDB.MinRouters` | `[netdb] min_routers` | `NetDBConfig.MinRouters` | `50` | `2` | `1` | `1` | `1..10000` (INI) / `1..1000` (Go) |

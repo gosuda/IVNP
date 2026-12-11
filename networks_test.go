@@ -1292,6 +1292,32 @@ func TestDedicatedPresetsDefaultLeaseSetEncTypesAndOverrides(t *testing.T) {
 	preserved := NewNetwork("ded2", 81, WithLeaseSetEncTypes(CryptoMLKEM768X25519, CryptoX25519), WithNetworkProfile(NetworkProfileDedicated))
 	assertTypes(t, "WithLeaseSetEncTypes+WithNetworkProfile", preserved.LeaseSetEncTypes, []CryptoKeyType{CryptoMLKEM768X25519, CryptoX25519})
 
+	// Switching a dedicated preset back to public resets implicit [7, 6] to empty ({6, 4} public default),
+	// while an explicit WithLeaseSetEncTypes override is preserved across WithNetworkProfile(NetworkProfilePublic).
+	resetPublic := IVNPNetwork(WithNetworkProfile(NetworkProfilePublic))
+	if len(resetPublic.LeaseSetEncTypes) != 0 {
+		t.Fatalf("IVNPNetwork(WithNetworkProfile(NetworkProfilePublic)) LeaseSetEncTypes = %v, want empty", resetPublic.LeaseSetEncTypes)
+	}
+	WithDisableVTLS()(&resetPublic)
+	WithDisableVQUIC()(&resetPublic)
+	specs, _, err = networkSpecs(NewRouterConfig(resetPublic))
+	if err != nil {
+		t.Fatalf("networkSpecs(resetPublic): %v", err)
+	}
+	if len(specs[0].Operating.Router.LeaseSetEncTypes) != 0 {
+		t.Fatalf("resetPublic operating LeaseSetEncTypes = %v, want empty", specs[0].Operating.Router.LeaseSetEncTypes)
+	}
+
+	explicitPublic := NewNetwork("x", 2, WithLeaseSetEncTypes(CryptoMLKEM1024X25519), WithNetworkProfile(NetworkProfilePublic))
+	assertTypes(t, "WithLeaseSetEncTypes+WithNetworkProfile(public)", explicitPublic.LeaseSetEncTypes, []CryptoKeyType{CryptoMLKEM1024X25519})
+	specs, _, err = networkSpecs(NewRouterConfig(explicitPublic))
+	if err != nil {
+		t.Fatalf("networkSpecs(explicitPublic): %v", err)
+	}
+	if got := specs[0].Operating.Router.LeaseSetEncTypes; len(got) != 1 || got[0] != 7 {
+		t.Fatalf("explicitPublic operating LeaseSetEncTypes = %v, want [7]", got)
+	}
+
 	// Empty WithLeaseSetEncTypes clears explicit override and defers to profile default.
 	cleared := IVNPNetwork(WithLeaseSetEncTypes())
 	if len(cleared.LeaseSetEncTypes) != 0 {

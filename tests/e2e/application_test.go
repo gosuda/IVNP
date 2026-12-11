@@ -326,8 +326,13 @@ func verifyGarlicMLKEM1024Stream(t *testing.T, ctx context.Context, cliDest *ivn
 	if err != nil {
 		t.Fatalf("MLKEM768 listen: %v", err)
 	}
-	defer ln768.Close()
+	acceptDone := make(chan struct{})
+	defer func() {
+		_ = ln768.Close()
+		<-acceptDone
+	}()
 	go func() {
+		defer close(acceptDone)
 		c, err := ln768.Accept()
 		if err == nil {
 			defer c.Close()
