@@ -264,6 +264,9 @@ func cloneNetworkConfig(nc NetworkConfig) NetworkConfig {
 	if nc.Bootstrap.TrustedCerts != nil {
 		nc.Bootstrap.TrustedCerts = cloneByteSlices(nc.Bootstrap.TrustedCerts)
 	}
+	if nc.LeaseSetEncTypes != nil {
+		nc.LeaseSetEncTypes = append([]CryptoKeyType(nil), nc.LeaseSetEncTypes...)
+	}
 	return nc
 }
 

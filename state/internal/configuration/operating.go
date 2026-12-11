@@ -607,6 +607,7 @@ func applyNetworkProfile(operating *Operating, profile NetworkProfile) error {
 		operating.Network.Profile = NetworkProfileDedicated
 		operating.Router.Floodfill = true
 		operating.Router.Transit = true
+		operating.Router.LeaseSetEncTypes = []uint16{7, 6}
 		operating.NetDB.BucketSubnetQuota = 16
 		operating.NetDB.DisableBucketSubnetQuota = false
 		operating.NetDB.MinRouters = 2
@@ -642,6 +643,7 @@ func applyNetworkProfile(operating *Operating, profile NetworkProfile) error {
 		operating.Network.Profile = NetworkProfileDirect
 		operating.Router.Floodfill = true
 		operating.Router.Transit = true
+		operating.Router.LeaseSetEncTypes = []uint16{7, 6}
 		operating.NetDB.BucketSubnetQuota = 0
 		operating.NetDB.DisableBucketSubnetQuota = true
 		operating.NetDB.MinRouters = 1
@@ -681,6 +683,7 @@ func applyNetworkProfile(operating *Operating, profile NetworkProfile) error {
 		operating.Router.DisableRouterInfoPublish = true
 		operating.Router.MaxTransitTunnels = 0
 		operating.Router.MaxTransitBandwidthBytesPerSecond = 0
+		operating.Router.LeaseSetEncTypes = []uint16{7, 6}
 		operating.NTCP2 = Transport{Enabled: true, OutboundOnly: true, MaxSessions: 16, IdleTimeout: 10 * time.Minute, Keepalive: 45 * time.Second}
 		operating.SSU2 = Transport{Enabled: true, OutboundOnly: true, MaxSessions: 16, IdleTimeout: 10 * time.Minute, Keepalive: 22 * time.Second}
 		operating.NetDB.BucketSubnetQuota = 0

@@ -50,6 +50,7 @@ IVNP provides four profiles (`NetworkProfilePublic`, `NetworkProfileDedicated`, 
 | **Keepalive & Failure Detection** | NTCP2 `45s` / SSU2 `22s` keepalives; `5s` maintenance, `10s` probe timeout | `3s` maintenance, `5s` probe timeout, `2` failures | `5s` maintenance, `10s` probe timeout, `2` failures | `60s` maintenance, `60s` probe timeout, `2` failures |
 | **Network Constructor** | `ivnp.NewClientNetwork(name, netID, opts...)` | `ivnp.NewDirectNetwork(name, netID, opts...)` | `ivnp.NewDedicatedNetwork(name, netID, opts...)` | `ivnp.NewNetwork(name, netID, opts...)` / `ivnp.I2PNetwork()` |
 | **Destination Constructor** | `ivnp.DefaultDestinationConfig()` (or explicit `ivnp.ClientDestinationConfig()`) | `ivnp.DefaultDestinationConfig()` (or explicit `ivnp.DirectDestinationConfig()`) | `ivnp.DefaultDestinationConfig()` (or explicit `ivnp.DedicatedDestinationConfig()`) | `ivnp.DefaultDestinationConfig()` |
+| **Default E2E LeaseSet2 Encryption** | **`{7, 6}` PQ-only** (`ML-KEM-1024`, `ML-KEM-768`; overridable via `WithLeaseSetEncTypes` / `[router] lease_set_enc_types`) | **`{7, 6}` PQ-only** (`ML-KEM-1024`, `ML-KEM-768`) | **`{7, 6}` PQ-only** (`ML-KEM-1024`, `ML-KEM-768`) | **`{6, 4}`** (`ML-KEM-768`, `X25519` for public I2P interop) |
 
 ### Scenario A: Clipboard & File-Sync Sidecar Across Personal Devices (`direct`)
 
