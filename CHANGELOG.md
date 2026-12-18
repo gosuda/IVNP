@@ -2,6 +2,13 @@
 
 This file records the observable changes of each `IVNP` release. The release workflow [`.github/workflows/release.yml`](.github/workflows/release.yml) publishes curated notes from `docs/releases/<tag>.md` when present and otherwise extracts the matching section from this file. A tag containing a hyphen (such as `v0.8.1-rc.1`) publishes a pre-release.
 
+## [v0.16.1] - 2026-12-18
+
+This patch release fixes an error-masking regression in `controlplane/internal/router/route_control.go` where concurrent `ReleaseSensitive()` or `Controller.Close()` replaced in-flight `SendTunnelOnRoute` transport errors and `context.Canceled` with `dataplane.RouterErrDataPlaneConfig` (`a8d0770`).
+
+### Streaming Route Control Error Preservation
+- **Preserve in-flight `SendTunnelOnRoute` errors during concurrent teardown (`controlplane/internal/router/route_control.go`)**: Removed the unconditional `s.preparationCtx.Err() != nil` override immediately after `SendTunnelOnRoute` in `streamingHandshakeFeedback.SendTunnel` and `StreamingTunnelSender.SendTunnel`, and placed the teardown guard after the `!errors.Is(err, dataplane.RouterErrPreparedRouteMissing)` check so admitted transport failures (such as `RouterErrSSU2SendStalled`) and `context.Canceled` propagate via `retireFailedRoute` while still preventing deadlocks and post-release route reacquisition loops.
+
 ## [v0.16.0] - 2026-12-18
 
 This minor release hardens `VQUIC` 1-RTT key rotation, replay cutoffs, keepalive idle tracking, long-header encoding, and `Veil` clock-skew arithmetic (`gosuda/IVNP#135`), fixes Ed25519 blinding scalar derivation, split-key verification, canonical mapping checks, and `secure_store` save/load parity (`gosuda/IVNP#137`), resolves `LeaseSet2` route expiry, `ReleaseSensitive` deadlock, streaming sequence-0 wraparound, fast-retransmit backpressure aborts, and LS1/LS2 version unit mismatches (`gosuda/IVNP#139`), and adds deterministic property and stateful concurrency regression suites (`github.com/ironpark/homun v0.8.0`).
