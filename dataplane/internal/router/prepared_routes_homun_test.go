@@ -184,27 +184,14 @@ func TestPreparedRoutesInvalidateRoutesPreservesCurrentGenerationStateful(t *tes
 		},
 	)
 
-	hasRouteRule := stateful.StaticRule("CheckRouteAndRetiring", 4, gen.Const(struct{}{}),
-		func(sut *prepGenSUT, _ struct{}) [2]int {
-			has := 0
-			if _, ok := sut.sender.RouteReceipt(remote); ok {
-				has = 1
-			}
-			sut.sender.routesMu.RLock()
-			retiring := len(sut.sender.retiring)
-			sut.sender.routesMu.RUnlock()
-			return [2]int{has, retiring}
+	hasRouteRule := stateful.StaticRule("CheckRoute", 4, gen.Const(struct{}{}),
+		func(sut *prepGenSUT, _ struct{}) bool {
+			_, ok := sut.sender.RouteReceipt(remote)
+			return ok
 		},
-		func(m *prepGenModel, _ struct{}, got [2]int) error {
-			wantHas := 0
-			if m.hasRoute {
-				wantHas = 1
-			}
-			if got[0] != wantHas {
-				return fmt.Errorf("HasRoute = %d, want %d (model gen=%d routeGen=%d)", got[0], wantHas, m.gen, m.routeGen)
-			}
-			if got[1] != 0 {
-				return fmt.Errorf("leaked %d entries in retiring (model gen=%d routeGen=%d)", got[1], m.gen, m.routeGen)
+		func(m *prepGenModel, _ struct{}, got bool) error {
+			if got != m.hasRoute {
+				return fmt.Errorf("HasRoute = %t, want %t (model gen=%d routeGen=%d)", got, m.hasRoute, m.gen, m.routeGen)
 			}
 			return nil
 		},
@@ -216,6 +203,15 @@ func TestPreparedRoutesInvalidateRoutesPreservesCurrentGenerationStateful(t *tes
 		CloseSUT: func(s *prepGenSUT) { s.close() },
 		NewModel: func() prepGenModel { return prepGenModel{gen: 1} },
 		Actions:  []stateful.ActionSpec[*prepGenSUT, prepGenModel]{installRule, invalidateRule, hasRouteRule},
+		CheckInvariant: func(sut *prepGenSUT, m prepGenModel) error {
+			sut.sender.routesMu.RLock()
+			retiring := len(sut.sender.retiring)
+			sut.sender.routesMu.RUnlock()
+			if retiring != 0 {
+				return fmt.Errorf("leaked %d entries in retiring (model gen=%d routeGen=%d)", retiring, m.gen, m.routeGen)
+			}
+			return nil
+		},
 	}, homun.WithChecks(80), homun.WithPropID("prepared_routes_invalidate_generation_stateful"))
 
 	stateful.RunParallel(t, stateful.ParallelConfig[*prepGenSUT, prepGenModel]{
@@ -233,6 +229,21 @@ func TestPreparedRoutesInvalidateRoutesPreservesCurrentGenerationStateful(t *tes
 		CloneModel:       func(m prepGenModel) prepGenModel { return m },
 		EqualModel:       func(a, b prepGenModel) bool { return a == b },
 		HashModel:        func(m prepGenModel) uint64 { return m.gen*17 + m.routeGen*3 + boolToU64(m.hasRoute) },
+		FinalSnapshot: func(sut *prepGenSUT) func(prepGenModel) error {
+			_, has := sut.sender.RouteReceipt(remote)
+			sut.sender.routesMu.RLock()
+			retiring := len(sut.sender.retiring)
+			sut.sender.routesMu.RUnlock()
+			return func(m prepGenModel) error {
+				if has != m.hasRoute {
+					return fmt.Errorf("final HasRoute = %t, want %t (model gen=%d routeGen=%d)", has, m.hasRoute, m.gen, m.routeGen)
+				}
+				if retiring != 0 {
+					return fmt.Errorf("final leaked %d entries in retiring (model gen=%d routeGen=%d)", retiring, m.gen, m.routeGen)
+				}
+				return nil
+			}
+		},
 	}, homun.WithChecks(40), homun.WithPropID("prepared_routes_invalidate_generation_parallel"))
 }
 

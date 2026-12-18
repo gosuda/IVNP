@@ -30,13 +30,21 @@ func TestDatabaseLeaseSetVersionConsistencyAcrossLS1AndLS2(t *testing.T) {
 	homun.Check(t, func(t *homun.T) {
 		const baseSec = uint64(1_750_000_000)
 		ls1OffsetSec := t.Draw("ls1_offset_sec", gen.UintRange[uint64](60, 240))
-		ls2ExtraSec := t.Draw("ls2_extra_sec", gen.UintRange[uint64](1, 120))
+		ls1SubSecMs := t.Draw("ls1_subsec_ms", gen.OneOfGen(
+			gen.Const(uint64(0)),
+			gen.UintRange[uint64](1, 999),
+		))
+		ls2ExtraSec := t.Draw("ls2_extra_sec", gen.OneOfGen(
+			gen.Const(uint64(0)),
+			gen.UintRange[uint64](1, 120),
+		))
 		ls2PubDelaySec := t.Draw("ls2_pub_delay_sec", gen.UintRange[uint64](1, 30))
+		t.Cover("same_second_nonzero_ms", 20, ls2ExtraSec == 0 && ls1SubSecMs > 0)
 
 		now1 := baseSec * 1000
-		ls1End := (baseSec + ls1OffsetSec) * 1000
+		ls1End := (baseSec+ls1OffsetSec)*1000 + ls1SubSecMs
 		now2 := (baseSec + ls2PubDelaySec) * 1000
-		ls2End := (baseSec + ls1OffsetSec + ls2ExtraSec) * 1000
+		ls2End := (baseSec+ls1OffsetSec+ls2ExtraSec)*1000 + ls1SubSecMs
 
 		db := NewDatabase(foundation.Hash{}, DefaultBucketCapacity)
 

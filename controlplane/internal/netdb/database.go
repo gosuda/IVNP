@@ -583,19 +583,23 @@ func (d *Database) storeEncryptedLeaseSet(store foundation.I2NPDatabaseStoreMess
 
 // isStaleLeaseVersion compares an incoming LeaseSet against an existing slot.
 // Legacy LeaseSet (type 1) stores its earliest lease expiration (ms) as version,
-// whereas LS2/Meta/Encrypted LeaseSets store their Published timestamp (ms).
-// Cross-family replacements therefore compare earliest lease expirations (ms),
-// allowing LS2-family upgrades at equal or newer lease expirations.
+// whereas LS2/Meta/Encrypted LeaseSets store their Published timestamp (ms) and
+// truncate lease expirations to whole seconds on the wire.
+// Cross-family replacements therefore compare earliest lease expirations at
+// whole-second precision, preferring LS2-family entries on equal second-precision
+// expirations so a replayed LS1 with nonzero milliseconds cannot downgrade LS2.
 func isStaleLeaseVersion(existing leaseSlot, incomingType foundation.I2NPStoreType, version, earliest uint64) bool {
 	existingLegacy := existing.typeID == foundation.I2NPStoreLeaseSet
 	incomingLegacy := incomingType == foundation.I2NPStoreLeaseSet
 	if existingLegacy == incomingLegacy {
 		return existing.version >= version
 	}
+	existingSec := existing.earliest / 1000
+	incomingSec := earliest / 1000
 	if existingLegacy {
-		return existing.earliest > earliest
+		return existingSec > incomingSec
 	}
-	return existing.earliest >= earliest
+	return existingSec >= incomingSec
 }
 
 func legacyLeaseRange(set foundation.NetworkDatabaseLeaseSet) (uint64, uint64, error) {
