@@ -112,10 +112,14 @@ func BuildLongHeaderPacket(pktType uint8, dcid, scid, token []byte, pn uint64, p
 	if cipher == nil || cipher.aead == nil {
 		return nil, ErrClosed
 	}
-	if len(dcid) > 20 || len(scid) > 20 {
+	if len(dcid) > 20 || len(scid) > 20 || pn > 0xffffffff {
 		return nil, ErrMalformedPacket
 	}
-	firstByte := byte(0xc0 | ((pktType & 0x03) << 4) | (defaultPNLenBytes - 1))
+	pnLen := defaultPNLenBytes
+	if pn > 0xffff {
+		pnLen = 4
+	}
+	firstByte := byte(0xc0 | ((pktType & 0x03) << 4) | byte(pnLen-1))
 	headerPrefix := make([]byte, 0, 7+len(dcid)+len(scid)+len(token)+8)
 	headerPrefix = append(headerPrefix, firstByte)
 	headerPrefix = binary.BigEndian.AppendUint32(headerPrefix, QUICVersion1)
@@ -130,23 +134,30 @@ func BuildLongHeaderPacket(pktType uint8, dcid, scid, token []byte, pn uint64, p
 
 	paddedPayload := payload
 	// Ensure ciphertext has at least 18 bytes so RFC 9001 sample offset (pnOffset + 4) has 16 bytes.
-	minPayloadLen := max(4-defaultPNLenBytes+HeaderSampleBytes-AEADTagLen, 1)
+	minPayloadLen := max(4-pnLen+HeaderSampleBytes-AEADTagLen, 1)
 	if len(paddedPayload) < minPayloadLen {
 		paddedPayload = append(append([]byte(nil), paddedPayload...), make([]byte, minPayloadLen-len(paddedPayload))...)
 	}
 	if minDatagramLen > 0 {
-		estLenField := VarIntLen(uint64(max(minDatagramLen-len(headerPrefix)-2, 64)))
-		estTotal := len(headerPrefix) + estLenField + defaultPNLenBytes + len(paddedPayload) + AEADTagLen
-		if estTotal < minDatagramLen {
-			extra := minDatagramLen - estTotal
+		for {
+			pktLenField := uint64(pnLen + len(paddedPayload) + AEADTagLen)
+			actualTotal := len(headerPrefix) + VarIntLen(pktLenField) + int(pktLenField)
+			if actualTotal >= minDatagramLen {
+				break
+			}
+			extra := minDatagramLen - actualTotal
 			paddedPayload = append(append([]byte(nil), paddedPayload...), make([]byte, extra)...)
 		}
 	}
 
-	pktLenField := uint64(defaultPNLenBytes + len(paddedPayload) + AEADTagLen)
+	pktLenField := uint64(pnLen + len(paddedPayload) + AEADTagLen)
 	header := AppendVarInt(headerPrefix, pktLenField)
 	pnOffset := len(header)
-	header = binary.BigEndian.AppendUint16(header, uint16(pn))
+	if pnLen == 4 {
+		header = binary.BigEndian.AppendUint32(header, uint32(pn))
+	} else {
+		header = binary.BigEndian.AppendUint16(header, uint16(pn))
+	}
 
 	out := make([]byte, len(header), len(header)+len(paddedPayload)+AEADTagLen)
 	copy(out, header)
@@ -163,8 +174,9 @@ func BuildLongHeaderPacket(pktType uint8, dcid, scid, token []byte, pn uint64, p
 		return nil, err
 	}
 	out[0] ^= mask[0] & 0x0f
-	out[pnOffset] ^= mask[1]
-	out[pnOffset+1] ^= mask[2]
+	for i := range pnLen {
+		out[pnOffset+i] ^= mask[1+i]
+	}
 	return out, nil
 }
 
@@ -368,6 +380,19 @@ func OpenShortHeaderPacketInPlace(datagram []byte, hpCipher *PacketCipher, selec
 // decrypts a 1-RTT Short Header packet with dcidLen bytes of Destination
 // Connection ID IN PLACE inside datagram with zero heap allocations.
 func OpenShortHeaderPacketInPlaceWithDCIDLen(datagram []byte, dcidLen int, hpCipher *PacketCipher, selectCipher func(keyPhase bool) *PacketCipher, largestPN uint64) (pn uint64, keyPhase bool, payload []byte, err error) {
+	if selectCipher == nil {
+		return 0, false, nil, ErrMalformedPacket
+	}
+	return OpenShortHeaderPacketInPlaceWithDCIDLenForPN(datagram, dcidLen, hpCipher, func(_ uint64, kp bool) *PacketCipher {
+		return selectCipher(kp)
+	}, largestPN)
+}
+
+// OpenShortHeaderPacketInPlaceWithDCIDLenForPN removes header protection and
+// decrypts a 1-RTT Short Header packet IN PLACE, passing both the reconstructed
+// packet number and key phase bit to selectCipher for RFC 9001 Section 6.3
+// key-phase disambiguation.
+func OpenShortHeaderPacketInPlaceWithDCIDLenForPN(datagram []byte, dcidLen int, hpCipher *PacketCipher, selectCipher func(pn uint64, keyPhase bool) *PacketCipher, largestPN uint64) (pn uint64, keyPhase bool, payload []byte, err error) {
 	if dcidLen < 0 || dcidLen > 20 {
 		return 0, false, nil, ErrMalformedPacket
 	}
@@ -406,7 +431,7 @@ func OpenShortHeaderPacketInPlaceWithDCIDLen(datagram []byte, dcidLen int, hpCip
 		truncated = (truncated << 8) | uint64(b)
 	}
 	pn = decodePacketNumber(largestPN, truncated, actualPNLen*8)
-	pktCipher := selectCipher(keyPhase)
+	pktCipher := selectCipher(pn, keyPhase)
 	if pktCipher == nil {
 		return 0, false, nil, ErrDecryptFailed
 	}

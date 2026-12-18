@@ -185,12 +185,16 @@ func ValidateAuthClaims(claims AuthClaims, expectedNetID uint8, expectedShortID 
 	if subtle.ConstantTimeCompare(claims.ShortID[:], expectedShortID[:]) != 1 {
 		return ErrAuthFailed
 	}
+	maxSkewSec := uint64(MaxClockSkew / time.Second)
+	ts := int64(claims.Timestamp)
 	nowUnix := now.Unix()
-	diff := int64(claims.Timestamp) - nowUnix
-	if diff < 0 {
-		diff = -diff
+	var diff uint64
+	if ts >= nowUnix {
+		diff = uint64(ts) - uint64(nowUnix)
+	} else {
+		diff = uint64(nowUnix) - uint64(ts)
 	}
-	if time.Duration(diff)*time.Second > MaxClockSkew {
+	if diff > maxSkewSec {
 		return ErrClockSkew
 	}
 	return nil
