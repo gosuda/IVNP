@@ -369,9 +369,6 @@ func (f *streamingHandshakeFeedback) SendTunnel(ctx context.Context, delivery da
 	prepCtx, cancelPrep := s.prepareContext(ctx)
 	defer cancelPrep()
 	if err := s.waitForRatchetReply(prepCtx, delivery.To); err != nil {
-		if s.preparationCtx != nil && s.preparationCtx.Err() != nil && ctx.Err() == nil {
-			return dataplane.RouterErrDataPlaneConfig
-		}
 		return err
 	}
 	var lastErr error
@@ -1005,13 +1002,10 @@ func (s *StreamingTunnelSender) SendTunnel(ctx context.Context, delivery datapla
 	sendCtx, cancelSend := s.prepareContext(ctx)
 	defer cancelSend()
 	for {
-		if err := ctx.Err(); err != nil {
+		if err := sendCtx.Err(); err != nil {
 			return err
 		}
 		if err := s.waitForRatchetReply(sendCtx, delivery.To); err != nil {
-			if s.preparationCtx != nil && s.preparationCtx.Err() != nil && ctx.Err() == nil {
-				return dataplane.RouterErrDataPlaneConfig
-			}
 			return err
 		}
 		receipt, ok := s.execution.RouteReceipt(delivery.To)
