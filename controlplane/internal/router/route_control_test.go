@@ -429,6 +429,82 @@ func TestSenderRetirementCancelsBlockedPreparation(t *testing.T) {
 	})
 }
 
+func assertRatchetReplyCancelPreserved(t *testing.T, send func(*testing.T, *StreamingTunnelSender, dataplane.StreamingTunnelDelivery) error) {
+	t.Helper()
+	synctest.Test(t, func(t *testing.T) {
+		sender, deliveries, _ := routeControlFixture(t, nil)
+		gate := &ratchetReplyGate{done: make(chan struct{})}
+		sender.remoteMu.Lock()
+		sender.replyGates[deliveries[0].To] = gate
+		sender.remoteMu.Unlock()
+		result := make(chan error, 1)
+		go func() { result <- send(t, sender, deliveries[0]) }()
+		synctest.Wait()
+		stopped := make(chan struct{})
+		go func() {
+			sender.ReleaseSensitive()
+			close(stopped)
+		}()
+		if err := <-result; !errors.Is(err, context.Canceled) {
+			t.Fatalf("blocked waitForRatchetReply = %v, want context.Canceled", err)
+		}
+		<-stopped
+	})
+}
+
+func assertRatchetReplyTransportErrorPreserved(t *testing.T, send func(*testing.T, *StreamingTunnelSender, dataplane.StreamingTunnelDelivery) error) {
+	t.Helper()
+	synctest.Test(t, func(t *testing.T) {
+		sender, deliveries, _ := routeControlFixture(t, nil)
+		gate := &ratchetReplyGate{done: make(chan struct{})}
+		sender.remoteMu.Lock()
+		sender.replyGates[deliveries[0].To] = gate
+		sender.remoteMu.Unlock()
+		result := make(chan error, 1)
+		go func() { result <- send(t, sender, deliveries[0]) }()
+		synctest.Wait()
+		sender.remoteMu.Lock()
+		gate.completed = true
+		gate.err = dataplane.RouterErrSSU2SendStalled
+		close(gate.done)
+		sender.remoteMu.Unlock()
+		if err := <-result; !errors.Is(err, dataplane.RouterErrSSU2SendStalled) {
+			t.Fatalf("completed waitForRatchetReply = %v, want RouterErrSSU2SendStalled", err)
+		}
+	})
+}
+
+func TestSendTunnelPreservesRatchetReplyErrorAndCancellationDuringRelease(t *testing.T) {
+	t.Run("direct_cancel_nil_ctx", func(t *testing.T) {
+		assertRatchetReplyCancelPreserved(t, func(_ *testing.T, s *StreamingTunnelSender, d dataplane.StreamingTunnelDelivery) error {
+			return s.SendTunnel(nil, d)
+		})
+	})
+	t.Run("handshake_cancel_nil_ctx", func(t *testing.T) {
+		assertRatchetReplyCancelPreserved(t, func(t *testing.T, s *StreamingTunnelSender, d dataplane.StreamingTunnelDelivery) error {
+			feedback, err := s.PrepareHandshake(t.Context(), d.To)
+			if err != nil {
+				return err
+			}
+			return feedback.SendTunnel(nil, d)
+		})
+	})
+	t.Run("direct_transport_error", func(t *testing.T) {
+		assertRatchetReplyTransportErrorPreserved(t, func(t *testing.T, s *StreamingTunnelSender, d dataplane.StreamingTunnelDelivery) error {
+			return s.SendTunnel(t.Context(), d)
+		})
+	})
+	t.Run("handshake_transport_error", func(t *testing.T) {
+		assertRatchetReplyTransportErrorPreserved(t, func(t *testing.T, s *StreamingTunnelSender, d dataplane.StreamingTunnelDelivery) error {
+			feedback, err := s.PrepareHandshake(t.Context(), d.To)
+			if err != nil {
+				return err
+			}
+			return feedback.SendTunnel(t.Context(), d)
+		})
+	})
+}
+
 func TestDestinationPreparationIsReusedWithoutSendingPayload(t *testing.T) {
 	var preparations atomic.Int32
 	sender, deliveries, wire := routeControlFixture(t, func(context.Context, foundation.Hash) error {

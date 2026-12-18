@@ -991,6 +991,9 @@ func (s *StreamingTunnelSender) SendTunnel(ctx context.Context, delivery datapla
 	if s == nil || delivery.Protocol == 0 {
 		return dataplane.StreamingTunnelErrTunnelProtocol
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	s.lifecycleMu.RLock()
 	defer s.lifecycleMu.RUnlock()
 	if s.released {
