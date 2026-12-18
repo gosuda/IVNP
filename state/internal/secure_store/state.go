@@ -885,6 +885,10 @@ func (s *Store) validateBundle(bundle Bundle, fromDecode bool) error {
 	if (len(bundle.VTLSStaticPrivate) == 0) != (len(bundle.VQUICStaticPrivate) == 0) {
 		return fmt.Errorf("veil keys must be paired: %w", ErrInvalidBundle)
 	}
+	var zeroShortID [8]byte
+	if len(bundle.VTLSStaticPrivate) == 0 && (bundle.VTLSShortID != zeroShortID || bundle.VQUICShortID != zeroShortID) {
+		return fmt.Errorf("veil short IDs require veil keys: %w", ErrInvalidBundle)
+	}
 	if len(bundle.VTLSStaticPrivate) != 0 {
 		if len(bundle.VTLSStaticPrivate) != 32 {
 			return fmt.Errorf("vtls key length: %w", ErrInvalidBundle)

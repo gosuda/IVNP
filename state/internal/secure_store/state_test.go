@@ -356,9 +356,13 @@ func TestDecodeBundleRejectsTruncatedDestinationAddressPolicies(t *testing.T) {
 		t.Fatal(err)
 	}
 	bundle.Destinations["app"] = legacy
-	// Drop Veil keys so the DestinationAddressPolicies section sits directly at the tail.
+	// Drop Veil material so the DestinationAddressPolicies section sits directly at the tail.
+	clear(bundle.VTLSStaticPrivate)
+	clear(bundle.VQUICStaticPrivate)
 	bundle.VTLSStaticPrivate = nil
 	bundle.VQUICStaticPrivate = nil
+	bundle.VTLSShortID = [8]byte{}
+	bundle.VQUICShortID = [8]byte{}
 
 	base, err := store.encodeBundle(bundle)
 	if err != nil {

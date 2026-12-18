@@ -20,8 +20,10 @@ func TestBlindEncryptedLeaseSetPrivateMatchesPublic(t *testing.T) {
 	homun.Check(t, func(t *homun.T) {
 		isEd25519 := t.Draw("is_ed25519", gen.Bool())
 		seed := t.Draw("seed", gen.Bytes(32, 32))
+		defer clear(seed)
 		dayOffset := t.Draw("day_offset", gen.IntRange(0, 3650))
 		secret := t.Draw("secret", gen.Bytes(0, 48))
+		defer clear(secret)
 
 		t.Cover("ed25519_blinding", 35, isEd25519)
 		t.Cover("red25519_blinding", 35, !isEd25519)
@@ -37,10 +39,11 @@ func TestBlindEncryptedLeaseSetPrivateMatchesPublic(t *testing.T) {
 			signingType = SigningEdDSASHA512Ed25519
 			key := ed25519.NewKeyFromSeed(seed)
 			priv = key
-			pub = key[ed25519.SeedSize:]
+			pub = append([]byte(nil), key[ed25519.SeedSize:]...)
 		} else {
 			signingType = SigningRedDSASHA512Ed25519
 			digest := sha512.Sum512(seed)
+			defer clear(digest[:])
 			sc, err := new(edwards25519.Scalar).SetUniformBytes(digest[:])
 			if err != nil {
 				t.Fatalf("SetUniformBytes: %v", err)
@@ -48,11 +51,13 @@ func TestBlindEncryptedLeaseSetPrivateMatchesPublic(t *testing.T) {
 			priv = sc.Bytes()
 			pub = new(edwards25519.Point).ScalarBaseMult(sc).Bytes()
 		}
+		defer clear(priv)
 
 		blindedPriv, err := BlindEncryptedLeaseSetPrivate(signingType, priv, pub, date, secret)
 		if err != nil {
 			t.Fatalf("BlindEncryptedLeaseSetPrivate(%v): %v", signingType, err)
 		}
+		defer clear(blindedPriv[:])
 		blindedPub, err := BlindEncryptedLeaseSetPublic(signingType, pub, date, secret)
 		if err != nil {
 			t.Fatalf("BlindEncryptedLeaseSetPublic(%v): %v", signingType, err)
@@ -86,6 +91,7 @@ func TestOfflineDestinationRejectsEncryptedLeaseSetBlinding(t *testing.T) {
 	homun.Check(t, func(t *homun.T) {
 		dayOffset := t.Draw("day_offset", gen.IntRange(0, 3650))
 		secret := t.Draw("secret", gen.Bytes(0, 32))
+		defer clear(secret)
 		date := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC).AddDate(0, 0, dayOffset)
 
 		_, _, blindErr := offlineDest.EncryptedLeaseSetBlinding(date, secret)
@@ -105,6 +111,7 @@ func TestImportLocalDestinationRejectsCorruptedEd25519Seed(t *testing.T) {
 	defer baseDest.ReleaseSensitive()
 
 	raw := make([]byte, baseDest.PrivateEncodedLen())
+	defer clear(raw)
 	n, err := baseDest.MarshalPrivateTo(raw)
 	if err != nil {
 		t.Fatalf("MarshalPrivateTo: %v", err)
@@ -119,6 +126,7 @@ func TestImportLocalDestinationRejectsCorruptedEd25519Seed(t *testing.T) {
 		msg := t.Draw("msg", gen.Bytes(1, 64))
 
 		mutated := append([]byte(nil), raw...)
+		defer clear(mutated)
 		mutated[seedStart+offset] ^= mask
 
 		imported, importErr := ImportLocalDestination(mutated)
@@ -153,12 +161,14 @@ func TestVerifySignatureSplitKeyPartsNoPanic(t *testing.T) {
 			SigningRedDSASHA512Ed25519,
 		))
 		seed := t.Draw("seed", gen.Bytes(32, 32))
+		defer clear(seed)
 		splitAt := t.Draw("split_at", gen.IntRange(0, ed25519.PublicKeySize))
 		msg := t.Draw("msg", gen.Bytes(0, 64))
 		t.Cover("non_empty_rest", 50, splitAt < ed25519.PublicKeySize)
 
 		key := ed25519.NewKeyFromSeed(seed)
-		pub := key[ed25519.SeedSize:]
+		defer clear(key)
+		pub := append([]byte(nil), key[ed25519.SeedSize:]...)
 		first := pub[:splitAt]
 		rest := pub[splitAt:]
 
