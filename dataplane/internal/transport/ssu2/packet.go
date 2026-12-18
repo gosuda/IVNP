@@ -112,7 +112,9 @@ func ParseShortHeader(src []byte) (ShortHeader, error) {
 	header := ShortHeader{DestinationID: binary.BigEndian.Uint64(src[:8]), PacketNumber: binary.BigEndian.Uint32(src[8:12]), Type: PacketType(src[12]), Fragment: src[13], Flags: binary.BigEndian.Uint16(src[14:16])}
 	switch header.Type {
 	case SessionConfirmed:
-		if header.PacketNumber != 0 || header.Fragment>>4 == 15 || header.Fragment&0x0f == 0 || header.Flags != 0 {
+		index := header.Fragment >> 4
+		total := header.Fragment & 0x0f
+		if header.PacketNumber != 0 || index == 15 || total == 0 || index >= total || header.Flags != 0 {
 			return ShortHeader{}, ErrPacketType
 		}
 	case Data:

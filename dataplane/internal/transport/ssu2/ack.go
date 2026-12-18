@@ -80,6 +80,10 @@ func (a *ACKTracker) observeNewLocked(packet uint32) bool {
 		a.count++
 		return true
 	}
+	// Preserve replay-filter monotonicity: once packet is rejected because all
+	// MaxACKRanges slots are occupied by newer ranges, never accept it later
+	// even if subsequent gap merges free range slots.
+	a.floor = max(a.floor, uint64(packet)+1)
 	return false
 }
 
