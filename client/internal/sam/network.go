@@ -547,14 +547,20 @@ func (c *control) interruptOnCancel(ctx context.Context) (func() error, error) {
 
 func parseResponse(line string) (map[string]string, error) {
 	parts, err := splitSAMResponse(strings.TrimSpace(line))
-	if err != nil || len(parts) < 2 {
+	if err != nil || len(parts) == 0 {
+		return nil, ErrProtocol
+	}
+	if len(parts) == 1 {
+		if parts[0] == "PONG" {
+			return map[string]string{"COMMAND": "PONG"}, nil
+		}
 		return nil, ErrProtocol
 	}
 	fields := make(map[string]string, len(parts))
 	fields["COMMAND"], fields["SUBCOMMAND"] = parts[0], parts[1]
 	for _, part := range parts[2:] {
 		key, value, found := strings.Cut(part, "=")
-		if !found || key == "" {
+		if !found || key == "" || key == "COMMAND" || key == "SUBCOMMAND" {
 			return nil, ErrProtocol
 		}
 		fields[key] = value

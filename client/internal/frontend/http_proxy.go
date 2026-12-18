@@ -220,14 +220,20 @@ func (p *HTTPProxy) serveConnect(w http.ResponseWriter, request *http.Request) {
 }
 
 func (p *HTTPProxy) resolveAddress(ctx context.Context, host string, port uint16) (string, error) {
-	host = normalizeProxyHost(host)
+	normalized := normalizeProxyHost(host)
+	if strings.HasSuffix(normalized, ".b32.i2p") {
+		if address, err := targetAddress(normalized, port); err == nil {
+			return address, nil
+		}
+		return "", ErrI2PTarget
+	}
 	if address, err := targetAddress(host, port); err == nil {
 		return address, nil
 	}
-	if p.config.Resolver == nil || !strings.HasSuffix(host, ".i2p") {
+	if p.config.Resolver == nil || !strings.HasSuffix(normalized, ".i2p") {
 		return "", ErrI2PTarget
 	}
-	destination, err := p.config.Resolver.ResolveDestination(ctx, host)
+	destination, err := p.config.Resolver.ResolveDestination(ctx, normalized)
 	if err != nil {
 		return "", ErrI2PTarget
 	}
@@ -546,9 +552,11 @@ func validDNSCharacter(character rune) bool {
 }
 
 func removeHopByHopHeaders(header http.Header) {
-	for name := range strings.SplitSeq(header.Get("Connection"), ",") {
-		if name = strings.TrimSpace(name); name != "" {
-			header.Del(name)
+	for _, raw := range header.Values("Connection") {
+		for name := range strings.SplitSeq(raw, ",") {
+			if name = strings.TrimSpace(name); name != "" {
+				header.Del(name)
+			}
 		}
 	}
 	for _, name := range []string{"Connection", "Keep-Alive", "Proxy-Authenticate", "Proxy-Connection", "TE", "Trailer", "Transfer-Encoding", "Upgrade"} {
