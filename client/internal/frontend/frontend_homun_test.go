@@ -11,6 +11,16 @@ import (
 	"gosuda.org/ivnp/foundation"
 )
 
+type staticDestinationResolver map[string]string
+
+func (r staticDestinationResolver) ResolveDestination(_ context.Context, host string) (string, error) {
+	dest, ok := r[host]
+	if !ok {
+		return "", ErrI2PTarget
+	}
+	return dest, nil
+}
+
 func TestHTTPProxyBase64ResolutionAndMultiConnectionHopByHop(t *testing.T) {
 	t.Parallel()
 
@@ -26,9 +36,10 @@ func TestHTTPProxyBase64ResolutionAndMultiConnectionHopByHop(t *testing.T) {
 	b64Dest := foundation.EncodeI2PBase64(id.Bytes())
 
 	homun.Check(t, func(t *homun.T) {
-		mode := t.Draw("mode", gen.IntRange(0, 1))
-		t.Cover("mode_base64_destination_resolve", 40, mode == 0)
-		t.Cover("mode_multi_connection_hop_by_hop", 40, mode == 1)
+		mode := t.Draw("mode", gen.IntRange(0, 2))
+		t.Cover("mode_base64_destination_resolve", 25, mode == 0)
+		t.Cover("mode_multi_connection_hop_by_hop", 25, mode == 1)
+		t.Cover("mode_b32_alias_resolver_fallback", 25, mode == 2)
 
 		switch mode {
 		case 0:
@@ -58,6 +69,19 @@ func TestHTTPProxyBase64ResolutionAndMultiConnectionHopByHop(t *testing.T) {
 				t.FailureID("frontend:multi_connection_hop_by_hop_smuggling")
 				t.Fatalf("removeHopByHopHeaders failed to strip %q listed in second Connection header: remaining=%v", hdr2, h)
 			}
+
+		case 2:
+			// A .b32.i2p addressbook alias that is not a direct 52-char base32 hash MUST still
+			// fall back to Config.Resolver.
+			label := strings.ToLower(t.Draw("alias", gen.StringAlphaNum(1, 12)))
+			alias := label + ".b32.i2p"
+			port := t.Draw("port", gen.UintRange[uint16](1, 65535))
+			proxy := &HTTPProxy{config: HTTPProxyConfig{Resolver: staticDestinationResolver{alias: b64Dest}}}
+			addr, resolveErr := proxy.resolveAddress(context.Background(), strings.ToUpper(alias), port)
+			if resolveErr != nil || !strings.HasPrefix(addr, b64Dest+":") {
+				t.FailureID("frontend:b32_alias_skips_resolver_fallback")
+				t.Fatalf("resolveAddress(%q, %d) = (%q, %v), want resolver fallback to b64Dest", alias, port, addr, resolveErr)
+			}
 		}
-	}, homun.WithChecks(80), homun.WithSwarm(), homun.WithMaxFailures(2), homun.WithPropID("frontend_http_proxy_base64_and_hop_by_hop"))
+	}, homun.WithChecks(90), homun.WithSwarm(), homun.WithMaxFailures(3), homun.WithPropID("frontend_http_proxy_base64_and_hop_by_hop"))
 }

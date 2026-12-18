@@ -1,6 +1,7 @@
 package sam
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/ironpark/homun"
@@ -11,9 +12,10 @@ func TestSAMParseResponsePongAndHeaderOverwrite(t *testing.T) {
 	t.Parallel()
 
 	homun.Check(t, func(t *homun.T) {
-		mode := t.Draw("mode", gen.IntRange(0, 1))
-		t.Cover("mode_pong_single_token", 40, mode == 0)
-		t.Cover("mode_command_key_overwrite", 40, mode == 1)
+		mode := t.Draw("mode", gen.IntRange(0, 2))
+		t.Cover("mode_pong_single_token", 25, mode == 0)
+		t.Cover("mode_command_key_overwrite", 25, mode == 1)
+		t.Cover("mode_subcommand_key_overwrite", 25, mode == 2)
 
 		switch mode {
 		case 0:
@@ -26,15 +28,24 @@ func TestSAMParseResponsePongAndHeaderOverwrite(t *testing.T) {
 			}
 
 		case 1:
-			// Key-value options in parts[2:] MUST NOT overwrite parsed COMMAND or SUBCOMMAND.
+			// Key-value options in parts[2:] MUST reject reserved COMMAND overrides with ErrProtocol.
 			spoof := t.Draw("spoof", gen.OneOf("HELLO", "SESSION", "STREAM"))
-			line := "STREAM STATUS RESULT=OK COMMAND=" + spoof + " SUBCOMMAND=SPOOFED"
+			line := "STREAM STATUS RESULT=OK COMMAND=" + spoof
 			fields, err := parseResponse(line)
-			if err == nil && (fields["COMMAND"] != "STREAM" || fields["SUBCOMMAND"] != "STATUS") {
+			if !errors.Is(err, ErrProtocol) {
 				t.FailureID("sam:parse_response_command_overwrite")
-				t.Fatalf("parseResponse(%q) allowed option to overwrite header: COMMAND=%q SUBCOMMAND=%q",
-					line, fields["COMMAND"], fields["SUBCOMMAND"])
+				t.Fatalf("parseResponse(%q) = (%v, %v), want ErrProtocol", line, fields, err)
+			}
+
+		case 2:
+			// Key-value options in parts[2:] MUST reject reserved SUBCOMMAND overrides with ErrProtocol.
+			spoof := t.Draw("spoof", gen.OneOf("REPLY", "CREATE", "SPOOFED"))
+			line := "STREAM STATUS RESULT=OK SUBCOMMAND=" + spoof
+			fields, err := parseResponse(line)
+			if !errors.Is(err, ErrProtocol) {
+				t.FailureID("sam:parse_response_subcommand_overwrite")
+				t.Fatalf("parseResponse(%q) = (%v, %v), want ErrProtocol", line, fields, err)
 			}
 		}
-	}, homun.WithChecks(60), homun.WithSwarm(), homun.WithMaxFailures(2), homun.WithPropID("sam_parse_response_invariants"))
+	}, homun.WithChecks(90), homun.WithSwarm(), homun.WithMaxFailures(3), homun.WithPropID("sam_parse_response_invariants"))
 }

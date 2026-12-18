@@ -225,9 +225,7 @@ func (p *HTTPProxy) resolveAddress(ctx context.Context, host string, port uint16
 		if address, err := targetAddress(normalized, port); err == nil {
 			return address, nil
 		}
-		return "", ErrI2PTarget
-	}
-	if address, err := targetAddress(host, port); err == nil {
+	} else if address, err := targetAddress(host, port); err == nil {
 		return address, nil
 	}
 	if p.config.Resolver == nil || !strings.HasSuffix(normalized, ".i2p") {
