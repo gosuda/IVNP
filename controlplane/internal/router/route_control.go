@@ -366,26 +366,25 @@ func (f *streamingHandshakeFeedback) SendTunnel(ctx context.Context, delivery da
 	if s.released {
 		return dataplane.RouterErrDataPlaneConfig
 	}
-	if err := s.waitForRatchetReply(ctx, delivery.To); err != nil {
+	prepCtx, cancelPrep := s.prepareContext(ctx)
+	defer cancelPrep()
+	if err := s.waitForRatchetReply(prepCtx, delivery.To); err != nil {
+		if s.preparationCtx != nil && s.preparationCtx.Err() != nil && ctx.Err() == nil {
+			return dataplane.RouterErrDataPlaneConfig
+		}
 		return err
 	}
-	var (
-		prepCtx    context.Context
-		cancelPrep context.CancelFunc
-	)
-	defer func() {
-		if cancelPrep != nil {
-			cancelPrep()
-		}
-	}()
 	var lastErr error
 	for attempt := range maxHandshakeRouteReacquire {
 		f.mu.Lock()
 		receipt := f.receipt
 		f.mu.Unlock()
-		err := s.execution.SendTunnelOnRoute(ctx, delivery, receipt)
+		err := s.execution.SendTunnelOnRoute(prepCtx, delivery, receipt)
 		if err == nil {
 			return nil
+		}
+		if s.preparationCtx != nil && s.preparationCtx.Err() != nil && ctx.Err() == nil {
+			return dataplane.RouterErrDataPlaneConfig
 		}
 		if !errors.Is(err, dataplane.RouterErrPreparedRouteMissing) {
 			// The payload was admitted to the failed installation; replaying it on
@@ -403,9 +402,6 @@ func (f *streamingHandshakeFeedback) SendTunnel(ctx context.Context, delivery da
 		// transmission (e.g., concurrent PrepareHandshake route retirement or
 		// publication renewal); refresh the receipt onto the current route so
 		// terminal feedback still retires the installation actually used.
-		if prepCtx == nil {
-			prepCtx, cancelPrep = s.prepareContext(ctx)
-		}
 		nextReceipt, ok := s.tryPrepareConnectedDirectReplyReceipt(prepCtx, delivery.To)
 		if !ok {
 			if s.preparationCtx != nil && s.preparationCtx.Err() != nil && ctx.Err() == nil {
@@ -1009,20 +1005,28 @@ func (s *StreamingTunnelSender) SendTunnel(ctx context.Context, delivery datapla
 	if delivery.From != s.owner {
 		return dataplane.RouterErrGarlicDestination
 	}
+	sendCtx, cancelSend := s.prepareContext(ctx)
+	defer cancelSend()
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := s.waitForRatchetReply(ctx, delivery.To); err != nil {
+		if err := s.waitForRatchetReply(sendCtx, delivery.To); err != nil {
+			if s.preparationCtx != nil && s.preparationCtx.Err() != nil && ctx.Err() == nil {
+				return dataplane.RouterErrDataPlaneConfig
+			}
 			return err
 		}
 		receipt, ok := s.execution.RouteReceipt(delivery.To)
 		err := dataplane.RouterErrPreparedRouteMissing
 		if ok {
-			err = s.execution.SendTunnelOnRoute(ctx, delivery, receipt)
+			err = s.execution.SendTunnelOnRoute(sendCtx, delivery, receipt)
 		}
 		if err == nil {
 			return nil
+		}
+		if s.preparationCtx != nil && s.preparationCtx.Err() != nil && ctx.Err() == nil {
+			return dataplane.RouterErrDataPlaneConfig
 		}
 		if !errors.Is(err, dataplane.RouterErrPreparedRouteMissing) {
 			if s.logger != nil {

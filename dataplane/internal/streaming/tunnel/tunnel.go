@@ -2949,8 +2949,9 @@ func (c *tunnelConn) handle(ctx context.Context, delivery Delivery, packet Packe
 	// Classify whether this authenticated packet is current/advancing before
 	// handleSequenceLocked advances c.expect, so responder return-path switching
 	// can distinguish fresh packets from tail-of-upload duplicate retransmissions.
+	hasSequenceData := packet.Flags&FlagSynchronize == 0 && (packet.Sequence != 0 || len(packet.Payload) != 0 || packet.Flags&FlagClose != 0)
 	inboundCurrent = packet.Flags&FlagSynchronize != 0 ||
-		(packet.Sequence != 0 && !sequenceAfter(c.expect, packet.Sequence)) ||
+		(hasSequenceData && !sequenceAfter(c.expect, packet.Sequence)) ||
 		(packet.Flags&FlagNoACK == 0 && sequenceAfter(packet.AckThrough, c.highestAcked))
 	if packet.Flags&FlagNoACK == 0 && sequenceAfter(packet.AckThrough, c.highestAcked) {
 		c.highestAcked = packet.AckThrough
@@ -2989,7 +2990,7 @@ func (c *tunnelConn) handle(ctx context.Context, delivery Delivery, packet Packe
 			c.coldState.lastAckAdvanceNano = now
 		}
 	}
-	if packet.Sequence != 0 {
+	if hasSequenceData {
 		var needACK, immediateACK bool
 		needACK, sendReset, immediateACK, throttleDelayMs = c.handleSequenceLocked(packet)
 		if needACK {
@@ -3055,11 +3056,14 @@ func (c *tunnelConn) handle(ctx context.Context, delivery Delivery, packet Packe
 		return ErrTunnelBackpressure
 	}
 	for index, resend := range fastRetransmit {
-		if err := c.queueProtocolRequest(sendRequest{connection: c, wire: resend.wire, lease: resend.lease, ctx: c.network.ctx, retransmit: true}); err != nil {
+		if err := c.queueProtocolRequest(sendRequest{connection: c, wire: resend.wire, lease: resend.lease, ctx: c.network.ctx, retransmit: true, expendable: true}); err != nil {
 			for _, unsent := range fastRetransmit[index+1:] {
 				unsent.lease.release()
 			}
-			return err
+			if !errors.Is(err, ErrTunnelBackpressure) {
+				return err
+			}
+			break
 		}
 	}
 	if sendACK {

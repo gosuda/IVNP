@@ -227,7 +227,8 @@ func (s *PreparedRouteSender) sendTunnel(ctx context.Context, delivery dataplane
 		}
 	}
 	now := s.now()
-	expires := min(saturatingAdd(now, dataPlaneEnvelopeLifetime), route.Expires)
+	routeExpires := s.effectiveExpires(entry)
+	expires := min(saturatingAdd(now, dataPlaneEnvelopeLifetime), routeExpires)
 	lsRaw, lsIsLS2, lsGen := s.activeLocalLeaseSet(route)
 	permitHeld, err := s.acquireSendPermit(ctx)
 	if err != nil {
@@ -249,7 +250,7 @@ func (s *PreparedRouteSender) sendTunnel(ctx context.Context, delivery dataplane
 		return err
 	}
 	defer frameLease.Release()
-	err = s.sendFramedTo(ctx, route, encoded)
+	err = s.sendFramedTo(ctx, route, routeExpires, encoded)
 	if err == nil {
 		if sentLSGen > 0 {
 			advanceAtomicUint64(&entry.lastSentLS2Gen, sentLSGen)
@@ -605,13 +606,14 @@ func (s *PreparedRouteSender) sendRatchetReply(ctx context.Context, target found
 		return err
 	}
 	defer s.releaseSendPermit(&permitHeld)
-	encoded, frameLease, err := s.frameEncrypted(packet, min(saturatingAdd(s.now(), dataPlaneEnvelopeLifetime), route.Expires))
+	routeExpires := s.effectiveExpires(entry)
+	encoded, frameLease, err := s.frameEncrypted(packet, min(saturatingAdd(s.now(), dataPlaneEnvelopeLifetime), routeExpires))
 	s.releaseSendPermit(&permitHeld)
 	if err != nil {
 		return err
 	}
 	defer frameLease.Release()
-	return s.sendFramedTo(ctx, route, encoded)
+	return s.sendFramedTo(ctx, route, routeExpires, encoded)
 }
 
 // +checklocksread:s.lifecycleMu
@@ -704,8 +706,8 @@ func (s *PreparedRouteSender) frameEncrypted(encrypted []byte, expires uint64) (
 	}
 	return framed, frameLease, nil
 }
-func (s *PreparedRouteSender) sendFramedTo(ctx context.Context, route *PreparedRoute, encoded []byte) error {
-	if route.Expires <= s.now() {
+func (s *PreparedRouteSender) sendFramedTo(ctx context.Context, route *PreparedRoute, routeExpires uint64, encoded []byte) error {
+	if routeExpires <= s.now() {
 		return ErrPreparedRouteMissing
 	}
 	return s.tunnels.SendBlockPrepared(ctx, route.Circuit, dataplanetunnel.Block{Delivery: dataplanetunnel.DeliveryTunnel, Gateway: route.Gateway, TunnelID: route.TunnelID, Data: encoded})

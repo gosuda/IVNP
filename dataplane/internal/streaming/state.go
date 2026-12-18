@@ -78,7 +78,7 @@ func (s *State) OnPacket(packet Packet) Action {
 	if packet.Flags&FlagClose != 0 {
 		s.Status, action.SendClose = Closing, true
 	}
-	action.SendACK = packet.Sequence != 0 || packet.Flags&FlagSynchronize != 0
+	action.SendACK = packet.Sequence != 0 || len(packet.Payload) != 0 || packet.Flags&(FlagSynchronize|FlagClose) != 0
 	if action.SendACK && (!s.haveReceived || sequenceAfter(packet.Sequence, s.lastReceived)) {
 		s.lastReceived, s.haveReceived = packet.Sequence, true
 	}
