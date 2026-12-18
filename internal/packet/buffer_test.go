@@ -132,3 +132,40 @@ func BenchmarkBufferOperationsAfterWarmup(b *testing.B) {
 		}
 	}
 }
+
+func TestBufferRollbackAppendBoundsAndInt32Overflow(t *testing.T) {
+	t.Parallel()
+	buf, ok := Acquire(16, 64)
+	if !ok {
+		t.Fatal("Acquire failed")
+	}
+	defer buf.Release()
+
+	payload, ok := buf.Append(8)
+	if !ok {
+		t.Fatal("Append(8) failed")
+	}
+	copy(payload, "abcdefgh")
+
+	badCounts := []int{-1, 9, int(^uint32(0) >> 1)}
+	if ^uint(0)>>63 != 0 {
+		one := uint64(1)
+		badCounts = append(badCounts, int(one<<31), int(one<<32+1))
+	}
+	for _, bad := range badCounts {
+		if buf.RollbackAppend(bad) {
+			t.Fatalf("RollbackAppend(%d) succeeded, want false", bad)
+		}
+	}
+	got, ok := buf.Payload()
+	if !ok || string(got) != "abcdefgh" {
+		t.Fatalf("Payload after rejected rollbacks = (%q, %t), want (\"abcdefgh\", true)", string(got), ok)
+	}
+	if !buf.RollbackAppend(3) {
+		t.Fatal("RollbackAppend(3) failed")
+	}
+	got, ok = buf.Payload()
+	if !ok || string(got) != "abcde" {
+		t.Fatalf("Payload after RollbackAppend(3) = (%q, %t), want (\"abcde\", true)", string(got), ok)
+	}
+}

@@ -94,7 +94,7 @@ func (b *Buffer) Append(n int) ([]byte, bool) {
 
 // RollbackAppend rewinds the payload end cursor by n bytes and zeroes the rolled-back tail.
 func (b *Buffer) RollbackAppend(n int) bool {
-	if !b.live() || n < 0 || int32(n) > b.end-max(b.start, b.reserved) {
+	if !b.live() || n < 0 || n > int(b.end-max(b.start, b.reserved)) {
 		return false
 	}
 	clear(b.data[b.end-int32(n) : b.end])
