@@ -417,7 +417,7 @@ func (d *Database) storeLeaseSet(store foundation.I2NPDatabaseStoreMessage, seen
 	}
 	d.leasesMu.Lock()
 	defer d.leasesMu.Unlock()
-	if slot, exists := d.leases[store.Key]; exists && d.leaseSlots[slot].version >= earliest {
+	if slot, exists := d.leases[store.Key]; exists && isStaleLeaseVersion(d.leaseSlots[slot], store.Type, earliest, earliest) {
 		if published {
 			d.leaseSlots[slot].flags |= leaseFlagPublished
 		}
@@ -458,7 +458,7 @@ func (d *Database) storeLeaseSet2(store foundation.I2NPDatabaseStoreMessage, see
 	if err = validateLeaseSetRange(earliest, latest, seenAt, LeaseSetMaxFutureMillis); err != nil {
 		return err
 	}
-	version := uint64(parsed.Header.Published)
+	version := uint64(parsed.Header.Published) * 1000
 	expires := min((uint64(parsed.Header.Published)+uint64(parsed.Header.Expires))*1000, latest)
 	if hasOffline {
 		offlineExpiry := uint64(offlineExpires) * 1000
@@ -468,7 +468,7 @@ func (d *Database) storeLeaseSet2(store foundation.I2NPDatabaseStoreMessage, see
 	}
 	d.leasesMu.Lock()
 	defer d.leasesMu.Unlock()
-	if slot, exists := d.leases[store.Key]; exists && d.leaseSlots[slot].version >= version {
+	if slot, exists := d.leases[store.Key]; exists && isStaleLeaseVersion(d.leaseSlots[slot], store.Type, version, earliest) {
 		if published {
 			d.leaseSlots[slot].flags |= leaseFlagPublished
 		}
@@ -519,10 +519,10 @@ func (d *Database) storeMetaLeaseSet(store foundation.I2NPDatabaseStoreMessage, 
 	if err = validateLeaseSetRange(earliest, latest, seenAt, MetaLeaseSetMaxFutureMillis); err != nil {
 		return err
 	}
-	version := uint64(parsed.Header.Published)
+	version := uint64(parsed.Header.Published) * 1000
 	d.leasesMu.Lock()
 	defer d.leasesMu.Unlock()
-	if slot, exists := d.leases[store.Key]; exists && d.leaseSlots[slot].version >= version {
+	if slot, exists := d.leases[store.Key]; exists && isStaleLeaseVersion(d.leaseSlots[slot], store.Type, version, earliest) {
 		if published {
 			d.leaseSlots[slot].flags |= leaseFlagPublished
 		}
@@ -567,10 +567,10 @@ func (d *Database) storeEncryptedLeaseSet(store foundation.I2NPDatabaseStoreMess
 	if !valid {
 		return ErrInvalidSignature
 	}
-	version := uint64(parsed.Published)
+	version := uint64(parsed.Published) * 1000
 	d.leasesMu.Lock()
 	defer d.leasesMu.Unlock()
-	if slot, exists := d.leases[store.Key]; exists && d.leaseSlots[slot].version >= version {
+	if slot, exists := d.leases[store.Key]; exists && isStaleLeaseVersion(d.leaseSlots[slot], store.Type, version, earliest) {
 		if published {
 			d.leaseSlots[slot].flags |= leaseFlagPublished
 		}
@@ -579,6 +579,27 @@ func (d *Database) storeEncryptedLeaseSet(store foundation.I2NPDatabaseStoreMess
 	owned := append([]byte(nil), store.Data...)
 	d.storeLeaseEntry(store.Key, leaseEntry{raw: owned, version: version, earliest: earliest, latest: latest, expires: latest, offlineExpires: offlineExpires, hasOffline: hasOffline, published: published, typeID: store.Type})
 	return nil
+}
+
+// isStaleLeaseVersion compares an incoming LeaseSet against an existing slot.
+// Legacy LeaseSet (type 1) stores its earliest lease expiration (ms) as version,
+// whereas LS2/Meta/Encrypted LeaseSets store their Published timestamp (ms) and
+// truncate lease expirations to whole seconds on the wire.
+// Cross-family replacements therefore compare earliest lease expirations at
+// whole-second precision, preferring LS2-family entries on equal second-precision
+// expirations so a replayed LS1 with nonzero milliseconds cannot downgrade LS2.
+func isStaleLeaseVersion(existing leaseSlot, incomingType foundation.I2NPStoreType, version, earliest uint64) bool {
+	existingLegacy := existing.typeID == foundation.I2NPStoreLeaseSet
+	incomingLegacy := incomingType == foundation.I2NPStoreLeaseSet
+	if existingLegacy == incomingLegacy {
+		return existing.version >= version
+	}
+	existingSec := existing.earliest / 1000
+	incomingSec := earliest / 1000
+	if existingLegacy {
+		return existingSec > incomingSec
+	}
+	return existingSec >= incomingSec
 }
 
 func legacyLeaseRange(set foundation.NetworkDatabaseLeaseSet) (uint64, uint64, error) {
