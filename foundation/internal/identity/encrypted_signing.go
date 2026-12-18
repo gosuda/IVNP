@@ -164,10 +164,7 @@ func BlindEncryptedLeaseSetPrivate(signingType SigningKeyType, private []byte, p
 		}
 		seed := private[:32]
 		digest := sha512.Sum512(seed)
-		digest[0] &= 248
-		digest[31] &= 63
-		digest[31] |= 64
-		a, err = new(edwards25519.Scalar).SetUniformBytes(digest[:])
+		a, err = new(edwards25519.Scalar).SetBytesWithClamping(digest[:32])
 		clear(digest[:])
 	case SigningRedDSASHA512Ed25519:
 		if len(private) != 32 {

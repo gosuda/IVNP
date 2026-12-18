@@ -455,14 +455,16 @@ type MappingEntry struct {
 func MappingEncodedLen(entries []MappingEntry) (int, error) {
 	n := 2
 	var previous []byte
+	hasPrevious := false
 	for _, entry := range entries {
 		if len(entry.Key) > 255 || len(entry.Value) > 255 {
 			return 0, ErrInvalidMapping
 		}
-		if previous != nil && bytes.Compare(previous, entry.Key) >= 0 {
+		if hasPrevious && bytes.Compare(previous, entry.Key) >= 0 {
 			return 0, ErrUnsortedMapping
 		}
 		previous = entry.Key
+		hasPrevious = true
 		entryLen := len(entry.Key) + len(entry.Value) + 4
 		if entryLen > 0xffff-(n-2) {
 			return 0, ErrInvalidMapping

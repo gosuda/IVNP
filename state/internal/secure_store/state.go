@@ -34,6 +34,7 @@ const (
 	stateVersion           = 2
 	masterKeySize          = 32
 	nonceSize              = 12
+	gcmTagSize             = 16
 	headerSize             = len(stateMagic) + 1 + nonceSize
 	routerIdentityMaxBytes = foundation.IdentityBaseLength + foundation.CertificateHeader + 4
 )
@@ -339,7 +340,7 @@ func (s *Store) save(bundle Bundle) error {
 		if err != nil {
 			return err
 		}
-		if len(encoded) > s.maxStateBytes() {
+		if len(encoded)+headerSize+gcmTagSize > s.maxStateBytes() {
 			clear(encoded)
 			return fmt.Errorf("%w: encoded state exceeds limit", ErrInvalidBundle)
 		}
@@ -357,6 +358,9 @@ func (s *Store) save(bundle Bundle) error {
 		return err
 	}
 	defer clear(plaintext)
+	if len(plaintext)+headerSize+gcmTagSize > s.maxStateBytes() {
+		return fmt.Errorf("%w: encoded state exceeds limit", ErrInvalidBundle)
+	}
 	key, err := s.loadOrCreateMasterKey()
 	if err != nil {
 		return err
@@ -878,6 +882,9 @@ func (s *Store) validateBundle(bundle Bundle, fromDecode bool) error {
 	if _, err := ecdh.X25519().NewPrivateKey(bundle.SSU2StaticPrivate); err != nil {
 		return fmt.Errorf("ssu key: %w", ErrInvalidBundle)
 	}
+	if (len(bundle.VTLSStaticPrivate) == 0) != (len(bundle.VQUICStaticPrivate) == 0) {
+		return fmt.Errorf("veil keys must be paired: %w", ErrInvalidBundle)
+	}
 	if len(bundle.VTLSStaticPrivate) != 0 {
 		if len(bundle.VTLSStaticPrivate) != 32 {
 			return fmt.Errorf("vtls key length: %w", ErrInvalidBundle)
@@ -923,7 +930,7 @@ func (s *Store) validateBundle(bundle Bundle, fromDecode bool) error {
 	for name, policy := range bundle.EncryptedLeaseSetPolicies {
 		clientCount := len(policy.DHClients) + len(policy.PSKClients)
 		validateBundleRejected := (bundle.Destinations[name].Destination == nil && bundle.DestinationPrivate[name] == nil) ||
-			len(policy.Secret) > 0xffff || len(policy.DHClients) > 0xffff || len(policy.PSKClients) > 0xffff ||
+			len(policy.Secret) > 0xffff || clientCount > s.maxDestinations() || len(policy.DHClients) > 0xffff || len(policy.PSKClients) > 0xffff ||
 			(len(policy.DHClients) != 0 && len(policy.PSKClients) != 0)
 		if !validateBundleRejected {
 			validateBundleRejected = 1+32+2+40*clientCount+33 >= 1<<16
