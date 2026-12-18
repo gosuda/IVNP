@@ -199,9 +199,17 @@ func sortPublishableInbound(inbound []Entry) {
 			}
 			return 1
 		}
-		// When both have measured latency, prefer lower latency so LeaseSet2
-		// advertises nearby low-RTT IBGWs first.
-		if a.LatencyMicros > 0 && b.LatencyMicros > 0 && a.LatencyMicros != b.LatencyMicros {
+		// Partition measured tunnels ahead of unmeasured ones so the comparator
+		// defines a strict weak ordering while preferring low-RTT IBGWs first.
+		aMeasured := a.LatencyMicros > 0
+		bMeasured := b.LatencyMicros > 0
+		if aMeasured != bMeasured {
+			if aMeasured {
+				return -1
+			}
+			return 1
+		}
+		if aMeasured && a.LatencyMicros != b.LatencyMicros {
 			return cmp.Compare(a.LatencyMicros, b.LatencyMicros)
 		}
 		if a.Expires != b.Expires {

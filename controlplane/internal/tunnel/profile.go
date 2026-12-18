@@ -390,7 +390,7 @@ func (p *PeerProfiles) eligibleAt(peer foundation.Hash, now uint64, ignoreTransp
 	}
 	p.mu.RLock()
 	if !ignoreTransport {
-		if transport, hasTransport := p.transport[peer]; hasTransport && transport.failures > 0 && transport.lastFailure > transport.lastSuccess {
+		if transport, hasTransport := p.transport[peer]; hasTransport && transport.failures > 0 && transport.lastFailure >= transport.lastSuccess {
 			delay := profileTransportBaseDelay << min(transport.failures-1, 5)
 			delay = min(delay, profileTransportMaxDelay)
 			if now < transport.lastFailure || now-transport.lastFailure < delay {
