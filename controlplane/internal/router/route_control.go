@@ -383,9 +383,6 @@ func (f *streamingHandshakeFeedback) SendTunnel(ctx context.Context, delivery da
 		if err == nil {
 			return nil
 		}
-		if s.preparationCtx != nil && s.preparationCtx.Err() != nil && ctx.Err() == nil {
-			return dataplane.RouterErrDataPlaneConfig
-		}
 		if !errors.Is(err, dataplane.RouterErrPreparedRouteMissing) {
 			// The payload was admitted to the failed installation; replaying it on
 			// a replacement route would duplicate the delivery.
@@ -1025,9 +1022,6 @@ func (s *StreamingTunnelSender) SendTunnel(ctx context.Context, delivery datapla
 		if err == nil {
 			return nil
 		}
-		if s.preparationCtx != nil && s.preparationCtx.Err() != nil && ctx.Err() == nil {
-			return dataplane.RouterErrDataPlaneConfig
-		}
 		if !errors.Is(err, dataplane.RouterErrPreparedRouteMissing) {
 			if s.logger != nil {
 				s.logger.Debug("streaming tunnel send failed", "target", foundation.EncodeI2PBase64(delivery.To[:]), "error", err)
@@ -1035,6 +1029,9 @@ func (s *StreamingTunnelSender) SendTunnel(ctx context.Context, delivery datapla
 			// The payload was admitted to the failed installation; replaying
 			// it on a re-acquired route would duplicate the delivery.
 			return s.retireFailedRoute(receipt, err)
+		}
+		if s.preparationCtx != nil && s.preparationCtx.Err() != nil && ctx.Err() == nil {
+			return dataplane.RouterErrDataPlaneConfig
 		}
 		// A missing or superseded route has not transmitted this payload.
 		// Publication renewal may replace it while preparation is in flight.
