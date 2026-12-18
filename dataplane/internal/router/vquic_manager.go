@@ -469,6 +469,10 @@ type vquicSession struct {
 	// +checklocks:mu
 	sendBytesPhase uint64
 	// +checklocks:mu
+	keyPhaseFirstPN uint64
+	// +checklocks:mu
+	replayFloorPN uint64
+	// +checklocks:mu
 	keyPhaseTarget uint64
 	// +checklocks:mu
 	largestRecvPN uint64
@@ -870,22 +874,16 @@ func (s *vquicSession) updateRTTLocked(sample time.Duration, ackDelay time.Durat
 }
 
 // +checklocks:s.mu
-func (s *vquicSession) recordRecvPNLocked(pn uint64, nowNano int64) (outOfOrder bool) {
+func (s *vquicSession) recordRecvPNLocked(pn uint64, nowNano int64) (duplicate bool, isNewLargest bool, outOfOrder bool) {
 	if !s.hasRecvPN {
 		s.hasRecvPN = true
 		s.largestRecvPN = pn
 		s.largestRecvAtNano = nowNano
 		s.ackRanges = append(s.ackRanges[:0], dataplanevquic.ACKRange{Start: pn, End: pn})
-		return false
+		return false, true, false
 	}
-	if pn > s.largestRecvPN {
-		if pn > s.largestRecvPN+1 {
-			outOfOrder = true
-		}
-		s.largestRecvPN = pn
-		s.largestRecvAtNano = nowNano
-	} else if pn < s.largestRecvPN {
-		outOfOrder = true
+	if pn < s.replayFloorPN {
+		return true, false, false
 	}
 
 	// Insert pn into descending, non-overlapping, non-adjacent ackRanges.
@@ -896,7 +894,7 @@ func (s *vquicSession) recordRecvPNLocked(pn uint64, nowNano int64) (outOfOrder 
 	}
 	if pos < len(ranges) && pn >= ranges[pos].Start && pn <= ranges[pos].End {
 		// Duplicate PN already recorded.
-		return false
+		return true, false, false
 	}
 	if pos < len(ranges) && pn == ranges[pos].End+1 {
 		ranges[pos].End = pn
@@ -911,13 +909,31 @@ func (s *vquicSession) recordRecvPNLocked(pn uint64, nowNano int64) (outOfOrder 
 			ranges = slices.Delete(ranges, pos+1, pos+2)
 		}
 	} else {
+		if pos >= vquicMaxACKRanges {
+			return true, false, false
+		}
 		ranges = slices.Insert(ranges, pos, dataplanevquic.ACKRange{Start: pn, End: pn})
 	}
 	if len(ranges) > vquicMaxACKRanges {
+		evicted := ranges[vquicMaxACKRanges]
+		if evicted.End < ^uint64(0) && evicted.End+1 > s.replayFloorPN {
+			s.replayFloorPN = evicted.End + 1
+		}
 		ranges = ranges[:vquicMaxACKRanges]
 	}
 	s.ackRanges = ranges
-	return outOfOrder
+
+	if pn > s.largestRecvPN {
+		isNewLargest = true
+		if pn > s.largestRecvPN+1 {
+			outOfOrder = true
+		}
+		s.largestRecvPN = pn
+		s.largestRecvAtNano = nowNano
+	} else if pn < s.largestRecvPN {
+		outOfOrder = true
+	}
+	return false, isNewLargest, outOfOrder
 }
 
 // +checklocksexclude:s.mu
@@ -2148,8 +2164,8 @@ func (m *VQUICManager) sealShortHeaderWithRetxLocked(sess *vquicSession, payload
 		return vquicEgressPacket{}, err
 	}
 	sess.sendBytesPhase += uint64(len(payload))
-	sess.lastActivityNano = nowNano
 	if retxLease != nil {
+		sess.lastActivityNano = nowNano
 		pto := sess.currentPTOLocked()
 		entry := vquicInFlightEntry{
 			payloadLease: retxLease,
@@ -3589,12 +3605,14 @@ func (m *VQUICManager) processShortHeaderPacketForSession(sess *vquicSession, pk
 	curRecv := sess.recvCipher
 	prevRecv := sess.prevRecvCipher
 	nextRecv := sess.nextRecvCipher
+	keyPhaseFirstPN := sess.keyPhaseFirstPN
 	createdNext := false
-	selectCipher := func(kp bool) *dataplanevquic.PacketCipher {
+	usedNext := false
+	selectCipher := func(pn uint64, kp bool) *dataplanevquic.PacketCipher {
 		if kp == curRecv.KeyPhase() {
 			return curRecv
 		}
-		if prevRecv != nil && kp == prevRecv.KeyPhase() {
+		if prevRecv != nil && kp == prevRecv.KeyPhase() && pn < keyPhaseFirstPN {
 			return prevRecv
 		}
 		if nextRecv == nil {
@@ -3603,10 +3621,20 @@ func (m *VQUICManager) processShortHeaderPacketForSession(sess *vquicSession, pk
 				createdNext = true
 			}
 		}
+		usedNext = nextRecv != nil
 		return nextRecv
 	}
-	pn, kp, plain, err := dataplanevquic.OpenShortHeaderPacketInPlaceWithDCIDLen(pkt, sess.localCIDLen(), curRecv, selectCipher, largestPN)
+	pn, kp, plain, err := dataplanevquic.OpenShortHeaderPacketInPlaceWithDCIDLenForPN(pkt, sess.localCIDLen(), curRecv, selectCipher, largestPN)
 	if err != nil {
+		if createdNext && nextRecv != nil {
+			nextRecv.Wipe()
+		}
+		sess.mu.Unlock()
+		return
+	}
+	hasRecvBefore := sess.hasRecvPN
+	duplicate, isNewLargest, outOfOrder := sess.recordRecvPNLocked(pn, nowNano)
+	if duplicate {
 		if createdNext && nextRecv != nil {
 			nextRecv.Wipe()
 		}
@@ -3616,20 +3644,22 @@ func (m *VQUICManager) processShortHeaderPacketForSession(sess *vquicSession, pk
 	if createdNext {
 		sess.nextRecvCipher = nextRecv
 	}
-	if sess.nextRecvCipher != nil && kp == sess.nextRecvCipher.KeyPhase() {
+	if usedNext && sess.nextRecvCipher != nil && kp == sess.nextRecvCipher.KeyPhase() {
 		if sess.prevRecvCipher != nil {
 			sess.prevRecvCipher.Wipe()
 		}
 		sess.prevRecvCipher = sess.recvCipher
 		sess.recvCipher = sess.nextRecvCipher
 		sess.nextRecvCipher = nil
+		sess.keyPhaseFirstPN = pn
+	} else if !hasRecvBefore || (kp == sess.recvCipher.KeyPhase() && pn < sess.keyPhaseFirstPN) {
+		sess.keyPhaseFirstPN = pn
 	}
-	// Seamless QUIC connection migration after AEAD authentication (8-byte local CID sessions).
-	if normRemote := normalizeVQUICRemote(remote); !sess.zeroLocalCID && normRemote.IsValid() && normRemote != sess.remote {
+	// Seamless QUIC connection migration after AEAD authentication on new highest PN (RFC 9000 Section 9.3).
+	if normRemote := normalizeVQUICRemote(remote); isNewLargest && !sess.zeroLocalCID && normRemote.IsValid() && normRemote != sess.remote {
 		sess.remote = normRemote
 	}
 	sess.lastActivityNano = nowNano
-	outOfOrder := sess.recordRecvPNLocked(pn, nowNano)
 
 	if parseErr := dataplanevquic.ParseFramesInto(plain, parsed, false); parseErr != nil {
 		sess.recomputeNextWorkNanoLocked(m.idleTimeout, sess.effectiveKeepaliveLocked(m.keepalive))

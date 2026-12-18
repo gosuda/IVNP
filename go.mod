@@ -9,3 +9,5 @@ require (
 	golang.org/x/crypto v0.57.0
 	golang.org/x/sys v0.48.0
 )
+
+require github.com/ironpark/homun v0.7.0 // indirect
