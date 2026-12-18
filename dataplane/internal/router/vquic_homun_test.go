@@ -409,9 +409,7 @@ func TestVQUICDeadPeerKeepaliveDoesNotPreventIdleTimeout(t *testing.T) {
 			// Keepalive FramePing frames are emitted, but with zero peer replies the
 			// session must lose freshness past 25s and be reaped by idleTimeout.
 			for elapsed := 5; elapsed <= idleSec+10; elapsed += 5 {
-				timer := time.NewTimer(5 * time.Second)
-				<-timer.C
-				timer.Stop()
+				homun.Advance(5 * time.Second)
 				mgr.maintainSession(sess, mgr.nowNano())
 				var batch [16]vquicEgressPacket
 				for {
@@ -437,4 +435,78 @@ func TestVQUICDeadPeerKeepaliveDoesNotPreventIdleTimeout(t *testing.T) {
 			}
 		})
 	}, homun.WithChecks(40), homun.WithPropID("vquic_dead_peer_keepalive_idle_timeout"))
+}
+
+func TestVQUICReplayFloorCutoffSurvivesRangeEvictionAndMerge(t *testing.T) {
+	t.Parallel()
+
+	initialRemote := netip.MustParseAddrPort("198.51.100.30:4433")
+	h := newVQUICRXHarness(initialRemote)
+	defer h.close()
+
+	const evictedRanges = 3
+	disjointCount := vquicMaxACKRanges + evictedRanges
+	packets := make([]vquicWirePacket, 0, disjointCount*2)
+	for range disjointCount * 2 {
+		packets = append(packets, h.buildPacket(initialRemote))
+	}
+
+	// Deliver odd PNs (1, 3, 5, ...) to exceed vquicMaxACKRanges and evict the oldest
+	// three singleton ranges ([1,1], [3,3], [5,5]), advancing replayFloorPN to 6.
+	for i := 0; i < len(packets); i += 2 {
+		pkt := packets[i]
+		got, _ := h.deliver(pkt.wire, initialRemote)
+		if len(got) != 1 || got[0] != pkt.pn {
+			t.Fatalf("fresh odd pn=%d delivered %v, want [%d]", pkt.pn, got, pkt.pn)
+		}
+	}
+
+	wantFloor := uint64(evictedRanges * 2) // evicted [5,5] -> replayFloorPN = 6
+	h.sess.mu.Lock()
+	gotRanges := len(h.sess.ackRanges)
+	gotFloor := h.sess.replayFloorPN
+	h.sess.mu.Unlock()
+	if gotRanges != vquicMaxACKRanges {
+		t.Fatalf("len(ackRanges) = %d, want %d", gotRanges, vquicMaxACKRanges)
+	}
+	if gotFloor != wantFloor {
+		t.Fatalf("replayFloorPN = %d, want %d", gotFloor, wantFloor)
+	}
+
+	// Replaying evicted PNs and delivering old gaps below replayFloorPN must be rejected.
+	for idx := range evictedRanges*2 - 1 {
+		pkt := packets[idx]
+		if got, _ := h.deliver(pkt.wire, initialRemote); len(got) != 0 {
+			t.Fatalf("packet pn=%d below replayFloorPN=%d unexpectedly accepted: %v", pkt.pn, wantFloor, got)
+		}
+	}
+
+	// Fill all remaining even gaps >= replayFloorPN so all retained ranges coalesce into 1 range.
+	for i := int(wantFloor) - 1; i < len(packets); i += 2 {
+		pkt := packets[i]
+		got, _ := h.deliver(pkt.wire, initialRemote)
+		if len(got) != 1 || got[0] != pkt.pn {
+			t.Fatalf("gap even pn=%d delivered %v, want [%d]", pkt.pn, got, pkt.pn)
+		}
+	}
+
+	h.sess.mu.Lock()
+	mergedRanges := len(h.sess.ackRanges)
+	mergedFloor := h.sess.replayFloorPN
+	h.sess.mu.Unlock()
+	if mergedRanges != 1 {
+		t.Fatalf("after merging gaps len(ackRanges) = %d, want 1", mergedRanges)
+	}
+	if mergedFloor != wantFloor {
+		t.Fatalf("after merging gaps replayFloorPN = %d, want %d", mergedFloor, wantFloor)
+	}
+
+	// Even with ackRanges collapsed to 1, replaying evicted PNs or old gaps below replayFloorPN
+	// must remain permanently rejected.
+	for idx := range evictedRanges*2 - 1 {
+		pkt := packets[idx]
+		if got, _ := h.deliver(pkt.wire, initialRemote); len(got) != 0 {
+			t.Fatalf("after range merge, replayed pn=%d below replayFloorPN=%d unexpectedly accepted: %v", pkt.pn, wantFloor, got)
+		}
+	}
 }
