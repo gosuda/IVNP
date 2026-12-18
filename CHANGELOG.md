@@ -2,6 +2,14 @@
 
 This file records the observable changes of each `IVNP` release. The release workflow [`.github/workflows/release.yml`](.github/workflows/release.yml) publishes curated notes from `docs/releases/<tag>.md` when present and otherwise extracts the matching section from this file. A tag containing a hyphen (such as `v0.8.1-rc.1`) publishes a pre-release.
 
+## [v0.16.2] - 2026-12-18
+
+This patch release extends `SendTunnel` error preservation to `waitForRatchetReply` during concurrent `ReleaseSensitive()` teardown, normalizes `nil` contexts in `StreamingTunnelSender.SendTunnel` with deterministic `synctest` regression coverage (`gosuda/IVNP#141`, `46cbfb7`), and bumps the `cmd/ivnpd/webui` dev `vite` dependency from `6.4.5` to `6.4.6` (`gosuda/IVNP#140`).
+
+### Streaming Route Control Teardown & WebUI Dev Dependency
+- **Preserve `waitForRatchetReply` errors & normalize `nil` context (`controlplane/internal/router/{route_control.go,route_control_test.go}`)**: Removed the `s.preparationCtx.Err() != nil` rewrite to `dataplane.RouterErrDataPlaneConfig` immediately after `waitForRatchetReply` in `streamingHandshakeFeedback.SendTunnel` and `StreamingTunnelSender.SendTunnel`, switched the `StreamingTunnelSender.SendTunnel` loop check from `ctx.Err()` to `sendCtx.Err()`, normalized `ctx == nil` to `context.Background()`, and added `TestSendTunnelPreservesRatchetReplyErrorAndCancellationDuringRelease`.
+- **WebUI `vite` patch bump (`cmd/ivnpd/webui/{package.json,package-lock.json}`)**: Updated dev dependency `vite` from `6.4.5` to `6.4.6` (`gosuda/IVNP#140`), resolving the Dependabot security alert without changing embedded static assets.
+
 ## [v0.16.1] - 2026-12-18
 
 This patch release fixes an error-masking regression in `controlplane/internal/router/route_control.go` where concurrent `ReleaseSensitive()` or `Controller.Close()` replaced in-flight `SendTunnelOnRoute` transport errors and `context.Canceled` with `dataplane.RouterErrDataPlaneConfig` (`a8d0770`).
