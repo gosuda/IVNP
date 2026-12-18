@@ -445,6 +445,9 @@ func (d *LocalDestination) EncryptedLeaseSetBlinding(date time.Time, secret []by
 	if d.released {
 		return private, public, cryptography.ErrSensitiveReleased
 	}
+	if d.offline != nil {
+		return private, public, ErrEncryptedSigningKey
+	}
 	private, err = BlindEncryptedLeaseSetPrivate(d.signingType, d.signingPrivate, d.signingPublic, date, secret)
 	if err != nil {
 		return private, public, err
@@ -642,7 +645,14 @@ func importLocalDestination(src []byte, offline *offlineSigning) (*LocalDestinat
 	} else {
 		switch signingType {
 		case SigningEdDSASHA512Ed25519:
-			public = ed25519.PrivateKey(private).Public().(ed25519.PublicKey)
+			derived := ed25519.NewKeyFromSeed(private[:ed25519.SeedSize])
+			if !bytes.Equal(derived[ed25519.SeedSize:], private[ed25519.SeedSize:]) {
+				clear(derived)
+				clear(private)
+				return nil, ErrInvalidIdentity
+			}
+			public = append([]byte(nil), derived[ed25519.SeedSize:]...)
+			clear(derived)
 		case SigningRedDSASHA512Ed25519:
 			scalar, scalarErr := new(edwards25519.Scalar).SetCanonicalBytes(private)
 			if scalarErr != nil {

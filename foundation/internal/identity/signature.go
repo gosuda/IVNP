@@ -52,14 +52,33 @@ func VerifySignature(kind SigningKeyType, first, rest, message, signature []byte
 	case SigningRSASHA512_4096:
 		return verifyRSA(crypto.SHA512, first, rest, message, signature)
 	case SigningEdDSASHA512Ed25519:
-		return ed25519.Verify(ed25519.PublicKey(first), message, signature), nil
+		if len(rest) == 0 {
+			return ed25519.Verify(ed25519.PublicKey(first), message, signature), nil
+		}
+		var key [ed25519.PublicKeySize]byte
+		copy(key[:], first)
+		copy(key[len(first):], rest)
+		return ed25519.Verify(key[:], message, signature), nil
 	case SigningEdDSASHA512Ed25519ph:
 		digest := sha512.Sum512(message)
-		err := ed25519.VerifyWithOptions(ed25519.PublicKey(first), digest[:], signature, &ed25519.Options{Hash: crypto.SHA512})
+		if len(rest) == 0 {
+			err := ed25519.VerifyWithOptions(ed25519.PublicKey(first), digest[:], signature, &ed25519.Options{Hash: crypto.SHA512})
+			return err == nil, nil
+		}
+		var key [ed25519.PublicKeySize]byte
+		copy(key[:], first)
+		copy(key[len(first):], rest)
+		err := ed25519.VerifyWithOptions(key[:], digest[:], signature, &ed25519.Options{Hash: crypto.SHA512})
 		return err == nil, nil
 	case SigningRedDSASHA512Ed25519:
 		// RedDSA uses standard Ed25519 verification rules
-		return ed25519.Verify(ed25519.PublicKey(first), message, signature), nil
+		if len(rest) == 0 {
+			return ed25519.Verify(ed25519.PublicKey(first), message, signature), nil
+		}
+		var key [ed25519.PublicKeySize]byte
+		copy(key[:], first)
+		copy(key[len(first):], rest)
+		return ed25519.Verify(key[:], message, signature), nil
 	case SigningGOSTR3410_256, SigningGOSTR3410_512:
 		// The I2P specification reserves GOST R 34.10 (types 9 and 10) and Java
 		// I2P cannot verify them. Every caller verifies untrusted network data,
@@ -77,12 +96,11 @@ func VerifySignaturePrefixed(prefix byte, kind SigningKeyType, first, rest, mess
 	if !ok {
 		return false, ErrMalformedSignature
 	}
+	defer lease.Release()
 	joined, _ := lease.Bytes(len(message) + 1)
 	joined[0] = prefix
 	copy(joined[1:], message)
-	valid, err := VerifySignature(kind, first, rest, joined, signature)
-	lease.Release()
-	return valid, err
+	return VerifySignature(kind, first, rest, joined, signature)
 }
 
 // Verify verifies a signature against message using the identity's signing public key.
