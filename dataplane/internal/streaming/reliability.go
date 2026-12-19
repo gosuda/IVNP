@@ -52,6 +52,8 @@ func NewRTOEstimatorWithOptions(initial, minRTO time.Duration, wideMargin bool) 
 func (r *RTOEstimator) Observe(sample time.Duration) {
 	if sample <= 0 {
 		sample = time.Nanosecond
+	} else if sample > MaxRTO {
+		sample = MaxRTO
 	}
 	if !r.valid {
 		r.srtt = sample

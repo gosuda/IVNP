@@ -463,10 +463,10 @@ func NewTunnelNetwork(config TunnelNetworkConfig) (*TunnelNetwork, error) {
 	}
 	lifetime, cancel := context.WithCancel(context.Background())
 	deliveryWorkers := parallelism.Workers(sendQueue)
-	deliveryCapacity := max(1, (sendQueue+deliveryWorkers-1)/deliveryWorkers)
+	// All sends to one peer hash to one delivery shard; give every shard
+	// at least sendQueue depth so single-peer bursts do not drop on high-core hosts.
+	deliveryCapacity := sendQueue
 	if profile.SendQueue > 0 {
-		// All sends to one peer hash to one delivery shard; give dedicated
-		// shards enough depth for a full single-peer burst.
 		deliveryCapacity = max(sendQueue, 1024)
 	}
 	var routeFailureObserver RouteFailureObserver
@@ -1240,6 +1240,7 @@ func (n *TunnelNetwork) handleSynchronize(ctx context.Context, delivery Delivery
 		// and bundled a fresh LeaseSet). Rotate the silent route before
 		// replying so the next SYN-ACK resolves a live outbound circuit/lease.
 		existing.mu.Lock()
+		established := existing.remoteID != 0 && len(existing.coldState.synchronize) == 0
 		rotate := len(existing.coldState.synchronize) != 0 && existing.coldState.syncRetries >= 2
 		var rotator SilentRouteRotator
 		if rotate {
@@ -1251,6 +1252,9 @@ func (n *TunnelNetwork) handleSynchronize(ctx context.Context, delivery Delivery
 		} else if rotate && n.routeFailureObserver != nil {
 			n.routeFailureObserver.ReportRouteSilent(existing.peer)
 		}
+		if established {
+			return existing.sendDuplicateSynchronize(ctx)
+		}
 		return existing.sendSynchronize(ctx, false)
 	}
 	if peerFull {
@@ -1260,12 +1264,12 @@ func (n *TunnelNetwork) handleSynchronize(ctx context.Context, delivery Delivery
 		return ErrTunnelAddress
 	}
 	if n.handshakeObserver == nil {
-		return n.finishSynchronize(ctx, delivery, packet, key, listener, peer, peerMaxPayloadSize, nil)
+		return n.finishSynchronize(ctx, delivery, packet, key, nil, listener, peer, peerMaxPayloadSize, nil)
 	}
 	if delivery.InboundNetwork == "" {
 		if fast, ok := n.handshakeObserver.(FastHandshakeObserver); ok {
 			if feedback, ready := fast.TryPreparedHandshake(delivery.From); ready {
-				return n.finishSynchronize(ctx, delivery, packet, key, listener, peer, peerMaxPayloadSize, feedback)
+				return n.finishSynchronize(ctx, delivery, packet, key, nil, listener, peer, peerMaxPayloadSize, feedback)
 			}
 		}
 	}
@@ -1368,10 +1372,18 @@ func (n *TunnelNetwork) runInboundSYN(ctx context.Context, key inboundKey, prep 
 	if err != nil {
 		return
 	}
-	_ = n.finishSynchronize(ctx, delivery, packet, key, listener, peer, peerMaxPayloadSize, feedback)
+	if ctx.Err() != nil {
+		cancelHandshakeFeedback(feedback)
+		return
+	}
+	_ = n.finishSynchronize(ctx, delivery, packet, key, prep, listener, peer, peerMaxPayloadSize, feedback)
 }
 
-func (n *TunnelNetwork) finishSynchronize(ctx context.Context, delivery Delivery, packet Packet, key inboundKey, listener *tunnelListener, peer controlPeer, peerMaxPayloadSize int, feedback HandshakeFeedback) error {
+func (n *TunnelNetwork) finishSynchronize(ctx context.Context, delivery Delivery, packet Packet, key inboundKey, prep *inboundSYNPrep, listener *tunnelListener, peer controlPeer, peerMaxPayloadSize int, feedback HandshakeFeedback) error {
+	if err := ctx.Err(); err != nil {
+		cancelHandshakeFeedback(feedback)
+		return err
+	}
 	localID, err := n.allocateID()
 	if err != nil {
 		cancelHandshakeFeedback(feedback)
@@ -1393,7 +1405,7 @@ func (n *TunnelNetwork) finishSynchronize(ctx context.Context, delivery Delivery
 	}
 	connection.updatePeerMaxPayloadSizeLocked(peerMaxPayloadSize)
 	connection.mu.Unlock()
-	if err = n.registerInbound(key, connection); err != nil {
+	if err = n.registerInbound(ctx, key, prep, connection); err != nil {
 		connection.closeApplication()
 		connection.abort(false)
 		connection.drainReads()
@@ -1565,11 +1577,19 @@ func (n *TunnelNetwork) register(connection *tunnelConn) error {
 // +checklocksexclude:n.outboundMu
 // +checklocksexclude:connection.mu
 // +checklocksexclude:connection.readMu
-func (n *TunnelNetwork) registerInbound(key inboundKey, connection *tunnelConn) error {
+func (n *TunnelNetwork) registerInbound(ctx context.Context, key inboundKey, prep *inboundSYNPrep, connection *tunnelConn) error {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	if n.closed {
 		return net.ErrClosed
+	}
+	if prep != nil {
+		if n.synPending[key] != prep {
+			return context.Canceled
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 	}
 	if _, exists := n.byID[connection.localID]; exists {
 		return ErrTunnelPacket
@@ -1586,6 +1606,9 @@ func (n *TunnelNetwork) registerInbound(key inboundKey, connection *tunnelConn) 
 	connection.cold.inboundKey = &key
 	n.inboundPorts[connection.localPort]++
 	connection.cold.portReserved = true
+	if prep != nil {
+		n.releaseInboundSYNLocked(key, prep)
+	}
 	return nil
 }
 
@@ -3487,6 +3510,32 @@ func (c *tunnelConn) sendSynchronize(ctx context.Context, originator bool) error
 		c.mu.Unlock()
 	}
 	return err
+}
+
+// sendDuplicateSynchronize replies to a delayed duplicate SYN on an already
+// established inbound stream without re-arming SYN-ACK retransmissions or
+// aborting the live stream if the outbound queue is transiently full.
+func (c *tunnelConn) sendDuplicateSynchronize(_ context.Context) error {
+	c.mu.Lock()
+	packet := Packet{
+		SendStreamID:    c.remoteID,
+		ReceiveStreamID: c.localID,
+		Sequence:        0,
+		Flags:           FlagSynchronize | FlagSignatureIncluded | FlagFromIncluded | FlagMaxPacketSize,
+	}
+	c.mu.Unlock()
+	wire, err := c.network.signedControl(packet, controlOptions{includeFrom: true, includeMax: true})
+	if err != nil {
+		return err
+	}
+	wire, lease := leaseWire(wire)
+	return c.queueProtocolRequest(sendRequest{
+		connection: c,
+		wire:       wire,
+		lease:      lease,
+		ctx:        c.network.ctx,
+		expendable: true,
+	})
 }
 
 // +checklocks:c.mu
