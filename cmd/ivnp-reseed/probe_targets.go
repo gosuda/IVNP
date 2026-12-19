@@ -30,7 +30,7 @@ var nonPublicProbePrefixes = []netip.Prefix{
 // IPv6 forms of them.
 func isProbeableAddr(ip netip.Addr) bool {
 	ip = ip.Unmap()
-	if !ip.IsGlobalUnicast() || ip.IsPrivate() {
+	if ip.Zone() != "" || !ip.IsGlobalUnicast() || ip.IsPrivate() {
 		return false
 	}
 	for _, prefix := range nonPublicProbePrefixes {

@@ -203,11 +203,7 @@ func generatePrefixTarget(prefix byte, subBranch byte) foundation.Hash {
 	var target foundation.Hash
 	target[0] = prefix
 	_, _ = rand.Read(target[1:])
-	if subBranch != 0 {
-		target[1] |= subBranch
-	} else {
-		target[1] &^= 0x80
-	}
+	target[1] = (target[1] & 0x3f) | (subBranch & 0xC0)
 	return target
 }
 
