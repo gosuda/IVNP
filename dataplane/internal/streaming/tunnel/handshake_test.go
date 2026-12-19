@@ -1081,12 +1081,30 @@ func TestFastHandshakeObserverAdmitsBurstSYNsWithoutQueueDrop(t *testing.T) {
 			_ = conn.Close()
 		})
 	}
+	acceptedCh := make(chan struct{}, burst)
+	acceptErrCh := make(chan error, 1)
+	go func() {
+		for range burst {
+			conn, acceptErr := ln.Accept()
+			if acceptErr != nil {
+				acceptErrCh <- acceptErr
+				return
+			}
+			_ = conn.Close()
+			acceptedCh <- struct{}{}
+		}
+	}()
 	for i := range burst {
-		conn, acceptErr := ln.Accept()
-		if acceptErr != nil {
+		select {
+		case <-acceptedCh:
+		case dialErr := <-dialErrs:
+			_ = ln.Close()
+			wg.Wait()
+			t.Fatalf("burst DialStream failed before Accept[%d]: %v", i, dialErr)
+		case acceptErr := <-acceptErrCh:
+			wg.Wait()
 			t.Fatalf("Accept[%d]: %v", i, acceptErr)
 		}
-		_ = conn.Close()
 	}
 	wg.Wait()
 	close(dialErrs)
