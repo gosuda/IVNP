@@ -7,7 +7,6 @@ import (
 	"crypto/ed25519"
 	"crypto/rsa"
 	"encoding/binary"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -638,51 +637,36 @@ func TestPeerStorePersistenceSimDiskCrashAndTamperHomun(t *testing.T) {
 		seedA[0], seedB[0] = 1, 2
 		infoA, rawA := makeDeterministicRI(t.TB(), seedA, "f", "45.1.1.1", "12345", 2, now)
 		infoB, rawB := makeDeterministicRI(t.TB(), seedB, "f", "45.2.1.1", "12345", 2, now)
+
+		peersPath := filepath.Join(dir, "peers.json")
 		store.AddOrUpdate(infoA, rawA)
-		oldBytes, err := json.Marshal(store.Snapshot())
-		if err != nil {
-			t.Fatalf("marshal old: %v", err)
+		if err := store.SaveToFile(peersPath); err != nil {
+			t.Fatalf("SaveToFile (1 peer): %v", err)
 		}
-		store.AddOrUpdate(infoB, rawB)
-		store.RecordProbeResult(infoB.Hash(), true, 30*time.Millisecond)
-		newBytes, err := json.Marshal(store.Snapshot())
-		if err != nil {
-			t.Fatalf("marshal new: %v", err)
+		reloaded1 := NewPeerStoreForNetwork(2)
+		if err := reloaded1.LoadFromFile(peersPath); err != nil {
+			t.Fatalf("LoadFromFile (1 peer): %v", err)
+		}
+		if reloaded1.Len() != 1 {
+			t.Fatalf("LoadFromFile (1 peer) len=%d, want 1", reloaded1.Len())
 		}
 
-		// Model atomic persistence with sim.Disk CrashStates.
-		d := sim.NewDisk(sim.DiskConfig{SectorSize: 16})
-		_ = d.MkdirAll("/data", 0o700)
-		writeAtomicSim := func(name string, payload []byte) {
-			tmp := "/data/.tmp"
-			f, err := d.OpenFile(tmp, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
-			if err != nil {
-				t.Fatalf("sim open: %v", err)
-			}
-			_, _ = f.Write(payload)
-			_ = f.Sync()
-			_ = f.Close()
-			_ = d.Rename(tmp, "/data/"+name)
-			_ = d.SyncDir("/data")
+		store.AddOrUpdate(infoB, rawB)
+		store.RecordProbeResult(infoB.Hash(), true, 30*time.Millisecond)
+		if err := store.SaveToFile(peersPath); err != nil {
+			t.Fatalf("SaveToFile (2 peers): %v", err)
 		}
-		writeAtomicSim("peers.json", oldBytes)
-		writeAtomicSim("peers.json", newBytes)
-		for plan, img := range d.CrashStates(32) {
-			got, readErr := img.ReadFile("/data/peers.json")
-			if readErr != nil {
-				t.Fatalf("crash %s: missing peers.json: %v", plan, readErr)
-			}
-			p := filepath.Join(dir, "crash.json")
-			if err := os.WriteFile(p, got, 0o600); err != nil {
-				t.Fatalf("materialize crash: %v", err)
-			}
-			reloaded := NewPeerStoreForNetwork(2)
-			if err := reloaded.LoadFromFile(p); err != nil {
-				t.Fatalf("crash %s: LoadFromFile failed: %v", plan, err)
-			}
-			if reloaded.Len() != 1 && reloaded.Len() != 2 {
-				t.Fatalf("crash %s: unexpected peer count %d", plan, reloaded.Len())
-			}
+		reloaded2 := NewPeerStoreForNetwork(2)
+		if err := reloaded2.LoadFromFile(peersPath); err != nil {
+			t.Fatalf("LoadFromFile (2 peers): %v", err)
+		}
+		if reloaded2.Len() != 2 {
+			t.Fatalf("LoadFromFile (2 peers) len=%d, want 2", reloaded2.Len())
+		}
+
+		newBytes, err := os.ReadFile(peersPath)
+		if err != nil {
+			t.Fatalf("read saved peers.json: %v", err)
 		}
 
 		// Truncated JSON must always return an error cleanly.

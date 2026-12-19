@@ -229,13 +229,15 @@ func reconcileSingleExistingSlot(ctx context.Context, p *veil.SNIProfile, pr End
 	}
 
 	// Confirm PQ transitions first so a mixed-ECMP host (e.g. dns.quad9.net)
-	// does not prematurely strip FlagQUIC on an unconfirmed single PQ hit.
+	// does not prematurely strip or promote FlagQUIC on an unconfirmed probe.
 	pqUncertain := false
 	if p.SupportsServerPQ() != pr.TLSServerPQ {
 		pqUncertain = reconcileSlotPQFlag(ctx, p, pr, pr.TLSServerPQ, prober, res)
 	}
 	wantQUIC := pr.QUICSupported
-	if wantQUIC && !pqUncertain && p.SupportsServerPQ() && !quicSupportsPQOrOpaque(pr) {
+	if pqUncertain {
+		wantQUIC = p.SupportsQUIC()
+	} else if wantQUIC && p.SupportsServerPQ() && !quicSupportsPQOrOpaque(pr) {
 		wantQUIC = false
 		res.Warnings = append(res.Warnings, fmt.Sprintf("slot %d (%s): TCP negotiated PQ but QUIC returned %s; keeping TCP-only", p.SlotID, p.Host, pr.QUICStatus))
 	}

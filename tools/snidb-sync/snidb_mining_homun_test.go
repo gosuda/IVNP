@@ -69,9 +69,17 @@ func (s *scriptedProber) ProbeCrossSNI(_ context.Context, targetFallbackAddr, sn
 func TestReconcileMixedECMPPQToX25519PreservesQUICHomun(t *testing.T) {
 	homun.Check(t, func(t *homun.T) {
 		confirmIsMixed := t.Draw("confirm_mixed", gen.Bool())
+		hadQUIC := t.Draw("had_quic", gen.Bool())
+		allowPromotion := t.Draw("allow_promotion", gen.Bool())
 		quicStatus := t.Draw("quic_status", gen.OneOf("SH(X25519)", "NO_SH(0B)"))
 		t.CoverBool("confirm_mixed", 20, 20, confirmIsMixed)
+		t.CoverBool("had_quic", 20, 20, hadQUIC)
+		t.CoverBool("allow_promotion", 20, 20, allowPromotion)
 
+		flags := veil.SNIFlagTCP | veil.SNIFlagServerPQ
+		if hadQUIC {
+			flags |= veil.SNIFlagQUIC
+		}
 		base := []veil.SNIProfile{
 			{
 				SlotID:         0,
@@ -80,7 +88,7 @@ func TestReconcileMixedECMPPQToX25519PreservesQUICHomun(t *testing.T) {
 				FallbackAddr:   "pq-ecmp.example:443",
 				Class:          veil.SNIClassStandardsNet,
 				Provider:       veil.SNIProviderOSS,
-				Flags:          veil.SNIFlagTCP | veil.SNIFlagQUIC | veil.SNIFlagServerPQ,
+				Flags:          flags,
 				Cohort:         "pq-ecmp",
 				ALPN:           []string{"h2", "http/1.1"},
 				Weight:         14,
@@ -114,9 +122,10 @@ func TestReconcileMixedECMPPQToX25519PreservesQUICHomun(t *testing.T) {
 			endpointIdx: make(map[string]int),
 		}
 		res, err := Reconcile(t.Context(), base, prober, ReconcileOptions{
-			CurrentVersion: 3,
-			TargetVersion:  3,
-			Workers:        1,
+			CurrentVersion:     3,
+			TargetVersion:      4,
+			AllowQUICPromotion: allowPromotion,
+			Workers:            1,
 		})
 		if err != nil {
 			t.Fatalf("Reconcile: %v", err)
@@ -124,12 +133,12 @@ func TestReconcileMixedECMPPQToX25519PreservesQUICHomun(t *testing.T) {
 		if !res.Profiles[0].SupportsServerPQ() {
 			t.Fatalf("expected FlagServerPQ preserved when transition was unconfirmed")
 		}
-		if !res.Profiles[0].SupportsQUIC() {
-			t.FailureID("snidb:mixed_ecmp_strips_flag_quic")
-			t.Fatalf("unconfirmed PQ->X25519 probe stripped FlagQUIC (confirmMixed=%t, quicStatus=%s, changes=%+v, warnings=%v)",
-				confirmIsMixed, quicStatus, res.Changes, res.Warnings)
+		if res.Profiles[0].SupportsQUIC() != hadQUIC {
+			t.FailureID("snidb:mixed_ecmp_mutates_flag_quic")
+			t.Fatalf("unconfirmed PQ->X25519 probe changed FlagQUIC from %t to %t (confirmMixed=%t, allowPromotion=%t, quicStatus=%s, changes=%+v, warnings=%v)",
+				hadQUIC, res.Profiles[0].SupportsQUIC(), confirmIsMixed, allowPromotion, quicStatus, res.Changes, res.Warnings)
 		}
-	}, homun.WithChecks(40), homun.WithStrictCoverage())
+	}, homun.WithChecks(60), homun.WithStrictCoverage())
 }
 
 func drawSlotAndProbe(t *homun.T, idx int, allClasses, allProviders []string) (veil.SNIProfile, EndpointProbe) {

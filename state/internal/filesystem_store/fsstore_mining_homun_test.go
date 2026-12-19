@@ -335,11 +335,30 @@ func TestPermissionsSymlinkAndLockInvariantsHomun(t *testing.T) {
 	}, homun.WithChecks(80), homun.WithSwarm(), homun.WithStrictCoverage())
 }
 
-// TestWriteAtomicCrashModelWithSimDisk exhaustively checks the exact POSIX
-// atomic replacement sequence executed by WriteAtomic (CreatePrivate -> Chmod ->
-// Write -> Sync -> Close -> Rename -> SyncDir) across sim.Disk CrashStates and
-// ArmPowerLoss cut points. (homun test -inject=os cannot instrument
-// secure_unix.go directly because syscall.Flock calls (*os.File).Fd().)
+type simDiskAtomicFS struct {
+	disk *sim.Disk
+}
+
+func (s simDiskAtomicFS) CreatePrivate(path string) (atomicTempFile, error) {
+	return s.disk.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+}
+
+func (s simDiskAtomicFS) Remove(path string) error {
+	return s.disk.Remove(path)
+}
+
+func (s simDiskAtomicFS) Rename(from, to string) error {
+	return s.disk.Rename(from, to)
+}
+
+func (s simDiskAtomicFS) SyncDir(dir string) error {
+	return s.disk.SyncDir(dir)
+}
+
+// TestWriteAtomicCrashModelWithSimDisk routes the production writeAtomicWithFS
+// implementation directly through sim.Disk and checks both post-commit
+// durability (every CrashStates image after WriteAtomic returns nil must hold
+// newData) and intra-operation power-loss atomicity (ArmPowerLoss).
 func TestWriteAtomicCrashModelWithSimDisk(t *testing.T) {
 	homun.Check(t, func(t *homun.T) {
 		oldData := t.Draw("old", gen.Bytes(1, 256))
@@ -347,39 +366,7 @@ func TestWriteAtomicCrashModelWithSimDisk(t *testing.T) {
 		hasOld := t.Draw("has_old", gen.Bool())
 		t.CoverBool("has_old", 20, 20, hasOld)
 
-		// Run the WriteAtomic protocol on a fresh sim.Disk and verify every crash state.
-		runSequence := func(d *sim.Disk) error {
-			tmpPath := "/state/.ivnp-tmp"
-			dstPath := "/state/router.state"
-			f, err := d.OpenFile(tmpPath, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
-			if err != nil {
-				return err
-			}
-			if err := f.Chmod(0o600); err != nil {
-				_ = f.Close()
-				_ = d.Remove(tmpPath)
-				return err
-			}
-			if _, err := f.Write(newData); err != nil {
-				_ = f.Close()
-				_ = d.Remove(tmpPath)
-				return err
-			}
-			if err := f.Sync(); err != nil {
-				_ = f.Close()
-				_ = d.Remove(tmpPath)
-				return err
-			}
-			if err := f.Close(); err != nil {
-				_ = d.Remove(tmpPath)
-				return err
-			}
-			if err := d.Rename(tmpPath, dstPath); err != nil {
-				_ = d.Remove(tmpPath)
-				return err
-			}
-			return d.SyncDir("/state")
-		}
+		const dstPath = "/state/router.state"
 
 		setupDisk := func() *sim.Disk {
 			d := sim.NewDisk(sim.DiskConfig{SectorSize: 16})
@@ -387,28 +374,27 @@ func TestWriteAtomicCrashModelWithSimDisk(t *testing.T) {
 				t.Fatalf("MkdirAll: %v", err)
 			}
 			if hasOld {
-				f, err := d.OpenFile("/state/router.state", os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
-				if err != nil {
-					t.Fatalf("seed open: %v", err)
+				if err := writeAtomicWithFS(simDiskAtomicFS{disk: d}, dstPath, oldData, 0o600, -1); err != nil {
+					t.Fatalf("seed writeAtomicWithFS: %v", err)
 				}
-				if _, err := f.Write(oldData); err != nil {
-					t.Fatalf("seed write: %v", err)
-				}
-				if err := f.Sync(); err != nil {
-					t.Fatalf("seed sync: %v", err)
-				}
-				if err := f.Close(); err != nil {
-					t.Fatalf("seed close: %v", err)
-				}
-			}
-			if err := d.SyncDir("/state"); err != nil {
+			} else if err := d.SyncDir("/state"); err != nil {
 				t.Fatalf("seed SyncDir: %v", err)
 			}
 			return d
 		}
 
-		checkImage := func(img *sim.Disk, label string) {
-			got, err := img.ReadFile("/state/router.state")
+		checkDurableNew := func(img *sim.Disk, label string) {
+			got, err := img.ReadFile(dstPath)
+			if err != nil {
+				t.Fatalf("%s: committed file unreadable after crash: %v", label, err)
+			}
+			if !bytes.Equal(got, newData) {
+				t.Fatalf("%s: committed file lost or torn after crash (got %d bytes, want %d)", label, len(got), len(newData))
+			}
+		}
+
+		checkAtomic := func(img *sim.Disk, label string) {
+			got, err := img.ReadFile(dstPath)
 			if errors.Is(err, os.ErrNotExist) {
 				if hasOld {
 					t.Fatalf("%s: previously synced file vanished", label)
@@ -423,26 +409,27 @@ func TestWriteAtomicCrashModelWithSimDisk(t *testing.T) {
 			}
 		}
 
-		// 1. Bounded-exhaustive CrashStates after the full sequence completes.
+		// 1. Post-commit durability: once writeAtomicWithFS returns nil,
+		// every crash image must preserve newData (catches missing file.Sync or SyncDir).
 		d := setupDisk()
-		if err := runSequence(d); err != nil {
-			t.Fatalf("runSequence: %v", err)
+		if err := writeAtomicWithFS(simDiskAtomicFS{disk: d}, dstPath, newData, 0o600, -1); err != nil {
+			t.Fatalf("writeAtomicWithFS: %v", err)
 		}
-		checkImage(d, "post-commit")
+		checkDurableNew(d, "post-commit")
 		for plan, img := range d.CrashStates(64) {
-			checkImage(img, plan.String())
+			checkDurableNew(img, plan.String())
 		}
 
 		// 2. Intra-operation ArmPowerLoss at every mutating op offset.
 		after := t.Draw("arm_after", gen.IntRange(0, 6))
 		d2 := setupDisk()
 		d2.ArmPowerLoss(after, sim.CrashPlan{})
-		err := runSequence(d2)
+		err := writeAtomicWithFS(simDiskAtomicFS{disk: d2}, dstPath, newData, 0o600, -1)
 		d2.Reboot()
 		if err == nil {
-			checkImage(d2, "completed-before-powerloss")
+			checkDurableNew(d2, "completed-before-powerloss")
 		} else {
-			checkImage(d2, "after-powerloss")
+			checkAtomic(d2, "after-powerloss")
 		}
 	}, homun.WithChecks(60), homun.WithStrictCoverage())
 }

@@ -264,21 +264,20 @@ func InspectSU3Archive(su3Data []byte) (peerCount int, floodfillCount int, err e
 			continue
 		}
 		inspected++
-		if inspected > maxInspectEntries {
+		if inspected > maxInspectEntries || totalBytes >= maxInspectTotalBytes {
 			break
 		}
+		remaining := maxInspectTotalBytes - totalBytes
+		entryLimit := min(int64(maxDedicatedSeedFileBytes)+1, remaining+1)
 		rc, openErr := f.Open()
 		if openErr != nil {
 			continue
 		}
-		raw, readErr := io.ReadAll(io.LimitReader(rc, maxDedicatedSeedFileBytes+1))
+		raw, readErr := io.ReadAll(io.LimitReader(rc, entryLimit))
 		_ = rc.Close()
-		if readErr != nil || len(raw) == 0 || len(raw) > maxDedicatedSeedFileBytes {
-			continue
-		}
 		totalBytes += int64(len(raw))
-		if totalBytes > maxInspectTotalBytes {
-			break
+		if readErr != nil || len(raw) == 0 || len(raw) > maxDedicatedSeedFileBytes || totalBytes > maxInspectTotalBytes {
+			continue
 		}
 		info, parseErr := foundation.NetworkDatabaseParseRouterInfo(raw)
 		if parseErr != nil {
