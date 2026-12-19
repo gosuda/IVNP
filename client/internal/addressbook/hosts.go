@@ -154,7 +154,11 @@ func hasInvalidSlowName(name string) bool {
 }
 
 func normalizeNameSlowInto(value string, dst *[maxNameLen]byte) (int, bool, error) {
-	name := strings.ToLower(strings.TrimSpace(value))
+	trimmed := strings.TrimSpace(value)
+	if hasNonASCIIString(trimmed) {
+		return 0, false, ErrName
+	}
+	name := strings.ToLower(trimmed)
 	if strings.HasSuffix(name, ".i2p.alt") {
 		name = strings.TrimSuffix(name, ".alt")
 	}
@@ -365,6 +369,12 @@ func validB32Character(c byte) bool {
 	return (c >= 'a' && c <= 'z') || (c >= '2' && c <= '7')
 }
 
+// validB32FinalCharacter reports whether the 52nd base32 character of a 32-byte
+// SHA-256 hash has zero trailing padding bits (RFC 4648 values 0='a' or 16='q').
+func validB32FinalCharacter(c byte) bool {
+	return c == 'a' || c == 'q'
+}
+
 func canonicalB32(trimmed string) (string, bool) {
 	if len(trimmed) != b32HostLen {
 		return "", false
@@ -383,6 +393,13 @@ func canonicalB32(trimmed string) (string, bool) {
 			hasUpper = true
 			continue
 		}
+		return "", false
+	}
+	last := trimmed[51]
+	if last >= 'A' && last <= 'Z' {
+		last += 'a' - 'A'
+	}
+	if !validB32FinalCharacter(last) {
 		return "", false
 	}
 	if !hasUpper {
@@ -416,6 +433,9 @@ func canonicalB32Bytes(trimmed []byte, dst *[b32HostLen]byte) (int, bool) {
 			return 0, false
 		}
 		dst[i] = c
+	}
+	if !validB32FinalCharacter(dst[51]) {
+		return 0, false
 	}
 	copy(dst[52:], ".b32.i2p")
 	return b32HostLen, true
