@@ -437,13 +437,31 @@ func (i *Initiator) BuildSessionConfirmedFragments(staticPrivate, payload []byte
 		return nil, ErrPacketLength
 	}
 	count := (ciphertextLen + maxFragment - 1) / maxFragment
-	if count < 1 || count > 15 {
+	if count < 1 || count > 15 || count*24 > ciphertextLen {
 		return nil, ErrPacketLength
 	}
-	firstFragment := min(ciphertextLen, maxFragment)
-	lastFragment := ciphertextLen - (count-1)*maxFragment
-	if count > 1 && lastFragment < 24 {
-		firstFragment -= 24 - lastFragment
+	var fragSizes [15]int
+	remaining := ciphertextLen
+	for index := range count {
+		n := min(remaining, maxFragment)
+		fragSizes[index] = n
+		remaining -= n
+	}
+	if count > 1 && fragSizes[count-1] < 24 {
+		deficit := 24 - fragSizes[count-1]
+		for index := count - 2; index >= 0 && deficit > 0; index-- {
+			spare := fragSizes[index] - 24
+			if spare <= 0 {
+				continue
+			}
+			take := min(spare, deficit)
+			fragSizes[index] -= take
+			fragSizes[count-1] += take
+			deficit -= take
+		}
+		if deficit > 0 {
+			return nil, ErrPacketLength
+		}
 	}
 	static, err := ecdh.X25519().NewPrivateKey(staticPrivate)
 	if err != nil {
@@ -473,16 +491,7 @@ func (i *Initiator) BuildSessionConfirmedFragments(staticPrivate, payload []byte
 	packets := make([][]byte, 0, count)
 	offset := 0
 	for index := range count {
-		n := maxFragment
-		if index == 0 {
-			n = firstFragment
-		}
-		if n > len(ciphertext)-offset {
-			n = len(ciphertext) - offset
-		}
-		if n < 24 {
-			return nil, ErrPacketLength
-		}
+		n := fragSizes[index]
 		header.Fragment = uint8(index<<4 | count)
 		packet := make([]byte, ShortHeaderLen+n)
 		if err = header.MarshalTo(packet[:ShortHeaderLen]); err != nil {

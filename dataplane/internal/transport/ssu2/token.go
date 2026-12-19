@@ -168,7 +168,7 @@ func parseOutOfSession(packet, introKey []byte, expected PacketType, networkID u
 	header, err := ParseLongHeader(packet[:LongHeaderLen], networkID)
 	parseOutOfSessionRejected := err != nil || (expected != 0 && header.Type != expected) || header.DestinationID == 0
 	if !parseOutOfSessionRejected {
-		parseOutOfSessionRejected = header.SourceID == 0
+		parseOutOfSessionRejected = header.SourceID == 0 || SameConnectionID(header.DestinationID, header.SourceID)
 	}
 	if parseOutOfSessionRejected {
 		return LongHeader{}, nil, ErrHandshake

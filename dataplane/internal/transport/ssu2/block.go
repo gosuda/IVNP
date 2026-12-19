@@ -98,7 +98,7 @@ func validateBlock(block Block) error {
 			return ErrPacketLength
 		}
 	case BlockFollowOnFragment:
-		if len(block.Data) <= 5 || block.Data[0]>>1 == 0 {
+		if len(block.Data) <= 5 || block.Data[0]&0x80 != 0 || (block.Data[0]>>1)&0x3f == 0 {
 			return ErrPacketLength
 		}
 	case BlockTermination:

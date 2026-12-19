@@ -79,10 +79,12 @@ func (g *Gateway) Encode(tunnelID uint32, blocks []Block, dst *packet.Buffer) er
 	// Include the checksum gap in one entropy read for custom/DST readers, then overwrite it below.
 	if g != nil && g.padding != nil {
 		if _, err := io.ReadFull(g.padding, prefix); err != nil {
+			dst.RollbackAppend(foundation.I2NPTunnelDataMessageLen)
 			return err
 		}
 		normalizeNonZero(padding)
 	} else if err := fillGatewayFrame(prefix); err != nil {
+		dst.RollbackAppend(foundation.I2NPTunnelDataMessageLen)
 		return err
 	}
 	blocksStart := tunnelIVLen + tunnelChecksumLen + len(padding) + 1
@@ -109,11 +111,11 @@ func (g *Gateway) Fragment(tunnelID uint32, block Block, dst []*packet.Buffer) (
 		return 0, ErrGatewayBlock
 	}
 
-	firstHeader, err := firstBlockLen(block, true)
+	singleHeader, err := firstBlockLen(block, false)
 	if err != nil {
 		return 0, err
 	}
-	if len(block.Data) <= maxBlockBytes-firstHeader {
+	if len(block.Data) <= maxBlockBytes-singleHeader {
 		block.Last = true
 		if len(dst) == 0 {
 			return 0, ErrGatewayOutput
@@ -121,6 +123,10 @@ func (g *Gateway) Fragment(tunnelID uint32, block Block, dst []*packet.Buffer) (
 		return 1, g.Encode(tunnelID, []Block{block}, dst[0])
 	}
 
+	firstHeader, err := firstBlockLen(block, true)
+	if err != nil {
+		return 0, err
+	}
 	firstData := maxBlockBytes - firstHeader
 	needed := 1 + (len(block.Data)-firstData+maxBlockBytes-7-1)/(maxBlockBytes-7)
 	if needed > 64 || len(dst) < needed {

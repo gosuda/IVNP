@@ -92,6 +92,16 @@ func (b *Buffer) Append(n int) ([]byte, bool) {
 	return b.data[start:b.end], true
 }
 
+// RollbackAppend rewinds the payload end cursor by n bytes and zeroes the rolled-back tail.
+func (b *Buffer) RollbackAppend(n int) bool {
+	if !b.live() || n < 0 || n > int(b.end-max(b.start, b.reserved)) {
+		return false
+	}
+	clear(b.data[b.end-int32(n) : b.end])
+	b.end -= int32(n)
+	return true
+}
+
 // Consume advances the read cursor by n bytes and returns the consumed slice.
 func (b *Buffer) Consume(n int) ([]byte, bool) {
 	if !b.live() || n < 0 || n > int(b.end-b.start) {

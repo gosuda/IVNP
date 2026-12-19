@@ -232,7 +232,13 @@ func (l *transitRateLimiter) allow(nowMillis uint64, cost int64) bool {
 	}
 	need := float64(cost)
 	if l.tokens < need {
-		return false
+		// Prevent permanent starvation of a single valid multi-fragment participating
+		// IBGW message whose total frame cost exceeds the bucket burst ceiling: when the
+		// bucket is completely full (idle router), admit the message once and carry the
+		// exact token debt so subsequent frames wait until repaid at ratePerMs.
+		if need <= l.burst || l.tokens < l.burst {
+			return false
+		}
 	}
 	l.tokens -= need
 	return true
@@ -753,12 +759,16 @@ func (r *Runtime) sendBlockPinned(ctx context.Context, circuitID uint32, hot *ou
 		return ErrTunnelSender
 	}
 
-	firstHeader, err := firstBlockLen(block, true)
+	singleHeader, err := firstBlockLen(block, false)
 	if err != nil {
 		return err
 	}
 	count := 1
-	if len(block.Data) > maxBlockBytes-firstHeader {
+	if len(block.Data) > maxBlockBytes-singleHeader {
+		firstHeader, err := firstBlockLen(block, true)
+		if err != nil {
+			return err
+		}
 		firstData := maxBlockBytes - firstHeader
 		count += (len(block.Data) - firstData + maxBlockBytes - 8) / (maxBlockBytes - 7)
 	}

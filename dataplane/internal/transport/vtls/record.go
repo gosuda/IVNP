@@ -138,13 +138,13 @@ func (c *TrafficCipher) SealRecord(dst []byte, innerType uint8, plaintext []byte
 	if c == nil || c.aead == nil {
 		return nil, ErrClosed
 	}
-	if c.seq == math.MaxUint64 {
+	if c.seq == math.MaxUint64 || innerType == 0 {
+		return nil, ErrRecord
+	}
+	if padLen < 0 || padLen > maxRecordPlaintext-1 || len(plaintext) > maxRecordPlaintext-1-padLen {
 		return nil, ErrRecord
 	}
 	innerLen := len(plaintext) + 1 + padLen
-	if padLen < 0 || innerLen > maxRecordPlaintext {
-		return nil, ErrRecord
-	}
 	cipherLen := innerLen + aeadTagLen
 	need := tlsRecordHeaderLen + cipherLen
 	start := len(dst)
@@ -183,13 +183,13 @@ func (c *TrafficCipher) SealRecordInPlace(buf []byte, plainLen int, innerType ui
 	if c == nil || c.aead == nil {
 		return nil, ErrClosed
 	}
-	if c.seq == math.MaxUint64 {
+	if c.seq == math.MaxUint64 || innerType == 0 {
+		return nil, ErrRecord
+	}
+	if plainLen < 0 || plainLen > maxRecordPlaintext-1 {
 		return nil, ErrRecord
 	}
 	innerLen := plainLen + 1
-	if plainLen < 0 || innerLen > maxRecordPlaintext {
-		return nil, ErrRecord
-	}
 	cipherLen := innerLen + aeadTagLen
 	total := tlsRecordHeaderLen + cipherLen
 	if cap(buf) < total {
@@ -221,11 +221,20 @@ func (c *TrafficCipher) OpenRecord(header [tlsRecordHeaderLen]byte, ciphertext [
 	if header[0] != veil.TLSRecordApplicationData || len(ciphertext) < aeadTagLen+1 || len(ciphertext) > maxRecordCiphertext {
 		return 0, nil, ErrRecord
 	}
-	nonce, err := c.fillNextNonce()
-	if err != nil {
-		return 0, nil, err
+	if c.seq == math.MaxUint64 {
+		return 0, nil, ErrRecord
 	}
-	opened, err := c.aead.Open(ciphertext[:0], nonce, ciphertext, header[:])
+	copy(c.nonce[:], c.iv[:])
+	seq := c.seq
+	c.nonce[4] ^= byte(seq >> 56)
+	c.nonce[5] ^= byte(seq >> 48)
+	c.nonce[6] ^= byte(seq >> 40)
+	c.nonce[7] ^= byte(seq >> 32)
+	c.nonce[8] ^= byte(seq >> 24)
+	c.nonce[9] ^= byte(seq >> 16)
+	c.nonce[10] ^= byte(seq >> 8)
+	c.nonce[11] ^= byte(seq)
+	opened, err := c.aead.Open(ciphertext[:0], c.nonce[:], ciphertext, header[:])
 	if err != nil {
 		return 0, nil, ErrRecord
 	}
@@ -236,6 +245,7 @@ func (c *TrafficCipher) OpenRecord(header [tlsRecordHeaderLen]byte, ciphertext [
 	if end < 0 {
 		return 0, nil, ErrRecord
 	}
+	c.seq++
 	return opened[end], opened[:end], nil
 }
 

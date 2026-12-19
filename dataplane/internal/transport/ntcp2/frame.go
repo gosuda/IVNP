@@ -160,7 +160,8 @@ func (d *Direction) OpenTo(dst, input []byte) ([]byte, error) {
 	if len(input) < FrameLengthLen {
 		return nil, wire.ErrShortBuffer
 	}
-	frameLen := int(binary.BigEndian.Uint16(input[:FrameLengthLen]) ^ d.sip.nextMask())
+	nextIV := sipHash24(d.sip.k0, d.sip.k1, d.sip.iv)
+	frameLen := int(binary.BigEndian.Uint16(input[:FrameLengthLen]) ^ uint16(nextIV))
 	if frameLen < MinEncryptedFrame || frameLen > MaxEncryptedFrame {
 		return nil, ErrFrameLength
 	}
@@ -175,6 +176,7 @@ func (d *Direction) OpenTo(dst, input []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	d.sip.iv = nextIV
 	d.nonce++
 	return plain, nil
 }

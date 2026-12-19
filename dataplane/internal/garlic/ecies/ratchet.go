@@ -703,8 +703,18 @@ func (m *RatchetManager) RetainNewSession(candidate *NewSessionCandidate, peer f
 	return true, nil
 }
 
+func sessionLive(current *session, now uint64) bool {
+	if current == nil || current.terminated || current.expires < now {
+		return false
+	}
+	if current.inbound == nil || current.outbound == nil {
+		return false
+	}
+	return current.inbound.expires >= now && current.outbound.expires >= now
+}
+
 func recentSession(current *session, now uint64) bool {
-	if current == nil || now < current.created {
+	if !sessionLive(current, now) || now < current.created {
 		return false
 	}
 	maxAge := uint64(unconfirmedNewSessionBurstAge)
@@ -1368,14 +1378,14 @@ func (m *RatchetManager) finishReceiveReply(dst, packet []byte, pending pendingI
 		return RatchetResult{TagMatched: true}, ErrRatchetClosed
 	}
 	m.releaseInFlightLocked()
-	// Simultaneous New Session glare: if a responder session for pending.peer
-	// was committed after we sent this New Session, both sides would otherwise
-	// overwrite their responder session with their own initiator session and
-	// diverge onto disjoint tag sets. Keep an already-confirmed responder
-	// session, or deterministically let the lexicographically smaller local
-	// destination hash win with its initiator session.
-	if old := m.sessions[pending.peer]; old != nil && !old.terminated && old.expires >= now && !old.initiator && old.seq > pending.seq {
-		if old.confirmed || bytes.Compare(m.owner[:], pending.peer[:]) > 0 {
+	// Simultaneous New Session glare & out-of-order NSR protection:
+	// - If a newer initiator session (old.initiator && old.seq > pending.seq) is already
+	//   installed, keep it so a delayed stale NSR never downgrades an active initiator session.
+	// - If a responder session for pending.peer was committed after we sent this New Session,
+	//   keep an already-confirmed responder session or deterministically let the
+	//   lexicographically smaller local destination hash win with its initiator session.
+	if old := m.sessions[pending.peer]; sessionLive(old, now) && old.seq > pending.seq {
+		if old.initiator || old.confirmed || bytes.Compare(m.owner[:], pending.peer[:]) > 0 {
 			m.adoptGlareInboundLocked(old, s, now)
 			releaseSession(s)
 			m.newSessionReplies++
@@ -1385,6 +1395,7 @@ func (m *RatchetManager) finishReceiveReply(dst, packet []byte, pending pendingI
 			return RatchetResult{Payload: payload, Peer: pending.peer, NewSession: true, TagMatched: true}, nil
 		}
 	}
+	s.seq = pending.seq
 	if err = m.installSessionLocked(s, now); err != nil {
 		clear(payload)
 		releaseSession(s)
@@ -1708,7 +1719,11 @@ func (m *RatchetManager) finishReceiveExisting(dst, packet []byte, key *[32]byte
 
 func parseExistingBlocks(setWireID, n uint16, plain []byte, acksBuf, ackReqBuf []ACK) (parsedExisting, error) {
 	var out parsedExisting
+	seenPadding := false
 	for off := 0; off < len(plain); {
+		if seenPadding {
+			return parsedExisting{}, ErrRatchet
+		}
 		if len(plain)-off < ratchetBlockHeader {
 			return parsedExisting{}, ErrRatchet
 		}
@@ -1764,7 +1779,10 @@ func parseExistingBlocks(setWireID, n uint16, plain []byte, acksBuf, ackReqBuf [
 			} else {
 				out.extraNextKeys = append(out.extraNextKeys, nk)
 			}
-		case ratchetDateTime, ratchetPrevious, ratchetGarlicClove, ratchetPadding:
+		case ratchetPadding:
+			// Padding MUST be the final block in an Existing Session payload.
+			seenPadding = true
+		case ratchetDateTime, ratchetPrevious, ratchetGarlicClove:
 			// The payload is delivered intact to the garlic router. DateTime and
 			// PN are retained for callers that need their protocol semantics.
 		default:
