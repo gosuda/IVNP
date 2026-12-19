@@ -278,6 +278,9 @@ func (c *Client) exchangeLocked(ctx context.Context, opcode byte, request []byte
 				}
 				return zero, time.Time{}, netip.Addr{}, err
 			}
+			if isOtherNATPMPResponse(response[:n], opcode) {
+				continue
+			}
 			if n != responseLength {
 				return zero, time.Time{}, netip.Addr{}, fmt.Errorf("%w: received %d bytes, want %d", ErrMalformedResponse, n, responseLength)
 			}
@@ -300,6 +303,24 @@ func (c *Client) exchangeLocked(ctx context.Context, opcode byte, request []byte
 				retry = 64 * time.Second
 			}
 		}
+	}
+}
+
+func isOtherNATPMPResponse(pkt []byte, expectedOpcode byte) bool {
+	if len(pkt) < 2 || pkt[0] != protocolVersion {
+		return false
+	}
+	gotOpcode := pkt[1]
+	if gotOpcode == expectedOpcode|responseBit {
+		return false
+	}
+	switch gotOpcode {
+	case publicAddressOpcode | responseBit:
+		return len(pkt) == 12
+	case udpMappingOpcode | responseBit, tcpMappingOpcode | responseBit:
+		return len(pkt) == 16
+	default:
+		return false
 	}
 }
 
