@@ -485,26 +485,29 @@ func (l *LocalRouterInfo) UpdateTransportEndpointsAndPublish(ctx context.Context
 	if err != nil {
 		return false, err
 	}
+	if err = ctx.Err(); err != nil {
+		return false, err
+	}
 	now := uint64(l.clock.Now().UnixMilli())
 	info, err := l.info.ReplaceContactsAndPublish(contacts, now)
 	if err != nil {
 		return false, err
 	}
+	if l.database != nil {
+		if err = l.database.AdmitRouterInfo(info, false, now); err != nil {
+			if prevContacts, prevErr := l.contactsLocked(l.addresses, l.reachability); prevErr == nil {
+				_, _ = l.info.ReplaceContactsAndPublish(prevContacts, now)
+			}
+			return false, err
+		}
+	}
 	l.addresses = addresses
 	l.reachability = nextReachability
-	if err = ctx.Err(); err != nil {
-		return false, err
-	}
 	if l.metrics != nil {
 		if l.reachability == ReachabilityReachable {
 			l.metrics.SetRouterReachable(1)
 		} else {
 			l.metrics.SetRouterReachable(0)
-		}
-	}
-	if l.database != nil {
-		if err = l.database.AdmitRouterInfo(info, false, now); err != nil {
-			return false, err
 		}
 	}
 	return true, nil

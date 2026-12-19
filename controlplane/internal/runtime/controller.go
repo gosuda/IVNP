@@ -3363,10 +3363,10 @@ func (d *Controller) UpdateAdvertisedAddrs(ctx context.Context, addrs []dataplan
 	if natPub != nil {
 		changed, err = natPub.SetEndpointOverrides(ctx, updates)
 	} else {
-		if d.explicitEndpoint != nil {
+		changed, err = localInfo.UpdateTransportEndpointsAndPublish(ctx, updates)
+		if err == nil && d.explicitEndpoint != nil {
 			d.explicitEndpoint.Store(true)
 		}
-		changed, err = localInfo.UpdateTransportEndpointsAndPublish(ctx, updates)
 	}
 	if err != nil {
 		return err
