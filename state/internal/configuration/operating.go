@@ -411,7 +411,7 @@ func LoadOperating(path string) (Operating, error) {
 }
 
 func operatingHasBearerCredentials(operating Operating) bool {
-	return operating.Control.BearerToken != "" || operating.HTTPProxy.BearerToken != "" || operating.SOCKS5.BearerToken != "" || operating.Metrics.BearerToken != ""
+	return operating.Control.BearerToken != "" || operating.HTTPProxy.BearerToken != "" || operating.SOCKS5.BearerToken != "" || operating.Metrics.BearerToken != "" || operating.SAM.BearerToken != ""
 }
 
 // ParseOperating parses configuration text rooted at the specified file path.
@@ -1389,10 +1389,6 @@ func parseConfigSNIClasses(raw string) (uint16, error) {
 	if trimmed == "" {
 		return 0, nil
 	}
-	if strings.HasPrefix(strings.ToLower(trimmed), "0x") {
-		v, err := strconv.ParseUint(trimmed[2:], 16, 16)
-		return uint16(v), err
-	}
 	var mask uint16
 	for part := range strings.SplitSeq(trimmed, ",") {
 		token := strings.ToLower(strings.TrimSpace(part))
@@ -1423,7 +1419,10 @@ func parseConfigSNIClasses(raw string) (uint16, error) {
 		case "all":
 			mask |= (1 << 9) - 1
 		default:
-			v, err := strconv.ParseUint(strings.TrimPrefix(token, "0x"), 16, 16)
+			if !strings.HasPrefix(token, "0x") {
+				return 0, errInvalidInteger
+			}
+			v, err := strconv.ParseUint(token[2:], 16, 16)
 			if err != nil {
 				return 0, errInvalidInteger
 			}
@@ -1437,10 +1436,6 @@ func parseConfigSNIProviders(raw string) (uint16, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return 0, nil
-	}
-	if strings.HasPrefix(strings.ToLower(trimmed), "0x") {
-		v, err := strconv.ParseUint(trimmed[2:], 16, 16)
-		return uint16(v), err
 	}
 	var mask uint16
 	for part := range strings.SplitSeq(trimmed, ",") {
@@ -1464,7 +1459,10 @@ func parseConfigSNIProviders(raw string) (uint16, error) {
 		case "oss":
 			mask |= 1 << 6
 		default:
-			v, err := strconv.ParseUint(strings.TrimPrefix(token, "0x"), 16, 16)
+			if !strings.HasPrefix(token, "0x") {
+				return 0, errInvalidInteger
+			}
+			v, err := strconv.ParseUint(token[2:], 16, 16)
 			if err != nil {
 				return 0, errInvalidInteger
 			}
@@ -1488,7 +1486,7 @@ func applyNAT(nat *NAT, values map[entryKey]string) error {
 	}
 	if value, ok := valueOf(values, "nat", "upnp_endpoint"); ok {
 		endpoint, err := url.Parse(value)
-		applyNATRejected := err != nil || endpoint.Host == "" || endpoint.User != nil || endpoint.Fragment != ""
+		applyNATRejected := err != nil || endpoint.Hostname() == "" || endpoint.User != nil || endpoint.Fragment != ""
 		if !applyNATRejected {
 			applyNATRejected = endpoint.Scheme != "http" && endpoint.Scheme != "https"
 		}

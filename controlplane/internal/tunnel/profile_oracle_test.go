@@ -118,7 +118,7 @@ func (o *peerProfilesOracle) evictOracleTransport() {
 
 func (o *peerProfilesOracle) oracleEligible(peer foundation.Hash, now uint64, ignoreTransport bool) bool {
 	if !ignoreTransport {
-		if st, ok := o.transport[peer]; ok && st.failures > 0 && st.lastFailure > st.lastSuccess {
+		if st, ok := o.transport[peer]; ok && st.failures > 0 && st.lastFailure >= st.lastSuccess {
 			delay := min(profileTransportBaseDelay<<min(st.failures-1, 5), profileTransportMaxDelay)
 			if now < st.lastFailure || now-st.lastFailure < delay {
 				return false
