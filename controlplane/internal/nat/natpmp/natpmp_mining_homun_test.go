@@ -202,17 +202,49 @@ func makePublicAddrResponse(code uint16, epoch uint32, ip [4]byte) []byte {
 
 func TestMiningExchangeDiscardsStaleWrongLengthOpcodeResponse(t *testing.T) {
 	homun.Check(t, func(t *homun.T) {
+		reverse := t.Draw("reverse_public_addr", gen.Bool())
 		proto := t.Draw("proto", gen.OneOf(UDP, TCP))
 		intPort := t.Draw("int_port", gen.UintRange[uint16](1, 65535))
 		extPort := t.Draw("ext_port", gen.UintRange[uint16](1, 65535))
 		life := t.Draw("life_sec", gen.UintRange[uint32](1, 3600))
 		epoch := t.Draw("epoch", gen.Uint32())
 		staleEpoch := t.Draw("stale_epoch", gen.Uint32())
+		t.CoverBool("reverse_public_addr", 25, 25, reverse)
 
 		homun.SyncTest(t, func(t *homun.T) {
 			op := udpMappingOpcode
 			if proto == TCP {
 				op = tcpMappingOpcode
+			}
+			if reverse {
+				// Simulate a delayed 16-byte Map response (opcode 0x81/0x82)
+				// arriving right before the 12-byte PublicAddress response.
+				wantIP := [4]byte{198, 51, 100, 9}
+				client := &Client{
+					Gateway: netip.MustParseAddr("192.0.2.1"),
+					Timeout: time.Second,
+					DialContext: func(_ context.Context, _, addr string) (net.Conn, error) {
+						udpAddr, err := net.ResolveUDPAddr("udp4", addr)
+						if err != nil {
+							return nil, err
+						}
+						return newVirtualNATPMPConn(udpAddr, func(req []byte, attempt int) []virtualDatagram {
+							return []virtualDatagram{
+								{data: makeMapResponse(op, 0, staleEpoch, intPort, extPort, life)},
+								{data: makePublicAddrResponse(0, epoch, wantIP)},
+							}
+						}), nil
+					},
+				}
+				got, err := client.PublicAddress(t.Context())
+				if err != nil {
+					t.FailureID("natpmp:stale_map_before_public_addr")
+					t.Fatalf("PublicAddress failed when stale 16-byte map response preceded valid 12-byte response: %v", err)
+				}
+				if got.Address != netip.AddrFrom4(wantIP) || got.Epoch != epoch {
+					t.Fatalf("PublicAddress=%+v want ip=%v epoch=%d", got, wantIP, epoch)
+				}
+				return
 			}
 			// Simulate a delayed 12-byte PublicAddress response (opcode 0x80)
 			// arriving right before the 16-byte Map response on the shared socket.
@@ -245,7 +277,7 @@ func TestMiningExchangeDiscardsStaleWrongLengthOpcodeResponse(t *testing.T) {
 				t.Fatalf("ExternalPort=%d want=%d", got.ExternalPort, extPort)
 			}
 		})
-	}, homun.WithChecks(50))
+	}, homun.WithChecks(80), homun.WithStrictCoverage())
 }
 
 func TestMiningNATPMPWireValidationProperties(t *testing.T) {

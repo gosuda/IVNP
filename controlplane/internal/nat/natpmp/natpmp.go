@@ -240,7 +240,7 @@ func (c *Client) exchangeLocked(ctx context.Context, opcode byte, request []byte
 	stopCancel := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stopCancel()
 	var responseBuf [17]byte
-	response := responseBuf[:responseLength+1]
+	response := responseBuf[:]
 	retry := 250 * time.Millisecond
 	for {
 		if err := ctx.Err(); err != nil {
