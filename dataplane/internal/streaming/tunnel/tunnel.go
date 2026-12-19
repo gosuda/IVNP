@@ -1264,12 +1264,12 @@ func (n *TunnelNetwork) handleSynchronize(ctx context.Context, delivery Delivery
 		return ErrTunnelAddress
 	}
 	if n.handshakeObserver == nil {
-		return n.finishSynchronize(ctx, delivery, packet, key, listener, peer, peerMaxPayloadSize, nil)
+		return n.finishSynchronize(ctx, delivery, packet, key, nil, listener, peer, peerMaxPayloadSize, nil)
 	}
 	if delivery.InboundNetwork == "" {
 		if fast, ok := n.handshakeObserver.(FastHandshakeObserver); ok {
 			if feedback, ready := fast.TryPreparedHandshake(delivery.From); ready {
-				return n.finishSynchronize(ctx, delivery, packet, key, listener, peer, peerMaxPayloadSize, feedback)
+				return n.finishSynchronize(ctx, delivery, packet, key, nil, listener, peer, peerMaxPayloadSize, feedback)
 			}
 		}
 	}
@@ -1376,10 +1376,10 @@ func (n *TunnelNetwork) runInboundSYN(ctx context.Context, key inboundKey, prep 
 		cancelHandshakeFeedback(feedback)
 		return
 	}
-	_ = n.finishSynchronize(ctx, delivery, packet, key, listener, peer, peerMaxPayloadSize, feedback)
+	_ = n.finishSynchronize(ctx, delivery, packet, key, prep, listener, peer, peerMaxPayloadSize, feedback)
 }
 
-func (n *TunnelNetwork) finishSynchronize(ctx context.Context, delivery Delivery, packet Packet, key inboundKey, listener *tunnelListener, peer controlPeer, peerMaxPayloadSize int, feedback HandshakeFeedback) error {
+func (n *TunnelNetwork) finishSynchronize(ctx context.Context, delivery Delivery, packet Packet, key inboundKey, prep *inboundSYNPrep, listener *tunnelListener, peer controlPeer, peerMaxPayloadSize int, feedback HandshakeFeedback) error {
 	if err := ctx.Err(); err != nil {
 		cancelHandshakeFeedback(feedback)
 		return err
@@ -1405,7 +1405,7 @@ func (n *TunnelNetwork) finishSynchronize(ctx context.Context, delivery Delivery
 	}
 	connection.updatePeerMaxPayloadSizeLocked(peerMaxPayloadSize)
 	connection.mu.Unlock()
-	if err = n.registerInbound(key, connection); err != nil {
+	if err = n.registerInbound(ctx, key, prep, connection); err != nil {
 		connection.closeApplication()
 		connection.abort(false)
 		connection.drainReads()
@@ -1577,11 +1577,19 @@ func (n *TunnelNetwork) register(connection *tunnelConn) error {
 // +checklocksexclude:n.outboundMu
 // +checklocksexclude:connection.mu
 // +checklocksexclude:connection.readMu
-func (n *TunnelNetwork) registerInbound(key inboundKey, connection *tunnelConn) error {
+func (n *TunnelNetwork) registerInbound(ctx context.Context, key inboundKey, prep *inboundSYNPrep, connection *tunnelConn) error {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	if n.closed {
 		return net.ErrClosed
+	}
+	if prep != nil {
+		if n.synPending[key] != prep {
+			return context.Canceled
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 	}
 	if _, exists := n.byID[connection.localID]; exists {
 		return ErrTunnelPacket
@@ -1598,6 +1606,9 @@ func (n *TunnelNetwork) registerInbound(key inboundKey, connection *tunnelConn) 
 	connection.cold.inboundKey = &key
 	n.inboundPorts[connection.localPort]++
 	connection.cold.portReserved = true
+	if prep != nil {
+		n.releaseInboundSYNLocked(key, prep)
+	}
 	return nil
 }
 

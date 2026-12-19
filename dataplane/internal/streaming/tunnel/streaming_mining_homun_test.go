@@ -334,7 +334,7 @@ func TestDuplicateSYNBackpressureAbortsEstablishedConn(t *testing.T) {
 
 		conn := server.newConn(101, streamID, peerHash, peerID, 80, 1234, false)
 		key := inboundKey{from: peerHash, id: streamID}
-		if err := server.registerInbound(key, conn); err != nil {
+		if err := server.registerInbound(ctx, key, nil, conn); err != nil {
 			t.Fatalf("registerInbound: %v", err)
 		}
 		defer func() {
