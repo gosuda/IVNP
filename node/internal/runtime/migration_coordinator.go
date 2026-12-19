@@ -946,12 +946,13 @@ func (c *MigrationCoordinator) PrepareMultiLeg(ctx context.Context, remote found
 				After:    leg.After,
 			})
 		}
-		if len(legs) > 0 {
-			return dataplane.StreamingTunnelMultiLegPlan{
-				Legs:            legs,
-				FastFailAdvance: sched.FastFailAdvance,
-			}, nil
+		if len(legs) == 0 {
+			return dataplane.StreamingTunnelMultiLegPlan{}, dataplane.StreamingTunnelErrTunnelSender
 		}
+		return dataplane.StreamingTunnelMultiLegPlan{
+			Legs:            legs,
+			FastFailAdvance: sched.FastFailAdvance,
+		}, nil
 	}
 
 	legs := make([]dataplane.StreamingTunnelMultiLegDial, 0, len(c.netNames))

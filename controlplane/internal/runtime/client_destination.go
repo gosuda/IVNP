@@ -77,7 +77,11 @@ func (d *Controller) createClientDestination(ctx context.Context, spec destinati
 		seenCrypto[cryptoType] = true
 	}
 	policy := DestinationPolicy{Kind: DestinationPublicLS2}
-	if spec.Policy.Encrypted {
+	if !spec.Policy.Encrypted {
+		if len(spec.Policy.Secret) != 0 || len(spec.Policy.DHClients) != 0 || len(spec.Policy.PSKClients) != 0 {
+			return nil, ErrDestinationPolicy
+		}
+	} else {
 		if spec.Policy.DialOnly {
 			return nil, ErrDestinationPolicy
 		}

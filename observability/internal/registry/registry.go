@@ -1101,17 +1101,14 @@ func (r *Registry) IncRouteMigrationUpgrade() {
 }
 
 func recordEWMA(samples, ewma *atomic.Uint64, sample uint64) {
-	if samples.Add(1) == 1 {
-		ewma.Store(sample)
-		return
-	}
+	samples.Add(1)
 	for {
 		prev := ewma.Load()
 		var next uint64
 		if prev == 0 {
 			next = sample
 		} else {
-			next = (prev*7 + sample) / 8
+			next = (prev/8)*7 + sample/8 + ((prev%8)*7+sample%8)/8
 		}
 		if ewma.CompareAndSwap(prev, next) {
 			return

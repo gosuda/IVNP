@@ -202,7 +202,7 @@ func prepareSharedPortSpecs(specs []NetworkSpec) []NetworkSpec {
 		baseType := reflect.TypeOf(base)
 		if baseType.Comparable() {
 			for _, pair := range pairs {
-				if reflect.TypeOf(pair.base) == baseType && pair.base == base {
+				if reflect.TypeOf(pair.base) == baseType && sameInterfaceValue(pair.base, base) {
 					return pair.mux
 				}
 			}
@@ -219,6 +219,15 @@ func prepareSharedPortSpecs(specs []NetworkSpec) []NetworkSpec {
 		}
 	}
 	return out
+}
+
+func sameInterfaceValue(a, b any) (equal bool) {
+	defer func() {
+		if recover() != nil {
+			equal = false
+		}
+	}()
+	return a == b
 }
 
 func specListensVeil(spec *NetworkSpec) bool {
@@ -253,7 +262,7 @@ func collectSharedVeilMuxGroups(specs []NetworkSpec) []sharedVeilMuxGroup {
 		matched := false
 		if rtType.Comparable() {
 			for g := range groups {
-				if reflect.TypeOf(groups[g].rt) == rtType && groups[g].rt == rt {
+				if reflect.TypeOf(groups[g].rt) == rtType && sameInterfaceValue(groups[g].rt, rt) {
 					groups[g].indices = append(groups[g].indices, i)
 					matched = true
 					break
