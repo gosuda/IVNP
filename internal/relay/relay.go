@@ -47,13 +47,14 @@ func BidirectionalContained(left, right net.Conn, leftReader io.Reader, recoverP
 		second := <-done
 		return errors.Join(first.err, second.err)
 	}
+	var didFullClose bool
 	if first.direction == 0 {
-		closeWrite(right)
+		didFullClose = closeWrite(right)
 	} else {
-		closeWrite(left)
+		didFullClose = closeWrite(left)
 	}
 	second := <-done
-	if second.err != nil && !errors.Is(second.err, net.ErrClosed) {
+	if second.err != nil && (!didFullClose || !errors.Is(second.err, net.ErrClosed)) {
 		_ = left.Close()
 		_ = right.Close()
 		return second.err
@@ -131,10 +132,11 @@ func copyStream(destination io.Writer, source io.Reader, pool *sync.Pool) (writt
 	return written, err
 }
 
-func closeWrite(connection net.Conn) {
+func closeWrite(connection net.Conn) bool {
 	if closer, ok := connection.(interface{ CloseWrite() error }); ok {
 		_ = closer.CloseWrite()
-		return
+		return false
 	}
 	_ = connection.Close()
+	return true
 }

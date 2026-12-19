@@ -672,6 +672,9 @@ func ParseLeaseSet2(src []byte) (LeaseSet2, error) {
 	if keyCount == 0 {
 		return LeaseSet2{}, ErrMalformed
 	}
+	if keyCount > MaxLeaseSet2Keys {
+		return LeaseSet2{}, ErrTooManyItems
+	}
 	keysStart := cursor.Offset()
 	keysIterator := EncryptionKeyIterator{rest: cursor.Bytes(), left: keyCount}
 	for {

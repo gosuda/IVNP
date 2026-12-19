@@ -247,7 +247,7 @@ func TestStreamingTunnelSenderLeaseSetGarlicTunnelDestination(t *testing.T) {
 		t.Fatal("outbound tunnel did not carry the encrypted Garlic frame")
 	}
 }
-func storeControlLegacyLeaseSet(t *testing.T, database *controlplanenetdb.Database, address foundation.LocalAddress, leases ...foundation.NetworkDatabaseLease) {
+func storeControlLegacyLeaseSet(t testing.TB, database *controlplanenetdb.Database, address foundation.LocalAddress, leases ...foundation.NetworkDatabaseLease) {
 	t.Helper()
 	raw, err := foundation.DecodeI2PBase64(address.Destination)
 	if err != nil {

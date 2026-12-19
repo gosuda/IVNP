@@ -216,9 +216,8 @@ func TestVQUICShortHeaderKeyPhaseReplayAndMigrationStateful(t *testing.T) {
 		},
 	)
 
-	rotatePhase := stateful.Rule("RotateKeyPhase", 3,
-		func(_ vquicRXModel) homun.Gen[struct{}] { return gen.Const(struct{}{}) },
-		func(h *vquicRXHarness, _ struct{}) error {
+	rotatePhase := stateful.NoArgRule("RotateKeyPhase", 3,
+		func(h *vquicRXHarness) error {
 			next, err := h.peerSend.NextKeyPhase()
 			if err != nil {
 				return err
@@ -227,7 +226,7 @@ func TestVQUICShortHeaderKeyPhaseReplayAndMigrationStateful(t *testing.T) {
 			h.peerSend = next
 			return nil
 		},
-		func(m *vquicRXModel, _ struct{}, err error) error {
+		func(m *vquicRXModel, err error) error {
 			if err != nil {
 				return err
 			}
@@ -235,11 +234,9 @@ func TestVQUICShortHeaderKeyPhaseReplayAndMigrationStateful(t *testing.T) {
 			m.deliveredInCurrentPhase = 0
 			return nil
 		},
-		stateful.RuleOpts[vquicRXModel, struct{}]{
-			// RFC 9001 Section 6.2: an endpoint must not initiate another key update
-			// until at least one packet from the current phase has been received.
-			Pre: func(m vquicRXModel, _ struct{}) bool { return m.deliveredInCurrentPhase > 0 },
-		},
+		// RFC 9001 Section 6.2: an endpoint must not initiate another key update
+		// until at least one packet from the current phase has been received.
+		stateful.WithNoArgPre(func(m vquicRXModel) bool { return m.deliveredInCurrentPhase > 0 }),
 	)
 
 	deliverDelayed := stateful.Rule("DeliverDelayed", 2,
@@ -340,16 +337,19 @@ func TestVQUICShortHeaderKeyPhaseReplayAndMigrationStateful(t *testing.T) {
 			t.Classify("reached_phase_2_plus", m.phase >= 2)
 			t.Target(float64(m.phase*10 + len(m.seen)))
 		},
-	}, homun.WithChecks(60), homun.WithPropID("vquic_short_header_keyphase_replay_migration"))
+	}, homun.WithChecks(60), homun.WithSwarm())
 }
 
 func TestVQUICDeadPeerKeepaliveDoesNotPreventIdleTimeout(t *testing.T) {
 	t.Parallel()
 
 	homun.Check(t, func(t *homun.T) {
-		keepaliveSec := t.Draw("keepalive_sec", gen.IntRange(5, 20))
-		idleSec := t.Draw("idle_sec", gen.IntRange(keepaliveSec*2+5, keepaliveSec*5+10))
-		t.Cover("idle_exceeds_freshness", 50, idleSec > 25)
+		idleSec := t.Draw("idle_sec", gen.OneOfGen(
+			gen.IntRange(15, 25),
+			gen.IntRange(26, 90),
+		))
+		keepaliveSec := t.Draw("keepalive_sec", gen.IntRange(5, min(20, (idleSec-5)/2)))
+		t.CoverBool("idle_exceeds_freshness", 40, 15, idleSec > 25)
 
 		homun.SyncTest(t, func(t *homun.T) {
 			var key [32]byte
@@ -434,7 +434,7 @@ func TestVQUICDeadPeerKeepaliveDoesNotPreventIdleTimeout(t *testing.T) {
 				t.Fatalf("dead peer session survived past idleTimeout=%ds (keepalive=%ds)", idleSec, keepaliveSec)
 			}
 		})
-	}, homun.WithChecks(40), homun.WithPropID("vquic_dead_peer_keepalive_idle_timeout"))
+	}, homun.WithChecks(60), homun.WithSwarm(), homun.WithStrictCoverage())
 }
 
 func TestVQUICReplayFloorCutoffSurvivesRangeEvictionAndMerge(t *testing.T) {

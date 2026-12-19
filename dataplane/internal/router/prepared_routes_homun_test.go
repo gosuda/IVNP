@@ -28,9 +28,9 @@ func TestPreparedRoutesLocalLeaseSetRefreshAllowsSendUntilEffectiveExpires(t *te
 		pathExpires := initialExpires + extraPathTTL
 		refreshedLSExpires := initialExpires + extraLocalLSTTL
 		effectiveLimit := min(pathExpires, refreshedLSExpires)
-		sendNow := t.Draw("send_now", gen.UintRange(initialExpires, effectiveLimit-1))
+		sendNow := t.Draw("send_now", gen.UintRange(baseNow, effectiveLimit-1))
 
-		t.Cover("past_initial_expires", 80, sendNow >= initialExpires)
+		t.CoverBool("past_initial_expires", 30, 10, sendNow >= initialExpires)
 
 		var now atomic.Uint64
 		now.Store(baseNow)
@@ -87,7 +87,7 @@ func TestPreparedRoutesLocalLeaseSetRefreshAllowsSendUntilEffectiveExpires(t *te
 		if sent.Load() != 1 {
 			t.Fatalf("sent = %d, want 1", sent.Load())
 		}
-	}, homun.WithChecks(80), homun.WithPropID("prepared_routes_local_ls_refresh_send"))
+	}, homun.WithChecks(80), homun.WithSwarm(), homun.WithStrictCoverage())
 }
 
 type prepGenSUT struct {
@@ -167,12 +167,11 @@ func TestPreparedRoutesInvalidateRoutesPreservesCurrentGenerationStateful(t *tes
 		},
 	)
 
-	invalidateRule := stateful.StaticRule("InvalidateRoutes", 4, gen.UintRange[uint64](1, 4),
-		func(sut *prepGenSUT, g uint64) struct{} {
+	invalidateRule := stateful.VoidRule("InvalidateRoutes", 4, gen.UintRange[uint64](1, 4),
+		func(sut *prepGenSUT, g uint64) {
 			sut.sender.InvalidateRoutes(g)
-			return struct{}{}
 		},
-		func(m *prepGenModel, g uint64, _ struct{}) error {
+		func(m *prepGenModel, g uint64) error {
 			if g > m.gen {
 				m.gen = g
 			}
@@ -184,12 +183,12 @@ func TestPreparedRoutesInvalidateRoutesPreservesCurrentGenerationStateful(t *tes
 		},
 	)
 
-	hasRouteRule := stateful.StaticRule("CheckRoute", 4, gen.Const(struct{}{}),
-		func(sut *prepGenSUT, _ struct{}) bool {
+	hasRouteRule := stateful.NoArgRule("CheckRoute", 4,
+		func(sut *prepGenSUT) bool {
 			_, ok := sut.sender.RouteReceipt(remote)
 			return ok
 		},
-		func(m *prepGenModel, _ struct{}, got bool) error {
+		func(m *prepGenModel, got bool) error {
 			if got != m.hasRoute {
 				return fmt.Errorf("HasRoute = %t, want %t (model gen=%d routeGen=%d)", got, m.hasRoute, m.gen, m.routeGen)
 			}
@@ -212,7 +211,7 @@ func TestPreparedRoutesInvalidateRoutesPreservesCurrentGenerationStateful(t *tes
 			}
 			return nil
 		},
-	}, homun.WithChecks(80), homun.WithPropID("prepared_routes_invalidate_generation_stateful"))
+	}, homun.WithChecks(80), homun.WithSwarm(), homun.WithPropID("prepared_routes_invalidate_generation_stateful"))
 
 	stateful.RunParallel(t, stateful.ParallelConfig[*prepGenSUT, prepGenModel]{
 		Config: stateful.Config[*prepGenSUT, prepGenModel]{
@@ -228,7 +227,13 @@ func TestPreparedRoutesInvalidateRoutesPreservesCurrentGenerationStateful(t *tes
 		AttemptTimeout:   2 * time.Second,
 		CloneModel:       func(m prepGenModel) prepGenModel { return m },
 		EqualModel:       func(a, b prepGenModel) bool { return a == b },
-		HashModel:        func(m prepGenModel) uint64 { return m.gen*17 + m.routeGen*3 + boolToU64(m.hasRoute) },
+		HashModel: func(m prepGenModel) uint64 {
+			h := stateful.NewModelHasher()
+			h.WriteUint64(m.gen)
+			h.WriteUint64(m.routeGen)
+			h.WriteBool(m.hasRoute)
+			return h.Sum64()
+		},
 		FinalSnapshot: func(sut *prepGenSUT) func(prepGenModel) error {
 			_, has := sut.sender.RouteReceipt(remote)
 			sut.sender.routesMu.RLock()
@@ -245,11 +250,4 @@ func TestPreparedRoutesInvalidateRoutesPreservesCurrentGenerationStateful(t *tes
 			}
 		},
 	}, homun.WithChecks(40), homun.WithPropID("prepared_routes_invalidate_generation_parallel"))
-}
-
-func boolToU64(b bool) uint64 {
-	if b {
-		return 1
-	}
-	return 0
 }

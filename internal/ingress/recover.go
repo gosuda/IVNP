@@ -65,9 +65,9 @@ func Report(value any, reporter Reporter, boundary Boundary, peer net.Addr) erro
 	if kind := reflect.TypeOf(value); kind != nil {
 		valueType = kind.String()
 	}
-	report := Panic{Boundary: boundary, Peer: peerString(peer), ValueType: valueType, Stack: debug.Stack()}
 	func() {
 		defer func() { _ = recover() }()
+		report := Panic{Boundary: boundary, Peer: peerString(peer), ValueType: valueType, Stack: debug.Stack()}
 		reporter.ReportRecoveredPanic(report)
 	}()
 	return err

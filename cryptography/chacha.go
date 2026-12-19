@@ -111,12 +111,29 @@ func SealChaCha20Poly1305To(dst, key, nonce, plaintext, additionalData []byte) (
 	}
 	stream.XORKeyStream(polyKey[:], polyKey[:])
 	stream.SetCounter(1)
+	mac := poly1305.New(&polyKey)
+	clear(polyKey[:])
+	_, _ = mac.Write(additionalData)
+	if remainder := len(additionalData) & 15; remainder != 0 {
+		var padding [16]byte
+		_, _ = mac.Write(padding[:16-remainder])
+	}
 	ciphertext := dst[:len(plaintext)]
 	stream.XORKeyStream(ciphertext, plaintext)
 	*stream = chacha20.Cipher{}
-	tag := poly1305Tag(&polyKey, additionalData, ciphertext)
+	_, _ = mac.Write(ciphertext)
+	if remainder := len(ciphertext) & 15; remainder != 0 {
+		var padding [16]byte
+		_, _ = mac.Write(padding[:16-remainder])
+	}
+	var lengths [16]byte
+	binary.LittleEndian.PutUint64(lengths[:8], uint64(len(additionalData)))
+	binary.LittleEndian.PutUint64(lengths[8:], uint64(len(ciphertext)))
+	_, _ = mac.Write(lengths[:])
+	var tag [16]byte
+	mac.Sum(tag[:0])
+	*mac = poly1305.MAC{}
 	copy(dst[len(plaintext):], tag[:])
-	clear(polyKey[:])
 	clear(tag[:])
 	return dst[:len(plaintext)+ChaChaTagSize], nil
 }

@@ -36,52 +36,49 @@ func TestHTTPProxyBase64ResolutionAndMultiConnectionHopByHop(t *testing.T) {
 	b64Dest := foundation.EncodeI2PBase64(id.Bytes())
 
 	homun.Check(t, func(t *homun.T) {
-		mode := t.Draw("mode", gen.IntRange(0, 2))
-		t.Cover("mode_base64_destination_resolve", 25, mode == 0)
-		t.Cover("mode_multi_connection_hop_by_hop", 25, mode == 1)
-		t.Cover("mode_b32_alias_resolver_fallback", 25, mode == 2)
+		chosen := t.Choose("mode",
+			homun.Case("base64_destination_resolve", func(t *homun.T) {
+				// Mixed-case I2P Base64 destination MUST resolve cleanly in HTTPProxy.resolveAddress
+				// without being corrupted by strings.ToLower.
+				port := t.Draw("port", gen.UintRange[uint16](1, 65535))
+				proxy := &HTTPProxy{}
+				addr, resolveErr := proxy.resolveAddress(context.Background(), b64Dest, port)
+				if resolveErr != nil || !strings.HasPrefix(addr, b64Dest+":") {
+					t.FailureID("frontend:http_proxy_lowercases_base64_dest")
+					t.Fatalf("resolveAddress(b64Dest, %d) = (%q, %v), want valid Base64 target", port, addr, resolveErr)
+				}
+			}),
+			homun.Case("multi_connection_hop_by_hop", func(t *homun.T) {
+				// RFC 9110: ALL Connection header field instances (not just the first) list hop-by-hop headers
+				// that MUST be stripped by removeHopByHopHeaders.
+				hdr1 := t.Draw("hdr1", gen.OneOf("X-Hop-One", "X-Proxy-Secret", "X-Internal-A"))
+				hdr2 := t.Draw("hdr2", gen.OneOf("X-Hop-Two", "X-Smuggled-Auth", "X-Internal-B"))
+				h := make(http.Header)
+				h.Add("Connection", hdr1)
+				h.Add("Connection", hdr2)
+				h.Set(hdr1, "v1")
+				h.Set(hdr2, "v2")
 
-		switch mode {
-		case 0:
-			// Mixed-case I2P Base64 destination MUST resolve cleanly in HTTPProxy.resolveAddress
-			// without being corrupted by strings.ToLower.
-			port := t.Draw("port", gen.UintRange[uint16](1, 65535))
-			proxy := &HTTPProxy{}
-			addr, resolveErr := proxy.resolveAddress(context.Background(), b64Dest, port)
-			if resolveErr != nil || !strings.HasPrefix(addr, b64Dest+":") {
-				t.FailureID("frontend:http_proxy_lowercases_base64_dest")
-				t.Fatalf("resolveAddress(b64Dest, %d) = (%q, %v), want valid Base64 target", port, addr, resolveErr)
-			}
-
-		case 1:
-			// RFC 9110: ALL Connection header field instances (not just the first) list hop-by-hop headers
-			// that MUST be stripped by removeHopByHopHeaders.
-			hdr1 := t.Draw("hdr1", gen.OneOf("X-Hop-One", "X-Proxy-Secret", "X-Internal-A"))
-			hdr2 := t.Draw("hdr2", gen.OneOf("X-Hop-Two", "X-Smuggled-Auth", "X-Internal-B"))
-			h := make(http.Header)
-			h.Add("Connection", hdr1)
-			h.Add("Connection", hdr2)
-			h.Set(hdr1, "v1")
-			h.Set(hdr2, "v2")
-
-			removeHopByHopHeaders(h)
-			if h.Get(hdr2) != "" {
-				t.FailureID("frontend:multi_connection_hop_by_hop_smuggling")
-				t.Fatalf("removeHopByHopHeaders failed to strip %q listed in second Connection header: remaining=%v", hdr2, h)
-			}
-
-		case 2:
-			// A .b32.i2p addressbook alias that is not a direct 52-char base32 hash MUST still
-			// fall back to Config.Resolver.
-			label := strings.ToLower(t.Draw("alias", gen.StringAlphaNum(1, 12)))
-			alias := label + ".b32.i2p"
-			port := t.Draw("port", gen.UintRange[uint16](1, 65535))
-			proxy := &HTTPProxy{config: HTTPProxyConfig{Resolver: staticDestinationResolver{alias: b64Dest}}}
-			addr, resolveErr := proxy.resolveAddress(context.Background(), strings.ToUpper(alias), port)
-			if resolveErr != nil || !strings.HasPrefix(addr, b64Dest+":") {
-				t.FailureID("frontend:b32_alias_skips_resolver_fallback")
-				t.Fatalf("resolveAddress(%q, %d) = (%q, %v), want resolver fallback to b64Dest", alias, port, addr, resolveErr)
-			}
-		}
-	}, homun.WithChecks(90), homun.WithSwarm(), homun.WithMaxFailures(3), homun.WithPropID("frontend_http_proxy_base64_and_hop_by_hop"))
+				removeHopByHopHeaders(h)
+				if h.Get(hdr2) != "" {
+					t.FailureID("frontend:multi_connection_hop_by_hop_smuggling")
+					t.Fatalf("removeHopByHopHeaders failed to strip %q listed in second Connection header: remaining=%v", hdr2, h)
+				}
+			}),
+			homun.Case("b32_alias_resolver_fallback", func(t *homun.T) {
+				// A .b32.i2p addressbook alias that is not a direct 52-char base32 hash MUST still
+				// fall back to Config.Resolver.
+				label := strings.ToLower(t.Draw("alias", gen.StringAlphaNum(1, 12)))
+				alias := label + ".b32.i2p"
+				port := t.Draw("port", gen.UintRange[uint16](1, 65535))
+				proxy := &HTTPProxy{config: HTTPProxyConfig{Resolver: staticDestinationResolver{alias: b64Dest}}}
+				addr, resolveErr := proxy.resolveAddress(context.Background(), strings.ToUpper(alias), port)
+				if resolveErr != nil || !strings.HasPrefix(addr, b64Dest+":") {
+					t.FailureID("frontend:b32_alias_skips_resolver_fallback")
+					t.Fatalf("resolveAddress(%q, %d) = (%q, %v), want resolver fallback to b64Dest", alias, port, addr, resolveErr)
+				}
+			}),
+		)
+		t.CoverOneOf("mode", 25, chosen, "base64_destination_resolve", "multi_connection_hop_by_hop", "b32_alias_resolver_fallback")
+	}, homun.WithChecks(90), homun.WithSwarm(), homun.WithMaxFailures(3), homun.WithStrictCoverage())
 }

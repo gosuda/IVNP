@@ -24,8 +24,15 @@ func TestVeilValidateAuthClaimsClockSkewNoOverflow(t *testing.T) {
 			gen.OneOf(int64(0), int64(-62135596800), math.MinInt64/2, math.MaxInt64/2, math.MinInt64, math.MaxInt64),
 			gen.Int64(),
 		))
-		t.Cover("extreme_clock_diff", 30, nowUnix < 0 || nowUnix > math.MaxUint32)
-		t.Cover("within_skew", 20, nowUnix >= int64(ts)-int64(maxSkewSec) && nowUnix <= int64(ts)+int64(maxSkewSec))
+		var absDiff uint64
+		if int64(ts) >= nowUnix {
+			absDiff = uint64(int64(ts)) - uint64(nowUnix)
+		} else {
+			absDiff = uint64(nowUnix) - uint64(int64(ts))
+		}
+		wantSkewErr := absDiff > maxSkewSec
+		t.Cover("extreme_clock_diff", 25, nowUnix < 0 || nowUnix > math.MaxUint32)
+		t.CoverBool("within_skew", 20, 20, !wantSkewErr)
 
 		claims := AuthClaims{
 			Version:   ProtocolVersion,
@@ -34,14 +41,6 @@ func TestVeilValidateAuthClaimsClockSkewNoOverflow(t *testing.T) {
 			ShortID:   shortID,
 		}
 		err := ValidateAuthClaims(claims, 105, shortID, time.Unix(nowUnix, 0).UTC())
-
-		var absDiff uint64
-		if int64(ts) >= nowUnix {
-			absDiff = uint64(int64(ts)) - uint64(nowUnix)
-		} else {
-			absDiff = uint64(nowUnix) - uint64(int64(ts))
-		}
-		wantSkewErr := absDiff > maxSkewSec
 		if wantSkewErr {
 			if !errors.Is(err, ErrClockSkew) {
 				t.Fatalf("ValidateAuthClaims(ts=%d, nowUnix=%d, diff=%d) = %v, want ErrClockSkew", ts, nowUnix, absDiff, err)
@@ -49,5 +48,5 @@ func TestVeilValidateAuthClaimsClockSkewNoOverflow(t *testing.T) {
 		} else if err != nil {
 			t.Fatalf("ValidateAuthClaims(ts=%d, nowUnix=%d, diff=%d) = %v, want nil", ts, nowUnix, absDiff, err)
 		}
-	}, homun.WithChecks(400), homun.WithPropID("veil_validate_auth_claims_clock_skew"))
+	}, homun.WithChecks(400), homun.WithSwarm(), homun.WithStrictCoverage())
 }

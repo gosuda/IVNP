@@ -11,17 +11,17 @@ import (
 func TestVQUICLongHeaderRoundTripAndMinDatagramLen(t *testing.T) {
 	t.Parallel()
 
-	var key [32]byte
-	for i := range key {
-		key[i] = byte(0x21 + i)
-	}
-	cipher, err := NewPacketCipher(0x1303, key, false)
-	if err != nil {
-		t.Fatalf("NewPacketCipher: %v", err)
-	}
-	defer cipher.Wipe()
-
-	homun.Check(t, func(t *homun.T) {
+	homun.CheckWithFixture(t, func(_ testing.TB) (*PacketCipher, func()) {
+		var key [32]byte
+		for i := range key {
+			key[i] = byte(0x21 + i)
+		}
+		cipher, err := NewPacketCipher(0x1303, key, false)
+		if err != nil {
+			panic(err)
+		}
+		return cipher, cipher.Wipe
+	}, func(t *homun.T, cipher *PacketCipher) {
 		pktType := t.Draw("pkt_type", gen.OneOf(PacketTypeInitial, PacketTypeHandshake))
 		dcid := t.Draw("dcid", gen.Bytes(0, 20))
 		scid := t.Draw("scid", gen.Bytes(0, 20))
@@ -32,7 +32,8 @@ func TestVQUICLongHeaderRoundTripAndMinDatagramLen(t *testing.T) {
 		payload := t.Draw("payload", gen.Bytes(1, 128))
 		minDatagramLen := t.Draw("min_datagram_len", gen.IntRange(0, 160))
 
-		t.Cover("pn_above_uint16", 30, pn > 0xffff)
+		t.CoverOneOf("pkt_type", 30, pktType, PacketTypeInitial, PacketTypeHandshake)
+		t.CoverBool("pn_above_uint16", 30, 30, pn > 0xffff)
 		t.Cover("min_datagram_small_varint", 10, minDatagramLen > 0 && minDatagramLen < 90)
 
 		wire, buildErr := BuildLongHeaderPacket(pktType, dcid, scid, nil, pn, payload, cipher, minDatagramLen)
@@ -60,5 +61,5 @@ func TestVQUICLongHeaderRoundTripAndMinDatagramLen(t *testing.T) {
 		if !bytes.HasPrefix(gotPayload, payload) {
 			t.Fatalf("opened payload prefix mismatch: len=%d wantPrefixLen=%d", len(gotPayload), len(payload))
 		}
-	}, homun.WithChecks(300), homun.WithPropID("vquic_long_header_roundtrip_minlen"))
+	}, homun.WithChecks(300), homun.WithSwarm(), homun.WithStrictCoverage())
 }

@@ -149,7 +149,7 @@ func encryptElGamal(random io.Reader, dst []byte, public ElGamalPublicKey, plain
 		return nil, err
 	}
 	y := new(big.Int).SetBytes(public[:])
-	if y.Sign() <= 0 || y.Cmp(params.p) >= 0 {
+	if y.Cmp(params.two) < 0 || y.Cmp(params.pMinusTwo) > 0 {
 		return nil, ErrElGamal
 	}
 	k, err := rand.Int(random, params.pMinusTwo)
