@@ -17,7 +17,7 @@ import (
 
 var errRemoteLeaseVanished = errors.New("remote lease vanished")
 
-func routeControlFixture(t *testing.T, prepare func(context.Context, foundation.Hash) error, localLeases ...foundation.NetworkDatabaseLease) (*StreamingTunnelSender, []dataplane.StreamingTunnelDelivery, *controlPlaneTunnelSender) {
+func routeControlFixture(t testing.TB, prepare func(context.Context, foundation.Hash) error, localLeases ...foundation.NetworkDatabaseLease) (*StreamingTunnelSender, []dataplane.StreamingTunnelDelivery, *controlPlaneTunnelSender) {
 	t.Helper()
 	local, err := foundation.GenerateLocalAddress()
 	if err != nil {
@@ -26,7 +26,7 @@ func routeControlFixture(t *testing.T, prepare func(context.Context, foundation.
 	return routeControlFixtureForOwner(t, local, prepare, localLeases...)
 }
 
-func routeControlFixtureForOwner(t *testing.T, local foundation.LocalAddress, prepare func(context.Context, foundation.Hash) error, localLeases ...foundation.NetworkDatabaseLease) (*StreamingTunnelSender, []dataplane.StreamingTunnelDelivery, *controlPlaneTunnelSender) {
+func routeControlFixtureForOwner(t testing.TB, local foundation.LocalAddress, prepare func(context.Context, foundation.Hash) error, localLeases ...foundation.NetworkDatabaseLease) (*StreamingTunnelSender, []dataplane.StreamingTunnelDelivery, *controlPlaneTunnelSender) {
 	t.Helper()
 	const now = uint64(1000)
 	owner := local.Hash

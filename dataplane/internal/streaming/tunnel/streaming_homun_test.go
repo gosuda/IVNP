@@ -105,7 +105,7 @@ func TestStreamingTunnelUint32SeqZeroWraparoundDelivery(t *testing.T) {
 		if !bytes.Equal(got, want) {
 			t.Fatalf("wraparound payload mismatch: got %x, want %x", got, want)
 		}
-	}, homun.WithChecks(80), homun.WithPropID("streaming_tunnel_uint32_seq_zero_wraparound"))
+	}, homun.WithChecks(80), homun.WithSwarm())
 }
 
 func TestStreamingTunnelFastRetransmitBackpressureDoesNotAbort(t *testing.T) {
@@ -169,5 +169,5 @@ func TestStreamingTunnelFastRetransmitBackpressureDoesNotAbort(t *testing.T) {
 		if pending != 1 {
 			t.Fatalf("pendingCount = %d after backpressured fast-retransmit, want 1", pending)
 		}
-	}, homun.WithChecks(40), homun.WithPropID("streaming_tunnel_fast_retransmit_backpressure"))
+	}, homun.WithChecks(40), homun.WithSwarm())
 }

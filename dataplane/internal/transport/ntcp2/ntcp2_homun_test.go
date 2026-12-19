@@ -16,20 +16,20 @@ func TestNTCP2OpenToErrorPreservesSipHashState(t *testing.T) {
 	homun.Check(t, func(t *homun.T) {
 		// Calling OpenTo with a truncated frame (len(input)-2 != frameLen) or short dst
 		// must NOT advance SipHash IV so the complete valid frame still decrypts cleanly.
-		key := t.Draw("key", gen.Bytes(32, 32))
-		defer clear(key)
-		sipKey := t.Draw("sip_key", gen.Bytes(16, 16))
-		defer clear(sipKey)
-		sipIV := t.Draw("sip_iv", gen.Bytes(8, 8))
-		defer clear(sipIV)
+		key := t.Draw("key", gen.Bytes32())
+		defer clear(key[:])
+		sipKey := t.Draw("sip_key", gen.Bytes16())
+		defer clear(sipKey[:])
+		sipIV := t.Draw("sip_iv", gen.Bytes8())
+		defer clear(sipIV[:])
 		plain := t.Draw("plain", gen.Bytes(1, 64))
 
-		sender, err := NewDirection(key, sipKey, sipIV)
+		sender, err := NewDirection(key[:], sipKey[:], sipIV[:])
 		if err != nil {
 			t.Fatalf("NewDirection(sender): %v", err)
 		}
 		defer sender.ReleaseSensitive()
-		receiver, err := NewDirection(key, sipKey, sipIV)
+		receiver, err := NewDirection(key[:], sipKey[:], sipIV[:])
 		if err != nil {
 			t.Fatalf("NewDirection(receiver): %v", err)
 		}
@@ -52,5 +52,5 @@ func TestNTCP2OpenToErrorPreservesSipHashState(t *testing.T) {
 		if openErr != nil || !bytes.Equal(got, plain) {
 			t.Fatalf("OpenTo(valid frame) after truncated attempt failed: err=%v got=%x want=%x", openErr, got, plain)
 		}
-	}, homun.WithChecks(120), homun.WithSwarm(), homun.WithPropID("ntcp2_opento_preserves_siphash"))
+	}, homun.WithChecks(120), homun.WithSwarm())
 }

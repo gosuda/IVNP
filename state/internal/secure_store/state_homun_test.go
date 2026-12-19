@@ -3,7 +3,6 @@ package securestore
 import (
 	"bytes"
 	"crypto/ecdh"
-	"crypto/rand"
 	"errors"
 	"os"
 	"path/filepath"
@@ -54,42 +53,37 @@ func sameFullBundle(left, right Bundle) bool {
 		sameEncryptedLeaseSetPolicies(left.EncryptedLeaseSetPolicies, right.EncryptedLeaseSetPolicies)
 }
 
+type secureStoreFixture struct {
+	baseBundle  Bundle
+	serviceAddr foundation.LocalAddress
+}
+
 func TestSecureStoreSaveLoadRoundTripAndMemoryParity(t *testing.T) {
 	t.Parallel()
 
-	// Pre-generate valid base cryptographic material once to keep PBT iterations fast.
-	seedStore := NewMemoryStore()
-	defer func() { _ = seedStore.Close() }()
-	baseBundle, err := seedStore.LoadOrCreate()
-	if err != nil {
-		t.Fatalf("seed LoadOrCreate: %v", err)
-	}
-	defer baseBundle.ReleaseSensitive()
-	serviceAddr, err := foundation.GenerateLocalAddress()
-	if err != nil {
-		t.Fatalf("GenerateLocalAddress: %v", err)
-	}
-	defer func() {
-		clear(serviceAddr.Destination)
-		clear(serviceAddr.SigningPublic)
-		clear(serviceAddr.SigningPrivate)
-		clear(serviceAddr.EncryptionPublic[:])
-		clear(serviceAddr.EncryptionPrivate[:])
-	}()
-	vtlsKey, err := ecdh.X25519().GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatalf("generate vtls key: %v", err)
-	}
-	vtlsKeyBytes := vtlsKey.Bytes()
-	defer clear(vtlsKeyBytes)
-	vquicKey, err := ecdh.X25519().GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatalf("generate vquic key: %v", err)
-	}
-	vquicKeyBytes := vquicKey.Bytes()
-	defer clear(vquicKeyBytes)
-
-	homun.Check(t, func(t *homun.T) {
+	homun.CheckWithFixture(t, func(_ testing.TB) (*secureStoreFixture, func()) {
+		seedStore := NewMemoryStore()
+		baseBundle, err := seedStore.LoadOrCreate()
+		if err != nil {
+			_ = seedStore.Close()
+			panic(err)
+		}
+		_ = seedStore.Close()
+		serviceAddr, err := foundation.GenerateLocalAddress()
+		if err != nil {
+			baseBundle.ReleaseSensitive()
+			panic(err)
+		}
+		fx := &secureStoreFixture{baseBundle: baseBundle, serviceAddr: serviceAddr}
+		return fx, func() {
+			clear(fx.serviceAddr.Destination)
+			clear(fx.serviceAddr.SigningPublic)
+			clear(fx.serviceAddr.SigningPrivate)
+			clear(fx.serviceAddr.EncryptionPublic[:])
+			clear(fx.serviceAddr.EncryptionPrivate[:])
+			fx.baseBundle.ReleaseSensitive()
+		}
+	}, func(t *homun.T, fx *secureStoreFixture) {
 		veilMode := t.Draw("veil_mode", gen.IntRange(0, 3)) // 0=none, 1=vtls-only, 2=vquic-only, 3=both
 		setShortIDs := t.Draw("set_short_ids", gen.Bool())
 		clientCount := t.Draw("els_client_count", gen.OneOfGen(
@@ -97,27 +91,43 @@ func TestSecureStoreSaveLoadRoundTripAndMemoryParity(t *testing.T) {
 			gen.IntRange(5, 8),
 		))
 		maxDests := 4
-		tightLimit := t.Draw("tight_limit", gen.IntRange(0, 64)) // 0 = default limit; >0 = near plaintext len
+		tightLimit := t.Draw("tight_limit", gen.OneOfGen(
+			gen.Const(0),
+			gen.IntRange(1, 96),
+		)) // 0 = default limit; >0 = near plaintext len
 
+		t.CoverOneOf("veil_mode", 10, veilMode, 0, 1, 2, 3)
 		t.Cover("asymmetric_veil_keys", 30, veilMode == 1 || veilMode == 2)
 		t.Cover("els_clients_over_max_dests", 25, clientCount > maxDests)
-		t.Cover("tight_state_limit", 50, tightLimit > 0)
+		t.CoverBool("tight_state_limit", 30, 30, tightLimit > 0)
 
 		bundle := Bundle{
-			Router:                    cloneRouterAddress(baseBundle.Router),
-			NTCP2StaticPrivate:        append([]byte(nil), baseBundle.NTCP2StaticPrivate...),
-			NTCP2StaticIV:             append([]byte(nil), baseBundle.NTCP2StaticIV...),
-			SSU2StaticPrivate:         append([]byte(nil), baseBundle.SSU2StaticPrivate...),
-			SSU2IntroKey:              append([]byte(nil), baseBundle.SSU2IntroKey...),
-			Destinations:              map[string]foundation.LocalAddress{"svc": cloneLocalAddress(serviceAddr)},
+			Router:                    cloneRouterAddress(fx.baseBundle.Router),
+			NTCP2StaticPrivate:        append([]byte(nil), fx.baseBundle.NTCP2StaticPrivate...),
+			NTCP2StaticIV:             append([]byte(nil), fx.baseBundle.NTCP2StaticIV...),
+			SSU2StaticPrivate:         append([]byte(nil), fx.baseBundle.SSU2StaticPrivate...),
+			SSU2IntroKey:              append([]byte(nil), fx.baseBundle.SSU2IntroKey...),
+			Destinations:              map[string]foundation.LocalAddress{"svc": cloneLocalAddress(fx.serviceAddr)},
 			DestinationPrivate:        map[string][]byte{},
 			EncryptedLeaseSetPolicies: map[string]EncryptedLeaseSetPolicy{},
 		}
 		defer bundle.ReleaseSensitive()
 		if veilMode == 1 || veilMode == 3 {
+			vtlsKey, err := ecdh.X25519().GenerateKey(t.RandReader())
+			if err != nil {
+				t.Fatalf("generate vtls key: %v", err)
+			}
+			vtlsKeyBytes := vtlsKey.Bytes()
+			defer clear(vtlsKeyBytes)
 			bundle.VTLSStaticPrivate = append([]byte(nil), vtlsKeyBytes...)
 		}
 		if veilMode == 2 || veilMode == 3 {
+			vquicKey, err := ecdh.X25519().GenerateKey(t.RandReader())
+			if err != nil {
+				t.Fatalf("generate vquic key: %v", err)
+			}
+			vquicKeyBytes := vquicKey.Bytes()
+			defer clear(vquicKeyBytes)
 			bundle.VQUICStaticPrivate = append([]byte(nil), vquicKeyBytes...)
 		}
 		if setShortIDs {
@@ -163,6 +173,7 @@ func TestSecureStoreSaveLoadRoundTripAndMemoryParity(t *testing.T) {
 
 		fileErr := fileStore.Save(bundle)
 		memErr := memStore.Save(bundle)
+		t.CoverBool("save_succeeded", 10, 40, fileErr == nil)
 
 		if (fileErr == nil) != (memErr == nil) {
 			t.Fatalf("Save parity mismatch (veilMode=%d shortIDs=%t clients=%d maxStateBytes=%d): fileErr=%v memErr=%v",
@@ -196,5 +207,5 @@ func TestSecureStoreSaveLoadRoundTripAndMemoryParity(t *testing.T) {
 			t.Fatalf("memory Store Save->Load altered bundle (veilMode=%d shortIDs=%t clients=%d)",
 				veilMode, setShortIDs, clientCount)
 		}
-	}, homun.WithChecks(150), homun.WithPropID("secure_store_save_load_roundtrip_parity"))
+	}, homun.WithChecks(150), homun.WithSwarm(), homun.WithStrictCoverage())
 }

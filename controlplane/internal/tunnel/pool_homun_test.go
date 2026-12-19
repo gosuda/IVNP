@@ -42,7 +42,7 @@ func TestPoolSortPublishableInboundStrictWeakOrdering(t *testing.T) {
 				t.Fatalf("sortPublishableInbound order depends on input permutation (non-transitive comparator):\n  sorted(entries)=%v\n  sorted(perm)   =%v", a, b)
 			}
 		}
-	}, homun.WithChecks(200), homun.WithSwarm(), homun.WithPropID("pool_sort_publishable_inbound_order"))
+	}, homun.WithChecks(200), homun.WithSwarm())
 }
 
 func TestPeerProfilesSameMillisecondTransportCooldown(t *testing.T) {
@@ -59,5 +59,5 @@ func TestPeerProfilesSameMillisecondTransportCooldown(t *testing.T) {
 			t.FailureID("profile:same_ms_transport_cooldown_bypass")
 			t.Fatalf("EligibleAt(now=%d) returned true immediately after RecordTransportFailure at same ms as prior success", now)
 		}
-	}, homun.WithChecks(40), homun.WithPropID("peer_profiles_same_ms_cooldown"))
+	}, homun.WithChecks(40), homun.WithSwarm())
 }

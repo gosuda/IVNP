@@ -145,12 +145,13 @@ func marshalStandard(dst []byte, header Header, payload []byte, payloadLimit int
 		return 0, wire.ErrShortBuffer
 	}
 	_ = dst[StandardHeaderLen-1] // Collapse fixed-header bounds checks into one.
+	checksum := sha256.Sum256(payload)[0]
+	copy(dst[StandardHeaderLen:], payload)
 	dst[0] = byte(header.Type)
 	binary.BigEndian.PutUint32(dst[1:5], header.ID)
 	binary.BigEndian.PutUint64(dst[5:13], header.Expiration)
 	binary.BigEndian.PutUint16(dst[13:15], uint16(len(payload)))
-	dst[15] = sha256.Sum256(payload)[0]
-	copy(dst[StandardHeaderLen:], payload)
+	dst[15] = checksum
 	return StandardHeaderLen + len(payload), nil
 }
 
