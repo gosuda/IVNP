@@ -134,10 +134,76 @@ func TestMiningCursorWriterRoundTripAndBounds(t *testing.T) {
 			t.Fatalf("cursor not done: off=%d rem=%d", c.Offset(), c.Remaining())
 		}
 
-		// Short buffer checks on total-1 must fail without advancing past capacity.
+		// Short buffer checks on total-1 must fail with ErrShortBuffer without advancing offset.
 		if total > 0 {
-			shortC := NewCursor(buf[:total-1])
 			shortW := NewWriter(make([]byte, total-1))
+			var writeShortErr error
+			for _, op := range ops {
+				before := shortW.Offset()
+				var err error
+				switch op.kind {
+				case 0:
+					err = shortW.PutU8(uint8(op.val64))
+				case 1:
+					err = shortW.PutU16(uint16(op.val64))
+				case 2:
+					err = shortW.PutU32(uint32(op.val64))
+				case 3:
+					err = shortW.PutU64(op.val64)
+				case 4:
+					err = shortW.Put(op.data)
+				case 5:
+					_, err = shortW.Reserve(op.skip)
+				}
+				if err != nil {
+					if !errors.Is(err, ErrShortBuffer) {
+						t.Fatalf("short writer err=%v, want ErrShortBuffer", err)
+					}
+					if shortW.Offset() != before {
+						t.Fatalf("failed short write changed offset from %d to %d", before, shortW.Offset())
+					}
+					writeShortErr = err
+					break
+				}
+			}
+			if writeShortErr == nil {
+				t.Fatalf("replaying %d-byte ops into %d-byte writer unexpectedly succeeded", total, total-1)
+			}
+
+			shortC := NewCursor(buf[:total-1])
+			var readShortErr error
+			for _, op := range ops {
+				before := shortC.Offset()
+				var err error
+				switch op.kind {
+				case 0:
+					_, err = shortC.ReadU8()
+				case 1:
+					_, err = shortC.ReadU16()
+				case 2:
+					_, err = shortC.ReadU32()
+				case 3:
+					_, err = shortC.ReadU64()
+				case 4:
+					_, err = shortC.ReadBytes(len(op.data))
+				case 5:
+					err = shortC.Skip(op.skip)
+				}
+				if err != nil {
+					if !errors.Is(err, ErrShortBuffer) {
+						t.Fatalf("short cursor err=%v, want ErrShortBuffer", err)
+					}
+					if shortC.Offset() != before {
+						t.Fatalf("failed short read changed offset from %d to %d", before, shortC.Offset())
+					}
+					readShortErr = err
+					break
+				}
+			}
+			if readShortErr == nil {
+				t.Fatalf("replaying %d-byte ops from %d-byte cursor unexpectedly succeeded", total, total-1)
+			}
+
 			for _, badLen := range []int{-1, math.MinInt} {
 				if _, err := shortC.ReadBytes(badLen); !errors.Is(err, ErrLargeField) {
 					t.Fatalf("ReadBytes(%d) = %v, want ErrLargeField", badLen, err)

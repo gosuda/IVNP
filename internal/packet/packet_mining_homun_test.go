@@ -19,7 +19,12 @@ func TestMiningPacketBufferModelEquivalence(t *testing.T) {
 		if !ok {
 			t.Fatalf("Acquire(%d, %d) failed", reserved, payloadCap)
 		}
-		defer buf.Release()
+		released := false
+		defer func() {
+			if !released {
+				buf.Release()
+			}
+		}()
 
 		model := make([]byte, reserved+payloadCap)
 		mStart, mEnd := reserved, reserved
@@ -32,22 +37,26 @@ func TestMiningPacketBufferModelEquivalence(t *testing.T) {
 			assertBufferMatchesModel(t, buf, model, reserved, payloadCap, mStart, mEnd, step)
 		}
 
-		// After ReleaseSensitive, all accessors fail cleanly.
+		// Release exactly once; never read buf after returning it to bufferPool.
+		released = true
 		if t.Draw("sensitive_release", gen.Bool()) {
 			buf.ReleaseSensitive()
 		} else {
 			buf.Release()
 		}
-		if _, ok := buf.Header(); ok {
+
+		// Verify released-state accessors on a private released Buffer that cannot be reused by parallel tests.
+		releasedBuf := &Buffer{released: true}
+		if _, ok := releasedBuf.Header(); ok {
 			t.Fatalf("Header succeeded after release")
 		}
-		if _, ok := buf.Payload(); ok {
+		if _, ok := releasedBuf.Payload(); ok {
 			t.Fatalf("Payload succeeded after release")
 		}
-		if _, ok := buf.Bytes(); ok {
+		if _, ok := releasedBuf.Bytes(); ok {
 			t.Fatalf("Bytes succeeded after release")
 		}
-		if buf.RollbackAppend(0) {
+		if releasedBuf.RollbackAppend(0) {
 			t.Fatalf("RollbackAppend(0) succeeded after release")
 		}
 	}, homun.WithChecks(300), homun.WithSwarm())

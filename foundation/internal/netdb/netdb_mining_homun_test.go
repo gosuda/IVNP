@@ -16,6 +16,7 @@ import (
 
 func buildEd25519Identity(t *homun.T) (ed25519.PrivateKey, []byte) {
 	seed := t.Draw("id_seed", gen.Bytes32())
+	defer clear(seed[:])
 	priv := ed25519.NewKeyFromSeed(seed[:])
 	pub := priv[ed25519.SeedSize:]
 	// KeysAndCert: 256B crypto (X25519 in trailing 32B of first 256), 128B signing (Ed25519 in trailing 32B),
@@ -89,6 +90,7 @@ func TestMiningLeaseSet2EnforcesMaxLeaseSet2Keys(t *testing.T) {
 
 	homun.Check(t, func(t *homun.T) {
 		priv, id := buildEd25519Identity(t)
+		defer clear(priv)
 		keyCount := t.Draw("key_count", gen.IntRange(MaxLeaseSet2Keys+1, MaxLeaseSet2Keys+8))
 		keyTypes := make([]foundation.CryptoKeyType, keyCount)
 		for i := range keyTypes {
@@ -107,8 +109,11 @@ func TestMiningLeaseSet2OfflineSignatureAndExpiry(t *testing.T) {
 
 	homun.Check(t, func(t *homun.T) {
 		destPriv, id := buildEd25519Identity(t)
+		defer clear(destPriv)
 		offSeed := t.Draw("off_seed", gen.Bytes32())
+		defer clear(offSeed[:])
 		offPriv := ed25519.NewKeyFromSeed(offSeed[:])
+		defer clear(offPriv)
 
 		published := t.Draw("published", gen.WithEdges(gen.UintRange[uint32](100, 5000), 100, 5000))
 		expires := t.Draw("expires", gen.WithEdges(gen.UintRange[uint16](0, 1000), 0, 1, 600, 1000))
@@ -151,6 +156,7 @@ func TestMiningLeaseSet2OptionSortingAndMutationSafety(t *testing.T) {
 
 	homun.Check(t, func(t *homun.T) {
 		destPriv, id := buildEd25519Identity(t)
+		defer clear(destPriv)
 		// Unsorted options mapping: "b=1;a=1;" must be rejected.
 		unsorted := []byte{0, 8, 1, 'b', '=', 1, '1', ';', 1, 'a', '=', 1, '1', ';'}
 		binary.BigEndian.PutUint16(unsorted[:2], uint16(len(unsorted)-2))
@@ -181,8 +187,11 @@ func TestMiningMetaAndEncryptedLeaseSetOfflineAndMutation(t *testing.T) {
 
 	homun.Check(t, func(t *homun.T) {
 		destPriv, id := buildEd25519Identity(t)
+		defer clear(destPriv)
 		offSeed := t.Draw("off_seed", gen.Bytes32())
+		defer clear(offSeed[:])
 		offPriv := ed25519.NewKeyFromSeed(offSeed[:])
+		defer clear(offPriv)
 
 		// Valid MetaLeaseSet with offline signature.
 		published := t.Draw("pub", gen.UintRange[uint32](100, 5000))
@@ -324,6 +333,7 @@ func TestMiningRouterInfoAndCompressDiff(t *testing.T) {
 	// RouterInfo parsing & Verify & TamperBytes mutation safety.
 	homun.Check(t, func(t *homun.T) {
 		priv, id := buildEd25519Identity(t)
+		defer clear(priv)
 		var ri []byte
 		ri = append(ri, id...)
 		ri = binary.BigEndian.AppendUint64(ri, 123456789)
