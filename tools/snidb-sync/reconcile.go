@@ -230,11 +230,12 @@ func reconcileSingleExistingSlot(ctx context.Context, p *veil.SNIProfile, pr End
 
 	// Confirm PQ transitions first so a mixed-ECMP host (e.g. dns.quad9.net)
 	// does not prematurely strip FlagQUIC on an unconfirmed single PQ hit.
+	pqUncertain := false
 	if p.SupportsServerPQ() != pr.TLSServerPQ {
-		reconcileSlotPQFlag(ctx, p, pr, pr.TLSServerPQ, prober, res)
+		pqUncertain = reconcileSlotPQFlag(ctx, p, pr, pr.TLSServerPQ, prober, res)
 	}
 	wantQUIC := pr.QUICSupported
-	if wantQUIC && p.SupportsServerPQ() && !quicSupportsPQOrOpaque(pr) {
+	if wantQUIC && !pqUncertain && p.SupportsServerPQ() && !quicSupportsPQOrOpaque(pr) {
 		wantQUIC = false
 		res.Warnings = append(res.Warnings, fmt.Sprintf("slot %d (%s): TCP negotiated PQ but QUIC returned %s; keeping TCP-only", p.SlotID, p.Host, pr.QUICStatus))
 	}
@@ -245,14 +246,14 @@ func quicSupportsPQOrOpaque(pr EndpointProbe) bool {
 	return pr.QUICServerPQ || pr.QUICStatus == "RETRY" || pr.QUICStatus == "HS_ONLY"
 }
 
-func reconcileSlotPQFlag(ctx context.Context, p *veil.SNIProfile, pr EndpointProbe, wantPQ bool, prober Prober, res *ReconcileResult) {
+func reconcileSlotPQFlag(ctx context.Context, p *veil.SNIProfile, pr EndpointProbe, wantPQ bool, prober Prober, res *ReconcileResult) bool {
 	confirmed, mixed := confirmPQTransition(ctx, prober, p.FallbackAddr, p.Host, wantPQ)
 	if mixed {
 		res.Warnings = append(res.Warnings, fmt.Sprintf("slot %d (%s): mixed ECMP PQ/X25519 responses observed; keeping FlagServerPQ=%t", p.SlotID, p.Host, p.SupportsServerPQ()))
-		return
+		return true
 	}
 	if !confirmed {
-		return
+		return true
 	}
 	if wantPQ {
 		p.Flags |= veil.SNIFlagServerPQ
@@ -266,6 +267,7 @@ func reconcileSlotPQFlag(ctx context.Context, p *veil.SNIProfile, pr EndpointPro
 		Detail:  fmt.Sprintf("FlagServerPQ %t -> %t (curve=%v)", !wantPQ, wantPQ, pr.TLSCurve),
 		Applied: true,
 	})
+	return false
 }
 
 func reconcileSlotQUICFlag(p *veil.SNIProfile, pr EndpointProbe, wantQUIC, allowPromotion bool, res *ReconcileResult) {

@@ -7,7 +7,6 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha512"
-	"encoding/base64"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -80,17 +79,9 @@ func BuildSU3(peers []PeerRecord, signerID string, privKey *rsa.PrivateKey, now 
 
 	// 4. Stream ZIP archive of routerInfos directly after the SU3 preamble.
 	zipWriter := zip.NewWriter(buf)
-	const (
-		riPrefix = "routerInfo-"
-		riSuffix = ".dat"
-		riB64Len = 43 // base64.RawURLEncoding.EncodedLen(foundation.HashLength)
-	)
-	var nameBuf [len(riPrefix) + riB64Len + len(riSuffix)]byte
-	copy(nameBuf[:], riPrefix)
-	copy(nameBuf[len(riPrefix)+riB64Len:], riSuffix)
 	for i := range peers {
-		base64.RawURLEncoding.Encode(nameBuf[len(riPrefix):len(riPrefix)+riB64Len], peers[i].Hash[:])
-		w, err := zipWriter.Create(string(nameBuf[:]))
+		name := "routerInfo-" + foundation.EncodeI2PBase64(peers[i].Hash[:]) + ".dat"
+		w, err := zipWriter.Create(name)
 		if err != nil {
 			return nil, err
 		}
@@ -260,6 +251,10 @@ func InspectSU3Archive(su3Data []byte) (peerCount int, floodfillCount int, err e
 		return 0, 0, fmt.Errorf("read su3 zip payload: %w", err)
 	}
 
+	const maxInspectEntries = 4096
+	const maxInspectTotalBytes int64 = 64 << 20
+	var totalBytes int64
+	var inspected int
 	for _, f := range zr.File {
 		if f.FileInfo().IsDir() {
 			continue
@@ -268,20 +263,30 @@ func InspectSU3Archive(su3Data []byte) (peerCount int, floodfillCount int, err e
 		if !strings.HasPrefix(baseName, "routerInfo-") || !strings.HasSuffix(baseName, ".dat") {
 			continue
 		}
-		peerCount++
+		inspected++
+		if inspected > maxInspectEntries {
+			break
+		}
 		rc, openErr := f.Open()
 		if openErr != nil {
 			continue
 		}
-		raw, readErr := io.ReadAll(rc)
+		raw, readErr := io.ReadAll(io.LimitReader(rc, maxDedicatedSeedFileBytes+1))
 		_ = rc.Close()
-		if readErr != nil {
+		if readErr != nil || len(raw) == 0 || len(raw) > maxDedicatedSeedFileBytes {
 			continue
 		}
-		if info, parseErr := foundation.NetworkDatabaseParseRouterInfo(raw); parseErr == nil {
-			if foundation.NetworkDatabaseIsReachableFloodfill(info) {
-				floodfillCount++
-			}
+		totalBytes += int64(len(raw))
+		if totalBytes > maxInspectTotalBytes {
+			break
+		}
+		info, parseErr := foundation.NetworkDatabaseParseRouterInfo(raw)
+		if parseErr != nil {
+			continue
+		}
+		peerCount++
+		if foundation.NetworkDatabaseIsReachableFloodfill(info) {
+			floodfillCount++
 		}
 	}
 	return peerCount, floodfillCount, nil

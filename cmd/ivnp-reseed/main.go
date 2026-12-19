@@ -167,6 +167,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 	if err := flags.Parse(args); err != nil {
 		return 2
 	}
+	if *netID == 0 || *netID > 255 {
+		fmt.Fprintf(stderr, "invalid -netid %d: must be between 1 and 255\n", *netID)
+		return 2
+	}
 	seedPhrase := resolveSeedPhrase(*seedPhraseFlag)
 	kdf, err := parseSeedKDF(*seedKDFName)
 	if err != nil {
