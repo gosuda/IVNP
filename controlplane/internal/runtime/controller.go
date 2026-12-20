@@ -1212,16 +1212,10 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 	if cfg.VTLS.Enabled && cfg.VQUIC.Enabled &&
 		cfg.VTLS.DeniedProviders == cfg.VQUIC.DeniedProviders &&
 		cfg.VTLS.AllowMITMBypass == cfg.VQUIC.AllowMITMBypass {
-		seedHasher := sha256.New()
-		seedHasher.Write([]byte("ivnp-veil-picker-seed-v1"))
-		seedHasher.Write(bundle.Router.Hash[:])
-		seedHasher.Write(vtlsKey)
-		seedHasher.Write(vquicKey)
-		var netIDBytes [4]byte
-		binary.BigEndian.PutUint32(netIDBytes[:], uint32(cfg.Network.ID))
-		seedHasher.Write(netIDBytes[:])
 		var pickerSeed [32]byte
-		seedHasher.Sum(pickerSeed[:0])
+		if _, err := cryptorand.Read(pickerSeed[:]); err != nil {
+			return nil, fmt.Errorf("generate shared veil picker seed: %w", err)
+		}
 		sharedVeilPicker = dataplane.VeilNewSNIPicker(dataplane.VeilSNIPickerConfig{
 			LocalSeed:       pickerSeed,
 			DeniedProviders: dataplane.VeilSNIProviderMask(cfg.VTLS.DeniedProviders),

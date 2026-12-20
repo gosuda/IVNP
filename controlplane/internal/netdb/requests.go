@@ -802,12 +802,12 @@ func (m *RequestManager) expireHedgeDeadlineLocked(key requestKey, req *pendingR
 	if req.activeCount() != 1 {
 		return false, false
 	}
-	req.hedged = true
 	next, terminal := m.prepareSendLocked(key, req, 2)
 	if terminal != nil {
 		return true, m.completeLocked(key, req, terminal)
 	}
 	if next != nil {
+		req.hedged = true
 		*work = append(*work, *next)
 		return false, false
 	}
@@ -1182,7 +1182,7 @@ func (m *RequestManager) dispatch(ctx context.Context, work sendWork) error {
 		if work.request.activeCount() == 0 {
 			work.request.hedgeDeadline = 0
 		}
-		if !work.request.hasUnsettledSent() && work.request.inFlightCount == 0 {
+		if !work.request.hasUnsettledSent() && work.request.inFlightCount == 0 && !work.request.hasRefreshing() {
 			if m.completeLocked(work.key, work.request, err) {
 				notify = true
 			}
@@ -1208,7 +1208,7 @@ func (m *RequestManager) dispatch(ctx context.Context, work sendWork) error {
 		if work.request.activeCount() == 0 {
 			work.request.hedgeDeadline = 0
 		}
-		if !work.request.hasUnsettledSent() && work.request.inFlightCount == 0 {
+		if !work.request.hasUnsettledSent() && work.request.inFlightCount == 0 && !work.request.hasRefreshing() {
 			if m.completeLocked(work.key, work.request, ErrRequestManagerFull) {
 				notify = true
 			}
@@ -1400,7 +1400,7 @@ func (m *RequestManager) finishSendErrorLocked(work sendWork, ctxErr, sendErr er
 		req.hedgeDeadline = 0
 	}
 	if ctxErr != nil {
-		if !req.hasUnsettledSent() && req.inFlightCount == 0 {
+		if !req.hasUnsettledSent() && req.inFlightCount == 0 && !req.hasRefreshing() {
 			return nil, m.completeLocked(work.key, req, ctxErr)
 		}
 		return nil, req.inFlightCount == 0 && req.responseDeadline > 0
@@ -1408,7 +1408,7 @@ func (m *RequestManager) finishSendErrorLocked(work sendWork, ctxErr, sendErr er
 	m.promoteFallbackLocked(req)
 	next, terminal := m.prepareSendLocked(work.key, req, req.maxActiveLocked(m.hedgeTimeoutMillis))
 	if next == nil && (terminal == nil || errors.Is(terminal, ErrNoFloodfill)) {
-		if !req.hasUnsettledSent() && req.inFlightCount == 0 {
+		if !req.hasUnsettledSent() && req.inFlightCount == 0 && !req.hasRefreshing() {
 			terminal = sendErr
 		} else {
 			terminal = nil

@@ -639,6 +639,10 @@ func (s *Session) popWriteReq(wait bool) (req ntcp2WriteReq, isFinal bool, ok bo
 	q := &s.writeQueue
 	for {
 		q.mu.Lock()
+		if q.closed || s.closedFlag.Load() {
+			q.mu.Unlock()
+			return ntcp2WriteReq{}, false, false
+		}
 		for q.count > 0 {
 			entry := q.ring[q.head]
 			q.ring[q.head] = ntcp2WriteReq{}
@@ -662,7 +666,7 @@ func (s *Session) popWriteReq(wait bool) (req ntcp2WriteReq, isFinal bool, ok bo
 			q.mu.Unlock()
 			return entry, true, true
 		}
-		if q.closed || q.writeClosed || s.closedFlag.Load() {
+		if q.writeClosed {
 			q.mu.Unlock()
 			return ntcp2WriteReq{}, false, false
 		}

@@ -3344,11 +3344,16 @@ func (m *SSU2Manager) handleAuthJob(job ssu2ReceiveJob, plainBuf []byte) {
 	}
 	packet := job.batch.batch.Packets()[job.index]
 	remote := job.batch.addresses[job.index]
+	sensitive := false
 	var err error
 	if job.session != nil {
-		_, err = m.handleEstablishedPacketRecovered(job.session, job.destID, packet.Data[:packet.Len], remote, plainBuf)
+		sensitive, err = m.handleEstablishedPacketRecovered(job.session, job.destID, packet.Data[:packet.Len], remote, plainBuf)
 	} else {
+		sensitive = true
 		err = m.handlePacketRecovered(packet.Data[:packet.Len], remote)
+	}
+	if sensitive {
+		clear(packet.Data[:packet.Len])
 	}
 	if err != nil && m.logger != nil {
 		// ingress.Report already records the recovered panic. The
@@ -3689,10 +3694,7 @@ func (m *SSU2Manager) MatchInboundPacket(packet []byte, remote netip.AddrPort) b
 		return false
 	}
 	endpoint := netip.AddrPortFrom(remote.Addr().Unmap(), remote.Port())
-	// Load pending counts BEFORE sessionMaps snapshot (publish-before-decrement).
 	hasOutboundPending := m.outboundPendingCount.Load() > 0
-	hasInboundPending := !m.outboundOnly && m.inboundPendingCount.Load() > 0
-	snap := m.sessionMaps.Load()
 	if hasOutboundPending {
 		m.mu.RLock()
 		outbound := m.outboundAddr[endpoint]
@@ -3710,6 +3712,11 @@ func (m *SSU2Manager) MatchInboundPacket(packet []byte, remote netip.AddrPort) b
 			}
 		}
 	}
+	// Load inboundPendingCount BEFORE sessionMaps snapshot (publish-before-decrement)
+	// and AFTER any outbound handshake check so newly installed outbound sessions
+	// are always visible.
+	hasInboundPending := !m.outboundOnly && m.inboundPendingCount.Load() > 0
+	snap := m.sessionMaps.Load()
 	// Check established Data/SessionConfirmed sessions first (99.9%+ of traffic)
 	// before falling back to handshake SessionRequest/OutOfSession probes.
 	if destinationID, err := dataplanessu2.PeekDestinationID(packet, m.introKey); err == nil {
@@ -3739,8 +3746,6 @@ func (m *SSU2Manager) handlePacket(packet []byte, remote netip.AddrPort) {
 	// connection and is the only inbound class whose first header key is remote.
 	endpoint := netip.AddrPortFrom(remote.Addr().Unmap(), remote.Port())
 	hasOutboundPending := m.outboundPendingCount.Load() > 0
-	hasInboundPending := !m.outboundOnly && m.inboundPendingCount.Load() > 0
-	snap := m.sessionMaps.Load()
 	if hasOutboundPending {
 		m.mu.RLock()
 		outbound := m.outboundAddr[endpoint]
@@ -3758,6 +3763,11 @@ func (m *SSU2Manager) handlePacket(packet []byte, remote netip.AddrPort) {
 			return
 		}
 	}
+	// Load inboundPendingCount BEFORE sessionMaps snapshot and AFTER handleOutbound,
+	// because handleOutbound may wait on pending.parseMu while sendSessionConfirmed
+	// installs and publishes the new session.
+	hasInboundPending := !m.outboundOnly && m.inboundPendingCount.Load() > 0
+	snap := m.sessionMaps.Load()
 	if destinationID, err := dataplanessu2.PeekDestinationID(packet, m.introKey); err == nil {
 		var (
 			pending *ssu2InboundPending
@@ -4475,12 +4485,12 @@ func (m *SSU2Manager) sendSessionConfirmed(pending *ssu2OutboundPending) {
 		m.markOutboundFailed(pending, err)
 		return
 	}
-	send, receive, err := pending.initiator.DataCiphers(m.introKey)
+	pnHashSalt, err := randomSSU2HashSalt()
 	if err != nil {
 		m.markOutboundFailed(pending, err)
 		return
 	}
-	pnHashSalt, err := randomSSU2HashSalt()
+	send, receive, err := pending.initiator.DataCiphers(m.introKey)
 	if err != nil {
 		m.markOutboundFailed(pending, err)
 		return
@@ -4797,12 +4807,12 @@ func (m *SSU2Manager) processSessionConfirmedLocked(packet []byte, pending *ssu2
 		m.removeInboundHeld(destinationID, pending)
 		return
 	}
-	send, receive, err := pending.responder.DataCiphers(peerIntro)
+	pnHashSalt, err := randomSSU2HashSalt()
 	if err != nil {
 		m.removeInboundHeld(destinationID, pending)
 		return
 	}
-	pnHashSalt, err := randomSSU2HashSalt()
+	send, receive, err := pending.responder.DataCiphers(peerIntro)
 	if err != nil {
 		m.removeInboundHeld(destinationID, pending)
 		return
