@@ -428,4 +428,12 @@ func TestMiningUPnPSOAPRejectsCrossOriginRedirectsAndOriginMismatch(t *testing.T
 	if !locationMatchesSender(locMatch, &net.UDPAddr{IP: net.IPv4(192, 168, 1, 1), Port: 1900}) {
 		t.Fatal("locationMatchesSender rejected matching sender IP")
 	}
+	pipe := sim.NewPipeHTTP(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("<root>" + strings.Repeat(" ", 1<<20) + "</root>"))
+	}))
+	defer pipe.Close()
+	if _, err := (&Client{HTTPClient: pipe.Client()}).Describe(t.Context(), locMatch); err == nil || !strings.Contains(err.Error(), "exceeds 1 MiB") {
+		t.Fatalf("Describe oversized body err = %v, want exceeds 1 MiB", err)
+	}
+	pipe.Wait()
 }

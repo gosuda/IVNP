@@ -50,7 +50,7 @@ func (c *Client) Describe(ctx context.Context, location *url.URL) (Gateway, erro
 		return Gateway{}, fmt.Errorf("upnp: device description returned HTTP %d", response.StatusCode)
 	}
 
-	description, err := parseDescription(io.LimitReader(response.Body, 1<<20))
+	description, err := parseDescription(response.Body)
 	if err != nil {
 		return Gateway{}, err
 	}
