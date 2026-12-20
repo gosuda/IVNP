@@ -1234,13 +1234,18 @@ func (n *TunnelNetwork) handleSynchronize(ctx context.Context, delivery Delivery
 	peerFull := n.inboundPeers[key.from] >= maxInboundStreamsPerPeer
 	n.mu.RUnlock()
 	if existing != nil {
-		existing.setPeerMaxPayloadSize(peerMaxPayloadSize)
 		// Repeated SYNs while our SYN-ACK remains unacknowledged prove the
 		// reply route is silent (e.g. the peer rebuilt a dead inbound tunnel
 		// and bundled a fresh LeaseSet). Rotate the silent route before
 		// replying so the next SYN-ACK resolves a live outbound circuit/lease.
 		existing.mu.Lock()
-		established := existing.remoteID != 0 && len(existing.coldState.synchronize) == 0
+		if existing.remoteID == 0 || existing.isDoneLocked() || existing.reset || existing.coldState.localReset {
+			existing.mu.Unlock()
+			return net.ErrClosed
+		}
+		if len(existing.coldState.synchronize) != 0 {
+			existing.updatePeerMaxPayloadSizeLocked(peerMaxPayloadSize)
+		}
 		rotate := len(existing.coldState.synchronize) != 0 && existing.coldState.syncRetries >= 2
 		var rotator SilentRouteRotator
 		if rotate {
@@ -1252,10 +1257,7 @@ func (n *TunnelNetwork) handleSynchronize(ctx context.Context, delivery Delivery
 		} else if rotate && n.routeFailureObserver != nil {
 			n.routeFailureObserver.ReportRouteSilent(existing.peer)
 		}
-		if established {
-			return existing.sendDuplicateSynchronize(ctx)
-		}
-		return existing.sendSynchronize(ctx, false)
+		return existing.resendInboundSynchronize(ctx)
 	}
 	if peerFull {
 		return ErrTunnelBackpressure
@@ -1370,10 +1372,6 @@ func (n *TunnelNetwork) runInboundSYN(ctx context.Context, key inboundKey, prep 
 		feedback, err = n.handshakeObserver.PrepareHandshake(ctx, delivery.From)
 	}
 	if err != nil {
-		return
-	}
-	if ctx.Err() != nil {
-		cancelHandshakeFeedback(feedback)
 		return
 	}
 	_ = n.finishSynchronize(ctx, delivery, packet, key, prep, listener, peer, peerMaxPayloadSize, feedback)
@@ -3512,30 +3510,61 @@ func (c *tunnelConn) sendSynchronize(ctx context.Context, originator bool) error
 	return err
 }
 
-// sendDuplicateSynchronize replies to a delayed duplicate SYN on an already
-// established inbound stream without re-arming SYN-ACK retransmissions or
-// aborting the live stream if the outbound queue is transiently full.
-func (c *tunnelConn) sendDuplicateSynchronize(_ context.Context) error {
+// resendInboundSynchronize replies to a duplicate SYN atomically under c.mu.
+// Established streams receive a stateless, expendable SYN-ACK without
+// re-arming SYN-ACK retransmissions or aborting the live stream on backpressure.
+func (c *tunnelConn) resendInboundSynchronize(_ context.Context) error {
 	c.mu.Lock()
+	if c.remoteID == 0 || c.isDoneLocked() || c.reset || c.coldState.localReset {
+		c.mu.Unlock()
+		return net.ErrClosed
+	}
 	packet := Packet{
 		SendStreamID:    c.remoteID,
 		ReceiveStreamID: c.localID,
 		Sequence:        0,
 		Flags:           FlagSynchronize | FlagSignatureIncluded | FlagFromIncluded | FlagMaxPacketSize,
 	}
-	c.mu.Unlock()
+	if len(c.coldState.synchronize) == 0 {
+		c.mu.Unlock()
+		wire, err := c.network.signedControl(packet, controlOptions{includeFrom: true, includeMax: true})
+		if err != nil {
+			return err
+		}
+		wire, lease := leaseWire(wire)
+		return c.queueProtocolRequest(sendRequest{
+			connection: c,
+			wire:       wire,
+			lease:      lease,
+			ctx:        c.network.ctx,
+			expendable: true,
+		})
+	}
 	wire, err := c.network.signedControl(packet, controlOptions{includeFrom: true, includeMax: true})
+	var lease *wireLease
+	abortOnFailure := c.coldState.handshakeFeedback == nil
+	if err == nil {
+		wire, lease = leaseWire(wire)
+		c.releaseSynchronizeLocked()
+		c.coldState.synchronize = wire
+		c.coldState.synchronizeLease = lease
+		c.coldState.syncSentNano = c.network.now()
+		c.coldState.syncRetries++
+		lease.retain()
+	}
+	c.mu.Unlock()
 	if err != nil {
 		return err
 	}
-	wire, lease := leaseWire(wire)
-	return c.queueProtocolRequest(sendRequest{
-		connection: c,
-		wire:       wire,
-		lease:      lease,
-		ctx:        c.network.ctx,
-		expendable: true,
-	})
+	err = c.queueProtocolRequest(sendRequest{connection: c, wire: wire, lease: lease, ctx: c.network.ctx, abortOnFailure: abortOnFailure})
+	if err != nil {
+		c.mu.Lock()
+		if len(c.coldState.synchronize) != 0 && &c.coldState.synchronize[0] == &wire[0] {
+			c.releaseSynchronizeLocked()
+		}
+		c.mu.Unlock()
+	}
+	return err
 }
 
 // +checklocks:c.mu

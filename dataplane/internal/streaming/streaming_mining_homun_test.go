@@ -433,6 +433,28 @@ func TestCongestionWindowAndRTOSoftening(t *testing.T) {
 	}, homun.WithChecks(250), homun.WithSwarm(), homun.WithPropID("streaming_cwnd_rto_invariants"))
 }
 
+func TestRTOSoftenForMigrationCapsRTTVARAndRespectsWideMargin(t *testing.T) {
+	t.Parallel()
+	rto := NewRTOEstimatorWithOptions(InitialRTO, MinRTO, true)
+	rto.Observe(time.Millisecond)
+	for range 100 {
+		rto.SoftenForMigration()
+		if rto.RTTVAR() < 0 || rto.RTTVAR() > MaxRTO {
+			t.Fatalf("RTTVAR=%v outside [0, %v]", rto.RTTVAR(), MaxRTO)
+		}
+		if rto.RTO() < MinRTO || rto.RTO() > MaxRTO {
+			t.Fatalf("RTO=%v outside [%v, %v]", rto.RTO(), MinRTO, MaxRTO)
+		}
+	}
+	wideRTO := NewRTOEstimatorWithOptions(InitialRTO, time.Millisecond, true)
+	wideRTO.Observe(time.Millisecond)
+	wideRTO.SoftenForMigration()
+	// wideMargin floor is 25ms, so SRTT (1ms) + 25ms = 26ms.
+	if wideRTO.RTO() < 26*time.Millisecond {
+		t.Fatalf("wideMargin SoftenForMigration RTO=%v, want >= 26ms", wideRTO.RTO())
+	}
+}
+
 type staticErr string
 
 func (e staticErr) Error() string { return string(e) }

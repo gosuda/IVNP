@@ -3,6 +3,7 @@ package streamingtunnel
 import (
 	"context"
 	"errors"
+	"net"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -562,4 +563,75 @@ func miningSYNFrom(tb testing.TB, peer, server *TunnelNetwork, streamID uint32) 
 		tb.Fatal(err)
 	}
 	return Delivery{From: peer.localHash, To: server.localHash, FromPort: 1234, ToPort: 80, Protocol: ProtocolStreaming, Payload: wire}
+}
+
+func TestDuplicateSYNOnResetOrClosedStreamReturnsClosed(t *testing.T) {
+	t.Parallel()
+	server, listener := miningNewSYNServer(t, nil)
+	peer := miningNewSYNPeer(t)
+	syn := miningSYNFrom(t, peer, server, 4242)
+	pkt, err := dataplanestreaming.ParseWithLimit(syn.Payload, server.effectiveMaxPacketSize())
+	if err != nil {
+		t.Fatalf("parse SYN failed: %v", err)
+	}
+	if err := server.handleSynchronize(t.Context(), syn, pkt); err != nil {
+		t.Fatalf("initial SYN failed: %v", err)
+	}
+	conn, err := listener.Accept()
+	if err != nil {
+		t.Fatalf("Accept failed: %v", err)
+	}
+	tc := conn.(*tunnelConn)
+	tc.mu.Lock()
+	tc.reset = true
+	tc.mu.Unlock()
+	if err := server.handleSynchronize(t.Context(), syn, pkt); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("duplicate SYN on reset stream = %v, want net.ErrClosed", err)
+	}
+	tc.mu.Lock()
+	tc.reset = false
+	tc.coldState.localReset = true
+	tc.mu.Unlock()
+	if err := server.handleSynchronize(t.Context(), syn, pkt); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("duplicate SYN on locally reset stream = %v, want net.ErrClosed", err)
+	}
+	tc.abort(false)
+	if err := tc.resendInboundSynchronize(t.Context()); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("resendInboundSynchronize on aborted stream = %v, want net.ErrClosed", err)
+	}
+}
+
+func TestResendInboundSynchronizeDoesNotRearmEstablishedStream(t *testing.T) {
+	t.Parallel()
+	server, listener := miningNewSYNServer(t, nil)
+	peer := miningNewSYNPeer(t)
+	syn := miningSYNFrom(t, peer, server, 5151)
+	pkt, err := dataplanestreaming.ParseWithLimit(syn.Payload, server.effectiveMaxPacketSize())
+	if err != nil {
+		t.Fatalf("parse SYN failed: %v", err)
+	}
+	if err := server.handleSynchronize(t.Context(), syn, pkt); err != nil {
+		t.Fatalf("initial SYN failed: %v", err)
+	}
+	conn, err := listener.Accept()
+	if err != nil {
+		t.Fatalf("Accept failed: %v", err)
+	}
+	tc := conn.(*tunnelConn)
+	defer tc.abort(false)
+	tc.mu.Lock()
+	tc.releaseSynchronizeLocked()
+	tc.coldState.handshakeFeedback = nil
+	retriesBefore := tc.coldState.syncRetries
+	tc.mu.Unlock()
+	if err := tc.resendInboundSynchronize(t.Context()); err != nil {
+		t.Fatalf("resendInboundSynchronize on established stream = %v", err)
+	}
+	tc.mu.Lock()
+	synLen := len(tc.coldState.synchronize)
+	retriesAfter := tc.coldState.syncRetries
+	tc.mu.Unlock()
+	if synLen != 0 || retriesAfter != retriesBefore {
+		t.Fatalf("established stream re-armed synchronize len=%d retries=%d (want 0, %d)", synLen, retriesAfter, retriesBefore)
+	}
 }
