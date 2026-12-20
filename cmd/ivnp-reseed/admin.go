@@ -476,7 +476,7 @@ func (s *ReseedAdminServer) handleRefresh(w http.ResponseWriter, r *http.Request
 }
 
 func readAdminImportWires(r *http.Request) ([][]byte, error) {
-	contentType := ascii.Lower(strings.TrimSpace(r.Header.Get("Content-Type")))
+	contentType := ascii.Lower(ascii.TrimSpace(r.Header.Get("Content-Type")))
 	if strings.HasPrefix(contentType, "application/json") {
 		body, err := bounds.ReadAll(r.Body, maxReseedAdminJSONBytes, 0)
 		if errors.Is(err, bounds.ErrLimitExceeded) {

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"gosuda.org/ivnp/interfaces/destination"
+	"gosuda.org/ivnp/internal/ascii"
 	"gosuda.org/ivnp/internal/ingress"
 	"gosuda.org/ivnp/internal/netaddr"
 	"gosuda.org/ivnp/internal/relay"
@@ -188,7 +189,7 @@ func (s *Server) handleStream(connection *serverConnection, cmd command) (bool, 
 			return true, connection.writeLine("STREAM STATUS RESULT=I2P_ERROR MESSAGE=SSL_UNSUPPORTED")
 		}
 		host := cmd.values["HOST"]
-		if host == "" {
+		if host == "" || ascii.EqualFold(host, "localhost") {
 			remoteHost, _, _ := net.SplitHostPort(connection.RemoteAddr().String())
 			host = remoteHost
 		}

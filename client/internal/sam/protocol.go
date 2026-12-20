@@ -455,6 +455,9 @@ func (s *Server) removeSubsession(connection *serverConnection, cmd command) err
 }
 
 func parseStyle(value string) (sessionStyle, bool) {
+	if !ascii.IsASCII(value) {
+		return "", false
+	}
 	switch sessionStyle(strings.ToUpper(value)) {
 	case styleStream, styleDatagram, styleDatagram2, styleDatagram3, styleRaw, stylePrimary:
 		return sessionStyle(strings.ToUpper(value)), true

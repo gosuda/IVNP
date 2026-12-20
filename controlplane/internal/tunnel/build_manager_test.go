@@ -2210,6 +2210,7 @@ func TestBuildManagerLockingCustomSchedulerDeadlockFreeAndClampedDelay(t *testin
 
 	t.Run("joining_cancel_vs_release", func(t *testing.T) {
 		var (
+			schedMu   sync.Mutex
 			entryMu   sync.Mutex
 			callback  func()
 			inNow     = make(chan struct{}, 1)
@@ -2229,9 +2230,9 @@ func TestBuildManagerLockingCustomSchedulerDeadlockFreeAndClampedDelay(t *testin
 				return 500
 			},
 			Schedule: func(_ time.Duration, cb func()) func() {
-				entryMu.Lock()
+				schedMu.Lock()
 				callback = cb
-				entryMu.Unlock()
+				schedMu.Unlock()
 				return func() {
 					// Joining cancel: blocks until an in-flight callback releases entryMu.
 					entryMu.Lock()
@@ -2250,11 +2251,13 @@ func TestBuildManagerLockingCustomSchedulerDeadlockFreeAndClampedDelay(t *testin
 		manager.pending[1].cancelDeadline = cancel
 		manager.mu.Unlock()
 
-		// Fire callback while holding entryMu.
+		// Fire callback while holding per-timer entryMu (not schedMu).
 		go func() {
 			defer close(cbDone)
-			entryMu.Lock()
+			schedMu.Lock()
 			cb := callback
+			schedMu.Unlock()
+			entryMu.Lock()
 			if cb != nil {
 				cb()
 			}
@@ -2273,6 +2276,85 @@ func TestBuildManagerLockingCustomSchedulerDeadlockFreeAndClampedDelay(t *testin
 		close(releaseGo)
 		<-cbDone
 		<-released
+	})
+
+	t.Run("joining_cancel_actual_expiry_and_grace", func(t *testing.T) {
+		type joiningTimer struct {
+			mu       sync.Mutex
+			cb       func()
+			canceled bool
+		}
+		var (
+			schedMu sync.Mutex
+			timers  []*joiningTimer
+			now     atomic.Uint64
+		)
+		now.Store(1_000)
+		manager, err := NewBuildManager(BuildManagerConfig{
+			Runtime:   dataplane.TunnelNewRuntime(dataplane.TunnelRuntimeConfig{}),
+			Sender:    buildDiscardSender{},
+			ReplyKeys: newBuildReplyRegistry(),
+			Now:       func() uint64 { return now.Load() },
+			Schedule: func(_ time.Duration, cb func()) func() {
+				tm := &joiningTimer{cb: cb}
+				schedMu.Lock()
+				timers = append(timers, tm)
+				schedMu.Unlock()
+				return func() {
+					// Per-timer joining cancel: would self-deadlock if invoked
+					// synchronously from tm.cb while tm.mu is held.
+					tm.mu.Lock()
+					tm.canceled = true
+					tm.mu.Unlock()
+				}
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer manager.ReleaseSensitive()
+
+		manager.mu.Lock()
+		manager.pending[1] = &pendingOutboundBuild{replyID: 1, deadline: 2_000}
+		manager.mu.Unlock()
+		cancel := manager.scheduleBuildDeadline(1_000, 2_000)
+		manager.mu.Lock()
+		manager.pending[1].cancelDeadline = cancel
+		manager.mu.Unlock()
+
+		// Advance clock to actual build deadline and fire timer 0 under its
+		// own joining lock: must expire into recent and schedule grace timer 1
+		// without self-deadlocking on timer 0's cancel.
+		now.Store(2_000)
+		schedMu.Lock()
+		t0 := timers[0]
+		schedMu.Unlock()
+		t0.mu.Lock()
+		t0.cb()
+		t0.mu.Unlock()
+
+		schedMu.Lock()
+		if len(timers) != 2 {
+			schedMu.Unlock()
+			t.Fatalf("scheduled timers after timeout = %d, want 2 (initial + grace)", len(timers))
+		}
+		t1 := timers[1]
+		schedMu.Unlock()
+
+		// Advance clock past grace deadline and fire timer 1 under its own
+		// joining lock: must purge recent without self-deadlocking.
+		now.Store(2_000 + uint64(buildReplyGracePeriod))
+		t1.mu.Lock()
+		t1.cb()
+		t1.mu.Unlock()
+
+		manager.mu.Lock()
+		remainingPending := len(manager.pending)
+		remainingRecent := len(manager.recent)
+		manager.mu.Unlock()
+		if remainingPending != 0 || remainingRecent != 0 {
+			t.Fatalf("remaining pending=%d recent=%d, want 0/0", remainingPending, remainingRecent)
+		}
 	})
 
 	t.Run("concurrent_schedule_expire_release", func(t *testing.T) {

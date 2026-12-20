@@ -1485,7 +1485,7 @@ func applyNAT(nat *NAT, values map[entryKey]string) error {
 			return invalid("nat", "natpmp_endpoint")
 		}
 		address := normalized.Addr()
-		if !address.Is4() || address.IsUnspecified() || address.IsLoopback() || address.IsMulticast() || normalized.Port() == 0 {
+		if !address.Is4() || !netaddr.IsDialableUnicast(address) || address.IsLoopback() || normalized.Port() == 0 {
 			return invalid("nat", "natpmp_endpoint")
 		}
 		nat.NATPMPEndpoint = normalized

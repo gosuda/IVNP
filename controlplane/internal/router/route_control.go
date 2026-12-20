@@ -272,7 +272,7 @@ func (s *StreamingTunnelSender) PrepareHandshake(ctx context.Context, remote fou
 	}
 	if receipt, ok := s.execution.RouteReceipt(remote); ok {
 		if !s.routeStillUsable(receipt) {
-			s.retireUnresponsiveRoute(receipt, receipt.Expires)
+			s.retireUnresponsiveRoute(receipt, receipt.Expires, false)
 		} else if !receipt.Confirmed() {
 			// A fresh handshake must not pin an installation a previous
 			// attempt never confirmed, but an unconfirmed route is not a
@@ -478,11 +478,11 @@ const sendFailureMarkMillis = 10_000
 
 // The caller holds lifecycleMu; reacquiring it can deadlock behind release.
 // +checklocksexclude:s.remoteMu
-func (s *StreamingTunnelSender) retireUnresponsiveRoute(receipt dataplane.RouterPreparedRouteReceipt, markExpires uint64) {
+func (s *StreamingTunnelSender) retireUnresponsiveRoute(receipt dataplane.RouterPreparedRouteReceipt, markExpires uint64, recordDirectFailure bool) {
 	s.remoteMu.Lock()
 	defer s.remoteMu.Unlock()
 	if s.execution.RetireUnresponsiveRoute(receipt) {
-		if receipt.Direct {
+		if recordDirectFailure && receipt.Direct && s.pathPolicy.Mode != destination.PathRelayed {
 			s.recordDirectFailureLocked(receipt.Remote)
 		}
 		s.recordFailedRouteLocked(receipt, markExpires)
@@ -502,7 +502,7 @@ func (s *StreamingTunnelSender) retireSilentRoute(receipt dataplane.RouterPrepar
 	s.remoteMu.Lock()
 	defer s.remoteMu.Unlock()
 	if s.execution.RetireUnresponsiveRoute(receipt) {
-		if receipt.Direct {
+		if receipt.Direct && s.pathPolicy.Mode != destination.PathRelayed {
 			s.recordDirectFailureLocked(receipt.Remote)
 		}
 		s.recordFailedRouteLocked(receipt, receipt.Expires)
@@ -1046,7 +1046,8 @@ func (s *StreamingTunnelSender) SendTunnel(ctx context.Context, delivery datapla
 func (s *StreamingTunnelSender) retireFailedRoute(receipt dataplane.RouterPreparedRouteReceipt, err error) error {
 	if errors.Is(err, dataplane.TunnelErrCircuitNotFound) || errors.Is(err, dataplane.RouterErrSessionUnavailable) ||
 		errors.Is(err, dataplane.RouterErrSSU2Session) || errors.Is(err, dataplane.RouterErrSSU2SendStalled) {
-		s.retireUnresponsiveRoute(receipt, min(receipt.Expires, s.now()+sendFailureMarkMillis))
+		recordDirect := !errors.Is(err, dataplane.TunnelErrCircuitNotFound)
+		s.retireUnresponsiveRoute(receipt, min(receipt.Expires, s.now()+sendFailureMarkMillis), recordDirect)
 	}
 	return err
 }

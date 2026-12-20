@@ -170,10 +170,8 @@ func (m *BuildManager) armVariableDeadline(replyID uint32) {
 		return
 	}
 	deadline := pending.deadline
-	schedule := m.schedule
-	fire := m.deadlineFire
 	m.mu.Unlock()
-	cancel := schedule(customDeadlineDelay(now, deadline), fire)
+	cancel := m.scheduleCustomDeadline(now, deadline)
 	m.mu.Lock()
 	if !m.released && m.pendingVariable[replyID] == pending && pending.cancelDeadline == nil {
 		pending.cancelDeadline = cancel

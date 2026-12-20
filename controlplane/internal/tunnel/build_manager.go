@@ -230,7 +230,8 @@ func (r *synchronizedReader) readFull(dst []byte) error {
 
 // BuildScheduleFunc schedules one bounded build-deadline or retry-backoff
 // callback and returns an idempotent cancellation function. The callback must
-// not run synchronously.
+// not run synchronously and must not hold locks acquired by BuildScheduleFunc
+// itself; per-timer joining cancellation locks are supported.
 type BuildScheduleFunc func(time.Duration, func()) func()
 
 // BuildManager creates and processes short-record and compatibility variable
@@ -2249,7 +2250,7 @@ func (m *BuildManager) expireUnderLifecycleLock(nowMillis uint64, fromTimer bool
 		cancel()
 	}
 	for _, recent := range graceSchedules {
-		cancel := m.schedule(customDeadlineDelay(nowMillis, recent.deadline), m.deadlineFire)
+		cancel := m.scheduleCustomDeadline(nowMillis, recent.deadline)
 		m.installRecentCancelDeadline(recent, cancel)
 	}
 
@@ -2761,10 +2762,8 @@ func (m *BuildManager) armOutboundDeadline(replyID uint32, sentAt uint64) {
 		return
 	}
 	deadline := pending.deadline
-	schedule := m.schedule
-	fire := m.deadlineFire
 	m.mu.Unlock()
-	cancel := schedule(customDeadlineDelay(now, deadline), fire)
+	cancel := m.scheduleCustomDeadline(now, deadline)
 	m.mu.Lock()
 	if !m.released && m.pending[replyID] == pending && pending.cancelDeadline == nil {
 		pending.cancelDeadline = cancel
@@ -2792,10 +2791,8 @@ func (m *BuildManager) armInboundDeadline(replyID uint32, sentAt uint64) {
 		return
 	}
 	deadline := pending.deadline
-	schedule := m.schedule
-	fire := m.deadlineFire
 	m.mu.Unlock()
-	cancel := schedule(customDeadlineDelay(now, deadline), fire)
+	cancel := m.scheduleCustomDeadline(now, deadline)
 	m.mu.Lock()
 	if !m.released && m.pendingInbound[replyID] == pending && pending.cancelDeadline == nil {
 		pending.cancelDeadline = cancel
@@ -2858,7 +2855,31 @@ func (m *BuildManager) scheduleBuildDeadline(now, deadline uint64) func() {
 		m.mu.Unlock()
 		return nil
 	}
-	return m.schedule(customDeadlineDelay(now, deadline), m.deadlineFire)
+	return m.scheduleCustomDeadline(now, deadline)
+}
+
+// scheduleCustomDeadline wraps a custom deadline timer so that once its
+// callback begins executing, cancel skips invoking the scheduler's raw cancel
+// hook. This prevents self-deadlock (and pairwise AB-BA deadlock across
+// concurrently firing timers) when a custom BuildScheduleFunc implements
+// per-timer joining cancellation.
+//
+// +checklocksexclude:m.mu
+func (m *BuildManager) scheduleCustomDeadline(now, deadline uint64) func() {
+	var fired atomic.Bool
+	rawCancel := m.schedule(customDeadlineDelay(now, deadline), func() {
+		fired.Store(true)
+		m.deadlineFire()
+	})
+	if rawCancel == nil {
+		return nil
+	}
+	return func() {
+		if fired.Load() {
+			return
+		}
+		rawCancel()
+	}
 }
 
 // +checklocks:m.mu

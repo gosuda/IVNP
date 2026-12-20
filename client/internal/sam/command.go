@@ -57,7 +57,7 @@ func parseCommand(line string, maxValues int) (command, error) {
 }
 
 func tokenizeInto(line string, dst []string) ([]string, error) {
-	s := strings.TrimSpace(line)
+	s := ascii.TrimSpace(line)
 	if s == "" {
 		return dst, nil
 	}

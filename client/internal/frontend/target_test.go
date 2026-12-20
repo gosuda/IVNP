@@ -61,9 +61,9 @@ func TestSameHTTPOriginAndRouterHashRejectUnicodeFolding(t *testing.T) {
 	if validClearnetHost("example.\u212a") {
 		t.Fatal("validClearnetHost accepted Kelvin sign U+212A")
 	}
-	for _, bad := range []string{"fe80::1%eth0", "::1%foo/bar", "::ffff:127.0.0.1%eth0"} {
+	for _, bad := range []string{"fe80::1%eth0", "::1%foo/bar", "::ffff:127.0.0.1%eth0", "1.2.3.4."} {
 		if validClearnetHost(bad) {
-			t.Fatalf("validClearnetHost(%q) = true, want false (zoned IPv6)", bad)
+			t.Fatalf("validClearnetHost(%q) = true, want false", bad)
 		}
 	}
 	for _, good := range []string{"1.2.3.4", "2001:db8::1", "example.com"} {

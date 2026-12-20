@@ -450,7 +450,7 @@ func isLoopbackHost(host string) bool {
 }
 
 func normalizedRequestHost(hostPort string) string {
-	host := strings.TrimSpace(hostPort)
+	host := ascii.TrimSpace(hostPort)
 	if parsedHost, _, err := net.SplitHostPort(host); err == nil {
 		host = parsedHost
 	} else if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
@@ -463,7 +463,11 @@ func normalizedRequestHost(hostPort string) string {
 		}
 		return norm.String()
 	}
-	return ascii.Lower(strings.TrimSuffix(host, "."))
+	lower, ok := ascii.LowerStrict(strings.TrimSuffix(host, "."))
+	if !ok {
+		return ""
+	}
+	return lower
 }
 
 // requestIsLocalLoopback reports whether r arrived directly from a loopback
@@ -907,7 +911,7 @@ func sameOriginRequest(r *http.Request) bool {
 }
 
 func canonicalHostPort(hostPort, defaultPort string) (string, string, bool) {
-	trimmed := strings.TrimSpace(hostPort)
+	trimmed := ascii.TrimSpace(hostPort)
 	if trimmed == "" {
 		return "", "", false
 	}
