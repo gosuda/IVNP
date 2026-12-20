@@ -52,6 +52,8 @@ func NewRTOEstimatorWithOptions(initial, minRTO time.Duration, wideMargin bool) 
 func (r *RTOEstimator) Observe(sample time.Duration) {
 	if sample <= 0 {
 		sample = time.Nanosecond
+	} else if sample > MaxRTO {
+		sample = MaxRTO
 	}
 	if !r.valid {
 		r.srtt = sample
@@ -107,9 +109,12 @@ func (r *RTOEstimator) SoftenForMigration() {
 	if !r.valid {
 		return
 	}
-	r.rttvar = max(r.rttvar*2, r.srtt/2)
-	margin := max(4*r.rttvar, max(r.srtt/4, 10*time.Millisecond))
-	r.rto = r.clampRTO(r.srtt + margin)
+	doubled := MaxRTO
+	if r.rttvar < MaxRTO/2 {
+		doubled = r.rttvar * 2
+	}
+	r.rttvar = min(max(doubled, r.srtt/2), MaxRTO)
+	r.rto = r.baseRTO()
 }
 func (r RTOEstimator) RTO() time.Duration {
 	if r.rto <= 0 {
