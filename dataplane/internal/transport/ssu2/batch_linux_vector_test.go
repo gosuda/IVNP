@@ -544,3 +544,91 @@ func TestLinuxUDPGROSurvivesSendVectorFallback(t *testing.T) {
 		t.Fatalf("live GRO read = %q, want %q", got, "live-gro")
 	}
 }
+
+type readVectorENOSYSRawConn struct {
+	inner syscall.RawConn
+}
+
+func (r *readVectorENOSYSRawConn) Control(f func(fd uintptr)) error    { return r.inner.Control(f) }
+func (r *readVectorENOSYSRawConn) Read(func(fd uintptr) bool) error    { return syscall.ENOSYS }
+func (r *readVectorENOSYSRawConn) Write(f func(fd uintptr) bool) error { return r.inner.Write(f) }
+
+func TestLinuxUDPGRODisablesGROOnReadVectorFallback(t *testing.T) {
+	connA := listenUDP(t)
+	defer connA.Close()
+	connB := listenUDP(t)
+	defer connB.Close()
+
+	bcA, err := NewUDPBatchConnWithOptions(connA, BatchOptions{EnableGRO: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bcA.gro == nil {
+		bcA.gro = newUDPGROState()
+	}
+	bcA.raw = &readVectorENOSYSRawConn{inner: bcA.raw}
+
+	bcB, err := NewUDPBatchConn(connB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := NewBatch(1, 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out.Packets()[0].Len = copy(out.Packets()[0].Data, "read-fb")
+	out.Packets()[0].Addr = addrPort(t, connA.LocalAddr())
+	if wn, err := bcB.WriteBatchPrefix(out, 1); err != nil || wn != 1 {
+		t.Fatalf("WriteBatchPrefix = (%d, %v), want (1, nil)", wn, err)
+	}
+
+	got := readFullBatch(t, bcA, 1, 32)
+	if s := string(got.Packets()[0].Data[:got.Packets()[0].Len]); s != "read-fb" {
+		t.Fatalf("portable fallback read = %q, want %q", s, "read-fb")
+	}
+	if !bcA.readVectorDisabled.Load() {
+		t.Fatal("readVectorDisabled = false after recvmmsg ENOSYS")
+	}
+	if bcA.writeVectorDisabled.Load() {
+		t.Fatal("writeVectorDisabled = true after recvmmsg ENOSYS")
+	}
+	if bcA.GROEnabled() || bcA.VectorIOEnabled() {
+		t.Fatal("GROEnabled/VectorIOEnabled remained true after recvmmsg ENOSYS")
+	}
+}
+
+func TestLinuxSendmmsgEINVALBadAddrDoesNotDisableVector(t *testing.T) {
+	connA := listenUDP(t)
+	defer connA.Close()
+	connB := listenUDP(t)
+	defer connB.Close()
+
+	bcA, err := NewUDPBatchConn(connA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bcA.gsoDisabled.Store(false)
+
+	// IPv6 destination on an IPv4 loopback socket triggers EINVAL on both sendmmsg and WriteToUDPAddrPort.
+	badBatch, err := NewBatch(2, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	badAddr := netip.MustParseAddrPort("[::1]:9999")
+	for i := range 2 {
+		badBatch.Packets()[i].Len = copy(badBatch.Packets()[i].Data, "bad-v6-on-v4")
+		badBatch.Packets()[i].Addr = badAddr
+	}
+	if n, err := bcA.WriteBatchPrefix(badBatch, 2); err == nil || n != 0 {
+		t.Fatalf("WriteBatchPrefix(bad family) = (%d, %v), want (0, err)", n, err)
+	}
+	if bcA.writeVectorDisabled.Load() {
+		t.Fatal("writeVectorDisabled = true after single bad-destination EINVAL")
+	}
+	if bcA.gsoDisabled.Load() {
+		t.Fatal("gsoDisabled = true after single bad-destination EINVAL")
+	}
+	if !bcA.VectorIOEnabled() {
+		t.Fatal("VectorIOEnabled() = false after single bad-destination EINVAL")
+	}
+}

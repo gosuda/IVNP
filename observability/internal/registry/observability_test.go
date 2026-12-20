@@ -300,6 +300,12 @@ func TestSoakMetricsStateAndProcessGauges(t *testing.T) {
 	if len(wire) >= maxMetricsResponse {
 		t.Fatalf("rendered Prometheus metrics size = %d, want < %d", len(wire), maxMetricsResponse)
 	}
+	if snapshot.Tunnel.ParticipatingDropped != 1 {
+		t.Fatalf("Tunnel.ParticipatingDropped = %d, want 1", snapshot.Tunnel.ParticipatingDropped)
+	}
+	if !strings.Contains(wire, "\nivnp_tunnel_participating_dropped_total 1\n") {
+		t.Fatal("missing exact ivnp_tunnel_participating_dropped_total 1 sample")
+	}
 	if snapshot.Garlic.NewSessionSentX25519 != 1 || snapshot.Garlic.NewSessionSentMLKEM768 != 1 || snapshot.Garlic.NewSessionSentMLKEM1024 != 1 {
 		t.Fatalf("per-suite garlic sent snapshot = %+v, want 1 each", snapshot.Garlic)
 	}

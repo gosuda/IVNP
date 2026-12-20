@@ -2,6 +2,7 @@ package tunnel
 
 import (
 	"context"
+	"errors"
 	"math"
 	"sync/atomic"
 	"testing"
@@ -37,14 +38,27 @@ func TestTransitRateLimiterLockFreeEdgeCases(t *testing.T) {
 	}
 }
 
+var errSyntheticTransitSendFailure = errors.New("synthetic transit send failure")
+
 type asyncTestSender struct {
 	sent      atomic.Int32
 	sentCh    chan struct{}
 	blockPeer foundation.Hash
 	blockCh   chan struct{}
+	failPeer  foundation.Hash
+	failCh    chan struct{}
 }
 
 func (s *asyncTestSender) Send(ctx context.Context, peer foundation.Hash, _ foundation.I2NPMessage) error {
+	if peer == s.failPeer {
+		if s.failCh != nil {
+			select {
+			case s.failCh <- struct{}{}:
+			default:
+			}
+		}
+		return errSyntheticTransitSendFailure
+	}
 	if peer == s.blockPeer {
 		select {
 		case <-ctx.Done():
@@ -149,7 +163,7 @@ func TestRuntimeAsyncTransitWorkersForwardStallAndClose(t *testing.T) {
 		t.Fatalf("async forwarded count = %d, want 8", got)
 	}
 
-	// Close must cancel slowPeer's in-flight send and return promptly.
+	// Close must cancel slowPeer's in-flight send and return promptly, recording dropped cells.
 	done := make(chan struct{})
 	go func() {
 		_ = rt.Close()
@@ -159,5 +173,65 @@ func TestRuntimeAsyncTransitWorkersForwardStallAndClose(t *testing.T) {
 	case <-done:
 	case <-time.After(2 * time.Second):
 		t.Fatal("Runtime.Close hung waiting on stalled async transit peer")
+	}
+	// Post-close enqueue must also record a drop.
+	beforeClosed := metrics.Snapshot().Tunnel.ParticipatingDropped
+	if err := rt.HandleContext(t.Context(), makeCell(101)); err != nil {
+		t.Fatalf("post-close HandleContext = %v, want nil", err)
+	}
+	if got := metrics.Snapshot().Tunnel.ParticipatingDropped; got != beforeClosed+1 {
+		t.Fatalf("post-close ParticipatingDropped = %d, want %d", got, beforeClosed+1)
+	}
+}
+
+func TestRuntimeTransitDropMetricsRateLimitAndSendFailure(t *testing.T) {
+	failPeer := foundation.Hash{9}
+	sender := &asyncTestSender{
+		failPeer: failPeer,
+		failCh:   make(chan struct{}, 4),
+	}
+	metrics := observability.NewRegistry()
+	rt := NewRuntime(RuntimeConfig{
+		Sender:                         sender,
+		Metrics:                        metrics,
+		TransitBandwidthBytesPerSecond: foundation.I2NPTunnelDataMessageLen,
+		AsyncTransitWorkers:            1,
+		Now:                            func() uint64 { return 1_000_000 },
+	})
+	defer func() {
+		_ = rt.Close()
+	}()
+	enc, err := NewLayerEncryptor(make([]byte, 32), make([]byte, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rt.RegisterInbound(InboundCircuit{
+		ID:            301,
+		Transforms:    []LayerCipher{enc},
+		Forward:       &Forward{Peer: failPeer, TunnelID: 401},
+		Participating: true,
+		ExpiresAt:     2_000_000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	payload := make([]byte, foundation.I2NPTunnelDataMessageLen)
+	payload[2], payload[3] = 0x01, 0x2d // 301
+	msg := foundation.I2NPMessage{
+		Header:  foundation.I2NPHeader{Type: foundation.I2NPTunnelData, ID: 1, Expiration: 2_000_000},
+		Payload: payload,
+	}
+	// Minimum burst is 8 cells; sending 10 cells at one timestamp triggers 2 rate_limit drops
+	// and enqueues 8 cells whose worker sends fail with send_failed.
+	for range 10 {
+		if err := rt.HandleContext(t.Context(), msg); err != nil {
+			t.Fatalf("HandleContext = %v", err)
+		}
+	}
+	// Close drains the async transit worker so all 8 send_failed drops are recorded.
+	if err := rt.Close(); err != nil {
+		t.Fatalf("Close = %v", err)
+	}
+	if got := metrics.Snapshot().Tunnel.ParticipatingDropped; got != 10 {
+		t.Fatalf("ParticipatingDropped = %d, want 10 (2 rate_limit + 8 send_failed)", got)
 	}
 }

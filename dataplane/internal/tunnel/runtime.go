@@ -660,6 +660,7 @@ func (r *Runtime) transitWorker(shard *transitShard) {
 		}
 		payload, ok := job.cellLease.Bytes(foundation.I2NPTunnelDataMessageLen)
 		if !ok {
+			r.recordTransitDrop(r.transitCtx, job.inboundTunnelID, job.forwardTunnelID, job.forwardPeer, "invalid_lease")
 			job.cellLease.ReleaseSensitive()
 			continue
 		}
@@ -677,9 +678,14 @@ func (r *Runtime) transitWorker(shard *transitShard) {
 		if errors.Is(sendErr, errTransitDeferred) {
 			continue
 		}
+		reason := "send_failed"
 		if sendCtx.Err() == context.DeadlineExceeded || errors.Is(sendErr, context.DeadlineExceeded) || errors.Is(sendErr, os.ErrDeadlineExceeded) {
 			r.markTransitPeerStalled(shard, job.forwardPeer, time.Now())
+			reason = "send_timeout"
+		} else if r.transitCtx.Err() != nil {
+			reason = "closed"
 		}
+		r.recordTransitDrop(r.transitCtx, job.inboundTunnelID, job.forwardTunnelID, job.forwardPeer, reason)
 		if r.debugEnabled(r.transitCtx) {
 			r.logger.Debug("async tunnel forward failed", "tunnel", job.inboundTunnelID, "next_tunnel", job.forwardTunnelID,
 				"peer", foundation.EncodeI2PBase64(job.forwardPeer[:]), "error", sendErr)
@@ -1257,7 +1263,7 @@ func (r *Runtime) HandleGatewayContext(ctx context.Context, tunnelID uint32, mes
 	if participating && r.transitLimiter != nil {
 		frames := int64(max(1, (message.EncodedLen()+maxBlockBytes-1)/maxBlockBytes))
 		if !r.transitLimiter.allow(r.now(), frames*foundation.I2NPTunnelDataMessageLen) {
-			r.recordTransitDrop(ctx, tunnelID, 0, outHot.firstHop, "rate_limit")
+			r.recordTransitDrop(ctx, tunnelID, outHot.nextTunnelID, outHot.firstHop, "rate_limit")
 			return nil
 		}
 	}

@@ -506,16 +506,20 @@ func sendGSOMsgs(c *UDPBatchConn, b *Batch, state *linuxBatchState, msgCount, co
 			continue
 		}
 		if state.msgIsGSO[msgIdx] && isGSOFallbackErrno(err) {
-			if isGSOPermanentDisableErrno(err) {
+			plainWritten, plainErr := writeBatchSuffixPlain(c, b, state, sentPkts, count)
+			if isGSOPermanentDisableErrno(err) && (err != syscall.EINVAL || plainWritten > 0) {
 				c.gsoDisabled.Store(true)
 			}
-			plainWritten, plainErr := writeBatchSuffixPlain(c, b, state, sentPkts, count)
 			runtime.KeepAlive(b)
 			return sentPkts + plainWritten, plainErr
 		}
 		if sentPkts == 0 && isUnsupportedVectorErrno(err) {
-			c.writeVectorDisabled.Store(true)
-			return writeBatchPrefixPortable(c, b, count)
+			n, fbErr := writeBatchPrefixPortable(c, b, count)
+			if err != syscall.EINVAL || (fbErr == nil && n > 0) {
+				c.writeVectorDisabled.Store(true)
+			}
+			runtime.KeepAlive(b)
+			return n, fbErr
 		}
 		runtime.KeepAlive(b)
 		return sentPkts, err
@@ -559,8 +563,12 @@ func sendPreparedPlainMsgs(c *UDPBatchConn, b *Batch, state *linuxBatchState, st
 			continue
 		}
 		if start == 0 && sent == 0 && isUnsupportedVectorErrno(err) {
-			c.writeVectorDisabled.Store(true)
-			return writeBatchPrefixPortable(c, b, count)
+			n, fbErr := writeBatchPrefixPortable(c, b, count)
+			if err != syscall.EINVAL || (fbErr == nil && n > 0) {
+				c.writeVectorDisabled.Store(true)
+			}
+			runtime.KeepAlive(b)
+			return n, fbErr
 		}
 		runtime.KeepAlive(b)
 		return sent, err
@@ -745,16 +753,20 @@ func sendConnectedGSOMsgs(w *ConnectedBatchWriter, b *Batch, state *linuxBatchSt
 			continue
 		}
 		if state.msgIsGSO[msgIdx] && isGSOFallbackErrno(err) {
-			if isGSOPermanentDisableErrno(err) {
+			plainWritten, plainErr := writeConnectedSuffixPlain(w, b, state, start, end, sentPkts)
+			if isGSOPermanentDisableErrno(err) && (err != syscall.EINVAL || plainWritten > 0) {
 				w.gsoDisabled.Store(true)
 			}
-			plainWritten, plainErr := writeConnectedSuffixPlain(w, b, state, start, end, sentPkts)
 			runtime.KeepAlive(b)
 			return sentPkts + plainWritten, plainErr
 		}
 		if sentPkts == 0 && isUnsupportedVectorErrno(err) {
-			w.vectorDisabled.Store(true)
-			return writeConnectedBatchRangePortable(w, b, start, end)
+			n, fbErr := writeConnectedBatchRangePortable(w, b, start, end)
+			if err != syscall.EINVAL || (fbErr == nil && n > 0) {
+				w.vectorDisabled.Store(true)
+			}
+			runtime.KeepAlive(b)
+			return n, fbErr
 		}
 		runtime.KeepAlive(b)
 		return sentPkts, err
@@ -793,8 +805,12 @@ func sendConnectedPreparedPlainMsgs(w *ConnectedBatchWriter, b *Batch, state *li
 			continue
 		}
 		if offset == 0 && sent == 0 && isUnsupportedVectorErrno(err) {
-			w.vectorDisabled.Store(true)
-			return writeConnectedBatchRangePortable(w, b, start, end)
+			n, fbErr := writeConnectedBatchRangePortable(w, b, start, end)
+			if err != syscall.EINVAL || (fbErr == nil && n > 0) {
+				w.vectorDisabled.Store(true)
+			}
+			runtime.KeepAlive(b)
+			return n, fbErr
 		}
 		runtime.KeepAlive(b)
 		return sent, err

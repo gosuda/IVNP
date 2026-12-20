@@ -43,7 +43,7 @@ L0 packages have zero internal dependencies and rely only on the Go standard lib
 ### `internal/pool`
 - **`slab.go`**:
   - `Lease`: Single-allocation co-located byte-slab wrapper (`slabN { lease Lease; data [N]byte }`, `ptrSpan = 8 B`) across 10 I2P-aligned size classes (`256 B`, `512 B`, `1,088 B`, `1,536 B`, `2,048 B`, `4,224 B`, `8 KiB`, `16 KiB`, `32 KiB`, `64 KiB`). Pools `*Lease` pointers (`leaseSlabs`) to avoid slice-header boxing allocations on `sync.Pool.Put`, and returns a shared immutable sentinel for `AcquireLease(0)`.
-  - `AcquireLease(n)`, `Lease.Bytes(n)`, `Lease.Release()`, `Lease.ReleaseSensitive()` (wipes full backing capacity before returning to pool).
+  - `AcquireLease(n)`, `Lease.Bytes(n)`, `Lease.Release()`, `Lease.ReleaseSensitive()` (wipes full backing capacity before returning to pool), `Lease.ReleaseSensitiveBytes(used)` (wipes caller-bounded dirty prefix).
 
 ### `internal/packet`
 - **`buffer.go`**:
@@ -61,7 +61,7 @@ L0 packages have zero internal dependencies and rely only on the Go standard lib
 
 ### `internal/relay`
 - **`relay.go`**:
-  - `Bidirectional` and `BidirectionalContained`: Copies data in both directions between two `net.Conn` endpoints using `io.WriterTo`/`io.ReaderFrom` fast paths when available and pooled 16 KiB buffers otherwise (wiping `scratch[:highWater]` on normal return), propagating `CloseWrite()` half-close on clean EOF and joining errors on failure.
+  - `Bidirectional` and `BidirectionalContained`: Copies data in both directions between two `net.Conn` endpoints strictly through pooled `64 KiB` buffers (deliberately bypassing `io.WriterTo`/`io.ReaderFrom` so stdlib unpooled buffers cannot retain plaintext, and running full `clear(scratch[:])` in `defer` whenever `Read` was invoked), propagating `CloseWrite()` half-close on clean EOF and joining errors on failure.
 
 ### `internal/netaddr`
 - **`netaddr.go`**: Zero-allocation IP normalization (`Normalize`, `NormalizeAddrPort`, `Parse`), literal check (`IsIPLiteral`), unified public-unicast policy (`IsPublicUnicast`, `IsPublicIPv4`), unconditional SSRF floor (`IsDialableUnicast`), and loopback helpers (`IsLoopback`, `IsLoopbackHost`, `IsLoopbackRemote`).
@@ -115,7 +115,7 @@ L0 packages have zero internal dependencies and rely only on the Go standard lib
 ### `observability/`
 - **`observability_subsystem.go`**: Public facade for metrics, health probes, and structured logging.
 - **`observability/internal/registry/`**:
-  - `registry.go`: Lock-free `atomic.Uint64` `Registry` covering 13 metric domains (`Lifecycle`, `Reseed`, `Transport`, `NetDB`, `Tunnel`, `Admission`, `Proxy`, `Control`, `Bootstrap`, `Publication`, `SAM`, `Garlic`, `SSU2`) plus Go runtime memory/goroutine snapshots.
+  - `registry.go`: Lock-free `atomic.Uint64` `Registry` covering 15 metric domains (`Lifecycle`, `Reseed`, `Transport`, `NetDB`, `Tunnel`, `Admission`, `Proxy`, `Control`, `Bootstrap`, `Publication`, `SAM`, `Garlic`, `SSU2`, `Streaming`, `Route`) plus Go runtime memory/goroutine snapshots.
   - `http.go`: Zero-reflection Prometheus `/metrics` formatter, `/healthz`, `/livez`, `/readyz`, `/varz` JSON handler, and constant-time `RequireBearer` middleware (only `/healthz`, `/livez`, and `/readyz` bypass the token).
   - `log.go`: `slog.Logger` builder (`text`/`json`) and redaction helpers (`Secret`, `SecretBytes`, `SafeError`).
 
@@ -154,9 +154,9 @@ L0 packages have zero internal dependencies and rely only on the Go standard lib
   - `handshake.go`: `Noise_XKchaobfse+hs1+hs2+hs3_25519_ChaChaPoly_SHA256` `Initiator`/`Responder`, `ConfirmedReassembler` (up to 15 fragments), and `DataCipher`.
   - `block.go` & `ack.go`: TLV block codecs (types 0..20, 254) and `ACKTracker` (up to 64 ACK ranges; it is also the data-phase replay filter, and evicting the oldest range raises a monotonic floor so every packet number at or below the evicted range is rejected as a replay).
   - `introduction.go`, `peertest.go`, `path.go`: Signed `RelayRequest`/`RelayIntro`/`RelayResponse`, 7-message `PeerTestBlock`, and `PathValidator` migration challenges.
-  - `batch.go`, `batch_linux_vector.go`, `batch_linux_amd64.go`, `batch_linux_arm64.go`, `batch_stub.go`, `batch_portable.go`, `dispatch.go`: Linux 64-bit (`amd64` and `arm64`) `recvmmsg`/`sendmmsg` with `UDP_SEGMENT` GSO coalescing (with automatic fallback) and `SO_RXQ_OVFL` drop counter, portable UDP batching, and bounded `Dispatcher`.
+  - `batch.go`, `batch_gro_linux.go`, `batch_linux_vector.go`, `batch_linux_amd64.go`, `batch_linux_arm64.go`, `batch_stub.go`, `batch_portable.go`, `dispatch.go`: Linux 64-bit (`amd64` and `arm64`) `recvmmsg`/`sendmmsg` with opt-in `UDP_GRO` receive coalescing, `UDP_SEGMENT` GSO send coalescing (with isolated read/write vector fallback), `ConnectedBatchWriter` for connected UDP sockets, and `SO_RXQ_OVFL` drop counter, portable UDP batching, and bounded `Dispatcher`.
 - **`dataplane/internal/tunnel/`**:
-  - `crypto.go`: Double-IV AES-256-CBC `LayerCipher` (`EncryptInPlace`, `DecryptInPlace`, `ReleaseSensitive`) using two lazily initialized inline CBC slots guarded by `atomic.Uint32` CAS.
+  - `crypto.go`: Double-IV AES-256-CBC `LayerCipher` (`NewLayerEncryptor`, `NewLayerDecryptor`, `Transform`, `ReleaseSensitive`) using four lazily initialized inline CBC slots guarded by `atomic.Uint32` CAS.
   - `blocks.go`, `gateway.go`, `reassembly.go`: `DeliveryBlock` codec, 1028-byte `Gateway` encoder/fragmenter (up to 64 fragments, pooled `ChaCha8` padding in non-DST builds), `Endpoint` checksum verifier, and embedded slab-backed out-of-order `Reassembler` (`maxEntries = 128`, `45s` TTL, `AddLeased`).
   - `circuits.go` & `runtime.go`: 64-shard cache-line-padded circuit table with dense `noscan` slot arenas, 16-byte pointer-free `CircuitToken`, reference-counted slot draining, and self-delivery fast paths.
 - **`dataplane/internal/garlic/` & `dataplane/internal/garlic/ecies/`**:
