@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"math/bits"
 	"sync"
 
 	"gosuda.org/ivnp/foundation"
@@ -129,6 +130,10 @@ func (r *controlShardRing) drainAll() []queuedControlMessage {
 }
 
 func nextPow2(n int) int {
+	const maxPow2 = 1 << (bits.UintSize - 2)
+	if n >= maxPow2 {
+		return maxPow2
+	}
 	p := 1
 	for p < n {
 		p <<= 1

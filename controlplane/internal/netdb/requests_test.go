@@ -1893,3 +1893,117 @@ func TestRequestManagerHedgeStoreCompletionDefersCancelUntilAllInFlightReturn(t 
 		}
 	})
 }
+
+func TestRequestManagerHedgePausesDuringUnknownRefreshAndRearmsOnDeferredWakeup(t *testing.T) {
+	// Part 1: When Candidate 1 replies with unknown referrals (activeCount == 0),
+	// hedgeDeadline must pause instead of consuming the hedge state before Candidate 2 starts.
+	database := NewDatabase(foundation.Hash{}, DefaultBucketCapacity)
+	ff1, ff2, ff3 := requestTestHash(1), requestTestHash(2), requestTestHash(3)
+	addRequestTestFloodfill(database, ff1)
+	sender := new(requestTestSender)
+	now := uint64(100)
+	manager, err := NewRequestManager(database, sender, requestTestRoute{gateway: requestTestHash(8)}, RequestManagerConfig{
+		Capacity: 4, MaxCandidates: 4, TimeoutMillis: 10_000, HedgeTimeoutMillis: 1_200,
+		Now: func() uint64 { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer manager.Close()
+
+	key := requestTestHash(9)
+	if _, err := manager.LookupLeaseSet(t.Context(), key); err != nil {
+		t.Fatal(err)
+	}
+	manager.active.Wait()
+	if got := len(sender.snapshot()); got != 1 {
+		t.Fatalf("initial sends = %d, want 1", got)
+	}
+
+	// Candidate 1 answers at t=500 referring unknown ff2 and ff3.
+	now = 500
+	referred := append(append([]byte(nil), ff2[:]...), ff3[:]...)
+	manager.HandleDatabaseSearchReply(t.Context(), foundation.I2NPDatabaseSearchReplyMessage{
+		Key: key, From: ff1, Peers: referred,
+	})
+	manager.active.Wait()
+
+	// Advance past old hedgeDeadline (1300): must NOT mark parent hedged while activeCount == 0.
+	now = 1_300
+	manager.Expire(now)
+	manager.active.Wait()
+
+	// At t=1500, ff2's RouterInfo arrives -> parent dispatches ff2 with a fresh hedge window [1500, 2700].
+	now = 1_500
+	addRequestTestFloodfill(database, ff2)
+	manager.HandleDatabaseStore(t.Context(), foundation.I2NPDatabaseStoreMessage{Key: ff2, Type: foundation.I2NPStoreRouterInfo})
+	manager.active.Wait()
+	countAfterFF2 := len(sender.snapshot())
+
+	// At t=1501, ff3's RouterInfo arrives -> must NOT dispatch ff3 immediately (not yet hedged!).
+	now = 1_501
+	addRequestTestFloodfill(database, ff3)
+	manager.HandleDatabaseStore(t.Context(), foundation.I2NPDatabaseStoreMessage{Key: ff3, Type: foundation.I2NPStoreRouterInfo})
+	manager.active.Wait()
+	if got := len(sender.snapshot()); got != countAfterFF2 {
+		t.Fatalf("ff3 dispatched 1ms after ff2 before hedge timeout: sends=%d, want %d", got, countAfterFF2)
+	}
+
+	// At t=2700 (1500 + 1200), hedge fires cleanly and dispatches ff3.
+	now = 2_700
+	manager.Expire(now)
+	manager.active.Wait()
+	if got := len(sender.snapshot()); got != countAfterFF2+1 {
+		t.Fatalf("ff3 not hedged at 2700ms: sends=%d, want %d", got, countAfterFF2+1)
+	}
+
+	// Part 2: Deferred DSR wakeup (DSR arrives while Candidate 1 is still in Send)
+	// must re-arm hedgeDeadline at Candidate 2 dispatch time, not leave stale Candidate 1 deadline.
+	db2 := NewDatabase(foundation.Hash{}, DefaultBucketCapacity)
+	a1, a2, a3 := requestTestHash(11), requestTestHash(12), requestTestHash(13)
+	addRequestTestFloodfill(db2, a1)
+	addRequestTestFloodfill(db2, a2)
+	addRequestTestFloodfill(db2, a3)
+	var now2 atomic.Uint64
+	now2.Store(100)
+	key2 := requestTestHash(19)
+	rk2 := RoutingKey(key2, 100)
+	// Find which peer is picked first so we hold only that peer in Send().
+	firstA := a1
+	if distanceLess(rk2, a2, firstA) {
+		firstA = a2
+	}
+	if distanceLess(rk2, a3, firstA) {
+		firstA = a3
+	}
+	interleave := &interleavingRequestTestSender{
+		blockPeer: firstA,
+		entered:   make(chan struct{}),
+		release:   make(chan struct{}),
+	}
+	mgr2, err := NewRequestManager(db2, interleave, requestTestRoute{gateway: requestTestHash(18)}, RequestManagerConfig{
+		Capacity: 4, MaxCandidates: 4, TimeoutMillis: 10_000, HedgeTimeoutMillis: 1_200,
+		Now: now2.Load,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr2.Close()
+
+	if _, err := mgr2.LookupLeaseSet(t.Context(), key2); err != nil {
+		t.Fatal(err)
+	}
+	<-interleave.entered
+
+	// Fast DSR arrives at t=1250 while firstA is still blocked inside Send().
+	now2.Store(1_250)
+	mgr2.HandleDatabaseSearchReply(t.Context(), foundation.I2NPDatabaseSearchReplyMessage{Key: key2, From: firstA})
+	now2.Store(1_251)
+	close(interleave.release)
+	mgr2.active.Wait()
+
+	// NextDeadlineMillis must reflect freshly re-armed 1251 + 1200 = 2451, NOT stale 1300!
+	if next, ok := mgr2.NextDeadlineMillis(); !ok || next != 2_451 {
+		t.Fatalf("NextDeadlineMillis after deferred DSR wakeup = (%d, %t), want (2451, true)", next, ok)
+	}
+}

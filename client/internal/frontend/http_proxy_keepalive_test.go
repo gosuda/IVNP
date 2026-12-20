@@ -416,3 +416,76 @@ func TestHTTPProxyKeepAliveCookiePartitionAndParallelIdleClose(t *testing.T) {
 	close(release)
 	proxy2.closeIdlePool()
 }
+
+func TestHTTPProxyKeepAliveExcludesSetCookieAndMutatingMethods(t *testing.T) {
+	var dials atomic.Int32
+	var postSawClose atomic.Bool
+	network := &testNetwork{dial: func(_ context.Context, _ string) (net.Conn, error) {
+		n := dials.Add(1)
+		client, server := net.Pipe()
+		go func() {
+			defer server.Close()
+			reader := bufio.NewReader(server)
+			req, err := http.ReadRequest(reader)
+			if err != nil {
+				return
+			}
+			_, _ = io.Copy(io.Discard, req.Body)
+			_ = req.Body.Close()
+			switch n {
+			case 1:
+				// POST login returning Set-Cookie must send Connection: close and never pool.
+				if req.Close {
+					postSawClose.Store(true)
+				}
+				_, _ = io.WriteString(server, "HTTP/1.1 200 OK\r\nSet-Cookie: sid=alice\r\nContent-Length: 2\r\n\r\nok")
+			case 2:
+				// GET returning Set-Cookie must also never pool into the cookieless bucket.
+				_, _ = io.WriteString(server, "HTTP/1.1 200 OK\r\nSet-Cookie: tracker=v1\r\nContent-Length: 2\r\n\r\nok")
+			default:
+				_, _ = io.WriteString(server, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+			}
+		}()
+		return client, nil
+	}}
+	proxy, err := NewHTTPProxy(HTTPProxyConfig{Network: network, ListenAddress: "127.0.0.1:0", Outproxies: []string{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := proxy.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = proxy.Close()
+		_ = proxy.Wait()
+	})
+	doRaw := func(raw string) {
+		t.Helper()
+		conn, err := net.Dial("tcp", proxy.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		if _, err := io.WriteString(conn, raw); err != nil {
+			t.Fatal(err)
+		}
+		resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+	}
+
+	doRaw("POST http://" + testB32 + "/login HTTP/1.1\r\nHost: " + testB32 + "\r\nContent-Length: 4\r\n\r\nuser")
+	if !postSawClose.Load() {
+		t.Fatal("POST request did not set Connection: close")
+	}
+	// Follow-up cookieless GET must dial fresh (not reuse POST's stream), and its
+	// Set-Cookie response must also not pool.
+	doRaw("GET http://" + testB32 + "/public HTTP/1.1\r\nHost: " + testB32 + "\r\n\r\n")
+	doRaw("GET http://" + testB32 + "/public HTTP/1.1\r\nHost: " + testB32 + "\r\n\r\n")
+	if got := dials.Load(); got != 3 {
+		t.Fatalf("dials = %d, want 3 (neither POST nor Set-Cookie GET may pool)", got)
+	}
+}

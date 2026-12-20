@@ -84,8 +84,9 @@ type HTTPProxy struct {
 	// +checklocks:poolMu
 	idleTotal int
 	// +checklocks:poolMu
-	poolClosed bool
-	closeWG    sync.WaitGroup
+	poolClosed  bool
+	teardownSem chan struct{}
+	closeWG     sync.WaitGroup
 }
 
 func NewHTTPProxy(config HTTPProxyConfig) (*HTTPProxy, error) {
@@ -140,7 +141,10 @@ func NewHTTPProxy(config HTTPProxyConfig) (*HTTPProxy, error) {
 	if newHTTPProxyRejected {
 		return nil, fmt.Errorf("%w: proxy bounds", ErrInvalidConfig)
 	}
-	proxy := &HTTPProxy{config: config}
+	proxy := &HTTPProxy{
+		config:      config,
+		teardownSem: make(chan struct{}, httpProxyMaxTotalIdle),
+	}
 	proxy.server.onClose = proxy.closeIdlePool
 	return proxy, nil
 }
@@ -288,19 +292,19 @@ func (p *HTTPProxy) forwardDirectRequest(w http.ResponseWriter, request *http.Re
 }
 
 func (p *HTTPProxy) forwardDirectHTTP(w http.ResponseWriter, request *http.Request, address string) {
-	// Evaluate pooling eligibility and retryability before mutating headers or
-	// wrapping request.Body in MaxBytesReader.
-	allowKeepAlive := !p.config.AllowRemote &&
-		request.Method != http.MethodConnect &&
-		len(request.Header.Values("Expect")) == 0 &&
+	// Evaluate pooling eligibility before mutating headers or wrapping
+	// request.Body in MaxBytesReader. Only safe, idempotent, empty-body
+	// requests (GET/HEAD/OPTIONS) may use or populate the keep-alive pool;
+	// mutating methods (POST/PUT/DELETE/PATCH) always close outbound streams
+	// so state/auth transitions never enter the GET pool.
+	safeMethod := request.Method == http.MethodGet || request.Method == http.MethodHead || request.Method == http.MethodOptions
+	emptyBody := request.ContentLength == 0 && len(request.TransferEncoding) == 0 && (request.Body == nil || request.Body == http.NoBody)
+	cleanHeaders := len(request.Header.Values("Expect")) == 0 &&
 		len(request.Header.Values("Upgrade")) == 0 &&
 		len(request.Header.Values("Authorization")) == 0 &&
 		!hasConnectionToken(request.Header, "upgrade")
-	retryable := allowKeepAlive &&
-		(request.Method == http.MethodGet || request.Method == http.MethodHead || request.Method == http.MethodOptions) &&
-		request.ContentLength == 0 &&
-		len(request.TransferEncoding) == 0 &&
-		(request.Body == nil || request.Body == http.NoBody)
+	allowKeepAlive := !p.config.AllowRemote && safeMethod && emptyBody && cleanHeaders
+	retryable := allowKeepAlive
 
 	request.Close = !allowKeepAlive
 	removeHopByHopHeaders(request.Header)
@@ -363,6 +367,7 @@ func (p *HTTPProxy) forwardDirectHTTP(w http.ResponseWriter, request *http.Reque
 		}
 
 		hasWWWAuth := len(response.Header.Values("WWW-Authenticate")) > 0
+		hasSetCookie := len(response.Header.Values("Set-Cookie")) > 0
 		hasRespUpgrade := len(response.Header.Values("Upgrade")) > 0
 		hasRawCLAndTE := len(response.Header.Values("Content-Length")) > 0 && len(response.TransferEncoding) > 0
 		copyErr := writeHTTPResponse(w, response)
@@ -383,6 +388,7 @@ func (p *HTTPProxy) forwardDirectHTTP(w http.ResponseWriter, request *http.Reque
 			response.ProtoAtLeast(1, 1) &&
 			!response.Close &&
 			!hasWWWAuth &&
+			!hasSetCookie &&
 			!hasRespUpgrade &&
 			!conflictingFraming &&
 			explicitFraming &&
@@ -447,10 +453,24 @@ func (p *HTTPProxy) sweepExpiredIdleLocked(now time.Time, toClose *[]net.Conn) {
 
 func (p *HTTPProxy) spawnIdleTeardown(conns []net.Conn) {
 	for _, conn := range conns {
-		go func(c net.Conn) {
-			defer p.closeWG.Done()
-			p.discardOutbound(c)
-		}(conn)
+		if p.teardownSem != nil {
+			select {
+			case p.teardownSem <- struct{}{}:
+				go func(c net.Conn) {
+					defer func() {
+						<-p.teardownSem
+						p.closeWG.Done()
+					}()
+					p.discardOutbound(c)
+				}(conn)
+				continue
+			default:
+			}
+		}
+		// Teardown semaphore saturated (or zero-value struct): close
+		// synchronously so concurrent teardown goroutines stay <= 32.
+		p.discardOutbound(conn)
+		p.closeWG.Done()
 	}
 }
 

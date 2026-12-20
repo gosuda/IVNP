@@ -403,7 +403,9 @@ func (p *SNIPicker) evictSoonestCooldownLocked() {
 	var soonestUntil int64
 	first := true
 	for k, until := range p.cooldowns {
-		if first || until < soonestUntil {
+		earlier := until < soonestUntil
+		tieBreak := until == soonestUntil && cooldownKeyLess(k, soonestKey)
+		if first || earlier || tieBreak {
 			soonestKey = k
 			soonestUntil = until
 			first = false
@@ -412,6 +414,13 @@ func (p *SNIPicker) evictSoonestCooldownLocked() {
 	if !first {
 		delete(p.cooldowns, soonestKey)
 	}
+}
+
+func cooldownKeyLess(a, b cooldownKey) bool {
+	if a.host != b.host {
+		return a.host < b.host
+	}
+	return a.transport < b.transport
 }
 
 // +checklocks:p.mu
@@ -439,7 +448,9 @@ func (p *SNIPicker) evictOldestAffinityLocked() {
 	var oldestTime int64
 	first := true
 	for k, entry := range p.affinity {
-		if first || entry.lastUsedNano < oldestTime {
+		earlier := entry.lastUsedNano < oldestTime
+		tieBreak := entry.lastUsedNano == oldestTime && affinityKeyLess(k, oldestKey)
+		if first || earlier || tieBreak {
 			oldestKey = k
 			oldestTime = entry.lastUsedNano
 			first = false
@@ -448,6 +459,13 @@ func (p *SNIPicker) evictOldestAffinityLocked() {
 	if !first {
 		delete(p.affinity, oldestKey)
 	}
+}
+
+func affinityKeyLess(a, b affinityKey) bool {
+	if cmpPeer := bytes.Compare(a.peer[:], b.peer[:]); cmpPeer != 0 {
+		return cmpPeer < 0
+	}
+	return a.transport < b.transport
 }
 
 func filterSNICandidates(database []SNIProfile, req SNIPickRequest, localClasses SNIClassMask, deniedProviders SNIProviderMask, preferMITMBypass bool) []SNIProfile {

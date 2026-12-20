@@ -24,8 +24,7 @@ func reseedMsgIDGenerator(gen *msgIDGenerator) error {
 		*gen = msgIDGenerator{}
 		return err
 	}
-	*gen = msgIDGenerator{}
-	gen.rng = *randv2.NewChaCha8(seed)
+	gen.rng.Seed(seed)
 	clear(seed[:])
 	gen.remaining = msgIDReseedInterval
 	return nil

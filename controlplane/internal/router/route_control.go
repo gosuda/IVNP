@@ -228,6 +228,16 @@ type failedLeasePath struct {
 	tunnelID uint32
 }
 
+func failedLeasePathLess(a, b failedLeasePath) bool {
+	if c := bytes.Compare(a.remote[:], b.remote[:]); c != 0 {
+		return c < 0
+	}
+	if c := bytes.Compare(a.gateway[:], b.gateway[:]); c != 0 {
+		return c < 0
+	}
+	return a.tunnelID < b.tunnelID
+}
+
 type failedLeaseEvidence struct {
 	expires  uint64
 	circuits [silentLeaseCircuitThreshold]dataplane.TunnelCircuitToken
@@ -340,7 +350,9 @@ func (s *StreamingTunnelSender) putRouteFastCache(remote foundation.Hash, receip
 				delete(s.routeCache, k)
 				continue
 			}
-			if first || v.verifiedUntil < oldestUntil {
+			earlier := v.verifiedUntil < oldestUntil
+			tieBreak := v.verifiedUntil == oldestUntil && bytes.Compare(k[:], oldestKey[:]) < 0
+			if first || earlier || tieBreak {
 				oldestKey, oldestUntil, first = k, v.verifiedUntil, false
 			}
 		}
@@ -1101,7 +1113,9 @@ func (s *StreamingTunnelSender) getOrInsertTelemetryLocked(key failedLeasePath, 
 		first := true
 		for k, v := range next {
 			used := v.lastUsed.Load()
-			if first || used < oldestTime {
+			earlier := used < oldestTime
+			tieBreak := used == oldestTime && failedLeasePathLess(k, oldestKey)
+			if first || earlier || tieBreak {
 				oldestKey, oldestTime, first = k, used, false
 			}
 		}

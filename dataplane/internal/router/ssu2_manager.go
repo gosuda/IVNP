@@ -3369,6 +3369,7 @@ func (m *SSU2Manager) handleEstablishedPacketRecovered(session *ssu2TransportSes
 	if m.handleDataFromFast(session, destID, packet, remote, plainBuf) {
 		return false, nil
 	}
+	usedFallback = true
 	m.handleEstablishedFallback(session, destID, packet, remote)
 	return true, nil
 }
