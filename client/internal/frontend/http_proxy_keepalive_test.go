@@ -384,25 +384,35 @@ func TestHTTPProxyKeepAliveCookiePartitionAndParallelIdleClose(t *testing.T) {
 		t.Fatalf("dials after Bob request = %d, want 3", got)
 	}
 
-	// Verify expired idle connections close asynchronously without stalling getIdleConn,
-	// and closeIdlePool closes multiple blocking idle streams in parallel.
+	// Verify cross-origin isolation on lazy expiry (requesting other.i2p must
+	// NOT synchronously trigger CLOSE on expired a.i2p connections), same-key
+	// async teardown, and concurrent closeIdlePool barrier synchronization.
 	entered := make(chan struct{}, 4)
 	release := make(chan struct{})
 	proxy2, err := NewHTTPProxy(HTTPProxyConfig{Network: network, ListenAddress: "127.0.0.1:0", Outproxies: []string{}})
 	if err != nil {
 		t.Fatal(err)
 	}
+	keyA := httpPoolKey{urlHost: "a.i2p", reqHost: "a.i2p", dest: "d"}
 	baseTime := time.Now()
 	for i := range 3 {
 		c1, c2 := net.Pipe()
 		t.Cleanup(func() { _ = c2.Close() })
 		bc := &parallelIdleCloseConn{Conn: c1, entered: entered, release: release}
-		proxy2.putIdleConn(httpPoolKey{urlHost: "a.i2p", reqHost: "a.i2p", dest: "d"}, bc, baseTime.Add(time.Duration(i)*time.Millisecond))
+		proxy2.putIdleConn(keyA, bc, baseTime.Add(time.Duration(i)*time.Millisecond))
 	}
-	// Sweep all 3 expired connections via getIdleConn: must return immediately while
-	// background teardown enters Close() concurrently on all 3.
-	if got := proxy2.getIdleConn(httpPoolKey{urlHost: "other.i2p"}, baseTime.Add(httpProxyIdleTTL+time.Second)); got != nil {
+	// Requesting an unrelated origin must NOT close a.i2p's expired streams.
+	if got := proxy2.getIdleConn(httpPoolKey{urlHost: "other.i2p", reqHost: "other.i2p", dest: "other"}, baseTime.Add(httpProxyIdleTTL+time.Second)); got != nil {
 		t.Fatalf("unexpected idle conn for other host: %v", got)
+	}
+	select {
+	case <-entered:
+		t.Fatal("unrelated origin getIdleConn triggered cross-destination CLOSE timing oracle")
+	default:
+	}
+	// Requesting keyA itself prunes keyA's expired streams asynchronously.
+	if got := proxy2.getIdleConn(keyA, baseTime.Add(httpProxyIdleTTL+time.Second)); got != nil {
+		t.Fatalf("expected nil for expired keyA conn, got %v", got)
 	}
 	timer := time.NewTimer(time.Second)
 	defer timer.Stop()
@@ -410,11 +420,56 @@ func TestHTTPProxyKeepAliveCookiePartitionAndParallelIdleClose(t *testing.T) {
 		select {
 		case <-entered:
 		case <-timer.C:
-			t.Fatal("expired idle connections were not closed concurrently in background")
+			t.Fatal("expired keyA idle connections were not closed concurrently in background")
 		}
 	}
 	close(release)
 	proxy2.closeIdlePool()
+
+	// Verify concurrent closeIdlePool callers BOTH block until all parked idle
+	// teardown goroutines finish (Wait() barrier invariant).
+	entered2 := make(chan struct{}, 2)
+	release2 := make(chan struct{})
+	proxy3, err := NewHTTPProxy(HTTPProxyConfig{Network: network, ListenAddress: "127.0.0.1:0", Outproxies: []string{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c1, c2 := net.Pipe()
+	t.Cleanup(func() { _ = c2.Close() })
+	proxy3.putIdleConn(keyA, &parallelIdleCloseConn{Conn: c1, entered: entered2, release: release2}, time.Now())
+
+	firstDone := make(chan struct{})
+	go func() {
+		proxy3.closeIdlePool()
+		close(firstDone)
+	}()
+	select {
+	case <-entered2:
+	case <-time.After(time.Second):
+		t.Fatal("first closeIdlePool did not start teardown")
+	}
+	secondDone := make(chan struct{})
+	go func() {
+		proxy3.closeIdlePool()
+		close(secondDone)
+	}()
+	// Neither closeIdlePool caller may return before release2 unblocks teardown.
+	select {
+	case <-secondDone:
+		t.Fatal("second closeIdlePool returned before idle teardown completed")
+	default:
+	}
+	close(release2)
+	select {
+	case <-firstDone:
+	case <-time.After(time.Second):
+		t.Fatal("first closeIdlePool did not complete after release")
+	}
+	select {
+	case <-secondDone:
+	case <-time.After(time.Second):
+		t.Fatal("second closeIdlePool did not complete after release")
+	}
 }
 
 func TestHTTPProxyKeepAliveExcludesSetCookieAndMutatingMethods(t *testing.T) {

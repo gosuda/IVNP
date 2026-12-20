@@ -82,9 +82,17 @@ type HTTPProxy struct {
 	// +checklocks:poolMu
 	idlePool map[httpPoolKey][]idleHTTPConn
 	// +checklocks:poolMu
+	idleByDest map[string]int
+	// +checklocks:poolMu
 	idleTotal int
 	// +checklocks:poolMu
-	poolClosed  bool
+	poolClosed bool
+	// +checklocks:poolMu
+	reapTimer *time.Timer
+	// +checklocks:poolMu
+	reapDue time.Time
+	// +checklocks:poolMu
+	reapGen     uint64
 	teardownSem chan struct{}
 	closeWG     sync.WaitGroup
 }
@@ -430,24 +438,104 @@ func (p *HTTPProxy) discardOutbound(outbound net.Conn) {
 }
 
 // +checklocks:p.poolMu
+func (p *HTTPProxy) decDestIdleLocked(dest string) {
+	if p.idleByDest == nil {
+		return
+	}
+	if n := p.idleByDest[dest] - 1; n <= 0 {
+		delete(p.idleByDest, dest)
+	} else {
+		p.idleByDest[dest] = n
+	}
+}
+
+// +checklocks:p.poolMu
+func (p *HTTPProxy) sweepExpiredKeyLocked(key httpPoolKey, now time.Time, toClose *[]net.Conn) {
+	list := p.idlePool[key]
+	if len(list) == 0 {
+		return
+	}
+	keep := 0
+	for _, entry := range list {
+		if !now.Before(entry.expiresAt) {
+			*toClose = append(*toClose, entry.conn)
+			p.idleTotal--
+			p.decDestIdleLocked(key.dest)
+			continue
+		}
+		list[keep] = entry
+		keep++
+	}
+	if keep == 0 {
+		delete(p.idlePool, key)
+	} else {
+		clear(list[keep:])
+		p.idlePool[key] = list[:keep]
+	}
+}
+
+// +checklocks:p.poolMu
 func (p *HTTPProxy) sweepExpiredIdleLocked(now time.Time, toClose *[]net.Conn) {
-	for key, list := range p.idlePool {
-		keep := 0
-		for _, entry := range list {
-			if !now.Before(entry.expiresAt) {
-				*toClose = append(*toClose, entry.conn)
-				p.idleTotal--
-				continue
-			}
-			list[keep] = entry
-			keep++
+	for key := range p.idlePool {
+		p.sweepExpiredKeyLocked(key, now, toClose)
+	}
+}
+
+// +checklocks:p.poolMu
+func (p *HTTPProxy) rearmReapTimerLocked(now time.Time) {
+	if p.poolClosed || p.idleTotal == 0 {
+		if p.reapTimer != nil {
+			p.reapTimer.Stop()
+			p.reapTimer = nil
+			p.reapDue = time.Time{}
 		}
-		if keep == 0 {
-			delete(p.idlePool, key)
-		} else {
-			clear(list[keep:])
-			p.idlePool[key] = list[:keep]
+		return
+	}
+	var earliest time.Time
+	for _, list := range p.idlePool {
+		if len(list) == 0 {
+			continue
 		}
+		if earliest.IsZero() || list[0].expiresAt.Before(earliest) {
+			earliest = list[0].expiresAt
+		}
+	}
+	if earliest.IsZero() {
+		return
+	}
+	if p.reapTimer != nil && p.reapDue.Equal(earliest) {
+		return
+	}
+	if p.reapTimer != nil {
+		p.reapTimer.Stop()
+	}
+	delay := max(earliest.Sub(now), time.Millisecond)
+	p.reapDue = earliest
+	p.reapGen++
+	gen := p.reapGen
+	p.reapTimer = time.AfterFunc(delay, func() {
+		p.reapExpiredIdle(gen)
+	})
+}
+
+func (p *HTTPProxy) reapExpiredIdle(gen uint64) {
+	var toClose []net.Conn
+	now := time.Now()
+	p.poolMu.Lock()
+	if p.poolClosed || p.reapGen != gen {
+		p.poolMu.Unlock()
+		return
+	}
+	p.reapTimer = nil
+	p.reapDue = time.Time{}
+	p.sweepExpiredIdleLocked(now, &toClose)
+	if len(toClose) > 0 {
+		p.closeWG.Add(len(toClose))
+	}
+	p.rearmReapTimerLocked(now)
+	p.poolMu.Unlock()
+	if len(toClose) > 0 {
+		p.spawnIdleTeardown(toClose)
 	}
 }
 
@@ -481,17 +569,24 @@ func (p *HTTPProxy) getIdleConn(key httpPoolKey, now time.Time) net.Conn {
 	)
 	p.poolMu.Lock()
 	if !p.poolClosed && len(p.idlePool) > 0 {
-		p.sweepExpiredIdleLocked(now, &toClose)
+		// Prune expired entries strictly for the requested key so unrelated
+		// destinations and cookie partitions never suffer synchronous CLOSE
+		// timing side channels on another origin's request path.
+		p.sweepExpiredKeyLocked(key, now, &toClose)
 		if list := p.idlePool[key]; len(list) > 0 {
 			last := len(list) - 1
 			picked = list[last].conn
 			list[last] = idleHTTPConn{}
 			p.idleTotal--
+			p.decDestIdleLocked(key.dest)
 			if last == 0 {
 				delete(p.idlePool, key)
 			} else {
 				p.idlePool[key] = list[:last]
 			}
+		}
+		if picked != nil || len(toClose) > 0 {
+			p.rearmReapTimerLocked(now)
 		}
 		if len(toClose) > 0 {
 			p.closeWG.Add(len(toClose))
@@ -512,51 +607,36 @@ func (p *HTTPProxy) putIdleConn(key httpPoolKey, conn net.Conn, now time.Time) {
 		p.discardOutbound(conn)
 		return
 	}
-	p.sweepExpiredIdleLocked(now, &toClose)
+	p.sweepExpiredKeyLocked(key, now, &toClose)
 	if list := p.idlePool[key]; len(list) >= httpProxyMaxIdlePerKey {
 		toClose = append(toClose, list[0].conn)
 		copy(list, list[1:])
 		list[len(list)-1] = idleHTTPConn{}
 		p.idlePool[key] = list[:len(list)-1]
 		p.idleTotal--
+		p.decDestIdleLocked(key.dest)
 	}
-	if p.idleTotal >= httpProxyMaxTotalIdle {
-		var (
-			oldestKey httpPoolKey
-			oldestAt  time.Time
-			found     bool
-		)
-		for candidateKey, list := range p.idlePool {
-			if len(list) == 0 {
-				continue
-			}
-			if !found || list[0].expiresAt.Before(oldestAt) {
-				oldestKey = candidateKey
-				oldestAt = list[0].expiresAt
-				found = true
-			}
+	// Never evict an unrelated destination's or cookie partition's parked
+	// connection when global or per-destination limits are reached: close the
+	// newly finished connection instead so one origin cannot observe or churn
+	// another origin's keep-alive pool.
+	if p.idleTotal >= httpProxyMaxTotalIdle || p.idleByDest[key.dest] >= httpProxyMaxIdlePerKey {
+		toClose = append(toClose, conn)
+	} else {
+		if p.idlePool == nil {
+			p.idlePool = make(map[httpPoolKey][]idleHTTPConn)
 		}
-		if found {
-			list := p.idlePool[oldestKey]
-			toClose = append(toClose, list[0].conn)
-			copy(list, list[1:])
-			list[len(list)-1] = idleHTTPConn{}
-			p.idleTotal--
-			if len(list) == 1 {
-				delete(p.idlePool, oldestKey)
-			} else {
-				p.idlePool[oldestKey] = list[:len(list)-1]
-			}
+		if p.idleByDest == nil {
+			p.idleByDest = make(map[string]int)
 		}
+		p.idlePool[key] = append(p.idlePool[key], idleHTTPConn{
+			conn:      conn,
+			expiresAt: now.Add(httpProxyIdleTTL),
+		})
+		p.idleTotal++
+		p.idleByDest[key.dest]++
 	}
-	if p.idlePool == nil {
-		p.idlePool = make(map[httpPoolKey][]idleHTTPConn)
-	}
-	p.idlePool[key] = append(p.idlePool[key], idleHTTPConn{
-		conn:      conn,
-		expiresAt: now.Add(httpProxyIdleTTL),
-	})
-	p.idleTotal++
+	p.rearmReapTimerLocked(now)
 	if len(toClose) > 0 {
 		p.closeWG.Add(len(toClose))
 	}
@@ -569,26 +649,31 @@ func (p *HTTPProxy) putIdleConn(key httpPoolKey, conn net.Conn, now time.Time) {
 func (p *HTTPProxy) closeIdlePool() {
 	var toClose []net.Conn
 	p.poolMu.Lock()
-	p.poolClosed = true
-	for _, list := range p.idlePool {
-		for _, entry := range list {
-			toClose = append(toClose, entry.conn)
+	if !p.poolClosed {
+		p.poolClosed = true
+		p.reapGen++
+		if p.reapTimer != nil {
+			p.reapTimer.Stop()
+			p.reapTimer = nil
+			p.reapDue = time.Time{}
+		}
+		for _, list := range p.idlePool {
+			for _, entry := range list {
+				toClose = append(toClose, entry.conn)
+			}
+		}
+		clear(p.idlePool)
+		p.idlePool = nil
+		clear(p.idleByDest)
+		p.idleByDest = nil
+		p.idleTotal = 0
+		if len(toClose) > 0 {
+			p.closeWG.Add(len(toClose))
 		}
 	}
-	clear(p.idlePool)
-	p.idlePool = nil
-	p.idleTotal = 0
 	p.poolMu.Unlock()
 	if len(toClose) > 0 {
-		var wg sync.WaitGroup
-		wg.Add(len(toClose))
-		for _, conn := range toClose {
-			go func(c net.Conn) {
-				defer wg.Done()
-				p.discardOutbound(c)
-			}(conn)
-		}
-		wg.Wait()
+		p.spawnIdleTeardown(toClose)
 	}
 	p.closeWG.Wait()
 }
