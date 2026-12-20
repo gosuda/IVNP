@@ -1825,11 +1825,26 @@ func (n *TunnelNetwork) handleOutboundRequest(request sendRequest, requests *sen
 		n.dispatchDelivery(request, retries)
 		return
 	}
-	// Exempt strictly non-blocking protocol control frames (!pipelined && !retransmit
-	// && result == nil) so SYN/SYN-ACK/CLOSE/ACK/RESET never hit ErrTunnelBackpressure
-	// while bulk/retransmit/sync writes stay bounded at cap(n.outbound).
+	// Enforce strict bounded pacing-heap tiers:
+	//  - expendable frames (e.g. duplicate SYN-ACKs on established streams) stay
+	//    within retryCap so adversarial replays never touch control reserve;
+	//  - bulk/retransmit/sync writes stay bounded at cap(n.outbound);
+	//  - non-expendable protocol control frames (SYN, CLOSE, RESET, ACK) may use
+	//    the dedicated control reserve above cap(n.outbound) up to hardCap, but
+	//    requests.items is NEVER unbounded.
+	reserve := streamingControlReserve(cap(n.outbound))
+	retryCap := max(1, cap(n.outbound)-reserve)
+	hardCap := cap(n.outbound) + reserve
+	if request.expendable && len(requests.items) >= retryCap {
+		n.failPipelinedOnMaintain(request, ErrTunnelBackpressure, retries)
+		return
+	}
 	boundedWrite := request.pipelined || request.retransmit || request.result != nil
 	if boundedWrite && len(requests.items) >= cap(n.outbound) {
+		n.failPipelinedOnMaintain(request, ErrTunnelBackpressure, retries)
+		return
+	}
+	if len(requests.items) >= hardCap {
 		n.failPipelinedOnMaintain(request, ErrTunnelBackpressure, retries)
 		return
 	}
@@ -2027,9 +2042,15 @@ type sendRequest struct {
 	expendable     bool
 	retransmit     bool
 	pipelined      bool
+	syncResend     bool
 }
 
 func (r sendRequest) finish(err error) {
+	if r.syncResend && r.connection != nil {
+		r.connection.mu.Lock()
+		r.connection.coldState.syncResendPending = false
+		r.connection.mu.Unlock()
+	}
 	if r.pipelined && r.connection != nil {
 		r.connection.mu.Lock()
 		if r.connection.pipelinedInFlight > 0 {
@@ -2390,6 +2411,7 @@ type tunnelConnState struct {
 	peerSigningType    foundation.SigningKeyType
 	handshakeFailed    bool
 	localReset         bool
+	syncResendPending  bool
 }
 
 // tunnelConnCold holds cold connection metadata, deadlines, handshake/close
@@ -3711,6 +3733,11 @@ func (c *tunnelConn) resendInboundSynchronize(_ context.Context) error {
 		c.mu.Unlock()
 		return net.ErrClosed
 	}
+	if c.coldState.syncResendPending {
+		c.mu.Unlock()
+		return nil
+	}
+	c.coldState.syncResendPending = true
 	packet := Packet{
 		SendStreamID:    c.remoteID,
 		ReceiveStreamID: c.localID,
@@ -3721,6 +3748,9 @@ func (c *tunnelConn) resendInboundSynchronize(_ context.Context) error {
 		c.mu.Unlock()
 		wire, err := c.network.signedControl(packet, controlOptions{includeFrom: true, includeMax: true})
 		if err != nil {
+			c.mu.Lock()
+			c.coldState.syncResendPending = false
+			c.mu.Unlock()
 			return err
 		}
 		wire, lease := leaseWire(wire)
@@ -3730,6 +3760,7 @@ func (c *tunnelConn) resendInboundSynchronize(_ context.Context) error {
 			lease:      lease,
 			ctx:        c.network.ctx,
 			expendable: true,
+			syncResend: true,
 		})
 	}
 	wire, err := c.network.signedControl(packet, controlOptions{includeFrom: true, includeMax: true})
@@ -3743,12 +3774,14 @@ func (c *tunnelConn) resendInboundSynchronize(_ context.Context) error {
 		c.coldState.syncSentNano = c.network.now()
 		c.coldState.syncRetries++
 		lease.retain()
+	} else {
+		c.coldState.syncResendPending = false
 	}
 	c.mu.Unlock()
 	if err != nil {
 		return err
 	}
-	err = c.queueProtocolRequest(sendRequest{connection: c, wire: wire, lease: lease, ctx: c.network.ctx, abortOnFailure: abortOnFailure})
+	err = c.queueProtocolRequest(sendRequest{connection: c, wire: wire, lease: lease, ctx: c.network.ctx, abortOnFailure: abortOnFailure, syncResend: true})
 	if err != nil {
 		c.mu.Lock()
 		if len(c.coldState.synchronize) != 0 && &c.coldState.synchronize[0] == &wire[0] {

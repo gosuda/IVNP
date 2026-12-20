@@ -785,14 +785,24 @@ func (m *TransportMux) readRandom(dst []byte) (int, error) {
 
 func (m *TransportMux) fallbackStaggerForPair(peer foundation.Hash, primary, alternate dataplane.RouterTransportManager) time.Duration {
 	base := m.fallbackStagger(peer)
-	if base == transportPublicFallbackStagger && primary != nil && alternate != nil && primary == m.vquic && alternate == m.vtls {
-		var raw [2]byte
-		if _, err := m.readRandom(raw[:]); err == nil {
-			return time.Second + time.Duration(binary.BigEndian.Uint16(raw[:])%401)*time.Millisecond
-		}
-		return 1200 * time.Millisecond
+	isPublicVeilFallback := base == transportPublicFallbackStagger && primary != nil && alternate != nil && primary == m.vquic && alternate == m.vtls
+	if !isPublicVeilFallback {
+		return base
 	}
-	return base
+	// Rejection-sample [0, 400] ms uniformly without modulo bias.
+	const staggerRange = 401
+	const rejectLimit = 65536 - (65536 % staggerRange)
+	var raw [2]byte
+	for range 8 {
+		if _, err := m.readRandom(raw[:]); err != nil {
+			return 1200 * time.Millisecond
+		}
+		v := uint32(binary.BigEndian.Uint16(raw[:]))
+		if v < rejectLimit {
+			return time.Second + time.Duration(v%staggerRange)*time.Millisecond
+		}
+	}
+	return 1200 * time.Millisecond
 }
 
 // fallbackStagger selects a short Happy Eyeballs stagger for local/private/test

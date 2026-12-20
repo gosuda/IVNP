@@ -1,6 +1,7 @@
 package veil
 
 import (
+	"bytes"
 	"cmp"
 	"crypto/sha256"
 	"encoding/binary"
@@ -347,7 +348,9 @@ func (p *SNIPicker) recordRecentVQUICFallbackLocked(peer [32]byte, host string, 
 		var soonestUntil int64
 		first := true
 		for k, h := range p.recentVQUICFallback {
-			if first || h.expiresAtNano < soonestUntil {
+			earlier := h.expiresAtNano < soonestUntil
+			tieBreak := h.expiresAtNano == soonestUntil && bytes.Compare(k[:], soonestPeer[:]) < 0
+			if first || earlier || tieBreak {
 				soonestPeer = k
 				soonestUntil = h.expiresAtNano
 				first = false

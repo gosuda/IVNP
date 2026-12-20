@@ -1236,10 +1236,11 @@ func (s *StreamingTunnelSender) PrepareDestination(ctx context.Context, remote f
 	if s == nil {
 		return dataplane.RouterErrDataPlaneConfig
 	}
-	if ctx != nil {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	s.lifecycleMu.RLock()
 	defer s.lifecycleMu.RUnlock()

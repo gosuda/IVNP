@@ -2,6 +2,7 @@ package frontend
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"io"
 	"net"
@@ -61,9 +62,10 @@ type HTTPProxyConfig struct {
 }
 
 type httpPoolKey struct {
-	urlHost string
-	reqHost string
-	dest    string
+	urlHost    string
+	reqHost    string
+	dest       string
+	cookieHash [32]byte
 }
 
 type idleHTTPConn struct {
@@ -83,6 +85,7 @@ type HTTPProxy struct {
 	idleTotal int
 	// +checklocks:poolMu
 	poolClosed bool
+	closeWG    sync.WaitGroup
 }
 
 func NewHTTPProxy(config HTTPProxyConfig) (*HTTPProxy, error) {
@@ -310,9 +313,10 @@ func (p *HTTPProxy) forwardDirectHTTP(w http.ResponseWriter, request *http.Reque
 	}
 
 	poolKey := httpPoolKey{
-		urlHost: normalizePoolHost(request.URL.Hostname()),
-		reqHost: normalizePoolHost(request.Host),
-		dest:    address,
+		urlHost:    normalizePoolHost(request.URL.Hostname()),
+		reqHost:    normalizePoolHost(request.Host),
+		dest:       address,
+		cookieHash: hashRequestCookies(request.Header),
 	}
 
 	for attempt := range 2 {
@@ -396,6 +400,21 @@ func (p *HTTPProxy) forwardDirectHTTP(w http.ResponseWriter, request *http.Reque
 	}
 }
 
+func hashRequestCookies(header http.Header) [32]byte {
+	values := header.Values("Cookie")
+	if len(values) == 0 {
+		return [32]byte{}
+	}
+	h := sha256.New()
+	for _, v := range values {
+		h.Write([]byte(strings.TrimSpace(v)))
+		h.Write([]byte{0})
+	}
+	var sum [32]byte
+	h.Sum(sum[:0])
+	return sum
+}
+
 func (p *HTTPProxy) discardOutbound(outbound net.Conn) {
 	if outbound == nil {
 		return
@@ -426,6 +445,15 @@ func (p *HTTPProxy) sweepExpiredIdleLocked(now time.Time, toClose *[]net.Conn) {
 	}
 }
 
+func (p *HTTPProxy) spawnIdleTeardown(conns []net.Conn) {
+	for _, conn := range conns {
+		go func(c net.Conn) {
+			defer p.closeWG.Done()
+			p.discardOutbound(c)
+		}(conn)
+	}
+}
+
 func (p *HTTPProxy) getIdleConn(key httpPoolKey, now time.Time) net.Conn {
 	var (
 		picked  net.Conn
@@ -445,10 +473,13 @@ func (p *HTTPProxy) getIdleConn(key httpPoolKey, now time.Time) net.Conn {
 				p.idlePool[key] = list[:last]
 			}
 		}
+		if len(toClose) > 0 {
+			p.closeWG.Add(len(toClose))
+		}
 	}
 	p.poolMu.Unlock()
-	for _, conn := range toClose {
-		p.discardOutbound(conn)
+	if len(toClose) > 0 {
+		p.spawnIdleTeardown(toClose)
 	}
 	return picked
 }
@@ -506,9 +537,12 @@ func (p *HTTPProxy) putIdleConn(key httpPoolKey, conn net.Conn, now time.Time) {
 		expiresAt: now.Add(httpProxyIdleTTL),
 	})
 	p.idleTotal++
+	if len(toClose) > 0 {
+		p.closeWG.Add(len(toClose))
+	}
 	p.poolMu.Unlock()
-	for _, evicted := range toClose {
-		p.discardOutbound(evicted)
+	if len(toClose) > 0 {
+		p.spawnIdleTeardown(toClose)
 	}
 }
 
@@ -525,9 +559,18 @@ func (p *HTTPProxy) closeIdlePool() {
 	p.idlePool = nil
 	p.idleTotal = 0
 	p.poolMu.Unlock()
-	for _, conn := range toClose {
-		p.discardOutbound(conn)
+	if len(toClose) > 0 {
+		var wg sync.WaitGroup
+		wg.Add(len(toClose))
+		for _, conn := range toClose {
+			go func(c net.Conn) {
+				defer wg.Done()
+				p.discardOutbound(c)
+			}(conn)
+		}
+		wg.Wait()
 	}
+	p.closeWG.Wait()
 }
 
 func hasConnectionToken(header http.Header, token string) bool {

@@ -1215,6 +1215,8 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 		seedHasher := sha256.New()
 		seedHasher.Write([]byte("ivnp-veil-picker-seed-v1"))
 		seedHasher.Write(bundle.Router.Hash[:])
+		seedHasher.Write(vtlsKey)
+		seedHasher.Write(vquicKey)
 		var netIDBytes [4]byte
 		binary.BigEndian.PutUint32(netIDBytes[:], uint32(cfg.Network.ID))
 		seedHasher.Write(netIDBytes[:])
@@ -1225,6 +1227,7 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 			DeniedProviders: dataplane.VeilSNIProviderMask(cfg.VTLS.DeniedProviders),
 			AllowMITMBypass: cfg.VTLS.AllowMITMBypass,
 		})
+		clear(pickerSeed[:])
 	}
 	if cfg.VTLS.Enabled {
 		var mgrErr error

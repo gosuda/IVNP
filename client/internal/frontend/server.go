@@ -120,16 +120,17 @@ func (s *server) close() error {
 	listener := s.listener
 	onClose := s.onClose
 	s.mu.Unlock()
-	if onClose != nil {
-		onClose()
-	}
 	if cancel != nil {
 		cancel()
 	}
+	var listenErr error
 	if listener != nil {
-		return listener.Close()
+		listenErr = listener.Close()
 	}
-	return nil
+	if onClose != nil {
+		onClose()
+	}
+	return listenErr
 }
 
 func (s *server) wait() error {

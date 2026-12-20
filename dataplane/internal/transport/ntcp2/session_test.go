@@ -411,3 +411,63 @@ func TestSessionCloseWritesSealsWritesAndPreservesReadHalf(t *testing.T) {
 		}
 	})
 }
+
+func TestSessionConcurrentSmallSyncWritesExceedBatchWaiters(t *testing.T) {
+	key, sipKey, sipIV := make([]byte, 32), make([]byte, 16), make([]byte, 8)
+	leftSend, err := NewDirection(key, sipKey, sipIV)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rightReceive, err := NewDirection(key, sipKey, sipIV)
+	if err != nil {
+		t.Fatal(err)
+	}
+	left, right := net.Pipe()
+	client := NewSession(left, leftSend, nil)
+	server := NewSession(right, nil, rightReceive)
+	t.Cleanup(func() {
+		_ = client.Close()
+		_ = server.Close()
+	})
+
+	// 48 concurrent 50-byte synchronous writes exceed fixed batchWaiters (33)
+	// while remaining well under writeBatchBufBytes (32 KiB).
+	const total = 48
+	readDone := make(chan error, 1)
+	go func() {
+		buf := make([]byte, 64)
+		for range total {
+			got, readErr := server.Read(buf)
+			if readErr != nil {
+				readDone <- readErr
+				return
+			}
+			if len(got) != 50 {
+				readDone <- fmt.Errorf("unexpected payload length %d", len(got))
+				return
+			}
+		}
+		readDone <- nil
+	}()
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, total)
+	payload := bytes.Repeat([]byte{'a'}, 50)
+	for range total {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if writeErr := client.Write(payload); writeErr != nil {
+				errCh <- writeErr
+			}
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for writeErr := range errCh {
+		t.Fatalf("concurrent small sync Write failed: %v", writeErr)
+	}
+	if readErr := <-readDone; readErr != nil {
+		t.Fatalf("server.Read failed: %v", readErr)
+	}
+}

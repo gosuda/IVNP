@@ -860,18 +860,19 @@ func (s *Session) appendOrWriteRequest(
 		}
 		return nil
 	}
-	if *batchLen+req.wireLen > len(batchBuf) {
+	needFlush := *batchLen+req.wireLen > len(batchBuf) || (req.waiter != nil && *batchN >= len(batchWaiters))
+	if needFlush {
 		if err := flushBatch(); err != nil {
 			return err
 		}
+	}
+	if end := *batchLen + req.wireLen; end > *maxBatchUsed {
+		*maxBatchUsed = end
 	}
 	if err := s.sealRequestIntoBatch(batchBuf[*batchLen:*batchLen+req.wireLen], req); err != nil {
 		return err
 	}
 	*batchLen += req.wireLen
-	if *batchLen > *maxBatchUsed {
-		*maxBatchUsed = *batchLen
-	}
 	if req.waiter != nil {
 		batchWaiters[*batchN] = req.waiter
 		*batchN++

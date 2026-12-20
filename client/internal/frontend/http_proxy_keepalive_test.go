@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestHTTPProxyKeepAliveReuseAndStaleRetry(t *testing.T) {
@@ -294,4 +295,124 @@ func TestHTTPProxyKeepAliveRejectsTrailingSmuggledBytesAndWWWAuth(t *testing.T) 
 	if got := dials.Load(); got != 3 {
 		t.Fatalf("dials = %d, want 3 (neither trailing-bytes nor WWW-Authenticate response may be pooled)", got)
 	}
+}
+
+type parallelIdleCloseConn struct {
+	net.Conn
+	entered chan struct{}
+	release chan struct{}
+	closed  atomic.Bool
+}
+
+func (c *parallelIdleCloseConn) Close() error {
+	if !c.closed.Swap(true) {
+		select {
+		case c.entered <- struct{}{}:
+		default:
+		}
+		<-c.release
+	}
+	return c.Conn.Close()
+}
+
+func TestHTTPProxyKeepAliveCookiePartitionAndParallelIdleClose(t *testing.T) {
+	var dials atomic.Int32
+	network := &testNetwork{dial: func(_ context.Context, _ string) (net.Conn, error) {
+		dials.Add(1)
+		client, server := net.Pipe()
+		go func() {
+			defer server.Close()
+			reader := bufio.NewReader(server)
+			for {
+				req, err := http.ReadRequest(reader)
+				if err != nil {
+					return
+				}
+				_, _ = io.Copy(io.Discard, req.Body)
+				_ = req.Body.Close()
+				_, _ = io.WriteString(server, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+			}
+		}()
+		return client, nil
+	}}
+
+	proxy, err := NewHTTPProxy(HTTPProxyConfig{Network: network, ListenAddress: "127.0.0.1:0", Outproxies: []string{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := proxy.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = proxy.Close()
+		_ = proxy.Wait()
+	})
+
+	doRaw := func(raw string) {
+		t.Helper()
+		conn, err := net.Dial("tcp", proxy.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		if _, err := io.WriteString(conn, raw); err != nil {
+			t.Fatal(err)
+		}
+		resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+	}
+
+	reqAlice := "GET http://" + testB32 + "/a HTTP/1.1\r\nHost: " + testB32 + "\r\nCookie: sid=alice\r\n\r\n"
+	reqAnon := "GET http://" + testB32 + "/a HTTP/1.1\r\nHost: " + testB32 + "\r\n\r\n"
+	reqBob := "GET http://" + testB32 + "/a HTTP/1.1\r\nHost: " + testB32 + "\r\nCookie: sid=bob\r\n\r\n"
+
+	doRaw(reqAlice)
+	doRaw(reqAlice) // reuses Alice's pooled stream
+	if got := dials.Load(); got != 1 {
+		t.Fatalf("dials after 2 Alice requests = %d, want 1", got)
+	}
+	doRaw(reqAnon) // cookie-less must NOT reuse Alice's authenticated stream
+	if got := dials.Load(); got != 2 {
+		t.Fatalf("dials after cookie-less request = %d, want 2", got)
+	}
+	doRaw(reqBob) // Bob must NOT reuse Alice's or anon's stream
+	if got := dials.Load(); got != 3 {
+		t.Fatalf("dials after Bob request = %d, want 3", got)
+	}
+
+	// Verify expired idle connections close asynchronously without stalling getIdleConn,
+	// and closeIdlePool closes multiple blocking idle streams in parallel.
+	entered := make(chan struct{}, 4)
+	release := make(chan struct{})
+	proxy2, err := NewHTTPProxy(HTTPProxyConfig{Network: network, ListenAddress: "127.0.0.1:0", Outproxies: []string{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseTime := time.Now()
+	for i := range 3 {
+		c1, c2 := net.Pipe()
+		t.Cleanup(func() { _ = c2.Close() })
+		bc := &parallelIdleCloseConn{Conn: c1, entered: entered, release: release}
+		proxy2.putIdleConn(httpPoolKey{urlHost: "a.i2p", reqHost: "a.i2p", dest: "d"}, bc, baseTime.Add(time.Duration(i)*time.Millisecond))
+	}
+	// Sweep all 3 expired connections via getIdleConn: must return immediately while
+	// background teardown enters Close() concurrently on all 3.
+	if got := proxy2.getIdleConn(httpPoolKey{urlHost: "other.i2p"}, baseTime.Add(httpProxyIdleTTL+time.Second)); got != nil {
+		t.Fatalf("unexpected idle conn for other host: %v", got)
+	}
+	timer := time.NewTimer(time.Second)
+	defer timer.Stop()
+	for range 3 {
+		select {
+		case <-entered:
+		case <-timer.C:
+			t.Fatal("expired idle connections were not closed concurrently in background")
+		}
+	}
+	close(release)
+	proxy2.closeIdlePool()
 }

@@ -227,7 +227,9 @@ type CubicState struct {
 	wMax           float64
 	wLastMax       float64
 	k              float64
+	wOrigin        float64
 	wEst           float64
+	credit         uint32
 	enabled        bool
 }
 
@@ -263,6 +265,7 @@ func (c *CongestionWindow) AcknowledgeCubic(count uint16, nowNano int64, rtt tim
 		c.cwnd++
 		count--
 		st.epochStartNano = 0
+		st.credit = 0
 	}
 	if count == 0 || c.cwnd >= maxWindow {
 		if nowNano > 0 {
@@ -294,7 +297,8 @@ func (c *CongestionWindow) AcknowledgeCubic(count uint16, nowNano int64, rtt tim
 		} else {
 			st.k = math.Cbrt((st.wMax - float64(c.cwnd)) / cubicC)
 		}
-		st.wEst = float64(c.cwnd)
+		st.wOrigin = float64(c.cwnd)
+		st.wEst = st.wOrigin
 	}
 	t := 0.0
 	if nowNano > st.epochStartNano {
@@ -304,7 +308,7 @@ func (c *CongestionWindow) AcknowledgeCubic(count uint16, nowNano int64, rtt tim
 	dt := t + rttSec - st.k
 	wCubic := cubicC*dt*dt*dt + st.wMax
 	alpha := 3.0 * (1.0 - beta) / (1.0 + beta)
-	st.wEst = st.wMax*beta + alpha*(t/rttSec)
+	st.wEst = st.wOrigin + alpha*(t/rttSec)
 	target := max(wCubic, st.wEst)
 
 	// RFC 9438 Section 4.4 per-ACK clamping and zero-division guard.
@@ -323,9 +327,9 @@ func (c *CongestionWindow) AcknowledgeCubic(count uint16, nowNano int64, rtt tim
 				cnt = uint32(raw)
 			}
 		}
-		c.credit++
-		if uint32(c.credit) >= cnt {
-			c.credit = 0
+		st.credit++
+		if st.credit >= cnt {
+			st.credit = 0
 			c.cwnd++
 		}
 	}
@@ -349,6 +353,7 @@ func (c *CongestionWindow) FastRecoveryCubic(nowNano int64, st *CubicState) {
 			st.wMax = wCurr
 		}
 		st.epochStartNano = 0
+		st.credit = 0
 		if nowNano > 0 {
 			st.lastAckNano = nowNano
 		}
@@ -363,6 +368,7 @@ func (c *CongestionWindow) LossCubic(nowNano int64, st *CubicState) {
 		st.wMax = wCurr
 		st.wLastMax = wCurr
 		st.epochStartNano = 0
+		st.credit = 0
 		if nowNano > 0 {
 			st.lastAckNano = nowNano
 		}
