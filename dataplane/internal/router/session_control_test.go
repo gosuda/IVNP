@@ -299,7 +299,20 @@ func TestSSU2ControlCancellationReturnsFromEgressWait(t *testing.T) {
 		aliceConn.block.Store(true)
 		ctx, cancel := context.WithCancel(t.Context())
 		done := make(chan error, 1)
-		go func() { done <- sender.Send(ctx, managerHotPathMessage()) }()
+		aliceManager.mu.RLock()
+		session := aliceManager.sessionsByPeer[bob.Hash()]
+		aliceManager.mu.RUnlock()
+		if session == nil {
+			t.Fatal("missing established SSU2 session for bob")
+		}
+		go func() {
+			done <- aliceManager.sendSessionDataContext(ctx, session, []byte("ssu2-sync-egress"), ssu2SessionDataOptions{
+				reliable:             true,
+				congestionControlled: true,
+				waitEgress:           true,
+				interruptible:        true,
+			})
+		}()
 		<-aliceConn.entered
 		synctest.Wait()
 

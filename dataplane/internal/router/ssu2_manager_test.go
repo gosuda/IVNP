@@ -1959,7 +1959,11 @@ func TestSSU2SendWaitsForWindowAndResumesAfterACK(t *testing.T) {
 		defer cancel()
 		result := make(chan error, 1)
 		go func() {
-			result <- manager.sendDataContext(ctx, session, bytes.Repeat([]byte{1}, 8))
+			result <- manager.sendSessionDataContext(ctx, session, bytes.Repeat([]byte{1}, 8), ssu2SessionDataOptions{
+				reliable:             true,
+				congestionControlled: true,
+				waitEgress:           true,
+			})
 		}()
 		synctest.Wait()
 		if queued := len(manager.egressQueue); queued != 0 {
@@ -2059,7 +2063,11 @@ func TestSSU2ACKProceedsWhileEgressCompletionIsPending(t *testing.T) {
 		defer cancel()
 		result := make(chan error, 1)
 		go func() {
-			result <- manager.sendDataContext(ctx, session, bytes.Repeat([]byte{2}, 8))
+			result <- manager.sendSessionDataContext(ctx, session, bytes.Repeat([]byte{2}, 8), ssu2SessionDataOptions{
+				reliable:             true,
+				congestionControlled: true,
+				waitEgress:           true,
+			})
 		}()
 		synctest.Wait()
 		slot := <-manager.egressQueue
@@ -2096,11 +2104,16 @@ func TestSSU2EarlyPacketMuReleaseAllowsConcurrentEgressBatching(t *testing.T) {
 		ctx := t.Context()
 		res1 := make(chan error, 1)
 		res2 := make(chan error, 1)
-		go func() { res1 <- manager.sendDataContext(ctx, session, bytes.Repeat([]byte{1}, 16)) }()
+		syncOpts := ssu2SessionDataOptions{
+			reliable:             true,
+			congestionControlled: true,
+			waitEgress:           true,
+		}
+		go func() { res1 <- manager.sendSessionDataContext(ctx, session, bytes.Repeat([]byte{1}, 16), syncOpts) }()
 		synctest.Wait()
 		// Sender 1 is now parked waiting on <-slot1.done, and must have already
 		// released session.packetMu so sender 2 can enqueue into egressQueue too!
-		go func() { res2 <- manager.sendDataContext(ctx, session, bytes.Repeat([]byte{2}, 16)) }()
+		go func() { res2 <- manager.sendSessionDataContext(ctx, session, bytes.Repeat([]byte{2}, 16), syncOpts) }()
 		synctest.Wait()
 
 		if queued := len(manager.egressQueue); queued != 2 {
@@ -2306,7 +2319,7 @@ func TestSSU2EgressCollectsOnlyReadyDatagrams(t *testing.T) {
 	for index := range 3 {
 		manager.egressQueue <- &ssu2EgressSlot{length: index + 1}
 	}
-	var slots [ssu2EgressSlots]*ssu2EgressSlot
+	var slots [ssu2EgressBatchSize]*ssu2EgressSlot
 	count, ok := manager.collectEgressBatch(&slots)
 	if !ok || count != 3 {
 		t.Fatalf("collected batch = (%d, %t), want (3, true)", count, ok)
@@ -2817,5 +2830,231 @@ func TestSSU2WipesDispatchBatchAndDroppedFragments(t *testing.T) {
 		if b != 0 {
 			t.Fatalf("dropFragmentLocked left non-zero follow fragment byte at %d: %x", i, b)
 		}
+	}
+}
+
+func TestSSU2AsyncSendDataAndBulkEgressPermitReservation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		manager, session := newSSU2SendTestHarness(t)
+		manager.egressFree = make(chan *ssu2EgressSlot, 4)
+		for range 4 {
+			manager.egressFree <- &ssu2EgressSlot{done: make(chan error, 1)}
+		}
+		manager.egressQueue = make(chan *ssu2EgressSlot, 4)
+		manager.bulkEgressPermits = make(chan struct{}, 2)
+		manager.mu.Lock()
+		manager.publishRuntimeLocked()
+		manager.mu.Unlock()
+
+		// Two async bulk sends succeed without waiting for egress completion.
+		for i := range 2 {
+			if err := manager.sendDataContext(t.Context(), session, bytes.Repeat([]byte{byte(i + 1)}, 16)); err != nil {
+				t.Fatalf("async bulk send %d = %v", i, err)
+			}
+		}
+		if got := len(manager.egressQueue); got != 2 {
+			t.Fatalf("egressQueue = %d, want 2", got)
+		}
+		if got := len(manager.bulkEgressPermits); got != 2 {
+			t.Fatalf("bulkEgressPermits = %d, want 2", got)
+		}
+
+		// Third bulk send blocks on bulkEgressPermits even though 2 egress slots remain free.
+		thirdErr := make(chan error, 1)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		go func() {
+			thirdErr <- manager.sendDataContext(ctx, session, bytes.Repeat([]byte{3}, 16))
+		}()
+		synctest.Wait()
+		select {
+		case err := <-thirdErr:
+			t.Fatalf("third bulk send returned early: %v", err)
+		default:
+		}
+
+		// Meanwhile an ACK (non-bulk) still immediately acquires one of the reserved slots.
+		if err := manager.sendSessionDataQueued(session, bytes.Repeat([]byte{9}, 16), false); err != nil {
+			t.Fatalf("reserved control send failed under bulk saturation: %v", err)
+		}
+		if got := len(manager.egressQueue); got != 3 {
+			t.Fatalf("egressQueue after control send = %d, want 3", got)
+		}
+
+		// Completing one bulk slot recycles the slot AND releases its bulk permit,
+		// unblocking the third bulk send.
+		slot0 := <-manager.egressQueue
+		manager.completeEgressSlots([]*ssu2EgressSlot{slot0}, 1, nil)
+		synctest.Wait()
+		if err := <-thirdErr; err != nil {
+			t.Fatalf("unblocked third bulk send = %v", err)
+		}
+		// Drain remaining queued slots cleanly.
+		for len(manager.egressQueue) > 0 {
+			s := <-manager.egressQueue
+			manager.completeEgressSlots([]*ssu2EgressSlot{s}, 1, nil)
+		}
+		if got := len(manager.bulkEgressPermits); got != 0 {
+			t.Fatalf("bulkEgressPermits after full drain = %d, want 0", got)
+		}
+	})
+}
+
+func TestSSU2ShuffleRelaySlotsAcrossInterleavedBulk(t *testing.T) {
+	bulk1 := &ssu2EgressSlot{relay: false, flow: 0, length: 101}
+	bulk2 := &ssu2EgressSlot{relay: false, flow: 0, length: 102}
+	flowA1 := &ssu2EgressSlot{relay: true, flow: 11, length: 1}
+	flowA2 := &ssu2EgressSlot{relay: true, flow: 11, length: 2}
+	flowB1 := &ssu2EgressSlot{relay: true, flow: 22, length: 3}
+	flowB2 := &ssu2EgressSlot{relay: true, flow: 22, length: 4}
+
+	sawReordered := false
+	for range 64 {
+		slots := []*ssu2EgressSlot{flowA1, bulk1, flowB1, flowA2, bulk2, flowB2}
+		shuffleRelaySlots(slots)
+		if slots[1] != bulk1 || slots[4] != bulk2 {
+			t.Fatalf("shuffleRelaySlots moved non-relay bulk slots: [1]=%v [4]=%v", slots[1], slots[4])
+		}
+		// Per-flow relative order must be preserved across relay indices [0, 2, 3, 5].
+		relays := []*ssu2EgressSlot{slots[0], slots[2], slots[3], slots[5]}
+		idxA1, idxA2, idxB1, idxB2 := -1, -1, -1, -1
+		for i, s := range relays {
+			switch s {
+			case flowA1:
+				idxA1 = i
+			case flowA2:
+				idxA2 = i
+			case flowB1:
+				idxB1 = i
+			case flowB2:
+				idxB2 = i
+			}
+		}
+		if idxA1 < 0 || idxA2 < 0 || idxB1 < 0 || idxB2 < 0 || idxA1 >= idxA2 || idxB1 >= idxB2 {
+			t.Fatalf("per-flow order violated: A=(%d,%d) B=(%d,%d)", idxA1, idxA2, idxB1, idxB2)
+		}
+		if relays[0].flow == 22 {
+			sawReordered = true
+		}
+	}
+	if !sawReordered {
+		t.Fatal("shuffleRelaySlots never reordered relay flows separated by non-relay bulk slots")
+	}
+}
+
+func TestSSU2DedicatedWindowAndGlobalRetransmitPoolCap(t *testing.T) {
+	var pool atomic.Int64
+	fast := &ssu2TransportSession{retransmitPool: &pool}
+	fast.initReliabilityProfile(ssu2MaximumNetworkMTU, true)
+	defer fast.ReleaseSensitive()
+	if got := fast.maxSendWindow(); got != ssu2DedicatedMaximumSendWindow {
+		t.Fatalf("dedicatedFast maxSendWindow = %d, want %d", got, ssu2DedicatedMaximumSendWindow)
+	}
+	if got := fast.maxTrackedPackets(); got != ssu2DedicatedMaxTrackedPackets {
+		t.Fatalf("dedicatedFast maxTrackedPackets = %d, want %d", got, ssu2DedicatedMaxTrackedPackets)
+	}
+	if got := pool.Load(); got != 0 {
+		t.Fatalf("initial chunk 0 charged global pool %d, want 0", got)
+	}
+
+	std := &ssu2TransportSession{retransmitPool: &pool}
+	std.initReliabilityProfile(ssu2MaximumNetworkMTU, false)
+	defer std.ReleaseSensitive()
+	if got := std.maxSendWindow(); got != ssu2MaximumSendWindow {
+		t.Fatalf("standard maxSendWindow = %d, want %d", got, ssu2MaximumSendWindow)
+	}
+	if got := std.maxTrackedPackets(); got != ssu2MaxTrackedPackets {
+		t.Fatalf("standard maxTrackedPackets = %d, want %d", got, ssu2MaxTrackedPackets)
+	}
+
+	// Fill 1024 slots on dedicatedFast (> 512 standard cap) and confirm pool accounting.
+	fast.sendMu.Lock()
+	for i := range 1024 {
+		idx := fast.retainPayload([]byte("fast-payload"), time.Unix(1, 0))
+		if idx < 0 {
+			fast.sendMu.Unlock()
+			t.Fatalf("dedicatedFast retainPayload failed at %d", i)
+		}
+		fast.recordSentPacketNumberLocked(idx, uint32(i+1))
+	}
+	charged := pool.Load()
+	fast.sendMu.Unlock()
+	if charged <= 0 {
+		t.Fatalf("global retransmit pool not charged after growth: %d", charged)
+	}
+
+	// Saturate remaining pool budget and confirm further growth fails cleanly without spinning.
+	pool.Store(ssu2MaxGlobalRetransmitBytes)
+	fast.sendMu.Lock()
+	if idx := fast.retainPayload([]byte("over-budget"), time.Unix(2, 0)); idx != -1 {
+		fast.sendMu.Unlock()
+		t.Fatalf("retainPayload succeeded despite exhausted global retransmit pool: idx=%d", idx)
+	}
+	fast.sendMu.Unlock()
+	pool.Store(charged)
+
+	// Releasing session refunds all dynamic retransmit bytes to zero.
+	fast.ReleaseSensitive()
+	if got := pool.Load(); got != 0 {
+		t.Fatalf("global retransmit pool after ReleaseSensitive = %d, want 0", got)
+	}
+}
+
+func TestSSU2AcknowledgePNTableReverseAdvanceAndWrapSafety(t *testing.T) {
+	session := &ssu2TransportSession{pnHashSalt: 0xdeadbeef}
+	session.initReliability(ssu2MaximumNetworkMTU)
+	defer session.ReleaseSensitive()
+	now := time.Unix(1_700_000_000, 0)
+
+	// Test synthetic PN 0, high PN math.MaxUint32, and descending ranges.
+	session.sendMu.Lock()
+	idx0 := session.retainPayload([]byte("pn-zero"), now)
+	session.recordSentPacketNumberLocked(idx0, 0)
+	idxMax := session.retainPayload([]byte("pn-max"), now)
+	session.recordSentPacketNumberLocked(idxMax, ^uint32(0))
+	if !session.hasSentPacketLocked(0) || !session.hasSentPacketLocked(^uint32(0)) {
+		session.sendMu.Unlock()
+		t.Fatal("pnTable failed to index PN 0 or MaxUint32")
+	}
+	session.sendMu.Unlock()
+
+	// Descending Spec 159 ranges acknowledging MaxUint32 and 0 simultaneously.
+	session.acknowledge([]dataplanessu2.ACKRange{
+		{Start: ^uint32(0), End: ^uint32(0)},
+		{Start: 0, End: 0},
+	}, now.Add(time.Millisecond))
+	if got := session.sentCount(); got != 0 {
+		t.Fatalf("sentCount after acking 0 and MaxUint32 = %d, want 0", got)
+	}
+
+	// Test descending multi-range advance + gap 3-dup-ACK fast retransmit.
+	session.sendMu.Lock()
+	for pn := uint32(10); pn <= 20; pn++ {
+		idx := session.retainPayload([]byte("seq"), now)
+		session.recordSentPacketNumberLocked(idx, pn)
+	}
+	session.sendMu.Unlock()
+
+	// Ack 10..12 and 14..15 (leaving 13 as a gap), in descending Spec 159 order.
+	fast := session.acknowledge([]dataplanessu2.ACKRange{
+		{Start: 14, End: 15},
+		{Start: 10, End: 12},
+	}, now.Add(2*time.Millisecond))
+	if fast {
+		t.Fatal("fast retransmit triggered on first gap ACK")
+	}
+	session.sendMu.Lock()
+	if session.minInFlightPN != 13 || session.maxInFlightPN != 20 {
+		minPN, maxPN := session.minInFlightPN, session.maxInFlightPN
+		session.sendMu.Unlock()
+		t.Fatalf("in-flight bounds = [%d,%d], want [13,20]", minPN, maxPN)
+	}
+	session.sendMu.Unlock()
+
+	// Two more higher ACKs trigger 3-dup-ACK fast retransmit on PN 13.
+	session.acknowledge([]dataplanessu2.ACKRange{{Start: 16, End: 16}}, now.Add(3*time.Millisecond))
+	fast = session.acknowledge([]dataplanessu2.ACKRange{{Start: 17, End: 17}}, now.Add(4*time.Millisecond))
+	if !fast {
+		t.Fatal("3-dup-ACK failed to trigger fast retransmit on gap PN 13")
 	}
 }

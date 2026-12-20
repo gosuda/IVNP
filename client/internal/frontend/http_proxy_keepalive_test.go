@@ -1,0 +1,297 @@
+package frontend
+
+import (
+	"bufio"
+	"context"
+	"io"
+	"net"
+	"net/http"
+	"sync/atomic"
+	"testing"
+)
+
+func TestHTTPProxyKeepAliveReuseAndStaleRetry(t *testing.T) {
+	var dials atomic.Int32
+	var closeAfterFirst atomic.Bool
+
+	network := &testNetwork{dial: func(_ context.Context, _ string) (net.Conn, error) {
+		dialNum := dials.Add(1)
+		client, server := net.Pipe()
+		go func() {
+			defer server.Close()
+			reader := bufio.NewReader(server)
+			served := 0
+			for {
+				req, err := http.ReadRequest(reader)
+				if err != nil {
+					return
+				}
+				_, _ = io.Copy(io.Discard, req.Body)
+				_ = req.Body.Close()
+				served++
+				if dialNum == 1 && served == 1 && closeAfterFirst.Load() {
+					_, _ = io.WriteString(server, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+					return
+				}
+				if req.Close {
+					_, _ = io.WriteString(server, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok")
+					return
+				}
+				_, _ = io.WriteString(server, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+			}
+		}()
+		return client, nil
+	}}
+
+	proxy, err := NewHTTPProxy(HTTPProxyConfig{Network: network, ListenAddress: "127.0.0.1:0", Outproxies: []string{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := proxy.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = proxy.Close()
+		_ = proxy.Wait()
+	})
+
+	doRaw := func(raw string) *http.Response {
+		t.Helper()
+		conn, err := net.Dial("tcp", proxy.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		if _, err := io.WriteString(conn, raw); err != nil {
+			t.Fatal(err)
+		}
+		resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		return resp
+	}
+
+	// Sequential GETs to the same origin reuse a single outbound stream.
+	reqGET := "GET http://" + testB32 + "/a HTTP/1.1\r\nHost: " + testB32 + "\r\n\r\n"
+	for range 3 {
+		resp := doRaw(reqGET)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET status = %d, want 200", resp.StatusCode)
+		}
+	}
+	if got := dials.Load(); got != 1 {
+		t.Fatalf("dials after 3 sequential GETs = %d, want 1", got)
+	}
+
+	// POST is non-retryable and must always dial a fresh outbound stream (never borrow).
+	reqPOST := "POST http://" + testB32 + "/submit HTTP/1.1\r\nHost: " + testB32 + "\r\nContent-Length: 4\r\n\r\ndata"
+	resp := doRaw(reqPOST)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST status = %d, want 200", resp.StatusCode)
+	}
+	if got := dials.Load(); got != 2 {
+		t.Fatalf("dials after POST = %d, want 2 (fresh dial)", got)
+	}
+
+	// Requests with Authorization never pool or borrow.
+	reqAuth := "GET http://" + testB32 + "/secret HTTP/1.1\r\nHost: " + testB32 + "\r\nAuthorization: Basic abc\r\n\r\n"
+	resp = doRaw(reqAuth)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("auth GET status = %d, want 200", resp.StatusCode)
+	}
+	if got := dials.Load(); got != 3 {
+		t.Fatalf("dials after Authorization GET = %d, want 3", got)
+	}
+
+	// Verify transparent single retry when a pooled stream goes stale.
+	dials.Store(0)
+	closeAfterFirst.Store(true)
+	proxy2, err := NewHTTPProxy(HTTPProxyConfig{Network: network, ListenAddress: "127.0.0.1:0", Outproxies: []string{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := proxy2.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = proxy2.Close()
+		_ = proxy2.Wait()
+	}()
+	doRaw2 := func(raw string) *http.Response {
+		t.Helper()
+		conn, err := net.Dial("tcp", proxy2.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		if _, err := io.WriteString(conn, raw); err != nil {
+			t.Fatal(err)
+		}
+		resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		return resp
+	}
+	if resp := doRaw2(reqGET); resp.StatusCode != http.StatusOK {
+		t.Fatalf("first stale-test GET status = %d, want 200", resp.StatusCode)
+	}
+	if resp := doRaw2(reqGET); resp.StatusCode != http.StatusOK {
+		t.Fatalf("retried GET after stale pooled conn = %d, want 200", resp.StatusCode)
+	}
+	if got := dials.Load(); got != 2 {
+		t.Fatalf("dials after stale retry = %d, want 2", got)
+	}
+}
+
+func TestHTTPProxyKeepAliveOriginIsolationAndExclusions(t *testing.T) {
+	if got := normalizePoolHost("Example.B32.I2P."); got != "example.b32.i2p" {
+		t.Fatalf("normalizePoolHost(.i2p.) = %q", got)
+	}
+	if got := normalizePoolHost("Example.I2P.:8080"); got != "example.i2p:8080" {
+		t.Fatalf("normalizePoolHost(.i2p.:port) = %q", got)
+	}
+	rawBase64 := "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789-~"
+	if got := normalizePoolHost(rawBase64); got != rawBase64 {
+		t.Fatalf("normalizePoolHost corrupted case-sensitive base64 destination: %q", got)
+	}
+	if got := normalizePoolHost(rawBase64 + ":80"); got != rawBase64+":80" {
+		t.Fatalf("normalizePoolHost corrupted case-sensitive base64:port: %q", got)
+	}
+
+	// AllowRemote disables pooling completely.
+	var dials atomic.Int32
+	network := &testNetwork{dial: func(_ context.Context, _ string) (net.Conn, error) {
+		dials.Add(1)
+		client, server := net.Pipe()
+		go func() {
+			defer server.Close()
+			reader := bufio.NewReader(server)
+			req, err := http.ReadRequest(reader)
+			if err != nil {
+				return
+			}
+			_, _ = io.Copy(io.Discard, req.Body)
+			_ = req.Body.Close()
+			if !req.Close {
+				_, _ = io.WriteString(server, "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n")
+				return
+			}
+			_, _ = io.WriteString(server, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok")
+		}()
+		return client, nil
+	}}
+	proxy, err := NewHTTPProxy(HTTPProxyConfig{
+		Network:       network,
+		ListenAddress: "127.0.0.1:0",
+		AllowRemote:   true,
+		Outproxies:    []string{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := proxy.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = proxy.Close()
+		_ = proxy.Wait()
+	})
+
+	reqGET := "GET http://" + testB32 + "/r HTTP/1.1\r\nHost: " + testB32 + "\r\n\r\n"
+	for range 2 {
+		conn, err := net.Dial("tcp", proxy.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.WriteString(conn, reqGET); err != nil {
+			conn.Close()
+			t.Fatal(err)
+		}
+		resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+		if err != nil {
+			conn.Close()
+			t.Fatal(err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		conn.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("AllowRemote GET status = %d, want 200 (Connection: close required)", resp.StatusCode)
+		}
+	}
+	if got := dials.Load(); got != 2 {
+		t.Fatalf("AllowRemote dials = %d, want 2", got)
+	}
+}
+
+func TestHTTPProxyKeepAliveRejectsTrailingSmuggledBytesAndWWWAuth(t *testing.T) {
+	var dials atomic.Int32
+	network := &testNetwork{dial: func(_ context.Context, _ string) (net.Conn, error) {
+		n := dials.Add(1)
+		client, server := net.Pipe()
+		go func() {
+			defer server.Close()
+			reader := bufio.NewReader(server)
+			req, err := http.ReadRequest(reader)
+			if err != nil {
+				return
+			}
+			_, _ = io.Copy(io.Discard, req.Body)
+			_ = req.Body.Close()
+			switch n {
+			case 1:
+				// Response with extra trailing bytes left in reader buffer must never be pooled.
+				_, _ = io.WriteString(server, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nokEXTRA")
+			case 2:
+				// Response with WWW-Authenticate must never be pooled.
+				_, _ = io.WriteString(server, "HTTP/1.1 200 OK\r\nWWW-Authenticate: Basic realm=\"x\"\r\nContent-Length: 2\r\n\r\nok")
+			default:
+				_, _ = io.WriteString(server, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+			}
+		}()
+		return client, nil
+	}}
+	proxy, err := NewHTTPProxy(HTTPProxyConfig{Network: network, ListenAddress: "127.0.0.1:0", Outproxies: []string{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := proxy.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = proxy.Close()
+		_ = proxy.Wait()
+	})
+
+	reqGET := "GET http://" + testB32 + "/x HTTP/1.1\r\nHost: " + testB32 + "\r\n\r\n"
+	for i := range 3 {
+		conn, err := net.Dial("tcp", proxy.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.WriteString(conn, reqGET); err != nil {
+			conn.Close()
+			t.Fatal(err)
+		}
+		resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+		if err != nil {
+			conn.Close()
+			t.Fatal(err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		conn.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("req %d status = %d, want 200", i, resp.StatusCode)
+		}
+	}
+	if got := dials.Load(); got != 3 {
+		t.Fatalf("dials = %d, want 3 (neither trailing-bytes nor WWW-Authenticate response may be pooled)", got)
+	}
+}

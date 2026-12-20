@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -28,6 +29,9 @@ const (
 	defaultOutproxyWarmupTimeout  = 30 * time.Second
 	maxHTTPCloseTeardownTimeout   = 2 * time.Second
 	maxHTTPOutproxies             = 16
+	httpProxyMaxIdlePerKey        = 4
+	httpProxyMaxTotalIdle         = 32
+	httpProxyIdleTTL              = 30 * time.Second
 	i2pHTTPUserAgent              = "MYOB/6.66 (AN/ON)"
 	outproxyHTTPUserAgent         = "Mozilla/5.0 (Windows NT 10.0; rv:128.0) Gecko/20100101 Firefox/128.0"
 	defaultHTTPOutproxy           = "exit.stormycloud.i2p"
@@ -56,11 +60,29 @@ type HTTPProxyConfig struct {
 	PanicReporter               ingress.Reporter
 }
 
+type httpPoolKey struct {
+	urlHost string
+	reqHost string
+	dest    string
+}
+
+type idleHTTPConn struct {
+	conn      net.Conn
+	expiresAt time.Time
+}
+
 // HTTPProxy proxies HTTP requests to I2P destinations or through configured outproxies.
 type HTTPProxy struct {
 	config       HTTPProxyConfig
 	server       server
 	nextOutproxy atomic.Uint64
+	poolMu       sync.Mutex
+	// +checklocks:poolMu
+	idlePool map[httpPoolKey][]idleHTTPConn
+	// +checklocks:poolMu
+	idleTotal int
+	// +checklocks:poolMu
+	poolClosed bool
 }
 
 func NewHTTPProxy(config HTTPProxyConfig) (*HTTPProxy, error) {
@@ -115,7 +137,9 @@ func NewHTTPProxy(config HTTPProxyConfig) (*HTTPProxy, error) {
 	if newHTTPProxyRejected {
 		return nil, fmt.Errorf("%w: proxy bounds", ErrInvalidConfig)
 	}
-	return &HTTPProxy{config: config}, nil
+	proxy := &HTTPProxy{config: config}
+	proxy.server.onClose = proxy.closeIdlePool
+	return proxy, nil
 }
 
 func (p *HTTPProxy) Start(ctx context.Context) error {
@@ -139,6 +163,7 @@ func (p *HTTPProxy) Start(ctx context.Context) error {
 		ConnState: p.server.connState,
 	}
 	return p.server.start(ctx, p.config.ListenAddress, p.config.AllowRemote, p.config.MaxConnections, p.config.Listen, func(listener net.Listener) {
+		defer p.closeIdlePool()
 		if len(p.config.Outproxies) != 0 {
 			p.server.goServeActivity(func() {
 				p.warmOutproxyLoop(p.server.runningContext())
@@ -241,23 +266,295 @@ func (p *HTTPProxy) resolveAddress(ctx context.Context, host string, port uint16
 }
 
 func (p *HTTPProxy) forwardDirectRequest(w http.ResponseWriter, request *http.Request, address string) {
-	ctx, cancel := context.WithTimeout(request.Context(), p.config.DialTimeout)
-	outbound, err := p.config.Network.DialI2P(ctx, address)
-	cancel()
-	if err != nil {
-		rejectHTTP(w, request, "I2P destination unavailable", http.StatusBadGateway)
-		return
-	}
-	defer outbound.Close()
-	defer p.capOutboundCloseDeadline(outbound)
-	stop := context.AfterFunc(p.server.runningContext(), func() { _ = outbound.Close() })
-	defer stop()
-
 	if request.Method == http.MethodConnect {
+		ctx, cancel := context.WithTimeout(request.Context(), p.config.DialTimeout)
+		outbound, err := p.config.Network.DialI2P(ctx, address)
+		cancel()
+		if err != nil {
+			rejectHTTP(w, request, "I2P destination unavailable", http.StatusBadGateway)
+			return
+		}
+		defer outbound.Close()
+		defer p.capOutboundCloseDeadline(outbound)
+		stop := context.AfterFunc(p.server.runningContext(), func() { _ = outbound.Close() })
+		defer stop()
 		p.relayDirectConnect(w, request, outbound)
 		return
 	}
-	p.exchangeHTTP(w, request, outbound, false)
+	p.forwardDirectHTTP(w, request, address)
+}
+
+func (p *HTTPProxy) forwardDirectHTTP(w http.ResponseWriter, request *http.Request, address string) {
+	// Evaluate pooling eligibility and retryability before mutating headers or
+	// wrapping request.Body in MaxBytesReader.
+	allowKeepAlive := !p.config.AllowRemote &&
+		request.Method != http.MethodConnect &&
+		len(request.Header.Values("Expect")) == 0 &&
+		len(request.Header.Values("Upgrade")) == 0 &&
+		len(request.Header.Values("Authorization")) == 0 &&
+		!hasConnectionToken(request.Header, "upgrade")
+	retryable := allowKeepAlive &&
+		(request.Method == http.MethodGet || request.Method == http.MethodHead || request.Method == http.MethodOptions) &&
+		request.ContentLength == 0 &&
+		len(request.TransferEncoding) == 0 &&
+		(request.Body == nil || request.Body == http.NoBody)
+
+	request.Close = !allowKeepAlive
+	removeHopByHopHeaders(request.Header)
+	request.Header.Del("Proxy-Authorization")
+	removeForwardingHeaders(request.Header)
+	scrubIdentifyingHeaders(request)
+	request.Header.Set("User-Agent", i2pHTTPUserAgent)
+	if request.Body != nil && request.Body != http.NoBody {
+		request.Body = http.MaxBytesReader(w, request.Body, p.config.MaxRequestBytes)
+	}
+
+	poolKey := httpPoolKey{
+		urlHost: normalizePoolHost(request.URL.Hostname()),
+		reqHost: normalizePoolHost(request.Host),
+		dest:    address,
+	}
+
+	for attempt := range 2 {
+		var (
+			outbound net.Conn
+			reused   bool
+		)
+		if retryable && attempt == 0 {
+			outbound = p.getIdleConn(poolKey, time.Now())
+			reused = outbound != nil
+		}
+		if outbound == nil {
+			ctx, cancel := context.WithTimeout(request.Context(), p.config.DialTimeout)
+			var err error
+			outbound, err = p.config.Network.DialI2P(ctx, address)
+			cancel()
+			if err != nil {
+				rejectHTTP(w, request, "I2P destination unavailable", http.StatusBadGateway)
+				return
+			}
+		}
+
+		stop := context.AfterFunc(p.server.runningContext(), func() { _ = outbound.Close() })
+		err := outbound.SetDeadline(time.Now().Add(p.config.ReadTimeout))
+		if err == nil {
+			err = request.Write(outbound)
+		}
+		var (
+			responseReader = acquireProxyReader(outbound)
+			response       *http.Response
+		)
+		if err == nil {
+			response, err = http.ReadResponse(responseReader, request)
+		}
+		if err != nil {
+			releaseProxyReader(responseReader)
+			stop()
+			p.discardOutbound(outbound)
+			if reused && request.Context().Err() == nil && p.server.runningContext().Err() == nil {
+				continue
+			}
+			rejectHTTP(w, request, "I2P destination unavailable", http.StatusBadGateway)
+			return
+		}
+
+		hasWWWAuth := len(response.Header.Values("WWW-Authenticate")) > 0
+		hasRespUpgrade := len(response.Header.Values("Upgrade")) > 0
+		hasRawCLAndTE := len(response.Header.Values("Content-Length")) > 0 && len(response.TransferEncoding) > 0
+		copyErr := writeHTTPResponse(w, response)
+		closeErr := response.Body.Close()
+		buffered := responseReader.Buffered()
+		releaseProxyReader(responseReader)
+
+		explicitFraming := response.ContentLength >= 0 ||
+			(len(response.TransferEncoding) == 1 && response.TransferEncoding[0] == "chunked") ||
+			response.StatusCode == http.StatusNoContent ||
+			response.StatusCode == http.StatusNotModified ||
+			request.Method == http.MethodHead
+		conflictingFraming := (response.ContentLength >= 0 && len(response.TransferEncoding) > 0) || hasRawCLAndTE
+		statusPoolable := response.StatusCode >= 200 &&
+			(response.StatusCode < 400 || (retryable && response.StatusCode == http.StatusNotFound))
+		canPool := allowKeepAlive &&
+			statusPoolable &&
+			response.ProtoAtLeast(1, 1) &&
+			!response.Close &&
+			!hasWWWAuth &&
+			!hasRespUpgrade &&
+			!conflictingFraming &&
+			explicitFraming &&
+			copyErr == nil &&
+			closeErr == nil &&
+			buffered == 0
+
+		stopped := stop()
+		if canPool && stopped && outbound.SetDeadline(time.Time{}) == nil {
+			p.putIdleConn(poolKey, outbound, time.Now())
+			return
+		}
+		p.discardOutbound(outbound)
+		return
+	}
+}
+
+func (p *HTTPProxy) discardOutbound(outbound net.Conn) {
+	if outbound == nil {
+		return
+	}
+	p.capOutboundCloseDeadline(outbound)
+	_ = outbound.Close()
+}
+
+// +checklocks:p.poolMu
+func (p *HTTPProxy) sweepExpiredIdleLocked(now time.Time, toClose *[]net.Conn) {
+	for key, list := range p.idlePool {
+		keep := 0
+		for _, entry := range list {
+			if !now.Before(entry.expiresAt) {
+				*toClose = append(*toClose, entry.conn)
+				p.idleTotal--
+				continue
+			}
+			list[keep] = entry
+			keep++
+		}
+		if keep == 0 {
+			delete(p.idlePool, key)
+		} else {
+			clear(list[keep:])
+			p.idlePool[key] = list[:keep]
+		}
+	}
+}
+
+func (p *HTTPProxy) getIdleConn(key httpPoolKey, now time.Time) net.Conn {
+	var (
+		picked  net.Conn
+		toClose []net.Conn
+	)
+	p.poolMu.Lock()
+	if !p.poolClosed && len(p.idlePool) > 0 {
+		p.sweepExpiredIdleLocked(now, &toClose)
+		if list := p.idlePool[key]; len(list) > 0 {
+			last := len(list) - 1
+			picked = list[last].conn
+			list[last] = idleHTTPConn{}
+			p.idleTotal--
+			if last == 0 {
+				delete(p.idlePool, key)
+			} else {
+				p.idlePool[key] = list[:last]
+			}
+		}
+	}
+	p.poolMu.Unlock()
+	for _, conn := range toClose {
+		p.discardOutbound(conn)
+	}
+	return picked
+}
+
+func (p *HTTPProxy) putIdleConn(key httpPoolKey, conn net.Conn, now time.Time) {
+	var toClose []net.Conn
+	p.poolMu.Lock()
+	if p.poolClosed {
+		p.poolMu.Unlock()
+		p.discardOutbound(conn)
+		return
+	}
+	p.sweepExpiredIdleLocked(now, &toClose)
+	if list := p.idlePool[key]; len(list) >= httpProxyMaxIdlePerKey {
+		toClose = append(toClose, list[0].conn)
+		copy(list, list[1:])
+		list[len(list)-1] = idleHTTPConn{}
+		p.idlePool[key] = list[:len(list)-1]
+		p.idleTotal--
+	}
+	if p.idleTotal >= httpProxyMaxTotalIdle {
+		var (
+			oldestKey httpPoolKey
+			oldestAt  time.Time
+			found     bool
+		)
+		for candidateKey, list := range p.idlePool {
+			if len(list) == 0 {
+				continue
+			}
+			if !found || list[0].expiresAt.Before(oldestAt) {
+				oldestKey = candidateKey
+				oldestAt = list[0].expiresAt
+				found = true
+			}
+		}
+		if found {
+			list := p.idlePool[oldestKey]
+			toClose = append(toClose, list[0].conn)
+			copy(list, list[1:])
+			list[len(list)-1] = idleHTTPConn{}
+			p.idleTotal--
+			if len(list) == 1 {
+				delete(p.idlePool, oldestKey)
+			} else {
+				p.idlePool[oldestKey] = list[:len(list)-1]
+			}
+		}
+	}
+	if p.idlePool == nil {
+		p.idlePool = make(map[httpPoolKey][]idleHTTPConn)
+	}
+	p.idlePool[key] = append(p.idlePool[key], idleHTTPConn{
+		conn:      conn,
+		expiresAt: now.Add(httpProxyIdleTTL),
+	})
+	p.idleTotal++
+	p.poolMu.Unlock()
+	for _, evicted := range toClose {
+		p.discardOutbound(evicted)
+	}
+}
+
+func (p *HTTPProxy) closeIdlePool() {
+	var toClose []net.Conn
+	p.poolMu.Lock()
+	p.poolClosed = true
+	for _, list := range p.idlePool {
+		for _, entry := range list {
+			toClose = append(toClose, entry.conn)
+		}
+	}
+	clear(p.idlePool)
+	p.idlePool = nil
+	p.idleTotal = 0
+	p.poolMu.Unlock()
+	for _, conn := range toClose {
+		p.discardOutbound(conn)
+	}
+}
+
+func hasConnectionToken(header http.Header, token string) bool {
+	for _, raw := range header.Values("Connection") {
+		for name := range strings.SplitSeq(raw, ",") {
+			if ascii.EqualFold(strings.TrimSpace(name), token) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func normalizePoolHost(raw string) string {
+	trimmed := ascii.TrimSpace(raw)
+	if host, port, err := net.SplitHostPort(trimmed); err == nil {
+		normHost := strings.TrimSuffix(ascii.Lower(host), ".")
+		if strings.HasSuffix(normHost, ".i2p") {
+			return net.JoinHostPort(normHost, port)
+		}
+		return trimmed
+	}
+	norm := strings.TrimSuffix(ascii.Lower(trimmed), ".")
+	if strings.HasSuffix(norm, ".i2p") {
+		return norm
+	}
+	return trimmed
 }
 
 func (p *HTTPProxy) forwardOutproxyRequest(w http.ResponseWriter, request *http.Request) {
@@ -304,7 +601,7 @@ func (p *HTTPProxy) forwardOutproxyConnect(w http.ResponseWriter, request *http.
 	}
 	if response.StatusCode != http.StatusOK {
 		defer response.Body.Close()
-		writeHTTPResponse(w, response)
+		_ = writeHTTPResponse(w, response)
 		return
 	}
 	if err = outbound.SetDeadline(time.Time{}); err != nil {
@@ -394,14 +691,14 @@ func (p *HTTPProxy) exchangeHTTP(w http.ResponseWriter, request *http.Request, o
 		return
 	}
 	defer response.Body.Close()
-	writeHTTPResponse(w, response)
+	_ = writeHTTPResponse(w, response)
 }
 
 func (p *HTTPProxy) capOutboundCloseDeadline(outbound net.Conn) {
 	_ = outbound.SetWriteDeadline(time.Now().Add(min(p.config.ReadTimeout, maxHTTPCloseTeardownTimeout)))
 }
 
-func writeHTTPResponse(w http.ResponseWriter, response *http.Response) {
+func writeHTTPResponse(w http.ResponseWriter, response *http.Response) error {
 	removeHopByHopHeaders(response.Header)
 	dst := w.Header()
 	for name, values := range response.Header {
@@ -409,10 +706,11 @@ func writeHTTPResponse(w http.ResponseWriter, response *http.Response) {
 	}
 	dst.Set("Connection", "close")
 	w.WriteHeader(response.StatusCode)
-	_, _ = io.Copy(w, response.Body)
+	_, copyErr := io.Copy(w, response.Body)
 	if flusher, ok := w.(http.Flusher); ok {
 		flusher.Flush()
 	}
+	return copyErr
 }
 
 func (p *HTTPProxy) dialOutproxy(parent context.Context) (net.Conn, error) {

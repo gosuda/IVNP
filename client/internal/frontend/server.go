@@ -18,7 +18,8 @@ var (
 )
 
 type server struct {
-	mu sync.Mutex
+	mu      sync.Mutex
+	onClose func()
 	// +checklocks:mu
 	listener *trackedListener
 	// +checklocks:mu
@@ -117,7 +118,11 @@ func (s *server) close() error {
 	s.closed = true
 	cancel := s.cancel
 	listener := s.listener
+	onClose := s.onClose
 	s.mu.Unlock()
+	if onClose != nil {
+		onClose()
+	}
 	if cancel != nil {
 		cancel()
 	}
