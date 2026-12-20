@@ -422,7 +422,7 @@ type Runtime struct {
 	transitCtx              context.Context
 	transitCancel           context.CancelFunc
 	transitShards           []*transitShard
-	transitShardSalt        uint32
+	transitShardSalt        uint64
 	transitMu               sync.RWMutex
 	// +checklocks:transitMu
 	transitClosed bool
@@ -467,12 +467,12 @@ func NewRuntime(cfg RuntimeConfig) *Runtime {
 		transitCtx:              transitCtx,
 		transitCancel:           transitCancel,
 	}
-	var seed [8]byte
+	var seed [12]byte
 	if _, err := rand.Read(seed[:]); err == nil {
 		runtime.nextID.Store(binary.BigEndian.Uint32(seed[:4]))
-		runtime.transitShardSalt = binary.LittleEndian.Uint32(seed[4:])
-		clear(seed[:])
+		runtime.transitShardSalt = binary.LittleEndian.Uint64(seed[4:])
 	}
+	clear(seed[:])
 	runtime.sender.Store(&senderBox{sender: cfg.Sender})
 	runtime.blocks.New = func() any {
 		return &blockBatch{
@@ -517,6 +517,7 @@ func (r *Runtime) Close() error {
 
 		r.transitMu.Lock()
 		r.transitClosed = true
+		r.transitShardSalt = 0
 		for _, shard := range r.transitShards {
 			close(shard.jobs)
 		}
@@ -547,6 +548,18 @@ func (r *Runtime) recordTransitDrop(ctx context.Context, inboundTunnel, nextTunn
 	}
 }
 
+func transitShardIndex(peer foundation.Hash, salt uint64, workers int) int {
+	h := salt ^ 0x9e3779b97f4a7c15
+	for off := 0; off < len(peer); off += 8 {
+		h ^= binary.LittleEndian.Uint64(peer[off : off+8])
+		h *= 0xbf58476d1ce4e5b9
+		h ^= h >> 30
+	}
+	h *= 0x94d049bb133111eb
+	h ^= h >> 31
+	return int(h % uint64(workers))
+}
+
 func (r *Runtime) enqueueTransitJob(ctx context.Context, peer foundation.Hash, forwardTunnelID, inboundTunnelID uint32, cellLease *pool.Lease) bool {
 	r.transitMu.RLock()
 	defer r.transitMu.RUnlock()
@@ -554,7 +567,7 @@ func (r *Runtime) enqueueTransitJob(ctx context.Context, peer foundation.Hash, f
 		r.recordTransitDrop(ctx, inboundTunnelID, forwardTunnelID, peer, "closed")
 		return false
 	}
-	idx := int((binary.LittleEndian.Uint32(peer[:4]) ^ r.transitShardSalt) % uint32(len(r.transitShards)))
+	idx := transitShardIndex(peer, r.transitShardSalt, len(r.transitShards))
 	shard := r.transitShards[idx]
 	now := time.Now()
 	shard.mu.Lock()

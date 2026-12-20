@@ -255,3 +255,26 @@ func TestRuntimeTransitDropMetricsRateLimitAndSendFailure(t *testing.T) {
 		t.Fatalf("Close = %v", err)
 	}
 }
+
+func TestTransitShardIndexDecorrelatesLowBitsAcrossSalts(t *testing.T) {
+	peerA := foundation.Hash{0x05, 0x10, 0x20, 0x30, 0x01}
+	peerB := foundation.Hash{0x05, 0x10, 0x20, 0x30, 0x02}
+	for _, workers := range []int{2, 4, 8, 16} {
+		// Deterministic per (peer, salt, workers) to preserve per-peer FIFO.
+		if got1, got2 := transitShardIndex(peerA, 0x123456789abcdef0, workers), transitShardIndex(peerA, 0x123456789abcdef0, workers); got1 != got2 || got1 < 0 || got1 >= workers {
+			t.Fatalf("workers=%d non-deterministic or out-of-range shard index: %d vs %d", workers, got1, got2)
+		}
+		// Peers with identical low bytes peer[:4] must not stay locked into the same shard across salts.
+		splitSeen := false
+		for s := range uint64(64) {
+			salt := (s + 1) * 0x9e3779b97f4a7c15
+			if transitShardIndex(peerA, salt, workers) != transitShardIndex(peerB, salt, workers) {
+				splitSeen = true
+				break
+			}
+		}
+		if !splitSeen {
+			t.Fatalf("workers=%d: peers sharing low 4 bytes collided across all 64 salts", workers)
+		}
+	}
+}

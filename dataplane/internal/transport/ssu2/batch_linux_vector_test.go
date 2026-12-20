@@ -548,12 +548,16 @@ func TestLinuxUDPGROSurvivesSendVectorFallback(t *testing.T) {
 }
 
 type readVectorENOSYSRawConn struct {
-	inner syscall.RawConn
+	inner  syscall.RawConn
+	writes int
 }
 
-func (r *readVectorENOSYSRawConn) Control(f func(fd uintptr)) error    { return r.inner.Control(f) }
-func (r *readVectorENOSYSRawConn) Read(func(fd uintptr) bool) error    { return syscall.ENOSYS }
-func (r *readVectorENOSYSRawConn) Write(f func(fd uintptr) bool) error { return r.inner.Write(f) }
+func (r *readVectorENOSYSRawConn) Control(f func(fd uintptr)) error { return r.inner.Control(f) }
+func (r *readVectorENOSYSRawConn) Read(func(fd uintptr) bool) error { return syscall.ENOSYS }
+func (r *readVectorENOSYSRawConn) Write(f func(fd uintptr) bool) error {
+	r.writes++
+	return r.inner.Write(f)
+}
 
 func TestLinuxUDPGRODisablesGROOnReadVectorFallback(t *testing.T) {
 	connA := listenUDP(t)
@@ -568,7 +572,8 @@ func TestLinuxUDPGRODisablesGROOnReadVectorFallback(t *testing.T) {
 	if bcA.gro == nil {
 		bcA.gro = newUDPGROState()
 	}
-	bcA.raw = &readVectorENOSYSRawConn{inner: bcA.raw}
+	readInjector := &readVectorENOSYSRawConn{inner: bcA.raw}
+	bcA.raw = readInjector
 
 	bcB, err := NewUDPBatchConn(connB)
 	if err != nil {
@@ -606,6 +611,9 @@ func TestLinuxUDPGRODisablesGROOnReadVectorFallback(t *testing.T) {
 	reply.Packets()[0].Addr = addrPort(t, connB.LocalAddr())
 	if wn, err := bcA.WriteBatchPrefix(reply, 1); err != nil || wn != 1 {
 		t.Fatalf("post-read-fallback WriteBatchPrefix = (%d, %v), want (1, nil)", wn, err)
+	}
+	if bcA.writeVectorDisabled.Load() || readInjector.writes == 0 {
+		t.Fatalf("post-read-fallback write did not stay on vector path: disabled=%v writes=%d", bcA.writeVectorDisabled.Load(), readInjector.writes)
 	}
 	gotB := readFullBatch(t, bcB, 1, 32)
 	if s := string(gotB.Packets()[0].Data[:gotB.Packets()[0].Len]); s != "write-ok" {
@@ -671,6 +679,9 @@ func TestLinuxSendmmsgEINVALBadAddrDoesNotDisableVector(t *testing.T) {
 		goodBatch.Packets()[0].Addr = addrPort(t, connB.LocalAddr())
 		if wn, err := bcA.WriteBatchPrefix(goodBatch, 1); err != nil || wn != 1 {
 			t.Fatalf("subsequent valid WriteBatchPrefix = (%d, %v), want (1, nil)", wn, err)
+		}
+		if bcA.writeVectorDisabled.Load() || !bcA.VectorIOEnabled() {
+			t.Fatal("vector write disabled during valid follow-up WriteBatchPrefix")
 		}
 		got := readFullBatch(t, bcB, 1, 64)
 		if s := string(got.Packets()[0].Data[:got.Packets()[0].Len]); s != "after-einval" {
