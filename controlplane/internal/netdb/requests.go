@@ -476,27 +476,7 @@ func (m *RequestManager) HandleDatabaseSearchReply(ctx context.Context, reply fo
 	if m.shouldDeferWakeupLocked(req) {
 		m.addWakeupLocked(ctx, req)
 	} else {
-		hedgeArmedBefore := m.hedgeTimeoutMillis > 0 && req.hedgeDeadline > 0
-		var terminal error
-		work, terminal = m.prepareSendLocked(lookupKey, req, req.maxActiveLocked(m.hedgeTimeoutMillis))
-		if (work != nil || terminal != nil) && !req.hasUnsettledNonInFlightSent() {
-			req.responseDeadline = 0
-		}
-		if work != nil && hedgeArmedBefore {
-			req.hedgeDeadline = min(req.deadline, saturatingAddMillis(m.now(), m.hedgeTimeoutMillis))
-			notify = true
-		}
-		if terminal != nil {
-			if m.completeLocked(lookupKey, req, terminal) {
-				notify = true
-			}
-		} else if work == nil {
-			if exhaustedErr, exhausted := m.lookupExhaustedLocked(req); exhausted {
-				if m.completeLocked(lookupKey, req, exhaustedErr) {
-					notify = true
-				}
-			}
-		}
+		work, notify = m.advanceSearchReplyLocked(lookupKey, req)
 	}
 	if m.logger != nil {
 		m.logger.Debug("netdb search reply accepted", "key", foundation.EncodeI2PBase64(reply.Key[:]), "from", foundation.EncodeI2PBase64(reply.From[:]), "peers", len(reply.Peers)/foundation.HashLength)
@@ -525,6 +505,30 @@ func (m *RequestManager) HandleDatabaseSearchReply(ctx context.Context, reply fo
 	if work != nil {
 		_ = m.dispatch(ctx, *work)
 	}
+}
+
+// +checklocks:m.mu
+// +checklocksexclude:m.randMu
+func (m *RequestManager) advanceSearchReplyLocked(lookupKey requestKey, req *pendingRequest) (*sendWork, bool) {
+	hedgeArmedBefore := m.hedgeTimeoutMillis > 0 && req.hedgeDeadline > 0
+	work, terminal := m.prepareSendLocked(lookupKey, req, req.maxActiveLocked(m.hedgeTimeoutMillis))
+	if (work != nil || terminal != nil) && !req.hasUnsettledNonInFlightSent() {
+		req.responseDeadline = 0
+	}
+	notify := false
+	if work != nil && hedgeArmedBefore {
+		req.hedgeDeadline = min(req.deadline, saturatingAddMillis(m.now(), m.hedgeTimeoutMillis))
+		notify = true
+	}
+	if terminal != nil {
+		return nil, m.completeLocked(lookupKey, req, terminal) || notify
+	}
+	if work == nil {
+		if exhaustedErr, exhausted := m.lookupExhaustedLocked(req); exhausted {
+			return nil, m.completeLocked(lookupKey, req, exhaustedErr) || notify
+		}
+	}
+	return work, notify
 }
 
 func (m *RequestManager) clearFailedRefreshes(lookupKey requestKey, failed []foundation.Hash) (*sendWork, bool) {
@@ -649,37 +653,46 @@ func (m *RequestManager) collectSearchReplyPeersLocked(req *pendingRequest, peer
 }
 
 // +checklocks:m.mu
+// +checklocksexclude:m.randMu
 func (m *RequestManager) wakeRouterInfoRefreshesLocked(ctx context.Context, routerKey foundation.Hash) ([]sendWork, bool) {
 	var work []sendWork
 	notify := false
 	stored, storedKnown := m.database.Routers().Get(routerKey)
+	eligible := storedKnown && stored.Floodfill && targetEligible(m.sender, stored)
 	for key, req := range m.pending {
-		if !req.setRefreshing(routerKey, false) {
-			continue
-		}
-		if !storedKnown || !stored.Floodfill || !targetEligible(m.sender, stored) {
-			req.markSkipped(routerKey)
-		}
-		if m.shouldDeferWakeupLocked(req) {
-			m.addWakeupLocked(ctx, req)
-			continue
-		}
-		if next, terminal := m.prepareSendLocked(key, req, req.maxActiveLocked(m.hedgeTimeoutMillis)); terminal != nil {
-			if m.completeLocked(key, req, terminal) {
-				notify = true
-			}
-		} else if next != nil {
+		next, reqNotify := m.wakeSingleRouterInfoRefreshLocked(ctx, key, req, routerKey, eligible)
+		notify = notify || reqNotify
+		if next != nil {
 			work = append(work, *next)
-			if m.hedgeTimeoutMillis > 0 && req.hedgeDeadline > 0 {
-				notify = true
-			}
-		} else if exhaustedErr, exhausted := m.lookupExhaustedLocked(req); exhausted {
-			if m.completeLocked(key, req, exhaustedErr) {
-				notify = true
-			}
 		}
 	}
 	return work, notify
+}
+
+// +checklocks:m.mu
+// +checklocksexclude:m.randMu
+func (m *RequestManager) wakeSingleRouterInfoRefreshLocked(ctx context.Context, key requestKey, req *pendingRequest, routerKey foundation.Hash, eligible bool) (*sendWork, bool) {
+	if !req.setRefreshing(routerKey, false) {
+		return nil, false
+	}
+	if !eligible {
+		req.markSkipped(routerKey)
+	}
+	if m.shouldDeferWakeupLocked(req) {
+		m.addWakeupLocked(ctx, req)
+		return nil, false
+	}
+	next, terminal := m.prepareSendLocked(key, req, req.maxActiveLocked(m.hedgeTimeoutMillis))
+	if terminal != nil {
+		return nil, m.completeLocked(key, req, terminal)
+	}
+	if next != nil {
+		return next, m.hedgeTimeoutMillis > 0 && req.hedgeDeadline > 0
+	}
+	if exhaustedErr, exhausted := m.lookupExhaustedLocked(req); exhausted {
+		return nil, m.completeLocked(key, req, exhaustedErr)
+	}
+	return nil, false
 }
 
 // NextDeadlineMillis returns the earliest actionable deadline across all
@@ -745,49 +758,59 @@ func (m *RequestManager) expireLocked(key requestKey, req *pendingRequest, nowMi
 		return m.completeLocked(key, req, ErrRequestExpired)
 	}
 	notify := false
-	if req.responseDeadline > 0 && req.responseDeadline <= nowMillis && (req.hasUnsettledNonInFlightSent() || req.inFlightCount == 0) {
-		req.responseDeadline = 0
-		req.settleNonInFlightSent()
-		next, terminal := m.prepareSendLocked(key, req, req.maxActiveLocked(m.hedgeTimeoutMillis))
-		if terminal != nil {
-			if m.completeLocked(key, req, terminal) {
-				notify = true
-			}
-			return notify
-		}
-		if next != nil {
-			*work = append(*work, *next)
-			if m.hedgeTimeoutMillis > 0 && req.hedgeDeadline > 0 {
-				notify = true
-			}
-		} else if exhaustedErr, exhausted := m.lookupExhaustedLocked(req); exhausted {
-			if m.completeLocked(key, req, exhaustedErr) {
-				notify = true
-			}
+	responseActionable := req.hasUnsettledNonInFlightSent() || req.inFlightCount == 0
+	if req.responseDeadline > 0 && req.responseDeadline <= nowMillis && responseActionable {
+		completed, respNotify := m.expireResponseDeadlineLocked(key, req, work)
+		notify = notify || respNotify
+		if completed {
 			return notify
 		}
 	}
 	if m.hedgeTimeoutMillis > 0 && req.hedgeDeadline > 0 && nowMillis >= req.hedgeDeadline {
-		req.hedgeDeadline = 0
-		if req.activeCount() < 2 {
-			next, terminal := m.prepareSendLocked(key, req, 2)
-			if terminal != nil {
-				if m.completeLocked(key, req, terminal) {
-					notify = true
-				}
-				return notify
-			}
-			if next != nil {
-				*work = append(*work, *next)
-			} else if exhaustedErr, exhausted := m.lookupExhaustedLocked(req); exhausted {
-				if m.completeLocked(key, req, exhaustedErr) {
-					notify = true
-				}
-				return notify
-			}
-		}
+		_, hedgeNotify := m.expireHedgeDeadlineLocked(key, req, work)
+		notify = notify || hedgeNotify
 	}
 	return notify
+}
+
+// +checklocks:m.mu
+// +checklocksexclude:m.randMu
+func (m *RequestManager) expireResponseDeadlineLocked(key requestKey, req *pendingRequest, work *[]sendWork) (bool, bool) {
+	req.responseDeadline = 0
+	req.settleNonInFlightSent()
+	next, terminal := m.prepareSendLocked(key, req, req.maxActiveLocked(m.hedgeTimeoutMillis))
+	if terminal != nil {
+		return true, m.completeLocked(key, req, terminal)
+	}
+	if next != nil {
+		*work = append(*work, *next)
+		return false, m.hedgeTimeoutMillis > 0 && req.hedgeDeadline > 0
+	}
+	if exhaustedErr, exhausted := m.lookupExhaustedLocked(req); exhausted {
+		return true, m.completeLocked(key, req, exhaustedErr)
+	}
+	return false, false
+}
+
+// +checklocks:m.mu
+// +checklocksexclude:m.randMu
+func (m *RequestManager) expireHedgeDeadlineLocked(key requestKey, req *pendingRequest, work *[]sendWork) (bool, bool) {
+	req.hedgeDeadline = 0
+	if req.activeCount() >= 2 {
+		return false, false
+	}
+	next, terminal := m.prepareSendLocked(key, req, 2)
+	if terminal != nil {
+		return true, m.completeLocked(key, req, terminal)
+	}
+	if next != nil {
+		*work = append(*work, *next)
+		return false, false
+	}
+	if exhaustedErr, exhausted := m.lookupExhaustedLocked(req); exhausted {
+		return true, m.completeLocked(key, req, exhaustedErr)
+	}
+	return false, false
 }
 
 // Close rejects new lookup work, completes every waiter, and joins any
@@ -1206,6 +1229,35 @@ func earlierSendDeadline(first, second time.Time) time.Time {
 }
 
 func (m *RequestManager) send(work sendWork) {
+	if m.abortIfRequestDone(work) {
+		return
+	}
+	ctx := work.request.ctx
+	if !work.deadline.IsZero() {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, work.deadline)
+		defer cancel()
+	}
+	err := m.executeLookupSend(ctx, work)
+	var next *sendWork
+	var notify bool
+	m.mu.Lock()
+	if err == nil {
+		next, notify = m.finishSendSuccessLocked(work)
+	} else {
+		next, notify = m.finishSendErrorLocked(work, ctx.Err(), err)
+	}
+	m.mu.Unlock()
+	if notify {
+		m.notifyDeadlineChange()
+	}
+	if next != nil {
+		next.deadline = earlierSendDeadline(next.deadline, work.deadline)
+		m.send(*next)
+	}
+}
+
+func (m *RequestManager) abortIfRequestDone(work sendWork) bool {
 	notify := false
 	m.mu.Lock()
 	completed := work.request.completed
@@ -1216,9 +1268,7 @@ func (m *RequestManager) send(work sendWork) {
 		if reqCanceled {
 			work.request.unmarkSent(work.peer.Hash)
 			if req := m.pending[work.key]; req == work.request {
-				if m.completeLocked(work.key, req, work.request.ctx.Err()) {
-					notify = true
-				}
+				notify = m.completeLocked(work.key, req, work.request.ctx.Err())
 			}
 		} else if work.request.inFlightCount == 0 {
 			work.request.cancel()
@@ -1228,15 +1278,10 @@ func (m *RequestManager) send(work sendWork) {
 	if notify {
 		m.notifyDeadlineChange()
 	}
-	if completed || reqCanceled {
-		return
-	}
-	ctx := work.request.ctx
-	if !work.deadline.IsZero() {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithDeadline(ctx, work.deadline)
-		defer cancel()
-	}
+	return completed || reqCanceled
+}
+
+func (m *RequestManager) executeLookupSend(ctx context.Context, work sendWork) error {
 	var payload []byte
 	err := ctx.Err()
 	if err == nil {
@@ -1262,69 +1307,12 @@ func (m *RequestManager) send(work sendWork) {
 	if err != nil && m.logger != nil {
 		m.logger.Debug("netdb lookup send failed", "key", foundation.EncodeI2PBase64(work.key.key[:]), "lookup_type", uint8(work.typeID), "peer", foundation.EncodeI2PBase64(work.peer.Hash[:]), "error", err)
 	}
-	if err == nil {
-		var next *sendWork
-		notify = false
-		m.mu.Lock()
-		if req := m.pending[work.key]; req == work.request {
-			req.inFlightCount--
-			req.setCandidateInFlight(work.peer.Hash, false)
-			if req.hasUnsettledNonInFlightSent() {
-				req.responseDeadline = min(req.deadline, saturatingAddMillis(m.now(), databaseLookupAttemptTimeout))
-				notify = true
-			} else {
-				req.responseDeadline = 0
-			}
-			if req.wakeups > 0 {
-				req.wakeups--
-				next, err = m.prepareSendLocked(work.key, req, req.maxActiveLocked(m.hedgeTimeoutMillis))
-				if next != nil || err != nil {
-					if !req.hasUnsettledNonInFlightSent() {
-						req.responseDeadline = 0
-					}
-					if next != nil && m.hedgeTimeoutMillis > 0 && req.hedgeDeadline > 0 {
-						notify = true
-					}
-				} else {
-					req.wakeups = 0
-				}
-				if req.wakeups == 0 {
-					req.wakeupDeadline = time.Time{}
-				}
-				if err != nil {
-					if m.completeLocked(work.key, req, err) {
-						notify = true
-					}
-				}
-			}
-			if next == nil && err == nil {
-				if exhaustedErr, exhausted := m.lookupExhaustedLocked(req); exhausted {
-					if m.completeLocked(work.key, req, exhaustedErr) {
-						notify = true
-					}
-				}
-			}
-		} else {
-			work.request.inFlightCount--
-			work.request.setCandidateInFlight(work.peer.Hash, false)
-			if work.request.completed && work.request.inFlightCount == 0 {
-				work.request.cancel()
-			}
-		}
-		m.mu.Unlock()
-		if notify {
-			m.notifyDeadlineChange()
-		}
-		if next != nil {
-			next.deadline = earlierSendDeadline(next.deadline, work.deadline)
-			m.send(*next)
-		}
-		return
-	}
+	return err
+}
 
-	var next *sendWork
-	notify = false
-	m.mu.Lock()
+// +checklocks:m.mu
+// +checklocksexclude:m.randMu
+func (m *RequestManager) finishSendSuccessLocked(work sendWork) (*sendWork, bool) {
 	req := m.pending[work.key]
 	if req != work.request {
 		work.request.inFlightCount--
@@ -1332,54 +1320,91 @@ func (m *RequestManager) send(work sendWork) {
 		if work.request.completed && work.request.inFlightCount == 0 {
 			work.request.cancel()
 		}
-		m.mu.Unlock()
-		return
+		return nil, false
 	}
 	req.inFlightCount--
 	req.setCandidateInFlight(work.peer.Hash, false)
-	if ctx.Err() != nil {
-		req.unmarkSent(work.peer.Hash)
-		if !req.hasUnsettledSent() && req.inFlightCount == 0 {
-			if m.completeLocked(work.key, req, ctx.Err()) {
-				notify = true
-			}
-		} else if req.inFlightCount == 0 && req.responseDeadline > 0 {
+	notify := false
+	if req.hasUnsettledNonInFlightSent() {
+		req.responseDeadline = min(req.deadline, saturatingAddMillis(m.now(), databaseLookupAttemptTimeout))
+		notify = true
+	} else {
+		req.responseDeadline = 0
+	}
+	var next *sendWork
+	var prepErr error
+	if req.wakeups > 0 {
+		next, prepErr, notify = m.drainSendWakeupLocked(work.key, req, notify)
+	}
+	if next == nil && prepErr == nil {
+		if exhaustedErr, exhausted := m.lookupExhaustedLocked(req); exhausted {
+			notify = m.completeLocked(work.key, req, exhaustedErr) || notify
+		}
+	}
+	return next, notify
+}
+
+// +checklocks:m.mu
+// +checklocksexclude:m.randMu
+func (m *RequestManager) drainSendWakeupLocked(key requestKey, req *pendingRequest, notify bool) (*sendWork, error, bool) {
+	req.wakeups--
+	next, err := m.prepareSendLocked(key, req, req.maxActiveLocked(m.hedgeTimeoutMillis))
+	if next != nil || err != nil {
+		if !req.hasUnsettledNonInFlightSent() {
+			req.responseDeadline = 0
+		}
+		if next != nil && m.hedgeTimeoutMillis > 0 && req.hedgeDeadline > 0 {
 			notify = true
 		}
-		m.mu.Unlock()
-		if notify {
-			m.notifyDeadlineChange()
-		}
-		return
+	} else {
+		req.wakeups = 0
 	}
+	if req.wakeups == 0 {
+		req.wakeupDeadline = time.Time{}
+	}
+	if err != nil {
+		notify = m.completeLocked(key, req, err) || notify
+	}
+	return next, err, notify
+}
+
+// +checklocks:m.mu
+// +checklocksexclude:m.randMu
+func (m *RequestManager) finishSendErrorLocked(work sendWork, ctxErr, sendErr error) (*sendWork, bool) {
+	req := m.pending[work.key]
+	if req != work.request {
+		work.request.inFlightCount--
+		work.request.setCandidateInFlight(work.peer.Hash, false)
+		if work.request.completed && work.request.inFlightCount == 0 {
+			work.request.cancel()
+		}
+		return nil, false
+	}
+	req.inFlightCount--
+	req.setCandidateInFlight(work.peer.Hash, false)
 	req.unmarkSent(work.peer.Hash)
+	if ctxErr != nil {
+		if !req.hasUnsettledSent() && req.inFlightCount == 0 {
+			return nil, m.completeLocked(work.key, req, ctxErr)
+		}
+		return nil, req.inFlightCount == 0 && req.responseDeadline > 0
+	}
 	m.promoteFallbackLocked(req)
-	var terminal error
-	next, terminal = m.prepareSendLocked(work.key, req, req.maxActiveLocked(m.hedgeTimeoutMillis))
+	next, terminal := m.prepareSendLocked(work.key, req, req.maxActiveLocked(m.hedgeTimeoutMillis))
 	if next == nil && (terminal == nil || errors.Is(terminal, ErrNoFloodfill)) {
 		if !req.hasUnsettledSent() && req.inFlightCount == 0 {
-			terminal = err
+			terminal = sendErr
 		} else {
 			terminal = nil
 		}
 	}
 	if terminal != nil {
-		if m.completeLocked(work.key, req, terminal) {
-			notify = true
-		}
-	} else if next != nil && m.hedgeTimeoutMillis > 0 && req.hedgeDeadline > 0 {
-		notify = true
-	} else if req.inFlightCount == 0 && req.responseDeadline > 0 {
-		notify = true
+		return nil, m.completeLocked(work.key, req, terminal)
 	}
-	m.mu.Unlock()
-	if notify {
-		m.notifyDeadlineChange()
+	if next != nil && m.hedgeTimeoutMillis > 0 && req.hedgeDeadline > 0 {
+		return next, true
 	}
-	if next != nil {
-		next.deadline = earlierSendDeadline(next.deadline, work.deadline)
-		m.send(*next)
-	}
+	return next, req.inFlightCount == 0 && req.responseDeadline > 0
 }
 
 func allCandidatesSent(req *pendingRequest) bool {

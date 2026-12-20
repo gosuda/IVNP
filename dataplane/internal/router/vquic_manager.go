@@ -1095,11 +1095,11 @@ type VQUICManager struct {
 	close                 sync.Once
 	epochOnce             sync.Once
 	epoch                 time.Time
-	activeSessions       atomic.Int32
-	inboundPendingCount  atomic.Int32
-	outboundPendingCount atomic.Int32
-	pendingProbeCount    atomic.Int32
-	staticPrivate        [32]byte
+	activeSessions        atomic.Int32
+	inboundPendingCount   atomic.Int32
+	outboundPendingCount  atomic.Int32
+	pendingProbeCount     atomic.Int32
+	staticPrivate         [32]byte
 	shortID               [veil.ShortIDSize]byte
 	closing               atomic.Bool
 	ipv6Available         atomic.Bool

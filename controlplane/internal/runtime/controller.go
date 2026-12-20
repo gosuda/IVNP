@@ -1723,14 +1723,14 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 			profiles: profiles, eligible: eligible, connected: connected, canDialDirect: canDialDirect, punchCoord: punchCoord, allowUnknownTransports: allowUnknownTransports,
 			now: now, clockNow: clock.Now, garlicReceiver: garlicReceiver, status: statusMux,
 			buildReplies: buildReplies, requests: requestHandlers, publishers: destinationPublishers,
-			publicationTokens: publicationTokens,
-			preferredPeers:    append([]foundation.Hash(nil), bootstrapPeers...),
+			publicationTokens:     publicationTokens,
+			preferredPeers:        append([]foundation.Hash(nil), bootstrapPeers...),
 			responders:            responders,
 			metrics:               registry,
 			logger:                logger,
 			onNetDBDeadlineChange: wakeNetDBExpiry,
 			prepareTunnel:         prepareSession,
-			seedRouterInfo:    seedRouterInfo,
+			seedRouterInfo:        seedRouterInfo,
 			awaitControl: func(ctx context.Context) error {
 				if d == nil {
 					return net.ErrClosed
@@ -4466,7 +4466,9 @@ func netdbHedgeTimeoutMillis(network state.ConfigurationNetwork, policy destinat
 	if network.IsPublicDefault() || network.ID == 2 {
 		return 0
 	}
-	if (policy.Inbound.ZeroHop || policy.Inbound.Hops <= 1) && (policy.Outbound.ZeroHop || policy.Outbound.Hops <= 1) {
+	inboundShort := policy.Inbound.ZeroHop || policy.Inbound.Hops <= 1
+	outboundShort := policy.Outbound.ZeroHop || policy.Outbound.Hops <= 1
+	if inboundShort && outboundShort {
 		return daemonNetDBDedicatedHedgeTimeoutMillis
 	}
 	return 0

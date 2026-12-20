@@ -104,8 +104,8 @@ type Database struct {
 	// +checklocks:leasesMu
 	nextLeaseRev uint64
 	networkID    uint32
-	gzipPool  sync.Pool
-	metrics   atomic.Pointer[observability.Registry]
+	gzipPool     sync.Pool
+	metrics      atomic.Pointer[observability.Registry]
 }
 
 func NewDatabase(local foundation.Hash, bucketCapacity int) *Database {

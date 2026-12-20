@@ -266,7 +266,8 @@ type streamingHandshakeFeedback struct {
 func noopCancel() {}
 
 func (s *StreamingTunnelSender) prepareContext(ctx context.Context) (context.Context, func()) {
-	if s.preparationCtx != nil && (ctx == nil || ctx == context.Background() || ctx == context.TODO() || ctx == s.preparationCtx) {
+	isDefaultCtx := ctx == nil || ctx == context.Background() || ctx == context.TODO() || ctx == s.preparationCtx
+	if s.preparationCtx != nil && isDefaultCtx {
 		return s.preparationCtx, noopCancel
 	}
 	if ctx == nil {
@@ -793,7 +794,7 @@ func NewStreamingTunnelSender(config StreamingTunnelSenderConfig) (*StreamingTun
 		networkName: config.NetworkName, profiles: config.Profiles, routePolicy: config.RoutePolicy, onPreparedRoute: config.OnPreparedRoute, onOutboundUnreachable: config.OnOutboundUnreachable,
 		outboundCryptoTypes: outboundCryptoTypes,
 		metrics:             config.Metrics, telemetryCap: max(config.RouteCapacity*2, 128),
-		routeCache:          make(map[foundation.Hash]routeFastCacheEntry, min(config.RouteCapacity, routeFastCacheCapacity)),
+		routeCache:     make(map[foundation.Hash]routeFastCacheEntry, min(config.RouteCapacity, routeFastCacheCapacity)),
 		seedRouterInfo: config.SeedRouterInfo, now: config.Now, remoteELS: policies, generation: 1, policyGeneration: 1,
 		localPublication: publication, localPublicationType: publicationType,
 		pending: make(map[routePreparationKey]*routePreparation), pendingCapacity: config.PreparationCapacity,

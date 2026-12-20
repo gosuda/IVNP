@@ -424,11 +424,11 @@ type Runtime struct {
 	transitShards           []*transitShard
 	transitMu               sync.RWMutex
 	// +checklocks:transitMu
-	transitClosed           bool
-	transitWG               sync.WaitGroup
-	closeOnce               sync.Once
-	local                   foundation.Hash
-	runtimeID               uint32
+	transitClosed bool
+	transitWG     sync.WaitGroup
+	closeOnce     sync.Once
+	local         foundation.Hash
+	runtimeID     uint32
 
 	_      parallelism.CacheLinePad
 	nextID atomic.Uint32

@@ -1833,61 +1833,63 @@ func (s *multiInFlightSendSender) Send(ctx context.Context, peer RouterRef, _ fo
 }
 
 func TestRequestManagerHedgeStoreCompletionDefersCancelUntilAllInFlightReturn(t *testing.T) {
-	database := NewDatabase(foundation.Hash{}, DefaultBucketCapacity)
-	ff1, ff2 := requestTestHash(1), requestTestHash(2)
-	addRequestTestFloodfill(database, ff1)
-	addRequestTestFloodfill(database, ff2)
-	now := uint64(100)
-	sender := &multiInFlightSendSender{
-		entered: make(chan foundation.Hash, 2),
-		ctxs:    make(chan context.Context, 2),
-		release: map[foundation.Hash]chan struct{}{
-			ff1: make(chan struct{}),
-			ff2: make(chan struct{}),
-		},
-	}
-	manager, err := NewRequestManager(database, sender, requestTestRoute{gateway: requestTestHash(8)}, RequestManagerConfig{
-		Capacity: 2, MaxCandidates: 4, TimeoutMillis: 10_000, HedgeTimeoutMillis: 1_200,
-		Now: func() uint64 { return now },
+	synctest.Test(t, func(t *testing.T) {
+		database := NewDatabase(foundation.Hash{}, DefaultBucketCapacity)
+		ff1, ff2 := requestTestHash(1), requestTestHash(2)
+		addRequestTestFloodfill(database, ff1)
+		addRequestTestFloodfill(database, ff2)
+		now := uint64(100)
+		sender := &multiInFlightSendSender{
+			entered: make(chan foundation.Hash, 2),
+			ctxs:    make(chan context.Context, 2),
+			release: map[foundation.Hash]chan struct{}{
+				ff1: make(chan struct{}),
+				ff2: make(chan struct{}),
+			},
+		}
+		manager, err := NewRequestManager(database, sender, requestTestRoute{gateway: requestTestHash(8)}, RequestManagerConfig{
+			Capacity: 2, MaxCandidates: 4, TimeoutMillis: 10_000, HedgeTimeoutMillis: 1_200,
+			Now: func() uint64 { return now },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer manager.Close()
+
+		key := requestTestHash(9)
+		waiter, err := manager.LookupLeaseSet(t.Context(), key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		firstPeer := <-sender.entered
+		ctx1 := <-sender.ctxs
+
+		// Hedge fires while Candidate 1 is still blocked in Send.
+		now = 1_300
+		manager.Expire(now)
+		secondPeer := <-sender.entered
+		ctx2 := <-sender.ctxs
+
+		manager.HandleDatabaseStore(t.Context(), foundation.I2NPDatabaseStoreMessage{Key: key, Type: foundation.I2NPStoreLeaseSet2})
+		if outcome := <-waiter; outcome.Err != nil {
+			t.Fatalf("store completion = %#v", outcome)
+		}
+		if ctx1.Err() != nil || ctx2.Err() != nil {
+			t.Fatalf("in-flight contexts canceled early: ctx1=%v ctx2=%v", ctx1.Err(), ctx2.Err())
+		}
+
+		// Releasing only the first must still keep the second's context uncanceled.
+		close(sender.release[firstPeer])
+		synctest.Wait()
+		if ctx2.Err() != nil {
+			t.Fatalf("second in-flight context canceled while still active: %v", ctx2.Err())
+		}
+
+		// Once the final in-flight send returns, the shared request context is canceled.
+		close(sender.release[secondPeer])
+		manager.active.Wait()
+		if ctx1.Err() == nil || ctx2.Err() == nil {
+			t.Fatalf("shared request context not canceled after all sends finished: ctx1=%v ctx2=%v", ctx1.Err(), ctx2.Err())
+		}
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer manager.Close()
-
-	key := requestTestHash(9)
-	waiter, err := manager.LookupLeaseSet(t.Context(), key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	firstPeer := <-sender.entered
-	ctx1 := <-sender.ctxs
-
-	// Hedge fires while Candidate 1 is still blocked in Send.
-	now = 1_300
-	manager.Expire(now)
-	secondPeer := <-sender.entered
-	ctx2 := <-sender.ctxs
-
-	manager.HandleDatabaseStore(t.Context(), foundation.I2NPDatabaseStoreMessage{Key: key, Type: foundation.I2NPStoreLeaseSet2})
-	if outcome := <-waiter; outcome.Err != nil {
-		t.Fatalf("store completion = %#v", outcome)
-	}
-	if ctx1.Err() != nil || ctx2.Err() != nil {
-		t.Fatalf("in-flight contexts canceled early: ctx1=%v ctx2=%v", ctx1.Err(), ctx2.Err())
-	}
-
-	// Releasing only the first must still keep the second's context uncanceled.
-	close(sender.release[firstPeer])
-	time.Sleep(10 * time.Millisecond)
-	if ctx2.Err() != nil {
-		t.Fatalf("second in-flight context canceled while still active: %v", ctx2.Err())
-	}
-
-	// Once the final in-flight send returns, the shared request context is canceled.
-	close(sender.release[secondPeer])
-	manager.active.Wait()
-	if ctx1.Err() == nil || ctx2.Err() == nil {
-		t.Fatalf("shared request context not canceled after all sends finished: ctx1=%v ctx2=%v", ctx1.Err(), ctx2.Err())
-	}
 }

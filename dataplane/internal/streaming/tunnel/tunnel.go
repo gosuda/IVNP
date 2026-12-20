@@ -1828,7 +1828,8 @@ func (n *TunnelNetwork) handleOutboundRequest(request sendRequest, requests *sen
 	// Exempt strictly non-blocking protocol control frames (!pipelined && !retransmit
 	// && result == nil) so SYN/SYN-ACK/CLOSE/ACK/RESET never hit ErrTunnelBackpressure
 	// while bulk/retransmit/sync writes stay bounded at cap(n.outbound).
-	if (request.pipelined || request.retransmit || request.result != nil) && len(requests.items) >= cap(n.outbound) {
+	boundedWrite := request.pipelined || request.retransmit || request.result != nil
+	if boundedWrite && len(requests.items) >= cap(n.outbound) {
 		n.failPipelinedOnMaintain(request, ErrTunnelBackpressure, retries)
 		return
 	}
@@ -4478,8 +4479,8 @@ func (c *tunnelConn) waitForWindow() error {
 			maxPipelined := min(win, max(c.paceQuantumLocked()*2, 16))
 			pipelineOK = int(c.pipelinedInFlight) < maxPipelined
 		}
-		if int(c.pendingCount) < win && pipelineOK &&
-			(c.pendingCount == 0 || int(c.nextSequence-c.pendingBase) < maxPendingSpan) {
+		spanOK := c.pendingCount == 0 || int(c.nextSequence-c.pendingBase) < maxPendingSpan
+		if int(c.pendingCount) < win && pipelineOK && spanOK {
 			c.mu.Unlock()
 			return nil
 		}

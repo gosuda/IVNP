@@ -114,13 +114,13 @@ func NewSNIPicker(cfg SNIPickerConfig) *SNIPicker {
 		maxEntries = defaultSNIPickerMaxEntries
 	}
 	return &SNIPicker{
-		database:        db,
-		localSeed:       cfg.LocalSeed,
-		allowedClasses:  allowedClasses,
-		deniedProviders: cfg.DeniedProviders,
-		allowMITMBypass: cfg.AllowMITMBypass,
-		location:        loc,
-		maxEntries:      maxEntries,
+		database:            db,
+		localSeed:           cfg.LocalSeed,
+		allowedClasses:      allowedClasses,
+		deniedProviders:     cfg.DeniedProviders,
+		allowMITMBypass:     cfg.AllowMITMBypass,
+		location:            loc,
+		maxEntries:          maxEntries,
 		affinity:            make(map[affinityKey]affinityEntry),
 		cooldowns:           make(map[cooldownKey]int64),
 		recentVQUICFallback: make(map[[32]byte]recentVQUICHint),

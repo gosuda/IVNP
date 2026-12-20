@@ -38,6 +38,7 @@ func TestTransitRateLimiterLockFreeEdgeCases(t *testing.T) {
 
 type asyncTestSender struct {
 	sent      atomic.Int32
+	sentCh    chan struct{}
 	blockPeer foundation.Hash
 	blockCh   chan struct{}
 }
@@ -51,6 +52,12 @@ func (s *asyncTestSender) Send(ctx context.Context, peer foundation.Hash, _ foun
 		}
 	}
 	s.sent.Add(1)
+	if s.sentCh != nil {
+		select {
+		case s.sentCh <- struct{}{}:
+		default:
+		}
+	}
 	return nil
 }
 
@@ -58,6 +65,7 @@ func TestRuntimeAsyncTransitWorkersForwardStallAndClose(t *testing.T) {
 	goodPeer := foundation.Hash{1}
 	slowPeer := foundation.Hash{2}
 	sender := &asyncTestSender{
+		sentCh:    make(chan struct{}, 16),
 		blockPeer: slowPeer,
 		blockCh:   make(chan struct{}),
 	}
@@ -122,9 +130,14 @@ func TestRuntimeAsyncTransitWorkersForwardStallAndClose(t *testing.T) {
 		}
 	}
 
-	deadline := time.Now().Add(2 * time.Second)
-	for sender.sent.Load() < 8 && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
+	timer := time.NewTimer(2 * time.Second)
+	defer timer.Stop()
+	for range 8 {
+		select {
+		case <-sender.sentCh:
+		case <-timer.C:
+			t.Fatalf("timed out waiting for async forwards: got %d, want 8", sender.sent.Load())
+		}
 	}
 	if got := sender.sent.Load(); got != 8 {
 		t.Fatalf("async forwarded count = %d, want 8", got)

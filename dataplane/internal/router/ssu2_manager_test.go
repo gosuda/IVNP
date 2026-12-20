@@ -2935,7 +2935,10 @@ func TestSSU2ShuffleRelaySlotsAcrossInterleavedBulk(t *testing.T) {
 				idxB2 = i
 			}
 		}
-		if idxA1 < 0 || idxA2 < 0 || idxB1 < 0 || idxB2 < 0 || idxA1 >= idxA2 || idxB1 >= idxB2 {
+		if idxA1 < 0 || idxA2 < 0 || idxB1 < 0 || idxB2 < 0 {
+			t.Fatalf("missing relay slot: A=(%d,%d) B=(%d,%d)", idxA1, idxA2, idxB1, idxB2)
+		}
+		if idxA1 >= idxA2 || idxB1 >= idxB2 {
 			t.Fatalf("per-flow order violated: A=(%d,%d) B=(%d,%d)", idxA1, idxA2, idxB1, idxB2)
 		}
 		if relays[0].flow == 22 {

@@ -26,11 +26,11 @@ const (
 )
 
 var (
-	ErrRatchet                = dataplanegarlicecies.ErrRatchet
-	ErrRatchetClosed          = dataplanegarlicecies.ErrRatchetClosed
-	ErrRatchetReplay          = dataplanegarlicecies.ErrRatchetReplay
-	ErrRatchetReplayFull      = dataplanegarlicecies.ErrRatchetReplayFull
-	ErrRatchetExpired         = dataplanegarlicecies.ErrRatchetExpired
+	ErrRatchet                 = dataplanegarlicecies.ErrRatchet
+	ErrRatchetClosed           = dataplanegarlicecies.ErrRatchetClosed
+	ErrRatchetReplay           = dataplanegarlicecies.ErrRatchetReplay
+	ErrRatchetReplayFull       = dataplanegarlicecies.ErrRatchetReplayFull
+	ErrRatchetExpired          = dataplanegarlicecies.ErrRatchetExpired
 	ErrRatchetNoSession        = dataplanegarlicecies.ErrRatchetNoSession
 	RatchetEncryptBufferSizes  = dataplanegarlicecies.RatchetEncryptBufferSizes
 	RatchetExistingBufferSizes = dataplanegarlicecies.RatchetExistingBufferSizes

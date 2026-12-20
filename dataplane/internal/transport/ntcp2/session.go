@@ -122,7 +122,7 @@ func NewSession(conn net.Conn, send, receive *Direction) *Session {
 }
 
 func (s *Session) acquireWriteWaiter() (chan error, bool) {
-	if s.syncWaiter != nil && s.syncWaiterInUse.CompareAndSwap(false, true) {
+	if s.syncWaiter != nil && !s.syncWaiterInUse.Swap(true) {
 		select {
 		case <-s.syncWaiter:
 		default:
@@ -723,204 +723,209 @@ func (s *Session) writeLoop(done chan struct{}) {
 	}()
 
 	var batchWaiters [writeQueueCap + 1]chan error
-	failLoop := func(err error, batchN int, curReq *ntcp2WriteReq) {
-		q := &s.writeQueue
-		q.mu.Lock()
-		if q.writeErr == nil {
-			q.writeErr = err
-		}
-		q.writeClosed = true
-		q.mu.Unlock()
-		s.writeClosedFlag.Store(true)
-		s.closeWriteStop()
-		_ = s.conn.Close()
-		for i := range batchN {
-			batchWaiters[i] <- err
-			batchWaiters[i] = nil
-		}
-		if curReq != nil {
-			if curReq.lease != nil {
-				curReq.lease.ReleaseSensitive()
-				curReq.lease = nil
-			}
-			if curReq.waiter != nil {
-				curReq.waiter <- err
-				curReq.waiter = nil
-			}
-		}
-		s.drainWriteQueue(err)
-	}
-
 	for {
 		first, isFinal, ok := s.popWriteReq(true)
 		if !ok {
 			return
 		}
-		batchLease, acquired := pool.AcquireLease(writeBatchBufBytes)
-		if !acquired {
-			failLoop(ErrFrameTooLarge, 0, &first)
+		stop, batchN, failedReq, err := s.drainWriteBatch(first, isFinal, &batchWaiters)
+		if err != nil {
+			s.failWriteLoop(err, batchWaiters[:batchN], failedReq)
 			return
 		}
-		batchBuf, bytesOK := batchLease.Bytes(writeBatchBufBytes)
-		if !bytesOK {
-			batchLease.ReleaseSensitive()
-			failLoop(ErrFrameLength, 0, &first)
+		if stop {
 			return
-		}
-
-		batchLen := 0
-		maxBatchUsed := 0
-		batchN := 0
-
-		flushBatch := func() error {
-			if batchLen == 0 {
-				return nil
-			}
-			err := writeFullFrame(s.conn, batchBuf[:batchLen])
-			if err != nil {
-				return err
-			}
-			for i := range batchN {
-				batchWaiters[i] <- nil
-				batchWaiters[i] = nil
-			}
-			batchLen = 0
-			batchN = 0
-			return nil
-		}
-
-		req := first
-		final := isFinal
-		for {
-			if final && req.plaintextLen == 0 {
-				// CloseWrites(nil): flush prior frames cleanly without emitting a 0-byte frame.
-				if err := flushBatch(); err != nil {
-					batchLease.ReleaseSensitiveBytes(maxBatchUsed)
-					failLoop(err, batchN, &req)
-					return
-				}
-				if req.waiter != nil {
-					req.waiter <- nil
-				}
-				batchLease.ReleaseSensitiveBytes(maxBatchUsed)
-				return
-			}
-
-			if req.wireLen <= len(batchBuf) {
-				if batchLen+req.wireLen > len(batchBuf) {
-					if err := flushBatch(); err != nil {
-						batchLease.ReleaseSensitiveBytes(maxBatchUsed)
-						failLoop(err, batchN, &req)
-						return
-					}
-				}
-				var plain []byte
-				if req.inPlace {
-					plain = req.frame[FrameLengthLen : FrameLengthLen+req.plaintextLen]
-				} else {
-					plain = req.frame[:req.plaintextLen]
-				}
-				dst := batchBuf[batchLen : batchLen+req.wireLen]
-				_, sealErr := s.send.SealTo(dst, plain)
-				if req.lease != nil {
-					req.lease.ReleaseSensitiveBytes(FrameLengthLen + req.plaintextLen)
-					req.lease = nil
-				} else if req.inPlace {
-					clear(plain)
-				}
-				if sealErr != nil {
-					batchLease.ReleaseSensitiveBytes(maxBatchUsed)
-					failLoop(sealErr, batchN, &req)
-					return
-				}
-				batchLen += req.wireLen
-				if batchLen > maxBatchUsed {
-					maxBatchUsed = batchLen
-				}
-				if req.waiter != nil {
-					batchWaiters[batchN] = req.waiter
-					batchN++
-				}
-			} else {
-				// Large Spec 111 frame (> 32 KiB up to 65537 B): flush prior bytes
-				// first, then seal directly and write.
-				if err := flushBatch(); err != nil {
-					batchLease.ReleaseSensitiveBytes(maxBatchUsed)
-					failLoop(err, batchN, &req)
-					return
-				}
-				var writeErr error
-				if req.inPlace {
-					encoded, sealErr := s.send.SealInPlace(req.frame, req.plaintextLen)
-					if sealErr != nil {
-						batchLease.ReleaseSensitiveBytes(maxBatchUsed)
-						failLoop(sealErr, batchN, &req)
-						return
-					}
-					writeErr = writeFullFrame(s.conn, encoded)
-					if req.lease != nil {
-						// SealInPlace overwrote plaintext with ciphertext in place cleanly.
-						req.lease.Release()
-						req.lease = nil
-					}
-				} else {
-					tmpLease, tmpOK := pool.AcquireLease(req.wireLen)
-					if !tmpOK {
-						batchLease.ReleaseSensitiveBytes(maxBatchUsed)
-						failLoop(ErrFrameTooLarge, batchN, &req)
-						return
-					}
-					tmpBuf, bufOK := tmpLease.Bytes(req.wireLen)
-					if !bufOK {
-						tmpLease.Release()
-						batchLease.ReleaseSensitiveBytes(maxBatchUsed)
-						failLoop(ErrFrameLength, batchN, &req)
-						return
-					}
-					encoded, sealErr := s.send.SealTo(tmpBuf, req.frame[:req.plaintextLen])
-					if sealErr != nil {
-						tmpLease.Release()
-						batchLease.ReleaseSensitiveBytes(maxBatchUsed)
-						failLoop(sealErr, batchN, &req)
-						return
-					}
-					writeErr = writeFullFrame(s.conn, encoded)
-					tmpLease.Release()
-				}
-				if writeErr != nil {
-					batchLease.ReleaseSensitiveBytes(maxBatchUsed)
-					failLoop(writeErr, batchN, &req)
-					return
-				}
-				if req.waiter != nil {
-					req.waiter <- nil
-				}
-			}
-
-			if final {
-				if err := flushBatch(); err != nil {
-					batchLease.ReleaseSensitiveBytes(maxBatchUsed)
-					failLoop(err, batchN, nil)
-					return
-				}
-				batchLease.ReleaseSensitiveBytes(maxBatchUsed)
-				return
-			}
-
-			nextReq, nextFinal, hasNext := s.popWriteReq(false)
-			if !hasNext {
-				if err := flushBatch(); err != nil {
-					batchLease.ReleaseSensitiveBytes(maxBatchUsed)
-					failLoop(err, batchN, nil)
-					return
-				}
-				batchLease.ReleaseSensitiveBytes(maxBatchUsed)
-				break
-			}
-			req = nextReq
-			final = nextFinal
 		}
 	}
+}
+
+func (s *Session) failWriteLoop(err error, batchWaiters []chan error, curReq *ntcp2WriteReq) {
+	q := &s.writeQueue
+	q.mu.Lock()
+	if q.writeErr == nil {
+		q.writeErr = err
+	}
+	q.writeClosed = true
+	q.mu.Unlock()
+	s.writeClosedFlag.Store(true)
+	s.closeWriteStop()
+	_ = s.conn.Close()
+	for i := range batchWaiters {
+		batchWaiters[i] <- err
+		batchWaiters[i] = nil
+	}
+	if curReq != nil {
+		if curReq.lease != nil {
+			curReq.lease.ReleaseSensitive()
+			curReq.lease = nil
+		}
+		if curReq.waiter != nil {
+			curReq.waiter <- err
+			curReq.waiter = nil
+		}
+	}
+	s.drainWriteQueue(err)
+}
+
+func (s *Session) drainWriteBatch(
+	first ntcp2WriteReq,
+	isFinal bool,
+	batchWaiters *[writeQueueCap + 1]chan error,
+) (stop bool, batchN int, failedReq *ntcp2WriteReq, err error) {
+	batchLease, acquired := pool.AcquireLease(writeBatchBufBytes)
+	if !acquired {
+		return true, 0, &first, ErrFrameTooLarge
+	}
+	batchBuf, bytesOK := batchLease.Bytes(writeBatchBufBytes)
+	if !bytesOK {
+		batchLease.ReleaseSensitive()
+		return true, 0, &first, ErrFrameLength
+	}
+
+	batchLen := 0
+	maxBatchUsed := 0
+	defer func() {
+		batchLease.ReleaseSensitiveBytes(maxBatchUsed)
+	}()
+
+	flushBatch := func() error {
+		if batchLen == 0 {
+			return nil
+		}
+		if writeErr := writeFullFrame(s.conn, batchBuf[:batchLen]); writeErr != nil {
+			return writeErr
+		}
+		for i := range batchN {
+			batchWaiters[i] <- nil
+			batchWaiters[i] = nil
+		}
+		batchLen = 0
+		batchN = 0
+		return nil
+	}
+
+	req := first
+	final := isFinal
+	for {
+		if final && req.plaintextLen == 0 {
+			// CloseWrites(nil): flush prior frames cleanly without emitting a 0-byte frame.
+			if writeErr := flushBatch(); writeErr != nil {
+				return true, batchN, &req, writeErr
+			}
+			if req.waiter != nil {
+				req.waiter <- nil
+			}
+			return true, 0, nil, nil
+		}
+		if writeErr := s.appendOrWriteRequest(batchBuf, &batchLen, &maxBatchUsed, batchWaiters, &batchN, flushBatch, &req); writeErr != nil {
+			return true, batchN, &req, writeErr
+		}
+		if final {
+			if writeErr := flushBatch(); writeErr != nil {
+				return true, batchN, nil, writeErr
+			}
+			return true, 0, nil, nil
+		}
+		nextReq, nextFinal, hasNext := s.popWriteReq(false)
+		if !hasNext {
+			if writeErr := flushBatch(); writeErr != nil {
+				return true, batchN, nil, writeErr
+			}
+			return false, 0, nil, nil
+		}
+		req = nextReq
+		final = nextFinal
+	}
+}
+
+func (s *Session) appendOrWriteRequest(
+	batchBuf []byte,
+	batchLen, maxBatchUsed *int,
+	batchWaiters *[writeQueueCap + 1]chan error,
+	batchN *int,
+	flushBatch func() error,
+	req *ntcp2WriteReq,
+) error {
+	if req.wireLen > len(batchBuf) {
+		// Large Spec 111 frame (> 32 KiB up to 65537 B): flush prior bytes
+		// first, then seal directly and write.
+		if err := flushBatch(); err != nil {
+			return err
+		}
+		if err := s.writeLargeRequest(req); err != nil {
+			return err
+		}
+		if req.waiter != nil {
+			req.waiter <- nil
+		}
+		return nil
+	}
+	if *batchLen+req.wireLen > len(batchBuf) {
+		if err := flushBatch(); err != nil {
+			return err
+		}
+	}
+	if err := s.sealRequestIntoBatch(batchBuf[*batchLen:*batchLen+req.wireLen], req); err != nil {
+		return err
+	}
+	*batchLen += req.wireLen
+	if *batchLen > *maxBatchUsed {
+		*maxBatchUsed = *batchLen
+	}
+	if req.waiter != nil {
+		batchWaiters[*batchN] = req.waiter
+		*batchN++
+	}
+	return nil
+}
+
+// +checklocksexclude:s.readMu
+func (s *Session) sealRequestIntoBatch(dst []byte, req *ntcp2WriteReq) error {
+	plain := req.frame[:req.plaintextLen]
+	if req.inPlace {
+		plain = req.frame[FrameLengthLen : FrameLengthLen+req.plaintextLen]
+	}
+	_, sealErr := s.send.SealTo(dst, plain)
+	if req.lease != nil {
+		req.lease.ReleaseSensitiveBytes(FrameLengthLen + req.plaintextLen)
+		req.lease = nil
+	} else if req.inPlace {
+		clear(plain)
+	}
+	return sealErr
+}
+
+func (s *Session) writeLargeRequest(req *ntcp2WriteReq) error {
+	if req.inPlace {
+		encoded, sealErr := s.send.SealInPlace(req.frame, req.plaintextLen)
+		if sealErr != nil {
+			return sealErr
+		}
+		writeErr := writeFullFrame(s.conn, encoded)
+		if req.lease != nil {
+			// SealInPlace overwrote plaintext with ciphertext in place cleanly.
+			req.lease.Release()
+			req.lease = nil
+		}
+		return writeErr
+	}
+	tmpLease, tmpOK := pool.AcquireLease(req.wireLen)
+	if !tmpOK {
+		return ErrFrameTooLarge
+	}
+	tmpBuf, bufOK := tmpLease.Bytes(req.wireLen)
+	if !bufOK {
+		tmpLease.Release()
+		return ErrFrameLength
+	}
+	encoded, sealErr := s.send.SealTo(tmpBuf, req.frame[:req.plaintextLen])
+	if sealErr != nil {
+		tmpLease.Release()
+		return sealErr
+	}
+	writeErr := writeFullFrame(s.conn, encoded)
+	tmpLease.Release()
+	return writeErr
 }
 
 // +checklocksexclude:s.readMu

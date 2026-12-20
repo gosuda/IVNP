@@ -35,14 +35,14 @@ import (
 )
 
 const (
-	defaultSSU2HandshakeTimeout = 30 * time.Second
-	defaultSSU2MaxSessions      = 256
-	defaultSSU2MaxPending       = 64
-	defaultSSU2MaxClockSkew     = 2 * time.Minute
-	defaultSSU2TokenLifetime    = 10 * time.Minute
-	ssu2RetransmitInterval      = time.Second
-	ssu2DedicatedMinRTO         = 50 * time.Millisecond
-	ssu2MaximumRTO              = time.Minute
+	defaultSSU2HandshakeTimeout    = 30 * time.Second
+	defaultSSU2MaxSessions         = 256
+	defaultSSU2MaxPending          = 64
+	defaultSSU2MaxClockSkew        = 2 * time.Minute
+	defaultSSU2TokenLifetime       = 10 * time.Minute
+	ssu2RetransmitInterval         = time.Second
+	ssu2DedicatedMinRTO            = 50 * time.Millisecond
+	ssu2MaximumRTO                 = time.Minute
 	ssu2MaxRetransmits             = 5
 	ssu2MaxTrackedPackets          = 512
 	ssu2DedicatedMaxTrackedPackets = 2048
@@ -60,14 +60,14 @@ const (
 	ssu2InitialSlowStart           = ssu2MaximumSendWindow / 2
 	// ssu2MaxGlobalRetransmitBytes bounds dynamic retransmit buffer growth
 	// across all sessions (excluding each session's initial 16-slot chunk).
-	ssu2MaxGlobalRetransmitBytes   = 64 << 20
-	ssu2MaxACKBlocksPerPacket      = 2
-	ssu2MinimumNetworkMTU       = 1280
-	ssu2MaximumNetworkMTU       = 1500
-	ssu2MTUStep                 = 64
-	ssu2DefaultIdleTimeout      = 10 * time.Minute
-	ssu2MaxFragmentedMessages   = 64
-	ssu2FragmentLifetime        = 30 * time.Second
+	ssu2MaxGlobalRetransmitBytes = 64 << 20
+	ssu2MaxACKBlocksPerPacket    = 2
+	ssu2MinimumNetworkMTU        = 1280
+	ssu2MaximumNetworkMTU        = 1500
+	ssu2MTUStep                  = 64
+	ssu2DefaultIdleTimeout       = 10 * time.Minute
+	ssu2MaxFragmentedMessages    = 64
+	ssu2FragmentLifetime         = 30 * time.Second
 	// ssu2MaxFragmentBytesPerSession bounds the bytes one session may hold in
 	// incomplete reassembly: four maximum-size I2NP messages.
 	ssu2MaxFragmentBytesPerSession = 4 * foundation.I2NPI2PDMaxPayload
@@ -270,22 +270,22 @@ type SSU2Manager struct {
 	// +checklocks:mu
 	cancel context.CancelFunc
 	// +checklocks:mu
-	err            error
-	done           chan struct{}
-	setupSlots     chan struct{}
-	receiveFree    chan *ssu2ReceiveBatch
-	authQueues     []chan ssu2ReceiveJob
-	setupFree      chan *ssu2SetupPacket
-	setupQueue     chan *ssu2SetupPacket
-	dispatchQueues []chan *ssu2DispatchBatch
-	dispatchFree   chan *ssu2DispatchBatch
-	ackQueue       chan *ssu2TransportSession
-	retransmitWake chan struct{}
+	err               error
+	done              chan struct{}
+	setupSlots        chan struct{}
+	receiveFree       chan *ssu2ReceiveBatch
+	authQueues        []chan ssu2ReceiveJob
+	setupFree         chan *ssu2SetupPacket
+	setupQueue        chan *ssu2SetupPacket
+	dispatchQueues    []chan *ssu2DispatchBatch
+	dispatchFree      chan *ssu2DispatchBatch
+	ackQueue          chan *ssu2TransportSession
+	retransmitWake    chan struct{}
 	egressFree        chan *ssu2EgressSlot
 	egressQueue       chan *ssu2EgressSlot
 	bulkEgressPermits chan struct{}
 	metrics           *observability.Registry
-	logger         *slog.Logger
+	logger            *slog.Logger
 	// +checklocks:mu
 	sessionsByPeer map[foundation.Hash]*ssu2TransportSession
 	// +checklocks:mu
@@ -350,8 +350,8 @@ type SSU2Manager struct {
 	// fragmentBytes is the reassembly memory held by all sessions.
 	fragmentBytes atomic.Int64
 	// retransmitBytes is the dynamic retransmit chunk memory held by all sessions.
-	retransmitBytes atomic.Int64
-	wg              sync.WaitGroup
+	retransmitBytes    atomic.Int64
+	wg                 sync.WaitGroup
 	mu                 sync.RWMutex
 	directMu           sync.RWMutex
 	egressMu           sync.RWMutex
@@ -366,11 +366,11 @@ type SSU2Manager struct {
 	// allocated for dispatchFree at ssu2DispatchQueueSize, same as before, but
 	// lets them come into existence lazily under load instead of all at
 	// Start().
-	dispatchFreeBudget   atomic.Int32
-	activeSessions       atomic.Int32
-	outboundPendingCount atomic.Int32
-	inboundPendingCount  atomic.Int32
-	tokenSecret          [sha256.Size]byte
+	dispatchFreeBudget    atomic.Int32
+	activeSessions        atomic.Int32
+	outboundPendingCount  atomic.Int32
+	inboundPendingCount   atomic.Int32
+	tokenSecret           [sha256.Size]byte
 	ipv6Available         atomic.Bool
 	closing               atomic.Bool
 	networkID             uint8
@@ -5867,167 +5867,206 @@ func (s *ssu2TransportSession) acknowledge(ranges []dataplanessu2.ACKRange, now 
 			totalSpan += span
 		}
 	}
-	sendCapacityChanged := false
-	fastRetransmit := false
+	var sendCapacityChanged, fastRetransmit bool
 	sentCount := s.sentCountLocked()
-	if totalSpan == 0 || (totalSpan <= uint64(sentCount)*2 && totalSpan <= maxHashSpan) {
-		if totalSpan > 0 {
-			for _, r := range ranges {
-				if r.End < s.minInFlightPN || r.Start > s.maxInFlightPN {
-					continue
-				}
-				lo := max(r.Start, s.minInFlightPN)
-				hi := min(r.End, s.maxInFlightPN)
-				for pn := lo; ; pn++ {
-					if idx, ok := s.pnTableLookupLocked(pn); ok && s.isSentSlotInUseLocked(idx) {
-						slot := &s.sentSlots[idx]
-						matched := false
-						for i := range int(slot.pnCount) {
-							if slot.packetNumbers[i] == pn {
-								matched = true
-								break
-							}
-						}
-						if matched {
-							if slot.windowBytes != 0 {
-								s.messageACKedLocked(slot, now)
-							}
-							s.releaseSentSlotLocked(idx)
-							sendCapacityChanged = true
-						}
-					}
-					if pn == hi {
-						break
-					}
-				}
-			}
-		}
-		if s.pnTableCount > 0 {
-			if len(ranges) <= 1 || ranges[0].Start >= ranges[len(ranges)-1].Start {
-				for i := len(ranges) - 1; i >= 0; i-- {
-					r := ranges[i]
-					if r.Start <= s.minInFlightPN && r.End >= s.minInFlightPN {
-						if r.End >= s.maxInFlightPN {
-							s.minInFlightPN = s.maxInFlightPN
-							break
-						}
-						s.minInFlightPN = r.End + 1
-					}
-				}
-			} else {
-				for _, r := range ranges {
-					if r.Start <= s.minInFlightPN && r.End >= s.minInFlightPN {
-						if r.End >= s.maxInFlightPN {
-							s.minInFlightPN = s.maxInFlightPN
-							break
-						}
-						s.minInFlightPN = r.End + 1
-					}
-				}
-			}
-		}
-		if s.pnTableCount > 0 && s.minInFlightPN < highest {
-			var exactMin, exactMax uint32
-			havePN := false
-			for w := range s.inUseMask {
-				mask := s.inUseMask[w]
-				base := w * 64
-				for mask != 0 {
-					bit := bits.TrailingZeros64(mask)
-					mask &= mask - 1
-					slot := &s.sentSlots[base+bit]
-					if slot.pnCount == 0 {
-						continue
-					}
-					for i := range int(slot.pnCount) {
-						pn := slot.packetNumbers[i]
-						if !havePN {
-							exactMin = pn
-							exactMax = pn
-							havePN = true
-						} else {
-							exactMin = min(exactMin, pn)
-							exactMax = max(exactMax, pn)
-						}
-					}
-					latest := slot.packetNumbers[slot.pnCount-1]
-					if latest < highest && slot.nackThrough < highest {
-						slot.nackThrough = highest
-						slot.nacks++
-						if slot.nacks == 3 {
-							slot.flags |= ssu2SentFlagFast
-							slot.sentAtNano = 0
-							fastRetransmit = true
-						}
-					}
-				}
-			}
-			if havePN {
-				s.minInFlightPN = exactMin
-				s.maxInFlightPN = exactMax
-			}
-		}
+	useHash := totalSpan == 0 || (totalSpan <= uint64(sentCount)*2 && totalSpan <= maxHashSpan)
+	if useHash {
+		sendCapacityChanged, fastRetransmit = s.acknowledgeByHashLocked(ranges, now, totalSpan, highest)
 	} else {
-		var exactMin, exactMax uint32
-		havePN := false
-		for w := range s.inUseMask {
-			mask := s.inUseMask[w]
-			base := w * 64
-			for mask != 0 {
-				bit := bits.TrailingZeros64(mask)
-				mask &= mask - 1
-				idx := base + bit
-				slot := &s.sentSlots[idx]
-				if slot.pnCount == 0 {
-					continue
-				}
-				matched := false
-				for i := range int(slot.pnCount) {
-					if acknowledgedBy(ranges, slot.packetNumbers[i]) {
-						matched = true
-						break
-					}
-				}
-				if matched {
-					if slot.windowBytes != 0 {
-						s.messageACKedLocked(slot, now)
-					}
-					s.releaseSentSlotLocked(idx)
-					sendCapacityChanged = true
-					continue
-				}
-				for i := range int(slot.pnCount) {
-					pn := slot.packetNumbers[i]
-					if !havePN {
-						exactMin = pn
-						exactMax = pn
-						havePN = true
-					} else {
-						exactMin = min(exactMin, pn)
-						exactMax = max(exactMax, pn)
-					}
-				}
-				latest := slot.packetNumbers[slot.pnCount-1]
-				if latest < highest && slot.nackThrough < highest {
-					slot.nackThrough = highest
-					slot.nacks++
-					if slot.nacks == 3 {
-						slot.flags |= ssu2SentFlagFast
-						slot.sentAtNano = 0
-						fastRetransmit = true
-					}
-				}
-			}
-		}
-		if havePN {
-			s.minInFlightPN = exactMin
-			s.maxInFlightPN = exactMax
-		}
+		sendCapacityChanged, fastRetransmit = s.acknowledgeByScanLocked(ranges, now, highest)
 	}
 	if sendCapacityChanged {
 		s.signalSendCapacityLocked()
 	}
 	return fastRetransmit
+}
+
+func slotHasPN(slot *ssu2SentSlot, pn uint32) bool {
+	for i := range int(slot.pnCount) {
+		if slot.packetNumbers[i] == pn {
+			return true
+		}
+	}
+	return false
+}
+
+func slotAcknowledgedBy(slot *ssu2SentSlot, ranges []dataplanessu2.ACKRange) bool {
+	for i := range int(slot.pnCount) {
+		if acknowledgedBy(ranges, slot.packetNumbers[i]) {
+			return true
+		}
+	}
+	return false
+}
+
+func updateSlotBounds(slot *ssu2SentSlot, exactMin, exactMax *uint32, havePN *bool) {
+	for i := range int(slot.pnCount) {
+		pn := slot.packetNumbers[i]
+		if !*havePN {
+			*exactMin = pn
+			*exactMax = pn
+			*havePN = true
+		} else {
+			*exactMin = min(*exactMin, pn)
+			*exactMax = max(*exactMax, pn)
+		}
+	}
+}
+
+func recordSlotNACK(slot *ssu2SentSlot, highest uint32) bool {
+	latest := slot.packetNumbers[slot.pnCount-1]
+	if latest >= highest || slot.nackThrough >= highest {
+		return false
+	}
+	slot.nackThrough = highest
+	slot.nacks++
+	if slot.nacks == 3 {
+		slot.flags |= ssu2SentFlagFast
+		slot.sentAtNano = 0
+		return true
+	}
+	return false
+}
+
+// +checklocks:s.sendMu
+func (s *ssu2TransportSession) acknowledgeHashRangeLocked(r dataplanessu2.ACKRange, now time.Time) bool {
+	if r.End < s.minInFlightPN || r.Start > s.maxInFlightPN {
+		return false
+	}
+	lo := max(r.Start, s.minInFlightPN)
+	hi := min(r.End, s.maxInFlightPN)
+	changed := false
+	for pn := lo; ; pn++ {
+		if idx, ok := s.pnTableLookupLocked(pn); ok && s.isSentSlotInUseLocked(idx) {
+			slot := &s.sentSlots[idx]
+			if slotHasPN(slot, pn) {
+				if slot.windowBytes != 0 {
+					s.messageACKedLocked(slot, now)
+				}
+				s.releaseSentSlotLocked(idx)
+				changed = true
+			}
+		}
+		if pn == hi {
+			break
+		}
+	}
+	return changed
+}
+
+// +checklocks:s.sendMu
+func (s *ssu2TransportSession) advanceMinInFlightPNLocked(ranges []dataplanessu2.ACKRange) {
+	if s.pnTableCount == 0 {
+		return
+	}
+	apply := func(r dataplanessu2.ACKRange) bool {
+		if r.Start > s.minInFlightPN || r.End < s.minInFlightPN {
+			return false
+		}
+		if r.End >= s.maxInFlightPN {
+			s.minInFlightPN = s.maxInFlightPN
+			return true
+		}
+		s.minInFlightPN = r.End + 1
+		return false
+	}
+	if len(ranges) <= 1 || ranges[0].Start >= ranges[len(ranges)-1].Start {
+		for i := len(ranges) - 1; i >= 0; i-- {
+			if apply(ranges[i]) {
+				return
+			}
+		}
+		return
+	}
+	for _, r := range ranges {
+		if apply(r) {
+			return
+		}
+	}
+}
+
+// +checklocks:s.sendMu
+func (s *ssu2TransportSession) acknowledgeByHashLocked(ranges []dataplanessu2.ACKRange, now time.Time, totalSpan uint64, highest uint32) (bool, bool) {
+	sendCapacityChanged := false
+	if totalSpan > 0 {
+		for _, r := range ranges {
+			if s.acknowledgeHashRangeLocked(r, now) {
+				sendCapacityChanged = true
+			}
+		}
+	}
+	s.advanceMinInFlightPNLocked(ranges)
+	fastRetransmit := false
+	if s.pnTableCount > 0 && s.minInFlightPN < highest {
+		fastRetransmit = s.recomputeBoundsAndNACKLocked(highest)
+	}
+	return sendCapacityChanged, fastRetransmit
+}
+
+// +checklocks:s.sendMu
+func (s *ssu2TransportSession) recomputeBoundsAndNACKLocked(highest uint32) bool {
+	var exactMin, exactMax uint32
+	havePN := false
+	fastRetransmit := false
+	for w := range s.inUseMask {
+		mask := s.inUseMask[w]
+		base := w * 64
+		for mask != 0 {
+			bit := bits.TrailingZeros64(mask)
+			mask &= mask - 1
+			slot := &s.sentSlots[base+bit]
+			if slot.pnCount == 0 {
+				continue
+			}
+			updateSlotBounds(slot, &exactMin, &exactMax, &havePN)
+			if recordSlotNACK(slot, highest) {
+				fastRetransmit = true
+			}
+		}
+	}
+	if havePN {
+		s.minInFlightPN = exactMin
+		s.maxInFlightPN = exactMax
+	}
+	return fastRetransmit
+}
+
+// +checklocks:s.sendMu
+func (s *ssu2TransportSession) acknowledgeByScanLocked(ranges []dataplanessu2.ACKRange, now time.Time, highest uint32) (bool, bool) {
+	var exactMin, exactMax uint32
+	havePN := false
+	sendCapacityChanged := false
+	fastRetransmit := false
+	for w := range s.inUseMask {
+		mask := s.inUseMask[w]
+		base := w * 64
+		for mask != 0 {
+			bit := bits.TrailingZeros64(mask)
+			mask &= mask - 1
+			idx := base + bit
+			slot := &s.sentSlots[idx]
+			if slot.pnCount == 0 {
+				continue
+			}
+			if slotAcknowledgedBy(slot, ranges) {
+				if slot.windowBytes != 0 {
+					s.messageACKedLocked(slot, now)
+				}
+				s.releaseSentSlotLocked(idx)
+				sendCapacityChanged = true
+				continue
+			}
+			updateSlotBounds(slot, &exactMin, &exactMax, &havePN)
+			if recordSlotNACK(slot, highest) {
+				fastRetransmit = true
+			}
+		}
+	}
+	if havePN {
+		s.minInFlightPN = exactMin
+		s.maxInFlightPN = exactMax
+	}
+	return sendCapacityChanged, fastRetransmit
 }
 
 // +checklocks:s.sendMu

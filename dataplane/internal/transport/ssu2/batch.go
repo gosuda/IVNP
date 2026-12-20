@@ -103,10 +103,10 @@ func KernelVectorSupported() bool {
 // run concurrently with different Batch values, but a Batch itself may be in
 // at most one operation at a time.
 type UDPBatchConn struct {
-	conn                 UDPSocket
-	raw                  syscall.RawConn
-	gro                  *udpGROState
-	groMu                sync.Mutex
+	conn  UDPSocket
+	raw   syscall.RawConn
+	gro   *udpGROState
+	groMu sync.Mutex
 	// +checklocks:groMu
 	groReadActive bool
 	// +checklocks:groMu
@@ -268,7 +268,10 @@ func NewConnectedBatchWriter(conn net.Conn) *ConnectedBatchWriter {
 // WriteBatchRange transmits b.Packets()[start:end] over the connected UDP
 // socket, ignoring per-packet Addr/Zone fields because the peer is fixed.
 func (w *ConnectedBatchWriter) WriteBatchRange(b *Batch, start, end int) (int, error) {
-	if w == nil || w.conn == nil || !b.valid() || start < 0 || end <= start || end > len(b.packets) {
+	if w == nil || w.conn == nil || !b.valid() {
+		return 0, ErrInvalidBatch
+	}
+	if start < 0 || end <= start || end > len(b.packets) {
 		return 0, ErrInvalidBatch
 	}
 	return writeConnectedBatchRange(w, b, start, end)
