@@ -196,3 +196,42 @@ func TestSSU2LocalPeerAddressesAllowPrivate(t *testing.T) {
 		t.Fatal("local-address policy rejected a private SSU2 host")
 	}
 }
+
+func TestDialAnyAddressAndSSU2EndpointEnforceSSRFUnicastFloor(t *testing.T) {
+	t.Parallel()
+
+	blocked := []string{
+		"169.254.169.254",
+		"fe80::1",
+		"fe80::1%eth0",
+		"0.0.0.0",
+		"0.1.2.3",
+		"224.0.0.1",
+		"255.255.255.255",
+		"::",
+		"::169.254.169.254",
+		"::ffff:0:169.254.169.254",
+		"64:ff9b::169.254.169.254",
+		"64:ff9b:1::1",
+		"2001::1",
+		"2002:a9fe:a9fe::1",
+	}
+	for _, host := range blocked {
+		ip := netip.MustParseAddr(host)
+		if dialAnyAddress.allows(ip) {
+			t.Errorf("dialAnyAddress.allows(%s) = true, want false", host)
+		}
+		if validSSU2Endpoint(netip.AddrPortFrom(ip, 9000)) {
+			t.Errorf("validSSU2Endpoint(%s:9000) = true, want false", host)
+		}
+	}
+	for _, host := range []string{"10.0.0.5", "fd00::1", "127.0.0.1", "::1"} {
+		ip := netip.MustParseAddr(host)
+		if !dialAnyAddress.allows(ip) {
+			t.Errorf("dialAnyAddress.allows(%s) = false, want true", host)
+		}
+		if !validSSU2Endpoint(netip.AddrPortFrom(ip, 9000)) {
+			t.Errorf("validSSU2Endpoint(%s:9000) = false, want true", host)
+		}
+	}
+}

@@ -44,9 +44,9 @@ func (s *Server) dispatch(ctx context.Context, connection *serverConnection, cmd
 			var local *foundation.LocalDestination
 			var err error
 			switch {
-			case signatureType == "" || signatureType == "7" || strings.EqualFold(signatureType, "EdDSA_SHA512_Ed25519"):
+			case signatureType == "" || signatureType == "7" || ascii.EqualFold(signatureType, "EdDSA_SHA512_Ed25519"):
 				local, err = foundation.GenerateLegacyLocalDestination()
-			case signatureType == "11" || strings.EqualFold(signatureType, "RedDSA_SHA512_Ed25519"):
+			case signatureType == "11" || ascii.EqualFold(signatureType, "RedDSA_SHA512_Ed25519"):
 				local, err = foundation.GenerateEncryptedLocalDestination()
 			default:
 				return false, connection.writeLine("DEST REPLY RESULT=I2P_ERROR MESSAGE=UNSUPPORTED_SIGNATURE_TYPE")
@@ -69,7 +69,7 @@ func (s *Server) dispatch(ctx context.Context, connection *serverConnection, cmd
 				return false, connection.writeLine("NAMING REPLY RESULT=I2P_ERROR MESSAGE=UNSUPPORTED_OPTIONS")
 			}
 			name := cmd.values["NAME"]
-			if strings.EqualFold(name, "ME") && connection.root != nil {
+			if ascii.EqualFold(name, "ME") && connection.root != nil {
 				return false, connection.writeLine("NAMING REPLY RESULT=OK NAME=ME VALUE=" + string(connection.root.endpoint.Destination()))
 			}
 			if name == "" || s.config.Resolver == nil {
@@ -133,12 +133,12 @@ func (s *Server) createSession(ctx context.Context, connection *serverConnection
 	defer clearLeaseSetPolicy(&policy)
 	var local *foundation.LocalDestination
 	destinationValue := cmd.values["DESTINATION"]
-	if destinationValue == "" || strings.EqualFold(destinationValue, "TRANSIENT") {
+	if destinationValue == "" || ascii.EqualFold(destinationValue, "TRANSIENT") {
 		signatureType := cmd.values["SIGNATURE_TYPE"]
 		switch {
 		case signatureType == "":
-		case (signatureType == "7" || strings.EqualFold(signatureType, "EdDSA_SHA512_Ed25519")) && !policy.Encrypted:
-		case (signatureType == "11" || strings.EqualFold(signatureType, "RedDSA_SHA512_Ed25519")) && policy.Encrypted:
+		case (signatureType == "7" || ascii.EqualFold(signatureType, "EdDSA_SHA512_Ed25519")) && !policy.Encrypted:
+		case (signatureType == "11" || ascii.EqualFold(signatureType, "RedDSA_SHA512_Ed25519")) && policy.Encrypted:
 		default:
 			return connection.writeLine("SESSION STATUS RESULT=INVALID_KEY")
 		}

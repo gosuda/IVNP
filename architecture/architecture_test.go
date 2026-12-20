@@ -8,6 +8,7 @@ import (
 	"go/token"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -299,7 +300,7 @@ func importAliasesFor(file *ast.File, target string) (map[string]bool, bool) {
 		if err != nil || importPath != target {
 			continue
 		}
-		name := filepath.Base(target)
+		name := path.Base(target)
 		if spec.Name != nil {
 			if spec.Name.Name == "_" {
 				continue

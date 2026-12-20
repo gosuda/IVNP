@@ -525,7 +525,8 @@ func validI2PProxyName(host string) bool {
 
 func validClearnetHost(host string) bool {
 	host = normalizeProxyHost(host)
-	return netaddr.IsIPLiteral(host) || validDNSName(host)
+	_, isIP := netaddr.Parse(host)
+	return isIP || validDNSName(host)
 }
 
 func validDNSName(host string) bool {

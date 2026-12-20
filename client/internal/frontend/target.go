@@ -1,11 +1,9 @@
 package frontend
 
 import (
-	"bytes"
 	"encoding/base64"
 	"net"
 	"strconv"
-	"strings"
 
 	"gosuda.org/ivnp/foundation"
 	"gosuda.org/ivnp/internal/ascii"
@@ -20,7 +18,7 @@ const (
 var i2pBase64Std = base64.NewEncoding(i2pBase64Alphabet)
 
 func targetAddress(host string, port uint16) (string, error) {
-	host = strings.TrimSpace(host)
+	host = ascii.TrimSpace(host)
 	if host == "" || len(host) > maxDestinationHost || port == 0 || netaddr.IsIPLiteral(host) {
 		return "", ErrI2PTarget
 	}
@@ -45,7 +43,7 @@ func targetAddress(host string, port uint16) (string, error) {
 }
 
 func targetAddressBytes(host []byte, port uint16) (string, error) {
-	host = bytes.TrimSpace(host)
+	host = ascii.TrimSpaceBytes(host)
 	if len(host) == 0 || len(host) > maxDestinationHost || port == 0 {
 		return "", ErrI2PTarget
 	}

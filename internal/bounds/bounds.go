@@ -27,8 +27,9 @@ func ReadAll(r io.Reader, maxBytes, sizeHint int64) ([]byte, error) {
 }
 
 // ReadAllClear behaves like ReadAll and additionally zeroes all backing slice
-// capacity on buffer growth, ErrLimitExceeded, and read errors so sensitive
-// secrets do not linger in discarded heap allocations.
+// capacity on buffer growth, ErrLimitExceeded, read errors, and panics, and
+// zeroes trailing unused capacity on EOF so sensitive secrets do not linger in
+// discarded or scratch heap allocations.
 func ReadAllClear(r io.Reader, maxBytes, sizeHint int64) ([]byte, error) {
 	return readAll(r, maxBytes, sizeHint, true)
 }
@@ -51,16 +52,16 @@ func readAll(r io.Reader, maxBytes, sizeHint int64, wipe bool) ([]byte, error) {
 		initCap = min(hint, maxCap, maxReadAllInitCap)
 	}
 	buf := make([]byte, 0, int(initCap))
-	clearBuf := func() {
-		if wipe {
+	keep := false
+	defer func() {
+		if wipe && !keep {
 			clear(buf[:cap(buf)])
 		}
-	}
+	}()
 	emptyReads := 0
 	for {
 		if len(buf) == cap(buf) {
 			if int64(len(buf)) >= maxCap {
-				clearBuf()
 				return nil, ErrLimitExceeded
 			}
 			var nextCap int64
@@ -73,30 +74,33 @@ func readAll(r io.Reader, maxBytes, sizeHint int64, wipe bool) ([]byte, error) {
 			}
 			grown := make([]byte, len(buf), int(nextCap))
 			copy(grown, buf)
-			clearBuf()
+			if wipe {
+				clear(buf[:cap(buf)])
+			}
 			buf = grown
 		}
-		n, err := r.Read(buf[len(buf):cap(buf)])
-		if n < 0 {
-			clearBuf()
+		avail := buf[len(buf):cap(buf)]
+		n, err := r.Read(avail)
+		if n < 0 || n > len(avail) {
 			return nil, io.ErrShortBuffer
 		}
 		buf = buf[:len(buf)+n]
 		if int64(len(buf)) > maxBytes {
-			clearBuf()
 			return nil, ErrLimitExceeded
 		}
 		if err != nil {
 			if err == io.EOF {
+				if wipe {
+					clear(buf[len(buf):cap(buf)])
+				}
+				keep = true
 				return buf, nil
 			}
-			clearBuf()
 			return nil, err
 		}
 		if n == 0 {
 			emptyReads++
 			if emptyReads >= maxConsecutiveEmptyReads {
-				clearBuf()
 				return nil, io.ErrNoProgress
 			}
 		} else {

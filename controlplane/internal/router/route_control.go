@@ -424,15 +424,7 @@ func (f *streamingHandshakeFeedback) Established() {
 	f.mu.Unlock()
 	// A proven path vindicates the lease: silence marks recorded for it
 	// were misattributed to the remote and must not keep it excluded.
-	s.remoteMu.Lock()
-	leasePath := failedLeasePath{remote: receipt.Remote, gateway: receipt.Gateway, tunnelID: receipt.TunnelID}
-	delete(s.failedLeases, leasePath)
-	for path := range s.failedRoutes {
-		if path.remote == leasePath.remote && path.gateway == leasePath.gateway && path.tunnelID == leasePath.tunnelID {
-			delete(s.failedRoutes, path)
-		}
-	}
-	s.remoteMu.Unlock()
+	s.clearPathEvidence(receipt.Remote, receipt.Gateway, receipt.TunnelID, receipt.Direct)
 	s.execution.MarkRouteResponsive(receipt)
 	if !receipt.Direct && s.pathPolicy.Mode == destination.PathDirectFirst && s.onRelayedEstablished != nil {
 		s.onRelayedEstablished(receipt.Remote)
@@ -490,6 +482,9 @@ func (s *StreamingTunnelSender) retireUnresponsiveRoute(receipt dataplane.Router
 	s.remoteMu.Lock()
 	defer s.remoteMu.Unlock()
 	if s.execution.RetireUnresponsiveRoute(receipt) {
+		if receipt.Direct {
+			s.recordDirectFailureLocked(receipt.Remote)
+		}
 		s.recordFailedRouteLocked(receipt, markExpires)
 	}
 }
@@ -497,12 +492,19 @@ func (s *StreamingTunnelSender) retireUnresponsiveRoute(receipt dataplane.Router
 // retireSilentRoute retires the installation and records silence evidence
 // for the remote lease it used: the pair mark forces the next attempt onto
 // a different circuit, and once distinct circuits each went silent the
-// lease itself is excluded for the route's remaining validity.
+// lease itself is excluded for the route's remaining validity. When the
+// retired route was a 0-hop direct route (e.g., after a peer's silent WAN
+// handover), it also records a direct-failure cooldown so reply/retry
+// re-resolution falls back to a relayed lease immediately instead of
+// re-installing the dead direct session until transport PTO expiry.
 // +checklocksexclude:s.remoteMu
 func (s *StreamingTunnelSender) retireSilentRoute(receipt dataplane.RouterPreparedRouteReceipt) {
 	s.remoteMu.Lock()
 	defer s.remoteMu.Unlock()
 	if s.execution.RetireUnresponsiveRoute(receipt) {
+		if receipt.Direct {
+			s.recordDirectFailureLocked(receipt.Remote)
+		}
 		s.recordFailedRouteLocked(receipt, receipt.Expires)
 		s.recordFailedLeaseLocked(receipt)
 	}

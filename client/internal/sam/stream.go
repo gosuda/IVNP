@@ -5,10 +5,13 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/netip"
+	"strconv"
 	"time"
 
 	"gosuda.org/ivnp/interfaces/destination"
 	"gosuda.org/ivnp/internal/ingress"
+	"gosuda.org/ivnp/internal/netaddr"
 	"gosuda.org/ivnp/internal/relay"
 )
 
@@ -189,11 +192,12 @@ func (s *Server) handleStream(connection *serverConnection, cmd command) (bool, 
 			remoteHost, _, _ := net.SplitHostPort(connection.RemoteAddr().String())
 			host = remoteHost
 		}
-		address := net.JoinHostPort(host, cmd.values["PORT"])
-		parsed, parseErr := net.ResolveTCPAddr("tcp", address)
-		if parseErr != nil || parsed.Port == 0 || !s.config.AllowLoopbackForward || !parsed.IP.IsLoopback() {
+		port, portErr := strconv.ParseUint(cmd.values["PORT"], 10, 16)
+		ip, ipOK := netaddr.Parse(host)
+		if portErr != nil || port == 0 || !ipOK || !s.config.AllowLoopbackForward || !ip.IsLoopback() {
 			return true, connection.writeLine("STREAM STATUS RESULT=I2P_ERROR MESSAGE=FORWARD_DENIED")
 		}
+		targetAddr := netip.AddrPortFrom(ip, uint16(port)).String()
 		listener, listenErr := session.ensureListener()
 		if listenErr != nil {
 			return true, connection.writeLine("STREAM STATUS RESULT=I2P_ERROR")
@@ -216,7 +220,7 @@ func (s *Server) handleStream(connection *serverConnection, cmd command) (bool, 
 			if acceptErr != nil {
 				return true, acceptErr
 			}
-			local, dialErr := dialer.DialContext(session.ctx, "tcp", parsed.String())
+			local, dialErr := dialer.DialContext(session.ctx, "tcp", targetAddr)
 			if dialErr != nil {
 				_ = inbound.Close()
 				continue

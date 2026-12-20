@@ -29,7 +29,7 @@ func subscriptionURL(raw string) (*url.URL, error) {
 	}
 	if ascii.EqualFold(u.Scheme, "http") {
 		host := u.Hostname()
-		isI2PHost := ascii.IsASCII(host) && ascii.HasSuffixFold(host, ".i2p")
+		isI2PHost := len(host) > len(".i2p") && ascii.IsASCII(host) && ascii.HasSuffixFold(host, ".i2p")
 		isLocalHost := ascii.EqualFold(host, "localhost") || netaddr.IsLoopbackHost(host)
 		if isI2PHost || isLocalHost {
 			return u, nil

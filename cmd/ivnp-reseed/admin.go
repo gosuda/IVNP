@@ -538,7 +538,7 @@ func decodeAdminBase64(encoded string) ([]byte, error) {
 }
 
 func parseAdminRouterHash(raw string) (foundation.Hash, error) {
-	trimmed := strings.TrimSpace(raw)
+	trimmed := ascii.TrimSpace(raw)
 	if encoded, ok := ascii.CutSuffixFold(trimmed, ".b32.i2p"); ok {
 		if len(encoded) != 52 || !ascii.IsASCII(encoded) {
 			return foundation.Hash{}, errAdminInvalidB32Hash

@@ -27,9 +27,67 @@ type negativeReader struct{}
 
 func (negativeReader) Read([]byte) (int, error) { return -1, nil }
 
+type overReadReader struct {
+	captured []byte
+}
+
+func (o *overReadReader) Read(p []byte) (int, error) {
+	for i := range p {
+		p[i] = 'S'
+	}
+	o.captured = p
+	return len(p) + 1, nil
+}
+
 type emptyLoopReader struct{}
 
 func (emptyLoopReader) Read([]byte) (int, error) { return 0, nil }
+
+type capturingReader struct {
+	chunks   [][]byte
+	err      error
+	panicAt  int
+	scribble byte
+	seen     [][]byte
+	idx      int
+}
+
+func (c *capturingReader) Read(p []byte) (int, error) {
+	c.seen = append(c.seen, p[:cap(p)])
+	if c.panicAt > 0 && c.idx+1 == c.panicAt {
+		for i := range p {
+			p[i] = 'P'
+		}
+		panic("reader boom")
+	}
+	if c.idx >= len(c.chunks) {
+		if c.err != nil {
+			return 0, c.err
+		}
+		return 0, io.EOF
+	}
+	chunk := c.chunks[c.idx]
+	c.idx++
+	n := copy(p, chunk)
+	if c.scribble != 0 {
+		for i := n; i < len(p); i++ {
+			p[i] = c.scribble
+		}
+	}
+	if c.idx == len(c.chunks) && c.err != nil {
+		return n, c.err
+	}
+	return n, nil
+}
+
+func assertAllZero(t *testing.T, label string, b []byte) {
+	t.Helper()
+	for i, v := range b {
+		if v != 0 {
+			t.Fatalf("%s byte[%d] = %#x, want 0 (unwiped secret residue)", label, i, v)
+		}
+	}
+}
 
 func TestReadAllLimitsAndErrors(t *testing.T) {
 	t.Parallel()
@@ -90,6 +148,68 @@ func TestReadAllLimitsAndErrors(t *testing.T) {
 	}
 	if _, err := ReadAllClear(bytes.NewReader([]byte("secret-overflow")), 6, 4); !errors.Is(err, ErrLimitExceeded) {
 		t.Fatalf("ReadAllClear overflow = %v, want ErrLimitExceeded", err)
+	}
+}
+
+func TestReadAllClearZeroesBackingSlices(t *testing.T) {
+	t.Parallel()
+
+	// 1. Over-reporting reader rejected and wiped.
+	over := &overReadReader{}
+	if _, err := ReadAllClear(over, 16, 4); !errors.Is(err, io.ErrShortBuffer) {
+		t.Fatalf("over-read err = %v, want io.ErrShortBuffer", err)
+	}
+	assertAllZero(t, "overReadReader", over.captured)
+
+	// 2. Buffer growth wipes old backing slice and EOF wipes trailing scratch capacity.
+	grow := &capturingReader{
+		chunks:   [][]byte{[]byte("AAAA"), []byte("BBBB"), []byte("CC")},
+		scribble: 'Z',
+	}
+	got, err := ReadAllClear(grow, 32, 3)
+	if err != nil || string(got) != "AAAABBBBCC" {
+		t.Fatalf("ReadAllClear growth = (%q, %v)", got, err)
+	}
+	if len(grow.seen) < 2 {
+		t.Fatalf("expected buffer growth across reads, got %d reads", len(grow.seen))
+	}
+	// First backing slice was replaced on growth and must be completely zeroed.
+	assertAllZero(t, "grown-old-slice", grow.seen[0])
+	// Trailing capacity past len(got) must be zeroed despite scribble.
+	assertAllZero(t, "eof-trailing-cap", got[len(got):cap(got)])
+
+	// 3. Limit exceeded wipes all backing slices.
+	limitRec := &capturingReader{chunks: [][]byte{[]byte("1234"), []byte("56789")}}
+	if _, err := ReadAllClear(limitRec, 6, 3); !errors.Is(err, ErrLimitExceeded) {
+		t.Fatalf("ReadAllClear limit err = %v, want ErrLimitExceeded", err)
+	}
+	for i, s := range limitRec.seen {
+		assertAllZero(t, "limit-exceeded", s)
+		_ = i
+	}
+
+	// 4. Reader error wipes all backing slices.
+	sentinel := errors.New("read failed")
+	errRec := &capturingReader{chunks: [][]byte{[]byte("secret")}, err: sentinel}
+	if _, err := ReadAllClear(errRec, 32, 8); !errors.Is(err, sentinel) {
+		t.Fatalf("ReadAllClear reader err = %v, want %v", err, sentinel)
+	}
+	for _, s := range errRec.seen {
+		assertAllZero(t, "reader-error", s)
+	}
+
+	// 5. Panic inside r.Read still wipes backing slice before re-panicking.
+	panicRec := &capturingReader{panicAt: 1}
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("expected panic from panicReader")
+			}
+		}()
+		_, _ = ReadAllClear(panicRec, 32, 8)
+	}()
+	for _, s := range panicRec.seen {
+		assertAllZero(t, "reader-panic", s)
 	}
 }
 

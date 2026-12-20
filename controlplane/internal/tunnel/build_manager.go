@@ -640,6 +640,10 @@ func (m *BuildManager) ReleaseSensitive() {
 	retryCancel := m.retryCancel
 	m.retryCancel = nil
 	m.retryArmed = false
+	var cancels []func()
+	if retryCancel != nil {
+		cancels = append(cancels, retryCancel)
+	}
 	for attempt := range m.creators {
 		m.finishCreatorLocked(attempt)
 	}
@@ -649,24 +653,36 @@ func (m *BuildManager) ReleaseSensitive() {
 		if pending.replyTag != ([8]byte{}) {
 			m.replyKeys.RemoveGarlicReplyKey(pending.replyTag)
 		}
-		cancelBuildDeadline(pending.cancelDeadline)
+		if pending.cancelDeadline != nil {
+			cancels = append(cancels, pending.cancelDeadline)
+			pending.cancelDeadline = nil
+		}
 		releasePendingOutbound(pending)
 		delete(m.pending, id)
 	}
 	for id, recent := range m.recent {
 		m.finishRecentCreatorLocked(recent)
+		if cancel := takeRecentCancelDeadline(recent); cancel != nil {
+			cancels = append(cancels, cancel)
+		}
 		m.clearRecentCreatorBuild(recent)
 		delete(m.recent, id)
 	}
 	for id, pending := range m.pendingInbound {
-		cancelBuildDeadline(pending.cancelDeadline)
+		if pending.cancelDeadline != nil {
+			cancels = append(cancels, pending.cancelDeadline)
+			pending.cancelDeadline = nil
+		}
 		releasePendingInbound(pending)
 		delete(m.pendingInbound, id)
 	}
 	for id, pending := range m.pendingVariable {
 		clear(pending.keys)
 		clear(pending.positions)
-		cancelBuildDeadline(pending.cancelDeadline)
+		if pending.cancelDeadline != nil {
+			cancels = append(cancels, pending.cancelDeadline)
+			pending.cancelDeadline = nil
+		}
 		delete(m.pendingVariable, id)
 	}
 	clear(m.transit)
@@ -684,8 +700,65 @@ func (m *BuildManager) ReleaseSensitive() {
 	m.random = nil
 	m.mu.Unlock()
 	m.lifecycleMu.Unlock()
-	if retryCancel != nil {
-		retryCancel()
+	for _, cancel := range cancels {
+		cancel()
+	}
+}
+
+func takeRecentCancelDeadline(recent recentCreatorBuild) func() {
+	if pending := recent.outbound; pending != nil {
+		cancel := pending.cancelDeadline
+		pending.cancelDeadline = nil
+		return cancel
+	}
+	if pending := recent.inbound; pending != nil {
+		cancel := pending.cancelDeadline
+		pending.cancelDeadline = nil
+		return cancel
+	}
+	if pending := recent.variable; pending != nil {
+		cancel := pending.cancelDeadline
+		pending.cancelDeadline = nil
+		return cancel
+	}
+	return nil
+}
+
+func sameRecentCreatorBuild(a, b recentCreatorBuild) bool {
+	return a.replyID == b.replyID && a.outbound == b.outbound && a.inbound == b.inbound && a.variable == b.variable
+}
+
+func (m *BuildManager) installRecentCancelDeadline(recent recentCreatorBuild, cancel func()) {
+	if cancel == nil {
+		return
+	}
+	m.mu.Lock()
+	if m.released {
+		m.mu.Unlock()
+		cancel()
+		return
+	}
+	current, ok := m.recent[recent.replyID]
+	if !ok || !sameRecentCreatorBuild(current, recent) {
+		m.mu.Unlock()
+		cancel()
+		return
+	}
+	installed := false
+	switch {
+	case current.outbound != nil && current.outbound.cancelDeadline == nil:
+		current.outbound.cancelDeadline = cancel
+		installed = true
+	case current.inbound != nil && current.inbound.cancelDeadline == nil:
+		current.inbound.cancelDeadline = cancel
+		installed = true
+	case current.variable != nil && current.variable.cancelDeadline == nil:
+		current.variable.cancelDeadline = cancel
+		installed = true
+	}
+	m.mu.Unlock()
+	if !installed {
+		cancel()
 	}
 }
 
@@ -694,19 +767,16 @@ func (m *BuildManager) clearRecentCreatorBuild(recent recentCreatorBuild) {
 		if pending.replyTag != ([8]byte{}) {
 			m.replyKeys.RemoveGarlicReplyKey(pending.replyTag)
 		}
-		cancelBuildDeadline(pending.cancelDeadline)
 		releasePendingOutbound(pending)
 		return
 	}
 	if pending := recent.inbound; pending != nil {
-		cancelBuildDeadline(pending.cancelDeadline)
 		releasePendingInbound(pending)
 		return
 	}
 	if pending := recent.variable; pending != nil {
 		clearVariableBuildKeys(pending.keys)
 		clear(pending.positions)
-		cancelBuildDeadline(pending.cancelDeadline)
 	}
 }
 
@@ -2056,11 +2126,16 @@ func (m *BuildManager) expireUnderLifecycleLock(nowMillis uint64, fromTimer bool
 		expiredInbound  []expiredBuildSummary
 		expiredVariable []expiredBuildSummary
 		expiredRecent   []recentCreatorBuild
+		cancels         []func()
+		graceSchedules  []recentCreatorBuild
 	)
 	for id, recent := range m.recent {
 		if recent.deadline <= nowMillis {
 			delete(m.recent, id)
 			m.finishRecentCreatorLocked(recent)
+			if cancel := takeRecentCancelDeadline(recent); cancel != nil {
+				cancels = append(cancels, cancel)
+			}
 			expiredRecent = append(expiredRecent, recent)
 		}
 	}
@@ -2091,15 +2166,17 @@ func (m *BuildManager) expireUnderLifecycleLock(nowMillis uint64, fromTimer bool
 			}
 			graceDeadline := saturatingDeadline(pending.deadline, buildReplyGracePeriod)
 			pending.deadline = graceDeadline
-			cancelBuildDeadline(pending.cancelDeadline)
-			pending.cancelDeadline = nil
+			if pending.cancelDeadline != nil {
+				cancels = append(cancels, pending.cancelDeadline)
+				pending.cancelDeadline = nil
+			}
 			recent := recentCreatorBuild{replyID: id, deadline: graceDeadline, outbound: pending}
 			if graceDeadline <= nowMillis {
 				m.finishRecentCreatorLocked(recent)
 				expiredRecent = append(expiredRecent, recent)
 			} else {
 				if m.schedule != nil {
-					pending.cancelDeadline = m.scheduleBuildDeadline(nowMillis, graceDeadline)
+					graceSchedules = append(graceSchedules, recent)
 				}
 				m.recent[id] = recent
 			}
@@ -2118,15 +2195,17 @@ func (m *BuildManager) expireUnderLifecycleLock(nowMillis uint64, fromTimer bool
 			}
 			graceDeadline := saturatingDeadline(pending.deadline, buildReplyGracePeriod)
 			pending.deadline = graceDeadline
-			cancelBuildDeadline(pending.cancelDeadline)
-			pending.cancelDeadline = nil
+			if pending.cancelDeadline != nil {
+				cancels = append(cancels, pending.cancelDeadline)
+				pending.cancelDeadline = nil
+			}
 			recent := recentCreatorBuild{replyID: id, deadline: graceDeadline, inbound: pending}
 			if graceDeadline <= nowMillis {
 				m.finishRecentCreatorLocked(recent)
 				expiredRecent = append(expiredRecent, recent)
 			} else {
 				if m.schedule != nil {
-					pending.cancelDeadline = m.scheduleBuildDeadline(nowMillis, graceDeadline)
+					graceSchedules = append(graceSchedules, recent)
 				}
 				m.recent[id] = recent
 			}
@@ -2145,15 +2224,17 @@ func (m *BuildManager) expireUnderLifecycleLock(nowMillis uint64, fromTimer bool
 			}
 			graceDeadline := saturatingDeadline(pending.deadline, buildReplyGracePeriod)
 			pending.deadline = graceDeadline
-			cancelBuildDeadline(pending.cancelDeadline)
-			pending.cancelDeadline = nil
+			if pending.cancelDeadline != nil {
+				cancels = append(cancels, pending.cancelDeadline)
+				pending.cancelDeadline = nil
+			}
 			recent := recentCreatorBuild{replyID: id, deadline: graceDeadline, variable: pending}
 			if graceDeadline <= nowMillis {
 				m.finishRecentCreatorLocked(recent)
 				expiredRecent = append(expiredRecent, recent)
 			} else {
 				if m.schedule != nil {
-					pending.cancelDeadline = m.scheduleBuildDeadline(nowMillis, graceDeadline)
+					graceSchedules = append(graceSchedules, recent)
 				}
 				m.recent[id] = recent
 			}
@@ -2163,6 +2244,14 @@ func (m *BuildManager) expireUnderLifecycleLock(nowMillis uint64, fromTimer bool
 	m.sweepTransitLocked(nowMillis)
 	m.resyncSharedDeadlineLocked(nowMillis)
 	m.mu.Unlock()
+
+	for _, cancel := range cancels {
+		cancel()
+	}
+	for _, recent := range graceSchedules {
+		cancel := m.schedule(customDeadlineDelay(nowMillis, recent.deadline), m.deadlineFire)
+		m.installRecentCancelDeadline(recent, cancel)
+	}
 
 	return m.finishExpiredBuilds(expiredOutbound, expiredInbound, expiredVariable, expiredRecent, nowMillis)
 }
@@ -2660,12 +2749,30 @@ func (m *BuildManager) armOutboundDeadline(replyID uint32, sentAt uint64) {
 	now := m.now()
 	m.mu.Lock()
 	pending := m.pending[replyID]
-	if pending != nil {
-		pending.sentAt.Store(sentAt)
-		pending.deadline = min(pending.build.ExpiresAt, saturatingDeadline(now, buildRequestTimeout()))
-		pending.cancelDeadline = m.scheduleBuildDeadline(now, pending.deadline)
+	if pending == nil || m.released {
+		m.mu.Unlock()
+		return
+	}
+	pending.sentAt.Store(sentAt)
+	pending.deadline = min(pending.build.ExpiresAt, saturatingDeadline(now, buildRequestTimeout()))
+	if m.schedule == nil {
+		m.armSharedDeadlineLocked(now, pending.deadline)
+		m.mu.Unlock()
+		return
+	}
+	deadline := pending.deadline
+	schedule := m.schedule
+	fire := m.deadlineFire
+	m.mu.Unlock()
+	cancel := schedule(customDeadlineDelay(now, deadline), fire)
+	m.mu.Lock()
+	if !m.released && m.pending[replyID] == pending && pending.cancelDeadline == nil {
+		pending.cancelDeadline = cancel
+		m.mu.Unlock()
+		return
 	}
 	m.mu.Unlock()
+	cancelBuildDeadline(cancel)
 }
 
 // +checklocksexclude:m.mu
@@ -2673,12 +2780,30 @@ func (m *BuildManager) armInboundDeadline(replyID uint32, sentAt uint64) {
 	now := m.now()
 	m.mu.Lock()
 	pending := m.pendingInbound[replyID]
-	if pending != nil {
-		pending.sentAt.Store(sentAt)
-		pending.deadline = min(pending.build.ExpiresAt, saturatingDeadline(now, buildRequestTimeout()))
-		pending.cancelDeadline = m.scheduleBuildDeadline(now, pending.deadline)
+	if pending == nil || m.released {
+		m.mu.Unlock()
+		return
+	}
+	pending.sentAt.Store(sentAt)
+	pending.deadline = min(pending.build.ExpiresAt, saturatingDeadline(now, buildRequestTimeout()))
+	if m.schedule == nil {
+		m.armSharedDeadlineLocked(now, pending.deadline)
+		m.mu.Unlock()
+		return
+	}
+	deadline := pending.deadline
+	schedule := m.schedule
+	fire := m.deadlineFire
+	m.mu.Unlock()
+	cancel := schedule(customDeadlineDelay(now, deadline), fire)
+	m.mu.Lock()
+	if !m.released && m.pendingInbound[replyID] == pending && pending.cancelDeadline == nil {
+		pending.cancelDeadline = cancel
+		m.mu.Unlock()
+		return
 	}
 	m.mu.Unlock()
+	cancelBuildDeadline(cancel)
 }
 
 const maxSharedDeadlineDelayMillis = uint64(math.MaxInt64 / int64(time.Millisecond))
@@ -2694,9 +2819,27 @@ func sharedDeadlineDelay(nowMillis, deadline uint64) time.Duration {
 	return time.Duration(diff) * time.Millisecond
 }
 
+func customDeadlineDelay(nowMillis, deadline uint64) time.Duration {
+	if deadline <= nowMillis {
+		return 0
+	}
+	diff := deadline - nowMillis
+	if diff > maxSharedDeadlineDelayMillis {
+		return time.Duration(maxSharedDeadlineDelayMillis) * time.Millisecond
+	}
+	return time.Duration(diff) * time.Millisecond
+}
+
+// +checklocksexclude:m.lifecycleMu
+// +checklocksexclude:m.mu
 func (m *BuildManager) handleDeadlineTimer() {
-	m.lifecycleMu.RLock()
-	defer m.lifecycleMu.RUnlock()
+	// TryRLock avoids a 3-way RWMutex deadlock with ReleaseSensitive when a
+	// custom BuildScheduleFunc holds a lock while invoking callbacks; if
+	// TryRLock fails, ReleaseSensitive is already tearing down the manager.
+	if !m.lifecycleMu.TryRLock() {
+		return
+	}
+	defer m.lifecycleMu.RUnlock() // +checklocksignore
 	m.mu.Lock()
 	released := m.released
 	m.mu.Unlock()
@@ -2704,20 +2847,18 @@ func (m *BuildManager) handleDeadlineTimer() {
 		return
 	}
 	firedGen := m.deadlineActiveGen.Load()
-	m.expireUnderLifecycleLock(m.now(), true, firedGen)
+	m.expireUnderLifecycleLock(m.now(), true, firedGen) // +checklocksignore
 }
 
-// +checklocks:m.mu
+// +checklocksexclude:m.mu
 func (m *BuildManager) scheduleBuildDeadline(now, deadline uint64) func() {
 	if m.schedule == nil {
+		m.mu.Lock()
 		m.armSharedDeadlineLocked(now, deadline)
+		m.mu.Unlock()
 		return nil
 	}
-	delay := time.Duration(0)
-	if deadline > now {
-		delay = time.Duration(deadline-now) * time.Millisecond
-	}
-	return m.schedule(delay, m.deadlineFire)
+	return m.schedule(customDeadlineDelay(now, deadline), m.deadlineFire)
 }
 
 // +checklocks:m.mu
@@ -2860,8 +3001,12 @@ func (m *BuildManager) scheduleBuildRetry() {
 // +checklocksexclude:m.lifecycleMu
 // +checklocksexclude:m.mu
 func (m *BuildManager) handleRetryTimer() {
-	m.lifecycleMu.RLock()
-	defer m.lifecycleMu.RUnlock()
+	// TryRLock avoids a 3-way RWMutex deadlock with ReleaseSensitive when a
+	// custom BuildScheduleFunc holds a lock while invoking callbacks.
+	if !m.lifecycleMu.TryRLock() {
+		return
+	}
+	defer m.lifecycleMu.RUnlock() // +checklocksignore
 	m.mu.Lock()
 	if m.released {
 		m.retryArmed = false

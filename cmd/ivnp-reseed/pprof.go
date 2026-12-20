@@ -6,8 +6,10 @@ import (
 	"net"
 	"net/http"
 	"net/http/pprof"
-	"net/netip"
 	"time"
+
+	"gosuda.org/ivnp/internal/ascii"
+	"gosuda.org/ivnp/internal/netaddr"
 )
 
 var errPprofNotLoopback = errors.New("-pprof must bind a loopback address such as 127.0.0.1:6060, [::1]:6060, or localhost:6060")
@@ -19,14 +21,10 @@ func validatePprofAddr(addr string) error {
 	if err != nil {
 		return fmt.Errorf("%w: %v", errPprofNotLoopback, err)
 	}
-	if host == "localhost" {
+	if ascii.EqualFold(host, "localhost") || netaddr.IsLoopbackHost(host) {
 		return nil
 	}
-	ip, err := netip.ParseAddr(host)
-	if err != nil || !ip.IsLoopback() {
-		return errPprofNotLoopback
-	}
-	return nil
+	return errPprofNotLoopback
 }
 
 // newPprofServer serves the profiling endpoints except /debug/pprof/cmdline,

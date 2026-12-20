@@ -3433,13 +3433,7 @@ func (d *Controller) UpdateAdvertisedAddrs(ctx context.Context, addrs []dataplan
 }
 
 func isAdvertisableHostIP(ip netip.Addr) bool {
-	if !ip.IsValid() || ip.Is4In6() || ip.Zone() != "" {
-		return false
-	}
-	if ip.IsUnspecified() || ip.IsMulticast() {
-		return false
-	}
-	return !ip.IsLinkLocalUnicast() && !ip.IsLinkLocalMulticast()
+	return ip.IsValid() && !ip.Is4In6() && netaddr.IsDialableUnicast(ip)
 }
 
 func isPublicAdvertisedAddr(ip netip.Addr) bool {

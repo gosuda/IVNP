@@ -5,6 +5,8 @@ import (
 	"strconv"
 	"strings"
 	"unicode/utf8"
+
+	"gosuda.org/ivnp/internal/ascii"
 )
 
 var (
@@ -25,21 +27,27 @@ func parseCommand(line string, maxValues int) (command, error) {
 	if err != nil || len(tokens) == 0 || maxValues < 1 || len(tokens)-2 > maxValues {
 		return command{}, ErrProtocol
 	}
+	if !ascii.IsASCII(tokens[0]) {
+		return command{}, ErrProtocol
+	}
 	cmd := command{verb: strings.ToUpper(tokens[0])}
 	if len(tokens) < 2 {
 		return cmd, nil
 	}
-	cmd.subverb, cmd.argument = strings.ToUpper(tokens[1]), tokens[1]
+	cmd.argument = tokens[1]
+	if ascii.IsASCII(tokens[1]) {
+		cmd.subverb = strings.ToUpper(tokens[1])
+	}
 	if len(tokens) == 2 {
 		return cmd, nil
 	}
 	cmd.values = make(map[string]string, len(tokens)-2)
 	for _, token := range tokens[2:] {
 		key, value, ok := strings.Cut(token, "=")
-		key = strings.ToUpper(key)
-		if !ok || key == "" {
+		if !ok || key == "" || !ascii.IsASCII(key) {
 			return command{}, ErrProtocol
 		}
+		key = strings.ToUpper(key)
 		if _, exists := cmd.values[key]; exists {
 			return command{}, ErrProtocol
 		}
@@ -131,7 +139,11 @@ func boolValue(values map[string]string, key string) (bool, error) {
 	if !ok {
 		return false, nil
 	}
-	switch strings.ToLower(value) {
+	lower, asciiOK := ascii.LowerStrict(value)
+	if !asciiOK {
+		return false, ErrProtocol
+	}
+	switch lower {
 	case "true", "1", "yes":
 		return true, nil
 	case "false", "0", "no":

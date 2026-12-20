@@ -23,6 +23,7 @@ import (
 	"gosuda.org/ivnp/controlplane"
 	"gosuda.org/ivnp/dataplane"
 	"gosuda.org/ivnp/foundation"
+	"gosuda.org/ivnp/internal/bounds"
 	"gosuda.org/ivnp/node"
 	"gosuda.org/ivnp/state"
 )
@@ -177,8 +178,13 @@ func loadVerifiedSeedDir(seedDir string, netID uint8) (map[foundation.Hash]PeerR
 		if statErr != nil || info.Size() <= 0 || info.Size() > maxDedicatedSeedFileBytes {
 			continue
 		}
-		raw, readErr := os.ReadFile(filepath.Join(dir, entry.Name()))
-		if readErr != nil {
+		file, openErr := os.Open(filepath.Join(dir, entry.Name()))
+		if openErr != nil {
+			continue
+		}
+		raw, readErr := bounds.ReadAll(file, maxDedicatedSeedFileBytes, info.Size())
+		_ = file.Close()
+		if readErr != nil || len(raw) == 0 {
 			continue
 		}
 		rec, _, parseErr := parseAndVerifyRouterInfoForNet(raw, netID)

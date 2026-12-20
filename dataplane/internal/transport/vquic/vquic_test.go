@@ -387,7 +387,7 @@ func TestVQUICProbeClientInitialAndFallbackAntiAmplification(t *testing.T) {
 		case n := <-replies:
 			totalOut += n
 		case <-quiet.C:
-			if totalOut > 600 {
+			if totalOut == 0 || totalOut > 600 {
 				t.Fatalf("UDP fallback emitted %d bytes for 200B inbound, want 1..600 (3x anti-amplification)", totalOut)
 			}
 			return

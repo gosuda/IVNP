@@ -14,6 +14,7 @@ func TestTargetAddressAndBytesParity(t *testing.T) {
 	mixed := "AbCd" + strings.Repeat("2", 48) + ".b32.I2P"
 	kelvin := strings.Repeat("a", 51) + "\u212a.b32.i2p"
 	longS := strings.Repeat("a", 51) + "\u017f.b32.i2p"
+	nbsp := "\u00a0" + lower + "\u00a0"
 
 	for _, tc := range []struct {
 		name   string
@@ -25,6 +26,7 @@ func TestTargetAddressAndBytesParity(t *testing.T) {
 		{"mixed", mixed, true},
 		{"kelvin", kelvin, false},
 		{"long_s", longS, false},
+		{"nbsp", nbsp, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			gotStr, errStr := targetAddress(tc.host, 80)
@@ -58,6 +60,16 @@ func TestSameHTTPOriginAndRouterHashRejectUnicodeFolding(t *testing.T) {
 	}
 	if validClearnetHost("example.\u212a") {
 		t.Fatal("validClearnetHost accepted Kelvin sign U+212A")
+	}
+	for _, bad := range []string{"fe80::1%eth0", "::1%foo/bar", "::ffff:127.0.0.1%eth0"} {
+		if validClearnetHost(bad) {
+			t.Fatalf("validClearnetHost(%q) = true, want false (zoned IPv6)", bad)
+		}
+	}
+	for _, good := range []string{"1.2.3.4", "2001:db8::1", "example.com"} {
+		if !validClearnetHost(good) {
+			t.Fatalf("validClearnetHost(%q) = false, want true", good)
+		}
 	}
 	for _, bad := range []string{
 		strings.Repeat("a", 51) + "\u017f.b32.i2p",

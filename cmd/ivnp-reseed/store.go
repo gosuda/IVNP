@@ -900,7 +900,7 @@ func extractRouterAddresses(info foundation.NetworkDatabaseRouterInfo) routerCon
 		}
 		rawIP, port := parseAddressEndpoint(address)
 		ip, ok := netaddr.Normalize(rawIP)
-		if !ok || ip.IsLoopback() || ip.IsUnspecified() || ip.IsLinkLocalUnicast() {
+		if !ok || !netaddr.IsDialableUnicast(ip) || ip.IsLoopback() {
 			continue
 		}
 		if ip.Is4() {

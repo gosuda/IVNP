@@ -27,9 +27,12 @@ func dialAddressPolicyFor(requirePublic bool) dialAddressPolicy {
 }
 
 // allows reports whether ip, parsed from an IP literal, may be dialed.
+// Even dialAnyAddress enforces netaddr.IsDialableUnicast as an unconditional
+// SSRF floor against link-local/IMDS, unspecified, multicast, broadcast,
+// 0.0.0.0/8, and IPv4-embedding IPv6 aliases.
 func (p dialAddressPolicy) allows(ip netip.Addr) bool {
 	norm, ok := netaddr.Normalize(ip)
-	if !ok {
+	if !ok || !netaddr.IsDialableUnicast(norm) {
 		return false
 	}
 	return p != dialPublicAddresses || netaddr.IsPublicUnicast(norm)

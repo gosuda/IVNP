@@ -234,4 +234,34 @@ func TestSameOriginRejectsUnicodeCaseFoldingAndOversizedDescription(t *testing.T
 			t.Fatalf("SOAP oversized status=%d err = %v, want exceeds 1 MiB", status, callErr)
 		}
 	}
+
+	deepXML := strings.Repeat("<a>", maxSOAPDepth+2) + "<UPnPError><errorCode>402</errorCode></UPnPError>" + strings.Repeat("</a>", maxSOAPDepth+2)
+	manyXML := "<r>" + strings.Repeat("<e/>", maxSOAPElements+1) + "<UPnPError><errorCode>402</errorCode></UPnPError></r>"
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"deep_xml", deepXML},
+		{"many_elements", manyXML},
+	} {
+		for _, status := range []int{http.StatusOK, http.StatusInternalServerError} {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(status)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			ctl, _ := url.Parse(srv.URL)
+			client := &Client{HTTPClient: srv.Client()}
+			_, callErr := client.ExternalAddress(context.Background(), Gateway{ControlURL: ctl, ServiceType: "urn:schemas-upnp-org:service:WANIPConnection:1"})
+			srv.Close()
+			if status == http.StatusOK {
+				if callErr == nil || !strings.Contains(callErr.Error(), "exceeds nesting or element limit") {
+					t.Fatalf("SOAP %s status=200 err = %v, want exceeds nesting or element limit", tc.name, callErr)
+				}
+			} else {
+				if callErr == nil || errors.Is(callErr, ErrSOAPFault) || !strings.Contains(callErr.Error(), "returned HTTP 500") {
+					t.Fatalf("SOAP %s status=500 err = %v, want HTTP 500 fallback without ErrSOAPFault", tc.name, callErr)
+				}
+			}
+		}
+	}
 }

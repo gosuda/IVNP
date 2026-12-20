@@ -6,6 +6,7 @@ import (
 	"crypto/ecdh"
 	"crypto/sha256"
 	"errors"
+	"math"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -2197,4 +2198,142 @@ func TestBuildManagerHandleDeadlineTimerSkipsClockAfterRelease(t *testing.T) {
 	if got := clockCalls.Load(); got != before {
 		t.Fatalf("handleDeadlineTimer called Now() %d times after ReleaseSensitive", got-before)
 	}
+}
+
+func TestBuildManagerLockingCustomSchedulerDeadlockFreeAndClampedDelay(t *testing.T) {
+	if got := customDeadlineDelay(1, math.MaxUint64); got != time.Duration(maxSharedDeadlineDelayMillis)*time.Millisecond || got <= 0 {
+		t.Fatalf("customDeadlineDelay(1, MaxUint64) = %v, want clamped positive duration", got)
+	}
+	if got := customDeadlineDelay(100, 50); got != 0 {
+		t.Fatalf("customDeadlineDelay(100, 50) = %v, want 0", got)
+	}
+
+	t.Run("joining_cancel_vs_release", func(t *testing.T) {
+		var (
+			entryMu   sync.Mutex
+			callback  func()
+			inNow     = make(chan struct{}, 1)
+			releaseGo = make(chan struct{})
+			cbDone    = make(chan struct{})
+		)
+		manager, err := NewBuildManager(BuildManagerConfig{
+			Runtime:   dataplane.TunnelNewRuntime(dataplane.TunnelRuntimeConfig{}),
+			Sender:    buildDiscardSender{},
+			ReplyKeys: newBuildReplyRegistry(),
+			Now: func() uint64 {
+				select {
+				case inNow <- struct{}{}:
+				default:
+				}
+				<-releaseGo
+				return 500
+			},
+			Schedule: func(_ time.Duration, cb func()) func() {
+				entryMu.Lock()
+				callback = cb
+				entryMu.Unlock()
+				return func() {
+					// Joining cancel: blocks until an in-flight callback releases entryMu.
+					entryMu.Lock()
+					entryMu.Unlock()
+				}
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		manager.mu.Lock()
+		manager.pending[1] = &pendingOutboundBuild{replyID: 1, deadline: 10_000}
+		manager.mu.Unlock()
+		cancel := manager.scheduleBuildDeadline(100, 10_000)
+		manager.mu.Lock()
+		manager.pending[1].cancelDeadline = cancel
+		manager.mu.Unlock()
+
+		// Fire callback while holding entryMu.
+		go func() {
+			defer close(cbDone)
+			entryMu.Lock()
+			cb := callback
+			if cb != nil {
+				cb()
+			}
+			entryMu.Unlock()
+		}()
+		<-inNow
+
+		// ReleaseSensitive acquires lifecycleMu.Lock + mu.Lock, then unlocks BOTH
+		// before invoking cancel (which joins entryMu). Unblocking releaseGo lets
+		// the callback finish without AB-BA or 3-way RWMutex deadlock.
+		released := make(chan struct{})
+		go func() {
+			defer close(released)
+			manager.ReleaseSensitive()
+		}()
+		close(releaseGo)
+		<-cbDone
+		<-released
+	})
+
+	t.Run("concurrent_schedule_expire_release", func(t *testing.T) {
+		var (
+			schedMu   sync.Mutex
+			callbacks []func()
+			now       atomic.Uint64
+		)
+		now.Store(1_000)
+		manager, err := NewBuildManager(BuildManagerConfig{
+			Runtime:   dataplane.TunnelNewRuntime(dataplane.TunnelRuntimeConfig{}),
+			Sender:    buildDiscardSender{},
+			ReplyKeys: newBuildReplyRegistry(),
+			Now:       func() uint64 { return now.Load() },
+			Schedule: func(_ time.Duration, cb func()) func() {
+				schedMu.Lock()
+				idx := len(callbacks)
+				callbacks = append(callbacks, cb)
+				schedMu.Unlock()
+				return func() {
+					schedMu.Lock()
+					callbacks[idx] = nil
+					schedMu.Unlock()
+				}
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		hopPrivate, err := ecdh.X25519().GenerateKey(&buildCounterReader{state: 41})
+		if err != nil {
+			t.Fatal(err)
+		}
+		hop := ShortBuildHop{Router: foundation.Hash{31}, ReceiveTunnelID: 901}
+		copy(hop.StaticKey[:], hopPrivate.PublicKey().Bytes())
+
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 32 {
+				schedMu.Lock()
+				snapshot := slices.Clone(callbacks)
+				schedMu.Unlock()
+				for _, cb := range snapshot {
+					if cb != nil {
+						cb()
+					}
+				}
+			}
+		}()
+		for i := range 16 {
+			_, _ = manager.StartOutbound(t.Context(), OutboundBuild{
+				CircuitID: uint32(4100 + i), Hops: []ShortBuildHop{hop},
+				ReplyRouter: foundation.Hash{32}, ReplyTunnelID: 666, ExpiresAt: now.Load() + 10_000,
+			})
+			now.Add(15_000)
+			manager.Expire(now.Load())
+		}
+		manager.ReleaseSensitive()
+		wg.Wait()
+	})
 }

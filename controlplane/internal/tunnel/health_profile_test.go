@@ -373,7 +373,6 @@ func TestHealthCloseCancelsAndJoinsActiveProbe(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(builder.ReleaseSensitive)
 	defer builder.ReleaseSensitive()
 	rotator, err := NewRotator(RotatorConfig{Pool: pool, Runtime: runtime, Builder: builder, Source: &rotationSource{err: errRotationSource}, Now: func() uint64 { return now }, Target: 1})
 	if err != nil {
@@ -602,7 +601,6 @@ func TestHealthExpireProcessesAllFailedProbesAndJoinsErrors(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(builder.ReleaseSensitive)
 	defer builder.ReleaseSensitive()
 	rotator, err := NewRotator(RotatorConfig{Pool: pool, Runtime: runtime, Builder: builder, Source: &rotationSource{err: errRotationSource}, Now: func() uint64 { return now }, Target: 2})
 	if err != nil {
@@ -798,7 +796,6 @@ func TestHealthPairActiveAllowsUnidirectionalActivity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(builder.ReleaseSensitive)
 	defer builder.ReleaseSensitive()
 	rotator, err := NewRotator(RotatorConfig{Pool: pool, Runtime: runtime, Builder: builder, Source: &rotationSource{err: errRotationSource}, Now: func() uint64 { return now }, Target: 1})
 	if err != nil {
