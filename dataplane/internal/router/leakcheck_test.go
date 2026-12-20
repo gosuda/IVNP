@@ -602,7 +602,7 @@ func TestLeakCheckVQUICCrossedDialMigrationZeroLeaks(t *testing.T) {
 	mgr.ctx = ctx
 	mgr.bindings = TransportBindings{LocalInfo: staticLocalInfo{hash: localHash}, Clock: transportTestClock{now: now}}
 	mgr.mu.Unlock()
-	mgr.runtimeState.Store(&vquicRuntimeState{egressRing: ring})
+	mgr.runtimeState.Store(&vquicRuntimeState{egressRings: []*vquicEgressRing{ring}})
 
 	displaced := mgr.newSession(peer, false, [dataplanevquic.ConnIDLen]byte{11}, [dataplanevquic.ConnIDLen]byte{12}, remote, nil, nil, 1, 0, now)
 	if !mgr.installSession(ctx, displaced) {

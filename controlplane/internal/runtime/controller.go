@@ -1832,7 +1832,13 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 			FallbackPriority: vquicFallbackPriority,
 		}
 	}
+	controlLimits := dataplane.RouterDefaultControlQueueLimits()
+	controlLimits.Workers = 1
+	if !parallelism.Deterministic() {
+		controlLimits.Workers = min(4, parallelism.CPUs())
+	}
 	runtime, err := router.New(router.Config{
+		ControlQueue:            controlLimits,
 		NTCP2:                   ntcp2Endpoint(cfg.NTCP2),
 		NTCP2Route:              ntcp2Route,
 		SSU2:                    ssu2Endpoint(cfg.SSU2, cfg.Network),
@@ -4434,15 +4440,7 @@ func randomNonZeroID() uint32 {
 }
 
 func randomMessageID() (uint32, error) {
-	var raw [4]byte
-	for {
-		if _, err := cryptorand.Read(raw[:]); err != nil {
-			return 0, err
-		}
-		if id := binary.BigEndian.Uint32(raw[:]); id != 0 {
-			return id, nil
-		}
-	}
+	return dataplane.RouterRandomMessageID()
 }
 
 func destinationPrivate(destination *foundation.LocalDestination) ([]byte, error) {

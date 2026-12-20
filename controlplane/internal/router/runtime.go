@@ -433,8 +433,18 @@ func New(cfg Config, deps Dependencies) (*Router, error) {
 		}
 	}
 	limits := cfg.ControlQueue
-	if limits == (dataplane.RouterControlQueueLimits{}) {
-		limits = dataplane.RouterDefaultControlQueueLimits()
+	defaults := dataplane.RouterDefaultControlQueueLimits()
+	if limits.Items == 0 {
+		limits.Items = defaults.Items
+	}
+	if limits.Bytes == 0 {
+		limits.Bytes = defaults.Bytes
+	}
+	if limits.SourceItems == 0 {
+		limits.SourceItems = defaults.SourceItems
+	}
+	if limits.SourceBytes == 0 {
+		limits.SourceBytes = defaults.SourceBytes
 	}
 	control, err := NewControlDispatcher(deps.Database, controlSinks, ControlDispatcherConfig{QueueLimits: limits, HandlerTimeout: cfg.ControlHandlerTimeout})
 	if err != nil {

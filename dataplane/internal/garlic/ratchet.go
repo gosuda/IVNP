@@ -31,8 +31,9 @@ var (
 	ErrRatchetReplay          = dataplanegarlicecies.ErrRatchetReplay
 	ErrRatchetReplayFull      = dataplanegarlicecies.ErrRatchetReplayFull
 	ErrRatchetExpired         = dataplanegarlicecies.ErrRatchetExpired
-	ErrRatchetNoSession       = dataplanegarlicecies.ErrRatchetNoSession
-	RatchetEncryptBufferSizes = dataplanegarlicecies.RatchetEncryptBufferSizes
+	ErrRatchetNoSession        = dataplanegarlicecies.ErrRatchetNoSession
+	RatchetEncryptBufferSizes  = dataplanegarlicecies.RatchetEncryptBufferSizes
+	RatchetExistingBufferSizes = dataplanegarlicecies.RatchetExistingBufferSizes
 )
 
 const ratchetTagShardCount = 64
@@ -230,16 +231,63 @@ func (m *RatchetManager) peerShardLocked(peer foundation.Hash) (int, *dataplaneg
 // HasTag reports whether the leading 8-byte session tag of packet is currently
 // indexed by any shard of this RatchetManager.
 func (m *RatchetManager) HasTag(packet []byte) bool {
-	if m == nil || len(packet) < 8 {
-		return false
+	_, ok := m.LookupTaggedShard(packet)
+	return ok
+}
+
+// LookupTaggedShard looks up the owning shard index for packet's leading 8-byte
+// session tag, releasing tagShards[j].mu before returning to preserve the
+// routeMu -> shards[i].mu -> tagShards[j].mu lock hierarchy.
+func (m *RatchetManager) LookupTaggedShard(packet []byte) (int, bool) {
+	if m == nil || m.closed.Load() || len(m.shards) == 0 || len(packet) < 8 {
+		return 0, false
 	}
 	var tag dataplanegarlicecies.SessionTag
 	copy(tag[:], packet[:8])
 	bucket := &m.tagShards[tag[0]&(ratchetTagShardCount-1)]
 	bucket.mu.RLock()
-	_, indexed := bucket.routes[tag]
+	owner, indexed := bucket.routes[tag]
 	bucket.mu.RUnlock()
-	return indexed
+	if !indexed || owner < 0 || owner >= len(m.shards) {
+		return 0, false
+	}
+	return owner, true
+}
+
+// TryReceiveTaggedOnShard authenticates packet strictly as a tagged message
+// (ExistingSession or NSR reply) on shardIdx without falling through to
+// NewSession decryption.
+func (m *RatchetManager) TryReceiveTaggedOnShard(shardIdx int, dst, packet []byte, now uint64) (RatchetResult, bool, error) {
+	if m == nil || m.closed.Load() || shardIdx < 0 || shardIdx >= len(m.shards) {
+		return RatchetResult{}, false, ErrRatchetClosed
+	}
+	return m.shards[shardIdx].TryReceiveTagged(dst, packet, now)
+}
+
+// HasActiveSession reports whether peer currently has a live, non-terminated
+// ratchet session on any shard.
+func (m *RatchetManager) HasActiveSession(peer foundation.Hash, now uint64) bool {
+	if m == nil || m.closed.Load() || len(m.shards) == 0 {
+		return false
+	}
+	primary := m.naturalShardIndex(peer)
+	if m.shards[primary].HasActiveSession(peer, now) {
+		return true
+	}
+	if len(m.shards) == 1 {
+		return false
+	}
+	m.routeMu.RLock()
+	defer m.routeMu.RUnlock()
+	if m.closed.Load() {
+		return false
+	}
+	for index, shard := range m.shards {
+		if index != primary && shard.HasActiveSession(peer, now) {
+			return true
+		}
+	}
+	return false
 }
 
 // +checklocksexclude:m.routeMu
@@ -394,11 +442,25 @@ func (m *RatchetManager) EncryptUnboundWithScratch(dst, plain, remoteStatic []by
 }
 
 func (m *RatchetManager) TryEncryptExisting(dst, plain []byte, peer foundation.Hash, payload []byte, now uint64) ([]byte, error) {
+	return m.tryEncryptExisting(dst, plain, peer, payload, now, false)
+}
+
+func (m *RatchetManager) TryEncryptExistingDisjoint(dst, plain []byte, peer foundation.Hash, payload []byte, now uint64) ([]byte, error) {
+	return m.tryEncryptExisting(dst, plain, peer, payload, now, true)
+}
+
+func (m *RatchetManager) tryEncryptExisting(dst, plain []byte, peer foundation.Hash, payload []byte, now uint64, disjoint bool) ([]byte, error) {
 	if m == nil || m.closed.Load() || len(m.shards) == 0 {
 		return nil, ErrRatchetClosed
 	}
+	encrypt := func(shard *dataplanegarlicecies.RatchetManager) ([]byte, error) {
+		if disjoint {
+			return shard.TryEncryptExistingDisjoint(dst, plain, peer, payload, now)
+		}
+		return shard.TryEncryptExisting(dst, plain, peer, payload, now)
+	}
 	primary := m.naturalShardIndex(peer)
-	packet, err := m.shards[primary].TryEncryptExisting(dst, plain, peer, payload, now)
+	packet, err := encrypt(m.shards[primary])
 	if !errors.Is(err, ErrRatchetNoSession) || len(m.shards) == 1 {
 		return packet, err
 	}
@@ -408,7 +470,7 @@ func (m *RatchetManager) TryEncryptExisting(dst, plain []byte, peer foundation.H
 		return nil, ErrRatchetClosed
 	}
 	if index, ok := m.locatePeerLocked(peer); ok {
-		return m.shards[index].TryEncryptExisting(dst, plain, peer, payload, now)
+		return encrypt(m.shards[index])
 	}
 	return nil, err
 }

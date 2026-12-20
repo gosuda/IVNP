@@ -2,7 +2,6 @@ package router
 
 import (
 	"context"
-	"crypto/rand"
 	"encoding/binary"
 	"errors"
 	"log/slog"
@@ -392,14 +391,21 @@ func (s *PreparedRouteSender) encryptAndFrameRatchetDelivery(
 		newSessionTooLarge = szErr != nil || nsPacketLen > maxGarlicCiphertext
 	}
 	requireExistingSession := (hasLS2 && !bundleInPayload && !bundleInPrefix) || newSessionTooLarge
-	sizeLen := prefixLen + payloadLen
-	sizeKeyType := uint16(route.KeyType)
-	if requireExistingSession {
-		sizeLen = payloadLen
-		sizeKeyType = uint16(foundation.CryptoX25519)
-		bundleInPrefix = false
+	hasExisting := s.ratchet.HasActiveSession(delivery.To, now)
+	if requireExistingSession && !hasExisting {
+		return nil, nil, 0, foundation.I2NPErrPayloadTooLarge
 	}
-	packetLen, plainLen, err := dataplanegarlic.RatchetEncryptBufferSizes(sizeLen, sizeKeyType)
+	var (
+		packetLen int
+		plainLen  int
+		err       error
+	)
+	usedTightSizing := hasExisting
+	if usedTightSizing {
+		packetLen, plainLen, err = dataplanegarlic.RatchetExistingBufferSizes(payloadLen)
+	} else {
+		packetLen, plainLen, err = dataplanegarlic.RatchetEncryptBufferSizes(prefixLen+payloadLen, uint16(route.KeyType))
+	}
 	if err != nil {
 		return nil, nil, 0, err
 	}
@@ -420,7 +426,11 @@ func (s *PreparedRouteSender) encryptAndFrameRatchetDelivery(
 	if !ok {
 		return nil, nil, 0, foundation.I2NPErrPayloadTooLarge
 	}
-	defer plainLease.ReleaseSensitiveBytes(len(plainBuf))
+	defer func() {
+		if plainLease != nil {
+			plainLease.ReleaseSensitiveBytes(len(plainBuf))
+		}
+	}()
 
 	frameLease, frameBuf, ok := acquirePlainLease(headroom + dstLen)
 	if !ok {
@@ -429,7 +439,7 @@ func (s *PreparedRouteSender) encryptAndFrameRatchetDelivery(
 	var encrypted []byte
 	var usedNewSession bool
 	if requireExistingSession {
-		encrypted, err = s.ratchet.TryEncryptExisting(
+		encrypted, err = s.ratchet.TryEncryptExistingDisjoint(
 			frameBuf[headroom:headroom+dstLen], plainBuf,
 			delivery.To, ratchetPayload, now,
 		)
@@ -440,11 +450,35 @@ func (s *PreparedRouteSender) encryptAndFrameRatchetDelivery(
 	} else {
 		// Try ExistingSession first when only bundleInPrefix needs an LS2 clove
 		// so steady-state packets skip RandomMessageID + prefix lease work.
-		encrypted, err = s.ratchet.TryEncryptExisting(
+		encrypted, err = s.ratchet.TryEncryptExistingDisjoint(
 			frameBuf[headroom:headroom+dstLen], plainBuf,
 			delivery.To, ratchetPayload, now,
 		)
 		if errors.Is(err, dataplanegarlic.ErrRatchetNoSession) {
+			if usedTightSizing {
+				// Session expired between HasActiveSession and TryEncryptExistingDisjoint:
+				// release tight leases and re-acquire full NewSession-sized leases.
+				plainLease.ReleaseSensitiveBytes(len(plainBuf))
+				plainLease = nil
+				plainBuf = nil
+				frameLease.ReleaseSensitive()
+				frameLease = nil
+				frameBuf = nil
+
+				nsPacketLen, nsPlainLen, szErr := dataplanegarlic.RatchetEncryptBufferSizes(prefixLen+payloadLen, uint16(route.KeyType))
+				if szErr != nil {
+					return nil, nil, 0, szErr
+				}
+				dstLen = min(nsPacketLen, maxGarlicCiphertext)
+				plainLease, plainBuf, ok = acquirePlainLease(nsPlainLen)
+				if !ok {
+					return nil, nil, 0, foundation.I2NPErrPayloadTooLarge
+				}
+				frameLease, frameBuf, ok = acquirePlainLease(headroom + dstLen)
+				if !ok {
+					return nil, nil, 0, foundation.I2NPErrPayloadTooLarge
+				}
+			}
 			var newSessionPrefix []byte
 			if bundleInPrefix {
 				storeID, idErr := s.id()
@@ -964,17 +998,4 @@ func (s *PreparedRouteSender) id() (uint32, error) {
 		return 0, ErrDataPlaneConfig
 	}
 	return id, nil
-}
-
-func RandomMessageID() (uint32, error) {
-	var value [4]byte
-	for {
-		if _, err := rand.Read(value[:]); err != nil {
-			return 0, err
-		}
-		id := binary.BigEndian.Uint32(value[:])
-		if id != 0 {
-			return id, nil
-		}
-	}
 }

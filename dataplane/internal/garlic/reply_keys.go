@@ -3,6 +3,7 @@ package garlic
 import (
 	"errors"
 	"sync"
+	"sync/atomic"
 )
 
 var (
@@ -12,7 +13,8 @@ var (
 
 // ReplyKeyRegistry stores one-time reply keys for encrypted lookups and tunnel build replies.
 type ReplyKeyRegistry struct {
-	mu sync.Mutex
+	count atomic.Int32
+	mu    sync.Mutex
 	// +checklocks:mu
 	max int
 	// +checklocks:mu
@@ -46,19 +48,21 @@ func (r *ReplyKeyRegistry) RegisterGarlicReplyKey(key GarlicReplyKey) error {
 		return ErrReplyKeyRegistryFull
 	}
 	r.entries[key.Tag] = key
+	r.count.Store(int32(len(r.entries)))
 	return nil
 }
 
 // ConsumeGarlicReplyKey looks up, removes, and returns a single-use reply key by tag.
 func (r *ReplyKeyRegistry) ConsumeGarlicReplyKey(tag [8]byte, nowMillis uint64) (GarlicReplyKey, bool) {
 	var zero GarlicReplyKey
-	if r == nil {
+	if r == nil || r.count.Load() == 0 {
 		return zero, false
 	}
 	r.mu.Lock()
 	key, ok := r.entries[tag]
 	if ok {
 		delete(r.entries, tag)
+		r.count.Store(int32(len(r.entries)))
 	}
 	r.mu.Unlock()
 	if !ok || key.ExpiresAt <= nowMillis {
@@ -70,13 +74,14 @@ func (r *ReplyKeyRegistry) ConsumeGarlicReplyKey(tag [8]byte, nowMillis uint64) 
 
 // RemoveGarlicReplyKey drops a key when sending or building fails.
 func (r *ReplyKeyRegistry) RemoveGarlicReplyKey(tag [8]byte) {
-	if r == nil {
+	if r == nil || r.count.Load() == 0 {
 		return
 	}
 	r.mu.Lock()
 	key, ok := r.entries[tag]
 	if ok {
 		delete(r.entries, tag)
+		r.count.Store(int32(len(r.entries)))
 	}
 	r.mu.Unlock()
 	if ok {
@@ -86,7 +91,7 @@ func (r *ReplyKeyRegistry) RemoveGarlicReplyKey(tag [8]byte) {
 
 // Expire removes reply keys no longer valid at nowMillis.
 func (r *ReplyKeyRegistry) Expire(nowMillis uint64) int {
-	if r == nil {
+	if r == nil || r.count.Load() == 0 {
 		return 0
 	}
 	r.mu.Lock()
@@ -98,6 +103,9 @@ func (r *ReplyKeyRegistry) Expire(nowMillis uint64) int {
 			removed++
 		}
 	}
+	if removed > 0 {
+		r.count.Store(int32(len(r.entries)))
+	}
 	r.mu.Unlock()
 	return removed
 }
@@ -107,8 +115,5 @@ func (r *ReplyKeyRegistry) Len() int {
 	if r == nil {
 		return 0
 	}
-	r.mu.Lock()
-	count := len(r.entries)
-	r.mu.Unlock()
-	return count
+	return int(r.count.Load())
 }
