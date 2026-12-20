@@ -19,7 +19,7 @@ Every package in `gosuda.org/ivnp` maps to a numeric layer (`0` through `9`) in 
 | **L3** | `interfaces/destination`, `interfaces/stream`, `state` | Shared domain interfaces, INI configuration parser, and AES-256-GCM persistent state store | L0 through L2 |
 | **L2** | `foundation`, `observability` | Identities, certificates, `Mapping`, I2NP framing, NetDB wire structures, atomic metrics registry, and health reporting | L0 through L1 |
 | **L1** | `cryptography` | Stateless cryptographic primitives, constant-time $\mathbb{F}_{2^{255}-19}$ arithmetic, Elligator2, X25519, ML-KEM, ElGamal, Streebog, and `Sensitive` wiping | L0 |
-| **L0** | `internal/{wire,pool,packet,ingress,parallelism,relay,simnet}` | Zero-allocation binary cursors, slab pools, packet buffers, panic recovery, worker sizing, stream relaying, and `simnet` virtual network | None (stdlib only) |
+| **L0** | `internal/{wire,pool,packet,ingress,parallelism,relay,simnet,netaddr,ascii,bounds}` | Zero-allocation binary cursors, slab pools, packet buffers, panic recovery, worker sizing, stream relaying, `simnet` virtual network, IP normalization/SSRF policy, strict ASCII helpers, and bounded readers/arithmetic | None (stdlib only) |
 
 ```mermaid
 flowchart TD
@@ -63,13 +63,15 @@ flowchart TD
 
 Each major subsystem (`cryptography`, `foundation`, `observability`, `state`, `dataplane`, `controlplane`, `client`, `node`) exposes a single root facade package (`<subsystem>/<subsystem>_subsystem.go`) and keeps its implementation packages inside `<subsystem>/internal/...`.
 
-`architecture/architecture_test.go` enforces five structural invariants across every `.go` file in the module:
+`architecture/architecture_test.go` enforces seven structural invariants across every `.go` file in the module:
 
 1. **No Cross-Subsystem Internal Bypass**: `subsystemInternalOwner` verifies that `<subsystem>/internal/...` is imported only by packages belonging to that same `<subsystem>`. External callers must import `gosuda.org/ivnp/<subsystem>`.
 2. **Canonical Import Paths Without Aliases**: `TestPublicImportsUseCanonicalPathsWithoutAliases` parses every file's AST and rejects import aliases (`import cp "gosuda.org/ivnp/controlplane"`) on canonical subsystem root paths. Every subsystem exports unambiguous prefixed symbol names (such as `dataplane.TunnelCircuitToken` or `controlplane.NetworkDatabaseTable`) so aliases are never needed.
 3. **Data Plane Isolation from Persistent State**: Even though `dataplane` (L4) sits above `state` (L3) numerically, `importViolation` explicitly forbids `dataplane` from importing `state`. All disk persistence and configuration loading stay in `controlplane` (L5) and `node` (L7).
 4. **Unsafe Import Allowlist & Host-ABI Struct Layout**: `TestUnsafeImportsAreRestrictedAndABIStructsUseHostLayout` restricts `"unsafe"` imports in non-test files to `dataplane/internal/transport/ssu2/batch_linux_vector.go` (`recvmmsg`/`sendmmsg` vector I/O) and `state/internal/filesystem_store/secure_windows.go` (Windows DACL SIDs), and requires every fixed-size ABI struct in an unsafe file (`mmsghdr`) to embed `structs.HostLayout` as its leading field.
-5. **Single Consolidated Import Block**: `tools/importformatter` enforces a single `import (...)` block per file, sorted into standard library and module groups.
+5. **No Legacy `net.ParseIP` Calls**: `TestLegacyNetParseIPIsForbidden` rejects `net.ParseIP` calls (including import aliases) in non-test files; callers use `netip.ParseAddr` or `internal/netaddr`.
+6. **Restricted Direct `io.ReadAll` Calls**: `TestDirectIOReadAllIsRestricted` restricts direct `io.ReadAll` calls (including import aliases) in non-test files to `state/internal/filesystem_store/atomic.go` (unbounded trusted local file reads); untrusted inputs use `internal/bounds.ReadAll`.
+7. **Single Consolidated Import Block**: `tools/importformatter` enforces a single `import (...)` block per file, sorted into standard library and module groups.
 
 ---
 

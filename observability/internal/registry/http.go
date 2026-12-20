@@ -10,6 +10,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"gosuda.org/ivnp/internal/ascii"
 )
 
 const (
@@ -87,7 +89,7 @@ func RequireBearer(next http.Handler, token string) http.Handler {
 		scheme, provided, hasScheme := strings.Cut(request.Header.Get("Authorization"), " ")
 		actual := sha256String(provided)
 		matches := subtle.ConstantTimeCompare(actual[:], expected[:]) == 1
-		authorized := hasScheme && provided != "" && strings.EqualFold(scheme, "Bearer") && matches
+		authorized := hasScheme && provided != "" && ascii.EqualFold(scheme, "Bearer") && matches
 		if !authorized {
 			w.Header().Set("WWW-Authenticate", `Bearer realm="ivnp-metrics"`)
 			http.Error(w, "unauthorized", http.StatusUnauthorized)

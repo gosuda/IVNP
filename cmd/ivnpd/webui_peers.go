@@ -7,13 +7,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"strconv"
 	"strings"
 
 	"gosuda.org/ivnp/foundation"
+	"gosuda.org/ivnp/internal/ascii"
+	"gosuda.org/ivnp/internal/bounds"
 	"gosuda.org/ivnp/node"
 )
 
@@ -202,13 +203,16 @@ var (
 )
 
 func readWebUIImportRouterInfos(r *http.Request) ([][]byte, error) {
-	contentType := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
+	contentType := ascii.Lower(strings.TrimSpace(r.Header.Get("Content-Type")))
 	if strings.HasPrefix(contentType, "application/json") {
-		body, err := io.ReadAll(io.LimitReader(r.Body, maxWebUIImportJSONBytes+1))
+		body, err := bounds.ReadAll(r.Body, maxWebUIImportJSONBytes, 0)
+		if errors.Is(err, bounds.ErrLimitExceeded) {
+			return nil, errWebUIInvalidJSONSize
+		}
 		if err != nil {
 			return nil, errWebUIReadBody
 		}
-		if len(body) == 0 || len(body) > maxWebUIImportJSONBytes {
+		if len(body) == 0 {
 			return nil, errWebUIInvalidJSONSize
 		}
 		var payload webUIImportPeersRequest
@@ -237,11 +241,14 @@ func readWebUIImportRouterInfos(r *http.Request) ([][]byte, error) {
 		}
 		return wires, nil
 	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, int64(maxWebUIRouterInfoBytes)+1))
+	body, err := bounds.ReadAll(r.Body, int64(maxWebUIRouterInfoBytes), 0)
+	if errors.Is(err, bounds.ErrLimitExceeded) {
+		return nil, errWebUIInvalidRawRISize
+	}
 	if err != nil {
 		return nil, errWebUIReadBody
 	}
-	if len(body) == 0 || len(body) > maxWebUIRouterInfoBytes {
+	if len(body) == 0 {
 		return nil, errWebUIInvalidRawRISize
 	}
 	return [][]byte{body}, nil

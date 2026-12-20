@@ -9,6 +9,8 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+
+	"gosuda.org/ivnp/internal/bounds"
 )
 
 var (
@@ -155,7 +157,7 @@ func ReadBoundedFileInfo(file *os.File, info os.FileInfo, maxBytes int64) ([]byt
 	}
 	limit := maxBytes + 1
 	if limit > int64(math.MaxInt) {
-		return readAllBounded(file, maxBytes, limit)
+		return readAllBounded(file, maxBytes)
 	}
 	initialCap := min(max(size, 0), maxBytes) + 1
 	buf := make([]byte, 0, int(initialCap))
@@ -195,15 +197,13 @@ func ReadBoundedFileInfo(file *os.File, info os.FileInfo, maxBytes int64) ([]byt
 	return buf, nil
 }
 
-func readAllBounded(r io.Reader, maxBytes, limit int64) ([]byte, error) {
-	data, err := io.ReadAll(io.LimitReader(r, limit))
-	if err != nil {
-		clear(data[:cap(data)])
-		return nil, err
-	}
-	if int64(len(data)) > maxBytes {
-		clear(data[:cap(data)])
+func readAllBounded(r io.Reader, maxBytes int64) ([]byte, error) {
+	data, err := bounds.ReadAll(r, maxBytes, 0)
+	if errors.Is(err, bounds.ErrLimitExceeded) {
 		return nil, ErrTooLarge
+	}
+	if err != nil {
+		return nil, err
 	}
 	return data, nil
 }

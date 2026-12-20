@@ -201,6 +201,113 @@ func TestUnsafeImportsAreRestrictedAndABIStructsUseHostLayout(t *testing.T) {
 	}
 }
 
+func TestLegacyNetParseIPIsForbidden(t *testing.T) {
+	walkProductionGoFiles(t, func(rel string, file *ast.File) {
+		netAliases := importAliasesFor(file, "net")
+		if len(netAliases) == 0 {
+			return
+		}
+		ast.Inspect(file, func(n ast.Node) bool {
+			sel, ok := n.(*ast.SelectorExpr)
+			if !ok || sel.Sel.Name != "ParseIP" {
+				return true
+			}
+			ident, ok := sel.X.(*ast.Ident)
+			if ok && netAliases[ident.Name] {
+				t.Errorf("%s calls legacy net.ParseIP; use netip.ParseAddr or gosuda.org/ivnp/internal/netaddr", rel)
+			}
+			return true
+		})
+	})
+}
+
+func TestDirectIOReadAllIsRestricted(t *testing.T) {
+	allowedReadAllFiles := map[string]bool{
+		"state/internal/filesystem_store/atomic.go": false,
+	}
+	walkProductionGoFiles(t, func(rel string, file *ast.File) {
+		ioAliases := importAliasesFor(file, "io")
+		if len(ioAliases) == 0 {
+			return
+		}
+		found := false
+		ast.Inspect(file, func(n ast.Node) bool {
+			sel, ok := n.(*ast.SelectorExpr)
+			if !ok || sel.Sel.Name != "ReadAll" {
+				return true
+			}
+			ident, ok := sel.X.(*ast.Ident)
+			if ok && ioAliases[ident.Name] {
+				found = true
+				return false
+			}
+			return true
+		})
+		if !found {
+			return
+		}
+		if _, allowed := allowedReadAllFiles[rel]; !allowed {
+			t.Errorf("%s calls io.ReadAll directly outside the allowlist; use gosuda.org/ivnp/internal/bounds.ReadAll", rel)
+			return
+		}
+		allowedReadAllFiles[rel] = true
+	})
+	for rel, seen := range allowedReadAllFiles {
+		if !seen {
+			t.Errorf("stale io.ReadAll allowlist entry %s (file missing or no longer calls io.ReadAll)", rel)
+		}
+	}
+}
+
+func walkProductionGoFiles(t *testing.T, fn func(rel string, file *ast.File)) {
+	t.Helper()
+	err := filepath.Walk("..", func(path string, info os.FileInfo, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if info.IsDir() {
+			if info.Name() == ".git" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if filepath.Ext(path) != ".go" || strings.HasSuffix(path, "_test.go") {
+			return nil
+		}
+		rel := filepath.ToSlash(strings.TrimPrefix(path, "../"))
+		file, parseErr := parser.ParseFile(token.NewFileSet(), path, nil, 0)
+		if parseErr != nil {
+			return parseErr
+		}
+		fn(rel, file)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func importAliasesFor(file *ast.File, target string) map[string]bool {
+	var aliases map[string]bool
+	for _, spec := range file.Imports {
+		if strings.Trim(spec.Path.Value, `"`) != target {
+			continue
+		}
+		name := filepath.Base(target)
+		if spec.Name != nil {
+			if spec.Name.Name == "_" || spec.Name.Name == "." {
+				continue
+			}
+			name = spec.Name.Name
+		}
+		if aliases == nil {
+			aliases = make(map[string]bool, 1)
+		}
+		aliases[name] = true
+	}
+	return aliases
+}
+
 func isFixedABIStructCandidate(structType *ast.StructType) bool {
 	if structType.Fields == nil || len(structType.Fields.List) == 0 {
 		return false

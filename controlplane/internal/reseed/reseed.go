@@ -10,7 +10,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"math/bits"
 	"math/rand/v2"
 	"net/http"
@@ -25,6 +24,8 @@ import (
 
 	controlplanenetdb "gosuda.org/ivnp/controlplane/internal/netdb"
 	"gosuda.org/ivnp/foundation"
+	"gosuda.org/ivnp/internal/ascii"
+	"gosuda.org/ivnp/internal/bounds"
 	"gosuda.org/ivnp/internal/parallelism"
 	"gosuda.org/ivnp/internal/pool"
 )
@@ -166,7 +167,7 @@ func validateEndpoint(endpoint *url.URL, allowHTTP bool, networkID uint8) error 
 }
 
 func endpointOrigin(endpoint *url.URL) (scheme, host, port string) {
-	scheme, host, port = endpoint.Scheme, strings.ToLower(endpoint.Hostname()), endpoint.Port()
+	scheme, host, port = endpoint.Scheme, ascii.Lower(endpoint.Hostname()), endpoint.Port()
 	if port == "" {
 		switch scheme {
 		case "https":
@@ -1298,8 +1299,7 @@ func (state *fetchAnyState) launchNext(timer *time.Timer, delay time.Duration) {
 }
 
 func isPriorityReseedHost(host string) bool {
-	h := strings.ToLower(host)
-	return h == "hotseed.gosuda.org" || strings.HasSuffix(h, ".hotseed.gosuda.org")
+	return ascii.EqualFold(host, "hotseed.gosuda.org") || ascii.HasSuffixFold(host, ".hotseed.gosuda.org")
 }
 
 func isPriorityReseedEndpoint(endpoint string) bool {
@@ -1474,51 +1474,15 @@ func (c Client) FetchAny(ctx context.Context, endpoints []string, database *cont
 	return ReseedResult{}, joinedFailures(false)
 }
 
-const maxReadAllInitCap int64 = 1 << 20
-
 func readAllBounded(r io.Reader, contentLength, maxBytes int64) ([]byte, error) {
 	if maxBytes < 0 {
 		maxBytes = 0
 	}
-	limit := int64(math.MaxInt64)
-	if maxBytes < math.MaxInt64 {
-		limit = maxBytes + 1
+	data, err := bounds.ReadAll(r, maxBytes, contentLength)
+	if errors.Is(err, bounds.ErrLimitExceeded) {
+		return nil, ErrArchiveTooLarge
 	}
-	initCap := min(int64(4096), limit)
-	if contentLength > 0 {
-		hint := int64(math.MaxInt64)
-		if contentLength < math.MaxInt64 {
-			hint = contentLength + 1
-		}
-		initCap = min(hint, limit, maxReadAllInitCap)
-	}
-	buf := make([]byte, 0, initCap)
-	for {
-		if len(buf) == cap(buf) {
-			if int64(len(buf)) >= limit {
-				return buf, nil
-			}
-			var nextCap int64
-			if cap(buf) == 0 {
-				nextCap = min(int64(512), limit)
-			} else if int64(cap(buf)) > limit/2 {
-				nextCap = limit
-			} else {
-				nextCap = int64(cap(buf)) * 2
-			}
-			grown := make([]byte, len(buf), nextCap)
-			copy(grown, buf)
-			buf = grown
-		}
-		n, err := r.Read(buf[len(buf):cap(buf)])
-		buf = buf[:len(buf)+n]
-		if err != nil {
-			if err == io.EOF {
-				return buf, nil
-			}
-			return nil, err
-		}
-	}
+	return data, err
 }
 
 func readRouterInfo(file *zip.File) ([]byte, *pool.Lease, error) {

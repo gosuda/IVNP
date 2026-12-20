@@ -4,10 +4,10 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"math"
 	"os"
 	"strconv"
 
+	"gosuda.org/ivnp/internal/bounds"
 	"gosuda.org/ivnp/state"
 )
 
@@ -82,7 +82,7 @@ func loadV4State(data []byte, maxEntries int) (persistedState, error) {
 	if st.Version != persistedStateVersion || len(st.Entries) > maxEntries || len(st.OwnerURLs) > maxPersistedOwnerURLs {
 		return persistedState{}, ErrConfig
 	}
-	if maxEntries <= math.MaxInt/33 && len(st.Destinations) > maxEntries*33 {
+	if limit, ok := bounds.MulInt(maxEntries, 33); ok && len(st.Destinations) > limit {
 		return persistedState{}, ErrConfig
 	}
 	var validator destValidator

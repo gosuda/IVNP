@@ -7,6 +7,8 @@ import (
 	"encoding/base64"
 	"errors"
 	"strings"
+
+	"gosuda.org/ivnp/internal/ascii"
 )
 
 var (
@@ -56,16 +58,15 @@ func Ed25519Signer(private []byte) (Signer, error) {
 }
 
 func normalizeDomain(domain string) (string, error) {
-	domain = strings.TrimSpace(domain)
+	domain = ascii.TrimSpace(domain)
 	if len(domain) <= len(".i2p") || len(domain) > 255 {
 		return "", ErrDomain
 	}
-	for i := range len(domain) {
-		if domain[i] >= 0x80 {
-			return "", ErrDomain
-		}
+	lower, ok := ascii.LowerStrict(domain)
+	if !ok {
+		return "", ErrDomain
 	}
-	domain = strings.ToLower(domain)
+	domain = lower
 	if !strings.HasSuffix(domain, ".i2p") {
 		return "", ErrDomain
 	}

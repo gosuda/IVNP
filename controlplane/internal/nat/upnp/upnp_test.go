@@ -196,3 +196,29 @@ func TestDiscoveryCancellation(t *testing.T) {
 		t.Fatalf("DiscoverWithConn() error = %v, want context deadline", err)
 	}
 }
+
+func TestSameOriginRejectsUnicodeCaseFoldingAndOversizedDescription(t *testing.T) {
+	a, err := url.Parse("http://router.example.k/desc.xml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Kelvin sign U+212A folds to ASCII 'k' under Unicode EqualFold.
+	b, err := url.Parse("http://router.example.\u212a/ctl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sameOrigin(a, b) {
+		t.Fatal("sameOrigin accepted Unicode case-folded host with U+212A")
+	}
+	okURL, err := url.Parse("http://ROUTER.EXAMPLE.K:80/ctl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !sameOrigin(a, okURL) {
+		t.Fatal("sameOrigin rejected matching ASCII case-folded host with default port")
+	}
+	oversized := strings.Repeat("a", (1<<20)+1)
+	if _, err := parseDescription(strings.NewReader(oversized)); err == nil || !strings.Contains(err.Error(), "exceeds 1 MiB") {
+		t.Fatalf("parseDescription(oversized) err = %v, want exceeds 1 MiB", err)
+	}
+}

@@ -25,6 +25,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"gosuda.org/ivnp/internal/ascii"
+	"gosuda.org/ivnp/internal/netaddr"
 	"gosuda.org/ivnp/node"
 	"gosuda.org/ivnp/state"
 )
@@ -296,7 +298,7 @@ func buildWebUIAccessPolicy(listenAddress, bearerToken string, disableAuth bool,
 		return webUIAccessPolicy{}, fmt.Errorf("webui: listen address must include host and port: %w", err)
 	}
 	externalAllowed := hasExternalAllowedHost(normalizedAllowed)
-	if strings.EqualFold(host, "localhost") {
+	if ascii.EqualFold(host, "localhost") {
 		if externalAllowed && !disableAuth && len(bearerToken) < 16 {
 			return webUIAccessPolicy{}, errWebUITokenRequired
 		}
@@ -309,8 +311,8 @@ func buildWebUIAccessPolicy(listenAddress, bearerToken string, disableAuth bool,
 			allowedHosts:    normalizedAllowed,
 		}, nil
 	}
-	ip := net.ParseIP(host)
-	if ip != nil && ip.IsLoopback() {
+	ip, validIP := netaddr.Parse(host)
+	if validIP && ip.IsLoopback() {
 		if externalAllowed && !disableAuth && len(bearerToken) < 16 {
 			return webUIAccessPolicy{}, errWebUITokenRequired
 		}
@@ -332,7 +334,7 @@ func buildWebUIAccessPolicy(listenAddress, bearerToken string, disableAuth bool,
 			allowedHosts:    normalizedAllowed,
 		}, nil
 	}
-	if ip == nil && host != "0.0.0.0" {
+	if !validIP && host != "0.0.0.0" {
 		return webUIAccessPolicy{}, fmt.Errorf("webui: listen host %q is not a valid IP or hostname", host)
 	}
 	if len(bearerToken) < 16 {
@@ -441,11 +443,10 @@ func hasExternalAllowedHost(allowed map[string]struct{}) bool {
 }
 
 func isLoopbackHost(host string) bool {
-	if strings.EqualFold(strings.TrimSuffix(host, "."), "localhost") {
+	if ascii.EqualFold(strings.TrimSuffix(host, "."), "localhost") {
 		return true
 	}
-	addr, err := netip.ParseAddr(host)
-	return err == nil && addr.Zone() == "" && addr.Unmap().IsLoopback()
+	return netaddr.IsLoopbackHost(host)
 }
 
 func normalizedRequestHost(hostPort string) string {
@@ -843,8 +844,7 @@ func remoteIsLoopback(remoteAddress string) bool {
 	if err != nil {
 		return false
 	}
-	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
+	return netaddr.IsLoopbackHost(host)
 }
 
 // allowsHost applies the DNS-rebinding Host allowlist. Loopback names are
@@ -961,7 +961,7 @@ func canonicalHostPort(hostPort, defaultPort string) (string, string, bool) {
 func (s *WebUIServer) isAuthorized(r *http.Request) bool {
 	authorization := r.Header.Get("Authorization")
 	kind, token, ok := strings.Cut(authorization, " ")
-	if ok && strings.EqualFold(kind, "Bearer") && s.tokenMatches(token) {
+	if ok && ascii.EqualFold(kind, "Bearer") && s.tokenMatches(token) {
 		return true
 	}
 	return r.URL.Path == "/api/events" && s.tokenMatches(r.URL.Query().Get("token"))

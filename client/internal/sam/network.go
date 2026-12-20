@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"gosuda.org/ivnp/foundation"
+	"gosuda.org/ivnp/internal/ascii"
 )
 
 const defaultAddress = "127.0.0.1:7656"
@@ -119,10 +120,10 @@ func New(cfg Config) (*Network, error) {
 			if !validSessionOption(key, value) {
 				return nil, ErrAddress
 			}
-			if strings.EqualFold(key, "IVNP_PREPARE") {
+			if ascii.EqualFold(key, "IVNP_PREPARE") {
 				return nil, ErrAddress
 			}
-			if strings.EqualFold(key, "i2cp.leaseSetEncType") {
+			if ascii.EqualFold(key, "i2cp.leaseSetEncType") {
 				if hasOptionEncType {
 					return nil, ErrAddress
 				}
@@ -209,7 +210,7 @@ func (n *Network) Start(ctx context.Context) error {
 	}
 	hasOptionEncType := false
 	for key := range n.cfg.SessionOptions {
-		if strings.EqualFold(key, "i2cp.leaseSetEncType") {
+		if ascii.EqualFold(key, "i2cp.leaseSetEncType") {
 			hasOptionEncType = true
 			break
 		}

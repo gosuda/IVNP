@@ -22,11 +22,11 @@ func TestVQUICNATObserverConsensusSybilDualStackAndTTL(t *testing.T) {
 	r1 := netip.MustParseAddrPort("198.51.100.1:443")
 	r2 := netip.MustParseAddrPort("203.0.113.1:443")
 	r3 := netip.MustParseAddrPort("192.0.2.1:443")
-	r4 := netip.MustParseAddrPort("198.18.1.1:443")
+	r4 := netip.MustParseAddrPort("11.18.1.1:443")
 	r1Same16 := netip.MustParseAddrPort("198.51.200.99:443")
-	ext1 := netip.MustParseAddrPort("198.19.11.5:51820")
-	ext2 := netip.MustParseAddrPort("198.19.11.5:51821")
-	extRogue := netip.MustParseAddrPort("198.19.99.9:9999")
+	ext1 := netip.MustParseAddrPort("11.19.11.5:51820")
+	ext2 := netip.MustParseAddrPort("11.19.11.5:51821")
+	extRogue := netip.MustParseAddrPort("11.19.99.9:9999")
 
 	// 1 prefix is insufficient -> Unknown.
 	obs.record(r1, ext1, true, nowNano, base)
@@ -85,7 +85,7 @@ func TestVQUICNATObserverConsensusSybilDualStackAndTTL(t *testing.T) {
 }
 
 func TestSafeVQUICExternalAddrSSRFAndCGNATPolicy(t *testing.T) {
-	publicLocal := netip.MustParseAddr("198.18.1.1")
+	publicLocal := netip.MustParseAddr("11.18.1.1")
 	loopbackLocal := netip.MustParseAddr("127.0.0.1")
 
 	alwaysBlocked := []string{
@@ -120,8 +120,11 @@ func TestSafeVQUICExternalAddrSSRFAndCGNATPolicy(t *testing.T) {
 			t.Fatalf("public policy unexpectedly allowed %s", raw)
 		}
 	}
-	if !pubPolicy.allows(netip.MustParseAddr("198.18.11.1")) {
-		t.Fatal("public policy rejected simulated WAN IP 198.18.11.1")
+	if pubPolicy.allows(netip.MustParseAddr("198.18.11.1")) {
+		t.Fatal("public policy unexpectedly allowed RFC 2544 benchmarking IP 198.18.11.1")
+	}
+	if !pubPolicy.allows(netip.MustParseAddr("11.18.11.1")) {
+		t.Fatal("public policy rejected simulated WAN IP 11.18.11.1")
 	}
 }
 
@@ -129,7 +132,7 @@ func TestVQUICManagerPassiveNATClassificationOverSimnet(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		netw := simnet.NewNetwork(simnet.Config{
 			Seed:   123,
-			Prefix: netip.MustParsePrefix("198.18.0.0/16"),
+			Prefix: netip.MustParsePrefix("11.18.0.0/16"),
 		})
 		defer netw.Close()
 
@@ -254,11 +257,11 @@ func TestVQUICManagerPassiveNATClassificationOverSimnet(t *testing.T) {
 
 		// 1. Port-Restricted Cone NAT -> EIM with exact preserved WAN IP:Port.
 		eimGW := netw.AddNAT(simnet.PortRestrictedNATConfig(
-			netip.MustParseAddr("198.18.11.1"),
+			netip.MustParseAddr("11.18.11.1"),
 			netip.MustParsePrefix("192.168.11.0/24"),
 		))
 		eimSnap, eimCount := runClient("eim-client", eimGW, 45678, false)
-		wantExt := netip.MustParseAddrPort("198.18.11.1:45678")
+		wantExt := netip.MustParseAddrPort("11.18.11.1:45678")
 		if eimSnap.Kind != VQUICNATMappingEIM || eimSnap.External != wantExt || eimSnap.PrefixCount != 2 {
 			t.Fatalf("EIM client snapshot = %+v, want EIM(%s, 2)", eimSnap, wantExt)
 		}
@@ -268,7 +271,7 @@ func TestVQUICManagerPassiveNATClassificationOverSimnet(t *testing.T) {
 
 		// 2. Symmetric EDM NAT -> Incompatible.
 		edmGW := netw.AddNAT(simnet.SymmetricNATConfig(
-			netip.MustParseAddr("198.18.12.1"),
+			netip.MustParseAddr("11.18.12.1"),
 			netip.MustParsePrefix("192.168.12.0/24"),
 			77,
 		))

@@ -7,6 +7,8 @@ import (
 	"net/netip"
 	"sync"
 	"time"
+
+	"gosuda.org/ivnp/internal/netaddr"
 )
 
 const (
@@ -119,8 +121,7 @@ func IsLoopbackFallbackAddr(addr string) bool {
 	if err != nil {
 		return false
 	}
-	ip, err := netip.ParseAddr(host)
-	return err == nil && ip.IsLoopback()
+	return netaddr.IsLoopbackHost(host)
 }
 
 func (p FallbackPolicy) normalized() FallbackPolicy {

@@ -5,6 +5,8 @@ import (
 	"net"
 	"net/netip"
 	"time"
+
+	"gosuda.org/ivnp/internal/netaddr"
 )
 
 const (
@@ -255,25 +257,13 @@ func (o *vquicNATObserver) snapshot(ipv6 bool, nowNano int64) VQUICNATSnapshot {
 // It rejects unspecified, multicast, broadcast, link-local (169.254.0.0/16 and
 // fe80::/10), 0.0.0.0/8, and loopback unless localBound itself is loopback.
 func safeVQUICExternalAddr(ip, localBound netip.Addr) bool {
-	if !ip.IsValid() || ip.Zone() != "" {
+	norm, ok := netaddr.Normalize(ip)
+	if !ok || !netaddr.IsDialableUnicast(norm) {
 		return false
 	}
-	ip = ip.Unmap()
-	if ip.IsUnspecified() || ip.IsMulticast() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsInterfaceLocalMulticast() {
-		return false
-	}
-	if ip.Is4() {
-		octets := ip.As4()
-		if octets[0] == 0 || octets == [4]byte{255, 255, 255, 255} {
-			return false
-		}
-	}
-	if ip.IsLoopback() {
-		if !localBound.IsValid() || localBound.Zone() != "" {
-			return false
-		}
-		lb := localBound.Unmap()
-		return lb.IsLoopback() && ip.Is4() == lb.Is4()
+	if norm.IsLoopback() {
+		lb, lbOK := netaddr.Normalize(localBound)
+		return lbOK && lb.IsLoopback() && norm.Is4() == lb.Is4()
 	}
 	return true
 }
@@ -311,14 +301,13 @@ func (m *VQUICManager) AllowsPeerAddress(ip netip.Addr) bool {
 //
 // +checklocksexclude:m.mu
 func (m *VQUICManager) AllowsPeerAddrPort(ap netip.AddrPort) bool {
-	if m == nil || !ap.IsValid() || ap.Port() == 0 {
+	if m == nil || ap.Port() == 0 {
 		return false
 	}
-	rawIP := ap.Addr()
-	if !rawIP.IsValid() || rawIP.Zone() != "" {
+	norm, ok := netaddr.NormalizeAddrPort(ap)
+	if !ok {
 		return false
 	}
-	norm := netip.AddrPortFrom(rawIP.Unmap(), ap.Port())
 	local := m.localBoundAddrPort()
 	if local.IsValid() {
 		if norm == local {

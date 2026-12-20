@@ -16,7 +16,9 @@ import (
 	"gosuda.org/ivnp/dataplane"
 	"gosuda.org/ivnp/foundation"
 	"gosuda.org/ivnp/interfaces/destination"
+	"gosuda.org/ivnp/internal/ascii"
 	"gosuda.org/ivnp/internal/ingress"
+	"gosuda.org/ivnp/internal/netaddr"
 )
 
 func (s *Server) dispatch(ctx context.Context, connection *serverConnection, cmd command) (bool, error) {
@@ -267,8 +269,8 @@ func validPreparationTarget(target string) bool {
 	if _, ok := decodeDirectTargetHashString(target); ok {
 		return true
 	}
-	hostname := strings.ToLower(target)
-	if strings.HasSuffix(hostname, ".b32.i2p") || len(hostname) > 253 || !strings.HasSuffix(hostname, ".i2p") {
+	hostname, ok := ascii.LowerStrict(target)
+	if !ok || strings.HasSuffix(hostname, ".b32.i2p") || len(hostname) > 253 || !strings.HasSuffix(hostname, ".i2p") {
 		return false
 	}
 	for _, label := range strings.Split(hostname, ".") {
@@ -709,8 +711,9 @@ func (s *Server) samTargetMatchesSource(host string, source netip.Addr) bool {
 	if !source.IsLoopback() {
 		return false
 	}
-	if targetIP := net.ParseIP(host); targetIP != nil {
-		return targetIP.IsLoopback() && targetIP.String() == source.String()
+	if netaddr.IsIPLiteral(host) {
+		targetIP, ok := netaddr.Parse(host)
+		return ok && targetIP.IsLoopback() && targetIP == source.Unmap()
 	}
 	lookupCtx, cancel := context.WithTimeout(s.ctx, s.config.HandshakeTimeout)
 	addresses, err := net.DefaultResolver.LookupNetIP(lookupCtx, "ip", host)

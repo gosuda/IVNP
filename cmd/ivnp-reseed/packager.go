@@ -10,13 +10,13 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"io"
 	"path"
 	"slices"
 	"strings"
 	"time"
 
 	"gosuda.org/ivnp/foundation"
+	"gosuda.org/ivnp/internal/bounds"
 )
 
 const (
@@ -272,15 +272,19 @@ func InspectSU3Archive(su3Data []byte) (peerCount int, floodfillCount int, err e
 			break
 		}
 		remaining := maxInspectTotalBytes - totalBytes
-		entryLimit := min(int64(maxDedicatedSeedFileBytes)+1, remaining+1)
+		entryLimit := min(int64(maxDedicatedSeedFileBytes), remaining)
 		rc, openErr := f.Open()
 		if openErr != nil {
 			continue
 		}
-		raw, readErr := io.ReadAll(io.LimitReader(rc, entryLimit))
+		raw, readErr := bounds.ReadAll(rc, entryLimit, 0)
 		_ = rc.Close()
+		if errors.Is(readErr, bounds.ErrLimitExceeded) {
+			totalBytes += entryLimit + 1
+			continue
+		}
 		totalBytes += int64(len(raw))
-		if readErr != nil || len(raw) == 0 || len(raw) > maxDedicatedSeedFileBytes || totalBytes > maxInspectTotalBytes {
+		if readErr != nil || len(raw) == 0 || totalBytes > maxInspectTotalBytes {
 			continue
 		}
 		info, parseErr := foundation.NetworkDatabaseParseRouterInfo(raw)

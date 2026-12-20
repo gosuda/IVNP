@@ -15,6 +15,7 @@ import (
 
 	"gosuda.org/ivnp/controlplane"
 	"gosuda.org/ivnp/foundation"
+	"gosuda.org/ivnp/internal/ascii"
 	"gosuda.org/ivnp/node"
 	"gosuda.org/ivnp/observability"
 	"gosuda.org/ivnp/state"
@@ -714,12 +715,7 @@ func pushTopRouterRef(top []controlplane.NetworkDatabaseRouterRef, limit int, re
 }
 
 func isASCIIBytes(b []byte) bool {
-	for _, c := range b {
-		if c >= 0x80 {
-			return false
-		}
-	}
-	return true
+	return ascii.IsASCIIBytes(b)
 }
 
 func bytesContainsLowerQuery(raw []byte, lowerQuery string, lowerQueryBytes []byte, queryASCII bool) bool {

@@ -148,15 +148,15 @@ func TestReadBoundedFileMaxIntBoundsAndErrorPaths(t *testing.T) {
 	}
 
 	// Exercise the 32-bit-safe readAllBounded fallback directly on 64-bit hosts.
-	got, err := readAllBounded(bytes.NewReader(content), int64(len(content)), int64(len(content))+1)
+	got, err := readAllBounded(bytes.NewReader(content), int64(len(content)))
 	if err != nil || !bytes.Equal(got, content) {
 		t.Fatalf("readAllBounded(exact) = %q, %v", got, err)
 	}
-	if got, err := readAllBounded(bytes.NewReader(content), int64(len(content)-1), int64(len(content))); !errors.Is(err, ErrTooLarge) || got != nil {
+	if got, err := readAllBounded(bytes.NewReader(content), int64(len(content)-1)); !errors.Is(err, ErrTooLarge) || got != nil {
 		t.Fatalf("readAllBounded(over) = %q, %v; want nil, ErrTooLarge", got, err)
 	}
 	readErr := errors.New("read failed")
-	if got, err := readAllBounded(&failAfterPartialReader{payload: content[:4], err: readErr}, int64(len(content)), int64(len(content))+1); !errors.Is(err, readErr) || got != nil {
+	if got, err := readAllBounded(&failAfterPartialReader{payload: content[:4], err: readErr}, int64(len(content))); !errors.Is(err, readErr) || got != nil {
 		t.Fatalf("readAllBounded(error) = %q, %v; want nil, %v", got, err, readErr)
 	}
 }

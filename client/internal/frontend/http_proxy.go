@@ -13,7 +13,9 @@ import (
 	"time"
 
 	"gosuda.org/ivnp/interfaces/stream"
+	"gosuda.org/ivnp/internal/ascii"
 	"gosuda.org/ivnp/internal/ingress"
+	"gosuda.org/ivnp/internal/netaddr"
 )
 
 const (
@@ -172,7 +174,7 @@ func (p *HTTPProxy) serveHTTP(w http.ResponseWriter, request *http.Request) {
 		p.serveConnect(w, request)
 		return
 	}
-	if !request.URL.IsAbs() || !strings.EqualFold(request.URL.Scheme, "http") {
+	if !request.URL.IsAbs() || !ascii.EqualFold(request.URL.Scheme, "http") {
 		rejectHTTP(w, request, "only HTTP absolute-form requests are supported", http.StatusBadRequest)
 		return
 	}
@@ -523,7 +525,7 @@ func validI2PProxyName(host string) bool {
 
 func validClearnetHost(host string) bool {
 	host = normalizeProxyHost(host)
-	return net.ParseIP(host) != nil || validDNSName(host)
+	return netaddr.IsIPLiteral(host) || validDNSName(host)
 }
 
 func validDNSName(host string) bool {
@@ -598,7 +600,7 @@ func scrubIdentifyingHeaders(request *http.Request) {
 }
 
 func sameHTTPOrigin(a, b *url.URL) bool {
-	return strings.EqualFold(a.Scheme, b.Scheme) &&
+	return ascii.EqualFold(a.Scheme, b.Scheme) &&
 		normalizeProxyHost(a.Hostname()) == normalizeProxyHost(b.Hostname()) &&
 		effectiveHTTPPort(a) == effectiveHTTPPort(b)
 }
@@ -607,7 +609,7 @@ func effectiveHTTPPort(u *url.URL) string {
 	if port := u.Port(); port != "" {
 		return port
 	}
-	if strings.EqualFold(u.Scheme, "https") {
+	if ascii.EqualFold(u.Scheme, "https") {
 		return "443"
 	}
 	return "80"

@@ -33,7 +33,9 @@ import (
 	"gosuda.org/ivnp/dataplane"
 	"gosuda.org/ivnp/foundation"
 	"gosuda.org/ivnp/interfaces/destination"
+	"gosuda.org/ivnp/internal/bounds"
 	"gosuda.org/ivnp/internal/ingress"
+	"gosuda.org/ivnp/internal/netaddr"
 	"gosuda.org/ivnp/internal/parallelism"
 	"gosuda.org/ivnp/observability"
 	"gosuda.org/ivnp/state"
@@ -1033,7 +1035,7 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 	}
 	advertisedBandwidth := effectiveAdvertisedBandwidth(cfg.Tunnel)
 	if cfg.Router.MaxTransitBandwidthBytesPerSecond > 0 {
-		capped := int(min(cfg.Router.MaxTransitBandwidthBytesPerSecond, math.MaxInt))
+		capped := bounds.ClampInt64ToInt(cfg.Router.MaxTransitBandwidthBytesPerSecond)
 		if advertisedBandwidth <= 0 || capped < advertisedBandwidth {
 			advertisedBandwidth = capped
 		}
@@ -2096,8 +2098,7 @@ func loopbackEndpoint(endpoint state.ConfigurationEndpoint) bool {
 	if endpoint.Host == "localhost" {
 		return true
 	}
-	address := net.ParseIP(endpoint.Host)
-	return address != nil && address.IsLoopback()
+	return netaddr.IsLoopbackHost(endpoint.Host)
 }
 
 // Start starts transports and the control-plane maintenance owners.
@@ -3441,20 +3442,7 @@ func isAdvertisableHostIP(ip netip.Addr) bool {
 }
 
 func isPublicAdvertisedAddr(ip netip.Addr) bool {
-	if !ip.IsValid() || ip.Zone() != "" {
-		return false
-	}
-	ip = ip.Unmap()
-	if !ip.IsGlobalUnicast() || ip.IsPrivate() {
-		return false
-	}
-	if ip.Is4() {
-		octets := ip.As4()
-		if octets[0] == 0 || (octets[0] == 100 && octets[1]&0xc0 == 64) {
-			return false
-		}
-	}
-	return true
+	return netaddr.IsPublicUnicast(ip)
 }
 
 // TriggerVQUICPeerTest arms the authenticated 3-party VQUIC Peer Test on the

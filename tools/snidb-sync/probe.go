@@ -20,6 +20,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"gosuda.org/ivnp/internal/netaddr"
 )
 
 const (
@@ -250,7 +252,7 @@ func resolveQUICTargets(ctx context.Context, fallbackAddr string) []string {
 	if err != nil {
 		return []string{fallbackAddr}
 	}
-	if ip := net.ParseIP(host); ip != nil {
+	if netaddr.IsIPLiteral(host) {
 		return []string{fallbackAddr}
 	}
 	lookupCtx, cancel := context.WithTimeout(ctx, 2*time.Second)

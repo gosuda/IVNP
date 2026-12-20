@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"gosuda.org/ivnp/foundation"
+	"gosuda.org/ivnp/internal/netaddr"
 )
 
 // subnetBucket stores members of an IPv4 /16 contention group without
@@ -897,12 +898,9 @@ func extractRouterAddresses(info foundation.NetworkDatabaseRouterInfo) routerCon
 		if err != nil || !ok {
 			break
 		}
-		ip, port := parseAddressEndpoint(address)
-		if ip.Zone() != "" {
-			continue
-		}
-		ip = ip.Unmap()
-		if !ip.IsValid() || ip.IsLoopback() || ip.IsUnspecified() || ip.IsLinkLocalUnicast() {
+		rawIP, port := parseAddressEndpoint(address)
+		ip, ok := netaddr.Normalize(rawIP)
+		if !ok || ip.IsLoopback() || ip.IsUnspecified() || ip.IsLinkLocalUnicast() {
 			continue
 		}
 		if ip.Is4() {

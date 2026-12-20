@@ -22,6 +22,7 @@ import (
 	"gosuda.org/ivnp/foundation"
 	"gosuda.org/ivnp/interfaces/destination"
 	"gosuda.org/ivnp/interfaces/stream"
+	"gosuda.org/ivnp/internal/ascii"
 	"gosuda.org/ivnp/internal/parallelism"
 	"gosuda.org/ivnp/internal/pool"
 	"gosuda.org/ivnp/observability"
@@ -1062,7 +1063,7 @@ func (n *TunnelNetwork) dialLegPinned(
 // when supplied it must equal this network's B32 hostname.
 func (n *TunnelNetwork) ListenI2P(ctx context.Context, address string) (net.Listener, error) {
 	host, port, err := splitI2PAddress(address)
-	if err != nil || (host != "" && !strings.EqualFold(host, n.localB32)) {
+	if err != nil || (host != "" && !ascii.EqualFold(host, n.localB32)) {
 		return nil, ErrTunnelAddress
 	}
 	if err = ctx.Err(); err != nil {
@@ -1096,7 +1097,7 @@ func (n *TunnelNetwork) ListenI2P(ctx context.Context, address string) (net.List
 
 func (n *TunnelNetwork) ListenStream(ctx context.Context, address string) (net.Listener, error) {
 	host, port, err := splitI2PAddress(address)
-	if err != nil || (host != "" && !strings.EqualFold(host, n.localB32)) {
+	if err != nil || (host != "" && !ascii.EqualFold(host, n.localB32)) {
 		return nil, ErrTunnelAddress
 	}
 	if err := ctx.Err(); err != nil {
@@ -4976,7 +4977,7 @@ func parsePeerAddress(address string) (foundation.Hash, uint16, error) {
 
 func parseDestinationHost(host string) (foundation.Hash, error) {
 	var hash foundation.Hash
-	if before, ok := strings.CutSuffix(strings.ToLower(host), ".b32.i2p"); ok {
+	if before, ok := ascii.CutSuffixFold(host, ".b32.i2p"); ok {
 		encoded := before
 		decoded, err := base32.StdEncoding.WithPadding(base32.NoPadding).DecodeString(strings.ToUpper(encoded))
 		if err != nil || len(decoded) != len(hash) {

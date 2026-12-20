@@ -10,6 +10,9 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+
+	"gosuda.org/ivnp/internal/ascii"
+	"gosuda.org/ivnp/internal/bounds"
 )
 
 const (
@@ -105,12 +108,12 @@ const (
 )
 
 func parseDescription(reader io.Reader) (deviceDescription, error) {
-	raw, err := io.ReadAll(io.LimitReader(reader, (1<<20)+1))
+	raw, err := bounds.ReadAll(reader, 1<<20, 0)
 	if err != nil {
+		if err == bounds.ErrLimitExceeded {
+			return deviceDescription{}, fmt.Errorf("upnp: device description exceeds 1 MiB")
+		}
 		return deviceDescription{}, fmt.Errorf("upnp: parse device description: %w", err)
-	}
-	if len(raw) > 1<<20 {
-		return deviceDescription{}, fmt.Errorf("upnp: device description exceeds 1 MiB")
 	}
 	depthCheck := xml.NewDecoder(bytes.NewReader(raw))
 	depth, elements := 0, 0
@@ -254,12 +257,14 @@ func sameOrigin(a, b *url.URL) bool {
 	if a == nil || b == nil {
 		return false
 	}
-	schemeA := strings.ToLower(a.Scheme)
-	schemeB := strings.ToLower(b.Scheme)
-	if schemeA != schemeB {
+	schemeA, okA := ascii.LowerStrict(a.Scheme)
+	schemeB, okB := ascii.LowerStrict(b.Scheme)
+	if !okA || !okB || schemeA != schemeB {
 		return false
 	}
-	if !strings.EqualFold(a.Hostname(), b.Hostname()) {
+	hostA := a.Hostname()
+	hostB := b.Hostname()
+	if !ascii.IsASCII(hostA) || !ascii.IsASCII(hostB) || !ascii.EqualFold(hostA, hostB) {
 		return false
 	}
 	return effectivePort(schemeA, a.Port()) == effectivePort(schemeB, b.Port())

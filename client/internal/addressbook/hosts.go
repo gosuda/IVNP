@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"gosuda.org/ivnp/foundation"
+	"gosuda.org/ivnp/internal/ascii"
 )
 
 const (
@@ -30,7 +31,7 @@ const i2pBase64Alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0
 var i2pBase64Std = base64.NewEncoding(i2pBase64Alphabet)
 
 func isASCIISpace(c byte) bool {
-	return c == ' ' || c == '\t' || c == '\n' || c == '\v' || c == '\f' || c == '\r'
+	return ascii.IsSpace(c)
 }
 
 func trimSpaceASCIIString(s string) (trimmed string, nonASCIIEdge bool) {
@@ -86,21 +87,11 @@ func trimSpaceASCIIBytes(b []byte) (trimmed []byte, nonASCIIEdge bool) {
 }
 
 func hasNonASCIIString(s string) bool {
-	for i := range len(s) {
-		if s[i] >= 0x80 {
-			return true
-		}
-	}
-	return false
+	return !ascii.IsASCII(s)
 }
 
 func hasNonASCIIBytes(b []byte) bool {
-	for i := range len(b) {
-		if b[i] >= 0x80 {
-			return true
-		}
-	}
-	return false
+	return !ascii.IsASCIIBytes(b)
 }
 
 func equalFoldASCIILower(s, lower string) (equal bool, hasUpper bool) {
@@ -155,10 +146,10 @@ func hasInvalidSlowName(name string) bool {
 
 func normalizeNameSlowInto(value string, dst *[maxNameLen]byte) (int, bool, error) {
 	trimmed := strings.TrimSpace(value)
-	if hasNonASCIIString(trimmed) {
+	name, ok := ascii.LowerStrict(trimmed)
+	if !ok {
 		return 0, false, ErrName
 	}
-	name := strings.ToLower(trimmed)
 	if strings.HasSuffix(name, ".i2p.alt") {
 		name = strings.TrimSuffix(name, ".alt")
 	}

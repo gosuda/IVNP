@@ -8,6 +8,8 @@ import (
 	"strings"
 
 	"gosuda.org/ivnp/foundation"
+	"gosuda.org/ivnp/internal/ascii"
+	"gosuda.org/ivnp/internal/netaddr"
 )
 
 const (
@@ -19,10 +21,10 @@ var i2pBase64Std = base64.NewEncoding(i2pBase64Alphabet)
 
 func targetAddress(host string, port uint16) (string, error) {
 	host = strings.TrimSpace(host)
-	if host == "" || len(host) > maxDestinationHost || port == 0 || net.ParseIP(host) != nil {
+	if host == "" || len(host) > maxDestinationHost || port == 0 || netaddr.IsIPLiteral(host) {
 		return "", ErrI2PTarget
 	}
-	if before, ok := strings.CutSuffix(strings.ToLower(host), ".b32.i2p"); ok {
+	if before, ok := ascii.CutSuffixFold(host, ".b32.i2p"); ok {
 		label := before
 		if len(label) != 52 {
 			return "", ErrI2PTarget
