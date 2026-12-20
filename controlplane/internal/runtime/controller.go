@@ -632,6 +632,7 @@ type Controller struct {
 	destinationPublishWake chan *destinationRuntime
 	tunnelWake             chan struct{}
 	netdbSaveWake          chan struct{}
+	netdbExpiryWake        chan struct{}
 	// +checklocks:exploratoryChangeMu
 	exploratoryChanged chan struct{}
 	// +checklocks:mu
@@ -1479,6 +1480,7 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 		punchCoord            *router.DirectPunchCoordinator
 		publication           *router.PublicationMaintenance
 		clientRuntimes        []*destinationRuntime
+		netdbExpiryWake       chan struct{}
 		d                     *Controller
 	)
 	statusMux = router.NewDeliveryStatusMux(routerPublisher)
@@ -1649,13 +1651,21 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 		if err != nil {
 			return nil, err
 		}
+		netdbExpiryWake = make(chan struct{}, 1)
+		wakeNetDBExpiry := func() {
+			select {
+			case netdbExpiryWake <- struct{}{}:
+			default:
+			}
+		}
 		replyRoute := daemonReplyRoute{local: bundle.Router.Hash, maintainer: maintainer, now: now}
 		requests, err = netdb.NewRequestManager(database, muxRequestSender{
 			sender: mux, tunnels: tunnels, pairs: maintainer, now: now, replyKeys: replyKeys,
 			seedReplyRouterInfo: seedRouterInfo,
 		}, replyRoute, netdb.RequestManagerConfig{
 			Capacity: cfg.NetDB.LookupCapacity, MaxCandidates: daemonNetDBLookupCandidates, MaxWaiters: 64,
-			TimeoutMillis: daemonNetDBLookupTimeoutMillis, Now: now, Metrics: registry, Responders: responders, Logger: logger,
+			TimeoutMillis: daemonNetDBLookupTimeoutMillis, HedgeTimeoutMillis: netdbHedgeTimeoutMillis(cfg.Network, exploratory),
+			Now: now, OnDeadlineChange: wakeNetDBExpiry, Metrics: registry, Responders: responders, Logger: logger,
 		})
 		if err != nil {
 			return nil, err
@@ -1715,10 +1725,11 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 			buildReplies: buildReplies, requests: requestHandlers, publishers: destinationPublishers,
 			publicationTokens: publicationTokens,
 			preferredPeers:    append([]foundation.Hash(nil), bootstrapPeers...),
-			responders:        responders,
-			metrics:           registry,
-			logger:            logger,
-			prepareTunnel:     prepareSession,
+			responders:            responders,
+			metrics:               registry,
+			logger:                logger,
+			onNetDBDeadlineChange: wakeNetDBExpiry,
+			prepareTunnel:         prepareSession,
 			seedRouterInfo:    seedRouterInfo,
 			awaitControl: func(ctx context.Context) error {
 				if d == nil {
@@ -1923,6 +1934,7 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 		explorationWake:        make(chan struct{}, 1),
 		tunnelWake:             make(chan struct{}, 1),
 		netdbSaveWake:          make(chan struct{}, 1),
+		netdbExpiryWake:        netdbExpiryWake,
 	}
 	d.hasNetDBStores.Store(netdbStore != nil || responderStore != nil || ssu2TokenStore != nil)
 	if destinationFactory != nil {
@@ -2212,6 +2224,9 @@ func (d *Controller) startMaintenance() {
 	if d.explorer != nil {
 		d.explorationDone = make(chan struct{})
 		d.maintenanceWG.Go(d.explorationLoop)
+	}
+	if d.netdbExpiryWake != nil {
+		d.maintenanceWG.Go(d.netdbExpiryLoop)
 	}
 	for range destinationWorkers {
 		go d.destinationMaintenanceLoop()
@@ -2506,6 +2521,81 @@ func (d *Controller) requestExploration() {
 	select {
 	case d.explorationWake <- struct{}{}:
 	default:
+	}
+}
+
+func (d *Controller) netdbExpiryLoop() {
+	var timer *time.Timer
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
+	for {
+		now := uint64(d.clock.Now().UnixMilli())
+		var earliest uint64
+		hasDeadline := false
+		consider := func(rm *netdb.RequestManager) {
+			if rm == nil {
+				return
+			}
+			ts, ok := rm.NextDeadlineMillis()
+			if !ok {
+				return
+			}
+			if ts <= now {
+				rm.Expire(now)
+				ts, ok = rm.NextDeadlineMillis()
+				if !ok {
+					return
+				}
+			}
+			if !hasDeadline || ts < earliest {
+				earliest = ts
+				hasDeadline = true
+			}
+		}
+		consider(d.requests)
+		for _, runtime := range d.clientRuntimeSnapshot() {
+			if runtime.active() {
+				consider(runtime.requests)
+			}
+		}
+		if !hasDeadline {
+			select {
+			case <-d.ctx.Done():
+				return
+			case <-d.netdbExpiryWake:
+				continue
+			}
+		}
+		var wait time.Duration
+		if earliest > now {
+			diff := earliest - now
+			if diff > 1_000 {
+				diff = 1_000
+			}
+			wait = time.Duration(diff) * time.Millisecond
+		} else {
+			wait = time.Millisecond
+		}
+		if timer == nil {
+			timer = time.NewTimer(wait)
+		} else {
+			timer.Reset(wait)
+		}
+		select {
+		case <-d.ctx.Done():
+			return
+		case <-d.netdbExpiryWake:
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+		case <-timer.C:
+		}
 	}
 }
 
@@ -4365,6 +4455,21 @@ func requirePublicPeerAddresses(network state.ConfigurationNetwork) bool {
 // filtering on a dedicated internet overlay never degrades throughput.
 func useDedicatedThroughputProfile(network state.ConfigurationNetwork) bool {
 	return !network.IsPublicDefault()
+}
+
+const daemonNetDBDedicatedHedgeTimeoutMillis uint64 = 1_200
+
+// netdbHedgeTimeoutMillis enables bounded NetDB lookup hedging (alpha <= 2
+// after 1.2s of silence) strictly on dedicated <=1-hop overlay profiles. Public
+// I2P (netId=2) and multi-hop dedicated profiles remain strictly at alpha=1.
+func netdbHedgeTimeoutMillis(network state.ConfigurationNetwork, policy destination.TunnelPoolConfig) uint64 {
+	if network.IsPublicDefault() || network.ID == 2 {
+		return 0
+	}
+	if (policy.Inbound.ZeroHop || policy.Inbound.Hops <= 1) && (policy.Outbound.ZeroHop || policy.Outbound.Hops <= 1) {
+		return daemonNetDBDedicatedHedgeTimeoutMillis
+	}
+	return 0
 }
 
 // daemonReplySender is the single production reply route for NetDB control

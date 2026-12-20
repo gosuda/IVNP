@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -48,6 +49,12 @@ func (s *requestTestSender) snapshot() []foundation.I2NPMessage {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return append([]foundation.I2NPMessage(nil), s.messages...)
+}
+
+func (s *requestTestSender) peersSnapshot() []foundation.Hash {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]foundation.Hash(nil), s.peers...)
 }
 
 func (s *requestTestSender) contextErrors() []error {
@@ -1595,5 +1602,292 @@ func TestRequestManagerCompletesExhaustedParentImmediatelyWhenChildRefreshFails(
 	}
 	if pending := manager.Pending(); pending != 0 {
 		t.Fatalf("pending after cascade = %d, want 0", pending)
+	}
+}
+
+func TestRequestManagerHedgeDisabledRemainsAlphaOne(t *testing.T) {
+	database := NewDatabase(foundation.Hash{}, DefaultBucketCapacity)
+	addRequestTestFloodfill(database, requestTestHash(1))
+	addRequestTestFloodfill(database, requestTestHash(2))
+	sender := new(requestTestSender)
+	now := uint64(100)
+	manager, err := NewRequestManager(database, sender, requestTestRoute{gateway: requestTestHash(8)}, RequestManagerConfig{
+		Capacity: 2, MaxCandidates: 4, TimeoutMillis: 10_000, Now: func() uint64 { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer manager.Close()
+
+	if _, err := manager.LookupLeaseSet(t.Context(), requestTestHash(9)); err != nil {
+		t.Fatal(err)
+	}
+	manager.active.Wait()
+	if got := len(sender.snapshot()); got != 1 {
+		t.Fatalf("initial sends = %d, want 1", got)
+	}
+	next, ok := manager.NextDeadlineMillis()
+	if !ok || next != 100+databaseLookupAttemptTimeout {
+		t.Fatalf("NextDeadlineMillis = (%d, %t), want (%d, true)", next, ok, 100+databaseLookupAttemptTimeout)
+	}
+	now = 1_300
+	manager.Expire(now)
+	manager.active.Wait()
+	if got := len(sender.snapshot()); got != 1 {
+		t.Fatalf("sends at 1.2s with hedging disabled = %d, want 1", got)
+	}
+	now = 100 + databaseLookupAttemptTimeout
+	manager.Expire(now)
+	manager.active.Wait()
+	if got := len(sender.snapshot()); got != 2 {
+		t.Fatalf("sends at attempt timeout = %d, want 2", got)
+	}
+}
+
+func TestRequestManagerHedgeLaunchesSecondCandidateAndCapsAlphaAtTwo(t *testing.T) {
+	database := NewDatabase(foundation.Hash{}, DefaultBucketCapacity)
+	addRequestTestFloodfill(database, requestTestHash(1))
+	addRequestTestFloodfill(database, requestTestHash(2))
+	addRequestTestFloodfill(database, requestTestHash(3))
+	sender := new(requestTestSender)
+	now := uint64(100)
+	var deadlineChanges atomic.Int32
+	manager, err := NewRequestManager(database, sender, requestTestRoute{gateway: requestTestHash(8)}, RequestManagerConfig{
+		Capacity: 2, MaxCandidates: 4, TimeoutMillis: 10_000, HedgeTimeoutMillis: 1_200,
+		Now:              func() uint64 { return now },
+		OnDeadlineChange: func() { deadlineChanges.Add(1) },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer manager.Close()
+
+	key := requestTestHash(9)
+	waiter, err := manager.LookupLeaseSet(t.Context(), key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager.active.Wait()
+	if deadlineChanges.Load() == 0 {
+		t.Fatal("OnDeadlineChange did not fire on lookup start")
+	}
+	if next, ok := manager.NextDeadlineMillis(); !ok || next != 1_300 {
+		t.Fatalf("NextDeadlineMillis before hedge = (%d, %t), want (1300, true)", next, ok)
+	}
+	now = 1_299
+	manager.Expire(now)
+	manager.active.Wait()
+	if got := len(sender.snapshot()); got != 1 {
+		t.Fatalf("sends before hedge deadline = %d, want 1", got)
+	}
+
+	now = 1_300
+	manager.Expire(now)
+	manager.active.Wait()
+	if got := len(sender.snapshot()); got != 2 {
+		t.Fatalf("sends after hedge deadline = %d, want 2", got)
+	}
+	if next, ok := manager.NextDeadlineMillis(); !ok || next <= now {
+		t.Fatalf("NextDeadlineMillis after hedge = (%d, %t), want > %d (no spin)", next, ok, now)
+	}
+	// Repeating Expire at the same timestamp must not exceed alpha=2.
+	manager.Expire(now)
+	manager.active.Wait()
+	if got := len(sender.snapshot()); got != 2 {
+		t.Fatalf("sends on repeated expire = %d, want 2 (alpha <= 2)", got)
+	}
+
+	manager.HandleDatabaseStore(t.Context(), foundation.I2NPDatabaseStoreMessage{Key: key, Type: foundation.I2NPStoreLeaseSet2})
+	if outcome := <-waiter; outcome.Err != nil {
+		t.Fatalf("hedged lookup completion = %#v", outcome)
+	}
+}
+
+func TestRequestManagerHedgeReferralRearmsWindow(t *testing.T) {
+	database := NewDatabase(foundation.Hash{}, DefaultBucketCapacity)
+	first, second, third := requestTestHash(1), requestTestHash(2), requestTestHash(3)
+	addRequestTestFloodfill(database, first)
+	addRequestTestFloodfill(database, third)
+	sender := new(requestTestSender)
+	now := uint64(100)
+	manager, err := NewRequestManager(database, sender, requestTestRoute{gateway: requestTestHash(8)}, RequestManagerConfig{
+		Capacity: 2, MaxCandidates: 4, TimeoutMillis: 10_000, HedgeTimeoutMillis: 1_200,
+		Now: func() uint64 { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer manager.Close()
+
+	key := requestTestHash(9)
+	if _, err := manager.LookupLeaseSet(t.Context(), key); err != nil {
+		t.Fatal(err)
+	}
+	manager.active.Wait()
+	msgs := sender.snapshot()
+	if len(msgs) != 1 {
+		t.Fatalf("initial sends = %d, want 1", len(msgs))
+	}
+	firstQueried := sender.peersSnapshot()[0]
+
+	now = 500
+	addRequestTestFloodfill(database, second)
+	manager.HandleDatabaseSearchReply(t.Context(), foundation.I2NPDatabaseSearchReplyMessage{
+		Key: key, From: firstQueried, Peers: second[:],
+	})
+	manager.active.Wait()
+	if got := len(sender.snapshot()); got != 2 {
+		t.Fatalf("sends after healthy referral = %d, want 2", got)
+	}
+	// Re-armed hedge deadline must be 500 + 1200 = 1700, not stale 1300.
+	if next, ok := manager.NextDeadlineMillis(); !ok || next != 1_700 {
+		t.Fatalf("NextDeadlineMillis after referral = (%d, %t), want (1700, true)", next, ok)
+	}
+	now = 1_300
+	manager.Expire(now)
+	manager.active.Wait()
+	if got := len(sender.snapshot()); got != 2 {
+		t.Fatalf("sends at old hedge deadline = %d, want 2", got)
+	}
+	now = 1_700
+	manager.Expire(now)
+	manager.active.Wait()
+	if got := len(sender.snapshot()); got != 3 {
+		t.Fatalf("sends at re-armed hedge deadline = %d, want 3", got)
+	}
+}
+
+type failPeerRequestSender struct {
+	mu      sync.Mutex
+	failSet map[foundation.Hash]error
+	peers   []foundation.Hash
+}
+
+func (s *failPeerRequestSender) Send(_ context.Context, peer RouterRef, _ foundation.I2NPMessage) error {
+	s.mu.Lock()
+	s.peers = append(s.peers, peer.Hash)
+	err := s.failSet[peer.Hash]
+	s.mu.Unlock()
+	return err
+}
+
+func TestRequestManagerHedgePartialSendFailurePreservesActiveCandidate(t *testing.T) {
+	database := NewDatabase(foundation.Hash{}, DefaultBucketCapacity)
+	ff1, ff2 := requestTestHash(1), requestTestHash(2)
+	addRequestTestFloodfill(database, ff1)
+	addRequestTestFloodfill(database, ff2)
+	now := uint64(100)
+	key := requestTestHash(9)
+	// Determine which candidate is picked second and fail only its Send().
+	rk := RoutingKey(key, now)
+	failTarget := ff2
+	if distanceLess(rk, ff2, ff1) {
+		failTarget = ff1
+	}
+	sender := &failPeerRequestSender{failSet: map[foundation.Hash]error{failTarget: errors.New("boom")}}
+	manager, err := NewRequestManager(database, sender, requestTestRoute{gateway: requestTestHash(8)}, RequestManagerConfig{
+		Capacity: 2, MaxCandidates: 4, TimeoutMillis: 10_000, HedgeTimeoutMillis: 1_200,
+		Now: func() uint64 { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer manager.Close()
+
+	waiter, err := manager.LookupLeaseSet(t.Context(), key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager.active.Wait()
+
+	now = 1_300
+	manager.Expire(now)
+	manager.active.Wait()
+
+	// Candidate 2's send error must not terminate the lookup while Candidate 1 is unsettled.
+	select {
+	case outcome := <-waiter:
+		t.Fatalf("partial hedge failure prematurely completed lookup: %#v", outcome)
+	default:
+	}
+	if pending := manager.Pending(); pending != 1 {
+		t.Fatalf("pending after partial hedge failure = %d, want 1", pending)
+	}
+	manager.HandleDatabaseStore(t.Context(), foundation.I2NPDatabaseStoreMessage{Key: key, Type: foundation.I2NPStoreLeaseSet2})
+	if outcome := <-waiter; outcome.Err != nil {
+		t.Fatalf("store completion after partial hedge failure = %#v", outcome)
+	}
+}
+
+type multiInFlightSendSender struct {
+	entered chan foundation.Hash
+	ctxs    chan context.Context
+	release map[foundation.Hash]chan struct{}
+}
+
+func (s *multiInFlightSendSender) Send(ctx context.Context, peer RouterRef, _ foundation.I2NPMessage) error {
+	s.ctxs <- ctx
+	s.entered <- peer.Hash
+	<-s.release[peer.Hash]
+	return nil
+}
+
+func TestRequestManagerHedgeStoreCompletionDefersCancelUntilAllInFlightReturn(t *testing.T) {
+	database := NewDatabase(foundation.Hash{}, DefaultBucketCapacity)
+	ff1, ff2 := requestTestHash(1), requestTestHash(2)
+	addRequestTestFloodfill(database, ff1)
+	addRequestTestFloodfill(database, ff2)
+	now := uint64(100)
+	sender := &multiInFlightSendSender{
+		entered: make(chan foundation.Hash, 2),
+		ctxs:    make(chan context.Context, 2),
+		release: map[foundation.Hash]chan struct{}{
+			ff1: make(chan struct{}),
+			ff2: make(chan struct{}),
+		},
+	}
+	manager, err := NewRequestManager(database, sender, requestTestRoute{gateway: requestTestHash(8)}, RequestManagerConfig{
+		Capacity: 2, MaxCandidates: 4, TimeoutMillis: 10_000, HedgeTimeoutMillis: 1_200,
+		Now: func() uint64 { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer manager.Close()
+
+	key := requestTestHash(9)
+	waiter, err := manager.LookupLeaseSet(t.Context(), key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstPeer := <-sender.entered
+	ctx1 := <-sender.ctxs
+
+	// Hedge fires while Candidate 1 is still blocked in Send.
+	now = 1_300
+	manager.Expire(now)
+	secondPeer := <-sender.entered
+	ctx2 := <-sender.ctxs
+
+	manager.HandleDatabaseStore(t.Context(), foundation.I2NPDatabaseStoreMessage{Key: key, Type: foundation.I2NPStoreLeaseSet2})
+	if outcome := <-waiter; outcome.Err != nil {
+		t.Fatalf("store completion = %#v", outcome)
+	}
+	if ctx1.Err() != nil || ctx2.Err() != nil {
+		t.Fatalf("in-flight contexts canceled early: ctx1=%v ctx2=%v", ctx1.Err(), ctx2.Err())
+	}
+
+	// Releasing only the first must still keep the second's context uncanceled.
+	close(sender.release[firstPeer])
+	time.Sleep(10 * time.Millisecond)
+	if ctx2.Err() != nil {
+		t.Fatalf("second in-flight context canceled while still active: %v", ctx2.Err())
+	}
+
+	// Once the final in-flight send returns, the shared request context is canceled.
+	close(sender.release[secondPeer])
+	manager.active.Wait()
+	if ctx1.Err() == nil || ctx2.Err() == nil {
+		t.Fatalf("shared request context not canceled after all sends finished: ctx1=%v ctx2=%v", ctx1.Err(), ctx2.Err())
 	}
 }

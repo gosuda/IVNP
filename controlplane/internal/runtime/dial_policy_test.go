@@ -8,6 +8,7 @@ import (
 	"gosuda.org/ivnp/controlplane/internal/tunnel"
 	"gosuda.org/ivnp/dataplane"
 	"gosuda.org/ivnp/foundation"
+	"gosuda.org/ivnp/interfaces/destination"
 	"gosuda.org/ivnp/state"
 )
 
@@ -167,5 +168,39 @@ func TestPeerAddressPolicyFollowsNetworkProfileAndID(t *testing.T) {
 		PeerAddressPolicy: state.ConfigurationPeerAddressPolicyAny,
 	}) {
 		t.Fatal("PeerAddressPolicyAny unexpectedly enabled dedicated throughput profile on public netId=2")
+	}
+}
+
+func TestNetDBHedgeTimeoutPolicy(t *testing.T) {
+	oneHop := destination.TunnelPoolConfig{
+		Inbound:  destination.TunnelDirectionConfig{Hops: 1},
+		Outbound: destination.TunnelDirectionConfig{Hops: 1},
+	}
+	zeroHop := destination.TunnelPoolConfig{
+		Inbound:  destination.TunnelDirectionConfig{ZeroHop: true},
+		Outbound: destination.TunnelDirectionConfig{ZeroHop: true},
+	}
+	twoHop := destination.TunnelPoolConfig{
+		Inbound:  destination.TunnelDirectionConfig{Hops: 2},
+		Outbound: destination.TunnelDirectionConfig{Hops: 1},
+	}
+	publicNet := state.ConfigurationNetwork{ID: 2, Profile: state.ConfigurationNetworkProfilePublic}
+	dedicatedNet2 := state.ConfigurationNetwork{ID: 2, Profile: state.ConfigurationNetworkProfileDedicated}
+	dedicated105 := state.ConfigurationNetwork{ID: 105, Profile: state.ConfigurationNetworkProfileDedicated}
+
+	if got := netdbHedgeTimeoutMillis(publicNet, zeroHop); got != 0 {
+		t.Fatalf("public netId=2 zero-hop hedge = %d, want 0", got)
+	}
+	if got := netdbHedgeTimeoutMillis(dedicatedNet2, zeroHop); got != 0 {
+		t.Fatalf("netId=2 dedicated override hedge = %d, want 0", got)
+	}
+	if got := netdbHedgeTimeoutMillis(dedicated105, twoHop); got != 0 {
+		t.Fatalf("dedicated 2-hop hedge = %d, want 0", got)
+	}
+	if got := netdbHedgeTimeoutMillis(dedicated105, oneHop); got != daemonNetDBDedicatedHedgeTimeoutMillis {
+		t.Fatalf("dedicated 1-hop hedge = %d, want %d", got, daemonNetDBDedicatedHedgeTimeoutMillis)
+	}
+	if got := netdbHedgeTimeoutMillis(dedicated105, zeroHop); got != daemonNetDBDedicatedHedgeTimeoutMillis {
+		t.Fatalf("dedicated 0-hop hedge = %d, want %d", got, daemonNetDBDedicatedHedgeTimeoutMillis)
 	}
 }

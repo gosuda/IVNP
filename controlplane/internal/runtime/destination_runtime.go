@@ -428,6 +428,7 @@ type destinationRuntimeFactory struct {
 	publicationTokens        *netdb.PublicationTokenRegistry
 	metrics                  *observability.Registry
 	logger                   *slog.Logger
+	onNetDBDeadlineChange    func()
 	requestTunnelMaintenance func(*destinationRuntime)
 	prepareTunnel            func(context.Context, foundation.Hash) error
 	seedRouterInfo           tunnel.RouterInfoSeeder
@@ -688,7 +689,8 @@ func (f *destinationRuntimeFactory) create(name string, local *foundation.LocalD
 		seedReplyRouterInfo: f.seedRouterInfo,
 	}, replyRoute, netdb.RequestManagerConfig{
 		Capacity: f.cfg.NetDB.LookupCapacity, MaxCandidates: daemonNetDBLookupCandidates, MaxWaiters: 64,
-		TimeoutMillis: daemonDestinationNetDBLookupTimeoutMillis, Now: f.now, Metrics: f.metrics, Responders: f.responders, Logger: f.logger,
+		TimeoutMillis: daemonDestinationNetDBLookupTimeoutMillis, HedgeTimeoutMillis: netdbHedgeTimeoutMillis(f.cfg.Network, tunnelPolicy),
+		Now: f.now, OnDeadlineChange: f.onNetDBDeadlineChange, Metrics: f.metrics, Responders: f.responders, Logger: f.logger,
 	})
 	if err != nil {
 		return nil, err
