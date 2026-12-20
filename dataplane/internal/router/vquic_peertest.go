@@ -402,6 +402,7 @@ func (m *VQUICManager) drainPendingProbesLocked() []*vquicPendingProbe {
 		out = append(out, p)
 	}
 	clear(m.peerTest.pendingProbes)
+	m.syncPendingProbeCountLocked()
 	return out
 }
 
@@ -604,6 +605,7 @@ func (m *VQUICManager) startPeerTestWithBob(bobPeer foundation.Hash, explicitPor
 		return false
 	}
 	m.peerTest.pendingProbes[probeCID] = probe
+	m.syncPendingProbeCountLocked()
 	m.recomputeNextProbeWorkLocked()
 	m.mu.Unlock()
 
@@ -752,6 +754,7 @@ func (m *VQUICManager) removeAndWipePendingProbe(cid [dataplanevquic.ConnIDLen]b
 	m.mu.Lock()
 	if cur := m.peerTest.pendingProbes[cid]; cur == expected {
 		delete(m.peerTest.pendingProbes, cid)
+		m.syncPendingProbeCountLocked()
 		m.recomputeNextProbeWorkLocked()
 	}
 	m.mu.Unlock()
@@ -1343,6 +1346,7 @@ func (m *VQUICManager) rejectProbeAsInconclusive(probe *vquicPendingProbe, count
 	m.mu.Lock()
 	if m.peerTest.pendingProbes[probe.probeCID] == probe {
 		delete(m.peerTest.pendingProbes, probe.probeCID)
+		m.syncPendingProbeCountLocked()
 	}
 	if !m.closed && len(m.peerTest.rejectedBobs) < vquicPeerTestMaxFailedBobs {
 		m.peerTest.rejectedBobs[probe.bobPrefix] = nowNano + int64(vquicPeerTestFailedBobTTL)
@@ -1727,6 +1731,7 @@ func (m *VQUICManager) processPendingPeerTestWork(nowNano int64) {
 				}
 			}
 		}
+		m.syncPendingProbeCountLocked()
 		for k, exp := range m.peerTest.failedBobs {
 			if nowNano >= exp {
 				delete(m.peerTest.failedBobs, k)

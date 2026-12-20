@@ -1408,6 +1408,7 @@ func TestSSU2EstablishReleasesEvictedIdleSession(t *testing.T) {
 	manager.bindings = TransportBindings{Clock: WallClock{}}
 	manager.sessionsByPeer[peer] = stale
 	manager.sessionsByID[stale.receiveID] = stale
+	manager.publishSessionMapsLocked()
 	manager.mu.Unlock()
 	if _, err = manager.establish(context.Background(), peer); !errors.Is(err, ErrSSU2Session) {
 		t.Fatalf("establish without database = %v, want ErrSSU2Session", err)
@@ -1520,6 +1521,7 @@ func TestSSU2SessionRequestKeepsStaleSessionUntilSessionConfirmed(t *testing.T) 
 		bobManager.mu.Lock()
 		bobManager.sessionsByID[stale.receiveID] = stale
 		bobManager.sessionsByPeer[alice.Hash()] = stale
+		bobManager.publishSessionMapsLocked()
 		bobManager.mu.Unlock()
 
 		initiator, err := dataplanessu2.NewInitiator(bobPub, bobIntro, 100, 300, 2)
@@ -1908,6 +1910,7 @@ func TestSSU2CanceledEgressConsumesSealedPacketNumber(t *testing.T) {
 		manager.ctx = managerCtx
 		manager.sessionsByPeer[peer] = session
 		manager.sessionsByID[session.receiveID] = session
+		manager.publishSessionMapsLocked()
 		manager.bindings = TransportBindings{Clock: WallClock{}}
 		manager.mu.Unlock()
 		manager.egressFree = make(chan *ssu2EgressSlot)
@@ -2401,6 +2404,7 @@ func newSSU2SendTestHarness(t *testing.T) (*SSU2Manager, *ssu2TransportSession) 
 	manager.ctx = managerCtx
 	manager.sessionsByPeer[peer] = session
 	manager.sessionsByID[session.receiveID] = session
+	manager.publishSessionMapsLocked()
 	manager.bindings = TransportBindings{Clock: WallClock{}}
 	manager.mu.Unlock()
 	manager.egressFree = free
@@ -2538,6 +2542,7 @@ func TestSSU2TerminationStillDrainsI2NPDispatchBatch(t *testing.T) {
 	}
 	manager.sessionsByPeer[peer] = session
 	manager.sessionsByID[session.receiveID] = session
+	manager.publishSessionMapsLocked()
 	manager.mu.Unlock()
 	manager.handleDataFrom(session, packet, netip.AddrPort{})
 	if got := delivered.Load(); got != 1 {

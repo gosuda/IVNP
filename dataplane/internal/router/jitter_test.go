@@ -346,7 +346,7 @@ func TestVQUICKeepaliveIdleSuppressionAndVariablePadding(t *testing.T) {
 		keepalive:   20 * time.Second,
 		idleTimeout: 10 * time.Minute,
 	}
-	mgr.runtimeState.Store(&vquicRuntimeState{egressRing: egress})
+	mgr.runtimeState.Store(&vquicRuntimeState{egressRings: []*vquicEgressRing{egress}})
 
 	sess := &vquicSession{
 		peer:              foundation.Hash{1},

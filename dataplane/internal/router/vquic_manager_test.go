@@ -143,6 +143,7 @@ func TestVQUICMaintenanceZeroAllocIdleSkip(t *testing.T) {
 	mgr.mu.Lock()
 	mgr.sessionsByPeer[peer] = sess
 	mgr.sessionsByCID[sess.localCID] = sess
+	mgr.publishSessionMapsLocked()
 	mgr.activeSessions.Store(1)
 	mgr.mu.Unlock()
 	t.Cleanup(sess.close)
@@ -192,6 +193,7 @@ func BenchmarkVQUICMaintenanceIdleTick(b *testing.B) {
 		mgr.sessionsByCID[cid] = sess
 		b.Cleanup(sess.close)
 	}
+	mgr.publishSessionMapsLocked()
 	mgr.mu.Unlock()
 	mgr.activeSessions.Store(32)
 	scratch := make([]*vquicSession, 0, 32)
@@ -384,6 +386,7 @@ func TestVQUICManagerUnregistersCIDOnSessionClose(t *testing.T) {
 	mgr.mu.Lock()
 	mgr.sessionsByPeer[peer1] = sess1
 	mgr.sessionsByCID[cid1] = sess1
+	mgr.publishSessionMapsLocked()
 	mgr.activeSessions.Store(1)
 	mgr.mu.Unlock()
 
@@ -405,6 +408,7 @@ func TestVQUICManagerUnregistersCIDOnSessionClose(t *testing.T) {
 	mgr.mu.Lock()
 	mgr.sessionsByPeer[peer2] = sess2
 	mgr.sessionsByCID[cid2] = sess2
+	mgr.publishSessionMapsLocked()
 	mgr.activeSessions.Store(1)
 	mgr.mu.Unlock()
 	mgr.removeSession(sess2)
@@ -419,6 +423,7 @@ func TestVQUICManagerUnregistersCIDOnSessionClose(t *testing.T) {
 	mgr.mu.Lock()
 	mgr.sessionsByPeer[peer3] = sess3
 	mgr.sessionsByCID[cid3] = sess3
+	mgr.publishSessionMapsLocked()
 	mgr.activeSessions.Store(1)
 	mgr.mu.Unlock()
 	if dropped := mgr.ResetSessions(); dropped != 1 {
@@ -869,7 +874,7 @@ func TestVQUICMaintainSessionDelegatesTXFlushToEgressLoop(t *testing.T) {
 	now := time.Unix(1_750_000_000, 0)
 	mgr, sess, _ := makeVQUICTestSessionWithCiphers(t, now)
 	ring := newVQUICEgressRing(16, 2)
-	mgr.runtimeState.Store(&vquicRuntimeState{egressRing: ring})
+	mgr.runtimeState.Store(&vquicRuntimeState{egressRings: []*vquicEgressRing{ring}})
 	t.Cleanup(func() {
 		ring.closeAndDrain()
 	})
@@ -1068,7 +1073,7 @@ func TestVQUICInstallSessionMigratesCrossedDialI2NPFrames(t *testing.T) {
 	mgr.ctx = ctx
 	mgr.bindings = TransportBindings{LocalInfo: staticLocalInfo{hash: localHash}, Clock: transportTestClock{now: now}}
 	mgr.mu.Unlock()
-	mgr.runtimeState.Store(&vquicRuntimeState{egressRing: ring})
+	mgr.runtimeState.Store(&vquicRuntimeState{egressRings: []*vquicEgressRing{ring}})
 
 	// Install non-preferred outbound session first.
 	displaced := mgr.newSession(peer, false, [dataplanevquic.ConnIDLen]byte{1}, [dataplanevquic.ConnIDLen]byte{2}, remote, nil, nil, 1, 0, now)
@@ -1242,6 +1247,7 @@ func TestVQUICInstallSessionMigratesCrossedDialI2NPFrames(t *testing.T) {
 	oldOutbound.mu.Unlock()
 	mgr.mu.Lock()
 	mgr.sessionsByPeer[peer] = oldOutbound
+	mgr.publishSessionMapsLocked()
 	mgr.mu.Unlock()
 	freshInbound := mgr.newSession(peer, true, [dataplanevquic.ConnIDLen]byte{9}, [dataplanevquic.ConnIDLen]byte{10}, remote, nil, nil, 1, 0, now)
 	defer freshInbound.close()
@@ -1297,6 +1303,7 @@ func TestVQUICInstallSessionMigratesCrossedDialI2NPFrames(t *testing.T) {
 	overflowSrc.mu.Unlock()
 	mgr.mu.Lock()
 	mgr.sessionsByPeer[peer] = overflowSrc
+	mgr.publishSessionMapsLocked()
 	mgr.mu.Unlock()
 
 	liveWinner := mgr.newSession(peer, true, [dataplanevquic.ConnIDLen]byte{13}, [dataplanevquic.ConnIDLen]byte{14}, remote, liveSendCipher, nil, 1, 0, now)
@@ -1425,6 +1432,7 @@ func TestVQUICAwaitServerReplyBuffersEarlyReorderedDataPacket(t *testing.T) {
 	}
 	tracker.replyCh <- slices.Clone(pkt2)
 	mgr.outboundBySCID[dcid] = tracker
+	mgr.syncOutboundPendingCountLocked()
 	mgr.mu.Unlock()
 
 	sess := mgr.newSession(foundation.Hash{0x44}, false, dcid, dcid, remote, nil, recvCipher2, 1, 0, now)

@@ -514,6 +514,7 @@ func (m *VQUICManager) openPunchedOutbound(ctx context.Context, req VQUICPunchDi
 	} else {
 		m.outboundBySCID[localSCID] = tracker
 	}
+	m.syncOutboundPendingCountLocked()
 	m.mu.Unlock()
 	installed := false
 	defer func() {

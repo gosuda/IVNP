@@ -460,6 +460,7 @@ func (m *VQUICManager) detachOutboundTracker(
 	} else {
 		delete(m.outboundBySCID, localSCID)
 	}
+	m.syncOutboundPendingCountLocked()
 	m.mu.Unlock()
 	tracker.mu.Lock()
 	tracker.detached = true
@@ -498,6 +499,7 @@ func (m *VQUICManager) detachAndDrainOutboundTrackerLocked(
 	} else {
 		delete(m.outboundBySCID, localSCID)
 	}
+	m.syncOutboundPendingCountLocked()
 	tracker.mu.Lock()
 	tracker.detached = true
 	var drained [vquicMaxEarlyServerPackets][]byte

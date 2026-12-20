@@ -62,7 +62,7 @@ func newVQUICRXHarness(initialRemote netip.AddrPort) *vquicRXHarness {
 	if err != nil {
 		panic(err)
 	}
-	mgr.runtimeState.Store(&vquicRuntimeState{egressRing: egress})
+	mgr.runtimeState.Store(&vquicRuntimeState{egressRings: []*vquicEgressRing{egress}})
 	localCID := [dataplanevquic.ConnIDLen]byte{1, 2, 3, 4, 5, 6, 7, 8}
 	nowNano := mgr.nowNano()
 	sess := &vquicSession{
@@ -371,7 +371,7 @@ func TestVQUICDeadPeerKeepaliveDoesNotPreventIdleTimeout(t *testing.T) {
 				sendCipher.Wipe()
 				t.Fatalf("NewVQUICManager: %v", err)
 			}
-			mgr.runtimeState.Store(&vquicRuntimeState{ctx: t.Context(), egressRing: egress})
+			mgr.runtimeState.Store(&vquicRuntimeState{ctx: t.Context(), egressRings: []*vquicEgressRing{egress}})
 
 			peer := foundation.Hash{9}
 			nowNano := mgr.nowNano()
@@ -388,6 +388,7 @@ func TestVQUICDeadPeerKeepaliveDoesNotPreventIdleTimeout(t *testing.T) {
 			mgr.mu.Lock()
 			mgr.sessionsByPeer[peer] = sess
 			mgr.sessionsByCID[sess.localCID] = sess
+			mgr.publishSessionMapsLocked()
 			mgr.mu.Unlock()
 			defer func() {
 				var batch [16]vquicEgressPacket

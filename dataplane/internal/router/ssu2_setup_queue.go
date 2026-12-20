@@ -51,6 +51,17 @@ func (m *SSU2Manager) resolveEstablishedSession(packet []byte, remote netip.Addr
 	if err != nil {
 		return nil, 0
 	}
+	// Linearized lock-free fast path: load inboundPendingCount BEFORE
+	// sessionMaps (matching writer's publishSessionMapsLocked-before-decrement).
+	if m.outboundOnly || m.inboundPendingCount.Load() == 0 {
+		if snap := m.sessionMaps.Load(); snap != nil {
+			session := snap.byID[destination]
+			if session == nil {
+				return nil, 0
+			}
+			return session, destination
+		}
+	}
 	m.mu.RLock()
 	session := m.sessionsByID[destination]
 	var pending *ssu2InboundPending

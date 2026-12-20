@@ -277,6 +277,7 @@ func TestNTCP2SendRetiresBrokenSessionOnWriteError(t *testing.T) {
 		ntcp.ctx = t.Context()
 		ntcp.metrics = metrics
 		ntcp.sessions[peer] = session
+		ntcp.publishSessionsLocked()
 		ntcp.activeSessions.Store(1)
 		ntcp.mu.Unlock()
 
@@ -351,6 +352,7 @@ func TestNTCP2SendRetiresBrokenSessionOnWriteError(t *testing.T) {
 		peer2 := foundation.Hash{0x43}
 		ntcp.mu.Lock()
 		ntcp.sessions[peer2] = session2
+		ntcp.publishSessionsLocked()
 		ntcp.activeSessions.Store(1)
 		ntcp.mu.Unlock()
 
@@ -682,6 +684,7 @@ func TestVTLSSessionSenderCloseWritesAndErrorTranslation(t *testing.T) {
 	mgr.mu.Lock()
 	mgr.ctx = ctx
 	mgr.sessions[peer] = clientSess
+	mgr.publishSessionsLocked()
 	mgr.mu.Unlock()
 
 	sender := vtlsSessionSender{manager: mgr, peer: peer, session: clientSess}
@@ -719,6 +722,7 @@ func TestVTLSSessionSenderCloseWritesAndErrorTranslation(t *testing.T) {
 	// Oversized payload must return foundation.I2NPErrPayloadTooLarge even after displacement.
 	mgr.mu.Lock()
 	mgr.sessions[peer] = serverSess // distinct pointer simulating winner
+	mgr.publishSessionsLocked()
 	mgr.mu.Unlock()
 	oversized := managerHotPathMessage()
 	oversized.Payload = make([]byte, foundation.I2NPI2PDMaxPayload+1)
@@ -803,6 +807,7 @@ func TestVTLSSessionSenderCloseWritesAndErrorTranslation(t *testing.T) {
 			mgr2.mu.Lock()
 			mgr2.ctx = t.Context()
 			mgr2.sessions[peer2] = clientSess2
+			mgr2.publishSessionsLocked()
 			mgr2.mu.Unlock()
 			sender2 := vtlsSessionSender{manager: mgr2, peer: peer2, session: clientSess2}
 
@@ -830,6 +835,7 @@ func TestVTLSSessionSenderCloseWritesAndErrorTranslation(t *testing.T) {
 
 			mgr2.mu.Lock()
 			mgr2.sessions[peer2] = serverSess2
+			mgr2.publishSessionsLocked()
 			mgr2.mu.Unlock()
 			if err := clientSess2.CloseWrites(dataplanevtls.FrameClose); err != nil {
 				t.Fatalf("clientSess2.CloseWrites: %v", err)
@@ -878,6 +884,7 @@ func TestNTCP2SessionSenderCloseWritesAndErrorTranslation(t *testing.T) {
 		ntcp.started = true
 		ntcp.ctx = t.Context()
 		ntcp.sessions[peer] = clientSess
+		ntcp.publishSessionsLocked()
 		ntcp.activeSessions.Store(1)
 		ntcp.mu.Unlock()
 
@@ -920,6 +927,7 @@ func TestNTCP2SessionSenderCloseWritesAndErrorTranslation(t *testing.T) {
 		// Displaced session translates ErrWriteClosed to ErrSessionUnavailable.
 		ntcp.mu.Lock()
 		ntcp.sessions[peer] = serverSess
+		ntcp.publishSessionsLocked()
 		ntcp.mu.Unlock()
 		if err := sender.Send(t.Context(), managerHotPathMessage()); !errors.Is(err, ErrSessionUnavailable) {
 			t.Fatalf("displaced write-closed NTCP2 Send = %v, want ErrSessionUnavailable", err)
@@ -960,6 +968,7 @@ func TestNTCP2SessionSenderCloseWritesAndErrorTranslation(t *testing.T) {
 		peer2 := foundation.Hash{0x45}
 		ntcp.mu.Lock()
 		ntcp.sessions[peer2] = clientSess2
+		ntcp.publishSessionsLocked()
 		ntcp.mu.Unlock()
 		sender2 := ntcp2SessionSender{manager: ntcp, peer: peer2, session: clientSess2}
 
@@ -986,6 +995,7 @@ func TestNTCP2SessionSenderCloseWritesAndErrorTranslation(t *testing.T) {
 
 		ntcp.mu.Lock()
 		ntcp.sessions[peer2] = serverSess2
+		ntcp.publishSessionsLocked()
 		ntcp.mu.Unlock()
 
 		close2Done := make(chan error, 1)
@@ -1059,6 +1069,7 @@ func TestNTCP2SessionSenderCloseWritesAndErrorTranslation(t *testing.T) {
 		ntcp.sessions[peer3] = agedSess
 		ntcp.sessionsInbound[peer3] = preferIn
 		ntcp.sessionsCreated[peer3] = ntcp.clockNowLocked().Add(-10 * time.Second)
+		ntcp.publishSessionsLocked()
 		ntcp.mu.Unlock()
 		if !ntcp.installContext(t.Context(), peer3, newSess, !preferIn) {
 			t.Fatal("aged preferred NTCP2 session rejected opposite-direction reconnect")
@@ -1139,6 +1150,7 @@ func TestSSU2SessionSenderDisplacementErrorTranslation(t *testing.T) {
 		aliceManager.sessionsByPeer[bob.Hash()] = replacement
 		aliceManager.sessionsByID[replacement.receiveID] = replacement
 		delete(aliceManager.sessionsByID, orig.receiveID)
+		aliceManager.publishSessionMapsLocked()
 		aliceManager.mu.Unlock()
 		orig.sendMu.Lock()
 		orig.closing = true
@@ -1162,6 +1174,7 @@ func TestSSU2SessionSenderDisplacementErrorTranslation(t *testing.T) {
 		aliceManager.sessionsByPeer[bob.Hash()] = orig
 		aliceManager.sessionsByID[orig.receiveID] = orig
 		delete(aliceManager.sessionsByID, replacement.receiveID)
+		aliceManager.publishSessionMapsLocked()
 		aliceManager.mu.Unlock()
 
 		// Reserve enough sendWindowRemaining for fragment 0 only, so fragment 1
@@ -1185,6 +1198,7 @@ func TestSSU2SessionSenderDisplacementErrorTranslation(t *testing.T) {
 		aliceManager.sessionsByPeer[bob.Hash()] = replacement
 		aliceManager.sessionsByID[replacement.receiveID] = replacement
 		delete(aliceManager.sessionsByID, orig.receiveID)
+		aliceManager.publishSessionMapsLocked()
 		aliceManager.mu.Unlock()
 		orig.sendMu.Lock()
 		orig.closing = true
@@ -1305,6 +1319,7 @@ func TestSSU2NonCanonicalDrainTTLKeepaliveAndDropSession(t *testing.T) {
 		}
 		extra.touch(aliceManager.nowLocked())
 		aliceManager.sessionsByID[extra.receiveID] = extra
+		aliceManager.publishSessionMapsLocked()
 		aliceManager.mu.Unlock()
 
 		if !aliceManager.DropSession(bob.Hash()) {

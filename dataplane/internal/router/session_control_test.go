@@ -91,6 +91,7 @@ func testNTCP2ControlCancellation(t *testing.T, name string) {
 		manager.started = true
 		manager.ctx = t.Context()
 		manager.sessions[peer] = session
+		manager.publishSessionsLocked()
 		manager.mu.Unlock()
 		sender, err := manager.PreparedSession(peer)
 		if err != nil {
@@ -117,6 +118,7 @@ func testNTCP2ControlCancellation(t *testing.T, name string) {
 			<-conn.entered
 			manager.mu.Lock()
 			manager.sessions[peer] = replacement
+			manager.publishSessionsLocked()
 			manager.mu.Unlock()
 		} else {
 			bulkDone = make(chan error, 1)
@@ -145,6 +147,7 @@ func testNTCP2ControlCancellation(t *testing.T, name string) {
 		if name == "queued writer" {
 			manager.mu.Lock()
 			manager.sessions[peer] = replacement
+			manager.publishSessionsLocked()
 			manager.mu.Unlock()
 		}
 		if err := manager.Send(t.Context(), peer, managerHotPathMessage()); err != nil {
@@ -348,6 +351,7 @@ func TestNTCP2CompletedWriteNotRetiredByConcurrentCancel(t *testing.T) {
 		manager.started = true
 		manager.ctx = t.Context()
 		manager.sessions[peer] = session
+		manager.publishSessionsLocked()
 		manager.mu.Unlock()
 
 		sender, err := manager.PreparedSession(peer)

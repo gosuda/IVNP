@@ -131,6 +131,18 @@ func (m *SSU2Manager) PreparedSession(peer foundation.Hash) (SessionSender, erro
 }
 
 func (m *SSU2Manager) sessionForSend(peer foundation.Hash) *ssu2TransportSession {
+	if rt := m.runtime.Load(); rt != nil {
+		if !m.runtimeRunning(rt) {
+			return nil
+		}
+		if snap := m.sessionMaps.Load(); snap != nil {
+			session := snap.byPeer[peer]
+			if session == nil || session.idle(m.now(), m.idleTimeout) {
+				return nil
+			}
+			return session
+		}
+	}
 	m.mu.RLock()
 	session := m.sessionsByPeer[peer]
 	active := m.runningLocked() && session != nil && !session.idle(m.nowLocked(), m.idleTimeout)

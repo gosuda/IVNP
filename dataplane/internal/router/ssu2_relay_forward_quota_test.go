@@ -42,6 +42,7 @@ func TestSSU2RelayForwardsAreCappedPerAliceSource(t *testing.T) {
 	manager.relayStoreJobs = make(chan ssu2RelayStoreJob, manager.maxPending)
 	manager.sessionsByID[charlieSession.receiveID] = charlieSession
 	manager.sessionsByPeer[charlie.Hash()] = charlieSession
+	manager.publishSessionMapsLocked()
 	manager.introducers[relayTag] = charlie.Hash()
 	manager.mu.Unlock()
 

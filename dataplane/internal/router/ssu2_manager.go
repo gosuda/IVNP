@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"math/bits"
 	"net"
 	"net/netip"
@@ -234,6 +235,11 @@ type ssu2Runtime struct {
 	ackQueue          chan *ssu2TransportSession
 }
 
+type ssu2SessionMaps struct {
+	byPeer map[foundation.Hash]*ssu2TransportSession
+	byID   map[uint64]*ssu2TransportSession
+}
+
 // SSU2Manager is the native UDP SSU2 transport manager. It performs the
 // address-validation retry exchange, Noise XK setup, fragmented Session
 // Confirmed reassembly, RouterInfo/static-key binding validation, and delivery
@@ -249,6 +255,8 @@ type SSU2Manager struct {
 	introductionEndpoint  func() (netip.AddrPort, error)
 	// runtime publishes immutable post-Start state for lock-free hot-path reads.
 	runtime atomic.Pointer[ssu2Runtime]
+	// sessionMaps publishes immutable COW session-lookup maps for lock-free RX/TX.
+	sessionMaps atomic.Pointer[ssu2SessionMaps]
 	// +checklocks:mu
 	conn UDPSocket
 	// +checklocks:mu
@@ -358,9 +366,11 @@ type SSU2Manager struct {
 	// allocated for dispatchFree at ssu2DispatchQueueSize, same as before, but
 	// lets them come into existence lazily under load instead of all at
 	// Start().
-	dispatchFreeBudget    atomic.Int32
-	activeSessions        atomic.Int32
-	tokenSecret           [sha256.Size]byte
+	dispatchFreeBudget   atomic.Int32
+	activeSessions       atomic.Int32
+	outboundPendingCount atomic.Int32
+	inboundPendingCount  atomic.Int32
+	tokenSecret          [sha256.Size]byte
 	ipv6Available         atomic.Bool
 	closing               atomic.Bool
 	networkID             uint8
@@ -1597,7 +1607,7 @@ func NewSSU2Manager(config SSU2ManagerConfig) (*SSU2Manager, error) {
 	if _, err := rand.Read(tokenSecret[:]); err != nil {
 		return nil, err
 	}
-	return &SSU2Manager{
+	manager := &SSU2Manager{
 		peers:                 config.Peers,
 		staticPrivate:         append([]byte(nil), config.StaticPrivate...),
 		introKey:              append([]byte(nil), config.IntroKey...),
@@ -1643,7 +1653,31 @@ func NewSSU2Manager(config SSU2ManagerConfig) (*SSU2Manager, error) {
 		deferredRelayIntros:   make(map[uint32]ssu2DeferredRelayIntro),
 		relayIntros:           make(map[uint32]ssu2RelayIntroClaim),
 		routerInfoStores:      make(map[foundation.Hash]ssu2RouterInfoStoreSnapshot),
-	}, nil
+	}
+	manager.sessionMaps.Store(&ssu2SessionMaps{})
+	return manager, nil
+}
+
+// +checklocks:m.mu
+func (m *SSU2Manager) publishSessionMapsLocked() {
+	if m.closed {
+		m.sessionMaps.Store(&ssu2SessionMaps{})
+		return
+	}
+	m.sessionMaps.Store(&ssu2SessionMaps{
+		byPeer: maps.Clone(m.sessionsByPeer),
+		byID:   maps.Clone(m.sessionsByID),
+	})
+}
+
+// +checklocks:m.mu
+func (m *SSU2Manager) syncOutboundPendingCountLocked() {
+	m.outboundPendingCount.Store(int32(len(m.outboundAddr)))
+}
+
+// +checklocks:m.mu
+func (m *SSU2Manager) syncInboundPendingCountLocked() {
+	m.inboundPendingCount.Store(int32(len(m.inbound)))
 }
 
 // Start takes ownership of bindings.SSU2 and begins receiving authenticated
@@ -1868,6 +1902,9 @@ func (m *SSU2Manager) Close() error {
 		clear(m.peerTests)
 		clear(m.sessionsByPeer)
 		clear(m.sessionsByID)
+		m.publishSessionMapsLocked()
+		m.syncOutboundPendingCountLocked()
+		m.inboundPendingCount.Store(0)
 		m.activeSessions.Store(0)
 		m.mu.Unlock()
 		if directSock != nil {
@@ -2801,6 +2838,7 @@ func (m *SSU2Manager) establishWithClaim(ctx context.Context, peer foundation.Ha
 		m.mu.Lock()
 		if m.sessionsByPeer[peer] == existing {
 			delete(m.sessionsByPeer, peer)
+			m.publishSessionMapsLocked()
 			m.activeSessions.Store(int32(len(m.sessionsByPeer)))
 		}
 		m.mu.Unlock()
@@ -3002,6 +3040,7 @@ func (m *SSU2Manager) newOutboundToLocked(peer foundation.Hash, address ssu2Peer
 	m.outbound[peer] = pending
 	endpoint, _ := addrPortKey(pending.remote)
 	m.outboundAddr[endpoint] = pending
+	m.syncOutboundPendingCountLocked()
 	return pending, nil
 }
 
@@ -3649,29 +3688,40 @@ func (m *SSU2Manager) MatchInboundPacket(packet []byte, remote netip.AddrPort) b
 		return false
 	}
 	endpoint := netip.AddrPortFrom(remote.Addr().Unmap(), remote.Port())
-	m.mu.RLock()
-	outbound := m.outboundAddr[endpoint]
-	var outboundIntro [32]byte
-	var outboundSourceID uint64
-	hasOutbound := outbound != nil
-	if hasOutbound {
-		outboundIntro = outbound.address.intro
-		outboundSourceID = outbound.sourceID
-	}
-	m.mu.RUnlock()
-	if hasOutbound {
-		if destID, err := dataplanessu2.PeekDestinationID(packet, outboundIntro[:]); err == nil && destID == outboundSourceID {
-			return true
+	// Load pending counts BEFORE sessionMaps snapshot (publish-before-decrement).
+	hasOutboundPending := m.outboundPendingCount.Load() > 0
+	hasInboundPending := !m.outboundOnly && m.inboundPendingCount.Load() > 0
+	snap := m.sessionMaps.Load()
+	if hasOutboundPending {
+		m.mu.RLock()
+		outbound := m.outboundAddr[endpoint]
+		var outboundIntro [32]byte
+		var outboundSourceID uint64
+		hasOutbound := outbound != nil
+		if hasOutbound {
+			outboundIntro = outbound.address.intro
+			outboundSourceID = outbound.sourceID
+		}
+		m.mu.RUnlock()
+		if hasOutbound {
+			if destID, err := dataplanessu2.PeekDestinationID(packet, outboundIntro[:]); err == nil && destID == outboundSourceID {
+				return true
+			}
 		}
 	}
 	// Check established Data/SessionConfirmed sessions first (99.9%+ of traffic)
 	// before falling back to handshake SessionRequest/OutOfSession probes.
 	if destinationID, err := dataplanessu2.PeekDestinationID(packet, m.introKey); err == nil {
-		m.mu.RLock()
-		matched := m.sessionsByID[destinationID] != nil || (!m.outboundOnly && m.inbound[destinationID] != nil)
-		m.mu.RUnlock()
-		if matched {
+		if snap != nil && snap.byID[destinationID] != nil {
 			return true
+		}
+		if hasInboundPending || snap == nil {
+			m.mu.RLock()
+			matched := m.sessionsByID[destinationID] != nil || (!m.outboundOnly && m.inbound[destinationID] != nil)
+			m.mu.RUnlock()
+			if matched {
+				return true
+			}
 		}
 	}
 	if !m.outboundOnly {
@@ -3687,12 +3737,17 @@ func (m *SSU2Manager) handlePacket(packet []byte, remote netip.AddrPort) {
 	// A retry or SessionCreated is address-bound to a single local pending
 	// connection and is the only inbound class whose first header key is remote.
 	endpoint := netip.AddrPortFrom(remote.Addr().Unmap(), remote.Port())
-	m.mu.RLock()
-	outbound := m.outboundAddr[endpoint]
-	m.mu.RUnlock()
-	if outbound != nil {
-		if m.handleOutbound(packet, outbound) {
-			return
+	hasOutboundPending := m.outboundPendingCount.Load() > 0
+	hasInboundPending := !m.outboundOnly && m.inboundPendingCount.Load() > 0
+	snap := m.sessionMaps.Load()
+	if hasOutboundPending {
+		m.mu.RLock()
+		outbound := m.outboundAddr[endpoint]
+		m.mu.RUnlock()
+		if outbound != nil {
+			if m.handleOutbound(packet, outbound) {
+				return
+			}
 		}
 	}
 
@@ -3703,10 +3758,18 @@ func (m *SSU2Manager) handlePacket(packet []byte, remote netip.AddrPort) {
 		}
 	}
 	if destinationID, err := dataplanessu2.PeekDestinationID(packet, m.introKey); err == nil {
-		m.mu.RLock()
-		pending := m.inbound[destinationID]
-		session := m.sessionsByID[destinationID]
-		m.mu.RUnlock()
+		var (
+			pending *ssu2InboundPending
+			session *ssu2TransportSession
+		)
+		if !hasInboundPending && snap != nil {
+			session = snap.byID[destinationID]
+		} else {
+			m.mu.RLock()
+			pending = m.inbound[destinationID]
+			session = m.sessionsByID[destinationID]
+			m.mu.RUnlock()
+		}
 		// A pending handshake on an established session's connection ID only
 		// receives packets from its own endpoint; the session keeps the rest.
 		acceptInboundPending := !m.outboundOnly && pending != nil
@@ -4569,6 +4632,7 @@ func (m *SSU2Manager) handleSessionRequest(packet []byte, remote net.Addr, heade
 			return
 		}
 		delete(m.inbound, header.DestinationID)
+		m.syncInboundPendingCountLocked()
 		m.mu.Unlock()
 		pending.releaseSensitive()
 	})
@@ -4624,6 +4688,7 @@ func (m *SSU2Manager) handleSessionRequest(packet []byte, remote net.Addr, heade
 	m.inboundSequence++
 	pending.sequence = m.inboundSequence
 	m.inbound[header.DestinationID] = pending
+	m.syncInboundPendingCountLocked()
 	retained = true
 	m.mu.Unlock()
 	if err = m.writeTo(created, remote); err != nil {
@@ -4787,6 +4852,7 @@ func (m *SSU2Manager) processSessionConfirmedLocked(packet []byte, pending *ssu2
 		return
 	}
 	delete(m.inbound, destinationID)
+	m.syncInboundPendingCountLocked()
 	canonical := m.sessionsByPeer[session.peer] == session
 	var canceledOutbound *ssu2OutboundPending
 	if canonical && preferInboundSession(m.bindings.LocalInfo, session.peer) {
@@ -4919,14 +4985,20 @@ func (m *SSU2Manager) maybeSendKeepalive(session *ssu2TransportSession, now time
 
 // +checklocks:m.mu
 func (m *SSU2Manager) removeSessionLocked(session *ssu2TransportSession) {
+	changed := false
 	removed := false
 	if m.sessionsByID[session.receiveID] == session {
 		delete(m.sessionsByID, session.receiveID)
+		changed = true
 	}
 	if m.sessionsByPeer[session.peer] == session {
 		delete(m.sessionsByPeer, session.peer)
 		m.activeSessions.Store(int32(len(m.sessionsByPeer)))
+		changed = true
 		removed = true
+	}
+	if changed {
+		m.publishSessionMapsLocked()
 	}
 	if removed && m.metrics != nil {
 		m.metrics.IncTransportDisconnections()
@@ -5759,6 +5831,14 @@ func (m *SSU2Manager) sessionActive(session *ssu2TransportSession) bool {
 //
 // +checklocksexclude:m.mu
 func (m *SSU2Manager) sessionLive(session *ssu2TransportSession) bool {
+	if rt := m.runtime.Load(); rt != nil {
+		if !m.runtimeRunning(rt) {
+			return false
+		}
+		if snap := m.sessionMaps.Load(); snap != nil {
+			return snap.byID[session.receiveID] == session
+		}
+	}
 	m.mu.RLock()
 	live := m.runningLocked() && m.sessionsByID[session.receiveID] == session
 	m.mu.RUnlock()
@@ -6585,6 +6665,7 @@ func (m *SSU2Manager) installSessionLocked(session *ssu2TransportSession) (displ
 		}
 		m.sessionsByID[session.receiveID] = session
 		m.sessionsByPeer[session.peer] = session
+		m.publishSessionMapsLocked()
 		m.activeSessions.Store(int32(len(m.sessionsByPeer)))
 		return nil, true
 	}
@@ -6600,6 +6681,7 @@ func (m *SSU2Manager) installSessionLocked(session *ssu2TransportSession) (displ
 		}
 		session.drainUntilNano.Store(drainDeadline)
 		m.sessionsByID[session.receiveID] = session
+		m.publishSessionMapsLocked()
 		return priorNonCanonical, true
 	}
 	if freshOpposite {
@@ -6615,6 +6697,7 @@ func (m *SSU2Manager) installSessionLocked(session *ssu2TransportSession) (displ
 			previous.drainUntilNano.Store(drainDeadline)
 			m.sessionsByID[session.receiveID] = session
 			m.sessionsByPeer[session.peer] = session
+			m.publishSessionMapsLocked()
 			m.activeSessions.Store(int32(len(m.sessionsByPeer)))
 			return priorNonCanonical, true
 		}
@@ -6622,6 +6705,7 @@ func (m *SSU2Manager) installSessionLocked(session *ssu2TransportSession) (displ
 	delete(m.sessionsByID, previous.receiveID)
 	m.sessionsByID[session.receiveID] = session
 	m.sessionsByPeer[session.peer] = session
+	m.publishSessionMapsLocked()
 	m.activeSessions.Store(int32(len(m.sessionsByPeer)))
 	return previous, true
 }
@@ -6670,6 +6754,7 @@ func (m *SSU2Manager) finishOutboundLocked(pending *ssu2OutboundPending, err err
 	delete(m.outbound, pending.peer)
 	endpoint, _ := addrPortKey(pending.remote)
 	delete(m.outboundAddr, endpoint)
+	m.syncOutboundPendingCountLocked()
 	pending.err = err
 	pending.releaseOnExit.Store(true)
 	close(pending.ready)
@@ -6746,6 +6831,7 @@ func (m *SSU2Manager) removeInbound(destinationID uint64, pending *ssu2InboundPe
 	m.mu.Lock()
 	if m.inbound[destinationID] == pending {
 		delete(m.inbound, destinationID)
+		m.syncInboundPendingCountLocked()
 	}
 	m.mu.Unlock()
 	pending.reassemblyMu.Lock()
@@ -6761,6 +6847,7 @@ func (m *SSU2Manager) removeInboundHeld(destinationID uint64, pending *ssu2Inbou
 	m.mu.Lock()
 	if m.inbound[destinationID] == pending {
 		delete(m.inbound, destinationID)
+		m.syncInboundPendingCountLocked()
 	}
 	m.mu.Unlock()
 	if pending.timer != nil {
