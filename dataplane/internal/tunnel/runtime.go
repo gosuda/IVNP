@@ -422,8 +422,9 @@ type Runtime struct {
 	transitCtx              context.Context
 	transitCancel           context.CancelFunc
 	transitShards           []*transitShard
-	transitShardSalt        uint64
 	transitMu               sync.RWMutex
+	// +checklocks:transitMu
+	transitShardSalt uint64
 	// +checklocks:transitMu
 	transitClosed bool
 	transitWG     sync.WaitGroup
@@ -454,6 +455,17 @@ func NewRuntime(cfg RuntimeConfig) *Runtime {
 		gateway = NewGateway(nil)
 	}
 
+	var (
+		seed      [12]byte
+		initID    uint32
+		shardSalt uint64
+	)
+	if _, err := rand.Read(seed[:]); err == nil {
+		initID = binary.BigEndian.Uint32(seed[:4])
+		shardSalt = binary.LittleEndian.Uint64(seed[4:])
+	}
+	clear(seed[:])
+
 	transitCtx, transitCancel := context.WithCancel(context.Background())
 	runtime := &Runtime{
 		gateway:                 gateway,
@@ -466,13 +478,9 @@ func NewRuntime(cfg RuntimeConfig) *Runtime {
 		logger:                  cfg.Logger,
 		transitCtx:              transitCtx,
 		transitCancel:           transitCancel,
+		transitShardSalt:        shardSalt,
 	}
-	var seed [12]byte
-	if _, err := rand.Read(seed[:]); err == nil {
-		runtime.nextID.Store(binary.BigEndian.Uint32(seed[:4]))
-		runtime.transitShardSalt = binary.LittleEndian.Uint64(seed[4:])
-	}
-	clear(seed[:])
+	runtime.nextID.Store(initID)
 	runtime.sender.Store(&senderBox{sender: cfg.Sender})
 	runtime.blocks.New = func() any {
 		return &blockBatch{
@@ -549,14 +557,16 @@ func (r *Runtime) recordTransitDrop(ctx context.Context, inboundTunnel, nextTunn
 }
 
 func transitShardIndex(peer foundation.Hash, salt uint64, workers int) int {
+	if workers <= 1 {
+		return 0
+	}
 	h := salt ^ 0x9e3779b97f4a7c15
 	for off := 0; off < len(peer); off += 8 {
-		h ^= binary.LittleEndian.Uint64(peer[off : off+8])
-		h *= 0xbf58476d1ce4e5b9
-		h ^= h >> 30
+		hi, lo := bits.Mul64(h^binary.LittleEndian.Uint64(peer[off:off+8]), 0xbf58476d1ce4e5b9)
+		h = hi ^ lo
 	}
-	h *= 0x94d049bb133111eb
-	h ^= h >> 31
+	hi, lo := bits.Mul64(h^(h>>30), 0x94d049bb133111eb)
+	h = hi ^ lo
 	return int(h % uint64(workers))
 }
 

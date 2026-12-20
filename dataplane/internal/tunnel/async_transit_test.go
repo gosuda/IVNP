@@ -257,24 +257,51 @@ func TestRuntimeTransitDropMetricsRateLimitAndSendFailure(t *testing.T) {
 }
 
 func TestTransitShardIndexDecorrelatesLowBitsAcrossSalts(t *testing.T) {
-	peerA := foundation.Hash{0x05, 0x10, 0x20, 0x30, 0x01}
-	peerB := foundation.Hash{0x05, 0x10, 0x20, 0x30, 0x02}
-	for _, workers := range []int{2, 4, 8, 16} {
-		// Deterministic per (peer, salt, workers) to preserve per-peer FIFO.
-		if got1, got2 := transitShardIndex(peerA, 0x123456789abcdef0, workers), transitShardIndex(peerA, 0x123456789abcdef0, workers); got1 != got2 || got1 < 0 || got1 >= workers {
-			t.Fatalf("workers=%d non-deterministic or out-of-range shard index: %d vs %d", workers, got1, got2)
+	base := foundation.Hash{0x05, 0x10, 0x20, 0x30, 0x01}
+	// Edge guards: workers <= 1 and salt == 0 must never panic or return out-of-range.
+	for _, workers := range []int{-1, 0, 1} {
+		if got := transitShardIndex(base, 0, workers); got != 0 {
+			t.Fatalf("workers=%d salt=0 returned %d, want 0", workers, got)
 		}
-		// Peers with identical low bytes peer[:4] must not stay locked into the same shard across salts.
-		splitSeen := false
-		for s := range uint64(64) {
-			salt := (s + 1) * 0x9e3779b97f4a7c15
-			if transitShardIndex(peerA, salt, workers) != transitShardIndex(peerB, salt, workers) {
-				splitSeen = true
-				break
+	}
+
+	// Perturb bytes across every 64-bit word, including the top 3 bits of peer[31].
+	variants := []foundation.Hash{
+		func() foundation.Hash { h := base; h[4] ^= 0x03; return h }(),
+		func() foundation.Hash { h := base; h[15] ^= 0x80; return h }(),
+		func() foundation.Hash { h := base; h[23] ^= 0x80; return h }(),
+		func() foundation.Hash { h := base; h[31] ^= 0x80; return h }(),
+		func() foundation.Hash { h := base; h[31] ^= 0x40; return h }(),
+		func() foundation.Hash { h := base; h[31] ^= 0x20; return h }(),
+		func() foundation.Hash { h := base; h[7] ^= 0x80; h[12] ^= 0x02; h[15] ^= 0x80; return h }(),
+	}
+
+	for _, workers := range []int{2, 3, 4, 8, 16} {
+		if got1, got2 := transitShardIndex(base, 0, workers), transitShardIndex(base, 0, workers); got1 != got2 || got1 < 0 || got1 >= workers {
+			t.Fatalf("workers=%d salt=0 non-deterministic or out-of-range: %d vs %d", workers, got1, got2)
+		}
+		for vi, peerB := range variants {
+			splitSeen := false
+			sameSeen := false
+			for s := range uint64(64) {
+				salt := s * 0x9e3779b97f4a7c15
+				iA := transitShardIndex(base, salt, workers)
+				iB := transitShardIndex(peerB, salt, workers)
+				if iA < 0 || iA >= workers || iB < 0 || iB >= workers {
+					t.Fatalf("workers=%d variant=%d out-of-range shard: %d, %d", workers, vi, iA, iB)
+				}
+				if iA != iB {
+					splitSeen = true
+				} else {
+					sameSeen = true
+				}
 			}
-		}
-		if !splitSeen {
-			t.Fatalf("workers=%d: peers sharing low 4 bytes collided across all 64 salts", workers)
+			if !splitSeen {
+				t.Fatalf("workers=%d variant=%d collided across all 64 salts", workers, vi)
+			}
+			if workers <= 4 && !sameSeen {
+				t.Fatalf("workers=%d variant=%d never shared a shard across 64 salts (deterministic flip)", workers, vi)
+			}
 		}
 	}
 }
