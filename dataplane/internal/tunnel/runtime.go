@@ -422,6 +422,7 @@ type Runtime struct {
 	transitCtx              context.Context
 	transitCancel           context.CancelFunc
 	transitShards           []*transitShard
+	transitShardSalt        uint32
 	transitMu               sync.RWMutex
 	// +checklocks:transitMu
 	transitClosed bool
@@ -466,9 +467,11 @@ func NewRuntime(cfg RuntimeConfig) *Runtime {
 		transitCtx:              transitCtx,
 		transitCancel:           transitCancel,
 	}
-	var seed [4]byte
+	var seed [8]byte
 	if _, err := rand.Read(seed[:]); err == nil {
-		runtime.nextID.Store(binary.BigEndian.Uint32(seed[:]))
+		runtime.nextID.Store(binary.BigEndian.Uint32(seed[:4]))
+		runtime.transitShardSalt = binary.LittleEndian.Uint32(seed[4:])
+		clear(seed[:])
 	}
 	runtime.sender.Store(&senderBox{sender: cfg.Sender})
 	runtime.blocks.New = func() any {
@@ -551,7 +554,7 @@ func (r *Runtime) enqueueTransitJob(ctx context.Context, peer foundation.Hash, f
 		r.recordTransitDrop(ctx, inboundTunnelID, forwardTunnelID, peer, "closed")
 		return false
 	}
-	idx := int(binary.LittleEndian.Uint32(peer[:4]) % uint32(len(r.transitShards)))
+	idx := int((binary.LittleEndian.Uint32(peer[:4]) ^ r.transitShardSalt) % uint32(len(r.transitShards)))
 	shard := r.transitShards[idx]
 	now := time.Now()
 	shard.mu.Lock()

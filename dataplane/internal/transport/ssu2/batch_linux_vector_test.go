@@ -5,6 +5,8 @@ package ssu2
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
+	"net"
 	"net/netip"
 	"syscall"
 	"testing"
@@ -595,40 +597,154 @@ func TestLinuxUDPGRODisablesGROOnReadVectorFallback(t *testing.T) {
 	if bcA.GROEnabled() || bcA.VectorIOEnabled() {
 		t.Fatal("GROEnabled/VectorIOEnabled remained true after recvmmsg ENOSYS")
 	}
+	// Verify write vector path stays functional after read-side fallback.
+	reply, err := NewBatch(1, 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reply.Packets()[0].Len = copy(reply.Packets()[0].Data, "write-ok")
+	reply.Packets()[0].Addr = addrPort(t, connB.LocalAddr())
+	if wn, err := bcA.WriteBatchPrefix(reply, 1); err != nil || wn != 1 {
+		t.Fatalf("post-read-fallback WriteBatchPrefix = (%d, %v), want (1, nil)", wn, err)
+	}
+	gotB := readFullBatch(t, bcB, 1, 32)
+	if s := string(gotB.Packets()[0].Data[:gotB.Packets()[0].Len]); s != "write-ok" {
+		t.Fatalf("peer B received %q, want %q", s, "write-ok")
+	}
 }
 
+type sendVectorEINVALRawConn struct {
+	inner syscall.RawConn
+}
+
+func (r *sendVectorEINVALRawConn) Control(f func(fd uintptr)) error   { return r.inner.Control(f) }
+func (r *sendVectorEINVALRawConn) Read(f func(fd uintptr) bool) error { return r.inner.Read(f) }
+func (r *sendVectorEINVALRawConn) Write(func(fd uintptr) bool) error  { return syscall.EINVAL }
+
 func TestLinuxSendmmsgEINVALBadAddrDoesNotDisableVector(t *testing.T) {
-	connA := listenUDP(t)
-	defer connA.Close()
-	connB := listenUDP(t)
-	defer connB.Close()
+	t.Run("bad_port_zero_EINVAL_preserves_vector_and_GSO", func(t *testing.T) {
+		connA := listenUDP(t)
+		defer connA.Close()
+		connB := listenUDP(t)
+		defer connB.Close()
 
-	bcA, err := NewUDPBatchConn(connA)
-	if err != nil {
-		t.Fatal(err)
-	}
-	bcA.gsoDisabled.Store(false)
+		bcA, err := NewUDPBatchConn(connA)
+		if err != nil {
+			t.Fatal(err)
+		}
+		bcB, err := NewUDPBatchConn(connB)
+		if err != nil {
+			t.Fatal(err)
+		}
+		bcA.gsoDisabled.Store(false)
 
-	// IPv6 destination on an IPv4 loopback socket triggers EINVAL on both sendmmsg and WriteToUDPAddrPort.
-	badBatch, err := NewBatch(2, 64)
-	if err != nil {
-		t.Fatal(err)
-	}
-	badAddr := netip.MustParseAddrPort("[::1]:9999")
-	for i := range 2 {
-		badBatch.Packets()[i].Len = copy(badBatch.Packets()[i].Data, "bad-v6-on-v4")
-		badBatch.Packets()[i].Addr = badAddr
-	}
-	if n, err := bcA.WriteBatchPrefix(badBatch, 2); err == nil || n != 0 {
-		t.Fatalf("WriteBatchPrefix(bad family) = (%d, %v), want (0, err)", n, err)
-	}
-	if bcA.writeVectorDisabled.Load() {
-		t.Fatal("writeVectorDisabled = true after single bad-destination EINVAL")
-	}
-	if bcA.gsoDisabled.Load() {
-		t.Fatal("gsoDisabled = true after single bad-destination EINVAL")
-	}
-	if !bcA.VectorIOEnabled() {
-		t.Fatal("VectorIOEnabled() = false after single bad-destination EINVAL")
-	}
+		// Port 0 on IPv4 triggers -EINVAL in Linux udp_sendmsg on both sendmmsg and WriteToUDPAddrPort.
+		badBatch, err := NewBatch(2, 64)
+		if err != nil {
+			t.Fatal(err)
+		}
+		badAddr := netip.MustParseAddrPort("127.0.0.1:0")
+		for i := range 2 {
+			badBatch.Packets()[i].Len = copy(badBatch.Packets()[i].Data, "bad-port-zero")
+			badBatch.Packets()[i].Addr = badAddr
+		}
+		n, err := bcA.WriteBatchPrefix(badBatch, 2)
+		if n != 0 || !errors.Is(err, syscall.EINVAL) {
+			t.Fatalf("WriteBatchPrefix(port 0) = (%d, %v), want (0, EINVAL)", n, err)
+		}
+		if bcA.writeVectorDisabled.Load() {
+			t.Fatal("writeVectorDisabled = true after bad-destination EINVAL")
+		}
+		if bcA.gsoDisabled.Load() {
+			t.Fatal("gsoDisabled = true after bad-destination EINVAL")
+		}
+		if !bcA.VectorIOEnabled() {
+			t.Fatal("VectorIOEnabled() = false after bad-destination EINVAL")
+		}
+
+		// Subsequent valid write to connB must still succeed over the vector path.
+		goodBatch, err := NewBatch(1, 64)
+		if err != nil {
+			t.Fatal(err)
+		}
+		goodBatch.Packets()[0].Len = copy(goodBatch.Packets()[0].Data, "after-einval")
+		goodBatch.Packets()[0].Addr = addrPort(t, connB.LocalAddr())
+		if wn, err := bcA.WriteBatchPrefix(goodBatch, 1); err != nil || wn != 1 {
+			t.Fatalf("subsequent valid WriteBatchPrefix = (%d, %v), want (1, nil)", wn, err)
+		}
+		got := readFullBatch(t, bcB, 1, 64)
+		if s := string(got.Packets()[0].Data[:got.Packets()[0].Len]); s != "after-einval" {
+			t.Fatalf("received %q, want %q", s, "after-einval")
+		}
+	})
+
+	t.Run("sendmmsg_EINVAL_latches_when_portable_succeeds", func(t *testing.T) {
+		connA := listenUDP(t)
+		defer connA.Close()
+		connB := listenUDP(t)
+		defer connB.Close()
+
+		bcA, err := NewUDPBatchConn(connA)
+		if err != nil {
+			t.Fatal(err)
+		}
+		bcB, err := NewUDPBatchConn(connB)
+		if err != nil {
+			t.Fatal(err)
+		}
+		bcA.raw = &sendVectorEINVALRawConn{inner: bcA.raw}
+
+		out, err := NewBatch(1, 64)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out.Packets()[0].Len = copy(out.Packets()[0].Data, "latch-einval")
+		out.Packets()[0].Addr = addrPort(t, connB.LocalAddr())
+		if wn, err := bcA.WriteBatchPrefix(out, 1); err != nil || wn != 1 {
+			t.Fatalf("WriteBatchPrefix EINVAL fallback = (%d, %v), want (1, nil)", wn, err)
+		}
+		if !bcA.writeVectorDisabled.Load() {
+			t.Fatal("writeVectorDisabled = false after sendmmsg EINVAL with successful portable fallback")
+		}
+		got := readFullBatch(t, bcB, 1, 64)
+		if s := string(got.Packets()[0].Data[:got.Packets()[0].Len]); s != "latch-einval" {
+			t.Fatalf("received %q, want %q", s, "latch-einval")
+		}
+	})
+
+	t.Run("connected_sendmmsg_EINVAL_latches_when_portable_succeeds", func(t *testing.T) {
+		connB := listenUDP(t)
+		defer connB.Close()
+		bcB, err := NewUDPBatchConn(connB)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dstUDP, ok := connB.LocalAddr().(*net.UDPAddr)
+		if !ok {
+			t.Fatalf("unexpected addr type %T", connB.LocalAddr())
+		}
+		dialed, err := net.DialUDP("udp4", nil, dstUDP)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer dialed.Close()
+
+		writer := NewConnectedBatchWriter(dialed)
+		writer.raw = &sendVectorEINVALRawConn{inner: writer.raw}
+		out, err := NewBatch(1, 64)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out.Packets()[0].Len = copy(out.Packets()[0].Data, "conn-einval")
+		if wn, err := writer.WriteBatchRange(out, 0, 1); err != nil || wn != 1 {
+			t.Fatalf("WriteBatchRange EINVAL fallback = (%d, %v), want (1, nil)", wn, err)
+		}
+		if !writer.vectorDisabled.Load() {
+			t.Fatal("ConnectedBatchWriter.vectorDisabled = false after EINVAL with successful portable fallback")
+		}
+		got := readFullBatch(t, bcB, 1, 64)
+		if s := string(got.Packets()[0].Data[:got.Packets()[0].Len]); s != "conn-einval" {
+			t.Fatalf("received %q, want %q", s, "conn-einval")
+		}
+	})
 }

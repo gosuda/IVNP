@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"math"
+	"runtime"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -188,7 +189,7 @@ func TestRuntimeTransitDropMetricsRateLimitAndSendFailure(t *testing.T) {
 	failPeer := foundation.Hash{9}
 	sender := &asyncTestSender{
 		failPeer: failPeer,
-		failCh:   make(chan struct{}, 4),
+		failCh:   make(chan struct{}, 8),
 	}
 	metrics := observability.NewRegistry()
 	rt := NewRuntime(RuntimeConfig{
@@ -227,11 +228,30 @@ func TestRuntimeTransitDropMetricsRateLimitAndSendFailure(t *testing.T) {
 			t.Fatalf("HandleContext = %v", err)
 		}
 	}
-	// Close drains the async transit worker so all 8 send_failed drops are recorded.
-	if err := rt.Close(); err != nil {
-		t.Fatalf("Close = %v", err)
+	// Wait for all 8 async send_failed attempts AND their drop counter increments
+	// BEFORE calling Close() so shutdown cannot account them as "closed".
+	deadline := time.NewTimer(2 * time.Second)
+	defer deadline.Stop()
+	for range 8 {
+		select {
+		case <-sender.failCh:
+		case <-deadline.C:
+			t.Fatalf("timed out waiting for async send_failed attempts")
+		}
+	}
+	for metrics.Snapshot().Tunnel.ParticipatingDropped < 10 {
+		select {
+		case <-deadline.C:
+			t.Fatalf("ParticipatingDropped = %d before Close, want 10 (2 rate_limit + 8 send_failed)",
+				metrics.Snapshot().Tunnel.ParticipatingDropped)
+		default:
+			runtime.Gosched()
+		}
 	}
 	if got := metrics.Snapshot().Tunnel.ParticipatingDropped; got != 10 {
-		t.Fatalf("ParticipatingDropped = %d, want 10 (2 rate_limit + 8 send_failed)", got)
+		t.Fatalf("ParticipatingDropped = %d before Close, want 10 (2 rate_limit + 8 send_failed)", got)
+	}
+	if err := rt.Close(); err != nil {
+		t.Fatalf("Close = %v", err)
 	}
 }

@@ -502,7 +502,7 @@ var prometheusMetricDefs = [promMetricCount]prometheusMetricDef{
 	promTunnelClientOutboundActive:                  {"ivnp_tunnel_client_outbound_active", "Active client-owned outbound tunnels.", "gauge"},
 	promTunnelParticipatingActive:                   {"ivnp_tunnel_participating_active", "Current active participating transit tunnels.", "gauge"},
 	promTunnelParticipatingForwarded:                {"ivnp_tunnel_participating_forwarded_total", "Participating tunnel messages forwarded.", "counter"},
-	promTunnelParticipatingDropped:                  {"ivnp_tunnel_participating_dropped_total", "Participating tunnel messages dropped due to local overload or cooldown.", "counter"},
+	promTunnelParticipatingDropped:                  {"ivnp_tunnel_participating_dropped_total", "Participating tunnel messages dropped due to local overload, cooldown, shutdown, or async forward failure.", "counter"},
 	promTunnelExploratoryInboundSuccesses:           {"ivnp_tunnel_exploratory_inbound_build_successes_total", "Successful exploratory inbound builds.", "counter"},
 	promTunnelExploratoryOutboundSuccesses:          {"ivnp_tunnel_exploratory_outbound_build_successes_total", "Successful exploratory outbound builds.", "counter"},
 	promTunnelClientInboundSuccesses:                {"ivnp_tunnel_client_inbound_build_successes_total", "Successful client inbound builds.", "counter"},
