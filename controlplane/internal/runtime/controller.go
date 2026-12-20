@@ -1979,10 +1979,7 @@ func publishSSU2PeerTestResult(
 	logger *slog.Logger,
 ) {
 	if natPublisher != nil {
-		if natPublisher.HasExplicitEndpoint() {
-			return
-		}
-		if err := router.PublishPeerTestResult(ctx, localInfo, result); err != nil && ctx.Err() == nil {
+		if err := natPublisher.PublishSSU2PeerTestResult(ctx, result); err != nil && ctx.Err() == nil {
 			logger.Warn("publish peer test result", "error", err)
 		}
 		return

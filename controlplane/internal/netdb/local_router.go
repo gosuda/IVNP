@@ -13,6 +13,7 @@ import (
 var (
 	ErrLocalRouterIdentity = errors.New("netdb: local RouterInfo identity does not match signing key")
 	ErrLocalRouterReleased = errors.New("netdb: local RouterInfo has been released")
+	ErrLocalRouterStale    = errors.New("netdb: staged RouterInfo is stale or invalid")
 )
 
 // LocalRouterAddress describes one locally-advertised router transport address.
@@ -180,6 +181,8 @@ func (r *LocalRouterInfo) ReplaceContacts(contacts RouterInfoContacts) error {
 // contacts produced by StageContactsAndSign or StagePublish without mutating
 // the owning LocalRouterInfo until CommitStaged runs.
 type StagedRouterInfo struct {
+	owner       *LocalRouterInfo
+	baseVersion uint64
 	contacts    RouterInfoContacts
 	raw         []byte
 	published   uint64
@@ -202,6 +205,7 @@ func (r *LocalRouterInfo) StageContactsAndSign(contacts RouterInfoContacts, publ
 		r.mu.RUnlock()
 		return StagedRouterInfo{}, ErrLocalRouterReleased
 	}
+	baseVersion := r.version
 	raw, err := marshalLocalRouterInfo(r.identity, r.private, published, owned)
 	r.mu.RUnlock()
 	if err != nil {
@@ -212,6 +216,8 @@ func (r *LocalRouterInfo) StageContactsAndSign(contacts RouterInfoContacts, publ
 		return StagedRouterInfo{}, err
 	}
 	return StagedRouterInfo{
+		owner:       r,
+		baseVersion: baseVersion,
 		contacts:    owned,
 		raw:         raw,
 		published:   published,
@@ -228,6 +234,7 @@ func (r *LocalRouterInfo) StagePublish(published uint64) (StagedRouterInfo, erro
 		r.mu.RUnlock()
 		return StagedRouterInfo{}, ErrLocalRouterReleased
 	}
+	baseVersion := r.version
 	raw, err := marshalLocalRouterInfo(r.identity, r.private, published, r.contacts)
 	r.mu.RUnlock()
 	if err != nil {
@@ -238,9 +245,11 @@ func (r *LocalRouterInfo) StagePublish(published uint64) (StagedRouterInfo, erro
 		return StagedRouterInfo{}, err
 	}
 	return StagedRouterInfo{
-		raw:       raw,
-		published: published,
-		info:      info,
+		owner:       r,
+		baseVersion: baseVersion,
+		raw:         raw,
+		published:   published,
+		info:        info,
 	}, nil
 }
 
@@ -250,6 +259,9 @@ func (r *LocalRouterInfo) CommitStaged(staged StagedRouterInfo) error {
 	defer r.mu.Unlock()
 	if r.released || len(r.private) != ed25519.PrivateKeySize {
 		return ErrLocalRouterReleased
+	}
+	if staged.owner != r || len(staged.raw) == 0 || r.version != staged.baseVersion {
+		return ErrLocalRouterStale
 	}
 	if staged.hasContacts {
 		r.contacts = staged.contacts

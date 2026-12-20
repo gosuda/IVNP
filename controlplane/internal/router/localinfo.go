@@ -118,6 +118,8 @@ func (l *LocalRouterInfo) Hash() foundation.Hash { return l.info.Hash() }
 // ReleaseSensitive wipes the owned signing key after publication has stopped.
 func (l *LocalRouterInfo) ReleaseSensitive() {
 	if l != nil {
+		l.mu.Lock()
+		defer l.mu.Unlock()
 		l.info.ReleaseSensitive()
 	}
 }
@@ -212,6 +214,9 @@ func (l *LocalRouterInfo) SetReachabilityAndPublish(ctx context.Context, reachab
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	contacts, err := l.contactsLocked(l.addresses, reachability)
 	if err != nil {
 		return err
@@ -253,6 +258,9 @@ func (l *LocalRouterInfo) PromoteReachabilityUnlessFirewalledAndPublish(ctx cont
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if l.reachability != ReachabilityUnknown {
 		return nil
 	}
@@ -330,6 +338,9 @@ func (l *LocalRouterInfo) Publish(ctx context.Context) error {
 
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	now := uint64(l.clock.Now().UnixMilli())
 	staged, err := l.info.StagePublish(now)
 	if err != nil {

@@ -279,4 +279,26 @@ func TestLocalRouterInfoStageDoesNotMutateUntilCommit(t *testing.T) {
 	if snap, ok = owner.Snapshot(); !ok || snap.Published != 2000 {
 		t.Fatalf("Snapshot after second CommitStaged = (%d, %t), want (2000, true)", snap.Published, ok)
 	}
+	// Reject zero-value, foreign-owner, and stale staged snapshots.
+	if err = owner.CommitStaged(StagedRouterInfo{}); !errors.Is(err, ErrLocalRouterStale) {
+		t.Fatalf("CommitStaged(zero) = %v, want ErrLocalRouterStale", err)
+	}
+	otherLocal, err := foundation.GenerateLocalAddress()
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := NewLocalRouterInfo(LocalRouterInfoConfig{Local: otherLocal})
+	if err != nil {
+		t.Fatal(err)
+	}
+	foreign, err := other.StagePublish(3000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = owner.CommitStaged(foreign); !errors.Is(err, ErrLocalRouterStale) {
+		t.Fatalf("CommitStaged(foreign) = %v, want ErrLocalRouterStale", err)
+	}
+	if err = owner.CommitStaged(staged2); !errors.Is(err, ErrLocalRouterStale) {
+		t.Fatalf("CommitStaged(stale) = %v, want ErrLocalRouterStale", err)
+	}
 }

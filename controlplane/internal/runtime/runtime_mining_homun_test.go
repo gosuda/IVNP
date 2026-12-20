@@ -590,4 +590,14 @@ func TestSSU2PeerTestRespectsExplicitEndpoint(t *testing.T) {
 	if info.Reachability() != router.ReachabilityReachable {
 		t.Fatalf("SSU2 PeerTest downgraded explicit endpoint: reachability=%v", info.Reachability())
 	}
+	pub := &natMappingPublisher{
+		localInfo: info,
+		overrides: map[string]netip.AddrPort{"NTCP2": netip.MustParseAddrPort("203.0.113.10:4444")},
+	}
+	publishSSU2PeerTestResult(context.Background(), pub, nil, nil, info, dataplane.RouterPeerTestResult{
+		Outcome: dataplane.RouterPeerTestFirewalled,
+	}, slog.Default())
+	if info.Reachability() != router.ReachabilityReachable {
+		t.Fatalf("SSU2 PeerTest via natMappingPublisher downgraded explicit endpoint: reachability=%v", info.Reachability())
+	}
 }
