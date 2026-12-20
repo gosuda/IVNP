@@ -3,6 +3,8 @@ package router
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/binary"
 	"errors"
 	"net"
 	"net/netip"
@@ -108,6 +110,7 @@ type TransportMux struct {
 
 	lifecycleMu sync.Mutex
 	setupMu     sync.Mutex
+	randMu      sync.Mutex
 	setupWG     sync.WaitGroup
 	// +checklocks:lifecycleMu
 	managerCount int
@@ -665,7 +668,7 @@ func (m *TransportMux) establishSessionWithFallback(ctx context.Context, peer fo
 		primaryCh <- ensureTransportSession(primaryCtx, primary, peer, 1)
 	}()
 
-	staggerDur := m.fallbackStagger(peer)
+	staggerDur := m.fallbackStaggerForPair(peer, primary, alternate)
 	if callerBudget > 0 {
 		if half := callerBudget / 2; half > 0 && half < staggerDur {
 			staggerDur = half
@@ -769,6 +772,27 @@ func dropTransportSession(manager dataplane.RouterTransportManager, peer foundat
 	if preferred, ok := manager.(preferredSessionManager); ok {
 		preferred.DropSession(peer)
 	}
+}
+
+func (m *TransportMux) readRandom(dst []byte) (int, error) {
+	m.randMu.Lock()
+	defer m.randMu.Unlock()
+	if m.random != nil {
+		return m.random(dst)
+	}
+	return rand.Read(dst)
+}
+
+func (m *TransportMux) fallbackStaggerForPair(peer foundation.Hash, primary, alternate dataplane.RouterTransportManager) time.Duration {
+	base := m.fallbackStagger(peer)
+	if base == transportPublicFallbackStagger && primary != nil && alternate != nil && primary == m.vquic && alternate == m.vtls {
+		var raw [2]byte
+		if _, err := m.readRandom(raw[:]); err == nil {
+			return time.Second + time.Duration(binary.BigEndian.Uint16(raw[:])%401)*time.Millisecond
+		}
+		return 1200 * time.Millisecond
+	}
+	return base
 }
 
 // fallbackStagger selects a short Happy Eyeballs stagger for local/private/test
@@ -952,7 +976,7 @@ func (m *TransportMux) preferSSU2(capabilities transportCapabilities) bool {
 		return false
 	}
 	var choice [1]byte
-	if _, err := m.random(choice[:]); err != nil {
+	if _, err := m.readRandom(choice[:]); err != nil {
 		return false
 	}
 	return choice[0]&3 != 0

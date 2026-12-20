@@ -1207,6 +1207,24 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 		veilPortWarner.warnIfNon443("VQUIC", cmp.Or(cfg.VQUIC.Advertised.Port, cfg.VQUIC.Bind.Port))
 	}
 	var vtlsConcrete *dataplane.RouterVTLSManager
+	var sharedVeilPicker *dataplane.VeilSNIPicker
+	if cfg.VTLS.Enabled && cfg.VQUIC.Enabled &&
+		cfg.VTLS.DeniedProviders == cfg.VQUIC.DeniedProviders &&
+		cfg.VTLS.AllowMITMBypass == cfg.VQUIC.AllowMITMBypass {
+		seedHasher := sha256.New()
+		seedHasher.Write([]byte("ivnp-veil-picker-seed-v1"))
+		seedHasher.Write(bundle.Router.Hash[:])
+		var netIDBytes [4]byte
+		binary.BigEndian.PutUint32(netIDBytes[:], uint32(cfg.Network.ID))
+		seedHasher.Write(netIDBytes[:])
+		var pickerSeed [32]byte
+		seedHasher.Sum(pickerSeed[:0])
+		sharedVeilPicker = dataplane.VeilNewSNIPicker(dataplane.VeilSNIPickerConfig{
+			LocalSeed:       pickerSeed,
+			DeniedProviders: dataplane.VeilSNIProviderMask(cfg.VTLS.DeniedProviders),
+			AllowMITMBypass: cfg.VTLS.AllowMITMBypass,
+		})
+	}
 	if cfg.VTLS.Enabled {
 		var mgrErr error
 		vtlsConcrete, mgrErr = dataplane.RouterNewVTLSManager(dataplane.RouterVTLSManagerConfig{
@@ -1216,6 +1234,7 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 			NetworkID:                  uint8(cfg.Network.ID),
 			AllowPublicNetwork:         cfg.Network.VeilAllowed(),
 			SNIPolicy:                  vtlsExplicitPolicy,
+			SNIPicker:                  sharedVeilPicker,
 			SNIClasses:                 dataplane.VeilSNIClassMask(cfg.VTLS.SNIClasses),
 			SNISlots:                   vtlsSlots,
 			AllowedSNIs:                cfg.VTLS.SNIs,
@@ -1248,6 +1267,7 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 			NetworkID:             uint8(cfg.Network.ID),
 			AllowPublicNetwork:    cfg.Network.VeilAllowed(),
 			SNIPolicy:             vquicExplicitPolicy,
+			SNIPicker:             sharedVeilPicker,
 			SNIClasses:            dataplane.VeilSNIClassMask(cfg.VQUIC.SNIClasses),
 			SNISlots:              vquicSlots,
 			AllowedSNIs:           cfg.VQUIC.SNIs,

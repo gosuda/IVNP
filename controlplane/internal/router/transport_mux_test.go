@@ -1800,3 +1800,44 @@ func (m *deadAfterFirstSessionTransport) PreparedSession(foundation.Hash) (datap
 }
 
 func (m *deadAfterFirstSessionTransport) DropSession(foundation.Hash) bool { return false }
+
+func TestTransportMuxFallbackStaggerForPair(t *testing.T) {
+	vquic := new(muxTestTransport)
+	vtls := new(muxTestTransport)
+	ntcp2 := new(muxTestTransport)
+	ssu2 := new(muxTestTransport)
+	mux, err := NewTransportMux(TransportMuxConfig{
+		Database: controlplanenetdb.NewDatabase(foundation.Hash{}, 8),
+		VQUIC:    vquic,
+		VTLS:     vtls,
+		NTCP2:    ntcp2,
+		SSU2:     ssu2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Unknown peer falls back to public WAN stagger (2s), except public
+	// (VQUIC, VTLS) which uses randomized 1.0s-1.4s jitter.
+	peer := foundation.Hash{9}
+	mux.random = bytes.NewReader([]byte{0x00, 0x00, 0x01, 0x90}).Read // 0 and 400
+	if got := mux.fallbackStaggerForPair(peer, vquic, vtls); got != time.Second {
+		t.Fatalf("public (VQUIC, VTLS) min stagger = %v, want %v", got, time.Second)
+	}
+	if got := mux.fallbackStaggerForPair(peer, vquic, vtls); got != 1400*time.Millisecond {
+		t.Fatalf("public (VQUIC, VTLS) max stagger = %v, want %v", got, 1400*time.Millisecond)
+	}
+	// When random fails, fallback is 1.2s midpoint.
+	if got := mux.fallbackStaggerForPair(peer, vquic, vtls); got != 1200*time.Millisecond {
+		t.Fatalf("public (VQUIC, VTLS) fallback stagger = %v, want %v", got, 1200*time.Millisecond)
+	}
+	// Non-Veil public pairs remain strictly at 2s.
+	if got := mux.fallbackStaggerForPair(peer, ssu2, ntcp2); got != transportPublicFallbackStagger {
+		t.Fatalf("public (SSU2, NTCP2) stagger = %v, want %v", got, transportPublicFallbackStagger)
+	}
+	if got := mux.fallbackStaggerForPair(peer, ntcp2, ssu2); got != transportPublicFallbackStagger {
+		t.Fatalf("public (NTCP2, SSU2) stagger = %v, want %v", got, transportPublicFallbackStagger)
+	}
+	if got := mux.fallbackStaggerForPair(peer, vtls, vquic); got != transportPublicFallbackStagger {
+		t.Fatalf("public (VTLS, VQUIC) stagger = %v, want %v", got, transportPublicFallbackStagger)
+	}
+}
