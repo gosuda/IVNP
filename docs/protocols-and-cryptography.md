@@ -47,7 +47,7 @@ IVNP implements I2P's post-quantum hybrid LeaseSet2 encryption types using FIPS-
 
 ### 1.5 Legacy ElGamal-2048 & GOST R 34.10 / Streebog
 
-- **ElGamal-2048 (`cryptography/elgamal.go`)**: Uses the 2048-bit MODP Group 14 prime $p$ and generator $g = 2$. `EncryptElGamal` formats a 222-byte plaintext into a 255-byte block (`0xFF || SHA256(plaintext)[32] || plaintext[222]`) and outputs a 514-byte wire ciphertext (`0x00 || a[256] || 0x00 || b[256]`).
+- **ElGamal-2048 (`cryptography/elgamal.go`)**: Uses the 2048-bit MODP Group 14 prime $p$ and generator $g = 2$. `EncryptElGamal` formats a 222-byte plaintext into a 255-byte block (`0xFF || SHA256(plaintext)[32] || plaintext[222]`) and outputs a 514-byte wire ciphertext (`0x00 || a[256] || 0x00 || b[256]`). Both `EncryptElGamal` and `DecryptElGamal` enforce prime-order-$q$ subgroup membership (`2 <= y, a <= p - 2`, `Jacobi(y, p) == 1`, and constant-time `a^q == 1 mod p` for $q = (p - 1)/2$) and wipe key and plaintext buffers before returning.
 - **GOST R 34.11-2012 Streebog & GOST R 34.10-2012 (`streebog.go`, `curve.go`)**: Implements 256-bit (`Sum256`) and 512-bit (`Sum512`) Streebog hashing and Weierstrass curve signature verification (`Verify256`, `Verify512`) as stateless L1 primitives. The foundation verifier does not dispatch to them: the I2P specification reserves signing types `9` and `10`, Java I2P cannot verify them, and one variable-time `big.Int` verification costs several milliseconds. `VerifySignature` therefore refuses both types with `ErrUnsupportedSignature` before any curve arithmetic, so a remote `RouterInfo`, `LeaseSet`, streaming `FROM` identity, or offline transient key that claims GOST is rejected at constant cost.
 
 ---
