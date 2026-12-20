@@ -570,3 +570,24 @@ func (s *miningSimSockets) ListenUDP(_ context.Context, endpoint dataplane.Route
 	}
 	return s.host.ListenUDP(netip.AddrPortFrom(s.host.Addr(), port))
 }
+
+func TestSSU2PeerTestRespectsExplicitEndpoint(t *testing.T) {
+	local, err := foundation.GenerateLocalAddress()
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := router.NewLocalRouterInfo(router.LocalRouterInfoConfig{NetworkID: 2, Local: local})
+	if err != nil {
+		t.Fatal(err)
+	}
+	info.SetReachability(router.ReachabilityReachable)
+	var explicit atomic.Bool
+	explicit.Store(true)
+	var mu sync.Mutex
+	publishSSU2PeerTestResult(context.Background(), nil, &explicit, &mu, info, dataplane.RouterPeerTestResult{
+		Outcome: dataplane.RouterPeerTestFirewalled,
+	}, slog.Default())
+	if info.Reachability() != router.ReachabilityReachable {
+		t.Fatalf("SSU2 PeerTest downgraded explicit endpoint: reachability=%v", info.Reachability())
+	}
+}

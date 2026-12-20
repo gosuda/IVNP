@@ -3,9 +3,11 @@ package router
 import (
 	"context"
 	"errors"
+	"net/netip"
 	"testing"
 	"time"
 
+	"gosuda.org/ivnp/controlplane/internal/netdb"
 	controlplanenetdb "gosuda.org/ivnp/controlplane/internal/netdb"
 	"gosuda.org/ivnp/foundation"
 	"gosuda.org/ivnp/observability"
@@ -246,6 +248,78 @@ func TestLocalRouterInfoRejectsMalformedOptionsAndCanceledPublication(t *testing
 	}
 	if owner.Snapshot().Bytes() != nil {
 		t.Fatal("canceled publication created a snapshot")
+	}
+}
+
+type testLocalInfoClock func() time.Time
+
+func (c testLocalInfoClock) Now() time.Time { return c() }
+
+func TestLocalRouterInfoFailedAdmitLeavesSnapshotAndReachabilityUnchanged(t *testing.T) {
+	local, err := foundation.GenerateLocalAddress()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var nowMs int64 = 5000
+	clock := testLocalInfoClock(func() time.Time { return time.UnixMilli(nowMs) })
+
+	// Unpublished LocalRouterInfo must stay unpublished when AdmitRouterInfo fails.
+	dbMismatch := netdb.NewDatabaseForNetwork(foundation.Hash{}, netdb.DefaultBucketCapacity, 99)
+	unpub, err := NewLocalRouterInfo(LocalRouterInfoConfig{
+		NetworkID: 2,
+		Local:     local,
+		Database:  dbMismatch,
+		Clock:     clock,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = unpub.SetReachabilityAndPublish(context.Background(), ReachabilityReachable); err == nil {
+		t.Fatal("expected AdmitRouterInfo rejection on network ID mismatch")
+	}
+	if unpub.Snapshot().Bytes() != nil {
+		t.Fatal("failed admission fabricated a non-empty snapshot on unpublished LocalRouterInfo")
+	}
+	if unpub.Reachability() != ReachabilityUnknown {
+		t.Fatalf("reachability changed on failed admission: got %v", unpub.Reachability())
+	}
+
+	// Previously published LocalRouterInfo must preserve exact prior timestamp and bytes.
+	db := netdb.NewDatabaseForNetwork(foundation.Hash{}, netdb.DefaultBucketCapacity, 2)
+	pub, err := NewLocalRouterInfo(LocalRouterInfoConfig{
+		NetworkID: 2,
+		Local:     local,
+		Database:  db,
+		Clock:     clock,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = pub.ReplaceAddresses([]PublishedAddress{{
+		Transport: "NTCP2",
+		Options:   []MappingOption{{Key: "host", Value: "198.51.100.1"}, {Key: "port", Value: "12345"}},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if err = pub.Publish(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	before := pub.Snapshot()
+	// Swap in mismatched network database so AdmitRouterInfo deterministically fails.
+	pub.mu.Lock()
+	pub.database = dbMismatch
+	pub.mu.Unlock()
+	if _, err = pub.UpdateTransportEndpointsAndPublish(context.Background(), map[string]netip.AddrPort{
+		"NTCP2": netip.MustParseAddrPort("198.51.100.2:23456"),
+	}); err == nil {
+		t.Fatal("expected AdmitRouterInfo rejection on network ID mismatch")
+	}
+	after := pub.Snapshot()
+	if after.Published != before.Published || string(after.Bytes()) != string(before.Bytes()) {
+		t.Fatalf("failed UpdateTransportEndpointsAndPublish altered snapshot: before.Published=%d after.Published=%d", before.Published, after.Published)
+	}
+	if pub.Reachability() != ReachabilityUnknown {
+		t.Fatalf("reachability changed on failed update: got %v", pub.Reachability())
 	}
 }
 

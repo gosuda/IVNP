@@ -577,22 +577,23 @@ type Controller struct {
 	ssu2TokenStore *router.SSU2TokenStore
 	ssu2TokenCache router.SSU2TokenCache
 	// +checklocks:stateMu
-	responders       *netdb.ResponderProfiles
-	transport        dataplane.RouterTransportManager
-	vquic            *dataplane.RouterVQUICManager
-	punchCoord       *router.DirectPunchCoordinator
-	bootstrapPeers   []foundation.Hash
-	warmTokenPeers   []foundation.Hash
-	explorer         *netdb.Explorer
-	localInfo        *router.LocalRouterInfo
-	natPublisher     *natMappingPublisher
-	explicitEndpoint *atomic.Bool
-	veilPortWarner   *veilNonStandardPortWarner
-	veilNodeSeed     [32]byte
-	router           *router.Router
-	registry         *observability.Registry
-	logger           *slog.Logger
-	clock            dataplane.RouterClock
+	responders        *netdb.ResponderProfiles
+	transport         dataplane.RouterTransportManager
+	vquic             *dataplane.RouterVQUICManager
+	punchCoord        *router.DirectPunchCoordinator
+	bootstrapPeers    []foundation.Hash
+	warmTokenPeers    []foundation.Hash
+	explorer          *netdb.Explorer
+	localInfo         *router.LocalRouterInfo
+	natPublisher      *natMappingPublisher
+	explicitEndpoint  *atomic.Bool
+	endpointPublishMu *sync.Mutex
+	veilPortWarner    *veilNonStandardPortWarner
+	veilNodeSeed      [32]byte
+	router            *router.Router
+	registry          *observability.Registry
+	logger            *slog.Logger
+	clock             dataplane.RouterClock
 	// +checklocks:mu
 	admitPeer        dataplane.RouterPeerAdmissionFunc
 	service          *dataplane.RouterService
@@ -1109,6 +1110,10 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 			return nil, err
 		}
 	}
+	var natPublisher *natMappingPublisher
+	explicitEndpoint := &atomic.Bool{}
+	explicitEndpoint.Store(hasConfiguredAdvertisedHost(cfg))
+	endpointPublishMu := &sync.Mutex{}
 	var ssu2TokenStore *router.SSU2TokenStore
 	var ssu2TokenCache router.SSU2TokenCache
 	var warmTokenPeers []foundation.Hash
@@ -1126,9 +1131,7 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 			DisablePeerTestHelper:      disableSSU2Helpers,
 			SignControl:                func(message []byte) ([]byte, error) { return ed25519.Sign(bundle.Router.SigningPrivate, message), nil },
 			PublishPeerTestResult: func(ctx context.Context, result dataplane.RouterPeerTestResult) {
-				if err := router.PublishPeerTestResult(ctx, localInfo, result); err != nil && ctx.Err() == nil {
-					logger.Warn("publish peer test result", "error", err)
-				}
+				publishSSU2PeerTestResult(ctx, natPublisher, explicitEndpoint, endpointPublishMu, localInfo, result, logger)
 			},
 		})
 		if err != nil {
@@ -1232,9 +1235,6 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 		vtlsMgr = vtlsConcrete
 		vtlsPolicy = vtlsConcrete.EffectiveSNIPolicy()
 	}
-	var natPublisher *natMappingPublisher
-	explicitEndpoint := &atomic.Bool{}
-	explicitEndpoint.Store(hasConfiguredAdvertisedHost(cfg))
 	enableAutoNAT := !options.Embedded || options.AutoNAT
 	if cfg.VQUIC.Enabled {
 		var mgrErr error
@@ -1266,10 +1266,10 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 				return sig, nil
 			},
 			PublishPeerTestResult: func(ctx context.Context, result dataplane.RouterPeerTestResult) {
-				publishVQUICPeerTestResult(ctx, natPublisher, explicitEndpoint, localInfo, result, logger)
+				publishVQUICPeerTestResult(ctx, natPublisher, explicitEndpoint, endpointPublishMu, localInfo, result, logger)
 			},
 			OnPeerTestUnavailable: func(ctx context.Context) {
-				publishVQUICPeerTestUnavailable(ctx, natPublisher, explicitEndpoint, localInfo, logger)
+				publishVQUICPeerTestUnavailable(ctx, natPublisher, explicitEndpoint, endpointPublishMu, localInfo, logger)
 			},
 			PanicReporter:              reporter,
 			Metrics:                    registry,
@@ -1865,7 +1865,7 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 		lockRetryInterval:         lockRetryInterval,
 		embedded:                  options.Embedded,
 		disableClientDestinations: options.DisableClientDestinations,
-		config:                    cfg, store: store, stateLock: stateLock, bundle: bundle, database: database, netdbStore: netdbStore, explorer: explorer, localInfo: localInfo, natPublisher: natPublisher, explicitEndpoint: explicitEndpoint, veilPortWarner: veilPortWarner, veilNodeSeed: veilNodeSeed, router: runtime, registry: registry, logger: logger, clock: clock,
+		config:                    cfg, store: store, stateLock: stateLock, bundle: bundle, database: database, netdbStore: netdbStore, explorer: explorer, localInfo: localInfo, natPublisher: natPublisher, explicitEndpoint: explicitEndpoint, endpointPublishMu: endpointPublishMu, veilPortWarner: veilPortWarner, veilNodeSeed: veilNodeSeed, router: runtime, registry: registry, logger: logger, clock: clock,
 		service: service, tunnels: tunnels, transitConnector: transitConnector, pool: pool, profiles: profiles, tunnelHealth: health, replyKeys: replyKeys, buildManager: buildManager, maintainer: maintainer, requests: requests, destinations: destinations, garlicSessions: garlicSessions, garlicReceiver: garlicReceiver, statusMux: statusMux, publication: publication,
 		destinationFactory: destinationFactory, buildReplies: buildReplies, requestHandlers: requestHandlers, destinationPublishers: destinationPublishers, clientRuntimes: clientRuntimes,
 		responderStore:         responderStore,
@@ -1969,10 +1969,41 @@ func hasConfiguredAdvertisedHost(cfg state.ConfigurationOperating) bool {
 	return false
 }
 
+func publishSSU2PeerTestResult(
+	ctx context.Context,
+	natPublisher *natMappingPublisher,
+	explicitEndpoint *atomic.Bool,
+	endpointPublishMu *sync.Mutex,
+	localInfo *router.LocalRouterInfo,
+	result dataplane.RouterPeerTestResult,
+	logger *slog.Logger,
+) {
+	if natPublisher != nil {
+		if natPublisher.HasExplicitEndpoint() {
+			return
+		}
+		if err := router.PublishPeerTestResult(ctx, localInfo, result); err != nil && ctx.Err() == nil {
+			logger.Warn("publish peer test result", "error", err)
+		}
+		return
+	}
+	if endpointPublishMu != nil {
+		endpointPublishMu.Lock()
+		defer endpointPublishMu.Unlock()
+	}
+	if explicitEndpoint != nil && explicitEndpoint.Load() {
+		return
+	}
+	if err := router.PublishPeerTestResult(ctx, localInfo, result); err != nil && ctx.Err() == nil {
+		logger.Warn("publish peer test result", "error", err)
+	}
+}
+
 func publishVQUICPeerTestResult(
 	ctx context.Context,
 	natPublisher *natMappingPublisher,
 	explicitEndpoint *atomic.Bool,
+	endpointPublishMu *sync.Mutex,
 	localInfo *router.LocalRouterInfo,
 	result dataplane.RouterPeerTestResult,
 	logger *slog.Logger,
@@ -1982,6 +2013,10 @@ func publishVQUICPeerTestResult(
 			logger.Warn("publish vquic peer test result", "error", err)
 		}
 		return
+	}
+	if endpointPublishMu != nil {
+		endpointPublishMu.Lock()
+		defer endpointPublishMu.Unlock()
 	}
 	if explicitEndpoint != nil && explicitEndpoint.Load() {
 		return
@@ -1998,6 +2033,7 @@ func publishVQUICPeerTestUnavailable(
 	ctx context.Context,
 	natPublisher *natMappingPublisher,
 	explicitEndpoint *atomic.Bool,
+	endpointPublishMu *sync.Mutex,
 	localInfo *router.LocalRouterInfo,
 	logger *slog.Logger,
 ) {
@@ -2006,6 +2042,10 @@ func publishVQUICPeerTestUnavailable(
 			logger.Warn("publish vquic peer test unavailable fallback", "error", err)
 		}
 		return
+	}
+	if endpointPublishMu != nil {
+		endpointPublishMu.Lock()
+		defer endpointPublishMu.Unlock()
 	}
 	if explicitEndpoint != nil && explicitEndpoint.Load() {
 		return
@@ -3362,6 +3402,16 @@ func (d *Controller) UpdateAdvertisedAddrs(ctx context.Context, addrs []dataplan
 	var err error
 	if natPub != nil {
 		changed, err = natPub.SetEndpointOverrides(ctx, updates)
+	} else if d.endpointPublishMu != nil {
+		changed, err = func() (bool, error) {
+			d.endpointPublishMu.Lock()
+			defer d.endpointPublishMu.Unlock()
+			c, e := localInfo.UpdateTransportEndpointsAndPublish(ctx, updates)
+			if e == nil && d.explicitEndpoint != nil {
+				d.explicitEndpoint.Store(true)
+			}
+			return c, e
+		}()
 	} else {
 		changed, err = localInfo.UpdateTransportEndpointsAndPublish(ctx, updates)
 		if err == nil && d.explicitEndpoint != nil {

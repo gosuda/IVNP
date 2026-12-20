@@ -176,6 +176,90 @@ func (r *LocalRouterInfo) ReplaceContacts(contacts RouterInfoContacts) error {
 	return nil
 }
 
+// StagedRouterInfo holds a signed candidate RouterInfo and optional cloned
+// contacts produced by StageContactsAndSign or StagePublish without mutating
+// the owning LocalRouterInfo until CommitStaged runs.
+type StagedRouterInfo struct {
+	contacts    RouterInfoContacts
+	raw         []byte
+	published   uint64
+	info        foundation.NetworkDatabaseRouterInfo
+	hasContacts bool
+}
+
+// Info returns the parsed candidate RouterInfo for NetDB admission.
+func (s StagedRouterInfo) Info() foundation.NetworkDatabaseRouterInfo { return s.info }
+
+// StageContactsAndSign validates, clones, and signs contacts under r.mu.RLock
+// without mutating r.contacts, r.raw, r.published, or r.version.
+func (r *LocalRouterInfo) StageContactsAndSign(contacts RouterInfoContacts, published uint64) (StagedRouterInfo, error) {
+	owned, err := cloneRouterInfoContacts(contacts)
+	if err != nil {
+		return StagedRouterInfo{}, err
+	}
+	r.mu.RLock()
+	if r.released || len(r.private) != ed25519.PrivateKeySize {
+		r.mu.RUnlock()
+		return StagedRouterInfo{}, ErrLocalRouterReleased
+	}
+	raw, err := marshalLocalRouterInfo(r.identity, r.private, published, owned)
+	r.mu.RUnlock()
+	if err != nil {
+		return StagedRouterInfo{}, err
+	}
+	info, err := parseOwnedRouterInfo(raw)
+	if err != nil {
+		return StagedRouterInfo{}, err
+	}
+	return StagedRouterInfo{
+		contacts:    owned,
+		raw:         raw,
+		published:   published,
+		info:        info,
+		hasContacts: true,
+	}, nil
+}
+
+// StagePublish signs the current contact set under r.mu.RLock without mutating
+// r.raw, r.published, or r.version.
+func (r *LocalRouterInfo) StagePublish(published uint64) (StagedRouterInfo, error) {
+	r.mu.RLock()
+	if r.released || len(r.private) != ed25519.PrivateKeySize {
+		r.mu.RUnlock()
+		return StagedRouterInfo{}, ErrLocalRouterReleased
+	}
+	raw, err := marshalLocalRouterInfo(r.identity, r.private, published, r.contacts)
+	r.mu.RUnlock()
+	if err != nil {
+		return StagedRouterInfo{}, err
+	}
+	info, err := parseOwnedRouterInfo(raw)
+	if err != nil {
+		return StagedRouterInfo{}, err
+	}
+	return StagedRouterInfo{
+		raw:       raw,
+		published: published,
+		info:      info,
+	}, nil
+}
+
+// CommitStaged atomically installs a staged snapshot previously signed from r.
+func (r *LocalRouterInfo) CommitStaged(staged StagedRouterInfo) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.released || len(r.private) != ed25519.PrivateKeySize {
+		return ErrLocalRouterReleased
+	}
+	if staged.hasContacts {
+		r.contacts = staged.contacts
+	}
+	r.raw = staged.raw
+	r.published = staged.published
+	r.version++
+	return nil
+}
+
 // ReplaceContactsAndPublish atomically validates, signs, and swaps both the
 // contact set and signed RouterInfo snapshot under a single r.mu hold so
 // concurrent Snapshot callers never observe an empty intermediate state.

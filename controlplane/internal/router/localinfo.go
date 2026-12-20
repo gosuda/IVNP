@@ -217,8 +217,16 @@ func (l *LocalRouterInfo) SetReachabilityAndPublish(ctx context.Context, reachab
 		return err
 	}
 	now := uint64(l.clock.Now().UnixMilli())
-	info, err := l.info.ReplaceContactsAndPublish(contacts, now)
+	staged, err := l.info.StageContactsAndSign(contacts, now)
 	if err != nil {
+		return err
+	}
+	if l.database != nil {
+		if err = l.database.AdmitRouterInfo(staged.Info(), false, now); err != nil {
+			return err
+		}
+	}
+	if err = l.info.CommitStaged(staged); err != nil {
 		return err
 	}
 	l.reachability = reachability
@@ -228,12 +236,6 @@ func (l *LocalRouterInfo) SetReachabilityAndPublish(ctx context.Context, reachab
 		} else {
 			l.metrics.SetRouterReachable(0)
 		}
-	}
-	if err = ctx.Err(); err != nil {
-		return err
-	}
-	if l.database != nil {
-		return l.database.AdmitRouterInfo(info, false, now)
 	}
 	return nil
 }
@@ -259,19 +261,21 @@ func (l *LocalRouterInfo) PromoteReachabilityUnlessFirewalledAndPublish(ctx cont
 		return err
 	}
 	now := uint64(l.clock.Now().UnixMilli())
-	info, err := l.info.ReplaceContactsAndPublish(contacts, now)
+	staged, err := l.info.StageContactsAndSign(contacts, now)
 	if err != nil {
+		return err
+	}
+	if l.database != nil {
+		if err = l.database.AdmitRouterInfo(staged.Info(), false, now); err != nil {
+			return err
+		}
+	}
+	if err = l.info.CommitStaged(staged); err != nil {
 		return err
 	}
 	l.reachability = ReachabilityReachable
 	if l.metrics != nil {
 		l.metrics.SetRouterReachable(1)
-	}
-	if err = ctx.Err(); err != nil {
-		return err
-	}
-	if l.database != nil {
-		return l.database.AdmitRouterInfo(info, false, now)
 	}
 	return nil
 }
@@ -327,19 +331,16 @@ func (l *LocalRouterInfo) Publish(ctx context.Context) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	now := uint64(l.clock.Now().UnixMilli())
-	info, err := l.info.Publish(now)
+	staged, err := l.info.StagePublish(now)
 	if err != nil {
 		return err
 	}
-	if err = ctx.Err(); err != nil {
-		return err
-	}
 	if l.database != nil {
-		if err = l.database.AdmitRouterInfo(info, false, now); err != nil {
+		if err = l.database.AdmitRouterInfo(staged.Info(), false, now); err != nil {
 			return err
 		}
 	}
-	return nil
+	return l.info.CommitStaged(staged)
 }
 
 // UpdateSSU2Introducers atomically replaces only SSU/SSU2 introducer options
@@ -405,18 +406,23 @@ func (l *LocalRouterInfo) UpdateSSU2Introducers(ctx context.Context, leases []da
 	if err != nil {
 		return err
 	}
-	now := uint64(l.clock.Now().UnixMilli())
-	info, err := l.info.ReplaceContactsAndPublish(contacts, now)
-	if err != nil {
-		return err
-	}
-	l.addresses = addresses
 	if err = ctx.Err(); err != nil {
 		return err
 	}
-	if l.database != nil {
-		return l.database.AdmitRouterInfo(info, false, now)
+	now := uint64(l.clock.Now().UnixMilli())
+	staged, err := l.info.StageContactsAndSign(contacts, now)
+	if err != nil {
+		return err
 	}
+	if l.database != nil {
+		if err = l.database.AdmitRouterInfo(staged.Info(), false, now); err != nil {
+			return err
+		}
+	}
+	if err = l.info.CommitStaged(staged); err != nil {
+		return err
+	}
+	l.addresses = addresses
 	return nil
 }
 
@@ -489,17 +495,17 @@ func (l *LocalRouterInfo) UpdateTransportEndpointsAndPublish(ctx context.Context
 		return false, err
 	}
 	now := uint64(l.clock.Now().UnixMilli())
-	info, err := l.info.ReplaceContactsAndPublish(contacts, now)
+	staged, err := l.info.StageContactsAndSign(contacts, now)
 	if err != nil {
 		return false, err
 	}
 	if l.database != nil {
-		if err = l.database.AdmitRouterInfo(info, false, now); err != nil {
-			if prevContacts, prevErr := l.contactsLocked(l.addresses, l.reachability); prevErr == nil {
-				_, _ = l.info.ReplaceContactsAndPublish(prevContacts, now)
-			}
+		if err = l.database.AdmitRouterInfo(staged.Info(), false, now); err != nil {
 			return false, err
 		}
+	}
+	if err = l.info.CommitStaged(staged); err != nil {
+		return false, err
 	}
 	l.addresses = addresses
 	l.reachability = nextReachability
@@ -598,25 +604,30 @@ func (l *LocalRouterInfo) replaceAddressesPreservingIntroducersAndPublish(ctx co
 	if err != nil {
 		return err
 	}
+	if err = ctx.Err(); err != nil {
+		return err
+	}
 	now := uint64(l.clock.Now().UnixMilli())
-	info, err := l.info.ReplaceContactsAndPublish(contacts, now)
+	staged, err := l.info.StageContactsAndSign(contacts, now)
 	if err != nil {
+		return err
+	}
+	if l.database != nil {
+		if err = l.database.AdmitRouterInfo(staged.Info(), false, now); err != nil {
+			return err
+		}
+	}
+	if err = l.info.CommitStaged(staged); err != nil {
 		return err
 	}
 	l.addresses = cloned
 	l.reachability = nextReachability
-	if err = ctx.Err(); err != nil {
-		return err
-	}
 	if l.metrics != nil {
 		if l.reachability == ReachabilityReachable {
 			l.metrics.SetRouterReachable(1)
 		} else {
 			l.metrics.SetRouterReachable(0)
 		}
-	}
-	if l.database != nil {
-		return l.database.AdmitRouterInfo(info, false, now)
 	}
 	return nil
 }

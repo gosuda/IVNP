@@ -239,3 +239,44 @@ func TestLocalRouterInfoRejectsSignAndPublishAfterReleaseSensitive(t *testing.T)
 		t.Fatalf("ReplaceContactsAndPublish after ReleaseSensitive = %v, want ErrLocalRouterReleased", err)
 	}
 }
+
+func TestLocalRouterInfoStageDoesNotMutateUntilCommit(t *testing.T) {
+	local, err := foundation.GenerateLocalAddress()
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner, err := NewLocalRouterInfo(LocalRouterInfoConfig{Local: local})
+	if err != nil {
+		t.Fatal(err)
+	}
+	staged, err := owner.StageContactsAndSign(RouterInfoContacts{}, 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if staged.Info().Published != 1000 {
+		t.Fatalf("staged Published = %d, want 1000", staged.Info().Published)
+	}
+	if _, ok := owner.Snapshot(); ok {
+		t.Fatal("StageContactsAndSign exposed snapshot before CommitStaged")
+	}
+	if err = owner.CommitStaged(staged); err != nil {
+		t.Fatal(err)
+	}
+	snap, ok := owner.Snapshot()
+	if !ok || snap.Published != 1000 {
+		t.Fatalf("Snapshot after CommitStaged = (%d, %t), want (1000, true)", snap.Published, ok)
+	}
+	staged2, err := owner.StagePublish(2000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap, ok = owner.Snapshot(); !ok || snap.Published != 1000 {
+		t.Fatalf("StagePublish mutated snapshot to (%d, %t), want (1000, true)", snap.Published, ok)
+	}
+	if err = owner.CommitStaged(staged2); err != nil {
+		t.Fatal(err)
+	}
+	if snap, ok = owner.Snapshot(); !ok || snap.Published != 2000 {
+		t.Fatalf("Snapshot after second CommitStaged = (%d, %t), want (2000, true)", snap.Published, ok)
+	}
+}

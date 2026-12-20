@@ -192,12 +192,10 @@ func (p *directCircuitPair) OutboundEntry(now uint64) (tunnel.Entry, bool) {
 		return tunnel.Entry{}, false
 	}
 	if p.needsRenewal(p.outbound, now) {
-		if err := p.ensureLocked(now); err != nil && !p.isInstalled(p.outbound, now) {
+		_ = p.ensureLocked(now)
+		if !p.isInstalled(p.outbound, now) {
 			return tunnel.Entry{}, false
 		}
-	}
-	if !p.isInstalled(p.outbound, now) {
-		return tunnel.Entry{}, false
 	}
 	return p.outbound, true
 }
@@ -214,12 +212,10 @@ func (p *directCircuitPair) InboundLease(now uint64) (foundation.NetworkDatabase
 		return foundation.NetworkDatabaseLease{}, false
 	}
 	if p.needsRenewal(p.inbound, now) {
-		if err := p.ensureLocked(now); err != nil && !p.isInstalled(p.inbound, now) {
+		_ = p.ensureLocked(now)
+		if !p.isInstalled(p.inbound, now) {
 			return foundation.NetworkDatabaseLease{}, false
 		}
-	}
-	if !p.isInstalled(p.inbound, now) {
-		return foundation.NetworkDatabaseLease{}, false
 	}
 	return foundation.NetworkDatabaseLease{
 		Gateway:  p.localRouter,
