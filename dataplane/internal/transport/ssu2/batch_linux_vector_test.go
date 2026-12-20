@@ -444,3 +444,103 @@ func TestDrainGROPendingSplitsWipesAndClampsTruncation(t *testing.T) {
 		}
 	}
 }
+
+type sendVectorENOSYSRawConn struct {
+	inner syscall.RawConn
+}
+
+func (r *sendVectorENOSYSRawConn) Control(f func(fd uintptr)) error   { return r.inner.Control(f) }
+func (r *sendVectorENOSYSRawConn) Read(f func(fd uintptr) bool) error { return r.inner.Read(f) }
+func (r *sendVectorENOSYSRawConn) Write(func(fd uintptr) bool) error  { return syscall.ENOSYS }
+
+func TestLinuxUDPGROSurvivesSendVectorFallback(t *testing.T) {
+	connA := listenUDP(t)
+	defer connA.Close()
+	connB := listenUDP(t)
+	defer connB.Close()
+
+	bcA, err := NewUDPBatchConnWithOptions(connA, BatchOptions{EnableGRO: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Ensure GRO state is present even on restricted kernels that refuse UDP_GRO setsockopt.
+	if bcA.gro == nil {
+		bcA.gro = newUDPGROState()
+	}
+	bcA.raw = &sendVectorENOSYSRawConn{inner: bcA.raw}
+
+	bcB, err := NewUDPBatchConn(connB)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Stage one coalesced pending GRO buffer before triggering sendmmsg ENOSYS.
+	peerAddr := addrPort(t, connB.LocalAddr())
+	copy(bcA.gro.bufs[0][:10], []byte("gro-seg-01"))
+	copy(bcA.gro.bufs[0][10:20], []byte("gro-seg-02"))
+	bcA.gro.pending[0] = groPendingBuf{
+		slot:    0,
+		msgLen:  20,
+		gsoSize: 10,
+		addr:    peerAddr,
+		hasGSO:  true,
+	}
+	bcA.gro.count = 1
+
+	// Trigger sendmmsg fallback via ENOSYS on WriteBatchPrefix.
+	out, err := NewBatch(1, 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out.Packets()[0].Len = copy(out.Packets()[0].Data, "send-fb")
+	out.Packets()[0].Addr = peerAddr
+	if n, err := bcA.WriteBatchPrefix(out, 1); err != nil || n != 1 {
+		t.Fatalf("WriteBatchPrefix fallback = (%d, %v), want (1, nil)", n, err)
+	}
+	if !bcA.writeVectorDisabled.Load() {
+		t.Fatal("writeVectorDisabled = false after sendmmsg ENOSYS")
+	}
+	if bcA.readVectorDisabled.Load() {
+		t.Fatal("readVectorDisabled = true after sendmmsg ENOSYS")
+	}
+	if bcA.GSOEnabled() {
+		t.Fatal("GSOEnabled() = true after writeVectorDisabled")
+	}
+	if !bcA.GROEnabled() {
+		t.Fatal("GROEnabled() = false after sendmmsg fallback")
+	}
+
+	// Verify peer B received the fallback-written datagram.
+	inB := readFullBatch(t, bcB, 1, 32)
+	if got := string(inB.Packets()[0].Data[:inB.Packets()[0].Len]); got != "send-fb" {
+		t.Fatalf("peer B received %q, want %q", got, "send-fb")
+	}
+
+	// Verify bcA still drains pending GRO segments rather than bypassing readBatchGRO.
+	inA, err := NewBatch(2, 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n, err := bcA.ReadBatch(inA)
+	if err != nil || n != 2 {
+		t.Fatalf("ReadBatch pending GRO after send fallback = (%d, %v), want (2, nil)", n, err)
+	}
+	if got0, got1 := string(inA.Packets()[0].Data[:inA.Packets()[0].Len]), string(inA.Packets()[1].Data[:inA.Packets()[1].Len]); got0 != "gro-seg-01" || got1 != "gro-seg-02" {
+		t.Fatalf("GRO drained segments = (%q, %q), want (gro-seg-01, gro-seg-02)", got0, got1)
+	}
+
+	// Verify subsequent live reads still work through readBatchGRO.
+	replyOut, err := NewBatch(1, 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replyOut.Packets()[0].Len = copy(replyOut.Packets()[0].Data, "live-gro")
+	replyOut.Packets()[0].Addr = addrPort(t, connA.LocalAddr())
+	if wn, err := bcB.WriteBatchPrefix(replyOut, 1); err != nil || wn != 1 {
+		t.Fatalf("peer B reply write = (%d, %v), want (1, nil)", wn, err)
+	}
+	live := readFullBatch(t, bcA, 1, 32)
+	if got := string(live.Packets()[0].Data[:live.Packets()[0].Len]); got != "live-gro" {
+		t.Fatalf("live GRO read = %q, want %q", got, "live-gro")
+	}
+}

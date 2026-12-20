@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"gosuda.org/ivnp/foundation"
+	"gosuda.org/ivnp/observability"
 )
 
 func TestTransitRateLimiterLockFreeEdgeCases(t *testing.T) {
@@ -69,8 +70,10 @@ func TestRuntimeAsyncTransitWorkersForwardStallAndClose(t *testing.T) {
 		blockPeer: slowPeer,
 		blockCh:   make(chan struct{}),
 	}
+	metrics := observability.NewRegistry()
 	rt := NewRuntime(RuntimeConfig{
 		Sender:              sender,
+		Metrics:             metrics,
 		AsyncTransitWorkers: 2,
 		Now:                 func() uint64 { return 1_000_000 },
 	})
@@ -123,11 +126,14 @@ func TestRuntimeAsyncTransitWorkersForwardStallAndClose(t *testing.T) {
 			t.Fatalf("HandleContext(goodPeer): %v", err)
 		}
 	}
-	// Enqueue cells to stalled peer too, then Close must drain cleanly without hanging.
-	for range 4 {
+	// Exceed per-peer async queue cap for slowPeer so drops are recorded cleanly.
+	for range asyncTransitMaxPeerQueued + 4 {
 		if err := rt.HandleContext(t.Context(), makeCell(102)); err != nil {
 			t.Fatalf("HandleContext(slowPeer): %v", err)
 		}
+	}
+	if dropped := metrics.Snapshot().Tunnel.ParticipatingDropped; dropped < 3 {
+		t.Fatalf("ParticipatingDropped = %d, want >= 3 after exceeding per-peer queue cap", dropped)
 	}
 
 	timer := time.NewTimer(2 * time.Second)

@@ -29,7 +29,7 @@ const (
 	prometheusContentType    = "text/plain; version=0.0.4; charset=utf-8"
 	jsonContentType          = "application/json; charset=utf-8"
 	maxMetricsResponse       = 32768
-	prometheusPoolInitialCap = 24 * 1024
+	prometheusPoolInitialCap = 28 * 1024
 )
 
 // HealthStatus represents the node's health state.
@@ -360,6 +360,7 @@ const (
 	promTunnelClientOutboundActive
 	promTunnelParticipatingActive
 	promTunnelParticipatingForwarded
+	promTunnelParticipatingDropped
 	promTunnelExploratoryInboundSuccesses
 	promTunnelExploratoryOutboundSuccesses
 	promTunnelClientInboundSuccesses
@@ -501,6 +502,7 @@ var prometheusMetricDefs = [promMetricCount]prometheusMetricDef{
 	promTunnelClientOutboundActive:                  {"ivnp_tunnel_client_outbound_active", "Active client-owned outbound tunnels.", "gauge"},
 	promTunnelParticipatingActive:                   {"ivnp_tunnel_participating_active", "Current active participating transit tunnels.", "gauge"},
 	promTunnelParticipatingForwarded:                {"ivnp_tunnel_participating_forwarded_total", "Participating tunnel messages forwarded.", "counter"},
+	promTunnelParticipatingDropped:                  {"ivnp_tunnel_participating_dropped_total", "Participating tunnel messages dropped due to local overload or cooldown.", "counter"},
 	promTunnelExploratoryInboundSuccesses:           {"ivnp_tunnel_exploratory_inbound_build_successes_total", "Successful exploratory inbound builds.", "counter"},
 	promTunnelExploratoryOutboundSuccesses:          {"ivnp_tunnel_exploratory_outbound_build_successes_total", "Successful exploratory outbound builds.", "counter"},
 	promTunnelClientInboundSuccesses:                {"ivnp_tunnel_client_inbound_build_successes_total", "Successful client inbound builds.", "counter"},
@@ -651,6 +653,7 @@ func appendPrometheusText(output []byte, snapshot Snapshot) []byte {
 		promTunnelClientOutboundActive:                  snapshot.Tunnel.ClientOutboundActive,
 		promTunnelParticipatingActive:                   snapshot.Tunnel.ParticipatingActive,
 		promTunnelParticipatingForwarded:                snapshot.Tunnel.ParticipatingForwarded,
+		promTunnelParticipatingDropped:                  snapshot.Tunnel.ParticipatingDropped,
 		promTunnelExploratoryInboundSuccesses:           snapshot.Tunnel.ExploratoryInboundSuccesses,
 		promTunnelExploratoryOutboundSuccesses:          snapshot.Tunnel.ExploratoryOutboundSuccesses,
 		promTunnelClientInboundSuccesses:                snapshot.Tunnel.ClientInboundSuccesses,

@@ -115,7 +115,8 @@ type UDPBatchConn struct {
 	groWipePending       bool
 	closeOnce            sync.Once
 	kernelDrops          atomic.Uint64
-	vectorDisabled       atomic.Bool
+	readVectorDisabled   atomic.Bool
+	writeVectorDisabled  atomic.Bool
 	gsoDisabled          atomic.Bool
 	kernelDropAccounting bool
 }
@@ -184,19 +185,19 @@ func (c *UDPBatchConn) WriteBatchPrefix(b *Batch, count int) (int, error) {
 // rather than the portable per-datagram fallback. Only native *net.UDPConn
 // sockets with a syscall.RawConn qualify.
 func (c *UDPBatchConn) VectorIOEnabled() bool {
-	return c != nil && c.raw != nil && usesKernelVector() && !c.vectorDisabled.Load()
+	return c != nil && c.raw != nil && usesKernelVector() && !c.readVectorDisabled.Load() && !c.writeVectorDisabled.Load()
 }
 
 // GSOEnabled reports whether this connection may coalesce uniform
 // same-destination UDP trains with Linux UDP_SEGMENT (GSO).
 func (c *UDPBatchConn) GSOEnabled() bool {
-	return c.VectorIOEnabled() && !c.gsoDisabled.Load()
+	return c != nil && c.raw != nil && usesKernelVector() && !c.writeVectorDisabled.Load() && !c.gsoDisabled.Load()
 }
 
 // GROEnabled reports whether this connection uses Linux UDP_GRO receive
 // coalescing.
 func (c *UDPBatchConn) GROEnabled() bool {
-	return c != nil && c.gro != nil && c.VectorIOEnabled()
+	return c != nil && c.gro != nil && c.raw != nil && usesKernelVector() && !c.readVectorDisabled.Load()
 }
 
 // KernelDropAccounting reports whether SO_RXQ_OVFL was enabled on this socket.

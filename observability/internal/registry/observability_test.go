@@ -226,6 +226,7 @@ func TestSoakMetricsStateAndProcessGauges(t *testing.T) {
 	registry.IncGarlicECIESDHStepsReceived()
 	registry.IncGarlicTunnelClovesForwarded()
 	registry.IncTunnelParticipatingForwarded()
+	registry.IncTunnelParticipatingDropped()
 	registry.SetSSU2VectorIOEnabled(1)
 	registry.SetSSU2KernelDropAccounting(1)
 	registry.AddSSU2ReceivedDatagrams(3)
@@ -286,6 +287,7 @@ func TestSoakMetricsStateAndProcessGauges(t *testing.T) {
 		"ivnp_garlic_ecies_new_session_received_mlkem1024_total",
 		"ivnp_garlic_ecies_dh_steps_received_total",
 		"ivnp_tunnel_participating_forwarded_total",
+		"ivnp_tunnel_participating_dropped_total",
 		"ivnp_ssu2_received_datagrams_total",
 		"ivnp_ssu2_send_multi_batches_total",
 		"ivnp_ssu2_ingress_queue_depth",

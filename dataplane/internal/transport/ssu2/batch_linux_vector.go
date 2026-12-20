@@ -177,7 +177,7 @@ func recordKernelDrops(c *UDPBatchConn, drops uint64) {
 }
 
 func readBatch(c *UDPBatchConn, b *Batch) (count int, err error) {
-	if c.raw == nil || c.vectorDisabled.Load() {
+	if c.raw == nil || c.readVectorDisabled.Load() {
 		return readBatchPortable(c, b)
 	}
 	if c.gro != nil {
@@ -231,7 +231,7 @@ func readBatch(c *UDPBatchConn, b *Batch) (count int, err error) {
 		err = state.readErr
 	}
 	if state.readCount == 0 && isUnsupportedVectorErrno(err) {
-		c.vectorDisabled.Store(true)
+		c.readVectorDisabled.Store(true)
 		state.prevReadCount = len(b.packets)
 		return readBatchPortable(c, b)
 	}
@@ -332,7 +332,7 @@ func readBatchGRO(c *UDPBatchConn, b *Batch) (int, error) {
 	}
 	if g.readN == 0 && isUnsupportedVectorErrno(err) {
 		disableUDPGRO(c.raw)
-		c.vectorDisabled.Store(true)
+		c.readVectorDisabled.Store(true)
 		return readBatchPortable(c, b)
 	}
 	if err != nil || g.readN == 0 {
@@ -413,7 +413,7 @@ func normalizeReadBatch(b *Batch, state *linuxBatchState, count int) (int, error
 }
 
 func writeBatchPrefix(c *UDPBatchConn, b *Batch, count int) (written int, err error) {
-	if c.raw == nil || c.vectorDisabled.Load() {
+	if c.raw == nil || c.writeVectorDisabled.Load() {
 		return writeBatchPrefixPortable(c, b, count)
 	}
 	state := b.state.(*linuxBatchState)
@@ -514,7 +514,7 @@ func sendGSOMsgs(c *UDPBatchConn, b *Batch, state *linuxBatchState, msgCount, co
 			return sentPkts + plainWritten, plainErr
 		}
 		if sentPkts == 0 && isUnsupportedVectorErrno(err) {
-			c.vectorDisabled.Store(true)
+			c.writeVectorDisabled.Store(true)
 			return writeBatchPrefixPortable(c, b, count)
 		}
 		runtime.KeepAlive(b)
@@ -559,7 +559,7 @@ func sendPreparedPlainMsgs(c *UDPBatchConn, b *Batch, state *linuxBatchState, st
 			continue
 		}
 		if start == 0 && sent == 0 && isUnsupportedVectorErrno(err) {
-			c.vectorDisabled.Store(true)
+			c.writeVectorDisabled.Store(true)
 			return writeBatchPrefixPortable(c, b, count)
 		}
 		runtime.KeepAlive(b)

@@ -120,6 +120,7 @@ type tunnelMetrics struct {
 	clientInboundTimeouts, clientOutboundTimeouts             atomic.Uint64
 	probeSent, probeSuccess, probeTimeout                     atomic.Uint64
 	probeRTTSamples, probeRTTMicrosEWMA                       atomic.Uint64
+	participatingDropped                                      atomic.Uint64
 	_                                                         parallelism.CacheLinePad
 	participatingForwarded                                    atomic.Uint64
 }
@@ -203,6 +204,7 @@ type TunnelSnapshot struct {
 	ExploratoryInboundActive, ExploratoryOutboundActive       uint64
 	ClientInboundActive, ClientOutboundActive                 uint64
 	ParticipatingActive, ParticipatingForwarded               uint64
+	ParticipatingDropped                                      uint64
 	ExploratoryInboundSuccesses, ExploratoryOutboundSuccesses uint64
 	ClientInboundSuccesses, ClientOutboundSuccesses           uint64
 	ExploratoryInboundTimeouts, ExploratoryOutboundTimeouts   uint64
@@ -431,6 +433,7 @@ func (r *Registry) Snapshot() Snapshot {
 			ClientInboundActive: s.tunnel.clientInbound.Load(), ClientOutboundActive: s.tunnel.clientOutbound.Load(),
 			ParticipatingActive:         s.tunnel.participatingActive.Load(),
 			ParticipatingForwarded:      s.tunnel.participatingForwarded.Load(),
+			ParticipatingDropped:        s.tunnel.participatingDropped.Load(),
 			ExploratoryInboundSuccesses: s.tunnel.exploratoryInboundSuccesses.Load(), ExploratoryOutboundSuccesses: s.tunnel.exploratoryOutboundSuccesses.Load(),
 			ClientInboundSuccesses: s.tunnel.clientInboundSuccesses.Load(), ClientOutboundSuccesses: s.tunnel.clientOutboundSuccesses.Load(),
 			ExploratoryInboundTimeouts: s.tunnel.exploratoryInboundTimeouts.Load(), ExploratoryOutboundTimeouts: s.tunnel.exploratoryOutboundTimeouts.Load(),
@@ -738,6 +741,11 @@ func (r *Registry) SetTunnelParticipatingActive(v uint64) {
 func (r *Registry) IncTunnelParticipatingForwarded() {
 	if s := r.metrics(); s != nil {
 		s.tunnel.participatingForwarded.Add(1)
+	}
+}
+func (r *Registry) IncTunnelParticipatingDropped() {
+	if s := r.metrics(); s != nil {
+		s.tunnel.participatingDropped.Add(1)
 	}
 }
 func (r *Registry) IncTunnelBuildSuccess(owner TunnelOwner, direction TunnelDirection) {
