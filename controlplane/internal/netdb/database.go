@@ -56,6 +56,7 @@ type leaseEntry struct {
 
 type leaseSlot struct {
 	key            foundation.Hash
+	revision       uint64
 	version        uint64
 	earliest       uint64
 	latest         uint64
@@ -100,7 +101,9 @@ type Database struct {
 	leaseTail int32
 	// +checklocks:leasesMu
 	maxLeases int
-	networkID uint32
+	// +checklocks:leasesMu
+	nextLeaseRev uint64
+	networkID    uint32
 	gzipPool  sync.Pool
 	metrics   atomic.Pointer[observability.Registry]
 }
@@ -798,7 +801,9 @@ func (d *Database) storeLeaseEntry(key foundation.Hash, entry leaseEntry) {
 		flags |= leaseFlagHasOffline
 	}
 	if slot, exists := d.leases[key]; exists {
+		d.nextLeaseRev++
 		s := &d.leaseSlots[slot]
+		s.revision = d.nextLeaseRev
 		s.version = entry.version
 		s.earliest = entry.earliest
 		s.latest = entry.latest
@@ -817,12 +822,15 @@ func (d *Database) storeLeaseEntry(key foundation.Hash, entry leaseEntry) {
 	if d.leases == nil {
 		d.leases = make(map[foundation.Hash]uint32)
 	}
+	d.nextLeaseRev++
+	rev := d.nextLeaseRev
 	var slot uint32
 	if n := len(d.leaseFree); n > 0 {
 		slot = d.leaseFree[n-1]
 		d.leaseFree = d.leaseFree[:n-1]
 		d.leaseSlots[slot] = leaseSlot{
 			key:            key,
+			revision:       rev,
 			version:        entry.version,
 			earliest:       entry.earliest,
 			latest:         entry.latest,
@@ -839,6 +847,7 @@ func (d *Database) storeLeaseEntry(key foundation.Hash, entry leaseEntry) {
 		slot = uint32(len(d.leaseSlots))
 		d.leaseSlots = append(d.leaseSlots, leaseSlot{
 			key:            key,
+			revision:       rev,
 			version:        entry.version,
 			earliest:       entry.earliest,
 			latest:         entry.latest,
@@ -855,6 +864,24 @@ func (d *Database) storeLeaseEntry(key foundation.Hash, entry leaseEntry) {
 	d.leases[key] = slot
 	d.pushBackLeaseOrderLocked(int32(slot))
 	d.upsertLeaseExpiryLocked(slot, entry.expires)
+}
+
+// LeaseSetRevision returns the DB-wide monotonic revision assigned when key's
+// current LeaseSet entry (LS1, LS2, MetaLS, or ELS2) was stored, or 0 if no
+// entry is currently cached for key.
+//
+// +checklocksexclude:d.leasesMu
+func (d *Database) LeaseSetRevision(key foundation.Hash) uint64 {
+	if d == nil {
+		return 0
+	}
+	d.leasesMu.RLock()
+	defer d.leasesMu.RUnlock()
+	slot, exists := d.leases[key]
+	if !exists {
+		return 0
+	}
+	return d.leaseSlots[slot].revision
 }
 
 // +checklocks:d.leasesMu

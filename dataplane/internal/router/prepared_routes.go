@@ -544,19 +544,25 @@ func (s *PreparedRouteSender) InvalidateRoutes(generation uint64) {
 	}
 }
 
+// Installation returns the monotonic installation identifier assigned to this
+// prepared route receipt.
+func (r PreparedRouteReceipt) Installation() uint64 {
+	return r.installation
+}
+
 // +checklocksread:s.lifecycleMu
 // +checklocksexclude:s.routesMu
-func (s *PreparedRouteSender) acquireRoute(remote foundation.Hash) (*preparedRouteEntry, error) {
+func (s *PreparedRouteSender) acquireRoute(remote foundation.Hash) (*preparedRouteEntry, PreparedRouteReceipt, error) {
 	s.routesMu.RLock()
 	defer s.routesMu.RUnlock()
 	route := s.routes[remote]
 	now := s.now()
 	if route == nil || s.effectiveExpires(route) <= now {
-		return nil, ErrPreparedRouteMissing
+		return nil, PreparedRouteReceipt{}, ErrPreparedRouteMissing
 	}
 	s.touchRouteUsed(route, now)
 	route.acquire()
-	return route, nil
+	return route, s.receiptForEntry(route, false), nil
 }
 
 // +checklocksread:s.lifecycleMu
@@ -606,6 +612,34 @@ func (s *PreparedRouteSender) RetireRoute(remote foundation.Hash) {
 	for _, route := range previous {
 		s.retireRouteEntry(route)
 	}
+}
+
+// HasFreshPreparedRoute checks in one read-lock acquisition whether remote has
+// an active route at the current generation with more than minRemaining ms left
+// before expiry, returning its receipt snapshot built under routesMu.RLock.
+//
+// +checklocksexclude:s.lifecycleMu
+// +checklocksexclude:s.routesMu
+func (s *PreparedRouteSender) HasFreshPreparedRoute(remote foundation.Hash, now, minRemaining uint64) (PreparedRouteReceipt, bool) {
+	if s == nil {
+		return PreparedRouteReceipt{}, false
+	}
+	s.lifecycleMu.RLock()
+	defer s.lifecycleMu.RUnlock()
+	if s.released {
+		return PreparedRouteReceipt{}, false
+	}
+	s.routesMu.RLock()
+	defer s.routesMu.RUnlock()
+	entry := s.routes[remote]
+	if entry == nil || entry.route.Generation != s.generation {
+		return PreparedRouteReceipt{}, false
+	}
+	exp := s.effectiveExpires(entry)
+	if exp <= now || exp-now <= minRemaining {
+		return PreparedRouteReceipt{}, false
+	}
+	return s.receiptForEntry(entry, false), true
 }
 
 // +checklocksexclude:s.lifecycleMu

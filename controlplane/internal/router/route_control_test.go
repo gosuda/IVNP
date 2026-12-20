@@ -435,7 +435,7 @@ func assertRatchetReplyCancelPreserved(t *testing.T, send func(*testing.T, *Stre
 		sender, deliveries, _ := routeControlFixture(t, nil)
 		gate := &ratchetReplyGate{done: make(chan struct{})}
 		sender.remoteMu.Lock()
-		sender.replyGates[deliveries[0].To] = gate
+		sender.setReplyGateLocked(deliveries[0].To, gate)
 		sender.remoteMu.Unlock()
 		result := make(chan error, 1)
 		go func() { result <- send(t, sender, deliveries[0]) }()
@@ -458,7 +458,7 @@ func assertRatchetReplyTransportErrorPreserved(t *testing.T, send func(*testing.
 		sender, deliveries, _ := routeControlFixture(t, nil)
 		gate := &ratchetReplyGate{done: make(chan struct{})}
 		sender.remoteMu.Lock()
-		sender.replyGates[deliveries[0].To] = gate
+		sender.setReplyGateLocked(deliveries[0].To, gate)
 		sender.remoteMu.Unlock()
 		result := make(chan error, 1)
 		go func() { result <- send(t, sender, deliveries[0]) }()

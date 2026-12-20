@@ -173,57 +173,71 @@ func (s *PreparedRouteSender) BandwidthSnapshot() DestinationBandwidthSnapshot {
 	return s.limiter.Snapshot()
 }
 func (s *PreparedRouteSender) SendTunnel(ctx context.Context, delivery dataplanestreamingtunnel.Delivery) error {
+	_, err := s.sendTunnel(ctx, delivery, nil)
+	return err
+}
+
+// SendTunnelWithReceipt resolves the active route, snapshots its receipt under
+// routesMu.RLock, and transmits delivery in a single L4 lock acquisition. When
+// sending fails after route acquisition, the acquired receipt is still returned
+// so control-plane callers can retire the failed installation.
+func (s *PreparedRouteSender) SendTunnelWithReceipt(ctx context.Context, delivery dataplanestreamingtunnel.Delivery) (PreparedRouteReceipt, error) {
 	return s.sendTunnel(ctx, delivery, nil)
 }
 
 // SendTunnelOnRoute rejects replacement rather than sending a handshake on an
 // installation different from the one its feedback can retire.
 func (s *PreparedRouteSender) SendTunnelOnRoute(ctx context.Context, delivery dataplanestreamingtunnel.Delivery, receipt PreparedRouteReceipt) error {
-	return s.sendTunnel(ctx, delivery, &receipt)
+	_, err := s.sendTunnel(ctx, delivery, &receipt)
+	return err
 }
 
-func (s *PreparedRouteSender) sendTunnel(ctx context.Context, delivery dataplanestreamingtunnel.Delivery, receipt *PreparedRouteReceipt) error {
+func (s *PreparedRouteSender) sendTunnel(ctx context.Context, delivery dataplanestreamingtunnel.Delivery, receipt *PreparedRouteReceipt) (PreparedRouteReceipt, error) {
 	if s == nil || delivery.Protocol == 0 {
-		return dataplanestreamingtunnel.ErrTunnelProtocol
+		return PreparedRouteReceipt{}, dataplanestreamingtunnel.ErrTunnelProtocol
 	}
 	// Wait for any pending ECIES NewSessionReply before acquiring lifecycleMu.RLock
 	// so ReleaseSensitive can never deadlock behind a stalled reply goroutine.
 	if err := s.waitRatchetReply(ctx, delivery.To); err != nil {
-		return err
+		return PreparedRouteReceipt{}, err
 	}
 	s.lifecycleMu.RLock()
 	defer s.lifecycleMu.RUnlock()
 	if s.released {
-		return ErrDataPlaneConfig
+		return PreparedRouteReceipt{}, ErrDataPlaneConfig
 	}
 	if delivery.From != s.owner {
-		return ErrGarlicDestination
+		return PreparedRouteReceipt{}, ErrGarlicDestination
 	}
 
 	if len(delivery.Payload) > foundation.I2NPI2PDMaxPayload-4-destinationDataHeaderLen {
-		return foundation.I2NPErrPayloadTooLarge
+		return PreparedRouteReceipt{}, foundation.I2NPErrPayloadTooLarge
 	}
-	var entry *preparedRouteEntry
-	var err error
+	var (
+		entry    *preparedRouteEntry
+		acquired PreparedRouteReceipt
+		err      error
+	)
 	if receipt != nil && receipt.probe {
 		if receipt.Remote != delivery.To {
-			return ErrPreparedRouteMissing
+			return PreparedRouteReceipt{}, ErrPreparedRouteMissing
 		}
 		entry, err = s.acquireProbeRoute(*receipt)
+		acquired = *receipt
 	} else {
-		entry, err = s.acquireRoute(delivery.To)
+		entry, acquired, err = s.acquireRoute(delivery.To)
 	}
 	if err != nil {
-		return err
+		return PreparedRouteReceipt{}, err
 	}
 	defer entry.release()
 	if receipt != nil && (!receipt.matches(s.owner, entry) || receipt.Remote != delivery.To) {
-		return ErrPreparedRouteMissing
+		return PreparedRouteReceipt{}, ErrPreparedRouteMissing
 	}
 	route := &entry.route
 	if s.limiter != nil {
 		if err := s.limiter.waitWithCancel(ctx, s.closedCh, uint64(len(delivery.Payload))); err != nil {
-			return err
+			return acquired, err
 		}
 	}
 	now := s.now()
@@ -232,7 +246,7 @@ func (s *PreparedRouteSender) sendTunnel(ctx context.Context, delivery dataplane
 	lsRaw, lsIsLS2, lsGen := s.activeLocalLeaseSet(route)
 	permitHeld, err := s.acquireSendPermit(ctx)
 	if err != nil {
-		return err
+		return acquired, err
 	}
 	defer s.releaseSendPermit(&permitHeld)
 	var (
@@ -247,7 +261,7 @@ func (s *PreparedRouteSender) sendTunnel(ctx context.Context, delivery dataplane
 	}
 	s.releaseSendPermit(&permitHeld)
 	if err != nil {
-		return err
+		return acquired, err
 	}
 	defer frameLease.Release()
 	err = s.sendFramedTo(ctx, route, routeExpires, encoded)
@@ -263,7 +277,7 @@ func (s *PreparedRouteSender) sendTunnel(ctx context.Context, delivery dataplane
 	if err != nil && s.logger != nil {
 		s.logger.Debug("streaming Garlic send failed", "target", foundation.EncodeI2PBase64(delivery.To[:]), "error", err)
 	}
-	return err
+	return acquired, err
 }
 
 const (
@@ -584,7 +598,7 @@ func (s *PreparedRouteSender) sendRatchetReply(ctx context.Context, target found
 	if s.released {
 		return ErrDataPlaneConfig
 	}
-	entry, err := s.acquireRoute(target)
+	entry, _, err := s.acquireRoute(target)
 	if err != nil {
 		return err
 	}
