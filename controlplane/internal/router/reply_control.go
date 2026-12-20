@@ -59,7 +59,7 @@ func (s *StreamingTunnelSender) ReserveRatchetReply(target foundation.Hash) (dat
 			}
 			s.execution.RetireRatchetPeer(peer)
 			s.execution.ClearRatchetReplyBarrier(peer, failed.barrier)
-			delete(s.replyGates, peer)
+			s.deleteReplyGateLocked(peer)
 			break
 		}
 		if len(s.replyGates) >= s.replyGateCapacity {
@@ -76,7 +76,7 @@ func (s *StreamingTunnelSender) ReserveRatchetReply(target foundation.Hash) (dat
 		barrier:          dataplane.RouterNewRatchetReplyBarrier(),
 		policyGeneration: s.policyGeneration,
 	}
-	s.replyGates[target] = gate
+	s.setReplyGateLocked(target, gate)
 	s.execution.SetRatchetReplyBarrier(target, gate.barrier)
 	s.replies.Add(1)
 	reservation := &ratchetReplyReservation{sender: s, target: target, gate: gate, previous: previous}
@@ -130,12 +130,12 @@ func (r *ratchetReplyReservation) restorePreviousGate() {
 	s.remoteMu.Lock()
 	var prevErr error
 	if r.previous != nil {
-		s.replyGates[r.target] = r.previous
+		s.setReplyGateLocked(r.target, r.previous)
 		r.gate.err = r.previous.err
 		prevErr = r.previous.err
 		s.execution.SetRatchetReplyBarrier(r.target, r.previous.barrier)
 	} else {
-		delete(s.replyGates, r.target)
+		s.deleteReplyGateLocked(r.target)
 		s.execution.ClearRatchetReplyBarrier(r.target, r.gate.barrier)
 	}
 	r.gate.completed = true
@@ -252,7 +252,7 @@ func (r *ratchetReplyReservation) complete(err error) {
 		r.gate.completed = true
 		r.gate.reservation = nil
 		if err == nil {
-			delete(s.replyGates, r.target)
+			s.deleteReplyGateLocked(r.target)
 			s.execution.ClearRatchetReplyBarrier(r.target, r.gate.barrier)
 		}
 		close(r.gate.done)
@@ -268,6 +268,9 @@ func (r *ratchetReplyReservation) complete(err error) {
 
 // +checklocksexclude:s.remoteMu
 func (s *StreamingTunnelSender) waitForRatchetReply(ctx context.Context, target foundation.Hash) error {
+	if s.replyGateCount.Load() == 0 {
+		return nil
+	}
 	for {
 		s.remoteMu.Lock()
 		gate := s.replyGates[target]

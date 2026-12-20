@@ -131,6 +131,18 @@ func (m *SSU2Manager) PreparedSession(peer foundation.Hash) (SessionSender, erro
 }
 
 func (m *SSU2Manager) sessionForSend(peer foundation.Hash) *ssu2TransportSession {
+	if rt := m.runtime.Load(); rt != nil {
+		if !m.runtimeRunning(rt) {
+			return nil
+		}
+		if snap := m.sessionMaps.Load(); snap != nil {
+			session := snap.byPeer[peer]
+			if session == nil || session.idle(m.now(), m.idleTimeout) {
+				return nil
+			}
+			return session
+		}
+	}
 	m.mu.RLock()
 	session := m.sessionsByPeer[peer]
 	active := m.runningLocked() && session != nil && !session.idle(m.nowLocked(), m.idleTimeout)
@@ -177,9 +189,9 @@ func (s ssu2SessionSender) send(ctx context.Context, message foundation.I2NPMess
 	var frame [dataplanessu2.MaxIPv4PacketLen]byte
 	defer clear(frame[:])
 	fragIdx := 0
-	return forEachSSU2I2NPFragment(frame[:], message, ssu2SessionPacketSize(s.session), func(payload []byte, last bool) error {
+	return forEachSSU2I2NPFragment(frame[:], message, ssu2SessionPacketSize(s.session), func(payload []byte, _ bool) error {
 		err := s.manager.sendSessionDataContext(ctx, s.session, payload, ssu2SessionDataOptions{
-			reliable: true, congestionControlled: true, waitEgress: last, interruptible: interruptible,
+			reliable: true, congestionControlled: true, waitEgress: false, interruptible: interruptible,
 		})
 		firstFragSessionErr := err != nil && fragIdx == 0 && errors.Is(err, ErrSSU2Session)
 		if firstFragSessionErr && s.manager.contextErr() == nil {

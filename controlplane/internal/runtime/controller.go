@@ -632,6 +632,7 @@ type Controller struct {
 	destinationPublishWake chan *destinationRuntime
 	tunnelWake             chan struct{}
 	netdbSaveWake          chan struct{}
+	netdbExpiryWake        chan struct{}
 	// +checklocks:exploratoryChangeMu
 	exploratoryChanged chan struct{}
 	// +checklocks:mu
@@ -1207,6 +1208,21 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 		veilPortWarner.warnIfNon443("VQUIC", cmp.Or(cfg.VQUIC.Advertised.Port, cfg.VQUIC.Bind.Port))
 	}
 	var vtlsConcrete *dataplane.RouterVTLSManager
+	var sharedVeilPicker *dataplane.VeilSNIPicker
+	if cfg.VTLS.Enabled && cfg.VQUIC.Enabled &&
+		cfg.VTLS.DeniedProviders == cfg.VQUIC.DeniedProviders &&
+		cfg.VTLS.AllowMITMBypass == cfg.VQUIC.AllowMITMBypass {
+		var pickerSeed [32]byte
+		if _, err := cryptorand.Read(pickerSeed[:]); err != nil {
+			return nil, fmt.Errorf("generate shared veil picker seed: %w", err)
+		}
+		sharedVeilPicker = dataplane.VeilNewSNIPicker(dataplane.VeilSNIPickerConfig{
+			LocalSeed:       pickerSeed,
+			DeniedProviders: dataplane.VeilSNIProviderMask(cfg.VTLS.DeniedProviders),
+			AllowMITMBypass: cfg.VTLS.AllowMITMBypass,
+		})
+		clear(pickerSeed[:])
+	}
 	if cfg.VTLS.Enabled {
 		var mgrErr error
 		vtlsConcrete, mgrErr = dataplane.RouterNewVTLSManager(dataplane.RouterVTLSManagerConfig{
@@ -1216,6 +1232,7 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 			NetworkID:                  uint8(cfg.Network.ID),
 			AllowPublicNetwork:         cfg.Network.VeilAllowed(),
 			SNIPolicy:                  vtlsExplicitPolicy,
+			SNIPicker:                  sharedVeilPicker,
 			SNIClasses:                 dataplane.VeilSNIClassMask(cfg.VTLS.SNIClasses),
 			SNISlots:                   vtlsSlots,
 			AllowedSNIs:                cfg.VTLS.SNIs,
@@ -1248,6 +1265,7 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 			NetworkID:             uint8(cfg.Network.ID),
 			AllowPublicNetwork:    cfg.Network.VeilAllowed(),
 			SNIPolicy:             vquicExplicitPolicy,
+			SNIPicker:             sharedVeilPicker,
 			SNIClasses:            dataplane.VeilSNIClassMask(cfg.VQUIC.SNIClasses),
 			SNISlots:              vquicSlots,
 			AllowedSNIs:           cfg.VQUIC.SNIs,
@@ -1459,6 +1477,7 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 		punchCoord            *router.DirectPunchCoordinator
 		publication           *router.PublicationMaintenance
 		clientRuntimes        []*destinationRuntime
+		netdbExpiryWake       chan struct{}
 		d                     *Controller
 	)
 	statusMux = router.NewDeliveryStatusMux(routerPublisher)
@@ -1479,6 +1498,7 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 				resultErr = errors.Join(resultErr, transitConnector.Close())
 			}
 			if tunnels != nil {
+				resultErr = errors.Join(resultErr, tunnels.Close())
 				tunnels.Expire(^uint64(0))
 			}
 		}
@@ -1520,10 +1540,15 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 				onTransitMiss = transitConnector.Enqueue
 			}
 		}
+		asyncTransitWorkers := 0
+		if !parallelism.Deterministic() {
+			asyncTransitWorkers = min(4, max(1, parallelism.CPUs()/2))
+		}
 		tunnels = dataplane.TunnelNewRuntime(dataplane.TunnelRuntimeConfig{
 			Sender:                         dataSender,
 			Local:                          bundle.Router.Hash,
 			TransitBandwidthBytesPerSecond: cfg.Router.MaxTransitBandwidthBytesPerSecond,
+			AsyncTransitWorkers:            asyncTransitWorkers,
 			OnTransitSessionMissing:        onTransitMiss,
 			Now:                            now,
 			Metrics:                        registry,
@@ -1623,13 +1648,21 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 		if err != nil {
 			return nil, err
 		}
+		netdbExpiryWake = make(chan struct{}, 1)
+		wakeNetDBExpiry := func() {
+			select {
+			case netdbExpiryWake <- struct{}{}:
+			default:
+			}
+		}
 		replyRoute := daemonReplyRoute{local: bundle.Router.Hash, maintainer: maintainer, now: now}
 		requests, err = netdb.NewRequestManager(database, muxRequestSender{
 			sender: mux, tunnels: tunnels, pairs: maintainer, now: now, replyKeys: replyKeys,
 			seedReplyRouterInfo: seedRouterInfo,
 		}, replyRoute, netdb.RequestManagerConfig{
 			Capacity: cfg.NetDB.LookupCapacity, MaxCandidates: daemonNetDBLookupCandidates, MaxWaiters: 64,
-			TimeoutMillis: daemonNetDBLookupTimeoutMillis, Now: now, Metrics: registry, Responders: responders, Logger: logger,
+			TimeoutMillis: daemonNetDBLookupTimeoutMillis, HedgeTimeoutMillis: netdbHedgeTimeoutMillis(cfg.Network, exploratory),
+			Now: now, OnDeadlineChange: wakeNetDBExpiry, Metrics: registry, Responders: responders, Logger: logger,
 		})
 		if err != nil {
 			return nil, err
@@ -1687,13 +1720,14 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 			profiles: profiles, eligible: eligible, connected: connected, canDialDirect: canDialDirect, punchCoord: punchCoord, allowUnknownTransports: allowUnknownTransports,
 			now: now, clockNow: clock.Now, garlicReceiver: garlicReceiver, status: statusMux,
 			buildReplies: buildReplies, requests: requestHandlers, publishers: destinationPublishers,
-			publicationTokens: publicationTokens,
-			preferredPeers:    append([]foundation.Hash(nil), bootstrapPeers...),
-			responders:        responders,
-			metrics:           registry,
-			logger:            logger,
-			prepareTunnel:     prepareSession,
-			seedRouterInfo:    seedRouterInfo,
+			publicationTokens:     publicationTokens,
+			preferredPeers:        append([]foundation.Hash(nil), bootstrapPeers...),
+			responders:            responders,
+			metrics:               registry,
+			logger:                logger,
+			onNetDBDeadlineChange: wakeNetDBExpiry,
+			prepareTunnel:         prepareSession,
+			seedRouterInfo:        seedRouterInfo,
 			awaitControl: func(ctx context.Context) error {
 				if d == nil {
 					return net.ErrClosed
@@ -1826,7 +1860,13 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 			FallbackPriority: vquicFallbackPriority,
 		}
 	}
+	controlLimits := dataplane.RouterDefaultControlQueueLimits()
+	controlLimits.Workers = 1
+	if !parallelism.Deterministic() {
+		controlLimits.Workers = min(4, parallelism.CPUs())
+	}
 	runtime, err := router.New(router.Config{
+		ControlQueue:            controlLimits,
 		NTCP2:                   ntcp2Endpoint(cfg.NTCP2),
 		NTCP2Route:              ntcp2Route,
 		SSU2:                    ssu2Endpoint(cfg.SSU2, cfg.Network),
@@ -1891,6 +1931,7 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 		explorationWake:        make(chan struct{}, 1),
 		tunnelWake:             make(chan struct{}, 1),
 		netdbSaveWake:          make(chan struct{}, 1),
+		netdbExpiryWake:        netdbExpiryWake,
 	}
 	d.hasNetDBStores.Store(netdbStore != nil || responderStore != nil || ssu2TokenStore != nil)
 	if destinationFactory != nil {
@@ -2180,6 +2221,9 @@ func (d *Controller) startMaintenance() {
 	if d.explorer != nil {
 		d.explorationDone = make(chan struct{})
 		d.maintenanceWG.Go(d.explorationLoop)
+	}
+	if d.netdbExpiryWake != nil {
+		d.maintenanceWG.Go(d.netdbExpiryLoop)
 	}
 	for range destinationWorkers {
 		go d.destinationMaintenanceLoop()
@@ -2474,6 +2518,81 @@ func (d *Controller) requestExploration() {
 	select {
 	case d.explorationWake <- struct{}{}:
 	default:
+	}
+}
+
+func (d *Controller) netdbExpiryLoop() {
+	var timer *time.Timer
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
+	for {
+		now := uint64(d.clock.Now().UnixMilli())
+		var earliest uint64
+		hasDeadline := false
+		consider := func(rm *netdb.RequestManager) {
+			if rm == nil {
+				return
+			}
+			ts, ok := rm.NextDeadlineMillis()
+			if !ok {
+				return
+			}
+			if ts <= now {
+				rm.Expire(now)
+				ts, ok = rm.NextDeadlineMillis()
+				if !ok {
+					return
+				}
+			}
+			if !hasDeadline || ts < earliest {
+				earliest = ts
+				hasDeadline = true
+			}
+		}
+		consider(d.requests)
+		for _, runtime := range d.clientRuntimeSnapshot() {
+			if runtime.active() {
+				consider(runtime.requests)
+			}
+		}
+		if !hasDeadline {
+			select {
+			case <-d.ctx.Done():
+				return
+			case <-d.netdbExpiryWake:
+				continue
+			}
+		}
+		var wait time.Duration
+		if earliest > now {
+			diff := earliest - now
+			if diff > 1_000 {
+				diff = 1_000
+			}
+			wait = time.Duration(diff) * time.Millisecond
+		} else {
+			wait = time.Millisecond
+		}
+		if timer == nil {
+			timer = time.NewTimer(wait)
+		} else {
+			timer.Reset(wait)
+		}
+		select {
+		case <-d.ctx.Done():
+			return
+		case <-d.netdbExpiryWake:
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+		case <-timer.C:
+		}
 	}
 }
 
@@ -3087,6 +3206,9 @@ func (d *Controller) teardown() error {
 			result = errors.Join(result, d.transitConnector.Close())
 		}
 		result = errors.Join(result, d.router.Close())
+		if d.tunnels != nil {
+			result = errors.Join(result, d.tunnels.Close())
+		}
 		if d.maintenanceDone != nil {
 			<-d.maintenanceDone
 		}
@@ -4332,6 +4454,23 @@ func useDedicatedThroughputProfile(network state.ConfigurationNetwork) bool {
 	return !network.IsPublicDefault()
 }
 
+const daemonNetDBDedicatedHedgeTimeoutMillis uint64 = 1_200
+
+// netdbHedgeTimeoutMillis enables bounded NetDB lookup hedging (alpha <= 2
+// after 1.2s of silence) strictly on dedicated <=1-hop overlay profiles. Public
+// I2P (netId=2) and multi-hop dedicated profiles remain strictly at alpha=1.
+func netdbHedgeTimeoutMillis(network state.ConfigurationNetwork, policy destination.TunnelPoolConfig) uint64 {
+	if network.IsPublicDefault() || network.ID == 2 {
+		return 0
+	}
+	inboundShort := policy.Inbound.ZeroHop || policy.Inbound.Hops <= 1
+	outboundShort := policy.Outbound.ZeroHop || policy.Outbound.Hops <= 1
+	if inboundShort && outboundShort {
+		return daemonNetDBDedicatedHedgeTimeoutMillis
+	}
+	return 0
+}
+
 // daemonReplySender is the single production reply route for NetDB control
 // messages. It sends direct replies synchronously and encapsulates tunneled
 // replies through a live outbound circuit; it never downgrades a tunnel route.
@@ -4425,15 +4564,7 @@ func randomNonZeroID() uint32 {
 }
 
 func randomMessageID() (uint32, error) {
-	var raw [4]byte
-	for {
-		if _, err := cryptorand.Read(raw[:]); err != nil {
-			return 0, err
-		}
-		if id := binary.BigEndian.Uint32(raw[:]); id != 0 {
-			return id, nil
-		}
-	}
+	return dataplane.RouterRandomMessageID()
 }
 
 func destinationPrivate(destination *foundation.LocalDestination) ([]byte, error) {

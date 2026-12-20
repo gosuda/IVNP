@@ -64,6 +64,27 @@ func writeBatchPrefixPortable(c *UDPBatchConn, b *Batch, count int) (int, error)
 	return count, nil
 }
 
+func writeConnectedBatchRangePortable(w *ConnectedBatchWriter, b *Batch, start, end int) (int, error) {
+	packets := b.packets[start:end]
+	for i := range packets {
+		packet := &packets[i]
+		if packet.Len < 0 || packet.Len > len(packet.Data) || packet.Len > MaxDatagramSize {
+			return 0, ErrInvalidDatagram
+		}
+	}
+	for i := range packets {
+		packet := &packets[i]
+		n, err := w.conn.Write(packet.Data[:packet.Len])
+		if err != nil {
+			return i, err
+		}
+		if n != packet.Len {
+			return i, io.ErrShortWrite
+		}
+	}
+	return len(packets), nil
+}
+
 func udpAddrPort(addrPort netip.AddrPort, zone uint32) (netip.AddrPort, bool) {
 	addr := addrPort.Addr()
 	invalidZone := zone != 0 && (addr.Is4() || addr.Is4In6())

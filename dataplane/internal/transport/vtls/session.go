@@ -23,9 +23,16 @@ const (
 	writeQueueCapacity   = 64
 	writeQueueMaxBytes   = 512 << 10                                            // 512 KiB per-session send queue budget (keeps kernel TCP backpressure tight)
 	maxBatchRecords      = 1                                                    // flush each authentic 16 KiB Chrome TLS 1.3 record directly to TCP
-	wireBufPoolBytes     = 64 << 10                                             // 64 KiB pooled slab
 	maxTLSRecordWire     = tlsRecordHeaderLen + maxRecordPlaintext + aeadTagLen // 16405 B
+	wireBufPoolBytes     = maxTLSRecordWire                                     // maps to slab32768 (16405 B max record)
 	readBufferBytes      = 64 << 10                                             // 64 KiB sliding TCP read buffer
+)
+
+// Compile-time DPI camouflage invariant: VTLS must always flush each authentic
+// 16 KiB Chrome TLS 1.3 ApplicationData record individually (maxBatchRecords == 1).
+var (
+	_ [1 - maxBatchRecords]byte
+	_ [maxBatchRecords - 1]byte
 )
 
 type vtlsWriteReq struct {
@@ -95,6 +102,10 @@ type Session struct {
 	plainOff int
 	// +checklocks:readMu
 	plainEnd int
+	// +checklocks:readMu
+	readFramesActive bool
+	// +checklocks:readMu
+	wipePending bool
 
 	recvRotations    atomic.Uint64
 	closed           atomic.Bool
@@ -565,17 +576,26 @@ type vtlsWriterState struct {
 	recStart       int
 	plainLen       int
 	recordsInBatch int
+	dirtyHighWater int
+}
+
+func (w *vtlsWriterState) markDirty(end int) {
+	if end > w.dirtyHighWater {
+		w.dirtyHighWater = end
+	}
 }
 
 func (w *vtlsWriterState) sealCurrentRecord() error {
 	if w.plainLen == 0 {
 		return nil
 	}
+	w.markDirty(w.recStart + tlsRecordHeaderLen + w.plainLen + 1 + aeadTagLen)
 	rec, err := w.s.sendCipher.SealRecordInPlace(w.wireBuf[w.recStart:], w.plainLen, veil.TLSRecordApplicationData)
 	if err != nil {
 		return err
 	}
 	w.recStart += len(rec)
+	w.markDirty(w.recStart)
 	w.s.sentSinceRotate += uint64(w.plainLen)
 	w.plainLen = 0
 	w.recordsInBatch++
@@ -600,10 +620,12 @@ func (w *vtlsWriterState) sendKeyUpdate(requestPeerUpdate bool) error {
 		return err
 	}
 	msg := veil.BuildKeyUpdate(requestPeerUpdate)
+	w.markDirty(tlsRecordHeaderLen + len(msg) + 1 + aeadTagLen)
 	sealed, err := w.s.sendCipher.SealRecord(w.wireBuf[:0], veil.TLSRecordHandshake, msg, 0)
 	if err != nil {
 		return err
 	}
+	w.markDirty(len(sealed))
 	if err = writeAll(w.s.conn, sealed); err != nil {
 		return err
 	}
@@ -624,7 +646,10 @@ func (w *vtlsWriterState) appendStream(data []byte) error {
 			}
 		}
 		space := maxAppRecordPayload - w.plainLen
-		n := copy(w.wireBuf[w.recStart+tlsRecordHeaderLen+w.plainLen:w.recStart+tlsRecordHeaderLen+maxAppRecordPayload], data)
+		dstStart := w.recStart + tlsRecordHeaderLen + w.plainLen
+		copyLen := min(len(data), space)
+		w.markDirty(dstStart + copyLen)
+		n := copy(w.wireBuf[dstStart:w.recStart+tlsRecordHeaderLen+maxAppRecordPayload], data)
 		w.plainLen += n
 		data = data[n:]
 		if n < space {
@@ -781,10 +806,12 @@ func (s *Session) writeLoop() {
 		w.recStart = 0
 		w.plainLen = 0
 		w.recordsInBatch = 0
+		w.dirtyHighWater = 0
 
 		err := w.runBurst(first)
+		dirty := w.dirtyHighWater
 		w.wireBuf = nil
-		wireLease.ReleaseSensitive()
+		wireLease.ReleaseSensitiveBytes(dirty)
 		if err != nil {
 			return
 		}
@@ -792,29 +819,58 @@ func (s *Session) writeLoop() {
 }
 
 // ReadFrames invokes handler for each received inner frame until handler
-// returns a non-nil error or the session closes. The payload slice passed to
-// handler is backed by a pooled lease and is valid only for the duration of the
-// callback.
+// returns a non-nil error or the session closes. Only one active reader
+// (ReadFrames or ReadFrame) may operate on a Session at a time. The payload
+// slice passed to handler is borrowed directly from the session receive buffer
+// (or a pooled lease for cross-record frames), is valid strictly for the
+// duration of the callback, and is wiped immediately when handler returns.
 func (s *Session) ReadFrames(handler func(frameType uint8, payload []byte) error) error {
 	for {
 		s.readMu.Lock()
-		ft, payload, lease, err := s.nextFrameViewLocked(true)
-		s.readMu.Unlock()
+		if s.readFramesActive {
+			s.readMu.Unlock()
+			return ErrFrame
+		}
+		ft, payload, scrubView, lease, err := s.nextFrameViewLocked()
 		if err != nil {
+			s.readMu.Unlock()
 			return err
 		}
-		if err := callVTLSFrameHandler(handler, ft, payload, lease); err != nil {
-			return err
+		s.readFramesActive = true
+		s.readMu.Unlock()
+		handlerErr, wasWiped := s.callVTLSFrameHandler(handler, ft, payload, scrubView, lease)
+		if handlerErr != nil {
+			return handlerErr
+		}
+		if wasWiped {
+			return ErrClosed
 		}
 	}
 }
 
-func callVTLSFrameHandler(handler func(uint8, []byte) error, ft uint8, payload []byte, lease *pool.Lease) error {
-	if lease == nil {
-		return handler(ft, payload)
-	}
-	defer lease.ReleaseSensitive()
-	return handler(ft, payload)
+// +checklocksexclude:s.readMu
+func (s *Session) callVTLSFrameHandler(handler func(uint8, []byte) error, ft uint8, payload, scrubView []byte, lease *pool.Lease) (handlerErr error, wasWiped bool) {
+	defer func() {
+		if lease != nil {
+			lease.ReleaseSensitive()
+		} else if len(scrubView) > 0 {
+			clear(scrubView)
+		}
+		s.readMu.Lock()
+		s.readFramesActive = false
+		if s.wipePending {
+			clear(s.rawBuf)
+			s.plainBuf = nil
+			s.plainOff = 0
+			s.plainEnd = 0
+			s.rawOff = 0
+			s.rawEnd = 0
+			s.wipePending = false
+			wasWiped = true
+		}
+		s.readMu.Unlock()
+	}()
+	return handler(ft, payload), false
 }
 
 // ReadFrame reads the next complete inner frame, returning an owned payload copy
@@ -822,14 +878,19 @@ func callVTLSFrameHandler(handler func(uint8, []byte) error, ft uint8, payload [
 func (s *Session) ReadFrame() (frameType uint8, payload []byte, err error) {
 	s.readMu.Lock()
 	defer s.readMu.Unlock()
+	if s.readFramesActive {
+		return 0, nil, ErrFrame
+	}
 
-	ft, view, lease, err := s.nextFrameViewLocked(false)
+	ft, view, scrubView, lease, err := s.nextFrameViewLocked()
 	if err != nil {
 		return 0, nil, err
 	}
 	if len(view) == 0 {
 		if lease != nil {
 			lease.ReleaseSensitive()
+		} else if len(scrubView) > 0 {
+			clear(scrubView)
 		}
 		return ft, nil, nil
 	}
@@ -837,67 +898,66 @@ func (s *Session) ReadFrame() (frameType uint8, payload []byte, err error) {
 	copy(owned, view)
 	if lease != nil {
 		lease.ReleaseSensitive()
+	} else if len(scrubView) > 0 {
+		clear(scrubView)
 	}
 	return ft, owned, nil
 }
 
 // +checklocks:s.readMu
-func (s *Session) nextFrameViewLocked(detach bool) (uint8, []byte, *pool.Lease, error) {
+func (s *Session) nextFrameViewLocked() (uint8, []byte, []byte, *pool.Lease, error) {
 	for {
 		if s.closed.Load() {
-			return 0, nil, nil, ErrClosed
+			return 0, nil, nil, nil, ErrClosed
 		}
 		if s.plainOff == s.plainEnd {
 			if err := s.readNextAppRecordLocked(); err != nil {
-				return 0, nil, nil, err
+				return 0, nil, nil, nil, err
 			}
 		}
 		avail := s.plainEnd - s.plainOff
 		if avail >= frameHeaderLen {
-			ft := s.plainBuf[s.plainOff]
-			flen := int(binary.BigEndian.Uint16(s.plainBuf[s.plainOff+1 : s.plainOff+3]))
+			frameHeaderStart := s.plainOff
+			ft := s.plainBuf[frameHeaderStart]
+			flen := int(binary.BigEndian.Uint16(s.plainBuf[frameHeaderStart+1 : frameHeaderStart+3]))
 			if avail >= frameHeaderLen+flen {
-				payload := s.plainBuf[s.plainOff+frameHeaderLen : s.plainOff+frameHeaderLen+flen]
-				s.plainOff += frameHeaderLen + flen
+				payloadStart := frameHeaderStart + frameHeaderLen
+				payloadEnd := payloadStart + flen
+				s.plainOff = payloadEnd
+				scrubView := s.plainBuf[frameHeaderStart:payloadEnd]
 				if ft == FrameKeepalive {
+					clear(scrubView)
 					continue
 				}
 				if flen == 0 {
-					return ft, nil, nil, nil
+					return ft, nil, scrubView, nil, nil
 				}
-				if !detach {
-					return ft, payload, nil, nil
-				}
-				lease, dst, ok := acquireAssembleLease(flen)
-				if !ok {
-					return 0, nil, nil, ErrFrame
-				}
-				copy(dst, payload)
-				return ft, dst[:flen:flen], lease, nil
+				return ft, s.plainBuf[payloadStart:payloadEnd:payloadEnd], scrubView, nil, nil
 			}
 			// Frame payload crosses TLS record boundary; borrow a pooled slab only for this frame.
 			s.plainOff += frameHeaderLen
 			lease, dst, ok := acquireAssembleLease(flen)
 			if !ok {
-				return 0, nil, nil, ErrFrame
+				return 0, nil, nil, nil, ErrFrame
 			}
 			copied := copy(dst, s.plainBuf[s.plainOff:s.plainEnd])
+			clear(s.plainBuf[frameHeaderStart:s.plainEnd])
 			s.plainOff = s.plainEnd
 			if err := s.readStreamBytesLocked(dst[copied:flen]); err != nil {
 				lease.ReleaseSensitive()
-				return 0, nil, nil, err
+				return 0, nil, nil, nil, err
 			}
 			if ft == FrameKeepalive {
 				lease.ReleaseSensitive()
 				continue
 			}
-			return ft, dst[:flen:flen], lease, nil
+			return ft, dst[:flen:flen], nil, lease, nil
 		}
 
 		// 3-byte frame header spans a TLS record boundary.
 		var hdr [frameHeaderLen]byte
 		if err := s.readStreamBytesLocked(hdr[:]); err != nil {
-			return 0, nil, nil, err
+			return 0, nil, nil, nil, err
 		}
 		ft := hdr[0]
 		flen := int(binary.BigEndian.Uint16(hdr[1:3]))
@@ -905,21 +965,21 @@ func (s *Session) nextFrameViewLocked(detach bool) (uint8, []byte, *pool.Lease, 
 			if ft == FrameKeepalive {
 				continue
 			}
-			return ft, nil, nil, nil
+			return ft, nil, nil, nil, nil
 		}
 		lease, dst, ok := acquireAssembleLease(flen)
 		if !ok {
-			return 0, nil, nil, ErrFrame
+			return 0, nil, nil, nil, ErrFrame
 		}
 		if err := s.readStreamBytesLocked(dst[:flen]); err != nil {
 			lease.ReleaseSensitive()
-			return 0, nil, nil, err
+			return 0, nil, nil, nil, err
 		}
 		if ft == FrameKeepalive {
 			lease.ReleaseSensitive()
 			continue
 		}
-		return ft, dst[:flen:flen], lease, nil
+		return ft, dst[:flen:flen], nil, lease, nil
 	}
 }
 
@@ -944,8 +1004,10 @@ func (s *Session) readStreamBytesLocked(dst []byte) error {
 				return err
 			}
 		}
+		prevOff := s.plainOff
 		n := copy(dst, s.plainBuf[s.plainOff:s.plainEnd])
 		s.plainOff += n
+		clear(s.plainBuf[prevOff:s.plainOff])
 		dst = dst[n:]
 	}
 	return nil
@@ -953,6 +1015,12 @@ func (s *Session) readStreamBytesLocked(dst []byte) error {
 
 // +checklocks:s.readMu
 func (s *Session) readNextAppRecordLocked() error {
+	if len(s.plainBuf) > 0 {
+		clear(s.plainBuf)
+		s.plainBuf = nil
+		s.plainOff = 0
+		s.plainEnd = 0
+	}
 	for {
 		header, raw, err := s.readRawTLSRecordLocked()
 		if err != nil {
@@ -964,13 +1032,17 @@ func (s *Session) readNextAppRecordLocked() error {
 		}
 		switch innerType {
 		case veil.TLSRecordHandshake:
-			if err := s.handleInboundHandshakeLocked(plain); err != nil {
+			err := s.handleInboundHandshakeLocked(plain)
+			clear(plain)
+			if err != nil {
 				return err
 			}
 		case veil.TLSRecordAlert:
+			clear(plain)
 			return ErrClosed
 		case veil.TLSRecordApplicationData:
 			if len(plain) == 0 {
+				clear(plain)
 				continue
 			}
 			s.plainBuf = plain
@@ -978,6 +1050,7 @@ func (s *Session) readNextAppRecordLocked() error {
 			s.plainEnd = len(plain)
 			return nil
 		default:
+			clear(plain)
 			return ErrFrame
 		}
 	}
@@ -1083,12 +1156,16 @@ func (s *Session) Close() error {
 		s.sendCipher.Wipe()
 		s.readMu.Lock()
 		s.recvCipher.Wipe()
-		clear(s.rawBuf)
-		s.plainBuf = nil
-		s.plainOff = 0
-		s.plainEnd = 0
-		s.rawOff = 0
-		s.rawEnd = 0
+		if s.readFramesActive {
+			s.wipePending = true
+		} else {
+			clear(s.rawBuf)
+			s.plainBuf = nil
+			s.plainOff = 0
+			s.plainEnd = 0
+			s.rawOff = 0
+			s.rawEnd = 0
+		}
 		s.readMu.Unlock()
 	})
 	return closeErr

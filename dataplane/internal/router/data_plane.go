@@ -400,7 +400,11 @@ func (r *GarlicReceiver) HandleGarlicFrom(source I2NPSource, message foundation.
 	var tagMatched *garlicDestinationState
 	if len(outer.Encrypted) >= 8 && len(outer.Encrypted) <= foundation.I2NPI2PDMaxPayload {
 		for _, destination := range destinations {
-			if destination.Ratchet == nil || !destination.Ratchet.HasTag(outer.Encrypted) {
+			if destination.Ratchet == nil {
+				continue
+			}
+			shardIdx, indexed := destination.Ratchet.LookupTaggedShard(outer.Encrypted)
+			if !indexed {
 				continue
 			}
 			if !destination.acquire() {
@@ -411,16 +415,19 @@ func (r *GarlicReceiver) HandleGarlicFrom(source I2NPSource, message foundation.
 				destination.done()
 				return foundation.I2NPErrPayloadTooLarge
 			}
-			// Existing-session and NSR-reply tag hits never produce a New Session Reply.
-			result, receiveErr := destination.Ratchet.Receive(plainBuf, nil, outer.Encrypted, now)
+			// Existing-session and NSR-reply tag hits never produce a New Session Reply
+			// and never fall through to NewSession parsing on shardIdx.
+			result, matched, receiveErr := destination.Ratchet.TryReceiveTaggedOnShard(shardIdx, plainBuf, outer.Encrypted, now)
+			if !matched {
+				clear(plainBuf)
+				plainLease.Release()
+				destination.done()
+				continue
+			}
 			if receiveErr != nil {
 				clear(plainBuf)
 				plainLease.Release()
 				destination.done()
-				// If Receive matched a tag (corrupted tagged packet), skip
-				// re-trying this destination in the untagged New-Session loop
-				// below; otherwise a concurrent goroutine consumed the tag
-				// first, so break without marking tagMatched to allow retry.
 				if result.TagMatched {
 					tagMatched = destination
 				}

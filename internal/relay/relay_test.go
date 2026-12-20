@@ -272,8 +272,8 @@ func TestCopyStreamDoesNotBypassPooledBufferViaWriterToOrReaderFrom(t *testing.T
 }
 
 func TestCopyStreamSemanticsAndFullBufferWipe(t *testing.T) {
-	if bufferSize != 16<<10 {
-		t.Fatalf("bufferSize = %d, want %d", bufferSize, 16<<10)
+	if bufferSize != 64<<10 {
+		t.Fatalf("bufferSize = %d, want %d", bufferSize, 64<<10)
 	}
 
 	// Short write returns io.ErrShortWrite and preserves written count.

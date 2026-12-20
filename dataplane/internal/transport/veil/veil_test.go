@@ -896,8 +896,8 @@ func TestSNIPickerCooldownMapIsBoundedAndExpires(t *testing.T) {
 
 	picker.mu.Lock()
 	count := len(picker.cooldowns)
-	_, hasHost1 := picker.cooldowns["host1.example"]
-	_, hasHost4 := picker.cooldowns["host4.example"]
+	_, hasHost1 := picker.cooldowns[cooldownKey{host: "host1.example", transport: TransportVTLS}]
+	_, hasHost4 := picker.cooldowns[cooldownKey{host: "host4.example", transport: TransportVTLS}]
 	picker.mu.Unlock()
 	if count != 3 || hasHost1 || !hasHost4 {
 		t.Fatalf("cooldowns bounded eviction failed: len=%d hasHost1=%t hasHost4=%t", count, hasHost1, hasHost4)
@@ -910,6 +910,63 @@ func TestSNIPickerCooldownMapIsBoundedAndExpires(t *testing.T) {
 	picker.mu.Unlock()
 	if afterExpire != 1 {
 		t.Fatalf("cooldowns after expiration = %d, want 1", afterExpire)
+	}
+}
+
+func TestSNIPickerCrossTransportCooldownAndVQUICFallbackContinuity(t *testing.T) {
+	picker := NewSNIPicker(SNIPickerConfig{
+		LocalSeed: [32]byte{9, 8, 7},
+	})
+	base := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	peerA := [32]byte{0xAA}
+	peerB := [32]byte{0xBB}
+
+	// Pick VQUIC SNI for peerA, then simulate UDP failure on VQUIC.
+	vquicProf, ok := picker.Pick(SNIPickRequest{
+		Peer:      peerA,
+		Transport: TransportVQUIC,
+		Now:       base,
+	})
+	if !ok {
+		t.Fatal("Pick(VQUIC) returned false")
+	}
+	picker.ReportFailure(peerA, TransportVQUIC, vquicProf.Host, base.Add(time.Second))
+
+	// VQUIC failure must NOT cool down TransportVTLS and must feed same-peer VTLS continuity.
+	vtlsProf, ok := picker.Pick(SNIPickRequest{
+		Peer:      peerA,
+		Transport: TransportVTLS,
+		Now:       base.Add(2 * time.Second),
+	})
+	if !ok {
+		t.Fatal("Pick(VTLS) returned false")
+	}
+	if vquicProf.SupportsTCP() && vtlsProf.Host != vquicProf.Host {
+		t.Fatalf("VTLS fallback picked %q, want VQUIC hint %q", vtlsProf.Host, vquicProf.Host)
+	}
+	// Verify VTLS profile retains full session TTL (not the 30s fallback hint TTL) and never h3 ALPN.
+	for _, alpn := range vtlsProf.ALPN {
+		if alpn == "h3" {
+			t.Fatalf("VTLS profile leaked QUIC ALPN h3: %v", vtlsProf.ALPN)
+		}
+	}
+	picker.mu.Lock()
+	vtlsEntry := picker.affinity[affinityKey{peer: peerA, transport: TransportVTLS}]
+	picker.mu.Unlock()
+	if time.Duration(vtlsEntry.expiresAtNano-base.Add(2*time.Second).UnixNano()) < 5*time.Minute {
+		t.Fatalf("VTLS affinity copied short hint TTL instead of full jittered SessionTTL")
+	}
+
+	// ReportMITMSuspected must cool down BOTH VTLS and VQUIC AND clear recentVQUICFallback.
+	picker.ReportFailure(peerB, TransportVQUIC, vquicProf.Host, base.Add(3*time.Second))
+	picker.ReportMITMSuspected(peerB, TransportVQUIC, vquicProf.Host, base.Add(4*time.Second))
+	picker.mu.Lock()
+	_, cooledVTLS := picker.cooldowns[cooldownKey{host: vquicProf.Host, transport: TransportVTLS}]
+	_, cooledVQUIC := picker.cooldowns[cooldownKey{host: vquicProf.Host, transport: TransportVQUIC}]
+	_, hasHint := picker.recentVQUICFallback[peerB]
+	picker.mu.Unlock()
+	if !cooledVTLS || !cooledVQUIC || hasHint {
+		t.Fatalf("ReportMITMSuspected state = (vtls=%v vquic=%v hint=%v), want (true, true, false)", cooledVTLS, cooledVQUIC, hasHint)
 	}
 }
 

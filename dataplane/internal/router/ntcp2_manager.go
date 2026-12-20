@@ -10,6 +10,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"maps"
 	"net"
 	"net/netip"
 	"os"
@@ -190,6 +191,8 @@ type NTCP2Manager struct {
 	err     error
 	done    chan struct{}
 	pending chan struct{}
+	// sessionsSnap publishes an immutable COW map for lock-free TX lookups.
+	sessionsSnap atomic.Pointer[map[foundation.Hash]*dataplanentcp2.Session]
 	// +checklocks:mu
 	sessions map[foundation.Hash]*dataplanentcp2.Session
 	// +checklocks:mu
@@ -290,7 +293,20 @@ func NewNTCP2Manager(config NTCP2ManagerConfig) (*NTCP2Manager, error) {
 	}
 	copy(manager.staticPrivate[:], config.StaticPrivate)
 	copy(manager.staticIV[:], config.StaticIV)
+	empty := make(map[foundation.Hash]*dataplanentcp2.Session)
+	manager.sessionsSnap.Store(&empty)
 	return manager, nil
+}
+
+// +checklocks:m.mu
+func (m *NTCP2Manager) publishSessionsLocked() {
+	if m.closed {
+		empty := make(map[foundation.Hash]*dataplanentcp2.Session)
+		m.sessionsSnap.Store(&empty)
+		return
+	}
+	snap := maps.Clone(m.sessions)
+	m.sessionsSnap.Store(&snap)
 }
 
 // Start accepts inbound NTCP2 connections from bindings.NTCP2. A nil listener
@@ -368,6 +384,7 @@ func (m *NTCP2Manager) Close() error {
 		for session := range m.drainingSessions {
 			sessions = append(sessions, session)
 		}
+		m.publishSessionsLocked()
 		m.mu.Unlock()
 		if cancel != nil {
 			cancel()
@@ -550,6 +567,7 @@ func (m *NTCP2Manager) DropSession(peer foundation.Hash) bool {
 		delete(m.sessions, peer)
 		delete(m.sessionsInbound, peer)
 		delete(m.sessionsCreated, peer)
+		m.publishSessionsLocked()
 		m.activeSessions.Store(int32(len(m.sessions)))
 		deadline = m.clockNowLocked().Add(50 * time.Millisecond)
 		if m.metrics != nil {
@@ -567,7 +585,7 @@ func (m *NTCP2Manager) DropSession(peer foundation.Hash) bool {
 	if conn := session.Conn(); conn != nil {
 		_ = conn.SetWriteDeadline(deadline)
 		var term = [dataplanentcp2.BlockHeaderLen + 9]byte{dataplanentcp2.BlockTermination, 0, 9}
-		_ = session.Write(term[:])
+		_ = session.CloseWrites(term[:])
 	}
 	_ = session.Close()
 	return true
@@ -594,6 +612,7 @@ func (m *NTCP2Manager) ResetSessions() int {
 		sessions = append(sessions, session)
 		delete(m.drainingSessions, session)
 	}
+	m.publishSessionsLocked()
 	cancels := make([]context.CancelCauseFunc, 0, len(m.dialing))
 	for peer, pending := range m.dialing {
 		if pending.cancel != nil {
@@ -952,6 +971,7 @@ func (m *NTCP2Manager) installContext(ctx context.Context, peer foundation.Hash,
 		m.sessions[peer] = session
 		m.sessionsInbound[peer] = inbound
 		m.sessionsCreated[peer] = now
+		m.publishSessionsLocked()
 		m.activeSessions.Store(int32(len(m.sessions)))
 		if m.metrics != nil {
 			m.metrics.IncTransportConnections()
@@ -984,6 +1004,7 @@ func (m *NTCP2Manager) installContext(ctx context.Context, peer foundation.Hash,
 	m.sessions[peer] = session
 	m.sessionsInbound[peer] = inbound
 	m.sessionsCreated[peer] = now
+	m.publishSessionsLocked()
 	drainDisplaced := freshOpposite && len(m.drainingSessions) < ntcp2MaxDrainingSessions
 	if drainDisplaced {
 		m.drainingSessions[displaced] = struct{}{}
@@ -1691,11 +1712,9 @@ func writeNTCP2I2NPContext(ctx context.Context, session *dataplanentcp2.Session,
 		return foundation.I2NPErrPayloadTooLarge
 	}
 	defer func() {
-		if err != nil {
+		if lease != nil {
 			lease.ReleaseSensitive()
-			return
 		}
-		lease.Release()
 	}()
 	buf, ok := lease.Bytes(wireLen)
 	if !ok {
@@ -1707,10 +1726,9 @@ func writeNTCP2I2NPContext(ctx context.Context, session *dataplanentcp2.Session,
 	if err = marshalNTCP2I2NPTo(plaintext[dataplanentcp2.BlockHeaderLen:], message); err != nil {
 		return err
 	}
-	if ctx == nil || ctx.Done() == nil {
-		return session.WriteInPlace(buf, plaintextLen)
-	}
-	return session.WriteInPlaceContext(ctx, buf, plaintextLen)
+	transferred := lease
+	lease = nil
+	return session.WriteInPlaceLeaseContext(ctx, transferred, plaintextLen)
 }
 
 func writeAll(conn net.Conn, data []byte) error {
@@ -1739,6 +1757,7 @@ func (m *NTCP2Manager) retireSession(peer foundation.Hash, session *dataplanentc
 		delete(m.sessions, peer)
 		delete(m.sessionsInbound, peer)
 		delete(m.sessionsCreated, peer)
+		m.publishSessionsLocked()
 		m.activeSessions.Store(int32(len(m.sessions)))
 		removed = true
 		if m.metrics != nil {
@@ -1755,6 +1774,9 @@ func (m *NTCP2Manager) retireSession(peer foundation.Hash, session *dataplanentc
 
 // +checklocksexclude:m.mu
 func (m *NTCP2Manager) session(peer foundation.Hash) *dataplanentcp2.Session {
+	if snap := m.sessionsSnap.Load(); snap != nil {
+		return (*snap)[peer]
+	}
 	m.mu.RLock()
 	session := m.sessions[peer]
 	m.mu.RUnlock()

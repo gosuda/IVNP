@@ -307,10 +307,10 @@ func TestUDPBatchPortableFallbackWhenVectorDisabled(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sender.vectorDisabled.Store(true)
-	receiver.vectorDisabled.Store(true)
+	sender.writeVectorDisabled.Store(true)
+	receiver.readVectorDisabled.Store(true)
 	if sender.VectorIOEnabled() || receiver.VectorIOEnabled() {
-		t.Fatal("VectorIOEnabled() = true when vectorDisabled is set")
+		t.Fatal("VectorIOEnabled() = true when read/write vector fallback is set")
 	}
 
 	out, err := NewBatch(2, 32)

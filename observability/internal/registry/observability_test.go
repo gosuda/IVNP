@@ -226,6 +226,7 @@ func TestSoakMetricsStateAndProcessGauges(t *testing.T) {
 	registry.IncGarlicECIESDHStepsReceived()
 	registry.IncGarlicTunnelClovesForwarded()
 	registry.IncTunnelParticipatingForwarded()
+	registry.IncTunnelParticipatingDropped()
 	registry.SetSSU2VectorIOEnabled(1)
 	registry.SetSSU2KernelDropAccounting(1)
 	registry.AddSSU2ReceivedDatagrams(3)
@@ -286,6 +287,7 @@ func TestSoakMetricsStateAndProcessGauges(t *testing.T) {
 		"ivnp_garlic_ecies_new_session_received_mlkem1024_total",
 		"ivnp_garlic_ecies_dh_steps_received_total",
 		"ivnp_tunnel_participating_forwarded_total",
+		"ivnp_tunnel_participating_dropped_total",
 		"ivnp_ssu2_received_datagrams_total",
 		"ivnp_ssu2_send_multi_batches_total",
 		"ivnp_ssu2_ingress_queue_depth",
@@ -297,6 +299,12 @@ func TestSoakMetricsStateAndProcessGauges(t *testing.T) {
 	}
 	if len(wire) >= maxMetricsResponse {
 		t.Fatalf("rendered Prometheus metrics size = %d, want < %d", len(wire), maxMetricsResponse)
+	}
+	if snapshot.Tunnel.ParticipatingDropped != 1 {
+		t.Fatalf("Tunnel.ParticipatingDropped = %d, want 1", snapshot.Tunnel.ParticipatingDropped)
+	}
+	if !strings.Contains(wire, "\nivnp_tunnel_participating_dropped_total 1\n") {
+		t.Fatal("missing exact ivnp_tunnel_participating_dropped_total 1 sample")
 	}
 	if snapshot.Garlic.NewSessionSentX25519 != 1 || snapshot.Garlic.NewSessionSentMLKEM768 != 1 || snapshot.Garlic.NewSessionSentMLKEM1024 != 1 {
 		t.Fatalf("per-suite garlic sent snapshot = %+v, want 1 each", snapshot.Garlic)

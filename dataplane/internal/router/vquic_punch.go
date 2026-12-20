@@ -514,6 +514,7 @@ func (m *VQUICManager) openPunchedOutbound(ctx context.Context, req VQUICPunchDi
 	} else {
 		m.outboundBySCID[localSCID] = tracker
 	}
+	m.syncOutboundPendingCountLocked()
 	m.mu.Unlock()
 	installed := false
 	defer func() {
@@ -529,6 +530,13 @@ func (m *VQUICManager) openPunchedOutbound(ctx context.Context, req VQUICPunchDi
 
 	clientFin, client1RTT, server1RTT, peerDCID, hsRTT, err := m.awaitServerFlightWithSchedule(ctx, remoteAddr, initDatagrams, tracker.serverFlightCh, clientHS, vquicPunchRetrySchedule[:])
 	if err != nil {
+		if ctx.Err() == nil {
+			if errors.Is(err, veil.ErrServerBind) {
+				m.sniPicker.ReportMITMSuspected(req.Peer, veil.TransportVQUIC, picked.Host, bindings.Clock.Now())
+			} else {
+				m.sniPicker.ReportFailure(req.Peer, veil.TransportVQUIC, picked.Host, bindings.Clock.Now())
+			}
+		}
 		return err
 	}
 	keepCiphers := false

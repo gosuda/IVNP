@@ -2,7 +2,6 @@ package router
 
 import (
 	"context"
-	"crypto/rand"
 	"encoding/binary"
 	"errors"
 	"log/slog"
@@ -173,57 +172,71 @@ func (s *PreparedRouteSender) BandwidthSnapshot() DestinationBandwidthSnapshot {
 	return s.limiter.Snapshot()
 }
 func (s *PreparedRouteSender) SendTunnel(ctx context.Context, delivery dataplanestreamingtunnel.Delivery) error {
+	_, err := s.sendTunnel(ctx, delivery, nil)
+	return err
+}
+
+// SendTunnelWithReceipt resolves the active route, snapshots its receipt under
+// routesMu.RLock, and transmits delivery in a single L4 lock acquisition. When
+// sending fails after route acquisition, the acquired receipt is still returned
+// so control-plane callers can retire the failed installation.
+func (s *PreparedRouteSender) SendTunnelWithReceipt(ctx context.Context, delivery dataplanestreamingtunnel.Delivery) (PreparedRouteReceipt, error) {
 	return s.sendTunnel(ctx, delivery, nil)
 }
 
 // SendTunnelOnRoute rejects replacement rather than sending a handshake on an
 // installation different from the one its feedback can retire.
 func (s *PreparedRouteSender) SendTunnelOnRoute(ctx context.Context, delivery dataplanestreamingtunnel.Delivery, receipt PreparedRouteReceipt) error {
-	return s.sendTunnel(ctx, delivery, &receipt)
+	_, err := s.sendTunnel(ctx, delivery, &receipt)
+	return err
 }
 
-func (s *PreparedRouteSender) sendTunnel(ctx context.Context, delivery dataplanestreamingtunnel.Delivery, receipt *PreparedRouteReceipt) error {
+func (s *PreparedRouteSender) sendTunnel(ctx context.Context, delivery dataplanestreamingtunnel.Delivery, receipt *PreparedRouteReceipt) (PreparedRouteReceipt, error) {
 	if s == nil || delivery.Protocol == 0 {
-		return dataplanestreamingtunnel.ErrTunnelProtocol
+		return PreparedRouteReceipt{}, dataplanestreamingtunnel.ErrTunnelProtocol
 	}
 	// Wait for any pending ECIES NewSessionReply before acquiring lifecycleMu.RLock
 	// so ReleaseSensitive can never deadlock behind a stalled reply goroutine.
 	if err := s.waitRatchetReply(ctx, delivery.To); err != nil {
-		return err
+		return PreparedRouteReceipt{}, err
 	}
 	s.lifecycleMu.RLock()
 	defer s.lifecycleMu.RUnlock()
 	if s.released {
-		return ErrDataPlaneConfig
+		return PreparedRouteReceipt{}, ErrDataPlaneConfig
 	}
 	if delivery.From != s.owner {
-		return ErrGarlicDestination
+		return PreparedRouteReceipt{}, ErrGarlicDestination
 	}
 
 	if len(delivery.Payload) > foundation.I2NPI2PDMaxPayload-4-destinationDataHeaderLen {
-		return foundation.I2NPErrPayloadTooLarge
+		return PreparedRouteReceipt{}, foundation.I2NPErrPayloadTooLarge
 	}
-	var entry *preparedRouteEntry
-	var err error
+	var (
+		entry    *preparedRouteEntry
+		acquired PreparedRouteReceipt
+		err      error
+	)
 	if receipt != nil && receipt.probe {
 		if receipt.Remote != delivery.To {
-			return ErrPreparedRouteMissing
+			return PreparedRouteReceipt{}, ErrPreparedRouteMissing
 		}
 		entry, err = s.acquireProbeRoute(*receipt)
+		acquired = *receipt
 	} else {
-		entry, err = s.acquireRoute(delivery.To)
+		entry, acquired, err = s.acquireRoute(delivery.To)
 	}
 	if err != nil {
-		return err
+		return PreparedRouteReceipt{}, err
 	}
 	defer entry.release()
 	if receipt != nil && (!receipt.matches(s.owner, entry) || receipt.Remote != delivery.To) {
-		return ErrPreparedRouteMissing
+		return PreparedRouteReceipt{}, ErrPreparedRouteMissing
 	}
 	route := &entry.route
 	if s.limiter != nil {
 		if err := s.limiter.waitWithCancel(ctx, s.closedCh, uint64(len(delivery.Payload))); err != nil {
-			return err
+			return acquired, err
 		}
 	}
 	now := s.now()
@@ -232,7 +245,7 @@ func (s *PreparedRouteSender) sendTunnel(ctx context.Context, delivery dataplane
 	lsRaw, lsIsLS2, lsGen := s.activeLocalLeaseSet(route)
 	permitHeld, err := s.acquireSendPermit(ctx)
 	if err != nil {
-		return err
+		return acquired, err
 	}
 	defer s.releaseSendPermit(&permitHeld)
 	var (
@@ -247,7 +260,7 @@ func (s *PreparedRouteSender) sendTunnel(ctx context.Context, delivery dataplane
 	}
 	s.releaseSendPermit(&permitHeld)
 	if err != nil {
-		return err
+		return acquired, err
 	}
 	defer frameLease.Release()
 	err = s.sendFramedTo(ctx, route, routeExpires, encoded)
@@ -263,7 +276,7 @@ func (s *PreparedRouteSender) sendTunnel(ctx context.Context, delivery dataplane
 	if err != nil && s.logger != nil {
 		s.logger.Debug("streaming Garlic send failed", "target", foundation.EncodeI2PBase64(delivery.To[:]), "error", err)
 	}
-	return err
+	return acquired, err
 }
 
 const (
@@ -337,7 +350,7 @@ func (s *PreparedRouteSender) encryptAndFrameRatchetDelivery(
 		if !ok {
 			return nil, nil, 0, foundation.I2NPErrPayloadTooLarge
 		}
-		defer plainLease.ReleaseSensitive()
+		defer plainLease.ReleaseSensitiveBytes(len(plainBuf))
 
 		ratchetPayload, writeErr := s.writeRatchetPayloadTo(plainBuf[dateTimeLen:], delivery, expires, bundleRaw)
 		if writeErr != nil {
@@ -378,14 +391,21 @@ func (s *PreparedRouteSender) encryptAndFrameRatchetDelivery(
 		newSessionTooLarge = szErr != nil || nsPacketLen > maxGarlicCiphertext
 	}
 	requireExistingSession := (hasLS2 && !bundleInPayload && !bundleInPrefix) || newSessionTooLarge
-	sizeLen := prefixLen + payloadLen
-	sizeKeyType := uint16(route.KeyType)
-	if requireExistingSession {
-		sizeLen = payloadLen
-		sizeKeyType = uint16(foundation.CryptoX25519)
-		bundleInPrefix = false
+	hasExisting := s.ratchet.HasActiveSession(delivery.To, now)
+	if requireExistingSession && !hasExisting {
+		return nil, nil, 0, foundation.I2NPErrPayloadTooLarge
 	}
-	packetLen, plainLen, err := dataplanegarlic.RatchetEncryptBufferSizes(sizeLen, sizeKeyType)
+	var (
+		packetLen int
+		plainLen  int
+		err       error
+	)
+	usedTightSizing := hasExisting
+	if usedTightSizing {
+		packetLen, plainLen, err = dataplanegarlic.RatchetExistingBufferSizes(payloadLen)
+	} else {
+		packetLen, plainLen, err = dataplanegarlic.RatchetEncryptBufferSizes(prefixLen+payloadLen, uint16(route.KeyType))
+	}
 	if err != nil {
 		return nil, nil, 0, err
 	}
@@ -395,7 +415,7 @@ func (s *PreparedRouteSender) encryptAndFrameRatchetDelivery(
 	if !ok {
 		return nil, nil, 0, foundation.I2NPErrPayloadTooLarge
 	}
-	defer ratchetLease.ReleaseSensitive()
+	defer ratchetLease.ReleaseSensitiveBytes(len(ratchetBuf))
 
 	ratchetPayload, err := s.writeRatchetPayloadTo(ratchetBuf, delivery, expires, bundleRaw)
 	if err != nil {
@@ -406,7 +426,11 @@ func (s *PreparedRouteSender) encryptAndFrameRatchetDelivery(
 	if !ok {
 		return nil, nil, 0, foundation.I2NPErrPayloadTooLarge
 	}
-	defer plainLease.ReleaseSensitive()
+	defer func() {
+		if plainLease != nil {
+			plainLease.ReleaseSensitiveBytes(len(plainBuf))
+		}
+	}()
 
 	frameLease, frameBuf, ok := acquirePlainLease(headroom + dstLen)
 	if !ok {
@@ -415,7 +439,7 @@ func (s *PreparedRouteSender) encryptAndFrameRatchetDelivery(
 	var encrypted []byte
 	var usedNewSession bool
 	if requireExistingSession {
-		encrypted, err = s.ratchet.TryEncryptExisting(
+		encrypted, err = s.ratchet.TryEncryptExistingDisjoint(
 			frameBuf[headroom:headroom+dstLen], plainBuf,
 			delivery.To, ratchetPayload, now,
 		)
@@ -426,11 +450,35 @@ func (s *PreparedRouteSender) encryptAndFrameRatchetDelivery(
 	} else {
 		// Try ExistingSession first when only bundleInPrefix needs an LS2 clove
 		// so steady-state packets skip RandomMessageID + prefix lease work.
-		encrypted, err = s.ratchet.TryEncryptExisting(
+		encrypted, err = s.ratchet.TryEncryptExistingDisjoint(
 			frameBuf[headroom:headroom+dstLen], plainBuf,
 			delivery.To, ratchetPayload, now,
 		)
 		if errors.Is(err, dataplanegarlic.ErrRatchetNoSession) {
+			if usedTightSizing {
+				// Session expired between HasActiveSession and TryEncryptExistingDisjoint:
+				// release tight leases and re-acquire full NewSession-sized leases.
+				plainLease.ReleaseSensitiveBytes(len(plainBuf))
+				plainLease = nil
+				plainBuf = nil
+				frameLease.ReleaseSensitive()
+				frameLease = nil
+				frameBuf = nil
+
+				nsPacketLen, nsPlainLen, szErr := dataplanegarlic.RatchetEncryptBufferSizes(prefixLen+payloadLen, uint16(route.KeyType))
+				if szErr != nil {
+					return nil, nil, 0, szErr
+				}
+				dstLen = min(nsPacketLen, maxGarlicCiphertext)
+				plainLease, plainBuf, ok = acquirePlainLease(nsPlainLen)
+				if !ok {
+					return nil, nil, 0, foundation.I2NPErrPayloadTooLarge
+				}
+				frameLease, frameBuf, ok = acquirePlainLease(headroom + dstLen)
+				if !ok {
+					return nil, nil, 0, foundation.I2NPErrPayloadTooLarge
+				}
+			}
 			var newSessionPrefix []byte
 			if bundleInPrefix {
 				storeID, idErr := s.id()
@@ -443,7 +491,7 @@ func (s *PreparedRouteSender) encryptAndFrameRatchetDelivery(
 					frameLease.ReleaseSensitive()
 					return nil, nil, 0, foundation.I2NPErrPayloadTooLarge
 				}
-				defer lsPrefixLease.ReleaseSensitive()
+				defer lsPrefixLease.ReleaseSensitiveBytes(len(lsPrefixBuf))
 				newSessionPrefix, err = appendRatchetGarlicClove(lsPrefixBuf, dataplanegarlic.Delivery{Type: dataplanegarlic.DeliveryLocal}, foundation.I2NPMessage{
 					Header:  foundation.I2NPHeader{Type: foundation.I2NPDatabaseStore, ID: storeID, Expiration: expires},
 					Payload: lsRaw,
@@ -584,7 +632,7 @@ func (s *PreparedRouteSender) sendRatchetReply(ctx context.Context, target found
 	if s.released {
 		return ErrDataPlaneConfig
 	}
-	entry, err := s.acquireRoute(target)
+	entry, _, err := s.acquireRoute(target)
 	if err != nil {
 		return err
 	}
@@ -950,17 +998,4 @@ func (s *PreparedRouteSender) id() (uint32, error) {
 		return 0, ErrDataPlaneConfig
 	}
 	return id, nil
-}
-
-func RandomMessageID() (uint32, error) {
-	var value [4]byte
-	for {
-		if _, err := rand.Read(value[:]); err != nil {
-			return 0, err
-		}
-		id := binary.BigEndian.Uint32(value[:])
-		if id != 0 {
-			return id, nil
-		}
-	}
 }

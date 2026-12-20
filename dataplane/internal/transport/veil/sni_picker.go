@@ -1,6 +1,7 @@
 package veil
 
 import (
+	"bytes"
 	"cmp"
 	"crypto/sha256"
 	"encoding/binary"
@@ -14,6 +15,7 @@ const (
 	defaultSNIPickerMaxEntries = 512
 	defaultSNISessionTTL       = 40 * time.Minute
 	defaultSNICooldown         = 10 * time.Minute
+	recentVQUICFallbackTTL     = 30 * time.Second
 	defaultCertChainBytes      = 2600
 )
 
@@ -47,6 +49,16 @@ type affinityKey struct {
 	transport TransportKind
 }
 
+type cooldownKey struct {
+	host      string
+	transport TransportKind
+}
+
+type recentVQUICHint struct {
+	host          string
+	expiresAtNano int64
+}
+
 type affinityEntry struct {
 	customHost    string // non-empty only when slotIdx < 0 (custom operator SNI)
 	expiresAtNano int64
@@ -64,7 +76,9 @@ type SNIPicker struct {
 	// +checklocks:mu
 	affinity map[affinityKey]affinityEntry
 	// +checklocks:mu
-	cooldowns map[string]int64
+	cooldowns map[cooldownKey]int64
+	// +checklocks:mu
+	recentVQUICFallback map[[32]byte]recentVQUICHint
 	// +checklocks:mu
 	mitmBypassArmed map[affinityKey]bool
 
@@ -101,16 +115,17 @@ func NewSNIPicker(cfg SNIPickerConfig) *SNIPicker {
 		maxEntries = defaultSNIPickerMaxEntries
 	}
 	return &SNIPicker{
-		database:        db,
-		localSeed:       cfg.LocalSeed,
-		allowedClasses:  allowedClasses,
-		deniedProviders: cfg.DeniedProviders,
-		allowMITMBypass: cfg.AllowMITMBypass,
-		location:        loc,
-		maxEntries:      maxEntries,
-		affinity:        make(map[affinityKey]affinityEntry),
-		cooldowns:       make(map[string]int64),
-		mitmBypassArmed: make(map[affinityKey]bool),
+		database:            db,
+		localSeed:           cfg.LocalSeed,
+		allowedClasses:      allowedClasses,
+		deniedProviders:     cfg.DeniedProviders,
+		allowMITMBypass:     cfg.AllowMITMBypass,
+		location:            loc,
+		maxEntries:          maxEntries,
+		affinity:            make(map[affinityKey]affinityEntry),
+		cooldowns:           make(map[cooldownKey]int64),
+		recentVQUICFallback: make(map[[32]byte]recentVQUICHint),
+		mitmBypassArmed:     make(map[affinityKey]bool),
 	}
 }
 
@@ -165,17 +180,60 @@ func (p *SNIPicker) Pick(req SNIPickRequest) (SNIProfile, bool) {
 		existingProfile := p.resolveAffinityProfile(existing, req.Transport)
 		prevCohort = existingProfile.Cohort
 		stickyValid := !req.Rotate && !oneShotMITM && nowNano < existing.expiresAtNano &&
-			!p.isCooledDownLocked(existingProfile.Host, nowNano) &&
+			!p.isCooledDownLocked(existingProfile.Host, req.Transport, nowNano) &&
 			containsSNIHost(candidates, existingProfile.Host)
 		if stickyValid {
 			existing.lastUsedNano = nowNano
 			p.affinity[key] = existing
 			return cloneSNIProfile(existingProfile), true
 		}
-		p.markCooldownLocked(existingProfile.Host, existingProfile.Cooldown, nowNano)
+		if !p.isCooledDownLocked(existingProfile.Host, req.Transport, nowNano) {
+			p.markCooldownLocked(existingProfile.Host, req.Transport, existingProfile.Cooldown, nowNano)
+		}
 	}
 
-	eligible := p.excludeCooledDownLocked(candidates, nowNano)
+	// Cross-transport VQUIC -> VTLS SNI continuity for the same peer: when a
+	// shared SNIPicker falls back from VQUIC to VTLS, match the peer's active
+	// VQUIC affinity or bounded 30s fallback hint strictly inside the already-
+	// filtered VTLS candidates (guaranteeing FlagTCP and TCP ALPNs, never h3).
+	if req.Transport == TransportVTLS && !req.Rotate && !oneShotMITM {
+		var (
+			hintHost   string
+			hintExpiry int64
+		)
+		if vquicEntry, ok := p.affinity[affinityKey{peer: req.Peer, transport: TransportVQUIC}]; ok && nowNano < vquicEntry.expiresAtNano {
+			hintHost = p.affinityHost(vquicEntry)
+			hintExpiry = vquicEntry.expiresAtNano
+		} else if hint, ok := p.recentVQUICFallback[req.Peer]; ok {
+			if nowNano >= hint.expiresAtNano {
+				delete(p.recentVQUICFallback, req.Peer)
+			} else {
+				hintHost = hint.host
+			}
+		}
+		if hintHost != "" && !p.isCooledDownLocked(hintHost, TransportVTLS, nowNano) {
+			if matched, found := findSNIHost(candidates, hintHost); found {
+				expiresAtNano := hintExpiry
+				if expiresAtNano <= nowNano {
+					p.rotations++
+					ttl := jitteredSessionTTL(matched.SessionTTL, p.localSeed, req.Peer, p.rotations)
+					expiresAtNano = now.Add(ttl).UnixNano()
+				}
+				entry := affinityEntry{
+					expiresAtNano: expiresAtNano,
+					lastUsedNano:  nowNano,
+					slotIdx:       p.findDatabaseIndex(matched),
+				}
+				if entry.slotIdx < 0 {
+					entry.customHost = matched.Host
+				}
+				p.storeAffinityLocked(key, entry)
+				return cloneSNIProfile(matched), true
+			}
+		}
+	}
+
+	eligible := p.excludeCooledDownLocked(candidates, req.Transport, nowNano)
 	if len(eligible) == 0 {
 		eligible = candidates
 	}
@@ -239,7 +297,10 @@ func (p *SNIPicker) ReportFailure(peer [32]byte, transport TransportKind, host s
 	if profile, ok := LookupSNIProfile(normalized); ok && profile.Cooldown > 0 {
 		cooldown = profile.Cooldown
 	}
-	p.markCooldownLocked(normalized, cooldown, nowNano)
+	p.markCooldownLocked(normalized, transport, cooldown, nowNano)
+	if transport == TransportVQUIC && normalized != "" {
+		p.recordRecentVQUICFallbackLocked(peer, normalized, nowNano)
+	}
 }
 
 // ReportMITMSuspected cools down host and, when AllowMITMBypass is enabled,
@@ -257,33 +318,71 @@ func (p *SNIPicker) ReportMITMSuspected(peer [32]byte, transport TransportKind, 
 	if existing, ok := p.affinity[key]; ok && p.affinityHost(existing) == normalized {
 		delete(p.affinity, key)
 	}
+	delete(p.recentVQUICFallback, peer)
 	cooldown := defaultSNICooldown
 	if profile, ok := LookupSNIProfile(normalized); ok && profile.Cooldown > 0 {
 		cooldown = profile.Cooldown
 	}
-	p.markCooldownLocked(normalized, cooldown, nowNano)
+	// SSL-inspection MITM is SNI-scoped across both transports.
+	p.markCooldownLocked(normalized, TransportVTLS, cooldown, nowNano)
+	p.markCooldownLocked(normalized, TransportVQUIC, cooldown, nowNano)
 	if p.allowMITMBypass && len(p.mitmBypassArmed) < p.maxEntries {
 		p.mitmBypassArmed[key] = true
 	}
 }
 
 // +checklocks:p.mu
+func (p *SNIPicker) recordRecentVQUICFallbackLocked(peer [32]byte, host string, nowNano int64) {
+	if host == "" {
+		return
+	}
+	if len(p.recentVQUICFallback) >= p.maxEntries {
+		for k, h := range p.recentVQUICFallback {
+			if nowNano >= h.expiresAtNano {
+				delete(p.recentVQUICFallback, k)
+			}
+		}
+	}
+	if _, exists := p.recentVQUICFallback[peer]; !exists && len(p.recentVQUICFallback) >= p.maxEntries {
+		var soonestPeer [32]byte
+		var soonestUntil int64
+		first := true
+		for k, h := range p.recentVQUICFallback {
+			earlier := h.expiresAtNano < soonestUntil
+			tieBreak := h.expiresAtNano == soonestUntil && bytes.Compare(k[:], soonestPeer[:]) < 0
+			if first || earlier || tieBreak {
+				soonestPeer = k
+				soonestUntil = h.expiresAtNano
+				first = false
+			}
+		}
+		if !first {
+			delete(p.recentVQUICFallback, soonestPeer)
+		}
+	}
+	p.recentVQUICFallback[peer] = recentVQUICHint{
+		host:          host,
+		expiresAtNano: nowNano + int64(recentVQUICFallbackTTL),
+	}
+}
+
+// +checklocks:p.mu
 func (p *SNIPicker) expireCooldownsLocked(nowNano int64) {
-	for host, untilNano := range p.cooldowns {
+	for k, untilNano := range p.cooldowns {
 		if nowNano >= untilNano {
-			delete(p.cooldowns, host)
+			delete(p.cooldowns, k)
 		}
 	}
 }
 
 // +checklocks:p.mu
-func (p *SNIPicker) isCooledDownLocked(host string, nowNano int64) bool {
-	untilNano, ok := p.cooldowns[host]
+func (p *SNIPicker) isCooledDownLocked(host string, transport TransportKind, nowNano int64) bool {
+	untilNano, ok := p.cooldowns[cooldownKey{host: host, transport: transport}]
 	return ok && nowNano < untilNano
 }
 
 // +checklocks:p.mu
-func (p *SNIPicker) markCooldownLocked(host string, cooldown time.Duration, nowNano int64) {
+func (p *SNIPicker) markCooldownLocked(host string, transport TransportKind, cooldown time.Duration, nowNano int64) {
 	if host == "" {
 		return
 	}
@@ -291,34 +390,44 @@ func (p *SNIPicker) markCooldownLocked(host string, cooldown time.Duration, nowN
 		cooldown = defaultSNICooldown
 	}
 	p.expireCooldownsLocked(nowNano)
-	if _, exists := p.cooldowns[host]; !exists && len(p.cooldowns) >= p.maxEntries {
+	ck := cooldownKey{host: host, transport: transport}
+	if _, exists := p.cooldowns[ck]; !exists && len(p.cooldowns) >= p.maxEntries {
 		p.evictSoonestCooldownLocked()
 	}
-	p.cooldowns[host] = nowNano + int64(cooldown)
+	p.cooldowns[ck] = nowNano + int64(cooldown)
 }
 
 // +checklocks:p.mu
 func (p *SNIPicker) evictSoonestCooldownLocked() {
-	var soonestHost string
+	var soonestKey cooldownKey
 	var soonestUntil int64
 	first := true
-	for host, until := range p.cooldowns {
-		if first || until < soonestUntil {
-			soonestHost = host
+	for k, until := range p.cooldowns {
+		earlier := until < soonestUntil
+		tieBreak := until == soonestUntil && cooldownKeyLess(k, soonestKey)
+		if first || earlier || tieBreak {
+			soonestKey = k
 			soonestUntil = until
 			first = false
 		}
 	}
 	if !first {
-		delete(p.cooldowns, soonestHost)
+		delete(p.cooldowns, soonestKey)
 	}
 }
 
+func cooldownKeyLess(a, b cooldownKey) bool {
+	if a.host != b.host {
+		return a.host < b.host
+	}
+	return a.transport < b.transport
+}
+
 // +checklocks:p.mu
-func (p *SNIPicker) excludeCooledDownLocked(candidates []SNIProfile, nowNano int64) []SNIProfile {
+func (p *SNIPicker) excludeCooledDownLocked(candidates []SNIProfile, transport TransportKind, nowNano int64) []SNIProfile {
 	out := make([]SNIProfile, 0, len(candidates))
 	for _, candidate := range candidates {
-		if !p.isCooledDownLocked(candidate.Host, nowNano) {
+		if !p.isCooledDownLocked(candidate.Host, transport, nowNano) {
 			out = append(out, candidate)
 		}
 	}
@@ -339,7 +448,9 @@ func (p *SNIPicker) evictOldestAffinityLocked() {
 	var oldestTime int64
 	first := true
 	for k, entry := range p.affinity {
-		if first || entry.lastUsedNano < oldestTime {
+		earlier := entry.lastUsedNano < oldestTime
+		tieBreak := entry.lastUsedNano == oldestTime && affinityKeyLess(k, oldestKey)
+		if first || earlier || tieBreak {
 			oldestKey = k
 			oldestTime = entry.lastUsedNano
 			first = false
@@ -348,6 +459,13 @@ func (p *SNIPicker) evictOldestAffinityLocked() {
 	if !first {
 		delete(p.affinity, oldestKey)
 	}
+}
+
+func affinityKeyLess(a, b affinityKey) bool {
+	if cmpPeer := bytes.Compare(a.peer[:], b.peer[:]); cmpPeer != 0 {
+		return cmpPeer < 0
+	}
+	return a.transport < b.transport
 }
 
 func filterSNICandidates(database []SNIProfile, req SNIPickRequest, localClasses SNIClassMask, deniedProviders SNIProviderMask, preferMITMBypass bool) []SNIProfile {
@@ -526,12 +644,17 @@ func normalizedSNISet(list []string) map[string]struct{} {
 }
 
 func containsSNIHost(candidates []SNIProfile, host string) bool {
+	_, ok := findSNIHost(candidates, host)
+	return ok
+}
+
+func findSNIHost(candidates []SNIProfile, host string) (SNIProfile, bool) {
 	for _, candidate := range candidates {
 		if candidate.Host == host {
-			return true
+			return candidate, true
 		}
 	}
-	return false
+	return SNIProfile{}, false
 }
 
 func weightedSNIChoice(candidates []SNIProfile, seed, peer [32]byte, transport TransportKind, salt uint64, hour int, preferCohort string) SNIProfile {

@@ -9,6 +9,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"log/slog"
+	"maps"
 	"math"
 	"net"
 	"net/netip"
@@ -408,7 +409,20 @@ type vquicRuntimeState struct {
 	conn           UDPSocket
 	authQueues     []chan vquicInboundJob
 	dispatchQueues []chan vquicDispatchItem
-	egressRing     *vquicEgressRing
+	egressRings    []*vquicEgressRing
+}
+
+type vquicSessionMaps struct {
+	byPeer   map[foundation.Hash]*vquicSession
+	byCID    map[[dataplanevquic.ConnIDLen]byte]*vquicSession
+	byRemote map[netip.AddrPort]*vquicSession
+}
+
+func vquicEgressWorkerCount() int {
+	if parallelism.Deterministic() {
+		return 1
+	}
+	return min(4, max(1, parallelism.CPUs()/2))
 }
 
 type vquicSession struct {
@@ -1035,6 +1049,8 @@ type VQUICManager struct {
 	// runtimeState publishes immutable post-Start bindings, context, socket,
 	// and pipeline channels for lock-free hot-path access.
 	runtimeState atomic.Pointer[vquicRuntimeState]
+	// sessionMaps publishes immutable COW session-lookup maps for lock-free RX/TX.
+	sessionMaps atomic.Pointer[vquicSessionMaps]
 	// +checklocks:mu
 	sessionsByPeer map[foundation.Hash]*vquicSession
 	// +checklocks:mu
@@ -1081,6 +1097,8 @@ type VQUICManager struct {
 	epoch                 time.Time
 	activeSessions        atomic.Int32
 	inboundPendingCount   atomic.Int32
+	outboundPendingCount  atomic.Int32
+	pendingProbeCount     atomic.Int32
 	staticPrivate         [32]byte
 	shortID               [veil.ShortIDSize]byte
 	closing               atomic.Bool
@@ -1201,7 +1219,41 @@ func NewVQUICManager(config VQUICManagerConfig) (*VQUICManager, error) {
 		fn := config.OnSessionEstablished
 		m.onSessionEstablished.Store(&fn)
 	}
+	m.sessionMaps.Store(&vquicSessionMaps{})
 	return m, nil
+}
+
+// +checklocks:m.mu
+func (m *VQUICManager) publishSessionMapsLocked() {
+	if m.closed {
+		m.sessionMaps.Store(&vquicSessionMaps{})
+		return
+	}
+	m.sessionMaps.Store(&vquicSessionMaps{
+		byPeer:   maps.Clone(m.sessionsByPeer),
+		byCID:    maps.Clone(m.sessionsByCID),
+		byRemote: maps.Clone(m.sessionsByRemote),
+	})
+}
+
+// +checklocks:m.mu
+func (m *VQUICManager) syncOutboundPendingCountLocked() {
+	m.outboundPendingCount.Store(int32(len(m.outboundBySCID) + len(m.outboundByRemote)))
+}
+
+// +checklocks:m.mu
+func (m *VQUICManager) syncPendingProbeCountLocked() {
+	m.pendingProbeCount.Store(int32(len(m.peerTest.pendingProbes)))
+}
+
+func (m *VQUICManager) egressRingForSession(rt *vquicRuntimeState, sess *vquicSession) *vquicEgressRing {
+	if rt == nil || len(rt.egressRings) == 0 {
+		return nil
+	}
+	if sess == nil {
+		return rt.egressRings[0]
+	}
+	return rt.egressRings[int(sess.peer[0])%len(rt.egressRings)]
 }
 
 // EffectiveSNIPolicy returns the resolved server SNI bitset policy (including
@@ -1244,7 +1296,7 @@ func (m *VQUICManager) Start(parent context.Context, bindings TransportBindings)
 		batchConn = existing
 	} else {
 		var batchErr error
-		batchConn, batchErr = dataplanessu2.NewUDPBatchConn(bindings.VQUIC)
+		batchConn, batchErr = dataplanessu2.NewUDPBatchConnWithOptions(bindings.VQUIC, dataplanessu2.BatchOptions{EnableGRO: true})
 		if batchErr != nil {
 			return batchErr
 		}
@@ -1257,7 +1309,13 @@ func (m *VQUICManager) Start(parent context.Context, bindings TransportBindings)
 		authQueues[i] = make(chan vquicInboundJob, vquicAuthQueuePerWorker)
 		dispatchQueues[i] = make(chan vquicDispatchItem, vquicDispatchQueuePerWorker)
 	}
-	egressRing := newVQUICEgressRing(vquicEgressQueueSize, max(m.maxSessions*2, 512))
+	egressWorkers := vquicEgressWorkerCount()
+	egressRings := make([]*vquicEgressRing, egressWorkers)
+	ringCap := max(vquicEgressQueueSize, 512)
+	txCap := max(m.maxSessions*2, 512)
+	for i := range egressWorkers {
+		egressRings[i] = newVQUICEgressRing(ringCap, txCap)
+	}
 
 	directSock, useDirect := bindings.VQUIC.(directDeliverUDPSocket)
 
@@ -1290,7 +1348,7 @@ func (m *VQUICManager) Start(parent context.Context, bindings TransportBindings)
 		conn:           bindings.VQUIC,
 		authQueues:     authQueues,
 		dispatchQueues: dispatchQueues,
-		egressRing:     egressRing,
+		egressRings:    egressRings,
 	})
 	m.mu.Unlock()
 
@@ -1305,7 +1363,7 @@ func (m *VQUICManager) Start(parent context.Context, bindings TransportBindings)
 		<-ctx.Done()
 		_ = m.Close()
 	})
-	extraLoops := 2 // egressLoop + maintenanceLoop
+	extraLoops := 1 + egressWorkers // egressLoops + maintenanceLoop
 	if !useDirect {
 		extraLoops++ // readLoop
 	}
@@ -1317,7 +1375,9 @@ func (m *VQUICManager) Start(parent context.Context, bindings TransportBindings)
 		go m.authLoop(ctx, authQueues[i], dispatchQueues[i])
 		go m.dispatchLoop(ctx, dispatchQueues[i])
 	}
-	go m.egressLoop(ctx, batchConn, egressRing)
+	for _, ring := range egressRings {
+		go m.egressLoop(ctx, batchConn, ring)
+	}
 	go m.maintenanceLoop(ctx)
 	go func() {
 		m.wg.Wait()
@@ -1359,8 +1419,10 @@ func (m *VQUICManager) drainPipelineQueues() {
 		}
 	nextDisp:
 	}
-	if rt.egressRing != nil {
-		rt.egressRing.closeAndDrain()
+	for _, ring := range rt.egressRings {
+		if ring != nil {
+			ring.closeAndDrain()
+		}
 	}
 }
 
@@ -1395,6 +1457,7 @@ func (m *VQUICManager) Close() error {
 		clear(m.sessionsByPeer)
 		clear(m.sessionsByCID)
 		clear(m.sessionsByRemote)
+		m.publishSessionMapsLocked()
 		m.activeSessions.Store(0)
 		if m.metrics != nil {
 			m.metrics.SetTransportVQUICSessions(0)
@@ -1432,8 +1495,12 @@ func (m *VQUICManager) Close() error {
 		if cancel != nil {
 			cancel()
 		}
-		if rt := m.runtimeState.Load(); rt != nil && rt.egressRing != nil {
-			rt.egressRing.closeAndDrain()
+		if rt := m.runtimeState.Load(); rt != nil {
+			for _, ring := range rt.egressRings {
+				if ring != nil {
+					ring.closeAndDrain()
+				}
+			}
 		}
 		if m.fallback != nil {
 			m.fallback.Close()
@@ -1545,6 +1612,7 @@ func (m *VQUICManager) DropSession(peer foundation.Hash) bool {
 		} else {
 			delete(m.sessionsByCID, sess.localCID)
 		}
+		m.publishSessionMapsLocked()
 		m.activeSessions.Store(int32(len(m.sessionsByPeer)))
 		if m.metrics != nil {
 			m.metrics.SetTransportVQUICSessions(uint64(len(m.sessionsByPeer)))
@@ -1577,6 +1645,7 @@ func (m *VQUICManager) ResetSessions() int {
 	}
 	clear(m.sessionsByCID)
 	clear(m.sessionsByRemote)
+	m.publishSessionMapsLocked()
 	cancels := make([]context.CancelCauseFunc, 0, len(m.dialing))
 	for peer, pending := range m.dialing {
 		if pending.cancel != nil {
@@ -2190,17 +2259,18 @@ func (m *VQUICManager) scheduleSessionTX(sess *vquicSession) {
 	if m.closing.Load() {
 		return
 	}
-	if rt == nil || rt.egressRing == nil {
+	ring := m.egressRingForSession(rt, sess)
+	if ring == nil {
 		sess.mu.Lock()
 		sess.txQueued = false
 		sess.recomputeNextWorkNanoLocked(m.idleTimeout, sess.effectiveKeepaliveLocked(m.keepalive))
 		sess.mu.Unlock()
 		return
 	}
-	queued, closed := rt.egressRing.pushTXSession(sess)
+	queued, closed := ring.pushTXSession(sess)
 	if closed || m.closing.Load() {
 		if m.closing.Load() {
-			rt.egressRing.closeAndDrain()
+			ring.closeAndDrain()
 		}
 		return
 	}
@@ -2226,24 +2296,25 @@ func releaseVQUICEgressPackets(pkts []vquicEgressPacket) {
 	}
 }
 
-func (m *VQUICManager) enqueueEgressBatch(pkts []vquicEgressPacket) {
+func (m *VQUICManager) enqueueEgressBatch(sess *vquicSession, pkts []vquicEgressPacket) {
 	if len(pkts) == 0 {
 		return
 	}
 	rt := m.runtimeState.Load()
-	if rt == nil || m.closing.Load() || rt.egressRing == nil {
+	ring := m.egressRingForSession(rt, sess)
+	if m.closing.Load() || ring == nil {
 		releaseVQUICEgressPackets(pkts)
 		return
 	}
 	var overflowScratch [vquicBatchSize]vquicEgressPacket
-	overflow, closed := rt.egressRing.pushBatch(pkts, overflowScratch[:0])
+	overflow, closed := ring.pushBatch(pkts, overflowScratch[:0])
 	if closed {
 		releaseVQUICEgressPackets(pkts)
 		return
 	}
 	if m.closing.Load() {
 		releaseVQUICEgressPackets(overflow)
-		rt.egressRing.closeAndDrain()
+		ring.closeAndDrain()
 		return
 	}
 	// Fallback to direct write if egress ring momentarily saturated so
@@ -2374,6 +2445,7 @@ func (m *VQUICManager) openOutbound(ctx context.Context, peer foundation.Hash) e
 	} else {
 		m.outboundBySCID[localSCID] = tracker
 	}
+	m.syncOutboundPendingCountLocked()
 	m.mu.Unlock()
 	installed := false
 	defer func() {
@@ -2801,6 +2873,10 @@ func (m *VQUICManager) installSessionCore(
 		}
 		m.sessionsByPeer[sess.peer] = sess
 		registerRoute(sess)
+		// Publish sessionMaps BEFORE decrementing outboundPendingCount so
+		// lock-free handleShortHeader readers loading count-before-snap never
+		// miss a freshly installed session.
+		m.publishSessionMapsLocked()
 		m.detachAndDrainOutboundTrackerLocked(sess, tracker, zeroSCID, localSCID, remoteAddr)
 		m.activeSessions.Store(int32(len(m.sessionsByPeer)))
 		if m.metrics != nil {
@@ -2859,6 +2935,7 @@ func (m *VQUICManager) installSessionCore(
 	}
 	m.sessionsByPeer[sess.peer] = sess
 	registerRoute(sess)
+	m.publishSessionMapsLocked()
 	m.detachAndDrainOutboundTrackerLocked(sess, tracker, zeroSCID, localSCID, remoteAddr)
 	m.activeSessions.Store(int32(len(m.sessionsByPeer)))
 	if m.metrics != nil {
@@ -3125,7 +3202,10 @@ func (m *VQUICManager) egressLoop(ctx context.Context, batchConn ssu2BatchCapabi
 			count++
 		}
 		if count > 0 {
-			_, _ = batchConn.WriteBatchPrefix(batch, count)
+			written, writeErr := batchConn.WriteBatchPrefix(batch, count)
+			if writeErr != nil && !errors.Is(writeErr, net.ErrClosed) && m.logger != nil {
+				m.logger.Debug("vquic egress batch write error", "written", written, "count", count, "error", writeErr)
+			}
 			for i := range count {
 				pkts[i].Data = nil
 				leases[i].Release()
@@ -3478,26 +3558,43 @@ func (m *VQUICManager) handleShortHeader(pkt []byte, remote netip.AddrPort, pars
 	var outbound *vquicOutboundHandshake
 	var pendingProbe *vquicPendingProbe
 
-	m.mu.RLock()
-	if len(pkt) >= 1+dataplanevquic.ConnIDLen+4+dataplanevquic.HeaderSampleBytes {
-		var dcid [dataplanevquic.ConnIDLen]byte
-		copy(dcid[:], pkt[1:1+dataplanevquic.ConnIDLen])
-		sess = m.sessionsByCID[dcid]
-		if sess == nil {
-			outbound = m.outboundBySCID[dcid]
+	// Linearized lock-free fast path: load pending counts BEFORE sessionMaps
+	// snapshot (matching writer's publishSessionMapsLocked-before-decrement).
+	noPending := m.outboundPendingCount.Load() == 0 && m.pendingProbeCount.Load() == 0
+	snap := m.sessionMaps.Load()
+	if snap != nil {
+		if len(pkt) >= 1+dataplanevquic.ConnIDLen+4+dataplanevquic.HeaderSampleBytes {
+			var dcid [dataplanevquic.ConnIDLen]byte
+			copy(dcid[:], pkt[1:1+dataplanevquic.ConnIDLen])
+			sess = snap.byCID[dcid]
 		}
-		if sess == nil && outbound == nil {
-			pendingProbe = m.peerTest.pendingProbes[dcid]
-		}
-	}
-	if sess == nil && outbound == nil && pendingProbe == nil && remote.IsValid() {
-		normRemote := netip.AddrPortFrom(remote.Addr().Unmap(), remote.Port())
-		sess = m.sessionsByRemote[normRemote]
-		if sess == nil {
-			outbound = m.outboundByRemote[normRemote]
+		if sess == nil && noPending && remote.IsValid() {
+			normRemote := netip.AddrPortFrom(remote.Addr().Unmap(), remote.Port())
+			sess = snap.byRemote[normRemote]
 		}
 	}
-	m.mu.RUnlock()
+	if sess == nil && (!noPending || snap == nil) {
+		m.mu.RLock()
+		if len(pkt) >= 1+dataplanevquic.ConnIDLen+4+dataplanevquic.HeaderSampleBytes {
+			var dcid [dataplanevquic.ConnIDLen]byte
+			copy(dcid[:], pkt[1:1+dataplanevquic.ConnIDLen])
+			sess = m.sessionsByCID[dcid]
+			if sess == nil {
+				outbound = m.outboundBySCID[dcid]
+			}
+			if sess == nil && outbound == nil {
+				pendingProbe = m.peerTest.pendingProbes[dcid]
+			}
+		}
+		if sess == nil && outbound == nil && pendingProbe == nil && remote.IsValid() {
+			normRemote := netip.AddrPortFrom(remote.Addr().Unmap(), remote.Port())
+			sess = m.sessionsByRemote[normRemote]
+			if sess == nil {
+				outbound = m.outboundByRemote[normRemote]
+			}
+		}
+		m.mu.RUnlock()
+	}
 
 	if pendingProbe != nil {
 		m.handleInboundPeerTestProbe(pendingProbe, pkt, remote)
@@ -3534,6 +3631,19 @@ func (m *VQUICManager) handleShortHeader(pkt []byte, remote netip.AddrPort, pars
 }
 
 func (m *VQUICManager) lookupShortHeaderSession(pkt []byte, remote netip.AddrPort) *vquicSession {
+	if snap := m.sessionMaps.Load(); snap != nil {
+		if len(pkt) >= 1+dataplanevquic.ConnIDLen+4+dataplanevquic.HeaderSampleBytes {
+			var dcid [dataplanevquic.ConnIDLen]byte
+			copy(dcid[:], pkt[1:1+dataplanevquic.ConnIDLen])
+			if sess := snap.byCID[dcid]; sess != nil {
+				return sess
+			}
+		}
+		if remote.IsValid() {
+			return snap.byRemote[netip.AddrPortFrom(remote.Addr().Unmap(), remote.Port())]
+		}
+		return nil
+	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	if len(pkt) >= 1+dataplanevquic.ConnIDLen+4+dataplanevquic.HeaderSampleBytes {
@@ -3745,7 +3855,7 @@ func (m *VQUICManager) processShortHeaderPacketForSession(sess *vquicSession, pk
 	sess.recomputeNextWorkNanoLocked(m.idleTimeout, sess.effectiveKeepaliveLocked(m.keepalive))
 	sess.mu.Unlock()
 
-	m.enqueueEgressBatch(toSend)
+	m.enqueueEgressBatch(sess, toSend)
 	if scheduleTX {
 		m.scheduleSessionTX(sess)
 	}
@@ -4346,7 +4456,7 @@ func (m *VQUICManager) maintainSession(sess *vquicSession, nowNano int64) {
 		m.removeSession(sess)
 		return
 	}
-	m.enqueueEgressBatch(toSend)
+	m.enqueueEgressBatch(sess, toSend)
 	if scheduleTX {
 		m.scheduleSessionTX(sess)
 	}
@@ -4368,6 +4478,7 @@ func (m *VQUICManager) removeSession(sess *vquicSession) {
 		} else {
 			delete(m.sessionsByCID, sess.localCID)
 		}
+		m.publishSessionMapsLocked()
 		m.activeSessions.Store(int32(len(m.sessionsByPeer)))
 		if m.metrics != nil {
 			m.metrics.SetTransportVQUICSessions(uint64(len(m.sessionsByPeer)))
@@ -4538,6 +4649,9 @@ func (m *VQUICManager) localRouterInfoBytes(local TransportLocalInfo) ([]byte, e
 
 // +checklocksexclude:m.mu
 func (m *VQUICManager) session(peer foundation.Hash) *vquicSession {
+	if snap := m.sessionMaps.Load(); snap != nil {
+		return snap.byPeer[peer]
+	}
 	m.mu.RLock()
 	sess := m.sessionsByPeer[peer]
 	m.mu.RUnlock()

@@ -85,16 +85,38 @@ type UDPSocket interface {
 	ReadMsgUDPAddrPort(b, oob []byte) (n, oobn, flags int, addr netip.AddrPort, err error)
 }
 
+// BatchOptions configures optional kernel accelerations for UDPBatchConn.
+type BatchOptions struct {
+	// EnableGRO opts into Linux UDP_GRO receive coalescing. Only enable on
+	// dedicated single-reader loops.
+	EnableGRO bool
+}
+
+// KernelVectorSupported reports whether this platform provides Linux
+// recvmmsg/sendmmsg kernel vector batch I/O.
+func KernelVectorSupported() bool {
+	return usesKernelVector()
+}
+
 // UDPBatchConn exclusively owns conn until Close. Do not perform I/O on conn
 // directly after passing it to NewUDPBatchConn. ReadBatch and WriteBatch may
 // run concurrently with different Batch values, but a Batch itself may be in
 // at most one operation at a time.
 type UDPBatchConn struct {
-	conn                 UDPSocket
-	raw                  syscall.RawConn
+	conn  UDPSocket
+	raw   syscall.RawConn
+	gro   *udpGROState
+	groMu sync.Mutex
+	// +checklocks:groMu
+	groReadActive bool
+	// +checklocks:groMu
+	groClosed bool
+	// +checklocks:groMu
+	groWipePending       bool
 	closeOnce            sync.Once
 	kernelDrops          atomic.Uint64
-	vectorDisabled       atomic.Bool
+	readVectorDisabled   atomic.Bool
+	writeVectorDisabled  atomic.Bool
 	gsoDisabled          atomic.Bool
 	kernelDropAccounting bool
 }
@@ -104,6 +126,12 @@ type UDPBatchConn struct {
 // platform provides them; any other UDPSocket uses the portable per-datagram
 // path.
 func NewUDPBatchConn(conn UDPSocket) (*UDPBatchConn, error) {
+	return NewUDPBatchConnWithOptions(conn, BatchOptions{})
+}
+
+// NewUDPBatchConnWithOptions transfers ownership of conn to a batch I/O wrapper
+// with optional socket accelerations such as Linux UDP_GRO.
+func NewUDPBatchConnWithOptions(conn UDPSocket, opts BatchOptions) (*UDPBatchConn, error) {
 	if conn == nil {
 		return nil, ErrInvalidBatch
 	}
@@ -117,6 +145,9 @@ func NewUDPBatchConn(conn UDPSocket) (*UDPBatchConn, error) {
 		result.kernelDropAccounting = enableKernelDropAccounting(raw)
 		if !probeUDPGSO(raw) {
 			result.gsoDisabled.Store(true)
+		}
+		if opts.EnableGRO && enableUDPGRO(raw) {
+			result.gro = newUDPGROState()
 		}
 	}
 	return result, nil
@@ -154,13 +185,19 @@ func (c *UDPBatchConn) WriteBatchPrefix(b *Batch, count int) (int, error) {
 // rather than the portable per-datagram fallback. Only native *net.UDPConn
 // sockets with a syscall.RawConn qualify.
 func (c *UDPBatchConn) VectorIOEnabled() bool {
-	return c != nil && c.raw != nil && usesKernelVector() && !c.vectorDisabled.Load()
+	return c != nil && c.raw != nil && usesKernelVector() && !c.readVectorDisabled.Load() && !c.writeVectorDisabled.Load()
 }
 
 // GSOEnabled reports whether this connection may coalesce uniform
 // same-destination UDP trains with Linux UDP_SEGMENT (GSO).
 func (c *UDPBatchConn) GSOEnabled() bool {
-	return c.VectorIOEnabled() && !c.gsoDisabled.Load()
+	return c != nil && c.raw != nil && usesKernelVector() && !c.writeVectorDisabled.Load() && !c.gsoDisabled.Load()
+}
+
+// GROEnabled reports whether this connection uses Linux UDP_GRO receive
+// coalescing.
+func (c *UDPBatchConn) GROEnabled() bool {
+	return c != nil && c.gro != nil && c.raw != nil && usesKernelVector() && !c.readVectorDisabled.Load()
 }
 
 // KernelDropAccounting reports whether SO_RXQ_OVFL was enabled on this socket.
@@ -184,6 +221,59 @@ func (c *UDPBatchConn) Close() error {
 		return nil
 	}
 	var err error
-	c.closeOnce.Do(func() { err = c.conn.Close() })
+	c.closeOnce.Do(func() {
+		err = c.conn.Close()
+		if c.gro != nil {
+			c.groMu.Lock()
+			c.groClosed = true
+			if c.groReadActive {
+				c.groWipePending = true
+			} else {
+				c.gro.wipe()
+			}
+			c.groMu.Unlock()
+		}
+	})
 	return err
+}
+
+// ConnectedBatchWriter sends datagram ranges over a single connected UDP
+// socket (such as net.DialUDP) using Linux sendmmsg + UDP_SEGMENT GSO when
+// supported, falling back to conn.Write without a peer address (avoiding
+// EISCONN). Safe for concurrent use with distinct Batch instances.
+type ConnectedBatchWriter struct {
+	conn           net.Conn
+	raw            syscall.RawConn
+	vectorDisabled atomic.Bool
+	gsoDisabled    atomic.Bool
+}
+
+// NewConnectedBatchWriter constructs a reusable batch writer for a connected
+// UDP socket, probing kernel GSO support once at peer creation.
+func NewConnectedBatchWriter(conn net.Conn) *ConnectedBatchWriter {
+	if conn == nil {
+		return nil
+	}
+	w := &ConnectedBatchWriter{conn: conn}
+	if native, ok := conn.(*net.UDPConn); ok {
+		if raw, err := native.SyscallConn(); err == nil {
+			w.raw = raw
+			if !probeUDPGSO(raw) {
+				w.gsoDisabled.Store(true)
+			}
+		}
+	}
+	return w
+}
+
+// WriteBatchRange transmits b.Packets()[start:end] over the connected UDP
+// socket, ignoring per-packet Addr/Zone fields because the peer is fixed.
+func (w *ConnectedBatchWriter) WriteBatchRange(b *Batch, start, end int) (int, error) {
+	if w == nil || w.conn == nil || !b.valid() {
+		return 0, ErrInvalidBatch
+	}
+	if start < 0 || end <= start || end > len(b.packets) {
+		return 0, ErrInvalidBatch
+	}
+	return writeConnectedBatchRange(w, b, start, end)
 }

@@ -1030,6 +1030,7 @@ func TestSSU2DisabledIntroducersAndRelayGrantsSuppressBackgroundChatter(t *testi
 	manager.ctx = context.Background()
 	manager.bindings = TransportBindings{Clock: transportTestClock{now: now}}
 	manager.sessionsByPeer[peer] = &ssu2TransportSession{peer: peer}
+	manager.publishSessionMapsLocked()
 	manager.mu.Unlock()
 
 	manager.handleRelayTagRequest(&ssu2TransportSession{peer: peer})

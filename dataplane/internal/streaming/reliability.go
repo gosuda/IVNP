@@ -2,6 +2,7 @@ package streaming
 
 import (
 	"cmp"
+	"math"
 	"time"
 )
 
@@ -216,3 +217,161 @@ func (c *CongestionWindow) FastRecovery() {
 }
 
 func (c CongestionWindow) SlowStartThreshold() uint16 { return c.ssthresh }
+
+// CubicState stores sender-side RFC 9438 CUBIC state outside CongestionWindow
+// so hot tunnelConn keeps its compact 10-byte align-2 CongestionWindow layout.
+// All fields are pointer-free scalars guarded by the connection mutex.
+type CubicState struct {
+	epochStartNano int64
+	lastAckNano    int64
+	wMax           float64
+	wLastMax       float64
+	k              float64
+	wOrigin        float64
+	wEst           float64
+	credit         uint32
+	enabled        bool
+}
+
+// SetEnabled enables or disables sender-side RFC 9438 CUBIC mode.
+func (s *CubicState) SetEnabled(enabled bool) {
+	if s != nil {
+		s.enabled = enabled
+	}
+}
+
+// Enabled reports whether sender-side CUBIC is active.
+func (s *CubicState) Enabled() bool {
+	return s != nil && s.enabled
+}
+
+const cubicC = 0.4
+
+// AcknowledgeCubic advances cwnd using RFC 9438 CUBIC when st is enabled,
+// falling back to standard Reno Acknowledge when disabled.
+func (c *CongestionWindow) AcknowledgeCubic(count uint16, nowNano int64, rtt time.Duration, st *CubicState) {
+	if st == nil || !st.enabled {
+		c.Acknowledge(count)
+		return
+	}
+	maxWindow := c.effectiveMaxWindow()
+	if count == 0 || c.cwnd >= maxWindow {
+		if nowNano > 0 {
+			st.lastAckNano = nowNano
+		}
+		return
+	}
+	for count != 0 && c.cwnd < c.ssthresh && c.cwnd < maxWindow {
+		c.cwnd++
+		count--
+		st.epochStartNano = 0
+		st.credit = 0
+	}
+	if count == 0 || c.cwnd >= maxWindow {
+		if nowNano > 0 {
+			st.lastAckNano = nowNano
+		}
+		return
+	}
+	if rtt <= 0 {
+		c.Acknowledge(count)
+		if nowNano > 0 {
+			st.lastAckNano = nowNano
+		}
+		return
+	}
+	// RFC 9438 Section 4.8 / 5.8: reset or shift epoch across idle gaps.
+	idleThreshold := max(int64(2*rtt), int64(200*time.Millisecond))
+	if st.epochStartNano != 0 && st.lastAckNano != 0 && nowNano > st.lastAckNano && nowNano-st.lastAckNano > idleThreshold {
+		st.epochStartNano = 0
+	}
+	beta := 0.5
+	if c.gentleBackoff {
+		beta = 0.7
+	}
+	if st.epochStartNano == 0 {
+		st.epochStartNano = nowNano
+		if st.wMax < float64(c.cwnd) {
+			st.wMax = float64(c.cwnd)
+			st.k = 0
+		} else {
+			st.k = math.Cbrt((st.wMax - float64(c.cwnd)) / cubicC)
+		}
+		st.wOrigin = float64(c.cwnd)
+		st.wEst = st.wOrigin
+	}
+	t := 0.0
+	if nowNano > st.epochStartNano {
+		t = float64(nowNano-st.epochStartNano) / 1e9
+	}
+	rttSec := rtt.Seconds()
+	dt := t + rttSec - st.k
+	wCubic := cubicC*dt*dt*dt + st.wMax
+	alpha := 3.0 * (1.0 - beta) / (1.0 + beta)
+	st.wEst = st.wOrigin + alpha*(t/rttSec)
+	target := max(wCubic, st.wEst)
+
+	// RFC 9438 Section 4.4 per-ACK clamping and zero-division guard.
+	for ; count != 0 && c.cwnd < maxWindow; count-- {
+		var cnt uint32
+		if target <= float64(c.cwnd) {
+			cnt = 100 * uint32(c.cwnd)
+		} else {
+			diff := target - float64(c.cwnd)
+			raw := float64(c.cwnd) / diff
+			if raw < 2.0 {
+				cnt = 2
+			} else if raw > 100*float64(maxWindow) {
+				cnt = 100 * uint32(maxWindow)
+			} else {
+				cnt = uint32(raw)
+			}
+		}
+		st.credit++
+		if st.credit >= cnt {
+			st.credit = 0
+			c.cwnd++
+		}
+	}
+	st.lastAckNano = nowNano
+}
+
+// FastRecoveryCubic records CUBIC W_max (with RFC 9438 Section 4.7 fast
+// convergence) and applies multiplicative decrease.
+func (c *CongestionWindow) FastRecoveryCubic(nowNano int64, st *CubicState) {
+	if st != nil && st.enabled {
+		beta := 0.5
+		if c.gentleBackoff {
+			beta = 0.7
+		}
+		wCurr := float64(c.cwnd)
+		if wCurr < st.wLastMax {
+			st.wLastMax = wCurr
+			st.wMax = wCurr * (1.0 + beta) / 2.0
+		} else {
+			st.wLastMax = wCurr
+			st.wMax = wCurr
+		}
+		st.epochStartNano = 0
+		st.credit = 0
+		if nowNano > 0 {
+			st.lastAckNano = nowNano
+		}
+	}
+	c.FastRecovery()
+}
+
+// LossCubic records CUBIC W_max on RTO timeout and collapses cwnd to MinWindow.
+func (c *CongestionWindow) LossCubic(nowNano int64, st *CubicState) {
+	if st != nil && st.enabled {
+		wCurr := float64(c.cwnd)
+		st.wMax = wCurr
+		st.wLastMax = wCurr
+		st.epochStartNano = 0
+		st.credit = 0
+		if nowNano > 0 {
+			st.lastAckNano = nowNano
+		}
+	}
+	c.Loss()
+}

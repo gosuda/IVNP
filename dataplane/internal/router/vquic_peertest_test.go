@@ -209,6 +209,7 @@ func TestVQUICPeerTestHappyPathPortForwardAndDeferredAckRace(t *testing.T) {
 		}
 		aliceFwd.mgr.mu.Lock()
 		aliceFwd.mgr.peerTest.pendingProbes[probeCID] = probe
+		aliceFwd.mgr.syncPendingProbeCountLocked()
 		aliceFwd.mgr.mu.Unlock()
 
 		transcript, ok := buildPeerTestTranscript(nil, 105, probeCID, bob.local.Hash(), charlie.local.Hash(), target)
@@ -382,6 +383,7 @@ func TestVQUICPeerTestSecurityAntiSpoofingConcurrencyAndRateLimits(t *testing.T)
 			}
 			alice.mgr.mu.Lock()
 			alice.mgr.peerTest.pendingProbes[cid] = p
+			alice.mgr.syncPendingProbeCountLocked()
 			alice.mgr.mu.Unlock()
 			return p, cSender
 		}

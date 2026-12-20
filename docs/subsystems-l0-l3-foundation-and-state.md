@@ -49,7 +49,7 @@ type Writer struct {
   - Putting a value-type `[]byte` into `sync.Pool` allocates a 24-byte slice header on the heap to satisfy the `any` interface conversion. `pool.AcquireLease(n)` pools `*Lease` pointers embedded inside single-allocation `slabN { lease Lease; data [N]byte }` structs (`ptrSpan = 8 B`, co-locating the header and backing array).
   - `AcquireLease(0)` returns a shared immutable `&emptyLease` sentinel without allocating.
   - For requests with `n > 65536`, `AcquireLease` returns an unpooled `&Lease{buf: make([]byte, n)}` (`class == 0`) that is garbage-collected after `Release()`.
-  - `Lease.ReleaseSensitive()` calls `clear(l.buf[:cap(l.buf)])` before returning `l` to `leaseSlabs[l.class-1]`.
+  - `Lease.ReleaseSensitive()` calls `clear(l.buf[:cap(l.buf)])` before returning `l` to `leaseSlabs[l.class-1]`, and `Lease.ReleaseSensitiveBytes(used int)` clears the dirty prefix `l.buf[:min(used, cap(l.buf))]` when the caller tracked its exact high-water write offset.
 
 ### 1.3 `internal/packet` (`buffer.go`)
 
@@ -74,14 +74,14 @@ Slab Backing Array: b.buf[0 : b.limit]
 
 - **`internal/ingress/recover.go`**: `Recover(errp *error, reporter Reporter, boundary Boundary, peer net.Addr)` catches panics inside `defer`, formats `ErrRecoveredPanic`, captures `debug.Stack()`, and invokes `reporter.ReportRecoveredPanic(Panic{...})` inside a secondary panic guard.
 - **`internal/parallelism/`**: `CPUs()` returns `max(runtime.GOMAXPROCS(0), 1)`; `Workers(work)` returns `min(CPUs(), work)` for `work > 0`; `CacheLineSize` (`64` on amd64/386/riscv64, `128` on arm64/ppc64/s390x) and `CacheLinePad` pad sharded locks and hot atomic counters without `"unsafe"`.
-- **`internal/relay/relay.go`**: `BidirectionalContained` spawns two goroutines copying `leftReader -> right` and `right -> left` strictly through pooled `[16384]byte` arrays (never delegating to `io.WriterTo`/`io.ReaderFrom` so stdlib unpooled buffers cannot retain plaintext), wiping the full `scratch[:]` buffer whenever `Read` was invoked and propagating half-close via `CloseWrite()` when one direction hits `io.EOF`.
+- **`internal/relay/relay.go`**: `BidirectionalContained` spawns two goroutines copying `leftReader -> right` and `right -> left` strictly through pooled `64 KiB` (`[65536]byte`) arrays (never delegating to `io.WriterTo`/`io.ReaderFrom` so stdlib unpooled buffers cannot retain plaintext), wiping the full `scratch[:]` buffer whenever `Read` was invoked and propagating half-close via `CloseWrite()` when one direction hits `io.EOF`.
 - **`internal/simnet/` (`//go:build dst || synctest`)**: Implements `Network`, `Host`, `UDPConn`, `TCPConn`, and `TCPListener` over a deterministic min-heap event queue (`eventHeap` ordered by `(due, seq)`). Each directed link `(from, to)` owns a private PCG PRNG seeded with `SHA256(seed || from.As16() || to.As16())`.
 
 ---
 
 ## 2. Layer L1: Cryptography (`cryptography/`)
 
-All L1 files reside directly in `/Users/user/work/work3/IVNP/cryptography`:
+All L1 files reside directly in `cryptography/`:
 
 | File | Primary Types & Functions | Key Implementation Details |
 | :--- | :--- | :--- |
@@ -115,10 +115,10 @@ All L1 files reside directly in `/Users/user/work/work3/IVNP/cryptography`:
 
 ### 3.2 `observability` (`observability/internal/registry`)
 
-`observability.Registry` (`registry.go`) stores all telemetry counters and gauges as cache-line-isolated lock-free `atomic.Uint64` fields (`parallelism.CacheLinePad` separating hot RX, TX, SSU2, garlic, tunnel, and streaming domains) organized into 15 domain structs (`Lifecycle`, `Reseed`, `Transport`, `NetDB`, `Tunnel`, `Admission`, `Proxy`, `Control`, `Bootstrap`, `Publication`, `SAM`, `Garlic`, `SSU2`, `Streaming`, `Route`). `processSample` sits at offset 0 (`ptrSpan = 8 B`) and refreshes via STW-free `runtime/metrics.Read` (`250ms` cache window), while `TransportBytes()` exposes RX/TX byte totals without sampling process memory. `Tunnel` tracks probe attempts, successes, failures, and microsecond EWMA probe RTT; `Streaming` tracks packets sent, retransmissions, and microsecond EWMA RTT; `Route` tracks total migrations, failovers, upgrades, and responder return-path switches (each accounted once on the target network's registry).
+`observability.Registry` (`registry.go`) stores all telemetry counters and gauges as cache-line-isolated lock-free `atomic.Uint64` fields (`parallelism.CacheLinePad` separating hot RX, TX, SSU2, garlic, tunnel, and streaming domains) organized into 15 domain structs (`Lifecycle`, `Reseed`, `Transport`, `NetDB`, `Tunnel`, `Admission`, `Proxy`, `Control`, `Bootstrap`, `Publication`, `SAM`, `Garlic`, `SSU2`, `Streaming`, `Route`). `processSample` sits at offset 0 (`ptrSpan = 8 B`) and refreshes via STW-free `runtime/metrics.Read` (`250ms` cache window), while `TransportBytes()` exposes RX/TX byte totals without sampling process memory. `Tunnel` tracks probe attempts, successes, failures, participating forwarded/dropped counters, and microsecond EWMA probe RTT; `Streaming` tracks packets sent, retransmissions, and microsecond EWMA RTT; `Route` tracks total migrations, failovers, and upgrades (each accounted once on the target network's registry).
 
 - **Nil-Receiver Safety**: Every metric accessor on `*Registry` checks `if r == nil` and returns zero values, allowing subsystems in unit tests to record metrics with a `nil` registry without branching or panicking.
-- **Zero-Reflection Exposition (`http.go`)**: `NewMetricsHandler` writes Prometheus text format `0.0.4` using precomputed static metric prefixes and pooled 24 KiB byte slices (`strconv.AppendUint`).
+- **Zero-Reflection Exposition (`http.go`)**: `NewHandler` writes Prometheus text format `0.0.4` using precomputed static metric prefixes and pooled `28 KiB` byte slices (`strconv.AppendUint`).
 
 ---
 

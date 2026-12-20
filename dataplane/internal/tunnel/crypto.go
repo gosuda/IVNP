@@ -39,12 +39,12 @@ type cbcSlot struct {
 }
 
 // layerCipherState places ivBlock, encrypt, and slots[0] within the first 64
-// bytes so the uncontended fast path stays in one cache line and slots[1]
-// begins on the next cache line.
+// bytes so the uncontended fast path stays in one cache line and additional
+// inline CAS slots absorb multi-core contention without heap allocations.
 type layerCipherState struct {
 	ivBlock    cipher.Block
 	encrypt    bool
-	slots      [2]cbcSlot
+	slots      [4]cbcSlot
 	layerBlock cipher.Block
 }
 
@@ -115,11 +115,13 @@ func (c *LayerCipher) Transform(dst, src []byte) error {
 		return ErrLayerSize
 	}
 	var slot *cbcSlot
-	if state.slots[0].inUse.CompareAndSwap(cbcSlotIdle, cbcSlotBusy) {
-		slot = &state.slots[0]
-	} else if state.slots[1].inUse.CompareAndSwap(cbcSlotIdle, cbcSlotBusy) {
-		slot = &state.slots[1]
-	} else {
+	for i := range state.slots {
+		if state.slots[i].inUse.CompareAndSwap(cbcSlotIdle, cbcSlotBusy) {
+			slot = &state.slots[i]
+			break
+		}
+	}
+	if slot == nil {
 		transformFallback(state, dst, src)
 		return nil
 	}

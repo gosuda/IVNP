@@ -131,10 +131,25 @@ func (l *Lease) Release() {
 // ReleaseSensitive zeroes the backing memory before releasing the lease.
 // It follows the same single-release ownership contract as Release.
 func (l *Lease) ReleaseSensitive() {
-	if l == nil || l.empty || l.released {
+	if l == nil || l.empty || l.released || l.buf == nil {
 		return
 	}
 	clear(l.buf[:cap(l.buf)])
+	l.Release()
+}
+
+// ReleaseSensitiveBytes zeroes the first used bytes of the backing memory
+// before releasing the lease, clamping out-of-range values to cap(l.buf).
+// Callers must only use ReleaseSensitiveBytes when the exact dirty high-water
+// bound is statically proven; otherwise call ReleaseSensitive.
+func (l *Lease) ReleaseSensitiveBytes(used int) {
+	if l == nil || l.empty || l.released || l.buf == nil {
+		return
+	}
+	if used < 0 || used > cap(l.buf) {
+		used = cap(l.buf)
+	}
+	clear(l.buf[:used])
 	l.Release()
 }
 

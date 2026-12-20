@@ -474,3 +474,62 @@ func TestQueuedPeerFINACKDrainsAfterGracefulAbort(t *testing.T) {
 		}
 	})
 }
+
+func TestHandleOutboundRequestCapsPacingHeapAndCoalescesDuplicateSYN(t *testing.T) {
+	network := &TunnelNetwork{
+		ctx:          context.Background(),
+		done:         make(chan struct{}),
+		outbound:     make(chan sendRequest, 32),
+		byID:         make(map[uint32]*tunnelConn),
+		inbound:      make(map[inboundKey]*tunnelConn),
+		readCapacity: 8,
+		retransmit:   time.Second,
+	}
+	now := network.now()
+	conn := network.newConn(1, 2, foundation.Hash{1}, foundation.Identity{}, 80, 1234, false)
+	conn.mu.Lock()
+	// Simulate FlagDelayRequested keeping nextPacedNano in the future.
+	conn.paceCredits = 0
+	conn.nextPacedNano = now + int64(time.Minute)
+	conn.mu.Unlock()
+
+	var requests sendSchedule
+	var retries retrySchedule
+	reserve := streamingControlReserve(cap(network.outbound))
+	retryCap := max(1, cap(network.outbound)-reserve)
+	hardCap := cap(network.outbound) + reserve
+
+	// 1. Expendable frames cap strictly at retryCap.
+	for range hardCap + 10 {
+		network.handleOutboundRequest(sendRequest{
+			connection: conn,
+			ctx:        context.Background(),
+			expendable: true,
+		}, &requests, &retries)
+	}
+	if got := len(requests.items); got != retryCap {
+		t.Fatalf("expendable heap size = %d, want retryCap=%d", got, retryCap)
+	}
+
+	// 2. Non-expendable control frames may use reserve up to hardCap, never unbounded.
+	for range hardCap + 20 {
+		network.handleOutboundRequest(sendRequest{
+			connection: conn,
+			ctx:        context.Background(),
+		}, &requests, &retries)
+	}
+	if got := len(requests.items); got != hardCap {
+		t.Fatalf("control heap size = %d, want hardCap=%d", got, hardCap)
+	}
+
+	// 3. Duplicate SYN resend coalescing caps a single connection to 1 pending resend.
+	conn.mu.Lock()
+	conn.coldState.syncResendPending = true
+	conn.mu.Unlock()
+	if err := conn.resendInboundSynchronize(context.Background()); err != nil {
+		t.Fatalf("coalesced resendInboundSynchronize = %v, want nil", err)
+	}
+	if got := len(network.outbound); got != 0 {
+		t.Fatalf("coalesced duplicate SYN queued %d items, want 0", got)
+	}
+}

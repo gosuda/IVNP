@@ -161,13 +161,15 @@ func TestLayerCipherFallbackWhenBothSlotsBusy(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Pin both inline slots to force the >2 concurrent goroutine fallback path.
-	enc.state.slots[0].inUse.Store(cbcSlotBusy)
-	enc.state.slots[1].inUse.Store(cbcSlotBusy)
+	// Pin all inline slots to force the concurrent goroutine fallback path.
+	for i := range enc.state.slots {
+		enc.state.slots[i].inUse.Store(cbcSlotBusy)
+	}
 	fallbackOut := make([]byte, LayerPayloadSize)
 	err = enc.Transform(fallbackOut, plain)
-	enc.state.slots[0].inUse.Store(cbcSlotIdle)
-	enc.state.slots[1].inUse.Store(cbcSlotIdle)
+	for i := range enc.state.slots {
+		enc.state.slots[i].inUse.Store(cbcSlotIdle)
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -175,12 +177,14 @@ func TestLayerCipherFallbackWhenBothSlotsBusy(t *testing.T) {
 		t.Fatal("fallback ciphertext mismatch")
 	}
 
-	dec.state.slots[0].inUse.Store(cbcSlotBusy)
-	dec.state.slots[1].inUse.Store(cbcSlotBusy)
+	for i := range dec.state.slots {
+		dec.state.slots[i].inUse.Store(cbcSlotBusy)
+	}
 	recovered := make([]byte, LayerPayloadSize)
 	err = dec.Transform(recovered, fallbackOut)
-	dec.state.slots[0].inUse.Store(cbcSlotIdle)
-	dec.state.slots[1].inUse.Store(cbcSlotIdle)
+	for i := range dec.state.slots {
+		dec.state.slots[i].inUse.Store(cbcSlotIdle)
+	}
 	if err != nil {
 		t.Fatal(err)
 	}

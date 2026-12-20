@@ -91,6 +91,7 @@ func testNTCP2ControlCancellation(t *testing.T, name string) {
 		manager.started = true
 		manager.ctx = t.Context()
 		manager.sessions[peer] = session
+		manager.publishSessionsLocked()
 		manager.mu.Unlock()
 		sender, err := manager.PreparedSession(peer)
 		if err != nil {
@@ -111,17 +112,25 @@ func testNTCP2ControlCancellation(t *testing.T, name string) {
 				<-bulkDone
 			}
 		}()
-		if name == "queued writer" {
-			bulkDone = make(chan error, 1)
-			go func() { bulkDone <- manager.Send(t.Context(), peer, managerHotPathMessage()) }()
-			<-conn.entered
-		}
-		go func() { controlDone <- sender.Send(ctx, managerHotPathMessage()) }()
 		if name == "blocked socket" {
+			var frame [ntcp2.FrameLengthLen + 16 + ntcp2.FrameTagLen]byte
+			go func() { controlDone <- session.WriteInPlaceContext(ctx, frame[:], 16) }()
 			<-conn.entered
 			manager.mu.Lock()
 			manager.sessions[peer] = replacement
+			manager.publishSessionsLocked()
 			manager.mu.Unlock()
+		} else {
+			bulkDone = make(chan error, 1)
+			go func() { bulkDone <- manager.Send(t.Context(), peer, managerHotPathMessage()) }()
+			<-conn.entered
+			// Fill the async writeQueue so the control Send parks on notFull.
+			for range 32 {
+				if err := manager.Send(t.Context(), peer, managerHotPathMessage()); err != nil {
+					t.Fatalf("fill writeQueue: %v", err)
+				}
+			}
+			go func() { controlDone <- sender.Send(ctx, managerHotPathMessage()) }()
 		}
 		synctest.Wait()
 		cancel()
@@ -138,6 +147,7 @@ func testNTCP2ControlCancellation(t *testing.T, name string) {
 		if name == "queued writer" {
 			manager.mu.Lock()
 			manager.sessions[peer] = replacement
+			manager.publishSessionsLocked()
 			manager.mu.Unlock()
 		}
 		if err := manager.Send(t.Context(), peer, managerHotPathMessage()); err != nil {
@@ -292,7 +302,20 @@ func TestSSU2ControlCancellationReturnsFromEgressWait(t *testing.T) {
 		aliceConn.block.Store(true)
 		ctx, cancel := context.WithCancel(t.Context())
 		done := make(chan error, 1)
-		go func() { done <- sender.Send(ctx, managerHotPathMessage()) }()
+		aliceManager.mu.RLock()
+		session := aliceManager.sessionsByPeer[bob.Hash()]
+		aliceManager.mu.RUnlock()
+		if session == nil {
+			t.Fatal("missing established SSU2 session for bob")
+		}
+		go func() {
+			done <- aliceManager.sendSessionDataContext(ctx, session, []byte("ssu2-sync-egress"), ssu2SessionDataOptions{
+				reliable:             true,
+				congestionControlled: true,
+				waitEgress:           true,
+				interruptible:        true,
+			})
+		}()
 		<-aliceConn.entered
 		synctest.Wait()
 
@@ -328,6 +351,7 @@ func TestNTCP2CompletedWriteNotRetiredByConcurrentCancel(t *testing.T) {
 		manager.started = true
 		manager.ctx = t.Context()
 		manager.sessions[peer] = session
+		manager.publishSessionsLocked()
 		manager.mu.Unlock()
 
 		sender, err := manager.PreparedSession(peer)

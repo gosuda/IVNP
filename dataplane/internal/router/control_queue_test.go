@@ -389,3 +389,72 @@ func TestControlHandlerFailureDoesNotPoisonLaterBarriers(t *testing.T) {
 		t.Fatalf("handler rejection prevented completion: %v", err)
 	}
 }
+
+func TestControlQueueParallelShardsAndPerShardBarrier(t *testing.T) {
+	var (
+		anonEntered = make(chan struct{}, 1)
+		anonRelease = make(chan struct{})
+		directDone  = make(chan uint32, 4)
+	)
+	limits := DefaultControlQueueLimits()
+	limits.Workers = 4
+	queue := newControlQueueForTest(t, testControlHandler(func(ctx context.Context, msg ControlMessage) error {
+		if !msg.Source.Direct {
+			select {
+			case anonEntered <- struct{}{}:
+			default:
+			}
+			select {
+			case <-anonRelease:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+			return nil
+		}
+		directDone <- msg.Message.Header.ID
+		return nil
+	}), limits)
+
+	// Block shard 0 with an anonymous tunnel message.
+	anonMsg := testControlMessage(1)
+	anonMsg.Source = I2NPSource{Direct: false}
+	if err := queue.Enqueue(anonMsg); err != nil {
+		t.Fatal(err)
+	}
+	<-anonEntered
+
+	// Direct peer messages must still execute in parallel on direct shards while shard 0 is blocked,
+	// preserving per-peer FIFO order.
+	peer := foundation.Hash{1, 2, 3, 4}
+	for id := byte(10); id <= 12; id++ {
+		m := testControlMessage(id)
+		m.Message.Header.ID = uint32(id)
+		m.Source = I2NPSource{Direct: true, Peer: peer}
+		if err := queue.Enqueue(m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var gotOrder [3]uint32
+	for i := range gotOrder {
+		gotOrder[i] = <-directDone
+	}
+	if gotOrder != [3]uint32{10, 11, 12} {
+		t.Fatalf("direct peer FIFO order broken: %v", gotOrder)
+	}
+
+	// Barrier must NOT return until shard 0's anonymous message also completes!
+	barrierDone := make(chan error, 1)
+	go func() {
+		barrierDone <- queue.Barrier(t.Context())
+	}()
+	select {
+	case err := <-barrierDone:
+		t.Fatalf("Barrier returned before shard 0 completed: %v", err)
+	case <-time.After(20 * time.Millisecond):
+	}
+
+	close(anonRelease)
+	if err := <-barrierDone; err != nil {
+		t.Fatalf("Barrier after release = %v", err)
+	}
+}

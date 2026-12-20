@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"log/slog"
+	"maps"
 	"net"
 	"net/netip"
 	"slices"
@@ -107,6 +108,8 @@ type VTLSManager struct {
 	err     error
 	done    chan struct{}
 	pending chan struct{}
+	// sessionsSnap publishes an immutable COW map for lock-free TX lookups.
+	sessionsSnap atomic.Pointer[map[foundation.Hash]*dataplanevtls.Session]
 	// +checklocks:mu
 	sessions map[foundation.Hash]*dataplanevtls.Session
 	// +checklocks:mu
@@ -222,7 +225,20 @@ func NewVTLSManager(config VTLSManagerConfig) (*VTLSManager, error) {
 		fn := config.OnSessionEstablished
 		manager.onSessionEstablished.Store(&fn)
 	}
+	empty := make(map[foundation.Hash]*dataplanevtls.Session)
+	manager.sessionsSnap.Store(&empty)
 	return manager, nil
+}
+
+// +checklocks:m.mu
+func (m *VTLSManager) publishSessionsLocked() {
+	if m.closed {
+		empty := make(map[foundation.Hash]*dataplanevtls.Session)
+		m.sessionsSnap.Store(&empty)
+		return
+	}
+	snap := maps.Clone(m.sessions)
+	m.sessionsSnap.Store(&snap)
 }
 
 // EffectiveSNIPolicy returns the resolved server SNI bitset/fallback policy
@@ -320,6 +336,7 @@ func (m *VTLSManager) Close() error {
 		for session := range m.drainingSessions {
 			sessions = append(sessions, session)
 		}
+		m.publishSessionsLocked()
 		m.activeSessions.Store(0)
 		if m.metrics != nil {
 			m.metrics.SetTransportVTLSSessions(0)
@@ -426,6 +443,7 @@ func (m *VTLSManager) DropSession(peer foundation.Hash) bool {
 		delete(m.sessions, peer)
 		delete(m.sessionsInbound, peer)
 		delete(m.sessionsCreated, peer)
+		m.publishSessionsLocked()
 		m.activeSessions.Store(int32(len(m.sessions)))
 		if m.metrics != nil {
 			m.metrics.SetTransportVTLSSessions(uint64(len(m.sessions)))
@@ -460,6 +478,7 @@ func (m *VTLSManager) ResetSessions() int {
 		sessions = append(sessions, session)
 		delete(m.drainingSessions, session)
 	}
+	m.publishSessionsLocked()
 	cancels := make([]context.CancelCauseFunc, 0, len(m.dialing))
 	for peer, pending := range m.dialing {
 		if pending.cancel != nil {
@@ -901,6 +920,7 @@ func (m *VTLSManager) installContext(ctx context.Context, peer foundation.Hash, 
 		m.sessions[peer] = session
 		m.sessionsInbound[peer] = inbound
 		m.sessionsCreated[peer] = now
+		m.publishSessionsLocked()
 		m.activeSessions.Store(int32(len(m.sessions)))
 		if m.metrics != nil {
 			m.metrics.SetTransportVTLSSessions(uint64(len(m.sessions)))
@@ -935,6 +955,7 @@ func (m *VTLSManager) installContext(ctx context.Context, peer foundation.Hash, 
 	m.sessions[peer] = session
 	m.sessionsInbound[peer] = inbound
 	m.sessionsCreated[peer] = now
+	m.publishSessionsLocked()
 	if m.metrics != nil {
 		m.recordHandshakeGroup(session.NegotiatedGroup())
 	}
@@ -1101,6 +1122,7 @@ func (m *VTLSManager) readSession(peer foundation.Hash, session *dataplanevtls.S
 			delete(m.sessions, peer)
 			delete(m.sessionsInbound, peer)
 			delete(m.sessionsCreated, peer)
+			m.publishSessionsLocked()
 			m.activeSessions.Store(int32(len(m.sessions)))
 			if m.metrics != nil {
 				m.metrics.SetTransportVTLSSessions(uint64(len(m.sessions)))
@@ -1225,6 +1247,9 @@ func (m *VTLSManager) localRouterInfoBytes(local TransportLocalInfo) ([]byte, er
 
 // +checklocksexclude:m.mu
 func (m *VTLSManager) session(peer foundation.Hash) *dataplanevtls.Session {
+	if snap := m.sessionsSnap.Load(); snap != nil {
+		return (*snap)[peer]
+	}
 	m.mu.RLock()
 	session := m.sessions[peer]
 	m.mu.RUnlock()

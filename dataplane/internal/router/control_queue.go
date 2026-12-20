@@ -2,12 +2,16 @@ package router
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
+	"math/bits"
 	"sync"
 
 	"gosuda.org/ivnp/foundation"
 	"gosuda.org/ivnp/internal/pool"
 )
+
+const maxControlShards = 8
 
 var (
 	ErrControlOverloaded         = errors.New("router: control ingress overloaded")
@@ -47,6 +51,8 @@ type ControlQueueLimits struct {
 	Bytes       int
 	SourceItems int
 	SourceBytes int
+	// Workers sets opt-in parallel sharded worker count (0 or 1 = single worker).
+	Workers int
 }
 
 func DefaultControlQueueLimits() ControlQueueLimits {
@@ -63,9 +69,82 @@ type queuedControlMessage struct {
 	lease   *pool.Lease
 }
 
+type controlShardRing struct {
+	buf    []queuedControlMessage
+	head   int
+	count  int
+	notify chan struct{}
+}
+
+func (r *controlShardRing) push(item queuedControlMessage, maxCap int) {
+	if r.count == len(r.buf) {
+		newCap := max(8, len(r.buf)*2)
+		if maxCap > 0 && newCap > maxCap {
+			newCap = nextPow2(maxCap)
+		}
+		grown := make([]queuedControlMessage, newCap)
+		if r.count > 0 {
+			first := min(r.count, len(r.buf)-r.head)
+			copy(grown, r.buf[r.head:r.head+first])
+			if first < r.count {
+				copy(grown[first:], r.buf[:r.count-first])
+			}
+			clear(r.buf)
+		}
+		r.buf = grown
+		r.head = 0
+	}
+	mask := len(r.buf) - 1
+	r.buf[(r.head+r.count)&mask] = item
+	r.count++
+	select {
+	case r.notify <- struct{}{}:
+	default:
+	}
+}
+
+func (r *controlShardRing) pop() (queuedControlMessage, bool) {
+	if r.count == 0 {
+		return queuedControlMessage{}, false
+	}
+	mask := len(r.buf) - 1
+	item := r.buf[r.head]
+	r.buf[r.head] = queuedControlMessage{}
+	r.head = (r.head + 1) & mask
+	r.count--
+	return item, true
+}
+
+func (r *controlShardRing) drainAll() []queuedControlMessage {
+	if r.count == 0 {
+		return nil
+	}
+	out := make([]queuedControlMessage, 0, r.count)
+	for {
+		item, ok := r.pop()
+		if !ok {
+			return out
+		}
+		out = append(out, item)
+	}
+}
+
+func nextPow2(n int) int {
+	const maxPow2 = 1 << (bits.UintSize - 2)
+	if n >= maxPow2 {
+		return maxPow2
+	}
+	p := 1
+	for p < n {
+		p <<= 1
+	}
+	return p
+}
+
 type ControlQueue struct {
-	handler  ControlHandler
-	messages chan queuedControlMessage
+	handler ControlHandler
+	// +checklocks:mu
+	shards [maxControlShards]controlShardRing
 	// +checklocks:mu
 	sources map[I2NPSource]controlUsage
 	ctx     context.Context
@@ -79,13 +158,15 @@ type ControlQueue struct {
 	// +checklocks:mu
 	progress chan struct{}
 
-	limits ControlQueueLimits
+	limits  ControlQueueLimits
+	workers int
 	// +checklocks:mu
 	usage controlUsage
 	// +checklocks:mu
-	submitted uint64
+	submitted [maxControlShards]uint64
 	// +checklocks:mu
-	completed uint64
+	completed [maxControlShards]uint64
+	wg        sync.WaitGroup
 	mu        sync.Mutex
 	// +checklocks:mu
 	started bool
@@ -99,10 +180,24 @@ func NewControlQueue(handler ControlHandler, limits ControlQueueLimits) (*Contro
 	}
 	positiveLimits := limits.Items > 0 && limits.Bytes > 0 && limits.SourceItems > 0 && limits.SourceBytes > 0
 	withinGlobalLimits := limits.SourceItems <= limits.Items && limits.SourceBytes <= limits.Bytes
-	if !positiveLimits || !withinGlobalLimits {
+	if !positiveLimits || !withinGlobalLimits || limits.Workers < 0 {
 		return nil, errInvalidControlQueueLimits
 	}
-	return &ControlQueue{handler: handler, limits: limits, messages: make(chan queuedControlMessage, limits.Items), sources: make(map[I2NPSource]controlUsage), done: make(chan struct{})}, nil
+	workers := 1
+	if limits.Workers > 1 {
+		workers = min(limits.Workers, maxControlShards)
+	}
+	q := &ControlQueue{
+		handler: handler,
+		limits:  limits,
+		workers: workers,
+		sources: make(map[I2NPSource]controlUsage),
+		done:    make(chan struct{}),
+	}
+	for i := range workers {
+		q.shards[i].notify = make(chan struct{}, 1)
+	}
+	return q, nil
 }
 
 func (q *ControlQueue) Accepts(message foundation.I2NPMessage) bool {
@@ -123,7 +218,14 @@ func (q *ControlQueue) Start(ctx context.Context) error {
 	}
 	q.ctx, q.cancel = context.WithCancel(ctx)
 	q.started = true
-	go q.run()
+	q.wg.Add(q.workers)
+	for i := range q.workers {
+		go q.runWorker(i)
+	}
+	go func() {
+		q.wg.Wait()
+		close(q.done)
+	}()
 	return nil
 }
 
@@ -132,6 +234,13 @@ func controlAdmissionSource(source I2NPSource) I2NPSource {
 		return I2NPSource{}
 	}
 	return source
+}
+
+func (q *ControlQueue) shardForSource(source I2NPSource) int {
+	if q.workers <= 1 || !source.Direct {
+		return 0
+	}
+	return 1 + int(binary.LittleEndian.Uint32(source.Peer[:4])%uint32(q.workers-1))
 }
 
 func (q *ControlQueue) Enqueue(message ControlMessage) error {
@@ -166,17 +275,18 @@ func (q *ControlQueue) Enqueue(message ControlMessage) error {
 	} else {
 		message.Message.Payload = nil
 	}
+	shardIdx := q.shardForSource(source)
 	q.usage.items++
 	q.usage.bytes += size
 	usage.items++
 	usage.bytes += size
 	q.sources[source] = usage
-	q.submitted++
-	q.messages <- queuedControlMessage{message: message, lease: lease}
+	q.submitted[shardIdx]++
+	q.shards[shardIdx].push(queuedControlMessage{message: message, lease: lease}, q.limits.Items)
 	return nil
 }
 
-func (q *ControlQueue) complete(item queuedControlMessage, err error) {
+func (q *ControlQueue) complete(shardIdx int, item queuedControlMessage, err error) {
 	size := len(item.message.Message.Payload)
 	if item.lease != nil {
 		clear(item.message.Message.Payload)
@@ -187,7 +297,7 @@ func (q *ControlQueue) complete(item queuedControlMessage, err error) {
 	if err != nil && !errors.Is(err, context.Canceled) && q.err == nil {
 		q.err = err
 	}
-	q.completed++
+	q.completed[shardIdx]++
 	if q.progress != nil {
 		close(q.progress)
 		q.progress = nil
@@ -209,28 +319,41 @@ func (q *ControlQueue) complete(item queuedControlMessage, err error) {
 	}
 }
 
-func (q *ControlQueue) run() {
-	defer close(q.done)
+func (q *ControlQueue) runWorker(shardIdx int) {
+	defer q.wg.Done()
 	for {
+		q.mu.Lock()
+		if q.stopped || q.ctx.Err() != nil {
+			q.stopped = true
+			drained := q.shards[shardIdx].drainAll()
+			q.mu.Unlock()
+			for _, item := range drained {
+				q.complete(shardIdx, item, nil)
+			}
+			return
+		}
+		item, ok := q.shards[shardIdx].pop()
+		notify := q.shards[shardIdx].notify
+		q.mu.Unlock()
+		if ok {
+			if q.ctx.Err() != nil {
+				q.complete(shardIdx, item, nil)
+				continue
+			}
+			q.complete(shardIdx, item, q.handler.HandleControl(q.ctx, item.message))
+			continue
+		}
 		select {
 		case <-q.ctx.Done():
 			q.mu.Lock()
 			q.stopped = true
+			drained := q.shards[shardIdx].drainAll()
 			q.mu.Unlock()
-			for {
-				select {
-				case item := <-q.messages:
-					q.complete(item, nil)
-				default:
-					return
-				}
+			for _, item := range drained {
+				q.complete(shardIdx, item, nil)
 			}
-		case item := <-q.messages:
-			if q.ctx.Err() != nil {
-				q.complete(item, nil)
-				continue
-			}
-			q.complete(item, q.handler.HandleControl(q.ctx, item.message))
+			return
+		case <-notify:
 		}
 	}
 }
@@ -258,9 +381,10 @@ func (q *ControlQueue) WaitIdle(ctx context.Context) error {
 	}
 }
 
-// Barrier waits only for work admitted before this call. Handler rejection is
-// still completion: callers inspect the resulting state, not unrelated handler
-// errors. Cancellation or stopped ingress prevents a successful barrier.
+// Barrier waits only for work admitted before this call across every shard.
+// Handler rejection is still completion: callers inspect the resulting state,
+// not unrelated handler errors. Cancellation or stopped ingress prevents a
+// successful barrier.
 func (q *ControlQueue) Barrier(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -276,7 +400,14 @@ func (q *ControlQueue) Barrier(ctx context.Context) error {
 			q.mu.Unlock()
 			return ErrControlStopped
 		}
-		if q.completed >= watermark {
+		allDone := true
+		for i := range q.workers {
+			if q.completed[i] < watermark[i] {
+				allDone = false
+				break
+			}
+		}
+		if allDone {
 			q.mu.Unlock()
 			return nil
 		}
@@ -299,7 +430,7 @@ func (q *ControlQueue) Barrier(ctx context.Context) error {
 	}
 }
 
-// Close cancels the active handler, discards queued messages, and joins the worker.
+// Close cancels active handlers, discards queued messages, and joins all workers.
 func (q *ControlQueue) Close() error {
 	q.mu.Lock()
 	if !q.stopped {

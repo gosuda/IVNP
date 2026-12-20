@@ -23,7 +23,7 @@ Public I2P Assumptions (netId = 2)             Private / LAN Mesh Reality
 Running a small private network with unadjusted `public` settings triggers five deterministic failure modes:
 
 1. **Kademlia K-Bucket `/16` Subnet Quota Rejection (`BucketSubnetQuota = 2`)**:
-   In `controlplane/internal/netdb`, each Kademlia bucket and the SU3 reseed ingestion filter (`Reseed.BucketSubnetQuota = 2`) admit at most 2 routers sharing the same IPv4 `/16` or IPv6 `/32` prefix. On a home Wi-Fi network (`192.168.1.0/24`), a corporate VLAN (`10.20.0.0/16`), or a cloud VPC (`172.16.0.0/16`), every host shares one `/16` prefix. The 3rd node is silently dropped from the routing table.
+   In `controlplane/internal/netdb`, each Kademlia bucket and the SU3 reseed ingestion filter (`Reseed.BucketSubnetQuota = 2`) admit at most 2 routers sharing the same IPv4 `/16` or IPv6 `/48` prefix. On a home Wi-Fi network (`192.168.1.0/24`), a corporate VLAN (`10.20.0.0/16`), or a cloud VPC (`172.16.0.0/16`), every host shares one `/16` prefix. The 3rd node is silently dropped from the routing table.
 2. **Tunnel Hop IP Diversity Exhaustion (`IPRestriction = 2`)**:
    The tunnel participant selector (`controlplane/internal/tunnel/selector.go`) enforces two constraints by default: no two hops in a tunnel may share an IPv4 `/16` (or IPv6 `/32`) subnet, and no router hash may appear twice in the same tunnel. Building a 3-hop tunnel requires 3 distinct remote routers on 3 distinct `/16` subnets. A 2-node mesh or a single-subnet LAN has zero valid candidate paths and fails every tunnel build.
 3. **Two-Node 1-Hop Self-Relay Deadlock (`OBEP == IBGW`)**:
@@ -188,7 +188,7 @@ Every preset applies its baseline values first (`DefaultOperatingForProfile`), a
 ### 4.2 NetDB Subnet Quotas, Readiness & Floodfill Quorum (`[netdb]` / `WithNetDBConfig`)
 
 - **`bucket_subnet_quota` (`NetDBConfig.BucketSubnetQuota` / `DisableBucketSubnetQuota`)**:
-  Controls how many routers sharing the same IPv4 `/16` or IPv6 `/32` prefix can occupy a single Kademlia K-bucket (`controlplane/internal/netdb/kbucket.go`).
+  Controls how many routers sharing the same IPv4 `/16` or IPv6 `/48` prefix can occupy a single Kademlia K-bucket (`controlplane/internal/netdb/kbucket.go`).
   - Set to `0` (`DisableBucketSubnetQuota: true`, default in `direct`) whenever nodes run on a flat LAN (`192.168.x.x`, `10.x.x.x`), Docker bridge, or loopback interface.
   - Set to `8..16` (default `16` in `dedicated`) when nodes are distributed across public networks but multiple nodes may co-locate in the same cloud region `/16`.
 - **`min_routers` (`NetDBConfig.MinRouters`)**:
@@ -214,7 +214,8 @@ Every preset applies its baseline values first (`DefaultOperatingForProfile`), a
   - `4`: Distinct IPv4 `/32` or IPv6 `/64` (exact IP address) per hop. Use `WithIPRestriction(4)` in a `dedicated` cluster when all nodes share a `/24` LAN subnet (`192.168.1.10`, `192.168.1.11`, `192.168.1.12`) and you want 2-hop tunnels that forbid two routers on the exact same host IP from participating in the same tunnel.
 - **`hops` (`TunnelDirectionConfig.Hops`)**:
   A `K-hop` tunnel requires at least `K` distinct remote transit routers in the NetDB.
-  - `1-hop` (`direct` and `dedicated` default): Works with as few as `2` total nodes in the network (`1` remote peer).
+  - `0-hop` (`direct` default): Direct peer-to-peer tunnels without intermediate transit hops.
+  - `1-hop` (`dedicated` default): Works with as few as `2` total nodes in the network (`1` remote peer).
   - `2-hop`: Requires at least `3` total nodes in the network (`2` distinct remote transit peers).
   - `3-hop`: Requires at least `4` total nodes in the network (`3` distinct remote transit peers).
 - **`maintenance_interval`, `probe_timeout`, and `probe_failure_threshold` (`WithTunnelTiming`)**:

@@ -1536,7 +1536,7 @@ func TestRatchetSimultaneousNewSessionConverges(t *testing.T) {
 		causalSeq := loser.sessionSeq
 		priv := loser.private
 		replayLifetime := loser.config.ReplayLifetime
-		loser.inFlight++
+		loser.flightState.Add(1)
 		loser.mu.Unlock()
 
 		// While loser's finishEncryptNew is unlocked, NS_W commits R_L on loser.
@@ -1770,8 +1770,8 @@ func TestRatchetCloseConcurrentWithReceiveNew(t *testing.T) {
 			if receiver.private != ([32]byte{}) {
 				t.Fatal("ReleaseSensitive left non-zero static private key")
 			}
-			if receiver.inFlight != 0 {
-				t.Fatalf("inFlight = %d after ReleaseSensitive + drain, want 0", receiver.inFlight)
+			if got := receiver.flightState.Load() &^ flightClosingBit; got != 0 {
+				t.Fatalf("inFlight = %d after ReleaseSensitive + drain, want 0", got)
 			}
 		})
 	}
@@ -1947,7 +1947,7 @@ func TestRatchetReleaseSensitiveDrainsInFlightEncryptAndReceive(t *testing.T) {
 	close(startEnc)
 	a.ReleaseSensitive()
 	a.mu.Lock()
-	aInFlight := a.inFlight
+	aInFlight := a.flightState.Load() &^ flightClosingBit
 	aPrivZero := a.private == ([32]byte{})
 	a.mu.Unlock()
 	if aInFlight != 0 {
@@ -1979,7 +1979,7 @@ func TestRatchetReleaseSensitiveDrainsInFlightEncryptAndReceive(t *testing.T) {
 	close(startRec)
 	b.ReleaseSensitive()
 	b.mu.Lock()
-	bInFlight := b.inFlight
+	bInFlight := b.flightState.Load() &^ flightClosingBit
 	bPrivZero := b.private == ([32]byte{})
 	b.mu.Unlock()
 	if bInFlight != 0 {
