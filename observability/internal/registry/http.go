@@ -68,6 +68,16 @@ func NewHandler(registry *Registry, status StatusFunc, configs ...HandlerConfig)
 // while whitelisting the public probe endpoints (/healthz, /livez, /readyz).
 // /varz exposes the same counters as /metrics, so it requires the token.
 func RequireBearer(next http.Handler, token string) http.Handler {
+	if token == "" {
+		return http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+			if isPublicProbePath(request.URL.Path) {
+				next.ServeHTTP(w, request)
+				return
+			}
+			w.Header().Set("WWW-Authenticate", `Bearer realm="ivnp-metrics"`)
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+		})
+	}
 	expected := sha256String(token)
 	return http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
 		if isPublicProbePath(request.URL.Path) {
@@ -77,7 +87,7 @@ func RequireBearer(next http.Handler, token string) http.Handler {
 		scheme, provided, hasScheme := strings.Cut(request.Header.Get("Authorization"), " ")
 		actual := sha256String(provided)
 		matches := subtle.ConstantTimeCompare(actual[:], expected[:]) == 1
-		authorized := hasScheme && strings.EqualFold(scheme, "Bearer") && matches
+		authorized := hasScheme && provided != "" && strings.EqualFold(scheme, "Bearer") && matches
 		if !authorized {
 			w.Header().Set("WWW-Authenticate", `Bearer realm="ivnp-metrics"`)
 			http.Error(w, "unauthorized", http.StatusUnauthorized)

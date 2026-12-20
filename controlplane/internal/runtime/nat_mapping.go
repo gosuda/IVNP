@@ -838,6 +838,30 @@ func (p *natMappingPublisher) clearActive(ctx context.Context, index int, expect
 	}
 }
 
+// PublishSSU2PeerTestResult publishes an SSU2 Peer Test verdict serialized
+// under publishMu with AutoNAT publication and SetEndpointOverrides. Explicit
+// static or overridden endpoints are never downgraded, and expired SSU2
+// mappings are never promoted to Reachable.
+func (p *natMappingPublisher) PublishSSU2PeerTestResult(ctx context.Context, result dataplane.RouterPeerTestResult) error {
+	if p == nil || p.localInfo == nil {
+		return nil
+	}
+	p.publishMu.Lock()
+	defer p.publishMu.Unlock()
+
+	p.mu.Lock()
+	explicit := p.explicitEndpointConfiguredLocked()
+	hasSSU2 := p.hasActiveSSU2MappingLocked()
+	p.mu.Unlock()
+	if explicit {
+		return nil
+	}
+	if result.Outcome == dataplane.RouterPeerTestOK && !hasSSU2 {
+		return nil
+	}
+	return router.PublishPeerTestResult(ctx, p.localInfo, result)
+}
+
 // PublishVQUICPeerTestResult publishes a VQUIC Peer Test verdict atomically
 // serialized with AutoNAT publication and SetEndpointOverrides. Explicit static
 // or overridden endpoints are never downgraded, and expired VQUIC mappings are

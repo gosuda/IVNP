@@ -60,12 +60,19 @@ func newDirectCircuitPair(
 	}
 }
 
+func (p *directCircuitPair) isInstalled(entry tunnel.Entry, now uint64) bool {
+	if entry.Circuit == (dataplane.TunnelCircuitToken{}) || entry.Expires <= now {
+		return false
+	}
+	info, ok := p.tunnels.InspectCircuit(entry.ID)
+	return ok && info.Token == entry.Circuit && info.Owner == p.owner && (info.ExpiresAt == 0 || info.ExpiresAt > now)
+}
+
 func (p *directCircuitPair) needsRenewal(entry tunnel.Entry, now uint64) bool {
 	if entry.Circuit == (dataplane.TunnelCircuitToken{}) || entry.Expires <= now+p.renewBefore {
 		return true
 	}
-	info, ok := p.tunnels.InspectCircuit(entry.ID)
-	return !ok || info.Token != entry.Circuit || info.Owner != p.owner || (info.ExpiresAt != 0 && info.ExpiresAt <= now)
+	return !p.isInstalled(entry, now)
 }
 
 func (p *directCircuitPair) registerZeroHopInbound(expiresAt uint64) (tunnel.Entry, error) {
@@ -185,12 +192,10 @@ func (p *directCircuitPair) OutboundEntry(now uint64) (tunnel.Entry, bool) {
 		return tunnel.Entry{}, false
 	}
 	if p.needsRenewal(p.outbound, now) {
-		if err := p.ensureLocked(now); err != nil && p.outbound.Circuit == (dataplane.TunnelCircuitToken{}) {
+		_ = p.ensureLocked(now)
+		if !p.isInstalled(p.outbound, now) {
 			return tunnel.Entry{}, false
 		}
-	}
-	if p.outbound.Circuit == (dataplane.TunnelCircuitToken{}) || p.outbound.Expires <= now {
-		return tunnel.Entry{}, false
 	}
 	return p.outbound, true
 }
@@ -207,12 +212,10 @@ func (p *directCircuitPair) InboundLease(now uint64) (foundation.NetworkDatabase
 		return foundation.NetworkDatabaseLease{}, false
 	}
 	if p.needsRenewal(p.inbound, now) {
-		if err := p.ensureLocked(now); err != nil && p.inbound.Circuit == (dataplane.TunnelCircuitToken{}) {
+		_ = p.ensureLocked(now)
+		if !p.isInstalled(p.inbound, now) {
 			return foundation.NetworkDatabaseLease{}, false
 		}
-	}
-	if p.inbound.Circuit == (dataplane.TunnelCircuitToken{}) || p.inbound.Expires <= now {
-		return foundation.NetworkDatabaseLease{}, false
 	}
 	return foundation.NetworkDatabaseLease{
 		Gateway:  p.localRouter,
