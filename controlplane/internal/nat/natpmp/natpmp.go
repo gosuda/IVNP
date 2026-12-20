@@ -267,6 +267,8 @@ func (c *Client) exchangeLocked(ctx context.Context, opcode byte, request []byte
 		if n != len(request) {
 			return zero, time.Time{}, netip.Addr{}, fmt.Errorf("%w: wrote %d of %d bytes", ErrMalformedResponse, n, len(request))
 		}
+		const maxSkippedPacketsPerAttempt = 32
+		skipped := 0
 		for {
 			n, err := conn.Read(response)
 			if err != nil {
@@ -279,7 +281,17 @@ func (c *Client) exchangeLocked(ctx context.Context, opcode byte, request []byte
 				return zero, time.Time{}, netip.Addr{}, err
 			}
 			if isOtherNATPMPResponse(response[:n], opcode) {
+				skipped++
+				if skipped >= maxSkippedPacketsPerAttempt {
+					break
+				}
 				continue
+			}
+			if n == 8 && response[0] == protocolVersion {
+				code := binary.BigEndian.Uint16(response[2:4])
+				if code != 0 && (response[1] == opcode|responseBit || response[1] == 0) {
+					return zero, time.Time{}, netip.Addr{}, &ResultError{Code: code}
+				}
 			}
 			if n != responseLength {
 				return zero, time.Time{}, netip.Addr{}, fmt.Errorf("%w: received %d bytes, want %d", ErrMalformedResponse, n, responseLength)
@@ -288,6 +300,11 @@ func (c *Client) exchangeLocked(ctx context.Context, opcode byte, request []byte
 				return zero, time.Time{}, netip.Addr{}, fmt.Errorf("%w: version %d", ErrMalformedResponse, response[0])
 			}
 			if response[1] != opcode|responseBit {
+				// Preserved for TestWrongOpcodeIsDiscardedThenRetried (12-byte mismatched response opcode).
+				skipped++
+				if skipped >= maxSkippedPacketsPerAttempt {
+					break
+				}
 				continue
 			}
 			if err := validateResponse(response[:n], opcode); err != nil {
@@ -316,9 +333,9 @@ func isOtherNATPMPResponse(pkt []byte, expectedOpcode byte) bool {
 	}
 	switch gotOpcode {
 	case publicAddressOpcode | responseBit:
-		return len(pkt) == 12
+		return len(pkt) == 12 || (len(pkt) == 8 && binary.BigEndian.Uint16(pkt[2:4]) != 0)
 	case udpMappingOpcode | responseBit, tcpMappingOpcode | responseBit:
-		return len(pkt) == 16
+		return len(pkt) == 16 || (len(pkt) == 8 && binary.BigEndian.Uint16(pkt[2:4]) != 0)
 	default:
 		return false
 	}

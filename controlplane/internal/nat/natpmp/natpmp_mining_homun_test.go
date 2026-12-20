@@ -642,3 +642,38 @@ func (c *releaseOnCloseConn) Close() error {
 	c.once.Do(c.onClose)
 	return err
 }
+
+func TestMiningNATPMPHandlesRFC6886ErrorResponses(t *testing.T) {
+	t.Run("CurrentOpcode8ByteError", func(t *testing.T) {
+		server, client := localMock(t, func(conn *net.UDPConn, peer *net.UDPAddr, _ []byte) {
+			resp := []byte{protocolVersion, publicAddressOpcode | responseBit, 0, 5, 0, 0, 0, 7}
+			_, _ = conn.WriteToUDP(resp, peer)
+		})
+		defer server.Close()
+		_, err := client.PublicAddress(context.Background())
+		var resErr *ResultError
+		if !errors.As(err, &resErr) || resErr.Code != 5 {
+			t.Fatalf("PublicAddress 8-byte error = %v, want ResultError{Code: 5}", err)
+		}
+	})
+
+	t.Run("OtherOpcode8ByteErrorSkipped", func(t *testing.T) {
+		var sent atomic.Int32
+		server, client := localMock(t, func(conn *net.UDPConn, peer *net.UDPAddr, _ []byte) {
+			if sent.Add(1) == 1 {
+				stale := []byte{protocolVersion, udpMappingOpcode | responseBit, 0, 5, 0, 0, 0, 7}
+				_, _ = conn.WriteToUDP(stale, peer)
+			}
+			ok := []byte{protocolVersion, publicAddressOpcode | responseBit, 0, 0, 0, 0, 0, 9, 198, 51, 100, 7}
+			_, _ = conn.WriteToUDP(ok, peer)
+		})
+		defer server.Close()
+		addr, err := client.PublicAddress(context.Background())
+		if err != nil {
+			t.Fatalf("PublicAddress failed after stale 8-byte error: %v", err)
+		}
+		if addr.Address != netip.MustParseAddr("198.51.100.7") {
+			t.Fatalf("unexpected address: %v", addr.Address)
+		}
+	})
+}

@@ -222,10 +222,19 @@ func parseHTTPURL(raw string) (*url.URL, error) {
 	if parsed.User != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") {
 		return nil, errInvalidHTTPURL
 	}
-	if parsed.Hostname() == "" {
+	hostname := parsed.Hostname()
+	if hostname == "" {
 		return nil, errInvalidHTTPURL
 	}
+	for i := range len(hostname) {
+		if hostname[i] >= 0x80 {
+			return nil, errInvalidHTTPURL
+		}
+	}
 	if portText := parsed.Port(); portText != "" {
+		if portText[0] == '0' {
+			return nil, errInvalidHTTPURL
+		}
 		port, err := strconv.ParseUint(portText, 10, 16)
 		if err != nil || port == 0 {
 			return nil, errInvalidHTTPURL

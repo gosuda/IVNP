@@ -383,3 +383,35 @@ func TestMiningUPnPSOAPFaultHandling(t *testing.T) {
 		})
 	}, homun.WithChecks(60), homun.WithStrictCoverage())
 }
+
+func TestMiningUPnPSOAPRejectsCrossOriginRedirectsAndOriginMismatch(t *testing.T) {
+	const serviceType = "urn:schemas-upnp-org:service:WANIPConnection:2"
+	for _, status := range []int{http.StatusFound, http.StatusTemporaryRedirect} {
+		pipe := sim.NewPipeHTTP(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Location", "http://127.0.0.1:9/evil")
+			w.WriteHeader(status)
+		}))
+		ctl, _ := url.Parse("http://192.168.1.1:5000/ctl")
+		loc, _ := url.Parse("http://192.168.1.1:5000/desc.xml")
+		client := &Client{HTTPClient: pipe.Client()}
+		if _, err := client.ExternalAddress(t.Context(), Gateway{Location: loc, ControlURL: ctl, ServiceType: serviceType}); err == nil {
+			pipe.Close()
+			t.Fatalf("ExternalAddress followed cross-origin HTTP %d redirect", status)
+		}
+		pipe.Wait()
+		pipe.Close()
+	}
+
+	ctl, _ := url.Parse("http://192.168.1.2:5000/ctl")
+	loc, _ := url.Parse("http://192.168.1.1:5000/desc.xml")
+	client := &Client{}
+	if _, err := client.ExternalAddress(t.Context(), Gateway{Location: loc, ControlURL: ctl, ServiceType: serviceType}); err == nil {
+		t.Fatal("ExternalAddress accepted mismatched Location and ControlURL origins")
+	}
+
+	for _, bad := range []string{"http://router-\u212a.local:5000/desc.xml", "http://192.168.1.1:080/desc.xml"} {
+		if _, err := parseHTTPURL(bad); err == nil {
+			t.Fatalf("parseHTTPURL accepted invalid URL %q", bad)
+		}
+	}
+}

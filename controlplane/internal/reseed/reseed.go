@@ -833,7 +833,10 @@ func orderByLocalBuckets(slots map[foundation.Hash]*dedupSlot, local foundation.
 		published[pos] = info.Published
 	}
 
-	picks := max(1, pickLimit) * 4 // order a margin past the quota for rejections
+	picks := maxBucketLen
+	if limit := max(1, pickLimit); limit <= maxBucketLen/4 {
+		picks = limit * 4
+	}
 	var maxLZ []uint8
 	if maxBucketLen > 1 && picks > 1 {
 		maxLZ = make([]uint8, maxBucketLen)
@@ -1183,6 +1186,9 @@ func (c Client) ingestCandidates(slots map[foundation.Hash]*dedupSlot, database 
 // bucket limit split evenly across the distinct sources that supplied
 // candidates, rounded up. A single source keeps the whole bucket.
 func sourceShare(slots map[foundation.Hash]*dedupSlot, bucketLimit int) int {
+	if bucketLimit <= 0 {
+		return 0
+	}
 	sources := make(map[int]struct{})
 	for _, slot := range slots {
 		for _, candidate := range slot.candidates {

@@ -943,3 +943,24 @@ func TestMiningReseedParallelBatchAndForgedCrossSource(t *testing.T) {
 		}
 	}, homun.WithChecks(40), homun.WithStrictCoverage())
 }
+
+func TestMiningReseedOrderByLocalBucketsOverflowAndNonPositiveShare(t *testing.T) {
+	t.Parallel()
+	local := foundation.Hash{}
+	slots := make(map[foundation.Hash]*dedupSlot, 4)
+	for i := range 4 {
+		info, err := buildMiningRouterInfo(fmt.Sprintf("10.%d.0.1", i), "12345", "NTCP2")
+		if err != nil {
+			t.Fatal(err)
+		}
+		addCandidate(slots, reseedCandidate{info: info, source: i % 2})
+	}
+	for _, limit := range []int{math.MaxInt, math.MaxInt/4 + 1} {
+		_ = orderByLocalBuckets(slots, local, limit)
+	}
+	for _, limit := range []int{0, -1, -100} {
+		if got := sourceShare(slots, limit); got != 0 {
+			t.Fatalf("sourceShare(%d) = %d, want 0", limit, got)
+		}
+	}
+}

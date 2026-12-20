@@ -141,7 +141,7 @@ func (c *Client) callResponse(ctx context.Context, gateway Gateway, action strin
 	}
 	request.Header.Set("Content-Type", "text/xml; charset=\"utf-8\"")
 	request.Header.Set("SOAPAction", "\""+gateway.ServiceType+"#"+action+"\"")
-	response, err := c.httpClient().Do(request)
+	response, err := c.sameOriginHTTPClient(gateway.ControlURL).Do(request)
 	if err != nil {
 		return fmt.Errorf("upnp: %s request: %w", action, err)
 	}
@@ -204,6 +204,9 @@ func validateGateway(gateway Gateway) error {
 	}
 	if _, err := parseHTTPURL(gateway.ControlURL.String()); err != nil {
 		return fmt.Errorf("upnp: invalid gateway control URL: %w", err)
+	}
+	if gateway.Location != nil && !sameOrigin(gateway.Location, gateway.ControlURL) {
+		return fmt.Errorf("upnp: control URL origin does not match gateway location")
 	}
 	return nil
 }
