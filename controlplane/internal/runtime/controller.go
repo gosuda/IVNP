@@ -1479,6 +1479,7 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 				resultErr = errors.Join(resultErr, transitConnector.Close())
 			}
 			if tunnels != nil {
+				resultErr = errors.Join(resultErr, tunnels.Close())
 				tunnels.Expire(^uint64(0))
 			}
 		}
@@ -1520,10 +1521,15 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 				onTransitMiss = transitConnector.Enqueue
 			}
 		}
+		asyncTransitWorkers := 0
+		if !parallelism.Deterministic() {
+			asyncTransitWorkers = min(4, max(1, parallelism.CPUs()/2))
+		}
 		tunnels = dataplane.TunnelNewRuntime(dataplane.TunnelRuntimeConfig{
 			Sender:                         dataSender,
 			Local:                          bundle.Router.Hash,
 			TransitBandwidthBytesPerSecond: cfg.Router.MaxTransitBandwidthBytesPerSecond,
+			AsyncTransitWorkers:            asyncTransitWorkers,
 			OnTransitSessionMissing:        onTransitMiss,
 			Now:                            now,
 			Metrics:                        registry,
@@ -3087,6 +3093,9 @@ func (d *Controller) teardown() error {
 			result = errors.Join(result, d.transitConnector.Close())
 		}
 		result = errors.Join(result, d.router.Close())
+		if d.tunnels != nil {
+			result = errors.Join(result, d.tunnels.Close())
+		}
 		if d.maintenanceDone != nil {
 			<-d.maintenanceDone
 		}

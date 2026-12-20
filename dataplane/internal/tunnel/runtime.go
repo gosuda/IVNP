@@ -6,6 +6,9 @@ import (
 	"encoding/binary"
 	"errors"
 	"log/slog"
+	"math"
+	"math/bits"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -32,6 +35,13 @@ const (
 	// backpressure authenticated packet reception indefinitely.
 	forwardSendTimeout           = 10 * time.Second
 	forwardTimeoutBucketInterval = time.Second
+
+	asyncTransitMaxWorkers      = 16
+	asyncTransitShardQueueCap   = 256
+	asyncTransitMaxPeerQueued   = 48
+	asyncTransitSendTimeout     = 500 * time.Millisecond
+	asyncTransitStallCooldown   = 500 * time.Millisecond
+	asyncTransitMaxStalledPeers = 256
 )
 
 var nextRuntimeID atomic.Uint32
@@ -186,6 +196,9 @@ type RuntimeConfig struct {
 	// TransitBandwidthBytesPerSecond caps aggregate forwarded transit tunnel
 	// traffic via a non-blocking token bucket. Zero disables transit pacing.
 	TransitBandwidthBytesPerSecond int64
+	// AsyncTransitWorkers enables opt-in sharded asynchronous transit forwarding
+	// when > 0. Zero keeps participating transit forwarding synchronous.
+	AsyncTransitWorkers int
 	// OnTransitSessionMissing is invoked non-blockingly when a participating
 	// transit circuit fails to send on an established session. Returning true
 	// means the control plane accepted a bounded copy for asynchronous session
@@ -196,14 +209,39 @@ type RuntimeConfig struct {
 	Logger                  *slog.Logger
 }
 
+type gcraAnchor struct {
+	anchorMs  uint64
+	baseRelMs uint64
+}
+
 type transitRateLimiter struct {
-	mu sync.Mutex
-	// +checklocks:mu
-	tokens float64
-	// +checklocks:mu
-	lastMillis uint64
-	ratePerMs  float64
-	burst      float64
+	clockMu        sync.Mutex
+	anchor         atomic.Pointer[gcraAnchor]
+	bytesPerSecond int64
+	burst          float64
+	burstNs        int64
+	cellEmissionNs int64
+	_              parallelism.CacheLinePad
+	lastWallMs     atomic.Uint64
+	_              parallelism.CacheLinePad
+	tatNs          atomic.Int64
+	_              parallelism.CacheLinePad
+}
+
+func computeEmissionNs(cost, bytesPerSecond int64) (int64, bool) {
+	hi, lo := bits.Mul64(uint64(cost), 1_000_000_000)
+	bps := uint64(bytesPerSecond)
+	if hi >= bps {
+		return 0, false
+	}
+	q, rem := bits.Div64(hi, lo, bps)
+	if rem > 0 {
+		q++
+	}
+	if q > math.MaxInt64/4 {
+		return 0, false
+	}
+	return int64(q), true
 }
 
 func newTransitRateLimiter(bytesPerSecond int64) *transitRateLimiter {
@@ -211,37 +249,160 @@ func newTransitRateLimiter(bytesPerSecond int64) *transitRateLimiter {
 		return nil
 	}
 	burst := max(float64(bytesPerSecond)/4, float64(8*foundation.I2NPTunnelDataMessageLen))
+	hi, lo := bits.Mul64(uint64(burst), 1_000_000_000)
+	var burstNs int64
+	if hi >= uint64(bytesPerSecond) {
+		burstNs = math.MaxInt64 / 4
+	} else {
+		q, _ := bits.Div64(hi, lo, uint64(bytesPerSecond))
+		if q > math.MaxInt64/4 {
+			burstNs = math.MaxInt64 / 4
+		} else {
+			burstNs = int64(q)
+		}
+	}
+	cellEmissionNs, ok := computeEmissionNs(foundation.I2NPTunnelDataMessageLen, bytesPerSecond)
+	if !ok {
+		cellEmissionNs = -1
+	}
 	return &transitRateLimiter{
-		tokens:    burst,
-		ratePerMs: float64(bytesPerSecond) / 1000.0,
-		burst:     burst,
+		bytesPerSecond: bytesPerSecond,
+		burst:          burst,
+		burstNs:        burstNs,
+		cellEmissionNs: cellEmissionNs,
 	}
 }
 
+const transitBackwardStepThresholdMs = 100
+
+func (l *transitRateLimiter) initAnchor(nowMillis uint64) *gcraAnchor {
+	l.clockMu.Lock()
+	defer l.clockMu.Unlock()
+	if cur := l.anchor.Load(); cur != nil {
+		return cur
+	}
+	next := &gcraAnchor{anchorMs: nowMillis}
+	l.lastWallMs.Store(nowMillis)
+	l.anchor.Store(next)
+	return next
+}
+
+func (l *transitRateLimiter) handleBackwardStep(nowMillis uint64) *gcraAnchor {
+	l.clockMu.Lock()
+	defer l.clockMu.Unlock()
+	cur := l.anchor.Load()
+	if cur == nil {
+		next := &gcraAnchor{anchorMs: nowMillis}
+		l.lastWallMs.Store(nowMillis)
+		l.anchor.Store(next)
+		return next
+	}
+	prev := l.lastWallMs.Load()
+	if nowMillis >= cur.anchorMs && (prev <= nowMillis || prev-nowMillis <= transitBackwardStepThresholdMs) {
+		return cur
+	}
+	prevRelMs := cur.baseRelMs
+	if prev > cur.anchorMs {
+		delta := prev - cur.anchorMs
+		if prevRelMs > math.MaxUint64-delta {
+			prevRelMs = math.MaxUint64
+		} else {
+			prevRelMs += delta
+		}
+	}
+	next := &gcraAnchor{anchorMs: nowMillis, baseRelMs: prevRelMs}
+	l.lastWallMs.Store(nowMillis)
+	l.anchor.Store(next)
+	return next
+}
+
 func (l *transitRateLimiter) allow(nowMillis uint64, cost int64) bool {
-	if l == nil {
+	if l == nil || cost <= 0 {
 		return true
 	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if l.lastMillis == 0 || nowMillis < l.lastMillis {
-		l.lastMillis = nowMillis
-	} else if nowMillis > l.lastMillis {
-		l.tokens = min(l.burst, l.tokens+float64(nowMillis-l.lastMillis)*l.ratePerMs)
-		l.lastMillis = nowMillis
+	anchor := l.anchor.Load()
+	if anchor == nil {
+		anchor = l.initAnchor(nowMillis)
 	}
-	need := float64(cost)
-	if l.tokens < need {
-		// Prevent permanent starvation of a single valid multi-fragment participating
-		// IBGW message whose total frame cost exceeds the bucket burst ceiling: when the
-		// bucket is completely full (idle router), admit the message once and carry the
-		// exact token debt so subsequent frames wait until repaid at ratePerMs.
-		if need <= l.burst || l.tokens < l.burst {
+	if nowMillis < anchor.anchorMs {
+		anchor = l.handleBackwardStep(nowMillis)
+	} else if prev := l.lastWallMs.Load(); nowMillis < prev {
+		if prev-nowMillis > transitBackwardStepThresholdMs {
+			anchor = l.handleBackwardStep(nowMillis)
+		}
+	} else if nowMillis-prev >= 64 {
+		l.lastWallMs.CompareAndSwap(prev, nowMillis)
+	}
+
+	var deltaMillis uint64
+	if nowMillis > anchor.anchorMs {
+		deltaMillis = nowMillis - anchor.anchorMs
+	}
+	var totalRelMs uint64
+	if anchor.baseRelMs > math.MaxUint64-deltaMillis {
+		totalRelMs = math.MaxUint64
+	} else {
+		totalRelMs = anchor.baseRelMs + deltaMillis
+	}
+	const maxRelNs = math.MaxInt64 / 2
+	var relNs int64
+	if totalRelMs > uint64(maxRelNs/1_000_000) {
+		relNs = maxRelNs
+	} else {
+		relNs = int64(totalRelMs) * 1_000_000
+	}
+
+	var emissionNs int64
+	if cost == foundation.I2NPTunnelDataMessageLen {
+		if l.cellEmissionNs < 0 {
+			return false
+		}
+		emissionNs = l.cellEmissionNs
+	} else {
+		var ok bool
+		emissionNs, ok = computeEmissionNs(cost, l.bytesPerSecond)
+		if !ok {
 			return false
 		}
 	}
-	l.tokens -= need
-	return true
+
+	for {
+		tat := l.tatNs.Load()
+		if tat <= relNs {
+			// Idle bucket: admit even if emissionNs > burstNs and carry the exact
+			// emission debt so valid multi-fragment IBGW messages never starve.
+			if l.tatNs.CompareAndSwap(tat, relNs+emissionNs) {
+				return true
+			}
+			continue
+		}
+		if tat > maxRelNs {
+			return false
+		}
+		newTAT := tat + emissionNs
+		if newTAT-relNs > l.burstNs {
+			return false
+		}
+		if l.tatNs.CompareAndSwap(tat, newTAT) {
+			return true
+		}
+	}
+}
+
+type transitJob struct {
+	cellLease       *pool.Lease
+	forwardPeer     foundation.Hash
+	forwardTunnelID uint32
+	inboundTunnelID uint32
+}
+
+type transitShard struct {
+	jobs chan transitJob
+	mu   sync.Mutex
+	// +checklocks:mu
+	peerQueued map[foundation.Hash]int
+	// +checklocks:mu
+	stalledUntil map[foundation.Hash]time.Time
 }
 
 // Runtime manages active inbound and outbound tunnel circuits and routes tunnel messages.
@@ -258,6 +419,14 @@ type Runtime struct {
 	sender                  atomic.Pointer[senderBox]
 	forwardTimeout          atomic.Pointer[forwardTimeoutBucket]
 	forwardTimeoutMu        sync.Mutex
+	transitCtx              context.Context
+	transitCancel           context.CancelFunc
+	transitShards           []*transitShard
+	transitMu               sync.RWMutex
+	// +checklocks:transitMu
+	transitClosed           bool
+	transitWG               sync.WaitGroup
+	closeOnce               sync.Once
 	local                   foundation.Hash
 	runtimeID               uint32
 
@@ -284,6 +453,7 @@ func NewRuntime(cfg RuntimeConfig) *Runtime {
 		gateway = NewGateway(nil)
 	}
 
+	transitCtx, transitCancel := context.WithCancel(context.Background())
 	runtime := &Runtime{
 		gateway:                 gateway,
 		now:                     now,
@@ -293,6 +463,8 @@ func NewRuntime(cfg RuntimeConfig) *Runtime {
 		onTransitSessionMissing: cfg.OnTransitSessionMissing,
 		metrics:                 cfg.Metrics,
 		logger:                  cfg.Logger,
+		transitCtx:              transitCtx,
+		transitCancel:           transitCancel,
 	}
 	var seed [4]byte
 	if _, err := rand.Read(seed[:]); err == nil {
@@ -305,7 +477,190 @@ func NewRuntime(cfg RuntimeConfig) *Runtime {
 			leases: make([]*pool.Lease, defaultDeliveryBlocks),
 		}
 	}
+	if cfg.AsyncTransitWorkers > 0 {
+		workers := min(cfg.AsyncTransitWorkers, asyncTransitMaxWorkers)
+		runtime.transitShards = make([]*transitShard, workers)
+		for i := range workers {
+			shard := &transitShard{
+				jobs:         make(chan transitJob, asyncTransitShardQueueCap),
+				peerQueued:   make(map[foundation.Hash]int),
+				stalledUntil: make(map[foundation.Hash]time.Time),
+			}
+			runtime.transitShards[i] = shard
+		}
+		runtime.transitWG.Add(workers)
+		for _, shard := range runtime.transitShards {
+			go runtime.transitWorker(shard)
+		}
+	}
 	return runtime
+}
+
+// Close cancels runtime-owned forward timeout contexts and stops any optional
+// async transit workers, draining and wiping all queued cells before returning.
+func (r *Runtime) Close() error {
+	if r == nil {
+		return nil
+	}
+	r.closeOnce.Do(func() {
+		if r.transitCancel != nil {
+			r.transitCancel()
+		}
+		r.forwardTimeoutMu.Lock()
+		if old := r.forwardTimeout.Swap(nil); old != nil {
+			old.cancel()
+		}
+		r.forwardTimeoutMu.Unlock()
+
+		r.transitMu.Lock()
+		r.transitClosed = true
+		for _, shard := range r.transitShards {
+			close(shard.jobs)
+		}
+		r.transitMu.Unlock()
+
+		r.transitWG.Wait()
+
+		for _, shard := range r.transitShards {
+			shard.mu.Lock()
+			clear(shard.peerQueued)
+			clear(shard.stalledUntil)
+			shard.mu.Unlock()
+		}
+	})
+	return nil
+}
+
+func (r *Runtime) enqueueTransitJob(peer foundation.Hash, forwardTunnelID, inboundTunnelID uint32, cellLease *pool.Lease) bool {
+	r.transitMu.RLock()
+	defer r.transitMu.RUnlock()
+	if r.transitClosed || len(r.transitShards) == 0 {
+		return false
+	}
+	idx := int(binary.LittleEndian.Uint32(peer[:4]) % uint32(len(r.transitShards)))
+	shard := r.transitShards[idx]
+	now := time.Now()
+	shard.mu.Lock()
+	if until, stalled := shard.stalledUntil[peer]; stalled {
+		if now.Before(until) {
+			shard.mu.Unlock()
+			return false
+		}
+		delete(shard.stalledUntil, peer)
+	}
+	if shard.peerQueued[peer] >= asyncTransitMaxPeerQueued {
+		shard.mu.Unlock()
+		return false
+	}
+	shard.peerQueued[peer]++
+	shard.mu.Unlock()
+
+	select {
+	case shard.jobs <- transitJob{
+		cellLease:       cellLease,
+		forwardPeer:     peer,
+		forwardTunnelID: forwardTunnelID,
+		inboundTunnelID: inboundTunnelID,
+	}:
+		return true
+	default:
+		shard.mu.Lock()
+		if n := shard.peerQueued[peer] - 1; n <= 0 {
+			delete(shard.peerQueued, peer)
+		} else {
+			shard.peerQueued[peer] = n
+		}
+		shard.mu.Unlock()
+		return false
+	}
+}
+
+func (r *Runtime) markTransitPeerStalled(shard *transitShard, peer foundation.Hash, now time.Time) {
+	shard.mu.Lock()
+	if len(shard.stalledUntil) >= asyncTransitMaxStalledPeers {
+		for p, exp := range shard.stalledUntil {
+			if !now.Before(exp) {
+				delete(shard.stalledUntil, p)
+			}
+		}
+	}
+	if _, exists := shard.stalledUntil[peer]; !exists && len(shard.stalledUntil) >= asyncTransitMaxStalledPeers {
+		var (
+			victim  foundation.Hash
+			soonest time.Time
+			found   bool
+		)
+		for p, exp := range shard.stalledUntil {
+			if !found || exp.Before(soonest) {
+				victim = p
+				soonest = exp
+				found = true
+			}
+		}
+		if found {
+			delete(shard.stalledUntil, victim)
+		}
+	}
+	shard.stalledUntil[peer] = now.Add(asyncTransitStallCooldown)
+	shard.mu.Unlock()
+}
+
+func (r *Runtime) transitWorker(shard *transitShard) {
+	defer r.transitWG.Done()
+	for job := range shard.jobs {
+		now := time.Now()
+		stalled := false
+		shard.mu.Lock()
+		if n := shard.peerQueued[job.forwardPeer] - 1; n <= 0 {
+			delete(shard.peerQueued, job.forwardPeer)
+		} else {
+			shard.peerQueued[job.forwardPeer] = n
+		}
+		if until, ok := shard.stalledUntil[job.forwardPeer]; ok {
+			if now.Before(until) {
+				stalled = true
+			} else {
+				delete(shard.stalledUntil, job.forwardPeer)
+			}
+		}
+		shard.mu.Unlock()
+
+		if stalled || r.transitCtx.Err() != nil {
+			job.cellLease.ReleaseSensitive()
+			continue
+		}
+		sender := r.currentSender()
+		if sender == nil {
+			job.cellLease.ReleaseSensitive()
+			continue
+		}
+		payload, ok := job.cellLease.Bytes(foundation.I2NPTunnelDataMessageLen)
+		if !ok {
+			job.cellLease.ReleaseSensitive()
+			continue
+		}
+		sendCtx, cancel := context.WithTimeout(r.transitCtx, asyncTransitSendTimeout)
+		sendErr := r.sendTunnelData(sendCtx, sender, job.forwardPeer, nil, payload, true)
+		cancel()
+		job.cellLease.ReleaseSensitive()
+
+		if sendErr == nil {
+			if r.metrics != nil {
+				r.metrics.IncTunnelParticipatingForwarded()
+			}
+			continue
+		}
+		if errors.Is(sendErr, errTransitDeferred) {
+			continue
+		}
+		if sendCtx.Err() == context.DeadlineExceeded || errors.Is(sendErr, context.DeadlineExceeded) || errors.Is(sendErr, os.ErrDeadlineExceeded) {
+			r.markTransitPeerStalled(shard, job.forwardPeer, time.Now())
+		}
+		if r.debugEnabled(r.transitCtx) {
+			r.logger.Debug("async tunnel forward failed", "tunnel", job.inboundTunnelID, "next_tunnel", job.forwardTunnelID,
+				"peer", foundation.EncodeI2PBase64(job.forwardPeer[:]), "error", sendErr)
+		}
+	}
 }
 
 func (r *Runtime) nextCircuitGen() uint64 {
@@ -971,7 +1326,11 @@ func (r *Runtime) HandleContext(ctx context.Context, message foundation.I2NPMess
 	if !ok {
 		return ErrGatewayOutput
 	}
-	defer cellLease.ReleaseSensitive()
+	defer func() {
+		if cellLease != nil {
+			cellLease.ReleaseSensitive()
+		}
+	}()
 	payload, ok := cellLease.Bytes(foundation.I2NPTunnelDataMessageLen)
 	if !ok {
 		return ErrGatewayOutput
@@ -992,6 +1351,13 @@ func (r *Runtime) HandleContext(ctx context.Context, message foundation.I2NPMess
 		sender := r.currentSender()
 		if sender == nil {
 			return ErrTunnelSender
+		}
+		if len(r.transitShards) > 0 {
+			if r.enqueueTransitJob(hot.forwardPeer, hot.forwardTunnelID, data.TunnelID, cellLease) {
+				cellLease = nil
+				hot.activity.Add(1)
+			}
+			return nil
 		}
 		sendCtx, cancel := r.forwardTimeoutContext(ctx)
 		err := r.sendTunnelData(sendCtx, sender, hot.forwardPeer, nil, payload, true)
@@ -1097,7 +1463,11 @@ func (r *Runtime) coarseForwardContext() context.Context {
 	if old != nil && old.ctx.Err() != nil {
 		old.cancel()
 	}
-	ctx, cancel := context.WithDeadline(context.Background(), now.Add(forwardSendTimeout))
+	parent := r.transitCtx
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithDeadline(parent, now.Add(forwardSendTimeout))
 	r.forwardTimeout.Store(&forwardTimeoutBucket{
 		ctx:      ctx,
 		cancel:   cancel,
