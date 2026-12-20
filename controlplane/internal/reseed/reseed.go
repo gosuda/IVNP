@@ -167,7 +167,7 @@ func validateEndpoint(endpoint *url.URL, allowHTTP bool, networkID uint8) error 
 }
 
 func endpointOrigin(endpoint *url.URL) (scheme, host, port string) {
-	scheme, host, port = endpoint.Scheme, ascii.Lower(endpoint.Hostname()), endpoint.Port()
+	scheme, host, port = ascii.Lower(endpoint.Scheme), ascii.Lower(endpoint.Hostname()), endpoint.Port()
 	if port == "" {
 		switch scheme {
 		case "https":
@@ -1299,6 +1299,9 @@ func (state *fetchAnyState) launchNext(timer *time.Timer, delay time.Duration) {
 }
 
 func isPriorityReseedHost(host string) bool {
+	if !ascii.IsASCII(host) {
+		return false
+	}
 	return ascii.EqualFold(host, "hotseed.gosuda.org") || ascii.HasSuffixFold(host, ".hotseed.gosuda.org")
 }
 

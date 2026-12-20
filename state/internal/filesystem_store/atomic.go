@@ -148,57 +148,17 @@ func ReadBoundedFileInfo(file *os.File, info os.FileInfo, maxBytes int64) ([]byt
 		return nil, ErrTooLarge
 	}
 	if maxBytes < 0 || maxBytes == math.MaxInt64 {
-		data, err := io.ReadAll(file)
-		if err != nil {
-			clear(data[:cap(data)])
-			return nil, err
-		}
-		return data, nil
+		return readAllBounded(file, math.MaxInt64, max(size, 0))
 	}
-	limit := maxBytes + 1
-	if limit > int64(math.MaxInt) {
-		return readAllBounded(file, maxBytes)
-	}
-	initialCap := min(max(size, 0), maxBytes) + 1
-	buf := make([]byte, 0, int(initialCap))
-	for {
-		if len(buf) == cap(buf) {
-			if int64(len(buf)) >= limit {
-				break
-			}
-			nextCap := max(int64(cap(buf))*2, 512)
-			if nextCap <= int64(cap(buf)) || nextCap > limit {
-				nextCap = limit
-			}
-			grown := make([]byte, len(buf), int(nextCap))
-			copy(grown, buf)
-			clear(buf[:cap(buf)])
-			buf = grown
-		}
-		end := min(cap(buf), int(limit))
-		n, err := file.Read(buf[len(buf):end])
-		buf = buf[:len(buf)+n]
-		if int64(len(buf)) > maxBytes {
-			clear(buf[:cap(buf)])
-			return nil, ErrTooLarge
-		}
-		if err == io.EOF {
-			return buf, nil
-		}
-		if err != nil {
-			clear(buf[:cap(buf)])
-			return nil, err
-		}
-	}
-	if int64(len(buf)) > maxBytes {
-		clear(buf[:cap(buf)])
-		return nil, ErrTooLarge
-	}
-	return buf, nil
+	return readAllBounded(file, maxBytes, max(size, 0))
 }
 
-func readAllBounded(r io.Reader, maxBytes int64) ([]byte, error) {
-	data, err := bounds.ReadAll(r, maxBytes, 0)
+func readAllBounded(r io.Reader, maxBytes int64, sizeHint ...int64) ([]byte, error) {
+	var hint int64
+	if len(sizeHint) > 0 {
+		hint = sizeHint[0]
+	}
+	data, err := bounds.ReadAllClear(r, maxBytes, hint)
 	if errors.Is(err, bounds.ErrLimitExceeded) {
 		return nil, ErrTooLarge
 	}

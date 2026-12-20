@@ -406,8 +406,8 @@ func normalizeWebUIAllowedHost(raw string) (string, error) {
 	if strings.Contains(host, ":") {
 		return "", fmt.Errorf("%w: %q", errWebUIInvalidHost, raw)
 	}
-	host = strings.ToLower(strings.TrimSuffix(host, "."))
-	if host == "" || len(host) > 255 {
+	host, ok := ascii.LowerStrict(strings.TrimSuffix(host, "."))
+	if !ok || host == "" || len(host) > 255 {
 		return "", fmt.Errorf("%w: %q", errWebUIInvalidHost, raw)
 	}
 	for _, label := range strings.Split(host, ".") {
@@ -457,12 +457,13 @@ func normalizedRequestHost(hostPort string) string {
 		host = host[1 : len(host)-1]
 	}
 	if addr, err := netip.ParseAddr(host); err == nil {
-		if addr.Zone() != "" {
+		norm, ok := netaddr.Normalize(addr)
+		if !ok {
 			return ""
 		}
-		return addr.Unmap().String()
+		return norm.String()
 	}
-	return strings.ToLower(strings.TrimSuffix(host, "."))
+	return ascii.Lower(strings.TrimSuffix(host, "."))
 }
 
 // requestIsLocalLoopback reports whether r arrived directly from a loopback
@@ -840,11 +841,7 @@ func inlineScriptCSPHashes(document []byte) (string, error) {
 }
 
 func remoteIsLoopback(remoteAddress string) bool {
-	host, _, err := net.SplitHostPort(remoteAddress)
-	if err != nil {
-		return false
-	}
-	return netaddr.IsLoopbackHost(host)
+	return netaddr.IsLoopbackRemote(remoteAddress)
 }
 
 // allowsHost applies the DNS-rebinding Host allowlist. Loopback names are
@@ -890,7 +887,7 @@ func sameOriginRequest(r *http.Request) bool {
 		return false
 	}
 	var defaultPort string
-	switch strings.ToLower(parsed.Scheme) {
+	switch ascii.Lower(parsed.Scheme) {
 	case "http":
 		defaultPort = "80"
 	case "https":
@@ -946,13 +943,14 @@ func canonicalHostPort(hostPort, defaultPort string) (string, string, bool) {
 	}
 	canonicalPort := strconv.FormatUint(portNum, 10)
 	if addr, addrErr := netip.ParseAddr(rawHost); addrErr == nil {
-		if addr.Zone() != "" {
+		norm, ok := netaddr.Normalize(addr)
+		if !ok {
 			return "", "", false
 		}
-		return addr.Unmap().String(), canonicalPort, true
+		return norm.String(), canonicalPort, true
 	}
-	host := strings.ToLower(strings.TrimSuffix(rawHost, "."))
-	if host == "" {
+	host, ok := ascii.LowerStrict(strings.TrimSuffix(rawHost, "."))
+	if !ok || host == "" {
 		return "", "", false
 	}
 	return host, canonicalPort, true

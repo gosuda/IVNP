@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -116,7 +117,10 @@ func TestPublicImportsUseCanonicalPathsWithoutAliases(t *testing.T) {
 			return parseErr
 		}
 		for _, spec := range file.Imports {
-			importPath := strings.Trim(spec.Path.Value, `"`)
+			importPath, unquoteErr := strconv.Unquote(spec.Path.Value)
+			if unquoteErr != nil {
+				return unquoteErr
+			}
 			if importPath == modulePath+"/ivnp" {
 				t.Errorf("%s imports forbidden nested facade %q; use %q", path, importPath, modulePath)
 			}
@@ -157,7 +161,11 @@ func TestUnsafeImportsAreRestrictedAndABIStructsUseHostLayout(t *testing.T) {
 		}
 		importsUnsafe := false
 		for _, spec := range file.Imports {
-			if strings.Trim(spec.Path.Value, `"`) == "unsafe" {
+			importPath, unquoteErr := strconv.Unquote(spec.Path.Value)
+			if unquoteErr != nil {
+				return unquoteErr
+			}
+			if importPath == "unsafe" {
 				importsUnsafe = true
 				break
 			}
@@ -203,7 +211,10 @@ func TestUnsafeImportsAreRestrictedAndABIStructsUseHostLayout(t *testing.T) {
 
 func TestLegacyNetParseIPIsForbidden(t *testing.T) {
 	walkProductionGoFiles(t, func(rel string, file *ast.File) {
-		netAliases := importAliasesFor(file, "net")
+		netAliases, dotImported := importAliasesFor(file, "net")
+		if dotImported {
+			t.Errorf("%s dot-imports \"net\"; import explicitly and avoid net.ParseIP", rel)
+		}
 		if len(netAliases) == 0 {
 			return
 		}
@@ -222,41 +233,34 @@ func TestLegacyNetParseIPIsForbidden(t *testing.T) {
 }
 
 func TestDirectIOReadAllIsRestricted(t *testing.T) {
-	allowedReadAllFiles := map[string]bool{
-		"state/internal/filesystem_store/atomic.go": false,
-	}
 	walkProductionGoFiles(t, func(rel string, file *ast.File) {
-		ioAliases := importAliasesFor(file, "io")
-		if len(ioAliases) == 0 {
+		ioAliases, ioDot := importAliasesFor(file, "io")
+		ioutilAliases, ioutilDot := importAliasesFor(file, "io/ioutil")
+		if ioDot {
+			t.Errorf("%s dot-imports \"io\"; import explicitly and use gosuda.org/ivnp/internal/bounds.ReadAll", rel)
+		}
+		if ioutilDot {
+			t.Errorf("%s dot-imports \"io/ioutil\"; use gosuda.org/ivnp/internal/bounds.ReadAll", rel)
+		}
+		if len(ioAliases) == 0 && len(ioutilAliases) == 0 {
 			return
 		}
-		found := false
 		ast.Inspect(file, func(n ast.Node) bool {
 			sel, ok := n.(*ast.SelectorExpr)
 			if !ok || sel.Sel.Name != "ReadAll" {
 				return true
 			}
 			ident, ok := sel.X.(*ast.Ident)
-			if ok && ioAliases[ident.Name] {
-				found = true
+			if !ok {
+				return true
+			}
+			if ioAliases[ident.Name] || ioutilAliases[ident.Name] {
+				t.Errorf("%s calls %s.ReadAll directly; use gosuda.org/ivnp/internal/bounds.ReadAll or ReadAllClear", rel, ident.Name)
 				return false
 			}
 			return true
 		})
-		if !found {
-			return
-		}
-		if _, allowed := allowedReadAllFiles[rel]; !allowed {
-			t.Errorf("%s calls io.ReadAll directly outside the allowlist; use gosuda.org/ivnp/internal/bounds.ReadAll", rel)
-			return
-		}
-		allowedReadAllFiles[rel] = true
 	})
-	for rel, seen := range allowedReadAllFiles {
-		if !seen {
-			t.Errorf("stale io.ReadAll allowlist entry %s (file missing or no longer calls io.ReadAll)", rel)
-		}
-	}
 }
 
 func walkProductionGoFiles(t *testing.T, fn func(rel string, file *ast.File)) {
@@ -287,15 +291,21 @@ func walkProductionGoFiles(t *testing.T, fn func(rel string, file *ast.File)) {
 	}
 }
 
-func importAliasesFor(file *ast.File, target string) map[string]bool {
+func importAliasesFor(file *ast.File, target string) (map[string]bool, bool) {
 	var aliases map[string]bool
+	dotImported := false
 	for _, spec := range file.Imports {
-		if strings.Trim(spec.Path.Value, `"`) != target {
+		importPath, err := strconv.Unquote(spec.Path.Value)
+		if err != nil || importPath != target {
 			continue
 		}
 		name := filepath.Base(target)
 		if spec.Name != nil {
-			if spec.Name.Name == "_" || spec.Name.Name == "." {
+			if spec.Name.Name == "_" {
+				continue
+			}
+			if spec.Name.Name == "." {
+				dotImported = true
 				continue
 			}
 			name = spec.Name.Name
@@ -305,7 +315,7 @@ func importAliasesFor(file *ast.File, target string) map[string]bool {
 		}
 		aliases[name] = true
 	}
-	return aliases
+	return aliases, dotImported
 }
 
 func isFixedABIStructCandidate(structType *ast.StructType) bool {

@@ -9,17 +9,31 @@ import (
 	"math/bits"
 )
 
-// ErrLimitExceeded is returned by ReadAll when an input exceeds maxBytes or
-// when maxBytes is negative.
+// ErrLimitExceeded is returned by ReadAll and ReadAllClear when an input
+// exceeds maxBytes or when maxBytes is negative.
 var ErrLimitExceeded = errors.New("bounds: input exceeds maximum byte limit")
 
-const maxReadAllInitCap int64 = 1 << 20
+const (
+	maxReadAllInitCap        int64 = 1 << 20
+	maxConsecutiveEmptyReads       = 100
+)
 
 // ReadAll reads r into memory while rejecting inputs strictly larger than
 // maxBytes with ErrLimitExceeded. A negative maxBytes is rejected immediately.
 // sizeHint optionally pre-sizes the initial buffer, capped at maxBytes+1 and
 // 1 MiB. Both maxBytes and sizeHint accept math.MaxInt64 without overflow.
 func ReadAll(r io.Reader, maxBytes, sizeHint int64) ([]byte, error) {
+	return readAll(r, maxBytes, sizeHint, false)
+}
+
+// ReadAllClear behaves like ReadAll and additionally zeroes all backing slice
+// capacity on buffer growth, ErrLimitExceeded, and read errors so sensitive
+// secrets do not linger in discarded heap allocations.
+func ReadAllClear(r io.Reader, maxBytes, sizeHint int64) ([]byte, error) {
+	return readAll(r, maxBytes, sizeHint, true)
+}
+
+func readAll(r io.Reader, maxBytes, sizeHint int64, wipe bool) ([]byte, error) {
 	if maxBytes < 0 {
 		return nil, ErrLimitExceeded
 	}
@@ -27,42 +41,66 @@ func ReadAll(r io.Reader, maxBytes, sizeHint int64) ([]byte, error) {
 	if maxBytes < math.MaxInt64 {
 		limit = maxBytes + 1
 	}
-	initCap := min(int64(4096), limit)
+	maxCap := min(limit, int64(math.MaxInt))
+	initCap := min(int64(4096), maxCap)
 	if sizeHint > 0 {
 		hint := int64(math.MaxInt64)
 		if sizeHint < math.MaxInt64 {
 			hint = sizeHint + 1
 		}
-		initCap = min(hint, limit, maxReadAllInitCap)
+		initCap = min(hint, maxCap, maxReadAllInitCap)
 	}
-	buf := make([]byte, 0, initCap)
+	buf := make([]byte, 0, int(initCap))
+	clearBuf := func() {
+		if wipe {
+			clear(buf[:cap(buf)])
+		}
+	}
+	emptyReads := 0
 	for {
 		if len(buf) == cap(buf) {
-			if int64(len(buf)) >= limit {
+			if int64(len(buf)) >= maxCap {
+				clearBuf()
 				return nil, ErrLimitExceeded
 			}
 			var nextCap int64
 			if cap(buf) == 0 {
-				nextCap = min(int64(512), limit)
-			} else if int64(cap(buf)) > limit/2 {
-				nextCap = limit
+				nextCap = min(int64(512), maxCap)
+			} else if int64(cap(buf)) > maxCap/2 {
+				nextCap = maxCap
 			} else {
 				nextCap = int64(cap(buf)) * 2
 			}
-			grown := make([]byte, len(buf), nextCap)
+			grown := make([]byte, len(buf), int(nextCap))
 			copy(grown, buf)
+			clearBuf()
 			buf = grown
 		}
 		n, err := r.Read(buf[len(buf):cap(buf)])
+		if n < 0 {
+			clearBuf()
+			return nil, io.ErrShortBuffer
+		}
 		buf = buf[:len(buf)+n]
 		if int64(len(buf)) > maxBytes {
+			clearBuf()
 			return nil, ErrLimitExceeded
 		}
 		if err != nil {
 			if err == io.EOF {
 				return buf, nil
 			}
+			clearBuf()
 			return nil, err
+		}
+		if n == 0 {
+			emptyReads++
+			if emptyReads >= maxConsecutiveEmptyReads {
+				clearBuf()
+				return nil, io.ErrNoProgress
+			}
+		} else {
+			emptyReads = 0
 		}
 	}
 }

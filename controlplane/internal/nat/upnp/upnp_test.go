@@ -221,4 +221,17 @@ func TestSameOriginRejectsUnicodeCaseFoldingAndOversizedDescription(t *testing.T
 	if _, err := parseDescription(strings.NewReader(oversized)); err == nil || !strings.Contains(err.Error(), "exceeds 1 MiB") {
 		t.Fatalf("parseDescription(oversized) err = %v, want exceeds 1 MiB", err)
 	}
+	for _, status := range []int{http.StatusOK, http.StatusInternalServerError} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(status)
+			_, _ = w.Write([]byte(oversized))
+		}))
+		ctl, _ := url.Parse(srv.URL)
+		client := &Client{HTTPClient: srv.Client()}
+		_, callErr := client.ExternalAddress(context.Background(), Gateway{ControlURL: ctl, ServiceType: "urn:schemas-upnp-org:service:WANIPConnection:1"})
+		srv.Close()
+		if callErr == nil || !strings.Contains(callErr.Error(), "exceeds 1 MiB") {
+			t.Fatalf("SOAP oversized status=%d err = %v, want exceeds 1 MiB", status, callErr)
+		}
+	}
 }

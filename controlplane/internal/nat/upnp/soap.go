@@ -11,6 +11,8 @@ import (
 	"net/netip"
 	"strconv"
 	"strings"
+
+	"gosuda.org/ivnp/internal/bounds"
 )
 
 const soapEnvelopeNamespace = "http://schemas.xmlsoap.org/soap/envelope/"
@@ -149,17 +151,53 @@ func (c *Client) callResponse(ctx context.Context, gateway Gateway, action strin
 		return fmt.Errorf("upnp: %s response has no body", action)
 	}
 	defer response.Body.Close()
+	raw, readErr := bounds.ReadAll(response.Body, 1<<20, 0)
+	if errors.Is(readErr, bounds.ErrLimitExceeded) {
+		return fmt.Errorf("upnp: %s response exceeds 1 MiB", action)
+	}
+	if readErr != nil {
+		return fmt.Errorf("upnp: read %s response: %w", action, readErr)
+	}
 	if response.StatusCode != http.StatusOK {
-		fault, faultErr := parseSOAPFault(io.LimitReader(response.Body, 1<<20))
-		if faultErr == nil {
-			return fmt.Errorf("%w: %s", ErrSOAPFault, fault)
+		if boundsErr := checkSOAPXMLBounds(raw); boundsErr == nil {
+			fault, faultErr := parseSOAPFault(bytes.NewReader(raw))
+			if faultErr == nil {
+				return fmt.Errorf("%w: %s", ErrSOAPFault, fault)
+			}
 		}
 		return fmt.Errorf("upnp: %s returned HTTP %d", action, response.StatusCode)
 	}
 	if parse == nil {
 		return fmt.Errorf("upnp: %s response parser is required", action)
 	}
-	return parse(io.LimitReader(response.Body, 1<<20))
+	if boundsErr := checkSOAPXMLBounds(raw); boundsErr != nil {
+		return fmt.Errorf("upnp: invalid SOAP response: %w", boundsErr)
+	}
+	return parse(bytes.NewReader(raw))
+}
+
+func checkSOAPXMLBounds(raw []byte) error {
+	depthCheck := xml.NewDecoder(bytes.NewReader(raw))
+	depth, elements := 0, 0
+	for {
+		tok, tokErr := depthCheck.Token()
+		if tokErr == io.EOF {
+			return nil
+		}
+		if tokErr != nil {
+			return tokErr
+		}
+		switch tok.(type) {
+		case xml.StartElement:
+			depth++
+			elements++
+			if depth > maxSOAPDepth || elements > maxSOAPElements {
+				return fmt.Errorf("SOAP response exceeds nesting or element limit")
+			}
+		case xml.EndElement:
+			depth--
+		}
+	}
 }
 
 func marshalSOAPRequest(serviceType, action string, arguments []soapArgument) ([]byte, error) {
@@ -466,6 +504,7 @@ func readSOAPScalarText(decoder *xml.Decoder, start xml.StartElement) (string, e
 
 const (
 	maxSOAPDepth            = 16
+	maxSOAPElements         = 4096
 	maxSOAPElementTextBytes = 512
 )
 

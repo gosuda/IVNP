@@ -35,8 +35,8 @@ gojgp lint ./...
    - `dataplane` (`L4`) never imports persistent control state (`state`, `L3`).
 2. **`TestPublicImportsUseCanonicalPathsWithoutAliases`**: Parses every `.go` file in the repository and rejects package import aliases on canonical subsystem root paths.
 3. **`TestUnsafeImportsAreRestrictedAndABIStructsUseHostLayout`**: Rejects `"unsafe"` imports in non-test files outside the explicit OS-boundary allowlist (`dataplane/internal/transport/ssu2/batch_linux_vector.go` and `state/internal/filesystem_store/secure_windows.go`), and verifies that fixed-size kernel ABI structs declared in unsafe files (`mmsghdr`) embed `structs.HostLayout` as their first field.
-4. **`TestLegacyNetParseIPIsForbidden`**: Rejects calls to `net.ParseIP` (resolving import aliases) in all non-test `.go` files so callers use `netip.ParseAddr` or `gosuda.org/ivnp/internal/netaddr`.
-5. **`TestDirectIOReadAllIsRestricted`**: Rejects direct `io.ReadAll` calls (resolving import aliases) in non-test `.go` files outside the explicit allowlist (`state/internal/filesystem_store/atomic.go` for unbounded trusted local file reads) so untrusted inputs use `gosuda.org/ivnp/internal/bounds.ReadAll`.
+4. **`TestLegacyNetParseIPIsForbidden`**: Rejects calls to `net.ParseIP` (resolving import aliases and forbidding dot imports of `"net"`) in all non-test `.go` files so callers use `netip.ParseAddr` or `gosuda.org/ivnp/internal/netaddr`.
+5. **`TestDirectIOReadAllIsRestricted`**: Rejects direct `io.ReadAll` and `io/ioutil.ReadAll` calls (resolving import aliases and forbidding dot imports) in all non-test `.go` files so callers use `gosuda.org/ivnp/internal/bounds.ReadAll` or `ReadAllClear`.
 
 ### 1.2 Static Lock & Atomic Verification (`checklocks`)
 

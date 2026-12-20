@@ -70,7 +70,7 @@ L0 packages have zero internal dependencies and rely only on the Go standard lib
 - **`ascii.go`**: Strict ASCII-only checks and case handling (`IsASCII`, `IsASCIIBytes`, `IsSpace`, `TrimSpace`, `TrimSpaceBytes`, `EqualFold`, `HasSuffixFold`, `CutSuffixFold`, `LowerStrict`, `Lower`) that prevent Unicode case-folding bypasses such as `U+212A`.
 
 ### `internal/bounds`
-- **`bounds.go`**: Overflow-safe bounded reading (`ReadAll`, `ErrLimitExceeded`) and checked/saturating arithmetic (`MulInt`, `CeilDivInt`, `ClampInt64ToInt`, `ScaleUint64Ratio`).
+- **`bounds.go`**: Overflow-safe bounded reading (`ReadAll`, `ReadAllClear`, `ErrLimitExceeded`) and checked/saturating arithmetic (`MulInt`, `CeilDivInt`, `ClampInt64ToInt`, `ScaleUint64Ratio`).
 
 ### `internal/simnet` (`//go:build dst || synctest`)
 - **`entropy_dst.go`**: `PinSessionEntropy(seed)` replaces `crypto/rand.Reader` with a mutex-serialized `ChaCha8` stream so OS entropy syscalls cannot perturb `synctest` goroutine scheduling.

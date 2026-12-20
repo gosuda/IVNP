@@ -131,17 +131,7 @@ func (s *ReseedAdminServer) isAuthorized(header string) bool {
 }
 
 func remoteAddrIsLoopback(remoteAddr string) bool {
-	if remoteAddr == "" {
-		return true
-	}
-	host, _, err := net.SplitHostPort(remoteAddr)
-	if err != nil {
-		host = remoteAddr
-	}
-	if ascii.EqualFold(host, "localhost") {
-		return true
-	}
-	return netaddr.IsLoopbackHost(host)
+	return netaddr.IsLoopbackRemote(remoteAddr)
 }
 
 func parseOptionalNetID(raw string, fallback uint8) (uint8, bool, error) {
@@ -486,7 +476,7 @@ func (s *ReseedAdminServer) handleRefresh(w http.ResponseWriter, r *http.Request
 }
 
 func readAdminImportWires(r *http.Request) ([][]byte, error) {
-	contentType := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
+	contentType := ascii.Lower(strings.TrimSpace(r.Header.Get("Content-Type")))
 	if strings.HasPrefix(contentType, "application/json") {
 		body, err := bounds.ReadAll(r.Body, maxReseedAdminJSONBytes, 0)
 		if errors.Is(err, bounds.ErrLimitExceeded) {
@@ -550,6 +540,9 @@ func decodeAdminBase64(encoded string) ([]byte, error) {
 func parseAdminRouterHash(raw string) (foundation.Hash, error) {
 	trimmed := strings.TrimSpace(raw)
 	if encoded, ok := ascii.CutSuffixFold(trimmed, ".b32.i2p"); ok {
+		if len(encoded) != 52 || !ascii.IsASCII(encoded) {
+			return foundation.Hash{}, errAdminInvalidB32Hash
+		}
 		decoded, err := base32.StdEncoding.WithPadding(base32.NoPadding).DecodeString(strings.ToUpper(encoded))
 		if err != nil || len(decoded) != foundation.HashLength {
 			return foundation.Hash{}, errAdminInvalidB32Hash

@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"strings"
 	"testing"
 
 	"gosuda.org/ivnp/foundation"
@@ -148,5 +149,26 @@ func TestWebUIRouterInfoExportAndManualPeerImport(t *testing.T) {
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("cross-netId import status = %d, want 400", resp.StatusCode)
+	}
+}
+
+func TestWebUIRouterHashAndHostRejectUnicodeFolding(t *testing.T) {
+	for _, bad := range []string{
+		strings.Repeat("a", 51) + "\u017f.b32.i2p",
+		strings.Repeat("a", 51) + "\u0131.b32.i2p",
+		"short.b32.i2p",
+	} {
+		if _, err := parseWebUIRouterHash(bad); err == nil {
+			t.Fatalf("parseWebUIRouterHash(%q) succeeded, want error", bad)
+		}
+	}
+	if _, _, ok := canonicalHostPort("bank.\u212a", "80"); ok {
+		t.Fatal("canonicalHostPort accepted U+212A")
+	}
+	if remoteIsLoopback("") || remoteIsLoopback("127.0.0.1") || remoteIsLoopback("localhost:8080") {
+		t.Fatal("remoteIsLoopback accepted empty, bare, or hostname address")
+	}
+	if !remoteIsLoopback("[::ffff:127.0.0.1]:8080") {
+		t.Fatal("remoteIsLoopback rejected mapped loopback host:port")
 	}
 }

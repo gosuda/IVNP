@@ -114,14 +114,11 @@ func DefaultLocalFallbackPolicy() FallbackPolicy {
 }
 
 // IsLoopbackFallbackAddr reports whether addr is a literal loopback host:port
-// (127.0.0.0/8 or ::1). Hostnames always return false to prevent DNS rebinding
-// from bypassing remote anti-open-proxy throttling.
+// (127.0.0.0/8, ::1, or IPv4-mapped loopback ::ffff:127.0.0.0/8) without a
+// zone identifier. Hostnames always return false to prevent DNS rebinding from
+// bypassing remote anti-open-proxy throttling.
 func IsLoopbackFallbackAddr(addr string) bool {
-	host, _, err := net.SplitHostPort(addr)
-	if err != nil {
-		return false
-	}
-	return netaddr.IsLoopbackHost(host)
+	return netaddr.IsLoopbackRemote(addr)
 }
 
 func (p FallbackPolicy) normalized() FallbackPolicy {

@@ -708,12 +708,13 @@ func (s *Server) configurePacketTarget(connection *serverConnection, config *ses
 }
 
 func (s *Server) samTargetMatchesSource(host string, source netip.Addr) bool {
-	if !source.IsLoopback() {
+	normSource, ok := netaddr.Normalize(source)
+	if !ok || !normSource.IsLoopback() {
 		return false
 	}
 	if netaddr.IsIPLiteral(host) {
 		targetIP, ok := netaddr.Parse(host)
-		return ok && targetIP.IsLoopback() && targetIP == source.Unmap()
+		return ok && targetIP.IsLoopback() && targetIP == normSource
 	}
 	lookupCtx, cancel := context.WithTimeout(s.ctx, s.config.HandshakeTimeout)
 	addresses, err := net.DefaultResolver.LookupNetIP(lookupCtx, "ip", host)
@@ -722,7 +723,7 @@ func (s *Server) samTargetMatchesSource(host string, source netip.Addr) bool {
 		return false
 	}
 	for _, address := range addresses {
-		if address.Unmap() == source {
+		if norm, ok := netaddr.Normalize(address); ok && norm == normSource {
 			return true
 		}
 	}

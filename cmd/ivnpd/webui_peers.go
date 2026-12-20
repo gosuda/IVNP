@@ -266,8 +266,10 @@ func decodeWebUIRouterInfoBase64(encoded string) ([]byte, error) {
 
 func parseWebUIRouterHash(raw string) (foundation.Hash, error) {
 	trimmed := strings.TrimSpace(raw)
-	if lower := strings.ToLower(trimmed); strings.HasSuffix(lower, ".b32.i2p") {
-		encoded := strings.TrimSuffix(lower, ".b32.i2p")
+	if encoded, ok := ascii.CutSuffixFold(trimmed, ".b32.i2p"); ok {
+		if len(encoded) != 52 || !ascii.IsASCII(encoded) {
+			return foundation.Hash{}, errWebUIInvalidRouterB32
+		}
 		decoded, err := base32.StdEncoding.WithPadding(base32.NoPadding).DecodeString(strings.ToUpper(encoded))
 		if err != nil || len(decoded) != foundation.HashLength {
 			return foundation.Hash{}, errWebUIInvalidRouterB32

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -110,7 +111,7 @@ const (
 func parseDescription(reader io.Reader) (deviceDescription, error) {
 	raw, err := bounds.ReadAll(reader, 1<<20, 0)
 	if err != nil {
-		if err == bounds.ErrLimitExceeded {
+		if errors.Is(err, bounds.ErrLimitExceeded) {
 			return deviceDescription{}, fmt.Errorf("upnp: device description exceeds 1 MiB")
 		}
 		return deviceDescription{}, fmt.Errorf("upnp: parse device description: %w", err)

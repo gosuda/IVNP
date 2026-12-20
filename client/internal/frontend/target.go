@@ -29,12 +29,12 @@ func targetAddress(host string, port uint16) (string, error) {
 		if len(label) != 52 {
 			return "", ErrI2PTarget
 		}
-		for _, char := range label {
-			targetAddressRejected := (char < 'a' || char > 'z')
-			if targetAddressRejected {
-				targetAddressRejected = (char < '2' || char > '7')
+		for i := range len(label) {
+			c := label[i]
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
 			}
-			if targetAddressRejected {
+			if !isLowerBase32Char(c) {
 				return "", ErrI2PTarget
 			}
 		}

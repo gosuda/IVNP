@@ -4977,8 +4977,10 @@ func parsePeerAddress(address string) (foundation.Hash, uint16, error) {
 
 func parseDestinationHost(host string) (foundation.Hash, error) {
 	var hash foundation.Hash
-	if before, ok := ascii.CutSuffixFold(host, ".b32.i2p"); ok {
-		encoded := before
+	if encoded, ok := ascii.CutSuffixFold(host, ".b32.i2p"); ok {
+		if len(encoded) != 52 || !ascii.IsASCII(encoded) {
+			return hash, ErrTunnelAddress
+		}
 		decoded, err := base32.StdEncoding.WithPadding(base32.NoPadding).DecodeString(strings.ToUpper(encoded))
 		if err != nil || len(decoded) != len(hash) {
 			return hash, ErrTunnelAddress

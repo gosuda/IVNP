@@ -33,6 +33,7 @@ import (
 	"gosuda.org/ivnp/dataplane"
 	"gosuda.org/ivnp/foundation"
 	"gosuda.org/ivnp/interfaces/destination"
+	"gosuda.org/ivnp/internal/ascii"
 	"gosuda.org/ivnp/internal/bounds"
 	"gosuda.org/ivnp/internal/ingress"
 	"gosuda.org/ivnp/internal/netaddr"
@@ -2095,7 +2096,7 @@ func ssu2Endpoint(transport state.ConfigurationTransport, network state.Configur
 }
 
 func loopbackEndpoint(endpoint state.ConfigurationEndpoint) bool {
-	if endpoint.Host == "localhost" {
+	if ascii.EqualFold(endpoint.Host, "localhost") {
 		return true
 	}
 	return netaddr.IsLoopbackHost(endpoint.Host)

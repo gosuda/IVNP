@@ -24,8 +24,17 @@ func TestASCIIRejectsUnicodeFolding(t *testing.T) {
 	if got := TrimSpace(nbsp + " host " + nbsp); got != nbsp+" host "+nbsp {
 		t.Fatalf("TrimSpace trimmed NBSP: got %q", got)
 	}
+	if got := TrimSpaceBytes([]byte(nbsp + " hi " + nbsp)); string(got) != nbsp+" hi "+nbsp {
+		t.Fatalf("TrimSpaceBytes trimmed NBSP: got %q", got)
+	}
 	if got := TrimSpaceBytes([]byte(" \t\r\nhi\f\v ")); string(got) != "hi" {
 		t.Fatalf("TrimSpaceBytes = %q, want %q", got, "hi")
+	}
+	if got := Lower(""); got != "" {
+		t.Fatalf("Lower empty = %q", got)
+	}
+	if got, ok := LowerStrict(""); !ok || got != "" {
+		t.Fatalf("LowerStrict empty = (%q, %t)", got, ok)
 	}
 	if got := Lower("AbC" + kelvin); got != "abc"+kelvin {
 		t.Fatalf("Lower altered non-ASCII byte: got %q", got)

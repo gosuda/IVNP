@@ -21,7 +21,9 @@ func TestASCIIZeroAlloc(t *testing.T) {
 
 	assertZero("IsASCII", func() { _ = IsASCII(sample) })
 	assertZero("IsASCIIBytes", func() { _ = IsASCIIBytes(raw) })
+	assertZero("IsSpace", func() { _ = IsSpace('\t') })
 	assertZero("TrimSpace", func() { _ = TrimSpace("  example.i2p\r\n") })
+	assertZero("TrimSpaceBytes", func() { _ = TrimSpaceBytes(raw) })
 	assertZero("EqualFold", func() { _ = EqualFold(upper, sample) })
 	assertZero("HasSuffixFold", func() { _ = HasSuffixFold(upper, ".b32.i2p") })
 	assertZero("CutSuffixFold", func() { _, _ = CutSuffixFold(upper, ".b32.i2p") })

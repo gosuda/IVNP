@@ -9,6 +9,7 @@ import (
 	"sync"
 
 	"gosuda.org/ivnp/internal/ascii"
+	"gosuda.org/ivnp/internal/netaddr"
 	"gosuda.org/ivnp/internal/parallelism"
 )
 
@@ -28,7 +29,9 @@ func subscriptionURL(raw string) (*url.URL, error) {
 	}
 	if ascii.EqualFold(u.Scheme, "http") {
 		host := u.Hostname()
-		if ascii.HasSuffixFold(host, ".i2p") || ascii.EqualFold(host, "localhost") || host == "127.0.0.1" || host == "::1" {
+		isI2PHost := ascii.IsASCII(host) && ascii.HasSuffixFold(host, ".i2p")
+		isLocalHost := ascii.EqualFold(host, "localhost") || netaddr.IsLoopbackHost(host)
+		if isI2PHost || isLocalHost {
 			return u, nil
 		}
 	}

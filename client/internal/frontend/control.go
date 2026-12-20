@@ -384,7 +384,7 @@ var (
 )
 
 func readImportRouterInfos(request *http.Request) ([][]byte, error) {
-	contentType := strings.ToLower(strings.TrimSpace(request.Header.Get("Content-Type")))
+	contentType := ascii.Lower(strings.TrimSpace(request.Header.Get("Content-Type")))
 	if strings.HasPrefix(contentType, "application/json") {
 		body, err := bounds.ReadAll(request.Body, maxControlImportJSONBytes, 0)
 		if errors.Is(err, bounds.ErrLimitExceeded) {
@@ -448,6 +448,9 @@ func decodeRouterInfoBase64(encoded string) ([]byte, error) {
 func parseRouterHashParam(raw string) (foundation.Hash, error) {
 	trimmed := strings.TrimSpace(raw)
 	if encoded, ok := ascii.CutSuffixFold(trimmed, ".b32.i2p"); ok {
+		if len(encoded) != 52 || !ascii.IsASCII(encoded) {
+			return foundation.Hash{}, errControlInvalidRouterB32
+		}
 		decoded, err := base32.StdEncoding.WithPadding(base32.NoPadding).DecodeString(strings.ToUpper(encoded))
 		if err != nil || len(decoded) != foundation.HashLength {
 			return foundation.Hash{}, errControlInvalidRouterB32

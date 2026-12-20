@@ -555,11 +555,7 @@ func compareVersion(a, b [2]int) int {
 func itoa16(value uint16) string { return strconv.FormatUint(uint64(value), 10) }
 
 func loopbackSocketAddress(address string) bool {
-	host, _, err := net.SplitHostPort(address)
-	if err != nil {
-		return false
-	}
-	return netaddr.IsLoopbackHost(host)
+	return netaddr.IsLoopbackRemote(address)
 }
 
 func (s *Server) Close() error {

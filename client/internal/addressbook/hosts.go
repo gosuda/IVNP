@@ -145,7 +145,7 @@ func hasInvalidSlowName(name string) bool {
 }
 
 func normalizeNameSlowInto(value string, dst *[maxNameLen]byte) (int, bool, error) {
-	trimmed := strings.TrimSpace(value)
+	trimmed := ascii.TrimSpace(value)
 	name, ok := ascii.LowerStrict(trimmed)
 	if !ok {
 		return 0, false, ErrName

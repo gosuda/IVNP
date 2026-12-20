@@ -516,7 +516,7 @@ func normalizeHTTPOutproxies(configured []string) ([]string, error) {
 }
 
 func normalizeProxyHost(host string) string {
-	return strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	return strings.TrimSuffix(ascii.Lower(ascii.TrimSpace(host)), ".")
 }
 
 func validI2PProxyName(host string) bool {
@@ -600,8 +600,13 @@ func scrubIdentifyingHeaders(request *http.Request) {
 }
 
 func sameHTTPOrigin(a, b *url.URL) bool {
+	hostA, okA := ascii.LowerStrict(strings.TrimSuffix(ascii.TrimSpace(a.Hostname()), "."))
+	hostB, okB := ascii.LowerStrict(strings.TrimSuffix(ascii.TrimSpace(b.Hostname()), "."))
+	if !okA || !okB {
+		return false
+	}
 	return ascii.EqualFold(a.Scheme, b.Scheme) &&
-		normalizeProxyHost(a.Hostname()) == normalizeProxyHost(b.Hostname()) &&
+		hostA == hostB &&
 		effectiveHTTPPort(a) == effectiveHTTPPort(b)
 }
 
