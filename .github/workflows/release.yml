@@ -73,7 +73,7 @@ jobs:
             echo "::endgroup::"
           done
 
-      - name: Run all 10 fuzz targets in parallel (30s each)
+      - name: Run all 15 fuzz targets in parallel (30s each)
         if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
         shell: bash
         run: |
@@ -86,11 +86,16 @@ jobs:
             "./foundation/internal/netdb:FuzzParseNetDB"
             "./state/internal/configuration:FuzzParseConfiguration"
             "./controlplane/internal/nat/upnp:FuzzParseSSDPResponse"
+            "./controlplane/internal/nat/natpmp:FuzzParseNATPMPResponse"
             "./controlplane/internal/tunnel:FuzzParseBuildRequest"
             "./dataplane/internal/transport/ssu2:FuzzParseSSU2Blocks"
+            "./dataplane/internal/transport/vquic:FuzzParseVQUICPacket"
             "./dataplane/internal/streaming:FuzzParseStreamingPacket"
             "./dataplane/internal/garlic:FuzzParseGarlic"
             "./dataplane/internal/datagram:FuzzParseDatagram"
+            "./client/internal/addressbook:FuzzParseHosts"
+            "./client/internal/sam:FuzzParseSAMCommand"
+            "./cmd/ivnp-reseed:FuzzInspectSU3Archive"
           )
           pids=()
           for entry in "${targets[@]}"; do

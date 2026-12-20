@@ -349,6 +349,9 @@ func isTimeout(err error) bool {
 }
 
 func validateResponse(response []byte, opcode byte) error {
+	if len(response) < 4 {
+		return fmt.Errorf("%w: received %d bytes", ErrMalformedResponse, len(response))
+	}
 	if response[0] != protocolVersion {
 		return fmt.Errorf("%w: version %d", ErrMalformedResponse, response[0])
 	}

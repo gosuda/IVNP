@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/ecdh"
 	"errors"
+	"sync/atomic"
 	"testing"
 
 	"gosuda.org/ivnp/dataplane"
@@ -239,36 +240,37 @@ func TestRotatorCountsPendingBuildsTowardTarget(t *testing.T) {
 }
 
 func TestRotatorExpiresPoolRuntimeAndPendingState(t *testing.T) {
-	now := uint64(100)
+	var now atomic.Uint64
+	now.Store(100)
 	sender := new(buildCaptureSender)
-	runtime := dataplane.TunnelNewRuntime(dataplane.TunnelRuntimeConfig{Sender: sender, Now: func() uint64 { return now }})
+	runtime := dataplane.TunnelNewRuntime(dataplane.TunnelRuntimeConfig{Sender: sender, Now: now.Load})
 	pool := NewPool(2)
-	if err := pool.Add(Entry{ID: 1, Direction: Outbound, Expires: now + 1}, now); err != nil {
+	if err := pool.Add(Entry{ID: 1, Direction: Outbound, Expires: now.Load() + 1}, now.Load()); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := runtime.RegisterOutbound(dataplane.TunnelOutboundCircuit{ID: 1, NextTunnelID: 2, ExpiresAt: now + 1}); err != nil {
+	if _, err := runtime.RegisterOutbound(dataplane.TunnelOutboundCircuit{ID: 1, NextTunnelID: 2, ExpiresAt: now.Load() + 1}); err != nil {
 		t.Fatal(err)
 	}
 	builder, err := NewBuildManager(BuildManagerConfig{
-		Runtime: runtime, Pool: pool, Sender: sender, ReplyKeys: newBuildReplyRegistry(), Now: func() uint64 { return now }, Random: new(buildCounterReader),
+		Runtime: runtime, Pool: pool, Sender: sender, ReplyKeys: newBuildReplyRegistry(), Now: now.Load, Random: new(buildCounterReader),
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = builder.StartOutbound(context.Background(), rotationBuild(t, 3, now+1)); err != nil {
+	if _, err = builder.StartOutbound(context.Background(), rotationBuild(t, 3, now.Load()+1)); err != nil {
 		t.Fatal(err)
 	}
-	now++
+	now.Add(1)
 	source := &rotationSource{err: errRotationSource}
-	rotator, err := NewRotator(RotatorConfig{Pool: pool, Runtime: runtime, Builder: builder, Source: source, Now: func() uint64 { return now }, Target: 1})
+	rotator, err := NewRotator(RotatorConfig{Pool: pool, Runtime: runtime, Builder: builder, Source: source, Now: now.Load, Target: 1})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if started, err := rotator.Maintain(context.Background()); err != errRotationSource || started != 0 {
 		t.Fatalf("maintain started=%d err=%v", started, err)
 	}
-	if pool.Count(Outbound, now) != 0 || builder.Pending() != 0 {
-		t.Fatalf("expired state retained pool=%d pending=%d", pool.Count(Outbound, now), builder.Pending())
+	if pool.Count(Outbound, now.Load()) != 0 || builder.Pending() != 0 {
+		t.Fatalf("expired state retained pool=%d pending=%d", pool.Count(Outbound, now.Load()), builder.Pending())
 	}
 	if err = runtime.SendBlock(context.Background(), 1, dataplane.TunnelBlock{Delivery: dataplane.TunnelDeliveryLocal, Last: true, Data: []byte{1}}); err != dataplane.TunnelErrCircuitNotFound {
 		t.Fatalf("expired runtime circuit error=%v, want %v", err, dataplane.TunnelErrCircuitNotFound)
