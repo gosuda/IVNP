@@ -1,6 +1,7 @@
 package upnp
 
 import (
+	"bytes"
 	"context"
 	"encoding/xml"
 	"fmt"
@@ -36,7 +37,8 @@ func (c *Client) Describe(ctx context.Context, location *url.URL) (Gateway, erro
 	if err != nil {
 		return Gateway{}, fmt.Errorf("upnp: create description request: %w", err)
 	}
-	response, err := c.httpClient().Do(request)
+	httpClient := c.sameOriginHTTPClient(location)
+	response, err := httpClient.Do(request)
 	if err != nil {
 		return Gateway{}, fmt.Errorf("upnp: fetch device description: %w", err)
 	}
@@ -48,7 +50,7 @@ func (c *Client) Describe(ctx context.Context, location *url.URL) (Gateway, erro
 		return Gateway{}, fmt.Errorf("upnp: device description returned HTTP %d", response.StatusCode)
 	}
 
-	description, err := parseDescription(io.LimitReader(response.Body, 1<<20))
+	description, err := parseDescription(response.Body)
 	if err != nil {
 		return Gateway{}, err
 	}
@@ -57,6 +59,9 @@ func (c *Client) Describe(ctx context.Context, location *url.URL) (Gateway, erro
 		baseURL, err := parseHTTPURL(description.URLBase)
 		if err != nil {
 			return Gateway{}, fmt.Errorf("upnp: invalid URLBase: %w", err)
+		}
+		if !sameOrigin(location, baseURL) {
+			return Gateway{}, fmt.Errorf("upnp: URLBase origin does not match description location")
 		}
 		base = baseURL
 	}
@@ -67,6 +72,9 @@ func (c *Client) Describe(ctx context.Context, location *url.URL) (Gateway, erro
 	control, err := resolveControlURL(base, service.ControlURL)
 	if err != nil {
 		return Gateway{}, err
+	}
+	if !sameOrigin(location, control) {
+		return Gateway{}, fmt.Errorf("upnp: control URL origin does not match description location")
 	}
 	return Gateway{Location: cloneURL(location), ControlURL: control, ServiceType: service.ServiceType}, nil
 }
@@ -91,9 +99,42 @@ type service struct {
 	ControlURL  string `xml:"controlURL"`
 }
 
+const (
+	maxDescriptionDepth    = 16
+	maxDescriptionElements = 4096
+)
+
 func parseDescription(reader io.Reader) (deviceDescription, error) {
+	raw, err := io.ReadAll(io.LimitReader(reader, (1<<20)+1))
+	if err != nil {
+		return deviceDescription{}, fmt.Errorf("upnp: parse device description: %w", err)
+	}
+	if len(raw) > 1<<20 {
+		return deviceDescription{}, fmt.Errorf("upnp: device description exceeds 1 MiB")
+	}
+	depthCheck := xml.NewDecoder(bytes.NewReader(raw))
+	depth, elements := 0, 0
+	for {
+		tok, tokErr := depthCheck.Token()
+		if tokErr == io.EOF {
+			break
+		}
+		if tokErr != nil {
+			return deviceDescription{}, fmt.Errorf("upnp: parse device description: %w", tokErr)
+		}
+		switch tok.(type) {
+		case xml.StartElement:
+			depth++
+			elements++
+			if depth > maxDescriptionDepth || elements > maxDescriptionElements {
+				return deviceDescription{}, fmt.Errorf("upnp: device description exceeds nesting or element limit")
+			}
+		case xml.EndElement:
+			depth--
+		}
+	}
 	var description deviceDescription
-	decoder := xml.NewDecoder(reader)
+	decoder := xml.NewDecoder(bytes.NewReader(raw))
 	if err := decoder.Decode(&description); err != nil {
 		return deviceDescription{}, fmt.Errorf("upnp: parse device description: %w", err)
 	}
@@ -185,4 +226,51 @@ func (c *Client) httpClient() *http.Client {
 		return c.HTTPClient
 	}
 	return http.DefaultClient
+}
+
+func (c *Client) sameOriginHTTPClient(origin *url.URL) *http.Client {
+	base := c.httpClient()
+	client := *base
+	prevCheckRedirect := base.CheckRedirect
+	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 10 {
+			return fmt.Errorf("upnp: stopped after 10 redirects")
+		}
+		if _, err := parseHTTPURL(req.URL.String()); err != nil {
+			return fmt.Errorf("upnp: invalid redirect target: %w", err)
+		}
+		if !sameOrigin(origin, req.URL) {
+			return fmt.Errorf("upnp: cross-origin redirect rejected")
+		}
+		if prevCheckRedirect != nil {
+			return prevCheckRedirect(req, via)
+		}
+		return nil
+	}
+	return &client
+}
+
+func sameOrigin(a, b *url.URL) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	schemeA := strings.ToLower(a.Scheme)
+	schemeB := strings.ToLower(b.Scheme)
+	if schemeA != schemeB {
+		return false
+	}
+	if !strings.EqualFold(a.Hostname(), b.Hostname()) {
+		return false
+	}
+	return effectivePort(schemeA, a.Port()) == effectivePort(schemeB, b.Port())
+}
+
+func effectivePort(scheme, port string) string {
+	if port != "" {
+		return port
+	}
+	if scheme == "https" {
+		return "443"
+	}
+	return "80"
 }

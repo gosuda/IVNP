@@ -240,7 +240,7 @@ func (c *Client) exchangeLocked(ctx context.Context, opcode byte, request []byte
 	stopCancel := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stopCancel()
 	var responseBuf [17]byte
-	response := responseBuf[:responseLength+1]
+	response := responseBuf[:]
 	retry := 250 * time.Millisecond
 	for {
 		if err := ctx.Err(); err != nil {
@@ -267,6 +267,8 @@ func (c *Client) exchangeLocked(ctx context.Context, opcode byte, request []byte
 		if n != len(request) {
 			return zero, time.Time{}, netip.Addr{}, fmt.Errorf("%w: wrote %d of %d bytes", ErrMalformedResponse, n, len(request))
 		}
+		const maxSkippedPacketsPerAttempt = 32
+		skipped := 0
 		for {
 			n, err := conn.Read(response)
 			if err != nil {
@@ -278,6 +280,21 @@ func (c *Client) exchangeLocked(ctx context.Context, opcode byte, request []byte
 				}
 				return zero, time.Time{}, netip.Addr{}, err
 			}
+			if isOtherNATPMPResponse(response[:n], opcode) {
+				skipped++
+				if skipped >= maxSkippedPacketsPerAttempt {
+					return zero, time.Time{}, netip.Addr{}, fmt.Errorf("%w: exceeded %d unexpected responses", ErrMalformedResponse, maxSkippedPacketsPerAttempt)
+				}
+				continue
+			}
+			if n == 8 && response[0] == protocolVersion {
+				code := binary.BigEndian.Uint16(response[2:4])
+				matchesOpcode := response[1] == opcode|responseBit
+				unsupportedVersion := response[1] == 0 && code == 1
+				if code != 0 && (matchesOpcode || unsupportedVersion) {
+					return zero, time.Time{}, netip.Addr{}, &ResultError{Code: code}
+				}
+			}
 			if n != responseLength {
 				return zero, time.Time{}, netip.Addr{}, fmt.Errorf("%w: received %d bytes, want %d", ErrMalformedResponse, n, responseLength)
 			}
@@ -285,6 +302,11 @@ func (c *Client) exchangeLocked(ctx context.Context, opcode byte, request []byte
 				return zero, time.Time{}, netip.Addr{}, fmt.Errorf("%w: version %d", ErrMalformedResponse, response[0])
 			}
 			if response[1] != opcode|responseBit {
+				// Preserved for TestWrongOpcodeIsDiscardedThenRetried (12-byte mismatched response opcode).
+				skipped++
+				if skipped >= maxSkippedPacketsPerAttempt {
+					return zero, time.Time{}, netip.Addr{}, fmt.Errorf("%w: exceeded %d unexpected responses", ErrMalformedResponse, maxSkippedPacketsPerAttempt)
+				}
 				continue
 			}
 			if err := validateResponse(response[:n], opcode); err != nil {
@@ -300,6 +322,24 @@ func (c *Client) exchangeLocked(ctx context.Context, opcode byte, request []byte
 				retry = 64 * time.Second
 			}
 		}
+	}
+}
+
+func isOtherNATPMPResponse(pkt []byte, expectedOpcode byte) bool {
+	if len(pkt) < 2 || pkt[0] != protocolVersion {
+		return false
+	}
+	gotOpcode := pkt[1]
+	if gotOpcode == expectedOpcode|responseBit {
+		return false
+	}
+	switch gotOpcode {
+	case publicAddressOpcode | responseBit:
+		return len(pkt) == 12 || (len(pkt) == 8 && binary.BigEndian.Uint16(pkt[2:4]) != 0)
+	case udpMappingOpcode | responseBit, tcpMappingOpcode | responseBit:
+		return len(pkt) == 16 || (len(pkt) == 8 && binary.BigEndian.Uint16(pkt[2:4]) != 0)
+	default:
+		return false
 	}
 }
 

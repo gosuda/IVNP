@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
@@ -160,7 +161,7 @@ func (c *Client) DiscoverWithConn(ctx context.Context, conn net.PacketConn, dest
 		if err := conn.SetReadDeadline(deadline); err != nil {
 			return nil, fmt.Errorf("upnp: set SSDP read deadline: %w", err)
 		}
-		n, _, err := conn.ReadFrom(buffer)
+		n, remoteAddr, err := conn.ReadFrom(buffer)
 		if err != nil {
 			if timeout, ok := err.(net.Error); ok && timeout.Timeout() {
 				continue
@@ -170,6 +171,9 @@ func (c *Client) DiscoverWithConn(ctx context.Context, conn net.PacketConn, dest
 		response, err := ParseSSDPResponse(buffer[:n])
 		if err != nil {
 			continue // SSDP is multicast; unrelated datagrams are expected.
+		}
+		if !locationMatchesSender(response.Location, remoteAddr) {
+			continue
 		}
 		key := response.USN + "\x00" + response.Location.String()
 		if _, duplicate := seen[key]; duplicate {
@@ -222,5 +226,53 @@ func parseHTTPURL(raw string) (*url.URL, error) {
 	if parsed.User != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") {
 		return nil, errInvalidHTTPURL
 	}
+	hostname := parsed.Hostname()
+	if hostname == "" {
+		return nil, errInvalidHTTPURL
+	}
+	for i := range len(hostname) {
+		if hostname[i] >= 0x80 {
+			return nil, errInvalidHTTPURL
+		}
+	}
+	if strings.HasSuffix(parsed.Host, ":") {
+		return nil, errInvalidHTTPURL
+	}
+	if portText := parsed.Port(); portText != "" {
+		if portText[0] == '0' {
+			return nil, errInvalidHTTPURL
+		}
+		port, err := strconv.ParseUint(portText, 10, 16)
+		if err != nil || port == 0 {
+			return nil, errInvalidHTTPURL
+		}
+	}
 	return parsed, nil
+}
+
+func locationMatchesSender(location *url.URL, remote net.Addr) bool {
+	if location == nil || remote == nil {
+		return false
+	}
+	locIP, err := netip.ParseAddr(location.Hostname())
+	if err != nil || locIP.Zone() != "" {
+		return false
+	}
+	var senderIP netip.Addr
+	switch addr := remote.(type) {
+	case *net.UDPAddr:
+		if addr != nil {
+			if ip, ok := netip.AddrFromSlice(addr.IP); ok {
+				senderIP = ip
+			}
+		}
+	default:
+		if ap, parseErr := netip.ParseAddrPort(remote.String()); parseErr == nil {
+			senderIP = ap.Addr()
+		}
+	}
+	if !senderIP.IsValid() {
+		return false
+	}
+	return locIP.Unmap() == senderIP.Unmap()
 }

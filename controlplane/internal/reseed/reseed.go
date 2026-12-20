@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"math/bits"
 	"math/rand/v2"
 	"net/http"
@@ -547,6 +548,7 @@ func ingressSubnetsInto(info foundation.NetworkDatabaseRouterInfo, dst []ingress
 		if !ok {
 			continue
 		}
+		ip = ip.Unmap()
 		var subnet ingressSubnet
 		if ip.Is4() {
 			octets := ip.As4()
@@ -637,9 +639,9 @@ func addressIsDialableTransport(address foundation.NetworkDatabaseRouterAddress,
 		}
 		switch string(key) {
 		case "host":
-			host = true
+			host = len(value) != 0
 		case "port":
-			port = true
+			port = len(value) != 0
 		case "pk":
 			pk = len(value) != 0
 		case "v":
@@ -831,7 +833,10 @@ func orderByLocalBuckets(slots map[foundation.Hash]*dedupSlot, local foundation.
 		published[pos] = info.Published
 	}
 
-	picks := max(1, pickLimit) * 4 // order a margin past the quota for rejections
+	picks := maxBucketLen
+	if limit := max(1, pickLimit); limit <= maxBucketLen/4 {
+		picks = limit * 4
+	}
 	var maxLZ []uint8
 	if maxBucketLen > 1 && picks > 1 {
 		maxLZ = make([]uint8, maxBucketLen)
@@ -1181,6 +1186,9 @@ func (c Client) ingestCandidates(slots map[foundation.Hash]*dedupSlot, database 
 // bucket limit split evenly across the distinct sources that supplied
 // candidates, rounded up. A single source keeps the whole bucket.
 func sourceShare(slots map[foundation.Hash]*dedupSlot, bucketLimit int) int {
+	if bucketLimit <= 0 {
+		return 0
+	}
 	sources := make(map[int]struct{})
 	for _, slot := range slots {
 		for _, candidate := range slot.candidates {
@@ -1190,7 +1198,12 @@ func sourceShare(slots map[foundation.Hash]*dedupSlot, bucketLimit int) int {
 	if len(sources) < 2 {
 		return bucketLimit
 	}
-	return (bucketLimit + len(sources) - 1) / len(sources)
+	n := len(sources)
+	quotient, remainder := bucketLimit/n, bucketLimit%n
+	if remainder > 0 {
+		quotient++
+	}
+	return quotient
 }
 
 // insertAnchor keeps the anchors closest to the local hash, sorted
@@ -1461,11 +1474,23 @@ func (c Client) FetchAny(ctx context.Context, endpoints []string, database *cont
 	return ReseedResult{}, joinedFailures(false)
 }
 
+const maxReadAllInitCap int64 = 1 << 20
+
 func readAllBounded(r io.Reader, contentLength, maxBytes int64) ([]byte, error) {
-	limit := maxBytes + 1
-	initCap := int64(4096)
+	if maxBytes < 0 {
+		maxBytes = 0
+	}
+	limit := int64(math.MaxInt64)
+	if maxBytes < math.MaxInt64 {
+		limit = maxBytes + 1
+	}
+	initCap := min(int64(4096), limit)
 	if contentLength > 0 {
-		initCap = min(contentLength+1, limit)
+		hint := int64(math.MaxInt64)
+		if contentLength < math.MaxInt64 {
+			hint = contentLength + 1
+		}
+		initCap = min(hint, limit, maxReadAllInitCap)
 	}
 	buf := make([]byte, 0, initCap)
 	for {
@@ -1473,7 +1498,14 @@ func readAllBounded(r io.Reader, contentLength, maxBytes int64) ([]byte, error) 
 			if int64(len(buf)) >= limit {
 				return buf, nil
 			}
-			nextCap := min(int64(cap(buf))*2, limit)
+			var nextCap int64
+			if cap(buf) == 0 {
+				nextCap = min(int64(512), limit)
+			} else if int64(cap(buf)) > limit/2 {
+				nextCap = limit
+			} else {
+				nextCap = int64(cap(buf)) * 2
+			}
 			grown := make([]byte, len(buf), nextCap)
 			copy(grown, buf)
 			buf = grown

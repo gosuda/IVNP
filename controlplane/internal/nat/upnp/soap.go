@@ -95,6 +95,9 @@ func DeletePortMapping(ctx context.Context, gateway Gateway, remoteHost string, 
 
 // ExternalAddress returns the public IPv4 address reported by gateway.
 func (c *Client) ExternalAddress(ctx context.Context, gateway Gateway) (netip.Addr, error) {
+	if err := validateGateway(gateway); err != nil {
+		return netip.Addr{}, err
+	}
 	var text string
 	err := c.callResponse(ctx, gateway, "GetExternalIPAddress", nil, func(reader io.Reader) error {
 		var parseErr error
@@ -138,7 +141,7 @@ func (c *Client) callResponse(ctx context.Context, gateway Gateway, action strin
 	}
 	request.Header.Set("Content-Type", "text/xml; charset=\"utf-8\"")
 	request.Header.Set("SOAPAction", "\""+gateway.ServiceType+"#"+action+"\"")
-	response, err := c.httpClient().Do(request)
+	response, err := c.sameOriginHTTPClient(gateway.ControlURL).Do(request)
 	if err != nil {
 		return fmt.Errorf("upnp: %s request: %w", action, err)
 	}
@@ -201,6 +204,14 @@ func validateGateway(gateway Gateway) error {
 	}
 	if _, err := parseHTTPURL(gateway.ControlURL.String()); err != nil {
 		return fmt.Errorf("upnp: invalid gateway control URL: %w", err)
+	}
+	if gateway.Location != nil {
+		if _, err := parseHTTPURL(gateway.Location.String()); err != nil {
+			return fmt.Errorf("upnp: invalid gateway location: %w", err)
+		}
+		if !sameOrigin(gateway.Location, gateway.ControlURL) {
+			return fmt.Errorf("upnp: control URL origin does not match gateway location")
+		}
 	}
 	return nil
 }
@@ -347,7 +358,7 @@ func parseSOAPStringResponse(reader io.Reader, serviceType, action, field string
 	if parseSOAPStringResponseRejected {
 		return "", fmt.Errorf("upnp: invalid SOAP response: expected %s", field)
 	}
-	value, err := readSOAPElementText(decoder, valueStart)
+	value, err := readSOAPScalarText(decoder, valueStart)
 	if err != nil {
 		return "", fmt.Errorf("upnp: invalid SOAP response: %w", err)
 	}
@@ -430,6 +441,34 @@ func requireEmptyElement(decoder *xml.Decoder, start xml.StartElement) error {
 	return nil
 }
 
+func readSOAPScalarText(decoder *xml.Decoder, start xml.StartElement) (string, error) {
+	var text strings.Builder
+	for {
+		token, err := decoder.Token()
+		if err != nil {
+			return "", err
+		}
+		switch value := token.(type) {
+		case xml.StartElement:
+			return "", fmt.Errorf("unexpected nested element <%s>", value.Name.Local)
+		case xml.EndElement:
+			if value.Name != start.Name {
+				return "", errMalformedSOAPBody
+			}
+			return strings.TrimSpace(text.String()), nil
+		case xml.CharData:
+			text.Write([]byte(value))
+		case xml.Comment, xml.Directive, xml.ProcInst:
+			continue
+		}
+	}
+}
+
+const (
+	maxSOAPDepth            = 16
+	maxSOAPElementTextBytes = 512
+)
+
 func readSOAPElementText(decoder *xml.Decoder, start xml.StartElement) (string, error) {
 	var text strings.Builder
 	depth := 1
@@ -441,13 +480,25 @@ func readSOAPElementText(decoder *xml.Decoder, start xml.StartElement) (string, 
 		switch value := token.(type) {
 		case xml.StartElement:
 			depth++
+			if depth > maxSOAPDepth {
+				return "", errMalformedSOAPFault
+			}
 		case xml.EndElement:
 			depth--
 			if depth == 0 && value.Name != start.Name {
 				return "", errMalformedSOAPFault
 			}
 		case xml.CharData:
-			text.Write([]byte(value))
+			for _, b := range value {
+				if text.Len() >= maxSOAPElementTextBytes {
+					break
+				}
+				if b < 0x20 || b == 0x7f {
+					text.WriteByte(' ')
+				} else {
+					text.WriteByte(b)
+				}
+			}
 		}
 	}
 	return strings.TrimSpace(text.String()), nil
