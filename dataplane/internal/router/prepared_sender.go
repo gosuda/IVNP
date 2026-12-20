@@ -351,7 +351,7 @@ func (s *PreparedRouteSender) encryptAndFrameRatchetDelivery(
 		if !ok {
 			return nil, nil, 0, foundation.I2NPErrPayloadTooLarge
 		}
-		defer plainLease.ReleaseSensitive()
+		defer plainLease.ReleaseSensitiveBytes(len(plainBuf))
 
 		ratchetPayload, writeErr := s.writeRatchetPayloadTo(plainBuf[dateTimeLen:], delivery, expires, bundleRaw)
 		if writeErr != nil {
@@ -409,7 +409,7 @@ func (s *PreparedRouteSender) encryptAndFrameRatchetDelivery(
 	if !ok {
 		return nil, nil, 0, foundation.I2NPErrPayloadTooLarge
 	}
-	defer ratchetLease.ReleaseSensitive()
+	defer ratchetLease.ReleaseSensitiveBytes(len(ratchetBuf))
 
 	ratchetPayload, err := s.writeRatchetPayloadTo(ratchetBuf, delivery, expires, bundleRaw)
 	if err != nil {
@@ -420,7 +420,7 @@ func (s *PreparedRouteSender) encryptAndFrameRatchetDelivery(
 	if !ok {
 		return nil, nil, 0, foundation.I2NPErrPayloadTooLarge
 	}
-	defer plainLease.ReleaseSensitive()
+	defer plainLease.ReleaseSensitiveBytes(len(plainBuf))
 
 	frameLease, frameBuf, ok := acquirePlainLease(headroom + dstLen)
 	if !ok {
@@ -457,7 +457,7 @@ func (s *PreparedRouteSender) encryptAndFrameRatchetDelivery(
 					frameLease.ReleaseSensitive()
 					return nil, nil, 0, foundation.I2NPErrPayloadTooLarge
 				}
-				defer lsPrefixLease.ReleaseSensitive()
+				defer lsPrefixLease.ReleaseSensitiveBytes(len(lsPrefixBuf))
 				newSessionPrefix, err = appendRatchetGarlicClove(lsPrefixBuf, dataplanegarlic.Delivery{Type: dataplanegarlic.DeliveryLocal}, foundation.I2NPMessage{
 					Header:  foundation.I2NPHeader{Type: foundation.I2NPDatabaseStore, ID: storeID, Expiration: expires},
 					Payload: lsRaw,

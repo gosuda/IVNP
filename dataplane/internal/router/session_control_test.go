@@ -111,17 +111,24 @@ func testNTCP2ControlCancellation(t *testing.T, name string) {
 				<-bulkDone
 			}
 		}()
-		if name == "queued writer" {
-			bulkDone = make(chan error, 1)
-			go func() { bulkDone <- manager.Send(t.Context(), peer, managerHotPathMessage()) }()
-			<-conn.entered
-		}
-		go func() { controlDone <- sender.Send(ctx, managerHotPathMessage()) }()
 		if name == "blocked socket" {
+			var frame [ntcp2.FrameLengthLen + 16 + ntcp2.FrameTagLen]byte
+			go func() { controlDone <- session.WriteInPlaceContext(ctx, frame[:], 16) }()
 			<-conn.entered
 			manager.mu.Lock()
 			manager.sessions[peer] = replacement
 			manager.mu.Unlock()
+		} else {
+			bulkDone = make(chan error, 1)
+			go func() { bulkDone <- manager.Send(t.Context(), peer, managerHotPathMessage()) }()
+			<-conn.entered
+			// Fill the async writeQueue so the control Send parks on notFull.
+			for range 32 {
+				if err := manager.Send(t.Context(), peer, managerHotPathMessage()); err != nil {
+					t.Fatalf("fill writeQueue: %v", err)
+				}
+			}
+			go func() { controlDone <- sender.Send(ctx, managerHotPathMessage()) }()
 		}
 		synctest.Wait()
 		cancel()

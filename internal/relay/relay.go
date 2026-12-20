@@ -9,7 +9,7 @@ import (
 	"sync"
 )
 
-const bufferSize = 16 << 10
+const bufferSize = 64 << 10
 
 type buffer [bufferSize]byte
 

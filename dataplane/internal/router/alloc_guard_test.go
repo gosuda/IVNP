@@ -20,6 +20,7 @@ import (
 	dataplanevtls "gosuda.org/ivnp/dataplane/internal/transport/vtls"
 	dataplanetunnel "gosuda.org/ivnp/dataplane/internal/tunnel"
 	"gosuda.org/ivnp/foundation"
+	"gosuda.org/ivnp/internal/pool"
 )
 
 func TestRouterHotPathZeroAllocGuard(t *testing.T) {
@@ -184,7 +185,40 @@ func TestRouterHotPathZeroAllocGuard(t *testing.T) {
 		session := dataplanentcp2.NewSession(&managerHotPathStreamConn{}, direction, nil)
 		t.Cleanup(func() { _ = session.Close() })
 
-		if err := writeNTCP2I2NP(session, message); err != nil {
+		// Deterministically prime slab1088 (>= writeQueueCap) and slab32768
+		// (2 leases for writeLoop's 32 KiB burst buffer) before AllocsPerRun
+		// forces GOMAXPROCS(1), then flush with a synchronous WriteInPlace.
+		const wireLen = dataplanentcp2.FrameLengthLen + dataplanentcp2.BlockHeaderLen + foundation.I2NPTransportHeaderLen + 1024 + dataplanentcp2.FrameTagLen
+		primedSmall := make([]*pool.Lease, 64)
+		for i := range primedSmall {
+			l, ok := pool.AcquireLease(wireLen)
+			if !ok {
+				t.Fatal("failed to prime slab1088")
+			}
+			primedSmall[i] = l
+		}
+		for _, l := range primedSmall {
+			l.Release()
+		}
+		primedBatch := make([]*pool.Lease, 2)
+		for i := range primedBatch {
+			l, ok := pool.AcquireLease(32 << 10)
+			if !ok {
+				t.Fatal("failed to prime slab32768")
+			}
+			primedBatch[i] = l
+		}
+		for _, l := range primedBatch {
+			l.Release()
+		}
+		for range 64 {
+			if err := writeNTCP2I2NP(session, message); err != nil {
+				t.Fatal(err)
+			}
+		}
+		var flushBuf [dataplanentcp2.FrameLengthLen + 3 + dataplanentcp2.FrameTagLen]byte
+		flushBuf[dataplanentcp2.FrameLengthLen] = dataplanentcp2.BlockPadding
+		if err := session.WriteInPlace(flushBuf[:], 3); err != nil {
 			t.Fatal(err)
 		}
 		allocs := testing.AllocsPerRun(100, func() {

@@ -929,15 +929,16 @@ func TestVTLSReadFramesConcurrentReadFrameAndCloseWipesRawBuf(t *testing.T) {
 	}()
 
 	<-entered
-	ft, gotSecond, err := srv.ReadFrame()
-	if err != nil || ft != FrameI2NP || !bytes.Equal(gotSecond, secondPayload) {
-		t.Fatalf("concurrent ReadFrame = ft=%d len=%d err=%v", ft, len(gotSecond), err)
+	// Concurrent ReadFrame and ReadFrames must be rejected without touching
+	// rawBuf while a ReadFrames callback borrows its slice.
+	if _, _, err := srv.ReadFrame(); !errors.Is(err, ErrFrame) {
+		t.Fatalf("concurrent ReadFrame err = %v, want ErrFrame", err)
 	}
-	if err := <-writeErrCh; err != nil {
-		t.Fatalf("client writes: %v", err)
+	if err := srv.ReadFrames(func(uint8, []byte) error { return nil }); !errors.Is(err, ErrFrame) {
+		t.Fatalf("concurrent ReadFrames err = %v, want ErrFrame", err)
 	}
 
-	// Close wipes srv.rawBuf while the ReadFrames callback still inspects payload.
+	// Close defers wiping srv.rawBuf via wipePending while the callback is active.
 	if err := srv.Close(); err != nil {
 		t.Fatalf("srv.Close: %v", err)
 	}
@@ -945,6 +946,7 @@ func TestVTLSReadFramesConcurrentReadFrameAndCloseWipesRawBuf(t *testing.T) {
 	if err := <-readFramesDone; !errors.Is(err, stopErr) {
 		t.Fatalf("ReadFrames err = %v, want %v", err, stopErr)
 	}
+	_ = <-writeErrCh
 
 	srv.readMu.Lock()
 	for i, b := range srv.rawBuf {

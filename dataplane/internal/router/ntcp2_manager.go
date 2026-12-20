@@ -567,7 +567,7 @@ func (m *NTCP2Manager) DropSession(peer foundation.Hash) bool {
 	if conn := session.Conn(); conn != nil {
 		_ = conn.SetWriteDeadline(deadline)
 		var term = [dataplanentcp2.BlockHeaderLen + 9]byte{dataplanentcp2.BlockTermination, 0, 9}
-		_ = session.Write(term[:])
+		_ = session.CloseWrites(term[:])
 	}
 	_ = session.Close()
 	return true
@@ -1691,11 +1691,9 @@ func writeNTCP2I2NPContext(ctx context.Context, session *dataplanentcp2.Session,
 		return foundation.I2NPErrPayloadTooLarge
 	}
 	defer func() {
-		if err != nil {
+		if lease != nil {
 			lease.ReleaseSensitive()
-			return
 		}
-		lease.Release()
 	}()
 	buf, ok := lease.Bytes(wireLen)
 	if !ok {
@@ -1707,10 +1705,9 @@ func writeNTCP2I2NPContext(ctx context.Context, session *dataplanentcp2.Session,
 	if err = marshalNTCP2I2NPTo(plaintext[dataplanentcp2.BlockHeaderLen:], message); err != nil {
 		return err
 	}
-	if ctx == nil || ctx.Done() == nil {
-		return session.WriteInPlace(buf, plaintextLen)
-	}
-	return session.WriteInPlaceContext(ctx, buf, plaintextLen)
+	transferred := lease
+	lease = nil
+	return session.WriteInPlaceLeaseContext(ctx, transferred, plaintextLen)
 }
 
 func writeAll(conn net.Conn, data []byte) error {

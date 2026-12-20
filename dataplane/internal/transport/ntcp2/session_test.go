@@ -297,10 +297,9 @@ func TestSessionCloseWritesSealsWritesAndPreservesReadHalf(t *testing.T) {
 			_ = server.Close()
 		})
 
-		// First exercise the writeSem contention window: WriteInPlaceContext passes
-		// the pre-semaphore check, parks on writeSem, and must observe writeClosedFlag
-		// immediately upon acquiring writeSem without spawning writeLoop.
-		client.writeSem <- struct{}{}
+		// First exercise the writeQueue contention window: fill the ring so
+		// WriteInPlaceContext parks on notFull, then verify CloseWrites seals
+		// writes, transmits term strictly last, and wakes queued writers.
 		queuedCtx, cancelQueued := context.WithCancel(t.Context())
 		defer cancelQueued()
 		queuedFrame := make([]byte, FrameLengthLen+8+FrameTagLen)
@@ -317,12 +316,6 @@ func TestSessionCloseWritesSealsWritesAndPreservesReadHalf(t *testing.T) {
 		}()
 		synctest.Wait()
 
-		// Release writeSem so one of the waiters runs; if CloseWrites wins first it
-		// blocks in net.Pipe Write while writeClosedFlag is set. To test the exact
-		// post-writeSem check deterministically without scheduler dependence, test
-		// CloseWrites on the primary session and post-writeSem re-check on a second
-		// session below.
-		<-client.writeSem
 		// Drain whichever frames arrive on server until we observe term.
 		gotTermCh := make(chan []byte, 1)
 		go func() {
@@ -362,7 +355,7 @@ func TestSessionCloseWritesSealsWritesAndPreservesReadHalf(t *testing.T) {
 		}
 
 		// CloseWrites on an already-closed session must return net.ErrClosed and must
-		// NOT flip writeClosedFlag (so subsequent Write still returns net.ErrClosed).
+		// NOT flip writeClosedFlag to report ErrWriteClosed instead of net.ErrClosed.
 		sendClosed, err := NewDirection(key, sipKey, sipIV)
 		if err != nil {
 			t.Fatal(err)
@@ -395,28 +388,24 @@ func TestSessionCloseWritesSealsWritesAndPreservesReadHalf(t *testing.T) {
 			t.Fatalf("server.Write after client CloseWrites: %v", err)
 		}
 
-		// Deterministic post-writeSem writeClosedFlag re-check: parked caller sees
-		// ErrWriteClosed immediately after acquiring writeSem without spawning writeLoop.
+		// Deterministic writeClosedFlag check: caller sees ErrWriteClosed immediately
+		// without spawning writeLoop.
 		send2, err := NewDirection(key, sipKey, sipIV)
 		if err != nil {
 			t.Fatal(err)
 		}
 		sess2 := NewSession(discardNetConn{}, send2, nil)
 		t.Cleanup(func() { _ = sess2.Close() })
-		sess2.writeSem <- struct{}{}
-		waiterDone := make(chan error, 1)
-		go func() {
-			waiterDone <- sess2.WriteInPlaceContext(queuedCtx, make([]byte, FrameLengthLen+8+FrameTagLen), 8)
-		}()
-		synctest.Wait()
+		sess2.writeQueue.mu.Lock()
+		sess2.writeQueue.writeClosed = true
+		sess2.writeQueue.mu.Unlock()
 		sess2.writeClosedFlag.Store(true)
-		<-sess2.writeSem
-		if err := <-waiterDone; !errors.Is(err, ErrWriteClosed) {
-			t.Fatalf("post-writeSem WriteInPlaceContext = %v, want ErrWriteClosed", err)
+		if err := sess2.WriteInPlaceContext(queuedCtx, make([]byte, FrameLengthLen+8+FrameTagLen), 8); !errors.Is(err, ErrWriteClosed) {
+			t.Fatalf("post-writeClosed WriteInPlaceContext = %v, want ErrWriteClosed", err)
 		}
-		sess2.writeLoopMu.Lock()
-		loopStarted := sess2.writeLoopDone != nil
-		sess2.writeLoopMu.Unlock()
+		sess2.writeQueue.mu.Lock()
+		loopStarted := sess2.writeQueue.writeLoopDone != nil
+		sess2.writeQueue.mu.Unlock()
 		if loopStarted {
 			t.Fatal("WriteInPlaceContext spawned writeLoop after writeClosedFlag was set")
 		}

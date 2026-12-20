@@ -305,17 +305,22 @@ func TestNTCP2SendRetiresBrokenSessionOnWriteError(t *testing.T) {
 			t.Fatalf("session evicted on pre-write oversized payload: %v", err)
 		}
 
-		// Real transport write error must retire and close the session immediately.
+		// Real transport write error closes fakeConn asynchronously inside writeLoop
+		// failLoop; subsequent Send observes writeErr and retires the session immediately.
+		if err := sender.Send(t.Context(), managerHotPathMessage()); err != nil && !errors.Is(err, writeErr) {
+			t.Fatalf("initial broken write enqueue = %v, want nil or %v", err, writeErr)
+		}
+		synctest.Wait()
+		select {
+		case <-fakeConn.closed:
+		default:
+			t.Fatal("underlying NTCP2 conn was not closed after write failure")
+		}
 		if err := sender.Send(t.Context(), managerHotPathMessage()); !errors.Is(err, writeErr) {
 			t.Fatalf("broken write send = %v, want %v", err, writeErr)
 		}
 		if _, err := ntcp.PreparedSession(peer); !errors.Is(err, ErrSessionUnavailable) {
 			t.Fatalf("PreparedSession after write failure = %v, want ErrSessionUnavailable", err)
-		}
-		select {
-		case <-fakeConn.closed:
-		default:
-			t.Fatal("underlying NTCP2 conn was not closed after write failure")
 		}
 		if got := metrics.Snapshot().Transport.Disconnections; got != 1 {
 			t.Fatalf("transport disconnections = %d, want 1", got)
@@ -326,8 +331,8 @@ func TestNTCP2SendRetiresBrokenSessionOnWriteError(t *testing.T) {
 			t.Fatalf("transport disconnections after duplicate retire = %d, want 1", got)
 		}
 
-		// In-flight write cancellation closes the NTCP2 session to protect nonce sync
-		// and must immediately evict it from NTCP2Manager.sessions.
+		// Synchronous in-flight WriteInPlaceContext cancellation closes the NTCP2 session
+		// to protect nonce sync, and subsequent sender.Send observes net.ErrClosed and evicts it.
 		sendDir2, err := dataplanentcp2.NewDirection(key[:], key[:16], sipIV[:])
 		if err != nil {
 			t.Fatal(err)
@@ -355,16 +360,20 @@ func TestNTCP2SendRetiresBrokenSessionOnWriteError(t *testing.T) {
 		}
 		inFlightCtx, cancelInFlight := context.WithCancel(t.Context())
 		sendDone := make(chan error, 1)
+		var syncFrame [dataplanentcp2.FrameLengthLen + 16 + dataplanentcp2.FrameTagLen]byte
 		go func() {
-			sendDone <- sender2.Send(inFlightCtx, managerHotPathMessage())
+			sendDone <- session2.WriteInPlaceContext(inFlightCtx, syncFrame[:], 16)
 		}()
 		<-writeEntered
 		cancelInFlight()
 		if err := <-sendDone; !errors.Is(err, context.Canceled) {
-			t.Fatalf("in-flight cancel send = %v, want context.Canceled", err)
+			t.Fatalf("in-flight cancel WriteInPlaceContext = %v, want context.Canceled", err)
 		}
 		if !session2.Closed() {
 			t.Fatal("session2 not marked closed after in-flight cancel")
+		}
+		if err := sender2.Send(t.Context(), managerHotPathMessage()); !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("post-cancel sender2.Send = %v, want net.ErrClosed", err)
 		}
 		if _, err := ntcp.PreparedSession(peer2); !errors.Is(err, ErrSessionUnavailable) {
 			t.Fatalf("PreparedSession(peer2) after in-flight cancel = %v, want ErrSessionUnavailable", err)
@@ -956,15 +965,18 @@ func TestNTCP2SessionSenderCloseWritesAndErrorTranslation(t *testing.T) {
 
 		firstWriteDone := make(chan error, 1)
 		go func() {
-			firstWriteDone <- clientSess2.Write([]byte("hold-writesem"))
+			firstWriteDone <- clientSess2.Write([]byte("hold-writeloop"))
 		}()
 		synctest.Wait()
 
-		close2Done := make(chan error, 1)
-		go func() {
-			close2Done <- clientSess2.CloseWrites(term[:])
-		}()
-		synctest.Wait()
+		// Fill the async writeQueue so racedSendDone passes sender2's pre-check
+		// while clientSess2 is still installed and parks on notFull until CloseWrites
+		// seals writes and displaces peer2.
+		for range 32 {
+			if err := sender2.Send(t.Context(), managerHotPathMessage()); err != nil {
+				t.Fatalf("fill writeQueue: %v", err)
+			}
+		}
 
 		racedSendDone := make(chan error, 1)
 		go func() {
@@ -975,6 +987,12 @@ func TestNTCP2SessionSenderCloseWritesAndErrorTranslation(t *testing.T) {
 		ntcp.mu.Lock()
 		ntcp.sessions[peer2] = serverSess2
 		ntcp.mu.Unlock()
+
+		close2Done := make(chan error, 1)
+		go func() {
+			close2Done <- clientSess2.CloseWrites(term[:])
+		}()
+		synctest.Wait()
 
 		read2Done := make(chan struct{})
 		go func() {
