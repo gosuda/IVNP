@@ -237,6 +237,8 @@ type StreamingProfile struct {
 	GentleBackoff       bool
 	SoftBackpressure    bool
 	WideRTOMargin       bool
+	PipelinedWrite      bool
+	Cubic               bool
 }
 
 // DedicatedStreamingProfile returns the high-throughput, wire-compatible
@@ -258,6 +260,8 @@ func DedicatedStreamingProfile() StreamingProfile {
 		MaxRetries:          10,
 		SoftBackpressure:    true,
 		WideRTOMargin:       true,
+		PipelinedWrite:      true,
+		Cubic:               true,
 	}
 }
 
@@ -307,6 +311,7 @@ type TunnelNetwork struct {
 	metrics              *observability.Registry
 	done                 chan struct{}
 	outbound             chan sendRequest
+	bulkOutboundPermits  chan struct{}
 	retryUpdates         chan *tunnelConn
 	cleanup              chan struct{}
 	// +checklocks:mu
@@ -354,6 +359,8 @@ type TunnelNetwork struct {
 	gentleBackoff       bool
 	softBackpressure    bool
 	wideRTOMargin       bool
+	pipelinedWrite      bool
+	cubic               bool
 	// +checklocks:mu
 	closed bool
 }
@@ -514,6 +521,8 @@ func NewTunnelNetwork(config TunnelNetworkConfig) (*TunnelNetwork, error) {
 		minRTO:               minRTO,
 		softBackpressure:     profile.SoftBackpressure,
 		wideRTOMargin:        profile.WideRTOMargin,
+		pipelinedWrite:       profile.PipelinedWrite,
+		cubic:                profile.Cubic,
 		listeners:            make(map[uint16]*tunnelListener),
 		byID:                 make(map[uint32]*tunnelConn),
 		outboundPorts:        make(map[uint16]int),
@@ -526,6 +535,7 @@ func NewTunnelNetwork(config TunnelNetworkConfig) (*TunnelNetwork, error) {
 		cancel:               cancel,
 		done:                 make(chan struct{}),
 		outbound:             make(chan sendRequest, sendQueue),
+		bulkOutboundPermits:  make(chan struct{}, max(1, sendQueue-streamingControlReserve(sendQueue))),
 		retryUpdates:         make(chan *tunnelConn, sendQueue),
 		cleanup:              make(chan struct{}, 1),
 		ackDeliveryQueues:    make([]chan sendRequest, deliveryWorkers),
@@ -1501,6 +1511,9 @@ func (n *TunnelNetwork) newConn(localID, remoteID uint32, peer foundation.Hash, 
 		writeLimit:  newWriteDeadline(parentCtx),
 		outbound:    outbound,
 	}
+	if n != nil && n.cubic {
+		cold.state.cubic.SetEnabled(true)
+	}
 	connection := &tunnelConn{
 		network:            n,
 		cold:               cold,
@@ -1743,7 +1756,7 @@ func (n *TunnelNetwork) maintain() {
 			timerArmed = false
 			now := n.now()
 			n.queueDueRetries(now, &requests, &retries)
-			n.dispatchDue(now, &requests)
+			n.dispatchDue(now, &requests, &retries)
 		}
 	}
 }
@@ -1778,6 +1791,23 @@ drainOutbound:
 	}
 }
 
+func streamingControlReserve(sendQueue int) int {
+	return min(64, max(16, sendQueue/4))
+}
+
+// failPipelinedOnMaintain handles a pre-deliver failure of a sendRequest on the
+// maintain goroutine without calling n.scheduleRetry (which would self-deadlock
+// on n.retryUpdates).
+func (n *TunnelNetwork) failPipelinedOnMaintain(request sendRequest, err error, retries *retrySchedule) {
+	if request.pipelined && request.connection != nil && !request.connection.isDone() {
+		request.connection.markPendingSent(request.sequence, n.now())
+		if retries != nil {
+			retries.upsert(request.connection, request.connection.retryDue())
+		}
+	}
+	request.finish(err)
+}
+
 func (n *TunnelNetwork) handleOutboundRequest(request sendRequest, requests *sendSchedule, retries *retrySchedule) {
 	if request.connection == nil {
 		request.finish(ErrTunnelBackpressure)
@@ -1789,14 +1819,17 @@ func (n *TunnelNetwork) handleOutboundRequest(request sendRequest, requests *sen
 	}
 	if request.unpaced {
 		if err := request.ctx.Err(); err != nil {
-			request.finish(err)
+			n.failPipelinedOnMaintain(request, err, retries)
 			return
 		}
-		n.dispatchDelivery(request)
+		n.dispatchDelivery(request, retries)
 		return
 	}
-	if len(requests.items) == cap(n.outbound) {
-		request.finish(ErrTunnelBackpressure)
+	// Exempt strictly non-blocking protocol control frames (!pipelined && !retransmit
+	// && result == nil) so SYN/SYN-ACK/CLOSE/ACK/RESET never hit ErrTunnelBackpressure
+	// while bulk/retransmit/sync writes stay bounded at cap(n.outbound).
+	if (request.pipelined || request.retransmit || request.result != nil) && len(requests.items) >= cap(n.outbound) {
+		n.failPipelinedOnMaintain(request, ErrTunnelBackpressure, retries)
 		return
 	}
 	now := n.now()
@@ -1805,11 +1838,11 @@ func (n *TunnelNetwork) handleOutboundRequest(request sendRequest, requests *sen
 		paceDue, retryDue, dispatched := request.connection.schedulePacedSend(now, ctxErr == nil)
 		retries.upsert(request.connection, retryDue)
 		if dispatched {
-			n.dispatchDelivery(request)
+			n.dispatchDelivery(request, retries)
 			return
 		}
 		if ctxErr != nil {
-			request.finish(ctxErr)
+			n.failPipelinedOnMaintain(request, ctxErr, retries)
 			return
 		}
 		requests.push(request, paceDue)
@@ -1818,7 +1851,7 @@ func (n *TunnelNetwork) handleOutboundRequest(request sendRequest, requests *sen
 	paceDue, retryDue, _ := request.connection.schedulePacedSend(now, false)
 	requests.push(request, paceDue)
 	retries.upsert(request.connection, retryDue)
-	n.dispatchDue(now, requests)
+	n.dispatchDue(now, requests, retries)
 }
 
 func cleanupSchedules(requests *sendSchedule, retries *retrySchedule) {
@@ -1852,7 +1885,7 @@ func cleanupSchedules(requests *sendSchedule, retries *retrySchedule) {
 	}
 }
 
-func (n *TunnelNetwork) dispatchDue(now int64, requests *sendSchedule) {
+func (n *TunnelNetwork) dispatchDue(now int64, requests *sendSchedule, retries *retrySchedule) {
 	for {
 		scheduled, ok := requests.peek()
 		if !ok {
@@ -1869,14 +1902,15 @@ func (n *TunnelNetwork) dispatchDue(now int64, requests *sendSchedule) {
 		}
 		request := requests.pop().request
 		if ctxErr != nil {
-			request.finish(ctxErr)
+			n.failPipelinedOnMaintain(request, ctxErr, retries)
 			continue
 		}
-		n.dispatchDelivery(request)
+		n.dispatchDelivery(request, retries)
 	}
 }
 
 func (n *TunnelNetwork) queueDueRetries(now int64, requests *sendSchedule, retries *retrySchedule) {
+	retryCap := max(1, cap(n.outbound)-streamingControlReserve(cap(n.outbound)))
 	for {
 		scheduled, ok := retries.peek()
 		if !ok || now < scheduled.due {
@@ -1885,7 +1919,7 @@ func (n *TunnelNetwork) queueDueRetries(now int64, requests *sendSchedule, retri
 		connection := retries.pop().connection
 		resends, deliveryCtx, paceDue, nextRetry := connection.retryWithSchedule(now)
 		for index, resend := range resends {
-			if len(requests.items) == cap(n.outbound) {
+			if len(requests.items) >= retryCap {
 				for _, unqueued := range resends[index:] {
 					unqueued.lease.release()
 				}
@@ -1908,7 +1942,7 @@ func (n *TunnelNetwork) scheduleRetry(connection *tunnelConn) {
 	}
 }
 
-func (n *TunnelNetwork) dispatchDelivery(request sendRequest) {
+func (n *TunnelNetwork) dispatchDelivery(request sendRequest, retries *retrySchedule) {
 	shard := int(binary.BigEndian.Uint64(request.connection.peer[:8]) % uint64(len(n.deliveryQueues)))
 	target := n.deliveryQueues[shard]
 	if request.unpaced && len(n.ackDeliveryQueues) > shard {
@@ -1919,17 +1953,30 @@ func (n *TunnelNetwork) dispatchDelivery(request sendRequest) {
 	case <-n.done:
 		request.finish(net.ErrClosed)
 	default:
-		request.finish(ErrTunnelBackpressure)
+		n.failPipelinedOnMaintain(request, ErrTunnelBackpressure, retries)
 	}
 }
 
 func (n *TunnelNetwork) runDeliveryRequest(request sendRequest) {
 	if err := request.ctx.Err(); err != nil {
+		if request.pipelined && request.connection != nil && !request.connection.isDone() {
+			request.connection.markPendingSent(request.sequence, n.now())
+			n.scheduleRetry(request.connection)
+		}
 		request.finish(err)
 	} else if request.connection.isDone() && !request.allowClosed {
 		request.finish(net.ErrClosed)
 	} else {
-		request.finish(n.deliver(request.ctx, request.connection, request.wire, request.retransmit))
+		if request.pipelined && request.connection != nil {
+			if request.connection.markPendingSent(request.sequence, n.now()) {
+				n.scheduleRetry(request.connection)
+			}
+		}
+		err := n.deliver(request.ctx, request.connection, request.wire, request.retransmit)
+		if err != nil && request.pipelined && request.connection != nil && !request.connection.isDone() {
+			n.scheduleRetry(request.connection)
+		}
+		request.finish(err)
 	}
 }
 
@@ -1972,14 +2019,30 @@ type sendRequest struct {
 	slabLease      *pool.Lease
 	ctx            context.Context
 	result         *sendCompletion
+	sequence       uint32
 	abortOnFailure bool
 	allowClosed    bool
 	unpaced        bool
 	expendable     bool
 	retransmit     bool
+	pipelined      bool
 }
 
 func (r sendRequest) finish(err error) {
+	if r.pipelined && r.connection != nil {
+		r.connection.mu.Lock()
+		if r.connection.pipelinedInFlight > 0 {
+			r.connection.pipelinedInFlight--
+		}
+		r.connection.signalWakeLocked()
+		r.connection.mu.Unlock()
+		if r.connection.network != nil && r.connection.network.bulkOutboundPermits != nil {
+			select {
+			case <-r.connection.network.bulkOutboundPermits:
+			default:
+			}
+		}
+	}
 	if r.result != nil {
 		r.result.value <- err
 		r.result.release()
@@ -2319,6 +2382,7 @@ type tunnelConnState struct {
 
 	syncSentNano       int64
 	lastAckAdvanceNano int64
+	cubic              dataplanestreaming.CubicState
 	syncRetries        int
 	peerOnce           sync.Once
 	localCloseSequence uint32
@@ -2423,6 +2487,10 @@ type tunnelConn struct {
 	localPort      uint16
 	remotePort     uint16
 	// +checklocks:mu
+	paceCredits uint16
+	// +checklocks:mu
+	pipelinedInFlight uint16
+	// +checklocks:mu
 	inRecovery bool
 	// +checklocks:mu
 	peerClosedOK bool
@@ -2517,7 +2585,7 @@ func (c *tunnelConn) putPendingLocked(seq uint32, wireLen uint16, lease *wireLea
 		c.pendingNonMonotonic = true
 	} else if sentNano != 0 {
 		prevSent := c.pendingMeta[(c.pendingEnd-1)&oldMask].sentNano
-		if prevSent != 0 && sentNano < prevSent {
+		if prevSent == 0 || sentNano < prevSent {
 			c.pendingNonMonotonic = true
 		}
 	}
@@ -2551,6 +2619,43 @@ func (c *tunnelConn) putPendingLocked(seq uint32, wireLen uint16, lease *wireLea
 	} else if sentNano != 0 && (c.oldestSentNano == 0 || sentNano < c.oldestSentNano) {
 		c.oldestSentNano = sentNano
 	}
+}
+
+// markPendingSent stamps the wire-send timestamp on a pipelined pending entry
+// whose sentNano was initially 0 and reports whether retry scheduling needs an
+// update because oldestSentNano moved earlier (or was armed from 0).
+//
+// +checklocksexclude:c.mu
+func (c *tunnelConn) markPendingSent(seq uint32, now int64) bool {
+	if now <= 0 {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.hasPendingLocked(seq) {
+		return false
+	}
+	mask := uint32(len(c.pendingMeta) - 1)
+	m := &c.pendingMeta[seq&mask]
+	if m.sentNano != 0 {
+		return false
+	}
+	m.sentNano = now
+	retryNeeded := false
+	if c.oldestSentNano == 0 || now < c.oldestSentNano {
+		c.oldestSentNano = now
+		retryNeeded = true
+	}
+	if seq == c.pendingBase {
+		if c.oldestSentNano != 0 && now > c.oldestSentNano {
+			c.pendingNonMonotonic = true
+		}
+	} else if !c.hasPendingLocked(seq - 1) {
+		c.pendingNonMonotonic = true
+	} else if prevSent := c.pendingMeta[(seq-1)&mask].sentNano; prevSent == 0 || prevSent > now {
+		c.pendingNonMonotonic = true
+	}
+	return retryNeeded
 }
 
 // +checklocks:c.mu
@@ -2830,19 +2935,78 @@ func (c *tunnelConn) advancePace(now int64) {
 	c.mu.Unlock()
 }
 
+// paceQuantumLocked returns the token-bucket pacing burst quantum for dedicated
+// networks with disableMinPaceFloor enabled, and 1 otherwise.
+//
+// +checklocks:c.mu
+func (c *tunnelConn) paceQuantumLocked() int {
+	if c.network == nil || !c.network.disableMinPaceFloor {
+		return 1
+	}
+	window := max(time.Duration(c.congestion.Window()), 1)
+	maxQ := min(64, max(4, int(window)/4))
+	rtt := c.rto.SRTT()
+	if rtt <= 0 {
+		rtt = c.rto.RTO()
+	}
+	interval := rtt / (window * 8)
+	if interval > 10*time.Millisecond {
+		interval = 10 * time.Millisecond
+	}
+	if rtt < 2*time.Millisecond || interval <= 0 {
+		return maxQ
+	}
+	if interval >= time.Millisecond {
+		return 1
+	}
+	q := int((time.Millisecond + interval - 1) / interval)
+	return min(max(q, 1), maxQ)
+}
+
 // +checklocks:c.mu
 func (c *tunnelConn) advancePaceLocked(now int64) {
-	window := time.Duration(c.congestion.Window())
+	window := max(time.Duration(c.congestion.Window()), 1)
 	rtt := c.rto.SRTT()
 	if rtt <= 0 {
 		rtt = c.rto.RTO()
 	}
 	interval := rtt / (window * 8)
 	if c.network != nil && c.network.disableMinPaceFloor {
-		if rtt < 2*time.Millisecond {
-			interval = 0
+		if rtt < 2*time.Millisecond || interval <= 0 {
+			c.paceCredits = 0
+			if c.nextPacedNano <= now {
+				c.nextPacedNano = 0
+			}
+			return
 		}
-	} else if interval < 25*time.Microsecond {
+		if interval > 10*time.Millisecond {
+			interval = 10 * time.Millisecond
+		}
+		quantum := c.paceQuantumLocked()
+		if quantum <= 1 {
+			c.paceCredits = 0
+			if next := now + int64(interval); next > c.nextPacedNano {
+				c.nextPacedNano = next
+			}
+			return
+		}
+		if now < c.nextPacedNano && c.paceCredits == 0 {
+			return
+		}
+		if c.paceCredits == 0 {
+			c.paceCredits = uint16(quantum)
+		} else {
+			c.paceCredits = min(c.paceCredits, uint16(quantum))
+		}
+		c.paceCredits--
+		if c.paceCredits == 0 {
+			if next := now + int64(quantum)*int64(interval); next > c.nextPacedNano {
+				c.nextPacedNano = next
+			}
+		}
+		return
+	}
+	if interval < 25*time.Microsecond {
 		interval = 25 * time.Microsecond
 	}
 	if interval > 10*time.Millisecond {
@@ -2982,12 +3146,13 @@ func (c *tunnelConn) handle(ctx context.Context, delivery Delivery, packet Packe
 	if packet.Flags&FlagDelayRequested != 0 {
 		delayMs := binary.BigEndian.Uint16(packet.Options[:2])
 		if delayMs > 0 {
+			c.paceCredits = 0
 			pauseMs := min(uint32(delayMs), 200)
 			if delayUntil := now + int64(time.Duration(pauseMs)*time.Millisecond); delayUntil > c.nextPacedNano {
 				c.nextPacedNano = delayUntil
 			}
 			if delayMs >= 60000 {
-				c.congestion.FastRecovery()
+				c.congestion.FastRecoveryCubic(now, &c.coldState.cubic)
 			}
 		}
 	}
@@ -3345,13 +3510,34 @@ func (c *tunnelConn) acknowledgeWithRTTLocked(through uint32, nacks []byte, now 
 	var acknowledged uint16
 	var resend []leasedSend
 	oldestDirty := false
+	span := limit - c.pendingBase
+	useBitset := len(nacks) > 0 && span <= 2048
+	var nackBits [32]uint64
+	if useBitset {
+		for offset := 0; offset+4 <= len(nacks); offset += 4 {
+			nackSeq := binary.BigEndian.Uint32(nacks[offset : offset+4])
+			diff := nackSeq - c.pendingBase
+			if diff < span {
+				nackBits[diff>>6] |= uint64(1) << (diff & 63)
+			}
+		}
+	}
 	for seq := c.pendingBase; seq != limit; seq++ {
 		slot := seq & mask
 		m := &meta[slot]
 		if m.flags&pendingFlagPresent == 0 {
 			continue
 		}
-		if len(nacks) == 0 || !containsNACK(nacks, seq) {
+		isNACKed := false
+		if len(nacks) > 0 {
+			if useBitset {
+				diff := seq - c.pendingBase
+				isNACKed = (nackBits[diff>>6] & (uint64(1) << (diff & 63))) != 0
+			} else {
+				isNACKed = containsNACK(nacks, seq)
+			}
+		}
+		if !isNACKed {
 			if sample := c.observeAckRTTLocked(*m, now); sample > 0 && recordRTT {
 				rttSamples = append(rttSamples, sample)
 			}
@@ -3410,7 +3596,11 @@ func (c *tunnelConn) acknowledgeWithRTTLocked(through uint32, nacks []byte, now 
 			c.inRecovery = false
 		}
 		c.rto.ResetBackoff()
-		c.congestion.Acknowledge(acknowledged)
+		rtt := c.rto.SRTT()
+		if rtt <= 0 {
+			rtt = c.rto.RTO()
+		}
+		c.congestion.AcknowledgeCubic(acknowledged, now, rtt, &c.coldState.cubic)
 		c.signalWakeLocked()
 	}
 	if len(resend) != 0 {
@@ -3418,7 +3608,7 @@ func (c *tunnelConn) acknowledgeWithRTTLocked(through uint32, nacks []byte, now 
 		if !c.inRecovery {
 			c.inRecovery = true
 			c.recoverySeq = c.nextSequence - 1
-			c.congestion.FastRecovery()
+			c.congestion.FastRecoveryCubic(now, &c.coldState.cubic)
 		}
 		if int(c.pendingCount) < int(c.congestion.Window()) {
 			c.signalWakeLocked()
@@ -3590,6 +3780,7 @@ func (c *tunnelConn) observeSynchronizeRTTLocked(now int64) time.Duration {
 func (c *tunnelConn) releaseSynchronizeLocked() {
 	if len(c.coldState.synchronize) != 0 {
 		c.nextPacedNano = 0
+		c.paceCredits = 0
 	}
 	c.coldState.synchronizeLease.release()
 	c.coldState.synchronize = nil
@@ -3985,9 +4176,9 @@ func (c *tunnelConn) retryWithSchedule(now int64) (resend []leasedSend, delivery
 	}
 	if lost {
 		if c.network != nil && c.network.gentleBackoff && !repeatedLoss {
-			c.congestion.FastRecovery()
+			c.congestion.FastRecoveryCubic(now, &c.coldState.cubic)
 		} else {
-			c.congestion.Loss()
+			c.congestion.LossCubic(now, &c.coldState.cubic)
 		}
 		c.rto.Backoff()
 	}
@@ -4090,6 +4281,62 @@ func (c *tunnelConn) Read(dst []byte) (int, error) {
 	}
 }
 
+func (c *tunnelConn) acquireBulkOutboundPermit(ctx context.Context) (bool, error) {
+	if c.network == nil || c.network.bulkOutboundPermits == nil {
+		return false, nil
+	}
+	if err := c.sendContextErr(ctx); err != nil {
+		return false, err
+	}
+	select {
+	case c.network.bulkOutboundPermits <- struct{}{}:
+		return true, nil
+	case <-ctx.Done():
+		return false, c.sendContextErr(ctx)
+	case <-c.applicationDone:
+		return false, net.ErrClosed
+	case <-c.done:
+		return false, net.ErrClosed
+	case <-c.network.done:
+		return false, net.ErrClosed
+	}
+}
+
+func (c *tunnelConn) releaseBulkOutboundPermit() {
+	if c.network != nil && c.network.bulkOutboundPermits != nil {
+		select {
+		case <-c.network.bulkOutboundPermits:
+		default:
+		}
+	}
+}
+
+func (c *tunnelConn) enqueuePipelinedRequest(writeCtx context.Context, request sendRequest) error {
+	if err := c.sendContextErr(writeCtx); err != nil {
+		return err
+	}
+	c.network.outboundMu.RLock()
+	var err error
+	select {
+	case <-c.network.done:
+		err = net.ErrClosed
+	default:
+		select {
+		case c.network.outbound <- request:
+		case <-writeCtx.Done():
+			err = c.sendContextErr(writeCtx)
+		case <-c.applicationDone:
+			err = net.ErrClosed
+		case <-c.done:
+			err = net.ErrClosed
+		case <-c.network.done:
+			err = net.ErrClosed
+		}
+	}
+	c.network.outboundMu.RUnlock()
+	return err
+}
+
 func (c *tunnelConn) Write(src []byte) (int, error) {
 	if len(src) == 0 {
 		if c.isDone() || c.applicationClosed.Load() {
@@ -4099,13 +4346,26 @@ func (c *tunnelConn) Write(src []byte) (int, error) {
 	}
 	var nackBuf [255 * 4]byte
 	written := 0
+	pipelined := c.network != nil && c.network.pipelinedWrite
 	for len(src) != 0 {
 		if err := c.waitForWindow(); err != nil {
 			return written, err
 		}
+		writeCtx := c.cold.writeLimit.writeContext()
+		permitHeld := false
+		if pipelined {
+			var err error
+			permitHeld, err = c.acquireBulkOutboundPermit(writeCtx)
+			if err != nil {
+				return written, err
+			}
+		}
 		c.mu.Lock()
 		if c.remoteID == 0 || c.isDoneLocked() || c.reset || c.localWriteClosed {
 			c.mu.Unlock()
+			if permitHeld {
+				c.releaseBulkOutboundPermit()
+			}
 			return written, net.ErrClosed
 		}
 		peerMax := int(c.peerMaxPayloadSize)
@@ -4122,17 +4382,53 @@ func (c *tunnelConn) Write(src []byte) (int, error) {
 		sequence := c.nextSequence
 		packet := Packet{SendStreamID: c.remoteID, ReceiveStreamID: c.localID, Sequence: sequence, AckThrough: through, NACKs: nacks, Payload: chunk}
 		wire, lease, err := c.network.marshalPacketLeased(packet)
+		var deliveryCtx context.Context
 		if err == nil {
 			c.clearPendingACKLocked()
 			c.nextSequence++
-			c.putPendingLocked(sequence, uint16(len(wire)), lease, c.network.now(), false)
+			if pipelined {
+				c.putPendingLocked(sequence, uint16(len(wire)), lease, 0, false)
+				c.pipelinedInFlight++
+				deliveryCtx = c.deliveryContextLocked()
+			} else {
+				c.putPendingLocked(sequence, uint16(len(wire)), lease, c.network.now(), false)
+			}
 			lease.retain()
 		}
 		c.mu.Unlock()
 		if err != nil {
+			if permitHeld {
+				c.releaseBulkOutboundPermit()
+			}
 			return written, err
 		}
-		if err = c.sendWireOwned(c.cold.writeLimit.writeContext(), wire, lease); err != nil {
+		if pipelined {
+			request := sendRequest{
+				connection: c,
+				wire:       wire,
+				lease:      lease,
+				ctx:        deliveryCtx,
+				sequence:   sequence,
+				pipelined:  true,
+			}
+			if err = c.enqueuePipelinedRequest(writeCtx, request); err != nil {
+				if !c.isDone() && !c.network.isClosed() {
+					c.markPendingSent(sequence, c.network.now())
+					c.network.scheduleRetry(c)
+					request.finish(err)
+					return written + chunkLen, err
+				}
+				c.mu.Lock()
+				c.deletePendingLocked(sequence)
+				c.mu.Unlock()
+				request.finish(net.ErrClosed)
+				return written, net.ErrClosed
+			}
+			written += chunkLen
+			src = src[chunkLen:]
+			continue
+		}
+		if err = c.sendWireOwned(writeCtx, wire, lease); err != nil {
 			if errors.Is(err, os.ErrDeadlineExceeded) || c.applicationClosed.Load() {
 				c.network.scheduleRetry(c)
 				return written + chunkLen, err
@@ -4162,6 +4458,7 @@ func (c *tunnelConn) Write(src []byte) (int, error) {
 
 func (c *tunnelConn) waitForWindow() error {
 	maxPendingSpan := 2 * int(c.network.effectiveMaxWindow())
+	pipelined := c.network != nil && c.network.pipelinedWrite
 	for {
 		if err := c.cold.writeLimit.Err(); err != nil {
 			return err
@@ -4175,7 +4472,13 @@ func (c *tunnelConn) waitForWindow() error {
 			c.mu.Unlock()
 			return ErrTunnelPacket
 		}
-		if int(c.pendingCount) < int(c.congestion.Window()) &&
+		win := int(c.congestion.Window())
+		pipelineOK := true
+		if pipelined {
+			maxPipelined := min(win, max(c.paceQuantumLocked()*2, 16))
+			pipelineOK = int(c.pipelinedInFlight) < maxPipelined
+		}
+		if int(c.pendingCount) < win && pipelineOK &&
 			(c.pendingCount == 0 || int(c.nextSequence-c.pendingBase) < maxPendingSpan) {
 			c.mu.Unlock()
 			return nil
