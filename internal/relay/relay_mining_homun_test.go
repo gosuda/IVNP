@@ -203,3 +203,13 @@ func TestMiningRelayNegativeReadReturn(t *testing.T) {
 		t.Fatal("expected error")
 	}
 }
+
+func TestMiningRelayNilRecoverCallbackStillErrors(t *testing.T) {
+	t.Parallel()
+	left := &scriptedConn{}
+	right := &scriptedConn{}
+	err := BidirectionalContained(left, right, panicReadReader{writeBytes: []byte("secret")}, func(any) error { return nil })
+	if !errors.Is(err, ErrRecoveredPanic) {
+		t.Fatalf("BidirectionalContained err = %v, want ErrRecoveredPanic", err)
+	}
+}

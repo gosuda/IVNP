@@ -95,6 +95,22 @@ func TestElGamalRejectsMalformedBlocks(t *testing.T) {
 }
 
 func TestElGamalRejectsOversizeDecodedRepresentative(t *testing.T) {
+	p, _, err := elGamalParameters()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var private ElGamalPrivateKey
+	private[ElGamalPrivateKeySize-1] = 1
+	ciphertext := make([]byte, ElGamalCiphertextSize)
+	ciphertext[0], ciphertext[257] = 0, 0
+	ciphertext[256] = 2 // a = 2, private = 1, b = p - 2 -> m = 2^(-1) * (p - 2) = p - 1.
+	new(big.Int).Sub(p, big.NewInt(2)).FillBytes(ciphertext[258:])
+	if _, err := DecryptElGamal(make([]byte, ElGamalPlaintextSize), private, ciphertext); err != ErrElGamal {
+		t.Fatalf("oversize representative error = %v, want %v", err, ErrElGamal)
+	}
+}
+
+func TestElGamalDecryptRejectsSmallSubgroupA(t *testing.T) {
 	_, private, err := GenerateElGamalKeyPair()
 	if err != nil {
 		t.Fatal(err)
@@ -103,11 +119,20 @@ func TestElGamalRejectsOversizeDecodedRepresentative(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ciphertext := make([]byte, ElGamalCiphertextSize)
-	ciphertext[0], ciphertext[257] = 0, 0
-	ciphertext[256] = 1 // a = 1, so decryption yields b directly.
-	new(big.Int).Sub(p, big.NewInt(1)).FillBytes(ciphertext[258:])
-	if _, err := DecryptElGamal(make([]byte, ElGamalPlaintextSize), private, ciphertext); err != ErrElGamal {
-		t.Fatalf("oversize representative error = %v, want %v", err, ErrElGamal)
+	var m [255]byte
+	m[0] = 0xff
+	plaintext := make([]byte, ElGamalPlaintextSize)
+	hash := sha256.Sum256(plaintext)
+	copy(m[1:33], hash[:])
+	copy(m[33:], plaintext)
+
+	for _, badA := range []*big.Int{big.NewInt(1), new(big.Int).Sub(p, big.NewInt(1))} {
+		ciphertext := make([]byte, ElGamalCiphertextSize)
+		ciphertext[0], ciphertext[257] = 0, 0
+		badA.FillBytes(ciphertext[1:257])
+		copy(ciphertext[259:], m[:])
+		if _, err := DecryptElGamal(make([]byte, ElGamalPlaintextSize), private, ciphertext); err != ErrElGamal {
+			t.Fatalf("DecryptElGamal accepted small-subgroup a=%s: err=%v", badA.String(), err)
+		}
 	}
 }

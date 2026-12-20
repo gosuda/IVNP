@@ -79,6 +79,9 @@ func copyDirection(done chan<- result, direction uint8, destination net.Conn, so
 		if value := recover(); value != nil {
 			if recoverPanic != nil {
 				copyErr = recoverPanic(value)
+				if copyErr == nil {
+					copyErr = ErrRecoveredPanic
+				}
 			} else {
 				copyErr = fmt.Errorf("%w: %v", ErrRecoveredPanic, value)
 			}

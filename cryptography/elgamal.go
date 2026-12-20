@@ -115,6 +115,7 @@ func generateElGamalKeyPair(random io.Reader) (public ElGamalPublicKey, private 
 		return public, private, err
 	}
 	x.Add(x, params.one) // 1 <= x <= p - 2
+	defer clear(x.Bits())
 	x.FillBytes(private[:])
 	new(big.Int).Exp(params.two, x, params.p).FillBytes(public[:])
 	return public, private, nil
@@ -127,6 +128,7 @@ func ElGamalPublicFromPrivate(private ElGamalPrivateKey) (public ElGamalPublicKe
 		return public, err
 	}
 	x := new(big.Int).SetBytes(private[:])
+	defer clear(x.Bits())
 	if x.Sign() <= 0 || x.Cmp(params.pMinusTwo) > 0 {
 		return public, ErrElGamal
 	}
@@ -157,15 +159,21 @@ func encryptElGamal(random io.Reader, dst []byte, public ElGamalPublicKey, plain
 		return nil, err
 	}
 	k.Add(k, params.one) // 1 <= k <= p - 2
+	defer clear(k.Bits())
 
 	a := new(big.Int).Exp(params.two, k, params.p)
 	shared := new(big.Int).Exp(y, k, params.p)
+	defer clear(shared.Bits())
 	var m [255]byte
+	defer clear(m[:])
 	m[0] = 0xff
 	hash := sha256.Sum256(plaintext)
+	defer clear(hash[:])
 	copy(m[1:33], hash[:])
 	copy(m[33:], plaintext)
-	b := new(big.Int).Mul(shared, new(big.Int).SetBytes(m[:]))
+	mInt := new(big.Int).SetBytes(m[:])
+	defer clear(mInt.Bits())
+	b := new(big.Int).Mul(shared, mInt)
 	b.Mod(b, params.p)
 
 	out := dst[:ElGamalCiphertextSize]
@@ -180,6 +188,7 @@ func encryptElGamal(random io.Reader, dst []byte, public ElGamalPublicKey, plain
 // The private exponent is handled only by constant-time filippo.io/bigmod
 // arithmetic, so decryption time does not depend on the private key.
 func DecryptElGamal(dst []byte, private ElGamalPrivateKey, ciphertext []byte) ([]byte, error) {
+	defer clear(private[:])
 	if len(dst) < ElGamalPlaintextSize || len(ciphertext) != ElGamalCiphertextSize || ciphertext[0] != 0 || ciphertext[257] != 0 {
 		return nil, ErrElGamal
 	}
@@ -196,8 +205,9 @@ func DecryptElGamal(dst []byte, private ElGamalPrivateKey, ciphertext []byte) ([
 	if x.IsZero()|x.IsMinusOne(p) != 0 {
 		return nil, ErrElGamal
 	}
+	// Require 2 <= a <= p-2 to reject small-subgroup elements (1 and p-1).
 	a, err := bigmod.NewNat().SetBytes(ciphertext[1:257], p)
-	if err != nil || a.IsZero() == 1 {
+	if err != nil || a.IsZero()|a.IsOne()|a.IsMinusOne(p) != 0 {
 		return nil, ErrElGamal
 	}
 	b, err := bigmod.NewNat().SetBytes(ciphertext[258:], p)

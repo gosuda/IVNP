@@ -98,4 +98,7 @@ func TestMiningIngressRecoverSurvivesPanickingPeerAddr(t *testing.T) {
 	if !errors.Is(err, ErrRecoveredPanic) {
 		t.Fatalf("Recover did not contain panicking peer.String(): err=%v", err)
 	}
+	if rep.count != 1 || rep.last.Peer != "" || rep.last.Boundary != BoundaryNTCP2Frame || len(rep.last.Stack) == 0 {
+		t.Fatalf("expected panic report to be delivered with empty Peer, got count=%d last=%#v", rep.count, rep.last)
+	}
 }

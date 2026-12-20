@@ -158,18 +158,17 @@ func OpenChaCha20Poly1305To(dst, key, nonce, ciphertext, additionalData []byte) 
 	}
 	stream.XORKeyStream(polyKey[:], polyKey[:])
 	expected := poly1305Tag(&polyKey, additionalData, body)
-	if subtle.ConstantTimeCompare(expected[:], ciphertext[len(body):]) != 1 {
+	clear(polyKey[:])
+	match := subtle.ConstantTimeCompare(expected[:], ciphertext[len(body):])
+	clear(expected[:])
+	if match != 1 {
 		*stream = chacha20.Cipher{}
-		clear(polyKey[:])
-		clear(expected[:])
 		return nil, ErrAuthentication
 	}
 	stream.SetCounter(1)
 	plain := dst[:len(body)]
 	stream.XORKeyStream(plain, body)
 	*stream = chacha20.Cipher{}
-	clear(polyKey[:])
-	clear(expected[:])
 	return plain, nil
 }
 
