@@ -372,14 +372,22 @@ func TestVQUICProbeClientInitialAndFallbackAntiAmplification(t *testing.T) {
 		t.Fatalf("UDPFallbackProxy.Forward: %v", err)
 	}
 	totalOut := 0
-	timer := time.NewTimer(250 * time.Millisecond)
-	defer timer.Stop()
+	firstReply := time.NewTimer(2 * time.Second)
+	defer firstReply.Stop()
+	select {
+	case n := <-replies:
+		totalOut += n
+	case <-firstReply.C:
+		t.Fatal("UDP fallback emitted 0 bytes within 2s, want 1..600 (3x anti-amplification)")
+	}
+	quiet := time.NewTimer(150 * time.Millisecond)
+	defer quiet.Stop()
 	for {
 		select {
 		case n := <-replies:
 			totalOut += n
-		case <-timer.C:
-			if totalOut == 0 || totalOut > 600 {
+		case <-quiet.C:
+			if totalOut > 600 {
 				t.Fatalf("UDP fallback emitted %d bytes for 200B inbound, want 1..600 (3x anti-amplification)", totalOut)
 			}
 			return

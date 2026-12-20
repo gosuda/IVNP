@@ -414,10 +414,12 @@ func TestBuildManagerAcceptsAuthenticatedReplyDuringJavaGracePeriod(t *testing.T
 	manager, err := NewBuildManager(BuildManagerConfig{
 		Runtime: runtime, Sender: sender, ReplyKeys: replyKeys,
 		Now: func() uint64 { return now }, Random: new(buildCounterReader),
+		Schedule: func(time.Duration, func()) func() { return func() {} },
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(manager.ReleaseSensitive)
 	startedAt := now
 	replyID, err := manager.StartOutbound(context.Background(), OutboundBuild{
 		CircuitID: 40, Hops: []ShortBuildHop{hop}, ReplyRouter: foundation.Hash{2},
@@ -920,10 +922,12 @@ func TestBuildManagerBuildsInboundAcrossTransitAndRejectsStaleRequests(t *testin
 	creatorManager, err := NewBuildManager(BuildManagerConfig{
 		Runtime: creatorRuntime, Pool: pool, Sender: carrier, ReplyKeys: newBuildReplyRegistry(), LocalRouter: creator,
 		LocalDelivery: func(message foundation.I2NPMessage) error { inboundDelivered = message; return nil }, Now: func() uint64 { return now }, Random: new(buildCounterReader),
+		Schedule: func(time.Duration, func()) func() { return func() {} },
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(creatorManager.ReleaseSensitive)
 	build := InboundBuild{CircuitID: 700, OutboundTunnelID: 500, ExpiresAt: now + 600_000, Hops: make([]ShortBuildHop, 3), retireID: oldInbound.ID}
 	privateKeys := make([][]byte, len(build.Hops))
 	for index := range build.Hops {
@@ -1881,7 +1885,8 @@ func TestBuildManagerRetiresUnresponsiveInboundReplyTunnel(t *testing.T) {
 	manager, err := NewBuildManager(BuildManagerConfig{
 		Runtime: runtime, Pool: pool, Sender: buildDiscardSender{}, ReplyKeys: newBuildReplyRegistry(),
 		LocalRouter: local, Profiles: profiles, Now: func() uint64 { return now },
-		Random: &buildXorShiftReader{state: 99},
+		Random:   &buildXorShiftReader{state: 99},
+		Schedule: func(time.Duration, func()) func() { return func() {} },
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -2168,5 +2173,28 @@ func TestBuildManagerCustomScheduleRetryFireReArmAndCancel(t *testing.T) {
 	secondFire()
 	if wakes.Load() != 1 {
 		t.Fatalf("wake count after post-release fire = %d, want 1", wakes.Load())
+	}
+}
+
+func TestBuildManagerHandleDeadlineTimerSkipsClockAfterRelease(t *testing.T) {
+	var clockCalls atomic.Int32
+	manager, err := NewBuildManager(BuildManagerConfig{
+		Runtime:   dataplane.TunnelNewRuntime(dataplane.TunnelRuntimeConfig{}),
+		Sender:    buildDiscardSender{},
+		ReplyKeys: newBuildReplyRegistry(),
+		Now: func() uint64 {
+			clockCalls.Add(1)
+			return 1_000
+		},
+		Schedule: func(time.Duration, func()) func() { return func() {} },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager.ReleaseSensitive()
+	before := clockCalls.Load()
+	manager.handleDeadlineTimer()
+	if got := clockCalls.Load(); got != before {
+		t.Fatalf("handleDeadlineTimer called Now() %d times after ReleaseSensitive", got-before)
 	}
 }

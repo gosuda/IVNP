@@ -2031,12 +2031,13 @@ func (m *BuildManager) HandleReply(message foundation.I2NPMessage) error {
 }
 
 func (m *BuildManager) Expire(nowMillis uint64) int {
-	return m.expire(nowMillis, false, 0)
-}
-
-func (m *BuildManager) expire(nowMillis uint64, fromTimer bool, firedGen uint64) int {
 	m.lifecycleMu.RLock()
 	defer m.lifecycleMu.RUnlock()
+	return m.expireUnderLifecycleLock(nowMillis, false, 0)
+}
+
+// +checklocksread:m.lifecycleMu
+func (m *BuildManager) expireUnderLifecycleLock(nowMillis uint64, fromTimer bool, firedGen uint64) int {
 	m.mu.Lock()
 	if m.released {
 		m.mu.Unlock()
@@ -2694,8 +2695,16 @@ func sharedDeadlineDelay(nowMillis, deadline uint64) time.Duration {
 }
 
 func (m *BuildManager) handleDeadlineTimer() {
+	m.lifecycleMu.RLock()
+	defer m.lifecycleMu.RUnlock()
+	m.mu.Lock()
+	released := m.released
+	m.mu.Unlock()
+	if released {
+		return
+	}
 	firedGen := m.deadlineActiveGen.Load()
-	m.expire(m.now(), true, firedGen)
+	m.expireUnderLifecycleLock(m.now(), true, firedGen)
 }
 
 // +checklocks:m.mu

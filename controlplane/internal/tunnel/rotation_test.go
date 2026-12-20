@@ -6,6 +6,7 @@ import (
 	"errors"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"gosuda.org/ivnp/dataplane"
 	"gosuda.org/ivnp/foundation"
@@ -253,10 +254,12 @@ func TestRotatorExpiresPoolRuntimeAndPendingState(t *testing.T) {
 	}
 	builder, err := NewBuildManager(BuildManagerConfig{
 		Runtime: runtime, Pool: pool, Sender: sender, ReplyKeys: newBuildReplyRegistry(), Now: now.Load, Random: new(buildCounterReader),
+		Schedule: func(time.Duration, func()) func() { return func() {} },
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(builder.ReleaseSensitive)
 	if _, err = builder.StartOutbound(context.Background(), rotationBuild(t, 3, now.Load()+1)); err != nil {
 		t.Fatal(err)
 	}

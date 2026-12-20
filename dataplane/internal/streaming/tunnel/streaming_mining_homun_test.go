@@ -37,116 +37,118 @@ func TestDefaultProfileBurstSYNDropsOnSingleDeliveryShard(t *testing.T) {
 			profile = DedicatedStreamingProfile()
 		}
 
-		fabric := &streamFabric{networks: make(map[foundation.Hash]*TunnelNetwork)}
-		clientLocal, err := foundation.GenerateLegacyLocalDestination()
-		if err != nil {
-			t.Fatalf("client dest: %v", err)
-		}
-		defer clientLocal.ReleaseSensitive()
-		serverLocal, err := foundation.GenerateLegacyLocalDestination()
-		if err != nil {
-			t.Fatalf("server dest: %v", err)
-		}
-		defer serverLocal.ReleaseSensitive()
-
-		client, err := NewTunnelNetwork(TunnelNetworkConfig{
-			Destination: clientLocal,
-			Sender:      fabric,
-			Profile:     profile,
-		})
-		if err != nil {
-			t.Fatalf("client network: %v", err)
-		}
-		defer client.Close()
-
-		observer := &fastPathTestObserver{TunnelSender: fabric}
-		server, err := NewTunnelNetwork(TunnelNetworkConfig{
-			Destination:       serverLocal,
-			Sender:            fabric,
-			HandshakeObserver: observer,
-			Profile:           profile,
-		})
-		if err != nil {
-			t.Fatalf("server network: %v", err)
-		}
-		defer server.Close()
-
-		fabric.mu.Lock()
-		fabric.networks[client.localHash] = client
-		fabric.networks[server.localHash] = server
-		fabric.mu.Unlock()
-
-		ln, err := server.ListenStream(t.Context(), ":80")
-		if err != nil {
-			t.Fatalf("ListenStream: %v", err)
-		}
-		defer ln.Close()
-
-		accepted := make(chan struct{}, burst)
-		acceptDone := make(chan struct{})
-		go func() {
-			defer close(acceptDone)
-			for range burst {
-				conn, acceptErr := ln.Accept()
-				if acceptErr != nil {
-					return
-				}
-				accepted <- struct{}{}
-				_ = conn.Close()
+		homun.SyncTest(t, func(t *homun.T) {
+			fabric := &streamFabric{networks: make(map[foundation.Hash]*TunnelNetwork)}
+			clientLocal, err := foundation.GenerateLegacyLocalDestination()
+			if err != nil {
+				t.Fatalf("client dest: %v", err)
 			}
-		}()
+			defer clientLocal.ReleaseSensitive()
+			serverLocal, err := foundation.GenerateLegacyLocalDestination()
+			if err != nil {
+				t.Fatalf("server dest: %v", err)
+			}
+			defer serverLocal.ReleaseSensitive()
 
-		dialCtx, dialCancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
-		defer dialCancel()
-
-		var wg sync.WaitGroup
-		dialErrs := make(chan error, burst)
-		for range burst {
-			wg.Go(func() {
-				conn, dialErr := client.DialStream(dialCtx, ln.Addr().String(), 0)
-				if dialErr != nil {
-					dialErrs <- dialErr
-					return
-				}
-				_ = conn.Close()
+			client, err := NewTunnelNetwork(TunnelNetworkConfig{
+				Destination: clientLocal,
+				Sender:      fabric,
+				Profile:     profile,
 			})
-		}
-		wg.Wait()
-		close(dialErrs)
+			if err != nil {
+				t.Fatalf("client network: %v", err)
+			}
+			defer client.Close()
 
-		// Drain accepted connections briefly without ever hanging on Accept.
-		deadline := time.NewTimer(250 * time.Millisecond)
-		defer deadline.Stop()
-		gotAccepted := 0
-		for gotAccepted < burst {
-			select {
-			case <-accepted:
-				gotAccepted++
-			case <-deadline.C:
-				gotAccepted = -1 - gotAccepted
+			observer := &fastPathTestObserver{TunnelSender: fabric}
+			server, err := NewTunnelNetwork(TunnelNetworkConfig{
+				Destination:       serverLocal,
+				Sender:            fabric,
+				HandshakeObserver: observer,
+				Profile:           profile,
+			})
+			if err != nil {
+				t.Fatalf("server network: %v", err)
 			}
-			if gotAccepted < 0 {
-				gotAccepted = -(gotAccepted + 1)
-				break
-			}
-		}
-		_ = ln.Close()
-		<-acceptDone
+			defer server.Close()
 
-		var firstErr error
-		errCount := 0
-		for dialErr := range dialErrs {
-			errCount++
-			if firstErr == nil {
-				firstErr = dialErr
+			fabric.mu.Lock()
+			fabric.networks[client.localHash] = client
+			fabric.networks[server.localHash] = server
+			fabric.mu.Unlock()
+
+			ln, err := server.ListenStream(t.Context(), ":80")
+			if err != nil {
+				t.Fatalf("ListenStream: %v", err)
 			}
-		}
-		if errCount > 0 || gotAccepted < burst {
-			t.FailureID("streaming:default_profile_shard_burst_drop")
-			t.Fatalf("burst=%d dedicated=%t gomaxprocs=%d clientShardCap=%d accepted=%d dialErrs=%d firstErr=%v tryHits=%d prepareCalls=%d",
-				burst, useDedicated, runtime.GOMAXPROCS(0), cap(client.deliveryQueues[0]),
-				gotAccepted, errCount, firstErr, observer.tryHits.Load(), observer.prepareCalls.Load())
-		}
+			defer ln.Close()
+
+			accepted := make(chan struct{}, burst)
+			acceptDone := make(chan struct{})
+			go func() {
+				defer close(acceptDone)
+				for range burst {
+					conn, acceptErr := ln.Accept()
+					if acceptErr != nil {
+						return
+					}
+					accepted <- struct{}{}
+					_ = conn.Close()
+				}
+			}()
+
+			dialCtx, dialCancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+			defer dialCancel()
+
+			var wg sync.WaitGroup
+			dialErrs := make(chan error, burst)
+			for range burst {
+				wg.Go(func() {
+					conn, dialErr := client.DialStream(dialCtx, ln.Addr().String(), 0)
+					if dialErr != nil {
+						dialErrs <- dialErr
+						return
+					}
+					_ = conn.Close()
+				})
+			}
+			wg.Wait()
+			close(dialErrs)
+
+			// Drain accepted connections briefly without ever hanging on Accept.
+			deadline := time.NewTimer(250 * time.Millisecond)
+			defer deadline.Stop()
+			gotAccepted := 0
+			for gotAccepted < burst {
+				select {
+				case <-accepted:
+					gotAccepted++
+				case <-deadline.C:
+					gotAccepted = -1 - gotAccepted
+				}
+				if gotAccepted < 0 {
+					gotAccepted = -(gotAccepted + 1)
+					break
+				}
+			}
+			_ = ln.Close()
+			<-acceptDone
+
+			var firstErr error
+			errCount := 0
+			for dialErr := range dialErrs {
+				errCount++
+				if firstErr == nil {
+					firstErr = dialErr
+				}
+			}
+			if errCount > 0 || gotAccepted < burst {
+				t.FailureID("streaming:default_profile_shard_burst_drop")
+				t.Fatalf("burst=%d dedicated=%t gomaxprocs=%d clientShardCap=%d accepted=%d dialErrs=%d firstErr=%v tryHits=%d prepareCalls=%d",
+					burst, useDedicated, runtime.GOMAXPROCS(0), cap(client.deliveryQueues[0]),
+					gotAccepted, errCount, firstErr, observer.tryHits.Load(), observer.prepareCalls.Load())
+			}
+		})
 	}, homun.WithChecks(24), homun.WithWorkers(1), homun.WithPropID("tunnel_burst_syn_shard_drop"))
 }
 
