@@ -127,17 +127,16 @@ func TestProbeTargetsRejectsZonedNonPublicIPv6Homun(t *testing.T) {
 			t.Fatalf("baseline unzoned %s unexpectedly probeable", base)
 		}
 		zoned := netip.MustParseAddr(base + "%" + zone)
+		if isProbeableAddr(zoned) {
+			t.FailureID("ssrf:zoned_ipv6_prefix_bypass")
+			t.Fatalf("isProbeableAddr(%s) = true, want false", zoned)
+		}
 		var seed [32]byte
 		seed[0] = 77
 		info, _ := makeDeterministicRI(t.TB(), seed, "f", zoned.String(), strconv.Itoa(int(port)), 2, uint64(time.Now().UnixMilli()))
 		contact := extractRouterAddresses(info)
-		if len(contact.ipv6) == 0 {
-			t.Fatalf("extractRouterAddresses rejected zoned IPv6 %s", zoned)
-		}
-		if isProbeableAddr(contact.ipv6[0]) {
-			t.FailureID("ssrf:zoned_ipv6_prefix_bypass")
-			targets := probeTargets(contact.ipv6, contact.tcpPorts)
-			t.Fatalf("RouterInfo-supplied zoned IPv6 %s passed extractRouterAddresses and isProbeableAddr (targets=%v), want false", contact.ipv6[0], targets)
+		if len(contact.ipv4) != 0 || len(contact.ipv6) != 0 {
+			t.Fatalf("extractRouterAddresses accepted zoned IPv6 %s (ipv4=%v ipv6=%v)", zoned, contact.ipv4, contact.ipv6)
 		}
 	}, homun.WithChecks(40))
 }
@@ -286,17 +285,64 @@ func TestGeneratePrefixTargetQuadrantsDisjointHomun(t *testing.T) {
 		// Sample 128 draws so the production crypto/rand call fails deterministically
 		// on replay for quadrants 0x00, 0x40, and 0x80 (false-pass probability 2^-128).
 		for range 128 {
-			target := generatePrefixTarget(prefix, quad)
+			target := generatePrefixTarget(prefix, 0xC0, quad)
 			if target[0] != prefix {
 				t.Fatalf("target[0] = %#x, want %#x", target[0], prefix)
 			}
 			if got := target[1] & 0xC0; got != quad {
 				t.FailureID("crawler:quadrant_mask_overlap")
-				t.Fatalf("generatePrefixTarget(%#02x, %#02x): top2=%#02x, want %#02x",
+				t.Fatalf("generatePrefixTarget(%#02x, 0xC0, %#02x): top2=%#02x, want %#02x",
 					prefix, quad, got, quad)
 			}
 		}
+		// Verify 2-way (0x80) and 1-way (0x00) branches preserve unconstrained bits.
+		var sawBit6Set, sawBit7Set bool
+		for range 128 {
+			if generatePrefixTarget(prefix, 0x80, 0x00)[1]&0x40 != 0 {
+				sawBit6Set = true
+			}
+			if generatePrefixTarget(prefix, 0x00, 0x00)[1]&0x80 != 0 {
+				sawBit7Set = true
+			}
+		}
+		if !sawBit6Set || !sawBit7Set {
+			t.Fatalf("unconstrained sub-branch bits collapsed (sawBit6Set=%t sawBit7Set=%t)", sawBit6Set, sawBit7Set)
+		}
 	}, homun.WithChecks(60))
+}
+
+func TestIsProbeableAddrRejectsZonedMappedAndTransitionPrefixes(t *testing.T) {
+	t.Parallel()
+	for _, raw := range []string{
+		"::ffff:8.8.8.8%eth0",
+		"64:ff9b::127.0.0.1%eth0",
+		"::127.0.0.1",
+		"100::1",
+		"2001:0:4136:e378:8000:63bf:3fff:fdd2",
+		"2002:a9fe:a9fe::1",
+	} {
+		ip, err := netip.ParseAddr(raw)
+		if err != nil {
+			t.Fatalf("ParseAddr(%q): %v", raw, err)
+		}
+		if isProbeableAddr(ip) {
+			t.Fatalf("isProbeableAddr(%q) = true, want false", raw)
+		}
+	}
+}
+
+func TestExtractRouterAddressesUnmapsIPv4AndRejectsZoned(t *testing.T) {
+	t.Parallel()
+	info, _ := buildSignedTestRouterInfo(t, 2, "NTCP2", "::ffff:203.0.113.5", 12345, nil)
+	contact := extractRouterAddresses(info)
+	if len(contact.ipv4) != 1 || contact.ipv4[0] != netip.MustParseAddr("203.0.113.5") || len(contact.ipv6) != 0 {
+		t.Fatalf("expected unmapped IPv4 contact, got ipv4=%v ipv6=%v", contact.ipv4, contact.ipv6)
+	}
+	zoned, _ := buildSignedTestRouterInfo(t, 2, "NTCP2", "::ffff:203.0.113.5%eth0", 12345, nil)
+	contactZoned := extractRouterAddresses(zoned)
+	if len(contactZoned.ipv4) != 0 || len(contactZoned.ipv6) != 0 {
+		t.Fatalf("expected zoned address rejected, got ipv4=%v ipv6=%v", contactZoned.ipv4, contactZoned.ipv6)
+	}
 }
 
 // --- Non-bug passing hardening tests ---

@@ -155,25 +155,25 @@ func (c *ActiveCrawler) TreeExplore(ctx context.Context, subsystem *node.Subsyst
 	var err error
 
 	// 1. Priority 1: 4-way quadrant exploration for completely empty buckets (0 total peers)
-	dispatched, cont, err = c.exploreBucketBranches(ctx, subsystem, emptyBuckets, []byte{0x00, 0x40, 0x80, 0xC0}, dispatched, maxQueries)
+	dispatched, cont, err = c.exploreBucketBranches(ctx, subsystem, emptyBuckets, 0xC0, []byte{0x00, 0x40, 0x80, 0xC0}, dispatched, maxQueries)
 	if !cont {
 		return dispatched, err
 	}
 
 	// 2. Priority 2: 2-way exploration for severe deficit buckets (0 reachable peers)
-	dispatched, cont, err = c.exploreBucketBranches(ctx, subsystem, severeDeficit, []byte{0x00, 0x80}, dispatched, maxQueries)
+	dispatched, cont, err = c.exploreBucketBranches(ctx, subsystem, severeDeficit, 0x80, []byte{0x00, 0x80}, dispatched, maxQueries)
 	if !cont {
 		return dispatched, err
 	}
 
 	// 3. Priority 3: Single lookup for moderate deficit (1 reachable peer)
-	dispatched, cont, err = c.exploreBucketBranches(ctx, subsystem, moderateDeficit, []byte{0x00}, dispatched, maxQueries)
+	dispatched, cont, err = c.exploreBucketBranches(ctx, subsystem, moderateDeficit, 0x00, []byte{0x00}, dispatched, maxQueries)
 	if !cont {
 		return dispatched, err
 	}
 
 	// 4. Priority 4: Minor deficit (2-3 reachable peers)
-	dispatched, cont, err = c.exploreBucketBranches(ctx, subsystem, minorDeficit, []byte{0x00}, dispatched, maxQueries)
+	dispatched, cont, err = c.exploreBucketBranches(ctx, subsystem, minorDeficit, 0x00, []byte{0x00}, dispatched, maxQueries)
 	if !cont {
 		return dispatched, err
 	}
@@ -199,21 +199,21 @@ func (c *ActiveCrawler) TreeExplore(ctx context.Context, subsystem *node.Subsyst
 	return dispatched, nil
 }
 
-func generatePrefixTarget(prefix byte, subBranch byte) foundation.Hash {
+func generatePrefixTarget(prefix, branchMask, subBranch byte) foundation.Hash {
 	var target foundation.Hash
 	target[0] = prefix
 	_, _ = rand.Read(target[1:])
-	target[1] = (target[1] & 0x3f) | (subBranch & 0xC0)
+	target[1] = (target[1] &^ branchMask) | (subBranch & branchMask)
 	return target
 }
 
-func (c *ActiveCrawler) exploreBucketBranches(ctx context.Context, subsystem *node.Subsystem, buckets []int, branches []byte, dispatched, maxQueries int) (int, bool, error) {
+func (c *ActiveCrawler) exploreBucketBranches(ctx context.Context, subsystem *node.Subsystem, buckets []int, branchMask byte, branches []byte, dispatched, maxQueries int) (int, bool, error) {
 	for _, b := range buckets {
 		for _, branch := range branches {
 			if dispatched >= maxQueries || ctx.Err() != nil {
 				return dispatched, false, ctx.Err()
 			}
-			target := generatePrefixTarget(byte(b), branch)
+			target := generatePrefixTarget(byte(b), branchMask, branch)
 			if err := subsystem.TriggerExplore(ctx, target); err != nil {
 				if errors.Is(err, controlplane.NetworkDatabaseErrRequestManagerFull) ||
 					errors.Is(err, controlplane.NetworkDatabaseErrNoFloodfill) {

@@ -251,11 +251,15 @@ func InspectSU3Archive(su3Data []byte) (peerCount int, floodfillCount int, err e
 		return 0, 0, fmt.Errorf("read su3 zip payload: %w", err)
 	}
 
+	const maxInspectZipEntries = 16384
 	const maxInspectEntries = 4096
 	const maxInspectTotalBytes int64 = 64 << 20
 	var totalBytes int64
 	var inspected int
-	for _, f := range zr.File {
+	for i, f := range zr.File {
+		if i >= maxInspectZipEntries {
+			break
+		}
 		if f.FileInfo().IsDir() {
 			continue
 		}

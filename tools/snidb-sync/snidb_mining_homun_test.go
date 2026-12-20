@@ -488,3 +488,63 @@ func TestLoadCandidatesCorruptAndValidHomun(t *testing.T) {
 		)
 	}, homun.WithChecks(60), homun.WithSwarm(), homun.WithStrictCoverage())
 }
+
+type scriptedSequenceProber struct {
+	mu      sync.Mutex
+	results []EndpointProbe
+	idx     int
+}
+
+func (s *scriptedSequenceProber) ProbeEndpoint(_ context.Context, _, _ string) EndpointProbe {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.idx >= len(s.results) {
+		return EndpointProbe{TLSOk: false, TLSError: "exhausted"}
+	}
+	res := s.results[s.idx]
+	s.idx++
+	return res
+}
+
+func (s *scriptedSequenceProber) ProbeCrossSNI(_ context.Context, _, _ string, _ bool) CrossSNIProbe {
+	return CrossSNIProbe{}
+}
+
+func TestReconcileSingleExistingSlotMixedAndUnconfirmedOutcomes(t *testing.T) {
+	t.Parallel()
+	// Mixed ECMP with healthy QUIC preserves FlagQUIC.
+	p1 := veil.SNIProfile{SlotID: 1, Host: "mixed-ok.example", Flags: veil.SNIFlagServerPQ | veil.SNIFlagQUIC}
+	r1 := &ReconcileResult{}
+	mixedProber := &scriptedSequenceProber{results: []EndpointProbe{
+		{TLSOk: true, TLSServerPQ: true},
+		{TLSOk: true, TLSServerPQ: false},
+	}}
+	reconcileSingleExistingSlot(t.Context(), &p1, EndpointProbe{TLSOk: true, TLSServerPQ: false, QUICSupported: true, QUICStatus: "OK"}, mixedProber, ReconcileOptions{AllowQUICPromotion: true}, r1)
+	if !p1.SupportsQUIC() || !p1.SupportsServerPQ() {
+		t.Fatalf("mixed ECMP with live QUIC altered flags: flags=%#x warnings=%v", p1.Flags, r1.Warnings)
+	}
+
+	// Mixed ECMP with dead QUIC still demotes FlagQUIC.
+	p2 := veil.SNIProfile{SlotID: 2, Host: "mixed-dead.example", Flags: veil.SNIFlagServerPQ | veil.SNIFlagQUIC}
+	r2 := &ReconcileResult{}
+	mixedProber2 := &scriptedSequenceProber{results: []EndpointProbe{
+		{TLSOk: true, TLSServerPQ: true},
+		{TLSOk: true, TLSServerPQ: false},
+	}}
+	reconcileSingleExistingSlot(t.Context(), &p2, EndpointProbe{TLSOk: true, TLSServerPQ: false, QUICSupported: false, QUICStatus: "TIMEOUT"}, mixedProber2, ReconcileOptions{}, r2)
+	if p2.SupportsQUIC() {
+		t.Fatalf("mixed ECMP with dead QUIC kept FlagQUIC: flags=%#x", p2.Flags)
+	}
+
+	// Unconfirmed PQ transition logs a warning and preserves FlagQUIC.
+	p3 := veil.SNIProfile{SlotID: 3, Host: "unconf.example", Flags: veil.SNIFlagServerPQ | veil.SNIFlagQUIC}
+	r3 := &ReconcileResult{}
+	unconfProber := &scriptedSequenceProber{results: []EndpointProbe{
+		{TLSOk: false, TLSError: "timeout"},
+		{TLSOk: false, TLSError: "timeout"},
+	}}
+	reconcileSingleExistingSlot(t.Context(), &p3, EndpointProbe{TLSOk: true, TLSServerPQ: false, QUICSupported: false, QUICStatus: "TIMEOUT"}, unconfProber, ReconcileOptions{}, r3)
+	if !p3.SupportsQUIC() || !p3.SupportsServerPQ() || len(r3.Warnings) == 0 {
+		t.Fatalf("unconfirmed transition flags=%#x warnings=%v", p3.Flags, r3.Warnings)
+	}
+}

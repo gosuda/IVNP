@@ -36,7 +36,11 @@ type atomicWriteFS interface {
 type osAtomicWriteFS struct{}
 
 func (osAtomicWriteFS) CreatePrivate(path string) (atomicTempFile, error) {
-	return CreatePrivate(path)
+	file, err := CreatePrivate(path)
+	if err != nil {
+		return nil, err
+	}
+	return file, nil
 }
 
 func (osAtomicWriteFS) Remove(path string) error {
@@ -58,9 +62,14 @@ func writeAtomicWithFS(fs atomicWriteFS, path string, data []byte, mode os.FileM
 		return err
 	}
 	temporary := file.Name()
-	defer func() { _ = fs.Remove(temporary) }()
-	if err = file.Chmod(mode); err == nil {
-		_, err = file.Write(data)
+	renamed := false
+	defer func() {
+		if !renamed {
+			_ = fs.Remove(temporary)
+		}
+	}()
+	if _, err = file.Write(data); err == nil {
+		err = file.Chmod(mode)
 	}
 	if err == nil {
 		err = file.Sync()
@@ -74,6 +83,7 @@ func writeAtomicWithFS(fs atomicWriteFS, path string, data []byte, mode os.FileM
 	if err = fs.Rename(temporary, path); err != nil {
 		return err
 	}
+	renamed = true
 	return fs.SyncDir(dir)
 }
 

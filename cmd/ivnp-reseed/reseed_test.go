@@ -639,7 +639,7 @@ func TestPackagerSU3AndVerify(t *testing.T) {
 }
 
 func TestTreeExplorationTargets(t *testing.T) {
-	target0 := generatePrefixTarget(0x42, 0x00)
+	target0 := generatePrefixTarget(0x42, 0x80, 0x00)
 	if target0[0] != 0x42 {
 		t.Fatalf("target0[0] = 0x%02x, want 0x42", target0[0])
 	}
@@ -647,7 +647,7 @@ func TestTreeExplorationTargets(t *testing.T) {
 		t.Fatalf("target0[1] bit 7 = 1, want 0 for subBranch 0x00")
 	}
 
-	target1 := generatePrefixTarget(0x42, 0x80)
+	target1 := generatePrefixTarget(0x42, 0x80, 0x80)
 	if target1[0] != 0x42 {
 		t.Fatalf("target1[0] = 0x%02x, want 0x42", target1[0])
 	}

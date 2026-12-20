@@ -19,6 +19,11 @@ var nonPublicProbePrefixes = []netip.Prefix{
 	netip.MustParsePrefix("192.0.0.0/24"),   // IETF protocol assignments
 	netip.MustParsePrefix("198.18.0.0/15"),  // benchmarking, often internal
 	netip.MustParsePrefix("240.0.0.0/4"),    // reserved
+	netip.MustParsePrefix("::/96"),          // deprecated IPv4-compatible IPv6
+	netip.MustParsePrefix("::ffff:0:0/96"),  // IPv4-mapped IPv6 (unmapped before prefix check)
+	netip.MustParsePrefix("100::/64"),       // discard-only prefix (RFC 6666)
+	netip.MustParsePrefix("2001::/32"),      // Teredo transition prefix
+	netip.MustParsePrefix("2002::/16"),      // 6to4 transition prefix
 	netip.MustParsePrefix("fec0::/10"),      // deprecated site-local
 	netip.MustParsePrefix("64:ff9b::/96"),   // NAT64 well-known prefix
 	netip.MustParsePrefix("64:ff9b:1::/48"), // NAT64 local-use prefix
@@ -26,11 +31,14 @@ var nonPublicProbePrefixes = []netip.Prefix{
 
 // isProbeableAddr reports whether ip is a public global unicast address. RouterInfo
 // addresses are attacker-controlled, so private, loopback, link-local, CGNAT,
-// ULA, multicast, and reserved targets are rejected, including IPv4-mapped
-// IPv6 forms of them.
+// ULA, multicast, reserved, transition, discard, NAT64, zoned, and IPv4-mapped
+// IPv6 forms of them are rejected.
 func isProbeableAddr(ip netip.Addr) bool {
+	if ip.Zone() != "" {
+		return false
+	}
 	ip = ip.Unmap()
-	if ip.Zone() != "" || !ip.IsGlobalUnicast() || ip.IsPrivate() {
+	if !ip.IsGlobalUnicast() || ip.IsPrivate() {
 		return false
 	}
 	for _, prefix := range nonPublicProbePrefixes {

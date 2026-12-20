@@ -898,6 +898,10 @@ func extractRouterAddresses(info foundation.NetworkDatabaseRouterInfo) routerCon
 			break
 		}
 		ip, port := parseAddressEndpoint(address)
+		if ip.Zone() != "" {
+			continue
+		}
+		ip = ip.Unmap()
 		if !ip.IsValid() || ip.IsLoopback() || ip.IsUnspecified() || ip.IsLinkLocalUnicast() {
 			continue
 		}
