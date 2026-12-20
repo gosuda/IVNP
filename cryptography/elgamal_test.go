@@ -126,13 +126,18 @@ func TestElGamalDecryptRejectsSmallSubgroupA(t *testing.T) {
 	copy(m[1:33], hash[:])
 	copy(m[33:], plaintext)
 
-	for _, badA := range []*big.Int{big.NewInt(1), new(big.Int).Sub(p, big.NewInt(1))} {
+	for _, badA := range []*big.Int{big.NewInt(1), new(big.Int).Sub(p, big.NewInt(1)), new(big.Int).Sub(p, big.NewInt(2))} {
 		ciphertext := make([]byte, ElGamalCiphertextSize)
 		ciphertext[0], ciphertext[257] = 0, 0
 		badA.FillBytes(ciphertext[1:257])
 		copy(ciphertext[259:], m[:])
 		if _, err := DecryptElGamal(make([]byte, ElGamalPlaintextSize), private, ciphertext); err != ErrElGamal {
-			t.Fatalf("DecryptElGamal accepted small-subgroup a=%s: err=%v", badA.String(), err)
+			t.Fatalf("DecryptElGamal accepted non-subgroup a=%s: err=%v", badA.String(), err)
+		}
+		var badPub ElGamalPublicKey
+		badA.FillBytes(badPub[:])
+		if _, err := EncryptElGamal(make([]byte, ElGamalCiphertextSize), badPub, plaintext); err != ErrElGamal {
+			t.Fatalf("EncryptElGamal accepted non-subgroup y=%s: err=%v", badA.String(), err)
 		}
 	}
 }
