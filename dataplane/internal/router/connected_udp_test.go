@@ -631,3 +631,100 @@ func BenchmarkConnectedUDPSocketWriteAndRead(b *testing.B) {
 		}
 	})
 }
+
+func TestConnectedUDPSocketBatchReadAndWrite(t *testing.T) {
+	recvA, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer recvA.Close()
+	recvB, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer recvB.Close()
+
+	sock, err := NewConnectedUDPSocket(ConnectedUDPSocketConfig{MaxPeers: 8})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sock.Close()
+
+	addrA := recvA.LocalAddr().(*net.UDPAddr).AddrPort()
+	addrB := recvB.LocalAddr().(*net.UDPAddr).AddrPort()
+	// Also use an IPv4-mapped IPv6 address to verify Unmap() canonicalization.
+	mappedA := netip.AddrPortFrom(netip.AddrFrom16(addrA.Addr().As16()), addrA.Port())
+
+	out, err := dataplanessu2.NewBatch(4, 1500)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payloads := []string{"pkt-a-1", "pkt-a-2", "pkt-b-1", "pkt-a-3"}
+	addrs := []netip.AddrPort{addrA, mappedA, addrB, addrA}
+	for i, p := range payloads {
+		copy(out.Packets()[i].Data, p)
+		out.Packets()[i].Len = len(p)
+		out.Packets()[i].Addr = addrs[i]
+	}
+
+	written, err := sock.WriteBatchPrefix(out, 4)
+	if err != nil || written != 4 {
+		t.Fatalf("WriteBatchPrefix = (%d, %v), want (4, nil)", written, err)
+	}
+	if got := sock.PeerCount(); got != 2 {
+		t.Fatalf("PeerCount = %d, want 2 (mappedA canonicalized to addrA)", got)
+	}
+
+	// Echo packets back from both receivers and read them in a single ReadBatch.
+	echoFrom := func(conn *net.UDPConn, count int) {
+		buf := make([]byte, 256)
+		for range count {
+			_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+			n, from, rErr := conn.ReadFromUDPAddrPort(buf)
+			if rErr != nil {
+				t.Errorf("receiver read: %v", rErr)
+				return
+			}
+			if _, wErr := conn.WriteToUDPAddrPort(buf[:n], from); wErr != nil {
+				t.Errorf("receiver echo: %v", wErr)
+				return
+			}
+		}
+	}
+	echoFrom(recvA, 3)
+	echoFrom(recvB, 1)
+
+	in, err := dataplanessu2.NewBatch(8, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = sock.SetReadDeadline(time.Now().Add(2 * time.Second))
+	received := 0
+	for received < 4 {
+		n, rErr := sock.ReadBatch(in)
+		if rErr != nil {
+			t.Fatalf("ReadBatch = (%d, %v)", n, rErr)
+		}
+		received += n
+	}
+
+	// Verify ReadBatch returns ErrDatagramTruncated when a slot buffer is smaller than payload.
+	smallBatch, err := dataplanessu2.NewBatch(2, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lease, ok := pool.AcquireLease(10)
+	if !ok {
+		t.Fatal("AcquireLease failed")
+	}
+	dst, _ := lease.Bytes(10)
+	copy(dst, []byte("0123456789"))
+	sock.ingress <- connectedUDPPacket{lease: lease, remote: addrA, n: 10}
+	n, rErr := sock.ReadBatch(smallBatch)
+	if n != 1 || !errors.Is(rErr, dataplanessu2.ErrDatagramTruncated) {
+		t.Fatalf("truncated ReadBatch = (%d, %v), want (1, ErrDatagramTruncated)", n, rErr)
+	}
+	if smallBatch.Packets()[0].Len != 4 || string(smallBatch.Packets()[0].Data[:4]) != "0123" {
+		t.Fatalf("truncated slot = %q (len %d)", smallBatch.Packets()[0].Data[:smallBatch.Packets()[0].Len], smallBatch.Packets()[0].Len)
+	}
+}

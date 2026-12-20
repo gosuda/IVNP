@@ -141,7 +141,7 @@ func TestPlanGSORun(t *testing.T) {
 }
 
 func TestEncodeGSOCmsgLayout(t *testing.T) {
-	var ctrl [64]byte
+	var ctrl [128]byte
 	for i := range ctrl {
 		ctrl[i] = 0xAA
 	}
@@ -358,5 +358,89 @@ func TestLinuxUDPGSORuntimeFallbackOnError(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestParseRecvCmsgsChainedRXQAndUDPGRO(t *testing.T) {
+	var ctrl [128]byte
+	// First cmsg: SOL_SOCKET / SO_RXQ_OVFL (uint32 = 17)
+	off := 0
+	binary.LittleEndian.PutUint64(ctrl[off:off+8], uint64(syscall.CmsgLen(4)))
+	binary.LittleEndian.PutUint32(ctrl[off+8:off+12], uint32(syscall.SOL_SOCKET))
+	binary.LittleEndian.PutUint32(ctrl[off+12:off+16], uint32(soRXQOverflow))
+	binary.LittleEndian.PutUint32(ctrl[off+syscall.CmsgLen(0):off+syscall.CmsgLen(0)+4], 17)
+	off += syscall.CmsgSpace(4)
+
+	// Second cmsg: IPPROTO_UDP / UDP_GRO (primary Linux ABI: CmsgLen(4) int32 = 1280)
+	binary.LittleEndian.PutUint64(ctrl[off:off+8], uint64(syscall.CmsgLen(4)))
+	binary.LittleEndian.PutUint32(ctrl[off+8:off+12], uint32(syscall.IPPROTO_UDP))
+	binary.LittleEndian.PutUint32(ctrl[off+12:off+16], uint32(udpGRO))
+	binary.LittleEndian.PutUint32(ctrl[off+syscall.CmsgLen(0):off+syscall.CmsgLen(0)+4], 1280)
+	off += syscall.CmsgSpace(4)
+
+	drops, hasDrops, gsoSize, hasGSO, malformed := parseRecvCmsgs(ctrl[:], off)
+	if !hasDrops || drops != 17 || !hasGSO || gsoSize != 1280 || malformed {
+		t.Fatalf("parseRecvCmsgs = (drops=%d,%v gso=%d,%v malformed=%v)", drops, hasDrops, gsoSize, hasGSO, malformed)
+	}
+
+	// Malformed negative int32 GRO value must set malformedGRO=true.
+	binary.LittleEndian.PutUint32(ctrl[syscall.CmsgSpace(4)+syscall.CmsgLen(0):syscall.CmsgSpace(4)+syscall.CmsgLen(0)+4], ^uint32(0))
+	_, _, _, _, malformed = parseRecvCmsgs(ctrl[:], off)
+	if !malformed {
+		t.Fatal("negative int32 UDP_GRO value did not flag malformedGRO")
+	}
+
+	// Defensive 2-byte uint16 GRO fallback.
+	clear(ctrl[:])
+	binary.LittleEndian.PutUint64(ctrl[0:8], uint64(syscall.CmsgLen(2)))
+	binary.LittleEndian.PutUint32(ctrl[8:12], uint32(syscall.IPPROTO_UDP))
+	binary.LittleEndian.PutUint32(ctrl[12:16], uint32(udpGRO))
+	binary.LittleEndian.PutUint16(ctrl[syscall.CmsgLen(0):syscall.CmsgLen(0)+2], 1200)
+	_, _, gsoSize, hasGSO, malformed = parseRecvCmsgs(ctrl[:], syscall.CmsgSpace(2))
+	if !hasGSO || gsoSize != 1200 || malformed {
+		t.Fatalf("2-byte GRO fallback = (gso=%d,%v malformed=%v)", gsoSize, hasGSO, malformed)
+	}
+}
+
+func TestDrainGROPendingSplitsWipesAndClampsTruncation(t *testing.T) {
+	g := newUDPGROState()
+	addr := netip.MustParseAddrPort("127.0.0.1:4444")
+	// Slot 0: 2500 bytes split by gsoSize=1000 -> [1000, 1000, 500].
+	for i := range 2500 {
+		g.bufs[0][i] = byte((i % 251) + 1)
+	}
+	g.pending[0] = groPendingBuf{slot: 0, msgLen: 2500, gsoSize: 1000, addr: addr, hasGSO: true}
+	// Slot 1: 0-byte non-GSO datagram.
+	g.pending[1] = groPendingBuf{slot: 1, msgLen: 0, addr: addr, hasGSO: false}
+	g.count = 2
+
+	// Batch with 2 slots of 800 bytes forces truncation clamping AND partial drain.
+	b, err := NewBatch(2, 800)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, trunc := drainGROPending(g, b)
+	if out != 2 || !trunc {
+		t.Fatalf("first drain = (%d, %v), want (2, true)", out, trunc)
+	}
+	if b.Packets()[0].Len != 800 || b.Packets()[1].Len != 800 {
+		t.Fatalf("clamped lens = (%d, %d), want (800, 800)", b.Packets()[0].Len, b.Packets()[1].Len)
+	}
+
+	// Second drain emits the 500-byte tail (wiping slot 0) plus the 0-byte packet.
+	out, trunc = drainGROPending(g, b)
+	if out != 2 || trunc {
+		t.Fatalf("second drain = (%d, %v), want (2, false)", out, trunc)
+	}
+	if b.Packets()[0].Len != 500 || b.Packets()[1].Len != 0 {
+		t.Fatalf("tail lens = (%d, %d), want (500, 0)", b.Packets()[0].Len, b.Packets()[1].Len)
+	}
+	if g.count != 0 {
+		t.Fatalf("remaining pending = %d, want 0", g.count)
+	}
+	for i := range 2500 {
+		if g.bufs[0][i] != 0 {
+			t.Fatalf("slot 0 byte %d not wiped: %x", i, g.bufs[0][i])
+		}
 	}
 }

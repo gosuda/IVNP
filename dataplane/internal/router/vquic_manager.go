@@ -1244,7 +1244,7 @@ func (m *VQUICManager) Start(parent context.Context, bindings TransportBindings)
 		batchConn = existing
 	} else {
 		var batchErr error
-		batchConn, batchErr = dataplanessu2.NewUDPBatchConn(bindings.VQUIC)
+		batchConn, batchErr = dataplanessu2.NewUDPBatchConnWithOptions(bindings.VQUIC, dataplanessu2.BatchOptions{EnableGRO: true})
 		if batchErr != nil {
 			return batchErr
 		}

@@ -899,7 +899,7 @@ type sharedUDPBinding struct {
 }
 
 func newSharedUDPBinding(mux *SharedPortMux, key string, raw UDPSocket) *sharedUDPBinding {
-	batchConn, _ := dataplanessu2.NewUDPBatchConn(raw)
+	batchConn, _ := dataplanessu2.NewUDPBatchConnWithOptions(raw, dataplanessu2.BatchOptions{EnableGRO: true})
 	b := &sharedUDPBinding{
 		mux:          mux,
 		key:          key,

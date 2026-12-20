@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	dataplanessu2 "gosuda.org/ivnp/dataplane/internal/transport/ssu2"
 	"gosuda.org/ivnp/internal/pool"
 )
 
@@ -44,10 +45,11 @@ type ConnectedUDPSocketConfig struct {
 }
 
 type connectedUDPPeer struct {
-	remote    netip.AddrPort
-	conn      net.Conn
-	lastUsed  atomic.Int64
-	closeOnce sync.Once
+	remote      netip.AddrPort
+	conn        net.Conn
+	batchWriter *dataplanessu2.ConnectedBatchWriter
+	lastUsed    atomic.Int64
+	closeOnce   sync.Once
 }
 
 func (p *connectedUDPPeer) close() {
@@ -88,11 +90,15 @@ type ConnectedUDPSocket struct {
 	closeOnce        sync.Once
 	wg               sync.WaitGroup
 	closedFlag       atomic.Bool
+	nativeDialer     bool
 	// +checklocks:mu
 	closed bool
 }
 
-var _ UDPSocket = (*ConnectedUDPSocket)(nil)
+var (
+	_ UDPSocket             = (*ConnectedUDPSocket)(nil)
+	_ ssu2BatchCapabilities = (*ConnectedUDPSocket)(nil)
+)
 
 // NewConnectedUDPSocket creates an outbound-only connected-UDP socket pool
 // without opening any OS sockets until the first WriteTo call.
@@ -105,6 +111,7 @@ func NewConnectedUDPSocket(config ConnectedUDPSocketConfig) (*ConnectedUDPSocket
 	ingressCap := cmp.Or(config.IngressCap, defaultConnectedUDPIngressCap)
 	dialCtx, dialCancel := context.WithCancel(context.Background())
 	dialFn := config.DialUDP
+	nativeDialer := false
 	if dialFn == nil && config.DialUDPWithContext != nil {
 		dialWithCtx := config.DialUDPWithContext
 		dialFn = func(remote netip.AddrPort) (net.Conn, error) {
@@ -113,6 +120,7 @@ func NewConnectedUDPSocket(config ConnectedUDPSocketConfig) (*ConnectedUDPSocket
 	}
 	if dialFn == nil {
 		dialFn = dialNativeConnectedUDP
+		nativeDialer = true
 	}
 	nowFn := config.Now
 	if nowFn == nil {
@@ -133,6 +141,7 @@ func NewConnectedUDPSocket(config ConnectedUDPSocketConfig) (*ConnectedUDPSocket
 		ingress:      make(chan connectedUDPPacket, ingressCap),
 		deadlineWake: make(chan struct{}, 1),
 		done:         make(chan struct{}),
+		nativeDialer: nativeDialer,
 	}
 	empty := make(map[netip.AddrPort]*connectedUDPPeer)
 	s.peersSnap.Store(&empty)
@@ -433,6 +442,181 @@ func (s *ConnectedUDPSocket) WriteToUDPAddrPort(b []byte, addr netip.AddrPort) (
 	return n, nil
 }
 
+// KernelDrops reports kernel receive-queue drop accounting (not tracked on
+// per-peer connected sockets).
+func (s *ConnectedUDPSocket) KernelDrops() uint64 { return 0 }
+
+// KernelDropAccounting reports whether kernel drop accounting is enabled.
+func (s *ConnectedUDPSocket) KernelDropAccounting() bool { return false }
+
+// VectorIOEnabled reports whether per-peer connected sockets use Linux
+// sendmmsg/GSO batch I/O.
+func (s *ConnectedUDPSocket) VectorIOEnabled() bool {
+	return s != nil && s.nativeDialer && dataplanessu2.KernelVectorSupported()
+}
+
+func deliverConnectedUDPBatchSlot(slot *dataplanessu2.Datagram, pkt connectedUDPPacket) bool {
+	truncated := pkt.truncated
+	slot.Len = 0
+	slot.Addr = pkt.remote
+	slot.Zone = 0
+	if pkt.lease != nil {
+		if data, ok := pkt.lease.Bytes(pkt.n); ok {
+			slot.Len = copy(slot.Data, data)
+			if len(data) > len(slot.Data) {
+				truncated = true
+			}
+		}
+		pkt.lease.Release()
+	}
+	return truncated
+}
+
+// ReadBatch receives one or more queued inbound datagrams across connected
+// peer sockets into b without per-datagram syscall overhead.
+func (s *ConnectedUDPSocket) ReadBatch(b *dataplanessu2.Batch) (int, error) {
+	if s == nil || b == nil {
+		return 0, dataplanessu2.ErrInvalidBatch
+	}
+	packets := b.Packets()
+	if len(packets) == 0 {
+		return 0, dataplanessu2.ErrInvalidBatch
+	}
+	for i := range packets {
+		if len(packets[i].Data) == 0 || len(packets[i].Data) > dataplanessu2.MaxDatagramSize {
+			return 0, dataplanessu2.ErrInvalidDatagram
+		}
+		packets[i].Len = 0
+	}
+
+	var timer *time.Timer
+	defer func() {
+		if timer != nil {
+			s.releaseReadTimer(timer)
+		}
+	}()
+
+	var first connectedUDPPacket
+	for {
+		if s.closedFlag.Load() {
+			return 0, net.ErrClosed
+		}
+		dlNano := s.readDeadlineNano.Load()
+		var remaining time.Duration
+		if dlNano != 0 {
+			remaining = time.Duration(dlNano - s.now().UnixNano())
+			if remaining <= 0 {
+				return 0, os.ErrDeadlineExceeded
+			}
+		}
+
+		select {
+		case first = <-s.ingress:
+			goto drain
+		case <-s.done:
+			return 0, net.ErrClosed
+		default:
+		}
+
+		var timerC <-chan time.Time
+		if dlNano != 0 {
+			if timer == nil {
+				timer = s.acquireReadTimer(remaining)
+			} else {
+				timer.Reset(remaining)
+			}
+			timerC = timer.C
+		} else if timer != nil {
+			timer.Stop()
+		}
+
+		select {
+		case first = <-s.ingress:
+			goto drain
+		case <-s.done:
+			return 0, net.ErrClosed
+		case <-timerC:
+			return 0, os.ErrDeadlineExceeded
+		case <-s.deadlineWake:
+		}
+	}
+
+drain:
+	truncated := deliverConnectedUDPBatchSlot(&packets[0], first)
+	count := 1
+	for count < len(packets) {
+		select {
+		case pkt := <-s.ingress:
+			if deliverConnectedUDPBatchSlot(&packets[count], pkt) {
+				truncated = true
+			}
+			count++
+		default:
+			if truncated {
+				return count, dataplanessu2.ErrDatagramTruncated
+			}
+			return count, nil
+		}
+	}
+	if truncated {
+		return count, dataplanessu2.ErrDatagramTruncated
+	}
+	return count, nil
+}
+
+// WriteBatchPrefix transmits the first count datagrams in b by grouping
+// consecutive same-peer runs over each peer's ConnectedBatchWriter.
+func (s *ConnectedUDPSocket) WriteBatchPrefix(b *dataplanessu2.Batch, count int) (int, error) {
+	if s == nil || b == nil {
+		return 0, dataplanessu2.ErrInvalidBatch
+	}
+	packets := b.Packets()
+	if count < 1 || count > len(packets) {
+		return 0, dataplanessu2.ErrInvalidBatch
+	}
+	var remotes [dataplanessu2.MaxBatch]netip.AddrPort
+	for i := range count {
+		pkt := &packets[i]
+		if pkt.Len < 0 || pkt.Len > len(pkt.Data) || pkt.Len > dataplanessu2.MaxDatagramSize {
+			return 0, dataplanessu2.ErrInvalidDatagram
+		}
+		if !pkt.Addr.IsValid() || pkt.Addr.Port() == 0 {
+			return 0, errConnectedUDPAddress
+		}
+		remotes[i] = netip.AddrPortFrom(pkt.Addr.Addr().Unmap(), pkt.Addr.Port())
+	}
+
+	written := 0
+	for runStart := 0; runStart < count; {
+		remote := remotes[runStart]
+		runEnd := runStart + 1
+		for runEnd < count && remotes[runEnd] == remote {
+			runEnd++
+		}
+		peer, err := s.ensurePeer(remote)
+		if err != nil {
+			return written, err
+		}
+		n, writeErr := peer.batchWriter.WriteBatchRange(b, runStart, runEnd)
+		written += n
+		if n > 0 {
+			peer.lastUsed.Store(s.now().UnixNano())
+		}
+		if writeErr != nil {
+			s.dropPeerEntry(remote, peer)
+			if s.closedFlag.Load() {
+				return written, net.ErrClosed
+			}
+			if errors.Is(writeErr, net.ErrClosed) {
+				return written, errConnectedUDPPeerClosed
+			}
+			return written, writeErr
+		}
+		runStart = runEnd
+	}
+	return written, nil
+}
+
 func (s *ConnectedUDPSocket) ensurePeer(remote netip.AddrPort) (*connectedUDPPeer, error) {
 	if s.closedFlag.Load() {
 		return nil, net.ErrClosed
@@ -475,7 +659,11 @@ func (s *ConnectedUDPSocket) ensurePeer(remote netip.AddrPort) (*connectedUDPPee
 		return nil, err
 	}
 
-	peer := &connectedUDPPeer{remote: remote, conn: conn}
+	peer := &connectedUDPPeer{
+		remote:      remote,
+		conn:        conn,
+		batchWriter: dataplanessu2.NewConnectedBatchWriter(conn),
+	}
 	peer.lastUsed.Store(s.now().UnixNano())
 
 	s.mu.Lock()
