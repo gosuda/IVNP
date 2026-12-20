@@ -28,6 +28,13 @@ IVNP enforces a 10-layer unidirectional dependency graph (`L0` through `L9`) ver
 - Only `controlplane` resolves peers, prepares routes, and mutates routing policy; `dataplane` executes installed sessions and circuits without importing control, client, node, or persistent-state packages.
 - Wire parsers in `internal/wire` and `foundation` must operate without heap allocations over caller-owned buffers, and sensitive cryptographic key buffers must be wiped on release.
 - Non-test files must not import `"unsafe"` outside the explicit allowlist in `architecture/architecture_test.go`.
+- Use `internal/netaddr` instead of `net.ParseIP`, `internal/ascii` for strict ASCII hostname/scheme/token checks, and `internal/bounds` instead of direct `io.ReadAll` (enforced by `architecture/architecture_test.go`).
+
+### Sibling-Path Symmetry & Testing Conventions
+
+When fixing a security, concurrency, boundary, or error-handling defect on one code path, audit and test its symmetric counterpart in the same pull request (for example: `Encrypt`/`Decrypt`, `LocalRouterInfo` `*AndPublish`/`ReleaseSensitive`, `VQUIC`/`SSU2` Peer Test and AutoNAT, `upnp.Describe`/`soap.callResponse`, and `controlplane/internal/reseed`/`cmd/ivnp-reseed`).
+
+Follow the `Red -> Symmetry -> Green` cycle and role-based test filenames defined in [docs/testing-and-simulation.md](docs/testing-and-simulation.md): `<subject>_test.go`, `<subject>_homun_test.go`, `<subject>_alloc_guard_test.go`, and `fuzz_parse_test.go`. Do not add new `*_mining_homun_test.go` or version-numbered test files.
 
 ### Pre-Submission Verification
 
