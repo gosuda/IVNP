@@ -600,4 +600,12 @@ func TestSSU2PeerTestRespectsExplicitEndpoint(t *testing.T) {
 	if info.Reachability() != router.ReachabilityReachable {
 		t.Fatalf("SSU2 PeerTest via natMappingPublisher downgraded explicit endpoint: reachability=%v", info.Reachability())
 	}
+	info.SetReachability(router.ReachabilityFirewalled)
+	pubNoSSU2 := &natMappingPublisher{localInfo: info}
+	publishSSU2PeerTestResult(context.Background(), pubNoSSU2, nil, nil, info, dataplane.RouterPeerTestResult{
+		Outcome: dataplane.RouterPeerTestOK,
+	}, slog.Default())
+	if info.Reachability() != router.ReachabilityFirewalled {
+		t.Fatalf("SSU2 PeerTestOK without active SSU2 mapping promoted reachability=%v", info.Reachability())
+	}
 }
