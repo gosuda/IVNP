@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -409,9 +410,22 @@ func TestMiningUPnPSOAPRejectsCrossOriginRedirectsAndOriginMismatch(t *testing.T
 		t.Fatal("ExternalAddress accepted mismatched Location and ControlURL origins")
 	}
 
-	for _, bad := range []string{"http://router-\u212a.local:5000/desc.xml", "http://192.168.1.1:080/desc.xml"} {
+	for _, bad := range []string{"http://router-\u212a.local:5000/desc.xml", "http://192.168.1.1:080/desc.xml", "http://192.168.1.1:/desc.xml"} {
 		if _, err := parseHTTPURL(bad); err == nil {
 			t.Fatalf("parseHTTPURL accepted invalid URL %q", bad)
 		}
+	}
+
+	deep := strings.Repeat("<device><deviceList>", 20) + strings.Repeat("</deviceList></device>", 20)
+	if _, err := parseDescription(strings.NewReader("<root>" + deep + "</root>")); err == nil {
+		t.Fatal("parseDescription accepted deeply nested XML")
+	}
+	locMismatch, _ := url.Parse("http://169.254.169.254/desc.xml")
+	if locationMatchesSender(locMismatch, &net.UDPAddr{IP: net.IPv4(192, 168, 1, 1), Port: 1900}) {
+		t.Fatal("locationMatchesSender accepted mismatched sender IP")
+	}
+	locMatch, _ := url.Parse("http://192.168.1.1:5000/desc.xml")
+	if !locationMatchesSender(locMatch, &net.UDPAddr{IP: net.IPv4(192, 168, 1, 1), Port: 1900}) {
+		t.Fatal("locationMatchesSender rejected matching sender IP")
 	}
 }

@@ -676,4 +676,23 @@ func TestMiningNATPMPHandlesRFC6886ErrorResponses(t *testing.T) {
 			t.Fatalf("unexpected address: %v", addr.Address)
 		}
 	})
+
+	t.Run("SkipCapReturnsMalformedWithoutStorm", func(t *testing.T) {
+		var requests atomic.Int32
+		server, client := localMock(t, func(conn *net.UDPConn, peer *net.UDPAddr, _ []byte) {
+			requests.Add(1)
+			stale := []byte{protocolVersion, udpMappingOpcode | responseBit, 0, 5, 0, 0, 0, 7}
+			for range 40 {
+				_, _ = conn.WriteToUDP(stale, peer)
+			}
+		})
+		defer server.Close()
+		_, err := client.PublicAddress(context.Background())
+		if !errors.Is(err, ErrMalformedResponse) {
+			t.Fatalf("PublicAddress flood err = %v, want ErrMalformedResponse", err)
+		}
+		if got := requests.Load(); got != 1 {
+			t.Fatalf("requests = %d, want 1 (no retransmission storm)", got)
+		}
+	})
 }

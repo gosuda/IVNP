@@ -1,6 +1,7 @@
 package upnp
 
 import (
+	"bytes"
 	"context"
 	"encoding/xml"
 	"fmt"
@@ -98,9 +99,42 @@ type service struct {
 	ControlURL  string `xml:"controlURL"`
 }
 
+const (
+	maxDescriptionDepth    = 16
+	maxDescriptionElements = 4096
+)
+
 func parseDescription(reader io.Reader) (deviceDescription, error) {
+	raw, err := io.ReadAll(io.LimitReader(reader, (1<<20)+1))
+	if err != nil {
+		return deviceDescription{}, fmt.Errorf("upnp: parse device description: %w", err)
+	}
+	if len(raw) > 1<<20 {
+		return deviceDescription{}, fmt.Errorf("upnp: device description exceeds 1 MiB")
+	}
+	depthCheck := xml.NewDecoder(bytes.NewReader(raw))
+	depth, elements := 0, 0
+	for {
+		tok, tokErr := depthCheck.Token()
+		if tokErr == io.EOF {
+			break
+		}
+		if tokErr != nil {
+			return deviceDescription{}, fmt.Errorf("upnp: parse device description: %w", tokErr)
+		}
+		switch tok.(type) {
+		case xml.StartElement:
+			depth++
+			elements++
+			if depth > maxDescriptionDepth || elements > maxDescriptionElements {
+				return deviceDescription{}, fmt.Errorf("upnp: device description exceeds nesting or element limit")
+			}
+		case xml.EndElement:
+			depth--
+		}
+	}
 	var description deviceDescription
-	decoder := xml.NewDecoder(reader)
+	decoder := xml.NewDecoder(bytes.NewReader(raw))
 	if err := decoder.Decode(&description); err != nil {
 		return deviceDescription{}, fmt.Errorf("upnp: parse device description: %w", err)
 	}

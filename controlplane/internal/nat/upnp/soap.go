@@ -205,8 +205,13 @@ func validateGateway(gateway Gateway) error {
 	if _, err := parseHTTPURL(gateway.ControlURL.String()); err != nil {
 		return fmt.Errorf("upnp: invalid gateway control URL: %w", err)
 	}
-	if gateway.Location != nil && !sameOrigin(gateway.Location, gateway.ControlURL) {
-		return fmt.Errorf("upnp: control URL origin does not match gateway location")
+	if gateway.Location != nil {
+		if _, err := parseHTTPURL(gateway.Location.String()); err != nil {
+			return fmt.Errorf("upnp: invalid gateway location: %w", err)
+		}
+		if !sameOrigin(gateway.Location, gateway.ControlURL) {
+			return fmt.Errorf("upnp: control URL origin does not match gateway location")
+		}
 	}
 	return nil
 }
@@ -459,6 +464,11 @@ func readSOAPScalarText(decoder *xml.Decoder, start xml.StartElement) (string, e
 	}
 }
 
+const (
+	maxSOAPDepth            = 16
+	maxSOAPElementTextBytes = 512
+)
+
 func readSOAPElementText(decoder *xml.Decoder, start xml.StartElement) (string, error) {
 	var text strings.Builder
 	depth := 1
@@ -470,13 +480,25 @@ func readSOAPElementText(decoder *xml.Decoder, start xml.StartElement) (string, 
 		switch value := token.(type) {
 		case xml.StartElement:
 			depth++
+			if depth > maxSOAPDepth {
+				return "", errMalformedSOAPFault
+			}
 		case xml.EndElement:
 			depth--
 			if depth == 0 && value.Name != start.Name {
 				return "", errMalformedSOAPFault
 			}
 		case xml.CharData:
-			text.Write([]byte(value))
+			for _, b := range value {
+				if text.Len() >= maxSOAPElementTextBytes {
+					break
+				}
+				if b < 0x20 || b == 0x7f {
+					text.WriteByte(' ')
+				} else {
+					text.WriteByte(b)
+				}
+			}
 		}
 	}
 	return strings.TrimSpace(text.String()), nil
