@@ -228,7 +228,7 @@ func TestSSU2SessionConfirmedFragmentReassembly(t *testing.T) {
 	}
 }
 
-func handshakeDateTimePayload(t *testing.T, timestamp uint32) []byte {
+func handshakeDateTimePayload(t testing.TB, timestamp uint32) []byte {
 	t.Helper()
 	var dateTime [4]byte
 	binary.BigEndian.PutUint32(dateTime[:], timestamp)

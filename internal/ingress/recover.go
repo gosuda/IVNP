@@ -73,9 +73,14 @@ func Report(value any, reporter Reporter, boundary Boundary, peer net.Addr) erro
 	return err
 }
 
-func peerString(peer net.Addr) string {
+func peerString(peer net.Addr) (addr string) {
 	if peer == nil {
 		return ""
 	}
+	defer func() {
+		if recover() != nil {
+			addr = ""
+		}
+	}()
 	return peer.String()
 }

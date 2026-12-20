@@ -68,6 +68,7 @@ type elGamalGroupParameters struct {
 	pMinusTwo *big.Int
 	one       *big.Int
 	two       *big.Int
+	qBytes    [ElGamalPrivateKeySize]byte
 }
 
 // elGamalGroup returns immutable RFC 3526 MODP group 14 parameters. Callers
@@ -79,12 +80,14 @@ var elGamalGroup = sync.OnceValues(func() (elGamalGroupParameters, error) {
 	}
 	one := big.NewInt(1)
 	two := big.NewInt(2)
-	return elGamalGroupParameters{
+	params := elGamalGroupParameters{
 		p:         p,
 		pMinusTwo: new(big.Int).Sub(p, two),
 		one:       one,
 		two:       two,
-	}, nil
+	}
+	new(big.Int).Rsh(p, 1).FillBytes(params.qBytes[:])
+	return params, nil
 })
 
 func elGamalParameters() (p, pMinusTwo *big.Int, err error) {
@@ -115,6 +118,7 @@ func generateElGamalKeyPair(random io.Reader) (public ElGamalPublicKey, private 
 		return public, private, err
 	}
 	x.Add(x, params.one) // 1 <= x <= p - 2
+	defer clear(x.Bits()[:cap(x.Bits())])
 	x.FillBytes(private[:])
 	new(big.Int).Exp(params.two, x, params.p).FillBytes(public[:])
 	return public, private, nil
@@ -122,11 +126,13 @@ func generateElGamalKeyPair(random io.Reader) (public ElGamalPublicKey, private 
 
 // ElGamalPublicFromPrivate derives the public key from an existing private key.
 func ElGamalPublicFromPrivate(private ElGamalPrivateKey) (public ElGamalPublicKey, err error) {
+	defer clear(private[:])
 	params, err := elGamalGroup()
 	if err != nil {
 		return public, err
 	}
 	x := new(big.Int).SetBytes(private[:])
+	defer clear(x.Bits()[:cap(x.Bits())])
 	if x.Sign() <= 0 || x.Cmp(params.pMinusTwo) > 0 {
 		return public, ErrElGamal
 	}
@@ -149,7 +155,7 @@ func encryptElGamal(random io.Reader, dst []byte, public ElGamalPublicKey, plain
 		return nil, err
 	}
 	y := new(big.Int).SetBytes(public[:])
-	if y.Sign() <= 0 || y.Cmp(params.p) >= 0 {
+	if y.Cmp(params.two) < 0 || y.Cmp(params.pMinusTwo) > 0 || big.Jacobi(y, params.p) != 1 {
 		return nil, ErrElGamal
 	}
 	k, err := rand.Int(random, params.pMinusTwo)
@@ -157,15 +163,22 @@ func encryptElGamal(random io.Reader, dst []byte, public ElGamalPublicKey, plain
 		return nil, err
 	}
 	k.Add(k, params.one) // 1 <= k <= p - 2
+	defer clear(k.Bits()[:cap(k.Bits())])
 
 	a := new(big.Int).Exp(params.two, k, params.p)
 	shared := new(big.Int).Exp(y, k, params.p)
+	defer clear(shared.Bits()[:cap(shared.Bits())])
 	var m [255]byte
+	defer clear(m[:])
 	m[0] = 0xff
 	hash := sha256.Sum256(plaintext)
+	defer clear(hash[:])
 	copy(m[1:33], hash[:])
 	copy(m[33:], plaintext)
-	b := new(big.Int).Mul(shared, new(big.Int).SetBytes(m[:]))
+	mInt := new(big.Int).SetBytes(m[:])
+	defer clear(mInt.Bits()[:cap(mInt.Bits())])
+	b := new(big.Int).Mul(shared, mInt)
+	defer clear(b.Bits()[:cap(b.Bits())])
 	b.Mod(b, params.p)
 
 	out := dst[:ElGamalCiphertextSize]
@@ -180,6 +193,7 @@ func encryptElGamal(random io.Reader, dst []byte, public ElGamalPublicKey, plain
 // The private exponent is handled only by constant-time filippo.io/bigmod
 // arithmetic, so decryption time does not depend on the private key.
 func DecryptElGamal(dst []byte, private ElGamalPrivateKey, ciphertext []byte) ([]byte, error) {
+	defer clear(private[:])
 	if len(dst) < ElGamalPlaintextSize || len(ciphertext) != ElGamalCiphertextSize || ciphertext[0] != 0 || ciphertext[257] != 0 {
 		return nil, ErrElGamal
 	}
@@ -196,8 +210,17 @@ func DecryptElGamal(dst []byte, private ElGamalPrivateKey, ciphertext []byte) ([
 	if x.IsZero()|x.IsMinusOne(p) != 0 {
 		return nil, ErrElGamal
 	}
+	params, err := elGamalGroup()
+	if err != nil {
+		return nil, err
+	}
+	// Require 2 <= a <= p-2 and membership in the prime-order q subgroup
+	// (a^q == 1 mod p) so cofactor-2 elements (including p-a) cannot leak x mod 2.
 	a, err := bigmod.NewNat().SetBytes(ciphertext[1:257], p)
-	if err != nil || a.IsZero() == 1 {
+	if err != nil || a.IsZero()|a.IsOne()|a.IsMinusOne(p) != 0 {
+		return nil, ErrElGamal
+	}
+	if bigmod.NewNat().Exp(a, params.qBytes[:], p).IsOne() != 1 {
 		return nil, ErrElGamal
 	}
 	b, err := bigmod.NewNat().SetBytes(ciphertext[258:], p)
