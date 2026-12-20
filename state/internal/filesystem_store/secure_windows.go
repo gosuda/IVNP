@@ -269,7 +269,7 @@ func SyncCreated(file *os.File) error {
 	return file.Sync()
 }
 
-func replaceAtomic(from, to string) error {
+func (osAtomicWriteFS) Rename(from, to string) error {
 	source, err := diskPath(from)
 	if err != nil {
 		return err
@@ -279,6 +279,10 @@ func replaceAtomic(from, to string) error {
 		return err
 	}
 	return windows.MoveFileEx(source, target, windows.MOVEFILE_REPLACE_EXISTING|windows.MOVEFILE_WRITE_THROUGH)
+}
+
+func (osAtomicWriteFS) SyncDir(string) error {
+	return nil
 }
 
 // LockExclusive acquires a non-blocking exclusive lock on the first byte.

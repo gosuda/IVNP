@@ -229,30 +229,49 @@ func reconcileSingleExistingSlot(ctx context.Context, p *veil.SNIProfile, pr End
 	}
 
 	// Confirm PQ transitions first so a mixed-ECMP host (e.g. dns.quad9.net)
-	// does not prematurely strip FlagQUIC on an unconfirmed single PQ hit.
+	// does not prematurely strip or promote FlagQUIC on an unconfirmed probe.
+	outcome := pqConfirmed
 	if p.SupportsServerPQ() != pr.TLSServerPQ {
-		reconcileSlotPQFlag(ctx, p, pr, pr.TLSServerPQ, prober, res)
+		outcome = reconcileSlotPQFlag(ctx, p, pr, pr.TLSServerPQ, prober, res)
 	}
 	wantQUIC := pr.QUICSupported
-	if wantQUIC && p.SupportsServerPQ() && !quicSupportsPQOrOpaque(pr) {
-		wantQUIC = false
-		res.Warnings = append(res.Warnings, fmt.Sprintf("slot %d (%s): TCP negotiated PQ but QUIC returned %s; keeping TCP-only", p.SlotID, p.Host, pr.QUICStatus))
+	switch outcome {
+	case pqUnconfirmed:
+		wantQUIC = p.SupportsQUIC()
+	case pqMixed:
+		if pr.QUICSupported {
+			wantQUIC = p.SupportsQUIC()
+		}
+	default:
+		if wantQUIC && p.SupportsServerPQ() && !quicSupportsPQOrOpaque(pr) {
+			wantQUIC = false
+			res.Warnings = append(res.Warnings, fmt.Sprintf("slot %d (%s): TCP negotiated PQ but QUIC returned %s; keeping TCP-only", p.SlotID, p.Host, pr.QUICStatus))
+		}
 	}
 	reconcileSlotQUICFlag(p, pr, wantQUIC, opts.AllowQUICPromotion, res)
 }
+
+type pqReconcileOutcome uint8
+
+const (
+	pqConfirmed pqReconcileOutcome = iota
+	pqMixed
+	pqUnconfirmed
+)
 
 func quicSupportsPQOrOpaque(pr EndpointProbe) bool {
 	return pr.QUICServerPQ || pr.QUICStatus == "RETRY" || pr.QUICStatus == "HS_ONLY"
 }
 
-func reconcileSlotPQFlag(ctx context.Context, p *veil.SNIProfile, pr EndpointProbe, wantPQ bool, prober Prober, res *ReconcileResult) {
+func reconcileSlotPQFlag(ctx context.Context, p *veil.SNIProfile, pr EndpointProbe, wantPQ bool, prober Prober, res *ReconcileResult) pqReconcileOutcome {
 	confirmed, mixed := confirmPQTransition(ctx, prober, p.FallbackAddr, p.Host, wantPQ)
 	if mixed {
 		res.Warnings = append(res.Warnings, fmt.Sprintf("slot %d (%s): mixed ECMP PQ/X25519 responses observed; keeping FlagServerPQ=%t", p.SlotID, p.Host, p.SupportsServerPQ()))
-		return
+		return pqMixed
 	}
 	if !confirmed {
-		return
+		res.Warnings = append(res.Warnings, fmt.Sprintf("slot %d (%s): PQ transition %t -> %t unconfirmed; keeping FlagServerPQ=%t", p.SlotID, p.Host, p.SupportsServerPQ(), wantPQ, p.SupportsServerPQ()))
+		return pqUnconfirmed
 	}
 	if wantPQ {
 		p.Flags |= veil.SNIFlagServerPQ
@@ -266,6 +285,7 @@ func reconcileSlotPQFlag(ctx context.Context, p *veil.SNIProfile, pr EndpointPro
 		Detail:  fmt.Sprintf("FlagServerPQ %t -> %t (curve=%v)", !wantPQ, wantPQ, pr.TLSCurve),
 		Applied: true,
 	})
+	return pqConfirmed
 }
 
 func reconcileSlotQUICFlag(p *veil.SNIProfile, pr EndpointProbe, wantQUIC, allowPromotion bool, res *ReconcileResult) {

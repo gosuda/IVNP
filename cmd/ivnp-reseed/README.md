@@ -19,16 +19,16 @@ Autonomous I2P network indexer and SU3 reseed server (`gosuda.org/ivnp/cmd/ivnp-
                                 │
                                 ▼
 ┌───────────────────────────────────────────────────────────────────┐
-│ Bounded PeerStore (Cap: 2,500 routers, atomic peers.gob snapshot) │
+│ Bounded PeerStore (Cap: 5,000 routers, atomic reseed-peers.json)  │
 │ - /16 IPv4 contention; unchecked peers never evict verified ones  │
 │ - EWMA RTT, rolling 3h probe window, and composite quality score  │
 └───────────────────────────────┬───────────────────────────────────┘
                                 │ Prober (8.0 probes/s, burst 16, 1.5s timeout)
                                 ▼
 ┌───────────────────────────────────────────────────────────────────┐
-│ 4-Stage Diverse Peer Selector (75 peers per SU3 bundle)           │
+│ 4-Stage Diverse Peer Selector (up to -target peers, default 1024) │
 │ 1. Hard qualification gate (v2 transport, >=85% probe rate,       │
-│    >=1h uptime, <24h RouterInfo age) with 4-step relaxation       │
+│    >=24h uptime, <24h RouterInfo age) with 4-step relaxation      │
 │ 2. Subnet (/16 IPv4, /48 IPv6) uniqueness filter                  │
 │ 3. Max-Min XOR Farthest-Point Sampling (50% floodfill quota first)│
 │ 4. 256-bucket stratification for partial bundle readers           │
@@ -36,7 +36,7 @@ Autonomous I2P network indexer and SU3 reseed server (`gosuda.org/ivnp/cmd/ivnp-
                                 │
                                 ▼
 ┌───────────────────────────────────────────────────────────────────┐
-│ Epoch Bundle Pool (16 distinct RSA-4096 / SHA-512 SU3 archives)   │
+│ Epoch SU3 Archive (single RSA-4096 / SHA-512 SU3 archive)         │
 │ - Raw PKCS#1 v1.5 SHA-512 signature (I2P SU3 ContentType 3)       │
 │ - Served over HTTP with ETag caching and live HTML dashboard      │
 └───────────────────────────────────────────────────────────────────┘
@@ -44,19 +44,19 @@ Autonomous I2P network indexer and SU3 reseed server (`gosuda.org/ivnp/cmd/ivnp-
 
 ### Core Mechanisms
 
-1. **Embedded Floodfill Crawler (`crawler.go`)**: Runs an embedded `node.Subsystem` in floodfill and tainted-copy mode with transit participation and client destinations disabled (`Router.Transit = false`, `DisableClientDestinations: true`, `RouterLimit = 2000`). In addition to active iterative lookups, it passively receives unsolicited `DatabaseStore` publications from the network and rewards peers that accept exploratory tunnel hops (`RecordTunnelUsed`).
-2. **Deficit-Weighted Prefix Exploration (`TreeExplore`)**: On every pass, the crawler inspects peer counts across all 256 `Hash[0]` K-buckets:
-   - Empty buckets (`0` peers) receive 4-way quadrant subdivision queries (`[0x00, 0x40, 0x80, 0xC0]`).
-   - Severely sparse buckets (`< 4` peers) receive 2-way subdivision queries.
-   - Moderately sparse (`< 8`) and minor deficit (`< 16`) buckets receive targeted refresh lookups.
+1. **Embedded Floodfill Crawler (`crawler.go`)**: Runs an embedded `node.Subsystem` in floodfill and tainted-copy mode with transit participation and client destinations disabled (`Router.Transit = false`, `DisableClientDestinations: true`, `RouterLimit = MaxStorePeers` = `5000`). In addition to active iterative lookups, it passively receives unsolicited `DatabaseStore` publications from the network and rewards peers that accept exploratory tunnel hops (`RecordTunnelBuildResult`).
+2. **Deficit-Weighted Prefix Exploration (`TreeExplore`)**: On every pass, the crawler inspects peer counts across all 256 `Hash[0]` K-buckets (`categorizeDeficits`):
+   - Empty buckets (`dist[b] == 0`) receive 4-way quadrant subdivision queries (`branchMask = 0xC0`, `[0x00, 0x40, 0x80, 0xC0]`).
+   - Severe deficit buckets (`reachableDist[b] == 0`) receive 2-way half-space subdivision queries (`branchMask = 0x80`, `[0x00, 0x80]`).
+   - Moderate deficit (`reachableDist[b] == 1`) and minor deficit (`reachableDist[b] < 4`) buckets receive single uniform full-bucket lookups (`branchMask = 0x00`).
 3. **Dual Exploration Budget (`DynamicExplorationBudget`)**:
    - **Expansion Mode** (`Reachable < 1024`): Launches `24` concurrent exploration queries per pass and prioritizes newcomer and sparse-bucket probing.
-   - **Maintenance Mode** (`Reachable >= 1024`): Launches `8` repair queries per pass and applies exponential probe backoff (`5m * 2^(fails-1)`, capped at `2h`) to unresponsive peers.
-4. **Max-Min XOR Farthest-Point Sampling (`selector.go`)**: Rather than drawing fixed counts per prefix, `farthestPointSample` runs greedy farthest-point sampling across the full 256-bit XOR keyspace ($O(K \cdot N)$). Each pick maximizes the minimum XOR distance to all already-selected peers, filling the 50% floodfill quota first and then drawing from the full qualified pool to produce a 75-peer bundle (`bundleSize = 75`).
-5. **Hard Qualification Gate & Relaxation Ladder**: Candidates must advertise a dialable NTCP2 or SSU2 address, publish a `RouterInfo` within the client's 24-hour reseed window (`±2m` clock skew), and pass the qualification ladder (`gateStrict`: $\ge 85\%$ probe success and $\ge 1\text{h}$ uptime -> `gateNoUptime` -> `gateCumulativeRate` -> `gateReachable`). Every level requires probe-verified reachability, so peers that advertise only SSU2 endpoints never qualify. If fewer than `-min-bundle-peers` qualify, the server retains the previous epoch's bundle pool.
-6. **Probe-Verified Reachability (`prober.go`)**: A peer counts as reachable only after the prober completes a TCP connection to one of its advertised NTCP2 (or unclassified) addresses. Appearing in the NetDB, admission to the store, and re-publication never mark a peer reachable, and a re-published `RouterInfo` with different addresses must be probed again. `ivnp-reseed` has no SSU2 handshake probe, so peers that advertise only SSU2 endpoints stay unchecked: they are never probed, never reachable, and never selected for a bundle. Advertised addresses are untrusted, so the prober dials only public global unicast addresses: private (RFC 1918), loopback, link-local, carrier-grade NAT (`100.64.0.0/10`), ULA (`fc00::/7`), multicast, reserved, NAT64, and IPv4-mapped forms of these are never dialed. Each probe dials at most `4` distinct `ip:port` targets per peer (`maxProbeDialsPerPeer`), however many addresses the `RouterInfo` lists.
-7. **Sybil & Eclipse Contention Bounds (`store.go`)**: `PeerStore` maintains an incremental `bySubnet16` (`/16` IPv4) contention index. Within a group, probe-verified peers outrank unchecked peers, unchecked peers the prober can verify outrank SSU2-only peers, and peers with repeated probe failures rank last; floodfill status, tunnel participation, and score only break ties inside a tier (`compareRetention`). A newly admitted peer evicts group members that no longer top any group they belong to (`evictDominatedLocked`, `PruneRedundant`). Capacity eviction removes only peers that are not probe-verified; when none qualify, the newcomer is refused. Bundle selection enforces at most one router per `/16` IPv4 subnet and `/48` IPv6 prefix. The `RouterInfo` `family` option is self-declared and unverified, so it forms no contention group and does not limit selection; it appears only in dashboard and package statistics.
-8. **16-Bundle Epoch Pool (`packager.go`, `server.go`)**: Every refresh interval (`10m` default), `ivnp-reseed` builds a pool of `16` distinct 75-peer SU3 archives (`bundlePoolSize = 16`) and rotates across them on incoming download requests so concurrent bootstrap clients do not hammer identical peer subsets.
+   - **Maintenance Mode** (`Reachable >= 1024`): Launches `8` repair queries per pass and applies exponential probe backoff (`3m * 2^(fails-1)`, capped at `30m`) to unresponsive peers.
+4. **Max-Min XOR Farthest-Point Sampling (`selector.go`)**: Rather than drawing fixed counts per prefix, `farthestPointSample` runs greedy farthest-point sampling across the full 256-bit XOR keyspace ($O(K \cdot N)$). Each pick maximizes the minimum XOR distance to all already-selected peers, filling the 50% floodfill quota first and then drawing from the full qualified pool up to `-target` peers (default `1024`).
+5. **Hard Qualification Gate & Relaxation Ladder**: Candidates must advertise a dialable NTCP2 or SSU2 address, publish a `RouterInfo` within the client's 24-hour reseed window (`±2m` clock skew), and pass the qualification ladder (`gateStrict`: $\ge 85\%$ probe success and $\ge 24\text{h}$ uptime -> `gateNoUptime` -> `gateCumulativeRate` -> `gateReachable`). Every level requires probe-verified reachability, so peers that advertise only SSU2 endpoints never qualify. If fewer than `-min-bundle-peers` qualify, the server retains the previous epoch's archive.
+6. **Probe-Verified Reachability (`prober.go`)**: A peer counts as reachable only after the prober completes a TCP connection to one of its advertised NTCP2 (or unclassified) addresses. Appearing in the NetDB, admission to the store, and re-publication never mark a peer reachable, and a re-published `RouterInfo` with different addresses must be probed again. `ivnp-reseed` has no SSU2 handshake probe, so peers that advertise only SSU2 endpoints stay unchecked: they are never probed, never reachable, and never selected for a bundle. Advertised addresses are untrusted, so the prober rejects zoned addresses (`ip.Zone() != ""`) before unmapping and dials only public global unicast addresses: private (RFC 1918), loopback, link-local, carrier-grade NAT (`100.64.0.0/10`), ULA (`fc00::/7`), multicast, reserved, NAT64, deprecated IPv4-compatible (`::/96`), discard-only (`100::/64`), Teredo (`2001::/32`), 6to4 (`2002::/16`), and IPv4-mapped forms of these are never dialed. Each probe dials at most `4` distinct `ip:port` targets per peer (`maxProbeDialsPerPeer`), however many addresses the `RouterInfo` lists.
+7. **Sybil & Eclipse Contention Bounds (`store.go`)**: `PeerStore` rejects zoned addresses and unmaps IPv4-mapped IPv6 addresses during `extractRouterAddresses`, maintaining an incremental `bySubnet16` (`/16` IPv4) contention index. Within a group, probe-verified peers outrank unchecked peers, unchecked peers the prober can verify outrank SSU2-only peers, and peers with repeated probe failures rank last; floodfill status, tunnel participation, and score only break ties inside a tier (`compareRetention`). A newly admitted peer evicts group members that no longer top any group they belong to (`evictDominatedLocked`, `PruneRedundant`). Capacity eviction removes only peers that are not probe-verified; when none qualify, the newcomer is refused. Bundle selection enforces at most one router per `/16` IPv4 subnet and `/48` IPv6 prefix. The `RouterInfo` `family` option is self-declared and unverified, so it forms no contention group and does not limit selection; it appears only in dashboard and package statistics.
+8. **Epoch-Aligned SU3 Packaging (`packager.go`, `server.go`)**: Every refresh interval (`10m` default), `ivnp-reseed` signs a single RSA-4096 / SHA-512 SU3 archive of up to `-target` peers (`routerInfo-<i2pbase64>.dat` entries). `InspectSU3Archive` caps archive iteration at `16384` total ZIP entries, `4096` matching entries, `maxDedicatedSeedFileBytes` per entry, and `64 MiB` total decompressed bytes, incrementing `peerCount` only after `NetworkDatabaseParseRouterInfo` succeeds.
 
 ---
 
@@ -85,7 +85,7 @@ Every `-listen` server bounds slow and oversized clients: request headers must a
 
 - **Container Header**: 40-byte I2P SU3 header (`Magic = "I2Psu3\x00"`, `FileType = 0` [ZIP], `ContentType = 3` [Reseed], `SignatureType = 0x0006` [RSA-SHA512-4096], `SignatureLength = 512`).
 - **Signature Calculation**: Raw PKCS#1 v1.5 block-type-1 signature over the 64-byte `SHA-512` digest of `header || version || signerID || zipPayload` without an ASN.1 `DigestInfo` prefix, matching Java I2P (`NONEwithRSA`), `i2pd`, and IVNP.
-- **Inner Payload**: Deflate-compressed ZIP archive containing `75` verified `routerInfo-<i2pbase64>.dat` files stratified across `Hash[0]` buckets.
+- **Inner Payload**: Deflate-compressed ZIP archive containing up to `-target` (default `1024`) verified `routerInfo-<i2pbase64>.dat` files (44-character I2P Base64 encoding) stratified across `Hash[0]` buckets.
 
 ---
 
@@ -142,7 +142,7 @@ Usage of ivnp-reseed:
   -temp-dir string
         Temporary directory for tainted copy state (default os.TempDir())
   -peers-file string
-        Path to peer cache file (default "<data-dir>/peers.gob")
+        Path to peer cache file (default "<data-dir>/reseed-peers.json")
   -target int
         Target number of diverse reachable peers in store (default 1024)
   -min-bundle-peers int
@@ -152,7 +152,7 @@ Usage of ivnp-reseed:
   -interval duration
         Refresh interval for harvesting, probing, and packaging (default 10m0s)
   -netid uint
-        I2P network ID (default 2)
+        I2P network ID (must be in 1..255; out-of-range values exit with code 2, default 2)
   -dedicated-netids string
         Comma-separated dedicated IVNP network IDs (1..255, != 2, != -netid)
         co-served on /i2pseeds.su3?netid=<id> and /net/<id>/i2pseeds.su3
@@ -322,7 +322,7 @@ The phrase length floor is not an entropy measurement. Generate the phrase from 
 
 New deployments should start with `RESEED_SEED_KDF=argon2id-v2`.
 
-Persistent artifacts in `-data-dir` (`peers.gob`, `i2pseeds.su3`, `reseed-rsa.crt`, `reseed-rsa.pub.pem`) are written through `state.FilesystemStoreWriteAtomic`: each write goes to an exclusively created, randomly named `.ivnp-<hex>` file in the same directory (opened with `O_EXCL|O_NOFOLLOW`), is `fsync`ed, and is renamed over the target, so a symlink planted in `-data-dir` is never followed. Stale `<name>.tmp` files left by earlier releases are removed on startup.
+Persistent artifacts in `-data-dir` (`reseed-peers.json`, `i2pseeds.su3`, `reseed-rsa.crt`, `reseed-rsa.pub.pem`) are written through `state.FilesystemStoreWriteAtomic`: each write goes to an exclusively created, randomly named `.ivnp-<hex>` file in the same directory (opened with `O_EXCL|O_NOFOLLOW`), is `fsync`ed, and is renamed over the target, so a symlink planted in `-data-dir` is never followed. Stale `<name>.tmp` files left by earlier releases are removed on startup.
 
 > [!WARNING]
 > **Back Up `RESEED_SEED_PHRASE` Securely**:

@@ -154,11 +154,12 @@ func SyncDir(dir string) error {
 	return errors.Join(file.Sync(), file.Close())
 }
 
-func replaceAtomic(from, to string) error {
-	if err := os.Rename(from, to); err != nil {
-		return err
-	}
-	return SyncDir(filepath.Dir(to))
+func (osAtomicWriteFS) Rename(from, to string) error {
+	return os.Rename(from, to)
+}
+
+func (osAtomicWriteFS) SyncDir(dir string) error {
+	return SyncDir(dir)
 }
 
 // SyncCreated persists both the contents and directory entry of a newly created file.

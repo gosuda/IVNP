@@ -18,33 +18,73 @@ var (
 	ErrLocked            = errors.New("fsstore: file is locked")
 )
 
+type atomicTempFile interface {
+	Name() string
+	Chmod(os.FileMode) error
+	Write([]byte) (int, error)
+	Sync() error
+	Close() error
+}
+
+type atomicWriteFS interface {
+	CreatePrivate(path string) (atomicTempFile, error)
+	Remove(path string) error
+	Rename(from, to string) error
+	SyncDir(dir string) error
+}
+
+type osAtomicWriteFS struct{}
+
+func (osAtomicWriteFS) CreatePrivate(path string) (atomicTempFile, error) {
+	file, err := CreatePrivate(path)
+	if err != nil {
+		return nil, err
+	}
+	return file, nil
+}
+
+func (osAtomicWriteFS) Remove(path string) error {
+	return os.Remove(path)
+}
+
 // WriteAtomic writes data to a temporary file and atomically renames it to path.
 func WriteAtomic(path string, data []byte, mode os.FileMode, max int) error {
+	return writeAtomicWithFS(osAtomicWriteFS{}, path, data, mode, max)
+}
+
+func writeAtomicWithFS(fs atomicWriteFS, path string, data []byte, mode os.FileMode, max int) error {
 	if max >= 0 && len(data) > max {
 		return ErrTooLarge
 	}
 	dir := filepath.Dir(path)
-	file, err := createTemporary(dir)
+	file, err := createTemporaryWithFS(fs, dir)
 	if err != nil {
 		return err
 	}
 	temporary := file.Name()
-	defer os.Remove(temporary)
-	if err = file.Chmod(mode); err == nil {
-		_, err = file.Write(data)
+	renamed := false
+	defer func() {
+		if !renamed {
+			_ = fs.Remove(temporary)
+		}
+	}()
+	if _, err = file.Write(data); err == nil {
+		err = file.Chmod(mode)
 	}
-	if err ==
-		nil {
+	if err == nil {
 		err = file.Sync()
 	}
-
 	if closeErr := file.Close(); err == nil {
 		err = closeErr
 	}
 	if err != nil {
 		return err
 	}
-	return replaceAtomic(temporary, path)
+	if err = fs.Rename(temporary, path); err != nil {
+		return err
+	}
+	renamed = true
+	return fs.SyncDir(dir)
 }
 
 // OpenRegular opens a file without following symlinks and checks that it is a regular file.
@@ -168,13 +208,13 @@ func readAllBounded(r io.Reader, maxBytes, limit int64) ([]byte, error) {
 	return data, nil
 }
 
-func createTemporary(dir string) (*os.File, error) {
+func createTemporaryWithFS(fs atomicWriteFS, dir string) (atomicTempFile, error) {
 	for range 100 {
 		var random [16]byte
 		if _, err := rand.Read(random[:]); err != nil {
 			return nil, err
 		}
-		file, err := CreatePrivate(filepath.Join(dir, ".ivnp-"+hex.EncodeToString(random[:])))
+		file, err := fs.CreatePrivate(filepath.Join(dir, ".ivnp-"+hex.EncodeToString(random[:])))
 		if errors.Is(err, os.ErrExist) {
 			continue
 		}

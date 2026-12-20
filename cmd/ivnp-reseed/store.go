@@ -766,7 +766,12 @@ func (s *PeerStore) LoadFromFile(filePath string) error {
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	loadedAny := false
 	for _, rec := range loaded {
+		if rec == nil {
+			continue
+		}
+		loadedAny = true
 		if rec.Stats.FirstSeen.IsZero() {
 			rec.Stats.FirstSeen = rec.Stats.LastSeen
 		}
@@ -787,7 +792,7 @@ func (s *PeerStore) LoadFromFile(filePath string) error {
 		s.peers[rec.Hash] = rec
 		s.indexPeerLocked(rec)
 	}
-	if len(loaded) > 0 {
+	if loadedAny {
 		s.generation.Add(1)
 	}
 	return nil
@@ -893,6 +898,10 @@ func extractRouterAddresses(info foundation.NetworkDatabaseRouterInfo) routerCon
 			break
 		}
 		ip, port := parseAddressEndpoint(address)
+		if ip.Zone() != "" {
+			continue
+		}
+		ip = ip.Unmap()
 		if !ip.IsValid() || ip.IsLoopback() || ip.IsUnspecified() || ip.IsLinkLocalUnicast() {
 			continue
 		}
