@@ -26,6 +26,7 @@ import (
 
 	dataplanessu2 "gosuda.org/ivnp/dataplane/internal/transport/ssu2"
 	"gosuda.org/ivnp/foundation"
+	"gosuda.org/ivnp/internal/bounds"
 	"gosuda.org/ivnp/internal/ingress"
 	"gosuda.org/ivnp/internal/parallelism"
 	"gosuda.org/ivnp/internal/pool"
@@ -7512,12 +7513,12 @@ func inflateSSU2RouterInfo(compressed []byte) ([]byte, error) {
 	}
 	reader.Multistream(false)
 	defer reader.Close()
-	raw, err := io.ReadAll(io.LimitReader(reader, int64(foundation.NetworkDatabaseMaxRouterInfoBytes+1)))
+	raw, err := bounds.ReadAll(reader, int64(foundation.NetworkDatabaseMaxRouterInfoBytes), 0)
+	if errors.Is(err, bounds.ErrLimitExceeded) {
+		return nil, fmt.Errorf("%w: decompressed RouterInfo exceeds maximum wire size", ErrSSU2Peer)
+	}
 	if err != nil {
 		return nil, err
-	}
-	if len(raw) > foundation.NetworkDatabaseMaxRouterInfoBytes {
-		return nil, fmt.Errorf("%w: decompressed RouterInfo exceeds maximum wire size", ErrSSU2Peer)
 	}
 	return raw, nil
 }

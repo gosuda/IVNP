@@ -6,6 +6,7 @@ import (
 	"crypto/ecdh"
 	"crypto/sha256"
 	"errors"
+	"math"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -414,10 +415,12 @@ func TestBuildManagerAcceptsAuthenticatedReplyDuringJavaGracePeriod(t *testing.T
 	manager, err := NewBuildManager(BuildManagerConfig{
 		Runtime: runtime, Sender: sender, ReplyKeys: replyKeys,
 		Now: func() uint64 { return now }, Random: new(buildCounterReader),
+		Schedule: func(time.Duration, func()) func() { return func() {} },
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(manager.ReleaseSensitive)
 	startedAt := now
 	replyID, err := manager.StartOutbound(context.Background(), OutboundBuild{
 		CircuitID: 40, Hops: []ShortBuildHop{hop}, ReplyRouter: foundation.Hash{2},
@@ -920,10 +923,12 @@ func TestBuildManagerBuildsInboundAcrossTransitAndRejectsStaleRequests(t *testin
 	creatorManager, err := NewBuildManager(BuildManagerConfig{
 		Runtime: creatorRuntime, Pool: pool, Sender: carrier, ReplyKeys: newBuildReplyRegistry(), LocalRouter: creator,
 		LocalDelivery: func(message foundation.I2NPMessage) error { inboundDelivered = message; return nil }, Now: func() uint64 { return now }, Random: new(buildCounterReader),
+		Schedule: func(time.Duration, func()) func() { return func() {} },
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(creatorManager.ReleaseSensitive)
 	build := InboundBuild{CircuitID: 700, OutboundTunnelID: 500, ExpiresAt: now + 600_000, Hops: make([]ShortBuildHop, 3), retireID: oldInbound.ID}
 	privateKeys := make([][]byte, len(build.Hops))
 	for index := range build.Hops {
@@ -1881,7 +1886,8 @@ func TestBuildManagerRetiresUnresponsiveInboundReplyTunnel(t *testing.T) {
 	manager, err := NewBuildManager(BuildManagerConfig{
 		Runtime: runtime, Pool: pool, Sender: buildDiscardSender{}, ReplyKeys: newBuildReplyRegistry(),
 		LocalRouter: local, Profiles: profiles, Now: func() uint64 { return now },
-		Random: &buildXorShiftReader{state: 99},
+		Random:   &buildXorShiftReader{state: 99},
+		Schedule: func(time.Duration, func()) func() { return func() {} },
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -2169,4 +2175,247 @@ func TestBuildManagerCustomScheduleRetryFireReArmAndCancel(t *testing.T) {
 	if wakes.Load() != 1 {
 		t.Fatalf("wake count after post-release fire = %d, want 1", wakes.Load())
 	}
+}
+
+func TestBuildManagerHandleDeadlineTimerSkipsClockAfterRelease(t *testing.T) {
+	var clockCalls atomic.Int32
+	manager, err := NewBuildManager(BuildManagerConfig{
+		Runtime:   dataplane.TunnelNewRuntime(dataplane.TunnelRuntimeConfig{}),
+		Sender:    buildDiscardSender{},
+		ReplyKeys: newBuildReplyRegistry(),
+		Now: func() uint64 {
+			clockCalls.Add(1)
+			return 1_000
+		},
+		Schedule: func(time.Duration, func()) func() { return func() {} },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager.ReleaseSensitive()
+	before := clockCalls.Load()
+	manager.handleDeadlineTimer()
+	if got := clockCalls.Load(); got != before {
+		t.Fatalf("handleDeadlineTimer called Now() %d times after ReleaseSensitive", got-before)
+	}
+}
+
+func TestBuildManagerLockingCustomSchedulerDeadlockFreeAndClampedDelay(t *testing.T) {
+	if got := customDeadlineDelay(1, math.MaxUint64); got != time.Duration(maxSharedDeadlineDelayMillis)*time.Millisecond || got <= 0 {
+		t.Fatalf("customDeadlineDelay(1, MaxUint64) = %v, want clamped positive duration", got)
+	}
+	if got := customDeadlineDelay(100, 50); got != 0 {
+		t.Fatalf("customDeadlineDelay(100, 50) = %v, want 0", got)
+	}
+
+	t.Run("joining_cancel_vs_release", func(t *testing.T) {
+		var (
+			schedMu   sync.Mutex
+			entryMu   sync.Mutex
+			callback  func()
+			inNow     = make(chan struct{}, 1)
+			releaseGo = make(chan struct{})
+			cbDone    = make(chan struct{})
+		)
+		manager, err := NewBuildManager(BuildManagerConfig{
+			Runtime:   dataplane.TunnelNewRuntime(dataplane.TunnelRuntimeConfig{}),
+			Sender:    buildDiscardSender{},
+			ReplyKeys: newBuildReplyRegistry(),
+			Now: func() uint64 {
+				select {
+				case inNow <- struct{}{}:
+				default:
+				}
+				<-releaseGo
+				return 500
+			},
+			Schedule: func(_ time.Duration, cb func()) func() {
+				schedMu.Lock()
+				callback = cb
+				schedMu.Unlock()
+				return func() {
+					// Joining cancel: blocks until an in-flight callback releases entryMu.
+					entryMu.Lock()
+					entryMu.Unlock()
+				}
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		manager.mu.Lock()
+		manager.pending[1] = &pendingOutboundBuild{replyID: 1, deadline: 10_000}
+		manager.mu.Unlock()
+		cancel := manager.scheduleBuildDeadline(100, 10_000)
+		manager.mu.Lock()
+		manager.pending[1].cancelDeadline = cancel
+		manager.mu.Unlock()
+
+		// Fire callback while holding per-timer entryMu (not schedMu).
+		go func() {
+			defer close(cbDone)
+			schedMu.Lock()
+			cb := callback
+			schedMu.Unlock()
+			entryMu.Lock()
+			if cb != nil {
+				cb()
+			}
+			entryMu.Unlock()
+		}()
+		<-inNow
+
+		// ReleaseSensitive acquires lifecycleMu.Lock + mu.Lock, then unlocks BOTH
+		// before invoking cancel (which joins entryMu). Unblocking releaseGo lets
+		// the callback finish without AB-BA or 3-way RWMutex deadlock.
+		released := make(chan struct{})
+		go func() {
+			defer close(released)
+			manager.ReleaseSensitive()
+		}()
+		close(releaseGo)
+		<-cbDone
+		<-released
+	})
+
+	t.Run("joining_cancel_actual_expiry_and_grace", func(t *testing.T) {
+		type joiningTimer struct {
+			mu       sync.Mutex
+			cb       func()
+			canceled bool
+		}
+		var (
+			schedMu sync.Mutex
+			timers  []*joiningTimer
+			now     atomic.Uint64
+		)
+		now.Store(1_000)
+		manager, err := NewBuildManager(BuildManagerConfig{
+			Runtime:   dataplane.TunnelNewRuntime(dataplane.TunnelRuntimeConfig{}),
+			Sender:    buildDiscardSender{},
+			ReplyKeys: newBuildReplyRegistry(),
+			Now:       func() uint64 { return now.Load() },
+			Schedule: func(_ time.Duration, cb func()) func() {
+				tm := &joiningTimer{cb: cb}
+				schedMu.Lock()
+				timers = append(timers, tm)
+				schedMu.Unlock()
+				return func() {
+					// Per-timer joining cancel: would self-deadlock if invoked
+					// synchronously from tm.cb while tm.mu is held.
+					tm.mu.Lock()
+					tm.canceled = true
+					tm.mu.Unlock()
+				}
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer manager.ReleaseSensitive()
+
+		manager.mu.Lock()
+		manager.pending[1] = &pendingOutboundBuild{replyID: 1, deadline: 2_000}
+		manager.mu.Unlock()
+		cancel := manager.scheduleBuildDeadline(1_000, 2_000)
+		manager.mu.Lock()
+		manager.pending[1].cancelDeadline = cancel
+		manager.mu.Unlock()
+
+		// Advance clock to actual build deadline and fire timer 0 under its
+		// own joining lock: must expire into recent and schedule grace timer 1
+		// without self-deadlocking on timer 0's cancel.
+		now.Store(2_000)
+		schedMu.Lock()
+		t0 := timers[0]
+		schedMu.Unlock()
+		t0.mu.Lock()
+		t0.cb()
+		t0.mu.Unlock()
+
+		schedMu.Lock()
+		if len(timers) != 2 {
+			schedMu.Unlock()
+			t.Fatalf("scheduled timers after timeout = %d, want 2 (initial + grace)", len(timers))
+		}
+		t1 := timers[1]
+		schedMu.Unlock()
+
+		// Advance clock past grace deadline and fire timer 1 under its own
+		// joining lock: must purge recent without self-deadlocking.
+		now.Store(2_000 + uint64(buildReplyGracePeriod))
+		t1.mu.Lock()
+		t1.cb()
+		t1.mu.Unlock()
+
+		manager.mu.Lock()
+		remainingPending := len(manager.pending)
+		remainingRecent := len(manager.recent)
+		manager.mu.Unlock()
+		if remainingPending != 0 || remainingRecent != 0 {
+			t.Fatalf("remaining pending=%d recent=%d, want 0/0", remainingPending, remainingRecent)
+		}
+	})
+
+	t.Run("concurrent_schedule_expire_release", func(t *testing.T) {
+		var (
+			schedMu   sync.Mutex
+			callbacks []func()
+			now       atomic.Uint64
+		)
+		now.Store(1_000)
+		manager, err := NewBuildManager(BuildManagerConfig{
+			Runtime:   dataplane.TunnelNewRuntime(dataplane.TunnelRuntimeConfig{}),
+			Sender:    buildDiscardSender{},
+			ReplyKeys: newBuildReplyRegistry(),
+			Now:       func() uint64 { return now.Load() },
+			Schedule: func(_ time.Duration, cb func()) func() {
+				schedMu.Lock()
+				idx := len(callbacks)
+				callbacks = append(callbacks, cb)
+				schedMu.Unlock()
+				return func() {
+					schedMu.Lock()
+					callbacks[idx] = nil
+					schedMu.Unlock()
+				}
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		hopPrivate, err := ecdh.X25519().GenerateKey(&buildCounterReader{state: 41})
+		if err != nil {
+			t.Fatal(err)
+		}
+		hop := ShortBuildHop{Router: foundation.Hash{31}, ReceiveTunnelID: 901}
+		copy(hop.StaticKey[:], hopPrivate.PublicKey().Bytes())
+
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 32 {
+				schedMu.Lock()
+				snapshot := slices.Clone(callbacks)
+				schedMu.Unlock()
+				for _, cb := range snapshot {
+					if cb != nil {
+						cb()
+					}
+				}
+			}
+		}()
+		for i := range 16 {
+			_, _ = manager.StartOutbound(t.Context(), OutboundBuild{
+				CircuitID: uint32(4100 + i), Hops: []ShortBuildHop{hop},
+				ReplyRouter: foundation.Hash{32}, ReplyTunnelID: 666, ExpiresAt: now.Load() + 10_000,
+			})
+			now.Add(15_000)
+			manager.Expire(now.Load())
+		}
+		manager.ReleaseSensitive()
+		wg.Wait()
+	})
 }

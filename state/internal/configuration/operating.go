@@ -16,6 +16,8 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"gosuda.org/ivnp/internal/ascii"
+	"gosuda.org/ivnp/internal/netaddr"
 	filesystemstore "gosuda.org/ivnp/state/internal/filesystem_store"
 )
 
@@ -1478,11 +1480,15 @@ func applyNAT(nat *NAT, values map[entryKey]string) error {
 		if err != nil {
 			return invalid("nat", "natpmp_endpoint")
 		}
-		address := endpoint.Addr().Unmap()
-		if !address.Is4() || address.IsUnspecified() || address.IsLoopback() || address.IsMulticast() || endpoint.Port() == 0 {
+		normalized, ok := netaddr.NormalizeAddrPort(endpoint)
+		if !ok {
 			return invalid("nat", "natpmp_endpoint")
 		}
-		nat.NATPMPEndpoint = netip.AddrPortFrom(address, endpoint.Port())
+		address := normalized.Addr()
+		if !address.Is4() || !netaddr.IsDialableUnicast(address) || address.IsLoopback() || normalized.Port() == 0 {
+			return invalid("nat", "natpmp_endpoint")
+		}
+		nat.NATPMPEndpoint = normalized
 	}
 	if value, ok := valueOf(values, "nat", "upnp_endpoint"); ok {
 		endpoint, err := url.Parse(value)
@@ -1694,8 +1700,8 @@ func applyListener(listener *Listener, section string, values map[entryKey]strin
 	if !listener.Enabled {
 		return nil
 	}
-	address, err := netip.ParseAddr(listener.Address.Host)
-	if err != nil {
+	address, ok := netaddr.Parse(listener.Address.Host)
+	if !ok {
 		return invalid(section, "listen_host")
 	}
 	applyListenerRejected := (section == "http_proxy" || section == "socks5")
@@ -1709,8 +1715,8 @@ func applyListener(listener *Listener, section string, values map[entryKey]strin
 		return invalid(section, "bearer_token")
 	}
 	if section == "sam" && listener.UDPAddress.Host != "" {
-		udpAddress, parseErr := netip.ParseAddr(listener.UDPAddress.Host)
-		if parseErr != nil || !udpAddress.IsLoopback() || listener.UDPAddress.Port == 0 {
+		udpAddress, udpOK := netaddr.Parse(listener.UDPAddress.Host)
+		if !udpOK || !udpAddress.IsLoopback() || listener.UDPAddress.Port == 0 {
 			return invalid(section, "udp")
 		}
 	}
@@ -1728,14 +1734,15 @@ func applyHTTPProxy(proxy *HTTPProxy, values map[entryKey]string) error {
 	raw := strings.Split(value, ",")
 	outproxies := make([]string, 0, len(raw))
 	for _, candidate := range raw {
-		candidate = strings.ToLower(strings.TrimSpace(candidate))
-		if candidate == "" {
+		trimmed := ascii.TrimSpace(candidate)
+		if trimmed == "" {
 			continue
 		}
-		if !validI2PHostname(candidate) || slices.Contains(outproxies, candidate) {
+		lower, asciiOK := ascii.LowerStrict(trimmed)
+		if !asciiOK || !validI2PHostname(lower) || slices.Contains(outproxies, lower) {
 			return invalid("http_proxy", "outproxies")
 		}
-		outproxies = append(outproxies, candidate)
+		outproxies = append(outproxies, lower)
 	}
 	if len(outproxies) > 16 {
 		return invalid("http_proxy", "outproxies")
@@ -1906,11 +1913,10 @@ func applyOptionalEndpoint(endpoint *Endpoint, section, prefix string, values ma
 	}
 	var parsed Endpoint
 	if hostOK {
-		address, err := netip.ParseAddr(host)
-		if err != nil {
+		address, ok := netaddr.Parse(host)
+		if !ok {
 			return invalid(section, prefix+"_endpoint")
 		}
-		address = address.Unmap()
 		if address.IsMulticast() || address.IsUnspecified() {
 			return invalid(section, prefix+"_endpoint")
 		}
@@ -1931,11 +1937,10 @@ func applyOptionalEndpoint(endpoint *Endpoint, section, prefix string, values ma
 }
 
 func parseEndpoint(host, port string, allowUnspecified, allowZeroPort bool) (Endpoint, error) {
-	address, err := netip.ParseAddr(host)
-	if err != nil {
+	address, ok := netaddr.Parse(host)
+	if !ok {
 		return Endpoint{}, errInvalidEndpoint
 	}
-	address = address.Unmap()
 	if address.IsMulticast() || (!allowUnspecified && address.IsUnspecified()) {
 		return Endpoint{}, errInvalidEndpoint
 	}

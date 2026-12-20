@@ -23,6 +23,7 @@ import (
 	dataplanevtls "gosuda.org/ivnp/dataplane/internal/transport/vtls"
 	"gosuda.org/ivnp/foundation"
 	"gosuda.org/ivnp/internal/ingress"
+	"gosuda.org/ivnp/internal/netaddr"
 	"gosuda.org/ivnp/observability"
 )
 
@@ -767,7 +768,10 @@ func (m *VTLSManager) openOutbound(ctx context.Context, peer foundation.Hash) er
 		return err
 	}
 	if m.admitPeer != nil {
-		remoteAddr := &net.TCPAddr{IP: net.ParseIP(remote.host), Port: int(remote.port)}
+		remoteAddr := &net.TCPAddr{Port: int(remote.port)}
+		if ip, ok := netaddr.Parse(remote.host); ok {
+			remoteAddr = net.TCPAddrFromAddrPort(netip.AddrPortFrom(ip, remote.port))
+		}
 		request := PeerAdmission{Peer: peer, RouterInfo: info, Transport: PeerTransportVTLS, RemoteAddr: remoteAddr}
 		if admitErr := runPeerAdmission(ctx, m.admitPeer, m.reporter, ingress.BoundaryVTLSHandshake, request); admitErr != nil {
 			if errors.Is(admitErr, ingress.ErrRecoveredPanic) {

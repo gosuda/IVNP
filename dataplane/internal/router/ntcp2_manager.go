@@ -23,6 +23,7 @@ import (
 	dataplanentcp2 "gosuda.org/ivnp/dataplane/internal/transport/ntcp2"
 	"gosuda.org/ivnp/foundation"
 	"gosuda.org/ivnp/internal/ingress"
+	"gosuda.org/ivnp/internal/netaddr"
 	"gosuda.org/ivnp/internal/pool"
 	"gosuda.org/ivnp/observability"
 )
@@ -784,7 +785,10 @@ func (m *NTCP2Manager) openOutbound(ctx context.Context, peer foundation.Hash) e
 		return err
 	}
 	if m.admitPeer != nil {
-		remoteAddr := &net.TCPAddr{IP: net.ParseIP(remote.host), Port: int(remote.port)}
+		remoteAddr := &net.TCPAddr{Port: int(remote.port)}
+		if ip, ok := netaddr.Parse(remote.host); ok {
+			remoteAddr = net.TCPAddrFromAddrPort(netip.AddrPortFrom(ip, remote.port))
+		}
 		request := PeerAdmission{Peer: peer, RouterInfo: info, Transport: PeerTransportNTCP2, RemoteAddr: remoteAddr}
 		if admitErr := runPeerAdmission(ctx, m.admitPeer, m.reporter, ingress.BoundaryNTCP2Handshake, request); admitErr != nil {
 			if errors.Is(admitErr, ingress.ErrRecoveredPanic) {

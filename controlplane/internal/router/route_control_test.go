@@ -1243,6 +1243,173 @@ func TestStreamingTunnelSenderReportRouteSilentRotatesConfirmedRoute(t *testing.
 	}
 }
 
+func TestStreamingTunnelSenderReportRouteSilentRecordsDirectFailure(t *testing.T) {
+	sender, _, _ := routeControlFixture(t, nil)
+	directCircuit, err := sender.tunnels.RegisterOutbound(dataplane.TunnelOutboundCircuit{
+		ID: 77, Owner: sender.owner, ZeroHop: true, ExpiresAt: 95000,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { sender.tunnels.RemoveCircuit(directCircuit) })
+	sender.pathPolicy = destination.PathPolicy{Mode: destination.PathDirectFirst}
+	sender.directOutbound = func(uint64) (controlplanetunnel.Entry, bool) {
+		return controlplanetunnel.Entry{
+			ID: 77, Owner: sender.owner, Circuit: directCircuit,
+			Direction: controlplanetunnel.Outbound, Expires: 95000,
+		}, true
+	}
+	directGateway := foundation.Hash{10}
+	relayedGateway := foundation.Hash{20}
+	sender.hasSession = func(peer foundation.Hash) bool { return peer == directGateway }
+
+	remote, err := foundation.GenerateLegacyLocalDestination()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer remote.ReleaseSensitive()
+	local, err := controlplanenetdb.NewLocalLeaseSet2(remote)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := local.ReplaceInboundLeases([]foundation.NetworkDatabaseLease{
+		{Gateway: directGateway, TunnelID: 11, EndDate: 90000},
+		{Gateway: relayedGateway, TunnelID: 21, EndDate: 90000},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	raw := make([]byte, foundation.NetworkDatabaseMaxLeaseSetBytes)
+	n, err := local.MarshalTo(raw, 1000, remote.Sign)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := foundation.I2NPDatabaseStoreMessage{Key: remote.Hash(), Type: foundation.I2NPStoreLeaseSet2, Data: raw[:n]}
+	if err := sender.database.HandleDatabaseStore(store, false, 1000); err != nil {
+		t.Fatal(err)
+	}
+
+	if !sender.installConnectedDirectReplyRoute(t.Context(), remote.Hash()) {
+		t.Fatal("installConnectedDirectReplyRoute = false, want true")
+	}
+	initial, ok := sender.execution.RouteReceipt(remote.Hash())
+	if !ok || !initial.Direct {
+		t.Fatalf("initial receipt = (%+v, %t), want Direct=true", initial, ok)
+	}
+
+	// Silence on a 0-hop direct route (e.g. peer WAN handover with stale VQUIC
+	// session) must record directFailed so reply re-resolution falls back to a
+	// relayed lease instead of re-installing the dead direct session.
+	sender.ReportRouteSilent(remote.Hash())
+	if !sender.isDirectFailed(remote.Hash(), 1000) {
+		t.Fatal("ReportRouteSilent on Direct route did not record directFailed cooldown")
+	}
+	if sender.installConnectedDirectReplyRoute(t.Context(), remote.Hash()) {
+		t.Fatal("installConnectedDirectReplyRoute re-installed silent direct route during cooldown")
+	}
+	if err := sender.PrepareDestination(t.Context(), remote.Hash()); err != nil {
+		t.Fatal(err)
+	}
+	fallback, ok := sender.execution.RouteReceipt(remote.Hash())
+	if !ok || fallback.Direct || fallback.Gateway != relayedGateway {
+		t.Fatalf("fallback receipt = (%+v, %t), want relayed gateway %x", fallback, ok, relayedGateway[:4])
+	}
+}
+
+func TestStreamingTunnelSenderRoutineDirectRotationDoesNotPoisonDirectFailed(t *testing.T) {
+	sender, _, _ := routeControlFixture(t, nil)
+	directCircuit, err := sender.tunnels.RegisterOutbound(dataplane.TunnelOutboundCircuit{
+		ID: 78, Owner: sender.owner, ZeroHop: true, ExpiresAt: 95000,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { sender.tunnels.RemoveCircuit(directCircuit) })
+	sender.pathPolicy = destination.PathPolicy{Mode: destination.PathDirectOutbound}
+	sender.directOutbound = func(uint64) (controlplanetunnel.Entry, bool) {
+		return controlplanetunnel.Entry{
+			ID: 78, Owner: sender.owner, Circuit: directCircuit,
+			Direction: controlplanetunnel.Outbound, Expires: 95000,
+		}, true
+	}
+	directGateway := foundation.Hash{10}
+	relayedGateway := foundation.Hash{20}
+	sender.hasSession = func(peer foundation.Hash) bool { return peer == directGateway }
+
+	remote, err := foundation.GenerateLegacyLocalDestination()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer remote.ReleaseSensitive()
+	publishLS2 := func(ts uint64, directTunnelID uint32) {
+		t.Helper()
+		local, err := controlplanenetdb.NewLocalLeaseSet2(remote)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := local.ReplaceInboundLeases([]foundation.NetworkDatabaseLease{
+			{Gateway: directGateway, TunnelID: directTunnelID, EndDate: 90000},
+			{Gateway: relayedGateway, TunnelID: 21, EndDate: 90000},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		raw := make([]byte, foundation.NetworkDatabaseMaxLeaseSetBytes)
+		n, err := local.MarshalTo(raw, ts, remote.Sign)
+		if err != nil {
+			t.Fatal(err)
+		}
+		store := foundation.I2NPDatabaseStoreMessage{Key: remote.Hash(), Type: foundation.I2NPStoreLeaseSet2, Data: raw[:n]}
+		if err := sender.database.HandleDatabaseStore(store, false, ts); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	publishLS2(1000, 11)
+	if !sender.installConnectedDirectReplyRoute(t.Context(), remote.Hash()) {
+		t.Fatal("initial direct route install failed")
+	}
+
+	// 1. Routine LeaseSet2 TunnelID rotation: PrepareHandshake must retire the
+	// stale direct route and immediately install the rotated direct route
+	// without poisoning directFailed.
+	publishLS2(2000, 12)
+	feedback, err := sender.PrepareHandshake(t.Context(), remote.Hash())
+	if err != nil {
+		t.Fatalf("PrepareHandshake after LeaseSet2 rotation: %v", err)
+	}
+	if sender.isDirectFailed(remote.Hash(), 2000) {
+		t.Fatal("PrepareHandshake poisoned directFailed on routine LeaseSet2 TunnelID rotation")
+	}
+	if pathReporter, ok := feedback.(interface {
+		ConnectionPath() destination.ConnectionPath
+	}); !ok || pathReporter.ConnectionPath() != destination.ConnectionPathDirect {
+		t.Fatalf("ConnectionPath after rotation = (%v, %t), want direct", pathReporter, ok)
+	}
+	rotated, ok := sender.execution.RouteReceipt(remote.Hash())
+	if !ok || !rotated.Direct || rotated.TunnelID != 12 {
+		t.Fatalf("rotated receipt = (%+v, %t), want Direct=true TunnelID=12", rotated, ok)
+	}
+
+	// 2. Local 0-hop circuit rotation error (TunnelErrCircuitNotFound) must not
+	// poison directFailed.
+	_ = sender.retireFailedRoute(rotated, dataplane.TunnelErrCircuitNotFound)
+	if sender.isDirectFailed(remote.Hash(), 2000) {
+		t.Fatal("retireFailedRoute(TunnelErrCircuitNotFound) poisoned directFailed")
+	}
+
+	// 3. Genuine transport-session failure on a Direct route must record directFailed.
+	if !sender.installConnectedDirectReplyRoute(t.Context(), remote.Hash()) {
+		t.Fatal("re-install direct route failed")
+	}
+	reinstalled, ok := sender.execution.RouteReceipt(remote.Hash())
+	if !ok || !reinstalled.Direct {
+		t.Fatalf("reinstalled receipt = (%+v, %t), want Direct=true", reinstalled, ok)
+	}
+	_ = sender.retireFailedRoute(reinstalled, dataplane.RouterErrSessionUnavailable)
+	if !sender.isDirectFailed(remote.Hash(), 2000) {
+		t.Fatal("retireFailedRoute(RouterErrSessionUnavailable) on Direct route did not record directFailed")
+	}
+}
+
 func TestSeedLeaseGatewayAllowsConcurrentDistinctPairs(t *testing.T) {
 	sender, _, _ := routeControlFixture(t, nil)
 	startedA := make(chan struct{})

@@ -6,9 +6,10 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
-	"strings"
 	"sync"
 
+	"gosuda.org/ivnp/internal/ascii"
+	"gosuda.org/ivnp/internal/netaddr"
 	"gosuda.org/ivnp/internal/parallelism"
 )
 
@@ -23,12 +24,14 @@ func subscriptionURL(raw string) (*url.URL, error) {
 	if err != nil || u.User != nil || u.Fragment != "" || u.Host == "" {
 		return nil, ErrConfig
 	}
-	if strings.EqualFold(u.Scheme, "https") {
+	if ascii.EqualFold(u.Scheme, "https") {
 		return u, nil
 	}
-	if strings.EqualFold(u.Scheme, "http") {
+	if ascii.EqualFold(u.Scheme, "http") {
 		host := u.Hostname()
-		if strings.HasSuffix(strings.ToLower(host), ".i2p") || strings.EqualFold(host, "localhost") || host == "127.0.0.1" || host == "::1" {
+		isI2PHost := len(host) > len(".i2p") && ascii.IsASCII(host) && ascii.HasSuffixFold(host, ".i2p")
+		isLocalHost := ascii.EqualFold(host, "localhost") || netaddr.IsLoopbackHost(host)
+		if isI2PHost || isLocalHost {
 			return u, nil
 		}
 	}
@@ -56,7 +59,7 @@ func (s *Service) refresh(parent context.Context) error {
 		if _, err := subscriptionURL(request.URL.String()); err != nil {
 			return err
 		}
-		if len(via) != 0 && (!strings.EqualFold(request.URL.Scheme, via[0].URL.Scheme) || !strings.EqualFold(request.URL.Host, via[0].URL.Host)) {
+		if len(via) != 0 && (!ascii.EqualFold(request.URL.Scheme, via[0].URL.Scheme) || !ascii.EqualFold(request.URL.Host, via[0].URL.Host)) {
 			return errCrossOriginRedirect
 		}
 		return nil

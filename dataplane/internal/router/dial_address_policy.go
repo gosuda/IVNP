@@ -2,6 +2,8 @@ package router
 
 import (
 	"net/netip"
+
+	"gosuda.org/ivnp/internal/netaddr"
 )
 
 // dialAddressPolicy selects which peer-supplied transport addresses may be
@@ -25,29 +27,20 @@ func dialAddressPolicyFor(requirePublic bool) dialAddressPolicy {
 }
 
 // allows reports whether ip, parsed from an IP literal, may be dialed.
+// Even dialAnyAddress enforces netaddr.IsDialableUnicast as an unconditional
+// SSRF floor against link-local/IMDS, unspecified, multicast, broadcast,
+// 0.0.0.0/8, and IPv4-embedding IPv6 aliases.
 func (p dialAddressPolicy) allows(ip netip.Addr) bool {
-	if !ip.IsValid() || ip.Zone() != "" {
+	norm, ok := netaddr.Normalize(ip)
+	if !ok || !netaddr.IsDialableUnicast(norm) {
 		return false
 	}
-	return p != dialPublicAddresses || publicDialAddress(ip)
+	return p != dialPublicAddresses || netaddr.IsPublicUnicast(norm)
 }
 
 // publicDialAddress rejects unspecified, loopback, link-local, multicast,
 // broadcast, private (RFC 1918 and fc00::/7), CGNAT (100.64.0.0/10), and
-// "this network" (0.0.0.0/8) addresses, including their IPv4-mapped forms.
+// special-use non-public addresses, including their IPv4-mapped forms.
 func publicDialAddress(ip netip.Addr) bool {
-	if ip.Zone() != "" {
-		return false
-	}
-	ip = ip.Unmap()
-	if !ip.IsGlobalUnicast() || ip.IsPrivate() {
-		return false
-	}
-	if ip.Is4() {
-		octets := ip.As4()
-		if octets[0] == 0 || octets[0] == 100 && octets[1]&0xc0 == 64 {
-			return false
-		}
-	}
-	return true
+	return netaddr.IsPublicUnicast(ip)
 }

@@ -153,10 +153,15 @@ func (s *StreamingTunnelSender) isDirectFailed(remote foundation.Hash, now uint6
 
 // +checklocksexclude:s.remoteMu
 func (s *StreamingTunnelSender) recordDirectFailure(remote foundation.Hash) {
-	now := s.now()
-	expires := routeDeadline(now, s.directFailureTTLMillis())
 	s.remoteMu.Lock()
 	defer s.remoteMu.Unlock()
+	s.recordDirectFailureLocked(remote)
+}
+
+// +checklocks:s.remoteMu
+func (s *StreamingTunnelSender) recordDirectFailureLocked(remote foundation.Hash) {
+	now := s.now()
+	expires := routeDeadline(now, s.directFailureTTLMillis())
 	var oldest foundation.Hash
 	var earliest uint64
 	for peer, until := range s.directFailed {

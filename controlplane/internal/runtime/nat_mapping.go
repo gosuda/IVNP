@@ -20,6 +20,7 @@ import (
 	"gosuda.org/ivnp/controlplane/internal/nat/upnp"
 	"gosuda.org/ivnp/controlplane/internal/router"
 	"gosuda.org/ivnp/dataplane"
+	"gosuda.org/ivnp/internal/netaddr"
 )
 
 const (
@@ -1311,18 +1312,7 @@ func boundAccepts(bound, internal netip.Addr) bool {
 }
 
 func validPublicIPv4(address netip.Addr) bool {
-	if !address.IsValid() || address.Zone() != "" {
-		return false
-	}
-	address = address.Unmap()
-	if !address.Is4() || !address.IsGlobalUnicast() || address.IsPrivate() || address.IsLoopback() || address.IsLinkLocalUnicast() {
-		return false
-	}
-	octets := address.As4()
-	if octets[0] == 0 || (octets[0] == 100 && octets[1]&0xc0 == 64) {
-		return false
-	}
-	return true
+	return netaddr.IsPublicIPv4(address)
 }
 
 var _ router.SocketAddressPublisher = (*natMappingPublisher)(nil)

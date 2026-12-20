@@ -128,10 +128,12 @@ func TestHealthProbeCorrelatesStatusAndExpiresFailures(t *testing.T) {
 	}
 	builder, err := NewBuildManager(BuildManagerConfig{
 		Runtime: runtime, Pool: pool, Sender: sender, ReplyKeys: newBuildReplyRegistry(), Now: func() uint64 { return now }, Random: new(buildCounterReader),
+		Schedule: func(time.Duration, func()) func() { return func() {} },
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(builder.ReleaseSensitive)
 	source := &rotationSource{err: errRotationSource}
 	rotator, err := NewRotator(RotatorConfig{Pool: pool, Runtime: runtime, Builder: builder, Source: source, Now: func() uint64 { return now }, Target: 1})
 	if err != nil {
@@ -212,10 +214,12 @@ func TestHealthExpiryPreservesCircuitWithBidirectionalTraffic(t *testing.T) {
 	}
 	builder, err := NewBuildManager(BuildManagerConfig{
 		Runtime: runtime, Pool: pool, Sender: sender, ReplyKeys: newBuildReplyRegistry(), Now: func() uint64 { return now }, Random: new(buildCounterReader),
+		Schedule: func(time.Duration, func()) func() { return func() {} },
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(builder.ReleaseSensitive)
 	source := &rotationSource{err: errRotationSource}
 	rotator, err := NewRotator(RotatorConfig{Pool: pool, Runtime: runtime, Builder: builder, Source: source, Now: func() uint64 { return now }, Target: 1})
 	if err != nil {
@@ -307,10 +311,12 @@ func TestHealthFailureIgnoresReplacedInboundCircuit(t *testing.T) {
 	}
 	builder, err := NewBuildManager(BuildManagerConfig{
 		Runtime: runtime, Pool: pool, Sender: sender, ReplyKeys: newBuildReplyRegistry(), Now: func() uint64 { return now }, Random: new(buildCounterReader),
+		Schedule: func(time.Duration, func()) func() { return func() {} },
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(builder.ReleaseSensitive)
 	rotator, err := NewRotator(RotatorConfig{Pool: pool, Runtime: runtime, Builder: builder, Source: &rotationSource{err: errRotationSource}, Now: func() uint64 { return now }, Target: 1})
 	if err != nil {
 		t.Fatal(err)
@@ -362,6 +368,7 @@ func TestHealthCloseCancelsAndJoinsActiveProbe(t *testing.T) {
 	}
 	builder, err := NewBuildManager(BuildManagerConfig{
 		Runtime: runtime, Pool: pool, Sender: sender, ReplyKeys: newBuildReplyRegistry(), Now: func() uint64 { return now }, Random: new(buildCounterReader),
+		Schedule: func(time.Duration, func()) func() { return func() {} },
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -424,10 +431,12 @@ func TestDestinationHealthStateAndRotationAreIndependent(t *testing.T) {
 		}
 		builder, err := NewBuildManager(BuildManagerConfig{
 			Runtime: runtime, Pool: pool, Sender: sender, ReplyKeys: newBuildReplyRegistry(), Now: func() uint64 { return now }, Random: new(buildCounterReader),
+			Schedule: func(time.Duration, func()) func() { return func() {} },
 		})
 		if err != nil {
 			t.Fatal(err)
 		}
+		t.Cleanup(builder.ReleaseSensitive)
 		source := &rotationSource{err: errRotationSource}
 		rotator, err := NewRotator(RotatorConfig{Pool: pool, Runtime: runtime, Builder: builder, Source: source, Now: func() uint64 { return now }, Target: 1})
 		if err != nil {
@@ -496,10 +505,12 @@ func TestHealthMinProbeIntervalThrottlesHealthyCircuitAndClearsOnFailure(t *test
 	}
 	builder, err := NewBuildManager(BuildManagerConfig{
 		Runtime: runtime, Pool: pool, Sender: sender, ReplyKeys: newBuildReplyRegistry(), Now: func() uint64 { return now }, Random: new(buildCounterReader),
+		Schedule: func(time.Duration, func()) func() { return func() {} },
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(builder.ReleaseSensitive)
 	rotator, err := NewRotator(RotatorConfig{Pool: pool, Runtime: runtime, Builder: builder, Source: &rotationSource{err: errRotationSource}, Now: func() uint64 { return now }, Target: 1})
 	if err != nil {
 		t.Fatal(err)
@@ -585,6 +596,7 @@ func TestHealthExpireProcessesAllFailedProbesAndJoinsErrors(t *testing.T) {
 	}
 	builder, err := NewBuildManager(BuildManagerConfig{
 		Runtime: runtime, Pool: pool, Sender: sender, ReplyKeys: newBuildReplyRegistry(), Now: func() uint64 { return now }, Random: new(buildCounterReader),
+		Schedule: func(time.Duration, func()) func() { return func() {} },
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -671,6 +683,7 @@ func TestHealthFailExplicitDoesNotReAddWhenReplacementStartedOrPending(t *testin
 			}
 			builder, err := NewBuildManager(BuildManagerConfig{
 				Runtime: runtime, Pool: pool, Sender: new(buildCaptureSender), ReplyKeys: newBuildReplyRegistry(), Now: func() uint64 { return now }, Random: new(buildCounterReader),
+				Schedule: func(time.Duration, func()) func() { return func() {} },
 			})
 			if err != nil {
 				t.Fatal(err)
@@ -724,6 +737,7 @@ func TestHealthProbeSendFailurePenalizesOnlyOutboundCircuit(t *testing.T) {
 	}
 	builder, err := NewBuildManager(BuildManagerConfig{
 		Runtime: runtime, Pool: pool, Sender: new(buildCaptureSender), ReplyKeys: newBuildReplyRegistry(), Now: func() uint64 { return now }, Random: new(buildCounterReader),
+		Schedule: func(time.Duration, func()) func() { return func() {} },
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -777,6 +791,7 @@ func TestHealthPairActiveAllowsUnidirectionalActivity(t *testing.T) {
 	}
 	builder, err := NewBuildManager(BuildManagerConfig{
 		Runtime: runtime, Pool: pool, Sender: sender, ReplyKeys: newBuildReplyRegistry(), Now: func() uint64 { return now }, Random: new(buildCounterReader),
+		Schedule: func(time.Duration, func()) func() { return func() {} },
 	})
 	if err != nil {
 		t.Fatal(err)

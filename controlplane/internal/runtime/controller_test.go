@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -794,10 +795,11 @@ func TestMuxRequestSenderUsesEstablishedOutboundTunnel(t *testing.T) {
 
 func TestRequestManagerFiveAttemptChurnDoesNotRegisterZeroExclusionReplyKeys(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		now := uint64(1_700_000_000_000)
+		var now atomic.Uint64
+		now.Store(1_700_000_000_000)
 		database := netdb.NewDatabase(foundation.Hash{99}, netdb.DefaultBucketCapacity)
 		for range 8 {
-			if err := database.AdmitRouterInfo(daemonProductionFloodfill(t, now), true, now); err != nil {
+			if err := database.AdmitRouterInfo(daemonProductionFloodfill(t, now.Load()), true, now.Load()); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -812,7 +814,7 @@ func TestRequestManagerFiveAttemptChurnDoesNotRegisterZeroExclusionReplyKeys(t *
 		sender := muxRequestSender{
 			sender: new(requestDirectCapture), tunnels: throughTunnel,
 			pairs: requestPairCapture{pair: tunnel.CircuitPair{OutboundID: 11}},
-			now:   func() uint64 { return now }, replyKeys: replyKeys,
+			now:   now.Load, replyKeys: replyKeys,
 			staticKeyLookup: func(foundation.Hash) ([32]byte, bool) {
 				return staticKey, true
 			},
@@ -822,7 +824,7 @@ func TestRequestManagerFiveAttemptChurnDoesNotRegisterZeroExclusionReplyKeys(t *
 			sender,
 			requestReplyRouteCapture{gateway: foundation.Hash{2}, tunnel: 7},
 			netdb.RequestManagerConfig{
-				Capacity: 1, MaxCandidates: 8, TimeoutMillis: 50_000, Now: func() uint64 { return now },
+				Capacity: 1, MaxCandidates: 8, TimeoutMillis: 50_000, Now: now.Load,
 			},
 		)
 		if err != nil {
@@ -839,8 +841,8 @@ func TestRequestManagerFiveAttemptChurnDoesNotRegisterZeroExclusionReplyKeys(t *
 		}
 		const attemptTimeout = uint64(3_000)
 		for tick := 1; tick <= 5; tick++ {
-			now += attemptTimeout
-			manager.Expire(now)
+			cur := now.Add(attemptTimeout)
+			manager.Expire(cur)
 			synctest.Wait()
 			wantSends := min(tick+1, 5)
 			if throughTunnel.calls != wantSends || replyKeys.Len() != 0 {

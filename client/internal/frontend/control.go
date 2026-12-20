@@ -10,7 +10,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"io"
 	"net"
 	"net/http"
 	"strconv"
@@ -19,6 +18,8 @@ import (
 
 	"gosuda.org/ivnp/controlplane"
 	"gosuda.org/ivnp/foundation"
+	"gosuda.org/ivnp/internal/ascii"
+	"gosuda.org/ivnp/internal/bounds"
 	"gosuda.org/ivnp/internal/ingress"
 )
 
@@ -383,13 +384,16 @@ var (
 )
 
 func readImportRouterInfos(request *http.Request) ([][]byte, error) {
-	contentType := strings.ToLower(strings.TrimSpace(request.Header.Get("Content-Type")))
+	contentType := ascii.Lower(ascii.TrimSpace(request.Header.Get("Content-Type")))
 	if strings.HasPrefix(contentType, "application/json") {
-		body, err := io.ReadAll(io.LimitReader(request.Body, maxControlImportJSONBytes+1))
+		body, err := bounds.ReadAll(request.Body, maxControlImportJSONBytes, 0)
+		if errors.Is(err, bounds.ErrLimitExceeded) {
+			return nil, errControlInvalidJSONSize
+		}
 		if err != nil {
 			return nil, errControlReadBody
 		}
-		if len(body) == 0 || len(body) > maxControlImportJSONBytes {
+		if len(body) == 0 {
 			return nil, errControlInvalidJSONSize
 		}
 		var payload importPeersJSONRequest
@@ -418,11 +422,14 @@ func readImportRouterInfos(request *http.Request) ([][]byte, error) {
 		}
 		return wires, nil
 	}
-	body, err := io.ReadAll(io.LimitReader(request.Body, int64(maxControlRouterInfoBytes)+1))
+	body, err := bounds.ReadAll(request.Body, int64(maxControlRouterInfoBytes), 0)
+	if errors.Is(err, bounds.ErrLimitExceeded) {
+		return nil, errControlInvalidRawRISize
+	}
 	if err != nil {
 		return nil, errControlReadBody
 	}
-	if len(body) == 0 || len(body) > maxControlRouterInfoBytes {
+	if len(body) == 0 {
 		return nil, errControlInvalidRawRISize
 	}
 	return [][]byte{body}, nil
@@ -439,9 +446,11 @@ func decodeRouterInfoBase64(encoded string) ([]byte, error) {
 }
 
 func parseRouterHashParam(raw string) (foundation.Hash, error) {
-	trimmed := strings.TrimSpace(raw)
-	if lower := strings.ToLower(trimmed); strings.HasSuffix(lower, ".b32.i2p") {
-		encoded := strings.TrimSuffix(lower, ".b32.i2p")
+	trimmed := ascii.TrimSpace(raw)
+	if encoded, ok := ascii.CutSuffixFold(trimmed, ".b32.i2p"); ok {
+		if len(encoded) != 52 || !ascii.IsASCII(encoded) {
+			return foundation.Hash{}, errControlInvalidRouterB32
+		}
 		decoded, err := base32.StdEncoding.WithPadding(base32.NoPadding).DecodeString(strings.ToUpper(encoded))
 		if err != nil || len(decoded) != foundation.HashLength {
 			return foundation.Hash{}, errControlInvalidRouterB32
@@ -501,7 +510,7 @@ func (c *Control) status(ctx context.Context, w http.ResponseWriter, request *ht
 
 func (c *Control) authorized(value string) bool {
 	kind, token, ok := strings.Cut(value, " ")
-	if !ok || !strings.EqualFold(kind, "Bearer") || !validBearerToken(token) {
+	if !ok || !ascii.EqualFold(kind, "Bearer") || !validBearerToken(token) {
 		return false
 	}
 	provided := sha256.Sum256([]byte(token))

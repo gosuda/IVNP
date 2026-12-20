@@ -73,7 +73,7 @@ jobs:
             echo "::endgroup::"
           done
 
-      - name: Run all 10 fuzz targets in parallel (30s each)
+      - name: Run all 15 fuzz targets in parallel (30s each)
         if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
         shell: bash
         run: |
@@ -86,32 +86,53 @@ jobs:
             "./foundation/internal/netdb:FuzzParseNetDB"
             "./state/internal/configuration:FuzzParseConfiguration"
             "./controlplane/internal/nat/upnp:FuzzParseSSDPResponse"
+            "./controlplane/internal/nat/natpmp:FuzzParseNATPMPResponse"
             "./controlplane/internal/tunnel:FuzzParseBuildRequest"
             "./dataplane/internal/transport/ssu2:FuzzParseSSU2Blocks"
+            "./dataplane/internal/transport/vquic:FuzzParseVQUICPacket"
             "./dataplane/internal/streaming:FuzzParseStreamingPacket"
             "./dataplane/internal/garlic:FuzzParseGarlic"
             "./dataplane/internal/datagram:FuzzParseDatagram"
+            "./client/internal/addressbook:FuzzParseHosts"
+            "./client/internal/sam:FuzzParseSAMCommand"
+            "./cmd/ivnp-reseed:FuzzInspectSU3Archive"
           )
-          pids=()
+          max_jobs=4
+          declare -A pid_to_entry=()
+          failed=0
+          wait_one() {
+            local done_pid=""
+            local status=0
+            if wait -n -p done_pid; then
+              status=0
+            else
+              status=$?
+            fi
+            local done_entry="${pid_to_entry[$done_pid]}"
+            unset "pid_to_entry[$done_pid]"
+            local done_pkg=${done_entry%%:*}
+            local done_fn=${done_entry#*:}
+            if [ "$status" -ne 0 ]; then
+              printf '::error::Fuzz target failed: %s %s\n' "$done_pkg" "$done_fn"
+              cat -- "${log_dir}/${done_fn}.log"
+              failed=1
+            else
+              printf 'PASS %s %s\n' "$done_pkg" "$done_fn"
+            fi
+          }
           for entry in "${targets[@]}"; do
+            while [ "${#pid_to_entry[@]}" -ge "$max_jobs" ]; do
+              wait_one
+            done
             pkg=${entry%%:*}
             fn=${entry#*:}
             (
-              go test -run '^$' -fuzz="^${fn}$" -fuzztime=30s "$pkg"
+              go test -run '^$' -fuzz="^${fn}$" -fuzztime=30s -parallel=1 "$pkg"
             ) >"${log_dir}/${fn}.log" 2>&1 &
-            pids+=("$!")
+            pid_to_entry[$!]="$entry"
           done
-          failed=0
-          for i in "${!pids[@]}"; do
-            pkg=${targets[$i]%%:*}
-            fn=${targets[$i]#*:}
-            if ! wait "${pids[$i]}"; then
-              printf '::error::Fuzz target failed: %s %s\n' "$pkg" "$fn"
-              cat -- "${log_dir}/${fn}.log"
-              failed=1
-            else
-              printf 'PASS %s %s\n' "$pkg" "$fn"
-            fi
+          while [ "${#pid_to_entry[@]}" -gt 0 ]; do
+            wait_one
           done
           if [ "$failed" -ne 0 ]; then
             exit 1

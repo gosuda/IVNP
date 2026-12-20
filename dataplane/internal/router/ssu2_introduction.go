@@ -13,6 +13,7 @@ import (
 	dataplanessu2 "gosuda.org/ivnp/dataplane/internal/transport/ssu2"
 	"gosuda.org/ivnp/foundation"
 	"gosuda.org/ivnp/internal/ingress"
+	"gosuda.org/ivnp/internal/netaddr"
 )
 
 const (
@@ -874,13 +875,13 @@ func appendSSU2AddressIntroducers(candidates []ssu2IntroducerCandidate, address 
 	return candidates
 }
 
-// validSSU2Endpoint accepts unicast IPv4 and IPv6 endpoints. Multicast and
-// the IPv4 limited broadcast address never name one peer, so they are
-// rejected under every network profile.
+// validSSU2Endpoint accepts dialable unicast IPv4 and IPv6 endpoints,
+// enforcing the unconditional SSRF floor (rejecting zoned, link-local,
+// unspecified, multicast, 0.0.0.0/8, broadcast, IPv4-mapped IPv6, and
+// IPv4-embedding IPv6 alias addresses) under every network profile.
 func validSSU2Endpoint(endpoint netip.AddrPort) bool {
 	address := endpoint.Addr()
-	unicast := !address.IsUnspecified() && !address.IsMulticast() && address != netip.AddrFrom4([4]byte{255, 255, 255, 255})
-	return endpoint.IsValid() && endpoint.Port() != 0 && unicast && !address.Is4In6() && (address.Is4() || address.Is6())
+	return endpoint.IsValid() && endpoint.Port() != 0 && !address.Is4In6() && netaddr.IsDialableUnicast(address)
 }
 
 func udpAddressFromAddrPort(endpoint netip.AddrPort) *net.UDPAddr {

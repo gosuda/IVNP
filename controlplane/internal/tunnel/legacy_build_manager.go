@@ -159,11 +159,27 @@ func (m *BuildManager) armVariableDeadline(replyID uint32) {
 	now := m.now()
 	m.mu.Lock()
 	pending := m.pendingVariable[replyID]
-	if pending != nil {
-		pending.deadline = min(pending.build.ExpiresAt, saturatingDeadline(now, buildRequestTimeout()))
-		pending.cancelDeadline = m.scheduleBuildDeadline(now, pending.deadline)
+	if pending == nil || m.released {
+		m.mu.Unlock()
+		return
+	}
+	pending.deadline = min(pending.build.ExpiresAt, saturatingDeadline(now, buildRequestTimeout()))
+	if m.schedule == nil {
+		m.armSharedDeadlineLocked(now, pending.deadline)
+		m.mu.Unlock()
+		return
+	}
+	deadline := pending.deadline
+	m.mu.Unlock()
+	cancel := m.scheduleCustomDeadline(now, deadline)
+	m.mu.Lock()
+	if !m.released && m.pendingVariable[replyID] == pending && pending.cancelDeadline == nil {
+		pending.cancelDeadline = cancel
+		m.mu.Unlock()
+		return
 	}
 	m.mu.Unlock()
+	cancelBuildDeadline(cancel)
 }
 
 func fillVariableRequest(record []byte, hop VariableBuildHop, request VariableBuildRequest, local foundation.Hash, random io.Reader, keys *VariableBuildKeys) error {
@@ -388,9 +404,13 @@ func (m *BuildManager) takeVariablePending(id uint32) *pendingVariableBuild {
 			delete(m.recent, id)
 		}
 	}
+	if pending != nil && m.schedule == nil {
+		m.stopSharedDeadlineIfEmptyLocked()
+	}
 	m.mu.Unlock()
 	if pending != nil {
 		cancelBuildDeadline(pending.cancelDeadline)
+		pending.cancelDeadline = nil
 	}
 	return pending
 }
@@ -398,7 +418,6 @@ func (m *BuildManager) removeVariablePending(id uint32) {
 	pending := m.takeVariablePending(id)
 	if pending != nil {
 		pending.build.attempt.failPreparation()
-		cancelBuildDeadline(pending.cancelDeadline)
 		clearVariableBuildKeys(pending.keys)
 	}
 }

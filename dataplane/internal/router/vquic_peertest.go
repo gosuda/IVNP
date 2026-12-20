@@ -13,6 +13,7 @@ import (
 
 	dataplanevquic "gosuda.org/ivnp/dataplane/internal/transport/vquic"
 	"gosuda.org/ivnp/foundation"
+	"gosuda.org/ivnp/internal/netaddr"
 	"gosuda.org/ivnp/internal/pool"
 )
 
@@ -277,8 +278,8 @@ func buildPeerTestTranscript(
 	if !target.IsValid() || target.Port() == 0 {
 		return nil, false
 	}
-	ip := target.Addr().Unmap()
-	if !ip.IsValid() || ip.Zone() != "" {
+	ip, ok := netaddr.Normalize(target.Addr())
+	if !ok {
 		return nil, false
 	}
 	out := append(dst[:0], vquicPeerTestTranscriptPrefix...)

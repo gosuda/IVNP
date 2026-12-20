@@ -8,8 +8,10 @@ import (
 	"go/token"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -116,7 +118,10 @@ func TestPublicImportsUseCanonicalPathsWithoutAliases(t *testing.T) {
 			return parseErr
 		}
 		for _, spec := range file.Imports {
-			importPath := strings.Trim(spec.Path.Value, `"`)
+			importPath, unquoteErr := strconv.Unquote(spec.Path.Value)
+			if unquoteErr != nil {
+				return unquoteErr
+			}
 			if importPath == modulePath+"/ivnp" {
 				t.Errorf("%s imports forbidden nested facade %q; use %q", path, importPath, modulePath)
 			}
@@ -157,7 +162,11 @@ func TestUnsafeImportsAreRestrictedAndABIStructsUseHostLayout(t *testing.T) {
 		}
 		importsUnsafe := false
 		for _, spec := range file.Imports {
-			if strings.Trim(spec.Path.Value, `"`) == "unsafe" {
+			importPath, unquoteErr := strconv.Unquote(spec.Path.Value)
+			if unquoteErr != nil {
+				return unquoteErr
+			}
+			if importPath == "unsafe" {
 				importsUnsafe = true
 				break
 			}
@@ -199,6 +208,115 @@ func TestUnsafeImportsAreRestrictedAndABIStructsUseHostLayout(t *testing.T) {
 			t.Errorf("stale unsafe allowlist entry %s (file missing or no longer imports unsafe)", rel)
 		}
 	}
+}
+
+func TestLegacyNetParseIPIsForbidden(t *testing.T) {
+	walkProductionGoFiles(t, func(rel string, file *ast.File) {
+		netAliases, dotImported := importAliasesFor(file, "net")
+		if dotImported {
+			t.Errorf("%s dot-imports \"net\"; import explicitly and avoid net.ParseIP", rel)
+		}
+		if len(netAliases) == 0 {
+			return
+		}
+		ast.Inspect(file, func(n ast.Node) bool {
+			sel, ok := n.(*ast.SelectorExpr)
+			if !ok || sel.Sel.Name != "ParseIP" {
+				return true
+			}
+			ident, ok := sel.X.(*ast.Ident)
+			if ok && netAliases[ident.Name] {
+				t.Errorf("%s calls legacy net.ParseIP; use netip.ParseAddr or gosuda.org/ivnp/internal/netaddr", rel)
+			}
+			return true
+		})
+	})
+}
+
+func TestDirectIOReadAllIsRestricted(t *testing.T) {
+	walkProductionGoFiles(t, func(rel string, file *ast.File) {
+		ioAliases, ioDot := importAliasesFor(file, "io")
+		ioutilAliases, ioutilDot := importAliasesFor(file, "io/ioutil")
+		if ioDot {
+			t.Errorf("%s dot-imports \"io\"; import explicitly and use gosuda.org/ivnp/internal/bounds.ReadAll", rel)
+		}
+		if ioutilDot {
+			t.Errorf("%s dot-imports \"io/ioutil\"; use gosuda.org/ivnp/internal/bounds.ReadAll", rel)
+		}
+		if len(ioAliases) == 0 && len(ioutilAliases) == 0 {
+			return
+		}
+		ast.Inspect(file, func(n ast.Node) bool {
+			sel, ok := n.(*ast.SelectorExpr)
+			if !ok || sel.Sel.Name != "ReadAll" {
+				return true
+			}
+			ident, ok := sel.X.(*ast.Ident)
+			if !ok {
+				return true
+			}
+			if ioAliases[ident.Name] || ioutilAliases[ident.Name] {
+				t.Errorf("%s calls %s.ReadAll directly; use gosuda.org/ivnp/internal/bounds.ReadAll or ReadAllClear", rel, ident.Name)
+				return false
+			}
+			return true
+		})
+	})
+}
+
+func walkProductionGoFiles(t *testing.T, fn func(rel string, file *ast.File)) {
+	t.Helper()
+	err := filepath.Walk("..", func(path string, info os.FileInfo, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if info.IsDir() {
+			if info.Name() == ".git" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if filepath.Ext(path) != ".go" || strings.HasSuffix(path, "_test.go") {
+			return nil
+		}
+		rel := filepath.ToSlash(strings.TrimPrefix(path, "../"))
+		file, parseErr := parser.ParseFile(token.NewFileSet(), path, nil, 0)
+		if parseErr != nil {
+			return parseErr
+		}
+		fn(rel, file)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func importAliasesFor(file *ast.File, target string) (map[string]bool, bool) {
+	var aliases map[string]bool
+	dotImported := false
+	for _, spec := range file.Imports {
+		importPath, err := strconv.Unquote(spec.Path.Value)
+		if err != nil || importPath != target {
+			continue
+		}
+		name := path.Base(target)
+		if spec.Name != nil {
+			if spec.Name.Name == "_" {
+				continue
+			}
+			if spec.Name.Name == "." {
+				dotImported = true
+				continue
+			}
+			name = spec.Name.Name
+		}
+		if aliases == nil {
+			aliases = make(map[string]bool, 1)
+		}
+		aliases[name] = true
+	}
+	return aliases, dotImported
 }
 
 func isFixedABIStructCandidate(structType *ast.StructType) bool {

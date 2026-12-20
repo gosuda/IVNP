@@ -128,7 +128,7 @@ func TestVQUICPeerTestHappyPathPortForwardAndDeferredAckRace(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		netw := simnet.NewNetwork(simnet.Config{
 			Seed:   301,
-			Prefix: netip.MustParsePrefix("198.18.0.0/16"),
+			Prefix: netip.MustParsePrefix("11.18.0.0/16"),
 		})
 		defer netw.Close()
 
@@ -146,7 +146,7 @@ func TestVQUICPeerTestHappyPathPortForwardAndDeferredAckRace(t *testing.T) {
 
 		// 1. Alice behind PortForwardedStatic NAT (wan:443 -> lan:40002; outbound uses ephemeral port).
 		fwdCfg := simnet.PortRestrictedNATConfig(
-			netip.MustParseAddr("198.18.10.1"),
+			netip.MustParseAddr("11.18.10.1"),
 			netip.MustParsePrefix("192.168.10.0/24"),
 		)
 		fwdCfg.Mapping = simnet.NATMappingEIMRandom
@@ -154,7 +154,7 @@ func TestVQUICPeerTestHappyPathPortForwardAndDeferredAckRace(t *testing.T) {
 			443: netip.MustParseAddrPort("192.168.10.2:40002"),
 		}
 		fwdGW := netw.AddNAT(fwdCfg)
-		aliceFwd := startVQUICPeerTestNode(t, fwdGW.Host("alice-fwd"), 40002, "198.18.10.1", 443, peers, clock, true, true, false)
+		aliceFwd := startVQUICPeerTestNode(t, fwdGW.Host("alice-fwd"), 40002, "11.18.10.1", 443, peers, clock, true, true, false)
 
 		if err := aliceFwd.mgr.EnsureSession(ctx, bob.local.Hash()); err != nil {
 			t.Fatalf("aliceFwd->bob EnsureSession: %v", err)
@@ -195,7 +195,7 @@ func TestVQUICPeerTestHappyPathPortForwardAndDeferredAckRace(t *testing.T) {
 
 		bobRemote := netip.MustParseAddrPort("198.51.100.1:443")
 		bobPrefix, _ := vquicNATReporterKey(bobRemote, true)
-		target := netip.MustParseAddrPort("198.18.10.1:443")
+		target := netip.MustParseAddrPort("11.18.10.1:443")
 		nowNano := aliceFwd.mgr.nowNano()
 		probe := &vquicPendingProbe{
 			probeCID:       probeCID,
@@ -255,7 +255,7 @@ func TestVQUICPeerTestHappyPathPortForwardAndDeferredAckRace(t *testing.T) {
 		if err := alicePeers.AdmitRouterInfo(bob.local.Snapshot(), uint64(clock.Now().UnixMilli())); err != nil {
 			t.Fatal(err)
 		}
-		aliceSparse := startVQUICPeerTestNode(t, netw.HostAt("alice-sparse", netip.MustParseAddr("198.18.11.1")), 443, "198.18.11.1", 443, alicePeers, clock, true, true, false)
+		aliceSparse := startVQUICPeerTestNode(t, netw.HostAt("alice-sparse", netip.MustParseAddr("11.18.11.1")), 443, "11.18.11.1", 443, alicePeers, clock, true, true, false)
 		if err := aliceSparse.mgr.EnsureSession(ctx, bob.local.Hash()); err != nil {
 			t.Fatalf("aliceSparse->bob EnsureSession: %v", err)
 		}
@@ -277,7 +277,7 @@ func TestVQUICPeerTestTwoBobQuorumAndHostileSilentBob(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		netw := simnet.NewNetwork(simnet.Config{
 			Seed:   302,
-			Prefix: netip.MustParsePrefix("198.18.0.0/16"),
+			Prefix: netip.MustParsePrefix("11.18.0.0/16"),
 		})
 		defer netw.Close()
 
@@ -287,7 +287,7 @@ func TestVQUICPeerTestTwoBobQuorumAndHostileSilentBob(t *testing.T) {
 
 		bob1 := startVQUICPeerTestNode(t, netw.HostAt("bob1", netip.MustParseAddr("198.51.100.1")), 443, "198.51.100.1", 443, peers, clock, false, false, true)
 		bob2 := startVQUICPeerTestNode(t, netw.HostAt("bob2", netip.MustParseAddr("203.0.113.1")), 443, "203.0.113.1", 443, peers, clock, false, false, true)
-		charlie := startVQUICPeerTestNode(t, netw.HostAt("charlie", netip.MustParseAddr("198.19.50.1")), 443, "198.19.50.1", 443, peers, clock, false, false, true)
+		charlie := startVQUICPeerTestNode(t, netw.HostAt("charlie", netip.MustParseAddr("11.19.50.1")), 443, "11.19.50.1", 443, peers, clock, false, false, true)
 
 		if err := bob1.mgr.EnsureSession(ctx, charlie.local.Hash()); err != nil {
 			t.Fatal(err)
@@ -298,7 +298,7 @@ func TestVQUICPeerTestTwoBobQuorumAndHostileSilentBob(t *testing.T) {
 
 		// Alice behind Port-Restricted Cone NAT (unsolicited Charlie probes dropped).
 		coneGW := netw.AddNAT(simnet.PortRestrictedNATConfig(
-			netip.MustParseAddr("198.18.20.1"),
+			netip.MustParseAddr("11.18.20.1"),
 			netip.MustParsePrefix("192.168.20.0/24"),
 		))
 		alice := startVQUICPeerTestNode(t, coneGW.Host("alice-cone"), 40002, "", 0, peers, clock, true, false, false)
@@ -342,14 +342,14 @@ func TestVQUICPeerTestSecurityAntiSpoofingConcurrencyAndRateLimits(t *testing.T)
 	synctest.Test(t, func(t *testing.T) {
 		netw := simnet.NewNetwork(simnet.Config{
 			Seed:   303,
-			Prefix: netip.MustParsePrefix("198.18.0.0/16"),
+			Prefix: netip.MustParsePrefix("11.18.0.0/16"),
 		})
 		defer netw.Close()
 
 		clock := WallClock{}
 		peers := newTransportTestPeers()
 
-		alice := startVQUICPeerTestNode(t, netw.HostAt("alice", netip.MustParseAddr("198.18.30.1")), 443, "198.18.30.1", 443, peers, clock, true, false, true)
+		alice := startVQUICPeerTestNode(t, netw.HostAt("alice", netip.MustParseAddr("11.18.30.1")), 443, "11.18.30.1", 443, peers, clock, true, false, true)
 		bob := startVQUICPeerTestNode(t, netw.HostAt("bob", netip.MustParseAddr("198.51.100.1")), 443, "198.51.100.1", 443, peers, clock, false, false, true)
 		charlie := startVQUICPeerTestNode(t, netw.HostAt("charlie", netip.MustParseAddr("203.0.113.1")), 443, "203.0.113.1", 443, peers, clock, false, false, true)
 
@@ -372,7 +372,7 @@ func TestVQUICPeerTestSecurityAntiSpoofingConcurrencyAndRateLimits(t *testing.T)
 				bobPeer:        bob.local.Hash(),
 				bobRemote:      bobRemote,
 				bobPrefix:      bobPrefix,
-				expectedTarget: netip.MustParseAddrPort("198.18.30.1:443"),
+				expectedTarget: netip.MustParseAddrPort("11.18.30.1:443"),
 				createdAtNano:  nowNano,
 				expiresAtNano:  nowNano + int64(vquicPeerTestProbeTTL),
 				cipher:         cAlice,
@@ -573,7 +573,7 @@ func TestVQUICPeerTestMixedRolloutFallback(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		netw := simnet.NewNetwork(simnet.Config{
 			Seed:   304,
-			Prefix: netip.MustParsePrefix("198.18.0.0/16"),
+			Prefix: netip.MustParsePrefix("11.18.0.0/16"),
 		})
 		defer netw.Close()
 
@@ -586,7 +586,7 @@ func TestVQUICPeerTestMixedRolloutFallback(t *testing.T) {
 		legacy2 := startVQUICPeerTestNode(t, netw.HostAt("legacy2", netip.MustParseAddr("203.0.113.1")), 443, "203.0.113.1", 443, peers, clock, true, false, true)
 
 		// v0.13 Alice with EnableStartupPeerTest=true and a published VQUIC address.
-		alice := startVQUICPeerTestNode(t, netw.HostAt("alice", netip.MustParseAddr("198.18.40.1")), 443, "198.18.40.1", 443, peers, clock, true, true, false)
+		alice := startVQUICPeerTestNode(t, netw.HostAt("alice", netip.MustParseAddr("11.18.40.1")), 443, "11.18.40.1", 443, peers, clock, true, true, false)
 
 		if err := alice.mgr.EnsureSession(ctx, legacy1.local.Hash()); err != nil {
 			t.Fatal(err)
@@ -610,8 +610,8 @@ func TestVQUICPeerTestMixedRolloutFallback(t *testing.T) {
 		// Early v0.13 rollout ([P1-2]): 1 lone v0.13 helper (with no distinct-/16
 		// Charlie, so it replies accepted=0) + 1 legacy v0.12 relay must ALSO fire
 		// OnPeerTestUnavailable at 30s instead of stalling permanently at Unknown.
-		loneHelper := startVQUICPeerTestNode(t, netw.HostAt("lone-v013", netip.MustParseAddr("198.19.60.1")), 443, "198.19.60.1", 443, peers, clock, false, false, true)
-		aliceEarly := startVQUICPeerTestNode(t, netw.HostAt("alice-early", netip.MustParseAddr("198.18.41.1")), 443, "198.18.41.1", 443, peers, clock, true, true, false)
+		loneHelper := startVQUICPeerTestNode(t, netw.HostAt("lone-v013", netip.MustParseAddr("11.19.60.1")), 443, "11.19.60.1", 443, peers, clock, false, false, true)
+		aliceEarly := startVQUICPeerTestNode(t, netw.HostAt("alice-early", netip.MustParseAddr("11.18.41.1")), 443, "11.18.41.1", 443, peers, clock, true, true, false)
 		if err := aliceEarly.mgr.EnsureSession(ctx, loneHelper.local.Hash()); err != nil {
 			t.Fatal(err)
 		}

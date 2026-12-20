@@ -8,7 +8,7 @@ This document maps every directory, package, and source file across IVNP's 10 ar
 
 ```
 IVNP/
-├── internal/               # [L0] Zero-allocation wire cursors, slab pools, packet buffers, ingress recovery, simnet
+├── internal/               # [L0] Wire cursors, slab pools, packet buffers, ingress, netaddr, ascii, bounds, simnet
 ├── cryptography/           # [L1] X25519, Elligator2, ChaCha20-Poly1305, ML-KEM-768/1024, ElGamal, Streebog
 ├── foundation/             # [L2] Identities, Certificates, Mapping, OfflineSignature, I2NP, NetDB wire structures
 ├── observability/          # [L2] Lock-free atomic metrics registry, Prometheus /metrics, /healthz, structured slog
@@ -62,6 +62,15 @@ L0 packages have zero internal dependencies and rely only on the Go standard lib
 ### `internal/relay`
 - **`relay.go`**:
   - `Bidirectional` and `BidirectionalContained`: Copies data in both directions between two `net.Conn` endpoints using `io.WriterTo`/`io.ReaderFrom` fast paths when available and pooled 16 KiB buffers otherwise (wiping `scratch[:highWater]` on normal return), propagating `CloseWrite()` half-close on clean EOF and joining errors on failure.
+
+### `internal/netaddr`
+- **`netaddr.go`**: Zero-allocation IP normalization (`Normalize`, `NormalizeAddrPort`, `Parse`), literal check (`IsIPLiteral`), unified public-unicast policy (`IsPublicUnicast`, `IsPublicIPv4`), unconditional SSRF floor (`IsDialableUnicast`), and loopback helpers (`IsLoopback`, `IsLoopbackHost`, `IsLoopbackRemote`).
+
+### `internal/ascii`
+- **`ascii.go`**: Strict ASCII-only checks and case handling (`IsASCII`, `IsASCIIBytes`, `IsSpace`, `TrimSpace`, `TrimSpaceBytes`, `EqualFold`, `HasSuffixFold`, `CutSuffixFold`, `LowerStrict`, `Lower`) that prevent Unicode case-folding bypasses such as `U+212A`.
+
+### `internal/bounds`
+- **`bounds.go`**: Overflow-safe bounded reading (`ReadAll`, `ReadAllClear`, `ErrLimitExceeded`) and checked/saturating arithmetic (`MulInt`, `CeilDivInt`, `ClampInt64ToInt`, `ScaleUint64Ratio`).
 
 ### `internal/simnet` (`//go:build dst || synctest`)
 - **`entropy_dst.go`**: `PinSessionEntropy(seed)` replaces `crypto/rand.Reader` with a mutex-serialized `ChaCha8` stream so OS entropy syscalls cannot perturb `synctest` goroutine scheduling.

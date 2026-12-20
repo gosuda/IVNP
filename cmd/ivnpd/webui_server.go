@@ -25,6 +25,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"gosuda.org/ivnp/internal/ascii"
+	"gosuda.org/ivnp/internal/netaddr"
 	"gosuda.org/ivnp/node"
 	"gosuda.org/ivnp/state"
 )
@@ -296,7 +298,7 @@ func buildWebUIAccessPolicy(listenAddress, bearerToken string, disableAuth bool,
 		return webUIAccessPolicy{}, fmt.Errorf("webui: listen address must include host and port: %w", err)
 	}
 	externalAllowed := hasExternalAllowedHost(normalizedAllowed)
-	if strings.EqualFold(host, "localhost") {
+	if ascii.EqualFold(host, "localhost") {
 		if externalAllowed && !disableAuth && len(bearerToken) < 16 {
 			return webUIAccessPolicy{}, errWebUITokenRequired
 		}
@@ -309,8 +311,8 @@ func buildWebUIAccessPolicy(listenAddress, bearerToken string, disableAuth bool,
 			allowedHosts:    normalizedAllowed,
 		}, nil
 	}
-	ip := net.ParseIP(host)
-	if ip != nil && ip.IsLoopback() {
+	ip, validIP := netaddr.Parse(host)
+	if validIP && ip.IsLoopback() {
 		if externalAllowed && !disableAuth && len(bearerToken) < 16 {
 			return webUIAccessPolicy{}, errWebUITokenRequired
 		}
@@ -332,7 +334,7 @@ func buildWebUIAccessPolicy(listenAddress, bearerToken string, disableAuth bool,
 			allowedHosts:    normalizedAllowed,
 		}, nil
 	}
-	if ip == nil && host != "0.0.0.0" {
+	if !validIP && host != "0.0.0.0" {
 		return webUIAccessPolicy{}, fmt.Errorf("webui: listen host %q is not a valid IP or hostname", host)
 	}
 	if len(bearerToken) < 16 {
@@ -404,8 +406,8 @@ func normalizeWebUIAllowedHost(raw string) (string, error) {
 	if strings.Contains(host, ":") {
 		return "", fmt.Errorf("%w: %q", errWebUIInvalidHost, raw)
 	}
-	host = strings.ToLower(strings.TrimSuffix(host, "."))
-	if host == "" || len(host) > 255 {
+	host, ok := ascii.LowerStrict(strings.TrimSuffix(host, "."))
+	if !ok || host == "" || len(host) > 255 {
 		return "", fmt.Errorf("%w: %q", errWebUIInvalidHost, raw)
 	}
 	for _, label := range strings.Split(host, ".") {
@@ -441,27 +443,31 @@ func hasExternalAllowedHost(allowed map[string]struct{}) bool {
 }
 
 func isLoopbackHost(host string) bool {
-	if strings.EqualFold(strings.TrimSuffix(host, "."), "localhost") {
+	if ascii.EqualFold(strings.TrimSuffix(host, "."), "localhost") {
 		return true
 	}
-	addr, err := netip.ParseAddr(host)
-	return err == nil && addr.Zone() == "" && addr.Unmap().IsLoopback()
+	return netaddr.IsLoopbackHost(host)
 }
 
 func normalizedRequestHost(hostPort string) string {
-	host := strings.TrimSpace(hostPort)
+	host := ascii.TrimSpace(hostPort)
 	if parsedHost, _, err := net.SplitHostPort(host); err == nil {
 		host = parsedHost
 	} else if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
 		host = host[1 : len(host)-1]
 	}
 	if addr, err := netip.ParseAddr(host); err == nil {
-		if addr.Zone() != "" {
+		norm, ok := netaddr.Normalize(addr)
+		if !ok {
 			return ""
 		}
-		return addr.Unmap().String()
+		return norm.String()
 	}
-	return strings.ToLower(strings.TrimSuffix(host, "."))
+	lower, ok := ascii.LowerStrict(strings.TrimSuffix(host, "."))
+	if !ok {
+		return ""
+	}
+	return lower
 }
 
 // requestIsLocalLoopback reports whether r arrived directly from a loopback
@@ -839,12 +845,7 @@ func inlineScriptCSPHashes(document []byte) (string, error) {
 }
 
 func remoteIsLoopback(remoteAddress string) bool {
-	host, _, err := net.SplitHostPort(remoteAddress)
-	if err != nil {
-		return false
-	}
-	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
+	return netaddr.IsLoopbackRemote(remoteAddress)
 }
 
 // allowsHost applies the DNS-rebinding Host allowlist. Loopback names are
@@ -890,7 +891,7 @@ func sameOriginRequest(r *http.Request) bool {
 		return false
 	}
 	var defaultPort string
-	switch strings.ToLower(parsed.Scheme) {
+	switch ascii.Lower(parsed.Scheme) {
 	case "http":
 		defaultPort = "80"
 	case "https":
@@ -910,7 +911,7 @@ func sameOriginRequest(r *http.Request) bool {
 }
 
 func canonicalHostPort(hostPort, defaultPort string) (string, string, bool) {
-	trimmed := strings.TrimSpace(hostPort)
+	trimmed := ascii.TrimSpace(hostPort)
 	if trimmed == "" {
 		return "", "", false
 	}
@@ -946,13 +947,14 @@ func canonicalHostPort(hostPort, defaultPort string) (string, string, bool) {
 	}
 	canonicalPort := strconv.FormatUint(portNum, 10)
 	if addr, addrErr := netip.ParseAddr(rawHost); addrErr == nil {
-		if addr.Zone() != "" {
+		norm, ok := netaddr.Normalize(addr)
+		if !ok {
 			return "", "", false
 		}
-		return addr.Unmap().String(), canonicalPort, true
+		return norm.String(), canonicalPort, true
 	}
-	host := strings.ToLower(strings.TrimSuffix(rawHost, "."))
-	if host == "" {
+	host, ok := ascii.LowerStrict(strings.TrimSuffix(rawHost, "."))
+	if !ok || host == "" {
 		return "", "", false
 	}
 	return host, canonicalPort, true
@@ -961,7 +963,7 @@ func canonicalHostPort(hostPort, defaultPort string) (string, string, bool) {
 func (s *WebUIServer) isAuthorized(r *http.Request) bool {
 	authorization := r.Header.Get("Authorization")
 	kind, token, ok := strings.Cut(authorization, " ")
-	if ok && strings.EqualFold(kind, "Bearer") && s.tokenMatches(token) {
+	if ok && ascii.EqualFold(kind, "Bearer") && s.tokenMatches(token) {
 		return true
 	}
 	return r.URL.Path == "/api/events" && s.tokenMatches(r.URL.Query().Get("token"))

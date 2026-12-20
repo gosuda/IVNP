@@ -13,7 +13,9 @@ import (
 	"time"
 
 	"gosuda.org/ivnp/interfaces/stream"
+	"gosuda.org/ivnp/internal/ascii"
 	"gosuda.org/ivnp/internal/ingress"
+	"gosuda.org/ivnp/internal/netaddr"
 )
 
 const (
@@ -172,7 +174,7 @@ func (p *HTTPProxy) serveHTTP(w http.ResponseWriter, request *http.Request) {
 		p.serveConnect(w, request)
 		return
 	}
-	if !request.URL.IsAbs() || !strings.EqualFold(request.URL.Scheme, "http") {
+	if !request.URL.IsAbs() || !ascii.EqualFold(request.URL.Scheme, "http") {
 		rejectHTTP(w, request, "only HTTP absolute-form requests are supported", http.StatusBadRequest)
 		return
 	}
@@ -514,7 +516,7 @@ func normalizeHTTPOutproxies(configured []string) ([]string, error) {
 }
 
 func normalizeProxyHost(host string) string {
-	return strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	return strings.TrimSuffix(ascii.Lower(ascii.TrimSpace(host)), ".")
 }
 
 func validI2PProxyName(host string) bool {
@@ -522,8 +524,15 @@ func validI2PProxyName(host string) bool {
 }
 
 func validClearnetHost(host string) bool {
-	host = normalizeProxyHost(host)
-	return net.ParseIP(host) != nil || validDNSName(host)
+	trimmed := ascii.TrimSpace(host)
+	if _, isIP := netaddr.Parse(trimmed); isIP {
+		return true
+	}
+	normalized := normalizeProxyHost(trimmed)
+	if netaddr.IsIPLiteral(normalized) {
+		return false
+	}
+	return validDNSName(normalized)
 }
 
 func validDNSName(host string) bool {
@@ -598,8 +607,13 @@ func scrubIdentifyingHeaders(request *http.Request) {
 }
 
 func sameHTTPOrigin(a, b *url.URL) bool {
-	return strings.EqualFold(a.Scheme, b.Scheme) &&
-		normalizeProxyHost(a.Hostname()) == normalizeProxyHost(b.Hostname()) &&
+	hostA, okA := ascii.LowerStrict(strings.TrimSuffix(ascii.TrimSpace(a.Hostname()), "."))
+	hostB, okB := ascii.LowerStrict(strings.TrimSuffix(ascii.TrimSpace(b.Hostname()), "."))
+	if !okA || !okB {
+		return false
+	}
+	return ascii.EqualFold(a.Scheme, b.Scheme) &&
+		hostA == hostB &&
 		effectiveHTTPPort(a) == effectiveHTTPPort(b)
 }
 
@@ -607,7 +621,7 @@ func effectiveHTTPPort(u *url.URL) string {
 	if port := u.Port(); port != "" {
 		return port
 	}
-	if strings.EqualFold(u.Scheme, "https") {
+	if ascii.EqualFold(u.Scheme, "https") {
 		return "443"
 	}
 	return "80"

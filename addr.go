@@ -5,6 +5,8 @@ import (
 	"encoding/base32"
 	"strconv"
 	"strings"
+
+	"gosuda.org/ivnp/internal/ascii"
 )
 
 var (
@@ -92,7 +94,11 @@ func splitAddress(address string) (string, uint16, error) {
 	if err != nil {
 		return "", 0, err
 	}
-	return strings.ToLower(host), port, nil
+	lower, ok := ascii.LowerStrict(host)
+	if !ok {
+		return "", 0, ErrAddressInvalid
+	}
+	return lower, port, nil
 }
 
 func isB32Suffix(s string) bool {

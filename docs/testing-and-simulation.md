@@ -27,7 +27,7 @@ gojgp lint ./...
 
 ### 1.1 Architectural Boundary Verification (`architecture/architecture_test.go`)
 
-`go test ./architecture/...` runs three structural enforcement tests over the module AST and package graph:
+`go test ./architecture/...` runs five structural enforcement tests over the module AST and package graph:
 
 1. **`TestImportLayersAreAcyclic`**: Executes `go list -test -json ./...` and verifies that every internal import satisfies the 10-layer unidirectional DAG (`L0` through `L9`):
    - Lower layers never import higher layers (`importedLayer <= importerLayer`).
@@ -35,6 +35,8 @@ gojgp lint ./...
    - `dataplane` (`L4`) never imports persistent control state (`state`, `L3`).
 2. **`TestPublicImportsUseCanonicalPathsWithoutAliases`**: Parses every `.go` file in the repository and rejects package import aliases on canonical subsystem root paths.
 3. **`TestUnsafeImportsAreRestrictedAndABIStructsUseHostLayout`**: Rejects `"unsafe"` imports in non-test files outside the explicit OS-boundary allowlist (`dataplane/internal/transport/ssu2/batch_linux_vector.go` and `state/internal/filesystem_store/secure_windows.go`), and verifies that fixed-size kernel ABI structs declared in unsafe files (`mmsghdr`) embed `structs.HostLayout` as their first field.
+4. **`TestLegacyNetParseIPIsForbidden`**: Rejects calls to `net.ParseIP` (resolving import aliases and forbidding dot imports of `"net"`) in all non-test `.go` files so callers use `netip.ParseAddr` or `gosuda.org/ivnp/internal/netaddr`.
+5. **`TestDirectIOReadAllIsRestricted`**: Rejects direct `io.ReadAll` and `io/ioutil.ReadAll` calls (resolving import aliases and forbidding dot imports) in all non-test `.go` files so callers use `gosuda.org/ivnp/internal/bounds.ReadAll` or `ReadAllClear`.
 
 ### 1.2 Static Lock & Atomic Verification (`checklocks`)
 
@@ -209,6 +211,47 @@ No workflow runs on a `cron` schedule. Verification is organized into three stri
 | :--- | :--- | :--- | :--- |
 | **Gate 1: PR CI** | `ci.yml` (`pull_request`, `push: [main]`, `merge_group`, `workflow_dispatch`) | `depot-ubuntu-24.04`, `depot-windows-2025` | `test` (`importformatter`, `go vet`, `checklocks` across default/`integration`/`i2pdinterop`/`e2e`/`GOOS=windows`, `gojgp lint`, full `go test -race -count=1 ./...`, non-race `ZeroAlloc`/`NoScan`/`GoldenWireVectors` guards, `-tags leakcheck` slab leak suite, 5-target cross-compile, `integration`/`i2pdinterop`/`e2e` compile checks including Windows `e2e`); `dst` (10 deterministic seeds); `windows` (native Windows build + state security & SSU2 regressions). |
 | **Gate 2: Main CI** | `ci.yml` (`push: [main]`, `merge_group`, `workflow_dispatch` with `main_gate=true`) | `depot-ubuntu-24.04`, `ubuntu-24.04` | All Gate 1 jobs plus `dst-main` (10 additional seeds `101..1010` for 20 total seeds on `main` + 3-seed `-tags dst -race` sweep), `i2pd-local-interop` (`scripts/i2pd-local-interop.sh` against isolated `purplei2p/i2pd:release-3.0.0.1`), and `e2e-mesh` (`scripts/e2e.sh` 32-node `ivnp_net` full-feature E2E suite). |
-| **Gate 3: Pre-Release CI** | `release.yml` (`push: tags: ['v*']`, `workflow_dispatch`; fast dry-run on `pull_request` touching release files) | `depot-ubuntu-24.04`, `depot-macos-latest`, `ubuntu-24.04` (SLSA L2 build/publish) | `pre-release-dst-fuzz` (50-seed DST sweep, parallel 30s time-boxed runs across all 10 `Fuzz*` targets, OS-socket `-race -count=5` stress, non-blocking benchmark baseline summary; 2-seed DST + 2-target 2s fuzz dry-run on PRs); `pre-release-macos` (native `darwin/arm64` build + `-race` tests); `pre-release-live-smoke` (on `v*` tags: pinned-router SSU2 interop + in-memory daemon public eepsite fetch with 1-retry public-peer flake isolation). Release artifact `build`, `publish-containers`, and `publish` remain on GitHub-hosted `ubuntu-24.04` runners so SLSA v1.0 Build Level 2 `--deny-self-hosted-runners` attestation verification holds. |
+| **Gate 3: Pre-Release CI** | `release.yml` (`push: tags: ['v*']`, `workflow_dispatch`; fast dry-run on `pull_request` touching release files) | `depot-ubuntu-24.04`, `depot-macos-latest`, `ubuntu-24.04` (SLSA L2 build/publish) | `pre-release-dst-fuzz` (50-seed DST sweep, parallel 30s time-boxed runs across all 15 `Fuzz*` targets, OS-socket `-race -count=5` stress, non-blocking benchmark baseline summary; 2-seed DST + 2-target 2s fuzz dry-run on PRs); `pre-release-macos` (native `darwin/arm64` build + `-race` tests); `pre-release-live-smoke` (on `v*` tags: pinned-router SSU2 interop + in-memory daemon public eepsite fetch with 1-retry public-peer flake isolation). Release artifact `build`, `publish-containers`, and `publish` remain on GitHub-hosted `ubuntu-24.04` runners so SLSA v1.0 Build Level 2 `--deny-self-hosted-runners` attestation verification holds. |
 
 Additional on-demand workflows (`workflow_dispatch`) cover manual native `macOS / arm64` verification in `ci.yml` (`inputs.macos`), live I2P round-trip tests (`live-i2p-roundtrip.yml`), in-memory eepsite fetches (`in-memory-eepsite.yml`), and pinned-router SSU2 interop (`ssu2-interop.yml`). `sumdb-register.yml` registers every `main` commit and `v*` release tag in `proxy.golang.org` and `sum.golang.org`.
+
+---
+
+## 6. Testing Strategy & Layer Contract Matrix
+
+This section defines the consistent verification contract applied to new features, refactors, and defect fixes across all ten layers.
+
+### 6.1 Layer-to-Oracle Matrix (L0 through L9)
+
+Select the cheapest stable test boundary with enough fidelity to prove each contract, pairing each layer with its required test oracles:
+
+| Layer | Primary Failure Modes | Required Oracles |
+| :--- | :--- | :--- |
+| **L0** (`internal/*`) | Heap allocations on hot paths, integer overflow, slab leaks, concurrency races | Boundary table tests, `ZeroAlloc`/`NoScan`, `-tags leakcheck`, `homun/gen` and `homun/sched` |
+| **L1** (`cryptography`) | Non-constant-time paths, missing secret wiping, `Encrypt`/`Decrypt` asymmetry | Symmetric round-trip pairs, `ZeroAlloc`, zeroization checks, RFC/standard vectors |
+| **L2** (`foundation`, `observability`) | Malformed wire panics, heap allocations, Java I2P/`i2pd` incompatibilities | `GoldenWireVectors`, `ZeroAlloc`, parser `Fuzz*` targets, `homun/gen` |
+| **L3** (`state`, `interfaces`) | Crash corruption, unsafe permissions/symlinks, config parsing bypasses | `homun/sim` crash consistency, Unix/Windows security regressions, config `Fuzz*` |
+| **L4** (`dataplane`) | Ring wraparound, races, lease leaks, protocol deadlocks | Differential oracles vs simple reference models, `homun/stateful`, `checklocks`, `ZeroAlloc`/`leakcheck`, `GoldenWireVectors` |
+| **L5** (`controlplane`) | SSRF, async state skew, hostile HTTP/UDP replies, sibling-path drift | `homun/chaos`, `homun/sched`, `homun/stateful`, DST (`-tags dst`) |
+| **L6** (`client`) | Unicode case-folding bypasses, proxy/SAM parse errors, oversized bodies | Adversarial boundary tests (`U+212A`, oversizing, mutations), parser `Fuzz*`, `homun/gen` |
+| **L7 to L9** (`node`, root, `cmd`, `tools`) | Shutdown races, CLI exit-code drift, multi-node regressions | `homun/sched`, goroutine leak audits, 32-node E2E (`scripts/e2e.sh`), `i2pd` interop |
+
+### 6.2 Role-Based Test File Naming
+
+Organize test files by verification role rather than campaign or release version:
+
+- `<subject>_test.go`: Observable behavior contracts, boundary tables, and fixed defect regressions.
+- `<subject>_homun_test.go`: `homun` property (`gen`), stateful model (`stateful`), scheduling (`sched`), and fault-injection (`chaos`/`sim`) suites. Do not add new `*_mining_homun_test.go` or version-numbered test files.
+- `<subject>_alloc_guard_test.go`: Non-race (`//go:build !race`) `ZeroAlloc`, `AllocGuard`, `NoScan`, and `LayoutGuard` tests.
+- `fuzz_parse_test.go`: Parser `Fuzz*` targets crossing trust boundaries. Every `go test ./...` run replays all `f.Add(...)` seeds and `testdata/fuzz/` entries automatically on PR CI; Gate 3 runs bounded exploration across all 15 targets.
+
+### 6.3 `Red -> Symmetry -> Green` Bug-Fix Cycle
+
+1. **Red**: Add a minimal fixed-input regression test in `<subject>_test.go` reproducing the failure before modifying production code.
+2. **Symmetry**: Check the sibling-path pairs listed in `AGENTS.md` (crypto/wire inverses, `*AndPublish`/`ReleaseSensitive`, `NTCP2`/`SSU2`/`VTLS`/`VQUIC`, `Describe`/`SOAP`, `reseed`/`ivnp-reseed`) and add matching boundary tests on each counterpart.
+3. **Shared Primitives**: When the defect involves IP normalization/SSRF, ASCII validation/case-folding, or bounded reading/overflow arithmetic, fix it through `internal/netaddr`, `internal/ascii`, or `internal/bounds` rather than adding another local check.
+4. **Green**: Run the affected layer's checks (`-race`, `ZeroAlloc`, `checklocks`, `gojgp`, and DST where applicable) and promote every fuzz discovery to a fixed regression seed.
+
+### 6.4 Determinism & CI Budgets
+
+Unit and property tests must never rely on `time.Sleep` for synchronization; inject clocks, channels, `testing/synctest`, or `homun/sched`. Keep default `homun` seeds deterministic and fast so Gate 1 stays responsive, reserve multi-seed DST+race, `i2pd` interop, and 32-node E2E for Gate 2, and keep time-boxed fuzz exploration, 50-seed DST, and live network smoke checks in Gate 3.

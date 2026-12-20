@@ -7,6 +7,9 @@ import (
 	"net"
 	"net/http"
 	"sync"
+
+	"gosuda.org/ivnp/internal/ascii"
+	"gosuda.org/ivnp/internal/netaddr"
 )
 
 var (
@@ -258,9 +261,8 @@ func isLocalAddress(address string) bool {
 	if err != nil || host == "" {
 		return false
 	}
-	if host == "localhost" {
+	if ascii.EqualFold(host, "localhost") {
 		return true
 	}
-	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
+	return netaddr.IsLoopbackHost(host)
 }

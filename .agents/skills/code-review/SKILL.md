@@ -90,6 +90,18 @@ Prioritize effort in this order:
 
 For important paths, trace inputs through validation, authorization, state changes, side effects, outputs, and failure handling. Inspect both the changed code and its callers, dependencies, and stored-state assumptions.
 
+#### Sibling-Path Symmetry
+
+When a security, concurrency, boundary, state-transition, or error-handling fix modifies one code path, audit its symmetric counterparts in the same file, package, or peer subsystem before approving:
+
+- Inverse operations (`Encrypt`/`Decrypt`, `Sign`/`Verify`, `Marshal`/`Unmarshal`, `Append`/`Parse`).
+- Sibling publication, teardown, and sensitive-buffer wipe methods (`*AndPublish`, `ReleaseSensitive`, `Close`/`Reset`/`Retire`).
+- Parallel transport or protocol implementations (`NTCP2`/`SSU2`/`VTLS`/`VQUIC`, especially Peer Test, AutoNAT, and dial address policies).
+- Sibling request paths (initial fetch, redirect, retry, XML description vs SOAP calls).
+- Client/daemon/CLI pairs (`controlplane/internal/reseed` vs `cmd/ivnp-reseed`, `client/internal/frontend` vs `cmd/ivnpd/webui_*` vs `cmd/ivnp-reseed/admin.go`).
+
+Verify that the same invariant and focused regression test cover each sibling path, or record why a counterpart is intentionally exempt.
+
 ### 4. Demand Proportionate Evidence
 
 Match evidence to risk. Prefer:

@@ -10,7 +10,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"strconv"
@@ -18,6 +17,9 @@ import (
 	"time"
 
 	"gosuda.org/ivnp/foundation"
+	"gosuda.org/ivnp/internal/ascii"
+	"gosuda.org/ivnp/internal/bounds"
+	"gosuda.org/ivnp/internal/netaddr"
 	"gosuda.org/ivnp/node"
 )
 
@@ -66,10 +68,10 @@ func validateReseedAdminPolicy(listenAddr, token string) (loopback, requireAuth 
 	if splitErr != nil {
 		return false, false, fmt.Errorf("%w: %w", errAdminInvalidAddr, splitErr)
 	}
-	if strings.EqualFold(host, "localhost") {
+	if ascii.EqualFold(host, "localhost") {
 		return true, token != "", nil
 	}
-	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+	if netaddr.IsLoopbackHost(host) {
 		return true, token != "", nil
 	}
 	if len(token) < minReseedAdminTokenLen {
@@ -121,7 +123,7 @@ func (s *ReseedAdminServer) wrapMiddleware(next http.Handler) http.Handler {
 
 func (s *ReseedAdminServer) isAuthorized(header string) bool {
 	kind, token, ok := strings.Cut(header, " ")
-	if !ok || !strings.EqualFold(kind, "Bearer") || token == "" {
+	if !ok || !ascii.EqualFold(kind, "Bearer") || token == "" {
 		return false
 	}
 	provided := sha256.Sum256([]byte(token))
@@ -129,18 +131,7 @@ func (s *ReseedAdminServer) isAuthorized(header string) bool {
 }
 
 func remoteAddrIsLoopback(remoteAddr string) bool {
-	if remoteAddr == "" {
-		return true
-	}
-	host, _, err := net.SplitHostPort(remoteAddr)
-	if err != nil {
-		host = remoteAddr
-	}
-	if strings.EqualFold(host, "localhost") {
-		return true
-	}
-	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
+	return netaddr.IsLoopbackRemote(remoteAddr)
 }
 
 func parseOptionalNetID(raw string, fallback uint8) (uint8, bool, error) {
@@ -485,13 +476,16 @@ func (s *ReseedAdminServer) handleRefresh(w http.ResponseWriter, r *http.Request
 }
 
 func readAdminImportWires(r *http.Request) ([][]byte, error) {
-	contentType := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
+	contentType := ascii.Lower(ascii.TrimSpace(r.Header.Get("Content-Type")))
 	if strings.HasPrefix(contentType, "application/json") {
-		body, err := io.ReadAll(io.LimitReader(r.Body, maxReseedAdminJSONBytes+1))
+		body, err := bounds.ReadAll(r.Body, maxReseedAdminJSONBytes, 0)
+		if errors.Is(err, bounds.ErrLimitExceeded) {
+			return nil, errAdminInvalidJSONSize
+		}
 		if err != nil {
 			return nil, errAdminReadBody
 		}
-		if len(body) == 0 || len(body) > maxReseedAdminJSONBytes {
+		if len(body) == 0 {
 			return nil, errAdminInvalidJSONSize
 		}
 		var payload adminImportJSONRequest
@@ -520,11 +514,14 @@ func readAdminImportWires(r *http.Request) ([][]byte, error) {
 		}
 		return wires, nil
 	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, maxDedicatedSeedFileBytes+1))
+	body, err := bounds.ReadAll(r.Body, maxDedicatedSeedFileBytes, 0)
+	if errors.Is(err, bounds.ErrLimitExceeded) {
+		return nil, errAdminInvalidRawRISize
+	}
 	if err != nil {
 		return nil, errAdminReadBody
 	}
-	if len(body) == 0 || len(body) > maxDedicatedSeedFileBytes {
+	if len(body) == 0 {
 		return nil, errAdminInvalidRawRISize
 	}
 	return [][]byte{body}, nil
@@ -541,9 +538,11 @@ func decodeAdminBase64(encoded string) ([]byte, error) {
 }
 
 func parseAdminRouterHash(raw string) (foundation.Hash, error) {
-	trimmed := strings.TrimSpace(raw)
-	if lower := strings.ToLower(trimmed); strings.HasSuffix(lower, ".b32.i2p") {
-		encoded := strings.TrimSuffix(lower, ".b32.i2p")
+	trimmed := ascii.TrimSpace(raw)
+	if encoded, ok := ascii.CutSuffixFold(trimmed, ".b32.i2p"); ok {
+		if len(encoded) != 52 || !ascii.IsASCII(encoded) {
+			return foundation.Hash{}, errAdminInvalidB32Hash
+		}
 		decoded, err := base32.StdEncoding.WithPadding(base32.NoPadding).DecodeString(strings.ToUpper(encoded))
 		if err != nil || len(decoded) != foundation.HashLength {
 			return foundation.Hash{}, errAdminInvalidB32Hash

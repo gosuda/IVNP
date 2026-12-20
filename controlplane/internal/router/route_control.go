@@ -272,7 +272,7 @@ func (s *StreamingTunnelSender) PrepareHandshake(ctx context.Context, remote fou
 	}
 	if receipt, ok := s.execution.RouteReceipt(remote); ok {
 		if !s.routeStillUsable(receipt) {
-			s.retireUnresponsiveRoute(receipt, receipt.Expires)
+			s.retireUnresponsiveRoute(receipt, receipt.Expires, false)
 		} else if !receipt.Confirmed() {
 			// A fresh handshake must not pin an installation a previous
 			// attempt never confirmed, but an unconfirmed route is not a
@@ -424,15 +424,7 @@ func (f *streamingHandshakeFeedback) Established() {
 	f.mu.Unlock()
 	// A proven path vindicates the lease: silence marks recorded for it
 	// were misattributed to the remote and must not keep it excluded.
-	s.remoteMu.Lock()
-	leasePath := failedLeasePath{remote: receipt.Remote, gateway: receipt.Gateway, tunnelID: receipt.TunnelID}
-	delete(s.failedLeases, leasePath)
-	for path := range s.failedRoutes {
-		if path.remote == leasePath.remote && path.gateway == leasePath.gateway && path.tunnelID == leasePath.tunnelID {
-			delete(s.failedRoutes, path)
-		}
-	}
-	s.remoteMu.Unlock()
+	s.clearPathEvidence(receipt.Remote, receipt.Gateway, receipt.TunnelID, receipt.Direct)
 	s.execution.MarkRouteResponsive(receipt)
 	if !receipt.Direct && s.pathPolicy.Mode == destination.PathDirectFirst && s.onRelayedEstablished != nil {
 		s.onRelayedEstablished(receipt.Remote)
@@ -486,10 +478,13 @@ const sendFailureMarkMillis = 10_000
 
 // The caller holds lifecycleMu; reacquiring it can deadlock behind release.
 // +checklocksexclude:s.remoteMu
-func (s *StreamingTunnelSender) retireUnresponsiveRoute(receipt dataplane.RouterPreparedRouteReceipt, markExpires uint64) {
+func (s *StreamingTunnelSender) retireUnresponsiveRoute(receipt dataplane.RouterPreparedRouteReceipt, markExpires uint64, recordDirectFailure bool) {
 	s.remoteMu.Lock()
 	defer s.remoteMu.Unlock()
 	if s.execution.RetireUnresponsiveRoute(receipt) {
+		if recordDirectFailure && receipt.Direct && s.pathPolicy.Mode != destination.PathRelayed {
+			s.recordDirectFailureLocked(receipt.Remote)
+		}
 		s.recordFailedRouteLocked(receipt, markExpires)
 	}
 }
@@ -497,12 +492,19 @@ func (s *StreamingTunnelSender) retireUnresponsiveRoute(receipt dataplane.Router
 // retireSilentRoute retires the installation and records silence evidence
 // for the remote lease it used: the pair mark forces the next attempt onto
 // a different circuit, and once distinct circuits each went silent the
-// lease itself is excluded for the route's remaining validity.
+// lease itself is excluded for the route's remaining validity. When the
+// retired route was a 0-hop direct route (e.g., after a peer's silent WAN
+// handover), it also records a direct-failure cooldown so reply/retry
+// re-resolution falls back to a relayed lease immediately instead of
+// re-installing the dead direct session until transport PTO expiry.
 // +checklocksexclude:s.remoteMu
 func (s *StreamingTunnelSender) retireSilentRoute(receipt dataplane.RouterPreparedRouteReceipt) {
 	s.remoteMu.Lock()
 	defer s.remoteMu.Unlock()
 	if s.execution.RetireUnresponsiveRoute(receipt) {
+		if receipt.Direct && s.pathPolicy.Mode != destination.PathRelayed {
+			s.recordDirectFailureLocked(receipt.Remote)
+		}
 		s.recordFailedRouteLocked(receipt, receipt.Expires)
 		s.recordFailedLeaseLocked(receipt)
 	}
@@ -1044,7 +1046,8 @@ func (s *StreamingTunnelSender) SendTunnel(ctx context.Context, delivery datapla
 func (s *StreamingTunnelSender) retireFailedRoute(receipt dataplane.RouterPreparedRouteReceipt, err error) error {
 	if errors.Is(err, dataplane.TunnelErrCircuitNotFound) || errors.Is(err, dataplane.RouterErrSessionUnavailable) ||
 		errors.Is(err, dataplane.RouterErrSSU2Session) || errors.Is(err, dataplane.RouterErrSSU2SendStalled) {
-		s.retireUnresponsiveRoute(receipt, min(receipt.Expires, s.now()+sendFailureMarkMillis))
+		recordDirect := !errors.Is(err, dataplane.TunnelErrCircuitNotFound)
+		s.retireUnresponsiveRoute(receipt, min(receipt.Expires, s.now()+sendFailureMarkMillis), recordDirect)
 	}
 	return err
 }

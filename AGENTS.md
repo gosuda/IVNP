@@ -14,7 +14,7 @@ IVNP follows a strict unidirectional layered DAG architecture. Subsystems are or
 | **L3** | Domain Interfaces & State | Shared destination/stream interfaces, configuration parsing, and encrypted state storage |
 | **L2** | Foundation & Observability | Domain identities, wire structures, crypto verification, metrics registry, and health reporting |
 | **L1** | Cryptography | Stateless cryptographic primitives and signature algorithms |
-| **L0** | Internal Utilities | Wire cursor/writer primitives, bounded memory pools, slabs, and buffer management |
+| **L0** | Internal Utilities | Wire cursor/writer primitives, bounded memory pools, slabs, buffer management, IP normalization (`netaddr`), strict ASCII helpers (`ascii`), and bounded readers/arithmetic (`bounds`) |
 | **L9** | CLI & Integration Tests | Daemon entrypoint binaries and end-to-end integration tests |
 
 ## Architectural Invariants & Encapsulation
@@ -32,6 +32,14 @@ IVNP follows a strict unidirectional layered DAG architecture. Subsystems are or
 - **Zero-Allocation Parsing & Serialization**: Wire parsers must provide views over caller-owned input without allocating memory on the heap. Serializers must write directly into caller-provided fixed-capacity storage and must never dynamically grow destinations.
 - **Sensitive Memory Management**: Private cryptographic keys and sensitive credentials must be explicitly cleared/wiped from memory upon release or termination.
 - **Unsafe & Host-ABI Isolation**: Non-test files must not import `"unsafe"` outside the explicit allowlist in `architecture/architecture_test.go`. Fixed-size kernel or C ABI structs declared in an unsafe file must embed `structs.HostLayout` as their leading field and assert size/offset invariants at compile time.
+- **Shared L0 Safety Primitives**: Use `internal/netaddr` for IP normalization (`Zone() == ""` before `Unmap()`), public-unicast checks, SSRF floors, and loopback checks; do not call legacy `net.ParseIP` in production code. Use `internal/ascii` for strict ASCII validation, trimming, lowercasing, and case-insensitive suffix/equality checks on hostnames, schemes, and tokens (avoiding Unicode case-folding such as `U+212A`). Use `internal/bounds` for bounded `io.Reader` reads and overflow-safe integer/ceiling/ratio arithmetic; do not call `io.ReadAll` or `io/ioutil.ReadAll` directly in production code (enforced by `architecture/architecture_test.go`).
+
+## Testing Contract & File Roles
+
+Follow the layer-to-oracle matrix in `docs/testing-and-simulation.md`:
+
+- **Bug-Fix Cycle (`Red -> Symmetry -> Green`)**: Reproduce each defect with a fixed deterministic regression test in `<subject>_test.go` before fixing, add a matching test on symmetric sibling paths, replace ad-hoc guards with `internal/{netaddr,ascii,bounds}` when applicable, and verify the layer's gates (`-race`, `ZeroAlloc`, `checklocks`, `gojgp`, and DST when in scope).
+- **Role-Based Test Suffixes**: Name test files `<subject>_test.go` (behavior contracts and fixed regressions), `<subject>_homun_test.go` (`homun` property, stateful, scheduling, and chaos tests), `<subject>_alloc_guard_test.go` (`//go:build !race` `ZeroAlloc`/`AllocGuard`/`NoScan`/`LayoutGuard` checks), and `fuzz_parse_test.go` (parser fuzz targets and regression seeds). Do not add new `*_mining_homun_test.go` or version-numbered test files.
 
 ## Documentation & Technical Writing
 
@@ -41,6 +49,12 @@ IVNP follows a strict unidirectional layered DAG architecture. Subsystems are or
 ## Pre-Completion Verification & Formatting
 
 Before completing any task, always:
+- **Sibling-Path Symmetry Audit**: Whenever a change modifies security, concurrency, boundary, state-transition, or error-handling logic on one path, inspect and test its canonical sibling paths in the same pass:
+  - Crypto/wire inverses: `Encrypt`/`Decrypt`, `Sign`/`Verify`, `Marshal`/`Unmarshal`, `Append`/`Parse`.
+  - State publication and release: all `LocalRouterInfo` `*AndPublish` methods plus `ReleaseSensitive()`, and `Close()`/`Reset()`/`Retire()`.
+  - Transport quartet: `NTCP2`/`SSU2`/`VTLS`/`VQUIC` (especially `VQUIC`/`SSU2` Peer Test, AutoNAT, and dial address policies).
+  - Protocol client/server and sibling RPC paths: `upnp.Describe`/`soap.callResponse`, initial fetch, redirect, and retry paths.
+  - Client/daemon/CLI pairs: `controlplane/internal/reseed` vs `cmd/ivnp-reseed`, and `client/internal/frontend` vs `cmd/ivnpd/webui_*` vs `cmd/ivnp-reseed/admin.go`.
 - Audit whether your code changes invalidate or outdate any statements, signatures, tables, or diagrams in `README.md`, `docs/`, or `cmd/ivnp-reseed/README.md`, and update them using the `technical-writing` skill.
 - Run `gosuda.org/ivnp/tools/importformatter` to format and consolidate Go imports canonically (`go run gosuda.org/ivnp/tools/importformatter -write`).
 - Run `checklocks` static lock and atomic verification (`go vet -vettool="$(go env GOPATH)/bin/checklocks" -inferred=false ./...`).

@@ -10,14 +10,27 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"io"
 	"path"
 	"slices"
 	"strings"
 	"time"
 
 	"gosuda.org/ivnp/foundation"
+	"gosuda.org/ivnp/internal/bounds"
 )
+
+type countingReader struct {
+	r interface{ Read([]byte) (int, error) }
+	n int64
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	if n > 0 {
+		c.n += int64(n)
+	}
+	return n, err
+}
 
 const (
 	su3HeaderLen         = 40
@@ -272,15 +285,16 @@ func InspectSU3Archive(su3Data []byte) (peerCount int, floodfillCount int, err e
 			break
 		}
 		remaining := maxInspectTotalBytes - totalBytes
-		entryLimit := min(int64(maxDedicatedSeedFileBytes)+1, remaining+1)
+		entryLimit := min(int64(maxDedicatedSeedFileBytes), remaining)
 		rc, openErr := f.Open()
 		if openErr != nil {
 			continue
 		}
-		raw, readErr := io.ReadAll(io.LimitReader(rc, entryLimit))
+		cr := &countingReader{r: rc}
+		raw, readErr := bounds.ReadAll(cr, entryLimit, 0)
 		_ = rc.Close()
-		totalBytes += int64(len(raw))
-		if readErr != nil || len(raw) == 0 || len(raw) > maxDedicatedSeedFileBytes || totalBytes > maxInspectTotalBytes {
+		totalBytes += cr.n
+		if readErr != nil || len(raw) == 0 || totalBytes > maxInspectTotalBytes {
 			continue
 		}
 		info, parseErr := foundation.NetworkDatabaseParseRouterInfo(raw)

@@ -213,9 +213,13 @@ func TestReconcileInvariantsHomun(t *testing.T) {
 	}
 	homun.Check(t, func(t *homun.T) {
 		nSlots := t.Draw("n_slots", gen.IntRange(0, 6))
-		nCands := t.Draw("n_cands", gen.IntRange(0, 4))
-		allowQUIC := t.Draw("allow_quic", gen.Bool())
-		bump := nCands > 0 || allowQUIC || t.Draw("bump", gen.Bool())
+		bump := t.Draw("bump", gen.BoolP(0.7))
+		nCands := 0
+		allowQUIC := false
+		if bump {
+			nCands = t.Draw("n_cands", gen.IntRange(0, 4))
+			allowQUIC = t.Draw("allow_quic", gen.Bool())
+		}
 		curVer := uint16(3)
 		tgtVer := curVer
 		if bump {
