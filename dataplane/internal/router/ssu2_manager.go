@@ -6246,7 +6246,7 @@ func (s *ssu2TransportSession) updateRTOFromAckSummaryLocked(summary ssu2AckSumm
 		return
 	}
 	if baseline := s.baselineRTOLocked(); s.rto > baseline {
-		s.rto = max(baseline, s.rto/2)
+		s.rto = baseline
 	}
 }
 

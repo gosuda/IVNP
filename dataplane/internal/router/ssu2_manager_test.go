@@ -3136,7 +3136,7 @@ func TestSSU2RetransmitACKRecoversBackedOffRTO(t *testing.T) {
 		}
 	})
 
-	t.Run("middle_retransmit_acked_halves_backoff", func(t *testing.T) {
+	t.Run("middle_retransmit_acked_resets_backoff_without_mutating_rtt", func(t *testing.T) {
 		session := new(ssu2TransportSession)
 		session.initReliability(ssu2MaximumNetworkMTU)
 		defer session.ReleaseSensitive()
@@ -3160,8 +3160,8 @@ func TestSSU2RetransmitACKRecoversBackedOffRTO(t *testing.T) {
 		session.sendMu.Lock()
 		rto, rtt := session.rto, session.rtt
 		session.sendMu.Unlock()
-		if rto != 4*time.Second {
-			t.Fatalf("RTO after middle retransmit ACK = %s, want 4s", rto)
+		if rto != ssu2RetransmitInterval {
+			t.Fatalf("RTO after middle retransmit ACK = %s, want %s", rto, ssu2RetransmitInterval)
 		}
 		if rtt != 20*time.Millisecond {
 			t.Fatalf("RTT mutated on middle retransmit ACK: %s, want 20ms", rtt)
@@ -3341,15 +3341,22 @@ func TestSSU2LossyLinkSustainsTrafficWithoutRTOStall(t *testing.T) {
 
 		aliceAddr := aliceConn.LocalAddr().(*net.UDPAddr).AddrPort().Addr()
 		bobAddr := bobConn.LocalAddr().(*net.UDPAddr).AddrPort().Addr()
-		lossy := simnet.LinkConfig{
+		// Deterministic loss coprime with 3-dup-ACK fast retransmit (20% forward
+		// data loss, ~14% reverse ACK loss) guarantees repeated RTO backoff
+		// without phase-locking fast retransmissions onto DropEvery: 3 or random
+		// 6-in-a-row drops exceeding ssu2MaxRetransmits.
+		net_.SetLink(aliceAddr, bobAddr, simnet.LinkConfig{
 			Latency:   2 * time.Millisecond,
 			Jitter:    time.Millisecond,
-			DropRate:  0.15,
-			DropEvery: 8,
+			DropEvery: 5,
 			DropProto: simnet.ProtoUDP,
-		}
-		net_.SetLink(aliceAddr, bobAddr, lossy)
-		net_.SetLink(bobAddr, aliceAddr, lossy)
+		})
+		net_.SetLink(bobAddr, aliceAddr, simnet.LinkConfig{
+			Latency:   2 * time.Millisecond,
+			Jitter:    time.Millisecond,
+			DropEvery: 7,
+			DropProto: simnet.ProtoUDP,
+		})
 
 		const total = 30
 		body := bytes.Repeat([]byte{'m'}, 1100)
@@ -3391,19 +3398,28 @@ func TestSSU2LossyLinkSustainsTrafficWithoutRTOStall(t *testing.T) {
 				t.Fatalf("received %d/%d messages over lossy SSU2 link", len(seen), total)
 			}
 		}
-		// Wait briefly for trailing ACKs and confirm RTO did not stay spiraled.
-		net_.Advance(2 * time.Second)
+		// Drain trailing ACKs until Alice has zero unacknowledged packets in flight,
+		// then confirm RTO recovered back to baseline rather than staying spiraled.
 		aliceManager.mu.RLock()
 		session := aliceManager.sessionsByPeer[bob.Hash()]
 		aliceManager.mu.RUnlock()
 		if session == nil {
 			t.Fatal("alice SSU2 session vanished under loss")
 		}
+		for range 100 {
+			if session.sentCount() == 0 {
+				break
+			}
+			net_.Advance(200 * time.Millisecond)
+		}
+		if remaining := session.sentCount(); remaining != 0 {
+			t.Fatalf("alice still had %d unacked packets after draining trailing ACKs", remaining)
+		}
 		session.sendMu.Lock()
-		finalRTO := session.rto
+		finalRTO, finalRTT, finalDev, finalClosing := session.rto, session.rtt, session.rttDeviation, session.closing
 		session.sendMu.Unlock()
-		if finalRTO != ssu2RetransmitInterval {
-			t.Fatalf("final SSU2 RTO after lossy burst = %s, want recovered %s", finalRTO, ssu2RetransmitInterval)
+		if finalClosing || finalRTO != ssu2RetransmitInterval {
+			t.Fatalf("final SSU2 RTO after lossy burst = %s (rtt=%s dev=%s closing=%t), want recovered %s", finalRTO, finalRTT, finalDev, finalClosing, ssu2RetransmitInterval)
 		}
 	})
 }

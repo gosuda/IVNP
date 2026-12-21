@@ -48,6 +48,7 @@ const (
 	asyncTransitSlowSendThreshold = 250 * time.Millisecond
 	asyncTransitStallCooldown     = 500 * time.Millisecond
 	asyncTransitMaxStallCooldown  = 16 * time.Second
+	asyncTransitStallHistoryTTL   = 2 * asyncTransitMaxStallCooldown
 	asyncTransitMaxStalledPeers   = 256
 )
 
@@ -410,6 +411,12 @@ type transitJob struct {
 	obep            bool
 }
 
+type transitPeerStall struct {
+	until     time.Time
+	expiresAt time.Time
+	count     uint8
+}
+
 type transitShard struct {
 	jobs chan transitJob
 	mu   sync.Mutex
@@ -424,9 +431,7 @@ type transitShard struct {
 	// +checklocks:mu
 	obepPeerBytes map[foundation.Hash]int
 	// +checklocks:mu
-	stalledUntil map[foundation.Hash]time.Time
-	// +checklocks:mu
-	stallCount map[foundation.Hash]uint8
+	stallState map[foundation.Hash]transitPeerStall
 }
 
 // Runtime manages active inbound and outbound tunnel circuits and routes tunnel messages.
@@ -522,8 +527,7 @@ func NewRuntime(cfg RuntimeConfig) *Runtime {
 				peerQueuedBytes: make(map[foundation.Hash]int),
 				obepPeerQueued:  make(map[foundation.Hash]int),
 				obepPeerBytes:   make(map[foundation.Hash]int),
-				stalledUntil:    make(map[foundation.Hash]time.Time),
-				stallCount:      make(map[foundation.Hash]uint8),
+				stallState:      make(map[foundation.Hash]transitPeerStall),
 			}
 			runtime.transitShards[i] = shard
 		}
@@ -568,8 +572,7 @@ func (r *Runtime) Close() error {
 			clear(shard.peerQueuedBytes)
 			clear(shard.obepPeerQueued)
 			clear(shard.obepPeerBytes)
-			clear(shard.stalledUntil)
-			clear(shard.stallCount)
+			clear(shard.stallState)
 			shard.mu.Unlock()
 		}
 	})
@@ -612,11 +615,13 @@ func transitJobQueuedBytes(payloadLen int) int {
 
 // +checklocks:shard.mu
 func transitShardRejectReasonLocked(shard *transitShard, peer foundation.Hash, count, totalBytes int, obep bool, now time.Time) string {
-	if until, stalled := shard.stalledUntil[peer]; stalled {
-		if now.Before(until) {
+	if st, ok := shard.stallState[peer]; ok {
+		if now.Before(st.until) {
 			return "peer_stalled"
 		}
-		delete(shard.stalledUntil, peer)
+		if !now.Before(st.expiresAt) {
+			delete(shard.stallState, peer)
+		}
 	}
 	if obep {
 		if shard.obepPeerQueued[peer]+count > asyncTransitOBEPMaxPeerQueued {
@@ -709,39 +714,43 @@ func (r *Runtime) enqueueTransitBatch(ctx context.Context, peer foundation.Hash,
 
 func (r *Runtime) markTransitPeerStalled(shard *transitShard, peer foundation.Hash, now time.Time) {
 	shard.mu.Lock()
-	if len(shard.stalledUntil) >= asyncTransitMaxStalledPeers {
-		for p, exp := range shard.stalledUntil {
-			if !now.Before(exp) {
-				delete(shard.stalledUntil, p)
-				delete(shard.stallCount, p)
+	if len(shard.stallState) >= asyncTransitMaxStalledPeers {
+		for p, st := range shard.stallState {
+			if !now.Before(st.expiresAt) {
+				delete(shard.stallState, p)
 			}
 		}
 	}
-	if _, exists := shard.stalledUntil[peer]; !exists && len(shard.stalledUntil) >= asyncTransitMaxStalledPeers {
+	st, exists := shard.stallState[peer]
+	if exists && !now.Before(st.expiresAt) {
+		delete(shard.stallState, peer)
+		st = transitPeerStall{}
+		exists = false
+	}
+	if !exists && len(shard.stallState) >= asyncTransitMaxStalledPeers {
 		var (
 			victim  foundation.Hash
 			soonest time.Time
 			found   bool
 		)
-		for p, exp := range shard.stalledUntil {
-			if !found || exp.Before(soonest) {
+		for p, cand := range shard.stallState {
+			if !found || cand.expiresAt.Before(soonest) {
 				victim = p
-				soonest = exp
+				soonest = cand.expiresAt
 				found = true
 			}
 		}
 		if found {
-			delete(shard.stalledUntil, victim)
-			delete(shard.stallCount, victim)
+			delete(shard.stallState, victim)
 		}
 	}
-	count := shard.stallCount[peer]
-	if count < 6 {
-		count++
+	if st.count < 6 {
+		st.count++
 	}
-	shard.stallCount[peer] = count
-	cooldown := min(asyncTransitMaxStallCooldown, asyncTransitStallCooldown<<(count-1))
-	shard.stalledUntil[peer] = now.Add(cooldown)
+	cooldown := min(asyncTransitMaxStallCooldown, asyncTransitStallCooldown<<(st.count-1))
+	st.until = now.Add(cooldown)
+	st.expiresAt = st.until.Add(asyncTransitStallHistoryTTL)
+	shard.stallState[peer] = st
 	shard.mu.Unlock()
 }
 
@@ -782,11 +791,11 @@ func (r *Runtime) transitWorker(shard *transitShard) {
 				shard.obepPeerBytes[job.forwardPeer] = b
 			}
 		}
-		if until, ok := shard.stalledUntil[job.forwardPeer]; ok {
-			if now.Before(until) {
+		if st, ok := shard.stallState[job.forwardPeer]; ok {
+			if now.Before(st.until) {
 				stalled = true
-			} else {
-				delete(shard.stalledUntil, job.forwardPeer)
+			} else if !now.Before(st.expiresAt) {
+				delete(shard.stallState, job.forwardPeer)
 			}
 		}
 		shard.mu.Unlock()
@@ -850,7 +859,7 @@ func (r *Runtime) transitWorker(shard *transitShard) {
 				r.markTransitPeerStalled(shard, job.forwardPeer, time.Now())
 			} else {
 				shard.mu.Lock()
-				delete(shard.stallCount, job.forwardPeer)
+				delete(shard.stallState, job.forwardPeer)
 				shard.mu.Unlock()
 			}
 			if r.metrics != nil {

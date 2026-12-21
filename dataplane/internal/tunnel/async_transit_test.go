@@ -713,8 +713,7 @@ func TestRuntimeAsyncTransitBatchAtomicityOBEPQuotaAndSendBlock(t *testing.T) {
 	}
 	// Reset stall cooldown if initial blocked send timed out before unblock.
 	shard.mu.Lock()
-	delete(shard.stalledUntil, targetPeer)
-	delete(shard.stallCount, targetPeer)
+	delete(shard.stallState, targetPeer)
 	shard.mu.Unlock()
 
 	beforeSent := sender.sent.Load()
@@ -738,5 +737,68 @@ func TestRuntimeAsyncTransitBatchAtomicityOBEPQuotaAndSendBlock(t *testing.T) {
 		default:
 			runtime.Gosched()
 		}
+	}
+}
+
+func TestRuntimeAsyncTransitStallHistoryBoundedAndExpires(t *testing.T) {
+	rt := NewRuntime(RuntimeConfig{
+		AsyncTransitWorkers: 1,
+		Now:                 func() uint64 { return 1_000_000 },
+	})
+	defer func() {
+		_ = rt.Close()
+	}()
+	shard := rt.transitShards[0]
+	base := time.Unix(1_700_000_000, 0)
+
+	// Marking more distinct peers than asyncTransitMaxStalledPeers must stay strictly bounded.
+	for i := range asyncTransitMaxStalledPeers + 64 {
+		var peer foundation.Hash
+		binary.BigEndian.PutUint32(peer[:4], uint32(i+1))
+		rt.markTransitPeerStalled(shard, peer, base.Add(time.Duration(i)*time.Millisecond))
+	}
+	shard.mu.Lock()
+	countAfterBurst := len(shard.stallState)
+	shard.mu.Unlock()
+	if countAfterBurst > asyncTransitMaxStalledPeers {
+		t.Fatalf("stallState len = %d, want <= %d", countAfterBurst, asyncTransitMaxStalledPeers)
+	}
+
+	// Repeated stalls on one peer escalate cooldown exponentially while within history TTL,
+	// and expire cleanly after until + asyncTransitStallHistoryTTL.
+	var repeatPeer foundation.Hash
+	repeatPeer[0] = 0xfe
+	rt.markTransitPeerStalled(shard, repeatPeer, base)
+	shard.mu.Lock()
+	st1 := shard.stallState[repeatPeer]
+	shard.mu.Unlock()
+	if st1.count != 1 || st1.until.Sub(base) != asyncTransitStallCooldown {
+		t.Fatalf("first stall = %+v, want count=1 cooldown=%v", st1, asyncTransitStallCooldown)
+	}
+
+	retryAt := st1.until.Add(time.Millisecond)
+	shard.mu.Lock()
+	reason := transitShardRejectReasonLocked(shard, repeatPeer, 1, foundation.I2NPTunnelDataMessageLen, false, retryAt)
+	_, stillPresent := shard.stallState[repeatPeer]
+	shard.mu.Unlock()
+	if reason != "" || !stillPresent {
+		t.Fatalf("retry after cooldown = (%q, present=%t), want (\"\", true) to preserve backoff history", reason, stillPresent)
+	}
+
+	rt.markTransitPeerStalled(shard, repeatPeer, retryAt)
+	shard.mu.Lock()
+	st2 := shard.stallState[repeatPeer]
+	shard.mu.Unlock()
+	if st2.count != 2 || st2.until.Sub(retryAt) != 2*asyncTransitStallCooldown {
+		t.Fatalf("second stall = %+v, want count=2 cooldown=%v", st2, 2*asyncTransitStallCooldown)
+	}
+
+	expiredAt := st2.expiresAt.Add(time.Millisecond)
+	shard.mu.Lock()
+	reasonExpired := transitShardRejectReasonLocked(shard, repeatPeer, 1, foundation.I2NPTunnelDataMessageLen, false, expiredAt)
+	_, presentAfterTTL := shard.stallState[repeatPeer]
+	shard.mu.Unlock()
+	if reasonExpired != "" || presentAfterTTL {
+		t.Fatalf("after TTL = (%q, present=%t), want (\"\", false)", reasonExpired, presentAfterTTL)
 	}
 }
