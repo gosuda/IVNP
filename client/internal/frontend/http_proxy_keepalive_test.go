@@ -544,3 +544,87 @@ func TestHTTPProxyKeepAliveExcludesSetCookieAndMutatingMethods(t *testing.T) {
 		t.Fatalf("dials = %d, want 3 (neither POST nor Set-Cookie GET may pool)", got)
 	}
 }
+
+type flushOrderResponseWriter struct {
+	header  http.Header
+	status  int
+	flushed int
+	onFlush func()
+}
+
+func (w *flushOrderResponseWriter) Header() http.Header {
+	if w.header == nil {
+		w.header = make(http.Header)
+	}
+	return w.header
+}
+
+func (w *flushOrderResponseWriter) WriteHeader(status int) { w.status = status }
+func (w *flushOrderResponseWriter) Write(p []byte) (int, error) {
+	if w.status == 0 {
+		w.status = http.StatusOK
+	}
+	return len(p), nil
+}
+
+func (w *flushOrderResponseWriter) Flush() {
+	w.flushed++
+	if w.onFlush != nil {
+		w.onFlush()
+	}
+}
+
+func TestHTTPProxyKeepAlivePoolsBeforeFlushingResponse(t *testing.T) {
+	network := &testNetwork{dial: func(_ context.Context, _ string) (net.Conn, error) {
+		client, server := net.Pipe()
+		go func() {
+			defer server.Close()
+			reader := bufio.NewReader(server)
+			req, err := http.ReadRequest(reader)
+			if err != nil {
+				return
+			}
+			_, _ = io.Copy(io.Discard, req.Body)
+			_ = req.Body.Close()
+			_, _ = io.WriteString(server, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+			// Keep the server half open so the proxy pools client cleanly.
+			_, _ = reader.ReadByte()
+		}()
+		return client, nil
+	}}
+	proxy, err := NewHTTPProxy(HTTPProxyConfig{Network: network, ListenAddress: "127.0.0.1:0", Outproxies: []string{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := proxy.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = proxy.Close()
+		_ = proxy.Wait()
+	})
+
+	idleAtFlush := -1
+	writer := &flushOrderResponseWriter{
+		onFlush: func() {
+			proxy.poolMu.Lock()
+			idleAtFlush = proxy.idleTotal
+			proxy.poolMu.Unlock()
+		},
+	}
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+testB32+"/order", http.NoBody)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Host = testB32
+	proxy.serveHTTP(writer, req)
+	if writer.status != http.StatusOK {
+		t.Fatalf("status = %d, want 200", writer.status)
+	}
+	if writer.flushed != 1 {
+		t.Fatalf("Flush calls = %d, want 1", writer.flushed)
+	}
+	if idleAtFlush != 1 {
+		t.Fatalf("idleTotal at client Flush() = %d, want 1 (pool must receive conn before response flush)", idleAtFlush)
+	}
+}

@@ -378,7 +378,7 @@ func (p *HTTPProxy) forwardDirectHTTP(w http.ResponseWriter, request *http.Reque
 		hasSetCookie := len(response.Header.Values("Set-Cookie")) > 0
 		hasRespUpgrade := len(response.Header.Values("Upgrade")) > 0
 		hasRawCLAndTE := len(response.Header.Values("Content-Length")) > 0 && len(response.TransferEncoding) > 0
-		copyErr := writeHTTPResponse(w, response)
+		copyErr := writeHTTPResponseBody(w, response)
 		closeErr := response.Body.Close()
 		buffered := responseReader.Buffered()
 		releaseProxyReader(responseReader)
@@ -406,9 +406,14 @@ func (p *HTTPProxy) forwardDirectHTTP(w http.ResponseWriter, request *http.Reque
 
 		stopped := stop()
 		if canPool && stopped && outbound.SetDeadline(time.Time{}) == nil {
+			// Return the idle outbound stream before flushing the final response
+			// bytes to the client so an immediate follow-up request observes the
+			// parked stream without racing against pool insertion.
 			p.putIdleConn(poolKey, outbound, time.Now())
+			flushHTTPResponse(w)
 			return
 		}
+		flushHTTPResponse(w)
 		p.discardOutbound(outbound)
 		return
 	}
@@ -847,6 +852,12 @@ func (p *HTTPProxy) capOutboundCloseDeadline(outbound net.Conn) {
 }
 
 func writeHTTPResponse(w http.ResponseWriter, response *http.Response) error {
+	copyErr := writeHTTPResponseBody(w, response)
+	flushHTTPResponse(w)
+	return copyErr
+}
+
+func writeHTTPResponseBody(w http.ResponseWriter, response *http.Response) error {
 	removeHopByHopHeaders(response.Header)
 	dst := w.Header()
 	for name, values := range response.Header {
@@ -855,10 +866,13 @@ func writeHTTPResponse(w http.ResponseWriter, response *http.Response) error {
 	dst.Set("Connection", "close")
 	w.WriteHeader(response.StatusCode)
 	_, copyErr := io.Copy(w, response.Body)
+	return copyErr
+}
+
+func flushHTTPResponse(w http.ResponseWriter) {
 	if flusher, ok := w.(http.Flusher); ok {
 		flusher.Flush()
 	}
-	return copyErr
 }
 
 func (p *HTTPProxy) dialOutproxy(parent context.Context) (net.Conn, error) {
