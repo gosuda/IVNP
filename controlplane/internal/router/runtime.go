@@ -185,6 +185,12 @@ type TunnelBuildReplyHandler interface {
 	HandleReply(foundation.I2NPMessage) error
 }
 
+// ScopedTunnelBuildReplyHandler optionally scopes outbound and legacy variable
+// build replies to the owning local destination's inbound tunnel.
+type ScopedTunnelBuildReplyHandler interface {
+	HandleReplyFor(foundation.Hash, foundation.I2NPMessage) error
+}
+
 // NetDBRequestHandler advances all request domains which may own an admitted
 // lookup result.
 type NetDBRequestHandler interface {
@@ -192,6 +198,15 @@ type NetDBRequestHandler interface {
 	ExpectsDatabaseStore(foundation.I2NPDatabaseStoreMessage) bool
 	HandleDatabaseStore(context.Context, foundation.I2NPDatabaseStoreMessage)
 	Close() error
+}
+
+// ScopedNetDBRequestHandler optionally scopes DatabaseStore classification,
+// completion, and DatabaseSearchReply delivery to the owning local destination
+// (zero owner for router exploratory lookups).
+type ScopedNetDBRequestHandler interface {
+	HandleDatabaseSearchReplyFor(context.Context, foundation.Hash, foundation.I2NPDatabaseSearchReplyMessage)
+	ExpectsDatabaseStoreFor(foundation.Hash, foundation.I2NPDatabaseStoreMessage) bool
+	HandleDatabaseStoreFor(context.Context, foundation.Hash, foundation.I2NPDatabaseStoreMessage)
 }
 
 type Dependencies struct {
@@ -367,11 +382,31 @@ func New(cfg Config, deps Dependencies) (*Router, error) {
 			}
 			return controlplanetunnel.ErrBuildPending
 		}
+		scopedClientReplies, hasScopedClientReplies := deps.ClientBuildReplies.(ScopedTunnelBuildReplyHandler)
+		handleReplyFor := func(owner foundation.Hash, message foundation.I2NPMessage) error {
+			if owner == (foundation.Hash{}) {
+				err := deps.BuildManager.HandleReply(message)
+				if !errors.Is(err, controlplanetunnel.ErrBuildPending) || hasScopedClientReplies {
+					return err
+				}
+				if deps.ClientBuildReplies != nil {
+					return deps.ClientBuildReplies.HandleReply(message)
+				}
+				return controlplanetunnel.ErrBuildPending
+			}
+			if hasScopedClientReplies {
+				return scopedClientReplies.HandleReplyFor(owner, message)
+			}
+			return handleReply(message)
+		}
 		controlSinks.TunnelBuild = func(_ context.Context, source dataplane.RouterI2NPSource, _ foundation.I2NPBuildRecords, message foundation.I2NPMessage) error {
 			if message.Header.Type == foundation.I2NPVariableTunnelBuildReply {
-				return handleReply(message)
+				if source.Direct || source.Transit {
+					return nil
+				}
+				return handleReplyFor(source.InboundOwner, message)
 			}
-			if message.Header.Type == foundation.I2NPShortTunnelBuild {
+			if message.Header.Type == foundation.I2NPShortTunnelBuild && !source.Transit && !source.Exploratory && source.InboundOwner == (foundation.Hash{}) {
 				if deps.ClientBuildReplies != nil {
 					err := deps.ClientBuildReplies.HandleInboundReply(message)
 					if !errors.Is(err, controlplanetunnel.ErrBuildPending) {
@@ -386,6 +421,7 @@ func New(cfg Config, deps Dependencies) (*Router, error) {
 			return r.enqueueTransitBuild(controlplanetunnel.BuildSource{Router: source.Peer, Direct: source.Direct}, message)
 		}
 		controlSinks.OutboundTunnelBuildReply = handleReply
+		controlSinks.OutboundTunnelBuildReplyFor = handleReplyFor
 	}
 	if deps.RequestHandler != nil {
 		controlSinks.DatabaseSearchReply = func(ctx context.Context, reply foundation.I2NPDatabaseSearchReplyMessage) error {
@@ -394,6 +430,14 @@ func New(cfg Config, deps Dependencies) (*Router, error) {
 		}
 		controlSinks.DatabaseStoreCompleted = deps.RequestHandler.HandleDatabaseStore
 		controlSinks.DatabaseStoreExpected = deps.RequestHandler.ExpectsDatabaseStore
+		if scoped, ok := deps.RequestHandler.(ScopedNetDBRequestHandler); ok {
+			controlSinks.DatabaseSearchReplyFor = func(ctx context.Context, owner foundation.Hash, reply foundation.I2NPDatabaseSearchReplyMessage) error {
+				scoped.HandleDatabaseSearchReplyFor(ctx, owner, reply)
+				return nil
+			}
+			controlSinks.DatabaseStoreExpectedFor = scoped.ExpectsDatabaseStoreFor
+			controlSinks.DatabaseStoreCompletedFor = scoped.HandleDatabaseStoreFor
+		}
 	}
 	if deps.LookupResponder != nil {
 		controlSinks.DatabaseLookup = deps.LookupResponder.Enqueue
@@ -408,9 +452,17 @@ func New(cfg Config, deps Dependencies) (*Router, error) {
 	}
 	if deps.DeliveryStatusMux != nil {
 		controlSinks.DeliveryStatus = deps.DeliveryStatusMux.Sink
+		controlSinks.DeliveryStatusFrom = deps.DeliveryStatusMux.SinkFrom
 	}
 	if deps.TunnelTest != nil {
 		controlSinks.TunnelTest = func(status foundation.I2NPDeliveryStatusMessage) error {
+			deps.TunnelTest.HandleDeliveryStatus(status)
+			return nil
+		}
+		controlSinks.TunnelTestFrom = func(source dataplane.RouterI2NPSource, status foundation.I2NPDeliveryStatusMessage) error {
+			if source.Direct || source.Transit || source.InboundOwner != (foundation.Hash{}) {
+				return nil
+			}
 			deps.TunnelTest.HandleDeliveryStatus(status)
 			return nil
 		}

@@ -11,12 +11,14 @@ import (
 )
 
 const (
-	oneTimeReplyTagLen       = 8
-	oneTimeReplyCloveBlock   = 0x0b
-	oneTimeReplyPaddingBlock = 0xfe
-	oneTimeReplyCloveHeader  = 10 // LOCAL instruction and ECIES transport I2NP header
-	oneTimeReplyBlockHeader  = 3
-	oneTimeReplyAEADOverhead = cryptography.ChaChaTagSize
+	oneTimeReplyTagLen           = 8
+	oneTimeReplyDateTimeBlock    = 0x00
+	oneTimeReplyTerminationBlock = 0x04
+	oneTimeReplyCloveBlock       = 0x0b
+	oneTimeReplyPaddingBlock     = 0xfe
+	oneTimeReplyCloveHeader      = 10 // LOCAL instruction and ECIES transport I2NP header
+	oneTimeReplyBlockHeader      = 3
+	oneTimeReplyAEADOverhead     = cryptography.ChaChaTagSize
 	// An I2NP Garlic payload has a four-byte encrypted-data length before the
 	// tag-prefixed Existing Session ciphertext.
 	maxOneTimeReplyPlaintext = foundation.I2NPI2PDMaxPayload - 4 - oneTimeReplyTagLen - oneTimeReplyAEADOverhead
@@ -109,16 +111,66 @@ func OpenOneTimeReplyExistingSession(dst []byte, key [cryptography.ChaChaKeySize
 	return parseOneTimeReplyExistingSession(plaintext)
 }
 
+// parseOneTimeReplyExistingSession parses an I2P Spec 144 Existing Session TLV
+// block stream containing exactly one LOCAL GarlicClove block. Optional
+// DateTime (0x00) and unknown forward-compatible blocks are permitted;
+// Termination (0x04) may only precede optional Padding (0xfe) or EOF; Padding
+// must be the final block.
 func parseOneTimeReplyExistingSession(plaintext []byte) (foundation.I2NPMessage, error) {
-	if len(plaintext) < oneTimeReplyBlockHeader+oneTimeReplyCloveHeader || plaintext[0] != oneTimeReplyCloveBlock {
+	var (
+		reply           foundation.I2NPMessage
+		hasReply        bool
+		seenTermination bool
+		seenPadding     bool
+	)
+	for off := 0; off < len(plaintext); {
+		if seenPadding || len(plaintext)-off < oneTimeReplyBlockHeader {
+			return foundation.I2NPMessage{}, ErrOneTimeReplyExistingSession
+		}
+		blockType := plaintext[off]
+		blockLen := int(binary.BigEndian.Uint16(plaintext[off+1 : off+3]))
+		off += oneTimeReplyBlockHeader
+		if blockLen > len(plaintext)-off {
+			return foundation.I2NPMessage{}, ErrOneTimeReplyExistingSession
+		}
+		if seenTermination && blockType != oneTimeReplyPaddingBlock {
+			return foundation.I2NPMessage{}, ErrOneTimeReplyExistingSession
+		}
+		body := plaintext[off : off+blockLen]
+		off += blockLen
+		switch blockType {
+		case oneTimeReplyDateTimeBlock:
+			if blockLen != 4 {
+				return foundation.I2NPMessage{}, ErrOneTimeReplyExistingSession
+			}
+		case oneTimeReplyTerminationBlock:
+			if blockLen < 1 {
+				return foundation.I2NPMessage{}, ErrOneTimeReplyExistingSession
+			}
+			seenTermination = true
+		case oneTimeReplyPaddingBlock:
+			seenPadding = true
+		case oneTimeReplyCloveBlock:
+			if hasReply {
+				return foundation.I2NPMessage{}, ErrOneTimeReplyExistingSession
+			}
+			parsed, err := parseOneTimeReplyClove(body)
+			if err != nil {
+				return foundation.I2NPMessage{}, err
+			}
+			reply, hasReply = parsed, true
+		default:
+			// Spec 144: receivers must ignore unknown block types.
+		}
+	}
+	if !hasReply {
 		return foundation.I2NPMessage{}, ErrOneTimeReplyExistingSession
 	}
-	cloveLen := int(binary.BigEndian.Uint16(plaintext[1:3]))
-	if cloveLen < oneTimeReplyCloveHeader || cloveLen > len(plaintext)-oneTimeReplyBlockHeader {
-		return foundation.I2NPMessage{}, ErrOneTimeReplyExistingSession
-	}
-	clove := plaintext[oneTimeReplyBlockHeader : oneTimeReplyBlockHeader+cloveLen]
-	if clove[0] != 0 {
+	return reply, nil
+}
+
+func parseOneTimeReplyClove(clove []byte) (foundation.I2NPMessage, error) {
+	if len(clove) < oneTimeReplyCloveHeader || clove[0] != 0 {
 		return foundation.I2NPMessage{}, ErrOneTimeReplyExistingSession
 	}
 	reply := foundation.I2NPMessage{
@@ -131,13 +183,6 @@ func parseOneTimeReplyExistingSession(plaintext []byte) (foundation.I2NPMessage,
 	}
 	if err := validateOneTimeReply(reply); err != nil {
 		return foundation.I2NPMessage{}, err
-	}
-	rest := plaintext[oneTimeReplyBlockHeader+cloveLen:]
-	if len(rest) == 0 {
-		return reply, nil
-	}
-	if len(rest) < oneTimeReplyBlockHeader || rest[0] != oneTimeReplyPaddingBlock || int(binary.BigEndian.Uint16(rest[1:3])) != len(rest)-oneTimeReplyBlockHeader {
-		return foundation.I2NPMessage{}, ErrOneTimeReplyExistingSession
 	}
 	return reply, nil
 }

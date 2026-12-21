@@ -54,6 +54,7 @@ type (
 	GarlicRatchetStats               = garlic.RatchetStats
 	GarlicReplyKey                   = garlic.GarlicReplyKey
 	GarlicReplyKeyConsumer           = garlic.ReplyKeyConsumer
+	GarlicReplyKeyKind               = garlic.ReplyKeyKind
 	GarlicReplyKeyRegistry           = garlic.ReplyKeyRegistry
 	GarlicReplyKeyRegistryContract   = garlic.GarlicReplyKeyRegistry
 	GarlicSessionManager             = garlic.SessionManager
@@ -274,6 +275,10 @@ const (
 	GarlicNewSessionInstalled               = garlic.NewSessionInstalled
 	GarlicNewSessionReplaced                = garlic.NewSessionReplaced
 	GarlicNewSessionRetained                = garlic.NewSessionRetained
+	GarlicReplyKeyLeaseSetLookup            = garlic.ReplyKeyLeaseSetLookup
+	GarlicReplyKeyRouterInfoLookup          = garlic.ReplyKeyRouterInfoLookup
+	GarlicReplyKeyTunnelBuild               = garlic.ReplyKeyTunnelBuild
+	GarlicReplyKeyUnspecified               = garlic.ReplyKeyUnspecified
 	NTCP2BlockDateTime                      = ntcp2.BlockDateTime
 	NTCP2BlockHeaderLen                     = ntcp2.BlockHeaderLen
 	NTCP2BlockI2NP                          = ntcp2.BlockI2NP
@@ -485,6 +490,7 @@ var (
 	GarlicMarshalCloveSetTo                     = garlic.MarshalCloveSetTo
 	GarlicNewRatchetManager                     = garlic.NewRatchetManager
 	GarlicNewReplyKeyRegistry                   = garlic.NewReplyKeyRegistry
+	GarlicNewReplyKeyRegistryWithQuotas         = garlic.NewReplyKeyRegistryWithQuotas
 	GarlicNewSessionManager                     = garlic.NewSessionManager
 	GarlicNewTagStore                           = garlic.NewTagStore
 	GarlicParseClove                            = garlic.ParseClove

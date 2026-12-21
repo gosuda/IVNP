@@ -144,17 +144,22 @@ type destinationBuildReplyRegistry struct {
 
 type destinationBuildReplyRegistration struct {
 	id      uint64
+	owner   foundation.Hash
 	handler *tunnel.BuildManager
 }
 
 func (r *destinationBuildReplyRegistry) register(handler *tunnel.BuildManager) func() {
+	return r.registerFor(foundation.Hash{}, handler)
+}
+
+func (r *destinationBuildReplyRegistry) registerFor(owner foundation.Hash, handler *tunnel.BuildManager) func() {
 	if r == nil || handler == nil {
 		return func() {}
 	}
 	r.mu.Lock()
 	r.next++
 	id := r.next
-	r.handlers = append(r.handlers, destinationBuildReplyRegistration{id: id, handler: handler})
+	r.handlers = append(r.handlers, destinationBuildReplyRegistration{id: id, owner: owner, handler: handler})
 	r.mu.Unlock()
 	var once sync.Once
 	return func() {
@@ -203,6 +208,24 @@ func (r *destinationBuildReplyRegistry) HandleReply(message foundation.I2NPMessa
 	return tunnel.ErrBuildPending
 }
 
+func (r *destinationBuildReplyRegistry) HandleReplyFor(owner foundation.Hash, message foundation.I2NPMessage) error {
+	if r == nil {
+		return tunnel.ErrBuildPending
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	for _, registration := range r.handlers {
+		if registration.owner != owner {
+			continue
+		}
+		err := registration.handler.HandleReply(message)
+		if !errors.Is(err, tunnel.ErrBuildPending) {
+			return err
+		}
+	}
+	return tunnel.ErrBuildPending
+}
+
 type destinationRequestRegistry struct {
 	mu sync.RWMutex
 	// +checklocks:mu
@@ -213,17 +236,22 @@ type destinationRequestRegistry struct {
 
 type destinationRequestRegistration struct {
 	id      uint64
+	owner   foundation.Hash
 	handler *netdb.RequestManager
 }
 
 func (r *destinationRequestRegistry) register(handler *netdb.RequestManager) func() {
+	return r.registerFor(foundation.Hash{}, handler)
+}
+
+func (r *destinationRequestRegistry) registerFor(owner foundation.Hash, handler *netdb.RequestManager) func() {
 	if r == nil || handler == nil {
 		return func() {}
 	}
 	r.mu.Lock()
 	r.next++
 	id := r.next
-	r.handlers = append(r.handlers, destinationRequestRegistration{id: id, handler: handler})
+	r.handlers = append(r.handlers, destinationRequestRegistration{id: id, owner: owner, handler: handler})
 	r.mu.Unlock()
 	var once sync.Once
 	return func() {
@@ -253,6 +281,19 @@ func (r *destinationRequestRegistry) HandleDatabaseSearchReply(ctx context.Conte
 	}
 }
 
+func (r *destinationRequestRegistry) HandleDatabaseSearchReplyFor(ctx context.Context, owner foundation.Hash, reply foundation.I2NPDatabaseSearchReplyMessage) {
+	if r == nil {
+		return
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	for _, registration := range r.handlers {
+		if registration.owner == owner {
+			registration.handler.HandleDatabaseSearchReply(ctx, reply)
+		}
+	}
+}
+
 func (r *destinationRequestRegistry) ExpectsDatabaseStore(store foundation.I2NPDatabaseStoreMessage) bool {
 	if r == nil {
 		return false
@@ -267,6 +308,20 @@ func (r *destinationRequestRegistry) ExpectsDatabaseStore(store foundation.I2NPD
 	return false
 }
 
+func (r *destinationRequestRegistry) ExpectsDatabaseStoreFor(owner foundation.Hash, store foundation.I2NPDatabaseStoreMessage) bool {
+	if r == nil {
+		return false
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	for _, registration := range r.handlers {
+		if registration.owner == owner && registration.handler.ExpectsDatabaseStore(store) {
+			return true
+		}
+	}
+	return false
+}
+
 func (r *destinationRequestRegistry) HandleDatabaseStore(ctx context.Context, store foundation.I2NPDatabaseStoreMessage) {
 	if r == nil {
 		return
@@ -275,6 +330,19 @@ func (r *destinationRequestRegistry) HandleDatabaseStore(ctx context.Context, st
 	defer r.mu.RUnlock()
 	for _, registration := range r.handlers {
 		registration.handler.HandleDatabaseStore(ctx, store)
+	}
+}
+
+func (r *destinationRequestRegistry) HandleDatabaseStoreFor(ctx context.Context, owner foundation.Hash, store foundation.I2NPDatabaseStoreMessage) {
+	if r == nil {
+		return
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	for _, registration := range r.handlers {
+		if registration.owner == owner {
+			registration.handler.HandleDatabaseStore(ctx, store)
+		}
 	}
 }
 
@@ -438,6 +506,24 @@ type destinationRuntimeFactory struct {
 	allowUnknownTransports   bool
 }
 
+func shouldPublishToLocalFloodfill(cfg *state.ConfigurationOperating, dialOnly bool) bool {
+	if cfg == nil || dialOnly || !cfg.Router.Floodfill {
+		return false
+	}
+	// Never mirror locally owned destinations into the public floodfill SubDB
+	// on public I2P (netId=2 or NetworkProfilePublic) so remote floodfill
+	// probes cannot identify the hosting router.
+	if cfg.Network.ID == 2 || cfg.Network.Profile == "" || cfg.Network.Profile == state.ConfigurationNetworkProfilePublic {
+		return false
+	}
+	// Mirror only on private single-floodfill topologies (MinRouters == 1 &&
+	// LeaseSetFloodfillK == 1, including default NetworkProfileDirect meshes
+	// and 2-node/star-hub private overlays) where no second remote floodfill is
+	// guaranteed to answer peer DatabaseLookups under strict Client SubDB
+	// reverse isolation.
+	return cfg.NetDB.MinRouters == 1 && cfg.NetDB.LeaseSetFloodfillK == 1
+}
+
 type destinationRequestPath struct {
 	pool       *tunnel.Pool
 	tunnels    *dataplane.TunnelRuntime
@@ -445,19 +531,36 @@ type destinationRequestPath struct {
 	now        func() uint64
 }
 
-func (p destinationRequestPath) Pair(now uint64) (tunnel.CircuitPair, bool) {
-	pair, ok := p.maintainer.Pair(now)
-	if !ok {
-		return pair, false
-	}
-	for _, id := range [...]uint32{pair.InboundLocalID, pair.OutboundID} {
-		entry, found := p.pool.Get(id, now)
-		circuit, installed := p.tunnels.InspectCircuit(id)
-		if !found || !installed || entry.Owner != p.pool.Owner() || circuit.Owner != entry.Owner || circuit.Token != entry.Circuit {
-			return tunnel.CircuitPair{}, false
+func (p destinationRequestPath) validEntry(now uint64) func(tunnel.Entry) bool {
+	return func(entry tunnel.Entry) bool {
+		if p.pool == nil || p.tunnels == nil {
+			return false
 		}
+		live, found := p.pool.Get(entry.ID, now)
+		circuit, installed := p.tunnels.InspectCircuit(entry.ID)
+		return found && installed && live.Owner == p.pool.Owner() && circuit.Owner == live.Owner && circuit.Token == live.Circuit
 	}
-	return pair, true
+}
+
+func (p destinationRequestPath) Pair(now uint64) (tunnel.CircuitPair, bool) {
+	if p.maintainer == nil || p.pool == nil || p.tunnels == nil {
+		return tunnel.CircuitPair{}, false
+	}
+	return p.maintainer.PairMatching(now, p.validEntry(now))
+}
+
+func (p destinationRequestPath) PeekPair(now uint64) (tunnel.CircuitPair, bool) {
+	if p.maintainer == nil || p.pool == nil || p.tunnels == nil {
+		return tunnel.CircuitPair{}, false
+	}
+	return p.maintainer.PeekPairMatching(now, p.validEntry(now))
+}
+
+func (p destinationRequestPath) ReplyPair(now uint64) (tunnel.CircuitPair, bool) {
+	if p.maintainer == nil || p.pool == nil || p.tunnels == nil {
+		return tunnel.CircuitPair{}, false
+	}
+	return p.maintainer.ReplyPairMatching(now, p.validEntry(now))
 }
 
 func (p destinationRequestPath) SendBlock(ctx context.Context, id uint32, block dataplane.TunnelBlock) error {
@@ -592,8 +695,10 @@ func (f *destinationRuntimeFactory) create(name string, local *foundation.LocalD
 		Bandwidth: func(tunnel.ShortBuildRequest) uint32 {
 			return uint32(effectiveAdvertisedBandwidth(f.cfg.Tunnel) / 1024)
 		},
-		LocalDelivery: func(message foundation.I2NPMessage) error { return f.service.HandleI2NP(message, f.now(), false) },
-		Now:           f.now, MaxPending: buildPending, Profiles: profiles, Logger: f.logger, Metrics: f.metrics,
+		LocalDelivery: func(message foundation.I2NPMessage) error {
+			return f.service.HandleDestinationInboundI2NP(owner, message, f.now(), false)
+		},
+		Now: f.now, MaxPending: buildPending, Profiles: profiles, Logger: f.logger, Metrics: f.metrics,
 		CreatorBudget: f.creatorBudget, Stats: f.stats,
 		OnBuildEvent: func() {
 			if runtime != nil {
@@ -683,11 +788,13 @@ func (f *destinationRuntimeFactory) create(name string, local *foundation.LocalD
 	requestPath := destinationRequestPath{pool: pool, tunnels: f.tunnels, maintainer: maintainer, now: f.now}
 	replyRoute := daemonReplyRoute{maintainer: requestPath, now: f.now}
 	requests, err := netdb.NewRequestManager(f.database, muxRequestSender{
+		owner:  owner,
 		sender: f.transport, tunnels: requestPath, pairs: requestPath, now: f.now, replyKeys: f.replyKeys,
 		private:             true,
 		staticKeyLookup:     tunnel.NewNetDBBuildStaticKeyLookup(f.database.Routers()),
 		seedReplyRouterInfo: f.seedRouterInfo,
 	}, replyRoute, netdb.RequestManagerConfig{
+		Owner:    owner,
 		Capacity: f.cfg.NetDB.LookupCapacity, MaxCandidates: daemonNetDBLookupCandidates, MaxWaiters: 64,
 		TimeoutMillis: daemonDestinationNetDBLookupTimeoutMillis, HedgeTimeoutMillis: netdbHedgeTimeoutMillis(f.cfg.Network, tunnelPolicy),
 		Now: f.now, OnDeadlineChange: f.onNetDBDeadlineChange, Metrics: f.metrics, Responders: f.responders, Logger: f.logger,
@@ -735,7 +842,16 @@ func (f *destinationRuntimeFactory) create(name string, local *foundation.LocalD
 			return nil, err
 		}
 	}
-	localDelivery := func(message foundation.I2NPMessage) error { return f.service.HandleI2NP(message, f.now(), false) }
+	f.database.RegisterPrivateSubDB(owner)
+	releaseSubDB := true
+	defer func() {
+		if releaseSubDB {
+			f.database.RemovePrivateSubDB(owner)
+		}
+	}()
+	localDelivery := func(message foundation.I2NPMessage) error {
+		return f.service.HandleDestinationInboundI2NP(owner, message, f.now(), false)
+	}
 	directPair := newDirectCircuitPair(
 		tunnelPolicy.Path.Mode,
 		owner,
@@ -828,16 +944,23 @@ func (f *destinationRuntimeFactory) create(name string, local *foundation.LocalD
 	if err != nil {
 		return nil, err
 	}
+	if dialOnly {
+		// Proposal 123: mark client-only (DialOnly/LocalOnly) destinations with
+		// FLAG_UNPUBLISHED (0x0002) so remote peers receiving the Garlic-bundled
+		// LS2 cannot republish it to public floodfills.
+		localLeaseSet.SetUnpublished(true)
+	}
 	publisherConfig := netdb.LeaseSetPublisherConfig{
 		Local2: localLeaseSet, Database: f.database, InboundLeases: inboundLeaseSource{pool: pool, direct: directPair}, Sender: muxLeaseSetSender{
-			sender: f.transport, tunnels: f.tunnels, pairs: maintainer, now: f.now,
+			sender: f.transport, tunnels: requestPath, pairs: requestPath, now: f.now,
+			private:             true,
 			staticKeyLookup:     tunnel.NewNetDBBuildStaticKeyLookup(f.database.Routers()),
 			seedReplyRouterInfo: f.seedRouterInfo,
 		},
 		Discovery: requests, Sign: local.Sign, Now: f.now, Random: randomNonZeroID,
 		FloodfillLimit:  cmp.Or(f.cfg.NetDB.LeaseSetFloodfillK, netdb.LeaseSetPublicationFloodfillK),
 		RepublishBefore: uint64(tunnelPolicy.RenewBefore.Milliseconds()), Registry: f.publicationTokens,
-		ReplyPath: daemonReplyRoute{local: f.localRouter, maintainer: maintainer, now: f.now}, PreferredTargets: preferredPeers, LocalOnly: dialOnly, Logger: f.logger,
+		ReplyPath: daemonReplyRoute{maintainer: requestPath, now: f.now}, PreferredTargets: preferredPeers, LocalOnly: dialOnly, PublishToLocalFloodfill: shouldPublishToLocalFloodfill(f.cfg, dialOnly), Logger: f.logger,
 		OnConfirmed: func() {
 			if runtime != nil {
 				runtime.notifyChanged()
@@ -872,21 +995,23 @@ func (f *destinationRuntimeFactory) create(name string, local *foundation.LocalD
 		},
 	}
 
-	runtime = &destinationRuntime{name: name, local: local, tunnelPolicy: tunnelPolicy, ctx: runtimeCtx, cancel: runtimeCancel, ratchet: ratchet, pool: pool, direct: directPair, profiles: profiles, build: build, maintainer: maintainer, health: health, requests: requests, publisher: published, tunnels: f.tunnels, sender: sender, bandwidth: txBandwidth, rxBandwidth: rxBandwidth, onRelease: onRelease, now: f.now}
+	runtime = &destinationRuntime{name: name, local: local, tunnelPolicy: tunnelPolicy, ctx: runtimeCtx, cancel: runtimeCancel, ratchet: ratchet, pool: pool, direct: directPair, profiles: profiles, build: build, maintainer: maintainer, health: health, requests: requests, publisher: published, database: f.database, replyKeys: f.replyKeys, tunnels: f.tunnels, sender: sender, bandwidth: txBandwidth, rxBandwidth: rxBandwidth, onRelease: onRelease, now: f.now}
 	runtime.requestPath = requestPath
 	runtime.maintenanceMu.Lock()
 	runtime.unregister = append(runtime.unregister,
-		f.buildReplies.register(build),
-		f.requests.register(requests),
-		f.status.Register(health),
-		f.status.Register(published),
+		f.buildReplies.registerFor(owner, build),
+		f.requests.registerFor(owner, requests),
+		f.status.RegisterScoped(router.DeliveryStatusScopeClient, owner, health),
+		f.status.RegisterScoped(router.DeliveryStatusScopeClient, owner, published),
 		f.publishers.register(published),
 	)
 	runtime.maintenanceMu.Unlock()
 	removeGarlic, registerErr := f.garlicReceiver.RegisterDestination(owner, dataplane.RouterGarlicDestination{Ratchet: ratchet, ReserveRatchetReply: sender.ReserveRatchetReply, Limiter: rxBandwidth})
 	if registerErr != nil {
 		runtime.release()
-		releaseDestination, releaseRatchet = false, false
+		releaseDestination, releaseRatchet, releaseSubDB = false, false, false
+		releaseBuild, releaseSender, releaseDirect = false, false, false
+		releaseMaintainer, releaseHealth, releaseRequests = false, false, false
 		return nil, registerErr
 	}
 	runtime.maintenanceMu.Lock()
@@ -917,7 +1042,9 @@ func (f *destinationRuntimeFactory) create(name string, local *foundation.LocalD
 	})
 	if createErr != nil {
 		runtime.release()
-		releaseDestination, releaseRatchet = false, false
+		releaseDestination, releaseRatchet, releaseSubDB = false, false, false
+		releaseBuild, releaseSender, releaseDirect = false, false, false
+		releaseMaintainer, releaseHealth, releaseRequests = false, false, false
 		return nil, createErr
 	}
 	runtime.session = session
@@ -928,7 +1055,7 @@ func (f *destinationRuntimeFactory) create(name string, local *foundation.LocalD
 		if f.punchCoord != nil {
 			if regErr := f.punchCoord.RegisterDestination(owner, sender, session); regErr != nil {
 				_ = f.destinations.Destroy(owner)
-				releaseDestination, releaseRatchet = false, false
+				releaseDestination, releaseRatchet, releaseSubDB = false, false, false
 				releaseBuild, releaseSender, releaseDirect = false, false, false
 				releaseMaintainer, releaseHealth, releaseRequests = false, false, false
 				return nil, regErr
@@ -940,7 +1067,7 @@ func (f *destinationRuntimeFactory) create(name string, local *foundation.LocalD
 			runtime.maintenanceMu.Unlock()
 		}
 	}
-	releaseDestination, releaseRatchet = false, false
+	releaseDestination, releaseRatchet, releaseSubDB = false, false, false
 	releaseBuild, releaseSender, releaseDirect = false, false, false
 	releaseMaintainer, releaseHealth, releaseRequests = false, false, false
 	return runtime, nil
@@ -1273,6 +1400,8 @@ func releaseEncryptedLeaseSetPolicies(policies map[string]state.SecureStateEncry
 }
 
 var (
-	_ router.TunnelBuildReplyHandler = (*destinationBuildReplyRegistry)(nil)
-	_ router.NetDBRequestHandler     = (*destinationRequestRegistry)(nil)
+	_ router.TunnelBuildReplyHandler       = (*destinationBuildReplyRegistry)(nil)
+	_ router.ScopedTunnelBuildReplyHandler = (*destinationBuildReplyRegistry)(nil)
+	_ router.NetDBRequestHandler           = (*destinationRequestRegistry)(nil)
+	_ router.ScopedNetDBRequestHandler     = (*destinationRequestRegistry)(nil)
 )

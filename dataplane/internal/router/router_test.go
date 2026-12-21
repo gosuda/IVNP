@@ -1,9 +1,14 @@
 package router
 
 import (
+	"crypto/ecdh"
+	cryptorand "crypto/rand"
+	"encoding/binary"
 	"errors"
 	"testing"
 
+	dataplanegarlic "gosuda.org/ivnp/dataplane/internal/garlic"
+	dataplanegarlicecies "gosuda.org/ivnp/dataplane/internal/garlic/ecies"
 	"gosuda.org/ivnp/foundation"
 )
 
@@ -216,3 +221,241 @@ type testControlIngress func(ControlMessage) error
 
 func (f testControlIngress) Accepts(foundation.I2NPMessage) bool { return true }
 func (f testControlIngress) Enqueue(msg ControlMessage) error    { return f(msg) }
+
+func TestServiceReplayIsolatesAnonymityDomainsAndMessageTypes(t *testing.T) {
+	const now = uint64(1_000_000)
+	var garlicCalls, gatewayCalls, controlCalls, destCalls int
+	service := NewService(Sinks{
+		Garlic: func(I2NPSource, foundation.I2NPMessage) error {
+			garlicCalls++
+			return nil
+		},
+		TunnelGateway: func(uint32, foundation.I2NPMessage) error {
+			gatewayCalls++
+			return nil
+		},
+		Control: testControlIngress(func(ControlMessage) error {
+			controlCalls++
+			return nil
+		}),
+		Destination: func(foundation.Hash, foundation.Hash, foundation.I2NPMessage) error {
+			destCalls++
+			return nil
+		},
+	})
+
+	destA := foundation.Hash{0x11}
+	destB := foundation.Hash{0x22}
+	peer := foundation.Hash{0x33}
+	exp := now + 60_000
+
+	// 1. Direct dummy I2NPGarlic(ID=77, Exp=exp) must not suppress I2NPGarlic
+	// with the same (ID, Exp) delivered to destA or destB, nor collide with
+	// direct I2NPTunnelGateway(ID=77, Exp=exp).
+	garlicMsg := foundation.I2NPMessage{
+		Header:  foundation.I2NPHeader{Type: foundation.I2NPGarlic, ID: 77, Expiration: exp},
+		Payload: make([]byte, 4),
+	}
+	if err := service.HandleI2NPFrom(peer, garlicMsg, now, false); err != nil {
+		t.Fatalf("direct I2NPGarlic: %v", err)
+	}
+	if err := service.HandleDestinationInboundI2NP(destA, garlicMsg, now, false); err != nil {
+		t.Fatalf("destA I2NPGarlic blocked by direct probe: %v", err)
+	}
+	if err := service.HandleDestinationInboundI2NP(destB, garlicMsg, now, false); err != nil {
+		t.Fatalf("destB I2NPGarlic blocked by destA/direct probe: %v", err)
+	}
+	if err := service.HandleDestinationInboundI2NP(destA, garlicMsg, now, false); !errors.Is(err, ErrDuplicate) {
+		t.Fatalf("same-domain destA replay = %v, want ErrDuplicate", err)
+	}
+	embedded := make([]byte, foundation.I2NPStandardHeaderLen+12)
+	embedded[0] = byte(foundation.I2NPDeliveryStatus)
+	binary.BigEndian.PutUint16(embedded[13:15], 12)
+	gatewayPayload := make([]byte, foundation.I2NPTunnelGatewayHeaderLen+len(embedded))
+	binary.BigEndian.PutUint32(gatewayPayload[:4], 9)
+	binary.BigEndian.PutUint16(gatewayPayload[4:6], uint16(len(embedded)))
+	copy(gatewayPayload[6:], embedded)
+	gatewayMsg := foundation.I2NPMessage{
+		Header:  foundation.I2NPHeader{Type: foundation.I2NPTunnelGateway, ID: 77, Expiration: exp},
+		Payload: gatewayPayload,
+	}
+	if err := service.HandleI2NPFrom(peer, gatewayMsg, now, false); err != nil {
+		t.Fatalf("direct TunnelGateway blocked by direct Garlic with same ID: %v", err)
+	}
+	if garlicCalls != 3 || gatewayCalls != 1 {
+		t.Fatalf("calls = garlic %d gateway %d, want 3 and 1", garlicCalls, gatewayCalls)
+	}
+
+	// 2. Inbound DeliveryStatus(ID=88) to destA must not suppress direct
+	// DeliveryStatus(ID=88) or direct ShortTunnelBuild(ID=88).
+	statusMsg := foundation.I2NPMessage{
+		Header:  foundation.I2NPHeader{Type: foundation.I2NPDeliveryStatus, ID: 88, Expiration: exp},
+		Payload: make([]byte, 12),
+	}
+	if err := service.HandleDestinationInboundI2NP(destA, statusMsg, now, false); err != nil {
+		t.Fatalf("destA DeliveryStatus: %v", err)
+	}
+	if err := service.HandleI2NPFrom(peer, statusMsg, now, false); err != nil {
+		t.Fatalf("direct DeliveryStatus blocked by destA DeliveryStatus: %v", err)
+	}
+	stbm := foundation.I2NPMessage{
+		Header:  foundation.I2NPHeader{Type: foundation.I2NPShortTunnelBuild, ID: 88, Expiration: exp},
+		Payload: append([]byte{1}, make([]byte, foundation.I2NPShortBuildRecordLen)...),
+	}
+	if err := service.HandleI2NPFrom(peer, stbm, now, false); err != nil {
+		t.Fatalf("direct ShortTunnelBuild blocked by same-ID DeliveryStatus: %v", err)
+	}
+	if err := service.HandleDestinationInboundI2NP(destA, statusMsg, now, false); !errors.Is(err, ErrDuplicate) {
+		t.Fatalf("replayed destA DeliveryStatus = %v, want ErrDuplicate", err)
+	}
+	if controlCalls != 3 {
+		t.Fatalf("controlCalls = %d, want 3", controlCalls)
+	}
+
+	// 3. Destination Garlic clove replay is isolated per destination hash.
+	dataMsg := foundation.I2NPMessage{
+		Header:  foundation.I2NPHeader{Type: foundation.I2NPData, ID: 99, Expiration: exp},
+		Payload: []byte{0, 0, 0, 1, 0xaa},
+	}
+	delivery := dataplanegarlic.Delivery{Type: dataplanegarlic.DeliveryLocal}
+	if err := service.dispatchDestinationClove(destA, peer, delivery, dataMsg, now); err != nil {
+		t.Fatalf("destA Garlic Data clove: %v", err)
+	}
+	if err := service.dispatchDestinationClove(destB, peer, delivery, dataMsg, now); err != nil {
+		t.Fatalf("destB Garlic Data clove blocked by destA clove: %v", err)
+	}
+	if err := service.dispatchDestinationClove(destA, peer, delivery, dataMsg, now); !errors.Is(err, ErrDuplicate) {
+		t.Fatalf("replayed destA Garlic Data clove = %v, want ErrDuplicate", err)
+	}
+	if destCalls != 2 {
+		t.Fatalf("destCalls = %d, want 2", destCalls)
+	}
+
+	// 4. Exploratory and Transit domains are isolated from Direct and from each other.
+	if err := service.HandleExploratoryInboundI2NP(statusMsg, now, false); err != nil {
+		t.Fatalf("exploratory DeliveryStatus blocked by direct/client domain: %v", err)
+	}
+	if err := service.HandleTransitI2NP(statusMsg, now, false); err != nil {
+		t.Fatalf("transit DeliveryStatus blocked by other domains: %v", err)
+	}
+	if err := service.HandleExploratoryInboundI2NP(statusMsg, now, false); !errors.Is(err, ErrDuplicate) {
+		t.Fatalf("replayed exploratory DeliveryStatus = %v, want ErrDuplicate", err)
+	}
+
+	// 5. Zero-value &Service{} initializes lazily and enforces replay safely.
+	var zeroService Service
+	zeroService.SetControlIngress(testControlIngress(func(ControlMessage) error { return nil }))
+	if err := zeroService.HandleI2NPFrom(peer, statusMsg, now, false); err != nil {
+		t.Fatalf("zero-value Service first message = %v", err)
+	}
+	if err := zeroService.HandleI2NPFrom(peer, statusMsg, now, false); !errors.Is(err, ErrDuplicate) {
+		t.Fatalf("zero-value Service replay = %v, want ErrDuplicate", err)
+	}
+
+	// 6. SipHash-2-4-128 TunnelData hashing covers tunnelID, ivLo, and ivHi:
+	// crafting 16 dummy frames with matching (id, exp) and equal (tunnelID^ivLo)
+	// but distinct ivHi must neither collide with nor deterministically evict
+	// the original TunnelData cell.
+	var tdCalls int
+	tdService := NewService(Sinks{TunnelData: func(foundation.I2NPMessage) error {
+		tdCalls++
+		return nil
+	}})
+	origPayload := testTunnelDataPayload()
+	binary.BigEndian.PutUint32(origPayload[0:4], 100)
+	binary.BigEndian.PutUint64(origPayload[4:12], 0x1122334455667788)
+	binary.BigEndian.PutUint64(origPayload[12:20], 0x8877665544332211)
+	origTD := foundation.I2NPMessage{
+		Header:  foundation.I2NPHeader{Type: foundation.I2NPTunnelData, ID: 500, Expiration: exp},
+		Payload: origPayload,
+	}
+	if err := tdService.HandleI2NPFrom(peer, origTD, now, false); err != nil {
+		t.Fatalf("initial TunnelData = %v", err)
+	}
+	for k := uint64(1); k <= 16; k++ {
+		dummy := testTunnelDataPayload()
+		altTID := uint32(100 ^ k)
+		altIVLo := uint64(0x1122334455667788) ^ uint64(100) ^ uint64(altTID)
+		binary.BigEndian.PutUint32(dummy[0:4], altTID)
+		binary.BigEndian.PutUint64(dummy[4:12], altIVLo)
+		binary.BigEndian.PutUint64(dummy[12:20], 0x8877665544332211^k)
+		if err := tdService.HandleI2NPFrom(peer, foundation.I2NPMessage{
+			Header:  origTD.Header,
+			Payload: dummy,
+		}, now, false); err != nil {
+			t.Fatalf("distinct dummy TunnelData %d rejected: %v", k, err)
+		}
+	}
+	if err := tdService.HandleI2NPFrom(peer, origTD, now, false); !errors.Is(err, ErrDuplicate) {
+		t.Fatalf("replayed TunnelData evicted after 16 XOR-canceling dummies: %v, want ErrDuplicate", err)
+	}
+	if tdCalls != 17 {
+		t.Fatalf("tdCalls = %d, want 17", tdCalls)
+	}
+
+	// 7. Recursive Noise-N Router Garlic is bounded to depth 1: a second
+	// nested Noise-N layer must not be decrypted or dispatched.
+	priv, err := ecdh.X25519().GenerateKey(cryptorand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nestedDelivered := 0
+	recvService := NewService(Sinks{
+		Control: testControlIngress(func(ControlMessage) error {
+			nestedDelivered++
+			return nil
+		}),
+	})
+	receiver, err := NewGarlicReceiver(GarlicReceiverConfig{
+		Service:       recvService,
+		ReplyKeys:     dataplanegarlic.NewReplyKeyRegistry(1),
+		StaticPrivate: priv.Bytes(),
+		Now:           func() uint64 { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer receiver.ReleaseSensitive()
+	recvService.SetGarlicSink(receiver.HandleGarlicFrom)
+
+	sealRouterGarlic := func(id uint32, inner foundation.I2NPMessage) foundation.I2NPMessage {
+		t.Helper()
+		buf := make([]byte, 32+7+3+10+inner.EncodedLen()+16)
+		sealed, sealErr := dataplanegarlicecies.SealRouterMessage(buf, priv.PublicKey().Bytes(), inner, now, cryptorand.Reader)
+		if sealErr != nil {
+			t.Fatal(sealErr)
+		}
+		payload := make([]byte, 4+len(sealed))
+		binary.BigEndian.PutUint32(payload[:4], uint32(len(sealed)))
+		copy(payload[4:], sealed)
+		return foundation.I2NPMessage{
+			Header:  foundation.I2NPHeader{Type: foundation.I2NPGarlic, ID: id, Expiration: exp},
+			Payload: payload,
+		}
+	}
+	leafStatus := foundation.I2NPMessage{
+		Header:  foundation.I2NPHeader{Type: foundation.I2NPDeliveryStatus, ID: 700, Expiration: exp},
+		Payload: make([]byte, 12),
+	}
+	// Positive control: single-layer Noise-N Router Garlic decrypts and delivers.
+	singleGarlic := sealRouterGarlic(701, leafStatus)
+	if err := recvService.HandleI2NPFrom(peer, singleGarlic, now, false); err != nil {
+		t.Fatalf("single-layer Noise-N Router Garlic = %v, want nil", err)
+	}
+	if nestedDelivered != 1 {
+		t.Fatalf("single-layer Noise-N Router Garlic delivered %d, want 1", nestedDelivered)
+	}
+	// Double-nested Noise-N Router Garlic must stop at depth 1.
+	nestedLeaf := foundation.I2NPMessage{
+		Header:  foundation.I2NPHeader{Type: foundation.I2NPDeliveryStatus, ID: 702, Expiration: exp},
+		Payload: make([]byte, 12),
+	}
+	middleGarlic := sealRouterGarlic(703, nestedLeaf)
+	outerGarlic := sealRouterGarlic(704, middleGarlic)
+	if err := recvService.HandleI2NPFrom(peer, outerGarlic, now, false); !errors.Is(err, ErrGarlicDestination) {
+		t.Fatalf("double-nested Noise-N Router Garlic = %v, want ErrGarlicDestination", err)
+	}
+	if nestedDelivered != 1 {
+		t.Fatalf("double-nested Noise-N Router Garlic delivered %d total, want 1", nestedDelivered)
+	}
+}

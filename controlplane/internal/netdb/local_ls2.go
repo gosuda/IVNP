@@ -24,6 +24,10 @@ type LocalLeaseSet2 struct {
 	mu      sync.RWMutex
 	// +checklocks:mu
 	leases []foundation.NetworkDatabaseLease2
+	// +checklocks:mu
+	unpublished bool
+	// +checklocks:mu
+	blinded bool
 }
 
 func NewLocalLeaseSet2(destination *foundation.LocalDestination) (*LocalLeaseSet2, error) {
@@ -91,6 +95,31 @@ func NewLocalLeaseSet2WithTypes(destination *foundation.LocalDestination, reques
 
 func (s *LocalLeaseSet2) Hash() foundation.Hash { return s.hash }
 
+// SetUnpublished controls Proposal 123 FLAG_UNPUBLISHED (0x0002) on emitted
+// LS2 wire headers. Client-only (DialOnly/LocalOnly) destinations enable this
+// so contacted peers cannot republish their Garlic-bundled LS2 to floodfills.
+func (s *LocalLeaseSet2) SetUnpublished(unpublished bool) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.unpublished = unpublished
+	s.mu.Unlock()
+}
+
+// SetBlinded controls Proposal 123 FLAG_BLINDED (0x0004) alongside
+// FLAG_UNPUBLISHED (0x0002) on emitted inner LS2 wire headers inside an
+// EncryptedLeaseSet, preventing authorized clients from republishing the
+// unblinded inner LS2 to floodfills.
+func (s *LocalLeaseSet2) SetBlinded(blinded bool) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.blinded = blinded
+	s.mu.Unlock()
+}
+
 func (s *LocalLeaseSet2) ReplaceInboundLeases(leases []foundation.NetworkDatabaseLease) error {
 	if s == nil || len(leases) > foundation.NetworkDatabaseMaxLeases {
 		return ErrLocalLeaseSet2
@@ -127,6 +156,8 @@ func (s *LocalLeaseSet2) MarshalTo(dst []byte, nowMillis uint64, sign func([]byt
 	types := append([]foundation.CryptoKeyType(nil), s.types...)
 	leases := append([]foundation.NetworkDatabaseLease2(nil), s.leases...)
 	offline := s.offline
+	unpublished := s.unpublished
+	blinded := s.blinded
 	s.mu.RUnlock()
 	if len(leases) == 0 || len(leases) > foundation.NetworkDatabaseMaxLeases {
 		return 0, ErrLocalLeaseSet2
@@ -136,12 +167,19 @@ func (s *LocalLeaseSet2) MarshalTo(dst []byte, nowMillis uint64, sign func([]byt
 		return 0, ErrLocalLeaseSet2
 	}
 	flags := uint16(0)
+	if unpublished || blinded {
+		flags |= leaseSetUnpublishedFlag
+	}
+	if blinded {
+		flags |= leaseSetBlindedFlag
+	}
 	offlineLen := 0
 	signingType := identity.SigningKeyType()
 	if offline != nil {
 		// Peers verify the LS2 signature with the transient key authorized by
-		// this offline signature; publishing past its expiry is useless.
-		if published > uint64(offline.Expires) {
+		// this offline signature; publishing at or past its expiry leaves no
+		// valid lease window (EndDate <= offline.Expires).
+		if published >= uint64(offline.Expires) {
 			return 0, ErrLocalLeaseSet2
 		}
 		keyLen, ok := offline.Type.PublicKeyLen()
@@ -152,7 +190,7 @@ func (s *LocalLeaseSet2) MarshalTo(dst []byte, nowMillis uint64, sign func([]byt
 		if !ok || len(offline.Signature) != authorizationLen {
 			return 0, ErrLocalLeaseSet2
 		}
-		flags = foundation.NetworkDatabaseLeaseSetOfflineFlag
+		flags |= foundation.NetworkDatabaseLeaseSetOfflineFlag
 		offlineLen = 6 + keyLen + authorizationLen
 		signingType = offline.Type
 	}

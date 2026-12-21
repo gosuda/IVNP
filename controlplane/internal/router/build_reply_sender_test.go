@@ -145,7 +145,7 @@ func TestOutboundBuildReplyTraversesInboundTunnelDataPlane(t *testing.T) {
 		ID: replyEndpointID, Transforms: []dataplane.TunnelLayerCipher{creatorDecryptor},
 		Endpoint: dataplane.TunnelNewEndpoint(8, foundation.I2NPI2PDMaxPayload),
 		Local: func(message foundation.I2NPMessage) error {
-			return creatorService.HandleI2NP(message, now, false)
+			return creatorService.HandleDestinationInboundI2NP(ownerHash, message, now, false)
 		},
 		ExpiresAt: now + 600_000,
 	})

@@ -4,6 +4,7 @@ package router
 import (
 	"cmp"
 	"context"
+	cryptorand "crypto/rand"
 	"encoding/binary"
 	"errors"
 	"math/bits"
@@ -73,10 +74,14 @@ type replayFilter struct {
 	setMask              uint64
 }
 
-// I2NPSource tracks the origin peer and transport connection type for a received message.
+// I2NPSource tracks the origin peer and ingress provenance for a received message.
 type I2NPSource struct {
-	Peer   foundation.Hash
-	Direct bool
+	Peer         foundation.Hash
+	InboundOwner foundation.Hash
+	Direct       bool
+	Transit      bool
+	Exploratory  bool
+	garlicDepth  uint8
 }
 
 type Sinks struct {
@@ -91,9 +96,11 @@ type Sinks struct {
 
 // Service provides I2NP message admission, replay filtering, and dispatch.
 type Service struct {
-	sinks      Sinks
-	replay     replayFilter
-	bulkReplay replayFilter
+	sinks       Sinks
+	replay      replayFilter
+	bulkReplay  replayFilter
+	replaySalt0 uint64
+	replaySalt1 uint64
 }
 
 type replayScope uint64
@@ -103,6 +110,16 @@ const (
 	replayGarlicSet
 	replayGarlicClove
 	replayTunnelData
+)
+
+const (
+	replayDomainRouterDirect      uint64 = 0x1111_2222_3333_4444
+	replayDomainTransit           uint64 = 0x2222_3333_4444_5555
+	replayDomainExploratory       uint64 = 0x3333_4444_5555_6666
+	replayDomainClientInbound     uint64 = 0x4444_5555_6666_7777
+	replayDomainRouterGarlic      uint64 = 0x5555_6666_7777_8888
+	replayDomainDestinationGarlic uint64 = 0x6666_7777_8888_9999
+	replayDomainOneTimeReply      uint64 = 0x7777_8888_9999_aaaa
 )
 
 type preparedI2NP struct {
@@ -129,6 +146,8 @@ func NewServiceWithConfig(sinks Sinks, cfg ServiceConfig) *Service {
 		windowBuckets = replayBucketCount
 	}
 	bucketMillis := cmp.Or(cfg.ReplayBucketDurationMillis, replayBucketDurationMillis)
+	var salt [16]byte
+	_, _ = cryptorand.Read(salt[:])
 	return &Service{
 		sinks: sinks,
 		replay: replayFilter{
@@ -141,6 +160,8 @@ func NewServiceWithConfig(sinks Sinks, cfg ServiceConfig) *Service {
 			bucketDurationMillis: bucketMillis,
 			windowBuckets:        uint64(windowBuckets),
 		},
+		replaySalt0: binary.LittleEndian.Uint64(salt[0:8]),
+		replaySalt1: binary.LittleEndian.Uint64(salt[8:16]),
 	}
 }
 
@@ -187,6 +208,27 @@ func (s *Service) HandleI2NP(message foundation.I2NPMessage, nowMillis uint64, f
 	return s.handleI2NP(message, nowMillis, fromFloodfill, I2NPSource{})
 }
 
+// HandleTransitI2NP validates and dispatches an I2NP frame delivered by a
+// participating transit OBEP circuit. Transit messages represent untrusted
+// remote tunnel traffic and must never be classified as private client lookup
+// replies.
+func (s *Service) HandleTransitI2NP(message foundation.I2NPMessage, nowMillis uint64, fromFloodfill bool) error {
+	return s.handleI2NP(message, nowMillis, fromFloodfill, I2NPSource{Transit: true})
+}
+
+// HandleExploratoryInboundI2NP validates and dispatches an I2NP frame received
+// on a locally owned router exploratory inbound tunnel.
+func (s *Service) HandleExploratoryInboundI2NP(message foundation.I2NPMessage, nowMillis uint64, fromFloodfill bool) error {
+	return s.handleI2NP(message, nowMillis, fromFloodfill, I2NPSource{Exploratory: true})
+}
+
+// HandleDestinationInboundI2NP validates and dispatches an I2NP frame received
+// on a locally owned client destination's inbound tunnel, preserving owner
+// provenance for per-destination NetDB SubDB isolation.
+func (s *Service) HandleDestinationInboundI2NP(owner foundation.Hash, message foundation.I2NPMessage, nowMillis uint64, fromFloodfill bool) error {
+	return s.handleI2NP(message, nowMillis, fromFloodfill, I2NPSource{InboundOwner: owner})
+}
+
 // HandleI2NPFrom validates and dispatches an I2NP frame from an identified peer with rate-limiting.
 func (s *Service) HandleI2NPFrom(peer foundation.Hash, message foundation.I2NPMessage, nowMillis uint64, fromFloodfill bool) error {
 	return s.handleI2NP(message, nowMillis, fromFloodfill, I2NPSource{Peer: peer, Direct: true})
@@ -208,26 +250,56 @@ func (s *Service) HandleI2NPFromContext(ctx context.Context, peer foundation.Has
 }
 
 func (s *Service) handleI2NP(message foundation.I2NPMessage, nowMillis uint64, fromFloodfill bool, source I2NPSource) error {
+	if isLocalInboundTunnelSource(source) && !isAllowedInboundTunnelMessage(source, message.Header.Type) {
+		return nil
+	}
 	prepared, err := s.prepareI2NP(message, nowMillis, true)
 	if err != nil {
 		return err
 	}
-	if s.seenI2NP(message, nowMillis) {
+	if s.seenI2NP(source, message, nowMillis) {
 		return ErrDuplicate
 	}
 	return s.dispatchPreparedI2NP(source, message, prepared, nowMillis, fromFloodfill)
 }
 
-func (s *Service) seenI2NP(message foundation.I2NPMessage, nowMillis uint64) bool {
+func isLocalInboundTunnelSource(source I2NPSource) bool {
+	return source.InboundOwner != (foundation.Hash{}) || source.Exploratory
+}
+
+// isAllowedInboundTunnelMessage enforces the Java I2P 2.4.0+ InboundMessageDistributor
+// boundary: client and exploratory inbound tunnels never expose router-authority
+// primitives (DatabaseLookup, transit TunnelBuild requests, TunnelData, or
+// TunnelGateway). Client inbound tunnels additionally require encrypted Proposal
+// 154 ECIES replies for lookup responses, dropping unencrypted outer
+// DatabaseStore and DatabaseSearchReply frames at ingress.
+func isAllowedInboundTunnelMessage(source I2NPSource, msgType foundation.I2NPMessageType) bool {
+	switch msgType {
+	case foundation.I2NPGarlic,
+		foundation.I2NPDeliveryStatus,
+		foundation.I2NPOutboundTunnelBuildReply,
+		foundation.I2NPVariableTunnelBuildReply:
+		return true
+	case foundation.I2NPDatabaseStore,
+		foundation.I2NPDatabaseSearchReply,
+		foundation.I2NPTunnelTest:
+		return source.Exploratory && source.InboundOwner == (foundation.Hash{})
+	default:
+		return false
+	}
+}
+
+func (s *Service) seenI2NP(source I2NPSource, message foundation.I2NPMessage, nowMillis uint64) bool {
+	domain := s.replaySourceDomain(source)
 	switch message.Header.Type {
 	case foundation.I2NPTunnelData:
-		first, second := replayTunnelDataHashes(message.Header.ID, message.Header.Expiration, message.Payload)
+		first, second := s.replayTunnelDataHashes(domain, message.Header.ID, message.Header.Expiration, message.Payload)
 		return s.bulkReplay.seen(first, second, nowMillis)
 	case foundation.I2NPTunnelGateway, foundation.I2NPGarlic:
-		first, second := replayHashes(replayI2NP, message.Header.ID, message.Header.Expiration)
+		first, second := s.replayHashes(replayI2NP, domain, message.Header.Type, message.Header.ID, message.Header.Expiration)
 		return s.bulkReplay.seen(first, second, nowMillis)
 	default:
-		return s.seen(replayI2NP, message.Header.ID, message.Header.Expiration, nowMillis)
+		return s.seen(replayI2NP, domain, message.Header.Type, message.Header.ID, message.Header.Expiration, nowMillis)
 	}
 }
 
@@ -310,6 +382,9 @@ func (s *Service) prepareI2NP(message foundation.I2NPMessage, nowMillis uint64, 
 }
 
 func (s *Service) dispatchPreparedI2NP(source I2NPSource, message foundation.I2NPMessage, prepared preparedI2NP, nowMillis uint64, fromFloodfill bool) error {
+	if isLocalInboundTunnelSource(source) && !isAllowedInboundTunnelMessage(source, message.Header.Type) {
+		return nil
+	}
 	switch message.Header.Type {
 	case foundation.I2NPGarlic:
 		return s.sinks.Garlic(source, message)
@@ -342,7 +417,11 @@ func (s *Service) handleGarlicCloveSet(destination foundation.Hash, set dataplan
 	if err := validateI2NPExpiration(set.Expiration, nowMillis); err != nil {
 		return err
 	}
-	if s.seen(replayGarlicSet, set.MessageID, set.Expiration, nowMillis) {
+	domain := replayDomainRouterGarlic
+	if destination != (foundation.Hash{}) {
+		domain = s.replayDestinationDomain(replayDomainDestinationGarlic, destination)
+	}
+	if s.seen(replayGarlicSet, domain, 0, set.MessageID, set.Expiration, nowMillis) {
 		return ErrDuplicate
 	}
 
@@ -362,7 +441,7 @@ func (s *Service) handleGarlicCloveSet(destination foundation.Hash, set dataplan
 		}
 		delivery := clove.Delivery
 		if destination != (foundation.Hash{}) {
-			if delivery, err = destinationCloveDelivery(destination, delivery, clove.Message); err != nil {
+			if delivery, err = destinationCloveDelivery(destination, foundation.Hash{}, delivery, clove.Message); err != nil {
 				if !errors.Is(err, errDestinationCloveDropped) {
 					result = appendError(result, err)
 				}
@@ -374,16 +453,16 @@ func (s *Service) handleGarlicCloveSet(destination foundation.Hash, set dataplan
 			result = appendError(result, err)
 			continue
 		}
-		if s.seen(replayGarlicClove, clove.ID, clove.Expiration, nowMillis) {
+		if s.seen(replayGarlicClove, domain, clove.Message.Header.Type, clove.ID, clove.Expiration, nowMillis) {
 			result = appendError(result, ErrDuplicate)
 			continue
 		}
-		if s.seen(replayI2NP, clove.Message.Header.ID, clove.Message.Header.Expiration, nowMillis) {
+		if s.seen(replayI2NP, domain, clove.Message.Header.Type, clove.Message.Header.ID, clove.Message.Header.Expiration, nowMillis) {
 			result = appendError(result, ErrDuplicate)
 			continue
 		}
 		if destination != (foundation.Hash{}) {
-			err = s.dispatchPreparedDestinationClove(foundation.Hash{}, delivery, clove.Message, nowMillis)
+			err = s.dispatchPreparedDestinationClove(destination, foundation.Hash{}, delivery, clove.Message, nowMillis)
 		} else {
 			err = s.dispatchPreparedClove(foundation.Hash{}, delivery, clove.Message, prepared, nowMillis, fromFloodfill)
 		}
@@ -398,11 +477,11 @@ func (s *Service) handleGarlicCloveSet(destination foundation.Hash, set dataplan
 // knows the Destination's public encryption key can produce such Garlic, so
 // it must never act with the hosting router's authority: Router and Tunnel
 // forwarding, delivery to another local Destination, and every router-scoped
-// Local message are rejected. Only Data for this Destination and a bundled,
-// reply-free LeaseSet store remain; a Local DeliveryStatus is dropped because
-// no Destination consumer exists and the router-wide status tokens are not
-// the sender's to satisfy.
-func destinationCloveDelivery(destination foundation.Hash, delivery dataplanegarlic.Delivery, message foundation.I2NPMessage) (dataplanegarlic.Delivery, error) {
+// Local message are rejected. Only Data for this Destination and a sender-bound,
+// reply-free LeaseSet/LeaseSet2 store matching the authenticated Garlic sender
+// remain; a Local DeliveryStatus is dropped because no Destination consumer
+// exists and the router-wide status tokens are not the sender's to satisfy.
+func destinationCloveDelivery(destination, source foundation.Hash, delivery dataplanegarlic.Delivery, message foundation.I2NPMessage) (dataplanegarlic.Delivery, error) {
 	switch delivery.Type {
 	case dataplanegarlic.DeliveryDestination:
 		if delivery.To == destination {
@@ -415,7 +494,7 @@ func destinationCloveDelivery(destination foundation.Hash, delivery dataplanegar
 		case foundation.I2NPDeliveryStatus:
 			return delivery, errDestinationCloveDropped
 		case foundation.I2NPDatabaseStore:
-			if bundledLeaseSetStore(message.Payload) {
+			if bundledLeaseSetStore(source, message.Payload) {
 				return delivery, nil
 			}
 		}
@@ -423,19 +502,20 @@ func destinationCloveDelivery(destination foundation.Hash, delivery dataplanegar
 	return delivery, errDestinationClove
 }
 
-// bundledLeaseSetStore accepts the sender LeaseSet that repliable Destination
-// traffic carries. A reply token would make the router acknowledge to a
-// sender-chosen gateway, and a RouterInfo belongs to router-scoped NetDB.
-func bundledLeaseSetStore(payload []byte) bool {
-	store, err := foundation.I2NPParseDatabaseStore(payload)
-	if err != nil || store.ReplyToken != 0 {
+// bundledLeaseSetStore accepts only a reply-free LeaseSet or LeaseSet2 whose
+// key matches the cryptographically authenticated Garlic sender. Unbound
+// NewSession, legacy unauthenticated Garlic (source == Hash{}), third-party
+// store keys, MetaLeaseSet/EncryptedLeaseSet, and reply-requesting stores are
+// rejected to block arbitrary canary LeaseSet injection.
+func bundledLeaseSetStore(source foundation.Hash, payload []byte) bool {
+	if source == (foundation.Hash{}) {
 		return false
 	}
-	switch store.Type {
-	case foundation.I2NPStoreLeaseSet, foundation.I2NPStoreLeaseSet2, foundation.I2NPStoreMetaLeaseSet, foundation.I2NPStoreEncryptedLeaseSet:
-		return true
+	store, err := foundation.I2NPParseDatabaseStore(payload)
+	if err != nil || store.ReplyToken != 0 || store.Key != source {
+		return false
 	}
-	return false
+	return store.Type == foundation.I2NPStoreLeaseSet || store.Type == foundation.I2NPStoreLeaseSet2
 }
 
 // dispatchDestinationClove confines, admits and dispatches one clove of Garlic
@@ -453,7 +533,7 @@ func (s *Service) dispatchAuthenticatedDestinationClove(destination, source foun
 }
 
 func (s *Service) dispatchDestinationCloveInternal(destination, source foundation.Hash, delivery dataplanegarlic.Delivery, message foundation.I2NPMessage, nowMillis uint64, authenticatedUnique bool) error {
-	delivery, err := destinationCloveDelivery(destination, delivery, message)
+	delivery, err := destinationCloveDelivery(destination, source, delivery, message)
 	if err != nil {
 		if errors.Is(err, errDestinationCloveDropped) {
 			return nil
@@ -464,24 +544,125 @@ func (s *Service) dispatchDestinationCloveInternal(destination, source foundatio
 		return err
 	}
 	if !authenticatedUnique || message.Header.Type != foundation.I2NPData {
-		if s.seen(replayI2NP, message.Header.ID, message.Header.Expiration, nowMillis) {
+		domain := s.replayDestinationDomain(replayDomainDestinationGarlic, destination)
+		if s.seen(replayI2NP, domain, message.Header.Type, message.Header.ID, message.Header.Expiration, nowMillis) {
 			return ErrDuplicate
 		}
 	}
-	return s.dispatchPreparedDestinationClove(source, delivery, message, nowMillis)
+	return s.dispatchPreparedDestinationClove(destination, source, delivery, message, nowMillis)
 }
 
 // dispatchPreparedDestinationClove hands a confined clove to its Destination,
-// or a bundled LeaseSet to control as a private store that is retained for
-// local routing but never published, flooded or acknowledged.
-func (s *Service) dispatchPreparedDestinationClove(source foundation.Hash, delivery dataplanegarlic.Delivery, message foundation.I2NPMessage, nowMillis uint64) error {
+// or a sender-bound bundled LeaseSet to control as a private store confined to
+// destination's own SubDB (never published, flooded, acknowledged, or shared
+// with co-located destinations).
+func (s *Service) dispatchPreparedDestinationClove(destination, source foundation.Hash, delivery dataplanegarlic.Delivery, message foundation.I2NPMessage, nowMillis uint64) error {
 	switch delivery.Type {
 	case dataplanegarlic.DeliveryDestination:
 		return s.sinks.Destination(source, delivery.To, message)
 	case dataplanegarlic.DeliveryLocal:
-		return s.sinks.Control.Enqueue(ControlMessage{Message: message, NowMillis: nowMillis, PrivateStore: true})
+		return s.sinks.Control.Enqueue(ControlMessage{
+			Source:       I2NPSource{InboundOwner: destination},
+			Message:      message,
+			NowMillis:    nowMillis,
+			PrivateStore: true,
+		})
 	}
 	return errDestinationClove
+}
+
+func (s *Service) dispatchOneTimeReply(source I2NPSource, key dataplanegarlic.GarlicReplyKey, message foundation.I2NPMessage, nowMillis uint64) error {
+	delivery := dataplanegarlic.Delivery{Type: dataplanegarlic.DeliveryLocal}
+	switch key.Kind {
+	case dataplanegarlic.ReplyKeyTunnelBuild:
+		if message.Header.Type != foundation.I2NPOutboundTunnelBuildReply {
+			return ErrUnhandledI2NP
+		}
+		prepared, err := s.prepareClove(delivery, message, nowMillis)
+		if err != nil {
+			return err
+		}
+		replySource := I2NPSource{InboundOwner: key.Owner, Exploratory: source.Exploratory}
+		if s.seen(replayI2NP, s.replayOneTimeReplyDomain(replySource), message.Header.Type, message.Header.ID, message.Header.Expiration, nowMillis) {
+			return ErrDuplicate
+		}
+		return s.dispatchPreparedI2NP(replySource, message, prepared, nowMillis, false)
+	case dataplanegarlic.ReplyKeyLeaseSetLookup, dataplanegarlic.ReplyKeyRouterInfoLookup:
+		return s.dispatchOneTimeLookupReply(source, key, delivery, message, nowMillis)
+	default:
+		// Legacy unspecified reply keys fail closed: preserve full ingress
+		// provenance and never force PrivateStore escalation.
+		prepared, err := s.prepareClove(delivery, message, nowMillis)
+		if err != nil {
+			return err
+		}
+		if s.seen(replayI2NP, s.replayOneTimeReplyDomain(source), message.Header.Type, message.Header.ID, message.Header.Expiration, nowMillis) {
+			return ErrDuplicate
+		}
+		return s.dispatchPreparedI2NP(source, message, prepared, nowMillis, false)
+	}
+}
+
+func (s *Service) dispatchOneTimeLookupReply(source I2NPSource, key dataplanegarlic.GarlicReplyKey, delivery dataplanegarlic.Delivery, message foundation.I2NPMessage, nowMillis uint64) error {
+	replySource := I2NPSource{InboundOwner: key.Owner, Exploratory: source.Exploratory}
+	domain := s.replayOneTimeReplyDomain(replySource)
+	switch message.Header.Type {
+	case foundation.I2NPDatabaseStore:
+		store, err := foundation.I2NPParseDatabaseStore(message.Payload)
+		if err != nil {
+			return err
+		}
+		if store.ReplyToken != 0 || store.Key != key.LookupKey {
+			return ErrUnhandledI2NP
+		}
+		if key.Kind == dataplanegarlic.ReplyKeyLeaseSetLookup && store.Type == foundation.I2NPStoreRouterInfo {
+			return ErrUnhandledI2NP
+		}
+		if key.Kind == dataplanegarlic.ReplyKeyRouterInfoLookup && store.Type != foundation.I2NPStoreRouterInfo {
+			return ErrUnhandledI2NP
+		}
+		if _, err = s.prepareClove(delivery, message, nowMillis); err != nil {
+			return err
+		}
+		if !s.acceptsControl(message) {
+			return ErrUnhandledI2NP
+		}
+		if s.seen(replayI2NP, domain, message.Header.Type, message.Header.ID, message.Header.Expiration, nowMillis) {
+			return ErrDuplicate
+		}
+		return s.sinks.Control.Enqueue(ControlMessage{
+			Source:                   replySource,
+			Message:                  message,
+			NowMillis:                nowMillis,
+			PrivateStore:             true,
+			AuthenticatedLookupReply: true,
+		})
+	case foundation.I2NPDatabaseSearchReply:
+		reply, err := foundation.I2NPParseDatabaseSearchReply(message.Payload)
+		if err != nil {
+			return err
+		}
+		if reply.Key != key.LookupKey {
+			return ErrUnhandledI2NP
+		}
+		if _, err = s.prepareClove(delivery, message, nowMillis); err != nil {
+			return err
+		}
+		if !s.acceptsControl(message) {
+			return ErrUnhandledI2NP
+		}
+		if s.seen(replayI2NP, domain, message.Header.Type, message.Header.ID, message.Header.Expiration, nowMillis) {
+			return ErrDuplicate
+		}
+		return s.sinks.Control.Enqueue(ControlMessage{
+			Source:                   replySource,
+			Message:                  message,
+			NowMillis:                nowMillis,
+			AuthenticatedLookupReply: true,
+		})
+	default:
+		return ErrUnhandledI2NP
+	}
 }
 
 func (s *Service) dispatchClove(source foundation.Hash, delivery dataplanegarlic.Delivery, message foundation.I2NPMessage, nowMillis uint64, fromFloodfill bool) error {
@@ -489,7 +670,7 @@ func (s *Service) dispatchClove(source foundation.Hash, delivery dataplanegarlic
 	if err != nil {
 		return err
 	}
-	if s.seen(replayI2NP, message.Header.ID, message.Header.Expiration, nowMillis) {
+	if s.seen(replayI2NP, replayDomainRouterGarlic, message.Header.Type, message.Header.ID, message.Header.Expiration, nowMillis) {
 		return ErrDuplicate
 	}
 	return s.dispatchPreparedClove(source, delivery, message, prepared, nowMillis, fromFloodfill)
@@ -564,8 +745,8 @@ func futureI2NP(expiration, nowMillis uint64) bool {
 	return expiration > nowMillis && expiration-nowMillis > i2npMessageMaxFutureMillis
 }
 
-func (s *Service) seen(scope replayScope, id uint32, expiration, nowMillis uint64) bool {
-	first, second := replayHashes(scope, id, expiration)
+func (s *Service) seen(scope replayScope, domain uint64, msgType foundation.I2NPMessageType, id uint32, expiration, nowMillis uint64) bool {
+	first, second := s.replayHashes(scope, domain, msgType, id, expiration)
 	return s.replay.seen(first, second, nowMillis)
 }
 
@@ -668,32 +849,104 @@ func nextPowerOfTwo(v int) int {
 	return 1 << bits.Len(uint(v-1))
 }
 
-func replayHashes(scope replayScope, id uint32, expiration uint64) (uint64, uint64) {
-	first := replayMix(expiration ^ uint64(id)*0x9e3779b97f4a7c15 ^ uint64(scope)*0x94d049bb133111eb)
-	second := replayMix(first ^ uint64(id)<<32 ^ 0xd1b54a32d192ed03)
+func (s *Service) replayDestinationDomain(tag uint64, hash foundation.Hash) uint64 {
+	v0, v1, v2, v3 := sipInit128(s.replaySalt0, s.replaySalt1)
+	v0, v1, v2, v3 = sipAbsorb(v0, v1, v2, v3, tag)
+	v0, v1, v2, v3 = sipAbsorb(v0, v1, v2, v3, binary.LittleEndian.Uint64(hash[0:8]))
+	v0, v1, v2, v3 = sipAbsorb(v0, v1, v2, v3, binary.LittleEndian.Uint64(hash[8:16]))
+	v0, v1, v2, v3 = sipAbsorb(v0, v1, v2, v3, binary.LittleEndian.Uint64(hash[16:24]))
+	v0, v1, v2, v3 = sipAbsorb(v0, v1, v2, v3, binary.LittleEndian.Uint64(hash[24:32]))
+	v0, v1, v2, v3 = sipAbsorb(v0, v1, v2, v3, uint64(40)<<56)
+	first, _ := sipFinalize128(v0, v1, v2, v3)
+	return first
+}
+
+func (s *Service) replaySourceDomain(source I2NPSource) uint64 {
+	if source.InboundOwner != (foundation.Hash{}) {
+		return s.replayDestinationDomain(replayDomainClientInbound, source.InboundOwner)
+	}
+	if source.Exploratory {
+		return replayDomainExploratory
+	}
+	if source.Transit {
+		return replayDomainTransit
+	}
+	return replayDomainRouterDirect
+}
+
+func (s *Service) replayOneTimeReplyDomain(source I2NPSource) uint64 {
+	v0, v1, v2, v3 := sipInit128(s.replaySalt0, s.replaySalt1)
+	v0, v1, v2, v3 = sipAbsorb(v0, v1, v2, v3, replayDomainOneTimeReply)
+	v0, v1, v2, v3 = sipAbsorb(v0, v1, v2, v3, s.replaySourceDomain(source))
+	v0, v1, v2, v3 = sipAbsorb(v0, v1, v2, v3, uint64(16)<<56)
+	first, _ := sipFinalize128(v0, v1, v2, v3)
+	return first
+}
+
+func (s *Service) replayHashes(scope replayScope, domain uint64, msgType foundation.I2NPMessageType, id uint32, expiration uint64) (uint64, uint64) {
+	v0, v1, v2, v3 := sipInit128(s.replaySalt0, s.replaySalt1)
+	v0, v1, v2, v3 = sipAbsorb(v0, v1, v2, v3, domain)
+	v0, v1, v2, v3 = sipAbsorb(v0, v1, v2, v3, (uint64(scope)<<40)|(uint64(msgType)<<32)|uint64(id))
+	v0, v1, v2, v3 = sipAbsorb(v0, v1, v2, v3, expiration)
+	v0, v1, v2, v3 = sipAbsorb(v0, v1, v2, v3, uint64(24)<<56)
+	return sipFinalize128(v0, v1, v2, v3)
+}
+
+func (s *Service) replayTunnelDataHashes(domain uint64, id uint32, expiration uint64, payload []byte) (uint64, uint64) {
+	v0, v1, v2, v3 := sipInit128(s.replaySalt0, s.replaySalt1)
+	v0, v1, v2, v3 = sipAbsorb(v0, v1, v2, v3, domain)
+	v0, v1, v2, v3 = sipAbsorb(v0, v1, v2, v3, (uint64(replayTunnelData)<<40)|(uint64(foundation.I2NPTunnelData)<<32)|uint64(id))
+	v0, v1, v2, v3 = sipAbsorb(v0, v1, v2, v3, expiration)
+	if len(payload) >= 20 {
+		v0, v1, v2, v3 = sipAbsorb(v0, v1, v2, v3, uint64(binary.BigEndian.Uint32(payload[0:4])))
+		v0, v1, v2, v3 = sipAbsorb(v0, v1, v2, v3, binary.BigEndian.Uint64(payload[4:12]))
+		v0, v1, v2, v3 = sipAbsorb(v0, v1, v2, v3, binary.BigEndian.Uint64(payload[12:20]))
+		v0, v1, v2, v3 = sipAbsorb(v0, v1, v2, v3, uint64(48)<<56)
+	} else {
+		v0, v1, v2, v3 = sipAbsorb(v0, v1, v2, v3, uint64(24)<<56)
+	}
+	return sipFinalize128(v0, v1, v2, v3)
+}
+
+func sipInit128(k0, k1 uint64) (uint64, uint64, uint64, uint64) {
+	return k0 ^ 0x736f6d6570736575,
+		k1 ^ 0x646f72616e646f6d ^ 0xee,
+		k0 ^ 0x6c7967656e657261,
+		k1 ^ 0x7465646279746573
+}
+
+func sipAbsorb(v0, v1, v2, v3, m uint64) (uint64, uint64, uint64, uint64) {
+	v3 ^= m
+	v0, v1, v2, v3 = sipRound(v0, v1, v2, v3)
+	v0, v1, v2, v3 = sipRound(v0, v1, v2, v3)
+	v0 ^= m
+	return v0, v1, v2, v3
+}
+
+func sipFinalize128(v0, v1, v2, v3 uint64) (uint64, uint64) {
+	v2 ^= 0xee
+	for range 4 {
+		v0, v1, v2, v3 = sipRound(v0, v1, v2, v3)
+	}
+	first := v0 ^ v1 ^ v2 ^ v3
+	v1 ^= 0xdd
+	for range 4 {
+		v0, v1, v2, v3 = sipRound(v0, v1, v2, v3)
+	}
+	second := v0 ^ v1 ^ v2 ^ v3
 	return first, second
 }
 
-func replayTunnelDataHashes(id uint32, expiration uint64, payload []byte) (uint64, uint64) {
-	const tunnelDataDomain uint64 = 0x2545f4914f6cdd1d
-	acc := expiration ^ uint64(id)*0x9e3779b97f4a7c15 ^ tunnelDataDomain
-	if len(payload) >= 20 {
-		tunnelID := uint64(binary.BigEndian.Uint32(payload[0:4]))
-		ivLo := binary.BigEndian.Uint64(payload[4:12])
-		ivHi := binary.BigEndian.Uint64(payload[12:20])
-		acc ^= replayMix(tunnelID ^ ivLo)
-		first := replayMix(acc)
-		second := replayMix(first ^ ivHi ^ uint64(id)<<32 ^ 0xd1b54a32d192ed03)
-		return first, second
-	}
-	first := replayMix(acc)
-	return first, replayMix(first ^ 0xd1b54a32d192ed03)
-}
-
-func replayMix(value uint64) uint64 {
-	value ^= value >> 30
-	value *= 0xbf58476d1ce4e5b9
-	value ^= value >> 27
-	value *= 0x94d049bb133111eb
-	return value ^ value>>31
+func sipRound(v0, v1, v2, v3 uint64) (uint64, uint64, uint64, uint64) {
+	v0 += v1
+	v1 = bits.RotateLeft64(v1, 13) ^ v0
+	v0 = bits.RotateLeft64(v0, 32)
+	v2 += v3
+	v3 = bits.RotateLeft64(v3, 16) ^ v2
+	v0 += v3
+	v3 = bits.RotateLeft64(v3, 21) ^ v0
+	v2 += v1
+	v1 = bits.RotateLeft64(v1, 17) ^ v2
+	v2 = bits.RotateLeft64(v2, 32)
+	return v0, v1, v2, v3
 }

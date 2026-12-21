@@ -75,6 +75,9 @@ type ReplyRoute interface {
 // fixed lifetime. Rand supplies I2NP message IDs and is injectable so tests can
 // be deterministic.
 type RequestManagerConfig struct {
+	// Owner scopes LeaseSet cache presence checks to one local destination's
+	// isolated private SubDB (zero uses the default/unscoped private SubDB).
+	Owner              foundation.Hash
 	Capacity           int
 	MaxCandidates      int
 	MaxWaiters         int
@@ -147,6 +150,7 @@ type sendWork struct {
 //
 // Lock hierarchy:
 //   - RequestManager.mu -> ResponderProfiles.mu -> Table.mu (database.routers.mu)
+//   - RequestManager.mu -> sender.Eligible (PairedPoolMaintainer.lifecycleMu)
 //   - RequestManager.mu and RequestManager.randMu are disjoint; neither lock may
 //     be held while acquiring the other.
 //   - RequestManager.mu and Database.leasesMu are disjoint; lookupPresent
@@ -155,6 +159,7 @@ type RequestManager struct {
 	database *Database
 	sender   RequestSender
 	route    ReplyRoute
+	owner    foundation.Hash
 
 	metrics            *observability.Registry
 	capacity           int
@@ -226,6 +231,7 @@ func NewRequestManager(database *Database, sender RequestSender, route ReplyRout
 		database:           database,
 		sender:             sender,
 		route:              route,
+		owner:              config.Owner,
 		metrics:            config.Metrics,
 		capacity:           config.Capacity,
 		maxCandidates:      config.MaxCandidates,
@@ -563,8 +569,12 @@ func (m *RequestManager) clearFailedRefreshes(lookupKey requestKey, failed []fou
 
 // ExpectsDatabaseStore reports whether store can complete a live lookup.
 // Callers use it before admission to keep lookup replies out of floodfill
-// published-entry responses.
+// published-entry responses. A DatabaseStore with a non-zero ReplyToken is
+// always a floodfill publication request, never a lookup reply.
 func (m *RequestManager) ExpectsDatabaseStore(store foundation.I2NPDatabaseStoreMessage) bool {
+	if store.ReplyToken != 0 {
+		return false
+	}
 	m.mu.Lock()
 	req := m.pending[requestKey{key: store.Key}]
 	matched := req != nil && storeMatches(req.typeID, store.Type)
@@ -864,7 +874,7 @@ func (m *RequestManager) lookupPresent(typeID LookupType, key foundation.Hash) b
 		_, ok := m.database.Routers().Get(key)
 		return ok
 	case LeaseSetLookup:
-		return m.database.hasUnexpiredLease(key, m.now())
+		return m.database.hasUnexpiredLeaseFor(m.owner, key, m.now())
 	default:
 		return false
 	}

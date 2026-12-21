@@ -113,9 +113,12 @@ func (s *requestTunnelCapture) SendBlock(_ context.Context, id uint32, block dat
 	return s.err
 }
 
-type requestPairCapture struct{ pair tunnel.CircuitPair }
+type requestPairCapture struct {
+	pair    tunnel.CircuitPair
+	missing bool
+}
 
-func (s requestPairCapture) Pair(uint64) (tunnel.CircuitPair, bool) { return s.pair, true }
+func (s requestPairCapture) Pair(uint64) (tunnel.CircuitPair, bool) { return s.pair, !s.missing }
 
 type requestReplyRouteCapture struct {
 	gateway foundation.Hash
@@ -174,8 +177,11 @@ type daemonMemoryNetwork struct {
 	// +checklocks:mu
 	lookups int
 	// +checklocks:mu
-	nextID uint32
+	nextID       uint32
+	floodPrivate []byte
 }
+
+var daemonFloodPrivateKeys sync.Map
 
 type daemonMemoryTransport struct {
 	network  *daemonMemoryNetwork
@@ -187,9 +193,14 @@ type daemonMemoryTransport struct {
 }
 
 func newDaemonMemoryNetwork(flood foundation.NetworkDatabaseRouterInfo, now func() uint64) *daemonMemoryNetwork {
+	var floodPrivate []byte
+	if raw, ok := daemonFloodPrivateKeys.Load(flood.Hash()); ok {
+		floodPrivate = raw.([]byte)
+	}
 	return &daemonMemoryNetwork{
 		endpoints: make(map[foundation.Hash]*daemonMemoryTransport), flood: flood.Hash(),
 		floodDB: netdb.NewDatabase(flood.Hash(), netdb.DefaultBucketCapacity), now: now,
+		floodPrivate: floodPrivate,
 	}
 }
 
@@ -282,6 +293,13 @@ func (n *daemonMemoryNetwork) route(from, target foundation.Hash, message founda
 }
 
 func (n *daemonMemoryNetwork) handleFlood(from foundation.Hash, message foundation.I2NPMessage) error {
+	if message.Header.Type == foundation.I2NPGarlic && len(n.floodPrivate) == 32 && len(message.Payload) >= 4 {
+		inner, err := dataplane.GarlicECIESOpenRouterMessage(make([]byte, len(message.Payload)), n.floodPrivate, message.Payload[4:], n.now())
+		if err != nil {
+			return err
+		}
+		return n.handleFlood(from, inner)
+	}
 	switch message.Header.Type {
 	case foundation.I2NPDatabaseStore:
 		store, err := foundation.I2NPParseDatabaseStore(message.Payload)
@@ -310,7 +328,7 @@ func (n *daemonMemoryNetwork) handleFlood(from foundation.Hash, message foundati
 		n.mu.Lock()
 		n.lookups++
 		n.mu.Unlock()
-		typeID, data, found := n.floodDB.StoredLeaseSet(lookup.Key)
+		typeID, data, found := n.floodDB.StoredPublishedLeaseSet(lookup.Key, n.now())
 		if !found {
 			return netdb.ErrNoFloodfill
 		}
@@ -319,6 +337,12 @@ func (n *daemonMemoryNetwork) handleFlood(from foundation.Hash, message foundati
 			return err
 		}
 		reply := foundation.I2NPMessage{Header: foundation.I2NPHeader{Type: foundation.I2NPDatabaseStore, ID: n.messageID(), Expiration: n.now() + 60_000}, Payload: payload}
+		if lookup.ReplyEncrypted() {
+			reply, err = (dataplane.GarlicDatabaseLookupReplyWrapper{MessageID: n.messageID}).WrapDatabaseLookupReply(lookup, reply)
+			if err != nil {
+				return err
+			}
+		}
 		return n.reply(n.flood, lookup.From, lookup.ReplyTunnelID, reply)
 	default:
 		return n.route(from, from, message)
@@ -347,12 +371,17 @@ func daemonProductionFloodfill(t *testing.T, now uint64) foundation.NetworkDatab
 	if err != nil {
 		t.Fatal(err)
 	}
+	xPriv, err := ecdh.X25519().GenerateKey(cryptorand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
 	identity := make([]byte, foundation.IdentityBaseLength+7)
+	copy(identity[:32], xPriv.PublicKey().Bytes())
 	copy(identity[352:384], public)
 	identity[384] = byte(foundation.CertificateKey)
 	identity[385], identity[386] = 0, 4
 	identity[387], identity[388] = 0, byte(foundation.SigningEdDSASHA512Ed25519)
-	identity[389], identity[390] = 0, byte(foundation.CryptoElGamal)
+	identity[389], identity[390] = 0, byte(foundation.CryptoX25519)
 	options := make([]byte, 16)
 	optionLen, err := foundation.MarshalMappingTo(options, []foundation.MappingEntry{{Key: []byte("caps"), Value: []byte("f")}})
 	if err != nil {
@@ -365,6 +394,7 @@ func daemonProductionFloodfill(t *testing.T, now uint64) foundation.NetworkDatab
 	if err != nil {
 		t.Fatal(err)
 	}
+	daemonFloodPrivateKeys.Store(info.Hash(), append([]byte(nil), xPriv.Bytes()...))
 	return info
 }
 
@@ -783,9 +813,12 @@ func TestMuxRequestSenderUsesEstablishedOutboundTunnel(t *testing.T) {
 		t.Fatal(err)
 	}
 	retryLookup, err := foundation.I2NPParseDatabaseLookup(inner.Payload)
-	if err != nil || retryLookup.ReplyEncrypted() || replyKeys.Len() != 0 {
+	if err != nil || !retryLookup.ReplyUsesECIES() || len(retryLookup.ReplyKey) != 32 || retryLookup.ReplyTagCount() != 1 || replyKeys.Len() != 1 {
 		t.Fatalf("retry lookup encryption = %#v, reply_keys=%d, %v", retryLookup, replyKeys.Len(), err)
 	}
+	var retryTag [8]byte
+	copy(retryTag[:], retryLookup.ReplyTags)
+	replyKeys.RemoveGarlicReplyKey(retryTag)
 	message.Payload = payload
 	throughTunnel.err = errors.New("tunnel send failed")
 	if err = sender.Send(context.Background(), netdb.RouterRef{Hash: target}, message); !errors.Is(err, throughTunnel.err) || replyKeys.Len() != 0 {
@@ -793,7 +826,7 @@ func TestMuxRequestSenderUsesEstablishedOutboundTunnel(t *testing.T) {
 	}
 }
 
-func TestRequestManagerFiveAttemptChurnDoesNotRegisterZeroExclusionReplyKeys(t *testing.T) {
+func TestRequestManagerFiveAttemptChurnRegistersBoundedECIESReplyKeys(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var now atomic.Uint64
 		now.Store(1_700_000_000_000)
@@ -809,7 +842,7 @@ func TestRequestManagerFiveAttemptChurnDoesNotRegisterZeroExclusionReplyKeys(t *
 		}
 		var staticKey [32]byte
 		copy(staticKey[:], private.PublicKey().Bytes())
-		replyKeys := dataplane.GarlicNewReplyKeyRegistry(1)
+		replyKeys := dataplane.GarlicNewReplyKeyRegistry(8)
 		throughTunnel := new(requestTunnelCapture)
 		sender := muxRequestSender{
 			sender: new(requestDirectCapture), tunnels: throughTunnel,
@@ -836,23 +869,142 @@ func TestRequestManagerFiveAttemptChurnDoesNotRegisterZeroExclusionReplyKeys(t *
 			t.Fatal(err)
 		}
 		synctest.Wait()
-		if throughTunnel.calls != 1 || replyKeys.Len() != 0 {
-			t.Fatalf("initial lookup sends=%d reply_keys=%d", throughTunnel.calls, replyKeys.Len())
+		if throughTunnel.calls != 1 || replyKeys.Len() != 1 {
+			t.Fatalf("initial lookup sends=%d reply_keys=%d, want 1 and 1", throughTunnel.calls, replyKeys.Len())
 		}
+		seenTags := make(map[[8]byte]struct{})
+		checkEncrypted := func() {
+			t.Helper()
+			decoded, _, err := foundation.I2NPParse(throughTunnel.block.Data)
+			if err != nil || decoded.Header.Type != foundation.I2NPGarlic {
+				t.Fatalf("wrapper = %#v, %v", decoded.Header, err)
+			}
+			inner, err := dataplane.GarlicECIESOpenRouterMessage(make([]byte, len(decoded.Payload)), private.Bytes(), decoded.Payload[4:], now.Load())
+			if err != nil {
+				t.Fatalf("open router garlic: %v", err)
+			}
+			parsed, err := foundation.I2NPParseDatabaseLookup(inner.Payload)
+			if err != nil || !parsed.ReplyUsesECIES() || parsed.ExcludedCount() == 0 || len(parsed.ReplyTags) != 8 {
+				t.Fatalf("lookup = %#v, %v, want ReplyUsesECIES with exclusions", parsed, err)
+			}
+			var tag [8]byte
+			copy(tag[:], parsed.ReplyTags)
+			seenTags[tag] = struct{}{}
+		}
+		checkEncrypted()
 		const attemptTimeout = uint64(3_000)
 		for tick := 1; tick <= 5; tick++ {
 			cur := now.Add(attemptTimeout)
 			manager.Expire(cur)
 			synctest.Wait()
 			wantSends := min(tick+1, 5)
-			if throughTunnel.calls != wantSends || replyKeys.Len() != 0 {
+			if throughTunnel.calls != wantSends || replyKeys.Len() != wantSends {
 				t.Fatalf("tick %d sends=%d want=%d reply_keys=%d", tick, throughTunnel.calls, wantSends, replyKeys.Len())
 			}
+			checkEncrypted()
+		}
+		if len(seenTags) != 5 {
+			t.Fatalf("distinct ECIES reply tags = %d, want 5", len(seenTags))
 		}
 		if outcome := <-result; outcome.Err == nil {
 			t.Fatalf("five-attempt lookup outcome = %#v", outcome)
 		}
+		// Reply keys expire cleanly once past the lookup expiration + 10s grace window.
+		if expired := replyKeys.Expire(now.Load() + 60_000); expired != 5 || replyKeys.Len() != 0 {
+			t.Fatalf("expired reply keys = (%d, len=%d), want (5, 0)", expired, replyKeys.Len())
+		}
 	})
+}
+
+func TestRelayedNetDBSendersFailClosedOnNonX25519FloodfillAndEncryptClientRouterInfoLookup(t *testing.T) {
+	target := foundation.Hash{1}
+	replyGateway := foundation.Hash{2}
+	obep := foundation.Hash{3}
+	owner := foundation.Hash{0x77}
+	now := uint64(1_700_000_000_000)
+
+	lsPayload, err := netdb.BuildDatabaseLookup(foundation.Hash{4}, netdb.LeaseSetLookup, requestReplyRouteCapture{gateway: replyGateway, tunnel: 7}, []foundation.Hash{target})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lsMsg := foundation.I2NPMessage{Header: foundation.I2NPHeader{Type: foundation.I2NPDatabaseLookup, ID: 10, Expiration: now + 20_000}, Payload: lsPayload}
+
+	storePayload, err := foundation.NetworkDatabaseMarshalDatabaseStore(foundation.Hash{5}, foundation.I2NPStoreLeaseSet2, []byte{1}, 6, replyGateway, 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	storeMsg := foundation.I2NPMessage{Header: foundation.I2NPHeader{Type: foundation.I2NPDatabaseStore, ID: 11, Expiration: now + 20_000}, Payload: storePayload}
+
+	relayedPairs := requestPairCapture{pair: tunnel.CircuitPair{OutboundID: 11, OutboundEndpoint: obep, OutboundHopCount: 2}}
+	missingKey := func(foundation.Hash) ([32]byte, bool) { return [32]byte{}, false }
+	replyKeys := dataplane.GarlicNewReplyKeyRegistryWithQuotas(4, 4, 4)
+	tunnels := new(requestTunnelCapture)
+
+	reqSender := muxRequestSender{
+		sender: new(requestDirectCapture), tunnels: tunnels, pairs: relayedPairs,
+		now: func() uint64 { return now }, replyKeys: replyKeys,
+		staticKeyLookup: missingKey, private: true, owner: owner,
+	}
+	pubSender := muxLeaseSetSender{
+		sender: new(requestDirectCapture), tunnels: tunnels, pairs: relayedPairs,
+		now: func() uint64 { return now }, staticKeyLookup: missingKey, private: true,
+	}
+	targetRef := netdb.RouterRef{Hash: target}
+	if reqSender.Eligible(targetRef) {
+		t.Fatal("relayed muxRequestSender marked non-X25519 floodfill Eligible")
+	}
+	if pubSender.Eligible(targetRef) {
+		t.Fatal("relayed muxLeaseSetSender marked non-X25519 floodfill Eligible")
+	}
+	if err := reqSender.Send(t.Context(), targetRef, lsMsg); !errors.Is(err, errNetDBTargetUnsupportedKey) {
+		t.Fatalf("relayed muxRequestSender.Send(non-X25519) = %v, want errNetDBTargetUnsupportedKey", err)
+	}
+	if err := pubSender.Send(t.Context(), targetRef, storeMsg); !errors.Is(err, errNetDBTargetUnsupportedKey) {
+		t.Fatalf("relayed muxLeaseSetSender.Send(non-X25519) = %v, want errNetDBTargetUnsupportedKey", err)
+	}
+	if tunnels.calls != 0 || replyKeys.Len() != 0 {
+		t.Fatalf("non-X25519 relayed failure leaked sends=%d or replyKeys=%d", tunnels.calls, replyKeys.Len())
+	}
+
+	// Private client RouterInfoLookup over an X25519 floodfill encrypts replies
+	// with Proposal 154 ECIES (GarlicReplyKeyRouterInfoLookup) and 10s grace.
+	privKey, err := ecdh.X25519().GenerateKey(cryptorand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pubKey [32]byte
+	copy(pubKey[:], privKey.PublicKey().Bytes())
+	reqSender.staticKeyLookup = func(h foundation.Hash) ([32]byte, bool) { return pubKey, h == target }
+	riPayload, err := netdb.BuildDatabaseLookup(foundation.Hash{9}, netdb.RouterInfoLookup, requestReplyRouteCapture{gateway: replyGateway, tunnel: 7}, []foundation.Hash{target})
+	if err != nil {
+		t.Fatal(err)
+	}
+	riMsg := foundation.I2NPMessage{Header: foundation.I2NPHeader{Type: foundation.I2NPDatabaseLookup, ID: 12, Expiration: now + 20_000}, Payload: riPayload}
+	if err := reqSender.Send(t.Context(), targetRef, riMsg); err != nil {
+		t.Fatalf("private RouterInfoLookup over X25519 floodfill: %v", err)
+	}
+	if tunnels.calls != 1 || replyKeys.Len() != 1 {
+		t.Fatalf("private RouterInfoLookup calls=%d replyKeys=%d, want 1 and 1", tunnels.calls, replyKeys.Len())
+	}
+	decoded, _, err := foundation.I2NPParse(tunnels.block.Data)
+	if err != nil || decoded.Header.Type != foundation.I2NPGarlic {
+		t.Fatalf("outer wrapper = %#v, %v", decoded.Header, err)
+	}
+	inner, err := dataplane.GarlicECIESOpenRouterMessage(make([]byte, len(decoded.Payload)), privKey.Bytes(), decoded.Payload[4:], now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsedRI, err := foundation.I2NPParseDatabaseLookup(inner.Payload)
+	if err != nil || !parsedRI.ReplyUsesECIES() || len(parsedRI.ReplyTags) != 8 {
+		t.Fatalf("private RouterInfoLookup inner = %#v, %v, want ReplyUsesECIES", parsedRI, err)
+	}
+	var tag [8]byte
+	copy(tag[:], parsedRI.ReplyTags)
+	// Key remains valid past nominal 20s envelope expiry due to 10s grace window.
+	key, ok := replyKeys.ConsumeGarlicReplyKey(tag, now+25_000)
+	if !ok || key.Kind != dataplane.GarlicReplyKeyRouterInfoLookup || key.Owner != owner || key.LookupKey != (foundation.Hash{9}) {
+		t.Fatalf("consumed RouterInfo reply key = (%+v, %t), want RouterInfoLookup for owner/key 9", key, ok)
+	}
 }
 
 func TestMuxLeaseSetSenderUsesOutboundTunnelAndSeedsBothRoutes(t *testing.T) {
@@ -866,7 +1018,7 @@ func TestMuxLeaseSetSenderUsesOutboundTunnelAndSeedsBothRoutes(t *testing.T) {
 	var seeded [][2]foundation.Hash
 	sender := muxLeaseSetSender{
 		sender: direct, tunnels: throughTunnel,
-		pairs: requestPairCapture{pair: tunnel.CircuitPair{OutboundID: 11, OutboundEndpoint: outboundEndpoint}},
+		pairs: requestPairCapture{pair: tunnel.CircuitPair{OutboundID: 11, OutboundEndpoint: outboundEndpoint, OutboundHopCount: 1}},
 		now:   func() uint64 { return 100 },
 		seedReplyRouterInfo: func(_ context.Context, endpoint, reply foundation.Hash) error {
 			seeded = append(seeded, [2]foundation.Hash{endpoint, reply})
@@ -899,7 +1051,7 @@ func TestMuxLeaseSetSenderUsesOutboundTunnelAndSeedsBothRoutes(t *testing.T) {
 func TestTunneledNetDBTargetsRequireSeedableRouterInfo(t *testing.T) {
 	const now = uint64(1_700_000_000_000)
 	direct := new(requestDirectCapture)
-	pairs := requestPairCapture{pair: tunnel.CircuitPair{OutboundID: 11, OutboundEndpoint: foundation.Hash{3}}}
+	pairs := requestPairCapture{pair: tunnel.CircuitPair{OutboundID: 11, OutboundEndpoint: foundation.Hash{3}, OutboundHopCount: 1}}
 	clock := func() uint64 { return now }
 	seed := func(context.Context, foundation.Hash, foundation.Hash) error { return nil }
 	lookup := muxRequestSender{sender: direct, pairs: pairs, now: clock, seedReplyRouterInfo: seed}
@@ -923,6 +1075,155 @@ func TestTunneledNetDBTargetsRequireSeedableRouterInfo(t *testing.T) {
 	if !lookup.Eligible(stale) || !publication.Eligible(stale) {
 		t.Fatal("direct bootstrap requires a seed even before tunnels exist")
 	}
+}
+
+func TestPrivateNetDBSendersDoNotDirectlyDialFloodfillsOrMultiHopOBEPs(t *testing.T) {
+	target := foundation.Hash{1}
+	replyGateway := foundation.Hash{2}
+	obep := foundation.Hash{3}
+	storePayload, err := foundation.NetworkDatabaseMarshalDatabaseStore(foundation.Hash{4}, foundation.I2NPStoreLeaseSet2, []byte{1}, 5, replyGateway, 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	storeMsg := foundation.I2NPMessage{Header: foundation.I2NPHeader{Type: foundation.I2NPDatabaseStore, ID: 9, Expiration: 1_000}, Payload: storePayload}
+
+	lookupPayload := make([]byte, 32+32+1+4+2)
+	copy(lookupPayload[:32], target[:])
+	copy(lookupPayload[32:64], replyGateway[:])
+	lookupPayload[64] = (uint8(netdb.LeaseSetLookup) << 2) | 1 // tunneled reply
+	binary.BigEndian.PutUint32(lookupPayload[65:69], 7)
+	lookupMsg := foundation.I2NPMessage{Header: foundation.I2NPHeader{Type: foundation.I2NPDatabaseLookup, ID: 10, Expiration: 1_000}, Payload: lookupPayload}
+
+	// 1. Missing tunnel pair fails closed BEFORE invoking seedReplyRouterInfo.
+	var seeded [][2]foundation.Hash
+	seed := func(_ context.Context, endpoint, reply foundation.Hash) error {
+		seeded = append(seeded, [2]foundation.Hash{endpoint, reply})
+		return nil
+	}
+	emptyPairs := requestPairCapture{missing: true}
+	privPub := muxLeaseSetSender{sender: new(requestDirectCapture), tunnels: new(requestTunnelCapture), pairs: emptyPairs, now: func() uint64 { return 100 }, seedReplyRouterInfo: seed, private: true}
+	privReq := muxRequestSender{sender: new(requestDirectCapture), tunnels: new(requestTunnelCapture), pairs: emptyPairs, now: func() uint64 { return 100 }, seedReplyRouterInfo: seed, private: true}
+	if err := privPub.Send(t.Context(), netdb.RouterRef{Hash: target}, storeMsg); !errors.Is(err, dataplane.TunnelErrCircuitNotFound) {
+		t.Fatalf("private LeaseSetSender without pair = %v, want TunnelErrCircuitNotFound", err)
+	}
+	if err := privReq.Send(t.Context(), netdb.RouterRef{Hash: target}, lookupMsg); !errors.Is(err, dataplane.TunnelErrCircuitNotFound) {
+		t.Fatalf("private RequestSender without pair = %v, want TunnelErrCircuitNotFound", err)
+	}
+	if len(seeded) != 0 {
+		t.Fatalf("private senders invoked seedReplyRouterInfo without a tunnel pair: %v", seeded)
+	}
+
+	// 2. Relayed 1-hop private client NEVER directly dials target floodfill;
+	// only the directly connected 1-hop OBEP may be seeded.
+	seeded = nil
+	oneHopPairs := requestPairCapture{pair: tunnel.CircuitPair{OutboundID: 11, OutboundEndpoint: obep, OutboundHopCount: 1}}
+	privPub.pairs, privReq.pairs = oneHopPairs, oneHopPairs
+	if err := privPub.Send(t.Context(), netdb.RouterRef{Hash: target}, storeMsg); err != nil {
+		t.Fatalf("1-hop private LeaseSetSender = %v", err)
+	}
+	if err := privReq.Send(t.Context(), netdb.RouterRef{Hash: target}, lookupMsg); err != nil {
+		t.Fatalf("1-hop private RequestSender = %v", err)
+	}
+	for _, call := range seeded {
+		if call[0] == target {
+			t.Fatalf("relayed private sender directly dialed target floodfill %x via seedReplyRouterInfo", target[:4])
+		}
+	}
+	if len(seeded) != 2 || seeded[0] != [2]foundation.Hash{obep, target} || seeded[1] != [2]foundation.Hash{obep, target} {
+		t.Fatalf("1-hop private seeds = %v, want only OBEP seeds", seeded)
+	}
+
+	// 3. Multi-hop (>= 2 hops) NEVER directly dials remote OBEP or target floodfill
+	// (for both private client senders and exploratory senders), and canSeedNetDBTarget
+	// does not reject stale floodfills when OBEP seeding is skipped.
+	seeded = nil
+	twoHopPairs := requestPairCapture{pair: tunnel.CircuitPair{OutboundID: 11, OutboundEndpoint: obep, OutboundHopCount: 2}}
+	privPub.pairs, privReq.pairs = twoHopPairs, twoHopPairs
+	if err := privPub.Send(t.Context(), netdb.RouterRef{Hash: target}, storeMsg); err != nil {
+		t.Fatalf("2-hop private LeaseSetSender = %v", err)
+	}
+	if err := privReq.Send(t.Context(), netdb.RouterRef{Hash: target}, lookupMsg); err != nil {
+		t.Fatalf("2-hop private RequestSender = %v", err)
+	}
+	explReq := muxRequestSender{sender: new(requestDirectCapture), tunnels: new(requestTunnelCapture), pairs: twoHopPairs, now: func() uint64 { return 100 }, seedReplyRouterInfo: seed}
+	if err := explReq.Send(t.Context(), netdb.RouterRef{Hash: target}, lookupMsg); err != nil {
+		t.Fatalf("2-hop exploratory RequestSender = %v", err)
+	}
+	if len(seeded) != 0 {
+		t.Fatalf("2-hop senders directly dialed peers via seedReplyRouterInfo: %v", seeded)
+	}
+	staleRef := netdb.RouterRef{Hash: target, Info: foundation.NetworkDatabaseRouterInfo{Published: 1}}
+	privPub.now = func() uint64 { return 1_700_000_000_000 }
+	if !privPub.Eligible(staleRef) {
+		t.Fatal("2-hop private LeaseSetSender rejected stale floodfill despite skipping OBEP seeding")
+	}
+
+	// 4. Private 0-hop client (OutboundEndpoint == Hash{}) may still seed target floodfill,
+	// and consecutive private sends consume exactly one Pair() call per Send (no stride-2 lock).
+	seeded = nil
+	zeroHopPairs := requestPairCapture{pair: tunnel.CircuitPair{OutboundID: 12}}
+	privPub.now = func() uint64 { return 100 }
+	privPub.pairs = zeroHopPairs
+	if err := privPub.Send(t.Context(), netdb.RouterRef{Hash: target}, storeMsg); err != nil {
+		t.Fatalf("0-hop private LeaseSetSender = %v", err)
+	}
+	if len(seeded) != 1 || seeded[0] != [2]foundation.Hash{target, replyGateway} {
+		t.Fatalf("0-hop private seeds = %v, want [[target replyGateway]]", seeded)
+	}
+
+	var pairCalls int
+	rotPairs := pairFuncSource(func(uint64) (tunnel.CircuitPair, bool) {
+		id := uint32(100 + pairCalls%2)
+		pairCalls++
+		return tunnel.CircuitPair{OutboundID: id, OutboundEndpoint: obep, OutboundHopCount: 2}, true
+	})
+	rotTunnels := &recordingOutboundIDs{}
+	rotPub := muxLeaseSetSender{sender: new(requestDirectCapture), tunnels: rotTunnels, pairs: rotPairs, now: func() uint64 { return 100 }, private: true}
+	for range 4 {
+		if err := rotPub.Send(t.Context(), netdb.RouterRef{Hash: target}, storeMsg); err != nil {
+			t.Fatalf("rotating private Send = %v", err)
+		}
+	}
+	if pairCalls != 4 {
+		t.Fatalf("private Send invoked Pair() %d times for 4 sends, want 4", pairCalls)
+	}
+	if len(rotTunnels.ids) != 4 || rotTunnels.ids[0] != 100 || rotTunnels.ids[1] != 101 || rotTunnels.ids[2] != 100 || rotTunnels.ids[3] != 101 {
+		t.Fatalf("2-outbound rotation IDs = %v, want [100 101 100 101]", rotTunnels.ids)
+	}
+
+	// 5. Public I2P (netId=2 / NetworkProfilePublic) disables seedRouterInfo completely.
+	pubCfg := daemonTestConfig(t)
+	pubCfg.Network.ID = 2
+	pubCfg.Network.Profile = state.ConfigurationNetworkProfilePublic
+	pubCfg.Tunnel.Enabled = true
+	pubCtrl, err := NewController(pubCfg, ControllerOptions{SocketRuntime: new(recordingSockets)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = pubCtrl.Close() }()
+	pubCtrl.destinationMu.Lock()
+	factory := pubCtrl.destinationFactory
+	hasSeed := factory != nil && factory.seedRouterInfo != nil
+	pubCtrl.destinationMu.Unlock()
+	if factory == nil {
+		t.Fatal("public I2P controller did not initialize destinationFactory")
+	}
+	if hasSeed {
+		t.Fatal("public I2P controller enabled direct seedRouterInfo")
+	}
+}
+
+type pairFuncSource func(uint64) (tunnel.CircuitPair, bool)
+
+func (f pairFuncSource) Pair(now uint64) (tunnel.CircuitPair, bool) { return f(now) }
+
+type recordingOutboundIDs struct {
+	ids []uint32
+}
+
+func (r *recordingOutboundIDs) SendBlock(_ context.Context, id uint32, _ dataplane.TunnelBlock) error {
+	r.ids = append(r.ids, id)
+	return nil
 }
 
 func TestProxyRequiresTunnelAndPersistsDefaultDestination(t *testing.T) {

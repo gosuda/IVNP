@@ -36,7 +36,7 @@ func TestEncryptedLeaseSetRedDSAAdmission(t *testing.T) {
 	if err := database.HandleDatabaseStore(store, false, 1); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := database.EncryptedLeaseSet(set.Hash()); !ok {
+	if _, _, ok := database.StoredPublishedLeaseSet(set.Hash(), 1); !ok {
 		t.Fatal("encrypted LeaseSet was not retained")
 	}
 }

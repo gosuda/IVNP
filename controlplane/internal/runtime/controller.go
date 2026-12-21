@@ -54,6 +54,7 @@ var (
 	ErrLocalRouterInfoUnpublished  = errors.New("controlplane: local router info not yet published")
 	ErrInvalidAdvertisedAddr       = errors.New("controlplane: invalid advertised transport address")
 	errRouterSigningKeyUnavailable = errors.New("daemon: router signing key unavailable")
+	errNetDBTargetUnsupportedKey   = errors.New("daemon: netdb target lacks X25519 key for relayed Noise-N wrapping")
 )
 
 const (
@@ -175,6 +176,33 @@ func daemonReplyKeyCapacity(buildPending, maxDestinations int) int {
 		return maxInt
 	}
 	return managerCount * perManager
+}
+
+const (
+	daemonLookupReplyKeysPerSlot    = 5
+	daemonLookupReplyKeyGraceMillis = uint64(10_000)
+)
+
+func daemonLookupReplyKeyPerOwnerCapacity(lookupCapacity int) int {
+	maxInt := int(^uint(0) >> 1)
+	perOwner := max(1, lookupCapacity)
+	if perOwner > maxInt/daemonLookupReplyKeysPerSlot {
+		return maxInt
+	}
+	return perOwner * daemonLookupReplyKeysPerSlot
+}
+
+func daemonLookupReplyKeyCapacity(lookupCapacity, maxDestinations int) int {
+	maxInt := int(^uint(0) >> 1)
+	if maxDestinations >= maxInt {
+		return maxInt
+	}
+	managerCount := max(1, maxDestinations+1)
+	perOwner := daemonLookupReplyKeyPerOwnerCapacity(lookupCapacity)
+	if managerCount > maxInt/perOwner {
+		return maxInt
+	}
+	return managerCount * perOwner
 }
 
 func daemonCreatorBudgetCapacity(buildPending, maxDestinations int) int {
@@ -319,6 +347,8 @@ type destinationRuntime struct {
 	health    *tunnel.Health
 	requests  *netdb.RequestManager
 	publisher *destinationPublisher
+	database  *netdb.Database
+	replyKeys *dataplane.GarlicReplyKeyRegistry
 	// +checklocks:maintenanceMu
 	tunnels     *dataplane.TunnelRuntime
 	sender      *router.StreamingTunnelSender
@@ -417,6 +447,12 @@ func (r *destinationRuntime) release() {
 		}
 		if r.tunnels != nil && r.local != nil {
 			r.tunnels.RemoveOwner(r.local.Hash())
+		}
+		if r.database != nil && r.local != nil {
+			r.database.RemovePrivateSubDB(r.local.Hash())
+		}
+		if r.replyKeys != nil && r.local != nil {
+			r.replyKeys.RemoveOwner(r.local.Hash())
 		}
 		if r.ratchet != nil {
 			r.ratchet.ReleaseSensitive()
@@ -989,6 +1025,7 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 		}
 	}
 	database := netdb.NewDatabaseForNetwork(bundle.Router.Hash, cfg.NetDB.BucketCapacity, cfg.Network.ID)
+	database.SetIsolateCrossLocalLeases(cfg.Network.IsPublicDefault() || cfg.Network.ID == 2)
 	if cfg.NetDB.DisableBucketSubnetQuota {
 		database.Routers().SetBucketSubnetQuota(0)
 	} else if cfg.NetDB.BucketSubnetQuota > 0 {
@@ -1480,9 +1517,14 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 		netdbExpiryWake       chan struct{}
 		d                     *Controller
 	)
-	statusMux = router.NewDeliveryStatusMux(routerPublisher)
+	statusMux = router.NewDeliveryStatusMux()
+	statusMux.RegisterScoped(router.DeliveryStatusScopeDirectOnly, foundation.Hash{}, routerPublisher)
 	newOK := false
-	seedRouterInfo, releaseRouterInfoSeeds := buildReplyRouterInfoSeeder(database, localInfo, mux, now)
+	var seedRouterInfo tunnel.RouterInfoSeeder
+	releaseRouterInfoSeeds := func() {}
+	if !cfg.Network.IsPublicDefault() && cfg.Network.ID != 2 {
+		seedRouterInfo, releaseRouterInfoSeeds = buildReplyRouterInfoSeeder(database, localInfo, mux, now)
+	}
 	defer func() {
 		if !keepBundle {
 			if maintainer != nil {
@@ -1523,6 +1565,9 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 			}
 			if buildManager != nil {
 				buildManager.ReleaseSensitive()
+			}
+			if replyKeys != nil {
+				replyKeys.ReleaseSensitive()
 			}
 			releaseRouterInfoSeeds()
 		}
@@ -1574,7 +1619,11 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 		for _, peer := range bootstrapPeers {
 			responders.Seed(peer)
 		}
-		replyKeys = dataplane.GarlicNewReplyKeyRegistry(daemonReplyKeyCapacity(cfg.Tunnel.BuildPendingCapacity, cfg.State.MaxDestinations))
+		replyKeys = dataplane.GarlicNewReplyKeyRegistryWithQuotas(
+			daemonReplyKeyCapacity(cfg.Tunnel.BuildPendingCapacity, cfg.State.MaxDestinations),
+			daemonLookupReplyKeyCapacity(cfg.NetDB.LookupCapacity, cfg.State.MaxDestinations),
+			daemonLookupReplyKeyPerOwnerCapacity(cfg.NetDB.LookupCapacity),
+		)
 		replySender, replyErr := router.NewBuildReplySender(router.BuildReplySenderConfig{Sender: mux, Service: service, LocalRouter: bundle.Router.Hash, Now: now, NextID: randomMessageID, Logger: logger})
 		if replyErr != nil {
 			return nil, replyErr
@@ -1594,8 +1643,11 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 			Admission:           transitAdmission(cfg),
 			MaxParticipating:    cfg.Router.MaxTransitTunnels,
 			DropRejectedTransit: !cfg.Router.Transit,
-			LocalDelivery:       func(message foundation.I2NPMessage) error { return service.HandleI2NP(message, now(), false) },
-			Now:                 now, MaxPending: cfg.Tunnel.BuildPendingCapacity, Profiles: profiles, Logger: logger, Metrics: registry,
+			LocalDelivery: func(message foundation.I2NPMessage) error {
+				return service.HandleExploratoryInboundI2NP(message, now(), false)
+			},
+			TransitLocalDelivery: func(message foundation.I2NPMessage) error { return service.HandleTransitI2NP(message, now(), false) },
+			Now:                  now, MaxPending: cfg.Tunnel.BuildPendingCapacity, Profiles: profiles, Logger: logger, Metrics: registry,
 			CreatorBudget: creatorBudget, Stats: tunnel.NewBuildStatistics(),
 			OnBuildEvent: func() {
 				if d != nil {
@@ -1658,6 +1710,7 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 		replyRoute := daemonReplyRoute{local: bundle.Router.Hash, maintainer: maintainer, now: now}
 		requests, err = netdb.NewRequestManager(database, muxRequestSender{
 			sender: mux, tunnels: tunnels, pairs: maintainer, now: now, replyKeys: replyKeys,
+			staticKeyLookup:     tunnel.NewNetDBBuildStaticKeyLookup(database.Routers()),
 			seedReplyRouterInfo: seedRouterInfo,
 		}, replyRoute, netdb.RequestManagerConfig{
 			Capacity: cfg.NetDB.LookupCapacity, MaxCandidates: daemonNetDBLookupCandidates, MaxWaiters: 64,
@@ -1685,7 +1738,9 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 		if err != nil {
 			return nil, err
 		}
-		statusMux = router.NewDeliveryStatusMux(routerPublisher, health)
+		statusMux = router.NewDeliveryStatusMux()
+		statusMux.RegisterScoped(router.DeliveryStatusScopeDirectOnly, foundation.Hash{}, routerPublisher)
+		statusMux.RegisterScoped(router.DeliveryStatusScopeExploratory, foundation.Hash{}, health)
 		buildReplies = new(destinationBuildReplyRegistry)
 		requestHandlers = new(destinationRequestRegistry)
 		requestHandlers.register(requests)
@@ -2448,6 +2503,9 @@ func (d *Controller) observabilityLoop() {
 		case <-ticker.C:
 			d.refreshObservability()
 			now := uint64(d.clock.Now().UnixMilli())
+			if d.replyKeys != nil {
+				d.replyKeys.Expire(now)
+			}
 			for _, runtime := range d.clientRuntimeSnapshot() {
 				if runtime.active() && runtime.requests != nil {
 					runtime.requests.Expire(now)
@@ -3030,7 +3088,7 @@ func (d *Controller) expectedMaintenanceError(err error) bool {
 		}
 	}
 	switch {
-	case err == nil, errors.Is(err, tunnel.ErrBuildPending), errors.Is(err, tunnel.ErrPairedMaintenanceClosed), errors.Is(err, netdb.ErrRequestManagerClosed), errors.Is(err, netdb.ErrRequestExpired), errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded), errors.Is(err, net.ErrClosed):
+	case err == nil, errors.Is(err, tunnel.ErrBuildPending), errors.Is(err, tunnel.ErrPairedMaintenanceClosed), errors.Is(err, netdb.ErrRequestManagerClosed), errors.Is(err, netdb.ErrRequestExpired), errors.Is(err, netdb.ErrInvalidReplyRoute), errors.Is(err, errNetDBTargetUnsupportedKey), errors.Is(err, dataplane.GarlicErrReplyKeyRegistryFull), errors.Is(err, dataplane.TunnelErrCircuitNotFound), errors.Is(err, dataplane.TunnelErrCircuitExpired), errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded), errors.Is(err, net.ErrClosed):
 		return true
 	case errors.Is(err, tunnel.ErrNoEligiblePeers):
 		d.logger.Debug("tunnel bootstrap waiting for eligible peers", "error", err)
@@ -3237,6 +3295,9 @@ func (d *Controller) teardown() error {
 		}
 		if d.buildManager != nil {
 			d.buildManager.ReleaseSensitive()
+		}
+		if d.replyKeys != nil {
+			d.replyKeys.ReleaseSensitive()
 		}
 		if d.explorer != nil {
 			d.explorer.Close()
@@ -3739,8 +3800,9 @@ func (d *Controller) ExportLocalRouterInfo() ([]byte, error) {
 	return append([]byte(nil), raw...), nil
 }
 
-// StoredLeaseSet2 returns a stored LeaseSet2 record from this context's NetDB
-// if present.
+// StoredLeaseSet2 returns a locally owned or default-SubDB LeaseSet2 record
+// from this context's NetDB if present (never floodfill-published or
+// per-destination client SubDB entries).
 func (d *Controller) StoredLeaseSet2(hash foundation.Hash) (foundation.NetworkDatabaseLeaseSet2, bool) {
 	if d == nil {
 		return foundation.NetworkDatabaseLeaseSet2{}, false
@@ -4177,6 +4239,7 @@ type requestPairSource interface {
 }
 
 type muxRequestSender struct {
+	owner               foundation.Hash
 	sender              dataplane.TunnelSender
 	tunnels             requestTunnelSender
 	pairs               requestPairSource
@@ -4201,14 +4264,28 @@ func (s muxRequestSender) Send(ctx context.Context, peer netdb.RouterRef, messag
 	if s.private && !lookup.ReplyThroughTunnel() {
 		return dataplane.TunnelErrCircuitNotFound
 	}
-	if s.seedReplyRouterInfo != nil && lookup.ReplyThroughTunnel() {
+	pair, err := resolveNetDBPair(s.private, s.tunnels, s.pairs, s.now)
+	if err != nil {
+		return err
+	}
+	if s.seedReplyRouterInfo != nil && allowDirectNetDBTargetSeed(s.private, pair) && lookup.ReplyThroughTunnel() {
 		if err = s.seedReplyRouterInfo(ctx, peer.Hash, lookup.From); err != nil {
 			return err
 		}
 	}
 	var replyTag [8]byte
 	registered := false
-	if lookup.LookupType() == uint8(netdb.LeaseSetLookup) && lookup.ReplyThroughTunnel() && !lookup.ReplyEncrypted() && lookup.ExcludedCount() == 0 && s.replyKeys != nil {
+	replyKind, wantEncrypt := lookupReplyKeyKind(lookup, len(message.Payload), s.private, s.replyKeys)
+	if pair != nil && pair.OutboundEndpoint != (foundation.Hash{}) {
+		if s.staticKeyLookup != nil {
+			if _, ok := s.staticKeyLookup(peer.Hash); !ok {
+				return errNetDBTargetUnsupportedKey
+			}
+		} else if wantEncrypt || lookup.ReplyEncrypted() {
+			return errNetDBTargetUnsupportedKey
+		}
+	}
+	if wantEncrypt {
 		var replyKey dataplane.GarlicReplyKey
 		if _, err = cryptorand.Read(replyKey.Key[:]); err != nil {
 			return err
@@ -4217,8 +4294,15 @@ func (s muxRequestSender) Send(ctx context.Context, peer netdb.RouterRef, messag
 		if _, err = cryptorand.Read(replyKey.Tag[:]); err != nil {
 			return err
 		}
-		replyKey.ExpiresAt = message.Header.Expiration
-		if err = s.replyKeys.RegisterGarlicReplyKey(replyKey); err != nil {
+		replyKey.ExpiresAt = saturatingAddUint64(message.Header.Expiration, daemonLookupReplyKeyGraceMillis)
+		replyKey.Kind = replyKind
+		replyKey.Owner = s.owner
+		replyKey.LookupKey = lookup.Key
+		var nowMillis uint64
+		if s.now != nil {
+			nowMillis = s.now()
+		}
+		if err = s.replyKeys.RegisterGarlicReplyKeyAt(replyKey, nowMillis); err != nil {
 			return err
 		}
 		replyTag, registered = replyKey.Tag, true
@@ -4231,16 +4315,56 @@ func (s muxRequestSender) Send(ctx context.Context, peer netdb.RouterRef, messag
 		copy(payload[len(message.Payload)+33:], replyKey.Tag[:])
 		message.Payload = payload
 	}
-	err = sendNetDBThroughPair(ctx, peer, message, s.sender, !s.private, s.tunnels, s.pairs, s.now, s.staticKeyLookup, s.seedReplyRouterInfo)
+	err = sendNetDBWithResolvedPair(ctx, peer, message, s.sender, !s.private, s.tunnels, pair, s.now, s.staticKeyLookup, s.seedReplyRouterInfo)
 	if err != nil && registered {
 		s.replyKeys.RemoveGarlicReplyKey(replyTag)
 	}
 	return err
 }
 
+func lookupReplyKeyKind(lookup foundation.I2NPDatabaseLookupMessage, payloadLen int, private bool, replyKeys *dataplane.GarlicReplyKeyRegistry) (dataplane.GarlicReplyKeyKind, bool) {
+	if replyKeys == nil || !lookup.ReplyThroughTunnel() || lookup.ReplyEncrypted() {
+		return dataplane.GarlicReplyKeyUnspecified, false
+	}
+	const eciesReplyFieldLen = 32 + 1 + 8
+	if payloadLen+eciesReplyFieldLen > min(foundation.I2NPMaxDatabaseLookupPayload, foundation.I2NPI2PDMaxPayload) {
+		return dataplane.GarlicReplyKeyUnspecified, false
+	}
+	switch lookup.LookupType() {
+	case uint8(netdb.LeaseSetLookup):
+		return dataplane.GarlicReplyKeyLeaseSetLookup, true
+	case uint8(netdb.RouterInfoLookup):
+		if private {
+			return dataplane.GarlicReplyKeyRouterInfoLookup, true
+		}
+	}
+	return dataplane.GarlicReplyKeyUnspecified, false
+}
+
+func requiresX25519StaticKey(pairs requestPairSource, now func() uint64) bool {
+	if pairs == nil || now == nil {
+		return false
+	}
+	var (
+		pair  tunnel.CircuitPair
+		ready bool
+	)
+	if peeker, ok := pairs.(requestPairPeeker); ok {
+		pair, ready = peeker.PeekPair(now())
+	} else {
+		pair, ready = pairs.Pair(now())
+	}
+	return ready && pair.OutboundEndpoint != (foundation.Hash{})
+}
+
 func (s muxRequestSender) Eligible(peer netdb.RouterRef) bool {
 	if s.seedReplyRouterInfo != nil && !canSeedNetDBTarget(peer, s.pairs, s.now) {
 		return false
+	}
+	if s.staticKeyLookup != nil && requiresX25519StaticKey(s.pairs, s.now) {
+		if _, ok := s.staticKeyLookup(peer.Hash); !ok {
+			return false
+		}
 	}
 	return transportPeerEligibility(s.sender)(peer.Hash)
 }
@@ -4262,6 +4386,7 @@ type muxLeaseSetSender struct {
 	now                 func() uint64
 	staticKeyLookup     tunnel.BuildStaticKeyLookup
 	seedReplyRouterInfo tunnel.RouterInfoSeeder
+	private             bool
 }
 
 func (s muxLeaseSetSender) Send(ctx context.Context, peer netdb.RouterRef, message foundation.I2NPMessage) error {
@@ -4269,19 +4394,39 @@ func (s muxLeaseSetSender) Send(ctx context.Context, peer netdb.RouterRef, messa
 	if err != nil {
 		return err
 	}
-	if s.seedReplyRouterInfo != nil && store.ReplyToken != 0 && store.ReplyTunnelID != 0 {
+	if s.private && store.ReplyToken != 0 && store.ReplyTunnelID == 0 {
+		return dataplane.TunnelErrCircuitNotFound
+	}
+	pair, err := resolveNetDBPair(s.private, s.tunnels, s.pairs, s.now)
+	if err != nil {
+		return err
+	}
+	if s.seedReplyRouterInfo != nil && allowDirectNetDBTargetSeed(s.private, pair) && store.ReplyToken != 0 && store.ReplyTunnelID != 0 {
 		if err = s.seedReplyRouterInfo(ctx, peer.Hash, store.ReplyGateway); err != nil {
 			return err
 		}
 	}
-	return sendNetDBThroughPair(ctx, peer, message, s.sender, true, s.tunnels, s.pairs, s.now, s.staticKeyLookup, s.seedReplyRouterInfo)
+	return sendNetDBWithResolvedPair(ctx, peer, message, s.sender, !s.private, s.tunnels, pair, s.now, s.staticKeyLookup, s.seedReplyRouterInfo)
 }
 func (s muxLeaseSetSender) Eligible(peer netdb.RouterRef) bool {
 	if s.seedReplyRouterInfo != nil && !canSeedNetDBTarget(peer, s.pairs, s.now) {
 		return false
 	}
+	if s.staticKeyLookup != nil && requiresX25519StaticKey(s.pairs, s.now) {
+		if _, ok := s.staticKeyLookup(peer.Hash); !ok {
+			return false
+		}
+	}
 	eligible := transportPeerEligibility(s.sender)
 	return eligible == nil || eligible(peer.Hash)
+}
+
+type requestPairPeeker interface {
+	PeekPair(uint64) (tunnel.CircuitPair, bool)
+}
+
+type replyPairSource interface {
+	ReplyPair(uint64) (tunnel.CircuitPair, bool)
 }
 
 func canSeedNetDBTarget(peer netdb.RouterRef, pairs requestPairSource, now func() uint64) bool {
@@ -4289,23 +4434,52 @@ func canSeedNetDBTarget(peer netdb.RouterRef, pairs requestPairSource, now func(
 		return true
 	}
 	current := now()
-	pair, ready := pairs.Pair(current)
-	if !ready || pair.OutboundEndpoint == (foundation.Hash{}) {
+	var (
+		pair  tunnel.CircuitPair
+		ready bool
+	)
+	if peeker, ok := pairs.(requestPairPeeker); ok {
+		pair, ready = peeker.PeekPair(current)
+	} else {
+		pair, ready = pairs.Pair(current)
+	}
+	if !ready || pair.OutboundEndpoint == (foundation.Hash{}) || pair.OutboundHopCount != 1 {
 		return true
 	}
 	// A seed rejected as stale must not consume a lookup's transport budget.
 	return netdb.RouterInfoFresh(peer.Info, current) == nil
 }
 
-func sendNetDBThroughPair(ctx context.Context, peer netdb.RouterRef, message foundation.I2NPMessage, sender dataplane.TunnelSender, allowDirectFallback bool, tunnels requestTunnelSender, pairs requestPairSource, now func() uint64, staticKeyLookup tunnel.BuildStaticKeyLookup, seedReplyRouterInfo tunnel.RouterInfoSeeder) error {
+func resolveNetDBPair(private bool, tunnels requestTunnelSender, pairs requestPairSource, now func() uint64) (*tunnel.CircuitPair, error) {
 	if tunnels == nil || pairs == nil || now == nil {
-		if !allowDirectFallback || sender == nil {
-			return dataplane.TunnelErrCircuitNotFound
+		if private {
+			return nil, dataplane.TunnelErrCircuitNotFound
 		}
-		return sender.Send(ctx, peer.Hash, message)
+		return nil, nil
 	}
 	pair, ok := pairs.Pair(now())
 	if !ok {
+		if private {
+			return nil, dataplane.TunnelErrCircuitNotFound
+		}
+		return nil, nil
+	}
+	return &pair, nil
+}
+
+func allowDirectNetDBTargetSeed(private bool, pair *tunnel.CircuitPair) bool {
+	if private {
+		// Never directly dial a remote floodfill from the hosting router when
+		// the client is using a relayed outbound tunnel.
+		return pair != nil && pair.OutboundEndpoint == (foundation.Hash{})
+	}
+	// On private networks, exploratory lookups may directly seed the target
+	// floodfill only on direct/0-hop/1-hop paths, never on multi-hop (>= 2).
+	return pair == nil || pair.OutboundEndpoint == (foundation.Hash{}) || pair.OutboundHopCount == 1
+}
+
+func sendNetDBWithResolvedPair(ctx context.Context, peer netdb.RouterRef, message foundation.I2NPMessage, sender dataplane.TunnelSender, allowDirectFallback bool, tunnels requestTunnelSender, pair *tunnel.CircuitPair, now func() uint64, staticKeyLookup tunnel.BuildStaticKeyLookup, seedReplyRouterInfo tunnel.RouterInfoSeeder) error {
+	if pair == nil || tunnels == nil || now == nil {
 		if !allowDirectFallback || sender == nil {
 			return dataplane.TunnelErrCircuitNotFound
 		}
@@ -4317,38 +4491,72 @@ func sendNetDBThroughPair(ctx context.Context, peer netdb.RouterRef, message fou
 				return err
 			}
 		}
-	} else if seedReplyRouterInfo != nil {
+	} else if seedReplyRouterInfo != nil && pair.OutboundHopCount == 1 {
+		// Direct OBEP seeding is permitted only on private-network 1-hop
+		// tunnels where the OBEP is already our directly connected first hop.
+		// Never directly dial a multi-hop OBEP (HopCount >= 2).
 		if err := seedReplyRouterInfo(ctx, pair.OutboundEndpoint, peer.Hash); err != nil {
 			return err
 		}
 	}
-	frameMessage := message
-	var staticKey [32]byte
-	found := false
-	if staticKeyLookup != nil {
-		staticKey, found = staticKeyLookup(peer.Hash)
-	}
-	if found {
-		encrypted := make([]byte, 32+7+3+10+message.EncodedLen()+16)
-		sealed, err := dataplane.GarlicECIESSealRouterMessage(encrypted, staticKey[:], message, now(), cryptorand.Reader)
-		if err != nil {
-			return err
-		}
-		garlicPayload := make([]byte, 4+len(sealed))
-		binary.BigEndian.PutUint32(garlicPayload[:4], uint32(len(sealed)))
-		copy(garlicPayload[4:], sealed)
-		frameMessage = foundation.I2NPMessage{
-			Header:  foundation.I2NPHeader{Type: foundation.I2NPGarlic, ID: randomNonZeroID(), Expiration: message.Header.Expiration},
-			Payload: garlicPayload,
-		}
+	frameMessage, err := wrapNetDBFrameForPair(peer.Hash, message, pair, now, staticKeyLookup)
+	if err != nil {
+		return err
 	}
 	frame := make([]byte, frameMessage.EncodedLen())
+	defer clear(frame)
 	if _, err := frameMessage.MarshalTo(frame); err != nil {
 		return err
 	}
 	return tunnels.SendBlock(ctx, pair.OutboundID, dataplane.TunnelBlock{
 		Delivery: dataplane.TunnelDeliveryRouter, Gateway: peer.Hash, Last: true, Data: frame,
 	})
+}
+
+func wrapNetDBFrameForPair(peer foundation.Hash, message foundation.I2NPMessage, pair *tunnel.CircuitPair, now func() uint64, staticKeyLookup tunnel.BuildStaticKeyLookup) (foundation.I2NPMessage, error) {
+	relayed := pair != nil && pair.OutboundEndpoint != (foundation.Hash{})
+	var (
+		staticKey [32]byte
+		found     bool
+	)
+	if staticKeyLookup != nil {
+		staticKey, found = staticKeyLookup(peer)
+	}
+	if !found {
+		if relayed && (staticKeyLookup != nil || hasEncryptedLookupReply(message)) {
+			return foundation.I2NPMessage{}, errNetDBTargetUnsupportedKey
+		}
+		return message, nil
+	}
+	encrypted := make([]byte, 32+7+3+10+message.EncodedLen()+16)
+	sealed, err := dataplane.GarlicECIESSealRouterMessage(encrypted, staticKey[:], message, now(), cryptorand.Reader)
+	if err != nil {
+		clear(encrypted)
+		return foundation.I2NPMessage{}, err
+	}
+	garlicPayload := make([]byte, 4+len(sealed))
+	binary.BigEndian.PutUint32(garlicPayload[:4], uint32(len(sealed)))
+	copy(garlicPayload[4:], sealed)
+	clear(encrypted)
+	return foundation.I2NPMessage{
+		Header:  foundation.I2NPHeader{Type: foundation.I2NPGarlic, ID: randomNonZeroID(), Expiration: message.Header.Expiration},
+		Payload: garlicPayload,
+	}, nil
+}
+
+func hasEncryptedLookupReply(message foundation.I2NPMessage) bool {
+	if message.Header.Type != foundation.I2NPDatabaseLookup {
+		return false
+	}
+	lookup, err := foundation.I2NPParseDatabaseLookup(message.Payload)
+	return err == nil && lookup.ReplyEncrypted()
+}
+
+func saturatingAddUint64(value, delta uint64) uint64 {
+	if ^uint64(0)-value < delta {
+		return ^uint64(0)
+	}
+	return value + delta
 }
 
 func transportPeerEligibility(sender dataplane.TunnelSender) func(foundation.Hash) bool {
@@ -4381,7 +4589,16 @@ type daemonReplyRoute struct {
 
 func (r daemonReplyRoute) DatabaseLookupReplyRoute() (foundation.Hash, uint32, bool) {
 	if r.maintainer != nil {
-		if pair, ok := r.maintainer.Pair(r.now()); ok {
+		var (
+			pair tunnel.CircuitPair
+			ok   bool
+		)
+		if source, hasReply := r.maintainer.(replyPairSource); hasReply {
+			pair, ok = source.ReplyPair(r.now())
+		} else {
+			pair, ok = r.maintainer.Pair(r.now())
+		}
+		if ok {
 			return pair.ReplyRouter, pair.InboundID, true
 		}
 	}

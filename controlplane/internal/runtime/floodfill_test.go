@@ -9,6 +9,7 @@ import (
 	"gosuda.org/ivnp/controlplane/internal/netdb"
 	"gosuda.org/ivnp/controlplane/internal/router"
 	"gosuda.org/ivnp/foundation"
+	"gosuda.org/ivnp/state"
 )
 
 type floodfillDirectReplyRoute struct{ gateway foundation.Hash }
@@ -95,7 +96,7 @@ func TestConfiguredFloodfillPropagatesStoreAndAnswersLookup(t *testing.T) {
 		}
 		synctest.Wait()
 		for i, target := range targets {
-			if _, found := target.database.LeaseSet2(key); !found {
+			if _, _, found := target.database.StoredPublishedLeaseSet(key, now); !found {
 				t.Fatalf("target %d did not receive propagated LeaseSet2 store", i)
 			}
 		}
@@ -115,8 +116,72 @@ func TestConfiguredFloodfillPropagatesStoreAndAnswersLookup(t *testing.T) {
 			t.Fatal(err)
 		}
 		synctest.Wait()
-		if _, found := client.database.LeaseSet2(key); !found {
+		if _, _, found := client.database.StoredPublishedLeaseSet(key, now); !found {
 			t.Fatal("client did not receive LeaseSet2 lookup reply")
 		}
 	})
+}
+
+func TestShouldPublishToLocalFloodfillPolicy(t *testing.T) {
+	directCfg := state.ConfigurationDefaultOperatingForProfile(state.ConfigurationNetworkProfileDirect)
+	directCfg.Network.ID = 91
+
+	directNet2 := state.ConfigurationDefaultOperatingForProfile(state.ConfigurationNetworkProfileDirect)
+	directNet2.Network.ID = 2
+
+	directLarge := state.ConfigurationDefaultOperatingForProfile(state.ConfigurationNetworkProfileDirect)
+	directLarge.Network.ID = 91
+	directLarge.NetDB.MinRouters = 4
+	directLarge.NetDB.LeaseSetFloodfillK = 3
+
+	dedicatedDefault := state.ConfigurationDefaultOperatingForProfile(state.ConfigurationNetworkProfileDedicated)
+	dedicatedDefault.Network.ID = 105
+
+	dedicatedTwoNode := state.ConfigurationDefaultOperatingForProfile(state.ConfigurationNetworkProfileDedicated)
+	dedicatedTwoNode.Network.ID = 105
+	dedicatedTwoNode.NetDB.MinRouters = 1
+	dedicatedTwoNode.NetDB.LeaseSetFloodfillK = 1
+
+	dedicatedNonFF := dedicatedTwoNode
+	dedicatedNonFF.Router.Floodfill = false
+
+	publicFF := state.ConfigurationDefaultOperatingForProfile(state.ConfigurationNetworkProfilePublic)
+	publicFF.Router.Floodfill = true
+	publicFF.NetDB.MinRouters = 1
+	publicFF.NetDB.LeaseSetFloodfillK = 1
+
+	publicCustomNetID := publicFF
+	publicCustomNetID.Network.ID = 99
+
+	zeroCfg := state.ConfigurationOperating{
+		Network: state.ConfigurationNetwork{ID: 99, Profile: state.ConfigurationNetworkProfileDedicated},
+		Router:  state.ConfigurationRouter{Floodfill: true},
+	}
+
+	cases := []struct {
+		name     string
+		cfg      *state.ConfigurationOperating
+		dialOnly bool
+		want     bool
+	}{
+		{name: "nil_config", cfg: nil, want: false},
+		{name: "zero_netdb_fail_closed", cfg: &zeroCfg, want: false},
+		{name: "public_net2_blocked", cfg: &publicFF, want: false},
+		{name: "public_profile_custom_netid_blocked", cfg: &publicCustomNetID, want: false},
+		{name: "direct_net2_blocked", cfg: &directNet2, want: false},
+		{name: "direct_private_default_allowed", cfg: &directCfg, want: true},
+		{name: "direct_private_dial_only_blocked", cfg: &directCfg, dialOnly: true, want: false},
+		{name: "direct_private_large_mesh_blocked", cfg: &directLarge, want: false},
+		{name: "dedicated_default_multinode_blocked", cfg: &dedicatedDefault, want: false},
+		{name: "dedicated_explicit_two_node_allowed", cfg: &dedicatedTwoNode, want: true},
+		{name: "dedicated_two_node_non_floodfill_blocked", cfg: &dedicatedNonFF, want: false},
+		{name: "dedicated_two_node_dial_only_blocked", cfg: &dedicatedTwoNode, dialOnly: true, want: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := shouldPublishToLocalFloodfill(tc.cfg, tc.dialOnly); got != tc.want {
+				t.Fatalf("shouldPublishToLocalFloodfill(%s, dialOnly=%t) = %t, want %t", tc.name, tc.dialOnly, got, tc.want)
+			}
+		})
+	}
 }

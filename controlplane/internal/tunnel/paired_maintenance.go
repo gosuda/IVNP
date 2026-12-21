@@ -140,18 +140,25 @@ func (m *PairedPoolMaintainer) ForceReplaceRelayed() int {
 // other builds meanwhile.
 func (m *PairedPoolMaintainer) Maintain(ctx context.Context) (int, error) {
 	m.lifecycleMu.RLock()
-	defer m.lifecycleMu.RUnlock()
 	if m.closed {
+		m.lifecycleMu.RUnlock()
 		return 0, ErrPairedMaintenanceClosed
 	}
-	return m.maintainActive(ctx, m.hooks)
+	var promotedIn bool
+	started, err := m.maintainActive(ctx, m.hooks, &promotedIn)
+	onPromoted := m.onInboundBackupPromoted
+	m.lifecycleMu.RUnlock()
+	if promotedIn && onPromoted != nil {
+		onPromoted()
+	}
+	return started, err
 }
 
 // +checklocksread:m.lifecycleMu
 // +checklocksexclude:m.maintenanceMu
 // +checklocksexclude:m.inboundSourceMu
 // +checklocksexclude:m.outboundSourceMu
-func (m *PairedPoolMaintainer) maintainActive(ctx context.Context, hooks []MaintenanceHook) (int, error) {
+func (m *PairedPoolMaintainer) maintainActive(ctx context.Context, hooks []MaintenanceHook, promotedIn *bool) (int, error) {
 	if !m.maintenanceMu.TryLock() {
 		return 0, nil
 	}
@@ -173,8 +180,8 @@ func (m *PairedPoolMaintainer) maintainActive(ctx context.Context, hooks []Maint
 	for _, hook := range hooks {
 		hook(now)
 	}
-	if promotedIn, _ := m.pool.PromoteFasterBackup(now, 25_000, 0.25, 0.05, 60_000); promotedIn && m.onInboundBackupPromoted != nil {
-		m.onInboundBackupPromoted()
+	if promoted, _ := m.pool.PromoteFasterBackup(now, 25_000, 0.25, 0.05, 60_000); promoted && promotedIn != nil {
+		*promotedIn = true
 	}
 	cutoff := saturatingDeadline(now, m.renewBefore)
 	outbound, haveOutbound := m.pool.Select(Outbound, now)
@@ -377,46 +384,111 @@ func (m *PairedPoolMaintainer) Close() error {
 	return nil
 }
 
+type pairSelectMode uint8
+
+const (
+	pairSelectAdvance pairSelectMode = iota
+	pairSelectPeek
+	pairSelectReply
+)
+
 // Pair reports the current usable outbound/inbound route for health probes and
-// NetDB reply selection. InboundID is the IBGW receive-tunnel ID; the local
-// creator circuit ID is not routable at the remote gateway.
+// NetDB sends, advancing pairIndex so consecutive sends rotate across all
+// outbound/inbound combinations. InboundID is the IBGW receive-tunnel ID; the
+// local creator circuit ID is not routable at the remote gateway.
 func (m *PairedPoolMaintainer) Pair(now uint64) (CircuitPair, bool) {
+	return m.PairMatching(now, nil)
+}
+
+// PairMatching is like Pair, filtering candidate outbound and inbound entries
+// with allow before selecting and advancing pairIndex.
+func (m *PairedPoolMaintainer) PairMatching(now uint64, allow func(Entry) bool) (CircuitPair, bool) {
+	if m == nil {
+		return CircuitPair{}, false
+	}
 	m.lifecycleMu.RLock()
 	defer m.lifecycleMu.RUnlock()
 	if m.closed {
 		return CircuitPair{}, false
 	}
-	return m.pairActive(now)
+	return m.pairActive(now, pairSelectAdvance, allow)
 }
 
-func (m *PairedPoolMaintainer) pairActive(now uint64) (CircuitPair, bool) {
-	outbounds := m.pool.SelectableOutbound(now)
-	inbounds := m.pool.PublishableInbound(now)
+// PeekPair reports the next usable outbound/inbound route without advancing
+// pairIndex, so eligibility checks do not perturb send round-robin rotation.
+func (m *PairedPoolMaintainer) PeekPair(now uint64) (CircuitPair, bool) {
+	return m.PeekPairMatching(now, nil)
+}
+
+// PeekPairMatching is like PeekPair, filtering candidate entries with allow.
+func (m *PairedPoolMaintainer) PeekPairMatching(now uint64, allow func(Entry) bool) (CircuitPair, bool) {
+	if m == nil {
+		return CircuitPair{}, false
+	}
+	m.lifecycleMu.RLock()
+	defer m.lifecycleMu.RUnlock()
+	if m.closed {
+		return CircuitPair{}, false
+	}
+	return m.pairActive(now, pairSelectPeek, allow)
+}
+
+// ReplyPair reports a usable outbound/inbound route for NetDB reply-path
+// selection, rotating inbound reply tunnels via replyIndex with lcm(M,N) phase
+// skew without advancing pairIndex so paired replyPath+Send calls cover all
+// M*N outbound/inbound combinations.
+func (m *PairedPoolMaintainer) ReplyPair(now uint64) (CircuitPair, bool) {
+	return m.ReplyPairMatching(now, nil)
+}
+
+// ReplyPairMatching is like ReplyPair, filtering candidate entries with allow
+// so a single uninstalled circuit cannot pin reply-route selection.
+func (m *PairedPoolMaintainer) ReplyPairMatching(now uint64, allow func(Entry) bool) (CircuitPair, bool) {
+	if m == nil {
+		return CircuitPair{}, false
+	}
+	m.lifecycleMu.RLock()
+	defer m.lifecycleMu.RUnlock()
+	if m.closed {
+		return CircuitPair{}, false
+	}
+	return m.pairActive(now, pairSelectReply, allow)
+}
+
+func (m *PairedPoolMaintainer) pairActive(now uint64, mode pairSelectMode, allow func(Entry) bool) (CircuitPair, bool) {
+	var outScratch, inScratch [16]Entry
+	outbounds := filterEligibleOutbounds(m.pool.SelectableOutbound(now), now, allow, &outScratch)
+	inbounds := filterEligibleInbounds(m.pool.PublishableInbound(now), now, allow, &inScratch)
 	if len(outbounds) == 0 || len(inbounds) == 0 {
 		return CircuitPair{}, false
 	}
-	idx := m.pairIndex.Add(1) - 1
-	var outbound, inbound Entry
-	haveOutbound, haveInbound := false, false
-	for attempt := range outbounds {
-		cand := outbounds[(idx+uint64(attempt))%uint64(len(outbounds))]
-		if cand.Expires > now {
-			outbound, haveOutbound = cand, true
-			break
-		}
+	outLen := uint64(len(outbounds))
+	inLen := uint64(len(inbounds))
+	cycle := lcmUint64(outLen, inLen)
+	var outIdx, inOffset uint64
+	switch mode {
+	case pairSelectAdvance:
+		idx := m.pairIndex.Add(1) - 1
+		outIdx = idx
+		inOffset = idx + idx/cycle
+	case pairSelectPeek:
+		idx := m.pairIndex.Load()
+		outIdx = idx
+		inOffset = idx + idx/cycle
+	case pairSelectReply:
+		outIdx = m.pairIndex.Load()
+		replyIdx := m.replyIndex.Add(1) - 1
+		inOffset = replyIdx + replyIdx/cycle
 	}
-	inOffset := idx + idx/uint64(len(outbounds))
-	for attempt := range inbounds {
-		cand := inbounds[(inOffset+uint64(attempt))%uint64(len(inbounds))]
-		if cand.Expires > now && cand.Gateway != (foundation.Hash{}) && cand.GatewayTunnelID != 0 {
-			inbound, haveInbound = cand, true
-			break
-		}
+	outbound := outbounds[outIdx%outLen]
+	inbound := inbounds[inOffset%inLen]
+	pair := CircuitPair{
+		OutboundID:       outbound.ID,
+		OutboundHopCount: outbound.HopCount,
+		InboundID:        inbound.GatewayTunnelID,
+		InboundLocalID:   inbound.ID,
+		ReplyRouter:      inbound.Gateway,
 	}
-	if !haveOutbound || !haveInbound {
-		return CircuitPair{}, false
-	}
-	pair := CircuitPair{OutboundID: outbound.ID, InboundID: inbound.GatewayTunnelID, InboundLocalID: inbound.ID, ReplyRouter: inbound.Gateway}
 	if outbound.HopCount != 0 {
 		pair.OutboundEndpoint = outbound.Hops[outbound.HopCount-1]
 	}
@@ -443,4 +515,75 @@ func (m *PairedPoolMaintainer) pairActive(now uint64) (CircuitPair, bool) {
 		}
 	}
 	return pair, true
+}
+
+func filterEligibleOutbounds(entries []Entry, now uint64, allow func(Entry) bool, scratch *[16]Entry) []Entry {
+	allValid := true
+	for _, cand := range entries {
+		if cand.Expires <= now || (allow != nil && !allow(cand)) {
+			allValid = false
+			break
+		}
+	}
+	if allValid {
+		return entries
+	}
+	var out []Entry
+	if len(entries) <= len(scratch) {
+		out = scratch[:0]
+	} else {
+		out = make([]Entry, 0, len(entries))
+	}
+	for _, cand := range entries {
+		if cand.Expires > now && (allow == nil || allow(cand)) {
+			out = append(out, cand)
+		}
+	}
+	return out
+}
+
+func isEligibleInbound(cand Entry, now uint64, allow func(Entry) bool) bool {
+	if cand.Expires <= now || cand.Gateway == (foundation.Hash{}) || cand.GatewayTunnelID == 0 {
+		return false
+	}
+	return allow == nil || allow(cand)
+}
+
+func filterEligibleInbounds(entries []Entry, now uint64, allow func(Entry) bool, scratch *[16]Entry) []Entry {
+	allValid := true
+	for _, cand := range entries {
+		if !isEligibleInbound(cand, now, allow) {
+			allValid = false
+			break
+		}
+	}
+	if allValid {
+		return entries
+	}
+	var out []Entry
+	if len(entries) <= len(scratch) {
+		out = scratch[:0]
+	} else {
+		out = make([]Entry, 0, len(entries))
+	}
+	for _, cand := range entries {
+		if isEligibleInbound(cand, now, allow) {
+			out = append(out, cand)
+		}
+	}
+	return out
+}
+
+func gcdUint64(a, b uint64) uint64 {
+	for b != 0 {
+		a, b = b, a%b
+	}
+	return a
+}
+
+func lcmUint64(a, b uint64) uint64 {
+	if a == 0 || b == 0 {
+		return 1
+	}
+	return (a / gcdUint64(a, b)) * b
 }

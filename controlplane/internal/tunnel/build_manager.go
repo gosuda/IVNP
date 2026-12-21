@@ -251,22 +251,23 @@ type BuildManager struct {
 	// +checklocks:lifecycleMu
 	staticPrivateKey *ecdh.PrivateKey
 	// +checklocks:lifecycleMu
-	staticKey       *cryptography.X25519PrivateKey
-	admit           BuildAdmission
-	bandwidth       BuildBandwidth
-	staticKeyLookup BuildStaticKeyLookup
-	localDelivery   func(foundation.I2NPMessage) error
-	now             func() uint64
-	profiles        *PeerProfiles
-	logger          *slog.Logger
-	metrics         *observability.Registry
-	onBuildEvent    func()
-	schedule        BuildScheduleFunc
-	deadlineFire    func()
-	retryFire       func()
-	creatorBudget   *CreatorBudget
-	stats           *BuildStatistics
-	cancel          context.CancelFunc
+	staticKey            *cryptography.X25519PrivateKey
+	admit                BuildAdmission
+	bandwidth            BuildBandwidth
+	staticKeyLookup      BuildStaticKeyLookup
+	localDelivery        func(foundation.I2NPMessage) error
+	transitLocalDelivery func(foundation.I2NPMessage) error
+	now                  func() uint64
+	profiles             *PeerProfiles
+	logger               *slog.Logger
+	metrics              *observability.Registry
+	onBuildEvent         func()
+	schedule             BuildScheduleFunc
+	deadlineFire         func()
+	retryFire            func()
+	creatorBudget        *CreatorBudget
+	stats                *BuildStatistics
+	cancel               context.CancelFunc
 	// +checklocks:mu
 	deadlineTimer *time.Timer
 	// +checklocks:mu
@@ -507,8 +508,13 @@ type BuildManagerConfig struct {
 	Bandwidth       BuildBandwidth
 	StaticKeyLookup BuildStaticKeyLookup
 	LocalDelivery   func(foundation.I2NPMessage) error
-	Now             func() uint64
-	Random          io.Reader
+	// TransitLocalDelivery receives I2NP frames delivered by participating OBEP
+	// circuits. Callers should tag these with Transit provenance so untrusted
+	// transit traffic cannot be classified as private client lookup replies.
+	// When nil, falls back to LocalDelivery.
+	TransitLocalDelivery func(foundation.I2NPMessage) error
+	Now                  func() uint64
+	Random               io.Reader
 	// Profiles receives terminal authenticated build observations. It is
 	// optional for compatibility-only runtimes without tunnel selection.
 	Profiles   *PeerProfiles
@@ -568,18 +574,23 @@ func NewBuildManager(config BuildManagerConfig) (*BuildManager, error) {
 			return nil, ErrBuildConfig
 		}
 	}
+	transitDelivery := config.TransitLocalDelivery
+	if transitDelivery == nil {
+		transitDelivery = config.LocalDelivery
+	}
 	lifecycle, cancel := context.WithCancel(context.Background())
 	manager := &BuildManager{
 		runtime: config.Runtime, pool: config.Pool, sender: config.Sender, replyKeys: config.ReplyKeys, replySender: config.ReplySender,
-		local:           config.LocalRouter,
-		admit:           config.Admission,
-		bandwidth:       config.Bandwidth,
-		staticKeyLookup: config.StaticKeyLookup,
-		localDelivery:   config.LocalDelivery,
-		now:             config.Now,
-		random:          &synchronizedReader{reader: config.Random},
-		profiles:        config.Profiles,
-		maxPending:      config.MaxPending, pending: make(map[uint32]*pendingOutboundBuild),
+		local:                config.LocalRouter,
+		admit:                config.Admission,
+		bandwidth:            config.Bandwidth,
+		staticKeyLookup:      config.StaticKeyLookup,
+		localDelivery:        config.LocalDelivery,
+		transitLocalDelivery: transitDelivery,
+		now:                  config.Now,
+		random:               &synchronizedReader{reader: config.Random},
+		profiles:             config.Profiles,
+		maxPending:           config.MaxPending, pending: make(map[uint32]*pendingOutboundBuild),
 		pendingInbound: make(map[uint32]*pendingInboundBuild), pendingVariable: make(map[uint32]*pendingVariableBuild), recent: make(map[uint32]recentCreatorBuild),
 		transit: make(map[uint32]uint64), transitRecords: make(map[[32]byte]transitReplayRecord), staticPrivateKey: staticPrivateKey, staticKey: staticKey,
 		logger: config.Logger, metrics: config.Metrics, onBuildEvent: config.OnBuildEvent, schedule: config.Schedule,
@@ -996,6 +1007,7 @@ func (m *BuildManager) StartOutbound(ctx context.Context, build OutboundBuild) (
 
 	replyID := messageIDs[len(messageIDs)-1]
 	endpointKeys := pending.keys[hopCount-1]
+	defer clearBuildKey(&endpointKeys)
 	if !endpointKeys.HasGarlicKeys {
 		return 0, ErrBuildConfig
 	}
@@ -1020,10 +1032,27 @@ func (m *BuildManager) StartOutbound(ctx context.Context, build OutboundBuild) (
 	installedInMap = true
 	transferred = true
 	m.mu.Unlock()
+	var replyOwner foundation.Hash
+	if m.pool != nil {
+		replyOwner = m.pool.Owner()
+	}
 	replyKeyExpiresAt := saturatingDeadline(now, 2*buildMessageLifetime)
-	if err = m.replyKeys.RegisterGarlicReplyKey(dataplane.GarlicReplyKey{
-		Key: endpointKeys.GarlicKey, Tag: endpointKeys.GarlicTag, ExpiresAt: replyKeyExpiresAt,
-	}); err != nil {
+	replyKey := dataplane.GarlicReplyKey{
+		Key:       endpointKeys.GarlicKey,
+		Tag:       endpointKeys.GarlicTag,
+		ExpiresAt: replyKeyExpiresAt,
+		Kind:      dataplane.GarlicReplyKeyTunnelBuild,
+		Owner:     replyOwner,
+	}
+	if regAt, ok := m.replyKeys.(interface {
+		RegisterGarlicReplyKeyAt(dataplane.GarlicReplyKey, uint64) error
+	}); ok {
+		err = regAt.RegisterGarlicReplyKeyAt(replyKey, now)
+	} else {
+		err = m.replyKeys.RegisterGarlicReplyKey(replyKey)
+	}
+	clear(replyKey.Key[:])
+	if err != nil {
 		m.removePending(replyID)
 		return 0, err
 	}
@@ -1781,7 +1810,7 @@ func (m *BuildManager) validTransitRequest(request ShortBuildRequest, keys Short
 	if !validShortBuildOptions(request.Bandwidth, request.Gateway) {
 		return false
 	}
-	return !request.Endpoint || m.replySender != nil && m.localDelivery != nil && keys.HasGarlicKeys
+	return !request.Endpoint || m.replySender != nil && m.transitLocalDelivery != nil && keys.HasGarlicKeys
 }
 
 func (m *BuildManager) installTransitCircuit(request ShortBuildRequest, keys ShortBuildKeys, now uint64) (dataplane.TunnelCircuitToken, error) {
@@ -1807,7 +1836,7 @@ func (m *BuildManager) installTransitCircuit(request ShortBuildRequest, keys Sho
 	if request.Endpoint {
 		// OBEP terminates the outbound tunnel and delivers decrypted blocks.
 		circuit.Endpoint = dataplane.TunnelNewEndpoint(256, 0)
-		circuit.Local = m.localDelivery
+		circuit.Local = m.transitLocalDelivery
 	} else {
 		// Intermediate hops peel one layer and forward.
 		circuit.Forward = &dataplane.TunnelForward{Peer: request.NextRouter, TunnelID: request.NextTunnelID}

@@ -117,7 +117,7 @@ func TestDatabaseLeaseSetVersionConsistencyAcrossLS1AndLS2(t *testing.T) {
 			t.Fatalf("store newer LS2 after LS1: %v", err)
 		}
 
-		storedType, storedWire, ok := db.StoredLeaseSet(fx.dest.Hash())
+		storedType, storedWire, ok := db.StoredPublishedLeaseSet(fx.dest.Hash(), now2)
 		if !ok || storedType != foundation.I2NPStoreLeaseSet2 {
 			t.Fatalf("newer LS2 (end=%d) silently dropped after older LS1 (end=%d): ok=%t type=%v", ls2End, ls1End, ok, storedType)
 		}
@@ -133,7 +133,7 @@ func TestDatabaseLeaseSetVersionConsistencyAcrossLS1AndLS2(t *testing.T) {
 		}, false, now2+1000); err != nil {
 			t.Fatalf("re-store stale LS1: %v", err)
 		}
-		typeAfter, storedAfter, ok := db.StoredLeaseSet(fx.dest.Hash())
+		typeAfter, storedAfter, ok := db.StoredPublishedLeaseSet(fx.dest.Hash(), now2+1000)
 		if !ok || typeAfter != foundation.I2NPStoreLeaseSet2 || !bytes.Equal(storedAfter, ls2Wire) {
 			t.Fatalf("stale LS1 downgraded active LS2: ok=%t type=%v", ok, typeAfter)
 		}

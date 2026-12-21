@@ -437,7 +437,7 @@ func (e *clientDestinationEndpoint) waitForRequestPair(ctx context.Context) (*da
 		if runtime.pool.Owner() != session.Hash() {
 			return nil, dataplane.RouterErrGarlicDestination
 		}
-		if _, ok := runtime.requestPath.Pair(runtime.now()); ok {
+		if _, ok := runtime.requestPath.PeekPair(runtime.now()); ok {
 			if runtime.publisher == nil || runtime.publisher.HasLocalLeaseSet() || runtime.publisher.Confirmed() {
 				return session, nil
 			}

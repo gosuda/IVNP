@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 
 	"gosuda.org/ivnp/foundation"
 )
@@ -31,6 +32,11 @@ type ConfirmedPublisher interface {
 
 type publicationTokenOwner func(foundation.I2NPDeliveryStatusMessage) bool
 
+type publicationTokenEntry struct {
+	publisher *confirmedPublication
+	confirm   publicationTokenOwner
+}
+
 type recentPublicationToken struct {
 	retiredAt uint64
 	token     uint32
@@ -48,7 +54,7 @@ type PublicationTokenRegistry struct {
 	now    func() uint64
 	random func() uint32
 	// +checklocks:mu
-	active map[uint32]publicationTokenOwner
+	active map[uint32]publicationTokenEntry
 	// +checklocks:mu
 	recent map[uint32]uint64
 	// +checklocks:mu
@@ -71,10 +77,14 @@ func NewPublicationTokenRegistry(now func() uint64, random func() uint32) *Publi
 		random = func() uint32 { return 1 }
 	}
 
-	return &PublicationTokenRegistry{now: now, random: random, active: make(map[uint32]publicationTokenOwner), recent: make(map[uint32]uint64)}
+	return &PublicationTokenRegistry{now: now, random: random, active: make(map[uint32]publicationTokenEntry), recent: make(map[uint32]uint64)}
 }
 
 func (r *PublicationTokenRegistry) allocate(owner func(uint32) publicationTokenOwner) (uint32, error) {
+	return r.allocateFor(nil, owner)
+}
+
+func (r *PublicationTokenRegistry) allocateFor(publisher *confirmedPublication, owner func(uint32) publicationTokenOwner) (uint32, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.closed {
@@ -90,7 +100,7 @@ func (r *PublicationTokenRegistry) allocate(owner func(uint32) publicationTokenO
 		if _, exists := r.recent[token]; exists {
 			continue
 		}
-		r.active[token] = owner(token)
+		r.active[token] = publicationTokenEntry{publisher: publisher, confirm: owner(token)}
 		return token, nil
 	}
 	return 0, ErrPublicationTokenExhausted
@@ -132,13 +142,26 @@ func (r *PublicationTokenRegistry) retire(token uint32) {
 }
 
 func (r *PublicationTokenRegistry) HandleDeliveryStatus(status foundation.I2NPDeliveryStatusMessage) bool {
+	return r.handleFor(nil, status)
+}
+
+// handleFor claims status only when the token belongs to publisher (or any
+// owner when publisher is nil), preventing one publisher registered in a shared
+// PublicationTokenRegistry from confirming or retiring another domain's token.
+func (r *PublicationTokenRegistry) handleFor(publisher *confirmedPublication, status foundation.I2NPDeliveryStatusMessage) bool {
 	if status.MessageID == 0 || status.MessageID&(uint32(1)<<31) != 0 {
 		return false
 	}
 	r.mu.Lock()
-	owner := r.active[status.MessageID]
+	entry, exists := r.active[status.MessageID]
 	r.mu.Unlock()
-	if owner == nil || !owner(status) {
+	if !exists || entry.confirm == nil {
+		return false
+	}
+	if publisher != nil && entry.publisher != publisher {
+		return false
+	}
+	if !entry.confirm(status) {
 		return false
 	}
 	r.retire(status.MessageID)
@@ -163,7 +186,8 @@ type publicationAttempt struct {
 
 // confirmedPublication coordinates K-way floodfill DatabaseStore delivery.
 // Lock hierarchy: LeaseSetPublisher.mu -> confirmedPublication.mu ->
-// {PublicationTokenRegistry.mu, Table.mu}.
+// PublicationTokenRegistry.mu. Target snapshotting (which may inspect Table.mu
+// or sender eligibility) runs outside confirmedPublication.mu.
 type confirmedPublication struct {
 	database  *Database
 	sender    LeaseSetPublishSender
@@ -188,9 +212,8 @@ type confirmedPublication struct {
 	// +checklocks:mu
 	confirmedTargets map[foundation.Hash]struct{}
 	// +checklocks:mu
-	confirmed int
-	// +checklocks:mu
-	everConfirmed bool
+	confirmed     int
+	everConfirmed atomic.Bool
 	// +checklocks:mu
 	nextRetry uint64
 	// dispatched counts stores handed to the sender from the current target
@@ -288,10 +311,25 @@ func (p *confirmedPublication) maintain(ctx context.Context, force bool) (int, e
 		p.nextTarget = 0
 		p.dispatched = 0
 	}
+	var (
+		needSnapshot  bool
+		snapshotGen   uint64
+		confirmedCopy map[foundation.Hash]struct{}
+	)
 	if p.targets == nil {
-		p.targets = p.snapshotTargets()
+		needSnapshot = true
+		snapshotGen = p.generation
+		if len(p.confirmedTargets) > 0 {
+			confirmedCopy = make(map[foundation.Hash]struct{}, len(p.confirmedTargets))
+			for hash := range p.confirmedTargets {
+				confirmedCopy[hash] = struct{}{}
+			}
+		}
 	}
 	p.mu.Unlock()
+	if needSnapshot {
+		p.installSnapshotTargets(snapshotGen, confirmedCopy)
+	}
 
 	type publicationSend struct {
 		token      uint32
@@ -331,30 +369,27 @@ func (p *confirmedPublication) maintain(ctx context.Context, force bool) (int, e
 			data := p.data
 			p.mu.Unlock()
 
-			token, err := p.registry.allocate(func(token uint32) publicationTokenOwner {
+			gateway, tunnelID, ok := p.replyPath()
+			if !ok {
+				if first == nil {
+					first = ErrInvalidReplyRoute
+				}
+				p.restoreUnattemptedTarget(generation, target.Hash)
+				stop = true
+				break
+			}
+			token, err := p.registry.allocateFor(p, func(token uint32) publicationTokenOwner {
 				return func(foundation.I2NPDeliveryStatusMessage) bool {
 					return p.confirm(token, generation)
 				}
 			})
 			if err != nil {
 				if first == nil {
-					first =
-						err
+					first = err
 				}
-
+				p.restoreUnattemptedTarget(generation, target.Hash)
 				stop = true
 				break
-			}
-			gateway, tunnelID, ok := p.replyPath()
-			if !ok {
-				p.registry.retire(token)
-				if first ==
-					nil {
-					first = ErrInvalidReplyRoute
-
-				}
-
-				continue
 			}
 			payload, err := foundation.NetworkDatabaseMarshalDatabaseStore(p.key, p.typeID, data, token, gateway, tunnelID)
 			if err != nil {
@@ -433,11 +468,50 @@ func (p *confirmedPublication) armBackoffLocked(now uint64) {
 	p.nextRetry = saturatingAdd(now, retryDelay)
 }
 
-// +checklocks:p.mu
-func (p *confirmedPublication) snapshotTargets() []RouterRef {
+func (p *confirmedPublication) restoreUnattemptedTarget(generation uint64, target foundation.Hash) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.generation != generation {
+		return
+	}
+	if p.dispatched == 0 && len(p.attempts) == 0 {
+		p.targets = nil
+		p.nextTarget = 0
+		return
+	}
+	if p.nextTarget > 0 && p.nextTarget <= len(p.targets) && p.targets[p.nextTarget-1].Hash == target {
+		p.nextTarget--
+	}
+}
+
+func (p *confirmedPublication) installSnapshotTargets(snapshotGen uint64, confirmedCopy map[foundation.Hash]struct{}) {
+	targets := p.snapshotTargets(confirmedCopy)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.generation != snapshotGen || p.targets != nil {
+		return
+	}
+	if len(p.confirmedTargets) > len(confirmedCopy) {
+		targets = filterUnconfirmedTargets(targets, p.confirmedTargets)
+	}
+	p.targets = targets
+}
+
+func filterUnconfirmedTargets(targets []RouterRef, confirmed map[foundation.Hash]struct{}) []RouterRef {
+	filtered := targets[:0]
+	for _, target := range targets {
+		if _, ok := confirmed[target.Hash]; !ok {
+			filtered = append(filtered, target)
+		}
+	}
+	clear(targets[len(filtered):])
+	return filtered
+}
+
+func (p *confirmedPublication) snapshotTargets(confirmed map[foundation.Hash]struct{}) []RouterRef {
 	targets := make([]RouterRef, 0, publicationTargetSnapshot+len(p.preferred))
 	for _, hash := range p.preferred {
-		if _, confirmed := p.confirmedTargets[hash]; confirmed {
+		if _, ok := confirmed[hash]; ok {
 			continue
 		}
 		ref, ok := p.database.Routers().Get(hash)
@@ -447,7 +521,7 @@ func (p *confirmedPublication) snapshotTargets() []RouterRef {
 		targets = append(targets, ref)
 	}
 	for _, candidate := range p.database.eligibleFloodTargets(make([]RouterRef, publicationTargetSnapshot), p.key, p.now(), p.sender) {
-		if _, confirmed := p.confirmedTargets[candidate.Hash]; confirmed {
+		if _, ok := confirmed[candidate.Hash]; ok {
 			continue
 		}
 		duplicate := false
@@ -483,7 +557,7 @@ func (p *confirmedPublication) confirm(token uint32, generation uint64) bool {
 	if _, alreadyConfirmed := p.confirmedTargets[attempt.target.Hash]; !alreadyConfirmed {
 		p.confirmedTargets[attempt.target.Hash] = struct{}{}
 		p.confirmed++
-		p.everConfirmed = true
+		p.everConfirmed.Store(true)
 	}
 	onConfirmed := p.onConfirmed
 	p.mu.Unlock()
@@ -520,7 +594,10 @@ func (p *confirmedPublication) messageID() uint32 {
 	return 1
 }
 func (p *confirmedPublication) handle(status foundation.I2NPDeliveryStatusMessage) bool {
-	return p.registry.HandleDeliveryStatus(status)
+	if p == nil {
+		return false
+	}
+	return p.registry.handleFor(p, status)
 }
 
 func (p *confirmedPublication) confirmationCount() int {
@@ -536,16 +613,12 @@ func (p *confirmedPublication) wasEverConfirmed() bool {
 	if p == nil {
 		return false
 	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.everConfirmed
+	return p.everConfirmed.Load()
 }
 
 func (p *confirmedPublication) setEverConfirmed(v bool) {
 	if p == nil || !v {
 		return
 	}
-	p.mu.Lock()
-	p.everConfirmed = true
-	p.mu.Unlock()
+	p.everConfirmed.Store(true)
 }

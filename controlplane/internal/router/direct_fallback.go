@@ -312,7 +312,7 @@ func (s *StreamingTunnelSender) resolveDirectFallbackSnapshot(ctx context.Contex
 		leases:           leases,
 		generation:       generation,
 	}
-	if storeType, stored, ok := s.database.StoredLeaseSet(s.owner); ok && storeType == foundation.I2NPStoreLeaseSet2 {
+	if storeType, stored, ok := s.database.StoredLocalLeaseSet(s.owner); ok && storeType == foundation.I2NPStoreLeaseSet2 {
 		localExpires, deadlineErr := localLeaseSetDeadline(storeType, stored, now)
 		if deadlineErr != nil {
 			snap.releaseSensitive()
@@ -732,7 +732,7 @@ func (s *StreamingTunnelSender) cachedLease0Gateway(remote foundation.Hash) (fou
 		}
 		return leases[0].Gateway, true
 	}
-	set2, ok := s.database.LeaseSet2(remote)
+	set2, ok := s.database.LeaseSet2For(s.owner, remote)
 	if !ok {
 		return foundation.Hash{}, false
 	}

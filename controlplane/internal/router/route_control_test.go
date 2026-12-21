@@ -34,14 +34,14 @@ func routeControlFixtureForOwner(t testing.TB, local foundation.LocalAddress, pr
 	if len(localLeases) == 0 {
 		localLeases = []foundation.NetworkDatabaseLease{{Gateway: foundation.Hash{6}, TunnelID: 7, EndDate: 90000}}
 	}
-	storeControlLegacyLeaseSet(t, database, local, localLeases...)
+	admitLocalControlLegacyLeaseSet(t, database, local, localLeases...)
 	deliveries := make([]dataplane.StreamingTunnelDelivery, 3)
 	for i := range deliveries {
 		remote, err := foundation.GenerateLocalAddress()
 		if err != nil {
 			t.Fatal(err)
 		}
-		storeControlLegacyLeaseSet(t, database, remote, foundation.NetworkDatabaseLease{Gateway: foundation.Hash{4}, TunnelID: 5, EndDate: 100000})
+		storeControlLegacyLeaseSetFor(t, database, owner, remote, foundation.NetworkDatabaseLease{Gateway: foundation.Hash{4}, TunnelID: 5, EndDate: 100000})
 		deliveries[i] = dataplane.StreamingTunnelDelivery{From: owner, To: remote.Hash, Protocol: 6, Payload: []byte("bulk packet")}
 	}
 	wire := new(controlPlaneTunnelSender)
@@ -55,7 +55,7 @@ func routeControlFixtureForOwner(t testing.TB, local foundation.LocalAddress, pr
 	if err := pool.Add(controlplanetunnel.Entry{ID: 1, Owner: owner, Circuit: token, Direction: controlplanetunnel.Outbound, Expires: 100000}, now); err != nil {
 		t.Fatal(err)
 	}
-	requests, err := controlplanenetdb.NewRequestManager(database, dataPlaneRequestSender{}, dataPlaneReplyRoute{}, controlplanenetdb.RequestManagerConfig{Capacity: 4, TimeoutMillis: 60000, Now: func() uint64 { return now }})
+	requests, err := controlplanenetdb.NewRequestManager(database, dataPlaneRequestSender{}, dataPlaneReplyRoute{}, controlplanenetdb.RequestManagerConfig{Owner: owner, Capacity: 4, TimeoutMillis: 60000, Now: func() uint64 { return now }})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -138,7 +138,7 @@ func TestELSPolicyReplacementRejectsInflightPlaintextPreparation(t *testing.T) {
 		pending := make(chan error, 1)
 		go func() { pending <- sender.SendTunnel(t.Context(), deliveries[0]) }()
 		<-entered
-		legacy, ok := sender.database.LeaseSet(deliveries[0].To)
+		legacy, ok := sender.database.LeaseSetFor(sender.owner, deliveries[0].To)
 		if !ok {
 			t.Fatal("missing plaintext fixture")
 		}
@@ -170,7 +170,7 @@ func TestLocalPublicationRefreshReplacesWarmBundle(t *testing.T) {
 		t.Fatalf("prepared send reselected pool: %v", err)
 	}
 	sender.database.ExpireLeases(90001)
-	if _, _, found := sender.database.StoredLeaseSet(sender.owner); found {
+	if _, _, found := sender.database.StoredLocalLeaseSet(sender.owner); found {
 		t.Fatal("local publication remains stored after its retention deadline")
 	}
 	if err := sender.RefreshLocalLeaseSet(); err != nil {
@@ -220,7 +220,7 @@ func TestLocalPublicationRenewalDoesNotRejectUnsentPayload(t *testing.T) {
 						t.Fatal("route was not installed before publication renewal")
 					}
 				}
-				storeControlLegacyLeaseSet(t, sender.database, local, foundation.NetworkDatabaseLease{Gateway: foundation.Hash{8}, TunnelID: 9, EndDate: 90000})
+				admitLocalControlLegacyLeaseSet(t, sender.database, local, foundation.NetworkDatabaseLease{Gateway: foundation.Hash{8}, TunnelID: 9, EndDate: 90000})
 				if err := sender.RefreshLocalLeaseSet(); err != nil {
 					t.Fatal(err)
 				}
@@ -358,7 +358,7 @@ func TestFailedRatchetReplyPreservesConcurrentRouteReplacement(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := sender.database.HandleDatabaseStore(foundation.I2NPDatabaseStoreMessage{Key: remote.Hash(), Type: foundation.I2NPStoreLeaseSet2, Data: raw[:n]}, false, 1000); err != nil {
+		if err := sender.database.AdmitPrivateLeaseSet(sender.owner, foundation.I2NPDatabaseStoreMessage{Key: remote.Hash(), Type: foundation.I2NPStoreLeaseSet2, Data: raw[:n]}, 1000); err != nil {
 			t.Fatal(err)
 		}
 		target := remote.Hash()
@@ -602,7 +602,7 @@ func TestELSPolicyReplacementRetiresWarmPlaintextRoute(t *testing.T) {
 	if err := sender.SendTunnel(t.Context(), deliveries[0]); err != nil {
 		t.Fatal(err)
 	}
-	legacy, ok := sender.database.LeaseSet(deliveries[0].To)
+	legacy, ok := sender.database.LeaseSetFor(sender.owner, deliveries[0].To)
 	if !ok {
 		t.Fatal("missing plaintext fixture")
 	}
@@ -772,7 +772,7 @@ func TestSilentRoutesExhaustRemoteLeasesBeforeReusingFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := sender.database.HandleDatabaseStore(foundation.I2NPDatabaseStoreMessage{Key: remote.Hash(), Type: foundation.I2NPStoreLeaseSet2, Data: raw[:n]}, false, 1000); err != nil {
+	if err := sender.database.AdmitPrivateLeaseSet(sender.owner, foundation.I2NPDatabaseStoreMessage{Key: remote.Hash(), Type: foundation.I2NPStoreLeaseSet2, Data: raw[:n]}, 1000); err != nil {
 		t.Fatal(err)
 	}
 	first, err := sender.PrepareHandshake(t.Context(), remote.Hash())
@@ -887,7 +887,7 @@ func TestExhaustedRemoteLeaseRefreshClearsSilenceMarks(t *testing.T) {
 		t.Fatal(err)
 	}
 	store := foundation.I2NPDatabaseStoreMessage{Key: remote.Hash(), Type: foundation.I2NPStoreLeaseSet2, Data: raw[:n]}
-	if err := sender.database.HandleDatabaseStore(store, false, 1000); err != nil {
+	if err := sender.database.AdmitPrivateLeaseSet(sender.owner, store, 1000); err != nil {
 		t.Fatal(err)
 	}
 	first, err := sender.PrepareHandshake(t.Context(), remote.Hash())
@@ -908,13 +908,13 @@ func TestExhaustedRemoteLeaseRefreshClearsSilenceMarks(t *testing.T) {
 	}
 	var requests *controlplanenetdb.RequestManager
 	lookupSender := routeLookupSender(func(ctx context.Context, _ controlplanenetdb.RouterRef, message foundation.I2NPMessage) error {
-		if err := sender.database.HandleDatabaseStore(store, false, 1000); err != nil {
+		if err := sender.database.AdmitPrivateLeaseSet(sender.owner, store, 1000); err != nil {
 			return err
 		}
 		requests.HandleDatabaseStore(ctx, store)
 		return nil
 	})
-	requests, err = controlplanenetdb.NewRequestManager(sender.database, lookupSender, dataPlaneReplyRoute{}, controlplanenetdb.RequestManagerConfig{Capacity: 4, TimeoutMillis: 60000, Now: func() uint64 { return 1000 }})
+	requests, err = controlplanenetdb.NewRequestManager(sender.database, lookupSender, dataPlaneReplyRoute{}, controlplanenetdb.RequestManagerConfig{Owner: sender.owner, Capacity: 4, TimeoutMillis: 60000, Now: func() uint64 { return 1000 }})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -968,18 +968,18 @@ func TestLeaseLevelExclusionClearsAfterRefresh(t *testing.T) {
 	target := deliveries[0].To
 	var requests *controlplanenetdb.RequestManager
 	lookupSender := routeLookupSender(func(ctx context.Context, _ controlplanenetdb.RouterRef, message foundation.I2NPMessage) error {
-		kind, raw, ok := sender.database.StoredLeaseSet(target)
+		kind, raw, ok := sender.database.StoredLeaseSetFor(sender.owner, target)
 		if !ok {
 			return errRemoteLeaseVanished
 		}
 		store := foundation.I2NPDatabaseStoreMessage{Key: target, Type: kind, Data: raw}
-		if err := sender.database.HandleDatabaseStore(store, false, 1000); err != nil {
+		if err := sender.database.AdmitPrivateLeaseSet(sender.owner, store, 1000); err != nil {
 			return err
 		}
 		requests.HandleDatabaseStore(ctx, store)
 		return nil
 	})
-	requests, err = controlplanenetdb.NewRequestManager(sender.database, lookupSender, dataPlaneReplyRoute{}, controlplanenetdb.RequestManagerConfig{Capacity: 4, TimeoutMillis: 60000, Now: func() uint64 { return 1000 }})
+	requests, err = controlplanenetdb.NewRequestManager(sender.database, lookupSender, dataPlaneReplyRoute{}, controlplanenetdb.RequestManagerConfig{Owner: sender.owner, Capacity: 4, TimeoutMillis: 60000, Now: func() uint64 { return 1000 }})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1069,7 +1069,7 @@ func TestRoutePreparationRefreshesExpiredCachedLeaseSet(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	storeControlLegacyLeaseSet(t, sender.database, remote, foundation.NetworkDatabaseLease{Gateway: foundation.Hash{4}, TunnelID: 5, EndDate: 500})
+	storeControlLegacyLeaseSetFor(t, sender.database, sender.owner, remote, foundation.NetworkDatabaseLease{Gateway: foundation.Hash{4}, TunnelID: 5, EndDate: 500})
 	refreshed := controlplanenetdb.NewDatabase(sender.owner, controlplanenetdb.DefaultBucketCapacity)
 	storeControlLegacyLeaseSet(t, refreshed, remote, foundation.NetworkDatabaseLease{Gateway: foundation.Hash{6}, TunnelID: 7, EndDate: 50000})
 	kind, raw, ok := refreshed.StoredLeaseSet(remote.Hash)
@@ -1082,13 +1082,13 @@ func TestRoutePreparationRefreshesExpiredCachedLeaseSet(t *testing.T) {
 	}
 	var requests *controlplanenetdb.RequestManager
 	lookupSender := routeLookupSender(func(ctx context.Context, _ controlplanenetdb.RouterRef, message foundation.I2NPMessage) error {
-		if err := sender.database.HandleDatabaseStore(store, false, 1000); err != nil {
+		if err := sender.database.AdmitPrivateLeaseSet(sender.owner, store, 1000); err != nil {
 			return err
 		}
 		requests.HandleDatabaseStore(ctx, store)
 		return nil
 	})
-	requests, err = controlplanenetdb.NewRequestManager(sender.database, lookupSender, dataPlaneReplyRoute{}, controlplanenetdb.RequestManagerConfig{Capacity: 4, TimeoutMillis: 60000, Now: func() uint64 { return 1000 }})
+	requests, err = controlplanenetdb.NewRequestManager(sender.database, lookupSender, dataPlaneReplyRoute{}, controlplanenetdb.RequestManagerConfig{Owner: sender.owner, Capacity: 4, TimeoutMillis: 60000, Now: func() uint64 { return 1000 }})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1146,7 +1146,7 @@ func TestRoutePreparationRotatesOutboundCircuitAcrossMultipleLeases(t *testing.T
 		t.Fatal(err)
 	}
 	store := foundation.I2NPDatabaseStoreMessage{Key: remote.Hash(), Type: foundation.I2NPStoreLeaseSet2, Data: raw[:n]}
-	if err := sender.database.HandleDatabaseStore(store, false, 1000); err != nil {
+	if err := sender.database.AdmitPrivateLeaseSet(sender.owner, store, 1000); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1211,7 +1211,7 @@ func TestStreamingTunnelSenderReportRouteSilentRotatesConfirmedRoute(t *testing.
 		t.Fatal(err)
 	}
 	store := foundation.I2NPDatabaseStoreMessage{Key: remote.Hash(), Type: foundation.I2NPStoreLeaseSet2, Data: raw[:n]}
-	if err := sender.database.HandleDatabaseStore(store, false, 1000); err != nil {
+	if err := sender.database.AdmitPrivateLeaseSet(sender.owner, store, 1000); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1284,7 +1284,7 @@ func TestStreamingTunnelSenderReportRouteSilentRecordsDirectFailure(t *testing.T
 		t.Fatal(err)
 	}
 	store := foundation.I2NPDatabaseStoreMessage{Key: remote.Hash(), Type: foundation.I2NPStoreLeaseSet2, Data: raw[:n]}
-	if err := sender.database.HandleDatabaseStore(store, false, 1000); err != nil {
+	if err := sender.database.AdmitPrivateLeaseSet(sender.owner, store, 1000); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1358,7 +1358,7 @@ func TestStreamingTunnelSenderRoutineDirectRotationDoesNotPoisonDirectFailed(t *
 			t.Fatal(err)
 		}
 		store := foundation.I2NPDatabaseStoreMessage{Key: remote.Hash(), Type: foundation.I2NPStoreLeaseSet2, Data: raw[:n]}
-		if err := sender.database.HandleDatabaseStore(store, false, ts); err != nil {
+		if err := sender.database.AdmitPrivateLeaseSet(sender.owner, store, ts); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -1545,9 +1545,9 @@ func TestPrepareHandshakeAwaitsControlBeforeDirectReply(t *testing.T) {
 	// during awaitControl; without awaitControl before tryPrepareConnectedDirectReply,
 	// PrepareHandshake would miss the LS2 and fail to choose the direct reply path.
 	sender.awaitControl = func(context.Context) error {
-		return sender.database.HandleDatabaseStore(foundation.I2NPDatabaseStoreMessage{
+		return sender.database.AdmitPrivateLeaseSet(sender.owner, foundation.I2NPDatabaseStoreMessage{
 			Key: remote.Hash(), Type: foundation.I2NPStoreLeaseSet2, Data: raw[:n],
-		}, false, 1_000)
+		}, 1_000)
 	}
 
 	feedback, err := sender.PrepareHandshake(t.Context(), remote.Hash())
@@ -1795,9 +1795,9 @@ func TestResolveRoutePrefersMLKEMAndPopulatesUnboundX25519(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := sender.database.HandleDatabaseStore(foundation.I2NPDatabaseStoreMessage{
+			if err := sender.database.AdmitPrivateLeaseSet(sender.owner, foundation.I2NPDatabaseStoreMessage{
 				Key: remote.Hash(), Type: foundation.I2NPStoreLeaseSet2, Data: raw[:n],
-			}, false, 1_000); err != nil {
+			}, 1_000); err != nil {
 				t.Fatal(err)
 			}
 			route, err := sender.resolveRoute(t.Context(), remote.Hash(), 0, RemoteELSContext{}, false)
@@ -1832,7 +1832,7 @@ func TestResolveRouteRespectsOutboundCryptoTypesPreferenceAndFailClosed(t *testi
 			t.Fatal(err)
 		}
 		database := controlplanenetdb.NewDatabase(local.Hash, controlplanenetdb.DefaultBucketCapacity)
-		storeControlLegacyLeaseSet(t, database, local, foundation.NetworkDatabaseLease{Gateway: foundation.Hash{6}, TunnelID: 7, EndDate: 90_000})
+		storeControlLegacyLeaseSetFor(t, database, local.Hash, local, foundation.NetworkDatabaseLease{Gateway: foundation.Hash{6}, TunnelID: 7, EndDate: 90_000})
 		wire := new(controlPlaneTunnelSender)
 		runtime := dataplane.TunnelNewRuntime(dataplane.TunnelRuntimeConfig{Sender: wire, Now: func() uint64 { return now }})
 		token, err := runtime.RegisterOutbound(dataplane.TunnelOutboundCircuit{ID: 1, Owner: local.Hash, FirstHop: foundation.Hash{7}, NextTunnelID: 2, ExpiresAt: 100_000})
@@ -1844,7 +1844,7 @@ func TestResolveRouteRespectsOutboundCryptoTypesPreferenceAndFailClosed(t *testi
 		if err := pool.Add(controlplanetunnel.Entry{ID: 1, Owner: local.Hash, Circuit: token, Direction: controlplanetunnel.Outbound, Expires: 100_000}, now); err != nil {
 			t.Fatal(err)
 		}
-		requests, err := controlplanenetdb.NewRequestManager(database, dataPlaneRequestSender{}, dataPlaneReplyRoute{}, controlplanenetdb.RequestManagerConfig{Capacity: 4, TimeoutMillis: 60_000, Now: func() uint64 { return now }})
+		requests, err := controlplanenetdb.NewRequestManager(database, dataPlaneRequestSender{}, dataPlaneReplyRoute{}, controlplanenetdb.RequestManagerConfig{Owner: local.Hash, Capacity: 4, TimeoutMillis: 60_000, Now: func() uint64 { return now }})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1882,9 +1882,9 @@ func TestResolveRouteRespectsOutboundCryptoTypesPreferenceAndFailClosed(t *testi
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := sender.database.HandleDatabaseStore(foundation.I2NPDatabaseStoreMessage{
+		if err := sender.database.AdmitPrivateLeaseSet(sender.owner, foundation.I2NPDatabaseStoreMessage{
 			Key: remote.Hash(), Type: foundation.I2NPStoreLeaseSet2, Data: raw[:n],
-		}, false, 1_000); err != nil {
+		}, 1_000); err != nil {
 			t.Fatal(err)
 		}
 		return remote.Hash()
@@ -1948,7 +1948,7 @@ func TestResolveRouteRespectsOutboundCryptoTypesPreferenceAndFailClosed(t *testi
 		if err != nil {
 			t.Fatal(err)
 		}
-		storeControlLegacyLeaseSet(t, sender.database, legacyRemote, foundation.NetworkDatabaseLease{Gateway: foundation.Hash{9}, TunnelID: 43, EndDate: 100_000})
+		storeControlLegacyLeaseSetFor(t, sender.database, sender.owner, legacyRemote, foundation.NetworkDatabaseLease{Gateway: foundation.Hash{9}, TunnelID: 43, EndDate: 100_000})
 		if _, err := sender.resolveRoute(t.Context(), legacyRemote.Hash, 0, RemoteELSContext{}, false); !errors.Is(err, foundation.NetworkDatabaseErrNoSupportedEncryptionKey) {
 			t.Fatalf("strict 1024 against legacy ElGamal LS1 err = %v, want ErrNoSupportedEncryptionKey", err)
 		}
@@ -2069,4 +2069,99 @@ func TestPrepareHandshakeSurvivesConcurrentUnconfirmedRouteRetirement(t *testing
 			t.Fatalf("concurrent PrepareHandshake/SendTunnel failed: %v", err)
 		}
 	})
+}
+
+func TestRefreshLocalLeaseSetIgnoresRemotePublishedAndPrivateStores(t *testing.T) {
+	sender, _, _ := routeControlFixture(t, nil)
+	dest, err := foundation.GenerateLocalDestination()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(dest.ReleaseSensitive)
+	sender.owner = dest.Hash()
+
+	localLS2, err := controlplanenetdb.NewLocalLeaseSet2(dest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := localLS2.ReplaceInboundLeases([]foundation.NetworkDatabaseLease{
+		{Gateway: foundation.Hash{9}, TunnelID: 44, EndDate: 100_000},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	raw := make([]byte, foundation.NetworkDatabaseMaxLeaseSetBytes)
+	n, err := localLS2.MarshalTo(raw, 1_000, dest.Sign)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := foundation.I2NPDatabaseStoreMessage{
+		Key:  dest.Hash(),
+		Type: foundation.I2NPStoreLeaseSet2,
+		Data: raw[:n],
+	}
+	// Inject valid signed LS2 for s.owner into both publishedLeases and privateLeases
+	// (simulating an attacker pushing an EncryptedLeaseSet's decrypted inner LS2).
+	if err := sender.database.HandleDatabaseStoreAsPublished(store, true, 1_000, true); err != nil {
+		t.Fatalf("public store: %v", err)
+	}
+	if err := sender.database.AdmitPrivateLeaseSet(sender.owner, store, 1_000); err != nil {
+		t.Fatalf("private store: %v", err)
+	}
+	if err := sender.RefreshLocalLeaseSet(); err != nil {
+		t.Fatalf("RefreshLocalLeaseSet: %v", err)
+	}
+	if _, _, ok := sender.database.StoredLocalLeaseSet(dest.Hash()); ok {
+		t.Fatal("StoredLocalLeaseSet unexpectedly fell through to remote SubDBs")
+	}
+	sender.remoteMu.Lock()
+	localPub := sender.localPublication
+	sender.remoteMu.Unlock()
+	if localPub != (foundation.Hash{}) || sender.localLSGen.Load() != 0 {
+		t.Fatalf("RefreshLocalLeaseSet installed remote published/private LeaseSet2: pub=%x gen=%d", localPub[:4], sender.localLSGen.Load())
+	}
+
+	// Only explicit AdmitLocalLeaseSet installs the local LeaseSet; RemoveLocalLeaseSet withdraws it.
+	if err := sender.database.AdmitLocalLeaseSet(store, 1_000); err != nil {
+		t.Fatalf("AdmitLocalLeaseSet: %v", err)
+	}
+	if err := sender.RefreshLocalLeaseSet(); err != nil {
+		t.Fatalf("RefreshLocalLeaseSet(local): %v", err)
+	}
+	sender.remoteMu.Lock()
+	localPub = sender.localPublication
+	sender.remoteMu.Unlock()
+	if localPub == (foundation.Hash{}) || sender.localLSGen.Load() != 1 {
+		t.Fatalf("RefreshLocalLeaseSet did not install localLeases record: pub=%x gen=%d", localPub[:4], sender.localLSGen.Load())
+	}
+	sender.database.RemoveLocalLeaseSet(dest.Hash())
+	if err := sender.RefreshLocalLeaseSet(); err != nil {
+		t.Fatalf("RefreshLocalLeaseSet(after withdraw): %v", err)
+	}
+	sender.remoteMu.Lock()
+	localPub = sender.localPublication
+	sender.remoteMu.Unlock()
+	if localPub != (foundation.Hash{}) {
+		t.Fatalf("RefreshLocalLeaseSet fell back to publishedLeases after RemoveLocalLeaseSet withdrawal: pub=%x", localPub[:4])
+	}
+
+	// seedLeaseGateway MUST skip multi-hop (HopCount >= 2) outbound tunnels so
+	// the hosting router never directly dials a remote OBEP.
+	var seedEndpoints []foundation.Hash
+	sender.seedRouterInfo = func(_ context.Context, endpoint, _ foundation.Hash) error {
+		seedEndpoints = append(seedEndpoints, endpoint)
+		return nil
+	}
+	twoHop := controlplanetunnel.Entry{ID: 88, Direction: controlplanetunnel.Outbound, HopCount: 2, Expires: 100_000}
+	twoHop.Hops[0] = foundation.Hash{10}
+	twoHop.Hops[1] = foundation.Hash{20}
+	sender.seedLeaseGateway(t.Context(), twoHop, foundation.Hash{30})
+	if len(seedEndpoints) != 0 {
+		t.Fatalf("seedLeaseGateway directly dialed multi-hop OBEP: %v", seedEndpoints)
+	}
+	oneHop := controlplanetunnel.Entry{ID: 89, Direction: controlplanetunnel.Outbound, HopCount: 1, Expires: 100_000}
+	oneHop.Hops[0] = foundation.Hash{10}
+	sender.seedLeaseGateway(t.Context(), oneHop, foundation.Hash{30})
+	if len(seedEndpoints) != 1 || seedEndpoints[0] != (foundation.Hash{10}) {
+		t.Fatalf("seedLeaseGateway(1-hop) = %v, want [Hops[0]]", seedEndpoints)
+	}
 }

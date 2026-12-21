@@ -72,9 +72,10 @@ func TestLeakCheckFragmentedGatewayEndpointRoundTrip(t *testing.T) {
 	inbound := NewRuntime(RuntimeConfig{Sender: forwardSender, Now: func() uint64 { return 1_000 }})
 	var localDeliveries int
 	inTok, err := inbound.RegisterInbound(InboundCircuit{
-		ID:         22,
-		Transforms: []LayerCipher{dec},
-		Endpoint:   NewEndpoint(16, 16384),
+		ID:            22,
+		Transforms:    []LayerCipher{dec},
+		Endpoint:      NewEndpoint(16, 16384),
+		Participating: true,
 		Local: func(m foundation.I2NPMessage) error {
 			localDeliveries++
 			return nil

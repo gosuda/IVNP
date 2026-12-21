@@ -810,8 +810,9 @@ func BenchmarkRuntimeHandleContextEndpointNonLocal(b *testing.B) {
 		Now:    func() uint64 { return 100 },
 	})
 	if _, err := inbound.RegisterInbound(InboundCircuit{
-		ID:       77,
-		Endpoint: NewEndpoint(8, 4096),
+		ID:            77,
+		Endpoint:      NewEndpoint(8, 4096),
+		Participating: true,
 	}); err != nil {
 		b.Fatal(err)
 	}
@@ -820,6 +821,71 @@ func BenchmarkRuntimeHandleContextEndpointNonLocal(b *testing.B) {
 		if err := inbound.Handle(msg); err != nil {
 			b.Fatal(err)
 		}
+	}
+}
+
+func TestRuntimeNonParticipatingInboundRejectsNonLocalDelivery(t *testing.T) {
+	frame := deliveryStatusFrame(t, 42)
+	localRouter := foundation.Hash{1}
+	attackerRouter := foundation.Hash{9}
+
+	for _, tc := range []struct {
+		name  string
+		block Block
+	}{
+		{"DeliveryRouter", Block{Delivery: DeliveryRouter, Gateway: attackerRouter, Last: true, Data: frame}},
+		{"DeliveryTunnelRemote", Block{Delivery: DeliveryTunnel, Gateway: attackerRouter, TunnelID: 99, Last: true, Data: frame}},
+		{"DeliveryTunnelSelfSplice", Block{Delivery: DeliveryTunnel, Gateway: localRouter, TunnelID: 101, Last: true, Data: frame}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			buf, ok := packet.Acquire(0, foundation.I2NPTunnelDataMessageLen)
+			if !ok {
+				t.Fatal("packet.Acquire failed")
+			}
+			defer buf.Release()
+			g := NewGateway(bytes.NewReader(bytes.Repeat([]byte{0x7f}, foundation.I2NPTunnelDataMessageLen)))
+			if err := g.Encode(77, []Block{tc.block}, buf); err != nil {
+				t.Fatal(err)
+			}
+			payload, _ := buf.Payload()
+			msg := foundation.I2NPMessage{Header: foundation.I2NPHeader{Type: foundation.I2NPTunnelData}, Payload: payload}
+
+			sender := new(captureTunnelSender)
+			var spliced, delivered int
+			rt := NewRuntime(RuntimeConfig{
+				Local:  localRouter,
+				Sender: sender,
+				Now:    func() uint64 { return 100 },
+			})
+			if _, err := rt.RegisterInbound(InboundCircuit{
+				ID:        101,
+				ZeroHop:   true,
+				ExpiresAt: 100_000,
+				Local: func(foundation.I2NPMessage) error {
+					spliced++
+					return nil
+				},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := rt.RegisterInbound(InboundCircuit{
+				ID:            77,
+				Endpoint:      NewEndpoint(8, 4096),
+				Participating: false,
+				Local: func(foundation.I2NPMessage) error {
+					delivered++
+					return nil
+				},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := rt.Handle(msg); !errors.Is(err, ErrGatewayBlock) {
+				t.Fatalf("Handle(%s) = %v, want ErrGatewayBlock", tc.name, err)
+			}
+			if len(sender.take()) != 0 || spliced != 0 || delivered != 0 {
+				t.Fatalf("non-participating IBEP executed %s: spliced=%d delivered=%d", tc.name, spliced, delivered)
+			}
+		})
 	}
 }
 

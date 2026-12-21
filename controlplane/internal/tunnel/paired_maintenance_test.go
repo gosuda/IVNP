@@ -715,4 +715,130 @@ func TestPairedMaintainerPairCoversAllCombinationsInSquarePool(t *testing.T) {
 	if len(seen) != 4 {
 		t.Fatalf("4 consecutive Pair() calls covered %d distinct (out,in) pairs (%v), want all 4", len(seen), seen)
 	}
+
+	// Nil receiver guards must fail closed without panic.
+	var nilMaintainer *PairedPoolMaintainer
+	if _, ok := nilMaintainer.Pair(now); ok {
+		t.Fatal("nil Pair() returned true")
+	}
+	if _, ok := nilMaintainer.PeekPair(now); ok {
+		t.Fatal("nil PeekPair() returned true")
+	}
+	if _, ok := nilMaintainer.ReplyPair(now); ok {
+		t.Fatal("nil ReplyPair() returned true")
+	}
+
+	// Back-to-back PeekPair calls are idempotent and match the exact next Pair.
+	peek1, ok := maintainer.PeekPair(now)
+	if !ok {
+		t.Fatal("PeekPair() #1 returned false")
+	}
+	peek2, ok := maintainer.PeekPair(now)
+	if !ok || peek1 != peek2 {
+		t.Fatalf("PeekPair() not idempotent: %+v vs %+v", peek1, peek2)
+	}
+	nextPair, ok := maintainer.Pair(now)
+	if !ok || nextPair != peek1 {
+		t.Fatalf("Pair() = %+v, want exact PeekPair() %+v", nextPair, peek1)
+	}
+
+	// Lockstep ReplyPair + Pair across 4 consecutive lookups on a 2x2 pool
+	// (with interleaved PeekPair checks) must cover all 4 (out, in) pairs
+	// instead of locking onto the diagonal.
+	lockstepSeen := make(map[pairKey]int)
+	for range 4 {
+		if _, ok := maintainer.PeekPair(now); !ok {
+			t.Fatal("PeekPair() returned false on populated pool")
+		}
+		replyPair, ok := maintainer.ReplyPair(now)
+		if !ok {
+			t.Fatal("ReplyPair() returned false on populated pool")
+		}
+		sendPair, ok := maintainer.Pair(now)
+		if !ok {
+			t.Fatal("Pair() returned false after ReplyPair")
+		}
+		lockstepSeen[pairKey{out: sendPair.OutboundID, in: replyPair.InboundLocalID}]++
+	}
+	if len(lockstepSeen) != 4 {
+		t.Fatalf("4 lockstep ReplyPair+Pair calls covered %d distinct (out,in) pairs (%v), want all 4", len(lockstepSeen), lockstepSeen)
+	}
+
+	// ReplyPairMatching / PeekPairMatching must skip the exact entry currently
+	// indexed by pairIndex.Load() rather than pinning on it.
+	pinned, ok := maintainer.PeekPair(now)
+	if !ok {
+		t.Fatal("PeekPair() returned false before stale-skip check")
+	}
+	wantAltOut := uint32(202)
+	if pinned.OutboundID == 202 {
+		wantAltOut = 201
+	}
+	wantAltIn := uint32(102)
+	if pinned.InboundLocalID == 102 {
+		wantAltIn = 101
+	}
+	skipPinned := func(e Entry) bool { return e.ID != pinned.OutboundID && e.ID != pinned.InboundLocalID }
+	for range 3 {
+		rp, ok := maintainer.ReplyPairMatching(now, skipPinned)
+		if !ok || rp.OutboundID != wantAltOut || rp.InboundLocalID != wantAltIn {
+			t.Fatalf("ReplyPairMatching(skip pinned %d/%d) = (%+v, %t), want (%d, %d)", pinned.OutboundID, pinned.InboundLocalID, rp, ok, wantAltOut, wantAltIn)
+		}
+		pp, ok := maintainer.PeekPairMatching(now, skipPinned)
+		if !ok || pp.OutboundID != wantAltOut || pp.InboundLocalID != wantAltIn {
+			t.Fatalf("PeekPairMatching(skip pinned %d/%d) = (%+v, %t), want (%d, %d)", pinned.OutboundID, pinned.InboundLocalID, pp, ok, wantAltOut, wantAltIn)
+		}
+	}
+
+	// Non-square pools (1x2 and 2x3) must cover every (out, in) pair without
+	// starving any inbound tunnel.
+	for _, tc := range []struct {
+		name  string
+		outs  int
+		ins   int
+		total int
+	}{
+		{name: "1x2", outs: 1, ins: 2, total: 2},
+		{name: "2x3", outs: 2, ins: 3, total: 6},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, p, rt, mgr, _ := newPairedMaintainer(t, now, max(tc.outs, tc.ins), 0, &pairedInboundSource{}, &pairedOutboundSource{})
+			defer mgr.ReleaseSensitive()
+			defer m.Close()
+			for i := range tc.ins {
+				id := uint32(301 + i)
+				if err := p.Add(Entry{
+					ID: id, Direction: Inbound, Expires: now + 60_000,
+					Gateway: foundation.Hash{byte(id)}, GatewayTunnelID: id + 1000,
+				}, now); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for i := range tc.outs {
+				id := uint32(401 + i)
+				if _, err := rt.RegisterOutbound(dataplane.TunnelOutboundCircuit{
+					ID: id, FirstHop: foundation.Hash{byte(id)}, NextTunnelID: id + 2000, ExpiresAt: now + 60_000,
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if err := p.Add(Entry{
+					Circuit: buildCircuitToken(t, rt, id), ID: id, Direction: Outbound, Expires: now + 60_000,
+					HopCount: 1, Hops: [foundation.I2NPMaxVariableBuildRecords]foundation.Hash{{byte(id)}},
+				}, now); err != nil {
+					t.Fatal(err)
+				}
+			}
+			covered := make(map[pairKey]int)
+			for range tc.total {
+				pair, ok := m.Pair(now)
+				if !ok {
+					t.Fatalf("%s Pair() returned false", tc.name)
+				}
+				covered[pairKey{out: pair.OutboundID, in: pair.InboundLocalID}]++
+			}
+			if len(covered) != tc.total {
+				t.Fatalf("%s covered %d/%d pairs (%v)", tc.name, len(covered), tc.total, covered)
+			}
+		})
+	}
 }

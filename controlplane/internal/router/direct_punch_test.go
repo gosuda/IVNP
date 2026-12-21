@@ -396,9 +396,9 @@ func TestDirectPunchPreparedRouteConfirmedAndPromoteAndResolve(t *testing.T) {
 
 	// Simulate async ControlQueue delivering bundled LS2 during awaitControl.
 	sender.awaitControl = func(context.Context) error {
-		return sender.database.HandleDatabaseStore(foundation.I2NPDatabaseStoreMessage{
+		return sender.database.AdmitPrivateLeaseSet(sender.owner, foundation.I2NPDatabaseStoreMessage{
 			Key: remote.Hash(), Type: foundation.I2NPStoreLeaseSet2, Data: raw[:n],
-		}, false, 1_000)
+		}, 1_000)
 	}
 
 	gw, err := sender.ResolveLease0Gateway(t.Context(), remote.Hash())

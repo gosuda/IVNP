@@ -186,7 +186,7 @@ func TestStreamingTunnelSenderLeaseSetGarlicTunnelDestination(t *testing.T) {
 		return destinationRuntime.HandleGateway(gateway.TunnelID, gateway.Embedded)
 	}}
 	exitRuntime := dataplane.TunnelNewRuntime(dataplane.TunnelRuntimeConfig{Sender: exitBridge, Now: func() uint64 { return now }})
-	if _, err = exitRuntime.RegisterInbound(dataplane.TunnelInboundCircuit{ID: exitID, Endpoint: dataplane.TunnelNewEndpoint(8, foundation.I2NPI2PDMaxFrame)}); err != nil {
+	if _, err = exitRuntime.RegisterInbound(dataplane.TunnelInboundCircuit{ID: exitID, Endpoint: dataplane.TunnelNewEndpoint(8, foundation.I2NPI2PDMaxFrame), Participating: true}); err != nil {
 		t.Fatal(err)
 	}
 	bridge := &controlPlaneTunnelSender{handle: func(_ context.Context, message foundation.I2NPMessage) error {
@@ -207,8 +207,8 @@ func TestStreamingTunnelSenderLeaseSetGarlicTunnelDestination(t *testing.T) {
 	}
 
 	database := controlplanenetdb.NewDatabase(clientAddress.Hash, controlplanenetdb.DefaultBucketCapacity)
-	storeControlLegacyLeaseSet(t, database, serverAddress, foundation.NetworkDatabaseLease{Gateway: foundation.Hash{1}, TunnelID: leaseID, EndDate: now + 120_000})
-	requests, err := controlplanenetdb.NewRequestManager(database, dataPlaneRequestSender{}, dataPlaneReplyRoute{}, controlplanenetdb.RequestManagerConfig{Capacity: 16, TimeoutMillis: 60_000, Now: func() uint64 { return now }})
+	storeControlLegacyLeaseSetFor(t, database, clientDestination.Hash(), serverAddress, foundation.NetworkDatabaseLease{Gateway: foundation.Hash{1}, TunnelID: leaseID, EndDate: now + 120_000})
+	requests, err := controlplanenetdb.NewRequestManager(database, dataPlaneRequestSender{}, dataPlaneReplyRoute{}, controlplanenetdb.RequestManagerConfig{Owner: clientDestination.Hash(), Capacity: 16, TimeoutMillis: 60_000, Now: func() uint64 { return now }})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -249,6 +249,11 @@ func TestStreamingTunnelSenderLeaseSetGarlicTunnelDestination(t *testing.T) {
 }
 func storeControlLegacyLeaseSet(t testing.TB, database *controlplanenetdb.Database, address foundation.LocalAddress, leases ...foundation.NetworkDatabaseLease) {
 	t.Helper()
+	storeControlLegacyLeaseSetFor(t, database, foundation.Hash{}, address, leases...)
+}
+
+func storeControlLegacyLeaseSetFor(t testing.TB, database *controlplanenetdb.Database, owner foundation.Hash, address foundation.LocalAddress, leases ...foundation.NetworkDatabaseLease) {
+	t.Helper()
 	raw, err := foundation.DecodeI2PBase64(address.Destination)
 	if err != nil {
 		t.Fatal(err)
@@ -280,7 +285,45 @@ func storeControlLegacyLeaseSet(t testing.TB, database *controlplanenetdb.Databa
 		t.Fatal(err)
 	}
 	store := foundation.I2NPDatabaseStoreMessage{Key: address.Hash, Type: foundation.I2NPStoreLeaseSet, Data: payload[:n]}
-	if err = database.HandleDatabaseStore(store, false, 1); err != nil {
+	if err = database.AdmitPrivateLeaseSet(owner, store, 1); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func admitLocalControlLegacyLeaseSet(t testing.TB, database *controlplanenetdb.Database, address foundation.LocalAddress, leases ...foundation.NetworkDatabaseLease) {
+	t.Helper()
+	raw, err := foundation.DecodeI2PBase64(address.Destination)
+	if err != nil {
+		t.Fatal(err)
+	}
+	identity, used, err := foundation.ParseIdentity(raw)
+	if err != nil || used != len(raw) {
+		t.Fatalf("parse destination identity = %v, used %d", err, used)
+	}
+	local, err := controlplanenetdb.NewLocalLeaseSet(identity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = local.ReplaceInboundLeases(leases); err != nil {
+		t.Fatal(err)
+	}
+	snapshot, ok := local.Snapshot(0)
+	if !ok {
+		t.Fatal("LeaseSet snapshot failed")
+	}
+	signingKey, rest := identity.SigningKeyParts()
+	if len(rest) != 0 {
+		t.Fatal("legacy LeaseSet test identity has split signing key")
+	}
+	payload := make([]byte, foundation.NetworkDatabaseMaxLeaseSetBytes)
+	n, err := snapshot.MarshalLegacy(payload, address.EncryptionPublic[:], signingKey, func(unsigned []byte) ([]byte, error) {
+		return ed25519.Sign(address.SigningPrivate, unsigned), nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := foundation.I2NPDatabaseStoreMessage{Key: address.Hash, Type: foundation.I2NPStoreLeaseSet, Data: payload[:n]}
+	if err = database.AdmitLocalLeaseSet(store, 1); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -297,10 +340,11 @@ func (r *dataPlaneSenderRef) SendTunnel(ctx context.Context, delivery dataplane.
 }
 
 type dataPlanePublicationLoop struct {
-	mu       sync.Mutex
-	database *controlplanenetdb.Database
-	now      uint64
-	owner    *controlplanenetdb.LeaseSetPublisher
+	mu         sync.Mutex
+	database   *controlplanenetdb.Database
+	subDBOwner foundation.Hash
+	now        uint64
+	owner      *controlplanenetdb.LeaseSetPublisher
 	// +checklocks:mu
 	stores []foundation.I2NPDatabaseStoreMessage
 }
@@ -310,7 +354,7 @@ func (l *dataPlanePublicationLoop) Send(_ context.Context, _ controlplanenetdb.R
 	if err != nil {
 		return err
 	}
-	if err = l.database.HandleDatabaseStore(store, false, l.now); err != nil {
+	if err = l.database.AdmitPrivateLeaseSet(l.subDBOwner, store, l.now); err != nil {
 		return err
 	}
 	l.mu.Lock()
@@ -456,7 +500,7 @@ func TestProductionDestinationDataPlaneOverConfirmedLS2(t *testing.T) {
 		}
 	}
 	for _, circuit := range []dataplane.TunnelInboundCircuit{
-		{ID: aExit, Owner: aHash, Endpoint: dataplane.TunnelNewEndpoint(8, foundation.I2NPI2PDMaxFrame)},
+		{ID: aExit, Owner: aHash, Endpoint: dataplane.TunnelNewEndpoint(8, foundation.I2NPI2PDMaxFrame), Participating: true},
 		{ID: aFinal, Owner: aHash, Endpoint: dataplane.TunnelNewEndpoint(8, foundation.I2NPI2PDMaxFrame), Local: func(message foundation.I2NPMessage) error { return aReceiver.HandleGarlic(message) }},
 	} {
 		if _, err := aRuntime.RegisterInbound(circuit); err != nil {
@@ -464,7 +508,7 @@ func TestProductionDestinationDataPlaneOverConfirmedLS2(t *testing.T) {
 		}
 	}
 	for _, circuit := range []dataplane.TunnelInboundCircuit{
-		{ID: bExit, Owner: bHash, Endpoint: dataplane.TunnelNewEndpoint(8, foundation.I2NPI2PDMaxFrame)},
+		{ID: bExit, Owner: bHash, Endpoint: dataplane.TunnelNewEndpoint(8, foundation.I2NPI2PDMaxFrame), Participating: true},
 		{ID: bFinal, Owner: bHash, Endpoint: dataplane.TunnelNewEndpoint(8, foundation.I2NPI2PDMaxFrame), Local: func(message foundation.I2NPMessage) error { return bReceiver.HandleGarlic(message) }},
 	} {
 		if _, err := bRuntime.RegisterInbound(circuit); err != nil {
@@ -517,8 +561,8 @@ func TestProductionDestinationDataPlaneOverConfirmedLS2(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	aPublication := &dataPlanePublicationLoop{database: bDatabase, now: now}
-	bPublication := &dataPlanePublicationLoop{database: aDatabase, now: now}
+	aPublication := &dataPlanePublicationLoop{database: bDatabase, subDBOwner: bHash, now: now}
+	bPublication := &dataPlanePublicationLoop{database: aDatabase, subDBOwner: aHash, now: now}
 	aPublisher, err := controlplanenetdb.NewLeaseSetPublisher(controlplanenetdb.LeaseSetPublisherConfig{
 		Local2: aLocal, Database: aDatabase, InboundLeases: controlplanenetdb.InboundLeaseSourceFunc(func(uint64) []foundation.NetworkDatabaseLease {
 			return []foundation.NetworkDatabaseLease{{Gateway: foundation.Hash{2}, TunnelID: aLease, EndDate: now + 60_000}}
@@ -561,18 +605,18 @@ func TestProductionDestinationDataPlaneOverConfirmedLS2(t *testing.T) {
 			}
 		}
 	}
-	if _, ok := aDatabase.LeaseSet2(bHash); !ok {
+	if _, ok := aDatabase.LeaseSet2For(aHash, bHash); !ok {
 		t.Fatal("A NetDB did not resolve B signed LS2")
 	}
-	if _, ok := bDatabase.LeaseSet2(aHash); !ok {
+	if _, ok := bDatabase.LeaseSet2For(bHash, aHash); !ok {
 		t.Fatal("B NetDB did not resolve A signed LS2")
 	}
 
-	aRequests, err := controlplanenetdb.NewRequestManager(aDatabase, dataPlaneRequestSender{}, dataPlaneReplyRoute{}, controlplanenetdb.RequestManagerConfig{Capacity: 4, TimeoutMillis: 60_000, Now: func() uint64 { return now }})
+	aRequests, err := controlplanenetdb.NewRequestManager(aDatabase, dataPlaneRequestSender{}, dataPlaneReplyRoute{}, controlplanenetdb.RequestManagerConfig{Owner: aHash, Capacity: 4, TimeoutMillis: 60_000, Now: func() uint64 { return now }})
 	if err != nil {
 		t.Fatal(err)
 	}
-	bRequests, err := controlplanenetdb.NewRequestManager(bDatabase, dataPlaneRequestSender{}, dataPlaneReplyRoute{}, controlplanenetdb.RequestManagerConfig{Capacity: 4, TimeoutMillis: 60_000, Now: func() uint64 { return now }})
+	bRequests, err := controlplanenetdb.NewRequestManager(bDatabase, dataPlaneRequestSender{}, dataPlaneReplyRoute{}, controlplanenetdb.RequestManagerConfig{Owner: bHash, Capacity: 4, TimeoutMillis: 60_000, Now: func() uint64 { return now }})
 	if err != nil {
 		t.Fatal(err)
 	}

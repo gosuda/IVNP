@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"testing"
+	"time"
 
 	"gosuda.org/ivnp/foundation"
 )
@@ -106,7 +107,7 @@ func TestLeaseSlotsReuseFreedSlotsAndReparseZeroAlloc(t *testing.T) {
 	const now = uint64(1_750_000_000_000)
 	database := NewDatabase(foundation.Hash{}, DefaultBucketCapacity)
 	database.leasesMu.Lock()
-	database.maxLeases = 4
+	database.privateLeases.maxLeases = 4
 	database.leasesMu.Unlock()
 
 	var lastKey foundation.Hash
@@ -129,15 +130,15 @@ func TestLeaseSlotsReuseFreedSlotsAndReparseZeroAlloc(t *testing.T) {
 			t.Fatal(err)
 		}
 		store := foundation.I2NPDatabaseStoreMessage{Key: dest.Hash(), Type: foundation.I2NPStoreLeaseSet2, Data: raw[:n]}
-		if err := database.HandleDatabaseStore(store, false, now); err != nil {
+		if err := database.HandleDatabaseStoreAsPublished(store, false, now, false); err != nil {
 			t.Fatal(err)
 		}
 		lastKey = dest.Hash()
 	}
 
 	database.leasesMu.RLock()
-	slotLen := len(database.leaseSlots)
-	leaseLen := len(database.leases)
+	slotLen := len(database.privateLeases.leaseSlots)
+	leaseLen := len(database.privateLeases.leases)
 	database.leasesMu.RUnlock()
 	if leaseLen != 4 || slotLen != 4 {
 		t.Fatalf("leaseLen=%d slotLen=%d, want 4/4 via slot free list", leaseLen, slotLen)
@@ -232,7 +233,7 @@ func BenchmarkDatabaseGetLeaseSet2(b *testing.B) {
 		b.Fatal(err)
 	}
 	store := foundation.I2NPDatabaseStoreMessage{Key: dest.Hash(), Type: foundation.I2NPStoreLeaseSet2, Data: raw[:n]}
-	if err := database.HandleDatabaseStore(store, false, now); err != nil {
+	if err := database.HandleDatabaseStoreAsPublished(store, false, now, false); err != nil {
 		b.Fatal(err)
 	}
 	key := dest.Hash()
@@ -273,31 +274,30 @@ func TestDatabaseStoreLeaseSet2IdenticalFastPathAndExpiry(t *testing.T) {
 		Data: wire,
 	}
 
-	// 1. Initial store (explicitly unpublished).
+	// 1. Initial store (explicitly unpublished -> private SubDB only).
 	if err := db.HandleDatabaseStoreAsPublished(store, false, now, false); err != nil {
 		t.Fatalf("initial store: %v", err)
 	}
-	// 2. Identical active re-store (unpublished) hits fast path without setting published flag.
+	// 2. Identical active re-store (unpublished) hits fast path without leaking into public SubDB.
 	if err := db.HandleDatabaseStoreAsPublished(store, false, now+1_000, false); err != nil {
 		t.Fatalf("identical unpublished re-store: %v", err)
 	}
-	db.leasesMu.RLock()
-	slot, ok := db.leases[store.Key]
-	pubFlagBefore := ok && db.leaseSlots[slot].flags&leaseFlagPublished != 0
-	db.leasesMu.RUnlock()
-	if pubFlagBefore {
-		t.Fatal("unpublished fast path unexpectedly set leaseFlagPublished")
+	if _, _, leaked := db.StoredPublishedLeaseSet(store.Key, now+1_000); leaked {
+		t.Fatal("unpublished fast path unexpectedly leaked into published SubDB")
 	}
-	// 3. Identical active re-store with published=true promotes leaseFlagPublished.
+	if _, _, ok := db.StoredLeaseSet(store.Key); !ok {
+		t.Fatal("unpublished store missing from StoredLeaseSet")
+	}
+	// 3. Published store admits into the public floodfill SubDB.
 	if err := db.HandleDatabaseStoreAsPublished(store, false, now+2_000, true); err != nil {
-		t.Fatalf("identical published re-store: %v", err)
+		t.Fatalf("published store: %v", err)
 	}
-	db.leasesMu.RLock()
-	slot, ok = db.leases[store.Key]
-	pubFlag := ok && db.leaseSlots[slot].flags&leaseFlagPublished != 0
-	db.leasesMu.RUnlock()
-	if !pubFlag {
-		t.Fatal("identical fast path failed to promote leaseFlagPublished")
+	if _, _, ok := db.StoredPublishedLeaseSet(store.Key, now+2_000); !ok {
+		t.Fatal("published store missing from StoredPublishedLeaseSet")
+	}
+	// 3b. Identical active re-store (published) hits fast path cleanly.
+	if err := db.HandleDatabaseStoreAsPublished(store, false, now+2_500, true); err != nil {
+		t.Fatalf("identical published re-store: %v", err)
 	}
 
 	// 4. Corrupted signature byte must miss fast path and fail verification.
@@ -433,5 +433,924 @@ func BenchmarkDatabaseStoreIdenticalLeaseSet2(b *testing.B) {
 		if err := db.HandleDatabaseStoreAsPublished(store, false, now+1_000, true); err != nil {
 			b.Fatal(err)
 		}
+	}
+}
+
+func TestDatabaseSubDBIsolationBlocksStalePromotionVanishingAndEvictionOracles(t *testing.T) {
+	const now = uint64(1_750_000_000_000)
+	db := NewDatabase(foundation.Hash{}, DefaultBucketCapacity)
+	dest, err := foundation.GenerateLocalDestination()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(dest.ReleaseSensitive)
+	local, err := NewLocalLeaseSet2(dest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := make([]byte, foundation.NetworkDatabaseMaxLeaseSetBytes)
+	if err := local.ReplaceInboundLeases([]foundation.NetworkDatabaseLease{
+		{Gateway: foundation.Hash{1}, TunnelID: 10, EndDate: now + 600_000},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	n1, err := local.MarshalTo(raw, now, dest.Sign)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gen1Wire := append([]byte(nil), raw[:n1]...)
+	gen1Store := foundation.I2NPDatabaseStoreMessage{Key: dest.Hash(), Type: foundation.I2NPStoreLeaseSet2, Data: gen1Wire}
+
+	if err := local.ReplaceInboundLeases([]foundation.NetworkDatabaseLease{
+		{Gateway: foundation.Hash{2}, TunnelID: 20, EndDate: now + 600_000},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	n2, err := local.MarshalTo(raw, now+5_000, dest.Sign)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gen2Wire := append([]byte(nil), raw[:n2]...)
+	gen2Store := foundation.I2NPDatabaseStoreMessage{Key: dest.Hash(), Type: foundation.I2NPStoreLeaseSet2, Data: gen2Wire}
+
+	// 1. Stale-store promotion oracle (local SubDB):
+	// Local destination admits gen2 into localLeases; attacker pushes older gen1 as published=true.
+	// Floodfill StoredPublishedLeaseSet must serve ONLY gen1 (never promoting gen2),
+	// while local routing StoredLeaseSet continues returning authoritative gen2.
+	if err := db.AdmitLocalLeaseSet(gen2Store, now+5_000); err != nil {
+		t.Fatalf("AdmitLocalLeaseSet(gen2): %v", err)
+	}
+	if err := db.HandleDatabaseStoreAsPublished(gen1Store, true, now+5_000, true); err != nil {
+		t.Fatalf("HandleDatabaseStore(gen1): %v", err)
+	}
+	if _, pubWire, ok := db.StoredPublishedLeaseSet(dest.Hash(), now+5_000); !ok || !bytes.Equal(pubWire, gen1Wire) {
+		t.Fatal("stale published store promoted local gen2 or failed to store gen1 in public SubDB")
+	}
+	if _, localWire, ok := db.StoredLeaseSet(dest.Hash()); !ok || !bytes.Equal(localWire, gen2Wire) {
+		t.Fatal("remote published store clobbered local SubDB gen2")
+	}
+
+	// 2. Published-to-unpublished vanishing oracle:
+	// Local destination rotates to gen3 via AdmitLocalLeaseSet while public SubDB holds gen1.
+	// Public SubDB must keep serving gen1 (no vanishing side channel).
+	if err := local.ReplaceInboundLeases([]foundation.NetworkDatabaseLease{
+		{Gateway: foundation.Hash{3}, TunnelID: 30, EndDate: now + 600_000},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	n3, err := local.MarshalTo(raw, now+10_000, dest.Sign)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gen3Wire := append([]byte(nil), raw[:n3]...)
+	gen3Store := foundation.I2NPDatabaseStoreMessage{Key: dest.Hash(), Type: foundation.I2NPStoreLeaseSet2, Data: gen3Wire}
+	if err := db.AdmitLocalLeaseSet(gen3Store, now+10_000); err != nil {
+		t.Fatalf("AdmitLocalLeaseSet(gen3): %v", err)
+	}
+	if _, pubWire, ok := db.StoredPublishedLeaseSet(dest.Hash(), now+10_000); !ok || !bytes.Equal(pubWire, gen1Wire) {
+		t.Fatal("local rotation caused public SubDB gen1 to vanish")
+	}
+	if _, localWire, ok := db.StoredLeaseSet(dest.Hash()); !ok || !bytes.Equal(localWire, gen3Wire) {
+		t.Fatal("StoredLeaseSet did not return updated local gen3")
+	}
+
+	// 3. Stale-store promotion oracle (private lookup SubDB):
+	// Private lookup resolves remote target's gen2; attacker pushes gen1 as published=true.
+	// Public SubDB must serve ONLY gen1 (never promoting private gen2).
+	remoteDest, err := foundation.GenerateLocalDestination()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(remoteDest.ReleaseSensitive)
+	remoteLocal, err := NewLocalLeaseSet2(remoteDest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := remoteLocal.ReplaceInboundLeases([]foundation.NetworkDatabaseLease{
+		{Gateway: foundation.Hash{4}, TunnelID: 40, EndDate: now + 600_000},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rn1, err := remoteLocal.MarshalTo(raw, now, remoteDest.Sign)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rGen1 := append([]byte(nil), raw[:rn1]...)
+	rn2, err := remoteLocal.MarshalTo(raw, now+5_000, remoteDest.Sign)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rGen2 := append([]byte(nil), raw[:rn2]...)
+	if err := db.HandleDatabaseStoreAsPublished(foundation.I2NPDatabaseStoreMessage{
+		Key: remoteDest.Hash(), Type: foundation.I2NPStoreLeaseSet2, Data: rGen2,
+	}, false, now+5_000, false); err != nil {
+		t.Fatalf("private store rGen2: %v", err)
+	}
+	if err := db.HandleDatabaseStoreAsPublished(foundation.I2NPDatabaseStoreMessage{
+		Key: remoteDest.Hash(), Type: foundation.I2NPStoreLeaseSet2, Data: rGen1,
+	}, true, now+5_000, true); err != nil {
+		t.Fatalf("public store rGen1: %v", err)
+	}
+	if _, pubWire, ok := db.StoredPublishedLeaseSet(remoteDest.Hash(), now+5_000); !ok || !bytes.Equal(pubWire, rGen1) {
+		t.Fatal("stale public store promoted private lookup rGen2")
+	}
+	if _, bestWire, ok := db.StoredLeaseSet(remoteDest.Hash()); !ok || !bytes.Equal(bestWire, rGen2) {
+		t.Fatal("StoredLeaseSet did not prefer newer private rGen2 over older public rGen1")
+	}
+
+	// 4. Remote cache eviction isolation:
+	// Flooding both public and private caches beyond capacity must never evict localSubDB gen3.
+	db.leasesMu.Lock()
+	db.publishedLeases.maxLeases = 2
+	db.privateLeases.maxLeases = 2
+	db.leasesMu.Unlock()
+	for i := range 5 {
+		dummyDest, err := foundation.GenerateLocalDestination()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(dummyDest.ReleaseSensitive)
+		dummyLS, err := NewLocalLeaseSet2(dummyDest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := dummyLS.ReplaceInboundLeases([]foundation.NetworkDatabaseLease{
+			{Gateway: foundation.Hash{byte(i + 50)}, TunnelID: uint32(i + 50), EndDate: now + 600_000},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		dn, err := dummyLS.MarshalTo(raw, now+10_000, dummyDest.Sign)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dStore := foundation.I2NPDatabaseStoreMessage{Key: dummyDest.Hash(), Type: foundation.I2NPStoreLeaseSet2, Data: append([]byte(nil), raw[:dn]...)}
+		if err := db.HandleDatabaseStoreAsPublished(dStore, true, now+10_000, true); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.HandleDatabaseStoreAsPublished(dStore, false, now+10_000, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, localWire, ok := db.StoredLeaseSet(dest.Hash()); !ok || !bytes.Equal(localWire, gen3Wire) {
+		t.Fatal("remote public/private cache flood evicted local destination LeaseSet")
+	}
+
+	// 5. Header-expired LS2 (Expires=0, Published=now-2m) must be rejected even with a live lease.
+	id, err := dest.Identity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	signModifiedLS2 := func(base []byte, published uint32, expires uint16) []byte {
+		mod := append([]byte(nil), base...)
+		pubOff := len(id.Bytes())
+		binary.BigEndian.PutUint32(mod[pubOff:pubOff+4], published)
+		binary.BigEndian.PutUint16(mod[pubOff+4:pubOff+6], expires)
+		sigLen, _ := id.SigningKeyType().SignatureLen()
+		prefixed := append([]byte{byte(foundation.I2NPStoreLeaseSet2)}, mod[:len(mod)-sigLen]...)
+		sig, signErr := dest.Sign(prefixed)
+		if signErr != nil {
+			t.Fatal(signErr)
+		}
+		copy(mod[len(mod)-sigLen:], sig)
+		return mod
+	}
+	expiredWire := signModifiedLS2(gen1Wire, uint32((now-120_000)/1000), 0)
+	if err := db.HandleDatabaseStore(foundation.I2NPDatabaseStoreMessage{
+		Key: dest.Hash(), Type: foundation.I2NPStoreLeaseSet2, Data: expiredWire,
+	}, true, now); !errors.Is(err, ErrLeaseSetExpired) {
+		t.Fatalf("header-expired LS2 err = %v, want ErrLeaseSetExpired", err)
+	}
+	// 5b. Zero-lifetime Expires=0 at Published==now must reject immediately (not live 60s).
+	zeroExpWire := signModifiedLS2(gen1Wire, uint32(now/1000), 0)
+	if err := db.HandleDatabaseStore(foundation.I2NPDatabaseStoreMessage{
+		Key: dest.Hash(), Type: foundation.I2NPStoreLeaseSet2, Data: zeroExpWire,
+	}, true, now); !errors.Is(err, ErrLeaseSetExpired) {
+		t.Fatalf("zero-Expires LS2 at now err = %v, want ErrLeaseSetExpired", err)
+	}
+	// 5c. Far-future Published (0xffffffff) with normal live leases must reject with ErrLeaseSetFuture.
+	futurePubWire := signModifiedLS2(gen1Wire, ^uint32(0), 60)
+	if err := db.HandleDatabaseStore(foundation.I2NPDatabaseStoreMessage{
+		Key: dest.Hash(), Type: foundation.I2NPStoreLeaseSet2, Data: futurePubWire,
+	}, true, now); !errors.Is(err, ErrLeaseSetFuture) {
+		t.Fatalf("far-future Published LS2 err = %v, want ErrLeaseSetFuture", err)
+	}
+	// 5d. Short Header.Expires=60 cannot mask a far-future lease EndDate (> now+16m) from ErrLeaseSetFuture.
+	farFutureLocal, err := NewLocalLeaseSet2(dest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := farFutureLocal.ReplaceInboundLeases([]foundation.NetworkDatabaseLease{
+		{Gateway: foundation.Hash{9}, TunnelID: 99, EndDate: now + 3_600_000}, // +60m > +16m
+	}); err != nil {
+		t.Fatal(err)
+	}
+	fn, err := farFutureLocal.MarshalTo(raw, now, dest.Sign)
+	if err != nil {
+		t.Fatal(err)
+	}
+	maskedFutureWire := signModifiedLS2(raw[:fn], uint32(now/1000), 60)
+	if err := db.HandleDatabaseStore(foundation.I2NPDatabaseStoreMessage{
+		Key: dest.Hash(), Type: foundation.I2NPStoreLeaseSet2, Data: maskedFutureWire,
+	}, true, now); !errors.Is(err, ErrLeaseSetFuture) {
+		t.Fatalf("short-header-masked far-future LS2 err = %v, want ErrLeaseSetFuture", err)
+	}
+
+	// 6. MetaLeaseSet with headerExpires > meta-lease EndDate expires at meta-lease latest
+	// (no zombie floodfill serving past meta-lease expiry), and far-future Published rejects.
+	buildMeta := func(published uint32, expires uint16, leaseEnd uint32) []byte {
+		metaRaw := id.Bytes()
+		body := make([]byte, 0, len(metaRaw)+8+2+1+40+1+64)
+		body = append(body, metaRaw...)
+		body = binary.BigEndian.AppendUint32(body, published)
+		body = binary.BigEndian.AppendUint16(body, expires)
+		body = binary.BigEndian.AppendUint16(body, 0)
+		body = binary.BigEndian.AppendUint16(body, 0)
+		body = append(body, 1)
+		var lh foundation.Hash
+		lh[0] = 7
+		body = append(body, lh[:]...)
+		body = append(body, 0, 0, 3, 1)
+		body = binary.BigEndian.AppendUint32(body, leaseEnd)
+		body = append(body, 0)
+		prefixed := append([]byte{byte(foundation.I2NPStoreMetaLeaseSet)}, body...)
+		sig, signErr := dest.Sign(prefixed)
+		if signErr != nil {
+			t.Fatal(signErr)
+		}
+		return append(body, sig...)
+	}
+	metaDB := NewDatabase(foundation.Hash{}, DefaultBucketCapacity)
+	zombieMeta := buildMeta(^uint32(0), 65535, uint32((now+600_000)/1000))
+	if err := metaDB.HandleDatabaseStore(foundation.I2NPDatabaseStoreMessage{
+		Key: dest.Hash(), Type: foundation.I2NPStoreMetaLeaseSet, Data: zombieMeta,
+	}, true, now); !errors.Is(err, ErrLeaseSetFuture) {
+		t.Fatalf("year-2106 MetaLeaseSet err = %v, want ErrLeaseSetFuture", err)
+	}
+	shortMeta := buildMeta(uint32(now/1000), 3600, uint32((now+60_000)/1000))
+	if err := metaDB.HandleDatabaseStore(foundation.I2NPDatabaseStoreMessage{
+		Key: dest.Hash(), Type: foundation.I2NPStoreMetaLeaseSet, Data: shortMeta,
+	}, true, now); err != nil {
+		t.Fatalf("valid MetaLeaseSet store: %v", err)
+	}
+	// At now+3m (> meta-lease EndDate + 60s fudge): StoredPublishedLeaseSet must NOT serve it,
+	// and ExpireLeases must remove it even though header Expires was 3600s.
+	if _, _, served := metaDB.StoredPublishedLeaseSet(dest.Hash(), now+3*60_000); served {
+		t.Fatal("expired MetaLeaseSet remained served past its meta-lease EndDate")
+	}
+	if removed := metaDB.ExpireLeases(now + 3*60_000); removed != 1 {
+		t.Fatalf("ExpireLeases(MetaLeaseSet past meta-lease EndDate) removed %d, want 1", removed)
+	}
+
+	// 7. Canary LeaseSet reverse-isolation: client resolution (StoredLeaseSet, LeaseSet2,
+	// hasUnexpiredLease, LeaseSetRevision) reads strictly localLeases + privateLeases and
+	// NEVER consults publishedLeases, even when publishedLeases holds a newer Published.
+	tieDB := NewDatabase(foundation.Hash{}, DefaultBucketCapacity)
+	tieDest, err := foundation.GenerateLocalDestination()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(tieDest.ReleaseSensitive)
+	tieLocal, err := NewLocalLeaseSet2(tieDest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tieLocal.ReplaceInboundLeases([]foundation.NetworkDatabaseLease{
+		{Gateway: foundation.Hash{1}, TunnelID: 101, EndDate: now + 600_000},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	tn1, err := tieLocal.MarshalTo(raw, now+30_000, tieDest.Sign)
+	if err != nil {
+		t.Fatal(err)
+	}
+	canaryPub := append([]byte(nil), raw[:tn1]...)
+	if err := tieDB.HandleDatabaseStoreAsPublished(foundation.I2NPDatabaseStoreMessage{
+		Key: tieDest.Hash(), Type: foundation.I2NPStoreLeaseSet2, Data: canaryPub,
+	}, true, now, true); err != nil {
+		t.Fatal(err)
+	}
+	// Client resolution must NOT see the unsolicited canary in publishedLeases.
+	if _, _, ok := tieDB.StoredLeaseSet(tieDest.Hash()); ok {
+		t.Fatal("StoredLeaseSet leaked canary LeaseSet2 from publishedLeases")
+	}
+	if _, ok := tieDB.LeaseSet2(tieDest.Hash()); ok {
+		t.Fatal("LeaseSet2 leaked canary from publishedLeases")
+	}
+	if tieDB.hasUnexpiredLease(tieDest.Hash(), now) || tieDB.LeaseSetRevision(tieDest.Hash()) != 0 {
+		t.Fatal("hasUnexpiredLease or LeaseSetRevision consulted publishedLeases")
+	}
+	// Genuine older private lookup reply in privateLeases must NOT be overridden by
+	// the newer canary in publishedLeases.
+	if err := tieLocal.ReplaceInboundLeases([]foundation.NetworkDatabaseLease{
+		{Gateway: foundation.Hash{2}, TunnelID: 202, EndDate: now + 600_000},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	tn2, err := tieLocal.MarshalTo(raw, now, tieDest.Sign)
+	if err != nil {
+		t.Fatal(err)
+	}
+	privHonest := append([]byte(nil), raw[:tn2]...)
+	if err := tieDB.HandleDatabaseStoreAsPublished(foundation.I2NPDatabaseStoreMessage{
+		Key: tieDest.Hash(), Type: foundation.I2NPStoreLeaseSet2, Data: privHonest,
+	}, false, now, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, gotWire, ok := tieDB.StoredLeaseSet(tieDest.Hash()); !ok || !bytes.Equal(gotWire, privHonest) {
+		t.Fatal("newer publishedLeases canary overrode privateLeases")
+	}
+	if err := tieDB.AdmitLocalLeaseSet(foundation.I2NPDatabaseStoreMessage{
+		Key: tieDest.Hash(), Type: foundation.I2NPStoreLeaseSet2, Data: privHonest,
+	}, now); err != nil {
+		t.Fatal(err)
+	}
+	// ExpireLeases sweeps all 3 SubDBs (publishedLeases, privateLeases, localLeases).
+	if removed := tieDB.ExpireLeases(now + 700_000); removed != 3 {
+		t.Fatalf("ExpireLeases across all 3 SubDBs removed %d, want 3", removed)
+	}
+
+	// 8. Identical fast paths (both HandleDatabaseStoreAsPublished and AdmitLocalLeaseSet)
+	// enforce Published <= seenAt + 60s on a 2-minute clock step-back for LS2, MetaLS, and ELS2.
+	stepBackDB := NewDatabase(foundation.Hash{}, DefaultBucketCapacity)
+	ls2Store := foundation.I2NPDatabaseStoreMessage{Key: tieDest.Hash(), Type: foundation.I2NPStoreLeaseSet2, Data: privHonest}
+	if err := stepBackDB.HandleDatabaseStoreAsPublished(ls2Store, true, now, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := stepBackDB.AdmitLocalLeaseSet(ls2Store, now); err != nil {
+		t.Fatal(err)
+	}
+	// 10-minute lease re-admitted at now - 2m passes validateLeaseSetRange (+12m <= +16m)
+	// but MUST fail Published <= seenAt + 60s on both fast paths.
+	if err := stepBackDB.HandleDatabaseStoreAsPublished(ls2Store, true, now-120_000, true); !errors.Is(err, ErrLeaseSetFuture) {
+		t.Fatalf("identical LS2 fast path at now-2m = %v, want ErrLeaseSetFuture", err)
+	}
+	if err := stepBackDB.AdmitLocalLeaseSet(ls2Store, now-120_000); !errors.Is(err, ErrLeaseSetFuture) {
+		t.Fatalf("identical local LS2 fast path at now-2m = %v, want ErrLeaseSetFuture", err)
+	}
+	metaStore := foundation.I2NPDatabaseStoreMessage{Key: dest.Hash(), Type: foundation.I2NPStoreMetaLeaseSet, Data: shortMeta}
+	if err := stepBackDB.HandleDatabaseStoreAsPublished(metaStore, true, now, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := stepBackDB.HandleDatabaseStoreAsPublished(metaStore, true, now-120_000, true); !errors.Is(err, ErrLeaseSetFuture) {
+		t.Fatalf("identical MetaLS fast path at now-2m = %v, want ErrLeaseSetFuture", err)
+	}
+	elsDest, _, elsLocal, elsBase := encryptedTestSet(t, EncryptedLeaseSetAuthorization{})
+	defer elsDest.ReleaseSensitive()
+	elsBuf := make([]byte, foundation.NetworkDatabaseMaxLeaseSetBytes)
+	// Use 10m lease so ELS2 passes validateLeaseSetRange (+10m <= +16m) at elsBase.
+	if err := elsLocal.innerLeaseSet().ReplaceInboundLeases([]foundation.NetworkDatabaseLease{
+		{Gateway: foundation.Hash{1}, TunnelID: 7, EndDate: elsBase + 600_000},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	elsN, err := elsLocal.MarshalTo(elsBuf, elsBase)
+	if err != nil {
+		t.Fatal(err)
+	}
+	elsParsed, err := foundation.NetworkDatabaseParseEncryptedLeaseSet(elsBuf[:elsN])
+	if err != nil {
+		t.Fatal(err)
+	}
+	elsStore := foundation.I2NPDatabaseStoreMessage{Key: elsParsed.Hash(), Type: foundation.I2NPStoreEncryptedLeaseSet, Data: elsBuf[:elsN]}
+	if err := stepBackDB.HandleDatabaseStoreAsPublished(elsStore, true, elsBase, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := stepBackDB.AdmitLocalLeaseSet(elsStore, elsBase); err != nil {
+		t.Fatal(err)
+	}
+	if err := stepBackDB.HandleDatabaseStoreAsPublished(elsStore, true, elsBase-120_000, true); !errors.Is(err, ErrLeaseSetFuture) {
+		t.Fatalf("identical ELS2 fast path at now-2m = %v, want ErrLeaseSetFuture", err)
+	}
+	if err := stepBackDB.AdmitLocalLeaseSet(elsStore, elsBase-120_000); !errors.Is(err, ErrLeaseSetFuture) {
+		t.Fatalf("identical local ELS2 fast path at now-2m = %v, want ErrLeaseSetFuture", err)
+	}
+}
+
+func TestDatabaseExpireLeasesPrunesLocalLastPublished(t *testing.T) {
+	dest, err := foundation.GenerateLocalDestination()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dest.ReleaseSensitive()
+	local2, err := NewLocalLeaseSet2(dest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := uint64(1_750_000_000_000)
+	if err := local2.ReplaceInboundLeases([]foundation.NetworkDatabaseLease{
+		{Gateway: foundation.Hash{1}, TunnelID: 7, EndDate: now + 300_000},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, foundation.NetworkDatabaseMaxLeaseSetBytes)
+	n, err := local2.MarshalTo(buf, now, dest.Sign)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := NewDatabase(foundation.Hash{9}, DefaultBucketCapacity)
+	store := foundation.I2NPDatabaseStoreMessage{Key: dest.Hash(), Type: foundation.I2NPStoreLeaseSet2, Data: buf[:n]}
+	if err := db.AdmitLocalLeaseSet(store, now); err != nil {
+		t.Fatal(err)
+	}
+
+	// While active in localLeases, ExpireLeases retains localLastPublished.
+	db.ExpireLeases(now + 120_000)
+	if sec, ok := db.localLeaseSetPublishedSec(dest.Hash(), foundation.I2NPStoreLeaseSet2); !ok || sec != now/1000 {
+		t.Fatalf("active localLastPublished = (%d, %t), want (%d, true)", sec, ok, now/1000)
+	}
+
+	// After removal, localLastPublished survives within the 60s clock-fudge window.
+	db.RemoveLocalLeaseSet(dest.Hash())
+	db.ExpireLeases(now + LeaseSetClockFudgeMillis)
+	if sec, ok := db.localLeaseSetPublishedSec(dest.Hash(), foundation.I2NPStoreLeaseSet2); !ok || sec != now/1000 {
+		t.Fatalf("within-fudge localLastPublished = (%d, %t), want (%d, true)", sec, ok, now/1000)
+	}
+
+	// Once past the 60s fudge window and inactive, ExpireLeases prunes the entry.
+	db.ExpireLeases(now + LeaseSetClockFudgeMillis + 1_000)
+	if sec, ok := db.localLeaseSetPublishedSec(dest.Hash(), foundation.I2NPStoreLeaseSet2); ok {
+		t.Fatalf("stale inactive localLastPublished survived ExpireLeases: sec=%d", sec)
+	}
+}
+
+func TestDatabaseRejectsUnpublishedFlagOnFloodfillAdmission(t *testing.T) {
+	dest, err := foundation.GenerateLocalDestination()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dest.ReleaseSensitive()
+	now := uint64(1_750_000_000_000)
+	pubSec := uint32(now / 1000)
+
+	// Build a valid signed LeaseSet2 carrying Proposal 123 FLAG_UNPUBLISHED (0x0002).
+	id, err := dest.Identity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var body []byte
+	body = append(body, id.Bytes()...)
+	body = binary.BigEndian.AppendUint32(body, pubSec)
+	body = binary.BigEndian.AppendUint16(body, 600)
+	body = binary.BigEndian.AppendUint16(body, leaseSetUnpublishedFlag)
+	body = binary.BigEndian.AppendUint16(body, 0) // empty options mapping
+	body = append(body, 1)                        // 1 encryption key (X25519)
+	body = binary.BigEndian.AppendUint16(body, uint16(foundation.CryptoX25519))
+	body = binary.BigEndian.AppendUint16(body, 32)
+	body = append(body, make([]byte, 32)...)
+	body = append(body, 1) // 1 lease
+	gw := foundation.Hash{7}
+	body = append(body, gw[:]...)
+	body = binary.BigEndian.AppendUint32(body, 42)
+	body = binary.BigEndian.AppendUint32(body, pubSec+600)
+	signed := append([]byte{byte(foundation.I2NPStoreLeaseSet2)}, body...)
+	sig, err := dest.Sign(signed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wireLS2 := append(body, sig...)
+	store := foundation.I2NPDatabaseStoreMessage{Key: dest.Hash(), Type: foundation.I2NPStoreLeaseSet2, Data: wireLS2}
+
+	db := NewDatabase(foundation.Hash{9}, DefaultBucketCapacity)
+	if err := db.HandleDatabaseStoreAsPublished(store, true, now, true); !errors.Is(err, ErrLeaseSetUnpublished) {
+		t.Fatalf("published admission of FLAG_UNPUBLISHED LS2 = %v, want ErrLeaseSetUnpublished", err)
+	}
+	if _, _, ok := db.StoredPublishedLeaseSet(dest.Hash(), now); ok {
+		t.Fatal("FLAG_UNPUBLISHED LS2 entered publishedLeases")
+	}
+	// Private/Garlic admission (published == false) MUST still accept FLAG_UNPUBLISHED.
+	if err := db.HandleDatabaseStoreAsPublished(store, false, now, false); err != nil {
+		t.Fatalf("private admission of FLAG_UNPUBLISHED LS2 = %v, want nil", err)
+	}
+	if _, ok := db.LeaseSet2(dest.Hash()); !ok {
+		t.Fatal("FLAG_UNPUBLISHED LS2 missing from privateLeases")
+	}
+	// admitLocalAndPublishedLeaseSet admits locally without mirroring FLAG_UNPUBLISHED into publishedLeases.
+	localDB := NewDatabase(foundation.Hash{9}, DefaultBucketCapacity)
+	if err := localDB.admitLocalAndPublishedLeaseSet(store, now); err != nil {
+		t.Fatalf("admitLocalAndPublishedLeaseSet(FLAG_UNPUBLISHED) = %v, want nil", err)
+	}
+	if _, _, ok := localDB.StoredLocalLeaseSet(dest.Hash()); !ok {
+		t.Fatal("FLAG_UNPUBLISHED LS2 missing from localLeases")
+	}
+	if _, _, ok := localDB.StoredPublishedLeaseSet(dest.Hash(), now); ok {
+		t.Fatal("FLAG_UNPUBLISHED LS2 mirrored into publishedLeases")
+	}
+
+	// MetaLeaseSet FLAG_UNPUBLISHED: rejected on published admission, accepted on private.
+	var metaBody []byte
+	metaBody = append(metaBody, id.Bytes()...)
+	metaBody = binary.BigEndian.AppendUint32(metaBody, pubSec)
+	metaBody = binary.BigEndian.AppendUint16(metaBody, 600)
+	metaBody = binary.BigEndian.AppendUint16(metaBody, leaseSetUnpublishedFlag)
+	metaBody = binary.BigEndian.AppendUint16(metaBody, 0) // empty options
+	metaBody = append(metaBody, 1)                        // 1 meta entry
+	metaBody = append(metaBody, gw[:]...)
+	metaBody = append(metaBody, 0, 0, 3, 1) // type=3 LS2, cost=1
+	metaBody = binary.BigEndian.AppendUint32(metaBody, pubSec+600)
+	metaBody = append(metaBody, 0) // 0 revocations
+	metaSigned := append([]byte{byte(foundation.I2NPStoreMetaLeaseSet)}, metaBody...)
+	metaSig, err := dest.Sign(metaSigned)
+	if err != nil {
+		t.Fatal(err)
+	}
+	metaStore := foundation.I2NPDatabaseStoreMessage{Key: dest.Hash(), Type: foundation.I2NPStoreMetaLeaseSet, Data: append(metaBody, metaSig...)}
+	metaDB := NewDatabase(foundation.Hash{9}, DefaultBucketCapacity)
+	if err := metaDB.HandleDatabaseStoreAsPublished(metaStore, true, now, true); !errors.Is(err, ErrLeaseSetUnpublished) {
+		t.Fatalf("published admission of FLAG_UNPUBLISHED MetaLS = %v, want ErrLeaseSetUnpublished", err)
+	}
+	if err := metaDB.HandleDatabaseStoreAsPublished(metaStore, false, now, false); err != nil {
+		t.Fatalf("private admission of FLAG_UNPUBLISHED MetaLS = %v, want nil", err)
+	}
+
+	// EncryptedLeaseSet FLAG_UNPUBLISHED: rejected unconditionally on both published and private.
+	elsDest, _, elsLocal, elsBase := encryptedTestSet(t, EncryptedLeaseSetAuthorization{})
+	defer elsDest.ReleaseSensitive()
+	if err := elsLocal.innerLeaseSet().ReplaceInboundLeases([]foundation.NetworkDatabaseLease{
+		{Gateway: foundation.Hash{1}, TunnelID: 7, EndDate: elsBase + 600_000},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	elsBuf := make([]byte, foundation.NetworkDatabaseMaxLeaseSetBytes)
+	elsN, err := elsLocal.MarshalTo(elsBuf, elsBase)
+	if err != nil {
+		t.Fatal(err)
+	}
+	elsParsed, err := foundation.NetworkDatabaseParseEncryptedLeaseSet(elsBuf[:elsN])
+	if err != nil {
+		t.Fatal(err)
+	}
+	elsPriv, elsBlinded, err := elsDest.EncryptedLeaseSetBlinding(time.Unix(int64(elsParsed.Published), 0).UTC(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clear(elsPriv[:])
+	var unpubELS []byte
+	unpubELS = binary.BigEndian.AppendUint16(unpubELS, uint16(foundation.SigningRedDSASHA512Ed25519))
+	unpubELS = append(unpubELS, elsBlinded[:]...)
+	unpubELS = binary.BigEndian.AppendUint32(unpubELS, elsParsed.Published)
+	unpubELS = binary.BigEndian.AppendUint16(unpubELS, elsParsed.Expires)
+	unpubELS = binary.BigEndian.AppendUint16(unpubELS, leaseSetUnpublishedFlag)
+	unpubELS = binary.BigEndian.AppendUint16(unpubELS, uint16(len(elsParsed.EncryptedData)))
+	unpubELS = append(unpubELS, elsParsed.EncryptedData...)
+	unpubELSSig, err := foundation.Red25519Sign(elsPriv, append([]byte{byte(foundation.I2NPStoreEncryptedLeaseSet)}, unpubELS...))
+	if err != nil {
+		t.Fatal(err)
+	}
+	unpubELSWire := append(unpubELS, unpubELSSig...)
+	unpubELSParsed, err := foundation.NetworkDatabaseParseEncryptedLeaseSet(unpubELSWire)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unpubELSStore := foundation.I2NPDatabaseStoreMessage{Key: unpubELSParsed.Hash(), Type: foundation.I2NPStoreEncryptedLeaseSet, Data: unpubELSWire}
+	elsDB := NewDatabase(foundation.Hash{9}, DefaultBucketCapacity)
+	if err := elsDB.HandleDatabaseStoreAsPublished(unpubELSStore, true, elsBase, true); !errors.Is(err, ErrLeaseSetUnpublished) {
+		t.Fatalf("published admission of FLAG_UNPUBLISHED ELS2 = %v, want ErrLeaseSetUnpublished", err)
+	}
+	if err := elsDB.HandleDatabaseStoreAsPublished(unpubELSStore, false, elsBase, false); !errors.Is(err, ErrLeaseSetUnpublished) {
+		t.Fatalf("private admission of FLAG_UNPUBLISHED ELS2 = %v, want ErrLeaseSetUnpublished", err)
+	}
+}
+
+func TestDatabasePerDestinationPrivateSubDBIsolation(t *testing.T) {
+	now := uint64(1_750_000_000_000)
+	target, err := foundation.GenerateLocalDestination()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer target.ReleaseSensitive()
+	ls2, err := NewLocalLeaseSet2(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ls2.ReplaceInboundLeases([]foundation.NetworkDatabaseLease{
+		{Gateway: foundation.Hash{1}, TunnelID: 7, EndDate: now + 300_000},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	raw := make([]byte, foundation.NetworkDatabaseMaxLeaseSetBytes)
+	n, err := ls2.MarshalTo(raw, now, target.Sign)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := foundation.I2NPDatabaseStoreMessage{Key: target.Hash(), Type: foundation.I2NPStoreLeaseSet2, Data: raw[:n]}
+
+	destA := foundation.Hash{0x11}
+	destB := foundation.Hash{0x22}
+	db := NewDatabase(foundation.Hash{9}, DefaultBucketCapacity)
+	if err := db.AdmitPrivateLeaseSet(destA, store, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := db.LeaseSet2For(destA, target.Hash()); !ok {
+		t.Fatal("target missing from destA private SubDB")
+	}
+	if _, ok := db.LeaseSet2For(destB, target.Hash()); ok {
+		t.Fatal("destA private SubDB leaked into destB private SubDB")
+	}
+	if _, ok := db.LeaseSet2(target.Hash()); ok {
+		t.Fatal("destA private SubDB leaked into default private SubDB")
+	}
+	if _, _, ok := db.StoredPublishedLeaseSet(target.Hash(), now); ok {
+		t.Fatal("destA private SubDB leaked into publishedLeases")
+	}
+
+	// Admit into destB as well; RemovePrivateSubDB(destA) must only clear destA.
+	if err := db.AdmitPrivateLeaseSet(destB, store, now); err != nil {
+		t.Fatal(err)
+	}
+	db.RemovePrivateSubDB(destA)
+	if _, ok := db.LeaseSet2For(destA, target.Hash()); ok {
+		t.Fatal("destA private SubDB survived RemovePrivateSubDB")
+	}
+	if _, ok := db.LeaseSet2For(destB, target.Hash()); !ok {
+		t.Fatal("RemovePrivateSubDB(destA) disturbed destB private SubDB")
+	}
+
+	// ExpireLeases sweeps expired per-destination entries and deletes empty maps.
+	if removed := db.ExpireLeases(now + 400_000); removed != 1 {
+		t.Fatalf("ExpireLeases removed = %d, want 1", removed)
+	}
+	db.leasesMu.RLock()
+	remainingMaps := len(db.privateSubDBs)
+	db.leasesMu.RUnlock()
+	if remainingMaps != 0 {
+		t.Fatalf("empty privateSubDBs map retained after ExpireLeases: len=%d", remainingMaps)
+	}
+}
+
+func TestDatabasePrivateSubDBBoundsAndRegistrationLifecycle(t *testing.T) {
+	now := uint64(1_750_000_000_000)
+	destA := foundation.Hash{0x11}
+	destB := foundation.Hash{0x22}
+
+	makeSignedLS2 := func(t *testing.T, unpublished bool) (foundation.Hash, foundation.I2NPDatabaseStoreMessage) {
+		t.Helper()
+		dest, err := foundation.GenerateLocalDestination()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer dest.ReleaseSensitive()
+		ls2, err := NewLocalLeaseSet2(dest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ls2.SetUnpublished(unpublished)
+		if err := ls2.ReplaceInboundLeases([]foundation.NetworkDatabaseLease{
+			{Gateway: foundation.Hash{1}, TunnelID: 7, EndDate: now + 300_000},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		raw := make([]byte, foundation.NetworkDatabaseMaxLeaseSetBytes)
+		n, err := ls2.MarshalTo(raw, now, dest.Sign)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return dest.Hash(), foundation.I2NPDatabaseStoreMessage{Key: dest.Hash(), Type: foundation.I2NPStoreLeaseSet2, Data: raw[:n]}
+	}
+
+	// 1. LocalLeaseSet2.SetUnpublished(true) emits FLAG_UNPUBLISHED (0x0002),
+	// is rejected on floodfill admission, accepted in local/private SubDBs, and
+	// hidden from co-located destinations.
+	unpubHash, unpubStore := makeSignedLS2(t, true)
+	pubDB := NewDatabaseForNetwork(foundation.Hash{9}, DefaultBucketCapacity, 2)
+	if err := pubDB.HandleDatabaseStore(unpubStore, true, now); !errors.Is(err, ErrLeaseSetUnpublished) {
+		t.Fatalf("floodfill HandleDatabaseStore(SetUnpublished LS2) = %v, want ErrLeaseSetUnpublished", err)
+	}
+	if err := pubDB.AdmitLocalLeaseSet(unpubStore, now); err != nil {
+		t.Fatalf("AdmitLocalLeaseSet(SetUnpublished LS2) = %v", err)
+	}
+	if _, ok := pubDB.LeaseSet2For(unpubHash, unpubHash); !ok {
+		t.Fatal("unpublished local LS2 missing for its own owner")
+	}
+	if _, ok := pubDB.LeaseSet2For(destA, unpubHash); ok {
+		t.Fatal("unpublished local LS2 leaked to different co-located owner")
+	}
+
+	// 2. On public netId=2 or whenever SetIsolateCrossLocalLeases(true) is
+	// enabled, published localLeases do not short-circuit cross-destination
+	// lookups (preventing local co-location timing bypass).
+	pubLocalHash, pubLocalStore := makeSignedLS2(t, false)
+	if err := pubDB.AdmitLocalLeaseSet(pubLocalStore, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := pubDB.LeaseSet2For(pubLocalHash, pubLocalHash); !ok {
+		t.Fatal("public local LS2 missing for own owner")
+	}
+	if _, ok := pubDB.LeaseSet2For(destA, pubLocalHash); ok {
+		t.Fatal("public netId=2 localLeases short-circuited cross-destination lookup")
+	}
+	isoDB := NewDatabaseForNetwork(foundation.Hash{9}, DefaultBucketCapacity, 42)
+	isoDB.SetIsolateCrossLocalLeases(true)
+	if err := isoDB.AdmitLocalLeaseSet(pubLocalStore, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := isoDB.LeaseSet2For(pubLocalHash, pubLocalHash); !ok {
+		t.Fatal("isolated local LS2 missing for own owner")
+	}
+	if _, ok := isoDB.LeaseSet2For(destA, pubLocalHash); ok {
+		t.Fatal("SetIsolateCrossLocalLeases(true) leaked localLeases to different co-located owner")
+	}
+
+	// 3. RegisterPrivateSubDB / RemovePrivateSubDB prevents shutdown resurrection
+	// by unregistered or removed owners.
+	regDB := NewDatabase(foundation.Hash{9}, DefaultBucketCapacity)
+	regDB.RegisterPrivateSubDB(destA)
+	regDB.RegisterPrivateSubDB(destB)
+	targetHash, targetStore := makeSignedLS2(t, false)
+	if err := regDB.AdmitPrivateLeaseSet(destA, targetStore, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := regDB.LeaseSet2For(destA, targetHash); !ok {
+		t.Fatal("registered destA SubDB missing admitted target")
+	}
+	regDB.RemovePrivateSubDB(destA)
+	// Late store for removed destA must fail with ErrPrivateSubDBInactive and must NOT resurrect privateSubDBs[destA].
+	if err := regDB.AdmitPrivateLeaseSet(destA, targetStore, now+1_000); !errors.Is(err, ErrPrivateSubDBInactive) {
+		t.Fatalf("late AdmitPrivateLeaseSet(removed destA) = %v, want ErrPrivateSubDBInactive", err)
+	}
+	regDB.leasesMu.RLock()
+	_, resurrected := regDB.privateSubDBs[destA]
+	regDB.leasesMu.RUnlock()
+	if resurrected {
+		t.Fatal("late store resurrected removed privateSubDBs[destA]")
+	}
+	// Unregistered owner cannot allocate a SubDB once registration is active.
+	if err := regDB.AdmitPrivateLeaseSet(foundation.Hash{0x99}, targetStore, now+1_000); !errors.Is(err, ErrPrivateSubDBInactive) {
+		t.Fatalf("unregistered owner store = %v, want ErrPrivateSubDBInactive", err)
+	}
+	regDB.leasesMu.RLock()
+	_, unregCreated := regDB.privateSubDBs[foundation.Hash{0x99}]
+	regDB.leasesMu.RUnlock()
+	if unregCreated {
+		t.Fatal("unregistered owner allocated a privateSubDB")
+	}
+	// Re-registering destA creates a fresh clean SubDB; destB stays intact.
+	if err := regDB.AdmitPrivateLeaseSet(destB, targetStore, now); err != nil {
+		t.Fatal(err)
+	}
+	regDB.RegisterPrivateSubDB(destA)
+	if _, ok := regDB.LeaseSet2For(destA, targetHash); ok {
+		t.Fatal("re-registered destA retained stale entry")
+	}
+	if _, ok := regDB.LeaseSet2For(destB, targetHash); !ok {
+		t.Fatal("destB SubDB disturbed by destA lifecycle")
+	}
+
+	// 4. Per-destination privateSubDBs byte and entry caps bound memory without
+	// evicting another co-located destination.
+	bounded := newBoundedLeaseTable(defaultPrivateSubDBMaxEntries, 1024)
+	for i := range 10 {
+		k := foundation.Hash{byte(i + 1)}
+		bounded.storeLocked(k, leaseEntry{raw: make([]byte, 300), version: now + uint64(i)*1000, earliest: now, latest: now + 60_000, expires: now + 60_000, typeID: foundation.I2NPStoreLeaseSet2}, uint64(i+1))
+	}
+	if bounded.totalBytes > 1024 || len(bounded.leases) > 3 {
+		t.Fatalf("bounded leaseTable exceeded 1024B cap: bytes=%d entries=%d", bounded.totalBytes, len(bounded.leases))
+	}
+	// Replacing an entry with a larger wire payload also enforces maxBytes.
+	bounded.storeLocked(foundation.Hash{10}, leaseEntry{raw: make([]byte, 900), version: now + 20_000, earliest: now, latest: now + 60_000, expires: now + 60_000, typeID: foundation.I2NPStoreLeaseSet2}, 20)
+	if bounded.totalBytes != 900 || len(bounded.leases) != 1 {
+		t.Fatalf("in-place growth did not enforce maxBytes: bytes=%d entries=%d", bounded.totalBytes, len(bounded.leases))
+	}
+
+	// 5. Proposal 123 FLAG_BLINDED (0x0004) without FLAG_UNPUBLISHED is rejected
+	// on floodfill LS2 admission while permitted privately.
+	blindedDest, err := foundation.GenerateLocalDestination()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer blindedDest.ReleaseSensitive()
+	blindedID, err := blindedDest.Identity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	x25519Pub, err := blindedDest.CryptoPublic(foundation.CryptoX25519)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubSec := uint32(now / 1000)
+	var body []byte
+	body = append(body, blindedID.Bytes()...)
+	body = binary.BigEndian.AppendUint32(body, pubSec)
+	body = binary.BigEndian.AppendUint16(body, 600)
+	body = binary.BigEndian.AppendUint16(body, leaseSetBlindedFlag)
+	body = binary.BigEndian.AppendUint16(body, 0)
+	body = append(body, 1)
+	body = binary.BigEndian.AppendUint16(body, uint16(foundation.CryptoX25519))
+	body = binary.BigEndian.AppendUint16(body, uint16(len(x25519Pub)))
+	body = append(body, x25519Pub[:]...)
+	body = append(body, 1)
+	gw := foundation.Hash{1}
+	body = append(body, gw[:]...)
+	body = binary.BigEndian.AppendUint32(body, 7)
+	body = binary.BigEndian.AppendUint32(body, pubSec+600)
+	sig, err := blindedDest.Sign(append([]byte{byte(foundation.I2NPStoreLeaseSet2)}, body...))
+	if err != nil {
+		t.Fatal(err)
+	}
+	blindedStore := foundation.I2NPDatabaseStoreMessage{Key: blindedDest.Hash(), Type: foundation.I2NPStoreLeaseSet2, Data: append(body, sig...)}
+	blindedDB := NewDatabase(foundation.Hash{9}, DefaultBucketCapacity)
+	if err := blindedDB.HandleDatabaseStoreAsPublished(blindedStore, true, now, true); !errors.Is(err, ErrLeaseSetUnpublished) {
+		t.Fatalf("floodfill admission of FLAG_BLINDED LS2 = %v, want ErrLeaseSetUnpublished", err)
+	}
+	if err := blindedDB.HandleDatabaseStoreAsPublished(blindedStore, false, now, false); err != nil {
+		t.Fatalf("private admission of FLAG_BLINDED LS2 = %v, want nil", err)
+	}
+}
+
+func TestDatabaseEncryptedLeaseSetFutureAndClockFudgeAdmission(t *testing.T) {
+	var nilDB *Database
+	if nilDB.LocalLeaseSetMatches(foundation.I2NPDatabaseStoreMessage{Data: []byte{1}}) {
+		t.Fatal("nil Database.LocalLeaseSetMatches returned true")
+	}
+
+	// 1. MetaLS-in-ELS2 with 1-hour lifetime (>15m LS2 cap) must be admitted at
+	// Published, halfway through (past 10m), and within the 60s expiry fudge.
+	dest, _, localELS, base := encryptedTestSet(t, EncryptedLeaseSetAuthorization{})
+	defer dest.ReleaseSensitive()
+	raw := make([]byte, foundation.NetworkDatabaseMaxLeaseSetBytes)
+	n, err := localELS.MarshalTo(raw, base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsed, err := foundation.NetworkDatabaseParseEncryptedLeaseSet(raw[:n])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if parsed.Expires != 3600 {
+		t.Fatalf("encryptedTestSet Expires = %d, want 3600", parsed.Expires)
+	}
+	store := foundation.I2NPDatabaseStoreMessage{Key: parsed.Hash(), Type: foundation.I2NPStoreEncryptedLeaseSet, Data: raw[:n]}
+	db := NewDatabase(foundation.Hash{9}, DefaultBucketCapacity)
+	if err := db.HandleDatabaseStore(store, true, base); err != nil {
+		t.Fatalf("admit 1h ELS2 at Published: %v", err)
+	}
+	dbMid := NewDatabase(foundation.Hash{9}, DefaultBucketCapacity)
+	if err := dbMid.HandleDatabaseStore(store, true, base+20*60_000); err != nil {
+		t.Fatalf("admit 1h ELS2 at Published+20m: %v", err)
+	}
+	dbFudge := NewDatabase(foundation.Hash{9}, DefaultBucketCapacity)
+	if err := dbFudge.HandleDatabaseStore(store, true, base+3600_000); err != nil {
+		t.Fatalf("admit 1h ELS2 at Published+Expires (within 60s clock fudge): %v", err)
+	}
+
+	// 2. Standard 10m ELS2 must honor the 60s post-expiry clock fudge window and
+	// reject strictly once past Expires + 60s.
+	dest10, _, localELS10, base10 := encryptedTestSet(t, EncryptedLeaseSetAuthorization{})
+	defer dest10.ReleaseSensitive()
+	if err := localELS10.innerLeaseSet().ReplaceInboundLeases([]foundation.NetworkDatabaseLease{
+		{Gateway: foundation.Hash{1}, TunnelID: 7, EndDate: base10 + 600_000},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	n10, err := localELS10.MarshalTo(raw, base10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsed10, err := foundation.NetworkDatabaseParseEncryptedLeaseSet(raw[:n10])
+	if err != nil {
+		t.Fatal(err)
+	}
+	store10 := foundation.I2NPDatabaseStoreMessage{Key: parsed10.Hash(), Type: foundation.I2NPStoreEncryptedLeaseSet, Data: raw[:n10]}
+	db10 := NewDatabase(foundation.Hash{9}, DefaultBucketCapacity)
+	if err := db10.HandleDatabaseStore(store10, true, base10+600_000); err != nil {
+		t.Fatalf("admit 10m ELS2 at Published+600s (within 60s clock fudge): %v", err)
+	}
+	db10Expired := NewDatabase(foundation.Hash{9}, DefaultBucketCapacity)
+	if err := db10Expired.HandleDatabaseStore(store10, true, base10+600_000+LeaseSetClockFudgeMillis); !errors.Is(err, ErrLeaseSetExpired) {
+		t.Fatalf("admit 10m ELS2 past 60s clock fudge = %v, want ErrLeaseSetExpired", err)
+	}
+
+	// 3. Exact Offline.Expires * 1000 == seenAt boundary must reject on
+	// HandleDatabaseStore, AdmitLocalLeaseSet, and StoredPublishedLeaseSet.
+	const offSec = uint32(4_000_000_000)
+	const offNow = (uint64(offSec) - 60) * 1000
+	offDest := offlineTestDestination(t, offSec)
+	defer offDest.ReleaseSensitive()
+	offLS2, err := NewLocalLeaseSet2(offDest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := offLS2.ReplaceInboundLeases([]foundation.NetworkDatabaseLease{
+		{Gateway: foundation.Hash{1}, TunnelID: 7, EndDate: uint64(offSec) * 1000},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	offN, err := offLS2.MarshalTo(raw, offNow, offDest.Sign)
+	if err != nil {
+		t.Fatal(err)
+	}
+	offStore := foundation.I2NPDatabaseStoreMessage{Key: offDest.Hash(), Type: foundation.I2NPStoreLeaseSet2, Data: raw[:offN]}
+	offDB := NewDatabase(foundation.Hash{9}, DefaultBucketCapacity)
+	if err := offDB.HandleDatabaseStore(offStore, true, offNow); err != nil {
+		t.Fatalf("admit live offline LS2: %v", err)
+	}
+	exactExpiry := uint64(offSec) * 1000
+	if _, _, ok := offDB.StoredPublishedLeaseSet(offStore.Key, exactExpiry); ok {
+		t.Fatal("StoredPublishedLeaseSet served offline LS2 at exact Offline.Expires boundary")
+	}
+	if err := offDB.HandleDatabaseStore(offStore, true, exactExpiry); !errors.Is(err, ErrLeaseSetExpired) {
+		t.Fatalf("HandleDatabaseStore at exact Offline.Expires = %v, want ErrLeaseSetExpired", err)
+	}
+	if err := offDB.AdmitLocalLeaseSet(offStore, exactExpiry); !errors.Is(err, ErrLeaseSetExpired) {
+		t.Fatalf("AdmitLocalLeaseSet at exact Offline.Expires = %v, want ErrLeaseSetExpired", err)
 	}
 }
