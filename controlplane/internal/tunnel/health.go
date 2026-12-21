@@ -31,6 +31,7 @@ const (
 type CircuitPair struct {
 	OutboundID       uint32
 	OutboundEndpoint foundation.Hash
+	OutboundHopCount uint8
 	InboundID        uint32
 	InboundLocalID   uint32
 	ReplyRouter      foundation.Hash

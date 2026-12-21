@@ -12,25 +12,31 @@ import (
 // DecryptEncryptedLeaseSet verifies, decrypts, and validates an ELS2 for the
 // specified unblinded destination. It never accepts a plaintext downgrade.
 func DecryptEncryptedLeaseSet(set foundation.NetworkDatabaseEncryptedLeaseSet, identity foundation.Identity, secret []byte, authorization ELSClientAuthorization, nowMillis uint64) (foundation.NetworkDatabaseLeaseSet2, error) {
-	if set.SigningType != foundation.SigningRedDSASHA512Ed25519 || set.Flags != 0 || set.Expires == 0 {
+	hasOfflineFlag := set.Flags&foundation.NetworkDatabaseLeaseSetOfflineFlag != 0
+	invalidOuter := set.SigningType != foundation.SigningRedDSASHA512Ed25519 || set.Flags&^foundation.NetworkDatabaseLeaseSetOfflineFlag != 0
+	if invalidOuter || hasOfflineFlag != set.Offline.Present() || set.Expires == 0 {
 		return foundation.NetworkDatabaseLeaseSet2{}, ErrEncryptedLeaseSet
 	}
 	valid, err := set.Verify()
 	if err != nil || !valid {
 		return foundation.NetworkDatabaseLeaseSet2{}, ErrInvalidSignature
 	}
-	now := nowMillis / 1000
-	if now < uint64(set.Published) || now >= uint64(set.Published)+uint64(set.Expires) {
-		return foundation.NetworkDatabaseLeaseSet2{}, foundation.NetworkDatabaseErrELSExpired
-	}
 	kind := identity.SigningKeyType()
 	public, rest := identity.SigningKeyParts()
 	if len(rest) != 0 {
 		return foundation.NetworkDatabaseLeaseSet2{}, ErrEncryptedLeaseSet
 	}
-	blinded, err := foundation.BlindEncryptedLeaseSetPublic(kind, public, time.Unix(int64(set.Published), 0), secret)
+	blinded, err := foundation.BlindEncryptedLeaseSetPublic(kind, public, time.Unix(int64(set.Published), 0).UTC(), secret)
 	if err != nil || !bytes.Equal(blinded[:], set.BlindedPublicKey) {
 		return foundation.NetworkDatabaseLeaseSet2{}, ErrEncryptedLeaseSet
+	}
+	now := nowMillis / 1000
+	maxPublished := saturatingAdd(now, LeaseSetClockFudgeMillis/1000)
+	if set.Offline.Present() && (now >= uint64(set.Offline.Expires) || uint64(set.Published) >= uint64(set.Offline.Expires)) {
+		return foundation.NetworkDatabaseLeaseSet2{}, foundation.NetworkDatabaseErrELSExpired
+	}
+	if uint64(set.Published) > maxPublished || now >= uint64(set.Published)+uint64(set.Expires) {
+		return foundation.NetworkDatabaseLeaseSet2{}, foundation.NetworkDatabaseErrELSExpired
 	}
 	subcredential, err := foundation.EncryptedLeaseSetSubcredential(kind, public, blinded[:])
 	if err != nil {
@@ -85,6 +91,7 @@ func DecryptEncryptedLeaseSet(set foundation.NetworkDatabaseEncryptedLeaseSet, i
 		key, nonce, id, deriveErr := elsClientMaterial(ephemeral, input, "ELS2_XCA")
 		defer clear(key[:])
 		defer clear(nonce[:])
+		defer clear(id[:])
 		clear(input)
 		clear(shared)
 		if deriveErr != nil {
@@ -130,6 +137,7 @@ func DecryptEncryptedLeaseSet(set foundation.NetworkDatabaseEncryptedLeaseSet, i
 		key, nonce, id, deriveErr := elsClientMaterial(salt, input, "ELS2PSKA")
 		defer clear(key[:])
 		defer clear(nonce[:])
+		defer clear(id[:])
 		clear(input)
 		if deriveErr != nil {
 			clear(layer1)
@@ -186,7 +194,12 @@ func DecryptEncryptedLeaseSet(set foundation.NetworkDatabaseEncryptedLeaseSet, i
 		clear(inner)
 		return foundation.NetworkDatabaseLeaseSet2{}, ErrEncryptedLeaseSet
 	}
+	if parsed.Header.Offline.Present() && now >= uint64(parsed.Header.Offline.Expires) {
+		clear(inner)
+		return foundation.NetworkDatabaseLeaseSet2{}, foundation.NetworkDatabaseErrELSExpired
+	}
 	leases := parsed.Leases()
+	hasLiveLease := false
 	for {
 		lease, more, leaseErr := leases.Next()
 		if leaseErr != nil {
@@ -196,10 +209,13 @@ func DecryptEncryptedLeaseSet(set foundation.NetworkDatabaseEncryptedLeaseSet, i
 		if !more {
 			break
 		}
-		if uint64(lease.EndDate) <= now {
-			clear(inner)
-			return foundation.NetworkDatabaseLeaseSet2{}, foundation.NetworkDatabaseErrELSExpired
+		if uint64(lease.EndDate) > now {
+			hasLiveLease = true
 		}
+	}
+	if !hasLiveLease {
+		clear(inner)
+		return foundation.NetworkDatabaseLeaseSet2{}, foundation.NetworkDatabaseErrELSExpired
 	}
 	return parsed, nil
 }

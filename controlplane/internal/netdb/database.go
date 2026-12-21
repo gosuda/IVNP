@@ -32,14 +32,20 @@ var (
 	ErrRouterInfoFuture          = errors.New("netdb: RouterInfo publication is too far in the future")
 	ErrLeaseSetExpired           = errors.New("netdb: LeaseSet is expired or too old")
 	ErrLeaseSetFuture            = errors.New("netdb: LeaseSet expires too far in the future")
+	ErrLeaseSetUnpublished       = errors.New("netdb: unpublished LeaseSet cannot be admitted to floodfill database")
+	ErrPrivateSubDBInactive      = errors.New("netdb: private SubDB owner is inactive")
 	ErrRouterInfoNetworkMismatch = errors.New("netdb: RouterInfo netId does not match the database network")
 )
 
 const (
 	invalidLeaseSlot int32 = -1
 
-	leaseFlagPublished  uint8 = 1 << 0
-	leaseFlagHasOffline uint8 = 1 << 1
+	leaseFlagHasOffline     uint8  = 1 << 0
+	leaseSetUnpublishedFlag uint16 = 1 << 1
+	leaseSetBlindedFlag     uint16 = 1 << 2
+
+	defaultPrivateSubDBMaxEntries = 256
+	defaultPrivateSubDBMaxBytes   = 1 << 20
 )
 
 type leaseEntry struct {
@@ -50,8 +56,21 @@ type leaseEntry struct {
 	expires        uint64
 	offlineExpires uint32
 	typeID         foundation.I2NPStoreType
-	published      bool
 	hasOffline     bool
+	unpublished    bool
+}
+
+type localLeaseEntry struct {
+	raw            []byte
+	revision       uint64
+	version        uint64
+	earliest       uint64
+	latest         uint64
+	expires        uint64
+	offlineExpires uint32
+	typeID         foundation.I2NPStoreType
+	hasOffline     bool
+	unpublished    bool
 }
 
 type leaseSlot struct {
@@ -74,38 +93,87 @@ type leaseExpiry struct {
 	slot    uint32
 }
 
-// Database stores verified RouterInfos and LeaseSets with memory bounds and TTL expiration.
+// leaseTable is a bounded FIFO/LRU + min-heap expiry store for one isolated
+// LeaseSet SubDB (either public floodfill records or private client lookups).
+// Access must be synchronized by the owning Database.leasesMu.
+type leaseTable struct {
+	leases        map[foundation.Hash]uint32
+	leaseSlots    []leaseSlot
+	leaseWires    [][]byte
+	leaseFree     []uint32
+	leaseExpiries []leaseExpiry
+	// leaseHead and leaseTail form an intrusive doubly-linked list ordered from
+	// least to most recently stored. A full cache evicts leaseHead, so an
+	// attacker-chosen expiry cannot make an entry outlive honest ones.
+	leaseHead  int32
+	leaseTail  int32
+	maxLeases  int
+	maxBytes   int
+	totalBytes int
+}
+
+func newLeaseTable(maxLeases int) leaseTable {
+	return leaseTable{
+		leaseHead: invalidLeaseSlot,
+		leaseTail: invalidLeaseSlot,
+		maxLeases: maxLeases,
+	}
+}
+
+func newBoundedLeaseTable(maxLeases, maxBytes int) leaseTable {
+	return leaseTable{
+		leaseHead: invalidLeaseSlot,
+		leaseTail: invalidLeaseSlot,
+		maxLeases: maxLeases,
+		maxBytes:  maxBytes,
+	}
+}
+
+// Database stores verified RouterInfos and LeaseSets with memory bounds,
+// TTL expiration, and SubDB isolation separating public floodfill stores,
+// private lookup/Garlic stores, and locally owned destination LeaseSets.
 //
 // Lock hierarchy: routers.mu (Table.mu) and leasesMu are disjoint leaf locks;
 // neither lock may be held while acquiring the other.
 type Database struct {
 	routers  *Table
 	leasesMu sync.RWMutex
+	// Public floodfill SubDB (published = true stores only; served by
+	// StoredPublishedLeaseSet / LookupResponder and matched by StoreFlooder).
 	// +checklocks:leasesMu
-	leases map[foundation.Hash]uint32
+	publishedLeases leaseTable
+	// Private client SubDB (published = false stores for default/unscoped owner).
 	// +checklocks:leasesMu
-	leaseSlots []leaseSlot
+	privateLeases leaseTable
+	// Per-destination isolated private client SubDBs (keyed by owning local
+	// destination hash) so co-located destinations cannot cross-contaminate or
+	// evict each other's resolved or Garlic-bundled LeaseSets.
 	// +checklocks:leasesMu
-	leaseWires [][]byte
+	privateSubDBs map[foundation.Hash]*leaseTable
+	// Active destination SubDB generations populated by RegisterPrivateSubDB.
+	// Once registration is enabled, concurrent or late ControlQueue writes for
+	// removed or recreated owners cannot resurrect a torn-down SubDB.
 	// +checklocks:leasesMu
-	leaseFree []uint32
+	privateSubDBOwners map[foundation.Hash]uint64
 	// +checklocks:leasesMu
-	leaseExpiries []leaseExpiry
-	// leaseHead and leaseTail form an intrusive doubly-linked list ordered from
-	// least to most recently stored. A full cache evicts leaseHead, so an
-	// attacker-chosen expiry cannot make an entry outlive honest ones.
-	//
+	enforcePrivateSubDBOwners bool
 	// +checklocks:leasesMu
-	leaseHead int32
+	nextSubDBGen uint64
+	// Local destination SubDB (owned by LeaseSetPublisher via AdmitLocalLeaseSet;
+	// never evictable by remote stores and never served on floodfill lookups).
 	// +checklocks:leasesMu
-	leaseTail int32
+	localLeases map[foundation.Hash]localLeaseEntry
+	// Monotonic Published high-water seconds per locally owned key, preserved
+	// across Close/RemoveLocalLeaseSet so same-second destination restarts still
+	// advance Published without retaining expired or closed localLeases entries.
 	// +checklocks:leasesMu
-	maxLeases int
+	localLastPublished map[foundation.Hash]uint64
 	// +checklocks:leasesMu
-	nextLeaseRev uint64
-	networkID    uint32
-	gzipPool     sync.Pool
-	metrics      atomic.Pointer[observability.Registry]
+	nextLeaseRev            uint64
+	networkID               uint32
+	isolateCrossLocalLeases atomic.Bool
+	gzipPool                sync.Pool
+	metrics                 atomic.Pointer[observability.Registry]
 }
 
 func NewDatabase(local foundation.Hash, bucketCapacity int) *Database {
@@ -117,11 +185,19 @@ func NewDatabase(local foundation.Hash, bucketCapacity int) *Database {
 // networkID disables the check for tests and single-network callers.
 func NewDatabaseForNetwork(local foundation.Hash, bucketCapacity int, networkID uint32) *Database {
 	return &Database{
-		routers:   NewTable(local, bucketCapacity),
-		leaseHead: invalidLeaseSlot,
-		leaseTail: invalidLeaseSlot,
-		maxLeases: 4096,
-		networkID: networkID,
+		routers:         NewTable(local, bucketCapacity),
+		publishedLeases: newLeaseTable(4096),
+		privateLeases:   newLeaseTable(4096),
+		networkID:       networkID,
+	}
+}
+
+// SetIsolateCrossLocalLeases disables localLeases cross-destination lookup
+// short-circuiting so co-located destinations resolve each other through the
+// network rather than bypassing lookups locally.
+func (d *Database) SetIsolateCrossLocalLeases(isolate bool) {
+	if d != nil {
+		d.isolateCrossLocalLeases.Store(isolate)
 	}
 }
 
@@ -267,24 +343,45 @@ func (d *Database) HandleDatabaseStore(store foundation.I2NPDatabaseStoreMessage
 }
 
 // HandleDatabaseStoreAsPublished stores a DatabaseStore message with the given
-// published state. An unpublished (private) store answers this router's own
-// lookup, so a RouterInfo in it is retained as trusted; a published store was
-// pushed by a peer and its RouterInfo is retained as untrusted.
-func (d *Database) HandleDatabaseStoreAsPublished(store foundation.I2NPDatabaseStoreMessage, _ bool, seenAt uint64, published bool) error {
+// published state into the default (unscoped) private SubDB when unpublished.
+func (d *Database) HandleDatabaseStoreAsPublished(store foundation.I2NPDatabaseStoreMessage, floodfill bool, seenAt uint64, published bool) error {
+	return d.HandleDatabaseStoreForOwner(foundation.Hash{}, store, floodfill, seenAt, published)
+}
+
+// HandleDatabaseStoreForOwner stores a DatabaseStore message with the given
+// published state. An unpublished (private) store answers owner's own lookup or
+// carries a sender-bound Garlic LeaseSet for owner, so RouterInfos are retained
+// as trusted and LeaseSets enter owner's isolated private SubDB; a published
+// store was pushed by a peer and its RouterInfo is retained as untrusted while
+// LeaseSets enter the public floodfill SubDB.
+func (d *Database) HandleDatabaseStoreForOwner(owner foundation.Hash, store foundation.I2NPDatabaseStoreMessage, floodfill bool, seenAt uint64, published bool) error {
+	return d.HandleDatabaseStoreForOwnerGeneration(owner, 0, store, floodfill, seenAt, published)
+}
+
+// HandleDatabaseStoreForOwnerGeneration behaves like HandleDatabaseStoreForOwner
+// while additionally pinning private destination-scoped admissions to ownerGen
+// (captured at receive/enqueue time) so queued replies cannot survive a
+// destination restart under the same identity.
+func (d *Database) HandleDatabaseStoreForOwnerGeneration(owner foundation.Hash, ownerGen uint64, store foundation.I2NPDatabaseStoreMessage, _ bool, seenAt uint64, published bool) error {
 	var err error
 	switch store.Type {
 	case foundation.I2NPStoreRouterInfo:
-		err = d.storeRouterInfo(store, seenAt, routerTrust(!published))
-	case foundation.I2NPStoreLeaseSet:
-		err = d.storeLeaseSet(store, seenAt, published)
-	case foundation.I2NPStoreLeaseSet2:
-		err = d.storeLeaseSet2(store, seenAt, published)
-	case foundation.I2NPStoreMetaLeaseSet:
-		err = d.storeMetaLeaseSet(store, seenAt, published)
-	case foundation.I2NPStoreEncryptedLeaseSet:
-		err = d.storeEncryptedLeaseSet(store, seenAt, published)
+		if !published && owner != (foundation.Hash{}) && !d.PrivateSubDBMatchesGeneration(owner, ownerGen) {
+			err = ErrPrivateSubDBInactive
+		} else {
+			err = d.storeRouterInfo(store, seenAt, routerTrust(!published))
+		}
+	case foundation.I2NPStoreLeaseSet, foundation.I2NPStoreLeaseSet2, foundation.I2NPStoreMetaLeaseSet, foundation.I2NPStoreEncryptedLeaseSet:
+		err = d.storeLeaseInSubDB(owner, ownerGen, store, seenAt, published)
 	default:
 		err = ErrStoreUnsupported
+	}
+	return d.recordStoreOutcome(err)
+}
+
+func (d *Database) recordStoreOutcome(err error) error {
+	if errors.Is(err, ErrPrivateSubDBInactive) {
+		return err
 	}
 	if metrics := d.Metrics(); metrics != nil {
 		if err == nil {
@@ -296,7 +393,257 @@ func (d *Database) HandleDatabaseStoreAsPublished(store foundation.I2NPDatabaseS
 	return err
 }
 
-// StoreMatchesCurrent reports whether the store matches the newest version already in the database.
+// AdmitPrivateLeaseSet verifies and stores a private LeaseSet strictly inside
+// owner's isolated client SubDB (never entering publishedLeases or other
+// co-located destinations' SubDBs).
+func (d *Database) AdmitPrivateLeaseSet(owner foundation.Hash, store foundation.I2NPDatabaseStoreMessage, seenAt uint64) error {
+	switch store.Type {
+	case foundation.I2NPStoreLeaseSet, foundation.I2NPStoreLeaseSet2, foundation.I2NPStoreMetaLeaseSet, foundation.I2NPStoreEncryptedLeaseSet:
+		return d.recordStoreOutcome(d.storeLeaseInSubDB(owner, 0, store, seenAt, false))
+	default:
+		return d.recordStoreOutcome(ErrStoreUnsupported)
+	}
+}
+
+// RegisterPrivateSubDB activates an isolated per-destination private SubDB for
+// owner with a fresh monotonic generation, clears any stale entries for owner,
+// and returns the assigned generation. Once called on a Database, only
+// currently registered owners may admit into privateSubDBs, preventing shutdown
+// resurrection and restart-overlap races.
+func (d *Database) RegisterPrivateSubDB(owner foundation.Hash) uint64 {
+	if d == nil || owner == (foundation.Hash{}) {
+		return 0
+	}
+	d.leasesMu.Lock()
+	d.enforcePrivateSubDBOwners = true
+	if d.privateSubDBOwners == nil {
+		d.privateSubDBOwners = make(map[foundation.Hash]uint64)
+	}
+	d.nextSubDBGen++
+	gen := d.nextSubDBGen
+	d.privateSubDBOwners[owner] = gen
+	if _, ok := d.privateSubDBs[owner]; ok {
+		delete(d.privateSubDBs, owner)
+		d.nextLeaseRev++
+	}
+	d.leasesMu.Unlock()
+	return gen
+}
+
+// PrivateSubDBGeneration returns owner's active private SubDB generation,
+// whether owner registration enforcement is enabled on d, and whether owner is
+// currently registered.
+func (d *Database) PrivateSubDBGeneration(owner foundation.Hash) (gen uint64, enforced, active bool) {
+	if d == nil || owner == (foundation.Hash{}) {
+		return 0, false, false
+	}
+	d.leasesMu.RLock()
+	enforced = d.enforcePrivateSubDBOwners
+	gen, active = d.privateSubDBOwners[owner]
+	d.leasesMu.RUnlock()
+	return gen, enforced, active
+}
+
+// PrivateSubDBMatchesGeneration reports whether owner is active and matches
+// expectedGen (or whether owner registration enforcement is disabled and
+// expectedGen is zero).
+func (d *Database) PrivateSubDBMatchesGeneration(owner foundation.Hash, expectedGen uint64) bool {
+	if d == nil || owner == (foundation.Hash{}) {
+		return true
+	}
+	d.leasesMu.RLock()
+	defer d.leasesMu.RUnlock()
+	if !d.enforcePrivateSubDBOwners {
+		return expectedGen == 0
+	}
+	curGen, active := d.privateSubDBOwners[owner]
+	return active && (expectedGen == 0 || curGen == expectedGen)
+}
+
+// RemovePrivateSubDB deletes all private cached LeaseSets belonging to owner
+// and invalidates owner's SubDB registration when a local destination shuts down.
+func (d *Database) RemovePrivateSubDB(owner foundation.Hash) {
+	if d == nil || owner == (foundation.Hash{}) {
+		return
+	}
+	d.leasesMu.Lock()
+	delete(d.privateSubDBOwners, owner)
+	if _, ok := d.privateSubDBs[owner]; ok {
+		delete(d.privateSubDBs, owner)
+		d.nextLeaseRev++
+	}
+	d.leasesMu.Unlock()
+}
+
+// AdmitLocalLeaseSet verifies and stores a locally owned destination LeaseSet
+// in the isolated local SubDB. Local records are immune to remote 4096-entry
+// cache eviction and stale-store replay and are never served on floodfill
+// DatabaseLookup queries.
+func (d *Database) AdmitLocalLeaseSet(store foundation.I2NPDatabaseStoreMessage, seenAt uint64) error {
+	if store.Type == foundation.I2NPStoreRouterInfo {
+		return ErrStoreUnsupported
+	}
+	d.leasesMu.RLock()
+	if existing, ok := d.localLeases[store.Key]; ok && isIdenticalActiveLocalLease(existing, store, seenAt) {
+		d.leasesMu.RUnlock()
+		return nil
+	}
+	d.leasesMu.RUnlock()
+
+	entry, err := validateLeaseStore(store, seenAt, false)
+	if err != nil {
+		return err
+	}
+	owned := append([]byte(nil), store.Data...)
+	d.leasesMu.Lock()
+	d.storeLocalLeaseLocked(store.Key, entry, owned)
+	d.leasesMu.Unlock()
+	return nil
+}
+
+// admitLocalAndPublishedLeaseSet verifies store once and admits it to the
+// isolated localLeases SubDB while mirroring it into publishedLeases (unless
+// flagged unpublished or stale) for private single-floodfill topologies.
+func (d *Database) admitLocalAndPublishedLeaseSet(store foundation.I2NPDatabaseStoreMessage, seenAt uint64) error {
+	if store.Type == foundation.I2NPStoreRouterInfo {
+		return ErrStoreUnsupported
+	}
+	d.leasesMu.RLock()
+	localEntry, hasLocal := d.localLeases[store.Key]
+	localMatch := hasLocal && isIdenticalActiveLocalLease(localEntry, store, seenAt)
+	pubSlot, pubWire, hasPub := d.publishedLeases.getLocked(store.Key)
+	pubMatch := hasPub && isIdenticalActiveLeaseSlot(pubSlot, pubWire, store, seenAt)
+	d.leasesMu.RUnlock()
+	if localMatch && (localEntry.unpublished || pubMatch) {
+		return nil
+	}
+
+	entry, err := validateLeaseStore(store, seenAt, false)
+	if err != nil {
+		return err
+	}
+	owned := append([]byte(nil), store.Data...)
+	d.leasesMu.Lock()
+	d.storeLocalLeaseLocked(store.Key, entry, owned)
+	if !entry.unpublished {
+		if existing, exists := d.publishedLeases.slotLocked(store.Key); !exists || !isStaleLeaseVersion(*existing, store.Type, entry.version, entry.earliest) {
+			pubEntry := entry
+			pubEntry.raw = append([]byte(nil), owned...)
+			d.nextLeaseRev++
+			d.publishedLeases.storeLocked(store.Key, pubEntry, d.nextLeaseRev)
+		}
+	}
+	d.leasesMu.Unlock()
+	return nil
+}
+
+// +checklocks:d.leasesMu
+func (d *Database) storeLocalLeaseLocked(key foundation.Hash, entry leaseEntry, owned []byte) {
+	if d.localLeases == nil {
+		d.localLeases = make(map[foundation.Hash]localLeaseEntry)
+	}
+	d.nextLeaseRev++
+	d.localLeases[key] = localLeaseEntry{
+		raw:            owned,
+		revision:       d.nextLeaseRev,
+		version:        entry.version,
+		earliest:       entry.earliest,
+		latest:         entry.latest,
+		expires:        entry.expires,
+		offlineExpires: entry.offlineExpires,
+		typeID:         entry.typeID,
+		hasOffline:     entry.hasOffline,
+		unpublished:    entry.unpublished,
+	}
+	if entry.typeID != foundation.I2NPStoreLeaseSet {
+		if d.localLastPublished == nil {
+			d.localLastPublished = make(map[foundation.Hash]uint64)
+		}
+		sec := entry.version / 1000
+		if prev, ok := d.localLastPublished[key]; !ok || sec > prev {
+			d.localLastPublished[key] = sec
+		}
+	}
+}
+
+// RemoveLocalLeaseSet removes a locally owned destination LeaseSet from the
+// isolated local SubDB without affecting remote floodfill or private caches.
+func (d *Database) RemoveLocalLeaseSet(key foundation.Hash) {
+	d.leasesMu.Lock()
+	if _, ok := d.localLeases[key]; ok {
+		delete(d.localLeases, key)
+		d.nextLeaseRev++
+	}
+	d.leasesMu.Unlock()
+}
+
+// LocalLeaseSetMatches reports whether the isolated local SubDB currently holds
+// the exact LeaseSet store type and wire bytes for store.Key.
+func (d *Database) LocalLeaseSetMatches(store foundation.I2NPDatabaseStoreMessage) bool {
+	if d == nil || len(store.Data) == 0 {
+		return false
+	}
+	d.leasesMu.RLock()
+	entry, ok := d.localLeases[store.Key]
+	match := ok && entry.typeID == store.Type && bytes.Equal(entry.raw, store.Data)
+	d.leasesMu.RUnlock()
+	return match
+}
+
+// PublishedLeaseSetCurrent reports whether publishedLeases currently holds an
+// unexpired entry for store.Key that is at least as current as store (exact
+// wire match or a newer multi-homed version than the local entry).
+func (d *Database) PublishedLeaseSetCurrent(store foundation.I2NPDatabaseStoreMessage, now uint64) bool {
+	if d == nil || len(store.Data) == 0 {
+		return false
+	}
+	d.leasesMu.RLock()
+	localEntry, hasLocal := d.localLeases[store.Key]
+	sameLocal := hasLocal && localEntry.typeID == store.Type && bytes.Equal(localEntry.raw, store.Data)
+	if sameLocal && localEntry.unpublished {
+		// Unpublished entries are never mirrored into publishedLeases.
+		active := localEntry.expires > now
+		d.leasesMu.RUnlock()
+		return active
+	}
+	pubSlot, pubWire, hasPub := d.publishedLeases.getLocked(store.Key)
+	if !hasPub || len(pubWire) == 0 || pubSlot.expires <= now {
+		d.leasesMu.RUnlock()
+		return false
+	}
+	if pubSlot.typeID == store.Type && bytes.Equal(pubWire, store.Data) {
+		d.leasesMu.RUnlock()
+		return true
+	}
+	current := sameLocal && isStaleLeaseVersion(*pubSlot, localEntry.typeID, localEntry.version, localEntry.earliest)
+	d.leasesMu.RUnlock()
+	return current
+}
+
+// localLeaseSetPublishedSec returns the highest whole-second Published timestamp
+// admitted into the isolated local destination SubDB for key. Untrusted remote
+// SubDBs (publishedLeases, privateLeases) are never consulted so remote stores
+// cannot steer local destination signing timestamps or trigger deferrals.
+func (d *Database) localLeaseSetPublishedSec(key foundation.Hash, wantType foundation.I2NPStoreType) (uint64, bool) {
+	d.leasesMu.RLock()
+	var (
+		sec   uint64
+		found bool
+	)
+	if entry, ok := d.localLeases[key]; ok && entry.typeID == wantType {
+		sec, found = entry.version/1000, true
+	}
+	if wantType != foundation.I2NPStoreLeaseSet {
+		if highWater, ok := d.localLastPublished[key]; ok && (!found || highWater > sec) {
+			sec, found = highWater, true
+		}
+	}
+	d.leasesMu.RUnlock()
+	return sec, found
+}
+
+// StoreMatchesCurrent reports whether store matches the newest version already
+// in the public floodfill database (for RouterInfo and published LeaseSets).
 func (d *Database) StoreMatchesCurrent(store foundation.I2NPDatabaseStoreMessage) bool {
 	if store.Type == foundation.I2NPStoreRouterInfo {
 		inflated, lease, err := d.inflateRouterInfo(store.Data)
@@ -311,14 +658,10 @@ func (d *Database) StoreMatchesCurrent(store foundation.I2NPDatabaseStoreMessage
 		return d.routers.matchesWire(store.Key, incoming.Published, incoming.Bytes())
 	}
 	d.leasesMu.RLock()
-	slot, ok := d.leases[store.Key]
-	if !ok || d.leaseSlots[slot].typeID != store.Type {
-		d.leasesMu.RUnlock()
-		return false
-	}
-	wire := d.leaseWires[slot]
+	slot, wire, ok := d.publishedLeases.getLocked(store.Key)
+	match := ok && slot.typeID == store.Type && bytes.Equal(wire, store.Data)
 	d.leasesMu.RUnlock()
-	return bytes.Equal(wire, store.Data)
+	return match
 }
 
 func (d *Database) storeRouterInfo(store foundation.I2NPDatabaseStoreMessage, seenAt uint64, trust routerTrust) error {
@@ -338,7 +681,7 @@ func (d *Database) storeRouterInfo(store foundation.I2NPDatabaseStoreMessage, se
 }
 
 func leaseSetMaxFutureMillis(typeID foundation.I2NPStoreType) uint64 {
-	if typeID == foundation.I2NPStoreMetaLeaseSet {
+	if typeID == foundation.I2NPStoreMetaLeaseSet || typeID == foundation.I2NPStoreEncryptedLeaseSet {
 		return MetaLeaseSetMaxFutureMillis
 	}
 	return LeaseSetMaxFutureMillis
@@ -348,7 +691,10 @@ func isIdenticalActiveLeaseSlot(s *leaseSlot, wire []byte, store foundation.I2NP
 	if s.typeID != store.Type || s.expires <= seenAt {
 		return false
 	}
-	if s.flags&leaseFlagHasOffline != 0 && uint64(s.offlineExpires)*1000 < seenAt {
+	if s.flags&leaseFlagHasOffline != 0 && uint64(s.offlineExpires)*1000 <= seenAt {
+		return false
+	}
+	if s.typeID != foundation.I2NPStoreLeaseSet && s.version > saturatingAdd(seenAt, LeaseSetClockFudgeMillis) {
 		return false
 	}
 	if validateLeaseSetRange(s.earliest, s.latest, seenAt, leaseSetMaxFutureMillis(s.typeID)) != nil {
@@ -357,157 +703,163 @@ func isIdenticalActiveLeaseSlot(s *leaseSlot, wire []byte, store foundation.I2NP
 	return bytes.Equal(wire, store.Data)
 }
 
-// hasIdenticalActiveLease reports whether d already holds a non-expired,
-// previously verified LeaseSet with the exact same key, store type, and wire
-// bytes. Byte equality against an admitted entry avoids redundant Ed25519
-// verification on repeated datagram/garlic LeaseSet deliveries while preserving
-// expiry and type checks.
-func (d *Database) hasIdenticalActiveLease(store foundation.I2NPDatabaseStoreMessage, seenAt uint64, published bool) bool {
+func isIdenticalActiveLocalLease(e localLeaseEntry, store foundation.I2NPDatabaseStoreMessage, seenAt uint64) bool {
+	if e.typeID != store.Type || e.expires <= seenAt {
+		return false
+	}
+	if e.hasOffline && uint64(e.offlineExpires)*1000 <= seenAt {
+		return false
+	}
+	if e.typeID != foundation.I2NPStoreLeaseSet && e.version > saturatingAdd(seenAt, LeaseSetClockFudgeMillis) {
+		return false
+	}
+	if validateLeaseSetRange(e.earliest, e.latest, seenAt, leaseSetMaxFutureMillis(e.typeID)) != nil {
+		return false
+	}
+	return bytes.Equal(e.raw, store.Data)
+}
+
+func (d *Database) storeLeaseInSubDB(owner foundation.Hash, expectedGen uint64, store foundation.I2NPDatabaseStoreMessage, seenAt uint64, published bool) error {
+	var ownerGen uint64
+	scopedPrivate := !published && owner != (foundation.Hash{})
 	d.leasesMu.RLock()
-	slot, exists := d.leases[store.Key]
-	if !exists {
+	if scopedPrivate && d.enforcePrivateSubDBOwners {
+		var active bool
+		ownerGen, active = d.privateSubDBOwners[owner]
+		if !active || (expectedGen != 0 && ownerGen != expectedGen) {
+			d.leasesMu.RUnlock()
+			return ErrPrivateSubDBInactive
+		}
+	} else if scopedPrivate && expectedGen != 0 {
 		d.leasesMu.RUnlock()
-		return false
+		return ErrPrivateSubDBInactive
 	}
-	s := &d.leaseSlots[slot]
-	match := isIdenticalActiveLeaseSlot(s, d.leaseWires[slot], store, seenAt)
-	needsPublishFlag := match && published && s.flags&leaseFlagPublished == 0
+	var existingTable *leaseTable
+	if published {
+		existingTable = &d.publishedLeases
+	} else if owner == (foundation.Hash{}) {
+		existingTable = &d.privateLeases
+	} else {
+		existingTable = d.privateSubDBs[owner]
+	}
+	identical := false
+	if existingTable != nil {
+		slot, wire, exists := existingTable.getLocked(store.Key)
+		identical = exists && isIdenticalActiveLeaseSlot(slot, wire, store, seenAt)
+	}
 	d.leasesMu.RUnlock()
-	if !match {
-		return false
+	if identical {
+		return nil
 	}
-	if !needsPublishFlag {
-		return true
+	entry, err := validateLeaseStore(store, seenAt, published)
+	if err != nil {
+		return err
 	}
 	d.leasesMu.Lock()
 	defer d.leasesMu.Unlock()
-	slot, exists = d.leases[store.Key]
-	if !exists {
-		return false
+	var table *leaseTable
+	if published {
+		table = &d.publishedLeases
+	} else if owner == (foundation.Hash{}) {
+		table = &d.privateLeases
+	} else {
+		if d.enforcePrivateSubDBOwners {
+			if curGen, active := d.privateSubDBOwners[owner]; !active || curGen != ownerGen {
+				return ErrPrivateSubDBInactive
+			}
+		}
+		if d.privateSubDBs == nil {
+			d.privateSubDBs = make(map[foundation.Hash]*leaseTable)
+		}
+		table = d.privateSubDBs[owner]
+		if table == nil {
+			created := newBoundedLeaseTable(defaultPrivateSubDBMaxEntries, defaultPrivateSubDBMaxBytes)
+			table = &created
+			d.privateSubDBs[owner] = table
+		}
 	}
-	s = &d.leaseSlots[slot]
-	if !isIdenticalActiveLeaseSlot(s, d.leaseWires[slot], store, seenAt) {
-		return false
-	}
-	s.flags |= leaseFlagPublished
-	return true
-}
-
-func (d *Database) storeLeaseSet(store foundation.I2NPDatabaseStoreMessage, seenAt uint64, published bool) error {
-	if d.hasIdenticalActiveLease(store, seenAt, published) {
+	if existing, exists := table.slotLocked(store.Key); exists && isStaleLeaseVersion(*existing, store.Type, entry.version, entry.earliest) {
 		return nil
 	}
+	entry.raw = append([]byte(nil), store.Data...)
+	d.nextLeaseRev++
+	table.storeLocked(store.Key, entry, d.nextLeaseRev)
+	return nil
+}
+
+func validateLeaseStore(store foundation.I2NPDatabaseStoreMessage, seenAt uint64, published bool) (leaseEntry, error) {
+	switch store.Type {
+	case foundation.I2NPStoreLeaseSet:
+		return validateLegacyLeaseSetStore(store, seenAt)
+	case foundation.I2NPStoreLeaseSet2:
+		return validateLeaseSet2Store(store, seenAt, published)
+	case foundation.I2NPStoreMetaLeaseSet:
+		return validateMetaLeaseSetStore(store, seenAt, published)
+	case foundation.I2NPStoreEncryptedLeaseSet:
+		return validateEncryptedLeaseSetStore(store, seenAt, published)
+	default:
+		return leaseEntry{}, ErrStoreUnsupported
+	}
+}
+
+func validateLegacyLeaseSetStore(store foundation.I2NPDatabaseStoreMessage, seenAt uint64) (leaseEntry, error) {
 	parsed, err := foundation.NetworkDatabaseParseLeaseSet(store.Data)
 	if err != nil {
-		return err
+		return leaseEntry{}, err
 	}
 	if parsed.Hash() != store.Key {
-		return ErrStoreKeyMismatch
+		return leaseEntry{}, ErrStoreKeyMismatch
 	}
 	valid, err := parsed.Verify()
 	if err != nil {
-		return err
+		return leaseEntry{}, err
 	}
 	if !valid {
-		return ErrInvalidSignature
+		return leaseEntry{}, ErrInvalidSignature
 	}
 	earliest, latest, err := legacyLeaseRange(parsed)
 	if err != nil {
-		return err
+		return leaseEntry{}, err
 	}
 	if err = validateLeaseSetRange(earliest, latest, seenAt, LeaseSetMaxFutureMillis); err != nil {
-		return err
+		return leaseEntry{}, err
 	}
-	d.leasesMu.Lock()
-	defer d.leasesMu.Unlock()
-	if slot, exists := d.leases[store.Key]; exists && isStaleLeaseVersion(d.leaseSlots[slot], store.Type, earliest, earliest) {
-		if published {
-			d.leaseSlots[slot].flags |= leaseFlagPublished
-		}
-		return nil
-	}
-	owned := append([]byte(nil), store.Data...)
-	d.storeLeaseEntry(store.Key, leaseEntry{raw: owned, version: earliest, earliest: earliest, latest: latest, expires: latest, published: published, typeID: store.Type})
-	return nil
+	return leaseEntry{version: earliest, earliest: earliest, latest: latest, expires: latest, typeID: store.Type}, nil
 }
 
-func (d *Database) storeLeaseSet2(store foundation.I2NPDatabaseStoreMessage, seenAt uint64, published bool) error {
-	if d.hasIdenticalActiveLease(store, seenAt, published) {
-		return nil
-	}
+func validateLeaseSet2Store(store foundation.I2NPDatabaseStoreMessage, seenAt uint64, published bool) (leaseEntry, error) {
 	parsed, err := foundation.NetworkDatabaseParseLeaseSet2(store.Data)
 	if err != nil {
-		return err
+		return leaseEntry{}, err
 	}
 	if parsed.Hash() != store.Key {
-		return ErrStoreKeyMismatch
+		return leaseEntry{}, ErrStoreKeyMismatch
+	}
+	unpublished := parsed.Header.Flags&(leaseSetUnpublishedFlag|leaseSetBlindedFlag) != 0
+	if published && unpublished {
+		return leaseEntry{}, ErrLeaseSetUnpublished
 	}
 	hasOffline := parsed.Header.Offline.Present()
 	offlineExpires := parsed.Header.Offline.Expires
-	if hasOffline && uint64(offlineExpires)*1000 < seenAt {
-		return ErrLeaseSetExpired
+	if hasOffline && uint64(offlineExpires)*1000 <= seenAt {
+		return leaseEntry{}, ErrLeaseSetExpired
 	}
-	valid, err := parsed.Verify()
-	if err != nil {
-		return err
+	if parsed.Header.Expires == 0 {
+		return leaseEntry{}, ErrLeaseSetExpired
 	}
-	if !valid {
-		return ErrInvalidSignature
+	publishedMillis := uint64(parsed.Header.Published) * 1000
+	if publishedMillis > saturatingAdd(seenAt, LeaseSetClockFudgeMillis) {
+		return leaseEntry{}, ErrLeaseSetFuture
 	}
 	earliest, latest, err := leaseSet2Range(parsed)
 	if err != nil {
-		return err
+		return leaseEntry{}, err
+	}
+	if publishedMillis >= latest {
+		return leaseEntry{}, ErrLeaseSetExpired
 	}
 	if err = validateLeaseSetRange(earliest, latest, seenAt, LeaseSetMaxFutureMillis); err != nil {
-		return err
-	}
-	version := uint64(parsed.Header.Published) * 1000
-	expires := min((uint64(parsed.Header.Published)+uint64(parsed.Header.Expires))*1000, latest)
-	if hasOffline {
-		offlineExpiry := uint64(offlineExpires) * 1000
-		if expires > offlineExpiry {
-			expires = offlineExpiry
-		}
-	}
-	d.leasesMu.Lock()
-	defer d.leasesMu.Unlock()
-	if slot, exists := d.leases[store.Key]; exists && isStaleLeaseVersion(d.leaseSlots[slot], store.Type, version, earliest) {
-		if published {
-			d.leaseSlots[slot].flags |= leaseFlagPublished
-		}
-		return nil
-	}
-	owned := append([]byte(nil), store.Data...)
-	d.storeLeaseEntry(store.Key, leaseEntry{raw: owned, version: version, earliest: earliest, latest: latest, expires: expires, offlineExpires: offlineExpires, hasOffline: hasOffline, published: published, typeID: store.Type})
-	return nil
-}
-
-func (d *Database) storeMetaLeaseSet(store foundation.I2NPDatabaseStoreMessage, seenAt uint64, published bool) error {
-	if d.hasIdenticalActiveLease(store, seenAt, published) {
-		return nil
-	}
-	parsed, err := foundation.NetworkDatabaseParseMetaLeaseSet(store.Data)
-	if err != nil {
-		return err
-	}
-	if parsed.Hash() != store.Key {
-		return ErrStoreKeyMismatch
-	}
-	hasOffline := parsed.Header.Offline.Present()
-	offlineExpires := parsed.Header.Offline.Expires
-	if hasOffline && uint64(offlineExpires)*1000 < seenAt {
-		return ErrLeaseSetExpired
-	}
-	valid, err := parsed.Verify()
-	if err != nil {
-		return err
-	}
-	if !valid {
-		return ErrInvalidSignature
-	}
-	earliest, latest, err := metaLeaseSetRange(parsed)
-	if err != nil {
-		return err
+		return leaseEntry{}, err
 	}
 	headerExpires := (uint64(parsed.Header.Published) + uint64(parsed.Header.Expires)) * 1000
 	if hasOffline {
@@ -516,72 +868,133 @@ func (d *Database) storeMetaLeaseSet(store foundation.I2NPDatabaseStoreMessage, 
 			headerExpires = offlineExpiry
 		}
 	}
-	if headerExpires < latest {
-		latest = headerExpires
-	}
-	if err = validateLeaseSetRange(earliest, latest, seenAt, MetaLeaseSetMaxFutureMillis); err != nil {
-		return err
-	}
-	version := uint64(parsed.Header.Published) * 1000
-	d.leasesMu.Lock()
-	defer d.leasesMu.Unlock()
-	if slot, exists := d.leases[store.Key]; exists && isStaleLeaseVersion(d.leaseSlots[slot], store.Type, version, earliest) {
-		if published {
-			d.leaseSlots[slot].flags |= leaseFlagPublished
+	expires := min(latest, headerExpires)
+	if expires < latest {
+		if err = validateLeaseSetRange(earliest, expires, seenAt, LeaseSetMaxFutureMillis); err != nil {
+			return leaseEntry{}, err
 		}
-		return nil
-	}
-	owned := append([]byte(nil), store.Data...)
-	d.storeLeaseEntry(store.Key, leaseEntry{raw: owned, version: version, earliest: earliest, latest: latest, expires: headerExpires, offlineExpires: offlineExpires, hasOffline: hasOffline, published: published, typeID: store.Type})
-	return nil
-}
-
-func (d *Database) storeEncryptedLeaseSet(store foundation.I2NPDatabaseStoreMessage, seenAt uint64, published bool) error {
-	if d.hasIdenticalActiveLease(store, seenAt, published) {
-		return nil
-	}
-	parsed, err := foundation.NetworkDatabaseParseEncryptedLeaseSet(store.Data)
-	if err != nil {
-		return err
-	}
-	hasOffline := parsed.Offline.Present()
-	offlineExpires := parsed.Offline.Expires
-	if hasOffline && uint64(offlineExpires)*1000 < seenAt {
-		return ErrLeaseSetExpired
-	}
-	earliest := uint64(parsed.Published) * 1000
-	latest := (uint64(parsed.Published) + uint64(parsed.Expires)) * 1000
-	if hasOffline {
-		offlineLimit := uint64(offlineExpires) * 1000
-		if latest > offlineLimit {
-			latest = offlineLimit
-		}
-	}
-	if err = validateLeaseSetRange(earliest, latest, seenAt, LeaseSetMaxFutureMillis); err != nil {
-		return err
-	}
-	if parsed.Hash() != store.Key {
-		return ErrStoreKeyMismatch
 	}
 	valid, err := parsed.Verify()
 	if err != nil {
-		return err
+		return leaseEntry{}, err
 	}
 	if !valid {
-		return ErrInvalidSignature
+		return leaseEntry{}, ErrInvalidSignature
 	}
-	version := uint64(parsed.Published) * 1000
-	d.leasesMu.Lock()
-	defer d.leasesMu.Unlock()
-	if slot, exists := d.leases[store.Key]; exists && isStaleLeaseVersion(d.leaseSlots[slot], store.Type, version, earliest) {
-		if published {
-			d.leaseSlots[slot].flags |= leaseFlagPublished
+	return leaseEntry{version: publishedMillis, earliest: earliest, latest: latest, expires: expires, offlineExpires: offlineExpires, hasOffline: hasOffline, unpublished: unpublished, typeID: store.Type}, nil
+}
+
+func validateMetaLeaseSetStore(store foundation.I2NPDatabaseStoreMessage, seenAt uint64, published bool) (leaseEntry, error) {
+	parsed, err := foundation.NetworkDatabaseParseMetaLeaseSet(store.Data)
+	if err != nil {
+		return leaseEntry{}, err
+	}
+	if parsed.Hash() != store.Key {
+		return leaseEntry{}, ErrStoreKeyMismatch
+	}
+	unpublished := parsed.Header.Flags&(leaseSetUnpublishedFlag|leaseSetBlindedFlag) != 0
+	if published && unpublished {
+		return leaseEntry{}, ErrLeaseSetUnpublished
+	}
+	hasOffline := parsed.Header.Offline.Present()
+	offlineExpires := parsed.Header.Offline.Expires
+	if hasOffline && uint64(offlineExpires)*1000 <= seenAt {
+		return leaseEntry{}, ErrLeaseSetExpired
+	}
+	if parsed.Header.Expires == 0 {
+		return leaseEntry{}, ErrLeaseSetExpired
+	}
+	publishedMillis := uint64(parsed.Header.Published) * 1000
+	if publishedMillis > saturatingAdd(seenAt, LeaseSetClockFudgeMillis) {
+		return leaseEntry{}, ErrLeaseSetFuture
+	}
+	earliest, latest, err := metaLeaseSetRange(parsed)
+	if err != nil {
+		return leaseEntry{}, err
+	}
+	if publishedMillis >= latest {
+		return leaseEntry{}, ErrLeaseSetExpired
+	}
+	if err = validateLeaseSetRange(earliest, latest, seenAt, MetaLeaseSetMaxFutureMillis); err != nil {
+		return leaseEntry{}, err
+	}
+	headerExpires := (uint64(parsed.Header.Published) + uint64(parsed.Header.Expires)) * 1000
+	if hasOffline {
+		offlineExpiry := uint64(offlineExpires) * 1000
+		if headerExpires > offlineExpiry {
+			headerExpires = offlineExpiry
 		}
-		return nil
 	}
-	owned := append([]byte(nil), store.Data...)
-	d.storeLeaseEntry(store.Key, leaseEntry{raw: owned, version: version, earliest: earliest, latest: latest, expires: latest, offlineExpires: offlineExpires, hasOffline: hasOffline, published: published, typeID: store.Type})
-	return nil
+	expires := min(latest, headerExpires)
+	if expires < latest {
+		if err = validateLeaseSetRange(earliest, expires, seenAt, MetaLeaseSetMaxFutureMillis); err != nil {
+			return leaseEntry{}, err
+		}
+	}
+	valid, err := parsed.Verify()
+	if err != nil {
+		return leaseEntry{}, err
+	}
+	if !valid {
+		return leaseEntry{}, ErrInvalidSignature
+	}
+	return leaseEntry{version: publishedMillis, earliest: earliest, latest: latest, expires: expires, offlineExpires: offlineExpires, hasOffline: hasOffline, unpublished: unpublished, typeID: store.Type}, nil
+}
+
+func validateEncryptedLeaseSetStore(store foundation.I2NPDatabaseStoreMessage, seenAt uint64, published bool) (leaseEntry, error) {
+	parsed, err := foundation.NetworkDatabaseParseEncryptedLeaseSet(store.Data)
+	if err != nil {
+		return leaseEntry{}, err
+	}
+	if parsed.Hash() != store.Key {
+		return leaseEntry{}, ErrStoreKeyMismatch
+	}
+	// EncryptedLeaseSet is strictly a DHT-published outer wrapper and
+	// DecryptEncryptedLeaseSet rejects non-offline outer flags unconditionally;
+	// reject FLAG_UNPUBLISHED and FLAG_BLINDED across all SubDBs so an invalid
+	// outer ELS2 cannot poison privateLeases.
+	if parsed.Flags&(leaseSetUnpublishedFlag|leaseSetBlindedFlag) != 0 {
+		return leaseEntry{}, ErrLeaseSetUnpublished
+	}
+	hasOffline := parsed.Offline.Present()
+	offlineExpires := parsed.Offline.Expires
+	if hasOffline && uint64(offlineExpires)*1000 <= seenAt {
+		return leaseEntry{}, ErrLeaseSetExpired
+	}
+	if parsed.Expires == 0 {
+		return leaseEntry{}, ErrLeaseSetExpired
+	}
+	publishedMillis := uint64(parsed.Published) * 1000
+	if publishedMillis > saturatingAdd(seenAt, LeaseSetClockFudgeMillis) {
+		return leaseEntry{}, ErrLeaseSetFuture
+	}
+	latest := (uint64(parsed.Published) + uint64(parsed.Expires)) * 1000
+	if err = validateLeaseSetRange(latest, latest, seenAt, MetaLeaseSetMaxFutureMillis); err != nil {
+		return leaseEntry{}, err
+	}
+	expires := latest
+	if hasOffline {
+		offlineLimit := uint64(offlineExpires) * 1000
+		if expires > offlineLimit {
+			expires = offlineLimit
+		}
+		if publishedMillis >= expires {
+			return leaseEntry{}, ErrLeaseSetExpired
+		}
+		if expires < latest {
+			if err = validateLeaseSetRange(expires, expires, seenAt, MetaLeaseSetMaxFutureMillis); err != nil {
+				return leaseEntry{}, err
+			}
+		}
+	}
+	valid, err := parsed.Verify()
+	if err != nil {
+		return leaseEntry{}, err
+	}
+	if !valid {
+		return leaseEntry{}, ErrInvalidSignature
+	}
+	return leaseEntry{version: publishedMillis, earliest: latest, latest: latest, expires: expires, offlineExpires: offlineExpires, hasOffline: hasOffline, typeID: store.Type}, nil
 }
 
 // isStaleLeaseVersion compares an incoming LeaseSet against an existing slot.
@@ -691,29 +1104,62 @@ func validateLeaseSetRange(earliest, latest, now, maxFuture uint64) error {
 	return nil
 }
 
-func (d *Database) leaseWire(key foundation.Hash, wantType foundation.I2NPStoreType) ([]byte, bool) {
+// resolveLeaseForLocked resolves client-visible LeaseSets strictly from
+// localLeases and owner's isolated private SubDB. Untrusted floodfill records
+// in publishedLeases and other destinations' private SubDBs are never consulted,
+// preventing both floodfill-to-client and cross-destination canary LeaseSet
+// tagging attacks.
+//
+// +checklocksread:d.leasesMu
+func (d *Database) resolveLeaseForLocked(owner, key foundation.Hash) (typeID foundation.I2NPStoreType, wire []byte, expires uint64, revision uint64, ok bool) {
+	if entry, exists := d.localLeases[key]; exists {
+		sameOrRouter := owner == key || owner == (foundation.Hash{})
+		allowCrossLocal := !entry.unpublished && d.networkID != 2 && !d.isolateCrossLocalLeases.Load()
+		if sameOrRouter || allowCrossLocal {
+			return entry.typeID, entry.raw, entry.expires, entry.revision, true
+		}
+	}
+	table := &d.privateLeases
+	if owner != (foundation.Hash{}) {
+		table = d.privateSubDBs[owner]
+	}
+	if table != nil {
+		if privSlot, privWire, hasPriv := table.getLocked(key); hasPriv {
+			return privSlot.typeID, privWire, privSlot.expires, privSlot.revision, true
+		}
+	}
+	return 0, nil, 0, 0, false
+}
+
+func (d *Database) leaseWireFor(owner, key foundation.Hash, wantType foundation.I2NPStoreType) ([]byte, bool) {
 	d.leasesMu.RLock()
-	slot, ok := d.leases[key]
-	if !ok || d.leaseSlots[slot].typeID != wantType {
-		d.leasesMu.RUnlock()
+	typeID, wire, _, _, ok := d.resolveLeaseForLocked(owner, key)
+	d.leasesMu.RUnlock()
+	if !ok || typeID != wantType {
 		return nil, false
 	}
-	wire := d.leaseWires[slot]
-	d.leasesMu.RUnlock()
 	return wire, len(wire) != 0
 }
 
-func (d *Database) hasUnexpiredLease(key foundation.Hash, now uint64) bool {
+func (d *Database) hasUnexpiredLeaseFor(owner, key foundation.Hash, now uint64) bool {
 	d.leasesMu.RLock()
-	slot, ok := d.leases[key]
-	unexpired := ok && d.leaseSlots[slot].expires > now
+	_, _, expires, _, ok := d.resolveLeaseForLocked(owner, key)
 	d.leasesMu.RUnlock()
-	return unexpired
+	return ok && expires > now
 }
 
-// LeaseSet returns the newest legacy LeaseSet for key, when one is stored.
+func (d *Database) hasUnexpiredLease(key foundation.Hash, now uint64) bool {
+	return d.hasUnexpiredLeaseFor(foundation.Hash{}, key, now)
+}
+
+// LeaseSet returns the newest legacy LeaseSet for key in the default SubDB.
 func (d *Database) LeaseSet(key foundation.Hash) (foundation.NetworkDatabaseLeaseSet, bool) {
-	wire, ok := d.leaseWire(key, foundation.I2NPStoreLeaseSet)
+	return d.LeaseSetFor(foundation.Hash{}, key)
+}
+
+// LeaseSetFor returns the newest legacy LeaseSet visible to owner.
+func (d *Database) LeaseSetFor(owner, key foundation.Hash) (foundation.NetworkDatabaseLeaseSet, bool) {
+	wire, ok := d.leaseWireFor(owner, key, foundation.I2NPStoreLeaseSet)
 	if !ok {
 		return foundation.NetworkDatabaseLeaseSet{}, false
 	}
@@ -721,9 +1167,14 @@ func (d *Database) LeaseSet(key foundation.Hash) (foundation.NetworkDatabaseLeas
 	return parsed, err == nil
 }
 
-// LeaseSet2 returns the newest LS2 for key, when one is stored.
+// LeaseSet2 returns the newest LS2 for key in the default SubDB.
 func (d *Database) LeaseSet2(key foundation.Hash) (foundation.NetworkDatabaseLeaseSet2, bool) {
-	wire, ok := d.leaseWire(key, foundation.I2NPStoreLeaseSet2)
+	return d.LeaseSet2For(foundation.Hash{}, key)
+}
+
+// LeaseSet2For returns the newest LS2 visible to owner.
+func (d *Database) LeaseSet2For(owner, key foundation.Hash) (foundation.NetworkDatabaseLeaseSet2, bool) {
+	wire, ok := d.leaseWireFor(owner, key, foundation.I2NPStoreLeaseSet2)
 	if !ok {
 		return foundation.NetworkDatabaseLeaseSet2{}, false
 	}
@@ -731,9 +1182,14 @@ func (d *Database) LeaseSet2(key foundation.Hash) (foundation.NetworkDatabaseLea
 	return parsed, err == nil
 }
 
-// MetaLeaseSet returns the newest meta LeaseSet for key, when one is stored.
+// MetaLeaseSet returns the newest meta LeaseSet for key in the default SubDB.
 func (d *Database) MetaLeaseSet(key foundation.Hash) (foundation.NetworkDatabaseMetaLeaseSet, bool) {
-	wire, ok := d.leaseWire(key, foundation.I2NPStoreMetaLeaseSet)
+	return d.MetaLeaseSetFor(foundation.Hash{}, key)
+}
+
+// MetaLeaseSetFor returns the newest meta LeaseSet visible to owner.
+func (d *Database) MetaLeaseSetFor(owner, key foundation.Hash) (foundation.NetworkDatabaseMetaLeaseSet, bool) {
+	wire, ok := d.leaseWireFor(owner, key, foundation.I2NPStoreMetaLeaseSet)
 	if !ok {
 		return foundation.NetworkDatabaseMetaLeaseSet{}, false
 	}
@@ -741,9 +1197,14 @@ func (d *Database) MetaLeaseSet(key foundation.Hash) (foundation.NetworkDatabase
 	return parsed, err == nil
 }
 
-// EncryptedLeaseSet returns the newest encrypted LeaseSet for key.
+// EncryptedLeaseSet returns the newest encrypted LeaseSet for key in the default SubDB.
 func (d *Database) EncryptedLeaseSet(key foundation.Hash) (foundation.NetworkDatabaseEncryptedLeaseSet, bool) {
-	wire, ok := d.leaseWire(key, foundation.I2NPStoreEncryptedLeaseSet)
+	return d.EncryptedLeaseSetFor(foundation.Hash{}, key)
+}
+
+// EncryptedLeaseSetFor returns the newest encrypted LeaseSet visible to owner.
+func (d *Database) EncryptedLeaseSetFor(owner, key foundation.Hash) (foundation.NetworkDatabaseEncryptedLeaseSet, bool) {
+	wire, ok := d.leaseWireFor(owner, key, foundation.I2NPStoreEncryptedLeaseSet)
 	if !ok {
 		return foundation.NetworkDatabaseEncryptedLeaseSet{}, false
 	}
@@ -751,59 +1212,67 @@ func (d *Database) EncryptedLeaseSet(key foundation.Hash) (foundation.NetworkDat
 	return parsed, err == nil
 }
 
-// +checklocks:d.leasesMu
-func (d *Database) unlinkLeaseOrderLocked(slot int32) {
-	s := &d.leaseSlots[slot]
+func (t *leaseTable) slotLocked(key foundation.Hash) (*leaseSlot, bool) {
+	slot, ok := t.leases[key]
+	if !ok {
+		return nil, false
+	}
+	return &t.leaseSlots[slot], true
+}
+
+func (t *leaseTable) getLocked(key foundation.Hash) (*leaseSlot, []byte, bool) {
+	slot, ok := t.leases[key]
+	if !ok {
+		return nil, nil, false
+	}
+	return &t.leaseSlots[slot], t.leaseWires[slot], true
+}
+
+func (t *leaseTable) unlinkOrderLocked(slot int32) {
+	s := &t.leaseSlots[slot]
 	if s.prev != invalidLeaseSlot {
-		d.leaseSlots[s.prev].next = s.next
+		t.leaseSlots[s.prev].next = s.next
 	} else {
-		d.leaseHead = s.next
+		t.leaseHead = s.next
 	}
 	if s.next != invalidLeaseSlot {
-		d.leaseSlots[s.next].prev = s.prev
+		t.leaseSlots[s.next].prev = s.prev
 	} else {
-		d.leaseTail = s.prev
+		t.leaseTail = s.prev
 	}
 	s.prev = invalidLeaseSlot
 	s.next = invalidLeaseSlot
 }
 
-// +checklocks:d.leasesMu
-func (d *Database) pushBackLeaseOrderLocked(slot int32) {
-	s := &d.leaseSlots[slot]
-	s.prev = d.leaseTail
+func (t *leaseTable) pushBackOrderLocked(slot int32) {
+	s := &t.leaseSlots[slot]
+	s.prev = t.leaseTail
 	s.next = invalidLeaseSlot
-	if d.leaseTail != invalidLeaseSlot {
-		d.leaseSlots[d.leaseTail].next = slot
+	if t.leaseTail != invalidLeaseSlot {
+		t.leaseSlots[t.leaseTail].next = slot
 	} else {
-		d.leaseHead = slot
+		t.leaseHead = slot
 	}
-	d.leaseTail = slot
+	t.leaseTail = slot
 }
 
-// +checklocks:d.leasesMu
-func (d *Database) moveToBackLeaseOrderLocked(slot int32) {
-	if d.leaseTail == slot {
+func (t *leaseTable) moveToBackOrderLocked(slot int32) {
+	if t.leaseTail == slot {
 		return
 	}
-	d.unlinkLeaseOrderLocked(slot)
-	d.pushBackLeaseOrderLocked(slot)
+	t.unlinkOrderLocked(slot)
+	t.pushBackOrderLocked(slot)
 }
 
-// +checklocks:d.leasesMu
-// +checklocksexclude:d.routers.mu
-func (d *Database) storeLeaseEntry(key foundation.Hash, entry leaseEntry) {
+func (t *leaseTable) storeLocked(key foundation.Hash, entry leaseEntry, rev uint64) {
 	var flags uint8
-	if entry.published {
-		flags |= leaseFlagPublished
-	}
 	if entry.hasOffline {
 		flags |= leaseFlagHasOffline
 	}
-	if slot, exists := d.leases[key]; exists {
-		d.nextLeaseRev++
-		s := &d.leaseSlots[slot]
-		s.revision = d.nextLeaseRev
+	if slot, exists := t.leases[key]; exists {
+		s := &t.leaseSlots[slot]
+		t.totalBytes += len(entry.raw) - len(t.leaseWires[slot])
+		s.revision = rev
 		s.version = entry.version
 		s.earliest = entry.earliest
 		s.latest = entry.latest
@@ -811,24 +1280,25 @@ func (d *Database) storeLeaseEntry(key foundation.Hash, entry leaseEntry) {
 		s.offlineExpires = entry.offlineExpires
 		s.typeID = entry.typeID
 		s.flags = flags
-		d.leaseWires[slot] = entry.raw
-		d.moveToBackLeaseOrderLocked(int32(slot))
-		d.upsertLeaseExpiryLocked(slot, entry.expires)
+		t.leaseWires[slot] = entry.raw
+		t.moveToBackOrderLocked(int32(slot))
+		t.upsertExpiryLocked(slot, entry.expires)
+		for t.maxBytes > 0 && t.totalBytes > t.maxBytes && t.leaseHead != invalidLeaseSlot && t.leaseHead != int32(slot) {
+			t.removeSlotLocked(uint32(t.leaseHead))
+		}
 		return
 	}
-	if len(d.leases) >= d.maxLeases && d.leaseHead != invalidLeaseSlot {
-		d.removeLeaseSlotLocked(uint32(d.leaseHead))
+	for t.leaseHead != invalidLeaseSlot && t.needsEvictionLocked(len(entry.raw)) {
+		t.removeSlotLocked(uint32(t.leaseHead))
 	}
-	if d.leases == nil {
-		d.leases = make(map[foundation.Hash]uint32)
+	if t.leases == nil {
+		t.leases = make(map[foundation.Hash]uint32)
 	}
-	d.nextLeaseRev++
-	rev := d.nextLeaseRev
 	var slot uint32
-	if n := len(d.leaseFree); n > 0 {
-		slot = d.leaseFree[n-1]
-		d.leaseFree = d.leaseFree[:n-1]
-		d.leaseSlots[slot] = leaseSlot{
+	if n := len(t.leaseFree); n > 0 {
+		slot = t.leaseFree[n-1]
+		t.leaseFree = t.leaseFree[:n-1]
+		t.leaseSlots[slot] = leaseSlot{
 			key:            key,
 			revision:       rev,
 			version:        entry.version,
@@ -842,10 +1312,10 @@ func (d *Database) storeLeaseEntry(key foundation.Hash, entry leaseEntry) {
 			typeID:         entry.typeID,
 			flags:          flags,
 		}
-		d.leaseWires[slot] = entry.raw
+		t.leaseWires[slot] = entry.raw
 	} else {
-		slot = uint32(len(d.leaseSlots))
-		d.leaseSlots = append(d.leaseSlots, leaseSlot{
+		slot = uint32(len(t.leaseSlots))
+		t.leaseSlots = append(t.leaseSlots, leaseSlot{
 			key:            key,
 			revision:       rev,
 			version:        entry.version,
@@ -859,116 +1329,127 @@ func (d *Database) storeLeaseEntry(key foundation.Hash, entry leaseEntry) {
 			typeID:         entry.typeID,
 			flags:          flags,
 		})
-		d.leaseWires = append(d.leaseWires, entry.raw)
+		t.leaseWires = append(t.leaseWires, entry.raw)
 	}
-	d.leases[key] = slot
-	d.pushBackLeaseOrderLocked(int32(slot))
-	d.upsertLeaseExpiryLocked(slot, entry.expires)
+	t.totalBytes += len(entry.raw)
+	t.leases[key] = slot
+	t.pushBackOrderLocked(int32(slot))
+	t.upsertExpiryLocked(slot, entry.expires)
+}
+
+func (t *leaseTable) needsEvictionLocked(incomingBytes int) bool {
+	if len(t.leases) >= t.maxLeases {
+		return true
+	}
+	return t.maxBytes > 0 && t.totalBytes+incomingBytes > t.maxBytes
 }
 
 // LeaseSetRevision returns the DB-wide monotonic revision assigned when key's
-// current LeaseSet entry (LS1, LS2, MetaLS, or ELS2) was stored, or 0 if no
-// entry is currently cached for key.
+// current LeaseSet entry in the default SubDB was stored, or 0 if uncached.
 //
 // +checklocksexclude:d.leasesMu
 func (d *Database) LeaseSetRevision(key foundation.Hash) uint64 {
+	return d.LeaseSetRevisionFor(foundation.Hash{}, key)
+}
+
+// LeaseSetRevisionFor returns the DB-wide monotonic revision assigned when
+// key's current LeaseSet entry visible to owner was stored, or 0 if uncached.
+//
+// +checklocksexclude:d.leasesMu
+func (d *Database) LeaseSetRevisionFor(owner, key foundation.Hash) uint64 {
 	if d == nil {
 		return 0
 	}
 	d.leasesMu.RLock()
-	defer d.leasesMu.RUnlock()
-	slot, exists := d.leases[key]
-	if !exists {
+	_, _, _, rev, ok := d.resolveLeaseForLocked(owner, key)
+	d.leasesMu.RUnlock()
+	if !ok {
 		return 0
 	}
-	return d.leaseSlots[slot].revision
+	return rev
 }
 
-// +checklocks:d.leasesMu
-func (d *Database) removeLeaseSlotLocked(slot uint32) {
-	s := &d.leaseSlots[slot]
-	delete(d.leases, s.key)
-	d.unlinkLeaseOrderLocked(int32(slot))
+func (t *leaseTable) removeSlotLocked(slot uint32) {
+	s := &t.leaseSlots[slot]
+	delete(t.leases, s.key)
+	t.unlinkOrderLocked(int32(slot))
 	if s.heapIdx != invalidLeaseSlot {
-		d.removeLeaseExpiryLocked(int(s.heapIdx))
+		t.removeExpiryLocked(int(s.heapIdx))
 	}
-	d.leaseWires[slot] = nil
-	d.leaseSlots[slot] = leaseSlot{
+	t.totalBytes -= len(t.leaseWires[slot])
+	t.leaseWires[slot] = nil
+	t.leaseSlots[slot] = leaseSlot{
 		prev:    invalidLeaseSlot,
 		next:    invalidLeaseSlot,
 		heapIdx: invalidLeaseSlot,
 	}
-	d.leaseFree = append(d.leaseFree, slot)
+	t.leaseFree = append(t.leaseFree, slot)
 }
 
-// +checklocks:d.leasesMu
-func (d *Database) upsertLeaseExpiryLocked(slot uint32, expires uint64) {
-	if index := d.leaseSlots[slot].heapIdx; index != invalidLeaseSlot {
-		d.leaseExpiries[index].expires = expires
-		d.fixLeaseExpiryLocked(int(index))
+func (t *leaseTable) upsertExpiryLocked(slot uint32, expires uint64) {
+	if index := t.leaseSlots[slot].heapIdx; index != invalidLeaseSlot {
+		t.leaseExpiries[index].expires = expires
+		t.fixExpiryLocked(int(index))
 		return
 	}
-	index := len(d.leaseExpiries)
-	d.leaseExpiries = append(d.leaseExpiries, leaseExpiry{expires: expires, slot: slot})
-	d.leaseSlots[slot].heapIdx = int32(index)
+	index := len(t.leaseExpiries)
+	t.leaseExpiries = append(t.leaseExpiries, leaseExpiry{expires: expires, slot: slot})
+	t.leaseSlots[slot].heapIdx = int32(index)
 	for index > 0 {
 		parent := (index - 1) / 2
-		if !d.lessLeaseExpiryLocked(index, parent) {
+		if !t.lessExpiryLocked(index, parent) {
 			break
 		}
-		d.swapLeaseExpiryLocked(index, parent)
+		t.swapExpiryLocked(index, parent)
 		index = parent
 	}
 }
 
-// +checklocks:d.leasesMu
-func (d *Database) removeLeaseExpiryLocked(index int) {
-	removedSlot := d.leaseExpiries[index].slot
-	d.leaseSlots[removedSlot].heapIdx = invalidLeaseSlot
-	last := len(d.leaseExpiries) - 1
+func (t *leaseTable) removeExpiryLocked(index int) {
+	removedSlot := t.leaseExpiries[index].slot
+	t.leaseSlots[removedSlot].heapIdx = invalidLeaseSlot
+	last := len(t.leaseExpiries) - 1
 	if index != last {
-		moved := d.leaseExpiries[last]
-		d.leaseExpiries[index] = moved
-		d.leaseSlots[moved.slot].heapIdx = int32(index)
+		moved := t.leaseExpiries[last]
+		t.leaseExpiries[index] = moved
+		t.leaseSlots[moved.slot].heapIdx = int32(index)
 	}
-	d.leaseExpiries[last] = leaseExpiry{}
-	d.leaseExpiries = d.leaseExpiries[:last]
-	if index < len(d.leaseExpiries) {
-		d.fixLeaseExpiryLocked(index)
+	t.leaseExpiries[last] = leaseExpiry{}
+	t.leaseExpiries = t.leaseExpiries[:last]
+	if index < len(t.leaseExpiries) {
+		t.fixExpiryLocked(index)
 	}
 }
 
-// +checklocks:d.leasesMu
-func (d *Database) fixLeaseExpiryLocked(index int) {
+func (t *leaseTable) fixExpiryLocked(index int) {
 	for index > 0 {
 		parent := (index - 1) / 2
-		if !d.lessLeaseExpiryLocked(index, parent) {
+		if !t.lessExpiryLocked(index, parent) {
 			break
 		}
-		d.swapLeaseExpiryLocked(index, parent)
+		t.swapExpiryLocked(index, parent)
 		index = parent
 	}
 	for {
 		left := 2*index + 1
-		if left >= len(d.leaseExpiries) {
+		if left >= len(t.leaseExpiries) {
 			return
 		}
 		child := left
-		if right := left + 1; right < len(d.leaseExpiries) && d.lessLeaseExpiryLocked(right, left) {
+		if right := left + 1; right < len(t.leaseExpiries) && t.lessExpiryLocked(right, left) {
 			child = right
 		}
-		if !d.lessLeaseExpiryLocked(child, index) {
+		if !t.lessExpiryLocked(child, index) {
 			return
 		}
-		d.swapLeaseExpiryLocked(index, child)
+		t.swapExpiryLocked(index, child)
 		index = child
 	}
 }
 
-// +checklocksread:d.leasesMu
-func (d *Database) lessLeaseExpiryLocked(left, right int) bool {
-	leftExpiry := d.leaseExpiries[left].expires
-	rightExpiry := d.leaseExpiries[right].expires
+func (t *leaseTable) lessExpiryLocked(left, right int) bool {
+	leftExpiry := t.leaseExpiries[left].expires
+	rightExpiry := t.leaseExpiries[right].expires
 	if leftExpiry == 0 {
 		return false
 	}
@@ -976,30 +1457,56 @@ func (d *Database) lessLeaseExpiryLocked(left, right int) bool {
 		return true
 	}
 	if leftExpiry == rightExpiry {
-		return bytes.Compare(d.leaseSlots[d.leaseExpiries[left].slot].key[:], d.leaseSlots[d.leaseExpiries[right].slot].key[:]) < 0
+		return bytes.Compare(t.leaseSlots[t.leaseExpiries[left].slot].key[:], t.leaseSlots[t.leaseExpiries[right].slot].key[:]) < 0
 	}
 	return leftExpiry < rightExpiry
 }
 
-// +checklocks:d.leasesMu
-func (d *Database) swapLeaseExpiryLocked(left, right int) {
-	d.leaseExpiries[left], d.leaseExpiries[right] = d.leaseExpiries[right], d.leaseExpiries[left]
-	d.leaseSlots[d.leaseExpiries[left].slot].heapIdx = int32(left)
-	d.leaseSlots[d.leaseExpiries[right].slot].heapIdx = int32(right)
+func (t *leaseTable) swapExpiryLocked(left, right int) {
+	t.leaseExpiries[left], t.leaseExpiries[right] = t.leaseExpiries[right], t.leaseExpiries[left]
+	t.leaseSlots[t.leaseExpiries[left].slot].heapIdx = int32(left)
+	t.leaseSlots[t.leaseExpiries[right].slot].heapIdx = int32(right)
 }
 
-// ExpireLeases removes stored lease entries that have passed their expiration time.
-func (d *Database) ExpireLeases(nowMillis uint64) int {
-	d.leasesMu.Lock()
-	defer d.leasesMu.Unlock()
+func (t *leaseTable) expireLocked(nowMillis uint64) int {
 	removed := 0
-	for len(d.leaseExpiries) != 0 {
-		oldest := d.leaseExpiries[0]
+	for len(t.leaseExpiries) != 0 {
+		oldest := t.leaseExpiries[0]
 		if oldest.expires == 0 || oldest.expires >= nowMillis {
 			break
 		}
-		d.removeLeaseSlotLocked(oldest.slot)
+		t.removeSlotLocked(oldest.slot)
 		removed++
+	}
+	return removed
+}
+
+// ExpireLeases removes stored lease entries that have passed their expiration
+// time and prunes inactive localLastPublished high-water marks once safely
+// older than the clock-fudge window.
+func (d *Database) ExpireLeases(nowMillis uint64) int {
+	d.leasesMu.Lock()
+	defer d.leasesMu.Unlock()
+	removed := d.publishedLeases.expireLocked(nowMillis)
+	removed += d.privateLeases.expireLocked(nowMillis)
+	for owner, sub := range d.privateSubDBs {
+		removed += sub.expireLocked(nowMillis)
+		if len(sub.leases) == 0 {
+			delete(d.privateSubDBs, owner)
+		}
+	}
+	for key, entry := range d.localLeases {
+		if entry.expires != 0 && entry.expires < nowMillis {
+			delete(d.localLeases, key)
+			removed++
+		}
+	}
+	nowSec := nowMillis / 1000
+	fudgeSec := LeaseSetClockFudgeMillis / 1000
+	for key, sec := range d.localLastPublished {
+		if _, active := d.localLeases[key]; !active && nowSec > sec && nowSec-sec > fudgeSec {
+			delete(d.localLastPublished, key)
+		}
 	}
 	return removed
 }

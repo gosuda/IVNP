@@ -91,6 +91,10 @@ func NewLocalEncryptedLeaseSet(destination *foundation.LocalDestination, inner *
 	if _, offline := destination.OfflineSignature(); offline {
 		return nil, ErrEncryptedLeaseSet
 	}
+	// Proposal 123: inner LS2 wrapped inside an EncryptedLeaseSet MUST set
+	// FLAG_UNPUBLISHED | FLAG_BLINDED (0x0006) so authorized clients cannot
+	// republish the unblinded inner LS2 to floodfills.
+	inner.SetBlinded(true)
 	return &LocalEncryptedLeaseSet{
 		destination: destination,
 		inner:       inner,
@@ -145,35 +149,20 @@ func (s *LocalEncryptedLeaseSet) ReleaseSensitive() {
 	s.mu.Unlock()
 }
 
-func elsHash(personalization string, data []byte) [32]byte {
-	var output [32]byte
-	h := sha256.New()
-	h.Write([]byte(personalization))
-	h.Write(data)
-	copy(output[:], h.Sum(nil))
-	return output
-}
-
 func elsHKDF(salt, input []byte, info string, dst []byte) error {
 	_, err := io.ReadFull(hkdf.New(sha256.New, input, salt, []byte(info)), dst)
 	return err
 }
 
 func elsStream(dst, src, key, nonce []byte) error {
-	stream, err := cryptography.NewChaCha20Stream(key, nonce)
-	if err != nil {
-		return err
-	}
-	stream.SetCounter(1)
-	stream.XORKeyStream(dst, src)
-	return nil
+	return cryptography.XORChaCha20Stream(dst, src, key, nonce)
 }
 
-func elsEncrypt(input []byte, saltInput []byte, info string) ([]byte, error) {
-	return elsEncryptWithRandom(input, saltInput, info, rand.Reader)
+func elsEncrypt(input []byte, ikm []byte, info string) ([]byte, error) {
+	return elsEncryptWithRandom(input, ikm, info, rand.Reader)
 }
 
-func elsEncryptWithRandom(input []byte, saltInput []byte, info string, random io.Reader) ([]byte, error) {
+func elsEncryptWithRandom(input []byte, ikm []byte, info string, random io.Reader) ([]byte, error) {
 	output := make([]byte, 32+len(input))
 	if _, err := io.ReadFull(random, output[:32]); err != nil {
 		clear(output)
@@ -181,7 +170,7 @@ func elsEncryptWithRandom(input []byte, saltInput []byte, info string, random io
 	}
 	var keys [44]byte
 	defer clear(keys[:])
-	if err := elsHKDF(output[:32], saltInput, info, keys[:]); err != nil {
+	if err := elsHKDF(output[:32], ikm, info, keys[:]); err != nil {
 		clear(output)
 		return nil, err
 	}
@@ -192,14 +181,14 @@ func elsEncryptWithRandom(input []byte, saltInput []byte, info string, random io
 	return output, nil
 }
 
-func elsDecrypt(input []byte, saltInput []byte, info string) ([]byte, error) {
+func elsDecrypt(input []byte, ikm []byte, info string) ([]byte, error) {
 	if len(input) < 32 {
 		return nil, ErrEncryptedLeaseSet
 	}
 	output := make([]byte, len(input)-32)
 	var keys [44]byte
 	defer clear(keys[:])
-	if err := elsHKDF(input[:32], saltInput, info, keys[:]); err != nil {
+	if err := elsHKDF(input[:32], ikm, info, keys[:]); err != nil {
 		return nil, err
 	}
 	err := elsStream(output, input[32:], keys[:32], keys[32:])
@@ -264,6 +253,14 @@ func (s *LocalEncryptedLeaseSet) MarshalTo(dst []byte, nowMillis uint64) (writte
 	innerLength, err := s.inner.MarshalTo(innerBuffer, nowMillis, s.destination.Sign)
 	if err != nil {
 		return 0, err
+	}
+	expiresOffset := len(identity.Bytes()) + 4
+	if innerLength < expiresOffset+2 {
+		return 0, ErrEncryptedLeaseSet
+	}
+	innerExpires := binary.BigEndian.Uint16(innerBuffer[expiresOffset : expiresOffset+2])
+	if innerExpires == 0 {
+		return 0, ErrEncryptedLeaseSet
 	}
 	innerPlaintext = make([]byte, innerLength+1)
 	innerPlaintext[0] = byte(foundation.I2NPStoreLeaseSet2)
@@ -389,7 +386,7 @@ func (s *LocalEncryptedLeaseSet) MarshalTo(dst []byte, nowMillis uint64) (writte
 	if len(outerCiphertext) > 0xffff {
 		return 0, ErrEncryptedLeaseSet
 	}
-	return s.finishOuter(dst, blinded, &private, published, outerCiphertext)
+	return s.finishOuter(dst, blinded, &private, published, innerExpires, outerCiphertext)
 }
 
 func (s *LocalEncryptedLeaseSet) innerLeaseSet() *LocalLeaseSet2 {
@@ -402,19 +399,10 @@ func (s *LocalEncryptedLeaseSet) innerLeaseSet() *LocalLeaseSet2 {
 }
 
 // +checklocksread:s.mu
-func (s *LocalEncryptedLeaseSet) finishOuter(dst []byte, blinded [32]byte, private *[32]byte, published uint32, outerCiphertext []byte) (written int, err error) {
-	latest := uint64(0)
-	s.inner.mu.RLock()
-	for _, lease := range s.inner.leases {
-		if uint64(lease.EndDate) > latest {
-			latest = uint64(lease.EndDate)
-		}
-	}
-	s.inner.mu.RUnlock()
-	if latest <= uint64(published) || latest-uint64(published) > uint64(^uint16(0)) {
+func (s *LocalEncryptedLeaseSet) finishOuter(dst []byte, blinded [32]byte, private *[32]byte, published uint32, expires uint16, outerCiphertext []byte) (written int, err error) {
+	if expires == 0 {
 		return 0, ErrEncryptedLeaseSet
 	}
-	expires := uint16(latest - uint64(published))
 	unsignedLength := 2 + 32 + 4 + 2 + 2 + 2 + len(outerCiphertext)
 	if len(dst) < unsignedLength+64 {
 		return 0, foundation.ErrDestinationSmall

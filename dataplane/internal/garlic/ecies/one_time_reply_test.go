@@ -1,6 +1,7 @@
 package garlicecies
 
 import (
+	"encoding/binary"
 	"errors"
 	"testing"
 
@@ -76,4 +77,77 @@ func testShortBuildReplyTag() (tag [oneTimeReplyTagLen]byte) {
 		tag[index] = byte(index + 10)
 	}
 	return tag
+}
+
+func TestParseOneTimeReplyExistingSessionSpec144TLVStream(t *testing.T) {
+	reply := testShortBuildReply()
+	expSec, ok := foundation.I2NPEncodeTransportExpiration(reply.Header.Expiration)
+	if !ok {
+		t.Fatal("expiration not encodable")
+	}
+	buildCloveBlock := func() []byte {
+		cloveLen := oneTimeReplyCloveHeader + len(reply.Payload)
+		b := make([]byte, oneTimeReplyBlockHeader+cloveLen)
+		b[0] = oneTimeReplyCloveBlock
+		binary.BigEndian.PutUint16(b[1:3], uint16(cloveLen))
+		b[3] = 0 // LOCAL
+		b[4] = byte(reply.Header.Type)
+		binary.BigEndian.PutUint32(b[5:9], reply.Header.ID)
+		binary.BigEndian.PutUint32(b[9:13], expSec)
+		copy(b[13:], reply.Payload)
+		return b
+	}
+	appendBlock := func(dst []byte, kind byte, body []byte) []byte {
+		dst = append(dst, kind)
+		dst = binary.BigEndian.AppendUint16(dst, uint16(len(body)))
+		return append(dst, body...)
+	}
+
+	// Valid Spec 144 stream: DateTime (0x00) + unknown (0x7f) + LOCAL GarlicClove
+	// + Termination (0x04) + Padding (0xfe).
+	var valid []byte
+	valid = appendBlock(valid, oneTimeReplyDateTimeBlock, []byte{0, 0, 0, 1})
+	valid = appendBlock(valid, 0x7f, []byte{0xaa, 0xbb})
+	valid = append(valid, buildCloveBlock()...)
+	valid = appendBlock(valid, oneTimeReplyTerminationBlock, []byte{0})
+	valid = appendBlock(valid, oneTimeReplyPaddingBlock, []byte{0, 0, 0})
+	got, err := parseOneTimeReplyExistingSession(valid)
+	if err != nil || got.Header.ID != reply.Header.ID || string(got.Payload) != string(reply.Payload) {
+		t.Fatalf("parseOneTimeReplyExistingSession(valid TLV stream) = (%#v, %v)", got, err)
+	}
+
+	// Reject block after Padding.
+	afterPad := appendBlock(append([]byte(nil), valid...), 0x7f, []byte{1})
+	if _, err := parseOneTimeReplyExistingSession(afterPad); !errors.Is(err, ErrOneTimeReplyExistingSession) {
+		t.Fatalf("block after Padding = %v, want ErrOneTimeReplyExistingSession", err)
+	}
+
+	// Reject non-Padding block after Termination.
+	var afterTerm []byte
+	afterTerm = append(afterTerm, buildCloveBlock()...)
+	afterTerm = appendBlock(afterTerm, oneTimeReplyTerminationBlock, []byte{0})
+	afterTerm = appendBlock(afterTerm, oneTimeReplyDateTimeBlock, []byte{0, 0, 0, 1})
+	if _, err := parseOneTimeReplyExistingSession(afterTerm); !errors.Is(err, ErrOneTimeReplyExistingSession) {
+		t.Fatalf("block after Termination = %v, want ErrOneTimeReplyExistingSession", err)
+	}
+
+	// Reject malformed Termination block (missing mandatory 1-byte reason code).
+	var badTerm []byte
+	badTerm = append(badTerm, buildCloveBlock()...)
+	badTerm = appendBlock(badTerm, oneTimeReplyTerminationBlock, nil)
+	if _, err := parseOneTimeReplyExistingSession(badTerm); !errors.Is(err, ErrOneTimeReplyExistingSession) {
+		t.Fatalf("empty Termination = %v, want ErrOneTimeReplyExistingSession", err)
+	}
+
+	// Reject duplicate GarlicClove block.
+	dupClove := append(buildCloveBlock(), buildCloveBlock()...)
+	if _, err := parseOneTimeReplyExistingSession(dupClove); !errors.Is(err, ErrOneTimeReplyExistingSession) {
+		t.Fatalf("duplicate clove = %v, want ErrOneTimeReplyExistingSession", err)
+	}
+
+	// Reject malformed DateTime block (len != 4).
+	badDT := append(appendBlock(nil, oneTimeReplyDateTimeBlock, []byte{1, 2}), buildCloveBlock()...)
+	if _, err := parseOneTimeReplyExistingSession(badDT); !errors.Is(err, ErrOneTimeReplyExistingSession) {
+		t.Fatalf("malformed DateTime = %v, want ErrOneTimeReplyExistingSession", err)
+	}
 }

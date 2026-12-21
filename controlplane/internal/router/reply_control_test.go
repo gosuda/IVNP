@@ -58,7 +58,7 @@ func replyExchange(t *testing.T, writer replyTestWriter) (*StreamingTunnelSender
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := database.HandleDatabaseStore(foundation.I2NPDatabaseStoreMessage{Key: remote.Hash(), Type: foundation.I2NPStoreLeaseSet2, Data: raw[:n]}, false, now); err != nil {
+	if err := database.AdmitPrivateLeaseSet(local.Hash(), foundation.I2NPDatabaseStoreMessage{Key: remote.Hash(), Type: foundation.I2NPStoreLeaseSet2, Data: raw[:n]}, now); err != nil {
 		t.Fatal(err)
 	}
 	runtime := dataplane.TunnelNewRuntime(dataplane.TunnelRuntimeConfig{Now: func() uint64 { return now }})
@@ -71,7 +71,7 @@ func replyExchange(t *testing.T, writer replyTestWriter) (*StreamingTunnelSender
 	if err := pool.Add(controlplanetunnel.Entry{ID: 1, Circuit: token, Owner: local.Hash(), Direction: controlplanetunnel.Outbound, Expires: 60000}, now); err != nil {
 		t.Fatal(err)
 	}
-	requests, err := controlplanenetdb.NewRequestManager(database, dataPlaneRequestSender{}, dataPlaneReplyRoute{}, controlplanenetdb.RequestManagerConfig{Capacity: 4, TimeoutMillis: 60000, Now: func() uint64 { return now }})
+	requests, err := controlplanenetdb.NewRequestManager(database, dataPlaneRequestSender{}, dataPlaneReplyRoute{}, controlplanenetdb.RequestManagerConfig{Owner: local.Hash(), Capacity: 4, TimeoutMillis: 60000, Now: func() uint64 { return now }})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -284,7 +284,7 @@ func TestLocalPublicationRefreshPreservesPendingNSR(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if err := sender.database.HandleDatabaseStore(foundation.I2NPDatabaseStoreMessage{Key: local.Hash(), Type: foundation.I2NPStoreLeaseSet2, Data: raw[:n]}, false, 1000); err != nil {
+				if err := sender.database.AdmitLocalLeaseSet(foundation.I2NPDatabaseStoreMessage{Key: local.Hash(), Type: foundation.I2NPStoreLeaseSet2, Data: raw[:n]}, 1000); err != nil {
 					t.Fatal(err)
 				}
 				if err := sender.RefreshLocalLeaseSet(); err != nil {
@@ -314,7 +314,7 @@ func TestRemoteELSReplacementRejectsPendingNSR(t *testing.T) {
 			writes++
 			return nil
 		})
-		remote, ok := sender.database.LeaseSet2(delivery.To)
+		remote, ok := sender.database.LeaseSet2For(sender.owner, delivery.To)
 		if !ok {
 			t.Fatal("missing remote LeaseSet2")
 		}

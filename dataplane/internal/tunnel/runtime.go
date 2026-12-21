@@ -1446,6 +1446,14 @@ func (r *Runtime) HandleContext(ctx context.Context, message foundation.I2NPMess
 		var cancel context.CancelFunc
 		for index := range count {
 			block := blocks[index]
+			if !hot.participating && block.Delivery != DeliveryLocal {
+				// Local inbound tunnel endpoints (IBEP) only accept DeliveryLocal;
+				// executing IBGW-chosen DeliveryRouter or DeliveryTunnel blocks
+				// would let an untrusted IBGW deanonymize the IBEP router or
+				// splice into local gateway circuits.
+				err = ErrGatewayBlock
+				break
+			}
 			deliverCtx := ctx
 			if block.Delivery != DeliveryLocal {
 				if sendCtx == nil {

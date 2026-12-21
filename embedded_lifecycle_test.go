@@ -2,6 +2,7 @@ package ivnp
 
 import (
 	"context"
+	"crypto/ecdh"
 	"crypto/ed25519"
 	cryptorand "crypto/rand"
 	"encoding/binary"
@@ -32,8 +33,11 @@ type embeddedMemoryNetwork struct {
 	flood     foundation.Hash
 	floodDB   *controlplane.NetworkDatabase
 	// +checklocks:mu
-	nextID uint32
+	nextID       uint32
+	floodPrivate []byte
 }
+
+var embeddedFloodPrivateKeys sync.Map
 
 type embeddedMemoryTransport struct {
 	network  *embeddedMemoryNetwork
@@ -45,10 +49,15 @@ type embeddedMemoryTransport struct {
 }
 
 func newEmbeddedMemoryNetwork(flood foundation.NetworkDatabaseRouterInfo) *embeddedMemoryNetwork {
+	var floodPrivate []byte
+	if raw, ok := embeddedFloodPrivateKeys.Load(flood.Hash()); ok {
+		floodPrivate = raw.([]byte)
+	}
 	return &embeddedMemoryNetwork{
-		endpoints: make(map[foundation.Hash]*embeddedMemoryTransport),
-		flood:     flood.Hash(),
-		floodDB:   controlplane.NetworkDatabaseNewDatabase(flood.Hash(), 16),
+		endpoints:    make(map[foundation.Hash]*embeddedMemoryTransport),
+		flood:        flood.Hash(),
+		floodDB:      controlplane.NetworkDatabaseNewDatabase(flood.Hash(), 16),
+		floodPrivate: floodPrivate,
 	}
 }
 
@@ -163,6 +172,13 @@ func (n *embeddedMemoryNetwork) route(from, target foundation.Hash, message foun
 
 func (n *embeddedMemoryNetwork) handleFlood(from foundation.Hash, message foundation.I2NPMessage) error {
 	now := uint64(time.Now().UnixMilli())
+	if message.Header.Type == foundation.I2NPGarlic && len(n.floodPrivate) == 32 && len(message.Payload) >= 4 {
+		inner, err := dataplane.GarlicECIESOpenRouterMessage(make([]byte, len(message.Payload)), n.floodPrivate, message.Payload[4:], now)
+		if err != nil {
+			return err
+		}
+		return n.handleFlood(from, inner)
+	}
 	switch message.Header.Type {
 	case foundation.I2NPDatabaseStore:
 		store, err := foundation.I2NPParseDatabaseStore(message.Payload)
@@ -192,7 +208,7 @@ func (n *embeddedMemoryNetwork) handleFlood(from foundation.Hash, message founda
 		if err != nil {
 			return err
 		}
-		typeID, data, found := n.floodDB.StoredLeaseSet(lookup.Key)
+		typeID, data, found := n.floodDB.StoredPublishedLeaseSet(lookup.Key, now)
 		if !found {
 			return controlplane.NetworkDatabaseErrNoFloodfill
 		}
@@ -204,6 +220,12 @@ func (n *embeddedMemoryNetwork) handleFlood(from foundation.Hash, message founda
 				Expiration: now + 60_000,
 			},
 			Payload: payload,
+		}
+		if lookup.ReplyEncrypted() {
+			reply, err = (dataplane.GarlicDatabaseLookupReplyWrapper{MessageID: n.messageID}).WrapDatabaseLookupReply(lookup, reply)
+			if err != nil {
+				return err
+			}
 		}
 		return n.reply(n.flood, lookup.From, lookup.ReplyTunnelID, reply)
 	default:
@@ -254,12 +276,17 @@ func embeddedTestFloodfillNet(t *testing.T, netID uint32) foundation.NetworkData
 		t.Fatal(err)
 	}
 	defer clear(private)
+	xPriv, err := ecdh.X25519().GenerateKey(cryptorand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
 	identity := make([]byte, foundation.IdentityBaseLength+7)
+	copy(identity[:32], xPriv.PublicKey().Bytes())
 	copy(identity[352:384], public)
 	identity[384] = byte(foundation.CertificateKey)
 	identity[385], identity[386] = 0, 4
 	identity[387], identity[388] = 0, byte(foundation.SigningEdDSASHA512Ed25519)
-	identity[389], identity[390] = 0, byte(foundation.CryptoElGamal)
+	identity[389], identity[390] = 0, byte(foundation.CryptoX25519)
 	local := foundation.LocalAddress{
 		Destination: []byte(foundation.EncodeI2PBase64(identity)), Hash: foundation.Sum(identity),
 		SigningPublic: public, SigningPrivate: private,
@@ -299,6 +326,7 @@ func embeddedTestFloodfillNet(t *testing.T, netID uint32) foundation.NetworkData
 	if err != nil {
 		t.Fatal(err)
 	}
+	embeddedFloodPrivateKeys.Store(info.Hash(), append([]byte(nil), xPriv.Bytes()...))
 	return info
 }
 

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"gosuda.org/ivnp/foundation"
@@ -18,6 +19,11 @@ var ErrLeaseSetPublisherConfig = errors.New("netdb: invalid LeaseSet publisher c
 const (
 	leaseSetPublicationEnvelopeLifetime = 60_000
 	leaseSetPublicationRetryDelay       = 1_000
+	// leaseSetMaxPublishAdvanceSeconds bounds monotonic same-second Published
+	// increments to a quarter of LeaseSetClockFudgeMillis (15s) so rapid tunnel
+	// churn leaves 45s of peer clock-skew headroom inside Java I2P and i2pd
+	// bounds (60s).
+	leaseSetMaxPublishAdvanceSeconds = (LeaseSetClockFudgeMillis / 1000) / 4
 )
 
 // InboundLeaseSource supplies the currently usable inbound leases. It is kept
@@ -79,16 +85,24 @@ type LeaseSetPublisherConfig struct {
 	Registry    *PublicationTokenRegistry
 	ReplyPath   ReplyPathSource
 	OnConfirmed func()
-	// LocalOnly signs and stores the LeaseSet strictly in the local database
-	// (marked unpublished so floodfill responders never serve it) without
-	// sending remote floodfill DatabaseStore messages.
+	// LocalOnly signs and stores the LeaseSet strictly in the isolated
+	// localLeases SubDB (via Database.AdmitLocalLeaseSet) without sending remote
+	// floodfill DatabaseStore messages.
 	LocalOnly bool
-	Logger    *slog.Logger
+	// PublishToLocalFloodfill mirrors non-LocalOnly signed LeaseSets into the
+	// local publishedLeases SubDB in addition to localLeases. Enable only on
+	// private small-mesh or direct-hub floodfills (never on public I2P / netId=2
+	// or multi-node anonymous overlays) so peers in 2-node or star-hub meshes
+	// can resolve local destinations via DatabaseLookup without weakening Client
+	// SubDB reverse isolation.
+	PublishToLocalFloodfill bool
+	Logger                  *slog.Logger
 }
 
 // LeaseSetPublisher refreshes local inbound leases and publishes their signed
-// legacy LeaseSet to the closest floodfills. It performs no background work;
-// callers invoke Maintain from their maintenance loop.
+// LeaseSet (LS1, LS2, or EncryptedLeaseSet) into the isolated localLeases SubDB
+// and to the closest floodfills. It performs no background work; callers invoke
+// Maintain from their maintenance loop.
 //
 // Lock hierarchy: opGate (channel) -> LeaseSetPublisher.mu ->
 // confirmedPublication.mu -> PublicationTokenRegistry.mu.
@@ -106,8 +120,9 @@ type LeaseSetPublisher struct {
 	now           func() uint64
 	random        func() uint32
 	// +checklocks:mu
-	confirmed   *confirmedPublication
-	onConfirmed func()
+	confirmed       *confirmedPublication
+	confirmedAtomic atomic.Pointer[confirmedPublication]
+	onConfirmed     func()
 	// opGate drains sends before mutation or Close; mu keeps ACK/readiness
 	// access independent of network I/O and protects confirmed replacement and
 	// closed. opGate is a channel rather than a mutex so that queuing behind a
@@ -119,21 +134,26 @@ type LeaseSetPublisher struct {
 	discoveryResult  <-chan LookupResult
 	discoveryTargets []foundation.Hash
 
-	mu               sync.Mutex
-	floodfillLimit   int
-	republishBefore  uint64
-	expiresAt        uint64
-	nextPublication  uint64
-	discoveryDay     uint64
-	discoveryRetryAt uint64
-	hash             foundation.Hash
-	discoveryHash    foundation.Hash
-	storeType        foundation.I2NPStoreType
-	localOnly        bool
+	mu                      sync.Mutex
+	floodfillLimit          int
+	republishBefore         uint64
+	expiresAt               uint64
+	nextPublication         uint64
+	lastPublishedSec        uint64
+	discoveryDay            uint64
+	discoveryRetryAt        uint64
+	hash                    foundation.Hash
+	discoveryHash           foundation.Hash
+	storeType               foundation.I2NPStoreType
+	hasLastPublished        bool
+	localOnly               bool
+	publishToLocalFloodfill bool
 	// +checklocks:mu
-	localStored bool
+	localStored       bool
+	localStoredAtomic atomic.Bool
 	// +checklocks:mu
-	closed bool
+	closed       bool
+	closedAtomic atomic.Bool
 }
 
 // NewLeaseSetPublisher validates and owns the publication configuration. Its
@@ -172,30 +192,38 @@ func NewLeaseSetPublisher(config LeaseSetPublisherConfig) (*LeaseSetPublisher, e
 			return nil, err
 		}
 	}
+	if config.LocalOnly && config.Local2 != nil {
+		// Defense-in-depth: ensure any LocalOnly LS2 publisher sets Proposal 123
+		// FLAG_UNPUBLISHED (0x0002) even if the caller did not call SetUnpublished.
+		config.Local2.SetUnpublished(true)
+	}
 	publisher := &LeaseSetPublisher{
-		opGate:          make(chan struct{}, 1),
-		local:           config.Local,
-		local2:          config.Local2,
-		encrypted:       config.Encrypted,
-		database:        config.Database,
-		inboundLeases:   config.InboundLeases,
-		sender:          config.Sender,
-		discovery:       config.Discovery,
-		encryptionKey:   append([]byte(nil), config.EncryptionKey...),
-		signingKey:      append([]byte(nil), config.SigningKey...),
-		sign:            config.Sign,
-		now:             config.Now,
-		random:          config.Random,
-		floodfillLimit:  config.FloodfillLimit,
-		republishBefore: config.RepublishBefore,
-		localOnly:       config.LocalOnly,
-		onConfirmed:     config.OnConfirmed,
-		storeType:       storeType,
-		hash:            hash,
+		opGate:                  make(chan struct{}, 1),
+		local:                   config.Local,
+		local2:                  config.Local2,
+		encrypted:               config.Encrypted,
+		database:                config.Database,
+		inboundLeases:           config.InboundLeases,
+		sender:                  config.Sender,
+		discovery:               config.Discovery,
+		encryptionKey:           append([]byte(nil), config.EncryptionKey...),
+		signingKey:              append([]byte(nil), config.SigningKey...),
+		sign:                    config.Sign,
+		now:                     config.Now,
+		random:                  config.Random,
+		floodfillLimit:          config.FloodfillLimit,
+		republishBefore:         config.RepublishBefore,
+		localOnly:               config.LocalOnly,
+		publishToLocalFloodfill: config.PublishToLocalFloodfill && !config.LocalOnly,
+		onConfirmed:             config.OnConfirmed,
+		storeType:               storeType,
+		hash:                    hash,
 	}
 	if !config.LocalOnly && config.ReplyPath != nil {
-		publisher.confirmed = newConfirmedPublication(config.Database, config.Sender, config.ReplyPath, config.Registry, config.Now, config.Random, hash, storeType, config.PreferredTargets, config.FloodfillLimit, config.Logger)
-		publisher.confirmed.onConfirmed = config.OnConfirmed
+		confirmed := newConfirmedPublication(config.Database, config.Sender, config.ReplyPath, config.Registry, config.Now, config.Random, hash, storeType, config.PreferredTargets, config.FloodfillLimit, config.Logger)
+		confirmed.onConfirmed = config.OnConfirmed
+		publisher.confirmed = confirmed
+		publisher.confirmedAtomic.Store(confirmed)
 	}
 	return publisher, nil
 }
@@ -212,6 +240,12 @@ func (p *LeaseSetPublisher) Maintain(ctx context.Context) (int, error) {
 		return 0, err
 	}
 
+	var notifyLocal bool
+	defer func() {
+		if notifyLocal && p.onConfirmed != nil {
+			p.onConfirmed()
+		}
+	}()
 	select {
 	case p.opGate <- struct{}{}:
 		defer func() { <-p.opGate }()
@@ -224,7 +258,9 @@ func (p *LeaseSetPublisher) Maintain(ctx context.Context) (int, error) {
 	if closed {
 		return 0, nil
 	}
-	return p.publish(ctx, false)
+	sent, localConfirmed, err := p.publish(ctx, false)
+	notifyLocal = localConfirmed
+	return sent, err
 }
 
 // Publish refreshes leases and sends the current snapshot immediately. An
@@ -238,6 +274,12 @@ func (p *LeaseSetPublisher) Publish(ctx context.Context) (int, error) {
 		return 0, err
 	}
 
+	var notifyLocal bool
+	defer func() {
+		if notifyLocal && p.onConfirmed != nil {
+			p.onConfirmed()
+		}
+	}()
 	select {
 	case p.opGate <- struct{}{}:
 		defer func() { <-p.opGate }()
@@ -250,7 +292,9 @@ func (p *LeaseSetPublisher) Publish(ctx context.Context) (int, error) {
 	if closed {
 		return 0, nil
 	}
-	return p.publish(ctx, true)
+	sent, localConfirmed, err := p.publish(ctx, true)
+	notifyLocal = localConfirmed
+	return sent, err
 }
 
 // Confirmed reports whether at least one floodfill acknowledged the current
@@ -286,16 +330,23 @@ func (p *LeaseSetPublisher) HasLocalLeaseSet() bool {
 
 // NeedsInitialConfirmation reports whether confirmed publication is configured
 // and has not yet received its first floodfill acknowledgment since creation.
+// It is lock-free so tunnel build callbacks may query it without nesting
+// LeaseSetPublisher.mu under PairedPoolMaintainer.lifecycleMu.
 func (p *LeaseSetPublisher) NeedsInitialConfirmation() bool {
-	if p == nil {
+	if p == nil || p.closedAtomic.Load() {
 		return false
 	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
 	if p.localOnly {
-		return !p.closed && !p.localStored
+		return !p.localStoredAtomic.Load() && !p.closedAtomic.Load()
 	}
-	return !p.closed && p.confirmed != nil && !p.confirmed.wasEverConfirmed()
+	confirmed := p.confirmedAtomic.Load()
+	return confirmed != nil && !confirmed.wasEverConfirmed() && !p.closedAtomic.Load()
+}
+
+// +checklocks:p.mu
+func (p *LeaseSetPublisher) setLocalStoredLocked(v bool) {
+	p.localStored = v
+	p.localStoredAtomic.Store(v)
 }
 
 // Close retires outstanding publication tokens and releases all copied
@@ -312,8 +363,9 @@ func (p *LeaseSetPublisher) Close() {
 		return
 	}
 	p.closed = true
-	p.localStored = false
-	clear(p.leases)
+	p.closedAtomic.Store(true)
+	p.setLocalStoredLocked(false)
+	clear(p.leases[:cap(p.leases)])
 	clear(p.storePayload)
 	clear(p.encryptionKey)
 	clear(p.signingKey)
@@ -324,12 +376,19 @@ func (p *LeaseSetPublisher) Close() {
 	encrypted := p.encrypted
 	p.encrypted = nil
 	p.nextPublication, p.expiresAt = 0, 0
+	p.lastPublishedSec = 0
+	p.hasLastPublished = false
 	p.discovery = nil
 	p.discoveryResult = nil
 	p.discoveryTargets = nil
 	confirmed := p.confirmed
 	p.confirmed = nil
+	p.confirmedAtomic.Store(nil)
+	database, hash := p.database, p.hash
 	p.mu.Unlock()
+	if database != nil {
+		database.RemoveLocalLeaseSet(hash)
+	}
 	confirmed.close()
 	encrypted.ReleaseSensitive()
 }
@@ -337,64 +396,65 @@ func (p *LeaseSetPublisher) Close() {
 // ReleaseSensitive is the sensitive-owner spelling of Close.
 func (p *LeaseSetPublisher) ReleaseSensitive() { p.Close() }
 
-func (p *LeaseSetPublisher) publish(ctx context.Context, force bool) (int, error) {
+func (p *LeaseSetPublisher) publish(ctx context.Context, force bool) (int, bool, error) {
 	now := p.now()
 	inbound := p.inboundLeases.CurrentInboundLeases(now)
 	var (
 		leases    []foundation.NetworkDatabaseLease
 		expiresAt uint64
+		local2    *LocalLeaseSet2
 	)
-	if p.local2 != nil || p.encrypted != nil {
-		// LeaseSet2 wire leases encode EndDate in whole Unix seconds and require
-		// EndDate > published (now/1000). Drop leases expiring within the current
-		// second so millisecond-to-second truncation never triggers ErrLocalLeaseSet2.
-		inbound = filterLiveLeaseSet2Leases(inbound, now)
-		local2 := p.local2
+	isLS2Family := p.local2 != nil || p.encrypted != nil
+	if isLS2Family {
+		local2 = p.local2
 		if p.encrypted != nil {
 			local2 = p.encrypted.innerLeaseSet()
 			hash, err := p.encrypted.Hash(time.UnixMilli(int64(now)))
 			if err != nil {
-				return 0, err
+				return 0, false, err
 			}
 			if hash != p.hash {
+				oldHash := p.hash
 				p.hash = hash
 				p.storePayload = nil
 				p.leases = nil
+				p.expiresAt = 0
+				p.nextPublication = 0
+				p.lastPublishedSec = 0
+				p.hasLastPublished = false
 				p.mu.Lock()
-				p.localStored = false
+				p.setLocalStoredLocked(false)
 				if p.confirmed != nil {
 					previous := p.confirmed
 					previous.close()
-					p.confirmed = newConfirmedPublication(p.database, p.sender, previous.route, previous.registry, p.now, p.random, hash, p.storeType, previous.preferred, p.floodfillLimit, previous.logger)
-					p.confirmed.onConfirmed = p.onConfirmed
-					p.confirmed.setEverConfirmed(previous.wasEverConfirmed())
+					next := newConfirmedPublication(p.database, p.sender, previous.route, previous.registry, p.now, p.random, hash, p.storeType, previous.preferred, p.floodfillLimit, previous.logger)
+					next.onConfirmed = p.onConfirmed
+					next.setEverConfirmed(previous.wasEverConfirmed())
+					p.confirmed = next
+					p.confirmedAtomic.Store(next)
 				}
 				p.mu.Unlock()
+				p.database.RemoveLocalLeaseSet(oldHash)
 			}
 		}
-		if err := local2.ReplaceInboundLeases(inbound); err != nil {
-			return 0, err
+		// LeaseSet2 wire leases encode EndDate in whole Unix seconds and require
+		// EndDate > Published. Filter against max(now/1000, lastPublishedSec) so
+		// sub-second expiring leases and leases already pruned by a prior
+		// monotonic bump never trigger ErrLocalLeaseSet2 or spurious re-signs.
+		filterSec := now / 1000
+		if p.hasLastPublished && p.lastPublishedSec > filterSec {
+			filterSec = p.lastPublishedSec
 		}
-		leases = inbound
-		for _, lease := range leases {
-			if lease.EndDate > expiresAt {
-				expiresAt = lease.EndDate
-			}
-		}
-		if exp, ok := local2.OfflineExpires(); ok {
-			offlineLimit := uint64(exp) * 1000
-			if expiresAt > offlineLimit {
-				expiresAt = offlineLimit
-			}
-		}
+		leases = filterLiveLeaseSet2LeasesAtSec(inbound, filterSec)
+		expiresAt = leaseSet2ExpiresAt(leases, local2)
 	} else {
 		if err := p.local.ReplaceInboundLeases(inbound); err != nil {
-			return 0, err
+			return 0, false, err
 		}
 		p.local.Expire(now)
 		snapshot, ok := p.local.Snapshot(now)
 		if !ok {
-			return 0, ErrLeaseSetPublisherConfig
+			return 0, false, ErrLeaseSetPublisherConfig
 		}
 		leases, expiresAt = snapshot.Leases, snapshot.ExpiresAt
 	}
@@ -402,79 +462,89 @@ func (p *LeaseSetPublisher) publish(ctx context.Context, force bool) (int, error
 	confirmed := p.confirmed
 	p.mu.Unlock()
 	if len(leases) == 0 || expiresAt <= now {
+		if isLS2Family {
+			_ = local2.ReplaceInboundLeases(nil)
+		}
+		p.database.RemoveLocalLeaseSet(p.hash)
 		p.leases = nil
 		p.storePayload = nil
 		p.expiresAt = 0
 		p.nextPublication = 0
 		p.mu.Lock()
-		p.localStored = false
+		p.setLocalStoredLocked(false)
 		p.mu.Unlock()
 		if confirmed != nil {
 			confirmed.replace(nil)
 		}
-		return 0, nil
+		return 0, false, nil
 	}
 
+	matchesDB := p.matchesCurrentDB(p.storePayload, now)
 	changed := !sameLeases(p.leases, leases)
-	if !changed && len(p.storePayload) > 0 {
-		if _, _, stored := p.database.StoredLeaseSet(p.hash); !stored {
+	restoreFailed := false
+	if !changed && len(p.storePayload) > 0 && !matchesDB {
+		// Re-admit an expired/cleared local entry using the already-signed
+		// immutable payload without bumping Published or pushing to floodfills.
+		// Only re-sign if restoration fails.
+		if p.restoreLocalStore(now) {
+			matchesDB = true
+			p.mu.Lock()
+			p.setLocalStoredLocked(true)
+			p.mu.Unlock()
+		} else {
+			restoreFailed = true
 			changed = true
 		}
 	}
+	notifyLocal := false
 	if changed {
-		store, err := p.marshalLeaseSet(now)
+		stored, err := p.storeUpdatedLeaseSet(now, leases, expiresAt, local2, confirmed, matchesDB, restoreFailed)
 		if err != nil {
-			return 0, err
-		}
-		p.leases = append(p.leases[:0], leases...)
-		p.storePayload = store
-		localStore, err := foundation.NetworkDatabaseMarshalDatabaseStore(p.hash, p.storeType, store, 0, foundation.Hash{}, 0)
-		if err != nil {
-			return 0, err
-		}
-		parsedStore, err := foundation.I2NPParseDatabaseStore(localStore)
-		if err != nil {
-			return 0, err
-		}
-		if p.localOnly {
-			const (
-				untrustedStore   = false
-				unpublishedStore = false
-			)
-			if err = p.database.HandleDatabaseStoreAsPublished(parsedStore, untrustedStore, now, unpublishedStore); err != nil {
-				return 0, err
+			if len(p.storePayload) > 0 && now >= p.expiresAt {
+				p.database.RemoveLocalLeaseSet(p.hash)
+				if confirmed != nil {
+					confirmed.replace(nil)
+				}
 			}
-		} else if err = p.database.HandleDatabaseStore(parsedStore, false, now); err != nil {
-			return 0, err
+			reconciled := matchesDB || p.matchesCurrentDB(p.storePayload, now)
+			if !reconciled && !restoreFailed {
+				reconciled = p.restoreLocalStore(now)
+			}
+			p.mu.Lock()
+			p.setLocalStoredLocked(reconciled)
+			p.mu.Unlock()
+			return 0, false, err
 		}
-		p.expiresAt = expiresAt
-		p.nextPublication = 0
+		if !stored {
+			reconciled := matchesDB || p.matchesCurrentDB(p.storePayload, now)
+			if !reconciled && !restoreFailed {
+				reconciled = p.restoreLocalStore(now)
+			}
+			p.mu.Lock()
+			p.setLocalStoredLocked(reconciled)
+			p.mu.Unlock()
+		}
+		changed = stored
+		notifyLocal = stored && p.localOnly
+	} else if matchesDB {
 		p.mu.Lock()
-		p.localStored = true
+		p.setLocalStoredLocked(true)
 		p.mu.Unlock()
-		if p.localOnly {
-			if p.onConfirmed != nil {
-				p.onConfirmed()
-			}
-			return 0, nil
-		}
-		if confirmed != nil {
-			confirmed.replace(store)
-		}
 	}
 	if p.localOnly {
-		return 0, nil
+		return 0, notifyLocal, nil
 	}
 	discoveryChanged := p.maintainDiscovery(ctx, now)
 	if confirmed != nil {
-		return confirmed.maintain(ctx, force || discoveryChanged || changed)
+		sent, err := confirmed.maintain(ctx, force || discoveryChanged || changed)
+		return sent, false, err
 	}
 	publishRejected := !force && !discoveryChanged && !changed
 	if publishRejected {
 		publishRejected = (p.nextPublication == 0 || now < p.nextPublication)
 	}
-	if publishRejected || now >= p.expiresAt {
-		return 0, nil
+	if publishRejected || len(p.storePayload) == 0 || now >= p.expiresAt {
+		return 0, false, nil
 	}
 
 	messageID := p.random()
@@ -486,7 +556,7 @@ func (p *LeaseSetPublisher) publish(ctx context.Context, force bool) (int, error
 	}
 	payload, err := foundation.NetworkDatabaseMarshalDatabaseStore(p.hash, p.storeType, p.storePayload, 0, foundation.Hash{}, 0)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	message.Payload = payload
 	targets := p.database.FloodTargetsAt(make([]RouterRef, p.floodfillLimit), p.hash, now)
@@ -526,7 +596,7 @@ func (p *LeaseSetPublisher) publish(ctx context.Context, force bool) (int, error
 	} else {
 		p.nextPublication = republishAt(now, p.expiresAt, p.republishBefore)
 	}
-	return sent, firstErr
+	return sent, false, firstErr
 }
 func (p *LeaseSetPublisher) maintainDiscovery(ctx context.Context, now uint64) bool {
 	if p.discovery == nil {
@@ -585,8 +655,163 @@ func (p *LeaseSetPublisher) discoveryTargetHashes(now uint64) []foundation.Hash 
 	return hashes
 }
 
-func filterLiveLeaseSet2Leases(inbound []foundation.NetworkDatabaseLease, now uint64) []foundation.NetworkDatabaseLease {
-	publishedSec := now / 1000
+func (p *LeaseSetPublisher) storeUpdatedLeaseSet(now uint64, leases []foundation.NetworkDatabaseLease, expiresAt uint64, local2 *LocalLeaseSet2, confirmed *confirmedPublication, matchesDB, restoreFailed bool) (bool, error) {
+	publishMillis := now
+	publishLeases := leases
+	publishExpiresAt := expiresAt
+	var publishSec uint64
+	if local2 != nil {
+		var ok bool
+		publishMillis, publishSec, publishLeases, publishExpiresAt, ok = p.prepareLeaseSet2Publish(now, leases, expiresAt, local2, matchesDB, restoreFailed)
+		if !ok {
+			return false, nil
+		}
+		if err := local2.ReplaceInboundLeases(publishLeases); err != nil {
+			return false, err
+		}
+	}
+	store, err := p.marshalLeaseSet(publishMillis)
+	if err != nil {
+		return false, err
+	}
+	if err = p.admitLocalStore(store, now); err != nil {
+		return false, err
+	}
+	p.leases = append(p.leases[:0], publishLeases...)
+	p.storePayload = store
+	if local2 != nil {
+		p.lastPublishedSec = publishSec
+		p.hasLastPublished = true
+	}
+	p.expiresAt = publishExpiresAt
+	p.nextPublication = 0
+	p.mu.Lock()
+	p.setLocalStoredLocked(true)
+	p.mu.Unlock()
+	if p.localOnly {
+		return true, nil
+	}
+	if confirmed != nil {
+		confirmed.replace(store)
+	}
+	return true, nil
+}
+
+func (p *LeaseSetPublisher) matchesCurrentDB(store []byte, now uint64) bool {
+	if len(store) == 0 || now >= p.expiresAt {
+		return false
+	}
+	msg := foundation.I2NPDatabaseStoreMessage{
+		Key:  p.hash,
+		Type: p.storeType,
+		Data: store,
+	}
+	if !p.database.LocalLeaseSetMatches(msg) {
+		return false
+	}
+	if p.publishToLocalFloodfill && !p.localOnly && !p.database.PublishedLeaseSetCurrent(msg, now) {
+		return false
+	}
+	return true
+}
+
+func (p *LeaseSetPublisher) restoreLocalStore(now uint64) bool {
+	if len(p.storePayload) == 0 || now >= p.expiresAt {
+		return false
+	}
+	if p.admitLocalStore(p.storePayload, now) != nil {
+		return false
+	}
+	return p.matchesCurrentDB(p.storePayload, now)
+}
+
+func (p *LeaseSetPublisher) admitLocalStore(store []byte, now uint64) error {
+	localStore, err := foundation.NetworkDatabaseMarshalDatabaseStore(p.hash, p.storeType, store, 0, foundation.Hash{}, 0)
+	if err != nil {
+		return err
+	}
+	parsedStore, err := foundation.I2NPParseDatabaseStore(localStore)
+	if err != nil {
+		return err
+	}
+	// Admit into the isolated local destination SubDB so remote 4096-entry
+	// floodfill/private evictions, stale-store replays, and DatabaseLookup
+	// responders can neither expose nor evict locally owned destinations.
+	if p.publishToLocalFloodfill && !p.localOnly {
+		// Validate once and mirror into publishedLeases only when explicitly
+		// enabled for private single-floodfill topologies.
+		return p.database.admitLocalAndPublishedLeaseSet(parsedStore, now)
+	}
+	return p.database.AdmitLocalLeaseSet(parsedStore, now)
+}
+
+func (p *LeaseSetPublisher) prepareLeaseSet2Publish(now uint64, leases []foundation.NetworkDatabaseLease, expiresAt uint64, local2 *LocalLeaseSet2, matchesDB, restoreFailed bool) (uint64, uint64, []foundation.NetworkDatabaseLease, uint64, bool) {
+	publishSec := p.nextLeaseSet2PublishSec(now)
+	nowSec := now / 1000
+	if publishSec <= nowSec {
+		return publishSec * 1000, publishSec, leases, expiresAt, true
+	}
+	if !p.canAdvanceLeaseSet2PublishSec(nowSec, publishSec, local2) {
+		return 0, 0, nil, 0, false
+	}
+	publishLeases := filterLiveLeaseSet2LeasesAtSec(leases, publishSec)
+	publishExpiresAt := leaseSet2ExpiresAt(publishLeases, local2)
+	if len(publishLeases) == 0 || publishExpiresAt <= now {
+		return 0, 0, nil, 0, false
+	}
+	if sameLeases(p.leases, publishLeases) && len(p.storePayload) > 0 && !restoreFailed {
+		if matchesDB || p.restoreLocalStore(now) {
+			return 0, 0, nil, 0, false
+		}
+	}
+	return publishSec * 1000, publishSec, publishLeases, publishExpiresAt, true
+}
+
+func (p *LeaseSetPublisher) nextLeaseSet2PublishSec(now uint64) uint64 {
+	publishSec := now / 1000
+	if p.hasLastPublished && publishSec <= p.lastPublishedSec {
+		publishSec = saturatingAdd(p.lastPublishedSec, 1)
+	}
+	if existingSec, ok := p.database.localLeaseSetPublishedSec(p.hash, p.storeType); ok && publishSec <= existingSec {
+		publishSec = saturatingAdd(existingSec, 1)
+	}
+	return publishSec
+}
+
+func (p *LeaseSetPublisher) canAdvanceLeaseSet2PublishSec(nowSec, publishSec uint64, local2 *LocalLeaseSet2) bool {
+	if publishSec >= uint64(^uint32(0)) {
+		return false
+	}
+	if publishSec-nowSec > leaseSetMaxPublishAdvanceSeconds {
+		return false
+	}
+	if p.encrypted != nil && publishSec/86_400 != nowSec/86_400 {
+		return false
+	}
+	if exp, ok := local2.OfflineExpires(); ok && publishSec >= uint64(exp) {
+		return false
+	}
+	return true
+}
+
+func leaseSet2ExpiresAt(leases []foundation.NetworkDatabaseLease, local2 *LocalLeaseSet2) uint64 {
+	var expiresAt uint64
+	for _, lease := range leases {
+		wireEnd := (lease.EndDate / 1000) * 1000
+		if wireEnd > expiresAt {
+			expiresAt = wireEnd
+		}
+	}
+	if exp, ok := local2.OfflineExpires(); ok {
+		offlineLimit := uint64(exp) * 1000
+		if expiresAt > offlineLimit {
+			expiresAt = offlineLimit
+		}
+	}
+	return expiresAt
+}
+
+func filterLiveLeaseSet2LeasesAtSec(inbound []foundation.NetworkDatabaseLease, publishedSec uint64) []foundation.NetworkDatabaseLease {
 	live := 0
 	for _, lease := range inbound {
 		if lease.EndDate/1000 > publishedSec {
@@ -654,6 +879,9 @@ func (p *LeaseSetPublisher) marshalLeaseSetTo(dst []byte, now uint64) (int, erro
 // HandleDeliveryStatus accepts only a current, timely acknowledgement for a
 // LeaseSet publication attempt.
 func (p *LeaseSetPublisher) HandleDeliveryStatus(status foundation.I2NPDeliveryStatusMessage) bool {
+	if p == nil {
+		return false
+	}
 	p.mu.Lock()
 	if p.closed || p.confirmed == nil {
 		p.mu.Unlock()

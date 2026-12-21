@@ -387,7 +387,7 @@ func (s *StreamingTunnelSender) tryPreparedRouteFastPath(remote foundation.Hash)
 	if !ok || receipt.Generation != cached.routeGeneration || receipt.Installation() != cached.installation {
 		return false
 	}
-	if rev := s.database.LeaseSetRevision(cached.lsKey); rev == 0 || rev != cached.lsRevision {
+	if rev := s.database.LeaseSetRevisionFor(s.owner, cached.lsKey); rev == 0 || rev != cached.lsRevision {
 		return false
 	}
 	nextHop, valid := s.findUsableRouteNextHop(receipt, now)
@@ -896,7 +896,7 @@ func (s *StreamingTunnelSender) RefreshLocalLeaseSet() error {
 	if s.released {
 		return dataplane.RouterErrDataPlaneConfig
 	}
-	storeType, stored, ok := s.database.StoredLeaseSet(s.owner)
+	storeType, stored, ok := s.database.StoredLocalLeaseSet(s.owner)
 	if !ok {
 		generation, changed := s.advanceLocalPublication(foundation.Hash{}, 0, true)
 		s.execution.UpdateLocalLeaseSet(0, nil, false, 0)
@@ -1146,7 +1146,7 @@ func telemetryScoreMicros(entry *leaseTelemetry) (uint64, bool) {
 }
 
 func localPublicationFingerprint(database *controlplanenetdb.Database, owner foundation.Hash) (foundation.Hash, foundation.I2NPStoreType) {
-	kind, raw, ok := database.StoredLeaseSet(owner)
+	kind, raw, ok := database.StoredLocalLeaseSet(owner)
 	if !ok {
 		return foundation.Hash{}, 0
 	}
@@ -1334,11 +1334,11 @@ func (s *StreamingTunnelSender) startPreparation(remote foundation.Hash) (*route
 		if receipt, ok := s.execution.RouteReceipt(remote); ok {
 			var revBefore uint64
 			if !isELS {
-				revBefore = s.database.LeaseSetRevision(remote)
+				revBefore = s.database.LeaseSetRevisionFor(s.owner, remote)
 			}
 			if s.routeStillUsable(receipt) {
 				s.remoteMu.Unlock()
-				if !isELS && revBefore != 0 && s.database.LeaseSetRevision(remote) == revBefore {
+				if !isELS && revBefore != 0 && s.database.LeaseSetRevisionFor(s.owner, remote) == revBefore {
 					s.putRouteFastCache(remote, receipt, remote, revBefore)
 				}
 				return nil, receipt, nil
@@ -1390,7 +1390,7 @@ func (s *StreamingTunnelSender) startPreparation(remote foundation.Hash) (*route
 		delete(s.pending, key)
 		s.remoteMu.Unlock()
 		if err == nil {
-			if !encrypted && lsRev != 0 && s.database.LeaseSetRevision(remote) == lsRev {
+			if !encrypted && lsRev != 0 && s.database.LeaseSetRevisionFor(s.owner, remote) == lsRev {
 				s.putRouteFastCache(remote, receipt, remote, lsRev)
 			}
 			s.notifyPreparedRoute(remote)
@@ -1447,6 +1447,7 @@ func (s *StreamingTunnelSender) resolveRouteWithRevision(ctx context.Context, re
 			if keyErr != nil {
 				return route, 0, keyErr
 			}
+			clear(route.KeyData)
 			route.KeyType, route.KeyData = key.Type, append([]byte(nil), key.Data...)
 			clear(route.UnboundKeyData[:])
 			route.HasUnboundX25519 = false
@@ -1469,6 +1470,8 @@ func (s *StreamingTunnelSender) resolveRouteWithRevision(ctx context.Context, re
 			if !s.allowsOutboundX25519() {
 				return route, 0, foundation.NetworkDatabaseErrNoSupportedEncryptionKey
 			}
+			clear(route.KeyData)
+			route.KeyData = nil
 			clear(route.UnboundKeyData[:])
 			route.HasUnboundX25519 = false
 			route.Legacy = true
@@ -1515,11 +1518,11 @@ func (s *StreamingTunnelSender) resolveRouteWithRevision(ctx context.Context, re
 			if !s.refreshRemoteLeaseSet(ctx, remote) {
 				break
 			}
-			revBefore := s.database.LeaseSetRevision(remote)
-			if refreshed, ok := s.database.LeaseSet2(remote); ok {
+			revBefore := s.database.LeaseSetRevisionFor(s.owner, remote)
+			if refreshed, ok := s.database.LeaseSet2For(s.owner, remote); ok {
 				set2, legacy, route.Legacy = &refreshed, nil, false
 				lsRev = revBefore
-			} else if refreshed, ok := s.database.LeaseSet(remote); ok {
+			} else if refreshed, ok := s.database.LeaseSetFor(s.owner, remote); ok {
 				set2, legacy, route.Legacy = nil, &refreshed, true
 				lsRev = revBefore
 			} else {
@@ -1564,7 +1567,7 @@ func (s *StreamingTunnelSender) resolveRouteWithRevision(ctx context.Context, re
 	route.Direct = s.directByDefault
 	route.Expires = min(route.Expires, lease.EndDate, outbound.Expires)
 	route.PathExpires = route.Expires
-	if storeType, stored, ok := s.database.StoredLeaseSet(s.owner); ok {
+	if storeType, stored, ok := s.database.StoredLocalLeaseSet(s.owner); ok {
 		if route.Legacy || storeType == foundation.I2NPStoreLeaseSet2 {
 			localExpires, deadlineErr := localLeaseSetDeadline(storeType, stored, now)
 			if deadlineErr != nil {
@@ -2001,7 +2004,10 @@ func releaseRemoteELSPolicies(policies map[foundation.Hash]RemoteELSContext) {
 
 // +checklocksexclude:s.seedMu
 func (s *StreamingTunnelSender) seedLeaseGateway(ctx context.Context, outbound controlplanetunnel.Entry, gateway foundation.Hash) {
-	if s.seedRouterInfo == nil || outbound.HopCount == 0 || gateway == (foundation.Hash{}) {
+	// Direct OBEP RouterInfo seeding is permitted only on 1-hop private-network
+	// tunnels where the OBEP is already our directly connected first hop.
+	// Never directly dial a multi-hop OBEP (HopCount >= 2).
+	if s.seedRouterInfo == nil || outbound.HopCount != 1 || gateway == (foundation.Hash{}) {
 		return
 	}
 	endpoint := outbound.Hops[outbound.HopCount-1]
@@ -2166,7 +2172,7 @@ func (s *StreamingTunnelSender) isLiveOwnedCircuit(tunnelID uint32, token datapl
 }
 
 func (s *StreamingTunnelSender) remoteLeaseStillPresent(receipt dataplane.RouterPreparedRouteReceipt, now uint64) bool {
-	if set2, ok := s.database.LeaseSet2(receipt.Remote); ok {
+	if set2, ok := s.database.LeaseSet2For(s.owner, receipt.Remote); ok {
 		iter := set2.Leases()
 		for {
 			lease, ok, err := iter.Next()
@@ -2179,7 +2185,7 @@ func (s *StreamingTunnelSender) remoteLeaseStillPresent(receipt dataplane.Router
 		}
 		return false
 	}
-	if set, ok := s.database.LeaseSet(receipt.Remote); ok {
+	if set, ok := s.database.LeaseSetFor(s.owner, receipt.Remote); ok {
 		iter := set.Leases()
 		for {
 			lease, ok, err := iter.Next()
@@ -2204,11 +2210,11 @@ func (s *StreamingTunnelSender) resolveLeaseSetWithRevision(ctx context.Context,
 	if err := s.lookupLeaseSet(ctx, target); err != nil {
 		return nil, nil, 0, err
 	}
-	revBefore := s.database.LeaseSetRevision(target)
-	if set, ok := s.database.LeaseSet2(target); ok {
+	revBefore := s.database.LeaseSetRevisionFor(s.owner, target)
+	if set, ok := s.database.LeaseSet2For(s.owner, target); ok {
 		return &set, nil, revBefore, nil
 	}
-	if set, ok := s.database.LeaseSet(target); ok {
+	if set, ok := s.database.LeaseSetFor(s.owner, target); ok {
 		return nil, &set, revBefore, nil
 	}
 	return nil, nil, 0, dataplane.RouterErrLeaseSetUnavailable
@@ -2226,7 +2232,7 @@ func (s *StreamingTunnelSender) resolveEncryptedLeaseSet(ctx context.Context, po
 }
 
 func (s *StreamingTunnelSender) decryptCachedEncryptedLeaseSet(key foundation.Hash, policy RemoteELSContext) (*foundation.NetworkDatabaseLeaseSet2, uint64, error) {
-	set, found := s.database.EncryptedLeaseSet(key)
+	set, found := s.database.EncryptedLeaseSetFor(s.owner, key)
 	if !found {
 		return nil, 0, dataplane.RouterErrLeaseSetUnavailable
 	}

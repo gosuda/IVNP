@@ -24,12 +24,20 @@ var (
 // ControlMessage retains authenticated provenance across the asynchronous handoff.
 // Message.Payload belongs to the caller until Enqueue returns; handlers receive a copy.
 type ControlMessage struct {
-	Source        I2NPSource
-	Message       foundation.I2NPMessage
-	NowMillis     uint64
-	FromFloodfill bool
+	Source    I2NPSource
+	Message   foundation.I2NPMessage
+	NowMillis uint64
+	// OwnerGeneration pins a destination-scoped control message to the owning
+	// destination's private SubDB registration generation at receive/enqueue
+	// time so queued replies cannot survive a destination restart under the
+	// same identity. Zero indicates an unscoped or unenforced caller.
+	OwnerGeneration uint64
+	FromFloodfill   bool
 	// PrivateStore is a control-plane admission decision, never a wire flag.
 	PrivateStore bool
+	// AuthenticatedLookupReply marks DatabaseStore/DatabaseSearchReply frames
+	// decrypted from a registered one-time Proposal 154 ECIES lookup reply key.
+	AuthenticatedLookupReply bool
 }
 
 // ControlIngress never waits for control execution or queue capacity.
@@ -44,8 +52,9 @@ type ControlHandler interface {
 	HandleControl(context.Context, ControlMessage) error
 }
 
-// ControlQueueLimits count both queued and executing messages. Sources without a
-// direct authenticated peer share a single anonymous admission budget.
+// ControlQueueLimits count both queued and executing messages. Admission
+// budgets are isolated per direct peer, per local destination InboundOwner,
+// for participating Transit, and for router Exploratory inbound traffic.
 type ControlQueueLimits struct {
 	Items       int
 	Bytes       int
@@ -230,17 +239,34 @@ func (q *ControlQueue) Start(ctx context.Context) error {
 }
 
 func controlAdmissionSource(source I2NPSource) I2NPSource {
-	if !source.Direct {
+	switch {
+	case source.Direct:
+		return I2NPSource{Peer: source.Peer, Direct: true}
+	case source.InboundOwner != (foundation.Hash{}):
+		return I2NPSource{InboundOwner: source.InboundOwner}
+	case source.Transit:
+		return I2NPSource{Transit: true}
+	case source.Exploratory:
+		return I2NPSource{Exploratory: true}
+	default:
 		return I2NPSource{}
 	}
-	return source
 }
 
 func (q *ControlQueue) shardForSource(source I2NPSource) int {
-	if q.workers <= 1 || !source.Direct {
+	if q.workers <= 1 {
 		return 0
 	}
-	return 1 + int(binary.LittleEndian.Uint32(source.Peer[:4])%uint32(q.workers-1))
+	if source.Direct {
+		return 1 + int(binary.LittleEndian.Uint32(source.Peer[:4])%uint32(q.workers-1))
+	}
+	if source.InboundOwner != (foundation.Hash{}) {
+		return 1 + int(binary.LittleEndian.Uint32(source.InboundOwner[:4])%uint32(q.workers-1))
+	}
+	if source.Exploratory {
+		return 1
+	}
+	return 0
 }
 
 func (q *ControlQueue) Enqueue(message ControlMessage) error {

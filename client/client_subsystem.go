@@ -40,8 +40,6 @@ type (
 	SimpleAnonymousMessagingServerConfig     = sam.ServerConfig
 )
 
-const ()
-
 var (
 	AddressBookNewService              = addressbook.NewService
 	ClientErrInvalidConfig             = frontend.ErrInvalidConfig

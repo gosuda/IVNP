@@ -161,7 +161,7 @@ func wrapDestinationScopeGarlic(packet []byte, now uint64) foundation.I2NPMessag
 	return foundation.I2NPMessage{Header: foundation.I2NPHeader{Type: foundation.I2NPGarlic, ID: 1, Expiration: now + 30_000}, Payload: payload}
 }
 
-func assertDestinationScoped(t *testing.T, capture *destinationScopeCapture, local, bundled foundation.Hash) {
+func assertDestinationScoped(t *testing.T, capture *destinationScopeCapture, local, bundled foundation.Hash, expectBundled bool) {
 	t.Helper()
 	if len(capture.routed) != 0 || len(capture.tunneled) != 0 {
 		t.Fatalf("destination garlic forwarded with router authority: router=%x tunnel=%x", capture.routed, capture.tunneled)
@@ -172,16 +172,23 @@ func assertDestinationScoped(t *testing.T, capture *destinationScopeCapture, loc
 	if len(capture.delivered) != 2 || capture.delivered[0] != local || capture.delivered[1] != local {
 		t.Fatalf("destination deliveries = %x, want two to %x", capture.delivered, local)
 	}
+	if !expectBundled {
+		if len(capture.control) != 0 {
+			t.Fatalf("unauthenticated destination garlic produced %d control handoffs, want 0", len(capture.control))
+		}
+		return
+	}
 	if len(capture.control) != 1 {
-		t.Fatalf("control handoffs = %d, want only the bundled LeaseSet", len(capture.control))
+		t.Fatalf("control handoffs = %d, want only the sender-bound bundled LeaseSet", len(capture.control))
 	}
 	handoff := capture.control[0]
 	store, err := foundation.I2NPParseDatabaseStore(handoff.Message.Payload)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if handoff.Message.Header.Type != foundation.I2NPDatabaseStore || store.Key != bundled || store.ReplyToken != 0 || !handoff.PrivateStore || handoff.Source != (I2NPSource{}) {
-		t.Fatalf("bundled LeaseSet handoff = %+v (key %x token %d), want a private reply-free store of %x", handoff, store.Key, store.ReplyToken, bundled)
+	wantSource := I2NPSource{InboundOwner: local}
+	if handoff.Message.Header.Type != foundation.I2NPDatabaseStore || store.Key != bundled || store.ReplyToken != 0 || !handoff.PrivateStore || handoff.Source != wantSource {
+		t.Fatalf("bundled LeaseSet handoff = %+v (key %x token %d), want private reply-free store of %x with source %+v", handoff, store.Key, store.ReplyToken, bundled, wantSource)
 	}
 }
 
@@ -236,10 +243,19 @@ func TestDestinationGarlicConfinedToReceivingDestination(t *testing.T) {
 			t.Fatal(err)
 		}
 		_ = receiver.HandleGarlic(wrapDestinationScopeGarlic(packet, now))
-		assertDestinationScoped(t, capture, peers.local.Hash(), peers.remote.Hash())
+		assertDestinationScoped(t, capture, peers.local.Hash(), peers.remote.Hash(), false)
 	})
 	t.Run("ratchet-bound", func(t *testing.T) {
 		peers := newDestinationScopePeers(t, now)
+		thirdParty, err := foundation.GenerateLegacyLocalDestination()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(thirdParty.ReleaseSensitive)
+		thirdPartyStore, err := foundation.NetworkDatabaseMarshalDatabaseStore(thirdParty.Hash(), foundation.I2NPStoreLeaseSet2, signedDataPlaneLeaseSet2(t, thirdParty, now), 0, foundation.Hash{}, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
 		capture := new(destinationScopeCapture)
 		var replies []foundation.Hash
 		receiver, err := NewGarlicReceiver(GarlicReceiverConfig{
@@ -258,14 +274,23 @@ func TestDestinationGarlicConfinedToReceivingDestination(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(receiver.ReleaseSensitive)
-		payload := destinationScopeRatchetPayload(t, destinationScopeCloves(t, peers.local.Hash(), peers.remote.Hash(), peers.leaseSet, now))
+		cloves := destinationScopeCloves(t, peers.local.Hash(), peers.remote.Hash(), peers.leaseSet, now)
+		// Also inject a third-party canary LeaseSet2 into the bound NewSession;
+		// only the authenticated sender's own LeaseSet2 must be accepted.
+		cloves = append(cloves, dataplanegarlic.Clove{
+			Delivery:   dataplanegarlic.Delivery{Type: dataplanegarlic.DeliveryLocal},
+			Message:    foundation.I2NPMessage{Header: foundation.I2NPHeader{Type: foundation.I2NPDatabaseStore, ID: 999, Expiration: now + 30_000}, Payload: thirdPartyStore},
+			ID:         999,
+			Expiration: now + 30_000,
+		})
+		payload := destinationScopeRatchetPayload(t, cloves)
 		public := peers.local.X25519Public()
 		packet, err := peers.remoteRatchet.Encrypt(make([]byte, foundation.I2NPI2PDMaxPayload-4), peers.local.Hash(), public[:], uint16(foundation.CryptoX25519), payload, now)
 		if err != nil {
 			t.Fatal(err)
 		}
 		_ = receiver.HandleGarlic(wrapDestinationScopeGarlic(packet, now))
-		assertDestinationScoped(t, capture, peers.local.Hash(), peers.remote.Hash())
+		assertDestinationScoped(t, capture, peers.local.Hash(), peers.remote.Hash(), true)
 		if len(replies) != 1 || replies[0] != peers.remote.Hash() {
 			t.Fatalf("New Session replies = %x, want one to %x", replies, peers.remote.Hash())
 		}
@@ -276,7 +301,7 @@ func TestDestinationGarlicConfinedToReceivingDestination(t *testing.T) {
 		service := newDestinationScopeService(capture)
 		set := testCloveSet(t, destinationScopeCloves(t, peers.local.Hash(), peers.remote.Hash(), peers.leaseSet, now), 77, now+30_000)
 		_ = service.handleDestinationGarlicCloveSet(peers.local.Hash(), set, now, false)
-		assertDestinationScoped(t, capture, peers.local.Hash(), peers.remote.Hash())
+		assertDestinationScoped(t, capture, peers.local.Hash(), peers.remote.Hash(), false)
 	})
 }
 

@@ -5,42 +5,62 @@ import (
 )
 
 // StoredLeaseSet returns an immutable copy of the currently retained lease
-// object so responders never retain or expose mutable database storage.
+// object in the default SubDB so callers never retain mutable database storage.
 func (d *Database) StoredLeaseSet(key foundation.Hash) (foundation.I2NPStoreType, []byte, bool) {
-	return d.storedLeaseSet(key, 0, false)
+	return d.StoredLeaseSetFor(foundation.Hash{}, key)
 }
 
-// StoredPublishedLeaseSet returns only an unsolicited or flooded LeaseSet that
-// remains current at now. Lookup-derived entries stay private to local routing.
-func (d *Database) StoredPublishedLeaseSet(key foundation.Hash, now uint64) (foundation.I2NPStoreType, []byte, bool) {
-	return d.storedLeaseSet(key, now, true)
-}
-
-func (d *Database) storedLeaseSet(key foundation.Hash, now uint64, publishedOnly bool) (foundation.I2NPStoreType, []byte, bool) {
+// StoredLeaseSetFor returns an immutable copy of the currently retained lease
+// object visible to owner (localLeases first, then owner's private SubDB).
+func (d *Database) StoredLeaseSetFor(owner, key foundation.Hash) (foundation.I2NPStoreType, []byte, bool) {
 	d.leasesMu.RLock()
-	slotIdx, ok := d.leases[key]
-	if !ok {
+	typeID, wire, _, _, ok := d.resolveLeaseForLocked(owner, key)
+	if !ok || len(wire) == 0 {
 		d.leasesMu.RUnlock()
-		return 0, nil, false
-	}
-	slot := d.leaseSlots[slotIdx]
-	if publishedOnly && (slot.flags&leaseFlagPublished == 0 || leaseSlotExpired(slot, now)) {
-		d.leasesMu.RUnlock()
-		return 0, nil, false
-	}
-	wire := d.leaseWires[slotIdx]
-	typeID := slot.typeID
-	d.leasesMu.RUnlock()
-	if len(wire) == 0 {
 		return 0, nil, false
 	}
 	owned := append([]byte(nil), wire...)
+	d.leasesMu.RUnlock()
+	return typeID, owned, true
+}
+
+// StoredLocalLeaseSet returns an immutable copy of the locally owned
+// destination LeaseSet from the isolated local SubDB. It never falls through
+// to publishedLeases or privateLeases, preventing unsolicited remote stores
+// from triggering outbound Garlic bundling or surviving local withdrawal.
+func (d *Database) StoredLocalLeaseSet(key foundation.Hash) (foundation.I2NPStoreType, []byte, bool) {
+	d.leasesMu.RLock()
+	entry, ok := d.localLeases[key]
+	if !ok || len(entry.raw) == 0 {
+		d.leasesMu.RUnlock()
+		return 0, nil, false
+	}
+	owned := append([]byte(nil), entry.raw...)
+	typeID := entry.typeID
+	d.leasesMu.RUnlock()
+	return typeID, owned, true
+}
+
+// StoredPublishedLeaseSet returns only an unsolicited or flooded LeaseSet from
+// the public floodfill SubDB that remains current at now. Local destination
+// records and lookup-derived private entries stay isolated from third-party
+// floodfill lookups.
+func (d *Database) StoredPublishedLeaseSet(key foundation.Hash, now uint64) (foundation.I2NPStoreType, []byte, bool) {
+	d.leasesMu.RLock()
+	slot, wire, ok := d.publishedLeases.getLocked(key)
+	if !ok || len(wire) == 0 || leaseSlotExpired(*slot, now) {
+		d.leasesMu.RUnlock()
+		return 0, nil, false
+	}
+	typeID := slot.typeID
+	owned := append([]byte(nil), wire...)
+	d.leasesMu.RUnlock()
 	return typeID, owned, true
 }
 
 func leaseSlotExpired(slot leaseSlot, now uint64) bool {
 	// Lease clock skew tolerance must not extend signing-key authorization.
-	if slot.flags&leaseFlagHasOffline != 0 && uint64(slot.offlineExpires)*1000 < now {
+	if slot.flags&leaseFlagHasOffline != 0 && uint64(slot.offlineExpires)*1000 <= now {
 		return true
 	}
 	cutoff := uint64(0)

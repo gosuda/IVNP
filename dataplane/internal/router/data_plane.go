@@ -53,6 +53,7 @@ type GarlicDestination struct {
 	Ratchet             *dataplanegarlic.RatchetManager
 	ReserveRatchetReply func(foundation.Hash) (RatchetReplyReservation, error)
 	Limiter             *DestinationBandwidthLimiter
+	OwnerGeneration     uint64
 	Private             cryptography.ElGamalPrivateKey
 }
 
@@ -358,11 +359,11 @@ func (r *GarlicReceiver) HandleGarlicFrom(source I2NPSource, message foundation.
 	if len(outer.Encrypted) >= 8 {
 		var tag [8]byte
 		copy(tag[:], outer.Encrypted[:8])
-		if key, found := r.replyKeys.ConsumeGarlicReplyKey(tag, now); found {
+		if key, found := r.replyKeys.ConsumeGarlicReplyKeyMatching(tag, now, func(candidate dataplanegarlic.GarlicReplyKey) bool {
+			return matchReplyKeySource(candidate, source)
+		}); found {
 			defer clear(key.Key[:])
-			if r.logger != nil {
-				r.logger.Info("tunnel build reply stage", "stage", "creator_key_matched", "garlic_id", message.Header.ID)
-			}
+			r.logOneTimeReplyStage(key.Kind, "creator_key_matched", message.Header.ID, 0, nil)
 			if len(outer.Encrypted) < 8+16 {
 				return dataplanegarlicecies.ErrOneTimeReplyExistingSession
 			}
@@ -377,14 +378,10 @@ func (r *GarlicReceiver) HandleGarlicFrom(source I2NPSource, message foundation.
 			reply, unwrapErr := dataplanegarlicecies.OpenOneTimeReplyExistingSession(plainBuf, key.Key, key.Tag, outer.Encrypted)
 			unlock()
 			if unwrapErr == nil {
-				if r.logger != nil {
-					r.logger.Info("tunnel build reply stage", "stage", "creator_decrypted", "garlic_id", message.Header.ID, "reply_id", reply.Header.ID)
-				}
-				unwrapErr = r.service.
-					dispatchClove(foundation.
-						Hash{}, dataplanegarlic.Delivery{Type: dataplanegarlic.DeliveryLocal}, reply, now, false)
-			} else if r.logger != nil {
-				r.logger.Warn("tunnel build reply stage", "stage", "creator_decrypt_failed", "garlic_id", message.Header.ID, "error", unwrapErr)
+				r.logOneTimeReplyStage(key.Kind, "creator_decrypted", message.Header.ID, reply.Header.ID, nil)
+				unwrapErr = r.service.dispatchOneTimeReply(source, key, reply, now)
+			} else {
+				r.logOneTimeReplyStage(key.Kind, "creator_decrypt_failed", message.Header.ID, 0, unwrapErr)
 			}
 
 			clear(plainBuf)
@@ -392,10 +389,7 @@ func (r *GarlicReceiver) HandleGarlicFrom(source I2NPSource, message foundation.
 			return unwrapErr
 		}
 	}
-	var destinations []*garlicDestinationState
-	if snap := r.destSnap.Load(); snap != nil {
-		destinations = *snap
-	}
+	destinations := r.destinationsForSource(source)
 	plainCap := min(len(outer.Encrypted), foundation.I2NPI2PDMaxPayload)
 	var tagMatched *garlicDestinationState
 	if len(outer.Encrypted) >= 8 && len(outer.Encrypted) <= foundation.I2NPI2PDMaxPayload {
@@ -449,7 +443,7 @@ func (r *GarlicReceiver) HandleGarlicFrom(source I2NPSource, message foundation.
 			return receiveErr
 		}
 	}
-	if r.hasStatic {
+	if r.hasStatic && source.InboundOwner == (foundation.Hash{}) && !source.Exploratory && source.garlicDepth == 0 {
 		plainLen := len(outer.Encrypted) - 32 - 16
 		if plainLen > 0 && plainLen <= foundation.I2NPI2PDMaxPayload {
 			plainLease, plainBuf, ok := acquirePlainLease(plainLen)
@@ -459,8 +453,10 @@ func (r *GarlicReceiver) HandleGarlicFrom(source I2NPSource, message foundation.
 			inner, openErr := dataplanegarlicecies.OpenRouterMessageWithKey(plainBuf, r.staticKey, r.staticPublic[:], outer.Encrypted, now)
 			if openErr == nil {
 				unlock()
+				innerSource := source
+				innerSource.garlicDepth = 1
 				openErr = r.service.
-					handleI2NP(inner, now, false, source)
+					handleI2NP(inner, now, false, innerSource)
 				clear(plainBuf)
 				plainLease.Release()
 				return openErr
@@ -549,7 +545,7 @@ func (r *GarlicReceiver) HandleGarlicFrom(source I2NPSource, message foundation.
 		unlock()
 		if parseErr ==
 			nil {
-			parseErr = r.service.handleDestinationGarlicCloveSet(destination.hash, set, now, false)
+			parseErr = r.service.handleDestinationGarlicCloveSetForGen(destination.hash, destination.OwnerGeneration, set, now, false)
 		}
 
 		clear(plainBuf)
@@ -560,6 +556,67 @@ func (r *GarlicReceiver) HandleGarlicFrom(source I2NPSource, message foundation.
 }
 
 const inboundBandwidthControlExemptBytes = 192
+
+func matchReplyKeySource(key dataplanegarlic.GarlicReplyKey, source I2NPSource) bool {
+	if key.Kind == dataplanegarlic.ReplyKeyUnspecified {
+		return true
+	}
+	if source.Direct || source.Transit {
+		return false
+	}
+	return source.InboundOwner == key.Owner
+}
+
+// destinationsForSource confines destination Garlic decryption strictly to the
+// inbound tunnel's owning destination. Direct peer transport, participating
+// OBEP transit, and router exploratory inbound tunnels never attempt local
+// destination decryption (preventing direct-router and co-location oracles).
+func (r *GarlicReceiver) logOneTimeReplyStage(kind dataplanegarlic.ReplyKeyKind, stage string, garlicID, replyID uint32, err error) {
+	if r.logger == nil {
+		return
+	}
+	if kind == dataplanegarlic.ReplyKeyLeaseSetLookup || kind == dataplanegarlic.ReplyKeyRouterInfoLookup {
+		if err != nil {
+			r.logger.Debug("netdb encrypted lookup reply stage", "stage", stage, "garlic_id", garlicID, "error", err)
+			return
+		}
+		if replyID != 0 {
+			r.logger.Debug("netdb encrypted lookup reply stage", "stage", stage, "garlic_id", garlicID, "reply_id", replyID)
+			return
+		}
+		r.logger.Debug("netdb encrypted lookup reply stage", "stage", stage, "garlic_id", garlicID)
+		return
+	}
+	if err != nil {
+		r.logger.Warn("tunnel build reply stage", "stage", stage, "garlic_id", garlicID, "error", err)
+		return
+	}
+	if replyID != 0 {
+		r.logger.Info("tunnel build reply stage", "stage", stage, "garlic_id", garlicID, "reply_id", replyID)
+		return
+	}
+	r.logger.Info("tunnel build reply stage", "stage", stage, "garlic_id", garlicID)
+}
+
+func (r *GarlicReceiver) destinationsForSource(source I2NPSource) []*garlicDestinationState {
+	if source.Direct || source.Transit || source.Exploratory || source.garlicDepth > 0 {
+		return nil
+	}
+	snap := r.destSnap.Load()
+	if snap == nil {
+		return nil
+	}
+	all := *snap
+	if source.InboundOwner == (foundation.Hash{}) {
+		return all
+	}
+	for i, destination := range all {
+		if destination.hash == source.InboundOwner {
+			return all[i : i+1]
+		}
+	}
+	return nil
+}
 
 func exemptInboundRatchetControl(encryptedLen int, result dataplanegarlic.RatchetResult) bool {
 	if encryptedLen <= inboundBandwidthControlExemptBytes {
@@ -580,7 +637,7 @@ func (r *GarlicReceiver) handleRatchetResult(destination *garlicDestinationState
 	if result.Candidate == nil {
 		var dispatchErr error
 		for _, clove := range cloves {
-			dispatchErr = appendError(dispatchErr, r.service.dispatchAuthenticatedDestinationClove(destination.hash, result.Peer, clove.Delivery, clove.Message, now))
+			dispatchErr = appendError(dispatchErr, r.service.dispatchDestinationCloveInternal(destination.hash, destination.OwnerGeneration, result.Peer, clove.Delivery, clove.Message, now, true))
 		}
 		if result.ReplyRequested && !result.Terminated {
 			dispatchErr = appendError(dispatchErr, sendRatchetResponse(destination, result, now))
@@ -622,7 +679,7 @@ func (r *GarlicReceiver) handleRatchetResult(destination *garlicDestinationState
 	var dispatchErr error
 	for _, clove := range cloves {
 		if clove.Delivery.Type == dataplanegarlic.DeliveryLocal && clove.Message.Header.Type == foundation.I2NPDatabaseStore {
-			dispatchErr = appendError(dispatchErr, r.service.dispatchDestinationClove(destination.hash, foundation.Hash{}, clove.Delivery, clove.Message, now))
+			dispatchErr = appendError(dispatchErr, r.service.dispatchDestinationCloveInternal(destination.hash, destination.OwnerGeneration, result.Peer, clove.Delivery, clove.Message, now, false))
 			continue
 		}
 		remaining = append(remaining, clove)
@@ -639,7 +696,7 @@ func (r *GarlicReceiver) handleRatchetResult(destination *garlicDestinationState
 		}
 	}
 	for _, clove := range remaining {
-		dispatchErr = appendError(dispatchErr, r.service.dispatchDestinationClove(destination.hash, result.Peer, clove.Delivery, clove.Message, now))
+		dispatchErr = appendError(dispatchErr, r.service.dispatchDestinationCloveInternal(destination.hash, destination.OwnerGeneration, result.Peer, clove.Delivery, clove.Message, now, false))
 	}
 	return dispatchErr
 }

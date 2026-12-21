@@ -664,3 +664,109 @@ func TestDeriveOutboundCryptoTypes(t *testing.T) {
 		})
 	}
 }
+
+func TestDestinationRequestPathSkipsUninstalledOutboundInReplyAndPeekPair(t *testing.T) {
+	const now = uint64(1_700_000_000_000)
+	owner := foundation.Hash{0x44}
+	rt := dataplane.TunnelNewRuntime(dataplane.TunnelRuntimeConfig{Sender: new(requestDirectCapture), Now: func() uint64 { return now }})
+	defer rt.Close()
+	pool := tunnel.NewOwnedPool(owner, 8)
+	builder, err := tunnel.NewBuildManager(tunnel.BuildManagerConfig{
+		Pool:      pool,
+		Runtime:   rt,
+		Sender:    new(requestDirectCapture),
+		ReplyKeys: dataplane.GarlicNewReplyKeyRegistry(4),
+		Now:       func() uint64 { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer builder.ReleaseSensitive()
+	maintainer, err := tunnel.NewPairedPoolMaintainer(tunnel.PairedPoolMaintainerConfig{
+		Pool:           pool,
+		Runtime:        rt,
+		Builder:        builder,
+		InboundSource:  pairedInboundSourceStub{},
+		OutboundSource: pairedOutboundSourceStub{},
+		Now:            func() uint64 { return now },
+		InboundTarget:  2,
+		OutboundTarget: 2,
+		RenewBefore:    60_000,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer maintainer.Close()
+
+	inTok, err := rt.RegisterInbound(dataplane.TunnelInboundCircuit{
+		ID: 101, Owner: owner, ZeroHop: true, ExpiresAt: now + 600_000,
+		Local: func(foundation.I2NPMessage) error { return nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.Add(tunnel.Entry{
+		ID: 101, Owner: owner, Circuit: inTok, Direction: tunnel.Inbound, Expires: now + 600_000,
+		Gateway: foundation.Hash{0x10}, GatewayTunnelID: 1101,
+	}, now); err != nil {
+		t.Fatal(err)
+	}
+
+	out0Tok, err := rt.RegisterOutbound(dataplane.TunnelOutboundCircuit{
+		ID: 201, Owner: owner, FirstHop: foundation.Hash{0x21}, NextTunnelID: 2201, ExpiresAt: now + 600_000,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out1Tok, err := rt.RegisterOutbound(dataplane.TunnelOutboundCircuit{
+		ID: 202, Owner: owner, FirstHop: foundation.Hash{0x22}, NextTunnelID: 2202, ExpiresAt: now + 600_000,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, spec := range []struct {
+		id  uint32
+		tok dataplane.TunnelCircuitToken
+		hop byte
+	}{
+		{201, out0Tok, 0x21},
+		{202, out1Tok, 0x22},
+	} {
+		if err := pool.Add(tunnel.Entry{
+			ID: spec.id, Owner: owner, Circuit: spec.tok, Direction: tunnel.Outbound, Expires: now + 600_000,
+			HopCount: 1, Hops: [foundation.I2NPMaxVariableBuildRecords]foundation.Hash{{spec.hop}},
+		}, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Uninstall out0 (201) from TunnelRuntime while leaving it in pool so pairIndex=0
+	// would otherwise land on the stale outbound circuit.
+	rt.RemoveCircuit(out0Tok)
+
+	path := destinationRequestPath{pool: pool, tunnels: rt, maintainer: maintainer, now: func() uint64 { return now }}
+	replyPair, ok := path.ReplyPair(now)
+	if !ok || replyPair.OutboundID != 202 || replyPair.InboundID != 1101 {
+		t.Fatalf("ReplyPair with stale out0 = (%+v, %t), want outbound 202 and inbound 1101", replyPair, ok)
+	}
+	peekPair, ok := path.PeekPair(now)
+	if !ok || peekPair.OutboundID != 202 || peekPair.OutboundHopCount != 1 {
+		t.Fatalf("PeekPair with stale out0 = (%+v, %t), want 1-hop outbound 202", peekPair, ok)
+	}
+	sendPair, ok := path.Pair(now)
+	if !ok || sendPair.OutboundID != 202 {
+		t.Fatalf("Pair with stale out0 = (%+v, %t), want outbound 202", sendPair, ok)
+	}
+}
+
+type pairedInboundSourceStub struct{}
+
+func (pairedInboundSourceStub) NextInbound(context.Context, uint64, uint32) (tunnel.InboundBuild, error) {
+	return tunnel.InboundBuild{}, nil
+}
+
+type pairedOutboundSourceStub struct{}
+
+func (pairedOutboundSourceStub) NextOutboundForReply(context.Context, uint64, tunnel.ReplyRoute) (tunnel.OutboundBuild, error) {
+	return tunnel.OutboundBuild{}, nil
+}

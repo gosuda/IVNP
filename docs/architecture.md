@@ -138,18 +138,18 @@ Inbound control messages (`DatabaseStore`, `DatabaseLookup`, `DatabaseSearchRepl
 Transport receive loops hand control messages to `ControlQueue`, which enforces two-tier admission budgets across both queued and actively executing messages:
 
 - **Global Budget**: Up to `MaxItems = 256` messages and `MaxBytes = 4 MiB`.
-- **Per-Source Budget**: Up to `MaxSourceItems = 32` messages and `MaxSourceBytes = 512 KiB` per authenticated peer hash (or a shared unauthenticated bucket for tunnel-delivered messages).
+- **Per-Source Budget**: Up to `MaxSourceItems = 32` messages and `MaxSourceBytes = 512 KiB` isolated per direct authenticated peer hash, per local destination `InboundOwner`, for participating `Transit`, and for router `Exploratory` inbound traffic.
 - **Execution-Spanning Accounting**: A message's byte and item reservations are released only *after* the worker goroutine finishes executing the control handler (`defaultControlHandlerTimeout = 30s`), preventing a single peer from exhausting worker threads with slow operations.
 
 ### Synchronous Lookup Privacy Tagging (`controlplane/internal/router/control_dispatch.go`)
 
 When a router or local client destination issues an iterative `DatabaseLookup` for a remote `LeaseSet`, the reply arrives asynchronously as a `DatabaseStore` message. If that `DatabaseStore` sits in `ControlQueue` while the lookup's 3-second attempt timer expires, a naive handler inspecting lookup state *after* dequeueing would mistake the reply for an unsolicited floodfill publication and store it as public (`published = true`), allowing third-party peers to query which destinations the local node has contacted.
 
-To prevent this leak:
-1. `ControlDispatcher.Enqueue` calls `DatabaseStoreExpected(store)` **synchronously at ingress**, before placing the message into `ControlQueue`.
-2. If any router or client `RequestManager` is awaiting that key, `incoming.PrivateStore` is set to `true` immediately.
-3. When the worker eventually processes the message, `Database.HandleDatabaseStoreAsPublished(store, now, !incoming.PrivateStore)` records `published = false` in `leaseEntry`.
-4. Floodfill `LookupResponder` queries `StoredPublishedLeaseSet(key, now)`, which filters out all `published == false` entries. Lookup-derived LeaseSets are usable for local outbound routes but are never re-served to the network.
+To prevent this leak and isolate co-located destinations:
+1. `ControlDispatcher.Enqueue` classifies unencrypted reply-free (`ReplyToken == 0`) messages only for router/exploratory ingress (`Source.InboundOwner == Hash{}`, `!Source.Transit`, and `!Source.Direct` except router-level bootstrap `RouterInfo` lookups) by querying `DatabaseStoreExpectedFor(Hash{}, header)` **synchronously at ingress**, before placing the message into `ControlQueue`. Client inbound tunnels (`Source.InboundOwner != Hash{}`) drop unencrypted outer `DatabaseStore` and `DatabaseSearchReply` frames at ingress rather than admitting them without Garlic/ECIES authentication.
+2. If the owning `RequestManager` is awaiting that key (or the reply was unwrapped via an authenticated ECIES one-time lookup reply key bound to `(GarlicReplyKeyLeaseSetLookup | GarlicReplyKeyRouterInfoLookup, owner, lookupKey)` or a sender-bound Garlic LeaseSet clove), `incoming.PrivateStore` (or `incoming.AuthenticatedLookupReply`) is set to `true` immediately. Client and exploratory inbound tunnels drop router-authority messages (`DatabaseLookup`, transit `TunnelBuild`, `TunnelData`, `TunnelGateway`, router Noise-N Garlic) and unexpected `DatabaseStore`s rather than exposing floodfill/transit state or entering `publishedLeases`.
+3. When the worker processes the message, `Database.HandleDatabaseStoreForOwnerGeneration(owner, incoming.OwnerGeneration, store, floodfill, now, !private)` verifies that `owner`'s private SubDB generation still matches the generation captured at receive/enqueue time (preventing queued replies from surviving a destination restart under the same identity) and routes `private == true` LeaseSets strictly into `owner`'s bounded isolated private SubDB (`privateSubDBs[owner]`, capped at 256 entries / 1 MiB per registered destination) and `private == false` stores strictly into `publishedLeases` (never cross-contaminating SubDBs and never waking `RequestManager`s on unsolicited or stale-generation stores). `DatabaseSearchReply` (likewise generation-pinned for client owners), `DeliveryStatus`, `OutboundTunnelBuildReply`, and `TunnelTest` are scoped strictly by ingress provenance.
+4. Floodfill `LookupResponder` (`StoredPublishedLeaseSet`) and `StoreFlooder` (`StoreMatchesCurrent`) read exclusively from `publishedLeases`, while client resolution (`LeaseSet2For`, `StoredLeaseSetFor`) reads strictly from `localLeases` (with unpublished and public `netId=2` cross-destination entries isolated) then `privateSubDBs[owner]` and never falls through to `publishedLeases` or other destinations' private SubDBs.
 
 ---
 

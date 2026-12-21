@@ -89,7 +89,7 @@ func TestControllerCloseCancelsSendBeforeDrainingPolicyUpdate(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err = controller.database.HandleDatabaseStore(foundation.I2NPDatabaseStoreMessage{Key: owner, Type: foundation.I2NPStoreLeaseSet2, Data: wire[:n]}, false, now); err != nil {
+		if err = controller.database.AdmitLocalLeaseSet(foundation.I2NPDatabaseStoreMessage{Key: owner, Type: foundation.I2NPStoreLeaseSet2, Data: wire[:n]}, now); err != nil {
 			t.Fatal(err)
 		}
 		sent := make(chan error, 1)

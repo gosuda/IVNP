@@ -216,6 +216,9 @@ func (m *BuildManager) handleVariableTransit(ctx context.Context, source BuildSo
 	if m.local == (foundation.Hash{}) {
 		return ErrBuildConfig
 	}
+	if !source.Direct || source.Router == (foundation.Hash{}) {
+		return ErrBuildRejected
+	}
 	records, err := foundation.I2NPParseBuildRecords(foundation.I2NPVariableTunnelBuild, message.Payload)
 	if err != nil {
 		return err
