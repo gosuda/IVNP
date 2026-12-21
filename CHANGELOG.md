@@ -2,6 +2,20 @@
 
 This file records the observable changes of each `IVNP` release. The release workflow [`.github/workflows/release.yml`](.github/workflows/release.yml) publishes curated notes from `docs/releases/<tag>.md` when present and otherwise extracts the matching section from this file. A tag containing a hyphen (such as `v0.8.1-rc.1`) publishes a pre-release.
 
+## [v0.17.1] - 2026-12-21
+
+This patch release fixes three root-cause defects uncovered during `v0.17.0` main CI (`gosuda/IVNP#162`, `7b5f9ce`): NTCP2 0-byte padding `MixHash` interoperability with `i2pd` and Java I2P, deterministic simulation pinning for Go 1.27's internal FIPS DRBG (`crypto/mlkem`), and RFC 9002 SSU2 RTO recovery paired with sharded async participating transit forwarding for IBGW and OBEP hops.
+
+### NTCP2 Zero-Padding `MixHash` Interoperability (`gosuda/IVNP#162`, `7b5f9ce`)
+- **Spec-compliant padding transcript hashing (`dataplane/internal/transport/ntcp2/handshake.go`, `golden_vectors_test.go`, `handshake_test.go`)**: Guarded `MixHash(padding)` with `if len(padding) > 0` across `BuildSessionRequest`, `finishSessionRequest`, `BuildSessionCreated`, and `finishSessionCreated` while preserving Noise XK prologue `MixHash(nil)` calls, matching `PurpleI2P/i2pd` and Java I2P whenever `paddingLength == 0`.
+
+### DST Determinism for Go 1.27 Internal FIPS DRBG (`gosuda/IVNP#162`, `7b5f9ce`)
+- **Unified `crypto/rand` and FIPS DRBG pinning (`internal/simnet/entropy_dst.go`, `sim_harness_test.go`, `sim_nat_dst_test.go`)**: Added `simnet.PinSessionEntropyTest` backed by `testing/cryptotest.SetGlobalRandom` so both `crypto/rand.Reader` and `crypto/internal/fips140/drbg.Read` (`crypto/mlkem`) replay bit-identically per `DST_SEED`.
+
+### SSU2 RTO Recovery & Participating Transit Isolation (`gosuda/IVNP#162`, `7b5f9ce`)
+- **RFC 9002 SSU2 RTO recovery, per-slot deadlines & forged-PN protection (`dataplane/internal/router/ssu2_manager.go`)**: Stored per-slot `rtoMillis uint16` in `ssu2SentSlot`'s trailing padding (keeping the exact 64-byte cache-line `noscan` layout), updated `acknowledge()` to perform RFC 9002 single-sample RTT/RTO recovery from the largest newly acknowledged PN per ACK block (including zero-window reliable keepalive/control packets), restricted 3-dup-ACK fast-retransmit NACK advancement strictly to newly acknowledged live PNs, and preserved `slot.sentAtNano` on fast retransmit.
+- **Sharded async participating IBGW & OBEP forwarding (`dataplane/internal/tunnel/runtime.go`, `controlplane/internal/runtime/controller.go`)**: Extended `transitShards` to participating IBGW (atomic all-or-nothing multi-fragment batching, `asyncTransitMaxPeerQueued = 64`, preflight checks) and participating OBEP (`DeliveryRouter` and `DeliveryTunnel`) with per-peer (`512 KiB`) and per-shard (`2 MiB`) byte caps, OBEP sub-caps (`24` / `256 KiB`), unified bounded `stallState` (`<= 256` entries, `32s` history TTL, `500ms..16s` exponential backoff, `250ms` slow-send tarpit protection), `>= 2` production workers (`1` deterministic worker in DST), teardown ordering closing `d.tunnels` before `d.router.Close()`, `SendBlock` deferred-error translation, and OBEP/IBGW self-splice accounting.
+
 ## [v0.17.0] - 2026-12-21
 
 This minor release delivers the full Boundary A performance optimization sweep across L4/L5/L8 hot paths (`gosuda/IVNP#159`, `6898720`), hardens NetDB and router security with monotonic same-second `LeaseSet2` / `EncryptedLeaseSet` publishing, three-tier SubDB isolation with `OwnerGeneration` queue pinning, keyed SipHash-2-4-128 domain-scoped replay protection, and Proposal 123/144/154 ECIES lookup replies (`gosuda/IVNP#160`, `2b4d7d9`), and eliminates the HTTP proxy keep-alive response-flush race and an SSU2 retry hash-slot test flake (`gosuda/IVNP#161`, `73daa0f`).
