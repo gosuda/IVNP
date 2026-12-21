@@ -1,6 +1,7 @@
 package router
 
 import (
+	"fmt"
 	"hash/maphash"
 	"net/netip"
 	"testing"
@@ -83,6 +84,35 @@ func TestSSU2RetryRateLimitedPerSource(t *testing.T) {
 		}
 		if _, _, err = victimConn.ReadFrom(make([]byte, dataplanessu2.MaxIPv4PacketLen)); err == nil {
 			t.Fatal("a token-less SessionRequest drew a Retry after the source used its budget")
+		}
+		// Ensure the unrelated source does not randomly share victim's 1/1024
+		// hash slot (slot collisions intentionally fail closed; tested in
+		// TestSSU2RetryLimiterCollisionDoesNotResetWindow).
+		victimPrefix, ok := ssu2InboundSourceKey(victimConn.LocalAddr())
+		if !ok {
+			t.Fatal("victim source prefix invalid")
+		}
+		victimKey, ok := ssu2RetryKeyFromPrefix(victimPrefix)
+		if !ok {
+			t.Fatal("victim retry key invalid")
+		}
+		bobManager.mu.Lock()
+		seed := bobManager.retryLimits.seed
+		bobManager.mu.Unlock()
+		victimSlot := maphash.Comparable(seed, victimKey) % ssu2RetryLimiterSlots
+		for attempt := 0; ; attempt++ {
+			carolPrefix, ok := ssu2InboundSourceKey(carolConn.LocalAddr())
+			if !ok {
+				t.Fatal("carol source prefix invalid")
+			}
+			carolKey, ok := ssu2RetryKeyFromPrefix(carolPrefix)
+			if !ok {
+				t.Fatal("carol retry key invalid")
+			}
+			if maphash.Comparable(seed, carolKey)%ssu2RetryLimiterSlots != victimSlot {
+				break
+			}
+			carolConn = newSSU2SimConn(t, net_, fmt.Sprintf("carol-%d", attempt))
 		}
 		if got := sendSSU2TokenRequests(t, net_, carolConn, target, 5000, 1); got != 1 {
 			t.Fatalf("Retry packets to an unrelated source = %d, want 1", got)

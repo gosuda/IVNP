@@ -378,7 +378,8 @@ func (p *HTTPProxy) forwardDirectHTTP(w http.ResponseWriter, request *http.Reque
 		hasSetCookie := len(response.Header.Values("Set-Cookie")) > 0
 		hasRespUpgrade := len(response.Header.Values("Upgrade")) > 0
 		hasRawCLAndTE := len(response.Header.Values("Content-Length")) > 0 && len(response.TransferEncoding) > 0
-		copyErr := writeHTTPResponse(w, response)
+		tail := deferredTailResponseWriter{w: w, response: response}
+		_, copyErr := io.Copy(&tail, response.Body)
 		closeErr := response.Body.Close()
 		buffered := responseReader.Buffered()
 		releaseProxyReader(responseReader)
@@ -406,8 +407,23 @@ func (p *HTTPProxy) forwardDirectHTTP(w http.ResponseWriter, request *http.Reque
 
 		stopped := stop()
 		if canPool && stopped && outbound.SetDeadline(time.Time{}) == nil {
+			// Return the idle outbound stream before releasing the final byte
+			// (or headers for an empty body) to the client so an immediate
+			// follow-up request on a new connection observes the parked stream
+			// regardless of response body size.
 			p.putIdleConn(poolKey, outbound, time.Now())
+			tail.finish()
 			return
+		}
+		if copyErr != nil && !tail.wroteHeader {
+			p.discardOutbound(outbound)
+			rejectHTTP(w, request, "I2P destination unavailable", http.StatusBadGateway)
+			return
+		}
+		if copyErr == nil {
+			tail.finish()
+		} else {
+			flushHTTPResponse(w)
 		}
 		p.discardOutbound(outbound)
 		return
@@ -846,6 +862,60 @@ func (p *HTTPProxy) capOutboundCloseDeadline(outbound net.Conn) {
 	_ = outbound.SetWriteDeadline(time.Now().Add(min(p.config.ReadTimeout, maxHTTPCloseTeardownTimeout)))
 }
 
+type deferredTailResponseWriter struct {
+	w           http.ResponseWriter
+	response    *http.Response
+	wroteHeader bool
+	hasLast     bool
+	last        [1]byte
+}
+
+func (d *deferredTailResponseWriter) writeHeader() {
+	if d.wroteHeader {
+		return
+	}
+	d.wroteHeader = true
+	removeHopByHopHeaders(d.response.Header)
+	dst := d.w.Header()
+	for name, values := range d.response.Header {
+		dst[name] = values
+	}
+	dst.Set("Connection", "close")
+	d.w.WriteHeader(d.response.StatusCode)
+}
+
+func (d *deferredTailResponseWriter) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if d.hasLast {
+		d.writeHeader()
+		if _, err := d.w.Write(d.last[:]); err != nil {
+			d.hasLast = false
+			return 0, err
+		}
+	}
+	if len(p) > 1 {
+		d.writeHeader()
+		if n, err := d.w.Write(p[:len(p)-1]); err != nil {
+			d.hasLast = false
+			return n, err
+		}
+	}
+	d.last[0] = p[len(p)-1]
+	d.hasLast = true
+	return len(p), nil
+}
+
+func (d *deferredTailResponseWriter) finish() {
+	d.writeHeader()
+	if d.hasLast {
+		d.hasLast = false
+		_, _ = d.w.Write(d.last[:])
+	}
+	flushHTTPResponse(d.w)
+}
+
 func writeHTTPResponse(w http.ResponseWriter, response *http.Response) error {
 	removeHopByHopHeaders(response.Header)
 	dst := w.Header()
@@ -855,10 +925,14 @@ func writeHTTPResponse(w http.ResponseWriter, response *http.Response) error {
 	dst.Set("Connection", "close")
 	w.WriteHeader(response.StatusCode)
 	_, copyErr := io.Copy(w, response.Body)
+	flushHTTPResponse(w)
+	return copyErr
+}
+
+func flushHTTPResponse(w http.ResponseWriter) {
 	if flusher, ok := w.(http.Flusher); ok {
 		flusher.Flush()
 	}
-	return copyErr
 }
 
 func (p *HTTPProxy) dialOutproxy(parent context.Context) (net.Conn, error) {
