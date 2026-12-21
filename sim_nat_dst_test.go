@@ -189,7 +189,7 @@ func newSimNATLab(tb testing.TB, seed uint64, defaultLink simnet.LinkConfig) *si
 	var identitySeed [32]byte
 	binary.LittleEndian.PutUint64(identitySeed[:8], seed)
 	foundation.SetDeterministicRandomSource(rand.NewChaCha8(identitySeed))
-	restoreEntropy := simnet.PinSessionEntropy(seed)
+	restoreEntropy := simnet.PinSessionEntropyTest(tb, seed)
 	tunnelSeed := foundation.Hash(sha256.Sum256(append(identitySeed[:], "nat-tunnel"...)))
 	explorerSeed := foundation.Hash(sha256.Sum256(append(identitySeed[:], "nat-explorer"...)))
 	muxSeed := foundation.Hash(sha256.Sum256(append(identitySeed[:], "nat-mux"...)))

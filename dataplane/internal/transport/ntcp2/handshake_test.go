@@ -4,10 +4,13 @@ import (
 	"bytes"
 	"crypto/ecdh"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"net"
 	"testing"
+
+	dataplanenoise "gosuda.org/ivnp/dataplane/internal/transport/noise"
 )
 
 func TestSessionRequestRoundTrip(t *testing.T) {
@@ -368,4 +371,202 @@ func TestReadSessionRequestAndCreatedValidatePaddingBeforeReading(t *testing.T) 
 	if _, err := alice2.ReadSessionCreated(bytes.NewReader(badCreatedHdr[:]), remoteHash); !errors.Is(err, ErrHandshake) {
 		t.Fatalf("ReadSessionCreated(oversize padding, header-only) = %v, want ErrHandshake", err)
 	}
+}
+
+func assertNTCP2PaddingHandshake(t *testing.T, msg1PadLen, msg2PadLen int) {
+	t.Helper()
+	curve := ecdh.X25519()
+	bobStatic, err := curve.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	aliceStatic, err := curve.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	remoteHash := bytes.Repeat([]byte{0x41}, 32)
+	remoteIV := bytes.Repeat([]byte{0x42}, 16)
+
+	alice, err := NewInitiator(bobStatic.PublicKey().Bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer alice.ReleaseSensitive()
+
+	var msg1Pad []byte
+	if msg1PadLen > 0 {
+		msg1Pad = bytes.Repeat([]byte{0xaa}, msg1PadLen)
+	}
+	reqOpts := SessionRequestOptions{
+		NetworkID:           2,
+		Version:             2,
+		PaddingLength:       uint16(msg1PadLen),
+		Message3Part2Length: 32,
+		Timestamp:           1_700_000_000,
+	}
+	reqPacket, err := alice.BuildSessionRequest(make([]byte, SessionRequestCiphertextLen+msg1PadLen), remoteHash, remoteIV, msg1Pad, reqOpts, false)
+	if err != nil {
+		t.Fatalf("BuildSessionRequest: %v", err)
+	}
+
+	// Independent Noise XK transcript check matching i2pd and Java I2P:
+	// MixHash(padding) is invoked only when PaddingLength > 0.
+	ref := dataplanenoise.Initialize(HandshakeProtocol)
+	defer ref.ReleaseSensitive()
+	ref.MixHash(nil)
+	ref.MixHash(bobStatic.PublicKey().Bytes())
+	ref.MixHash(alice.ephemeral.PublicKey().Bytes())
+	es, err := alice.ephemeral.ECDH(bobStatic.PublicKey())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ref.MixKey(es); err != nil {
+		t.Fatal(err)
+	}
+	var reqOptsRaw [16]byte
+	reqOpts.marshalTo(reqOptsRaw[:])
+	if _, err := ref.EncryptAndHash(make([]byte, 32), reqOptsRaw[:]); err != nil {
+		t.Fatal(err)
+	}
+	postMsg1AEADHash := ref.Hash()
+	if msg1PadLen > 0 {
+		ref.MixHash(msg1Pad)
+	}
+	wantMsg1Hash := ref.Hash()
+
+	if alice.state.Hash() != wantMsg1Hash {
+		t.Fatalf("alice msg1 hash = %x, want %x", alice.state.Hash(), wantMsg1Hash)
+	}
+	if msg1PadLen == 0 {
+		wrongEmptyMix := sha256.Sum256(postMsg1AEADHash[:])
+		if alice.state.Hash() == wrongEmptyMix {
+			t.Fatal("alice msg1 hash called MixHash on 0-byte padding")
+		}
+	}
+
+	// Exercise both ParseSessionRequest and ReadSessionRequest.
+	bobParsed, gotReqOpts, err := ParseSessionRequest(reqPacket, bobStatic.Bytes(), remoteHash, remoteIV, 2, false)
+	if err != nil || gotReqOpts != reqOpts {
+		t.Fatalf("ParseSessionRequest = %#v, %v", gotReqOpts, err)
+	}
+	defer bobParsed.ReleaseSensitive()
+	if bobParsed.state.Hash() != wantMsg1Hash {
+		t.Fatalf("bob ParseSessionRequest hash = %x, want %x", bobParsed.state.Hash(), wantMsg1Hash)
+	}
+
+	bob, gotReadOpts, err := ReadSessionRequest(bytes.NewReader(reqPacket), bobStatic.Bytes(), remoteHash, remoteIV, 2, false)
+	if err != nil || gotReadOpts != reqOpts {
+		t.Fatalf("ReadSessionRequest = %#v, %v", gotReadOpts, err)
+	}
+	defer bob.ReleaseSensitive()
+	if bob.state.Hash() != wantMsg1Hash {
+		t.Fatalf("bob ReadSessionRequest hash = %x, want %x", bob.state.Hash(), wantMsg1Hash)
+	}
+
+	var msg2Pad []byte
+	if msg2PadLen > 0 {
+		msg2Pad = bytes.Repeat([]byte{0xbb}, msg2PadLen)
+	}
+	createdOpts := SessionCreatedOptions{
+		PaddingLength: uint16(msg2PadLen),
+		Timestamp:     1_700_000_001,
+	}
+	createdPacket, err := bob.BuildSessionCreated(make([]byte, SessionRequestCiphertextLen+msg2PadLen), remoteHash, msg2Pad, createdOpts)
+	if err != nil {
+		t.Fatalf("BuildSessionCreated: %v", err)
+	}
+
+	ref.MixHash(bob.ephemeral.PublicKey().Bytes())
+	ee, err := bob.ephemeral.ECDH(alice.ephemeral.PublicKey())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ref.MixKey(ee); err != nil {
+		t.Fatal(err)
+	}
+	var createdOptsRaw [16]byte
+	createdOpts.marshalTo(createdOptsRaw[:])
+	if _, err := ref.EncryptAndHash(make([]byte, 32), createdOptsRaw[:]); err != nil {
+		t.Fatal(err)
+	}
+	postMsg2AEADHash := ref.Hash()
+	if msg2PadLen > 0 {
+		ref.MixHash(msg2Pad)
+	}
+	wantMsg2Hash := ref.Hash()
+
+	if bob.state.Hash() != wantMsg2Hash {
+		t.Fatalf("bob msg2 hash = %x, want %x", bob.state.Hash(), wantMsg2Hash)
+	}
+	if msg2PadLen == 0 {
+		wrongEmptyMix := sha256.Sum256(postMsg2AEADHash[:])
+		if bob.state.Hash() == wrongEmptyMix {
+			t.Fatal("bob msg2 hash called MixHash on 0-byte padding")
+		}
+	}
+
+	gotCreatedOpts, err := alice.ReadSessionCreated(bytes.NewReader(createdPacket), remoteHash)
+	if err != nil || gotCreatedOpts != createdOpts {
+		t.Fatalf("ReadSessionCreated = %#v, %v", gotCreatedOpts, err)
+	}
+	if alice.state.Hash() != wantMsg2Hash {
+		t.Fatalf("alice msg2 hash = %x, want %x", alice.state.Hash(), wantMsg2Hash)
+	}
+
+	confirmedPayload := bytes.Repeat([]byte{0xcc}, 16)
+	confirmedPacket, err := alice.BuildSessionConfirmed(make([]byte, 64+len(confirmedPayload)), aliceStatic.Bytes(), confirmedPayload)
+	if err != nil {
+		t.Fatalf("BuildSessionConfirmed: %v", err)
+	}
+	peerStatic, peerPayload, err := bob.ParseSessionConfirmed(confirmedPacket)
+	if err != nil {
+		t.Fatalf("ParseSessionConfirmed: %v", err)
+	}
+	if !bytes.Equal(peerStatic, aliceStatic.PublicKey().Bytes()) || !bytes.Equal(peerPayload, confirmedPayload) {
+		t.Fatalf("SessionConfirmed mismatch")
+	}
+
+	left, right := net.Pipe()
+	aliceData, err := alice.NewDataSession(left)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bobData, err := bob.NewDataSession(right)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = aliceData.Close()
+		_ = bobData.Close()
+	}()
+
+	gotFrame := make(chan []byte, 1)
+	readErr := make(chan error, 1)
+	go func() {
+		plain, err := bobData.Read(make([]byte, 32))
+		if err != nil {
+			readErr <- err
+			return
+		}
+		gotFrame <- append([]byte(nil), plain...)
+	}()
+	wantFrame := []byte("zero-pad-ok")
+	if err := aliceData.Write(wantFrame); err != nil {
+		t.Fatalf("aliceData.Write: %v", err)
+	}
+	select {
+	case got := <-gotFrame:
+		if !bytes.Equal(got, wantFrame) {
+			t.Fatalf("data frame = %q, want %q", got, wantFrame)
+		}
+	case err := <-readErr:
+		t.Fatalf("bobData.Read: %v", err)
+	}
+}
+
+func TestNTCP2ZeroPaddingSkipsMixHash(t *testing.T) {
+	t.Run("m1_0_m2_0", func(t *testing.T) { assertNTCP2PaddingHandshake(t, 0, 0) })
+	t.Run("m1_0_m2_16", func(t *testing.T) { assertNTCP2PaddingHandshake(t, 0, 16) })
+	t.Run("m1_16_m2_0", func(t *testing.T) { assertNTCP2PaddingHandshake(t, 16, 0) })
+	t.Run("m1_16_m2_12", func(t *testing.T) { assertNTCP2PaddingHandshake(t, 16, 12) })
 }

@@ -131,7 +131,7 @@ Stock Go `sync.Mutex` and `sync.RWMutex` contention waits are not marked as dura
 
 1. **Process & Entropy Pinning (`sim_main_test.go`, `sim_harness_test.go`)**:
    - `TestMain` verifies `GODEBUG=asyncpreemptoff=1,cryptocustomrand=1` and pins `runtime.GOMAXPROCS(1)` so runnable goroutines execute in deterministic runqueue order.
-   - `simnet.PinSessionEntropy(seed)` replaces `crypto/rand.Reader` with a deterministic `ChaCha8` stream, while `foundation.SetDeterministicRandomSource` and `dataplane.SetDeterministicSeeds` seed router identities, tunnel build records, and streaming ISSNs.
+   - `simnet.PinSessionEntropyTest(tb, seed)` pins both `crypto/rand.Reader` and Go's internal cryptographic DRBG (including `crypto/mlkem`) via `testing/cryptotest.SetGlobalRandom` (with `simnet.PinSessionEntropy(seed)` as fallback for `TestMain` callers), while `foundation.SetDeterministicRandomSource` and `dataplane.SetDeterministicSeeds` seed router identities, tunnel build records, and streaming ISSNs.
 2. **Min-Heap Link Scheduler (`internal/simnet/network.go`)**:
    - `simnet.Network` implements in-memory `net.Listener`, `net.Conn`, and `net.PacketConn` endpoints (`ListenStream`, `DialStreamContext`, `ListenPacket`).
    - Every TCP segment and UDP datagram is scheduled on a deterministic min-heap ordered by `(dueTime, seq)`, supporting per-link latency, jitter, uniform drop rates, Gilbert-Elliott 2-state Markov burst loss (`BurstLossConfig`), packet duplication, byte corruption, asymmetric blackholes, and abrupt router crashes.

@@ -159,8 +159,10 @@ func buildDeterministicSessionCreated(t testing.TB, r *Responder, dst, remoteHas
 		t.Fatalf("encrypt msg2 options: %v", err)
 	}
 	copy(dst[64:total], padding)
-	if err := r.state.MixHash(padding); err != nil {
-		t.Fatalf("MixHash(msg2 padding): %v", err)
+	if len(padding) > 0 {
+		if err := r.state.MixHash(padding); err != nil {
+			t.Fatalf("MixHash(msg2 padding): %v", err)
+		}
 	}
 	r.ephemeral = ephemeral
 	return dst[:total]

@@ -1,15 +1,19 @@
 package tunnel
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"math"
 	"runtime"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"gosuda.org/ivnp/foundation"
+	"gosuda.org/ivnp/internal/packet"
 	"gosuda.org/ivnp/observability"
 )
 
@@ -41,16 +45,24 @@ func TestTransitRateLimiterLockFreeEdgeCases(t *testing.T) {
 
 var errSyntheticTransitSendFailure = errors.New("synthetic transit send failure")
 
+type recordedTransitSend struct {
+	peer foundation.Hash
+	msg  foundation.I2NPMessage
+}
+
 type asyncTestSender struct {
 	sent      atomic.Int32
 	sentCh    chan struct{}
+	recordMu  sync.Mutex
+	records   []recordedTransitSend
+	recordCh  chan recordedTransitSend
 	blockPeer foundation.Hash
 	blockCh   chan struct{}
 	failPeer  foundation.Hash
 	failCh    chan struct{}
 }
 
-func (s *asyncTestSender) Send(ctx context.Context, peer foundation.Hash, _ foundation.I2NPMessage) error {
+func (s *asyncTestSender) Send(ctx context.Context, peer foundation.Hash, msg foundation.I2NPMessage) error {
 	if peer == s.failPeer {
 		if s.failCh != nil {
 			select {
@@ -65,6 +77,22 @@ func (s *asyncTestSender) Send(ctx context.Context, peer foundation.Hash, _ foun
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-s.blockCh:
+		}
+	}
+	if s.recordCh != nil {
+		rec := recordedTransitSend{
+			peer: peer,
+			msg: foundation.I2NPMessage{
+				Header:  msg.Header,
+				Payload: append([]byte(nil), msg.Payload...),
+			},
+		}
+		s.recordMu.Lock()
+		s.records = append(s.records, rec)
+		s.recordMu.Unlock()
+		select {
+		case s.recordCh <- rec:
+		default:
 		}
 	}
 	s.sent.Add(1)
@@ -302,6 +330,413 @@ func TestTransitShardIndexDecorrelatesLowBitsAcrossSalts(t *testing.T) {
 			if workers <= 4 && !sameSeen {
 				t.Fatalf("workers=%d variant=%d never shared a shard across 64 salts (deterministic flip)", workers, vi)
 			}
+		}
+	}
+}
+
+func TestRuntimeAsyncTransitParticipatingIBGWAndOBEP(t *testing.T) {
+	goodPeer := foundation.Hash{0x11}
+	slowPeer := foundation.Hash{0x22}
+	sender := &asyncTestSender{
+		recordCh:  make(chan recordedTransitSend, 16),
+		blockPeer: slowPeer,
+		blockCh:   make(chan struct{}),
+	}
+	metrics := observability.NewRegistry()
+	rt := NewRuntime(RuntimeConfig{
+		Sender:              sender,
+		Metrics:             metrics,
+		AsyncTransitWorkers: 2,
+		Now:                 func() uint64 { return 1_000_000 },
+	})
+	defer func() {
+		close(sender.blockCh)
+		_ = rt.Close()
+	}()
+
+	// Register participating IBGWs (goodPeer + slowPeer).
+	encGood, err := NewLayerEncryptor(bytes.Repeat([]byte{1}, 32), bytes.Repeat([]byte{2}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rt.RegisterOutbound(OutboundCircuit{
+		ID:            501,
+		FirstHop:      goodPeer,
+		NextTunnelID:  601,
+		Transforms:    []LayerCipher{encGood},
+		Participating: true,
+		ExpiresAt:     2_000_000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	encSlow, err := NewLayerEncryptor(bytes.Repeat([]byte{3}, 32), bytes.Repeat([]byte{4}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rt.RegisterOutbound(OutboundCircuit{
+		ID:            502,
+		FirstHop:      slowPeer,
+		NextTunnelID:  602,
+		Transforms:    []LayerCipher{encSlow},
+		Participating: true,
+		ExpiresAt:     2_000_000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Register participating OBEP (identity transform for test framing).
+	if _, err := rt.RegisterInbound(InboundCircuit{
+		ID:            503,
+		Endpoint:      NewEndpoint(16, 45_000),
+		Participating: true,
+		ExpiresAt:     2_000_000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	embedded := foundation.I2NPMessage{
+		Header: foundation.I2NPHeader{
+			Type:       foundation.I2NPData,
+			ID:         0x01020304,
+			Expiration: 1_900_000,
+		},
+		Payload: []byte("obep-router-payload"),
+	}
+	embeddedRaw := make([]byte, embedded.EncodedLen())
+	if _, err := embedded.MarshalTo(embeddedRaw); err != nil {
+		t.Fatal(err)
+	}
+
+	buildOBEPCell := func(blk Block) foundation.I2NPMessage {
+		gw := NewGateway(nil)
+		buf, ok := packet.Acquire(0, foundation.I2NPTunnelDataMessageLen)
+		if !ok {
+			t.Fatal("packet.Acquire failed")
+		}
+		defer buf.Release()
+		n, err := gw.Fragment(503, blk, []*packet.Buffer{buf})
+		if err != nil || n != 1 {
+			t.Fatalf("Fragment = %d, %v", n, err)
+		}
+		cell, ok := buf.Payload()
+		if !ok {
+			t.Fatal("buf.Payload failed")
+		}
+		return foundation.I2NPMessage{
+			Header:  foundation.I2NPHeader{Type: foundation.I2NPTunnelData, ID: 9, Expiration: 2_000_000},
+			Payload: append([]byte(nil), cell...),
+		}
+	}
+
+	// 1. Stalled downstream peer on participating IBGW & OBEP must NOT block ingress caller.
+	start := time.Now()
+	if err := rt.HandleGatewayContext(t.Context(), 502, embedded); err != nil {
+		t.Fatalf("HandleGatewayContext(slowPeer): %v", err)
+	}
+	if err := rt.HandleContext(t.Context(), buildOBEPCell(Block{
+		Delivery: DeliveryRouter,
+		Gateway:  slowPeer,
+		Last:     true,
+		Data:     embeddedRaw,
+	})); err != nil {
+		t.Fatalf("HandleContext(slowPeer OBEP DeliveryRouter): %v", err)
+	}
+	if err := rt.HandleContext(t.Context(), buildOBEPCell(Block{
+		Delivery: DeliveryTunnel,
+		Gateway:  slowPeer,
+		TunnelID: 777,
+		Last:     true,
+		Data:     embeddedRaw,
+	})); err != nil {
+		t.Fatalf("HandleContext(slowPeer OBEP DeliveryTunnel): %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 200*time.Millisecond {
+		t.Fatalf("participating IBGW/OBEP toward stalled peer blocked ingress for %v", elapsed)
+	}
+
+	// 2. Participating IBGW + OBEP DeliveryRouter + OBEP DeliveryTunnel toward goodPeer deliver asynchronously.
+	if err := rt.HandleGatewayContext(t.Context(), 501, embedded); err != nil {
+		t.Fatalf("HandleGatewayContext(goodPeer): %v", err)
+	}
+	if err := rt.HandleContext(t.Context(), buildOBEPCell(Block{
+		Delivery: DeliveryRouter,
+		Gateway:  goodPeer,
+		Last:     true,
+		Data:     embeddedRaw,
+	})); err != nil {
+		t.Fatalf("HandleContext(goodPeer OBEP DeliveryRouter): %v", err)
+	}
+	if err := rt.HandleContext(t.Context(), buildOBEPCell(Block{
+		Delivery: DeliveryTunnel,
+		Gateway:  goodPeer,
+		TunnelID: 888,
+		Last:     true,
+		Data:     embeddedRaw,
+	})); err != nil {
+		t.Fatalf("HandleContext(goodPeer OBEP DeliveryTunnel): %v", err)
+	}
+
+	var sawTunnelData, sawDeliveryRouter, sawDeliveryTunnel bool
+	deadline := time.NewTimer(2 * time.Second)
+	defer deadline.Stop()
+	for range 3 {
+		select {
+		case rec := <-sender.recordCh:
+			if rec.peer != goodPeer {
+				t.Fatalf("unexpected peer %x", rec.peer)
+			}
+			switch rec.msg.Header.Type {
+			case foundation.I2NPTunnelData:
+				if len(rec.msg.Payload) != foundation.I2NPTunnelDataMessageLen || binary.BigEndian.Uint32(rec.msg.Payload[:4]) != 601 {
+					t.Fatalf("unexpected IBGW TunnelData payload len=%d tid=%d", len(rec.msg.Payload), binary.BigEndian.Uint32(rec.msg.Payload[:4]))
+				}
+				sawTunnelData = true
+			case foundation.I2NPData:
+				if rec.msg.Header != embedded.Header || !bytes.Equal(rec.msg.Payload, embedded.Payload) {
+					t.Fatalf("OBEP DeliveryRouter altered message: got %#v want %#v", rec.msg, embedded)
+				}
+				sawDeliveryRouter = true
+			case foundation.I2NPTunnelGateway:
+				if len(rec.msg.Payload) < 6 || binary.BigEndian.Uint32(rec.msg.Payload[:4]) != 888 {
+					t.Fatalf("unexpected OBEP DeliveryTunnel gateway header: %x", rec.msg.Payload)
+				}
+				innerLen := int(binary.BigEndian.Uint16(rec.msg.Payload[4:6]))
+				if !bytes.Equal(rec.msg.Payload[6:6+innerLen], embeddedRaw) {
+					t.Fatalf("OBEP DeliveryTunnel inner frame mismatch")
+				}
+				sawDeliveryTunnel = true
+			default:
+				t.Fatalf("unexpected forwarded I2NP type %d", rec.msg.Header.Type)
+			}
+		case <-deadline.C:
+			t.Fatalf("timed out waiting for async IBGW/OBEP forwards (td=%t dr=%t dt=%t)", sawTunnelData, sawDeliveryRouter, sawDeliveryTunnel)
+		}
+	}
+	if !sawTunnelData || !sawDeliveryRouter || !sawDeliveryTunnel {
+		t.Fatalf("missing async transit deliveries: td=%t dr=%t dt=%t", sawTunnelData, sawDeliveryRouter, sawDeliveryTunnel)
+	}
+	for metrics.Snapshot().Tunnel.ParticipatingForwarded < 3 {
+		select {
+		case <-deadline.C:
+			t.Fatalf("ParticipatingForwarded = %d, want 3", metrics.Snapshot().Tunnel.ParticipatingForwarded)
+		default:
+			runtime.Gosched()
+		}
+	}
+}
+
+func TestRuntimeAsyncTransitBatchAtomicityOBEPQuotaAndSendBlock(t *testing.T) {
+	targetPeer := foundation.Hash{0x44}
+	blockCh := make(chan struct{})
+	sender := &asyncTestSender{
+		recordCh:  make(chan recordedTransitSend, 128),
+		blockPeer: targetPeer,
+		blockCh:   blockCh,
+	}
+	metrics := observability.NewRegistry()
+	rt := NewRuntime(RuntimeConfig{
+		Sender:              sender,
+		Metrics:             metrics,
+		AsyncTransitWorkers: 1,
+		Now:                 func() uint64 { return 1_000_000 },
+	})
+	closedBlock := false
+	unblock := func() {
+		if !closedBlock {
+			closedBlock = true
+			close(blockCh)
+		}
+	}
+	defer func() {
+		unblock()
+		_ = rt.Close()
+	}()
+
+	enc, err := NewLayerEncryptor(bytes.Repeat([]byte{5}, 32), bytes.Repeat([]byte{6}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rt.RegisterOutbound(OutboundCircuit{
+		ID:            701,
+		FirstHop:      targetPeer,
+		NextTunnelID:  801,
+		Transforms:    []LayerCipher{enc},
+		Participating: true,
+		ExpiresAt:     2_000_000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	encMid, err := NewLayerEncryptor(bytes.Repeat([]byte{7}, 32), bytes.Repeat([]byte{8}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rt.RegisterInbound(InboundCircuit{
+		ID:            702,
+		Transforms:    []LayerCipher{encMid},
+		Forward:       &Forward{Peer: targetPeer, TunnelID: 802},
+		Participating: true,
+		ExpiresAt:     2_000_000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rt.RegisterInbound(InboundCircuit{
+		ID:            703,
+		Endpoint:      NewEndpoint(16, 45_000),
+		Participating: true,
+		ExpiresAt:     2_000_000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Direct SendBlock on a participating outbound circuit must NOT leak errTransitDeferred.
+	smallMsg := foundation.I2NPMessage{
+		Header:  foundation.I2NPHeader{Type: foundation.I2NPData, ID: 1, Expiration: 2_000_000},
+		Payload: []byte("hello"),
+	}
+	smallRaw := make([]byte, smallMsg.EncodedLen())
+	if _, err := smallMsg.MarshalTo(smallRaw); err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.SendBlock(t.Context(), 701, Block{Delivery: DeliveryLocal, Last: true, Data: smallRaw}); err != nil {
+		t.Fatalf("SendBlock(participating async) = %v, want nil", err)
+	}
+
+	// Wait until worker has pulled that first job and is blocked in sender.Send.
+	shard := rt.transitShards[0]
+	waitTimer := time.NewTimer(time.Second)
+	defer waitTimer.Stop()
+	for {
+		shard.mu.Lock()
+		queued := shard.peerQueued[targetPeer]
+		shard.mu.Unlock()
+		if queued == 0 {
+			break
+		}
+		select {
+		case <-waitTimer.C:
+			t.Fatal("worker did not dequeue initial blocking job")
+		default:
+			runtime.Gosched()
+		}
+	}
+
+	// 2. OBEP saturation must hit asyncTransitOBEPMaxPeerQueued without starving build-authenticated transit.
+	buildOBEP := func(id uint32) foundation.I2NPMessage {
+		msg := foundation.I2NPMessage{
+			Header:  foundation.I2NPHeader{Type: foundation.I2NPData, ID: id, Expiration: 2_000_000},
+			Payload: []byte("obep-probe"),
+		}
+		raw := make([]byte, msg.EncodedLen())
+		if _, err := msg.MarshalTo(raw); err != nil {
+			t.Fatal(err)
+		}
+		gw := NewGateway(nil)
+		buf, ok := packet.Acquire(0, foundation.I2NPTunnelDataMessageLen)
+		if !ok {
+			t.Fatal("packet.Acquire failed")
+		}
+		defer buf.Release()
+		if _, err := gw.Fragment(703, Block{Delivery: DeliveryRouter, Gateway: targetPeer, Last: true, Data: raw}, []*packet.Buffer{buf}); err != nil {
+			t.Fatal(err)
+		}
+		cell, _ := buf.Payload()
+		return foundation.I2NPMessage{
+			Header:  foundation.I2NPHeader{Type: foundation.I2NPTunnelData, ID: id, Expiration: 2_000_000},
+			Payload: append([]byte(nil), cell...),
+		}
+	}
+	for i := range asyncTransitOBEPMaxPeerQueued + 5 {
+		if err := rt.HandleContext(t.Context(), buildOBEP(uint32(100+i))); err != nil {
+			t.Fatalf("HandleContext(OBEP %d): %v", i, err)
+		}
+	}
+	shard.mu.Lock()
+	obepQueued := shard.obepPeerQueued[targetPeer]
+	peerQueued := shard.peerQueued[targetPeer]
+	shard.mu.Unlock()
+	if obepQueued != asyncTransitOBEPMaxPeerQueued {
+		t.Fatalf("obepPeerQueued = %d, want %d", obepQueued, asyncTransitOBEPMaxPeerQueued)
+	}
+	if peerQueued != asyncTransitOBEPMaxPeerQueued {
+		t.Fatalf("peerQueued = %d, want %d", peerQueued, asyncTransitOBEPMaxPeerQueued)
+	}
+
+	// Intermediate hop targeting the SAME peer must still succeed despite OBEP hitting its sub-cap.
+	midCell := make([]byte, foundation.I2NPTunnelDataMessageLen)
+	binary.BigEndian.PutUint32(midCell[:4], 702)
+	if err := rt.HandleContext(t.Context(), foundation.I2NPMessage{
+		Header:  foundation.I2NPHeader{Type: foundation.I2NPTunnelData, ID: 999, Expiration: 2_000_000},
+		Payload: midCell,
+	}); err != nil {
+		t.Fatalf("intermediate hop blocked by OBEP sub-cap: %v", err)
+	}
+	shard.mu.Lock()
+	afterMidQueued := shard.peerQueued[targetPeer]
+	shard.mu.Unlock()
+	if afterMidQueued != asyncTransitOBEPMaxPeerQueued+1 {
+		t.Fatalf("peerQueued after intermediate hop = %d, want %d", afterMidQueued, asyncTransitOBEPMaxPeerQueued+1)
+	}
+
+	// 3. Atomic batch rejection: a 50-fragment IBGW message cannot fit in remaining 39 slots ->
+	//    MUST enqueue 0 orphan fragments (peerQueued stays unchanged).
+	largeMsg := foundation.I2NPMessage{
+		Header:  foundation.I2NPHeader{Type: foundation.I2NPData, ID: 500, Expiration: 2_000_000},
+		Payload: bytes.Repeat([]byte{0x5a}, 50_000),
+	}
+	if err := rt.HandleGatewayContext(t.Context(), 701, largeMsg); err != nil {
+		t.Fatalf("HandleGatewayContext(atomic reject): %v", err)
+	}
+	shard.mu.Lock()
+	afterRejectQueued := shard.peerQueued[targetPeer]
+	shard.mu.Unlock()
+	if afterRejectQueued != afterMidQueued {
+		t.Fatalf("partial-batch orphan fragments committed: peerQueued=%d, want unchanged %d", afterRejectQueued, afterMidQueued)
+	}
+
+	// 4. Unblock and drain, then verify a max-size 63-fragment participating IBGW message succeeds atomically.
+	unblock()
+	drainTimer := time.NewTimer(2 * time.Second)
+	defer drainTimer.Stop()
+	for {
+		shard.mu.Lock()
+		q := shard.peerQueued[targetPeer]
+		shard.mu.Unlock()
+		if q == 0 && len(shard.jobs) == 0 {
+			break
+		}
+		select {
+		case <-drainTimer.C:
+			t.Fatal("timed out draining async transit shard")
+		default:
+			runtime.Gosched()
+		}
+	}
+	// Reset stall cooldown if initial blocked send timed out before unblock.
+	shard.mu.Lock()
+	delete(shard.stalledUntil, targetPeer)
+	delete(shard.stallCount, targetPeer)
+	shard.mu.Unlock()
+
+	beforeSent := sender.sent.Load()
+	maxMsg := foundation.I2NPMessage{
+		Header:  foundation.I2NPHeader{Type: foundation.I2NPData, ID: 600, Expiration: 2_000_000},
+		Payload: bytes.Repeat([]byte{0x7c}, foundation.I2NPI2PDMaxPayload-32),
+	}
+	if err := rt.HandleGatewayContext(t.Context(), 701, maxMsg); err != nil {
+		t.Fatalf("HandleGatewayContext(max-size 63-fragment): %v", err)
+	}
+	wantFragments := int32(max(1, (maxMsg.EncodedLen()+maxBlockBytes-1)/maxBlockBytes))
+	if wantFragments < 60 {
+		t.Fatalf("expected >= 60 fragments for max-size message, got %d", wantFragments)
+	}
+	maxTimer := time.NewTimer(2 * time.Second)
+	defer maxTimer.Stop()
+	for sender.sent.Load()-beforeSent < wantFragments {
+		select {
+		case <-maxTimer.C:
+			t.Fatalf("max-size participating IBGW delivered %d/%d fragments", sender.sent.Load()-beforeSent, wantFragments)
+		default:
+			runtime.Gosched()
 		}
 	}
 }

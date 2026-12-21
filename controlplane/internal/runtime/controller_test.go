@@ -14,6 +14,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1632,19 +1633,34 @@ func TestDaemonNewProductionGraphPublicAndEncryptedDestinations(t *testing.T) {
 	if _, err := encryptedDaemon.publication.Maintain(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	network.mu.RLock()
-	stores := append([]foundation.I2NPDatabaseStoreMessage(nil), network.stores...)
-	network.mu.RUnlock()
 	var publicStores, encryptedStores, tokens int
-	for _, store := range stores {
-		switch store.Type {
-		case foundation.I2NPStoreLeaseSet2:
-			publicStores++
-		case foundation.I2NPStoreEncryptedLeaseSet:
-			encryptedStores++
+	storeTimer := time.NewTimer(5 * time.Second)
+	defer storeTimer.Stop()
+	for doneWaiting := false; !doneWaiting; {
+		network.mu.RLock()
+		stores := append([]foundation.I2NPDatabaseStoreMessage(nil), network.stores...)
+		network.mu.RUnlock()
+		publicStores, encryptedStores, tokens = 0, 0, 0
+		for _, store := range stores {
+			switch store.Type {
+			case foundation.I2NPStoreLeaseSet2:
+				publicStores++
+			case foundation.I2NPStoreEncryptedLeaseSet:
+				encryptedStores++
+			}
+			if store.ReplyToken != 0 {
+				tokens++
+			}
 		}
-		if store.ReplyToken != 0 {
-			tokens++
+		storesReady := publicStores > 0 && encryptedStores > 0 && tokens >= 2
+		if storesReady {
+			break
+		}
+		select {
+		case <-storeTimer.C:
+			doneWaiting = true
+		default:
+			goruntime.Gosched()
 		}
 	}
 	if publicStores == 0 || encryptedStores == 0 || tokens < 2 || publicRuntime.publisher == encryptedRuntime.publisher {

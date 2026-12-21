@@ -3066,3 +3066,344 @@ func TestSSU2AcknowledgePNTableReverseAdvanceAndWrapSafety(t *testing.T) {
 		t.Fatal("3-dup-ACK failed to trigger fast retransmit on gap PN 13")
 	}
 }
+
+func TestSSU2RetransmitACKRecoversBackedOffRTO(t *testing.T) {
+	t.Run("latest_retransmit_acked", func(t *testing.T) {
+		session := new(ssu2TransportSession)
+		session.initReliability(ssu2MaximumNetworkMTU)
+		defer session.ReleaseSensitive()
+		t0 := time.Unix(10, 0)
+		tRetx := t0.Add(8 * time.Second)
+
+		session.sendMu.Lock()
+		session.rto = 8 * time.Second
+		session.sendWindowBytes = ssu2MaximumNetworkMTU
+		session.sendWindowRemaining = 0
+		idx := session.retainPayload([]byte("retransmitted-latest"), t0)
+		session.sentSlots[idx].windowBytes = ssu2MinimumNetworkMTU
+		session.sentSlots[idx].packetSize = ssu2MinimumNetworkMTU
+		session.sentSlots[idx].attempts = 1
+		session.sentSlots[idx].sentAtNano = ssu2MonoNano(tRetx)
+		session.recordSentPacketNumberLocked(idx, 10)
+		session.recordSentPacketNumberLocked(idx, 11)
+		session.sendMu.Unlock()
+
+		session.acknowledge([]dataplanessu2.ACKRange{{Start: 11, End: 11}}, tRetx.Add(20*time.Millisecond))
+		session.sendMu.Lock()
+		rto, rtt, win := session.rto, session.rtt, session.sendWindowBytes
+		session.sendMu.Unlock()
+		if rto != ssu2RetransmitInterval {
+			t.Fatalf("RTO after latest retransmit ACK = %s, want %s", rto, ssu2RetransmitInterval)
+		}
+		if rtt != 20*time.Millisecond {
+			t.Fatalf("RTT after latest retransmit ACK = %s, want 20ms", rtt)
+		}
+		if win != ssu2MaximumNetworkMTU {
+			t.Fatalf("window grew on retransmitted ACK: %d, want %d", win, ssu2MaximumNetworkMTU)
+		}
+	})
+
+	t.Run("spurious_retransmit_original_acked", func(t *testing.T) {
+		session := new(ssu2TransportSession)
+		session.initReliability(ssu2MaximumNetworkMTU)
+		defer session.ReleaseSensitive()
+		t0 := time.Unix(20, 0)
+		tRetx := t0.Add(time.Second)
+
+		session.sendMu.Lock()
+		session.rtt = 20 * time.Millisecond
+		session.rttDeviation = 10 * time.Millisecond
+		session.rto = 2 * time.Second
+		idx := session.retainPayload([]byte("spurious-retransmit"), t0)
+		session.sentSlots[idx].windowBytes = ssu2MinimumNetworkMTU
+		session.sentSlots[idx].packetSize = ssu2MinimumNetworkMTU
+		session.sentSlots[idx].attempts = 1
+		session.sentSlots[idx].sentAtNano = ssu2MonoNano(tRetx)
+		session.recordSentPacketNumberLocked(idx, 20)
+		session.recordSentPacketNumberLocked(idx, 21)
+		session.sendMu.Unlock()
+
+		// Original PN 20 arrives after a genuine 3s RTT jump; PN 21 is not ACKed.
+		session.acknowledge([]dataplanessu2.ACKRange{{Start: 20, End: 20}}, t0.Add(3*time.Second))
+		session.sendMu.Lock()
+		rto, rtt := session.rto, session.rtt
+		session.sendMu.Unlock()
+		if rto <= ssu2RetransmitInterval {
+			t.Fatalf("RTO after spurious retransmit with 3s RTT = %s, want > %s", rto, ssu2RetransmitInterval)
+		}
+		if rtt <= 20*time.Millisecond {
+			t.Fatalf("RTT did not adapt upward on spurious retransmit ACK: %s", rtt)
+		}
+	})
+
+	t.Run("middle_retransmit_acked_halves_backoff", func(t *testing.T) {
+		session := new(ssu2TransportSession)
+		session.initReliability(ssu2MaximumNetworkMTU)
+		defer session.ReleaseSensitive()
+		t0 := time.Unix(30, 0)
+
+		session.sendMu.Lock()
+		session.rtt = 20 * time.Millisecond
+		session.rttDeviation = 10 * time.Millisecond
+		session.rto = 8 * time.Second
+		idx := session.retainPayload([]byte("middle-retransmit"), t0)
+		session.sentSlots[idx].windowBytes = ssu2MinimumNetworkMTU
+		session.sentSlots[idx].packetSize = ssu2MinimumNetworkMTU
+		session.sentSlots[idx].attempts = 2
+		session.sentSlots[idx].sentAtNano = ssu2MonoNano(t0.Add(5 * time.Second))
+		session.recordSentPacketNumberLocked(idx, 30)
+		session.recordSentPacketNumberLocked(idx, 31)
+		session.recordSentPacketNumberLocked(idx, 32)
+		session.sendMu.Unlock()
+
+		session.acknowledge([]dataplanessu2.ACKRange{{Start: 31, End: 31}}, t0.Add(6*time.Second))
+		session.sendMu.Lock()
+		rto, rtt := session.rto, session.rtt
+		session.sendMu.Unlock()
+		if rto != 4*time.Second {
+			t.Fatalf("RTO after middle retransmit ACK = %s, want 4s", rto)
+		}
+		if rtt != 20*time.Millisecond {
+			t.Fatalf("RTT mutated on middle retransmit ACK: %s, want 20ms", rtt)
+		}
+	})
+
+	t.Run("forged_future_pn_does_not_trigger_fast_retransmit", func(t *testing.T) {
+		session := new(ssu2TransportSession)
+		session.initReliability(ssu2MaximumNetworkMTU)
+		defer session.ReleaseSensitive()
+		t0 := time.Unix(40, 0)
+
+		session.sendMu.Lock()
+		idx := session.retainPayload([]byte("inflight"), t0)
+		session.sentSlots[idx].windowBytes = ssu2MinimumNetworkMTU
+		session.recordSentPacketNumberLocked(idx, 10)
+		session.sendMu.Unlock()
+
+		// Malicious peer ACKs unsent future PNs 100, 101, 102 without ACKing any live slot.
+		for _, forged := range []uint32{100, 101, 102} {
+			if fast := session.acknowledge([]dataplanessu2.ACKRange{{Start: forged, End: forged}}, t0.Add(time.Millisecond)); fast {
+				t.Fatalf("forged future PN %d triggered fast retransmit", forged)
+			}
+		}
+		session.sendMu.Lock()
+		nacks := session.sentSlots[idx].nacks
+		flags := session.sentSlots[idx].flags
+		session.sendMu.Unlock()
+		if nacks != 0 || flags&ssu2SentFlagFast != 0 {
+			t.Fatalf("forged future PNs mutated live slot: nacks=%d flags=%d", nacks, flags)
+		}
+	})
+
+	t.Run("keepalive_zero_window_recovers_rto", func(t *testing.T) {
+		session := new(ssu2TransportSession)
+		session.initReliability(ssu2MaximumNetworkMTU)
+		defer session.ReleaseSensitive()
+		t0 := time.Unix(50, 0)
+		tRetx := t0.Add(4 * time.Second)
+
+		session.sendMu.Lock()
+		session.rto = 8 * time.Second
+		idx := session.retainPayload([]byte("keepalive"), t0)
+		session.sentSlots[idx].windowBytes = 0 // non-congestion-controlled reliable packet
+		session.sentSlots[idx].attempts = 1
+		session.sentSlots[idx].sentAtNano = ssu2MonoNano(tRetx)
+		session.recordSentPacketNumberLocked(idx, 50)
+		session.recordSentPacketNumberLocked(idx, 51)
+		session.sendMu.Unlock()
+
+		session.acknowledge([]dataplanessu2.ACKRange{{Start: 51, End: 51}}, tRetx.Add(15*time.Millisecond))
+		session.sendMu.Lock()
+		rto, rtt := session.rto, session.rtt
+		session.sendMu.Unlock()
+		if rto != ssu2RetransmitInterval {
+			t.Fatalf("keepalive retransmit ACK RTO = %s, want %s", rto, ssu2RetransmitInterval)
+		}
+		if rtt != 15*time.Millisecond {
+			t.Fatalf("keepalive retransmit ACK RTT = %s, want 15ms", rtt)
+		}
+	})
+
+	t.Run("per_slot_rto_prevents_sibling_storm", func(t *testing.T) {
+		session := new(ssu2TransportSession)
+		session.initReliabilityProfile(ssu2MaximumNetworkMTU, true)
+		defer session.ReleaseSensitive()
+		t0 := time.Unix(60, 0)
+
+		session.sendMu.Lock()
+		session.rto = 2 * time.Second
+		idxA := session.retainPayload([]byte("sibling-a"), t0)
+		session.sentSlots[idxA].windowBytes = ssu2MinimumNetworkMTU
+		session.sentSlots[idxA].attempts = 1
+		session.sentSlots[idxA].sentAtNano = ssu2MonoNano(t0)
+		session.sentSlots[idxA].rtoMillis = encodeSlotRTOMillis(2 * time.Second)
+		session.recordSentPacketNumberLocked(idxA, 60)
+		session.recordSentPacketNumberLocked(idxA, 61)
+
+		idxB := session.retainPayload([]byte("sibling-b"), t0)
+		session.sentSlots[idxB].windowBytes = ssu2MinimumNetworkMTU
+		session.sentSlots[idxB].attempts = 1
+		session.sentSlots[idxB].sentAtNano = ssu2MonoNano(t0)
+		session.sentSlots[idxB].rtoMillis = encodeSlotRTOMillis(2 * time.Second)
+		session.recordSentPacketNumberLocked(idxB, 62)
+		session.recordSentPacketNumberLocked(idxB, 63)
+		session.sendMu.Unlock()
+
+		// ACKing sibling A at +100ms drops session.rto back to ~50ms, while
+		// sibling B must keep its 2s snapshot deadline instead of expiring early.
+		session.acknowledge([]dataplanessu2.ACKRange{{Start: 61, End: 61}}, t0.Add(100*time.Millisecond))
+		session.sendMu.Lock()
+		gotRTO := session.rto
+		siblingDue := slotRTO(&session.sentSlots[idxB], session.rto)
+		session.sendMu.Unlock()
+		if gotRTO >= 500*time.Millisecond {
+			t.Fatalf("dedicatedFast RTO did not recover: %s", gotRTO)
+		}
+		if siblingDue != 2*time.Second {
+			t.Fatalf("sibling slot RTO = %s, want preserved 2s snapshot", siblingDue)
+		}
+	})
+
+	t.Run("lost_ack_cumulative_samples_largest_pn_only", func(t *testing.T) {
+		session := new(ssu2TransportSession)
+		session.initReliability(ssu2MaximumNetworkMTU)
+		defer session.ReleaseSensitive()
+		t0 := time.Unix(70, 0)
+
+		session.sendMu.Lock()
+		// Old slot PN 70 whose ACK was lost 5s ago, retransmitted as PN 71.
+		idxOld := session.retainPayload([]byte("old-lost-ack"), t0)
+		session.sentSlots[idxOld].windowBytes = ssu2MinimumNetworkMTU
+		session.sentSlots[idxOld].attempts = 1
+		session.sentSlots[idxOld].sentAtNano = ssu2MonoNano(t0.Add(2 * time.Second))
+		session.recordSentPacketNumberLocked(idxOld, 70)
+		session.recordSentPacketNumberLocked(idxOld, 71)
+		// Fresh slot PN 72 sent at t0+5s.
+		idxNew := session.retainPayload([]byte("fresh-packet"), t0.Add(5*time.Second))
+		session.sentSlots[idxNew].windowBytes = ssu2MinimumNetworkMTU
+		session.sentSlots[idxNew].attempts = 0
+		session.sentSlots[idxNew].sentAtNano = ssu2MonoNano(t0.Add(5 * time.Second))
+		session.recordSentPacketNumberLocked(idxNew, 72)
+		session.sendMu.Unlock()
+
+		// Cumulative ACK arrives at t0+5.020s covering {70} and {72}: must sample
+		// ONLY largest newly acked PN 72 (20ms), NOT stale lost-ACK PN 70 (5.02s).
+		session.acknowledge([]dataplanessu2.ACKRange{
+			{Start: 72, End: 72},
+			{Start: 70, End: 70},
+		}, t0.Add(5*time.Second+20*time.Millisecond))
+		session.sendMu.Lock()
+		rtt, rto := session.rtt, session.rto
+		session.sendMu.Unlock()
+		if rtt != 20*time.Millisecond {
+			t.Fatalf("cumulative ACK RTT = %s, want 20ms (largest newly acked PN only)", rtt)
+		}
+		if rto != ssu2RetransmitInterval {
+			t.Fatalf("cumulative ACK RTO = %s, want %s", rto, ssu2RetransmitInterval)
+		}
+	})
+}
+
+func TestSSU2LossyLinkSustainsTrafficWithoutRTOStall(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		net_ := newSSU2SimNetwork(t)
+		aliceConn := newSSU2SimConn(t, net_, "alice")
+		bobConn := newSSU2SimConn(t, net_, "bob")
+		alice, aliceStatic, aliceIntro := newSSU2TestLocal(t, aliceConn.LocalAddr().String())
+		bob, bobStatic, bobIntro := newSSU2TestLocal(t, bobConn.LocalAddr().String())
+		aliceDB := newTransportTestPeers()
+		bobDB := newTransportTestPeers()
+		now := uint64(time.Now().UnixMilli())
+		if err := aliceDB.AdmitRouterInfo(bob.Snapshot(), now); err != nil {
+			t.Fatal(err)
+		}
+		if err := bobDB.AdmitRouterInfo(alice.Snapshot(), now); err != nil {
+			t.Fatal(err)
+		}
+		aliceManager := newSSU2LiveManager(t, aliceDB, aliceStatic, aliceIntro, time.Minute, 5*time.Minute)
+		bobManager := newSSU2LiveManager(t, bobDB, bobStatic, bobIntro, time.Minute, 5*time.Minute)
+		received := make(chan uint32, 64)
+		ctx := t.Context()
+		startSSU2SimManager(t, ctx, aliceManager, aliceConn, alice, nil)
+		startSSU2SimManager(t, ctx, bobManager, bobConn, bob, func(msg foundation.I2NPMessage, _ uint64, _ bool) error {
+			received <- msg.Header.ID
+			return nil
+		})
+		t.Cleanup(func() {
+			closeSSU2LiveManager(t, aliceManager)
+			closeSSU2LiveManager(t, bobManager)
+		})
+
+		if err := aliceManager.EnsureSession(ctx, bob.Hash()); err != nil {
+			t.Fatal(err)
+		}
+		net_.Advance(20 * time.Millisecond)
+
+		aliceAddr := aliceConn.LocalAddr().(*net.UDPAddr).AddrPort().Addr()
+		bobAddr := bobConn.LocalAddr().(*net.UDPAddr).AddrPort().Addr()
+		lossy := simnet.LinkConfig{
+			Latency:   2 * time.Millisecond,
+			Jitter:    time.Millisecond,
+			DropRate:  0.15,
+			DropEvery: 8,
+			DropProto: simnet.ProtoUDP,
+		}
+		net_.SetLink(aliceAddr, bobAddr, lossy)
+		net_.SetLink(bobAddr, aliceAddr, lossy)
+
+		const total = 30
+		body := bytes.Repeat([]byte{'m'}, 1100)
+		for i := range total {
+			msg := foundation.I2NPMessage{
+				Header: foundation.I2NPHeader{
+					Type:       foundation.I2NPData,
+					ID:         uint32(1000 + i),
+					Expiration: uint64(time.Now().Add(5 * time.Minute).UnixMilli()),
+				},
+				Payload: body,
+			}
+			var sendErr error
+			for attempt := range 6 {
+				sendCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+				sendErr = aliceManager.Send(sendCtx, bob.Hash(), msg)
+				cancel()
+				if sendErr == nil {
+					break
+				}
+				if !errors.Is(sendErr, ErrSSU2SendStalled) {
+					t.Fatalf("lossy SSU2 send %d attempt %d unexpected error: %v", i, attempt, sendErr)
+				}
+				net_.Advance(200 * time.Millisecond)
+			}
+			if sendErr != nil {
+				t.Fatalf("lossy SSU2 send %d stalled permanently: %v", i, sendErr)
+			}
+		}
+
+		seen := make(map[uint32]struct{}, total)
+		deadline := time.NewTimer(30 * time.Second)
+		defer deadline.Stop()
+		for len(seen) < total {
+			select {
+			case id := <-received:
+				seen[id] = struct{}{}
+			case <-deadline.C:
+				t.Fatalf("received %d/%d messages over lossy SSU2 link", len(seen), total)
+			}
+		}
+		// Wait briefly for trailing ACKs and confirm RTO did not stay spiraled.
+		net_.Advance(2 * time.Second)
+		aliceManager.mu.RLock()
+		session := aliceManager.sessionsByPeer[bob.Hash()]
+		aliceManager.mu.RUnlock()
+		if session == nil {
+			t.Fatal("alice SSU2 session vanished under loss")
+		}
+		session.sendMu.Lock()
+		finalRTO := session.rto
+		session.sendMu.Unlock()
+		if finalRTO != ssu2RetransmitInterval {
+			t.Fatalf("final SSU2 RTO after lossy burst = %s, want recovered %s", finalRTO, ssu2RetransmitInterval)
+		}
+	})
+}

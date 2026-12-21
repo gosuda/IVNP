@@ -900,6 +900,31 @@ type ssu2SentSlot struct {
 	nacks           uint8
 	flags           uint8
 	pnCount         uint8
+	// rtoMillis snapshots the session RTO active when this slot was last sent
+	// or retransmitted (ms, up to 65535ms >= ssu2MaximumRTO), fitting into the
+	// 2-byte trailing padding so ssu2SentSlot stays exactly 64 bytes (1 cache line).
+	rtoMillis uint16
+}
+
+func encodeSlotRTOMillis(rto time.Duration) uint16 {
+	if rto <= 0 {
+		return 0
+	}
+	ms := (rto + time.Millisecond - 1) / time.Millisecond
+	if ms <= 0 {
+		return 1
+	}
+	if ms > time.Duration(^uint16(0)) {
+		return ^uint16(0)
+	}
+	return uint16(ms)
+}
+
+func slotRTO(slot *ssu2SentSlot, fallback time.Duration) time.Duration {
+	if slot.rtoMillis != 0 {
+		return time.Duration(slot.rtoMillis) * time.Millisecond
+	}
+	return fallback
 }
 
 func (slot *ssu2SentSlot) latestPacket() uint32 {
@@ -3613,11 +3638,12 @@ func (m *SSU2Manager) retransmitAndNextDue(session *ssu2TransportSession, now ti
 				if slot.pnCount == 0 {
 					continue
 				}
-				if slot.sentAtNano == 0 || time.Duration(nowNano-slot.sentAtNano) >= session.rto {
+				rto := slotRTO(slot, session.rto)
+				if slot.flags&ssu2SentFlagFast != 0 || slot.sentAtNano == 0 || time.Duration(nowNano-slot.sentAtNano) >= rto {
 					targetIdx = idx
 					break
 				}
-				dueNano := slot.sentAtNano + int64(session.rto)
+				dueNano := slot.sentAtNano + int64(rto)
 				if nextDueNano == 0 || dueNano < nextDueNano {
 					nextDueNano = dueNano
 				}
@@ -3662,6 +3688,7 @@ func (m *SSU2Manager) retransmitAndNextDue(session *ssu2TransportSession, now ti
 		}
 		session.nextPacket++
 		target.sentAtNano = nowNano
+		target.rtoMillis = encodeSlotRTOMillis(session.rto)
 		target.attempts++
 		target.nacks = 0
 		target.flags &^= ssu2SentFlagFast
@@ -5742,6 +5769,7 @@ func (m *SSU2Manager) sendSessionDataContext(ctx context.Context, session *ssu2T
 		retained := &session.sentSlots[retainedIdx]
 		retained.sentAtNano = nowNano
 		retained.firstSentAtNano = nowNano
+		retained.rtoMillis = encodeSlotRTOMillis(session.rto)
 		retained.windowBytes = uint16(windowBytes)
 		retained.packetSize = uint16(packetSize)
 		if requestImmediateACK {
@@ -5856,6 +5884,39 @@ func (m *SSU2Manager) sessionLive(session *ssu2TransportSession) bool {
 	return live
 }
 
+type ssu2AckSummary struct {
+	largestPN       uint32
+	firstPN         uint32
+	latestPN        uint32
+	firstSentAtNano int64
+	sentAtNano      int64
+	attempts        uint8
+	hasAcked        bool
+}
+
+func recordAckSummary(summary *ssu2AckSummary, slot *ssu2SentSlot, ackedPN uint32) {
+	if summary.hasAcked && ackedPN <= summary.largestPN {
+		return
+	}
+	summary.largestPN = ackedPN
+	summary.firstPN = slot.packetNumbers[0]
+	summary.latestPN = slot.latestPacket()
+	summary.firstSentAtNano = slot.firstSentAtNano
+	summary.sentAtNano = slot.sentAtNano
+	summary.attempts = slot.attempts
+	summary.hasAcked = true
+}
+
+func slotHighestAckedPN(slot *ssu2SentSlot, ranges []dataplanessu2.ACKRange) (uint32, bool) {
+	for i := int(slot.pnCount) - 1; i >= 0; i-- {
+		pn := slot.packetNumbers[i]
+		if acknowledgedBy(ranges, pn) {
+			return pn, true
+		}
+	}
+	return 0, false
+}
+
 // +checklocksexclude:s.sendMu
 func (s *ssu2TransportSession) acknowledge(ranges []dataplanessu2.ACKRange, now time.Time) bool {
 	s.sendMu.Lock()
@@ -5864,10 +5925,8 @@ func (s *ssu2TransportSession) acknowledge(ranges []dataplanessu2.ACKRange, now 
 		return false
 	}
 	const maxHashSpan = 4096
-	highest := uint32(0)
 	var totalSpan uint64
 	for _, acked := range ranges {
-		highest = max(highest, acked.End)
 		if acked.End < s.minInFlightPN || acked.Start > s.maxInFlightPN {
 			continue
 		}
@@ -5878,13 +5937,23 @@ func (s *ssu2TransportSession) acknowledge(ranges []dataplanessu2.ACKRange, now 
 			totalSpan += span
 		}
 	}
-	var sendCapacityChanged, fastRetransmit bool
+	if totalSpan == 0 {
+		return false
+	}
+	var (
+		sendCapacityChanged bool
+		fastRetransmit      bool
+		summary             ssu2AckSummary
+	)
 	sentCount := s.sentCountLocked()
-	useHash := totalSpan == 0 || (totalSpan <= uint64(sentCount)*2 && totalSpan <= maxHashSpan)
+	useHash := totalSpan <= uint64(sentCount)*2 && totalSpan <= maxHashSpan
 	if useHash {
-		sendCapacityChanged, fastRetransmit = s.acknowledgeByHashLocked(ranges, now, totalSpan, highest)
+		sendCapacityChanged, fastRetransmit = s.acknowledgeByHashLocked(ranges, &summary)
 	} else {
-		sendCapacityChanged, fastRetransmit = s.acknowledgeByScanLocked(ranges, now, highest)
+		sendCapacityChanged, fastRetransmit = s.acknowledgeByScanLocked(ranges, &summary)
+	}
+	if summary.hasAcked {
+		s.updateRTOFromAckSummaryLocked(summary, now)
 	}
 	if sendCapacityChanged {
 		s.signalSendCapacityLocked()
@@ -5895,15 +5964,6 @@ func (s *ssu2TransportSession) acknowledge(ranges []dataplanessu2.ACKRange, now 
 func slotHasPN(slot *ssu2SentSlot, pn uint32) bool {
 	for i := range int(slot.pnCount) {
 		if slot.packetNumbers[i] == pn {
-			return true
-		}
-	}
-	return false
-}
-
-func slotAcknowledgedBy(slot *ssu2SentSlot, ranges []dataplanessu2.ACKRange) bool {
-	for i := range int(slot.pnCount) {
-		if acknowledgedBy(ranges, slot.packetNumbers[i]) {
 			return true
 		}
 	}
@@ -5933,14 +5993,13 @@ func recordSlotNACK(slot *ssu2SentSlot, highest uint32) bool {
 	slot.nacks++
 	if slot.nacks == 3 {
 		slot.flags |= ssu2SentFlagFast
-		slot.sentAtNano = 0
 		return true
 	}
 	return false
 }
 
 // +checklocks:s.sendMu
-func (s *ssu2TransportSession) acknowledgeHashRangeLocked(r dataplanessu2.ACKRange, now time.Time) bool {
+func (s *ssu2TransportSession) acknowledgeHashRangeLocked(r dataplanessu2.ACKRange, ranges []dataplanessu2.ACKRange, summary *ssu2AckSummary) bool {
 	if r.End < s.minInFlightPN || r.Start > s.maxInFlightPN {
 		return false
 	}
@@ -5951,8 +6010,13 @@ func (s *ssu2TransportSession) acknowledgeHashRangeLocked(r dataplanessu2.ACKRan
 		if idx, ok := s.pnTableLookupLocked(pn); ok && s.isSentSlotInUseLocked(idx) {
 			slot := &s.sentSlots[idx]
 			if slotHasPN(slot, pn) {
+				ackedPN := pn
+				if bestPN, ok := slotHighestAckedPN(slot, ranges); ok {
+					ackedPN = bestPN
+				}
+				recordAckSummary(summary, slot, ackedPN)
 				if slot.windowBytes != 0 {
-					s.messageACKedLocked(slot, now)
+					s.creditAckedWindowLocked(slot)
 				}
 				s.releaseSentSlotLocked(idx)
 				changed = true
@@ -5997,19 +6061,20 @@ func (s *ssu2TransportSession) advanceMinInFlightPNLocked(ranges []dataplanessu2
 }
 
 // +checklocks:s.sendMu
-func (s *ssu2TransportSession) acknowledgeByHashLocked(ranges []dataplanessu2.ACKRange, now time.Time, totalSpan uint64, highest uint32) (bool, bool) {
+func (s *ssu2TransportSession) acknowledgeByHashLocked(ranges []dataplanessu2.ACKRange, summary *ssu2AckSummary) (bool, bool) {
 	sendCapacityChanged := false
-	if totalSpan > 0 {
-		for _, r := range ranges {
-			if s.acknowledgeHashRangeLocked(r, now) {
-				sendCapacityChanged = true
-			}
+	for _, r := range ranges {
+		if s.acknowledgeHashRangeLocked(r, ranges, summary) {
+			sendCapacityChanged = true
 		}
+	}
+	if !summary.hasAcked {
+		return false, false
 	}
 	s.advanceMinInFlightPNLocked(ranges)
 	fastRetransmit := false
-	if s.pnTableCount > 0 && s.minInFlightPN < highest {
-		fastRetransmit = s.recomputeBoundsAndNACKLocked(highest)
+	if s.pnTableCount > 0 && s.minInFlightPN < summary.largestPN {
+		fastRetransmit = s.recomputeBoundsAndNACKLocked(summary.largestPN)
 	}
 	return sendCapacityChanged, fastRetransmit
 }
@@ -6043,11 +6108,10 @@ func (s *ssu2TransportSession) recomputeBoundsAndNACKLocked(highest uint32) bool
 }
 
 // +checklocks:s.sendMu
-func (s *ssu2TransportSession) acknowledgeByScanLocked(ranges []dataplanessu2.ACKRange, now time.Time, highest uint32) (bool, bool) {
+func (s *ssu2TransportSession) acknowledgeByScanLocked(ranges []dataplanessu2.ACKRange, summary *ssu2AckSummary) (bool, bool) {
 	var exactMin, exactMax uint32
 	havePN := false
 	sendCapacityChanged := false
-	fastRetransmit := false
 	for w := range s.inUseMask {
 		mask := s.inUseMask[w]
 		base := w * 64
@@ -6059,25 +6123,48 @@ func (s *ssu2TransportSession) acknowledgeByScanLocked(ranges []dataplanessu2.AC
 			if slot.pnCount == 0 {
 				continue
 			}
-			if slotAcknowledgedBy(slot, ranges) {
+			if ackedPN, ok := slotHighestAckedPN(slot, ranges); ok {
+				recordAckSummary(summary, slot, ackedPN)
 				if slot.windowBytes != 0 {
-					s.messageACKedLocked(slot, now)
+					s.creditAckedWindowLocked(slot)
 				}
 				s.releaseSentSlotLocked(idx)
 				sendCapacityChanged = true
 				continue
 			}
 			updateSlotBounds(slot, &exactMin, &exactMax, &havePN)
-			if recordSlotNACK(slot, highest) {
-				fastRetransmit = true
-			}
 		}
 	}
 	if havePN {
 		s.minInFlightPN = exactMin
 		s.maxInFlightPN = exactMax
 	}
+	fastRetransmit := false
+	if summary.hasAcked && havePN && exactMin < summary.largestPN {
+		fastRetransmit = s.applySlotNACKsLocked(summary.largestPN)
+	}
 	return sendCapacityChanged, fastRetransmit
+}
+
+// +checklocks:s.sendMu
+func (s *ssu2TransportSession) applySlotNACKsLocked(highest uint32) bool {
+	fastRetransmit := false
+	for w := range s.inUseMask {
+		mask := s.inUseMask[w]
+		base := w * 64
+		for mask != 0 {
+			bit := bits.TrailingZeros64(mask)
+			mask &= mask - 1
+			slot := &s.sentSlots[base+bit]
+			if slot.pnCount == 0 {
+				continue
+			}
+			if recordSlotNACK(slot, highest) {
+				fastRetransmit = true
+			}
+		}
+	}
+	return fastRetransmit
 }
 
 // +checklocks:s.sendMu
@@ -6109,7 +6196,62 @@ func (s *ssu2TransportSession) releaseSendReservationLocked(slotIdx int, gen uin
 }
 
 // +checklocks:s.sendMu
-func (s *ssu2TransportSession) messageACKedLocked(sent *ssu2SentSlot, now time.Time) {
+func (s *ssu2TransportSession) baselineRTOLocked() time.Duration {
+	if s.rtt <= 0 {
+		if s.dedicatedFast {
+			return 400 * time.Millisecond
+		}
+		return ssu2RetransmitInterval
+	}
+	if s.dedicatedFast {
+		margin := max(4*s.rttDeviation, max(s.rtt/2, 25*time.Millisecond))
+		return min(ssu2MaximumRTO, max(ssu2DedicatedMinRTO, s.rtt+margin))
+	}
+	return min(ssu2MaximumRTO, max(ssu2RetransmitInterval, s.rtt+4*s.rttDeviation))
+}
+
+// +checklocks:s.sendMu
+func (s *ssu2TransportSession) updateRTOFromAckSummaryLocked(summary ssu2AckSummary, now time.Time) {
+	if !summary.hasAcked {
+		return
+	}
+	nowNano := ssu2MonoNano(now)
+	if summary.attempts == 0 {
+		if lifetime := time.Duration(nowNano - summary.firstSentAtNano); lifetime > 0 {
+			s.recalculateRTOLocked(lifetime)
+		} else if baseline := s.baselineRTOLocked(); s.rto > baseline {
+			s.rto = baseline
+		}
+		return
+	}
+	// RFC 9002 sections 5.1 and 6.2.1: sample RTT at most once per ACK block,
+	// strictly from the largest newly acknowledged packet number. Because SSU2
+	// assigns a distinct packet number to each retransmission, matching either
+	// the latest or initial packet number gives an unambiguous causal sample
+	// without lost-ACK piggyback poisoning.
+	if summary.largestPN == summary.latestPN && summary.sentAtNano > 0 {
+		if sample := time.Duration(nowNano - summary.sentAtNano); sample > 0 {
+			s.recalculateRTOLocked(sample)
+		} else {
+			s.rto = s.baselineRTOLocked()
+		}
+		return
+	}
+	if summary.largestPN == summary.firstPN && summary.firstSentAtNano > 0 {
+		if sample := time.Duration(nowNano - summary.firstSentAtNano); sample > 0 {
+			s.recalculateRTOLocked(sample)
+		} else {
+			s.rto = s.baselineRTOLocked()
+		}
+		return
+	}
+	if baseline := s.baselineRTOLocked(); s.rto > baseline {
+		s.rto = max(baseline, s.rto/2)
+	}
+}
+
+// +checklocks:s.sendMu
+func (s *ssu2TransportSession) creditAckedWindowLocked(sent *ssu2SentSlot) {
 	bytesACKed := int(sent.windowBytes)
 	if sent.attempts == 0 {
 		grow := s.sendWindowBytes <= s.slowStartThreshold
@@ -6123,10 +6265,6 @@ func (s *ssu2TransportSession) messageACKedLocked(sent *ssu2SentSlot, now time.T
 		if grow {
 			s.sendWindowBytes = min(s.maxSendWindow(), s.sendWindowBytes+bytesACKed)
 			s.sendWindowRemaining += bytesACKed
-		}
-		lifetime := time.Duration(ssu2MonoNano(now) - sent.firstSentAtNano)
-		if lifetime > 0 {
-			s.recalculateRTOLocked(lifetime)
 		}
 		s.adjustMTULocked(int(sent.packetSize), true)
 	}
@@ -6146,12 +6284,7 @@ func (s *ssu2TransportSession) recalculateRTOLocked(sample time.Duration) {
 		s.rttDeviation = (3*s.rttDeviation + deviation) / 4
 		s.rtt = (7*s.rtt + sample) / 8
 	}
-	if s.dedicatedFast {
-		margin := max(4*s.rttDeviation, max(s.rtt/2, 25*time.Millisecond))
-		s.rto = min(ssu2MaximumRTO, max(ssu2DedicatedMinRTO, s.rtt+margin))
-		return
-	}
-	s.rto = min(ssu2MaximumRTO, max(ssu2RetransmitInterval, s.rtt+4*s.rttDeviation))
+	s.rto = s.baselineRTOLocked()
 }
 
 // +checklocks:s.sendMu
