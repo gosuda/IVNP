@@ -73,7 +73,7 @@ L0 packages have zero internal dependencies and rely only on the Go standard lib
 - **`bounds.go`**: Overflow-safe bounded reading (`ReadAll`, `ReadAllClear`, `ErrLimitExceeded`) and checked/saturating arithmetic (`MulInt`, `CeilDivInt`, `ClampInt64ToInt`, `ScaleUint64Ratio`).
 
 ### `internal/simnet` (`//go:build dst || synctest`)
-- **`entropy_dst.go`**: `PinSessionEntropy(seed)` replaces `crypto/rand.Reader` with a mutex-serialized `ChaCha8` stream so OS entropy syscalls cannot perturb `synctest` goroutine scheduling.
+- **`entropy_dst.go`**: `PinSessionEntropyTest(tb, seed)` pins both `crypto/rand.Reader` and Go's internal FIPS DRBG (including `crypto/mlkem`) via `testing/cryptotest.SetGlobalRandom`, and `PinSessionEntropy(seed)` replaces `crypto/rand.Reader` with a mutex-serialized `ChaCha8` stream for `TestMain` callers so OS entropy syscalls cannot perturb `synctest` replay.
 - **`simnet.go`**: `Network` min-heap discrete-event packet scheduler (`eventHeap`), per-directed-edge `LinkConfig` (latency, jitter, drop rate, deterministic Nth-packet drop, Gilbert-Elliott 2-state Markov `BurstLossConfig`, duplication, bandwidth rate limiting), and per-link PCG PRNG seeded from `SHA256(seed || from || to)`.
 - **`tcp.go`**: In-memory `TCPListener` and `TCPConn` modeling SYN handshakes, 200ms SYN retries, 64 KiB segmentation, receive window flow control (`256 KiB`), and reorder buffers (`256` segments).
 - **`udp.go`**: In-memory `UDPConn` implementing `net.PacketConn` and `AddrPort` batch methods.

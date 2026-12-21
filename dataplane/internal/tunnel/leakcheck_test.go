@@ -303,3 +303,111 @@ func TestLeakCheckRuntimeTeardownReleasesPartialLeases(t *testing.T) {
 
 	assertTunnelZeroLeaseDelta(t, before, "Runtime teardown (RemoveCircuit/RemoveOwner/ReplaceInbound/Expire)")
 }
+
+func TestLeakCheckAsyncTransitParticipatingIBGWAndOBEP(t *testing.T) {
+	before := pool.ActiveLeases()
+
+	goodPeer := foundation.Hash{0x31}
+	slowPeer := foundation.Hash{0x32}
+	blockCh := make(chan struct{})
+	sender := &asyncTestSender{
+		sentCh:    make(chan struct{}, 64),
+		blockPeer: slowPeer,
+		blockCh:   blockCh,
+	}
+	rt := NewRuntime(RuntimeConfig{
+		Sender:              sender,
+		AsyncTransitWorkers: 2,
+		Now:                 func() uint64 { return 1_000_000 },
+	})
+
+	encGood, err := NewLayerEncryptor(bytes.Repeat([]byte{1}, 32), bytes.Repeat([]byte{2}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	encSlow, err := NewLayerEncryptor(bytes.Repeat([]byte{3}, 32), bytes.Repeat([]byte{4}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rt.RegisterOutbound(OutboundCircuit{
+		ID:            901,
+		FirstHop:      goodPeer,
+		NextTunnelID:  911,
+		Transforms:    []LayerCipher{encGood},
+		Participating: true,
+		ExpiresAt:     2_000_000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rt.RegisterOutbound(OutboundCircuit{
+		ID:            902,
+		FirstHop:      slowPeer,
+		NextTunnelID:  912,
+		Transforms:    []LayerCipher{encSlow},
+		Participating: true,
+		ExpiresAt:     2_000_000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rt.RegisterInbound(InboundCircuit{
+		ID:            903,
+		Endpoint:      NewEndpoint(16, 45_000),
+		Participating: true,
+		ExpiresAt:     2_000_000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Multi-fragment IBGW (good + stalled + over-cap drop).
+	gwMsg, rawMsg := testFragmentedI2NPMessage(t, 11, 3500)
+	if err := rt.HandleGatewayContext(context.Background(), 901, gwMsg); err != nil {
+		t.Fatalf("HandleGatewayContext(good): %v", err)
+	}
+	for range 20 {
+		if err := rt.HandleGatewayContext(context.Background(), 902, gwMsg); err != nil {
+			t.Fatalf("HandleGatewayContext(slow): %v", err)
+		}
+	}
+
+	// Participating OBEP DeliveryRouter + DeliveryTunnel (good + stalled).
+	gw := NewGateway(nil)
+	sendOBEP := func(delivery DeliveryType, peer foundation.Hash, tid uint32) {
+		var bufs [8]*packet.Buffer
+		for i := range bufs {
+			b, ok := packet.Acquire(0, foundation.I2NPTunnelDataMessageLen)
+			if !ok {
+				t.Fatal("packet.Acquire failed")
+			}
+			bufs[i] = b
+		}
+		n, err := gw.Fragment(903, Block{Delivery: delivery, Gateway: peer, TunnelID: tid, Last: true, Data: rawMsg}, bufs[:])
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := range n {
+			p, _ := bufs[i].Payload()
+			cell := foundation.I2NPMessage{
+				Header:  foundation.I2NPHeader{Type: foundation.I2NPTunnelData, ID: uint32(i + 1), Expiration: 2_000_000},
+				Payload: append([]byte(nil), p...),
+			}
+			if err := rt.HandleContext(context.Background(), cell); err != nil {
+				t.Fatalf("HandleContext(OBEP): %v", err)
+			}
+		}
+		for _, b := range bufs {
+			b.Release()
+		}
+	}
+	sendOBEP(DeliveryRouter, goodPeer, 0)
+	sendOBEP(DeliveryTunnel, goodPeer, 999)
+	sendOBEP(DeliveryRouter, slowPeer, 0)
+	sendOBEP(DeliveryTunnel, slowPeer, 998)
+
+	close(blockCh)
+	if err := rt.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	rt.Expire(^uint64(0))
+
+	assertTunnelZeroLeaseDelta(t, before, "Async transit participating IBGW/OBEP + Close drain")
+}

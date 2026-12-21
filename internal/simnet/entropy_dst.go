@@ -9,6 +9,8 @@ import (
 	"os"
 	"strconv"
 	"sync"
+	"testing"
+	"testing/cryptotest"
 )
 
 // PinSessionEntropy points the crypto/rand global reader at a seeded ChaCha8
@@ -26,6 +28,18 @@ func PinSessionEntropy(seed uint64) (restore func()) {
 	binary.LittleEndian.PutUint64(raw[:8], seed)
 	cryptorand.Reader = &lockedReader{r: rand.NewChaCha8(raw)}
 	return func() { cryptorand.Reader = previous }
+}
+
+// PinSessionEntropyTest pins both crypto/rand.Reader and Go's internal
+// cryptographic DRBG (used by crypto/mlkem, crypto/ecdh, etc.) via
+// testing/cryptotest.SetGlobalRandom when tb is a *testing.T. It falls back to
+// PinSessionEntropy for non-*testing.T callers.
+func PinSessionEntropyTest(tb testing.TB, seed uint64) (restore func()) {
+	if t, ok := tb.(*testing.T); ok {
+		cryptotest.SetGlobalRandom(t, seed)
+		return func() {}
+	}
+	return PinSessionEntropy(seed)
 }
 
 // lockedReader serializes draws because readers such as math/rand/v2.ChaCha8

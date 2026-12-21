@@ -125,10 +125,10 @@ func newSimNet(tb testing.TB, seed uint64) *simNet {
 	var identitySeed [32]byte
 	binary.LittleEndian.PutUint64(identitySeed[:8], seed)
 	foundation.SetDeterministicRandomSource(rand.NewChaCha8(identitySeed))
-	// Session-level handshake entropy reads crypto/rand, a syscall inside the
-	// bubble whose completion timing decides same-instant wakeup order. Pin it
-	// to the same seed so the whole fleet replays, not just the topology.
-	restoreEntropy := simnet.PinSessionEntropy(seed)
+	// Session-level handshake entropy and internal FIPS DRBG calls (including
+	// crypto/mlkem encapsulation) otherwise read OS entropy whose outputs and
+	// completion timing diverge across replays. Pin both to the simulation seed.
+	restoreEntropy := simnet.PinSessionEntropyTest(tb, seed)
 	tunnelSeed := foundation.Hash(sha256.Sum256(append(identitySeed[:], "tunnel"...)))
 	explorerSeed := foundation.Hash(sha256.Sum256(append(identitySeed[:], "explorer"...)))
 	muxSeed := foundation.Hash(sha256.Sum256(append(identitySeed[:], "mux"...)))

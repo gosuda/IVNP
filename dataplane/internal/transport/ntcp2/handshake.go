@@ -173,7 +173,9 @@ func (i *Initiator) BuildSessionRequest(dst, remoteHash, remoteIV, padding []byt
 	copy(dst[64:total], padding)
 	copy(i.aesState[:], dst[16:32])
 	i.message3Part2Length = options.Message3Part2Length
-	i.state.MixHash(padding)
+	if len(padding) > 0 {
+		i.state.MixHash(padding)
+	}
 	return dst[:total], nil
 }
 
@@ -361,7 +363,9 @@ func finishSessionRequest(responder *Responder, padding []byte, options SessionR
 	if finishSessionRequestRejected {
 		return ErrHandshake
 	}
-	responder.state.MixHash(padding)
+	if len(padding) > 0 {
+		responder.state.MixHash(padding)
+	}
 	return nil
 }
 
@@ -400,7 +404,9 @@ func (r *Responder) BuildSessionCreated(dst, remoteHash, padding []byte, options
 		return nil, err
 	}
 	copy(dst[64:total], padding)
-	r.state.MixHash(padding)
+	if len(padding) > 0 {
+		r.state.MixHash(padding)
+	}
 	r.ephemeral = ephemeral
 	return dst[:total], nil
 }
@@ -485,7 +491,9 @@ func (i *Initiator) finishSessionCreated(padding []byte, options SessionCreatedO
 	if len(padding) != int(options.PaddingLength) || SessionRequestCiphertextLen+len(padding) > MaxSessionRequestLen {
 		return ErrHandshake
 	}
-	i.state.MixHash(padding)
+	if len(padding) > 0 {
+		i.state.MixHash(padding)
+	}
 	return nil
 }
 

@@ -1585,9 +1585,9 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 				onTransitMiss = transitConnector.Enqueue
 			}
 		}
-		asyncTransitWorkers := 0
+		asyncTransitWorkers := 1
 		if !parallelism.Deterministic() {
-			asyncTransitWorkers = min(4, max(1, parallelism.CPUs()/2))
+			asyncTransitWorkers = min(4, max(2, parallelism.CPUs()/2))
 		}
 		tunnels = dataplane.TunnelNewRuntime(dataplane.TunnelRuntimeConfig{
 			Sender:                         dataSender,
@@ -3263,10 +3263,10 @@ func (d *Controller) teardown() error {
 		if d.transitConnector != nil {
 			result = errors.Join(result, d.transitConnector.Close())
 		}
-		result = errors.Join(result, d.router.Close())
 		if d.tunnels != nil {
 			result = errors.Join(result, d.tunnels.Close())
 		}
+		result = errors.Join(result, d.router.Close())
 		if d.maintenanceDone != nil {
 			<-d.maintenanceDone
 		}
