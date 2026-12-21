@@ -53,6 +53,7 @@ type GarlicDestination struct {
 	Ratchet             *dataplanegarlic.RatchetManager
 	ReserveRatchetReply func(foundation.Hash) (RatchetReplyReservation, error)
 	Limiter             *DestinationBandwidthLimiter
+	OwnerGeneration     uint64
 	Private             cryptography.ElGamalPrivateKey
 }
 
@@ -544,7 +545,7 @@ func (r *GarlicReceiver) HandleGarlicFrom(source I2NPSource, message foundation.
 		unlock()
 		if parseErr ==
 			nil {
-			parseErr = r.service.handleDestinationGarlicCloveSet(destination.hash, set, now, false)
+			parseErr = r.service.handleDestinationGarlicCloveSetForGen(destination.hash, destination.OwnerGeneration, set, now, false)
 		}
 
 		clear(plainBuf)
@@ -636,7 +637,7 @@ func (r *GarlicReceiver) handleRatchetResult(destination *garlicDestinationState
 	if result.Candidate == nil {
 		var dispatchErr error
 		for _, clove := range cloves {
-			dispatchErr = appendError(dispatchErr, r.service.dispatchAuthenticatedDestinationClove(destination.hash, result.Peer, clove.Delivery, clove.Message, now))
+			dispatchErr = appendError(dispatchErr, r.service.dispatchDestinationCloveInternal(destination.hash, destination.OwnerGeneration, result.Peer, clove.Delivery, clove.Message, now, true))
 		}
 		if result.ReplyRequested && !result.Terminated {
 			dispatchErr = appendError(dispatchErr, sendRatchetResponse(destination, result, now))
@@ -678,7 +679,7 @@ func (r *GarlicReceiver) handleRatchetResult(destination *garlicDestinationState
 	var dispatchErr error
 	for _, clove := range cloves {
 		if clove.Delivery.Type == dataplanegarlic.DeliveryLocal && clove.Message.Header.Type == foundation.I2NPDatabaseStore {
-			dispatchErr = appendError(dispatchErr, r.service.dispatchDestinationClove(destination.hash, result.Peer, clove.Delivery, clove.Message, now))
+			dispatchErr = appendError(dispatchErr, r.service.dispatchDestinationCloveInternal(destination.hash, destination.OwnerGeneration, result.Peer, clove.Delivery, clove.Message, now, false))
 			continue
 		}
 		remaining = append(remaining, clove)
@@ -695,7 +696,7 @@ func (r *GarlicReceiver) handleRatchetResult(destination *garlicDestinationState
 		}
 	}
 	for _, clove := range remaining {
-		dispatchErr = appendError(dispatchErr, r.service.dispatchDestinationClove(destination.hash, result.Peer, clove.Delivery, clove.Message, now))
+		dispatchErr = appendError(dispatchErr, r.service.dispatchDestinationCloveInternal(destination.hash, destination.OwnerGeneration, result.Peer, clove.Delivery, clove.Message, now, false))
 	}
 	return dispatchErr
 }

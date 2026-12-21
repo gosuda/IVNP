@@ -31,12 +31,13 @@ const (
 // garlic receiver validates ingress provenance against Kind and Owner before
 // consuming the tag, then routes the decrypted clove through Router.
 type GarlicReplyKey struct {
-	Key       [32]byte
-	Tag       [8]byte
-	ExpiresAt uint64
-	Kind      ReplyKeyKind
-	Owner     foundation.Hash
-	LookupKey foundation.Hash
+	Key             [32]byte
+	Tag             [8]byte
+	ExpiresAt       uint64
+	OwnerGeneration uint64
+	Kind            ReplyKeyKind
+	Owner           foundation.Hash
+	LookupKey       foundation.Hash
 }
 
 // GarlicReplyKeyRegistry retains bounded one-time reply keys for the garlic

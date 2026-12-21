@@ -459,3 +459,94 @@ func TestServiceReplayIsolatesAnonymityDomainsAndMessageTypes(t *testing.T) {
 		t.Fatalf("double-nested Noise-N Router Garlic delivered %d total, want 1", nestedDelivered)
 	}
 }
+
+func TestGarlicOneTimeLookupReplyPropagatesOwnerGeneration(t *testing.T) {
+	const (
+		now      uint64 = 1_700_000_000_000
+		exp      uint64 = now + 60_000
+		ownerGen uint64 = 42
+	)
+	destOwner := foundation.Hash{0x33}
+	lookupKey := foundation.Hash{0x44}
+	var got []ControlMessage
+	svc := NewService(Sinks{
+		Control: testControlIngress(func(msg ControlMessage) error {
+			got = append(got, msg)
+			return nil
+		}),
+	})
+	replyKeys := dataplanegarlic.NewReplyKeyRegistry(4)
+	receiver, err := NewGarlicReceiver(GarlicReceiverConfig{
+		Service:   svc,
+		ReplyKeys: replyKeys,
+		Now:       func() uint64 { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer receiver.ReleaseSensitive()
+	svc.SetGarlicSink(receiver.HandleGarlicFrom)
+
+	deliverWrapped := func(tagByte byte, inner foundation.I2NPMessage) {
+		t.Helper()
+		var key [32]byte
+		var tag [8]byte
+		key[0], tag[0] = tagByte, tagByte
+		if err := replyKeys.RegisterGarlicReplyKeyAt(dataplanegarlic.GarlicReplyKey{
+			Key:             key,
+			Tag:             tag,
+			ExpiresAt:       exp,
+			OwnerGeneration: ownerGen,
+			Kind:            dataplanegarlic.ReplyKeyLeaseSetLookup,
+			Owner:           destOwner,
+			LookupKey:       lookupKey,
+		}, now); err != nil {
+			t.Fatal(err)
+		}
+		dst := make([]byte, 8+16+3+10+len(inner.Payload)+32)
+		wrapped, err := dataplanegarlicecies.SealOneTimeReplyExistingSession(dst, key, tag, inner, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		payload := make([]byte, 4+len(wrapped))
+		binary.BigEndian.PutUint32(payload[:4], uint32(len(wrapped)))
+		copy(payload[4:], wrapped)
+		garlicMsg := foundation.I2NPMessage{
+			Header:  foundation.I2NPHeader{Type: foundation.I2NPGarlic, ID: uint32(tagByte) + 800, Expiration: exp},
+			Payload: payload,
+		}
+		if err := svc.HandleDestinationInboundI2NP(destOwner, garlicMsg, now, false); err != nil {
+			t.Fatalf("HandleDestinationInboundI2NP(tag=%d) = %v", tagByte, err)
+		}
+	}
+
+	storePayload := make([]byte, 32+1+4+3)
+	copy(storePayload[:32], lookupKey[:])
+	storePayload[32] = byte(foundation.I2NPStoreLeaseSet2)
+	copy(storePayload[37:], []byte{1, 2, 3})
+	deliverWrapped(1, foundation.I2NPMessage{
+		Header:  foundation.I2NPHeader{Type: foundation.I2NPDatabaseStore, ID: 810, Expiration: exp},
+		Payload: storePayload,
+	})
+
+	var searchPayload [32 + 1 + 32]byte
+	fromHash := foundation.Hash{0x77}
+	copy(searchPayload[:32], lookupKey[:])
+	copy(searchPayload[33:], fromHash[:])
+	deliverWrapped(2, foundation.I2NPMessage{
+		Header:  foundation.I2NPHeader{Type: foundation.I2NPDatabaseSearchReply, ID: 811, Expiration: exp},
+		Payload: searchPayload[:],
+	})
+
+	if len(got) != 2 {
+		t.Fatalf("delivered %d control messages, want 2", len(got))
+	}
+	for i, msg := range got {
+		if msg.OwnerGeneration != ownerGen {
+			t.Fatalf("control[%d].OwnerGeneration = %d, want %d", i, msg.OwnerGeneration, ownerGen)
+		}
+		if msg.Source.InboundOwner != destOwner || !msg.AuthenticatedLookupReply {
+			t.Fatalf("control[%d] provenance mismatch: source=%#v auth=%v", i, msg.Source, msg.AuthenticatedLookupReply)
+		}
+	}
+}

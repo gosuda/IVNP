@@ -1151,10 +1151,13 @@ func TestDatabasePrivateSubDBBoundsAndRegistrationLifecycle(t *testing.T) {
 	}
 
 	// 3. RegisterPrivateSubDB / RemovePrivateSubDB prevents shutdown resurrection
-	// by unregistered or removed owners.
+	// by unregistered or removed owners and pins generation across restarts.
 	regDB := NewDatabase(foundation.Hash{9}, DefaultBucketCapacity)
-	regDB.RegisterPrivateSubDB(destA)
-	regDB.RegisterPrivateSubDB(destB)
+	genA1 := regDB.RegisterPrivateSubDB(destA)
+	genB1 := regDB.RegisterPrivateSubDB(destB)
+	if genA1 == 0 || genB1 <= genA1 {
+		t.Fatalf("RegisterPrivateSubDB generations = (%d, %d), want strictly increasing non-zero", genA1, genB1)
+	}
 	targetHash, targetStore := makeSignedLS2(t, false)
 	if err := regDB.AdmitPrivateLeaseSet(destA, targetStore, now); err != nil {
 		t.Fatal(err)
@@ -1183,13 +1186,33 @@ func TestDatabasePrivateSubDBBoundsAndRegistrationLifecycle(t *testing.T) {
 	if unregCreated {
 		t.Fatal("unregistered owner allocated a privateSubDB")
 	}
-	// Re-registering destA creates a fresh clean SubDB; destB stays intact.
+	// Re-registering destA creates a fresh clean SubDB with a higher generation;
+	// stale generation replies must be rejected while the new generation succeeds.
 	if err := regDB.AdmitPrivateLeaseSet(destB, targetStore, now); err != nil {
 		t.Fatal(err)
 	}
-	regDB.RegisterPrivateSubDB(destA)
+	genA2 := regDB.RegisterPrivateSubDB(destA)
+	if genA2 <= genB1 {
+		t.Fatalf("re-registered destA generation = %d, want > %d", genA2, genB1)
+	}
 	if _, ok := regDB.LeaseSet2For(destA, targetHash); ok {
 		t.Fatal("re-registered destA retained stale entry")
+	}
+	if err := regDB.HandleDatabaseStoreForOwnerGeneration(destA, genA1, targetStore, false, now, false); !errors.Is(err, ErrPrivateSubDBInactive) {
+		t.Fatalf("stale generation LS2 store = %v, want ErrPrivateSubDBInactive", err)
+	}
+	if _, ok := regDB.LeaseSet2For(destA, targetHash); ok {
+		t.Fatal("stale generation LS2 store entered restarted destA SubDB")
+	}
+	staleRI := foundation.I2NPDatabaseStoreMessage{Key: foundation.Hash{0x55}, Type: foundation.I2NPStoreRouterInfo, Data: []byte("invalid-gzip")}
+	if err := regDB.HandleDatabaseStoreForOwnerGeneration(destA, genA1, staleRI, false, now, false); !errors.Is(err, ErrPrivateSubDBInactive) {
+		t.Fatalf("stale generation private RouterInfo store = %v, want ErrPrivateSubDBInactive", err)
+	}
+	if err := regDB.HandleDatabaseStoreForOwnerGeneration(destA, genA2, targetStore, false, now, false); err != nil {
+		t.Fatalf("current generation LS2 store = %v, want nil", err)
+	}
+	if _, ok := regDB.LeaseSet2For(destA, targetHash); !ok {
+		t.Fatal("current generation LS2 store missing from restarted destA SubDB")
 	}
 	if _, ok := regDB.LeaseSet2For(destB, targetHash); !ok {
 		t.Fatal("destB SubDB disturbed by destA lifecycle")

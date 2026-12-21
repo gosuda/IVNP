@@ -1329,3 +1329,208 @@ func (f deliveryStatusFunc) HandleDeliveryStatus(status foundation.I2NPDeliveryS
 type testReplyPathFunc func() (foundation.Hash, uint32, bool)
 
 func (f testReplyPathFunc) NetDBReplyPath() (foundation.Hash, uint32, bool) { return f() }
+
+func TestControlDispatcherDropsQueuedPrivateRepliesAcrossDestinationRestart(t *testing.T) {
+	const now = uint64(1_700_000_000_000)
+	destA := foundation.Hash{0xA9}
+
+	buildSignedLS2Msg := func(id uint32) (foundation.Hash, foundation.I2NPMessage) {
+		t.Helper()
+		local, err := foundation.GenerateLegacyLocalDestination()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(local.ReleaseSensitive)
+		ls2, err := controlplanenetdb.NewLocalLeaseSet2(local)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := ls2.ReplaceInboundLeases([]foundation.NetworkDatabaseLease{{
+			Gateway:  foundation.Hash{byte(id)},
+			TunnelID: id,
+			EndDate:  now + 600_000,
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		buf := make([]byte, foundation.NetworkDatabaseMaxLeaseSetBytes)
+		n, err := ls2.MarshalTo(buf, now, local.Sign)
+		if err != nil {
+			t.Fatal(err)
+		}
+		payload, err := foundation.NetworkDatabaseMarshalDatabaseStore(local.Hash(), foundation.I2NPStoreLeaseSet2, buf[:n], 0, foundation.Hash{}, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return local.Hash(), foundation.I2NPMessage{
+			Header:  foundation.I2NPHeader{Type: foundation.I2NPDatabaseStore, ID: id, Expiration: now + 60_000},
+			Payload: payload,
+		}
+	}
+
+	targetKey1, storeMsg1 := buildSignedLS2Msg(101)
+	targetKey2, storeMsg2 := buildSignedLS2Msg(102)
+
+	var searchPayload [32 + 1 + 32]byte
+	fromHash := foundation.Hash{0xFE}
+	copy(searchPayload[:32], targetKey1[:])
+	copy(searchPayload[33:], fromHash[:])
+	searchMsg := foundation.I2NPMessage{
+		Header:  foundation.I2NPHeader{Type: foundation.I2NPDatabaseSearchReply, ID: 103, Expiration: now + 60_000},
+		Payload: searchPayload[:],
+	}
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var completedKeys []foundation.Hash
+	var searchOwners []foundation.Hash
+
+	db := controlplanenetdb.NewDatabase(foundation.Hash{1}, controlplanenetdb.DefaultBucketCapacity)
+	gen1 := db.RegisterPrivateSubDB(destA)
+
+	limits := dataplane.RouterDefaultControlQueueLimits()
+	limits.Workers = 1
+	dispatcher, err := NewControlDispatcher(db, ControlSinks{
+		DeliveryStatusFrom: func(_ dataplane.RouterI2NPSource, status foundation.I2NPDeliveryStatusMessage) error {
+			if status.MessageID == 999 {
+				close(started)
+				<-release
+			}
+			return nil
+		},
+		DatabaseStoreCompletedFor: func(_ context.Context, owner foundation.Hash, store foundation.I2NPDatabaseStoreMessage) {
+			if owner == destA {
+				completedKeys = append(completedKeys, store.Key)
+			}
+		},
+		DatabaseSearchReplyFor: func(_ context.Context, owner foundation.Hash, _ foundation.I2NPDatabaseSearchReplyMessage) error {
+			searchOwners = append(searchOwners, owner)
+			return nil
+		},
+	}, ControlDispatcherConfig{QueueLimits: limits})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if closeErr := dispatcher.Close(); closeErr != nil {
+			t.Error(closeErr)
+		}
+	}()
+	if err := dispatcher.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	// Pin the single worker goroutine so subsequent replies stay queued in ControlQueue.
+	var blockerPayload [12]byte
+	binary.BigEndian.PutUint32(blockerPayload[:4], 999)
+	binary.BigEndian.PutUint64(blockerPayload[4:], now)
+	if err := dispatcher.Enqueue(dataplane.RouterControlMessage{
+		Source:    dataplane.RouterI2NPSource{Peer: foundation.Hash{7}, Direct: true},
+		Message:   foundation.I2NPMessage{Header: foundation.I2NPHeader{Type: foundation.I2NPDeliveryStatus, ID: 999, Expiration: now + 60_000}, Payload: blockerPayload[:]},
+		NowMillis: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	<-started
+
+	// Queue private replies belonging to destA generation 1:
+	// - storeMsg1 relies on Enqueue capturing gen1 automatically.
+	// - storeMsg2 carries gen1 pre-stamped by GarlicReceiver / ReplyKeyRegistry.
+	// - searchMsg relies on Enqueue capturing gen1 automatically.
+	if err := dispatcher.Enqueue(dataplane.RouterControlMessage{
+		Source:                   dataplane.RouterI2NPSource{InboundOwner: destA},
+		Message:                  storeMsg1,
+		NowMillis:                now,
+		PrivateStore:             true,
+		AuthenticatedLookupReply: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := dispatcher.Enqueue(dataplane.RouterControlMessage{
+		Source:                   dataplane.RouterI2NPSource{InboundOwner: destA},
+		OwnerGeneration:          gen1,
+		Message:                  storeMsg2,
+		NowMillis:                now,
+		PrivateStore:             true,
+		AuthenticatedLookupReply: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := dispatcher.Enqueue(dataplane.RouterControlMessage{
+		Source:                   dataplane.RouterI2NPSource{InboundOwner: destA},
+		Message:                  searchMsg,
+		NowMillis:                now,
+		AuthenticatedLookupReply: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Destination closes and restarts under the exact same identity while the
+	// old replies are still queued in ControlQueue.
+	db.RemovePrivateSubDB(destA)
+	gen2 := db.RegisterPrivateSubDB(destA)
+	if gen2 <= gen1 {
+		t.Fatalf("restarted generation = %d, want > %d", gen2, gen1)
+	}
+
+	// Late pre-stamped gen1 reply arriving after restart must be dropped at Enqueue.
+	if err := dispatcher.Enqueue(dataplane.RouterControlMessage{
+		Source:                   dataplane.RouterI2NPSource{InboundOwner: destA},
+		OwnerGeneration:          gen1,
+		Message:                  storeMsg2,
+		NowMillis:                now,
+		PrivateStore:             true,
+		AuthenticatedLookupReply: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	close(release)
+	if err := dispatcher.WaitIdle(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, ok := db.LeaseSet2For(destA, targetKey1); ok {
+		t.Fatal("queued gen1 LeaseSet2 survived destination restart into gen2 cache")
+	}
+	if _, ok := db.LeaseSet2For(destA, targetKey2); ok {
+		t.Fatal("pre-stamped gen1 LeaseSet2 survived destination restart into gen2 cache")
+	}
+	if len(completedKeys) != 0 {
+		t.Fatalf("queued gen1 DatabaseStore completed gen2 lookups: %v", completedKeys)
+	}
+	if len(searchOwners) != 0 {
+		t.Fatalf("queued gen1 DatabaseSearchReply delivered to gen2 RequestManager: %v", searchOwners)
+	}
+
+	// Fresh gen2 replies must be admitted and delivered normally.
+	if err := dispatcher.Enqueue(dataplane.RouterControlMessage{
+		Source:                   dataplane.RouterI2NPSource{InboundOwner: destA},
+		OwnerGeneration:          gen2,
+		Message:                  storeMsg1,
+		NowMillis:                now,
+		PrivateStore:             true,
+		AuthenticatedLookupReply: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := dispatcher.Enqueue(dataplane.RouterControlMessage{
+		Source:                   dataplane.RouterI2NPSource{InboundOwner: destA},
+		Message:                  searchMsg,
+		NowMillis:                now,
+		AuthenticatedLookupReply: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := dispatcher.WaitIdle(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := db.LeaseSet2For(destA, targetKey1); !ok {
+		t.Fatal("fresh gen2 LeaseSet2 was not admitted into gen2 cache")
+	}
+	if len(completedKeys) != 1 || completedKeys[0] != targetKey1 {
+		t.Fatalf("gen2 completedKeys = %v, want [%x]", completedKeys, targetKey1[:4])
+	}
+	if len(searchOwners) != 1 || searchOwners[0] != destA {
+		t.Fatalf("gen2 searchOwners = %v, want [%x]", searchOwners, destA[:4])
+	}
+}

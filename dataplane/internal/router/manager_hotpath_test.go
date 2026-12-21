@@ -157,7 +157,7 @@ func BenchmarkSSU2ManagerDataSendFraming(b *testing.B) {
 		started:        true,
 		ctx:            context.Background(),
 		sessionsByID:   map[uint64]*ssu2TransportSession{7: session},
-		sessionsByPeer: map[foundation.Hash]*ssu2TransportSession{foundation.Hash{}: session},
+		sessionsByPeer: map[foundation.Hash]*ssu2TransportSession{{}: session},
 		bindings:       TransportBindings{Clock: transportTestClock{now: time.Unix(1, 0)}},
 		egressFree:     free,
 		egressQueue:    queue,

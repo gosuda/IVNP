@@ -785,10 +785,17 @@ func (f *destinationRuntimeFactory) create(name string, local *foundation.LocalD
 			_ = health.Close()
 		}
 	}()
+	ownerGen := f.database.RegisterPrivateSubDB(owner)
+	releaseSubDB := true
+	defer func() {
+		if releaseSubDB {
+			f.database.RemovePrivateSubDB(owner)
+		}
+	}()
 	requestPath := destinationRequestPath{pool: pool, tunnels: f.tunnels, maintainer: maintainer, now: f.now}
 	replyRoute := daemonReplyRoute{maintainer: requestPath, now: f.now}
 	requests, err := netdb.NewRequestManager(f.database, muxRequestSender{
-		owner:  owner,
+		owner: owner, ownerGen: ownerGen,
 		sender: f.transport, tunnels: requestPath, pairs: requestPath, now: f.now, replyKeys: f.replyKeys,
 		private:             true,
 		staticKeyLookup:     tunnel.NewNetDBBuildStaticKeyLookup(f.database.Routers()),
@@ -842,13 +849,6 @@ func (f *destinationRuntimeFactory) create(name string, local *foundation.LocalD
 			return nil, err
 		}
 	}
-	f.database.RegisterPrivateSubDB(owner)
-	releaseSubDB := true
-	defer func() {
-		if releaseSubDB {
-			f.database.RemovePrivateSubDB(owner)
-		}
-	}()
 	localDelivery := func(message foundation.I2NPMessage) error {
 		return f.service.HandleDestinationInboundI2NP(owner, message, f.now(), false)
 	}
@@ -1006,7 +1006,7 @@ func (f *destinationRuntimeFactory) create(name string, local *foundation.LocalD
 		f.publishers.register(published),
 	)
 	runtime.maintenanceMu.Unlock()
-	removeGarlic, registerErr := f.garlicReceiver.RegisterDestination(owner, dataplane.RouterGarlicDestination{Ratchet: ratchet, ReserveRatchetReply: sender.ReserveRatchetReply, Limiter: rxBandwidth})
+	removeGarlic, registerErr := f.garlicReceiver.RegisterDestination(owner, dataplane.RouterGarlicDestination{Ratchet: ratchet, ReserveRatchetReply: sender.ReserveRatchetReply, Limiter: rxBandwidth, OwnerGeneration: ownerGen})
 	if registerErr != nil {
 		runtime.release()
 		releaseDestination, releaseRatchet, releaseSubDB = false, false, false

@@ -354,13 +354,25 @@ func (d *Database) HandleDatabaseStoreAsPublished(store foundation.I2NPDatabaseS
 // as trusted and LeaseSets enter owner's isolated private SubDB; a published
 // store was pushed by a peer and its RouterInfo is retained as untrusted while
 // LeaseSets enter the public floodfill SubDB.
-func (d *Database) HandleDatabaseStoreForOwner(owner foundation.Hash, store foundation.I2NPDatabaseStoreMessage, _ bool, seenAt uint64, published bool) error {
+func (d *Database) HandleDatabaseStoreForOwner(owner foundation.Hash, store foundation.I2NPDatabaseStoreMessage, floodfill bool, seenAt uint64, published bool) error {
+	return d.HandleDatabaseStoreForOwnerGeneration(owner, 0, store, floodfill, seenAt, published)
+}
+
+// HandleDatabaseStoreForOwnerGeneration behaves like HandleDatabaseStoreForOwner
+// while additionally pinning private destination-scoped admissions to ownerGen
+// (captured at receive/enqueue time) so queued replies cannot survive a
+// destination restart under the same identity.
+func (d *Database) HandleDatabaseStoreForOwnerGeneration(owner foundation.Hash, ownerGen uint64, store foundation.I2NPDatabaseStoreMessage, _ bool, seenAt uint64, published bool) error {
 	var err error
 	switch store.Type {
 	case foundation.I2NPStoreRouterInfo:
-		err = d.storeRouterInfo(store, seenAt, routerTrust(!published))
+		if !published && owner != (foundation.Hash{}) && !d.PrivateSubDBMatchesGeneration(owner, ownerGen) {
+			err = ErrPrivateSubDBInactive
+		} else {
+			err = d.storeRouterInfo(store, seenAt, routerTrust(!published))
+		}
 	case foundation.I2NPStoreLeaseSet, foundation.I2NPStoreLeaseSet2, foundation.I2NPStoreMetaLeaseSet, foundation.I2NPStoreEncryptedLeaseSet:
-		err = d.storeLeaseInSubDB(owner, store, seenAt, published)
+		err = d.storeLeaseInSubDB(owner, ownerGen, store, seenAt, published)
 	default:
 		err = ErrStoreUnsupported
 	}
@@ -387,19 +399,20 @@ func (d *Database) recordStoreOutcome(err error) error {
 func (d *Database) AdmitPrivateLeaseSet(owner foundation.Hash, store foundation.I2NPDatabaseStoreMessage, seenAt uint64) error {
 	switch store.Type {
 	case foundation.I2NPStoreLeaseSet, foundation.I2NPStoreLeaseSet2, foundation.I2NPStoreMetaLeaseSet, foundation.I2NPStoreEncryptedLeaseSet:
-		return d.recordStoreOutcome(d.storeLeaseInSubDB(owner, store, seenAt, false))
+		return d.recordStoreOutcome(d.storeLeaseInSubDB(owner, 0, store, seenAt, false))
 	default:
 		return d.recordStoreOutcome(ErrStoreUnsupported)
 	}
 }
 
 // RegisterPrivateSubDB activates an isolated per-destination private SubDB for
-// owner with a fresh monotonic generation and clears any stale entries for
-// owner. Once called on a Database, only currently registered owners may admit
-// into privateSubDBs, preventing shutdown resurrection races.
-func (d *Database) RegisterPrivateSubDB(owner foundation.Hash) {
+// owner with a fresh monotonic generation, clears any stale entries for owner,
+// and returns the assigned generation. Once called on a Database, only
+// currently registered owners may admit into privateSubDBs, preventing shutdown
+// resurrection and restart-overlap races.
+func (d *Database) RegisterPrivateSubDB(owner foundation.Hash) uint64 {
 	if d == nil || owner == (foundation.Hash{}) {
-		return
+		return 0
 	}
 	d.leasesMu.Lock()
 	d.enforcePrivateSubDBOwners = true
@@ -407,12 +420,44 @@ func (d *Database) RegisterPrivateSubDB(owner foundation.Hash) {
 		d.privateSubDBOwners = make(map[foundation.Hash]uint64)
 	}
 	d.nextSubDBGen++
-	d.privateSubDBOwners[owner] = d.nextSubDBGen
+	gen := d.nextSubDBGen
+	d.privateSubDBOwners[owner] = gen
 	if _, ok := d.privateSubDBs[owner]; ok {
 		delete(d.privateSubDBs, owner)
 		d.nextLeaseRev++
 	}
 	d.leasesMu.Unlock()
+	return gen
+}
+
+// PrivateSubDBGeneration returns owner's active private SubDB generation,
+// whether owner registration enforcement is enabled on d, and whether owner is
+// currently registered.
+func (d *Database) PrivateSubDBGeneration(owner foundation.Hash) (gen uint64, enforced, active bool) {
+	if d == nil || owner == (foundation.Hash{}) {
+		return 0, false, false
+	}
+	d.leasesMu.RLock()
+	enforced = d.enforcePrivateSubDBOwners
+	gen, active = d.privateSubDBOwners[owner]
+	d.leasesMu.RUnlock()
+	return gen, enforced, active
+}
+
+// PrivateSubDBMatchesGeneration reports whether owner is active and matches
+// expectedGen (or whether owner registration enforcement is disabled and
+// expectedGen is zero).
+func (d *Database) PrivateSubDBMatchesGeneration(owner foundation.Hash, expectedGen uint64) bool {
+	if d == nil || owner == (foundation.Hash{}) {
+		return true
+	}
+	d.leasesMu.RLock()
+	defer d.leasesMu.RUnlock()
+	if !d.enforcePrivateSubDBOwners {
+		return expectedGen == 0
+	}
+	curGen, active := d.privateSubDBOwners[owner]
+	return active && (expectedGen == 0 || curGen == expectedGen)
 }
 
 // RemovePrivateSubDB deletes all private cached LeaseSets belonging to owner
@@ -674,17 +719,20 @@ func isIdenticalActiveLocalLease(e localLeaseEntry, store foundation.I2NPDatabas
 	return bytes.Equal(e.raw, store.Data)
 }
 
-func (d *Database) storeLeaseInSubDB(owner foundation.Hash, store foundation.I2NPDatabaseStoreMessage, seenAt uint64, published bool) error {
+func (d *Database) storeLeaseInSubDB(owner foundation.Hash, expectedGen uint64, store foundation.I2NPDatabaseStoreMessage, seenAt uint64, published bool) error {
 	var ownerGen uint64
 	scopedPrivate := !published && owner != (foundation.Hash{})
 	d.leasesMu.RLock()
 	if scopedPrivate && d.enforcePrivateSubDBOwners {
 		var active bool
 		ownerGen, active = d.privateSubDBOwners[owner]
-		if !active {
+		if !active || (expectedGen != 0 && ownerGen != expectedGen) {
 			d.leasesMu.RUnlock()
 			return ErrPrivateSubDBInactive
 		}
+	} else if scopedPrivate && expectedGen != 0 {
+		d.leasesMu.RUnlock()
+		return ErrPrivateSubDBInactive
 	}
 	var existingTable *leaseTable
 	if published {

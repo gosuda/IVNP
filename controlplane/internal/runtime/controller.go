@@ -4240,6 +4240,7 @@ type requestPairSource interface {
 
 type muxRequestSender struct {
 	owner               foundation.Hash
+	ownerGen            uint64
 	sender              dataplane.TunnelSender
 	tunnels             requestTunnelSender
 	pairs               requestPairSource
@@ -4295,6 +4296,7 @@ func (s muxRequestSender) Send(ctx context.Context, peer netdb.RouterRef, messag
 			return err
 		}
 		replyKey.ExpiresAt = saturatingAddUint64(message.Header.Expiration, daemonLookupReplyKeyGraceMillis)
+		replyKey.OwnerGeneration = s.ownerGen
 		replyKey.Kind = replyKind
 		replyKey.Owner = s.owner
 		replyKey.LookupKey = lookup.Key

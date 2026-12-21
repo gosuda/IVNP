@@ -24,10 +24,15 @@ var (
 // ControlMessage retains authenticated provenance across the asynchronous handoff.
 // Message.Payload belongs to the caller until Enqueue returns; handlers receive a copy.
 type ControlMessage struct {
-	Source        I2NPSource
-	Message       foundation.I2NPMessage
-	NowMillis     uint64
-	FromFloodfill bool
+	Source    I2NPSource
+	Message   foundation.I2NPMessage
+	NowMillis uint64
+	// OwnerGeneration pins a destination-scoped control message to the owning
+	// destination's private SubDB registration generation at receive/enqueue
+	// time so queued replies cannot survive a destination restart under the
+	// same identity. Zero indicates an unscoped or unenforced caller.
+	OwnerGeneration uint64
+	FromFloodfill   bool
 	// PrivateStore is a control-plane admission decision, never a wire flag.
 	PrivateStore bool
 	// AuthenticatedLookupReply marks DatabaseStore/DatabaseSearchReply frames

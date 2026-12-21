@@ -406,14 +406,18 @@ func (s *Service) acceptsControl(message foundation.I2NPMessage) bool {
 
 // HandleGarlicCloveSet dispatches decrypted garlic cloves through I2NP replay filters and sinks.
 func (s *Service) HandleGarlicCloveSet(set dataplanegarlic.CloveSet, nowMillis uint64, fromFloodfill bool) error {
-	return s.handleGarlicCloveSet(foundation.Hash{}, set, nowMillis, fromFloodfill)
+	return s.handleGarlicCloveSet(foundation.Hash{}, 0, set, nowMillis, fromFloodfill)
 }
 
 func (s *Service) handleDestinationGarlicCloveSet(destination foundation.Hash, set dataplanegarlic.CloveSet, nowMillis uint64, fromFloodfill bool) error {
-	return s.handleGarlicCloveSet(destination, set, nowMillis, fromFloodfill)
+	return s.handleGarlicCloveSet(destination, 0, set, nowMillis, fromFloodfill)
 }
 
-func (s *Service) handleGarlicCloveSet(destination foundation.Hash, set dataplanegarlic.CloveSet, nowMillis uint64, fromFloodfill bool) error {
+func (s *Service) handleDestinationGarlicCloveSetForGen(destination foundation.Hash, ownerGen uint64, set dataplanegarlic.CloveSet, nowMillis uint64, fromFloodfill bool) error {
+	return s.handleGarlicCloveSet(destination, ownerGen, set, nowMillis, fromFloodfill)
+}
+
+func (s *Service) handleGarlicCloveSet(destination foundation.Hash, ownerGen uint64, set dataplanegarlic.CloveSet, nowMillis uint64, fromFloodfill bool) error {
 	if err := validateI2NPExpiration(set.Expiration, nowMillis); err != nil {
 		return err
 	}
@@ -462,7 +466,7 @@ func (s *Service) handleGarlicCloveSet(destination foundation.Hash, set dataplan
 			continue
 		}
 		if destination != (foundation.Hash{}) {
-			err = s.dispatchPreparedDestinationClove(destination, foundation.Hash{}, delivery, clove.Message, nowMillis)
+			err = s.dispatchPreparedDestinationClove(destination, ownerGen, foundation.Hash{}, delivery, clove.Message, nowMillis)
 		} else {
 			err = s.dispatchPreparedClove(foundation.Hash{}, delivery, clove.Message, prepared, nowMillis, fromFloodfill)
 		}
@@ -521,7 +525,7 @@ func bundledLeaseSetStore(source foundation.Hash, payload []byte) bool {
 // dispatchDestinationClove confines, admits and dispatches one clove of Garlic
 // decrypted with local Destination destination's keys.
 func (s *Service) dispatchDestinationClove(destination, source foundation.Hash, delivery dataplanegarlic.Delivery, message foundation.I2NPMessage, nowMillis uint64) error {
-	return s.dispatchDestinationCloveInternal(destination, source, delivery, message, nowMillis, false)
+	return s.dispatchDestinationCloveInternal(destination, 0, source, delivery, message, nowMillis, false)
 }
 
 // dispatchAuthenticatedDestinationClove dispatches a clove unwrapped from an
@@ -529,10 +533,10 @@ func (s *Service) dispatchDestinationClove(destination, source foundation.Hash, 
 // atomically by RatchetManager, skipping redundant global I2NP replay tracking
 // for I2NPData payloads.
 func (s *Service) dispatchAuthenticatedDestinationClove(destination, source foundation.Hash, delivery dataplanegarlic.Delivery, message foundation.I2NPMessage, nowMillis uint64) error {
-	return s.dispatchDestinationCloveInternal(destination, source, delivery, message, nowMillis, true)
+	return s.dispatchDestinationCloveInternal(destination, 0, source, delivery, message, nowMillis, true)
 }
 
-func (s *Service) dispatchDestinationCloveInternal(destination, source foundation.Hash, delivery dataplanegarlic.Delivery, message foundation.I2NPMessage, nowMillis uint64, authenticatedUnique bool) error {
+func (s *Service) dispatchDestinationCloveInternal(destination foundation.Hash, ownerGen uint64, source foundation.Hash, delivery dataplanegarlic.Delivery, message foundation.I2NPMessage, nowMillis uint64, authenticatedUnique bool) error {
 	delivery, err := destinationCloveDelivery(destination, source, delivery, message)
 	if err != nil {
 		if errors.Is(err, errDestinationCloveDropped) {
@@ -549,23 +553,24 @@ func (s *Service) dispatchDestinationCloveInternal(destination, source foundatio
 			return ErrDuplicate
 		}
 	}
-	return s.dispatchPreparedDestinationClove(destination, source, delivery, message, nowMillis)
+	return s.dispatchPreparedDestinationClove(destination, ownerGen, source, delivery, message, nowMillis)
 }
 
 // dispatchPreparedDestinationClove hands a confined clove to its Destination,
 // or a sender-bound bundled LeaseSet to control as a private store confined to
 // destination's own SubDB (never published, flooded, acknowledged, or shared
 // with co-located destinations).
-func (s *Service) dispatchPreparedDestinationClove(destination, source foundation.Hash, delivery dataplanegarlic.Delivery, message foundation.I2NPMessage, nowMillis uint64) error {
+func (s *Service) dispatchPreparedDestinationClove(destination foundation.Hash, ownerGen uint64, source foundation.Hash, delivery dataplanegarlic.Delivery, message foundation.I2NPMessage, nowMillis uint64) error {
 	switch delivery.Type {
 	case dataplanegarlic.DeliveryDestination:
 		return s.sinks.Destination(source, delivery.To, message)
 	case dataplanegarlic.DeliveryLocal:
 		return s.sinks.Control.Enqueue(ControlMessage{
-			Source:       I2NPSource{InboundOwner: destination},
-			Message:      message,
-			NowMillis:    nowMillis,
-			PrivateStore: true,
+			Source:          I2NPSource{InboundOwner: destination},
+			OwnerGeneration: ownerGen,
+			Message:         message,
+			NowMillis:       nowMillis,
+			PrivateStore:    true,
 		})
 	}
 	return errDestinationClove
@@ -632,6 +637,7 @@ func (s *Service) dispatchOneTimeLookupReply(source I2NPSource, key dataplanegar
 		}
 		return s.sinks.Control.Enqueue(ControlMessage{
 			Source:                   replySource,
+			OwnerGeneration:          key.OwnerGeneration,
 			Message:                  message,
 			NowMillis:                nowMillis,
 			PrivateStore:             true,
@@ -656,6 +662,7 @@ func (s *Service) dispatchOneTimeLookupReply(source I2NPSource, key dataplanegar
 		}
 		return s.sinks.Control.Enqueue(ControlMessage{
 			Source:                   replySource,
+			OwnerGeneration:          key.OwnerGeneration,
 			Message:                  message,
 			NowMillis:                nowMillis,
 			AuthenticatedLookupReply: true,

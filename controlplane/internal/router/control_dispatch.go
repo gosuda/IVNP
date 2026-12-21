@@ -102,13 +102,31 @@ func (d *ControlDispatcher) hasDatabaseStoreExpecter() bool {
 	return d.sinks.DatabaseStoreExpectedFor != nil || d.sinks.DatabaseStoreExpected != nil
 }
 
+func (d *ControlDispatcher) captureOrVerifyOwnerGeneration(owner foundation.Hash, existing uint64) (uint64, bool) {
+	if d.database == nil || owner == (foundation.Hash{}) {
+		return existing, true
+	}
+	if existing != 0 {
+		return existing, d.database.PrivateSubDBMatchesGeneration(owner, existing)
+	}
+	gen, enforced, active := d.database.PrivateSubDBGeneration(owner)
+	if !enforced {
+		return 0, true
+	}
+	if !active {
+		return 0, false
+	}
+	return gen, true
+}
+
 func (d *ControlDispatcher) Enqueue(incoming dataplane.RouterControlMessage) error {
+	owner := incoming.Source.InboundOwner
 	switch incoming.Message.Header.Type {
 	case foundation.I2NPDatabaseStore:
 		// Client inbound tunnel DatabaseStores must arrive through an
 		// authenticated Garlic clove (sender-bound bundled LeaseSet or
 		// Proposal 154 ECIES lookup reply), never as unencrypted outer frames.
-		if !incoming.PrivateStore && incoming.Source.InboundOwner == (foundation.Hash{}) && d.hasDatabaseStoreExpecter() {
+		if !incoming.PrivateStore && owner == (foundation.Hash{}) && d.hasDatabaseStoreExpecter() {
 			// Classify expected replies from the 37-byte (Key, Type, ReplyToken)
 			// header prefix so HandleControl performs full I2NPParseDatabaseStore
 			// validation only once.
@@ -120,7 +138,7 @@ func (d *ControlDispatcher) Enqueue(incoming dataplane.RouterControlMessage) err
 				header.ReplyToken = binary.BigEndian.Uint32(payload[33:37])
 				if header.Key != (foundation.Hash{}) && canClassifyPrivateStore(header, incoming.Source) {
 					// A queued reply may outlive the request that made its contents private.
-					incoming.PrivateStore = d.expectsDatabaseStore(incoming.Source.InboundOwner, header)
+					incoming.PrivateStore = d.expectsDatabaseStore(owner, header)
 				}
 			}
 		}
@@ -130,9 +148,23 @@ func (d *ControlDispatcher) Enqueue(incoming dataplane.RouterControlMessage) err
 		if isInboundTunnelControlSource(incoming.Source) && !incoming.PrivateStore {
 			return nil
 		}
+		if owner != (foundation.Hash{}) {
+			gen, ok := d.captureOrVerifyOwnerGeneration(owner, incoming.OwnerGeneration)
+			if !ok {
+				return nil
+			}
+			incoming.OwnerGeneration = gen
+		}
 	case foundation.I2NPDatabaseSearchReply:
-		if incoming.Source.InboundOwner != (foundation.Hash{}) && !incoming.AuthenticatedLookupReply {
+		if owner != (foundation.Hash{}) && !incoming.AuthenticatedLookupReply {
 			return nil
+		}
+		if owner != (foundation.Hash{}) {
+			gen, ok := d.captureOrVerifyOwnerGeneration(owner, incoming.OwnerGeneration)
+			if !ok {
+				return nil
+			}
+			incoming.OwnerGeneration = gen
 		}
 	}
 	return d.queue.Enqueue(incoming)
@@ -193,7 +225,7 @@ func (d *ControlDispatcher) HandleControl(ctx context.Context, incoming dataplan
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := d.database.HandleDatabaseStoreForOwner(owner, store, incoming.FromFloodfill, incoming.NowMillis, !private); err != nil {
+		if err := d.database.HandleDatabaseStoreForOwnerGeneration(owner, incoming.OwnerGeneration, store, incoming.FromFloodfill, incoming.NowMillis, !private); err != nil {
 			if errors.Is(err, controlplanenetdb.ErrPrivateSubDBInactive) {
 				return nil
 			}
@@ -203,6 +235,9 @@ func (d *ControlDispatcher) HandleControl(ctx context.Context, incoming dataplan
 		// domain (preventing unsolicited direct/transit RouterInfo or LeaseSet
 		// pushes from acting as cross-domain lookup wakeup oracles).
 		if private {
+			if owner != (foundation.Hash{}) && !d.database.PrivateSubDBMatchesGeneration(owner, incoming.OwnerGeneration) {
+				return nil
+			}
 			d.completePrivateDatabaseStore(ctx, owner, store)
 		}
 		if store.ReplyToken == 0 || private {
@@ -232,7 +267,11 @@ func (d *ControlDispatcher) HandleControl(ctx context.Context, incoming dataplan
 		if incoming.Source.Transit {
 			return nil
 		}
-		if incoming.Source.InboundOwner != (foundation.Hash{}) && !incoming.AuthenticatedLookupReply {
+		owner := incoming.Source.InboundOwner
+		if owner != (foundation.Hash{}) && !incoming.AuthenticatedLookupReply {
+			return nil
+		}
+		if owner != (foundation.Hash{}) && d.database != nil && !d.database.PrivateSubDBMatchesGeneration(owner, incoming.OwnerGeneration) {
 			return nil
 		}
 		reply, err := foundation.I2NPParseDatabaseSearchReply(message.Payload)
