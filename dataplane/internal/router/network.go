@@ -4,8 +4,10 @@ import (
 	"context"
 	"net"
 	"net/netip"
+	"syscall"
 
 	"gosuda.org/ivnp/dataplane/internal/transport/ssu2"
+	"gosuda.org/ivnp/dataplane/internal/transport/veil"
 )
 
 // Endpoint identifies a socket endpoint. SocketRuntime implementations define
@@ -82,6 +84,62 @@ func IsNativeSocketRuntime(rt SocketRuntime) bool {
 	default:
 		return false
 	}
+}
+
+// NativeSocketControl returns the Dialer.Control hook from a
+// *NativeSocketRuntime (unwrapping *SharedPortMux recursively), or nil when
+// none is configured.
+func NativeSocketControl(rt SocketRuntime) func(string, string, syscall.RawConn) error {
+	switch v := rt.(type) {
+	case *NativeSocketRuntime:
+		if v == nil {
+			return nil
+		}
+		return v.Dialer.Control
+	case *SharedPortMux:
+		if v == nil {
+			return nil
+		}
+		return NativeSocketControl(v.base)
+	default:
+		return nil
+	}
+}
+
+// OriginProfile holds an opaque, lock-free calibrated Veil origin server
+// fingerprint shared between control-plane calibration and inbound VTLS/VQUIC
+// handshakes without exposing internal veil profile types across layers.
+type OriginProfile struct {
+	cache veil.OriginProfileCache
+}
+
+// Refresh probes fallbackAddr for sni (enforcing public-unicast SSRF guards)
+// and atomically updates the cached profile only on success.
+func (p *OriginProfile) Refresh(
+	ctx context.Context,
+	fallbackAddr, sni string,
+	socketControl func(string, string, syscall.RawConn) error,
+) error {
+	if p == nil {
+		return veil.ErrOriginProbeRejected
+	}
+	return p.cache.Refresh(ctx, fallbackAddr, sni, socketControl)
+}
+
+// Calibrated reports whether at least one origin probe succeeded.
+func (p *OriginProfile) Calibrated() bool {
+	if p == nil {
+		return false
+	}
+	_, ok := p.cache.Load()
+	return ok
+}
+
+func (p *OriginProfile) rawCache() *veil.OriginProfileCache {
+	if p == nil {
+		return nil
+	}
+	return &p.cache
 }
 
 func (n *NativeSocketRuntime) ListenStream(ctx context.Context, endpoint Endpoint) (net.Listener, error) {

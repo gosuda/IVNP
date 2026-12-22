@@ -474,7 +474,7 @@ func (f ListenerFuncs) ListenPacket(ctx context.Context, network, address string
 type nativeListener struct{}
 
 func (nativeListener) Listen(ctx context.Context, network, address string) (net.Listener, error) {
-	var lc net.ListenConfig
+	lc := net.ListenConfig{KeepAlive: -1}
 	lc.SetMultipathTCP(false)
 	return lc.Listen(ctx, network, address)
 }

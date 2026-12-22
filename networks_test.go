@@ -713,6 +713,19 @@ func TestAuditHardeningConfigGuards(t *testing.T) {
 		t.Fatalf("WithListen left OutboundOnly set: ntcp2=%+v ssu2=%+v", specs[0].Operating.NTCP2, specs[0].Operating.SSU2)
 	}
 
+	// NewClientNetwork + WithVTLS/WithVQUIC must preserve client NAT keepalive defaults.
+	clientVeilSpecs, _, err := networkSpecs(NewRouterConfig(NewClientNetwork("edge_veil", 79,
+		WithVTLS(VeilTransportConfig{TransportConfig: TransportConfig{Enabled: true, OutboundOnly: true}}),
+		WithVQUIC(VeilTransportConfig{TransportConfig: TransportConfig{Enabled: true, OutboundOnly: true}}),
+	)))
+	if err != nil {
+		t.Fatalf("NewClientNetwork with VTLS/VQUIC failed: %v", err)
+	}
+	if clientVeilSpecs[0].Operating.VTLS.Keepalive != 45*time.Second || clientVeilSpecs[0].Operating.VQUIC.Keepalive != 22*time.Second {
+		t.Fatalf("NewClientNetwork Veil keepalives = vtls:%v vquic:%v, want 45s / 22s",
+			clientVeilSpecs[0].Operating.VTLS.Keepalive, clientVeilSpecs[0].Operating.VQUIC.Keepalive)
+	}
+
 	// SharedPort must propagate WithListen onto VTLS/VQUIC regardless of option order.
 	privVeil := NewDedicatedNetwork("corp", 77,
 		WithListen(loopback),

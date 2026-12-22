@@ -6,7 +6,6 @@ import (
 	"encoding/binary"
 	"log/slog"
 	"net"
-	"strconv"
 	"strings"
 	"time"
 
@@ -27,7 +26,7 @@ const (
 type originCalibrationTarget struct {
 	fallbackAddr string
 	sni          string
-	cache        *dataplane.VeilOriginProfileCache
+	profile      *dataplane.RouterOriginProfile
 }
 
 type originCalibrationKey struct {
@@ -53,7 +52,7 @@ func resolveCalibrationSNI(policy dataplane.VeilSNIServerPolicy, kind dataplane.
 		return fbSNI
 	}
 	for _, raw := range policy.CustomSNIs {
-		if customSNI, ok := normalizeCalibrationHostname(raw); ok {
+		if customSNI, ok := normalizeCalibrationHostname(raw); ok && policy.AllowsHost(customSNI, kind) {
 			return customSNI
 		}
 	}
@@ -61,8 +60,8 @@ func resolveCalibrationSNI(policy dataplane.VeilSNIServerPolicy, kind dataplane.
 		if !policy.Slots.Has(slotID) {
 			continue
 		}
-		if prof, ok := dataplane.VeilLookupSNISlot(slotID); ok && prof.MatchesTransport(kind) {
-			if slotSNI, ok := normalizeCalibrationHostname(prof.Host); ok {
+		if prof, ok := dataplane.VeilLookupSNISlot(slotID); ok {
+			if slotSNI, ok := normalizeCalibrationHostname(prof.Host); ok && policy.AllowsHost(slotSNI, kind) {
 				return slotSNI
 			}
 		}
@@ -86,14 +85,14 @@ func buildOriginCalibrationTargets(
 		return nil
 	}
 
-	caches := make(map[originCalibrationKey]*dataplane.VeilOriginProfileCache, 2)
+	profiles := make(map[originCalibrationKey]*dataplane.RouterOriginProfile, 2)
 	targets := make([]originCalibrationTarget, 0, 2)
 
-	addTarget := func(tr state.ConfigurationTransport, policy dataplane.VeilSNIServerPolicy, kind dataplane.VeilTransportKind, set func(*dataplane.VeilOriginProfileCache)) {
+	addTarget := func(tr state.ConfigurationTransport, policy dataplane.VeilSNIServerPolicy, kind dataplane.VeilTransportKind, set func(*dataplane.RouterOriginProfile)) {
 		if !isOriginCalibrationTransportEligible(cfg, options, tr) {
 			return
 		}
-		fallbackAddr, ok := validatePublicFallbackAddr(policy.FallbackAddr)
+		fallbackAddr, _, _, ok := netaddr.ParsePublicHostPort(policy.FallbackAddr)
 		if !ok {
 			return
 		}
@@ -102,17 +101,17 @@ func buildOriginCalibrationTargets(
 			return
 		}
 		key := originCalibrationKey{fallbackAddr: fallbackAddr, sni: sni}
-		cache, exists := caches[key]
+		profile, exists := profiles[key]
 		if !exists {
-			cache = &dataplane.VeilOriginProfileCache{}
-			caches[key] = cache
+			profile = &dataplane.RouterOriginProfile{}
+			profiles[key] = profile
 			targets = append(targets, originCalibrationTarget{
 				fallbackAddr: fallbackAddr,
 				sni:          sni,
-				cache:        cache,
+				profile:      profile,
 			})
 		}
-		set(cache)
+		set(profile)
 	}
 
 	if vtlsMgr != nil {
@@ -131,13 +130,11 @@ func isOriginCalibrationTransportEligible(cfg state.ConfigurationOperating, opti
 	if isLoopbackOrLocalhostHost(tr.Bind.Host) {
 		return false
 	}
-	if tr.Advertised.Host != "" && isLoopbackOrLocalhostHost(tr.Advertised.Host) {
-		return false
+	if tr.Advertised.Host != "" {
+		return hasPublicAdvertisedEndpoint(tr)
 	}
-	if !requirePublicPeerAddresses(cfg.Network) && !hasPublicAdvertisedEndpoint(tr) && options.Embedded {
-		return false
-	}
-	return true
+	enableAutoNAT := !options.Embedded || options.AutoNAT
+	return enableAutoNAT && requirePublicPeerAddresses(cfg.Network)
 }
 
 func hasPublicAdvertisedEndpoint(tr state.ConfigurationTransport) bool {
@@ -145,14 +142,18 @@ func hasPublicAdvertisedEndpoint(tr state.ConfigurationTransport) bool {
 	if host == "" {
 		return false
 	}
-	if ip, ok := netaddr.Parse(host); ok {
-		return netaddr.IsPublicUnicast(ip)
-	}
-	if netaddr.IsIPLiteral(host) {
+	clean := strings.TrimRight(host, ".")
+	if clean == "" || netaddr.IsLocalhostName(clean) {
 		return false
 	}
-	clean := strings.TrimRight(host, ".")
-	return clean != "" && !isCalibrationLocalhost(clean)
+	if netaddr.IsIPLiteral(host) || netaddr.IsIPLiteral(clean) {
+		if clean != host {
+			return false
+		}
+		ip, ok := netaddr.Parse(host)
+		return ok && netaddr.IsPublicUnicast(ip)
+	}
+	return true
 }
 
 func isLoopbackOrLocalhostHost(raw string) bool {
@@ -163,44 +164,15 @@ func isLoopbackOrLocalhostHost(raw string) bool {
 	if netaddr.IsLoopbackHost(host) {
 		return true
 	}
-	clean := strings.TrimRight(host, ".")
-	return isCalibrationLocalhost(clean)
-}
-
-func validatePublicFallbackAddr(addr string) (string, bool) {
-	target := strings.TrimSpace(addr)
-	host, portStr, err := net.SplitHostPort(target)
-	if err != nil {
-		return "", false
-	}
-	port, err := strconv.Atoi(portStr)
-	if err != nil || port < 1 || port > 65535 {
-		return "", false
-	}
-	cleanHost := strings.TrimRight(host, ".")
-	if cleanHost == "" || isCalibrationLocalhost(cleanHost) {
-		return "", false
-	}
-	if netaddr.IsIPLiteral(host) {
-		ip, ok := netaddr.Parse(host)
-		if !ok || !netaddr.IsPublicUnicast(ip) {
-			return "", false
-		}
-	}
-	return target, true
+	return netaddr.IsLocalhostName(host)
 }
 
 func normalizeCalibrationHostname(raw string) (string, bool) {
-	trimmed := strings.TrimSpace(raw)
-	clean := strings.TrimRight(trimmed, ".")
-	if clean == "" || netaddr.IsIPLiteral(trimmed) || netaddr.IsIPLiteral(clean) || isCalibrationLocalhost(clean) {
+	clean := strings.TrimRight(strings.TrimSpace(raw), ".")
+	if clean == "" || netaddr.IsIPLiteral(clean) || netaddr.IsLocalhostName(clean) {
 		return "", false
 	}
 	return ascii.Lower(clean), true
-}
-
-func isCalibrationLocalhost(host string) bool {
-	return ascii.EqualFold(host, "localhost") || ascii.HasSuffixFold(host, ".localhost")
 }
 
 func (d *Controller) runOriginCalibrationLoop() {
@@ -216,7 +188,7 @@ func (d *Controller) runOriginCalibrationLoop() {
 			intervalMax: originCalibrationIntervalMax,
 			cooldown:    originCalibrationCooldown,
 			refreshFn: func(ctx context.Context, target originCalibrationTarget) error {
-				return target.cache.Refresh(ctx, target.fallbackAddr, target.sni, d.socketControl, true)
+				return target.profile.Refresh(ctx, target.fallbackAddr, target.sni, d.socketControl)
 			},
 		},
 	)
@@ -262,29 +234,42 @@ func runOriginCalibrationLoopWithConfig(
 		}
 	}
 
-	lastAttempt := time.Now()
 	runPass()
+	lastAttempt := time.Now()
+	nextPeriodic := lastAttempt.Add(randomJitterDuration(cfg.intervalMin, cfg.intervalMax))
+	pendingWake := false
 
 	for {
-		timer.Reset(randomJitterDuration(cfg.intervalMin, cfg.intervalMax))
+		if ctx.Err() != nil {
+			return
+		}
+		nextDue := nextPeriodic
+		if pendingWake {
+			cooldownDue := lastAttempt.Add(cfg.cooldown)
+			if cooldownDue.Before(nextDue) {
+				nextDue = cooldownDue
+			}
+		}
+		timer.Reset(max(0, time.Until(nextDue)))
+
 		select {
 		case <-ctx.Done():
 			return
 		case <-timer.C:
-			lastAttempt = time.Now()
+			pendingWake = false
 			runPass()
+			lastAttempt = time.Now()
+			nextPeriodic = lastAttempt.Add(randomJitterDuration(cfg.intervalMin, cfg.intervalMax))
 		case <-wake:
-			if !timer.Stop() {
-				select {
-				case <-timer.C:
-				default:
-				}
-			}
+			timer.Stop()
 			if time.Since(lastAttempt) < cfg.cooldown {
+				pendingWake = true
 				continue
 			}
-			lastAttempt = time.Now()
+			pendingWake = false
 			runPass()
+			lastAttempt = time.Now()
+			nextPeriodic = lastAttempt.Add(randomJitterDuration(cfg.intervalMin, cfg.intervalMax))
 		}
 	}
 }

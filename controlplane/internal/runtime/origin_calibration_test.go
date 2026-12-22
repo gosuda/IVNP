@@ -61,6 +61,7 @@ func TestResolveCalibrationSNIPrecedence(t *testing.T) {
 
 	// 3. IP-literal FallbackAddr with no CustomSNIs falls back to active slot matching transport.
 	p3 := dataplane.VeilSNIServerPolicy{
+		DBVersion:    dataplane.VeilSNIDBVersion,
 		FallbackAddr: "198.51.100.10:443",
 		Slots:        slot0,
 	}
@@ -68,7 +69,41 @@ func TestResolveCalibrationSNIPrecedence(t *testing.T) {
 		t.Fatalf("p3 SNI = %q, want %q", got, prof0.Host)
 	}
 
-	// 4. Non-allowed FallbackAddr hostname without CustomSNIs/Slots falls back to FallbackAddr hostname.
+	// 4. Deprecated slot (slot 1 oscdn.apple.com) is skipped in favor of active slot 2 (mesu.apple.com).
+	var deprecatedAndActive dataplane.VeilSNISlotBitset
+	deprecatedAndActive.Set(1)
+	deprecatedAndActive.Set(2)
+	prof2, ok := dataplane.VeilLookupSNISlot(2)
+	if !ok {
+		t.Fatal("expected SNI slot 2")
+	}
+	pDeprecated := dataplane.VeilSNIServerPolicy{
+		DBVersion:    dataplane.VeilSNIDBVersion,
+		FallbackAddr: "198.51.100.10:443",
+		Slots:        deprecatedAndActive,
+	}
+	if got := resolveCalibrationSNI(pDeprecated, dataplane.VeilTransportVTLS); got != prof2.Host {
+		t.Fatalf("deprecated+active slot SNI = %q, want active slot %q", got, prof2.Host)
+	}
+
+	// 5. TCP-only slot (slot 0) is skipped for VQUIC in favor of a QUIC-capable slot (slot 10).
+	var tcpAndQuic dataplane.VeilSNISlotBitset
+	tcpAndQuic.Set(0)
+	tcpAndQuic.Set(10)
+	prof10, ok := dataplane.VeilLookupSNISlot(10)
+	if !ok {
+		t.Fatal("expected SNI slot 10")
+	}
+	pQuic := dataplane.VeilSNIServerPolicy{
+		DBVersion:    dataplane.VeilSNIDBVersion,
+		FallbackAddr: "198.51.100.10:443",
+		Slots:        tcpAndQuic,
+	}
+	if got := resolveCalibrationSNI(pQuic, dataplane.VeilTransportVQUIC); got != prof10.Host {
+		t.Fatalf("VQUIC slot SNI = %q, want QUIC slot %q", got, prof10.Host)
+	}
+
+	// 6. Non-allowed FallbackAddr hostname without CustomSNIs/Slots falls back to FallbackAddr hostname.
 	p4 := dataplane.VeilSNIServerPolicy{
 		FallbackAddr: "origin.example.net:443",
 	}
@@ -76,7 +111,7 @@ func TestResolveCalibrationSNIPrecedence(t *testing.T) {
 		t.Fatalf("p4 SNI = %q, want origin.example.net", got)
 	}
 
-	// 5. IP-literal FallbackAddr with no CustomSNIs and no Slots returns empty string.
+	// 7. IP-literal FallbackAddr with no CustomSNIs and no Slots returns empty string.
 	p5 := dataplane.VeilSNIServerPolicy{
 		FallbackAddr: "198.51.100.10:443",
 	}
@@ -121,9 +156,9 @@ func TestBuildOriginCalibrationTargetsEligibilityAndDedup(t *testing.T) {
 		CustomSNIs:   []string{"fonts.gstatic.com"},
 	}
 
-	// Shared fallback target across VTLS + VQUIC deduplicates to 1 target & 1 cache.
+	// Shared fallback target across VTLS + VQUIC deduplicates to 1 target & 1 profile.
 	targets := buildOriginCalibrationTargets(baseCfg, ControllerOptions{}, false, vtlsMgr, policy, vquicMgr, policy)
-	if len(targets) != 1 || targets[0].fallbackAddr != "fonts.gstatic.com:443" || targets[0].sni != "fonts.gstatic.com" || targets[0].cache == nil {
+	if len(targets) != 1 || targets[0].fallbackAddr != "fonts.gstatic.com:443" || targets[0].sni != "fonts.gstatic.com" || targets[0].profile == nil {
 		t.Fatalf("deduplicated targets = %+v, want 1 shared target", targets)
 	}
 
@@ -158,25 +193,48 @@ func TestBuildOriginCalibrationTargetsEligibilityAndDedup(t *testing.T) {
 		t.Fatalf("loopback bind targets = %d, want 0", len(got))
 	}
 
-	// Guard: embedded with non-public peer policy and no public advertised endpoint excluded.
-	embPrivateCfg := baseCfg
-	embPrivateCfg.Network.PeerAddressPolicy = state.ConfigurationPeerAddressPolicyAny
-	if got := buildOriginCalibrationTargets(embPrivateCfg, ControllerOptions{Embedded: true}, false, vtlsMgr, policy, vquicMgr, policy); len(got) != 0 {
-		t.Fatalf("embedded non-public targets = %d, want 0", len(got))
+	// Guard: unadvertised embedded node without AutoNAT (e.g. default IVNPNetwork()) is excluded.
+	if got := buildOriginCalibrationTargets(baseCfg, ControllerOptions{Embedded: true, AutoNAT: false}, false, vtlsMgr, policy, vquicMgr, policy); len(got) != 0 {
+		t.Fatalf("unadvertised embedded without AutoNAT targets = %d, want 0", len(got))
 	}
-	// Non-embedded daemon with allow_private policy and non-loopback bind IS allowed.
-	if got := buildOriginCalibrationTargets(embPrivateCfg, ControllerOptions{Embedded: false}, false, vtlsMgr, policy, vquicMgr, policy); len(got) != 1 {
-		t.Fatalf("non-embedded daemon targets = %d, want 1", len(got))
+	// Embedded node with AutoNAT enabled on PublicOnly IS eligible.
+	if got := buildOriginCalibrationTargets(baseCfg, ControllerOptions{Embedded: true, AutoNAT: true}, false, vtlsMgr, policy, vquicMgr, policy); len(got) != 1 {
+		t.Fatalf("embedded with AutoNAT + PublicOnly targets = %d, want 1", len(got))
 	}
-	// Embedded with public advertised endpoint IS allowed even if allow_private.
-	embPublicAdv := embPrivateCfg
-	embPublicAdv.VTLS.Advertised = state.ConfigurationEndpoint{Host: "203.0.113.10", Port: 443}
-	if got := buildOriginCalibrationTargets(embPublicAdv, ControllerOptions{Embedded: true}, false, vtlsMgr, policy, vquicMgr, policy); len(got) != 1 {
+
+	// Guard: private-policy node without public Advertised endpoint is excluded (both embedded and non-embedded).
+	privatePolicyCfg := baseCfg
+	privatePolicyCfg.Network.PeerAddressPolicy = state.ConfigurationPeerAddressPolicyAny
+	if got := buildOriginCalibrationTargets(privatePolicyCfg, ControllerOptions{Embedded: true}, false, vtlsMgr, policy, vquicMgr, policy); len(got) != 0 {
+		t.Fatalf("embedded private-policy unadvertised targets = %d, want 0", len(got))
+	}
+	if got := buildOriginCalibrationTargets(privatePolicyCfg, ControllerOptions{Embedded: false}, false, vtlsMgr, policy, vquicMgr, policy); len(got) != 0 {
+		t.Fatalf("non-embedded private-policy unadvertised targets = %d, want 0", len(got))
+	}
+	// Guard: explicit private LAN Advertised endpoint is excluded.
+	lanAdvCfg := baseCfg
+	lanAdvCfg.VTLS.Advertised = state.ConfigurationEndpoint{Host: "192.168.1.5", Port: 443}
+	lanAdvCfg.VQUIC.Advertised = state.ConfigurationEndpoint{Host: "10.0.0.5", Port: 443}
+	if got := buildOriginCalibrationTargets(lanAdvCfg, ControllerOptions{Embedded: false}, false, vtlsMgr, policy, vquicMgr, policy); len(got) != 0 {
+		t.Fatalf("private LAN advertised targets = %d, want 0", len(got))
+	}
+	// Explicit public Advertised endpoint IS eligible even under PeerAddressPolicyAny / Embedded.
+	pubAdvCfg := privatePolicyCfg
+	pubAdvCfg.VTLS.Advertised = state.ConfigurationEndpoint{Host: "203.0.113.10", Port: 443}
+	if got := buildOriginCalibrationTargets(pubAdvCfg, ControllerOptions{Embedded: true}, false, vtlsMgr, policy, vquicMgr, policy); len(got) != 1 {
 		t.Fatalf("embedded public-advertised targets = %d, want 1", len(got))
 	}
 
-	// Guard: private/zoned/localhost fallback targets rejected.
-	for _, badFB := range []string{"127.0.0.1:443", "10.0.0.1:443", "localhost.:443", "[fe80::1%eth0]:443"} {
+	// Guard: private/zoned/localhost/trailing-dot-IP/non-canonical-port fallback targets rejected.
+	for _, badFB := range []string{
+		"127.0.0.1:443",
+		"127.0.0.1.:443",
+		"10.0.0.1:443",
+		"localhost.:443",
+		"[fe80::1%eth0]:443",
+		"fonts.gstatic.com:+443",
+		"fonts.gstatic.com:0443",
+	} {
 		badPolicy := dataplane.VeilSNIServerPolicy{FallbackAddr: badFB, CustomSNIs: []string{"fonts.gstatic.com"}}
 		if got := buildOriginCalibrationTargets(baseCfg, ControllerOptions{}, false, vtlsMgr, badPolicy, vquicMgr, badPolicy); len(got) != 0 {
 			t.Fatalf("bad fallback %q produced %d targets, want 0", badFB, len(got))
@@ -184,21 +242,22 @@ func TestBuildOriginCalibrationTargetsEligibilityAndDedup(t *testing.T) {
 	}
 }
 
-func TestOriginCalibrationLoopStartupCooldownPeriodicAndRetainsLastGood(t *testing.T) {
+func TestOriginCalibrationLoopStartupDeferredCooldownAndPeriodic(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 
-		var cache dataplane.VeilOriginProfileCache
+		var profile dataplane.RouterOriginProfile
 		targets := []originCalibrationTarget{{
 			fallbackAddr: "fonts.gstatic.com:443",
 			sni:          "fonts.gstatic.com",
-			cache:        &cache,
+			profile:      &profile,
 		}}
 		wake := make(chan struct{}, 1)
 
 		var calls atomic.Int32
 		var failNext atomic.Bool
+		var lastSuccessCall atomic.Int32
 
 		done := make(chan struct{})
 		go func() {
@@ -209,11 +268,15 @@ func TestOriginCalibrationLoopStartupCooldownPeriodicAndRetainsLastGood(t *testi
 				intervalMin: 72 * time.Hour,
 				intervalMax: 72 * time.Hour,
 				cooldown:    5 * time.Minute,
-				refreshFn: func(_ context.Context, _ originCalibrationTarget) error {
-					calls.Add(1)
+				refreshFn: func(_ context.Context, target originCalibrationTarget) error {
+					n := calls.Add(1)
+					if target.profile == nil || target.profile.Calibrated() {
+						return errTransientOriginTimeout
+					}
 					if failNext.Load() {
 						return errTransientOriginTimeout
 					}
+					lastSuccessCall.Store(n)
 					return nil
 				},
 			})
@@ -224,41 +287,51 @@ func TestOriginCalibrationLoopStartupCooldownPeriodicAndRetainsLastGood(t *testi
 			synctest.Wait()
 		}
 
-		// Send a wake during the startup window; must not trigger an extra probe.
+		// 1. Before startup delay: 0 calls.
 		advance(2 * time.Second)
 		if got := calls.Load(); got != 0 {
 			t.Fatalf("calls before startup delay = %d, want 0", got)
 		}
-		wake <- struct{}{}
 
-		// Advance past 5s startup delay -> initial refresh runs once, buffered wake is suppressed by 5m cooldown.
-		advance(4 * time.Second)
-		if got := calls.Load(); got != 1 {
-			t.Fatalf("calls after startup + buffered wake = %d, want 1", got)
-		}
-
-		// Wake within 5m cooldown is suppressed.
-		advance(2 * time.Minute)
-		wake <- struct{}{}
-		synctest.Wait()
-		if got := calls.Load(); got != 1 {
-			t.Fatalf("calls during 5m cooldown = %d, want 1", got)
-		}
-
-		// Wake after >= 5m cooldown triggers refresh; transient error preserves cached profile.
+		// 2. Startup refresh fails (e.g. cold boot offline); NotifyNetworkChange fires 1m later.
 		failNext.Store(true)
-		advance(4 * time.Minute)
-		wake <- struct{}{}
-		synctest.Wait()
-		if got := calls.Load(); got != 2 {
-			t.Fatalf("calls after 5m cooldown wake = %d, want 2", got)
+		advance(3 * time.Second)
+		if got := calls.Load(); got != 1 || lastSuccessCall.Load() != 0 {
+			t.Fatalf("after failed startup: calls=%d lastSuccess=%d, want 1/0", got, lastSuccessCall.Load())
 		}
 
-		// Periodic 72h tick triggers refresh even without wake.
+		// 3. Burst of wakes within the 5m cooldown defers rather than firing immediately or dropping.
+		failNext.Store(false)
+		advance(1 * time.Minute)
+		wake <- struct{}{}
+		synctest.Wait()
+		advance(1 * time.Minute)
+		wake <- struct{}{}
+		synctest.Wait()
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("calls during 5m cooldown burst = %d, want 1", got)
+		}
+
+		// 4. Once remaining 3m of cooldown elapses, the deferred trailing refresh runs automatically!
+		advance(3 * time.Minute)
+		if got := calls.Load(); got != 2 || lastSuccessCall.Load() != 2 {
+			t.Fatalf("after deferred cooldown expiry: calls=%d lastSuccess=%d, want 2/2", got, lastSuccessCall.Load())
+		}
+
+		// 5. Wake after >= 5m cooldown runs immediately; transient failure does not stall loop.
+		failNext.Store(true)
+		advance(6 * time.Minute)
+		wake <- struct{}{}
+		synctest.Wait()
+		if got := calls.Load(); got != 3 || lastSuccessCall.Load() != 2 {
+			t.Fatalf("after cooldown wake failure: calls=%d lastSuccess=%d, want 3/2", got, lastSuccessCall.Load())
+		}
+
+		// 6. Periodic 72h tick fires cleanly even without wakes.
 		failNext.Store(false)
 		advance(72 * time.Hour)
-		if got := calls.Load(); got != 3 {
-			t.Fatalf("calls after 72h periodic tick = %d, want 3", got)
+		if got := calls.Load(); got != 4 || lastSuccessCall.Load() != 4 {
+			t.Fatalf("after 72h periodic tick: calls=%d lastSuccess=%d, want 4/4", got, lastSuccessCall.Load())
 		}
 
 		// Clean shutdown via context cancellation with zero leaked goroutines.

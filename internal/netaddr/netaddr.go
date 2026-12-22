@@ -5,6 +5,7 @@ package netaddr
 import (
 	"net"
 	"net/netip"
+	"strings"
 )
 
 // globalUnicastV6 is the IANA IPv6 Global Unicast allocation (2000::/3).
@@ -180,6 +181,102 @@ func IsLoopbackRemote(remoteAddr string) bool {
 		return false
 	}
 	return IsLoopbackHost(host)
+}
+
+// IsLocalhostName reports whether host (ignoring trailing DNS root dots) is
+// "localhost" or a subdomain of ".localhost" using strict ASCII case folding.
+func IsLocalhostName(host string) bool {
+	for len(host) > 0 && host[len(host)-1] == '.' {
+		host = host[:len(host)-1]
+	}
+	const suffix = ".localhost"
+	if len(host) == len("localhost") {
+		return asciiEqualFold(host, "localhost")
+	}
+	if len(host) > len(suffix) {
+		return asciiEqualFold(host[len(host)-len(suffix):], suffix)
+	}
+	return false
+}
+
+// ParseHostPort validates a trimmed "host:port" target with a strict canonical
+// decimal TCP/UDP port in 1..65535 (rejecting leading zeros and signs).
+func ParseHostPort(addr string) (target, host, cleanHost string, port uint16, ok bool) {
+	target = strings.TrimSpace(addr)
+	var portStr string
+	var err error
+	host, portStr, err = net.SplitHostPort(target)
+	if err != nil {
+		return "", "", "", 0, false
+	}
+	port, ok = parseStrictNonZeroPort(portStr)
+	if !ok {
+		return "", "", "", 0, false
+	}
+	cleanHost = strings.TrimRight(host, ".")
+	if cleanHost == "" {
+		return "", "", "", 0, false
+	}
+	return target, host, cleanHost, port, true
+}
+
+// ParsePublicHostPort validates a "host:port" target (strict decimal port
+// 1..65535) suitable for public-Internet dialing, rejecting localhost names,
+// trailing-dot IP literals, zoned IPs, and non-public IP literals.
+func ParsePublicHostPort(addr string) (target, cleanHost string, port uint16, ok bool) {
+	var host string
+	target, host, cleanHost, port, ok = ParseHostPort(addr)
+	if !ok || IsLocalhostName(cleanHost) {
+		return "", "", 0, false
+	}
+	if IsIPLiteral(host) || IsIPLiteral(cleanHost) {
+		if cleanHost != host {
+			return "", "", 0, false
+		}
+		ip, valid := Parse(host)
+		if !valid || !IsPublicUnicast(ip) {
+			return "", "", 0, false
+		}
+	}
+	return target, cleanHost, port, true
+}
+
+func asciiEqualFold(a, b string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range len(a) {
+		ca := a[i]
+		if ca >= 'A' && ca <= 'Z' {
+			ca += 'a' - 'A'
+		}
+		cb := b[i]
+		if cb >= 'A' && cb <= 'Z' {
+			cb += 'a' - 'A'
+		}
+		if ca != cb {
+			return false
+		}
+	}
+	return true
+}
+
+func parseStrictNonZeroPort(port string) (uint16, bool) {
+	if len(port) == 0 || len(port) > 5 || port[0] == '0' {
+		return 0, false
+	}
+	var value uint32
+	for i := range len(port) {
+		c := port[i]
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		value = value*10 + uint32(c-'0')
+	}
+	if value == 0 || value > 65535 {
+		return 0, false
+	}
+	return uint16(value), true
 }
 
 func validDecimalPort(port string) bool {

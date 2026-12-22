@@ -849,6 +849,9 @@ func WithVTLS(cfg VeilTransportConfig) NetworkOption {
 		if cfg.Enabled {
 			cfg.MaxSessions = cmp.Or(cfg.MaxSessions, 256)
 			cfg.IdleTimeout = cmp.Or(cfg.IdleTimeout, 10*time.Minute)
+			if cfg.Keepalive == 0 && c.Profile == NetworkProfileClient {
+				cfg.Keepalive = 45 * time.Second
+			}
 			if !cfg.OutboundOnly && !cfg.Bind.IsValid() {
 				if c.SharePort && c.NTCP2.Enabled && !c.NTCP2.OutboundOnly && c.NTCP2.Bind.IsValid() {
 					cfg.Bind = c.NTCP2.Bind
@@ -871,6 +874,9 @@ func WithVQUIC(cfg VeilTransportConfig) NetworkOption {
 		if cfg.Enabled {
 			cfg.MaxSessions = cmp.Or(cfg.MaxSessions, 256)
 			cfg.IdleTimeout = cmp.Or(cfg.IdleTimeout, 10*time.Minute)
+			if cfg.Keepalive == 0 && c.Profile == NetworkProfileClient {
+				cfg.Keepalive = 22 * time.Second
+			}
 			if !cfg.OutboundOnly && !cfg.Bind.IsValid() {
 				if c.SharePort && c.SSU2.Enabled && !c.SSU2.OutboundOnly && c.SSU2.Bind.IsValid() {
 					cfg.Bind = c.SSU2.Bind

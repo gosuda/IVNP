@@ -108,6 +108,7 @@ type (
 	RouterNTCP2ManagerConfig         = router.NTCP2ManagerConfig
 	RouterNTCP2PeerInspector         = router.NTCP2PeerInspector
 	RouterNativeSocketRuntime        = router.NativeSocketRuntime
+	RouterOriginProfile              = router.OriginProfile
 	RouterOutboundUDPSocketRuntime   = router.OutboundUDPSocketRuntime
 	RouterPeerAdmission              = router.PeerAdmission
 	RouterPeerAdmissionFunc          = router.PeerAdmissionFunc
@@ -174,7 +175,6 @@ type (
 	VeilFallbackFlow                           = veil.FallbackFlow
 	VeilFallbackLimiter                        = veil.FallbackLimiter
 	VeilFallbackPolicy                         = veil.FallbackPolicy
-	VeilOriginProfileCache                     = veil.OriginProfileCache
 	VeilSNIClassMask                           = veil.SNIClassMask
 	VeilSNIFlags                               = veil.SNIFlags
 	VeilSNIPickRequest                         = veil.SNIPickRequest
@@ -568,6 +568,7 @@ var (
 	RouterHasPublishedVQUICAddress              = router.HasPublishedVQUICAddress
 	RouterInspectSSU2Peer                       = router.InspectSSU2Peer
 	RouterIsNativeSocketRuntime                 = router.IsNativeSocketRuntime
+	RouterNativeSocketControl                   = router.NativeSocketControl
 	RouterNTCP2PeerCapable                      = router.NTCP2PeerCapable
 	RouterNewConnectedUDPSocket                 = router.NewConnectedUDPSocket
 	RouterNewControlQueue                       = router.NewControlQueue

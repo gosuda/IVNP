@@ -126,6 +126,30 @@ func TestHardenedTCPConfigAndNativeRuntimeDetection(t *testing.T) {
 	if IsNativeSocketRuntime(virtualMux) {
 		t.Fatal("IsNativeSocketRuntime(SharedPortMux(virtual)) = true, want false")
 	}
+
+	// NativeSocketControl extracts Dialer.Control through SharedPortMux and handles nil/virtual runtimes.
+	if NativeSocketControl(nil) != nil || NativeSocketControl(nilNative) != nil || NativeSocketControl(nilMux) != nil || NativeSocketControl(stubVirtualSocketRuntime{}) != nil {
+		t.Fatal("NativeSocketControl returned non-nil for nil/virtual runtime")
+	}
+	ctrlRT := &NativeSocketRuntime{Dialer: net.Dialer{Control: controlFn}}
+	ctrlMux := NewSharedPortMux(ctrlRT)
+	if extracted := NativeSocketControl(ctrlMux); extracted == nil {
+		t.Fatal("NativeSocketControl(SharedPortMux(ctrlRT)) = nil, want control hook")
+	} else {
+		calledControl = false
+		_ = extracted("", "", nil)
+		if !calledControl {
+			t.Fatal("extracted NativeSocketControl did not invoke underlying hook")
+		}
+	}
+
+	var nilOrigin *OriginProfile
+	if nilOrigin.Calibrated() {
+		t.Fatal("nil OriginProfile.Calibrated() = true, want false")
+	}
+	if err := nilOrigin.Refresh(t.Context(), "example.com:443", "example.com", nil); err == nil {
+		t.Fatal("nil OriginProfile.Refresh succeeded, want error")
+	}
 }
 
 func TestNativeSocketRuntimeUsesStandardSockets(t *testing.T) {

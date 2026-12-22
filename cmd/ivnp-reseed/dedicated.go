@@ -622,7 +622,8 @@ func (r *DedicatedNetworkRunner) probeDedicatedPeers(ctx context.Context) {
 	if len(items) == 0 {
 		return
 	}
-	dialer := net.Dialer{Timeout: dedicatedProbeTimeout}
+	dialer := net.Dialer{Timeout: dedicatedProbeTimeout, KeepAlive: -1}
+	dialer.SetMultipathTCP(false)
 	for _, item := range items {
 		if ctx.Err() != nil {
 			return

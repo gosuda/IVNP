@@ -173,10 +173,17 @@ func TestOriginProfileCacheNilSafeAndClampsCertBytes(t *testing.T) {
 	if !ok || got.CertChainBytes != minOriginCertBytes {
 		t.Fatalf("clamped low profile = %+v ok=%t", got, ok)
 	}
+	cache.Store(OriginServerProfile{CertChainBytes: -50})
+	got, ok = cache.Load()
+	if !ok || got.CertChainBytes != 0 {
+		t.Fatalf("negative CertChainBytes = %+v ok=%t, want 0", got, ok)
+	}
+	cache.Store(OriginServerProfile{KeyShareFirst: true, CertChainBytes: 3100})
+	got, _ = cache.Load()
 
 	// Failed Refresh must retain the previously stored valid profile.
-	if err := cache.Refresh(t.Context(), "127.0.0.1:443", "example.com", nil, true); !errors.Is(err, ErrOriginProbeRejected) {
-		t.Fatalf("cache.Refresh(loopback, requirePublic=true) err = %v, want ErrOriginProbeRejected", err)
+	if err := cache.Refresh(t.Context(), "127.0.0.1:443", "example.com", nil); !errors.Is(err, ErrOriginProbeRejected) {
+		t.Fatalf("cache.Refresh(loopback) err = %v, want ErrOriginProbeRejected", err)
 	}
 	retained, ok := cache.Load()
 	if !ok || retained != got {
@@ -191,8 +198,10 @@ func TestProbeOriginServerProfileRealCryptoTLSServerPipelinedNSTAndP256(t *testi
 		extraPad  int
 		wantClamp int
 	}{
+		{name: "X25519MLKEM768_Hybrid", curves: []tls.CurveID{tls.X25519MLKEM768}, extraPad: 2200},
 		{name: "X25519_PipelinedNST", curves: []tls.CurveID{tls.X25519}, extraPad: 3200},
 		{name: "P256_Origin", curves: []tls.CurveID{tls.CurveP256}, extraPad: 1500},
+		{name: "P384_Origin", curves: []tls.CurveID{tls.CurveP384}, extraPad: 1600},
 		{name: "LargeCertClampedTo6000", curves: []tls.CurveID{tls.X25519}, extraPad: 7500, wantClamp: maxOriginCertBytes},
 	}
 
@@ -273,6 +282,7 @@ type syntheticOriginOpts struct {
 	sendHRR            bool
 	fragmentSH         bool
 	appendPipelinedNST bool
+	smallBufferChunk   int
 	extraPad           int
 }
 
@@ -562,7 +572,14 @@ func serveSyntheticTLS13Origin(t *testing.T, conn net.Conn, certPriv *ecdsa.Priv
 		all = append(all, certMsg...)
 		all = append(all, cvMsg...)
 		all = append(all, finMsg...)
-		sealHS(all)
+		if opts.smallBufferChunk > 0 {
+			for off := 0; off < len(all); off += opts.smallBufferChunk {
+				end := min(off+opts.smallBufferChunk, len(all))
+				sealHS(all[off:end])
+			}
+		} else {
+			sealHS(all)
+		}
 	}
 
 	if opts.appendPipelinedNST {
@@ -637,6 +654,10 @@ func TestProbeOriginServerProfileSyntheticFlightsHRRAndFragmentedSH(t *testing.T
 			name: "FragmentedServerHello",
 			opts: syntheticOriginOpts{keyShareFirst: true, omitCCS: true, split: ServerRecordPerMessage, fragmentSH: true, extraPad: 1900},
 		},
+		{
+			name: "SmallBufferMidCertCoalesced",
+			opts: syntheticOriginOpts{keyShareFirst: false, omitCCS: false, split: ServerRecordCoalesced, smallBufferChunk: 1024, extraPad: 2800},
+		},
 	}
 
 	for _, tc := range cases {
@@ -694,9 +715,89 @@ func TestProbeOriginServerProfileSyntheticFlightsHRRAndFragmentedSH(t *testing.T
 	}
 }
 
+func TestServerHandshakeKeyLogWriterAndAllTLS13CipherSuites(t *testing.T) {
+	// Verify fixed keylog writer ignores other secrets, handles split writes, and wipes completely.
+	var kl serverHandshakeKeyLogWriter
+	clientRandHex := string(bytes.Repeat([]byte("a"), 64))
+	secret48Hex := string(bytes.Repeat([]byte("b"), 96))
+	secret32Hex := string(bytes.Repeat([]byte("c"), 64))
+	allLines := "CLIENT_HANDSHAKE_TRAFFIC_SECRET " + clientRandHex + " " + secret48Hex + "\n" +
+		"SERVER_HANDSHAKE_TRAFFIC_SECRET " + clientRandHex + " " + secret48Hex + "\n" +
+		"CLIENT_TRAFFIC_SECRET_0 " + clientRandHex + " " + secret48Hex + "\n" +
+		"SERVER_TRAFFIC_SECRET_0 " + clientRandHex + " " + secret48Hex + "\n" +
+		"EXPORTER_SECRET " + clientRandHex + " " + secret48Hex + "\n"
+	for i := 0; i < len(allLines); i += 17 {
+		end := min(i+17, len(allLines))
+		if _, err := kl.Write([]byte(allLines[i:end])); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wantLine := "SERVER_HANDSHAKE_TRAFFIC_SECRET " + clientRandHex + " " + secret48Hex
+	if got := string(kl.secretLine()); got != wantLine {
+		t.Fatalf("secretLine = %q, want %q", got, wantLine)
+	}
+	kl.wipe()
+	for i, b := range kl.secretBuf {
+		if b != 0 {
+			t.Fatalf("secretBuf[%d] not wiped: %x", i, b)
+		}
+	}
+
+	// Verify SHA-384 (AES-256-GCM) and ChaCha20-Poly1305 AEAD derivation and flight parsing.
+	for _, tc := range []struct {
+		name      string
+		suite     uint16
+		secretHex string
+	}{
+		{name: "AES256GCM_SHA384", suite: tls.TLS_AES_256_GCM_SHA384, secretHex: secret48Hex},
+		{name: "ChaCha20Poly1305_SHA256", suite: tls.TLS_CHACHA20_POLY1305_SHA256, secretHex: secret32Hex},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			keyLogLine := []byte("SERVER_HANDSHAKE_TRAFFIC_SECRET " + clientRandHex + " " + tc.secretHex + "\n")
+			aead, iv, err := deriveObservedServerHandshakeAEAD(keyLogLine, tc.suite)
+			if err != nil {
+				t.Fatalf("deriveObservedServerHandshakeAEAD: %v", err)
+			}
+			var rnd, ks [32]byte
+			_, _ = rand.Read(rnd[:])
+			_, _ = rand.Read(ks[:])
+			sh := BuildServerHelloWithOptions(rnd, nil, tc.suite, GroupX25519, ks[:], true)
+			ee := BuildEncryptedExtensions("h2", nil)
+			fin := BuildFinished([32]byte{1, 2, 3})
+
+			var raw []byte
+			raw = append(raw, TLSRecordHandshake, 0x03, 0x03)
+			raw = binary.BigEndian.AppendUint16(raw, uint16(len(sh)))
+			raw = append(raw, sh...)
+
+			seq := uint64(0)
+			for _, msg := range [][]byte{ee, fin} {
+				inner := append(append([]byte(nil), msg...), TLSRecordHandshake)
+				ctLen := len(inner) + aead.Overhead()
+				aad := [5]byte{TLSRecordApplicationData, 0x03, 0x03, byte(ctLen >> 8), byte(ctLen)}
+				var nonce [12]byte
+				copy(nonce[:], iv)
+				xorRecordSeq(nonce[:], seq)
+				seq++
+				raw = append(raw, aad[:]...)
+				raw = append(raw, aead.Seal(nil, nonce[:], inner, aad[:])...)
+			}
+
+			prof, err := parseObservedServerFlight(raw, keyLogLine, tc.suite)
+			if err != nil {
+				t.Fatalf("parseObservedServerFlight: %v", err)
+			}
+			if !prof.KeyShareFirst || !prof.OmitCCS || prof.RecordSplit != ServerRecordSplit2 {
+				t.Fatalf("parsed profile = %+v, want KeyShareFirst=true OmitCCS=true RecordSplit=Split2", prof)
+			}
+		})
+	}
+}
+
 func TestProbeOriginServerProfileRejectsSSRFTargets(t *testing.T) {
 	rejectedTargets := []string{
 		"127.0.0.1:443",
+		"127.0.0.1.:443",
 		"[::1]:443",
 		"localhost:443",
 		"localhost.:443",
@@ -707,6 +808,8 @@ func TestProbeOriginServerProfileRejectsSSRFTargets(t *testing.T) {
 		"192.168.1.1:443",
 		"badhost",
 		"example.com:0",
+		"example.com:+443",
+		"example.com:0443",
 	}
 
 	for _, target := range rejectedTargets {
@@ -727,6 +830,16 @@ func TestProbeOriginServerProfileRejectsSSRFTargets(t *testing.T) {
 		}
 		if dialed {
 			t.Fatalf("target=%q invoked dialFn before rejecting", target)
+		}
+		if _, pubErr := ProbeOriginServerProfile(t.Context(), target, "example.com", nil); !errors.Is(pubErr, ErrOriginProbeRejected) {
+			t.Fatalf("ProbeOriginServerProfile(%q) err=%v, want ErrOriginProbeRejected", target, pubErr)
+		}
+	}
+
+	// Explicit IP-literal or localhost SNI must be rejected before dialing.
+	for _, badSNI := range []string{"127.0.0.1", "198.51.100.10", "localhost", "sub.localhost."} {
+		if _, err := ProbeOriginServerProfile(t.Context(), "example.com:443", badSNI, nil); !errors.Is(err, ErrOriginProbeRejected) {
+			t.Fatalf("ProbeOriginServerProfile(badSNI=%q) err=%v, want ErrOriginProbeRejected", badSNI, err)
 		}
 	}
 

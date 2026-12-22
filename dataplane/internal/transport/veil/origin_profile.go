@@ -14,14 +14,12 @@ import (
 	"hash"
 	"net"
 	"net/netip"
-	"strconv"
 	"strings"
 	"sync/atomic"
 	"syscall"
 	"time"
 
 	"golang.org/x/crypto/chacha20poly1305"
-	"gosuda.org/ivnp/internal/ascii"
 	"gosuda.org/ivnp/internal/netaddr"
 )
 
@@ -38,15 +36,18 @@ const (
 	originCloseDeadline = 100 * time.Millisecond
 )
 
-// hrrMagicRandom is the RFC 8446 Section 4.1.3 SHA-256("HelloRetryRequest")
-// sentinel placed in ServerHello.random to distinguish HelloRetryRequest from
-// an actual ServerHello.
-var hrrMagicRandom = [32]byte{
-	0xCF, 0x21, 0xAD, 0x74, 0xE5, 0x9A, 0x61, 0x11,
-	0xBE, 0x1D, 0x8C, 0x02, 0x1E, 0x65, 0xB8, 0x91,
-	0xC2, 0xA2, 0x11, 0x16, 0x7A, 0xBB, 0x8C, 0x5E,
-	0x07, 0x9E, 0x09, 0xE2, 0xC8, 0xA8, 0x33, 0x9C,
-}
+var (
+	// hrrMagicRandom is the RFC 8446 Section 4.1.3 SHA-256("HelloRetryRequest")
+	// sentinel placed in ServerHello.random to distinguish HelloRetryRequest
+	// from an actual ServerHello.
+	hrrMagicRandom = [32]byte{
+		0xCF, 0x21, 0xAD, 0x74, 0xE5, 0x9A, 0x61, 0x11,
+		0xBE, 0x1D, 0x8C, 0x02, 0x1E, 0x65, 0xB8, 0x91,
+		0xC2, 0xA2, 0x11, 0x16, 0x7A, 0xBB, 0x8C, 0x5E,
+		0x07, 0x9E, 0x09, 0xE2, 0xC8, 0xA8, 0x33, 0x9C,
+	}
+	serverHandshakeSecretPrefix = []byte("SERVER_HANDSHAKE_TRAFFIC_SECRET ")
+)
 
 // ServerRecordSplit describes how a TLS 1.3 server frames its encrypted
 // handshake flight (EncryptedExtensions, Certificate, CertificateVerify, Finished).
@@ -103,15 +104,15 @@ func (c *OriginProfileCache) Store(p OriginServerProfile) {
 	c.profile.Store(&cp)
 }
 
-// Refresh probes fallbackAddr for sni and updates the cache only on success,
-// preserving any previously calibrated profile across transient failures.
+// Refresh probes a public-unicast fallbackAddr for sni and updates the cache
+// only on success, preserving any previously calibrated profile across
+// transient failures.
 func (c *OriginProfileCache) Refresh(
 	ctx context.Context,
 	fallbackAddr, sni string,
 	socketControl func(string, string, syscall.RawConn) error,
-	requirePublic bool,
 ) error {
-	prof, err := ProbeOriginServerProfile(ctx, fallbackAddr, sni, socketControl, requirePublic)
+	prof, err := ProbeOriginServerProfile(ctx, fallbackAddr, sni, socketControl)
 	if err != nil {
 		return err
 	}
@@ -120,35 +121,30 @@ func (c *OriginProfileCache) Refresh(
 }
 
 // ProbeOriginServerProfile executes a single standard TLS 1.3 handshake against
-// fallbackAddr using a disposable pre-allocated in-memory KeyLogWriter (wiped
-// before returning) to observe exact ServerHello extension order, dummy CCS
-// omission, encrypted handshake record split, and leaf+intermediate certificate
-// chain byte length.
+// a public-unicast fallbackAddr using a fixed-capacity in-memory KeyLogWriter
+// that retains only SERVER_HANDSHAKE_TRAFFIC_SECRET (wiped before returning) to
+// observe exact ServerHello extension order, dummy CCS omission, encrypted
+// handshake record split, and leaf+intermediate certificate chain byte length.
 func ProbeOriginServerProfile(
 	ctx context.Context,
 	fallbackAddr, sni string,
 	socketControl func(string, string, syscall.RawConn) error,
-	requirePublic bool,
 ) (OriginServerProfile, error) {
 	d := net.Dialer{
 		Timeout:   originDialTimeout,
 		KeepAlive: -1,
-		Control:   socketControl,
-	}
-	d.SetMultipathTCP(false)
-	if requirePublic {
-		baseControl := d.Control
-		d.Control = func(network, address string, c syscall.RawConn) error {
+		Control: func(network, address string, c syscall.RawConn) error {
 			ap, parseErr := netip.ParseAddrPort(address)
 			if parseErr != nil || !netaddr.IsPublicUnicast(ap.Addr()) {
 				return ErrOriginProbeRejected
 			}
-			if baseControl != nil {
-				return baseControl(network, address, c)
+			if socketControl != nil {
+				return socketControl(network, address, c)
 			}
 			return nil
-		}
+		},
 	}
+	d.SetMultipathTCP(false)
 	return probeOriginServerProfileWithDial(
 		ctx,
 		fallbackAddr,
@@ -157,7 +153,7 @@ func ProbeOriginServerProfile(
 			return d.DialContext(dialCtx, "tcp", addr)
 		},
 		nil,
-		requirePublic,
+		true,
 	)
 }
 
@@ -174,34 +170,22 @@ func probeOriginServerProfileWithDial(
 	if dialFn == nil {
 		return OriginServerProfile{}, ErrOriginProbeRejected
 	}
-	target := strings.TrimSpace(fallbackAddr)
-	host, portStr, err := net.SplitHostPort(target)
-	if err != nil {
-		return OriginServerProfile{}, ErrOriginProbeRejected
-	}
-	port, err := strconv.Atoi(portStr)
-	if err != nil || port < 1 || port > 65535 {
-		return OriginServerProfile{}, ErrOriginProbeRejected
-	}
-	cleanHost := strings.TrimRight(host, ".")
+
+	var target, host, cleanHost string
+	var ok bool
 	if requirePublic {
-		if cleanHost == "" || isLocalhostName(cleanHost) {
-			return OriginServerProfile{}, ErrOriginProbeRejected
-		}
-		if netaddr.IsIPLiteral(host) {
-			ip, ok := netaddr.Parse(host)
-			if !ok || !netaddr.IsPublicUnicast(ip) {
-				return OriginServerProfile{}, ErrOriginProbeRejected
-			}
-		}
+		target, cleanHost, _, ok = netaddr.ParsePublicHostPort(fallbackAddr)
+		host = cleanHost
+	} else {
+		target, host, cleanHost, _, ok = netaddr.ParseHostPort(fallbackAddr)
 	}
-	effectiveSNI := strings.TrimRight(strings.TrimSpace(sni), ".")
-	if effectiveSNI == "" {
-		if cleanHost != "" && !netaddr.IsIPLiteral(host) && !isLocalhostName(cleanHost) {
-			effectiveSNI = cleanHost
-		} else {
-			return OriginServerProfile{}, ErrOriginProbeRejected
-		}
+	if !ok {
+		return OriginServerProfile{}, ErrOriginProbeRejected
+	}
+
+	effectiveSNI, ok := resolveProbeSNI(host, cleanHost, sni, requirePublic)
+	if !ok {
+		return OriginServerProfile{}, ErrOriginProbeRejected
 	}
 
 	probeCtx, cancel := context.WithTimeout(ctx, originProbeTimeout)
@@ -215,29 +199,26 @@ func probeOriginServerProfileWithDial(
 	stopClose := context.AfterFunc(probeCtx, func() { _ = rawConn.Close() })
 	defer stopClose()
 
-	if deadline, ok := probeCtx.Deadline(); ok {
+	if deadline, hasDeadline := probeCtx.Deadline(); hasDeadline {
 		_ = rawConn.SetDeadline(deadline)
 	}
 	if requirePublic {
-		tcpAddr, ok := rawConn.RemoteAddr().(*net.TCPAddr)
-		if !ok || tcpAddr == nil || !netaddr.IsPublicUnicast(tcpAddr.AddrPort().Addr()) {
+		tcpAddr, isTCP := rawConn.RemoteAddr().(*net.TCPAddr)
+		if !isTCP || tcpAddr == nil || !netaddr.IsPublicUnicast(tcpAddr.AddrPort().Addr()) {
 			return OriginServerProfile{}, ErrOriginProbeRejected
 		}
 	}
 
-	keyLogBuf := bytes.NewBuffer(make([]byte, 0, 1024))
-	defer func() {
-		b := keyLogBuf.Bytes()
-		clear(b[:cap(b)])
-	}()
+	var keyLog serverHandshakeKeyLogWriter
+	defer keyLog.wipe()
 
 	tap := &originRecordTapConn{Conn: rawConn}
 	tlsCfg := &tls.Config{
 		ServerName:       effectiveSNI,
 		MinVersion:       tls.VersionTLS13,
-		CurvePreferences: []tls.CurveID{tls.X25519MLKEM768, tls.X25519, tls.CurveP256},
+		CurvePreferences: []tls.CurveID{tls.X25519MLKEM768, tls.X25519, tls.CurveP256, tls.CurveP384},
 		NextProtos:       []string{"h2", "http/1.1"},
-		KeyLogWriter:     keyLogBuf,
+		KeyLogWriter:     &keyLog,
 	}
 	if tlsCfgOverride != nil {
 		tlsCfgOverride(tlsCfg)
@@ -246,6 +227,7 @@ func probeOriginServerProfileWithDial(
 	if err := tlsConn.HandshakeContext(probeCtx); err != nil {
 		return OriginServerProfile{}, err
 	}
+	tap.doneCapture = true
 	state := tlsConn.ConnectionState()
 	if probeCtx.Err() == nil {
 		_ = rawConn.SetWriteDeadline(time.Now().Add(originCloseDeadline))
@@ -255,7 +237,7 @@ func probeOriginServerProfileWithDial(
 		return OriginServerProfile{}, ErrMalformedTLS
 	}
 
-	prof, err := parseObservedServerFlight(tap.buf, keyLogBuf.Bytes(), state.CipherSuite)
+	prof, err := parseObservedServerFlight(tap.buf, keyLog.secretLine(), state.CipherSuite)
 	if err != nil {
 		return OriginServerProfile{}, err
 	}
@@ -269,6 +251,78 @@ func probeOriginServerProfileWithDial(
 		prof.CertChainBytes = clampOriginCertBytes(certBytes)
 	}
 	return prof, nil
+}
+
+func resolveProbeSNI(host, cleanHost, sni string, requirePublic bool) (string, bool) {
+	trimmedSNI := strings.TrimSpace(sni)
+	cleanSNI := strings.TrimRight(trimmedSNI, ".")
+	if trimmedSNI != "" {
+		if cleanSNI == "" || netaddr.IsIPLiteral(trimmedSNI) || netaddr.IsIPLiteral(cleanSNI) {
+			return "", false
+		}
+		if requirePublic && netaddr.IsLocalhostName(cleanSNI) {
+			return "", false
+		}
+		return cleanSNI, true
+	}
+	if cleanHost == "" || netaddr.IsIPLiteral(host) || netaddr.IsIPLiteral(cleanHost) || netaddr.IsLocalhostName(cleanHost) {
+		return "", false
+	}
+	return cleanHost, true
+}
+
+// serverHandshakeKeyLogWriter captures only the SERVER_HANDSHAKE_TRAFFIC_SECRET
+// NSS keylog line into a fixed non-growing buffer so traffic/exporter secrets
+// are never retained on the heap or abandoned across reallocations.
+type serverHandshakeKeyLogWriter struct {
+	lineBuf   [256]byte
+	lineLen   int
+	overflow  bool
+	secretBuf [256]byte
+	secretLen int
+}
+
+func (w *serverHandshakeKeyLogWriter) Write(p []byte) (int, error) {
+	for _, b := range p {
+		if b == '\n' {
+			w.flushLine()
+			continue
+		}
+		if w.lineLen < len(w.lineBuf) {
+			w.lineBuf[w.lineLen] = b
+			w.lineLen++
+		} else {
+			w.overflow = true
+		}
+	}
+	return len(p), nil
+}
+
+func (w *serverHandshakeKeyLogWriter) flushLine() {
+	if !w.overflow && w.lineLen > 0 {
+		line := w.lineBuf[:w.lineLen]
+		if bytes.HasPrefix(line, serverHandshakeSecretPrefix) {
+			w.secretLen = copy(w.secretBuf[:], line)
+		}
+	}
+	clear(w.lineBuf[:])
+	w.lineLen = 0
+	w.overflow = false
+}
+
+func (w *serverHandshakeKeyLogWriter) secretLine() []byte {
+	if w.lineLen > 0 {
+		w.flushLine()
+	}
+	return w.secretBuf[:w.secretLen]
+}
+
+func (w *serverHandshakeKeyLogWriter) wipe() {
+	clear(w.lineBuf[:])
+	clear(w.secretBuf[:])
+	w.lineLen = 0
+	w.secretLen = 0
+	w.overflow = false
 }
 
 type originRecordTapConn struct {
@@ -286,44 +340,49 @@ func (c *originRecordTapConn) Read(p []byte) (int, error) {
 	return n, err
 }
 
-func (c *originRecordTapConn) Write(p []byte) (int, error) {
-	if !c.doneCapture {
-		for off := 0; off+5 <= len(p); {
-			recType := p[off]
-			if recType == TLSRecordApplicationData {
-				c.doneCapture = true
-				break
-			}
-			recLen := int(binary.BigEndian.Uint16(p[off+3 : off+5]))
-			next := off + 5 + recLen
-			if next <= off || next > len(p) {
-				break
-			}
-			off = next
-		}
-	}
-	return c.Conn.Write(p)
-}
-
 type observedFlightParser struct {
-	keyLog      []byte
-	cipherSuite uint16
-	hsStream    []byte
-	decStream   []byte
-	parsedSH    ParsedServerHello
-	gotRealSH   bool
-	sawHRR      bool
-	sawCCS      bool
-	sawFinished bool
-	encRecs     int
-	hsAEAD      cipher.AEAD
-	hsIV        []byte
-	hsSeq       uint64
+	keyLog                  []byte
+	cipherSuite             uint16
+	hsStream                []byte
+	decBuf                  []byte
+	decOff                  int
+	parsedSH                ParsedServerHello
+	gotRealSH               bool
+	sawHRR                  bool
+	sawCCS                  bool
+	sawFinished             bool
+	eeIsolatedInFirstRecord bool
+	encRecs                 int
+	hsAEAD                  cipher.AEAD
+	hsIV                    []byte
+	hsSeq                   uint64
 }
 
 func (p *observedFlightParser) wipe() {
 	clear(p.hsIV)
-	clear(p.decStream)
+	clear(p.decBuf[:cap(p.decBuf)])
+}
+
+func (p *observedFlightParser) appendDecrypted(content []byte) {
+	live := p.decBuf[p.decOff:]
+	if len(p.decBuf)+len(content) <= cap(p.decBuf) {
+		p.decBuf = append(p.decBuf, content...)
+		return
+	}
+	if len(live)+len(content) <= cap(p.decBuf) {
+		n := copy(p.decBuf[:cap(p.decBuf)], live)
+		clear(p.decBuf[n:cap(p.decBuf)])
+		p.decBuf = append(p.decBuf[:n], content...)
+		p.decOff = 0
+		return
+	}
+	nextCap := max(cap(p.decBuf)*2, len(live)+len(content))
+	next := make([]byte, len(live)+len(content), nextCap)
+	copy(next, live)
+	copy(next[len(live):], content)
+	clear(p.decBuf[:cap(p.decBuf)])
+	p.decBuf = next
+	p.decOff = 0
 }
 
 func (p *observedFlightParser) handleHandshakeRecord(payload []byte) error {
@@ -402,25 +461,41 @@ func (p *observedFlightParser) handleAppDataRecord(aad, payload []byte) (stop bo
 		return false, nil
 	}
 	p.encRecs++
-	p.decStream = append(p.decStream, content...)
+	p.appendDecrypted(content)
 	return p.drainDecryptedHandshakeMessages()
 }
 
 func (p *observedFlightParser) drainDecryptedHandshakeMessages() (stop bool, err error) {
+	msgsInRec := 0
+	var firstMsgType uint8
 	for {
-		msgType, _, rest, hasMsg, parseErr := NextHandshakeMessage(p.decStream)
+		live := p.decBuf[p.decOff:]
+		msgType, msgRaw, _, hasMsg, parseErr := NextHandshakeMessage(live)
 		if parseErr != nil {
 			return false, parseErr
 		}
 		if !hasMsg {
-			return false, nil
+			break
 		}
-		p.decStream = rest
+		if msgsInRec == 0 {
+			firstMsgType = msgType
+		}
+		msgsInRec++
+		p.decOff += len(msgRaw)
 		if msgType == TLSHandshakeFinished {
 			p.sawFinished = true
 			return true, nil
 		}
 	}
+	if p.encRecs == 1 && msgsInRec == 1 && firstMsgType == TLSHandshakeEncryptedExtensions && p.decOff == len(p.decBuf) {
+		p.eeIsolatedInFirstRecord = true
+	}
+	if p.decOff == len(p.decBuf) {
+		clear(p.decBuf[:len(p.decBuf)])
+		p.decBuf = p.decBuf[:0]
+		p.decOff = 0
+	}
+	return false, nil
 }
 
 func parseObservedServerFlight(raw []byte, keyLog []byte, cipherSuite uint16) (OriginServerProfile, error) {
@@ -466,11 +541,13 @@ func parseObservedServerFlight(raw []byte, keyLog []byte, cipherSuite uint16) (O
 		return OriginServerProfile{}, ErrMalformedTLS
 	}
 	split := ServerRecordCoalesced
-	switch {
-	case p.encRecs >= 4:
-		split = ServerRecordPerMessage
-	case p.encRecs >= 2:
-		split = ServerRecordSplit2
+	if p.eeIsolatedInFirstRecord {
+		switch {
+		case p.encRecs >= 4:
+			split = ServerRecordPerMessage
+		case p.encRecs >= 2:
+			split = ServerRecordSplit2
+		}
 	}
 	return OriginServerProfile{
 		KeyShareFirst: p.parsedSH.KeyShareFirst,
@@ -589,8 +666,4 @@ func stripTLS13InnerPlaintext(plain []byte) (byte, []byte, bool) {
 
 func clampOriginCertBytes(n int) int {
 	return max(minOriginCertBytes, min(maxOriginCertBytes, n))
-}
-
-func isLocalhostName(host string) bool {
-	return ascii.EqualFold(host, "localhost") || ascii.HasSuffixFold(host, ".localhost")
 }

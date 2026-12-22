@@ -176,3 +176,46 @@ func TestIsLoopbackHelpers(t *testing.T) {
 		t.Error("IsLoopback(::1%lo0) = true, want false")
 	}
 }
+
+func TestIsLocalhostNameAndParsePublicHostPort(t *testing.T) {
+	t.Parallel()
+
+	for _, name := range []string{"localhost", "LOCALHOST", "localhost.", "sub.localhost", "SUB.LOCALHOST.."} {
+		if !IsLocalhostName(name) {
+			t.Errorf("IsLocalhostName(%q) = false, want true", name)
+		}
+	}
+	for _, name := range []string{"", "notlocalhost", "localhost.example.com", "127.0.0.1"} {
+		if IsLocalhostName(name) {
+			t.Errorf("IsLocalhostName(%q) = true, want false", name)
+		}
+	}
+
+	validPublic := []struct {
+		in       string
+		wantHost string
+		wantPort uint16
+	}{
+		{"example.com:443", "example.com", 443},
+		{"example.com.:8443", "example.com", 8443},
+		{"1.1.1.1:443", "1.1.1.1", 443},
+		{"[2606:4700:4700::1111]:443", "2606:4700:4700::1111", 443},
+	}
+	for _, tc := range validPublic {
+		_, cleanHost, port, ok := ParsePublicHostPort(tc.in)
+		if !ok || cleanHost != tc.wantHost || port != tc.wantPort {
+			t.Errorf("ParsePublicHostPort(%q) = (%q, %d, %t), want (%q, %d, true)", tc.in, cleanHost, port, ok, tc.wantHost, tc.wantPort)
+		}
+	}
+
+	rejected := []string{
+		"", "example.com", "example.com:0", "example.com:+443", "example.com:0443", "example.com:65536",
+		"localhost:443", "sub.localhost.:443", "127.0.0.1:443", "127.0.0.1.:443", "1.1.1.1.:443",
+		"10.0.0.1:443", "169.254.169.254:443", "[::1]:443", "[fe80::1%lo0]:443",
+	}
+	for _, bad := range rejected {
+		if _, _, _, ok := ParsePublicHostPort(bad); ok {
+			t.Errorf("ParsePublicHostPort(%q) = ok, want false", bad)
+		}
+	}
+}

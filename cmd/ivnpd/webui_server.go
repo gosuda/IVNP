@@ -517,7 +517,9 @@ func (s *WebUIServer) Start(parent context.Context) error {
 	}()
 
 	ctx, cancel := context.WithCancel(parent)
-	listener, err := (&net.ListenConfig{}).Listen(ctx, "tcp", s.config.ListenAddress)
+	lc := net.ListenConfig{KeepAlive: -1}
+	lc.SetMultipathTCP(false)
+	listener, err := lc.Listen(ctx, "tcp", s.config.ListenAddress)
 	if err != nil {
 		cancel()
 		return fmt.Errorf("webui: listen %s: %w", s.config.ListenAddress, err)

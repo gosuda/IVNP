@@ -244,7 +244,8 @@ type ControllerOptions struct {
 	// SocketRuntime provides low-level network socket creation.
 	SocketRuntime dataplane.RouterSocketRuntime
 	// SocketControl configures the Control hook on fallback reseed HTTP dials
-	// when HTTPClient is nil.
+	// (when HTTPClient is nil) and on Veil origin self-calibration dials. If
+	// nil, origin calibration falls back to SocketRuntime's native Dialer.Control.
 	SocketControl func(network, address string, c syscall.RawConn) error
 	// Transport overrides the default NTCP2/SSU2 transport manager.
 	Transport     dataplane.RouterTransportManager
@@ -1957,6 +1958,10 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 	if err != nil {
 		return nil, err
 	}
+	calibrationSocketControl := options.SocketControl
+	if calibrationSocketControl == nil {
+		calibrationSocketControl = dataplane.RouterNativeSocketControl(options.SocketRuntime)
+	}
 	originCalibrationTargets := buildOriginCalibrationTargets(cfg, options, parallelism.Deterministic(), vtlsConcrete, vtlsPolicy, vquicConcrete, vquicPolicy)
 	var originCalibrationWake chan struct{}
 	if len(originCalibrationTargets) > 0 {
@@ -1995,7 +2000,7 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 		tunnelWake:               make(chan struct{}, 1),
 		netdbSaveWake:            make(chan struct{}, 1),
 		netdbExpiryWake:          netdbExpiryWake,
-		socketControl:            options.SocketControl,
+		socketControl:            calibrationSocketControl,
 		originCalibrationTargets: originCalibrationTargets,
 		originCalibrationWake:    originCalibrationWake,
 	}

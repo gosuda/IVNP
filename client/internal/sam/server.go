@@ -143,7 +143,9 @@ func NewServer(config ServerConfig) (*Server, error) {
 	}
 	if config.Listen == nil {
 		config.Listen = func(ctx context.Context, network, address string) (net.Listener, error) {
-			return (&net.ListenConfig{}).Listen(ctx, network, address)
+			lc := net.ListenConfig{KeepAlive: -1}
+			lc.SetMultipathTCP(false)
+			return lc.Listen(ctx, network, address)
 		}
 	}
 	if config.UDPAddress != "" && config.ListenPacket == nil {
