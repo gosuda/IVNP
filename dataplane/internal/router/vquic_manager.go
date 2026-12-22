@@ -3773,10 +3773,24 @@ func (m *VQUICManager) processShortHeaderPacketForSession(sess *vquicSession, pk
 	var riScratch [2][]byte
 	toRI := riScratch[:0]
 
+	normRemote := normalizeVQUICRemote(remote)
 	sess.mu.Lock()
 	if sess.closed || sess.recvCipher == nil {
 		sess.mu.Unlock()
 		return
+	}
+	remoteAllowed := normRemote == sess.remote
+	if !remoteAllowed && normRemote.IsValid() && normRemote.Port() != 0 && !sess.zeroLocalCID {
+		sess.mu.Unlock()
+		remoteAllowed = m.AllowsPeerAddrPort(normRemote)
+		sess.mu.Lock()
+		if sess.closed || sess.recvCipher == nil {
+			sess.mu.Unlock()
+			return
+		}
+		if normRemote == sess.remote {
+			remoteAllowed = true
+		}
 	}
 	largestPN := sess.largestRecvPN
 	curRecv := sess.recvCipher
@@ -3802,7 +3816,6 @@ func (m *VQUICManager) processShortHeaderPacketForSession(sess *vquicSession, pk
 		return nextRecv
 	}
 	wireLen := len(pkt)
-	normRemote := normalizeVQUICRemote(remote)
 	pn, kp, plain, err := dataplanevquic.OpenShortHeaderPacketInPlaceWithDCIDLenForPN(pkt, sess.localCIDLen(), curRecv, selectCipher, largestPN)
 	if err != nil {
 		if createdNext && nextRecv != nil {
@@ -3845,7 +3858,7 @@ func (m *VQUICManager) processShortHeaderPacketForSession(sess *vquicSession, pk
 	plainLen := len(plain)
 
 	// RFC 9000 Section 8.2 / 9.3 path validation before updating sess.remote.
-	toSend = m.handlePathMigrationLocked(sess, normRemote, isNewLargest, wireLen, parsed, nowNano, toSend)
+	toSend = m.handlePathMigrationLocked(sess, normRemote, remoteAllowed, isNewLargest, wireLen, parsed, nowNano, toSend)
 
 	// 1. Process RFC 9000 Range ACK: update RTT, CWND, and trigger 3-packet-gap Fast Retransmit.
 	if parsed.HasACK {
@@ -4668,13 +4681,14 @@ func (m *VQUICManager) maintainCandidatePathLocked(sess *vquicSession, nowNano i
 func (m *VQUICManager) handlePathMigrationLocked(
 	sess *vquicSession,
 	normRemote netip.AddrPort,
+	remoteAllowed bool,
 	isNewLargest bool,
 	wireLen int,
 	parsed *dataplanevquic.ParsedFrames,
 	nowNano int64,
 	toSend []vquicEgressPacket,
 ) []vquicEgressPacket {
-	if parsed.HasClose || !normRemote.IsValid() || normRemote.Port() == 0 || !m.AllowsPeerAddrPort(normRemote) {
+	if parsed.HasClose || !normRemote.IsValid() || normRemote.Port() == 0 {
 		return toSend
 	}
 	if normRemote == sess.remote {
@@ -4686,7 +4700,7 @@ func (m *VQUICManager) handlePathMigrationLocked(
 		}
 		return toSend
 	}
-	if sess.zeroLocalCID {
+	if sess.zeroLocalCID || !remoteAllowed {
 		return toSend
 	}
 	if parsed.HasPathResponse &&

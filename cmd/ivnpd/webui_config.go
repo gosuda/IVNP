@@ -163,7 +163,7 @@ func (s *WebUIServer) getConfig(w http.ResponseWriter, r *http.Request) {
 			view.FileError = "cannot read configuration file: " + readErr.Error()
 		} else {
 			view.Revision = configRevision(content)
-			parsed, parseErr := state.ConfigurationParseOperating(string(content), s.config.ConfigPath)
+			parsed, parseErr := parseOperatingWithDaemonDefaults(string(content), s.config.ConfigPath)
 			if parseErr != nil {
 				view.FileError = parseErr.Error()
 			} else {
@@ -302,7 +302,7 @@ func (s *WebUIServer) applyConfigPatch(remoteAddr string, request configPatchReq
 	if errReply != nil {
 		return *errReply
 	}
-	previous, previousErr := state.ConfigurationParseOperating(string(current), s.config.ConfigPath)
+	previous, previousErr := parseOperatingWithDaemonDefaults(string(current), s.config.ConfigPath)
 	updates := make([]iniUpdate, 0, len(request.Changes)+1)
 	for _, field := range configFields {
 		raw, requested := request.Changes[field.key]
@@ -325,7 +325,7 @@ func (s *WebUIServer) applyConfigPatch(remoteAddr string, request configPatchReq
 		}
 	}
 	nextText := updateINI(string(current), updates)
-	next, err := state.ConfigurationParseOperating(nextText, s.config.ConfigPath)
+	next, err := parseOperatingWithDaemonDefaults(nextText, s.config.ConfigPath)
 	if err != nil {
 		s.recordAction(actionConfig, err, "")
 		return jsonReply{status: http.StatusBadRequest, body: configErrorResponse{Error: err.Error(), Key: configValidationKey(err)}}
@@ -378,13 +378,13 @@ func (s *WebUIServer) applyConfigRollback(remoteAddr string, request configRollb
 	if err != nil {
 		return jsonReply{status: http.StatusInternalServerError, body: map[string]string{"error": "cannot read configuration backup"}}
 	}
-	restored, err := state.ConfigurationParseOperating(string(backup), s.config.ConfigPath)
+	restored, err := parseOperatingWithDaemonDefaults(string(backup), s.config.ConfigPath)
 	if err != nil {
 		s.recordAction(actionRollback, err, "")
 		return jsonReply{status: http.StatusBadRequest, body: configErrorResponse{Error: "configuration backup is invalid: " + err.Error(), Key: configValidationKey(err)}}
 	}
 	var previousConfig *state.ConfigurationOperating
-	if previous, previousErr := state.ConfigurationParseOperating(string(current), s.config.ConfigPath); previousErr == nil {
+	if previous, previousErr := parseOperatingWithDaemonDefaults(string(current), s.config.ConfigPath); previousErr == nil {
 		previousConfig = &previous
 	}
 	applied, restartRequired := changedConfigKeys(previousConfig, &restored, nil)
@@ -497,19 +497,34 @@ func listenHost(config *state.ConfigurationOperating, section string) string {
 	return ""
 }
 
+// parseOperatingWithDaemonDefaults parses ivnp.conf and applies ivnpd's
+// default HTTP proxy enablement when [http_proxy] enabled is omitted from
+// the file, keeping WebUI GET/PATCH/rollback consistent with daemon startup.
+func parseOperatingWithDaemonDefaults(text, path string) (state.ConfigurationOperating, error) {
+	cfg, err := state.ConfigurationParseOperating(text, path)
+	if err != nil {
+		return cfg, err
+	}
+	if !iniHasKey(text, "http_proxy", "enabled") {
+		cfg.HTTPProxy.Enabled = true
+	}
+	return cfg, nil
+}
+
 // iniHasKey reports whether text assigns key inside section.
 func iniHasKey(text, section, key string) bool {
 	currentSection := ""
+	wantSection := strings.ToLower(section)
 	for line := range strings.SplitSeq(text, "\n") {
 		if name, ok := iniSection(line); ok {
-			currentSection = name
+			currentSection = strings.ToLower(name)
 			continue
 		}
 		trimmed := strings.TrimSpace(line)
-		if currentSection != section || strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, ";") {
+		if currentSection != wantSection || strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, ";") {
 			continue
 		}
-		if name, _, assignment := strings.Cut(trimmed, "="); assignment && strings.TrimSpace(name) == key {
+		if name, _, assignment := strings.Cut(trimmed, "="); assignment && strings.EqualFold(strings.TrimSpace(name), key) {
 			return true
 		}
 	}

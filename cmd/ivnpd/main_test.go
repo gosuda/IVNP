@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -140,6 +141,44 @@ func TestINIDefinesKey(t *testing.T) {
 	}
 	if !iniDefinesKey(disabledPath, "http_proxy", "enabled") {
 		t.Fatal("disabled.conf did not detect [http_proxy] enabled")
+	}
+
+	// Verify WebUI PATCH persists disabling http_proxy.enabled on a fresh/empty
+	// ivnp.conf where [http_proxy] enabled is omitted (daemon default is true).
+	server := newTestWebUIServer(t, WebUIConfig{
+		ListenAddress: "127.0.0.1:0",
+		ConfigPath:    emptyPath,
+	})
+	rawEmpty, err := os.ReadFile(emptyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reply := server.applyConfigPatch("127.0.0.1:50000", configPatchRequest{
+		Revision: configRevision(rawEmpty),
+		Changes:  map[string]json.RawMessage{"http_proxy.enabled": json.RawMessage("false")},
+	})
+	if reply.status != http.StatusOK {
+		t.Fatalf("PATCH http_proxy.enabled=false status = %d, want 200 (body=%+v)", reply.status, reply.body)
+	}
+	res, ok := reply.body.(configUpdateResult)
+	if !ok || res.Status != configStatusSaved {
+		t.Fatalf("PATCH http_proxy.enabled=false result = %+v, want status=%q", reply.body, configStatusSaved)
+	}
+	if !iniDefinesKey(emptyPath, "http_proxy", "enabled") {
+		t.Fatal("PATCH http_proxy.enabled=false did not write [http_proxy] enabled to config file")
+	}
+	parsedAfter, err := parseOperatingWithDaemonDefaults(func() string {
+		b, readErr := os.ReadFile(emptyPath)
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		return string(b)
+	}(), emptyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if parsedAfter.HTTPProxy.Enabled {
+		t.Fatal("HTTPProxy.Enabled remained true after PATCH disabling it")
 	}
 }
 

@@ -368,28 +368,7 @@ func iniDefinesKey(path, section, key string) bool {
 	if err != nil {
 		return false
 	}
-	currentSection := ""
-	for _, line := range strings.Split(string(raw), "\n") {
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" || trimmed[0] == '#' || trimmed[0] == ';' {
-			continue
-		}
-		if trimmed[0] == '[' {
-			if end := strings.IndexByte(trimmed, ']'); end > 0 {
-				currentSection = strings.ToLower(strings.TrimSpace(trimmed[1:end]))
-			}
-			continue
-		}
-		if currentSection != section {
-			continue
-		}
-		if eq := strings.IndexByte(trimmed, '='); eq > 0 {
-			if strings.ToLower(strings.TrimSpace(trimmed[:eq])) == key {
-				return true
-			}
-		}
-	}
-	return false
+	return iniHasKey(string(raw), section, key)
 }
 
 func clearStoragePaths(cfg *state.ConfigurationOperating) {
