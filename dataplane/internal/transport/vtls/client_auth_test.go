@@ -292,8 +292,14 @@ func TestVTLSClientAuthPoPAttacksAndPreAuthDoS(t *testing.T) {
 	t.Run("pre_auth_FrameKeepalive_rejected", func(t *testing.T) {
 		err := runRawClientAttack(t, func(conn net.Conn, cliApp *TrafficCipher, _ [32]byte) {
 			kaPlain := appendFramedPayload(nil, FrameKeepalive, nil)
-			rec, _ := cliApp.SealRecord(nil, veil.TLSRecordApplicationData, kaPlain, 0)
-			_ = writeAll(conn, rec)
+			rec, sealErr := cliApp.SealRecord(nil, veil.TLSRecordApplicationData, kaPlain, 0)
+			if sealErr != nil {
+				t.Errorf("SealRecord: %v", sealErr)
+				return
+			}
+			if wErr := writeAll(conn, rec); wErr != nil {
+				t.Errorf("writeAll: %v", wErr)
+			}
 		})
 		if !errors.Is(err, veil.ErrClientAuth) {
 			t.Fatalf("pre-auth FrameKeepalive err = %v, want veil.ErrClientAuth", err)
@@ -304,11 +310,78 @@ func TestVTLSClientAuthPoPAttacksAndPreAuthDoS(t *testing.T) {
 		err := runRawClientAttack(t, func(conn net.Conn, cliApp *TrafficCipher, _ [32]byte) {
 			// RFC 8446 KeyUpdate handshake message (msg_type=24, len=1, update_not_requested=0).
 			kuMsg := []byte{24, 0, 0, 1, 0}
-			rec, _ := cliApp.SealRecord(nil, veil.TLSRecordHandshake, kuMsg, 0)
-			_ = writeAll(conn, rec)
+			rec, sealErr := cliApp.SealRecord(nil, veil.TLSRecordHandshake, kuMsg, 0)
+			if sealErr != nil {
+				t.Errorf("SealRecord: %v", sealErr)
+				return
+			}
+			if wErr := writeAll(conn, rec); wErr != nil {
+				t.Errorf("writeAll: %v", wErr)
+			}
 		})
 		if !errors.Is(err, veil.ErrClientAuth) {
 			t.Fatalf("pre-auth KeyUpdate err = %v, want veil.ErrClientAuth", err)
+		}
+	})
+
+	t.Run("post_ClientFinished_corrupt_record_returns_ErrClientAuth", func(t *testing.T) {
+		err := runRawClientAttack(t, func(conn net.Conn, cliApp *TrafficCipher, _ [32]byte) {
+			var appPlain []byte
+			appPlain = appendFramedPayload(appPlain, FrameRouterInfo, clientRI)
+			rec, sealErr := cliApp.SealRecord(nil, veil.TLSRecordApplicationData, appPlain, 0)
+			if sealErr != nil {
+				t.Errorf("SealRecord: %v", sealErr)
+				return
+			}
+			rec[len(rec)-1] ^= 0xff // corrupt AEAD tag
+			if wErr := writeAll(conn, rec); wErr != nil {
+				t.Errorf("writeAll: %v", wErr)
+			}
+		})
+		if !errors.Is(err, veil.ErrClientAuth) {
+			t.Fatalf("corrupt post-ClientFinished record err = %v, want veil.ErrClientAuth", err)
+		}
+	})
+
+	t.Run("empty_AppData_record_rejected_on_server_and_client", func(t *testing.T) {
+		// Server rejects empty ApplicationData record from client.
+		err := runRawClientAttack(t, func(conn net.Conn, cliApp *TrafficCipher, _ [32]byte) {
+			rec, sealErr := cliApp.SealRecord(nil, veil.TLSRecordApplicationData, nil, 0)
+			if sealErr != nil {
+				t.Errorf("SealRecord: %v", sealErr)
+				return
+			}
+			if wErr := writeAll(conn, rec); wErr != nil {
+				t.Errorf("writeAll: %v", wErr)
+			}
+		})
+		if !errors.Is(err, veil.ErrClientAuth) {
+			t.Fatalf("empty AppData record from client err = %v, want veil.ErrClientAuth", err)
+		}
+
+		// Client rejects empty ApplicationData record from server (prevents CPU spin DoS).
+		c1, c2 := net.Pipe()
+		defer c1.Close()
+		defer c2.Close()
+		secret := [32]byte{0x11, 0x22, 0x33}
+		sendCipher, err := newTrafficCipher(veil.CipherSuiteAES128GCM, secret)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sendCipher.Wipe()
+		recvCipher, err := newTrafficCipher(veil.CipherSuiteAES128GCM, secret)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer recvCipher.Wipe()
+		go func() {
+			rec, sErr := sendCipher.SealRecord(nil, veil.TLSRecordApplicationData, nil, 0)
+			if sErr == nil {
+				_ = writeAll(c1, rec)
+			}
+		}()
+		if _, _, rErr := readServerHandshakeRouterInfo(c2, recvCipher); !errors.Is(rErr, ErrHandshake) {
+			t.Fatalf("readServerHandshakeRouterInfo(empty record) err = %v, want ErrHandshake", rErr)
 		}
 	})
 
@@ -324,15 +397,29 @@ func TestVTLSClientAuthPoPAttacksAndPreAuthDoS(t *testing.T) {
 				Transport:              veil.TransportVTLS,
 				NetworkID:              77,
 			}
-			preimage, _ := veil.BuildClientAuthPreimageFromParams(&params)
-			sig, _ := validSign(preimage[:])
+			preimage, pErr := veil.BuildClientAuthPreimageFromParams(&params)
+			if pErr != nil {
+				t.Errorf("BuildClientAuthPreimageFromParams: %v", pErr)
+				return
+			}
+			sig, sErr := validSign(preimage[:])
+			if sErr != nil {
+				t.Errorf("validSign: %v", sErr)
+				return
+			}
 			tamperedRI := append([]byte(nil), clientRI...)
 			tamperedRI[0] ^= 0xff
 			var appPlain []byte
 			appPlain = appendFramedPayload(appPlain, FrameRouterInfo, tamperedRI)
 			appPlain = appendFramedPayload(appPlain, FrameClientAuth, sig)
-			rec, _ := cliApp.SealRecord(nil, veil.TLSRecordApplicationData, appPlain, 0)
-			_ = writeAll(conn, rec)
+			rec, sealErr := cliApp.SealRecord(nil, veil.TLSRecordApplicationData, appPlain, 0)
+			if sealErr != nil {
+				t.Errorf("SealRecord: %v", sealErr)
+				return
+			}
+			if wErr := writeAll(conn, rec); wErr != nil {
+				t.Errorf("writeAll: %v", wErr)
+			}
 		})
 		if !errors.Is(err, veil.ErrClientAuth) {
 			t.Fatalf("tampered RouterInfo err = %v, want veil.ErrClientAuth", err)

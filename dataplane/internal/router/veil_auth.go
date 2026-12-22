@@ -1,13 +1,14 @@
 package router
 
 import (
+	"strconv"
 	"strings"
 
 	"gosuda.org/ivnp/dataplane/internal/transport/veil"
 	"gosuda.org/ivnp/foundation"
 )
 
-const veilProtocolVersionString = "2"
+var veilProtocolVersionString = strconv.Itoa(int(veil.ProtocolVersion))
 
 type routerControlSigner interface {
 	Sign([]byte) []byte

@@ -3,11 +3,16 @@ package router
 import (
 	"bytes"
 	"crypto/ecdh"
-	"crypto/ed25519"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/binary"
 	"errors"
+	"math/big"
 	"net"
-	"net/netip"
 	"strconv"
 	"testing"
 	"time"
@@ -468,23 +473,28 @@ func TestVQUICManagerRejectsRouterInfoImpersonationAndPostHandshakeClientAuth(t 
 		t.Fatal("victim did not receive VQUIC I2NP message after failed impersonation attempt")
 	}
 
-	// 3. Post-handshake 1-RTT packet carrying FrameClientAuth + piggybacked FrameI2NPSingle
+	// 3. Post-handshake 1-RTT packet carrying FrameClientAuth + valid piggybacked FrameI2NPSingle
 	//    must be completely dropped (I2NP not dispatched), while a subsequent normal packet succeeds.
 	victimSess := victimMgr.session(serverLocal.Hash())
 	if victimSess == nil {
 		t.Fatal("victim missing established session")
 	}
-	victimSess.mu.Lock()
-	sendCipher := victimSess.sendCipher
-	peerDCID := victimSess.peerCID
-	pn := victimSess.nextSendPN
-	victimSess.nextSendPN++
-	victimSess.mu.Unlock()
+	var badHdr [foundation.I2NPTransportHeaderLen]byte
+	badHdr[0] = uint8(foundation.I2NPData)
+	binary.BigEndian.PutUint32(badHdr[1:5], 777)
+	binary.BigEndian.PutUint32(badHdr[5:9], uint32(now.Add(time.Minute).Unix()))
+	rawForbiddenI2NP := append(badHdr[:], []byte("forbidden-piggybacked-i2np")...)
 
 	var payload []byte
 	payload = dataplanevquic.AppendClientAuthFrame(payload, bytes.Repeat([]byte{0x99}, 64))
-	payload = dataplanevquic.AppendI2NPSingleFrame(payload, []byte("forbidden-piggybacked-i2np"))
-	badPkt, err := dataplanevquic.BuildShortHeaderPacket(peerDCID, pn, sendCipher.KeyPhase(), payload, sendCipher)
+	payload = dataplanevquic.AppendI2NPSingleFrame(payload, rawForbiddenI2NP)
+
+	// Seal while holding victimSess.mu so sendCipher is never raced with egressLoop/ACK writes.
+	victimSess.mu.Lock()
+	pn := victimSess.nextSendPN
+	victimSess.nextSendPN++
+	badPkt, err := dataplanevquic.BuildShortHeaderPacket(victimSess.peerCID, pn, victimSess.sendCipher.KeyPhase(), payload, victimSess.sendCipher)
+	victimSess.mu.Unlock()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -507,7 +517,57 @@ func TestVQUICManagerRejectsRouterInfoImpersonationAndPostHandshakeClientAuth(t 
 	}
 }
 
-func TestVTLSAndVQUICLegacyV1FallsBackToOriginAndWrapsErrServerBind(t *testing.T) {
+func makeUnboundTLS13FallbackServer(t *testing.T, sni string) net.Listener {
+	t.Helper()
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: sni},
+		DNSNames:     []string{sni},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, priv.Public(), priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tlsCfg := &tls.Config{
+		MinVersion: tls.VersionTLS13,
+		MaxVersion: tls.VersionTLS13,
+		NextProtos: []string{"h2", "http/1.1"},
+		Certificates: []tls.Certificate{{
+			Certificate: [][]byte{der},
+			PrivateKey:  priv,
+		}},
+	}
+	ln, err := tls.Listen("tcp4", "127.0.0.1:0", tlsCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			c, aErr := ln.Accept()
+			if aErr != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+				tlsConn := conn.(*tls.Conn)
+				_ = tlsConn.Handshake()
+			}(c)
+		}
+	}()
+	return ln
+}
+
+func TestVTLSFallbackOriginWrapsErrServerBindAndPostHandshakeClientAuthCloses(t *testing.T) {
 	now := time.Now().UTC()
 	clock := veilFixedClock{now: now}
 	serverPriv, err := veil.GenerateX25519Key()
@@ -519,27 +579,9 @@ func TestVTLSAndVQUICLegacyV1FallsBackToOriginAndWrapsErrServerBind(t *testing.T
 		t.Fatal(err)
 	}
 
-	// Mock TLS fallback server that speaks a mismatched (unbound) ServerHello/cert
-	// so any client hitting fallback observes veil.ErrServerBind wrapped into ErrVTLSPeer.
-	fbLn, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer fbLn.Close()
-	go func() {
-		for {
-			c, aErr := fbLn.Accept()
-			if aErr != nil {
-				return
-			}
-			go func(conn net.Conn) {
-				defer conn.Close()
-				// Read ClientHello and respond with closed/EOF or garbage so client fails with retryable ErrVTLSPeer.
-				buf := make([]byte, 4096)
-				_, _ = conn.Read(buf)
-			}(c)
-		}
-	}()
+	// Real TLS 1.3 fallback server serving a genuine unbound certificate so
+	// clients hitting fallback observe both ErrVTLSPeer and veil.ErrServerBind.
+	fbLn := makeUnboundTLS13FallbackServer(t, "fonts.gstatic.com")
 
 	serverLn, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
@@ -561,8 +603,10 @@ func TestVTLSAndVQUICLegacyV1FallsBackToOriginAndWrapsErrServerBind(t *testing.T
 	}}, now)
 	clientLocal := newVeilTestLocal(t, 105, nil, now)
 
-	// Verify VTLSManager.EnsureSession wraps veil.ErrServerBind (and fallback EOF) as ErrVTLSPeer.
-	wrongKeyPriv, _ := ecdh.X25519().GenerateKey(rand.Reader)
+	wrongKeyPriv, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
 	staleServerRI := newVeilTestLocal(t, 105, []transportTestAddress{{
 		Transport: "VTLS",
 		Cost:      4,
@@ -596,8 +640,35 @@ func TestVTLSAndVQUICLegacyV1FallsBackToOriginAndWrapsErrServerBind(t *testing.T
 	}
 	defer srvMgr.Close()
 
-	cliMgr, err := NewVTLSManager(VTLSManagerConfig{
+	// 1. Wrong static key triggers fallback splice to unbound TLS 1.3 origin ->
+	//    client observes ErrVTLSPeer wrapping veil.ErrServerBind.
+	cliStaleMgr, err := NewVTLSManager(VTLSManagerConfig{
 		Peers:          veilPeersWith(t, now, staleServerRI.Snapshot()),
+		StaticPrivate:  clientPriv.Bytes(),
+		NetworkID:      105,
+		AllowedSNIs:    []string{"fonts.gstatic.com"},
+		DisableAutoPin: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cliStaleMgr.Start(t.Context(), TransportBindings{
+		LocalInfo:  clientLocal,
+		HandleI2NP: func(foundation.I2NPMessage, uint64, bool) error { return nil },
+		Clock:      clock,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	defer cliStaleMgr.Close()
+
+	dialErr := cliStaleMgr.EnsureSession(t.Context(), staleServerRI.Hash())
+	if !errors.Is(dialErr, ErrVTLSPeer) || !errors.Is(dialErr, veil.ErrServerBind) {
+		t.Fatalf("EnsureSession hitting unbound TLS 1.3 fallback err = %v, want ErrVTLSPeer wrapping veil.ErrServerBind", dialErr)
+	}
+
+	// 2. Post-handshake FrameClientAuth on an established VTLS session must tear down the server session.
+	cliMgr, err := NewVTLSManager(VTLSManagerConfig{
+		Peers:          veilPeersWith(t, now, serverLocal.Snapshot()),
 		StaticPrivate:  clientPriv.Bytes(),
 		NetworkID:      105,
 		AllowedSNIs:    []string{"fonts.gstatic.com"},
@@ -615,10 +686,138 @@ func TestVTLSAndVQUICLegacyV1FallsBackToOriginAndWrapsErrServerBind(t *testing.T
 	}
 	defer cliMgr.Close()
 
-	if err := cliMgr.EnsureSession(t.Context(), staleServerRI.Hash()); !errors.Is(err, ErrVTLSPeer) {
-		t.Fatalf("EnsureSession hitting fallback err = %v, want ErrVTLSPeer", err)
+	if err := cliMgr.EnsureSession(t.Context(), serverLocal.Hash()); err != nil {
+		t.Fatalf("cliMgr.EnsureSession: %v", err)
 	}
-	// Verify explicit ed25519 sign helper works for VQUIC punch path too.
-	_ = ed25519.SignatureSize
-	_ = netip.AddrPort{}
+	cliSess := cliMgr.session(serverLocal.Hash())
+	if cliSess == nil {
+		t.Fatal("missing established client VTLS session")
+	}
+	if err := cliSess.WriteFramePartsContext(t.Context(), dataplanevtls.FrameClientAuth, bytes.Repeat([]byte{0x77}, 64), nil); err != nil {
+		t.Fatalf("WriteFramePartsContext(FrameClientAuth): %v", err)
+	}
+	pollTicker := time.NewTicker(10 * time.Millisecond)
+	defer pollTicker.Stop()
+	timeout := time.NewTimer(3 * time.Second)
+	defer timeout.Stop()
+	for srvMgr.session(clientLocal.Hash()) != nil {
+		select {
+		case <-pollTicker.C:
+		case <-timeout.C:
+			t.Fatal("server did not close VTLS session after post-handshake FrameClientAuth")
+		}
+	}
+}
+
+func TestVerifyVeilClientAuthEdgeCasesAndVersionParsing(t *testing.T) {
+	now := time.Now().UTC()
+	localHash := foundation.Hash{0xaa, 0xbb}
+	preimage := bytes.Repeat([]byte{0x33}, veil.ClientAuthPreimageSize)
+
+	// 1. supportsVeilVersion exact comma-token matching.
+	for _, tc := range []struct {
+		v    string
+		want bool
+	}{
+		{"2", true},
+		{"1,2", true},
+		{"1, 2 ", true},
+		{"1", false},
+		{"12", false},
+		{"21", false},
+		{"", false},
+	} {
+		if got := supportsVeilVersion(tc.v); got != tc.want {
+			t.Fatalf("supportsVeilVersion(%q) = %v, want %v", tc.v, got, tc.want)
+		}
+	}
+
+	// 2. Allowed signing types (Ed25519, Red25519, ECDSA-P384) verify cleanly.
+	edLocal := newVeilTestLocal(t, 105, nil, now)
+	edRI := edLocal.Snapshot().Bytes()
+	edSig := edLocal.Sign(preimage)
+	if _, err := verifyVeilClientAuth(edRI, preimage, edSig, localHash, 105); err != nil {
+		t.Fatalf("verifyVeilClientAuth(Ed25519): %v", err)
+	}
+
+	// Self-hash reflection rejected.
+	if _, err := verifyVeilClientAuth(edRI, preimage, edSig, edLocal.Hash(), 105); !errors.Is(err, veil.ErrClientAuth) {
+		t.Fatalf("self-hash reflection err = %v, want veil.ErrClientAuth", err)
+	}
+	// Wrong networkID rejected.
+	if _, err := verifyVeilClientAuth(edRI, preimage, edSig, localHash, 106); !errors.Is(err, veil.ErrClientAuth) {
+		t.Fatalf("wrong networkID err = %v, want veil.ErrClientAuth", err)
+	}
+	// Valid PoP over tampered RouterInfo signature rejected.
+	tamperedRI := bytes.Clone(edRI)
+	tamperedRI[len(tamperedRI)-1] ^= 0x01
+	if _, err := verifyVeilClientAuth(tamperedRI, preimage, edSig, localHash, 105); !errors.Is(err, veil.ErrClientAuth) {
+		t.Fatalf("tampered RouterInfo signature err = %v, want veil.ErrClientAuth", err)
+	}
+	// Disallowed signing types fail allowlist check.
+	for _, disallowed := range []foundation.SigningKeyType{
+		foundation.SigningDSASHA1,
+		foundation.SigningECDSASHA512P521,
+		foundation.SigningRSASHA256_2048,
+		foundation.SigningRSASHA384_3072,
+		foundation.SigningRSASHA512_4096,
+	} {
+		if allowedVeilClientAuthSigningType(disallowed) {
+			t.Fatalf("allowedVeilClientAuthSigningType(%v) = true, want false", disallowed)
+		}
+	}
+	for _, allowed := range []foundation.SigningKeyType{
+		foundation.SigningEdDSASHA512Ed25519,
+		foundation.SigningRedDSASHA512Ed25519,
+		foundation.SigningECDSASHA256P256,
+		foundation.SigningECDSASHA384P384,
+	} {
+		if !allowedVeilClientAuthSigningType(allowed) {
+			t.Fatalf("allowedVeilClientAuthSigningType(%v) = false, want true", allowed)
+		}
+	}
+
+	// Verify Red25519 and ECDSA-P384 live RouterInfos end-to-end through verifyVeilClientAuth.
+	for _, tc := range []struct {
+		name string
+		gen  func() (*foundation.LocalDestination, error)
+	}{
+		{"Red25519", foundation.GenerateEncryptedLocalDestination},
+		{"ECDSA-P384", foundation.GenerateP384LocalDestination},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dest, err := tc.gen()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer dest.ReleaseSensitive()
+			id, err := dest.Identity()
+			if err != nil {
+				t.Fatal(err)
+			}
+			rawRI := append([]byte(nil), id.Bytes()...)
+			rawRI = binary.BigEndian.AppendUint64(rawRI, uint64(now.UnixMilli()))
+			rawRI = append(rawRI, 0) // addresses count
+			rawRI = append(rawRI, 0) // peer size
+			rawRI, err = appendTransportTestMapping(rawRI, []transportTestOption{
+				{Key: "netId", Value: "105"},
+				{Key: "router.version", Value: "0.9.67"},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			riSig, err := dest.Sign(rawRI)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rawRI = append(rawRI, riSig...)
+			sig, err := dest.Sign(preimage)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := verifyVeilClientAuth(rawRI, preimage, sig, localHash, 105); err != nil {
+				t.Fatalf("verifyVeilClientAuth(%s): %v", tc.name, err)
+			}
+		})
+	}
 }

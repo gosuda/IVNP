@@ -532,45 +532,74 @@ func appendFramedPayload(dst []byte, frameType uint8, payload []byte) []byte {
 	return append(dst, payload...)
 }
 
-func readHandshakeAppRecord(conn net.Conn, cipher *TrafficCipher) ([]byte, error) {
+func readHandshakeAppRecord(conn net.Conn, cipher *TrafficCipher, protocolErr error) ([]byte, error) {
 	header, payload, err := readTLSRecord(conn, nil)
 	if err != nil {
+		if errors.Is(err, ErrRecord) && errors.Is(protocolErr, veil.ErrClientAuth) {
+			return nil, protocolErr
+		}
 		return nil, err
 	}
 	if header[0] != veil.TLSRecordApplicationData {
-		return nil, veil.ErrClientAuth
+		return nil, protocolErr
 	}
 	innerType, plain, err := cipher.OpenRecord(header, payload)
 	if err != nil {
+		if errors.Is(err, ErrRecord) && errors.Is(protocolErr, veil.ErrClientAuth) {
+			return nil, protocolErr
+		}
 		return nil, err
 	}
-	if innerType != veil.TLSRecordApplicationData {
-		// Reject pre-auth KeyUpdate (TLSRecordHandshake) or alerts during handshake.
+	if innerType != veil.TLSRecordApplicationData || len(plain) == 0 {
+		// Reject empty ApplicationData records, pre-auth KeyUpdate, or alerts.
 		clear(plain)
-		return nil, veil.ErrClientAuth
+		return nil, protocolErr
 	}
 	return plain, nil
 }
 
+const maxHandshakeAppRecords = 4
+
+func fillHandshakeAppBuffer(
+	conn net.Conn,
+	recvCipher *TrafficCipher,
+	buf *[]byte,
+	recordsRead *int,
+	need int,
+	maxBuffered int,
+	protocolErr error,
+	mapEOF bool,
+) error {
+	for len(*buf) < need {
+		if *recordsRead >= maxHandshakeAppRecords {
+			return protocolErr
+		}
+		plain, readErr := readHandshakeAppRecord(conn, recvCipher, protocolErr)
+		if readErr != nil {
+			if mapEOF && (errors.Is(readErr, io.EOF) || errors.Is(readErr, io.ErrUnexpectedEOF)) {
+				return protocolErr
+			}
+			return readErr
+		}
+		*recordsRead++
+		*buf = append(*buf, plain...)
+		clear(plain)
+		if len(*buf) > maxBuffered {
+			return protocolErr
+		}
+	}
+	return nil
+}
+
 func readServerHandshakeRouterInfo(conn net.Conn, recvCipher *TrafficCipher) (peerInfo, leftover []byte, err error) {
+	const maxTotalBuffered = frameHeaderLen + maxHandshakeRouterInfoBytes + maxAppRecordPayload
 	var buf []byte
 	defer func() {
 		clear(buf)
 	}()
-	const maxTotal = frameHeaderLen + maxHandshakeRouterInfoBytes
-	for len(buf) < frameHeaderLen {
-		plain, readErr := readHandshakeAppRecord(conn, recvCipher)
-		if readErr != nil {
-			if errors.Is(readErr, veil.ErrClientAuth) {
-				return nil, nil, ErrHandshake
-			}
-			return nil, nil, readErr
-		}
-		buf = append(buf, plain...)
-		clear(plain)
-		if len(buf) > maxAppRecordPayload {
-			return nil, nil, ErrHandshake
-		}
+	recordsRead := 0
+	if err := fillHandshakeAppBuffer(conn, recvCipher, &buf, &recordsRead, frameHeaderLen, maxTotalBuffered, ErrHandshake, false); err != nil {
+		return nil, nil, err
 	}
 	if buf[0] != FrameRouterInfo {
 		return nil, nil, ErrHandshake
@@ -580,19 +609,8 @@ func readServerHandshakeRouterInfo(conn net.Conn, recvCipher *TrafficCipher) (pe
 		return nil, nil, ErrHandshake
 	}
 	need := frameHeaderLen + riLen
-	for len(buf) < need {
-		plain, readErr := readHandshakeAppRecord(conn, recvCipher)
-		if readErr != nil {
-			if errors.Is(readErr, veil.ErrClientAuth) {
-				return nil, nil, ErrHandshake
-			}
-			return nil, nil, readErr
-		}
-		buf = append(buf, plain...)
-		clear(plain)
-		if len(buf) > maxAppRecordPayload+maxTotal {
-			return nil, nil, ErrHandshake
-		}
+	if err := fillHandshakeAppBuffer(conn, recvCipher, &buf, &recordsRead, need, maxTotalBuffered, ErrHandshake, false); err != nil {
+		return nil, nil, err
 	}
 	peerInfo = append([]byte(nil), buf[frameHeaderLen:need]...)
 	if need < len(buf) {
@@ -602,38 +620,13 @@ func readServerHandshakeRouterInfo(conn net.Conn, recvCipher *TrafficCipher) (pe
 }
 
 func readClientHandshakeAuthFrames(conn net.Conn, recvCipher *TrafficCipher) (peerInfo, clientSig, leftover []byte, err error) {
-	const (
-		maxHandshakeAppRecords = 4
-		maxTotalBuffered       = frameHeaderLen + maxHandshakeRouterInfoBytes + frameHeaderLen + veil.ClientAuthMaxSignatureBytes + maxAppRecordPayload
-	)
+	const maxTotalBuffered = frameHeaderLen + maxHandshakeRouterInfoBytes + frameHeaderLen + veil.ClientAuthMaxSignatureBytes + maxAppRecordPayload
 	var buf []byte
 	defer func() {
 		clear(buf)
 	}()
 	recordsRead := 0
-	fill := func(need int, afterRI bool) error {
-		for len(buf) < need {
-			if recordsRead >= maxHandshakeAppRecords {
-				return veil.ErrClientAuth
-			}
-			plain, readErr := readHandshakeAppRecord(conn, recvCipher)
-			if readErr != nil {
-				if afterRI && (errors.Is(readErr, io.EOF) || errors.Is(readErr, io.ErrUnexpectedEOF)) {
-					return veil.ErrClientAuth
-				}
-				return readErr
-			}
-			recordsRead++
-			buf = append(buf, plain...)
-			clear(plain)
-			if len(buf) > maxTotalBuffered {
-				return veil.ErrClientAuth
-			}
-		}
-		return nil
-	}
-
-	if err := fill(frameHeaderLen, false); err != nil {
+	if err := fillHandshakeAppBuffer(conn, recvCipher, &buf, &recordsRead, frameHeaderLen, maxTotalBuffered, veil.ErrClientAuth, false); err != nil {
 		return nil, nil, nil, err
 	}
 	if buf[0] != FrameRouterInfo {
@@ -644,12 +637,12 @@ func readClientHandshakeAuthFrames(conn net.Conn, recvCipher *TrafficCipher) (pe
 		return nil, nil, nil, veil.ErrClientAuth
 	}
 	riEnd := frameHeaderLen + riLen
-	if err := fill(riEnd, false); err != nil {
+	if err := fillHandshakeAppBuffer(conn, recvCipher, &buf, &recordsRead, riEnd, maxTotalBuffered, veil.ErrClientAuth, false); err != nil {
 		return nil, nil, nil, err
 	}
 
 	authHdrEnd := riEnd + frameHeaderLen
-	if err := fill(authHdrEnd, true); err != nil {
+	if err := fillHandshakeAppBuffer(conn, recvCipher, &buf, &recordsRead, authHdrEnd, maxTotalBuffered, veil.ErrClientAuth, true); err != nil {
 		return nil, nil, nil, err
 	}
 	if buf[riEnd] != FrameClientAuth {
@@ -660,7 +653,7 @@ func readClientHandshakeAuthFrames(conn net.Conn, recvCipher *TrafficCipher) (pe
 		return nil, nil, nil, veil.ErrClientAuth
 	}
 	authEnd := authHdrEnd + sigLen
-	if err := fill(authEnd, true); err != nil {
+	if err := fillHandshakeAppBuffer(conn, recvCipher, &buf, &recordsRead, authEnd, maxTotalBuffered, veil.ErrClientAuth, true); err != nil {
 		return nil, nil, nil, err
 	}
 

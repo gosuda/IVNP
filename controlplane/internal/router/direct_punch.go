@@ -1288,7 +1288,8 @@ func routerInfoAdvertisesVQUICAddr(info foundation.NetworkDatabaseRouterInfo, ta
 }
 
 func parsePublishedVQUICAddrPort(mapping foundation.Mapping) (netip.AddrPort, bool) {
-	var host, port, pk, version string
+	var host, port string
+	var pk, version []byte
 	it := mapping.Iterator()
 	for {
 		k, v, ok, err := it.Next()
@@ -1301,15 +1302,15 @@ func parsePublishedVQUICAddrPort(mapping foundation.Mapping) (netip.AddrPort, bo
 		case "port":
 			port = string(v)
 		case "pk":
-			pk = string(v)
+			pk = v
 		case "v":
-			version = string(v)
+			version = v
 		}
 	}
-	if host == "" || port == "" || pk == "" || !veilVersionHasV2(version) {
+	if host == "" || port == "" || len(pk) == 0 || !veilVersionHasV2(version) {
 		return netip.AddrPort{}, false
 	}
-	if decoded, err := foundation.DecodeI2PBase64([]byte(pk)); err != nil || len(decoded) != 32 {
+	if decoded, err := foundation.DecodeI2PBase64(pk); err != nil || len(decoded) != 32 {
 		return netip.AddrPort{}, false
 	}
 	ip, ipErr := netip.ParseAddr(host)
@@ -1320,8 +1321,7 @@ func parsePublishedVQUICAddrPort(mapping foundation.Mapping) (netip.AddrPort, bo
 	return netip.AddrPortFrom(ip.Unmap(), uint16(portNum)), true
 }
 
-func veilVersionHasV2(version string) bool {
-	raw := []byte(version)
+func veilVersionHasV2(raw []byte) bool {
 	for len(raw) > 0 {
 		token := raw
 		if comma := bytes.IndexByte(raw, ','); comma >= 0 {

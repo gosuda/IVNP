@@ -259,18 +259,31 @@ func TestTransportMuxVeilV2LegacyV1DowngradesToNTCP2AndSSU2(t *testing.T) {
 	}
 
 	// 3. Veil-only legacy v=1 peer (no NTCP2/SSU2) is cleanly reported unusable.
-	localV1Only, _ := foundation.GenerateLocalAddress()
-	ownerV1Only, _ := NewLocalRouterInfo(LocalRouterInfoConfig{NetworkID: 105, Local: localV1Only, RouterVersion: "v1-only"})
-	_ = ownerV1Only.ReplaceAddresses([]PublishedAddress{
+	localV1Only, err := foundation.GenerateLocalAddress()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ownerV1Only, err := NewLocalRouterInfo(LocalRouterInfoConfig{NetworkID: 105, Local: localV1Only, RouterVersion: "v1-only"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(ownerV1Only.ReleaseSensitive)
+	if err := ownerV1Only.ReplaceAddresses([]PublishedAddress{
 		{Transport: "VTLS", Cost: 4, Options: []MappingOption{
 			{Key: "host", Value: "127.0.0.1"}, {Key: "pk", Value: pk}, {Key: "port", Value: "14444"}, {Key: "v", Value: "1"},
 		}},
-	})
+	}); err != nil {
+		t.Fatal(err)
+	}
 	ownerV1Only.SetReachability(ReachabilityReachable)
-	_ = ownerV1Only.Publish(context.Background())
+	if err := ownerV1Only.Publish(context.Background()); err != nil {
+		t.Fatal(err)
+	}
 	dbV1Only := controlplanenetdb.NewDatabase(foundation.Hash{}, 8)
 	v1OnlyInfo := ownerV1Only.Snapshot()
-	_ = dbV1Only.AdmitRouterInfo(v1OnlyInfo, false, v1OnlyInfo.Published)
+	if err := dbV1Only.AdmitRouterInfo(v1OnlyInfo, false, v1OnlyInfo.Published); err != nil {
+		t.Fatal(err)
+	}
 	muxV1Only, err := NewTransportMux(TransportMuxConfig{
 		Database: dbV1Only,
 		VQUIC:    newMuxSessionTransport(),

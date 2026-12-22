@@ -26,7 +26,11 @@ const (
 	maxClientCandidateHandshakes   = 4
 	maxServerFlightDatagramBytes   = 2048
 	maxClientFinishedDatagramBytes = 4096
-	maxHandshakeRouterInfoBytes    = 4096
+	// Reserve worst-case coalesced framing overhead inside a 4096-byte UDP
+	// datagram: ClientFinished (~82B) + 1-RTT header/tag/frame headers + max
+	// 256B ClientAuth signature (~289B) = 371B, leaving 3725B -> 3700B cap so
+	// oversized LocalRouterInfo fails closed up front before spending an RTT.
+	maxHandshakeRouterInfoBytes = 3700
 )
 
 // ClientConfig configures the initiator side of a VQUIC QUIC v1 handshake.
@@ -1271,11 +1275,16 @@ func (s *ServerHandshakeState) ProcessClientFinishedWithRemote(datagram []byte, 
 	if consumed >= len(datagram) || verifyClientAuth == nil {
 		return nil, nil, veil.ErrClientAuth
 	}
-	shortDCID, pn, _, appPlain, err := OpenShortHeaderPacket(datagram[consumed:], s.Client1RTT, func(bool) *PacketCipher { return s.Client1RTT }, 0)
+	shortDCID, pn, _, appPlain, err := OpenShortHeaderPacket(datagram[consumed:], s.Client1RTT, func(kp bool) *PacketCipher {
+		if kp {
+			return nil
+		}
+		return s.Client1RTT
+	}, 0)
+	defer clear(appPlain)
 	if err != nil || shortDCID != s.ServerSCID || pn != 0 {
 		return nil, nil, veil.ErrClientAuth
 	}
-	defer clear(appPlain)
 
 	frames, err := ParseFrames(appPlain)
 	if err != nil {
@@ -1315,7 +1324,7 @@ func (s *ServerHandshakeState) ProcessClientFinishedWithRemote(datagram []byte, 
 	replyPayload = AppendRouterInfoFrame(replyPayload, s.localRouterInfo)
 	if s.ClientSupportsNATControl && ValidObservedAddr(observedRemote) {
 		obsLen := ObservedAddrFrameLen(observedRemote)
-		if obsLen > 0 && len(replyPayload)+obsLen <= maxServerFlightDatagramBytes-32 {
+		if obsLen > 0 && len(replyPayload)+obsLen <= maxClientFinishedDatagramBytes-32 {
 			var obsFlags uint8
 			if peerTestHelper {
 				obsFlags |= ObservedAddrFlagPeerTestHelper
@@ -1324,8 +1333,8 @@ func (s *ServerHandshakeState) ProcessClientFinishedWithRemote(datagram []byte, 
 		}
 	}
 	replyPkt, err := BuildShortHeaderPacketSliceTo(nil, s.ClientSCID[:s.ClientSCIDLen], 0, defaultPNLenBytes, false, replyPayload, s.Server1RTT)
-	if err != nil {
-		return nil, nil, err
+	if err != nil || len(replyPkt) > maxClientFinishedDatagramBytes {
+		return nil, nil, veil.ErrClientAuth
 	}
 	return replyPkt, clientRI, nil
 }

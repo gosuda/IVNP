@@ -6,7 +6,6 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"errors"
-	"net/netip"
 	"testing"
 	"time"
 
@@ -287,6 +286,51 @@ func TestVQUICClientAuthPoPAttacksAndErrorBoundaries(t *testing.T) {
 		if parsed.ClientAuthSig != nil {
 			t.Fatal("Reset did not clear ClientAuthSig")
 		}
-		_ = netip.AddrPort{}
+	})
+
+	// 11. Oversized LocalRouterInfo (> 3700B) fails closed up front before spending an RTT.
+	t.Run("oversized_LocalRouterInfo_rejected_up_front", func(t *testing.T) {
+		oversized := bytes.Repeat([]byte{0x42}, maxHandshakeRouterInfoBytes+1)
+		if _, _, err := BuildClientInitial(ClientConfig{
+			ServerStaticPublic: serverStatic.PublicKey().Bytes(),
+			ServerRouterHash:   serverHash,
+			NetworkID:          77,
+			ShortID:            shortID,
+			SNI:                "fonts.gstatic.com",
+			LocalRouterInfo:    oversized,
+			SignClientAuth:     validSign,
+			Clock:              clock,
+		}); !errors.Is(err, ErrHandshake) {
+			t.Fatalf("BuildClientInitial(oversized RI) err = %v, want ErrHandshake", err)
+		}
+		if _, _, _, err := AcceptClientInitial(nil, ServerConfig{
+			StaticPrivate:   serverStatic.Bytes(),
+			NetworkID:       77,
+			ShortID:         shortID,
+			AllowedSNIs:     []string{"fonts.gstatic.com"},
+			LocalRouterInfo: oversized,
+			LocalRouterHash: serverHash,
+			Replay:          veil.NewReplayRing(),
+			Clock:           clock,
+		}); !errors.Is(err, ErrHandshake) {
+			t.Fatalf("AcceptClientInitial(oversized RI) err = %v, want ErrHandshake", err)
+		}
+	})
+
+	// 12. Initial 1-RTT packet with keyPhase=true on pn=0 must fail with ErrClientAuth.
+	t.Run("keyPhase_true_on_pn0_returns_ErrClientAuth", func(t *testing.T) {
+		srvHS, cliFin, c1, _, peerDCID := setupFlight(t, validSign, serverHash)
+		finOnly := extractValidFinPkt(t, srvHS, cliFin)
+
+		var payload []byte
+		payload = AppendRouterInfoFrame(payload, clientRI)
+		payload = AppendClientAuthFrame(payload, bytes.Repeat([]byte{0x55}, 64))
+		badPkt, err := BuildShortHeaderPacket(peerDCID, 0, true, payload, c1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := srvHS.ProcessClientFinished(append(finOnly, badPkt...), validVerify); !errors.Is(err, veil.ErrClientAuth) {
+			t.Fatalf("keyPhase=true handshake 1-RTT err = %v, want veil.ErrClientAuth", err)
+		}
 	})
 }

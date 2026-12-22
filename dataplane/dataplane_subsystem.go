@@ -168,6 +168,9 @@ type (
 	RouterVTLSManager                          = router.VTLSManager
 	RouterVTLSManagerConfig                    = router.VTLSManagerConfig
 	RouterWallClock                            = router.WallClock
+	VeilClientAuthParams                       = veil.ClientAuthParams
+	VeilClientAuthSigner                       = veil.ClientAuthSigner
+	VeilClientAuthVerifier                     = veil.ClientAuthVerifier
 	VeilFallbackFlow                           = veil.FallbackFlow
 	VeilFallbackLimiter                        = veil.FallbackLimiter
 	VeilFallbackPolicy                         = veil.FallbackPolicy
