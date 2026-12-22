@@ -1265,6 +1265,7 @@ func TestSSU2NonCanonicalDrainTTLKeepaliveAndDropSession(t *testing.T) {
 		if err := aliceManager.EnsureSession(t.Context(), bob.Hash()); err != nil {
 			t.Fatal(err)
 		}
+		synctest.Wait()
 		aliceManager.mu.Lock()
 		canonical := aliceManager.sessionsByPeer[bob.Hash()]
 		if canonical == nil {

@@ -123,11 +123,24 @@ func TestNetDBRouterRefMatchesEquivalence(t *testing.T) {
 	for _, query := range queries {
 		qBytes := []byte(query)
 		got := netDBRouterRefMatches(ref, query, qBytes, isASCIIBytes(qBytes))
-		want := netDBRouterMatches(view, query)
+		want := netDBRouterMatchesOracle(view, query)
 		if got != want {
 			t.Errorf("query=%q: netDBRouterRefMatches=%v, want %v (view=%+v)", query, got, want, view)
 		}
 	}
+}
+
+func netDBRouterMatchesOracle(item netDBRouterItem, query string) bool {
+	if strings.Contains(strings.ToLower(item.Hash), query) || strings.Contains(item.B32, query) ||
+		strings.Contains(strings.ToLower(item.Version), query) || strings.Contains(strings.ToLower(item.Caps), query) {
+		return true
+	}
+	for _, value := range item.Addresses {
+		if strings.Contains(strings.ToLower(value), query) {
+			return true
+		}
+	}
+	return false
 }
 
 func TestPushTopRouterRefBoundedHeap(t *testing.T) {
@@ -240,7 +253,24 @@ func TestWebUIHandleNetDBAndPeersWithVisit(t *testing.T) {
 	}
 
 	b32B := foundation.B32(hashB)
+	// Non-loopback client without -webui-show-peers must see aggregate counts only.
+	remoteReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:7070/api/netdb?limit=10&q="+b32B[:16], nil)
+	remoteRec := httptest.NewRecorder()
+	srv.withNode(srv.handleNetDB)(remoteRec, remoteReq)
+	if remoteRec.Code != http.StatusOK {
+		t.Fatalf("remote GET /api/netdb status = %d, body = %s", remoteRec.Code, remoteRec.Body.String())
+	}
+	var hiddenResp netDBResponse
+	if err := json.Unmarshal(remoteRec.Body.Bytes(), &hiddenResp); err != nil {
+		t.Fatalf("decode hidden netdb response: %v", err)
+	}
+	if hiddenResp.TotalRouters != 1 || hiddenResp.Matched != 0 || len(hiddenResp.Routers) != 0 {
+		t.Fatalf("remote netdb response = %+v, want TotalRouters=1 with hidden peer identities", hiddenResp)
+	}
+
 	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:7070/api/netdb?limit=10&q="+b32B[:16], nil)
+	req.RemoteAddr = "127.0.0.1:50000"
+	req.Host = "127.0.0.1:7070"
 	rec := httptest.NewRecorder()
 	srv.withNode(srv.handleNetDB)(rec, req)
 	if rec.Code != http.StatusOK {

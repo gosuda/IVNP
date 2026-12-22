@@ -43,7 +43,6 @@ const (
 	vquicPeerTestRelayV6Len         = 8 + 32 + 1 + 16 + 2
 	vquicPeerTestAckRejectLen       = 8 + 1
 	vquicPeerTestAckAcceptLen       = 8 + 1 + 32
-	vquicPeerTestProbeSigLen        = 64
 	vquicPeerTestMaxCharlieRIBytes  = vquicTargetPayload - 64
 )
 
@@ -75,7 +74,9 @@ type vquicPendingProbe struct {
 	// +checklocks:mu
 	hasDeferred bool
 	// +checklocks:mu
-	deferredSig [vquicPeerTestProbeSigLen]byte
+	deferredSig [dataplanevquic.PeerTestMaxBodyLen]byte
+	// +checklocks:mu
+	deferredSigLen uint8
 	// +checklocks:mu
 	deferredFrom netip.AddrPort
 }
@@ -1178,7 +1179,7 @@ func (m *VQUICManager) handlePeerTestRelay(bobPeer foundation.Hash, bobRemote ne
 		return
 	}
 	sig, err := signFn(transcript)
-	if err != nil || len(sig) != vquicPeerTestProbeSigLen {
+	if err != nil || len(sig) == 0 || len(sig) > dataplanevquic.PeerTestMaxBodyLen {
 		return
 	}
 
@@ -1195,13 +1196,13 @@ func (m *VQUICManager) handlePeerTestRelay(bobPeer foundation.Hash, bobRemote ne
 	spin := randBytes[0]&1 != 0
 	plainLen := vquicPeerTestPlainMinLen + int(randBytes[1])%vquicPeerTestPlainSpan
 
-	var plainBuf [vquicPeerTestPlainMinLen + vquicPeerTestPlainSpan]byte
+	var plainBuf [max(vquicPeerTestPlainMinLen+vquicPeerTestPlainSpan, 4+dataplanevquic.PeerTestMaxBodyLen)]byte
 	plain := dataplanevquic.AppendPeerTestFrame(plainBuf[:0], dataplanevquic.PeerTestMsgProbe, sig)
 	if len(plain) < plainLen {
 		clear(plainBuf[len(plain):plainLen])
 		plain = plainBuf[:plainLen]
 	}
-	defer clear(plainBuf[:plainLen])
+	defer clear(plainBuf[:len(plain)])
 
 	var pktBuf [256]byte
 	pkt, err := dataplanevquic.BuildShortHeaderPacketTo(pktBuf[:0], probeCID, 0, 2, spin, plain, probeCipher)
@@ -1293,18 +1294,21 @@ func (m *VQUICManager) retryDeferredPeerTestProbeForCharlie(bobPeer, charlieHash
 	}
 	m.mu.RUnlock()
 	for _, p := range probes {
-		var sig [vquicPeerTestProbeSigLen]byte
+		var sig [dataplanevquic.PeerTestMaxBodyLen]byte
+		var sigLen uint8
 		var from netip.AddrPort
 		ready := false
 		p.mu.Lock()
-		if !p.consumed && p.hasAck && p.accepted && p.charlieHash == charlieHash && p.hasDeferred {
+		ackMatches := !p.consumed && p.hasAck && p.accepted && p.charlieHash == charlieHash
+		if ackMatches && p.hasDeferred && p.deferredSigLen > 0 {
 			sig = p.deferredSig
+			sigLen = p.deferredSigLen
 			from = p.deferredFrom
 			ready = true
 		}
 		p.mu.Unlock()
 		if ready {
-			m.verifyAndCompletePeerTestProbe(p, sig, from, charlieHash)
+			m.verifyAndCompletePeerTestProbe(p, sig[:sigLen], from, charlieHash)
 		}
 	}
 }
@@ -1338,6 +1342,7 @@ func (m *VQUICManager) rejectProbeAsInconclusive(probe *vquicPendingProbe, count
 		probe.cipher = nil
 	}
 	clear(probe.deferredSig[:])
+	probe.deferredSigLen = 0
 	probe.mu.Unlock()
 
 	nowNano := m.nowNano()
@@ -1400,7 +1405,8 @@ func (m *VQUICManager) handlePeerTestAck(bobPeer foundation.Hash, body []byte, c
 		m.admitCoalescedCharlieRI(charlieHash, coalescedRIs)
 	}
 
-	var deferredSig [vquicPeerTestProbeSigLen]byte
+	var deferredSig [dataplanevquic.PeerTestMaxBodyLen]byte
+	var deferredSigLen uint8
 	var deferredFrom netip.AddrPort
 	hasDeferred := false
 
@@ -1413,14 +1419,15 @@ func (m *VQUICManager) handlePeerTestAck(bobPeer foundation.Hash, body []byte, c
 	probe.accepted = accepted == 1
 	if accepted == 1 {
 		probe.charlieHash = charlieHash
-		if probe.hasDeferred {
+		if probe.hasDeferred && probe.deferredSigLen > 0 {
 			deferredSig = probe.deferredSig
+			deferredSigLen = probe.deferredSigLen
 			deferredFrom = probe.deferredFrom
 			hasDeferred = true
 		}
 		probe.mu.Unlock()
 		if hasDeferred {
-			m.verifyAndCompletePeerTestProbe(probe, deferredSig, deferredFrom, charlieHash)
+			m.verifyAndCompletePeerTestProbe(probe, deferredSig[:deferredSigLen], deferredFrom, charlieHash)
 		}
 		return
 	}
@@ -1441,7 +1448,8 @@ func (m *VQUICManager) handleInboundPeerTestProbe(probe *vquicPendingProbe, pkt 
 		return
 	}
 
-	var sig [vquicPeerTestProbeSigLen]byte
+	var sig [dataplanevquic.PeerTestMaxBodyLen]byte
+	var sigLen uint8
 	var charlieHash foundation.Hash
 	hasAck := false
 	accepted := false
@@ -1469,9 +1477,11 @@ func (m *VQUICManager) handleInboundPeerTestProbe(probe *vquicPendingProbe, pkt 
 		len(parsed.ClientAuthSig) == 0 &&
 		parsed.HasPeerTest &&
 		parsed.PeerTestSubType == dataplanevquic.PeerTestMsgProbe &&
-		len(parsed.PeerTestBody) == vquicPeerTestProbeSigLen
+		len(parsed.PeerTestBody) > 0 &&
+		len(parsed.PeerTestBody) <= dataplanevquic.PeerTestMaxBodyLen
 	if validFrame {
-		copy(sig[:], parsed.PeerTestBody)
+		sigLen = uint8(len(parsed.PeerTestBody))
+		copy(sig[:sigLen], parsed.PeerTestBody)
 	}
 	clear(plain)
 	if !validFrame {
@@ -1487,6 +1497,7 @@ func (m *VQUICManager) handleInboundPeerTestProbe(probe *vquicPendingProbe, pkt 
 		if !probe.hasDeferred {
 			probe.hasDeferred = true
 			probe.deferredSig = sig
+			probe.deferredSigLen = sigLen
 			probe.deferredFrom = normRemote
 		}
 		probe.mu.Unlock()
@@ -1497,7 +1508,7 @@ func (m *VQUICManager) handleInboundPeerTestProbe(probe *vquicPendingProbe, pkt 
 	if !accepted {
 		return
 	}
-	m.verifyAndCompletePeerTestProbe(probe, sig, normRemote, charlieHash)
+	m.verifyAndCompletePeerTestProbe(probe, sig[:sigLen], normRemote, charlieHash)
 }
 
 // +checklocksexclude:m.mu
@@ -1536,7 +1547,7 @@ func (m *VQUICManager) activeSessionMatchesRemote(remote netip.AddrPort) (sameEn
 // +checklocksexclude:m.mu
 func (m *VQUICManager) verifyAndCompletePeerTestProbe(
 	probe *vquicPendingProbe,
-	sig [vquicPeerTestProbeSigLen]byte,
+	sig []byte,
 	remote netip.AddrPort,
 	charlieHash foundation.Hash,
 ) {
@@ -1586,9 +1597,10 @@ func (m *VQUICManager) verifyAndCompletePeerTestProbe(
 		// arrives in the immediately following 1-RTT packet; if it never arrives,
 		// expiry treats hasDeferred as inconclusive (rejectedBobs, never failedBobs).
 		probe.mu.Lock()
-		if !probe.consumed && !probe.hasDeferred {
+		if !probe.consumed && !probe.hasDeferred && len(sig) > 0 && len(sig) <= len(probe.deferredSig) {
 			probe.hasDeferred = true
-			probe.deferredSig = sig
+			copy(probe.deferredSig[:], sig)
+			probe.deferredSigLen = uint8(len(sig))
 			probe.deferredFrom = remote
 		}
 		probe.mu.Unlock()
@@ -1605,7 +1617,7 @@ func (m *VQUICManager) verifyAndCompletePeerTestProbe(
 	if !ok {
 		return
 	}
-	valid, verifyErr := charlieRI.Identity.Verify(transcript, sig[:])
+	valid, verifyErr := charlieRI.Identity.Verify(transcript, sig)
 	if verifyErr != nil || !valid {
 		if m.metrics != nil {
 			m.metrics.IncTransportVQUICPeerTestRejected()
@@ -1627,6 +1639,7 @@ func (m *VQUICManager) verifyAndCompletePeerTestProbe(
 		probe.cipher = nil
 	}
 	clear(probe.deferredSig[:])
+	probe.deferredSigLen = 0
 	probe.mu.Unlock()
 
 	m.mu.Lock()

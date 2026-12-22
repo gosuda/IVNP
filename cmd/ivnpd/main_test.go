@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -97,7 +98,7 @@ func TestRunTestConfig(t *testing.T) {
 
 func TestApplyConfigOverrides(t *testing.T) {
 	cfg := state.ConfigurationDefaultOperating()
-	applyConfigOverrides(&cfg, "/tmp/custom-data", "DEBUG", "JSON", true, true)
+	applyConfigOverrides(&cfg, "/tmp/custom-data", "DEBUG", "JSON", true, true, true, true)
 	if cfg.DataDir != "/tmp/custom-data" {
 		t.Errorf("DataDir = %q, want /tmp/custom-data", cfg.DataDir)
 	}
@@ -112,6 +113,72 @@ func TestApplyConfigOverrides(t *testing.T) {
 	}
 	if !cfg.SOCKS5.Enabled {
 		t.Errorf("SOCKS5.Enabled = false, want true")
+	}
+	// Explicit false flags must override enabled config values, while unset flags preserve config.
+	applyConfigOverrides(&cfg, "", "", "", false, false, false, false)
+	if !cfg.HTTPProxy.Enabled || !cfg.SOCKS5.Enabled {
+		t.Errorf("unset proxy flags altered enabled config: http=%v socks5=%v", cfg.HTTPProxy.Enabled, cfg.SOCKS5.Enabled)
+	}
+	applyConfigOverrides(&cfg, "", "", "", true, false, true, false)
+	if cfg.HTTPProxy.Enabled || cfg.SOCKS5.Enabled {
+		t.Errorf("explicit false proxy flags did not disable proxies: http=%v socks5=%v", cfg.HTTPProxy.Enabled, cfg.SOCKS5.Enabled)
+	}
+}
+
+func TestINIDefinesKey(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	emptyPath := filepath.Join(dir, "empty.conf")
+	if err := os.WriteFile(emptyPath, []byte("# comment\n[router]\nfloodfill = false\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if iniDefinesKey(emptyPath, "http_proxy", "enabled") {
+		t.Fatal("empty.conf unexpectedly reported [http_proxy] enabled")
+	}
+	disabledPath := filepath.Join(dir, "disabled.conf")
+	if err := os.WriteFile(disabledPath, []byte("[http_proxy] # inline comment\nenabled = false\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if !iniDefinesKey(disabledPath, "http_proxy", "enabled") {
+		t.Fatal("disabled.conf did not detect [http_proxy] enabled with inline section comment")
+	}
+
+	// Verify WebUI PATCH persists disabling http_proxy.enabled on a fresh/empty
+	// ivnp.conf where [http_proxy] enabled is omitted (daemon default is true).
+	server := newTestWebUIServer(t, WebUIConfig{
+		ListenAddress: "127.0.0.1:0",
+		ConfigPath:    emptyPath,
+	})
+	rawEmpty, err := os.ReadFile(emptyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reply := server.applyConfigPatch("127.0.0.1:50000", configPatchRequest{
+		Revision: configRevision(rawEmpty),
+		Changes:  map[string]json.RawMessage{"http_proxy.enabled": json.RawMessage("false")},
+	})
+	if reply.status != http.StatusOK {
+		t.Fatalf("PATCH http_proxy.enabled=false status = %d, want 200 (body=%+v)", reply.status, reply.body)
+	}
+	res, ok := reply.body.(configUpdateResult)
+	if !ok || res.Status != configStatusSaved {
+		t.Fatalf("PATCH http_proxy.enabled=false result = %+v, want status=%q", reply.body, configStatusSaved)
+	}
+	if !iniDefinesKey(emptyPath, "http_proxy", "enabled") {
+		t.Fatal("PATCH http_proxy.enabled=false did not write [http_proxy] enabled to config file")
+	}
+	parsedAfter, err := parseOperatingWithDaemonDefaults(func() string {
+		b, readErr := os.ReadFile(emptyPath)
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		return string(b)
+	}(), emptyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if parsedAfter.HTTPProxy.Enabled {
+		t.Fatal("HTTPProxy.Enabled remained true after PATCH disabling it")
 	}
 }
 

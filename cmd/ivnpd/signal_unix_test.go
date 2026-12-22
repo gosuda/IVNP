@@ -31,7 +31,7 @@ func TestReloadConfigLogLevelHonorsOverride(t *testing.T) {
 	}
 
 	override := func(cfg *state.ConfigurationOperating) {
-		applyConfigOverrides(cfg, "", "debug", "", false, false)
+		applyConfigOverrides(cfg, "", "debug", "", false, false, false, false)
 	}
 	reloadConfigLogLevel(configPath, level, logger, override, &mu)
 	if got := level.Level(); got != slog.LevelDebug {

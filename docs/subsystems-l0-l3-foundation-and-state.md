@@ -143,8 +143,8 @@ All L1 files reside directly in `cryptography/`:
 
 #### INI Configuration Parser (`state/internal/configuration/config.go`, `operating.go`)
 - `Parse(text)` enforces `maxConfigBytes = 1 MiB` and `maxConfigEntries = 4096`, strips `#` and `;` comments outside double-quoted strings, and rejects duplicate `(section, key)` pairs.
-- `DefaultOperatingForProfile(profile)` and `[network] profile` (`public`, `dedicated`, `direct`) initialize baseline topology defaults before applying explicit INI key overrides across `[netdb]` (`bucket_subnet_quota`, `min_routers`, `router_info_floodfill_k`, `lease_set_floodfill_k`, `exploration_bootstrap_delay`, `exploration_steady_delay`), `[tunnels]` (`ip_restriction`), `[reseed]` (`trusted_cert_files`, `disable_subnet_quota`, `router_info_files` up to `64` files, and `netid=<network.id>` URL query validation), and `[destinations]` (`<name>.ip_restriction`).
-- `ParseOperating` and `LoadOperating` enforce loopback-only binding on `http_proxy`, `socks5`, and `sam` UDP (`udp_host`), require a `16..4096` byte `bearer_token` on `control` and any non-loopback `sam` or `metrics` listener, and require `0600` file permissions whenever any `bearer_token` is present in `ivnp.conf`. On Unix-like systems, `LoadOperating` also rejects a configuration file whose mode grants group or other write access (`mode & 0o022`), and the control-plane runtime applies the same check to every `[reseed] trusted_cert_files` entry before reading it. Windows keeps its existing DACL ownership checks.
+- `DefaultOperatingForProfile(profile)` and `[network] profile` (`public`, `dedicated`, `direct`, `client`) initialize baseline topology defaults before applying explicit INI key overrides across `[netdb]` (`bucket_subnet_quota`, `min_routers`, `router_info_floodfill_k`, `lease_set_floodfill_k`, `exploration_bootstrap_delay`, `exploration_steady_delay`, `bootstrap_router_info_files` up to `64` files), `[tunnel]` (`ip_restriction`, `hops`, `outbound_zero_hop`, `allow_zero_hop`, `probe_timeout`, `probe_failure_threshold`), and `[reseed]` (`trusted_cert_files`, `bucket_subnet_quota`, `bucket_admit_limit`, `verify_anchor_count`, and `netid=<network.id>` URL query validation).
+- `ParseOperating` and `LoadOperating` enforce loopback-only binding and reject `bearer_token` on `http_proxy`, `socks5`, and `sam` (including `sam` `udp_host`), require a `16..4096` byte `bearer_token` on `control` and any non-loopback `metrics` listener, and require `0600` file permissions whenever any `bearer_token` is present in `ivnp.conf`. On Unix-like systems, `LoadOperating` also rejects a configuration file whose mode grants group or other write access (`mode & 0o022`), and the control-plane runtime applies the same check to every `[reseed] trusted_cert_files` entry before reading it. Windows keeps its existing DACL ownership checks.
 
 #### Encrypted State Bundle Wire Format (`state/internal/secure_store/state.go`)
 
@@ -170,4 +170,6 @@ Inner Plaintext Bundle Layout:
    count[2, BE] || (nameLen[1] || name || privLen[2, BE] || localDestinationPrivateBytes[privLen])*
 6. Optional Extension 3 - Remote EncryptedLeaseSet Access Policies:
    count[2, BE] || (nameLen[1] || name || count[2] || (identLen[2] || ident || secret || kind[1] || dh/psk)*)*
+7. Optional Extension 4 - Veil Transport Static Keys & Short IDs (84 bytes):
+   "VEIL"[4] || vtlsStaticPriv[32] || vtlsShortID[8] || vquicStaticPriv[32] || vquicShortID[8]
 ```

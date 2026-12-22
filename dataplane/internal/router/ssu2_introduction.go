@@ -458,7 +458,7 @@ func (m *SSU2Manager) handleRelayResponse(from *ssu2TransportSession, response d
 	if relay == nil || from == nil || from.peer != relay.introducer {
 		return
 	}
-	m.acceptRelayResponse(response, relay)
+	m.acceptRelayResponse(response, relay, true)
 }
 
 func (m *SSU2Manager) forwardRelayResponse(from *ssu2TransportSession, response dataplanessu2.RelayResponse, data []byte) {
@@ -479,14 +479,20 @@ func (m *SSU2Manager) forwardRelayResponse(from *ssu2TransportSession, response 
 	}
 }
 
-func (m *SSU2Manager) acceptRelayResponse(response dataplanessu2.RelayResponse, relay *ssu2RelayRequest) {
+func (m *SSU2Manager) acceptRelayResponse(response dataplanessu2.RelayResponse, relay *ssu2RelayRequest, authenticatedTransport bool) {
 	if response.Code != 0 {
+		if !authenticatedTransport {
+			return
+		}
 		m.mu.Lock()
 		m.finishRelayRequestLocked(response.Nonce, relay, ErrSSU2Introduction)
 		m.mu.Unlock()
 		return
 	}
 	if !m.relayTimestampValid(response.Timestamp) {
+		if !authenticatedTransport {
+			return
+		}
 		m.mu.Lock()
 		m.finishRelayRequestLocked(response.Nonce, relay, ErrSSU2Introduction)
 		m.mu.Unlock()
@@ -500,6 +506,9 @@ func (m *SSU2Manager) acceptRelayResponse(response dataplanessu2.RelayResponse, 
 		clear(input)
 	}
 	if verifyErr != nil || !valid {
+		if !authenticatedTransport {
+			return
+		}
 		m.mu.Lock()
 		m.finishRelayRequestLocked(response.Nonce, relay, ErrSSU2Introduction)
 		m.mu.Unlock()
@@ -624,7 +633,7 @@ func (m *SSU2Manager) handleHolePunch(header dataplanessu2.LongHeader, payload [
 	relay := m.relayRequests[response.Nonce]
 	m.mu.RUnlock()
 	if relay != nil {
-		m.acceptRelayResponse(response, relay)
+		m.acceptRelayResponse(response, relay, false)
 	}
 }
 

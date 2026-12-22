@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
@@ -11,6 +12,12 @@ import (
 	"gosuda.org/ivnp/internal/ascii"
 	"gosuda.org/ivnp/internal/netaddr"
 )
+
+func listenHardenedTCP(addr string) (net.Listener, error) {
+	lc := net.ListenConfig{KeepAlive: -1}
+	lc.SetMultipathTCP(false)
+	return lc.Listen(context.Background(), "tcp", addr)
+}
 
 var errPprofNotLoopback = errors.New("-pprof must bind a loopback address such as 127.0.0.1:6060, [::1]:6060, or localhost:6060")
 
@@ -43,20 +50,28 @@ func newPprofServer(addr string) *http.Server {
 	}
 }
 
-// servePprof binds srv.Addr, refuses to serve when the bound address is not
-// loopback (for example when "localhost" resolves elsewhere), and serves srv.
-func servePprof(srv *http.Server) error {
-	if err := validatePprofAddr(srv.Addr); err != nil {
-		return err
+func bindPprofListener(addr string) (net.Listener, error) {
+	if err := validatePprofAddr(addr); err != nil {
+		return nil, err
 	}
-	listener, err := net.Listen("tcp", srv.Addr)
+	listener, err := listenHardenedTCP(addr)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	bound, ok := listener.Addr().(*net.TCPAddr)
 	if !ok || !bound.IP.IsLoopback() {
 		_ = listener.Close()
-		return fmt.Errorf("%w: bound %s", errPprofNotLoopback, listener.Addr())
+		return nil, fmt.Errorf("%w: bound %s", errPprofNotLoopback, listener.Addr())
+	}
+	return listener, nil
+}
+
+// servePprof binds srv.Addr, refuses to serve when the bound address is not
+// loopback (for example when "localhost" resolves elsewhere), and serves srv.
+func servePprof(srv *http.Server) error {
+	listener, err := bindPprofListener(srv.Addr)
+	if err != nil {
+		return err
 	}
 	return srv.Serve(listener)
 }

@@ -59,8 +59,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 	webUIAllowedHosts := flags.String("webui-allowed-hosts", "", "comma-separated public Host names allowed for reverse-proxied WebUI access")
 	webUIRemoteWrite := flags.Bool("webui-remote-write", false, "allow WebUI configuration writes and restarts from non-loopback or proxied clients")
 	webUIShowPeers := flags.Bool("webui-show-peers", false, "expose peer router identities for non-loopback or proxied WebUI clients")
-	httpProxyEnabled := flags.Bool("http-proxy", true, "enable local HTTP outproxy (default :4444)")
-	socks5Enabled := flags.Bool("socks5", false, "enable local SOCKS5 proxy (default :4447)")
+	httpProxyEnabled := flags.Bool("http-proxy", true, "override [http_proxy] enabled (default :4444)")
+	socks5Enabled := flags.Bool("socks5", false, "override [socks5] enabled (default :4447)")
 	dataDir := flags.String("data-dir", "", "override data directory")
 	logLevel := flags.String("log-level", "", "override log level (debug, info, warn, error)")
 	logFormat := flags.String("log-format", "", "override log format (text, json)")
@@ -85,9 +85,19 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runHealthCheck(*healthCheckURL)
 	}
 	gracefulSet := false
+	httpProxySet := false
+	socks5Set := false
+	configSpecified := false
 	flags.Visit(func(f *flag.Flag) {
-		if f.Name == "graceful-shutdown" {
+		switch f.Name {
+		case "graceful-shutdown":
 			gracefulSet = true
+		case "http-proxy":
+			httpProxySet = true
+		case "socks5":
+			socks5Set = true
+		case "config":
+			configSpecified = true
 		}
 	})
 	if *gracefulShutdown < 0 || *gracefulShutdown > 15*time.Minute {
@@ -100,7 +110,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	overrideConfig := func(target *state.ConfigurationOperating) {
-		applyConfigOverrides(target, *dataDir, *logLevel, *logFormat, *httpProxyEnabled, *socks5Enabled)
+		applyHTTP := httpProxySet || (*memoryMode && !configSpecified) || !iniDefinesKey(*configPath, "http_proxy", "enabled")
+		applyConfigOverrides(target, *dataDir, *logLevel, *logFormat, applyHTTP, *httpProxyEnabled, socks5Set, *socks5Enabled)
 		if gracefulSet {
 			target.Router.GracefulShutdownTimeout = *gracefulShutdown
 		}
@@ -111,12 +122,6 @@ func run(args []string, stdout, stderr io.Writer) int {
 	var cfg state.ConfigurationOperating
 	var err error
 	if *memoryMode {
-		configSpecified := false
-		flags.Visit(func(f *flag.Flag) {
-			if f.Name == "config" {
-				configSpecified = true
-			}
-		})
 		if configSpecified {
 			cfg, err = state.ConfigurationLoadOperating(*configPath)
 			if err != nil {
@@ -331,7 +336,7 @@ func drainBeforeShutdown(sigCh <-chan os.Signal, sub interface{ Drain(context.Co
 	_ = sub.Drain(drainCtx)
 }
 
-func applyConfigOverrides(cfg *state.ConfigurationOperating, dataDir, logLevel, logFormat string, httpProxy, socks5 bool) {
+func applyConfigOverrides(cfg *state.ConfigurationOperating, dataDir, logLevel, logFormat string, httpProxySet, httpProxy, socks5Set, socks5 bool) {
 	if dataDir != "" {
 		cfg.DataDir = dataDir
 		cfg.StateDir = filepath.Join(dataDir, "state")
@@ -347,12 +352,23 @@ func applyConfigOverrides(cfg *state.ConfigurationOperating, dataDir, logLevel, 
 	if logFormat != "" {
 		cfg.Log.Format = strings.ToLower(logFormat)
 	}
-	if httpProxy {
-		cfg.HTTPProxy.Enabled = true
+	if httpProxySet {
+		cfg.HTTPProxy.Enabled = httpProxy
 	}
-	if socks5 {
-		cfg.SOCKS5.Enabled = true
+	if socks5Set {
+		cfg.SOCKS5.Enabled = socks5
 	}
+}
+
+func iniDefinesKey(path, section, key string) bool {
+	if path == "" {
+		return false
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return false
+	}
+	return iniHasKey(string(raw), section, key)
 }
 
 func clearStoragePaths(cfg *state.ConfigurationOperating) {

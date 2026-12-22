@@ -164,7 +164,7 @@ When `[control] enabled = true` is configured in `ivnp.conf`, `frontend.Control`
 | `GET /api/metrics` | Structured bandwidth, tunnel, NetDB, transport, proxy, and Go runtime counters |
 | `GET /api/history` | 60-minute ring buffer (`720` samples at `5s` intervals) of bandwidth, tunnel, NetDB, and heap telemetry retained across node restarts |
 | `GET /api/tunnels` | Active exploratory and client tunnels with 10-minute build window deltas (`recent_build_successes`, `recent_build_failures`) and policy-gated hop/gateway `.b32.i2p` identities |
-| `GET /api/netdb?limit=N&q=...` | Searchable `RouterInfo` entries in the local NetDB with total `matched` count |
+| `GET /api/netdb?limit=N&q=...` | Searchable `RouterInfo` entries in the local NetDB with total `matched` count (returns aggregate NetDB totals only with `matched: 0` and empty `routers` unless accessed over direct local loopback on a loopback-only listener, or `-webui-show-peers` is enabled) |
 | `GET /api/peers?b32=...` | Batch lookup of up to `64` comma-separated `.b32.i2p` router identities with `PeerProfileSnapshot` tunnel build latency and outcome histories (requires direct local loopback access on a loopback-only listener, or `-webui-show-peers`) |
 | `GET /api/router-info` | Exports the local router's signed `RouterInfo` (raw `.dat` or `?format=json`). Optional `?hash=<i2p-b64\|hex\|b32>` exports a NetDB peer (requires direct local loopback access on a loopback-only listener, or `-webui-show-peers`) |
 | `POST /api/peers/import`, `POST /api/router-info` | Manually verifies and imports one raw `.dat` `RouterInfo` or up to `64` JSON base64 `RouterInfo` entries into NetDB (requires direct local loopback access on a loopback-only listener, or `-webui-remote-write`) |

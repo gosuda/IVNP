@@ -168,6 +168,10 @@ func NewWebUIServer(cfg WebUIConfig, node *node.Subsystem, logger *slog.Logger, 
 	if err != nil {
 		return nil, err
 	}
+	// Validate the listen host before generating or logging a random bearer token.
+	if _, err := buildWebUIAccessPolicy(cfg.ListenAddress, cfg.BearerToken, true, allowedHosts); err != nil {
+		return nil, err
+	}
 	host, _, splitErr := net.SplitHostPort(cfg.ListenAddress)
 	needsRemoteAuth := (splitErr == nil && !isLoopbackHost(host)) || hasExternalAllowedHost(allowedHosts)
 	if !cfg.DisableAuth && cfg.BearerToken == "" && needsRemoteAuth {
@@ -298,7 +302,8 @@ func buildWebUIAccessPolicy(listenAddress, bearerToken string, disableAuth bool,
 		return webUIAccessPolicy{}, fmt.Errorf("webui: listen address must include host and port: %w", err)
 	}
 	externalAllowed := hasExternalAllowedHost(normalizedAllowed)
-	if ascii.EqualFold(host, "localhost") {
+	trimmedHost := strings.TrimSuffix(host, ".")
+	if ascii.EqualFold(trimmedHost, "localhost") {
 		if externalAllowed && !disableAuth && len(bearerToken) < 16 {
 			return webUIAccessPolicy{}, errWebUITokenRequired
 		}
@@ -325,6 +330,9 @@ func buildWebUIAccessPolicy(listenAddress, bearerToken string, disableAuth bool,
 			allowedHosts:    normalizedAllowed,
 		}, nil
 	}
+	if !validIP && host != "" {
+		return webUIAccessPolicy{}, fmt.Errorf("webui: listen host %q must be an IP literal, \"localhost\", or empty", host)
+	}
 	if disableAuth {
 		return webUIAccessPolicy{
 			loopback:        false,
@@ -333,9 +341,6 @@ func buildWebUIAccessPolicy(listenAddress, bearerToken string, disableAuth bool,
 			requireAuth:     false,
 			allowedHosts:    normalizedAllowed,
 		}, nil
-	}
-	if !validIP && host != "0.0.0.0" {
-		return webUIAccessPolicy{}, fmt.Errorf("webui: listen host %q is not a valid IP or hostname", host)
 	}
 	if len(bearerToken) < 16 {
 		return webUIAccessPolicy{}, errWebUITokenRequired

@@ -769,22 +769,12 @@ func (s *PeerStore) LoadFromFile(filePath string) error {
 	defer s.mu.Unlock()
 	loadedAny := false
 	for _, rec := range loaded {
-		if rec == nil {
+		if !s.acceptLoadedRecord(rec) {
 			continue
 		}
 		loadedAny = true
 		if rec.Stats.FirstSeen.IsZero() {
 			rec.Stats.FirstSeen = rec.Stats.LastSeen
-		}
-		if len(rec.Raw) > 0 {
-			if info, err := foundation.NetworkDatabaseParseRouterInfo(rec.Raw); err == nil {
-				if !rec.HasNTCP2 && !rec.HasSSU2 {
-					contact := extractRouterAddresses(info)
-					rec.HasNTCP2 = contact.ntcp2
-					rec.HasSSU2 = contact.ssu2
-				}
-				rec.IsFloodfill = foundation.NetworkDatabaseIsReachableFloodfill(info)
-			}
 		}
 		dropUnverifiedReachability(rec)
 		if prev, found := s.peers[rec.Hash]; found {
@@ -797,6 +787,37 @@ func (s *PeerStore) LoadFromFile(filePath string) error {
 		s.generation.Add(1)
 	}
 	return nil
+}
+
+func (s *PeerStore) acceptLoadedRecord(rec *PeerRecord) bool {
+	if rec == nil {
+		return false
+	}
+	if len(rec.Raw) == 0 {
+		return s.networkID == 0
+	}
+	info, parseErr := foundation.NetworkDatabaseParseRouterInfo(rec.Raw)
+	if parseErr != nil {
+		return s.networkID == 0
+	}
+	if s.networkID != 0 {
+		netID, ok := routerInfoNetID(info)
+		if !ok || netID != s.networkID {
+			return false
+		}
+		if s.networkID == 2 && routerInfoHasVeilAddress(info) {
+			return false
+		}
+	}
+	if !rec.HasNTCP2 && !rec.HasSSU2 && !rec.HasVTLS && !rec.HasVQUIC {
+		contact := extractRouterAddresses(info)
+		rec.HasNTCP2 = contact.ntcp2
+		rec.HasSSU2 = contact.ssu2
+		rec.HasVTLS = contact.vtls
+		rec.HasVQUIC = contact.vquic
+	}
+	rec.IsFloodfill = foundation.NetworkDatabaseIsReachableFloodfill(info)
+	return true
 }
 
 // dropUnverifiedReachability clears reachability that earlier versions granted

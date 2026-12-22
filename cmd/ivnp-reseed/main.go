@@ -17,6 +17,7 @@ import (
 	"io"
 	"log/slog"
 	"math/big"
+	"net"
 	"net/http"
 	"net/netip"
 	"os"
@@ -307,12 +308,15 @@ func run(args []string, stdout, stderr io.Writer) int {
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
 	defer signal.Stop(sigCh)
 
-	// Bind the HTTP listeners before RSA keygen, router bootstrap, and the
-	// initial crawl pass so /health answers while startup work is running.
+	// Bind all HTTP listeners before RSA keygen, router bootstrap, and the
+	// initial crawl pass so bind failures fail fast and /health answers early.
 	var (
 		httpServers     []*http.Server
 		adminHTTPServer *http.Server
 		pprofServer     *http.Server
+		adminLn         net.Listener
+		pprofLn         net.Listener
+		httpWG          sync.WaitGroup
 		serversShutdown bool
 	)
 	shutdownHTTPServers := func() {
@@ -320,6 +324,12 @@ func run(args []string, stdout, stderr io.Writer) int {
 			return
 		}
 		serversShutdown = true
+		if adminLn != nil && adminHTTPServer == nil {
+			_ = adminLn.Close()
+		}
+		if pprofLn != nil && pprofServer == nil {
+			_ = pprofLn.Close()
+		}
 		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer shutdownCancel()
 		shutdownOne := func(srv *http.Server) {
@@ -335,23 +345,65 @@ func run(args []string, stdout, stderr io.Writer) int {
 		}
 		shutdownOne(adminHTTPServer)
 		shutdownOne(pprofServer)
+		httpWG.Wait()
 	}
 	defer shutdownHTTPServers()
 
 	if !*runOnce {
+		var publicListeners []struct {
+			addr string
+			ln   net.Listener
+		}
+		closeBoundPublic := func() {
+			for _, item := range publicListeners {
+				_ = item.ln.Close()
+			}
+		}
 		for _, raw := range strings.Split(*listenAddr, ",") {
 			addr := strings.TrimSpace(raw)
 			if addr == "" {
 				continue
 			}
-			srv := newPublicHTTPServer(addr, server)
+			ln, lnErr := listenHardenedTCP(addr)
+			if lnErr != nil {
+				closeBoundPublic()
+				logger.Error("failed to bind reseed HTTP listener", "listen", addr, "error", lnErr)
+				return 1
+			}
+			publicListeners = append(publicListeners, struct {
+				addr string
+				ln   net.Listener
+			}{addr: addr, ln: ln})
+		}
+		if *adminListen != "" {
+			var adminBindErr error
+			adminLn, adminBindErr = listenHardenedTCP(*adminListen)
+			if adminBindErr != nil {
+				closeBoundPublic()
+				logger.Error("failed to bind reseed admin HTTP listener", "listen", *adminListen, "error", adminBindErr)
+				return 1
+			}
+		}
+		if *pprofAddr != "" {
+			var pprofBindErr error
+			pprofLn, pprofBindErr = bindPprofListener(*pprofAddr)
+			if pprofBindErr != nil {
+				closeBoundPublic()
+				logger.Error("failed to bind pprof listener", "listen", *pprofAddr, "error", pprofBindErr)
+				return 1
+			}
+		}
+		for _, item := range publicListeners {
+			srv := newPublicHTTPServer(item.addr, server)
 			httpServers = append(httpServers, srv)
-			go func(s *http.Server) {
-				logger.Info("starting reseed HTTP server", "listen", s.Addr)
-				if srvErr := s.ListenAndServe(); srvErr != nil && srvErr != http.ErrServerClosed {
+			httpWG.Add(1)
+			go func(s *http.Server, l net.Listener) {
+				defer httpWG.Done()
+				logger.Info("starting reseed HTTP server", "listen", l.Addr().String())
+				if srvErr := s.Serve(l); srvErr != nil && srvErr != http.ErrServerClosed {
 					logger.Error("HTTP server failed", "listen", s.Addr, "error", srvErr)
 				}
-			}(srv)
+			}(srv, item.ln)
 		}
 	}
 
@@ -659,7 +711,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return nil
 	}
 
-	if !*runOnce && *adminListen != "" {
+	if !*runOnce && adminLn != nil {
 		adminHandler, adminErr := NewReseedAdminServer(ReseedAdminConfig{
 			ListenAddress: *adminListen,
 			BearerToken:   *adminToken,
@@ -678,16 +730,22 @@ func run(args []string, stdout, stderr io.Writer) int {
 			},
 		})
 		if adminErr != nil {
+			cancel()
+			shutdownHTTPServers()
+			closeProber()
 			logger.Error("failed to initialize reseed admin server", "error", adminErr)
 			return 2
 		}
 		adminHTTPServer = newAdminHTTPServer(*adminListen, adminHandler)
-		go func(s *http.Server) {
-			logger.Info("starting reseed admin HTTP server", "listen", s.Addr)
-			if srvErr := s.ListenAndServe(); srvErr != nil && srvErr != http.ErrServerClosed {
+		ln := adminLn
+		httpWG.Add(1)
+		go func(s *http.Server, l net.Listener) {
+			defer httpWG.Done()
+			logger.Info("starting reseed admin HTTP server", "listen", l.Addr().String())
+			if srvErr := s.Serve(l); srvErr != nil && srvErr != http.ErrServerClosed {
 				logger.Error("reseed admin HTTP server failed", "listen", s.Addr, "error", srvErr)
 			}
-		}(adminHTTPServer)
+		}(adminHTTPServer, ln)
 	}
 
 	if err := refreshPass(ctx); err != nil {
@@ -698,14 +756,17 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return 0
 	}
 
-	if *pprofAddr != "" {
+	if pprofLn != nil {
 		pprofServer = newPprofServer(*pprofAddr)
-		go func() {
-			logger.Info("starting pprof server", "listen", *pprofAddr)
-			if srvErr := servePprof(pprofServer); srvErr != nil && srvErr != http.ErrServerClosed {
-				logger.Error("pprof server failed", "listen", *pprofAddr, "error", srvErr)
+		ln := pprofLn
+		httpWG.Add(1)
+		go func(s *http.Server, l net.Listener) {
+			defer httpWG.Done()
+			logger.Info("starting pprof server", "listen", l.Addr().String())
+			if srvErr := s.Serve(l); srvErr != nil && srvErr != http.ErrServerClosed {
+				logger.Error("pprof server failed", "listen", s.Addr, "error", srvErr)
 			}
-		}()
+		}(pprofServer, ln)
 	}
 
 	// Epoch-aligned packaging: bundle builds fire on fixed wall-clock

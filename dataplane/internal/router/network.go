@@ -4,10 +4,13 @@ import (
 	"context"
 	"net"
 	"net/netip"
+	"sync"
 	"syscall"
+	"time"
 
 	"gosuda.org/ivnp/dataplane/internal/transport/ssu2"
 	"gosuda.org/ivnp/dataplane/internal/transport/veil"
+	"gosuda.org/ivnp/internal/netaddr"
 )
 
 // Endpoint identifies a socket endpoint. SocketRuntime implementations define
@@ -192,3 +195,111 @@ func (n *NativeSocketRuntime) OpenOutboundUDP(_ context.Context, cfg ConnectedUD
 
 var _ SocketRuntime = (*NativeSocketRuntime)(nil)
 var _ OutboundUDPSocketRuntime = (*NativeSocketRuntime)(nil)
+
+const (
+	defaultMaxInboundPendingPerHost = 4
+	defaultInitialHandshakeRead     = 5 * time.Second
+)
+
+// inboundPendingTracker bounds total and per-source-host concurrent inbound
+// handshakes independently of outbound EnsureSession dial slots.
+type inboundPendingTracker struct {
+	mu      sync.Mutex
+	maxAll  int
+	maxHost int
+	// +checklocks:mu
+	total int
+	// +checklocks:mu
+	byHost map[netip.Prefix]int
+}
+
+func newInboundPendingTracker(maxAll, maxHost int) *inboundPendingTracker {
+	return &inboundPendingTracker{
+		maxAll:  max(1, maxAll),
+		maxHost: max(1, maxHost),
+		byHost:  make(map[netip.Prefix]int),
+	}
+}
+
+func inboundHostKey(addr net.Addr) (netip.Prefix, bool) {
+	if addr == nil {
+		return netip.Prefix{}, false
+	}
+	var ip netip.Addr
+	switch v := addr.(type) {
+	case *net.TCPAddr:
+		if v == nil {
+			return netip.Prefix{}, false
+		}
+		ip = v.AddrPort().Addr()
+	case *net.UDPAddr:
+		if v == nil {
+			return netip.Prefix{}, false
+		}
+		ip = v.AddrPort().Addr()
+	default:
+		ap, err := netip.ParseAddrPort(addr.String())
+		if err != nil {
+			return netip.Prefix{}, false
+		}
+		ip = ap.Addr()
+	}
+	return inboundHostPrefixFromAddr(ip)
+}
+
+func inboundHostPrefixFromAddr(ip netip.Addr) (netip.Prefix, bool) {
+	norm, ok := netaddr.Normalize(ip)
+	if !ok || norm.IsLoopback() {
+		return netip.Prefix{}, false
+	}
+	return inboundHostPrefix(norm), true
+}
+
+func inboundHostPrefix(ip netip.Addr) netip.Prefix {
+	norm, ok := netaddr.Normalize(ip)
+	if !ok {
+		return netip.Prefix{}
+	}
+	bits := 32
+	if norm.Is6() {
+		bits = 64
+	}
+	return netip.PrefixFrom(norm, bits).Masked()
+}
+
+func (t *inboundPendingTracker) acquire(remote net.Addr) (release func(), ok bool) {
+	if t == nil {
+		return func() {}, true
+	}
+	key, hasKey := inboundHostKey(remote)
+	t.mu.Lock()
+	if t.total >= t.maxAll {
+		t.mu.Unlock()
+		return nil, false
+	}
+	if hasKey && t.byHost[key] >= t.maxHost {
+		t.mu.Unlock()
+		return nil, false
+	}
+	t.total++
+	if hasKey {
+		t.byHost[key]++
+	}
+	t.mu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			t.mu.Lock()
+			t.total--
+			if hasKey {
+				if n := t.byHost[key] - 1; n <= 0 {
+					delete(t.byHost, key)
+				} else {
+					t.byHost[key] = n
+				}
+			}
+			t.mu.Unlock()
+		})
+	}, true
+}

@@ -625,8 +625,8 @@ func TestTransportMuxTunnelEligibilityMatchesIPv4Binding(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !mux.CanSend(peer) {
-		t.Fatal("generic send capability did not expose the IPv6 NTCP2 address")
+	if mux.CanSend(peer) {
+		t.Fatal("IPv6-only peer was reported sendable by an IPv4-bound NTCP2 manager")
 	}
 	if mux.CanBuildTunnel(peer) {
 		t.Fatal("IPv6-only peer was eligible for an IPv4-bound tunnel builder")

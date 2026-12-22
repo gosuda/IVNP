@@ -701,13 +701,13 @@ func (p *natMappingPublisher) maintain(ctx context.Context, spec natMappingSpec,
 			}
 			p.logger.Warn("automatic port mapping renewal failed", "transport", spec.transport, "method", current.method, "error", err)
 			remaining := current.expiresAt.Sub(p.now())
-			if remaining <= 0 {
+			retry := min(remaining/2, 5*time.Second)
+			if remaining <= 0 || retry <= 0 {
 				p.clearActive(ctx, spec.addressIndex, current)
 				current = nil
 				break
 			}
-			retry := min(remaining/2, 5*time.Second)
-			if retry <= 0 || !p.wait(ctx, retry) {
+			if !p.wait(ctx, retry) {
 				return
 			}
 		}

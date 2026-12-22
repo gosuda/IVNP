@@ -25,9 +25,9 @@ Running a small private network with unadjusted `public` settings triggers five 
 1. **Kademlia K-Bucket `/16` Subnet Quota Rejection (`BucketSubnetQuota = 2`)**:
    In `controlplane/internal/netdb`, each Kademlia bucket and the SU3 reseed ingestion filter (`Reseed.BucketSubnetQuota = 2`) admit at most 2 routers sharing the same IPv4 `/16` or IPv6 `/48` prefix. On a home Wi-Fi network (`192.168.1.0/24`), a corporate VLAN (`10.20.0.0/16`), or a cloud VPC (`172.16.0.0/16`), every host shares one `/16` prefix. The 3rd node is silently dropped from the routing table.
 2. **Tunnel Hop IP Diversity Exhaustion (`IPRestriction = 2`)**:
-   The tunnel participant selector (`controlplane/internal/tunnel/selector.go`) enforces two constraints by default: no two hops in a tunnel may share an IPv4 `/16` (or IPv6 `/32`) subnet, and no router hash may appear twice in the same tunnel. Building a 3-hop tunnel requires 3 distinct remote routers on 3 distinct `/16` subnets. A 2-node mesh or a single-subnet LAN has zero valid candidate paths and fails every tunnel build.
+   The tunnel participant selector (`controlplane/internal/tunnel/netdb_source.go`) enforces two constraints by default: no two hops in a tunnel may share an IPv4 `/16` (or IPv6 `/32`) subnet, and no router hash may appear twice in the same tunnel. Building a 3-hop tunnel requires 3 distinct remote routers on 3 distinct `/16` subnets. A 2-node mesh or a single-subnet LAN has zero valid candidate paths and fails every tunnel build.
 3. **Two-Node 1-Hop Self-Relay Deadlock (`OBEP == IBGW`)**:
-   In a 2-node mesh (`Node A` and `Node B`), `Node A`'s 1-hop outbound tunnel uses `Node B` as its Outbound Endpoint (`OBEP = B`), while `Node B`'s 1-hop inbound tunnel uses `Node A` as its Inbound Gateway (`IBGW = A`). When `Node A` sends a message to `Node B`'s destination, `Node B` (acting as `OBEP`) must forward the `TunnelGateway` frame to `Node A` (acting as `IBGW`), which then encrypts and delivers the 1024-byte `TunnelData` frame back to `Node B` (the Inbound Endpoint, `IBEP`). Similarly, when `Node A` builds a 1-hop outbound tunnel through `Node B`, `Node B` must send the build reply back to `Node A`'s inbound gateway (`Node B` itself) without attempting to dial a transport session to its own router hash (`controlplane/internal/runtime/controller_transport.go`).
+   In a 2-node mesh (`Node A` and `Node B`), `Node A`'s 1-hop outbound tunnel uses `Node B` as its Outbound Endpoint (`OBEP = B`), while `Node B`'s 1-hop inbound tunnel uses `Node A` as its Inbound Gateway (`IBGW = A`). When `Node A` sends a message to `Node B`'s destination, `Node B` (acting as `OBEP`) must forward the `TunnelGateway` frame to `Node A` (acting as `IBGW`), which then encrypts and delivers the 1024-byte `TunnelData` frame back to `Node B` (the Inbound Endpoint, `IBEP`). Similarly, when `Node A` builds a 1-hop outbound tunnel through `Node B`, `Node B` must send the build reply back to `Node A`'s inbound gateway (`Node B` itself) without attempting to dial a transport session to its own router hash (`controlplane/internal/router/transport_mux.go`).
 4. **Unreachable Readiness and Floodfill Confirmation Quorums**:
    Under `public` defaults, `NetDB.MinRouters = 50` blocks `Router.WaitReady` until 50 peers are known, and `LeaseSetFloodfillK = 4` requires 4 independent floodfill `DeliveryStatus` confirmations before `Router.NewDestination` returns. A 2-node or 3-node cluster waits until its context deadline expires.
 5. **External Clearnet & Public Overlay Contamination**:
@@ -142,7 +142,7 @@ The table below lists every parameter affected by `NetworkProfile` (`state/inter
 | **Tunnel** | `Tunnel.ClientInboundTarget` / `OutboundTarget` | `[tunnel] client_inbound_target` / `outbound_target` | `DestinationConfig.Tunnels` | `2` | `2` | `2` (INI) / `1+1` (Go) | `1` (INI) / `1+1` (Go) | `1..16` |
 | **Tunnel** | `Tunnel.Lifetime` / `RenewBefore` | `[tunnel] lifetime`, `renew_before` | `Exploratory.RenewBefore` | `10m` / `210s` | `10m` / `180s` (Go) | `10m` / `180s` (Go) | `10m` / `180s` (Go) | `10m` / `1s..9m59s` |
 | **Tunnel** | `Tunnel.MaintenanceInterval` | `[tunnel] maintenance_interval` | `WithTunnelTiming(maint, ...)` | `1m` (`60s`) | `5s` | `3s` | `5s` | `1s..10m` (INI) / `100ms..10m` (Go) |
-| **Tunnel** | `Tunnel.ProbeTimeout` / `ProbeFailureThreshold` | `[tunnel] probe_timeout`, `probe_failure_threshold` | `WithTunnelTiming(..., probe, threshold)` | `1m` / `2` | `10s` / `2` | `5s` / `2` | `10s` / `2` | `500ms..2m` (Go) / `1..16` |
+| **Tunnel** | `Tunnel.ProbeTimeout` / `ProbeFailureThreshold` | `[tunnel] probe_timeout`, `probe_failure_threshold` | `WithTunnelTiming(..., probe, threshold)` | `1m` / `2` | `10s` / `2` | `5s` / `2` | `10s` / `2` | `500ms..2m` (Go) / `1..255` (INI), `1..16` (Go) |
 | **Tunnel** | `Tunnel.BandwidthRateBytesPerSecond` / `BandwidthBurstBytes` / `DisableBandwidthLimit` | `[tunnel] bandwidth_rate_bytes_per_second`, `bandwidth_burst_bytes` | `WithDefaultBandwidth(BandwidthLimit)` | `1 MiB/s` / `2 MiB` | Unlimited (`0`) | Unlimited (`0`) | Unlimited (`0`) | `0` (`unlimited`) or `1 KiB..1 GiB` |
 | **Reseed** | `Reseed.Enabled` | `[reseed] enabled` | `(auto-enabled when ReseedURLs != nil)` | `true` | `false` | `false` | `false` | `bool` |
 | **Services** | `HTTPProxy.Outproxies` / `AddressBook.Subscriptions` | `[http_proxy] outproxies`, `[addressbook] subscriptions` | `(daemon only)` | Public defaults | Disabled | Disabled | Disabled | List |
@@ -196,7 +196,7 @@ Every preset applies its baseline values first (`DefaultOperatingForProfile`), a
   - In a `2-node` cluster, `min_routers` **must** be `1` (`direct` default). Setting `min_routers = 2` on a 2-node cluster causes `WaitReady` to block forever because each node only sees 1 remote peer.
   - In a `N-node` cluster (`N >= 3`), set `min_routers` to `min(N-1, 4)` so nodes wait for initial mesh connectivity before declaring readiness.
 - **`router_info_floodfill_k` and `lease_set_floodfill_k`**:
-  Number of closest floodfill routers (by Kademlia XOR distance to the daily routing key) targeted during `DatabaseStore` publication (`controlplane/internal/netdb/publisher.go`).
+  Number of closest floodfill routers (by Kademlia XOR distance to the daily routing key) targeted during `DatabaseStore` publication (`controlplane/internal/netdb/publication.go`, `router_publication.go`).
   - In a `2-node` cluster, set both to `1` (`direct` default).
   - In a `3 to 10 node` cluster, `2` (`dedicated` default) ensures every `LeaseSet2` resides on at least two peers.
   - In a `20+ node` cluster, increase to `3` or `4` via `WithNetDBConfig(NetDBConfig{RouterInfoFloodfillK: 3, LeaseSetFloodfillK: 3})`.
@@ -206,7 +206,7 @@ Every preset applies its baseline values first (`DefaultOperatingForProfile`), a
 ### 4.3 Tunnel Hops, IP Restriction & Probe Timing (`[tunnel]` / `WithIPRestriction`, `WithTunnelTiming`)
 
 - **`ip_restriction` (`WithIPRestriction(mode)`)**:
-  Controls subnet prefix separation between hops within a single tunnel (`controlplane/internal/tunnel/selector.go`):
+  Controls subnet prefix separation between hops within a single tunnel (`controlplane/internal/tunnel/netdb_source.go`):
   - `0`: Disabled (`direct` default). Hops may share any IP subnet (including identical `127.0.0.1` loopback IP addresses on different ports), though a multi-hop tunnel still requires distinct router identity hashes per hop.
   - `1`: Distinct IPv4 `/8` or IPv6 `/16` per hop.
   - `2`: Distinct IPv4 `/16` or IPv6 `/32` per hop (`public` and `dedicated` default).
@@ -477,7 +477,7 @@ data_dir = /var/lib/ivnp-lan
 
 [network]
 id = 88
-profile = direct ; Enables floodfill+transit, disables /16 quotas & IP restrictions, sets 1-hop & K=1
+profile = direct ; Enables floodfill+transit, disables /16 quotas & IP restrictions, sets 0-hop & K=1
 
 [ntcp2]
 enabled = true
@@ -564,7 +564,7 @@ ivnpd -config /etc/ivnp-dedicated/ivnp.conf -test-config
 
 ---
 
-## 7. Official IVNP Dedicated Network (`netId = 105`), Single-Port Multiplexing & VTLS/VQUIC
+## 6. Official IVNP Dedicated Network (`netId = 105`), Single-Port Multiplexing & VTLS/VQUIC
 
 The official IVNP dedicated overlay network uses `netId = 105` (`NetworkIDIVNP`, context handle `NetworkNameIVNP = "ivnp_net"`, testnet `NetworkIDIVNPTestnet = 106`). Dedicated, direct, and client overlays (`netId != 2`) can enable **VTLS** (RFC 8446 TLS 1.3 TCP) and **VQUIC** (RFC 9000/9001 QUIC v1 UDP) alongside or instead of NTCP2 and SSU2. See [VTLS & VQUIC Protocol Specification](vtls-vquic-spec.md) for wire layouts, versioned class-bitset SNI pinning, two-gear anti-open-proxy fallback throttling, and `SharedPortMux` demultiplexing.
 
