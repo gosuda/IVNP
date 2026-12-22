@@ -581,10 +581,22 @@ func updateINI(text string, updates []iniUpdate) string {
 
 func iniSection(line string) (string, bool) {
 	trimmed := strings.TrimSpace(line)
-	if !strings.HasPrefix(trimmed, "[") || !strings.HasSuffix(trimmed, "]") {
+	if !strings.HasPrefix(trimmed, "[") {
 		return "", false
 	}
-	return strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(trimmed, "["), "]")), true
+	end := strings.IndexByte(trimmed, ']')
+	if end <= 1 {
+		return "", false
+	}
+	rest := strings.TrimSpace(trimmed[end+1:])
+	if rest != "" && !strings.HasPrefix(rest, "#") && !strings.HasPrefix(rest, ";") {
+		return "", false
+	}
+	name := strings.TrimSpace(trimmed[1:end])
+	if name == "" {
+		return "", false
+	}
+	return name, true
 }
 
 func appendMissingINI(output []string, section string, bySection map[string][]iniUpdate, seenKeys map[string]bool) []string {

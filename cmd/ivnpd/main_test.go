@@ -136,11 +136,11 @@ func TestINIDefinesKey(t *testing.T) {
 		t.Fatal("empty.conf unexpectedly reported [http_proxy] enabled")
 	}
 	disabledPath := filepath.Join(dir, "disabled.conf")
-	if err := os.WriteFile(disabledPath, []byte("[http_proxy]\nenabled = false\n"), 0o600); err != nil {
+	if err := os.WriteFile(disabledPath, []byte("[http_proxy] # inline comment\nenabled = false\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if !iniDefinesKey(disabledPath, "http_proxy", "enabled") {
-		t.Fatal("disabled.conf did not detect [http_proxy] enabled")
+		t.Fatal("disabled.conf did not detect [http_proxy] enabled with inline section comment")
 	}
 
 	// Verify WebUI PATCH persists disabling http_proxy.enabled on a fresh/empty
