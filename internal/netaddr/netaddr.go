@@ -199,10 +199,10 @@ func IsLocalhostName(host string) bool {
 	return false
 }
 
-// ParseHostPort validates a trimmed "host:port" target with a strict canonical
-// decimal TCP/UDP port in 1..65535 (rejecting leading zeros and signs).
+// ParseHostPort validates an ASCII-trimmed "host:port" target with a strict
+// canonical decimal TCP/UDP port in 1..65535 (rejecting leading zeros and signs).
 func ParseHostPort(addr string) (target, host, cleanHost string, port uint16, ok bool) {
-	target = strings.TrimSpace(addr)
+	target = trimASCIISpace(addr)
 	var portStr string
 	var err error
 	host, portStr, err = net.SplitHostPort(target)
@@ -218,6 +218,22 @@ func ParseHostPort(addr string) (target, host, cleanHost string, port uint16, ok
 		return "", "", "", 0, false
 	}
 	return target, host, cleanHost, port, true
+}
+
+func trimASCIISpace(s string) string {
+	start := 0
+	for start < len(s) && isASCIISpace(s[start]) {
+		start++
+	}
+	end := len(s)
+	for end > start && isASCIISpace(s[end-1]) {
+		end--
+	}
+	return s[start:end]
+}
+
+func isASCIISpace(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f'
 }
 
 // ParsePublicHostPort validates a "host:port" target (strict decimal port

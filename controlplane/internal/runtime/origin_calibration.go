@@ -45,7 +45,7 @@ type originCalibrationConfig struct {
 
 func resolveCalibrationSNI(policy dataplane.VeilSNIServerPolicy, kind dataplane.VeilTransportKind) string {
 	var fbHost string
-	if host, _, err := net.SplitHostPort(strings.TrimSpace(policy.FallbackAddr)); err == nil {
+	if host, _, err := net.SplitHostPort(ascii.TrimSpace(policy.FallbackAddr)); err == nil {
 		fbHost = host
 	}
 	if fbSNI, ok := normalizeCalibrationHostname(fbHost); ok && policy.AllowsHost(fbSNI, kind) {
@@ -138,7 +138,7 @@ func isOriginCalibrationTransportEligible(cfg state.ConfigurationOperating, opti
 }
 
 func hasPublicAdvertisedEndpoint(tr state.ConfigurationTransport) bool {
-	host := strings.TrimSpace(tr.Advertised.Host)
+	host := ascii.TrimSpace(tr.Advertised.Host)
 	if host == "" {
 		return false
 	}
@@ -157,7 +157,7 @@ func hasPublicAdvertisedEndpoint(tr state.ConfigurationTransport) bool {
 }
 
 func isLoopbackOrLocalhostHost(raw string) bool {
-	host := strings.TrimSpace(raw)
+	host := ascii.TrimSpace(raw)
 	if host == "" {
 		return false
 	}
@@ -168,7 +168,7 @@ func isLoopbackOrLocalhostHost(raw string) bool {
 }
 
 func normalizeCalibrationHostname(raw string) (string, bool) {
-	clean := strings.TrimRight(strings.TrimSpace(raw), ".")
+	clean := strings.TrimRight(ascii.TrimSpace(raw), ".")
 	if clean == "" || netaddr.IsIPLiteral(clean) || netaddr.IsLocalhostName(clean) {
 		return "", false
 	}

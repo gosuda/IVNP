@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"golang.org/x/crypto/chacha20poly1305"
+	"gosuda.org/ivnp/internal/ascii"
 	"gosuda.org/ivnp/internal/netaddr"
 )
 
@@ -254,7 +255,7 @@ func probeOriginServerProfileWithDial(
 }
 
 func resolveProbeSNI(host, cleanHost, sni string, requirePublic bool) (string, bool) {
-	trimmedSNI := strings.TrimSpace(sni)
+	trimmedSNI := ascii.TrimSpace(sni)
 	cleanSNI := strings.TrimRight(trimmedSNI, ".")
 	if trimmedSNI != "" {
 		if cleanSNI == "" || netaddr.IsIPLiteral(trimmedSNI) || netaddr.IsIPLiteral(cleanSNI) {
@@ -344,6 +345,7 @@ type observedFlightParser struct {
 	keyLog                  []byte
 	cipherSuite             uint16
 	hsStream                []byte
+	openBuf                 []byte
 	decBuf                  []byte
 	decOff                  int
 	parsedSH                ParsedServerHello
@@ -360,6 +362,7 @@ type observedFlightParser struct {
 
 func (p *observedFlightParser) wipe() {
 	clear(p.hsIV)
+	clear(p.openBuf[:cap(p.openBuf)])
 	clear(p.decBuf[:cap(p.decBuf)])
 }
 
@@ -432,10 +435,16 @@ func (p *observedFlightParser) openHandshakeRecord(aad, payload []byte) ([]byte,
 	var nonce [12]byte
 	copy(nonce[:], p.hsIV)
 	xorRecordSeq(nonce[:], p.hsSeq)
-	plain, err := p.hsAEAD.Open(nil, nonce[:], payload, aad)
+	if cap(p.openBuf) < len(payload) {
+		clear(p.openBuf[:cap(p.openBuf)])
+		p.openBuf = make([]byte, 0, len(payload))
+	}
+	plain, err := p.hsAEAD.Open(p.openBuf[:0], nonce[:], payload, aad)
 	if err != nil {
+		clear(p.openBuf[:cap(p.openBuf)])
 		return nil, false
 	}
+	p.openBuf = plain
 	return plain, true
 }
 
@@ -448,7 +457,7 @@ func (p *observedFlightParser) handleAppDataRecord(aad, payload []byte) (stop bo
 		// Stop cleanly on post-handshake application-key records such as NST.
 		return true, nil
 	}
-	defer clear(plain)
+	defer func() { clear(p.openBuf[:len(plain)]) }()
 	p.hsSeq++
 	innerType, content, ok := stripTLS13InnerPlaintext(plain)
 	if !ok {
@@ -499,9 +508,13 @@ func (p *observedFlightParser) drainDecryptedHandshakeMessages() (stop bool, err
 }
 
 func parseObservedServerFlight(raw []byte, keyLog []byte, cipherSuite uint16) (OriginServerProfile, error) {
+	initCap := min(len(raw), maxOriginTapBytes)
 	p := observedFlightParser{
 		keyLog:      keyLog,
 		cipherSuite: cipherSuite,
+		hsStream:    make([]byte, 0, min(initCap, 2048)),
+		openBuf:     make([]byte, 0, initCap),
+		decBuf:      make([]byte, 0, initCap),
 	}
 	defer p.wipe()
 

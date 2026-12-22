@@ -15,6 +15,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"gosuda.org/ivnp/internal/ascii"
 )
 
 // MaxSNISlots is the fixed bitset capacity of SNISlotBitset.
@@ -292,12 +294,12 @@ func (p SNIServerPolicy) IsRestricted() bool {
 
 // AllowsHost checks in O(1) whether host is admitted for kind under this policy.
 func (p SNIServerPolicy) AllowsHost(host string, kind TransportKind) bool {
-	needle := strings.TrimRight(strings.ToLower(strings.TrimSpace(host)), ".")
+	needle := strings.TrimRight(ascii.Lower(ascii.TrimSpace(host)), ".")
 	if needle == "" {
 		return false
 	}
 	for _, custom := range p.CustomSNIs {
-		if strings.TrimRight(strings.ToLower(strings.TrimSpace(custom)), ".") == needle {
+		if strings.TrimRight(ascii.Lower(ascii.TrimSpace(custom)), ".") == needle {
 			return true
 		}
 	}
