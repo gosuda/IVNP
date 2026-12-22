@@ -47,6 +47,48 @@ func veilPeersWith(t *testing.T, now time.Time, ris ...foundation.NetworkDatabas
 	return peers
 }
 
+func waitForVTLSSession(t *testing.T, mgr *VTLSManager, peer foundation.Hash) *dataplanevtls.Session {
+	t.Helper()
+	if s := mgr.session(peer); s != nil {
+		return s
+	}
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+	timeout := time.NewTimer(3 * time.Second)
+	defer timeout.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			if s := mgr.session(peer); s != nil {
+				return s
+			}
+		case <-timeout.C:
+			t.Fatalf("server did not install VTLS session for peer %x", peer[:4])
+		}
+	}
+}
+
+func waitForVQUICSession(t *testing.T, mgr *VQUICManager, peer foundation.Hash) *vquicSession {
+	t.Helper()
+	if s := mgr.session(peer); s != nil {
+		return s
+	}
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+	timeout := time.NewTimer(3 * time.Second)
+	defer timeout.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			if s := mgr.session(peer); s != nil {
+				return s
+			}
+		case <-timeout.C:
+			t.Fatalf("server did not install VQUIC session for peer %x", peer[:4])
+		}
+	}
+}
+
 func TestVTLSAndVQUICStartFailsClosedWithoutSigner(t *testing.T) {
 	now := time.Now().UTC()
 	clock := veilFixedClock{now: now}
@@ -209,10 +251,7 @@ func TestVTLSManagerRejectsRouterInfoImpersonationWithoutDisplacingLiveSession(t
 	if err := victimMgr.EnsureSession(t.Context(), serverLocal.Hash()); err != nil {
 		t.Fatalf("victim EnsureSession: %v", err)
 	}
-	liveSess := serverMgr.session(victimLocal.Hash())
-	if liveSess == nil {
-		t.Fatal("server did not install victim session")
-	}
+	liveSess := waitForVTLSSession(t, serverMgr, victimLocal.Hash())
 
 	// 2. Attacker replays victim's public signed RouterInfo while signing with attacker's own key.
 	conn, err := net.Dial("tcp4", serverLn.Addr().String())
@@ -380,10 +419,7 @@ func TestVQUICManagerRejectsRouterInfoImpersonationAndPostHandshakeClientAuth(t 
 	if err := victimMgr.EnsureSession(t.Context(), serverLocal.Hash()); err != nil {
 		t.Fatalf("victim VQUIC EnsureSession: %v", err)
 	}
-	liveSess := serverMgr.session(victimLocal.Hash())
-	if liveSess == nil {
-		t.Fatal("server did not install victim VQUIC session")
-	}
+	liveSess := waitForVQUICSession(t, serverMgr, victimLocal.Hash())
 	pendingBeforeAttack := serverMgr.inboundPendingCount.Load()
 
 	// 2. Attacker replays victim's public RouterInfo with attacker's signing key over raw UDP.
@@ -689,6 +725,7 @@ func TestVTLSFallbackOriginWrapsErrServerBindAndPostHandshakeClientAuthCloses(t 
 	if err := cliMgr.EnsureSession(t.Context(), serverLocal.Hash()); err != nil {
 		t.Fatalf("cliMgr.EnsureSession: %v", err)
 	}
+	waitForVTLSSession(t, srvMgr, clientLocal.Hash())
 	cliSess := cliMgr.session(serverLocal.Hash())
 	if cliSess == nil {
 		t.Fatal("missing established client VTLS session")
