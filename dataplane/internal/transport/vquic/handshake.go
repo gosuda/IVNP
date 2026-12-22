@@ -68,6 +68,7 @@ type ServerConfig struct {
 	FallbackAddr    string
 	LocalRouterInfo []byte
 	Replay          *veil.ReplayRing
+	OriginProfile   *veil.OriginProfileCache
 	Clock           func() time.Time
 	LocalRouterHash [32]byte
 	ShortID         [veil.ShortIDSize]byte
@@ -575,7 +576,9 @@ func AcceptClientInitialClientHello(dcid, scid, chMsg []byte, parsedCH veil.Pars
 
 	var serverStaticPub [32]byte
 	copy(serverStaticPub[:], serverStatic.PublicKey().Bytes())
-	return buildServerFlight(dcid, scid, chMsg, parsedCH, claims, policy, cfg.ForceServerPQ, authKey, serverInit, cfg.LocalRouterInfo, serverStaticPub, cfg.LocalRouterHash, cfg.NetworkID, now)
+	originProf, hasOrigin := cfg.OriginProfile.Load()
+	keyShareFirst := hasOrigin && originProf.KeyShareFirst
+	return buildServerFlight(dcid, scid, chMsg, parsedCH, claims, policy, cfg.ForceServerPQ, keyShareFirst, authKey, serverInit, cfg.LocalRouterInfo, serverStaticPub, cfg.LocalRouterHash, cfg.NetworkID, now)
 }
 
 func buildBoundServerCertAndVerify(parsedCH veil.ParsedClientHello, authKey [32]byte, transcript hash.Hash, now time.Time) (certMsg, cvMsg []byte, err error) {
@@ -620,6 +623,7 @@ func buildServerFlight(
 	claims veil.AuthClaims,
 	policy veil.SNIServerPolicy,
 	forceServerPQ bool,
+	keyShareFirst bool,
 	authKey [32]byte,
 	serverInit *PacketCipher,
 	localRI []byte,
@@ -689,10 +693,10 @@ func buildServerFlight(
 		copy(serverKeyShare[:mlkem.CiphertextSize768], mlkemCT)
 		copy(serverKeyShare[mlkem.CiphertextSize768:], serverEphBytes[:])
 		negotiatedGroup = veil.GroupX25519MLKEM768
-		shMsg = veil.BuildServerHelloWithKeyShare(serverRandom, nil, cipherSuite, negotiatedGroup, serverKeyShare[:])
+		shMsg = veil.BuildServerHelloWithOptions(serverRandom, nil, cipherSuite, negotiatedGroup, serverKeyShare[:], keyShareFirst)
 	} else {
 		tlsShared = x25519SS
-		shMsg = veil.BuildServerHello(serverRandom, nil, cipherSuite, serverEphBytes)
+		shMsg = veil.BuildServerHelloWithOptions(serverRandom, nil, cipherSuite, veil.GroupX25519, serverEphBytes[:], keyShareFirst)
 	}
 
 	transcript := sha256.New()

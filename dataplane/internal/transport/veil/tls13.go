@@ -18,6 +18,7 @@ import (
 	"encoding/asn1"
 	"encoding/binary"
 	"encoding/hex"
+	"hash"
 	"math/big"
 	"time"
 
@@ -151,6 +152,7 @@ type ParsedServerHello struct {
 	KeyShareMLKEM768CT []byte // zero-copy 1088B ML-KEM-768 ciphertext view
 	HasKeyShare        bool
 	SelectedTLS13      bool
+	KeyShareFirst      bool
 }
 
 // KeyShareGroupName returns a canonical human-readable name for group.
@@ -520,20 +522,32 @@ func signatureAlgorithmsContains(data []byte, target uint16) bool {
 
 // BuildServerHello encodes an RFC 8446 TLS 1.3 ServerHello with an X25519 key share.
 func BuildServerHello(random [32]byte, legacySessionID []byte, cipherSuite uint16, serverKeyShare [32]byte) []byte {
-	return BuildServerHelloWithKeyShare(random, legacySessionID, cipherSuite, GroupX25519, serverKeyShare[:])
+	return BuildServerHelloWithOptions(random, legacySessionID, cipherSuite, GroupX25519, serverKeyShare[:], false)
 }
 
 // BuildServerHelloWithKeyShare encodes an RFC 8446 TLS 1.3 ServerHello carrying
 // an arbitrary named group key_share entry (32B for GroupX25519 or 1120B
 // mlkem768_ct || x25519_pub for GroupX25519MLKEM768).
 func BuildServerHelloWithKeyShare(random [32]byte, legacySessionID []byte, cipherSuite uint16, group uint16, serverKeyShare []byte) []byte {
-	var exts []byte
-	exts = appendExtension(exts, ExtSupportedVersions, []byte{0x03, 0x04})
+	return BuildServerHelloWithOptions(random, legacySessionID, cipherSuite, group, serverKeyShare, false)
+}
+
+// BuildServerHelloWithOptions encodes an RFC 8446 TLS 1.3 ServerHello with
+// configurable extension ordering between key_share and supported_versions.
+func BuildServerHelloWithOptions(random [32]byte, legacySessionID []byte, cipherSuite uint16, group uint16, serverKeyShare []byte, keyShareFirst bool) []byte {
 	keyShare := make([]byte, 4+len(serverKeyShare))
 	binary.BigEndian.PutUint16(keyShare[0:2], group)
 	binary.BigEndian.PutUint16(keyShare[2:4], uint16(len(serverKeyShare)))
 	copy(keyShare[4:], serverKeyShare)
-	exts = appendExtension(exts, ExtKeyShare, keyShare)
+
+	exts := make([]byte, 0, 4+2+4+len(keyShare))
+	if keyShareFirst {
+		exts = appendExtension(exts, ExtKeyShare, keyShare)
+		exts = appendExtension(exts, ExtSupportedVersions, []byte{0x03, 0x04})
+	} else {
+		exts = appendExtension(exts, ExtSupportedVersions, []byte{0x03, 0x04})
+		exts = appendExtension(exts, ExtKeyShare, keyShare)
+	}
 
 	var body []byte
 	body = binary.BigEndian.AppendUint16(body, TLSVersion12)
@@ -617,6 +631,9 @@ func ParseServerHello(handshakeMsg []byte) (ParsedServerHello, error) {
 				return ParsedServerHello{}, ErrMalformedTLS
 			}
 			seenKeyShareExt = true
+			if !seenSupportedVersionsExt {
+				parsed.KeyShareFirst = true
+			}
 		case ExtSupportedVersions:
 			if seenSupportedVersionsExt {
 				return ParsedServerHello{}, ErrMalformedTLS
@@ -665,6 +682,9 @@ func applyServerHelloExtension(extType uint16, data []byte, parsed *ParsedServer
 			copy(parsed.KeyShareX25519[:], data[4+mlkem.CiphertextSize768:4+mlkem.CiphertextSize768+32])
 			parsed.HasKeyShare = true
 		default:
+			if keyLen == 0 {
+				return ErrMalformedTLS
+			}
 			parsed.KeyShareGroup = group
 		}
 	}
@@ -717,7 +737,8 @@ func buildBoundX509Certificate(sni string, authKey [32]byte, bindPubBytes []byte
 	bindTag := computeServerBindTag(authKey, bindPubBytes)
 	extraExts := []pkix.Extension{{Id: serverBindExtensionOID, Value: bindTag[:]}}
 	if targetBytes > 700 {
-		padLen := min(targetBytes-650, 2400)
+		const boundCertBaseDERBytes = 460
+		padLen := min(targetBytes-boundCertBaseDERBytes, 5600)
 		pad := make([]byte, padLen)
 		_, _ = rand.Read(pad)
 		extraExts = append(extraExts, pkix.Extension{Id: certPadExtensionOID, Value: pad})
@@ -978,6 +999,10 @@ func NextHandshakeMessage(stream []byte) (msgType uint8, raw, rest []byte, ok bo
 
 // HKDFExpandLabel implements RFC 8446 Section 7.1 HKDF-Expand-Label using SHA-256.
 func HKDFExpandLabel(secret []byte, label string, context []byte, length int) ([]byte, error) {
+	return hkdfExpandLabelHash(sha256.New, secret, label, context, length)
+}
+
+func hkdfExpandLabelHash(hashFunc func() hash.Hash, secret []byte, label string, context []byte, length int) ([]byte, error) {
 	fullLabel := "tls13 " + label
 	info := make([]byte, 2+1+len(fullLabel)+1+len(context))
 	binary.BigEndian.PutUint16(info[0:2], uint16(length))
@@ -985,7 +1010,7 @@ func HKDFExpandLabel(secret []byte, label string, context []byte, length int) ([
 	copy(info[3:3+len(fullLabel)], fullLabel)
 	info[3+len(fullLabel)] = byte(len(context))
 	copy(info[4+len(fullLabel):], context)
-	return hkdf.Expand(sha256.New, secret, string(info), length)
+	return hkdf.Expand(hashFunc, secret, string(info), length)
 }
 
 // DeriveHandshakeSecrets derives RFC 8446 handshake secret and client/server handshake traffic secrets.

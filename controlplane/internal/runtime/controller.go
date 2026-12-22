@@ -233,6 +233,7 @@ type ControllerOptions struct {
 	AutoNAT                    bool
 	DisableClientDestinations  bool
 	DisableVQUICPeerTestHelper bool
+	DisableOriginCalibration   bool
 	RouterLimit                int
 	TaintedCopy                bool
 	PromoteToMaster            *bool
@@ -657,17 +658,20 @@ type Controller struct {
 	requestHandlers        *destinationRequestRegistry
 	destinationPublishers  *destinationPublisherRegistry
 	// +checklocks:clientRuntimesMu
-	clientRuntimes         []*destinationRuntime
-	maintenanceDone        chan struct{}
-	explorationDone        chan struct{}
-	explorationWake        chan struct{}
-	publicationWake        chan struct{}
-	destinationWake        chan *destinationRuntime
-	destinationTunnelWake  chan *destinationRuntime
-	destinationPublishWake chan *destinationRuntime
-	tunnelWake             chan struct{}
-	netdbSaveWake          chan struct{}
-	netdbExpiryWake        chan struct{}
+	clientRuntimes           []*destinationRuntime
+	maintenanceDone          chan struct{}
+	explorationDone          chan struct{}
+	explorationWake          chan struct{}
+	publicationWake          chan struct{}
+	destinationWake          chan *destinationRuntime
+	destinationTunnelWake    chan *destinationRuntime
+	destinationPublishWake   chan *destinationRuntime
+	tunnelWake               chan struct{}
+	netdbSaveWake            chan struct{}
+	netdbExpiryWake          chan struct{}
+	socketControl            func(string, string, syscall.RawConn) error
+	originCalibrationTargets []originCalibrationTarget
+	originCalibrationWake    chan struct{}
 	// +checklocks:exploratoryChangeMu
 	exploratoryChanged chan struct{}
 	// +checklocks:mu
@@ -1432,23 +1436,21 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 	if cfg.Reseed.Enabled {
 		httpClient := options.HTTPClient
 		if httpClient == nil {
-			if options.SocketControl != nil {
-				var transport *http.Transport
-				if base, ok := http.DefaultTransport.(*http.Transport); ok && base != nil {
-					transport = base.Clone()
-				} else {
-					transport = &http.Transport{}
-				}
-				transport.DialContext = (&net.Dialer{
-					Timeout:   30 * time.Second,
-					KeepAlive: 30 * time.Second,
-					Control:   options.SocketControl,
-				}).DialContext
-				transport.DisableKeepAlives = true
-				httpClient = &http.Client{Timeout: cfg.Reseed.Timeout, Transport: transport}
+			var transport *http.Transport
+			if base, ok := http.DefaultTransport.(*http.Transport); ok && base != nil {
+				transport = base.Clone()
 			} else {
-				httpClient = &http.Client{Timeout: cfg.Reseed.Timeout}
+				transport = &http.Transport{}
 			}
+			d := net.Dialer{
+				Timeout:   30 * time.Second,
+				KeepAlive: -1,
+				Control:   options.SocketControl,
+			}
+			d.SetMultipathTCP(false)
+			transport.DialContext = d.DialContext
+			transport.DisableKeepAlives = true
+			httpClient = &http.Client{Timeout: cfg.Reseed.Timeout, Transport: transport}
 		} else if httpClient.Timeout <= 0 {
 			copyClient := *httpClient
 			copyClient.Timeout = cfg.Reseed.Timeout
@@ -1955,6 +1957,11 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 	if err != nil {
 		return nil, err
 	}
+	originCalibrationTargets := buildOriginCalibrationTargets(cfg, options, parallelism.Deterministic(), vtlsConcrete, vtlsPolicy, vquicConcrete, vquicPolicy)
+	var originCalibrationWake chan struct{}
+	if len(originCalibrationTargets) > 0 {
+		originCalibrationWake = make(chan struct{}, 1)
+	}
 	d = &Controller{
 		taintedDir:                taintedDir,
 		masterStatePath:           masterStatePath,
@@ -1967,27 +1974,30 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 		config:                    cfg, store: store, stateLock: stateLock, bundle: bundle, database: database, netdbStore: netdbStore, explorer: explorer, localInfo: localInfo, natPublisher: natPublisher, explicitEndpoint: explicitEndpoint, endpointPublishMu: endpointPublishMu, veilPortWarner: veilPortWarner, veilNodeSeed: veilNodeSeed, router: runtime, registry: registry, logger: logger, clock: clock,
 		service: service, tunnels: tunnels, transitConnector: transitConnector, pool: pool, profiles: profiles, tunnelHealth: health, replyKeys: replyKeys, buildManager: buildManager, maintainer: maintainer, requests: requests, destinations: destinations, garlicSessions: garlicSessions, garlicReceiver: garlicReceiver, statusMux: statusMux, publication: publication,
 		destinationFactory: destinationFactory, buildReplies: buildReplies, requestHandlers: requestHandlers, destinationPublishers: destinationPublishers, clientRuntimes: clientRuntimes,
-		responderStore:         responderStore,
-		ssu2TokenStore:         ssu2TokenStore,
-		ssu2TokenCache:         ssu2TokenCache,
-		responders:             responders,
-		transport:              mux,
-		vquic:                  vquicConcrete,
-		punchCoord:             punchCoord,
-		bootstrapPeers:         append([]foundation.Hash(nil), bootstrapPeers...),
-		warmTokenPeers:         warmTokenPeers,
-		closeNativeTransports:  closeNativeTransports,
-		releaseRouterInfoSeeds: releaseRouterInfoSeeds,
-		admitPeer:              options.PeerAdmission,
-		startReady:             make(chan struct{}),
-		destinationWake:        make(chan *destinationRuntime, max(1, cfg.State.MaxDestinations)),
-		destinationTunnelWake:  make(chan *destinationRuntime, max(1, cfg.State.MaxDestinations)),
-		destinationPublishWake: make(chan *destinationRuntime, max(1, cfg.State.MaxDestinations)),
-		publicationWake:        make(chan struct{}, 1),
-		explorationWake:        make(chan struct{}, 1),
-		tunnelWake:             make(chan struct{}, 1),
-		netdbSaveWake:          make(chan struct{}, 1),
-		netdbExpiryWake:        netdbExpiryWake,
+		responderStore:           responderStore,
+		ssu2TokenStore:           ssu2TokenStore,
+		ssu2TokenCache:           ssu2TokenCache,
+		responders:               responders,
+		transport:                mux,
+		vquic:                    vquicConcrete,
+		punchCoord:               punchCoord,
+		bootstrapPeers:           append([]foundation.Hash(nil), bootstrapPeers...),
+		warmTokenPeers:           warmTokenPeers,
+		closeNativeTransports:    closeNativeTransports,
+		releaseRouterInfoSeeds:   releaseRouterInfoSeeds,
+		admitPeer:                options.PeerAdmission,
+		startReady:               make(chan struct{}),
+		destinationWake:          make(chan *destinationRuntime, max(1, cfg.State.MaxDestinations)),
+		destinationTunnelWake:    make(chan *destinationRuntime, max(1, cfg.State.MaxDestinations)),
+		destinationPublishWake:   make(chan *destinationRuntime, max(1, cfg.State.MaxDestinations)),
+		publicationWake:          make(chan struct{}, 1),
+		explorationWake:          make(chan struct{}, 1),
+		tunnelWake:               make(chan struct{}, 1),
+		netdbSaveWake:            make(chan struct{}, 1),
+		netdbExpiryWake:          netdbExpiryWake,
+		socketControl:            options.SocketControl,
+		originCalibrationTargets: originCalibrationTargets,
+		originCalibrationWake:    originCalibrationWake,
 	}
 	d.hasNetDBStores.Store(netdbStore != nil || responderStore != nil || ssu2TokenStore != nil)
 	if destinationFactory != nil {
@@ -2280,6 +2290,9 @@ func (d *Controller) startMaintenance() {
 	}
 	if d.netdbExpiryWake != nil {
 		d.maintenanceWG.Go(d.netdbExpiryLoop)
+	}
+	if len(d.originCalibrationTargets) > 0 {
+		d.maintenanceWG.Go(d.runOriginCalibrationLoop)
 	}
 	for range destinationWorkers {
 		go d.destinationMaintenanceLoop()
@@ -3697,6 +3710,7 @@ func (d *Controller) NotifyNetworkChange(ctx context.Context, resetConnections b
 	}
 	d.requestAllTunnelMaintenance()
 	d.requestExploration()
+	d.requestOriginCalibration()
 	return nil
 }
 

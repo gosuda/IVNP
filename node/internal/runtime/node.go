@@ -474,7 +474,9 @@ func (f ListenerFuncs) ListenPacket(ctx context.Context, network, address string
 type nativeListener struct{}
 
 func (nativeListener) Listen(ctx context.Context, network, address string) (net.Listener, error) {
-	return (&net.ListenConfig{}).Listen(ctx, network, address)
+	var lc net.ListenConfig
+	lc.SetMultipathTCP(false)
+	return lc.Listen(ctx, network, address)
 }
 func (nativeListener) ListenPacket(ctx context.Context, network, address string) (net.PacketConn, error) {
 	return (&net.ListenConfig{}).ListenPacket(ctx, network, address)
@@ -527,7 +529,9 @@ func newAddressBookTransport(core *controlplane.Controller, d *Daemon) *http.Tra
 				}
 				return core.DialI2P(ctx, net.JoinHostPort(target, strconv.Itoa(port)))
 			}
-			return (&net.Dialer{}).DialContext(ctx, network, addr)
+			d := net.Dialer{Timeout: 30 * time.Second, KeepAlive: -1}
+			d.SetMultipathTCP(false)
+			return d.DialContext(ctx, network, addr)
 		},
 		DisableCompression: false,
 		ForceAttemptHTTP2:  true,

@@ -122,6 +122,7 @@ type VTLSManager struct {
 	// +checklocks:mu
 	dialing              map[foundation.Hash]*vtlsDialAttempt
 	replay               *veil.ReplayRing
+	originProfile        atomic.Pointer[veil.OriginProfileCache]
 	signControl          func([]byte) ([]byte, error)
 	reporter             ingress.Reporter
 	metrics              *observability.Registry
@@ -740,6 +741,7 @@ func (m *VTLSManager) acceptOne(conn net.Conn) {
 		LocalRouterHash:  localHash,
 		VerifyClientAuth: verifyClientAuth,
 		Replay:           m.replay,
+		OriginProfile:    m.originProfile.Load(),
 		Clock:            bindings.Clock.Now,
 	})
 	if err != nil {
@@ -821,7 +823,8 @@ func (m *VTLSManager) openOutbound(ctx context.Context, peer foundation.Hash) er
 	dial := bindings.DialStream
 	if dial == nil {
 		dial = func(dialCtx context.Context, endpoint Endpoint) (net.Conn, error) {
-			return (&net.Dialer{}).DialContext(dialCtx, endpoint.Network, endpoint.Address)
+			d := newHardenedTCPDialer()
+			return d.DialContext(dialCtx, endpoint.Network, endpoint.Address)
 		}
 	}
 	conn, err := dial(ctx, Endpoint{Network: "tcp", Address: net.JoinHostPort(remote.host, strconv.Itoa(int(remote.port)))})
@@ -1007,6 +1010,15 @@ func (m *VTLSManager) takePreferredInboundDialCancelLocked(peer foundation.Hash,
 	}
 	delete(m.dialing, peer)
 	return pending.cancel
+}
+
+// SetOriginProfile installs the lock-free origin server fingerprint cache
+// consulted by inbound VTLS handshakes.
+func (m *VTLSManager) SetOriginProfile(cache *veil.OriginProfileCache) {
+	if m == nil {
+		return
+	}
+	m.originProfile.Store(cache)
 }
 
 // SetOnSessionEstablished registers a callback fired outside locks whenever an

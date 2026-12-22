@@ -1322,7 +1322,7 @@ func runLegacyX25519VTLSServer(ctx context.Context, conn net.Conn, serverStatic 
 		return err
 	}
 	defer clientHSCipher.Wipe()
-	if err := sendServerFlight(conn, shMsg, parsedCH, authKey, serverHSCipher, serverHS, transcript, now); err != nil {
+	if err := sendServerFlight(conn, shMsg, parsedCH, authKey, serverHSCipher, serverHS, transcript, now, veil.OriginServerProfile{}, false); err != nil {
 		return err
 	}
 	var serverFinHash [32]byte

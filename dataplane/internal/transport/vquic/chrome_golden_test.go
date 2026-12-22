@@ -511,3 +511,157 @@ func buildLegacyV0105QUICClientHello(sni string, random [32]byte, x25519Pub [32]
 	copy(msg[4:], body)
 	return msg
 }
+
+func TestVQUICServerFlightOriginProfileKeyShareFirstAndMTUBound(t *testing.T) {
+	serverStatic, err := veil.GenerateX25519Key()
+	if err != nil {
+		t.Fatal(err)
+	}
+	shortID, err := veil.ParseShortID("0102030405060708")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(1_760_000_000, 0).UTC()
+	clock := func() time.Time { return now }
+	serverHash, signAuth, verifyAuth := testVQUICClientAuthPair(t)
+
+	longSNI := "a123456789012345678901234567890123456789012345678901.example.com" // 64 bytes
+	if len(longSNI) != 64 {
+		t.Fatalf("longSNI len = %d, want 64", len(longSNI))
+	}
+
+	var originCache veil.OriginProfileCache
+	// CertChainBytes=5800 must NOT inflate VQUIC certTargetBytes (stays 650 for IPv6 MTU safety).
+	originCache.Store(veil.OriginServerProfile{
+		KeyShareFirst:  true,
+		OmitCCS:        true,
+		RecordSplit:    veil.ServerRecordPerMessage,
+		CertChainBytes: 5800,
+	})
+
+	cases := []struct {
+		name            string
+		sni             string
+		disableHybridPQ bool
+		useNonZeroSCID  bool
+		wantFlightCount int
+		wantGroup       uint16
+	}{
+		{
+			name:            "PQ_DefaultSNI_SCID0",
+			sni:             "fonts.gstatic.com",
+			disableHybridPQ: false,
+			useNonZeroSCID:  false,
+			wantFlightCount: 2,
+			wantGroup:       veil.GroupX25519MLKEM768,
+		},
+		{
+			name:            "PQ_Long64BSNI_SCID8",
+			sni:             longSNI,
+			disableHybridPQ: false,
+			useNonZeroSCID:  true,
+			wantFlightCount: 2,
+			wantGroup:       veil.GroupX25519MLKEM768,
+		},
+		{
+			name:            "X25519_Long64BSNI_SCID8_Coalesced",
+			sni:             longSNI,
+			disableHybridPQ: true,
+			useNonZeroSCID:  true,
+			wantFlightCount: 1,
+			wantGroup:       veil.GroupX25519,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cliHS, initPkts, err := BuildClientInitial(ClientConfig{
+				ServerStaticPublic:  serverStatic.PublicKey().Bytes(),
+				ServerRouterHash:    serverHash,
+				NetworkID:           105,
+				ShortID:             shortID,
+				SNI:                 tc.sni,
+				LocalRouterInfo:     bytes.Repeat([]byte("C"), 384),
+				SignClientAuth:      signAuth,
+				Clock:               clock,
+				DeterministicChrome: true,
+				DisableHybridPQ:     tc.disableHybridPQ,
+				UseNonZeroSCID:      tc.useNonZeroSCID,
+			})
+			if err != nil {
+				t.Fatalf("BuildClientInitial: %v", err)
+			}
+			defer cliHS.Wipe()
+
+			srvHS, srvFlight, _, err := AcceptClientInitialPackets(initPkts, ServerConfig{
+				StaticPrivate:   serverStatic.Bytes(),
+				NetworkID:       105,
+				ShortID:         shortID,
+				AllowedSNIs:     []string{tc.sni},
+				LocalRouterInfo: bytes.Repeat([]byte("S"), 384),
+				LocalRouterHash: serverHash,
+				Replay:          veil.NewReplayRing(),
+				OriginProfile:   &originCache,
+				ForceServerPQ:   !tc.disableHybridPQ,
+				Clock:           clock,
+			})
+			if err != nil {
+				t.Fatalf("AcceptClientInitialPackets: %v", err)
+			}
+			defer srvHS.Wipe()
+			defer srvHS.Client1RTT.Wipe()
+			defer srvHS.Server1RTT.Wipe()
+
+			if len(srvFlight) != tc.wantFlightCount || srvHS.NegotiatedGroup != tc.wantGroup {
+				t.Fatalf("flight count=%d group=0x%04x, want count=%d group=0x%04x",
+					len(srvFlight), srvHS.NegotiatedGroup, tc.wantFlightCount, tc.wantGroup)
+			}
+			for idx, pkt := range srvFlight {
+				if len(pkt) > 1232 {
+					t.Fatalf("server flight[%d] len = %d, exceeds IPv6 MTU guard 1232B", idx, len(pkt))
+				}
+			}
+
+			// Verify wire ServerHello places ExtKeyShare before ExtSupportedVersions.
+			_, srvInit, err := DeriveInitialCiphers(srvHS.ClientDCID[:])
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer srvInit.Wipe()
+			_, _, _, _, initPlain, _, err := OpenLongHeaderPacket(srvFlight[0], srvInit)
+			if err != nil {
+				t.Fatalf("OpenLongHeaderPacket: %v", err)
+			}
+			shMsg, err := ExtractCryptoData(initPlain)
+			if err != nil {
+				t.Fatalf("ExtractCryptoData: %v", err)
+			}
+			parsedSH, err := veil.ParseServerHello(shMsg)
+			if err != nil {
+				t.Fatalf("ParseServerHello: %v", err)
+			}
+			if !parsedSH.KeyShareFirst {
+				t.Fatal("VQUIC ServerHello KeyShareFirst = false, want true")
+			}
+
+			// Complete client consumption to verify full wire compatibility.
+			var cliFin []byte
+			var c1, s1 *PacketCipher
+			var complete bool
+			for _, pkt := range srvFlight {
+				complete, cliFin, c1, s1, _, err = cliHS.ConsumeServerFlightDatagram(pkt)
+				if err != nil {
+					t.Fatalf("ConsumeServerFlightDatagram: %v", err)
+				}
+			}
+			if !complete {
+				t.Fatal("client handshake did not complete")
+			}
+			defer c1.Wipe()
+			defer s1.Wipe()
+			if _, _, err := srvHS.ProcessClientFinished(cliFin, verifyAuth); err != nil {
+				t.Fatalf("ProcessClientFinished: %v", err)
+			}
+		})
+	}
+}
