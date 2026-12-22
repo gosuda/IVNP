@@ -15,7 +15,7 @@ Every package in `gosuda.org/ivnp` maps to a numeric layer (`0` through `9`) in 
 | **L7** | `node` | Coordinated startup and shutdown of `controlplane` and `client` services; multi-network `EmbeddedRouter` | L0 through L6 |
 | **L6** | `client` | Client-facing protocols: SAM v3.3, HTTP/HTTPS-CONNECT proxy, SOCKS5 proxy, management control API, and AddressBook | L0 through L5 |
 | **L5** | `controlplane` | NetDB (Kademlia XOR routing, floodfill), tunnel pool policy, STBM/VTBM building, destination publication, SU3 reseed, and NAT-PMP/UPnP | L0 through L4 |
-| **L4** | `dataplane` | NTCP2 and SSU2 sessions, 1024-byte AES-256-CBC tunnel execution, ECIES-X25519-AEAD-Ratchet, I2P streaming, datagrams, and bounded queues | L0 through L3 (excluding `state`) |
+| **L4** | `dataplane` | NTCP2, SSU2, VTLS, and VQUIC sessions, 1024-byte AES-256-CBC tunnel execution, ECIES-X25519-AEAD-Ratchet, I2P streaming, datagrams, and bounded queues | L0 through L3 (excluding `state`) |
 | **L3** | `interfaces/destination`, `interfaces/stream`, `state` | Shared domain interfaces, INI configuration parser, and AES-256-GCM persistent state store | L0 through L2 |
 | **L2** | `foundation`, `observability` | Identities, certificates, `Mapping`, I2NP framing, NetDB wire structures, atomic metrics registry, and health reporting | L0 through L1 |
 | **L1** | `cryptography` | Stateless cryptographic primitives, constant-time $\mathbb{F}_{2^{255}-19}$ arithmetic, Elligator2, X25519, ML-KEM, ElGamal, Streebog, and `Sensitive` wiping | L0 |
@@ -187,17 +187,20 @@ type Sensitive interface {
 
 ## 7. Fault Isolation at Ingress Boundaries (`internal/ingress/recover.go`)
 
-Network-facing workers must never allow an unhandled panic in a single packet or connection to crash the router process. `internal/ingress` defines seven explicit recovery boundaries:
+Network-facing workers must never allow an unhandled panic in a single packet or connection to crash the router process. `internal/ingress` defines ten explicit recovery boundaries:
 
 | Boundary Constant | ID | Protected Execution Path |
 | :--- | :--- | :--- |
 | `BoundaryNTCP2Handshake` | `1` | Inbound and outbound NTCP2 Noise XK handshake goroutines |
 | `BoundaryNTCP2Frame` | `2` | Established NTCP2 session frame read/dispatch loops |
 | `BoundarySSU2Packet` | `3` | SSU2 UDP batch read, setup, auth, and dispatch workers |
-| `BoundaryClientConnection` | `4` | SOCKS5 and client stream relay connections |
-| `BoundaryHTTPHandler` | `5` | HTTP proxy, control server, observability, and WebUI HTTP handlers |
-| `BoundarySAMUDP` | `6` | SAM v3.3 UDP datagram ingress worker (`127.0.0.1:7655`) |
-| `BoundarySAMWorker` | `7` | SAM v3.3 TCP control, `STREAM CONNECT`, and `STREAM ACCEPT` workers |
+| `BoundaryVTLSHandshake` | `4` | Inbound and outbound VTLS TLS 1.3 handshake goroutines |
+| `BoundaryVTLSFrame` | `5` | Established VTLS session frame read/dispatch loops |
+| `BoundaryVQUICPacket` | `6` | VQUIC UDP batch read, auth, and dispatch workers |
+| `BoundaryClientConnection` | `7` | SOCKS5 and client stream relay connections |
+| `BoundaryHTTPHandler` | `8` | HTTP proxy, control server, observability, and WebUI HTTP handlers |
+| `BoundarySAMUDP` | `9` | SAM v3.3 UDP datagram ingress worker (`127.0.0.1:7655`) |
+| `BoundarySAMWorker` | `10` | SAM v3.3 TCP control, `STREAM CONNECT`, and `STREAM ACCEPT` workers |
 
 When a boundary catches a panic via `defer ingress.Recover(&err, reporter, boundary, peer)`, it converts the panic into `ErrRecoveredPanic`, captures the runtime stack trace (`debug.Stack()`), increments the observability panic counter (`ReportRecoveredPanic`), and terminates only the offending connection or packet handler.
 
@@ -210,7 +213,7 @@ Persistent router identity and destination keys are managed by `state/internal/s
 1. **AES-256-GCM Envelope (`router.state`)**:
    - The 32-byte master key lives in `router.keys` (`0600` permissions) and is wiped from memory (`clear(key)`) immediately after each `Load` or `Save`.
    - `router.state` begins with a 17-byte header: `magic[4] ("IVNP") || version[1] (0x02) || nonce[12]`.
-   - The serialized `Bundle` (router Ed25519/X25519 keys, NTCP2 static key/IV, SSU2 static/intro keys, and named destination private keys and `EncryptedLeaseSet` policies) is encrypted with AES-256-GCM using `"IVNP\x02"` as Additional Authenticated Data (AAD).
+   - The serialized `Bundle` (router Ed25519/X25519 keys, NTCP2 static key/IV, SSU2 static/intro keys, optional Veil VTLS/VQUIC static keys and ShortIDs under the `"VEIL"` tail extension, and named destination private keys and `EncryptedLeaseSet` policies) is encrypted with AES-256-GCM using `"IVNP\x02"` as Additional Authenticated Data (AAD).
    - On both `Load` and `Save`, `validateBundle` verifies cryptographic consistency across every keypair (including a live round-trip `EncryptElGamal`/`DecryptElGamal` check for legacy destinations) before accepting the bundle.
 2. **Symlink-Safe Atomic Writes (`filesystem_store`)**:
    - On Unix, files are opened with `O_NOFOLLOW | O_NONBLOCK`, verified to be regular files owned by `os.Getuid()` with `stat.Nlink == 1` (rejecting hard links) and `0600` permissions (`0700` for directories).
