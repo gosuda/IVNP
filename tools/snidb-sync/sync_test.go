@@ -258,3 +258,72 @@ func TestQUICPacketParserRejectsMalformedAndSpoofedInputs(t *testing.T) {
 		t.Fatalf("cryptoBomb = (%v, %q), want empty", chunks, closeSt)
 	}
 }
+
+func TestReconcileExistingSlotCertChainBytesDriftWithoutVersionBump(t *testing.T) {
+	base := []veil.SNIProfile{
+		{
+			SlotID: 0, AddedInVersion: 1, Host: "drift.example", FallbackAddr: "drift.example:443",
+			Class: veil.SNIClassUpdateOSS, Provider: veil.SNIProviderFastly,
+			Flags: veil.SNIFlagTCP | veil.SNIFlagServerPQ, Cohort: "oss-drift",
+			ALPN: []string{"h2", "http/1.1"}, Weight: 16, PeakEndHour: 24, SessionTTL: 45 * time.Minute, Cooldown: 15 * time.Minute, CertChainBytes: 2600,
+		},
+		{
+			SlotID: 1, AddedInVersion: 1, Host: "clamp-high.example", FallbackAddr: "clamp-high.example:443",
+			Class: veil.SNIClassUpdateMS, Provider: veil.SNIProviderMicrosoft,
+			Flags: veil.SNIFlagTCP | veil.SNIFlagServerPQ, Cohort: "ms-high",
+			ALPN: []string{"h2", "http/1.1"}, Weight: 16, PeakEndHour: 24, SessionTTL: 45 * time.Minute, Cooldown: 15 * time.Minute, CertChainBytes: 4000,
+		},
+		{
+			SlotID: 2, AddedInVersion: 1, Host: "small-delta.example", FallbackAddr: "small-delta.example:443",
+			Class: veil.SNIClassWebAssets, Provider: veil.SNIProviderGoogle,
+			Flags: veil.SNIFlagTCP | veil.SNIFlagServerPQ, Cohort: "google-small",
+			ALPN: []string{"h2", "http/1.1"}, Weight: 16, PeakEndHour: 24, SessionTTL: 45 * time.Minute, Cooldown: 15 * time.Minute, CertChainBytes: 2600,
+		},
+		{
+			SlotID: 3, AddedInVersion: 1, Host: "clamp-low.example", FallbackAddr: "clamp-low.example:443",
+			Class: veil.SNIClassStandardsNet, Provider: veil.SNIProviderCloudflare,
+			Flags: veil.SNIFlagTCP | veil.SNIFlagServerPQ, Cohort: "cf-low",
+			ALPN: []string{"h2", "http/1.1"}, Weight: 16, PeakEndHour: 24, SessionTTL: 45 * time.Minute, Cooldown: 15 * time.Minute, CertChainBytes: 2600,
+		},
+	}
+
+	prober := fakeProber{
+		endpoints: map[string]EndpointProbe{
+			"drift.example":       {TLSOk: true, TLSVersion: tls.VersionTLS13, TLSCurve: tls.X25519MLKEM768, TLSServerPQ: true, CertChainBytes: 3820},
+			"clamp-high.example":  {TLSOk: true, TLSVersion: tls.VersionTLS13, TLSCurve: tls.X25519MLKEM768, TLSServerPQ: true, CertChainBytes: 7500},
+			"small-delta.example": {TLSOk: true, TLSVersion: tls.VersionTLS13, TLSCurve: tls.X25519MLKEM768, TLSServerPQ: true, CertChainBytes: 2680},
+			"clamp-low.example":   {TLSOk: true, TLSVersion: tls.VersionTLS13, TLSCurve: tls.X25519MLKEM768, TLSServerPQ: true, CertChainBytes: 1200},
+		},
+	}
+
+	res, err := Reconcile(t.Context(), base, prober, ReconcileOptions{CurrentVersion: 3, TargetVersion: 3, Workers: 2})
+	if err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	if !res.HasDrift() {
+		t.Fatal("expected cert_chain_bytes drift")
+	}
+	if res.RequiresVersionBump() {
+		t.Fatalf("cert_chain_bytes drift must not require version bump: %+v", res.Changes)
+	}
+	if got := res.Profiles[0].CertChainBytes; got != 3900 {
+		t.Fatalf("slot 0 CertChainBytes = %d, want 3900", got)
+	}
+	if got := res.Profiles[1].CertChainBytes; got != 6000 {
+		t.Fatalf("slot 1 CertChainBytes = %d, want 6000 (clamped high)", got)
+	}
+	if got := res.Profiles[2].CertChainBytes; got != 2600 {
+		t.Fatalf("slot 2 CertChainBytes = %d, want 2600 (< 200B delta ignored)", got)
+	}
+	if got := res.Profiles[3].CertChainBytes; got != 2000 {
+		t.Fatalf("slot 3 CertChainBytes = %d, want 2000 (clamped low)", got)
+	}
+	if len(res.Changes) != 3 {
+		t.Fatalf("changes count = %d, want 3 (%+v)", len(res.Changes), res.Changes)
+	}
+	for _, ch := range res.Changes {
+		if ch.Kind != "cert_chain_bytes" || !ch.Applied {
+			t.Fatalf("unexpected drift item: %+v", ch)
+		}
+	}
+}

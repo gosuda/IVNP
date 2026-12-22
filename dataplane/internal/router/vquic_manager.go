@@ -1070,6 +1070,7 @@ type VQUICManager struct {
 	nextProbeWorkNano     atomic.Int64
 	initialAssembler      *dataplanevquic.InitialAssembler
 	replay                *veil.ReplayRing
+	originProfile         atomic.Pointer[OriginProfile]
 	fallback              *dataplanevquic.UDPFallbackProxy
 	reporter              ingress.Reporter
 	metrics               *observability.Registry
@@ -1254,6 +1255,15 @@ func (m *VQUICManager) egressRingForSession(rt *vquicRuntimeState, sess *vquicSe
 		return rt.egressRings[0]
 	}
 	return rt.egressRings[int(sess.peer[0])%len(rt.egressRings)]
+}
+
+// SetOriginProfile installs the lock-free origin server fingerprint cache
+// consulted by inbound VQUIC handshakes.
+func (m *VQUICManager) SetOriginProfile(profile *OriginProfile) {
+	if m == nil {
+		return
+	}
+	m.originProfile.Store(profile)
 }
 
 // EffectiveSNIPolicy returns the resolved server SNI bitset policy (including
@@ -3352,6 +3362,7 @@ func (m *VQUICManager) handleInboundInitial(pkt []byte, remote netip.AddrPort) {
 			LocalRouterInfo: localRI,
 			LocalRouterHash: bindings.LocalInfo.Hash(),
 			Replay:          m.replay,
+			OriginProfile:   m.originProfile.Load().rawCache(),
 			Clock:           bindings.Clock.Now,
 		},
 	)

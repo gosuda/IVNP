@@ -452,6 +452,9 @@ func TestParseOperatingNetworkProfilesAndOverrides(t *testing.T) {
 	if !client.NTCP2.OutboundOnly || !client.SSU2.OutboundOnly || client.NTCP2.Keepalive != 45*time.Second || client.SSU2.Keepalive != 22*time.Second {
 		t.Fatalf("client transports = ntcp2:%#v ssu2:%#v", client.NTCP2, client.SSU2)
 	}
+	if client.VTLS.Enabled || client.VQUIC.Enabled || client.VTLS.Keepalive != 45*time.Second || client.VQUIC.Keepalive != 22*time.Second {
+		t.Fatalf("client veil transports = vtls:%#v vquic:%#v", client.VTLS, client.VQUIC)
+	}
 	if client.Tunnel.Hops != 1 || client.Tunnel.ZeroHop || !client.Tunnel.OutboundZeroHop {
 		t.Fatalf("client tunnel = %#v", client.Tunnel)
 	}

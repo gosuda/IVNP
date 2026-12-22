@@ -713,6 +713,27 @@ func TestAuditHardeningConfigGuards(t *testing.T) {
 		t.Fatalf("WithListen left OutboundOnly set: ntcp2=%+v ssu2=%+v", specs[0].Operating.NTCP2, specs[0].Operating.SSU2)
 	}
 
+	// NewClientNetwork + WithVTLS/WithVQUIC must preserve client NAT keepalive defaults
+	// and must not leak client keepalive defaults when the same option is reused on a relay.
+	sharedVTLSOpt := WithVTLS(VeilTransportConfig{TransportConfig: TransportConfig{Enabled: true, OutboundOnly: true}})
+	sharedVQUICOpt := WithVQUIC(VeilTransportConfig{TransportConfig: TransportConfig{Enabled: true, OutboundOnly: true}})
+	clientVeilSpecs, _, err := networkSpecs(NewRouterConfig(NewClientNetwork("edge_veil", 79, sharedVTLSOpt, sharedVQUICOpt)))
+	if err != nil {
+		t.Fatalf("NewClientNetwork with VTLS/VQUIC failed: %v", err)
+	}
+	if clientVeilSpecs[0].Operating.VTLS.Keepalive != 45*time.Second || clientVeilSpecs[0].Operating.VQUIC.Keepalive != 22*time.Second {
+		t.Fatalf("NewClientNetwork Veil keepalives = vtls:%v vquic:%v, want 45s / 22s",
+			clientVeilSpecs[0].Operating.VTLS.Keepalive, clientVeilSpecs[0].Operating.VQUIC.Keepalive)
+	}
+	relayReuseSpecs, _, err := networkSpecs(NewRouterConfig(NewDedicatedNetwork("relay_veil", 80, sharedVTLSOpt, sharedVQUICOpt)))
+	if err != nil {
+		t.Fatalf("NewDedicatedNetwork reusing WithVTLS/WithVQUIC failed: %v", err)
+	}
+	if relayReuseSpecs[0].Operating.VTLS.Keepalive != 0 || relayReuseSpecs[0].Operating.VQUIC.Keepalive != 0 {
+		t.Fatalf("reused WithVTLS/WithVQUIC leaked client keepalives into relay: vtls=%v vquic=%v",
+			relayReuseSpecs[0].Operating.VTLS.Keepalive, relayReuseSpecs[0].Operating.VQUIC.Keepalive)
+	}
+
 	// SharedPort must propagate WithListen onto VTLS/VQUIC regardless of option order.
 	privVeil := NewDedicatedNetwork("corp", 77,
 		WithListen(loopback),

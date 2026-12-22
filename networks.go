@@ -846,21 +846,25 @@ func WithDisableVQUIC() NetworkOption {
 // Zero MaxSessions/IdleTimeout/Bind fields receive sensible defaults when Enabled.
 func WithVTLS(cfg VeilTransportConfig) NetworkOption {
 	return func(c *NetworkConfig) {
-		if cfg.Enabled {
-			cfg.MaxSessions = cmp.Or(cfg.MaxSessions, 256)
-			cfg.IdleTimeout = cmp.Or(cfg.IdleTimeout, 10*time.Minute)
-			if !cfg.OutboundOnly && !cfg.Bind.IsValid() {
+		local := cfg
+		if local.Enabled {
+			local.MaxSessions = cmp.Or(local.MaxSessions, 256)
+			local.IdleTimeout = cmp.Or(local.IdleTimeout, 10*time.Minute)
+			if local.Keepalive == 0 && c.Profile == NetworkProfileClient {
+				local.Keepalive = 45 * time.Second
+			}
+			if !local.OutboundOnly && !local.Bind.IsValid() {
 				if c.SharePort && c.NTCP2.Enabled && !c.NTCP2.OutboundOnly && c.NTCP2.Bind.IsValid() {
-					cfg.Bind = c.NTCP2.Bind
-					if !cfg.Advertised.IsValid() {
-						cfg.Advertised = c.NTCP2.Advertised
+					local.Bind = c.NTCP2.Bind
+					if !local.Advertised.IsValid() {
+						local.Advertised = c.NTCP2.Advertised
 					}
 				} else {
-					cfg.Bind = netip.AddrPortFrom(netip.IPv4Unspecified(), 0)
+					local.Bind = netip.AddrPortFrom(netip.IPv4Unspecified(), 0)
 				}
 			}
 		}
-		c.VTLS = cfg
+		c.VTLS = local
 	}
 }
 
@@ -868,21 +872,25 @@ func WithVTLS(cfg VeilTransportConfig) NetworkOption {
 // Zero MaxSessions/IdleTimeout/Bind fields receive sensible defaults when Enabled.
 func WithVQUIC(cfg VeilTransportConfig) NetworkOption {
 	return func(c *NetworkConfig) {
-		if cfg.Enabled {
-			cfg.MaxSessions = cmp.Or(cfg.MaxSessions, 256)
-			cfg.IdleTimeout = cmp.Or(cfg.IdleTimeout, 10*time.Minute)
-			if !cfg.OutboundOnly && !cfg.Bind.IsValid() {
+		local := cfg
+		if local.Enabled {
+			local.MaxSessions = cmp.Or(local.MaxSessions, 256)
+			local.IdleTimeout = cmp.Or(local.IdleTimeout, 10*time.Minute)
+			if local.Keepalive == 0 && c.Profile == NetworkProfileClient {
+				local.Keepalive = 22 * time.Second
+			}
+			if !local.OutboundOnly && !local.Bind.IsValid() {
 				if c.SharePort && c.SSU2.Enabled && !c.SSU2.OutboundOnly && c.SSU2.Bind.IsValid() {
-					cfg.Bind = c.SSU2.Bind
-					if !cfg.Advertised.IsValid() {
-						cfg.Advertised = c.SSU2.Advertised
+					local.Bind = c.SSU2.Bind
+					if !local.Advertised.IsValid() {
+						local.Advertised = c.SSU2.Advertised
 					}
 				} else {
-					cfg.Bind = netip.AddrPortFrom(netip.IPv4Unspecified(), 0)
+					local.Bind = netip.AddrPortFrom(netip.IPv4Unspecified(), 0)
 				}
 			}
 		}
-		c.VQUIC = cfg
+		c.VQUIC = local
 	}
 }
 

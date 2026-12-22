@@ -688,6 +688,8 @@ func applyNetworkProfile(operating *Operating, profile NetworkProfile) error {
 		operating.Router.LeaseSetEncTypes = []uint16{7, 6}
 		operating.NTCP2 = Transport{Enabled: true, OutboundOnly: true, MaxSessions: 16, IdleTimeout: 10 * time.Minute, Keepalive: 45 * time.Second}
 		operating.SSU2 = Transport{Enabled: true, OutboundOnly: true, MaxSessions: 16, IdleTimeout: 10 * time.Minute, Keepalive: 22 * time.Second}
+		operating.VTLS.Keepalive = 45 * time.Second
+		operating.VQUIC.Keepalive = 22 * time.Second
 		operating.NetDB.BucketSubnetQuota = 0
 		operating.NetDB.DisableBucketSubnetQuota = true
 		operating.NetDB.MinRouters = 1

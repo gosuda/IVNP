@@ -460,3 +460,156 @@ func buildLegacyV0105ClientHello(sni string, random [32]byte, sid []byte, x25519
 	copy(msg[4:], body)
 	return msg
 }
+
+func TestVTLSServerHandshakeHonorsCalibratedOriginProfile(t *testing.T) {
+	cases := []struct {
+		name            string
+		profile         veil.OriginServerProfile
+		disableHybridPQ bool
+		wantCCS         bool
+		wantEncRecs     int
+	}{
+		{
+			name:        "PQ_Coalesced_WithCCS_KeyShareFirst",
+			profile:     veil.OriginServerProfile{KeyShareFirst: true, OmitCCS: false, RecordSplit: veil.ServerRecordCoalesced, CertChainBytes: 3400},
+			wantCCS:     true,
+			wantEncRecs: 1,
+		},
+		{
+			name:        "PQ_Split2_OmitCCS_KeyShareFirst",
+			profile:     veil.OriginServerProfile{KeyShareFirst: true, OmitCCS: true, RecordSplit: veil.ServerRecordSplit2, CertChainBytes: 4200},
+			wantCCS:     false,
+			wantEncRecs: 2,
+		},
+		{
+			name:            "X25519_Split4_OmitCCS_KeyShareFirst",
+			profile:         veil.OriginServerProfile{KeyShareFirst: true, OmitCCS: true, RecordSplit: veil.ServerRecordPerMessage, CertChainBytes: 3000},
+			disableHybridPQ: true,
+			wantCCS:         false,
+			wantEncRecs:     4,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			serverStatic, err := veil.GenerateX25519Key()
+			if err != nil {
+				t.Fatal(err)
+			}
+			shortID, err := veil.ParseShortID("a1b2c3d4e5f60708")
+			if err != nil {
+				t.Fatal(err)
+			}
+			var originCache veil.OriginProfileCache
+			originCache.Store(tc.profile)
+
+			now := time.Unix(1_760_000_000, 0).UTC()
+			clock := func() time.Time { return now }
+			clientRI := bytes.Repeat([]byte("C"), 300)
+			serverRI := bytes.Repeat([]byte("S"), 300)
+
+			rawClient, rawServer := net.Pipe()
+			serverTap := &wireCaptureConn{Conn: rawServer}
+
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+
+			serverHash, signAuth, verifyAuth := testVTLSClientAuthPair(t)
+			type srvRes struct {
+				sess *Session
+				err  error
+			}
+			srvCh := make(chan srvRes, 1)
+			go func() {
+				s, _, sErr := ServerHandshake(ctx, serverTap, ServerConfig{
+					StaticPrivate:    serverStatic.Bytes(),
+					NetworkID:        105,
+					ShortID:          shortID,
+					AllowedSNIs:      []string{"fonts.gstatic.com"},
+					LocalRouterInfo:  serverRI,
+					LocalRouterHash:  serverHash,
+					VerifyClientAuth: verifyAuth,
+					Replay:           veil.NewReplayRing(),
+					OriginProfile:    &originCache,
+					Clock:            clock,
+				})
+				srvCh <- srvRes{sess: s, err: sErr}
+			}()
+
+			cliSess, gotRI, err := ClientHandshake(ctx, rawClient, ClientConfig{
+				ServerStaticPublic: serverStatic.PublicKey().Bytes(),
+				ServerRouterHash:   serverHash,
+				NetworkID:          105,
+				ShortID:            shortID,
+				SNI:                "fonts.gstatic.com",
+				LocalRouterInfo:    clientRI,
+				SignClientAuth:     signAuth,
+				Clock:              clock,
+				DisableHybridPQ:    tc.disableHybridPQ,
+			})
+			if err != nil {
+				t.Fatalf("ClientHandshake: %v", err)
+			}
+			defer cliSess.Close()
+			srv := <-srvCh
+			if srv.err != nil {
+				t.Fatalf("ServerHandshake: %v", srv.err)
+			}
+			defer srv.sess.Close()
+			if !bytes.Equal(gotRI, serverRI) {
+				t.Fatal("server RouterInfo mismatch")
+			}
+
+			writes := serverTap.snapshotWrites()
+			if len(writes) == 0 {
+				t.Fatal("no server writes captured")
+			}
+			flight := writes[0]
+			pos := 0
+			sawSH := false
+			sawCCS := false
+			encRecs := 0
+			encTotalBytes := 0
+			for pos+5 <= len(flight) {
+				recType := flight[pos]
+				recLen := int(binary.BigEndian.Uint16(flight[pos+3 : pos+5]))
+				if pos+5+recLen > len(flight) {
+					t.Fatalf("truncated record in first server write at pos=%d", pos)
+				}
+				payload := flight[pos+5 : pos+5+recLen]
+				pos += 5 + recLen
+				switch recType {
+				case veil.TLSRecordHandshake:
+					parsedSH, parseErr := veil.ParseServerHello(payload)
+					if parseErr != nil {
+						t.Fatalf("ParseServerHello: %v", parseErr)
+					}
+					if parsedSH.KeyShareFirst != tc.profile.KeyShareFirst {
+						t.Fatalf("wire KeyShareFirst = %t, want %t", parsedSH.KeyShareFirst, tc.profile.KeyShareFirst)
+					}
+					sawSH = true
+				case veil.TLSRecordChangeCipherSpec:
+					sawCCS = true
+				case veil.TLSRecordApplicationData:
+					encRecs++
+					encTotalBytes += recLen
+				}
+			}
+			if pos != len(flight) {
+				t.Fatalf("trailing %d bytes in server flight write", len(flight)-pos)
+			}
+			if !sawSH {
+				t.Fatal("missing ServerHello record in first server write")
+			}
+			if sawCCS != tc.wantCCS {
+				t.Fatalf("sawCCS = %t, want %t", sawCCS, tc.wantCCS)
+			}
+			if encRecs != tc.wantEncRecs {
+				t.Fatalf("encrypted handshake records = %d, want %d", encRecs, tc.wantEncRecs)
+			}
+			if tc.profile.CertChainBytes >= 4000 && encTotalBytes < 4000 {
+				t.Fatalf("calibrated CertChainBytes=%d produced only %d encrypted bytes, want >= 4000", tc.profile.CertChainBytes, encTotalBytes)
+			}
+		})
+	}
+}

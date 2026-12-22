@@ -1158,7 +1158,7 @@ func TestVQUICX25519MLKEM768CompatMatrixSpoofReorderAndSecurity(t *testing.T) {
 		mitmClaims := veil.AuthClaims{Version: veil.ProtocolVersion, Flags: veil.AuthFlagFastPath | veil.AuthFlagHybridMLKEM768}
 		mitmHS, mitmFlight, _, err := buildServerFlight(
 			res.DCID[:], res.SCID[:res.SCIDLen], res.ClientHello, res.Parsed,
-			mitmClaims, veil.SNIServerPolicy{CustomSNIs: []string{"fonts.gstatic.com"}}, false,
+			mitmClaims, veil.SNIServerPolicy{CustomSNIs: []string{"fonts.gstatic.com"}}, false, false,
 			wrongAuthKey, srvInit, serverRI, mitmPub, serverHash, 77, now,
 		)
 		if err != nil || len(mitmFlight) != 2 {

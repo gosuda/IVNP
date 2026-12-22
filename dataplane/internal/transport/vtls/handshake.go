@@ -49,6 +49,7 @@ type ServerConfig struct {
 	WrapEstablished  func(net.Conn) net.Conn
 	VerifyClientAuth veil.ClientAuthVerifier
 	Replay           *veil.ReplayRing
+	OriginProfile    *veil.OriginProfileCache
 	Clock            func() time.Time
 	LocalRouterHash  [32]byte
 	ShortID          [veil.ShortIDSize]byte
@@ -387,6 +388,9 @@ func ServerHandshake(ctx context.Context, conn net.Conn, cfg ServerConfig) (*Ses
 	var shMsg []byte
 	negotiatedGroup := veil.GroupX25519
 
+	originProf, _ := cfg.OriginProfile.Load()
+	keyShareFirst := originProf.KeyShareFirst
+
 	fallbackTarget := policy.ResolveFallbackAddr(parsedCH.SNI, veil.TransportVTLS)
 	wantPQ := claims.Flags&veil.AuthFlagHybridMLKEM768 != 0 &&
 		veil.ServerAllowsPQForSNI(parsedCH.SNI, fallbackTarget, cfg.ForceServerPQ)
@@ -411,10 +415,10 @@ func ServerHandshake(ctx context.Context, conn net.Conn, cfg ServerConfig) (*Ses
 		copy(serverKeyShare[:mlkem.CiphertextSize768], mlkemCT)
 		copy(serverKeyShare[mlkem.CiphertextSize768:], serverEphBytes[:])
 		negotiatedGroup = veil.GroupX25519MLKEM768
-		shMsg = veil.BuildServerHelloWithKeyShare(serverRandom, parsedCH.LegacySessionID, cipherSuite, negotiatedGroup, serverKeyShare[:])
+		shMsg = veil.BuildServerHelloWithOptions(serverRandom, parsedCH.LegacySessionID, cipherSuite, negotiatedGroup, serverKeyShare[:], keyShareFirst)
 	} else {
 		tlsShared = x25519SS
-		shMsg = veil.BuildServerHello(serverRandom, parsedCH.LegacySessionID, cipherSuite, serverEphBytes)
+		shMsg = veil.BuildServerHelloWithOptions(serverRandom, parsedCH.LegacySessionID, cipherSuite, veil.GroupX25519, serverEphBytes[:], keyShareFirst)
 	}
 
 	transcript := sha256.New()
@@ -445,7 +449,7 @@ func ServerHandshake(ctx context.Context, conn net.Conn, cfg ServerConfig) (*Ses
 	}
 	defer clientHSCipher.Wipe()
 
-	if err = sendServerFlight(conn, shMsg, parsedCH, authKey, serverHSCipher, serverHS, transcript, now); err != nil {
+	if err = sendServerFlight(conn, shMsg, parsedCH, authKey, serverHSCipher, serverHS, transcript, now, originProf); err != nil {
 		return nil, nil, err
 	}
 
@@ -702,14 +706,16 @@ func appendPlainTLSRecord(dst []byte, recordType uint8, version uint16, payload 
 	return append(dst, payload...)
 }
 
-func sendServerFlight(conn net.Conn, shMsg []byte, parsedCH veil.ParsedClientHello, authKey [32]byte, serverHSCipher *TrafficCipher, serverHS [32]byte, transcript io.Writer, now time.Time) error {
+func sendServerFlight(conn net.Conn, shMsg []byte, parsedCH veil.ParsedClientHello, authKey [32]byte, serverHSCipher *TrafficCipher, serverHS [32]byte, transcript io.Writer, now time.Time, originProf veil.OriginServerProfile) error {
 	selectedALPN := "h2"
 	if len(parsedCH.ALPN) > 0 {
 		selectedALPN = parsedCH.ALPN[0]
 	}
 	eeMsg := veil.BuildEncryptedExtensions(selectedALPN, nil)
 	targetBytes := 2600
-	if profile, ok := veil.LookupSNIProfile(parsedCH.SNI); ok && profile.CertChainBytes > 0 {
+	if originProf.CertChainBytes > 0 {
+		targetBytes = originProf.CertChainBytes
+	} else if profile, ok := veil.LookupSNIProfile(parsedCH.SNI); ok && profile.CertChainBytes > 0 {
 		targetBytes = profile.CertChainBytes
 	}
 	certMsg, cvMsg, err := buildServerCertAndVerify(parsedCH, authKey, targetBytes, eeMsg, transcript, now)
@@ -726,20 +732,47 @@ func sendServerFlight(conn net.Conn, shMsg []byte, parsedCH veil.ParsedClientHel
 	finMsg := veil.BuildFinished(finVerify)
 	_, _ = transcript.Write(finMsg)
 
-	flight := make([]byte, 0, len(eeMsg)+len(certMsg)+len(cvMsg)+len(finMsg))
-	flight = append(flight, eeMsg...)
-	flight = append(flight, certMsg...)
-	flight = append(flight, cvMsg...)
-	flight = append(flight, finMsg...)
-
-	sealed, err := serverHSCipher.SealRecord(nil, veil.TLSRecordHandshake, flight, 0)
-	if err != nil {
-		return err
-	}
-	wireBuf := make([]byte, 0, tlsRecordHeaderLen+len(shMsg)+tlsRecordHeaderLen+len(changeCipherSpecPayload)+len(sealed))
+	totalPlain := len(eeMsg) + len(certMsg) + len(cvMsg) + len(finMsg)
+	wireBuf := make([]byte, 0, tlsRecordHeaderLen+len(shMsg)+tlsRecordHeaderLen+len(changeCipherSpecPayload)+totalPlain+4*(tlsRecordHeaderLen+1+16))
 	wireBuf = appendPlainTLSRecord(wireBuf, veil.TLSRecordHandshake, veil.TLSVersion12, shMsg)
-	wireBuf = appendPlainTLSRecord(wireBuf, veil.TLSRecordChangeCipherSpec, veil.TLSVersion12, changeCipherSpecPayload)
-	wireBuf = append(wireBuf, sealed...)
+	if !originProf.OmitCCS {
+		wireBuf = appendPlainTLSRecord(wireBuf, veil.TLSRecordChangeCipherSpec, veil.TLSVersion12, changeCipherSpecPayload)
+	}
+
+	sealChunk := func(chunk []byte) error {
+		var sealErr error
+		wireBuf, sealErr = serverHSCipher.SealRecord(wireBuf, veil.TLSRecordHandshake, chunk, 0)
+		return sealErr
+	}
+
+	switch originProf.RecordSplit {
+	case veil.ServerRecordSplit2:
+		if err = sealChunk(eeMsg); err != nil {
+			return err
+		}
+		tail := make([]byte, 0, len(certMsg)+len(cvMsg)+len(finMsg))
+		tail = append(tail, certMsg...)
+		tail = append(tail, cvMsg...)
+		tail = append(tail, finMsg...)
+		if err = sealChunk(tail); err != nil {
+			return err
+		}
+	case veil.ServerRecordPerMessage:
+		for _, chunk := range [][]byte{eeMsg, certMsg, cvMsg, finMsg} {
+			if err = sealChunk(chunk); err != nil {
+				return err
+			}
+		}
+	default:
+		flight := make([]byte, 0, totalPlain)
+		flight = append(flight, eeMsg...)
+		flight = append(flight, certMsg...)
+		flight = append(flight, cvMsg...)
+		flight = append(flight, finMsg...)
+		if err = sealChunk(flight); err != nil {
+			return err
+		}
+	}
 	return writeAll(conn, wireBuf)
 }
 
@@ -953,7 +986,8 @@ func spliceFallback(ctx context.Context, client net.Conn, peeked []byte, target 
 	defer cancelFlow()
 
 	if dialFn == nil {
-		var d net.Dialer
+		d := net.Dialer{KeepAlive: -1}
+		d.SetMultipathTCP(false)
 		dialFn = func(dialCtx context.Context, addr string) (net.Conn, error) {
 			return d.DialContext(dialCtx, "tcp", addr)
 		}

@@ -56,7 +56,9 @@ func (s *server) start(ctx context.Context, address string, allowRemote bool, ma
 
 	if listen == nil {
 		listen = func(ctx context.Context, network, address string) (net.Listener, error) {
-			return (&net.ListenConfig{}).Listen(ctx, network, address)
+			lc := net.ListenConfig{KeepAlive: -1}
+			lc.SetMultipathTCP(false)
+			return lc.Listen(ctx, network, address)
 		}
 	}
 

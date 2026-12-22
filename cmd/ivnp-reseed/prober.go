@@ -26,7 +26,8 @@ func isUDPOnly(rec *PeerRecord) bool {
 type DialFunc func(ctx context.Context, network, address string) (time.Duration, error)
 
 func defaultDialProbe(ctx context.Context, network, address string) (time.Duration, error) {
-	d := net.Dialer{Timeout: 1500 * time.Millisecond}
+	d := net.Dialer{Timeout: 1500 * time.Millisecond, KeepAlive: -1}
+	d.SetMultipathTCP(false)
 	start := time.Now()
 	conn, err := d.DialContext(ctx, network, address)
 	if err != nil {

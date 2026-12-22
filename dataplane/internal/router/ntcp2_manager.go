@@ -830,7 +830,8 @@ func (m *NTCP2Manager) openOutbound(ctx context.Context, peer foundation.Hash) e
 	dial := bindings.DialStream
 	if dial == nil {
 		dial = func(ctx context.Context, endpoint Endpoint) (net.Conn, error) {
-			return (&net.Dialer{}).DialContext(ctx, endpoint.Network, endpoint.Address)
+			d := newHardenedTCPDialer()
+			return d.DialContext(ctx, endpoint.Network, endpoint.Address)
 		}
 	}
 	conn, err := dial(ctx, Endpoint{Network: "tcp", Address: net.JoinHostPort(remote.host, strconv.Itoa(int(remote.port)))})

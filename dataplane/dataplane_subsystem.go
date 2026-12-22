@@ -108,6 +108,7 @@ type (
 	RouterNTCP2ManagerConfig         = router.NTCP2ManagerConfig
 	RouterNTCP2PeerInspector         = router.NTCP2PeerInspector
 	RouterNativeSocketRuntime        = router.NativeSocketRuntime
+	RouterOriginProfile              = router.OriginProfile
 	RouterOutboundUDPSocketRuntime   = router.OutboundUDPSocketRuntime
 	RouterPeerAdmission              = router.PeerAdmission
 	RouterPeerAdmissionFunc          = router.PeerAdmissionFunc
@@ -566,6 +567,8 @@ var (
 	RouterErrVTLSSession                        = router.ErrVTLSSession
 	RouterHasPublishedVQUICAddress              = router.HasPublishedVQUICAddress
 	RouterInspectSSU2Peer                       = router.InspectSSU2Peer
+	RouterIsNativeSocketRuntime                 = router.IsNativeSocketRuntime
+	RouterNativeSocketControl                   = router.NativeSocketControl
 	RouterNTCP2PeerCapable                      = router.NTCP2PeerCapable
 	RouterNewConnectedUDPSocket                 = router.NewConnectedUDPSocket
 	RouterNewControlQueue                       = router.NewControlQueue

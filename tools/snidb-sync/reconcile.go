@@ -249,6 +249,29 @@ func reconcileSingleExistingSlot(ctx context.Context, p *veil.SNIProfile, pr End
 		}
 	}
 	reconcileSlotQUICFlag(p, pr, wantQUIC, opts.AllowQUICPromotion, res)
+	if pr.CertChainBytes > 0 {
+		rounded := normalizeCertChainBytes(pr.CertChainBytes)
+		diff := rounded - p.CertChainBytes
+		if diff < 0 {
+			diff = -diff
+		}
+		if diff >= 200 {
+			oldBytes := p.CertChainBytes
+			p.CertChainBytes = rounded
+			res.Changes = append(res.Changes, DriftItem{
+				SlotID:  p.SlotID,
+				Host:    p.Host,
+				Kind:    "cert_chain_bytes",
+				Detail:  fmt.Sprintf("CertChainBytes %d -> %d (live=%d)", oldBytes, rounded, pr.CertChainBytes),
+				Applied: true,
+			})
+		}
+	}
+}
+
+func normalizeCertChainBytes(raw int) int {
+	rounded := ((raw + 99) / 100) * 100
+	return max(2000, min(6000, rounded))
 }
 
 type pqReconcileOutcome uint8
@@ -717,8 +740,7 @@ func buildCandidateProfile(slotID, addedInVersion uint16, cand CandidateSpec, pr
 	}
 	certBytes := 2600
 	if pr.CertChainBytes > 0 {
-		certBytes = ((pr.CertChainBytes + 99) / 100) * 100
-		certBytes = max(2000, min(6000, certBytes))
+		certBytes = normalizeCertChainBytes(pr.CertChainBytes)
 	}
 
 	return veil.SNIProfile{
