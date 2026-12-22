@@ -82,6 +82,7 @@ func newVeilTestLocal(t *testing.T, netID uint8, addresses []transportTestAddres
 
 func (l *veilTestLocal) Hash() foundation.Hash                          { return l.owner.IdentityHash() }
 func (l *veilTestLocal) Snapshot() foundation.NetworkDatabaseRouterInfo { return l.snapshot }
+func (l *veilTestLocal) Sign(message []byte) []byte                     { return ed25519.Sign(l.private, message) }
 
 func TestVTLSAndVQUICRejectPublicNetworkID(t *testing.T) {
 	priv, err := veil.GenerateX25519Key()
@@ -110,7 +111,7 @@ func TestVTLSAndVQUICRejectPublicNetworkID(t *testing.T) {
 				{Key: "host", Value: "127.0.0.1"},
 				{Key: "port", Value: "443"},
 				{Key: "pk", Value: foundation.EncodeI2PBase64(priv.PublicKey().Bytes())},
-				{Key: "v", Value: "1"},
+				{Key: "v", Value: "2"},
 			},
 		},
 		{
@@ -120,7 +121,7 @@ func TestVTLSAndVQUICRejectPublicNetworkID(t *testing.T) {
 				{Key: "host", Value: "127.0.0.1"},
 				{Key: "port", Value: "443"},
 				{Key: "pk", Value: foundation.EncodeI2PBase64(priv.PublicKey().Bytes())},
-				{Key: "v", Value: "1"},
+				{Key: "v", Value: "2"},
 			},
 		},
 	}, now).Snapshot()
@@ -223,7 +224,7 @@ func TestVTLSManagerBidirectionalI2NPAndActiveProbeFallback(t *testing.T) {
 			{Key: "pk", Value: foundation.EncodeI2PBase64(keyA.PublicKey().Bytes())},
 			{Key: "sid", Value: veil.FormatShortID(shortID)},
 			{Key: "sni", Value: "swcdn.apple.com,fonts.gstatic.com"},
-			{Key: "v", Value: "1"},
+			{Key: "v", Value: "2"},
 		},
 	}}, now)
 	localB := newVeilTestLocal(t, netID, []transportTestAddress{{
@@ -235,7 +236,7 @@ func TestVTLSManagerBidirectionalI2NPAndActiveProbeFallback(t *testing.T) {
 			{Key: "pk", Value: foundation.EncodeI2PBase64(keyB.PublicKey().Bytes())},
 			{Key: "sid", Value: veil.FormatShortID(shortID)},
 			{Key: "sni", Value: "swcdn.apple.com,fonts.gstatic.com"},
-			{Key: "v", Value: "1"},
+			{Key: "v", Value: "2"},
 		},
 	}}, now)
 
@@ -409,7 +410,7 @@ func TestVTLSManagerNonPQSNIRecordsX25519HandshakeMetric(t *testing.T) {
 			{Key: "port", Value: strconv.Itoa(addrA.Port)},
 			{Key: "pk", Value: foundation.EncodeI2PBase64(keyA.PublicKey().Bytes())},
 			{Key: "sni", Value: "dns.quad9.net"},
-			{Key: "v", Value: "1"},
+			{Key: "v", Value: "2"},
 		},
 	}}, now)
 	localB := newVeilTestLocal(t, netID, []transportTestAddress{{
@@ -420,7 +421,7 @@ func TestVTLSManagerNonPQSNIRecordsX25519HandshakeMetric(t *testing.T) {
 			{Key: "port", Value: strconv.Itoa(addrB.Port)},
 			{Key: "pk", Value: foundation.EncodeI2PBase64(keyB.PublicKey().Bytes())},
 			{Key: "sni", Value: "dns.quad9.net"},
-			{Key: "v", Value: "1"},
+			{Key: "v", Value: "2"},
 		},
 	}}, now)
 
@@ -573,7 +574,7 @@ func TestVQUICManagerFragmentedI2NPLossRecoveryAndFallback(t *testing.T) {
 			{Key: "pk", Value: foundation.EncodeI2PBase64(keyA.PublicKey().Bytes())},
 			{Key: "sid", Value: veil.FormatShortID(shortID)},
 			{Key: "sni", Value: "fonts.gstatic.com,www.kernel.org"},
-			{Key: "v", Value: "1"},
+			{Key: "v", Value: "2"},
 		},
 	}}, now)
 	localB := newVeilTestLocal(t, netID, []transportTestAddress{{
@@ -585,7 +586,7 @@ func TestVQUICManagerFragmentedI2NPLossRecoveryAndFallback(t *testing.T) {
 			{Key: "pk", Value: foundation.EncodeI2PBase64(keyB.PublicKey().Bytes())},
 			{Key: "sid", Value: veil.FormatShortID(shortID)},
 			{Key: "sni", Value: "fonts.gstatic.com,www.kernel.org"},
-			{Key: "v", Value: "1"},
+			{Key: "v", Value: "2"},
 		},
 	}}, now)
 
@@ -860,7 +861,7 @@ func TestVQUICActiveProbeFallbackFollowUpPacketsDirectAndSharedPortMux(t *testin
 					{Key: "host", Value: "127.0.0.1"},
 					{Key: "port", Value: strconv.Itoa(targetAddr.Port)},
 					{Key: "pk", Value: foundation.EncodeI2PBase64(priv.PublicKey().Bytes())},
-					{Key: "v", Value: "1"},
+					{Key: "v", Value: "2"},
 				},
 			},
 		}, time.Now().UTC())
@@ -1151,7 +1152,7 @@ func TestVQUICManagerPQReorderLossRetransmitCacheAndNoFallbackLeak(t *testing.T)
 			{Key: "pk", Value: foundation.EncodeI2PBase64(keyA.PublicKey().Bytes())},
 			{Key: "sid", Value: veil.FormatShortID(shortID)},
 			{Key: "sni", Value: "fonts.gstatic.com"},
-			{Key: "v", Value: "1"},
+			{Key: "v", Value: "2"},
 		},
 	}}, now)
 	localB := newVeilTestLocal(t, netID, []transportTestAddress{{
@@ -1163,7 +1164,7 @@ func TestVQUICManagerPQReorderLossRetransmitCacheAndNoFallbackLeak(t *testing.T)
 			{Key: "pk", Value: foundation.EncodeI2PBase64(keyB.PublicKey().Bytes())},
 			{Key: "sid", Value: veil.FormatShortID(shortID)},
 			{Key: "sni", Value: "fonts.gstatic.com"},
-			{Key: "v", Value: "1"},
+			{Key: "v", Value: "2"},
 		},
 	}}, now)
 
@@ -1363,7 +1364,7 @@ func TestVQUICManagerNonPQSNIRecordsX25519HandshakeMetric(t *testing.T) {
 			{Key: "port", Value: strconv.Itoa(addrA.Port)},
 			{Key: "pk", Value: foundation.EncodeI2PBase64(keyA.PublicKey().Bytes())},
 			{Key: "sni", Value: "dns.quad9.net"},
-			{Key: "v", Value: "1"},
+			{Key: "v", Value: "2"},
 		},
 	}}, now)
 	localB := newVeilTestLocal(t, netID, []transportTestAddress{{
@@ -1374,7 +1375,7 @@ func TestVQUICManagerNonPQSNIRecordsX25519HandshakeMetric(t *testing.T) {
 			{Key: "port", Value: strconv.Itoa(addrB.Port)},
 			{Key: "pk", Value: foundation.EncodeI2PBase64(keyB.PublicKey().Bytes())},
 			{Key: "sni", Value: "dns.quad9.net"},
-			{Key: "v", Value: "1"},
+			{Key: "v", Value: "2"},
 		},
 	}}, now)
 
@@ -1534,7 +1535,7 @@ func TestVQUICZeroCIDIgnoresStaleShortHeaderPacketsDuringHandshake(t *testing.T)
 			{Key: "port", Value: strconv.Itoa(addrA.Port)},
 			{Key: "pk", Value: foundation.EncodeI2PBase64(keyA.PublicKey().Bytes())},
 			{Key: "sni", Value: "fonts.gstatic.com"},
-			{Key: "v", Value: "1"},
+			{Key: "v", Value: "2"},
 		},
 	}}, now)
 	localB := newVeilTestLocal(t, netID, []transportTestAddress{{
@@ -1545,7 +1546,7 @@ func TestVQUICZeroCIDIgnoresStaleShortHeaderPacketsDuringHandshake(t *testing.T)
 			{Key: "port", Value: strconv.Itoa(addrB.Port)},
 			{Key: "pk", Value: foundation.EncodeI2PBase64(keyB.PublicKey().Bytes())},
 			{Key: "sni", Value: "fonts.gstatic.com"},
-			{Key: "v", Value: "1"},
+			{Key: "v", Value: "2"},
 		},
 	}}, now)
 
@@ -1771,7 +1772,7 @@ func TestVQUICEnsureSessionWrapsFailureAsSingleClassifiedError(t *testing.T) {
 			{Key: "port", Value: strconv.Itoa(addrA.Port)},
 			{Key: "pk", Value: foundation.EncodeI2PBase64(keyA.PublicKey().Bytes())},
 			{Key: "sni", Value: "fonts.gstatic.com"},
-			{Key: "v", Value: "1"},
+			{Key: "v", Value: "2"},
 		},
 	}}, now)
 	localB := newVeilTestLocal(t, netID, []transportTestAddress{{
@@ -1782,7 +1783,7 @@ func TestVQUICEnsureSessionWrapsFailureAsSingleClassifiedError(t *testing.T) {
 			{Key: "port", Value: strconv.Itoa(addrB.Port)},
 			{Key: "pk", Value: foundation.EncodeI2PBase64(keyB.PublicKey().Bytes())},
 			{Key: "sni", Value: "fonts.gstatic.com"},
-			{Key: "v", Value: "1"},
+			{Key: "v", Value: "2"},
 		},
 	}}, now)
 	// Give peer A a RouterInfo pointing to addrB with wrongKeyB so handshake authentication fails.
@@ -1794,7 +1795,7 @@ func TestVQUICEnsureSessionWrapsFailureAsSingleClassifiedError(t *testing.T) {
 			{Key: "port", Value: strconv.Itoa(addrB.Port)},
 			{Key: "pk", Value: foundation.EncodeI2PBase64(wrongKeyB.PublicKey().Bytes())},
 			{Key: "sni", Value: "fonts.gstatic.com"},
-			{Key: "v", Value: "1"},
+			{Key: "v", Value: "2"},
 		},
 	}}, now)
 

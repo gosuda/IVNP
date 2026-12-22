@@ -1030,35 +1030,51 @@ func DeriveHandshakeSecrets(tlsShared []byte, helloTranscriptHash [32]byte) (han
 
 // DeriveAppSecrets derives RFC 8446 master secret and client/server application traffic secrets.
 func DeriveAppSecrets(handshakeSecret [32]byte, serverFinishedTranscriptHash [32]byte) (clientApp, serverApp [32]byte, err error) {
+	var exporterMaster [32]byte
+	clientApp, serverApp, exporterMaster, err = DeriveAppSecretsWithExporter(handshakeSecret, serverFinishedTranscriptHash)
+	clear(exporterMaster[:])
+	return clientApp, serverApp, err
+}
+
+// DeriveAppSecretsWithExporter derives RFC 8446 Section 7.1 client/server
+// application traffic secrets alongside exporter_master_secret.
+func DeriveAppSecretsWithExporter(handshakeSecret [32]byte, serverFinishedTranscriptHash [32]byte) (clientApp, serverApp, exporterMaster [32]byte, err error) {
 	defer func() {
 		if err != nil {
 			clear(clientApp[:])
 			clear(serverApp[:])
+			clear(exporterMaster[:])
 		}
 	}()
 	derived, err := HKDFExpandLabel(handshakeSecret[:], "derived", emptySHA256[:], 32)
 	if err != nil {
-		return [32]byte{}, [32]byte{}, err
+		return [32]byte{}, [32]byte{}, [32]byte{}, err
 	}
 	defer clear(derived)
 	master, err := hkdf.Extract(sha256.New, zeroHash32[:], derived)
 	if err != nil {
-		return [32]byte{}, [32]byte{}, err
+		return [32]byte{}, [32]byte{}, [32]byte{}, err
 	}
 	defer clear(master)
 	cApp, err := HKDFExpandLabel(master, "c ap traffic", serverFinishedTranscriptHash[:], 32)
 	if err != nil {
-		return [32]byte{}, [32]byte{}, err
+		return [32]byte{}, [32]byte{}, [32]byte{}, err
 	}
 	defer clear(cApp)
 	sApp, err := HKDFExpandLabel(master, "s ap traffic", serverFinishedTranscriptHash[:], 32)
 	if err != nil {
-		return [32]byte{}, [32]byte{}, err
+		return [32]byte{}, [32]byte{}, [32]byte{}, err
 	}
 	defer clear(sApp)
+	expMaster, err := HKDFExpandLabel(master, "exp master", serverFinishedTranscriptHash[:], 32)
+	if err != nil {
+		return [32]byte{}, [32]byte{}, [32]byte{}, err
+	}
+	defer clear(expMaster)
 	copy(clientApp[:], cApp)
 	copy(serverApp[:], sApp)
-	return clientApp, serverApp, nil
+	copy(exporterMaster[:], expMaster)
+	return clientApp, serverApp, exporterMaster, nil
 }
 
 // DeriveTrafficKeyIV derives RFC 8446 traffic key and IV from a traffic secret.

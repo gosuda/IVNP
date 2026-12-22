@@ -653,7 +653,7 @@ func addressIsDialableTransport(address foundation.NetworkDatabaseRouterAddress,
 		return false
 	}
 	if isVeil {
-		return pk && hasVersionTokenByte(version, '1')
+		return pk && hasVersionTokenByte(version, '2')
 	}
 	if style == "NTCP2" {
 		return len(version) == 0 || hasVersionTokenByte(version, '2')

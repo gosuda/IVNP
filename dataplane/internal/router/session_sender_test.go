@@ -627,24 +627,32 @@ func TestVTLSSessionSenderCloseWritesAndErrorTranslation(t *testing.T) {
 		_ = clientConn.Close()
 		_ = serverConn.Close()
 	})
+	srvHash := [32]byte{0x51}
+	testSig := make([]byte, 64)
+	testSign := func([]byte) ([]byte, error) { return append([]byte(nil), testSig...), nil }
+	testVerify := func(_, _, _ []byte) error { return nil }
 	trackedClientConn := &ntcp2IdleConn{Conn: clientConn, epoch: time.Now(), timeout: time.Minute}
 	srvCh := make(chan *dataplanevtls.Session, 1)
 	srvErr := make(chan error, 1)
 	go func() {
 		sess, _, sErr := dataplanevtls.ServerHandshake(context.Background(), serverConn, dataplanevtls.ServerConfig{
-			StaticPrivate:   serverPriv.Bytes(),
-			ShortID:         shortID,
-			AllowedSNIs:     []string{sni},
-			LocalRouterInfo: []byte("server-ri"),
+			StaticPrivate:    serverPriv.Bytes(),
+			ShortID:          shortID,
+			AllowedSNIs:      []string{sni},
+			LocalRouterInfo:  []byte("server-ri"),
+			LocalRouterHash:  srvHash,
+			VerifyClientAuth: testVerify,
 		})
 		srvErr <- sErr
 		srvCh <- sess
 	}()
 	clientSess, _, err := dataplanevtls.ClientHandshake(context.Background(), trackedClientConn, dataplanevtls.ClientConfig{
 		ServerStaticPublic: serverPriv.PublicKey().Bytes(),
+		ServerRouterHash:   srvHash,
 		ShortID:            shortID,
 		SNI:                sni,
 		LocalRouterInfo:    []byte("client-ri"),
+		SignClientAuth:     testSign,
 	})
 	if err != nil {
 		t.Fatalf("VTLS ClientHandshake: %v", err)
@@ -770,19 +778,23 @@ func TestVTLSSessionSenderCloseWritesAndErrorTranslation(t *testing.T) {
 			srv2Err := make(chan error, 1)
 			go func() {
 				sess, _, sErr := dataplanevtls.ServerHandshake(t.Context(), s2Raw, dataplanevtls.ServerConfig{
-					StaticPrivate:   serverPriv.Bytes(),
-					ShortID:         shortID,
-					AllowedSNIs:     []string{sni},
-					LocalRouterInfo: []byte("server-ri-2"),
+					StaticPrivate:    serverPriv.Bytes(),
+					ShortID:          shortID,
+					AllowedSNIs:      []string{sni},
+					LocalRouterInfo:  []byte("server-ri-2"),
+					LocalRouterHash:  srvHash,
+					VerifyClientAuth: testVerify,
 				})
 				srv2Err <- sErr
 				srv2Ch <- sess
 			}()
 			clientSess2, _, err := dataplanevtls.ClientHandshake(t.Context(), c2Raw, dataplanevtls.ClientConfig{
 				ServerStaticPublic: serverPriv.PublicKey().Bytes(),
+				ServerRouterHash:   srvHash,
 				ShortID:            shortID,
 				SNI:                sni,
 				LocalRouterInfo:    []byte("client-ri-2"),
+				SignClientAuth:     testSign,
 			})
 			if err != nil {
 				t.Fatalf("VTLS ClientHandshake #2: %v", err)

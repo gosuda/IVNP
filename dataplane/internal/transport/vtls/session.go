@@ -132,6 +132,22 @@ func newSession(conn net.Conn, suite uint16, negotiatedGroup uint16, sendSecret,
 		sendCipher.Wipe()
 		return nil, err
 	}
+	return newSessionWithCiphers(conn, negotiatedGroup, sendCipher, recvCipher, nil), nil
+}
+
+func newSessionWithCiphers(conn net.Conn, negotiatedGroup uint16, sendCipher, recvCipher *TrafficCipher, initialRx []byte) *Session {
+	rawBuf := make([]byte, readBufferBytes)
+	var plainBuf []byte
+	plainEnd := 0
+	if len(initialRx) > 0 {
+		if len(initialRx) <= len(rawBuf) {
+			copy(rawBuf, initialRx)
+			plainBuf = rawBuf[:len(initialRx)]
+		} else {
+			plainBuf = append([]byte(nil), initialRx...)
+		}
+		plainEnd = len(initialRx)
+	}
 	s := &Session{
 		conn:            conn,
 		negotiatedGroup: negotiatedGroup,
@@ -144,10 +160,12 @@ func newSession(conn net.Conn, suite uint16, negotiatedGroup uint16, sendSecret,
 		writeStop:  make(chan struct{}),
 		writeDone:  make(chan struct{}),
 		recvCipher: recvCipher,
-		rawBuf:     make([]byte, readBufferBytes),
+		rawBuf:     rawBuf,
+		plainBuf:   plainBuf,
+		plainEnd:   plainEnd,
 	}
 	go s.writeLoop()
-	return s, nil
+	return s
 }
 
 // Conn returns the underlying TCP connection.
@@ -859,6 +877,7 @@ func (s *Session) callVTLSFrameHandler(handler func(uint8, []byte) error, ft uin
 		s.readMu.Lock()
 		s.readFramesActive = false
 		if s.wipePending {
+			clear(s.plainBuf)
 			clear(s.rawBuf)
 			s.plainBuf = nil
 			s.plainOff = 0
@@ -1159,6 +1178,7 @@ func (s *Session) Close() error {
 		if s.readFramesActive {
 			s.wipePending = true
 		} else {
+			clear(s.plainBuf)
 			clear(s.rawBuf)
 			s.plainBuf = nil
 			s.plainOff = 0

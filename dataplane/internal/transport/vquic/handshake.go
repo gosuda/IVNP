@@ -22,19 +22,25 @@ import (
 )
 
 const (
-	maxClientCandidateInitials   = 3
-	maxClientCandidateHandshakes = 4
-	maxServerFlightDatagramBytes = 2048
+	maxClientCandidateInitials     = 3
+	maxClientCandidateHandshakes   = 4
+	maxServerFlightDatagramBytes   = 2048
+	maxClientFinishedDatagramBytes = 4096
+	maxHandshakeRouterInfoBytes    = 4096
 )
 
 // ClientConfig configures the initiator side of a VQUIC QUIC v1 handshake.
 type ClientConfig struct {
 	ServerStaticPublic []byte
-	NetworkID          uint8
-	ShortID            [veil.ShortIDSize]byte
 	SNI                string
 	LocalRouterInfo    []byte
+	SignClientAuth     veil.ClientAuthSigner
 	Clock              func() time.Time
+	// KeyShareMLKEM768 optionally overrides the 1184-byte ML-KEM-768 encapsulation key.
+	KeyShareMLKEM768 []byte
+	ServerRouterHash [32]byte
+	ShortID          [veil.ShortIDSize]byte
+	NetworkID        uint8
 	// UseNonZeroSCID emits an 8-byte client SCID instead of Chrome's 0-byte SCID.
 	// Used only when multiple VQUIC routes share one local UDP port to the same remote endpoint.
 	UseNonZeroSCID bool
@@ -42,9 +48,7 @@ type ClientConfig struct {
 	DeterministicChrome bool
 	// DisableHybridPQ suppresses AuthFlagHybridMLKEM768 so the server negotiates X25519 (compatibility testing).
 	DisableHybridPQ bool
-	// KeyShareMLKEM768 optionally overrides the 1184-byte ML-KEM-768 encapsulation key.
-	KeyShareMLKEM768 []byte
-	// RequestObservedAddr sets veil.AuthFlagVQUICNAT so v0.13+ servers include
+	// RequestObservedAddr sets veil.AuthFlagVQUICNAT so servers include
 	// FrameObservedAddr in their encrypted 1-RTT handshake reply.
 	RequestObservedAddr bool
 	// OfferPeerTestHelper sets veil.AuthFlagVQUICPeerTestHelper advertising that
@@ -61,6 +65,7 @@ type ServerConfig struct {
 	LocalRouterInfo []byte
 	Replay          *veil.ReplayRing
 	Clock           func() time.Time
+	LocalRouterHash [32]byte
 	ShortID         [veil.ShortIDSize]byte
 	NetworkID       uint8
 	ForceServerPQ   bool
@@ -80,6 +85,7 @@ type ClientHandshakeState struct {
 	eph                 *ecdh.PrivateKey
 	mlkemDK             *mlkem.DecapsulationKey768
 	serverInit          *PacketCipher
+	signClientAuth      veil.ClientAuthSigner
 	localRouterInfo     []byte
 	clientHello         []byte
 	candidateInitials   []vquicCandidateInitial
@@ -87,7 +93,10 @@ type ClientHandshakeState struct {
 	dcid                [ConnIDLen]byte
 	scid                [ConnIDLen]byte
 	authKey             [32]byte
+	serverStaticPub     [32]byte
+	serverRouterHash    [32]byte
 	negotiatedGroup     uint16
+	networkID           uint8
 	scidLen             uint8
 	offerHybridPQ       bool
 	completed           bool
@@ -138,7 +147,11 @@ type ServerHandshakeState struct {
 	ServerSCID                   [ConnIDLen]byte
 	clientHSSecret               [32]byte
 	serverFinHash                [32]byte
+	exporterMaster               [32]byte
+	serverStaticPub              [32]byte
+	localRouterHash              [32]byte
 	NegotiatedGroup              uint16
+	networkID                    uint8
 	ClientSCIDLen                uint8
 	ClientSupportsNATControl     bool
 	ClientSupportsPeerTestHelper bool
@@ -150,12 +163,17 @@ func (c *ClientHandshakeState) Wipe() {
 		return
 	}
 	clear(c.authKey[:])
+	clear(c.serverStaticPub[:])
+	clear(c.serverRouterHash[:])
 	if c.serverInit != nil {
 		c.serverInit.Wipe()
 		c.serverInit = nil
 	}
 	c.eph = nil
 	c.mlkemDK = nil
+	c.signClientAuth = nil
+	clear(c.localRouterInfo)
+	c.localRouterInfo = nil
 	clear(c.clientHello)
 	c.clientHello = nil
 	for i := range c.candidateInitials {
@@ -178,6 +196,9 @@ func (s *ServerHandshakeState) Wipe() {
 	}
 	clear(s.clientHSSecret[:])
 	clear(s.serverFinHash[:])
+	clear(s.exporterMaster[:])
+	clear(s.serverStaticPub[:])
+	clear(s.localRouterHash[:])
 	if s.ClientHS != nil {
 		s.ClientHS.Wipe()
 		s.ClientHS = nil
@@ -291,7 +312,9 @@ func appendTPBytes(dst []byte, id uint64, val []byte) []byte {
 // 0-byte SCID by default) hiding the 32-byte REALITY-inspired auth token in
 // ClientHello.random while keeping legacy_session_id empty per RFC 9001 Section 8.4.
 func BuildClientInitial(cfg ClientConfig) (*ClientHandshakeState, [][]byte, error) {
-	if len(cfg.ServerStaticPublic) != 32 || len(cfg.LocalRouterInfo) == 0 {
+	if len(cfg.ServerStaticPublic) != 32 ||
+		len(cfg.LocalRouterInfo) == 0 || len(cfg.LocalRouterInfo) > maxHandshakeRouterInfoBytes ||
+		cfg.SignClientAuth == nil || cfg.ServerRouterHash == ([32]byte{}) {
 		return nil, nil, ErrHandshake
 	}
 	serverStatic, err := ecdh.X25519().NewPublicKey(cfg.ServerStaticPublic)
@@ -389,17 +412,23 @@ func BuildClientInitial(cfg ClientConfig) (*ClientHandshakeState, [][]byte, erro
 		return nil, nil, err
 	}
 
+	var serverStaticPub [32]byte
+	copy(serverStaticPub[:], cfg.ServerStaticPublic)
 	state := &ClientHandshakeState{
-		dcid:            dcid,
-		scid:            scid,
-		scidLen:         scidLen,
-		eph:             clientEph,
-		mlkemDK:         mlkemDK,
-		offerHybridPQ:   offerHybridPQ,
-		authKey:         authKey,
-		localRouterInfo: append([]byte(nil), cfg.LocalRouterInfo...),
-		clientHello:     chMsg,
-		serverInit:      serverInit,
+		dcid:             dcid,
+		scid:             scid,
+		scidLen:          scidLen,
+		eph:              clientEph,
+		mlkemDK:          mlkemDK,
+		offerHybridPQ:    offerHybridPQ,
+		authKey:          authKey,
+		signClientAuth:   cfg.SignClientAuth,
+		serverStaticPub:  serverStaticPub,
+		serverRouterHash: cfg.ServerRouterHash,
+		networkID:        cfg.NetworkID,
+		localRouterInfo:  append([]byte(nil), cfg.LocalRouterInfo...),
+		clientHello:      chMsg,
+		serverInit:       serverInit,
 	}
 	return state, datagrams, nil
 }
@@ -460,7 +489,9 @@ func AcceptClientInitial(datagram []byte, cfg ServerConfig) (state *ServerHandsh
 // AcceptClientInitialPackets reassembles and authenticates a 1-packet (legacy)
 // or multi-packet (Chrome 158 2x 1250B) QUIC v1 Initial flight.
 func AcceptClientInitialPackets(datagrams [][]byte, cfg ServerConfig) (state *ServerHandshakeState, serverFlight [][]byte, parsedSNI string, err error) {
-	if len(cfg.StaticPrivate) != 32 || len(cfg.LocalRouterInfo) == 0 {
+	if len(cfg.StaticPrivate) != 32 ||
+		len(cfg.LocalRouterInfo) == 0 || len(cfg.LocalRouterInfo) > maxHandshakeRouterInfoBytes ||
+		cfg.LocalRouterHash == ([32]byte{}) {
 		return nil, nil, "", ErrHandshake
 	}
 	if len(datagrams) == 0 {
@@ -490,7 +521,9 @@ func AcceptClientInitialPackets(datagrams [][]byte, cfg ServerConfig) (state *Se
 // datagram for X25519 / legacy peers or 2 MTU-safe datagrams [Initial, Handshake]
 // for X25519MLKEM768.
 func AcceptClientInitialClientHello(dcid, scid, chMsg []byte, parsedCH veil.ParsedClientHello, cfg ServerConfig) (state *ServerHandshakeState, serverFlight [][]byte, parsedSNI string, err error) {
-	if len(cfg.StaticPrivate) != 32 || len(cfg.LocalRouterInfo) == 0 {
+	if len(cfg.StaticPrivate) != 32 ||
+		len(cfg.LocalRouterInfo) == 0 || len(cfg.LocalRouterInfo) > maxHandshakeRouterInfoBytes ||
+		cfg.LocalRouterHash == ([32]byte{}) {
 		return nil, nil, "", ErrHandshake
 	}
 	validCIDs := len(dcid) == ConnIDLen && (len(scid) == 0 || len(scid) == ConnIDLen)
@@ -536,7 +569,9 @@ func AcceptClientInitialClientHello(dcid, scid, chMsg []byte, parsedCH veil.Pars
 	defer clientInit.Wipe()
 	defer serverInit.Wipe()
 
-	return buildServerFlight(dcid, scid, chMsg, parsedCH, claims, policy, cfg.ForceServerPQ, authKey, serverInit, cfg.LocalRouterInfo, now)
+	var serverStaticPub [32]byte
+	copy(serverStaticPub[:], serverStatic.PublicKey().Bytes())
+	return buildServerFlight(dcid, scid, chMsg, parsedCH, claims, policy, cfg.ForceServerPQ, authKey, serverInit, cfg.LocalRouterInfo, serverStaticPub, cfg.LocalRouterHash, cfg.NetworkID, now)
 }
 
 func buildBoundServerCertAndVerify(parsedCH veil.ParsedClientHello, authKey [32]byte, transcript hash.Hash, now time.Time) (certMsg, cvMsg []byte, err error) {
@@ -584,6 +619,9 @@ func buildServerFlight(
 	authKey [32]byte,
 	serverInit *PacketCipher,
 	localRI []byte,
+	serverStaticPub [32]byte,
+	localRouterHash [32]byte,
+	networkID uint8,
 	now time.Time,
 ) (*ServerHandshakeState, [][]byte, string, error) {
 	cipherSuite := selectVQUICCipherSuite(parsedCH)
@@ -700,13 +738,14 @@ func buildServerFlight(
 	var serverFinHash [32]byte
 	copy(serverFinHash[:], transcript.Sum(nil))
 
-	clientApp, serverApp, err := veil.DeriveAppSecrets(hsSecret, serverFinHash)
+	clientApp, serverApp, exporterMaster, err := veil.DeriveAppSecretsWithExporter(hsSecret, serverFinHash)
 	if err != nil {
 		clientHSCipher.Wipe()
 		return nil, nil, parsedCH.SNI, err
 	}
 	defer clear(clientApp[:])
 	defer clear(serverApp[:])
+	defer clear(exporterMaster[:])
 
 	client1RTT, err := NewPacketCipher(cipherSuite, clientApp, false)
 	if err != nil {
@@ -767,6 +806,10 @@ func buildServerFlight(
 		Server1RTT:                   server1RTT,
 		clientHSSecret:               clientHS,
 		serverFinHash:                serverFinHash,
+		exporterMaster:               exporterMaster,
+		serverStaticPub:              serverStaticPub,
+		localRouterHash:              localRouterHash,
+		networkID:                    networkID,
 		localRouterInfo:              append([]byte(nil), localRI...),
 		NegotiatedGroup:              negotiatedGroup,
 		ClientSupportsNATControl:     claims.Flags&veil.AuthFlagVQUICNAT != 0,
@@ -1083,12 +1126,39 @@ func (c *ClientHandshakeState) tryCompletePair(cand vquicCandidateInitial, hsDat
 
 	var serverFinHash [32]byte
 	copy(serverFinHash[:], transcript.Sum(nil))
-	clientApp, serverApp, err := veil.DeriveAppSecrets(hsSecret, serverFinHash)
+	clientApp, serverApp, exporterMaster, err := veil.DeriveAppSecretsWithExporter(hsSecret, serverFinHash)
 	if err != nil {
 		return false, nil, nil, nil, err
 	}
 	defer clear(clientApp[:])
 	defer clear(serverApp[:])
+	defer clear(exporterMaster[:])
+
+	if c.signClientAuth == nil {
+		return false, nil, nil, nil, veil.ErrClientAuth
+	}
+	authParams := veil.ClientAuthParams{
+		ExporterMaster:         exporterMaster,
+		ServerStaticPublic:     c.serverStaticPub,
+		ServerRouterHash:       c.serverRouterHash,
+		ClientRouterInfoSHA256: sha256.Sum256(c.localRouterInfo),
+		Transport:              veil.TransportVQUIC,
+		NetworkID:              c.networkID,
+	}
+	defer authParams.Wipe()
+	preimage, err := veil.BuildClientAuthPreimageFromParams(&authParams)
+	if err != nil {
+		return false, nil, nil, nil, err
+	}
+	defer clear(preimage[:])
+	clientSig, err := c.signClientAuth(preimage[:])
+	if err != nil {
+		return false, nil, nil, nil, err
+	}
+	defer clear(clientSig)
+	if len(clientSig) == 0 || len(clientSig) > veil.ClientAuthMaxSignatureBytes {
+		return false, nil, nil, nil, veil.ErrClientAuth
+	}
 
 	client1RTT, err = NewPacketCipher(cand.parsedSH.CipherSuite, clientApp, false)
 	if err != nil {
@@ -1112,18 +1182,34 @@ func (c *ClientHandshakeState) tryCompletePair(cand vquicCandidateInitial, hsDat
 		server1RTT.Wipe()
 		return false, nil, nil, nil, err
 	}
-	riPkt, err := BuildShortHeaderPacket(cand.peerDCID, 0, false, AppendRouterInfoFrame(nil, c.localRouterInfo), client1RTT)
+	riAuthPayload := AppendRouterInfoFrame(make([]byte, 0, 3+len(c.localRouterInfo)+3+len(clientSig)), c.localRouterInfo)
+	riAuthPayload = AppendClientAuthFrame(riAuthPayload, clientSig)
+	defer clear(riAuthPayload)
+	riPkt, err := BuildShortHeaderPacket(cand.peerDCID, 0, false, riAuthPayload, client1RTT)
 	if err != nil {
 		client1RTT.Wipe()
 		server1RTT.Wipe()
 		return false, nil, nil, nil, err
 	}
+	if len(finPkt)+len(riPkt) > maxClientFinishedDatagramBytes {
+		client1RTT.Wipe()
+		server1RTT.Wipe()
+		return false, nil, nil, nil, ErrHandshake
+	}
 	out := make([]byte, 0, len(finPkt)+len(riPkt))
 	out = append(out, finPkt...)
 	out = append(out, riPkt...)
 
-	// Handshake authenticated: immediately drop ML-KEM decapsulation key and candidate buffers.
+	// Handshake authenticated: immediately wipe ephemeral secrets, signing
+	// callback, and candidate buffers.
+	clear(c.authKey[:])
+	clear(c.serverStaticPub[:])
+	clear(c.serverRouterHash[:])
+	clear(c.localRouterInfo)
+	c.localRouterInfo = nil
+	c.eph = nil
 	c.mlkemDK = nil
+	c.signClientAuth = nil
 	c.negotiatedGroup = cand.parsedSH.KeyShareGroup
 	c.completed = true
 	for i := range c.candidateInitials {
@@ -1140,17 +1226,20 @@ func (c *ClientHandshakeState) tryCompletePair(cand vquicCandidateInitial, hsDat
 	return true, out, client1RTT, server1RTT, nil
 }
 
-// ProcessClientFinished verifies the client's Handshake(Finished) + 1-RTT(RouterInfo)
-// datagram and produces the server's 1-RTT(RouterInfo + ACK) response packet.
-func (s *ServerHandshakeState) ProcessClientFinished(datagram []byte) (server1RTTReply, clientRouterInfo []byte, err error) {
-	return s.ProcessClientFinishedWithRemote(datagram, netip.AddrPort{}, false)
+// ProcessClientFinished verifies the client's Handshake(Finished) +
+// 1-RTT(RouterInfo + ClientAuth) datagram and produces the server's
+// 1-RTT(RouterInfo + ACK) response packet.
+func (s *ServerHandshakeState) ProcessClientFinished(datagram []byte, verifyClientAuth veil.ClientAuthVerifier) (server1RTTReply, clientRouterInfo []byte, err error) {
+	return s.ProcessClientFinishedWithRemote(datagram, netip.AddrPort{}, false, verifyClientAuth)
 }
 
 // ProcessClientFinishedWithRemote verifies the client's Handshake(Finished) +
-// 1-RTT(RouterInfo) datagram and produces the server's 1-RTT reply. When the
-// client negotiated veil.AuthFlagVQUICNAT and observedRemote is valid, the reply
-// includes FrameObservedAddr (unless doing so would exceed the wire MTU budget).
-func (s *ServerHandshakeState) ProcessClientFinishedWithRemote(datagram []byte, observedRemote netip.AddrPort, peerTestHelper bool) (server1RTTReply, clientRouterInfo []byte, err error) {
+// 1-RTT(RouterInfo + ClientAuth) datagram and produces the server's 1-RTT reply.
+// Failures prior to ClientFinished HMAC verification return ErrHandshake so the
+// caller can preserve pending state against off-path spoofed packets; all
+// post-ClientFinished framing, bounds, or Proof-of-Possession failures wipe
+// exporterMaster and return veil.ErrClientAuth so the caller destroys pending.
+func (s *ServerHandshakeState) ProcessClientFinishedWithRemote(datagram []byte, observedRemote netip.AddrPort, peerTestHelper bool, verifyClientAuth veil.ClientAuthVerifier) (server1RTTReply, clientRouterInfo []byte, err error) {
 	if s == nil || s.ClientHS == nil || s.Client1RTT == nil || s.Server1RTT == nil {
 		return nil, nil, ErrHandshake
 	}
@@ -1169,21 +1258,59 @@ func (s *ServerHandshakeState) ProcessClientFinishedWithRemote(datagram []byte, 
 	}
 	wantFin, err := veil.ComputeFinished(s.clientHSSecret, s.serverFinHash)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, ErrHandshake
 	}
 	gotFin, err := veil.ParseFinished(finCrypto)
 	if err != nil || subtle.ConstantTimeCompare(gotFin[:], wantFin[:]) != 1 {
 		return nil, nil, ErrHandshake
 	}
 
-	_, pn, _, appPlain, err := OpenShortHeaderPacket(datagram[consumed:], s.Client1RTT, func(bool) *PacketCipher { return s.Client1RTT }, 0)
-	if err != nil {
-		return nil, nil, err
+	// Step 2: ClientFinished HMAC succeeded (sender holds clientHS). Any
+	// subsequent failure wipes exporterMaster and fails closed with ErrClientAuth.
+	defer clear(s.exporterMaster[:])
+	if consumed >= len(datagram) || verifyClientAuth == nil {
+		return nil, nil, veil.ErrClientAuth
 	}
+	shortDCID, pn, _, appPlain, err := OpenShortHeaderPacket(datagram[consumed:], s.Client1RTT, func(bool) *PacketCipher { return s.Client1RTT }, 0)
+	if err != nil || shortDCID != s.ServerSCID || pn != 0 {
+		return nil, nil, veil.ErrClientAuth
+	}
+	defer clear(appPlain)
+
 	frames, err := ParseFrames(appPlain)
-	if err != nil || len(frames.RouterInfos) == 0 {
-		return nil, nil, ErrHandshake
+	if err != nil {
+		return nil, nil, veil.ErrClientAuth
 	}
+	unexpectedFrames := frames.HasPing || frames.HasACK || frames.HasObservedAddr ||
+		frames.HasPeerTest || frames.HasClose ||
+		len(frames.I2NPSingles) > 0 || len(frames.I2NPChunks) > 0
+	if unexpectedFrames || len(frames.RouterInfos) != 1 ||
+		len(frames.RouterInfos[0]) == 0 || len(frames.RouterInfos[0]) > maxHandshakeRouterInfoBytes ||
+		len(frames.ClientAuthSig) == 0 {
+		return nil, nil, veil.ErrClientAuth
+	}
+	clientRI := frames.RouterInfos[0]
+	clientSig := frames.ClientAuthSig
+	defer clear(clientSig)
+
+	authParams := veil.ClientAuthParams{
+		ExporterMaster:         s.exporterMaster,
+		ServerStaticPublic:     s.serverStaticPub,
+		ServerRouterHash:       s.localRouterHash,
+		ClientRouterInfoSHA256: sha256.Sum256(clientRI),
+		Transport:              veil.TransportVQUIC,
+		NetworkID:              s.networkID,
+	}
+	defer authParams.Wipe()
+	preimage, err := veil.BuildClientAuthPreimageFromParams(&authParams)
+	if err != nil {
+		return nil, nil, veil.ErrClientAuth
+	}
+	defer clear(preimage[:])
+	if err = verifyClientAuth(clientRI, preimage[:], clientSig); err != nil {
+		return nil, nil, veil.ErrClientAuth
+	}
+
 	replyPayload := AppendACKSingle(nil, pn, 0)
 	replyPayload = AppendRouterInfoFrame(replyPayload, s.localRouterInfo)
 	if s.ClientSupportsNATControl && ValidObservedAddr(observedRemote) {
@@ -1200,7 +1327,7 @@ func (s *ServerHandshakeState) ProcessClientFinishedWithRemote(datagram []byte, 
 	if err != nil {
 		return nil, nil, err
 	}
-	return replyPkt, frames.RouterInfos[0], nil
+	return replyPkt, clientRI, nil
 }
 
 func selectVQUICCipherSuite(ch veil.ParsedClientHello) uint16 {

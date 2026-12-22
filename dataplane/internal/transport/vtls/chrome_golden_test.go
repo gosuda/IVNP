@@ -68,26 +68,31 @@ func TestGoldenChrome158VTLSWireHandshakeAndRecordShape(t *testing.T) {
 		ri   []byte
 		err  error
 	}
+	serverHash, signAuth, verifyAuth := testVTLSClientAuthPair(t)
 	srvCh := make(chan serverRes, 1)
 	go func() {
 		s, ri, srvErr := ServerHandshake(ctx, serverTap, ServerConfig{
-			StaticPrivate:   serverStatic.Bytes(),
-			NetworkID:       105,
-			ShortID:         shortID,
-			AllowedSNIs:     []string{"fonts.gstatic.com"},
-			LocalRouterInfo: serverRI,
-			Replay:          veil.NewReplayRing(),
-			Clock:           clock,
+			StaticPrivate:    serverStatic.Bytes(),
+			NetworkID:        105,
+			ShortID:          shortID,
+			AllowedSNIs:      []string{"fonts.gstatic.com"},
+			LocalRouterInfo:  serverRI,
+			LocalRouterHash:  serverHash,
+			VerifyClientAuth: verifyAuth,
+			Replay:           veil.NewReplayRing(),
+			Clock:            clock,
 		})
 		srvCh <- serverRes{sess: s, ri: ri, err: srvErr}
 	}()
 
 	cliSess, gotServerRI, cliErr := ClientHandshake(ctx, clientTap, ClientConfig{
 		ServerStaticPublic: serverStatic.PublicKey().Bytes(),
+		ServerRouterHash:   serverHash,
 		NetworkID:          105,
 		ShortID:            shortID,
 		SNI:                "fonts.gstatic.com",
 		LocalRouterInfo:    clientRI,
+		SignClientAuth:     signAuth,
 		Clock:              clock,
 	})
 	if cliErr != nil {
@@ -227,16 +232,19 @@ func TestGoldenVTLSLegacyV0105Ed25519ClientCompat(t *testing.T) {
 	defer clientConn.Close()
 	defer serverConn.Close()
 
+	serverHash, signAuth, verifyAuth := testVTLSClientAuthPair(t)
 	srvErrCh := make(chan error, 1)
 	go func() {
 		s, _, sErr := ServerHandshake(t.Context(), serverConn, ServerConfig{
-			StaticPrivate:   serverStatic.Bytes(),
-			NetworkID:       105,
-			ShortID:         shortID,
-			AllowedSNIs:     []string{sni},
-			LocalRouterInfo: bytes.Repeat([]byte("S"), 256),
-			Replay:          veil.NewReplayRing(),
-			Clock:           func() time.Time { return now },
+			StaticPrivate:    serverStatic.Bytes(),
+			NetworkID:        105,
+			ShortID:          shortID,
+			AllowedSNIs:      []string{sni},
+			LocalRouterInfo:  bytes.Repeat([]byte("S"), 256),
+			LocalRouterHash:  serverHash,
+			VerifyClientAuth: verifyAuth,
+			Replay:           veil.NewReplayRing(),
+			Clock:            func() time.Time { return now },
 		})
 		if s != nil {
 			_ = s.Close()
@@ -341,10 +349,10 @@ func TestGoldenVTLSLegacyV0105Ed25519ClientCompat(t *testing.T) {
 		}
 	}
 
-	// Send Client Finished + AppData RouterInfo frame to complete legacy handshake cleanly.
+	// Send Client Finished + AppData RouterInfo + ClientAuth frames to complete v2 Ed25519-cert handshake cleanly.
 	var serverFinHash [32]byte
 	copy(serverFinHash[:], transcript.Sum(nil))
-	clientApp, serverApp, err := veil.DeriveAppSecrets(hsSecret, serverFinHash)
+	clientApp, serverApp, exporterMaster, err := veil.DeriveAppSecretsWithExporter(hsSecret, serverFinHash)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -368,11 +376,28 @@ func TestGoldenVTLSLegacyV0105Ed25519ClientCompat(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	var riFrame [frameHeaderLen + 256]byte
-	riFrame[0] = FrameRouterInfo
-	binary.BigEndian.PutUint16(riFrame[1:3], 256)
-	copy(riFrame[3:], bytes.Repeat([]byte("C"), 256))
-	riRec, err := cliAppCipher.SealRecord(nil, veil.TLSRecordApplicationData, riFrame[:], 0)
+	clientRI := bytes.Repeat([]byte("C"), 256)
+	var srvStaticPub [32]byte
+	copy(srvStaticPub[:], serverStatic.PublicKey().Bytes())
+	authParams := veil.ClientAuthParams{
+		ExporterMaster:         exporterMaster,
+		ServerStaticPublic:     srvStaticPub,
+		ServerRouterHash:       serverHash,
+		ClientRouterInfoSHA256: sha256.Sum256(clientRI),
+		Transport:              veil.TransportVTLS,
+		NetworkID:              105,
+	}
+	preimage, err := veil.BuildClientAuthPreimageFromParams(&authParams)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sig, err := signAuth(preimage[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	appPlain := appendFramedPayload(nil, FrameRouterInfo, clientRI)
+	appPlain = appendFramedPayload(appPlain, FrameClientAuth, sig)
+	riRec, err := cliAppCipher.SealRecord(nil, veil.TLSRecordApplicationData, appPlain, 0)
 	if err != nil {
 		t.Fatal(err)
 	}

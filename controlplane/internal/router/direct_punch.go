@@ -1288,7 +1288,7 @@ func routerInfoAdvertisesVQUICAddr(info foundation.NetworkDatabaseRouterInfo, ta
 }
 
 func parsePublishedVQUICAddrPort(mapping foundation.Mapping) (netip.AddrPort, bool) {
-	var host, port string
+	var host, port, pk, version string
 	it := mapping.Iterator()
 	for {
 		k, v, ok, err := it.Next()
@@ -1300,9 +1300,16 @@ func parsePublishedVQUICAddrPort(mapping foundation.Mapping) (netip.AddrPort, bo
 			host = string(v)
 		case "port":
 			port = string(v)
+		case "pk":
+			pk = string(v)
+		case "v":
+			version = string(v)
 		}
 	}
-	if host == "" || port == "" {
+	if host == "" || port == "" || pk == "" || !veilVersionHasV2(version) {
+		return netip.AddrPort{}, false
+	}
+	if decoded, err := foundation.DecodeI2PBase64([]byte(pk)); err != nil || len(decoded) != 32 {
 		return netip.AddrPort{}, false
 	}
 	ip, ipErr := netip.ParseAddr(host)
@@ -1311,6 +1318,23 @@ func parsePublishedVQUICAddrPort(mapping foundation.Mapping) (netip.AddrPort, bo
 		return netip.AddrPort{}, false
 	}
 	return netip.AddrPortFrom(ip.Unmap(), uint16(portNum)), true
+}
+
+func veilVersionHasV2(version string) bool {
+	raw := []byte(version)
+	for len(raw) > 0 {
+		token := raw
+		if comma := bytes.IndexByte(raw, ','); comma >= 0 {
+			token = raw[:comma]
+			raw = raw[comma+1:]
+		} else {
+			raw = nil
+		}
+		if bytes.Equal(bytes.TrimSpace(token), []byte("2")) {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *DirectPunchCoordinator) verifyPeerRouterInfo(raw []byte, expectedGateway foundation.Hash) (foundation.NetworkDatabaseRouterInfo, bool) {

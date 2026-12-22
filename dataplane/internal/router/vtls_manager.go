@@ -56,6 +56,7 @@ type VTLSManagerConfig struct {
 	FallbackAddr               string
 	FallbackDial               func(context.Context, string) (net.Conn, error)
 	SNIPicker                  *veil.SNIPicker
+	SignControl                func([]byte) ([]byte, error)
 	PanicReporter              ingress.Reporter
 	Metrics                    *observability.Registry
 	Logger                     *slog.Logger
@@ -121,6 +122,7 @@ type VTLSManager struct {
 	// +checklocks:mu
 	dialing              map[foundation.Hash]*vtlsDialAttempt
 	replay               *veil.ReplayRing
+	signControl          func([]byte) ([]byte, error)
 	reporter             ingress.Reporter
 	metrics              *observability.Registry
 	logger               *slog.Logger
@@ -214,6 +216,7 @@ func NewVTLSManager(config VTLSManagerConfig) (*VTLSManager, error) {
 		drainingSessions:   make(map[*dataplanevtls.Session]struct{}),
 		dialing:            make(map[foundation.Hash]*vtlsDialAttempt),
 		replay:             veil.NewReplayRing(),
+		signControl:        config.SignControl,
 		reporter:           config.PanicReporter,
 		metrics:            config.Metrics,
 		logger:             config.Logger,
@@ -269,7 +272,7 @@ func (m *VTLSManager) Start(parent context.Context, bindings TransportBindings) 
 	if bindings.LocalInfo == nil || bindings.HandleI2NP == nil || bindings.Clock == nil {
 		return ErrVTLSManagerConfig
 	}
-	if _, err := m.localRouterInfoBytes(bindings.LocalInfo); err != nil {
+	if _, _, _, err := snapshotLocalVeilInfo(bindings.LocalInfo, m.signControl, m.networkID, ErrVTLSManagerConfig); err != nil {
 		return err
 	}
 	staticPublic, err := ecdhPublic(m.staticPrivate[:])
@@ -715,17 +718,29 @@ func (m *VTLSManager) acceptOne(conn net.Conn) {
 	hsCtx, cancel := context.WithTimeout(parentCtx, m.timeout)
 	defer cancel()
 
-	session, peerInfoBytes, err := dataplanevtls.ServerHandshake(hsCtx, conn, dataplanevtls.ServerConfig{
-		StaticPrivate:   m.staticPrivate[:],
-		NetworkID:       m.networkID,
-		ShortID:         m.shortID,
-		SNIPolicy:       m.sniPolicy,
-		FallbackDial:    m.fallbackDial,
-		FallbackLimiter: m.fallbackLimiter,
-		WrapEstablished: m.establishedConn,
-		LocalRouterInfo: localRI,
-		Replay:          m.replay,
-		Clock:           bindings.Clock.Now,
+	var verifiedPeer foundation.NetworkDatabaseRouterInfo
+	verifyClientAuth := func(riBytes, preimage, sig []byte) error {
+		peerInfo, verifyErr := verifyVeilClientAuth(riBytes, preimage, sig, localHash, m.networkID)
+		if verifyErr != nil {
+			return verifyErr
+		}
+		verifiedPeer = peerInfo
+		return nil
+	}
+
+	session, _, err := dataplanevtls.ServerHandshake(hsCtx, conn, dataplanevtls.ServerConfig{
+		StaticPrivate:    m.staticPrivate[:],
+		NetworkID:        m.networkID,
+		ShortID:          m.shortID,
+		SNIPolicy:        m.sniPolicy,
+		FallbackDial:     m.fallbackDial,
+		FallbackLimiter:  m.fallbackLimiter,
+		WrapEstablished:  m.establishedConn,
+		LocalRouterInfo:  localRI,
+		LocalRouterHash:  localHash,
+		VerifyClientAuth: verifyClientAuth,
+		Replay:           m.replay,
+		Clock:            bindings.Clock.Now,
 	})
 	if err != nil {
 		if errors.Is(err, dataplanevtls.ErrFallbackSplice) {
@@ -734,21 +749,21 @@ func (m *VTLSManager) acceptOne(conn net.Conn) {
 			}
 			return
 		}
+		if errors.Is(err, veil.ErrClientAuth) {
+			if m.metrics != nil {
+				m.metrics.IncTransportHandshakeFailures()
+			}
+			if m.logger != nil {
+				m.logger.Warn("vtls inbound client proof-of-possession failed", "remote", peerAddress, "error", err)
+			}
+			return
+		}
 		if m.logger != nil {
 			m.logger.Debug("vtls inbound handshake rejected", "remote", peerAddress, "error", err)
 		}
 		return
 	}
-	peerInfo, err := foundation.NetworkDatabaseParseRouterInfo(peerInfoBytes)
-	if err != nil {
-		_ = session.Close()
-		return
-	}
-	valid, err := peerInfo.Verify()
-	if err != nil || !valid || peerInfo.Hash() == localHash {
-		_ = session.Close()
-		return
-	}
+	peerInfo := verifiedPeer
 	nowMillis := uint64(bindings.Clock.Now().UnixMilli())
 	if !m.admitInboundPeer(peerInfo, nowMillis, peerAddress) {
 		_ = session.Close()
@@ -799,7 +814,7 @@ func (m *VTLSManager) openOutbound(ctx context.Context, peer foundation.Hash) er
 			return wrapTransportError(ErrVTLSPeer, admitErr)
 		}
 	}
-	localRI, err := m.localRouterInfoBytes(bindings.LocalInfo)
+	localRI, _, clientSigner, err := snapshotLocalVeilInfo(bindings.LocalInfo, m.signControl, m.networkID, ErrVTLSManagerConfig)
 	if err != nil {
 		return err
 	}
@@ -836,11 +851,13 @@ func (m *VTLSManager) openOutbound(ctx context.Context, peer foundation.Hash) er
 	closeConn = wrapped
 	session, serverRIBytes, err := dataplanevtls.ClientHandshake(ctx, wrapped, dataplanevtls.ClientConfig{
 		ServerStaticPublic: remote.static[:],
+		ServerRouterHash:   peer,
 		NetworkID:          m.networkID,
 		ShortID:            remote.shortID,
 		SNI:                picked.Host,
 		ALPN:               picked.ALPN,
 		LocalRouterInfo:    localRI,
+		SignClientAuth:     clientSigner,
 		Clock:              bindings.Clock.Now,
 	})
 	if err != nil {
@@ -1644,29 +1661,20 @@ func hasVTLSLocalAddress(info foundation.NetworkDatabaseRouterInfo, static []byt
 	return hasVeilLocalAddress(info, []byte("VTLS"), static)
 }
 
-func supportsVeilVersion(version string) bool {
-	for part := range strings.SplitSeq(version, ",") {
-		if strings.TrimSpace(part) == "1" {
-			return true
-		}
-	}
-	return false
-}
-
-// PeerCapable reports whether info advertises a valid, non-expired VTLS v1
+// PeerCapable reports whether info advertises a valid, non-expired VTLS v2
 // address allowed by this manager's network policy.
 func (m *VTLSManager) PeerCapable(info foundation.NetworkDatabaseRouterInfo, nowMillis uint64) bool {
 	return VTLSPeerCapableWithPolicy(info, nowMillis, m != nil && m.allowPublicNetwork)
 }
 
-// VTLSPeerCapable reports whether info advertises a valid, non-expired VTLS v1
+// VTLSPeerCapable reports whether info advertises a valid, non-expired VTLS v2
 // address on a non-public network (netId != 2).
 func VTLSPeerCapable(info foundation.NetworkDatabaseRouterInfo, nowMillis uint64) bool {
 	return VTLSPeerCapableWithPolicy(info, nowMillis, false)
 }
 
 // VTLSPeerCapableWithPolicy reports whether info advertises a valid,
-// non-expired VTLS v1 address, optionally permitting netId == 2 when
+// non-expired VTLS v2 address, optionally permitting netId == 2 when
 // allowPublic is true.
 func VTLSPeerCapableWithPolicy(info foundation.NetworkDatabaseRouterInfo, nowMillis uint64, allowPublic bool) bool {
 	if !allowPublic && routerInfoMatchesNetwork(info, vtlsPublicNetworkID) {

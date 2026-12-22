@@ -80,13 +80,17 @@ func TestVQUICObservedAddrHandshakeNegotiationAndCompat(t *testing.T) {
 	serverRI := []byte("server-router-info-fixture")
 	clientRemote := netip.MustParseAddrPort("198.51.100.77:54321")
 
+	serverHash, signAuth, verifyAuth := testVQUICClientAuthPair(t)
+
 	runHandshake := func(reqObs, offerHelper, serverEmitsHelper bool, passRemote netip.AddrPort) (gotObs bool, obsAddr netip.AddrPort, obsFlags uint8, srvSawNAT, srvSawHelper bool) {
 		t.Helper()
 		clientHS, initDatagrams, err := BuildClientInitial(ClientConfig{
 			ServerStaticPublic:  serverPriv.PublicKey().Bytes(),
+			ServerRouterHash:    serverHash,
 			NetworkID:           105,
 			SNI:                 "fonts.gstatic.com",
 			LocalRouterInfo:     clientRI,
+			SignClientAuth:      signAuth,
 			Clock:               clock,
 			RequestObservedAddr: reqObs,
 			OfferPeerTestHelper: offerHelper,
@@ -100,6 +104,7 @@ func TestVQUICObservedAddrHandshakeNegotiationAndCompat(t *testing.T) {
 			StaticPrivate:   serverPriv.Bytes(),
 			NetworkID:       105,
 			LocalRouterInfo: serverRI,
+			LocalRouterHash: serverHash,
 			Clock:           clock,
 			Replay:          veil.NewReplayRing(),
 		})
@@ -129,7 +134,7 @@ func TestVQUICObservedAddrHandshakeNegotiationAndCompat(t *testing.T) {
 		defer serverHS.Client1RTT.Wipe()
 		defer serverHS.Server1RTT.Wipe()
 
-		replyPkt, _, err := serverHS.ProcessClientFinishedWithRemote(clientFin, passRemote, serverEmitsHelper)
+		replyPkt, _, err := serverHS.ProcessClientFinishedWithRemote(clientFin, passRemote, serverEmitsHelper, verifyAuth)
 		if err != nil {
 			t.Fatalf("ProcessClientFinishedWithRemote: %v", err)
 		}

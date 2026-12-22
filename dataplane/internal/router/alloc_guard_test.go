@@ -367,23 +367,31 @@ func TestRouterHotPathZeroAllocGuard(t *testing.T) {
 			_ = serverConn.Close()
 		})
 
+		srvHash := [32]byte{0x42}
+		testSig := make([]byte, 64)
+		testSign := func([]byte) ([]byte, error) { return append([]byte(nil), testSig...), nil }
+		testVerify := func(_, _, _ []byte) error { return nil }
 		srvCh := make(chan *dataplanevtls.Session, 1)
 		srvErr := make(chan error, 1)
 		go func() {
 			sess, _, sErr := dataplanevtls.ServerHandshake(context.Background(), serverConn, dataplanevtls.ServerConfig{
-				StaticPrivate:   serverPriv.Bytes(),
-				ShortID:         shortID,
-				AllowedSNIs:     []string{sni},
-				LocalRouterInfo: []byte("server-ri"),
+				StaticPrivate:    serverPriv.Bytes(),
+				ShortID:          shortID,
+				AllowedSNIs:      []string{sni},
+				LocalRouterInfo:  []byte("server-ri"),
+				LocalRouterHash:  srvHash,
+				VerifyClientAuth: testVerify,
 			})
 			srvErr <- sErr
 			srvCh <- sess
 		}()
 		clientSess, _, err := dataplanevtls.ClientHandshake(context.Background(), clientConn, dataplanevtls.ClientConfig{
 			ServerStaticPublic: serverPriv.PublicKey().Bytes(),
+			ServerRouterHash:   srvHash,
 			ShortID:            shortID,
 			SNI:                sni,
 			LocalRouterInfo:    []byte("client-ri"),
+			SignClientAuth:     testSign,
 		})
 		if err != nil {
 			t.Fatalf("VTLS ClientHandshake: %v", err)

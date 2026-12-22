@@ -248,7 +248,7 @@ func makeSignedVeilRouterInfo(t *testing.T, networkID uint8, vquicHost string, v
 	opts := []MappingOption{
 		{Key: "pk", Value: foundation.EncodeI2PBase64(vquicPriv.PublicKey().Bytes())},
 		{Key: "pq", Value: "1"},
-		{Key: "v", Value: "1"},
+		{Key: "v", Value: "2"},
 	}
 	if vquicHost != "" && vquicPort != 0 {
 		opts = append(opts,
@@ -358,6 +358,69 @@ func TestDirectPunchSSRFFloorAndForgedRouterInfoRejected(t *testing.T) {
 			if _, ok := coord.verifyPeerRouterInfo(otherRI.Bytes(), otherRI.Hash()); !ok {
 				t.Fatal("rejected valid matching RouterInfo")
 			}
+
+			// Verify published VQUIC address parsing enforces Veil v2 and a 32-byte pk.
+			firstAddr := func(ri foundation.NetworkDatabaseRouterInfo) foundation.Mapping {
+				it := ri.Addresses()
+				addr, ok, err := it.Next()
+				if err != nil || !ok {
+					t.Fatalf("missing address in RouterInfo: ok=%v err=%v", ok, err)
+				}
+				return addr.Options
+			}
+			if gotAP, ok := parsePublishedVQUICAddrPort(firstAddr(otherRI)); !ok || gotAP != netip.MustParseAddrPort("11.2.0.1:443") {
+				t.Fatalf("parsePublishedVQUICAddrPort(v=2) = (%v, %v), want (11.2.0.1:443, true)", gotAP, ok)
+			}
+			legacyLocal, err := foundation.GenerateLocalAddress()
+			if err != nil {
+				t.Fatal(err)
+			}
+			legacyInfo, err := NewLocalRouterInfo(LocalRouterInfoConfig{
+				Local:     legacyLocal,
+				NetworkID: 105,
+				Clock:     dataplane.RouterWallClock{},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(legacyInfo.ReleaseSensitive)
+			legacyInfo.SetReachability(ReachabilityReachable)
+			if err := legacyInfo.ReplaceAddresses([]PublishedAddress{{
+				Transport: "VQUIC",
+				Cost:      5,
+				Options: []MappingOption{
+					{Key: "host", Value: "11.2.0.2"},
+					{Key: "port", Value: "443"},
+					{Key: "pk", Value: foundation.EncodeI2PBase64(make([]byte, 32))},
+					{Key: "v", Value: "1"},
+				},
+			}}); err != nil {
+				t.Fatal(err)
+			}
+			if err := legacyInfo.Publish(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if ap, ok := parsePublishedVQUICAddrPort(firstAddr(legacyInfo.Snapshot())); ok {
+				t.Fatalf("parsePublishedVQUICAddrPort accepted legacy v=1 address: %v", ap)
+			}
+			if err := legacyInfo.ReplaceAddresses([]PublishedAddress{{
+				Transport: "VQUIC",
+				Cost:      5,
+				Options: []MappingOption{
+					{Key: "host", Value: "11.2.0.2"},
+					{Key: "port", Value: "443"},
+					{Key: "v", Value: "2"},
+				},
+			}}); err != nil {
+				t.Fatal(err)
+			}
+			if err := legacyInfo.Publish(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if ap, ok := parsePublishedVQUICAddrPort(firstAddr(legacyInfo.Snapshot())); ok {
+				t.Fatalf("parsePublishedVQUICAddrPort accepted v=2 address missing pk: %v", ap)
+			}
+
 			coord.Close()
 			coord.Wait()
 			_ = vquicMgr.Close()

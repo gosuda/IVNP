@@ -40,6 +40,7 @@ func TestVTLSHandshakeChunkedFramesAndKeyUpdate(t *testing.T) {
 
 	clientRI := bytes.Repeat([]byte("A"), 512)
 	serverRI := bytes.Repeat([]byte("B"), 512)
+	serverHash, signAuth, verifyAuth := testVTLSClientAuthPair(t)
 
 	type hsRes struct {
 		sess *Session
@@ -49,24 +50,28 @@ func TestVTLSHandshakeChunkedFramesAndKeyUpdate(t *testing.T) {
 	serverDone := make(chan hsRes, 1)
 	go func() {
 		s, ri, hsErr := ServerHandshake(t.Context(), serverConn, ServerConfig{
-			StaticPrivate:   serverStatic.Bytes(),
-			NetworkID:       77,
-			ShortID:         shortID,
-			AllowedSNIs:     []string{"swcdn.apple.com", "fonts.gstatic.com"},
-			LocalRouterInfo: serverRI,
-			Replay:          veil.NewReplayRing(),
-			Clock:           clock,
+			StaticPrivate:    serverStatic.Bytes(),
+			NetworkID:        77,
+			ShortID:          shortID,
+			AllowedSNIs:      []string{"swcdn.apple.com", "fonts.gstatic.com"},
+			LocalRouterInfo:  serverRI,
+			LocalRouterHash:  serverHash,
+			VerifyClientAuth: verifyAuth,
+			Replay:           veil.NewReplayRing(),
+			Clock:            clock,
 		})
 		serverDone <- hsRes{sess: s, ri: ri, err: hsErr}
 	}()
 
 	clientSess, gotServerRI, err := ClientHandshake(t.Context(), clientConn, ClientConfig{
 		ServerStaticPublic: serverStatic.PublicKey().Bytes(),
+		ServerRouterHash:   serverHash,
 		NetworkID:          77,
 		ShortID:            shortID,
 		SNI:                "swcdn.apple.com",
 		ALPN:               []string{"http/1.1"},
 		LocalRouterInfo:    clientRI,
+		SignClientAuth:     signAuth,
 		Clock:              clock,
 	})
 	if err != nil {
@@ -170,6 +175,7 @@ func TestVTLSActiveProbeReplayAndWrongCredentialsSpliceToFallback(t *testing.T) 
 	now := time.Unix(1_750_000_000, 0).UTC()
 	replay := veil.NewReplayRing()
 
+	serverHash, _, verifyAuth := testVTLSClientAuthPair(t)
 	runProbe := func(t *testing.T, probeRecord []byte) {
 		t.Helper()
 		clientConn, serverConn := net.Pipe()
@@ -179,14 +185,16 @@ func TestVTLSActiveProbeReplayAndWrongCredentialsSpliceToFallback(t *testing.T) 
 		done := make(chan error, 1)
 		go func() {
 			_, _, hsErr := ServerHandshake(t.Context(), serverConn, ServerConfig{
-				StaticPrivate:   serverStatic.Bytes(),
-				NetworkID:       77,
-				ShortID:         shortID,
-				AllowedSNIs:     []string{"swcdn.apple.com"},
-				LocalRouterInfo: []byte("server-ri"),
-				FallbackAddr:    fallbackLn.Addr().String(),
-				Replay:          replay,
-				Clock:           func() time.Time { return now },
+				StaticPrivate:    serverStatic.Bytes(),
+				NetworkID:        77,
+				ShortID:          shortID,
+				AllowedSNIs:      []string{"swcdn.apple.com"},
+				LocalRouterInfo:  []byte("server-ri"),
+				LocalRouterHash:  serverHash,
+				VerifyClientAuth: verifyAuth,
+				FallbackAddr:     fallbackLn.Addr().String(),
+				Replay:           replay,
+				Clock:            func() time.Time { return now },
 			})
 			done <- hsErr
 		}()
@@ -344,6 +352,7 @@ func TestVTLSTwoGearFallbackHardCapAndStrictTargetPinning(t *testing.T) {
 	defer clientConn.Close()
 	defer serverConn.Close()
 
+	serverHash, _, verifyAuth := testVTLSClientAuthPair(t)
 	done := make(chan error, 1)
 	go func() {
 		_, _, hsErr := ServerHandshake(t.Context(), serverConn, ServerConfig{
@@ -359,7 +368,9 @@ func TestVTLSTwoGearFallbackHardCapAndStrictTargetPinning(t *testing.T) {
 				dialedTarget.Store(addr)
 				return (&net.Dialer{}).DialContext(ctx, "tcp4", addr)
 			},
-			LocalRouterInfo: []byte("server-ri"),
+			LocalRouterInfo:  []byte("server-ri"),
+			LocalRouterHash:  serverHash,
+			VerifyClientAuth: verifyAuth,
 		})
 		_ = serverConn.Close()
 		done <- hsErr
@@ -397,7 +408,9 @@ func TestVTLSTwoGearFallbackHardCapAndStrictTargetPinning(t *testing.T) {
 				dialedUnapproved.Store(true)
 				return (&net.Dialer{}).DialContext(ctx, "tcp4", addr)
 			},
-			LocalRouterInfo: []byte("server-ri"),
+			LocalRouterInfo:  []byte("server-ri"),
+			LocalRouterHash:  serverHash,
+			VerifyClientAuth: verifyAuth,
 		})
 		_ = s2.Close()
 		done2 <- hsErr
@@ -458,6 +471,7 @@ func TestVTLSContinuousStreamPackingAndSplitHeaders(t *testing.T) {
 	}
 	defer ln.Close()
 
+	serverHash, signAuth, verifyAuth := testVTLSClientAuthPair(t)
 	srvDone := make(chan *Session, 1)
 	go func() {
 		conn, acceptErr := ln.Accept()
@@ -466,11 +480,13 @@ func TestVTLSContinuousStreamPackingAndSplitHeaders(t *testing.T) {
 			return
 		}
 		s, _, hsErr := ServerHandshake(t.Context(), conn, ServerConfig{
-			StaticPrivate:   serverStatic.Bytes(),
-			NetworkID:       105,
-			AllowedSNIs:     []string{"swcdn.apple.com"},
-			LocalRouterInfo: []byte("srv-ri"),
-			Clock:           clock,
+			StaticPrivate:    serverStatic.Bytes(),
+			NetworkID:        105,
+			AllowedSNIs:      []string{"swcdn.apple.com"},
+			LocalRouterInfo:  []byte("srv-ri"),
+			LocalRouterHash:  serverHash,
+			VerifyClientAuth: verifyAuth,
+			Clock:            clock,
 		})
 		if hsErr != nil {
 			_ = conn.Close()
@@ -486,9 +502,11 @@ func TestVTLSContinuousStreamPackingAndSplitHeaders(t *testing.T) {
 	}
 	cliSess, _, err := ClientHandshake(t.Context(), cliConn, ClientConfig{
 		ServerStaticPublic: serverStatic.PublicKey().Bytes(),
+		ServerRouterHash:   serverHash,
 		NetworkID:          105,
 		SNI:                "swcdn.apple.com",
 		LocalRouterInfo:    []byte("cli-ri"),
+		SignClientAuth:     signAuth,
 		Clock:              clock,
 	})
 	if err != nil {
@@ -1123,6 +1141,7 @@ func TestVTLSX25519MLKEM768CompatMatrixAndCustomSNIPolicy(t *testing.T) {
 	clock := func() time.Time { return now }
 	clientRI := bytes.Repeat([]byte("C"), 256)
 	serverRI := bytes.Repeat([]byte("S"), 256)
+	serverHash, signAuth, verifyAuth := testVTLSClientAuthPair(t)
 
 	cases := []struct {
 		name          string
@@ -1179,23 +1198,27 @@ func TestVTLSX25519MLKEM768CompatMatrixAndCustomSNIPolicy(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			cliCfg := ClientConfig{
 				ServerStaticPublic: serverStatic.PublicKey().Bytes(),
+				ServerRouterHash:   serverHash,
 				NetworkID:          77,
 				ShortID:            shortID,
 				SNI:                tc.sni,
 				LocalRouterInfo:    clientRI,
+				SignClientAuth:     signAuth,
 				DisableHybridPQ:    tc.disableCliPQ,
 				Clock:              clock,
 			}
 			srvCfg := ServerConfig{
-				StaticPrivate:   serverStatic.Bytes(),
-				NetworkID:       77,
-				ShortID:         shortID,
-				AllowedSNIs:     tc.allowedSNIs,
-				FallbackAddr:    tc.fallbackAddr,
-				ForceServerPQ:   tc.forceServerPQ,
-				LocalRouterInfo: serverRI,
-				Replay:          veil.NewReplayRing(),
-				Clock:           clock,
+				StaticPrivate:    serverStatic.Bytes(),
+				NetworkID:        77,
+				ShortID:          shortID,
+				AllowedSNIs:      tc.allowedSNIs,
+				FallbackAddr:     tc.fallbackAddr,
+				ForceServerPQ:    tc.forceServerPQ,
+				LocalRouterInfo:  serverRI,
+				LocalRouterHash:  serverHash,
+				VerifyClientAuth: verifyAuth,
+				Replay:           veil.NewReplayRing(),
+				Clock:            clock,
 			}
 			_, _, cliGroup, srvGroup := runVTLSHandshakePair(t, cliCfg, srvCfg)
 			if cliGroup != tc.wantGroup || srvGroup != tc.wantGroup {
@@ -1204,22 +1227,24 @@ func TestVTLSX25519MLKEM768CompatMatrixAndCustomSNIPolicy(t *testing.T) {
 		})
 	}
 
-	// 4th matrix quadrant: NewC -> LegacyS (server always responds with X25519 ServerHello).
-	t.Run("NewC_to_LegacyS_X25519", func(t *testing.T) {
+	// 4th matrix quadrant: X25519-only v2 server (ignores AuthFlagHybridMLKEM768 and replies with X25519).
+	t.Run("NewC_to_X25519OnlyV2S", func(t *testing.T) {
 		clientConn, serverConn := net.Pipe()
 		defer clientConn.Close()
 		defer serverConn.Close()
 
 		srvErrCh := make(chan error, 1)
 		go func() {
-			srvErrCh <- runLegacyX25519VTLSServer(t.Context(), serverConn, serverStatic, 77, shortID, serverRI, now)
+			srvErrCh <- runLegacyX25519VTLSServer(t.Context(), serverConn, serverStatic, serverHash, 77, shortID, serverRI, verifyAuth, now)
 		}()
 		cliSess, gotSrvRI, err := ClientHandshake(t.Context(), clientConn, ClientConfig{
 			ServerStaticPublic: serverStatic.PublicKey().Bytes(),
+			ServerRouterHash:   serverHash,
 			NetworkID:          77,
 			ShortID:            shortID,
 			SNI:                "fonts.gstatic.com",
 			LocalRouterInfo:    clientRI,
+			SignClientAuth:     signAuth,
 			Clock:              clock,
 		})
 		if err != nil {
@@ -1238,7 +1263,7 @@ func TestVTLSX25519MLKEM768CompatMatrixAndCustomSNIPolicy(t *testing.T) {
 	})
 }
 
-func runLegacyX25519VTLSServer(ctx context.Context, conn net.Conn, serverStatic *ecdh.PrivateKey, netID uint8, shortID [veil.ShortIDSize]byte, localRI []byte, now time.Time) error {
+func runLegacyX25519VTLSServer(ctx context.Context, conn net.Conn, serverStatic *ecdh.PrivateKey, serverHash [32]byte, netID uint8, shortID [veil.ShortIDSize]byte, localRI []byte, verifyAuth veil.ClientAuthVerifier, now time.Time) error {
 	header, payload, err := readTLSRecord(conn, nil)
 	if err != nil || header[0] != veil.TLSRecordHandshake {
 		return ErrHandshake
@@ -1302,7 +1327,7 @@ func runLegacyX25519VTLSServer(ctx context.Context, conn net.Conn, serverStatic 
 	}
 	var serverFinHash [32]byte
 	copy(serverFinHash[:], transcript.Sum(nil))
-	clientApp, serverApp, err := veil.DeriveAppSecrets(hsSecret, serverFinHash)
+	clientApp, serverApp, exporterMaster, err := veil.DeriveAppSecretsWithExporter(hsSecret, serverFinHash)
 	if err != nil {
 		return err
 	}
@@ -1317,6 +1342,27 @@ func runLegacyX25519VTLSServer(ctx context.Context, conn net.Conn, serverStatic 
 	ft, peerInfo, err := sess.ReadFrame()
 	if err != nil || ft != FrameRouterInfo || len(peerInfo) == 0 {
 		return ErrHandshake
+	}
+	ftAuth, sig, err := sess.ReadFrame()
+	if err != nil || ftAuth != FrameClientAuth || len(sig) == 0 {
+		return veil.ErrClientAuth
+	}
+	var srvStaticPub [32]byte
+	copy(srvStaticPub[:], serverStatic.PublicKey().Bytes())
+	params := veil.ClientAuthParams{
+		ExporterMaster:         exporterMaster,
+		ServerStaticPublic:     srvStaticPub,
+		ServerRouterHash:       serverHash,
+		ClientRouterInfoSHA256: sha256.Sum256(peerInfo),
+		Transport:              veil.TransportVTLS,
+		NetworkID:              netID,
+	}
+	preimage, err := veil.BuildClientAuthPreimageFromParams(&params)
+	if err != nil {
+		return err
+	}
+	if err := verifyAuth(peerInfo, preimage[:], sig); err != nil {
+		return err
 	}
 	return sess.WriteFrameSync(ctx, FrameRouterInfo, localRI)
 }
@@ -1390,6 +1436,7 @@ func TestVTLSX25519MLKEM768SecurityNegatives(t *testing.T) {
 	now := time.Unix(1_750_000_000, 0).UTC()
 	clock := func() time.Time { return now }
 	serverRI := bytes.Repeat([]byte("S"), 256)
+	serverHash, signAuth, verifyAuth := testVTLSClientAuthPair(t)
 
 	sealPQClientHello := func(t *testing.T, sni string, entriesFn func(clientPub [32]byte) [][]byte) []byte {
 		t.Helper()
@@ -1450,14 +1497,16 @@ func TestVTLSX25519MLKEM768SecurityNegatives(t *testing.T) {
 			srvErrCh := make(chan error, 1)
 			go func() {
 				_, _, hsErr := ServerHandshake(t.Context(), c2, ServerConfig{
-					StaticPrivate:   serverStatic.Bytes(),
-					NetworkID:       77,
-					ShortID:         shortID,
-					AllowedSNIs:     []string{"fonts.gstatic.com"},
-					FallbackAddr:    "127.0.0.1:443",
-					LocalRouterInfo: serverRI,
-					Replay:          veil.NewReplayRing(),
-					Clock:           clock,
+					StaticPrivate:    serverStatic.Bytes(),
+					NetworkID:        77,
+					ShortID:          shortID,
+					AllowedSNIs:      []string{"fonts.gstatic.com"},
+					FallbackAddr:     "127.0.0.1:443",
+					LocalRouterInfo:  serverRI,
+					LocalRouterHash:  serverHash,
+					VerifyClientAuth: verifyAuth,
+					Replay:           veil.NewReplayRing(),
+					Clock:            clock,
 					FallbackDial: func(context.Context, string) (net.Conn, error) {
 						fallbackCalled.Add(1)
 						return nil, errUnexpectedFallbackDial
@@ -1505,10 +1554,12 @@ func TestVTLSX25519MLKEM768SecurityNegatives(t *testing.T) {
 
 		_, _, err := ClientHandshake(t.Context(), c1, ClientConfig{
 			ServerStaticPublic: serverStatic.PublicKey().Bytes(),
+			ServerRouterHash:   serverHash,
 			NetworkID:          77,
 			ShortID:            shortID,
 			SNI:                "fonts.gstatic.com",
 			LocalRouterInfo:    bytes.Repeat([]byte("C"), 128),
+			SignClientAuth:     signAuth,
 			DisableHybridPQ:    true,
 			Clock:              clock,
 		})
@@ -1531,13 +1582,15 @@ func TestVTLSX25519MLKEM768SecurityNegatives(t *testing.T) {
 		srvErrCh := make(chan error, 1)
 		go func() {
 			s, _, hsErr := ServerHandshake(t.Context(), srvFromMitm, ServerConfig{
-				StaticPrivate:   serverStatic.Bytes(),
-				NetworkID:       77,
-				ShortID:         shortID,
-				AllowedSNIs:     []string{"fonts.gstatic.com"},
-				LocalRouterInfo: serverRI,
-				Replay:          veil.NewReplayRing(),
-				Clock:           clock,
+				StaticPrivate:    serverStatic.Bytes(),
+				NetworkID:        77,
+				ShortID:          shortID,
+				AllowedSNIs:      []string{"fonts.gstatic.com"},
+				LocalRouterInfo:  serverRI,
+				LocalRouterHash:  serverHash,
+				VerifyClientAuth: verifyAuth,
+				Replay:           veil.NewReplayRing(),
+				Clock:            clock,
 			})
 			if s != nil {
 				_ = s.Close()
@@ -1579,10 +1632,12 @@ func TestVTLSX25519MLKEM768SecurityNegatives(t *testing.T) {
 
 		_, _, cliErr := ClientHandshake(t.Context(), cliToMitm, ClientConfig{
 			ServerStaticPublic: serverStatic.PublicKey().Bytes(),
+			ServerRouterHash:   serverHash,
 			NetworkID:          77,
 			ShortID:            shortID,
 			SNI:                "fonts.gstatic.com",
 			LocalRouterInfo:    bytes.Repeat([]byte("C"), 128),
+			SignClientAuth:     signAuth,
 			Clock:              clock,
 		})
 		_ = cliToMitm.Close()
@@ -1614,14 +1669,16 @@ func TestVTLSX25519MLKEM768SecurityNegatives(t *testing.T) {
 		srvErrCh := make(chan error, 1)
 		go func() {
 			_, _, hsErr := ServerHandshake(t.Context(), c2, ServerConfig{
-				StaticPrivate:   serverStatic.Bytes(),
-				NetworkID:       77,
-				ShortID:         shortID,
-				AllowedSNIs:     []string{"fonts.gstatic.com"},
-				FallbackAddr:    "127.0.0.1:443",
-				LocalRouterInfo: serverRI,
-				Replay:          veil.NewReplayRing(),
-				Clock:           clock,
+				StaticPrivate:    serverStatic.Bytes(),
+				NetworkID:        77,
+				ShortID:          shortID,
+				AllowedSNIs:      []string{"fonts.gstatic.com"},
+				FallbackAddr:     "127.0.0.1:443",
+				LocalRouterInfo:  serverRI,
+				LocalRouterHash:  serverHash,
+				VerifyClientAuth: verifyAuth,
+				Replay:           veil.NewReplayRing(),
+				Clock:            clock,
 				FallbackDial: func(context.Context, string) (net.Conn, error) {
 					fallbackCalled.Add(1)
 					return nil, errUnexpectedFallbackDial
@@ -1715,13 +1772,15 @@ func TestVTLSX25519MLKEM768SecurityNegatives(t *testing.T) {
 		srvErrCh := make(chan error, 1)
 		go func() {
 			_, _, hsErr := ServerHandshake(t.Context(), c2, ServerConfig{
-				StaticPrivate:   serverStatic.Bytes(),
-				NetworkID:       77,
-				ShortID:         shortID,
-				AllowedSNIs:     []string{probeSNI},
-				LocalRouterInfo: serverRI,
-				Replay:          veil.NewReplayRing(),
-				Clock:           clock,
+				StaticPrivate:    serverStatic.Bytes(),
+				NetworkID:        77,
+				ShortID:          shortID,
+				AllowedSNIs:      []string{probeSNI},
+				LocalRouterInfo:  serverRI,
+				LocalRouterHash:  serverHash,
+				VerifyClientAuth: verifyAuth,
+				Replay:           veil.NewReplayRing(),
+				Clock:            clock,
 				FallbackDial: func(_ context.Context, addr string) (net.Conn, error) {
 					dialedMu.Lock()
 					dialedAddr = addr

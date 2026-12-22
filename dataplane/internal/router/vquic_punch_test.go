@@ -21,7 +21,7 @@ func newUnpublishedVQUICTestLocal(t *testing.T, pub []byte, now time.Time) *veil
 			{Key: "caps", Value: "4"},
 			{Key: "pk", Value: foundation.EncodeI2PBase64(pub)},
 			{Key: "sni", Value: "fonts.gstatic.com"},
-			{Key: "v", Value: "1"},
+			{Key: "v", Value: "2"},
 		},
 	}}, now)
 }

@@ -1808,14 +1808,14 @@ func inspectRouterInfo(info foundation.NetworkDatabaseRouterInfo) routerInspectR
 			if v6Fam {
 				meta.tunnelTransports |= TunnelTransportSSU2V6
 			}
-		case !isPublicNet && isVTLS && hasVersionToken(opts.version, '1'):
+		case !isPublicNet && isVTLS && hasVersionToken(opts.version, '2'):
 			if v4Fam {
 				meta.tunnelTransports |= TunnelTransportVTLSV4
 			}
 			if v6Fam {
 				meta.tunnelTransports |= TunnelTransportVTLSV6
 			}
-		case !isPublicNet && isVQUIC && hasVersionToken(opts.version, '1'):
+		case !isPublicNet && isVQUIC && hasVersionToken(opts.version, '2'):
 			if v4Fam {
 				meta.tunnelTransports |= TunnelTransportVQUICV4
 			}
@@ -1880,7 +1880,7 @@ func (meta *routerInspectResult) recordTransportCap(
 	if expiration != 0 || meta.transportCaps&capBit != 0 || opts.hasVeilExtra {
 		return
 	}
-	if !isPublicNet && hasVersionToken(opts.version, '1') && validI2PBase64Len(opts.pk, 32) {
+	if !isPublicNet && hasVersionToken(opts.version, '2') && validI2PBase64Len(opts.pk, 32) {
 		meta.transportCaps |= capBit
 	}
 }

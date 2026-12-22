@@ -137,23 +137,16 @@ func (m *SSU2Manager) routerInfo(peer foundation.Hash) (foundation.NetworkDataba
 	return m.peers.RouterInfo(peer)
 }
 
-type ssu2ControlSigner interface {
-	Sign([]byte) []byte
-}
-
 func (m *SSU2Manager) signSSU2Control(message []byte) ([]byte, error) {
 	m.mu.RLock()
 	sign := m.signControl
 	local := m.bindings.LocalInfo
 	m.mu.RUnlock()
-	if sign != nil {
-		return sign(message)
-	}
-	signer, ok := local.(ssu2ControlSigner)
+	signFn, ok := resolveRouterControlSigner(sign, local)
 	if !ok {
 		return nil, ErrSSU2Introduction
 	}
-	return signer.Sign(message), nil
+	return signFn(message)
 }
 
 func (m *SSU2Manager) localSSU2Endpoint() (netip.AddrPort, error) {

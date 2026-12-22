@@ -29,15 +29,18 @@ func TestGoldenChrome158VQUICWireInitialAndTransportParams(t *testing.T) {
 	now := time.Unix(1_760_000_000, 0).UTC()
 	clock := func() time.Time { return now }
 
+	serverHash, signAuth, verifyAuth := testVQUICClientAuthPair(t)
 	// Check deterministic + 16 randomized Chrome 158 QUIC Initial flights.
 	for i := range 17 {
 		det := i == 0
 		clientHS, initPkts, buildErr := BuildClientInitial(ClientConfig{
 			ServerStaticPublic:  serverStatic.PublicKey().Bytes(),
+			ServerRouterHash:    serverHash,
 			NetworkID:           105,
 			ShortID:             shortID,
 			SNI:                 "fonts.gstatic.com",
 			LocalRouterInfo:     bytes.Repeat([]byte("C"), 384),
+			SignClientAuth:      signAuth,
 			Clock:               clock,
 			DeterministicChrome: det,
 		})
@@ -119,6 +122,7 @@ func TestGoldenChrome158VQUICWireInitialAndTransportParams(t *testing.T) {
 				ShortID:         shortID,
 				AllowedSNIs:     []string{"fonts.gstatic.com"},
 				LocalRouterInfo: bytes.Repeat([]byte("S"), 384),
+				LocalRouterHash: serverHash,
 				Replay:          veil.NewReplayRing(),
 				Clock:           clock,
 			})
@@ -160,7 +164,7 @@ func TestGoldenChrome158VQUICWireInitialAndTransportParams(t *testing.T) {
 				clientHS.Wipe()
 				t.Fatalf("ConsumeServerFlightDatagram[1]: complete=%t group=0x%04x err=%v", complete, clientHS.NegotiatedGroup(), psfErr)
 			}
-			srvReply, _, pcfErr := srvHS.ProcessClientFinished(cliFin)
+			srvReply, _, pcfErr := srvHS.ProcessClientFinished(cliFin, verifyAuth)
 			if pcfErr != nil {
 				c1.Wipe()
 				s1.Wipe()
@@ -231,12 +235,14 @@ func TestGoldenVQUICLegacyV0105SinglePacketSCID8Ed25519Compat(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	serverHash, signAuth, verifyAuth := testVQUICClientAuthPair(t)
 	srvHS, srvFlight, gotSNI, err := AcceptClientInitial(legacyPkt, ServerConfig{
 		StaticPrivate:   serverStatic.Bytes(),
 		NetworkID:       105,
 		ShortID:         shortID,
 		AllowedSNIs:     []string{sni},
 		LocalRouterInfo: bytes.Repeat([]byte("S"), 256),
+		LocalRouterHash: serverHash,
 		Replay:          veil.NewReplayRing(),
 		Clock:           func() time.Time { return now },
 	})
@@ -341,7 +347,7 @@ func TestGoldenVQUICLegacyV0105SinglePacketSCID8Ed25519Compat(t *testing.T) {
 
 	var serverFinHash [32]byte
 	copy(serverFinHash[:], transcript.Sum(nil))
-	clientApp, serverApp, err := veil.DeriveAppSecrets(hsSecret, serverFinHash)
+	clientApp, serverApp, exporterMaster, err := veil.DeriveAppSecretsWithExporter(hsSecret, serverFinHash)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -363,11 +369,32 @@ func TestGoldenVQUICLegacyV0105SinglePacketSCID8Ed25519Compat(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	riPkt, err := BuildShortHeaderPacket(peerDCID, 0, false, AppendRouterInfoFrame(nil, bytes.Repeat([]byte("C"), 256)), cli1RTT)
+	clientRI := bytes.Repeat([]byte("C"), 256)
+	var srvStaticPub [32]byte
+	copy(srvStaticPub[:], serverStatic.PublicKey().Bytes())
+	authParams := veil.ClientAuthParams{
+		ExporterMaster:         exporterMaster,
+		ServerStaticPublic:     srvStaticPub,
+		ServerRouterHash:       serverHash,
+		ClientRouterInfoSHA256: sha256.Sum256(clientRI),
+		Transport:              veil.TransportVQUIC,
+		NetworkID:              105,
+	}
+	preimage, err := veil.BuildClientAuthPreimageFromParams(&authParams)
 	if err != nil {
 		t.Fatal(err)
 	}
-	srvReply, _, err := srvHS.ProcessClientFinished(append(finPkt, riPkt...))
+	sig, err := signAuth(preimage[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	riPayload := AppendRouterInfoFrame(nil, clientRI)
+	riPayload = AppendClientAuthFrame(riPayload, sig)
+	riPkt, err := BuildShortHeaderPacket(peerDCID, 0, false, riPayload, cli1RTT)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srvReply, _, err := srvHS.ProcessClientFinished(append(finPkt, riPkt...), verifyAuth)
 	if err != nil {
 		t.Fatalf("ProcessClientFinished for legacy v0.10.5 client: %v", err)
 	}

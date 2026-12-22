@@ -434,6 +434,7 @@ const (
 	TunnelDeliveryTunnel                    = tunnel.DeliveryTunnel
 	TunnelLayerPayloadSize                  = tunnel.LayerPayloadSize
 	TunnelTunnelPayloadLen                  = tunnel.TunnelPayloadLen
+	VeilProtocolVersion                     = veil.ProtocolVersion
 )
 
 var (
@@ -592,11 +593,13 @@ var (
 	VeilDefaultFallbackPolicy                   = veil.DefaultFallbackPolicy
 	VeilDefaultSNIDatabase                      = veil.DefaultSNIDatabase
 	VeilDefaultUDPFallbackPolicy                = veil.DefaultUDPFallbackPolicy
+	VeilErrClientAuth                           = veil.ErrClientAuth
 	VeilErrFallbackBudgetEnd                    = veil.ErrFallbackBudgetEnd
 	VeilErrFallbackRejected                     = veil.ErrFallbackRejected
 	VeilErrInvalidClassMask                     = veil.ErrInvalidClassMask
 	VeilErrInvalidDBVersion                     = veil.ErrInvalidDBVersion
 	VeilErrInvalidSlotBitset                    = veil.ErrInvalidSlotBitset
+	VeilErrServerBind                           = veil.ErrServerBind
 	VeilFormatShortID                           = veil.FormatShortID
 	VeilLookupSNIProfile                        = veil.LookupSNIProfile
 	VeilLookupSNISlot                           = veil.LookupSNISlot

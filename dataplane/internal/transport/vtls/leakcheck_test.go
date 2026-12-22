@@ -41,27 +41,32 @@ func TestLeakCheckWriteFrameReadFrameAndReadFrames(t *testing.T) {
 		sess *Session
 		err  error
 	}
+	serverHash, signAuth, verifyAuth := testVTLSClientAuthPair(t)
 	serverDone := make(chan hsRes, 1)
 	go func() {
 		s, _, hsErr := ServerHandshake(t.Context(), serverConn, ServerConfig{
-			StaticPrivate:   serverStatic.Bytes(),
-			NetworkID:       77,
-			ShortID:         shortID,
-			AllowedSNIs:     []string{"swcdn.apple.com"},
-			LocalRouterInfo: bytes.Repeat([]byte("S"), 256),
-			Replay:          veil.NewReplayRing(),
-			Clock:           clock,
+			StaticPrivate:    serverStatic.Bytes(),
+			NetworkID:        77,
+			ShortID:          shortID,
+			AllowedSNIs:      []string{"swcdn.apple.com"},
+			LocalRouterInfo:  bytes.Repeat([]byte("S"), 256),
+			LocalRouterHash:  serverHash,
+			VerifyClientAuth: verifyAuth,
+			Replay:           veil.NewReplayRing(),
+			Clock:            clock,
 		})
 		serverDone <- hsRes{sess: s, err: hsErr}
 	}()
 
 	cli, _, err := ClientHandshake(t.Context(), clientConn, ClientConfig{
 		ServerStaticPublic: serverStatic.PublicKey().Bytes(),
+		ServerRouterHash:   serverHash,
 		NetworkID:          77,
 		ShortID:            shortID,
 		SNI:                "swcdn.apple.com",
 		ALPN:               []string{"http/1.1"},
 		LocalRouterInfo:    bytes.Repeat([]byte("C"), 256),
+		SignClientAuth:     signAuth,
 		Clock:              clock,
 	})
 	if err != nil {

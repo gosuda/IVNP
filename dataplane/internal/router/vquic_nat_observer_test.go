@@ -159,7 +159,7 @@ func TestVQUICManagerPassiveNATClassificationOverSimnet(t *testing.T) {
 					{Key: "pk", Value: foundation.EncodeI2PBase64(priv.PublicKey().Bytes())},
 					{Key: "port", Value: strconv.Itoa(int(port))},
 					{Key: "sni", Value: "fonts.gstatic.com"},
-					{Key: "v", Value: "1"},
+					{Key: "v", Value: "2"},
 				},
 			}}, clock.Now())
 			mgr, err := NewVQUICManager(VQUICManagerConfig{
@@ -211,7 +211,7 @@ func TestVQUICManagerPassiveNATClassificationOverSimnet(t *testing.T) {
 					{Key: "caps", Value: "4"},
 					{Key: "pk", Value: foundation.EncodeI2PBase64(priv.PublicKey().Bytes())},
 					{Key: "sni", Value: "fonts.gstatic.com"},
-					{Key: "v", Value: "1"},
+					{Key: "v", Value: "2"},
 				},
 			}}, clock.Now())
 			reg := observability.NewRegistry()

@@ -22,7 +22,7 @@ func veilPolicyOptions(host string, port int, pubKey []byte, sid [veil.ShortIDSi
 		{Key: "host", Value: host},
 		{Key: "port", Value: strconv.Itoa(port)},
 		{Key: "pk", Value: foundation.EncodeI2PBase64(pubKey)},
-		{Key: "v", Value: "1"},
+		{Key: "v", Value: "2"},
 	}
 	if sid != ([veil.ShortIDSize]byte{}) {
 		opts = append(opts, transportTestOption{Key: "sid", Value: veil.FormatShortID(sid)})

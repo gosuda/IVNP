@@ -1468,6 +1468,7 @@ func (m *VQUICManager) handleInboundPeerTestProbe(probe *vquicPendingProbe, pkt 
 	var parsed dataplanevquic.ParsedFrames
 	parseErr := dataplanevquic.ParseFramesInto(plain, &parsed, false)
 	validFrame := parseErr == nil &&
+		len(parsed.ClientAuthSig) == 0 &&
 		parsed.HasPeerTest &&
 		parsed.PeerTestSubType == dataplanevquic.PeerTestMsgProbe &&
 		len(parsed.PeerTestBody) == vquicPeerTestProbeSigLen
