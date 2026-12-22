@@ -863,8 +863,12 @@ func (s *vquicSession) recomputeNextWorkNanoLocked(idleTimeout, keepalive time.D
 	if keepalive > 0 && s.nextKeepaliveNano > 0 {
 		next = min(next, s.nextKeepaliveNano)
 	}
-	if s.candidateRemote.IsValid() && s.candidateNextChallengeNano > 0 {
-		next = min(next, s.candidateNextChallengeNano)
+	if s.candidateRemote.IsValid() {
+		if s.candidateNextChallengeNano > 0 {
+			next = min(next, s.candidateNextChallengeNano)
+		} else if s.candidateExpiresNano > 0 {
+			next = min(next, s.candidateExpiresNano)
+		}
 	}
 	if idleTimeout > 0 && s.lastActivityNano > 0 {
 		due := s.lastActivityNano + int64(idleTimeout)
@@ -3535,7 +3539,9 @@ func (m *VQUICManager) handleInboundFinished(serverSCID [dataplanevquic.ConnIDLe
 		// or on-path spoofed packet cannot kill the handshake or force fallback leakage.
 		retryNowNano := m.nowNano()
 		m.mu.Lock()
-		restored := !m.closed && retryNowNano <= pending.expiresAtNano && len(m.inboundBySCID) < m.maxPending
+		activeTotal, _, _ := m.inboundPendingCountsLocked(netip.Addr{})
+		canRestore := !m.closed && retryNowNano <= pending.expiresAtNano && activeTotal < m.maxPending
+		restored := canRestore && m.inboundBySCID[serverSCID] == nil
 		if restored {
 			m.inboundBySCID[serverSCID] = pending
 			m.inboundPendingCount.Store(int32(len(m.inboundBySCID)))
@@ -4628,8 +4634,12 @@ func (m *VQUICManager) maintainCandidatePathLocked(sess *vquicSession, nowNano i
 	if !sess.candidateRemote.IsValid() {
 		return toSend
 	}
-	if nowNano >= sess.candidateExpiresNano || sess.candidateRetries >= vquicPathChallengeMaxRetries {
+	if nowNano >= sess.candidateExpiresNano {
 		clearCandidatePathLocked(sess)
+		return toSend
+	}
+	if sess.candidateRetries >= vquicPathChallengeMaxRetries {
+		sess.candidateNextChallengeNano = 0
 		return toSend
 	}
 	if sess.candidateNextChallengeNano == 0 || nowNano < sess.candidateNextChallengeNano {
@@ -4716,6 +4726,9 @@ func (m *VQUICManager) handlePathMigrationLocked(
 	if !isNewLargest {
 		return toSend
 	}
+	if sess.candidateRetries >= vquicPathChallengeMaxRetries {
+		return toSend
+	}
 	if sess.candidateNextChallengeNano > 0 && nowNano < sess.candidateNextChallengeNano {
 		return toSend
 	}
@@ -4725,8 +4738,15 @@ func (m *VQUICManager) handlePathMigrationLocked(
 	chPayload := dataplanevquic.AppendPathChallengeFrame(sess.txPlainBuf[:0], sess.candidateToken)
 	if chPkt, chErr := m.sealShortHeaderWithRetxToLocked(sess, chPayload, nil, normRemote, nowNano); chErr == nil {
 		sess.candidateSentBytes += uint64(chPkt.n)
-		pto := max(sess.currentPTOLocked(), vquicPathChallengePace)
-		sess.candidateNextChallengeNano = nowNano + int64(pto)
+		if sess.candidateNextChallengeNano > 0 {
+			sess.candidateRetries++
+		}
+		if sess.candidateRetries < vquicPathChallengeMaxRetries {
+			pto := max(sess.currentPTOLocked(), vquicPathChallengePace)
+			sess.candidateNextChallengeNano = nowNano + int64(pto)
+		} else {
+			sess.candidateNextChallengeNano = 0
+		}
 		toSend = append(toSend, chPkt)
 	}
 	return toSend

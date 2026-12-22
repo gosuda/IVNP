@@ -310,6 +310,52 @@ func TestEGMVQUICPathValidationAndPeerTestReflectionBlock(t *testing.T) {
 		t.Fatal("duplicate unpaced PATH_CHALLENGE emitted within pacing window")
 	}
 
+	// Simulate reaching the final PATH_CHALLENGE retry: candidate token must stay valid
+	// across subsequent maintenance ticks before candidateExpiresNano so a PATH_RESPONSE
+	// for the 3rd retry is still accepted, and no 4th retry may be emitted on RX.
+	h.sess.mu.Lock()
+	h.sess.candidateRecvBytes += 2048 // ensure amplification budget covers retries
+	for i := range vquicPathChallengeMaxRetries {
+		due := h.sess.candidateNextChallengeNano
+		if due == 0 {
+			t.Fatalf("retry %d had zero candidateNextChallengeNano", i+1)
+		}
+		pkts := h.mgr.maintainCandidatePathLocked(h.sess, due, nil)
+		for _, p := range pkts {
+			if p.lease != nil {
+				p.lease.Release()
+			}
+		}
+		if len(pkts) != 1 {
+			t.Fatalf("retry %d emitted %d packets, want 1", i+1, len(pkts))
+		}
+	}
+	if h.sess.candidateRetries != vquicPathChallengeMaxRetries || h.sess.candidateNextChallengeNano != 0 {
+		t.Fatalf("post-final-retry state: retries=%d next=%d", h.sess.candidateRetries, h.sess.candidateNextChallengeNano)
+	}
+	// Maintenance tick 1ms later (well before candidateExpiresNano) must NOT clear candidateRemote or send a 4th challenge.
+	earlyTick := h.sess.candidateExpiresNano - int64(time.Second)
+	extraPkts := h.mgr.maintainCandidatePathLocked(h.sess, earlyTick, nil)
+	for _, p := range extraPkts {
+		if p.lease != nil {
+			p.lease.Release()
+		}
+	}
+	stillCandidate := h.sess.candidateRemote
+	h.sess.mu.Unlock()
+	if len(extraPkts) != 0 {
+		t.Fatalf("post-cap maintenance tick emitted %d extra challenges, want 0", len(extraPkts))
+	}
+	if stillCandidate != spoofedRemote {
+		t.Fatalf("candidateRemote cleared prematurely after final retry: got %v, want %v", stillCandidate, spoofedRemote)
+	}
+	// An incoming packet after the retry cap must also NOT emit a 4th challenge.
+	pkt3 := h.buildPacket(spoofedRemote)
+	h.mgr.processShortHeaderPacketForSession(h.sess, append([]byte(nil), pkt3.wire...), spoofedRemote, &h.parsed, h.dispatch)
+	if _, _, extraChallenge := h.drainEgress(); extraChallenge {
+		t.Fatal("RX packet emitted PATH_CHALLENGE beyond vquicPathChallengeMaxRetries")
+	}
+
 	// Wrong PATH_RESPONSE token must NOT complete migration.
 	badToken := chToken
 	badToken[0] ^= 0xff
