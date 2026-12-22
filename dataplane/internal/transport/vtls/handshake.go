@@ -39,13 +39,16 @@ type ClientConfig struct {
 // ServerConfig configures the responder side of a VTLS handshake, including
 // versioned bitset SNI policy and two-gear anti-open-proxy fallback forwarding.
 type ServerConfig struct {
-	StaticPrivate    []byte
-	SNIPolicy        veil.SNIServerPolicy
-	AllowedSNIs      []string
-	LocalRouterInfo  []byte
-	FallbackAddr     string
-	FallbackDial     func(context.Context, string) (net.Conn, error)
-	FallbackLimiter  *veil.FallbackLimiter
+	StaticPrivate   []byte
+	SNIPolicy       veil.SNIServerPolicy
+	AllowedSNIs     []string
+	LocalRouterInfo []byte
+	FallbackAddr    string
+	FallbackDial    func(context.Context, string) (net.Conn, error)
+	FallbackLimiter *veil.FallbackLimiter
+	// OnFallback is invoked once just before splicing an unauthenticated probe
+	// to the fallback origin so callers can release handshake pending slots.
+	OnFallback       func()
 	WrapEstablished  func(net.Conn) net.Conn
 	VerifyClientAuth veil.ClientAuthVerifier
 	Replay           *veil.ReplayRing
@@ -334,20 +337,38 @@ func ServerHandshake(ctx context.Context, conn net.Conn, cfg ServerConfig) (*Ses
 		return nil, nil, err
 	}
 
-	header, payload, err := readTLSRecord(conn, nil)
-	if err != nil {
-		return nil, nil, err
+	const initialProbeReadTimeout = 5 * time.Second
+	if d, ok := ctx.Deadline(); !ok || time.Until(d) > initialProbeReadTimeout {
+		_ = conn.SetReadDeadline(time.Now().Add(initialProbeReadTimeout))
+	}
+	header, payload, rawPeek, isTLSRecord, hasBytes := readInitialServerRecord(conn)
+	if !hasBytes {
+		return nil, nil, io.ErrUnexpectedEOF
+	}
+	if d, ok := ctx.Deadline(); ok {
+		_ = conn.SetReadDeadline(d)
+	} else {
+		_ = conn.SetReadDeadline(time.Time{})
 	}
 	if unwrapper, ok := conn.(interface{ UnwrapIfDrained() net.Conn }); ok {
 		conn = unwrapper.UnwrapIfDrained()
 	}
-	rawPeek := make([]byte, tlsRecordHeaderLen+len(payload))
-	copy(rawPeek[:tlsRecordHeaderLen], header[:])
-	copy(rawPeek[tlsRecordHeaderLen:], payload)
 
 	policy := effectiveServerSNIPolicy(cfg)
+	if !isTLSRecord {
+		if cfg.OnFallback != nil {
+			cfg.OnFallback()
+		}
+		fallbackAddr := policy.ResolveFallbackAddr("", veil.TransportVTLS)
+		_ = spliceFallback(ctx, conn, rawPeek, fallbackAddr, cfg.FallbackDial, cfg.FallbackLimiter)
+		return nil, nil, ErrFallbackSplice
+	}
+
 	parsedCH, claims, authKey, ok := authenticateServerClientHello(header, payload, serverStatic, cfg, policy, now)
 	if !ok {
+		if cfg.OnFallback != nil {
+			cfg.OnFallback()
+		}
 		fallbackAddr := policy.ResolveFallbackAddr(parsedCH.SNI, veil.TransportVTLS)
 		_ = spliceFallback(ctx, conn, rawPeek, fallbackAddr, cfg.FallbackDial, cfg.FallbackLimiter)
 		return nil, nil, ErrFallbackSplice
@@ -667,6 +688,57 @@ func readClientHandshakeAuthFrames(conn net.Conn, recvCipher *TrafficCipher) (pe
 		leftover = append([]byte(nil), buf[authEnd:]...)
 	}
 	return peerInfo, clientSig, leftover, nil
+}
+
+func readInitialServerRecord(r io.Reader) (header [tlsRecordHeaderLen]byte, payload, raw []byte, isTLSRecord, hasBytes bool) {
+	var initial [4096]byte
+	n, readErr := r.Read(initial[:])
+	if n == 0 {
+		return header, nil, nil, false, false
+	}
+	// Non-TLS probes (plain HTTP, SSH, raw banners) must be spliced to fallback
+	// immediately instead of blocking in io.ReadFull or closing with zero bytes.
+	if initial[0] != veil.TLSRecordHandshake {
+		return header, nil, append([]byte(nil), initial[:n]...), false, true
+	}
+	if n < tlsRecordHeaderLen {
+		if readErr != nil {
+			return header, nil, append([]byte(nil), initial[:n]...), false, true
+		}
+		extra, hdrErr := io.ReadFull(r, initial[n:tlsRecordHeaderLen])
+		n += extra
+		if hdrErr != nil {
+			return header, nil, append([]byte(nil), initial[:n]...), false, true
+		}
+	}
+	copy(header[:], initial[:tlsRecordHeaderLen])
+	length := int(binary.BigEndian.Uint16(header[3:5]))
+	if header[1] != 0x03 || length == 0 || length > maxRecordCiphertext {
+		return header, nil, append([]byte(nil), initial[:n]...), false, true
+	}
+	total := tlsRecordHeaderLen + length
+	full := make([]byte, total)
+	copied := min(n, total)
+	copy(full[:copied], initial[:copied])
+	if copied < total {
+		if readErr != nil {
+			return header, nil, full[:copied], false, true
+		}
+		extra, bodyErr := io.ReadFull(r, full[copied:total])
+		copied += extra
+		if bodyErr != nil {
+			return header, nil, full[:copied], false, true
+		}
+	}
+	if n > total {
+		// Rare case where a probe sent extra trailing bytes in the first read.
+		// Retain them in raw only for fallback; authenticated TLS ClientHello
+		// only consumes the first handshake record.
+		raw = append([]byte(nil), initial[:n]...)
+	} else {
+		raw = full
+	}
+	return header, full[tlsRecordHeaderLen:total], raw, true, true
 }
 
 func authenticateServerClientHello(header [tlsRecordHeaderLen]byte, payload []byte, serverStatic *ecdh.PrivateKey, cfg ServerConfig, policy veil.SNIServerPolicy, now time.Time) (veil.ParsedClientHello, veil.AuthClaims, [32]byte, bool) {

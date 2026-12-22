@@ -188,9 +188,10 @@ type NTCP2Manager struct {
 	// +checklocks:mu
 	cancel context.CancelFunc
 	// +checklocks:mu
-	err     error
-	done    chan struct{}
-	pending chan struct{}
+	err            error
+	done           chan struct{}
+	pending        chan struct{}
+	inboundPending *inboundPendingTracker
 	// sessionsSnap publishes an immutable COW map for lock-free TX lookups.
 	sessionsSnap atomic.Pointer[map[foundation.Hash]*dataplanentcp2.Session]
 	// +checklocks:mu
@@ -278,6 +279,7 @@ func NewNTCP2Manager(config NTCP2ManagerConfig) (*NTCP2Manager, error) {
 		maxSessions:        config.MaxSessions,
 		done:               make(chan struct{}),
 		pending:            make(chan struct{}, config.MaxPending),
+		inboundPending:     newInboundPendingTracker(config.MaxPending, defaultMaxInboundPendingPerHost),
 		sessions:           make(map[foundation.Hash]*dataplanentcp2.Session),
 		sessionsInbound:    make(map[foundation.Hash]bool),
 		sessionsCreated:    make(map[foundation.Hash]time.Time),
@@ -668,15 +670,15 @@ func (m *NTCP2Manager) acceptLoop(listener net.Listener) {
 			}
 			return
 		}
-		select {
-		case m.pending <- struct{}{}:
-			m.wg.Go(func() {
-				defer func() { <-m.pending }()
-				m.acceptOne(conn)
-			})
-		default:
+		release, ok := m.inboundPending.acquire(conn.RemoteAddr())
+		if !ok {
 			_ = conn.Close()
+			continue
 		}
+		m.wg.Go(func() {
+			defer release()
+			m.acceptOne(conn)
+		})
 	}
 }
 
@@ -697,7 +699,9 @@ func (m *NTCP2Manager) acceptOne(conn net.Conn) {
 			_ = conn.Close()
 		}
 	}()
-	if err := conn.SetDeadline(time.Now().Add(m.timeout)); err != nil {
+	fullDeadline := time.Now().Add(m.timeout)
+	initDeadline := time.Now().Add(min(m.timeout, defaultInitialHandshakeRead))
+	if err := conn.SetDeadline(initDeadline); err != nil {
 		reject("deadline", err)
 		return
 	}
@@ -714,6 +718,10 @@ func (m *NTCP2Manager) acceptOne(conn net.Conn) {
 		return
 	}
 	defer responder.ReleaseSensitive()
+	if err := conn.SetDeadline(fullDeadline); err != nil {
+		reject("deadline", err)
+		return
+	}
 	if !m.timestampValid(request.Timestamp) || m.replayedRequest(requestWire.Bytes()[:32]) {
 		reject("replay", ErrNTCP2Peer)
 		return
@@ -723,7 +731,7 @@ func (m *NTCP2Manager) acceptOne(conn net.Conn) {
 		reject("padding", err)
 		return
 	}
-	created, err := responder.BuildSessionCreated(make([]byte, dataplanentcp2.SessionRequestCiphertextLen+len(padding)), localHash[:], padding, dataplanentcp2.SessionCreatedOptions{PaddingLength: uint16(len(padding)), Timestamp: uint32(time.Now().Unix())})
+	created, err := responder.BuildSessionCreated(make([]byte, dataplanentcp2.SessionRequestCiphertextLen+len(padding)), localHash[:], padding, dataplanentcp2.SessionCreatedOptions{PaddingLength: uint16(len(padding)), Timestamp: uint32(bindings.Clock.Now().Unix())})
 	if err != nil || writeAll(conn, created) != nil {
 		reject("session_created", err)
 		return
@@ -866,7 +874,7 @@ func (m *NTCP2Manager) openOutbound(ctx context.Context, peer foundation.Hash) e
 		Version:             2,
 		PaddingLength:       uint16(len(padding)),
 		Message3Part2Length: uint16(len(payload) + dataplanentcp2.FrameTagLen),
-		Timestamp:           uint32(time.Now().Unix()),
+		Timestamp:           uint32(bindings.Clock.Now().Unix()),
 	}, false)
 	if err != nil {
 		return err

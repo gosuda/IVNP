@@ -215,7 +215,8 @@ func (s *Server) handleStream(connection *serverConnection, cmd command) (bool, 
 			return true, net.ErrClosed
 		}
 		go s.forwardWatcher(session, connection.Conn, listener)
-		dialer := &net.Dialer{}
+		dialer := &net.Dialer{Timeout: s.config.HandshakeTimeout, KeepAlive: -1}
+		dialer.SetMultipathTCP(false)
 		for {
 			inbound, acceptErr := listener.Accept()
 			if acceptErr != nil {

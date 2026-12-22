@@ -441,6 +441,22 @@ func WithNetworkProfile(profile NetworkProfile) NetworkOption {
 			c.Participation = ParticipationClient
 			c.NTCP2 = TransportConfig{Enabled: true, OutboundOnly: true, MaxSessions: 16, IdleTimeout: 10 * time.Minute, Keepalive: 45 * time.Second}
 			c.SSU2 = TransportConfig{Enabled: true, OutboundOnly: true, MaxSessions: 16, IdleTimeout: 10 * time.Minute, Keepalive: 22 * time.Second}
+			if c.VTLS.Enabled {
+				c.VTLS.OutboundOnly = true
+				c.VTLS.Bind = netip.AddrPort{}
+				c.VTLS.Advertised = netip.AddrPort{}
+				c.VTLS.MaxSessions = 16
+				c.VTLS.IdleTimeout = 10 * time.Minute
+				c.VTLS.Keepalive = cmp.Or(c.VTLS.Keepalive, 45*time.Second)
+			}
+			if c.VQUIC.Enabled {
+				c.VQUIC.OutboundOnly = true
+				c.VQUIC.Bind = netip.AddrPort{}
+				c.VQUIC.Advertised = netip.AddrPort{}
+				c.VQUIC.MaxSessions = 16
+				c.VQUIC.IdleTimeout = 10 * time.Minute
+				c.VQUIC.Keepalive = cmp.Or(c.VQUIC.Keepalive, 22*time.Second)
+			}
 			if !c.leaseSetEncTypesExplicit {
 				c.LeaseSetEncTypes = defaultDedicatedLeaseSetEncTypes()
 			}
@@ -705,8 +721,8 @@ func WithPriorityReseedURLs(urls ...string) NetworkOption {
 	}
 }
 
-// WithTrustedReseedCerts appends PEM or DER X.509 certificates trusted for SU3
-// reseed verification in this network context.
+// WithTrustedReseedCerts appends PEM-encoded X.509 certificates trusted for
+// SU3 reseed verification in this network context.
 func WithTrustedReseedCerts(certs ...[]byte) NetworkOption {
 	return func(c *NetworkConfig) {
 		c.Bootstrap.TrustedCerts = c.Bootstrap.TrustedCerts[:len(c.Bootstrap.TrustedCerts):len(c.Bootstrap.TrustedCerts)]

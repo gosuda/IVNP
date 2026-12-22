@@ -26,6 +26,7 @@ type vquicRXHarness struct {
 	egress        *vquicEgressRing
 	sess          *vquicSession
 	peerSend      *dataplanevquic.PacketCipher
+	peerRecv      *dataplanevquic.PacketCipher
 	parsed        dataplanevquic.ParsedFrames
 	dispatch      chan vquicDispatchItem
 	localCID      [dataplanevquic.ConnIDLen]byte
@@ -52,6 +53,10 @@ func newVQUICRXHarness(initialRemote netip.AddrPort) *vquicRXHarness {
 	if err != nil {
 		panic(err)
 	}
+	peerRecv, err := dataplanevquic.NewPacketCipher(0x1303, key, false)
+	if err != nil {
+		panic(err)
+	}
 	egress := newVQUICEgressRing(128, 16)
 	mgr, err := NewVQUICManager(VQUICManagerConfig{
 		NetworkID:     105,
@@ -71,6 +76,7 @@ func newVQUICRXHarness(initialRemote netip.AddrPort) *vquicRXHarness {
 		remote:           initialRemote,
 		sendCipher:       sendCipher,
 		recvCipher:       recvCipher,
+		keyPhaseTarget:   nextVQUICKeyPhaseTarget(),
 		lastActivityNano: nowNano,
 		inFlight:         make([]vquicInFlightEntry, vquicInFlightInitialCap),
 		reassembly:       make(map[uint32]*vquicReassemblyEntry),
@@ -80,6 +86,7 @@ func newVQUICRXHarness(initialRemote netip.AddrPort) *vquicRXHarness {
 		egress:       egress,
 		sess:         sess,
 		peerSend:     peerSend,
+		peerRecv:     peerRecv,
 		dispatch:     make(chan vquicDispatchItem, 32),
 		localCID:     localCID,
 		nextPN:       1,
@@ -95,16 +102,41 @@ func (h *vquicRXHarness) close() {
 	}
 	h.sess.close()
 	h.peerSend.Wipe()
+	h.peerRecv.Wipe()
 }
 
-func (h *vquicRXHarness) drainEgress() {
+func (h *vquicRXHarness) inspectEgressChallenge(pkt vquicEgressPacket) (netip.AddrPort, [8]byte, bool) {
+	if pkt.lease == nil {
+		return netip.AddrPort{}, [8]byte{}, false
+	}
+	data, ok := pkt.lease.Bytes(pkt.n)
+	if !ok {
+		return netip.AddrPort{}, [8]byte{}, false
+	}
+	wireCopy := append([]byte(nil), data...)
+	selectCipher := func(bool) *dataplanevquic.PacketCipher { return h.peerRecv }
+	_, _, plain, err := dataplanevquic.OpenShortHeaderPacketInPlaceWithDCIDLen(wireCopy, dataplanevquic.ConnIDLen, h.peerRecv, selectCipher, 0)
+	if err != nil {
+		return netip.AddrPort{}, [8]byte{}, false
+	}
+	var pf dataplanevquic.ParsedFrames
+	if dataplanevquic.ParseFramesInto(plain, &pf, false) != nil || !pf.HasPathChallenge {
+		return netip.AddrPort{}, [8]byte{}, false
+	}
+	return pkt.remote, pf.PathChallenge, true
+}
+
+func (h *vquicRXHarness) drainEgress() (challengeRemote netip.AddrPort, challengeToken [8]byte, hasChallenge bool) {
 	var batch [16]vquicEgressPacket
 	for {
 		n := h.egress.popBatch(batch[:])
 		if n == 0 {
-			return
+			return challengeRemote, challengeToken, hasChallenge
 		}
 		for i := range n {
+			if r, tok, ok := h.inspectEgressChallenge(batch[i]); ok {
+				challengeRemote, challengeToken, hasChallenge = r, tok, true
+			}
 			if batch[i].lease != nil {
 				batch[i].lease.Release()
 				batch[i].lease = nil
@@ -126,10 +158,30 @@ func (h *vquicRXHarness) buildPacket(from netip.AddrPort) vquicWirePacket {
 	return vquicWirePacket{pn: pn, wire: wire, sentFrom: from}
 }
 
-func (h *vquicRXHarness) deliver(wire []byte, from netip.AddrPort) ([]uint64, netip.AddrPort) {
+func (h *vquicRXHarness) buildPathResponsePacket(from netip.AddrPort, token [8]byte) vquicWirePacket {
+	pn := h.nextPN
+	h.nextPN++
+	payload := dataplanevquic.AppendPathResponseFrame(nil, token)
+	wire, err := dataplanevquic.BuildShortHeaderPacketTo(nil, h.localCID, pn, 2, h.peerSend.KeyPhase(), payload, h.peerSend)
+	if err != nil {
+		panic(err)
+	}
+	return vquicWirePacket{pn: pn, wire: wire, sentFrom: from}
+}
+
+func (h *vquicRXHarness) deliver(wire []byte, from netip.AddrPort) ([]uint64, netip.AddrPort, uint64) {
 	pktCopy := append([]byte(nil), wire...)
 	h.mgr.processShortHeaderPacketForSession(h.sess, pktCopy, from, &h.parsed, h.dispatch)
-	h.drainEgress()
+	chRemote, chToken, hasChallenge := h.drainEgress()
+	var respPN uint64
+	if hasChallenge && chRemote == from {
+		// Peer echoes PATH_RESPONSE from the migrated address to complete RFC 9000 validation.
+		resp := h.buildPathResponsePacket(from, chToken)
+		respPN = resp.pn
+		respCopy := append([]byte(nil), resp.wire...)
+		h.mgr.processShortHeaderPacketForSession(h.sess, respCopy, from, &h.parsed, h.dispatch)
+		h.drainEgress()
+	}
 	var got []uint64
 	for len(h.dispatch) > 0 {
 		item := <-h.dispatch
@@ -144,7 +196,7 @@ func (h *vquicRXHarness) deliver(wire []byte, from netip.AddrPort) ([]uint64, ne
 	h.sess.mu.Lock()
 	remote := h.sess.remote
 	h.sess.mu.Unlock()
-	return got, remote
+	return got, remote, respPN
 }
 
 type vquicRXModel struct {
@@ -171,6 +223,7 @@ func TestVQUICShortHeaderKeyPhaseReplayAndMigrationStateful(t *testing.T) {
 
 	type sendRes struct {
 		pn        uint64
+		respPN    uint64
 		sentFrom  netip.AddrPort
 		delivered []uint64
 		remote    netip.AddrPort
@@ -182,8 +235,8 @@ func TestVQUICShortHeaderKeyPhaseReplayAndMigrationStateful(t *testing.T) {
 			pkt := h.buildPacket(from)
 			pkt.delivered = true
 			h.sent = append(h.sent, pkt)
-			got, curRemote := h.deliver(pkt.wire, from)
-			return sendRes{pn: pkt.pn, delivered: got, remote: curRemote}
+			got, curRemote, respPN := h.deliver(pkt.wire, from)
+			return sendRes{pn: pkt.pn, respPN: respPN, delivered: got, remote: curRemote}
 		},
 		func(m *vquicRXModel, addrIdx int, res sendRes) error {
 			m.sentCount++
@@ -192,9 +245,10 @@ func TestVQUICShortHeaderKeyPhaseReplayAndMigrationStateful(t *testing.T) {
 			}
 			m.seen[res.pn] = true
 			m.deliveredInCurrentPhase++
-			if !m.hasRecv || res.pn > m.largestRecvPN {
+			maxPN := max(res.pn, res.respPN)
+			if !m.hasRecv || maxPN > m.largestRecvPN {
 				m.hasRecv = true
-				m.largestRecvPN = res.pn
+				m.largestRecvPN = maxPN
 				m.remote = migratedRemotes[addrIdx]
 			}
 			if res.remote != m.remote {
@@ -246,8 +300,8 @@ func TestVQUICShortHeaderKeyPhaseReplayAndMigrationStateful(t *testing.T) {
 			h.delayedBuffer = append(h.delayedBuffer[:idx], h.delayedBuffer[idx+1:]...)
 			pkt.delivered = true
 			h.sent = append(h.sent, pkt)
-			got, curRemote := h.deliver(pkt.wire, pkt.sentFrom)
-			return sendRes{pn: pkt.pn, sentFrom: pkt.sentFrom, delivered: got, remote: curRemote}
+			got, curRemote, respPN := h.deliver(pkt.wire, pkt.sentFrom)
+			return sendRes{pn: pkt.pn, respPN: respPN, sentFrom: pkt.sentFrom, delivered: got, remote: curRemote}
 		},
 		func(m *vquicRXModel, _ int, res sendRes) error {
 			m.delayedCount--
@@ -262,9 +316,10 @@ func TestVQUICShortHeaderKeyPhaseReplayAndMigrationStateful(t *testing.T) {
 					return fmt.Errorf("delayed pn=%d duplicated", res.pn)
 				}
 				m.seen[res.pn] = true
+				maxPN := max(res.pn, res.respPN)
 				if !m.hasRecv || res.pn > m.largestRecvPN {
 					m.hasRecv = true
-					m.largestRecvPN = res.pn
+					m.largestRecvPN = maxPN
 					m.remote = res.sentFrom
 					if res.remote != m.remote {
 						return fmt.Errorf("new largest delayed pn=%d remote=%v, want %v", res.pn, res.remote, m.remote)
@@ -299,8 +354,8 @@ func TestVQUICShortHeaderKeyPhaseReplayAndMigrationStateful(t *testing.T) {
 			if a.spoof {
 				from = attackerRemote
 			}
-			got, curRemote := h.deliver(pkt.wire, from)
-			return sendRes{pn: pkt.pn, delivered: got, remote: curRemote}
+			got, curRemote, respPN := h.deliver(pkt.wire, from)
+			return sendRes{pn: pkt.pn, respPN: respPN, delivered: got, remote: curRemote}
 		},
 		func(m *vquicRXModel, a replayArgs, res sendRes) error {
 			if len(res.delivered) != 0 {
@@ -456,7 +511,7 @@ func TestVQUICReplayFloorCutoffSurvivesRangeEvictionAndMerge(t *testing.T) {
 	// three singleton ranges ([1,1], [3,3], [5,5]), advancing replayFloorPN to 6.
 	for i := 0; i < len(packets); i += 2 {
 		pkt := packets[i]
-		got, _ := h.deliver(pkt.wire, initialRemote)
+		got, _, _ := h.deliver(pkt.wire, initialRemote)
 		if len(got) != 1 || got[0] != pkt.pn {
 			t.Fatalf("fresh odd pn=%d delivered %v, want [%d]", pkt.pn, got, pkt.pn)
 		}
@@ -477,7 +532,7 @@ func TestVQUICReplayFloorCutoffSurvivesRangeEvictionAndMerge(t *testing.T) {
 	// Replaying evicted PNs and delivering old gaps below replayFloorPN must be rejected.
 	for idx := range evictedRanges*2 - 1 {
 		pkt := packets[idx]
-		if got, _ := h.deliver(pkt.wire, initialRemote); len(got) != 0 {
+		if got, _, _ := h.deliver(pkt.wire, initialRemote); len(got) != 0 {
 			t.Fatalf("packet pn=%d below replayFloorPN=%d unexpectedly accepted: %v", pkt.pn, wantFloor, got)
 		}
 	}
@@ -485,7 +540,7 @@ func TestVQUICReplayFloorCutoffSurvivesRangeEvictionAndMerge(t *testing.T) {
 	// Fill all remaining even gaps >= replayFloorPN so all retained ranges coalesce into 1 range.
 	for i := int(wantFloor) - 1; i < len(packets); i += 2 {
 		pkt := packets[i]
-		got, _ := h.deliver(pkt.wire, initialRemote)
+		got, _, _ := h.deliver(pkt.wire, initialRemote)
 		if len(got) != 1 || got[0] != pkt.pn {
 			t.Fatalf("gap even pn=%d delivered %v, want [%d]", pkt.pn, got, pkt.pn)
 		}
@@ -506,7 +561,7 @@ func TestVQUICReplayFloorCutoffSurvivesRangeEvictionAndMerge(t *testing.T) {
 	// must remain permanently rejected.
 	for idx := range evictedRanges*2 - 1 {
 		pkt := packets[idx]
-		if got, _ := h.deliver(pkt.wire, initialRemote); len(got) != 0 {
+		if got, _, _ := h.deliver(pkt.wire, initialRemote); len(got) != 0 {
 			t.Fatalf("after range merge, replayed pn=%d below replayFloorPN=%d unexpectedly accepted: %v", pkt.pn, wantFloor, got)
 		}
 	}

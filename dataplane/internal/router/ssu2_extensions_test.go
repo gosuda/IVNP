@@ -39,16 +39,40 @@ func newSSU2ConfiguredManager(t *testing.T, peers TransportPeerSource) (*SSU2Man
 func TestSSU2PeerTestOutcomeTable(t *testing.T) {
 	endpoint := netip.MustParseAddrPort("198.51.100.7:42000")
 	observed := netip.MustParseAddrPort("198.51.100.7:43000")
-	manager, _ := newSSU2ConfiguredManager(t, nil)
-	resultFor := func(withFive bool, received netip.AddrPort) PeerTestResult {
+	charlie, _, _ := newSSU2TestLocal(t, "127.0.0.1:31099")
+	peers := newTransportTestPeers()
+	if err := peers.AdmitRouterInfo(charlie.Snapshot(), uint64(time.Now().UnixMilli())); err != nil {
+		t.Fatal(err)
+	}
+	manager, local := newSSU2ConfiguredManager(t, peers)
+	localHash := local.Hash()
+	bobHash := foundation.Hash{2}
+	signPhase5 := func(block dataplanessu2.PeerTestBlock) []byte {
+		t.Helper()
+		phase3 := block
+		phase3.Message = 3
+		input, err := dataplanessu2.PeerTestSignatureInput(nil, bobHash[:], localHash[:], phase3)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return charlie.Sign(input)
+	}
+	resultFor := func(withFive bool, signedFive bool, received netip.AddrPort) PeerTestResult {
 		t.Helper()
 		state := &ssu2PeerTestState{
 			nonce:    1,
+			alice:    local.Hash(),
+			bob:      bobHash,
+			charlie:  charlie.Hash(),
 			message4: &dataplanessu2.PeerTestBlock{Message: 4, Address: endpoint},
 			message7: &dataplanessu2.PeerTestBlock{Message: 7, Address: received},
 		}
 		if withFive {
-			state.message5 = &dataplanessu2.PeerTestBlock{Message: 5, Address: endpoint}
+			msg5 := dataplanessu2.PeerTestBlock{Message: 5, Nonce: 1, Timestamp: uint32(time.Now().Unix()), Address: endpoint}
+			if signedFive {
+				msg5.Signature = signPhase5(msg5)
+			}
+			state.message5 = &msg5
 		}
 		manager.mu.Lock()
 		result, done := manager.peerTestResultLocked(state, false)
@@ -58,16 +82,19 @@ func TestSSU2PeerTestOutcomeTable(t *testing.T) {
 		}
 		return result
 	}
-	if result := resultFor(false, endpoint); result.Outcome != PeerTestFirewalled {
+	if result := resultFor(false, false, endpoint); result.Outcome != PeerTestFirewalled {
 		t.Fatalf("4/7 exact without 5 outcome = %v, want FIREWALLED", result.Outcome)
 	}
-	if result := resultFor(false, observed); result.Outcome != PeerTestFirewalled {
+	if result := resultFor(false, false, observed); result.Outcome != PeerTestFirewalled {
 		t.Fatalf("first same-IP port mismatch outcome = %v, want confirmation-pending FIREWALLED", result.Outcome)
 	}
-	if result := resultFor(false, observed); result.Outcome != PeerTestSymmetricNAT {
+	if result := resultFor(false, false, observed); result.Outcome != PeerTestSymmetricNAT {
 		t.Fatalf("confirmed same-IP port mismatch outcome = %v, want SYMNAT", result.Outcome)
 	}
-	if result := resultFor(true, netip.MustParseAddrPort("203.0.113.10:44000")); result.Outcome != PeerTestOK || result.Diagnostic == "" {
+	if result := resultFor(true, false, endpoint); result.Outcome != PeerTestFirewalled || result.Diagnostic != "invalid message 5 signature" {
+		t.Fatalf("unsigned message 5 result = %#v, want FIREWALLED with invalid signature diagnostic", result)
+	}
+	if result := resultFor(true, true, netip.MustParseAddrPort("203.0.113.10:44000")); result.Outcome != PeerTestOK || result.Diagnostic == "" {
 		t.Fatalf("4/5/7 mismatch result = %#v, want OK with diagnostic", result)
 	}
 }

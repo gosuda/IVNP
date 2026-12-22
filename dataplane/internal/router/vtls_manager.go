@@ -106,9 +106,10 @@ type VTLSManager struct {
 	// +checklocks:mu
 	cancel context.CancelFunc
 	// +checklocks:mu
-	err     error
-	done    chan struct{}
-	pending chan struct{}
+	err            error
+	done           chan struct{}
+	pending        chan struct{}
+	inboundPending *inboundPendingTracker
 	// sessionsSnap publishes an immutable COW map for lock-free TX lookups.
 	sessionsSnap atomic.Pointer[map[foundation.Hash]*dataplanevtls.Session]
 	// +checklocks:mu
@@ -211,6 +212,7 @@ func NewVTLSManager(config VTLSManagerConfig) (*VTLSManager, error) {
 		maxSessions:        cmp.Or(config.MaxSessions, defaultVTLSMaxSessions),
 		done:               make(chan struct{}),
 		pending:            make(chan struct{}, cmp.Or(config.MaxPending, defaultVTLSMaxPending)),
+		inboundPending:     newInboundPendingTracker(cmp.Or(config.MaxPending, defaultVTLSMaxPending), defaultMaxInboundPendingPerHost),
 		sessions:           make(map[foundation.Hash]*dataplanevtls.Session),
 		sessionsInbound:    make(map[foundation.Hash]bool),
 		sessionsCreated:    make(map[foundation.Hash]time.Time),
@@ -678,19 +680,21 @@ func (m *VTLSManager) acceptLoop(listener net.Listener) {
 			}
 			return
 		}
-		select {
-		case m.pending <- struct{}{}:
-			m.wg.Go(func() {
-				defer func() { <-m.pending }()
-				m.acceptOne(conn)
-			})
-		default:
+		release, ok := m.inboundPending.acquire(conn.RemoteAddr())
+		if !ok {
 			_ = conn.Close()
+			continue
 		}
+		m.wg.Go(func() {
+			var releaseOnce sync.Once
+			releaseSlot := func() { releaseOnce.Do(release) }
+			defer releaseSlot()
+			m.acceptOne(conn, releaseSlot)
+		})
 	}
 }
 
-func (m *VTLSManager) acceptOne(conn net.Conn) {
+func (m *VTLSManager) acceptOne(conn net.Conn, onFallback func()) {
 	peerAddress := conn.RemoteAddr()
 	defer func() {
 		if recovered := recover(); recovered != nil {
@@ -736,6 +740,7 @@ func (m *VTLSManager) acceptOne(conn net.Conn) {
 		SNIPolicy:        m.sniPolicy,
 		FallbackDial:     m.fallbackDial,
 		FallbackLimiter:  m.fallbackLimiter,
+		OnFallback:       onFallback,
 		WrapEstablished:  m.establishedConn,
 		LocalRouterInfo:  localRI,
 		LocalRouterHash:  localHash,

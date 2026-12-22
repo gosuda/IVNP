@@ -933,10 +933,13 @@ func (r *Router) startReseed(ctx context.Context) <-chan struct{} {
 		r.reseedMu.Unlock()
 		return nil
 	}
+	routerCtx := r.ctx
 	r.wg.Add(1)
 	r.mu.Unlock()
 	go func() {
 		defer r.wg.Done()
+		fetchCtx, stopFetch := linkShutdownContext(ctx, routerCtx)
+		defer stopFetch()
 		var result controlplanereseed.ReseedResult
 		var err error
 		if len(r.cfg.PriorityReseedEndpoints) > 0 {
@@ -944,7 +947,7 @@ func (r *Router) startReseed(ctx context.Context) <-chan struct{} {
 			if timeout <= 0 {
 				timeout = 2 * time.Second
 			}
-			priorityCtx, cancel := context.WithTimeout(ctx, timeout)
+			priorityCtx, cancel := context.WithTimeout(fetchCtx, timeout)
 			result, err = r.deps.Reseed.FetchAny(priorityCtx, r.cfg.PriorityReseedEndpoints, r.deps.Database, uint64(now.UnixMilli()))
 			cancel()
 			if err == nil && result.Admitted > 0 {
@@ -952,18 +955,26 @@ func (r *Router) startReseed(ctx context.Context) <-chan struct{} {
 					r.deps.ReseedOutcome(nil)
 				}
 				anchors := result.Anchors
-				r.wg.Go(func() { r.verifyReseedAnchors(ctx, anchors) })
+				r.wg.Go(func() {
+					anchorCtx, stopAnchor := linkShutdownContext(ctx, routerCtx)
+					defer stopAnchor()
+					r.verifyReseedAnchors(anchorCtx, anchors)
+				})
 				r.finishReseed(done, routersBefore, nil)
 				return
 			}
 		}
 
 		if len(r.cfg.ReseedEndpoints) > 0 {
-			result, err = r.deps.Reseed.FetchAny(ctx, r.cfg.ReseedEndpoints, r.deps.Database, uint64(now.UnixMilli()))
+			result, err = r.deps.Reseed.FetchAny(fetchCtx, r.cfg.ReseedEndpoints, r.deps.Database, uint64(now.UnixMilli()))
 		}
 		if err == nil && result.Admitted > 0 {
 			anchors := result.Anchors
-			r.wg.Go(func() { r.verifyReseedAnchors(ctx, anchors) })
+			r.wg.Go(func() {
+				anchorCtx, stopAnchor := linkShutdownContext(ctx, routerCtx)
+				defer stopAnchor()
+				r.verifyReseedAnchors(anchorCtx, anchors)
+			})
 		}
 		if r.deps.ReseedOutcome != nil {
 			r.deps.ReseedOutcome(err)
@@ -971,6 +982,18 @@ func (r *Router) startReseed(ctx context.Context) <-chan struct{} {
 		r.finishReseed(done, routersBefore, err)
 	}()
 	return done
+}
+
+func linkShutdownContext(parent, shutdown context.Context) (context.Context, func()) {
+	if shutdown == nil || shutdown == parent {
+		return parent, func() {}
+	}
+	derived, cancel := context.WithCancel(parent)
+	stop := context.AfterFunc(shutdown, cancel)
+	return derived, func() {
+		stop()
+		cancel()
+	}
 }
 
 // finishReseed records reseed completion and schedules the next allowed

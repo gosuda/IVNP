@@ -17,17 +17,28 @@ func TestOperatingConfigSecurityAndValidationInvariants(t *testing.T) {
 	homun.Check(t, func(t *homun.T) {
 		chosen := t.Choose("mode",
 			homun.Case("sam_bearer_world_readable", func(t *homun.T) {
-				// [sam] bearer_token must count as a bearer credential and reject world-readable
-				// (0644) config files identically to control/http_proxy/socks5/metrics.
+				// [sam] does not authenticate bearer tokens, so ParseOperating must
+				// reject [sam] bearer_token (matching http_proxy and socks5), while
+				// operatingHasBearerCredentials still treats any SAM bearer token as
+				// sensitive and [control] bearer_token rejects world-readable (0644) files.
 				token := t.Draw("token", gen.StringAlphaNum(16, 32))
-				content := "[sam]\nbearer_token = " + token + "\n"
+				samContent := "[sam]\nbearer_token = " + token + "\n"
+				if _, err := ParseOperating(samContent, filepath.Join(t.TempDir(), "ivnp.conf")); err == nil {
+					t.FailureID("config:sam_bearer_token_accepted")
+					t.Fatalf("ParseOperating([sam] bearer_token) unexpectedly succeeded")
+				}
+				if !operatingHasBearerCredentials(Operating{SAM: Listener{BearerToken: token}}) {
+					t.FailureID("config:sam_bearer_token_missing_from_has_bearer")
+					t.Fatalf("operatingHasBearerCredentials returned false for SAM.BearerToken")
+				}
+				content := "[control]\nbearer_token = " + token + "\n"
 				parsed, err := ParseOperating(content, filepath.Join(t.TempDir(), "ivnp.conf"))
 				if err != nil {
-					t.Fatalf("ParseOperating([sam] bearer_token): %v", err)
+					t.Fatalf("ParseOperating([control] bearer_token): %v", err)
 				}
 				if !operatingHasBearerCredentials(parsed) {
-					t.FailureID("config:sam_bearer_token_missing_from_has_bearer")
-					t.Fatalf("operatingHasBearerCredentials returned false for [sam] bearer_token")
+					t.FailureID("config:control_bearer_token_missing_from_has_bearer")
+					t.Fatalf("operatingHasBearerCredentials returned false for [control] bearer_token")
 				}
 				if runtime.GOOS != "windows" {
 					cfgPath := filepath.Join(t.TempDir(), "ivnp.conf")
@@ -39,8 +50,8 @@ func TestOperatingConfigSecurityAndValidationInvariants(t *testing.T) {
 						t.Fatalf("Chmod: %v", err)
 					}
 					if _, err := LoadOperating(cfgPath); err == nil {
-						t.FailureID("config:sam_bearer_token_allows_world_readable_file")
-						t.Fatalf("LoadOperating accepted world-readable (0644) config containing [sam] bearer_token")
+						t.FailureID("config:control_bearer_token_allows_world_readable_file")
+						t.Fatalf("LoadOperating accepted world-readable (0644) config containing [control] bearer_token")
 					}
 				}
 			}),

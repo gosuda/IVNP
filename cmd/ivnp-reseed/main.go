@@ -17,6 +17,7 @@ import (
 	"io"
 	"log/slog"
 	"math/big"
+	"net"
 	"net/http"
 	"net/netip"
 	"os"
@@ -344,14 +345,19 @@ func run(args []string, stdout, stderr io.Writer) int {
 			if addr == "" {
 				continue
 			}
+			ln, lnErr := listenHardenedTCP(addr)
+			if lnErr != nil {
+				logger.Error("failed to bind reseed HTTP listener", "listen", addr, "error", lnErr)
+				return 1
+			}
 			srv := newPublicHTTPServer(addr, server)
 			httpServers = append(httpServers, srv)
-			go func(s *http.Server) {
-				logger.Info("starting reseed HTTP server", "listen", s.Addr)
-				if srvErr := s.ListenAndServe(); srvErr != nil && srvErr != http.ErrServerClosed {
+			go func(s *http.Server, l net.Listener) {
+				logger.Info("starting reseed HTTP server", "listen", l.Addr().String())
+				if srvErr := s.Serve(l); srvErr != nil && srvErr != http.ErrServerClosed {
 					logger.Error("HTTP server failed", "listen", s.Addr, "error", srvErr)
 				}
-			}(srv)
+			}(srv, ln)
 		}
 	}
 
@@ -681,13 +687,18 @@ func run(args []string, stdout, stderr io.Writer) int {
 			logger.Error("failed to initialize reseed admin server", "error", adminErr)
 			return 2
 		}
+		adminLn, adminBindErr := listenHardenedTCP(*adminListen)
+		if adminBindErr != nil {
+			logger.Error("failed to bind reseed admin HTTP listener", "listen", *adminListen, "error", adminBindErr)
+			return 1
+		}
 		adminHTTPServer = newAdminHTTPServer(*adminListen, adminHandler)
-		go func(s *http.Server) {
-			logger.Info("starting reseed admin HTTP server", "listen", s.Addr)
-			if srvErr := s.ListenAndServe(); srvErr != nil && srvErr != http.ErrServerClosed {
+		go func(s *http.Server, l net.Listener) {
+			logger.Info("starting reseed admin HTTP server", "listen", l.Addr().String())
+			if srvErr := s.Serve(l); srvErr != nil && srvErr != http.ErrServerClosed {
 				logger.Error("reseed admin HTTP server failed", "listen", s.Addr, "error", srvErr)
 			}
-		}(adminHTTPServer)
+		}(adminHTTPServer, adminLn)
 	}
 
 	if err := refreshPass(ctx); err != nil {
@@ -699,13 +710,18 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 
 	if *pprofAddr != "" {
+		pprofLn, pprofBindErr := bindPprofListener(*pprofAddr)
+		if pprofBindErr != nil {
+			logger.Error("failed to bind pprof listener", "listen", *pprofAddr, "error", pprofBindErr)
+			return 1
+		}
 		pprofServer = newPprofServer(*pprofAddr)
-		go func() {
-			logger.Info("starting pprof server", "listen", *pprofAddr)
-			if srvErr := servePprof(pprofServer); srvErr != nil && srvErr != http.ErrServerClosed {
-				logger.Error("pprof server failed", "listen", *pprofAddr, "error", srvErr)
+		go func(s *http.Server, l net.Listener) {
+			logger.Info("starting pprof server", "listen", l.Addr().String())
+			if srvErr := s.Serve(l); srvErr != nil && srvErr != http.ErrServerClosed {
+				logger.Error("pprof server failed", "listen", s.Addr, "error", srvErr)
 			}
-		}()
+		}(pprofServer, pprofLn)
 	}
 
 	// Epoch-aligned packaging: bundle builds fire on fixed wall-clock

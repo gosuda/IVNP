@@ -47,18 +47,19 @@ type nodeService interface {
 
 type Daemon struct {
 	*controlplane.Controller
-	config          state.ConfigurationOperating
-	registry        *observability.Registry
-	listener        Listener
-	services        []nodeService
-	addressBook     *client.AddressBookService
-	samServer       *client.SimpleAnonymousMessagingServer
-	control         *client.ClientControl
-	httpProxy       *client.ClientHTTPProxy
-	socks5          *client.ClientSOCKS5Proxy
-	metrics         *http.Server
-	metricsListener net.Listener
-	embedded        bool
+	config               state.ConfigurationOperating
+	registry             *observability.Registry
+	listener             Listener
+	services             []nodeService
+	addressBook          *client.AddressBookService
+	addressBookTransport *http.Transport
+	samServer            *client.SimpleAnonymousMessagingServer
+	control              *client.ClientControl
+	httpProxy            *client.ClientHTTPProxy
+	socks5               *client.ClientSOCKS5Proxy
+	metrics              *http.Server
+	metricsListener      net.Listener
+	embedded             bool
 	// +checklocks:mu
 	proxyEndpoint destination.DestinationEndpoint
 	mu            sync.Mutex
@@ -78,7 +79,7 @@ type Daemon struct {
 }
 
 func New(cfg state.ConfigurationOperating, options Options) (*Daemon, error) {
-	invalid := (cfg.HTTPProxy.BearerToken != "" || cfg.SOCKS5.BearerToken != "") ||
+	invalid := (cfg.HTTPProxy.BearerToken != "" || cfg.SOCKS5.BearerToken != "" || cfg.SAM.BearerToken != "") ||
 		(cfg.HTTPProxy.Enabled && !loopbackEndpoint(cfg.HTTPProxy.Address)) ||
 		(cfg.SOCKS5.Enabled && !loopbackEndpoint(cfg.SOCKS5.Address)) ||
 		(cfg.SAM.Enabled && (!loopbackEndpoint(cfg.SAM.Address) || (cfg.SAM.UDPAddress.Host != "" && !loopbackEndpoint(cfg.SAM.UDPAddress)))) ||
@@ -120,7 +121,8 @@ func New(cfg state.ConfigurationOperating, options Options) (*Daemon, error) {
 		}
 		addressBookHTTPClient := options.HTTPClient
 		if addressBookHTTPClient == nil {
-			addressBookHTTPClient = &http.Client{Transport: newAddressBookTransport(core, d)}
+			d.addressBookTransport = newAddressBookTransport(core, d)
+			addressBookHTTPClient = &http.Client{Transport: d.addressBookTransport}
 		}
 		d.addressBook, err = client.AddressBookNewService(client.AddressBookConfig{
 			PrivateHostsPath: cfg.AddressBook.PrivateHostsPath, UserHostsPath: cfg.AddressBook.UserHostsPath,
@@ -338,6 +340,9 @@ func (d *Daemon) closeResources() error {
 		if endpoint != nil {
 			result = errors.Join(result, endpoint.Close())
 		}
+		if d.addressBookTransport != nil {
+			d.addressBookTransport.CloseIdleConnections()
+		}
 		d.closeErr = errors.Join(result, d.Controller.Close())
 	})
 	return d.closeErr
@@ -533,7 +538,10 @@ func newAddressBookTransport(core *controlplane.Controller, d *Daemon) *http.Tra
 			d.SetMultipathTCP(false)
 			return d.DialContext(ctx, network, addr)
 		},
-		DisableCompression: false,
-		ForceAttemptHTTP2:  true,
+		DisableCompression:    false,
+		ForceAttemptHTTP2:     true,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: 30 * time.Second,
 	}
 }

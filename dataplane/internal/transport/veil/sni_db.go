@@ -567,6 +567,9 @@ func ParseSNIClassNames(raw string) (SNIClassMask, error) {
 		case "all":
 			mask |= ClassAll
 		default:
+			if !strings.HasPrefix(token, "0x") {
+				return 0, ErrInvalidClassMask
+			}
 			parsed, err := ParseSNIClassMask(token)
 			if err != nil {
 				return 0, ErrInvalidClassMask

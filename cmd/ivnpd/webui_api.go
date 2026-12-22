@@ -507,6 +507,15 @@ func (s *WebUIServer) handleNetDB(w http.ResponseWriter, r *http.Request) {
 		limit = parsed
 	}
 	current := s.requestNode(r)
+	snapshot := current.RegistrySnapshot()
+	if !s.peerIdentitiesVisible(r) {
+		writeJSONResponse(w, http.StatusOK, netDBResponse{
+			TotalRouters: snapshot.NetDB.Routers, FloodfillRouters: snapshot.NetDB.Floodfills,
+			LookupsTotal: snapshot.NetDB.Lookups, LookupsFailed: snapshot.NetDB.LookupFailures,
+			Matched: 0, Routers: []netDBRouterItem{},
+		})
+		return
+	}
 	query := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("q")))
 	now := uint64(time.Now().UnixMilli())
 	var top []controlplane.NetworkDatabaseRouterRef
@@ -534,7 +543,6 @@ func (s *WebUIServer) handleNetDB(w http.ResponseWriter, r *http.Request) {
 	for _, router := range top {
 		items = append(items, netDBRouterView(router, now))
 	}
-	snapshot := current.RegistrySnapshot()
 	writeJSONResponse(w, http.StatusOK, netDBResponse{
 		TotalRouters: snapshot.NetDB.Routers, FloodfillRouters: snapshot.NetDB.Floodfills,
 		LookupsTotal: snapshot.NetDB.Lookups, LookupsFailed: snapshot.NetDB.LookupFailures,
@@ -885,19 +893,6 @@ func netDBAddressHostPort(options foundation.Mapping) (host, port []byte) {
 			return host, port
 		}
 	}
-}
-
-func netDBRouterMatches(item netDBRouterItem, query string) bool {
-	if strings.Contains(strings.ToLower(item.Hash), query) || strings.Contains(item.B32, query) ||
-		strings.Contains(strings.ToLower(item.Version), query) || strings.Contains(strings.ToLower(item.Caps), query) {
-		return true
-	}
-	for _, value := range item.Addresses {
-		if strings.Contains(strings.ToLower(value), query) {
-			return true
-		}
-	}
-	return false
 }
 
 func mappingValue(mapping foundation.Mapping, wanted string) string {

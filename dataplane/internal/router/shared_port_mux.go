@@ -413,38 +413,52 @@ func (b *sharedStreamBinding) failAllRoutes(err error) {
 
 func (b *sharedStreamBinding) classifyAndDispatch(conn net.Conn) {
 	_ = conn.SetReadDeadline(time.Now().Add(sharedTCPPeekTimeout))
-	var hdr [5]byte
-	if _, err := io.ReadFull(conn, hdr[:]); err != nil {
+	var buf [ntcp2.SessionRequestCiphertextLen]byte
+	n, readErr := conn.Read(buf[:])
+	if n == 0 {
 		_ = conn.Close()
 		return
 	}
 
-	isTLSRecord := hdr[0] == veil.TLSRecordHandshake &&
-		hdr[1] == 0x03 &&
-		(hdr[2] == 0x01 || hdr[2] == 0x03)
+	if buf[0] == veil.TLSRecordHandshake {
+		if b.dispatchTLSOrFallback(conn, buf[:], n, readErr) {
+			return
+		}
+	}
 
-	if isTLSRecord {
-		recLen := int(binary.BigEndian.Uint16(hdr[3:5]))
-		if recLen > 0 && recLen <= sharedTCPMaxClientHelloRec {
-			full := make([]byte, 5+recLen)
-			copy(full[:5], hdr[:])
-			if _, err := io.ReadFull(conn, full[5:]); err != nil {
-				_ = conn.Close()
-				return
-			}
+	hasNTCP2, fallbackRoute := b.streamRouteCapabilities()
+	if !hasNTCP2 {
+		if fallbackRoute != nil {
 			_ = conn.SetReadDeadline(time.Time{})
-			if target := b.matchTLSClientHello(full[5:], full); target != nil {
-				target.enqueue(&prefixedConn{Conn: conn, prefix: full})
+			fallbackRoute.enqueue(&prefixedConn{Conn: conn, prefix: append([]byte(nil), buf[:n]...)})
+			return
+		}
+		_ = conn.Close()
+		return
+	}
+
+	if n < len(buf) && readErr == nil {
+		if fallbackRoute != nil {
+			_ = conn.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+		}
+		extra, moreErr := io.ReadFull(conn, buf[n:])
+		n += extra
+		if moreErr != nil {
+			if fallbackRoute != nil {
+				_ = conn.SetReadDeadline(time.Time{})
+				fallbackRoute.enqueue(&prefixedConn{Conn: conn, prefix: append([]byte(nil), buf[:n]...)})
 				return
 			}
 			_ = conn.Close()
 			return
 		}
 	}
-
-	var buf [ntcp2.SessionRequestCiphertextLen]byte
-	copy(buf[:5], hdr[:])
-	if _, err := io.ReadFull(conn, buf[5:]); err != nil {
+	if n < len(buf) {
+		if fallbackRoute != nil {
+			_ = conn.SetReadDeadline(time.Time{})
+			fallbackRoute.enqueue(&prefixedConn{Conn: conn, prefix: append([]byte(nil), buf[:n]...)})
+			return
+		}
 		_ = conn.Close()
 		return
 	}
@@ -454,6 +468,67 @@ func (b *sharedStreamBinding) classifyAndDispatch(conn net.Conn) {
 		return
 	}
 	_ = conn.Close()
+}
+
+func (b *sharedStreamBinding) dispatchTLSOrFallback(conn net.Conn, buf []byte, n int, readErr error) bool {
+	if n < 5 && readErr == nil {
+		extra, hdrErr := io.ReadFull(conn, buf[n:5])
+		n += extra
+		readErr = hdrErr
+	}
+	if n < 5 {
+		if _, fallback := b.streamRouteCapabilities(); fallback != nil {
+			_ = conn.SetReadDeadline(time.Time{})
+			fallback.enqueue(&prefixedConn{Conn: conn, prefix: append([]byte(nil), buf[:n]...)})
+			return true
+		}
+		return false
+	}
+	isTLS13Compat := buf[1] == 0x03 && (buf[2] == 0x01 || buf[2] == 0x03)
+	recLen := int(binary.BigEndian.Uint16(buf[3:5]))
+	if !isTLS13Compat || recLen == 0 || recLen > sharedTCPMaxClientHelloRec {
+		return false
+	}
+	total := 5 + recLen
+	full := make([]byte, total)
+	copied := min(n, total)
+	copy(full[:copied], buf[:copied])
+	if copied < total {
+		if readErr != nil {
+			_ = conn.Close()
+			return true
+		}
+		if _, err := io.ReadFull(conn, full[copied:]); err != nil {
+			_ = conn.Close()
+			return true
+		}
+	}
+	if n > total {
+		full = append(full, buf[total:n]...)
+	}
+	_ = conn.SetReadDeadline(time.Time{})
+	if target := b.matchTLSClientHello(full[5:total], full); target != nil {
+		target.enqueue(&prefixedConn{Conn: conn, prefix: full})
+		return true
+	}
+	_ = conn.Close()
+	return true
+}
+
+func (b *sharedStreamBinding) streamRouteCapabilities() (hasNTCP2 bool, fallbackRoute *sharedStreamListener) {
+	var stackRoutes [16]*sharedStreamListener
+	routes := b.snapshotRoutes(stackRoutes[:0])
+	for _, route := range routes {
+		switch route.protocol {
+		case StreamProtocolNTCP2:
+			hasNTCP2 = true
+		case StreamProtocolVTLS:
+			if fallbackRoute == nil || preferFallback(route.fallback, route.fallbackPriority, route.networkID, fallbackRoute.fallback, fallbackRoute.fallbackPriority, fallbackRoute.networkID) {
+				fallbackRoute = route
+			}
+		}
+	}
+	return hasNTCP2, fallbackRoute
 }
 
 func preferFallback(candFallback bool, candPriority int, candNetID uint8, curFallback bool, curPriority int, curNetID uint8) bool {
@@ -1418,6 +1493,18 @@ func (b *sharedUDPBinding) dispatchDatagram(pkt []byte, remote netip.AddrPort) (
 				return ssu2Route, false
 			}
 			return fallbackRoute, false
+		}
+		// Non-v1 QUIC Long Headers (RFC 9369 QUIC v2, GREASE version probes) must reach
+		// the VQUIC fallback route so the HTTP/3 origin emits RFC 9000 Version Negotiation.
+		if len(pkt) >= 24 && pkt[0]&0xc0 == 0xc0 {
+			if _, version, _, _, ok := dataplanevquic.PeekLongHeader(pkt); ok && version != dataplanevquic.QUICVersion1 {
+				if ssu2Route := b.matchSSU2Routes(snap.ssu2, pkt, remote); ssu2Route != nil {
+					return ssu2Route, false
+				}
+				if fallbackRoute := b.selectVQUICFallbackRoute(); fallbackRoute != nil {
+					return fallbackRoute, false
+				}
+			}
 		}
 	}
 

@@ -228,7 +228,6 @@ func (h *Health) probeActive(ctx context.Context, pair CircuitPair, peer foundat
 				clear(h.lastProbe)
 			}
 		}
-		h.lastProbe[info.Token] = now
 	}
 	id := h.nextPendingIDLocked()
 	probe := pendingProbe{outboundID: pair.OutboundID, circuit: info.Token, inboundLocalID: pair.InboundLocalID, sentAt: now, deadline: deadline}
@@ -254,6 +253,9 @@ func (h *Health) probeActive(ctx context.Context, pair CircuitPair, peer foundat
 		if inEntry, inOK := h.pool.Get(pair.InboundLocalID, now); inOK {
 			probe.inboundCircuit = inEntry.Circuit
 		}
+	}
+	if h.minProbeInterval > 0 {
+		h.lastProbe[info.Token] = now
 	}
 	h.pending[id] = probe
 	h.mu.Unlock()
@@ -500,34 +502,41 @@ func (h *Health) failExplicit(ctx context.Context, probe pendingProbe, outIncrem
 	if h.metrics != nil {
 		h.metrics.IncTunnelProbeTimeout()
 	}
-	h.pool.UpdateProbeOutcome(probe.outboundID, false, 0)
-	if probe.inboundLocalID != 0 {
+	if outIncrement > 0 {
+		h.pool.UpdateProbeOutcome(probe.outboundID, false, 0)
+	}
+	if inIncrement > 0 && probe.inboundLocalID != 0 {
 		h.pool.UpdateProbeOutcome(probe.inboundLocalID, false, 0)
 	}
 	h.record(probe, false, 0)
 	h.mu.Lock()
 	delete(h.lastProbe, probe.circuit)
-	outFailures := h.failures[probe.circuit] + outIncrement
-	h.failures[probe.circuit] = outFailures
-	var inFailures uint8
-	if probe.inboundCircuit != (dataplane.TunnelCircuitToken{}) {
+	var outFailures, inFailures uint8
+	if outIncrement > 0 {
+		outFailures = h.failures[probe.circuit] + outIncrement
+		h.failures[probe.circuit] = outFailures
+	}
+	if inIncrement > 0 && probe.inboundCircuit != (dataplane.TunnelCircuitToken{}) {
 		inFailures = h.failures[probe.inboundCircuit] + inIncrement
 		h.failures[probe.inboundCircuit] = inFailures
 	}
-	outFailed := outFailures >= h.failureThreshold
-	inFailed := inFailures >= h.failureThreshold
-	if !outFailed && !inFailed {
-		h.mu.Unlock()
-		return nil
-	}
+	outFailed := outIncrement > 0 && outFailures >= h.failureThreshold
+	inFailed := inIncrement > 0 && probe.inboundCircuit != (dataplane.TunnelCircuitToken{}) && inFailures >= h.failureThreshold
 	if outFailed {
 		delete(h.failures, probe.circuit)
 	}
-	if inFailed && probe.inboundCircuit != (dataplane.TunnelCircuitToken{}) {
+	if inFailed {
 		delete(h.failures, probe.inboundCircuit)
 	}
+	needPrune := len(h.failures) >= max(h.max*4, 256)
 	h.mu.Unlock()
 	now := h.now()
+	if needPrune {
+		h.pruneStaleFailures(now)
+	}
+	if !outFailed && !inFailed {
+		return nil
+	}
 	var outEntry, inEntry Entry
 	var haveOutEntry, haveInEntry bool
 	if outFailed {
@@ -574,4 +583,20 @@ func (h *Health) record(probe pendingProbe, success bool, latency uint64) {
 	for index := range int(probe.peerCount) {
 		h.profiles.Record(probe.peers[index], Observation{Kind: DeliveryObservation, Success: success, LatencyMillis: latency, AtMillis: h.now()})
 	}
+}
+
+// +checklocksexclude:h.mu
+func (h *Health) pruneStaleFailures(now uint64) {
+	entries := h.pool.Snapshot(now)
+	live := make(map[dataplane.TunnelCircuitToken]struct{}, len(entries))
+	for _, entry := range entries {
+		live[entry.Circuit] = struct{}{}
+	}
+	h.mu.Lock()
+	for token := range h.failures {
+		if _, ok := live[token]; !ok {
+			delete(h.failures, token)
+		}
+	}
+	h.mu.Unlock()
 }

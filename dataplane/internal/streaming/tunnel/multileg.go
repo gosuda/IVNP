@@ -282,6 +282,8 @@ func (n *TunnelNetwork) dialMultiLeg(
 	defer func() {
 		if err != nil {
 			connection.abort(false)
+			connection.closeApplication()
+			connection.drainReads()
 		}
 	}()
 

@@ -169,6 +169,19 @@ func (s *samSession) acceptLoop(listener net.Listener, incoming <-chan acceptRes
 		if haveHeld && held.connection != nil {
 			_ = held.connection.Close()
 		}
+		for {
+			select {
+			case item, ok := <-incoming:
+				if !ok {
+					return
+				}
+				if item.connection != nil {
+					_ = item.connection.Close()
+				}
+			default:
+				return
+			}
+		}
 	}()
 	for {
 		for pending.len() != 0 && pending.peek().ctx.Err() != nil {

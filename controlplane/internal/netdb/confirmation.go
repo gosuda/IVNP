@@ -341,6 +341,7 @@ func (p *confirmedPublication) maintain(ctx context.Context, force bool) (int, e
 	var first error
 	stop := false
 	for !stop {
+		now = p.now()
 		batch := make([]publicationSend, 0, p.targetK)
 		for len(batch) < p.targetK {
 			if err := ctx.Err(); err != nil {
@@ -359,7 +360,7 @@ func (p *confirmedPublication) maintain(ctx context.Context, force bool) (int, e
 				// the pass failed synchronously (for example a crossed-dial
 				// reset), use a short send-retry backoff rather than locking
 				// out publication for the full confirmation timeout.
-				p.armBackoffLocked(now)
+				p.armBackoffLocked(p.now())
 				p.mu.Unlock()
 				break
 			}
@@ -400,14 +401,15 @@ func (p *confirmedPublication) maintain(ctx context.Context, force bool) (int, e
 
 				continue
 			}
-			message := foundation.I2NPMessage{Header: foundation.I2NPHeader{Type: foundation.I2NPDatabaseStore, ID: p.messageID(), Expiration: saturatingAdd(now, leaseSetPublicationEnvelopeLifetime)}, Payload: payload}
+			sendNow := p.now()
+			message := foundation.I2NPMessage{Header: foundation.I2NPHeader{Type: foundation.I2NPDatabaseStore, ID: p.messageID(), Expiration: saturatingAdd(sendNow, leaseSetPublicationEnvelopeLifetime)}, Payload: payload}
 			p.mu.Lock()
 			if p.generation != generation {
 				p.mu.Unlock()
 				p.registry.retire(token)
 				continue
 			}
-			p.attempts[token] = publicationAttempt{token: token, target: target, sentAt: now, deadline: saturatingAdd(now, PublicationConfirmTimeout)}
+			p.attempts[token] = publicationAttempt{token: token, target: target, sentAt: sendNow, deadline: saturatingAdd(sendNow, PublicationConfirmTimeout)}
 			p.dispatched++
 			p.mu.Unlock()
 			if metrics := p.database.Metrics(); metrics != nil {

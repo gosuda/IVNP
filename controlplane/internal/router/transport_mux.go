@@ -1040,13 +1040,13 @@ func (m *TransportMux) countUsableRemoteRouterInfos(now time.Time, limit int) in
 		transportMask |= controlplanenetdb.TransportCapVQUIC
 	}
 	return m.database.Routers().CountUsableTransportPeers(nowMillis, limit, transportMask, func(info foundation.NetworkDatabaseRouterInfo) bool {
-		if m.vquic != nil && veilPeerCapable(m.vquic, info, nowMillis, dataplane.RouterVQUICPeerCapable) {
+		if m.vquic != nil && veilPeerCapable(m.vquic, info, nowMillis, dataplane.RouterVQUICPeerCapable) && peerReachableByManager(m.vquic, info) {
 			return true
 		}
-		if m.vtls != nil && veilPeerCapable(m.vtls, info, nowMillis, dataplane.RouterVTLSPeerCapable) {
+		if m.vtls != nil && veilPeerCapable(m.vtls, info, nowMillis, dataplane.RouterVTLSPeerCapable) && peerReachableByManager(m.vtls, info) {
 			return true
 		}
-		if m.ntcp2 != nil && dataplane.RouterNTCP2PeerCapable(info, nowMillis) {
+		if m.ntcp2 != nil && dataplane.RouterNTCP2PeerCapable(info, nowMillis) && peerReachableByManager(m.ntcp2, info) {
 			return true
 		}
 		return m.ssu2 != nil && dataplane.RouterSSU2PeerCapable(info, nowSeconds)
@@ -1169,7 +1169,7 @@ func (m *TransportMux) capabilities(peer foundation.Hash) (transportCapabilities
 	if m.vtls != nil && veilPeerCapable(m.vtls, ref.Info, nowMillis, dataplane.RouterVTLSPeerCapable) && peerReachableByManager(m.vtls, ref.Info) {
 		capabilities.vtls = m.vtls
 	}
-	if m.ntcp2 != nil && dataplane.RouterNTCP2PeerCapable(ref.Info, nowMillis) {
+	if m.ntcp2 != nil && dataplane.RouterNTCP2PeerCapable(ref.Info, nowMillis) && peerReachableByManager(m.ntcp2, ref.Info) {
 		capabilities.ntcp2 = m.ntcp2
 	}
 	if m.ssu2 != nil && dataplane.RouterSSU2PeerCapable(ref.Info, uint64(now.Unix())) {

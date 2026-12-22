@@ -2267,6 +2267,17 @@ func (m *SSU2Manager) SendPeerTest(ctx context.Context, peer foundation.Hash, te
 	if err != nil {
 		return ErrSSU2Peer
 	}
+	introKey := address.intro[:]
+	if len(introKey) != 32 {
+		return ErrSSU2Peer
+	}
+	return m.sendPeerTestPacketTo(ctx, remote, introKey, test)
+}
+
+func (m *SSU2Manager) sendPeerTestPacketTo(ctx context.Context, remote *net.UDPAddr, introKey []byte, test dataplanessu2.PeerTestBlock) error {
+	if len(introKey) != 32 || remote == nil {
+		return ErrSSU2Peer
+	}
 	var payloadStorage [dataplanessu2.MaxIPv4PacketLen]byte
 	payload, err := ssu2DateTimeBlockTo(payloadStorage[:0], m.now())
 	if err != nil {
@@ -2286,11 +2297,78 @@ func (m *SSU2Manager) SendPeerTest(ctx context.Context, peer foundation.Hash, te
 	}
 
 	var packetStorage [dataplanessu2.MaxIPv4PacketLen]byte
-	packet, err := dataplanessu2.BuildPeerTest(packetStorage[:], address.intro[:], destinationID, sourceID, packetNumber, payload, m.networkID)
+	packet, err := dataplanessu2.BuildPeerTest(packetStorage[:], introKey, destinationID, sourceID, packetNumber, payload, m.networkID)
 	if err != nil {
 		return err
 	}
 	return m.writeRelayToContext(ctx, packet, remote, uint64(test.Nonce))
+}
+
+func (m *SSU2Manager) sendPeerTestToEndpoint(ctx context.Context, peer foundation.Hash, test dataplanessu2.PeerTestBlock, target netip.AddrPort) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if test.Message < 5 || test.Message > 7 || m.peers == nil || !target.IsValid() || target.Port() == 0 {
+		return ErrSSU2Peer
+	}
+	m.mu.RLock()
+	running := m.runningLocked()
+	m.mu.RUnlock()
+	if !running {
+		return ErrSSU2Session
+	}
+	info, ok := m.peers.RouterInfo(peer)
+	if !ok {
+		return ErrSSU2Peer
+	}
+	introKey, err := selectSSU2IntroKey(info)
+	if err != nil {
+		return err
+	}
+	return m.sendPeerTestPacketTo(ctx, udpAddressFromAddrPort(target), introKey[:], test)
+}
+
+func selectSSU2IntroKey(info foundation.NetworkDatabaseRouterInfo) ([32]byte, error) {
+	var out [32]byte
+	addresses := info.Addresses()
+	for {
+		address, ok, err := addresses.Next()
+		if err != nil {
+			return out, err
+		}
+		if !ok {
+			return out, ErrSSU2Peer
+		}
+		if !bytes.Equal(address.TransportStyle, []byte("SSU")) && !bytes.Equal(address.TransportStyle, []byte("SSU2")) {
+			continue
+		}
+		var intro, version string
+		options := address.Options.Iterator()
+		for {
+			name, value, ok, err := options.Next()
+			if err != nil || !ok {
+				break
+			}
+			switch string(name) {
+			case "i":
+				intro = string(value)
+			case "v":
+				version = string(value)
+			}
+		}
+		if !supportsSSU2Version(version) {
+			continue
+		}
+		introKey, introErr := foundation.DecodeI2PBase64([]byte(intro))
+		if introErr != nil || len(introKey) != 32 {
+			continue
+		}
+		copy(out[:], introKey)
+		return out, nil
+	}
 }
 
 // maybeStartPeerTest activates peer testing for newly established outbound
@@ -2858,10 +2936,11 @@ func (m *SSU2Manager) establishWithClaim(ctx context.Context, peer foundation.Ha
 			return existing, nil
 		}
 		// A degraded session cannot accept new sends. Detach it from the
-		// canonical slot so this establishment supersedes it; it stays in
-		// sessionsByID and keeps draining its congestion window.
+		// canonical slot with a bounded drain deadline so it cannot persist
+		// as an immortal keepalive zombie while this establishment supersedes it.
 		m.mu.Lock()
 		if m.sessionsByPeer[peer] == existing {
+			existing.drainUntilNano.Store(ssu2MonoNano(m.nowLocked().Add(ssu2CrossedDrainTTL)))
 			delete(m.sessionsByPeer, peer)
 			m.publishSessionMapsLocked()
 			m.activeSessions.Store(int32(len(m.sessionsByPeer)))
@@ -3522,7 +3601,8 @@ func (m *SSU2Manager) retransmitLoop() {
 		select {
 		case <-m.contextDone():
 			return
-		case now := <-ticker.C:
+		case <-ticker.C:
+			now := m.now()
 			nextTick = now.Add(tickInterval)
 			m.mu.RLock()
 			sessions = sessions[:0]
@@ -3556,8 +3636,9 @@ func (m *SSU2Manager) retransmitLoop() {
 			m.expireIntroductions(now)
 			m.expireExtensions(now)
 			armDueTimer(now, nextDue)
-		case now := <-dueC:
+		case <-dueC:
 			dueC = nil
+			now := m.now()
 			m.mu.RLock()
 			sessions = sessions[:0]
 			for _, session := range m.sessionsByID {
@@ -4075,11 +4156,19 @@ func (m *SSU2Manager) handlePeerTestFour(bob *ssu2TransportSession, test datapla
 	}
 	alice := state.alice
 	m.mu.RUnlock()
-	if !m.verifyPeerTest(test.Hash, state.bob, alice, test) {
+	verifier := test.Hash
+	if test.Code != 0 && verifier == (foundation.Hash{}) {
+		verifier = state.bob
+	}
+	if !m.verifyPeerTest(verifier, state.bob, alice, test) {
 		return
 	}
 	if test.Code != 0 {
-		m.completePeerTest(state, PeerTestResult{Nonce: test.Nonce, Outcome: PeerTestFirewalled, Diagnostic: "peer test rejected"})
+		outcome := PeerTestFirewalled
+		if test.Code < 64 && test.Hash == (foundation.Hash{}) {
+			outcome = PeerTestUnknown
+		}
+		m.completePeerTest(state, PeerTestResult{Nonce: test.Nonce, Outcome: outcome, Diagnostic: "peer test rejected"})
 		return
 	}
 	test.Signature = nil
@@ -4116,6 +4205,7 @@ func (m *SSU2Manager) handleOutOfSessionPeerTest(test dataplanessu2.PeerTestBloc
 	}
 	local := m.bindings.LocalInfo.Hash()
 	var expected foundation.Hash
+	var expectedEndpoint netip.AddrPort
 	switch test.Message {
 	case 5:
 		if state.alice != local {
@@ -4135,12 +4225,21 @@ func (m *SSU2Manager) handleOutOfSessionPeerTest(test dataplanessu2.PeerTestBloc
 			return false
 		}
 		expected = state.alice
+		expectedEndpoint = state.endpoint
 	default:
 		m.mu.RUnlock()
 		return false
 	}
 	m.mu.RUnlock()
-	if expected == (foundation.Hash{}) {
+	if test.Message == 6 {
+		if expectedEndpoint.IsValid() {
+			if !source.IsValid() || source.Port() == 0 || source.Addr().Unmap() != expectedEndpoint.Addr().Unmap() || !m.addressPolicy.allows(source.Addr()) {
+				return false
+			}
+		} else if !m.peerTestEndpointApproved(expected, source) {
+			return false
+		}
+	} else if expected == (foundation.Hash{}) {
 		var found bool
 		expected, found = m.peerTestPeerAtEndpoint(source)
 		if !found {
@@ -4150,7 +4249,7 @@ func (m *SSU2Manager) handleOutOfSessionPeerTest(test dataplanessu2.PeerTestBloc
 		return false
 	}
 
-	test.Signature = nil
+	test.Signature = bytes.Clone(test.Signature)
 	copy := test
 	m.mu.Lock()
 	if m.peerTests[test.Nonce] != state || state.expiresNano <= ssu2TimeNano(m.nowLocked()) {
@@ -4175,7 +4274,8 @@ func (m *SSU2Manager) handleOutOfSessionPeerTest(test dataplanessu2.PeerTestBloc
 		m.mu.Unlock()
 		response := test
 		response.Message = 7
-		_ = m.SendPeerTest(ctx, alice, response)
+		response.Address = netip.AddrPortFrom(source.Addr().Unmap(), source.Port())
+		_ = m.sendPeerTestToEndpoint(ctx, alice, response, response.Address)
 		return true
 	case 7:
 		if state.message7 != nil {
@@ -4352,10 +4452,10 @@ func (m *SSU2Manager) peerTestResultLocked(state *ssu2PeerTestState, final bool)
 	if state.message4.Code != 0 {
 		return PeerTestResult{Nonce: state.nonce, Outcome: PeerTestFirewalled, Diagnostic: "peer test rejected"}, true
 	}
-	if state.message5 != nil && len(state.message5.Signature) != 0 {
+	if state.message5 != nil {
 		phase3 := *state.message5
 		phase3.Message = 3
-		if !m.verifyPeerTest(state.charlie, state.bob, state.alice, phase3) {
+		if len(state.message5.Signature) == 0 || !m.verifyPeerTest(state.charlie, state.bob, state.alice, phase3) {
 			state.diagnostic = "invalid message 5 signature"
 			state.message5 = nil
 		}
@@ -4378,7 +4478,7 @@ func (m *SSU2Manager) peerTestResultLocked(state *ssu2PeerTestState, final bool)
 	if state.message5 == nil && state.message7 != nil {
 		expected, observed := state.message4.Address, state.message7.Address
 		if expected == observed {
-			return PeerTestResult{Nonce: state.nonce, Outcome: PeerTestFirewalled, Diagnostic: "messages 4 and 7 match; message 5 absent"}, true
+			return PeerTestResult{Nonce: state.nonce, Outcome: PeerTestFirewalled, Diagnostic: cmp.Or(state.diagnostic, "messages 4 and 7 match; message 5 absent")}, true
 		}
 		if expected.Addr() == observed.Addr() {
 			key := expected.Addr().String()
@@ -6843,14 +6943,19 @@ func (m *SSU2Manager) installSessionLocked(session *ssu2TransportSession) (displ
 	}
 	previous := m.sessionsByPeer[session.peer]
 	if previous == nil {
+		var evicted *ssu2TransportSession
 		if len(m.sessionsByID) >= m.maxSessions {
-			return nil, false
+			evicted = m.findNonCanonicalSessionLocked(session.peer, nil)
+			if evicted == nil {
+				return nil, false
+			}
+			delete(m.sessionsByID, evicted.receiveID)
 		}
 		m.sessionsByID[session.receiveID] = session
 		m.sessionsByPeer[session.peer] = session
 		m.publishSessionMapsLocked()
 		m.activeSessions.Store(int32(len(m.sessionsByPeer)))
-		return nil, true
+		return evicted, true
 	}
 	drainDeadline := ssu2MonoNano(now.Add(ssu2CrossedDrainTTL))
 	freshOpposite := previous.inbound != session.inbound && previous.createdAtNano > 0 && nowNano-previous.createdAtNano < int64(ssu2CrossedDrainTTL)
@@ -6936,7 +7041,9 @@ func (m *SSU2Manager) finishOutboundLocked(pending *ssu2OutboundPending, err err
 	pending.retransmitGen++
 	delete(m.outbound, pending.peer)
 	endpoint, _ := addrPortKey(pending.remote)
-	delete(m.outboundAddr, endpoint)
+	if m.outboundAddr[endpoint] == pending {
+		delete(m.outboundAddr, endpoint)
+	}
 	m.syncOutboundPendingCountLocked()
 	pending.err = err
 	pending.releaseOnExit.Store(true)

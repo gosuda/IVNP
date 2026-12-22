@@ -325,6 +325,9 @@ func buildWebUIAccessPolicy(listenAddress, bearerToken string, disableAuth bool,
 			allowedHosts:    normalizedAllowed,
 		}, nil
 	}
+	if !validIP && host != "" && host != "0.0.0.0" {
+		return webUIAccessPolicy{}, fmt.Errorf("webui: listen host %q is not a valid IP or hostname", host)
+	}
 	if disableAuth {
 		return webUIAccessPolicy{
 			loopback:        false,
@@ -333,9 +336,6 @@ func buildWebUIAccessPolicy(listenAddress, bearerToken string, disableAuth bool,
 			requireAuth:     false,
 			allowedHosts:    normalizedAllowed,
 		}, nil
-	}
-	if !validIP && host != "0.0.0.0" {
-		return webUIAccessPolicy{}, fmt.Errorf("webui: listen host %q is not a valid IP or hostname", host)
 	}
 	if len(bearerToken) < 16 {
 		return webUIAccessPolicy{}, errWebUITokenRequired

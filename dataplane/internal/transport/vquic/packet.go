@@ -19,6 +19,8 @@ const (
 	FrameObservedAddr    uint8 = 0x0b // Observed client endpoint: 0x0b || Family(1B:4|6) || Addr(4|16B) || Port(2B) || Flags(1B)
 	FramePeerTest        uint8 = 0x0c // 3-party VQUIC Peer Test: 0x0c || SubType(1B) || Len(2B BE <= 128) || Body
 	FrameClientAuth      uint8 = 0x0d // Client PoP signature: 0x0d || SigLen(2B BE) || SigBytes
+	FramePathChallenge   uint8 = 0x1a // RFC 9000 Section 19.17 PATH_CHALLENGE: 0x1a || Data(8B)
+	FramePathResponse    uint8 = 0x1b // RFC 9000 Section 19.18 PATH_RESPONSE: 0x1b || Data(8B)
 	FrameConnectionClose uint8 = 0x1c
 
 	// ObservedAddrFlagPeerTestHelper advertises that the sender is a transit-enabled
@@ -554,6 +556,10 @@ type ParsedFrames struct {
 	ACKRanges         []ACKRange // descending [Start, End] inclusive ranges
 	HasPing           bool
 	HasClose          bool
+	HasPathChallenge  bool
+	PathChallenge     [8]byte
+	HasPathResponse   bool
+	PathResponse      [8]byte
 	HasObservedAddr   bool
 	ObservedAddr      netip.AddrPort
 	ObservedAddrFlags uint8
@@ -581,6 +587,10 @@ func (p *ParsedFrames) Reset() {
 	p.ACKRanges = p.ackRangeBuf[:0]
 	p.HasPing = false
 	p.HasClose = false
+	p.HasPathChallenge = false
+	p.PathChallenge = [8]byte{}
+	p.HasPathResponse = false
+	p.PathResponse = [8]byte{}
 	p.HasObservedAddr = false
 	p.ObservedAddr = netip.AddrPort{}
 	p.ObservedAddrFlags = 0
@@ -797,6 +807,18 @@ func AppendPeerTestFrame(dst []byte, subType uint8, body []byte) []byte {
 	return append(dst, body...)
 }
 
+// AppendPathChallengeFrame appends an RFC 9000 Section 19.17 PATH_CHALLENGE frame (0x1a).
+func AppendPathChallengeFrame(dst []byte, token [8]byte) []byte {
+	dst = append(dst, FramePathChallenge)
+	return append(dst, token[:]...)
+}
+
+// AppendPathResponseFrame appends an RFC 9000 Section 19.18 PATH_RESPONSE frame (0x1b).
+func AppendPathResponseFrame(dst []byte, token [8]byte) []byte {
+	dst = append(dst, FramePathResponse)
+	return append(dst, token[:]...)
+}
+
 // AppendCloseFrame appends a graceful ConnectionClose frame.
 func AppendCloseFrame(dst []byte) []byte {
 	return append(dst, FrameConnectionClose, 0x00)
@@ -911,6 +933,20 @@ func ParseFramesInto(payload []byte, out *ParsedFrames, copyData bool) error {
 			}
 			out.ClientAuthSig = sig
 			payload = payload[2+sigLen:]
+		case FramePathChallenge:
+			if out.HasPathChallenge || len(payload) < 8 {
+				return ErrMalformedPacket
+			}
+			out.HasPathChallenge = true
+			copy(out.PathChallenge[:], payload[:8])
+			payload = payload[8:]
+		case FramePathResponse:
+			if out.HasPathResponse || len(payload) < 8 {
+				return ErrMalformedPacket
+			}
+			out.HasPathResponse = true
+			copy(out.PathResponse[:], payload[:8])
+			payload = payload[8:]
 		case FrameConnectionClose:
 			out.HasClose = true
 			return nil

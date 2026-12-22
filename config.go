@@ -1117,6 +1117,21 @@ func validateDialPolicy(field string, policy DialPolicy, bound map[string]struct
 		if policy.Advance != DialAdvanceTimer {
 			return invalidConfig(field + ".Advance")
 		}
+		seen := make(map[string]struct{}, len(policy.Networks))
+		for i, name := range policy.Networks {
+			if name == "" {
+				return invalidConfig(field + ".Networks[" + strconv.Itoa(i) + "]")
+			}
+			if _, dup := seen[name]; dup {
+				return invalidConfig(field + ".Networks[" + strconv.Itoa(i) + "]")
+			}
+			if bound != nil {
+				if _, ok := bound[name]; !ok {
+					return invalidConfig(field + ".Networks[" + strconv.Itoa(i) + "]")
+				}
+			}
+			seen[name] = struct{}{}
+		}
 		return nil
 	}
 	if policy.Strategy != DialHappyEyeballs {

@@ -467,18 +467,8 @@ func (m *VQUICManager) openPunchedOutbound(ctx context.Context, req VQUICPunchDi
 		Now:           now,
 	})
 
-	useNonZeroSCID := false
-	claimedZeroCIDRemote := false
-	m.mu.RLock()
-	localConflict := m.outboundByRemote[remoteAddr] != nil || m.sessionsByRemote[remoteAddr] != nil
-	m.mu.RUnlock()
-	if localConflict {
-		useNonZeroSCID = true
-	} else if !m.claimZeroCIDRemote(remoteAddr) {
-		useNonZeroSCID = true
-	} else {
-		claimedZeroCIDRemote = true
-	}
+	claimedZeroCIDRemote := m.reserveZeroCIDRemote(remoteAddr)
+	useNonZeroSCID := !claimedZeroCIDRemote
 
 	clientHS, initDatagrams, err := dataplanevquic.BuildClientInitial(dataplanevquic.ClientConfig{
 		ServerStaticPublic:  remoteInfo.static[:],
@@ -495,7 +485,7 @@ func (m *VQUICManager) openPunchedOutbound(ctx context.Context, req VQUICPunchDi
 	})
 	if err != nil {
 		if claimedZeroCIDRemote {
-			m.releaseZeroCIDRemote(remoteAddr)
+			m.releaseZeroCIDReservation(remoteAddr)
 		}
 		return err
 	}
@@ -513,17 +503,22 @@ func (m *VQUICManager) openPunchedOutbound(ctx context.Context, req VQUICPunchDi
 	m.mu.Lock()
 	if zeroSCID {
 		m.outboundByRemote[remoteAddr] = tracker
+		delete(m.zeroCIDReserved, remoteAddr)
 	} else {
 		m.outboundBySCID[localSCID] = tracker
 	}
 	m.syncOutboundPendingCountLocked()
 	m.mu.Unlock()
+	if claimedZeroCIDRemote && !zeroSCID {
+		m.releaseZeroCIDReservation(remoteAddr)
+		claimedZeroCIDRemote = false
+	}
 	installed := false
 	defer func() {
 		if !installed {
 			m.detachOutboundTracker(tracker, zeroSCID, localSCID, remoteAddr)
 			if claimedZeroCIDRemote {
-				m.releaseZeroCIDRemote(remoteAddr)
+				m.releaseZeroCIDIfUnused(remoteAddr)
 			} else if !zeroSCID {
 				m.unregisterCID(localSCID)
 			}

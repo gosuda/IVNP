@@ -1696,7 +1696,8 @@ func applyListener(listener *Listener, section string, values map[entryKey]strin
 	if listener.MaxSessionQueueBytes > listener.MaxServerQueueBytes {
 		return invalid(section, "max_server_queue_bytes")
 	}
-	if (section == "http_proxy" || section == "socks5") && listener.BearerToken != "" {
+	loopbackOnly := section == "http_proxy" || section == "socks5" || section == "sam"
+	if loopbackOnly && listener.BearerToken != "" {
 		return invalid(section, "bearer_token")
 	}
 	if !listener.Enabled {
@@ -1706,11 +1707,7 @@ func applyListener(listener *Listener, section string, values map[entryKey]strin
 	if !ok {
 		return invalid(section, "listen_host")
 	}
-	applyListenerRejected := (section == "http_proxy" || section == "socks5")
-	if applyListenerRejected {
-		applyListenerRejected = (!address.IsLoopback() || listener.BearerToken != "")
-	}
-	if applyListenerRejected {
+	if loopbackOnly && (!address.IsLoopback() || listener.BearerToken != "") {
 		return invalid(section, "listen")
 	}
 	if !address.IsLoopback() && listener.BearerToken == "" {

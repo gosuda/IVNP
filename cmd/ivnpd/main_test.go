@@ -97,7 +97,7 @@ func TestRunTestConfig(t *testing.T) {
 
 func TestApplyConfigOverrides(t *testing.T) {
 	cfg := state.ConfigurationDefaultOperating()
-	applyConfigOverrides(&cfg, "/tmp/custom-data", "DEBUG", "JSON", true, true)
+	applyConfigOverrides(&cfg, "/tmp/custom-data", "DEBUG", "JSON", true, true, true, true)
 	if cfg.DataDir != "/tmp/custom-data" {
 		t.Errorf("DataDir = %q, want /tmp/custom-data", cfg.DataDir)
 	}
@@ -112,6 +112,15 @@ func TestApplyConfigOverrides(t *testing.T) {
 	}
 	if !cfg.SOCKS5.Enabled {
 		t.Errorf("SOCKS5.Enabled = false, want true")
+	}
+	// Explicit false flags must override enabled config values, while unset flags preserve config.
+	applyConfigOverrides(&cfg, "", "", "", false, false, false, false)
+	if !cfg.HTTPProxy.Enabled || !cfg.SOCKS5.Enabled {
+		t.Errorf("unset proxy flags altered enabled config: http=%v socks5=%v", cfg.HTTPProxy.Enabled, cfg.SOCKS5.Enabled)
+	}
+	applyConfigOverrides(&cfg, "", "", "", true, false, true, false)
+	if cfg.HTTPProxy.Enabled || cfg.SOCKS5.Enabled {
+		t.Errorf("explicit false proxy flags did not disable proxies: http=%v socks5=%v", cfg.HTTPProxy.Enabled, cfg.SOCKS5.Enabled)
 	}
 }
 
