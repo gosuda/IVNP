@@ -345,6 +345,9 @@ func ServerHandshake(ctx context.Context, conn net.Conn, cfg ServerConfig) (*Ses
 	if !hasBytes {
 		return nil, nil, io.ErrUnexpectedEOF
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
 	if d, ok := ctx.Deadline(); ok {
 		_ = conn.SetReadDeadline(d)
 	} else {

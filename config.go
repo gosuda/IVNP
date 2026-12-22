@@ -1104,65 +1104,14 @@ func destinationSpec(cfg DestinationConfig) (destination.DestinationSpec, error)
 const maxDialLegAfter = 5 * time.Minute
 
 func validateDialPolicy(field string, policy DialPolicy, bound map[string]struct{}) error {
-	if policy.Strategy > DialSequential {
-		return invalidConfig(field + ".Strategy")
-	}
-	if policy.FallbackDelay < 0 {
-		return invalidConfig(field + ".FallbackDelay")
-	}
-	if policy.Advance > DialAdvanceFastFail {
-		return invalidConfig(field + ".Advance")
-	}
-	if len(policy.Legs) == 0 {
-		if policy.Advance != DialAdvanceTimer {
-			return invalidConfig(field + ".Advance")
-		}
-		seen := make(map[string]struct{}, len(policy.Networks))
-		for i, name := range policy.Networks {
-			if name == "" {
-				return invalidConfig(field + ".Networks[" + strconv.Itoa(i) + "]")
-			}
-			if _, dup := seen[name]; dup {
-				return invalidConfig(field + ".Networks[" + strconv.Itoa(i) + "]")
-			}
-			if bound != nil {
-				if _, ok := bound[name]; !ok {
-					return invalidConfig(field + ".Networks[" + strconv.Itoa(i) + "]")
-				}
-			}
-			seen[name] = struct{}{}
-		}
-		return nil
-	}
-	if policy.Strategy != DialHappyEyeballs {
-		return invalidConfig(field + ".Strategy")
-	}
-	if policy.FallbackDelay != 0 {
-		return invalidConfig(field + ".FallbackDelay")
-	}
-	if len(policy.Networks) > 0 {
-		return invalidConfig(field + ".Networks")
-	}
-	seen := make(map[string]struct{}, len(policy.Legs))
-	for i, leg := range policy.Legs {
-		legField := field + ".Legs[" + strconv.Itoa(i) + "]"
-		if leg.Network == "" {
-			return invalidConfig(legField + ".Network")
-		}
-		if _, dup := seen[leg.Network]; dup {
-			return invalidConfig(legField + ".Network")
-		}
-		seen[leg.Network] = struct{}{}
-		if bound != nil {
-			if _, ok := bound[leg.Network]; !ok {
-				return invalidConfig(legField + ".Network")
-			}
-		}
-		if leg.After < 0 || leg.After > maxDialLegAfter {
-			return invalidConfig(legField + ".After")
+	var isBound func(string) bool
+	if bound != nil {
+		isBound = func(name string) bool {
+			_, ok := bound[name]
+			return ok
 		}
 	}
-	return nil
+	return validateDialPolicyWithBound(field, policy, isBound)
 }
 
 func wipeDestinationSpec(spec *destination.DestinationSpec) {

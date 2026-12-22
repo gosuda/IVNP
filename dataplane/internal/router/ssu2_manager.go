@@ -1536,6 +1536,7 @@ type ssu2PeerTestState struct {
 	nonce            uint32
 	message6Received bool
 	message6Sent     bool
+	message5Verified bool
 	bob              foundation.Hash
 	alice            foundation.Hash
 	charlie          foundation.Hash
@@ -2324,28 +2325,32 @@ func (m *SSU2Manager) sendPeerTestToEndpoint(ctx context.Context, peer foundatio
 	if !ok {
 		return ErrSSU2Peer
 	}
-	introKey, err := selectSSU2IntroKey(info)
+	introKey, err := selectSSU2IntroKey(info, target.Addr().Is6())
 	if err != nil {
 		return err
 	}
 	return m.sendPeerTestPacketTo(ctx, udpAddressFromAddrPort(target), introKey[:], test)
 }
 
-func selectSSU2IntroKey(info foundation.NetworkDatabaseRouterInfo) ([32]byte, error) {
-	var out [32]byte
+func selectSSU2IntroKey(info foundation.NetworkDatabaseRouterInfo, wantIPv6 bool) ([32]byte, error) {
+	var fallback [32]byte
+	haveFallback := false
 	addresses := info.Addresses()
 	for {
 		address, ok, err := addresses.Next()
 		if err != nil {
-			return out, err
+			return [32]byte{}, err
 		}
 		if !ok {
-			return out, ErrSSU2Peer
+			if haveFallback {
+				return fallback, nil
+			}
+			return [32]byte{}, ErrSSU2Peer
 		}
 		if !bytes.Equal(address.TransportStyle, []byte("SSU")) && !bytes.Equal(address.TransportStyle, []byte("SSU2")) {
 			continue
 		}
-		var intro, version string
+		var host, intro, version string
 		options := address.Options.Iterator()
 		for {
 			name, value, ok, err := options.Next()
@@ -2353,6 +2358,8 @@ func selectSSU2IntroKey(info foundation.NetworkDatabaseRouterInfo) ([32]byte, er
 				break
 			}
 			switch string(name) {
+			case "host":
+				host = string(value)
 			case "i":
 				intro = string(value)
 			case "v":
@@ -2366,8 +2373,15 @@ func selectSSU2IntroKey(info foundation.NetworkDatabaseRouterInfo) ([32]byte, er
 		if introErr != nil || len(introKey) != 32 {
 			continue
 		}
-		copy(out[:], introKey)
-		return out, nil
+		if ip, parseErr := netip.ParseAddr(host); parseErr == nil && ip.Unmap().Is6() == wantIPv6 {
+			var matched [32]byte
+			copy(matched[:], introKey)
+			return matched, nil
+		}
+		if !haveFallback {
+			copy(fallback[:], introKey)
+			haveFallback = true
+		}
 	}
 }
 
@@ -4157,7 +4171,7 @@ func (m *SSU2Manager) handlePeerTestFour(bob *ssu2TransportSession, test datapla
 	alice := state.alice
 	m.mu.RUnlock()
 	verifier := test.Hash
-	if test.Code != 0 && verifier == (foundation.Hash{}) {
+	if test.Code != 0 && test.Code < 64 && verifier == (foundation.Hash{}) {
 		verifier = state.bob
 	}
 	if !m.verifyPeerTest(verifier, state.bob, alice, test) {
@@ -4204,6 +4218,8 @@ func (m *SSU2Manager) handleOutOfSessionPeerTest(test dataplanessu2.PeerTestBloc
 		return false
 	}
 	local := m.bindings.LocalInfo.Hash()
+	stateAlice := state.alice
+	stateBob := state.bob
 	var expected foundation.Hash
 	var expectedEndpoint netip.AddrPort
 	switch test.Message {
@@ -4249,6 +4265,31 @@ func (m *SSU2Manager) handleOutOfSessionPeerTest(test dataplanessu2.PeerTestBloc
 		return false
 	}
 
+	// Verify out-of-session Message 5 / signed Message 7 signatures outside m.mu
+	// so invalid/forged packets cannot poison state.message5 or hold m.mu during
+	// NetDB lookup and public-key verification.
+	message5Verified := false
+	switch test.Message {
+	case 5:
+		if len(test.Signature) == 0 {
+			return false
+		}
+		phase3 := test
+		phase3.Message = 3
+		if !m.verifyPeerTest(expected, stateBob, stateAlice, phase3) {
+			return false
+		}
+		message5Verified = true
+	case 7:
+		if len(test.Signature) != 0 {
+			phase4 := test
+			phase4.Message, phase4.HasHash, phase4.Hash = 4, true, expected
+			if !m.verifyPeerTest(expected, stateBob, stateAlice, phase4) {
+				return false
+			}
+		}
+	}
+
 	test.Signature = bytes.Clone(test.Signature)
 	copy := test
 	m.mu.Lock()
@@ -4262,7 +4303,7 @@ func (m *SSU2Manager) handleOutOfSessionPeerTest(test dataplanessu2.PeerTestBloc
 			m.mu.Unlock()
 			return false
 		}
-		state.message5, state.message5Source, state.message5Peer = &copy, source, expected
+		state.message5, state.message5Source, state.message5Peer, state.message5Verified = &copy, source, expected, message5Verified
 	case 6:
 		if state.message6Received {
 			m.mu.Unlock()
@@ -4274,6 +4315,7 @@ func (m *SSU2Manager) handleOutOfSessionPeerTest(test dataplanessu2.PeerTestBloc
 		m.mu.Unlock()
 		response := test
 		response.Message = 7
+		response.Signature = nil
 		response.Address = netip.AddrPortFrom(source.Addr().Unmap(), source.Port())
 		_ = m.sendPeerTestToEndpoint(ctx, alice, response, response.Address)
 		return true
@@ -4452,21 +4494,9 @@ func (m *SSU2Manager) peerTestResultLocked(state *ssu2PeerTestState, final bool)
 	if state.message4.Code != 0 {
 		return PeerTestResult{Nonce: state.nonce, Outcome: PeerTestFirewalled, Diagnostic: "peer test rejected"}, true
 	}
-	if state.message5 != nil {
-		phase3 := *state.message5
-		phase3.Message = 3
-		if len(state.message5.Signature) == 0 || !m.verifyPeerTest(state.charlie, state.bob, state.alice, phase3) {
-			state.diagnostic = "invalid message 5 signature"
-			state.message5 = nil
-		}
-	}
-	if state.message7 != nil && len(state.message7.Signature) != 0 {
-		phase4 := *state.message7
-		phase4.Message, phase4.HasHash, phase4.Hash = 4, true, state.charlie
-		if !m.verifyPeerTest(state.charlie, state.bob, state.alice, phase4) {
-			state.diagnostic = "invalid message 7 signature"
-			state.message7 = nil
-		}
+	if state.message5 != nil && (!state.message5Verified || len(state.message5.Signature) == 0) {
+		state.diagnostic = "invalid message 5 signature"
+		state.message5 = nil
 	}
 	if state.message5 != nil && state.message7 != nil {
 		diagnostic := ""

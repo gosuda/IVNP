@@ -1049,7 +1049,7 @@ func (m *TransportMux) countUsableRemoteRouterInfos(now time.Time, limit int) in
 		if m.ntcp2 != nil && dataplane.RouterNTCP2PeerCapable(info, nowMillis) && peerReachableByManager(m.ntcp2, info) {
 			return true
 		}
-		return m.ssu2 != nil && dataplane.RouterSSU2PeerCapable(info, nowSeconds)
+		return m.ssu2 != nil && m.ssu2PeerUsable(info, nowSeconds)
 	})
 }
 
@@ -1172,18 +1172,35 @@ func (m *TransportMux) capabilities(peer foundation.Hash) (transportCapabilities
 	if m.ntcp2 != nil && dataplane.RouterNTCP2PeerCapable(ref.Info, nowMillis) && peerReachableByManager(m.ntcp2, ref.Info) {
 		capabilities.ntcp2 = m.ntcp2
 	}
-	if m.ssu2 != nil && dataplane.RouterSSU2PeerCapable(ref.Info, uint64(now.Unix())) {
-		capabilities.ssu2 = m.ssu2
-		inspection := dataplane.RouterInspectSSU2Peer(ref.Info, uint64(now.Unix()))
-		if inspector, ok := m.ssu2.(dataplane.RouterSSU2PeerInspector); ok {
-			inspection = inspector.InspectPeer(ref.Info, uint64(now.Unix()))
+	if m.ssu2 != nil {
+		if inspection, ok := m.inspectSSU2Peer(ref.Info, uint64(now.Unix())); ok {
+			capabilities.ssu2 = m.ssu2
+			capabilities.directSSU2 = inspection.Direct
+			capabilities.ssu2IPv6 = inspection.IPv6
+			capabilities.ssu2Introducer = inspection.Introducer
 		}
-		capabilities.directSSU2 = inspection.Direct
-		capabilities.ssu2IPv6 = inspection.IPv6
-		capabilities.ssu2Introducer = inspection.Introducer
 	}
 	hasAny := capabilities.vquic != nil || capabilities.vtls != nil || capabilities.ntcp2 != nil || capabilities.ssu2 != nil
 	return capabilities, hasAny
+}
+
+func (m *TransportMux) inspectSSU2Peer(info foundation.NetworkDatabaseRouterInfo, now uint64) (dataplane.RouterSSU2PeerCapabilities, bool) {
+	if inspector, ok := m.ssu2.(dataplane.RouterSSU2PeerInspector); ok {
+		inspection := inspector.InspectPeer(info, now)
+		if !inspection.Direct && !inspection.Introduced {
+			return dataplane.RouterSSU2PeerCapabilities{}, false
+		}
+		return inspection, true
+	}
+	if !dataplane.RouterSSU2PeerCapable(info, now) {
+		return dataplane.RouterSSU2PeerCapabilities{}, false
+	}
+	return dataplane.RouterInspectSSU2Peer(info, now), true
+}
+
+func (m *TransportMux) ssu2PeerUsable(info foundation.NetworkDatabaseRouterInfo, now uint64) bool {
+	_, ok := m.inspectSSU2Peer(info, now)
+	return ok
 }
 
 func (m *TransportMux) directSSU2RouterInfoCapable(info foundation.NetworkDatabaseRouterInfo, now uint64) bool {

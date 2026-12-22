@@ -87,6 +87,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	gracefulSet := false
 	httpProxySet := false
 	socks5Set := false
+	configSpecified := false
 	flags.Visit(func(f *flag.Flag) {
 		switch f.Name {
 		case "graceful-shutdown":
@@ -95,6 +96,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 			httpProxySet = true
 		case "socks5":
 			socks5Set = true
+		case "config":
+			configSpecified = true
 		}
 	})
 	if *gracefulShutdown < 0 || *gracefulShutdown > 15*time.Minute {
@@ -107,7 +110,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	overrideConfig := func(target *state.ConfigurationOperating) {
-		applyConfigOverrides(target, *dataDir, *logLevel, *logFormat, httpProxySet, *httpProxyEnabled, socks5Set, *socks5Enabled)
+		applyHTTP := httpProxySet || (*memoryMode && !configSpecified) || !iniDefinesKey(*configPath, "http_proxy", "enabled")
+		applyConfigOverrides(target, *dataDir, *logLevel, *logFormat, applyHTTP, *httpProxyEnabled, socks5Set, *socks5Enabled)
 		if gracefulSet {
 			target.Router.GracefulShutdownTimeout = *gracefulShutdown
 		}
@@ -118,12 +122,6 @@ func run(args []string, stdout, stderr io.Writer) int {
 	var cfg state.ConfigurationOperating
 	var err error
 	if *memoryMode {
-		configSpecified := false
-		flags.Visit(func(f *flag.Flag) {
-			if f.Name == "config" {
-				configSpecified = true
-			}
-		})
 		if configSpecified {
 			cfg, err = state.ConfigurationLoadOperating(*configPath)
 			if err != nil {
@@ -360,6 +358,38 @@ func applyConfigOverrides(cfg *state.ConfigurationOperating, dataDir, logLevel, 
 	if socks5Set {
 		cfg.SOCKS5.Enabled = socks5
 	}
+}
+
+func iniDefinesKey(path, section, key string) bool {
+	if path == "" {
+		return false
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return false
+	}
+	currentSection := ""
+	for _, line := range strings.Split(string(raw), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || trimmed[0] == '#' || trimmed[0] == ';' {
+			continue
+		}
+		if trimmed[0] == '[' {
+			if end := strings.IndexByte(trimmed, ']'); end > 0 {
+				currentSection = strings.ToLower(strings.TrimSpace(trimmed[1:end]))
+			}
+			continue
+		}
+		if currentSection != section {
+			continue
+		}
+		if eq := strings.IndexByte(trimmed, '='); eq > 0 {
+			if strings.ToLower(strings.TrimSpace(trimmed[:eq])) == key {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func clearStoragePaths(cfg *state.ConfigurationOperating) {

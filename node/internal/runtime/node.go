@@ -121,7 +121,7 @@ func New(cfg state.ConfigurationOperating, options Options) (*Daemon, error) {
 		}
 		addressBookHTTPClient := options.HTTPClient
 		if addressBookHTTPClient == nil {
-			d.addressBookTransport = newAddressBookTransport(core, d)
+			d.addressBookTransport = newAddressBookTransport(core, d, cfg.AddressBook.RequestTimeout)
 			addressBookHTTPClient = &http.Client{Transport: d.addressBookTransport}
 		}
 		d.addressBook, err = client.AddressBookNewService(client.AddressBookConfig{
@@ -512,7 +512,10 @@ func loopbackEndpoint(endpoint state.ConfigurationEndpoint) bool {
 	return err == nil && address.IsLoopback()
 }
 
-func newAddressBookTransport(core *controlplane.Controller, d *Daemon) *http.Transport {
+func newAddressBookTransport(core *controlplane.Controller, d *Daemon, requestTimeout time.Duration) *http.Transport {
+	if requestTimeout <= 0 {
+		requestTimeout = 30 * time.Second
+	}
 	return &http.Transport{
 		Proxy: nil,
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
@@ -542,6 +545,6 @@ func newAddressBookTransport(core *controlplane.Controller, d *Daemon) *http.Tra
 		ForceAttemptHTTP2:     true,
 		IdleConnTimeout:       90 * time.Second,
 		TLSHandshakeTimeout:   10 * time.Second,
-		ResponseHeaderTimeout: 30 * time.Second,
+		ResponseHeaderTimeout: requestTimeout,
 	}
 }

@@ -73,7 +73,8 @@ func TestEGMSSU2PeerTestMessage5PreservesAndVerifiesSignature(t *testing.T) {
 		t.Fatal("handleOutOfSessionPeerTest cleared message 5 signature")
 	}
 
-	// Forged signature must fail verification rather than silently yielding PeerTestOK.
+	// Forged signature must be dropped BEFORE modifying state.message5 so it cannot
+	// poison the slot or prematurely terminate the test as PeerTestFirewalled.
 	manager.mu.Lock()
 	forgedState := &ssu2PeerTestState{
 		nonce:       102,
@@ -90,14 +91,28 @@ func TestEGMSSU2PeerTestMessage5PreservesAndVerifiesSignature(t *testing.T) {
 	forged := msg5
 	forged.Nonce = 102
 	forged.Signature = bytes.Repeat([]byte{0xAA}, len(msg5.Signature))
-	if !manager.handleOutOfSessionPeerTest(forged, charlieAddr) {
-		t.Fatal("forged message 5 did not reach peerTestResultLocked")
+	if manager.handleOutOfSessionPeerTest(forged, charlieAddr) {
+		t.Fatal("forged message 5 was accepted instead of discarded")
 	}
 	manager.mu.Lock()
-	res, done := manager.peerTestResultLocked(forgedState, false)
+	poisoned := forgedState.message5 != nil
+	stillOpen := manager.peerTests[102] == forgedState
 	manager.mu.Unlock()
-	if !done || res.Outcome != PeerTestFirewalled || res.Diagnostic != "invalid message 5 signature" {
-		t.Fatalf("forged message 5 result = (%+v, done=%v), want FIREWALLED/invalid signature", res, done)
+	if poisoned || !stillOpen {
+		t.Fatalf("forged message 5 poisoned or terminated test: poisoned=%v stillOpen=%v", poisoned, stillOpen)
+	}
+	// A genuine signed Message 5 arriving afterwards must still succeed.
+	valid102 := msg5
+	valid102.Nonce = 102
+	validPhase3 := valid102
+	validPhase3.Message = 3
+	in102, err := dataplanessu2.PeerTestSignatureInput(nil, bobHash[:], localHash[:], validPhase3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	valid102.Signature = charlie.Sign(in102)
+	if !manager.handleOutOfSessionPeerTest(valid102, charlieAddr) {
+		t.Fatal("genuine signed message 5 rejected after prior forged attempt")
 	}
 }
 
@@ -256,9 +271,15 @@ func TestEGMVQUICPathValidationAndPeerTestReflectionBlock(t *testing.T) {
 	defer h.close()
 
 	// Build a 1-RTT packet carrying FramePeerTest from an unvalidated remote IP.
+	// Also register Alice's session on h.mgr so handlePeerTestRequest would have
+	// produced a PeerTestMsgAck if unvalidated FramePeerTest were not suppressed.
+	h.mgr.mu.Lock()
+	h.mgr.sessionsByPeer[h.sess.peer] = h.sess
+	h.mgr.mu.Unlock()
 	pn := h.nextPN
 	h.nextPN++
 	var ptBody [vquicPeerTestRequestLen]byte
+	ptBody[0] = 0x42 // non-zero probeCID
 	payload := dataplanevquic.AppendPeerTestFrame(nil, dataplanevquic.PeerTestMsgRequest, ptBody[:])
 	wire, err := dataplanevquic.BuildShortHeaderPacketTo(nil, h.localCID, pn, 2, h.peerSend.KeyPhase(), payload, h.peerSend)
 	if err != nil {
@@ -270,12 +291,23 @@ func TestEGMVQUICPathValidationAndPeerTestReflectionBlock(t *testing.T) {
 
 	h.sess.mu.Lock()
 	curRemote := h.sess.remote
+	prioFrames := len(h.sess.priorityFrames) - h.sess.priorityHead
 	h.sess.mu.Unlock()
 	if curRemote != initialRemote {
 		t.Fatalf("unvalidated 1-RTT packet migrated sess.remote to %v, want %v", curRemote, initialRemote)
 	}
 	if !hasChallenge || chRemote != spoofedRemote {
 		t.Fatalf("expected PATH_CHALLENGE to %v, got hasChallenge=%v remote=%v", spoofedRemote, hasChallenge, chRemote)
+	}
+	if prioFrames != 0 {
+		t.Fatalf("unvalidated FramePeerTest enqueued %d priority frames (expected 0)", prioFrames)
+	}
+
+	// Second immediate packet from spoofedRemote must NOT emit an unpaced duplicate PATH_CHALLENGE.
+	pkt2 := h.buildPacket(spoofedRemote)
+	h.mgr.processShortHeaderPacketForSession(h.sess, append([]byte(nil), pkt2.wire...), spoofedRemote, &h.parsed, h.dispatch)
+	if _, _, dupChallenge := h.drainEgress(); dupChallenge {
+		t.Fatal("duplicate unpaced PATH_CHALLENGE emitted within pacing window")
 	}
 
 	// Wrong PATH_RESPONSE token must NOT complete migration.
@@ -342,14 +374,191 @@ func TestEGMVQUICZeroCIDReservationNoTOCTOU(t *testing.T) {
 
 func TestEGMVQUICPeerTestSupportsP384SignatureLen(t *testing.T) {
 	t.Parallel()
-	sig96 := bytes.Repeat([]byte{0x5A}, 96)
-	frame := dataplanevquic.AppendPeerTestFrame(nil, dataplanevquic.PeerTestMsgProbe, sig96)
-	var parsed dataplanevquic.ParsedFrames
-	if err := dataplanevquic.ParseFramesInto(frame, &parsed, true); err != nil {
-		t.Fatalf("ParseFramesInto(96B P-384 PeerTest probe): %v", err)
+	now := time.Now()
+	charlieLocal, err := foundation.GenerateP384LocalDestination()
+	if err != nil {
+		t.Fatal(err)
 	}
-	if !parsed.HasPeerTest || parsed.PeerTestSubType != dataplanevquic.PeerTestMsgProbe || !bytes.Equal(parsed.PeerTestBody, sig96) {
-		t.Fatalf("parsed PeerTest body len = %d, want 96", len(parsed.PeerTestBody))
+	defer charlieLocal.ReleaseSensitive()
+	id, err := charlieLocal.Identity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawRI := append([]byte(nil), id.Bytes()...)
+	rawRI = binary.BigEndian.AppendUint64(rawRI, uint64(now.UnixMilli()))
+	rawRI = append(rawRI, 0) // addresses count
+	rawRI = append(rawRI, 0) // peer size
+	rawRI, err = appendTransportTestMapping(rawRI, []transportTestOption{
+		{Key: "netId", Value: "105"},
+		{Key: "router.version", Value: "0.9.67"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	riSig, err := charlieLocal.Sign(rawRI)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawRI = append(rawRI, riSig...)
+	charlieInfo, err := foundation.NetworkDatabaseParseRouterInfo(rawRI)
+	if err != nil {
+		t.Fatalf("parse P-384 RouterInfo: %v", err)
+	}
+	peers := newTransportTestPeers()
+	if err := peers.AdmitRouterInfo(charlieInfo, uint64(now.UnixMilli())); err != nil {
+		t.Fatal(err)
+	}
+
+	var gotResult atomic.Pointer[PeerTestResult]
+	aliceLocal, _, _ := newSSU2TestLocal(t, "127.0.0.1:41001")
+	aliceMgr, err := NewVQUICManager(VQUICManagerConfig{
+		NetworkID:     105,
+		StaticPrivate: make([]byte, 32),
+		Peers:         peers,
+		OnPeerTestResult: func(r PeerTestResult) {
+			cp := r
+			gotResult.Store(&cp)
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	aliceMgr.mu.Lock()
+	aliceMgr.ctx = context.Background()
+	aliceMgr.bindings = TransportBindings{LocalInfo: aliceLocal, Clock: transportTestClock{now: now}}
+	aliceMgr.mu.Unlock()
+
+	probeCID := [dataplanevquic.ConnIDLen]byte{1, 2, 3, 4, 5, 6, 7, 8}
+	var probeKey [32]byte
+	probeKey[0] = 0x77
+	bobPeer := foundation.Hash{0xbb}
+	target := netip.MustParseAddrPort("198.51.100.50:443")
+	charlieRemote := netip.MustParseAddrPort("203.0.113.50:443")
+
+	cipher, err := derivePeerTestProbeCipher(probeKey, probeCID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bobPrefix, _ := vquicNATReporterKey(netip.MustParseAddrPort("192.0.2.1:443"), false)
+	probe := &vquicPendingProbe{
+		probeCID:       probeCID,
+		bobPeer:        bobPeer,
+		bobPrefix:      bobPrefix,
+		expectedTarget: target,
+		expiresAtNano:  aliceMgr.nowNano() + int64(vquicPeerTestProbeTTL),
+		cipher:         cipher,
+		hasAck:         true,
+		accepted:       true,
+		charlieHash:    charlieInfo.Hash(),
+	}
+	aliceMgr.mu.Lock()
+	aliceMgr.peerTest.pendingProbes[probeCID] = probe
+	aliceMgr.mu.Unlock()
+
+	var transcriptBuf [128]byte
+	transcript, ok := buildPeerTestTranscript(transcriptBuf[:0], 105, probeCID, bobPeer, charlieInfo.Hash(), target)
+	if !ok {
+		t.Fatal("buildPeerTestTranscript failed")
+	}
+	sig96, err := charlieLocal.Sign(transcript)
+	if err != nil || len(sig96) != 96 {
+		t.Fatalf("P-384 sign len = %d, err = %v", len(sig96), err)
+	}
+	var plainBuf [max(vquicPeerTestPlainMinLen+vquicPeerTestPlainSpan, 4+dataplanevquic.PeerTestMaxBodyLen)]byte
+	plain := dataplanevquic.AppendPeerTestFrame(plainBuf[:0], dataplanevquic.PeerTestMsgProbe, sig96)
+	pktCipher, err := derivePeerTestProbeCipher(probeKey, probeCID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pktCipher.Wipe()
+	wire, err := dataplanevquic.BuildShortHeaderPacketTo(nil, probeCID, 0, 2, false, plain, pktCipher)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	aliceMgr.handleInboundPeerTestProbe(probe, wire, charlieRemote)
+	res := gotResult.Load()
+	if res == nil || res.Outcome != PeerTestOK {
+		t.Fatalf("P-384 VQUIC PeerTest result = %+v, want PeerTestOK", res)
+	}
+}
+
+func TestEGMVQUICCompletedReplyDoesNotStarveInboundPending(t *testing.T) {
+	t.Parallel()
+	mgr, err := NewVQUICManager(VQUICManagerConfig{
+		NetworkID:     105,
+		StaticPrivate: make([]byte, 32),
+		MaxPending:    4,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	attacker := netip.MustParseAddrPort("198.51.100.77:50000")
+	honest := netip.MustParseAddrPort("203.0.113.88:50001")
+	mgr.mu.Lock()
+	// Fill completedReply cache to MaxPending (4) from one attacker IP.
+	for i := range 4 {
+		var scid [dataplanevquic.ConnIDLen]byte
+		scid[0] = byte(i + 1)
+		mgr.inboundBySCID[scid] = &vquicInboundPending{
+			state:          &dataplanevquic.ServerHandshakeState{},
+			remote:         attacker,
+			completedReply: []byte{0x40},
+		}
+	}
+	activeTotal, completedTotal, hostActive := mgr.inboundPendingCountsLocked(honest.Addr())
+	mgr.mu.Unlock()
+	if activeTotal != 0 || completedTotal != 4 || hostActive != 0 {
+		t.Fatalf("counts = (active=%d, completed=%d, hostActive=%d), want (0, 4, 0)", activeTotal, completedTotal, hostActive)
+	}
+}
+
+func TestEGMSharedPortMuxSplit0x16HeaderPreservesBytes(t *testing.T) {
+	t.Parallel()
+	mux := NewSharedPortMux(nil)
+	vtlsKey, err := veil.GenerateX25519Key()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ep := Endpoint{Network: "tcp", Address: "127.0.0.1:0"}
+	vtlsLn, err := mux.ListenStreamRoute(t.Context(), StreamPortRoute{
+		Endpoint:      ep,
+		ShareGroup:    "split-0x16",
+		Protocol:      StreamProtocolVTLS,
+		NetworkID:     105,
+		StaticPrivate: vtlsKey.Bytes(),
+		Fallback:      true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer vtlsLn.Close()
+
+	// Send an SSLv3 record header starting with 0x16 split across two TCP writes
+	// (2 bytes first, then remaining 10 bytes) so dispatchTLSOrFallback consumes
+	// bytes 2..4 and returns handled=false; classifyAndDispatch must preserve all 12 bytes.
+	probe := []byte{0x16, 0x03, 0x00, 0x00, 0x07, 'S', 'S', 'L', 'V', '3', 'O', 'K'}
+	go func() {
+		c, dialErr := net.Dial("tcp", vtlsLn.Addr().String())
+		if dialErr != nil {
+			return
+		}
+		_, _ = c.Write(probe[:2])
+		<-time.After(15 * time.Millisecond)
+		_, _ = c.Write(probe[2:])
+		_ = c.Close()
+	}()
+	accepted, err := vtlsLn.Accept()
+	if err != nil {
+		t.Fatalf("fallback did not receive split 0x16 probe: %v", err)
+	}
+	defer accepted.Close()
+	got, err := io.ReadAll(accepted)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, probe) {
+		t.Fatalf("split 0x16 fallback bytes = %x, want %x", got, probe)
 	}
 }
 

@@ -411,6 +411,20 @@ func (b *sharedStreamBinding) failAllRoutes(err error) {
 	}
 }
 
+func isASCIIPrefix(data []byte) bool {
+	if len(data) == 0 {
+		return false
+	}
+	for _, b := range data {
+		isWhitespace := b == '\r' || b == '\n' || b == '\t'
+		isPrintable := b >= 0x20 && b <= 0x7e
+		if !isWhitespace && !isPrintable {
+			return false
+		}
+	}
+	return true
+}
+
 func (b *sharedStreamBinding) classifyAndDispatch(conn net.Conn) {
 	_ = conn.SetReadDeadline(time.Now().Add(sharedTCPPeekTimeout))
 	var buf [ntcp2.SessionRequestCiphertextLen]byte
@@ -421,7 +435,9 @@ func (b *sharedStreamBinding) classifyAndDispatch(conn net.Conn) {
 	}
 
 	if buf[0] == veil.TLSRecordHandshake {
-		if b.dispatchTLSOrFallback(conn, buf[:], n, readErr) {
+		var handled bool
+		n, readErr, handled = b.dispatchTLSOrFallback(conn, buf[:], n, readErr)
+		if handled {
 			return
 		}
 	}
@@ -438,7 +454,7 @@ func (b *sharedStreamBinding) classifyAndDispatch(conn net.Conn) {
 	}
 
 	if n < len(buf) && readErr == nil {
-		if fallbackRoute != nil {
+		if fallbackRoute != nil && isASCIIPrefix(buf[:n]) {
 			_ = conn.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
 		}
 		extra, moreErr := io.ReadFull(conn, buf[n:])
@@ -470,7 +486,7 @@ func (b *sharedStreamBinding) classifyAndDispatch(conn net.Conn) {
 	_ = conn.Close()
 }
 
-func (b *sharedStreamBinding) dispatchTLSOrFallback(conn net.Conn, buf []byte, n int, readErr error) bool {
+func (b *sharedStreamBinding) dispatchTLSOrFallback(conn net.Conn, buf []byte, n int, readErr error) (int, error, bool) {
 	if n < 5 && readErr == nil {
 		extra, hdrErr := io.ReadFull(conn, buf[n:5])
 		n += extra
@@ -480,27 +496,33 @@ func (b *sharedStreamBinding) dispatchTLSOrFallback(conn net.Conn, buf []byte, n
 		if _, fallback := b.streamRouteCapabilities(); fallback != nil {
 			_ = conn.SetReadDeadline(time.Time{})
 			fallback.enqueue(&prefixedConn{Conn: conn, prefix: append([]byte(nil), buf[:n]...)})
-			return true
+			return n, readErr, true
 		}
-		return false
+		return n, readErr, false
 	}
 	isTLS13Compat := buf[1] == 0x03 && (buf[2] == 0x01 || buf[2] == 0x03)
 	recLen := int(binary.BigEndian.Uint16(buf[3:5]))
 	if !isTLS13Compat || recLen == 0 || recLen > sharedTCPMaxClientHelloRec {
-		return false
+		return n, readErr, false
 	}
 	total := 5 + recLen
 	full := make([]byte, total)
 	copied := min(n, total)
 	copy(full[:copied], buf[:copied])
 	if copied < total {
-		if readErr != nil {
-			_ = conn.Close()
-			return true
+		if readErr == nil {
+			extra, bodyErr := io.ReadFull(conn, full[copied:])
+			copied += extra
+			readErr = bodyErr
 		}
-		if _, err := io.ReadFull(conn, full[copied:]); err != nil {
+		if copied < total {
+			if _, fallback := b.streamRouteCapabilities(); fallback != nil {
+				_ = conn.SetReadDeadline(time.Time{})
+				fallback.enqueue(&prefixedConn{Conn: conn, prefix: append([]byte(nil), full[:copied]...)})
+				return n, readErr, true
+			}
 			_ = conn.Close()
-			return true
+			return n, readErr, true
 		}
 	}
 	if n > total {
@@ -509,10 +531,10 @@ func (b *sharedStreamBinding) dispatchTLSOrFallback(conn net.Conn, buf []byte, n
 	_ = conn.SetReadDeadline(time.Time{})
 	if target := b.matchTLSClientHello(full[5:total], full); target != nil {
 		target.enqueue(&prefixedConn{Conn: conn, prefix: full})
-		return true
+		return n, readErr, true
 	}
 	_ = conn.Close()
-	return true
+	return n, readErr, true
 }
 
 func (b *sharedStreamBinding) streamRouteCapabilities() (hasNTCP2 bool, fallbackRoute *sharedStreamListener) {

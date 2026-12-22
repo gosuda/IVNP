@@ -124,6 +124,25 @@ func TestApplyConfigOverrides(t *testing.T) {
 	}
 }
 
+func TestINIDefinesKey(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	emptyPath := filepath.Join(dir, "empty.conf")
+	if err := os.WriteFile(emptyPath, []byte("# comment\n[router]\nfloodfill = false\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if iniDefinesKey(emptyPath, "http_proxy", "enabled") {
+		t.Fatal("empty.conf unexpectedly reported [http_proxy] enabled")
+	}
+	disabledPath := filepath.Join(dir, "disabled.conf")
+	if err := os.WriteFile(disabledPath, []byte("[http_proxy]\nenabled = false\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if !iniDefinesKey(disabledPath, "http_proxy", "enabled") {
+		t.Fatal("disabled.conf did not detect [http_proxy] enabled")
+	}
+}
+
 func TestRunTestConfigMemory(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	code := run([]string{"-memory", "-test-config"}, &stdout, &stderr)

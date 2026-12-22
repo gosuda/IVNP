@@ -71,6 +71,7 @@ func TestSSU2PeerTestOutcomeTable(t *testing.T) {
 			msg5 := dataplanessu2.PeerTestBlock{Message: 5, Nonce: 1, Timestamp: uint32(time.Now().Unix()), Address: endpoint}
 			if signedFive {
 				msg5.Signature = signPhase5(msg5)
+				state.message5Verified = true
 			}
 			state.message5 = &msg5
 		}
@@ -738,10 +739,18 @@ func TestSSU2PeerTestOutOfSessionRolesRequireApprovedExactEndpoints(t *testing.T
 	manager.peerTests[state.nonce] = state
 	manager.mu.Unlock()
 	manager.onPeerTest = func(dataplanessu2.PeerTestBlock, net.Addr) { callbacks++ }
+	aliceHash := alice.Hash()
 	phase5 := dataplanessu2.PeerTestBlock{
 		Message: 5, Nonce: state.nonce, Timestamp: uint32(now.Unix()),
 		Address: netip.MustParseAddrPort("127.0.0.1:31001"),
 	}
+	phase3 := phase5
+	phase3.Message = 3
+	sigInput, err := dataplanessu2.PeerTestSignatureInput(nil, state.bob[:], aliceHash[:], phase3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	phase5.Signature = charlie.Sign(sigInput)
 	phase5Payload, err := dataplanessu2.MarshalPeerTestBlock(nil, phase5)
 	if err != nil {
 		t.Fatal(err)
