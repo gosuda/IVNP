@@ -493,7 +493,7 @@ func TestVQUICManagerRejectsRouterInfoImpersonationAndPostHandshakeClientAuth(t 
 	victimSess.mu.Lock()
 	pn := victimSess.nextSendPN
 	victimSess.nextSendPN++
-	badPkt, err := dataplanevquic.BuildShortHeaderPacket(victimSess.peerCID, pn, victimSess.sendCipher.KeyPhase(), payload, victimSess.sendCipher)
+	badPkt, err := dataplanevquic.BuildShortHeaderPacket(victimSess.peerCID, pn, false, payload, victimSess.sendCipher)
 	victimSess.mu.Unlock()
 	if err != nil {
 		t.Fatal(err)

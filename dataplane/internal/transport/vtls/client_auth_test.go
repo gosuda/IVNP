@@ -264,7 +264,10 @@ func TestVTLSClientAuthPoPAttacksAndPreAuthDoS(t *testing.T) {
 		}
 		defer cliAppCipher.Wipe()
 
-		cliVerify, _ := veil.ComputeFinished(clientHS, serverFinHash)
+		cliVerify, err := veil.ComputeFinished(clientHS, serverFinHash)
+		if err != nil {
+			t.Fatal(err)
+		}
 		sealedFin, err := cliHSCipher.SealRecord(nil, veil.TLSRecordHandshake, veil.BuildFinished(cliVerify), 0)
 		if err != nil {
 			t.Fatal(err)
@@ -281,8 +284,14 @@ func TestVTLSClientAuthPoPAttacksAndPreAuthDoS(t *testing.T) {
 	t.Run("missing_FrameClientAuth_rejected", func(t *testing.T) {
 		err := runRawClientAttack(t, func(conn net.Conn, cliApp *TrafficCipher, _ [32]byte) {
 			riPlain := appendFramedPayload(nil, FrameRouterInfo, clientRI)
-			rec, _ := cliApp.SealRecord(nil, veil.TLSRecordApplicationData, riPlain, 0)
-			_ = writeAll(conn, rec)
+			rec, sealErr := cliApp.SealRecord(nil, veil.TLSRecordApplicationData, riPlain, 0)
+			if sealErr != nil {
+				t.Errorf("SealRecord: %v", sealErr)
+				return
+			}
+			if wErr := writeAll(conn, rec); wErr != nil {
+				t.Errorf("writeAll: %v", wErr)
+			}
 		})
 		if !errors.Is(err, veil.ErrClientAuth) {
 			t.Fatalf("missing FrameClientAuth err = %v, want veil.ErrClientAuth", err)
@@ -383,6 +392,46 @@ func TestVTLSClientAuthPoPAttacksAndPreAuthDoS(t *testing.T) {
 		if _, _, rErr := readServerHandshakeRouterInfo(c2, recvCipher); !errors.Is(rErr, ErrHandshake) {
 			t.Fatalf("readServerHandshakeRouterInfo(empty record) err = %v, want ErrHandshake", rErr)
 		}
+
+		// Client rejects > maxHandshakeAppRecords (4) fragmented ApplicationData records.
+		c3, c4 := net.Pipe()
+		defer c3.Close()
+		defer c4.Close()
+		sendCipher2, err := newTrafficCipher(veil.CipherSuiteAES128GCM, secret)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sendCipher2.Wipe()
+		recvCipher2, err := newTrafficCipher(veil.CipherSuiteAES128GCM, secret)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer recvCipher2.Wipe()
+		full := appendFramedPayload(nil, FrameRouterInfo, bytes.Repeat([]byte{0x44}, 32))
+		// Split across 5 tiny records (exceeding maxHandshakeAppRecords = 4).
+		chunks := [][]byte{full[0:3], full[3:8], full[8:14], full[14:20], full[20:]}
+		var fiveRecs [][]byte
+		for _, ch := range chunks {
+			rec, sErr := sendCipher2.SealRecord(nil, veil.TLSRecordApplicationData, ch, 0)
+			if sErr != nil {
+				t.Fatal(sErr)
+			}
+			fiveRecs = append(fiveRecs, rec)
+		}
+		writerDone := make(chan struct{})
+		go func() {
+			defer close(writerDone)
+			for _, rec := range fiveRecs {
+				if writeAll(c3, rec) != nil {
+					return
+				}
+			}
+		}()
+		if _, _, rErr := readServerHandshakeRouterInfo(c4, recvCipher2); !errors.Is(rErr, ErrHandshake) {
+			t.Fatalf("readServerHandshakeRouterInfo(5 records) err = %v, want ErrHandshake", rErr)
+		}
+		_ = c4.Close()
+		<-writerDone
 	})
 
 	t.Run("tampered_RouterInfo_after_signing_rejected", func(t *testing.T) {
@@ -444,7 +493,10 @@ func TestVTLSClientAuthPoPAttacksAndPreAuthDoS(t *testing.T) {
 			_, _ = conn.Write([]byte("FALLBACK-V1-SPLICE"))
 		}()
 
-		clientEph, _ := veil.GenerateX25519Key()
+		clientEph, err := veil.GenerateX25519Key()
+		if err != nil {
+			t.Fatal(err)
+		}
 		var rnd, pub [32]byte
 		_, _ = rand.Read(rnd[:])
 		copy(pub[:], clientEph.PublicKey().Bytes())
@@ -490,7 +542,9 @@ func TestVTLSClientAuthPoPAttacksAndPreAuthDoS(t *testing.T) {
 			srvErrCh <- hsErr
 		}()
 		var rec bytes.Buffer
-		_ = writePlainRecord(&rec, veil.TLSRecordHandshake, veil.TLSVersion10, v1CH)
+		if err := writePlainRecord(&rec, veil.TLSRecordHandshake, veil.TLSVersion10, v1CH); err != nil {
+			t.Fatal(err)
+		}
 		if _, err := c.Write(rec.Bytes()); err != nil {
 			t.Fatal(err)
 		}
@@ -512,8 +566,14 @@ func TestVTLSClientAuthPoPAttacksAndPreAuthDoS(t *testing.T) {
 			var hdr [frameHeaderLen]byte
 			hdr[0] = FrameRouterInfo
 			binary.BigEndian.PutUint16(hdr[1:3], 5000)
-			rec, _ := cliApp.SealRecord(nil, veil.TLSRecordApplicationData, hdr[:], 0)
-			_ = writeAll(conn, rec)
+			rec, sealErr := cliApp.SealRecord(nil, veil.TLSRecordApplicationData, hdr[:], 0)
+			if sealErr != nil {
+				t.Errorf("SealRecord: %v", sealErr)
+				return
+			}
+			if wErr := writeAll(conn, rec); wErr != nil {
+				t.Errorf("writeAll: %v", wErr)
+			}
 		})
 		if !errors.Is(err, veil.ErrClientAuth) {
 			t.Fatalf("oversized FrameRouterInfo err = %v, want veil.ErrClientAuth", err)

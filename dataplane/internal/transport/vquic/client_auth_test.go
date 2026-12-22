@@ -140,10 +140,14 @@ func TestVQUICClientAuthPoPAttacksAndErrorBoundaries(t *testing.T) {
 	}
 
 	// 4. Valid ClientFinished + missing 1-RTT packet -> veil.ErrClientAuth (destroys pending).
+	mustNotVerify := func(_, _, _ []byte) error {
+		t.Fatal("verifyClientAuth must not be called for pre-PoP failure")
+		return nil
+	}
 	t.Run("missing_1rtt_after_ClientFinished_returns_ErrClientAuth", func(t *testing.T) {
 		srvHS, cliFin, _, _, _ := setupFlight(t, validSign, serverHash)
 		finOnly := extractValidFinPkt(t, srvHS, cliFin)
-		if _, _, err := srvHS.ProcessClientFinished(finOnly, validVerify); !errors.Is(err, veil.ErrClientAuth) {
+		if _, _, err := srvHS.ProcessClientFinished(finOnly, mustNotVerify); !errors.Is(err, veil.ErrClientAuth) {
 			t.Fatalf("missing 1-RTT err = %v, want veil.ErrClientAuth", err)
 		}
 	})
@@ -156,7 +160,7 @@ func TestVQUICClientAuthPoPAttacksAndErrorBoundaries(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, _, err := srvHS.ProcessClientFinished(append(finOnly, riOnlyPkt...), validVerify); !errors.Is(err, veil.ErrClientAuth) {
+		if _, _, err := srvHS.ProcessClientFinished(append(finOnly, riOnlyPkt...), mustNotVerify); !errors.Is(err, veil.ErrClientAuth) {
 			t.Fatalf("missing FrameClientAuth err = %v, want veil.ErrClientAuth", err)
 		}
 	})
@@ -173,7 +177,7 @@ func TestVQUICClientAuthPoPAttacksAndErrorBoundaries(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, _, err := srvHS.ProcessClientFinished(append(finOnly, badPkt...), validVerify); !errors.Is(err, veil.ErrClientAuth) {
+		if _, _, err := srvHS.ProcessClientFinished(append(finOnly, badPkt...), mustNotVerify); !errors.Is(err, veil.ErrClientAuth) {
 			t.Fatalf("duplicate FrameClientAuth err = %v, want veil.ErrClientAuth", err)
 		}
 	})
@@ -190,7 +194,7 @@ func TestVQUICClientAuthPoPAttacksAndErrorBoundaries(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, _, err := srvHS.ProcessClientFinished(append(finOnly, badPkt...), validVerify); !errors.Is(err, veil.ErrClientAuth) {
+		if _, _, err := srvHS.ProcessClientFinished(append(finOnly, badPkt...), mustNotVerify); !errors.Is(err, veil.ErrClientAuth) {
 			t.Fatalf("unexpected I2NP frame err = %v, want veil.ErrClientAuth", err)
 		}
 	})
@@ -206,7 +210,7 @@ func TestVQUICClientAuthPoPAttacksAndErrorBoundaries(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, _, err := srvHS.ProcessClientFinished(append(finOnly, badPkt...), validVerify); !errors.Is(err, veil.ErrClientAuth) {
+		if _, _, err := srvHS.ProcessClientFinished(append(finOnly, badPkt...), mustNotVerify); !errors.Is(err, veil.ErrClientAuth) {
 			t.Fatalf("pn=1 handshake 1-RTT err = %v, want veil.ErrClientAuth", err)
 		}
 	})
@@ -288,8 +292,8 @@ func TestVQUICClientAuthPoPAttacksAndErrorBoundaries(t *testing.T) {
 		}
 	})
 
-	// 11. Oversized LocalRouterInfo (> 3700B) fails closed up front before spending an RTT.
-	t.Run("oversized_LocalRouterInfo_rejected_up_front", func(t *testing.T) {
+	// 11. Oversized LocalRouterInfo (> 3700B) fails closed up front; exact 3700B RI + 256B sig + 8B SCID fits <= 4096B.
+	t.Run("LocalRouterInfo_3700B_budget_boundary", func(t *testing.T) {
 		oversized := bytes.Repeat([]byte{0x42}, maxHandshakeRouterInfoBytes+1)
 		if _, _, err := BuildClientInitial(ClientConfig{
 			ServerStaticPublic: serverStatic.PublicKey().Bytes(),
@@ -315,21 +319,84 @@ func TestVQUICClientAuthPoPAttacksAndErrorBoundaries(t *testing.T) {
 		}); !errors.Is(err, ErrHandshake) {
 			t.Fatalf("AcceptClientInitial(oversized RI) err = %v, want ErrHandshake", err)
 		}
+
+		maxRI := bytes.Repeat([]byte{0x43}, maxHandshakeRouterInfoBytes)
+		maxSig := bytes.Repeat([]byte{0x99}, veil.ClientAuthMaxSignatureBytes)
+		cliHS, initDGs, err := BuildClientInitial(ClientConfig{
+			ServerStaticPublic: serverStatic.PublicKey().Bytes(),
+			ServerRouterHash:   serverHash,
+			NetworkID:          77,
+			ShortID:            shortID,
+			SNI:                "fonts.gstatic.com",
+			LocalRouterInfo:    maxRI,
+			UseNonZeroSCID:     true,
+			SignClientAuth: func([]byte) ([]byte, error) {
+				return append([]byte(nil), maxSig...), nil
+			},
+			Clock: clock,
+		})
+		if err != nil {
+			t.Fatalf("BuildClientInitial(3700B RI): %v", err)
+		}
+		defer cliHS.Wipe()
+		srvHS, srvFlight, _, err := AcceptClientInitialPackets(initDGs, ServerConfig{
+			StaticPrivate:   serverStatic.Bytes(),
+			NetworkID:       77,
+			ShortID:         shortID,
+			AllowedSNIs:     []string{"fonts.gstatic.com"},
+			LocalRouterInfo: maxRI,
+			LocalRouterHash: serverHash,
+			Replay:          veil.NewReplayRing(),
+			Clock:           clock,
+		})
+		if err != nil {
+			t.Fatalf("AcceptClientInitialPackets(3700B RI): %v", err)
+		}
+		defer srvHS.Wipe()
+		var cliFin []byte
+		for _, dg := range srvFlight {
+			done, fin, c1, s1, _, cErr := cliHS.ConsumeServerFlightDatagram(dg)
+			if cErr != nil {
+				t.Fatalf("ConsumeServerFlightDatagram(3700B RI): %v", cErr)
+			}
+			if done {
+				cliFin = fin
+				c1.Wipe()
+				s1.Wipe()
+			}
+		}
+		if len(cliFin) == 0 || len(cliFin) > maxClientFinishedDatagramBytes {
+			t.Fatalf("3700B+256B cliFin len = %d, want 1..%d", len(cliFin), maxClientFinishedDatagramBytes)
+		}
+		replyPkt, gotRI, err := srvHS.ProcessClientFinished(cliFin, func(ri, _, sig []byte) error {
+			if !bytes.Equal(ri, maxRI) || !bytes.Equal(sig, maxSig) {
+				return veil.ErrClientAuth
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("ProcessClientFinished(3700B RI): %v", err)
+		}
+		if len(replyPkt) > maxClientFinishedDatagramBytes || !bytes.Equal(gotRI, maxRI) {
+			t.Fatalf("3700B replyPkt len = %d (max %d), ri match = %v", len(replyPkt), maxClientFinishedDatagramBytes, bytes.Equal(gotRI, maxRI))
+		}
 	})
 
-	// 12. Initial 1-RTT packet with keyPhase=true on pn=0 must fail with ErrClientAuth.
+	// 12. Initial 1-RTT packet with keyPhase=true on pn=0 must fail inside OpenShortHeaderPacket before verifyClientAuth.
 	t.Run("keyPhase_true_on_pn0_returns_ErrClientAuth", func(t *testing.T) {
 		srvHS, cliFin, c1, _, peerDCID := setupFlight(t, validSign, serverHash)
 		finOnly := extractValidFinPkt(t, srvHS, cliFin)
 
+		kpTrue := *c1
+		kpTrue.keyPhase = true
 		var payload []byte
 		payload = AppendRouterInfoFrame(payload, clientRI)
 		payload = AppendClientAuthFrame(payload, bytes.Repeat([]byte{0x55}, 64))
-		badPkt, err := BuildShortHeaderPacket(peerDCID, 0, true, payload, c1)
+		badPkt, err := BuildShortHeaderPacket(peerDCID, 0, false, payload, &kpTrue)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, _, err := srvHS.ProcessClientFinished(append(finOnly, badPkt...), validVerify); !errors.Is(err, veil.ErrClientAuth) {
+		if _, _, err := srvHS.ProcessClientFinished(append(finOnly, badPkt...), mustNotVerify); !errors.Is(err, veil.ErrClientAuth) {
 			t.Fatalf("keyPhase=true handshake 1-RTT err = %v, want veil.ErrClientAuth", err)
 		}
 	})
