@@ -54,7 +54,7 @@ func startVQUICPeerTestNode(
 	opts := []transportTestOption{
 		{Key: "pk", Value: foundation.EncodeI2PBase64(priv.PublicKey().Bytes())},
 		{Key: "sni", Value: "fonts.gstatic.com"},
-		{Key: "v", Value: "1"},
+		{Key: "v", Value: "2"},
 	}
 	if advertisedIP != "" && advertisedPort != 0 {
 		opts = append(opts,

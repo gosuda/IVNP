@@ -453,7 +453,7 @@ func (m *VQUICManager) openPunchedOutbound(ctx context.Context, req VQUICPunchDi
 			return wrapTransportError(ErrVQUICPeer, admitErr)
 		}
 	}
-	localRI, err := m.localRouterInfoBytes(bindings.LocalInfo)
+	localRI, _, clientSigner, err := snapshotLocalVeilInfo(bindings.LocalInfo, m.signControl, m.networkID, ErrVQUICManagerConfig)
 	if err != nil {
 		return err
 	}
@@ -482,10 +482,12 @@ func (m *VQUICManager) openPunchedOutbound(ctx context.Context, req VQUICPunchDi
 
 	clientHS, initDatagrams, err := dataplanevquic.BuildClientInitial(dataplanevquic.ClientConfig{
 		ServerStaticPublic:  remoteInfo.static[:],
+		ServerRouterHash:    req.Peer,
 		NetworkID:           m.networkID,
 		ShortID:             remoteInfo.shortID,
 		SNI:                 picked.Host,
 		LocalRouterInfo:     localRI,
+		SignClientAuth:      clientSigner,
 		Clock:               bindings.Clock.Now,
 		UseNonZeroSCID:      useNonZeroSCID,
 		RequestObservedAddr: !m.outboundOnly,

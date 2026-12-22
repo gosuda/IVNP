@@ -304,7 +304,7 @@ func TestLeakCheckVQUICManagerSessionLifecycle(t *testing.T) {
 				{Key: "pk", Value: foundation.EncodeI2PBase64(keyA.PublicKey().Bytes())},
 				{Key: "sid", Value: veil.FormatShortID(shortID)},
 				{Key: "sni", Value: "fonts.gstatic.com"},
-				{Key: "v", Value: "1"},
+				{Key: "v", Value: "2"},
 			},
 		}}, now)
 		localB := newVeilTestLocal(t, netID, []transportTestAddress{{
@@ -316,7 +316,7 @@ func TestLeakCheckVQUICManagerSessionLifecycle(t *testing.T) {
 				{Key: "pk", Value: foundation.EncodeI2PBase64(keyB.PublicKey().Bytes())},
 				{Key: "sid", Value: veil.FormatShortID(shortID)},
 				{Key: "sni", Value: "fonts.gstatic.com"},
-				{Key: "v", Value: "1"},
+				{Key: "v", Value: "2"},
 			},
 		}}, now)
 

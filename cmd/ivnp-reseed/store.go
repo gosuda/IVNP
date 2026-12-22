@@ -918,19 +918,54 @@ func extractRouterAddresses(info foundation.NetworkDatabaseRouterInfo) routerCon
 				contact.udpPorts = append(contact.udpPorts, port)
 			}
 		}
-		// V2/Veil transport gate flags require a dialable host:port on the exact style.
+		// V2/Veil transport gate flags require a dialable host:port on the exact style
+		// (and valid pk + v=2 for Veil v2 transports).
 		switch {
 		case port > 0 && style == "NTCP2":
 			contact.ntcp2 = true
 		case port > 0 && style == "SSU2":
 			contact.ssu2 = true
 		case port > 0 && style == "VTLS":
-			contact.vtls = true
+			if addressHasVeilV2(address) {
+				contact.vtls = true
+			}
 		case port > 0 && style == "VQUIC":
-			contact.vquic = true
+			if addressHasVeilV2(address) {
+				contact.vquic = true
+			}
 		}
 	}
 	return contact
+}
+
+func addressHasVeilV2(address foundation.NetworkDatabaseRouterAddress) bool {
+	var pk, version []byte
+	opts := address.Options.Iterator()
+	for {
+		k, v, ok, err := opts.Next()
+		if err != nil || !ok {
+			break
+		}
+		switch string(k) {
+		case "pk":
+			pk = v
+		case "v":
+			version = v
+		}
+	}
+	if len(pk) == 0 || len(version) == 0 {
+		return false
+	}
+	decoded, err := foundation.DecodeI2PBase64(pk)
+	if err != nil || len(decoded) != 32 {
+		return false
+	}
+	for part := range strings.SplitSeq(string(version), ",") {
+		if strings.TrimSpace(part) == "2" {
+			return true
+		}
+	}
+	return false
 }
 
 func routerInfoNetID(info foundation.NetworkDatabaseRouterInfo) (uint8, bool) {

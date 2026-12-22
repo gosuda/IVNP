@@ -25,31 +25,35 @@ import (
 // ClientConfig configures the initiator side of a VTLS handshake.
 type ClientConfig struct {
 	ServerStaticPublic []byte
-	NetworkID          uint8
-	ShortID            [veil.ShortIDSize]byte
 	SNI                string
 	ALPN               []string
 	LocalRouterInfo    []byte
-	DisableHybridPQ    bool
+	SignClientAuth     veil.ClientAuthSigner
 	Clock              func() time.Time
+	ServerRouterHash   [32]byte
+	ShortID            [veil.ShortIDSize]byte
+	NetworkID          uint8
+	DisableHybridPQ    bool
 }
 
 // ServerConfig configures the responder side of a VTLS handshake, including
 // versioned bitset SNI policy and two-gear anti-open-proxy fallback forwarding.
 type ServerConfig struct {
-	StaticPrivate   []byte
-	NetworkID       uint8
-	ShortID         [veil.ShortIDSize]byte
-	SNIPolicy       veil.SNIServerPolicy
-	AllowedSNIs     []string
-	LocalRouterInfo []byte
-	FallbackAddr    string
-	ForceServerPQ   bool
-	FallbackDial    func(context.Context, string) (net.Conn, error)
-	FallbackLimiter *veil.FallbackLimiter
-	WrapEstablished func(net.Conn) net.Conn
-	Replay          *veil.ReplayRing
-	Clock           func() time.Time
+	StaticPrivate    []byte
+	SNIPolicy        veil.SNIServerPolicy
+	AllowedSNIs      []string
+	LocalRouterInfo  []byte
+	FallbackAddr     string
+	FallbackDial     func(context.Context, string) (net.Conn, error)
+	FallbackLimiter  *veil.FallbackLimiter
+	WrapEstablished  func(net.Conn) net.Conn
+	VerifyClientAuth veil.ClientAuthVerifier
+	Replay           *veil.ReplayRing
+	Clock            func() time.Time
+	LocalRouterHash  [32]byte
+	ShortID          [veil.ShortIDSize]byte
+	NetworkID        uint8
+	ForceServerPQ    bool
 }
 
 var (
@@ -57,10 +61,20 @@ var (
 	errNoFallbackTarget     = errors.New("vtls: no fallback target configured")
 )
 
+func validClientHandshakeConfig(cfg ClientConfig) bool {
+	validRI := len(cfg.LocalRouterInfo) > 0 && len(cfg.LocalRouterInfo) <= maxHandshakeRouterInfoBytes
+	return len(cfg.ServerStaticPublic) == 32 && validRI && cfg.SignClientAuth != nil && cfg.ServerRouterHash != ([32]byte{})
+}
+
+func validServerHandshakeConfig(cfg ServerConfig) bool {
+	validRI := len(cfg.LocalRouterInfo) > 0 && len(cfg.LocalRouterInfo) <= maxHandshakeRouterInfoBytes
+	return len(cfg.StaticPrivate) == 32 && validRI && cfg.VerifyClientAuth != nil && cfg.LocalRouterHash != ([32]byte{})
+}
+
 // ClientHandshake executes the VTLS TLS 1.3 handshake and mutual RouterInfo
 // authentication over conn.
 func ClientHandshake(ctx context.Context, conn net.Conn, cfg ClientConfig) (*Session, []byte, error) {
-	if conn == nil || len(cfg.ServerStaticPublic) != 32 || len(cfg.LocalRouterInfo) == 0 {
+	if conn == nil || !validClientHandshakeConfig(cfg) {
 		return nil, nil, ErrHandshake
 	}
 	stopDeadline := applyContextDeadline(ctx, conn)
@@ -214,12 +228,55 @@ func ClientHandshake(ctx context.Context, conn net.Conn, cfg ClientConfig) (*Ses
 
 	var serverFinHash [32]byte
 	copy(serverFinHash[:], transcript.Sum(nil))
-	clientApp, serverApp, err := veil.DeriveAppSecrets(hsSecret, serverFinHash)
+	clientApp, serverApp, exporterMaster, err := veil.DeriveAppSecretsWithExporter(hsSecret, serverFinHash)
 	if err != nil {
 		return nil, nil, err
 	}
 	defer clear(clientApp[:])
 	defer clear(serverApp[:])
+	defer clear(exporterMaster[:])
+
+	var serverStaticPub [32]byte
+	copy(serverStaticPub[:], cfg.ServerStaticPublic)
+	authParams := veil.ClientAuthParams{
+		ExporterMaster:         exporterMaster,
+		ServerStaticPublic:     serverStaticPub,
+		ServerRouterHash:       cfg.ServerRouterHash,
+		ClientRouterInfoSHA256: sha256.Sum256(cfg.LocalRouterInfo),
+		Transport:              veil.TransportVTLS,
+		NetworkID:              cfg.NetworkID,
+	}
+	defer authParams.Wipe()
+	preimage, err := veil.BuildClientAuthPreimageFromParams(&authParams)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer clear(preimage[:])
+	clientSig, err := cfg.SignClientAuth(preimage[:])
+	if err != nil {
+		return nil, nil, err
+	}
+	defer clear(clientSig)
+	if len(clientSig) == 0 || len(clientSig) > veil.ClientAuthMaxSignatureBytes {
+		return nil, nil, veil.ErrClientAuth
+	}
+
+	clientAppCipher, err := newTrafficCipher(parsedSH.CipherSuite, clientApp)
+	if err != nil {
+		return nil, nil, err
+	}
+	serverAppCipher, err := newTrafficCipher(parsedSH.CipherSuite, serverApp)
+	if err != nil {
+		clientAppCipher.Wipe()
+		return nil, nil, err
+	}
+	handOffCiphers := false
+	defer func() {
+		if !handOffCiphers {
+			clientAppCipher.Wipe()
+			serverAppCipher.Wipe()
+		}
+	}()
 
 	clientVerify, err := veil.ComputeFinished(clientHS, serverFinHash)
 	if err != nil {
@@ -230,29 +287,33 @@ func ClientHandshake(ctx context.Context, conn net.Conn, cfg ClientConfig) (*Ses
 	if err != nil {
 		return nil, nil, err
 	}
-	clientFlight := appendPlainTLSRecord(make([]byte, 0, tlsRecordHeaderLen+len(changeCipherSpecPayload)+len(sealedFin)),
-		veil.TLSRecordChangeCipherSpec, veil.TLSVersion12, changeCipherSpecPayload)
+
+	appPlainLen := frameHeaderLen + len(cfg.LocalRouterInfo) + frameHeaderLen + len(clientSig)
+	appPlain := make([]byte, 0, appPlainLen)
+	appPlain = appendFramedPayload(appPlain, FrameRouterInfo, cfg.LocalRouterInfo)
+	appPlain = appendFramedPayload(appPlain, FrameClientAuth, clientSig)
+	defer clear(appPlain)
+	sealedApp, err := clientAppCipher.SealRecord(nil, veil.TLSRecordApplicationData, appPlain, 0)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	clientFlight := make([]byte, 0, tlsRecordHeaderLen+len(changeCipherSpecPayload)+len(sealedFin)+len(sealedApp))
+	clientFlight = appendPlainTLSRecord(clientFlight, veil.TLSRecordChangeCipherSpec, veil.TLSVersion12, changeCipherSpecPayload)
 	clientFlight = append(clientFlight, sealedFin...)
+	clientFlight = append(clientFlight, sealedApp...)
 	if err = writeAll(conn, clientFlight); err != nil {
 		return nil, nil, err
 	}
 
-	session, err := newSession(conn, parsedSH.CipherSuite, parsedSH.KeyShareGroup, clientApp, serverApp)
+	peerInfo, leftoverRx, err := readServerHandshakeRouterInfo(conn, serverAppCipher)
 	if err != nil {
 		return nil, nil, err
 	}
-	if err = session.WriteFrameSync(ctx, FrameRouterInfo, cfg.LocalRouterInfo); err != nil {
-		_ = session.Close()
-		return nil, nil, err
-	}
-	frameType, peerInfo, err := session.ReadFrame()
-	if err != nil || frameType != FrameRouterInfo || len(peerInfo) == 0 {
-		_ = session.Close()
-		if err != nil {
-			return nil, nil, err
-		}
-		return nil, nil, ErrHandshake
-	}
+	defer clear(leftoverRx)
+
+	handOffCiphers = true
+	session := newSessionWithCiphers(conn, parsedSH.KeyShareGroup, clientAppCipher, serverAppCipher, leftoverRx)
 	return session, peerInfo, nil
 }
 
@@ -260,7 +321,7 @@ func ClientHandshake(ctx context.Context, conn net.Conn, cfg ClientConfig) (*Ses
 // peers complete a TLS 1.3 handshake while unauthenticated probes are spliced
 // transparently to the configured fallback server.
 func ServerHandshake(ctx context.Context, conn net.Conn, cfg ServerConfig) (*Session, []byte, error) {
-	if conn == nil || len(cfg.StaticPrivate) != 32 || len(cfg.LocalRouterInfo) == 0 {
+	if conn == nil || !validServerHandshakeConfig(cfg) {
 		return nil, nil, ErrHandshake
 	}
 	stopDeadline := applyContextDeadline(ctx, conn)
@@ -390,14 +451,69 @@ func ServerHandshake(ctx context.Context, conn net.Conn, cfg ServerConfig) (*Ses
 
 	var serverFinHash [32]byte
 	copy(serverFinHash[:], transcript.Sum(nil))
-	clientApp, serverApp, err := veil.DeriveAppSecrets(hsSecret, serverFinHash)
+	clientApp, serverApp, exporterMaster, err := veil.DeriveAppSecretsWithExporter(hsSecret, serverFinHash)
 	if err != nil {
 		return nil, nil, err
 	}
 	defer clear(clientApp[:])
 	defer clear(serverApp[:])
+	defer clear(exporterMaster[:])
 
 	if err = verifyClientFinished(conn, clientHSCipher, clientHS, serverFinHash); err != nil {
+		return nil, nil, err
+	}
+
+	serverAppCipher, err := newTrafficCipher(cipherSuite, serverApp)
+	if err != nil {
+		return nil, nil, err
+	}
+	clientAppCipher, err := newTrafficCipher(cipherSuite, clientApp)
+	if err != nil {
+		serverAppCipher.Wipe()
+		return nil, nil, err
+	}
+	handOffCiphers := false
+	defer func() {
+		if !handOffCiphers {
+			serverAppCipher.Wipe()
+			clientAppCipher.Wipe()
+		}
+	}()
+
+	peerInfo, clientSig, leftoverRx, err := readClientHandshakeAuthFrames(conn, clientAppCipher)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer clear(clientSig)
+	defer clear(leftoverRx)
+
+	var serverStaticPub [32]byte
+	copy(serverStaticPub[:], serverStatic.PublicKey().Bytes())
+	authParams := veil.ClientAuthParams{
+		ExporterMaster:         exporterMaster,
+		ServerStaticPublic:     serverStaticPub,
+		ServerRouterHash:       cfg.LocalRouterHash,
+		ClientRouterInfoSHA256: sha256.Sum256(peerInfo),
+		Transport:              veil.TransportVTLS,
+		NetworkID:              cfg.NetworkID,
+	}
+	defer authParams.Wipe()
+	preimage, err := veil.BuildClientAuthPreimageFromParams(&authParams)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer clear(preimage[:])
+	if err = cfg.VerifyClientAuth(peerInfo, preimage[:], clientSig); err != nil {
+		return nil, nil, veil.ErrClientAuth
+	}
+
+	serverRIPlain := appendFramedPayload(make([]byte, 0, frameHeaderLen+len(cfg.LocalRouterInfo)), FrameRouterInfo, cfg.LocalRouterInfo)
+	defer clear(serverRIPlain)
+	sealedServerRI, err := serverAppCipher.SealRecord(nil, veil.TLSRecordApplicationData, serverRIPlain, 0)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err = writeAll(conn, sealedServerRI); err != nil {
 		return nil, nil, err
 	}
 
@@ -405,23 +521,148 @@ func ServerHandshake(ctx context.Context, conn net.Conn, cfg ServerConfig) (*Ses
 	if cfg.WrapEstablished != nil {
 		established = cfg.WrapEstablished(conn)
 	}
-	session, err := newSession(established, cipherSuite, negotiatedGroup, serverApp, clientApp)
+	handOffCiphers = true
+	session := newSessionWithCiphers(established, negotiatedGroup, serverAppCipher, clientAppCipher, leftoverRx)
+	return session, peerInfo, nil
+}
+
+func appendFramedPayload(dst []byte, frameType uint8, payload []byte) []byte {
+	dst = append(dst, frameType)
+	dst = binary.BigEndian.AppendUint16(dst, uint16(len(payload)))
+	return append(dst, payload...)
+}
+
+func readHandshakeAppRecord(conn net.Conn, cipher *TrafficCipher, protocolErr error) ([]byte, error) {
+	header, payload, err := readTLSRecord(conn, nil)
 	if err != nil {
+		if errors.Is(err, ErrRecord) && errors.Is(protocolErr, veil.ErrClientAuth) {
+			return nil, protocolErr
+		}
+		return nil, err
+	}
+	if header[0] != veil.TLSRecordApplicationData {
+		return nil, protocolErr
+	}
+	innerType, plain, err := cipher.OpenRecord(header, payload)
+	if err != nil {
+		if errors.Is(err, ErrRecord) && errors.Is(protocolErr, veil.ErrClientAuth) {
+			return nil, protocolErr
+		}
+		return nil, err
+	}
+	if innerType != veil.TLSRecordApplicationData || len(plain) == 0 {
+		// Reject empty ApplicationData records, pre-auth KeyUpdate, or alerts.
+		clear(plain)
+		return nil, protocolErr
+	}
+	return plain, nil
+}
+
+const maxHandshakeAppRecords = 4
+
+func fillHandshakeAppBuffer(
+	conn net.Conn,
+	recvCipher *TrafficCipher,
+	buf *[]byte,
+	recordsRead *int,
+	need int,
+	maxBuffered int,
+	protocolErr error,
+	mapEOF bool,
+) error {
+	for len(*buf) < need {
+		if *recordsRead >= maxHandshakeAppRecords {
+			return protocolErr
+		}
+		plain, readErr := readHandshakeAppRecord(conn, recvCipher, protocolErr)
+		if readErr != nil {
+			if mapEOF && (errors.Is(readErr, io.EOF) || errors.Is(readErr, io.ErrUnexpectedEOF)) {
+				return protocolErr
+			}
+			return readErr
+		}
+		*recordsRead++
+		*buf = append(*buf, plain...)
+		clear(plain)
+		if len(*buf) > maxBuffered {
+			return protocolErr
+		}
+	}
+	return nil
+}
+
+func readServerHandshakeRouterInfo(conn net.Conn, recvCipher *TrafficCipher) (peerInfo, leftover []byte, err error) {
+	const maxTotalBuffered = frameHeaderLen + maxHandshakeRouterInfoBytes + maxAppRecordPayload
+	var buf []byte
+	defer func() {
+		clear(buf)
+	}()
+	recordsRead := 0
+	if err := fillHandshakeAppBuffer(conn, recvCipher, &buf, &recordsRead, frameHeaderLen, maxTotalBuffered, ErrHandshake, false); err != nil {
 		return nil, nil, err
 	}
-	frameType, peerInfo, err := session.ReadFrame()
-	if err != nil || frameType != FrameRouterInfo || len(peerInfo) == 0 {
-		_ = session.Close()
-		if err != nil {
-			return nil, nil, err
-		}
+	if buf[0] != FrameRouterInfo {
 		return nil, nil, ErrHandshake
 	}
-	if err = session.WriteFrameSync(ctx, FrameRouterInfo, cfg.LocalRouterInfo); err != nil {
-		_ = session.Close()
+	riLen := int(binary.BigEndian.Uint16(buf[1:frameHeaderLen]))
+	if riLen == 0 || riLen > maxHandshakeRouterInfoBytes {
+		return nil, nil, ErrHandshake
+	}
+	need := frameHeaderLen + riLen
+	if err := fillHandshakeAppBuffer(conn, recvCipher, &buf, &recordsRead, need, maxTotalBuffered, ErrHandshake, false); err != nil {
 		return nil, nil, err
 	}
-	return session, peerInfo, nil
+	peerInfo = append([]byte(nil), buf[frameHeaderLen:need]...)
+	if need < len(buf) {
+		leftover = append([]byte(nil), buf[need:]...)
+	}
+	return peerInfo, leftover, nil
+}
+
+func readClientHandshakeAuthFrames(conn net.Conn, recvCipher *TrafficCipher) (peerInfo, clientSig, leftover []byte, err error) {
+	const maxTotalBuffered = frameHeaderLen + maxHandshakeRouterInfoBytes + frameHeaderLen + veil.ClientAuthMaxSignatureBytes + maxAppRecordPayload
+	var buf []byte
+	defer func() {
+		clear(buf)
+	}()
+	recordsRead := 0
+	if err := fillHandshakeAppBuffer(conn, recvCipher, &buf, &recordsRead, frameHeaderLen, maxTotalBuffered, veil.ErrClientAuth, false); err != nil {
+		return nil, nil, nil, err
+	}
+	if buf[0] != FrameRouterInfo {
+		return nil, nil, nil, veil.ErrClientAuth
+	}
+	riLen := int(binary.BigEndian.Uint16(buf[1:frameHeaderLen]))
+	if riLen == 0 || riLen > maxHandshakeRouterInfoBytes {
+		return nil, nil, nil, veil.ErrClientAuth
+	}
+	riEnd := frameHeaderLen + riLen
+	if err := fillHandshakeAppBuffer(conn, recvCipher, &buf, &recordsRead, riEnd, maxTotalBuffered, veil.ErrClientAuth, false); err != nil {
+		return nil, nil, nil, err
+	}
+
+	authHdrEnd := riEnd + frameHeaderLen
+	if err := fillHandshakeAppBuffer(conn, recvCipher, &buf, &recordsRead, authHdrEnd, maxTotalBuffered, veil.ErrClientAuth, true); err != nil {
+		return nil, nil, nil, err
+	}
+	if buf[riEnd] != FrameClientAuth {
+		return nil, nil, nil, veil.ErrClientAuth
+	}
+	sigLen := int(binary.BigEndian.Uint16(buf[riEnd+1 : authHdrEnd]))
+	if sigLen == 0 || sigLen > veil.ClientAuthMaxSignatureBytes {
+		return nil, nil, nil, veil.ErrClientAuth
+	}
+	authEnd := authHdrEnd + sigLen
+	if err := fillHandshakeAppBuffer(conn, recvCipher, &buf, &recordsRead, authEnd, maxTotalBuffered, veil.ErrClientAuth, true); err != nil {
+		return nil, nil, nil, err
+	}
+
+	peerInfo = append([]byte(nil), buf[frameHeaderLen:riEnd]...)
+	clientSig = append([]byte(nil), buf[authHdrEnd:authEnd]...)
+	if authEnd < len(buf) {
+		leftover = append([]byte(nil), buf[authEnd:]...)
+	}
+	return peerInfo, clientSig, leftover, nil
 }
 
 func authenticateServerClientHello(header [tlsRecordHeaderLen]byte, payload []byte, serverStatic *ecdh.PrivateKey, cfg ServerConfig, policy veil.SNIServerPolicy, now time.Time) (veil.ParsedClientHello, veil.AuthClaims, [32]byte, bool) {

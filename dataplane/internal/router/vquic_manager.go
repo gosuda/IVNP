@@ -72,7 +72,7 @@ const (
 	vquicAuthQueuePerWorker         = 2048
 	vquicDispatchQueuePerWorker     = 2048
 	vquicEgressQueueSize            = 1024
-	vquicMaxWireDatagram            = 2048
+	vquicMaxWireDatagram            = 4096
 	vquicInFlightInitialCap         = 64
 	vquicInFlightMaxCap             = 8192
 )
@@ -1274,7 +1274,7 @@ func (m *VQUICManager) Start(parent context.Context, bindings TransportBindings)
 	if bindings.VQUIC == nil || bindings.LocalInfo == nil || bindings.HandleI2NP == nil || bindings.Clock == nil {
 		return ErrVQUICManagerConfig
 	}
-	if _, err := m.localRouterInfoBytes(bindings.LocalInfo); err != nil {
+	if _, _, _, err := snapshotLocalVeilInfo(bindings.LocalInfo, m.signControl, m.networkID, ErrVQUICManagerConfig); err != nil {
 		return err
 	}
 	staticPublic, err := ecdhPublic(m.staticPrivate[:])
@@ -2385,7 +2385,7 @@ func (m *VQUICManager) openOutbound(ctx context.Context, peer foundation.Hash) e
 			return wrapTransportError(ErrVQUICPeer, admitErr)
 		}
 	}
-	localRI, err := m.localRouterInfoBytes(bindings.LocalInfo)
+	localRI, _, clientSigner, err := snapshotLocalVeilInfo(bindings.LocalInfo, m.signControl, m.networkID, ErrVQUICManagerConfig)
 	if err != nil {
 		return err
 	}
@@ -2413,10 +2413,12 @@ func (m *VQUICManager) openOutbound(ctx context.Context, peer foundation.Hash) e
 
 	clientHS, initDatagrams, err := dataplanevquic.BuildClientInitial(dataplanevquic.ClientConfig{
 		ServerStaticPublic:  remoteInfo.static[:],
+		ServerRouterHash:    peer,
 		NetworkID:           m.networkID,
 		ShortID:             remoteInfo.shortID,
 		SNI:                 picked.Host,
 		LocalRouterInfo:     localRI,
+		SignClientAuth:      clientSigner,
 		Clock:               bindings.Clock.Now,
 		UseNonZeroSCID:      useNonZeroSCID,
 		RequestObservedAddr: !m.outboundOnly,
@@ -2652,7 +2654,7 @@ drain:
 	selectCipher := func(bool) *dataplanevquic.PacketCipher { return server1RTT }
 	retransmits := 0
 	recvEvents := 0
-	var decryptScratch [2048]byte
+	var decryptScratch [4096]byte
 	defer clear(decryptScratch[:])
 	var frames dataplanevquic.ParsedFrames
 	var earlyPackets [][]byte
@@ -2682,7 +2684,7 @@ drain:
 			// Parse zero-copy against work/decryptScratch so decrypted early
 			// I2NP/garlic payloads are never copied onto the heap unwiped.
 			parseErr := dataplanevquic.ParseFramesInto(plain, &frames, false)
-			if parseErr != nil {
+			if parseErr != nil || len(frames.ClientAuthSig) > 0 {
 				if heapWork {
 					clear(work)
 				}
@@ -3348,6 +3350,7 @@ func (m *VQUICManager) handleInboundInitial(pkt []byte, remote netip.AddrPort) {
 			ShortID:         m.shortID,
 			SNIPolicy:       m.sniPolicy,
 			LocalRouterInfo: localRI,
+			LocalRouterHash: bindings.LocalInfo.Hash(),
 			Replay:          m.replay,
 			Clock:           bindings.Clock.Now,
 		},
@@ -3451,8 +3454,40 @@ func (m *VQUICManager) handleInboundFinished(serverSCID [dataplanevquic.ConnIDLe
 	m.inboundPendingCount.Store(int32(len(m.inboundBySCID)))
 	m.mu.Unlock()
 
-	replyPkt, clientRIBytes, err := state.ProcessClientFinishedWithRemote(pkt, normRemote, !m.outboundOnly && !m.disablePeerTestHelper)
+	bindings := m.currentBindings()
+	if bindings.LocalInfo == nil {
+		state.Wipe()
+		state.Client1RTT.Wipe()
+		state.Server1RTT.Wipe()
+		m.unregisterCID(serverSCID)
+		return true
+	}
+	localHash := bindings.LocalInfo.Hash()
+	var verifiedPeer foundation.NetworkDatabaseRouterInfo
+	verifyClientAuth := func(riBytes, preimage, sig []byte) error {
+		peerInfo, verifyErr := verifyVeilClientAuth(riBytes, preimage, sig, localHash, m.networkID)
+		if verifyErr != nil {
+			return verifyErr
+		}
+		verifiedPeer = peerInfo
+		return nil
+	}
+
+	replyPkt, _, err := state.ProcessClientFinishedWithRemote(pkt, normRemote, !m.outboundOnly && !m.disablePeerTestHelper, verifyClientAuth)
 	if err != nil {
+		if errors.Is(err, veil.ErrClientAuth) {
+			if m.metrics != nil {
+				m.metrics.IncTransportHandshakeFailures()
+			}
+			if m.logger != nil {
+				m.logger.Warn("vquic inbound client proof-of-possession failed", "remote", remote, "error", err)
+			}
+			state.Wipe()
+			state.Client1RTT.Wipe()
+			state.Server1RTT.Wipe()
+			m.unregisterCID(serverSCID)
+			return true
+		}
 		// Unauthenticated or corrupted Handshake packet carrying cleartext ServerSCID:
 		// restore pending handshake + cached serverFlight if still valid so an off-path
 		// or on-path spoofed packet cannot kill the handshake or force fallback leakage.
@@ -3477,27 +3512,7 @@ func (m *VQUICManager) handleInboundFinished(serverSCID [dataplanevquic.ConnIDLe
 	clientSupportsHelper := state.ClientSupportsPeerTestHelper
 	state.Wipe()
 
-	bindings := m.currentBindings()
-	if bindings.LocalInfo == nil {
-		state.Client1RTT.Wipe()
-		state.Server1RTT.Wipe()
-		m.unregisterCID(serverSCID)
-		return true
-	}
-	peerInfo, err := foundation.NetworkDatabaseParseRouterInfo(clientRIBytes)
-	if err != nil {
-		state.Client1RTT.Wipe()
-		state.Server1RTT.Wipe()
-		m.unregisterCID(serverSCID)
-		return true
-	}
-	valid, err := peerInfo.Verify()
-	if err != nil || !valid || peerInfo.Hash() == bindings.LocalInfo.Hash() {
-		state.Client1RTT.Wipe()
-		state.Server1RTT.Wipe()
-		m.unregisterCID(serverSCID)
-		return true
-	}
+	peerInfo := verifiedPeer
 	now := bindings.Clock.Now()
 	if !m.admitInboundPeer(peerInfo, uint64(now.UnixMilli()), net.UDPAddrFromAddrPort(remote)) {
 		state.Client1RTT.Wipe()
@@ -3771,7 +3786,8 @@ func (m *VQUICManager) processShortHeaderPacketForSession(sess *vquicSession, pk
 	}
 	sess.lastActivityNano = nowNano
 
-	if parseErr := dataplanevquic.ParseFramesInto(plain, parsed, false); parseErr != nil {
+	if parseErr := dataplanevquic.ParseFramesInto(plain, parsed, false); parseErr != nil || len(parsed.ClientAuthSig) > 0 {
+		clear(plain)
 		sess.recomputeNextWorkNanoLocked(m.idleTimeout, sess.effectiveKeepaliveLocked(m.keepalive))
 		sess.mu.Unlock()
 		return
@@ -4758,20 +4774,20 @@ func hasVQUICLocalAddress(info foundation.NetworkDatabaseRouterInfo, static []by
 	return hasVeilLocalAddress(info, []byte("VQUIC"), static)
 }
 
-// PeerCapable reports whether info advertises a valid, non-expired VQUIC v1
+// PeerCapable reports whether info advertises a valid, non-expired VQUIC v2
 // address allowed by this manager's network policy.
 func (m *VQUICManager) PeerCapable(info foundation.NetworkDatabaseRouterInfo, nowMillis uint64) bool {
 	return VQUICPeerCapableWithPolicy(info, nowMillis, m != nil && m.allowPublicNetwork)
 }
 
-// VQUICPeerCapable reports whether info advertises a valid, non-expired VQUIC v1
+// VQUICPeerCapable reports whether info advertises a valid, non-expired VQUIC v2
 // address on a non-public network (netId != 2).
 func VQUICPeerCapable(info foundation.NetworkDatabaseRouterInfo, nowMillis uint64) bool {
 	return VQUICPeerCapableWithPolicy(info, nowMillis, false)
 }
 
 // VQUICPeerCapableWithPolicy reports whether info advertises a valid,
-// non-expired VQUIC v1 address, optionally permitting netId == 2 when
+// non-expired VQUIC v2 address, optionally permitting netId == 2 when
 // allowPublic is true.
 func VQUICPeerCapableWithPolicy(info foundation.NetworkDatabaseRouterInfo, nowMillis uint64, allowPublic bool) bool {
 	if !allowPublic && routerInfoMatchesNetwork(info, vquicPublicNetworkID) {

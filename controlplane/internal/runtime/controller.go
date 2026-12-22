@@ -5,7 +5,6 @@ import (
 	"cmp"
 	"context"
 	"crypto/ecdh"
-	"crypto/ed25519"
 	cryptorand "crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
@@ -1158,6 +1157,13 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 	var ssu2TokenStore *router.SSU2TokenStore
 	var ssu2TokenCache router.SSU2TokenCache
 	var warmTokenPeers []foundation.Hash
+	routerSignControl := func(message []byte) ([]byte, error) {
+		sig := localInfo.Sign(message)
+		if len(sig) == 0 {
+			return nil, errRouterSigningKeyUnavailable
+		}
+		return sig, nil
+	}
 	if cfg.SSU2.Enabled {
 		disableSSU2Helpers := !cfg.Router.Transit || cfg.SSU2.OutboundOnly
 		ssuConcrete, err = dataplane.RouterNewSSU2Manager(dataplane.RouterSSU2ManagerConfig{
@@ -1170,7 +1176,7 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 			DisableIntroducers:         disableSSU2Helpers,
 			DisableRelayGrants:         disableSSU2Helpers,
 			DisablePeerTestHelper:      disableSSU2Helpers,
-			SignControl:                func(message []byte) ([]byte, error) { return ed25519.Sign(bundle.Router.SigningPrivate, message), nil },
+			SignControl:                routerSignControl,
 			PublishPeerTestResult: func(ctx context.Context, result dataplane.RouterPeerTestResult) {
 				publishSSU2PeerTestResult(ctx, natPublisher, explicitEndpoint, endpointPublishMu, localInfo, result, logger)
 			},
@@ -1280,6 +1286,7 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 			IdleTimeout:                cfg.VTLS.IdleTimeout,
 			Keepalive:                  cfg.VTLS.Keepalive,
 			MaxSessions:                cfg.VTLS.MaxSessions,
+			SignControl:                routerSignControl,
 			PanicReporter:              reporter,
 			Metrics:                    registry,
 			Logger:                     logger,
@@ -1316,13 +1323,7 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 			OutboundOnly:          cfg.VQUIC.OutboundOnly,
 			DisablePeerTestHelper: !cfg.Router.Transit || cfg.VQUIC.OutboundOnly || options.DisableVQUICPeerTestHelper,
 			EnableStartupPeerTest: enableAutoNAT && !cfg.VQUIC.OutboundOnly && !explicitEndpoint.Load(),
-			SignControl: func(message []byte) ([]byte, error) {
-				sig := localInfo.Sign(message)
-				if len(sig) != ed25519.SignatureSize {
-					return nil, errRouterSigningKeyUnavailable
-				}
-				return sig, nil
-			},
+			SignControl:           routerSignControl,
 			PublishPeerTestResult: func(ctx context.Context, result dataplane.RouterPeerTestResult) {
 				publishVQUICPeerTestResult(ctx, natPublisher, explicitEndpoint, endpointPublishMu, localInfo, result, logger)
 			},
@@ -4938,7 +4939,7 @@ func buildVeilPublishedAddress(style string, cost uint8, transport state.Configu
 	options := []router.MappingOption{
 		{Key: "pk", Value: foundation.EncodeI2PBase64(private.PublicKey().Bytes())},
 		{Key: "pq", Value: "1"},
-		{Key: "v", Value: "1"},
+		{Key: "v", Value: fmt.Sprint(dataplane.VeilProtocolVersion)},
 	}
 	if sid != ([dataplane.VeilShortIDSize]byte{}) {
 		options = append(options, router.MappingOption{Key: "sid", Value: dataplane.VeilFormatShortID(sid)})

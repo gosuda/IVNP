@@ -29,13 +29,16 @@ func TestVQUICInitialRFC9001ComplianceAndFullHandshakeWithKeyPhase(t *testing.T)
 	clock := func() time.Time { return now }
 	clientRI := bytes.Repeat([]byte("C"), 400)
 	serverRI := bytes.Repeat([]byte("S"), 400)
+	serverHash, signAuth, verifyAuth := testVQUICClientAuthPair(t)
 
 	clientHS, clientInitials, err := BuildClientInitial(ClientConfig{
 		ServerStaticPublic: serverStatic.PublicKey().Bytes(),
+		ServerRouterHash:   serverHash,
 		NetworkID:          77,
 		ShortID:            shortID,
 		SNI:                "fonts.gstatic.com",
 		LocalRouterInfo:    clientRI,
+		SignClientAuth:     signAuth,
 		Clock:              clock,
 	})
 	if err != nil {
@@ -81,6 +84,7 @@ func TestVQUICInitialRFC9001ComplianceAndFullHandshakeWithKeyPhase(t *testing.T)
 		ShortID:         shortID,
 		AllowedSNIs:     []string{"fonts.gstatic.com"},
 		LocalRouterInfo: serverRI,
+		LocalRouterHash: serverHash,
 		Replay:          replay,
 		Clock:           clock,
 	}
@@ -119,7 +123,7 @@ func TestVQUICInitialRFC9001ComplianceAndFullHandshakeWithKeyPhase(t *testing.T)
 	defer clientSend1RTT.Wipe()
 	defer clientRecv1RTT.Wipe()
 
-	serverReply, gotClientRI, err := serverHS.ProcessClientFinished(clientFin)
+	serverReply, gotClientRI, err := serverHS.ProcessClientFinished(clientFin, verifyAuth)
 	if err != nil {
 		t.Fatalf("ProcessClientFinished: %v", err)
 	}
@@ -179,11 +183,13 @@ func TestVQUICRejectsTamperedDCIDNonEmptySessionIDAndForwardsFallbackProbe(t *te
 		t.Fatal(err)
 	}
 	now := time.Unix(1_750_000_000, 0).UTC()
+	serverHash, signAuth, _ := testVQUICClientAuthPair(t)
 	serverCfg := ServerConfig{
 		StaticPrivate:   serverStatic.Bytes(),
 		NetworkID:       77,
 		ShortID:         shortID,
 		LocalRouterInfo: []byte("server-ri"),
+		LocalRouterHash: serverHash,
 		Replay:          veil.NewReplayRing(),
 		Clock:           func() time.Time { return now },
 	}
@@ -221,10 +227,12 @@ func TestVQUICRejectsTamperedDCIDNonEmptySessionIDAndForwardsFallbackProbe(t *te
 	// 1b. Re-encrypting a valid ClientHello under a tampered DCID must also fail auth binding.
 	validHS, validInitials, err := BuildClientInitial(ClientConfig{
 		ServerStaticPublic: serverStatic.PublicKey().Bytes(),
+		ServerRouterHash:   serverHash,
 		NetworkID:          77,
 		ShortID:            shortID,
 		SNI:                "fonts.gstatic.com",
 		LocalRouterInfo:    []byte("client-ri"),
+		SignClientAuth:     signAuth,
 		Clock:              func() time.Time { return now },
 	})
 	if err != nil {
@@ -308,12 +316,15 @@ func TestVQUICProbeClientInitialAndFallbackAntiAmplification(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	serverHash, signAuth, _ := testVQUICClientAuthPair(t)
 	clientHS, initPkts, err := BuildClientInitial(ClientConfig{
 		ServerStaticPublic: serverStatic.PublicKey().Bytes(),
+		ServerRouterHash:   serverHash,
 		NetworkID:          105,
 		ShortID:            shortID,
 		SNI:                "cdn.kernel.org",
 		LocalRouterInfo:    []byte("client-ri"),
+		SignClientAuth:     signAuth,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -583,11 +594,14 @@ func TestVQUICPacketBoundsCryptoOffsetAndWipeSafety(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	serverHash, signAuth, verifyAuth := testVQUICClientAuthPair(t)
 	clientHS, clientInits, err := BuildClientInitial(ClientConfig{
 		ServerStaticPublic: serverStatic.PublicKey().Bytes(),
+		ServerRouterHash:   serverHash,
 		NetworkID:          77,
 		SNI:                "fonts.gstatic.com",
 		LocalRouterInfo:    []byte("cli-ri"),
+		SignClientAuth:     signAuth,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -597,6 +611,7 @@ func TestVQUICPacketBoundsCryptoOffsetAndWipeSafety(t *testing.T) {
 		NetworkID:       77,
 		AllowedSNIs:     []string{"fonts.gstatic.com"},
 		LocalRouterInfo: []byte("srv-ri"),
+		LocalRouterHash: serverHash,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -605,7 +620,7 @@ func TestVQUICPacketBoundsCryptoOffsetAndWipeSafety(t *testing.T) {
 	defer serverHS.Server1RTT.Wipe()
 
 	clientHS.Wipe()
-	if clientHS.serverInit != nil || clientHS.eph != nil || clientHS.mlkemDK != nil || clientHS.clientHello != nil {
+	if clientHS.serverInit != nil || clientHS.eph != nil || clientHS.mlkemDK != nil || clientHS.clientHello != nil || clientHS.signClientAuth != nil {
 		t.Fatal("ClientHandshakeState.Wipe retained references")
 	}
 	if _, _, _, _, err := clientHS.ProcessServerFlight(clientInits[0]); !errors.Is(err, ErrHandshake) {
@@ -613,10 +628,10 @@ func TestVQUICPacketBoundsCryptoOffsetAndWipeSafety(t *testing.T) {
 	}
 
 	serverHS.Wipe()
-	if serverHS.ClientHS != nil || serverHS.serverFinHash != ([32]byte{}) {
-		t.Fatal("ServerHandshakeState.Wipe retained references or serverFinHash")
+	if serverHS.ClientHS != nil || serverHS.serverFinHash != ([32]byte{}) || serverHS.exporterMaster != ([32]byte{}) {
+		t.Fatal("ServerHandshakeState.Wipe retained references or secrets")
 	}
-	if _, _, err := serverHS.ProcessClientFinished(clientInits[0]); !errors.Is(err, ErrHandshake) {
+	if _, _, err := serverHS.ProcessClientFinished(clientInits[0], verifyAuth); !errors.Is(err, ErrHandshake) {
 		t.Fatalf("ProcessClientFinished after Wipe = %v, want ErrHandshake", err)
 	}
 }
@@ -784,11 +799,14 @@ func TestVQUICRejectsUnexpectedMLKEMServerHello(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Unix(1_750_000_000, 0).UTC()
+	serverHash, signAuth, _ := testVQUICClientAuthPair(t)
 	cliState, _, err := BuildClientInitial(ClientConfig{
 		ServerStaticPublic: serverStatic.PublicKey().Bytes(),
+		ServerRouterHash:   serverHash,
 		NetworkID:          77,
 		SNI:                "fonts.gstatic.com",
 		LocalRouterInfo:    bytes.Repeat([]byte("C"), 128),
+		SignClientAuth:     signAuth,
 		DisableHybridPQ:    true,
 		Clock:              func() time.Time { return now },
 	})
@@ -920,14 +938,17 @@ func TestVQUICX25519MLKEM768CompatMatrixSpoofReorderAndSecurity(t *testing.T) {
 			wantFlightCount: 2,
 		},
 	}
+	serverHash, signAuth, verifyAuth := testVQUICClientAuthPair(t)
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			cliHS, initPkts, err := BuildClientInitial(ClientConfig{
 				ServerStaticPublic: serverStatic.PublicKey().Bytes(),
+				ServerRouterHash:   serverHash,
 				NetworkID:          77,
 				ShortID:            shortID,
 				SNI:                tc.sni,
 				LocalRouterInfo:    clientRI,
+				SignClientAuth:     signAuth,
 				DisableHybridPQ:    tc.disableCliPQ,
 				KeyShareMLKEM768:   tc.externalEK,
 				Clock:              clock,
@@ -945,6 +966,7 @@ func TestVQUICX25519MLKEM768CompatMatrixSpoofReorderAndSecurity(t *testing.T) {
 				FallbackAddr:    tc.fallbackAddr,
 				ForceServerPQ:   tc.forceServerPQ,
 				LocalRouterInfo: serverRI,
+				LocalRouterHash: serverHash,
 				Replay:          veil.NewReplayRing(),
 				Clock:           clock,
 			})
@@ -971,7 +993,7 @@ func TestVQUICX25519MLKEM768CompatMatrixSpoofReorderAndSecurity(t *testing.T) {
 			if cliHS.NegotiatedGroup() != tc.wantGroup {
 				t.Fatalf("client NegotiatedGroup = 0x%04x, want 0x%04x", cliHS.NegotiatedGroup(), tc.wantGroup)
 			}
-			if _, gotRI, err := srvHS.ProcessClientFinished(cliFin); err != nil || !bytes.Equal(gotRI, clientRI) {
+			if _, gotRI, err := srvHS.ProcessClientFinished(cliFin, verifyAuth); err != nil || !bytes.Equal(gotRI, clientRI) {
 				t.Fatalf("ProcessClientFinished: err=%v riMatch=%t", err, bytes.Equal(gotRI, clientRI))
 			}
 		})
@@ -981,10 +1003,12 @@ func TestVQUICX25519MLKEM768CompatMatrixSpoofReorderAndSecurity(t *testing.T) {
 	t.Run("spoof_reorder_duplicate_resilience", func(t *testing.T) {
 		cliHS, initPkts, err := BuildClientInitial(ClientConfig{
 			ServerStaticPublic: serverStatic.PublicKey().Bytes(),
+			ServerRouterHash:   serverHash,
 			NetworkID:          77,
 			ShortID:            shortID,
 			SNI:                "fonts.gstatic.com",
 			LocalRouterInfo:    clientRI,
+			SignClientAuth:     signAuth,
 			Clock:              clock,
 		})
 		if err != nil {
@@ -997,6 +1021,7 @@ func TestVQUICX25519MLKEM768CompatMatrixSpoofReorderAndSecurity(t *testing.T) {
 			ShortID:         shortID,
 			AllowedSNIs:     []string{"fonts.gstatic.com"},
 			LocalRouterInfo: serverRI,
+			LocalRouterHash: serverHash,
 			Replay:          veil.NewReplayRing(),
 			Clock:           clock,
 		})
@@ -1021,7 +1046,7 @@ func TestVQUICX25519MLKEM768CompatMatrixSpoofReorderAndSecurity(t *testing.T) {
 		if cliHS.NegotiatedGroup() != veil.GroupX25519MLKEM768 || cliHS.mlkemDK != nil {
 			t.Fatalf("post-reorder client state: group=0x%04x dkNil=%t", cliHS.NegotiatedGroup(), cliHS.mlkemDK == nil)
 		}
-		if _, gotRI, err := srvHS.ProcessClientFinished(cliFin); err != nil || !bytes.Equal(gotRI, clientRI) {
+		if _, gotRI, err := srvHS.ProcessClientFinished(cliFin, verifyAuth); err != nil || !bytes.Equal(gotRI, clientRI) {
 			t.Fatalf("ProcessClientFinished after reorder+spoof: err=%v", err)
 		}
 	})
@@ -1030,10 +1055,12 @@ func TestVQUICX25519MLKEM768CompatMatrixSpoofReorderAndSecurity(t *testing.T) {
 	t.Run("MLKEM_ciphertext_1bit_flip_breaks_key_schedule", func(t *testing.T) {
 		cliHS, initPkts, err := BuildClientInitial(ClientConfig{
 			ServerStaticPublic: serverStatic.PublicKey().Bytes(),
+			ServerRouterHash:   serverHash,
 			NetworkID:          77,
 			ShortID:            shortID,
 			SNI:                "fonts.gstatic.com",
 			LocalRouterInfo:    clientRI,
+			SignClientAuth:     signAuth,
 			Clock:              clock,
 		})
 		if err != nil {
@@ -1046,6 +1073,7 @@ func TestVQUICX25519MLKEM768CompatMatrixSpoofReorderAndSecurity(t *testing.T) {
 			ShortID:         shortID,
 			AllowedSNIs:     []string{"fonts.gstatic.com"},
 			LocalRouterInfo: serverRI,
+			LocalRouterHash: serverHash,
 			Replay:          veil.NewReplayRing(),
 			Clock:           clock,
 		})
@@ -1100,10 +1128,12 @@ func TestVQUICX25519MLKEM768CompatMatrixSpoofReorderAndSecurity(t *testing.T) {
 		}
 		cliHS, initPkts, err := BuildClientInitial(ClientConfig{
 			ServerStaticPublic: serverStatic.PublicKey().Bytes(),
+			ServerRouterHash:   serverHash,
 			NetworkID:          77,
 			ShortID:            shortID,
 			SNI:                "fonts.gstatic.com",
 			LocalRouterInfo:    clientRI,
+			SignClientAuth:     signAuth,
 			Clock:              clock,
 		})
 		if err != nil {
@@ -1117,8 +1147,9 @@ func TestVQUICX25519MLKEM768CompatMatrixSpoofReorderAndSecurity(t *testing.T) {
 		for _, p := range initPkts {
 			res = asm.Push(netip.AddrPort{}, p, now)
 		}
-		var wrongAuthKey [32]byte
+		var wrongAuthKey, mitmPub [32]byte
 		copy(wrongAuthKey[:], mitmStatic.PublicKey().Bytes())
+		copy(mitmPub[:], mitmStatic.PublicKey().Bytes())
 		_, srvInit, err := DeriveInitialCiphers(res.DCID[:])
 		if err != nil {
 			t.Fatal(err)
@@ -1128,7 +1159,7 @@ func TestVQUICX25519MLKEM768CompatMatrixSpoofReorderAndSecurity(t *testing.T) {
 		mitmHS, mitmFlight, _, err := buildServerFlight(
 			res.DCID[:], res.SCID[:res.SCIDLen], res.ClientHello, res.Parsed,
 			mitmClaims, veil.SNIServerPolicy{CustomSNIs: []string{"fonts.gstatic.com"}}, false,
-			wrongAuthKey, srvInit, serverRI, now,
+			wrongAuthKey, srvInit, serverRI, mitmPub, serverHash, 77, now,
 		)
 		if err != nil || len(mitmFlight) != 2 {
 			t.Fatalf("buildServerFlight(MITM): len=%d err=%v", len(mitmFlight), err)
@@ -1149,10 +1180,12 @@ func TestVQUICX25519MLKEM768CompatMatrixSpoofReorderAndSecurity(t *testing.T) {
 	t.Run("authenticated_PQ_client_invalid_mlkem_ek_no_fallback", func(t *testing.T) {
 		cliHS, initPkts, err := BuildClientInitial(ClientConfig{
 			ServerStaticPublic: serverStatic.PublicKey().Bytes(),
+			ServerRouterHash:   serverHash,
 			NetworkID:          77,
 			ShortID:            shortID,
 			SNI:                "fonts.gstatic.com",
 			LocalRouterInfo:    clientRI,
+			SignClientAuth:     signAuth,
 			Clock:              clock,
 		})
 		if err != nil {
@@ -1171,6 +1204,7 @@ func TestVQUICX25519MLKEM768CompatMatrixSpoofReorderAndSecurity(t *testing.T) {
 			ShortID:         shortID,
 			AllowedSNIs:     []string{"fonts.gstatic.com"},
 			LocalRouterInfo: serverRI,
+			LocalRouterHash: serverHash,
 			Replay:          veil.NewReplayRing(),
 			Clock:           clock,
 		})
@@ -1183,10 +1217,12 @@ func TestVQUICX25519MLKEM768CompatMatrixSpoofReorderAndSecurity(t *testing.T) {
 	t.Run("InitialAssembler_isolated_by_remote_addr", func(t *testing.T) {
 		cliHS, initPkts, err := BuildClientInitial(ClientConfig{
 			ServerStaticPublic: serverStatic.PublicKey().Bytes(),
+			ServerRouterHash:   serverHash,
 			NetworkID:          77,
 			ShortID:            shortID,
 			SNI:                "fonts.gstatic.com",
 			LocalRouterInfo:    clientRI,
+			SignClientAuth:     signAuth,
 			Clock:              clock,
 		})
 		if err != nil {
@@ -1226,10 +1262,12 @@ func TestVQUICX25519MLKEM768CompatMatrixSpoofReorderAndSecurity(t *testing.T) {
 	t.Run("UseNonZeroSCID_8B_PQ_Initial_within_IPv6_MTU", func(t *testing.T) {
 		cliHS, initPkts, err := BuildClientInitial(ClientConfig{
 			ServerStaticPublic: serverStatic.PublicKey().Bytes(),
+			ServerRouterHash:   serverHash,
 			NetworkID:          77,
 			ShortID:            shortID,
 			SNI:                "fonts.gstatic.com",
 			LocalRouterInfo:    clientRI,
+			SignClientAuth:     signAuth,
 			UseNonZeroSCID:     true,
 			Clock:              clock,
 		})
@@ -1243,6 +1281,7 @@ func TestVQUICX25519MLKEM768CompatMatrixSpoofReorderAndSecurity(t *testing.T) {
 			ShortID:         shortID,
 			AllowedSNIs:     []string{"fonts.gstatic.com"},
 			LocalRouterInfo: serverRI,
+			LocalRouterHash: serverHash,
 			Replay:          veil.NewReplayRing(),
 			Clock:           clock,
 		})
@@ -1259,7 +1298,7 @@ func TestVQUICX25519MLKEM768CompatMatrixSpoofReorderAndSecurity(t *testing.T) {
 		cliFin, c1, s1, _ := feedVQUICServerFlight(t, cliHS, srvFlight)
 		defer c1.Wipe()
 		defer s1.Wipe()
-		if _, gotRI, err := srvHS.ProcessClientFinished(cliFin); err != nil || !bytes.Equal(gotRI, clientRI) {
+		if _, gotRI, err := srvHS.ProcessClientFinished(cliFin, verifyAuth); err != nil || !bytes.Equal(gotRI, clientRI) {
 			t.Fatalf("SCID=8 ProcessClientFinished: err=%v riMatch=%t", err, bytes.Equal(gotRI, clientRI))
 		}
 	})
@@ -1275,10 +1314,12 @@ func TestVQUICX25519MLKEM768CompatMatrixSpoofReorderAndSecurity(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			cliHS, initPkts, err := BuildClientInitial(ClientConfig{
 				ServerStaticPublic: serverStatic.PublicKey().Bytes(),
+				ServerRouterHash:   serverHash,
 				NetworkID:          77,
 				ShortID:            shortID,
 				SNI:                "fonts.gstatic.com",
 				LocalRouterInfo:    clientRI,
+				SignClientAuth:     signAuth,
 				Clock:              clock,
 			})
 			if err != nil {
@@ -1291,6 +1332,7 @@ func TestVQUICX25519MLKEM768CompatMatrixSpoofReorderAndSecurity(t *testing.T) {
 				ShortID:         shortID,
 				AllowedSNIs:     []string{"fonts.gstatic.com"},
 				LocalRouterInfo: serverRI,
+				LocalRouterHash: serverHash,
 				Replay:          veil.NewReplayRing(),
 				Clock:           clock,
 			})
@@ -1363,7 +1405,7 @@ func TestVQUICX25519MLKEM768CompatMatrixSpoofReorderAndSecurity(t *testing.T) {
 			if cliHS.NegotiatedGroup() != veil.GroupX25519MLKEM768 {
 				t.Fatalf("NegotiatedGroup = 0x%04x, want X25519MLKEM768", cliHS.NegotiatedGroup())
 			}
-			if _, gotRI, err := srvHS.ProcessClientFinished(cliFin); err != nil || !bytes.Equal(gotRI, clientRI) {
+			if _, gotRI, err := srvHS.ProcessClientFinished(cliFin, verifyAuth); err != nil || !bytes.Equal(gotRI, clientRI) {
 				t.Fatalf("ProcessClientFinished after saturation: err=%v riMatch=%t", err, bytes.Equal(gotRI, clientRI))
 			}
 		})

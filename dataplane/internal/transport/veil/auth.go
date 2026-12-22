@@ -16,7 +16,7 @@ import (
 )
 
 const (
-	ProtocolVersion   = uint8(1)
+	ProtocolVersion   = uint8(2)
 	AuthTokenSize     = 32
 	AuthPlaintextSize = 16
 	ShortIDSize       = 8
@@ -24,9 +24,11 @@ const (
 	ReplayWindowTTL   = 2 * MaxClockSkew
 	ReplayRingSize    = 4096
 
-	LabelVTLSAuth   = "ivnp-vtls-auth-v1"
-	LabelVQUICAuth  = "ivnp-vquic-auth-v1"
-	LabelServerBind = "ivnp-veil-server-bind-v1"
+	LabelVTLSAuth           = "ivnp-vtls-auth-v1"
+	LabelVQUICAuth          = "ivnp-vquic-auth-v1"
+	LabelServerBind         = "ivnp-veil-server-bind-v1"
+	LabelClientAuthExporter = "EXPORTER-ivnp-veil-auth-v2"
+	LabelClientAuthContext  = "IVNP Veil v2 Client Auth\x00"
 )
 
 const (
@@ -38,6 +40,7 @@ const (
 
 var (
 	ErrAuthFailed      = errors.New("veil: client authentication failed")
+	ErrClientAuth      = errors.New("veil: client proof-of-possession failed")
 	ErrClockSkew       = errors.New("veil: authentication timestamp outside skew window")
 	ErrReplayDetected  = errors.New("veil: replayed authentication token")
 	ErrInvalidShortID  = errors.New("veil: invalid short ID")

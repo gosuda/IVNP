@@ -1089,7 +1089,9 @@ func (m *VQUICManager) handlePeerTestRelay(bobPeer foundation.Hash, bobRemote ne
 	if len(body) != vquicPeerTestRelayV4Len && len(body) != vquicPeerTestRelayV6Len {
 		return
 	}
-	if m.disablePeerTestHelper || m.outboundOnly || m.signControl == nil {
+	bindings := m.currentBindings()
+	signFn, hasSigner := resolveRouterControlSigner(m.signControl, bindings.LocalInfo)
+	if m.disablePeerTestHelper || m.outboundOnly || !hasSigner || bindings.LocalInfo == nil {
 		if m.metrics != nil {
 			m.metrics.IncTransportVQUICPeerTestRejected()
 		}
@@ -1169,17 +1171,13 @@ func (m *VQUICManager) handlePeerTestRelay(bobPeer foundation.Hash, bobRemote ne
 		return
 	}
 
-	bindings := m.currentBindings()
-	if bindings.LocalInfo == nil {
-		return
-	}
 	charlieHash := bindings.LocalInfo.Hash()
 	var transcriptBuf [128]byte
 	transcript, ok := buildPeerTestTranscript(transcriptBuf[:0], m.networkID, probeCID, bobPeer, charlieHash, target)
 	if !ok {
 		return
 	}
-	sig, err := m.signControl(transcript)
+	sig, err := signFn(transcript)
 	if err != nil || len(sig) != vquicPeerTestProbeSigLen {
 		return
 	}
@@ -1468,6 +1466,7 @@ func (m *VQUICManager) handleInboundPeerTestProbe(probe *vquicPendingProbe, pkt 
 	var parsed dataplanevquic.ParsedFrames
 	parseErr := dataplanevquic.ParseFramesInto(plain, &parsed, false)
 	validFrame := parseErr == nil &&
+		len(parsed.ClientAuthSig) == 0 &&
 		parsed.HasPeerTest &&
 		parsed.PeerTestSubType == dataplanevquic.PeerTestMsgProbe &&
 		len(parsed.PeerTestBody) == vquicPeerTestProbeSigLen

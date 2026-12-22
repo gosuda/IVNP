@@ -15,13 +15,14 @@ import (
 )
 
 const (
-	tlsRecordHeaderLen  = 5
-	maxRecordPlaintext  = 16384
-	maxAppRecordPayload = maxRecordPlaintext - 1 // 16383 bytes plaintext + 1 byte inner content type
-	maxRecordCiphertext = maxRecordPlaintext + 256
-	aeadTagLen          = 16
-	frameHeaderLen      = 3 // Type(1B) || Len(2B, BE)
-	maxAssembledFrame   = 65535
+	tlsRecordHeaderLen          = 5
+	maxRecordPlaintext          = 16384
+	maxAppRecordPayload         = maxRecordPlaintext - 1 // 16383 bytes plaintext + 1 byte inner content type
+	maxRecordCiphertext         = maxRecordPlaintext + 256
+	aeadTagLen                  = 16
+	frameHeaderLen              = 3 // Type(1B) || Len(2B, BE)
+	maxAssembledFrame           = 65535
+	maxHandshakeRouterInfoBytes = 4096
 )
 
 const (
@@ -29,6 +30,7 @@ const (
 	FrameRouterInfo uint8 = 0x02
 	FrameKeepalive  uint8 = 0x03
 	FrameClose      uint8 = 0x04
+	FrameClientAuth uint8 = 0x05
 )
 
 var (

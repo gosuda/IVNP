@@ -598,6 +598,9 @@ func (c *e2eCluster) auditRouterInfos(t *testing.T) {
 				if o["pq"] != "1" {
 					t.Fatalf("non-pq quad9 missing pq=1 capability hint on %s: %+v", st, o)
 				}
+				if o["v"] != "2" {
+					t.Fatalf("non-pq quad9 %s v=%q, want 2", st, o["v"])
+				}
 			}
 			continue
 		}
@@ -634,6 +637,9 @@ func auditDualVeilAutoPin(t *testing.T, n *e2eNode, optsByStyle map[string]map[s
 	}
 	if vo["pq"] != "1" || qo["pq"] != "1" {
 		t.Fatalf("node %d expected pq=1 on VTLS and VQUIC: vtls=%+v vquic=%+v", n.id, vo, qo)
+	}
+	if vo["v"] != "2" || qo["v"] != "2" {
+		t.Fatalf("node %d expected v=2 on VTLS and VQUIC: vtls=%q vquic=%q", n.id, vo["v"], qo["v"])
 	}
 	samePolicy := vo["sc"] != "" && vo["sb"] != "" && vo["sc"] == qo["sc"] && vo["sb"] == qo["sb"] && vo["sni"] == qo["sni"]
 	if !samePolicy {
@@ -679,7 +685,7 @@ func auditSingleVeilAutoPin(t *testing.T, n *e2eNode, optsByStyle map[string]map
 		st = "VQUIC"
 	}
 	o := optsByStyle[st]
-	valid := o != nil && o["dv"] == wantDV && o["pq"] == "1" && o["sb"] != ""
+	valid := o != nil && o["dv"] == wantDV && o["pq"] == "1" && o["v"] == "2" && o["sb"] != ""
 	if !valid {
 		t.Fatalf("node %d (%s) invalid %s options: %+v", n.id, n.role, st, o)
 	}

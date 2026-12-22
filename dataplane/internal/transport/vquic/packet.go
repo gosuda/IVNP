@@ -4,6 +4,8 @@ import (
 	"encoding/binary"
 	"math"
 	"net/netip"
+
+	"gosuda.org/ivnp/dataplane/internal/transport/veil"
 )
 
 const (
@@ -16,6 +18,7 @@ const (
 	FrameRouterInfo      uint8 = 0x0a // Signed RouterInfo: 0x0a || Len(2B) || Data
 	FrameObservedAddr    uint8 = 0x0b // Observed client endpoint: 0x0b || Family(1B:4|6) || Addr(4|16B) || Port(2B) || Flags(1B)
 	FramePeerTest        uint8 = 0x0c // 3-party VQUIC Peer Test: 0x0c || SubType(1B) || Len(2B BE <= 128) || Body
+	FrameClientAuth      uint8 = 0x0d // Client PoP signature: 0x0d || SigLen(2B BE) || SigBytes
 	FrameConnectionClose uint8 = 0x1c
 
 	// ObservedAddrFlagPeerTestHelper advertises that the sender is a transit-enabled
@@ -557,6 +560,7 @@ type ParsedFrames struct {
 	HasPeerTest       bool
 	PeerTestSubType   uint8
 	PeerTestBody      []byte
+	ClientAuthSig     []byte
 	RouterInfos       [][]byte
 	I2NPSingles       [][]byte
 	I2NPChunks        []I2NPChunk
@@ -583,6 +587,7 @@ func (p *ParsedFrames) Reset() {
 	p.HasPeerTest = false
 	p.PeerTestSubType = 0
 	p.PeerTestBody = nil
+	p.ClientAuthSig = nil
 	p.RouterInfos = p.riBuf[:0]
 	p.I2NPSingles = p.singleBuf[:0]
 	p.I2NPChunks = p.chunkBuf[:0]
@@ -711,6 +716,17 @@ func AppendRouterInfoFrame(dst, routerInfo []byte) []byte {
 	dst = append(dst, FrameRouterInfo)
 	dst = binary.BigEndian.AppendUint16(dst, uint16(len(routerInfo)))
 	return append(dst, routerInfo...)
+}
+
+// AppendClientAuthFrame appends a Veil v2 client Proof-of-Possession signature
+// frame (0x0d) when sig length is within [1, veil.ClientAuthMaxSignatureBytes].
+func AppendClientAuthFrame(dst, sig []byte) []byte {
+	if len(sig) == 0 || len(sig) > veil.ClientAuthMaxSignatureBytes {
+		return dst
+	}
+	dst = append(dst, FrameClientAuth)
+	dst = binary.BigEndian.AppendUint16(dst, uint16(len(sig)))
+	return append(dst, sig...)
 }
 
 // ValidObservedAddr reports whether addr can be encoded in FrameObservedAddr.
@@ -881,6 +897,20 @@ func ParseFramesInto(payload []byte, out *ParsedFrames, copyData bool) error {
 			out.PeerTestSubType = subType
 			out.PeerTestBody = body
 			payload = payload[3+bodyLen:]
+		case FrameClientAuth:
+			if len(out.ClientAuthSig) > 0 || len(payload) < 2 {
+				return ErrMalformedPacket
+			}
+			sigLen := int(binary.BigEndian.Uint16(payload[:2]))
+			if sigLen == 0 || sigLen > veil.ClientAuthMaxSignatureBytes || len(payload) < 2+sigLen {
+				return ErrMalformedPacket
+			}
+			sig := payload[2 : 2+sigLen]
+			if copyData {
+				sig = append([]byte(nil), sig...)
+			}
+			out.ClientAuthSig = sig
+			payload = payload[2+sigLen:]
 		case FrameConnectionClose:
 			out.HasClose = true
 			return nil

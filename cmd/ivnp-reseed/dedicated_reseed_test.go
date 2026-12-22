@@ -109,7 +109,7 @@ func TestDedicatedReseedIsolationAndMultiNetworkServing(t *testing.T) {
 	pubSpoofedVeilRI, pubSpoofedVeilRaw := buildSignedTestRouterInfo(t, 2, "VTLS", "198.51.100.11", 443, map[string]string{
 		"pk":  foundation.EncodeI2PBase64(make([]byte, 32)),
 		"sni": "swcdn.apple.com",
-		"v":   "1",
+		"v":   "2",
 	})
 	if _, added := pubStore.AddOrUpdate(pubSpoofedVeilRI, pubSpoofedVeilRaw); added {
 		t.Fatal("public netId=2 store must reject RouterInfo carrying VTLS address")
@@ -121,7 +121,7 @@ func TestDedicatedReseedIsolationAndMultiNetworkServing(t *testing.T) {
 		"sc":  "1",
 		"sid": "deadbeef11223344",
 		"sni": "swcdn.apple.com",
-		"v":   "1",
+		"v":   "2",
 	})
 	if _, added := pubStore.AddOrUpdate(dedVTLS, dedVTLSRaw); added {
 		t.Fatal("public netId=2 store must reject netId=105 peer")
@@ -133,7 +133,7 @@ func TestDedicatedReseedIsolationAndMultiNetworkServing(t *testing.T) {
 		"sc":  "4",
 		"sid": "deadbeef11223344",
 		"sni": "secret-dedicated-vquic.example",
-		"v":   "1",
+		"v":   "2",
 	})
 
 	// 3. Build dedicated SU3 archive from seed directory (ignoring stray netId=2 and corrupt files).
@@ -385,7 +385,7 @@ func TestDedicatedReseedLiveCrawlerAndAdminAPI(t *testing.T) {
 		"sc":  "1",
 		"sid": "cafebabe00112233",
 		"sni": "swcdn.apple.com",
-		"v":   "1",
+		"v":   "2",
 	})
 	reqImport := newLoopbackAdminReq(http.MethodPost, "/admin/peers/import", bytes.NewReader(dedPeerRaw))
 	reqImport.Header.Set("Authorization", "Bearer admin-secret-token-12345")
@@ -541,7 +541,7 @@ func TestDedicatedPackageFiltersUnroutableStaleAndFailedPeers(t *testing.T) {
 	now := time.Now()
 	validRI, validRaw := buildSignedTestRouterInfo(t, 105, "VTLS", "203.0.113.10", 443, map[string]string{
 		"pk": foundation.EncodeI2PBase64(make([]byte, 32)),
-		"v":  "1",
+		"v":  "2",
 	})
 	validRec := peerRecordFromRouterInfo(validRI, validRaw)
 
@@ -555,7 +555,7 @@ func TestDedicatedPackageFiltersUnroutableStaleAndFailedPeers(t *testing.T) {
 	// Stale peer (> 24h old PublishedAt): must be rejected from SU3.
 	staleRI, staleRaw := buildSignedTestRouterInfo(t, 105, "VTLS", "203.0.113.20", 443, map[string]string{
 		"pk": foundation.EncodeI2PBase64(make([]byte, 32)),
-		"v":  "1",
+		"v":  "2",
 	})
 	staleRec := peerRecordFromRouterInfo(staleRI, staleRaw)
 	staleRec.PublishedAt = now.Add(-(dedicatedMaxPeerInfoAge + time.Hour))
@@ -563,17 +563,28 @@ func TestDedicatedPackageFiltersUnroutableStaleAndFailedPeers(t *testing.T) {
 	// Repeatedly unreachable peer (ConsecutiveFails >= dedicatedMaxConsecutiveFails): must be excluded.
 	deadRI, deadRaw := buildSignedTestRouterInfo(t, 105, "VTLS", "203.0.113.30", 443, map[string]string{
 		"pk": foundation.EncodeI2PBase64(make([]byte, 32)),
-		"v":  "1",
+		"v":  "2",
 	})
 	deadRec := peerRecordFromRouterInfo(deadRI, deadRaw)
 	deadRec.Stats.ConsecutiveFails = dedicatedMaxConsecutiveFails
 	deadRec.Stats.IsReachable = false
+
+	// Legacy Veil v=1 peer (without NTCP2/SSU2): must be excluded from v2 SU3 bundle.
+	legacyV1RI, legacyV1Raw := buildSignedTestRouterInfo(t, 105, "VTLS", "203.0.113.40", 443, map[string]string{
+		"pk": foundation.EncodeI2PBase64(make([]byte, 32)),
+		"v":  "1",
+	})
+	legacyV1Rec := peerRecordFromRouterInfo(legacyV1RI, legacyV1Raw)
+	if legacyV1Rec.HasVTLS || legacyV1Rec.HasVQUIC {
+		t.Fatal("legacy v=1 Veil peer must not set HasVTLS or HasVQUIC")
+	}
 
 	byHash := map[foundation.Hash]PeerRecord{
 		validRec.Hash:    validRec,
 		hostlessRec.Hash: hostlessRec,
 		staleRec.Hash:    staleRec,
 		deadRec.Hash:     deadRec,
+		legacyV1Rec.Hash: legacyV1Rec,
 	}
 	pkg, err := packageDedicatedPeerMap(byHash, "reseed@ivnp.test", privKey, now)
 	if err != nil {
