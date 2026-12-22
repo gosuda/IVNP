@@ -234,6 +234,12 @@ func runOriginCalibrationLoopWithConfig(
 		}
 	}
 
+	// Drain any wake queued during startup jitter since the initial pass runs now.
+	select {
+	case <-wake:
+	default:
+	}
+
 	runPass()
 	lastAttempt := time.Now()
 	nextPeriodic := lastAttempt.Add(randomJitterDuration(cfg.intervalMin, cfg.intervalMax))

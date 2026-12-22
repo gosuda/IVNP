@@ -292,12 +292,12 @@ func (p SNIServerPolicy) IsRestricted() bool {
 
 // AllowsHost checks in O(1) whether host is admitted for kind under this policy.
 func (p SNIServerPolicy) AllowsHost(host string, kind TransportKind) bool {
-	needle := strings.ToLower(strings.TrimSpace(host))
+	needle := strings.TrimRight(strings.ToLower(strings.TrimSpace(host)), ".")
 	if needle == "" {
 		return false
 	}
 	for _, custom := range p.CustomSNIs {
-		if strings.ToLower(strings.TrimSpace(custom)) == needle {
+		if strings.TrimRight(strings.ToLower(strings.TrimSpace(custom)), ".") == needle {
 			return true
 		}
 	}

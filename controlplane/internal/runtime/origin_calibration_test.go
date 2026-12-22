@@ -287,11 +287,12 @@ func TestOriginCalibrationLoopStartupDeferredCooldownAndPeriodic(t *testing.T) {
 			synctest.Wait()
 		}
 
-		// 1. Before startup delay: 0 calls.
+		// 1. Before startup delay: 0 calls; a wake queued during startup is coalesced into the initial pass.
 		advance(2 * time.Second)
 		if got := calls.Load(); got != 0 {
 			t.Fatalf("calls before startup delay = %d, want 0", got)
 		}
+		wake <- struct{}{}
 
 		// 2. Startup refresh fails (e.g. cold boot offline); NotifyNetworkChange fires 1m later.
 		failNext.Store(true)
