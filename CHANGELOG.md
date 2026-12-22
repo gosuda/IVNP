@@ -2,6 +2,20 @@
 
 This file records the observable changes of each `IVNP` release. The release workflow [`.github/workflows/release.yml`](.github/workflows/release.yml) publishes curated notes from `docs/releases/<tag>.md` when present and otherwise extracts the matching section from this file. A tag containing a hyphen (such as `v0.8.1-rc.1`) publishes a pre-release.
 
+## [v0.19.0] - 2026-12-23
+
+This minor release hardens TCP socket fingerprints and adds live Veil origin self-calibration (`gosuda/IVNP#164`, `227f383`), and delivers a full-repository security, transport, control-plane, daemon lifecycle, and documentation hardening sweep (`gosuda/IVNP#165`, `0b6b9cc`).
+
+### TCP Fingerprint Hardening & Veil Origin Calibration (`gosuda/IVNP#164`, `227f383`)
+- Disabled Go's default Linux listener `IPPROTO_MPTCP` and silent 15-second kernel TCP keepalive across `NativeSocketRuntime`, dialer fallbacks, VTLS fallback splicing, clearnet reseed/addressbook transports, `cmd/ivnp-reseed` probers, and local frontend/SAM/WebUI listeners while preserving explicit caller keepalive and `Control` hooks, and aligned client profile defaults for `VTLS.Keepalive` (`45s`) and `VQUIC.Keepalive` (`22s`) across INI and Go SDK options (`WithVTLS`, `WithVQUIC`).
+- Added lock-free `veil.OriginProfileCache` and SSRF-hardened `ProbeOriginServerProfile` (with a fixed 256-byte wiped `SERVER_HANDSHAKE_TRAFFIC_SECRET` key-log writer) to calibrate `KeyShareFirst`, `OmitCCS`, encrypted handshake record split (1, 2, or 4 records), and clamped `CertChainBytes` (`650..6000` bytes) on `VTLS` and `KeyShareFirst` on `VQUIC` via a single controller-owned low-frequency loop (`2-8s` startup jitter, `72h +/- 12h` cadence, `5m` network-change cooldown), and updated `tools/snidb-sync` to refresh active slot `CertChainBytes`.
+
+### Full-Repository Security, Transport, Lifecycle & Documentation Hardening (`gosuda/IVNP#165`, `0b6b9cc`)
+- Added RFC 9000 `PATH_CHALLENGE` (`0x1a`) / `PATH_RESPONSE` (`0x1b`) path validation with 3x anti-amplification accounting, paced PTO retries, and unvalidated `FramePeerTest` suppression in `VQUICManager`; isolated active pending inbound handshakes from 5-second `completedReply` cache entries; closed the `SharedPortMux` zero-CID release TOCTOU race and `sess.mu -> m.mu` lock-order inversion; and raised `PeerTestMsgProbe` signature acceptance to `1..128` bytes (supporting ECDSA P-384).
+- Hardened `SSU2Manager` PeerTest signature verification outside `m.mu` without poisoning `state.message5` on forged packets, IP-family-matched intro key selection, zero-hash Bob rejection scoping (`Code < 64`), and non-canonical draining session teardown.
+- Fixed `SharedPortMux` split `0x16` TLS header byte preservation, truncated TLS record fallback forwarding, and ASCII-scoped 200ms short-probe read deadlines; added `ctx.Err()` guarding in `VTLS` `ServerHandshake`; added `SSU2PeerInspector` gating in `TransportMux`; drained accepted SAM streams on shutdown; hardened tunnel pool/health accounting and `AddressBook.RequestTimeout` propagation.
+- Aligned `ivnpd` and WebUI default HTTP proxy enablement when `[http_proxy] enabled` is omitted while honoring explicit `enabled = false` (including commented INI section headers) and CLI overrides; validated WebUI listen host before generating bearer tokens; redacted `/api/netdb` peer identities unless `-webui-show-peers` is enabled on loopback; bound all `ivnp-reseed` HTTP listeners synchronously before startup work with clean teardown; rejected unsupported `[sam] bearer_token` settings; and reconciled 12 `docs/` references against the codebase.
+
 ## [v0.18.0] - 2026-12-22
 
 This minor release introduces Veil v2 (`v=2`) mutual client Proof-of-Possession (PoP) for dedicated-network `VTLS` and `VQUIC` transports (`gosuda/IVNP#163`, `8a1dcbb`), binding each client's `RouterInfo` signing key to the TLS 1.3 handshake transcript via an RFC 8446 Section 7.5 TLS Exporter (`EXPORTER-ivnp-veil-auth-v2`) to close inbound `RouterInfo` replay and session hijacking while automatically downgrading legacy `v=1` peers to mutually authenticated `NTCP2`/`SSU2`.
