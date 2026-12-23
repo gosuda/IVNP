@@ -25,7 +25,7 @@ GitHub Releases ship reproducible static `ivnpd` archives and multi-arch Distrol
 ### Static binary
 
 ```sh
-VERSION="v0.19.0"
+VERSION="v0.19.1"
 ARCH="linux-amd64" # or linux-arm64
 ARCHIVE="ivnpd-${VERSION}-${ARCH}.tar.gz"
 BASE="https://github.com/gosuda/IVNP/releases/download/${VERSION}"
@@ -54,7 +54,7 @@ install -d -o ivnp -g ivnp -m 0750 /etc/ivnp /var/lib/ivnp /var/lib/ivnp/tmp
 ### Container image verification
 
 ```sh
-VERSION="v0.19.0"
+VERSION="v0.19.1"
 gh attestation verify "oci://ghcr.io/gosuda/ivnp-reseed:${VERSION}" \
   --repo gosuda/IVNP \
   --signer-workflow gosuda/IVNP/.github/workflows/release.yml \
@@ -191,7 +191,6 @@ idle_timeout = 5m
 
 [reseed]
 enabled = true
-endpoints = https://hotseed.gosuda.org/i2pseeds.su3?netid=105
 timeout = 30s
 verify_anchor_count = 1
 
@@ -343,7 +342,7 @@ docker run -d \
   -e RESEED_ADMIN_TOKEN="<SAVED_ADMIN_TOKEN>" \
   -e GOMEMLIMIT="320MiB" \
   -e GOGC="75" \
-  ghcr.io/gosuda/ivnp-reseed:v0.19.0
+  ghcr.io/gosuda/ivnp-reseed:v0.19.1
 ```
 
 Per-network overrides (`RESEED_NET_<ID>_DISABLE_TRANSPORTS`, `RESEED_NET_<ID>_VTLS_SNI`, `RESEED_NET_<ID>_VTLS_FALLBACK`, `RESEED_NET_<ID>_VQUIC_SNI`, `RESEED_NET_<ID>_VQUIC_FALLBACK`) and admin endpoints are documented in [cmd/ivnp-reseed/README.md](../cmd/ivnp-reseed/README.md).
@@ -436,7 +435,6 @@ idle_timeout = 5m
 
 [reseed]
 enabled = true
-endpoints = https://hotseed.gosuda.org/i2pseeds.su3?netid=105
 timeout = 30s
 verify_anchor_count = 1
 

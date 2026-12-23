@@ -2,6 +2,15 @@
 
 This file records the observable changes of each `IVNP` release. The release workflow [`.github/workflows/release.yml`](.github/workflows/release.yml) publishes curated notes from `docs/releases/<tag>.md` when present and otherwise extracts the matching section from this file. A tag containing a hyphen (such as `v0.8.1-rc.1`) publishes a pre-release.
 
+## [v0.19.1] - 2026-12-23
+
+This patch release registers a second official `ivnp_net` (`netId = 105`) reseed server, adds Happy Eyeballs grouping for multi-address IP-literal reseed endpoints, and lets `netId = 105` INI configs inherit the built-in reseed list from code.
+
+### Official `netId = 105` Reseed, Happy Eyeballs Groups & Config Defaults
+- Embedded the `reseed-net105@ivnp.invalid` SU3 signer certificate (`controlplane/internal/reseed/certs/reseed-net105_at_ivnp.invalid.crt`, 19 embedded signers) and registered the dual-stack IPv6/IPv4 endpoints (`[2604:f440:a:f:f100:df11:b007:5eed]:4017` and `216.173.116.109:4017`) alongside `hotseed.gosuda.org`.
+- Added `|`-separated Happy Eyeballs endpoint groups in `controlplane/internal/reseed`, `state/internal/configuration`, and `networks.go` (RFC 8305 IPv6-first ordering, 250ms fallback timer, immediate fallback on fast errors, cancellation of losing legs, and single-source accounting for `FetchAny` quorum and bucket share).
+- Populated `DefaultIVNPReseedPriorityEndpoints` and `DefaultIVNPReseedEndpoints` automatically in `state/internal/configuration` when `[network] id = 105` and `[reseed] enabled = true` omit `endpoints`, keeping explicit `endpoints` overrides working and removing hardcoded `netId = 105` reseed URLs from deployment docs and `scripts/ivnpd-docker.py`.
+
 ## [v0.19.0] - 2026-12-23
 
 This minor release hardens TCP socket fingerprints and adds live Veil origin self-calibration (`gosuda/IVNP#164`, `227f383`), and delivers a full-repository security, transport, control-plane, daemon lifecycle, and documentation hardening sweep (`gosuda/IVNP#165`, `0b6b9cc`).
