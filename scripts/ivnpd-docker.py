@@ -181,7 +181,6 @@ probe_failure_threshold = 2
 
 [reseed]
 enabled = true
-endpoints = {SEED_URL}/i2pseeds.su3?netid={NETWORK_ID}
 timeout = 30s
 verify_anchor_count = 1
 

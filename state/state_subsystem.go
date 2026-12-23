@@ -49,17 +49,19 @@ const (
 )
 
 var (
-	ConfigurationErrInvalidOperating        = configuration.ErrInvalidOperating
-	ConfigurationDefaultOperating           = configuration.DefaultOperating
-	ConfigurationDefaultOperatingForProfile = configuration.DefaultOperatingForProfile
-	ConfigurationLoadOperating              = configuration.LoadOperating
-	ConfigurationLoadOrCreateOperating      = configuration.LoadOrCreateOperating
-	ConfigurationParseOperating             = configuration.ParseOperating
-	FilesystemStoreOpenRegular              = filesystemstore.OpenRegular
-	FilesystemStoreReadBoundedFile          = filesystemstore.ReadBoundedFile
-	FilesystemStoreValidateNoSharedWrite    = filesystemstore.ValidateNoSharedWrite
-	FilesystemStoreWriteAtomic              = filesystemstore.WriteAtomic
-	SecureStateErrStateLocked               = securestore.ErrStateLocked
-	SecureStateNewStore                     = securestore.NewStore
-	SecureStateNewMemoryStore               = securestore.NewMemoryStore
+	ConfigurationErrInvalidOperating                = configuration.ErrInvalidOperating
+	ConfigurationDefaultOperating                   = configuration.DefaultOperating
+	ConfigurationDefaultOperatingForProfile         = configuration.DefaultOperatingForProfile
+	ConfigurationDefaultIVNPReseedPriorityEndpoints = configuration.DefaultIVNPReseedPriorityEndpoints
+	ConfigurationDefaultIVNPReseedEndpoints         = configuration.DefaultIVNPReseedEndpoints
+	ConfigurationLoadOperating                      = configuration.LoadOperating
+	ConfigurationLoadOrCreateOperating              = configuration.LoadOrCreateOperating
+	ConfigurationParseOperating                     = configuration.ParseOperating
+	FilesystemStoreOpenRegular                      = filesystemstore.OpenRegular
+	FilesystemStoreReadBoundedFile                  = filesystemstore.ReadBoundedFile
+	FilesystemStoreValidateNoSharedWrite            = filesystemstore.ValidateNoSharedWrite
+	FilesystemStoreWriteAtomic                      = filesystemstore.WriteAtomic
+	SecureStateErrStateLocked                       = securestore.ErrStateLocked
+	SecureStateNewStore                             = securestore.NewStore
+	SecureStateNewMemoryStore                       = securestore.NewMemoryStore
 )

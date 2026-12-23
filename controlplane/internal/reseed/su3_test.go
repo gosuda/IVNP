@@ -100,18 +100,19 @@ func TestVerifySU3JavaNONEwithRSAPKCS1v15(t *testing.T) {
 func TestDefaultSU3SignersLoadExactCertificateNames(t *testing.T) {
 	// Pinned inside every embedded certificate's validity window so the count
 	// does not change as certificates expire.
-	signers, err := DefaultSU3SignersAt(time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC))
+	signers, err := DefaultSU3SignersAt(time.Date(2026, 12, 24, 0, 0, 0, 0, time.UTC))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(signers) != 18 {
-		t.Fatalf("default signer count = %d, want 18", len(signers))
+	if len(signers) != 19 {
+		t.Fatalf("default signer count = %d, want 19", len(signers))
 	}
 	for _, signerID := range []string{
 		"admin@likogan.dev",
 		"reseedserver@mail.i2p",
 		"reseed@diva.exchange",
 		"less@gosuda.org",
+		"reseed-net105@ivnp.invalid",
 	} {
 		signer, found := signers[signerID]
 		if !found || signer.SigningType != foundation.SigningRSASHA512_4096 || len(signer.PublicKey) != su3RSASignatureLen {

@@ -84,6 +84,6 @@ Before sending tunnel-replied lookups, stores, paired inbound builds, or initial
 
 ## Reseed and NAT (`controlplane/internal/reseed`, `controlplane/internal/nat`)
 
-- `reseed/{su3.go,certificates.go,reseed.go}`: verifies `I2Psu3\x00` headers and raw PKCS#1 v1.5 RSA-4096 SHA-512 signatures against 18 embedded certs plus `MergeSU3Signers` custom certs, rejecting expired signers at verification time (`VerifySU3At`). Parallel fetches prioritize `*.hotseed.gosuda.org`, reject duplicate hashes per archive, verify newest-first per hash per source, order buckets by Max-Min XOR farthest-point sampling, enforce `/16` and `/48` quotas, and return 16 floodfill anchors for active probing.
+- `reseed/{su3.go,certificates.go,reseed.go}`: verifies `I2Psu3\x00` headers and raw PKCS#1 v1.5 RSA-4096 SHA-512 signatures against 19 embedded certs plus `MergeSU3Signers` custom certs, rejecting expired signers at verification time (`VerifySU3At`). Parallel fetches prioritize `*.hotseed.gosuda.org`, reject duplicate hashes per archive, verify newest-first per hash per source, order buckets by Max-Min XOR farthest-point sampling, enforce `/16` and `/48` quotas, and return 16 floodfill anchors for active probing.
 - `nat/natpmp/natpmp.go`: mutex-serialized UDP 5351 client with exponential retry (250ms to 64s).
 - `nat/upnp/{ssdp.go,description.go,soap.go}`: strict SSDP `M-SEARCH` parser, `WANIPConnection`/`WANPPPConnection` XML discovery, and SOAP `AddPortMapping` / `DeletePortMapping` / `GetExternalIPAddress`.

@@ -511,6 +511,27 @@ var defaultReseedPriorityEndpoints = []string{
 	"https://hotseed.gosuda.org/i2pseeds.su3?netid=2",
 }
 
+var defaultIVNPReseedPriorityEndpoints = []string{
+	"https://hotseed.gosuda.org/i2pseeds.su3?netid=105",
+}
+
+var defaultIVNPReseedEndpoints = []string{
+	"https://hotseed.gosuda.org/i2pseeds.su3?netid=105",
+	"https://[2604:f440:a:f:f100:df11:b007:5eed]:4017/i2pseeds.su3?netid=105|https://216.173.116.109:4017/i2pseeds.su3?netid=105",
+}
+
+// DefaultIVNPReseedPriorityEndpoints returns a copy of the built-in priority
+// SU3 reseed endpoints for the official IVNP dedicated overlay (netId 105).
+func DefaultIVNPReseedPriorityEndpoints() []string {
+	return append([]string(nil), defaultIVNPReseedPriorityEndpoints...)
+}
+
+// DefaultIVNPReseedEndpoints returns a copy of the built-in SU3 reseed
+// endpoints for the official IVNP dedicated overlay (netId 105).
+func DefaultIVNPReseedEndpoints() []string {
+	return append([]string(nil), defaultIVNPReseedEndpoints...)
+}
+
 var defaultReseedEndpoints = []string{
 	"https://waw01.i2p-reseed.hosted-by.skhron.eu/i2pseeds.su3?netid=2",
 	"https://sto01.i2p-reseed.hosted-by.skhron.eu/i2pseeds.su3?netid=2",
@@ -1523,6 +1544,7 @@ func applyReseed(operating *Operating, values map[entryKey]string, base string) 
 		reseed.Required = parsed
 	}
 	priorityEndpointsSpecified := false
+	endpointsSpecified := false
 	if value, ok := valueOf(values, "reseed", "priority_endpoints"); ok {
 		priorityEndpointsSpecified = true
 		endpoints, err := parseReseedEndpoints(value, operating.Network.ID)
@@ -1530,8 +1552,6 @@ func applyReseed(operating *Operating, values map[entryKey]string, base string) 
 			return invalid("reseed", "priority_endpoints")
 		}
 		reseed.PriorityEndpoints = endpoints
-	} else if operating.Network.ID != 2 {
-		reseed.PriorityEndpoints = nil
 	}
 	if value, ok := valueOf(values, "reseed", "priority_timeout"); ok {
 		parsed, err := parseDuration(value, 100*time.Millisecond, 10*time.Minute)
@@ -1541,13 +1561,42 @@ func applyReseed(operating *Operating, values map[entryKey]string, base string) 
 		reseed.PriorityTimeout = parsed
 	}
 	if value, ok := valueOf(values, "reseed", "endpoints"); ok {
+		endpointsSpecified = true
 		endpoints, err := parseReseedEndpoints(value, operating.Network.ID)
 		if err != nil {
 			return invalid("reseed", "endpoints")
 		}
 		reseed.Endpoints = endpoints
-	} else if operating.Network.ID != 2 {
-		reseed.Endpoints = nil
+	}
+	switch operating.Network.ID {
+	case 2:
+	case 105:
+		if reseed.Enabled {
+			if !endpointsSpecified {
+				reseed.Endpoints = DefaultIVNPReseedEndpoints()
+			}
+			if !priorityEndpointsSpecified {
+				if !endpointsSpecified {
+					reseed.PriorityEndpoints = DefaultIVNPReseedPriorityEndpoints()
+				} else {
+					reseed.PriorityEndpoints = nil
+				}
+			}
+		} else {
+			if !priorityEndpointsSpecified {
+				reseed.PriorityEndpoints = nil
+			}
+			if !endpointsSpecified {
+				reseed.Endpoints = nil
+			}
+		}
+	default:
+		if !priorityEndpointsSpecified {
+			reseed.PriorityEndpoints = nil
+		}
+		if !endpointsSpecified {
+			reseed.Endpoints = nil
+		}
 	}
 	if value, ok := valueOf(values, "reseed", "timeout"); ok {
 		parsed, err := parseDuration(value, time.Second, 10*time.Minute)
@@ -1954,6 +2003,8 @@ func parseEndpoint(host, port string, allowUnspecified, allowZeroPort bool) (End
 	return Endpoint{Host: address.String(), Port: uint16(parsedPort)}, nil
 }
 
+const maxReseedGroupMembers = 4
+
 func parseReseedEndpoints(value string, networkID uint32) ([]string, error) {
 	if strings.TrimSpace(value) == "" {
 		return nil, nil
@@ -1966,18 +2017,29 @@ func parseReseedEndpoints(value string, networkID uint32) ([]string, error) {
 	}
 	endpoints := make([]string, 0, len(parts))
 	for _, part := range parts {
-		endpoint := strings.TrimSpace(part)
-		parsed, err := url.Parse(endpoint)
-		parseReseedEndpointsRejected := len(endpoint) == 0 || len(endpoint) > maxReseedEndpointBytes || err != nil ||
-			parsed.Scheme != "https" || parsed.Hostname() == "" || parsed.User != nil ||
-			parsed.RawQuery != expectedQuery || parsed.ForceQuery
-		if !parseReseedEndpointsRejected {
-			parseReseedEndpointsRejected = parsed.Fragment != ""
-		}
-		if parseReseedEndpointsRejected {
+		alternatives := strings.Split(part, "|")
+		if len(alternatives) == 0 || len(alternatives) > maxReseedGroupMembers {
 			return nil, errInvalidReseedEndpoint
 		}
-		endpoints = append(endpoints, endpoint)
+		normalized := make([]string, 0, len(alternatives))
+		for _, alt := range alternatives {
+			endpoint := strings.TrimSpace(alt)
+			parsed, err := url.Parse(endpoint)
+			parseReseedEndpointsRejected := len(endpoint) == 0 || len(endpoint) > maxReseedEndpointBytes || err != nil ||
+				parsed.Scheme != "https" || parsed.Hostname() == "" || parsed.User != nil ||
+				parsed.RawQuery != expectedQuery || parsed.ForceQuery
+			if !parseReseedEndpointsRejected {
+				parseReseedEndpointsRejected = parsed.Fragment != ""
+			}
+			if parseReseedEndpointsRejected {
+				return nil, errInvalidReseedEndpoint
+			}
+			if slices.Contains(normalized, endpoint) {
+				return nil, errInvalidReseedEndpoint
+			}
+			normalized = append(normalized, endpoint)
+		}
+		endpoints = append(endpoints, strings.Join(normalized, "|"))
 	}
 	return endpoints, nil
 }

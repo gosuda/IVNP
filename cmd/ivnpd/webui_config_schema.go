@@ -407,7 +407,7 @@ var configFields = []configField{
 	portField("metrics.listen_port", "Metrics port", "TCP port of the metrics endpoint.",
 		func(c *state.ConfigurationOperating) uint16 { return c.Metrics.Address.Port }),
 
-	listField("reseed.endpoints", configGroupSources, "Reseed servers", "HTTPS SU3 reseed URLs ending in ?netid=2; the list must be empty when reseed is disabled.", maxReseedEndpointItems,
+	listField("reseed.endpoints", configGroupSources, "Reseed servers", "HTTPS SU3 reseed URLs matching the configured network ID; the list must be empty when reseed is disabled.", maxReseedEndpointItems,
 		func(c *state.ConfigurationOperating) []string { return c.Reseed.Endpoints }, "reseed.enabled"),
 	durationField("reseed.timeout", configGroupSources, "Reseed timeout", "Time limit for one reseed attempt.", time.Second, maxReseedTimeout,
 		func(c *state.ConfigurationOperating) time.Duration { return c.Reseed.Timeout }),

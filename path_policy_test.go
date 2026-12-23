@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net"
 	"net/netip"
+	"slices"
 	"testing"
 	"time"
 
@@ -24,8 +25,12 @@ func TestDestinationOptionsAndPathPolicyValidation(t *testing.T) {
 	if len(ivnpNet.Bootstrap.PriorityReseedURLs) != 1 || ivnpNet.Bootstrap.PriorityReseedURLs[0] != OfficialIVNPReseedURL {
 		t.Fatalf("IVNPNetwork PriorityReseedURLs = %v, want [%s]", ivnpNet.Bootstrap.PriorityReseedURLs, OfficialIVNPReseedURL)
 	}
-	if len(ivnpNet.Bootstrap.ReseedURLs) != 1 || ivnpNet.Bootstrap.ReseedURLs[0] != OfficialIVNPReseedURL {
-		t.Fatalf("IVNPNetwork ReseedURLs = %v, want [%s]", ivnpNet.Bootstrap.ReseedURLs, OfficialIVNPReseedURL)
+	wantReseedURLs := OfficialIVNPReseedURLs()
+	if !slices.Equal(ivnpNet.Bootstrap.ReseedURLs, wantReseedURLs) || len(wantReseedURLs) != 2 {
+		t.Fatalf("IVNPNetwork ReseedURLs = %v, want %v", ivnpNet.Bootstrap.ReseedURLs, wantReseedURLs)
+	}
+	if err := validateBootstrap("IVNPNetwork.Bootstrap", ivnpNet.Bootstrap, NetworkIDIVNP); err != nil {
+		t.Fatalf("validateBootstrap(IVNPNetwork()) = %v", err)
 	}
 	disabled := IVNPNetwork(WithDisableReseed())
 	if len(disabled.Bootstrap.PriorityReseedURLs) != 0 || len(disabled.Bootstrap.ReseedURLs) != 0 {

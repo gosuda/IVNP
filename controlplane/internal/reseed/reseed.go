@@ -13,6 +13,7 @@ import (
 	"math/bits"
 	"math/rand/v2"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"path"
 	"slices"
@@ -40,12 +41,14 @@ const (
 	// DefaultMinReseedSources is the number of successful reseed sources
 	// FetchAny waits for before the candidate target alone ends the fetch,
 	// when that many endpoints are configured.
-	DefaultMinReseedSources  = 2
-	DefaultBucketSubnetQuota = 2
-	DefaultBucketAdmitLimit  = 20
-	DefaultVerifyAnchorCount = 16
-	DefaultMergeWait         = 5 * time.Second
-	ReseedUserAgent          = "Wget/1.11.4"
+	DefaultMinReseedSources   = 2
+	DefaultBucketSubnetQuota  = 2
+	DefaultBucketAdmitLimit   = 20
+	DefaultVerifyAnchorCount  = 16
+	DefaultMergeWait          = 5 * time.Second
+	DefaultHappyEyeballsDelay = 250 * time.Millisecond
+	maxEndpointGroupMembers   = 4
+	ReseedUserAgent           = "Wget/1.11.4"
 )
 
 var (
@@ -82,7 +85,11 @@ type Client struct {
 	// responses before ingesting the merged candidate set. Zero selects
 	// DefaultMergeWait; a negative value disables merging and finishes on the
 	// first successful priority response.
-	MergeWait                time.Duration
+	MergeWait time.Duration
+	// HappyEyeballsDelay staggers alternative URLs inside a "|"-grouped
+	// endpoint (RFC 8305 style: IPv6 preferred, IPv4 fallback). Zero selects
+	// DefaultHappyEyeballsDelay.
+	HappyEyeballsDelay       time.Duration
 	NetworkID                uint8
 	DisableBucketSubnetQuota bool
 	AllowHTTP                bool // only for controlled tests or explicit local deployments
@@ -217,7 +224,7 @@ func (c Client) FetchInto(ctx context.Context, endpoint string, database *contro
 	if database == nil {
 		return 0, errNilDatabase
 	}
-	candidates, err := c.fetchCandidates(ctx, endpoint, seenAt)
+	candidates, err := c.fetchCandidatesGroup(ctx, endpoint, seenAt)
 	if err != nil {
 		return 0, err
 	}
@@ -1264,12 +1271,162 @@ type fetchAnyState struct {
 	mergeExpired    bool
 }
 
+func (c Client) happyEyeballsDelay() time.Duration {
+	if c.HappyEyeballsDelay > 0 {
+		return c.HappyEyeballsDelay
+	}
+	return DefaultHappyEyeballsDelay
+}
+
+func splitEndpointGroup(endpoint string) ([]string, error) {
+	if endpoint == "" {
+		return nil, ErrInvalidURL
+	}
+	parts := strings.Split(endpoint, "|")
+	if len(parts) == 0 || len(parts) > maxEndpointGroupMembers {
+		return nil, ErrInvalidURL
+	}
+	seen := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if part == "" || strings.TrimSpace(part) != part {
+			return nil, ErrInvalidURL
+		}
+		if slices.Contains(seen, part) {
+			return nil, ErrInvalidURL
+		}
+		seen = append(seen, part)
+	}
+	return seen, nil
+}
+
+// orderHappyEyeballs interleaves IPv6 literal URLs ahead of IPv4/hostname URLs
+// (RFC 8305 style) while preserving caller order within each family.
+func orderHappyEyeballs(endpoints []string) []string {
+	if len(endpoints) <= 1 {
+		return endpoints
+	}
+	var v6, other []string
+	for _, ep := range endpoints {
+		parsed, err := url.Parse(ep)
+		if err == nil {
+			if addr, addrErr := netip.ParseAddr(parsed.Hostname()); addrErr == nil && addr.Is6() {
+				v6 = append(v6, ep)
+				continue
+			}
+		}
+		other = append(other, ep)
+	}
+	if len(v6) == 0 || len(other) == 0 {
+		return endpoints
+	}
+	ordered := make([]string, 0, len(endpoints))
+	for i := 0; i < len(v6) || i < len(other); i++ {
+		if i < len(v6) {
+			ordered = append(ordered, v6[i])
+		}
+		if i < len(other) {
+			ordered = append(ordered, other[i])
+		}
+	}
+	return ordered
+}
+
+// fetchCandidatesGroup resolves one logical reseed source. When endpoint joins
+// multiple URLs with "|", legs are raced RFC 8305 Happy Eyeballs style
+// (IPv6 first, next leg after HappyEyeballsDelay or immediately on fast error);
+// the first successful leg cancels the rest so one server counts as one source.
+func (c Client) fetchCandidatesGroup(ctx context.Context, endpoint string, seenAt uint64) ([]reseedCandidate, error) {
+	members, err := splitEndpointGroup(endpoint)
+	if err != nil {
+		return nil, err
+	}
+	if len(members) == 1 {
+		return c.fetchCandidates(ctx, members[0], seenAt)
+	}
+	ordered := orderHappyEyeballs(members)
+	groupCtx, cancelGroup := context.WithCancel(ctx)
+	defer cancelGroup()
+
+	type legResult struct {
+		index      int
+		candidates []reseedCandidate
+		err        error
+	}
+	results := make(chan legResult, len(ordered))
+	errs := make([]error, len(ordered))
+	next := 0
+	active := 0
+	launch := func() {
+		idx := next
+		next++
+		active++
+		go func() {
+			candidates, fetchErr := c.fetchCandidates(groupCtx, ordered[idx], seenAt)
+			results <- legResult{index: idx, candidates: candidates, err: fetchErr}
+		}()
+	}
+	drain := func() {
+		for active > 0 {
+			<-results
+			active--
+		}
+	}
+
+	delay := c.happyEyeballsDelay()
+	launch()
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+
+	resetTimer := func() {
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+		if next < len(ordered) {
+			timer.Reset(delay)
+		}
+	}
+
+	for active > 0 || next < len(ordered) {
+		var timerC <-chan time.Time
+		if next < len(ordered) {
+			timerC = timer.C
+		}
+		select {
+		case res := <-results:
+			active--
+			if res.err == nil {
+				cancelGroup()
+				drain()
+				return res.candidates, nil
+			}
+			errs[res.index] = res.err
+			if next < len(ordered) {
+				launch()
+				resetTimer()
+			}
+		case <-timerC:
+			if next < len(ordered) {
+				launch()
+				resetTimer()
+			}
+		case <-ctx.Done():
+			cancelGroup()
+			drain()
+			return nil, ctx.Err()
+		}
+	}
+	return nil, errors.Join(errs...)
+}
+
 func (state *fetchAnyState) launch() {
 	index := state.next
 	state.next++
 	state.active++
 	go func() {
-		candidates, err := state.client.fetchCandidates(state.ctx, state.endpoints[index], state.seenAt)
+		candidates, err := state.client.fetchCandidatesGroup(state.ctx, state.endpoints[index], state.seenAt)
 		for i := range candidates {
 			candidates[i].source = index
 		}
@@ -1306,11 +1463,17 @@ func isPriorityReseedHost(host string) bool {
 }
 
 func isPriorityReseedEndpoint(endpoint string) bool {
-	parsed, err := url.Parse(endpoint)
-	if err != nil {
+	members, err := splitEndpointGroup(endpoint)
+	if err != nil || len(members) == 0 {
 		return false
 	}
-	return isPriorityReseedHost(parsed.Hostname())
+	for _, member := range members {
+		parsed, err := url.Parse(member)
+		if err != nil || !isPriorityReseedHost(parsed.Hostname()) {
+			return false
+		}
+	}
+	return true
 }
 
 // FetchAny fetches reseed archives across multiple endpoints until at least

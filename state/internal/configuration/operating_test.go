@@ -5,6 +5,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -821,5 +822,78 @@ func TestDefaultOperatingForProfileLeaseSetEncTypes(t *testing.T) {
 	}
 	if len(overrideINI.Router.LeaseSetEncTypes) != 2 || overrideINI.Router.LeaseSetEncTypes[0] != 6 || overrideINI.Router.LeaseSetEncTypes[1] != 4 {
 		t.Fatalf("ParseOperating(dedicated override) LeaseSetEncTypes = %v, want [6 4]", overrideINI.Router.LeaseSetEncTypes)
+	}
+}
+
+func TestParseOperatingIVNPNet105ReseedDefaults(t *testing.T) {
+	t.Parallel()
+
+	// Enabling reseed on netId=105 without listing endpoints inherits the built-in official list.
+	cfg, err := ParseOperating("[network]\nid = 105\nprofile = dedicated\n[reseed]\nenabled = true\n", "/etc/ivnp/ivnp.conf")
+	if err != nil {
+		t.Fatalf("ParseOperating(netId=105 reseed enabled) err = %v", err)
+	}
+	wantPriority := DefaultIVNPReseedPriorityEndpoints()
+	wantEndpoints := DefaultIVNPReseedEndpoints()
+	if !cfg.Reseed.Enabled || !slices.Equal(cfg.Reseed.PriorityEndpoints, wantPriority) || !slices.Equal(cfg.Reseed.Endpoints, wantEndpoints) {
+		t.Fatalf("netId=105 default reseed = %#v, want priority=%v endpoints=%v", cfg.Reseed, wantPriority, wantEndpoints)
+	}
+	if len(wantEndpoints) != 2 {
+		t.Fatalf("DefaultIVNPReseedEndpoints len = %d, want 2", len(wantEndpoints))
+	}
+
+	// Pipe-separated Happy Eyeballs groups normalize whitespace and reject invalid/duplicate members.
+	groupedCfg, err := ParseOperating(
+		"[network]\nid = 105\nprofile = dedicated\n[reseed]\nenabled = true\nendpoints = https://[2001:db8::1]:4017/i2pseeds.su3?netid=105 | https://198.51.100.1:4017/i2pseeds.su3?netid=105\n",
+		"/etc/ivnp/ivnp.conf",
+	)
+	if err != nil {
+		t.Fatalf("ParseOperating(netId=105 grouped endpoints) err = %v", err)
+	}
+	wantGroup := []string{"https://[2001:db8::1]:4017/i2pseeds.su3?netid=105|https://198.51.100.1:4017/i2pseeds.su3?netid=105"}
+	if !slices.Equal(groupedCfg.Reseed.Endpoints, wantGroup) {
+		t.Fatalf("grouped endpoints = %v, want %v", groupedCfg.Reseed.Endpoints, wantGroup)
+	}
+	for _, bad := range []string{
+		"[network]\nid = 105\nprofile = dedicated\n[reseed]\nenabled = true\nendpoints = https://198.51.100.1:4017/i2pseeds.su3?netid=105|\n",
+		"[network]\nid = 105\nprofile = dedicated\n[reseed]\nenabled = true\nendpoints = https://198.51.100.1:4017/i2pseeds.su3?netid=105|https://198.51.100.1:4017/i2pseeds.su3?netid=105\n",
+		"[network]\nid = 105\nprofile = dedicated\n[reseed]\nenabled = true\nendpoints = https://198.51.100.1:4017/i2pseeds.su3?netid=105|https://198.51.100.2:4017/i2pseeds.su3?netid=2\n",
+		"[network]\nid = 105\nprofile = dedicated\n[reseed]\nenabled = true\nendpoints = https://198.51.100.1/a?netid=105|https://198.51.100.2/a?netid=105|https://198.51.100.3/a?netid=105|https://198.51.100.4/a?netid=105|https://198.51.100.5/a?netid=105\n",
+	} {
+		if _, err := ParseOperating(bad, "/etc/ivnp/ivnp.conf"); !errors.Is(err, ErrInvalidOperating) {
+			t.Fatalf("ParseOperating(%q) err = %v, want ErrInvalidOperating", bad, err)
+		}
+	}
+
+	// Dedicated profile without [reseed] keeps reseed disabled with empty endpoint slices.
+	disabledCfg, err := ParseOperating("[network]\nid = 105\nprofile = dedicated\n", "/etc/ivnp/ivnp.conf")
+	if err != nil {
+		t.Fatalf("ParseOperating(netId=105 reseed omitted) err = %v", err)
+	}
+	if disabledCfg.Reseed.Enabled || len(disabledCfg.Reseed.Endpoints) != 0 || len(disabledCfg.Reseed.PriorityEndpoints) != 0 {
+		t.Fatalf("netId=105 omitted reseed = %#v, want disabled with empty lists", disabledCfg.Reseed)
+	}
+
+	// Explicit endpoints on netId=105 replace both defaults so custom reseeds stay isolated.
+	customCfg, err := ParseOperating("[network]\nid = 105\nprofile = dedicated\n[reseed]\nenabled = true\nendpoints = https://reseed.example/i2pseeds.su3?netid=105\n", "/etc/ivnp/ivnp.conf")
+	if err != nil {
+		t.Fatalf("ParseOperating(netId=105 custom endpoints) err = %v", err)
+	}
+	if !slices.Equal(customCfg.Reseed.Endpoints, []string{"https://reseed.example/i2pseeds.su3?netid=105"}) || len(customCfg.Reseed.PriorityEndpoints) != 0 {
+		t.Fatalf("netId=105 custom reseed = %#v, want custom endpoints and empty priority", customCfg.Reseed)
+	}
+
+	// Explicit priority_endpoints keeps built-in endpoints as fallback.
+	customPriorityCfg, err := ParseOperating("[network]\nid = 105\nprofile = dedicated\n[reseed]\nenabled = true\npriority_endpoints = https://fast.example/i2pseeds.su3?netid=105\n", "/etc/ivnp/ivnp.conf")
+	if err != nil {
+		t.Fatalf("ParseOperating(netId=105 custom priority) err = %v", err)
+	}
+	if !slices.Equal(customPriorityCfg.Reseed.PriorityEndpoints, []string{"https://fast.example/i2pseeds.su3?netid=105"}) || !slices.Equal(customPriorityCfg.Reseed.Endpoints, wantEndpoints) {
+		t.Fatalf("netId=105 custom priority reseed = %#v", customPriorityCfg.Reseed)
+	}
+
+	// Explicitly clearing endpoints while reseed is enabled still fails validation.
+	if _, err := ParseOperating("[network]\nid = 105\nprofile = dedicated\n[reseed]\nenabled = true\nendpoints =\n", "/etc/ivnp/ivnp.conf"); !errors.Is(err, ErrInvalidOperating) {
+		t.Fatalf("ParseOperating(netId=105 empty endpoints) err = %v, want ErrInvalidOperating", err)
 	}
 }

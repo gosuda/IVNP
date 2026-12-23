@@ -41,17 +41,12 @@ const (
 	OfficialIVNPReseedURL = "https://hotseed.gosuda.org/i2pseeds.su3?netid=105"
 )
 
-// defaultIVNPReseedURLs lists the built-in SU3 reseed endpoints for ivnp_net
-// (netId 105). Community reseed operators add verified endpoints here alongside
-// their X.509 certificate under controlplane/internal/reseed/certs/.
-var defaultIVNPReseedURLs = []string{
-	OfficialIVNPReseedURL,
-}
-
 // OfficialIVNPReseedURLs returns a copy of the built-in SU3 reseed endpoints
-// for ivnp_net (netId 105).
+// for ivnp_net (netId 105). Community reseed operators add verified endpoints
+// in state/internal/configuration alongside their X.509 certificate under
+// controlplane/internal/reseed/certs/.
 func OfficialIVNPReseedURLs() []string {
-	return append([]string(nil), defaultIVNPReseedURLs...)
+	return state.ConfigurationDefaultIVNPReseedEndpoints()
 }
 
 // networkNativeName is the canonical handle of the netId=2 entry.
@@ -1433,17 +1428,34 @@ func validateBootstrap(field string, b BootstrapConfig, netID uint32) error {
 }
 
 // validateReseedURLs checks one reseed URL slice, reporting failures against
-// the slice's own field name and index.
+// the slice's own field name and index. Entries may join up to 4 alternative
+// addresses for one logical source with "|" for Happy Eyeballs fallback.
 func validateReseedURLs(field string, urls []string, requiredQuery string) error {
 	for i, text := range urls {
-		u, err := url.Parse(text)
-		if err != nil {
+		alternatives := strings.Split(text, "|")
+		if len(alternatives) == 0 || len(alternatives) > 4 {
 			return invalidConfig(field + "[" + strconv.Itoa(i) + "]")
 		}
-		validEndpoint := len(text) <= 512 && u.Scheme == "https" && u.Hostname() != ""
-		forbiddenParts := u.User != nil || u.Fragment != "" || u.ForceQuery
-		if !validEndpoint || forbiddenParts || u.RawQuery != requiredQuery {
-			return invalidConfig(field + "[" + strconv.Itoa(i) + "]")
+		seen := make([]string, 0, len(alternatives))
+		for _, member := range alternatives {
+			if member == "" || strings.TrimSpace(member) != member {
+				return invalidConfig(field + "[" + strconv.Itoa(i) + "]")
+			}
+			u, err := url.Parse(member)
+			if err != nil {
+				return invalidConfig(field + "[" + strconv.Itoa(i) + "]")
+			}
+			validEndpoint := len(member) <= 512 && u.Scheme == "https" && u.Hostname() != ""
+			forbiddenParts := u.User != nil || u.Fragment != "" || u.ForceQuery
+			if !validEndpoint || forbiddenParts || u.RawQuery != requiredQuery {
+				return invalidConfig(field + "[" + strconv.Itoa(i) + "]")
+			}
+			for _, prev := range seen {
+				if prev == member {
+					return invalidConfig(field + "[" + strconv.Itoa(i) + "]")
+				}
+			}
+			seen = append(seen, member)
 		}
 	}
 	return nil

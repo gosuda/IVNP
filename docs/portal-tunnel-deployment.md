@@ -224,7 +224,6 @@ outbound_only = true
 
 [reseed]
 enabled = true
-endpoints = https://hotseed.gosuda.org/i2pseeds.su3?netid=105
 timeout = 30s
 verify_anchor_count = 1
 

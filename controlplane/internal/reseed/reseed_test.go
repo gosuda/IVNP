@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha512"
+	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/binary"
@@ -19,8 +20,10 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1300,4 +1303,166 @@ func TestFetchAnyReturnsErrNoRouterInfosWhenZeroAdmitted(t *testing.T) {
 	if result.Admitted != 0 {
 		t.Fatalf("FetchAny() admitted = %d, want 0", result.Admitted)
 	}
+}
+
+func TestOrderHappyEyeballsPrefersIPv6First(t *testing.T) {
+	t.Parallel()
+	in := []string{
+		"https://216.173.116.109:4017/i2pseeds.su3?netid=105",
+		"https://[2604:f440:a:f:f100:df11:b007:5eed]:4017/i2pseeds.su3?netid=105",
+	}
+	got := orderHappyEyeballs(in)
+	want := []string{in[1], in[0]}
+	if !slices.Equal(got, want) {
+		t.Fatalf("orderHappyEyeballs() = %v, want %v", got, want)
+	}
+
+	multi := []string{
+		"https://[2001:db8::1]:4017/i2pseeds.su3?netid=105",
+		"https://[2001:db8::2]:4017/i2pseeds.su3?netid=105",
+		"https://198.51.100.1:4017/i2pseeds.su3?netid=105",
+	}
+	gotMulti := orderHappyEyeballs(multi)
+	wantMulti := []string{multi[0], multi[2], multi[1]}
+	if !slices.Equal(gotMulti, wantMulti) {
+		t.Fatalf("orderHappyEyeballs(multi) = %v, want %v", gotMulti, wantMulti)
+	}
+}
+
+func TestFetchCandidatesGroupHappyEyeballs(t *testing.T) {
+	t.Parallel()
+
+	infoA := testReseedSSU2RouterInfo(t, "SSU2", "198.51.100.11", "9151", "2")
+	zipA := zipArchiveBytes(t, "routerInfo-a.dat", infoA.Bytes())
+	infoB := testReseedSSU2RouterInfo(t, "SSU2", "203.0.113.22", "9151", "2")
+	zipB := zipArchiveBytes(t, "routerInfo-b.dat", infoB.Bytes())
+	const nowMillis = 1_750_000_000_000
+
+	t.Run("SlowPrimaryFallsBackAndCancels", func(t *testing.T) {
+		primaryCanceled := make(chan struct{}, 1)
+		slowSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			select {
+			case <-r.Context().Done():
+				select {
+				case primaryCanceled <- struct{}{}:
+				default:
+				}
+			case <-time.After(3 * time.Second):
+				_, _ = w.Write(zipA)
+			}
+		}))
+		defer slowSrv.Close()
+
+		fastSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write(zipB)
+		}))
+		defer fastSrv.Close()
+
+		transport := &http.Transport{
+			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+		}
+		defer transport.CloseIdleConnections()
+
+		client := Client{
+			NetworkID:          2,
+			HTTPClient:         &http.Client{Transport: transport, Timeout: 5 * time.Second},
+			HappyEyeballsDelay: 25 * time.Millisecond,
+			allowUnsignedZIP:   true,
+		}
+		db := controlplanenetdb.NewDatabase(foundation.Hash{}, controlplanenetdb.DefaultBucketCapacity)
+		group := slowSrv.URL + "/i2pseeds.su3?netid=2|" + fastSrv.URL + "/i2pseeds.su3?netid=2"
+
+		start := time.Now()
+		res, err := client.FetchAny(t.Context(), []string{group}, db, nowMillis)
+		elapsed := time.Since(start)
+		if err != nil {
+			t.Fatalf("FetchAny(grouped) err = %v", err)
+		}
+		if res.Admitted != 1 {
+			t.Fatalf("admitted = %d, want 1", res.Admitted)
+		}
+		if elapsed > time.Second {
+			t.Fatalf("Happy Eyeballs fallback took %v, expected < 1s", elapsed)
+		}
+		select {
+		case <-primaryCanceled:
+		case <-time.After(time.Second):
+			t.Fatal("slow primary request was not canceled after fast secondary won")
+		}
+	})
+
+	t.Run("ImmediateFallbackOnFastError", func(t *testing.T) {
+		failSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			http.Error(w, "down", http.StatusServiceUnavailable)
+		}))
+		defer failSrv.Close()
+
+		okSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write(zipB)
+		}))
+		defer okSrv.Close()
+
+		transport := &http.Transport{
+			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+		}
+		defer transport.CloseIdleConnections()
+
+		client := Client{
+			NetworkID:          2,
+			HTTPClient:         &http.Client{Transport: transport, Timeout: 5 * time.Second},
+			HappyEyeballsDelay: 5 * time.Second,
+			allowUnsignedZIP:   true,
+		}
+		db := controlplanenetdb.NewDatabase(foundation.Hash{}, controlplanenetdb.DefaultBucketCapacity)
+		group := failSrv.URL + "/i2pseeds.su3?netid=2|" + okSrv.URL + "/i2pseeds.su3?netid=2"
+
+		start := time.Now()
+		res, err := client.FetchAny(t.Context(), []string{group}, db, nowMillis)
+		elapsed := time.Since(start)
+		if err != nil {
+			t.Fatalf("FetchAny(fast-fail grouped) err = %v", err)
+		}
+		if res.Admitted != 1 {
+			t.Fatalf("admitted = %d, want 1", res.Admitted)
+		}
+		if elapsed > time.Second {
+			t.Fatalf("fast-error fallback waited for timer (%v)", elapsed)
+		}
+	})
+
+	t.Run("GroupedMembersCountAsOneSource", func(t *testing.T) {
+		var secondHits atomic.Int32
+		primarySrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write(zipA)
+		}))
+		defer primarySrv.Close()
+
+		backupSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			secondHits.Add(1)
+			_, _ = w.Write(zipB)
+		}))
+		defer backupSrv.Close()
+
+		transport := &http.Transport{
+			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+		}
+		defer transport.CloseIdleConnections()
+
+		client := Client{
+			NetworkID:          2,
+			HTTPClient:         &http.Client{Transport: transport, Timeout: 5 * time.Second},
+			HappyEyeballsDelay: 500 * time.Millisecond,
+			allowUnsignedZIP:   true,
+		}
+		db := controlplanenetdb.NewDatabase(foundation.Hash{}, controlplanenetdb.DefaultBucketCapacity)
+		group := primarySrv.URL + "/i2pseeds.su3?netid=2|" + backupSrv.URL + "/i2pseeds.su3?netid=2"
+
+		res, err := client.FetchAny(t.Context(), []string{group}, db, nowMillis)
+		if err != nil {
+			t.Fatalf("FetchAny(single source group) err = %v", err)
+		}
+		if res.Admitted != 1 || secondHits.Load() != 0 {
+			t.Fatalf("admitted=%d backupHits=%d, want admitted=1 backupHits=0", res.Admitted, secondHits.Load())
+		}
+	})
 }
