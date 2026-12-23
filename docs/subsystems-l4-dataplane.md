@@ -1,78 +1,37 @@
-# Subsystem Code Reference: Layer L4 (`dataplane`)
+# Subsystem Reference: Layer L4 (`dataplane`)
 
-This document provides a code-level walkthrough of Layer **L4 (`dataplane`)**, tracing its public gateway (`dataplane/dataplane_subsystem.go`), central data-plane coordinator (`dataplane/internal/router`), transport managers (`NTCP2Manager`, `SSU2Manager`, `VTLSManager`, `VQUICManager`), sharded circuit runtime (`dataplane/internal/tunnel`), sharded ECIES ratchet manager (`dataplane/internal/garlic`), and tunnel-backed streaming engine (`dataplane/internal/streaming/tunnel`).
+Layer L4 (`dataplane`) owns active transport I/O, tunnel execution, garlic sessions, streaming, and datagrams without importing `controlplane` or `state`. External callers enter strictly through `dataplane/dataplane_subsystem.go`.
 
----
+## Data-plane coordinator (`dataplane/internal/router`)
 
-## 1. Data-Plane Coordinator (`dataplane/internal/router`)
+`DataPlane` (`data_plane.go`) wires together six components:
 
-### 1.1 `DataPlane` & `Service` Composition (`data_plane.go`, `router.go`)
+- `service` (`*Service`): I2NP expiration checks and isolated control/bulk replay caches.
+- `tunnels` (`*tunnel.Runtime`): 64-shard circuit table and AES-256-CBC layer transforms.
+- `destinations` (`*DestinationManager`): active local `DestinationSession` registry and route tables.
+- `replyKeys` (`*garlic.ReplyKeyRegistry`): 4096-entry single-use 8-byte tag table for lookup and tunnel-build replies.
+- `garlic` (`*GarlicReceiver`): dispatches reply-key, router Noise-N, and destination ECIES decryption.
+- `streaming` (`*streamingtunnel.TunnelNetwork`): I2P Streaming TCBs over destination tunnels.
 
-`DataPlane` (`dataplane/internal/router/data_plane.go`) wires the core execution components of L4 together without any dependency on L5 (`controlplane`):
+### I2NP ingress and replay caches (`router.go`)
 
-```
-DataPlane
- ├── service: *Service                   (I2NP expiration check + sharded 8-way set-associative replay caches)
- ├── tunnels: *tunnel.Runtime            (64-shard circuit table + AES-256-CBC layer execution)
- ├── destinations: *DestinationManager   (Local DestinationSession registry + route tables)
- ├── replyKeys: *garlic.ReplyKeyRegistry (4096-entry single-use 8B tag store for lookup/build replies)
- ├── garlic: *GarlicReceiver             (Dispatches ReplyKey, Router Noise-N, and Destination ECIES)
- └── streaming: *streamingtunnel.TunnelNetwork (I2P Streaming TCBs over destination tunnels)
-```
+`Service.HandleFrom(ctx, msg, src)` checks clock skew (`[now - 60s, now + 180s]`), filters replays, and dispatches to `Sinks.{Database,Garlic,TunnelBuild,TunnelData,DeliveryStatus}` while keeping `InboundSource` provenance intact.
 
-### 1.2 I2NP Ingress & Set-Associative Replay Cache (`router.go`)
+Control traffic (`replay`) and bulk traffic (`bulkReplay`: `I2NPTunnelData`, `I2NPTunnelGateway`, `I2NPGarlic`) use separate tables so bulk load never evicts control replay entries. Each table is a power-of-two array of cache-line-padded shards containing 8-way sets of 48-bit epoch-tagged fingerprints in one 64-byte cache line (false-positive rate <= `8 / 2^48`, avoiding Bloom filter saturation). Public I2P allocates 65536 entries per table (512 KiB each); dedicated profiles use 131072 control (1 MiB) and 262144 bulk (2 MiB). `TunnelData` hashes `(TunnelID, 16B IV, MessageID, Expiration)` rather than the 1008-byte ciphertext, and authenticated `ExistingSession` destination `I2NPData` cloves bypass global replay checking because single-use ECIES tag consumption already blocks replays.
 
-When an I2NP message arrives from NTCP2, SSU2, VTLS, VQUIC, a tunnel endpoint, or a decrypted garlic clove, `Service.HandleFrom(ctx, msg, src)` executes three steps:
+### `GarlicReceiver` dispatch order and clove confinement (`data_plane.go`)
 
-1. **Clock Skew Validation**: Rejects messages whose `Header.Expiration` falls outside `[now - 60s, now + 180s]` (`pastSkew = 60s`, `futureSkew = 180s`).
-2. **Isolated Control & Bulk Sharded Set-Associative Replay Caches (`replayFilter`)**:
-   - Partitioned across cache-line-padded mutex-guarded shards (`replayShard`) sized to a power of two via `nextPowerOfTwo(max(parallelism.Workers(totalSets), 1))` (capped at `totalSets`), with separate `replay` (control) and `bulkReplay` (`I2NPTunnelData`, `I2NPTunnelGateway`, `I2NPGarlic`) tables so sustained bulk traffic never evicts control-plane replay entries.
-   - Each 8-way set (`replaySetWays = 8`) holds 8 epoch-tagged 48-bit fingerprints (`replayTagBits = 48`) in a 64-byte cache line ($P_{\text{FP}} \le 8/2^{48} \approx 2.8 \times 10^{-14}$), eliminating Bloom-filter false-positive saturation at any throughput. Public I2P defaults to `65,536` entries per cache (`replayDefaultControlEntries`, `replayDefaultBulkEntries`, `512 KiB` each); dedicated profiles configure `131,072` control (`1 MiB`) and `262,144` bulk (`2 MiB`) entries.
-   - `TunnelData` entries key directly on `(TunnelID, 16-byte IV, MessageID, Expiration)` without hashing the encrypted 1008-byte payload; `ExistingSession` garlic destination `I2NPData` cloves bypass redundant global I2NP replay checks (`dispatchAuthenticatedDestinationClove`) because single-use ECIES `SessionTag` consumption already enforces exact replay defense.
-3. **Sink Dispatch with Provenance (`InboundSource`)**:
-   - Preserves `InboundSource{Peer: foundation.Hash, Authenticated: bool, FromGarlic: bool}` and `DatabaseLookupSource` across delivery to `Sinks.Database`, `Sinks.Garlic`, `Sinks.TunnelBuild`, `Sinks.TunnelData`, and `Sinks.DeliveryStatus`.
+Inbound `I2NPGarlic` (type 11) messages try three paths in order:
 
-### 1.3 `GarlicReceiver` Dispatch Pipeline (`data_plane.go`)
+1. First 8 bytes match `ReplyKeyRegistry` -> `OpenOneTimeReplyExistingSession`.
+2. Router-targeted garlic -> `garlicecies.OpenRouterMessage` (`Noise_N_25519_ChaChaPoly_SHA256`).
+3. Destination-targeted garlic (`DestinationSession.Receive`): first try an 8-byte tag in `RatchetManager` (`ExistingSession`); otherwise try Elligator2 `NewSessionCandidate` (verifying any bundled `LeaseSet2` matches `candidate.StaticPublic` before reserving the reply gate and calling `CommitNew` / `RetainNew`); finally fall back to legacy ElGamal/AES.
 
-When `Service` routes an `I2NPGarlic` (type 11) message to `GarlicReceiver.HandleFrom`, decryption proceeds in strict priority order:
+Because anyone who knows a hosted destination's public key can craft garlic for it, `destinationCloveDelivery` strips router authority from destination-decrypted cloves. Only `DESTINATION(to = self)` / local `Data` enters the destination sink, and local `DatabaseStore(LeaseSet, replyToken = 0)` goes to control as a private unpublished store. `DeliveryStatus` is dropped; `ROUTER`, `TUNNEL`, `DESTINATION(other)`, and all other local control cloves are rejected. Router-key garlic keeps full router dispatch.
 
-```
-Inbound I2NPGarlic Payload
-       │
-       ├─ 1. First 8 bytes in ReplyKeyRegistry?
-       │     └──► OpenOneTimeReplyExistingSession (Lookup / TunnelBuild replies)
-       │
-       ├─ 2. Router-Targeted Garlic?
-       │     └──► garlicecies.OpenRouterMessage (Noise_N_25519_ChaChaPoly_SHA256)
-       │
-       └─ 3. Destination-Targeted Garlic (DestinationSession.Receive):
-             ├─ a) Matches 8B tag in RatchetManager? -> Open ExistingSession
-             ├─ b) Valid Elligator2 NewSessionCandidate?
-             │     ├─ Extract bundled DatabaseStore(LeaseSet2) from cloves
-             │     ├─ Verify leaseSetMatchesRatchetStatic(LS2, candidate.StaticPublic)
-             │     ├─ ReserveInboundReply (holds follow-up app traffic until NSR sends)
-             │     └─ CommitNew(candidate) (or RetainNew if LS2 arrives separately)
-             ├─ c) Legacy ElGamal/AES fallback (ReceiveNew / DecryptExisting)
-             └─ d) Confine every clove to the receiving Destination
-                   ├─ DESTINATION(to = self) and Local Data ──► Destination sink
-                   ├─ Local DatabaseStore(LeaseSet, reply token 0) ──► control, PrivateStore
-                   ├─ Local DeliveryStatus ──► dropped
-                   └─ ROUTER, TUNNEL, DESTINATION(other), other Local ──► rejected
-```
+## Destination sessions and `PreparedRouteSender`
 
-Garlic decrypted with a hosted Destination's keys can be produced by any peer that knows the Destination's public encryption key, so it never acts with router authority (`destinationCloveDelivery` in `router.go`). It cannot forward to routers or tunnels, reach another local Destination, or enter the router `Garlic`, `TunnelData`, `TunnelGateway`, or control sinks. The one exception is the sender's bundled LeaseSet, which control stores as an unpublished entry: it serves the reply route but is never returned in lookup replies, flooded, or acknowledged. Router-key garlic keeps full router dispatch.
-
----
-
-## 2. Destination Sessions & Prepared Route Execution (`dataplane/internal/router`)
-
-### 2.1 `DestinationSession` & `PreparedRouteSender` (`destination.go`, `prepared_routes.go`, `prepared_sender.go`)
-
-Each active local destination in L4 is represented by a `DestinationSession`:
-
-- **Cryptographic State**: Holds the destination's `foundation.LocalDestination`, its sharded `*garlic.RatchetManager` (configured with ML-KEM-768 and ML-KEM-1024 private keys when post-quantum hybrid capabilities are enabled), and legacy ElGamal `SessionManager`/`TagStore`.
-- **Installed Circuits**: Tracks the set of owned inbound and outbound `tunnel.CircuitToken` installations.
-- **`PreparedRouteSender`**: Stores reference-counted `PreparedRoute` snapshots (`preparedRouteEntry`) installed by L5 (`InstallRoute`, `InstallRouteWithReceipt`, or `InstallConfirmedRoute`):
+Each active destination in L4 is a `DestinationSession` owning its `LocalDestination`, sharded `*garlic.RatchetManager`, legacy ElGamal state, `CircuitToken`s, and a `PreparedRouteSender` (`prepared_routes.go`, `prepared_sender.go`).
 
 ```go
 type PreparedRoute struct {
@@ -94,49 +53,46 @@ type PreparedRoute struct {
 }
 ```
 
-When an application sends a streaming packet or datagram to a remote destination hash, `PreparedRouteSender` (`SendTunnel` / `SendTunnelWithReceipt` / `SendRatchetReply`) first awaits any peer-specific L4 `RatchetReplyBarrier` (released immediately on `ReleaseSensitive()` so teardown never deadlocks), acquires `routesMu.RLock()` via `acquireRoute`, updates `route.used.Store(s.routeClock.Add(1))`, increments `route.active` and `route.activeCount` (`entry.acquire()`), releases `routesMu.RUnlock()`, encrypts the I2CP-gzipped `I2NPData` message via `RatchetManager.EncryptWithNewSessionPrefix` (atomically prepending a `DatabaseStore(LeaseSet2)` clove under the ratchet shard lock only when opening a `NewSession`, or bundling in-payload whenever the local `LeaseSet2` generation advanced, using packed atomic `flightState` and disjoint ChaCha20-Poly1305 sealing on established sessions), and injects the resulting `I2NPGarlic` block directly into `tunnels.SendBlockPrepared(ctx, route.Circuit, block)`. `SendTunnelWithReceipt` returns the active `PreparedRouteReceipt` from the same route lookup without a second lock acquisition. `InstallRouteWithReceipt` returns the installation's `PreparedRouteReceipt` atomically under `routesMu`, eliminating `InstallRoute -> RouteReceipt` TOCTOU windows. `RetireUnresponsiveRoute` checks `entry.activeCount.Load() == 0` after detaching under `routesMu.Lock()` to wipe idle entries synchronously without occupying `retiring` slots or spawning draining goroutines, while keeping async draining whenever an admitted write is still active. `PreparedRouteSender.UpdateLocalLeaseSet` atomically swaps the active local `LeaseSet2` snapshot (`localLeaseSetSnapshot{raw, leaseSet2, generation, expires}`) in place without disturbing established routes or streams, computing effective expiry from `min(route.PathExpires, snap.expires)`.
+On `SendTunnel` / `SendTunnelWithReceipt` / `SendRatchetReply`, `PreparedRouteSender` waits on any peer `RatchetReplyBarrier` (released immediately on `ReleaseSensitive()`), takes `routesMu.RLock()` just long enough to bump `route.used` and `activeCount`, encrypts the I2CP-gzipped `I2NPData` payload via `RatchetManager.EncryptWithNewSessionPrefix` (prepending a `DatabaseStore(LeaseSet2)` clove under the shard lock on `NewSession` or bundling in-payload whenever the local `LeaseSet2` generation advanced), and submits the `I2NPGarlic` block to `tunnels.SendBlockPrepared`.
 
-- **Cross-Network `DomainRouteTable` (`domain_route_table.go`)**: When a destination belongs to a `MigrationDomain`, a bounded L4 `DomainRouteTable` (`SendTunnel`) sits below a single shared `TunnelNetwork` and routes each `(remote, delivery.PinnedNetwork)` directly to the active member network's `*PreparedRouteSender` (or to the pinned member when `PinnedNetwork` is set), exposing `InstallSlot`, `SetActiveNetwork`, `ActiveNetwork`, `HasSlot`, `EvictionGen`, `RetireRemoteSlot`, `RetireSlot`, and `RetireAll` plus non-blocking `OnSendFailure` hooks. `DestinationSession` supports `ExternalStreaming`, `NetworkName`, and `BeforeRelease` so domain members share one streaming owner cleanly.
+`InstallRouteWithReceipt` returns the installation's `PreparedRouteReceipt` atomically under `routesMu`. `RetireUnresponsiveRoute` wipes idle entries (`activeCount == 0`) synchronously instead of spawning draining goroutines, and `UpdateLocalLeaseSet` swaps the active local `LeaseSet2` snapshot in place. For multi-network roaming (`MigrationDomain`), a bounded `DomainRouteTable` (`domain_route_table.go`) sits below one shared `TunnelNetwork` and forwards each `(remote, PinnedNetwork)` to the active member's `*PreparedRouteSender` with non-blocking `OnSendFailure` hooks.
 
-### 2.2 Bounded Subscriptions & Bandwidth Limiting (`destination.go`, `destination_bandwidth.go`)
+Inbound destination payloads (`parseDestinationData`) validate the 10-byte I2CP gzip header, CRC-32, and ISIZE, taking a zero-alloc slice fast path on single uncompressed DEFLATE stored blocks and creating a fresh `flate.NewReader` on compressed fallback to keep 32 KiB sliding-window state isolated per message. Subscriptions match exact `(Protocol, ToPort)` ahead of wildcard port or protocol. `DestinationBandwidthLimiter` applies independent TX/RX token buckets (`nil` when unlimited), exempting small inbound ACKs and ratchet replies (`<= 192 B`) from drops.
 
-- **Demultiplexing by `(Protocol, ToPort)`**: Inbound destination payloads are parsed by `parseDestinationData` (`data_plane.go`), which validates the 10-byte I2CP gzip header (magic `1f 8b`, method `08`, and zero flags), checks the trailer CRC-32 and ISIZE, takes a zero-allocation slice fast path on single uncompressed DEFLATE stored blocks (`0x01 || LE16(len) || LE16(^len)`), and allocates a fresh per-message `flate.NewReader(bytes.NewReader(deflate))` only on compressed fallback (preventing `flate`'s 32 KiB sliding-window history from leaking across destinations) before dispatching to `SubscribeBounded(DestinationRoute{Protocol, ToPort}, maxPackets, maxBytes, budget)`. Exact `(Protocol, ToPort)` subscriptions take precedence over wildcard port (`ToPort = 0`) or wildcard protocol (`Protocol = 0`) subscriptions.
-- **`DestinationBandwidthLimiter`**: Enforces independent TX and RX token-bucket rate limits (`bytesPerSecond`, `burstBytes`) on destination egress and ingress (`nil` when unlimited, which is the default on dedicated, direct, and client profiles). Small inbound streaming ACKs and ratchet control replies (`<= 192` bytes) are exempt from inbound limiter drops so reverse-direction ACKs cannot stall outbound congestion control.
+## Transport managers, `NativeSocketRuntime`, and `SharedPortMux`
 
----
+`NTCP2Manager`, `SSU2Manager`, `VTLSManager`, and `VQUICManager` share four operational rules:
 
-## 3. Transport Managers, Socket Runtime & Multiplexing (`NTCP2`, `SSU2`, `VTLS`, `VQUIC`)
+- Read-heavy dispatch reads lock-free copy-on-write session map snapshots.
+- Inbound pending handshakes have their own budget isolated from outbound dials, capped at 4 inbound pending per non-loopback IPv4 `/32` or IPv6 `/64` (loopback exempt).
+- `ResetSessions()` drops stale peer connections without closing listening sockets during OS network changes.
+- Within the 3s crossed-dial grace window, `preferInboundSession` cancels losing outbound dials and drains displaced sessions cleanly: VQUIC migrates complete un-ACKed/queued I2NP frames onto the winner and drains early 1-RTT packets (`vquic_migration.go`); VTLS and NTCP2 call `CloseWrites` to send `FrameClose`/`BlockTermination` while letting reads finish; SSU2 keeps the displaced session in `sessionsByID` as a single 3s drain slot with keepalives off. Pinned `SessionSender` handles fail with `ErrSessionUnavailable` on displaced sessions, while `EstablishedSender` and manager `Send()` re-borrow a live replacement once on pre-delivery displacement.
 
-All four transport managers (`NTCP2Manager`, `SSU2Manager`, `VTLSManager`, `VQUICManager`) publish lock-free copy-on-write session map snapshots for read-heavy dispatch, isolate inbound pending handshakes from outbound dial budgets with per-source caps of `4` (`NTCP2Manager` and `VTLSManager` via `inboundPendingTracker` per non-loopback IPv4 `/32` or IPv6 `/64` with loopback exempt, `VQUICManager` via `inboundPendingCountsLocked` with completed-reply isolation and loopback exempt, and `SSU2Manager` via `admitInboundLocked` / `ssu2InboundSourceKey` with oldest-entry eviction at `maxPending`), implement `SessionResetter` (`ResetSessions()`), which drops stale peer connections and outbound sessions without closing listening sockets during OS network transitions, and cancel losing pending outbound dials whenever a canonical preferred inbound session installs (`preferInboundSession`). On crossed-dial replacement within the `3s` session-creation grace window (`crossedDialGrace`, `ssu2CrossedDrainTTL`, `ntcp2CrossedDialGrace`, `vtlsCrossedDialGrace`), `VQUIC` atomically migrates complete un-ACKed/queued I2NP frames onto the winning session and drains early 1-RTT packets ahead of live traffic (`vquic_migration.go`, see `docs/vtls-vquic-spec.md`), `VTLS` and `NTCP2` seal displaced outbound writes via `CloseWrites` (emitting `FrameClose` or `BlockTermination` as the final outbound frame while keeping the read half open to drain; non-glare replacements close directly), and `SSU2` retains the freshly displaced opposite-direction session in `sessionsByID` as the peer's single non-canonical drain slot bounded by `ssu2CrossedDrainTTL` (`3s`) with keepalives suppressed (and swept by `DropSession`) while routing new sends to the canonical winner. Pinned `SessionSender` handles reject sends on retired or displaced sessions with `ErrSessionUnavailable` (including pre-enqueue `VTLS` write-closed failures, `NTCP2` `ErrWriteClosed`, and first-fragment `SSU2` displacement onto a live replacement), while `EstablishedSender` and manager `Send()` methods (`sendPreparedSession`) re-borrow a distinct replacement session once on pre-delivery `ErrSessionUnavailable` without adding allocations or lock work to the cached viable fast path. `NativeSocketRuntime` accepts an optional `SocketControl` callback wired into TCP listeners/dialers, UDP listeners, and outbound-only `ConnectedUDPSocket` (`DialUDPWithContext` with socket-owned dial cancellation and `DropAllPeers()`), hardens TCP listeners and dialers (`SetMultipathTCP(false)` and `KeepAlive = -1` unless explicitly configured by callers), and exposes `IsNativeSocketRuntime` and `NativeSocketControl` (recursively unwrapping `*SharedPortMux`). `VTLSManager.SetOriginProfile` and `VQUICManager.SetOriginProfile` attach opaque lock-free `*router.OriginProfile` handles (`dataplane.RouterOriginProfile`) for origin-calibrated server flights. `SharedPortMux` (TCP and UDP) uses deterministic `FallbackPriority` tie-breaking so an explicit `FallbackAddr` beats auto-pinned defaults regardless of registration order, `veil_auth.go` unifies Veil v2 (`v=2`) RFC 8446 Section 7.5 TLS Exporter client proof-of-possession signing and single-parse verification across `VTLSManager`, `VQUICManager`, and `VQUIC` hole punching (with fail-closed startup when no signer is available), and `transport_inspection.go` defines `TransportKind` (`ntcp2`, `ssu2`, `vtls`, `vquic`) and `TransportAddr`.
+### Socket runtime, multiplexing, and Veil auth
 
-### 3.1 `NTCP2Manager` (`ntcp2_manager.go`)
+- `NativeSocketRuntime` wires optional `SocketControl` hooks into TCP, UDP, and `ConnectedUDPSocket`, disables MPTCP (`SetMultipathTCP(false)`) and default kernel TCP keepalives (`KeepAlive = -1`), and unwraps `*SharedPortMux`.
+- `SharedPortMux` multiplexes VTLS + NTCP2 on one TCP socket and VQUIC + SSU2 on one UDP socket, using deterministic `FallbackPriority` tie-breaking so an explicit `FallbackAddr` beats auto-pinned defaults regardless of registration order.
+- `veil_auth.go` centralizes Veil v2 RFC 8446 Section 7.5 client PoP signing and single-parse verification across `VTLSManager`, `VQUICManager`, and VQUIC hole punching.
 
-- **Outbound Dial Coalescing (`dialing map[foundation.Hash]*ntcp2DialAttempt`)**: Multiple callers requesting a session to the same peer hash wait on a single in-flight `ntcp2DialAttempt.done` channel rather than opening parallel TCP connections.
-- **Ephemeral Key Replay Cache**: Tracks a 4096-entry circular buffer and hash map (`ntcp2ReplayEntries = 4096`) of observed 32-byte AES-obfuscated `X` values within the `±120s` clock skew window.
-- **Crossed-Connection Resolution (`preferInboundSession`)**: If an inbound handshake completes for a peer that already has an active outbound session (or vice versa), both routers compare `bytes.Compare(local[:], peer[:])` so both sides keep the connection initiated by the lower router hash.
-- **Idle Tracking Without Syscall Churn (`ntcp2IdleConn`)**: Wraps the underlying `net.Conn` and updates an `atomic.Int64` last-activity timestamp on reads and writes rather than calling `SetDeadline` on every frame.
+### `NTCP2Manager` and `SSU2Manager`
 
-### 3.2 `SSU2Manager` (`ssu2_manager.go`, `ssu2_setup_queue.go`, `ssu2_introduction.go`, `ssu2_send_mutex.go`)
+`NTCP2Manager` (`ntcp2_manager.go`) coalesces concurrent dials per peer hash, keeps a 4096-entry ephemeral `X` replay ring (`±120s`), tie-breaks crossed dials via `bytes.Compare(local[:], peer[:])`, and tracks idle time via `atomic.Int64` timestamps in `ntcp2IdleConn` instead of calling `SetDeadline` per frame.
 
-`SSU2Manager` manages all UDP sessions over a single `UDPBatchConn` (`recvmmsg`/`sendmmsg` on `linux/amd64` and `linux/arm64`) using seven specialized worker loops:
+`SSU2Manager` (`ssu2_manager.go`) runs seven worker loops over one `UDPBatchConn`:
 
-| Worker Loop | Queue / Trigger | Responsibility |
-| :--- | :--- | :--- |
-| `readLoop` | `UDPBatchConn.ReadBatch` | Reads 8 batches of 32 datagrams; classifies each packet via `establishedPacket` into `authQueue` or `setupQueue` |
-| `setupLoop` | `setupQueue` (bounded) | Handles `TokenRequest`, `Retry`, `SessionRequest`, `SessionCreated`, `SessionConfirmed`, `PeerTest`, `Relay*`, and `HolePunch` |
-| `authLoop` | `authQueue` | Decrypts established `Data` packets in place, updates `ACKTracker`, processes control blocks, and groups I2NP messages into per-peer `ssu2DispatchBatch`es |
-| `dispatchLoop` | `dispatchQueues` | Delivers authenticated I2NP messages to `Service.HandleFrom` (`ssu2DispatchStall = 4s` timeout guard) |
-| `ackLoop` | `1ms` coalesce timer | Batches pending ACK ranges (`ACKTracker`) into outbound `Data` packets |
-| `egressLoop` | `egressQueue` (`128` slots, `112` bulk permits) | Shuffles independent relay/peer-test packets via CSPRNG Fisher-Yates (`shuffleRelaySlots`, across bulk gaps) and flushes vector batches via `WriteBatchPrefix` |
-| `retransmitLoop` | `1s` ticker + sub-second `dueTimer` | Schedules exact `sentAt + rto` wakeup deadlines (`retransmitAndNextDue`) for RFC 6298 RTO retransmission (`max 5` retries, `maxRTO = 1m`), 3-NACK fast retransmit, congestion window + MTU probing (`1280..1500`), and fragment/challenge expiry |
+| Loop | Queue / trigger | Role |
+| --- | --- | --- |
+| `readLoop` | `UDPBatchConn.ReadBatch` | Reads 8 batches of 32 datagrams and splits established data from setup traffic |
+| `setupLoop` | `setupQueue` | `TokenRequest`, `Retry`, `SessionRequest/Created/Confirmed`, `PeerTest`, `Relay*`, `HolePunch` |
+| `authLoop` | `authQueue` | In-place AEAD open, `ACKTracker` update, control blocks, per-peer `ssu2DispatchBatch` grouping |
+| `dispatchLoop` | `dispatchQueues` | Delivers I2NP messages to `Service.HandleFrom` (4s stall guard) |
+| `ackLoop` | 1ms coalesce timer | Flushes pending ACK ranges into outbound `Data` packets |
+| `egressLoop` | `egressQueue` (128 slots, 112 bulk permits) | CSPRNG Fisher-Yates shuffles relay/peer-test packets across bulk gaps and flushes via `WriteBatchPrefix` |
+| `retransmitLoop` | 1s ticker + sub-second `dueTimer` | Exact `sentAt + rto` wakeups (max 5 retries, 1m max RTO), 3-NACK fast retransmit, MTU probing (1280-1500 B), fragment/challenge expiry |
 
----
+## 64-shard circuit runtime (`dataplane/internal/tunnel`)
 
-## 4. Sharded Circuit Runtime (`dataplane/internal/tunnel`)
-
-### 4.1 64-Shard Table & Lock-Free Transform Execution (`circuits.go`, `runtime.go`)
-
-`tunnel.Runtime` stores creator and participating transit circuits across `circuitShards = 64` cache-line-padded shards indexed by `tunnelID & 63`, splitting each shard into chunked inbound and outbound hot/cold slot arenas (`circuitChunkSize = 8` slots per fixed chunk so slot pointers never move on growth; `inboundIdx`, `outboundIdx`, `inboundCold`, and `outboundCold` are pointer-free `noscan` storage, and participating circuits set `participating: true`):
+`tunnel.Runtime` partitions circuits across 64 cache-line-padded shards (`tunnelID & 63`). Each shard stores inbound and outbound slots in fixed 8-slot chunks (`circuitChunkSize = 8`) to keep slot pointers stable on growth, with pointer-free (`noscan`) index maps and cold metadata:
 
 ```go
 type circuitShard struct {
@@ -155,28 +111,10 @@ type circuitShard struct {
 }
 ```
 
-- **16-Byte Installation Tokens (`CircuitToken`)**: `CircuitToken` is a pointer-free 16-byte value (`{gen uint64; id uint32; runtimeID uint32}`) identifying one specific circuit installation rather than a reusable 32-bit wire tunnel ID.
-- **Minimal Lock Hold Time**: Every hot-path method (`SendBlock`, `SendBlockPrepared`, `HandleGatewayContext`, `HandleContext`) acquires `shard.mu.RLock()`, resolves the slot index from `outboundIdx` or `inboundIdx` to a stable chunk slot pointer, verifies `hot.gen == token.gen` (when token-addressed), increments `hot.refs`, and **immediately releases `shard.mu.RUnlock()`**.
-- **In-Place Layer Encryption**: Up to `inlineTransformCap = 3` double-IV AES-256-CBC transforms live inline inside each hot slot (`inlineTransforms`). All layer transforms (`LayerCipher.Transform` via `NewLayerEncryptor` / `NewLayerDecryptor`), gateway block encoding, endpoint reassembly, and `Sender` network writes execute with zero locks held on the circuit shard.
-- **Reference-Counted Key Wiping & Slot Recycling**: When the control plane removes or replaces a circuit, `retireInboundLocked` / `retireOutboundLocked` marks the cold slot retired and drops the table's base reference (`hot.refs.Add(-1)`). The last worker goroutine to finish using the circuit (`refs == 0`) runs `hot.wipeSensitive()` (zeroing all `LayerCipher` key schedules via `ReleaseSensitive()` and draining any pending `Endpoint` fragments) and recycles the slot index onto `inboundFree` / `outboundFree`.
+Hot paths (`SendBlock`, `SendBlockPrepared`, `HandleGatewayContext`, `HandleContext`) hold `shard.mu.RLock()` only to resolve the slot pointer, check `hot.gen == token.gen`, and bump `hot.refs`, then unlock immediately. Up to 3 double-IV AES-256-CBC transforms live inline in `inlineTransforms`; all layer crypto, gateway framing, endpoint reassembly, and socket writes run unlocked. On teardown, the shard marks the cold slot retired and drops the table's ref; the last worker hitting `refs == 0` wipes all `LayerCipher` schedules, frees pending `Endpoint` fragment leases, and returns the slot index to the free list.
 
----
+## Sharded ECIES ratchet and tunnel streaming
 
-## 5. Sharded ECIES Ratchet & Tunnel Streaming (`dataplane/internal/garlic`, `dataplane/internal/streaming`)
+`garlic.RatchetManager` (`dataplane/internal/garlic/ratchet.go`) partitions `garlicecies.RatchetManager` across `Workers(maxSessions)` shards. Outbound operations hash `peer[0] % len(shards)`. Inbound `ExistingSession` packets carry no sender hash, so shards publish tag changes via `TagObserver` into a 64-shard tag table (`tagShards [64]ratchetTagShard`, indexed by `tag[0] & 63`). Packets without a matching tag route by their decoded X25519 ephemeral key (`garlicecies.NewSessionKey`), mapping all eight Elligator2 encodings of one key to the same shard and replay cache.
 
-### 5.1 Sharded `garlic.RatchetManager` (`dataplane/internal/garlic/ratchet.go`)
-
-To prevent lock contention when a destination communicates with many concurrent peers, `garlic.RatchetManager` partitions `garlicecies.RatchetManager` instances across `parallelism.Workers(maxSessions)` shards:
-
-- Outbound encryption (`Seal`, `HasSession`, `NeedsBundledLeaseSet`) hashes the target peer's first byte (`peer[0] % len(shards)`) and locks only that shard.
-- Inbound `ExistingSession` decryption (`Open`) must look up the 8-byte session tag before the sender's identity is known. Each shard notifies the parent `garlic.RatchetManager` of newly derived and retired tags through the `garlicecies.TagObserver` interface (`TagAdded`, `TagRemoved`), maintaining a 64-way sharded `tagShards [64]ratchetTagShard` (`map[[8]byte]uint16`, indexed by `tag[0] & 63`) that routes 8-byte tags directly to their owning shard.
-- Packets without an indexed tag are New Session candidates. They route by the decoded X25519 ephemeral key (`garlicecies.NewSessionKey`), not by raw bytes, so every Elligator2 encoding of one key reaches the same shard and its replay cache.
-
-### 5.2 Tunnel-Backed Streaming Engine (`dataplane/internal/streaming/tunnel/tunnel.go`, `multileg.go`)
-
-`TunnelNetwork` bridges `DestinationSession` (or `DomainRouteTable`) garlic delivery to standard `net.Conn` and `net.Listener` interfaces:
-
-- **Connection Table**: Demultiplexes inbound `ProtocolStreaming (6)` packets by `(localPort, remotePort, ReceiveStreamID, SendStreamID)` and tags deliveries with `Delivery.InboundNetwork`. When an inbound `SYN` arrives, `InboundHandshakeObserver.PrepareInboundHandshake(ctx, remote, inboundNetwork)` ensures the responder replies over the arrival network.
-- **Single-Connection Multi-Leg Dialing (`MultiLegDialer`, `DialPinned`)**: `dialMultiLeg` schedules `MultiLegPlan` offset groups over a single `tunnelConn` and `localID` (with optional `FastFailAdvance`), so simultaneous legs across a `MigrationDomain` deduplicate naturally on the responder. `DialPinned` pins a connection to one network so domain migrations never switch it.
-- **Live Migration, Softening & Abortive Reset**: `NotifyPathMigrated(remote, newNetwork, newPath)` updates live `ConnectionState()` (`network`, `path`, `migrations`), softens RTO backoff (`SoftenForMigration()`), and enters a short migration grace window before reporting route silence. `(*tunnelConn).Reset()` transmits `FlagReset` immediately and wakes blocked readers/writers with `ErrTunnelReset` (mapped to `ivnp.ErrStreamReset` at L8).
-- **Network-Wide Event Loop (`TunnelNetwork.maintain`)**: A single `TunnelNetwork`-level `maintain()` goroutine coordinates connection outbound queues, `sendSchedule` (pacing min-heap), `retrySchedule` (RTO retransmission min-heap), delayed ACK timers (`delayedACKTimeout`, `2ms` on `DedicatedStreamingProfile`), packet/RTT telemetry reporting (`RouteTelemetryObserver` + `observability.Registry`), and `Close` / `Reset` transitions across active `tunnelConn` instances.
+`TunnelNetwork` (`dataplane/internal/streaming/tunnel/tunnel.go`, `multileg.go`) demuxes `ProtocolStreaming (6)` by `(localPort, remotePort, ReceiveStreamID, SendStreamID)` and stamps `InboundNetwork` for `PrepareInboundHandshake`. `dialMultiLeg` schedules `MultiLegPlan` offset groups over one `tunnelConn` and `localID` (with optional `FastFailAdvance`) for domain deduplication on the responder; `DialPinned` locks a stream to one network. `NotifyPathMigrated` updates live `ConnectionState()`, softens RTO backoff, and enters a short migration grace window. A single `TunnelNetwork.maintain()` goroutine services all active `tunnelConn` queues, pacing and retry heaps, delayed ACK timers, and telemetry observers.

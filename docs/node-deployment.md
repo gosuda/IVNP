@@ -1,35 +1,28 @@
 # IVNP Node Deployment Guide
 
-This guide covers production deployment of IVNP relay, floodfill, and reseed nodes on Linux servers. Running an always-on router is a substantial contribution to the project: each reachable node widens Kademlia NetDB coverage, increases tunnel path diversity, adds SSU2 NAT traversal capacity, and reduces reliance on a small set of bootstrap anchors.
+Production setup for IVNP relay, floodfill, and reseed nodes on Linux. Every reachable relay widens Kademlia NetDB coverage, adds tunnel hop diversity and SSU2 NAT traversal capacity, and reduces dependence on a few bootstrap servers.
 
-Two production topologies are documented below:
+Two topologies are covered below:
 
-1. **Dual-Homed (`i2p` + `ivnp_net`) [Recommended]**: Serves both public I2P (`netId = 2`) and the official IVNP dedicated overlay (`netId = 105`) from a single server.
-2. **Dedicated `ivnp_net` Only (`netId = 105`)**: Lightweight single-network floodfill and transit node sized for constrained hosts (256 to 512 MiB RAM, 1 vCPU).
+- Dual-homed (`i2p` + `ivnp_net`, recommended): serves both public I2P (`netId = 2`) and `ivnp_net` (`netId = 105`) from one host.
+- Dedicated `ivnp_net` only (`netId = 105`): lightweight single-network floodfill and transit node for small 384-512 MiB VPS hosts (works on 256 MiB if you lower the transit caps).
 
-All examples use RFC 5737 documentation IP addresses (`203.0.113.10`, `198.51.100.20`) and generic hostnames (`example.org`, `example.com`). Replace these placeholders with your server's public addresses, hostnames, and generated secrets.
+Examples use RFC 5737 documentation IPs (`203.0.113.10`, `198.51.100.20`) and `example.org` / `example.com`. Replace them with your host IPs, hostnames, and generated secrets.
 
----
+## Topology sizing
 
-## Topology Comparison & Resource Sizing
+| Topology | Networks | Transports | Host budget | Typical live RAM | Runtime |
+| --- | --- | --- | --- | --- | --- |
+| Dual-homed (`i2p` + `ivnp_net`, recommended) | 2 + 105 | NTCP2, SSU2 (`i2p`); VTLS, VQUIC, NTCP2, SSU2 (`ivnp_net`) | >= 1 GiB RAM, 1-2 vCPU | ~120-180 MiB (`ivnp-reseed`) or ~140-220 MiB (two `ivnpd` units) | Prebuilt `ivnpd`, `ghcr.io/gosuda/ivnpd`, or `ghcr.io/gosuda/ivnp-reseed` |
+| Dedicated `ivnp_net` only | 105 | VTLS, VQUIC, NTCP2, SSU2 (one shared port) | >= 384 MiB RAM, 1 vCPU | ~10-30 MiB low load (capped at 180-220 MiB) | Prebuilt static `ivnpd` or `ghcr.io/gosuda/ivnpd` |
 
-Choose the topology that fits your host memory budget and operational goals:
+Both configs below turn on public-I2P-grade Sybil and eclipse limits (`bucket_subnet_quota = 2`, `ip_restriction = 2`, `router_info_floodfill_k = 5`, `lease_set_floodfill_k = 4`, `peer_address_policy = public`), cap transit at 100 Mbps (`max_transit_bandwidth_bytes_per_second = 12500000`) and 4096 participating tunnels (`max_transit_tunnels = 4096`), and enable 10-minute graceful transit drain on shutdown (`graceful_shutdown_timeout = 10m`). Lower the transit caps if your host is tight on RAM or NIC bandwidth.
 
-| Topology | Networks Served | Transports | Recommended Host Budget | Typical Live RAM | Binary / Runtime |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| **Dual-Homed (`i2p` + `ivnp_net`)** *(Recommended)* | `netId = 2` + `netId = 105` | `NTCP2`, `SSU2` (`i2p`); `VTLS`, `VQUIC`, `NTCP2`, `SSU2` (`ivnp_net`) | >= 1 GiB RAM, 1 to 2 vCPU | ~120 to 180 MiB (`ivnp-reseed`) or ~140 to 220 MiB (two `ivnpd` units) | Prebuilt `ivnpd`, `ghcr.io/gosuda/ivnpd`, or `ghcr.io/gosuda/ivnp-reseed` |
-| **Dedicated `ivnp_net` Only** | `netId = 105` | `VTLS`, `VQUIC`, `NTCP2`, `SSU2` (single shared port) | >= 384 MiB RAM, 1 vCPU | ~10 to 30 MiB (low load), capped at 180 to 220 MiB | Prebuilt static `ivnpd` binary or `ghcr.io/gosuda/ivnpd` |
+## Installing and verifying prebuilt releases (SLSA v1.0 L2)
 
-> [!NOTE]
-> Both topologies enable public-I2P-aligned Sybil and eclipse protections (`bucket_subnet_quota = 2`, `ip_restriction = 2`, `router_info_floodfill_k = 5`, `lease_set_floodfill_k = 4`), restrict outbound peer dials to global unicast space (`peer_address_policy = public`), default to `100 Mbps` (`max_transit_bandwidth_bytes_per_second = 12500000`) and `4096` participating transit tunnels (`max_transit_tunnels = 4096`), and enable 10-minute graceful transit tunnel draining on shutdown (`graceful_shutdown_timeout = 10m`). Operators on heavily constrained 256 to 512 MiB hosts can lower these transit caps to match their NIC and memory budget.
+GitHub Releases ship reproducible static `ivnpd` archives and multi-arch Distroless images (`ghcr.io/gosuda/ivnpd`, `ghcr.io/gosuda/ivnp-reseed`) with Sigstore SLSA v1.0 Level 2 attestations.
 
----
-
-## Prebuilt Binaries & GHCR Images (SLSA v1.0 Level 2 Verified)
-
-Every GitHub Release publishes reproducible static `ivnpd` archives (`linux/amd64`, `linux/arm64`, and other platforms) alongside multi-architecture Distroless container images on GitHub Container Registry (`ghcr.io/gosuda/ivnpd` and `ghcr.io/gosuda/ivnp-reseed`), all backed by Sigstore SLSA v1.0 Build Level 2 attestations.
-
-### Static Binary Installation
+### Static binary
 
 ```sh
 VERSION="v0.19.0"
@@ -41,10 +34,8 @@ curl -fsSLO "${BASE}/${ARCHIVE}"
 curl -fsSLO "${BASE}/SHA256SUMS"
 curl -fsSLO "${BASE}/ivnpd-${VERSION}.sigstore.json"
 
-# 1. Verify SHA-256 digest
 grep " ${ARCHIVE}\$" SHA256SUMS | sha256sum -c -
 
-# 2. Verify SLSA v1.0 Build Level 2 provenance (requires GitHub CLI `gh`)
 gh attestation verify "${ARCHIVE}" \
   --bundle "ivnpd-${VERSION}.sigstore.json" \
   --repo gosuda/IVNP \
@@ -52,7 +43,6 @@ gh attestation verify "${ARCHIVE}" \
   --source-ref "refs/tags/${VERSION}" \
   --deny-self-hosted-runners
 
-# 3. Install binary and create dedicated service user
 tar -xzf "${ARCHIVE}"
 install -m 0755 "ivnpd-${VERSION}-${ARCH}/ivnpd" /usr/local/bin/ivnpd
 /usr/local/bin/ivnpd -version
@@ -61,9 +51,7 @@ useradd --system --no-create-home --home-dir /var/lib/ivnp --shell /usr/sbin/nol
 install -d -o ivnp -g ivnp -m 0750 /etc/ivnp /var/lib/ivnp /var/lib/ivnp/tmp
 ```
 
-### Container Image Verification (GHCR)
-
-Verify the OCI provenance of `ghcr.io/gosuda/ivnpd` or `ghcr.io/gosuda/ivnp-reseed` directly against GitHub Attestations before pulling:
+### Container image verification
 
 ```sh
 VERSION="v0.19.0"
@@ -74,9 +62,9 @@ gh attestation verify "oci://ghcr.io/gosuda/ivnp-reseed:${VERSION}" \
   --deny-self-hosted-runners
 ```
 
-### One-Command Docker Node (`scripts/ivnpd-docker.py`)
+### One-command Docker node (`scripts/ivnpd-docker.py`)
 
-`scripts/ivnpd-docker.py` installs the [Option 2](#option-2-dedicated-ivnp_net-only-deployment-netid--105) topology as a Docker container and keeps it current. It verifies the GHCR image attestation, writes a `0600` config, starts the container with the resource limits of the hardened systemd unit, and arms a delayed update timer. The script is one file that uses the Python 3.11+ standard library. It needs Docker, a logged-in `gh`, and systemd user services; run `sudo loginctl enable-linger "$USER"` once so the timer runs without a login session.
+`scripts/ivnpd-docker.py` installs the [dedicated `ivnp_net` only](#option-2-dedicated-ivnp_net-only-deployment-netid-105) topology as a Docker container and sets up a delayed user-systemd updater. It uses only the Python 3.11+ stdlib and needs Docker, a logged-in `gh`, and systemd user services (run `sudo loginctl enable-linger "$USER"` once so timers fire when logged out):
 
 ```sh
 python3 scripts/ivnpd-docker.py install
@@ -84,40 +72,33 @@ python3 scripts/ivnpd-docker.py check
 ```
 
 | Command | Effect |
-| :--- | :--- |
-| `install` | Verifies the release with `gh attestation verify`, pulls the image, writes `<dir>/data/ivnp.conf` if missing, validates it with `ivnpd -test-config`, starts the container, copies the script to `<dir>/bin`, and enables `ivnpd-updater.timer`. A rerun keeps the existing config and container. |
-| `update` | Run by the timer. Applies the newest stable release after the rollout delay below, with attestation, `-test-config` preflight, graceful drain, health wait, and rollback. `--dry-run` reports the decision; `--force` skips the delay and the failed-release guard. |
-| `check` | Prints PASS or FAIL for restart policy, boot enablement, lingering, timer state, `/healthz`, `network_id` 105, `/readyz` (`ready`, `floodfill_advertised`, `router_reachable`), log hygiene, and presence in the `netid=105` reseed archive and stats. Exits 1 on any failure. |
-| `uninstall` | Disables the timer, stops a running updater, drains and removes the containers, and keeps the data directory. |
+| --- | --- |
+| `install` | Verifies the release with `gh attestation verify`, pulls the image, writes `0600` `<dir>/data/ivnp.conf` if absent, runs `ivnpd -test-config`, starts the container, copies the script to `<dir>/bin`, and enables `ivnpd-updater.timer`. Safe to re-run. |
+| `update` | Invoked by the timer. Applies the latest stable release after the rollout delay with attestation, `-test-config` preflight, graceful drain, health check, and rollback. Supports `--dry-run` and `--force`. |
+| `check` | Prints PASS/FAIL for restart policy, boot enablement, lingering, timer state, `/healthz`, `network_id` 105, `/readyz`, log hygiene, and visibility in the `netid=105` reseed archive. Exits 1 on any failure. |
+| `uninstall` | Disables the timer, stops any active updater, drains and removes containers, and keeps `<dir>/data`. |
 
-| Option | Default | Meaning |
-| :--- | :--- | :--- |
-| `--dir` (all commands) | `~/.local/share/ivnpd` | Node home: `data/` (config, router identity), `updater/` (rollout salt, failed-release tag, swap marker), `bin/`. |
-| `--port` (`install`) | `14443` | Shared TCP and UDP port for all four transports. The container runs unprivileged without capabilities, so preflight rejects ports below `net.ipv4.ip_unprivileged_port_start` (1024 by default). Lower that sysctl to 443 first to use port 443. |
-| `--advertise-host` (`install`) | none | Public IPv4 to publish in `RouterInfo`. Set it only when the router answers neither NAT-PMP nor UPnP, and forward `--port` to the host yourself. |
-| `--tag` (`install`) | latest stable | Release to install, for example `v0.13.0`. |
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `--dir` (all) | `~/.local/share/ivnpd` | Node home (`data/`, `updater/`, `bin/`) |
+| `--port` (`install`) | `14443` | Shared TCP/UDP port. Container runs unprivileged with zero caps, so preflight rejects ports below `net.ipv4.ip_unprivileged_port_start` (1024 by default; lower that sysctl to 443 first to use 443). |
+| `--advertise-host` (`install`) | none | Public IPv4 to publish if your router supports neither NAT-PMP nor UPnP (forward `--port` manually). |
+| `--tag` (`install`) | latest stable | Specific release tag to install. |
 
-Design points:
+A few operational details on the Docker script:
 
-- The container uses `--network host` so that NAT-PMP and UPnP discovery reach the router. Without `advertise_host`, the node learns the public IPv4 from the gateway, maps the port, and republishes `RouterInfo` when the address changes.
-- The control API listens on `127.0.0.1:7650` with a generated bearer token, and metrics on `127.0.0.1:19090`. The image `HEALTHCHECK` is disabled because it probes port 9090 of the host under host networking; the updater polls `/healthz` on 19090 instead.
-- Update timing follows the [binary updater](#automated-updates--fleet-desynchronization): a release must be 4 hours old plus a per-release offset in `[0, 24h)` derived from a random local salt. The timer fires every 6 hours with up to 6 hours of random delay.
-- The updater writes `<dir>/updater/swap-in-progress` before it stops the running container. A run that finds the marker after a crash or reboot restores the previous container. If the replacement container is already running, that run waits for `/healthz` first: it keeps a healthy replacement, and rolls back to the previous container and records the release as failed when the check fails. A container that you stopped by hand, without a marker, stays stopped. After a host reboot during a swap, the node stays down until the next timer run (at most 6 hours between runs plus 6 hours of random delay).
-- Back up `<dir>/data/state/router.keys`, `<dir>/data/state/router.state`, and `<dir>/data/ivnp.conf`; they hold the RouterHash identity.
-- The script installs a user unit named `ivnpd-updater`, the same name as the binary updater's system unit. Do not run it on a host that already runs the binary updater: both timers would run, and the host would carry a binary node and a container node on `ivnp_net`.
-- The timer runs the copied script through the `python3` that is on `PATH` when you run `install`. Preflight rejects a `python3` older than 3.11, because the script needs `datetime.UTC` and ISO timestamps that end in `Z`.
+- It uses `--network host` so NAT-PMP and UPnP can reach your LAN gateway automatically. Control listens on `127.0.0.1:7650` (with a generated bearer token) and metrics on `127.0.0.1:19090` (the image's built-in `HEALTHCHECK` on 9090 is disabled because of host networking).
+- Rollout timing matches the [binary updater](#automated-updates-and-fleet-desynchronization): 4h soak plus a per-release random offset in `[0, 24h)`, checked every 6h with up to 6h random delay.
+- Before stopping the running container, it writes `<dir>/updater/swap-in-progress`. If the host crashes or reboots mid-swap, the next timer run restores the previous container unless the new one is already healthy on `/healthz`. Don't run this script on a host that already runs the system binary updater, since both use the `ivnpd-updater` unit name.
+- Back up `<dir>/data/state/router.keys`, `<dir>/data/state/router.state`, and `<dir>/data/ivnp.conf`.
 
----
+## Option 1 (recommended): Dual-homed deployment (`i2p` + `ivnp_net`)
 
-## Option 1 (Recommended): Dual-Homed Deployment (`i2p` + `ivnp_net`)
+Use Method A (two `ivnpd` systemd units) for full floodfill + transit on both networks, or Method B (`ghcr.io/gosuda/ivnp-reseed`) to share one TCP/UDP port across both networks and serve signed SU3 reseed bundles.
 
-A dual-homed node strengthens both public I2P (`netId = 2`) and `ivnp_net` (`netId = 105`) from one server while keeping NetDB tables, tunnel pools, and `RouterInfo` records strictly isolated between networks. Choose **Method A** (dual-instance `ivnpd`) to contribute full transit and floodfill routing on both networks, or **Method B** (`cmd/ivnp-reseed` container) to share a single TCP/UDP port across both networks and optionally serve signed SU3 reseed bundles.
+### Method A: Dual-instance `ivnpd`
 
-### Method A: Dual-Instance `ivnpd` (Full Transit + Floodfill on Both Overlays)
-
-Each `ivnpd` process manages one network context. Running two systemd template instances (`ivnpd@ivnp_net` and `ivnpd@i2p`) from the same static binary contributes full floodfill and bounded transit routing to both overlays with zero build toolchain on the host.
-
-1. Create isolated state directories:
+Create isolated state directories:
 
 ```sh
 install -d -o ivnp -g ivnp -m 0750 \
@@ -126,7 +107,7 @@ install -d -o ivnp -g ivnp -m 0750 \
   /var/lib/ivnp/i2p /var/lib/ivnp/i2p/tmp
 ```
 
-2. Write `/etc/ivnp/ivnp_net.conf` (`chown ivnp:ivnp`, `chmod 0600`):
+Write `/etc/ivnp/ivnp_net.conf` (`chown ivnp:ivnp`, `chmod 0600`):
 
 ```ini
 [paths]
@@ -244,7 +225,7 @@ level = info
 format = text
 ```
 
-3. Write `/etc/ivnp/i2p.conf` (`chown ivnp:ivnp`, `chmod 0600`) for public I2P (`netId = 2`, NTCP2 + SSU2 only, on a separate port such as `14443`):
+Write `/etc/ivnp/i2p.conf` (`chown ivnp:ivnp`, `chmod 0600`) for public I2P (`netId = 2`, NTCP2 + SSU2 only, separate port `14443`):
 
 ```ini
 [paths]
@@ -313,25 +294,21 @@ level = info
 format = text
 ```
 
-4. Validate both configuration files before starting the services:
+Validate both configs before starting systemd units:
 
 ```sh
 sudo -u ivnp /usr/local/bin/ivnpd -config /etc/ivnp/ivnp_net.conf -test-config
 sudo -u ivnp /usr/local/bin/ivnpd -config /etc/ivnp/i2p.conf -test-config
 ```
 
-### Method B: Single-Port Dual-Homed Floodfill and Reseed Container (`ghcr.io/gosuda/ivnp-reseed`)
+### Method B: Single-port dual-homed reseed container (`ghcr.io/gosuda/ivnp-reseed`)
 
-To run both `netId = 2` (floodfill crawler, `Transit = false`) and `netId = 105` (floodfill + bounded transit via `RESEED_DEDICATED_TRANSIT=true`) on **one shared TCP/UDP port** via `SharedPortMux` and serve signed SU3 reseed bundles, deploy the SLSA-verified Distroless image `ghcr.io/gosuda/ivnp-reseed`.
-
-1. Generate a deterministic SU3 signing seed phrase and an admin bearer token (store both in an encrypted password manager; `RESEED_SEED_PHRASE` is never written to disk):
+Runs `netId = 2` (floodfill crawler, transit off) and `netId = 105` (floodfill + bounded transit) on one shared TCP/UDP port while serving signed `.su3` bundles. Generate and back up both secrets first (`RESEED_SEED_PHRASE` is never written to disk):
 
 ```sh
 openssl rand -base64 32   # RESEED_SEED_PHRASE (>= 32 chars for argon2id-v2)
-openssl rand -hex 24      # RESEED_ADMIN_TOKEN (>= 16 bytes for non-loopback binds)
+openssl rand -hex 24      # RESEED_ADMIN_TOKEN
 ```
-
-2. Launch the container with explicit cgroup limits and a 660-second stop timeout matching the 10-minute graceful transit drain:
 
 ```sh
 docker run -d \
@@ -369,15 +346,13 @@ docker run -d \
   ghcr.io/gosuda/ivnp-reseed:v0.19.0
 ```
 
-Per-network transport controls are also available via `RESEED_NET_<ID>_DISABLE_TRANSPORTS` (for example `RESEED_NET_105_DISABLE_TRANSPORTS=ntcp2,ssu2`), `RESEED_NET_<ID>_VTLS_SNI`, `RESEED_NET_<ID>_VTLS_FALLBACK`, `RESEED_NET_<ID>_VQUIC_SNI`, and `RESEED_NET_<ID>_VQUIC_FALLBACK`. Public endpoints (`/`, `/stats`, `/health`, `/i2pseeds.su3?netid=2`) keep public `netId = 2` counts isolated from aggregate `dedicated_networks` telemetry and never expose dedicated peer IPs, router hashes, Veil SNIs, or ShortIDs. See [`cmd/ivnp-reseed/README.md`](../cmd/ivnp-reseed/README.md) for all flags and admin API routes.
+Per-network overrides (`RESEED_NET_<ID>_DISABLE_TRANSPORTS`, `RESEED_NET_<ID>_VTLS_SNI`, `RESEED_NET_<ID>_VTLS_FALLBACK`, `RESEED_NET_<ID>_VQUIC_SNI`, `RESEED_NET_<ID>_VQUIC_FALLBACK`) and admin endpoints are documented in [cmd/ivnp-reseed/README.md](../cmd/ivnp-reseed/README.md).
 
----
+## Option 2: Dedicated `ivnp_net` only deployment (`netId = 105`)
 
-## Option 2: Dedicated `ivnp_net` Only Deployment (`netId = 105`)
+For small 384-512 MiB VPS instances (or 256 MiB with lower transit limits), run a single `ivnpd` binary on `netId = 105`. Under light load resident memory stays around 10-30 MiB across all four transports on one port.
 
-For lightweight VPS instances (256 to 512 MiB RAM, 1 vCPU), run a single prebuilt `ivnpd` binary dedicated to `ivnp_net` (`netId = 105`). Under steady low-to-moderate load, resident cgroup memory sits near 10 to 30 MiB while serving all four transports (`VTLS`, `VQUIC`, `NTCP2`, `SSU2`) on one shared port.
-
-1. Write `/etc/ivnp/ivnp.conf` (`chown ivnp:ivnp`, `chmod 0600`):
+Write `/etc/ivnp/ivnp.conf` (`chown ivnp:ivnp`, `chmod 0600`):
 
 ```ini
 [paths]
@@ -495,30 +470,28 @@ level = info
 format = text
 ```
 
-2. Validate the configuration (`ivnpd` rejects config files writable by group or other):
+Validate it (`ivnpd` refuses group/world-writable config files):
 
 ```sh
 sudo -u ivnp /usr/local/bin/ivnpd -config /etc/ivnp/ivnp.conf -test-config
 ```
 
----
+## Sharing port 443 with a website or reseed HTTPS server
 
-## Port Selection, Co-Hosting on `:443`, and SNI Reverse Proxies
+Binding Veil (`VTLS`/`VQUIC`) relays to port 443 with `share_port = true` (using `net.ipv4.ip_unprivileged_port_start = 443` or `CAP_NET_BIND_SERVICE`) is strongly preferred because all catalog fallback origins run on 443. Non-443 ports still work across all four transports, with a one-time startup warning. When multiple Veil networks share a port on the same host, they auto-pin to the same SNI cohort and fallback origin.
 
-Port `443` with `SharedPorts` (`share_port = true` and `net.ipv4.ip_unprivileged_port_start = 443` or `CAP_NET_BIND_SERVICE`) is strongly recommended for production Veil (`VTLS`/`VQUIC`) relays because all catalog fallback origins serve HTTPS and HTTP/3 on `:443`. Non-443 ports (such as `14443`, `24443`, or `39898`) remain supported across all four transports (`VTLS`, `VQUIC`, `NTCP2`, `SSU2`) by updating `bind_port`, `advertise_port`, and firewall rules, and listening Veil transports emit a one-time `WARN` log when bound or advertised on a non-443 port. When multiple Veil networks share a port via `SharedPortMux`, `node` injects a shared `VeilNodeSeed` so every Veil context on that host auto-pins to the same SNI cohort and fallback origin.
+To co-host HTTPS (like your reseed site) alongside IVNP on `:443`:
 
-If you want to serve **both** your HTTPS reseed endpoint (or an existing website) **and** your IVNP router on port `443`, choose between two architectures:
-
-| Architecture | Front Door on `:443` | Tradeoffs |
-| :--- | :--- | :--- |
-| **Pattern A: Built-in `SharedPortMux` + Loopback `VTLS` Fallback** | `ivnp-reseed` or `ivnpd` directly on `[::]:443` (TCP + UDP) | Zero external L4 proxy required. Authenticated `NTCP2`, `SSU2`, `VQUIC`, and `VTLS` sessions dispatch to their respective networks, while unauthenticated HTTPS traffic (`https://reseed.example.org/...`) splices transparently to a local loopback TLS terminator (`127.0.0.1:8443`). Literal loopback fallback addresses (`127.0.0.1` / `[::1]`) automatically use `DefaultLocalFallbackPolicy` (4 MiB / 60s DoS bounds without the 96 KiB remote-probe cutoff) so ~1 MiB SU3 archives transfer cleanly. Tradeoff: the local HTTPS proxy sees `127.0.0.1` as the peer IP. |
-| **Pattern B: L4 SNI Reverse Proxy Front Door (HAProxy / nginx `stream`)** | HAProxy or nginx `stream` (`ssl_preread`) on `[::]:443` (TCP) | Best when port `443` already hosts web services or when you need real client IPs and HTTP/2 rate limiting on the reseed server. Route `SNI == reseed.example.org` to your HTTPS backend and `SNI == relay.example.com` (unterminated TCP pass-through) to `ivnpd` / `ivnp-reseed` in VTLS-only mode (`ntcp2` and `ssu2` disabled, `sni` forced, `auto_pin_sni = false`, `advertise_port = 443`). UDP `:443` remains free for `VQUIC` / `SSU2` if your web proxy does not bind HTTP/3. |
+| Pattern | Front door on `:443` | Trade-offs |
+| --- | --- | --- |
+| Pattern A: Built-in port sharing + loopback VTLS fallback | `ivnp-reseed` or `ivnpd` directly on `[::]:443` (TCP + UDP) | No external proxy needed. Unauthenticated HTTPS traffic splices to `127.0.0.1:8443` with relaxed loopback bounds (4 MiB / 60s, enough for ~1 MiB SU3 files). Local HTTPS proxy sees `127.0.0.1` as peer IP. |
+| Pattern B: L4 SNI proxy (HAProxy / nginx `stream`) | HAProxy or nginx `stream` (`ssl_preread`) on `[::]:443` | Keeps real client IPs and HTTP/2 rate limiting on your web/reseed backend; routes `SNI == relay.example.com` raw TCP straight to VTLS-only `ivnpd` (`ntcp2`/`ssu2` off, `auto_pin_sni = false`, `advertise_port = 443`). UDP 443 stays free for `VQUIC`/`SSU2` if your web proxy doesn't bind HTTP/3. |
 
 <details>
-<summary>Pattern A configuration: Co-hosting Reseed HTTPS + Dual-Homed Node directly on :443 via loopback fallback</summary>
+<summary>Pattern A: Co-hosting Reseed HTTPS + dual-homed node on :443 via loopback fallback</summary>
 
-1. Configure your local TLS-terminating reverse proxy (Caddy or nginx with ACME TLS certificates for `reseed.example.org`) to listen on `127.0.0.1:8443` and reverse-proxy HTTP to `127.0.0.1:8080`.
-2. Run `ivnp-reseed` on port `443` (host network or `-p 443:443/tcp -p 443:443/udp`) with loopback fallback enabled for `netId = 105`:
+1. Terminate TLS for `reseed.example.org` locally (Caddy or nginx) on `127.0.0.1:8443`, proxying HTTP to `127.0.0.1:8080`.
+2. Run `ivnp-reseed` on port 443 with loopback fallback for `netId = 105`:
 
 ```sh
 -e RESEED_ROUTER_PORT="443" \
@@ -527,7 +500,7 @@ If you want to serve **both** your HTTPS reseed endpoint (or an existing website
 -e RESEED_NET_105_VTLS_FALLBACK="127.0.0.1:8443"
 ```
 
-When using `ivnpd` instead of `ivnp-reseed`, set the same fallback fields under `[vtls]`:
+For `ivnpd`, set the equivalent fields under `[vtls]`:
 
 ```ini
 [vtls]
@@ -545,9 +518,9 @@ fallback = 127.0.0.1:8443
 </details>
 
 <details>
-<summary>Pattern B configuration: Behind an L4 SNI reverse proxy (VTLS-only, NTCP2/SSU2 disabled, forced SNI)</summary>
+<summary>Pattern B: Behind an L4 SNI proxy (VTLS-only, NTCP2/SSU2 disabled, forced SNI)</summary>
 
-1. Configure `ivnpd` (`/etc/ivnp/ivnp.conf`) to disable `NTCP2`, `SSU2`, and `VQUIC` (or keep `VQUIC` on UDP `443` if free), bind `VTLS` on loopback `127.0.0.1:10443`, advertise `443`, force an explicit SNI matching your proxy rule, and point `fallback` to your local HTTPS backend so active probes receive a genuine certificate:
+1. Configure `ivnpd` on loopback `127.0.0.1:10443`, advertising `443` with forced SNI and fallback pointed at your local HTTPS backend:
 
 ```ini
 [ntcp2]
@@ -572,7 +545,7 @@ max_sessions = 64
 idle_timeout = 5m
 ```
 
-For `cmd/ivnp-reseed`, the equivalent per-network environment variables for `netId = 105` are:
+Equivalent `ivnp-reseed` env vars for `netId = 105`:
 
 ```sh
 RESEED_NET_105_DISABLE_TRANSPORTS="ntcp2,ssu2,vquic"
@@ -586,8 +559,8 @@ RESEED_NET_105_VTLS_FALLBACK="127.0.0.1:8443"
 # /etc/nginx/nginx.conf (stream block)
 stream {
     map $ssl_preread_server_name $sni_upstream {
-        reseed.example.org  127.0.0.1:8443;   # Local HTTPS terminator -> ivnp-reseed :8080
-        relay.example.com   127.0.0.1:10443;  # Raw TCP pass-through -> ivnpd VTLS
+        reseed.example.org  127.0.0.1:8443;
+        relay.example.com   127.0.0.1:10443;
         default             127.0.0.1:8443;
     }
 
@@ -601,7 +574,7 @@ stream {
 ```
 
 ```haproxy
-# /etc/haproxy/haproxy.cfg (L4 TCP SNI pass-through; optional non-TLS NTCP2 fallback)
+# /etc/haproxy/haproxy.cfg
 frontend tcp_443
     bind *:443
     bind :::443 v6only
@@ -623,33 +596,29 @@ backend ivnp_vtls
 
 </details>
 
----
+## Linux isolation and systemd hardening
 
-## Linux Isolation & Host Hardening Configurations
-
-Because `ivnpd` is a static Go binary (`CGO_ENABLED=0`) with no dynamic libraries or child processes, it isolates cleanly using native Linux kernel primitives with near-zero RAM overhead (scoring `1.0 OK` on `systemd-analyze security`). Expand each section below to apply the isolation layers.
+Because `ivnpd` is a static `CGO_ENABLED=0` binary with no shared libraries or subprocesses, it confines cleanly under systemd (`1.0 OK` on `systemd-analyze security`), an empty `RootDirectory`, seccomp, eBPF `IPAddressDeny`, and AppArmor with almost zero extra RAM.
 
 <details>
-<summary>1. Kernel sysctl tuning and firewall rules (zero-capability port 443 bind + UDP buffers)</summary>
+<summary>1. Kernel sysctl tuning and firewall rules</summary>
 
-Create `/etc/sysctl.d/99-ivnp.conf` to permit unprivileged binding on port `443` (eliminating `CAP_NET_BIND_SERVICE`), cap `nf_conntrack` memory on small VPS hosts, and size socket buffers for UDP (`SSU2` / `VQUIC`):
+Create `/etc/sysctl.d/99-ivnp.conf` so `ivnp` can bind 443 without `CAP_NET_BIND_SERVICE` and UDP buffers are sized for SSU2/VQUIC:
 
 ```ini
 # /etc/sysctl.d/99-ivnp.conf
 net.ipv4.ip_unprivileged_port_start = 443
 net.core.rmem_max = 1048576
 net.core.wmem_max = 1048576
-# On >= 1 GiB hosts, raise rmem_max/wmem_max to 4194304.
-# On small <= 512 MiB hosts, bound conntrack table size:
+# Raise rmem_max/wmem_max to 4194304 on >= 1 GiB hosts.
+# Bound conntrack table on <= 512 MiB hosts:
 net.netfilter.nf_conntrack_max = 16384
 ```
-
-Apply sysctl settings and open only your chosen transport ports:
 
 ```sh
 sysctl --system
 
-# UFW example (adjust ports if not using 443 / 14443)
+# UFW (adjust ports if not using 443 / 14443)
 ufw allow 443/tcp
 ufw allow 443/udp
 ufw allow 14443/tcp
@@ -657,18 +626,18 @@ ufw allow 14443/udp
 ```
 
 ```nft
-# nftables inet filter input chain rules
+# nftables inet filter input chain
 tcp dport 443 accept
 udp dport 443 accept
-# Add 14443/tcp and 14443/udp when running dual-instance i2p alongside ivnp_net
+# Add 14443/tcp and 14443/udp for dual-instance i2p
 ```
 
 </details>
 
 <details>
-<summary>2. Minimal empty RootDirectory layout and enforcing AppArmor 4.0 profile</summary>
+<summary>2. Empty RootDirectory layout and enforcing AppArmor 4.0 profile</summary>
 
-Prepare an empty chroot tree containing only mount-point stubs so `ivnpd` cannot see host binaries, shells, or `/etc/passwd`:
+Create an empty chroot tree with mount-point stubs so `ivnpd` sees no host shells, binaries, or `/etc/passwd`:
 
 ```sh
 mkdir -p \
@@ -695,15 +664,12 @@ abi <abi/4.0>,
 include <tunables/global>
 
 profile ivnpd flags=(attach_disconnected) {
-  # Binary mapping only; deny all child exec transitions
   /usr/local/bin/ivnpd mr,
   deny /** x,
 
-  # Standard pseudo-devices inside PrivateDevices
   /dev/null rw,
   /dev/urandom r,
 
-  # Read-only config, CA bundle, and DNS resolver
   /etc/ivnp/ r,
   /etc/ivnp/*.conf r,
   /etc/ssl/certs/ r,
@@ -711,38 +677,30 @@ profile ivnpd flags=(attach_disconnected) {
   /etc/resolv.conf r,
   /etc/hosts r,
 
-  # Writable persistent router state
   /var/lib/ivnp/ r,
   /var/lib/ivnp/** rwk,
 
-  # Minimal Go runtime /proc and /sys reads
   /proc/@{pid}/** r,
   /proc/sys/net/** r,
   /sys/kernel/mm/transparent_hugepage/hpage_pmd_size r,
   /sys/fs/cgroup/** r,
 
-  # Go internal signals (SIGURG preemption) and systemd shutdown signals
   signal (send, receive) peer=ivnpd,
   signal (receive) set=(term, int, hup, kill, cont) peer=unconfined,
 
-  # Allow writing stdout/stderr logs to inherited systemd-journald stream fd only
   unix (send) type=stream peer=(label=unconfined),
 
-  # IPv4 and IPv6 TCP/UDP sockets only (no raw/packet/new unix)
   network inet stream,
   network inet dgram,
   network inet6 stream,
   network inet6 dgram,
 
-  # Deny ptrace, mount, and all Linux capabilities
   deny ptrace,
   deny mount,
   deny umount,
   deny capability,
 }
 ```
-
-Load and verify the profile:
 
 ```sh
 apparmor_parser -r /etc/apparmor.d/ivnpd
@@ -752,9 +710,9 @@ aa-status | grep ivnpd
 </details>
 
 <details>
-<summary>3. Hardened systemd unit (single-network ivnpd.service and dual-instance ivnpd@.service)</summary>
+<summary>3. Hardened systemd unit (ivnpd.service and dual-instance ivnpd@.service)</summary>
 
-Single-network `/etc/systemd/system/ivnpd.service` (note `TimeoutStopSec=660s` so the 10-minute graceful transit drain finishes cleanly before systemd escalates to `SIGKILL`):
+Single-network `/etc/systemd/system/ivnpd.service` (`TimeoutStopSec=660s` gives the 10-minute graceful transit drain time to finish before `SIGKILL`):
 
 ```ini
 [Unit]
@@ -774,7 +732,6 @@ Restart=on-failure
 RestartSec=5s
 TimeoutStopSec=660s
 
-# cgroup v2 resource limits
 MemoryAccounting=yes
 MemoryHigh=180M
 MemoryMax=220M
@@ -785,7 +742,6 @@ TasksMax=256
 LimitNOFILE=4096
 OOMPolicy=kill
 
-# Zero capabilities, user namespace, and minimal empty RootDirectory
 AmbientCapabilities=
 CapabilityBoundingSet=
 PrivateUsers=yes
@@ -818,23 +774,20 @@ LockPersonality=yes
 MemoryDenyWriteExecute=yes
 UMask=0077
 
-# Kernel eBPF SSRF egress/ingress filter (blocks RFC1918, CGNAT, link-local, ULA)
-# Ensure /etc/resolv.conf uses public DNS resolvers when enabling IPAddressDeny.
+# Ensure /etc/resolv.conf uses public resolvers when enabling IPAddressDeny.
 IPAddressDeny=10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 169.254.0.0/16 fc00::/7 fe80::/10
 IPAddressAllow=localhost
 
-# Strict Go runtime seccomp allowlist
 SystemCallArchitectures=native
 SystemCallFilter=@basic-io @io-event @network-io @signal @sync tgkill flock futex futex_waitv clone clone3 rseq execve exit exit_group restart_syscall getpid gettid getuid geteuid getgid getegid sched_yield sched_getaffinity nanosleep clock_nanosleep clock_gettime gettimeofday mmap munmap mprotect madvise brk arch_prctl prctl set_tid_address set_robust_list getrlimit prlimit64 getrandom openat fstat newfstatat statx statfs fstatfs getdents64 fcntl ioctl ftruncate renameat renameat2 unlinkat mkdirat fchmod fchmodat readlinkat getcwd pipe2 uname sysinfo umask faccessat faccessat2 dup dup2 dup3
 
-# Enforcing AppArmor MAC profile
 AppArmorProfile=ivnpd
 
 [Install]
 WantedBy=multi-user.target
 ```
 
-For **Option 1 Method A (dual-instance `ivnpd@ivnp_net` + `ivnpd@i2p`)**, save the same unit as `/etc/systemd/system/ivnpd@.service`, change `ExecStart` to `-config /etc/ivnp/%i.conf`, increase `MemoryHigh`/`MemoryMax` and `GOMEMLIMIT` for the public I2P instance, and enable both instances:
+For dual-instance `ivnpd@ivnp_net` + `ivnpd@i2p`, save the unit as `/etc/systemd/system/ivnpd@.service`, change `Description` to `IVNP Router (%i)` and `ExecStart` to `-config /etc/ivnp/%i.conf`, and add a drop-in override `/etc/systemd/system/ivnpd@i2p.service.d/override.conf` raising `MemoryHigh`, `MemoryMax`, and `GOMEMLIMIT` for the public I2P instance:
 
 ```sh
 systemctl daemon-reload
@@ -843,25 +796,18 @@ systemctl enable --now ivnpd@ivnp_net.service ivnpd@i2p.service
 
 </details>
 
----
+## Automated updates and fleet desynchronization
 
-## Automated Updates & Fleet Desynchronization
+If every node upgrades on a fixed cron hour or right when a tag drops, synchronized restarts kill participating tunnels and thin NetDB floodfill quorum all at once. Instead, the updater below scatters upgrades across a 24-hour window using a per-release hash of a local random salt (`/var/cache/ivnp/rollout.salt`, mode `0600`, never touching `/etc/machine-id` or `RouterHash`). Note that the unattended binary updater verifies `SHA256SUMS` from GitHub Releases without requiring a logged-in `gh` CLI; use `scripts/ivnpd-docker.py` or add `gh attestation verify` if you want automated SLSA provenance checks on every unattended upgrade.
 
-If every node checks for updates at a shared wall-clock hour (for example `04:00 UTC`) or upgrades immediately when a tag is published, new releases trigger synchronized restarts across the overlay. That simultaneous churn drops participating transit tunnels and momentarily thins NetDB floodfill quorum.
-
-To preserve overall network availability and soften restart impact without a central coordinator, the updater uses **per-release deterministic hash rollout** paired with a native randomized daily/periodic systemd timer and `graceful_shutdown_timeout = 10m`:
-
-- **No host-ID fingerprinting**: On first run, the updater generates an independent 32-byte random salt (`/var/cache/ivnp/rollout.salt`, mode `0600`) rather than reading `/etc/machine-id` or the router's `RouterHash`.
-- **Fresh permutation on every release**: For each stable tag, the updater computes `rollout_offset = SHA-256(rollout_salt || ":" || tag)[:8] mod 86400` (`0` to `24h`) and requires `release_age >= 14400s (4h soak) + rollout_offset` before upgrading.
-- **Natural canary ramp and zero phase-locking**: Two nodes that happen to upgrade near the same minute on `v0.9.0` receive independent offsets on `v0.9.1`, adjacent Kademlia XOR floodfills scatter across the full 24-hour rollout window, and early adopters act as an automatic canary before the rest of the fleet upgrades.
-- **Graceful transit drain on restart**: When `systemctl restart` sends `SIGTERM`, `ivnpd` rejects new participating builds politely (`code 30`) while letting active participating tunnels expire naturally (up to 10 minutes, exiting immediately once active participating tunnels reach `0`).
-
-Expand the section below for the self-contained Python 3 updater script and systemd timer.
+- For each stable release tag, `rollout_offset = SHA-256(salt || ":" || tag)[:8] mod 86400`, and upgrades wait until `release_age >= 14400s (4h soak) + rollout_offset`.
+- Every release generates a fresh ordering, so adjacent Kademlia floodfills don't phase-lock and early nodes act as a canary.
+- On `systemctl restart`, `ivnpd` rejects new transit builds politely (code 30) while letting existing participating tunnels drain cleanly (up to 10 minutes, exiting early once active count hits 0).
 
 <details>
-<summary>Automated updater script (/usr/local/sbin/ivnpd-updater) and randomized systemd timer</summary>
+<summary>Updater script (/usr/local/sbin/ivnpd-updater) and systemd timer</summary>
 
-1. Create `/usr/local/sbin/ivnpd-updater` (`chmod 0755`):
+1. Save `/usr/local/sbin/ivnpd-updater` (`chmod 0755`):
 
 ```python
 #!/usr/bin/env python3
@@ -912,7 +858,8 @@ def http_get(url: str, timeout: int = 30) -> bytes:
 
 def load_or_create_salt() -> str:
     if os.path.exists(SALT_FILE):
-        salt = open(SALT_FILE, encoding="utf-8").read().strip()
+        with open(SALT_FILE, encoding="utf-8") as f:
+            salt = f.read().strip()
         if len(salt) >= 32:
             return salt
     salt = secrets.token_hex(32)
@@ -985,7 +932,6 @@ def wait_healthy(timeout_s: int) -> bool:
 
 
 def restart_services() -> None:
-    # systemctl restart waits for graceful_shutdown_timeout (TimeoutStopSec=660s).
     subprocess.run(["systemctl", "restart", *SERVICES], check=True)
 
 
@@ -1010,7 +956,9 @@ def main() -> int:
         log("already running latest stable release")
         return 0
     if not args.force and os.path.exists(FAILED_TAG_FILE):
-        if open(FAILED_TAG_FILE, encoding="utf-8").read().strip() == tag:
+        with open(FAILED_TAG_FILE, encoding="utf-8") as f:
+            failed_tag = f.read().strip()
+        if failed_tag == tag:
             log(f"skipping previously failed release {tag}")
             return 0
     if not args.force and age_s < required_age:
@@ -1026,8 +974,6 @@ def main() -> int:
 
     expected_sha = parse_checksum(http_get(assets["SHA256SUMS"]).decode("utf-8"), archive_name)
     stage_dir = tempfile.mkdtemp(prefix="ivnpd-stage-", dir=CACHE_DIR)
-    # Allow RUN_USER to traverse the temporary staging directory during -test-config
-    # preflight; stage_dir holds only the public release archive and binary.
     os.chmod(stage_dir, 0o755)
     try:
         archive_path = os.path.join(stage_dir, archive_name)
@@ -1116,7 +1062,7 @@ if __name__ == "__main__":
         sys.exit(1)
 ```
 
-2. Install the systemd service and randomized timer (re-randomized daily across `[0, 24h)` or every 6 hours with `RandomizedDelaySec`; the per-release salt hash enforces the exact 24-hour rollout window independently of poll cadence):
+2. Install the systemd service and timer (switch `OnCalendar` to `daily` with `RandomizedDelaySec=24h` if you want strictly one GitHub API poll per day):
 
 ```sh
 chmod 0755 /usr/local/sbin/ivnpd-updater
@@ -1159,63 +1105,38 @@ systemctl enable --now ivnpd-updater.timer
 /usr/local/sbin/ivnpd-updater --dry-run
 ```
 
-If you prefer strictly one GitHub API request per day per host, replace `OnCalendar=*-*-* 00/6:00:00 UTC` / `RandomizedDelaySec=6h` with `OnCalendar=daily` and `RandomizedDelaySec=24h`.
-
 </details>
 
----
+## Becoming a default reseed server
 
-## Becoming a Default Reseed Server
+If you run a stable public `ivnp-reseed` server and want it added to IVNP's default bootstrap list, open a PR once these five things are in place:
 
-Operating a reliable public `ivnp-reseed` node strengthens IVNP's bootstrap decentralization by eliminating single-operator trust and availability bottlenecks. If you plan to run a stable, long-lived reseed server and want it included in IVNP's default bootstrap set, open a pull request on GitHub with the following checklist:
+1. Run `ivnp-reseed` with `RESEED_SEED_KDF=argon2id-v2`, a unique `-signer-id` (e.g. `reseed@example.org`), and a random `RESEED_SEED_PHRASE` (>= 32 chars) backed up offline.
+2. Serve `/i2pseeds.su3?netid=105` (and `?netid=2` if dual-homed), `/reseed-rsa.crt`, and `/health` over valid public HTTPS.
+3. Save `GET /reseed-rsa.crt` under [controlplane/internal/reseed/certs/](../controlplane/internal/reseed/certs/) as `<signer_id_with_at_replaced_by_at_>.crt` (e.g. `reseed_at_example.org.crt`).
+4. Add `https://<your-host>/i2pseeds.su3?netid=105` to `defaultIVNPReseedURLs` in [networks.go](../networks.go) (and `?netid=2` to `defaultReseedEndpoints` in [state/internal/configuration/operating.go](../state/internal/configuration/operating.go) if dual-homed).
+5. Run `go test -race ./controlplane/internal/reseed/...` to make sure the certificate parses and passes SU3 RSA-4096 validation.
 
-1. **Deterministic signing key**: Run `ivnp-reseed` with `RESEED_SEED_KDF=argon2id-v2`, a unique `-signer-id` (for example `reseed@example.org`), and a randomly generated `RESEED_SEED_PHRASE` (`>= 32` characters) stored in encrypted offline backup.
-2. **Public HTTPS availability**: Serve `/i2pseeds.su3?netid=105` (and `/i2pseeds.su3?netid=2` if dual-homed), `/reseed-rsa.crt`, and `/health` over HTTPS with a valid public TLS certificate and steady uptime.
-3. **Add your X.509 certificate**: Export `GET /reseed-rsa.crt` and commit it under [`controlplane/internal/reseed/certs/`](../controlplane/internal/reseed/certs/) using the filename `<signer_id_with_at_replaced_by_at_>.crt` (for example `reseed_at_example.org.crt`).
-4. **Register your HTTPS endpoint**:
-   - For `ivnp_net` (`netId = 105`), append `https://<your-host>/i2pseeds.su3?netid=105` to `defaultIVNPReseedURLs` in [`networks.go`](../networks.go).
-   - For public I2P (`netId = 2`), append `https://<your-host>/i2pseeds.su3?netid=2` to `defaultReseedEndpoints` in [`state/internal/configuration/operating.go`](../state/internal/configuration/operating.go).
-5. **Verify before opening the PR**: Run `go test -race ./controlplane/internal/reseed/...` to verify that the embedded certificate parses cleanly and meets SU3 RSA-4096 validation rules.
+## Health checks and key backups
 
----
-
-## Verification & Operational Hygiene
-
-### Verify Node Health, Drain, and Isolation
-
-After starting `ivnpd`, verify liveness, readiness, and kernel confinement:
+After starting `ivnpd`, check liveness, readiness, drain, and kernel confinement:
 
 ```sh
-# 1. Local liveness probe (metrics listener)
 curl -fsS http://127.0.0.1:9090/healthz
 
-# 2. Readiness, RouterHash, and active tunnel counts (control listener)
 TOKEN="$(awk -F= '/^bearer_token/{gsub(/[[:space:]]/,"",$2); print $2}' /etc/ivnp/ivnp.conf)"
 curl -fsS -H "Authorization: Bearer ${TOKEN}" http://127.0.0.1:7650/readyz
 
-# 3. Optional: initiate graceful transit drain via Control API before manual maintenance
+# Optional manual transit drain before maintenance:
 curl -fsS -X POST -H "Authorization: Bearer ${TOKEN}" http://127.0.0.1:7650/drain
 
-# 4. Verify 0 capabilities, AppArmor enforce mode, and zero denials
 PID="$(systemctl show -p MainPID --value ivnpd.service)"
 cat "/proc/${PID}/attr/current"
 grep -E '^(CapEff|CapBnd|NoNewPrivs|Seccomp):' "/proc/${PID}/status"
 dmesg -T | grep "pid=${PID}" | grep -iE 'apparmor|seccomp|type=1326' || echo "No denials"
-
-# 5. Systemd exposure score
 systemd-analyze security ivnpd.service | tail -n 10
 ```
 
-Expected steady-state indicators:
-- `/healthz` returns `{"status":"ok"}`.
-- `/readyz` returns HTTP `200` with `"ready": true`, `"floodfill_advertised": true`, `"router_reachable": true`, and active exploratory tunnels. During graceful drain, `/readyz` returns HTTP `503` with `"draining": true` and the remaining `"participating_tunnels"` count.
-- `CapEff` and `CapBnd` are `0000000000000000`, `NoNewPrivs` is `1`, `Seccomp` is `2`, and `/proc/<PID>/attr/current` reports `ivnpd (enforce)`.
+Healthy steady state: `/healthz` returns `{"status":"ok"}`, `/readyz` returns HTTP 200 with `"ready": true`, `"floodfill_advertised": true`, and `"router_reachable": true` (or HTTP 503 with `"draining": true` and remaining `"participating_tunnels"` during drain), `CapEff`/`CapBnd` are zero, `NoNewPrivs` is `1`, `Seccomp` is `2`, and `/proc/<PID>/attr/current` shows `ivnpd (enforce)`.
 
-### Backing Up Router Identity
-
-IVNP stores router identity and static transport keys inside an encrypted bundle. Restoring a node with the same RouterHash requires **both** files from `<data_dir>/state/`:
-
-- `router.keys`: 32-byte symmetric encryption key.
-- `router.state`: Encrypted router identity, static NTCP2/SSU2/VTLS/VQUIC keys, and local state.
-
-Back up both files to encrypted offline storage with `0600` permissions whenever you commission a long-lived floodfill node. For `cmd/ivnp-reseed`, also back up `RESEED_SEED_PHRASE` separately; losing it rotates the RSA-4096 SU3 signing key on restart and causes clients pinning your previous certificate to reject new bundles.
+To restore a node with the same RouterHash, back up **both** `<data_dir>/state/router.keys` (32-byte encryption key) and `<data_dir>/state/router.state` (encrypted identity and transport static keys) offline at `0600`. For `ivnp-reseed`, also back up `RESEED_SEED_PHRASE` separately so restarts don't rotate the RSA-4096 signing key.

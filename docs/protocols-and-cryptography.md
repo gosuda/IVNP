@@ -1,210 +1,135 @@
-# Protocols, Wire Formats & Cryptography
+# Protocols, Wire Formats, and Cryptography
 
-This document specifies the cryptographic primitives in Layer L1 (`cryptography`) and the binary wire structures in Layer L2 (`foundation`). All parsers operate on caller-owned buffers via `internal/wire.Cursor` without heap allocation, and all stateful cryptographic objects implement `cryptography.Sensitive` for deterministic memory wiping.
+Layer L1 (`cryptography`) provides stateless primitives and explicit secret wiping (`cryptography.Sensitive`). Layer L2 (`foundation`) parses I2P identities, certificates, NetDB records, and I2NP headers over caller-owned slices via `internal/wire.Cursor` with zero heap allocations.
 
----
+## Cryptographic primitives (`cryptography`)
 
-## 1. Cryptographic Primitives (`cryptography`, L1)
+### Curve25519 and Elligator2
 
-### 1.1 Constant-Time $\mathbb{F}_{2^{255}-19}$ Field Arithmetic & Elligator2
+NTCP2, SSU2, and `ECIES-X25519-AEAD-Ratchet` encode ephemeral X25519 public keys with Elligator2. Without it, a passive observer can test whether the first 32 bytes of a handshake decode to a point on Curve25519 and distinguish I2P traffic from random bytes.
 
-I2P's modern handshake protocols (NTCP2, SSU2, and `ECIES-X25519-AEAD-Ratchet`) obfuscate ephemeral X25519 public keys on the wire so passive middleboxes cannot distinguish handshake packets from uniform random bytes by testing whether a 32-byte prefix lies on Curve25519.
+`cryptography/field25519.go` implements constant-time arithmetic modulo `2^255 - 19` with five unsaturated 51-bit limbs using `math/bits.Mul64`, folding carries via `2^255 == 19 (mod p)`. Inversion (255 squarings) and `pow22523` (250 squarings) use standard Curve25519 addition chains with 11 multiplications, and scalar multiplication runs on stack-allocated RFC 7748 Montgomery ladders.
 
-`cryptography/field25519.go` implements constant-time arithmetic over $p = 2^{255}-19$ using five unsaturated 51-bit little-endian radix-$2^{51}$ limbs (`type field25519 struct { l0, l1, l2, l3, l4 uint64 }`) with register-scalar `math/bits.Mul64` multiplication (`feMul`/`mul`), symmetrical squaring (`feSquare`/`square`, `feSquareN`/`squareN`), scalar multiplication by $a_{24} = 121665$ (`feMulA24`/`mulA24`), radix-$2^{51}$ carry propagation (`carryPropagate`, `canonical`) folding $2^{255} \equiv 19 \pmod p$ via `mul19`, 11-multiplication addition chains for `invert` and `pow22523`, and stack-allocated RFC 7748 Montgomery ladders (`x25519ScalarMult`, `x25519ScalarBaseMult`).
+`cryptography/elligator.go` implements Elligator2 for `y^2 = x^3 + 486662*x^2 + x`:
 
-`cryptography/elligator.go` implements Elligator2 for the Montgomery curve $y^2 = x^3 + 486662 x^2 + x$:
+- `EncodeElligator2(dst, public, random)` tests whether `-2*x*(x + A)` is a quadratic residue before pulling any bytes from `random`. Roughly half of X25519 keys aren't representable and return `(false, nil)` right away. For eligible keys, it reads 1 random byte. Bit 0 picks in constant time between the two representatives `r0` and `r1 = (2*r0)^(-1)` in `[0, (p-1)/2]`. Because bits 254 and 255 of a canonical representative are always zero, the top two bits of the final byte are masked with random bits so the 32-byte wire encoding is uniform.
+- `DecodeElligator2(dst, encoded)` clears those two padding bits, verifies `r <= (p-1)/2`, computes `d = 1 + 2*r^2`, `v = -A * d^(-1) mod p`, and `t = v^3 + A*v^2 + v`, and picks `x = v` when `t` is a nonzero square or `x = -v - A mod p` otherwise.
 
-1. **Encoding (`EncodeElligator2(dst, public []byte, random io.Reader) (bool, error)`)**:
-   - Given a canonical 32-byte X25519 public coordinate $x \in (0, p)$ with $x \ne -A$, a representative exists if and only if $-2 x (x + A)$ is a quadratic residue modulo $p$.
-   - `EncodeElligator2` evaluates `fieldSqrtRatio(x, 2 * (x + A))` ($r_0 = \sqrt{\frac{x}{-2(x+A)}} \bmod p$) **before** consuming any random bytes. Roughly half of generated X25519 public keys are ineligible and return `(false, nil)` immediately.
-   - For eligible points, it reads 1 random byte (`entropy`). Bit 0 selects in constant time between $r_0$ and $r_1 = \sqrt{\frac{-x - A}{2x}} = (2 r_0)^{-1}$, normalized into $[0, (p-1)/2]$.
-   - Because $(p-1)/2 = 2^{254} - 10$, bits 254 and 255 of the canonical representative are always zero. `EncodeElligator2` masks the top two bits of the 31st byte with random bits (`encoded[31] |= entropy & 0xc0`) so the 256-bit wire value is uniformly distributed.
-2. **Decoding (`DecodeElligator2(dst, encoded []byte) error`)**:
-   - Clears the two high padding bits (`representative[31] &= 0x3f`) and checks $r \le (p-1)/2$.
-   - Computes $d = 1 + 2r^2$, $v = -A \cdot d^{-1} \bmod p$, and $t = v^3 + A v^2 + v$.
-   - If $t$ is a nonzero square in $\mathbb{F}_p$, selects $x = v$; otherwise selects $x = -v - A \bmod p$, storing the 32-byte canonical X25519 public key into `dst`.
+### X25519, ChaCha20, and ML-KEM
 
-### 1.2 X25519 Scalar Isolation (`cryptography/x25519.go`)
+Go's stdlib `*ecdh.PrivateKey` allocates heap copies that callers can't wipe. `cryptography.X25519PrivateKey` instead holds a raw `[32]byte` scalar and precomputed `[32]byte` public key by value. `InitX25519PrivateKey` runs in caller-owned stack storage with zero allocations, `PublicKey` is a fixed copy, and `ECDH` rejects all-zero outputs from small-order peer points in constant time (`ErrLowOrderPoint`). Inputs with bit 255 set or coordinates in `[p, 2^255)` are reduced per RFC 7748. Calling `ReleaseSensitive()` zeroes both arrays and makes later calls return `ErrSensitiveReleased`.
 
-Standard library `*ecdh.PrivateKey` structs allocate unwiped copies of key material on the Go heap. `cryptography.X25519PrivateKey` stores only the raw `[32]byte` secret scalar (`scalar`) and the precomputed `[32]byte` public key (`public`) in value storage. `NewX25519PrivateKey`, `InitX25519PrivateKey` (caller-owned stack storage, `0 B/op, 0 allocs/op`), and `GenerateX25519PrivateKey` derive `public` once with `x25519ScalarBaseMult`, so `PublicKey(dst *[32]byte)` is a fixed-size copy (`0 B/op, 0 allocs/op`). `ECDH(dst *[32]byte, peer []byte)` copies the peer coordinate into a stack array, runs the clamped Montgomery ladder on stack-allocated unsaturated 5x51-bit `field25519` limbs (`0 B/op, 0 allocs/op`), and rejects the all-zero output produced by small-order peer points with `subtle.ConstantTimeCompare`, clearing `dst` and returning `ErrLowOrderPoint`. Peer encodings with bit 255 set or u-coordinates in `[p, 2^255)` are accepted and reduced as RFC 7748 requires. `TestX25519RFC7748Vectors` pins the RFC 7748 section 5.2 and 6.1 vectors, and `TestX25519MatchesStandardLibrary` cross-checks 2,000 random and non-canonical inputs against `crypto/ecdh`. `ReleaseSensitive()` zeroes both `scalar[:]` and `public[:]`; every later call returns `ErrSensitiveReleased`.
+`cryptography/chacha.go` provides stateful `ChaCha20Poly1305` (RFC 8439: 32-byte key, 12-byte nonce, 16-byte tag, writing into `dst[:0]` without allocating when capacity fits) plus stack-bound stateless helpers (`SealChaCha20Poly1305To`, `OpenChaCha20Poly1305To`) that derive the Poly1305 one-time key at counter 0, encrypt at counter 1, verify tags in constant time, and wipe stack state before returning. `XORChaCha20Stream` and `NewChaCha20Stream` run raw ChaCha20 starting at block counter 1 for `ShortTunnelBuild` slot layering, `EncryptedLeaseSet`, and SSU2 header masking.
 
-### 1.3 ChaCha20 & ChaCha20-Poly1305 (`cryptography/chacha.go`)
+Post-quantum hybrid LeaseSet2 encryption types (Proposal 169) wrap stdlib FIPS-203 `crypto/mlkem` in `cryptography/mlkem.go`:
 
-- **`ChaCha20Poly1305`**: Stateful AEAD wrapper around RFC 8439 ChaCha20-Poly1305 (`ChaChaKeySize = 32`, `ChaChaNonceSize = 12`, `ChaChaTagSize = 16`). `SealTo` and `OpenTo` write directly into `dst[:0]` without heap allocation when `cap(dst)` is sufficient.
-- **Stateless `SealChaCha20Poly1305To` / `OpenChaCha20Poly1305To`**: Executes RFC 8439 AEAD in zero heap allocations by initializing a stack-bound `chacha20.Cipher` at counter `0` to derive the 32-byte Poly1305 one-time key, advancing to counter `1` for payload encryption, verifying tags in constant time (`subtle.ConstantTimeCompare`), and wiping stack cipher, Poly1305 MAC, key, and tag buffers before returning.
-- **`XORChaCha20Stream(dst, src, key, nonce []byte)` & `NewChaCha20Stream(key, nonce []byte)`**: Unauthenticated ChaCha20 with the initial block counter set to `1` (used for `ShortTunnelBuild` slot transformation, `EncryptedLeaseSet` layers, and SSU2 header protection). `XORChaCha20Stream` keeps the cipher state on the stack (`0 allocs/op`) and clears it before returning.
+| `CryptoKeyType` | Constant | Encaps key | Ciphertext | Noise protocol |
+| --- | --- | --- | --- | --- |
+| 6 | `MLKEM768X25519` | 1184 B | 1088 B | `Noise_IKhfselg2_25519+MLKEM768_ChaChaPoly_SHA256` |
+| 7 | `MLKEM1024X25519` | 1568 B | 1568 B | `Noise_IKhfselg2_25519+MLKEM1024_ChaChaPoly_SHA256` |
 
-### 1.4 Post-Quantum ML-KEM Hybrids (`cryptography/mlkem.go`)
+`MLKEMPublicKey` caches the parsed encapsulation key to skip repeated modulus checks and NTT unpacking. `MLKEMPrivateKey` retains the 64-byte seed and cached decapsulation key until `ReleaseSensitive()` wipes both; `Decapsulate` clears intermediate shared secrets before returning.
 
-IVNP implements I2P's post-quantum hybrid LeaseSet2 encryption types using FIPS-203 `crypto/mlkem`:
+### Legacy ElGamal-2048 and GOST
 
-| `CryptoKeyType` | Constant | Encapsulation Key Size | Ciphertext Size | Noise Protocol Identifier |
-| :--- | :--- | :--- | :--- | :--- |
-| `6` | `MLKEM768X25519` | `1184` bytes | `1088` bytes | `Noise_IKhfselg2_25519+MLKEM768_ChaChaPoly_SHA256` |
-| `7` | `MLKEM1024X25519` | `1568` bytes | `1568` bytes | `Noise_IKhfselg2_25519+MLKEM1024_ChaChaPoly_SHA256` |
+`cryptography/elgamal.go` implements legacy I2P 2048-bit MODP Group 14 ElGamal (`g = 2`). A 222-byte plaintext is framed as `0xFF || SHA256(plaintext)[32] || plaintext[222]` into a 514-byte ciphertext (`0x00 || a[256] || 0x00 || b[256]`). Both encrypt and decrypt check prime-order-`q` subgroup membership (`2 <= y, a <= p-2`, `Jacobi(y, p) == 1`, constant-time `a^q == 1 mod p` for `q = (p-1)/2`) and wipe buffers on exit.
 
-`MLKEMPublicKey` caches the validated `*mlkem.EncapsulationKey768` or `*mlkem.EncapsulationKey1024` parsed in `NewMLKEMPublicKey` so `Encapsulate()` avoids redundant modulus checks and NTT unpacking. `MLKEMPrivateKey` retains the 64-byte FIPS-203 seed (`[mlkem.SeedSize]byte`) and caches the expanded decapsulation key created during `GenerateMLKEM`; `Decapsulate(ciphertext)` clears intermediate shared-secret slices before returning, and `ReleaseSensitive()` zeroes `seed[:]` and drops the cached decapsulation handle.
+`cryptography/streebog.go` and `cryptography/curve.go` implement GOST R 34.11-2012 (256/512-bit) and GOST R 34.10-2012 verification as standalone L1 primitives, but `foundation` deliberately refuses to call them. I2P reserves types 9 and 10, Java I2P doesn't verify them, and one `big.Int` verification takes milliseconds of CPU. `VerifySignature` rejects both types immediately with `ErrUnsupportedSignature` before doing any curve arithmetic.
 
-### 1.5 Legacy ElGamal-2048 & GOST R 34.10 / Streebog
+## Identities, certificates, and signatures (`foundation`)
 
-- **ElGamal-2048 (`cryptography/elgamal.go`)**: Uses the 2048-bit MODP Group 14 prime $p$ and generator $g = 2$. `EncryptElGamal` formats a 222-byte plaintext into a 255-byte block (`0xFF || SHA256(plaintext)[32] || plaintext[222]`) and outputs a 514-byte wire ciphertext (`0x00 || a[256] || 0x00 || b[256]`). Both `EncryptElGamal` and `DecryptElGamal` enforce prime-order-$q$ subgroup membership (`2 <= y, a <= p - 2`, `Jacobi(y, p) == 1`, and constant-time `a^q == 1 mod p` for $q = (p - 1)/2$) and wipe key and plaintext buffers before returning.
-- **GOST R 34.11-2012 Streebog & GOST R 34.10-2012 (`streebog.go`, `curve.go`)**: Implements 256-bit (`Sum256`) and 512-bit (`Sum512`) Streebog hashing and Weierstrass curve signature verification (`Verify256`, `Verify512`) as stateless L1 primitives. The foundation verifier does not dispatch to them: the I2P specification reserves signing types `9` and `10`, Java I2P cannot verify them, and one variable-time `big.Int` verification costs several milliseconds. `VerifySignature` therefore refuses both types with `ErrUnsupportedSignature` before any curve arithmetic, so a remote `RouterInfo`, `LeaseSet`, streaming `FROM` identity, or offline transient key that claims GOST is rejected at constant cost.
+### Signing and encryption key types
 
----
+| Code | Constant | Pubkey | Sig | Algorithm |
+| --- | --- | --- | --- | --- |
+| 0 | `SigningDSASHA1` | 128 B | 40 B | 1024-bit DSA / SHA-1 |
+| 1 | `SigningECDSASHA256P256` | 64 B | 64 B | ECDSA P-256 / SHA-256 |
+| 2 | `SigningECDSASHA384P384` | 96 B | 96 B | ECDSA P-384 / SHA-384 |
+| 3 | `SigningECDSASHA512P521` | 132 B | 132 B | ECDSA P-521 / SHA-512 |
+| 4 | `SigningRSASHA256_2048` | 256 B | 256 B | RSA-2048 (`E=65537`) PKCS#1 v1.5 / SHA-256 |
+| 5 | `SigningRSASHA384_3072` | 384 B | 384 B | RSA-3072 (`E=65537`) PKCS#1 v1.5 / SHA-384 |
+| 6 | `SigningRSASHA512_4096` | 512 B | 512 B | RSA-4096 (`E=65537`) PKCS#1 v1.5 / SHA-512 |
+| 7 | `SigningEdDSASHA512Ed25519` | 32 B | 64 B | Ed25519 (RFC 8032) |
+| 8 | `SigningEdDSASHA512Ed25519ph` | 32 B | 64 B | Ed25519ph (pre-hashed SHA-512) |
+| 9 | `SigningGOSTR3410_256` | 64 B | 64 B | GOST R 34.10-2012 256-bit (parsed, refused by `VerifySignature`) |
+| 10 | `SigningGOSTR3410_512` | 128 B | 128 B | GOST R 34.10-2012 512-bit (parsed, refused by `VerifySignature`) |
+| 11 | `SigningRedDSASHA512Ed25519` | 32 B | 64 B | RedDSA (`Red25519`) |
 
-## 2. Foundation Identities & Signatures (`foundation`, L2)
+Encryption key types:
 
-### 2.1 Signing and Encryption Key Type Registries (`foundation/internal/identity/types.go`)
+| Code | Constant | Identity bytes | LeaseSet2 bytes | Notes |
+| --- | --- | --- | --- | --- |
+| 0 | `CryptoElGamal` | 256 B | 256 B | ElGamal-2048 |
+| 1 | `CryptoP256` | 64 B | 64 B | ECDH P-256 |
+| 2 | `CryptoP384` | 96 B | 96 B | ECDH P-384 |
+| 3 | `CryptoP521` | 132 B | 132 B | ECDH P-521 |
+| 4 | `CryptoX25519` | 32 B | 32 B | X25519 |
+| 5 | `CryptoMLKEM512X25519` | Rejected | 32 B | Parsed in remote `LeaseSet2` only; never published locally |
+| 6 | `CryptoMLKEM768X25519` | Rejected | 32 B | Ephemeral ML-KEM key `e1` travels in `NewSession`; rejected in `KeysAndCert` |
+| 7 | `CryptoMLKEM1024X25519` | Rejected | 32 B | Ephemeral ML-KEM key `e1` travels in `NewSession`; rejected in `KeysAndCert` |
 
-#### Signing Key Types (`SigningKeyType`)
+### 384-byte `KeysAndCert` layout
 
-| Code | Constant | Public Key Bytes | Signature Bytes | Algorithm |
-| :--- | :--- | :--- | :--- | :--- |
-| `0` | `SigningDSASHA1` | `128` | `40` | 1024-bit DSA with SHA-1 |
-| `1` | `SigningECDSASHA256P256` | `64` | `64` | ECDSA P-256 with SHA-256 |
-| `2` | `SigningECDSASHA384P384` | `96` | `96` | ECDSA P-384 with SHA-384 |
-| `3` | `SigningECDSASHA512P521` | `132` | `132` | ECDSA P-521 with SHA-512 |
-| `4` | `SigningRSASHA256_2048` | `256` | `256` | RSA-2048 (`E=65537`) PKCS#1 v1.5 with SHA-256 |
-| `5` | `SigningRSASHA384_3072` | `384` | `384` | RSA-3072 (`E=65537`) PKCS#1 v1.5 with SHA-384 |
-| `6` | `SigningRSASHA512_4096` | `512` | `512` | RSA-4096 (`E=65537`) PKCS#1 v1.5 with SHA-512 |
-| `7` | `SigningEdDSASHA512Ed25519` | `32` | `64` | Ed25519 (RFC 8032 / SHA-512) |
-| `8` | `SigningEdDSASHA512Ed25519ph` | `32` | `64` | Ed25519ph (pre-hashed SHA-512) |
-| `9` | `SigningGOSTR3410_256` | `64` | `64` | GOST R 34.10-2012 (256-bit) with Streebog-256; parsed but refused by `VerifySignature` |
-| `10` | `SigningGOSTR3410_512` | `128` | `128` | GOST R 34.10-2012 (512-bit) with Streebog-512; parsed but refused by `VerifySignature` |
-| `11` | `SigningRedDSASHA512Ed25519` | `32` | `64` | RedDSA (`Red25519`) over Ed25519 curve |
+An I2P `Identity` (`RouterIdentity` or `Destination`) starts with a fixed 384-byte block followed by a variable-length `Certificate` (`type[1] || length[2, BE] || payload`):
 
-#### Encryption Key Types (`CryptoKeyType`)
+- Offset `0..255`: crypto public key left-aligned (`min(cryptoLen, 256)` bytes), followed by random padding.
+- Offset `256..383`: signing public key right-aligned (`min(signingLen, 128)` bytes ending at byte 384), preceded by random padding.
+- `CertificateKey` (type 5) payload: `sigType[2, BE] || cryptoType[2, BE] || sigExcess || cryptoExcess`, carrying overflow bytes when a signing key exceeds 128 bytes (P-521, RSA) or a crypto key exceeds 256 bytes.
 
-| Code | Constant | Identity Wire Bytes | LeaseSet2 Key Bytes | Algorithm |
-| :--- | :--- | :--- | :--- | :--- |
-| `0` | `CryptoElGamal` | `256` | `256` | ElGamal-2048 |
-| `1` | `CryptoP256` | `64` | `64` | ECDH P-256 |
-| `2` | `CryptoP384` | `96` | `96` | ECDH P-384 |
-| `3` | `CryptoP521` | `132` | `132` | ECDH P-521 |
-| `4` | `CryptoX25519` | `32` | `32` | X25519 |
-| `5` | `CryptoMLKEM512X25519` | Rejected | `32` | X25519 + ML-KEM-512 hybrid (parsed in remote `LeaseSet2` only; rejected in `KeysAndCert` and local publishing) |
-| `6` | `CryptoMLKEM768X25519` | Rejected | `32` | X25519 + ML-KEM-768 hybrid (ephemeral ML-KEM key `e1` is sent in `NewSession`; rejected in `KeysAndCert`) |
-| `7` | `CryptoMLKEM1024X25519` | Rejected | `32` | X25519 + ML-KEM-1024 hybrid (ephemeral ML-KEM key `e1` is sent in `NewSession`; rejected in `KeysAndCert`) |
+A modern X25519 + Ed25519 identity has a 4-byte cert payload (`00 07 00 04`, or `00 0b 00 04` for Red25519), giving a 391-byte `Identity`. Its SHA-256 hash (`Identity.Hash()`) is the 32-byte router or destination hash.
 
-### 2.2 `Identity` (`KeysAndCert`) 384-Byte Inline Alignment
+### Red25519 and daily `EncryptedLeaseSet` blinding
 
-An I2P `Identity` (`RouterIdentity` or `Destination`) consists of a fixed 384-byte inline base (`IdentityBaseLength = 384`) followed by a variable-length `Certificate` (`type[1] || length[2, BE] || payload[length]`):
+`EncryptedLeaseSet` (Proposal 123, store type 5) blinds its signing key daily at UTC midnight so floodfills can't link the published DHT entry back to the underlying destination without knowing the public identity (and optional secret):
 
-```
-Offset   0                               256                     384     387
-         ┌───────────────────┬───────────┬───────────┬───────────┬───────┬──────────────────┐
-         │ CryptoKey (First) │  Random   │  Random   │SigningKey │ Cert  │ Cert Payload     │
-         │ (Left-Aligned)    │  Padding  │  Padding  │ (Right-   │Header │ sigType[2]       │
-         │ min(cryptoLen,256)│           │           │ Aligned)  │ (3B)  │ cryptoType[2]    │
-         │                   │           │           │min(sig,128│Type=5 │ sigExcess ||     │
-         │                   │           │           │           │       │ cryptoExcess     │
-         └───────────────────┴───────────┴───────────┴───────────┴───────┴──────────────────┘
-         ◄────────── 256 bytes ─────────►◄────── 128 bytes ─────►
-```
+1. Build 36-byte `keydata = publicSigningKey[32] || uint16BE(signingType) || uint16BE(11)`.
+2. Compute `salt = SHA256("I2PGenerateAlpha" || keydata)` and `ikm = ASCII(YYYYMMDD_UTC) || secret`.
+3. Expand 64 bytes via `HKDF-SHA256(ikm, salt, info="i2pblinding1")` and reduce modulo the Ed25519 group order `l` to get scalar `alpha`.
+4. Blind the public point `A' = A + [alpha]B` and private scalar `a' = (a + alpha) mod l`.
+5. `Red25519Sign` draws 80 random bytes `rand80`, computes `r = SHA512(rand80 || A' || M) mod l`, `R = [r]B`, `k = SHA512(R || A' || M) mod l`, and `S = (r + k*a') mod l`.
+6. Subcredential for symmetric layer encryption: `credential = SHA256("credential" || keydata)`, `subcredential = SHA256("subcredential" || credential || blindedPubKey[32])`.
 
-- **Left-Aligned Crypto Key**: `CryptoKeyParts()` reads the first `min(cryptoLen, 256)` bytes starting at offset `0`.
-- **Right-Aligned Signing Key**: `SigningKeyParts()` reads the first `min(signingLen, 128)` bytes ending at offset `384` (i.e., `src[384-inlineSigning : 384]`).
-- **Excess Key Material**: When `signingLen > 128` (such as ECDSA P-521 or RSA) or `cryptoLen > 256`, the remaining bytes follow the 4-byte `(signingType, cryptoType)` prefix inside the `CertificateKey` (type 5) payload.
-- For a standard modern router (`X25519` + `Ed25519` or `Red25519`), the `CertificateKey` payload is 4 bytes (`[0x00, 0x07, 0x00, 0x04]`), yielding a 391-byte `Identity` whose SHA-256 digest (`Identity.Hash()`) is the 32-byte router or destination hash.
+## `Mapping` and NetDB records
 
-### 2.3 Red25519 & Encrypted LeaseSet Key Blinding (`encrypted_signing.go`)
-
-Destinations that publish an `EncryptedLeaseSet` (store type 5) blind their public signing key daily at UTC midnight so floodfill routers cannot link the published DHT entry back to the underlying `Destination` without knowing the public identity (and optional `secret`):
-
-1. **Daily Blinding Factor $\alpha$ (`EncryptedLeaseSetAlpha`)**:
-   - Constructs 36-byte `keydata = publicSigningKey[32] || uint16BE(signingType) || uint16BE(11)`.
-   - Computes `salt = SHA256("I2PGenerateAlpha" || keydata)`.
-   - Computes `ikm = ASCII(date.UTC().Format("20060102")) || secret`.
-   - Expands 64 bytes via `HKDF-SHA256(ikm, salt, info="i2pblinding1")` and reduces modulo the Ed25519 group order $\ell$ (`edwards25519.NewScalar().SetUniformBytes`) to produce scalar $\alpha$.
-2. **Blinded Public Key $A'$ (`BlindEncryptedLeaseSetPublic`)**:
-   - Decodes the destination's Ed25519 (`7`) or Red25519 (`11`) public point $A$ and computes $A' = A + [\alpha]B$.
-3. **Blinded Private Scalar $a'$ (`BlindEncryptedLeaseSetPrivate`)**:
-   - Computes $a' = (a + \alpha) \bmod \ell$, where $a$ is the destination's clamped Ed25519 scalar or canonical Red25519 scalar.
-4. **RedDSA Signature (`Red25519Sign`)**:
-   - Draws 80 random bytes `rand80`.
-   - $r = \text{SHA-512}(\text{rand80} \parallel A' \parallel M) \bmod \ell$, $R = [r]B$.
-   - $k = \text{SHA-512}(R \parallel A' \parallel M) \bmod \ell$, $S = (r + k \cdot a') \bmod \ell$.
-5. **Subcredential Derivation (`EncryptedLeaseSetSubcredential`)**:
-   - `credential = SHA256("credential" || keydata)`
-   - `subcredential = SHA256("subcredential" || credential || blindedPublicKey[32])`.
-
----
-
-## 3. Canonical `Mapping` & NetDB Wire Structures (`foundation/internal/netdb`)
-
-### 3.1 Canonical `Mapping` (`foundation/internal/identity/types.go`)
-
-I2P option tables (`RouterInfo` options, `RouterAddress` options, and `LeaseSet2` options) use the `Mapping` wire format:
+Option tables in `RouterInfo`, `RouterAddress`, and `LeaseSet2` use the `Mapping` format:
 
 ```
-size[2, BE] || (keyLen[1] || key[keyLen] || '=' (0x3d) || valLen[1] || val[valLen] || ';' (0x3b))*
+size[2, BE] || (keyLen[1] || key || '=' || valLen[1] || val || ';')*
 ```
 
-`Mapping.ValidateCanonical()` enforces that keys are strictly sorted in ascending raw UTF-8 byte order (`bytes.Compare(previous, key) < 0`). Unsorted or duplicate keys fail with `ErrUnsortedMapping` before signature verification, preventing signature malleability across implementations.
+`Mapping.ValidateCanonical()` requires keys in strictly ascending raw UTF-8 byte order. Unsorted or duplicate keys fail with `ErrUnsortedMapping` before signature verification runs.
 
-### 3.2 NetDB Store Structures (`structures.go`, `extended.go`)
+| Store type | Record | Signature input | Limits and key |
+| --- | --- | --- | --- |
+| 0 | `RouterInfo` | Raw `Unsigned` | Max 4096 B; key = `SHA256(RouterIdentity)` |
+| 1 | `LeaseSet` (legacy) | Raw `Unsigned` | Up to 16 leases (44 B each); key = `SHA256(Destination)` |
+| 3 | `LeaseSet2` | `0x03 \|\| Unsigned` | Up to 16 `Lease2` (40 B each) + multi-key list; key = `SHA256(Destination)` |
+| 5 | `EncryptedLeaseSet` | `0x05 \|\| Unsigned` | 24-4096 B ciphertext; key = `SHA256(sigType[2, BE] \|\| blindedPubKey[32])` |
+| 7 | `MetaLeaseSet` | `0x07 \|\| Unsigned` | Up to 16 `MetaLease` (40 B each) + revocations; key = `SHA256(Destination)` |
 
-| Store Type | Name | Signature Prefix | Max Size / Key Formula |
-| :--- | :--- | :--- | :--- |
-| `0` | `RouterInfo` | None (raw `Unsigned`) | `4096` bytes max; key = `SHA256(RouterIdentity)` |
-| `1` | `LeaseSet` (Legacy) | None (raw `Unsigned`) | Up to 16 leases (`44B` each); key = `SHA256(Destination)` |
-| `3` | `LeaseSet2` | `0x03 \|\| Unsigned` | Up to 16 `Lease2`s (`40B` each) + multi-key encryption list; key = `SHA256(Destination)` |
-| `5` | `EncryptedLeaseSet` | `0x05 \|\| Unsigned` | Outer wrapper (`24..4096B` ciphertext); key = `SHA256(sigType[2, BE] \|\| blindedPubKey[32])` |
-| `7` | `MetaLeaseSet` | `0x07 \|\| Unsigned` | Up to 16 `MetaLease` entries (`40B` each) + revocations; key = `SHA256(Destination)` |
+When selecting an encryption key from a remote `LeaseSet2`, `SelectUsableEncryptionKey` checks that the header and at least one lease are unexpired, skips unsupported types like `CryptoMLKEM512X25519`, and picks the first match in the destination's `OutboundCryptoTypes` order. The default order is `MLKEM768 -> MLKEM1024 -> X25519`; mixed policies that prefer `MLKEM1024` put it first, and PQ-only policies fail closed if only X25519 is offered. Unbound one-way datagrams (`ProtocolRaw`) still pick `CryptoX25519` when allowed by policy because there is no `NewSessionReply` ciphertext.
 
-#### `LeaseSet2` Multi-Key Selection (`SelectUsableEncryptionKey`)
+When `LeaseSet2Header.Flags & 0x0001 != 0`, an `OfflineSignature` follows the header (`expiresSeconds[4, BE] || transientSigType[2, BE] || transientPubKey || masterSignature`). Verification checks that the offline expiry covers both the header lifetime and every lease end date, validates `masterSignature` under the long-term identity key, and validates the outer `LeaseSet2` signature under `transientPubKey`.
 
-A `LeaseSet2` advertises one or more `(CryptoKeyType, KeyData)` pairs. When preparing an outbound garlic session, `SelectUsableEncryptionKey(nowMillis, supported...)` checks that the `LeaseSet2` header and at least one `Lease2` are unexpired at `nowMillis`, skips unsupported remote types (such as `CryptoMLKEM512X25519`), and picks the highest-priority supported encryption key in the destination's `OutboundCryptoTypes` order (defaulting to `CryptoMLKEM768X25519` -> `CryptoMLKEM1024X25519` -> `CryptoX25519`, promoting `CryptoMLKEM1024X25519` first when preferred by a mixed policy, or failing closed when a PQ-only policy excludes `CryptoX25519`). Unbound one-way datagrams (`ProtocolRaw` / `!repliable`) continue using the remote `CryptoX25519` key when advertised and permitted by outbound policy, because unbound sends receive no `NewSessionReply` ciphertext (`ekem1`).
+## I2NP framing (`foundation/internal/i2np`)
 
-#### Offline Signatures (`OfflineSignature`)
+I2NP uses three header sizes depending on where the message rides:
 
-When `LeaseSet2Header.Flags & 0x0001 != 0`, the header includes an `OfflineSignature` block:
+- Standard 16-byte header (`TunnelGateway`, standalone): `type[1] || msgID[4, BE] || expirationMillis[8, BE] || size[2, BE] (<= 62690) || checksum[1] (SHA256(payload)[0])`.
+- Transport 9-byte header (NTCP2, SSU2, ECIES garlic cloves): `type[1] || msgID[4, BE] || expirationSecs[4, BE]`.
+- Legacy 5-byte short header: `type[1] || expirationSecs[4, BE]`.
 
-```
-expiresSeconds[4, BE] || transientSigType[2, BE] || transientPubKey[keyLen] || masterSignature[sigLen]
-```
-
-`Verify()` checks two invariants:
-1. `Offline.Expires >= Header.Published + Header.Expires` and `Offline.Expires >= lease.EndDate` for every lease in the set.
-2. The destination's long-term identity key verifies `masterSignature` over `expiresSeconds[4] || transientSigType[2] || transientPubKey`, and the `transientPubKey` verifies the outer `LeaseSet2` signature over `0x03 || Unsigned`.
-
----
-
-## 4. I2NP Wire Framing (`foundation/internal/i2np/i2np.go`)
-
-I2NP messages use three header encodings depending on the carrier layer:
-
-```
-1. Standard 16-Byte Header (TunnelGateway, Legacy, Standalone):
-┌──────────┬───────────────────┬───────────────────────────────────┬───────────────┬──────────┐
-│ Type (1B)│ MessageID (4B, BE)│ Expiration Millis (8B, BE)        │ Size (2B, BE) │ Chksum(1B│
-│          │                   │                                   │ (<= 62,690 B) │ SHA256[0]│
-└──────────┴───────────────────┴───────────────────────────────────┴───────────────┴──────────┘
-
-2. Transport 9-Byte Header (NTCP2 BlockI2NP, SSU2 BlockI2NP, ECIES Garlic Cloves):
-┌──────────┬───────────────────┬───────────────────────────┐
-│ Type (1B)│ MessageID (4B, BE)│ Expiration Secs (4B, BE)  │
-└──────────┴───────────────────┴───────────────────────────┘
-
-3. Legacy 5-Byte Short Header:
-┌──────────┬───────────────────────────┐
-│ Type (1B)│ Expiration Secs (4B, BE)  │
-└──────────┴───────────────────────────┘
-```
-
-### Supported I2NP Message Types
-
-| Type ID | Constant | Payload Wire Layout |
-| :--- | :--- | :--- |
-| `1` | `DatabaseStore` | `key[32] \|\| storeType[1] \|\| replyToken[4] \|\| [if replyToken!=0: replyTunnelID[4] \|\| replyGateway[32]] \|\| [if storeType==0: gzipLen[2] \|\| gzipData, else rawData]` |
-| `2` | `DatabaseLookup` | `key[32] \|\| from[32] \|\| flags[1] \|\| [if flags&1: replyTunnelID[4]] \|\| excludedCount[2, <=512] \|\| excluded[count*32] \|\| [if encrypted: replyKey[32] \|\| tagCount[1] \|\| tags]` |
-| `3` | `DatabaseSearchReply` | `key[32] \|\| count[1] \|\| peerHashes[count*32] \|\| from[32]` |
-| `10` | `DeliveryStatus` | `msgID[4, BE] \|\| timestampMillis[8, BE]` (12 bytes exact) |
-| `11` | `Garlic` | `length[4, BE] \|\| encryptedGarlicData[length]` |
-| `18` | `TunnelData` | `tunnelID[4, BE, !=0] \|\| encryptedLayerPayload[1024]` (1028 bytes exact) |
-| `19` | `TunnelGateway` | `tunnelID[4, BE, !=0] \|\| length[2, BE] \|\| standardI2NPMessage[length]` |
-| `20` | `Data` | `length[4, BE] \|\| payload[length]` |
-| `21` / `22` | `TunnelBuild` / `Reply` | `8 * 528` bytes (`4224` bytes fixed) |
-| `23` / `24` | `VariableTunnelBuild` / `Reply` | `count[1, 1..8] \|\| records[count * 528]` |
-| `25` / `26` | `ShortTunnelBuild` / `Reply` | `count[1, 1..8] \|\| records[count * 218]` |
-| `231` | `TunnelTest` | `msgID[4, BE] \|\| timestampMillis[8, BE]` (12 bytes exact) |
+| Type | Name | Payload layout |
+| --- | --- | --- |
+| 1 | `DatabaseStore` | `key[32] \|\| storeType[1] \|\| replyToken[4] \|\| [if replyToken!=0: replyTunnelID[4] \|\| replyGateway[32]] \|\| [if storeType==0: gzipLen[2] \|\| gzipData, else rawData]` |
+| 2 | `DatabaseLookup` | `key[32] \|\| from[32] \|\| flags[1] \|\| [if flags&1: replyTunnelID[4]] \|\| excludedCount[2, <=512] \|\| excluded[count*32] \|\| [if encrypted: replyKey[32] \|\| tagCount[1] \|\| tags]` |
+| 3 | `DatabaseSearchReply` | `key[32] \|\| count[1] \|\| peerHashes[count*32] \|\| from[32]` |
+| 10 | `DeliveryStatus` | `msgID[4, BE] \|\| timestampMillis[8, BE]` (12 B) |
+| 11 | `Garlic` | `length[4, BE] \|\| encryptedGarlicData[length]` |
+| 18 | `TunnelData` | `tunnelID[4, BE, !=0] \|\| encryptedLayerPayload[1024]` (1028 B) |
+| 19 | `TunnelGateway` | `tunnelID[4, BE, !=0] \|\| length[2, BE] \|\| standardI2NPMessage[length]` |
+| 20 | `Data` | `length[4, BE] \|\| payload[length]` |
+| 21 / 22 | `TunnelBuild` / `Reply` | `8 * 528` B (4224 B fixed) |
+| 23 / 24 | `VariableTunnelBuild` / `Reply` | `count[1, 1..8] \|\| records[count * 528]` |
+| 25 / 26 | `ShortTunnelBuild` / `Reply` | `count[1, 1..8] \|\| records[count * 218]` |
+| 231 | `TunnelTest` | `msgID[4, BE] \|\| timestampMillis[8, BE]` (12 B) |

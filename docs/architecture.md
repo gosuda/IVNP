@@ -1,224 +1,88 @@
-# IVNP Architecture & Design Invariants
+# Architecture and Design Invariants
 
-IVNP is structured around a strict 10-layer unidirectional Directed Acyclic Graph (DAG), explicit separation between control policy and data execution, zero-allocation wire parsing, and deterministic resource lifetimes. Every architectural rule documented here is enforced by compile-time package visibility (`internal/`) or automated AST and `go list` tests in `architecture/architecture_test.go`.
+IVNP splits the router into ten dependency layers (`L0` through `L9`) enforced in CI by `architecture/architecture_test.go`. If you try to import upward, bypass a subsystem root facade, or pull persistent state into the data plane, the build fails on the architecture test rather than relying on code review.
 
----
+## Layer hierarchy
 
-## 1. Layered Dependency Hierarchy (L0 to L9)
+Every package maps to a number from 0 to 9 in `architecture/architecture_test.go`. A package at layer N can only import packages at layer N or lower.
 
-Every package in `gosuda.org/ivnp` maps to a numeric layer (`0` through `9`) in `architecture/architecture_test.go` (`packageLayer`). A package at layer $L_i$ may import packages at layer $L_j$ only when $j \le i$. Upward imports ($j > i$) fail `TestImportLayersAreAcyclic`.
+| Layer | Packages | Role |
+| --- | --- | --- |
+| L9 | `cmd/ivnpd`, `cmd/ivnp-reseed`, `tests/e2e`, `tests/integration` | Binaries, reseed server, E2E and integration suites |
+| L8 | `gosuda.org/ivnp` (root), `veil` | Public embedded Go API |
+| L7 | `node` | Coordinated daemon startup/shutdown and multi-network `EmbeddedRouter` |
+| L6 | `client` | SAM v3.3, HTTP/SOCKS5 proxies, control API, AddressBook |
+| L5 | `controlplane` | Kademlia NetDB, floodfill, tunnel pool policy, STBM/VTBM building, SU3 reseed, NAT-PMP/UPnP |
+| L4 | `dataplane` | NTCP2, SSU2, VTLS, VQUIC, 1024-byte tunnels, ECIES ratchet, streaming, datagrams |
+| L3 | `interfaces/destination`, `interfaces/stream`, `state` | Shared domain interfaces, INI config parser, AES-256-GCM state store |
+| L2 | `foundation`, `observability` | Identities, certificates, I2NP and NetDB wire codecs, metrics, health probes |
+| L1 | `cryptography` | Constant-time Curve25519 math, Elligator2, X25519, ML-KEM, ElGamal, Streebog, secret wiping |
+| L0 | `internal/*` | Stdlib-only utilities: wire cursors, slab pools, packet buffers, panic boundaries, IP/ASCII/bounds helpers, `simnet` |
 
-| Layer | Subsystem / Package Path | Core Responsibility | Permitted Internal Imports |
-| :--- | :--- | :--- | :--- |
-| **L9** | `cmd/ivnpd`, `cmd/ivnp-reseed`, `tests/e2e`, `tests/integration` | Daemon binaries, standalone reseed indexer, multi-node E2E suite, and live integration tests | L0 through L8 |
-| **L8** | `gosuda.org/ivnp` (root package) | Public embedded Go API (`Router`, `Destination`, `Dialer`, `PacketConn`, `UnauthPacketConn`) | L0 through L7 |
-| **L7** | `node` | Coordinated startup and shutdown of `controlplane` and `client` services; multi-network `EmbeddedRouter` | L0 through L6 |
-| **L6** | `client` | Client-facing protocols: SAM v3.3, HTTP/HTTPS-CONNECT proxy, SOCKS5 proxy, management control API, and AddressBook | L0 through L5 |
-| **L5** | `controlplane` | NetDB (Kademlia XOR routing, floodfill), tunnel pool policy, STBM/VTBM building, destination publication, SU3 reseed, and NAT-PMP/UPnP | L0 through L4 |
-| **L4** | `dataplane` | NTCP2, SSU2, VTLS, and VQUIC sessions, 1024-byte AES-256-CBC tunnel execution, ECIES-X25519-AEAD-Ratchet, I2P streaming, datagrams, and bounded queues | L0 through L3 (excluding `state`) |
-| **L3** | `interfaces/destination`, `interfaces/stream`, `state` | Shared domain interfaces, INI configuration parser, and AES-256-GCM persistent state store | L0 through L2 |
-| **L2** | `foundation`, `observability` | Identities, certificates, `Mapping`, I2NP framing, NetDB wire structures, atomic metrics registry, and health reporting | L0 through L1 |
-| **L1** | `cryptography` | Stateless cryptographic primitives, constant-time $\mathbb{F}_{2^{255}-19}$ arithmetic, Elligator2, X25519, ML-KEM, ElGamal, Streebog, and `Sensitive` wiping | L0 |
-| **L0** | `internal/{wire,pool,packet,ingress,parallelism,relay,simnet,netaddr,ascii,bounds}` | Zero-allocation binary cursors, slab pools, packet buffers, panic recovery, worker sizing, stream relaying, `simnet` virtual network, IP normalization/SSRF policy, strict ASCII helpers, and bounded readers/arithmetic | None (stdlib only) |
+Each subsystem (`cryptography`, `foundation`, `observability`, `state`, `dataplane`, `controlplane`, `client`, `node`) exposes one root facade package and hides everything else under `<subsystem>/internal/...`. `architecture/architecture_test.go` checks five rules on top of that layout:
 
-```mermaid
-flowchart TD
-    L9["L9: CLI, E2E & Integration (cmd/ivnpd, cmd/ivnp-reseed, tests/e2e, tests/integration)"]
-    L8["L8: Root Facade (gosuda.org/ivnp)"]
-    L7["L7: Node Lifecycle (node)"]
-    L6["L6: Client Services (client)"]
-    L5["L5: Control Plane (controlplane)"]
-    L4["L4: Data Plane (dataplane)"]
-    L3_IF["L3: Domain Interfaces (interfaces/destination, interfaces/stream)"]
-    L3_ST["L3: Persistent State & Config (state)"]
-    L2_FD["L2: Foundation Wire & Identity (foundation)"]
-    L2_OB["L2: Observability & Metrics (observability)"]
-    L1["L1: Cryptography (cryptography)"]
-    L0["L0: Internal Utilities (internal/wire, pool, packet, ingress, parallelism, relay, netaddr, ascii, bounds, simnet)"]
+- No cross-subsystem imports into another subsystem's `internal/` tree.
+- No import aliases on canonical subsystem root paths (exported symbols carry subsystem prefixes like `dataplane.TunnelCircuitToken` so they don't collide).
+- `dataplane` (L4) cannot import `state` (L3). Disk persistence and config parsing stay in `controlplane` and `node`.
+- `"unsafe"` in non-test code is limited to Linux `recvmmsg`/`sendmmsg` vector I/O (`dataplane/internal/transport/ssu2/batch_linux_vector.go`) and Windows DACL handling (`state/internal/filesystem_store/secure_windows.go`), and kernel ABI structs in those files must embed `structs.HostLayout` first.
+- `net.ParseIP` and direct `io.ReadAll` / `io/ioutil.ReadAll` calls are banned in production code in favor of `netip.ParseAddr` / `internal/netaddr` and `internal/bounds.ReadAll`.
 
-    L9 --> L8
-    L9 --> L7
-    L8 --> L7
-    L7 --> L6
-    L7 --> L5
-    L6 --> L5
-    L6 --> L4
-    L5 --> L4
-    L5 --> L3_ST
-    L5 --> L3_IF
-    L4 --> L3_IF
-    L4 --> L2_FD
-    L4 --> L2_OB
-    L3_ST --> L2_FD
-    L3_IF --> L2_FD
-    L2_FD --> L1
-    L2_FD --> L0
-    L2_OB --> L0
-    L1 --> L0
-```
+## Why control plane and data plane are separated
 
----
+The easiest way to stall an overlay router is letting a bulk forwarding worker block on a NetDB lookup or an unestablished TCP/UDP handshake. A burst of traffic to dead peers will fill the worker pool and starve ACKs and keepalives on healthy links.
 
-## 2. Subsystem Encapsulation & Canonical Imports
+IVNP avoids this structurally by keeping NetDB, peer discovery, `EncryptedLeaseSet` decryption, hop selection, and transport dialing in `controlplane` (L5), while `dataplane` (L4) executes only already-installed sessions, circuits, and route snapshots.
 
-Each major subsystem (`cryptography`, `foundation`, `observability`, `state`, `dataplane`, `controlplane`, `client`, `node`) exposes a single root facade package (`<subsystem>/<subsystem>_subsystem.go`) and keeps its implementation packages inside `<subsystem>/internal/...`.
+Transport sends split along the same line. Control operations (DHT lookups, tunnel builds, session setup) send through `controlplane/internal/router.TransportMux`, which resolves `RouterInfo` and dials missing sessions behind a 64-slot handshake cap. Bulk tunnel traffic and transit forwarding send through `dataplane/internal/router.EstablishedSender`, which only checks live authenticated sessions and drops the packet immediately if none exists.
 
-`architecture/architecture_test.go` enforces six structural invariants across five automated tests over the module package graph and AST (with `tools/importformatter` enforcing single consolidated import blocks):
+## Circuit lifetimes and reference-counted draining
 
-1. **No Cross-Subsystem Internal Bypass**: `subsystemInternalOwner` verifies that `<subsystem>/internal/...` is imported only by packages belonging to that same `<subsystem>`. External callers must import `gosuda.org/ivnp/<subsystem>`.
-2. **Canonical Import Paths Without Aliases**: `TestPublicImportsUseCanonicalPathsWithoutAliases` parses every file's AST and rejects import aliases (`import cp "gosuda.org/ivnp/controlplane"`) on canonical subsystem root paths. Every subsystem exports unambiguous prefixed symbol names (such as `dataplane.TunnelCircuitToken` or `controlplane.NetworkDatabaseTable`) so aliases are never needed.
-3. **Data Plane Isolation from Persistent State**: Even though `dataplane` (L4) sits above `state` (L3) numerically, `importViolation` explicitly forbids `dataplane` from importing `state`. All disk persistence and configuration loading stay in `controlplane` (L5) and `node` (L7).
-4. **Unsafe Import Allowlist & Host-ABI Struct Layout**: `TestUnsafeImportsAreRestrictedAndABIStructsUseHostLayout` restricts `"unsafe"` imports in non-test files to `dataplane/internal/transport/ssu2/batch_linux_vector.go` (`recvmmsg`/`sendmmsg` vector I/O) and `state/internal/filesystem_store/secure_windows.go` (Windows DACL SIDs), and requires every fixed-size ABI struct in an unsafe file (`mmsghdr`) to embed `structs.HostLayout` as its leading field.
-5. **No Legacy `net.ParseIP` Calls**: `TestLegacyNetParseIPIsForbidden` rejects `net.ParseIP` calls (including import aliases and dot imports) in non-test files; callers use `netip.ParseAddr` or `internal/netaddr`.
-6. **No Direct `io.ReadAll` or `io/ioutil.ReadAll` Calls**: `TestDirectIOReadAllIsRestricted` rejects direct `io.ReadAll` and `io/ioutil.ReadAll` calls (including import aliases and dot imports) in non-test files; callers use `internal/bounds.ReadAll` or `internal/bounds.ReadAllClear`.
+I2P tunnel IDs are 32-bit integers chosen per hop, which creates an ABA problem on teardown. If maintenance expires a tunnel and reuses its numeric ID while a worker goroutine is still halfway through AES-256-CBC on the old circuit, keying removal on raw `uint32` can wipe the wrong key schedule or corrupt in-flight packets.
 
----
+`dataplane/internal/tunnel/circuits.go` hands back a 16-byte pointer-free `CircuitToken{gen, id, runtimeID}` whenever a circuit is installed:
 
-## 3. Control Plane vs. Data Plane Separation
+1. Circuits live in 64 cache-line-padded shards (`tunnelID & 63`) backed by chunked hot/cold arenas, starting with `refs = 1` and a monotonic generation number.
+2. Packet workers hold the shard `RLock` only long enough to look up the slot and increment `refs`, then release the lock before running AES-256-CBC or writing to the socket.
+3. Policy teardown calls `RemoveCircuitToken(token)`, which deletes the table entry only if both `runtimeID` and `generation` match, marks the slot retired, and drops the table's ref.
+4. Once the last in-flight packet finishes and `refs` hits zero, the runtime wipes all `LayerCipher` key schedules (`ReleaseSensitive`), frees any endpoint fragment reassembly slabs, and returns the slot to the shard free list.
 
-IVNP splits router operation into two distinct planes with strict ownership boundaries:
+Outbound destination routes (`PreparedRoute` in `dataplane/internal/router/prepared_routes.go`) follow the same refcounted drain when `InstallRoute` swaps in a fresh snapshot.
 
-| Concern | Control Plane (`controlplane`, L5) | Data Plane (`dataplane`, L4) |
-| :--- | :--- | :--- |
-| **Peer & Destination Discovery** | Owns Kademlia `Database`, iterative `RequestManager` lookups, floodfill `StoreFlooder`, and `Explorer` | Never queries NetDB or resolves peer hashes |
-| **Encrypted LeaseSet Resolution** | Computes daily blinded keys, fetches `EncryptedLeaseSet`, and runs `DecryptEncryptedLeaseSet` | Receives pre-resolved `PreparedRoute` snapshots containing decrypted target keys and leases |
-| **Tunnel Lifecycle** | Selects diverse hops, constructs ECIES `ShortTunnelBuild` records, tracks 60s grace windows, and probes health | Executes in-place AES-256-CBC layer transforms, gateway fragmentation, and endpoint reassembly |
-| **Transport Session Policy** | `TransportMux.Send` selects NTCP2 vs. SSU2, dials missing sessions, and seeds OBEPs with reply `RouterInfo`s | `EstablishedSender` and `DeliveryForwarder` transmit bulk frames strictly over already-established `PreparedSession` handles |
-| **Cryptographic Session State** | Coordinates `ReserveRatchetReply` and `BeginSessionHandshake` to hold route rotation during handshakes | Owns `GarlicRatchetManager` tag windows, DH/symmetric ratchets, NTCP2 `SipState`, SSU2 `ACKTracker`, and streaming TCBs |
+## Control ingress queueing and lookup privacy
 
-### Bulk Path vs. Control Path Transport Forwarding
+Control messages (`DatabaseStore`, `DatabaseLookup`, `DatabaseSearchReply`, tunnel builds) need signature checks, gzip decompression, or X25519 work. Handing them off to `ControlQueue` (`dataplane/internal/router/control_queue.go`) keeps transport receive loops from stalling. The queue enforces both a global cap (256 items, 4 MiB) and a per-source cap (32 items, 512 KiB) isolated per direct authenticated peer, per local destination, for transit, and for exploratory traffic. Reservations stay held until the handler finishes (up to a 30s timeout), not just while queued.
 
-A critical failure mode in overlay routers occurs when forwarding a bulk `TunnelData` frame or transit garlic clove blocks on an unestablished peer connection or triggers a recursive NetDB lookup. IVNP prevents this by splitting transport senders into two distinct types:
+Queueing control replies asynchronously introduces a privacy bug if you aren't careful. Suppose a local destination issues a `DatabaseLookup` for a remote service, the `DatabaseStore` reply sits in `ControlQueue` while the 3-second lookup attempt times out, and the worker only checks pending lookups after dequeueing. Seeing no active lookup, it would treat the reply as an unsolicited floodfill store and publish it publicly, letting third parties probe which destinations this router recently contacted.
 
-1. **`controlplane/internal/router.TransportMux`**: Used exclusively by control-plane operations (DHT queries, tunnel build requests, and initial session setup). If no viable NTCP2 or SSU2 session exists for the target peer, `TransportMux.Send` looks up the peer's `RouterInfo`, acquires a bounded handshake slot (`setupSlots`, capacity 64), and dials a transport session.
-2. **`dataplane/internal/router.EstablishedSender` (`TransportMux.DataSender()`)**: Used by `tunnel.Runtime` and `DeliveryForwarder` for all transit and bulk tunnel traffic. `EstablishedSender` queries only live, already-authenticated NTCP2 or SSU2 sessions (`PreparedSession`). If no established session is present, the packet is dropped immediately without dialing or consulting NetDB.
+`controlplane/internal/router/control_dispatch.go` prevents that at ingress before queueing:
 
----
+- Router/exploratory unencrypted `DatabaseStore` messages are checked synchronously against pending lookup state at enqueue time. Client inbound tunnels drop unencrypted outer `DatabaseStore` and `DatabaseSearchReply` frames outright.
+- Expected replies, replies unwrapped through an authenticated one-time ECIES reply key bound to `(owner, lookupKey)`, and sender-bound Garlic LeaseSet cloves are tagged private immediately. Client and exploratory tunnels also drop router-authority messages (`DatabaseLookup`, transit builds, `TunnelData`, `TunnelGateway`, router Noise-N garlic) so they can't poke at floodfill or transit state.
+- Every destination owns an isolated private SubDB (capped at 256 entries and 1 MiB) tagged with a generation number captured at ingress, so queued replies can't survive a destination restart under the same identity.
+- Floodfill responders and store flooders read only `publishedLeases`. Client lookups read `localLeases` (keeping unpublished and public `netId = 2` cross-destination entries isolated) and then the caller's own private SubDB, never falling through to `publishedLeases` or another destination's SubDB.
 
-## 4. Execution Lifetimes & Reference-Counted Circuit Draining
+## Wire codecs, slab pools, and secret wiping
 
-In I2P, tunnel IDs are 32-bit unsigned integers (`uint32`) chosen per hop. Relying on a raw `uint32` tunnel ID to manage circuit lifecycle creates an ABA hazard: if a tunnel expires or is replaced by a maintenance pass while a worker goroutine is midway through encrypting a packet or waiting on a send queue, a newly installed circuit or premature key wipe can corrupt in-flight state.
+Binary codecs across `foundation`, `dataplane`, and `controlplane` use `wire.Cursor` and `wire.Writer` (`internal/wire/cursor.go`). `Cursor` returns subslices directly from caller-owned input with zero heap allocations, and `Writer` writes into a fixed-capacity caller slice (returning `ErrShortBuffer` rather than growing). NetDB parsers validate framing, bounds, and canonical option sorting before running any signature check, so cheap filters (`netId`, timestamps, duplicate versions) reject junk before paying for Ed25519, RedDSA, or RSA verification.
 
-### `CircuitToken` and Reference-Counted Circuit Draining (`dataplane/internal/tunnel/circuits.go`)
+Hot packet buffers come from `internal/pool/slab.go` (`pool.Lease`) and `internal/packet/buffer.go` (`packet.Buffer`). `pool.Lease` maintains 10 I2P-aligned `sync.Pool` size classes from 256 B up to 64 KiB (matching 1028 B `TunnelData`, 1472 B SSU2/VQUIC datagrams, and 4097 B `RouterInfo` buffers), co-locating the header and byte array in a single allocation and pooling `*pool.Lease` pointers to avoid slice-header boxing. Calling `Lease.ReleaseSensitive()` wipes the full backing buffer before returning it to the pool. `packet.Buffer` wraps a `pool.Lease` with leading headroom so transport and tunnel layers can prepend headers (`Push`) and append payloads (`Append`) in place.
 
-IVNP solves this with installation-scoped value tokens (`16 B`, pointer-free) and reference-counted slot draining:
+Stateful cryptographic objects implement `cryptography.Sensitive` (`ReleaseSensitive()`):
 
-```
-InstallOutbound / InstallInbound / InstallParticipant
-       │
-       ▼
-CircuitToken { gen: uint64, id: uint32, runtimeID: uint32 }  (slot refs = 1)
-       │
-       ├──► Active packet acquires ref (hot.refs.Add(1)) under shard RLock
-       │    Shard RLock is released BEFORE AES-256-CBC transform & I/O
-       │
-       ├──► Policy replacement calls RemoveCircuitToken(token)
-       │    Matches exact runtimeID + generation (hot.generation == token.gen)
-       │    Marks cold.retired = true and drops table ref (hot.refs.Add(-1))
-       │
-       └──► In-flight packet finishes and releases the slot
-            When hot.refs reaches 0:
-            1. Zeroes all LayerCipher key schedules (ReleaseSensitive)
-            2. Releases endpoint fragment reassembly slab leases
-            3. Returns the slot index to the shard free list
-```
+- `X25519PrivateKey` stores raw `[32]byte` scalar and public key arrays, runs stack-allocated 5x51-bit `field25519` scalar multiplication (`InitX25519PrivateKey` allocates zero bytes), and zeroes both arrays on release.
+- `MLKEMPrivateKey` keeps the 64-byte FIPS-203 seed and cached decapsulation key until release, wiping intermediate shared secrets on `Decapsulate`.
+- `ChaCha20Poly1305` zeroes its 32-byte key on release, and the stateless helpers wipe stack cipher state before returning.
 
-- **64-Way Cache-Line-Padded Circuit Table**: `tunnel.Runtime` partitions circuits across 64 cache-line-padded `circuitShard` instances (`tunnelID & 63`), each mapping numeric tunnel IDs (`map[uint32]uint32`, `noscan`) to chunked hot/cold slot arenas. Workers hold `shard.mu.RLock()` only long enough to resolve the hot slot and increment `hot.refs`. All AES-256-CBC layer encryption and network I/O run outside the shard lock.
-- **Generation Matching**: `RemoveCircuitToken(token)` removes a table entry only if `token.runtimeID` matches the runtime and `hot.generation == token.gen`. Stale teardown requests from a previous rotation cannot evict a newly installed circuit that happens to share the same numeric tunnel ID.
-- **Destination Route Draining (`PreparedRouteSender`)**: In `dataplane/internal/router/prepared_routes.go`, outbound destination routes (`PreparedRoute`) are similarly reference-counted. When the control plane refreshes a destination's route snapshot (`InstallRoute`), in-flight sends complete on the old snapshot before its reference count drops to zero.
+## Panic containment
 
----
+Every network-facing goroutine boundary wraps execution in `defer ingress.Recover(...)` (`internal/ingress/recover.go`), covering NTCP2/VTLS handshakes and frame loops, SSU2 and VQUIC UDP workers, SOCKS5/client stream relays, HTTP proxy/control/metrics/WebUI handlers, and SAM TCP/UDP workers. A panic turns into `ErrRecoveredPanic`, records the stack trace and increments `ReportRecoveredPanic`, and kills only that connection or packet handler instead of crashing the router.
 
-## 5. Control Ingress Isolation & Lookup Privacy
+## Encrypted disk state and tainted-copy startup
 
-Inbound control messages (`DatabaseStore`, `DatabaseLookup`, `DatabaseSearchReply`, `TunnelBuild`, `VariableTunnelBuild`, `ShortTunnelBuild`, and their replies) require signature verification, gzip decompression, or X25519 Diffie-Hellman operations. Executing these handlers inline on transport receive workers would allow a burst of control traffic to stall SSU2 ACKs or NTCP2 frame reads.
+Persistent router identity and destination keys live in `state/internal/secure_store` and `state/internal/filesystem_store`.
 
-### Bounded `ControlQueue` (`dataplane/internal/router/control_queue.go`)
+`router.keys` (`0600`) holds the 32-byte master key and is cleared from memory right after each `Load` or `Save`. `router.state` begins with `"IVNP" || 0x02 || nonce[12]` followed by an AES-256-GCM ciphertext authenticated with `"IVNP\x02"` as AAD. The serialized bundle contains router Ed25519/X25519 keys, NTCP2 and SSU2 static keys, optional Veil VTLS/VQUIC static keys and ShortIDs (in the `"VEIL"` tail extension), and named destination keys and `EncryptedLeaseSet` policies. Both `Load` and `Save` validate keypair consistency, including a live ElGamal encrypt/decrypt round-trip for legacy destinations.
 
-Transport receive loops hand control messages to `ControlQueue`, which enforces two-tier admission budgets across both queued and actively executing messages:
+File writes go to a random `.ivnp-<hex>` temp file, `fsync`, atomic rename, and parent directory `fsync`. Unix enforces `O_NOFOLLOW | O_NONBLOCK`, owner UID, `Nlink == 1`, and `0600`/`0700` modes; Windows opens with `FILE_FLAG_OPEN_REPARSE_POINT`, rejects reparse points, alternate data streams, and hard links, and sets an owner-only protected DACL.
 
-- **Global Budget**: Up to `MaxItems = 256` messages and `MaxBytes = 4 MiB`.
-- **Per-Source Budget**: Up to `MaxSourceItems = 32` messages and `MaxSourceBytes = 512 KiB` isolated per direct authenticated peer hash, per local destination `InboundOwner`, for participating `Transit`, and for router `Exploratory` inbound traffic.
-- **Execution-Spanning Accounting**: A message's byte and item reservations are released only *after* the worker goroutine finishes executing the control handler (`defaultControlHandlerTimeout = 30s`), preventing a single peer from exhausting worker threads with slow operations.
-
-### Synchronous Lookup Privacy Tagging (`controlplane/internal/router/control_dispatch.go`)
-
-When a router or local client destination issues an iterative `DatabaseLookup` for a remote `LeaseSet`, the reply arrives asynchronously as a `DatabaseStore` message. If that `DatabaseStore` sits in `ControlQueue` while the lookup's 3-second attempt timer expires, a naive handler inspecting lookup state *after* dequeueing would mistake the reply for an unsolicited floodfill publication and store it as public (`published = true`), allowing third-party peers to query which destinations the local node has contacted.
-
-To prevent this leak and isolate co-located destinations:
-1. `ControlDispatcher.Enqueue` classifies unencrypted reply-free (`ReplyToken == 0`) messages only for router/exploratory ingress (`Source.InboundOwner == Hash{}`, `!Source.Transit`, and `!Source.Direct` except router-level bootstrap `RouterInfo` lookups) by querying `DatabaseStoreExpectedFor(Hash{}, header)` **synchronously at ingress**, before placing the message into `ControlQueue`. Client inbound tunnels (`Source.InboundOwner != Hash{}`) drop unencrypted outer `DatabaseStore` and `DatabaseSearchReply` frames at ingress rather than admitting them without Garlic/ECIES authentication.
-2. If the owning `RequestManager` is awaiting that key (or the reply was unwrapped via an authenticated ECIES one-time lookup reply key bound to `(GarlicReplyKeyLeaseSetLookup | GarlicReplyKeyRouterInfoLookup, owner, lookupKey)` or a sender-bound Garlic LeaseSet clove), `incoming.PrivateStore` (or `incoming.AuthenticatedLookupReply`) is set to `true` immediately. Client and exploratory inbound tunnels drop router-authority messages (`DatabaseLookup`, transit `TunnelBuild`, `TunnelData`, `TunnelGateway`, router Noise-N Garlic) and unexpected `DatabaseStore`s rather than exposing floodfill/transit state or entering `publishedLeases`.
-3. When the worker processes the message, `Database.HandleDatabaseStoreForOwnerGeneration(owner, incoming.OwnerGeneration, store, floodfill, now, !private)` verifies that `owner`'s private SubDB generation still matches the generation captured at receive/enqueue time (preventing queued replies from surviving a destination restart under the same identity) and routes `private == true` LeaseSets strictly into `owner`'s bounded isolated private SubDB (`privateSubDBs[owner]`, capped at 256 entries / 1 MiB per registered destination) and `private == false` stores strictly into `publishedLeases` (never cross-contaminating SubDBs and never waking `RequestManager`s on unsolicited or stale-generation stores). `DatabaseSearchReply` (likewise generation-pinned for client owners), `DeliveryStatus`, `OutboundTunnelBuildReply`, and `TunnelTest` are scoped strictly by ingress provenance.
-4. Floodfill `LookupResponder` (`StoredPublishedLeaseSet`) and `StoreFlooder` (`StoreMatchesCurrent`) read exclusively from `publishedLeases`, while client resolution (`LeaseSet2For`, `StoredLeaseSetFor`) reads strictly from `localLeases` (with unpublished and public `netId=2` cross-destination entries isolated) then `privateSubDBs[owner]` and never falls through to `publishedLeases` or other destinations' private SubDBs.
-
----
-
-## 6. Memory Discipline & Zero-Allocation Wire Codecs
-
-### Zero-Copy Parsing and Fixed-Capacity Serialization (`internal/wire/cursor.go`)
-
-All binary parsers in `foundation`, `dataplane`, and `controlplane` are built on `wire.Cursor` and `wire.Writer`:
-
-- **`wire.Cursor`**: Wraps a caller-owned `[]byte` slice with an integer offset. `ReadU8`, `ReadU16`, `ReadU32`, `ReadU64`, and `ReadBytes(n)` bounds-check against `len(buf) - off` and return subslices (`buf[start:off]`) directly without heap allocation.
-- **`wire.Writer`**: Wraps a caller-provided fixed-capacity destination slice `dst`. `PutU8`..`PutU64`, `Put`, and `Reserve(n)` write directly into `dst[off : off+n]` and return `ErrShortBuffer` if capacity is exceeded; `Writer` never calls `append` or grows backing arrays on the heap.
-- **Structural Parse Before Signature Verification**: In `foundation/internal/netdb`, `ParseRouterInfo`, `ParseLeaseSet2`, `ParseEncryptedLeaseSet`, and `ParseMetaLeaseSet` validate wire layout, canonical option sorting (`ValidateCanonical`), and field bounds in zero allocations *before* any signature verification runs. Callers check cheap admission predicates (`netId`, freshness timestamps, duplicate versions) before paying for Ed25519, RedDSA, or RSA verification.
-
-### I2P-Aligned Slab Pooling (`internal/pool/slab.go` & `internal/packet/buffer.go`)
-
-- **`pool.Lease`**: Manages 10 I2P-aligned `sync.Pool` size classes (`256 B`, `512 B`, `1,088 B`, `1,536 B`, `2,048 B`, `4,224 B`, `8 KiB`, `16 KiB`, `32 KiB`, `64 KiB`) sized to match hot protocol frames (`1,028 B` `TunnelData`, `1,472 B` SSU2/VQUIC packets, `4,097 B` `RouterInfo` buffers). Each pooled slab co-locates the `Lease` header and fixed backing array `[N]byte` in a single heap allocation (`ptrSpan = 8 B`) and pools `*pool.Lease` pointers to avoid slice-header boxing on `sync.Pool.Put`. `AcquireLease(0)` returns a shared immutable sentinel without allocating.
-- **`Lease.ReleaseSensitive()`**: Calls `clear(l.buf[:cap(l.buf)])` over the full backing slab before returning the lease to the pool.
-- **`packet.Buffer`**: Single-owner 56-byte packet buffer (fitting in one 64-byte cache line) combining a pooled `Buffer` struct with a `pool.Lease`. Pre-reserves leading headroom (`reserved`) so transport and tunnel layers can prepend framing headers via `Push(n)` and append payloads via `Append(n)` without copying or reallocating.
-
-### Explicit Cryptographic Wiping (`cryptography/sensitive.go`)
-
-Every stateful key or cipher holder implements `cryptography.Sensitive`:
-
-```go
-type Sensitive interface {
-	ReleaseSensitive()
-}
-```
-
-- **`X25519PrivateKey` (`cryptography/x25519.go`)**: Stores a raw `[32]byte` scalar and precomputed `[32]byte` public key, executing zero-allocation scalar multiplication on stack-allocated unsaturated 5x51-bit `field25519` limbs (`x25519ScalarMult` and `x25519ScalarBaseMult`). `InitX25519PrivateKey` initializes caller-owned stack storage in zero allocations, and `ReleaseSensitive()` zeroes both `[32]byte` arrays and marks the key released (`ErrSensitiveReleased`).
-- **`MLKEMPrivateKey` (`cryptography/mlkem.go`)**: Stores the 64-byte FIPS-203 seed (`[mlkem.SeedSize]byte`) and caches the parsed `*mlkem.DecapsulationKey768` or `*mlkem.DecapsulationKey1024` handle on `GenerateMLKEM` (and caches parsed encapsulation keys on `MLKEMPublicKey`). `ReleaseSensitive()` zeroes the seed, drops the cached decapsulation handle, and rejects further use; `Decapsulate` clears intermediate shared-secret slices before returning.
-- **`ChaCha20Poly1305` (`cryptography/chacha.go`)**: Zeroes the 32-byte key array and drops the inner `cipher.AEAD` reference on `ReleaseSensitive()`. Stateless helpers (`SealChaCha20Poly1305To`, `OpenChaCha20Poly1305To`, `XORChaCha20Stream`) wipe stack cipher and Poly1305 state before returning.
-
----
-
-## 7. Fault Isolation at Ingress Boundaries (`internal/ingress/recover.go`)
-
-Network-facing workers must never allow an unhandled panic in a single packet or connection to crash the router process. `internal/ingress` defines ten explicit recovery boundaries:
-
-| Boundary Constant | ID | Protected Execution Path |
-| :--- | :--- | :--- |
-| `BoundaryNTCP2Handshake` | `1` | Inbound and outbound NTCP2 Noise XK handshake goroutines |
-| `BoundaryNTCP2Frame` | `2` | Established NTCP2 session frame read/dispatch loops |
-| `BoundarySSU2Packet` | `3` | SSU2 UDP batch read, setup, auth, and dispatch workers |
-| `BoundaryVTLSHandshake` | `4` | Inbound and outbound VTLS TLS 1.3 handshake goroutines |
-| `BoundaryVTLSFrame` | `5` | Established VTLS session frame read/dispatch loops |
-| `BoundaryVQUICPacket` | `6` | VQUIC UDP batch read, auth, and dispatch workers |
-| `BoundaryClientConnection` | `7` | SOCKS5 and client stream relay connections |
-| `BoundaryHTTPHandler` | `8` | HTTP proxy, control server, observability, and WebUI HTTP handlers |
-| `BoundarySAMUDP` | `9` | SAM v3.3 UDP datagram ingress worker (`127.0.0.1:7655`) |
-| `BoundarySAMWorker` | `10` | SAM v3.3 TCP control, `STREAM CONNECT`, and `STREAM ACCEPT` workers |
-
-When a boundary catches a panic via `defer ingress.Recover(&err, reporter, boundary, peer)`, it converts the panic into `ErrRecoveredPanic`, captures the runtime stack trace (`debug.Stack()`), increments the observability panic counter (`ReportRecoveredPanic`), and terminates only the offending connection or packet handler.
-
----
-
-## 8. Durable Encrypted State & Tainted-Copy Fallback (`state`)
-
-Persistent router identity and destination keys are managed by `state/internal/secure_store` and `state/internal/filesystem_store`:
-
-1. **AES-256-GCM Envelope (`router.state`)**:
-   - The 32-byte master key lives in `router.keys` (`0600` permissions) and is wiped from memory (`clear(key)`) immediately after each `Load` or `Save`.
-   - `router.state` begins with a 17-byte header: `magic[4] ("IVNP") || version[1] (0x02) || nonce[12]`.
-   - The serialized `Bundle` (router Ed25519/X25519 keys, NTCP2 static key/IV, SSU2 static/intro keys, optional Veil VTLS/VQUIC static keys and ShortIDs under the `"VEIL"` tail extension, and named destination private keys and `EncryptedLeaseSet` policies) is encrypted with AES-256-GCM using `"IVNP\x02"` as Additional Authenticated Data (AAD).
-   - On both `Load` and `Save`, `validateBundle` verifies cryptographic consistency across every keypair (including a live round-trip `EncryptElGamal`/`DecryptElGamal` check for legacy destinations) before accepting the bundle.
-2. **Symlink-Safe Atomic Writes (`filesystem_store`)**:
-   - On Unix, files are opened with `O_NOFOLLOW | O_NONBLOCK`, verified to be regular files owned by `os.Getuid()` with `stat.Nlink == 1` (rejecting hard links) and `0600` permissions (`0700` for directories).
-   - On Windows, files are opened with `FILE_FLAG_OPEN_REPARSE_POINT` to detect and reject reparse points/junctions, alternate data streams (`:`), and multi-link files, and are created with an owner-only protected DACL (`D:P(A;OICI;FA;;;<owner-sid>)`).
-   - All updates write to a random `.ivnp-<hex>` temporary file, `fsync` the file, atomically rename it over the target, and `fsync` the parent directory.
-3. **Advisory Locking & Tainted-Copy Promotion**:
-   - `Store.AcquireLock()` acquires a non-blocking exclusive OS lock (`flock(LOCK_EX|LOCK_NB)` on Unix, `LockFileEx` on Windows) on `.ivnp.lock`.
-   - If another process holds `.ivnp.lock` and `TaintedCopy` is enabled, `controlplane.Controller` clones the state into an isolated `0700` temporary directory (`ivnp-tainted-*`) with fresh ephemeral router transport keys so the node can boot immediately. A background loop (`masterLockRetryLoop`, default every `15s`) polls `.ivnp.lock` and promotes the running node to master in place once the lock becomes free.
+`Store.AcquireLock()` takes a non-blocking exclusive OS lock (`flock` / `LockFileEx`) on `.ivnp.lock`. If another process already owns the state directory and `TaintedCopy` is enabled, `controlplane.Controller` clones the state into a `0700` `ivnp-tainted-*` temporary directory with fresh ephemeral transport keys so the process can boot anyway, then polls `.ivnp.lock` every 15s and promotes itself to master in place if the lock becomes free.
