@@ -675,7 +675,7 @@ func (w *vtlsWriterState) sealCurrentRecord() error {
 	}
 	hasNonKeepalive := w.hasNonKeepalive
 	w.hasNonKeepalive = false
-	maxExtra := min(maxAppRecordPayload-w.plainLen, cap(w.wireBuf)-w.recStart-tlsRecordHeaderLen-w.plainLen-1-aeadTagLen)
+	maxExtra := min(maxAppRecordPayload-w.plainLen, len(w.wireBuf)-w.recStart-tlsRecordHeaderLen-w.plainLen-1-aeadTagLen)
 	padLen := w.s.nextRecordPadLen(w.plainLen, maxExtra, hasNonKeepalive)
 	w.markDirty(w.recStart + tlsRecordHeaderLen + w.plainLen + 1 + padLen + aeadTagLen)
 	rec, err := w.s.sendCipher.SealRecordInPlaceWithPadding(w.wireBuf[w.recStart:], w.plainLen, padLen, veil.TLSRecordApplicationData)
@@ -684,7 +684,7 @@ func (w *vtlsWriterState) sealCurrentRecord() error {
 	}
 	w.recStart += len(rec)
 	w.markDirty(w.recStart)
-	w.s.sentSinceRotate += uint64(w.plainLen)
+	w.s.sentSinceRotate += uint64(w.plainLen + padLen)
 	w.plainLen = 0
 	w.recordsInBatch++
 	return nil

@@ -161,15 +161,16 @@ type vquicOutboundHandshake struct {
 }
 
 type vquicInboundPending struct {
-	state           *dataplanevquic.ServerHandshakeState
-	completedReply  []byte
-	serverFlight    [][]byte
-	remote          netip.AddrPort
-	peer            foundation.Hash
-	clientHelloHash [32]byte
-	createdAtNano   int64
-	expiresAtNano   int64
-	retransmitCount uint8
+	state                  *dataplanevquic.ServerHandshakeState
+	completedReply         []byte
+	serverFlight           [][]byte
+	remote                 netip.AddrPort
+	peer                   foundation.Hash
+	clientHelloHash        [32]byte
+	completedClientFinHash [32]byte
+	createdAtNano          int64
+	expiresAtNano          int64
+	retransmitCount        uint8
 }
 
 type vquicTrackMode uint8
@@ -3931,7 +3932,10 @@ func (m *VQUICManager) handleInboundFinished(serverSCID [dataplanevquic.ConnIDLe
 	}
 	if len(pending.completedReply) != 0 {
 		var reply []byte
-		if pending.remote == normRemote && nowNano <= pending.expiresAtNano && pending.retransmitCount < vquicMaxServerFlightRetransmits {
+		if pending.remote == normRemote &&
+			nowNano <= pending.expiresAtNano &&
+			pending.retransmitCount < vquicMaxServerFlightRetransmits &&
+			sha256.Sum256(pkt) == pending.completedClientFinHash {
 			pending.retransmitCount++
 			reply = pending.completedReply
 		}
@@ -4055,12 +4059,13 @@ func (m *VQUICManager) handleInboundFinished(serverSCID [dataplanevquic.ConnIDLe
 		m.evictOldestCompletedInboundLocked()
 	}
 	m.inboundBySCID[serverSCID] = &vquicInboundPending{
-		state:           &dataplanevquic.ServerHandshakeState{},
-		remote:          pendingRemote,
-		peer:            peerInfo.Hash(),
-		clientHelloHash: pendingCHHash,
-		expiresAtNano:   m.monoNano(now) + int64(5*time.Second),
-		completedReply:  replyPkt,
+		state:                  &dataplanevquic.ServerHandshakeState{},
+		remote:                 pendingRemote,
+		peer:                   peerInfo.Hash(),
+		clientHelloHash:        pendingCHHash,
+		completedClientFinHash: sha256.Sum256(pkt),
+		expiresAtNano:          m.monoNano(now) + int64(5*time.Second),
+		completedReply:         replyPkt,
 	}
 	m.inboundPendingCount.Store(int32(len(m.inboundBySCID)))
 	m.mu.Unlock()

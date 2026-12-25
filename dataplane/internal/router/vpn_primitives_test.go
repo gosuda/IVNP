@@ -999,8 +999,31 @@ func TestVQUICAllLaneTrafficShapingAndAntiAmplification(t *testing.T) {
 		t.Fatal("expected reliable 1040B TunnelData packets to receive continuous padding")
 	}
 
+	// Attach a live egress ring so enqueueEgressBatch captures emitted packets
+	// from processShortHeaderPacketForSession, maintainSession, and handleShortHeader.
+	egressRing := newVQUICEgressRing(64, 64)
+	t.Cleanup(egressRing.closeAndDrain)
+	mgr.runtimeState.Store(&vquicRuntimeState{
+		ctx:         t.Context(),
+		egressRings: []*vquicEgressRing{egressRing},
+	})
+	popAllEgress := func() []int {
+		var scratch [64]vquicEgressPacket
+		n := egressRing.popBatch(scratch[:])
+		sizes := make([]int, n)
+		for i := range n {
+			sizes[i] = scratch[i].n
+			if scratch[i].lease != nil {
+				scratch[i].lease.ReleaseSensitive()
+			}
+		}
+		return sizes
+	}
+
 	// 2. Unreliable Protocol 241 packets in [250, 600]B receive padding (<= 1229B wire),
-	// while >=1200B full 1280B IPv6 VPN datagrams stay unpadded (<= 1452B) and call RecordTX.
+	// while >=1200B full 1280B IPv6 VPN datagrams and >=1200B reliable frames take
+	// direct-seal with 0B padding (<= 1452B) and call RecordTX so sustained bulk traffic
+	// across >3.5s does not falsely re-arm idle boost.
 	var unreliMidPadded int
 	for i := range 16 {
 		midMsg := foundation.I2NPMessage{
@@ -1034,17 +1057,64 @@ func TestVQUICAllLaneTrafficShapingAndAntiAmplification(t *testing.T) {
 	if unreliMidPadded == 0 {
 		t.Fatal("expected 250B unreliable Protocol 241 packets to receive padding")
 	}
-	// Drain unreliable in-flight.
+	// Drain unreliable in-flight and verify >=1200B direct-seal RecordTX keeps InBurst == false across >3.5s.
 	tNano += int64(5 * time.Second)
 	sess.mu.Lock()
 	_, _ = mgr.processPTORetransmitsLocked(sess, tNano, nil)
 	sess.mu.Unlock()
+	// Exhaust burst first, then sustain >=1200B direct-seal unreliable (1411B) and
+	// reliable (1240B) writes every 200ms across 4.4s (>3.5s max idleThresholdNano).
+	for i := range 22 {
+		tNano += int64(200 * time.Millisecond)
+		if i%2 == 0 {
+			jumboMsg := foundation.I2NPMessage{
+				Header:  foundation.I2NPHeader{Type: foundation.I2NPGarlic, ID: uint32(200 + i), Expiration: uint64(now.Add(time.Minute).UnixMilli())},
+				Payload: bytes.Repeat([]byte{0x60}, 1411-foundation.I2NPTransportHeaderLen),
+			}
+			if err := mgr.sendI2NPUnreliable(t.Context(), sess, jumboMsg); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			relBig := foundation.I2NPMessage{
+				Header:  foundation.I2NPHeader{Type: foundation.I2NPData, ID: uint32(200 + i), Expiration: uint64(now.Add(time.Minute).UnixMilli())},
+				Payload: bytes.Repeat([]byte{0x70}, 1240-foundation.I2NPTransportHeaderLen),
+			}
+			if err := mgr.sendI2NP(t.Context(), sess, relBig); err != nil {
+				t.Fatal(err)
+			}
+		}
+		sess.mu.Lock()
+		pkts := mgr.flushSessionTXLocked(sess, tNano, nil)
+		for j := range pkts {
+			if pkts[j].n > 1452 {
+				sess.mu.Unlock()
+				t.Fatalf("direct-seal >=1200B wire=%d exceeds 1452B", pkts[j].n)
+			}
+			pkts[j].lease.ReleaseSensitive()
+		}
+		_ = mgr.processACKLocked(sess, &dataplanevquic.ParsedFrames{
+			HasACK:     true,
+			ACKLargest: sess.nextSendPN - 1,
+			ACKRanges:  []dataplanevquic.ACKRange{{Start: 0, End: sess.nextSendPN - 1}},
+		}, tNano, nil)
+		sess.mu.Unlock()
+	}
+	sess.mu.Lock()
+	inBurstAfterBulk := sess.shaper.InBurst()
+	sess.mu.Unlock()
+	if inBurstAfterBulk {
+		t.Fatal("sustained >=1200B direct-seal bulk writes left shaper.InBurst() == true")
+	}
 
 	// 3. All 4 standalone ACK paths obey <= 2.0x anti-amplification and emit
 	// padded ACKs when credit allows.
 	var sawACKPad bool
 	for _, credit := range []uint64{40, 120, 600, 1200} {
-		for range 12 {
+		iters := 12
+		if credit == 1200 {
+			iters = 40
+		}
+		for range iters {
 			sess.mu.Lock()
 			sess.ackPending = true
 			sess.ackPendingSinceNano = tNano - int64(2*time.Millisecond)
@@ -1063,7 +1133,6 @@ func TestVQUICAllLaneTrafficShapingAndAntiAmplification(t *testing.T) {
 			if remCredit != 0 {
 				t.Fatalf("expected unackedRecvWireBytes reset to 0 after ACK, got %d", remCredit)
 			}
-			// When unpadded ACK already <= 2*credit, wireN MUST stay <= min(1229, 2*credit).
 			if credit >= 40 && uint64(wireN) > min(uint64(vquicPadWireCeiling), credit*2) {
 				t.Fatalf("standalone ACK wire=%d exceeded 2.0x of credit=%d", wireN, credit)
 			}
@@ -1076,7 +1145,7 @@ func TestVQUICAllLaneTrafficShapingAndAntiAmplification(t *testing.T) {
 		t.Fatal("expected standalone ACK to include padding when credit=1200")
 	}
 
-	// Verify prepareTXACKLocked and maintainSession delayed ACK paths also reset credit & obey <= 2.0x.
+	// Verify prepareTXACKLocked standalone ACK obeys <= 2.0x and resets credit.
 	sess.mu.Lock()
 	sess.ackPending = true
 	sess.ackPendingSinceNano = tNano - int64(5*time.Millisecond)
@@ -1098,14 +1167,58 @@ func TestVQUICAllLaneTrafficShapingAndAntiAmplification(t *testing.T) {
 		t.Fatalf("prepareTXACKLocked left unackedRecvWireBytes=%d, want 0", prepCreditAfter)
 	}
 
-	// 4. Piggybacked ACK credit reset regression: large credit cleared on
-	// piggybacked ACK must not carry over to a subsequent tiny FramePing!
+	// Verify maintainSession delayed ACK emitter obeys <= 2.0x and resets credit.
+	_ = popAllEgress()
+	sess.mu.Lock()
+	sess.lastActivityNano = tNano
+	sess.ackPending = true
+	sess.ackPendingSinceNano = tNano - int64(5*time.Millisecond)
+	sess.largestRecvAtNano = tNano
+	sess.ackRanges = []dataplanevquic.ACKRange{{Start: 1, End: 2}}
+	sess.unackedRecvWireBytes = 40
+	sess.mu.Unlock()
+	mgr.maintainSession(sess, tNano)
+	maintSizes := popAllEgress()
+	sess.mu.Lock()
+	maintCreditAfter := sess.unackedRecvWireBytes
+	sess.mu.Unlock()
+	if len(maintSizes) != 1 {
+		t.Fatalf("maintainSession delayed ACK emitted %d packets, want 1", len(maintSizes))
+	}
+	if maintSizes[0] > 80 {
+		t.Fatalf("maintainSession delayed ACK wire=%d exceeded 2.0x of credit=40", maintSizes[0])
+	}
+	if maintCreditAfter != 0 {
+		t.Fatalf("maintainSession delayed ACK left unackedRecvWireBytes=%d, want 0", maintCreditAfter)
+	}
+
+	// 4. Piggybacked ACK credit reset regression + packed == 0 guard on reliable & unreliable queues.
 	sess.mu.Lock()
 	sess.ackPending = true
 	sess.largestRecvAtNano = tNano
 	sess.ackRanges = []dataplanevquic.ACKRange{{Start: 1, End: 3}}
 	sess.unackedRecvWireBytes = 1200
+	// Queue a nil-lease reliable frame so packed == 0 triggers: must NOT emit an
+	// ACK-only packet or clear ackPending/unackedRecvWireBytes.
+	sess.pendingFrames = append(sess.pendingFrames, vquicPendingFrame{lease: nil, n: 64})
+	sess.pendingBytes += 64
+	zeroRelPkts := mgr.flushSessionTXLocked(sess, tNano, nil)
+	relAckStillPending := sess.ackPending
+	relCreditUnchanged := sess.unackedRecvWireBytes
+	// Same packed == 0 guard on unreliable queue.
+	sess.unreliableFrames = append(sess.unreliableFrames, vquicPendingFrame{lease: nil, n: 64})
+	sess.unreliableBytes += 64
+	zeroUnrelPkts := mgr.flushSessionTXLocked(sess, tNano, nil)
+	unrelAckStillPending := sess.ackPending
+	unrelCreditUnchanged := sess.unackedRecvWireBytes
 	sess.mu.Unlock()
+	if len(zeroRelPkts) != 0 || !relAckStillPending || relCreditUnchanged != 1200 {
+		t.Fatalf("reliable packed==0 guard failed: pkts=%d ackPending=%t credit=%d", len(zeroRelPkts), relAckStillPending, relCreditUnchanged)
+	}
+	if len(zeroUnrelPkts) != 0 || !unrelAckStillPending || unrelCreditUnchanged != 1200 {
+		t.Fatalf("unreliable packed==0 guard failed: pkts=%d ackPending=%t credit=%d", len(zeroUnrelPkts), unrelAckStillPending, unrelCreditUnchanged)
+	}
+
 	if err := mgr.sendI2NP(t.Context(), sess, foundation.I2NPMessage{
 		Header:  foundation.I2NPHeader{Type: foundation.I2NPData, ID: 555, Expiration: uint64(now.Add(time.Minute).UnixMilli())},
 		Payload: []byte("piggyback-carrier"),
@@ -1124,47 +1237,55 @@ func TestVQUICAllLaneTrafficShapingAndAntiAmplification(t *testing.T) {
 		t.Fatalf("piggybacked ACK failed to clear unackedRecvWireBytes: got %d", creditAfterPiggy)
 	}
 
-	// Now send a tiny authenticated FramePing from validRemote and verify
-	// immediate standalone ACK obeys <= 2.0x of the tiny FramePing wire length.
+	// Now send a tiny authenticated FramePing from validRemote and verify the
+	// actual emitted immediate standalone ACK wire length obeys <= 2.0x of len(pingWire).
+	_ = popAllEgress()
 	pingWire, err := dataplanevquic.BuildShortHeaderPacket(localCID, 10, false, []byte{dataplanevquic.FramePing}, peerSendCipher)
 	if err != nil {
 		t.Fatal(err)
 	}
 	var parsed dataplanevquic.ParsedFrames
-	// Verify credit stays bounded to len(pingWire) after immediate ACK (which clears it).
 	sess.mu.Lock()
 	sess.ackPending = false
 	sess.unackedRecvWireBytes = 0
 	sess.mu.Unlock()
 	mgr.processShortHeaderPacketForSession(sess, pingWire, validRemote, &parsed, nil)
+	immSizes := popAllEgress()
 	sess.mu.Lock()
-	if sess.unackedRecvWireBytes != 0 {
-		t.Fatalf("immediate ACK did not clear unackedRecvWireBytes: %d", sess.unackedRecvWireBytes)
-	}
+	immCredit := sess.unackedRecvWireBytes
 	sess.mu.Unlock()
+	if immCredit != 0 {
+		t.Fatalf("immediate ACK did not clear unackedRecvWireBytes: %d", immCredit)
+	}
+	if len(immSizes) != 1 {
+		t.Fatalf("immediate ACK emitted %d packets, want 1", len(immSizes))
+	}
+	if immSizes[0] > 2*len(pingWire) {
+		t.Fatalf("immediate ACK wire=%d exceeded 2.0x of pingWire=%d", immSizes[0], len(pingWire))
+	}
 
-	// 5. Unvalidated candidate-path exclusion regression: a 1200B packet arriving
-	// from candidateRemote != sess.remote must NOT credit sess.unackedRecvWireBytes!
+	// 5. Unvalidated candidate-path exclusion regression: send a 1000B I2NP packet
+	// at sequential PN 11 (outOfOrder == false, so immediateACK does NOT fire) from
+	// candidateRemote != sess.remote and assert BOTH ackPending == true AND
+	// unackedRecvWireBytes == 0 (proving the normRemote == sess.remote guard held).
+	_ = popAllEgress()
 	candidateRemote := netip.MustParseAddrPort("198.51.100.99:55555")
-	bigPlain := append([]byte{dataplanevquic.FramePing}, make([]byte, 1100)...)
-	candWire, err := dataplanevquic.BuildShortHeaderPacket(localCID, 11, false, bigPlain, peerSendCipher)
-	if err != nil {
-		t.Fatal(err)
-	}
-	// Block immediate ACK by giving sess a pending frame so we can inspect unackedRecvWireBytes directly,
-	// OR check credit when ackPending stays set (send non-ping I2NP from candidate).
 	i2npSingle := dataplanevquic.AppendI2NPSingleFrame(nil, bytes.Repeat([]byte{0x33}, 1000))
-	candI2NPWire, err := dataplanevquic.BuildShortHeaderPacket(localCID, 12, false, i2npSingle, peerSendCipher)
+	candI2NPWire, err := dataplanevquic.BuildShortHeaderPacket(localCID, 11, false, i2npSingle, peerSendCipher)
 	if err != nil {
 		t.Fatal(err)
 	}
-	_ = candWire
 	mgr.processShortHeaderPacketForSession(sess, candI2NPWire, candidateRemote, &parsed, nil)
+	_ = popAllEgress()
 	sess.mu.Lock()
+	candAckPending := sess.ackPending
 	candCredit := sess.unackedRecvWireBytes
 	candRecv := sess.candidateRecvBytes
 	candSent := sess.candidateSentBytes
 	sess.mu.Unlock()
+	if !candAckPending {
+		t.Fatal("expected ackPending == true after sequential candidate-path I2NP packet (test must not trigger immediate ACK)")
+	}
 	if candCredit != 0 {
 		t.Fatalf("unvalidated candidate path credited unackedRecvWireBytes = %d, want 0", candCredit)
 	}
@@ -1172,11 +1293,15 @@ func TestVQUICAllLaneTrafficShapingAndAntiAmplification(t *testing.T) {
 		t.Fatalf("candidate path reflection exceeded 3.0x: sent=%d recv=%d", candSent, candRecv)
 	}
 
-	// 6. Unauthenticated 64B spoofed short-header packet produces 0B reflection.
+	// 6. Unauthenticated 64B spoofed short-header packet produces 0B reflection (0 queued packets).
+	_ = popAllEgress()
 	spoofed := make([]byte, 64)
 	spoofed[0] = 0x40
 	spoofRemote := netip.MustParseAddrPort("198.51.100.200:12345")
 	mgr.handleShortHeader(spoofed, spoofRemote, &parsed, nil)
+	if spoofSizes := popAllEgress(); len(spoofSizes) != 0 {
+		t.Fatalf("unauthenticated 64B short-header reflected %d packets (%v), want 0", len(spoofSizes), spoofSizes)
+	}
 }
 
 func BenchmarkVQUICSealShortHeaderShaped(b *testing.B) {

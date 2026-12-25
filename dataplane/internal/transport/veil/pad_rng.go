@@ -169,10 +169,14 @@ func (s *TrafficShaper) InBurst() bool {
 	return s.burstRemaining > 0 && s.maxBoostPad > 0
 }
 
-// RecordTX updates transmission timing state for bulk or direct-sealed packets
-// without drawing padding, preventing stale idle timers during bulk transfers.
+// RecordTX updates transmission timing state and decays active burst counters
+// for bulk or direct-sealed packets without drawing padding, preventing stale
+// idle timers and keeping burst decay consistent across bulk transfers.
 func (s *TrafficShaper) RecordTX(nowNano int64) {
 	s.advanceTX(nowNano)
+	if s.burstRemaining > 0 {
+		s.burstRemaining--
+	}
 }
 
 // NextPadLen advances transmission timing state and returns the padding length
@@ -182,20 +186,23 @@ func (s *TrafficShaper) NextPadLen(nowNano int64, plainLen, maxExtra, steadyThre
 	if maxExtra <= 0 {
 		return 0
 	}
+	steadyCap := 0
+	if plainLen < steadyThreshold && steadyMaxPad > 0 {
+		steadyCap = min(steadyMaxPad, steadyThreshold-plainLen, maxExtra)
+	}
 	if s.burstRemaining > 0 {
 		s.burstRemaining--
+		boostCap := 0
 		if s.maxBoostPad > 0 && plainLen < boostCeiling {
-			capPad := min(int(s.maxBoostPad), boostCeiling-plainLen, maxExtra)
-			if capPad > 0 {
-				return s.rng.NextSkewed(capPad)
-			}
+			boostCap = min(int(s.maxBoostPad), boostCeiling-plainLen, maxExtra)
 		}
-	}
-	if plainLen < steadyThreshold && steadyMaxPad > 0 {
-		capPad := min(steadyMaxPad, steadyThreshold-plainLen, maxExtra)
-		if capPad > 0 {
+		if capPad := max(boostCap, steadyCap); capPad > 0 {
 			return s.rng.NextSkewed(capPad)
 		}
+		return 0
+	}
+	if steadyCap > 0 {
+		return s.rng.NextSkewed(steadyCap)
 	}
 	return 0
 }

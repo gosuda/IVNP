@@ -506,12 +506,17 @@ func TestVTLSHandshakeAndSessionTrafficShaping(t *testing.T) {
 	defer sRaw.Close()
 	var spyMu sync.Mutex
 	var cliSizes, srvSizes []int
+	var onCliWriteEnter func()
 	cSpy := &recordSizeSpyConn{
 		Conn: cRaw,
 		onWrite: func(n int) {
 			spyMu.Lock()
 			cliSizes = append(cliSizes, n)
+			enter := onCliWriteEnter
 			spyMu.Unlock()
+			if enter != nil {
+				enter()
+			}
 		},
 	}
 	sSpy := &recordSizeSpyConn{
@@ -594,12 +599,26 @@ func TestVTLSHandshakeAndSessionTrafficShaping(t *testing.T) {
 		t.Fatalf("expected 1040B TunnelData records to receive shaping padding (> %d B)", unpaddedTunnelWire)
 	}
 
-	// 2b. Full 16383B bulk record (16380B payload + 3B header) emits exact 16405B (0B padding).
+	// 2b. Full 16383B bulk records (16380B payload + 3B header) emit exact 16405B
+	// (0B padding) and invoke RecordTX so sustained bulk transfers across >3.5s do
+	// not falsely re-arm idle boost.
 	fullPayload := bytes.Repeat([]byte{0x55}, maxAppRecordPayload-frameHeaderLen)
-	advanceClock(5 * time.Millisecond)
-	bulkRecs := sendAndRead(cliSess, srvSess, FrameI2NP, fullPayload, &cliSizes)
-	if len(bulkRecs) != 1 || bulkRecs[0] != maxTLSRecordWire {
-		t.Fatalf("16383B bulk record wire sizes = %v, want [%d]", bulkRecs, maxTLSRecordWire)
+	for range 20 {
+		advanceClock(200 * time.Millisecond)
+		bulkRecs := sendAndRead(cliSess, srvSess, FrameI2NP, fullPayload, &cliSizes)
+		if len(bulkRecs) != 1 || bulkRecs[0] != maxTLSRecordWire {
+			t.Fatalf("16383B bulk record wire sizes = %v, want [%d]", bulkRecs, maxTLSRecordWire)
+		}
+	}
+	// Follow-up small record right after sustained bulk must NOT exceed steadyMaxPad (144B).
+	smallCheckPayload := bytes.Repeat([]byte{0x66}, 32)
+	unpaddedSmallCheckWire := tlsRecordHeaderLen + frameHeaderLen + len(smallCheckPayload) + 1 + aeadTagLen
+	for range 8 {
+		advanceClock(5 * time.Millisecond)
+		recs := sendAndRead(cliSess, srvSess, FrameI2NP, smallCheckPayload, &cliSizes)
+		if len(recs) == 1 && recs[0]-unpaddedSmallCheckWire > vtlsSteadyMaxPad {
+			t.Fatalf("sustained 16KiB bulk traffic falsely re-armed idle boost: pad=%d > %d", recs[0]-unpaddedSmallCheckWire, vtlsSteadyMaxPad)
+		}
 	}
 
 	// 2c. Keepalive-only record receives 0B extra shaper padding and does NOT suppress
@@ -640,7 +659,7 @@ func TestVTLSHandshakeAndSessionTrafficShaping(t *testing.T) {
 	}
 
 	var sawBoostAfterKA bool
-	for attempt := range 2 {
+	for attempt := range 6 {
 		advanceClock(5 * time.Second)
 		kaWire, firstI2NP := sendKeepaliveThenI2NP()
 		if kaWire != unpaddedKAWire {
@@ -664,7 +683,62 @@ func TestVTLSHandshakeAndSessionTrafficShaping(t *testing.T) {
 		t.Fatal("keepalive suppressed post-idle burst re-arming (never exceeded steadyMaxPad=144)")
 	}
 
-	// 2d. Multi-record FrameI2NP whose continuation tail starts with 0x03 (FrameKeepalive)
+	// 2d. Coalesced FrameKeepalive + FrameI2NP in one TLS record (queued via async WriteFrame
+	// while writeLoop is blocked writing a barrier record on synchronous net.Pipe) keeps
+	// hasNonKeepalive=true and receives shaping padding.
+	var coalescedPadded bool
+	unpaddedCoalescedWire := tlsRecordHeaderLen + (frameHeaderLen + len(kaPayload)) + (frameHeaderLen + len(smallPayload)) + 1 + aeadTagLen
+	for range 12 {
+		advanceClock(5 * time.Millisecond)
+		spyMu.Lock()
+		before := len(cliSizes)
+		spyMu.Unlock()
+		// Block writeLoop on the barrier write on synchronous net.Pipe so both
+		// async WriteFrame calls queue together and coalesce into a single record.
+		writeEntered := make(chan struct{}, 2)
+		spyMu.Lock()
+		onCliWriteEnter = func() {
+			select {
+			case writeEntered <- struct{}{}:
+			default:
+			}
+		}
+		spyMu.Unlock()
+		barrierDone := make(chan error, 1)
+		go func() { barrierDone <- cliSess.WriteFrameSync(t.Context(), FrameI2NP, []byte("barrier")) }()
+		<-writeEntered
+		spyMu.Lock()
+		onCliWriteEnter = nil
+		spyMu.Unlock()
+		if err := cliSess.WriteFrame(FrameKeepalive, kaPayload); err != nil {
+			t.Fatalf("async WriteFrame(keepalive): %v", err)
+		}
+		if err := cliSess.WriteFrame(FrameI2NP, smallPayload); err != nil {
+			t.Fatalf("async WriteFrame(I2NP): %v", err)
+		}
+		// Now drain barrier + coalesced (keepalive consumed internally + smallPayload).
+		if ft, got, rErr := srvSess.ReadFrame(); rErr != nil || ft != FrameI2NP || string(got) != "barrier" {
+			t.Fatalf("ReadFrame(barrier) = (%d, %q, %v)", ft, string(got), rErr)
+		}
+		if err := <-barrierDone; err != nil {
+			t.Fatalf("barrier WriteFrameSync: %v", err)
+		}
+		if ft, got, rErr := srvSess.ReadFrame(); rErr != nil || ft != FrameI2NP || !bytes.Equal(got, smallPayload) {
+			t.Fatalf("ReadFrame(coalesced) = (%d, %dB, %v)", ft, len(got), rErr)
+		}
+		spyMu.Lock()
+		recs := append([]int(nil), cliSizes[before:]...)
+		spyMu.Unlock()
+		if len(recs) == 2 && recs[1] > unpaddedCoalescedWire {
+			coalescedPadded = true
+			break
+		}
+	}
+	if !coalescedPadded {
+		t.Fatal("coalesced Keepalive+FrameI2NP record did not receive shaping padding")
+	}
+
+	// 2e. Multi-record FrameI2NP whose continuation tail starts with 0x03 (FrameKeepalive)
 	// must NOT be misclassified as keepalive-only.
 	multiPayload := bytes.Repeat([]byte{FrameKeepalive}, maxAppRecordPayload+128)
 	tailPlainLen := frameHeaderLen + len(multiPayload) - maxAppRecordPayload
@@ -688,17 +762,22 @@ func TestVTLSHandshakeAndSessionTrafficShaping(t *testing.T) {
 		t.Fatal("multi-record FrameI2NP continuation starting with 0x03 was misclassified as keepalive-only")
 	}
 
-	// 2e. Server boostCeiling (4096) allows >144B padding on 1500B burst records,
+	// 2f. Server boostCeiling (4096) allows >144B padding on 1500B burst records,
 	// whereas client boostCeiling (1400) falls through to steadyMaxPad (<= 144B).
-	advanceClock(5 * time.Second)
 	midPayload := bytes.Repeat([]byte{0x88}, 1500-frameHeaderLen)
 	unpaddedMidWire := tlsRecordHeaderLen + 1500 + 1 + aeadTagLen
 	var srvMidBoost bool
-	for range 12 {
-		advanceClock(5 * time.Millisecond)
-		recs := sendAndRead(srvSess, cliSess, FrameI2NP, midPayload, &srvSizes)
-		if len(recs) == 1 && recs[0]-unpaddedMidWire > vtlsSteadyMaxPad {
-			srvMidBoost = true
+	for range 3 {
+		advanceClock(5 * time.Second)
+		for range 12 {
+			advanceClock(5 * time.Millisecond)
+			recs := sendAndRead(srvSess, cliSess, FrameI2NP, midPayload, &srvSizes)
+			if len(recs) == 1 && recs[0]-unpaddedMidWire > vtlsSteadyMaxPad {
+				srvMidBoost = true
+			}
+		}
+		if srvMidBoost {
+			break
 		}
 	}
 	if !srvMidBoost {

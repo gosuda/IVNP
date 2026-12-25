@@ -290,6 +290,77 @@ func TestTrafficShaperStateMachineAndInvariants(t *testing.T) {
 	if !triggered {
 		t.Fatal("expected sparse-trickle rollover to trigger mini-boost within 64 windows")
 	}
+
+	// Burst continuity across (1256, 1400): burst padding must never undercut
+	// steadyCap (144B) as plainLen approaches client boostCeiling (1400).
+	shCont := TrafficShaper{
+		rng:               SmallPadRNG{state: smallPadFallbackSeed},
+		idleThresholdNano: int64(2 * time.Second),
+		maxBoostPad:       500,
+		burstRemaining:    200,
+	}
+	var maxSeenNearCeiling int
+	tCont := int64(time.Second)
+	for range 128 {
+		tCont += int64(time.Millisecond)
+		v := shCont.NextPadLen(tCont, 1399, 1000, 2176, 144, 1400)
+		if v > 144 {
+			t.Fatalf("NextPadLen(plainLen=1399) = %d > steadyCap 144", v)
+		}
+		if v > maxSeenNearCeiling {
+			maxSeenNearCeiling = v
+		}
+	}
+	if maxSeenNearCeiling < 64 {
+		t.Fatalf("burst padding collapsed near boostCeiling=1400: max pad at plainLen=1399 was %d", maxSeenNearCeiling)
+	}
+
+	// RecordTX decays burstRemaining consistently across full-sized bulk writes.
+	shBulk := TrafficShaper{
+		rng:               SmallPadRNG{state: smallPadFallbackSeed},
+		idleThresholdNano: int64(2 * time.Second),
+		maxBoostPad:       500,
+		burstRemaining:    4,
+	}
+	tDecay := int64(time.Second)
+	for range 4 {
+		tDecay += int64(10 * time.Millisecond)
+		shBulk.RecordTX(tDecay)
+	}
+	if shBulk.InBurst() {
+		t.Fatal("expected RecordTX to decay burstRemaining to 0 across bulk writes")
+	}
+}
+
+func TestNewTrafficShaperConstructorBounds(t *testing.T) {
+	for range 64 {
+		u := NewTrafficShaper(TransportVQUIC, false)
+		if u.idleThresholdNano < int64(1500*time.Millisecond) || u.idleThresholdNano > int64(3500*time.Millisecond) {
+			t.Fatalf("VQUIC idleThresholdNano = %v out of [1500ms, 3500ms]", time.Duration(u.idleThresholdNano))
+		}
+		if u.burstRemaining < 8 || u.burstRemaining > 16 {
+			t.Fatalf("VQUIC burstRemaining = %d out of [8, 16]", u.burstRemaining)
+		}
+		if u.maxBoostPad < 280 || u.maxBoostPad > 520 {
+			t.Fatalf("VQUIC maxBoostPad = %d out of [280, 520]", u.maxBoostPad)
+		}
+
+		tc := NewTrafficShaper(TransportVTLS, false)
+		if tc.maxBoostPad < 384 || tc.maxBoostPad > 640 {
+			t.Fatalf("VTLS client maxBoostPad = %d out of [384, 640]", tc.maxBoostPad)
+		}
+		if tc.burstRemaining < 8 || tc.burstRemaining > 16 {
+			t.Fatalf("VTLS client burstRemaining = %d out of [8, 16]", tc.burstRemaining)
+		}
+
+		ts := NewTrafficShaper(TransportVTLS, true)
+		if ts.maxBoostPad < 512 || ts.maxBoostPad > 1024 {
+			t.Fatalf("VTLS server maxBoostPad = %d out of [512, 1024]", ts.maxBoostPad)
+		}
+		if ts.burstRemaining < 8 || ts.burstRemaining > 16 {
+			t.Fatalf("VTLS server burstRemaining = %d out of [8, 16]", ts.burstRemaining)
+		}
+	}
 }
 
 func BenchmarkSmallPadRNGNextSkewed(b *testing.B) {
