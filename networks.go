@@ -1162,6 +1162,14 @@ func networkPlan(cfg RouterConfig) ([]NetworkConfig, string, error) {
 		return nil, "", invalidConfig("Networks")
 	}
 	networks := append([]NetworkConfig(nil), cfg.Networks...)
+	planOK := false
+	defer func() {
+		if !planOK {
+			for i := range networks {
+				clear(networks[i].PartitionKey[:])
+			}
+		}
+	}()
 	names := make(map[string]struct{}, len(networks))
 	netIDs := make(map[uint32]struct{}, len(networks))
 	for i := range networks {
@@ -1275,6 +1283,7 @@ func networkPlan(cfg RouterConfig) ([]NetworkConfig, string, error) {
 	if err != nil {
 		return nil, "", err
 	}
+	planOK = true
 	return networks, def, nil
 }
 
@@ -1488,6 +1497,11 @@ func networkSpecs(cfg RouterConfig) ([]node.NetworkSpec, string, error) {
 	if err != nil {
 		return nil, "", err
 	}
+	defer func() {
+		for i := range networks {
+			clear(networks[i].PartitionKey[:])
+		}
+	}()
 	if cfg.Limits.MaxDestinations < 1 {
 		return nil, "", invalidConfig("Limits.MaxDestinations")
 	}
@@ -1516,9 +1530,6 @@ func networkSpecs(cfg RouterConfig) ([]node.NetworkSpec, string, error) {
 	specs := make([]node.NetworkSpec, 0, len(networks))
 	specsBuilt := false
 	defer func() {
-		for i := range networks {
-			clear(networks[i].PartitionKey[:])
-		}
 		if !specsBuilt {
 			for i := range specs {
 				clear(specs[i].Operating.Network.PartitionKey[:])
@@ -1700,6 +1711,7 @@ func networkSpecs(cfg RouterConfig) ([]node.NetworkSpec, string, error) {
 			}
 		}
 		operating.Network.PartitionKey = nc.PartitionKey
+		clear(nc.PartitionKey[:])
 		specs = append(specs, node.NetworkSpec{Name: nc.Name, Operating: operating, Options: options})
 	}
 	specsBuilt = true

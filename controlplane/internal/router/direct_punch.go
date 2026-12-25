@@ -174,6 +174,8 @@ type DirectPunchCoordinator struct {
 	// +checklocks:mu
 	cancelSeq uint64
 	// +checklocks:mu
+	prunedCancelSeq uint64
+	// +checklocks:mu
 	peerCancelSeq map[foundation.Hash]uint64
 	// +checklocks:mu
 	inFlightPromotes map[foundation.Hash][]*directPunchPromoteOp
@@ -361,24 +363,18 @@ func (c *DirectPunchCoordinator) currentCancelSeq() uint64 {
 
 // +checklocks:c.mu
 func (c *DirectPunchCoordinator) isPeerCanceledLocked(peer foundation.Hash, sinceSeq uint64) bool {
-	return c.peerCancelSeq[peer] > sinceSeq
+	return c.peerCancelSeq[peer] > sinceSeq || c.prunedCancelSeq > sinceSeq
 }
 
 // +checklocks:c.mu
 func (c *DirectPunchCoordinator) prunePeerCancelSeqLocked() {
-	minSeq := c.cancelSeq
-	for _, offer := range c.activeOffers {
-		if offer != nil && offer.startCancelSeq < minSeq {
-			minSeq = offer.startCancelSeq
-		}
+	if c.cancelSeq <= 512 {
+		return
 	}
-	for _, resp := range c.pendingResponder {
-		if resp != nil && resp.startCancelSeq < minSeq {
-			minSeq = resp.startCancelSeq
-		}
-	}
+	cutoff := c.cancelSeq - 512
 	for p, seq := range c.peerCancelSeq {
-		if seq <= minSeq {
+		if seq <= cutoff {
+			c.prunedCancelSeq = max(c.prunedCancelSeq, seq)
 			delete(c.peerCancelSeq, p)
 		}
 	}

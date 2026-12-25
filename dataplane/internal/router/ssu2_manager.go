@@ -1722,6 +1722,8 @@ var (
 // Start takes ownership of bindings.SSU2 and begins receiving authenticated
 // UDP packets. A local signed SSU2 RouterInfo address must bind both configured
 // key materials before the manager will process network traffic.
+//
+// +checklocksexclude:m.mu
 func (m *SSU2Manager) Start(parent context.Context, bindings TransportBindings) error {
 	if bindings.SSU2 == nil || bindings.LocalInfo == nil ||
 		bindings.HandleI2NPContext == nil || bindings.Clock == nil {
@@ -1992,6 +1994,8 @@ func (m *SSU2Manager) Close() error {
 
 // Wait blocks until packet reception has stopped. After it returns, manager
 // permanent key copies have been overwritten.
+//
+// +checklocksexclude:m.mu
 func (m *SSU2Manager) Wait() error {
 	m.mu.Lock()
 	started, done := m.started, m.done

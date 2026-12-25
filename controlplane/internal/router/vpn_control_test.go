@@ -245,4 +245,35 @@ func TestDirectPunchCancelPeerAndCooldownOnUnreachableNAT(t *testing.T) {
 	if stillAllowed != nil {
 		t.Fatal("expected beginPromoteOpLocked with pre-cancel sequence to return nil after CancelPeer")
 	}
+
+	// Verify CancelPeer past the 1024-entry pruning threshold preserves both the
+	// just-canceled peer and any concurrent pre-prune startSeq lookups without
+	// leaving peerCancelSeq unbounded or falsely blocking post-prune peers.
+	inFlightStartSeq := coord.currentCancelSeq()
+	var lastPeer foundation.Hash
+	for i := range 1030 {
+		var p foundation.Hash
+		p[0] = byte(i >> 8)
+		p[1] = byte(i)
+		p[2] = 0xaa
+		lastPeer = p
+		coord.CancelPeer(p)
+	}
+	postPruneSeq := coord.currentCancelSeq()
+	coord.mu.Lock()
+	mapLen := len(coord.peerCancelSeq)
+	lastCanceled := coord.isPeerCanceledLocked(lastPeer, inFlightStartSeq)
+	earlyPeer := foundation.Hash{0, 1, 0xaa}
+	earlyCanceled := coord.isPeerCanceledLocked(earlyPeer, inFlightStartSeq)
+	freshUncanceled := coord.isPeerCanceledLocked(foundation.Hash{0xff, 0xff}, postPruneSeq)
+	coord.mu.Unlock()
+	if mapLen > 1024 {
+		t.Fatalf("peerCancelSeq len = %d after 1030 revocations, want <= 1024", mapLen)
+	}
+	if !lastCanceled || !earlyCanceled {
+		t.Fatalf("post-prune cancel checks = (last=%t, early=%t), want (true, true)", lastCanceled, earlyCanceled)
+	}
+	if freshUncanceled {
+		t.Fatal("post-prune startSeq for an uncanceled peer was falsely treated as canceled")
+	}
 }

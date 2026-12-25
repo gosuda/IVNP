@@ -3983,21 +3983,24 @@ func (m *VQUICManager) handleInboundFinished(serverSCID [dataplanevquic.ConnIDLe
 		return true
 	}
 	m.mu.Lock()
-	if !m.closed {
-		_, completedTotal, _ := m.inboundPendingCountsLocked(netip.Addr{})
-		if completedTotal >= m.maxPending {
-			m.evictOldestCompletedInboundLocked()
-		}
-		m.inboundBySCID[serverSCID] = &vquicInboundPending{
-			state:           &dataplanevquic.ServerHandshakeState{},
-			remote:          pendingRemote,
-			peer:            peerInfo.Hash(),
-			clientHelloHash: pendingCHHash,
-			expiresAtNano:   m.monoNano(now) + int64(5*time.Second),
-			completedReply:  replyPkt,
-		}
-		m.inboundPendingCount.Store(int32(len(m.inboundBySCID)))
+	if m.closed || m.admissionGen.Load() != admitGen || m.sessionsByPeer[peerInfo.Hash()] != sess {
+		m.mu.Unlock()
+		m.unregisterCID(serverSCID)
+		return true
 	}
+	_, completedTotal, _ := m.inboundPendingCountsLocked(netip.Addr{})
+	if completedTotal >= m.maxPending {
+		m.evictOldestCompletedInboundLocked()
+	}
+	m.inboundBySCID[serverSCID] = &vquicInboundPending{
+		state:           &dataplanevquic.ServerHandshakeState{},
+		remote:          pendingRemote,
+		peer:            peerInfo.Hash(),
+		clientHelloHash: pendingCHHash,
+		expiresAtNano:   m.monoNano(now) + int64(5*time.Second),
+		completedReply:  replyPkt,
+	}
+	m.inboundPendingCount.Store(int32(len(m.inboundBySCID)))
 	m.mu.Unlock()
 	_ = m.writeUDP(remote, replyPkt)
 	if scheduleTX {
