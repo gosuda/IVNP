@@ -172,6 +172,8 @@ type DirectPunchCoordinator struct {
 	// +checklocks:mu
 	responderCooldowns map[directPunchPairKey]time.Time
 	// +checklocks:mu
+	directPromoteCooldowns map[directPunchPairKey]time.Time
+	// +checklocks:mu
 	cancelSeq uint64
 	// +checklocks:mu
 	prunedCancelSeq uint64
@@ -195,24 +197,25 @@ func NewDirectPunchCoordinator(cfg DirectPunchCoordinatorConfig) *DirectPunchCoo
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &DirectPunchCoordinator{
-		localRouter:        cfg.LocalRouter,
-		networkID:          cfg.NetworkID,
-		localInfo:          cfg.LocalInfo,
-		database:           cfg.Database,
-		vquic:              cfg.VQUIC,
-		ensureSession:      cfg.EnsureSession,
-		hasSession:         cfg.HasSession,
-		clock:              clock,
-		metrics:            cfg.Metrics,
-		logger:             cfg.Logger,
-		coordCtx:           ctx,
-		coordCancel:        cancel,
-		sessionEvents:      make(chan foundation.Hash, directPunchSessionEventCap),
-		responderSem:       make(chan struct{}, directPunchMaxResponderSlots),
-		destinations:       make(map[foundation.Hash]*directPunchDestEntry),
-		activeOffers:       make(map[directPunchPairKey]*directPunchOfferState),
-		cooldowns:          make(map[directPunchPairKey]time.Time),
-		responderCooldowns: make(map[directPunchPairKey]time.Time),
+		localRouter:            cfg.LocalRouter,
+		networkID:              cfg.NetworkID,
+		localInfo:              cfg.LocalInfo,
+		database:               cfg.Database,
+		vquic:                  cfg.VQUIC,
+		ensureSession:          cfg.EnsureSession,
+		hasSession:             cfg.HasSession,
+		clock:                  clock,
+		metrics:                cfg.Metrics,
+		logger:                 cfg.Logger,
+		coordCtx:               ctx,
+		coordCancel:            cancel,
+		sessionEvents:          make(chan foundation.Hash, directPunchSessionEventCap),
+		responderSem:           make(chan struct{}, directPunchMaxResponderSlots),
+		destinations:           make(map[foundation.Hash]*directPunchDestEntry),
+		activeOffers:           make(map[directPunchPairKey]*directPunchOfferState),
+		cooldowns:              make(map[directPunchPairKey]time.Time),
+		responderCooldowns:     make(map[directPunchPairKey]time.Time),
+		directPromoteCooldowns: make(map[directPunchPairKey]time.Time),
 	}
 }
 
@@ -445,6 +448,7 @@ func (c *DirectPunchCoordinator) ResetCooldowns() {
 	c.mu.Lock()
 	clear(c.cooldowns)
 	clear(c.responderCooldowns)
+	clear(c.directPromoteCooldowns)
 	clear(c.responderRateRing[:])
 	c.responderRateHead = 0
 	c.mu.Unlock()
@@ -476,6 +480,7 @@ func (c *DirectPunchCoordinator) Close() {
 		c.pendingResponderCount.Store(0)
 		clear(c.cooldowns)
 		clear(c.responderCooldowns)
+		clear(c.directPromoteCooldowns)
 		clear(c.peerCancelSeq)
 		c.mu.Unlock()
 
@@ -569,6 +574,10 @@ func (c *DirectPunchCoordinator) MaybeStartPunch(localDest, remoteDest foundatio
 			c.mu.Unlock()
 			return
 		}
+		if until, ok := c.directPromoteCooldowns[key]; ok && now.Before(until) {
+			c.mu.Unlock()
+			return
+		}
 		startSeq := c.cancelSeq
 		entry.wg.Add(1)
 		c.wg.Add(1)
@@ -578,7 +587,7 @@ func (c *DirectPunchCoordinator) MaybeStartPunch(localDest, remoteDest foundatio
 		if !ok || gw == c.localRouter || !c.hasFreshDirectSession(gw) {
 			c.mu.Lock()
 			if !c.closed {
-				c.setCooldownLocked(c.cooldowns, key, now.Add(15*time.Second), now)
+				c.setCooldownLocked(c.directPromoteCooldowns, key, now.Add(15*time.Second), now)
 			}
 			c.mu.Unlock()
 			entry.wg.Done()
