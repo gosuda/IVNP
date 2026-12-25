@@ -10,12 +10,15 @@ import (
 
 	"gosuda.org/ivnp/dataplane"
 	"gosuda.org/ivnp/foundation"
+	"gosuda.org/ivnp/interfaces/destination"
+	"gosuda.org/ivnp/observability"
 )
 
 type blockingTestTransport struct {
 	dataplane.RouterTransportManager
 	ensureStarted chan struct{}
 	ensureErr     error
+	ensureResult  chan error
 	disconnected  atomic.Int32
 	ensureCalls   atomic.Int32
 }
@@ -54,6 +57,14 @@ func (b *blockingTestTransport) EnsureSession(ctx context.Context, _ foundation.
 	}
 	if b.ensureErr != nil {
 		return b.ensureErr
+	}
+	if b.ensureResult != nil {
+		select {
+		case err := <-b.ensureResult:
+			return err
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
 	<-ctx.Done()
 	return ctx.Err()
@@ -122,6 +133,53 @@ func TestTransportMuxDisconnectCancelsWithoutRetryAndDenyFailsFast(t *testing.T)
 	}
 	if primaryBlock.ensureCalls.Load() != 1 {
 		t.Fatalf("primary EnsureSession calls = %d, want 1 (must not retry after DisconnectPeer)", primaryBlock.ensureCalls.Load())
+	}
+}
+
+func TestTransportMuxAlternateDenyKeepsPrimaryWaiting(t *testing.T) {
+	peer := foundation.Hash{9}
+	primaryStarted := make(chan struct{}, 1)
+	alternateStarted := make(chan struct{}, 1)
+	primaryResult := make(chan error, 1)
+	alternateResult := make(chan error, 1)
+	primary := &blockingTestTransport{ensureStarted: primaryStarted, ensureResult: primaryResult}
+	alternate := &blockingTestTransport{ensureStarted: alternateStarted, ensureResult: alternateResult}
+	mux := &TransportMux{}
+	type fallbackResult struct {
+		manager dataplane.RouterTransportManager
+		err     error
+	}
+	done := make(chan fallbackResult, 1)
+	go func() {
+		manager, err := mux.establishSessionWithFallback(t.Context(), peer, primary, alternate, 20*time.Millisecond)
+		done <- fallbackResult{manager: manager, err: err}
+	}()
+
+	for _, started := range []chan struct{}{primaryStarted, alternateStarted} {
+		select {
+		case <-started:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for both fallback transports to start")
+		}
+	}
+	alternateResult <- dataplane.RouterErrPeerDenied
+	select {
+	case result := <-done:
+		t.Fatalf("alternate denial finished fallback before the primary: manager=%v err=%v", result.manager, result.err)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	primaryResult <- nil
+	select {
+	case result := <-done:
+		if result.err != nil {
+			t.Fatalf("fallback err = %v, want nil", result.err)
+		}
+		if result.manager != primary {
+			t.Fatal("fallback did not keep the allowed primary transport")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for the allowed primary transport")
 	}
 }
 
@@ -275,5 +333,142 @@ func TestDirectPunchCancelPeerAndCooldownOnUnreachableNAT(t *testing.T) {
 	}
 	if freshUncanceled {
 		t.Fatal("post-prune startSeq for an uncanceled peer was falsely treated as canceled")
+	}
+}
+
+var errDirectPunchTestDial = errors.New("dial failed")
+
+type directPunchTestSubscription struct{}
+
+func (directPunchTestSubscription) Receive(ctx context.Context) (*destination.ReceivedMessage, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+func (directPunchTestSubscription) Close() error { return nil }
+
+func signedDirectPunchRouterInfo(t *testing.T, networkID uint32) ([]byte, foundation.Hash) {
+	t.Helper()
+	local, err := foundation.GenerateLocalAddress()
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner, err := NewLocalRouterInfo(LocalRouterInfoConfig{NetworkID: networkID, Local: local, RouterVersion: "direct-punch-test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pk := foundation.EncodeI2PBase64(make([]byte, 32))
+	if err = owner.ReplaceAddresses([]PublishedAddress{{Transport: "VQUIC", Cost: 3, Options: []MappingOption{
+		{Key: "host", Value: "127.0.0.1"},
+		{Key: "pk", Value: pk},
+		{Key: "port", Value: "14443"},
+		{Key: "v", Value: "2"},
+	}}}); err != nil {
+		t.Fatal(err)
+	}
+	owner.SetReachability(ReachabilityReachable)
+	if err = owner.Publish(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	return append([]byte(nil), owner.Snapshot().Bytes()...), owner.Hash()
+}
+
+func waitDirectPunchEntry(t *testing.T, entry *directPunchDestEntry) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		entry.wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("direct punch attempt did not finish")
+	}
+}
+
+func TestDirectPunchReverseDialFailureCountsMetric(t *testing.T) {
+	wire, gateway := signedDirectPunchRouterInfo(t, 77)
+	metrics := observability.NewRegistry()
+	coord := NewDirectPunchCoordinator(DirectPunchCoordinatorConfig{
+		LocalRouter: foundation.Hash{1},
+		NetworkID:   77,
+		EnsureSession: func(context.Context, foundation.Hash) error {
+			return errDirectPunchTestDial
+		},
+		Metrics: metrics,
+	})
+	defer func() {
+		coord.Close()
+		coord.Wait()
+	}()
+	entryCtx, entryCancel := context.WithCancel(context.Background())
+	defer entryCancel()
+	localDest := foundation.Hash{2}
+	remoteDest := foundation.Hash{3}
+	entry := &directPunchDestEntry{localDest: localDest, sub: directPunchTestSubscription{}, ctx: entryCtx, cancel: entryCancel}
+	coord.mu.Lock()
+	coord.destinations[localDest] = entry
+	coord.mu.Unlock()
+	key := directPunchPairKey{localDest: localDest, remoteDest: remoteDest}
+
+	coord.handleReverseConnectOffer(entry, remoteDest, gateway, key, directPunchWireMessage{routerInfo: wire}, 0)
+	waitDirectPunchEntry(t, entry)
+	snapshot := metrics.Snapshot()
+	if snapshot.Transport.VQUICDirectPunchFailures != 1 {
+		t.Fatalf("direct punch failures = %d, want 1", snapshot.Transport.VQUICDirectPunchFailures)
+	}
+}
+
+func TestDirectPunchAcceptDialFailureCountsMetric(t *testing.T) {
+	wire, gateway := signedDirectPunchRouterInfo(t, 77)
+	metrics := observability.NewRegistry()
+	vquicMgr, err := dataplane.RouterNewVQUICManager(dataplane.RouterVQUICManagerConfig{
+		NetworkID:     77,
+		StaticPrivate: make([]byte, 32),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = vquicMgr.Close()
+		_ = vquicMgr.Wait()
+	}()
+	coord := NewDirectPunchCoordinator(DirectPunchCoordinatorConfig{
+		LocalRouter: foundation.Hash{1},
+		NetworkID:   77,
+		VQUIC:       vquicMgr,
+		Metrics:     metrics,
+	})
+	defer func() {
+		coord.Close()
+		coord.Wait()
+	}()
+	entryCtx, entryCancel := context.WithCancel(context.Background())
+	defer entryCancel()
+	localDest := foundation.Hash{2}
+	remoteDest := foundation.Hash{3}
+	entry := &directPunchDestEntry{localDest: localDest, sub: directPunchTestSubscription{}, ctx: entryCtx, cancel: entryCancel}
+	key := directPunchPairKey{localDest: localDest, remoteDest: remoteDest}
+	offerCtx, offerCancel := context.WithCancel(entryCtx)
+	defer offerCancel()
+	coord.mu.Lock()
+	coord.destinations[localDest] = entry
+	coord.activeOffers[key] = &directPunchOfferState{
+		state:         punchStateOfferSent,
+		remoteGateway: gateway,
+		ctx:           offerCtx,
+		cancel:        offerCancel,
+		done:          make(chan struct{}),
+	}
+	coord.mu.Unlock()
+
+	coord.handleAccept(entry, remoteDest, directPunchWireMessage{
+		routerInfo: wire,
+		extAddr:    netip.MustParseAddrPort("127.0.0.1:14443"),
+	})
+	waitDirectPunchEntry(t, entry)
+	snapshot := metrics.Snapshot()
+	if snapshot.Transport.VQUICDirectPunchFailures != 1 {
+		t.Fatalf("direct punch failures = %d, want 1", snapshot.Transport.VQUICDirectPunchFailures)
 	}
 }

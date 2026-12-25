@@ -110,7 +110,7 @@ Transports only dial IP literals from `RouterInfo` and never resolve hostnames. 
 
 Three ways to seed a private mesh without touching public reseed servers:
 
-1. Programmatic or HTTP peer exchange: export signed `RouterInfo` bytes via `router.ExportLocalRouterInfo("mesh")` (or `GET /router-info` / `GET /api/router-info` on `ivnpd`) and feed them into peers via `WithPeerSeeds` at boot or `router.ImportRouterInfo` / `POST /peers/import` at runtime (e.g. over mDNS, QR code, or your own coordinator).
+1. Programmatic or HTTP peer exchange: export signed `RouterInfo` bytes via `router.ExportLocalRouterInfo("mesh")` (or `GET /router-info` / `GET /api/router-info` on `ivnpd`) and feed them into peers via `WithPeerSeeds` at boot or `router.ImportRouterInfo` / `POST /peers/import` at runtime (e.g. over mDNS, QR code, or your own coordinator). When one record offers several enabled transports, import admission accepts it if the callback permits at least one of those transports; transport-specific denials still apply when each session is established.
 2. Static `.dat` files on disk: list up to 64 comma-separated paths in `[netdb] bootstrap_router_info_files`. Signatures and `netId` are checked on load.
 3. Private `ivnp-reseed`: run `cmd/ivnp-reseed -dedicated-netids 42` and point nodes at `WithReseedURLs("https://reseed.internal.example/i2pseeds.su3?netid=42")` plus `WithTrustedReseedCerts(certPEM)`. The `?netid=<NetworkID>` query parameter is mandatory and checked at validation.
 
