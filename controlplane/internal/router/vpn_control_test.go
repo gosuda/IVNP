@@ -14,6 +14,8 @@ import (
 	"gosuda.org/ivnp/observability"
 )
 
+var errReverseDialUnavailable = errors.New("reverse dial unavailable")
+
 type blockingTestTransport struct {
 	dataplane.RouterTransportManager
 	ensureStarted chan struct{}
@@ -201,7 +203,10 @@ func TestDirectPunchCancelPeerAndCooldownOnUnreachableNAT(t *testing.T) {
 		LocalRouter: foundation.Hash{1},
 		NetworkID:   77,
 		VQUIC:       vquicMgr,
-		Clock:       func() time.Time { return now },
+		EnsureSession: func(context.Context, foundation.Hash) error {
+			return errReverseDialUnavailable
+		},
+		Clock: func() time.Time { return now },
 	})
 	defer func() {
 		coord.Close()
@@ -249,23 +254,36 @@ func TestDirectPunchCancelPeerAndCooldownOnUnreachableNAT(t *testing.T) {
 
 	// Verify MaybeStartPunch records cooldown when !isReachable && !hasEIM.
 	db, _ := muxTestVeilPeer(t, 77, true, false, false, false)
-	coord.mu.Lock()
-	coord.destinations[localDest] = &directPunchDestEntry{
+	punchEntry := &directPunchDestEntry{
 		localDest: localDest,
 		sender:    &StreamingTunnelSender{database: db, now: func() uint64 { return uint64(now.UnixMilli()) }},
 		ctx:       entryCtx,
 		cancel:    entryCancel,
 	}
+	coord.mu.Lock()
+	coord.destinations[localDest] = punchEntry
 	coord.mu.Unlock()
 	_ = netip.AddrPort{}
 	coord.MaybeStartPunch(localDest, remoteDest)
 	coord.mu.Lock()
-	until, hasCooldown := coord.cooldowns[key]
-	delete(coord.destinations, localDest)
+	until, hasCooldown := coord.directPromoteCooldowns[key]
 	coord.mu.Unlock()
 	if !hasCooldown || !until.After(now) {
 		t.Fatalf("expected cooldown after !isReachable && !hasEIM miss, got has=%t until=%v", hasCooldown, until)
 	}
+
+	// A failed direct-session fast-path probe sends no offer and must not suppress
+	// the reverse-connect path when the reachable peer initiates one.
+	reverseWire, reverseGateway := signedDirectPunchRouterInfo(t, 77)
+	coord.handleReverseConnectOffer(punchEntry, remoteDest, reverseGateway, key, directPunchWireMessage{routerInfo: reverseWire}, 0)
+	coord.mu.Lock()
+	_, reverseAccepted := coord.activeOffers[key]
+	delete(coord.destinations, localDest)
+	coord.mu.Unlock()
+	if !reverseAccepted {
+		t.Fatal("reverse-connect offer was suppressed by a local direct-promotion miss")
+	}
+	waitDirectPunchEntry(t, punchEntry)
 
 	// Verify CancelPeer cancels and waits for an in-flight promotion op, and
 	// marks peer canceled for any offer created before CancelPeer.
