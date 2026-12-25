@@ -1,7 +1,6 @@
 package vtls
 
 import (
-	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/binary"
@@ -13,7 +12,6 @@ import (
 	"time"
 
 	"gosuda.org/ivnp/dataplane/internal/transport/veil"
-	"gosuda.org/ivnp/internal/parallelism"
 	"gosuda.org/ivnp/internal/pool"
 )
 
@@ -82,7 +80,7 @@ type Session struct {
 	sendCipher      *TrafficCipher
 	sentSinceRotate uint64
 	keyUpdateTarget uint64
-	padRNG          uint64
+	padRNG          veil.SmallPadRNG
 	padSmallRecords bool
 	sendRotations   atomic.Uint64
 
@@ -123,39 +121,11 @@ type Session struct {
 	closeOnce        sync.Once
 }
 
-func seedPadRNG() uint64 {
-	const fallbackSeed = uint64(0x9e3779b97f4a7c15)
-	if parallelism.Deterministic() {
-		return fallbackSeed
-	}
-	var b [8]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		return fallbackSeed
-	}
-	v := binary.LittleEndian.Uint64(b[:])
-	if v == 0 {
-		return fallbackSeed
-	}
-	return v
-}
-
 func (s *Session) nextSmallRecordPadLen(plainLen, maxExtra int) int {
 	if !s.padSmallRecords || plainLen >= vtlsSmallRecordThreshold || maxExtra <= 0 {
 		return 0
 	}
-	x := cmp.Or(s.padRNG, uint64(0x9e3779b97f4a7c15))
-	x ^= x << 13
-	x ^= x >> 7
-	x ^= x << 17
-	s.padRNG = x
-	// Triangular / centered sample in [0, vtlsMaxSmallRecordPad] via two halves.
-	a := int(x & 0x1f)
-	b := int((x >> 8) & 0x1f)
-	pad := a + b
-	if pad > vtlsMaxSmallRecordPad {
-		pad = vtlsMaxSmallRecordPad
-	}
-	return min(pad, maxExtra)
+	return s.padRNG.Next(min(vtlsMaxSmallRecordPad, maxExtra))
 }
 
 func nextKeyUpdateTarget() uint64 {
@@ -201,7 +171,7 @@ func newSessionWithCiphers(conn net.Conn, negotiatedGroup uint16, sendCipher, re
 		negotiatedSuite: suite,
 		sendCipher:      sendCipher,
 		keyUpdateTarget: nextKeyUpdateTarget(),
-		padRNG:          seedPadRNG(),
+		padRNG:          veil.NewSmallPadRNG(),
 		padSmallRecords: padSmallRecords,
 		writeQueue: vtlsWriteQueue{
 			notify: make(chan struct{}, 1),

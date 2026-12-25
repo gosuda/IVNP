@@ -458,6 +458,11 @@ func (c *DirectPunchCoordinator) MaybeStartPunch(localDest, remoteDest foundatio
 
 		gw, ok := entry.sender.CachedLease0Gateway(remoteDest)
 		if !ok || gw == c.localRouter || !c.hasFreshDirectSession(gw) {
+			c.mu.Lock()
+			if !c.closed {
+				c.setCooldownLocked(c.cooldowns, key, now.Add(15*time.Second), now)
+			}
+			c.mu.Unlock()
 			entry.wg.Done()
 			c.wg.Done()
 			return
@@ -489,9 +494,9 @@ func (c *DirectPunchCoordinator) MaybeStartPunch(localDest, remoteDest foundatio
 				c.vquic.EnableNATKeepalive(gw)
 			}
 			promoteCtx, promoteCancel := context.WithTimeout(offer.ctx, directPunchTimeout)
-			_ = entry.sender.PromoteDirectRoute(promoteCtx, remoteDest, gw)
+			promoteErr := entry.sender.PromoteDirectRoute(promoteCtx, remoteDest, gw)
 			promoteCancel()
-			c.clearOfferIfMatch(key, offer, false)
+			c.clearOfferIfMatch(key, offer, promoteErr != nil)
 		}()
 		return
 	}

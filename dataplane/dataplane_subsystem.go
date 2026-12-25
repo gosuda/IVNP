@@ -112,6 +112,8 @@ type (
 	RouterOutboundUDPSocketRuntime   = router.OutboundUDPSocketRuntime
 	RouterPeerAdmission              = router.PeerAdmission
 	RouterPeerAdmissionFunc          = router.PeerAdmissionFunc
+	RouterPeerAdmissionUpdater       = router.PeerAdmissionUpdater
+	RouterPeerDisconnector           = router.PeerDisconnector
 	RouterPeerTransport              = router.PeerTransport
 	RouterPeerTestOutcome            = router.PeerTestOutcome
 	RouterPeerTestResult             = router.PeerTestResult
@@ -587,6 +589,7 @@ var (
 	RouterNewVQUICManager                       = router.NewVQUICManager
 	RouterNewVTLSManager                        = router.NewVTLSManager
 	RouterRandomMessageID                       = router.RandomMessageID
+	RouterRunPeerAdmission                      = router.RunPeerAdmission
 	RouterSSU2DirectPeerCapable                 = router.SSU2DirectPeerCapable
 	RouterSSU2PeerCapable                       = router.SSU2PeerCapable
 	RouterNewDomainRouteTable                   = router.NewDomainRouteTable

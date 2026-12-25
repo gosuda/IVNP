@@ -180,6 +180,7 @@ type ServerHandshakeState struct {
 	ClientSupportsNATControl     bool
 	ClientSupportsPeerTestHelper bool
 	ClientSupportsDatagram       bool
+	DatagramNegotiated           bool
 }
 
 // Wipe clears sensitive handshake keys.
@@ -865,7 +866,7 @@ func buildServerFlight(
 		NegotiatedCipherSuite:        cipherSuite,
 		ClientSupportsNATControl:     claims.Flags&veil.AuthFlagVQUICNAT != 0,
 		ClientSupportsPeerTestHelper: claims.Flags&veil.AuthFlagVQUICNAT != 0 && claims.Flags&veil.AuthFlagVQUICPeerTestHelper != 0,
-		ClientSupportsDatagram:       claims.Flags&veil.AuthFlagVQUICDatagram != 0,
+		ClientSupportsDatagram:       networkID != 2 && claims.Flags&veil.AuthFlagVQUICDatagram != 0,
 	}
 	return state, flight, parsedCH.SNI, nil
 }
@@ -1381,6 +1382,7 @@ func (s *ServerHandshakeState) ProcessClientFinishedWithRemote(datagram []byte, 
 			}
 			if s.ClientSupportsDatagram {
 				obsFlags |= ObservedAddrFlagDatagram
+				s.DatagramNegotiated = true
 			}
 			replyPayload = AppendObservedAddrFrame(replyPayload, observedRemote, obsFlags)
 		}

@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -125,12 +126,13 @@ type TransportMux struct {
 }
 
 type muxSetupAttempt struct {
-	done        chan struct{}
-	cancel      context.CancelFunc
-	winner      dataplane.RouterTransportManager
-	err         error
-	waiters     int
-	ctxCanceled bool
+	done         chan struct{}
+	cancel       context.CancelFunc
+	winner       dataplane.RouterTransportManager
+	err          error
+	waiters      int
+	ctxCanceled  bool
+	disconnected atomic.Bool
 }
 
 var _ dataplane.RouterTransportManager = (*TransportMux)(nil)
@@ -217,39 +219,40 @@ func (m *TransportMux) SetPeerAdmission(fn dataplane.RouterPeerAdmissionFunc) {
 		return
 	}
 	for _, manager := range m.configuredManagers() {
-		if updater, ok := manager.(interface {
-			SetPeerAdmission(dataplane.RouterPeerAdmissionFunc)
-		}); ok {
+		if updater, ok := manager.(dataplane.RouterPeerAdmissionUpdater); ok {
 			updater.SetPeerAdmission(fn)
 		}
 	}
 }
 
-// DisconnectPeer cancels any in-flight setup attempt for peer, tears down all
-// established and pending sessions across every configured transport manager,
-// and evicts peer from the established-sender fast-path cache.
+// DisconnectPeer cancels any in-flight setup attempt for peer, waits for it to
+// exit so it cannot race with teardown, tears down all established and pending
+// sessions across every configured transport manager, and evicts peer from the
+// established-sender fast-path cache.
 func (m *TransportMux) DisconnectPeer(peer foundation.Hash) int {
 	if m == nil {
 		return 0
 	}
-	var cancel context.CancelFunc
+	var canceledAttempt *muxSetupAttempt
 	m.setupMu.Lock()
 	if attempt := m.setups[peer]; attempt != nil {
 		delete(m.setups, peer)
-		cancel = attempt.cancel
+		attempt.disconnected.Store(true)
+		canceledAttempt = attempt
 	}
 	m.setupMu.Unlock()
-	if cancel != nil {
-		cancel()
+	if canceledAttempt != nil {
+		if canceledAttempt.cancel != nil {
+			canceledAttempt.cancel()
+		}
+		<-canceledAttempt.done
 	}
 	total := 0
 	for _, manager := range m.configuredManagers() {
 		if manager == nil {
 			continue
 		}
-		if disconnector, ok := manager.(interface {
-			DisconnectPeer(foundation.Hash) int
-		}); ok {
+		if disconnector, ok := manager.(dataplane.RouterPeerDisconnector); ok {
 			total += disconnector.DisconnectPeer(peer)
 		} else if preferred, ok := manager.(preferredSessionManager); ok {
 			if preferred.DropSession(peer) {
@@ -616,6 +619,9 @@ func (m *TransportMux) awaitSetupAttempt(ctx context.Context, peer foundation.Ha
 		}
 		if err := ctx.Err(); err != nil {
 			return nil, false, err
+		}
+		if attempt.disconnected.Load() {
+			return nil, false, dataplane.RouterErrPeerDenied
 		}
 		if attempt.ctxCanceled && !m.isSetupClosed() {
 			return nil, true, nil

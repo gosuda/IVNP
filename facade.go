@@ -396,7 +396,9 @@ func (r *Router) ExportLocalRouterInfo(network string) ([]byte, error) {
 
 // UpdatePeerAdmission replaces the peer admission callback enforced on the
 // named network context (empty selects the default network). Existing sessions
-// are unaffected until DisconnectPeer is called.
+// are unaffected until DisconnectPeer is called. When revoking a peer, call
+// UpdatePeerAdmission before DisconnectPeer so concurrent handshakes fail the
+// admission generation check before active sessions tear down.
 func (r *Router) UpdatePeerAdmission(network string, fn PeerAdmissionFunc) error {
 	if r == nil {
 		return net.ErrClosed
@@ -414,9 +416,11 @@ func (r *Router) UpdatePeerAdmission(network string, fn PeerAdmissionFunc) error
 	return err
 }
 
-// DisconnectPeer immediately terminates active and pending transport sessions,
-// cancels direct hole-punch attempts, and evicts cached routes for peer on the
-// named network context (empty selects the default network).
+// DisconnectPeer immediately cancels direct hole-punch attempts, terminates
+// active and pending transport sessions, and evicts cached routes whose gateway
+// matches peer on the named network context (empty selects the default
+// network). Call UpdatePeerAdmission first so revoked peers cannot immediately
+// reconnect; RouterInfo entries remain in NetDB until expiry.
 func (r *Router) DisconnectPeer(network string, peer Hash) error {
 	if r == nil {
 		return net.ErrClosed

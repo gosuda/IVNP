@@ -223,6 +223,7 @@ type NTCP2Manager struct {
 	mu             sync.RWMutex
 	replayMu       sync.Mutex
 	close          sync.Once
+	releaseOnce    sync.Once
 	activeSessions atomic.Int32
 	staticPrivate  [32]byte
 	staticIV       [aes.BlockSize]byte
@@ -238,13 +239,15 @@ type NTCP2Manager struct {
 // +checklocksexclude:m.mu
 // +checklocksexclude:m.replayMu
 func (m *NTCP2Manager) releaseSensitive() {
-	clear(m.staticPrivate[:])
-	clear(m.staticIV[:])
-	m.replayMu.Lock()
-	if m.replay != nil {
-		m.replay.wipe()
-	}
-	m.replayMu.Unlock()
+	m.releaseOnce.Do(func() {
+		clear(m.staticPrivate[:])
+		clear(m.staticIV[:])
+		m.replayMu.Lock()
+		if m.replay != nil {
+			m.replay.wipe()
+		}
+		m.replayMu.Unlock()
+	})
 }
 
 // NewNTCP2Manager constructs a transport manager without opening sockets.
@@ -347,6 +350,10 @@ func (m *NTCP2Manager) Start(parent context.Context, bindings TransportBindings)
 		m.mu.Unlock()
 		return ErrStarted
 	}
+	if m.closed {
+		m.mu.Unlock()
+		return ErrNTCP2Session
+	}
 	m.started = true
 	m.listener = bindings.NTCP2
 	m.bindings = bindings
@@ -413,14 +420,17 @@ func (m *NTCP2Manager) Close() error {
 // +checklocksexclude:m.mu
 // +checklocksexclude:m.replayMu
 func (m *NTCP2Manager) Wait() error {
-	m.mu.RLock()
+	m.mu.Lock()
 	started := m.started
 	done := m.done
-	m.mu.RUnlock()
 	if !started {
+		m.closed = true
+		m.closedFlag.Store(true)
+		m.mu.Unlock()
 		m.releaseSensitive()
 		return nil
 	}
+	m.mu.Unlock()
 	<-done
 	m.releaseSensitive()
 	m.mu.RLock()
@@ -890,10 +900,7 @@ func (m *NTCP2Manager) openOutbound(ctx context.Context, peer foundation.Hash) e
 		}
 		request := PeerAdmission{Peer: peer, RouterInfo: info, Transport: PeerTransportNTCP2, RemoteAddr: remoteAddr}
 		if admitErr := runPeerAdmission(ctx, admitFn, m.reporter, ingress.BoundaryNTCP2Handshake, request); admitErr != nil {
-			if errors.Is(admitErr, ingress.ErrRecoveredPanic) {
-				return admitErr
-			}
-			return wrapTransportError(ErrNTCP2Peer, admitErr)
+			return admitErr
 		}
 	}
 	if m.logger != nil {

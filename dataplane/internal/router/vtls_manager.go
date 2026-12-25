@@ -144,6 +144,7 @@ type VTLSManager struct {
 	wg                 sync.WaitGroup
 	mu                 sync.RWMutex
 	close              sync.Once
+	releaseOnce        sync.Once
 	activeSessions     atomic.Int32
 	staticPrivate      [32]byte
 	shortID            [veil.ShortIDSize]byte
@@ -276,12 +277,14 @@ func (m *VTLSManager) EffectiveSNIPolicy() veil.SNIServerPolicy {
 
 // +checklocksexclude:m.mu
 func (m *VTLSManager) releaseSensitive() {
-	clear(m.staticPrivate[:])
-	clear(m.shortID[:])
-	clear(m.authDomain[:])
-	if m.replay != nil {
-		m.replay.Wipe()
-	}
+	m.releaseOnce.Do(func() {
+		clear(m.staticPrivate[:])
+		clear(m.shortID[:])
+		clear(m.authDomain[:])
+		if m.replay != nil {
+			m.replay.Wipe()
+		}
+	})
 }
 
 // SetPeerAdmission atomically updates the peer admission callback and advances
@@ -380,6 +383,10 @@ func (m *VTLSManager) Start(parent context.Context, bindings TransportBindings) 
 		m.mu.Unlock()
 		return ErrStarted
 	}
+	if m.closed {
+		m.mu.Unlock()
+		return ErrVTLSSession
+	}
 	m.started = true
 	m.listener = bindings.VTLS
 	m.bindings = bindings
@@ -450,14 +457,17 @@ func (m *VTLSManager) Close() error {
 //
 // +checklocksexclude:m.mu
 func (m *VTLSManager) Wait() error {
-	m.mu.RLock()
+	m.mu.Lock()
 	started := m.started
 	done := m.done
-	m.mu.RUnlock()
 	if !started {
+		m.closed = true
+		m.closedFlag.Store(true)
+		m.mu.Unlock()
 		m.releaseSensitive()
 		return nil
 	}
+	m.mu.Unlock()
 	<-done
 	m.releaseSensitive()
 	m.mu.RLock()
@@ -904,10 +914,7 @@ func (m *VTLSManager) openOutbound(ctx context.Context, peer foundation.Hash) er
 		}
 		request := PeerAdmission{Peer: peer, RouterInfo: info, Transport: PeerTransportVTLS, RemoteAddr: remoteAddr}
 		if admitErr := runPeerAdmission(ctx, admitFn, m.reporter, ingress.BoundaryVTLSHandshake, request); admitErr != nil {
-			if errors.Is(admitErr, ingress.ErrRecoveredPanic) {
-				return admitErr
-			}
-			return wrapTransportError(ErrVTLSPeer, admitErr)
+			return admitErr
 		}
 	}
 	localRI, _, clientSigner, err := snapshotLocalVeilInfo(bindings.LocalInfo, m.signControl, m.networkID, ErrVTLSManagerConfig)

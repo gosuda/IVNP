@@ -587,12 +587,11 @@ func (s *PreparedRouteSender) acquireProbeRoute(receipt PreparedRouteReceipt) (*
 	return entry, nil
 }
 
-// RetireRoute removes a failed execution plan without retrying its payload.
+// EvictGateway retires all active and probe routes whose Gateway matches
+// gateway, draining admitted in-flight uses outside routesMu.
 //
 // +checklocksexclude:s.lifecycleMu
 // +checklocksexclude:s.routesMu
-// EvictGateway retires all active and probe routes whose Gateway matches peer,
-// draining admitted in-flight uses outside routesMu.
 func (s *PreparedRouteSender) EvictGateway(gateway foundation.Hash) {
 	if s == nil || gateway == (foundation.Hash{}) {
 		return
@@ -624,6 +623,10 @@ func (s *PreparedRouteSender) EvictGateway(gateway foundation.Hash) {
 	}
 }
 
+// RetireRoute removes a failed execution plan without retrying its payload.
+//
+// +checklocksexclude:s.lifecycleMu
+// +checklocksexclude:s.routesMu
 func (s *PreparedRouteSender) RetireRoute(remote foundation.Hash) {
 	s.lifecycleMu.RLock()
 	defer s.lifecycleMu.RUnlock()

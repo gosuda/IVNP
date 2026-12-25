@@ -344,3 +344,370 @@ func TestVQUICDynamicAdmissionTOCTOUAndDisconnectPeer(t *testing.T) {
 		t.Fatalf("expected DisconnectPeer to evict pendingPinholes for peer, remaining=%d", remainingPinholes)
 	}
 }
+
+func TestVQUICUnreliableACKSplitStaysWithin1452BMTU(t *testing.T) {
+	now := time.Unix(1_760_000_000, 0).UTC()
+	mgr, sess, _ := makeVQUICTestSessionWithCiphers(t, now)
+	sess.mu.Lock()
+	sess.datagramCapable = true
+	sess.mu.Unlock()
+
+	for _, i2npTotal := range []int{1411, vquicMaxUnreliableDatagram} {
+		msg := foundation.I2NPMessage{
+			Header:  foundation.I2NPHeader{Type: foundation.I2NPGarlic, ID: uint32(i2npTotal), Expiration: uint64(now.Add(time.Minute).UnixMilli())},
+			Payload: bytes.Repeat([]byte{0x60}, i2npTotal-foundation.I2NPTransportHeaderLen),
+		}
+		if err := mgr.sendI2NPUnreliable(t.Context(), sess, msg); err != nil {
+			t.Fatalf("sendI2NPUnreliable(%d): %v", i2npTotal, err)
+		}
+		// Seed multi-range pending ACKs to force worst-case ACK overhead (~40B).
+		sess.mu.Lock()
+		sess.ackPending = true
+		sess.largestRecvAtNano = now.UnixNano()
+		sess.ackRanges = buildLargeVQUICACKRanges(100, 3)[:8]
+		pkts := mgr.flushSessionTXLocked(sess, now.UnixNano(), nil)
+		sess.mu.Unlock()
+		if len(pkts) != 2 {
+			for i := range pkts {
+				pkts[i].lease.ReleaseSensitive()
+			}
+			t.Fatalf("i2npTotal=%d with pending ACK flushed %d packets, want 2 (standalone ACK + jumbo datagram)", i2npTotal, len(pkts))
+		}
+		for i, pkt := range pkts {
+			if pkt.n > 1452 {
+				t.Errorf("i2npTotal=%d pkt[%d].n = %d exceeds 1452B IPv6 UDP MTU", i2npTotal, i, pkt.n)
+			}
+			pkt.lease.ReleaseSensitive()
+		}
+		// Drain in-flight so next iteration starts cleanly.
+		sess.mu.Lock()
+		_, _ = mgr.processPTORetransmitsLocked(sess, now.Add(5*time.Second).UnixNano(), nil)
+		sess.mu.Unlock()
+	}
+}
+
+func TestVQUICUnreliableOnlyDeadPeerExpiresAndDoesNotRefreshActivity(t *testing.T) {
+	now := time.Unix(1_760_000_000, 0).UTC()
+	mgr, sess, _ := makeVQUICTestSessionWithCiphers(t, now)
+	sess.mu.Lock()
+	sess.datagramCapable = true
+	initialActivity := sess.lastActivityNano
+	sess.mu.Unlock()
+
+	msg := foundation.I2NPMessage{
+		Header:  foundation.I2NPHeader{Type: foundation.I2NPGarlic, ID: 1, Expiration: uint64(now.Add(time.Minute).UnixMilli())},
+		Payload: bytes.Repeat([]byte{0x55}, 64),
+	}
+
+	// Send 2 unreliable datagrams across 2 PTO cycles with no peer ACKs:
+	// 1. lastActivityNano must NOT be refreshed by unreliable TX.
+	// 2. Second unacked unreliable PTO must emit a tracked reliable FramePing probe.
+	var probeEmitted bool
+	curTime := now.Add(time.Second)
+	for i := range 2 {
+		msg.Header.ID = uint32(i + 1)
+		if err := mgr.sendI2NPUnreliable(t.Context(), sess, msg); err != nil {
+			t.Fatalf("sendI2NPUnreliable[%d]: %v", i, err)
+		}
+		sess.mu.Lock()
+		pkts := mgr.flushSessionTXLocked(sess, curTime.UnixNano(), nil)
+		if sess.lastActivityNano != initialActivity {
+			sess.mu.Unlock()
+			t.Fatal("unreliable TX must not refresh lastActivityNano")
+		}
+		for j := range pkts {
+			pkts[j].lease.ReleaseSensitive()
+		}
+		curTime = curTime.Add(2 * time.Second)
+		retx, expired := mgr.processPTORetransmitsLocked(sess, curTime.UnixNano(), nil)
+		sess.mu.Unlock()
+		if expired {
+			t.Fatalf("unexpected early expiry at cycle %d", i)
+		}
+		if len(retx) > 0 {
+			probeEmitted = true
+			for j := range retx {
+				retx[j].lease.ReleaseSensitive()
+			}
+		}
+	}
+	if !probeEmitted {
+		t.Fatal("expected 2 consecutive unacked unreliable PTOs to emit a reliable FramePing liveness probe")
+	}
+
+	// Continue advancing PTOs with no peer ACKs until the tracked PING expires the session.
+	expired := false
+	for range vquicDataMaxRetries + 2 {
+		curTime = curTime.Add(60 * time.Second)
+		sess.mu.Lock()
+		retx, exp := mgr.processPTORetransmitsLocked(sess, curTime.UnixNano(), nil)
+		sess.mu.Unlock()
+		for j := range retx {
+			retx[j].lease.ReleaseSensitive()
+		}
+		if exp {
+			expired = true
+			break
+		}
+	}
+	if !expired {
+		t.Fatal("expected dead unreliable-only VQUIC session to expire after liveness probe retries")
+	}
+}
+
+func TestVQUICUnreliableFastRetransmitMigrationAndQueueCap(t *testing.T) {
+	now := time.Unix(1_760_000_000, 0).UTC()
+	mgr, sess, _ := makeVQUICTestSessionWithCiphers(t, now)
+	sess.mu.Lock()
+	sess.datagramCapable = true
+	sess.mu.Unlock()
+
+	// 1. Send 5 unreliable datagrams (PN 1..5), then ACK only PN 5 so PN 1..2
+	// cross the 3-packet-gap fast-retransmit threshold: must drop without panic/retx.
+	for i := range 5 {
+		msg := foundation.I2NPMessage{
+			Header:  foundation.I2NPHeader{Type: foundation.I2NPGarlic, ID: uint32(10 + i), Expiration: uint64(now.Add(time.Minute).UnixMilli())},
+			Payload: bytes.Repeat([]byte{byte(i)}, 40),
+		}
+		if err := mgr.sendI2NPUnreliable(t.Context(), sess, msg); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sess.mu.Lock()
+	pkts := mgr.flushSessionTXLocked(sess, now.UnixNano(), nil)
+	for i := range pkts {
+		pkts[i].lease.ReleaseSensitive()
+	}
+	// Verify crossed-dial migration cleanly skips unreliable in-flight entries without panicking.
+	migratedPrio, migratedBulk, _ := extractCrossedDialI2NPFramesLocked(sess, nil, nil)
+	if len(migratedPrio) != 0 || len(migratedBulk) != 0 {
+		sess.mu.Unlock()
+		t.Fatalf("expected 0 migrated reliable frames for unreliable-only session, got prio=%d bulk=%d", len(migratedPrio), len(migratedBulk))
+	}
+	parsedACK := &dataplanevquic.ParsedFrames{
+		HasACK:     true,
+		ACKLargest: 5,
+		ACKRanges:  []dataplanevquic.ACKRange{{Start: 5, End: 5}},
+	}
+	retx := mgr.processACKLocked(sess, parsedACK, now.Add(100*time.Millisecond).UnixNano(), nil)
+	activeLeft := sess.inFlightActive
+	sess.mu.Unlock()
+	if len(retx) != 0 {
+		t.Fatalf("expected 0 fast retransmits for unreliable datagrams, got %d", len(retx))
+	}
+	if activeLeft >= 5 {
+		t.Fatalf("expected ACK + fast-loss to reduce inFlightActive below 5, got %d", activeLeft)
+	}
+
+	// 2. Verify tail-drop when unreliable queue reaches vquicMaxUnreliableFrames returns nil.
+	for i := range vquicMaxUnreliableFrames + 10 {
+		msg := foundation.I2NPMessage{
+			Header:  foundation.I2NPHeader{Type: foundation.I2NPGarlic, ID: uint32(1000 + i), Expiration: uint64(now.Add(time.Minute).UnixMilli())},
+			Payload: []byte("cap-test"),
+		}
+		if err := mgr.sendI2NPUnreliable(t.Context(), sess, msg); err != nil {
+			t.Fatalf("sendI2NPUnreliable tail-drop[%d] returned error %v, want nil", i, err)
+		}
+	}
+	sess.mu.Lock()
+	queued := len(sess.unreliableFrames) - sess.unreliableHead
+	sess.mu.Unlock()
+	if queued > vquicMaxUnreliableFrames {
+		t.Fatalf("queued unreliable frames = %d, exceeds cap %d", queued, vquicMaxUnreliableFrames)
+	}
+}
+
+func TestProtocol241ExistingSessionUnreliableAndLS2RefreshReliable(t *testing.T) {
+	now := uint64(10_000)
+	var recorded []dataplanetunnel.Block
+	writer := preparedTestWriter(func(_ context.Context, _ dataplanetunnel.CircuitToken, block dataplanetunnel.Block) error {
+		recorded = append(recorded, block)
+		return nil
+	})
+	aliceDest, err := foundation.GenerateLocalDestination()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer aliceDest.ReleaseSensitive()
+	bobDest, err := foundation.GenerateLocalDestination()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bobDest.ReleaseSensitive()
+
+	aliceRatchet, err := dataplanegarlic.NewRatchetManager(aliceDest, dataplanegarlic.RatchetConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer aliceRatchet.ReleaseSensitive()
+	bobRatchet, err := dataplanegarlic.NewRatchetManager(bobDest, dataplanegarlic.RatchetConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bobRatchet.ReleaseSensitive()
+
+	runtime := dataplanetunnel.NewRuntime(dataplanetunnel.RuntimeConfig{Now: func() uint64 { return now }})
+	token, err := runtime.RegisterOutbound(dataplanetunnel.OutboundCircuit{ID: 1, NextTunnelID: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer runtime.RemoveCircuit(token)
+
+	sender, err := NewPreparedRouteSender(PreparedRouteSenderConfig{
+		Owner:   aliceDest.Hash(),
+		Garlic:  dataplanegarlic.NewSessionManager(dataplanegarlic.SessionManagerConfig{}),
+		Ratchet: aliceRatchet,
+		Tunnels: writer,
+		Now:     func() uint64 { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sender.ReleaseSensitive()
+
+	bobPub := bobDest.X25519Public()
+	route := PreparedRoute{
+		Owner:      aliceDest.Hash(),
+		Remote:     bobDest.Hash(),
+		Generation: 1,
+		KeyType:    foundation.CryptoX25519,
+		KeyData:    append([]byte(nil), bobPub[:]...),
+		Circuit:    token,
+		Gateway:    foundation.Hash{3},
+		TunnelID:   4,
+		Expires:    now + 120_000,
+	}
+	if err := sender.InstallRoute(route); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. First send (NewSession) must be reliable (Unreliable == false).
+	if err := sender.SendTunnel(t.Context(), dataplanestreamingtunnel.Delivery{
+		From: aliceDest.Hash(), To: bobDest.Hash(), Protocol: dataplanedatagram.ProtocolSessionDatagram, Payload: []byte("pkt-ns"),
+	}); err != nil {
+		t.Fatalf("NewSession SendTunnel: %v", err)
+	}
+	if len(recorded) != 1 || recorded[0].Unreliable {
+		t.Fatalf("NewSession Unreliable = %t, want false", len(recorded) > 0 && recorded[0].Unreliable)
+	}
+
+	// 2. Parse the I2NP Garlic message from recorded[0].Data, decrypt Alice's
+	// NewSession on Bob to obtain Bob's NewSessionReply, and feed Bob's NSR
+	// back to Alice so Alice transitions to ExistingSession.
+	i2npMsg, _, err := foundation.I2NPParse(recorded[0].Data)
+	if err != nil {
+		t.Fatalf("I2NPParseMessage: %v", err)
+	}
+	if len(i2npMsg.Payload) < 4 {
+		t.Fatalf("garlic message too short: %d", len(i2npMsg.Payload))
+	}
+	nsPayload := i2npMsg.Payload[4:]
+	res, err := bobRatchet.Receive(make([]byte, 4096), make([]byte, 4096), nsPayload, now)
+	if err != nil {
+		t.Fatalf("bob Receive(NS): %v", err)
+	}
+	if res.Peer == (foundation.Hash{}) || len(res.Reply) == 0 {
+		t.Fatalf("bob Receive = (peer=%x, replyLen=%d), want bound peer + non-empty NSR", res.Peer, len(res.Reply))
+	}
+	if _, err := aliceRatchet.Receive(make([]byte, 4096), make([]byte, 4096), res.Reply, now); err != nil {
+		t.Fatalf("alice Receive(NSR): %v", err)
+	}
+
+	// 3. Steady-state ExistingSession send without LS2 refresh must be unreliable (Unreliable == true).
+	if err := sender.SendTunnel(t.Context(), dataplanestreamingtunnel.Delivery{
+		From: aliceDest.Hash(), To: bobDest.Hash(), Protocol: dataplanedatagram.ProtocolSessionDatagram, Payload: []byte("pkt-es"),
+	}); err != nil {
+		t.Fatalf("ExistingSession SendTunnel: %v", err)
+	}
+	if len(recorded) != 2 || !recorded[1].Unreliable {
+		t.Fatalf("ExistingSession Unreliable = %t, want true", recorded[1].Unreliable)
+	}
+
+	// 4. Triggering a local LeaseSet2 refresh must force Unreliable == false.
+	sender.UpdateLocalLeaseSet(1, []byte("mock-ls2-store"), true, now+120_000)
+	if err := sender.SendTunnel(t.Context(), dataplanestreamingtunnel.Delivery{
+		From: aliceDest.Hash(), To: bobDest.Hash(), Protocol: dataplanedatagram.ProtocolSessionDatagram, Payload: []byte("pkt-ls-refresh"),
+	}); err != nil {
+		t.Fatalf("LS2 refresh SendTunnel: %v", err)
+	}
+	if len(recorded) != 3 || recorded[2].Unreliable {
+		t.Fatalf("LS2 refresh send Unreliable = %t, want false", recorded[2].Unreliable)
+	}
+
+	// 5. Next ExistingSession send after LS2 refresh returns to Unreliable == true.
+	if err := sender.SendTunnel(t.Context(), dataplanestreamingtunnel.Delivery{
+		From: aliceDest.Hash(), To: bobDest.Hash(), Protocol: dataplanedatagram.ProtocolSessionDatagram, Payload: []byte("pkt-es-2"),
+	}); err != nil {
+		t.Fatalf("post-refresh ExistingSession SendTunnel: %v", err)
+	}
+	if len(recorded) != 4 || !recorded[3].Unreliable {
+		t.Fatalf("post-refresh ExistingSession Unreliable = %t, want true", recorded[3].Unreliable)
+	}
+}
+
+func TestAllTransportManagersWaitBeforeStartAndSetPeerAdmission(t *testing.T) {
+	priv := make([]byte, 32)
+	priv[0] = 7
+	iv := make([]byte, 16)
+	intro := make([]byte, 32)
+	intro[0] = 9
+
+	vtlsMgr, err := NewVTLSManager(VTLSManagerConfig{NetworkID: 77, StaticPrivate: priv})
+	if err != nil {
+		t.Fatal(err)
+	}
+	vtlsGen := vtlsMgr.admissionGen.Load()
+	vtlsMgr.SetPeerAdmission(func(context.Context, PeerAdmission) error { return ErrPeerDenied })
+	if vtlsMgr.admissionGen.Load() == vtlsGen {
+		t.Fatal("VTLSManager.SetPeerAdmission did not advance admissionGen")
+	}
+	if err := vtlsMgr.Wait(); err != nil {
+		t.Fatalf("VTLSManager.Wait before Start: %v", err)
+	}
+	if err := vtlsMgr.Wait(); err != nil {
+		t.Fatalf("second VTLSManager.Wait: %v", err)
+	}
+
+	ntcpMgr, err := NewNTCP2Manager(NTCP2ManagerConfig{NetworkID: 77, StaticPrivate: priv, StaticIV: iv})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ntcpGen := ntcpMgr.admissionGen.Load()
+	ntcpMgr.SetPeerAdmission(func(context.Context, PeerAdmission) error { return ErrPeerDenied })
+	if ntcpMgr.admissionGen.Load() == ntcpGen {
+		t.Fatal("NTCP2Manager.SetPeerAdmission did not advance admissionGen")
+	}
+	if err := ntcpMgr.Wait(); err != nil {
+		t.Fatalf("NTCP2Manager.Wait before Start: %v", err)
+	}
+	if err := ntcpMgr.Wait(); err != nil {
+		t.Fatalf("second NTCP2Manager.Wait: %v", err)
+	}
+
+	ssuMgr, err := NewSSU2Manager(SSU2ManagerConfig{NetworkID: 77, StaticPrivate: priv, IntroKey: intro})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ssuGen := ssuMgr.admissionGen.Load()
+	ssuMgr.SetPeerAdmission(func(context.Context, PeerAdmission) error { return ErrPeerDenied })
+	if ssuMgr.admissionGen.Load() == ssuGen {
+		t.Fatal("SSU2Manager.SetPeerAdmission did not advance admissionGen")
+	}
+	if err := ssuMgr.Wait(); err != nil {
+		t.Fatalf("SSU2Manager.Wait before Start: %v", err)
+	}
+	if err := ssuMgr.Wait(); err != nil {
+		t.Fatalf("second SSU2Manager.Wait: %v", err)
+	}
+
+	vquicMgr, err := NewVQUICManager(VQUICManagerConfig{NetworkID: 77, StaticPrivate: priv})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := vquicMgr.Wait(); err != nil {
+		t.Fatalf("VQUICManager.Wait before Start: %v", err)
+	}
+	if err := vquicMgr.Wait(); err != nil {
+		t.Fatalf("second VQUICManager.Wait: %v", err)
+	}
+}

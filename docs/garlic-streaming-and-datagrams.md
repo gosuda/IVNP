@@ -1,6 +1,6 @@
 # Garlic, Streaming, and Datagrams
 
-End-to-end destination protocols in Layer L4 (`dataplane`): `ECIES-X25519-AEAD-Ratchet` (with post-quantum ML-KEM hybrids), I2P Streaming (`Protocol 6`), and the four I2P Datagram protocols (`17..20`).
+End-to-end destination protocols in Layer L4 (`dataplane`): `ECIES-X25519-AEAD-Ratchet` (with post-quantum ML-KEM hybrids), I2P Streaming (`Protocol 6`), and the I2P Datagram protocols (`17..20`, plus session-authenticated `241`).
 
 ## ECIES-X25519-AEAD-Ratchet
 
@@ -91,7 +91,7 @@ Public and dedicated profiles share wire-identical protocol 6 while tuning windo
 
 Outbound ACKs carry up to `min(MaxWindow, 255)` missing sequence numbers; ACK processing builds a stack 2048-bit NACK bitset for `O(1)` gap lookups and fast-retransmits at 3 NACKs (at most once per recovery flight). `Write()` pipelines segments onto a min-heap pacing schedule (`clamp(rtt / (cwnd*8), 25us, 10ms)` public; unpaced below 2ms RTT on dedicated). Bare ACKs are unpaced and expendable so receiver ACKs never stall or reset a connection under send-queue pressure. Delivered chunks remain on `pool.Lease` slabs until `Read()` consumes them.
 
-## I2P Datagrams (`Protocols 17..20`)
+## I2P Datagrams (`Protocols 17..20, 241`)
 
 Max send size is 32768 B; max receive size is 62690 B. The Go API separates signed protocols (`*PacketConn`) from unsigned ones (`*UnauthPacketConn`) at compile time:
 

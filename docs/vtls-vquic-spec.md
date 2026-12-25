@@ -57,7 +57,10 @@ Flag bits in `flags`:
 
 - Bit 0 (`AuthFlagFastPath`): standard Veil handshake.
 - Bit 1 (`AuthFlagHybridMLKEM768`): client generated a real ML-KEM-768 decapsulation key for `0x11ec` and accepts a 1120-byte `GroupX25519MLKEM768` `ServerHello`. If cleared or if the chosen SNI origin isn't PQ-capable, the responder negotiates classic `X25519`.
-- `AuthFlagVQUICNAT`: requests passive `FrameObservedAddr` NAT reporting on VQUIC.
+- Bit 2 (`AuthFlagVQUICNAT`): requests passive `FrameObservedAddr` NAT reporting on VQUIC.
+- Bit 3 (`AuthFlagVQUICPeerTestHelper`): advertises that the client can serve as a VQUIC Peer Test helper.
+- Bit 4 (`AuthFlagPreferChaCha20`): requests `TLS_CHACHA20_POLY1305_SHA256` without altering the wire `ClientHello` or JA4 fingerprint.
+- Bit 5 (`AuthFlagVQUICDatagram`): requests RFC 9221 `FrameDatagram` (`0x30`/`0x31`) support on non-public VQUIC networks.
 
 Responders verify AEAD authentication, `ver == 2`, `netID == localNetID`, constant-time `shortID`, and `|nowUnix - unixTimestamp| <= 60s`. Legacy `ver == 1` tokens fail validation and fall through to active-probe fallback. Accepted tokens record `SHA256(e_pub || authToken)` in a 4096-entry, 120s-TTL replay ring. On VTLS, replays fall straight through to fallback; on VQUIC, replays return `veil.ErrReplayDetected` so legitimate same-source retransmits can be served from a bounded cache without leaking the token to the fallback origin.
 
@@ -218,7 +221,7 @@ Firewalled `PathDirectFirst` nodes on dedicated Veil networks classify their NAT
 
 ### Passive NAT classifier
 
-When a client sets `AuthFlagVQUICNAT`, every VQUIC server appends one `FrameObservedAddr` (`0x0b || family[1] || ip[4|16] || port[2, BE] || flags[1]`, bit 0 = `ObservedAddrFlagPeerTestHelper`) to its first 1-RTT packet (zero extra RTT). Clients keep separate IPv4 and IPv6 16-entry observer tables (90s TTL) keyed by distinct remote `/16` IPv4 or `/32` IPv6 prefix:
+When a client sets `AuthFlagVQUICNAT` or `AuthFlagVQUICDatagram`, every VQUIC server appends one `FrameObservedAddr` (`0x0b || family[1] || ip[4|16] || port[2, BE] || flags[1]`; bit 0 = `ObservedAddrFlagPeerTestHelper`, bit 1 = `ObservedAddrFlagDatagram`) to its first 1-RTT packet (zero extra RTT). Clients keep separate IPv4 and IPv6 16-entry observer tables (90s TTL) keyed by distinct remote `/16` IPv4 or `/32` IPv6 prefix:
 
 | Classification | Condition | Behavior |
 | --- | --- | --- |

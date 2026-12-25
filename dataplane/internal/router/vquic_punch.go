@@ -459,10 +459,7 @@ func (m *VQUICManager) openPunchedOutbound(ctx context.Context, req VQUICPunchDi
 		udpAddr := net.UDPAddrFromAddrPort(remoteAddr)
 		request := PeerAdmission{Peer: req.Peer, RouterInfo: req.RouterInfo, Transport: PeerTransportVQUIC, RemoteAddr: udpAddr}
 		if admitErr := runPeerAdmission(ctx, admitFn, m.reporter, ingress.BoundaryVQUICPacket, request); admitErr != nil {
-			if errors.Is(admitErr, ingress.ErrRecoveredPanic) {
-				return admitErr
-			}
-			return wrapTransportError(ErrVQUICPeer, admitErr)
+			return admitErr
 		}
 	}
 	localRI, _, clientSigner, err := snapshotLocalVeilInfo(bindings.LocalInfo, m.signControl, m.networkID, ErrVQUICManagerConfig)
@@ -585,7 +582,7 @@ func (m *VQUICManager) openPunchedOutbound(ctx context.Context, req VQUICPunchDi
 	sess.negotiatedGroup = negotiatedGroup
 	sess.peerSupportsNATControl = !m.outboundOnly && reply.hasObserved
 	sess.peerSupportsPeerTestHelper = !m.outboundOnly && reply.hasObserved && reply.observedFlags&dataplanevquic.ObservedAddrFlagPeerTestHelper != 0
-	sess.datagramCapable = reply.hasObserved && reply.observedFlags&dataplanevquic.ObservedAddrFlagDatagram != 0
+	sess.datagramCapable = m.networkID != vquicPublicNetworkID && reply.hasObserved && reply.observedFlags&dataplanevquic.ObservedAddrFlagDatagram != 0
 	sess.configureZeroCID(zeroSCID, false, remoteAddr)
 	sess.seedHandshakeRTT(hsRTT)
 	keepCiphers = true

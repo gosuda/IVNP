@@ -389,6 +389,73 @@ func TestWithPartitionKeyValidationIsolationAndRedaction(t *testing.T) {
 	if err != nil || string(buf[:sn]) != "shared-port-partA" {
 		t.Fatalf("shared-port partA ReadFromAddr = (%q, %v)", string(buf[:sn]), err)
 	}
+
+	// Verify second partition (partB, keyB) also works on the exact same shared TCP+UDP port!
+	cliBTCP := reserveLoopbackTCPPort(t)
+	cliBUDP := reserveLoopbackUDPPort(t)
+	cliBCfg := NewRouterConfig(NewDirectNetwork("partB", 94,
+		WithDisableNTCP2(), WithDisableSSU2(),
+		WithVTLS(VeilTransportConfig{
+			TransportConfig: TransportConfig{Enabled: true, Bind: cliBTCP, Advertised: cliBTCP},
+			SNIs:            []string{"swcdn.apple.com"},
+		}),
+		WithVQUIC(VeilTransportConfig{
+			TransportConfig: TransportConfig{Enabled: true, Bind: cliBUDP, Advertised: cliBUDP},
+			SNIs:            []string{"fonts.gstatic.com"},
+		}),
+		WithPartitionKey(keyB),
+	))
+	cliBCfg.Logger = logger
+	cliB, err := NewRouter(ctx, cliBCfg)
+	if err != nil {
+		t.Fatalf("NewRouter cliB: %v", err)
+	}
+	defer cliB.Close()
+	hubRIB, err := hub.ExportLocalRouterInfo("partB")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cliBRIB, err := cliB.ExportLocalRouterInfo("partB")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := hub.ImportRouterInfo(ctx, "partB", cliBRIB); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cliB.ImportRouterInfo(ctx, "partB", hubRIB); err != nil {
+		t.Fatal(err)
+	}
+	if err := cliB.WaitReadyNetwork(ctx, "partB"); err != nil {
+		t.Fatal(err)
+	}
+	hubDestB, err := hub.NewDestination(ctx, DirectDestinationConfig(WithNetworks("partB")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hubDestB.Close()
+	cliDestB, err := cliB.NewDestination(ctx, DirectDestinationConfig(WithNetworks("partB")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cliDestB.Close()
+	hubPCB, err := hubDestB.ListenPacketContext(ctx, "partB-session", ":7001")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hubPCB.Close()
+	cliPCB, err := cliDestB.ListenPacketContext(ctx, "partB-session", ":7001")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cliPCB.Close()
+	if _, err := cliPCB.WriteToAddr([]byte("shared-port-partB"), Addr{Hash: hubDestB.Hash(), Port: 7001}); err != nil {
+		t.Fatal(err)
+	}
+	_ = hubPCB.SetReadDeadline(time.Now().Add(15 * time.Second))
+	snB, _, err := hubPCB.ReadFromAddr(buf)
+	if err != nil || string(buf[:snB]) != "shared-port-partB" {
+		t.Fatalf("shared-port partB ReadFromAddr = (%q, %v)", string(buf[:snB]), err)
+	}
 }
 
 func TestDynamicPeerAdmissionUpdateAndDisconnectEndToEnd(t *testing.T) {
@@ -495,15 +562,41 @@ func TestDynamicPeerAdmissionUpdateAndDisconnectEndToEnd(t *testing.T) {
 	if _, err := rA.ImportRouterInfo(ctx, netName, riB); !errors.Is(err, ErrPeerDenied) {
 		t.Fatalf("ImportRouterInfo(revoked B) err = %v, want ErrPeerDenied", err)
 	}
+	// Verify a panicking PeerAdmissionFunc in ImportRouterInfo is contained as ErrPeerDenied.
+	if err := rA.UpdatePeerAdmission(netName, func(context.Context, PeerAdmission) error {
+		panic("boom-in-import-admission")
+	}); err != nil {
+		t.Fatalf("UpdatePeerAdmission(panic): %v", err)
+	}
+	if _, err := rA.ImportRouterInfo(ctx, netName, riB); !errors.Is(err, ErrPeerDenied) {
+		t.Fatalf("ImportRouterInfo(panicking callback) err = %v, want ErrPeerDenied", err)
+	}
+	// Restore RejectPeers(B) and verify live traffic from B to A is rejected.
+	if err := rA.UpdatePeerAdmission(netName, RejectPeers(rB.Hash())); err != nil {
+		t.Fatalf("UpdatePeerAdmission(reject): %v", err)
+	}
+	if err := rB.DisconnectPeer(netName, rA.Hash()); err != nil {
+		t.Fatalf("rB.DisconnectPeer: %v", err)
+	}
+	blockedCtx, blockedCancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+	defer blockedCancel()
+	if _, err := destB.DialContext(blockedCtx, "stream", destA.B32()+":6000"); err == nil {
+		t.Fatal("expected revoked peer B dial to A to fail before re-admission")
+	}
 
-	// 3. Re-admit B and verify connectivity recovers cleanly.
-	if err := rA.UpdatePeerAdmission(netName, nil); err != nil {
-		t.Fatalf("UpdatePeerAdmission(nil): %v", err)
+	// 3. Verify transport-aware PeerAdmissionFunc permitting only PeerTransportVQUIC
+	// succeeds in ImportRouterInfo on this VQUIC-only network (must not hardcode NTCP2).
+	if err := rA.UpdatePeerAdmission(netName, func(_ context.Context, p PeerAdmission) error {
+		if p.Transport != PeerTransportVQUIC {
+			return ErrPeerDenied
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("UpdatePeerAdmission(VQUIC-only): %v", err)
 	}
 	if _, err := rA.ImportRouterInfo(ctx, netName, riB); err != nil {
-		t.Fatalf("ImportRouterInfo(re-admitted B): %v", err)
+		t.Fatalf("ImportRouterInfo(VQUIC-only policy): %v", err)
 	}
-	// Also reset B's stale session to A so B re-handshakes cleanly with A.
 	if err := rB.DisconnectPeer(netName, rA.Hash()); err != nil {
 		t.Fatalf("rB.DisconnectPeer: %v", err)
 	}
@@ -514,5 +607,24 @@ func TestDynamicPeerAdmissionUpdateAndDisconnectEndToEnd(t *testing.T) {
 	n, _, err = pcA.ReadFromAddr(buf)
 	if err != nil || string(buf[:n]) != "after-readmit" {
 		t.Fatalf("after-readmit ReadFromAddr = (%q, %v)", string(buf[:n]), err)
+	}
+}
+
+func TestINIPadSmallRecordsAndPartitionKeyRejected(t *testing.T) {
+	cfg, err := state.ConfigurationParseOperating(
+		"[network]\nid = 77\nprofile = direct\n[ntcp2]\nenabled = false\n[ssu2]\nenabled = false\n[vtls]\nenabled = true\npad_small_records = true\n[vquic]\nenabled = true\npad_small_records = true\n",
+		"/tmp/ivnp.conf",
+	)
+	if err != nil {
+		t.Fatalf("ParseOperating(pad_small_records=true): %v", err)
+	}
+	if !cfg.VTLS.PadSmallRecords || !cfg.VQUIC.PadSmallRecords {
+		t.Fatalf("PadSmallRecords = (vtls=%t, vquic=%t), want (true, true)", cfg.VTLS.PadSmallRecords, cfg.VQUIC.PadSmallRecords)
+	}
+	if _, err := state.ConfigurationParseOperating(
+		"[network]\nid = 77\nprofile = direct\npartition_key = deadbeef\n",
+		"/tmp/ivnp.conf",
+	); !errors.Is(err, state.ConfigurationErrInvalidOperating) {
+		t.Fatalf("ParseOperating(partition_key in INI) err = %v, want ConfigurationErrInvalidOperating", err)
 	}
 }

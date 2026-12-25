@@ -111,6 +111,12 @@ func shouldWrapOutboundTransportError(err, peerSentinel, sessionSentinel, config
 // reported through reporter and treated as denial. Every denial (callback
 // error or panic) carries ErrPeerDenied so classification and callers can
 // recognize policy rejections uniformly.
+// RunPeerAdmission invokes fn with panic containment and ErrPeerDenied wrapping
+// matching transport handshake admission semantics.
+func RunPeerAdmission(ctx context.Context, fn PeerAdmissionFunc, reporter ingress.Reporter, boundary ingress.Boundary, request PeerAdmission) error {
+	return runPeerAdmission(ctx, fn, reporter, boundary, request)
+}
+
 func runPeerAdmission(ctx context.Context, fn PeerAdmissionFunc, reporter ingress.Reporter, boundary ingress.Boundary, request PeerAdmission) (err error) {
 	if fn == nil {
 		return nil

@@ -636,6 +636,8 @@ type Controller struct {
 	clock             dataplane.RouterClock
 	// +checklocks:mu
 	admitPeer        dataplane.RouterPeerAdmissionFunc
+	admissionGen     atomic.Uint64
+	reporter         ingress.Reporter
 	service          *dataplane.RouterService
 	tunnels          *dataplane.TunnelRuntime
 	transitConnector *router.TransitSessionConnector
@@ -1374,7 +1376,7 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 		vquicMgr = vquicConcrete
 		vquicPolicy = vquicConcrete.EffectiveSNIPolicy()
 	}
-	staticAddresses, err := newStaticAddressPublisherWithPolicies(cfg, bundle, vtlsPolicy, vquicPolicy)
+	staticAddresses, err := newStaticAddressPublisherWithPoliciesAndSIDs(cfg, bundle, vtlsBundleSID, vquicBundleSID, vtlsPolicy, vquicPolicy)
 	if err != nil {
 		return nil, err
 	}
@@ -1955,6 +1957,26 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 	if !parallelism.Deterministic() {
 		controlLimits.Workers = min(4, parallelism.CPUs())
 	}
+	routerCreated := false
+	defer func() {
+		if !routerCreated {
+			if ntcp2Route != nil {
+				clear(ntcp2Route.StaticPrivate)
+				clear(ntcp2Route.RouterHash)
+				clear(ntcp2Route.StaticIV)
+			}
+			if vtlsRoute != nil {
+				clear(vtlsRoute.StaticPrivate)
+				clear(vtlsRoute.ShortID[:])
+				clear(vtlsRoute.AuthDomain[:])
+			}
+			if vquicRoute != nil {
+				clear(vquicRoute.StaticPrivate)
+				clear(vquicRoute.ShortID[:])
+				clear(vquicRoute.AuthDomain[:])
+			}
+		}
+	}()
 	runtime, err := router.New(router.Config{
 		ControlQueue:            controlLimits,
 		NTCP2:                   ntcp2Endpoint(cfg.NTCP2),
@@ -1989,6 +2011,7 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 	if err != nil {
 		return nil, err
 	}
+	routerCreated = true
 	calibrationSocketControl := options.SocketControl
 	if calibrationSocketControl == nil {
 		calibrationSocketControl = dataplane.RouterNativeSocketControl(options.SocketRuntime)
@@ -2024,6 +2047,7 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 		closeNativeTransports:    closeNativeTransports,
 		releaseRouterInfoSeeds:   releaseRouterInfoSeeds,
 		admitPeer:                options.PeerAdmission,
+		reporter:                 reporter,
 		startReady:               make(chan struct{}),
 		destinationWake:          make(chan *destinationRuntime, max(1, cfg.State.MaxDestinations)),
 		destinationTunnelWake:    make(chan *destinationRuntime, max(1, cfg.State.MaxDestinations)),
@@ -3906,19 +3930,19 @@ func (d *Controller) UpdatePeerAdmission(fn dataplane.RouterPeerAdmissionFunc) e
 		return net.ErrClosed
 	}
 	d.admitPeer = fn
+	d.admissionGen.Add(1)
 	transport := d.transport
 	d.mu.Unlock()
-	if updater, ok := transport.(interface {
-		SetPeerAdmission(dataplane.RouterPeerAdmissionFunc)
-	}); ok {
+	if updater, ok := transport.(dataplane.RouterPeerAdmissionUpdater); ok {
 		updater.SetPeerAdmission(fn)
 	}
 	return nil
 }
 
-// DisconnectPeer immediately terminates active and pending transport sessions,
-// cancels direct hole-punch attempts, and evicts cached routes whose gateway
-// matches peer.
+// DisconnectPeer immediately cancels direct hole-punch attempts, terminates
+// active and pending transport sessions, and evicts cached routes whose gateway
+// matches peer. Call UpdatePeerAdmission before DisconnectPeer when revoking a
+// peer so concurrent handshakes fail the admission generation check.
 func (d *Controller) DisconnectPeer(peer foundation.Hash) error {
 	if d == nil {
 		return net.ErrClosed
@@ -3931,13 +3955,11 @@ func (d *Controller) DisconnectPeer(peer foundation.Hash) error {
 	if !running {
 		return net.ErrClosed
 	}
-	if disconnector, ok := transport.(interface {
-		DisconnectPeer(foundation.Hash) int
-	}); ok {
-		disconnector.DisconnectPeer(peer)
-	}
 	if punchCoord != nil {
 		punchCoord.CancelPeer(peer)
+	}
+	if disconnector, ok := transport.(dataplane.RouterPeerDisconnector); ok {
+		disconnector.DisconnectPeer(peer)
 	}
 	for _, rt := range d.clientRuntimeSnapshot() {
 		if rt.active() && rt.sender != nil {
@@ -3945,6 +3967,45 @@ func (d *Controller) DisconnectPeer(peer foundation.Hash) error {
 		}
 	}
 	return nil
+}
+
+func selectImportPeerTransport(info foundation.NetworkDatabaseRouterInfo, cfg state.ConfigurationOperating) dataplane.RouterPeerTransport {
+	var hasVQUIC, hasVTLS, hasNTCP2, hasSSU2 bool
+	addrs := info.Addresses()
+	for {
+		addr, ok, err := addrs.Next()
+		if err != nil || !ok {
+			break
+		}
+		switch string(addr.TransportStyle) {
+		case "VQUIC":
+			hasVQUIC = true
+		case "VTLS":
+			hasVTLS = true
+		case "NTCP", "NTCP2":
+			hasNTCP2 = true
+		case "SSU", "SSU2":
+			hasSSU2 = true
+		}
+	}
+	switch {
+	case cfg.VQUIC.Enabled && hasVQUIC:
+		return dataplane.RouterPeerTransportVQUIC
+	case cfg.VTLS.Enabled && hasVTLS:
+		return dataplane.RouterPeerTransportVTLS
+	case cfg.NTCP2.Enabled && hasNTCP2:
+		return dataplane.RouterPeerTransportNTCP2
+	case cfg.SSU2.Enabled && hasSSU2:
+		return dataplane.RouterPeerTransportSSU2
+	case cfg.VQUIC.Enabled:
+		return dataplane.RouterPeerTransportVQUIC
+	case cfg.VTLS.Enabled:
+		return dataplane.RouterPeerTransportVTLS
+	case cfg.SSU2.Enabled:
+		return dataplane.RouterPeerTransportSSU2
+	default:
+		return dataplane.RouterPeerTransportNTCP2
+	}
 }
 
 // ImportRouterInfo validates, verifies, and installs one signed RouterInfo wire
@@ -3960,6 +4021,7 @@ func (d *Controller) ImportRouterInfo(ctx context.Context, wire []byte) (foundat
 	d.mu.Lock()
 	running := d.started && !d.closed
 	db := d.database
+	admitGen := d.admissionGen.Load()
 	admitPeer := d.admitPeer
 	d.mu.Unlock()
 	if !running || db == nil {
@@ -3972,10 +4034,17 @@ func (d *Controller) ImportRouterInfo(ctx context.Context, wire []byte) (foundat
 	}
 	peerHash := info.Hash()
 	if admitPeer != nil {
-		req := dataplane.RouterPeerAdmission{Peer: peerHash, RouterInfo: info, Transport: dataplane.RouterPeerTransportNTCP2}
-		if err := admitPeer(ctx, req); err != nil {
-			return foundation.Hash{}, errors.Join(dataplane.RouterErrPeerDenied, err)
+		req := dataplane.RouterPeerAdmission{
+			Peer:       peerHash,
+			RouterInfo: info,
+			Transport:  selectImportPeerTransport(info, d.config),
 		}
+		if err := dataplane.RouterRunPeerAdmission(ctx, admitPeer, d.reporter, ingress.BoundaryClientConnection, req); err != nil {
+			return foundation.Hash{}, err
+		}
+	}
+	if d.admissionGen.Load() != admitGen {
+		return foundation.Hash{}, dataplane.RouterErrPeerDenied
 	}
 	if err := db.AdmitRouterInfo(info, false, nowMillis); err != nil {
 		return foundation.Hash{}, fmt.Errorf("controlplane: netdb admission: %w", err)
@@ -4985,6 +5054,18 @@ func newStaticAddressPublisher(cfg state.ConfigurationOperating, bundle state.Se
 }
 
 func newStaticAddressPublisherWithPolicies(cfg state.ConfigurationOperating, bundle state.SecureStateBundle, vtlsPolicy, vquicPolicy dataplane.VeilSNIServerPolicy) (staticAddressPublisher, error) {
+	vtlsBundleSID := bundle.VTLSShortID
+	vquicBundleSID := bundle.VQUICShortID
+	if cfg.Network.PartitionKey != ([32]byte{}) {
+		var discardAuth [32]byte
+		discardAuth, vtlsBundleSID = dataplane.VeilDerivePartitionCredentials(uint8(cfg.Network.ID), cfg.Network.PartitionKey)
+		vquicBundleSID = vtlsBundleSID
+		clear(discardAuth[:])
+	}
+	return newStaticAddressPublisherWithPoliciesAndSIDs(cfg, bundle, vtlsBundleSID, vquicBundleSID, vtlsPolicy, vquicPolicy)
+}
+
+func newStaticAddressPublisherWithPoliciesAndSIDs(cfg state.ConfigurationOperating, bundle state.SecureStateBundle, vtlsBundleSID, vquicBundleSID [dataplane.VeilShortIDSize]byte, vtlsPolicy, vquicPolicy dataplane.VeilSNIServerPolicy) (staticAddressPublisher, error) {
 	addresses := make([]router.PublishedAddress, 0, 4)
 	if cfg.NTCP2.Enabled {
 		private, err := ecdh.X25519().NewPrivateKey(bundle.NTCP2StaticPrivate)
@@ -5018,14 +5099,14 @@ func newStaticAddressPublisherWithPolicies(cfg state.ConfigurationOperating, bun
 	// Publish VTLS and VQUIC RouterAddresses only when the network's Veil policy permits them.
 	if cfg.Network.VeilAllowed() {
 		if cfg.VTLS.Enabled {
-			addr, err := buildVeilPublishedAddress("VTLS", 4, cfg.VTLS, cfg.Network, bundle.VTLSStaticPrivate, bundle.VTLSShortID, vtlsPolicy)
+			addr, err := buildVeilPublishedAddress("VTLS", 4, cfg.VTLS, cfg.Network, bundle.VTLSStaticPrivate, vtlsBundleSID, vtlsPolicy)
 			if err != nil {
 				return nil, err
 			}
 			addresses = append(addresses, addr)
 		}
 		if cfg.VQUIC.Enabled {
-			addr, err := buildVeilPublishedAddress("VQUIC", 3, cfg.VQUIC, cfg.Network, bundle.VQUICStaticPrivate, bundle.VQUICShortID, vquicPolicy)
+			addr, err := buildVeilPublishedAddress("VQUIC", 3, cfg.VQUIC, cfg.Network, bundle.VQUICStaticPrivate, vquicBundleSID, vquicPolicy)
 			if err != nil {
 				return nil, err
 			}
@@ -5036,13 +5117,7 @@ func newStaticAddressPublisherWithPolicies(cfg state.ConfigurationOperating, bun
 }
 
 func buildVeilPublishedAddress(style string, cost uint8, transport state.ConfigurationTransport, network state.ConfigurationNetwork, bundlePriv []byte, bundleSID [dataplane.VeilShortIDSize]byte, policy dataplane.VeilSNIServerPolicy) (router.PublishedAddress, error) {
-	effectiveBundleSID := bundleSID
-	if network.PartitionKey != ([32]byte{}) && transport.ShortID == "" {
-		var discardAuth [32]byte
-		discardAuth, effectiveBundleSID = dataplane.VeilDerivePartitionCredentials(uint8(network.ID), network.PartitionKey)
-		clear(discardAuth[:])
-	}
-	privBytes, sid, err := resolveVeilCredentials(bundlePriv, effectiveBundleSID, transport.ShortID)
+	privBytes, sid, err := resolveVeilCredentials(bundlePriv, bundleSID, transport.ShortID)
 	if err != nil {
 		return router.PublishedAddress{}, err
 	}

@@ -359,6 +359,7 @@ type SSU2Manager struct {
 	routerInfoStoresMu sync.RWMutex
 	relayPublishMu     sync.Mutex
 	close              sync.Once
+	releaseOnce        sync.Once
 	// setupFreeBudget bounds total ssu2SetupPacket values ever allocated for
 	// setupFree at maxPending, same as before, but lets them come into
 	// existence lazily under load instead of all at Start().
@@ -560,10 +561,12 @@ type ssu2EgressOptions struct {
 }
 
 func (m *SSU2Manager) releaseSensitive() {
-	clear(m.staticPrivate)
-	clear(m.introKey)
-	clear(m.tokenSecret[:])
-	m.clearIOBuffers()
+	m.releaseOnce.Do(func() {
+		clear(m.staticPrivate)
+		clear(m.introKey)
+		clear(m.tokenSecret[:])
+		m.clearIOBuffers()
+	})
 }
 
 func (m *SSU2Manager) clearIOBuffers() {
@@ -1763,6 +1766,10 @@ func (m *SSU2Manager) Start(parent context.Context, bindings TransportBindings) 
 		m.mu.Unlock()
 		return ErrStarted
 	}
+	if m.closed {
+		m.mu.Unlock()
+		return ErrSSU2Session
+	}
 	m.started = true
 	m.conn = bindings.SSU2
 	m.batchConn = batchConn
@@ -1969,13 +1976,16 @@ func (m *SSU2Manager) Close() error {
 // Wait blocks until packet reception has stopped. After it returns, manager
 // permanent key copies have been overwritten.
 func (m *SSU2Manager) Wait() error {
-	m.mu.RLock()
+	m.mu.Lock()
 	started, done := m.started, m.done
-	m.mu.RUnlock()
 	if !started {
+		m.closed = true
+		m.closing.Store(true)
+		m.mu.Unlock()
 		m.releaseSensitive()
 		return nil
 	}
+	m.mu.Unlock()
 	<-done
 	m.releaseSensitive()
 	m.mu.RLock()

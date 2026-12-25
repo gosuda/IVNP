@@ -570,7 +570,9 @@ type vquicSession struct {
 	// +checklocks:mu
 	unreliableBytes int
 	// +checklocks:mu
-	padRNG uint64
+	unreliableUnackedPTOs uint8
+	// +checklocks:mu
+	padRNG veil.SmallPadRNG
 	// +checklocks:mu
 	reassemblyBytes int
 	mu              sync.Mutex
@@ -775,26 +777,7 @@ func (s *vquicSession) nextSmallDatagramPadLenLocked(plainLen, maxExtra int) int
 	if plainLen >= vquicSmallDatagramPadThreshold || maxExtra <= 0 {
 		return 0
 	}
-	x := s.padRNG
-	if x == 0 {
-		x = 0x9e3779b97f4a7c15
-		if !parallelism.Deterministic() {
-			var b [8]byte
-			if _, err := rand.Read(b[:]); err == nil {
-				if v := binary.LittleEndian.Uint64(b[:]); v != 0 {
-					x = v
-				}
-			}
-		}
-	}
-	x ^= x << 13
-	x ^= x >> 7
-	x ^= x << 17
-	s.padRNG = x
-	a := int(x & 0x1f)
-	b := int((x >> 8) & 0x1f)
-	pad := min(a+b, vquicSmallDatagramMaxPad)
-	return min(pad, maxExtra)
+	return s.padRNG.Next(min(vquicSmallDatagramMaxPad, maxExtra))
 }
 
 // +checklocks:s.mu
@@ -1215,6 +1198,7 @@ type VQUICManager struct {
 	wg                    sync.WaitGroup
 	mu                    sync.RWMutex
 	close                 sync.Once
+	releaseOnce           sync.Once
 	epochOnce             sync.Once
 	epoch                 time.Time
 	activeSessions        atomic.Int32
@@ -1467,6 +1451,10 @@ func (m *VQUICManager) Start(parent context.Context, bindings TransportBindings)
 		m.mu.Unlock()
 		return ErrStarted
 	}
+	if m.closed {
+		m.mu.Unlock()
+		return ErrVQUICSession
+	}
 	m.started = true
 	m.conn = bindings.VQUIC
 	m.batchConn = batchConn
@@ -1668,14 +1656,17 @@ func (m *VQUICManager) Close() error {
 //
 // +checklocksexclude:m.mu
 func (m *VQUICManager) Wait() error {
-	m.mu.RLock()
+	m.mu.Lock()
 	started := m.started
 	done := m.done
-	m.mu.RUnlock()
 	if !started {
+		m.closed = true
+		m.closing.Store(true)
+		m.mu.Unlock()
 		m.releaseSensitive()
 		return nil
 	}
+	m.mu.Unlock()
 	<-done
 	m.releaseSensitive()
 	m.mu.RLock()
@@ -2440,13 +2431,9 @@ func (m *VQUICManager) flushSessionTXLocked(sess *vquicSession, nowNano int64, d
 			break
 		}
 		firstFrameLen := sess.nextPendingFrameLenLocked(isPriority, isUnreliable)
-		maxTargetPlain := vquicTargetPayload
-		if isUnreliable && firstFrameLen > maxTargetPlain {
-			maxTargetPlain = len(plainBuf)
-		}
 		var plain []byte
 		var hasPiggybackedACK, stop bool
-		plain, dst, hasPiggybackedACK, stop = m.prepareTXACKLocked(sess, plainBuf, firstFrameLen, maxTargetPlain, nowNano, dst, &maxPlain)
+		plain, dst, hasPiggybackedACK, stop = m.prepareTXACKLocked(sess, plainBuf, firstFrameLen, vquicTargetPayload, nowNano, dst, &maxPlain)
 		if stop {
 			break
 		}
@@ -2648,7 +2635,9 @@ func (m *VQUICManager) sealShortHeaderWithModeToLocked(sess *vquicSession, paylo
 	}
 	sess.sendBytesPhase += uint64(len(payload))
 	if mode != vquicTrackNone {
-		sess.lastActivityNano = nowNano
+		if mode == vquicTrackReliable {
+			sess.lastActivityNano = nowNano
+		}
 		pto := sess.currentPTOLocked()
 		entry := vquicInFlightEntry{
 			payloadLease: retxLease,
@@ -2795,10 +2784,7 @@ func (m *VQUICManager) openOutbound(ctx context.Context, peer foundation.Hash) e
 		udpAddr := net.UDPAddrFromAddrPort(remoteAddr)
 		request := PeerAdmission{Peer: peer, RouterInfo: info, Transport: PeerTransportVQUIC, RemoteAddr: udpAddr}
 		if admitErr := runPeerAdmission(ctx, admitFn, m.reporter, ingress.BoundaryVQUICPacket, request); admitErr != nil {
-			if errors.Is(admitErr, ingress.ErrRecoveredPanic) {
-				return admitErr
-			}
-			return wrapTransportError(ErrVQUICPeer, admitErr)
+			return admitErr
 		}
 	}
 	localRI, _, clientSigner, err := snapshotLocalVeilInfo(bindings.LocalInfo, m.signControl, m.networkID, ErrVQUICManagerConfig)
@@ -2917,7 +2903,7 @@ func (m *VQUICManager) openOutbound(ctx context.Context, peer foundation.Hash) e
 	sess.negotiatedGroup = negotiatedGroup
 	sess.peerSupportsNATControl = !m.outboundOnly && hasObserved
 	sess.peerSupportsPeerTestHelper = !m.outboundOnly && hasObserved && observedFlags&dataplanevquic.ObservedAddrFlagPeerTestHelper != 0
-	sess.datagramCapable = hasObserved && observedFlags&dataplanevquic.ObservedAddrFlagDatagram != 0
+	sess.datagramCapable = m.networkID != vquicPublicNetworkID && hasObserved && observedFlags&dataplanevquic.ObservedAddrFlagDatagram != 0
 	sess.configureZeroCID(zeroSCID, false, remoteAddr)
 	sess.seedHandshakeRTT(hsRTT)
 	keepCiphers = true
@@ -3939,7 +3925,7 @@ func (m *VQUICManager) handleInboundFinished(serverSCID [dataplanevquic.ConnIDLe
 	negotiatedGroup := state.NegotiatedGroup
 	clientSupportsNAT := state.ClientSupportsNATControl
 	clientSupportsHelper := state.ClientSupportsPeerTestHelper
-	clientSupportsDatagram := state.ClientSupportsDatagram
+	clientSupportsDatagram := state.DatagramNegotiated
 	state.Wipe()
 
 	peerInfo := verifiedPeer
@@ -4233,6 +4219,7 @@ func (m *VQUICManager) processShortHeaderPacketForSession(sess *vquicSession, pk
 		sess.keyPhaseFirstPN = pn
 	}
 	sess.lastActivityNano = nowNano
+	sess.unreliableUnackedPTOs = 0
 
 	if parseErr := dataplanevquic.ParseFramesInto(plain, parsed, false); parseErr != nil || len(parsed.ClientAuthSig) > 0 {
 		clear(plain)
@@ -4269,13 +4256,15 @@ func (m *VQUICManager) processShortHeaderPacketForSession(sess *vquicSession, pk
 			}
 		}
 	}
-	for _, dgram := range parsed.Datagrams {
-		if lease, ok := pool.AcquireLease(len(dgram)); ok {
-			if dst, ok := lease.Bytes(len(dgram)); ok {
-				copy(dst, dgram)
-				toDispatch = append(toDispatch, vquicDispatchItem{peer: sess.peer, lease: lease, n: len(dgram)})
-			} else {
-				lease.Release()
+	if sess.datagramCapable {
+		for _, dgram := range parsed.Datagrams {
+			if lease, ok := pool.AcquireLease(len(dgram)); ok {
+				if dst, ok := lease.Bytes(len(dgram)); ok {
+					copy(dst, dgram)
+					toDispatch = append(toDispatch, vquicDispatchItem{peer: sess.peer, lease: lease, n: len(dgram)})
+				} else {
+					lease.Release()
+				}
 			}
 		}
 	}
@@ -4865,6 +4854,9 @@ func (m *VQUICManager) processPTORetransmitsLocked(sess *vquicSession, nowNano i
 	}
 	if unreliableLostCount > 0 {
 		sess.notifySpaceLocked()
+		if len(retx) == 0 {
+			toSend = m.maybeEmitUnreliableLivenessProbeLocked(sess, nowNano, toSend)
+		}
 	}
 	for i := range retx {
 		entry := &retx[i]
@@ -4896,6 +4888,34 @@ func (m *VQUICManager) processPTORetransmitsLocked(sess *vquicSession, nowNano i
 		toSend = append(toSend, rebuilt)
 	}
 	return toSend, false
+}
+
+// +checklocks:sess.mu
+func (m *VQUICManager) maybeEmitUnreliableLivenessProbeLocked(sess *vquicSession, nowNano int64, toSend []vquicEgressPacket) []vquicEgressPacket {
+	sess.unreliableUnackedPTOs++
+	if sess.unreliableUnackedPTOs < 2 {
+		return toSend
+	}
+	sess.unreliableUnackedPTOs = 0
+	pingLease, ok := pool.AcquireLease(1)
+	if !ok {
+		return toSend
+	}
+	dst, ok := pingLease.Bytes(1)
+	if !ok {
+		pingLease.Release()
+		return toSend
+	}
+	dst[0] = dataplanevquic.FramePing
+	pkt, err := m.sealShortHeaderWithRetxLocked(sess, dst, pingLease, nowNano)
+	if err != nil {
+		return toSend
+	}
+	toSend = append(toSend, pkt)
+	if nextPTO := nowNano + int64(sess.currentPTOLocked()); sess.earliestPTONano == 0 || nextPTO < sess.earliestPTONano {
+		sess.earliestPTONano = nextPTO
+	}
+	return toSend
 }
 
 func (m *VQUICManager) maintainSession(sess *vquicSession, nowNano int64) {
@@ -5478,12 +5498,14 @@ func (m *VQUICManager) recordError(err error) {
 }
 
 func (m *VQUICManager) releaseSensitive() {
-	clear(m.staticPrivate[:])
-	clear(m.shortID[:])
-	clear(m.authDomain[:])
-	if m.replay != nil {
-		m.replay.Wipe()
-	}
+	m.releaseOnce.Do(func() {
+		clear(m.staticPrivate[:])
+		clear(m.shortID[:])
+		clear(m.authDomain[:])
+		if m.replay != nil {
+			m.replay.Wipe()
+		}
+	})
 }
 
 func selectVQUICAddress(info foundation.NetworkDatabaseRouterInfo) (veilAddress, error) {
