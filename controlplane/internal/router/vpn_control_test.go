@@ -199,12 +199,23 @@ func TestDirectPunchCancelPeerAndCooldownOnUnreachableNAT(t *testing.T) {
 		_ = vquicMgr.Close()
 		_ = vquicMgr.Wait()
 	}()
+	reverseDialStarted := make(chan struct{}, 1)
+	reverseDialRelease := make(chan struct{})
 	coord := NewDirectPunchCoordinator(DirectPunchCoordinatorConfig{
 		LocalRouter: foundation.Hash{1},
 		NetworkID:   77,
 		VQUIC:       vquicMgr,
-		EnsureSession: func(context.Context, foundation.Hash) error {
-			return errReverseDialUnavailable
+		EnsureSession: func(ctx context.Context, _ foundation.Hash) error {
+			select {
+			case reverseDialStarted <- struct{}{}:
+			default:
+			}
+			select {
+			case <-reverseDialRelease:
+				return errReverseDialUnavailable
+			case <-ctx.Done():
+				return ctx.Err()
+			}
 		},
 		Clock: func() time.Time { return now },
 	})
@@ -276,13 +287,22 @@ func TestDirectPunchCancelPeerAndCooldownOnUnreachableNAT(t *testing.T) {
 	// the reverse-connect path when the reachable peer initiates one.
 	reverseWire, reverseGateway := signedDirectPunchRouterInfo(t, 77)
 	coord.handleReverseConnectOffer(punchEntry, remoteDest, reverseGateway, key, directPunchWireMessage{routerInfo: reverseWire}, 0)
+	select {
+	case <-reverseDialStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("reverse-connect offer did not start its dial")
+	}
 	coord.mu.Lock()
 	_, reverseAccepted := coord.activeOffers[key]
-	delete(coord.destinations, localDest)
 	coord.mu.Unlock()
 	if !reverseAccepted {
+		close(reverseDialRelease)
 		t.Fatal("reverse-connect offer was suppressed by a local direct-promotion miss")
 	}
+	close(reverseDialRelease)
+	coord.mu.Lock()
+	delete(coord.destinations, localDest)
+	coord.mu.Unlock()
 	waitDirectPunchEntry(t, punchEntry)
 
 	// Verify CancelPeer cancels and waits for an in-flight promotion op, and
