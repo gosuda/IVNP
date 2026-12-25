@@ -275,7 +275,6 @@ func (m *VTLSManager) EffectiveSNIPolicy() veil.SNIServerPolicy {
 	return policy
 }
 
-// +checklocksexclude:m.mu
 func (m *VTLSManager) releaseSensitive() {
 	m.releaseOnce.Do(func() {
 		clear(m.staticPrivate[:])
@@ -353,6 +352,11 @@ func (m *VTLSManager) DisconnectPeer(peer foundation.Hash) int {
 	return dropped
 }
 
+var (
+	_ PeerAdmissionUpdater = (*VTLSManager)(nil)
+	_ PeerDisconnector     = (*VTLSManager)(nil)
+)
+
 // Start begins accepting inbound VTLS sessions from bindings.VTLS (when non-nil)
 // and enables outbound dials.
 //
@@ -364,7 +368,16 @@ func (m *VTLSManager) Start(parent context.Context, bindings TransportBindings) 
 	if _, _, _, err := snapshotLocalVeilInfo(bindings.LocalInfo, m.signControl, m.networkID, ErrVTLSManagerConfig); err != nil {
 		return err
 	}
-	staticPublic, err := ecdhPublic(m.staticPrivate[:])
+	m.mu.RLock()
+	if m.closed {
+		m.mu.RUnlock()
+		return ErrVTLSSession
+	}
+	var staticPrivate [32]byte
+	copy(staticPrivate[:], m.staticPrivate[:])
+	m.mu.RUnlock()
+	defer clear(staticPrivate[:])
+	staticPublic, err := ecdhPublic(staticPrivate[:])
 	if err != nil {
 		return ErrVTLSManagerConfig
 	}
@@ -463,8 +476,8 @@ func (m *VTLSManager) Wait() error {
 	if !started {
 		m.closed = true
 		m.closedFlag.Store(true)
-		m.mu.Unlock()
 		m.releaseSensitive()
+		m.mu.Unlock()
 		return nil
 	}
 	m.mu.Unlock()
@@ -648,14 +661,17 @@ func (m *VTLSManager) EnsureSession(ctx context.Context, peer foundation.Hash) e
 		defer cancelTimeout()
 		defer cancelSetup(nil)
 		err := m.openOutbound(setupCtx, peer)
-		if m.session(peer) != nil {
+		cause := context.Cause(setupCtx)
+		if errors.Is(cause, ErrPeerDenied) {
+			err = ErrPeerDenied
+		} else if m.session(peer) != nil {
 			err = nil
 		}
 		result := err
 		if shouldWrapOutboundTransportError(err, ErrVTLSPeer, ErrVTLSSession, ErrVTLSManagerConfig) {
 			result = wrapTransportError(ErrVTLSPeer, err)
 		}
-		canceled := errors.Is(context.Cause(setupCtx), context.Canceled) || (setupCtx.Err() == nil && errors.Is(err, context.Canceled))
+		canceled := errors.Is(cause, context.Canceled) || errors.Is(cause, ErrPeerDenied) || (setupCtx.Err() == nil && errors.Is(err, context.Canceled))
 		if err != nil && !canceled {
 			if m.metrics != nil {
 				m.metrics.IncTransportHandshakeFailures()
@@ -1002,6 +1018,9 @@ func (m *VTLSManager) openOutbound(ctx context.Context, peer foundation.Hash) er
 	if !m.installContext(ctx, peer, session, false, admitGen) {
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if m.admissionGen.Load() != admitGen {
+			return ErrPeerDenied
 		}
 		return ErrVTLSSession
 	}

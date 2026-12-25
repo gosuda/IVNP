@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -195,13 +196,16 @@ func TestVTLSSmallRecordPaddingInteropWithLegacyReceiver(t *testing.T) {
 	cRaw, sRaw := net.Pipe()
 	defer cRaw.Close()
 	defer sRaw.Close()
+	var spyMu sync.Mutex
 	tracking := false
 	cSpy := &recordSizeSpyConn{
 		Conn: cRaw,
 		onWrite: func(n int) {
+			spyMu.Lock()
 			if tracking {
 				wireSizes = append(wireSizes, n)
 			}
+			spyMu.Unlock()
 		},
 	}
 
@@ -247,7 +251,9 @@ func TestVTLSSmallRecordPaddingInteropWithLegacyReceiver(t *testing.T) {
 	}
 	defer srv.sess.Close()
 
+	spyMu.Lock()
 	tracking = true
+	spyMu.Unlock()
 	payload := []byte("small-vpn-keepalive")
 	unpaddedWireLen := 5 + 3 + len(payload) + 1 + 16
 	for range 32 {
@@ -262,14 +268,17 @@ func TestVTLSSmallRecordPaddingInteropWithLegacyReceiver(t *testing.T) {
 		}
 	}
 	paddedSeen := false
-	for _, n := range wireSizes {
+	spyMu.Lock()
+	sizesSnapshot := append([]int(nil), wireSizes...)
+	spyMu.Unlock()
+	for _, n := range sizesSnapshot {
 		if n > unpaddedWireLen {
 			paddedSeen = true
 			break
 		}
 	}
 	if !paddedSeen {
-		t.Fatalf("expected at least one padded small VTLS record (> %d bytes), got sizes %v", unpaddedWireLen, wireSizes)
+		t.Fatalf("expected at least one padded small VTLS record (> %d bytes), got sizes %v", unpaddedWireLen, sizesSnapshot)
 	}
 }
 

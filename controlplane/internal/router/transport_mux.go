@@ -30,6 +30,11 @@ var (
 	errTransportSessionAttemptTimeout = errors.New("router: transport session attempt timed out")
 )
 
+var (
+	_ dataplane.RouterPeerAdmissionUpdater = (*TransportMux)(nil)
+	_ dataplane.RouterPeerDisconnector     = (*TransportMux)(nil)
+)
+
 type preferredSessionManager interface {
 	dataplane.RouterTransportManager
 	controlplanetunnel.SessionEnsurer
@@ -613,15 +618,15 @@ func (m *TransportMux) executeSetupAttempt(attemptCtx context.Context, peer foun
 func (m *TransportMux) awaitSetupAttempt(ctx context.Context, peer foundation.Hash, attempt *muxSetupAttempt) (dataplane.RouterSessionSender, bool, error) {
 	select {
 	case <-attempt.done:
+		if attempt.disconnected.Load() {
+			return nil, false, dataplane.RouterErrPeerDenied
+		}
 		if attempt.err == nil && attempt.winner != nil {
 			sender, err := m.prepareTransportSession(attempt.winner, peer)
 			return sender, false, err
 		}
 		if err := ctx.Err(); err != nil {
 			return nil, false, err
-		}
-		if attempt.disconnected.Load() {
-			return nil, false, dataplane.RouterErrPeerDenied
 		}
 		if attempt.ctxCanceled && !m.isSetupClosed() {
 			return nil, true, nil
@@ -802,6 +807,13 @@ func (m *TransportMux) establishSessionWithFallback(ctx context.Context, peer fo
 				return primary, nil
 			}
 			return alternate, nil
+		}
+		if errors.Is(altErr, dataplane.RouterErrPeerDenied) {
+			primaryCancel()
+			if primaryErr := <-primaryCh; primaryErr == nil {
+				dropTransportSession(primary, peer)
+			}
+			return nil, altErr
 		}
 		primaryErr := <-primaryCh
 		primaryCancel()
@@ -1304,6 +1316,9 @@ func IsDirectRetryableTransportClassifier(err error) bool {
 // IsRetryableTransportError reports failures that occurred before an I2NP
 // message could be delivered and are expected while selecting live peers.
 func IsRetryableTransportError(err error) bool {
+	if errors.Is(err, dataplane.RouterErrPeerDenied) {
+		return false
+	}
 	if errors.Is(err, errTransportSessionAttemptTimeout) {
 		return true
 	}

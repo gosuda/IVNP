@@ -104,6 +104,8 @@ func TestMaintenanceErrorsPreserveIndependentFailures(t *testing.T) {
 	}{
 		{name: "pending", err: tunnel.ErrBuildPending},
 		{name: "wrapped pending", err: fmt.Errorf("renew destination: %w", tunnel.ErrBuildPending)},
+		{name: "peer denied", err: dataplane.RouterErrPeerDenied},
+		{name: "wrapped peer denied", err: fmt.Errorf("dial peer: %w", dataplane.RouterErrPeerDenied)},
 		{name: "classified vquic handshake error", err: classifiedVQUIC},
 		{name: "classified vquic multi-cause error", err: fmt.Errorf("dial peer: %w", classifiedVQUICMultiCause)},
 		{name: "classified vtls handshake error", err: classifiedVTLS},

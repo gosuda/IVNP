@@ -268,20 +268,60 @@ func TestWithPartitionKeyValidationIsolationAndRedaction(t *testing.T) {
 		t.Fatalf("same-partition ReadFromAddr = (%q, %v)", string(buf[:n]), err)
 	}
 
-	// Wrong-partition peer (B with keyB) cannot establish a transport session to A1.
+	// Open a real streaming listener on destA1 so positive and negative stream
+	// dials test genuine partition isolation (never vacuous missing-listener errors).
+	lnA1, err := destA1.ListenContext(ctx, "stream", ":5001")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lnA1.Close()
+	go func() {
+		for {
+			c, aErr := lnA1.Accept()
+			if aErr != nil {
+				return
+			}
+			go func() {
+				defer c.Close()
+				_, _ = c.Write([]byte("stream-ok"))
+			}()
+		}
+	}()
+	sConn, err := destA2.DialContext(ctx, "stream", destA1.B32()+":5001")
+	if err != nil {
+		t.Fatalf("same-partition stream dial A2 -> A1: %v", err)
+	}
+	sBuf := make([]byte, 16)
+	sn0, sErr := io.ReadFull(sConn, sBuf[:len("stream-ok")])
+	_ = sConn.Close()
+	if sErr != nil || string(sBuf[:sn0]) != "stream-ok" {
+		t.Fatalf("same-partition stream read = (%q, %v)", string(sBuf[:sn0]), sErr)
+	}
+
+	// Wrong-partition peer (B with keyB) cannot establish a transport session to A1
+	// over either stream or session datagrams.
 	badCtx, badCancel := context.WithTimeout(ctx, 2*time.Second)
 	defer badCancel()
 	if err := rB.core.Context(netName).Status().Error; err != nil {
 		t.Fatal(err)
 	}
-	// Trigger outbound dial from B -> A1 via a destination send and confirm it fails.
 	destB, err := rB.NewDestination(ctx, DirectDestinationConfig(WithReadyMode(ReadyAsync)))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer destB.Close()
-	if _, err := destB.DialContext(badCtx, "stream", destA1.B32()+":5000"); err == nil {
-		t.Fatal("expected wrong-partition dial from B to A1 to fail")
+	if _, err := destB.DialContext(badCtx, "stream", destA1.B32()+":5001"); err == nil {
+		t.Fatal("expected wrong-partition stream dial from B to A1 to fail")
+	}
+	pcB, err := destB.ListenPacketContext(ctx, "session", ":5000")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pcB.Close()
+	_, _ = pcB.WriteToAddr([]byte("wrong-partition-drop"), Addr{Hash: destA1.Hash(), Port: 5000})
+	_ = pc1.SetReadDeadline(time.Now().Add(400 * time.Millisecond))
+	if rn, _, rErr := pc1.ReadFromAddr(buf); rErr == nil {
+		t.Fatalf("wrong-partition peer B delivered packet %q to A1", string(buf[:rn]))
 	}
 
 	// 3. SharedPortMux two-partition isolation on the SAME TCP + UDP port:
@@ -323,14 +363,10 @@ func TestWithPartitionKeyValidationIsolationAndRedaction(t *testing.T) {
 	}
 	defer hub.Close()
 
-	cliATCP := reserveLoopbackTCPPort(t)
+	// cliA connects over VQUIC (UDP) to partA on the shared port.
 	cliAUDP := reserveLoopbackUDPPort(t)
 	cliACfg := NewRouterConfig(NewDirectNetwork("partA", 93,
-		WithDisableNTCP2(), WithDisableSSU2(),
-		WithVTLS(VeilTransportConfig{
-			TransportConfig: TransportConfig{Enabled: true, Bind: cliATCP, Advertised: cliATCP},
-			SNIs:            []string{"swcdn.apple.com"},
-		}),
+		WithDisableNTCP2(), WithDisableSSU2(), WithDisableVTLS(),
 		WithVQUIC(VeilTransportConfig{
 			TransportConfig: TransportConfig{Enabled: true, Bind: cliAUDP, Advertised: cliAUDP},
 			SNIs:            []string{"fonts.gstatic.com"},
@@ -390,18 +426,15 @@ func TestWithPartitionKeyValidationIsolationAndRedaction(t *testing.T) {
 		t.Fatalf("shared-port partA ReadFromAddr = (%q, %v)", string(buf[:sn]), err)
 	}
 
-	// Verify second partition (partB, keyB) also works on the exact same shared TCP+UDP port!
+	// Verify second partition (partB, keyB) works over VTLS (TCP) on the exact
+	// same shared TCP port so both TCP (VTLS) and UDP (VQUIC) AuthDomain demux
+	// are exercised end-to-end.
 	cliBTCP := reserveLoopbackTCPPort(t)
-	cliBUDP := reserveLoopbackUDPPort(t)
 	cliBCfg := NewRouterConfig(NewDirectNetwork("partB", 94,
-		WithDisableNTCP2(), WithDisableSSU2(),
+		WithDisableNTCP2(), WithDisableSSU2(), WithDisableVQUIC(),
 		WithVTLS(VeilTransportConfig{
 			TransportConfig: TransportConfig{Enabled: true, Bind: cliBTCP, Advertised: cliBTCP},
 			SNIs:            []string{"swcdn.apple.com"},
-		}),
-		WithVQUIC(VeilTransportConfig{
-			TransportConfig: TransportConfig{Enabled: true, Bind: cliBUDP, Advertised: cliBUDP},
-			SNIs:            []string{"fonts.gstatic.com"},
 		}),
 		WithPartitionKey(keyB),
 	))
@@ -551,12 +584,54 @@ func TestDynamicPeerAdmissionUpdateAndDisconnectEndToEnd(t *testing.T) {
 		t.Fatalf("before-revoke ReadFromAddr = (%q, %v)", string(buf[:n]), err)
 	}
 
-	// 2. Revoke B on A via UpdatePeerAdmission + DisconnectPeer.
+	lnA, err := destA.ListenContext(ctx, "stream", ":6001")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lnA.Close()
+	go func() {
+		for {
+			c, aErr := lnA.Accept()
+			if aErr != nil {
+				return
+			}
+			go func() {
+				defer c.Close()
+				_, _ = c.Write([]byte("admit-stream-ok"))
+			}()
+		}
+	}()
+	cBefore, err := destB.DialContext(ctx, "stream", destA.B32()+":6001")
+	if err != nil {
+		t.Fatalf("before-revoke stream dial B -> A: %v", err)
+	}
+	sBuf := make([]byte, 32)
+	snBefore, sErr := io.ReadFull(cBefore, sBuf[:len("admit-stream-ok")])
+	_ = cBefore.Close()
+	if sErr != nil || string(sBuf[:snBefore]) != "admit-stream-ok" {
+		t.Fatalf("before-revoke stream read = (%q, %v)", string(sBuf[:snBefore]), sErr)
+	}
+
+	// 2. Unilaterally revoke B on A via UpdatePeerAdmission + DisconnectPeer
+	// (without disconnecting on B's side first).
 	if err := rA.UpdatePeerAdmission(netName, RejectPeers(rB.Hash())); err != nil {
 		t.Fatalf("UpdatePeerAdmission: %v", err)
 	}
 	if err := rA.DisconnectPeer(netName, rB.Hash()); err != nil {
 		t.Fatalf("DisconnectPeer: %v", err)
+	}
+	// Live session packets sent by B over its pre-existing state must NOT reach A.
+	_, _ = pcB.WriteToAddr([]byte("revoked-live-packet"), Addr{Hash: destA.Hash(), Port: 6000})
+	_ = pcA.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+	if rn, _, rErr := pcA.ReadFromAddr(buf); rErr == nil {
+		t.Fatalf("revoked peer B delivered live packet %q to A after unilateral DisconnectPeer", string(buf[:rn]))
+	}
+	// Dialing the real stream listener on destA must also fail while revoked.
+	blockedCtx, blockedCancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+	defer blockedCancel()
+	if cBlocked, err := destB.DialContext(blockedCtx, "stream", destA.B32()+":6001"); err == nil {
+		_ = cBlocked.Close()
+		t.Fatal("expected revoked peer B dial to real stream listener on A to fail before re-admission")
 	}
 	// Verify ImportRouterInfo now rejects B with ErrPeerDenied.
 	if _, err := rA.ImportRouterInfo(ctx, netName, riB); !errors.Is(err, ErrPeerDenied) {
@@ -571,17 +646,9 @@ func TestDynamicPeerAdmissionUpdateAndDisconnectEndToEnd(t *testing.T) {
 	if _, err := rA.ImportRouterInfo(ctx, netName, riB); !errors.Is(err, ErrPeerDenied) {
 		t.Fatalf("ImportRouterInfo(panicking callback) err = %v, want ErrPeerDenied", err)
 	}
-	// Restore RejectPeers(B) and verify live traffic from B to A is rejected.
-	if err := rA.UpdatePeerAdmission(netName, RejectPeers(rB.Hash())); err != nil {
-		t.Fatalf("UpdatePeerAdmission(reject): %v", err)
-	}
-	if err := rB.DisconnectPeer(netName, rA.Hash()); err != nil {
-		t.Fatalf("rB.DisconnectPeer: %v", err)
-	}
-	blockedCtx, blockedCancel := context.WithTimeout(ctx, 1500*time.Millisecond)
-	defer blockedCancel()
-	if _, err := destB.DialContext(blockedCtx, "stream", destA.B32()+":6000"); err == nil {
-		t.Fatal("expected revoked peer B dial to A to fail before re-admission")
+	// Verify ErrPeerDenied never triggers a fatal router lifecycle error on A.
+	if err := rA.core.Context(netName).Status().Error; err != nil {
+		t.Fatalf("unexpected fatal lifecycle error on A after peer denial: %v", err)
 	}
 
 	// 3. Verify transport-aware PeerAdmissionFunc permitting only PeerTransportVQUIC
@@ -607,6 +674,15 @@ func TestDynamicPeerAdmissionUpdateAndDisconnectEndToEnd(t *testing.T) {
 	n, _, err = pcA.ReadFromAddr(buf)
 	if err != nil || string(buf[:n]) != "after-readmit" {
 		t.Fatalf("after-readmit ReadFromAddr = (%q, %v)", string(buf[:n]), err)
+	}
+	cAfter, err := destB.DialContext(ctx, "stream", destA.B32()+":6001")
+	if err != nil {
+		t.Fatalf("after-readmit stream dial B -> A: %v", err)
+	}
+	snAfter, sErr := io.ReadFull(cAfter, sBuf[:len("admit-stream-ok")])
+	_ = cAfter.Close()
+	if sErr != nil || string(sBuf[:snAfter]) != "admit-stream-ok" {
+		t.Fatalf("after-readmit stream read = (%q, %v)", string(sBuf[:snAfter]), sErr)
 	}
 }
 

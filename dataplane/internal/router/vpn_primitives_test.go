@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"net/netip"
+	"sync"
 	"testing"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 	dataplanevquic "gosuda.org/ivnp/dataplane/internal/transport/vquic"
 	dataplanetunnel "gosuda.org/ivnp/dataplane/internal/tunnel"
 	"gosuda.org/ivnp/foundation"
+	"gosuda.org/ivnp/internal/parallelism"
 )
 
 func TestVQUICUnreliableDatagramSinglePacketLossPTOAndFallback(t *testing.T) {
@@ -78,6 +80,24 @@ func TestVQUICUnreliableDatagramSinglePacketLossPTOAndFallback(t *testing.T) {
 	}
 	if activeAfterPTO != 0 || bytesAfterPTO != 0 {
 		t.Fatalf("after unreliable PTO in-flight = (%d, %d), want (0, 0)", activeAfterPTO, bytesAfterPTO)
+	}
+
+	// Verify VQUIC sessions seed padRNG independently per session (never leaving
+	// the zero-value fallback seed).
+	_, sess2, _ := makeVQUICTestSessionWithCiphers(t, now)
+	var seq1, seq2 [16]int
+	sess.mu.Lock()
+	for i := range seq1 {
+		seq1[i] = sess.padRNG.Next(64)
+	}
+	sess.mu.Unlock()
+	sess2.mu.Lock()
+	for i := range seq2 {
+		seq2[i] = sess2.padRNG.Next(64)
+	}
+	sess2.mu.Unlock()
+	if !parallelism.Deterministic() && seq1 == seq2 {
+		t.Fatalf("expected distinct per-session padRNG sequences, both produced %v", seq1)
 	}
 
 	// 3. Small unreliable datagram (<200B) with PadSmallPackets=true gets padded
@@ -402,7 +422,7 @@ func TestVQUICUnreliableOnlyDeadPeerExpiresAndDoesNotRefreshActivity(t *testing.
 	// Send 2 unreliable datagrams across 2 PTO cycles with no peer ACKs:
 	// 1. lastActivityNano must NOT be refreshed by unreliable TX.
 	// 2. Second unacked unreliable PTO must emit a tracked reliable FramePing probe.
-	var probeEmitted bool
+	var probeCount int
 	curTime := now.Add(time.Second)
 	for i := range 2 {
 		msg.Header.ID = uint32(i + 1)
@@ -420,19 +440,91 @@ func TestVQUICUnreliableOnlyDeadPeerExpiresAndDoesNotRefreshActivity(t *testing.
 		}
 		curTime = curTime.Add(2 * time.Second)
 		retx, expired := mgr.processPTORetransmitsLocked(sess, curTime.UnixNano(), nil)
+		activityAfterProbe := sess.lastActivityNano
 		sess.mu.Unlock()
+		if activityAfterProbe != initialActivity {
+			t.Fatal("liveness probe emission must not refresh lastActivityNano on a dead session")
+		}
 		if expired {
 			t.Fatalf("unexpected early expiry at cycle %d", i)
 		}
 		if len(retx) > 0 {
-			probeEmitted = true
+			probeCount += len(retx)
 			for j := range retx {
 				retx[j].lease.ReleaseSensitive()
 			}
 		}
 	}
-	if !probeEmitted {
-		t.Fatal("expected 2 consecutive unacked unreliable PTOs to emit a reliable FramePing liveness probe")
+	if probeCount != 1 {
+		t.Fatalf("probeCount = %d, want 1 after 2 consecutive unacked unreliable PTOs", probeCount)
+	}
+
+	// Additional unreliable PTOs while the first tracked PING is still in-flight
+	// must NOT spawn redundant tracked PINGs or refresh lastActivityNano.
+	for i := range 4 {
+		msg.Header.ID = uint32(100 + i)
+		if err := mgr.sendI2NPUnreliable(t.Context(), sess, msg); err != nil {
+			t.Fatalf("sendI2NPUnreliable(extra %d): %v", i, err)
+		}
+		sess.mu.Lock()
+		pkts := mgr.flushSessionTXLocked(sess, curTime.UnixNano()+int64(time.Millisecond), nil)
+		for j := range pkts {
+			pkts[j].lease.ReleaseSensitive()
+		}
+		// Advance past unreliable PTO (333ms) while keeping below tracked PING's next backoff.
+		curTime = curTime.Add(350 * time.Millisecond)
+		retx, expired := mgr.processPTORetransmitsLocked(sess, curTime.UnixNano(), nil)
+		activeNow := sess.inFlightActive
+		activityNow := sess.lastActivityNano
+		sess.mu.Unlock()
+		for j := range retx {
+			retx[j].lease.ReleaseSensitive()
+		}
+		if expired {
+			t.Fatalf("unexpected early expiry during extra cycle %d", i)
+		}
+		if activeNow > 1 {
+			t.Fatalf("inFlightActive = %d, want <= 1 (must not spawn redundant liveness probes)", activeNow)
+		}
+		if activityNow != initialActivity {
+			t.Fatal("redundant unreliable PTO cycle refreshed lastActivityNano")
+		}
+	}
+
+	// Verify an authenticated RX packet resets unreliableUnackedPTOs and
+	// livenessProbeActive so a live unidirectional flow does not probe spuriously.
+	_, liveSess, _ := makeVQUICTestSessionWithCiphers(t, now)
+	var rxSecret [32]byte
+	rxSecret[0] = 0x55
+	rxCipher, err := dataplanevquic.NewAESPacketCipher(rxSecret, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	peerSendCipher, err := dataplanevquic.NewAESPacketCipher(rxSecret, false)
+	if err != nil {
+		rxCipher.Wipe()
+		t.Fatal(err)
+	}
+	t.Cleanup(peerSendCipher.Wipe)
+	liveSess.mu.Lock()
+	liveSess.recvCipher = rxCipher
+	liveSess.datagramCapable = true
+	liveSess.unreliableUnackedPTOs = 1
+	liveSess.livenessProbeActive = true
+	liveRemote := liveSess.remote
+	pingWire, err := dataplanevquic.BuildShortHeaderPacket(liveSess.localCID, 1, false, []byte{dataplanevquic.FramePing}, peerSendCipher)
+	liveSess.mu.Unlock()
+	if err != nil {
+		t.Fatalf("BuildShortHeaderPacket(RX ping): %v", err)
+	}
+	var parsed dataplanevquic.ParsedFrames
+	mgr.processShortHeaderPacketForSession(liveSess, pingWire, liveRemote, &parsed, nil)
+	liveSess.mu.Lock()
+	unackedAfterRX := liveSess.unreliableUnackedPTOs
+	probeActiveAfterRX := liveSess.livenessProbeActive
+	liveSess.mu.Unlock()
+	if unackedAfterRX != 0 || probeActiveAfterRX {
+		t.Fatalf("after authenticated RX: unacked=%d probeActive=%t, want (0, false)", unackedAfterRX, probeActiveAfterRX)
 	}
 
 	// Continue advancing PTOs with no peer ACKs until the tracked PING expires the session.
@@ -709,5 +801,57 @@ func TestAllTransportManagersWaitBeforeStartAndSetPeerAdmission(t *testing.T) {
 	}
 	if err := vquicMgr.Wait(); err != nil {
 		t.Fatalf("second VQUICManager.Wait: %v", err)
+	}
+
+	// Verify concurrent Start() racing Wait()-before-Start() has no data race on
+	// static key material across all 4 transport managers.
+	raceManagers := []func(){
+		func() {
+			m, err := NewVQUICManager(VQUICManagerConfig{NetworkID: 77, StaticPrivate: priv})
+			if err != nil {
+				return
+			}
+			var wg sync.WaitGroup
+			wg.Add(2)
+			go func() { defer wg.Done(); _ = m.Wait() }()
+			go func() { defer wg.Done(); _ = m.Start(t.Context(), TransportBindings{}) }()
+			wg.Wait()
+		},
+		func() {
+			m, err := NewVTLSManager(VTLSManagerConfig{NetworkID: 77, StaticPrivate: priv})
+			if err != nil {
+				return
+			}
+			var wg sync.WaitGroup
+			wg.Add(2)
+			go func() { defer wg.Done(); _ = m.Wait() }()
+			go func() { defer wg.Done(); _ = m.Start(t.Context(), TransportBindings{}) }()
+			wg.Wait()
+		},
+		func() {
+			m, err := NewNTCP2Manager(NTCP2ManagerConfig{NetworkID: 77, StaticPrivate: priv, StaticIV: iv})
+			if err != nil {
+				return
+			}
+			var wg sync.WaitGroup
+			wg.Add(2)
+			go func() { defer wg.Done(); _ = m.Wait() }()
+			go func() { defer wg.Done(); _ = m.Start(t.Context(), TransportBindings{}) }()
+			wg.Wait()
+		},
+		func() {
+			m, err := NewSSU2Manager(SSU2ManagerConfig{NetworkID: 77, StaticPrivate: priv, IntroKey: intro})
+			if err != nil {
+				return
+			}
+			var wg sync.WaitGroup
+			wg.Add(2)
+			go func() { defer wg.Done(); _ = m.Wait() }()
+			go func() { defer wg.Done(); _ = m.Start(t.Context(), TransportBindings{}) }()
+			wg.Wait()
+		},
+	}
+	for _, fn := range raceManagers {
+		fn()
 	}
 }

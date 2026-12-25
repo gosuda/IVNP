@@ -1514,6 +1514,14 @@ func networkSpecs(cfg RouterConfig) ([]node.NetworkSpec, string, error) {
 		}
 	}
 	specs := make([]node.NetworkSpec, 0, len(networks))
+	specsBuilt := false
+	defer func() {
+		if !specsBuilt {
+			for i := range specs {
+				clear(specs[i].Operating.Network.PartitionKey[:])
+			}
+		}
+	}()
 	tcpShareCtrl := make(map[string]*socketControlToken)
 	udpShareCtrl := make(map[string]*socketControlToken)
 	tcpBindCtrl := make(map[string]*socketControlToken)
@@ -1691,6 +1699,7 @@ func networkSpecs(cfg RouterConfig) ([]node.NetworkSpec, string, error) {
 		}
 		specs = append(specs, node.NetworkSpec{Name: nc.Name, Operating: operating, Options: options})
 	}
+	specsBuilt = true
 	return specs, def, nil
 }
 

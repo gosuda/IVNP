@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/netip"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -15,8 +16,8 @@ type blockingTestTransport struct {
 	dataplane.RouterTransportManager
 	ensureStarted chan struct{}
 	ensureErr     error
-	disconnected  int
-	ensureCalls   int
+	disconnected  atomic.Int32
+	ensureCalls   atomic.Int32
 }
 
 func (b *blockingTestTransport) Start(context.Context, dataplane.RouterTransportBindings) error {
@@ -40,11 +41,11 @@ func (b *blockingTestTransport) PeerCapable(foundation.NetworkDatabaseRouterInfo
 	return true
 }
 func (b *blockingTestTransport) DisconnectPeer(foundation.Hash) int {
-	b.disconnected++
+	b.disconnected.Add(1)
 	return 1
 }
 func (b *blockingTestTransport) EnsureSession(ctx context.Context, _ foundation.Hash) error {
-	b.ensureCalls++
+	b.ensureCalls.Add(1)
 	if b.ensureStarted != nil {
 		select {
 		case b.ensureStarted <- struct{}{}:
@@ -77,8 +78,11 @@ func TestTransportMuxDisconnectCancelsWithoutRetryAndDenyFailsFast(t *testing.T)
 	if _, err := muxDeny.PrepareSession(t.Context(), peerHash); !errors.Is(err, dataplane.RouterErrPeerDenied) {
 		t.Fatalf("PrepareSession(ErrPeerDenied) err = %v, want RouterErrPeerDenied", err)
 	}
-	if altTransport.ensureCalls != 0 {
-		t.Fatalf("alt transport EnsureSession calls = %d, want 0 (must not fallback on ErrPeerDenied)", altTransport.ensureCalls)
+	if altTransport.ensureCalls.Load() != 0 {
+		t.Fatalf("alt transport EnsureSession calls = %d, want 0 (must not fallback on ErrPeerDenied)", altTransport.ensureCalls.Load())
+	}
+	if IsRetryableTransportError(errors.Join(dataplane.RouterErrVQUICPeer, dataplane.RouterErrPeerDenied)) {
+		t.Fatal("IsRetryableTransportError must return false when any joined error is RouterErrPeerDenied")
 	}
 
 	// 2. DisconnectPeer cancels an in-flight multi-transport setup attempt and
@@ -116,8 +120,8 @@ func TestTransportMuxDisconnectCancelsWithoutRetryAndDenyFailsFast(t *testing.T)
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for disconnected PrepareSession to exit")
 	}
-	if primaryBlock.ensureCalls != 1 {
-		t.Fatalf("primary EnsureSession calls = %d, want 1 (must not retry after DisconnectPeer)", primaryBlock.ensureCalls)
+	if primaryBlock.ensureCalls.Load() != 1 {
+		t.Fatalf("primary EnsureSession calls = %d, want 1 (must not retry after DisconnectPeer)", primaryBlock.ensureCalls.Load())
 	}
 }
 
@@ -203,5 +207,42 @@ func TestDirectPunchCancelPeerAndCooldownOnUnreachableNAT(t *testing.T) {
 	coord.mu.Unlock()
 	if !hasCooldown || !until.After(now) {
 		t.Fatalf("expected cooldown after !isReachable && !hasEIM miss, got has=%t until=%v", hasCooldown, until)
+	}
+
+	// Verify CancelPeer cancels and waits for an in-flight promotion op, and
+	// marks peer canceled for any offer created before CancelPeer.
+	beforeSeq := coord.currentCancelSeq()
+	coord.mu.Lock()
+	op := coord.beginPromoteOpLocked(entryCtx, peerGW, beforeSeq)
+	coord.mu.Unlock()
+	if op == nil {
+		t.Fatal("expected beginPromoteOpLocked to return non-nil op")
+	}
+	cancelDone := make(chan struct{})
+	go func() {
+		coord.CancelPeer(peerGW)
+		close(cancelDone)
+	}()
+	select {
+	case <-op.ctx.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected CancelPeer to cancel in-flight promote op ctx")
+	}
+	select {
+	case <-cancelDone:
+		t.Fatal("CancelPeer returned before in-flight promote op finished")
+	case <-time.After(30 * time.Millisecond):
+	}
+	coord.finishPromoteOp(peerGW, op)
+	select {
+	case <-cancelDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("CancelPeer did not unblock after finishPromoteOp")
+	}
+	coord.mu.Lock()
+	stillAllowed := coord.beginPromoteOpLocked(entryCtx, peerGW, beforeSeq)
+	coord.mu.Unlock()
+	if stillAllowed != nil {
+		t.Fatal("expected beginPromoteOpLocked with pre-cancel sequence to return nil after CancelPeer")
 	}
 }

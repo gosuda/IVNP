@@ -423,7 +423,9 @@ func (m *VQUICManager) DialPunched(ctx context.Context, req VQUICPunchDialReques
 		dialTimeoutCtx, stopTimeout := context.WithTimeout(dialCtx, vquicPunchDialTimeout)
 		defer stopTimeout()
 		dialErr := m.openPunchedOutbound(dialTimeoutCtx, req, remoteInfo)
-		if cur := m.session(req.Peer); cur != nil && cur != staleExisting {
+		if errors.Is(context.Cause(dialCtx), ErrPeerDenied) {
+			dialErr = ErrPeerDenied
+		} else if cur := m.session(req.Peer); cur != nil && cur != staleExisting {
 			m.EnableNATKeepalive(req.Peer)
 			dialErr = nil
 		}
@@ -590,6 +592,9 @@ func (m *VQUICManager) openPunchedOutbound(ctx context.Context, req VQUICPunchDi
 		sess.close()
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if m.admissionGen.Load() != admitGen {
+			return ErrPeerDenied
 		}
 		return ErrVQUICSession
 	}

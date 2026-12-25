@@ -40,7 +40,8 @@ const (
 	vquicMaxFragPayload = 1280 // Max chunk data per FrameI2NPFrag
 	// vquicMaxUnreliableDatagram accommodates a full 1280 B IPv6 VPN packet plus
 	// zero-hop Protocol 241 ECIES/I2NP framing (1411 B) inside a single 1-RTT
-	// FrameDatagramLen packet (<= 1450 B UDP payload, within 1452 B IPv6 UDP MTU).
+	// FrameDatagramLen packet (<= 1452 B UDP payload with up to 4 B PN, within
+	// the 1452 B IPv6 UDP MTU).
 	vquicMaxUnreliableDatagram      = 1420
 	vquicMaxUnreliableBytes         = 256 << 10
 	vquicMaxUnreliableFrames        = 256
@@ -172,9 +173,15 @@ type vquicInboundPending struct {
 
 type vquicTrackMode uint8
 
+var (
+	_ PeerAdmissionUpdater = (*VQUICManager)(nil)
+	_ PeerDisconnector     = (*VQUICManager)(nil)
+)
+
 const (
 	vquicTrackNone vquicTrackMode = iota
 	vquicTrackReliable
+	vquicTrackReliableProbe
 	vquicTrackUnreliable
 )
 
@@ -571,6 +578,8 @@ type vquicSession struct {
 	unreliableBytes int
 	// +checklocks:mu
 	unreliableUnackedPTOs uint8
+	// +checklocks:mu
+	livenessProbeActive bool
 	// +checklocks:mu
 	padRNG veil.SmallPadRNG
 	// +checklocks:mu
@@ -1404,7 +1413,16 @@ func (m *VQUICManager) Start(parent context.Context, bindings TransportBindings)
 	if _, _, _, err := snapshotLocalVeilInfo(bindings.LocalInfo, m.signControl, m.networkID, ErrVQUICManagerConfig); err != nil {
 		return err
 	}
-	staticPublic, err := ecdhPublic(m.staticPrivate[:])
+	m.mu.RLock()
+	if m.closed {
+		m.mu.RUnlock()
+		return ErrVQUICSession
+	}
+	var staticPrivate [32]byte
+	copy(staticPrivate[:], m.staticPrivate[:])
+	m.mu.RUnlock()
+	defer clear(staticPrivate[:])
+	staticPublic, err := ecdhPublic(staticPrivate[:])
 	if err != nil {
 		return ErrVQUICManagerConfig
 	}
@@ -1662,8 +1680,8 @@ func (m *VQUICManager) Wait() error {
 	if !started {
 		m.closed = true
 		m.closing.Store(true)
-		m.mu.Unlock()
 		m.releaseSensitive()
+		m.mu.Unlock()
 		return nil
 	}
 	m.mu.Unlock()
@@ -1952,14 +1970,17 @@ func (m *VQUICManager) EnsureSession(ctx context.Context, peer foundation.Hash) 
 		dialTimeoutCtx, stopTimeout := context.WithTimeout(dialCtx, m.timeout)
 		defer stopTimeout()
 		err := m.openOutbound(dialTimeoutCtx, peer)
-		if m.session(peer) != nil {
+		cause := context.Cause(dialCtx)
+		if errors.Is(cause, ErrPeerDenied) {
+			err = ErrPeerDenied
+		} else if m.session(peer) != nil {
 			err = nil
 		}
 		result := err
 		if shouldWrapOutboundTransportError(err, ErrVQUICPeer, ErrVQUICSession, ErrVQUICManagerConfig) {
 			result = wrapTransportError(ErrVQUICPeer, err)
 		}
-		canceled := errors.Is(context.Cause(dialCtx), context.Canceled) || (dialCtx.Err() == nil && errors.Is(err, context.Canceled))
+		canceled := errors.Is(cause, context.Canceled) || errors.Is(cause, ErrPeerDenied) || (dialCtx.Err() == nil && errors.Is(err, context.Canceled))
 		if err != nil && !canceled {
 			if m.metrics != nil {
 				m.metrics.IncTransportHandshakeFailures()
@@ -2912,6 +2933,9 @@ func (m *VQUICManager) openOutbound(ctx context.Context, peer foundation.Hash) e
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		if m.admissionGen.Load() != admitGen {
+			return ErrPeerDenied
+		}
 		return ErrVQUICSession
 	}
 	installed = true
@@ -3178,6 +3202,7 @@ func (m *VQUICManager) newSessionWithKeepalive(peer foundation.Hash, inbound boo
 		natKeepalive:      natKeepalive,
 		cwnd:              vquicInitialCWND,
 		ssthresh:          vquicMaxCWND,
+		padRNG:            veil.NewSmallPadRNG(),
 		inFlight:          make([]vquicInFlightEntry, vquicInFlightInitialCap),
 		reassembly:        make(map[uint32]*vquicReassemblyEntry),
 	}
@@ -4220,6 +4245,7 @@ func (m *VQUICManager) processShortHeaderPacketForSession(sess *vquicSession, pk
 	}
 	sess.lastActivityNano = nowNano
 	sess.unreliableUnackedPTOs = 0
+	sess.livenessProbeActive = false
 
 	if parseErr := dataplanevquic.ParseFramesInto(plain, parsed, false); parseErr != nil || len(parsed.ClientAuthSig) > 0 {
 		clear(plain)
@@ -4284,7 +4310,7 @@ func (m *VQUICManager) processShortHeaderPacketForSession(sess *vquicSession, pk
 	}
 
 	// 3. Delayed & piggybacked ACK logic (no 1:1 synchronous ACK storm!).
-	ackEliciting := parsed.HasPing || parsed.HasObservedAddr || hasPeerTest || len(parsed.I2NPOrder) > 0 || len(parsed.Datagrams) > 0 || len(parsed.RouterInfos) > 0
+	ackEliciting := parsed.HasPing || parsed.HasObservedAddr || hasPeerTest || len(parsed.I2NPOrder) > 0 || (sess.datagramCapable && len(parsed.Datagrams) > 0) || len(parsed.RouterInfos) > 0
 	if ackEliciting && !parsed.HasClose {
 		if !sess.ackPending {
 			sess.ackPending = true
@@ -4892,6 +4918,9 @@ func (m *VQUICManager) processPTORetransmitsLocked(sess *vquicSession, nowNano i
 
 // +checklocks:sess.mu
 func (m *VQUICManager) maybeEmitUnreliableLivenessProbeLocked(sess *vquicSession, nowNano int64, toSend []vquicEgressPacket) []vquicEgressPacket {
+	if sess.livenessProbeActive {
+		return toSend
+	}
 	sess.unreliableUnackedPTOs++
 	if sess.unreliableUnackedPTOs < 2 {
 		return toSend
@@ -4907,15 +4936,12 @@ func (m *VQUICManager) maybeEmitUnreliableLivenessProbeLocked(sess *vquicSession
 		return toSend
 	}
 	dst[0] = dataplanevquic.FramePing
-	pkt, err := m.sealShortHeaderWithRetxLocked(sess, dst, pingLease, nowNano)
+	pkt, err := m.sealShortHeaderWithModeToLocked(sess, dst, pingLease, vquicTrackReliableProbe, sess.remote, nowNano)
 	if err != nil {
 		return toSend
 	}
-	toSend = append(toSend, pkt)
-	if nextPTO := nowNano + int64(sess.currentPTOLocked()); sess.earliestPTONano == 0 || nextPTO < sess.earliestPTONano {
-		sess.earliestPTONano = nextPTO
-	}
-	return toSend
+	sess.livenessProbeActive = true
+	return append(toSend, pkt)
 }
 
 func (m *VQUICManager) maintainSession(sess *vquicSession, nowNano int64) {

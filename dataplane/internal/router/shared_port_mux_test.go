@@ -3,6 +3,7 @@ package router
 import (
 	"bytes"
 	"context"
+	"crypto/ecdh"
 	"crypto/rand"
 	"io"
 	"net"
@@ -1153,5 +1154,245 @@ func TestSharedPortMuxVQUICCIDRefreshAndUnregister(t *testing.T) {
 	sock.UnregisterVQUICCID(activeCID)
 	if got := binding.lookupVQUICCID(activeCID); got != nil {
 		t.Fatal("UnregisterVQUICCID did not remove activeCID")
+	}
+}
+
+func TestSharedPortMuxSameNetIDDifferentAuthDomainTCPAndUDP(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	now := time.Now().UTC()
+	const sharedNetID uint8 = 93
+	keyA := [32]byte{0x11, 0x22, 0x33}
+	keyB := [32]byte{0x44, 0x55, 0x66}
+	keyC := [32]byte{0x77, 0x88, 0x99}
+	domA, sidA := veil.DerivePartitionCredentials(sharedNetID, keyA)
+	domB, sidB := veil.DerivePartitionCredentials(sharedNetID, keyB)
+	domC, sidC := veil.DerivePartitionCredentials(sharedNetID, keyC)
+
+	// --- TCP (VTLS) dual-partition AuthDomain demux on identical netId + OS port ---
+	srvKeyA, err := veil.GenerateX25519Key()
+	if err != nil {
+		t.Fatal(err)
+	}
+	srvKeyB, err := veil.GenerateX25519Key()
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux := NewSharedPortMux(nil)
+	tcpEp := Endpoint{Network: "tcp4", Address: "127.0.0.1:0"}
+	lnA, err := mux.ListenStreamRoute(ctx, StreamPortRoute{
+		Endpoint:      tcpEp,
+		ShareGroup:    "vtls-partition-same-netid",
+		Protocol:      StreamProtocolVTLS,
+		NetworkID:     sharedNetID,
+		StaticPrivate: srvKeyA.Bytes(),
+		ShortID:       sidA,
+		AuthDomain:    domA,
+		HasAuthDomain: true,
+		Fallback:      true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lnA.Close()
+	lnB, err := mux.ListenStreamRoute(ctx, StreamPortRoute{
+		Endpoint:      tcpEp,
+		ShareGroup:    "vtls-partition-same-netid",
+		Protocol:      StreamProtocolVTLS,
+		NetworkID:     sharedNetID,
+		StaticPrivate: srvKeyB.Bytes(),
+		ShortID:       sidB,
+		AuthDomain:    domB,
+		HasAuthDomain: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lnB.Close()
+
+	sendVTLSClientHello := func(serverPub *ecdh.PublicKey, sid [veil.ShortIDSize]byte, dom [32]byte) net.Conn {
+		t.Helper()
+		ephem, genErr := veil.GenerateX25519Key()
+		if genErr != nil {
+			t.Fatal(genErr)
+		}
+		var random [32]byte
+		if _, rErr := rand.Read(random[:]); rErr != nil {
+			t.Fatal(rErr)
+		}
+		const sni = "swcdn.apple.com"
+		var mixedSalt [32]byte
+		veil.MixPartitionSalt(&mixedSalt, random[:], dom)
+		claims := veil.AuthClaims{
+			Version:   veil.ProtocolVersion,
+			ShortID:   sid,
+			NetworkID: sharedNetID,
+			Timestamp: uint32(now.Unix()),
+		}
+		token, _, sealErr := veil.SealAuthToken(ephem, serverPub, mixedSalt[:], []byte(sni), veil.LabelVTLSAuth, claims)
+		if sealErr != nil {
+			t.Fatal(sealErr)
+		}
+		var ephPub [32]byte
+		copy(ephPub[:], ephem.PublicKey().Bytes())
+		ch, buildErr := veil.BuildClientHello(veil.ClientHelloParams{
+			SNI:             sni,
+			Random:          random,
+			LegacySessionID: token[:],
+			KeyShareX25519:  ephPub,
+		})
+		if buildErr != nil {
+			t.Fatal(buildErr)
+		}
+		conn, dialErr := net.DialTimeout("tcp4", lnA.Addr().String(), 3*time.Second)
+		if dialErr != nil {
+			t.Fatal(dialErr)
+		}
+		rec := make([]byte, 5+len(ch))
+		rec[0] = 0x16
+		rec[1] = 0x03
+		rec[2] = 0x01
+		rec[3] = byte(len(ch) >> 8)
+		rec[4] = byte(len(ch))
+		copy(rec[5:], ch)
+		if _, wErr := conn.Write(rec); wErr != nil {
+			_ = conn.Close()
+			t.Fatal(wErr)
+		}
+		return conn
+	}
+
+	acceptOne := func(ln net.Listener, label string) {
+		t.Helper()
+		ch := make(chan net.Conn, 1)
+		go func() {
+			c, aErr := ln.Accept()
+			if aErr == nil {
+				ch <- c
+			}
+		}()
+		select {
+		case c := <-ch:
+			_ = c.Close()
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for %s to accept matching AuthDomain connection", label)
+		}
+	}
+
+	cA := sendVTLSClientHello(srvKeyA.PublicKey(), sidA, domA)
+	defer cA.Close()
+	acceptOne(lnA, "VTLS partition A")
+
+	cB := sendVTLSClientHello(srvKeyB.PublicKey(), sidB, domB)
+	defer cB.Close()
+	acceptOne(lnB, "VTLS partition B")
+
+	// Mismatched AuthDomain (domC) must NOT route to lnB; it falls through to fallback (lnA).
+	bAccepted := make(chan struct{}, 1)
+	go func() {
+		if c, aErr := lnB.Accept(); aErr == nil {
+			_ = c.Close()
+			bAccepted <- struct{}{}
+		}
+	}()
+	cWrong := sendVTLSClientHello(srvKeyB.PublicKey(), sidC, domC)
+	defer cWrong.Close()
+	acceptOne(lnA, "VTLS fallback route for mismatched AuthDomain")
+	select {
+	case <-bAccepted:
+		t.Fatal("VTLS partition B accepted connection with mismatched AuthDomain")
+	default:
+	}
+
+	// --- UDP (VQUIC) dual-partition AuthDomain demux on identical netId + OS port ---
+	udpEp := Endpoint{Network: "udp4", Address: "127.0.0.1:0"}
+	sockA, err := mux.ListenUDPRoute(ctx, UDPPortRoute{
+		Endpoint:      udpEp,
+		ShareGroup:    "vquic-partition-same-netid",
+		Protocol:      UDPProtocolVQUIC,
+		NetworkID:     sharedNetID,
+		StaticPrivate: srvKeyA.Bytes(),
+		ShortID:       sidA,
+		AuthDomain:    domA,
+		HasAuthDomain: true,
+		Fallback:      true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sockA.Close()
+	sockB, err := mux.ListenUDPRoute(ctx, UDPPortRoute{
+		Endpoint:      udpEp,
+		ShareGroup:    "vquic-partition-same-netid",
+		Protocol:      UDPProtocolVQUIC,
+		NetworkID:     sharedNetID,
+		StaticPrivate: srvKeyB.Bytes(),
+		ShortID:       sidB,
+		AuthDomain:    domB,
+		HasAuthDomain: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sockB.Close()
+
+	// Send real VQUIC Initial flights over loopback UDP so the full
+	// SharedPortMux async Initial reassembly + AuthDomain matching + fallback
+	// dispatch pipeline is exercised end-to-end on the same netId and OS port.
+	udpTarget := sockA.LocalAddr().(*net.UDPAddr)
+	sendInitialFlight := func(serverPub []byte, sid [veil.ShortIDSize]byte, dom [32]byte) {
+		t.Helper()
+		_, flight, initErr := dataplanevquic.BuildClientInitial(dataplanevquic.ClientConfig{
+			ServerStaticPublic: serverPub,
+			ServerRouterHash:   foundation.Hash{1},
+			NetworkID:          sharedNetID,
+			ShortID:            sid,
+			AuthDomain:         dom,
+			HasAuthDomain:      true,
+			SNI:                "fonts.gstatic.com",
+			LocalRouterInfo:    bytes.Repeat([]byte("C"), 128),
+			SignClientAuth:     func([]byte) ([]byte, error) { return make([]byte, 64), nil },
+			Clock:              func() time.Time { return now },
+		})
+		if initErr != nil {
+			t.Fatal(initErr)
+		}
+		cli, dialErr := net.DialUDP("udp4", nil, udpTarget)
+		if dialErr != nil {
+			t.Fatal(dialErr)
+		}
+		defer cli.Close()
+		for _, pkt := range flight {
+			if _, wErr := cli.Write(pkt); wErr != nil {
+				t.Fatal(wErr)
+			}
+		}
+	}
+	readOneUDP := func(sock net.PacketConn, label string) {
+		t.Helper()
+		buf := make([]byte, 2048)
+		_ = sock.SetReadDeadline(time.Now().Add(3 * time.Second))
+		if _, _, rErr := sock.ReadFrom(buf); rErr != nil {
+			t.Fatalf("expected %s to receive matching VQUIC Initial flight: %v", label, rErr)
+		}
+		// Drain remaining packet(s) from the 2-packet PQ Initial flight.
+		_ = sock.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
+		_, _, _ = sock.ReadFrom(buf)
+	}
+
+	sendInitialFlight(srvKeyA.PublicKey().Bytes(), sidA, domA)
+	readOneUDP(sockA, "VQUIC partition A")
+
+	sendInitialFlight(srvKeyB.PublicKey().Bytes(), sidB, domB)
+	readOneUDP(sockB, "VQUIC partition B")
+
+	// Mismatched AuthDomain (domC) must NOT route to sockB; it routes to fallback (sockA).
+	sendInitialFlight(srvKeyB.PublicKey().Bytes(), sidC, domC)
+	readOneUDP(sockA, "VQUIC fallback route for mismatched AuthDomain")
+	bBuf := make([]byte, 2048)
+	_ = sockB.SetReadDeadline(time.Now().Add(150 * time.Millisecond))
+	if n, _, rErr := sockB.ReadFrom(bBuf); rErr == nil {
+		t.Fatalf("VQUIC partition B unexpectedly received %d bytes for mismatched AuthDomain", n)
 	}
 }

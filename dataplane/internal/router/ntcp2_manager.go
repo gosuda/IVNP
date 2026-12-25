@@ -236,7 +236,6 @@ type NTCP2Manager struct {
 	closed bool
 }
 
-// +checklocksexclude:m.mu
 // +checklocksexclude:m.replayMu
 func (m *NTCP2Manager) releaseSensitive() {
 	m.releaseOnce.Do(func() {
@@ -322,6 +321,11 @@ func (m *NTCP2Manager) publishSessionsLocked() {
 // is valid for an outbound-only router.
 //
 // +checklocksexclude:m.mu
+var (
+	_ PeerAdmissionUpdater = (*NTCP2Manager)(nil)
+	_ PeerDisconnector     = (*NTCP2Manager)(nil)
+)
+
 func (m *NTCP2Manager) Start(parent context.Context, bindings TransportBindings) error {
 	if bindings.LocalInfo == nil || bindings.HandleI2NP == nil || bindings.Clock == nil {
 		return ErrNTCP2ManagerConfig
@@ -329,11 +333,25 @@ func (m *NTCP2Manager) Start(parent context.Context, bindings TransportBindings)
 	if _, err := m.localHandshakePayload(bindings.LocalInfo); err != nil {
 		return err
 	}
-	staticPublic, err := ecdhPublic(m.staticPrivate[:])
+	m.mu.RLock()
+	if m.closed {
+		m.mu.RUnlock()
+		return ErrNTCP2Session
+	}
+	var staticPrivate [32]byte
+	var staticIV [16]byte
+	copy(staticPrivate[:], m.staticPrivate[:])
+	copy(staticIV[:], m.staticIV[:])
+	m.mu.RUnlock()
+	defer func() {
+		clear(staticPrivate[:])
+		clear(staticIV[:])
+	}()
+	staticPublic, err := ecdhPublic(staticPrivate[:])
 	if err != nil {
 		return ErrNTCP2ManagerConfig
 	}
-	if bindings.NTCP2 != nil && !hasNTCP2LocalAddress(bindings.LocalInfo.Snapshot(), staticPublic, m.staticIV[:]) {
+	if bindings.NTCP2 != nil && !hasNTCP2LocalAddress(bindings.LocalInfo.Snapshot(), staticPublic, staticIV[:]) {
 		return ErrNTCP2ManagerConfig
 	}
 	if parent ==
@@ -426,8 +444,8 @@ func (m *NTCP2Manager) Wait() error {
 	if !started {
 		m.closed = true
 		m.closedFlag.Store(true)
-		m.mu.Unlock()
 		m.releaseSensitive()
+		m.mu.Unlock()
 		return nil
 	}
 	m.mu.Unlock()
@@ -498,14 +516,17 @@ func (m *NTCP2Manager) EnsureSession(ctx context.Context, peer foundation.Hash) 
 		defer cancelTimeout()
 		defer cancelSetup(nil)
 		err := m.openOutbound(setupCtx, peer)
-		if m.session(peer) != nil {
+		cause := context.Cause(setupCtx)
+		if errors.Is(cause, ErrPeerDenied) {
+			err = ErrPeerDenied
+		} else if m.session(peer) != nil {
 			err = nil
 		}
 		result := err
 		if shouldWrapOutboundTransportError(err, ErrNTCP2Peer, ErrNTCP2Session, ErrNTCP2ManagerConfig) {
 			result = wrapTransportError(ErrNTCP2Peer, err)
 		}
-		canceled := errors.Is(context.Cause(setupCtx), context.Canceled) || (setupCtx.Err() == nil && errors.Is(err, context.Canceled))
+		canceled := errors.Is(cause, context.Canceled) || errors.Is(cause, ErrPeerDenied) || (setupCtx.Err() == nil && errors.Is(err, context.Canceled))
 		if err != nil && !canceled {
 			if m.metrics != nil {
 				m.metrics.IncTransportHandshakeFailures()
@@ -1010,6 +1031,9 @@ func (m *NTCP2Manager) openOutbound(ctx context.Context, peer foundation.Hash) e
 	if !m.installContext(ctx, peer, session, false, admitGen) {
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if m.admissionGen.Load() != admitGen {
+			return ErrPeerDenied
 		}
 		return ErrNTCP2Session
 	}

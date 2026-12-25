@@ -1714,6 +1714,11 @@ func (m *SSU2Manager) syncInboundPendingCountLocked() {
 	m.inboundPendingCount.Store(int32(len(m.inbound)))
 }
 
+var (
+	_ PeerAdmissionUpdater = (*SSU2Manager)(nil)
+	_ PeerDisconnector     = (*SSU2Manager)(nil)
+)
+
 // Start takes ownership of bindings.SSU2 and begins receiving authenticated
 // UDP packets. A local signed SSU2 RouterInfo address must bind both configured
 // key materials before the manager will process network traffic.
@@ -1722,8 +1727,20 @@ func (m *SSU2Manager) Start(parent context.Context, bindings TransportBindings) 
 		bindings.HandleI2NPContext == nil || bindings.Clock == nil {
 		return ErrSSU2ManagerConfig
 	}
-	staticPublic, err := ecdhPublic(m.staticPrivate)
-	if err != nil || !hasSSU2Keys(bindings.LocalInfo.Snapshot(), staticPublic, m.introKey) {
+	m.mu.RLock()
+	if m.closed {
+		m.mu.RUnlock()
+		return ErrSSU2Session
+	}
+	staticPrivate := append([]byte(nil), m.staticPrivate...)
+	introKey := append([]byte(nil), m.introKey...)
+	m.mu.RUnlock()
+	defer func() {
+		clear(staticPrivate)
+		clear(introKey)
+	}()
+	staticPublic, err := ecdhPublic(staticPrivate)
+	if err != nil || !hasSSU2Keys(bindings.LocalInfo.Snapshot(), staticPublic, introKey) {
 		return ErrSSU2ManagerConfig
 	}
 	if parent ==
@@ -1981,8 +1998,8 @@ func (m *SSU2Manager) Wait() error {
 	if !started {
 		m.closed = true
 		m.closing.Store(true)
-		m.mu.Unlock()
 		m.releaseSensitive()
+		m.mu.Unlock()
 		return nil
 	}
 	m.mu.Unlock()

@@ -3169,6 +3169,9 @@ func (d *Controller) expectedMaintenanceError(err error) bool {
 	case errors.Is(err, tunnel.ErrNoEligiblePeers):
 		d.logger.Debug("tunnel bootstrap waiting for eligible peers", "error", err)
 		return true
+	case errors.Is(err, dataplane.RouterErrPeerDenied):
+		d.logger.Debug("peer denied by admission policy", "error", err)
+		return true
 	case router.IsRetryableTransportError(err):
 		d.logger.Debug("tunnel bootstrap transport attempt failed", "error", err)
 		return true
@@ -4012,6 +4015,9 @@ func selectImportPeerTransport(info foundation.NetworkDatabaseRouterInfo, cfg st
 // record into this context's NetDB. The RouterInfo's netId must match this
 // context's configured network ID. On success, the peer's router Hash is returned.
 func (d *Controller) ImportRouterInfo(ctx context.Context, wire []byte) (foundation.Hash, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if err := ctx.Err(); err != nil {
 		return foundation.Hash{}, err
 	}

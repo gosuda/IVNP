@@ -42,7 +42,7 @@ func (r *SmallPadRNG) Next(maxPad int) int {
 	x ^= x >> 7
 	x ^= x << 17
 	r.state = x
-	// Sum two 5-bit draws (0..31) plus one 2-bit draw (0..3) minus bias -> [0, 64].
+	// Sum two 5-bit draws ([0, 31]) plus two 1-bit draws ([0, 1]) -> [0, 64].
 	a := int(x & 0x1f)        // [0, 31]
 	b := int((x >> 8) & 0x1f) // [0, 31]
 	c := int((x >> 16) & 0x3) // [0, 3]

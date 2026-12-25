@@ -323,7 +323,14 @@ func TestVQUICFrameDatagramParsingBoundsAndNegotiation(t *testing.T) {
 		}
 		off = nextOff
 	}
-	smuggledPlain := AppendDatagramFrame(nil, bytes.Repeat([]byte("S"), 20))
+	// Preserve the valid FrameRouterInfo + FrameClientAuth plaintext from the
+	// coalesced 1-RTT packet and append a smuggled FrameDatagram so this test
+	// specifically proves unexpectedFrames rejects FrameDatagram pre-PoP.
+	_, _, _, origPlain, openErr := OpenShortHeaderPacket(fin[hsLen:], srvHS.Client1RTT, func(bool) *PacketCipher { return srvHS.Client1RTT }, 0)
+	if openErr != nil {
+		t.Fatalf("OpenShortHeaderPacket(original 1-RTT): %v", openErr)
+	}
+	smuggledPlain := AppendDatagramFrame(append([]byte(nil), origPlain...), bytes.Repeat([]byte("S"), 20))
 	smuggled1RTT, err := BuildShortHeaderPacket(peerDCID, 0, false, smuggledPlain, cSend)
 	if err != nil {
 		t.Fatal(err)
