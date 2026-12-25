@@ -497,6 +497,7 @@ func (m *VQUICManager) openPunchedOutbound(ctx context.Context, req VQUICPunchDi
 		RequestObservedAddr: !m.outboundOnly,
 		OfferPeerTestHelper: !m.outboundOnly && !m.disablePeerTestHelper,
 		RequestDatagram:     m.networkID != vquicPublicNetworkID,
+		PadSmallPackets:     m.padSmallPackets,
 	})
 	if err != nil {
 		if claimedZeroCIDRemote {

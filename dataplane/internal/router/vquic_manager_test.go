@@ -473,7 +473,7 @@ func TestVQUICHandshakeRTTSeedingPTOAndPriorityQueue(t *testing.T) {
 	}
 }
 
-func makeVQUICTestSessionWithCiphers(t *testing.T, now time.Time) (*VQUICManager, *vquicSession, *dataplanevquic.PacketCipher) {
+func makeVQUICTestSessionWithCiphers(t testing.TB, now time.Time) (*VQUICManager, *vquicSession, *dataplanevquic.PacketCipher) {
 	t.Helper()
 	mgr, err := NewVQUICManager(VQUICManagerConfig{
 		NetworkID:     105,

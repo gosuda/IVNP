@@ -897,3 +897,60 @@ func TestParseOperatingIVNPNet105ReseedDefaults(t *testing.T) {
 		t.Fatalf("ParseOperating(netId=105 empty endpoints) err = %v, want ErrInvalidOperating", err)
 	}
 }
+
+func TestVeilPadSmallRecordsProfileDefaultsAndOverrides(t *testing.T) {
+	// Non-public profiles (dedicated, direct, client) with id != 2 default PadSmallRecords to true.
+	for _, profile := range []string{"dedicated", "direct", "client"} {
+		cfg, err := ParseOperating(
+			"[network]\nid = 105\nprofile = "+profile+"\n[vtls]\nenabled = true\n[vquic]\nenabled = true\n",
+			"/etc/ivnp/ivnp.conf",
+		)
+		if err != nil {
+			t.Fatalf("ParseOperating(profile=%s): %v", profile, err)
+		}
+		if !cfg.VTLS.PadSmallRecords || !cfg.VQUIC.PadSmallRecords {
+			t.Fatalf("profile=%s default PadSmallRecords = (vtls=%t, vquic=%t), want (true, true)",
+				profile, cfg.VTLS.PadSmallRecords, cfg.VQUIC.PadSmallRecords)
+		}
+	}
+
+	// Explicit pad_small_records = false overrides non-public profile default.
+	optOut, err := ParseOperating(
+		"[network]\nid = 105\nprofile = dedicated\n[vtls]\nenabled = true\npad_small_records = false\n[vquic]\nenabled = true\n",
+		"/etc/ivnp/ivnp.conf",
+	)
+	if err != nil {
+		t.Fatalf("ParseOperating(opt-out): %v", err)
+	}
+	if optOut.VTLS.PadSmallRecords || !optOut.VQUIC.PadSmallRecords {
+		t.Fatalf("opt-out PadSmallRecords = (vtls=%t, vquic=%t), want (false, true)",
+			optOut.VTLS.PadSmallRecords, optOut.VQUIC.PadSmallRecords)
+	}
+
+	// Public default (id = 2 with dedicated profile and allow_veil = true) resets default to false
+	// unless pad_small_records = true is set explicitly.
+	pubDefault, err := ParseOperating(
+		"[network]\nid = 2\nprofile = dedicated\nallow_veil = true\n[vtls]\nenabled = true\n[vquic]\nenabled = true\npad_small_records = true\n",
+		"/etc/ivnp/ivnp.conf",
+	)
+	if err != nil {
+		t.Fatalf("ParseOperating(id=2 allow_veil): %v", err)
+	}
+	if pubDefault.VTLS.PadSmallRecords || !pubDefault.VQUIC.PadSmallRecords {
+		t.Fatalf("id=2 PadSmallRecords = (vtls=%t, vquic=%t), want (false, true)",
+			pubDefault.VTLS.PadSmallRecords, pubDefault.VQUIC.PadSmallRecords)
+	}
+
+	// Public profile on non-2 id with allow_veil = true also defaults to false.
+	pubProfile, err := ParseOperating(
+		"[network]\nid = 105\nprofile = public\nallow_veil = true\n[vtls]\nenabled = true\n[vquic]\nenabled = true\npad_small_records = true\n",
+		"/etc/ivnp/ivnp.conf",
+	)
+	if err != nil {
+		t.Fatalf("ParseOperating(profile=public allow_veil): %v", err)
+	}
+	if pubProfile.VTLS.PadSmallRecords || !pubProfile.VQUIC.PadSmallRecords {
+		t.Fatalf("profile=public PadSmallRecords = (vtls=%t, vquic=%t), want (false, true)",
+			pubProfile.VTLS.PadSmallRecords, pubProfile.VQUIC.PadSmallRecords)
+	}
+}

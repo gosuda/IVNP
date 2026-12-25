@@ -30,6 +30,10 @@ const (
 	// 256B ClientAuth signature (~289B) = 371B, leaving 3725B -> 3700B cap so
 	// oversized LocalRouterInfo fails closed up front before spending an RTT.
 	maxHandshakeRouterInfoBytes = 3700
+
+	vquicHandshakePadPlainCeiling = 1200
+	vquicHandshakePadWireCeiling  = 1229
+	vquicHandshakeMaxPad          = 320
 )
 
 // ClientConfig configures the initiator side of a VQUIC QUIC v1 handshake.
@@ -64,6 +68,10 @@ type ClientConfig struct {
 	// RequestDatagram sets veil.AuthFlagVQUICDatagram advertising support for
 	// RFC 9221 FrameDatagram (0x30/0x31) unreliable delivery.
 	RequestDatagram bool
+	// PadSmallPackets appends bounded random FramePadding (0x00) to the
+	// client's 1-RTT RouterInfo/ClientAuth handshake packet when within the
+	// 1229-byte IPv6-safe UDP ceiling.
+	PadSmallPackets bool
 }
 
 // ServerConfig configures the responder side of a VQUIC QUIC v1 handshake.
@@ -83,6 +91,7 @@ type ServerConfig struct {
 	HasAuthDomain   bool
 	ForceServerPQ   bool
 	PreferChaCha20  bool
+	PadSmallPackets bool
 }
 
 type vquicCandidateInitial struct {
@@ -114,6 +123,7 @@ type ClientHandshakeState struct {
 	networkID             uint8
 	scidLen               uint8
 	offerHybridPQ         bool
+	padSmallPackets       bool
 	completed             bool
 }
 
@@ -181,6 +191,7 @@ type ServerHandshakeState struct {
 	ClientSupportsPeerTestHelper bool
 	ClientSupportsDatagram       bool
 	DatagramNegotiated           bool
+	padSmallPackets              bool
 }
 
 // Wipe clears sensitive handshake keys.
@@ -460,6 +471,7 @@ func BuildClientInitial(cfg ClientConfig) (*ClientHandshakeState, [][]byte, erro
 		eph:              clientEph,
 		mlkemDK:          mlkemDK,
 		offerHybridPQ:    offerHybridPQ,
+		padSmallPackets:  cfg.PadSmallPackets,
 		authKey:          authKey,
 		signClientAuth:   cfg.SignClientAuth,
 		serverStaticPub:  serverStaticPub,
@@ -620,7 +632,11 @@ func AcceptClientInitialClientHello(dcid, scid, chMsg []byte, parsedCH veil.Pars
 	originProf, hasOrigin := cfg.OriginProfile.Load()
 	keyShareFirst := hasOrigin && originProf.KeyShareFirst
 	preferChaCha := !veil.HasHardwareAES() || cfg.PreferChaCha20 || claims.Flags&veil.AuthFlagPreferChaCha20 != 0
-	return buildServerFlight(dcid, scid, chMsg, parsedCH, claims, policy, cfg.ForceServerPQ, preferChaCha, keyShareFirst, authKey, serverInit, cfg.LocalRouterInfo, serverStaticPub, cfg.LocalRouterHash, cfg.NetworkID, now)
+	state, serverFlight, parsedSNI, err = buildServerFlight(dcid, scid, chMsg, parsedCH, claims, policy, cfg.ForceServerPQ, preferChaCha, keyShareFirst, authKey, serverInit, cfg.LocalRouterInfo, serverStaticPub, cfg.LocalRouterHash, cfg.NetworkID, now)
+	if err == nil && state != nil {
+		state.padSmallPackets = cfg.PadSmallPackets
+	}
+	return state, serverFlight, parsedSNI, err
 }
 
 func buildBoundServerCertAndVerify(parsedCH veil.ParsedClientHello, authKey [32]byte, transcript hash.Hash, now time.Time) (certMsg, cvMsg []byte, err error) {
@@ -1235,9 +1251,25 @@ func (c *ClientHandshakeState) tryCompletePair(cand vquicCandidateInitial, hsDat
 		server1RTT.Wipe()
 		return false, nil, nil, nil, err
 	}
-	riAuthPayload := AppendRouterInfoFrame(make([]byte, 0, 3+len(c.localRouterInfo)+3+len(clientSig)), c.localRouterInfo)
+	riAuthCap := 3 + len(c.localRouterInfo) + 3 + len(clientSig)
+	if c.padSmallPackets {
+		riAuthCap += vquicHandshakeMaxPad
+	}
+	riAuthPayload := AppendRouterInfoFrame(make([]byte, 0, riAuthCap), c.localRouterInfo)
 	riAuthPayload = AppendClientAuthFrame(riAuthPayload, clientSig)
-	defer clear(riAuthPayload)
+	defer func() { clear(riAuthPayload) }()
+	if c.padSmallPackets {
+		overhead := len(finPkt) + 1 + ConnIDLen + defaultPNLenBytes + AEADTagLen
+		maxPad := min(vquicHandshakeMaxPad, vquicHandshakePadPlainCeiling-len(riAuthPayload), vquicHandshakePadWireCeiling-overhead-len(riAuthPayload))
+		if maxPad > 0 {
+			rng := veil.NewSmallPadRNG()
+			if padLen := rng.NextSkewed(maxPad); padLen > 0 {
+				oldLen := len(riAuthPayload)
+				riAuthPayload = riAuthPayload[:oldLen+padLen]
+				clear(riAuthPayload[oldLen:])
+			}
+		}
+	}
 	riPkt, err := BuildShortHeaderPacket(cand.peerDCID, 0, false, riAuthPayload, client1RTT)
 	if err != nil {
 		client1RTT.Wipe()
@@ -1385,6 +1417,20 @@ func (s *ServerHandshakeState) ProcessClientFinishedWithRemote(datagram []byte, 
 				s.DatagramNegotiated = true
 			}
 			replyPayload = AppendObservedAddrFrame(replyPayload, observedRemote, obsFlags)
+		}
+	}
+	if s.padSmallPackets {
+		minPlain := max(4-defaultPNLenBytes+HeaderSampleBytes-AEADTagLen, 1)
+		replyWireLen := 1 + int(s.ClientSCIDLen) + defaultPNLenBytes + max(len(replyPayload), minPlain) + AEADTagLen
+		maxAmpWire := min(uint64(vquicHandshakePadWireCeiling), uint64(len(datagram))*2)
+		if maxAmpWire > uint64(replyWireLen) {
+			maxPad := min(vquicHandshakeMaxPad, vquicHandshakePadPlainCeiling-len(replyPayload), int(maxAmpWire-uint64(replyWireLen)))
+			if maxPad > 0 {
+				rng := veil.NewSmallPadRNG()
+				if padLen := rng.NextSkewed(maxPad); padLen > 0 {
+					replyPayload = append(replyPayload, make([]byte, padLen)...)
+				}
+			}
 		}
 	}
 	replyPkt, err := BuildShortHeaderPacketSliceTo(nil, s.ClientSCID[:s.ClientSCIDLen], 0, defaultPNLenBytes, false, replyPayload, s.Server1RTT)

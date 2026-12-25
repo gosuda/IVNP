@@ -110,10 +110,14 @@ type VeilTransportConfig struct {
 	// ShortID is an optional 1..8 byte hex cluster short ID. Empty uses the
 	// router's persisted per-node short ID.
 	ShortID string
-	// PadSmallRecords enables bounded random padding on small VTLS records
-	// (RFC 8446 trailing zero padding) and small VQUIC unreliable datagrams
-	// (RFC 9000 FramePadding) to obscure VPN packet length signatures.
+	// PadSmallRecords explicitly enables bounded random padding on VTLS records
+	// and VQUIC packets. Non-public Veil networks enable traffic shaping by
+	// default unless DisableRecordPadding is true; setting both PadSmallRecords
+	// and DisableRecordPadding is rejected as invalid configuration.
 	PadSmallRecords bool
+	// DisableRecordPadding disables default-on VTLS/VQUIC traffic shaping on
+	// non-public Veil networks.
+	DisableRecordPadding bool
 }
 
 type BootstrapConfig struct {
@@ -906,7 +910,8 @@ func validateVeilTransport(field string, transport VeilTransportConfig, allowPri
 		hasFields := transport.TransportConfig != (TransportConfig{}) || len(transport.SNIs) != 0 ||
 			transport.SNIClasses != 0 || !transport.SNISlots.IsZero() || transport.DeniedProviders != 0 ||
 			transport.AllowMITMBypass || transport.DisableAutoPin ||
-			transport.FallbackAddr != "" || transport.ShortID != "" || transport.PadSmallRecords
+			transport.FallbackAddr != "" || transport.ShortID != "" || transport.PadSmallRecords ||
+			transport.DisableRecordPadding
 		if hasFields {
 			return invalidConfig(field)
 		}
@@ -914,6 +919,9 @@ func validateVeilTransport(field string, transport VeilTransportConfig, allowPri
 	}
 	if !veilAllowed {
 		return invalidConfig(field + ".Enabled")
+	}
+	if transport.PadSmallRecords && transport.DisableRecordPadding {
+		return invalidConfig(field + ".DisableRecordPadding")
 	}
 	if err := validateTransport(field, transport.TransportConfig, allowPrivate); err != nil {
 		return err
@@ -943,7 +951,7 @@ func validateVeilTransport(field string, transport VeilTransportConfig, allowPri
 	return nil
 }
 
-func runtimeVeilTransport(cfg VeilTransportConfig) state.ConfigurationTransport {
+func runtimeVeilTransport(cfg VeilTransportConfig, defaultPad bool) state.ConfigurationTransport {
 	if !cfg.Enabled {
 		return state.ConfigurationTransport{}
 	}
@@ -961,7 +969,11 @@ func runtimeVeilTransport(cfg VeilTransportConfig) state.ConfigurationTransport 
 	transport.DisableAutoPin = cfg.DisableAutoPin
 	transport.FallbackAddr = strings.TrimSpace(cfg.FallbackAddr)
 	transport.ShortID = strings.ToLower(strings.TrimSpace(cfg.ShortID))
-	transport.PadSmallRecords = cfg.PadSmallRecords
+	if defaultPad {
+		transport.PadSmallRecords = !cfg.DisableRecordPadding
+	} else {
+		transport.PadSmallRecords = cfg.PadSmallRecords
+	}
 	return transport
 }
 

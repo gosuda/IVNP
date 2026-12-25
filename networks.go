@@ -1596,7 +1596,8 @@ func networkSpecs(cfg RouterConfig) ([]node.NetworkSpec, string, error) {
 			operating.Network.IPv4 = true
 		}
 		operating.NTCP2, operating.SSU2 = runtimeTransport(nc.NTCP2), runtimeTransport(nc.SSU2)
-		operating.VTLS, operating.VQUIC = runtimeVeilTransport(nc.VTLS), runtimeVeilTransport(nc.VQUIC)
+		defaultPad := !operating.Network.IsPublicDefault()
+		operating.VTLS, operating.VQUIC = runtimeVeilTransport(nc.VTLS, defaultPad), runtimeVeilTransport(nc.VQUIC, defaultPad)
 		if cfg.SharedPorts || nc.PortGroup != "" || nc.SharePort {
 			var tcpGroup, udpGroup string
 			switch {

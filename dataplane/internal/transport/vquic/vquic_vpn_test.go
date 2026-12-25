@@ -455,3 +455,118 @@ func TestVQUICPartitionAuthDomainIsolation(t *testing.T) {
 		t.Fatal("expected AcceptClientInitialPackets to reject mismatched AuthDomain")
 	}
 }
+
+func TestVQUICHandshake1RTTPaddingAndAntiAmplification(t *testing.T) {
+	serverStatic, err := veil.GenerateX25519Key()
+	if err != nil {
+		t.Fatal(err)
+	}
+	shortID, err := veil.ParseShortID("0102030405060708")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(1_760_000_000, 0).UTC()
+	clock := func() time.Time { return now }
+	serverHash, signAuth, verifyAuth := testVPNVQUICAuthPair(t)
+	obsRemote := netip.MustParseAddrPort("203.0.113.9:4433")
+
+	runPair := func(padC, padS bool, clientRI, serverRI []byte) (finLen, replyLen int) {
+		cliHS, initials, buildErr := BuildClientInitial(ClientConfig{
+			ServerStaticPublic: serverStatic.PublicKey().Bytes(),
+			ServerRouterHash:   serverHash,
+			NetworkID:          77,
+			ShortID:            shortID,
+			SNI:                "fonts.gstatic.com",
+			LocalRouterInfo:    clientRI,
+			SignClientAuth:     signAuth,
+			Clock:              clock,
+			RequestDatagram:    true,
+			PadSmallPackets:    padC,
+		})
+		if buildErr != nil {
+			t.Fatalf("BuildClientInitial: %v", buildErr)
+		}
+		defer cliHS.Wipe()
+		srvHS, srvFlight, _, acceptErr := AcceptClientInitialPackets(initials, ServerConfig{
+			StaticPrivate:   serverStatic.Bytes(),
+			NetworkID:       77,
+			ShortID:         shortID,
+			AllowedSNIs:     []string{"fonts.gstatic.com"},
+			LocalRouterInfo: serverRI,
+			LocalRouterHash: serverHash,
+			Replay:          veil.NewReplayRing(),
+			Clock:           clock,
+			PadSmallPackets: padS,
+		})
+		if acceptErr != nil {
+			t.Fatalf("AcceptClientInitialPackets: %v", acceptErr)
+		}
+		defer srvHS.Wipe()
+		defer srvHS.Client1RTT.Wipe()
+		defer srvHS.Server1RTT.Wipe()
+		fin, cSend, cRecv, _ := feedVQUICServerFlight(t, cliHS, srvFlight)
+		defer cSend.Wipe()
+		defer cRecv.Wipe()
+		replyPkt, gotClientRI, finErr := srvHS.ProcessClientFinishedWithRemote(fin, obsRemote, true, verifyAuth)
+		if finErr != nil {
+			t.Fatalf("ProcessClientFinishedWithRemote(padC=%t, padS=%t): %v", padC, padS, finErr)
+		}
+		if !bytes.Equal(gotClientRI, clientRI) {
+			t.Fatal("client RouterInfo mismatch after handshake padding")
+		}
+		_, _, plain, openErr := OpenShortHeaderPacketWithDCIDLen(replyPkt, cliHS.LocalSCIDLen(), cRecv, func(bool) *PacketCipher { return cRecv }, 0)
+		if openErr != nil {
+			t.Fatalf("OpenShortHeaderPacketWithDCIDLen(reply): %v", openErr)
+		}
+		var pf ParsedFrames
+		if parseErr := ParseFramesInto(plain, &pf, false); parseErr != nil {
+			t.Fatalf("ParseFramesInto(reply): %v", parseErr)
+		}
+		if len(pf.RouterInfos) != 1 || !bytes.Equal(pf.RouterInfos[0], serverRI) {
+			t.Fatal("server RouterInfo mismatch after handshake padding")
+		}
+		return len(fin), len(replyPkt)
+	}
+
+	clientRI := bytes.Repeat([]byte("C"), 400)
+	serverRI := bytes.Repeat([]byte("S"), 400)
+	baseFin, baseReply := runPair(false, false, clientRI, serverRI)
+
+	var sawClientPad, sawServerPad bool
+	for range 20 {
+		finLen, replyLen := runPair(true, true, clientRI, serverRI)
+		if finLen > vquicHandshakePadWireCeiling {
+			t.Fatalf("padded clientFinished datagram = %d > %d", finLen, vquicHandshakePadWireCeiling)
+		}
+		if replyLen > vquicHandshakePadWireCeiling {
+			t.Fatalf("padded server 1-RTT reply = %d > %d", replyLen, vquicHandshakePadWireCeiling)
+		}
+		if replyLen > finLen*2 {
+			t.Fatalf("server 1-RTT reply (%d) exceeded 2.0x of ClientFinished datagram (%d)", replyLen, finLen)
+		}
+		if finLen > baseFin {
+			sawClientPad = true
+		}
+		if replyLen > baseReply {
+			sawServerPad = true
+		}
+	}
+	if !sawClientPad || !sawServerPad {
+		t.Fatalf("expected handshake 1-RTT padding (client=%t, server=%t)", sawClientPad, sawServerPad)
+	}
+
+	// Legacy interop both directions: padded client -> unpadded server, unpadded client -> padded server.
+	_, _ = runPair(true, false, clientRI, serverRI)
+	_, _ = runPair(false, true, clientRI, serverRI)
+
+	// Tight anti-amplification bound: tiny client RI + larger server RI ensures
+	// server 1-RTT reply never exceeds 2.0x of ClientFinished datagram.
+	smallClientRI := bytes.Repeat([]byte("c"), 100)
+	largeServerRI := bytes.Repeat([]byte("s"), 420)
+	for range 12 {
+		finLen, replyLen := runPair(false, true, smallClientRI, largeServerRI)
+		if replyLen > min(vquicHandshakePadWireCeiling, finLen*2) {
+			t.Fatalf("tight amp check: replyLen=%d exceeds min(%d, 2*%d)", replyLen, vquicHandshakePadWireCeiling, finLen)
+		}
+	}
+}

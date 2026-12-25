@@ -704,3 +704,101 @@ func TestINIPadSmallRecordsAndPartitionKeyRejected(t *testing.T) {
 		t.Fatalf("ParseOperating(partition_key in INI) err = %v, want ConfigurationErrInvalidOperating", err)
 	}
 }
+
+func TestVeilTrafficShapingDefaultOnAndPrecedence(t *testing.T) {
+	bindTCP := netip.MustParseAddrPort("127.0.0.1:0")
+	bindUDP := netip.MustParseAddrPort("127.0.0.1:0")
+
+	// 1. Non-public presets (IVNPNetwork, Dedicated, Direct, Client) enable
+	// PadSmallRecords by default on enabled Veil transports.
+	for _, tc := range []struct {
+		name string
+		net  NetworkConfig
+	}{
+		{"ivnp", IVNPNetwork()},
+		{"dedicated", NewDedicatedNetwork("ded", 77,
+			WithVTLS(VeilTransportConfig{TransportConfig: TransportConfig{Enabled: true, Bind: bindTCP, MaxSessions: 16, IdleTimeout: time.Minute}}),
+			WithVQUIC(VeilTransportConfig{TransportConfig: TransportConfig{Enabled: true, Bind: bindUDP, MaxSessions: 16, IdleTimeout: time.Minute}}),
+		)},
+		{"direct", NewDirectNetwork("dir", 78,
+			WithVTLS(VeilTransportConfig{TransportConfig: TransportConfig{Enabled: true, Bind: bindTCP, MaxSessions: 16, IdleTimeout: time.Minute}}),
+			WithVQUIC(VeilTransportConfig{TransportConfig: TransportConfig{Enabled: true, Bind: bindUDP, MaxSessions: 16, IdleTimeout: time.Minute}}),
+		)},
+		{"client", NewClientNetwork("cli", 79,
+			WithVTLS(VeilTransportConfig{TransportConfig: TransportConfig{Enabled: true, OutboundOnly: true, MaxSessions: 16, IdleTimeout: time.Minute}}),
+			WithVQUIC(VeilTransportConfig{TransportConfig: TransportConfig{Enabled: true, OutboundOnly: true, MaxSessions: 16, IdleTimeout: time.Minute}}),
+		)},
+	} {
+		specs, _, err := networkSpecs(NewRouterConfig(tc.net))
+		if err != nil {
+			t.Fatalf("%s networkSpecs: %v", tc.name, err)
+		}
+		if !specs[0].Operating.VTLS.PadSmallRecords || !specs[0].Operating.VQUIC.PadSmallRecords {
+			t.Fatalf("%s default PadSmallRecords = (vtls=%t, vquic=%t), want (true, true)",
+				tc.name, specs[0].Operating.VTLS.PadSmallRecords, specs[0].Operating.VQUIC.PadSmallRecords)
+		}
+	}
+
+	// Disabled Veil transports on non-public presets must remain valid and false.
+	specsDisabled, _, err := networkSpecs(NewRouterConfig(NewDirectNetwork("noveil", 80)))
+	if err != nil {
+		t.Fatalf("NewDirectNetwork without Veil: %v", err)
+	}
+	if specsDisabled[0].Operating.VTLS.PadSmallRecords || specsDisabled[0].Operating.VQUIC.PadSmallRecords {
+		t.Fatal("disabled Veil transports must have PadSmallRecords == false")
+	}
+
+	// 2. DisableRecordPadding opts out on non-public Veil transports.
+	specsOptOut, _, err := networkSpecs(NewRouterConfig(NewDirectNetwork("optout", 81,
+		WithVTLS(VeilTransportConfig{
+			TransportConfig:      TransportConfig{Enabled: true, Bind: bindTCP, MaxSessions: 16, IdleTimeout: time.Minute},
+			DisableRecordPadding: true,
+		}),
+		WithVQUIC(VeilTransportConfig{
+			TransportConfig:      TransportConfig{Enabled: true, Bind: bindUDP, MaxSessions: 16, IdleTimeout: time.Minute},
+			DisableRecordPadding: true,
+		}),
+	)))
+	if err != nil {
+		t.Fatalf("DisableRecordPadding opt-out: %v", err)
+	}
+	if specsOptOut[0].Operating.VTLS.PadSmallRecords || specsOptOut[0].Operating.VQUIC.PadSmallRecords {
+		t.Fatalf("opt-out PadSmallRecords = (vtls=%t, vquic=%t), want (false, false)",
+			specsOptOut[0].Operating.VTLS.PadSmallRecords, specsOptOut[0].Operating.VQUIC.PadSmallRecords)
+	}
+
+	// 3. Conflicting PadSmallRecords=true && DisableRecordPadding=true fails validation.
+	if _, _, err := networkSpecs(NewRouterConfig(NewDirectNetwork("conflict", 82,
+		WithVTLS(VeilTransportConfig{
+			TransportConfig:      TransportConfig{Enabled: true, Bind: bindTCP, MaxSessions: 16, IdleTimeout: time.Minute},
+			PadSmallRecords:      true,
+			DisableRecordPadding: true,
+		}),
+	))); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("conflicting PadSmallRecords+DisableRecordPadding err = %v, want ErrInvalidConfig", err)
+	}
+
+	// 4. DisableRecordPadding=true on disabled transport fails validation.
+	if _, _, err := networkSpecs(NewRouterConfig(NewDirectNetwork("disabledpad", 83,
+		WithVQUIC(VeilTransportConfig{DisableRecordPadding: true}),
+	))); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("DisableRecordPadding on disabled transport err = %v, want ErrInvalidConfig", err)
+	}
+
+	// 5. Public default (netId=2 with VeilPolicy=PolicyAllow) defaults PadSmallRecords
+	// to false and honors explicit PadSmallRecords=true opt-in.
+	pubNet := I2PNetwork()
+	pubNet.VeilPolicy = PolicyAllow
+	pubNet.VTLS = VeilTransportConfig{TransportConfig: TransportConfig{Enabled: true, Bind: bindTCP, MaxSessions: 16, IdleTimeout: time.Minute}}
+	pubNet.VQUIC = VeilTransportConfig{TransportConfig: TransportConfig{Enabled: true, Bind: bindUDP, MaxSessions: 16, IdleTimeout: time.Minute}, PadSmallRecords: true}
+	specsPub, _, err := networkSpecs(NewRouterConfig(pubNet))
+	if err != nil {
+		t.Fatalf("public network with VeilPolicy=Allow: %v", err)
+	}
+	if specsPub[0].Operating.VTLS.PadSmallRecords {
+		t.Fatal("public default VTLS.PadSmallRecords = true, want false")
+	}
+	if !specsPub[0].Operating.VQUIC.PadSmallRecords {
+		t.Fatal("public explicit opt-in VQUIC.PadSmallRecords = false, want true")
+	}
+}

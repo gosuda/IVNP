@@ -664,6 +664,8 @@ func applyNetworkProfile(operating *Operating, profile NetworkProfile) error {
 		operating.Reseed.BucketSubnetQuota = 16
 		operating.Reseed.DisableBucketSubnetQuota = false
 		operating.Reseed.VerifyAnchorCount = 2
+		operating.VTLS.PadSmallRecords = true
+		operating.VQUIC.PadSmallRecords = true
 		operating.HTTPProxy.Outproxies = []string{}
 		operating.AddressBook.Subscriptions = nil
 		return nil
@@ -701,6 +703,8 @@ func applyNetworkProfile(operating *Operating, profile NetworkProfile) error {
 		operating.Reseed.BucketSubnetQuota = 0
 		operating.Reseed.DisableBucketSubnetQuota = true
 		operating.Reseed.VerifyAnchorCount = 1
+		operating.VTLS.PadSmallRecords = true
+		operating.VQUIC.PadSmallRecords = true
 		operating.HTTPProxy.Outproxies = []string{}
 		operating.AddressBook.Subscriptions = nil
 		return nil
@@ -716,6 +720,8 @@ func applyNetworkProfile(operating *Operating, profile NetworkProfile) error {
 		operating.SSU2 = Transport{Enabled: true, OutboundOnly: true, MaxSessions: 16, IdleTimeout: 10 * time.Minute, Keepalive: 22 * time.Second}
 		operating.VTLS.Keepalive = 45 * time.Second
 		operating.VQUIC.Keepalive = 22 * time.Second
+		operating.VTLS.PadSmallRecords = true
+		operating.VQUIC.PadSmallRecords = true
 		operating.NetDB.BucketSubnetQuota = 0
 		operating.NetDB.DisableBucketSubnetQuota = true
 		operating.NetDB.MinRouters = 1
@@ -820,6 +826,10 @@ func applyNetwork(operating *Operating, values map[entryKey]string) error {
 			return invalid("network", "id")
 		}
 		operating.Network.ID = uint32(parsed)
+	}
+	if operating.Network.IsPublicDefault() {
+		operating.VTLS.PadSmallRecords = false
+		operating.VQUIC.PadSmallRecords = false
 	}
 	for _, key := range []string{"ipv4", "ipv6"} {
 		if value, ok := valueOf(values, "network", key); ok {
