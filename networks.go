@@ -1542,7 +1542,7 @@ func networkSpecs(cfg RouterConfig) ([]node.NetworkSpec, string, error) {
 	udpBindCtrl := make(map[string]*socketControlToken)
 	runtimesByToken := make(map[*socketControlToken]*dataplane.RouterNativeSocketRuntime)
 	for i := range networks {
-		nc := networks[i]
+		nc := &networks[i]
 		field := "Networks[" + strconv.Itoa(i) + "]"
 		profile := cmp.Or(nc.Profile, NetworkProfilePublic)
 		operating := state.ConfigurationDefaultOperatingForProfile(profile)
@@ -1711,7 +1711,6 @@ func networkSpecs(cfg RouterConfig) ([]node.NetworkSpec, string, error) {
 			}
 		}
 		operating.Network.PartitionKey = nc.PartitionKey
-		clear(nc.PartitionKey[:])
 		specs = append(specs, node.NetworkSpec{Name: nc.Name, Operating: operating, Options: options})
 	}
 	specsBuilt = true
@@ -1758,7 +1757,7 @@ func applyParticipationConfig(router *state.ConfigurationRouter, participation P
 	}
 }
 
-func applyNetworkConfigOverrides(operating *state.ConfigurationOperating, nc NetworkConfig) {
+func applyNetworkConfigOverrides(operating *state.ConfigurationOperating, nc *NetworkConfig) {
 	if nc.NetDB.DisableBucketSubnetQuota {
 		operating.NetDB.BucketSubnetQuota = 0
 		operating.NetDB.DisableBucketSubnetQuota = true

@@ -3984,8 +3984,13 @@ func (m *VQUICManager) handleInboundFinished(serverSCID [dataplanevquic.ConnIDLe
 	}
 	m.mu.Lock()
 	if m.closed || m.admissionGen.Load() != admitGen || m.sessionsByPeer[peerInfo.Hash()] != sess {
+		stillInstalled := m.sessionsByPeer[peerInfo.Hash()] == sess
 		m.mu.Unlock()
-		m.unregisterCID(serverSCID)
+		if stillInstalled {
+			m.removeSession(sess)
+		} else {
+			m.unregisterCID(serverSCID)
+		}
 		return true
 	}
 	_, completedTotal, _ := m.inboundPendingCountsLocked(netip.Addr{})
