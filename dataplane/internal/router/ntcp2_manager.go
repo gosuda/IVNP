@@ -317,21 +317,18 @@ func (m *NTCP2Manager) publishSessionsLocked() {
 	m.sessionsSnap.Store(&snap)
 }
 
-// Start accepts inbound NTCP2 connections from bindings.NTCP2. A nil listener
-// is valid for an outbound-only router.
-//
-// +checklocksexclude:m.mu
 var (
 	_ PeerAdmissionUpdater = (*NTCP2Manager)(nil)
 	_ PeerDisconnector     = (*NTCP2Manager)(nil)
 )
 
+// Start accepts inbound NTCP2 connections from bindings.NTCP2. A nil listener
+// is valid for an outbound-only router.
+//
+// +checklocksexclude:m.mu
 func (m *NTCP2Manager) Start(parent context.Context, bindings TransportBindings) error {
 	if bindings.LocalInfo == nil || bindings.HandleI2NP == nil || bindings.Clock == nil {
 		return ErrNTCP2ManagerConfig
-	}
-	if _, err := m.localHandshakePayload(bindings.LocalInfo); err != nil {
-		return err
 	}
 	m.mu.RLock()
 	if m.closed {
@@ -350,6 +347,9 @@ func (m *NTCP2Manager) Start(parent context.Context, bindings TransportBindings)
 	staticPublic, err := ecdhPublic(staticPrivate[:])
 	if err != nil {
 		return ErrNTCP2ManagerConfig
+	}
+	if _, err := localHandshakePayloadWithStatic(bindings.LocalInfo, staticPublic); err != nil {
+		return err
 	}
 	if bindings.NTCP2 != nil && !hasNTCP2LocalAddress(bindings.LocalInfo.Snapshot(), staticPublic, staticIV[:]) {
 		return ErrNTCP2ManagerConfig
@@ -1479,6 +1479,14 @@ func (m *NTCP2Manager) handleNTCP2RouterInfoBlock(peer foundation.Hash, data []b
 }
 
 func (m *NTCP2Manager) localHandshakePayload(local TransportLocalInfo) ([]byte, error) {
+	staticPublic, err := ecdhPublic(m.staticPrivate[:])
+	if err != nil {
+		return nil, ErrNTCP2ManagerConfig
+	}
+	return localHandshakePayloadWithStatic(local, staticPublic)
+}
+
+func localHandshakePayloadWithStatic(local TransportLocalInfo, staticPublic []byte) ([]byte, error) {
 	if local == nil {
 		return nil, ErrNTCP2ManagerConfig
 	}
@@ -1490,8 +1498,7 @@ func (m *NTCP2Manager) localHandshakePayload(local TransportLocalInfo) ([]byte, 
 	if err != nil || !valid {
 		return nil, ErrNTCP2ManagerConfig
 	}
-	staticPublic, err := ecdhPublic(m.staticPrivate[:])
-	if err != nil || !hasNTCP2Static(info, staticPublic) {
+	if !hasNTCP2Static(info, staticPublic) {
 		return nil, ErrNTCP2ManagerConfig
 	}
 	if len(info.Bytes())+1 > dataplanentcp2.MaxBlockData {

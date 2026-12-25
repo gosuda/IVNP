@@ -3,7 +3,9 @@ package router
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"errors"
+	"net"
 	"net/netip"
 	"sync"
 	"testing"
@@ -804,54 +806,115 @@ func TestAllTransportManagersWaitBeforeStartAndSetPeerAdmission(t *testing.T) {
 	}
 
 	// Verify concurrent Start() racing Wait()-before-Start() has no data race on
-	// static key material across all 4 transport managers.
-	raceManagers := []func(){
-		func() {
-			m, err := NewVQUICManager(VQUICManagerConfig{NetworkID: 77, StaticPrivate: priv})
-			if err != nil {
-				return
-			}
-			var wg sync.WaitGroup
-			wg.Add(2)
-			go func() { defer wg.Done(); _ = m.Wait() }()
-			go func() { defer wg.Done(); _ = m.Start(t.Context(), TransportBindings{}) }()
-			wg.Wait()
-		},
-		func() {
-			m, err := NewVTLSManager(VTLSManagerConfig{NetworkID: 77, StaticPrivate: priv})
-			if err != nil {
-				return
-			}
-			var wg sync.WaitGroup
-			wg.Add(2)
-			go func() { defer wg.Done(); _ = m.Wait() }()
-			go func() { defer wg.Done(); _ = m.Start(t.Context(), TransportBindings{}) }()
-			wg.Wait()
-		},
-		func() {
-			m, err := NewNTCP2Manager(NTCP2ManagerConfig{NetworkID: 77, StaticPrivate: priv, StaticIV: iv})
-			if err != nil {
-				return
-			}
-			var wg sync.WaitGroup
-			wg.Add(2)
-			go func() { defer wg.Done(); _ = m.Wait() }()
-			go func() { defer wg.Done(); _ = m.Start(t.Context(), TransportBindings{}) }()
-			wg.Wait()
-		},
-		func() {
-			m, err := NewSSU2Manager(SSU2ManagerConfig{NetworkID: 77, StaticPrivate: priv, IntroKey: intro})
-			if err != nil {
-				return
-			}
-			var wg sync.WaitGroup
-			wg.Add(2)
-			go func() { defer wg.Done(); _ = m.Wait() }()
-			go func() { defer wg.Done(); _ = m.Start(t.Context(), TransportBindings{}) }()
-			wg.Wait()
-		},
+	// static key material across all 4 transport managers. Provide real bindings
+	// with a valid signed LocalInfo (no matching transport address) so Start()
+	// genuinely passes pre-lock checks, acquires m.mu.RLock() to read static
+	// keys concurrently with Wait()'s releaseSensitive(), and exits cleanly on
+	// post-lock address validation.
+	local := newVeilTestLocal(t, 77, nil, time.Now().UTC())
+	signControl := func(msg []byte) ([]byte, error) {
+		return ed25519.Sign(local.private, msg), nil
 	}
-	for _, fn := range raceManagers {
-		fn()
+	noopHandle := func(foundation.I2NPMessage, uint64, bool) error { return nil }
+	noopHandleCtx := func(context.Context, foundation.Hash, foundation.I2NPMessage, uint64, bool) error { return nil }
+	udpSock, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
 	}
+	defer udpSock.Close()
+	tcpLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tcpLn.Close()
+
+	for range 8 {
+		runAllTransportStartWaitRaces(t, priv, iv, intro, local, signControl, udpSock, tcpLn, noopHandle, noopHandleCtx)
+	}
+}
+
+func runAllTransportStartWaitRaces(
+	t *testing.T,
+	priv, iv, intro []byte,
+	local TransportLocalInfo,
+	signControl func([]byte) ([]byte, error),
+	udpSock UDPSocket,
+	tcpLn net.Listener,
+	noopHandle func(foundation.I2NPMessage, uint64, bool) error,
+	noopHandleCtx func(context.Context, foundation.Hash, foundation.I2NPMessage, uint64, bool) error,
+) {
+	t.Helper()
+	vquicRace, err := NewVQUICManager(VQUICManagerConfig{
+		NetworkID:     77,
+		StaticPrivate: priv,
+		SignControl:   signControl,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raceTransportStartWait(t, vquicRace, TransportBindings{
+		VQUIC:      udpSock,
+		LocalInfo:  local,
+		HandleI2NP: noopHandle,
+		Clock:      WallClock{},
+	})
+
+	vtlsRace, err := NewVTLSManager(VTLSManagerConfig{
+		NetworkID:     77,
+		StaticPrivate: priv,
+		SignControl:   signControl,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raceTransportStartWait(t, vtlsRace, TransportBindings{
+		VTLS:       tcpLn,
+		LocalInfo:  local,
+		HandleI2NP: noopHandle,
+		Clock:      WallClock{},
+	})
+
+	ntcpRace, err := NewNTCP2Manager(NTCP2ManagerConfig{
+		NetworkID:     77,
+		StaticPrivate: priv,
+		StaticIV:      iv,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raceTransportStartWait(t, ntcpRace, TransportBindings{
+		NTCP2:      tcpLn,
+		LocalInfo:  local,
+		HandleI2NP: noopHandle,
+		Clock:      WallClock{},
+	})
+
+	ssuRace, err := NewSSU2Manager(SSU2ManagerConfig{
+		NetworkID:     77,
+		StaticPrivate: priv,
+		IntroKey:      intro,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raceTransportStartWait(t, ssuRace, TransportBindings{
+		SSU2:              udpSock,
+		LocalInfo:         local,
+		HandleI2NPContext: noopHandleCtx,
+		Clock:             WallClock{},
+	})
+}
+
+func raceTransportStartWait(t *testing.T, mgr TransportManager, bindings TransportBindings) {
+	t.Helper()
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() { defer wg.Done(); _ = mgr.Wait() }()
+	go func() {
+		defer wg.Done()
+		if err := mgr.Start(t.Context(), bindings); err == nil {
+			_ = mgr.Close()
+		}
+	}()
+	wg.Wait()
 }

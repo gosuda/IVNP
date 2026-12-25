@@ -1516,6 +1516,9 @@ func networkSpecs(cfg RouterConfig) ([]node.NetworkSpec, string, error) {
 	specs := make([]node.NetworkSpec, 0, len(networks))
 	specsBuilt := false
 	defer func() {
+		for i := range networks {
+			clear(networks[i].PartitionKey[:])
+		}
 		if !specsBuilt {
 			for i := range specs {
 				clear(specs[i].Operating.Network.PartitionKey[:])
@@ -1571,7 +1574,6 @@ func networkSpecs(cfg RouterConfig) ([]node.NetworkSpec, string, error) {
 			Profile:           profile,
 			PeerAddressPolicy: nc.PeerAddressPolicy,
 			VeilPolicy:        nc.VeilPolicy,
-			PartitionKey:      nc.PartitionKey,
 		}
 		for _, transport := range []TransportConfig{nc.NTCP2, nc.SSU2, nc.VTLS.TransportConfig, nc.VQUIC.TransportConfig} {
 			if transport.Enabled && transport.Bind.IsValid() {
@@ -1697,6 +1699,7 @@ func networkSpecs(cfg RouterConfig) ([]node.NetworkSpec, string, error) {
 				options.ReseedTrustedCerts[j] = append([]byte(nil), raw...)
 			}
 		}
+		operating.Network.PartitionKey = nc.PartitionKey
 		specs = append(specs, node.NetworkSpec{Name: nc.Name, Operating: operating, Options: options})
 	}
 	specsBuilt = true

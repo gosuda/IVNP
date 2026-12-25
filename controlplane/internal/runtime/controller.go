@@ -3141,16 +3141,31 @@ func (d *Controller) recordMaintenanceError(err error) {
 	}
 }
 
+func isDirectErrorMatch(err, target error) bool {
+	if err == target {
+		return true
+	}
+	if direct, ok := err.(interface{ Is(error) bool }); ok {
+		return direct.Is(target)
+	}
+	return false
+}
+
 func (d *Controller) expectedMaintenanceError(err error) bool {
 	if errors.Is(err, ingress.ErrRecoveredPanic) {
 		return false
 	}
 	// Classify independent causes before errors.Is/As can match a sibling,
 	// while honoring direct single-cause transport classifiers before descending
-	// into an underlying multi-error cause (such as dual-stack dial errors).
+	// into an underlying multi-error cause (such as dual-stack dial errors or
+	// policy callbacks returning joined errors).
 	for cause := err; cause != nil; cause = errors.Unwrap(cause) {
 		if router.IsDirectRetryableTransportClassifier(cause) {
 			d.logger.Debug("tunnel bootstrap transport attempt failed", "error", err)
+			return true
+		}
+		if isDirectErrorMatch(cause, dataplane.RouterErrPeerDenied) {
+			d.logger.Debug("peer denied by admission policy", "error", err)
 			return true
 		}
 		if joined, ok := cause.(interface{ Unwrap() []error }); ok {
@@ -3168,9 +3183,6 @@ func (d *Controller) expectedMaintenanceError(err error) bool {
 		return true
 	case errors.Is(err, tunnel.ErrNoEligiblePeers):
 		d.logger.Debug("tunnel bootstrap waiting for eligible peers", "error", err)
-		return true
-	case errors.Is(err, dataplane.RouterErrPeerDenied):
-		d.logger.Debug("peer denied by admission policy", "error", err)
 		return true
 	case router.IsRetryableTransportError(err):
 		d.logger.Debug("tunnel bootstrap transport attempt failed", "error", err)

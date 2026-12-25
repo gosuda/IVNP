@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/binary"
+	"errors"
 	"net/netip"
 	"slices"
 	"testing"
@@ -336,8 +337,8 @@ func TestVQUICFrameDatagramParsingBoundsAndNegotiation(t *testing.T) {
 		t.Fatal(err)
 	}
 	tampered := append(append([]byte(nil), fin[:hsLen]...), smuggled1RTT...)
-	if _, _, err := srvHS.ProcessClientFinishedWithRemote(tampered, obsRemote, true, verifyAuth); err == nil {
-		t.Fatal("expected ProcessClientFinishedWithRemote to reject pre-PoP smuggled FrameDatagram")
+	if _, _, err := srvHS.ProcessClientFinishedWithRemote(tampered, obsRemote, true, verifyAuth); !errors.Is(err, veil.ErrClientAuth) {
+		t.Fatalf("ProcessClientFinishedWithRemote(smuggled FrameDatagram) err = %v, want veil.ErrClientAuth", err)
 	}
 }
 

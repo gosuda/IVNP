@@ -51,6 +51,7 @@ Key derivation:
 3. `authKey = HKDF-SHA256(ikm = shared, salt = contextSalt, info = domainLabel)`:
    - VTLS: `contextSalt = ClientHello.random[0:32]`, `domainLabel = "ivnp-vtls-auth-v1"`, `aad = sni`.
    - VQUIC: `contextSalt = Initial.DCID`, `domainLabel = "ivnp-vquic-auth-v1"`, `aad = DCID || sni`.
+   - When an isolated network configures a 32-byte `PartitionKey`, `DerivePartitionCredentials` derives domain-separated `authDomain = SHA256("ivnp-veil-partition-auth-v1" || netID || partitionKey)` and default `shortID = SHA256("ivnp-veil-partition-shortid-v1" || netID || partitionKey)[0:8]`, and `MixPartitionSalt` replaces `contextSalt` with `SHA256("ivnp-veil-partition-salt-v1" || contextSalt || authDomain)`.
 4. `authToken[0:32] = ChaCha20Poly1305_Seal(authKey, nonce=0, aad=aad, plaintext=authPlaintext[16])`.
 
 Flag bits in `flags`:

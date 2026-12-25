@@ -2046,7 +2046,7 @@ func (m *SSU2Manager) EnsureSession(ctx context.Context, peer foundation.Hash) e
 			_, err = m.establish(ctx, peer)
 		}
 	}
-	if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(ctx.Err(), context.Canceled) {
+	if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(ctx.Err(), context.Canceled) && !errors.Is(err, ErrPeerDenied) {
 		m.recordOutboundFailure(peer, err)
 	}
 	return err
@@ -4827,6 +4827,10 @@ func (m *SSU2Manager) sendSessionConfirmed(pending *ssu2OutboundPending) {
 			session.ReleaseSensitive()
 		}
 	}()
+	if m.admissionGen.Load() != pending.admissionGen {
+		m.markOutboundFailed(pending, ErrPeerDenied)
+		return
+	}
 	for _, packet := range packets {
 		if err = m.writeTo(packet, pending.remote); err != nil {
 			m.markOutboundFailed(pending, err)
@@ -4835,7 +4839,12 @@ func (m *SSU2Manager) sendSessionConfirmed(pending *ssu2OutboundPending) {
 	}
 	m.mu.Lock()
 	var displaced *ssu2TransportSession
-	ok := m.outbound[pending.peer] == pending && m.admissionGen.Load() == pending.admissionGen
+	if m.admissionGen.Load() != pending.admissionGen {
+		m.mu.Unlock()
+		m.markOutboundFailed(pending, ErrPeerDenied)
+		return
+	}
+	ok := m.outbound[pending.peer] == pending
 	if ok {
 		displaced, ok = m.installSessionLocked(session)
 	}

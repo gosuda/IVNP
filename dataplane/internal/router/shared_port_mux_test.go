@@ -1168,7 +1168,7 @@ func TestSharedPortMuxSameNetIDDifferentAuthDomainTCPAndUDP(t *testing.T) {
 	keyC := [32]byte{0x77, 0x88, 0x99}
 	domA, sidA := veil.DerivePartitionCredentials(sharedNetID, keyA)
 	domB, sidB := veil.DerivePartitionCredentials(sharedNetID, keyB)
-	domC, sidC := veil.DerivePartitionCredentials(sharedNetID, keyC)
+	domC, _ := veil.DerivePartitionCredentials(sharedNetID, keyC)
 
 	// --- TCP (VTLS) dual-partition AuthDomain demux on identical netId + OS port ---
 	srvKeyA, err := veil.GenerateX25519Key()
@@ -1288,7 +1288,8 @@ func TestSharedPortMuxSameNetIDDifferentAuthDomainTCPAndUDP(t *testing.T) {
 	defer cB.Close()
 	acceptOne(lnB, "VTLS partition B")
 
-	// Mismatched AuthDomain (domC) must NOT route to lnB; it falls through to fallback (lnA).
+	// Mismatched AuthDomain (domC) with matching StaticKey, NetworkID, and
+	// ShortID (sidB) must NOT route to lnB; it falls through to fallback (lnA).
 	bAccepted := make(chan struct{}, 1)
 	go func() {
 		if c, aErr := lnB.Accept(); aErr == nil {
@@ -1296,7 +1297,7 @@ func TestSharedPortMuxSameNetIDDifferentAuthDomainTCPAndUDP(t *testing.T) {
 			bAccepted <- struct{}{}
 		}
 	}()
-	cWrong := sendVTLSClientHello(srvKeyB.PublicKey(), sidC, domC)
+	cWrong := sendVTLSClientHello(srvKeyB.PublicKey(), sidB, domC)
 	defer cWrong.Close()
 	acceptOne(lnA, "VTLS fallback route for mismatched AuthDomain")
 	select {
@@ -1387,8 +1388,9 @@ func TestSharedPortMuxSameNetIDDifferentAuthDomainTCPAndUDP(t *testing.T) {
 	sendInitialFlight(srvKeyB.PublicKey().Bytes(), sidB, domB)
 	readOneUDP(sockB, "VQUIC partition B")
 
-	// Mismatched AuthDomain (domC) must NOT route to sockB; it routes to fallback (sockA).
-	sendInitialFlight(srvKeyB.PublicKey().Bytes(), sidC, domC)
+	// Mismatched AuthDomain (domC) with matching StaticKey, NetworkID, and
+	// ShortID (sidB) must NOT route to sockB; it routes to fallback (sockA).
+	sendInitialFlight(srvKeyB.PublicKey().Bytes(), sidB, domC)
 	readOneUDP(sockA, "VQUIC fallback route for mismatched AuthDomain")
 	bBuf := make([]byte, 2048)
 	_ = sockB.SetReadDeadline(time.Now().Add(150 * time.Millisecond))

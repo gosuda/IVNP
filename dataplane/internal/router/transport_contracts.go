@@ -60,12 +60,12 @@ type PeerAdmission struct {
 // ctx carries the handshake or dial deadline.
 type PeerAdmissionFunc func(context.Context, PeerAdmission) error
 
-// transportClassifiedError attaches a retryable transport category sentinel
-// (such as ErrVQUICPeer, ErrVTLSPeer, or ErrNTCP2Peer) to a single underlying
-// cause without creating a multi-error tree. Callers can inspect both the
-// category sentinel and the underlying cause with errors.Is / errors.As while
-// composite error classifiers still distinguish one classified transport
-// failure from joined independent failures.
+// transportClassifiedError attaches a transport category sentinel (such as
+// retryable ErrVQUICPeer, ErrVTLSPeer, or ErrNTCP2Peer, or non-retryable
+// ErrPeerDenied) to a single underlying cause without creating a multi-error
+// tree. Callers can inspect both the category sentinel and the underlying cause
+// with errors.Is / errors.As while composite error classifiers still
+// distinguish one classified failure from joined independent failures.
 type transportClassifiedError struct {
 	class error
 	cause error

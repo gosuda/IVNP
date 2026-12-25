@@ -91,6 +91,10 @@ func TestMaintenanceErrorsPreserveIndependentFailures(t *testing.T) {
 		class: dataplane.RouterErrVQUICPeer,
 		cause: ingress.ErrRecoveredPanic,
 	}
+	classifiedPeerDeniedMultiCause := &testClassifiedTransportError{
+		class: dataplane.RouterErrPeerDenied,
+		cause: errors.Join(errors.New("acl rejected"), errors.New("expired cert")),
+	}
 	transients := errors.Join(
 		tunnel.ErrBuildPending, context.Canceled, context.DeadlineExceeded, net.ErrClosed,
 		tunnel.ErrNoEligiblePeers, netdb.ErrNoFloodfill, router.ErrTransportUnavailable,
@@ -106,6 +110,9 @@ func TestMaintenanceErrorsPreserveIndependentFailures(t *testing.T) {
 		{name: "wrapped pending", err: fmt.Errorf("renew destination: %w", tunnel.ErrBuildPending)},
 		{name: "peer denied", err: dataplane.RouterErrPeerDenied},
 		{name: "wrapped peer denied", err: fmt.Errorf("dial peer: %w", dataplane.RouterErrPeerDenied)},
+		{name: "classified peer denied multi-cause", err: classifiedPeerDeniedMultiCause},
+		{name: "peer denied joined with failure", err: errors.Join(dataplane.RouterErrPeerDenied, failure), want: failure},
+		{name: "wrapped peer denied joined with failure", err: fmt.Errorf("dial peer: %w", errors.Join(dataplane.RouterErrPeerDenied, failure)), want: failure},
 		{name: "classified vquic handshake error", err: classifiedVQUIC},
 		{name: "classified vquic multi-cause error", err: fmt.Errorf("dial peer: %w", classifiedVQUICMultiCause)},
 		{name: "classified vtls handshake error", err: classifiedVTLS},

@@ -442,6 +442,9 @@ func (r *Router) DisconnectPeer(network string, peer Hash) error {
 // record into the named network context's NetDB. An empty name selects the
 // default network.
 func (r *Router) ImportRouterInfo(ctx context.Context, network string, wire []byte) (Hash, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if err := ctx.Err(); err != nil {
 		return Hash{}, err
 	}
