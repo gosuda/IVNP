@@ -36,7 +36,50 @@ const (
 	AuthFlagHybridMLKEM768      uint8 = 1 << 1
 	AuthFlagVQUICNAT            uint8 = 1 << 2
 	AuthFlagVQUICPeerTestHelper uint8 = 1 << 3
+	AuthFlagPreferChaCha20      uint8 = 1 << 4
+	AuthFlagVQUICDatagram       uint8 = 1 << 5
 )
+
+const (
+	partitionAuthDomainLabel    = "ivnp-veil-partition-auth-v1"
+	partitionShortIDDomainLabel = "ivnp-veil-partition-shortid-v1"
+	partitionSaltMixLabel       = "ivnp-veil-partition-salt-v1"
+)
+
+// DerivePartitionCredentials derives domain-separated authentication material
+// and a default ShortID from a network ID and 32-byte partition key. Distinct
+// hash prefixes ensure publishing defaultShortID in RouterInfo reveals zero
+// bits of authDomain.
+func DerivePartitionCredentials(netID uint8, partitionKey [32]byte) (authDomain [32]byte, defaultShortID [ShortIDSize]byte) {
+	h := sha256.New()
+	_, _ = h.Write([]byte(partitionAuthDomainLabel))
+	_, _ = h.Write([]byte{netID})
+	_, _ = h.Write(partitionKey[:])
+	var sum [32]byte
+	h.Sum(sum[:0])
+	authDomain = sum
+	clear(sum[:])
+
+	h.Reset()
+	_, _ = h.Write([]byte(partitionShortIDDomainLabel))
+	_, _ = h.Write([]byte{netID})
+	_, _ = h.Write(partitionKey[:])
+	h.Sum(sum[:0])
+	copy(defaultShortID[:], sum[:ShortIDSize])
+	clear(sum[:])
+	return authDomain, defaultShortID
+}
+
+// MixPartitionSalt mixes a 32-byte partition authDomain into a caller-owned
+// mutable salt buffer so SealAuthToken and OpenAuthToken bind handshakes to
+// the partition without placing secret bytes into immutable Go strings.
+func MixPartitionSalt(dst *[32]byte, salt []byte, authDomain [32]byte) {
+	h := sha256.New()
+	_, _ = h.Write([]byte(partitionSaltMixLabel))
+	_, _ = h.Write(salt)
+	_, _ = h.Write(authDomain[:])
+	h.Sum(dst[:0])
+}
 
 var (
 	ErrAuthFailed      = errors.New("veil: client authentication failed")

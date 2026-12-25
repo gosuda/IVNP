@@ -210,6 +210,59 @@ func (m *TransportMux) Close() error {
 	return err
 }
 
+// SetPeerAdmission propagates an updated peer admission callback to every
+// configured transport manager that supports dynamic admission updates.
+func (m *TransportMux) SetPeerAdmission(fn dataplane.RouterPeerAdmissionFunc) {
+	if m == nil {
+		return
+	}
+	for _, manager := range m.configuredManagers() {
+		if updater, ok := manager.(interface {
+			SetPeerAdmission(dataplane.RouterPeerAdmissionFunc)
+		}); ok {
+			updater.SetPeerAdmission(fn)
+		}
+	}
+}
+
+// DisconnectPeer cancels any in-flight setup attempt for peer, tears down all
+// established and pending sessions across every configured transport manager,
+// and evicts peer from the established-sender fast-path cache.
+func (m *TransportMux) DisconnectPeer(peer foundation.Hash) int {
+	if m == nil {
+		return 0
+	}
+	var cancel context.CancelFunc
+	m.setupMu.Lock()
+	if attempt := m.setups[peer]; attempt != nil {
+		delete(m.setups, peer)
+		cancel = attempt.cancel
+	}
+	m.setupMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	total := 0
+	for _, manager := range m.configuredManagers() {
+		if manager == nil {
+			continue
+		}
+		if disconnector, ok := manager.(interface {
+			DisconnectPeer(foundation.Hash) int
+		}); ok {
+			total += disconnector.DisconnectPeer(peer)
+		} else if preferred, ok := manager.(preferredSessionManager); ok {
+			if preferred.DropSession(peer) {
+				total++
+			}
+		}
+	}
+	if m.dataSender != nil {
+		m.dataSender.EvictPeer(peer)
+	}
+	return total
+}
+
 // ResetSessions cancels in-flight setup attempts (without permanently closing
 // future setups) and invokes SessionResetter.ResetSessions on every configured
 // transport manager without closing listening sockets.

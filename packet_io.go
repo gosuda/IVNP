@@ -452,6 +452,13 @@ func (s *packetSocket) decode(delivery destination.Delivery) ([]byte, Addr, Unau
 	case 18:
 		meta.FromPort = delivery.FromPort
 		payload = delivery.Payload
+	case dataplane.DatagramProtocolSession:
+		if delivery.From == (Hash{}) {
+			return nil, Addr{}, UnauthPacket{}, false
+		}
+		source.Hash = delivery.From
+		source.Port = delivery.FromPort
+		payload = delivery.Payload
 	default:
 		return nil, source, meta, false
 	}
@@ -546,7 +553,7 @@ func (s *packetSocket) write(p []byte, target Addr) (n int, err error) {
 		encoded, err = s.modern.MarshalDatagramV2To(buffer[:], target.Hash, p)
 	case 20:
 		encoded, err = s.modern.MarshalDatagramV3To(buffer[:], p)
-	case 18:
+	case 18, dataplane.DatagramProtocolSession:
 		encoded = copy(buffer[:], p)
 	}
 	if err != nil {

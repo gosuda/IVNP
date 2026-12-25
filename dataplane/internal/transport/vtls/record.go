@@ -182,16 +182,25 @@ func (c *TrafficCipher) SealRecord(dst []byte, innerType uint8, plaintext []byte
 // directly in place, writing the 5-byte TLS 1.3 record header at buf[0:5] and the
 // 1-byte inner content type + 16-byte AEAD tag immediately following the plaintext.
 func (c *TrafficCipher) SealRecordInPlace(buf []byte, plainLen int, innerType uint8) ([]byte, error) {
+	return c.SealRecordInPlaceWithPadding(buf, plainLen, 0, innerType)
+}
+
+// SealRecordInPlaceWithPadding seals plaintext placed at
+// buf[tlsRecordHeaderLen : tlsRecordHeaderLen+plainLen] in place with padLen
+// bytes of RFC 8446 trailing zero padding after innerType. Padding bytes are
+// explicitly cleared before encryption so dirty pooled slab memory never
+// corrupts innerType.
+func (c *TrafficCipher) SealRecordInPlaceWithPadding(buf []byte, plainLen, padLen int, innerType uint8) ([]byte, error) {
 	if c == nil || c.aead == nil {
 		return nil, ErrClosed
 	}
 	if c.seq == math.MaxUint64 || innerType == 0 {
 		return nil, ErrRecord
 	}
-	if plainLen < 0 || plainLen > maxRecordPlaintext-1 {
+	if plainLen < 0 || padLen < 0 || padLen > maxRecordPlaintext-1 || plainLen > maxRecordPlaintext-1-padLen {
 		return nil, ErrRecord
 	}
-	innerLen := plainLen + 1
+	innerLen := plainLen + 1 + padLen
 	cipherLen := innerLen + aeadTagLen
 	total := tlsRecordHeaderLen + cipherLen
 	if cap(buf) < total {
@@ -207,6 +216,9 @@ func (c *TrafficCipher) SealRecordInPlace(buf []byte, plainLen int, innerType ui
 
 	body := rec[tlsRecordHeaderLen : tlsRecordHeaderLen+innerLen]
 	body[plainLen] = innerType
+	if padLen > 0 {
+		clear(body[plainLen+1:])
+	}
 	nonce, err := c.fillNextNonce()
 	if err != nil {
 		return nil, err

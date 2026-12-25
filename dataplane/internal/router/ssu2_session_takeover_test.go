@@ -206,7 +206,7 @@ func TestSSU2SessionConfirmedFromOtherPeerCannotTakeOverConnectionID(t *testing.
 			t.Fatal(err)
 		}
 		malloryManager.mu.Lock()
-		pending, err := malloryManager.newOutboundToLocked(p.bob.Hash(), address, remote, p.victimReceive, ssu2TakeoverRandomID(t))
+		pending, err := malloryManager.newOutboundToLocked(p.bob.Hash(), address, remote, p.victimReceive, ssu2TakeoverRandomID(t), malloryManager.admissionGen.Load())
 		if err == nil {
 			pending.tokenSent = true
 		}

@@ -201,7 +201,7 @@ type NTCP2Manager struct {
 	// +checklocks:mu
 	sessionsCreated map[foundation.Hash]time.Time
 	// +checklocks:mu
-	drainingSessions map[*dataplanentcp2.Session]struct{}
+	drainingSessions map[*dataplanentcp2.Session]foundation.Hash
 	// +checklocks:mu
 	dialing map[foundation.Hash]*ntcp2DialAttempt
 	// +checklocks:replayMu
@@ -211,7 +211,8 @@ type NTCP2Manager struct {
 	logger             *slog.Logger
 	readSessionRequest ntcp2SessionRequestReader
 	newInitiator       ntcp2InitiatorFactory
-	admitPeer          PeerAdmissionFunc
+	admitPeer          atomic.Pointer[PeerAdmissionFunc]
+	admissionGen       atomic.Uint64
 
 	timeout        time.Duration
 	idleTimeout    time.Duration
@@ -283,18 +284,21 @@ func NewNTCP2Manager(config NTCP2ManagerConfig) (*NTCP2Manager, error) {
 		sessions:           make(map[foundation.Hash]*dataplanentcp2.Session),
 		sessionsInbound:    make(map[foundation.Hash]bool),
 		sessionsCreated:    make(map[foundation.Hash]time.Time),
-		drainingSessions:   make(map[*dataplanentcp2.Session]struct{}),
+		drainingSessions:   make(map[*dataplanentcp2.Session]foundation.Hash),
 		dialing:            make(map[foundation.Hash]*ntcp2DialAttempt),
 		reporter:           config.PanicReporter,
 		metrics:            config.Metrics,
 		logger:             config.Logger,
-		admitPeer:          config.AdmitPeer,
 		addressPolicy:      dialAddressPolicyFor(config.RequirePublicPeerAddresses),
 		readSessionRequest: dataplanentcp2.ReadSessionRequest,
 		newInitiator:       dataplanentcp2.NewInitiator,
 	}
 	copy(manager.staticPrivate[:], config.StaticPrivate)
 	copy(manager.staticIV[:], config.StaticIV)
+	if config.AdmitPeer != nil {
+		admit := config.AdmitPeer
+		manager.admitPeer.Store(&admit)
+	}
 	empty := make(map[foundation.Hash]*dataplanentcp2.Session)
 	manager.sessionsSnap.Store(&empty)
 	return manager, nil
@@ -593,6 +597,72 @@ func (m *NTCP2Manager) DropSession(peer foundation.Hash) bool {
 	return true
 }
 
+// SetPeerAdmission atomically updates the peer admission callback and advances
+// the admission generation so handshakes validated under an older policy cannot
+// install sessions after the update.
+//
+// +checklocksexclude:m.mu
+func (m *NTCP2Manager) SetPeerAdmission(fn PeerAdmissionFunc) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	if fn == nil {
+		m.admitPeer.Store(nil)
+	} else {
+		cb := fn
+		m.admitPeer.Store(&cb)
+	}
+	m.admissionGen.Add(1)
+	m.mu.Unlock()
+}
+
+func (m *NTCP2Manager) currentPeerAdmission() PeerAdmissionFunc {
+	if m == nil {
+		return nil
+	}
+	if p := m.admitPeer.Load(); p != nil {
+		return *p
+	}
+	return nil
+}
+
+// DisconnectPeer closes any active or draining NTCP2 session and cancels any
+// active outbound dial for peer.
+//
+// +checklocksexclude:m.mu
+func (m *NTCP2Manager) DisconnectPeer(peer foundation.Hash) int {
+	if m == nil {
+		return 0
+	}
+	dropped := 0
+	if m.DropSession(peer) {
+		dropped++
+	}
+	var cancelDial context.CancelCauseFunc
+	var draining []*dataplanentcp2.Session
+	m.mu.Lock()
+	if pending := m.dialing[peer]; pending != nil {
+		delete(m.dialing, peer)
+		cancelDial = pending.cancel
+	}
+	for session, drainPeer := range m.drainingSessions {
+		if drainPeer == peer {
+			delete(m.drainingSessions, session)
+			draining = append(draining, session)
+		}
+	}
+	m.mu.Unlock()
+	if cancelDial != nil {
+		cancelDial(ErrPeerDenied)
+	}
+	for _, session := range draining {
+		_ = session.Close()
+		dropped++
+	}
+	return dropped
+}
+
 // ResetSessions immediately closes established sessions and cancels in-flight
 // outbound dials without sending per-peer Termination blocks or closing the
 // listening socket.
@@ -765,7 +835,8 @@ func (m *NTCP2Manager) acceptOne(conn net.Conn) {
 		reject("self", ErrNTCP2Peer)
 		return
 	}
-	if !m.admitInboundPeer(peer, static, nowMillis, peerAddress) {
+	admitGen, admitted := m.admitInboundPeerWithGen(peer, static, nowMillis, peerAddress)
+	if !admitted {
 		reject("admission", ErrPeerDenied)
 		return
 	}
@@ -780,7 +851,7 @@ func (m *NTCP2Manager) acceptOne(conn net.Conn) {
 		return
 	}
 	conn = nil
-	if !m.install(peer.Hash(), session, true) {
+	if !m.installContext(context.Background(), peer.Hash(), session, true, admitGen) {
 		reject("install", ErrNTCP2Session)
 		return
 	}
@@ -811,13 +882,14 @@ func (m *NTCP2Manager) openOutbound(ctx context.Context, peer foundation.Hash) e
 	if err != nil {
 		return err
 	}
-	if m.admitPeer != nil {
+	admitGen := m.admissionGen.Load()
+	if admitFn := m.currentPeerAdmission(); admitFn != nil {
 		remoteAddr := &net.TCPAddr{Port: int(remote.port)}
 		if ip, ok := netaddr.Parse(remote.host); ok {
 			remoteAddr = net.TCPAddrFromAddrPort(netip.AddrPortFrom(ip, remote.port))
 		}
 		request := PeerAdmission{Peer: peer, RouterInfo: info, Transport: PeerTransportNTCP2, RemoteAddr: remoteAddr}
-		if admitErr := runPeerAdmission(ctx, m.admitPeer, m.reporter, ingress.BoundaryNTCP2Handshake, request); admitErr != nil {
+		if admitErr := runPeerAdmission(ctx, admitFn, m.reporter, ingress.BoundaryNTCP2Handshake, request); admitErr != nil {
 			if errors.Is(admitErr, ingress.ErrRecoveredPanic) {
 				return admitErr
 			}
@@ -928,7 +1000,7 @@ func (m *NTCP2Manager) openOutbound(ctx context.Context, peer foundation.Hash) e
 		}
 		return ErrNTCP2Session
 	}
-	if !m.installContext(ctx, peer, session, false) {
+	if !m.installContext(ctx, peer, session, false, admitGen) {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -949,7 +1021,7 @@ func (m *NTCP2Manager) openOutbound(ctx context.Context, peer foundation.Hash) e
 //
 // +checklocksexclude:m.mu
 func (m *NTCP2Manager) install(peer foundation.Hash, session *dataplanentcp2.Session, inbound bool) bool {
-	return m.installContext(context.Background(), peer, session, inbound)
+	return m.installContext(context.Background(), peer, session, inbound, m.admissionGen.Load())
 }
 
 const (
@@ -959,9 +1031,9 @@ const (
 )
 
 // +checklocksexclude:m.mu
-func (m *NTCP2Manager) installContext(ctx context.Context, peer foundation.Hash, session *dataplanentcp2.Session, inbound bool) bool {
+func (m *NTCP2Manager) installContext(ctx context.Context, peer foundation.Hash, session *dataplanentcp2.Session, inbound bool, expectedAdmissionGen uint64) bool {
 	m.mu.Lock()
-	if m.closed || m.ctx == nil || m.ctx.Err() != nil || ctx.Err() != nil {
+	if m.closed || m.ctx == nil || m.ctx.Err() != nil || ctx.Err() != nil || m.admissionGen.Load() != expectedAdmissionGen {
 		m.mu.Unlock()
 		_ = session.Close()
 		return false
@@ -999,7 +1071,7 @@ func (m *NTCP2Manager) installContext(ctx context.Context, peer foundation.Hash,
 	freshOpposite := m.sessionsInbound[peer] != inbound && !createdAt.IsZero() && now.Sub(createdAt) < ntcp2CrossedDialGrace
 	if freshOpposite && m.sessionsInbound[peer] == preferInboundSession(m.bindings.LocalInfo, peer) {
 		if len(m.drainingSessions) < ntcp2MaxDrainingSessions {
-			m.drainingSessions[session] = struct{}{}
+			m.drainingSessions[session] = peer
 			m.wg.Add(1)
 			m.mu.Unlock()
 			retireCrossedNTCP2Session(session, now)
@@ -1016,7 +1088,7 @@ func (m *NTCP2Manager) installContext(ctx context.Context, peer foundation.Hash,
 	m.publishSessionsLocked()
 	drainDisplaced := freshOpposite && len(m.drainingSessions) < ntcp2MaxDrainingSessions
 	if drainDisplaced {
-		m.drainingSessions[displaced] = struct{}{}
+		m.drainingSessions[displaced] = peer
 	}
 	m.wg.Add(1)
 	cancelDial := m.takePreferredInboundDialCancelLocked(peer, inbound)
@@ -1435,28 +1507,34 @@ func validateNTCP2HandshakePayload(payload, static []byte) (foundation.NetworkDa
 }
 
 func (m *NTCP2Manager) admitInboundPeer(peer foundation.NetworkDatabaseRouterInfo, static []byte, nowMillis uint64, remote net.Addr) bool {
+	_, ok := m.admitInboundPeerWithGen(peer, static, nowMillis, remote)
+	return ok
+}
+
+func (m *NTCP2Manager) admitInboundPeerWithGen(peer foundation.NetworkDatabaseRouterInfo, static []byte, nowMillis uint64, remote net.Addr) (uint64, bool) {
 	if m.peers == nil || !routerInfoMatchesNetwork(peer, m.networkID) {
-		return false
+		return 0, false
 	}
 	if current, ok := m.peers.RouterInfo(peer.Hash()); ok && current.Published > peer.Published {
 		// The current, newer RouterInfo owns the live static key. An archived
 		// RouterInfo can authenticate only if its handshake key still matches,
 		// and Database admission below retains the newer wire record.
 		if !routerInfoMatchesNetwork(current, m.networkID) || !hasNTCP2Static(current, static) {
-			return false
+			return 0, false
 		}
 	}
 	// Policy denial precedes NetDB admission so a rejected peer's RouterInfo
 	// is never stored by this context.
+	admitGen := m.admissionGen.Load()
 	ctx := m.currentContext()
 	request := PeerAdmission{Peer: peer.Hash(), RouterInfo: peer, Transport: PeerTransportNTCP2, Inbound: true, RemoteAddr: remote}
-	if admitErr := runPeerAdmission(ctx, m.admitPeer, m.reporter, ingress.BoundaryNTCP2Handshake, request); admitErr != nil {
+	if admitErr := runPeerAdmission(ctx, m.currentPeerAdmission(), m.reporter, ingress.BoundaryNTCP2Handshake, request); admitErr != nil {
 		if m.logger != nil {
 			m.logger.Warn("transport session denied", "transport", "NTCP2", "peer", routerHashDiagnostic(peer.Hash()), "direction", "inbound", "error", admitErr)
 		}
-		return false
+		return admitGen, false
 	}
-	return m.peers.AdmitRouterInfo(peer, nowMillis) == nil
+	return admitGen, m.peers.AdmitRouterInfo(peer, nowMillis) == nil
 }
 
 func hasNTCP2Static(info foundation.NetworkDatabaseRouterInfo, static []byte) bool {

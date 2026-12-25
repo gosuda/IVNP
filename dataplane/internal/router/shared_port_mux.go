@@ -96,6 +96,8 @@ type StreamPortRoute struct {
 	RouterHash       []byte
 	StaticIV         []byte
 	ShortID          [veil.ShortIDSize]byte
+	AuthDomain       [32]byte
+	HasAuthDomain    bool
 	Fallback         bool
 	FallbackPriority int
 }
@@ -109,6 +111,8 @@ type UDPPortRoute struct {
 	NetworkID        uint8
 	StaticPrivate    []byte
 	ShortID          [veil.ShortIDSize]byte
+	AuthDomain       [32]byte
+	HasAuthDomain    bool
 	MatchPacket      func(packet []byte, remote netip.AddrPort) bool
 	Fallback         bool
 	FallbackPriority int
@@ -663,6 +667,10 @@ type sharedStreamListener struct {
 	staticIV []byte
 	// +checklocks:keyMu
 	shortID [veil.ShortIDSize]byte
+	// +checklocks:keyMu
+	authDomain [32]byte
+	// +checklocks:keyMu
+	hasAuthDomain bool
 
 	binding *sharedStreamBinding
 	addr    net.Addr
@@ -686,10 +694,17 @@ func (l *sharedStreamListener) openVTLSAuthToken(ephemeralPub, random, sni []byt
 	if l.staticKey == nil {
 		return false
 	}
+	authSalt := random
+	var mixedSalt [32]byte
+	if l.hasAuthDomain {
+		veil.MixPartitionSalt(&mixedSalt, random, l.authDomain)
+		defer clear(mixedSalt[:])
+		authSalt = mixedSalt[:]
+	}
 	claims, authKey, err := veil.OpenAuthToken(
 		l.staticKey,
 		ephemeralPub,
-		random,
+		authSalt,
 		sni,
 		veil.LabelVTLSAuth,
 		token,
@@ -741,6 +756,8 @@ func newSharedStreamListener(route StreamPortRoute) (*sharedStreamListener, erro
 		routerHash:       append([]byte(nil), route.RouterHash...),
 		staticIV:         append([]byte(nil), route.StaticIV...),
 		shortID:          route.ShortID,
+		authDomain:       route.AuthDomain,
+		hasAuthDomain:    route.HasAuthDomain,
 		fallback:         route.Fallback,
 		fallbackPriority: route.FallbackPriority,
 		acceptCh:         make(chan net.Conn, sharedTCPAcceptQueue),
@@ -848,6 +865,8 @@ func (l *sharedStreamListener) wipeSensitive() {
 	clear(l.routerHash)
 	clear(l.staticIV)
 	clear(l.shortID[:])
+	clear(l.authDomain[:])
+	l.hasAuthDomain = false
 	l.keyMu.Unlock()
 }
 
@@ -1688,6 +1707,10 @@ type sharedUDPSocket struct {
 	staticKey *ecdh.PrivateKey
 	// +checklocks:keyMu
 	shortID [veil.ShortIDSize]byte
+	// +checklocks:keyMu
+	authDomain [32]byte
+	// +checklocks:keyMu
+	hasAuthDomain bool
 
 	binding *sharedUDPBinding
 	addr    net.Addr
@@ -1717,10 +1740,17 @@ func (s *sharedUDPSocket) openVQUICAuthToken(ephemeralPub, dcid, aad []byte, ran
 	if s.staticKey == nil {
 		return false
 	}
+	authSalt := dcid
+	var mixedSalt [32]byte
+	if s.hasAuthDomain {
+		veil.MixPartitionSalt(&mixedSalt, dcid, s.authDomain)
+		defer clear(mixedSalt[:])
+		authSalt = mixedSalt[:]
+	}
 	claims, authKey, err := veil.OpenAuthToken(
 		s.staticKey,
 		ephemeralPub,
-		dcid,
+		authSalt,
 		aad,
 		veil.LabelVQUICAuth,
 		random,
@@ -1881,6 +1911,8 @@ func newSharedUDPSocket(route UDPPortRoute) (*sharedUDPSocket, error) {
 		staticPrivate:    privCopy,
 		staticKey:        staticKey,
 		shortID:          route.ShortID,
+		authDomain:       route.AuthDomain,
+		hasAuthDomain:    route.HasAuthDomain,
 		matchPacket:      route.MatchPacket,
 		fallback:         route.Fallback,
 		fallbackPriority: route.FallbackPriority,
@@ -2207,6 +2239,8 @@ func (s *sharedUDPSocket) wipeSensitive() {
 	clear(s.staticPrivate)
 	s.staticKey = nil
 	clear(s.shortID[:])
+	clear(s.authDomain[:])
+	s.hasAuthDomain = false
 	s.keyMu.Unlock()
 }
 

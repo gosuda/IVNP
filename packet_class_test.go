@@ -63,6 +63,8 @@ func TestDatagramConstructorRejectsProtocolClassMismatch(t *testing.T) {
 		{unauth: "ivnp", what: "ivnp"},
 		{unauth: "packet", what: "packet"},
 		{unauth: "datagram", what: "datagram"},
+		{unauth: "session", what: "session"},
+		{unauth: "session-packet", what: "session-packet"},
 	}
 	for _, test := range cases {
 		if test.listen != "" {
@@ -83,6 +85,9 @@ func TestDatagramConstructorRejectsProtocolClassMismatch(t *testing.T) {
 	if _, err := d.ListenPacket("udp", ":0"); err == nil || !strings.Contains(err.Error(), "unsupported identity") {
 		t.Errorf("ListenPacket(udp) err = %v, want endpoint-level error (class accepted)", err)
 	}
+	if _, err := d.ListenPacket("session", ":0"); err == nil || !strings.Contains(err.Error(), "unsupported identity") {
+		t.Errorf("ListenPacket(session) err = %v, want endpoint-level error (class accepted)", err)
+	}
 	if _, err := d.ListenUnauthPacket("raw", ":0"); err == nil || !strings.Contains(err.Error(), "unsupported identity") {
 		t.Errorf("ListenUnauthPacket(raw) err = %v, want endpoint-level error (class accepted)", err)
 	}
@@ -96,7 +101,7 @@ func TestPacketTargetRejectsEmptySuffixPrefix(t *testing.T) {
 		ctx:       context.Background(),
 		resources: make(map[io.Closer]struct{}),
 	}
-	for _, netName := range []string{"-datagram1", "-datagram2", "-datagram3", "-datagram", "-packet", "-raw"} {
+	for _, netName := range []string{"-datagram1", "-datagram2", "-datagram3", "-datagram", "-packet", "-raw", "-session"} {
 		if _, _, err := d.packetTarget(netName); !errors.Is(err, ErrUnsupportedNetwork) {
 			t.Errorf("packetTarget(%q) err = %v, want ErrUnsupportedNetwork", netName, err)
 		}

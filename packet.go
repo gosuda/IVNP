@@ -153,6 +153,8 @@ func (d *Destination) packetTarget(network string) (destination.DestinationEndpo
 	switch network {
 	case "", "udp", "udp4", "udp6", "packet", "datagram", "ivnp":
 		name = ""
+	case "session", "session-packet":
+		name, protocol = "", dataplane.DatagramProtocolSession
 	case "meta", "packet3", "datagram3":
 		name, protocol = "", 20
 	case "raw", "udp-raw":
@@ -164,6 +166,7 @@ func (d *Destination) packetTarget(network string) (destination.DestinationEndpo
 		}{
 			{"-datagram1", 17}, {"-datagram3", 20}, {"-raw", 18},
 			{"-datagram2", 19}, {"-datagram", 19}, {"-packet", 19},
+			{"-session", dataplane.DatagramProtocolSession},
 		} {
 			if prefix, ok := strings.CutSuffix(network, suffix.s); ok && prefix != "" {
 				name, protocol = prefix, suffix.code
@@ -190,7 +193,7 @@ func (d *Destination) ListenPacket(network, address string) (*PacketConn, error)
 }
 
 // ListenPacketContext serves the authenticated-source datagram protocols
-// (17, datagram1; 19, datagram2) only; see listenPacket.
+// (17, datagram1; 19, datagram2; 241, session) only; see listenPacket.
 func (d *Destination) ListenPacketContext(ctx context.Context, network, address string) (*PacketConn, error) {
 	s, err := d.listenPacket(ctx, network, address, packetAuthSource)
 	if err != nil {
@@ -229,7 +232,7 @@ const (
 
 func (c packetSourceClass) allows(protocol uint8) bool {
 	if c == packetAuthSource {
-		return protocol == 17 || protocol == 19
+		return protocol == 17 || protocol == 19 || protocol == dataplane.DatagramProtocolSession
 	}
 	return protocol == 18 || protocol == 20
 }

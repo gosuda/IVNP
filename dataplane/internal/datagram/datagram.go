@@ -9,10 +9,11 @@ import (
 )
 
 const (
-	ProtocolDatagram1 uint8 = 17
-	ProtocolRaw       uint8 = 18
-	ProtocolDatagram2 uint8 = 19
-	ProtocolDatagram3 uint8 = 20
+	ProtocolDatagram1       uint8 = 17
+	ProtocolRaw             uint8 = 18
+	ProtocolDatagram2       uint8 = 19
+	ProtocolDatagram3       uint8 = 20
+	ProtocolSessionDatagram uint8 = 241
 
 	MaxWireSize = foundation.I2NPI2PDMaxPayload
 	MaxI2PDSize = 32_768

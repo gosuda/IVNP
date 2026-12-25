@@ -15,7 +15,6 @@ import (
 	"errors"
 	"io"
 	"net"
-	"runtime"
 	"strings"
 	"time"
 
@@ -31,9 +30,13 @@ type ClientConfig struct {
 	SignClientAuth     veil.ClientAuthSigner
 	Clock              func() time.Time
 	ServerRouterHash   [32]byte
+	AuthDomain         [32]byte
 	ShortID            [veil.ShortIDSize]byte
 	NetworkID          uint8
+	HasAuthDomain      bool
 	DisableHybridPQ    bool
+	PreferChaCha20     bool
+	PadSmallRecords    bool
 }
 
 // ServerConfig configures the responder side of a VTLS handshake, including
@@ -55,9 +58,13 @@ type ServerConfig struct {
 	OriginProfile    *veil.OriginProfileCache
 	Clock            func() time.Time
 	LocalRouterHash  [32]byte
+	AuthDomain       [32]byte
 	ShortID          [veil.ShortIDSize]byte
 	NetworkID        uint8
+	HasAuthDomain    bool
 	ForceServerPQ    bool
+	PreferChaCha20   bool
+	PadSmallRecords  bool
 }
 
 var (
@@ -113,6 +120,9 @@ func ClientHandshake(ctx context.Context, conn net.Conn, cfg ClientConfig) (*Ses
 		}
 		authFlags |= veil.AuthFlagHybridMLKEM768
 	}
+	if !veil.HasHardwareAES() || cfg.PreferChaCha20 {
+		authFlags |= veil.AuthFlagPreferChaCha20
+	}
 
 	claims := veil.AuthClaims{
 		Version:   veil.ProtocolVersion,
@@ -122,7 +132,14 @@ func ClientHandshake(ctx context.Context, conn net.Conn, cfg ClientConfig) (*Ses
 		Timestamp: uint32(now.Unix()),
 		ShortID:   cfg.ShortID,
 	}
-	authToken, authKey, err := veil.SealAuthToken(clientEph, serverStatic, clientRandom[:], []byte(sni), veil.LabelVTLSAuth, claims)
+	authSalt := clientRandom[:]
+	var mixedSalt [32]byte
+	if cfg.HasAuthDomain {
+		veil.MixPartitionSalt(&mixedSalt, clientRandom[:], cfg.AuthDomain)
+		defer clear(mixedSalt[:])
+		authSalt = mixedSalt[:]
+	}
+	authToken, authKey, err := veil.SealAuthToken(clientEph, serverStatic, authSalt, []byte(sni), veil.LabelVTLSAuth, claims)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -317,7 +334,7 @@ func ClientHandshake(ctx context.Context, conn net.Conn, cfg ClientConfig) (*Ses
 	defer clear(leftoverRx)
 
 	handOffCiphers = true
-	session := newSessionWithCiphers(conn, parsedSH.KeyShareGroup, clientAppCipher, serverAppCipher, leftoverRx)
+	session := newSessionWithCiphers(conn, parsedSH.KeyShareGroup, clientAppCipher, serverAppCipher, leftoverRx, cfg.PadSmallRecords)
 	return session, peerInfo, nil
 }
 
@@ -378,7 +395,8 @@ func ServerHandshake(ctx context.Context, conn net.Conn, cfg ServerConfig) (*Ses
 	}
 	defer clear(authKey[:])
 
-	cipherSuite := selectCipherSuite(parsedCH)
+	preferChaCha := !veil.HasHardwareAES() || cfg.PreferChaCha20 || claims.Flags&veil.AuthFlagPreferChaCha20 != 0
+	cipherSuite := selectCipherSuite(parsedCH, preferChaCha)
 	if cipherSuite == 0 {
 		return nil, nil, ErrHandshake
 	}
@@ -550,7 +568,7 @@ func ServerHandshake(ctx context.Context, conn net.Conn, cfg ServerConfig) (*Ses
 		established = cfg.WrapEstablished(conn)
 	}
 	handOffCiphers = true
-	session := newSessionWithCiphers(established, negotiatedGroup, serverAppCipher, clientAppCipher, leftoverRx)
+	session := newSessionWithCiphers(established, negotiatedGroup, serverAppCipher, clientAppCipher, leftoverRx, cfg.PadSmallRecords)
 	return session, peerInfo, nil
 }
 
@@ -759,7 +777,14 @@ func authenticateServerClientHello(header [tlsRecordHeaderLen]byte, payload []by
 	}
 	var token [veil.AuthTokenSize]byte
 	copy(token[:], parsedCH.LegacySessionID)
-	claims, authKey, err := veil.OpenAuthToken(serverStatic, parsedCH.KeyShareX25519[:], parsedCH.Random[:], []byte(parsedCH.SNI), veil.LabelVTLSAuth, token)
+	authSalt := parsedCH.Random[:]
+	var mixedSalt [32]byte
+	if cfg.HasAuthDomain {
+		veil.MixPartitionSalt(&mixedSalt, parsedCH.Random[:], cfg.AuthDomain)
+		defer clear(mixedSalt[:])
+		authSalt = mixedSalt[:]
+	}
+	claims, authKey, err := veil.OpenAuthToken(serverStatic, parsedCH.KeyShareX25519[:], authSalt, []byte(parsedCH.SNI), veil.LabelVTLSAuth, token)
 	if err != nil {
 		return parsedCH, zeroClaims, zeroKey, false
 	}
@@ -1017,18 +1042,8 @@ func verifyClientFinished(conn net.Conn, clientHSCipher *TrafficCipher, clientHS
 	}
 }
 
-func selectCipherSuite(ch veil.ParsedClientHello) uint16 {
-	preferAES := runtime.GOARCH == "amd64" || runtime.GOARCH == "arm64"
-	if preferAES && ch.SupportsAES128GCM {
-		return veil.CipherSuiteAES128GCM
-	}
-	if ch.SupportsChaCha20 {
-		return veil.CipherSuiteChaCha20Poly1305
-	}
-	if ch.SupportsAES128GCM {
-		return veil.CipherSuiteAES128GCM
-	}
-	return 0
+func selectCipherSuite(ch veil.ParsedClientHello, preferChaCha bool) uint16 {
+	return veil.SelectCipherSuite(ch, preferChaCha)
 }
 
 func effectiveServerSNIPolicy(cfg ServerConfig) veil.SNIServerPolicy {

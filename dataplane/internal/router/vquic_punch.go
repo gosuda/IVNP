@@ -43,6 +43,7 @@ type VQUICPunchDialRequest struct {
 
 type vquicPendingPinhole struct {
 	pkt        []byte
+	peer       foundation.Hash
 	sendAtNano int64
 }
 
@@ -119,6 +120,14 @@ func buildRandomQUICPinhole() ([]byte, error) {
 //
 // +checklocksexclude:m.mu
 func (m *VQUICManager) SendPinhole(remote netip.AddrPort) error {
+	return m.SendPinholeForPeer(foundation.Hash{}, remote)
+}
+
+// SendPinholeForPeer transmits a pinhole and tags the pending backup pinhole
+// with peer so DisconnectPeer can evict it immediately upon revocation.
+//
+// +checklocksexclude:m.mu
+func (m *VQUICManager) SendPinholeForPeer(peer foundation.Hash, remote netip.AddrPort) error {
 	if m == nil || m.outboundOnly || m.contextErr() != nil {
 		return ErrVQUICSession
 	}
@@ -156,6 +165,7 @@ func (m *VQUICManager) SendPinhole(remote netip.AddrPort) error {
 	if existing := m.pendingPinholes[normRemote]; existing != nil {
 		clear(existing.pkt)
 		existing.pkt = pkt2
+		existing.peer = peer
 		existing.sendAtNano = sendAtNano
 	} else {
 		if len(m.pendingPinholes) >= vquicMaxPendingPinholes {
@@ -174,6 +184,7 @@ func (m *VQUICManager) SendPinhole(remote netip.AddrPort) error {
 		}
 		m.pendingPinholes[normRemote] = &vquicPendingPinhole{
 			pkt:        pkt2,
+			peer:       peer,
 			sendAtNano: sendAtNano,
 		}
 	}
@@ -443,10 +454,11 @@ func (m *VQUICManager) openPunchedOutbound(ctx context.Context, req VQUICPunchDi
 
 	now := bindings.Clock.Now()
 	remoteAddr := normalizeVQUICRemote(req.RemoteAddr)
-	if m.admitPeer != nil {
+	admitGen := m.admissionGen.Load()
+	if admitFn := m.currentPeerAdmission(); admitFn != nil {
 		udpAddr := net.UDPAddrFromAddrPort(remoteAddr)
 		request := PeerAdmission{Peer: req.Peer, RouterInfo: req.RouterInfo, Transport: PeerTransportVQUIC, RemoteAddr: udpAddr}
-		if admitErr := runPeerAdmission(ctx, m.admitPeer, m.reporter, ingress.BoundaryVQUICPacket, request); admitErr != nil {
+		if admitErr := runPeerAdmission(ctx, admitFn, m.reporter, ingress.BoundaryVQUICPacket, request); admitErr != nil {
 			if errors.Is(admitErr, ingress.ErrRecoveredPanic) {
 				return admitErr
 			}
@@ -475,6 +487,9 @@ func (m *VQUICManager) openPunchedOutbound(ctx context.Context, req VQUICPunchDi
 		ServerRouterHash:    req.Peer,
 		NetworkID:           m.networkID,
 		ShortID:             remoteInfo.shortID,
+		AuthDomain:          m.authDomain,
+		HasAuthDomain:       m.hasAuthDomain,
+		PreferChaCha20:      m.preferChaCha20,
 		SNI:                 picked.Host,
 		LocalRouterInfo:     localRI,
 		SignClientAuth:      clientSigner,
@@ -482,6 +497,7 @@ func (m *VQUICManager) openPunchedOutbound(ctx context.Context, req VQUICPunchDi
 		UseNonZeroSCID:      useNonZeroSCID,
 		RequestObservedAddr: !m.outboundOnly,
 		OfferPeerTestHelper: !m.outboundOnly && !m.disablePeerTestHelper,
+		RequestDatagram:     m.networkID != vquicPublicNetworkID,
 	})
 	if err != nil {
 		if claimedZeroCIDRemote {
@@ -567,12 +583,13 @@ func (m *VQUICManager) openPunchedOutbound(ctx context.Context, req VQUICPunchDi
 	sessNow := bindings.Clock.Now()
 	sess := m.newSessionWithKeepalive(req.Peer, false, localSCID, peerDCID, remoteAddr, client1RTT, server1RTT, 1, reply.pn, sessNow, vquicNATKeepaliveInterval)
 	sess.negotiatedGroup = negotiatedGroup
-	sess.peerSupportsNATControl = reply.hasObserved
-	sess.peerSupportsPeerTestHelper = reply.hasObserved && reply.observedFlags&dataplanevquic.ObservedAddrFlagPeerTestHelper != 0
+	sess.peerSupportsNATControl = !m.outboundOnly && reply.hasObserved
+	sess.peerSupportsPeerTestHelper = !m.outboundOnly && reply.hasObserved && reply.observedFlags&dataplanevquic.ObservedAddrFlagPeerTestHelper != 0
+	sess.datagramCapable = reply.hasObserved && reply.observedFlags&dataplanevquic.ObservedAddrFlagDatagram != 0
 	sess.configureZeroCID(zeroSCID, false, remoteAddr)
 	sess.seedHandshakeRTT(hsRTT)
 	keepCiphers = true
-	if !m.installOutboundSession(ctx, sess, tracker, zeroSCID, localSCID, remoteAddr, reply.earlyPackets) {
+	if !m.installOutboundSession(ctx, sess, tracker, zeroSCID, localSCID, remoteAddr, reply.earlyPackets, admitGen) {
 		sess.close()
 		if err := ctx.Err(); err != nil {
 			return err

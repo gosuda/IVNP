@@ -111,6 +111,10 @@ type Network struct {
 	IPv6              bool
 	PeerAddressPolicy PeerAddressPolicy
 	VeilPolicy        PolicyOverride
+	// PartitionKey is an optional 32-byte Go-API-only key isolating a Veil-only
+	// non-public network partition cryptographically. It is never parsed from
+	// INI files and is omitted from Operating.String.
+	PartitionKey [32]byte
 }
 
 // IsPublicDefault reports whether the network defaults to public-I2P guards
@@ -250,6 +254,7 @@ type Transport struct {
 	DisableAutoPin  bool
 	FallbackAddr    string
 	ShortID         string
+	PadSmallRecords bool
 	SharePort       bool
 	ShareGroup      string
 }
@@ -1406,6 +1411,13 @@ func applyVeilTransport(transport *Transport, section string, values map[entryKe
 		}
 		transport.ShortID = trimmed
 	}
+	if value, ok := valueOf(values, section, "pad_small_records"); ok {
+		parsed, err := parseBool(value)
+		if err != nil {
+			return invalid(section, "pad_small_records")
+		}
+		transport.PadSmallRecords = parsed
+	}
 	return nil
 }
 
@@ -2140,8 +2152,8 @@ var operatingKeys = map[string]map[string]bool{
 	"tunnel":      {"enabled": true, "hops": true, "outbound_zero_hop": true, "allow_zero_hop": true, "allow_zero_hop_on_public": true, "ip_restriction": true, "exploratory_inbound_target": true, "exploratory_outbound_target": true, "exploratory_pool_capacity": true, "client_inbound_target": true, "client_outbound_target": true, "client_pool_capacity": true, "build_pending_capacity": true, "lifetime": true, "renew_before": true, "maintenance_interval": true, "probe_timeout": true, "probe_failure_threshold": true, "bandwidth_rate_bytes_per_second": true, "bandwidth_burst_bytes": true},
 	"ntcp2":       {"enabled": true, "outbound_only": true, "bind_host": true, "bind_port": true, "advertise_host": true, "advertise_port": true, "max_sessions": true, "idle_timeout": true, "keepalive": true, "share_port": true},
 	"ssu2":        {"enabled": true, "outbound_only": true, "bind_host": true, "bind_port": true, "advertise_host": true, "advertise_port": true, "max_sessions": true, "idle_timeout": true, "keepalive": true, "share_port": true},
-	"vtls":        {"enabled": true, "outbound_only": true, "bind_host": true, "bind_port": true, "advertise_host": true, "advertise_port": true, "max_sessions": true, "idle_timeout": true, "keepalive": true, "share_port": true, "sni": true, "sni_classes": true, "sni_slots": true, "denied_providers": true, "allow_mitm_bypass": true, "auto_pin_sni": true, "fallback": true, "short_id": true},
-	"vquic":       {"enabled": true, "outbound_only": true, "bind_host": true, "bind_port": true, "advertise_host": true, "advertise_port": true, "max_sessions": true, "idle_timeout": true, "keepalive": true, "share_port": true, "sni": true, "sni_classes": true, "sni_slots": true, "denied_providers": true, "allow_mitm_bypass": true, "auto_pin_sni": true, "fallback": true, "short_id": true},
+	"vtls":        {"enabled": true, "outbound_only": true, "bind_host": true, "bind_port": true, "advertise_host": true, "advertise_port": true, "max_sessions": true, "idle_timeout": true, "keepalive": true, "share_port": true, "sni": true, "sni_classes": true, "sni_slots": true, "denied_providers": true, "allow_mitm_bypass": true, "auto_pin_sni": true, "fallback": true, "short_id": true, "pad_small_records": true},
+	"vquic":       {"enabled": true, "outbound_only": true, "bind_host": true, "bind_port": true, "advertise_host": true, "advertise_port": true, "max_sessions": true, "idle_timeout": true, "keepalive": true, "share_port": true, "sni": true, "sni_classes": true, "sni_slots": true, "denied_providers": true, "allow_mitm_bypass": true, "auto_pin_sni": true, "fallback": true, "short_id": true, "pad_small_records": true},
 	"nat":         {"natpmp_endpoint": true, "upnp_endpoint": true},
 	"reseed":      {"enabled": true, "required": true, "priority_endpoints": true, "priority_timeout": true, "endpoints": true, "timeout": true, "max_archive_bytes": true, "max_router_infos": true, "max_total_bytes": true, "bucket_subnet_quota": true, "bucket_admit_limit": true, "verify_anchor_count": true, "merge_wait": true, "trusted_cert_files": true},
 	"control":     {"enabled": true, "listen_host": true, "listen_port": true, "bearer_token": true, "max_connections": true},

@@ -399,6 +399,10 @@ type NetworkConfig struct {
 	// authenticated peer. For closed networks pair this with
 	// AdmitPeers or a custom policy.
 	AdmitPeer PeerAdmissionFunc
+	// PartitionKey optionally binds a non-public Veil-only network context to a
+	// cryptographically isolated 32-byte partition key. Non-matching peers fail
+	// Veil handshake authentication and are spliced to the fallback origin.
+	PartitionKey [32]byte
 
 	socketControl            *socketControlToken
 	leaseSetEncTypesExplicit bool
@@ -546,6 +550,13 @@ func WithOutboundOnly() NetworkOption {
 // WithPeerAdmission sets the transport peer admission policy callback.
 func WithPeerAdmission(fn PeerAdmissionFunc) NetworkOption {
 	return func(c *NetworkConfig) { c.AdmitPeer = fn }
+}
+
+// WithPartitionKey cryptographically isolates a non-public Veil-only network
+// context using a 32-byte partition key. Combining a non-zero PartitionKey with
+// public I2P (netId 2), NTCP2, or SSU2 is rejected during router validation.
+func WithPartitionKey(key [32]byte) NetworkOption {
+	return func(c *NetworkConfig) { c.PartitionKey = key }
 }
 
 func applyListenTransport(t *TransportConfig, bind netip.AddrPort) {
@@ -1217,6 +1228,13 @@ func networkPlan(cfg RouterConfig) ([]NetworkConfig, string, error) {
 		if err := validateVeilTransport(field+".VQUIC", networks[i].VQUIC, allowPrivate, veilAllowed); err != nil {
 			return nil, "", err
 		}
+		if networks[i].PartitionKey != ([32]byte{}) {
+			partitionAllowed := !netPolicy.IsPublicDefault() && veilAllowed
+			veilOnly := !networks[i].NTCP2.Enabled && !networks[i].SSU2.Enabled && (networks[i].VTLS.Enabled || networks[i].VQUIC.Enabled)
+			if !partitionAllowed || !veilOnly {
+				return nil, "", invalidConfig(field + ".PartitionKey")
+			}
+		}
 		if networks[i].Exploratory.Path != (PathPolicy{}) {
 			return nil, "", invalidConfig(field + ".Exploratory.Path")
 		}
@@ -1545,6 +1563,7 @@ func networkSpecs(cfg RouterConfig) ([]node.NetworkSpec, string, error) {
 			Profile:           profile,
 			PeerAddressPolicy: nc.PeerAddressPolicy,
 			VeilPolicy:        nc.VeilPolicy,
+			PartitionKey:      nc.PartitionKey,
 		}
 		for _, transport := range []TransportConfig{nc.NTCP2, nc.SSU2, nc.VTLS.TransportConfig, nc.VQUIC.TransportConfig} {
 			if transport.Enabled && transport.Bind.IsValid() {

@@ -1083,7 +1083,7 @@ func TestNTCP2SessionSenderCloseWritesAndErrorTranslation(t *testing.T) {
 		ntcp.sessionsCreated[peer3] = ntcp.clockNowLocked().Add(-10 * time.Second)
 		ntcp.publishSessionsLocked()
 		ntcp.mu.Unlock()
-		if !ntcp.installContext(t.Context(), peer3, newSess, !preferIn) {
+		if !ntcp.installContext(t.Context(), peer3, newSess, !preferIn, ntcp.admissionGen.Load()) {
 			t.Fatal("aged preferred NTCP2 session rejected opposite-direction reconnect")
 		}
 		if got := ntcp.session(peer3); got != newSess {

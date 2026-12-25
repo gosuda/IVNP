@@ -1282,7 +1282,7 @@ func runLegacyX25519VTLSServer(ctx context.Context, conn net.Conn, serverStatic 
 	if err := veil.ValidateAuthClaims(claims, netID, shortID, now); err != nil {
 		return err
 	}
-	cipherSuite := selectCipherSuite(parsedCH)
+	cipherSuite := selectCipherSuite(parsedCH, !veil.HasHardwareAES())
 	serverEph, err := veil.GenerateX25519Key()
 	if err != nil {
 		return err

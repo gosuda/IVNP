@@ -268,6 +268,7 @@ const (
 	DatagramProtocolDatagram2               = datagram.ProtocolDatagram2
 	DatagramProtocolDatagram3               = datagram.ProtocolDatagram3
 	DatagramProtocolRaw                     = datagram.ProtocolRaw
+	DatagramProtocolSession                 = datagram.ProtocolSessionDatagram
 	GarlicDeliveryDestination               = garlic.DeliveryDestination
 	GarlicDeliveryLocal                     = garlic.DeliveryLocal
 	GarlicDeliveryRouter                    = garlic.DeliveryRouter
@@ -599,6 +600,7 @@ var (
 	VeilDefaultFallbackPolicy                   = veil.DefaultFallbackPolicy
 	VeilDefaultSNIDatabase                      = veil.DefaultSNIDatabase
 	VeilDefaultUDPFallbackPolicy                = veil.DefaultUDPFallbackPolicy
+	VeilDerivePartitionCredentials              = veil.DerivePartitionCredentials
 	VeilErrClientAuth                           = veil.ErrClientAuth
 	VeilErrFallbackBudgetEnd                    = veil.ErrFallbackBudgetEnd
 	VeilErrFallbackRejected                     = veil.ErrFallbackRejected

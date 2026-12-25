@@ -328,7 +328,8 @@ type SSU2Manager struct {
 	// +checklocks:routerInfoStoresMu
 	routerInfoStores map[foundation.Hash]ssu2RouterInfoStoreSnapshot
 	reporter         ingress.Reporter
-	admitPeer        PeerAdmissionFunc
+	admitPeer        atomic.Pointer[PeerAdmissionFunc]
+	admissionGen     atomic.Uint64
 
 	timeout       time.Duration
 	maxClockSkew  time.Duration
@@ -1413,6 +1414,7 @@ type ssu2OutboundPending struct {
 	destinationID uint64
 	sourceID      uint64
 	retransmitGen uint64
+	admissionGen  uint64
 	waiters       int
 	parseMu       sync.Mutex
 	releaseOnce   sync.Once
@@ -1656,7 +1658,6 @@ func NewSSU2Manager(config SSU2ManagerConfig) (*SSU2Manager, error) {
 		publishPeerTestResult: config.PublishPeerTestResult,
 		onPeerTest:            config.OnPeerTest,
 		reporter:              config.PanicReporter,
-		admitPeer:             config.AdmitPeer,
 		addressPolicy:         dialAddressPolicyFor(config.RequirePublicPeerAddresses),
 		metrics:               config.Metrics,
 		logger:                config.Logger,
@@ -1679,6 +1680,10 @@ func NewSSU2Manager(config SSU2ManagerConfig) (*SSU2Manager, error) {
 		deferredRelayIntros:   make(map[uint32]ssu2DeferredRelayIntro),
 		relayIntros:           make(map[uint32]ssu2RelayIntroClaim),
 		routerInfoStores:      make(map[foundation.Hash]ssu2RouterInfoStoreSnapshot),
+	}
+	if config.AdmitPeer != nil {
+		admit := config.AdmitPeer
+		manager.admitPeer.Store(&admit)
 	}
 	manager.sessionMaps.Store(&ssu2SessionMaps{})
 	return manager, nil
@@ -2159,6 +2164,105 @@ func (m *SSU2Manager) DropSession(peer foundation.Hash) bool {
 		m.dropPeerSocketIfUnused(remote)
 	}
 	return true
+}
+
+// SetPeerAdmission atomically replaces the peer admission callback and advances
+// the admission generation so in-flight handshakes validated under an older
+// policy cannot install sessions after the update.
+//
+// +checklocksexclude:m.mu
+func (m *SSU2Manager) SetPeerAdmission(fn PeerAdmissionFunc) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	if fn == nil {
+		m.admitPeer.Store(nil)
+	} else {
+		cb := fn
+		m.admitPeer.Store(&cb)
+	}
+	m.admissionGen.Add(1)
+	m.mu.Unlock()
+}
+
+func (m *SSU2Manager) currentPeerAdmission() PeerAdmissionFunc {
+	if m == nil {
+		return nil
+	}
+	if p := m.admitPeer.Load(); p != nil {
+		return *p
+	}
+	return nil
+}
+
+// DisconnectPeer tears down established sessions, cancels active outbound
+// handshakes, and clears relay/token state for peer.
+//
+// +checklocksexclude:m.mu
+func (m *SSU2Manager) DisconnectPeer(peer foundation.Hash) int {
+	if m == nil {
+		return 0
+	}
+	dropped := 0
+	if m.DropSession(peer) {
+		dropped++
+	}
+	var canceledOutbound *ssu2OutboundPending
+	m.mu.Lock()
+	if pending := m.outbound[peer]; pending != nil {
+		if m.finishOutboundLocked(pending, ErrPeerDenied) {
+			canceledOutbound = pending
+		}
+	}
+	if lease, ok := m.relayGrants[peer]; ok {
+		delete(m.relayGrants, peer)
+		if m.introducers[lease.tag] == peer {
+			delete(m.introducers, lease.tag)
+		}
+	}
+	if _, ok := m.advertisedRelays[peer]; ok {
+		delete(m.advertisedRelays, peer)
+		m.relayRevision++
+		select {
+		case m.relayPublish <- struct{}{}:
+		default:
+		}
+	}
+	delete(m.relayTagPending, peer)
+	for key, lease := range m.newTokens {
+		if lease.peer == peer {
+			delete(m.newTokens, key)
+		}
+	}
+	for nonce, relay := range m.relayRequests {
+		if relay != nil && (relay.target == peer || relay.introducer == peer) {
+			m.finishRelayRequestLocked(nonce, relay, ErrPeerDenied)
+		}
+	}
+	for nonce, forward := range m.relayForwards {
+		aliceMatch := forward.alice != nil && forward.alice.peer == peer
+		charlieMatch := forward.charlie != nil && forward.charlie.peer == peer
+		if aliceMatch || charlieMatch {
+			delete(m.relayForwards, nonce)
+		}
+	}
+	for nonce, deferred := range m.deferredRelayIntros {
+		if (deferred.bob != nil && deferred.bob.peer == peer) || foundation.Hash(deferred.intro.AliceHash) == peer {
+			if deferred.timer != nil {
+				deferred.timer.Stop()
+			}
+			delete(m.deferredRelayIntros, nonce)
+		}
+	}
+	m.mu.Unlock()
+	if canceledOutbound != nil {
+		canceledOutbound.releaseSensitive()
+		if remote, ok := addrPortKey(canceledOutbound.remote); ok {
+			m.dropPeerSocketIfUnused(remote)
+		}
+	}
+	return dropped
 }
 
 // ResetSessions detaches all established SSU2 sessions and in-flight outbound
@@ -2981,7 +3085,7 @@ func (m *SSU2Manager) establishWithClaim(ctx context.Context, peer foundation.Ha
 				m.dropPeerSocketIfUnused(staleRemote)
 			}
 		}
-		address, remote, err := m.resolveOutbound(peer)
+		address, remote, admitGen, err := m.resolveOutboundWithGen(peer)
 		if err != nil {
 			return nil, err
 		}
@@ -2996,7 +3100,7 @@ func (m *SSU2Manager) establishWithClaim(ctx context.Context, peer foundation.Ha
 		}
 		pending = m.outbound[peer]
 		if pending == nil {
-			pending, err = m.newOutboundLocked(peer, address, remote)
+			pending, err = m.newOutboundWithGenLocked(peer, address, remote, admitGen)
 		}
 		if err != nil {
 			m.mu.Unlock()
@@ -3072,35 +3176,49 @@ func (m *SSU2Manager) establishWithClaim(ctx context.Context, peer foundation.Ha
 }
 
 func (m *SSU2Manager) resolveOutbound(peer foundation.Hash) (ssu2PeerAddress, *net.UDPAddr, error) {
+	address, remote, _, err := m.resolveOutboundWithGen(peer)
+	return address, remote, err
+}
+
+func (m *SSU2Manager) resolveOutboundWithGen(peer foundation.Hash) (ssu2PeerAddress, *net.UDPAddr, uint64, error) {
 	if m.peers == nil {
-		return ssu2PeerAddress{}, nil, ErrSSU2Session
+		return ssu2PeerAddress{}, nil, 0, ErrSSU2Session
 	}
 	info, err := m.peers.DialRouterInfo(peer, uint64(m.now().UnixMilli()))
 	if err != nil {
-		return ssu2PeerAddress{}, nil, wrapTransportError(ErrSSU2Peer, err)
+		return ssu2PeerAddress{}, nil, 0, wrapTransportError(ErrSSU2Peer, err)
 	}
 	if !routerInfoMatchesNetwork(info, m.networkID) {
-		return ssu2PeerAddress{}, nil, ErrSSU2Peer
+		return ssu2PeerAddress{}, nil, 0, ErrSSU2Peer
 	}
 	address, err := m.selectSSU2Address(info)
 	if err != nil {
-		return ssu2PeerAddress{}, nil, err
+		return ssu2PeerAddress{}, nil, 0, err
 	}
 	remote, err := net.ResolveUDPAddr("udp", net.JoinHostPort(address.host, strconv.Itoa(int(address.port))))
 	if err != nil {
-		return ssu2PeerAddress{}, nil, ErrSSU2Peer
+		return ssu2PeerAddress{}, nil, 0, ErrSSU2Peer
 	}
 	// A denial must not carry ErrSSU2Peer: EnsureSession would otherwise retry
 	// the rejected peer through relay introduction.
+	admitGen := m.admissionGen.Load()
 	request := PeerAdmission{Peer: peer, RouterInfo: info, Transport: PeerTransportSSU2, RemoteAddr: remote}
-	if admitErr := runPeerAdmission(m.currentContext(), m.admitPeer, m.reporter, ingress.BoundarySSU2Packet, request); admitErr != nil {
-		return ssu2PeerAddress{}, nil, admitErr
+	if admitErr := runPeerAdmission(m.currentContext(), m.currentPeerAdmission(), m.reporter, ingress.BoundarySSU2Packet, request); admitErr != nil {
+		return ssu2PeerAddress{}, nil, admitGen, admitErr
 	}
-	return address, remote, nil
+	return address, remote, admitGen, nil
 }
 
 // +checklocks:m.mu
 func (m *SSU2Manager) newOutboundLocked(peer foundation.Hash, address ssu2PeerAddress, remote *net.UDPAddr) (*ssu2OutboundPending, error) {
+	return m.newOutboundWithGenLocked(peer, address, remote, m.admissionGen.Load())
+}
+
+// +checklocks:m.mu
+func (m *SSU2Manager) newOutboundWithGenLocked(peer foundation.Hash, address ssu2PeerAddress, remote *net.UDPAddr, admitGen uint64) (*ssu2OutboundPending, error) {
+	if m.admissionGen.Load() != admitGen {
+		return nil, ErrPeerDenied
+	}
 	destinationID := m.cachedNewTokenDestinationLocked(peer, remote)
 	var err error
 	if destinationID == 0 {
@@ -3113,20 +3231,28 @@ func (m *SSU2Manager) newOutboundLocked(peer foundation.Hash, address ssu2PeerAd
 	if err != nil {
 		return nil, err
 	}
-	return m.newOutboundToLocked(peer, address, remote, destinationID, sourceID)
+	return m.newOutboundToLocked(peer, address, remote, destinationID, sourceID, admitGen)
 }
 
 // +checklocks:m.mu
 func (m *SSU2Manager) newIntroducedOutboundLocked(peer foundation.Hash, address ssu2PeerAddress, endpoint netip.AddrPort, destinationID, sourceID uint64) (*ssu2OutboundPending, error) {
+	return m.newIntroducedOutboundWithGenLocked(peer, address, endpoint, destinationID, sourceID, m.admissionGen.Load())
+}
+
+// +checklocks:m.mu
+func (m *SSU2Manager) newIntroducedOutboundWithGenLocked(peer foundation.Hash, address ssu2PeerAddress, endpoint netip.AddrPort, destinationID, sourceID, admitGen uint64) (*ssu2OutboundPending, error) {
+	if m.admissionGen.Load() != admitGen {
+		return nil, ErrPeerDenied
+	}
 	if !validSSU2Endpoint(endpoint) || !m.addressPolicy.allows(endpoint.Addr()) {
 		return nil, ErrSSU2Introduction
 	}
 	remote := &net.UDPAddr{IP: endpoint.Addr().AsSlice(), Port: int(endpoint.Port())}
-	return m.newOutboundToLocked(peer, address, remote, destinationID, sourceID)
+	return m.newOutboundToLocked(peer, address, remote, destinationID, sourceID, admitGen)
 }
 
 // +checklocks:m.mu
-func (m *SSU2Manager) newOutboundToLocked(peer foundation.Hash, address ssu2PeerAddress, remote *net.UDPAddr, destinationID, sourceID uint64) (*ssu2OutboundPending, error) {
+func (m *SSU2Manager) newOutboundToLocked(peer foundation.Hash, address ssu2PeerAddress, remote *net.UDPAddr, destinationID, sourceID, admitGen uint64) (*ssu2OutboundPending, error) {
 	// Outbound setup has its own budget so remote half-open handshakes can
 	// never block a handshake this router initiates.
 	if len(m.outbound) >= m.maxPending || m.outbound[peer] != nil || remote == nil || remote.Port <= 0 {
@@ -3138,6 +3264,7 @@ func (m *SSU2Manager) newOutboundToLocked(peer foundation.Hash, address ssu2Peer
 		address:       address,
 		destinationID: destinationID,
 		sourceID:      sourceID,
+		admissionGen:  admitGen,
 		ready:         make(chan struct{}),
 		phase:         "token_request",
 	}
@@ -4681,7 +4808,7 @@ func (m *SSU2Manager) sendSessionConfirmed(pending *ssu2OutboundPending) {
 	}
 	m.mu.Lock()
 	var displaced *ssu2TransportSession
-	ok := m.outbound[pending.peer] == pending
+	ok := m.outbound[pending.peer] == pending && m.admissionGen.Load() == pending.admissionGen
 	if ok {
 		displaced, ok = m.installSessionLocked(session)
 	}
@@ -4960,7 +5087,12 @@ func (m *SSU2Manager) processSessionConfirmedLocked(packet []byte, pending *ssu2
 		return
 	}
 	peer, peerIntro, err := validateSSU2ConfirmedPayload(payload, static)
-	if err != nil || peer.Hash() == m.currentBindings().LocalInfo.Hash() || !m.admitSSU2Peer(peer, static, m.now(), remoteAddr) {
+	if err != nil || peer.Hash() == m.currentBindings().LocalInfo.Hash() {
+		m.removeInboundHeld(destinationID, pending)
+		return
+	}
+	admitGen, admitted := m.admitSSU2PeerWithGen(peer, static, m.now(), remoteAddr)
+	if !admitted {
 		m.removeInboundHeld(destinationID, pending)
 		return
 	}
@@ -4995,7 +5127,7 @@ func (m *SSU2Manager) processSessionConfirmedLocked(packet []byte, pending *ssu2
 	session.receiveMu.Unlock()
 	m.mu.Lock()
 	var displaced, superseded *ssu2TransportSession
-	ok := m.inbound[destinationID] == pending
+	ok := m.inbound[destinationID] == pending && m.admissionGen.Load() == admitGen
 	if occupant := m.sessionsByID[destinationID]; ok && occupant != nil {
 		// Only the authenticated owner of a connection ID may reclaim it.
 		ok = occupant.peer == session.peer
@@ -6537,24 +6669,30 @@ func (m *SSU2Manager) localConfirmedPayload(maxPacket int) ([]byte, error) {
 }
 
 func (m *SSU2Manager) admitSSU2Peer(peer foundation.NetworkDatabaseRouterInfo, static []byte, now time.Time, remote net.Addr) bool {
+	_, ok := m.admitSSU2PeerWithGen(peer, static, now, remote)
+	return ok
+}
+
+func (m *SSU2Manager) admitSSU2PeerWithGen(peer foundation.NetworkDatabaseRouterInfo, static []byte, now time.Time, remote net.Addr) (uint64, bool) {
 	if m.peers == nil || !routerInfoMatchesNetwork(peer, m.networkID) {
-		return false
+		return 0, false
 	}
 	if current, ok := m.peers.RouterInfo(peer.Hash()); ok && current.Published > peer.Published {
 		if !routerInfoMatchesNetwork(current, m.networkID) || !hasSSU2Static(current, static) {
-			return false
+			return 0, false
 		}
 	}
 	// Policy denial precedes NetDB admission so a rejected peer's RouterInfo
 	// is never stored by this context.
+	admitGen := m.admissionGen.Load()
 	request := PeerAdmission{Peer: peer.Hash(), RouterInfo: peer, Transport: PeerTransportSSU2, Inbound: true, RemoteAddr: remote}
-	if admitErr := runPeerAdmission(m.currentContext(), m.admitPeer, m.reporter, ingress.BoundarySSU2Packet, request); admitErr != nil {
+	if admitErr := runPeerAdmission(m.currentContext(), m.currentPeerAdmission(), m.reporter, ingress.BoundarySSU2Packet, request); admitErr != nil {
 		if m.logger != nil {
 			m.logger.Warn("transport session denied", "transport", "SSU2", "peer", routerHashDiagnostic(peer.Hash()), "direction", "inbound", "error", admitErr)
 		}
-		return false
+		return admitGen, false
 	}
-	return m.peers.AdmitRouterInfo(peer, uint64(now.UnixMilli())) == nil
+	return admitGen, m.peers.AdmitRouterInfo(peer, uint64(now.UnixMilli())) == nil
 }
 
 // +checklocksread:m.mu

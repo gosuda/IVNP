@@ -14,7 +14,6 @@ import (
 	"errors"
 	"hash"
 	"net/netip"
-	"runtime"
 	"strings"
 	"time"
 
@@ -43,8 +42,10 @@ type ClientConfig struct {
 	// KeyShareMLKEM768 optionally overrides the 1184-byte ML-KEM-768 encapsulation key.
 	KeyShareMLKEM768 []byte
 	ServerRouterHash [32]byte
+	AuthDomain       [32]byte
 	ShortID          [veil.ShortIDSize]byte
 	NetworkID        uint8
+	HasAuthDomain    bool
 	// UseNonZeroSCID emits an 8-byte client SCID instead of Chrome's 0-byte SCID.
 	// Used only when multiple VQUIC routes share one local UDP port to the same remote endpoint.
 	UseNonZeroSCID bool
@@ -52,12 +53,17 @@ type ClientConfig struct {
 	DeterministicChrome bool
 	// DisableHybridPQ suppresses AuthFlagHybridMLKEM768 so the server negotiates X25519 (compatibility testing).
 	DisableHybridPQ bool
+	// PreferChaCha20 forces AuthFlagPreferChaCha20 so responders prefer ChaCha20-Poly1305.
+	PreferChaCha20 bool
 	// RequestObservedAddr sets veil.AuthFlagVQUICNAT so servers include
 	// FrameObservedAddr in their encrypted 1-RTT handshake reply.
 	RequestObservedAddr bool
 	// OfferPeerTestHelper sets veil.AuthFlagVQUICPeerTestHelper advertising that
 	// this client is a transit-enabled non-outbound-only Peer Test helper.
 	OfferPeerTestHelper bool
+	// RequestDatagram sets veil.AuthFlagVQUICDatagram advertising support for
+	// RFC 9221 FrameDatagram (0x30/0x31) unreliable delivery.
+	RequestDatagram bool
 }
 
 // ServerConfig configures the responder side of a VQUIC QUIC v1 handshake.
@@ -71,9 +77,12 @@ type ServerConfig struct {
 	OriginProfile   *veil.OriginProfileCache
 	Clock           func() time.Time
 	LocalRouterHash [32]byte
+	AuthDomain      [32]byte
 	ShortID         [veil.ShortIDSize]byte
 	NetworkID       uint8
+	HasAuthDomain   bool
 	ForceServerPQ   bool
+	PreferChaCha20  bool
 }
 
 type vquicCandidateInitial struct {
@@ -87,24 +96,25 @@ type vquicCandidateInitial struct {
 // both single coalesced [Initial||Handshake] flights and split 2-datagram
 // X25519MLKEM768 server flights across reordering, duplicates, and spoofed UDP packets.
 type ClientHandshakeState struct {
-	eph                 *ecdh.PrivateKey
-	mlkemDK             *mlkem.DecapsulationKey768
-	serverInit          *PacketCipher
-	signClientAuth      veil.ClientAuthSigner
-	localRouterInfo     []byte
-	clientHello         []byte
-	candidateInitials   []vquicCandidateInitial
-	candidateHandshakes [][]byte
-	dcid                [ConnIDLen]byte
-	scid                [ConnIDLen]byte
-	authKey             [32]byte
-	serverStaticPub     [32]byte
-	serverRouterHash    [32]byte
-	negotiatedGroup     uint16
-	networkID           uint8
-	scidLen             uint8
-	offerHybridPQ       bool
-	completed           bool
+	eph                   *ecdh.PrivateKey
+	mlkemDK               *mlkem.DecapsulationKey768
+	serverInit            *PacketCipher
+	signClientAuth        veil.ClientAuthSigner
+	localRouterInfo       []byte
+	clientHello           []byte
+	candidateInitials     []vquicCandidateInitial
+	candidateHandshakes   [][]byte
+	dcid                  [ConnIDLen]byte
+	scid                  [ConnIDLen]byte
+	authKey               [32]byte
+	serverStaticPub       [32]byte
+	serverRouterHash      [32]byte
+	negotiatedGroup       uint16
+	negotiatedCipherSuite uint16
+	networkID             uint8
+	scidLen               uint8
+	offerHybridPQ         bool
+	completed             bool
 }
 
 // NegotiatedGroup returns the TLS 1.3 key_share group negotiated during the handshake.
@@ -113,6 +123,14 @@ func (c *ClientHandshakeState) NegotiatedGroup() uint16 {
 		return 0
 	}
 	return c.negotiatedGroup
+}
+
+// NegotiatedCipherSuite returns the TLS 1.3 cipher suite negotiated during the handshake.
+func (c *ClientHandshakeState) NegotiatedCipherSuite() uint16 {
+	if c == nil {
+		return 0
+	}
+	return c.negotiatedCipherSuite
 }
 
 // LocalSCID returns the client's 8-byte source connection ID (zero array when SCID length is 0).
@@ -156,10 +174,12 @@ type ServerHandshakeState struct {
 	serverStaticPub              [32]byte
 	localRouterHash              [32]byte
 	NegotiatedGroup              uint16
+	NegotiatedCipherSuite        uint16
 	networkID                    uint8
 	ClientSCIDLen                uint8
 	ClientSupportsNATControl     bool
 	ClientSupportsPeerTestHelper bool
+	ClientSupportsDatagram       bool
 }
 
 // Wipe clears sensitive handshake keys.
@@ -368,6 +388,12 @@ func BuildClientInitial(cfg ClientConfig) (*ClientHandshakeState, [][]byte, erro
 	if cfg.OfferPeerTestHelper {
 		authFlags |= veil.AuthFlagVQUICPeerTestHelper
 	}
+	if !veil.HasHardwareAES() || cfg.PreferChaCha20 {
+		authFlags |= veil.AuthFlagPreferChaCha20
+	}
+	if cfg.RequestDatagram {
+		authFlags |= veil.AuthFlagVQUICDatagram
+	}
 
 	claims := veil.AuthClaims{
 		Version:   veil.ProtocolVersion,
@@ -377,7 +403,14 @@ func BuildClientInitial(cfg ClientConfig) (*ClientHandshakeState, [][]byte, erro
 		Timestamp: uint32(now.Unix()),
 		ShortID:   cfg.ShortID,
 	}
-	authToken, authKey, err := veil.SealAuthToken(clientEph, serverStatic, dcid[:], aad, veil.LabelVQUICAuth, claims)
+	authSalt := dcid[:]
+	var mixedSalt [32]byte
+	if cfg.HasAuthDomain {
+		veil.MixPartitionSalt(&mixedSalt, dcid[:], cfg.AuthDomain)
+		defer clear(mixedSalt[:])
+		authSalt = mixedSalt[:]
+	}
+	authToken, authKey, err := veil.SealAuthToken(clientEph, serverStatic, authSalt, aad, veil.LabelVQUICAuth, claims)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -555,7 +588,14 @@ func AcceptClientInitialClientHello(dcid, scid, chMsg []byte, parsedCH veil.Pars
 	copy(aad[len(dcid):], parsedCH.SNI)
 	now := clockNow(cfg.Clock)
 
-	claims, authKey, authErr := veil.OpenAuthToken(serverStatic, parsedCH.KeyShareX25519[:], dcid, aad, veil.LabelVQUICAuth, parsedCH.Random)
+	authSalt := dcid
+	var mixedSalt [32]byte
+	if cfg.HasAuthDomain {
+		veil.MixPartitionSalt(&mixedSalt, dcid, cfg.AuthDomain)
+		defer clear(mixedSalt[:])
+		authSalt = mixedSalt[:]
+	}
+	claims, authKey, authErr := veil.OpenAuthToken(serverStatic, parsedCH.KeyShareX25519[:], authSalt, aad, veil.LabelVQUICAuth, parsedCH.Random)
 	if authErr != nil {
 		return nil, nil, parsedSNI, ErrFallbackProbe
 	}
@@ -578,7 +618,8 @@ func AcceptClientInitialClientHello(dcid, scid, chMsg []byte, parsedCH veil.Pars
 	copy(serverStaticPub[:], serverStatic.PublicKey().Bytes())
 	originProf, hasOrigin := cfg.OriginProfile.Load()
 	keyShareFirst := hasOrigin && originProf.KeyShareFirst
-	return buildServerFlight(dcid, scid, chMsg, parsedCH, claims, policy, cfg.ForceServerPQ, keyShareFirst, authKey, serverInit, cfg.LocalRouterInfo, serverStaticPub, cfg.LocalRouterHash, cfg.NetworkID, now)
+	preferChaCha := !veil.HasHardwareAES() || cfg.PreferChaCha20 || claims.Flags&veil.AuthFlagPreferChaCha20 != 0
+	return buildServerFlight(dcid, scid, chMsg, parsedCH, claims, policy, cfg.ForceServerPQ, preferChaCha, keyShareFirst, authKey, serverInit, cfg.LocalRouterInfo, serverStaticPub, cfg.LocalRouterHash, cfg.NetworkID, now)
 }
 
 func buildBoundServerCertAndVerify(parsedCH veil.ParsedClientHello, authKey [32]byte, transcript hash.Hash, now time.Time) (certMsg, cvMsg []byte, err error) {
@@ -623,6 +664,7 @@ func buildServerFlight(
 	claims veil.AuthClaims,
 	policy veil.SNIServerPolicy,
 	forceServerPQ bool,
+	preferChaCha bool,
 	keyShareFirst bool,
 	authKey [32]byte,
 	serverInit *PacketCipher,
@@ -632,7 +674,7 @@ func buildServerFlight(
 	networkID uint8,
 	now time.Time,
 ) (*ServerHandshakeState, [][]byte, string, error) {
-	cipherSuite := selectVQUICCipherSuite(parsedCH)
+	cipherSuite := selectVQUICCipherSuite(parsedCH, preferChaCha)
 	if cipherSuite == 0 {
 		return nil, nil, parsedCH.SNI, ErrHandshake
 	}
@@ -820,8 +862,10 @@ func buildServerFlight(
 		networkID:                    networkID,
 		localRouterInfo:              append([]byte(nil), localRI...),
 		NegotiatedGroup:              negotiatedGroup,
+		NegotiatedCipherSuite:        cipherSuite,
 		ClientSupportsNATControl:     claims.Flags&veil.AuthFlagVQUICNAT != 0,
 		ClientSupportsPeerTestHelper: claims.Flags&veil.AuthFlagVQUICNAT != 0 && claims.Flags&veil.AuthFlagVQUICPeerTestHelper != 0,
+		ClientSupportsDatagram:       claims.Flags&veil.AuthFlagVQUICDatagram != 0,
 	}
 	return state, flight, parsedCH.SNI, nil
 }
@@ -1219,6 +1263,7 @@ func (c *ClientHandshakeState) tryCompletePair(cand vquicCandidateInitial, hsDat
 	c.mlkemDK = nil
 	c.signClientAuth = nil
 	c.negotiatedGroup = cand.parsedSH.KeyShareGroup
+	c.negotiatedCipherSuite = cand.parsedSH.CipherSuite
 	c.completed = true
 	for i := range c.candidateInitials {
 		clear(c.candidateInitials[i].shMsg)
@@ -1296,7 +1341,8 @@ func (s *ServerHandshakeState) ProcessClientFinishedWithRemote(datagram []byte, 
 	}
 	unexpectedFrames := frames.HasPing || frames.HasACK || frames.HasObservedAddr ||
 		frames.HasPeerTest || frames.HasClose ||
-		len(frames.I2NPSingles) > 0 || len(frames.I2NPChunks) > 0
+		frames.HasPathChallenge || frames.HasPathResponse ||
+		len(frames.I2NPSingles) > 0 || len(frames.I2NPChunks) > 0 || len(frames.Datagrams) > 0
 	if unexpectedFrames || len(frames.RouterInfos) != 1 ||
 		len(frames.RouterInfos[0]) == 0 || len(frames.RouterInfos[0]) > maxHandshakeRouterInfoBytes ||
 		len(frames.ClientAuthSig) == 0 {
@@ -1326,12 +1372,15 @@ func (s *ServerHandshakeState) ProcessClientFinishedWithRemote(datagram []byte, 
 
 	replyPayload := AppendACKSingle(nil, pn, 0)
 	replyPayload = AppendRouterInfoFrame(replyPayload, s.localRouterInfo)
-	if s.ClientSupportsNATControl && ValidObservedAddr(observedRemote) {
+	if (s.ClientSupportsNATControl || s.ClientSupportsDatagram) && ValidObservedAddr(observedRemote) {
 		obsLen := ObservedAddrFrameLen(observedRemote)
 		if obsLen > 0 && len(replyPayload)+obsLen <= maxClientFinishedDatagramBytes-32 {
 			var obsFlags uint8
-			if peerTestHelper {
+			if peerTestHelper && s.ClientSupportsNATControl {
 				obsFlags |= ObservedAddrFlagPeerTestHelper
+			}
+			if s.ClientSupportsDatagram {
+				obsFlags |= ObservedAddrFlagDatagram
 			}
 			replyPayload = AppendObservedAddrFrame(replyPayload, observedRemote, obsFlags)
 		}
@@ -1343,18 +1392,8 @@ func (s *ServerHandshakeState) ProcessClientFinishedWithRemote(datagram []byte, 
 	return replyPkt, clientRI, nil
 }
 
-func selectVQUICCipherSuite(ch veil.ParsedClientHello) uint16 {
-	preferAES := runtime.GOARCH == "amd64" || runtime.GOARCH == "arm64"
-	if preferAES && ch.SupportsAES128GCM {
-		return veil.CipherSuiteAES128GCM
-	}
-	if ch.SupportsChaCha20 {
-		return veil.CipherSuiteChaCha20Poly1305
-	}
-	if ch.SupportsAES128GCM {
-		return veil.CipherSuiteAES128GCM
-	}
-	return 0
+func selectVQUICCipherSuite(ch veil.ParsedClientHello, preferChaCha bool) uint16 {
+	return veil.SelectCipherSuite(ch, preferChaCha)
 }
 
 func verifyQUICServerHandshakeFlight(stream []byte, serverHS [32]byte, authKey [32]byte, transcript hash.Hash) error {

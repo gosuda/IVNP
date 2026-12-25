@@ -80,6 +80,14 @@ type Sender interface {
 	Send(context.Context, foundation.Hash, foundation.I2NPMessage) error
 }
 
+// UnreliableSender is an optional transport sender extension for best-effort
+// zero-hop delivery (for example RFC 9221 VQUIC FrameDatagram). Implementations
+// fall back to reliable delivery when the active transport or peer does not
+// support unreliable frames.
+type UnreliableSender interface {
+	SendUnreliable(context.Context, foundation.Hash, foundation.I2NPMessage) error
+}
+
 // Forward identifies the next hop in a transit tunnel.
 type Forward struct {
 	Peer     foundation.Hash
@@ -1881,7 +1889,16 @@ func (r *Runtime) deliver(ctx context.Context, sender Sender, local func(foundat
 			}
 			return errTransitDeferred
 		}
-		sendErr := sender.Send(ctx, block.Gateway, message)
+		var sendErr error
+		if block.Unreliable && !transitFallback {
+			if unreliable, ok := sender.(UnreliableSender); ok {
+				sendErr = unreliable.SendUnreliable(ctx, block.Gateway, message)
+			} else {
+				sendErr = sender.Send(ctx, block.Gateway, message)
+			}
+		} else {
+			sendErr = sender.Send(ctx, block.Gateway, message)
+		}
 		if sendErr != nil && transitFallback && r.onTransitSessionMissing != nil && r.onTransitSessionMissing(block.Gateway, message, sendErr) {
 			return errTransitDeferred
 		}
@@ -1936,7 +1953,7 @@ func (r *Runtime) deliver(ctx context.Context, sender Sender, local func(foundat
 			}
 			return errTransitDropped
 		}
-		return r.sendMessage(ctx, sender, block.Gateway, foundation.I2NPTunnelGateway, payload, transitFallback)
+		return r.sendMessageWithMode(ctx, sender, block.Gateway, foundation.I2NPTunnelGateway, payload, transitFallback, block.Unreliable && !transitFallback)
 	default:
 		return ErrGatewayBlock
 	}
@@ -1955,6 +1972,10 @@ func (r *Runtime) sendTunnelData(ctx context.Context, sender Sender, peer founda
 }
 
 func (r *Runtime) sendMessage(ctx context.Context, sender Sender, peer foundation.Hash, kind foundation.I2NPMessageType, payload []byte, transitFallback bool) error {
+	return r.sendMessageWithMode(ctx, sender, peer, kind, payload, transitFallback, false)
+}
+
+func (r *Runtime) sendMessageWithMode(ctx context.Context, sender Sender, peer foundation.Hash, kind foundation.I2NPMessageType, payload []byte, transitFallback, unreliable bool) error {
 	if sender == nil {
 		return ErrTunnelSender
 	}
@@ -1963,7 +1984,16 @@ func (r *Runtime) sendMessage(ctx context.Context, sender Sender, peer foundatio
 		ID:         r.messageID(),
 		Expiration: r.now() + uint64(defaultTunnelTTL/time.Millisecond),
 	}, Payload: payload}
-	sendErr := sender.Send(ctx, peer, msg)
+	var sendErr error
+	if unreliable {
+		if us, ok := sender.(UnreliableSender); ok {
+			sendErr = us.SendUnreliable(ctx, peer, msg)
+		} else {
+			sendErr = sender.Send(ctx, peer, msg)
+		}
+	} else {
+		sendErr = sender.Send(ctx, peer, msg)
+	}
 	if sendErr != nil && transitFallback && r.onTransitSessionMissing != nil && r.onTransitSessionMissing(peer, msg, sendErr) {
 		return errTransitDeferred
 	}

@@ -517,10 +517,12 @@ func (r *Router) wipeRouteCredentials() {
 	if r.cfg.VTLSRoute != nil {
 		clear(r.cfg.VTLSRoute.StaticPrivate)
 		clear(r.cfg.VTLSRoute.ShortID[:])
+		clear(r.cfg.VTLSRoute.AuthDomain[:])
 	}
 	if r.cfg.VQUICRoute != nil {
 		clear(r.cfg.VQUICRoute.StaticPrivate)
 		clear(r.cfg.VQUICRoute.ShortID[:])
+		clear(r.cfg.VQUICRoute.AuthDomain[:])
 	}
 }
 
@@ -1130,6 +1132,7 @@ func (r *Router) Close() error {
 	}
 	r.startMu.Lock()
 	r.stop(nil, false)
+	r.wipeRouteCredentials()
 	r.startMu.Unlock()
 	return r.Wait()
 }

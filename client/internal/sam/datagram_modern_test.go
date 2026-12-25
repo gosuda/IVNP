@@ -273,7 +273,7 @@ func assertDatagram2Rejects(t *testing.T, invalidFrame func(*foundation.LocalDes
 
 func TestRawSendRejectsModernDatagramProtocols(t *testing.T) {
 	server := &Server{}
-	for _, protocol := range []string{"19", "20"} {
+	for _, protocol := range []string{"19", "20", "240", "241"} {
 		config := sessionTransportConfig{}
 		if err := server.configurePacketTransport(nil, &config, styleRaw, map[string]string{"PROTOCOL": protocol}, false); err == nil {
 			t.Fatalf("RAW accepted PROTOCOL=%s", protocol)

@@ -958,6 +958,25 @@ func (s *StreamingTunnelSender) PoolReadyCounts() (inbound, outbound int) {
 	return s.pool.ReadyCounts(s.now())
 }
 
+// EvictGateway retires every prepared route whose gateway matches gateway and
+// clears the route fast cache so subsequent sends cannot reuse routes through a
+// revoked peer.
+func (s *StreamingTunnelSender) EvictGateway(gateway foundation.Hash) {
+	if s == nil || gateway == (foundation.Hash{}) {
+		return
+	}
+	s.lifecycleMu.RLock()
+	defer s.lifecycleMu.RUnlock()
+	if s.released {
+		return
+	}
+	s.clearRouteFastCache()
+	if s.execution == nil {
+		return
+	}
+	s.execution.EvictGateway(gateway)
+}
+
 // ResetPreparedRoutes invalidates all cached prepared routes so subsequent
 // dials re-establish transport sessions after an OS network-change session reset.
 func (s *StreamingTunnelSender) ResetPreparedRoutes() {
@@ -1192,26 +1211,39 @@ func (s *StreamingTunnelSender) SendTunnel(ctx context.Context, delivery datapla
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	shouldNotifyPunch, err := s.sendTunnelLocked(ctx, delivery)
+	if err == nil && shouldNotifyPunch {
+		// Invoke outside lifecycleMu.RLock() to keep lock ordering acyclic.
+		s.onRelayedEstablished(delivery.To)
+	}
+	return err
+}
+
+func (s *StreamingTunnelSender) sendTunnelLocked(ctx context.Context, delivery dataplane.StreamingTunnelDelivery) (bool, error) {
 	s.lifecycleMu.RLock()
 	defer s.lifecycleMu.RUnlock()
 	if s.released {
-		return dataplane.RouterErrDataPlaneConfig
+		return false, dataplane.RouterErrDataPlaneConfig
 	}
 	if delivery.From != s.owner {
-		return dataplane.RouterErrGarlicDestination
+		return false, dataplane.RouterErrGarlicDestination
 	}
 	sendCtx, cancelSend := s.prepareContext(ctx)
 	defer cancelSend()
 	for {
 		if err := sendCtx.Err(); err != nil {
-			return err
+			return false, err
 		}
 		if err := s.waitForRatchetReply(sendCtx, delivery.To); err != nil {
-			return err
+			return false, err
 		}
 		receipt, err := s.execution.SendTunnelWithReceipt(sendCtx, delivery)
 		if err == nil {
-			return nil
+			shouldNotifyPunch := !receipt.Direct &&
+				delivery.Protocol == dataplane.DatagramProtocolSession &&
+				s.pathPolicy.Mode == destination.PathDirectFirst &&
+				s.onRelayedEstablished != nil
+			return shouldNotifyPunch, nil
 		}
 		if !errors.Is(err, dataplane.RouterErrPreparedRouteMissing) {
 			if s.logger != nil {
@@ -1219,10 +1251,10 @@ func (s *StreamingTunnelSender) SendTunnel(ctx context.Context, delivery datapla
 			}
 			// The payload was admitted to the failed installation; replaying
 			// it on a re-acquired route would duplicate the delivery.
-			return s.retireFailedRoute(receipt, err)
+			return false, s.retireFailedRoute(receipt, err)
 		}
 		if s.preparationCtx != nil && s.preparationCtx.Err() != nil && ctx.Err() == nil {
-			return dataplane.RouterErrDataPlaneConfig
+			return false, dataplane.RouterErrDataPlaneConfig
 		}
 		// A missing or superseded route has not transmitted this payload.
 		// Publication renewal may replace it while preparation is in flight.
@@ -1230,7 +1262,7 @@ func (s *StreamingTunnelSender) SendTunnel(ctx context.Context, delivery datapla
 			if s.logger != nil {
 				s.logger.Debug("streaming route preparation failed", "target", foundation.EncodeI2PBase64(delivery.To[:]), "error", err)
 			}
-			return err
+			return false, err
 		}
 	}
 }
