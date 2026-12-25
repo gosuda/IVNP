@@ -600,6 +600,7 @@ var (
 	RouterVTLSPeerCapable                       = router.VTLSPeerCapable
 	RouterVTLSPeerCapableWithPolicy             = router.VTLSPeerCapableWithPolicy
 	VeilAutoPinServerPolicy                     = veil.AutoPinServerPolicy
+	VeilAutoPinServerPolicyHighVolumeH2         = veil.AutoPinServerPolicyHighVolumeH2
 	VeilDefaultFallbackPolicy                   = veil.DefaultFallbackPolicy
 	VeilDefaultSNIDatabase                      = veil.DefaultSNIDatabase
 	VeilDefaultUDPFallbackPolicy                = veil.DefaultUDPFallbackPolicy

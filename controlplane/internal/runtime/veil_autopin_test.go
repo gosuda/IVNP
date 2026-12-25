@@ -141,6 +141,72 @@ func TestResolveNodeVeilSNIPoliciesMatrix(t *testing.T) {
 			t.Fatalf("expected asymmetric camouflage warning, got %q", logs.String())
 		}
 	})
+
+	t.Run("isolated_veil_only_partition_uses_high_volume_h2_policy", func(t *testing.T) {
+		var partKey [32]byte
+		partKey[0] = 0x5a
+		partKey[31] = 0xa5
+
+		var cfg state.ConfigurationOperating
+		cfg.Network.PartitionKey = partKey
+		cfg.VTLS.Enabled = true
+		cfg.VQUIC.Enabled = true
+		vtlsPol, vquicPol, _, _ := resolveNodeVeilSNIPolicies(cfg, nodeSeed, false, emptySlots, emptySlots, nil)
+		want := dataplane.VeilAutoPinServerPolicyHighVolumeH2(nodeSeed, dataplane.VeilTransportVQUIC, 0)
+		if vtlsPol.Slots != want.Slots || vquicPol.Slots != want.Slots || vtlsPol.FallbackAddr != want.FallbackAddr || vquicPol.FallbackAddr != want.FallbackAddr {
+			t.Fatalf("isolated Veil-only PartitionKey dual-stack policy = (%+v, %+v), want %+v", vtlsPol, vquicPol, want)
+		}
+
+		// Single-transport VTLS-only isolated Veil partition also uses HighVolumeH2.
+		var vtlsOnly state.ConfigurationOperating
+		vtlsOnly.Network.PartitionKey = partKey
+		vtlsOnly.VTLS.Enabled = true
+		singleVTLS, _, _, _ := resolveNodeVeilSNIPolicies(vtlsOnly, nodeSeed, false, emptySlots, emptySlots, nil)
+		wantVTLS := dataplane.VeilAutoPinServerPolicyHighVolumeH2(nodeSeed, dataplane.VeilTransportVTLS, 0)
+		if singleVTLS.Slots != wantVTLS.Slots || singleVTLS.FallbackAddr != wantVTLS.FallbackAddr {
+			t.Fatalf("isolated VTLS-only PartitionKey policy = %+v, want %+v", singleVTLS, wantVTLS)
+		}
+
+		// Disjoint DeniedProviders on an isolated Veil-only dual-stack partition shares
+		// one HighVolumeH2 cohort across the union of denied providers.
+		var sharedDenied state.ConfigurationOperating
+		sharedDenied.Network.PartitionKey = partKey
+		sharedDenied.VTLS.Enabled = true
+		sharedDenied.VQUIC.Enabled = true
+		sharedDenied.VTLS.DeniedProviders = uint16(dataplane.VeilSNIProviderGoogle)
+		sharedDenied.VQUIC.DeniedProviders = uint16(dataplane.VeilSNIProviderCloudflare)
+		sdVTLS, sdVQUIC, _, _ := resolveNodeVeilSNIPolicies(sharedDenied, nodeSeed, false, emptySlots, emptySlots, nil)
+		wantSharedDenied := dataplane.VeilAutoPinServerPolicyHighVolumeH2(nodeSeed, dataplane.VeilTransportVQUIC, dataplane.VeilSNIProviderGoogle|dataplane.VeilSNIProviderCloudflare)
+		if sdVTLS.Slots != wantSharedDenied.Slots || sdVQUIC.Slots != wantSharedDenied.Slots {
+			t.Fatalf("isolated merged-denied HighVolumeH2 mismatch: got (%+v,%+v) want %+v", sdVTLS, sdVQUIC, wantSharedDenied)
+		}
+
+		// Asymmetric TCP-only explicit class on VTLS + auto-pin on VQUIC uses HighVolumeH2 for VQUIC.
+		var asym state.ConfigurationOperating
+		asym.Network.PartitionKey = partKey
+		asym.VTLS.Enabled = true
+		asym.VQUIC.Enabled = true
+		asym.VTLS.SNIClasses = uint16(dataplane.VeilSNIClassUpdateApple)
+		_, asymVQUIC, _, _ := resolveNodeVeilSNIPolicies(asym, nodeSeed, false, emptySlots, emptySlots, nil)
+		wantAsymVQUIC := dataplane.VeilAutoPinServerPolicyHighVolumeH2(nodeSeed, dataplane.VeilTransportVQUIC, 0)
+		if asymVQUIC.Slots != wantAsymVQUIC.Slots {
+			t.Fatalf("isolated asymmetric VQUIC HighVolumeH2 mismatch: got %+v want %+v", asymVQUIC, wantAsymVQUIC)
+		}
+
+		// Mixed NTCP2/SSU2 partition keeps standard AutoPinServerPolicy unchanged.
+		cfg.NTCP2.Enabled = true
+		mixedVTLS, mixedVQUIC, _, _ := resolveNodeVeilSNIPolicies(cfg, nodeSeed, false, emptySlots, emptySlots, nil)
+		wantStd := dataplane.VeilAutoPinServerPolicy(nodeSeed, dataplane.VeilTransportVQUIC, 0)
+		if mixedVTLS.Slots != wantStd.Slots || mixedVQUIC.Slots != wantStd.Slots {
+			t.Fatalf("mixed NTCP2+Veil PartitionKey unexpectedly switched to HighVolumeH2: got (%+v,%+v) want %+v", mixedVTLS, mixedVQUIC, wantStd)
+		}
+		cfg.NTCP2.Enabled = false
+		cfg.SSU2.Enabled = true
+		mixedSSU2VTLS, mixedSSU2VQUIC, _, _ := resolveNodeVeilSNIPolicies(cfg, nodeSeed, false, emptySlots, emptySlots, nil)
+		if mixedSSU2VTLS.Slots != wantStd.Slots || mixedSSU2VQUIC.Slots != wantStd.Slots {
+			t.Fatalf("mixed SSU2+Veil PartitionKey unexpectedly switched to HighVolumeH2: got (%+v,%+v) want %+v", mixedSSU2VTLS, mixedSSU2VQUIC, wantStd)
+		}
+	})
 }
 
 func TestVeilNonStandardPortWarnerLogsOncePerTransport(t *testing.T) {

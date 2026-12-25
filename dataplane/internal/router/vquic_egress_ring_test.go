@@ -193,14 +193,14 @@ func TestVQUICDirectSealLeaseHandoffAndCoalescing(t *testing.T) {
 	sess.mu.Lock()
 	sess.pendingFrames = []vquicPendingFrame{f1, f2}
 	sess.pendingBytes = f1.n + f2.n
-	lease1, n1, direct1 := sess.popSingleFrameForDirectSealLocked(false, true)
+	lease1, n1, direct1 := sess.popSingleFrameForDirectSealLocked(false, true, vquicTargetPayload)
 	sess.mu.Unlock()
 	if !direct1 || lease1 != f1.lease || n1 != 1291 {
 		t.Fatalf("direct bulk handoff = (%p, %d, %v), want (%p, 1291, true)", lease1, n1, direct1, f1.lease)
 	}
 	lease1.ReleaseSensitive()
 	sess.mu.Lock()
-	lease2, n2, direct2 := sess.popSingleFrameForDirectSealLocked(false, true)
+	lease2, n2, direct2 := sess.popSingleFrameForDirectSealLocked(false, true, vquicTargetPayload)
 	sess.mu.Unlock()
 	if !direct2 || lease2 != f2.lease || n2 != 1291 {
 		t.Fatalf("second direct bulk handoff = (%p, %d, %v), want (%p, 1291, true)", lease2, n2, direct2, f2.lease)
@@ -213,7 +213,7 @@ func TestVQUICDirectSealLeaseHandoffAndCoalescing(t *testing.T) {
 	sess.mu.Lock()
 	sess.priorityFrames = []vquicPendingFrame{p1, p2}
 	sess.priorityBytes = p1.n + p2.n
-	_, _, directCoalesce := sess.popSingleFrameForDirectSealLocked(true, true)
+	_, _, directCoalesce := sess.popSingleFrameForDirectSealLocked(true, true, vquicTargetPayload)
 	sess.mu.Unlock()
 	if directCoalesce {
 		t.Fatal("singleton + fitting non-singleton frame skipped coalescing")
@@ -229,7 +229,7 @@ func TestVQUICDirectSealLeaseHandoffAndCoalescing(t *testing.T) {
 	sess.priorityFrames = []vquicPendingFrame{p3, p4}
 	sess.priorityHead = 0
 	sess.priorityBytes = p3.n + p4.n
-	lease3, n3, directSingleton := sess.popSingleFrameForDirectSealLocked(true, true)
+	lease3, n3, directSingleton := sess.popSingleFrameForDirectSealLocked(true, true, vquicTargetPayload)
 	sess.mu.Unlock()
 	if !directSingleton || lease3 != p3.lease || n3 != 120 {
 		t.Fatalf("back-to-back singleton handoff = (%p, %d, %v), want (%p, 120, true)", lease3, n3, directSingleton, p3.lease)

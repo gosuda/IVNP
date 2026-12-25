@@ -536,7 +536,7 @@ func TestVQUICPeerTestSecurityAntiSpoofingConcurrencyAndRateLimits(t *testing.T)
 			{lease: leaseB, n: len(frameB), singleton: true},
 		}
 		head, total, packed, hasSingleton := 0, len(frameA)+len(frameB), 0, false
-		pkt1Plain := packVQUICFrameQueue(nil, frames, &head, &total, &packed, &hasSingleton)
+		pkt1Plain := packVQUICFrameQueue(nil, frames, &head, &total, &packed, &hasSingleton, vquicTargetPayload)
 		if packed != 1 || head != 1 {
 			t.Fatalf("first singleton pack packed=%d head=%d, want (1, 1)", packed, head)
 		}
@@ -545,7 +545,7 @@ func TestVQUICPeerTestSecurityAntiSpoofingConcurrencyAndRateLimits(t *testing.T)
 			t.Fatalf("ParseFramesInto first singleton packet: %v", err)
 		}
 		packed, hasSingleton = 0, false
-		pkt2Plain := packVQUICFrameQueue(nil, frames, &head, &total, &packed, &hasSingleton)
+		pkt2Plain := packVQUICFrameQueue(nil, frames, &head, &total, &packed, &hasSingleton, vquicTargetPayload)
 		if packed != 1 || head != 2 {
 			t.Fatalf("second singleton pack packed=%d head=%d, want (1, 2)", packed, head)
 		}

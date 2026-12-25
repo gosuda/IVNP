@@ -38,6 +38,7 @@ const (
 	AuthFlagVQUICPeerTestHelper uint8 = 1 << 3
 	AuthFlagPreferChaCha20      uint8 = 1 << 4
 	AuthFlagVQUICDatagram       uint8 = 1 << 5
+	AuthFlagRouterInfoCache     uint8 = 1 << 6
 )
 
 const (

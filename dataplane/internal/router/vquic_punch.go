@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"errors"
 	"net"
 	"net/netip"
@@ -453,6 +454,7 @@ func (m *VQUICManager) openPunchedOutbound(ctx context.Context, req VQUICPunchDi
 	m.mu.RLock()
 	dialResetGen := m.natResetGen
 	m.mu.RUnlock()
+	expectedResetGen := m.resetGen.Load()
 
 	now := bindings.Clock.Now()
 	remoteAddr := normalizeVQUICRemote(req.RemoteAddr)
@@ -464,10 +466,13 @@ func (m *VQUICManager) openPunchedOutbound(ctx context.Context, req VQUICPunchDi
 			return admitErr
 		}
 	}
-	localRI, _, clientSigner, err := snapshotLocalVeilInfo(bindings.LocalInfo, m.signControl, m.networkID, ErrVQUICManagerConfig)
+	localInfo, localRI, _, clientSigner, err := snapshotLocalVeilInfo(bindings.LocalInfo, m.signControl, m.networkID, ErrVQUICManagerConfig)
 	if err != nil {
 		return err
 	}
+	localRISHA256 := sha256.Sum256(localRI)
+	localIDDigest := localRIIdentityDigest(localInfo)
+	localRIPubUnix := int64(localInfo.Published / 1000)
 	picked, _ := m.sniPicker.Pick(veil.SNIPickRequest{
 		Peer:          req.Peer,
 		Transport:     veil.TransportVQUIC,
@@ -498,6 +503,7 @@ func (m *VQUICManager) openPunchedOutbound(ctx context.Context, req VQUICPunchDi
 		OfferPeerTestHelper: !m.outboundOnly && !m.disablePeerTestHelper,
 		RequestDatagram:     m.networkID != vquicPublicNetworkID,
 		PadSmallPackets:     m.padSmallPackets,
+		SupportRICache:      true,
 	})
 	if err != nil {
 		if claimedZeroCIDRemote {
@@ -509,6 +515,7 @@ func (m *VQUICManager) openPunchedOutbound(ctx context.Context, req VQUICPunchDi
 
 	localSCID := clientHS.LocalSCID()
 	zeroSCID := clientHS.LocalSCIDLen() == 0
+	zeroKey := vquicZeroCIDKey{remote: remoteAddr}
 	tracker := &vquicOutboundHandshake{
 		scid:           localSCID,
 		remote:         remoteAddr,
@@ -518,8 +525,8 @@ func (m *VQUICManager) openPunchedOutbound(ctx context.Context, req VQUICPunchDi
 	}
 	m.mu.Lock()
 	if zeroSCID {
-		m.outboundByRemote[remoteAddr] = tracker
-		delete(m.zeroCIDReserved, remoteAddr)
+		m.outboundByRemote[zeroKey] = tracker
+		delete(m.zeroCIDReserved, zeroKey)
 	} else {
 		m.outboundBySCID[localSCID] = tracker
 	}
@@ -586,10 +593,15 @@ func (m *VQUICManager) openPunchedOutbound(ctx context.Context, req VQUICPunchDi
 	sess.peerSupportsNATControl = !m.outboundOnly && reply.hasObserved
 	sess.peerSupportsPeerTestHelper = !m.outboundOnly && reply.hasObserved && reply.observedFlags&dataplanevquic.ObservedAddrFlagPeerTestHelper != 0
 	sess.datagramCapable = m.networkID != vquicPublicNetworkID && reply.hasObserved && reply.observedFlags&dataplanevquic.ObservedAddrFlagDatagram != 0
+	sess.sentClientRISHA256 = localRISHA256
+	sess.sentClientRIIdentityDigest = localIDDigest
+	sess.sentClientRIPublishedUnix = localRIPubUnix
+	sess.serverStaticPub = remoteInfo.static
 	sess.configureZeroCID(zeroSCID, false, remoteAddr)
 	sess.seedHandshakeRTT(hsRTT)
 	keepCiphers = true
-	if !m.installOutboundSession(ctx, sess, tracker, zeroSCID, localSCID, remoteAddr, reply.earlyPackets, admitGen) {
+	okInstall, replaced := m.installOutboundSession(ctx, sess, tracker, zeroSCID, localSCID, remoteAddr, reply.earlyPackets, admitGen, expectedResetGen)
+	if !okInstall {
 		sess.close()
 		if err := ctx.Err(); err != nil {
 			return err
@@ -604,7 +616,9 @@ func (m *VQUICManager) openPunchedOutbound(ctx context.Context, req VQUICPunchDi
 		m.recordObservedAddr(remoteAddr, reply.observedAddr, sessNow, dialResetGen)
 	}
 	m.recordPeerTestOutboundCompleted(req.Peer, sess.peerSupportsPeerTestHelper)
-	m.notifySessionEstablished(req.Peer, false)
+	if !replaced {
+		m.notifySessionEstablished(req.Peer, false)
+	}
 	if m.logger != nil {
 		m.logger.Info("authenticated punched vquic session established", "transport", "VQUIC", "peer", routerHashDiagnostic(req.Peer), "remote", remoteAddr.String(), "sni", picked.Host, "group", veil.KeyShareGroupName(negotiatedGroup))
 	}

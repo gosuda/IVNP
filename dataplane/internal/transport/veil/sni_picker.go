@@ -279,6 +279,19 @@ func (p *SNIPicker) affinityHost(entry affinityEntry) string {
 	return entry.customHost
 }
 
+// ExpireAffinity removes any sticky SNI binding for (peer, transport) without
+// penalizing the host with a failure cooldown so the next demand dial after an
+// idle session close selects a fresh cohort member cleanly.
+func (p *SNIPicker) ExpireAffinity(peer [32]byte, transport TransportKind) {
+	if p == nil {
+		return
+	}
+	key := affinityKey{peer: peer, transport: transport}
+	p.mu.Lock()
+	delete(p.affinity, key)
+	p.mu.Unlock()
+}
+
 // ReportFailure places host on cooldown and evicts any sticky affinity binding
 // for (peer, transport) so the next dial rotates cleanly.
 func (p *SNIPicker) ReportFailure(peer [32]byte, transport TransportKind, host string, now time.Time) {

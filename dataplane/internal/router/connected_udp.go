@@ -20,10 +20,22 @@ const (
 	defaultConnectedUDPMaxPeers    = 16
 	defaultConnectedUDPIdleTimeout = 10 * time.Minute
 	defaultConnectedUDPIngressCap  = 256
+	maxConnectedUDPRotationPeers   = 4
 	connectedUDPReadBufferBytes    = 4096
 	connectedUDPSocketBufferBytes  = 1 << 20
 	connectedUDPTruncatedFlag      = 0x20
 )
+
+// connectedUDPGenSocket extends UDPSocket for outbound-only connected UDP pools
+// that support per-peer socket epochs during zero-loss VQUIC session rotation.
+type connectedUDPGenSocket interface {
+	AcquirePeerGen(remote netip.AddrPort) (uint64, error)
+	OpenRotationPeer(remote netip.AddrPort) (uint64, error)
+	RetirePeerGen(remote netip.AddrPort, gen uint64)
+	ReadBatchGen(b *dataplanessu2.Batch, gens []uint64) (int, error)
+	WriteBatchPrefixGen(b *dataplanessu2.Batch, gens []uint64, count int) (int, error)
+	WriteToUDPAddrPortGen(b []byte, addr netip.AddrPort, gen uint64) (int, error)
+}
 
 var (
 	// ErrConnectedUDPPeerLimit reports that ConnectedUDPSocket reached its
@@ -46,6 +58,7 @@ type ConnectedUDPSocketConfig struct {
 
 type connectedUDPPeer struct {
 	remote      netip.AddrPort
+	gen         uint64
 	conn        net.Conn
 	batchWriter *dataplanessu2.ConnectedBatchWriter
 	lastUsed    atomic.Int64
@@ -58,9 +71,15 @@ func (p *connectedUDPPeer) close() {
 	})
 }
 
+type connectedUDPPeerSlots struct {
+	active   *connectedUDPPeer
+	rotation *connectedUDPPeer
+}
+
 type connectedUDPPacket struct {
 	lease     *pool.Lease
 	remote    netip.AddrPort
+	gen       uint64
 	n         int
 	truncated bool
 }
@@ -74,18 +93,21 @@ type ConnectedUDPSocket struct {
 	dialUDP      func(netip.AddrPort) (net.Conn, error)
 	dialCancel   context.CancelFunc
 	now          func() time.Time
-	peersSnap    atomic.Pointer[map[netip.AddrPort]*connectedUDPPeer]
+	peersSnap    atomic.Pointer[map[netip.AddrPort]connectedUDPPeerSlots]
 	readTimer    atomic.Pointer[time.Timer]
 	ingress      chan connectedUDPPacket
 	deadlineWake chan struct{}
 	done         chan struct{}
 
 	// +checklocks:mu
-	peers map[netip.AddrPort]*connectedUDPPeer
+	peers map[netip.AddrPort]connectedUDPPeerSlots
+	// +checklocks:mu
+	rotationCount int
 
 	maxPeers         int
 	idleTimeout      time.Duration
 	readDeadlineNano atomic.Int64
+	nextGen          atomic.Uint64
 	mu               sync.Mutex
 	closeOnce        sync.Once
 	wg               sync.WaitGroup
@@ -98,6 +120,7 @@ type ConnectedUDPSocket struct {
 var (
 	_ UDPSocket             = (*ConnectedUDPSocket)(nil)
 	_ ssu2BatchCapabilities = (*ConnectedUDPSocket)(nil)
+	_ connectedUDPGenSocket = (*ConnectedUDPSocket)(nil)
 )
 
 // NewConnectedUDPSocket creates an outbound-only connected-UDP socket pool
@@ -137,13 +160,13 @@ func NewConnectedUDPSocket(config ConnectedUDPSocketConfig) (*ConnectedUDPSocket
 		dialUDP:      dialFn,
 		dialCancel:   dialCancel,
 		now:          nowFn,
-		peers:        make(map[netip.AddrPort]*connectedUDPPeer, min(maxPeers, 32)),
+		peers:        make(map[netip.AddrPort]connectedUDPPeerSlots, min(maxPeers, 32)),
 		ingress:      make(chan connectedUDPPacket, ingressCap),
 		deadlineWake: make(chan struct{}, 1),
 		done:         make(chan struct{}),
 		nativeDialer: nativeDialer,
 	}
-	empty := make(map[netip.AddrPort]*connectedUDPPeer)
+	empty := make(map[netip.AddrPort]connectedUDPPeerSlots)
 	s.peersSnap.Store(&empty)
 	return s, nil
 }
@@ -173,34 +196,222 @@ func (s *ConnectedUDPSocket) LocalAddr() net.Addr {
 // PeerCount returns the number of currently open per-peer connected sockets.
 func (s *ConnectedUDPSocket) PeerCount() int {
 	if snap := s.peersSnap.Load(); snap != nil {
-		return len(*snap)
+		count := 0
+		for _, slot := range *snap {
+			if slot.active != nil {
+				count++
+			}
+			if slot.rotation != nil {
+				count++
+			}
+		}
+		return count
 	}
 	return 0
 }
 
-// DropPeer closes and removes the connected socket for remote if present.
+// AcquirePeerGen ensures an active connected socket exists for remote and
+// returns its monotonic socket generation (>= 1).
+func (s *ConnectedUDPSocket) AcquirePeerGen(remote netip.AddrPort) (uint64, error) {
+	if !remote.IsValid() || remote.Port() == 0 {
+		return 0, errConnectedUDPAddress
+	}
+	canonical := netip.AddrPortFrom(remote.Addr().Unmap(), remote.Port())
+	peer, err := s.ensurePeer(canonical)
+	if err != nil {
+		return 0, err
+	}
+	return peer.gen, nil
+}
+
+// OpenRotationPeer opens a second connected UDP socket (fresh ephemeral local
+// port) attached to remote for make-before-break VQUIC rotation without
+// disturbing the existing active slot. Capped at 2 slots per remote and
+// maxConnectedUDPRotationPeers globally.
+func (s *ConnectedUDPSocket) OpenRotationPeer(remote netip.AddrPort) (uint64, error) {
+	if s.closedFlag.Load() {
+		return 0, net.ErrClosed
+	}
+	if !remote.IsValid() || remote.Port() == 0 {
+		return 0, errConnectedUDPAddress
+	}
+	canonical := netip.AddrPortFrom(remote.Addr().Unmap(), remote.Port())
+	now := s.now()
+
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return 0, net.ErrClosed
+	}
+	expired := s.collectIdleLocked(now)
+	if len(expired) > 0 {
+		s.publishPeersLocked()
+	}
+	slot := s.peers[canonical]
+	if slot.active != nil && (slot.rotation != nil || s.rotationCount >= maxConnectedUDPRotationPeers) {
+		s.mu.Unlock()
+		for _, stale := range expired {
+			stale.close()
+		}
+		return 0, ErrConnectedUDPPeerLimit
+	}
+	if slot.active == nil && len(s.peers) >= s.maxPeers {
+		s.mu.Unlock()
+		for _, stale := range expired {
+			stale.close()
+		}
+		return 0, ErrConnectedUDPPeerLimit
+	}
+	s.mu.Unlock()
+	for _, stale := range expired {
+		stale.close()
+	}
+
+	conn, err := s.dialUDP(canonical)
+	if err != nil {
+		return 0, err
+	}
+	peer := &connectedUDPPeer{
+		remote:      canonical,
+		gen:         s.nextGen.Add(1),
+		conn:        conn,
+		batchWriter: dataplanessu2.NewConnectedBatchWriter(conn),
+	}
+	peer.lastUsed.Store(s.now().UnixNano())
+
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		peer.close()
+		return 0, net.ErrClosed
+	}
+	expired = s.collectIdleLocked(s.now())
+	slot = s.peers[canonical]
+	switch {
+	case slot.active == nil:
+		if len(s.peers) >= s.maxPeers {
+			if len(expired) > 0 {
+				s.publishPeersLocked()
+			}
+			s.mu.Unlock()
+			for _, stale := range expired {
+				stale.close()
+			}
+			peer.close()
+			return 0, ErrConnectedUDPPeerLimit
+		}
+		slot.active = peer
+		s.peers[canonical] = slot
+	case slot.rotation == nil && s.rotationCount < maxConnectedUDPRotationPeers:
+		slot.rotation = peer
+		s.peers[canonical] = slot
+		s.rotationCount++
+	default:
+		if len(expired) > 0 {
+			s.publishPeersLocked()
+		}
+		s.mu.Unlock()
+		for _, stale := range expired {
+			stale.close()
+		}
+		peer.close()
+		return 0, ErrConnectedUDPPeerLimit
+	}
+	s.publishPeersLocked()
+	s.wg.Add(1)
+	s.mu.Unlock()
+
+	for _, stale := range expired {
+		stale.close()
+	}
+	go s.readPeerLoop(peer)
+	return peer.gen, nil
+}
+
+// RetirePeerGen closes strictly the socket matching (remote, gen). If the
+// active slot is retired while a rotation slot exists, the rotation slot is
+// promoted to active and the global rotation budget is released.
+func (s *ConnectedUDPSocket) RetirePeerGen(remote netip.AddrPort, gen uint64) {
+	if s == nil || !remote.IsValid() || gen == 0 {
+		return
+	}
+	canonical := netip.AddrPortFrom(remote.Addr().Unmap(), remote.Port())
+	var target *connectedUDPPeer
+	s.mu.Lock()
+	slot, ok := s.peers[canonical]
+	if ok {
+		switch {
+		case slot.rotation != nil && slot.rotation.gen == gen:
+			target = slot.rotation
+			slot.rotation = nil
+			s.rotationCount = max(s.rotationCount-1, 0)
+			s.peers[canonical] = slot
+			s.publishPeersLocked()
+		case slot.active != nil && slot.active.gen == gen:
+			target = slot.active
+			if slot.rotation != nil {
+				slot.active = slot.rotation
+				slot.rotation = nil
+				s.rotationCount = max(s.rotationCount-1, 0)
+				s.peers[canonical] = slot
+			} else {
+				delete(s.peers, canonical)
+			}
+			s.publishPeersLocked()
+		}
+	}
+	s.mu.Unlock()
+	if target != nil {
+		target.close()
+	}
+}
+
+// DropPeer closes and removes all connected sockets (active and rotation) for remote if present.
 func (s *ConnectedUDPSocket) DropPeer(remote netip.AddrPort) {
 	if !remote.IsValid() {
 		return
 	}
 	canonical := netip.AddrPortFrom(remote.Addr().Unmap(), remote.Port())
+	var active, rotation *connectedUDPPeer
 	s.mu.Lock()
-	peer := s.peers[canonical]
-	if peer != nil {
+	if slot, ok := s.peers[canonical]; ok {
+		active = slot.active
+		rotation = slot.rotation
+		if rotation != nil {
+			s.rotationCount = max(s.rotationCount-1, 0)
+		}
 		delete(s.peers, canonical)
 		s.publishPeersLocked()
 	}
 	s.mu.Unlock()
-	if peer != nil {
-		peer.close()
+	if active != nil {
+		active.close()
+	}
+	if rotation != nil {
+		rotation.close()
 	}
 }
 
 func (s *ConnectedUDPSocket) dropPeerEntry(remote netip.AddrPort, target *connectedUDPPeer) {
 	s.mu.Lock()
-	if s.peers[remote] == target {
-		delete(s.peers, remote)
-		s.publishPeersLocked()
+	if slot, ok := s.peers[remote]; ok {
+		switch {
+		case slot.rotation == target:
+			slot.rotation = nil
+			s.rotationCount = max(s.rotationCount-1, 0)
+			s.peers[remote] = slot
+			s.publishPeersLocked()
+		case slot.active == target:
+			if slot.rotation != nil {
+				slot.active = slot.rotation
+				slot.rotation = nil
+				s.rotationCount = max(s.rotationCount-1, 0)
+				s.peers[remote] = slot
+			} else {
+				delete(s.peers, remote)
+			}
+			s.publishPeersLocked()
+		}
 	}
 	s.mu.Unlock()
 	target.close()
@@ -214,11 +425,17 @@ func (s *ConnectedUDPSocket) DropAllPeers() {
 		return
 	}
 	s.mu.Lock()
-	peers := make([]*connectedUDPPeer, 0, len(s.peers))
-	for remote, peer := range s.peers {
-		peers = append(peers, peer)
+	peers := make([]*connectedUDPPeer, 0, len(s.peers)+s.rotationCount)
+	for remote, slot := range s.peers {
+		if slot.active != nil {
+			peers = append(peers, slot.active)
+		}
+		if slot.rotation != nil {
+			peers = append(peers, slot.rotation)
+		}
 		delete(s.peers, remote)
 	}
+	s.rotationCount = 0
 	if len(peers) > 0 {
 		s.publishPeersLocked()
 	}
@@ -239,11 +456,17 @@ func (s *ConnectedUDPSocket) Close() error {
 		s.mu.Lock()
 		s.closed = true
 		close(s.done)
-		peers := make([]*connectedUDPPeer, 0, len(s.peers))
-		for remote, peer := range s.peers {
-			peers = append(peers, peer)
+		peers := make([]*connectedUDPPeer, 0, len(s.peers)+s.rotationCount)
+		for remote, slot := range s.peers {
+			if slot.active != nil {
+				peers = append(peers, slot.active)
+			}
+			if slot.rotation != nil {
+				peers = append(peers, slot.rotation)
+			}
 			delete(s.peers, remote)
 		}
+		s.rotationCount = 0
 		s.publishPeersLocked()
 		s.mu.Unlock()
 		for _, peer := range peers {
@@ -416,11 +639,18 @@ func (s *ConnectedUDPSocket) WriteToUDP(b []byte, addr *net.UDPAddr) (int, error
 }
 
 func (s *ConnectedUDPSocket) WriteToUDPAddrPort(b []byte, addr netip.AddrPort) (int, error) {
+	return s.WriteToUDPAddrPortGen(b, addr, 0)
+}
+
+// WriteToUDPAddrPortGen writes b to the connected socket for (addr, gen). When
+// gen == 0 it lazily dials/uses the active slot; when gen != 0 it fails closed
+// with errConnectedUDPPeerClosed if that generation has been retired.
+func (s *ConnectedUDPSocket) WriteToUDPAddrPortGen(b []byte, addr netip.AddrPort, gen uint64) (int, error) {
 	if !addr.IsValid() || addr.Port() == 0 {
 		return 0, errConnectedUDPAddress
 	}
 	remote := netip.AddrPortFrom(addr.Addr().Unmap(), addr.Port())
-	peer, err := s.ensurePeer(remote)
+	peer, err := s.resolvePeerForWrite(remote, gen)
 	if err != nil {
 		return 0, err
 	}
@@ -440,6 +670,25 @@ func (s *ConnectedUDPSocket) WriteToUDPAddrPort(b []byte, addr netip.AddrPort) (
 	}
 	peer.lastUsed.Store(s.now().UnixNano())
 	return n, nil
+}
+
+func (s *ConnectedUDPSocket) resolvePeerForWrite(remote netip.AddrPort, gen uint64) (*connectedUDPPeer, error) {
+	if gen == 0 {
+		return s.ensurePeer(remote)
+	}
+	if s.closedFlag.Load() {
+		return nil, net.ErrClosed
+	}
+	if snap := s.peersSnap.Load(); snap != nil {
+		slot := (*snap)[remote]
+		if slot.active != nil && slot.active.gen == gen {
+			return slot.active, nil
+		}
+		if slot.rotation != nil && slot.rotation.gen == gen {
+			return slot.rotation, nil
+		}
+	}
+	return nil, errConnectedUDPPeerClosed
 }
 
 // KernelDrops reports kernel receive-queue drop accounting (not tracked on
@@ -475,6 +724,13 @@ func deliverConnectedUDPBatchSlot(slot *dataplanessu2.Datagram, pkt connectedUDP
 // ReadBatch receives one or more queued inbound datagrams across connected
 // peer sockets into b without per-datagram syscall overhead.
 func (s *ConnectedUDPSocket) ReadBatch(b *dataplanessu2.Batch) (int, error) {
+	return s.ReadBatchGen(b, nil)
+}
+
+// ReadBatchGen receives one or more queued inbound datagrams across connected
+// peer sockets into b and records each packet's originating socket generation
+// in gens when len(gens) > i.
+func (s *ConnectedUDPSocket) ReadBatchGen(b *dataplanessu2.Batch, gens []uint64) (int, error) {
 	if s == nil || b == nil {
 		return 0, dataplanessu2.ErrInvalidBatch
 	}
@@ -487,6 +743,9 @@ func (s *ConnectedUDPSocket) ReadBatch(b *dataplanessu2.Batch) (int, error) {
 			return 0, dataplanessu2.ErrInvalidDatagram
 		}
 		packets[i].Len = 0
+		if i < len(gens) {
+			gens[i] = 0
+		}
 	}
 
 	var timer *time.Timer
@@ -543,12 +802,18 @@ func (s *ConnectedUDPSocket) ReadBatch(b *dataplanessu2.Batch) (int, error) {
 
 drain:
 	truncated := deliverConnectedUDPBatchSlot(&packets[0], first)
+	if len(gens) > 0 {
+		gens[0] = first.gen
+	}
 	count := 1
 	for count < len(packets) {
 		select {
 		case pkt := <-s.ingress:
 			if deliverConnectedUDPBatchSlot(&packets[count], pkt) {
 				truncated = true
+			}
+			if count < len(gens) {
+				gens[count] = pkt.gen
 			}
 			count++
 		default:
@@ -567,6 +832,13 @@ drain:
 // WriteBatchPrefix transmits the first count datagrams in b by grouping
 // consecutive same-peer runs over each peer's ConnectedBatchWriter.
 func (s *ConnectedUDPSocket) WriteBatchPrefix(b *dataplanessu2.Batch, count int) (int, error) {
+	return s.WriteBatchPrefixGen(b, nil, count)
+}
+
+// WriteBatchPrefixGen transmits the first count datagrams in b by grouping
+// consecutive runs sharing both remote and socket generation so active and
+// draining rotation sockets never mix packets.
+func (s *ConnectedUDPSocket) WriteBatchPrefixGen(b *dataplanessu2.Batch, gens []uint64, count int) (int, error) {
 	if s == nil || b == nil {
 		return 0, dataplanessu2.ErrInvalidBatch
 	}
@@ -585,16 +857,29 @@ func (s *ConnectedUDPSocket) WriteBatchPrefix(b *dataplanessu2.Batch, count int)
 		}
 		remotes[i] = netip.AddrPortFrom(pkt.Addr.Addr().Unmap(), pkt.Addr.Port())
 	}
+	genAt := func(i int) uint64 {
+		if i < len(gens) {
+			return gens[i]
+		}
+		return 0
+	}
 
 	written := 0
 	for runStart := 0; runStart < count; {
 		remote := remotes[runStart]
+		gen := genAt(runStart)
 		runEnd := runStart + 1
-		for runEnd < count && remotes[runEnd] == remote {
+		for runEnd < count && remotes[runEnd] == remote && genAt(runEnd) == gen {
 			runEnd++
 		}
-		peer, err := s.ensurePeer(remote)
+		peer, err := s.resolvePeerForWrite(remote, gen)
 		if err != nil {
+			if gen != 0 && errors.Is(err, errConnectedUDPPeerClosed) {
+				// Retired rotation slot: drop this run without aborting
+				// subsequent packets for healthy sessions in the same batch.
+				runStart = runEnd
+				continue
+			}
 			return written, err
 		}
 		n, writeErr := peer.batchWriter.WriteBatchRange(b, runStart, runEnd)
@@ -608,6 +893,10 @@ func (s *ConnectedUDPSocket) WriteBatchPrefix(b *dataplanessu2.Batch, count int)
 				return written, net.ErrClosed
 			}
 			if errors.Is(writeErr, net.ErrClosed) {
+				if gen != 0 {
+					runStart = runEnd
+					continue
+				}
 				return written, errConnectedUDPPeerClosed
 			}
 			return written, writeErr
@@ -622,7 +911,7 @@ func (s *ConnectedUDPSocket) ensurePeer(remote netip.AddrPort) (*connectedUDPPee
 		return nil, net.ErrClosed
 	}
 	if snap := s.peersSnap.Load(); snap != nil {
-		if existing := (*snap)[remote]; existing != nil {
+		if existing := (*snap)[remote].active; existing != nil {
 			return existing, nil
 		}
 	}
@@ -635,7 +924,7 @@ func (s *ConnectedUDPSocket) ensurePeer(remote netip.AddrPort) (*connectedUDPPee
 		s.mu.Unlock()
 		return nil, net.ErrClosed
 	}
-	if existing := s.peers[remote]; existing != nil {
+	if existing := s.peers[remote].active; existing != nil {
 		existing.lastUsed.Store(nowNano)
 		s.mu.Unlock()
 		return existing, nil
@@ -661,6 +950,7 @@ func (s *ConnectedUDPSocket) ensurePeer(remote netip.AddrPort) (*connectedUDPPee
 
 	peer := &connectedUDPPeer{
 		remote:      remote,
+		gen:         s.nextGen.Add(1),
 		conn:        conn,
 		batchWriter: dataplanessu2.NewConnectedBatchWriter(conn),
 	}
@@ -672,7 +962,7 @@ func (s *ConnectedUDPSocket) ensurePeer(remote netip.AddrPort) (*connectedUDPPee
 		peer.close()
 		return nil, net.ErrClosed
 	}
-	if existing := s.peers[remote]; existing != nil {
+	if existing := s.peers[remote].active; existing != nil {
 		existing.lastUsed.Store(s.now().UnixNano())
 		s.mu.Unlock()
 		peer.close()
@@ -690,7 +980,9 @@ func (s *ConnectedUDPSocket) ensurePeer(remote netip.AddrPort) (*connectedUDPPee
 		peer.close()
 		return nil, ErrConnectedUDPPeerLimit
 	}
-	s.peers[remote] = peer
+	slot := s.peers[remote]
+	slot.active = peer
+	s.peers[remote] = slot
 	s.publishPeersLocked()
 	s.wg.Add(1)
 	s.mu.Unlock()
@@ -708,11 +1000,31 @@ func (s *ConnectedUDPSocket) collectIdleLocked(now time.Time) []*connectedUDPPee
 		return nil
 	}
 	var expired []*connectedUDPPeer
-	for remote, peer := range s.peers {
-		last := time.Unix(0, peer.lastUsed.Load())
-		if now.Sub(last) >= s.idleTimeout {
+	for remote, slot := range s.peers {
+		activeExpired := slot.active != nil && now.Sub(time.Unix(0, slot.active.lastUsed.Load())) >= s.idleTimeout
+		rotExpired := slot.rotation != nil && now.Sub(time.Unix(0, slot.rotation.lastUsed.Load())) >= s.idleTimeout
+		if !activeExpired && !rotExpired {
+			continue
+		}
+		if rotExpired {
+			expired = append(expired, slot.rotation)
+			slot.rotation = nil
+			s.rotationCount = max(s.rotationCount-1, 0)
+		}
+		if activeExpired {
+			expired = append(expired, slot.active)
+			if slot.rotation != nil {
+				slot.active = slot.rotation
+				slot.rotation = nil
+				s.rotationCount = max(s.rotationCount-1, 0)
+			} else {
+				slot.active = nil
+			}
+		}
+		if slot.active == nil && slot.rotation == nil {
 			delete(s.peers, remote)
-			expired = append(expired, peer)
+		} else {
+			s.peers[remote] = slot
 		}
 	}
 	return expired
@@ -756,7 +1068,7 @@ func (s *ConnectedUDPSocket) readPeerLoop(peer *connectedUDPPeer) {
 			copy(dst, buf[:n])
 		}
 		select {
-		case s.ingress <- connectedUDPPacket{lease: lease, remote: peer.remote, n: n, truncated: truncated}:
+		case s.ingress <- connectedUDPPacket{lease: lease, remote: peer.remote, gen: peer.gen, n: n, truncated: truncated}:
 		case <-s.done:
 			lease.Release()
 			return

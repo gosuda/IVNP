@@ -9,21 +9,24 @@ import (
 )
 
 const (
-	FramePadding         uint8 = 0x00
-	FramePing            uint8 = 0x01
-	FrameACK             uint8 = 0x02
-	FrameCrypto          uint8 = 0x06
-	FrameI2NPSingle      uint8 = 0x08 // Compact unfragmented I2NP: 0x08 || Len(varint) || Data
-	FrameI2NPFrag        uint8 = 0x09 // Fragmented I2NP: 0x09 || MsgID(4B) || TotalLen(2B) || Offset(2B) || ChunkLen(2B) || Data
-	FrameRouterInfo      uint8 = 0x0a // Signed RouterInfo: 0x0a || Len(2B) || Data
-	FrameObservedAddr    uint8 = 0x0b // Observed client endpoint: 0x0b || Family(1B:4|6) || Addr(4|16B) || Port(2B) || Flags(1B)
-	FramePeerTest        uint8 = 0x0c // 3-party VQUIC Peer Test: 0x0c || SubType(1B) || Len(2B BE <= 128) || Body
-	FrameClientAuth      uint8 = 0x0d // Client PoP signature: 0x0d || SigLen(2B BE) || SigBytes
-	FramePathChallenge   uint8 = 0x1a // RFC 9000 Section 19.17 PATH_CHALLENGE: 0x1a || Data(8B)
-	FramePathResponse    uint8 = 0x1b // RFC 9000 Section 19.18 PATH_RESPONSE: 0x1b || Data(8B)
-	FrameConnectionClose uint8 = 0x1c
-	FrameDatagramNoLen   uint8 = 0x30 // RFC 9221 DATAGRAM without length: 0x30 || Data (rest of packet)
-	FrameDatagramLen     uint8 = 0x31 // RFC 9221 DATAGRAM with length: 0x31 || Len(varint) || Data
+	FramePadding          uint8 = 0x00
+	FramePing             uint8 = 0x01
+	FrameACK              uint8 = 0x02
+	FrameCrypto           uint8 = 0x06
+	FrameI2NPSingle       uint8 = 0x08 // Compact unfragmented I2NP: 0x08 || Len(varint) || Data
+	FrameI2NPFrag         uint8 = 0x09 // Fragmented I2NP: 0x09 || MsgID(4B) || TotalLen(2B) || Offset(2B) || ChunkLen(2B) || Data
+	FrameRouterInfo       uint8 = 0x0a // Signed RouterInfo: 0x0a || Len(2B) || Data
+	FrameObservedAddr     uint8 = 0x0b // Observed client endpoint: 0x0b || Family(1B:4|6) || Addr(4|16B) || Port(2B) || Flags(1B)
+	FramePeerTest         uint8 = 0x0c // 3-party VQUIC Peer Test: 0x0c || SubType(1B) || Len(2B BE <= 128) || Body
+	FrameClientAuth       uint8 = 0x0d // Client PoP signature: 0x0d || SigLen(2B BE) || SigBytes
+	FrameRouterInfoTicket uint8 = 0x0e // Cached RI ticket: 0x0e || Len(2B BE=186) || ExpectedServerRIHash(32B) || Ticket(154B)
+	FrameRouterInfoAck    uint8 = 0x0f // Cached RI ACK: 1B fixed, no length field
+	FrameNewRICacheTicket uint8 = 0x10 // Post-install RI ticket: 0x10 || Len(2B BE=154) || Ticket(154B)
+	FramePathChallenge    uint8 = 0x1a // RFC 9000 Section 19.17 PATH_CHALLENGE: 0x1a || Data(8B)
+	FramePathResponse     uint8 = 0x1b // RFC 9000 Section 19.18 PATH_RESPONSE: 0x1b || Data(8B)
+	FrameConnectionClose  uint8 = 0x1c
+	FrameDatagramNoLen    uint8 = 0x30 // RFC 9221 DATAGRAM without length: 0x30 || Data (rest of packet)
+	FrameDatagramLen      uint8 = 0x31 // RFC 9221 DATAGRAM with length: 0x31 || Len(varint) || Data
 
 	// ObservedAddrFlagPeerTestHelper advertises that the sender is a transit-enabled
 	// non-outbound-only router willing to assist with 3-party VQUIC Peer Tests.
@@ -560,28 +563,33 @@ type I2NPFrameRef struct {
 // ParsedFrames holds decoded 1-RTT frames from one decrypted VQUIC packet.
 // Inline scratch arrays eliminate heap allocations when reused via ParseFramesInto.
 type ParsedFrames struct {
-	HasACK            bool
-	ACKLargest        uint64
-	ACKDelayMicros    uint64
-	ACKRanges         []ACKRange // descending [Start, End] inclusive ranges
-	HasPing           bool
-	HasClose          bool
-	HasPathChallenge  bool
-	PathChallenge     [8]byte
-	HasPathResponse   bool
-	PathResponse      [8]byte
-	HasObservedAddr   bool
-	ObservedAddr      netip.AddrPort
-	ObservedAddrFlags uint8
-	HasPeerTest       bool
-	PeerTestSubType   uint8
-	PeerTestBody      []byte
-	ClientAuthSig     []byte
-	RouterInfos       [][]byte
-	I2NPSingles       [][]byte
-	I2NPChunks        []I2NPChunk
-	I2NPOrder         []I2NPFrameRef
-	Datagrams         [][]byte
+	HasACK              bool
+	ACKLargest          uint64
+	ACKDelayMicros      uint64
+	ACKRanges           []ACKRange // descending [Start, End] inclusive ranges
+	HasPing             bool
+	HasClose            bool
+	HasPathChallenge    bool
+	PathChallenge       [8]byte
+	HasPathResponse     bool
+	PathResponse        [8]byte
+	HasObservedAddr     bool
+	ObservedAddr        netip.AddrPort
+	ObservedAddrFlags   uint8
+	HasPeerTest         bool
+	PeerTestSubType     uint8
+	PeerTestBody        []byte
+	ClientAuthSig       []byte
+	HasRouterInfoTicket bool
+	RouterInfoTicket    []byte
+	HasRouterInfoAck    bool
+	HasNewRICacheTicket bool
+	NewRICacheTicket    []byte
+	RouterInfos         [][]byte
+	I2NPSingles         [][]byte
+	I2NPChunks          []I2NPChunk
+	I2NPOrder           []I2NPFrameRef
+	Datagrams           [][]byte
 
 	ackRangeBuf [16]ACKRange
 	singleBuf   [8][]byte
@@ -610,6 +618,11 @@ func (p *ParsedFrames) Reset() {
 	p.PeerTestSubType = 0
 	p.PeerTestBody = nil
 	p.ClientAuthSig = nil
+	p.HasRouterInfoTicket = false
+	p.RouterInfoTicket = nil
+	p.HasRouterInfoAck = false
+	p.HasNewRICacheTicket = false
+	p.NewRICacheTicket = nil
 	p.RouterInfos = p.riBuf[:0]
 	p.I2NPSingles = p.singleBuf[:0]
 	p.I2NPChunks = p.chunkBuf[:0]
@@ -750,6 +763,34 @@ func AppendClientAuthFrame(dst, sig []byte) []byte {
 	dst = append(dst, FrameClientAuth)
 	dst = binary.BigEndian.AppendUint16(dst, uint16(len(sig)))
 	return append(dst, sig...)
+}
+
+// AppendRouterInfoTicketFrame appends a FrameRouterInfoTicket (0x0e) frame
+// carrying expectedServerRIHash (32 B) and ticket (154 B).
+func AppendRouterInfoTicketFrame(dst []byte, expectedServerRIHash [32]byte, ticket []byte) []byte {
+	if len(ticket) != veil.RICacheTicketSize {
+		return dst
+	}
+	dst = append(dst, FrameRouterInfoTicket)
+	dst = binary.BigEndian.AppendUint16(dst, uint16(veil.RICacheFramePayloadSize))
+	dst = append(dst, expectedServerRIHash[:]...)
+	return append(dst, ticket...)
+}
+
+// AppendRouterInfoAckFrame appends a 1-byte FrameRouterInfoAck (0x0f) frame.
+func AppendRouterInfoAckFrame(dst []byte) []byte {
+	return append(dst, FrameRouterInfoAck)
+}
+
+// AppendNewRICacheTicketFrame appends a FrameNewRICacheTicket (0x10) frame
+// carrying a 154-byte server-issued RICacheTicket.
+func AppendNewRICacheTicketFrame(dst, ticket []byte) []byte {
+	if len(ticket) != veil.RICacheTicketSize {
+		return dst
+	}
+	dst = append(dst, FrameNewRICacheTicket)
+	dst = binary.BigEndian.AppendUint16(dst, uint16(veil.RICacheTicketSize))
+	return append(dst, ticket...)
 }
 
 // ValidObservedAddr reports whether addr can be encoded in FrameObservedAddr.
@@ -902,7 +943,7 @@ func ParseFramesInto(payload []byte, out *ParsedFrames, copyData bool) error {
 				return ErrMalformedPacket
 			}
 			riLen := int(binary.BigEndian.Uint16(payload[:2]))
-			if len(payload) < 2+riLen {
+			if riLen == 0 || len(payload) < 2+riLen {
 				return ErrMalformedPacket
 			}
 			ri := payload[2 : 2+riLen]
@@ -954,6 +995,41 @@ func ParseFramesInto(payload []byte, out *ParsedFrames, copyData bool) error {
 			}
 			out.ClientAuthSig = sig
 			payload = payload[2+sigLen:]
+		case FrameRouterInfoTicket:
+			if out.HasRouterInfoTicket || len(payload) < 2 {
+				return ErrMalformedPacket
+			}
+			tLen := int(binary.BigEndian.Uint16(payload[:2]))
+			if tLen != veil.RICacheFramePayloadSize || len(payload) < 2+tLen {
+				return ErrMalformedPacket
+			}
+			data := payload[2 : 2+tLen]
+			if copyData {
+				data = append([]byte(nil), data...)
+			}
+			out.HasRouterInfoTicket = true
+			out.RouterInfoTicket = data
+			payload = payload[2+tLen:]
+		case FrameRouterInfoAck:
+			if out.HasRouterInfoAck {
+				return ErrMalformedPacket
+			}
+			out.HasRouterInfoAck = true
+		case FrameNewRICacheTicket:
+			if out.HasNewRICacheTicket || len(payload) < 2 {
+				return ErrMalformedPacket
+			}
+			tLen := int(binary.BigEndian.Uint16(payload[:2]))
+			if tLen != veil.RICacheTicketSize || len(payload) < 2+tLen {
+				return ErrMalformedPacket
+			}
+			data := payload[2 : 2+tLen]
+			if copyData {
+				data = append([]byte(nil), data...)
+			}
+			out.HasNewRICacheTicket = true
+			out.NewRICacheTicket = data
+			payload = payload[2+tLen:]
 		case FramePathChallenge:
 			if out.HasPathChallenge || len(payload) < 8 {
 				return ErrMalformedPacket

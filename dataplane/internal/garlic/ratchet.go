@@ -441,38 +441,58 @@ func (m *RatchetManager) EncryptUnboundWithScratch(dst, plain, remoteStatic []by
 	return m.shards[index%uint64(len(m.shards))].EncryptUnboundWithScratch(dst, plain, remoteStatic, cryptoType, payload, now)
 }
 
+type tryEncryptExistingMode uint8
+
+const (
+	tryEncryptExistingStandard tryEncryptExistingMode = iota
+	tryEncryptExistingDisjoint
+	tryEncryptExistingDisjointNoNextKey
+)
+
 func (m *RatchetManager) TryEncryptExisting(dst, plain []byte, peer foundation.Hash, payload []byte, now uint64) ([]byte, error) {
-	return m.tryEncryptExisting(dst, plain, peer, payload, now, false)
+	out, _, err := m.tryEncryptExisting(dst, plain, peer, payload, now, tryEncryptExistingStandard)
+	return out, err
 }
 
 func (m *RatchetManager) TryEncryptExistingDisjoint(dst, plain []byte, peer foundation.Hash, payload []byte, now uint64) ([]byte, error) {
-	return m.tryEncryptExisting(dst, plain, peer, payload, now, true)
+	out, _, err := m.tryEncryptExisting(dst, plain, peer, payload, now, tryEncryptExistingDisjoint)
+	return out, err
 }
 
-func (m *RatchetManager) tryEncryptExisting(dst, plain []byte, peer foundation.Hash, payload []byte, now uint64, disjoint bool) ([]byte, error) {
+func (m *RatchetManager) TryEncryptExistingDisjointNoNextKey(dst, plain []byte, peer foundation.Hash, payload []byte, now uint64) ([]byte, bool, error) {
+	return m.tryEncryptExisting(dst, plain, peer, payload, now, tryEncryptExistingDisjointNoNextKey)
+}
+
+func (m *RatchetManager) tryEncryptExisting(dst, plain []byte, peer foundation.Hash, payload []byte, now uint64, mode tryEncryptExistingMode) ([]byte, bool, error) {
 	if m == nil || m.closed.Load() || len(m.shards) == 0 {
-		return nil, ErrRatchetClosed
+		return nil, false, ErrRatchetClosed
 	}
-	encrypt := func(shard *dataplanegarlicecies.RatchetManager) ([]byte, error) {
-		if disjoint {
-			return shard.TryEncryptExistingDisjoint(dst, plain, peer, payload, now)
+	encrypt := func(shard *dataplanegarlicecies.RatchetManager) ([]byte, bool, error) {
+		switch mode {
+		case tryEncryptExistingDisjointNoNextKey:
+			return shard.TryEncryptExistingDisjointNoNextKey(dst, plain, peer, payload, now)
+		case tryEncryptExistingDisjoint:
+			out, err := shard.TryEncryptExistingDisjoint(dst, plain, peer, payload, now)
+			return out, false, err
+		default:
+			out, err := shard.TryEncryptExisting(dst, plain, peer, payload, now)
+			return out, false, err
 		}
-		return shard.TryEncryptExisting(dst, plain, peer, payload, now)
 	}
 	primary := m.naturalShardIndex(peer)
-	packet, err := encrypt(m.shards[primary])
+	packet, needsDHSync, err := encrypt(m.shards[primary])
 	if !errors.Is(err, ErrRatchetNoSession) || len(m.shards) == 1 {
-		return packet, err
+		return packet, needsDHSync, err
 	}
 	m.routeMu.RLock()
 	defer m.routeMu.RUnlock()
 	if m.closed.Load() {
-		return nil, ErrRatchetClosed
+		return nil, false, ErrRatchetClosed
 	}
 	if index, ok := m.locatePeerLocked(peer); ok {
 		return encrypt(m.shards[index])
 	}
-	return nil, err
+	return nil, false, err
 }
 
 func (m *RatchetManager) EncryptExisting(dst []byte, peer foundation.Hash, payload []byte, options RatchetOptions, now uint64) ([]byte, error) {
