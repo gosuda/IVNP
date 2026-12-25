@@ -2,6 +2,25 @@
 
 This file records the observable changes of each `IVNP` release. The release workflow [`.github/workflows/release.yml`](.github/workflows/release.yml) publishes curated notes from `docs/releases/<tag>.md` when present and otherwise extracts the matching section from this file. A tag containing a hyphen (such as `v0.8.1-rc.1`) publishes a pre-release.
 
+## [v0.20.0] - 2026-12-26
+
+This minor release adds decentralized zero-trust VPN dataplane primitives (`gosuda/IVNP#166`, `cb02a2f`), turns Veil traffic shaping on by default with UDP anti-amplification guards (`gosuda/IVNP#167`, `32a6b29`), and introduces behavioral camouflage shaping, session lifecycle rotation, and RouterInfo cache tickets across VTLS and VQUIC (`gosuda/IVNP#168`, `953a4fc`).
+
+### Decentralized Zero-Trust VPN Primitives (`gosuda/IVNP#166`, `cb02a2f`)
+- Added `veil.HasHardwareAES()` and JA4-preserving `TLS_CHACHA20_POLY1305_SHA256` negotiation (`AuthFlagPreferChaCha20`, bit 4) across VTLS and VQUIC for devices without AES-NI or ARMv8 AES.
+- Added RFC 9221 `FrameDatagram` (`0x30`/`0x31`) negotiation on VQUIC (`AuthFlagVQUICDatagram`, bit 5, and `ObservedAddrFlagDatagram`, bit 1) with strict separation from reliable frames, 1420-byte unreliable I2NP ceiling, and clean fallback to reliable frames for older `v=2` peers.
+- Added session-authenticated `ProtocolSessionDatagram` (`241`) on `*PacketConn` (`"session"`, `"session-packet"`, `"<net>-session"`), reserved in SAM `RAW`, failing closed on legacy ElGamal routes while keeping ECIES `NewSession` handshakes and `LeaseSet2` refreshes reliable.
+- Added Go-API-only `WithPartitionKey([32]byte)` for cryptographically isolated Veil-only networks (rejected on public `netId = 2` or with NTCP2/SSU2 enabled), plus runtime `Router.UpdatePeerAdmission` and `Router.DisconnectPeer` with `admissionGen` enforcement across all four transport managers and route/punch coordinators.
+
+### Default-On Veil Traffic Shaping & UDP Anti-Amplification (`gosuda/IVNP#167`, `32a6b29`)
+- Enabled Veil traffic shaping (`PadSmallRecords` / `PadSmallPackets`) by default on non-public networks while keeping explicit opt-outs in INI (`pad_small_records = false` / `pad_small_packets = false`) and Go SDK options, adding stateful burst/trickle padding across VTLS records and VQUIC 1-RTT packets without breaking zero-allocation hot paths.
+- Enforced RFC 9000 `<= 3.00x` UDP amplification ceilings on unauthenticated QUIC fallback proxying and unvalidated migration paths, `0` reflected bytes on unauthenticated short-header probes, and `<= 2.00x` ceilings on authenticated VQUIC handshake replies and standalone ACK emitters.
+
+### Veil Behavioral Camouflage, Session Rotation & RouterInfo Cache Tickets (`gosuda/IVNP#168`, `953a4fc`)
+- Lowered shaped VQUIC TX/fragmentation targets to the Chrome-QUICHE ceiling (`1221 B` target payload / `1190 B` max fragment, `<= 1250 B` outer UDP) while keeping the 1420-byte unreliable datagram escape hatch, and decoupled bidirectional ECIES `NextKey` blocks from large (`> 900 B`) `ProtocolSessionDatagram` packets via `TryEncryptExistingDisjointNoNextKey` with a 100 ms rate-limited reliable empty-payload DH sync.
+- Added DST-safe idle and active session lifecycle rotation (`25-55m` age / `4-12 GiB` byte thresholds, `4-10m` idle retirement with `SNIPicker.ExpireAffinity`) across `VTLSManager` and `VQUICManager`, backed by router-internal `ConnectedUDPSocket` generation epochs (`AcquirePeerGen`, `OpenRotationPeer`, `RetirePeerGen`, 2 slots per remote, global max-4 rotation cap) and bounded symmetric client/server overlap draining with RX quiet-window protection.
+- Added `AutoPinServerPolicyHighVolumeH2` (auto-selected exclusively on isolated Veil-only `PartitionKey` networks) and zero-oracle RAM-only AEAD `RICacheTicket` RouterInfo elision (`AuthFlagRouterInfoCache`, bit 6; VTLS frames `0x06`-`0x08`; VQUIC frames `0x0e`-`0x10`; 45m lazy key rotation with 135m retention, 90m TTL, 75m refresh cap, 5-arg PoP before cache/admission checks, 2-slot local RI hash tracking, and single full-RI retry on cache miss).
+
 ## [v0.19.1] - 2026-12-23
 
 This patch release registers a second official `ivnp_net` (`netId = 105`) reseed server, adds Happy Eyeballs grouping for multi-address IP-literal reseed endpoints, and lets `netId = 105` INI configs inherit the built-in reseed list from code.
