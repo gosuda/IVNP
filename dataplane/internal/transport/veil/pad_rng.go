@@ -182,10 +182,11 @@ func (s *TrafficShaper) RecordTX(nowNano int64) {
 // NextPadLen advances transmission timing state and returns the padding length
 // in [0, maxExtra] for a data record or packet of plainLen bytes.
 func (s *TrafficShaper) NextPadLen(nowNano int64, plainLen, maxExtra, steadyThreshold, steadyMaxPad, boostCeiling int) int {
-	s.advanceTX(nowNano)
 	if maxExtra <= 0 {
+		s.RecordTX(nowNano)
 		return 0
 	}
+	s.advanceTX(nowNano)
 	steadyCap := 0
 	if plainLen < steadyThreshold && steadyMaxPad > 0 {
 		steadyCap = min(steadyMaxPad, steadyThreshold-plainLen, maxExtra)

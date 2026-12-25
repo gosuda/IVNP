@@ -1063,9 +1063,10 @@ func TestVQUICAllLaneTrafficShapingAndAntiAmplification(t *testing.T) {
 	_, _ = mgr.processPTORetransmitsLocked(sess, tNano, nil)
 	sess.mu.Unlock()
 	// Exhaust burst first, then sustain >=1200B direct-seal unreliable (1411B) and
-	// reliable (1240B) writes every 200ms across 4.4s (>3.5s max idleThresholdNano).
-	for i := range 22 {
-		tNano += int64(200 * time.Millisecond)
+	// reliable (1240B) writes every 100ms across 4.2s (>3.5s max idleThresholdNano;
+	// 100ms spacing keeps >=5 packets per 500ms window above the <4 sparse-trickle threshold).
+	for i := range 42 {
+		tNano += int64(100 * time.Millisecond)
 		if i%2 == 0 {
 			jumboMsg := foundation.I2NPMessage{
 				Header:  foundation.I2NPHeader{Type: foundation.I2NPGarlic, ID: uint32(200 + i), Expiration: uint64(now.Add(time.Minute).UnixMilli())},

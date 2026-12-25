@@ -601,10 +601,11 @@ func TestVTLSHandshakeAndSessionTrafficShaping(t *testing.T) {
 
 	// 2b. Full 16383B bulk records (16380B payload + 3B header) emit exact 16405B
 	// (0B padding) and invoke RecordTX so sustained bulk transfers across >3.5s do
-	// not falsely re-arm idle boost.
+	// not falsely re-arm idle boost (100ms spacing keeps >=5 records per 500ms
+	// window above the <4 sparse-trickle threshold).
 	fullPayload := bytes.Repeat([]byte{0x55}, maxAppRecordPayload-frameHeaderLen)
-	for range 20 {
-		advanceClock(200 * time.Millisecond)
+	for range 40 {
+		advanceClock(100 * time.Millisecond)
 		bulkRecs := sendAndRead(cliSess, srvSess, FrameI2NP, fullPayload, &cliSizes)
 		if len(bulkRecs) != 1 || bulkRecs[0] != maxTLSRecordWire {
 			t.Fatalf("16383B bulk record wire sizes = %v, want [%d]", bulkRecs, maxTLSRecordWire)
