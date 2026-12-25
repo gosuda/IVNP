@@ -138,10 +138,6 @@ type VTLSManager struct {
 	// +checklocks:mu
 	sessions map[foundation.Hash]*dataplanevtls.Session
 	// +checklocks:mu
-	sessionsInbound map[foundation.Hash]bool
-	// +checklocks:mu
-	sessionsCreated map[foundation.Hash]time.Time
-	// +checklocks:mu
 	sessionsMeta map[foundation.Hash]*vtlsSessionMeta
 	// +checklocks:mu
 	drainingSessions map[*dataplanevtls.Session]foundation.Hash
@@ -262,8 +258,6 @@ func NewVTLSManager(config VTLSManagerConfig) (*VTLSManager, error) {
 		pending:            make(chan struct{}, cmp.Or(config.MaxPending, defaultVTLSMaxPending)),
 		inboundPending:     newInboundPendingTracker(cmp.Or(config.MaxPending, defaultVTLSMaxPending), defaultMaxInboundPendingPerHost),
 		sessions:           make(map[foundation.Hash]*dataplanevtls.Session),
-		sessionsInbound:    make(map[foundation.Hash]bool),
-		sessionsCreated:    make(map[foundation.Hash]time.Time),
 		sessionsMeta:       make(map[foundation.Hash]*vtlsSessionMeta),
 		drainingSessions:   make(map[*dataplanevtls.Session]foundation.Hash),
 		drainingByPeer:     make(map[foundation.Hash]*vtlsDrainingEntry),
@@ -437,7 +431,7 @@ func (m *VTLSManager) Start(parent context.Context, bindings TransportBindings) 
 	if bindings.LocalInfo == nil || bindings.HandleI2NP == nil || bindings.Clock == nil {
 		return ErrVTLSManagerConfig
 	}
-	if _, _, _, err := snapshotLocalVeilInfo(bindings.LocalInfo, m.signControl, m.networkID, ErrVTLSManagerConfig); err != nil {
+	if _, _, _, _, err := snapshotLocalVeilInfo(bindings.LocalInfo, m.signControl, m.networkID, ErrVTLSManagerConfig); err != nil {
 		return err
 	}
 	m.mu.RLock()
@@ -625,8 +619,6 @@ func (m *VTLSManager) DropSession(peer foundation.Hash) bool {
 	session := m.sessions[peer]
 	if session != nil {
 		delete(m.sessions, peer)
-		delete(m.sessionsInbound, peer)
-		delete(m.sessionsCreated, peer)
 		delete(m.sessionsMeta, peer)
 		m.publishSessionsLocked()
 		m.activeSessions.Store(int32(len(m.sessions)))
@@ -663,8 +655,6 @@ func (m *VTLSManager) ResetSessions() int {
 	for peer, session := range m.sessions {
 		sessions = append(sessions, session)
 		delete(m.sessions, peer)
-		delete(m.sessionsInbound, peer)
-		delete(m.sessionsCreated, peer)
 		delete(m.sessionsMeta, peer)
 	}
 	for session := range m.drainingSessions {
@@ -960,13 +950,12 @@ func (m *VTLSManager) acceptOne(conn net.Conn, onFallback func()) {
 	if bindings.LocalInfo == nil {
 		return
 	}
-	localInfo := bindings.LocalInfo.Snapshot()
-	localRI, err := m.localRouterInfoBytes(bindings.LocalInfo)
+	localInfo, localRI, err := m.localRouterInfoBytes(bindings.LocalInfo)
 	if err != nil {
 		return
 	}
 	m.localRIHashes.Observe(localInfo)
-	localHash := bindings.LocalInfo.Hash()
+	localHash := localInfo.Hash()
 	parentCtx := m.currentContext()
 	if parentCtx == nil {
 		return
@@ -1138,47 +1127,18 @@ func (m *VTLSManager) maybeIssueVTLSNewTicket(
 	admitGen uint64,
 	now time.Time,
 ) {
-	if m.ticketIssuer == nil || !session.ClientSupportsRICache() {
-		return
-	}
-	signingPub, signingKind, ok := extractRICacheSigningPubKey(peerInfo)
+	ticket, ok := issueVeilNewRICacheTicket(
+		m.ticketIssuer,
+		session.ClientSupportsRICache(),
+		peerInfo,
+		rawClientRI,
+		usedTicket,
+		ticketRes,
+		aad,
+		admitGen,
+		now,
+	)
 	if !ok {
-		return
-	}
-	nowUnix := now.Unix()
-	var claims veil.RICacheTicketClaims
-	if !usedTicket {
-		if len(rawClientRI) == 0 {
-			return
-		}
-		claims = veil.RICacheTicketClaims{
-			ClientRouterHash:    peerInfo.Hash(),
-			ClientRISHA256:      sha256.Sum256(rawClientRI),
-			ClientSigningPubKey: signingPub,
-			SigningKeyType:      uint16(signingKind),
-			OrigFullRIAuthUnix:  nowUnix,
-			IssuedAtUnix:        nowUnix,
-			AdmissionGen:        admitGen,
-		}
-	} else {
-		needsRefresh := ticketRes.usedPrevKey || nowUnix-ticketRes.claims.IssuedAtUnix >= int64(veil.RICacheKeyRotateInterval/time.Second)
-		withinChainCap := nowUnix-ticketRes.claims.OrigFullRIAuthUnix < int64(veil.RICacheRefreshMargin/time.Second)
-		if !needsRefresh || !withinChainCap {
-			return
-		}
-		claims = veil.RICacheTicketClaims{
-			ClientRouterHash:    peerInfo.Hash(),
-			ClientRISHA256:      ticketRes.claims.ClientRISHA256,
-			ClientSigningPubKey: signingPub,
-			SigningKeyType:      uint16(signingKind),
-			OrigFullRIAuthUnix:  ticketRes.claims.OrigFullRIAuthUnix,
-			IssuedAtUnix:        nowUnix,
-			AdmissionGen:        admitGen,
-		}
-	}
-	ticket, err := m.ticketIssuer.Issue(claims, aad, now)
-	claims.Wipe()
-	if err != nil {
 		return
 	}
 	_ = session.WriteFrame(dataplanevtls.FrameNewRICacheTicket, ticket[:])
@@ -1220,8 +1180,7 @@ func (m *VTLSManager) openOutbound(ctx context.Context, peer foundation.Hash) er
 			return admitErr
 		}
 	}
-	localInfo := bindings.LocalInfo.Snapshot()
-	localRI, _, clientSigner, err := snapshotLocalVeilInfo(bindings.LocalInfo, m.signControl, m.networkID, ErrVTLSManagerConfig)
+	localInfo, localRI, _, clientSigner, err := snapshotLocalVeilInfo(bindings.LocalInfo, m.signControl, m.networkID, ErrVTLSManagerConfig)
 	if err != nil {
 		return err
 	}
@@ -1408,9 +1367,6 @@ func (m *VTLSManager) installContext(
 			inbound:    inbound,
 		}
 	}
-	if m.sessionsCreated == nil {
-		m.sessionsCreated = make(map[foundation.Hash]time.Time)
-	}
 	if m.sessionsMeta == nil {
 		m.sessionsMeta = make(map[foundation.Hash]*vtlsSessionMeta)
 	}
@@ -1422,8 +1378,6 @@ func (m *VTLSManager) installContext(
 			return false, false
 		}
 		m.sessions[peer] = session
-		m.sessionsInbound[peer] = inbound
-		m.sessionsCreated[peer] = now
 		m.sessionsMeta[peer] = meta
 		m.publishSessionsLocked()
 		m.activeSessions.Store(int32(len(m.sessions)))
@@ -1442,9 +1396,15 @@ func (m *VTLSManager) installContext(
 		m.notifySessionEstablished(peer, inbound)
 		return true, false
 	}
-	createdAt := m.sessionsCreated[peer]
-	freshOpposite := m.sessionsInbound[peer] != inbound && !createdAt.IsZero() && now.Sub(createdAt) < vtlsCrossedDialGrace
-	if freshOpposite && m.sessionsInbound[peer] == preferInboundSession(m.bindings.LocalInfo, peer) {
+	displacedMeta := m.sessionsMeta[peer]
+	var createdAt time.Time
+	displacedInbound := false
+	if displacedMeta != nil {
+		createdAt = displacedMeta.createdAt
+		displacedInbound = displacedMeta.inbound
+	}
+	freshOpposite := displacedInbound != inbound && !createdAt.IsZero() && now.Sub(createdAt) < vtlsCrossedDialGrace
+	if freshOpposite && displacedInbound == preferInboundSession(m.bindings.LocalInfo, peer) {
 		var priorDrain *dataplanevtls.Session
 		if len(m.drainingSessions) < vtlsMaxDrainingSessions {
 			if prev := m.drainingByPeer[peer]; prev != nil {
@@ -1465,7 +1425,7 @@ func (m *VTLSManager) installContext(
 			if priorDrain != nil {
 				_ = priorDrain.Close()
 			}
-			retireCrossedVTLSSession(session, now)
+			retireCrossedVTLSSession(session)
 			go m.readSession(peer, session, meta)
 			return false, false
 		}
@@ -1474,15 +1434,14 @@ func (m *VTLSManager) installContext(
 		return false, false
 	}
 	m.sessions[peer] = session
-	m.sessionsInbound[peer] = inbound
-	m.sessionsCreated[peer] = now
 	m.sessionsMeta[peer] = meta
 	m.publishSessionsLocked()
 	if m.metrics != nil {
 		m.recordHandshakeGroup(session.NegotiatedGroup())
 	}
 	var priorDrain *dataplanevtls.Session
-	canDrainDisplaced := !displaced.WriteClosed() && now.Sub(displaced.LastRxTime()) < 30*time.Second && len(m.drainingSessions) < vtlsMaxDrainingSessions
+	recentlyActive := now.Sub(displaced.LastRxTime()) < 30*time.Second || now.Sub(displaced.LastAppActivityTime()) < 30*time.Second
+	canDrainDisplaced := !displaced.WriteClosed() && recentlyActive && len(m.drainingSessions) < vtlsMaxDrainingSessions
 	if canDrainDisplaced {
 		if prev := m.drainingByPeer[peer]; prev != nil {
 			delete(m.drainingSessions, prev.sess)
@@ -1522,7 +1481,7 @@ func (m *VTLSManager) installContext(
 	go m.readSession(peer, session, meta)
 	if canDrainDisplaced {
 		if freshOpposite {
-			retireCrossedVTLSSession(displaced, now)
+			retireCrossedVTLSSession(displaced)
 		}
 	} else {
 		_ = displaced.Close()
@@ -1571,10 +1530,11 @@ func (m *VTLSManager) notifySessionEstablished(peer foundation.Hash, inbound boo
 	}
 }
 
-func retireCrossedVTLSSession(session *dataplanevtls.Session, now time.Time) {
+func retireCrossedVTLSSession(session *dataplanevtls.Session) {
 	if conn := session.Conn(); conn != nil {
-		_ = conn.SetReadDeadline(now.Add(vtlsCrossedDrainTimeout))
-		_ = conn.SetWriteDeadline(now.Add(50 * time.Millisecond))
+		wallNow := time.Now()
+		_ = conn.SetReadDeadline(wallNow.Add(vtlsCrossedDrainTimeout))
+		_ = conn.SetWriteDeadline(wallNow.Add(50 * time.Millisecond))
 		_ = session.CloseWrites(dataplanevtls.FrameClose)
 	}
 }
@@ -1583,10 +1543,11 @@ func (m *VTLSManager) establishedConn(conn net.Conn) net.Conn {
 	if m.idleTimeout == 0 && m.keepalive == 0 {
 		return conn
 	}
-	idle := &ntcp2IdleConn{Conn: conn, timeout: m.idleTimeout}
+	wallNow := time.Now()
+	idle := &ntcp2IdleConn{Conn: conn, epoch: wallNow, timeout: m.idleTimeout}
 	idle.recordActivity()
 	if m.keepalive > 0 {
-		idle.nextKeepaliveNano.Store(time.Now().Add(idle.keepaliveJitter.Next(m.keepalive)).UnixNano())
+		idle.nextKeepaliveNano.Store(monoTimeNano(wallNow.Add(idle.keepaliveJitter.Next(m.keepalive)), wallNow))
 	}
 	if m.idleTimeout > 0 {
 		idle.mu.Lock()
@@ -1649,39 +1610,36 @@ func (m *VTLSManager) tickMaintenance(ctx context.Context, keepaliveSnap []*data
 		}
 	}
 	for peer, sess := range m.sessions {
+		meta := m.sessionsMeta[peer]
+		if meta != nil {
+			age := now.Sub(meta.createdAt)
+			idle := now.Sub(sess.LastAppActivityTime())
+			if age >= meta.thresholds.minIdleAge && idle >= meta.thresholds.idleRotateAfter {
+				delete(m.sessions, peer)
+				delete(m.sessionsMeta, peer)
+				if prev := m.drainingByPeer[peer]; prev != nil {
+					delete(m.drainingSessions, prev.sess)
+					delete(m.drainingByPeer, peer)
+					hardKillList = append(hardKillList, prev.sess)
+				}
+				m.drainingSessions[sess] = peer
+				m.drainingByPeer[peer] = &vtlsDrainingEntry{
+					sess:              sess,
+					closeWritesAtNano: nowNano,
+					hardKillAtNano:    nowNano + int64(vtlsDrainHardKillPad),
+					writesClosed:      true,
+				}
+				idleRetired = append(idleRetired, rotateReq{peer: peer, sess: sess})
+				continue
+			}
+			if !meta.inbound && m.dialing[peer] == nil && nowNano >= meta.nextRotateRetryNano {
+				if age >= meta.thresholds.activeMaxAge || sess.TotalBytes() >= meta.thresholds.activeMaxBytes {
+					activeRotate = append(activeRotate, rotateReq{peer: peer, sess: sess})
+				}
+			}
+		}
 		if m.keepalive > 0 {
 			keepaliveSnap = append(keepaliveSnap, sess)
-		}
-		meta := m.sessionsMeta[peer]
-		if meta == nil {
-			continue
-		}
-		age := now.Sub(meta.createdAt)
-		idle := now.Sub(sess.LastAppActivityTime())
-		if age >= meta.thresholds.minIdleAge && idle >= meta.thresholds.idleRotateAfter {
-			delete(m.sessions, peer)
-			delete(m.sessionsInbound, peer)
-			delete(m.sessionsCreated, peer)
-			delete(m.sessionsMeta, peer)
-			if prev := m.drainingByPeer[peer]; prev != nil {
-				delete(m.drainingSessions, prev.sess)
-				delete(m.drainingByPeer, peer)
-				hardKillList = append(hardKillList, prev.sess)
-			}
-			m.drainingSessions[sess] = peer
-			m.drainingByPeer[peer] = &vtlsDrainingEntry{
-				sess:              sess,
-				closeWritesAtNano: nowNano,
-				hardKillAtNano:    nowNano + int64(vtlsDrainHardKillPad),
-				writesClosed:      true,
-			}
-			idleRetired = append(idleRetired, rotateReq{peer: peer, sess: sess})
-			continue
-		}
-		if !meta.inbound && m.dialing[peer] == nil && nowNano >= meta.nextRotateRetryNano {
-			if age >= meta.thresholds.activeMaxAge || sess.TotalBytes() >= meta.thresholds.activeMaxBytes {
-				activeRotate = append(activeRotate, rotateReq{peer: peer, sess: sess})
-			}
 		}
 	}
 	if len(idleRetired) > 0 {
@@ -1697,7 +1655,7 @@ func (m *VTLSManager) tickMaintenance(ctx context.Context, keepaliveSnap []*data
 	m.mu.Unlock()
 
 	if m.keepalive > 0 && len(keepaliveSnap) > 0 {
-		m.sendKeepalives(ctx, now, keepaliveSnap)
+		m.sendKeepalives(ctx, time.Now(), keepaliveSnap)
 	}
 	clear(keepaliveSnap)
 
@@ -1728,16 +1686,17 @@ func (m *VTLSManager) tickMaintenance(ctx context.Context, keepaliveSnap []*data
 }
 
 func (m *VTLSManager) sendKeepalives(ctx context.Context, now time.Time, sessions []*dataplanevtls.Session) {
-	nowNano := now.UnixNano()
 	minIdle := keepaliveMinIdle(m.keepalive)
 	for _, session := range sessions {
 		tracked, ok := session.Conn().(*ntcp2IdleConn)
 		if !ok {
 			continue
 		}
+		base := tracked.monoBase()
+		nowNano := monoTimeNano(now, base)
 		nextNano := tracked.nextKeepaliveNano.Load()
 		if nextNano == 0 {
-			tracked.nextKeepaliveNano.Store(now.Add(tracked.keepaliveJitter.Next(m.keepalive)).UnixNano())
+			tracked.nextKeepaliveNano.Store(nowNano + int64(tracked.keepaliveJitter.Next(m.keepalive)))
 			continue
 		}
 		if nowNano < nextNano {
@@ -1745,10 +1704,10 @@ func (m *VTLSManager) sendKeepalives(ctx context.Context, now time.Time, session
 		}
 		last := tracked.lastActivity()
 		if now.Sub(last) < minIdle {
-			tracked.nextKeepaliveNano.Store(last.Add(tracked.keepaliveJitter.Next(m.keepalive)).UnixNano())
+			tracked.nextKeepaliveNano.Store(monoTimeNano(last.Add(tracked.keepaliveJitter.Next(m.keepalive)), base))
 			continue
 		}
-		tracked.nextKeepaliveNano.Store(now.Add(tracked.keepaliveJitter.Next(m.keepalive)).UnixNano())
+		tracked.nextKeepaliveNano.Store(nowNano + int64(tracked.keepaliveJitter.Next(m.keepalive)))
 		if session.WriteClosed() || tracked.keepaliveInFlight.Swap(true) {
 			continue
 		}
@@ -1791,8 +1750,6 @@ func (m *VTLSManager) readSession(peer foundation.Hash, session *dataplanevtls.S
 		}
 		if m.sessions[peer] == session {
 			delete(m.sessions, peer)
-			delete(m.sessionsInbound, peer)
-			delete(m.sessionsCreated, peer)
 			delete(m.sessionsMeta, peer)
 			m.publishSessionsLocked()
 			m.activeSessions.Store(int32(len(m.sessions)))
@@ -1931,19 +1888,19 @@ func (m *VTLSManager) admitInboundPeerWithGen(peer foundation.NetworkDatabaseRou
 	return admitGen, m.peers.AdmitRouterInfo(peer, nowMillis) == nil
 }
 
-func (m *VTLSManager) localRouterInfoBytes(local TransportLocalInfo) ([]byte, error) {
+func (m *VTLSManager) localRouterInfoBytes(local TransportLocalInfo) (foundation.NetworkDatabaseRouterInfo, []byte, error) {
 	if local == nil {
-		return nil, ErrVTLSManagerConfig
+		return foundation.NetworkDatabaseRouterInfo{}, nil, ErrVTLSManagerConfig
 	}
 	info := local.Snapshot()
 	if len(info.Bytes()) == 0 || !routerInfoMatchesNetwork(info, m.networkID) {
-		return nil, ErrVTLSManagerConfig
+		return foundation.NetworkDatabaseRouterInfo{}, nil, ErrVTLSManagerConfig
 	}
 	valid, err := info.Verify()
 	if err != nil || !valid {
-		return nil, ErrVTLSManagerConfig
+		return foundation.NetworkDatabaseRouterInfo{}, nil, ErrVTLSManagerConfig
 	}
-	return append([]byte(nil), info.Bytes()...), nil
+	return info, append([]byte(nil), info.Bytes()...), nil
 }
 
 // +checklocksexclude:m.mu

@@ -15,10 +15,14 @@ import (
 	"testing"
 	"time"
 
+	dataplanedatagram "gosuda.org/ivnp/dataplane/internal/datagram"
+	dataplanegarlic "gosuda.org/ivnp/dataplane/internal/garlic"
+	dataplanestreamingtunnel "gosuda.org/ivnp/dataplane/internal/streaming/tunnel"
 	dataplanessu2 "gosuda.org/ivnp/dataplane/internal/transport/ssu2"
 	"gosuda.org/ivnp/dataplane/internal/transport/veil"
 	dataplanevquic "gosuda.org/ivnp/dataplane/internal/transport/vquic"
 	dataplanevtls "gosuda.org/ivnp/dataplane/internal/transport/vtls"
+	dataplanetunnel "gosuda.org/ivnp/dataplane/internal/tunnel"
 	"gosuda.org/ivnp/foundation"
 )
 
@@ -924,4 +928,240 @@ func TestVTLSAndVQUICLegacyClientGateAndPostHandshakeRejection(t *testing.T) {
 		t.Fatal("expected ClientSupportsRICache=false for legacy VQUIC client")
 	}
 	_ = sha256.Sum256(localA.Snapshot().Bytes())
+}
+
+func TestVQUICFrameRouterInfoZeroLenAndDrainingQuietWindow(t *testing.T) {
+	// Zero-length FrameRouterInfo must be rejected by ParseFramesInto.
+	var frames dataplanevquic.ParsedFrames
+	if err := dataplanevquic.ParseFramesInto([]byte{dataplanevquic.FrameRouterInfo, 0, 0}, &frames, false); err == nil {
+		t.Fatal("expected ParseFramesInto to reject zero-length FrameRouterInfo")
+	}
+
+	// Draining session must stay open past minDrainNano while peer RX is still active,
+	// then close once RX goes quiet for vquicDrainRxQuietWindow.
+	clock := newAtomicTestClock(time.Unix(1_760_000_000, 0).UTC())
+	keyA, _ := veil.GenerateX25519Key()
+	shortID, _ := veil.ParseShortID("1122334455667788")
+	mgr, err := NewVQUICManager(VQUICManagerConfig{
+		Peers:         newTransportTestPeers(),
+		StaticPrivate: keyA.Bytes(),
+		ShortID:       shortID,
+		NetworkID:     105,
+		AllowedSNIs:   []string{"fonts.gstatic.com"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer := foundation.Hash{0xaa}
+	remote := netip.MustParseAddrPort("127.0.0.1:4433")
+	sess := mgr.newSession(peer, true, [dataplanevquic.ConnIDLen]byte{1}, [dataplanevquic.ConnIDLen]byte{2}, remote, nil, nil, 1, 0, clock.Now())
+	nowNano := mgr.monoNano(clock.Now())
+	sess.mu.Lock()
+	sess.draining = true
+	sess.minDrainNano = nowNano + int64(time.Second)
+	sess.drainDeadlineNano = nowNano + int64(2500*time.Millisecond)
+	sess.lastRxNano = nowNano + int64(900*time.Millisecond)
+	sess.recomputeNextWorkNanoLocked(0, 0)
+	sess.mu.Unlock()
+	mgr.mu.Lock()
+	mgr.drainingByPeer[peer] = sess
+	mgr.sessionsByCID[sess.localCID] = sess
+	mgr.publishSessionMapsLocked()
+	mgr.mu.Unlock()
+
+	// At +1100ms: past minDrainNano (1000ms), but only 200ms since lastRxNano -> must stay open!
+	mgr.maintainSession(sess, nowNano+int64(1100*time.Millisecond))
+	sess.mu.Lock()
+	closedEarly := sess.closed
+	sess.mu.Unlock()
+	if closedEarly {
+		t.Fatal("draining VQUIC session closed early while peer RX was still active (< 500ms quiet)")
+	}
+
+	// At +1450ms: 550ms since lastRxNano (>= 500ms quiet) and past minDrainNano -> closes cleanly!
+	mgr.maintainSession(sess, nowNano+int64(1450*time.Millisecond))
+	sess.mu.Lock()
+	closedAfterQuiet := sess.closed
+	sess.mu.Unlock()
+	if !closedAfterQuiet {
+		t.Fatal("expected draining VQUIC session to close once peer RX went quiet for >= 500ms")
+	}
+}
+
+func TestPreparedRouteSenderBulkDatagramRatchetSyncDecoupling(t *testing.T) {
+	nowMs := uint64(1_760_000_000_000)
+	nowFn := func() uint64 { return nowMs }
+
+	senderDest, err := foundation.GenerateLocalDestination()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer senderDest.ReleaseSensitive()
+	recvDest, err := foundation.GenerateLocalDestination()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer recvDest.ReleaseSensitive()
+	senderRatchet, err := dataplanegarlic.NewRatchetManager(senderDest, dataplanegarlic.RatchetConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer senderRatchet.ReleaseSensitive()
+	recvRatchet, err := dataplanegarlic.NewRatchetManager(recvDest, dataplanegarlic.RatchetConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer recvRatchet.ReleaseSensitive()
+
+	var blocksMu sync.Mutex
+	var unreliableCalls, reliableCalls atomic.Int32
+	rt := dataplanetunnel.NewRuntime(dataplanetunnel.RuntimeConfig{Now: nowFn})
+	token, err := rt.RegisterOutbound(dataplanetunnel.OutboundCircuit{ID: 10, NextTunnelID: 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.RemoveCircuit(token)
+
+	// Capture reliable vs unreliable tunnel blocks to verify NextKey decoupling
+	// and the 100ms reliable DH sync throttle.
+	const garlicOffset = foundation.I2NPStandardHeaderLen + 4
+	var reliablePkts, unreliablePkts [][]byte
+	tunnelWriter := preparedTestWriter(func(_ context.Context, _ dataplanetunnel.CircuitToken, block dataplanetunnel.Block) error {
+		pkt := bytes.Clone(block.Data[garlicOffset:])
+		blocksMu.Lock()
+		if block.Unreliable {
+			unreliableCalls.Add(1)
+			unreliablePkts = append(unreliablePkts, pkt)
+		} else {
+			reliableCalls.Add(1)
+			reliablePkts = append(reliablePkts, pkt)
+		}
+		blocksMu.Unlock()
+		return nil
+	})
+
+	sender, err := NewPreparedRouteSender(PreparedRouteSenderConfig{
+		Owner:   senderDest.Hash(),
+		Garlic:  dataplanegarlic.NewSessionManager(dataplanegarlic.SessionManagerConfig{}),
+		Ratchet: senderRatchet,
+		Tunnels: tunnelWriter,
+		Now:     nowFn,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sender.ReleaseSensitive()
+
+	remote := recvDest.Hash()
+	recvPub := recvDest.X25519Public()
+	if err := sender.InstallRoute(PreparedRoute{
+		Owner:      senderDest.Hash(),
+		Remote:     remote,
+		Generation: 1,
+		KeyType:    foundation.CryptoX25519,
+		KeyData:    recvPub[:],
+		Circuit:    token,
+		Gateway:    foundation.Hash{3},
+		TunnelID:   4,
+		Expires:    nowMs + 600_000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Bootstrap NS -> NSR so sender enters ExistingSession mode.
+	bootstrapDelivery := dataplanestreamingtunnel.Delivery{
+		From:     senderDest.Hash(),
+		To:       remote,
+		Protocol: dataplanedatagram.ProtocolSessionDatagram,
+		Payload:  []byte("bootstrap"),
+	}
+	if err := sender.SendTunnel(t.Context(), bootstrapDelivery); err != nil {
+		t.Fatalf("bootstrap SendTunnel: %v", err)
+	}
+	blocksMu.Lock()
+	if len(reliablePkts) == 0 {
+		blocksMu.Unlock()
+		t.Fatal("expected initial NewSession on reliable path")
+	}
+	nsPkt := reliablePkts[0]
+	blocksMu.Unlock()
+	rxBuf := make([]byte, 4096)
+	replyBuf := make([]byte, 4096)
+	nsRes, err := recvRatchet.Receive(rxBuf, replyBuf, nsPkt, nowMs)
+	if err != nil {
+		t.Fatalf("recv Receive(NS): %v", err)
+	}
+	if nsRes.Candidate != nil {
+		if _, err := recvRatchet.CommitNew(nsRes.Candidate, nsRes.Peer, nowMs); err != nil {
+			t.Fatalf("recv CommitNew: %v", err)
+		}
+	}
+	if len(nsRes.Reply) == 0 {
+		t.Fatal("expected NSR reply from receiver")
+	}
+	if _, err := senderRatchet.Receive(rxBuf, replyBuf, nsRes.Reply, nowMs); err != nil {
+		t.Fatalf("sender Receive(NSR): %v", err)
+	}
+	// Reset counters after handshake bootstrap.
+	reliableCalls.Store(0)
+	unreliableCalls.Store(0)
+	blocksMu.Lock()
+	reliablePkts = nil
+	unreliablePkts = nil
+	blocksMu.Unlock()
+
+	// Drive > 4096 bulk >900B SessionDatagram packets across the DH ratchet boundary
+	// without advancing nowMs, verifying:
+	// 1. Every bulk packet stays constant-size (no +38B/+76B inline NextKey spike),
+	// 2. Reliable DH sync fires once and is throttled by the 100ms CAS gate,
+	// 3. Advancing nowMs by 100ms allows a subsequent reliable DH sync if still pending.
+	bulkPayload := make([]byte, 1084)
+	for i := range bulkPayload {
+		bulkPayload[i] = byte(i)
+	}
+	var firstLen int
+	for i := range 4120 {
+		if err := sender.SendTunnel(t.Context(), dataplanestreamingtunnel.Delivery{
+			From:     senderDest.Hash(),
+			To:       remote,
+			Protocol: dataplanedatagram.ProtocolSessionDatagram,
+			Payload:  bulkPayload,
+		}); err != nil {
+			t.Fatalf("bulk SendTunnel %d: %v", i, err)
+		}
+		blocksMu.Lock()
+		pkt := unreliablePkts[len(unreliablePkts)-1]
+		blocksMu.Unlock()
+		if firstLen == 0 {
+			firstLen = len(pkt)
+		} else if len(pkt) != firstLen {
+			t.Fatalf("bulk datagram %d len = %d, want constant %d (NextKey leaked into bulk datagram)", i, len(pkt), firstLen)
+		}
+		if _, err := recvRatchet.Receive(rxBuf, replyBuf, pkt, nowMs); err != nil {
+			t.Fatalf("recv Receive(bulk %d): %v", i, err)
+		}
+	}
+	if gotRel := reliableCalls.Load(); gotRel != 1 {
+		t.Fatalf("reliable DH sync count within 0ms = %d, want 1 (100ms CAS throttle)", gotRel)
+	}
+	// Advance clock by 100ms and send one more bulk packet -> triggers a second throttled sync
+	// while NextKey is still unacknowledged; decrypting the sync on receiver delivers NextKey!
+	nowMs += 100
+	if err := sender.SendTunnel(t.Context(), dataplanestreamingtunnel.Delivery{
+		From:     senderDest.Hash(),
+		To:       remote,
+		Protocol: dataplanedatagram.ProtocolSessionDatagram,
+		Payload:  bulkPayload,
+	}); err != nil {
+		t.Fatalf("bulk SendTunnel after 100ms: %v", err)
+	}
+	if gotRel := reliableCalls.Load(); gotRel != 2 {
+		t.Fatalf("reliable DH sync count after +100ms = %d, want 2", gotRel)
+	}
+	blocksMu.Lock()
+	syncPkt := reliablePkts[0]
+	blocksMu.Unlock()
+	if _, err := recvRatchet.Receive(rxBuf, replyBuf, syncPkt, nowMs); err != nil {
+		t.Fatalf("recv Receive(reliable DH sync): %v", err)
+	}
 }

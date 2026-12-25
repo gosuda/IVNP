@@ -494,34 +494,7 @@ func PinClassPolicy(classes SNIClassMask, kind TransportKind, seed [32]byte, den
 }
 
 func collectCohorts(classes SNIClassMask, kind TransportKind, denied SNIProviderMask, requirePQ bool) []sniCohortGroup {
-	var groups []sniCohortGroup
-	indexByName := make(map[string]int, 16)
-	for _, entry := range defaultSNIDatabase {
-		if !entry.ActiveInVersion(SNIDBVersion) || !entry.MatchesTransport(kind) {
-			continue
-		}
-		if entry.Class&classes == 0 {
-			continue
-		}
-		if denied != 0 && entry.Provider&denied != 0 {
-			continue
-		}
-		if requirePQ && !entry.SupportsServerPQ() {
-			continue
-		}
-		if idx, exists := indexByName[entry.Cohort]; exists {
-			groups[idx].entries = append(groups[idx].entries, entry)
-			continue
-		}
-		indexByName[entry.Cohort] = len(groups)
-		groups = append(groups, sniCohortGroup{
-			name:     entry.Cohort,
-			class:    entry.Class,
-			provider: entry.Provider,
-			entries:  []SNIProfile{entry},
-		})
-	}
-	return groups
+	return collectCohortsMatching(classes, kind, denied, requirePQ, nil)
 }
 
 func pickWeightedCohort(cohorts []sniCohortGroup, roll uint64) sniCohortGroup {

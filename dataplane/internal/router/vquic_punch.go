@@ -466,8 +466,7 @@ func (m *VQUICManager) openPunchedOutbound(ctx context.Context, req VQUICPunchDi
 			return admitErr
 		}
 	}
-	localInfo := bindings.LocalInfo.Snapshot()
-	localRI, _, clientSigner, err := snapshotLocalVeilInfo(bindings.LocalInfo, m.signControl, m.networkID, ErrVQUICManagerConfig)
+	localInfo, localRI, _, clientSigner, err := snapshotLocalVeilInfo(bindings.LocalInfo, m.signControl, m.networkID, ErrVQUICManagerConfig)
 	if err != nil {
 		return err
 	}

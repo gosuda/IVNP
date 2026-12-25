@@ -2,6 +2,7 @@ package veil
 
 import (
 	"bytes"
+	"errors"
 	"slices"
 	"testing"
 	"time"
@@ -255,5 +256,51 @@ func TestSNIPickerExpireAffinityNoCooldownPenalty(t *testing.T) {
 	}
 	if cooledDown {
 		t.Fatal("expected ExpireAffinity NOT to place host on failure cooldown")
+	}
+}
+
+func TestRICacheTicketIdleGapPreservesValidTicket(t *testing.T) {
+	issuer := NewRICacheTicketIssuer()
+	t0 := time.Unix(1_760_000_000, 0).UTC()
+	aad := BuildRICacheTicketAAD(RICacheTicketAADParams{
+		ServerRouterHash:   [32]byte{1},
+		ServerStaticPublic: [32]byte{2},
+		ShortID:            [ShortIDSize]byte{3},
+		NetworkID:          105,
+		Transport:          TransportVQUIC,
+	})
+	claims := RICacheTicketClaims{
+		ClientRouterHash:    [32]byte{9},
+		ClientRISHA256:      [32]byte{8},
+		ClientSigningPubKey: [32]byte{7},
+		SigningKeyType:      7,
+		OrigFullRIAuthUnix:  t0.Unix(),
+		IssuedAtUnix:        t0.Unix(),
+		AdmissionGen:        1,
+	}
+	// Seed curKey at t0, then issue a ticket at t0 + 44m under curKey.
+	if _, err := issuer.Issue(claims, aad, t0); err != nil {
+		t.Fatalf("seed Issue: %v", err)
+	}
+	tIssue := t0.Add(44 * time.Minute)
+	claims.IssuedAtUnix = tIssue.Unix()
+	ticket, err := issuer.Issue(claims, aad, tIssue)
+	if err != nil {
+		t.Fatalf("Issue at +44m: %v", err)
+	}
+	// Idle server gap until t0 + 91m (ticket is 47m old, well within 90m TTL).
+	opened, usedPrev, err := issuer.Open(ticket[:], aad, t0.Add(91*time.Minute))
+	if err != nil {
+		t.Fatalf("Open after 91m idle gap failed: %v", err)
+	}
+	if !usedPrev {
+		t.Fatal("expected ticket issued under demoted curKey to report usedPrev=true")
+	}
+	if opened.ClientRouterHash != claims.ClientRouterHash {
+		t.Fatal("opened claims mismatch")
+	}
+	// Once past curRotatedAt + 135m (45m rotate + 90m TTL), curKey is fully dropped.
+	if _, _, err := issuer.Open(ticket[:], aad, t0.Add(136*time.Minute)); !errors.Is(err, ErrRICacheTicketKeyUnknown) {
+		t.Fatalf("Open past 135m = %v, want ErrRICacheTicketKeyUnknown", err)
 	}
 }

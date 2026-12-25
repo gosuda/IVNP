@@ -38,8 +38,12 @@ const (
 	vtlsDrainOverlapMax  = 3500 * time.Millisecond
 	vtlsDrainHardKillPad = 1000 * time.Millisecond
 
-	vquicDrainOverlapMin = 1000 * time.Millisecond
-	vquicDrainOverlapMax = 2500 * time.Millisecond
+	vquicDrainOverlapMin    = 1000 * time.Millisecond
+	vquicDrainOverlapMax    = 2500 * time.Millisecond
+	vquicDrainRxQuietWindow = 500 * time.Millisecond
+
+	veilRIFreshMaxAgeMillis    = uint64(veil.RICacheTicketMaxAge / time.Millisecond)
+	veilRIFreshMaxFutureMillis = uint64(veil.RICacheMaxFutureSkew / time.Millisecond)
 )
 
 type veilRotationThresholds struct {
@@ -148,6 +152,8 @@ type veilLocalRIHashTracker struct {
 	// +checklocks:mu
 	curIdentityDigest [32]byte
 	// +checklocks:mu
+	curPublished uint64
+	// +checklocks:mu
 	prevRIHash [32]byte
 	// +checklocks:mu
 	hasPrev bool
@@ -156,17 +162,24 @@ type veilLocalRIHashTracker struct {
 func (t *veilLocalRIHashTracker) Observe(info foundation.NetworkDatabaseRouterInfo) [32]byte {
 	riHash := sha256.Sum256(info.Bytes())
 	idDigest := localRIIdentityDigest(info)
+	published := info.Published
 	t.mu.Lock()
 	if riHash != t.curRIHash {
-		if t.curRIHash != ([32]byte{}) && idDigest == t.curIdentityDigest {
-			t.prevRIHash = t.curRIHash
+		if t.curRIHash == ([32]byte{}) || published >= t.curPublished || idDigest != t.curIdentityDigest {
+			if t.curRIHash != ([32]byte{}) && idDigest == t.curIdentityDigest {
+				t.prevRIHash = t.curRIHash
+				t.hasPrev = true
+			} else {
+				t.prevRIHash = [32]byte{}
+				t.hasPrev = false
+			}
+			t.curRIHash = riHash
+			t.curIdentityDigest = idDigest
+			t.curPublished = published
+		} else if !t.hasPrev && idDigest == t.curIdentityDigest {
+			t.prevRIHash = riHash
 			t.hasPrev = true
-		} else {
-			t.prevRIHash = [32]byte{}
-			t.hasPrev = false
 		}
-		t.curRIHash = riHash
-		t.curIdentityDigest = idDigest
 	}
 	t.mu.Unlock()
 	return riHash
@@ -196,8 +209,65 @@ func isTicketRetryableError(err error, ctxErr error) bool {
 		errors.Is(err, syscall.ECONNRESET) ||
 		errors.Is(err, syscall.EPIPE) ||
 		errors.Is(err, dataplanevtls.ErrClosed) ||
-		errors.Is(err, errVQUICTicketClosed) ||
-		errors.Is(err, ErrVQUICPeer)
+		errors.Is(err, errVQUICTicketClosed)
+}
+
+func issueVeilNewRICacheTicket(
+	issuer *veil.RICacheTicketIssuer,
+	clientSupportsRICache bool,
+	peerInfo foundation.NetworkDatabaseRouterInfo,
+	rawClientRI []byte,
+	usedTicket bool,
+	ticketRes veilTicketVerifyResult,
+	aad [veil.RICacheTicketAADSize]byte,
+	admitGen uint64,
+	now time.Time,
+) ([veil.RICacheTicketSize]byte, bool) {
+	var zero [veil.RICacheTicketSize]byte
+	if issuer == nil || !clientSupportsRICache {
+		return zero, false
+	}
+	signingPub, signingKind, ok := extractRICacheSigningPubKey(peerInfo)
+	if !ok {
+		return zero, false
+	}
+	nowUnix := now.Unix()
+	var claims veil.RICacheTicketClaims
+	if !usedTicket {
+		if len(rawClientRI) == 0 {
+			return zero, false
+		}
+		claims = veil.RICacheTicketClaims{
+			ClientRouterHash:    peerInfo.Hash(),
+			ClientRISHA256:      sha256.Sum256(rawClientRI),
+			ClientSigningPubKey: signingPub,
+			SigningKeyType:      uint16(signingKind),
+			OrigFullRIAuthUnix:  nowUnix,
+			IssuedAtUnix:        nowUnix,
+			AdmissionGen:        admitGen,
+		}
+	} else {
+		needsRefresh := ticketRes.usedPrevKey || nowUnix-ticketRes.claims.IssuedAtUnix >= int64(veil.RICacheKeyRotateInterval/time.Second)
+		withinChainCap := nowUnix-ticketRes.claims.OrigFullRIAuthUnix < int64(veil.RICacheRefreshMargin/time.Second)
+		if !needsRefresh || !withinChainCap {
+			return zero, false
+		}
+		claims = veil.RICacheTicketClaims{
+			ClientRouterHash:    peerInfo.Hash(),
+			ClientRISHA256:      ticketRes.claims.ClientRISHA256,
+			ClientSigningPubKey: signingPub,
+			SigningKeyType:      uint16(signingKind),
+			OrigFullRIAuthUnix:  ticketRes.claims.OrigFullRIAuthUnix,
+			IssuedAtUnix:        nowUnix,
+			AdmissionGen:        admitGen,
+		}
+	}
+	ticket, err := issuer.Issue(claims, aad, now)
+	claims.Wipe()
+	if err != nil {
+		return zero, false
+	}
+	return ticket, true
 }
 
 type veilTicketVerifyResult struct {
@@ -297,6 +367,18 @@ func verifyVeilClientTicket(
 		claims.Wipe()
 		return res, errRICacheMiss
 	}
+	nowMillis := uint64(max(now.UnixMilli(), 0))
+	if cachedRI.Published > nowMillis {
+		if cachedRI.Published-nowMillis > veilRIFreshMaxFutureMillis {
+			clear(cachedRaw)
+			claims.Wipe()
+			return res, errRICacheMiss
+		}
+	} else if nowMillis-cachedRI.Published > veilRIFreshMaxAgeMillis {
+		clear(cachedRaw)
+		claims.Wipe()
+		return res, errRICacheMiss
+	}
 
 	if admitFn != nil {
 		request := PeerAdmission{
@@ -367,27 +449,27 @@ func snapshotLocalVeilInfo(
 	signControl func([]byte) ([]byte, error),
 	networkID uint8,
 	configErr error,
-) (riBytes []byte, localHash foundation.Hash, signer veil.ClientAuthSigner, err error) {
+) (info foundation.NetworkDatabaseRouterInfo, riBytes []byte, localHash foundation.Hash, signer veil.ClientAuthSigner, err error) {
 	if local == nil {
-		return nil, foundation.Hash{}, nil, configErr
+		return foundation.NetworkDatabaseRouterInfo{}, nil, foundation.Hash{}, nil, configErr
 	}
-	info := local.Snapshot()
+	info = local.Snapshot()
 	raw := info.Bytes()
 	if len(raw) == 0 || !routerInfoMatchesNetwork(info, networkID) {
-		return nil, foundation.Hash{}, nil, configErr
+		return foundation.NetworkDatabaseRouterInfo{}, nil, foundation.Hash{}, nil, configErr
 	}
 	valid, verifyErr := info.Verify()
 	if verifyErr != nil || !valid {
-		return nil, foundation.Hash{}, nil, configErr
+		return foundation.NetworkDatabaseRouterInfo{}, nil, foundation.Hash{}, nil, configErr
 	}
 	kind := info.Identity.SigningKeyType()
 	sigLen, ok := kind.SignatureLen()
 	if !ok || !allowedVeilClientAuthSigningType(kind) || sigLen == 0 || sigLen > veil.ClientAuthMaxSignatureBytes {
-		return nil, foundation.Hash{}, nil, configErr
+		return foundation.NetworkDatabaseRouterInfo{}, nil, foundation.Hash{}, nil, configErr
 	}
 	signFn, ok := resolveRouterControlSigner(signControl, local)
 	if !ok {
-		return nil, foundation.Hash{}, nil, configErr
+		return foundation.NetworkDatabaseRouterInfo{}, nil, foundation.Hash{}, nil, configErr
 	}
 	clientSigner := func(preimage []byte) ([]byte, error) {
 		sig, signErr := signFn(preimage)
@@ -400,7 +482,7 @@ func snapshotLocalVeilInfo(
 		}
 		return sig, nil
 	}
-	return append([]byte(nil), raw...), info.Hash(), clientSigner, nil
+	return info, append([]byte(nil), raw...), info.Hash(), clientSigner, nil
 }
 
 func verifyVeilClientAuth(

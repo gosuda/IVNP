@@ -45,7 +45,6 @@ var (
 var (
 	ErrRICacheTicketKeyUnknown = errors.New("veil: router info cache ticket key unknown")
 	ErrRICacheTicketInvalid    = errors.New("veil: invalid router info cache ticket")
-	ErrRICacheTicketExpired    = errors.New("veil: router info cache ticket expired")
 )
 
 // RICacheTicketAADParams binds an RICacheTicket to one server identity,
@@ -134,8 +133,10 @@ func (r *RICacheTicketIssuer) rotateLocked(now time.Time) error {
 		if now.Sub(r.curRotatedAt) < RICacheKeyRotateInterval {
 			return nil
 		}
-		// If more than 2 rotation windows elapsed, drop stale prevKey completely.
-		if now.Sub(r.curRotatedAt) >= 2*RICacheKeyRotateInterval {
+		// Only drop old curKey without demoting to prevKey once the latest ticket
+		// that could have been issued under curKey (curRotatedAt + 45m) is past
+		// its 90m lifetime (curRotatedAt + 135m).
+		if now.Sub(r.curRotatedAt) >= RICacheKeyRotateInterval+RICacheTicketMaxAge {
 			clear(r.prevKey[:])
 			clear(r.prevKeyID[:])
 			r.hasPrev = false

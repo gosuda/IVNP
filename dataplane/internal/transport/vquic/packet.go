@@ -943,7 +943,7 @@ func ParseFramesInto(payload []byte, out *ParsedFrames, copyData bool) error {
 				return ErrMalformedPacket
 			}
 			riLen := int(binary.BigEndian.Uint16(payload[:2]))
-			if len(payload) < 2+riLen {
+			if riLen == 0 || len(payload) < 2+riLen {
 				return ErrMalformedPacket
 			}
 			ri := payload[2 : 2+riLen]
