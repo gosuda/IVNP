@@ -385,3 +385,348 @@ func TestVTLSPartitionAuthDomainIsolation(t *testing.T) {
 		t.Fatal("expected fallback origin to accept spliced mismatched-partition connection")
 	}
 }
+
+func TestVTLSHandshakeAndSessionTrafficShaping(t *testing.T) {
+	serverStatic, err := veil.GenerateX25519Key()
+	if err != nil {
+		t.Fatal(err)
+	}
+	shortID, err := veil.ParseShortID("1122334455667788")
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverHash, signAuth, verifyAuth := testVPNVTLSAuthPair(t)
+	clientRI := bytes.Repeat([]byte("C"), 300)
+	serverRI := bytes.Repeat([]byte("S"), 300)
+
+	// 1. Handshake AppData padding: padded client + padded server add [32, 320]B
+	// padding to handshake ApplicationData records and interoperate with legacy unpadded peers.
+	captureHandshakeAppRecord := func(padClient, padServer bool) (clientAppWireLen, serverAppWireLen int) {
+		now := time.Unix(1_760_000_000, 0).UTC()
+		clock := func() time.Time { return now }
+		cRaw, sRaw := net.Pipe()
+		defer cRaw.Close()
+		defer sRaw.Close()
+
+		var cMu, sMu sync.Mutex
+		var cWrites, sWrites [][]byte
+		cSpy := &recordSizeSpyConn{
+			Conn: cRaw,
+			onWrite: func(n int) {
+				cMu.Lock()
+				cWrites = append(cWrites, make([]byte, n))
+				cMu.Unlock()
+			},
+		}
+		sSpy := &recordSizeSpyConn{
+			Conn: sRaw,
+			onWrite: func(n int) {
+				sMu.Lock()
+				sWrites = append(sWrites, make([]byte, n))
+				sMu.Unlock()
+			},
+		}
+		type srvRes struct {
+			sess *Session
+			err  error
+		}
+		srvDone := make(chan srvRes, 1)
+		go func() {
+			s, _, hsErr := ServerHandshake(t.Context(), sSpy, ServerConfig{
+				StaticPrivate:    serverStatic.Bytes(),
+				NetworkID:        77,
+				ShortID:          shortID,
+				AllowedSNIs:      []string{"swcdn.apple.com"},
+				LocalRouterInfo:  serverRI,
+				LocalRouterHash:  serverHash,
+				VerifyClientAuth: verifyAuth,
+				Replay:           veil.NewReplayRing(),
+				Clock:            clock,
+				PadSmallRecords:  padServer,
+			})
+			srvDone <- srvRes{sess: s, err: hsErr}
+		}()
+		cliSess, _, cliErr := ClientHandshake(t.Context(), cSpy, ClientConfig{
+			ServerStaticPublic: serverStatic.PublicKey().Bytes(),
+			ServerRouterHash:   serverHash,
+			NetworkID:          77,
+			ShortID:            shortID,
+			SNI:                "swcdn.apple.com",
+			LocalRouterInfo:    clientRI,
+			SignClientAuth:     signAuth,
+			Clock:              clock,
+			PadSmallRecords:    padClient,
+		})
+		if cliErr != nil {
+			t.Fatalf("ClientHandshake(padC=%t, padS=%t): %v", padClient, padServer, cliErr)
+		}
+		defer cliSess.Close()
+		srv := <-srvDone
+		if srv.err != nil {
+			t.Fatalf("ServerHandshake(padC=%t, padS=%t): %v", padClient, padServer, srv.err)
+		}
+		defer srv.sess.Close()
+
+		cMu.Lock()
+		clientAppWireLen = len(cWrites[len(cWrites)-1])
+		cMu.Unlock()
+		sMu.Lock()
+		serverAppWireLen = len(sWrites[len(sWrites)-1])
+		sMu.Unlock()
+		return clientAppWireLen, serverAppWireLen
+	}
+
+	baseC, baseS := captureHandshakeAppRecord(false, false)
+	padC, padS := captureHandshakeAppRecord(true, true)
+	if deltaC := padC - baseC; deltaC < 32 || deltaC > 320 {
+		t.Fatalf("client handshake AppData pad = %d, want in [32, 320]", deltaC)
+	}
+	if deltaS := padS - baseS; deltaS < 32 || deltaS > 320 {
+		t.Fatalf("server handshake AppData pad = %d, want in [32, 320]", deltaS)
+	}
+	// Legacy unpadded client <-> padded server interop.
+	_, _ = captureHandshakeAppRecord(false, true)
+
+	// 2. Post-handshake shaping with injectable fake clock.
+	var clockMu sync.Mutex
+	fakeNow := time.Unix(1_760_000_000, 0).UTC()
+	fakeClock := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return fakeNow
+	}
+	advanceClock := func(d time.Duration) {
+		clockMu.Lock()
+		fakeNow = fakeNow.Add(d)
+		clockMu.Unlock()
+	}
+
+	cRaw, sRaw := net.Pipe()
+	defer cRaw.Close()
+	defer sRaw.Close()
+	var spyMu sync.Mutex
+	var cliSizes, srvSizes []int
+	cSpy := &recordSizeSpyConn{
+		Conn: cRaw,
+		onWrite: func(n int) {
+			spyMu.Lock()
+			cliSizes = append(cliSizes, n)
+			spyMu.Unlock()
+		},
+	}
+	sSpy := &recordSizeSpyConn{
+		Conn: sRaw,
+		onWrite: func(n int) {
+			spyMu.Lock()
+			srvSizes = append(srvSizes, n)
+			spyMu.Unlock()
+		},
+	}
+
+	var sendSecret, recvSecret [32]byte
+	sendSecret[0] = 0x11
+	recvSecret[0] = 0x22
+	cliSendC, err := newTrafficCipher(veil.CipherSuiteAES128GCM, sendSecret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cliRecvC, err := newTrafficCipher(veil.CipherSuiteAES128GCM, recvSecret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srvSendC, err := newTrafficCipher(veil.CipherSuiteAES128GCM, recvSecret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srvRecvC, err := newTrafficCipher(veil.CipherSuiteAES128GCM, sendSecret)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cliSess := newSessionWithCiphers(cSpy, veil.GroupX25519, cliSendC, cliRecvC, nil, vtlsSessionOptions{
+		clock:           fakeClock,
+		padSmallRecords: true,
+		isServer:        false,
+	})
+	defer cliSess.Close()
+	srvSess := newSessionWithCiphers(sSpy, veil.GroupX25519, srvSendC, srvRecvC, nil, vtlsSessionOptions{
+		clock:           fakeClock,
+		padSmallRecords: true,
+		isServer:        true,
+	})
+	defer srvSess.Close()
+
+	sendAndRead := func(sender, receiver *Session, frameType uint8, payload []byte, sizes *[]int) []int {
+		spyMu.Lock()
+		before := len(*sizes)
+		spyMu.Unlock()
+		errCh := make(chan error, 1)
+		go func() { errCh <- sender.WriteFrameSync(t.Context(), frameType, payload) }()
+		ft, got, readErr := receiver.ReadFrame()
+		if readErr != nil || ft != frameType || !bytes.Equal(got, payload) {
+			t.Fatalf("ReadFrame = (ft=%d, len=%d, err=%v)", ft, len(got), readErr)
+		}
+		if writeErr := <-errCh; writeErr != nil {
+			t.Fatalf("WriteFrameSync: %v", writeErr)
+		}
+		spyMu.Lock()
+		out := append([]int(nil), (*sizes)[before:]...)
+		spyMu.Unlock()
+		return out
+	}
+
+	// 2a. 1040B TunnelData-sized frames (1037B payload + 3B header = 1040B plaintext)
+	// receive variable padding (> 1062B unpadded wire length).
+	tunnelPayload := bytes.Repeat([]byte{0x42}, 1037)
+	unpaddedTunnelWire := tlsRecordHeaderLen + 1040 + 1 + aeadTagLen
+	var tunnelPadded int
+	for range 24 {
+		advanceClock(5 * time.Millisecond)
+		recs := sendAndRead(cliSess, srvSess, FrameI2NP, tunnelPayload, &cliSizes)
+		if len(recs) != 1 {
+			t.Fatalf("1040B TunnelData emitted %d records, want 1", len(recs))
+		}
+		if recs[0] > unpaddedTunnelWire {
+			tunnelPadded++
+		}
+	}
+	if tunnelPadded == 0 {
+		t.Fatalf("expected 1040B TunnelData records to receive shaping padding (> %d B)", unpaddedTunnelWire)
+	}
+
+	// 2b. Full 16383B bulk record (16380B payload + 3B header) emits exact 16405B (0B padding).
+	fullPayload := bytes.Repeat([]byte{0x55}, maxAppRecordPayload-frameHeaderLen)
+	advanceClock(5 * time.Millisecond)
+	bulkRecs := sendAndRead(cliSess, srvSess, FrameI2NP, fullPayload, &cliSizes)
+	if len(bulkRecs) != 1 || bulkRecs[0] != maxTLSRecordWire {
+		t.Fatalf("16383B bulk record wire sizes = %v, want [%d]", bulkRecs, maxTLSRecordWire)
+	}
+
+	// 2c. Keepalive-only record receives 0B extra shaper padding and does NOT suppress
+	// post-idle boost re-arming. Because ReadFrame transparently consumes FrameKeepalive,
+	// pair each keepalive write with the follow-up FrameI2NP write on a concurrent reader.
+	kaPayload := bytes.Repeat([]byte{0x00}, 20)
+	unpaddedKAWire := tlsRecordHeaderLen + frameHeaderLen + len(kaPayload) + 1 + aeadTagLen
+	smallPayload := bytes.Repeat([]byte{0x77}, 32)
+	unpaddedSmallWire := tlsRecordHeaderLen + frameHeaderLen + len(smallPayload) + 1 + aeadTagLen
+
+	sendKeepaliveThenI2NP := func() (kaWire int, firstI2NPWire int) {
+		spyMu.Lock()
+		before := len(cliSizes)
+		spyMu.Unlock()
+		errCh := make(chan error, 1)
+		go func() {
+			if err := cliSess.WriteFrameSync(t.Context(), FrameKeepalive, kaPayload); err != nil {
+				errCh <- err
+				return
+			}
+			advanceClock(10 * time.Millisecond)
+			errCh <- cliSess.WriteFrameSync(t.Context(), FrameI2NP, smallPayload)
+		}()
+		ft, got, readErr := srvSess.ReadFrame()
+		if readErr != nil || ft != FrameI2NP || !bytes.Equal(got, smallPayload) {
+			t.Fatalf("ReadFrame after keepalive = (ft=%d, len=%d, err=%v)", ft, len(got), readErr)
+		}
+		if writeErr := <-errCh; writeErr != nil {
+			t.Fatalf("WriteFrameSync keepalive+I2NP: %v", writeErr)
+		}
+		spyMu.Lock()
+		out := append([]int(nil), cliSizes[before:]...)
+		spyMu.Unlock()
+		if len(out) != 2 {
+			t.Fatalf("keepalive + follow-up I2NP emitted %d records (%v), want 2", len(out), out)
+		}
+		return out[0], out[1]
+	}
+
+	var sawBoostAfterKA bool
+	for attempt := range 2 {
+		advanceClock(5 * time.Second)
+		kaWire, firstI2NP := sendKeepaliveThenI2NP()
+		if kaWire != unpaddedKAWire {
+			t.Fatalf("attempt %d keepalive-only wire = %d, want exact %d (0B shaper pad)", attempt, kaWire, unpaddedKAWire)
+		}
+		if firstI2NP-unpaddedSmallWire > vtlsSteadyMaxPad {
+			sawBoostAfterKA = true
+		}
+		for range 11 {
+			advanceClock(5 * time.Millisecond)
+			recs := sendAndRead(cliSess, srvSess, FrameI2NP, smallPayload, &cliSizes)
+			if len(recs) == 1 && recs[0]-unpaddedSmallWire > vtlsSteadyMaxPad {
+				sawBoostAfterKA = true
+			}
+		}
+		if sawBoostAfterKA {
+			break
+		}
+	}
+	if !sawBoostAfterKA {
+		t.Fatal("keepalive suppressed post-idle burst re-arming (never exceeded steadyMaxPad=144)")
+	}
+
+	// 2d. Multi-record FrameI2NP whose continuation tail starts with 0x03 (FrameKeepalive)
+	// must NOT be misclassified as keepalive-only.
+	multiPayload := bytes.Repeat([]byte{FrameKeepalive}, maxAppRecordPayload+128)
+	tailPlainLen := frameHeaderLen + len(multiPayload) - maxAppRecordPayload
+	unpaddedTailWire := tlsRecordHeaderLen + tailPlainLen + 1 + aeadTagLen
+	var tailPadded bool
+	for range 12 {
+		advanceClock(5 * time.Millisecond)
+		recs := sendAndRead(cliSess, srvSess, FrameI2NP, multiPayload, &cliSizes)
+		if len(recs) != 2 {
+			t.Fatalf("multi-record FrameI2NP emitted %d records, want 2", len(recs))
+		}
+		if recs[0] != maxTLSRecordWire {
+			t.Fatalf("first record of multi-record FrameI2NP = %d, want %d", recs[0], maxTLSRecordWire)
+		}
+		if recs[1] > unpaddedTailWire {
+			tailPadded = true
+			break
+		}
+	}
+	if !tailPadded {
+		t.Fatal("multi-record FrameI2NP continuation starting with 0x03 was misclassified as keepalive-only")
+	}
+
+	// 2e. Server boostCeiling (4096) allows >144B padding on 1500B burst records,
+	// whereas client boostCeiling (1400) falls through to steadyMaxPad (<= 144B).
+	advanceClock(5 * time.Second)
+	midPayload := bytes.Repeat([]byte{0x88}, 1500-frameHeaderLen)
+	unpaddedMidWire := tlsRecordHeaderLen + 1500 + 1 + aeadTagLen
+	var srvMidBoost bool
+	for range 12 {
+		advanceClock(5 * time.Millisecond)
+		recs := sendAndRead(srvSess, cliSess, FrameI2NP, midPayload, &srvSizes)
+		if len(recs) == 1 && recs[0]-unpaddedMidWire > vtlsSteadyMaxPad {
+			srvMidBoost = true
+		}
+	}
+	if !srvMidBoost {
+		t.Fatal("expected server 1500B burst records to exceed steadyMaxPad=144 under 4096B server boostCeiling")
+	}
+	advanceClock(5 * time.Second)
+	for range 12 {
+		advanceClock(5 * time.Millisecond)
+		recs := sendAndRead(cliSess, srvSess, FrameI2NP, midPayload, &cliSizes)
+		if len(recs) == 1 && recs[0]-unpaddedMidWire > vtlsSteadyMaxPad {
+			t.Fatalf("client 1500B record pad = %d exceeded steadyMaxPad %d", recs[0]-unpaddedMidWire, vtlsSteadyMaxPad)
+		}
+	}
+}
+
+func BenchmarkVTLSSealRecordInPlaceWithPadding(b *testing.B) {
+	var secret [32]byte
+	secret[0] = 0x42
+	c, err := newTrafficCipher(veil.CipherSuiteAES128GCM, secret)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer c.Wipe()
+	buf := make([]byte, maxTLSRecordWire)
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := c.SealRecordInPlaceWithPadding(buf, 1040, 48, veil.TLSRecordApplicationData); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

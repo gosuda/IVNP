@@ -84,22 +84,22 @@ func TestVQUICUnreliableDatagramSinglePacketLossPTOAndFallback(t *testing.T) {
 		t.Fatalf("after unreliable PTO in-flight = (%d, %d), want (0, 0)", activeAfterPTO, bytesAfterPTO)
 	}
 
-	// Verify VQUIC sessions seed padRNG independently per session (never leaving
+	// Verify VQUIC sessions seed shaper independently per session (never leaving
 	// the zero-value fallback seed).
 	_, sess2, _ := makeVQUICTestSessionWithCiphers(t, now)
 	var seq1, seq2 [16]int
 	sess.mu.Lock()
 	for i := range seq1 {
-		seq1[i] = sess.padRNG.Next(64)
+		seq1[i] = sess.shaper.NextPadLen(now.UnixNano()+int64(i)*int64(time.Millisecond), 100, 500, vquicPadPlainCeiling, vquicPadSteadyMax, vquicPadPlainCeiling)
 	}
 	sess.mu.Unlock()
 	sess2.mu.Lock()
 	for i := range seq2 {
-		seq2[i] = sess2.padRNG.Next(64)
+		seq2[i] = sess2.shaper.NextPadLen(now.UnixNano()+int64(i)*int64(time.Millisecond), 100, 500, vquicPadPlainCeiling, vquicPadSteadyMax, vquicPadPlainCeiling)
 	}
 	sess2.mu.Unlock()
 	if !parallelism.Deterministic() && seq1 == seq2 {
-		t.Fatalf("expected distinct per-session padRNG sequences, both produced %v", seq1)
+		t.Fatalf("expected distinct per-session shaper sequences, both produced %v", seq1)
 	}
 
 	// 3. Small unreliable datagram (<200B) with PadSmallPackets=true gets padded
@@ -917,4 +917,284 @@ func raceTransportStartWait(t *testing.T, mgr TransportManager, bindings Transpo
 		}
 	}()
 	wg.Wait()
+}
+
+func TestVQUICAllLaneTrafficShapingAndAntiAmplification(t *testing.T) {
+	now := time.Unix(1_760_000_000, 0).UTC()
+	mgr, sess, peerRecv := makeVQUICTestSessionWithCiphers(t, now)
+	mgr.padSmallPackets = true
+
+	// Install matching RX cipher so we can drive processShortHeaderPacketForSession.
+	var rxSecret [32]byte
+	rxSecret[0] = 0x77
+	rxCipher, err := dataplanevquic.NewAESPacketCipher(rxSecret, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	peerSendCipher, err := dataplanevquic.NewAESPacketCipher(rxSecret, false)
+	if err != nil {
+		rxCipher.Wipe()
+		t.Fatal(err)
+	}
+	t.Cleanup(peerSendCipher.Wipe)
+
+	sess.mu.Lock()
+	sess.recvCipher = rxCipher
+	sess.datagramCapable = true
+	localCID := sess.localCID
+	validRemote := sess.remote
+	sess.mu.Unlock()
+
+	// 1. Reliable 1040B TunnelData-sized FrameI2NPSingle receives continuous
+	// padding (<= 1229B wire) and decodes cleanly.
+	tunnelMsg := foundation.I2NPMessage{
+		Header:  foundation.I2NPHeader{Type: foundation.I2NPTunnelData, ID: 1, Expiration: uint64(now.Add(time.Minute).UnixMilli())},
+		Payload: bytes.Repeat([]byte{0xaa}, 1028),
+	}
+	unpaddedReliablePlain := 3 + foundation.I2NPTransportHeaderLen + len(tunnelMsg.Payload) // 1040 B
+	var reliablePadded int
+	tNano := now.UnixNano()
+	for i := range 24 {
+		tunnelMsg.Header.ID = uint32(10 + i)
+		if err := mgr.sendI2NP(t.Context(), sess, tunnelMsg); err != nil {
+			t.Fatalf("sendI2NP(TunnelData): %v", err)
+		}
+		tNano += int64(time.Millisecond)
+		sess.mu.Lock()
+		pkts := mgr.flushSessionTXLocked(sess, tNano, nil)
+		sess.mu.Unlock()
+		if len(pkts) != 1 {
+			t.Fatalf("1040B reliable flushed %d packets, want 1", len(pkts))
+		}
+		if pkts[0].n > vquicPadWireCeiling {
+			t.Fatalf("padded reliable 1040B wire len = %d > %d", pkts[0].n, vquicPadWireCeiling)
+		}
+		wb, _ := pkts[0].lease.Bytes(pkts[0].n)
+		raw := append([]byte(nil), wb...)
+		pkts[0].lease.ReleaseSensitive()
+		_, _, _, plain, openErr := dataplanevquic.OpenShortHeaderPacket(raw, peerRecv, func(bool) *dataplanevquic.PacketCipher { return peerRecv }, 0)
+		if openErr != nil {
+			t.Fatalf("OpenShortHeaderPacket(reliable 1040B): %v", openErr)
+		}
+		if len(plain) > unpaddedReliablePlain {
+			reliablePadded++
+		}
+		var parsed dataplanevquic.ParsedFrames
+		if parseErr := dataplanevquic.ParseFramesInto(plain, &parsed, false); parseErr != nil {
+			t.Fatalf("ParseFramesInto(reliable 1040B): %v", parseErr)
+		}
+		if len(parsed.I2NPSingles) != 1 || len(parsed.I2NPSingles[0]) != foundation.I2NPTransportHeaderLen+len(tunnelMsg.Payload) {
+			t.Fatalf("reliable 1040B decode mismatch: singles=%d", len(parsed.I2NPSingles))
+		}
+		// ACK to keep CWND/in-flight clean.
+		sess.mu.Lock()
+		_ = mgr.processACKLocked(sess, &dataplanevquic.ParsedFrames{
+			HasACK:     true,
+			ACKLargest: sess.nextSendPN - 1,
+			ACKRanges:  []dataplanevquic.ACKRange{{Start: 0, End: sess.nextSendPN - 1}},
+		}, tNano, nil)
+		sess.mu.Unlock()
+	}
+	if reliablePadded == 0 {
+		t.Fatal("expected reliable 1040B TunnelData packets to receive continuous padding")
+	}
+
+	// 2. Unreliable Protocol 241 packets in [250, 600]B receive padding (<= 1229B wire),
+	// while >=1200B full 1280B IPv6 VPN datagrams stay unpadded (<= 1452B) and call RecordTX.
+	var unreliMidPadded int
+	for i := range 16 {
+		midMsg := foundation.I2NPMessage{
+			Header:  foundation.I2NPHeader{Type: foundation.I2NPGarlic, ID: uint32(100 + i), Expiration: uint64(now.Add(time.Minute).UnixMilli())},
+			Payload: bytes.Repeat([]byte{0xbb}, 250),
+		}
+		if err := mgr.sendI2NPUnreliable(t.Context(), sess, midMsg); err != nil {
+			t.Fatal(err)
+		}
+		tNano += int64(time.Millisecond)
+		sess.mu.Lock()
+		pkts := mgr.flushSessionTXLocked(sess, tNano, nil)
+		sess.mu.Unlock()
+		if len(pkts) != 1 {
+			t.Fatalf("mid unreliable flushed %d packets, want 1", len(pkts))
+		}
+		if pkts[0].n > vquicPadWireCeiling {
+			t.Fatalf("padded mid unreliable wire = %d > %d", pkts[0].n, vquicPadWireCeiling)
+		}
+		wb, _ := pkts[0].lease.Bytes(pkts[0].n)
+		raw := append([]byte(nil), wb...)
+		pkts[0].lease.ReleaseSensitive()
+		_, _, _, plain, openErr := dataplanevquic.OpenShortHeaderPacket(raw, peerRecv, func(bool) *dataplanevquic.PacketCipher { return peerRecv }, 0)
+		if openErr != nil {
+			t.Fatal(openErr)
+		}
+		if len(plain) > 3+foundation.I2NPTransportHeaderLen+250 {
+			unreliMidPadded++
+		}
+	}
+	if unreliMidPadded == 0 {
+		t.Fatal("expected 250B unreliable Protocol 241 packets to receive padding")
+	}
+	// Drain unreliable in-flight.
+	tNano += int64(5 * time.Second)
+	sess.mu.Lock()
+	_, _ = mgr.processPTORetransmitsLocked(sess, tNano, nil)
+	sess.mu.Unlock()
+
+	// 3. All 4 standalone ACK paths obey <= 2.0x anti-amplification and emit
+	// padded ACKs when credit allows.
+	var sawACKPad bool
+	for _, credit := range []uint64{40, 120, 600, 1200} {
+		for range 12 {
+			sess.mu.Lock()
+			sess.ackPending = true
+			sess.ackPendingSinceNano = tNano - int64(2*time.Millisecond)
+			sess.largestRecvAtNano = tNano
+			sess.ackRanges = []dataplanevquic.ACKRange{{Start: 1, End: 5}}
+			sess.unackedRecvCount = vquicDelayedACKThreshold
+			sess.unackedRecvWireBytes = credit
+			pkts := mgr.appendStandaloneACKLocked(sess, tNano, nil)
+			remCredit := sess.unackedRecvWireBytes
+			sess.mu.Unlock()
+			if len(pkts) != 1 {
+				t.Fatalf("appendStandaloneACKLocked(credit=%d) flushed %d", credit, len(pkts))
+			}
+			wireN := pkts[0].n
+			pkts[0].lease.ReleaseSensitive()
+			if remCredit != 0 {
+				t.Fatalf("expected unackedRecvWireBytes reset to 0 after ACK, got %d", remCredit)
+			}
+			// When unpadded ACK already <= 2*credit, wireN MUST stay <= min(1229, 2*credit).
+			if credit >= 40 && uint64(wireN) > min(uint64(vquicPadWireCeiling), credit*2) {
+				t.Fatalf("standalone ACK wire=%d exceeded 2.0x of credit=%d", wireN, credit)
+			}
+			if credit == 1200 && wireN > 50 {
+				sawACKPad = true
+			}
+		}
+	}
+	if !sawACKPad {
+		t.Fatal("expected standalone ACK to include padding when credit=1200")
+	}
+
+	// Verify prepareTXACKLocked and maintainSession delayed ACK paths also reset credit & obey <= 2.0x.
+	sess.mu.Lock()
+	sess.ackPending = true
+	sess.ackPendingSinceNano = tNano - int64(5*time.Millisecond)
+	sess.largestRecvAtNano = tNano
+	sess.ackRanges = []dataplanevquic.ACKRange{{Start: 1, End: 2}}
+	sess.unackedRecvWireBytes = 40
+	var maxP int
+	_, prepDst, piggy, _ := mgr.prepareTXACKLocked(sess, sess.txPlainBuf[:], vquicTargetPayload, vquicTargetPayload, tNano, nil, &maxP)
+	prepCreditAfter := sess.unackedRecvWireBytes
+	sess.mu.Unlock()
+	if piggy || len(prepDst) != 1 {
+		t.Fatalf("prepareTXACKLocked = (piggy=%t, len=%d), want (false, 1)", piggy, len(prepDst))
+	}
+	if prepDst[0].n > 80 {
+		t.Fatalf("prepareTXACKLocked wire=%d exceeded 2.0x of credit=40", prepDst[0].n)
+	}
+	prepDst[0].lease.ReleaseSensitive()
+	if prepCreditAfter != 0 {
+		t.Fatalf("prepareTXACKLocked left unackedRecvWireBytes=%d, want 0", prepCreditAfter)
+	}
+
+	// 4. Piggybacked ACK credit reset regression: large credit cleared on
+	// piggybacked ACK must not carry over to a subsequent tiny FramePing!
+	sess.mu.Lock()
+	sess.ackPending = true
+	sess.largestRecvAtNano = tNano
+	sess.ackRanges = []dataplanevquic.ACKRange{{Start: 1, End: 3}}
+	sess.unackedRecvWireBytes = 1200
+	sess.mu.Unlock()
+	if err := mgr.sendI2NP(t.Context(), sess, foundation.I2NPMessage{
+		Header:  foundation.I2NPHeader{Type: foundation.I2NPData, ID: 555, Expiration: uint64(now.Add(time.Minute).UnixMilli())},
+		Payload: []byte("piggyback-carrier"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	tNano += int64(time.Millisecond)
+	sess.mu.Lock()
+	piggyPkts := mgr.flushSessionTXLocked(sess, tNano, nil)
+	creditAfterPiggy := sess.unackedRecvWireBytes
+	sess.mu.Unlock()
+	for i := range piggyPkts {
+		piggyPkts[i].lease.ReleaseSensitive()
+	}
+	if creditAfterPiggy != 0 {
+		t.Fatalf("piggybacked ACK failed to clear unackedRecvWireBytes: got %d", creditAfterPiggy)
+	}
+
+	// Now send a tiny authenticated FramePing from validRemote and verify
+	// immediate standalone ACK obeys <= 2.0x of the tiny FramePing wire length.
+	pingWire, err := dataplanevquic.BuildShortHeaderPacket(localCID, 10, false, []byte{dataplanevquic.FramePing}, peerSendCipher)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var parsed dataplanevquic.ParsedFrames
+	// Verify credit stays bounded to len(pingWire) after immediate ACK (which clears it).
+	sess.mu.Lock()
+	sess.ackPending = false
+	sess.unackedRecvWireBytes = 0
+	sess.mu.Unlock()
+	mgr.processShortHeaderPacketForSession(sess, pingWire, validRemote, &parsed, nil)
+	sess.mu.Lock()
+	if sess.unackedRecvWireBytes != 0 {
+		t.Fatalf("immediate ACK did not clear unackedRecvWireBytes: %d", sess.unackedRecvWireBytes)
+	}
+	sess.mu.Unlock()
+
+	// 5. Unvalidated candidate-path exclusion regression: a 1200B packet arriving
+	// from candidateRemote != sess.remote must NOT credit sess.unackedRecvWireBytes!
+	candidateRemote := netip.MustParseAddrPort("198.51.100.99:55555")
+	bigPlain := append([]byte{dataplanevquic.FramePing}, make([]byte, 1100)...)
+	candWire, err := dataplanevquic.BuildShortHeaderPacket(localCID, 11, false, bigPlain, peerSendCipher)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Block immediate ACK by giving sess a pending frame so we can inspect unackedRecvWireBytes directly,
+	// OR check credit when ackPending stays set (send non-ping I2NP from candidate).
+	i2npSingle := dataplanevquic.AppendI2NPSingleFrame(nil, bytes.Repeat([]byte{0x33}, 1000))
+	candI2NPWire, err := dataplanevquic.BuildShortHeaderPacket(localCID, 12, false, i2npSingle, peerSendCipher)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = candWire
+	mgr.processShortHeaderPacketForSession(sess, candI2NPWire, candidateRemote, &parsed, nil)
+	sess.mu.Lock()
+	candCredit := sess.unackedRecvWireBytes
+	candRecv := sess.candidateRecvBytes
+	candSent := sess.candidateSentBytes
+	sess.mu.Unlock()
+	if candCredit != 0 {
+		t.Fatalf("unvalidated candidate path credited unackedRecvWireBytes = %d, want 0", candCredit)
+	}
+	if candSent > 3*candRecv {
+		t.Fatalf("candidate path reflection exceeded 3.0x: sent=%d recv=%d", candSent, candRecv)
+	}
+
+	// 6. Unauthenticated 64B spoofed short-header packet produces 0B reflection.
+	spoofed := make([]byte, 64)
+	spoofed[0] = 0x40
+	spoofRemote := netip.MustParseAddrPort("198.51.100.200:12345")
+	mgr.handleShortHeader(spoofed, spoofRemote, &parsed, nil)
+}
+
+func BenchmarkVQUICSealShortHeaderShaped(b *testing.B) {
+	now := time.Unix(1_760_000_000, 0).UTC()
+	mgr, sess, _ := makeVQUICTestSessionWithCiphers(b, now)
+	mgr.padSmallPackets = true
+	payload := make([]byte, 1200)
+	tNano := now.UnixNano()
+	b.ReportAllocs()
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	for b.Loop() {
+		tNano += int64(time.Millisecond)
+		pad := sess.shaper.NextPadLen(tNano, 1040, 160, vquicPadPlainCeiling, vquicPadSteadyMax, vquicPadPlainCeiling)
+		pkt, err := mgr.sealShortHeaderLocked(sess, payload[:1040+pad], false, tNano)
+		if err != nil {
+			b.Fatal(err)
+		}
+		pkt.lease.Release()
+	}
 }

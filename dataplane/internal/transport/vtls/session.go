@@ -19,8 +19,10 @@ const (
 	minKeyUpdateBytes = 128 << 20 // 128 MiB minimum before automatic KeyUpdate
 	maxKeyUpdateBytes = 512 << 20 // 512 MiB maximum before automatic KeyUpdate
 
-	vtlsSmallRecordThreshold = 256
-	vtlsMaxSmallRecordPad    = 64
+	vtlsSteadyPadThreshold = 2176
+	vtlsSteadyMaxPad       = 144
+	vtlsClientBoostCeiling = 1400
+	vtlsServerBoostCeiling = 4096
 
 	initialWriteQueueCap = 16
 	writeQueueCapacity   = 64
@@ -39,14 +41,15 @@ var (
 )
 
 type vtlsWriteReq struct {
-	lease      *pool.Lease
-	done       chan error
-	n          int
-	inline     [frameHeaderLen]byte
-	useInline  bool
-	keyUpdate  bool
-	requestUpd bool
-	flushSync  bool
+	lease       *pool.Lease
+	done        chan error
+	n           int
+	inline      [frameHeaderLen]byte
+	useInline   bool
+	isKeepalive bool
+	keyUpdate   bool
+	requestUpd  bool
+	flushSync   bool
 }
 
 type vtlsWriteQueue struct {
@@ -78,10 +81,13 @@ type Session struct {
 
 	// Owned exclusively by writeLoop until writeDone closes.
 	sendCipher      *TrafficCipher
+	clock           func() time.Time
+	epoch           time.Time
 	sentSinceRotate uint64
 	keyUpdateTarget uint64
-	padRNG          veil.SmallPadRNG
+	shaper          veil.TrafficShaper
 	padSmallRecords bool
+	isServer        bool
 	sendRotations   atomic.Uint64
 
 	writeQueue vtlsWriteQueue
@@ -121,11 +127,20 @@ type Session struct {
 	closeOnce        sync.Once
 }
 
-func (s *Session) nextSmallRecordPadLen(plainLen, maxExtra int) int {
-	if !s.padSmallRecords || plainLen >= vtlsSmallRecordThreshold || maxExtra <= 0 {
+func (s *Session) nextRecordPadLen(plainLen, maxExtra int, hasNonKeepalive bool) int {
+	if !s.padSmallRecords || !hasNonKeepalive {
 		return 0
 	}
-	return s.padRNG.Next(min(vtlsMaxSmallRecordPad, maxExtra))
+	nowNano := int64(s.clock().Sub(s.epoch))
+	if maxExtra <= 0 {
+		s.shaper.RecordTX(nowNano)
+		return 0
+	}
+	boostCeiling := vtlsClientBoostCeiling
+	if s.isServer {
+		boostCeiling = vtlsServerBoostCeiling
+	}
+	return s.shaper.NextPadLen(nowNano, plainLen, maxExtra, vtlsSteadyPadThreshold, vtlsSteadyMaxPad, boostCeiling)
 }
 
 func nextKeyUpdateTarget() uint64 {
@@ -133,6 +148,12 @@ func nextKeyUpdateTarget() uint64 {
 	_, _ = rand.Read(b[:])
 	span := uint64(maxKeyUpdateBytes - minKeyUpdateBytes)
 	return minKeyUpdateBytes + (binary.LittleEndian.Uint64(b[:]) % span)
+}
+
+type vtlsSessionOptions struct {
+	clock           func() time.Time
+	padSmallRecords bool
+	isServer        bool
 }
 
 func newSession(conn net.Conn, suite uint16, negotiatedGroup uint16, sendSecret, recvSecret [32]byte) (*Session, error) {
@@ -145,10 +166,10 @@ func newSession(conn net.Conn, suite uint16, negotiatedGroup uint16, sendSecret,
 		sendCipher.Wipe()
 		return nil, err
 	}
-	return newSessionWithCiphers(conn, negotiatedGroup, sendCipher, recvCipher, nil, false), nil
+	return newSessionWithCiphers(conn, negotiatedGroup, sendCipher, recvCipher, nil, vtlsSessionOptions{}), nil
 }
 
-func newSessionWithCiphers(conn net.Conn, negotiatedGroup uint16, sendCipher, recvCipher *TrafficCipher, initialRx []byte, padSmallRecords bool) *Session {
+func newSessionWithCiphers(conn net.Conn, negotiatedGroup uint16, sendCipher, recvCipher *TrafficCipher, initialRx []byte, opts vtlsSessionOptions) *Session {
 	rawBuf := make([]byte, readBufferBytes)
 	var plainBuf []byte
 	plainEnd := 0
@@ -165,14 +186,25 @@ func newSessionWithCiphers(conn net.Conn, negotiatedGroup uint16, sendCipher, re
 	if sendCipher != nil {
 		suite = sendCipher.suite
 	}
+	clock := opts.clock
+	if clock == nil {
+		clock = time.Now
+	}
+	var shaper veil.TrafficShaper
+	if opts.padSmallRecords {
+		shaper = veil.NewTrafficShaper(veil.TransportVTLS, opts.isServer)
+	}
 	s := &Session{
 		conn:            conn,
 		negotiatedGroup: negotiatedGroup,
 		negotiatedSuite: suite,
 		sendCipher:      sendCipher,
+		clock:           clock,
+		epoch:           clock(),
 		keyUpdateTarget: nextKeyUpdateTarget(),
-		padRNG:          veil.NewSmallPadRNG(),
-		padSmallRecords: padSmallRecords,
+		shaper:          shaper,
+		padSmallRecords: opts.padSmallRecords,
+		isServer:        opts.isServer,
 		writeQueue: vtlsWriteQueue{
 			notify: make(chan struct{}, 1),
 		},
@@ -348,12 +380,14 @@ func buildWriteReq(frameType uint8, part1, part2 []byte, flushSync bool) (vtlsWr
 	if flushSync {
 		done = make(chan error, 1)
 	}
+	isKeepalive := frameType == FrameKeepalive
 	if totalLen == 0 {
 		return vtlsWriteReq{
-			inline:    [frameHeaderLen]byte{frameType, 0, 0},
-			useInline: true,
-			flushSync: flushSync,
-			done:      done,
+			inline:      [frameHeaderLen]byte{frameType, 0, 0},
+			useInline:   true,
+			isKeepalive: isKeepalive,
+			flushSync:   flushSync,
+			done:        done,
 		}, nil
 	}
 	wireLen := frameHeaderLen + totalLen
@@ -371,10 +405,11 @@ func buildWriteReq(frameType uint8, part1, part2 []byte, flushSync bool) (vtlsWr
 	n := copy(buf[frameHeaderLen:], part1)
 	copy(buf[frameHeaderLen+n:], part2)
 	return vtlsWriteReq{
-		lease:     lease,
-		n:         wireLen,
-		flushSync: flushSync,
-		done:      done,
+		lease:       lease,
+		n:           wireLen,
+		isKeepalive: isKeepalive,
+		flushSync:   flushSync,
+		done:        done,
 	}, nil
 }
 
@@ -618,12 +653,13 @@ func (s *Session) RotateSendKey(requestPeerUpdate bool) error {
 }
 
 type vtlsWriterState struct {
-	s              *Session
-	wireBuf        []byte
-	recStart       int
-	plainLen       int
-	recordsInBatch int
-	dirtyHighWater int
+	s               *Session
+	wireBuf         []byte
+	recStart        int
+	plainLen        int
+	recordsInBatch  int
+	dirtyHighWater  int
+	hasNonKeepalive bool
 }
 
 func (w *vtlsWriterState) markDirty(end int) {
@@ -634,10 +670,13 @@ func (w *vtlsWriterState) markDirty(end int) {
 
 func (w *vtlsWriterState) sealCurrentRecord() error {
 	if w.plainLen == 0 {
+		w.hasNonKeepalive = false
 		return nil
 	}
+	hasNonKeepalive := w.hasNonKeepalive
+	w.hasNonKeepalive = false
 	maxExtra := min(maxAppRecordPayload-w.plainLen, cap(w.wireBuf)-w.recStart-tlsRecordHeaderLen-w.plainLen-1-aeadTagLen)
-	padLen := w.s.nextSmallRecordPadLen(w.plainLen, maxExtra)
+	padLen := w.s.nextRecordPadLen(w.plainLen, maxExtra, hasNonKeepalive)
 	w.markDirty(w.recStart + tlsRecordHeaderLen + w.plainLen + 1 + padLen + aeadTagLen)
 	rec, err := w.s.sendCipher.SealRecordInPlaceWithPadding(w.wireBuf[w.recStart:], w.plainLen, padLen, veil.TLSRecordApplicationData)
 	if err != nil {
@@ -687,7 +726,7 @@ func (w *vtlsWriterState) sendKeyUpdate(requestPeerUpdate bool) error {
 	return nil
 }
 
-func (w *vtlsWriterState) appendStream(data []byte) error {
+func (w *vtlsWriterState) appendStream(data []byte, isKeepalive bool) error {
 	for len(data) > 0 {
 		if w.plainLen == 0 && w.recStart+maxTLSRecordWire > len(w.wireBuf) {
 			if err := w.flushWire(); err != nil {
@@ -700,6 +739,9 @@ func (w *vtlsWriterState) appendStream(data []byte) error {
 		w.markDirty(dstStart + copyLen)
 		n := copy(w.wireBuf[dstStart:w.recStart+tlsRecordHeaderLen+maxAppRecordPayload], data)
 		w.plainLen += n
+		if !isKeepalive {
+			w.hasNonKeepalive = true
+		}
 		data = data[n:]
 		if n < space {
 			continue
@@ -757,7 +799,7 @@ func (w *vtlsWriterState) processReq(req vtlsWriteReq) error {
 			return nil
 		}
 	}
-	err := w.appendStream(data)
+	err := w.appendStream(data, req.isKeepalive)
 	req.release()
 	if err != nil {
 		w.failLoop(err, req.done)
@@ -856,6 +898,7 @@ func (s *Session) writeLoop() {
 		w.plainLen = 0
 		w.recordsInBatch = 0
 		w.dirtyHighWater = 0
+		w.hasNonKeepalive = false
 
 		err := w.runBurst(first)
 		dirty := w.dirtyHighWater

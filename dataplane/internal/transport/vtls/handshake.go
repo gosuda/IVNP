@@ -314,7 +314,11 @@ func ClientHandshake(ctx context.Context, conn net.Conn, cfg ClientConfig) (*Ses
 	appPlain = appendFramedPayload(appPlain, FrameRouterInfo, cfg.LocalRouterInfo)
 	appPlain = appendFramedPayload(appPlain, FrameClientAuth, clientSig)
 	defer clear(appPlain)
-	sealedApp, err := clientAppCipher.SealRecord(nil, veil.TLSRecordApplicationData, appPlain, 0)
+	appPadLen := 0
+	if cfg.PadSmallRecords {
+		appPadLen = handshakeAppPadLen(len(appPlain))
+	}
+	sealedApp, err := clientAppCipher.SealRecord(nil, veil.TLSRecordApplicationData, appPlain, appPadLen)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -334,7 +338,11 @@ func ClientHandshake(ctx context.Context, conn net.Conn, cfg ClientConfig) (*Ses
 	defer clear(leftoverRx)
 
 	handOffCiphers = true
-	session := newSessionWithCiphers(conn, parsedSH.KeyShareGroup, clientAppCipher, serverAppCipher, leftoverRx, cfg.PadSmallRecords)
+	session := newSessionWithCiphers(conn, parsedSH.KeyShareGroup, clientAppCipher, serverAppCipher, leftoverRx, vtlsSessionOptions{
+		clock:           cfg.Clock,
+		padSmallRecords: cfg.PadSmallRecords,
+		isServer:        false,
+	})
 	return session, peerInfo, nil
 }
 
@@ -555,7 +563,11 @@ func ServerHandshake(ctx context.Context, conn net.Conn, cfg ServerConfig) (*Ses
 
 	serverRIPlain := appendFramedPayload(make([]byte, 0, frameHeaderLen+len(cfg.LocalRouterInfo)), FrameRouterInfo, cfg.LocalRouterInfo)
 	defer clear(serverRIPlain)
-	sealedServerRI, err := serverAppCipher.SealRecord(nil, veil.TLSRecordApplicationData, serverRIPlain, 0)
+	serverRIPadLen := 0
+	if cfg.PadSmallRecords {
+		serverRIPadLen = handshakeAppPadLen(len(serverRIPlain))
+	}
+	sealedServerRI, err := serverAppCipher.SealRecord(nil, veil.TLSRecordApplicationData, serverRIPlain, serverRIPadLen)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -568,8 +580,24 @@ func ServerHandshake(ctx context.Context, conn net.Conn, cfg ServerConfig) (*Ses
 		established = cfg.WrapEstablished(conn)
 	}
 	handOffCiphers = true
-	session := newSessionWithCiphers(established, negotiatedGroup, serverAppCipher, clientAppCipher, leftoverRx, cfg.PadSmallRecords)
+	session := newSessionWithCiphers(established, negotiatedGroup, serverAppCipher, clientAppCipher, leftoverRx, vtlsSessionOptions{
+		clock:           cfg.Clock,
+		padSmallRecords: cfg.PadSmallRecords,
+		isServer:        true,
+	})
 	return session, peerInfo, nil
+}
+
+func handshakeAppPadLen(plainLen int) int {
+	maxPad := min(320, maxAppRecordPayload-plainLen)
+	if maxPad <= 0 {
+		return 0
+	}
+	rng := veil.NewSmallPadRNG()
+	if maxPad <= 32 {
+		return rng.NextSkewed(maxPad)
+	}
+	return 32 + rng.NextSkewed(maxPad-32)
 }
 
 func appendFramedPayload(dst []byte, frameType uint8, payload []byte) []byte {
