@@ -2287,6 +2287,9 @@ func (m *SSU2Manager) DisconnectPeer(peer foundation.Hash) int {
 		}
 	}
 	m.mu.Unlock()
+	if m.DropSession(peer) {
+		dropped++
+	}
 	if canceledOutbound != nil {
 		canceledOutbound.releaseSensitive()
 		if remote, ok := addrPortKey(canceledOutbound.remote); ok {

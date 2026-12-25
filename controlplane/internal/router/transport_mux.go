@@ -808,13 +808,6 @@ func (m *TransportMux) establishSessionWithFallback(ctx context.Context, peer fo
 			}
 			return alternate, nil
 		}
-		if errors.Is(altErr, dataplane.RouterErrPeerDenied) {
-			primaryCancel()
-			if primaryErr := <-primaryCh; primaryErr == nil {
-				dropTransportSession(primary, peer)
-			}
-			return nil, altErr
-		}
 		primaryErr := <-primaryCh
 		primaryCancel()
 		if primaryErr == nil {

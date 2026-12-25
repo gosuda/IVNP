@@ -1789,11 +1789,13 @@ func (m *VQUICManager) DisconnectPeer(peer foundation.Hash) int {
 		dropped++
 	}
 	var cancelDial context.CancelCauseFunc
+	var dialDone <-chan struct{}
 	var evictedSCIDs [][dataplanevquic.ConnIDLen]byte
 	m.mu.Lock()
 	if pending := m.dialing[peer]; pending != nil {
 		delete(m.dialing, peer)
 		cancelDial = pending.cancel
+		dialDone = pending.done
 	}
 	for scid, pend := range m.inboundBySCID {
 		if pend != nil && pend.peer == peer {
@@ -1821,6 +1823,12 @@ func (m *VQUICManager) DisconnectPeer(peer foundation.Hash) int {
 	m.mu.Unlock()
 	if cancelDial != nil {
 		cancelDial(ErrPeerDenied)
+		if dialDone != nil {
+			<-dialDone
+		}
+		if m.DropSession(peer) {
+			dropped++
+		}
 	}
 	for _, scid := range evictedSCIDs {
 		m.unregisterCID(scid)

@@ -671,11 +671,13 @@ func (m *NTCP2Manager) DisconnectPeer(peer foundation.Hash) int {
 		dropped++
 	}
 	var cancelDial context.CancelCauseFunc
+	var dialDone <-chan struct{}
 	var draining []*dataplanentcp2.Session
 	m.mu.Lock()
 	if pending := m.dialing[peer]; pending != nil {
 		delete(m.dialing, peer)
 		cancelDial = pending.cancel
+		dialDone = pending.done
 	}
 	for session, drainPeer := range m.drainingSessions {
 		if drainPeer == peer {
@@ -686,6 +688,12 @@ func (m *NTCP2Manager) DisconnectPeer(peer foundation.Hash) int {
 	m.mu.Unlock()
 	if cancelDial != nil {
 		cancelDial(ErrPeerDenied)
+		if dialDone != nil {
+			<-dialDone
+		}
+		if m.DropSession(peer) {
+			dropped++
+		}
 	}
 	for _, session := range draining {
 		_ = session.Close()

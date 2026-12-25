@@ -691,6 +691,7 @@ type Controller struct {
 	clientRuntimesMu      sync.RWMutex
 	destinationMu         sync.Mutex
 	exploratoryChangeMu   sync.Mutex
+	admissionUpdateMu     sync.Mutex
 	mu                    sync.Mutex
 	maintenanceWG         sync.WaitGroup
 	teardownOnce          sync.Once
@@ -3938,6 +3939,8 @@ func (d *Controller) UpdatePeerAdmission(fn dataplane.RouterPeerAdmissionFunc) e
 	if d == nil {
 		return net.ErrClosed
 	}
+	d.admissionUpdateMu.Lock()
+	defer d.admissionUpdateMu.Unlock()
 	d.mu.Lock()
 	running := d.started && !d.closed
 	if !running {
@@ -3984,7 +3987,7 @@ func (d *Controller) DisconnectPeer(peer foundation.Hash) error {
 	return nil
 }
 
-func selectImportPeerTransport(info foundation.NetworkDatabaseRouterInfo, cfg state.ConfigurationOperating) dataplane.RouterPeerTransport {
+func importPeerTransports(info foundation.NetworkDatabaseRouterInfo, cfg state.ConfigurationOperating) []dataplane.RouterPeerTransport {
 	var hasVQUIC, hasVTLS, hasNTCP2, hasSSU2 bool
 	addrs := info.Addresses()
 	for {
@@ -4003,23 +4006,31 @@ func selectImportPeerTransport(info foundation.NetworkDatabaseRouterInfo, cfg st
 			hasSSU2 = true
 		}
 	}
+	transports := make([]dataplane.RouterPeerTransport, 0, 4)
+	if cfg.VQUIC.Enabled && hasVQUIC {
+		transports = append(transports, dataplane.RouterPeerTransportVQUIC)
+	}
+	if cfg.VTLS.Enabled && hasVTLS {
+		transports = append(transports, dataplane.RouterPeerTransportVTLS)
+	}
+	if cfg.NTCP2.Enabled && hasNTCP2 {
+		transports = append(transports, dataplane.RouterPeerTransportNTCP2)
+	}
+	if cfg.SSU2.Enabled && hasSSU2 {
+		transports = append(transports, dataplane.RouterPeerTransportSSU2)
+	}
+	if len(transports) > 0 {
+		return transports
+	}
 	switch {
-	case cfg.VQUIC.Enabled && hasVQUIC:
-		return dataplane.RouterPeerTransportVQUIC
-	case cfg.VTLS.Enabled && hasVTLS:
-		return dataplane.RouterPeerTransportVTLS
-	case cfg.NTCP2.Enabled && hasNTCP2:
-		return dataplane.RouterPeerTransportNTCP2
-	case cfg.SSU2.Enabled && hasSSU2:
-		return dataplane.RouterPeerTransportSSU2
 	case cfg.VQUIC.Enabled:
-		return dataplane.RouterPeerTransportVQUIC
+		return []dataplane.RouterPeerTransport{dataplane.RouterPeerTransportVQUIC}
 	case cfg.VTLS.Enabled:
-		return dataplane.RouterPeerTransportVTLS
+		return []dataplane.RouterPeerTransport{dataplane.RouterPeerTransportVTLS}
 	case cfg.SSU2.Enabled:
-		return dataplane.RouterPeerTransportSSU2
+		return []dataplane.RouterPeerTransport{dataplane.RouterPeerTransportSSU2}
 	default:
-		return dataplane.RouterPeerTransportNTCP2
+		return []dataplane.RouterPeerTransport{dataplane.RouterPeerTransportNTCP2}
 	}
 }
 
@@ -4052,13 +4063,23 @@ func (d *Controller) ImportRouterInfo(ctx context.Context, wire []byte) (foundat
 	}
 	peerHash := info.Hash()
 	if admitPeer != nil {
-		req := dataplane.RouterPeerAdmission{
-			Peer:       peerHash,
-			RouterInfo: info,
-			Transport:  selectImportPeerTransport(info, d.config),
+		var lastErr error
+		admitted := false
+		for _, tr := range importPeerTransports(info, d.config) {
+			req := dataplane.RouterPeerAdmission{
+				Peer:       peerHash,
+				RouterInfo: info,
+				Transport:  tr,
+			}
+			err := dataplane.RouterRunPeerAdmission(ctx, admitPeer, d.reporter, ingress.BoundaryClientConnection, req)
+			if err == nil {
+				admitted = true
+				break
+			}
+			lastErr = err
 		}
-		if err := dataplane.RouterRunPeerAdmission(ctx, admitPeer, d.reporter, ingress.BoundaryClientConnection, req); err != nil {
-			return foundation.Hash{}, err
+		if !admitted {
+			return foundation.Hash{}, lastErr
 		}
 	}
 	if d.admissionGen.Load() != admitGen {

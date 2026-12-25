@@ -1211,8 +1211,9 @@ func (c *DirectPunchCoordinator) handleReverseConnectOffer(
 		}
 		dialCancel()
 		if dialErr != nil {
-			c.clearOfferIfMatch(key, dialState, dialState.ctx.Err() == nil)
-			if dialState.ctx.Err() == nil && c.metrics != nil {
+			canceled := dialState.ctx.Err() != nil
+			c.clearOfferIfMatch(key, dialState, !canceled)
+			if !canceled && c.metrics != nil {
 				c.metrics.IncTransportVQUICDirectPunchFailures()
 			}
 			return
@@ -1221,9 +1222,10 @@ func (c *DirectPunchCoordinator) handleReverseConnectOffer(
 			c.vquic.EnableNATKeepalive(remoteGateway)
 		}
 		promoteErr := c.promoteDirectRoute(dialState.ctx, entry.sender, remoteDest, remoteGateway, dialState.startCancelSeq)
-		c.clearOfferIfMatch(key, dialState, promoteErr != nil && dialState.ctx.Err() == nil)
+		canceled := dialState.ctx.Err() != nil
+		c.clearOfferIfMatch(key, dialState, promoteErr != nil && !canceled)
 		if promoteErr != nil {
-			if dialState.ctx.Err() == nil && c.metrics != nil {
+			if !canceled && c.metrics != nil {
 				c.metrics.IncTransportVQUICDirectPunchFailures()
 			}
 			return
@@ -1316,16 +1318,18 @@ func (c *DirectPunchCoordinator) handleAccept(entry *directPunchDestEntry, remot
 		})
 		dialCancel()
 		if dialErr != nil {
-			c.clearOfferIfMatch(key, dialOffer, dialOffer.ctx.Err() == nil)
-			if dialOffer.ctx.Err() == nil && c.metrics != nil {
+			canceled := dialOffer.ctx.Err() != nil
+			c.clearOfferIfMatch(key, dialOffer, !canceled)
+			if !canceled && c.metrics != nil {
 				c.metrics.IncTransportVQUICDirectPunchFailures()
 			}
 			return
 		}
 		promoteErr := c.promoteDirectRoute(dialOffer.ctx, entry.sender, remoteDest, remoteGateway, dialOffer.startCancelSeq)
-		c.clearOfferIfMatch(key, dialOffer, promoteErr != nil && dialOffer.ctx.Err() == nil)
+		canceled := dialOffer.ctx.Err() != nil
+		c.clearOfferIfMatch(key, dialOffer, promoteErr != nil && !canceled)
 		if promoteErr != nil {
-			if dialOffer.ctx.Err() == nil && c.metrics != nil {
+			if !canceled && c.metrics != nil {
 				c.metrics.IncTransportVQUICDirectPunchFailures()
 			}
 			return
