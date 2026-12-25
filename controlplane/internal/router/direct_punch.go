@@ -1416,12 +1416,13 @@ func (c *DirectPunchCoordinator) handleEstablishedInboundPeer(peer foundation.Ha
 		promoteCtx, promoteCancel := context.WithTimeout(job.op.ctx, directPunchTimeout)
 		promoteErr := job.entry.sender.PromoteDirectRoute(promoteCtx, job.remoteDest, peer)
 		promoteCancel()
+		canceled := job.op.ctx.Err() != nil
 		c.finishPromoteOp(peer, job.op)
 		if job.countSuccess && c.metrics != nil {
 			if promoteErr == nil {
 				dur := max(c.now().Sub(job.startedAt).Microseconds(), 1)
 				c.metrics.IncTransportVQUICDirectPunchSuccess(uint64(dur))
-			} else if job.op.ctx.Err() == nil {
+			} else if !canceled {
 				c.metrics.IncTransportVQUICDirectPunchFailures()
 			}
 		}

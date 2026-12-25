@@ -958,9 +958,10 @@ func (s *StreamingTunnelSender) PoolReadyCounts() (inbound, outbound int) {
 	return s.pool.ReadyCounts(s.now())
 }
 
-// EvictGateway retires every prepared route whose gateway matches gateway and
-// clears the route fast cache so subsequent sends cannot reuse routes through a
-// revoked peer.
+// EvictGateway retires every prepared route whose gateway matches gateway,
+// clears matching route/lease failure marks, and clears the route fast cache so
+// subsequent sends cannot reuse routes through a revoked peer and can recover
+// promptly if the peer is re-admitted.
 func (s *StreamingTunnelSender) EvictGateway(gateway foundation.Hash) {
 	if s == nil || gateway == (foundation.Hash{}) {
 		return
@@ -970,6 +971,20 @@ func (s *StreamingTunnelSender) EvictGateway(gateway foundation.Hash) {
 	if s.released {
 		return
 	}
+	s.remoteMu.Lock()
+	for path := range s.failedRoutes {
+		if path.gateway == gateway {
+			delete(s.failedRoutes, path)
+			delete(s.directFailed, path.remote)
+		}
+	}
+	for leaseKey := range s.failedLeases {
+		if leaseKey.gateway == gateway {
+			delete(s.failedLeases, leaseKey)
+			delete(s.directFailed, leaseKey.remote)
+		}
+	}
+	s.remoteMu.Unlock()
 	s.clearRouteFastCache()
 	if s.execution == nil {
 		return
