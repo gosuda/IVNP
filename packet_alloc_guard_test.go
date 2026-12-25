@@ -172,4 +172,49 @@ func TestPacketConnZeroAllocGuard(t *testing.T) {
 			t.Fatalf("ReadPacket allocs/run = %.2f, want 0", allocs)
 		}
 	})
+
+	t.Run("SessionWriteToAddr", func(t *testing.T) {
+		sub := &benchPacketSub{}
+		pc, _, dest := newAllocGuardPacketConn(t, "session", sub)
+		target := Addr{Hash: dest.hash, Port: 9000}
+		payload := make([]byte, 1280)
+
+		if _, err := pc.WriteToAddr(payload, target); err != nil {
+			t.Fatal(err)
+		}
+		allocs := testing.AllocsPerRun(100, func() {
+			if _, err := pc.WriteToAddr(payload, target); err != nil {
+				t.Fatal(err)
+			}
+		})
+		if allocs != 0 {
+			t.Fatalf("Session WriteToAddr allocs/run = %.2f, want 0", allocs)
+		}
+	})
+
+	t.Run("SessionReadFromAddr", func(t *testing.T) {
+		payload := make([]byte, 1280)
+		payload[0] = 0x60 // IPv6 version nibble
+		sub := &benchPacketSub{
+			from:     Hash{7},
+			to:       Hash{9},
+			toPort:   8000,
+			protocol: 241,
+			template: payload,
+			buf:      make([]byte, len(payload)),
+		}
+		pc, _, _ := newAllocGuardPacketConn(t, "session", sub)
+		dst := make([]byte, 1500)
+		if _, _, err := pc.ReadFromAddr(dst); err != nil {
+			t.Fatal(err)
+		}
+		allocs := testing.AllocsPerRun(100, func() {
+			if _, _, err := pc.ReadFromAddr(dst); err != nil {
+				t.Fatal(err)
+			}
+		})
+		if allocs != 0 {
+			t.Fatalf("Session ReadFromAddr allocs/run = %.2f, want 0", allocs)
+		}
+	})
 }

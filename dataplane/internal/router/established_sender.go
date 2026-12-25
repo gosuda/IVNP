@@ -21,6 +21,16 @@ type EstablishedSessionRegistry interface {
 	Send(context.Context, foundation.Hash, foundation.I2NPMessage) error
 }
 
+// UnreliableSessionSender is an optional SessionSender extension for
+// best-effort transport delivery (such as VQUIC RFC 9221 FrameDatagram).
+type UnreliableSessionSender interface {
+	SendUnreliable(context.Context, foundation.I2NPMessage) error
+}
+
+type unreliableSessionRegistry interface {
+	SendUnreliable(context.Context, foundation.Hash, foundation.I2NPMessage) error
+}
+
 type sessionCountChecker interface {
 	HasAnySession() bool
 }
@@ -66,6 +76,35 @@ func NewEstablishedSender(registries ...EstablishedSessionRegistry) *Established
 }
 
 func (s *EstablishedSender) Send(ctx context.Context, peer foundation.Hash, message foundation.I2NPMessage) error {
+	return s.send(ctx, peer, message, false)
+}
+
+// SendUnreliable dispatches message via best-effort unreliable transport frames
+// when the highest-priority viable session supports it, falling back to normal
+// reliable delivery on TCP or legacy sessions.
+func (s *EstablishedSender) SendUnreliable(ctx context.Context, peer foundation.Hash, message foundation.I2NPMessage) error {
+	return s.send(ctx, peer, message, true)
+}
+
+func sendWithSession(ctx context.Context, sender SessionSender, message foundation.I2NPMessage, unreliable bool) error {
+	if unreliable {
+		if us, ok := sender.(UnreliableSessionSender); ok {
+			return us.SendUnreliable(ctx, message)
+		}
+	}
+	return sender.Send(ctx, message)
+}
+
+func sendWithRegistry(ctx context.Context, registry EstablishedSessionRegistry, peer foundation.Hash, message foundation.I2NPMessage, unreliable bool) error {
+	if unreliable {
+		if ur, ok := registry.(unreliableSessionRegistry); ok {
+			return ur.SendUnreliable(ctx, peer, message)
+		}
+	}
+	return registry.Send(ctx, peer, message)
+}
+
+func (s *EstablishedSender) send(ctx context.Context, peer foundation.Hash, message foundation.I2NPMessage, unreliable bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -73,7 +112,7 @@ func (s *EstablishedSender) Send(ctx context.Context, peer foundation.Hash, mess
 	// manager locks and map lookups while strictly preserving transport priority.
 	if cached, ok := s.lookupCache(peer); ok {
 		if int(cached.regIdx) < len(s.registries) && !s.hasHigherPrioritySession(peer, int(cached.regIdx)) && cachedSenderViable(cached.sender) {
-			err := cached.sender.Send(ctx, message)
+			err := sendWithSession(ctx, cached.sender, message, unreliable)
 			if err == nil {
 				return nil
 			}
@@ -103,7 +142,7 @@ func (s *EstablishedSender) Send(ctx context.Context, peer foundation.Hash, mess
 				degradedSent = append(degradedSent, sender)
 				continue
 			}
-			degradedReplacement, err := s.sendPreparedViable(ctx, idx, provider, sender, peer, message)
+			degradedReplacement, err := s.sendPreparedViable(ctx, idx, provider, sender, peer, message, unreliable)
 			if err == nil {
 				return nil
 			}
@@ -126,7 +165,7 @@ func (s *EstablishedSender) Send(ctx context.Context, peer foundation.Hash, mess
 			degradedSent = append(degradedSent, nil)
 			continue
 		}
-		err := registry.Send(ctx, peer, message)
+		err := sendWithRegistry(ctx, registry, peer, message, unreliable)
 		if err == nil {
 			return nil
 		}
@@ -139,7 +178,7 @@ func (s *EstablishedSender) Send(ctx context.Context, peer foundation.Hash, mess
 		lastErr = err
 	}
 	for i, registry := range degraded {
-		err := sendDegradedRegistry(ctx, registry, degradedSent[i], peer, message)
+		err := sendDegradedRegistry(ctx, registry, degradedSent[i], peer, message, unreliable)
 		if err == nil {
 			return nil
 		}
@@ -161,8 +200,9 @@ func (s *EstablishedSender) sendPreparedViable(
 	sender SessionSender,
 	peer foundation.Hash,
 	message foundation.I2NPMessage,
+	unreliable bool,
 ) (SessionSender, error) {
-	err := sender.Send(ctx, message)
+	err := sendWithSession(ctx, sender, message, unreliable)
 	if err == nil {
 		if idx <= 255 {
 			s.storeCache(peer, establishedCacheEntry{sender: sender, regIdx: uint8(idx)})
@@ -179,7 +219,7 @@ func (s *EstablishedSender) sendPreparedViable(
 	if !repViable {
 		return replacement, err
 	}
-	repErr := replacement.Send(ctx, message)
+	repErr := sendWithSession(ctx, replacement, message, unreliable)
 	if repErr == nil {
 		if idx <= 255 {
 			s.storeCache(peer, establishedCacheEntry{sender: replacement, regIdx: uint8(idx)})
@@ -195,11 +235,12 @@ func sendDegradedRegistry(
 	borrowed SessionSender,
 	peer foundation.Hash,
 	message foundation.I2NPMessage,
+	unreliable bool,
 ) error {
 	if borrowed == nil {
-		return registry.Send(ctx, peer, message)
+		return sendWithRegistry(ctx, registry, peer, message, unreliable)
 	}
-	err := borrowed.Send(ctx, message)
+	err := sendWithSession(ctx, borrowed, message, unreliable)
 	if err == nil || !errors.Is(err, ErrSessionUnavailable) || ctx.Err() != nil {
 		return err
 	}
@@ -211,7 +252,7 @@ func sendDegradedRegistry(
 	if !repExists || replacement == nil || sameBorrowedSession(borrowed, replacement) {
 		return err
 	}
-	return replacement.Send(ctx, message)
+	return sendWithSession(ctx, replacement, message, unreliable)
 }
 
 func (s *EstablishedSender) hasHigherPrioritySession(peer foundation.Hash, regIdx int) bool {
@@ -243,6 +284,17 @@ func (s *EstablishedSender) storeCache(peer foundation.Hash, entry establishedCa
 		clear(shard.entries)
 	}
 	shard.entries[peer] = entry
+	shard.mu.Unlock()
+}
+
+// EvictPeer removes any cached SessionSender entry for peer immediately.
+func (s *EstablishedSender) EvictPeer(peer foundation.Hash) {
+	if s == nil {
+		return
+	}
+	shard := &s.cache[peer[0]&(establishedCacheShards-1)]
+	shard.mu.Lock()
+	delete(shard.entries, peer)
 	shard.mu.Unlock()
 }
 

@@ -51,13 +51,17 @@ Key derivation:
 3. `authKey = HKDF-SHA256(ikm = shared, salt = contextSalt, info = domainLabel)`:
    - VTLS: `contextSalt = ClientHello.random[0:32]`, `domainLabel = "ivnp-vtls-auth-v1"`, `aad = sni`.
    - VQUIC: `contextSalt = Initial.DCID`, `domainLabel = "ivnp-vquic-auth-v1"`, `aad = DCID || sni`.
+   - When an isolated network configures a 32-byte `PartitionKey`, `DerivePartitionCredentials` derives domain-separated `authDomain = SHA256("ivnp-veil-partition-auth-v1" || netID || partitionKey)` and default `shortID = SHA256("ivnp-veil-partition-shortid-v1" || netID || partitionKey)[0:8]`, and `MixPartitionSalt` replaces `contextSalt` with `SHA256("ivnp-veil-partition-salt-v1" || contextSalt || authDomain)`.
 4. `authToken[0:32] = ChaCha20Poly1305_Seal(authKey, nonce=0, aad=aad, plaintext=authPlaintext[16])`.
 
 Flag bits in `flags`:
 
 - Bit 0 (`AuthFlagFastPath`): standard Veil handshake.
 - Bit 1 (`AuthFlagHybridMLKEM768`): client generated a real ML-KEM-768 decapsulation key for `0x11ec` and accepts a 1120-byte `GroupX25519MLKEM768` `ServerHello`. If cleared or if the chosen SNI origin isn't PQ-capable, the responder negotiates classic `X25519`.
-- `AuthFlagVQUICNAT`: requests passive `FrameObservedAddr` NAT reporting on VQUIC.
+- Bit 2 (`AuthFlagVQUICNAT`): requests passive `FrameObservedAddr` NAT reporting on VQUIC.
+- Bit 3 (`AuthFlagVQUICPeerTestHelper`): advertises that the client can serve as a VQUIC Peer Test helper.
+- Bit 4 (`AuthFlagPreferChaCha20`): requests `TLS_CHACHA20_POLY1305_SHA256` without altering the wire `ClientHello` or JA4 fingerprint.
+- Bit 5 (`AuthFlagVQUICDatagram`): requests RFC 9221 `FrameDatagram` (`0x30`/`0x31`) support on non-public VQUIC networks.
 
 Responders verify AEAD authentication, `ver == 2`, `netID == localNetID`, constant-time `shortID`, and `|nowUnix - unixTimestamp| <= 60s`. Legacy `ver == 1` tokens fail validation and fall through to active-probe fallback. Accepted tokens record `SHA256(e_pub || authToken)` in a 4096-entry, 120s-TTL replay ring. On VTLS, replays fall straight through to fallback; on VQUIC, replays return `veil.ErrReplayDetected` so legitimate same-source retransmits can be served from a bounded cache without leaking the token to the fallback origin.
 
@@ -82,7 +86,7 @@ On receive, the server peeks the `ClientHello` without allocating. If auth, repl
 When auth succeeds:
 
 - PQ selection: when `AuthFlagHybridMLKEM768` is set and the SNI origin allows PQ (96 active `FlagServerPQ` catalog hosts, or loopback / `ForceServerPQ` for custom domains), the responder validates the `0x11ec` encapsulation key strictly via FIPS-203 checks (returning `ErrHandshake` on violation with no X25519 downgrade or fallback splice), encapsulates `(mlkemSS[32], mlkemCT[1088])`, replies with `GroupX25519MLKEM768` (1120 bytes), and feeds `mlkemSS || x25519SS` (64 bytes, RFC 10024) into the RFC 8446 key schedule. Otherwise it negotiates classic `X25519` (32 bytes). Both peers wipe shared secrets and drop the ML-KEM decapsulation key right after key derivation.
-- Cipher and certificate binding: on `amd64` and `arm64`, servers prefer `TLS_AES_128_GCM_SHA256` (`0x1301`), falling back to `TLS_CHACHA20_POLY1305_SHA256` (`0x1303`). `CertificateVerify` uses an ephemeral ECDSA P-256 key (`0x0403`, or Ed25519 `0x0807` if offered). The X.509 cert includes an extension carrying `HMAC-SHA256(authKey, "ivnp-veil-server-bind-v1" || certPubKey)` padded to match calibrated origin chains up to 6000 bytes. When an origin profile is cached, `ServerHandshake` mirrors `KeyShareFirst`, `OmitCCS`, `RecordSplit` (1, 2, or 4 TLS records in one TCP write), and `CertChainBytes` (`[650, 6000]`).
+- Cipher and certificate binding: on CPUs with hardware AES-GCM acceleration (AES-NI+PCLMULQDQ on `amd64`, AES+PMULL on `arm64`), servers prefer `TLS_AES_128_GCM_SHA256` (`0x1301`) and fall back to `TLS_CHACHA20_POLY1305_SHA256` (`0x1303`). Devices without hardware AES set `AuthFlagPreferChaCha20` (`1 << 4`) inside encrypted `AuthClaims.Flags`, so either endpoint can select ChaCha20-Poly1305 without changing the wire `ClientHello` or JA4 fingerprint. `CertificateVerify` uses an ephemeral ECDSA P-256 key (`0x0403`, or Ed25519 `0x0807` if offered). The X.509 cert includes an extension carrying `HMAC-SHA256(authKey, "ivnp-veil-server-bind-v1" || certPubKey)` padded to match calibrated origin chains up to 6000 bytes. When an origin profile is cached, `ServerHandshake` mirrors `KeyShareFirst`, `OmitCCS`, `RecordSplit` (1, 2, or 4 TLS records in one TCP write), and `CertChainBytes` (`[650, 6000]`).
 - Flight coalescing and pre-session auth: `ServerHello + [CCS] + EncryptedFlight` and `CCS + Encrypted(Finished) + AppData(FrameRouterInfo + FrameClientAuth)` each go out in one TCP write. Before spawning session goroutines, the server reads `FrameRouterInfo` (<= 4096 B) and `FrameClientAuth` (<= 256 B) directly from `clientAppCipher` (rejecting pre-auth `KeyUpdate` or `FrameKeepalive`), verifies PoP and `RouterInfo`, and only then replies with its own `FrameRouterInfo` and installs the session.
 
 ### Data records and `KeyUpdate`
@@ -97,7 +101,7 @@ Every wire record is a standard TLS 1.3 `ApplicationData` record (`0x17 0x03 0x0
 | `0x04` | `FrameClose` | Graceful termination reason |
 | `0x05` | `FrameClientAuth` | Handshake-only client PoP signature (<= 256 B; rejected post-handshake) |
 
-`writeLoop` packs queued frames into 16 KiB records and flushes 1 record per TCP write behind a 64-frame / 512 KiB queue so kernel TCP backpressure propagates cleanly. `ReadFrames` decrypts in place inside a 64 KiB sliding buffer and zeroes each delivered frame on release. Keys rotate via standard RFC 8446 `KeyUpdate` (`"traffic upd"`) after a per-epoch randomized 128-512 MiB budget without DH ratcheting.
+`writeLoop` packs queued frames into 16 KiB records and flushes 1 record per TCP write behind a 64-frame / 512 KiB queue so kernel TCP backpressure propagates cleanly. When `PadSmallRecords` (`pad_small_records`) is enabled, records under 256 bytes append up to 64 bytes of standard RFC 8446 trailing zero padding, which legacy peers strip transparently. `ReadFrames` decrypts in place inside a 64 KiB sliding buffer and zeroes each delivered frame on release. Keys rotate via standard RFC 8446 `KeyUpdate` (`"traffic upd"`) after a per-epoch randomized 128-512 MiB budget without DH ratcheting.
 
 ## VQUIC wire specification (UDP)
 
@@ -137,9 +141,11 @@ On valid auth:
 firstByte (0x40 | Spin | KeyPhase | PNL) || DCID (8B C->S, 0B/8B S->C) || ProtectedPN (2/4B) || AEAD(Frames) + 16B Tag
 ```
 
-Header protection uses `AES-128-ECB` (preferring `AES-128-GCM` on `amd64`/`arm64`) or `ChaCha20` sampled at ciphertext offset `+4`. Sealing and opening run in place with zero per-packet heap allocations.
+Header protection uses `AES-128-ECB` (when `TLS_AES_128_GCM_SHA256` is negotiated) or `ChaCha20` (when either peer lacks hardware AES or signals `AuthFlagPreferChaCha20`) sampled at ciphertext offset `+4`. Sealing and opening run in place with zero per-packet heap allocations.
 
-Multiple frames coalesce up to a 1320 B payload target (4096 B receive cap): `FramePadding (0x00)`, `FramePing (0x01)`, RFC 9000 range `FrameACK (0x02)` (up to 32 `(Gap, AckRange)` pairs + `AckDelay`), `FrameI2NPSingle (0x08)`, `FrameI2NPFrag (0x09)` (`MsgID[4] || TotalLen[2] || Offset[2] || ChunkLen[2] || Data`), `FrameRouterInfo (0x0a)`, `FrameObservedAddr (0x0b)`, `FramePeerTest (0x0c)`, handshake-only `FrameClientAuth (0x0d)`, `FramePathChallenge (0x1a)`, `FramePathResponse (0x1b)`, and `FrameConnectionClose (0x1c)`. Coalesced single and completing fragmented I2NP frames dispatch in exact wire order.
+Multiple frames coalesce up to a 1320 B payload target (4096 B receive cap): `FramePadding (0x00)`, `FramePing (0x01)`, RFC 9000 range `FrameACK (0x02)` (up to 32 `(Gap, AckRange)` pairs + `AckDelay`), `FrameI2NPSingle (0x08)`, `FrameI2NPFrag (0x09)` (`MsgID[4] || TotalLen[2] || Offset[2] || ChunkLen[2] || Data`), `FrameRouterInfo (0x0a)`, `FrameObservedAddr (0x0b)`, `FramePeerTest (0x0c)`, handshake-only `FrameClientAuth (0x0d)`, `FramePathChallenge (0x1a)`, `FramePathResponse (0x1b)`, `FrameConnectionClose (0x1c)`, and RFC 9221 unreliable `FrameDatagram (0x30/0x31)`. Coalesced single and completing fragmented I2NP frames dispatch in exact wire order.
+
+Unreliable datagram delivery (`0x31`) is negotiated in-band via `AuthFlagVQUICDatagram` (`1 << 5`) and `ObservedAddrFlagDatagram` (`1 << 1`) so legacy `v=2` peers stay on reliable `FrameI2NPSingle`/`FrameI2NPFrag`. Unreliable 1-RTT packets travel in a separate lane (never mixed with reliable I2NP frames in the same packet, though ACKs and optional `FramePadding` for packets under 200 bytes still coalesce). A single unreliable datagram carries up to 1420 bytes of transport-framed I2NP message (1411 bytes of I2NP payload), enough for a 1280-byte IPv6 packet over 0-hop Protocol 241 within a 1452-byte UDP payload; lost datagrams update congestion accounting without retransmission.
 
 The UDP pipeline runs four zero-alloc stages: batch ingress (`recvmmsg` / opt-in Linux `UDP_GRO` or `SharedPortMux` direct slab), remote-sharded auth workers, decoupled I2NP dispatch workers, and ring-backed egress workers offloading 1-RTT sealing and flushing up to 32 datagrams via `sendmmsg` (with Linux `UDP_SEGMENT` GSO fallback).
 
@@ -216,7 +222,7 @@ Firewalled `PathDirectFirst` nodes on dedicated Veil networks classify their NAT
 
 ### Passive NAT classifier
 
-When a client sets `AuthFlagVQUICNAT`, every VQUIC server appends one `FrameObservedAddr` (`0x0b || family[1] || ip[4|16] || port[2, BE] || flags[1]`, bit 0 = `ObservedAddrFlagPeerTestHelper`) to its first 1-RTT packet (zero extra RTT). Clients keep separate IPv4 and IPv6 16-entry observer tables (90s TTL) keyed by distinct remote `/16` IPv4 or `/32` IPv6 prefix:
+When a client sets `AuthFlagVQUICNAT` or `AuthFlagVQUICDatagram`, every VQUIC server appends one `FrameObservedAddr` (`0x0b || family[1] || ip[4|16] || port[2, BE] || flags[1]`; bit 0 = `ObservedAddrFlagPeerTestHelper`, bit 1 = `ObservedAddrFlagDatagram`) to its first 1-RTT packet (zero extra RTT). Clients keep separate IPv4 and IPv6 16-entry observer tables (90s TTL) keyed by distinct remote `/16` IPv4 or `/32` IPv6 prefix:
 
 | Classification | Condition | Behavior |
 | --- | --- | --- |

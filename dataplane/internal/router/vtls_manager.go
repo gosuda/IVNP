@@ -74,7 +74,11 @@ type VTLSManagerConfig struct {
 	SNIClasses                 veil.SNIClassMask
 	DeniedProviders            veil.SNIProviderMask
 	ShortID                    [veil.ShortIDSize]byte
+	AuthDomain                 [32]byte
 	NetworkID                  uint8
+	HasAuthDomain              bool
+	PreferChaCha20             bool
+	PadSmallRecords            bool
 	AllowPublicNetwork         bool
 	AllowMITMBypass            bool
 	DisableAutoPin             bool
@@ -119,7 +123,7 @@ type VTLSManager struct {
 	// +checklocks:mu
 	sessionsCreated map[foundation.Hash]time.Time
 	// +checklocks:mu
-	drainingSessions map[*dataplanevtls.Session]struct{}
+	drainingSessions map[*dataplanevtls.Session]foundation.Hash
 	// +checklocks:mu
 	dialing              map[foundation.Hash]*vtlsDialAttempt
 	replay               *veil.ReplayRing
@@ -128,7 +132,8 @@ type VTLSManager struct {
 	reporter             ingress.Reporter
 	metrics              *observability.Registry
 	logger               *slog.Logger
-	admitPeer            PeerAdmissionFunc
+	admitPeer            atomic.Pointer[PeerAdmissionFunc]
+	admissionGen         atomic.Uint64
 	onSessionEstablished atomic.Pointer[func(foundation.Hash, bool)]
 
 	timeout            time.Duration
@@ -139,10 +144,15 @@ type VTLSManager struct {
 	wg                 sync.WaitGroup
 	mu                 sync.RWMutex
 	close              sync.Once
+	releaseOnce        sync.Once
 	activeSessions     atomic.Int32
 	staticPrivate      [32]byte
 	shortID            [veil.ShortIDSize]byte
+	authDomain         [32]byte
 	networkID          uint8
+	hasAuthDomain      bool
+	preferChaCha20     bool
+	padSmallRecords    bool
 	allowPublicNetwork bool
 	closedFlag         atomic.Bool
 	// +checklocks:mu
@@ -199,7 +209,11 @@ func NewVTLSManager(config VTLSManagerConfig) (*VTLSManager, error) {
 	manager := &VTLSManager{
 		peers:              config.Peers,
 		shortID:            config.ShortID,
+		authDomain:         config.AuthDomain,
 		networkID:          config.NetworkID,
+		hasAuthDomain:      config.HasAuthDomain,
+		preferChaCha20:     config.PreferChaCha20,
+		padSmallRecords:    config.PadSmallRecords,
 		allowPublicNetwork: config.AllowPublicNetwork,
 		sniPolicy:          policy,
 		fallbackDial:       config.FallbackDial,
@@ -216,17 +230,20 @@ func NewVTLSManager(config VTLSManagerConfig) (*VTLSManager, error) {
 		sessions:           make(map[foundation.Hash]*dataplanevtls.Session),
 		sessionsInbound:    make(map[foundation.Hash]bool),
 		sessionsCreated:    make(map[foundation.Hash]time.Time),
-		drainingSessions:   make(map[*dataplanevtls.Session]struct{}),
+		drainingSessions:   make(map[*dataplanevtls.Session]foundation.Hash),
 		dialing:            make(map[foundation.Hash]*vtlsDialAttempt),
 		replay:             veil.NewReplayRing(),
 		signControl:        config.SignControl,
 		reporter:           config.PanicReporter,
 		metrics:            config.Metrics,
 		logger:             config.Logger,
-		admitPeer:          config.AdmitPeer,
 		addressPolicy:      dialAddressPolicyFor(config.RequirePublicPeerAddresses),
 	}
 	copy(manager.staticPrivate[:], config.StaticPrivate)
+	if config.AdmitPeer != nil {
+		admit := config.AdmitPeer
+		manager.admitPeer.Store(&admit)
+	}
 	if config.OnSessionEstablished != nil {
 		fn := config.OnSessionEstablished
 		manager.onSessionEstablished.Store(&fn)
@@ -258,14 +275,95 @@ func (m *VTLSManager) EffectiveSNIPolicy() veil.SNIServerPolicy {
 	return policy
 }
 
-// +checklocksexclude:m.mu
 func (m *VTLSManager) releaseSensitive() {
-	clear(m.staticPrivate[:])
-	clear(m.shortID[:])
-	if m.replay != nil {
-		m.replay.Wipe()
-	}
+	m.releaseOnce.Do(func() {
+		clear(m.staticPrivate[:])
+		clear(m.shortID[:])
+		clear(m.authDomain[:])
+		if m.replay != nil {
+			m.replay.Wipe()
+		}
+	})
 }
+
+// SetPeerAdmission atomically updates the peer admission callback and advances
+// the admission generation so handshakes validated under an older policy cannot
+// install sessions after the update.
+//
+// +checklocksexclude:m.mu
+func (m *VTLSManager) SetPeerAdmission(fn PeerAdmissionFunc) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	if fn == nil {
+		m.admitPeer.Store(nil)
+	} else {
+		cb := fn
+		m.admitPeer.Store(&cb)
+	}
+	m.admissionGen.Add(1)
+	m.mu.Unlock()
+}
+
+func (m *VTLSManager) currentPeerAdmission() PeerAdmissionFunc {
+	if m == nil {
+		return nil
+	}
+	if p := m.admitPeer.Load(); p != nil {
+		return *p
+	}
+	return nil
+}
+
+// DisconnectPeer closes any active or draining VTLS session and cancels any
+// active outbound dial for peer.
+//
+// +checklocksexclude:m.mu
+func (m *VTLSManager) DisconnectPeer(peer foundation.Hash) int {
+	if m == nil {
+		return 0
+	}
+	dropped := 0
+	if m.DropSession(peer) {
+		dropped++
+	}
+	var cancelDial context.CancelCauseFunc
+	var dialDone <-chan struct{}
+	var draining []*dataplanevtls.Session
+	m.mu.Lock()
+	if pending := m.dialing[peer]; pending != nil {
+		delete(m.dialing, peer)
+		cancelDial = pending.cancel
+		dialDone = pending.done
+	}
+	for session, drainPeer := range m.drainingSessions {
+		if drainPeer == peer {
+			delete(m.drainingSessions, session)
+			draining = append(draining, session)
+		}
+	}
+	m.mu.Unlock()
+	if cancelDial != nil {
+		cancelDial(ErrPeerDenied)
+		if dialDone != nil {
+			<-dialDone
+		}
+		if m.DropSession(peer) {
+			dropped++
+		}
+	}
+	for _, session := range draining {
+		_ = session.Close()
+		dropped++
+	}
+	return dropped
+}
+
+var (
+	_ PeerAdmissionUpdater = (*VTLSManager)(nil)
+	_ PeerDisconnector     = (*VTLSManager)(nil)
+)
 
 // Start begins accepting inbound VTLS sessions from bindings.VTLS (when non-nil)
 // and enables outbound dials.
@@ -278,7 +376,16 @@ func (m *VTLSManager) Start(parent context.Context, bindings TransportBindings) 
 	if _, _, _, err := snapshotLocalVeilInfo(bindings.LocalInfo, m.signControl, m.networkID, ErrVTLSManagerConfig); err != nil {
 		return err
 	}
-	staticPublic, err := ecdhPublic(m.staticPrivate[:])
+	m.mu.RLock()
+	if m.closed {
+		m.mu.RUnlock()
+		return ErrVTLSSession
+	}
+	var staticPrivate [32]byte
+	copy(staticPrivate[:], m.staticPrivate[:])
+	m.mu.RUnlock()
+	defer clear(staticPrivate[:])
+	staticPublic, err := ecdhPublic(staticPrivate[:])
 	if err != nil {
 		return ErrVTLSManagerConfig
 	}
@@ -296,6 +403,10 @@ func (m *VTLSManager) Start(parent context.Context, bindings TransportBindings) 
 	if m.started {
 		m.mu.Unlock()
 		return ErrStarted
+	}
+	if m.closed {
+		m.mu.Unlock()
+		return ErrVTLSSession
 	}
 	m.started = true
 	m.listener = bindings.VTLS
@@ -367,14 +478,17 @@ func (m *VTLSManager) Close() error {
 //
 // +checklocksexclude:m.mu
 func (m *VTLSManager) Wait() error {
-	m.mu.RLock()
+	m.mu.Lock()
 	started := m.started
 	done := m.done
-	m.mu.RUnlock()
 	if !started {
+		m.closed = true
+		m.closedFlag.Store(true)
 		m.releaseSensitive()
+		m.mu.Unlock()
 		return nil
 	}
+	m.mu.Unlock()
 	<-done
 	m.releaseSensitive()
 	m.mu.RLock()
@@ -555,14 +669,17 @@ func (m *VTLSManager) EnsureSession(ctx context.Context, peer foundation.Hash) e
 		defer cancelTimeout()
 		defer cancelSetup(nil)
 		err := m.openOutbound(setupCtx, peer)
-		if m.session(peer) != nil {
+		cause := context.Cause(setupCtx)
+		if errors.Is(cause, ErrPeerDenied) {
+			err = ErrPeerDenied
+		} else if m.session(peer) != nil {
 			err = nil
 		}
 		result := err
 		if shouldWrapOutboundTransportError(err, ErrVTLSPeer, ErrVTLSSession, ErrVTLSManagerConfig) {
 			result = wrapTransportError(ErrVTLSPeer, err)
 		}
-		canceled := errors.Is(context.Cause(setupCtx), context.Canceled) || (setupCtx.Err() == nil && errors.Is(err, context.Canceled))
+		canceled := errors.Is(cause, context.Canceled) || errors.Is(cause, ErrPeerDenied) || (setupCtx.Err() == nil && errors.Is(err, context.Canceled))
 		if err != nil && !canceled {
 			if m.metrics != nil {
 				m.metrics.IncTransportHandshakeFailures()
@@ -737,6 +854,10 @@ func (m *VTLSManager) acceptOne(conn net.Conn, onFallback func()) {
 		StaticPrivate:    m.staticPrivate[:],
 		NetworkID:        m.networkID,
 		ShortID:          m.shortID,
+		AuthDomain:       m.authDomain,
+		HasAuthDomain:    m.hasAuthDomain,
+		PreferChaCha20:   m.preferChaCha20,
+		PadSmallRecords:  m.padSmallRecords,
 		SNIPolicy:        m.sniPolicy,
 		FallbackDial:     m.fallbackDial,
 		FallbackLimiter:  m.fallbackLimiter,
@@ -772,12 +893,13 @@ func (m *VTLSManager) acceptOne(conn net.Conn, onFallback func()) {
 	}
 	peerInfo := verifiedPeer
 	nowMillis := uint64(bindings.Clock.Now().UnixMilli())
-	if !m.admitInboundPeer(peerInfo, nowMillis, peerAddress) {
+	admitGen, admitted := m.admitInboundPeerWithGen(peerInfo, nowMillis, peerAddress)
+	if !admitted {
 		_ = session.Close()
 		return
 	}
 	keep = true
-	if !m.installContext(context.Background(), peerInfo.Hash(), session, true) {
+	if !m.installContext(context.Background(), peerInfo.Hash(), session, true, admitGen) {
 		return
 	}
 	if m.logger != nil {
@@ -808,17 +930,15 @@ func (m *VTLSManager) openOutbound(ctx context.Context, peer foundation.Hash) er
 	if err != nil {
 		return err
 	}
-	if m.admitPeer != nil {
+	admitGen := m.admissionGen.Load()
+	if admitFn := m.currentPeerAdmission(); admitFn != nil {
 		remoteAddr := &net.TCPAddr{Port: int(remote.port)}
 		if ip, ok := netaddr.Parse(remote.host); ok {
 			remoteAddr = net.TCPAddrFromAddrPort(netip.AddrPortFrom(ip, remote.port))
 		}
 		request := PeerAdmission{Peer: peer, RouterInfo: info, Transport: PeerTransportVTLS, RemoteAddr: remoteAddr}
-		if admitErr := runPeerAdmission(ctx, m.admitPeer, m.reporter, ingress.BoundaryVTLSHandshake, request); admitErr != nil {
-			if errors.Is(admitErr, ingress.ErrRecoveredPanic) {
-				return admitErr
-			}
-			return wrapTransportError(ErrVTLSPeer, admitErr)
+		if admitErr := runPeerAdmission(ctx, admitFn, m.reporter, ingress.BoundaryVTLSHandshake, request); admitErr != nil {
+			return admitErr
 		}
 	}
 	localRI, _, clientSigner, err := snapshotLocalVeilInfo(bindings.LocalInfo, m.signControl, m.networkID, ErrVTLSManagerConfig)
@@ -862,6 +982,10 @@ func (m *VTLSManager) openOutbound(ctx context.Context, peer foundation.Hash) er
 		ServerRouterHash:   peer,
 		NetworkID:          m.networkID,
 		ShortID:            remote.shortID,
+		AuthDomain:         m.authDomain,
+		HasAuthDomain:      m.hasAuthDomain,
+		PreferChaCha20:     m.preferChaCha20,
+		PadSmallRecords:    m.padSmallRecords,
 		SNI:                picked.Host,
 		ALPN:               picked.ALPN,
 		LocalRouterInfo:    localRI,
@@ -899,9 +1023,12 @@ func (m *VTLSManager) openOutbound(ctx context.Context, peer foundation.Hash) er
 		}
 		return ErrVTLSSession
 	}
-	if !m.installContext(ctx, peer, session, false) {
+	if !m.installContext(ctx, peer, session, false, admitGen) {
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if m.admissionGen.Load() != admitGen {
+			return ErrPeerDenied
 		}
 		return ErrVTLSSession
 	}
@@ -924,9 +1051,9 @@ func (m *VTLSManager) recordHandshakeGroup(group uint16) {
 }
 
 // +checklocksexclude:m.mu
-func (m *VTLSManager) installContext(ctx context.Context, peer foundation.Hash, session *dataplanevtls.Session, inbound bool) bool {
+func (m *VTLSManager) installContext(ctx context.Context, peer foundation.Hash, session *dataplanevtls.Session, inbound bool, expectedAdmissionGen uint64) bool {
 	m.mu.Lock()
-	if m.closed || m.ctx == nil || m.ctx.Err() != nil || ctx.Err() != nil {
+	if m.closed || m.ctx == nil || m.ctx.Err() != nil || ctx.Err() != nil || m.admissionGen.Load() != expectedAdmissionGen {
 		m.mu.Unlock()
 		_ = session.Close()
 		return false
@@ -966,7 +1093,7 @@ func (m *VTLSManager) installContext(ctx context.Context, peer foundation.Hash, 
 	freshOpposite := m.sessionsInbound[peer] != inbound && !createdAt.IsZero() && now.Sub(createdAt) < vtlsCrossedDialGrace
 	if freshOpposite && m.sessionsInbound[peer] == preferInboundSession(m.bindings.LocalInfo, peer) {
 		if len(m.drainingSessions) < vtlsMaxDrainingSessions {
-			m.drainingSessions[session] = struct{}{}
+			m.drainingSessions[session] = peer
 			m.wg.Add(1)
 			m.mu.Unlock()
 			retireCrossedVTLSSession(session, now)
@@ -986,7 +1113,7 @@ func (m *VTLSManager) installContext(ctx context.Context, peer foundation.Hash, 
 	}
 	drainDisplaced := freshOpposite && len(m.drainingSessions) < vtlsMaxDrainingSessions
 	if drainDisplaced {
-		m.drainingSessions[displaced] = struct{}{}
+		m.drainingSessions[displaced] = peer
 	}
 	m.wg.Add(1)
 	cancelDial := m.takePreferredInboundDialCancelLocked(peer, inbound)
@@ -1250,18 +1377,24 @@ func (m *VTLSManager) handleVTLSRouterInfo(peer foundation.Hash, data []byte) bo
 }
 
 func (m *VTLSManager) admitInboundPeer(peer foundation.NetworkDatabaseRouterInfo, nowMillis uint64, remote net.Addr) bool {
+	_, ok := m.admitInboundPeerWithGen(peer, nowMillis, remote)
+	return ok
+}
+
+func (m *VTLSManager) admitInboundPeerWithGen(peer foundation.NetworkDatabaseRouterInfo, nowMillis uint64, remote net.Addr) (uint64, bool) {
 	if m.peers == nil || !routerInfoMatchesNetwork(peer, m.networkID) {
-		return false
+		return 0, false
 	}
+	admitGen := m.admissionGen.Load()
 	ctx := m.currentContext()
 	request := PeerAdmission{Peer: peer.Hash(), RouterInfo: peer, Transport: PeerTransportVTLS, Inbound: true, RemoteAddr: remote}
-	if admitErr := runPeerAdmission(ctx, m.admitPeer, m.reporter, ingress.BoundaryVTLSHandshake, request); admitErr != nil {
+	if admitErr := runPeerAdmission(ctx, m.currentPeerAdmission(), m.reporter, ingress.BoundaryVTLSHandshake, request); admitErr != nil {
 		if m.logger != nil {
 			m.logger.Warn("transport session denied", "transport", "VTLS", "peer", routerHashDiagnostic(peer.Hash()), "direction", "inbound", "error", admitErr)
 		}
-		return false
+		return admitGen, false
 	}
-	return m.peers.AdmitRouterInfo(peer, nowMillis) == nil
+	return admitGen, m.peers.AdmitRouterInfo(peer, nowMillis) == nil
 }
 
 func (m *VTLSManager) localRouterInfoBytes(local TransportLocalInfo) ([]byte, error) {

@@ -494,7 +494,7 @@ func onlyOptions(values map[string]string, allowed ...string) bool {
 }
 func reservedRawProtocol(protocol uint8) bool {
 	switch protocol {
-	case 0, 6, 17, 19, 20, 240:
+	case 0, 6, 17, 19, 20, 240, 241:
 		return true
 	default:
 		return false

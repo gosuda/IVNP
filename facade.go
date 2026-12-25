@@ -148,6 +148,11 @@ func NewRouter(ctx context.Context, cfg RouterConfig, opts ...RouterOption) (*Ro
 	if err != nil {
 		return nil, err
 	}
+	defer func() {
+		for i := range specs {
+			clear(specs[i].Operating.Network.PartitionKey[:])
+		}
+	}()
 	return newRouter(ctx, cfg, specs, def)
 }
 
@@ -203,7 +208,9 @@ func contextZeroHopAllowed(specs []node.NetworkSpec) map[string]bool {
 func contextOperatingConfigs(specs []node.NetworkSpec) map[string]state.ConfigurationOperating {
 	cfgs := make(map[string]state.ConfigurationOperating, len(specs))
 	for _, spec := range specs {
-		cfgs[spec.Name] = spec.Operating
+		op := spec.Operating
+		clear(op.Network.PartitionKey[:])
+		cfgs[spec.Name] = op
 	}
 	return cfgs
 }
@@ -387,10 +394,57 @@ func (r *Router) ExportLocalRouterInfo(network string) ([]byte, error) {
 	return raw, err
 }
 
+// UpdatePeerAdmission replaces the peer admission callback enforced on the
+// named network context (empty selects the default network). Existing sessions
+// are unaffected until DisconnectPeer is called. When revoking a peer, call
+// UpdatePeerAdmission before DisconnectPeer so concurrent handshakes fail the
+// admission generation check before active sessions tear down.
+func (r *Router) UpdatePeerAdmission(network string, fn PeerAdmissionFunc) error {
+	if r == nil {
+		return net.ErrClosed
+	}
+	r.mu.Lock()
+	closed := r.closed
+	r.mu.Unlock()
+	if closed {
+		return net.ErrClosed
+	}
+	err := r.core.UpdatePeerAdmission(network, fn)
+	if errors.Is(err, node.ErrUnknownNetwork) {
+		return errors.Join(ErrUnsupportedNetwork, err)
+	}
+	return err
+}
+
+// DisconnectPeer immediately cancels direct hole-punch attempts, terminates
+// active and pending transport sessions, and evicts cached routes whose gateway
+// matches peer on the named network context (empty selects the default
+// network). Call UpdatePeerAdmission first so revoked peers cannot immediately
+// reconnect; RouterInfo entries remain in NetDB until expiry.
+func (r *Router) DisconnectPeer(network string, peer Hash) error {
+	if r == nil {
+		return net.ErrClosed
+	}
+	r.mu.Lock()
+	closed := r.closed
+	r.mu.Unlock()
+	if closed {
+		return net.ErrClosed
+	}
+	err := r.core.DisconnectPeer(network, peer)
+	if errors.Is(err, node.ErrUnknownNetwork) {
+		return errors.Join(ErrUnsupportedNetwork, err)
+	}
+	return err
+}
+
 // ImportRouterInfo validates, verifies, and installs one signed RouterInfo wire
 // record into the named network context's NetDB. An empty name selects the
 // default network.
 func (r *Router) ImportRouterInfo(ctx context.Context, network string, wire []byte) (Hash, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if err := ctx.Err(); err != nil {
 		return Hash{}, err
 	}

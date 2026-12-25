@@ -1308,7 +1308,7 @@ func TestVQUICInstallSessionMigratesCrossedDialI2NPFrames(t *testing.T) {
 
 	liveWinner := mgr.newSession(peer, true, [dataplanevquic.ConnIDLen]byte{13}, [dataplanevquic.ConnIDLen]byte{14}, remote, liveSendCipher, nil, 1, 0, now)
 	defer liveWinner.close()
-	installed, scheduleTX := mgr.installSessionDeferredTX(ctx, liveWinner)
+	installed, scheduleTX := mgr.installSessionDeferredTX(ctx, liveWinner, mgr.admissionGen.Load())
 	if !installed || !scheduleTX {
 		t.Fatalf("installSessionDeferredTX(liveWinner) = (installed=%v, scheduleTX=%v), want (true, true)", installed, scheduleTX)
 	}
@@ -1437,7 +1437,7 @@ func TestVQUICAwaitServerReplyBuffersEarlyReorderedDataPacket(t *testing.T) {
 
 	sess := mgr.newSession(foundation.Hash{0x44}, false, dcid, dcid, remote, nil, recvCipher2, 1, 0, now)
 	defer sess.close()
-	if !mgr.installOutboundSession(ctx, sess, tracker, false, dcid, remote, [][]byte{slices.Clone(pkt1)}) {
+	if !mgr.installOutboundSession(ctx, sess, tracker, false, dcid, remote, [][]byte{slices.Clone(pkt1)}, mgr.admissionGen.Load()) {
 		t.Fatal("installOutboundSession = false, want true")
 	}
 	tracker.mu.Lock()

@@ -1,6 +1,6 @@
 # Garlic, Streaming, and Datagrams
 
-End-to-end destination protocols in Layer L4 (`dataplane`): `ECIES-X25519-AEAD-Ratchet` (with post-quantum ML-KEM hybrids), I2P Streaming (`Protocol 6`), and the four I2P Datagram protocols (`17..20`).
+End-to-end destination protocols in Layer L4 (`dataplane`): `ECIES-X25519-AEAD-Ratchet` (with post-quantum ML-KEM hybrids), I2P Streaming (`Protocol 6`), and the I2P Datagram protocols (`17..20`, plus session-authenticated `241`).
 
 ## ECIES-X25519-AEAD-Ratchet
 
@@ -91,7 +91,7 @@ Public and dedicated profiles share wire-identical protocol 6 while tuning windo
 
 Outbound ACKs carry up to `min(MaxWindow, 255)` missing sequence numbers; ACK processing builds a stack 2048-bit NACK bitset for `O(1)` gap lookups and fast-retransmits at 3 NACKs (at most once per recovery flight). `Write()` pipelines segments onto a min-heap pacing schedule (`clamp(rtt / (cwnd*8), 25us, 10ms)` public; unpaced below 2ms RTT on dedicated). Bare ACKs are unpaced and expendable so receiver ACKs never stall or reset a connection under send-queue pressure. Delivered chunks remain on `pool.Lease` slabs until `Read()` consumes them.
 
-## I2P Datagrams (`Protocols 17..20`)
+## I2P Datagrams (`Protocols 17..20, 241`)
 
 Max send size is 32768 B; max receive size is 62690 B. The Go API separates signed protocols (`*PacketConn`) from unsigned ones (`*UnauthPacketConn`) at compile time:
 
@@ -101,5 +101,6 @@ Max send size is 32768 B; max receive size is 62690 B. The Go API separates sign
 | 18 | `Raw` | `ListenUnauthPacket` (`*UnauthPacketConn`) | None (0 B) | Unauthenticated; every packet uses an unbound X25519 `NewSession` for sender unlinkability |
 | 19 | `Datagram2` (`V2`) | `ListenPacket` (`*PacketConn`) | Full `Identity` (391+ B) | Signs `targetDestHash[32] \|\| Flags[2] \|\| [Options] \|\| [OfflineSig] \|\| Payload`; prevents cross-destination replay and supports offline keys |
 | 20 | `Datagram3` (`V3`) | `ListenUnauthPacket` (`*UnauthPacketConn`) | 32-byte `Hash` (34+ B) | Unsigned at datagram layer; reuses established ECIES `ExistingSession` without per-packet `LeaseSet2` bundling or Ed25519 signing |
+| 241 | `SessionDatagram` | `ListenPacket` (`*PacketConn`) | Bound ECIES session (0 B wire header) | Authenticated by the established ECIES-X25519-AEAD ratchet session (rejects legacy ElGamal routes and unbound senders); `NewSession` and LeaseSet refreshes travel reliably while `ExistingSession` payloads use VQUIC RFC 9221 unreliable datagrams when supported |
 
 `Datagram2` wire layout: `From[391+ B] || Flags[2, BE] (low nibble 0x2) || [Options if flags&0x10] || [OfflineSig if flags&0x20] || Payload || Signature`. On receive, `PacketConn` verifies the target-prefixed signature, checks any offline key expiry, and confirms the signed sender identity matches the delivery sender hash.

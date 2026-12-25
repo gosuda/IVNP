@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 
 	"gosuda.org/ivnp/cryptography"
+	dataplanedatagram "gosuda.org/ivnp/dataplane/internal/datagram"
 	dataplanegarlic "gosuda.org/ivnp/dataplane/internal/garlic"
 	dataplanegarlicecies "gosuda.org/ivnp/dataplane/internal/garlic/ecies"
 	dataplanestreaming "gosuda.org/ivnp/dataplane/internal/streaming"
@@ -903,7 +904,10 @@ func (r *GarlicReceiver) HandleDestinationData(from, to foundation.Hash, message
 			from = claimed
 		}
 	}
-	if from == (foundation.Hash{}) && (protocol == dataplanestreamingtunnel.ProtocolStreaming || protocol == dataplanestreamingtunnel.ProtocolDirectControl) {
+	requiresBoundSource := protocol == dataplanestreamingtunnel.ProtocolStreaming ||
+		protocol == dataplanestreamingtunnel.ProtocolDirectControl ||
+		protocol == dataplanedatagram.ProtocolSessionDatagram
+	if from == (foundation.Hash{}) && requiresBoundSource {
 		return ErrGarlicDestination
 	}
 	return destinations.HandleStreaming(context.Background(), dataplanestreamingtunnel.Delivery{

@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -27,6 +28,11 @@ var (
 	// by one of the configured transports.
 	ErrTransportUnavailable           = errors.New("router: supported transport unavailable for peer")
 	errTransportSessionAttemptTimeout = errors.New("router: transport session attempt timed out")
+)
+
+var (
+	_ dataplane.RouterPeerAdmissionUpdater = (*TransportMux)(nil)
+	_ dataplane.RouterPeerDisconnector     = (*TransportMux)(nil)
 )
 
 type preferredSessionManager interface {
@@ -125,12 +131,13 @@ type TransportMux struct {
 }
 
 type muxSetupAttempt struct {
-	done        chan struct{}
-	cancel      context.CancelFunc
-	winner      dataplane.RouterTransportManager
-	err         error
-	waiters     int
-	ctxCanceled bool
+	done         chan struct{}
+	cancel       context.CancelFunc
+	winner       dataplane.RouterTransportManager
+	err          error
+	waiters      int
+	ctxCanceled  bool
+	disconnected atomic.Bool
 }
 
 var _ dataplane.RouterTransportManager = (*TransportMux)(nil)
@@ -208,6 +215,60 @@ func (m *TransportMux) Close() error {
 	err := m.closeManagersLocked()
 	m.lifecycleMu.Unlock()
 	return err
+}
+
+// SetPeerAdmission propagates an updated peer admission callback to every
+// configured transport manager that supports dynamic admission updates.
+func (m *TransportMux) SetPeerAdmission(fn dataplane.RouterPeerAdmissionFunc) {
+	if m == nil {
+		return
+	}
+	for _, manager := range m.configuredManagers() {
+		if updater, ok := manager.(dataplane.RouterPeerAdmissionUpdater); ok {
+			updater.SetPeerAdmission(fn)
+		}
+	}
+}
+
+// DisconnectPeer cancels any in-flight setup attempt for peer, waits for it to
+// exit so it cannot race with teardown, tears down all established and pending
+// sessions across every configured transport manager, and evicts peer from the
+// established-sender fast-path cache.
+func (m *TransportMux) DisconnectPeer(peer foundation.Hash) int {
+	if m == nil {
+		return 0
+	}
+	var canceledAttempt *muxSetupAttempt
+	m.setupMu.Lock()
+	if attempt := m.setups[peer]; attempt != nil {
+		delete(m.setups, peer)
+		attempt.disconnected.Store(true)
+		canceledAttempt = attempt
+	}
+	m.setupMu.Unlock()
+	if canceledAttempt != nil {
+		if canceledAttempt.cancel != nil {
+			canceledAttempt.cancel()
+		}
+		<-canceledAttempt.done
+	}
+	total := 0
+	for _, manager := range m.configuredManagers() {
+		if manager == nil {
+			continue
+		}
+		if disconnector, ok := manager.(dataplane.RouterPeerDisconnector); ok {
+			total += disconnector.DisconnectPeer(peer)
+		} else if preferred, ok := manager.(preferredSessionManager); ok {
+			if preferred.DropSession(peer) {
+				total++
+			}
+		}
+	}
+	if m.dataSender != nil {
+		m.dataSender.EvictPeer(peer)
+	}
+	return total
 }
 
 // ResetSessions cancels in-flight setup attempts (without permanently closing
@@ -557,6 +618,9 @@ func (m *TransportMux) executeSetupAttempt(attemptCtx context.Context, peer foun
 func (m *TransportMux) awaitSetupAttempt(ctx context.Context, peer foundation.Hash, attempt *muxSetupAttempt) (dataplane.RouterSessionSender, bool, error) {
 	select {
 	case <-attempt.done:
+		if attempt.disconnected.Load() {
+			return nil, false, dataplane.RouterErrPeerDenied
+		}
 		if attempt.err == nil && attempt.winner != nil {
 			sender, err := m.prepareTransportSession(attempt.winner, peer)
 			return sender, false, err
@@ -1245,6 +1309,9 @@ func IsDirectRetryableTransportClassifier(err error) bool {
 // IsRetryableTransportError reports failures that occurred before an I2NP
 // message could be delivered and are expected while selecting live peers.
 func IsRetryableTransportError(err error) bool {
+	if errors.Is(err, dataplane.RouterErrPeerDenied) {
+		return false
+	}
 	if errors.Is(err, errTransportSessionAttemptTimeout) {
 		return true
 	}

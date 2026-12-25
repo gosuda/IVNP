@@ -92,6 +92,10 @@ Every preset fills in `DefaultOperatingForProfile` first and then applies explic
 - `RejectPeers(blockedHashes...)` denies specific hashes.
 - `ChainAdmission(fn1, fn2, ...)` runs checks in order until one fails, or pass a custom `PeerAdmissionFunc`.
 
+Membership policy can also be updated at runtime via `router.UpdatePeerAdmission(network, fn)` and enforced immediately against live peers with `router.DisconnectPeer(network, peerHash)`, which tears down active and pending transport sessions, cancels hole-punch offers, and evicts cached routes through that peer.
+
+For closed Veil-only meshes that share ports or run on untrusted networks, `WithPartitionKey([32]byte)` binds the Veil handshake authentication domain and default `ShortID` to a 32-byte shared secret. Any peer without the matching key fails Veil authentication before session establishment and is spliced transparently to the fallback origin. `WithPartitionKey` is Go-API-only and is rejected if public I2P (`netId = 2`), `NTCP2`, or `SSU2` is enabled.
+
 For per-service access control inside a shared `dedicated` overlay, use `DestinationEncryptedLS2` (`ClientAuthDH` or `ClientAuthPSK`) so only authorized destinations can decrypt your `LeaseSet2`.
 
 Transports only dial IP literals from `RouterInfo` and never resolve hostnames. `public`, `netId = 2`, and `IVNPNetwork()` default to `PeerAddressPolicyPublicOnly`, which skips private, loopback, link-local, CGNAT (`100.64.0.0/10`), ULA (`fc00::/7`), multicast, unspecified, and IPv4-mapped addresses on both direct dials and SSU2 introductions. `NewDedicatedNetwork`, `NewDirectNetwork`, and `NewClientNetwork` default to `PeerAddressPolicyAny`. Any network can override that default with `WithPeerAddressPolicy` or `peer_address_policy`.
@@ -106,7 +110,7 @@ Transports only dial IP literals from `RouterInfo` and never resolve hostnames. 
 
 Three ways to seed a private mesh without touching public reseed servers:
 
-1. Programmatic or HTTP peer exchange: export signed `RouterInfo` bytes via `router.ExportLocalRouterInfo("mesh")` (or `GET /router-info` / `GET /api/router-info` on `ivnpd`) and feed them into peers via `WithPeerSeeds` at boot or `router.ImportRouterInfo` / `POST /peers/import` at runtime (e.g. over mDNS, QR code, or your own coordinator).
+1. Programmatic or HTTP peer exchange: export signed `RouterInfo` bytes via `router.ExportLocalRouterInfo("mesh")` (or `GET /router-info` / `GET /api/router-info` on `ivnpd`) and feed them into peers via `WithPeerSeeds` at boot or `router.ImportRouterInfo` / `POST /peers/import` at runtime (e.g. over mDNS, QR code, or your own coordinator). When one record offers several enabled transports, import admission accepts it if the callback permits at least one of those transports; transport-specific denials still apply when each session is established.
 2. Static `.dat` files on disk: list up to 64 comma-separated paths in `[netdb] bootstrap_router_info_files`. Signatures and `netId` are checked on load.
 3. Private `ivnp-reseed`: run `cmd/ivnp-reseed -dedicated-netids 42` and point nodes at `WithReseedURLs("https://reseed.internal.example/i2pseeds.su3?netid=42")` plus `WithTrustedReseedCerts(certPEM)`. The `?netid=<NetworkID>` query parameter is mandatory and checked at validation.
 

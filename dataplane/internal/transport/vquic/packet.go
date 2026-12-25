@@ -22,10 +22,20 @@ const (
 	FramePathChallenge   uint8 = 0x1a // RFC 9000 Section 19.17 PATH_CHALLENGE: 0x1a || Data(8B)
 	FramePathResponse    uint8 = 0x1b // RFC 9000 Section 19.18 PATH_RESPONSE: 0x1b || Data(8B)
 	FrameConnectionClose uint8 = 0x1c
+	FrameDatagramNoLen   uint8 = 0x30 // RFC 9221 DATAGRAM without length: 0x30 || Data (rest of packet)
+	FrameDatagramLen     uint8 = 0x31 // RFC 9221 DATAGRAM with length: 0x31 || Len(varint) || Data
 
 	// ObservedAddrFlagPeerTestHelper advertises that the sender is a transit-enabled
 	// non-outbound-only router willing to assist with 3-party VQUIC Peer Tests.
 	ObservedAddrFlagPeerTestHelper uint8 = 1 << 0
+	// ObservedAddrFlagDatagram advertises that the server supports RFC 9221
+	// FrameDatagram (0x30/0x31) unreliable delivery on this VQUIC session.
+	ObservedAddrFlagDatagram uint8 = 1 << 1
+
+	// minDatagramPayloadBytes matches foundation.I2NPTransportHeaderLen (9 B)
+	// so empty or truncated datagrams are rejected during frame parsing.
+	minDatagramPayloadBytes = 9
+	maxDatagramsPerPacket   = 32
 
 	// FramePeerTest subtypes and bounds.
 	PeerTestMaxBodyLen       = 128
@@ -571,12 +581,14 @@ type ParsedFrames struct {
 	I2NPSingles       [][]byte
 	I2NPChunks        []I2NPChunk
 	I2NPOrder         []I2NPFrameRef
+	Datagrams         [][]byte
 
 	ackRangeBuf [16]ACKRange
 	singleBuf   [8][]byte
 	chunkBuf    [4]I2NPChunk
 	orderBuf    [12]I2NPFrameRef
 	riBuf       [2][]byte
+	dgramBuf    [8][]byte
 }
 
 // Reset clears decoded fields while keeping inline backing arrays attached.
@@ -602,6 +614,7 @@ func (p *ParsedFrames) Reset() {
 	p.I2NPSingles = p.singleBuf[:0]
 	p.I2NPChunks = p.chunkBuf[:0]
 	p.I2NPOrder = p.orderBuf[:0]
+	p.Datagrams = p.dgramBuf[:0]
 }
 
 // AppendACKRanges appends an RFC 9000 Section 19.3 range ACK frame.
@@ -824,6 +837,14 @@ func AppendCloseFrame(dst []byte) []byte {
 	return append(dst, FrameConnectionClose, 0x00)
 }
 
+// AppendDatagramFrame appends an RFC 9221 length-prefixed DATAGRAM frame
+// (0x31 || Len(varint) || Data) so trailing FramePadding remains unambiguous.
+func AppendDatagramFrame(dst, data []byte) []byte {
+	dst = append(dst, FrameDatagramLen)
+	dst = AppendVarInt(dst, uint64(len(data)))
+	return append(dst, data...)
+}
+
 // ParseFrames decodes all frames from a decrypted 1-RTT packet payload, copying
 // frame slices so the returned ParsedFrames does not alias payload.
 func ParseFrames(payload []byte) (ParsedFrames, error) {
@@ -950,6 +971,30 @@ func ParseFramesInto(payload []byte, out *ParsedFrames, copyData bool) error {
 		case FrameConnectionClose:
 			out.HasClose = true
 			return nil
+		case FrameDatagramNoLen:
+			if len(out.Datagrams) >= maxDatagramsPerPacket || len(payload) < minDatagramPayloadBytes {
+				return ErrMalformedPacket
+			}
+			data := payload
+			if copyData {
+				data = append([]byte(nil), data...)
+			}
+			out.Datagrams = append(out.Datagrams, data)
+			return nil
+		case FrameDatagramLen:
+			if len(out.Datagrams) >= maxDatagramsPerPacket {
+				return ErrMalformedPacket
+			}
+			length, n, err := ReadVarInt(payload)
+			if err != nil || length < minDatagramPayloadBytes || length > uint64(len(payload)-n) {
+				return ErrMalformedPacket
+			}
+			data := payload[n : n+int(length)]
+			if copyData {
+				data = append([]byte(nil), data...)
+			}
+			out.Datagrams = append(out.Datagrams, data)
+			payload = payload[n+int(length):]
 		default:
 			return ErrMalformedPacket
 		}

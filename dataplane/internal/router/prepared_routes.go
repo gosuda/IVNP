@@ -587,6 +587,42 @@ func (s *PreparedRouteSender) acquireProbeRoute(receipt PreparedRouteReceipt) (*
 	return entry, nil
 }
 
+// EvictGateway retires all active and probe routes whose Gateway matches
+// gateway, draining admitted in-flight uses outside routesMu.
+//
+// +checklocksexclude:s.lifecycleMu
+// +checklocksexclude:s.routesMu
+func (s *PreparedRouteSender) EvictGateway(gateway foundation.Hash) {
+	if s == nil || gateway == (foundation.Hash{}) {
+		return
+	}
+	s.lifecycleMu.RLock()
+	defer s.lifecycleMu.RUnlock()
+	if s.released {
+		return
+	}
+	s.routesMu.Lock()
+	var toRetire []*preparedRouteEntry
+	for remote, entry := range s.routes {
+		if entry != nil && entry.route.Gateway == gateway {
+			delete(s.routes, remote)
+			s.retiring[entry] = struct{}{}
+			toRetire = append(toRetire, entry)
+		}
+	}
+	for id, entry := range s.probes {
+		if entry != nil && entry.route.Gateway == gateway {
+			delete(s.probes, id)
+			s.retiring[entry] = struct{}{}
+			toRetire = append(toRetire, entry)
+		}
+	}
+	s.routesMu.Unlock()
+	for _, entry := range toRetire {
+		s.retireRouteEntry(entry)
+	}
+}
+
 // RetireRoute removes a failed execution plan without retrying its payload.
 //
 // +checklocksexclude:s.lifecycleMu

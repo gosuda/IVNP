@@ -19,6 +19,9 @@ const (
 	minKeyUpdateBytes = 128 << 20 // 128 MiB minimum before automatic KeyUpdate
 	maxKeyUpdateBytes = 512 << 20 // 512 MiB maximum before automatic KeyUpdate
 
+	vtlsSmallRecordThreshold = 256
+	vtlsMaxSmallRecordPad    = 64
+
 	initialWriteQueueCap = 16
 	writeQueueCapacity   = 64
 	writeQueueMaxBytes   = 512 << 10                                            // 512 KiB per-session send queue budget (keeps kernel TCP backpressure tight)
@@ -77,6 +80,8 @@ type Session struct {
 	sendCipher      *TrafficCipher
 	sentSinceRotate uint64
 	keyUpdateTarget uint64
+	padRNG          veil.SmallPadRNG
+	padSmallRecords bool
 	sendRotations   atomic.Uint64
 
 	writeQueue vtlsWriteQueue
@@ -112,7 +117,15 @@ type Session struct {
 	writeClosed      atomic.Bool
 	pendingKeyUpdate atomic.Bool
 	negotiatedGroup  uint16
+	negotiatedSuite  uint16
 	closeOnce        sync.Once
+}
+
+func (s *Session) nextSmallRecordPadLen(plainLen, maxExtra int) int {
+	if !s.padSmallRecords || plainLen >= vtlsSmallRecordThreshold || maxExtra <= 0 {
+		return 0
+	}
+	return s.padRNG.Next(min(vtlsMaxSmallRecordPad, maxExtra))
 }
 
 func nextKeyUpdateTarget() uint64 {
@@ -132,10 +145,10 @@ func newSession(conn net.Conn, suite uint16, negotiatedGroup uint16, sendSecret,
 		sendCipher.Wipe()
 		return nil, err
 	}
-	return newSessionWithCiphers(conn, negotiatedGroup, sendCipher, recvCipher, nil), nil
+	return newSessionWithCiphers(conn, negotiatedGroup, sendCipher, recvCipher, nil, false), nil
 }
 
-func newSessionWithCiphers(conn net.Conn, negotiatedGroup uint16, sendCipher, recvCipher *TrafficCipher, initialRx []byte) *Session {
+func newSessionWithCiphers(conn net.Conn, negotiatedGroup uint16, sendCipher, recvCipher *TrafficCipher, initialRx []byte, padSmallRecords bool) *Session {
 	rawBuf := make([]byte, readBufferBytes)
 	var plainBuf []byte
 	plainEnd := 0
@@ -148,11 +161,18 @@ func newSessionWithCiphers(conn net.Conn, negotiatedGroup uint16, sendCipher, re
 		}
 		plainEnd = len(initialRx)
 	}
+	var suite uint16
+	if sendCipher != nil {
+		suite = sendCipher.suite
+	}
 	s := &Session{
 		conn:            conn,
 		negotiatedGroup: negotiatedGroup,
+		negotiatedSuite: suite,
 		sendCipher:      sendCipher,
 		keyUpdateTarget: nextKeyUpdateTarget(),
+		padRNG:          veil.NewSmallPadRNG(),
+		padSmallRecords: padSmallRecords,
 		writeQueue: vtlsWriteQueue{
 			notify: make(chan struct{}, 1),
 		},
@@ -178,6 +198,15 @@ func (s *Session) NegotiatedGroup() uint16 {
 		return 0
 	}
 	return s.negotiatedGroup
+}
+
+// NegotiatedCipherSuite returns the TLS 1.3 cipher suite negotiated during the
+// handshake (veil.CipherSuiteAES128GCM or veil.CipherSuiteChaCha20Poly1305).
+func (s *Session) NegotiatedCipherSuite() uint16 {
+	if s == nil {
+		return 0
+	}
+	return s.negotiatedSuite
 }
 
 // RemoteAddr returns the remote TCP address.
@@ -607,8 +636,10 @@ func (w *vtlsWriterState) sealCurrentRecord() error {
 	if w.plainLen == 0 {
 		return nil
 	}
-	w.markDirty(w.recStart + tlsRecordHeaderLen + w.plainLen + 1 + aeadTagLen)
-	rec, err := w.s.sendCipher.SealRecordInPlace(w.wireBuf[w.recStart:], w.plainLen, veil.TLSRecordApplicationData)
+	maxExtra := min(maxAppRecordPayload-w.plainLen, cap(w.wireBuf)-w.recStart-tlsRecordHeaderLen-w.plainLen-1-aeadTagLen)
+	padLen := w.s.nextSmallRecordPadLen(w.plainLen, maxExtra)
+	w.markDirty(w.recStart + tlsRecordHeaderLen + w.plainLen + 1 + padLen + aeadTagLen)
+	rec, err := w.s.sendCipher.SealRecordInPlaceWithPadding(w.wireBuf[w.recStart:], w.plainLen, padLen, veil.TLSRecordApplicationData)
 	if err != nil {
 		return err
 	}

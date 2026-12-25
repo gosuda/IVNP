@@ -48,6 +48,17 @@ type SessionResetter interface {
 	ResetSessions() int
 }
 
+// PeerAdmissionUpdater atomically updates a transport's peer admission policy.
+type PeerAdmissionUpdater interface {
+	SetPeerAdmission(PeerAdmissionFunc)
+}
+
+// PeerDisconnector immediately tears down active and pending sessions for a
+// specific peer without affecting other peers or listening sockets.
+type PeerDisconnector interface {
+	DisconnectPeer(foundation.Hash) int
+}
+
 // TransportKind identifies a local router transport protocol.
 type TransportKind string
 

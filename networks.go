@@ -399,6 +399,10 @@ type NetworkConfig struct {
 	// authenticated peer. For closed networks pair this with
 	// AdmitPeers or a custom policy.
 	AdmitPeer PeerAdmissionFunc
+	// PartitionKey optionally binds a non-public Veil-only network context to a
+	// cryptographically isolated 32-byte partition key. Non-matching peers fail
+	// Veil handshake authentication and are spliced to the fallback origin.
+	PartitionKey [32]byte
 
 	socketControl            *socketControlToken
 	leaseSetEncTypesExplicit bool
@@ -546,6 +550,13 @@ func WithOutboundOnly() NetworkOption {
 // WithPeerAdmission sets the transport peer admission policy callback.
 func WithPeerAdmission(fn PeerAdmissionFunc) NetworkOption {
 	return func(c *NetworkConfig) { c.AdmitPeer = fn }
+}
+
+// WithPartitionKey cryptographically isolates a non-public Veil-only network
+// context using a 32-byte partition key. Combining a non-zero PartitionKey with
+// public I2P (netId 2), NTCP2, or SSU2 is rejected during router validation.
+func WithPartitionKey(key [32]byte) NetworkOption {
+	return func(c *NetworkConfig) { c.PartitionKey = key }
 }
 
 func applyListenTransport(t *TransportConfig, bind netip.AddrPort) {
@@ -1151,6 +1162,14 @@ func networkPlan(cfg RouterConfig) ([]NetworkConfig, string, error) {
 		return nil, "", invalidConfig("Networks")
 	}
 	networks := append([]NetworkConfig(nil), cfg.Networks...)
+	planOK := false
+	defer func() {
+		if !planOK {
+			for i := range networks {
+				clear(networks[i].PartitionKey[:])
+			}
+		}
+	}()
 	names := make(map[string]struct{}, len(networks))
 	netIDs := make(map[uint32]struct{}, len(networks))
 	for i := range networks {
@@ -1217,6 +1236,13 @@ func networkPlan(cfg RouterConfig) ([]NetworkConfig, string, error) {
 		if err := validateVeilTransport(field+".VQUIC", networks[i].VQUIC, allowPrivate, veilAllowed); err != nil {
 			return nil, "", err
 		}
+		if networks[i].PartitionKey != ([32]byte{}) {
+			partitionAllowed := !netPolicy.IsPublicDefault() && veilAllowed
+			veilOnly := !networks[i].NTCP2.Enabled && !networks[i].SSU2.Enabled && (networks[i].VTLS.Enabled || networks[i].VQUIC.Enabled)
+			if !partitionAllowed || !veilOnly {
+				return nil, "", invalidConfig(field + ".PartitionKey")
+			}
+		}
 		if networks[i].Exploratory.Path != (PathPolicy{}) {
 			return nil, "", invalidConfig(field + ".Exploratory.Path")
 		}
@@ -1257,6 +1283,7 @@ func networkPlan(cfg RouterConfig) ([]NetworkConfig, string, error) {
 	if err != nil {
 		return nil, "", err
 	}
+	planOK = true
 	return networks, def, nil
 }
 
@@ -1470,6 +1497,11 @@ func networkSpecs(cfg RouterConfig) ([]node.NetworkSpec, string, error) {
 	if err != nil {
 		return nil, "", err
 	}
+	defer func() {
+		for i := range networks {
+			clear(networks[i].PartitionKey[:])
+		}
+	}()
 	if cfg.Limits.MaxDestinations < 1 {
 		return nil, "", invalidConfig("Limits.MaxDestinations")
 	}
@@ -1496,13 +1528,21 @@ func networkSpecs(cfg RouterConfig) ([]node.NetworkSpec, string, error) {
 		}
 	}
 	specs := make([]node.NetworkSpec, 0, len(networks))
+	specsBuilt := false
+	defer func() {
+		if !specsBuilt {
+			for i := range specs {
+				clear(specs[i].Operating.Network.PartitionKey[:])
+			}
+		}
+	}()
 	tcpShareCtrl := make(map[string]*socketControlToken)
 	udpShareCtrl := make(map[string]*socketControlToken)
 	tcpBindCtrl := make(map[string]*socketControlToken)
 	udpBindCtrl := make(map[string]*socketControlToken)
 	runtimesByToken := make(map[*socketControlToken]*dataplane.RouterNativeSocketRuntime)
 	for i := range networks {
-		nc := networks[i]
+		nc := &networks[i]
 		field := "Networks[" + strconv.Itoa(i) + "]"
 		profile := cmp.Or(nc.Profile, NetworkProfilePublic)
 		operating := state.ConfigurationDefaultOperatingForProfile(profile)
@@ -1670,8 +1710,10 @@ func networkSpecs(cfg RouterConfig) ([]node.NetworkSpec, string, error) {
 				options.ReseedTrustedCerts[j] = append([]byte(nil), raw...)
 			}
 		}
+		operating.Network.PartitionKey = nc.PartitionKey
 		specs = append(specs, node.NetworkSpec{Name: nc.Name, Operating: operating, Options: options})
 	}
+	specsBuilt = true
 	return specs, def, nil
 }
 
@@ -1715,7 +1757,7 @@ func applyParticipationConfig(router *state.ConfigurationRouter, participation P
 	}
 }
 
-func applyNetworkConfigOverrides(operating *state.ConfigurationOperating, nc NetworkConfig) {
+func applyNetworkConfigOverrides(operating *state.ConfigurationOperating, nc *NetworkConfig) {
 	if nc.NetDB.DisableBucketSubnetQuota {
 		operating.NetDB.BucketSubnetQuota = 0
 		operating.NetDB.DisableBucketSubnetQuota = true

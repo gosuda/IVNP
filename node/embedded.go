@@ -102,6 +102,11 @@ func NewEmbeddedRouterNetworks(ctx context.Context, specs []NetworkSpec, def str
 		return nil, errors.Join(fmt.Errorf("node: default network %q is not a configured network", def), router.Close())
 	}
 	effectiveSpecs := prepareSharedPortSpecs(specs)
+	defer func() {
+		for i := range effectiveSpecs {
+			clear(effectiveSpecs[i].Operating.Network.PartitionKey[:])
+		}
+	}()
 	controllers := make([]*controlplane.Controller, len(effectiveSpecs))
 	errs := make([]error, len(effectiveSpecs))
 	if seedErr := seedSharedVeilControllers(effectiveSpecs, controllers, errs); seedErr != nil {
@@ -178,12 +183,12 @@ func NewEmbeddedRouterNetworks(ctx context.Context, specs []NetworkSpec, def str
 }
 
 func prepareSharedPortSpecs(specs []NetworkSpec) []NetworkSpec {
-	if len(specs) <= 1 {
-		return specs
-	}
 	out := make([]NetworkSpec, len(specs))
 	copy(out, specs)
-	if !specsNeedSharedPortMux(specs) {
+	if len(out) <= 1 {
+		return out
+	}
+	if !specsNeedSharedPortMux(out) {
 		return out
 	}
 	type baseMuxPair struct {
@@ -437,6 +442,39 @@ func (r *EmbeddedRouter) ExportPeerRouterInfo(network string, peer foundation.Ha
 		return nil, false
 	}
 	return c.ExportPeerRouterInfo(peer)
+}
+
+// UpdatePeerAdmission replaces the peer admission callback on the named
+// network context (empty selects the default network).
+func (r *EmbeddedRouter) UpdatePeerAdmission(network string, fn dataplane.RouterPeerAdmissionFunc) error {
+	if r == nil {
+		return net.ErrClosed
+	}
+	c := r.Default()
+	if network != "" {
+		c = r.contexts[network]
+	}
+	if c == nil {
+		return fmt.Errorf("%w: %q", ErrUnknownNetwork, network)
+	}
+	return c.UpdatePeerAdmission(fn)
+}
+
+// DisconnectPeer tears down active and pending sessions, cancels direct
+// hole-punch attempts, and evicts cached routes for peer on the named network
+// context (empty selects the default network).
+func (r *EmbeddedRouter) DisconnectPeer(network string, peer foundation.Hash) error {
+	if r == nil {
+		return net.ErrClosed
+	}
+	c := r.Default()
+	if network != "" {
+		c = r.contexts[network]
+	}
+	if c == nil {
+		return fmt.Errorf("%w: %q", ErrUnknownNetwork, network)
+	}
+	return c.DisconnectPeer(peer)
 }
 
 // ImportRouterInfo validates, verifies, and installs one signed RouterInfo wire

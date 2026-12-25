@@ -514,19 +514,20 @@ func (m *SSU2Manager) acceptRelayResponse(response dataplanessu2.RelayResponse, 
 		m.mu.Unlock()
 		return
 	}
-	if m.admitPeer != nil {
+	admitGen := m.admissionGen.Load()
+	if admitFn := m.currentPeerAdmission(); admitFn != nil {
 		request := PeerAdmission{Peer: relay.target, RouterInfo: targetInfo, Transport: PeerTransportSSU2, RemoteAddr: udpAddressFromAddrPort(response.Endpoint)}
-		if admitErr := runPeerAdmission(m.currentContext(), m.admitPeer, m.reporter, ingress.BoundarySSU2Packet, request); admitErr != nil {
+		if admitErr := runPeerAdmission(m.currentContext(), admitFn, m.reporter, ingress.BoundarySSU2Packet, request); admitErr != nil {
 			m.mu.Lock()
 			m.finishRelayRequestLocked(response.Nonce, relay, admitErr)
 			m.mu.Unlock()
 			return
 		}
 	}
-	m.startIntroducedOutbound(response, relay)
+	m.startIntroducedOutbound(response, relay, admitGen)
 }
 
-func (m *SSU2Manager) startIntroducedOutbound(response dataplanessu2.RelayResponse, relay *ssu2RelayRequest) {
+func (m *SSU2Manager) startIntroducedOutbound(response dataplanessu2.RelayResponse, relay *ssu2RelayRequest, admitGen uint64) {
 	destinationID, sourceID := dataplanessu2.RelayConnectionIDs(response.Nonce)
 	m.mu.Lock()
 	if relay.completed || m.relayRequests[response.Nonce] != relay {
@@ -538,9 +539,13 @@ func (m *SSU2Manager) startIntroducedOutbound(response dataplanessu2.RelayRespon
 		m.mu.Unlock()
 		return
 	}
-	pending, err := m.newIntroducedOutboundLocked(relay.target, relay.address, response.Endpoint, destinationID, sourceID)
+	pending, err := m.newIntroducedOutboundWithGenLocked(relay.target, relay.address, response.Endpoint, destinationID, sourceID, admitGen)
 	if err != nil {
-		m.finishRelayRequestLocked(response.Nonce, relay, ErrSSU2Introduction)
+		finishErr := ErrSSU2Introduction
+		if err == ErrPeerDenied {
+			finishErr = ErrPeerDenied
+		}
+		m.finishRelayRequestLocked(response.Nonce, relay, finishErr)
 		m.mu.Unlock()
 		return
 	}

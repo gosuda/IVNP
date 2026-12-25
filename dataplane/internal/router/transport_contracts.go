@@ -60,12 +60,12 @@ type PeerAdmission struct {
 // ctx carries the handshake or dial deadline.
 type PeerAdmissionFunc func(context.Context, PeerAdmission) error
 
-// transportClassifiedError attaches a retryable transport category sentinel
-// (such as ErrVQUICPeer, ErrVTLSPeer, or ErrNTCP2Peer) to a single underlying
-// cause without creating a multi-error tree. Callers can inspect both the
-// category sentinel and the underlying cause with errors.Is / errors.As while
-// composite error classifiers still distinguish one classified transport
-// failure from joined independent failures.
+// transportClassifiedError attaches a transport category sentinel (such as
+// retryable ErrVQUICPeer, ErrVTLSPeer, or ErrNTCP2Peer, or non-retryable
+// ErrPeerDenied) to a single underlying cause without creating a multi-error
+// tree. Callers can inspect both the category sentinel and the underlying cause
+// with errors.Is / errors.As while composite error classifiers still
+// distinguish one classified failure from joined independent failures.
 type transportClassifiedError struct {
 	class error
 	cause error
@@ -107,10 +107,14 @@ func shouldWrapOutboundTransportError(err, peerSentinel, sessionSentinel, config
 		!errors.Is(err, ingress.ErrRecoveredPanic)
 }
 
-// runPeerAdmission invokes fn with panic containment: a panicking callback is
+// RunPeerAdmission invokes fn with panic containment: a panicking callback is
 // reported through reporter and treated as denial. Every denial (callback
 // error or panic) carries ErrPeerDenied so classification and callers can
 // recognize policy rejections uniformly.
+func RunPeerAdmission(ctx context.Context, fn PeerAdmissionFunc, reporter ingress.Reporter, boundary ingress.Boundary, request PeerAdmission) error {
+	return runPeerAdmission(ctx, fn, reporter, boundary, request)
+}
+
 func runPeerAdmission(ctx context.Context, fn PeerAdmissionFunc, reporter ingress.Reporter, boundary ingress.Boundary, request PeerAdmission) (err error) {
 	if fn == nil {
 		return nil

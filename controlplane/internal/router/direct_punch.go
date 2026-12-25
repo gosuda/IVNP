@@ -87,10 +87,19 @@ type directPunchOfferState struct {
 	state           uint8
 	remoteGateway   foundation.Hash
 	startedAt       time.Time
+	startCancelSeq  uint64
 	senderReachable bool
 	sentOffer       bool
+	ctx             context.Context
+	cancel          context.CancelFunc
 	done            chan struct{}
 	closeDoneOnce   sync.Once
+}
+
+type directPunchPromoteOp struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+	done   chan struct{}
 }
 
 func (o *directPunchOfferState) finish() {
@@ -98,18 +107,22 @@ func (o *directPunchOfferState) finish() {
 		return
 	}
 	o.closeDoneOnce.Do(func() {
+		if o.cancel != nil {
+			o.cancel()
+		}
 		close(o.done)
 	})
 }
 
 type directPunchResponderEntry struct {
-	peerRouter   foundation.Hash
-	localDest    foundation.Hash
-	remoteDest   foundation.Hash
-	offerKey     directPunchPairKey
-	startedAt    time.Time
-	expiresAt    time.Time
-	countSuccess bool
+	peerRouter     foundation.Hash
+	localDest      foundation.Hash
+	remoteDest     foundation.Hash
+	offerKey       directPunchPairKey
+	startedAt      time.Time
+	expiresAt      time.Time
+	startCancelSeq uint64
+	countSuccess   bool
 }
 
 type directPunchWireMessage struct {
@@ -158,6 +171,14 @@ type DirectPunchCoordinator struct {
 	cooldowns map[directPunchPairKey]time.Time
 	// +checklocks:mu
 	responderCooldowns map[directPunchPairKey]time.Time
+	// +checklocks:mu
+	cancelSeq uint64
+	// +checklocks:mu
+	prunedCancelSeq uint64
+	// +checklocks:mu
+	peerCancelSeq map[foundation.Hash]uint64
+	// +checklocks:mu
+	inFlightPromotes map[foundation.Hash][]*directPunchPromoteOp
 	// +checklocks:mu
 	responderRateRing [directPunchResponderRateLimit]time.Time
 	// +checklocks:mu
@@ -282,6 +303,137 @@ func (c *DirectPunchCoordinator) UnregisterDestination(localDest foundation.Hash
 	}
 }
 
+// CancelPeer cancels any active hole-punch offers, clears pending responder
+// state, and cancels/waits for any in-flight route promotions targeting peer so
+// a revoked peer cannot be punched or promoted after DisconnectPeer returns.
+//
+// +checklocksexclude:c.mu
+func (c *DirectPunchCoordinator) CancelPeer(peer foundation.Hash) {
+	if c == nil || peer == (foundation.Hash{}) {
+		return
+	}
+	var offers []*directPunchOfferState
+	var promotes []*directPunchPromoteOp
+	c.mu.Lock()
+	c.cancelSeq++
+	if c.peerCancelSeq == nil {
+		c.peerCancelSeq = make(map[foundation.Hash]uint64)
+	}
+	c.peerCancelSeq[peer] = c.cancelSeq
+	if len(c.peerCancelSeq) > 1024 {
+		c.prunePeerCancelSeqLocked()
+	}
+	for key, offer := range c.activeOffers {
+		if offer != nil && offer.remoteGateway == peer {
+			delete(c.activeOffers, key)
+			offers = append(offers, offer)
+		}
+	}
+	kept := c.pendingResponder[:0]
+	for _, e := range c.pendingResponder {
+		if e.peerRouter != peer {
+			kept = append(kept, e)
+		}
+	}
+	clear(c.pendingResponder[len(kept):])
+	c.pendingResponder = kept
+	c.pendingResponderCount.Store(int32(len(c.pendingResponder)))
+	if ops := c.inFlightPromotes[peer]; len(ops) > 0 {
+		promotes = append(promotes, ops...)
+		for _, op := range ops {
+			op.cancel()
+		}
+	}
+	c.mu.Unlock()
+	for _, offer := range offers {
+		offer.finish()
+	}
+	for _, op := range promotes {
+		<-op.done
+	}
+}
+
+// +checklocksexclude:c.mu
+func (c *DirectPunchCoordinator) currentCancelSeq() uint64 {
+	c.mu.Lock()
+	seq := c.cancelSeq
+	c.mu.Unlock()
+	return seq
+}
+
+// +checklocks:c.mu
+func (c *DirectPunchCoordinator) isPeerCanceledLocked(peer foundation.Hash, sinceSeq uint64) bool {
+	return c.peerCancelSeq[peer] > sinceSeq || c.prunedCancelSeq > sinceSeq
+}
+
+// +checklocks:c.mu
+func (c *DirectPunchCoordinator) prunePeerCancelSeqLocked() {
+	if c.cancelSeq <= 512 {
+		return
+	}
+	cutoff := c.cancelSeq - 512
+	for p, seq := range c.peerCancelSeq {
+		if seq <= cutoff {
+			c.prunedCancelSeq = max(c.prunedCancelSeq, seq)
+			delete(c.peerCancelSeq, p)
+		}
+	}
+}
+
+// +checklocks:c.mu
+func (c *DirectPunchCoordinator) beginPromoteOpLocked(parentCtx context.Context, peer foundation.Hash, sinceSeq uint64) *directPunchPromoteOp {
+	if c.closed || parentCtx.Err() != nil || c.isPeerCanceledLocked(peer, sinceSeq) {
+		return nil
+	}
+	if c.inFlightPromotes == nil {
+		c.inFlightPromotes = make(map[foundation.Hash][]*directPunchPromoteOp)
+	}
+	ctx, cancel := context.WithCancel(parentCtx)
+	op := &directPunchPromoteOp{ctx: ctx, cancel: cancel, done: make(chan struct{})}
+	c.inFlightPromotes[peer] = append(c.inFlightPromotes[peer], op)
+	return op
+}
+
+// +checklocksexclude:c.mu
+func (c *DirectPunchCoordinator) finishPromoteOp(peer foundation.Hash, op *directPunchPromoteOp) {
+	if op == nil {
+		return
+	}
+	op.cancel()
+	c.mu.Lock()
+	ops := c.inFlightPromotes[peer]
+	for i, cur := range ops {
+		if cur == op {
+			last := len(ops) - 1
+			ops[i] = ops[last]
+			ops[last] = nil
+			ops = ops[:last]
+			break
+		}
+	}
+	if len(ops) == 0 {
+		delete(c.inFlightPromotes, peer)
+	} else {
+		c.inFlightPromotes[peer] = ops
+	}
+	c.mu.Unlock()
+	close(op.done)
+}
+
+// +checklocksexclude:c.mu
+func (c *DirectPunchCoordinator) promoteDirectRoute(parentCtx context.Context, sender *StreamingTunnelSender, remoteDest, peer foundation.Hash, sinceSeq uint64) error {
+	c.mu.Lock()
+	op := c.beginPromoteOpLocked(parentCtx, peer, sinceSeq)
+	c.mu.Unlock()
+	if op == nil {
+		return context.Canceled
+	}
+	defer c.finishPromoteOp(peer, op)
+	promoteCtx, promoteCancel := context.WithTimeout(op.ctx, directPunchTimeout)
+	defer promoteCancel()
+	return sender.PromoteDirectRoute(promoteCtx, remoteDest, peer)
+}
+
 // ResetCooldowns clears all per-destination punch and responder cooldowns
 // (called on network topology changes such as Controller.NotifyNetworkChange).
 //
@@ -324,6 +476,7 @@ func (c *DirectPunchCoordinator) Close() {
 		c.pendingResponderCount.Store(0)
 		clear(c.cooldowns)
 		clear(c.responderCooldowns)
+		clear(c.peerCancelSeq)
 		c.mu.Unlock()
 
 		c.coordCancel()
@@ -369,6 +522,27 @@ func (c *DirectPunchCoordinator) MaybeStartPunch(localDest, remoteDest foundatio
 		return
 	}
 
+	now := c.now()
+	key := directPunchPairKey{localDest: localDest, remoteDest: remoteDest}
+
+	// Fast pre-check under c.mu before calling localReachableVQUIC /
+	// localEIMSnapshot so per-packet Protocol 241 triggers during cooldown or
+	// active offers stay allocation-free and avoid vquic.mu contention.
+	c.mu.Lock()
+	if c.closed || c.destinations[localDest] == nil || c.activeOffers[key] != nil || len(c.activeOffers) >= directPunchMaxActiveOffers {
+		c.mu.Unlock()
+		return
+	}
+	if until, ok := c.cooldowns[key]; ok && now.Before(until) {
+		c.mu.Unlock()
+		return
+	}
+	if until, ok := c.responderCooldowns[key]; ok && now.Before(until) {
+		c.mu.Unlock()
+		return
+	}
+	c.mu.Unlock()
+
 	pubAddr, pubRI, isReachable := c.localReachableVQUIC(0)
 	var eimAddr netip.AddrPort
 	hasEIM := false
@@ -378,9 +552,6 @@ func (c *DirectPunchCoordinator) MaybeStartPunch(localDest, remoteDest foundatio
 			hasEIM = true
 		}
 	}
-
-	now := c.now()
-	key := directPunchPairKey{localDest: localDest, remoteDest: remoteDest}
 
 	if !isReachable && !hasEIM {
 		// Even when local NAT cannot initiate a punch (Incompatible/Unknown/
@@ -398,29 +569,39 @@ func (c *DirectPunchCoordinator) MaybeStartPunch(localDest, remoteDest foundatio
 			c.mu.Unlock()
 			return
 		}
+		startSeq := c.cancelSeq
 		entry.wg.Add(1)
 		c.wg.Add(1)
 		c.mu.Unlock()
 
 		gw, ok := entry.sender.CachedLease0Gateway(remoteDest)
 		if !ok || gw == c.localRouter || !c.hasFreshDirectSession(gw) {
+			c.mu.Lock()
+			if !c.closed {
+				c.setCooldownLocked(c.cooldowns, key, now.Add(15*time.Second), now)
+			}
+			c.mu.Unlock()
 			entry.wg.Done()
 			c.wg.Done()
 			return
 		}
 
 		c.mu.Lock()
-		if c.closed || c.destinations[localDest] != entry || c.activeOffers[key] != nil || len(c.activeOffers) >= directPunchMaxActiveOffers {
+		if c.closed || c.destinations[localDest] != entry || c.activeOffers[key] != nil || len(c.activeOffers) >= directPunchMaxActiveOffers || c.isPeerCanceledLocked(gw, startSeq) {
 			c.mu.Unlock()
 			entry.wg.Done()
 			c.wg.Done()
 			return
 		}
+		offerCtx, offerCancel := context.WithCancel(entry.ctx)
 		offer := &directPunchOfferState{
-			state:         punchStateDialing,
-			remoteGateway: gw,
-			startedAt:     now,
-			done:          make(chan struct{}),
+			state:          punchStateDialing,
+			remoteGateway:  gw,
+			startedAt:      now,
+			startCancelSeq: startSeq,
+			ctx:            offerCtx,
+			cancel:         offerCancel,
+			done:           make(chan struct{}),
 		}
 		c.activeOffers[key] = offer
 		c.mu.Unlock()
@@ -431,10 +612,8 @@ func (c *DirectPunchCoordinator) MaybeStartPunch(localDest, remoteDest foundatio
 			if c.vquic != nil {
 				c.vquic.EnableNATKeepalive(gw)
 			}
-			promoteCtx, promoteCancel := context.WithTimeout(entry.ctx, directPunchTimeout)
-			_ = entry.sender.PromoteDirectRoute(promoteCtx, remoteDest, gw)
-			promoteCancel()
-			c.clearOfferIfMatch(key, offer, false)
+			promoteErr := c.promoteDirectRoute(offer.ctx, entry.sender, remoteDest, gw, offer.startCancelSeq)
+			c.clearOfferIfMatch(key, offer, promoteErr != nil)
 		}()
 		return
 	}
@@ -461,10 +640,14 @@ func (c *DirectPunchCoordinator) MaybeStartPunch(localDest, remoteDest foundatio
 		c.mu.Unlock()
 		return
 	}
+	offerCtx, offerCancel := context.WithCancel(entry.ctx)
 	offer := &directPunchOfferState{
 		state:           punchStateOfferSent,
 		startedAt:       now,
+		startCancelSeq:  c.cancelSeq,
 		senderReachable: isReachable,
+		ctx:             offerCtx,
+		cancel:          offerCancel,
 		done:            make(chan struct{}),
 	}
 	c.activeOffers[key] = offer
@@ -493,7 +676,10 @@ func (c *DirectPunchCoordinator) runOffer(
 	defer entry.wg.Done()
 	defer c.wg.Done()
 
-	ctx := entry.ctx
+	ctx := offer.ctx
+	if ctx == nil {
+		ctx = entry.ctx
+	}
 	if ctx.Err() != nil {
 		c.clearOfferIfMatch(key, offer, false)
 		return
@@ -513,7 +699,14 @@ func (c *DirectPunchCoordinator) runOffer(
 	// firewalled/Incompatible peer whose relayed leg won also promotes.
 	if c.hasFreshDirectSession(remoteGateway) {
 		c.mu.Lock()
-		stillActive := !c.closed && c.activeOffers[key] == offer && offer.state == punchStateOfferSent
+		canceled := c.isPeerCanceledLocked(remoteGateway, offer.startCancelSeq)
+		stillActive := !c.closed && c.activeOffers[key] == offer && offer.state == punchStateOfferSent && !canceled
+		if stillActive {
+			offer.remoteGateway = remoteGateway
+		} else if c.activeOffers[key] == offer {
+			delete(c.activeOffers, key)
+			offer.finish()
+		}
 		c.mu.Unlock()
 		if !stillActive {
 			return
@@ -521,10 +714,8 @@ func (c *DirectPunchCoordinator) runOffer(
 		if c.vquic != nil {
 			c.vquic.EnableNATKeepalive(remoteGateway)
 		}
-		promoteCtx, promoteCancel := context.WithTimeout(ctx, directPunchTimeout)
-		promoteErr := entry.sender.PromoteDirectRoute(promoteCtx, remoteDest, remoteGateway)
-		promoteCancel()
-		if isReachable {
+		promoteErr := c.promoteDirectRoute(ctx, entry.sender, remoteDest, remoteGateway, offer.startCancelSeq)
+		if isReachable && promoteErr == nil && ctx.Err() == nil {
 			if wire, ok := marshalDirectPunchMessage(directPunchWireMessage{
 				msgType:    directPunchMsgOffer,
 				flags:      directPunchFlagSenderReachable,
@@ -551,7 +742,11 @@ func (c *DirectPunchCoordinator) runOffer(
 	now := c.now()
 	var respEntry *directPunchResponderEntry
 	c.mu.Lock()
-	if c.closed || c.activeOffers[key] != offer || offer.state != punchStateOfferSent {
+	if c.closed || c.activeOffers[key] != offer || offer.state != punchStateOfferSent || c.isPeerCanceledLocked(remoteGateway, offer.startCancelSeq) {
+		if c.activeOffers[key] == offer {
+			delete(c.activeOffers, key)
+			offer.finish()
+		}
 		c.mu.Unlock()
 		return
 	}
@@ -559,13 +754,14 @@ func (c *DirectPunchCoordinator) runOffer(
 	offer.sentOffer = true
 	if isReachable {
 		respEntry = &directPunchResponderEntry{
-			peerRouter:   remoteGateway,
-			localDest:    entry.localDest,
-			remoteDest:   remoteDest,
-			offerKey:     key,
-			startedAt:    offer.startedAt,
-			expiresAt:    now.Add(directPunchResponderTTL),
-			countSuccess: true,
+			peerRouter:     remoteGateway,
+			localDest:      entry.localDest,
+			remoteDest:     remoteDest,
+			offerKey:       key,
+			startedAt:      offer.startedAt,
+			expiresAt:      now.Add(directPunchResponderTTL),
+			startCancelSeq: offer.startCancelSeq,
+			countSuccess:   true,
 		}
 		c.addPendingResponderLocked(respEntry, now)
 	}
@@ -695,6 +891,7 @@ func (c *DirectPunchCoordinator) handleOffer(entry *directPunchDestEntry, remote
 	if ctx.Err() != nil {
 		return
 	}
+	startSeq := c.currentCancelSeq()
 	lookupCtx, lookupCancel := context.WithTimeout(ctx, directPunchLookupTimeout)
 	remoteGateway, err := entry.sender.ResolveLease0Gateway(lookupCtx, remoteDest)
 	lookupCancel()
@@ -706,7 +903,7 @@ func (c *DirectPunchCoordinator) handleOffer(entry *directPunchDestEntry, remote
 	senderReachable := offerMsg.flags&directPunchFlagSenderReachable != 0
 
 	if senderReachable {
-		c.handleReverseConnectOffer(entry, remoteDest, remoteGateway, key, offerMsg)
+		c.handleReverseConnectOffer(entry, remoteDest, remoteGateway, key, offerMsg, startSeq)
 		return
 	}
 
@@ -720,7 +917,7 @@ func (c *DirectPunchCoordinator) handleOffer(entry *directPunchDestEntry, remote
 	// matching IP family (NAT-to-Public), otherwise require matching EIM NAT.
 	now := c.now()
 	if pubAddr, pubRI, isReachable := c.localReachableVQUIC(offerMsg.family); isReachable {
-		c.handleNATToPublicOffer(entry, remoteDest, remoteGateway, key, pubAddr, pubRI, now)
+		c.handleNATToPublicOffer(entry, remoteDest, remoteGateway, key, pubAddr, pubRI, now, startSeq)
 		return
 	}
 
@@ -730,7 +927,7 @@ func (c *DirectPunchCoordinator) handleOffer(entry *directPunchDestEntry, remote
 	}
 
 	c.mu.Lock()
-	if c.closed || c.destinations[entry.localDest] != entry {
+	if c.closed || c.destinations[entry.localDest] != entry || c.isPeerCanceledLocked(remoteGateway, startSeq) {
 		c.mu.Unlock()
 		return
 	}
@@ -763,22 +960,33 @@ func (c *DirectPunchCoordinator) handleOffer(entry *directPunchDestEntry, remote
 		c.mu.Unlock()
 		return
 	}
+	op := c.beginPromoteOpLocked(entry.ctx, remoteGateway, startSeq)
+	if op == nil {
+		c.mu.Unlock()
+		return
+	}
 	respEntry := &directPunchResponderEntry{
-		peerRouter: remoteGateway,
-		localDest:  entry.localDest,
-		remoteDest: remoteDest,
-		startedAt:  now,
-		expiresAt:  now.Add(directPunchResponderTTL),
+		peerRouter:     remoteGateway,
+		localDest:      entry.localDest,
+		remoteDest:     remoteDest,
+		startedAt:      now,
+		expiresAt:      now.Add(directPunchResponderTTL),
+		startCancelSeq: startSeq,
 	}
 	c.addPendingResponderLocked(respEntry, now)
 	c.setCooldownLocked(c.responderCooldowns, key, now.Add(directPunchCooldown), now)
 	c.mu.Unlock()
+	defer c.finishPromoteOp(remoteGateway, op)
 
 	rollback := func() {
 		c.rollbackResponder(respEntry, key)
 	}
 
-	if err := c.vquic.SendPinhole(offerMsg.extAddr); err != nil {
+	if op.ctx.Err() != nil {
+		rollback()
+		return
+	}
+	if err := c.vquic.SendPinholeForPeer(remoteGateway, offerMsg.extAddr); err != nil {
 		rollback()
 		return
 	}
@@ -801,7 +1009,7 @@ func (c *DirectPunchCoordinator) handleOffer(entry *directPunchDestEntry, remote
 		rollback()
 		return
 	}
-	sendCtx, sendCancel := context.WithTimeout(ctx, directPunchTimeout)
+	sendCtx, sendCancel := context.WithTimeout(op.ctx, directPunchTimeout)
 	sendErr := entry.sender.SendRelayed(sendCtx, dataplane.StreamingTunnelDelivery{
 		From:     entry.localDest,
 		To:       remoteDest,
@@ -822,9 +1030,10 @@ func (c *DirectPunchCoordinator) handleNATToPublicOffer(
 	pubAddr netip.AddrPort,
 	pubRI []byte,
 	now time.Time,
+	startSeq uint64,
 ) {
 	c.mu.Lock()
-	if c.closed || c.destinations[entry.localDest] != entry {
+	if c.closed || c.destinations[entry.localDest] != entry || c.isPeerCanceledLocked(remoteGateway, startSeq) {
 		c.mu.Unlock()
 		return
 	}
@@ -865,18 +1074,25 @@ func (c *DirectPunchCoordinator) handleNATToPublicOffer(
 			break
 		}
 	}
+	op := c.beginPromoteOpLocked(entry.ctx, remoteGateway, startSeq)
+	if op == nil {
+		c.mu.Unlock()
+		return
+	}
 	if !hasExisting {
 		respEntry = &directPunchResponderEntry{
-			peerRouter: remoteGateway,
-			localDest:  entry.localDest,
-			remoteDest: remoteDest,
-			startedAt:  now,
-			expiresAt:  now.Add(directPunchResponderTTL),
+			peerRouter:     remoteGateway,
+			localDest:      entry.localDest,
+			remoteDest:     remoteDest,
+			startedAt:      now,
+			expiresAt:      now.Add(directPunchResponderTTL),
+			startCancelSeq: startSeq,
 		}
 		c.addPendingResponderLocked(respEntry, now)
 	}
 	c.setCooldownLocked(c.responderCooldowns, key, now.Add(directPunchCooldown), now)
 	c.mu.Unlock()
+	defer c.finishPromoteOp(remoteGateway, op)
 
 	acceptWire, ok := marshalDirectPunchMessage(directPunchWireMessage{
 		msgType:    directPunchMsgAccept,
@@ -888,7 +1104,7 @@ func (c *DirectPunchCoordinator) handleNATToPublicOffer(
 		c.rollbackResponder(respEntry, key)
 		return
 	}
-	sendCtx, sendCancel := context.WithTimeout(entry.ctx, directPunchTimeout)
+	sendCtx, sendCancel := context.WithTimeout(op.ctx, directPunchTimeout)
 	sendErr := entry.sender.SendRelayed(sendCtx, dataplane.StreamingTunnelDelivery{
 		From:     entry.localDest,
 		To:       remoteDest,
@@ -907,6 +1123,7 @@ func (c *DirectPunchCoordinator) handleReverseConnectOffer(
 	remoteGateway foundation.Hash,
 	key directPunchPairKey,
 	offerMsg directPunchWireMessage,
+	startSeq uint64,
 ) {
 	if c.ensureSession == nil || len(offerMsg.routerInfo) == 0 {
 		return
@@ -919,7 +1136,7 @@ func (c *DirectPunchCoordinator) handleReverseConnectOffer(
 
 	now := c.now()
 	c.mu.Lock()
-	if c.closed || c.destinations[entry.localDest] != entry {
+	if c.closed || c.destinations[entry.localDest] != entry || c.isPeerCanceledLocked(remoteGateway, startSeq) {
 		c.mu.Unlock()
 		return
 	}
@@ -947,11 +1164,15 @@ func (c *DirectPunchCoordinator) handleReverseConnectOffer(
 			return
 		}
 	}
+	dialCtxBase, dialCancelBase := context.WithCancel(entry.ctx)
 	dialState := &directPunchOfferState{
-		state:         punchStateDialing,
-		remoteGateway: remoteGateway,
-		startedAt:     now,
-		done:          make(chan struct{}),
+		state:          punchStateDialing,
+		remoteGateway:  remoteGateway,
+		startedAt:      now,
+		startCancelSeq: startSeq,
+		ctx:            dialCtxBase,
+		cancel:         dialCancelBase,
+		done:           make(chan struct{}),
 	}
 	c.activeOffers[key] = dialState
 	entry.wg.Add(1)
@@ -968,7 +1189,7 @@ func (c *DirectPunchCoordinator) handleReverseConnectOffer(
 		if c.metrics != nil {
 			c.metrics.IncTransportVQUICDirectPunchAttempts()
 		}
-		dialCtx, dialCancel := context.WithTimeout(entry.ctx, directPunchReverseTimeout)
+		dialCtx, dialCancel := context.WithTimeout(dialState.ctx, directPunchReverseTimeout)
 		var dialErr error
 		if c.vquic != nil && c.vquic.HasSession(remoteGateway) {
 			if !c.vquic.HasFreshSession(remoteGateway, directPunchFreshnessWindow) {
@@ -990,8 +1211,9 @@ func (c *DirectPunchCoordinator) handleReverseConnectOffer(
 		}
 		dialCancel()
 		if dialErr != nil {
-			c.clearOfferIfMatch(key, dialState, entry.ctx.Err() == nil)
-			if entry.ctx.Err() == nil && c.metrics != nil {
+			canceled := dialState.ctx.Err() != nil
+			c.clearOfferIfMatch(key, dialState, !canceled)
+			if !canceled && c.metrics != nil {
 				c.metrics.IncTransportVQUICDirectPunchFailures()
 			}
 			return
@@ -999,12 +1221,11 @@ func (c *DirectPunchCoordinator) handleReverseConnectOffer(
 		if c.vquic != nil {
 			c.vquic.EnableNATKeepalive(remoteGateway)
 		}
-		promoteCtx, promoteCancel := context.WithTimeout(entry.ctx, directPunchTimeout)
-		promoteErr := entry.sender.PromoteDirectRoute(promoteCtx, remoteDest, remoteGateway)
-		promoteCancel()
-		c.clearOfferIfMatch(key, dialState, promoteErr != nil && entry.ctx.Err() == nil)
+		promoteErr := c.promoteDirectRoute(dialState.ctx, entry.sender, remoteDest, remoteGateway, dialState.startCancelSeq)
+		canceled := dialState.ctx.Err() != nil
+		c.clearOfferIfMatch(key, dialState, promoteErr != nil && !canceled)
 		if promoteErr != nil {
-			if entry.ctx.Err() == nil && c.metrics != nil {
+			if !canceled && c.metrics != nil {
 				c.metrics.IncTransportVQUICDirectPunchFailures()
 			}
 			return
@@ -1034,7 +1255,26 @@ func (c *DirectPunchCoordinator) handleAccept(entry *directPunchDestEntry, remot
 	}
 	remoteGateway := offer.remoteGateway
 	startedAt := offer.startedAt
-	offer.state = punchStateDialing
+	startSeq := offer.startCancelSeq
+	if c.isPeerCanceledLocked(remoteGateway, startSeq) {
+		delete(c.activeOffers, key)
+		offer.finish()
+		c.mu.Unlock()
+		return
+	}
+	// Create a fresh dial context parented to entry.ctx before calling
+	// offer.finish() (which cancels the offer-wait phase).
+	dialCtxBase, dialCancelBase := context.WithCancel(entry.ctx)
+	dialOffer := &directPunchOfferState{
+		state:          punchStateDialing,
+		remoteGateway:  remoteGateway,
+		startedAt:      startedAt,
+		startCancelSeq: startSeq,
+		ctx:            dialCtxBase,
+		cancel:         dialCancelBase,
+		done:           make(chan struct{}),
+	}
+	c.activeOffers[key] = dialOffer
 	offer.finish()
 	entry.wg.Add(1)
 	c.wg.Add(1)
@@ -1042,7 +1282,7 @@ func (c *DirectPunchCoordinator) handleAccept(entry *directPunchDestEntry, remot
 
 	ri, ok := c.verifyPeerRouterInfo(acceptMsg.routerInfo, remoteGateway)
 	if !ok {
-		c.clearOfferIfMatch(key, offer, true)
+		c.clearOfferIfMatch(key, dialOffer, true)
 		if c.metrics != nil {
 			c.metrics.IncTransportVQUICDirectPunchFailures()
 		}
@@ -1054,7 +1294,7 @@ func (c *DirectPunchCoordinator) handleAccept(entry *directPunchDestEntry, remot
 		// For NAT-to-Public Accepts claiming reachability, require the claimed
 		// target address to match an advertised VQUIC endpoint in the signed RI.
 		if !routerInfoAdvertisesVQUICAddr(ri, acceptMsg.extAddr) {
-			c.clearOfferIfMatch(key, offer, true)
+			c.clearOfferIfMatch(key, dialOffer, true)
 			if c.metrics != nil {
 				c.metrics.IncTransportVQUICDirectPunchFailures()
 			}
@@ -1070,7 +1310,7 @@ func (c *DirectPunchCoordinator) handleAccept(entry *directPunchDestEntry, remot
 	go func() {
 		defer entry.wg.Done()
 		defer c.wg.Done()
-		dialCtx, dialCancel := context.WithTimeout(entry.ctx, directPunchTimeout)
+		dialCtx, dialCancel := context.WithTimeout(dialOffer.ctx, directPunchTimeout)
 		dialErr := c.vquic.DialPunched(dialCtx, dataplane.RouterVQUICPunchDialRequest{
 			Peer:       remoteGateway,
 			RouterInfo: ri,
@@ -1078,18 +1318,18 @@ func (c *DirectPunchCoordinator) handleAccept(entry *directPunchDestEntry, remot
 		})
 		dialCancel()
 		if dialErr != nil {
-			c.clearOfferIfMatch(key, offer, entry.ctx.Err() == nil)
-			if entry.ctx.Err() == nil && c.metrics != nil {
+			canceled := dialOffer.ctx.Err() != nil
+			c.clearOfferIfMatch(key, dialOffer, !canceled)
+			if !canceled && c.metrics != nil {
 				c.metrics.IncTransportVQUICDirectPunchFailures()
 			}
 			return
 		}
-		promoteCtx, promoteCancel := context.WithTimeout(entry.ctx, directPunchTimeout)
-		promoteErr := entry.sender.PromoteDirectRoute(promoteCtx, remoteDest, remoteGateway)
-		promoteCancel()
-		c.clearOfferIfMatch(key, offer, promoteErr != nil && entry.ctx.Err() == nil)
+		promoteErr := c.promoteDirectRoute(dialOffer.ctx, entry.sender, remoteDest, remoteGateway, dialOffer.startCancelSeq)
+		canceled := dialOffer.ctx.Err() != nil
+		c.clearOfferIfMatch(key, dialOffer, promoteErr != nil && !canceled)
 		if promoteErr != nil {
-			if entry.ctx.Err() == nil && c.metrics != nil {
+			if !canceled && c.metrics != nil {
 				c.metrics.IncTransportVQUICDirectPunchFailures()
 			}
 			return
@@ -1116,6 +1356,7 @@ func (c *DirectPunchCoordinator) sessionEventLoop() {
 func (c *DirectPunchCoordinator) handleEstablishedInboundPeer(peer foundation.Hash) {
 	type promotionJob struct {
 		entry        *directPunchDestEntry
+		op           *directPunchPromoteOp
 		remoteDest   foundation.Hash
 		startedAt    time.Time
 		countSuccess bool
@@ -1142,16 +1383,23 @@ func (c *DirectPunchCoordinator) handleEstablishedInboundPeer(peer foundation.Ha
 			}
 		}
 		delete(c.responderCooldowns, directPunchPairKey{localDest: resp.localDest, remoteDest: resp.remoteDest})
-		if entry := c.destinations[resp.localDest]; entry != nil {
-			entry.wg.Add(1)
-			c.wg.Add(1)
-			jobs = append(jobs, promotionJob{
-				entry:        entry,
-				remoteDest:   resp.remoteDest,
-				startedAt:    resp.startedAt,
-				countSuccess: resp.countSuccess,
-			})
+		entry := c.destinations[resp.localDest]
+		if entry == nil {
+			continue
 		}
+		op := c.beginPromoteOpLocked(entry.ctx, peer, resp.startCancelSeq)
+		if op == nil {
+			continue
+		}
+		entry.wg.Add(1)
+		c.wg.Add(1)
+		jobs = append(jobs, promotionJob{
+			entry:        entry,
+			op:           op,
+			remoteDest:   resp.remoteDest,
+			startedAt:    resp.startedAt,
+			countSuccess: resp.countSuccess,
+		})
 	}
 	clear(c.pendingResponder[len(kept):])
 	c.pendingResponder = kept
@@ -1165,14 +1413,16 @@ func (c *DirectPunchCoordinator) handleEstablishedInboundPeer(peer foundation.Ha
 		c.vquic.EnableNATKeepalive(peer)
 	}
 	for _, job := range jobs {
-		promoteCtx, promoteCancel := context.WithTimeout(job.entry.ctx, directPunchTimeout)
+		promoteCtx, promoteCancel := context.WithTimeout(job.op.ctx, directPunchTimeout)
 		promoteErr := job.entry.sender.PromoteDirectRoute(promoteCtx, job.remoteDest, peer)
 		promoteCancel()
+		canceled := job.op.ctx.Err() != nil
+		c.finishPromoteOp(peer, job.op)
 		if job.countSuccess && c.metrics != nil {
 			if promoteErr == nil {
 				dur := max(c.now().Sub(job.startedAt).Microseconds(), 1)
 				c.metrics.IncTransportVQUICDirectPunchSuccess(uint64(dur))
-			} else if job.entry.ctx.Err() == nil {
+			} else if !canceled {
 				c.metrics.IncTransportVQUICDirectPunchFailures()
 			}
 		}
@@ -1405,8 +1655,8 @@ func (c *DirectPunchCoordinator) cleanupOfferWithResponder(key directPunchPairKe
 func (c *DirectPunchCoordinator) expireOfferIfStillSent(key directPunchPairKey, offer *directPunchOfferState, resp *directPunchResponderEntry) bool {
 	now := c.now()
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	if c.closed || c.activeOffers[key] != offer || offer.state != punchStateOfferSent {
+		c.mu.Unlock()
 		return false
 	}
 	delete(c.activeOffers, key)
@@ -1414,6 +1664,8 @@ func (c *DirectPunchCoordinator) expireOfferIfStillSent(key directPunchPairKey, 
 		c.removePendingResponderLocked(resp)
 	}
 	c.setCooldownLocked(c.cooldowns, key, now.Add(directPunchCooldown), now)
+	c.mu.Unlock()
+	offer.finish()
 	return true
 }
 

@@ -26,6 +26,7 @@ type Block struct {
 	Delivery       DeliveryType
 	Fragment       uint8
 	FollowOn, Last bool
+	Unreliable     bool
 }
 
 type BlockIterator struct{ rest []byte }

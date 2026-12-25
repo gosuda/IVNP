@@ -49,7 +49,7 @@ func appendVQUICInFlightCandidatesLocked(dst []vquicMigCandidate, displaced *vqu
 			return dst
 		}
 		e := &displaced.inFlight[(displaced.inFlightHead+k)&mask]
-		if e.acked || e.payloadLease == nil {
+		if e.acked || e.unreliable || e.payloadLease == nil {
 			continue
 		}
 		payload, ok := e.payloadLease.Bytes(int(e.payloadLen))
