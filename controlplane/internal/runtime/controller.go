@@ -5287,15 +5287,21 @@ func deriveVeilNodeSeed(routerHash foundation.Hash, explicit [32]byte) [32]byte 
 	return sha256.Sum256(input[:])
 }
 
+type veilAutoPinPolicyFunc func(seed [32]byte, kind dataplane.VeilTransportKind, denied dataplane.VeilSNIProviderMask) dataplane.VeilSNIServerPolicy
+
 func pinSingleVeilTransport(
 	t state.ConfigurationTransport,
 	slots dataplane.VeilSNISlotBitset,
 	kind dataplane.VeilTransportKind,
 	nodeSeed [32]byte,
+	autoPin veilAutoPinPolicyFunc,
 ) dataplane.VeilSNIServerPolicy {
+	if autoPin == nil {
+		autoPin = dataplane.VeilAutoPinServerPolicy
+	}
 	denied := dataplane.VeilSNIProviderMask(t.DeniedProviders)
 	if isVeilAutoPinTransport(t, slots) {
-		return applyVeilFallbackOverride(dataplane.VeilAutoPinServerPolicy(nodeSeed, kind, denied), t.FallbackAddr)
+		return applyVeilFallbackOverride(autoPin(nodeSeed, kind, denied), t.FallbackAddr)
 	}
 	if !isVeilClassOnlyTransport(t, slots) {
 		return dataplane.VeilSNIServerPolicy{}
@@ -5312,8 +5318,12 @@ func resolveAsymmetricVeilSNIPolicies(
 	explicitSlots dataplane.VeilSNISlotBitset,
 	autoKind, explicitKind dataplane.VeilTransportKind,
 	nodeSeed [32]byte,
+	autoPin veilAutoPinPolicyFunc,
 	logger *slog.Logger,
 ) (autoPolicy, explicitPolicy dataplane.VeilSNIServerPolicy) {
+	if autoPin == nil {
+		autoPin = dataplane.VeilAutoPinServerPolicy
+	}
 	autoDenied := dataplane.VeilSNIProviderMask(autoT.DeniedProviders)
 	combinedDenied := autoDenied | dataplane.VeilSNIProviderMask(explicitT.DeniedProviders)
 	if explicitT.SNIClasses != 0 {
@@ -5330,12 +5340,12 @@ func resolveAsymmetricVeilSNIPolicies(
 			}
 			return autoPolicy, explicitPolicy
 		}
-		explicitPolicy = pinSingleVeilTransport(explicitT, explicitSlots, explicitKind, nodeSeed)
+		explicitPolicy = pinSingleVeilTransport(explicitT, explicitSlots, explicitKind, nodeSeed, autoPin)
 	}
 	if logger != nil {
 		logger.Warn("asymmetric Veil auto-pin and explicit SNI configuration may expose mismatched TCP/UDP camouflage vendors")
 	}
-	autoPolicy = applyVeilFallbackOverride(dataplane.VeilAutoPinServerPolicy(nodeSeed, autoKind, autoDenied), autoT.FallbackAddr)
+	autoPolicy = applyVeilFallbackOverride(autoPin(nodeSeed, autoKind, autoDenied), autoT.FallbackAddr)
 	return autoPolicy, explicitPolicy
 }
 
@@ -5344,14 +5354,18 @@ func resolveDualVeilSNIPolicies(
 	nodeSeed [32]byte,
 	vtlsSlots dataplane.VeilSNISlotBitset,
 	vquicSlots dataplane.VeilSNISlotBitset,
+	autoPin veilAutoPinPolicyFunc,
 	logger *slog.Logger,
 ) (vtlsPolicy, vquicPolicy dataplane.VeilSNIServerPolicy) {
+	if autoPin == nil {
+		autoPin = dataplane.VeilAutoPinServerPolicy
+	}
 	vtlsAuto := isVeilAutoPinTransport(cfg.VTLS, vtlsSlots)
 	vquicAuto := isVeilAutoPinTransport(cfg.VQUIC, vquicSlots)
 	combinedDenied := dataplane.VeilSNIProviderMask(cfg.VTLS.DeniedProviders | cfg.VQUIC.DeniedProviders)
 
 	if vtlsAuto && vquicAuto {
-		shared := dataplane.VeilAutoPinServerPolicy(nodeSeed, dataplane.VeilTransportVQUIC, combinedDenied)
+		shared := autoPin(nodeSeed, dataplane.VeilTransportVQUIC, combinedDenied)
 		return applyVeilFallbackOverride(shared, cfg.VTLS.FallbackAddr),
 			applyVeilFallbackOverride(shared, cfg.VQUIC.FallbackAddr)
 	}
@@ -5368,18 +5382,18 @@ func resolveDualVeilSNIPolicies(
 		if logger != nil {
 			logger.Warn("configured VTLS/VQUIC SNI classes have no shared QUIC+TCP cohort; pinning transports independently", "classes", classes.FormatHex())
 		}
-		return pinSingleVeilTransport(cfg.VTLS, vtlsSlots, dataplane.VeilTransportVTLS, nodeSeed),
-			pinSingleVeilTransport(cfg.VQUIC, vquicSlots, dataplane.VeilTransportVQUIC, nodeSeed)
+		return pinSingleVeilTransport(cfg.VTLS, vtlsSlots, dataplane.VeilTransportVTLS, nodeSeed, autoPin),
+			pinSingleVeilTransport(cfg.VQUIC, vquicSlots, dataplane.VeilTransportVQUIC, nodeSeed, autoPin)
 	}
 	if vtlsAuto {
-		return resolveAsymmetricVeilSNIPolicies(cfg.VTLS, cfg.VQUIC, vquicSlots, dataplane.VeilTransportVTLS, dataplane.VeilTransportVQUIC, nodeSeed, logger)
+		return resolveAsymmetricVeilSNIPolicies(cfg.VTLS, cfg.VQUIC, vquicSlots, dataplane.VeilTransportVTLS, dataplane.VeilTransportVQUIC, nodeSeed, autoPin, logger)
 	}
 	if vquicAuto {
-		vquicPol, vtlsPol := resolveAsymmetricVeilSNIPolicies(cfg.VQUIC, cfg.VTLS, vtlsSlots, dataplane.VeilTransportVQUIC, dataplane.VeilTransportVTLS, nodeSeed, logger)
+		vquicPol, vtlsPol := resolveAsymmetricVeilSNIPolicies(cfg.VQUIC, cfg.VTLS, vtlsSlots, dataplane.VeilTransportVQUIC, dataplane.VeilTransportVTLS, nodeSeed, autoPin, logger)
 		return vtlsPol, vquicPol
 	}
-	return pinSingleVeilTransport(cfg.VTLS, vtlsSlots, dataplane.VeilTransportVTLS, nodeSeed),
-		pinSingleVeilTransport(cfg.VQUIC, vquicSlots, dataplane.VeilTransportVQUIC, nodeSeed)
+	return pinSingleVeilTransport(cfg.VTLS, vtlsSlots, dataplane.VeilTransportVTLS, nodeSeed, autoPin),
+		pinSingleVeilTransport(cfg.VQUIC, vquicSlots, dataplane.VeilTransportVQUIC, nodeSeed, autoPin)
 }
 
 func resolveNodeVeilSNIPolicies(
@@ -5397,20 +5411,24 @@ func resolveNodeVeilSNIPolicies(
 	if !vtlsListening && !vquicListening {
 		return vtlsPolicy, vquicPolicy, vtlsDisableAutoPin, vquicDisableAutoPin
 	}
+	autoPin := dataplane.VeilAutoPinServerPolicy
+	if cfg.Network.PartitionKey != ([32]byte{}) && !cfg.NTCP2.Enabled && !cfg.SSU2.Enabled {
+		autoPin = dataplane.VeilAutoPinServerPolicyHighVolumeH2
+	}
 	if vtlsListening && vquicListening {
-		vtlsPolicy, vquicPolicy = resolveDualVeilSNIPolicies(cfg, nodeSeed, vtlsSlots, vquicSlots, logger)
+		vtlsPolicy, vquicPolicy = resolveDualVeilSNIPolicies(cfg, nodeSeed, vtlsSlots, vquicSlots, autoPin, logger)
 		return vtlsPolicy, vquicPolicy, vtlsDisableAutoPin, vquicDisableAutoPin
 	}
 	if vtlsListening {
 		if preferDualStack {
-			vtlsPolicy = pinSingleVeilTransport(cfg.VTLS, vtlsSlots, dataplane.VeilTransportVQUIC, nodeSeed)
+			vtlsPolicy = pinSingleVeilTransport(cfg.VTLS, vtlsSlots, dataplane.VeilTransportVQUIC, nodeSeed, autoPin)
 		}
 		if vtlsPolicy.Slots.IsZero() {
-			vtlsPolicy = pinSingleVeilTransport(cfg.VTLS, vtlsSlots, dataplane.VeilTransportVTLS, nodeSeed)
+			vtlsPolicy = pinSingleVeilTransport(cfg.VTLS, vtlsSlots, dataplane.VeilTransportVTLS, nodeSeed, autoPin)
 		}
 	}
 	if vquicListening {
-		vquicPolicy = pinSingleVeilTransport(cfg.VQUIC, vquicSlots, dataplane.VeilTransportVQUIC, nodeSeed)
+		vquicPolicy = pinSingleVeilTransport(cfg.VQUIC, vquicSlots, dataplane.VeilTransportVQUIC, nodeSeed, autoPin)
 	}
 	return vtlsPolicy, vquicPolicy, vtlsDisableAutoPin, vquicDisableAutoPin
 }

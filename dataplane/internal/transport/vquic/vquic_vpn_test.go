@@ -152,7 +152,7 @@ func TestVQUICChaCha20FourQuadrantsAndJA4Invariance(t *testing.T) {
 				t.Fatalf("c(%t)/s(%t): cli=%#04x srv=%#04x want=%#04x",
 					clientPrefer, serverPrefer, cliHS.NegotiatedCipherSuite(), srvHS.NegotiatedCipherSuite, wantSuite)
 			}
-			if ackPkt, _, finErr := srvHS.ProcessClientFinishedWithRemote(fin, netip.MustParseAddrPort("198.51.100.10:44321"), true, verifyAuth); finErr != nil {
+			if ackPkt, _, finErr := srvHS.ProcessClientFinishedWithRemote(fin, netip.MustParseAddrPort("198.51.100.10:44321"), true, verifyAuth, nil); finErr != nil {
 				t.Fatalf("ProcessClientFinishedWithRemote: %v", finErr)
 			} else if len(ackPkt) == 0 {
 				t.Fatal("expected non-empty post-PoP 1-RTT packet with FrameObservedAddr")
@@ -256,7 +256,7 @@ func TestVQUICFrameDatagramParsingBoundsAndNegotiation(t *testing.T) {
 		fin, cSend, cRecv, _ := feedVQUICServerFlight(t, cliHS, srvFlight)
 		defer cSend.Wipe()
 		defer cRecv.Wipe()
-		ackPkt, _, err := srvHS.ProcessClientFinishedWithRemote(fin, obsRemote, true, verifyAuth)
+		ackPkt, _, err := srvHS.ProcessClientFinishedWithRemote(fin, obsRemote, true, verifyAuth, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -337,7 +337,7 @@ func TestVQUICFrameDatagramParsingBoundsAndNegotiation(t *testing.T) {
 		t.Fatal(err)
 	}
 	tampered := append(append([]byte(nil), fin[:hsLen]...), smuggled1RTT...)
-	if _, _, err := srvHS.ProcessClientFinishedWithRemote(tampered, obsRemote, true, verifyAuth); !errors.Is(err, veil.ErrClientAuth) {
+	if _, _, err := srvHS.ProcessClientFinishedWithRemote(tampered, obsRemote, true, verifyAuth, nil); !errors.Is(err, veil.ErrClientAuth) {
 		t.Fatalf("ProcessClientFinishedWithRemote(smuggled FrameDatagram) err = %v, want veil.ErrClientAuth", err)
 	}
 }
@@ -507,7 +507,7 @@ func TestVQUICHandshake1RTTPaddingAndAntiAmplification(t *testing.T) {
 		fin, cSend, cRecv, _ := feedVQUICServerFlight(t, cliHS, srvFlight)
 		defer cSend.Wipe()
 		defer cRecv.Wipe()
-		replyPkt, gotClientRI, finErr := srvHS.ProcessClientFinishedWithRemote(fin, obsRemote, true, verifyAuth)
+		replyPkt, gotClientRI, finErr := srvHS.ProcessClientFinishedWithRemote(fin, obsRemote, true, verifyAuth, nil)
 		if finErr != nil {
 			t.Fatalf("ProcessClientFinishedWithRemote(padC=%t, padS=%t): %v", padC, padS, finErr)
 		}

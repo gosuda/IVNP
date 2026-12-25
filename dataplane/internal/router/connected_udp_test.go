@@ -595,9 +595,9 @@ func BenchmarkConnectedUDPSocketWriteAndRead(b *testing.B) {
 	remote := netip.MustParseAddrPort("198.51.100.2:4433")
 	payload := make([]byte, 1200)
 	// Seed peer in snapshot (uses real peer that stays open; noop Read exits loop cleanly so inject directly).
-	peer := &connectedUDPPeer{remote: remote, conn: noopConnectedUDPConn{}}
+	peer := &connectedUDPPeer{remote: remote, gen: 1, conn: noopConnectedUDPConn{}}
 	sock.mu.Lock()
-	sock.peers[remote] = peer
+	sock.peers[remote] = connectedUDPPeerSlots{active: peer}
 	sock.publishPeersLocked()
 	sock.mu.Unlock()
 

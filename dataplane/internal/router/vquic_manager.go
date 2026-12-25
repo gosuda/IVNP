@@ -36,8 +36,10 @@ const (
 	defaultVQUICMaxClockSkew     = 2 * time.Minute
 	defaultVQUICIdleTimeout      = 10 * time.Minute
 
-	vquicTargetPayload  = 1320 // 1-RTT plaintext target (1320 + 11 hdr + 16 tag = 1347 B UDP)
-	vquicMaxFragPayload = 1280 // Max chunk data per FrameI2NPFrag
+	vquicTargetPayload        = 1320 // 1-RTT plaintext target (1320 + 11 hdr + 16 tag = 1347 B UDP)
+	vquicMaxFragPayload       = 1280 // Max chunk data per FrameI2NPFrag
+	vquicShapedTargetPayload  = 1221 // Shaped 1-RTT plaintext ceiling (1221 + 29 B worst-case C->S hdr+tag = 1250 B UDP)
+	vquicShapedMaxFragPayload = 1190 // Shaped max chunk data per FrameI2NPFrag (11 + 1190 = 1201 B <= 1221 B)
 	// vquicMaxUnreliableDatagram accommodates a full 1280 B IPv6 VPN packet plus
 	// zero-hop Protocol 241 ECIES/I2NP framing (1411 B) inside a single 1-RTT
 	// FrameDatagramLen packet (<= 1452 B UDP payload with up to 4 B PN, within
@@ -142,17 +144,24 @@ type VQUICManagerConfig struct {
 	RequirePublicPeerAddresses bool
 }
 
+type vquicZeroCIDKey struct {
+	remote    netip.AddrPort
+	socketGen uint64
+}
+
 type vquicDialAttempt struct {
-	done    chan struct{}
-	err     error
-	cancel  context.CancelCauseFunc
-	waiters int
+	done       chan struct{}
+	err        error
+	cancel     context.CancelCauseFunc
+	waiters    int
+	background bool
 }
 
 type vquicOutboundHandshake struct {
 	serverFlightCh chan []byte
 	replyCh        chan []byte
 	remote         netip.AddrPort
+	socketGen      uint64
 	mu             sync.Mutex
 	scid           [dataplanevquic.ConnIDLen]byte
 	zeroSCID       bool
@@ -171,6 +180,7 @@ type vquicInboundPending struct {
 	createdAtNano          int64
 	expiresAtNano          int64
 	retransmitCount        uint8
+	sessionInstalled       bool
 }
 
 type vquicTrackMode uint8
@@ -226,6 +236,7 @@ type vquicInboundJob struct {
 	lease     *pool.Lease
 	earlySess *vquicSession
 	remote    netip.AddrPort
+	socketGen uint64
 	n         int
 }
 
@@ -236,9 +247,10 @@ type vquicDispatchItem struct {
 }
 
 type vquicEgressPacket struct {
-	lease  *pool.Lease
-	remote netip.AddrPort
-	n      int
+	lease     *pool.Lease
+	remote    netip.AddrPort
+	socketGen uint64
+	n         int
 }
 
 type vquicChunkRange struct {
@@ -451,7 +463,7 @@ type vquicRuntimeState struct {
 type vquicSessionMaps struct {
 	byPeer   map[foundation.Hash]*vquicSession
 	byCID    map[[dataplanevquic.ConnIDLen]byte]*vquicSession
-	byRemote map[netip.AddrPort]*vquicSession
+	byRemote map[vquicZeroCIDKey]*vquicSession
 }
 
 func vquicEgressWorkerCount() int {
@@ -518,7 +530,20 @@ type vquicSession struct {
 	ackPendingSinceNano int64
 	// +checklocks:mu
 	lastActivityNano int64
-	createdAtNano    int64
+	// +checklocks:mu
+	lastAppActivityNano int64
+	createdAtNano       int64
+	thresholds          veilRotationThresholds
+	// +checklocks:mu
+	nextRotateRetryNano int64
+	// +checklocks:mu
+	totalBytes uint64
+	// +checklocks:mu
+	draining bool
+	// +checklocks:mu
+	minDrainNano int64
+	// +checklocks:mu
+	drainDeadlineNano int64
 	// +checklocks:mu
 	nextKeepaliveNano int64
 	// +checklocks:mu
@@ -595,6 +620,11 @@ type vquicSession struct {
 	localCID                   [dataplanevquic.ConnIDLen]byte
 	peerCID                    [dataplanevquic.ConnIDLen]byte
 	zeroCIDRemote              netip.AddrPort // immutable remote key when zeroLocalCID is true
+	socketGen                  uint64         // immutable connected-UDP socket epoch (0 for listening sockets)
+	sentClientRISHA256         [32]byte
+	sentClientRIIdentityDigest [32]byte
+	sentClientRIPublishedUnix  int64
+	serverStaticPub            [32]byte
 	negotiatedGroup            uint16
 	inbound                    bool
 	zeroLocalCID               bool
@@ -617,6 +647,10 @@ type vquicSession struct {
 	txQueued bool
 	// +checklocks:mu
 	txPlainBuf [vquicMaxUnreliableDatagram + 64]byte
+}
+
+func (s *vquicSession) zeroCIDKey() vquicZeroCIDKey {
+	return vquicZeroCIDKey{remote: s.zeroCIDRemote, socketGen: s.socketGen}
 }
 
 func (s *vquicSession) localCIDLen() int {
@@ -816,9 +850,9 @@ func (s *vquicSession) canFlushTXNowLocked(nowNano int64) bool {
 }
 
 // +checklocks:s.mu
-func (s *vquicSession) popSingleFrameForDirectSealLocked(isPriority, allowBulk bool) (*pool.Lease, int, bool) {
+func (s *vquicSession) popSingleFrameForDirectSealLocked(isPriority, allowBulk bool, targetPayload int) (*pool.Lease, int, bool) {
 	canCoalesce := func(first, next *vquicPendingFrame) bool {
-		return !(first.singleton && next.singleton) && first.n+next.n <= vquicTargetPayload
+		return !(first.singleton && next.singleton) && first.n+next.n <= targetPayload
 	}
 	if isPriority {
 		f := &s.priorityFrames[s.priorityHead]
@@ -857,7 +891,7 @@ func (s *vquicSession) popSingleFrameForDirectSealLocked(isPriority, allowBulk b
 }
 
 // +checklocks:s.mu
-func (s *vquicSession) popSingleUnreliableForDirectSealLocked() (*pool.Lease, int, bool) {
+func (s *vquicSession) popSingleUnreliableForDirectSealLocked(targetPayload int) (*pool.Lease, int, bool) {
 	if s.unreliableHead >= len(s.unreliableFrames) {
 		return nil, 0, false
 	}
@@ -866,7 +900,7 @@ func (s *vquicSession) popSingleUnreliableForDirectSealLocked() (*pool.Lease, in
 		return nil, 0, false
 	}
 	if s.unreliableHead+1 < len(s.unreliableFrames) {
-		if f.n+s.unreliableFrames[s.unreliableHead+1].n <= vquicTargetPayload {
+		if f.n+s.unreliableFrames[s.unreliableHead+1].n <= targetPayload {
 			return nil, 0, false
 		}
 	}
@@ -949,6 +983,37 @@ func (s *vquicSession) recomputeNextWorkNanoLocked(idleTimeout, keepalive time.D
 			next = min(next, s.candidateNextChallengeNano)
 		} else if s.candidateExpiresNano > 0 {
 			next = min(next, s.candidateExpiresNano)
+		}
+	}
+	if s.draining {
+		if s.drainDeadlineNano > 0 {
+			next = min(next, s.drainDeadlineNano)
+		}
+		if s.inFlightActive == 0 && !s.hasPendingTXLocked() && s.minDrainNano > 0 {
+			next = min(next, s.minDrainNano)
+		}
+	} else {
+		if s.thresholds.idleRotateAfter > 0 && s.lastAppActivityNano > 0 {
+			idleDue := max(
+				s.lastAppActivityNano+int64(s.thresholds.idleRotateAfter),
+				s.createdAtNano+int64(s.thresholds.minIdleAge),
+			)
+			next = min(next, idleDue)
+		}
+		if !s.inbound && s.socketGen != 0 && s.thresholds.activeMaxAge > 0 {
+			if s.thresholds.activeMaxBytes > 0 && s.totalBytes >= s.thresholds.activeMaxBytes {
+				if s.nextRotateRetryNano > 0 {
+					next = min(next, s.nextRotateRetryNano)
+				} else {
+					next = 0
+				}
+			} else {
+				ageDue := s.createdAtNano + int64(s.thresholds.activeMaxAge)
+				if s.nextRotateRetryNano > ageDue {
+					ageDue = s.nextRotateRetryNano
+				}
+				next = min(next, ageDue)
+			}
 		}
 	}
 	if idleTimeout > 0 && s.lastActivityNano > 0 {
@@ -1167,17 +1232,19 @@ type VQUICManager struct {
 	// +checklocks:mu
 	sessionsByPeer map[foundation.Hash]*vquicSession
 	// +checklocks:mu
+	drainingByPeer map[foundation.Hash]*vquicSession
+	// +checklocks:mu
 	sessionsByCID map[[dataplanevquic.ConnIDLen]byte]*vquicSession
 	// +checklocks:mu
-	sessionsByRemote map[netip.AddrPort]*vquicSession
+	sessionsByRemote map[vquicZeroCIDKey]*vquicSession
 	// +checklocks:mu
 	dialing map[foundation.Hash]*vquicDialAttempt
 	// +checklocks:mu
 	outboundBySCID map[[dataplanevquic.ConnIDLen]byte]*vquicOutboundHandshake
 	// +checklocks:mu
-	outboundByRemote map[netip.AddrPort]*vquicOutboundHandshake
+	outboundByRemote map[vquicZeroCIDKey]*vquicOutboundHandshake
 	// +checklocks:mu
-	zeroCIDReserved map[netip.AddrPort]struct{}
+	zeroCIDReserved map[vquicZeroCIDKey]struct{}
 	// +checklocks:mu
 	inboundBySCID map[[dataplanevquic.ConnIDLen]byte]*vquicInboundPending
 	// +checklocks:mu
@@ -1185,6 +1252,10 @@ type VQUICManager struct {
 	nextProbeWorkNano     atomic.Int64
 	initialAssembler      *dataplanevquic.InitialAssembler
 	replay                *veil.ReplayRing
+	ticketIssuer          *veil.RICacheTicketIssuer
+	serverRICache         *veil.ServerRICache
+	clientTicketCache     *veil.ClientRICache
+	localRIHashes         veilLocalRIHashTracker
 	originProfile         atomic.Pointer[OriginProfile]
 	fallback              *dataplanevquic.UDPFallbackProxy
 	reporter              ingress.Reporter
@@ -1192,6 +1263,8 @@ type VQUICManager struct {
 	logger                *slog.Logger
 	admitPeer             atomic.Pointer[PeerAdmissionFunc]
 	admissionGen          atomic.Uint64
+	resetGen              atomic.Uint64
+	rotationOverride      atomic.Pointer[veilRotationThresholds]
 	onSessionEstablished  atomic.Pointer[func(foundation.Hash, bool)]
 	signControl           func([]byte) ([]byte, error)
 	publishPeerTestResult func(context.Context, PeerTestResult)
@@ -1214,10 +1287,12 @@ type VQUICManager struct {
 	epochOnce             sync.Once
 	epoch                 time.Time
 	activeSessions        atomic.Int32
+	drainingCount         atomic.Int32
 	inboundPendingCount   atomic.Int32
 	outboundPendingCount  atomic.Int32
 	pendingProbeCount     atomic.Int32
 	staticPrivate         [32]byte
+	staticPublic          [32]byte
 	shortID               [veil.ShortIDSize]byte
 	authDomain            [32]byte
 	closing               atomic.Bool
@@ -1253,6 +1328,10 @@ func NewVQUICManager(config VQUICManagerConfig) (*VQUICManager, error) {
 		return nil, ErrVQUICManagerConfig
 	}
 	pubSeed, err := veilPublicSeed(config.StaticPrivate)
+	if err != nil {
+		return nil, ErrVQUICManagerConfig
+	}
+	staticPubBytes, err := ecdhPublic(config.StaticPrivate)
 	if err != nil {
 		return nil, ErrVQUICManagerConfig
 	}
@@ -1315,17 +1394,21 @@ func NewVQUICManager(config VQUICManagerConfig) (*VQUICManager, error) {
 		pending:               make(chan struct{}, maxPending),
 		punchPending:          make(chan struct{}, vquicMaxPunchPending),
 		sessionsByPeer:        make(map[foundation.Hash]*vquicSession),
+		drainingByPeer:        make(map[foundation.Hash]*vquicSession),
 		sessionsByCID:         make(map[[dataplanevquic.ConnIDLen]byte]*vquicSession),
-		sessionsByRemote:      make(map[netip.AddrPort]*vquicSession),
+		sessionsByRemote:      make(map[vquicZeroCIDKey]*vquicSession),
 		dialing:               make(map[foundation.Hash]*vquicDialAttempt),
 		outboundBySCID:        make(map[[dataplanevquic.ConnIDLen]byte]*vquicOutboundHandshake),
-		outboundByRemote:      make(map[netip.AddrPort]*vquicOutboundHandshake),
-		zeroCIDReserved:       make(map[netip.AddrPort]struct{}),
+		outboundByRemote:      make(map[vquicZeroCIDKey]*vquicOutboundHandshake),
+		zeroCIDReserved:       make(map[vquicZeroCIDKey]struct{}),
 		inboundBySCID:         make(map[[dataplanevquic.ConnIDLen]byte]*vquicInboundPending),
 		pendingPinholes:       make(map[netip.AddrPort]*vquicPendingPinhole),
 		peerTest:              newVQUICPeerTestState(),
 		initialAssembler:      dataplanevquic.NewInitialAssembler(),
 		replay:                veil.NewReplayRing(),
+		ticketIssuer:          veil.NewRICacheTicketIssuer(),
+		serverRICache:         veil.NewServerRICache(veil.RICacheServerMaxEntries),
+		clientTicketCache:     veil.NewClientRICache(veil.RICacheClientMaxEntries),
 		fallback:              dataplanevquic.NewUDPFallbackProxyWithLimiter(vquicFallbackMaxFlows, vquicFallbackIdleTTL, config.FallbackDial, fbLimiter),
 		reporter:              config.PanicReporter,
 		metrics:               config.Metrics,
@@ -1341,6 +1424,7 @@ func NewVQUICManager(config VQUICManagerConfig) (*VQUICManager, error) {
 		addressPolicy:         dialAddressPolicyFor(config.RequirePublicPeerAddresses),
 	}
 	copy(m.staticPrivate[:], config.StaticPrivate)
+	copy(m.staticPublic[:], staticPubBytes)
 	if config.AdmitPeer != nil {
 		fn := config.AdmitPeer
 		m.admitPeer.Store(&fn)
@@ -1596,22 +1680,28 @@ func (m *VQUICManager) Close() error {
 	var closeErr error
 	m.close.Do(func() {
 		m.closing.Store(true)
+		m.resetGen.Add(1)
 		m.mu.Lock()
 		m.closed = true
 		conn := m.conn
 		batchConn := m.batchConn
 		directSock := m.directSocket
 		cancel := m.cancel
-		sessions := make([]*vquicSession, 0, len(m.sessionsByPeer))
+		sessions := make([]*vquicSession, 0, len(m.sessionsByPeer)+len(m.drainingByPeer))
 		for _, sess := range m.sessionsByPeer {
 			sessions = append(sessions, sess)
 		}
+		for _, sess := range m.drainingByPeer {
+			sessions = append(sessions, sess)
+		}
 		clear(m.sessionsByPeer)
+		clear(m.drainingByPeer)
 		clear(m.sessionsByCID)
 		clear(m.sessionsByRemote)
 		clear(m.zeroCIDReserved)
 		m.publishSessionMapsLocked()
 		m.activeSessions.Store(0)
+		m.drainingCount.Store(0)
 		if m.metrics != nil {
 			m.metrics.SetTransportVQUICSessions(0)
 		}
@@ -1787,6 +1877,12 @@ func (m *VQUICManager) DisconnectPeer(peer foundation.Hash) int {
 	if m == nil {
 		return 0
 	}
+	if m.serverRICache != nil {
+		m.serverRICache.DeletePeer(peer)
+	}
+	if m.clientTicketCache != nil {
+		m.clientTicketCache.Delete(peer)
+	}
 	dropped := 0
 	if m.DropSession(peer) {
 		dropped++
@@ -1794,11 +1890,27 @@ func (m *VQUICManager) DisconnectPeer(peer foundation.Hash) int {
 	var cancelDial context.CancelCauseFunc
 	var dialDone <-chan struct{}
 	var evictedSCIDs [][dataplanevquic.ConnIDLen]byte
+	var draining *vquicSession
 	m.mu.Lock()
 	if pending := m.dialing[peer]; pending != nil {
 		delete(m.dialing, peer)
 		cancelDial = pending.cancel
 		dialDone = pending.done
+	}
+	if d := m.drainingByPeer[peer]; d != nil {
+		draining = d
+		delete(m.drainingByPeer, peer)
+		if d.zeroLocalCID {
+			if m.sessionsByRemote[d.zeroCIDKey()] == d {
+				delete(m.sessionsByRemote, d.zeroCIDKey())
+			}
+		} else {
+			if m.sessionsByCID[d.localCID] == d {
+				delete(m.sessionsByCID, d.localCID)
+			}
+		}
+		m.publishSessionMapsLocked()
+		m.drainingCount.Store(int32(len(m.drainingByPeer)))
 	}
 	for scid, pend := range m.inboundBySCID {
 		if pend != nil && pend.peer == peer {
@@ -1833,6 +1945,12 @@ func (m *VQUICManager) DisconnectPeer(peer foundation.Hash) int {
 			dropped++
 		}
 	}
+	if draining != nil {
+		m.sendCloseFrame(draining)
+		draining.close()
+		m.releaseSessionRoute(draining)
+		dropped++
+	}
 	for _, scid := range evictedSCIDs {
 		m.unregisterCID(scid)
 	}
@@ -1851,11 +1969,13 @@ func (m *VQUICManager) DropSession(peer foundation.Hash) bool {
 	if sess != nil {
 		delete(m.sessionsByPeer, peer)
 		if sess.zeroLocalCID {
-			if m.sessionsByRemote[sess.zeroCIDRemote] == sess {
-				delete(m.sessionsByRemote, sess.zeroCIDRemote)
+			if m.sessionsByRemote[sess.zeroCIDKey()] == sess {
+				delete(m.sessionsByRemote, sess.zeroCIDKey())
 			}
 		} else {
-			delete(m.sessionsByCID, sess.localCID)
+			if m.sessionsByCID[sess.localCID] == sess {
+				delete(m.sessionsByCID, sess.localCID)
+			}
 		}
 		m.publishSessionMapsLocked()
 		m.activeSessions.Store(int32(len(m.sessionsByPeer)))
@@ -1882,11 +2002,22 @@ func (m *VQUICManager) ResetSessions() int {
 	if m == nil {
 		return 0
 	}
+	m.resetGen.Add(1)
+	if m.serverRICache != nil {
+		m.serverRICache.Clear()
+	}
+	if m.clientTicketCache != nil {
+		m.clientTicketCache.Clear()
+	}
 	m.mu.Lock()
-	sessions := make([]*vquicSession, 0, len(m.sessionsByPeer))
+	sessions := make([]*vquicSession, 0, len(m.sessionsByPeer)+len(m.drainingByPeer))
 	for peer, sess := range m.sessionsByPeer {
 		sessions = append(sessions, sess)
 		delete(m.sessionsByPeer, peer)
+	}
+	for peer, sess := range m.drainingByPeer {
+		sessions = append(sessions, sess)
+		delete(m.drainingByPeer, peer)
 	}
 	clear(m.sessionsByCID)
 	clear(m.sessionsByRemote)
@@ -1900,6 +2031,7 @@ func (m *VQUICManager) ResetSessions() int {
 	}
 	conn := m.conn
 	m.activeSessions.Store(0)
+	m.drainingCount.Store(0)
 	if m.metrics != nil {
 		m.metrics.SetTransportVQUICSessions(0)
 		for range len(sessions) {
@@ -2027,7 +2159,7 @@ func (m *VQUICManager) waitForDialAttempt(ctx context.Context, peer foundation.H
 		m.mu.Lock()
 		pending.waiters--
 		installed := m.sessionsByPeer[peer] != nil
-		if !installed && pending.waiters == 0 && m.dialing[peer] == pending && pending.cancel != nil {
+		if !installed && !pending.background && pending.waiters == 0 && m.dialing[peer] == pending && pending.cancel != nil {
 			delete(m.dialing, peer)
 			pending.cancel(ctx.Err())
 		}
@@ -2037,6 +2169,71 @@ func (m *VQUICManager) waitForDialAttempt(ctx context.Context, peer foundation.H
 		}
 		return ctx.Err()
 	}
+}
+
+// startRotationDial launches an asynchronous make-before-break outbound dial
+// on a fresh connected-UDP socket generation to replace oldSess with zero loss.
+//
+// +checklocksexclude:m.mu
+func (m *VQUICManager) startRotationDial(peer foundation.Hash, oldSess *vquicSession) {
+	if _, ok := m.currentConn().(connectedUDPGenSocket); !ok {
+		return
+	}
+	m.mu.Lock()
+	if !m.started || m.closed || m.ctx == nil || m.ctx.Err() != nil {
+		m.mu.Unlock()
+		return
+	}
+	if m.sessionsByPeer[peer] != oldSess || m.dialing[peer] != nil {
+		m.mu.Unlock()
+		return
+	}
+	select {
+	case m.pending <- struct{}{}:
+	default:
+		m.mu.Unlock()
+		return
+	}
+	dialCtx, cancel := context.WithCancelCause(m.ctx)
+	pending := &vquicDialAttempt{done: make(chan struct{}), waiters: 1, cancel: cancel, background: true}
+	m.dialing[peer] = pending
+	m.wg.Add(1)
+	m.mu.Unlock()
+
+	go func() {
+		defer m.wg.Done()
+		defer func() { <-m.pending }()
+		defer cancel(nil)
+		dialTimeoutCtx, stopTimeout := context.WithTimeout(dialCtx, m.timeout)
+		defer stopTimeout()
+		err := m.openOutboundWithMode(dialTimeoutCtx, peer, true)
+		cause := context.Cause(dialCtx)
+		if errors.Is(cause, ErrPeerDenied) {
+			err = ErrPeerDenied
+		} else if cur := m.session(peer); cur != nil && cur != oldSess {
+			err = nil
+		}
+		result := err
+		if shouldWrapOutboundTransportError(err, ErrVQUICPeer, ErrVQUICSession, ErrVQUICManagerConfig) {
+			result = wrapTransportError(ErrVQUICPeer, err)
+		}
+		if err != nil {
+			retryAt := m.nowNano() + int64(veilRotateRetryBackoff)
+			oldSess.mu.Lock()
+			if !oldSess.closed {
+				oldSess.nextRotateRetryNano = retryAt
+				oldSess.recomputeNextWorkNanoLocked(m.idleTimeout, oldSess.effectiveKeepaliveLocked(m.keepalive))
+			}
+			oldSess.mu.Unlock()
+		}
+		m.mu.Lock()
+		pending.err = result
+		if m.dialing[peer] == pending {
+			delete(m.dialing, peer)
+		}
+		close(pending.done)
+		m.mu.Unlock()
+	}()
 }
 
 type vquicSessionSender struct {
@@ -2109,7 +2306,7 @@ func (m *VQUICManager) sendI2NPUnreliable(ctx context.Context, sess *vquicSessio
 	nowNano := m.nowNano()
 
 	sess.mu.Lock()
-	if sess.closed || sess.sendCipher == nil {
+	if sess.closed || sess.draining || sess.sendCipher == nil {
 		sess.mu.Unlock()
 		return ErrSessionUnavailable
 	}
@@ -2141,6 +2338,7 @@ func (m *VQUICManager) sendI2NPUnreliable(ctx context.Context, sess *vquicSessio
 	sess.unreliableFrames = append(sess.unreliableFrames, vquicPendingFrame{lease: lease, n: len(dst)})
 	sess.unreliableBytes += len(dst)
 
+	sess.lastAppActivityNano = nowNano
 	scheduleTX := false
 	if !sess.txQueued && sess.canFlushTXNowLocked(nowNano) {
 		sess.txQueued = true
@@ -2174,6 +2372,20 @@ func isVQUICPriorityMessage(message foundation.I2NPMessage) bool {
 	return isVQUICPriorityType(message.Header.Type)
 }
 
+func (m *VQUICManager) targetPayload() int {
+	if m.padSmallPackets {
+		return vquicShapedTargetPayload
+	}
+	return vquicTargetPayload
+}
+
+func (m *VQUICManager) maxFragPayload() int {
+	if m.padSmallPackets {
+		return vquicShapedMaxFragPayload
+	}
+	return vquicMaxFragPayload
+}
+
 func (m *VQUICManager) sendI2NP(ctx context.Context, sess *vquicSession, message foundation.I2NPMessage) error {
 	if len(message.Payload) > foundation.I2NPI2PDMaxPayload {
 		return foundation.I2NPErrPayloadTooLarge
@@ -2195,7 +2407,7 @@ func (m *VQUICManager) sendI2NP(ctx context.Context, sess *vquicSession, message
 	for {
 		nowNano = m.nowNano()
 		sess.mu.Lock()
-		if sess.closed || sess.sendCipher == nil {
+		if sess.closed || sess.draining || sess.sendCipher == nil {
 			sess.mu.Unlock()
 			return ErrSessionUnavailable
 		}
@@ -2224,7 +2436,8 @@ func (m *VQUICManager) sendI2NP(ctx context.Context, sess *vquicSession, message
 
 	// Encode compact FrameI2NPSingle (2-3B overhead) if it fits in one MTU,
 	// otherwise slice into FrameI2NPFrag chunks directly inside pooled slabs.
-	maxSingle := vquicTargetPayload - 32 // leave headroom for piggybacked ACK
+	maxSingle := m.targetPayload() - 32 // leave headroom for piggybacked ACK
+	maxFrag := m.maxFragPayload()
 	appendFrame := func(frame vquicPendingFrame) {
 		if priority {
 			sess.priorityFrames = append(sess.priorityFrames, frame)
@@ -2256,8 +2469,8 @@ func (m *VQUICManager) sendI2NP(ctx context.Context, sess *vquicSession, message
 	} else {
 		sess.nextMsgID++
 		msgID := sess.nextMsgID
-		for offset := 0; offset < totalLen; offset += vquicMaxFragPayload {
-			chunkLen := min(vquicMaxFragPayload, totalLen-offset)
+		for offset := 0; offset < totalLen; offset += maxFrag {
+			chunkLen := min(maxFrag, totalLen-offset)
 			frameLen := 1 + 10 + chunkLen
 			lease, ok := pool.AcquireLease(frameLen)
 			if !ok {
@@ -2280,6 +2493,7 @@ func (m *VQUICManager) sendI2NP(ctx context.Context, sess *vquicSession, message
 		}
 	}
 
+	sess.lastAppActivityNano = nowNano
 	scheduleTX := false
 	if !sess.txQueued && sess.canFlushTXNowLocked(nowNano) {
 		sess.txQueued = true
@@ -2367,13 +2581,13 @@ func (m *VQUICManager) prepareTXACKLocked(
 	return plainBuf[:0], dst, false, len(dst) >= vquicBatchSize
 }
 
-func packVQUICFrameQueue(plain []byte, frames []vquicPendingFrame, head *int, totalBytes *int, packed *int, hasSingleton *bool) []byte {
+func packVQUICFrameQueue(plain []byte, frames []vquicPendingFrame, head *int, totalBytes *int, packed *int, hasSingleton *bool, targetPayload int) []byte {
 	for *head < len(frames) {
 		f := &frames[*head]
 		if f.singleton && *hasSingleton {
 			break
 		}
-		if *packed > 0 && len(plain)+f.n > vquicTargetPayload {
+		if *packed > 0 && len(plain)+f.n > targetPayload {
 			break
 		}
 		if data, ok := f.lease.Bytes(f.n); ok {
@@ -2401,9 +2615,10 @@ func (m *VQUICManager) flushUnreliablePacketLocked(
 	maxPlain *int,
 	dst []vquicEgressPacket,
 ) ([]vquicEgressPacket, bool) {
+	targetPayload := m.targetPayload()
 	canDirect := !hasPiggybackedACK && !(m.padSmallPackets && firstFrameLen < vquicPadPlainCeiling)
 	if canDirect {
-		if lease, frameLen, direct := sess.popSingleUnreliableForDirectSealLocked(); direct {
+		if lease, frameLen, direct := sess.popSingleUnreliableForDirectSealLocked(targetPayload); direct {
 			payload, bytesOK := lease.Bytes(frameLen)
 			if !bytesOK {
 				lease.ReleaseSensitive()
@@ -2426,7 +2641,7 @@ func (m *VQUICManager) flushUnreliablePacketLocked(
 	}
 	packed := 0
 	hasSingleton := false
-	plain = packVQUICFrameQueue(plain, sess.unreliableFrames, &sess.unreliableHead, &sess.unreliableBytes, &packed, &hasSingleton)
+	plain = packVQUICFrameQueue(plain, sess.unreliableFrames, &sess.unreliableHead, &sess.unreliableBytes, &packed, &hasSingleton, targetPayload)
 	if packed == 0 {
 		*maxPlain = max(*maxPlain, min(len(plain), len(plainBuf)))
 		if cap(plain) > len(plainBuf) {
@@ -2481,6 +2696,7 @@ func (m *VQUICManager) flushSessionTXLocked(sess *vquicSession, nowNano int64, d
 			sess.nextPaceNano = nowNano
 		}
 	}
+	targetPayload := m.targetPayload()
 	for sess.hasPendingTXLocked() && len(dst) < vquicBatchSize {
 		if sess.inFlightActive >= vquicInFlightMaxCap {
 			break
@@ -2497,7 +2713,7 @@ func (m *VQUICManager) flushSessionTXLocked(sess *vquicSession, nowNano int64, d
 		firstFrameLen := sess.nextPendingFrameLenLocked(isPriority, isUnreliable)
 		var plain []byte
 		var hasPiggybackedACK, stop bool
-		plain, dst, hasPiggybackedACK, stop = m.prepareTXACKLocked(sess, plainBuf, firstFrameLen, vquicTargetPayload, nowNano, dst, &maxPlain)
+		plain, dst, hasPiggybackedACK, stop = m.prepareTXACKLocked(sess, plainBuf, firstFrameLen, targetPayload, nowNano, dst, &maxPlain)
 		if stop {
 			break
 		}
@@ -2513,7 +2729,7 @@ func (m *VQUICManager) flushSessionTXLocked(sess *vquicSession, nowNano int64, d
 			continue
 		}
 		if !hasPiggybackedACK && !(m.padSmallPackets && firstFrameLen < vquicPadPlainCeiling) {
-			if lease, frameLen, direct := sess.popSingleFrameForDirectSealLocked(isPriority, allowBulk); direct {
+			if lease, frameLen, direct := sess.popSingleFrameForDirectSealLocked(isPriority, allowBulk, targetPayload); direct {
 				payload, bytesOK := lease.Bytes(frameLen)
 				if !bytesOK {
 					lease.ReleaseSensitive()
@@ -2535,9 +2751,9 @@ func (m *VQUICManager) flushSessionTXLocked(sess *vquicSession, nowNano int64, d
 		}
 		packed := 0
 		hasSingleton := false
-		plain = packVQUICFrameQueue(plain, sess.priorityFrames, &sess.priorityHead, &sess.priorityBytes, &packed, &hasSingleton)
+		plain = packVQUICFrameQueue(plain, sess.priorityFrames, &sess.priorityHead, &sess.priorityBytes, &packed, &hasSingleton, targetPayload)
 		if allowBulk {
-			plain = packVQUICFrameQueue(plain, sess.pendingFrames, &sess.pendingHead, &sess.pendingBytes, &packed, &hasSingleton)
+			plain = packVQUICFrameQueue(plain, sess.pendingFrames, &sess.pendingHead, &sess.pendingBytes, &packed, &hasSingleton, targetPayload)
 		}
 		if packed == 0 {
 			maxPlain = max(maxPlain, min(len(plain), len(plainBuf)))
@@ -2713,6 +2929,7 @@ func (m *VQUICManager) sealShortHeaderWithModeToLocked(sess *vquicSession, paylo
 		return vquicEgressPacket{}, err
 	}
 	sess.sendBytesPhase += uint64(len(payload))
+	sess.totalBytes += uint64(len(wire))
 	if mode != vquicTrackNone {
 		if mode == vquicTrackReliable {
 			sess.lastActivityNano = nowNano
@@ -2734,7 +2951,7 @@ func (m *VQUICManager) sealShortHeaderWithModeToLocked(sess *vquicSession, paylo
 		}
 		sess.bytesInFlight += len(wire)
 	}
-	return vquicEgressPacket{lease: wireLease, n: len(wire), remote: dstRemote}, nil
+	return vquicEgressPacket{lease: wireLease, n: len(wire), remote: dstRemote, socketGen: sess.socketGen}, nil
 }
 
 func (m *VQUICManager) scheduleSessionTX(sess *vquicSession) {
@@ -2804,7 +3021,7 @@ func (m *VQUICManager) enqueueEgressBatch(sess *vquicSession, pkts []vquicEgress
 	// control/retransmit packets are never silently dropped.
 	for _, pkt := range overflow {
 		if data, ok := pkt.lease.Bytes(pkt.n); ok {
-			_ = m.writeUDP(pkt.remote, data)
+			_ = m.writeUDPGen(pkt.remote, pkt.socketGen, data)
 		}
 		pkt.lease.Release()
 	}
@@ -2819,13 +3036,52 @@ func (m *VQUICManager) sendCloseFrame(sess *vquicSession) {
 	sess.mu.Unlock()
 	if err == nil && pkt.lease != nil {
 		if data, ok := pkt.lease.Bytes(pkt.n); ok {
-			_ = m.writeUDP(pkt.remote, data)
+			_ = m.writeUDPGen(pkt.remote, pkt.socketGen, data)
 		}
 		pkt.lease.Release()
 	}
 }
 
+func (m *VQUICManager) enqueuePriorityFrame(sess *vquicSession, frame []byte) {
+	if sess == nil || len(frame) == 0 {
+		return
+	}
+	lease, ok := pool.AcquireLease(len(frame))
+	if !ok {
+		return
+	}
+	dst, ok := lease.Bytes(len(frame))
+	if !ok {
+		lease.Release()
+		return
+	}
+	copy(dst, frame)
+	nowNano := m.nowNano()
+	scheduleTX := false
+	sess.mu.Lock()
+	if sess.closed || sess.sendCipher == nil {
+		sess.mu.Unlock()
+		lease.ReleaseSensitive()
+		return
+	}
+	sess.priorityFrames = append(sess.priorityFrames, vquicPendingFrame{lease: lease, n: len(frame)})
+	sess.priorityBytes += len(frame)
+	if !sess.txQueued && sess.canFlushTXNowLocked(nowNano) {
+		sess.txQueued = true
+		scheduleTX = true
+	}
+	sess.recomputeNextWorkNanoLocked(m.idleTimeout, sess.effectiveKeepaliveLocked(m.keepalive))
+	sess.mu.Unlock()
+	if scheduleTX {
+		m.scheduleSessionTX(sess)
+	}
+}
+
 func (m *VQUICManager) openOutbound(ctx context.Context, peer foundation.Hash) error {
+	return m.openOutboundWithMode(ctx, peer, false)
+}
+
+func (m *VQUICManager) openOutboundWithMode(ctx context.Context, peer foundation.Hash, isRotation bool) error {
 	m.mu.RLock()
 	if !m.started || m.closed || m.ctx == nil || m.ctx.Err() != nil {
 		m.mu.RUnlock()
@@ -2837,6 +3093,7 @@ func (m *VQUICManager) openOutbound(ctx context.Context, peer foundation.Hash) e
 	if m.peers == nil {
 		return ErrVQUICSession
 	}
+	expectedResetGen := m.resetGen.Load()
 	now := bindings.Clock.Now()
 	info, err := m.peers.DialRouterInfo(peer, uint64(now.UnixMilli()))
 	if err != nil {
@@ -2866,10 +3123,41 @@ func (m *VQUICManager) openOutbound(ctx context.Context, peer foundation.Hash) e
 			return admitErr
 		}
 	}
+	localInfo := bindings.LocalInfo.Snapshot()
 	localRI, _, clientSigner, err := snapshotLocalVeilInfo(bindings.LocalInfo, m.signControl, m.networkID, ErrVQUICManagerConfig)
 	if err != nil {
 		return err
 	}
+	localRISHA256 := sha256.Sum256(localRI)
+	localIDDigest := localRIIdentityDigest(localInfo)
+	localRIPubUnix := int64(localInfo.Published / 1000)
+	expectedServerRIHash := sha256.Sum256(info.Bytes())
+
+	var socketGen uint64
+	var openedRotationGen bool
+	if genSock, ok := m.currentConn().(connectedUDPGenSocket); ok {
+		if isRotation {
+			socketGen, err = genSock.OpenRotationPeer(remoteAddr)
+			if err != nil {
+				return err
+			}
+			openedRotationGen = true
+		} else {
+			socketGen, err = genSock.AcquirePeerGen(remoteAddr)
+			if err != nil {
+				return err
+			}
+		}
+	}
+	installed := false
+	defer func() {
+		if !installed && openedRotationGen && socketGen != 0 {
+			if genSock, ok := m.currentConn().(connectedUDPGenSocket); ok {
+				genSock.RetirePeerGen(remoteAddr, socketGen)
+			}
+		}
+	}()
+
 	picked, _ := m.sniPicker.Pick(veil.SNIPickRequest{
 		Peer:          peer,
 		Transport:     veil.TransportVQUIC,
@@ -2879,10 +3167,56 @@ func (m *VQUICManager) openOutbound(ctx context.Context, peer foundation.Hash) e
 		AllowedSNIs:   remoteInfo.snis,
 		Now:           now,
 	})
-	claimedZeroCIDRemote := m.reserveZeroCIDRemote(remoteAddr)
+
+	cachedTicket, hasTicket := m.clientTicketCache.Get(peer, remoteInfo.static, localIDDigest, now)
+	for attempt := range 2 {
+		useTicket := attempt == 0 && hasTicket
+		err = m.openOutboundAttempt(
+			ctx, bindings, peer, info, remoteInfo, remoteAddr, socketGen,
+			localRI, localRISHA256, localIDDigest, localRIPubUnix, expectedServerRIHash,
+			clientSigner, picked, admitGen, dialResetGen, expectedResetGen,
+			useTicket, cachedTicket,
+		)
+		if err == nil {
+			installed = true
+			return nil
+		}
+		if useTicket && isTicketRetryableError(err, ctx.Err()) {
+			m.clientTicketCache.Delete(peer)
+			hasTicket = false
+			continue
+		}
+		return err
+	}
+	return err
+}
+
+func (m *VQUICManager) openOutboundAttempt(
+	ctx context.Context,
+	bindings TransportBindings,
+	peer foundation.Hash,
+	info foundation.NetworkDatabaseRouterInfo,
+	remoteInfo veilAddress,
+	remoteAddr netip.AddrPort,
+	socketGen uint64,
+	localRI []byte,
+	localRISHA256 [32]byte,
+	localIDDigest [32]byte,
+	localRIPubUnix int64,
+	expectedServerRIHash [32]byte,
+	clientSigner veil.ClientAuthSigner,
+	picked veil.SNIProfile,
+	admitGen uint64,
+	dialResetGen uint64,
+	expectedResetGen uint64,
+	useTicket bool,
+	cachedTicket veil.ClientRICacheEntry,
+) error {
+	zeroKey := vquicZeroCIDKey{remote: remoteAddr, socketGen: socketGen}
+	claimedZeroCIDRemote := m.reserveZeroCIDRemoteGen(zeroKey)
 	useNonZeroSCID := !claimedZeroCIDRemote
 
-	clientHS, initDatagrams, err := dataplanevquic.BuildClientInitial(dataplanevquic.ClientConfig{
+	cliCfg := dataplanevquic.ClientConfig{
 		ServerStaticPublic:  remoteInfo.static[:],
 		ServerRouterHash:    peer,
 		NetworkID:           m.networkID,
@@ -2899,10 +3233,17 @@ func (m *VQUICManager) openOutbound(ctx context.Context, peer foundation.Hash) e
 		OfferPeerTestHelper: !m.outboundOnly && !m.disablePeerTestHelper,
 		RequestDatagram:     m.networkID != vquicPublicNetworkID,
 		PadSmallPackets:     m.padSmallPackets,
-	})
+		SupportRICache:      true,
+	}
+	if useTicket {
+		cliCfg.RICacheTicket = cachedTicket.Ticket[:]
+		cliCfg.TicketClientRISHA256 = cachedTicket.ClientRISHA256
+		cliCfg.ExpectedServerRIHash = expectedServerRIHash
+	}
+	clientHS, initDatagrams, err := dataplanevquic.BuildClientInitial(cliCfg)
 	if err != nil {
 		if claimedZeroCIDRemote {
-			m.releaseZeroCIDReservation(remoteAddr)
+			m.releaseZeroCIDReservationGen(zeroKey)
 		}
 		return err
 	}
@@ -2913,21 +3254,22 @@ func (m *VQUICManager) openOutbound(ctx context.Context, peer foundation.Hash) e
 	tracker := &vquicOutboundHandshake{
 		scid:           localSCID,
 		remote:         remoteAddr,
+		socketGen:      socketGen,
 		zeroSCID:       zeroSCID,
 		serverFlightCh: make(chan []byte, 8),
 		replyCh:        make(chan []byte, 16),
 	}
 	m.mu.Lock()
 	if zeroSCID {
-		m.outboundByRemote[remoteAddr] = tracker
-		delete(m.zeroCIDReserved, remoteAddr)
+		m.outboundByRemote[zeroKey] = tracker
+		delete(m.zeroCIDReserved, zeroKey)
 	} else {
 		m.outboundBySCID[localSCID] = tracker
 	}
 	m.syncOutboundPendingCountLocked()
 	m.mu.Unlock()
 	if claimedZeroCIDRemote && !zeroSCID {
-		m.releaseZeroCIDReservation(remoteAddr)
+		m.releaseZeroCIDReservationGen(zeroKey)
 		claimedZeroCIDRemote = false
 	}
 	installed := false
@@ -2935,16 +3277,16 @@ func (m *VQUICManager) openOutbound(ctx context.Context, peer foundation.Hash) e
 		if !installed {
 			m.detachOutboundTracker(tracker, zeroSCID, localSCID, remoteAddr)
 			if claimedZeroCIDRemote {
-				m.releaseZeroCIDIfUnused(remoteAddr)
+				m.releaseZeroCIDIfUnusedGen(zeroKey)
 			} else if !zeroSCID {
 				m.unregisterCID(localSCID)
 			}
 		}
 	}()
 
-	clientFin, client1RTT, server1RTT, peerDCID, hsRTT, err := m.awaitServerFlight(ctx, remoteAddr, initDatagrams, tracker.serverFlightCh, clientHS)
+	clientFin, client1RTT, server1RTT, peerDCID, hsRTT, err := m.awaitServerFlightWithScheduleGen(ctx, remoteAddr, socketGen, initDatagrams, tracker.serverFlightCh, clientHS, nil)
 	if err != nil {
-		if ctx.Err() == nil {
+		if ctx.Err() == nil && !useTicket {
 			if errors.Is(err, veil.ErrServerBind) {
 				m.sniPicker.ReportMITMSuspected(peer, veil.TransportVQUIC, picked.Host, bindings.Clock.Now())
 			} else {
@@ -2961,21 +3303,28 @@ func (m *VQUICManager) openOutbound(ctx context.Context, peer foundation.Hash) e
 		}
 	}()
 
-	reply, err := m.awaitServerReply(ctx, remoteAddr, clientFin, tracker.replyCh, clientHS.LocalSCIDLen(), server1RTT)
+	reply, err := m.awaitServerReplyGen(ctx, remoteAddr, socketGen, clientFin, tracker.replyCh, clientHS.LocalSCIDLen(), server1RTT, useTicket)
 	if err != nil {
 		return err
 	}
 	replyPN, serverRIBytes, observedAddr, observedFlags, hasObserved := reply.pn, reply.routerInfo, reply.observedAddr, reply.observedFlags, reply.hasObserved
-	serverRI, err := foundation.NetworkDatabaseParseRouterInfo(serverRIBytes)
-	if err != nil {
-		return wrapTransportError(ErrVQUICPeer, err)
-	}
-	valid, err := serverRI.Verify()
-	if err != nil || !valid || serverRI.Hash() != peer || !routerInfoMatchesNetwork(serverRI, m.networkID) || !hasVQUICStatic(serverRI, remoteInfo.static[:]) {
-		return ErrVQUICPeer
-	}
-	if m.peers != nil {
-		_ = m.peers.AdmitRouterInfo(serverRI, uint64(bindings.Clock.Now().UnixMilli()))
+	if len(serverRIBytes) > 0 {
+		serverRI, parseErr := foundation.NetworkDatabaseParseRouterInfo(serverRIBytes)
+		if parseErr != nil {
+			return wrapTransportError(ErrVQUICPeer, parseErr)
+		}
+		valid, verifyErr := serverRI.Verify()
+		if verifyErr != nil || !valid || serverRI.Hash() != peer || !routerInfoMatchesNetwork(serverRI, m.networkID) || !hasVQUICStatic(serverRI, remoteInfo.static[:]) {
+			return ErrVQUICPeer
+		}
+		if m.peers != nil {
+			_ = m.peers.AdmitRouterInfo(serverRI, uint64(bindings.Clock.Now().UnixMilli()))
+		}
+	} else {
+		valid, verifyErr := info.Verify()
+		if verifyErr != nil || !valid || info.Hash() != peer || !routerInfoMatchesNetwork(info, m.networkID) || !hasVQUICStatic(info, remoteInfo.static[:]) {
+			return ErrVQUICPeer
+		}
 	}
 	negotiatedGroup := clientHS.NegotiatedGroup()
 	sessNow := bindings.Clock.Now()
@@ -2984,10 +3333,25 @@ func (m *VQUICManager) openOutbound(ctx context.Context, peer foundation.Hash) e
 	sess.peerSupportsNATControl = !m.outboundOnly && hasObserved
 	sess.peerSupportsPeerTestHelper = !m.outboundOnly && hasObserved && observedFlags&dataplanevquic.ObservedAddrFlagPeerTestHelper != 0
 	sess.datagramCapable = m.networkID != vquicPublicNetworkID && hasObserved && observedFlags&dataplanevquic.ObservedAddrFlagDatagram != 0
+	sess.socketGen = socketGen
+	sess.serverStaticPub = remoteInfo.static
+	if useTicket {
+		sess.sentClientRISHA256 = cachedTicket.ClientRISHA256
+		sess.sentClientRIIdentityDigest = cachedTicket.ClientRIIdentityDigest
+		sess.sentClientRIPublishedUnix = cachedTicket.ClientRIPublishedUnix
+	} else {
+		sess.sentClientRISHA256 = localRISHA256
+		sess.sentClientRIIdentityDigest = localIDDigest
+		sess.sentClientRIPublishedUnix = localRIPubUnix
+	}
 	sess.configureZeroCID(zeroSCID, false, remoteAddr)
 	sess.seedHandshakeRTT(hsRTT)
+	sess.mu.Lock()
+	sess.recomputeNextWorkNanoLocked(m.idleTimeout, sess.effectiveKeepaliveLocked(m.keepalive))
+	sess.mu.Unlock()
 	keepCiphers = true
-	if !m.installOutboundSession(ctx, sess, tracker, zeroSCID, localSCID, remoteAddr, reply.earlyPackets, admitGen) {
+	okInstall, replaced := m.installOutboundSession(ctx, sess, tracker, zeroSCID, localSCID, remoteAddr, reply.earlyPackets, admitGen, expectedResetGen)
+	if !okInstall {
 		sess.close()
 		if err := ctx.Err(); err != nil {
 			return err
@@ -2998,11 +3362,18 @@ func (m *VQUICManager) openOutbound(ctx context.Context, peer foundation.Hash) e
 		return ErrVQUICSession
 	}
 	installed = true
+	if useTicket && localRISHA256 != cachedTicket.ClientRISHA256 {
+		riFrame := dataplanevquic.AppendRouterInfoFrame(nil, localRI)
+		m.enqueuePriorityFrame(sess, riFrame)
+		clear(riFrame)
+	}
 	if hasObserved && !m.outboundOnly {
 		m.recordObservedAddr(remoteAddr, observedAddr, sessNow, dialResetGen)
 	}
 	m.recordPeerTestOutboundCompleted(peer, sess.peerSupportsPeerTestHelper)
-	m.notifySessionEstablished(peer, false)
+	if !replaced {
+		m.notifySessionEstablished(peer, false)
+	}
 	if m.logger != nil {
 		m.logger.Info("authenticated vquic session established", "transport", "VQUIC", "peer", routerHashDiagnostic(peer), "direction", "outbound", "sni", picked.Host, "group", veil.KeyShareGroupName(negotiatedGroup))
 	}
@@ -3016,7 +3387,7 @@ func (m *VQUICManager) awaitServerFlight(
 	ch <-chan []byte,
 	clientHS *dataplanevquic.ClientHandshakeState,
 ) (clientFin []byte, client1RTT, server1RTT *dataplanevquic.PacketCipher, peerDCID [dataplanevquic.ConnIDLen]byte, hsRTT time.Duration, err error) {
-	return m.awaitServerFlightWithSchedule(ctx, remote, initDatagrams, ch, clientHS, nil)
+	return m.awaitServerFlightWithScheduleGen(ctx, remote, 0, initDatagrams, ch, clientHS, nil)
 }
 
 func (m *VQUICManager) awaitServerFlightWithSchedule(
@@ -3027,9 +3398,21 @@ func (m *VQUICManager) awaitServerFlightWithSchedule(
 	clientHS *dataplanevquic.ClientHandshakeState,
 	retrySchedule []time.Duration,
 ) (clientFin []byte, client1RTT, server1RTT *dataplanevquic.PacketCipher, peerDCID [dataplanevquic.ConnIDLen]byte, hsRTT time.Duration, err error) {
+	return m.awaitServerFlightWithScheduleGen(ctx, remote, 0, initDatagrams, ch, clientHS, retrySchedule)
+}
+
+func (m *VQUICManager) awaitServerFlightWithScheduleGen(
+	ctx context.Context,
+	remote netip.AddrPort,
+	socketGen uint64,
+	initDatagrams [][]byte,
+	ch <-chan []byte,
+	clientHS *dataplanevquic.ClientHandshakeState,
+	retrySchedule []time.Duration,
+) (clientFin []byte, client1RTT, server1RTT *dataplanevquic.PacketCipher, peerDCID [dataplanevquic.ConnIDLen]byte, hsRTT time.Duration, err error) {
 	sendAll := func() error {
 		for _, dg := range initDatagrams {
-			if sendErr := m.writeUDP(remote, dg); sendErr != nil {
+			if sendErr := m.writeUDPGen(remote, socketGen, dg); sendErr != nil {
 				return sendErr
 			}
 		}
@@ -3104,12 +3487,13 @@ func (m *VQUICManager) recordHandshakeGroup(group uint16) {
 }
 
 type vquicServerReply struct {
-	pn            uint64
-	routerInfo    []byte
-	earlyPackets  [][]byte
-	observedAddr  netip.AddrPort
-	observedFlags uint8
-	hasObserved   bool
+	pn               uint64
+	routerInfo       []byte
+	earlyPackets     [][]byte
+	observedAddr     netip.AddrPort
+	observedFlags    uint8
+	hasObserved      bool
+	hasRouterInfoAck bool
 }
 
 func (m *VQUICManager) awaitServerReply(
@@ -3119,6 +3503,19 @@ func (m *VQUICManager) awaitServerReply(
 	ch <-chan []byte,
 	dcidLen int,
 	server1RTT *dataplanevquic.PacketCipher,
+) (vquicServerReply, error) {
+	return m.awaitServerReplyGen(ctx, remote, 0, clientFin, ch, dcidLen, server1RTT, false)
+}
+
+func (m *VQUICManager) awaitServerReplyGen(
+	ctx context.Context,
+	remote netip.AddrPort,
+	socketGen uint64,
+	clientFin []byte,
+	ch <-chan []byte,
+	dcidLen int,
+	server1RTT *dataplanevquic.PacketCipher,
+	allowAck bool,
 ) (vquicServerReply, error) {
 	// Discard any Short Header packets queued before ClientFinished is sent
 	// (such as stale zero-CID 1-RTT retransmits from a previous session),
@@ -3131,7 +3528,7 @@ drain:
 			break drain
 		}
 	}
-	if err := m.writeUDP(remote, clientFin); err != nil {
+	if err := m.writeUDPGen(remote, socketGen, clientFin); err != nil {
 		return vquicServerReply{}, err
 	}
 	timer := time.NewTimer(jitteredNormalDuration(vquicHandshakeRetransmit))
@@ -3169,13 +3566,19 @@ drain:
 			// Parse zero-copy against work/decryptScratch so decrypted early
 			// I2NP/garlic payloads are never copied onto the heap unwiped.
 			parseErr := dataplanevquic.ParseFramesInto(plain, &frames, false)
-			if parseErr != nil || len(frames.ClientAuthSig) > 0 {
+			if parseErr != nil || len(frames.ClientAuthSig) > 0 || frames.HasRouterInfoTicket {
 				if heapWork {
 					clear(work)
 				}
 				continue
 			}
-			if len(frames.RouterInfos) == 0 {
+			if frames.HasClose {
+				if heapWork {
+					clear(work)
+				}
+				return vquicServerReply{}, errVQUICTicketClosed
+			}
+			if len(frames.RouterInfos) == 0 && !(allowAck && frames.HasRouterInfoAck) {
 				if heapWork {
 					clear(work)
 				}
@@ -3187,17 +3590,21 @@ drain:
 				}
 				continue
 			}
-			riCopy := bytes.Clone(frames.RouterInfos[0])
+			var riCopy []byte
+			if len(frames.RouterInfos) > 0 {
+				riCopy = bytes.Clone(frames.RouterInfos[0])
+			}
 			if heapWork {
 				clear(work)
 			}
 			return vquicServerReply{
-				pn:            pn,
-				routerInfo:    riCopy,
-				earlyPackets:  earlyPackets,
-				observedAddr:  frames.ObservedAddr,
-				observedFlags: frames.ObservedAddrFlags,
-				hasObserved:   frames.HasObservedAddr,
+				pn:               pn,
+				routerInfo:       riCopy,
+				earlyPackets:     earlyPackets,
+				observedAddr:     frames.ObservedAddr,
+				observedFlags:    frames.ObservedAddrFlags,
+				hasObserved:      frames.HasObservedAddr,
+				hasRouterInfoAck: frames.HasRouterInfoAck,
 			}, nil
 		case <-ctx.Done():
 			return vquicServerReply{}, ctx.Err()
@@ -3206,7 +3613,7 @@ drain:
 			if retransmits >= vquicMaxServerFlightRetransmits {
 				return vquicServerReply{}, ErrVQUICPeer
 			}
-			if err := m.writeUDP(remote, clientFin); err != nil {
+			if err := m.writeUDPGen(remote, socketGen, clientFin); err != nil {
 				return vquicServerReply{}, err
 			}
 			timer.Reset(jitteredNormalDuration(vquicHandshakeRetransmit))
@@ -3236,6 +3643,13 @@ func (m *VQUICManager) newSession(peer foundation.Hash, inbound bool, localCID, 
 	return m.newSessionWithKeepalive(peer, inbound, localCID, peerCID, remote, sendCipher, recvCipher, nextSendPN, initialRecvPN, now, 0)
 }
 
+func (m *VQUICManager) sessionRotationThresholds() veilRotationThresholds {
+	if ov := m.rotationOverride.Load(); ov != nil {
+		return *ov
+	}
+	return defaultVeilRotationThresholds()
+}
+
 func (m *VQUICManager) newSessionWithKeepalive(peer foundation.Hash, inbound bool, localCID, peerCID [dataplanevquic.ConnIDLen]byte, remote netip.AddrPort, sendCipher, recvCipher *dataplanevquic.PacketCipher, nextSendPN, initialRecvPN uint64, now time.Time, natKeepalive time.Duration) *vquicSession {
 	nowNano := m.monoNano(now)
 	normRemote := remote
@@ -3243,27 +3657,29 @@ func (m *VQUICManager) newSessionWithKeepalive(peer foundation.Hash, inbound boo
 		normRemote = netip.AddrPortFrom(remote.Addr().Unmap(), remote.Port())
 	}
 	sess := &vquicSession{
-		peer:              peer,
-		inbound:           inbound,
-		localCID:          localCID,
-		peerCID:           peerCID,
-		remote:            normRemote,
-		sendCipher:        sendCipher,
-		recvCipher:        recvCipher,
-		nextSendPN:        nextSendPN,
-		keyPhaseTarget:    nextVQUICKeyPhaseTarget(),
-		largestRecvPN:     initialRecvPN,
-		largestRecvAtNano: nowNano,
-		hasRecvPN:         true,
-		ackRanges:         []dataplanevquic.ACKRange{{Start: initialRecvPN, End: initialRecvPN}},
-		lastActivityNano:  nowNano,
-		createdAtNano:     nowNano,
-		natKeepalive:      natKeepalive,
-		cwnd:              vquicInitialCWND,
-		ssthresh:          vquicMaxCWND,
-		shaper:            veil.NewTrafficShaper(veil.TransportVQUIC, inbound),
-		inFlight:          make([]vquicInFlightEntry, vquicInFlightInitialCap),
-		reassembly:        make(map[uint32]*vquicReassemblyEntry),
+		peer:                peer,
+		inbound:             inbound,
+		localCID:            localCID,
+		peerCID:             peerCID,
+		remote:              normRemote,
+		sendCipher:          sendCipher,
+		recvCipher:          recvCipher,
+		nextSendPN:          nextSendPN,
+		keyPhaseTarget:      nextVQUICKeyPhaseTarget(),
+		largestRecvPN:       initialRecvPN,
+		largestRecvAtNano:   nowNano,
+		hasRecvPN:           true,
+		ackRanges:           []dataplanevquic.ACKRange{{Start: initialRecvPN, End: initialRecvPN}},
+		lastActivityNano:    nowNano,
+		lastAppActivityNano: nowNano,
+		createdAtNano:       nowNano,
+		thresholds:          m.sessionRotationThresholds(),
+		natKeepalive:        natKeepalive,
+		cwnd:                vquicInitialCWND,
+		ssthresh:            vquicMaxCWND,
+		shaper:              veil.NewTrafficShaper(veil.TransportVQUIC, inbound),
+		inFlight:            make([]vquicInFlightEntry, vquicInFlightInitialCap),
+		reassembly:          make(map[uint32]*vquicReassemblyEntry),
 	}
 	sess.mu.Lock()
 	effKeepalive := sess.effectiveKeepaliveLocked(m.keepalive)
@@ -3277,7 +3693,7 @@ func (m *VQUICManager) newSessionWithKeepalive(peer foundation.Hash, inbound boo
 
 // +checklocksexclude:m.mu
 func (m *VQUICManager) installSession(ctx context.Context, sess *vquicSession) bool {
-	installed, scheduleTX := m.installSessionDeferredTX(ctx, sess, m.admissionGen.Load())
+	installed, scheduleTX, _ := m.installSessionDeferredTX(ctx, sess, m.admissionGen.Load(), m.resetGen.Load())
 	if installed && scheduleTX {
 		m.scheduleSessionTX(sess)
 	}
@@ -3299,7 +3715,8 @@ func (m *VQUICManager) installOutboundSession(
 	remoteAddr netip.AddrPort,
 	earlyPackets [][]byte,
 	expectedAdmissionGen uint64,
-) bool {
+	expectedResetGen uint64,
+) (installed bool, replaced bool) {
 	if len(earlyPackets) > 0 {
 		sess.mu.Lock()
 		sess.earlyInbound = append(sess.earlyInbound, earlyPackets...)
@@ -3307,9 +3724,10 @@ func (m *VQUICManager) installOutboundSession(
 		sess.nextWorkNano.Store(0)
 		sess.mu.Unlock()
 	}
-	installed, scheduleTX := m.installSessionCore(ctx, sess, tracker, zeroSCID, localSCID, remoteAddr, expectedAdmissionGen)
+	var scheduleTX bool
+	installed, scheduleTX, replaced = m.installSessionCore(ctx, sess, tracker, zeroSCID, localSCID, remoteAddr, expectedAdmissionGen, expectedResetGen)
 	if !installed {
-		return false
+		return false, false
 	}
 	if scheduleTX {
 		m.scheduleSessionTX(sess)
@@ -3317,7 +3735,7 @@ func (m *VQUICManager) installOutboundSession(
 	if sess.hasEarlyInbound.Load() {
 		m.enqueueEarlyInboundWake(sess, remoteAddr)
 	}
-	return true
+	return true, replaced
 }
 
 // installSessionDeferredTX installs sess and returns whether migrated TX frames
@@ -3325,8 +3743,8 @@ func (m *VQUICManager) installOutboundSession(
 // completion to emit replyPkt before flushing migrated 1-RTT data).
 //
 // +checklocksexclude:m.mu
-func (m *VQUICManager) installSessionDeferredTX(ctx context.Context, sess *vquicSession, expectedAdmissionGen uint64) (bool, bool) {
-	return m.installSessionCore(ctx, sess, nil, false, [dataplanevquic.ConnIDLen]byte{}, netip.AddrPort{}, expectedAdmissionGen)
+func (m *VQUICManager) installSessionDeferredTX(ctx context.Context, sess *vquicSession, expectedAdmissionGen, expectedResetGen uint64) (installed bool, scheduleTX bool, replaced bool) {
+	return m.installSessionCore(ctx, sess, nil, false, [dataplanevquic.ConnIDLen]byte{}, netip.AddrPort{}, expectedAdmissionGen, expectedResetGen)
 }
 
 // +checklocksexclude:m.mu
@@ -3338,28 +3756,31 @@ func (m *VQUICManager) installSessionCore(
 	localSCID [dataplanevquic.ConnIDLen]byte,
 	remoteAddr netip.AddrPort,
 	expectedAdmissionGen uint64,
-) (bool, bool) {
+	expectedResetGen uint64,
+) (bool, bool, bool) {
 	sess.mu.Lock()
 	sessRemote := sess.remote
 	sess.mu.Unlock()
 
 	m.mu.Lock()
-	if m.closed || m.ctx == nil || m.ctx.Err() != nil || ctx.Err() != nil || m.admissionGen.Load() != expectedAdmissionGen {
+	inactive := m.closed || m.ctx == nil || m.ctx.Err() != nil || ctx.Err() != nil
+	staleGen := m.admissionGen.Load() != expectedAdmissionGen || m.resetGen.Load() != expectedResetGen
+	if inactive || staleGen {
 		m.mu.Unlock()
-		return false, false
+		return false, false, false
 	}
 	registerRoute := func(s *vquicSession) {
 		if s.zeroLocalCID {
-			m.sessionsByRemote[s.zeroCIDRemote] = s
-			return
+			m.sessionsByRemote[s.zeroCIDKey()] = s
+		} else {
+			m.sessionsByCID[s.localCID] = s
 		}
-		m.sessionsByCID[s.localCID] = s
 	}
 	displaced := m.sessionsByPeer[sess.peer]
 	if displaced == nil {
 		if len(m.sessionsByPeer) >= m.maxSessions {
 			m.mu.Unlock()
-			return false, false
+			return false, false, false
 		}
 		m.sessionsByPeer[sess.peer] = sess
 		registerRoute(sess)
@@ -3379,7 +3800,7 @@ func (m *VQUICManager) installSessionCore(
 		if cancelDial != nil {
 			cancelDial(context.Canceled)
 		}
-		return true, false
+		return true, false, false
 	}
 	const crossedDialGrace = int64(3 * time.Second)
 	nowNano := m.nowNanoLocked()
@@ -3387,6 +3808,10 @@ func (m *VQUICManager) installSessionCore(
 	var bulkScratch [16]vquicPendingFrame
 	var migratedPrio, migratedBulk []vquicPendingFrame
 	var migratedNextMsgID uint32
+
+	sameZeroRoute := displaced.zeroLocalCID && sess.zeroLocalCID && displaced.zeroCIDKey() == sess.zeroCIDKey()
+	sameCIDRoute := !displaced.zeroLocalCID && !sess.zeroLocalCID && displaced.localCID == sess.localCID
+
 	displaced.mu.Lock()
 	// Enforce the simultaneous crossed-dial tie-breaker only for freshly
 	// established sessions on the same remote endpoint so NAT WAN rebinds
@@ -3398,16 +3823,29 @@ func (m *VQUICManager) installSessionCore(
 	if tieBreakReject {
 		displaced.mu.Unlock()
 		m.mu.Unlock()
-		return false, false
+		return false, false, false
 	}
+	drainDisplaced := !freshOpposite && !displaced.closed &&
+		displaced.sendCipher != nil && displaced.recvCipher != nil &&
+		nowNano-displaced.lastActivityNano < int64(30*time.Second) &&
+		!sameZeroRoute && !sameCIDRoute
 	if freshOpposite {
 		migratedPrio, migratedBulk, migratedNextMsgID = extractCrossedDialI2NPFramesLocked(displaced, prioScratch[:0], bulkScratch[:0])
 	}
-	// Close displaced atomically inside the same displaced.mu critical section
-	// right after extraction so racing sendI2NP callers observe closed == true
-	// and return ErrSessionUnavailable instead of silently enqueueing into a
-	// doomed session, and egressLoop cannot transmit extracted frames twice.
-	displaced.closeLocked()
+	if drainDisplaced {
+		rng := veil.NewSmallPadRNG()
+		overlap := veilRandDurationRange(&rng, vquicDrainOverlapMin, vquicDrainOverlapMax)
+		displaced.draining = true
+		displaced.minDrainNano = nowNano + int64(time.Second)
+		displaced.drainDeadlineNano = nowNano + int64(overlap)
+		displaced.recomputeNextWorkNanoLocked(m.idleTimeout, displaced.effectiveKeepaliveLocked(m.keepalive))
+	} else {
+		// Close displaced atomically inside the same displaced.mu critical section
+		// right after extraction so racing sendI2NP callers observe closed == true
+		// and return ErrSessionUnavailable instead of silently enqueueing into a
+		// doomed session, and egressLoop cannot transmit extracted frames twice.
+		displaced.closeLocked()
+	}
 	displaced.mu.Unlock()
 
 	scheduleTX := false
@@ -3416,12 +3854,33 @@ func (m *VQUICManager) installSessionCore(
 		scheduleTX = m.installMigratedFramesLocked(sess, migratedPrio, migratedBulk, migratedNextMsgID, nowNano)
 		sess.mu.Unlock()
 	}
-	if displaced.zeroLocalCID {
-		if m.sessionsByRemote[displaced.zeroCIDRemote] == displaced {
-			delete(m.sessionsByRemote, displaced.zeroCIDRemote)
+	var priorDraining *vquicSession
+	if drainDisplaced {
+		if prev := m.drainingByPeer[sess.peer]; prev != nil && prev != displaced {
+			priorDraining = prev
+			delete(m.drainingByPeer, sess.peer)
+			if prev.zeroLocalCID {
+				if m.sessionsByRemote[prev.zeroCIDKey()] == prev {
+					delete(m.sessionsByRemote, prev.zeroCIDKey())
+				}
+			} else {
+				if m.sessionsByCID[prev.localCID] == prev {
+					delete(m.sessionsByCID, prev.localCID)
+				}
+			}
 		}
+		m.drainingByPeer[sess.peer] = displaced
+		m.drainingCount.Store(int32(len(m.drainingByPeer)))
 	} else {
-		delete(m.sessionsByCID, displaced.localCID)
+		if displaced.zeroLocalCID {
+			if m.sessionsByRemote[displaced.zeroCIDKey()] == displaced {
+				delete(m.sessionsByRemote, displaced.zeroCIDKey())
+			}
+		} else {
+			if m.sessionsByCID[displaced.localCID] == displaced {
+				delete(m.sessionsByCID, displaced.localCID)
+			}
+		}
 	}
 	m.sessionsByPeer[sess.peer] = sess
 	registerRoute(sess)
@@ -3437,12 +3896,14 @@ func (m *VQUICManager) installSessionCore(
 	if cancelDial != nil {
 		cancelDial(context.Canceled)
 	}
-	sameZeroRoute := displaced.zeroLocalCID && sess.zeroLocalCID && displaced.zeroCIDRemote == sess.zeroCIDRemote
-	sameCIDRoute := !displaced.zeroLocalCID && !sess.zeroLocalCID && displaced.localCID == sess.localCID
-	if !sameZeroRoute && !sameCIDRoute {
+	if priorDraining != nil {
+		priorDraining.close()
+		m.releaseSessionRoute(priorDraining)
+	}
+	if !drainDisplaced && !sameZeroRoute && !sameCIDRoute {
 		m.releaseSessionRoute(displaced)
 	}
-	return true, scheduleTX
+	return true, scheduleTX, true
 }
 
 // +checklocks:m.mu
@@ -3475,6 +3936,10 @@ func vquicRemoteWorkerIdx(remote netip.AddrPort, workers int) int {
 }
 
 func (m *VQUICManager) enqueueInboundLease(lease *pool.Lease, n int, remote netip.AddrPort) {
+	m.enqueueInboundLeaseGen(lease, n, remote, 0)
+}
+
+func (m *VQUICManager) enqueueInboundLeaseGen(lease *pool.Lease, n int, remote netip.AddrPort, socketGen uint64) {
 	if lease == nil {
 		return
 	}
@@ -3498,7 +3963,7 @@ func (m *VQUICManager) enqueueInboundLease(lease *pool.Lease, n int, remote neti
 	}
 	q := rt.authQueues[workerIdx]
 	select {
-	case q <- vquicInboundJob{lease: lease, n: n, remote: remote}:
+	case q <- vquicInboundJob{lease: lease, n: n, remote: remote, socketGen: socketGen}:
 		if m.closing.Load() {
 			drainVQUICAuthQueue(q)
 		}
@@ -3516,8 +3981,16 @@ func (m *VQUICManager) readLoop(batchConn ssu2BatchCapabilities) {
 		return
 	}
 	pkts := batch.Packets()
+	genSock, hasGen := batchConn.(connectedUDPGenSocket)
+	var gens [vquicBatchSize]uint64
 	for {
-		n, readErr := batchConn.ReadBatch(batch)
+		var n int
+		var readErr error
+		if hasGen {
+			n, readErr = genSock.ReadBatchGen(batch, gens[:])
+		} else {
+			n, readErr = batchConn.ReadBatch(batch)
+		}
 		for i := range n {
 			p := &pkts[i]
 			if p.Len < 16 {
@@ -3533,7 +4006,11 @@ func (m *VQUICManager) readLoop(batchConn ssu2BatchCapabilities) {
 				continue
 			}
 			copy(dst, p.Data[:p.Len])
-			m.enqueueInboundLease(lease, p.Len, p.Addr)
+			var gen uint64
+			if hasGen {
+				gen = gens[i]
+			}
+			m.enqueueInboundLeaseGen(lease, p.Len, p.Addr, gen)
 		}
 		if readErr != nil && !errors.Is(readErr, dataplanessu2.ErrDatagramTruncated) {
 			if m.contextErr() == nil && !errors.Is(readErr, net.ErrClosed) {
@@ -3559,7 +4036,7 @@ func (m *VQUICManager) authLoop(ctx context.Context, in <-chan vquicInboundJob, 
 			}
 			data, ok := job.lease.Bytes(job.n)
 			if ok {
-				m.handleDatagram(data, job.remote, &parsed, dispatch)
+				m.handleDatagramGen(data, job.remote, job.socketGen, &parsed, dispatch)
 			}
 			job.lease.ReleaseSensitive()
 		}
@@ -3638,6 +4115,8 @@ func (m *VQUICManager) egressLoop(ctx context.Context, batchConn ssu2BatchCapabi
 	var requeueScratch [8]*vquicSession
 	var overflowScratch [8]*vquicSession
 	var leases [vquicBatchSize]*pool.Lease
+	var gens [vquicBatchSize]uint64
+	genSock, hasGen := batchConn.(connectedUDPGenSocket)
 	for {
 		nPkts, nTX := ring.popWork(popped[:], dirtySess[:])
 		if nPkts == 0 && nTX == 0 {
@@ -3686,16 +4165,24 @@ func (m *VQUICManager) egressLoop(ctx context.Context, batchConn ssu2BatchCapabi
 				Len:  len(data),
 				Addr: pkt.remote,
 			}
+			gens[count] = pkt.socketGen
 			leases[count] = pkt.lease
 			count++
 		}
 		if count > 0 {
-			written, writeErr := batchConn.WriteBatchPrefix(batch, count)
+			var written int
+			var writeErr error
+			if hasGen {
+				written, writeErr = genSock.WriteBatchPrefixGen(batch, gens[:count], count)
+			} else {
+				written, writeErr = batchConn.WriteBatchPrefix(batch, count)
+			}
 			if writeErr != nil && !errors.Is(writeErr, net.ErrClosed) && m.logger != nil {
 				m.logger.Debug("vquic egress batch write error", "written", written, "count", count, "error", writeErr)
 			}
 			for i := range count {
 				pkts[i].Data = nil
+				gens[i] = 0
 				leases[i].Release()
 				leases[i] = nil
 			}
@@ -3712,6 +4199,10 @@ func (m *VQUICManager) egressLoop(ctx context.Context, batchConn ssu2BatchCapabi
 }
 
 func (m *VQUICManager) handleDatagram(pkt []byte, remote netip.AddrPort, parsed *dataplanevquic.ParsedFrames, dispatch chan<- vquicDispatchItem) {
+	m.handleDatagramGen(pkt, remote, 0, parsed, dispatch)
+}
+
+func (m *VQUICManager) handleDatagramGen(pkt []byte, remote netip.AddrPort, socketGen uint64, parsed *dataplanevquic.ParsedFrames, dispatch chan<- vquicDispatchItem) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			_ = ingress.Report(recovered, m.reporter, ingress.BoundaryVQUICPacket, net.UDPAddrFromAddrPort(remote))
@@ -3720,13 +4211,13 @@ func (m *VQUICManager) handleDatagram(pkt []byte, remote netip.AddrPort, parsed 
 	if pkt[0]&0x80 != 0 {
 		// Copy Long Header handshake/fallback packets since callers may retain them asynchronously.
 		owned := append([]byte(nil), pkt...)
-		m.handleLongHeader(owned, remote)
+		m.handleLongHeaderGen(owned, remote, socketGen)
 		return
 	}
-	m.handleShortHeader(pkt, remote, parsed, dispatch)
+	m.handleShortHeaderGen(pkt, remote, socketGen, parsed, dispatch)
 }
 
-func (m *VQUICManager) lookupOutboundHandshake(hasDCID bool, dcidArr [dataplanevquic.ConnIDLen]byte, dcidLen int, remote netip.AddrPort) *vquicOutboundHandshake {
+func (m *VQUICManager) lookupOutboundHandshake(hasDCID bool, dcidArr [dataplanevquic.ConnIDLen]byte, dcidLen int, remote netip.AddrPort, socketGen uint64) *vquicOutboundHandshake {
 	if hasDCID {
 		m.mu.RLock()
 		outbound := m.outboundBySCID[dcidArr]
@@ -3735,8 +4226,9 @@ func (m *VQUICManager) lookupOutboundHandshake(hasDCID bool, dcidArr [dataplanev
 	}
 	if dcidLen == 0 && remote.IsValid() {
 		normRemote := netip.AddrPortFrom(remote.Addr().Unmap(), remote.Port())
+		key := vquicZeroCIDKey{remote: normRemote, socketGen: socketGen}
 		m.mu.RLock()
-		outbound := m.outboundByRemote[normRemote]
+		outbound := m.outboundByRemote[key]
 		m.mu.RUnlock()
 		return outbound
 	}
@@ -3744,6 +4236,10 @@ func (m *VQUICManager) lookupOutboundHandshake(hasDCID bool, dcidArr [dataplanev
 }
 
 func (m *VQUICManager) handleLongHeader(pkt []byte, remote netip.AddrPort) {
+	m.handleLongHeaderGen(pkt, remote, 0)
+}
+
+func (m *VQUICManager) handleLongHeaderGen(pkt []byte, remote netip.AddrPort, socketGen uint64) {
 	pktType, version, dcid, _, ok := dataplanevquic.PeekLongHeader(pkt)
 	if !ok || version != dataplanevquic.QUICVersion1 {
 		if !m.outboundOnly {
@@ -3758,7 +4254,7 @@ func (m *VQUICManager) handleLongHeader(pkt []byte, remote netip.AddrPort) {
 	}
 	switch pktType {
 	case dataplanevquic.PacketTypeInitial:
-		if outbound := m.lookupOutboundHandshake(hasDCID, dcidArr, len(dcid), remote); outbound != nil {
+		if outbound := m.lookupOutboundHandshake(hasDCID, dcidArr, len(dcid), remote, socketGen); outbound != nil {
 			select {
 			case outbound.serverFlightCh <- pkt:
 			default:
@@ -3769,7 +4265,7 @@ func (m *VQUICManager) handleLongHeader(pkt []byte, remote netip.AddrPort) {
 			m.handleInboundInitial(pkt, remote)
 		}
 	case dataplanevquic.PacketTypeHandshake:
-		if outbound := m.lookupOutboundHandshake(hasDCID, dcidArr, len(dcid), remote); outbound != nil {
+		if outbound := m.lookupOutboundHandshake(hasDCID, dcidArr, len(dcid), remote, socketGen); outbound != nil {
 			select {
 			case outbound.serverFlightCh <- pkt:
 			default:
@@ -3961,19 +4457,132 @@ func (m *VQUICManager) handleInboundFinished(serverSCID [dataplanevquic.ConnIDLe
 		m.unregisterCID(serverSCID)
 		return true
 	}
+	expectedResetGen := m.resetGen.Load()
+	localInfo := bindings.LocalInfo.Snapshot()
+	localRI, riErr := m.localRouterInfoBytes(bindings.LocalInfo)
+	if riErr == nil {
+		m.localRIHashes.Observe(localInfo)
+	}
 	localHash := bindings.LocalInfo.Hash()
-	var verifiedPeer foundation.NetworkDatabaseRouterInfo
+	ticketAAD := veil.BuildRICacheTicketAAD(veil.RICacheTicketAADParams{
+		ServerRouterHash:   localHash,
+		ServerStaticPublic: m.staticPublic,
+		AuthDomain:         m.authDomain,
+		ShortID:            m.shortID,
+		NetworkID:          m.networkID,
+		Transport:          veil.TransportVQUIC,
+		HasAuthDomain:      m.hasAuthDomain,
+	})
+	var (
+		verifiedPeer foundation.NetworkDatabaseRouterInfo
+		rawClientRI  []byte
+		usedTicket   bool
+		ticketRes    veilTicketVerifyResult
+	)
 	verifyClientAuth := func(riBytes, preimage, sig []byte) error {
 		peerInfo, verifyErr := verifyVeilClientAuth(riBytes, preimage, sig, localHash, m.networkID)
 		if verifyErr != nil {
 			return verifyErr
 		}
 		verifiedPeer = peerInfo
+		rawClientRI = append([]byte(nil), riBytes...)
 		return nil
 	}
+	verifyClientTicket := func(
+		expectedServerRIHash [32]byte,
+		ticketBytes, clientSig []byte,
+		buildPreimage func(clientRISHA256 [32]byte) ([veil.ClientAuthPreimageSize]byte, error),
+	) (bool, error) {
+		var admitCtx context.Context
+		if rt := m.runtimeState.Load(); rt != nil {
+			admitCtx = rt.ctx
+		} else {
+			m.mu.RLock()
+			admitCtx = m.ctx
+			m.mu.RUnlock()
+		}
+		res, vErr := verifyVeilClientTicket(
+			admitCtx,
+			m.ticketIssuer,
+			m.serverRICache,
+			&m.localRIHashes,
+			ticketAAD,
+			expectedServerRIHash,
+			ticketBytes,
+			clientSig,
+			buildPreimage,
+			localHash,
+			m.networkID,
+			m.admissionGen.Load(),
+			m.currentPeerAdmission(),
+			m.reporter,
+			ingress.BoundaryVQUICPacket,
+			PeerTransportVQUIC,
+			net.UDPAddrFromAddrPort(remote),
+			bindings.Clock.Now(),
+		)
+		if vErr != nil {
+			return false, vErr
+		}
+		usedTicket = true
+		ticketRes = res
+		verifiedPeer = res.peerInfo
+		return res.sendAck, nil
+	}
 
-	replyPkt, _, err := state.ProcessClientFinishedWithRemote(pkt, normRemote, !m.outboundOnly && !m.disablePeerTestHelper, verifyClientAuth)
+	replyPkt, _, err := state.ProcessClientFinishedWithRemote(pkt, normRemote, !m.outboundOnly && !m.disablePeerTestHelper, verifyClientAuth, verifyClientTicket)
+	defer clear(rawClientRI)
 	if err != nil {
+		if errors.Is(err, errRICacheMiss) {
+			var closeBuf [2]byte
+			closePayload := dataplanevquic.AppendCloseFrame(closeBuf[:0])
+			closePkt, closeErr := dataplanevquic.BuildShortHeaderPacketSliceTo(nil, state.ClientSCID[:state.ClientSCIDLen], 0, 2, false, closePayload, state.Server1RTT)
+			state.Wipe()
+			state.Client1RTT.Wipe()
+			state.Server1RTT.Wipe()
+			if closeErr != nil {
+				m.unregisterCID(serverSCID)
+				return true
+			}
+			var evictedSCID [dataplanevquic.ConnIDLen]byte
+			var needUnregister bool
+			m.mu.Lock()
+			if !m.closed {
+				_, completedTotal, _ := m.inboundPendingCountsLocked(netip.Addr{})
+				if completedTotal >= m.maxPending {
+					evictedSCID, needUnregister = m.evictOldestCompletedInboundLocked()
+				}
+				m.inboundBySCID[serverSCID] = &vquicInboundPending{
+					state:                  &dataplanevquic.ServerHandshakeState{},
+					remote:                 pendingRemote,
+					clientHelloHash:        pendingCHHash,
+					completedClientFinHash: sha256.Sum256(pkt),
+					expiresAtNano:          m.nowNano() + int64(5*time.Second),
+					completedReply:         closePkt,
+					sessionInstalled:       false,
+				}
+				m.inboundPendingCount.Store(int32(len(m.inboundBySCID)))
+			} else {
+				needUnregister = true
+				evictedSCID = serverSCID
+			}
+			m.mu.Unlock()
+			if needUnregister {
+				m.unregisterCID(evictedSCID)
+			}
+			_ = m.writeUDP(remote, closePkt)
+			return true
+		}
+		if errors.Is(err, ErrPeerDenied) {
+			if m.logger != nil {
+				m.logger.Warn("transport session denied", "transport", "VQUIC", "remote", remote, "direction", "inbound", "error", err)
+			}
+			state.Wipe()
+			state.Client1RTT.Wipe()
+			state.Server1RTT.Wipe()
+			m.unregisterCID(serverSCID)
+			return true
+		}
 		if errors.Is(err, veil.ErrClientAuth) {
 			if m.metrics != nil {
 				m.metrics.IncTransportHandshakeFailures()
@@ -4012,16 +4621,32 @@ func (m *VQUICManager) handleInboundFinished(serverSCID [dataplanevquic.ConnIDLe
 	clientSupportsNAT := state.ClientSupportsNATControl
 	clientSupportsHelper := state.ClientSupportsPeerTestHelper
 	clientSupportsDatagram := state.DatagramNegotiated
+	clientSupportsRICache := state.ClientSupportsRICache
 	state.Wipe()
 
 	peerInfo := verifiedPeer
 	now := bindings.Clock.Now()
-	admitGen, admitted := m.admitInboundPeer(peerInfo, uint64(now.UnixMilli()), net.UDPAddrFromAddrPort(remote))
-	if !admitted {
-		state.Client1RTT.Wipe()
-		state.Server1RTT.Wipe()
-		m.unregisterCID(serverSCID)
-		return true
+	var admitGen uint64
+	if usedTicket {
+		admitGen = ticketRes.claims.AdmissionGen
+		if m.peers == nil || m.peers.AdmitRouterInfo(peerInfo, uint64(now.UnixMilli())) != nil {
+			state.Client1RTT.Wipe()
+			state.Server1RTT.Wipe()
+			m.unregisterCID(serverSCID)
+			return true
+		}
+	} else {
+		var admitted bool
+		admitGen, admitted = m.admitInboundPeer(peerInfo, uint64(now.UnixMilli()), net.UDPAddrFromAddrPort(remote))
+		if !admitted {
+			state.Client1RTT.Wipe()
+			state.Server1RTT.Wipe()
+			m.unregisterCID(serverSCID)
+			return true
+		}
+		if m.serverRICache != nil && len(rawClientRI) > 0 {
+			m.serverRICache.Put(peerInfo.Hash(), sha256.Sum256(rawClientRI), rawClientRI, int64(peerInfo.Published/1000), now)
+		}
 	}
 
 	var natKeepalive time.Duration
@@ -4037,12 +4662,14 @@ func (m *VQUICManager) handleInboundFinished(serverSCID [dataplanevquic.ConnIDLe
 	if pendingCreatedAtNano > 0 {
 		sess.seedHandshakeRTT(time.Duration(m.monoNano(now) - pendingCreatedAtNano))
 	}
-	installed, scheduleTX := m.installSessionDeferredTX(context.Background(), sess, admitGen)
+	installed, scheduleTX, replaced := m.installSessionDeferredTX(context.Background(), sess, admitGen, expectedResetGen)
 	if !installed {
 		sess.close()
 		m.unregisterCID(serverSCID)
 		return true
 	}
+	var evictedSCID [dataplanevquic.ConnIDLen]byte
+	var needUnregister bool
 	m.mu.Lock()
 	if m.closed || m.admissionGen.Load() != admitGen || m.sessionsByPeer[peerInfo.Hash()] != sess {
 		stillInstalled := m.sessionsByPeer[peerInfo.Hash()] == sess
@@ -4056,7 +4683,7 @@ func (m *VQUICManager) handleInboundFinished(serverSCID [dataplanevquic.ConnIDLe
 	}
 	_, completedTotal, _ := m.inboundPendingCountsLocked(netip.Addr{})
 	if completedTotal >= m.maxPending {
-		m.evictOldestCompletedInboundLocked()
+		evictedSCID, needUnregister = m.evictOldestCompletedInboundLocked()
 	}
 	m.inboundBySCID[serverSCID] = &vquicInboundPending{
 		state:                  &dataplanevquic.ServerHandshakeState{},
@@ -4066,21 +4693,97 @@ func (m *VQUICManager) handleInboundFinished(serverSCID [dataplanevquic.ConnIDLe
 		completedClientFinHash: sha256.Sum256(pkt),
 		expiresAtNano:          m.monoNano(now) + int64(5*time.Second),
 		completedReply:         replyPkt,
+		sessionInstalled:       true,
 	}
 	m.inboundPendingCount.Store(int32(len(m.inboundBySCID)))
 	m.mu.Unlock()
+	if needUnregister {
+		m.unregisterCID(evictedSCID)
+	}
 	_ = m.writeUDP(remote, replyPkt)
+	if usedTicket && ticketRes.matchedPrevSrvRI && len(localRI) > 0 {
+		riFrame := dataplanevquic.AppendRouterInfoFrame(nil, localRI)
+		m.enqueuePriorityFrame(sess, riFrame)
+		clear(riFrame)
+	}
+	m.maybeIssueVQUICNewTicket(sess, clientSupportsRICache, peerInfo, rawClientRI, usedTicket, ticketRes, ticketAAD, admitGen, now)
 	if scheduleTX {
 		m.scheduleSessionTX(sess)
 	}
-	m.notifySessionEstablished(peerInfo.Hash(), true)
+	if !replaced {
+		m.notifySessionEstablished(peerInfo.Hash(), true)
+	}
 	if m.logger != nil {
 		m.logger.Info("authenticated vquic session established", "transport", "VQUIC", "peer", routerHashDiagnostic(peerInfo.Hash()), "direction", "inbound", "group", veil.KeyShareGroupName(negotiatedGroup))
 	}
 	return true
 }
 
+func (m *VQUICManager) maybeIssueVQUICNewTicket(
+	sess *vquicSession,
+	clientSupportsRICache bool,
+	peerInfo foundation.NetworkDatabaseRouterInfo,
+	rawClientRI []byte,
+	usedTicket bool,
+	ticketRes veilTicketVerifyResult,
+	aad [veil.RICacheTicketAADSize]byte,
+	admitGen uint64,
+	now time.Time,
+) {
+	if m.ticketIssuer == nil || !clientSupportsRICache {
+		return
+	}
+	signingPub, signingKind, ok := extractRICacheSigningPubKey(peerInfo)
+	if !ok {
+		return
+	}
+	nowUnix := now.Unix()
+	var claims veil.RICacheTicketClaims
+	if !usedTicket {
+		if len(rawClientRI) == 0 {
+			return
+		}
+		claims = veil.RICacheTicketClaims{
+			ClientRouterHash:    peerInfo.Hash(),
+			ClientRISHA256:      sha256.Sum256(rawClientRI),
+			ClientSigningPubKey: signingPub,
+			SigningKeyType:      uint16(signingKind),
+			OrigFullRIAuthUnix:  nowUnix,
+			IssuedAtUnix:        nowUnix,
+			AdmissionGen:        admitGen,
+		}
+	} else {
+		needsRefresh := ticketRes.usedPrevKey || nowUnix-ticketRes.claims.IssuedAtUnix >= int64(veil.RICacheKeyRotateInterval/time.Second)
+		withinChainCap := nowUnix-ticketRes.claims.OrigFullRIAuthUnix < int64(veil.RICacheRefreshMargin/time.Second)
+		if !needsRefresh || !withinChainCap {
+			return
+		}
+		claims = veil.RICacheTicketClaims{
+			ClientRouterHash:    peerInfo.Hash(),
+			ClientRISHA256:      ticketRes.claims.ClientRISHA256,
+			ClientSigningPubKey: signingPub,
+			SigningKeyType:      uint16(signingKind),
+			OrigFullRIAuthUnix:  ticketRes.claims.OrigFullRIAuthUnix,
+			IssuedAtUnix:        nowUnix,
+			AdmissionGen:        admitGen,
+		}
+	}
+	ticket, err := m.ticketIssuer.Issue(claims, aad, now)
+	claims.Wipe()
+	if err != nil {
+		return
+	}
+	frame := dataplanevquic.AppendNewRICacheTicketFrame(nil, ticket[:])
+	clear(ticket[:])
+	m.enqueuePriorityFrame(sess, frame)
+	clear(frame)
+}
+
 func (m *VQUICManager) handleShortHeader(pkt []byte, remote netip.AddrPort, parsed *dataplanevquic.ParsedFrames, dispatch chan<- vquicDispatchItem) {
+	m.handleShortHeaderGen(pkt, remote, 0, parsed, dispatch)
+}
+
+func (m *VQUICManager) handleShortHeaderGen(pkt []byte, remote netip.AddrPort, socketGen uint64, parsed *dataplanevquic.ParsedFrames, dispatch chan<- vquicDispatchItem) {
 	if len(pkt) < 1+4+dataplanevquic.HeaderSampleBytes {
 		if !m.outboundOnly {
 			m.forwardExistingFallback(remote, pkt)
@@ -4103,7 +4806,7 @@ func (m *VQUICManager) handleShortHeader(pkt []byte, remote netip.AddrPort, pars
 		}
 		if sess == nil && noPending && remote.IsValid() {
 			normRemote := netip.AddrPortFrom(remote.Addr().Unmap(), remote.Port())
-			sess = snap.byRemote[normRemote]
+			sess = snap.byRemote[vquicZeroCIDKey{remote: normRemote, socketGen: socketGen}]
 		}
 	}
 	if sess == nil && (!noPending || snap == nil) {
@@ -4121,9 +4824,10 @@ func (m *VQUICManager) handleShortHeader(pkt []byte, remote netip.AddrPort, pars
 		}
 		if sess == nil && outbound == nil && pendingProbe == nil && remote.IsValid() {
 			normRemote := netip.AddrPortFrom(remote.Addr().Unmap(), remote.Port())
-			sess = m.sessionsByRemote[normRemote]
+			key := vquicZeroCIDKey{remote: normRemote, socketGen: socketGen}
+			sess = m.sessionsByRemote[key]
 			if sess == nil {
-				outbound = m.outboundByRemote[normRemote]
+				outbound = m.outboundByRemote[key]
 			}
 		}
 		m.mu.RUnlock()
@@ -4149,7 +4853,7 @@ func (m *VQUICManager) handleShortHeader(pkt []byte, remote netip.AddrPort, pars
 			outbound.mu.Unlock()
 			// Tracker was detached atomically as the outbound session installed;
 			// re-resolve the newly installed session so this packet is never dropped.
-			sess = m.lookupShortHeaderSession(pkt, remote)
+			sess = m.lookupShortHeaderSessionGen(pkt, remote, socketGen)
 			if sess == nil {
 				return
 			}
@@ -4164,6 +4868,10 @@ func (m *VQUICManager) handleShortHeader(pkt []byte, remote netip.AddrPort, pars
 }
 
 func (m *VQUICManager) lookupShortHeaderSession(pkt []byte, remote netip.AddrPort) *vquicSession {
+	return m.lookupShortHeaderSessionGen(pkt, remote, 0)
+}
+
+func (m *VQUICManager) lookupShortHeaderSessionGen(pkt []byte, remote netip.AddrPort, socketGen uint64) *vquicSession {
 	if snap := m.sessionMaps.Load(); snap != nil {
 		if len(pkt) >= 1+dataplanevquic.ConnIDLen+4+dataplanevquic.HeaderSampleBytes {
 			var dcid [dataplanevquic.ConnIDLen]byte
@@ -4173,7 +4881,8 @@ func (m *VQUICManager) lookupShortHeaderSession(pkt []byte, remote netip.AddrPor
 			}
 		}
 		if remote.IsValid() {
-			return snap.byRemote[netip.AddrPortFrom(remote.Addr().Unmap(), remote.Port())]
+			normRemote := netip.AddrPortFrom(remote.Addr().Unmap(), remote.Port())
+			return snap.byRemote[vquicZeroCIDKey{remote: normRemote, socketGen: socketGen}]
 		}
 		return nil
 	}
@@ -4187,7 +4896,8 @@ func (m *VQUICManager) lookupShortHeaderSession(pkt []byte, remote netip.AddrPor
 		}
 	}
 	if remote.IsValid() {
-		return m.sessionsByRemote[netip.AddrPortFrom(remote.Addr().Unmap(), remote.Port())]
+		normRemote := netip.AddrPortFrom(remote.Addr().Unmap(), remote.Port())
+		return m.sessionsByRemote[vquicZeroCIDKey{remote: normRemote, socketGen: socketGen}]
 	}
 	return nil
 }
@@ -4314,16 +5024,30 @@ func (m *VQUICManager) processShortHeaderPacketForSession(sess *vquicSession, pk
 		sess.keyPhaseFirstPN = pn
 	}
 	sess.lastActivityNano = nowNano
+	sess.totalBytes += uint64(wireLen)
 	sess.unreliableUnackedPTOs = 0
 	sess.livenessProbeActive = false
 
-	if parseErr := dataplanevquic.ParseFramesInto(plain, parsed, false); parseErr != nil || len(parsed.ClientAuthSig) > 0 {
+	parseErr := dataplanevquic.ParseFramesInto(plain, parsed, false)
+	disallowedHSFrame := len(parsed.ClientAuthSig) > 0 || parsed.HasRouterInfoTicket || parsed.HasRouterInfoAck
+	badTicketFrame := parsed.HasNewRICacheTicket && (sess.inbound || len(parsed.NewRICacheTicket) != veil.RICacheTicketSize)
+	if parseErr != nil || disallowedHSFrame || badTicketFrame {
 		clear(plain)
 		sess.recomputeNextWorkNanoLocked(m.idleTimeout, sess.effectiveKeepaliveLocked(m.keepalive))
 		sess.mu.Unlock()
 		return
 	}
 	plainLen := len(plain)
+	hasAppData := len(parsed.I2NPOrder) > 0 || (sess.datagramCapable && len(parsed.Datagrams) > 0)
+	if hasAppData {
+		sess.lastAppActivityNano = nowNano
+	}
+	var newTicket [veil.RICacheTicketSize]byte
+	hasNewTicket := false
+	if parsed.HasNewRICacheTicket && !sess.inbound && len(parsed.NewRICacheTicket) == veil.RICacheTicketSize {
+		copy(newTicket[:], parsed.NewRICacheTicket)
+		hasNewTicket = true
+	}
 
 	// RFC 9000 Section 8.2 / 9.3 path validation before updating sess.remote.
 	toSend = m.handlePathMigrationLocked(sess, normRemote, remoteAllowed, isNewLargest, wireLen, parsed, nowNano, toSend)
@@ -4380,7 +5104,7 @@ func (m *VQUICManager) processShortHeaderPacketForSession(sess *vquicSession, pk
 	}
 
 	// 3. Delayed & piggybacked ACK logic (no 1:1 synchronous ACK storm!).
-	ackEliciting := parsed.HasPing || parsed.HasObservedAddr || hasPeerTest || len(parsed.I2NPOrder) > 0 || (sess.datagramCapable && len(parsed.Datagrams) > 0) || len(parsed.RouterInfos) > 0
+	ackEliciting := parsed.HasPing || parsed.HasObservedAddr || hasPeerTest || hasNewTicket || len(parsed.I2NPOrder) > 0 || (sess.datagramCapable && len(parsed.Datagrams) > 0) || len(parsed.RouterInfos) > 0
 	if ackEliciting && !parsed.HasClose {
 		if !sess.ackPending {
 			sess.ackPending = true
@@ -4401,9 +5125,9 @@ func (m *VQUICManager) processShortHeaderPacketForSession(sess *vquicSession, pk
 		scheduleTX = true
 	}
 
-	// 5. Emit standalone ACK immediately on threshold, OOO/gap, Ping, RouterInfo, or PeerTest
+	// 5. Emit standalone ACK immediately on threshold, OOO/gap, Ping, RouterInfo, NewRICacheTicket, or PeerTest
 	// whenever no immediate TX flush is ready to piggyback it.
-	immediateACK := sess.ackPending && !parsed.HasClose && !canFlushTX && (sess.unackedRecvCount >= vquicDelayedACKThreshold || outOfOrder || parsed.HasPing || hasPeerTest || len(parsed.RouterInfos) > 0)
+	immediateACK := sess.ackPending && !parsed.HasClose && !canFlushTX && (sess.unackedRecvCount >= vquicDelayedACKThreshold || outOfOrder || parsed.HasPing || hasPeerTest || hasNewTicket || len(parsed.RouterInfos) > 0)
 	if immediateACK && len(sess.ackRanges) > 0 {
 		ackDelayUs := uint64(max((nowNano-sess.largestRecvAtNano)/1000, 0))
 		ackPayload := dataplanevquic.AppendACKRanges(sess.txPlainBuf[:0], ackDelayUs, sess.ackRanges)
@@ -4416,6 +5140,10 @@ func (m *VQUICManager) processShortHeaderPacketForSession(sess *vquicSession, pk
 
 	closedByPeer := parsed.HasClose
 	peer := sess.peer
+	sentRISHA := sess.sentClientRISHA256
+	sentIDDigest := sess.sentClientRIIdentityDigest
+	sentPubUnix := sess.sentClientRIPublishedUnix
+	srvStaticPub := sess.serverStaticPub
 	sess.recomputeNextWorkNanoLocked(m.idleTimeout, sess.effectiveKeepaliveLocked(m.keepalive))
 	sess.mu.Unlock()
 
@@ -4425,6 +5153,16 @@ func (m *VQUICManager) processShortHeaderPacketForSession(sess *vquicSession, pk
 	}
 	if m.metrics != nil {
 		m.metrics.AddTransportReceivedBytes(uint64(plainLen))
+	}
+	if hasNewTicket && m.clientTicketCache != nil && sentRISHA != ([32]byte{}) {
+		m.clientTicketCache.Put(peer, veil.ClientRICacheEntry{
+			Ticket:                 newTicket,
+			ClientRISHA256:         sentRISHA,
+			ClientRIIdentityDigest: sentIDDigest,
+			ClientRIPublishedUnix:  sentPubUnix,
+			ServerStaticPublic:     srvStaticPub,
+		}, m.now())
+		clear(newTicket[:])
 	}
 	for _, item := range toDispatch {
 		select {
@@ -4813,8 +5551,10 @@ func (m *VQUICManager) sweepExpiredInbound(nowNano int64) {
 			continue
 		}
 		pending.state.Wipe()
-		if len(pending.completedReply) == 0 {
-			wipePendingHandshakeKeys(pending.state)
+		if len(pending.completedReply) == 0 || !pending.sessionInstalled {
+			if len(pending.completedReply) == 0 {
+				wipePendingHandshakeKeys(pending.state)
+			}
 			expiredCIDs = append(expiredCIDs, scid)
 		}
 		delete(m.inboundBySCID, scid)
@@ -4843,12 +5583,15 @@ func (m *VQUICManager) tickMaintenance(heavySweep bool, sessions []*vquicSession
 	if next := m.nextProbeWorkNano.Load(); next != 0 && nowNano >= next {
 		m.processPendingProbeWork(nowNano)
 	}
-	if m.activeSessions.Load() == 0 {
+	if m.activeSessions.Load() == 0 && m.drainingCount.Load() == 0 {
 		return sessions[:0]
 	}
 	sessions = sessions[:0]
 	m.mu.RLock()
 	for _, sess := range m.sessionsByPeer {
+		sessions = append(sessions, sess)
+	}
+	for _, sess := range m.drainingByPeer {
 		sessions = append(sessions, sess)
 	}
 	m.mu.RUnlock()
@@ -5024,10 +5767,40 @@ func (m *VQUICManager) maintainSession(sess *vquicSession, nowNano int64) {
 		sess.mu.Unlock()
 		return
 	}
-	if m.idleTimeout > 0 && sess.lastActivityNano > 0 && nowNano-sess.lastActivityNano >= int64(m.idleTimeout) {
-		sess.mu.Unlock()
-		m.removeSession(sess)
-		return
+	if sess.draining {
+		drainDone := (sess.drainDeadlineNano > 0 && nowNano >= sess.drainDeadlineNano) ||
+			(sess.inFlightActive == 0 && !sess.hasPendingTXLocked() && sess.minDrainNano > 0 && nowNano >= sess.minDrainNano)
+		if drainDone {
+			sess.mu.Unlock()
+			m.sendCloseFrame(sess)
+			m.removeSession(sess)
+			return
+		}
+	} else {
+		if m.idleTimeout > 0 && sess.lastActivityNano > 0 && nowNano-sess.lastActivityNano >= int64(m.idleTimeout) {
+			sess.mu.Unlock()
+			m.removeSession(sess)
+			return
+		}
+		if sess.thresholds.idleRotateAfter > 0 &&
+			nowNano-sess.createdAtNano >= int64(sess.thresholds.minIdleAge) &&
+			nowNano-sess.lastAppActivityNano >= int64(sess.thresholds.idleRotateAfter) {
+			peer := sess.peer
+			sess.mu.Unlock()
+			m.sendCloseFrame(sess)
+			m.removeSession(sess)
+			if m.sniPicker != nil {
+				m.sniPicker.ExpireAffinity(peer, veil.TransportVQUIC)
+			}
+			return
+		}
+	}
+	startRotate := false
+	if !sess.draining && !sess.inbound && sess.socketGen != 0 && sess.thresholds.activeMaxAge > 0 && nowNano >= sess.nextRotateRetryNano {
+		if nowNano-sess.createdAtNano >= int64(sess.thresholds.activeMaxAge) ||
+			(sess.thresholds.activeMaxBytes > 0 && sess.totalBytes >= sess.thresholds.activeMaxBytes) {
+			startRotate = true
+		}
 	}
 	if len(sess.reassembly) > 0 {
 		sweepSessionReassemblyLocked(sess, nowNano)
@@ -5087,6 +5860,9 @@ func (m *VQUICManager) maintainSession(sess *vquicSession, nowNano int64) {
 	if earlyWakeRemote.IsValid() {
 		m.enqueueEarlyInboundWake(sess, earlyWakeRemote)
 	}
+	if startRotate {
+		m.startRotationDial(sess.peer, sess)
+	}
 }
 
 // +checklocksexclude:m.mu
@@ -5096,11 +5872,13 @@ func (m *VQUICManager) removeSession(sess *vquicSession) {
 	if m.sessionsByPeer[sess.peer] == sess {
 		delete(m.sessionsByPeer, sess.peer)
 		if sess.zeroLocalCID {
-			if m.sessionsByRemote[sess.zeroCIDRemote] == sess {
-				delete(m.sessionsByRemote, sess.zeroCIDRemote)
+			if m.sessionsByRemote[sess.zeroCIDKey()] == sess {
+				delete(m.sessionsByRemote, sess.zeroCIDKey())
 			}
 		} else {
-			delete(m.sessionsByCID, sess.localCID)
+			if m.sessionsByCID[sess.localCID] == sess {
+				delete(m.sessionsByCID, sess.localCID)
+			}
 		}
 		m.publishSessionMapsLocked()
 		m.activeSessions.Store(int32(len(m.sessionsByPeer)))
@@ -5108,6 +5886,20 @@ func (m *VQUICManager) removeSession(sess *vquicSession) {
 			m.metrics.SetTransportVQUICSessions(uint64(len(m.sessionsByPeer)))
 			m.metrics.IncTransportDisconnections()
 		}
+		removed = true
+	} else if m.drainingByPeer[sess.peer] == sess {
+		delete(m.drainingByPeer, sess.peer)
+		if sess.zeroLocalCID {
+			if m.sessionsByRemote[sess.zeroCIDKey()] == sess {
+				delete(m.sessionsByRemote, sess.zeroCIDKey())
+			}
+		} else {
+			if m.sessionsByCID[sess.localCID] == sess {
+				delete(m.sessionsByCID, sess.localCID)
+			}
+		}
+		m.publishSessionMapsLocked()
+		m.drainingCount.Store(int32(len(m.drainingByPeer)))
 		removed = true
 	}
 	m.mu.Unlock()
@@ -5121,8 +5913,14 @@ func (m *VQUICManager) releaseSessionRoute(sess *vquicSession) {
 	if sess == nil {
 		return
 	}
+	if sess.socketGen != 0 {
+		if genSock, ok := m.currentConn().(connectedUDPGenSocket); ok {
+			genSock.RetirePeerGen(sess.zeroCIDRemote, sess.socketGen)
+		}
+		return
+	}
 	if sess.zeroLocalCID {
-		m.releaseZeroCIDIfUnused(sess.zeroCIDRemote)
+		m.releaseZeroCIDIfUnusedGen(sess.zeroCIDKey())
 		return
 	}
 	m.unregisterCID(sess.localCID)
@@ -5150,8 +5948,7 @@ func (m *VQUICManager) inboundPendingCountsLocked(addr netip.Addr) (activeTotal,
 }
 
 // +checklocks:m.mu
-func (m *VQUICManager) evictOldestCompletedInboundLocked() {
-	var oldestSCID [dataplanevquic.ConnIDLen]byte
+func (m *VQUICManager) evictOldestCompletedInboundLocked() (evictedSCID [dataplanevquic.ConnIDLen]byte, needUnregister bool) {
 	var oldestExpires int64
 	found := false
 	for scid, pending := range m.inboundBySCID {
@@ -5159,14 +5956,16 @@ func (m *VQUICManager) evictOldestCompletedInboundLocked() {
 			continue
 		}
 		if !found || pending.expiresAtNano < oldestExpires {
-			oldestSCID = scid
+			evictedSCID = scid
 			oldestExpires = pending.expiresAtNano
+			needUnregister = !pending.sessionInstalled
 			found = true
 		}
 	}
 	if found {
-		delete(m.inboundBySCID, oldestSCID)
+		delete(m.inboundBySCID, evictedSCID)
 	}
+	return evictedSCID, found && needUnregister
 }
 
 // +checklocks:sess.mu
@@ -5306,20 +6105,25 @@ func (m *VQUICManager) handlePathMigrationLocked(
 
 // +checklocksexclude:m.mu
 func (m *VQUICManager) reserveZeroCIDRemote(remote netip.AddrPort) bool {
+	return m.reserveZeroCIDRemoteGen(vquicZeroCIDKey{remote: remote})
+}
+
+// +checklocksexclude:m.mu
+func (m *VQUICManager) reserveZeroCIDRemoteGen(key vquicZeroCIDKey) bool {
 	m.mu.Lock()
-	if m.closed || m.outboundByRemote[remote] != nil || m.sessionsByRemote[remote] != nil {
+	if m.closed || m.outboundByRemote[key] != nil || m.sessionsByRemote[key] != nil {
 		m.mu.Unlock()
 		return false
 	}
-	if _, exists := m.zeroCIDReserved[remote]; exists {
+	if _, exists := m.zeroCIDReserved[key]; exists {
 		m.mu.Unlock()
 		return false
 	}
-	m.zeroCIDReserved[remote] = struct{}{}
+	m.zeroCIDReserved[key] = struct{}{}
 	m.mu.Unlock()
-	if !m.claimZeroCIDRemote(remote) {
+	if key.socketGen == 0 && !m.claimZeroCIDRemote(key.remote) {
 		m.mu.Lock()
-		delete(m.zeroCIDReserved, remote)
+		delete(m.zeroCIDReserved, key)
 		m.mu.Unlock()
 		return false
 	}
@@ -5328,36 +6132,49 @@ func (m *VQUICManager) reserveZeroCIDRemote(remote netip.AddrPort) bool {
 
 // +checklocksexclude:m.mu
 func (m *VQUICManager) releaseZeroCIDReservation(remote netip.AddrPort) {
+	m.releaseZeroCIDReservationGen(vquicZeroCIDKey{remote: remote})
+}
+
+// +checklocksexclude:m.mu
+func (m *VQUICManager) releaseZeroCIDReservationGen(key vquicZeroCIDKey) {
 	m.mu.Lock()
-	unused := m.outboundByRemote[remote] == nil && m.sessionsByRemote[remote] == nil
-	if !unused {
-		delete(m.zeroCIDReserved, remote)
+	unused := m.outboundByRemote[key] == nil && m.sessionsByRemote[key] == nil
+	if !unused || key.socketGen != 0 {
+		delete(m.zeroCIDReserved, key)
 		m.mu.Unlock()
 		return
 	}
 	// Keep remote reserved across releaseZeroCIDRemote so a concurrent dial
 	// cannot claim the same SharedPortMux entry and have this release delete it.
-	m.zeroCIDReserved[remote] = struct{}{}
+	m.zeroCIDReserved[key] = struct{}{}
 	m.mu.Unlock()
-	m.releaseZeroCIDRemote(remote)
+	m.releaseZeroCIDRemote(key.remote)
 	m.mu.Lock()
-	delete(m.zeroCIDReserved, remote)
+	delete(m.zeroCIDReserved, key)
 	m.mu.Unlock()
 }
 
 // +checklocksexclude:m.mu
 func (m *VQUICManager) releaseZeroCIDIfUnused(remote netip.AddrPort) {
+	m.releaseZeroCIDIfUnusedGen(vquicZeroCIDKey{remote: remote})
+}
+
+// +checklocksexclude:m.mu
+func (m *VQUICManager) releaseZeroCIDIfUnusedGen(key vquicZeroCIDKey) {
+	if key.socketGen != 0 {
+		return
+	}
 	m.mu.Lock()
-	_, reserved := m.zeroCIDReserved[remote]
-	if reserved || m.outboundByRemote[remote] != nil || m.sessionsByRemote[remote] != nil {
+	_, reserved := m.zeroCIDReserved[key]
+	if reserved || m.outboundByRemote[key] != nil || m.sessionsByRemote[key] != nil {
 		m.mu.Unlock()
 		return
 	}
-	m.zeroCIDReserved[remote] = struct{}{}
+	m.zeroCIDReserved[key] = struct{}{}
 	m.mu.Unlock()
-	m.releaseZeroCIDRemote(remote)
+	m.releaseZeroCIDRemote(key.remote)
 	m.mu.Lock()
-	delete(m.zeroCIDReserved, remote)
+	delete(m.zeroCIDReserved, key)
 	m.mu.Unlock()
 }
 
@@ -5452,6 +6269,10 @@ func (m *VQUICManager) resolveFallbackTarget(sni string) string {
 }
 
 func (m *VQUICManager) writeUDP(remote netip.AddrPort, data []byte) error {
+	return m.writeUDPGen(remote, 0, data)
+}
+
+func (m *VQUICManager) writeUDPGen(remote netip.AddrPort, socketGen uint64, data []byte) error {
 	var conn UDPSocket
 	if rt := m.runtimeState.Load(); rt != nil {
 		conn = rt.conn
@@ -5462,6 +6283,12 @@ func (m *VQUICManager) writeUDP(remote netip.AddrPort, data []byte) error {
 	}
 	if conn == nil {
 		return ErrVQUICSession
+	}
+	if socketGen != 0 {
+		if genSock, ok := conn.(connectedUDPGenSocket); ok {
+			_, err := genSock.WriteToUDPAddrPortGen(data, remote, socketGen)
+			return err
+		}
 	}
 	_, err := conn.WriteToUDPAddrPort(data, remote)
 	return err
@@ -5595,10 +6422,20 @@ func (m *VQUICManager) recordError(err error) {
 func (m *VQUICManager) releaseSensitive() {
 	m.releaseOnce.Do(func() {
 		clear(m.staticPrivate[:])
+		clear(m.staticPublic[:])
 		clear(m.shortID[:])
 		clear(m.authDomain[:])
 		if m.replay != nil {
 			m.replay.Wipe()
+		}
+		if m.ticketIssuer != nil {
+			m.ticketIssuer.Wipe()
+		}
+		if m.serverRICache != nil {
+			m.serverRICache.Clear()
+		}
+		if m.clientTicketCache != nil {
+			m.clientTicketCache.Clear()
 		}
 	})
 }

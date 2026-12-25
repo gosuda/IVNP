@@ -134,7 +134,7 @@ func TestVQUICObservedAddrHandshakeNegotiationAndCompat(t *testing.T) {
 		defer serverHS.Client1RTT.Wipe()
 		defer serverHS.Server1RTT.Wipe()
 
-		replyPkt, _, err := serverHS.ProcessClientFinishedWithRemote(clientFin, passRemote, serverEmitsHelper, verifyAuth)
+		replyPkt, _, err := serverHS.ProcessClientFinishedWithRemote(clientFin, passRemote, serverEmitsHelper, verifyAuth, nil)
 		if err != nil {
 			t.Fatalf("ProcessClientFinishedWithRemote: %v", err)
 		}

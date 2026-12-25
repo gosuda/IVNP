@@ -26,11 +26,14 @@ const (
 )
 
 const (
-	FrameI2NP       uint8 = 0x01
-	FrameRouterInfo uint8 = 0x02
-	FrameKeepalive  uint8 = 0x03
-	FrameClose      uint8 = 0x04
-	FrameClientAuth uint8 = 0x05
+	FrameI2NP             uint8 = 0x01
+	FrameRouterInfo       uint8 = 0x02
+	FrameKeepalive        uint8 = 0x03
+	FrameClose            uint8 = 0x04
+	FrameClientAuth       uint8 = 0x05
+	FrameRouterInfoTicket uint8 = 0x06
+	FrameRouterInfoAck    uint8 = 0x07
+	FrameNewRICacheTicket uint8 = 0x08
 )
 
 var (

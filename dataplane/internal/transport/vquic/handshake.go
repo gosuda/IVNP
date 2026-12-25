@@ -36,13 +36,26 @@ const (
 	vquicHandshakeMaxPad          = 320
 )
 
+// ClientTicketVerifier authenticates a server-issued RICacheTicket and verifies
+// client Proof-of-Possession before checking freshness, admission generation,
+// or server RI cache membership. Returning sendAck=true tells the transport to
+// reply with FrameRouterInfoAck instead of full FrameRouterInfo.
+type ClientTicketVerifier func(
+	expectedServerRIHash [32]byte,
+	ticketBytes, clientSig []byte,
+	buildPreimage func(clientRISHA256 [32]byte) ([veil.ClientAuthPreimageSize]byte, error),
+) (sendAck bool, err error)
+
 // ClientConfig configures the initiator side of a VQUIC QUIC v1 handshake.
 type ClientConfig struct {
-	ServerStaticPublic []byte
-	SNI                string
-	LocalRouterInfo    []byte
-	SignClientAuth     veil.ClientAuthSigner
-	Clock              func() time.Time
+	ServerStaticPublic   []byte
+	SNI                  string
+	LocalRouterInfo      []byte
+	RICacheTicket        []byte
+	TicketClientRISHA256 [32]byte
+	ExpectedServerRIHash [32]byte
+	SignClientAuth       veil.ClientAuthSigner
+	Clock                func() time.Time
 	// KeyShareMLKEM768 optionally overrides the 1184-byte ML-KEM-768 encapsulation key.
 	KeyShareMLKEM768 []byte
 	ServerRouterHash [32]byte
@@ -72,6 +85,9 @@ type ClientConfig struct {
 	// client's 1-RTT RouterInfo/ClientAuth handshake packet when within the
 	// 1229-byte IPv6-safe UDP ceiling.
 	PadSmallPackets bool
+	// SupportRICache sets veil.AuthFlagRouterInfoCache advertising support for
+	// post-install FrameNewRICacheTicket frames.
+	SupportRICache bool
 }
 
 // ServerConfig configures the responder side of a VQUIC QUIC v1 handshake.
@@ -110,6 +126,7 @@ type ClientHandshakeState struct {
 	serverInit            *PacketCipher
 	signClientAuth        veil.ClientAuthSigner
 	localRouterInfo       []byte
+	riCacheTicket         []byte
 	clientHello           []byte
 	candidateInitials     []vquicCandidateInitial
 	candidateHandshakes   [][]byte
@@ -118,12 +135,15 @@ type ClientHandshakeState struct {
 	authKey               [32]byte
 	serverStaticPub       [32]byte
 	serverRouterHash      [32]byte
+	ticketClientRISHA256  [32]byte
+	expectedServerRIHash  [32]byte
 	negotiatedGroup       uint16
 	negotiatedCipherSuite uint16
 	networkID             uint8
 	scidLen               uint8
 	offerHybridPQ         bool
 	padSmallPackets       bool
+	usedTicket            bool
 	completed             bool
 }
 
@@ -190,6 +210,7 @@ type ServerHandshakeState struct {
 	ClientSupportsNATControl     bool
 	ClientSupportsPeerTestHelper bool
 	ClientSupportsDatagram       bool
+	ClientSupportsRICache        bool
 	DatagramNegotiated           bool
 	padSmallPackets              bool
 }
@@ -211,6 +232,10 @@ func (c *ClientHandshakeState) Wipe() {
 	c.signClientAuth = nil
 	clear(c.localRouterInfo)
 	c.localRouterInfo = nil
+	clear(c.riCacheTicket)
+	c.riCacheTicket = nil
+	clear(c.ticketClientRISHA256[:])
+	clear(c.expectedServerRIHash[:])
 	clear(c.clientHello)
 	c.clientHello = nil
 	for i := range c.candidateInitials {
@@ -349,9 +374,17 @@ func appendTPBytes(dst []byte, id uint64, val []byte) []byte {
 // 0-byte SCID by default) hiding the 32-byte REALITY-inspired auth token in
 // ClientHello.random while keeping legacy_session_id empty per RFC 9001 Section 8.4.
 func BuildClientInitial(cfg ClientConfig) (*ClientHandshakeState, [][]byte, error) {
-	if len(cfg.ServerStaticPublic) != 32 ||
-		len(cfg.LocalRouterInfo) == 0 || len(cfg.LocalRouterInfo) > maxHandshakeRouterInfoBytes ||
-		cfg.SignClientAuth == nil || cfg.ServerRouterHash == ([32]byte{}) {
+	if len(cfg.ServerStaticPublic) != 32 || cfg.SignClientAuth == nil || cfg.ServerRouterHash == ([32]byte{}) {
+		return nil, nil, ErrHandshake
+	}
+	usedTicket := len(cfg.RICacheTicket) > 0
+	if usedTicket {
+		if len(cfg.RICacheTicket) != veil.RICacheTicketSize ||
+			cfg.TicketClientRISHA256 == ([32]byte{}) ||
+			cfg.ExpectedServerRIHash == ([32]byte{}) {
+			return nil, nil, ErrHandshake
+		}
+	} else if len(cfg.LocalRouterInfo) == 0 || len(cfg.LocalRouterInfo) > maxHandshakeRouterInfoBytes {
 		return nil, nil, ErrHandshake
 	}
 	serverStatic, err := ecdh.X25519().NewPublicKey(cfg.ServerStaticPublic)
@@ -405,6 +438,9 @@ func BuildClientInitial(cfg ClientConfig) (*ClientHandshakeState, [][]byte, erro
 	}
 	if cfg.RequestDatagram {
 		authFlags |= veil.AuthFlagVQUICDatagram
+	}
+	if cfg.SupportRICache {
+		authFlags |= veil.AuthFlagRouterInfoCache
 	}
 
 	claims := veil.AuthClaims{
@@ -464,22 +500,30 @@ func BuildClientInitial(cfg ClientConfig) (*ClientHandshakeState, [][]byte, erro
 
 	var serverStaticPub [32]byte
 	copy(serverStaticPub[:], cfg.ServerStaticPublic)
+	var riTicketCopy []byte
+	if usedTicket {
+		riTicketCopy = append([]byte(nil), cfg.RICacheTicket...)
+	}
 	state := &ClientHandshakeState{
-		dcid:             dcid,
-		scid:             scid,
-		scidLen:          scidLen,
-		eph:              clientEph,
-		mlkemDK:          mlkemDK,
-		offerHybridPQ:    offerHybridPQ,
-		padSmallPackets:  cfg.PadSmallPackets,
-		authKey:          authKey,
-		signClientAuth:   cfg.SignClientAuth,
-		serverStaticPub:  serverStaticPub,
-		serverRouterHash: cfg.ServerRouterHash,
-		networkID:        cfg.NetworkID,
-		localRouterInfo:  append([]byte(nil), cfg.LocalRouterInfo...),
-		clientHello:      chMsg,
-		serverInit:       serverInit,
+		dcid:                 dcid,
+		scid:                 scid,
+		scidLen:              scidLen,
+		eph:                  clientEph,
+		mlkemDK:              mlkemDK,
+		offerHybridPQ:        offerHybridPQ,
+		padSmallPackets:      cfg.PadSmallPackets,
+		usedTicket:           usedTicket,
+		authKey:              authKey,
+		signClientAuth:       cfg.SignClientAuth,
+		serverStaticPub:      serverStaticPub,
+		serverRouterHash:     cfg.ServerRouterHash,
+		ticketClientRISHA256: cfg.TicketClientRISHA256,
+		expectedServerRIHash: cfg.ExpectedServerRIHash,
+		networkID:            cfg.NetworkID,
+		localRouterInfo:      append([]byte(nil), cfg.LocalRouterInfo...),
+		riCacheTicket:        riTicketCopy,
+		clientHello:          chMsg,
+		serverInit:           serverInit,
 	}
 	return state, datagrams, nil
 }
@@ -883,6 +927,7 @@ func buildServerFlight(
 		ClientSupportsNATControl:     claims.Flags&veil.AuthFlagVQUICNAT != 0,
 		ClientSupportsPeerTestHelper: claims.Flags&veil.AuthFlagVQUICNAT != 0 && claims.Flags&veil.AuthFlagVQUICPeerTestHelper != 0,
 		ClientSupportsDatagram:       networkID != 2 && claims.Flags&veil.AuthFlagVQUICDatagram != 0,
+		ClientSupportsRICache:        claims.Flags&veil.AuthFlagRouterInfoCache != 0,
 	}
 	return state, flight, parsedCH.SNI, nil
 }
@@ -1206,11 +1251,15 @@ func (c *ClientHandshakeState) tryCompletePair(cand vquicCandidateInitial, hsDat
 	if c.signClientAuth == nil {
 		return false, nil, nil, nil, veil.ErrClientAuth
 	}
+	clientRISHA256 := c.ticketClientRISHA256
+	if !c.usedTicket {
+		clientRISHA256 = sha256.Sum256(c.localRouterInfo)
+	}
 	authParams := veil.ClientAuthParams{
 		ExporterMaster:         exporterMaster,
 		ServerStaticPublic:     c.serverStaticPub,
 		ServerRouterHash:       c.serverRouterHash,
-		ClientRouterInfoSHA256: sha256.Sum256(c.localRouterInfo),
+		ClientRouterInfoSHA256: clientRISHA256,
 		Transport:              veil.TransportVQUIC,
 		NetworkID:              c.networkID,
 	}
@@ -1251,11 +1300,20 @@ func (c *ClientHandshakeState) tryCompletePair(cand vquicCandidateInitial, hsDat
 		server1RTT.Wipe()
 		return false, nil, nil, nil, err
 	}
-	riAuthCap := 3 + len(c.localRouterInfo) + 3 + len(clientSig)
-	if c.padSmallPackets {
-		riAuthCap += vquicHandshakeMaxPad
+	var riAuthPayload []byte
+	if c.usedTicket {
+		riAuthCap := 3 + veil.RICacheFramePayloadSize + 3 + len(clientSig)
+		if c.padSmallPackets {
+			riAuthCap += vquicHandshakeMaxPad
+		}
+		riAuthPayload = AppendRouterInfoTicketFrame(make([]byte, 0, riAuthCap), c.expectedServerRIHash, c.riCacheTicket)
+	} else {
+		riAuthCap := 3 + len(c.localRouterInfo) + 3 + len(clientSig)
+		if c.padSmallPackets {
+			riAuthCap += vquicHandshakeMaxPad
+		}
+		riAuthPayload = AppendRouterInfoFrame(make([]byte, 0, riAuthCap), c.localRouterInfo)
 	}
-	riAuthPayload := AppendRouterInfoFrame(make([]byte, 0, riAuthCap), c.localRouterInfo)
 	riAuthPayload = AppendClientAuthFrame(riAuthPayload, clientSig)
 	defer func() { clear(riAuthPayload) }()
 	if c.padSmallPackets {
@@ -1292,6 +1350,10 @@ func (c *ClientHandshakeState) tryCompletePair(cand vquicCandidateInitial, hsDat
 	clear(c.serverRouterHash[:])
 	clear(c.localRouterInfo)
 	c.localRouterInfo = nil
+	clear(c.riCacheTicket)
+	c.riCacheTicket = nil
+	clear(c.ticketClientRISHA256[:])
+	clear(c.expectedServerRIHash[:])
 	c.eph = nil
 	c.mlkemDK = nil
 	c.signClientAuth = nil
@@ -1316,16 +1378,23 @@ func (c *ClientHandshakeState) tryCompletePair(cand vquicCandidateInitial, hsDat
 // 1-RTT(RouterInfo + ClientAuth) datagram and produces the server's
 // 1-RTT(RouterInfo + ACK) response packet.
 func (s *ServerHandshakeState) ProcessClientFinished(datagram []byte, verifyClientAuth veil.ClientAuthVerifier) (server1RTTReply, clientRouterInfo []byte, err error) {
-	return s.ProcessClientFinishedWithRemote(datagram, netip.AddrPort{}, false, verifyClientAuth)
+	return s.ProcessClientFinishedWithRemote(datagram, netip.AddrPort{}, false, verifyClientAuth, nil)
 }
 
 // ProcessClientFinishedWithRemote verifies the client's Handshake(Finished) +
-// 1-RTT(RouterInfo + ClientAuth) datagram and produces the server's 1-RTT reply.
-// Failures prior to ClientFinished HMAC verification return ErrHandshake so the
-// caller can preserve pending state against off-path spoofed packets; all
-// post-ClientFinished framing, bounds, or Proof-of-Possession failures wipe
-// exporterMaster and return veil.ErrClientAuth so the caller destroys pending.
-func (s *ServerHandshakeState) ProcessClientFinishedWithRemote(datagram []byte, observedRemote netip.AddrPort, peerTestHelper bool, verifyClientAuth veil.ClientAuthVerifier) (server1RTTReply, clientRouterInfo []byte, err error) {
+// 1-RTT(RouterInfo or RouterInfoTicket + ClientAuth) datagram and produces the
+// server's 1-RTT reply. Failures prior to ClientFinished HMAC verification
+// return ErrHandshake so the caller can preserve pending state against off-path
+// spoofed packets; all post-ClientFinished framing, bounds, or Proof-of-Possession
+// failures wipe exporterMaster and fail closed (preserving verifyClientTicket's
+// error verbatim so callers can distinguish cache misses and admission denials).
+func (s *ServerHandshakeState) ProcessClientFinishedWithRemote(
+	datagram []byte,
+	observedRemote netip.AddrPort,
+	peerTestHelper bool,
+	verifyClientAuth veil.ClientAuthVerifier,
+	verifyClientTicket ClientTicketVerifier,
+) (server1RTTReply, clientRouterInfo []byte, err error) {
 	if s == nil || s.ClientHS == nil || s.Client1RTT == nil || s.Server1RTT == nil {
 		return nil, nil, ErrHandshake
 	}
@@ -1352,9 +1421,9 @@ func (s *ServerHandshakeState) ProcessClientFinishedWithRemote(datagram []byte, 
 	}
 
 	// Step 2: ClientFinished HMAC succeeded (sender holds clientHS). Any
-	// subsequent failure wipes exporterMaster and fails closed with ErrClientAuth.
+	// subsequent failure wipes exporterMaster and fails closed.
 	defer clear(s.exporterMaster[:])
-	if consumed >= len(datagram) || verifyClientAuth == nil {
+	if consumed >= len(datagram) {
 		return nil, nil, veil.ErrClientAuth
 	}
 	shortDCID, pn, _, appPlain, err := OpenShortHeaderPacket(datagram[consumed:], s.Client1RTT, func(kp bool) *PacketCipher {
@@ -1375,36 +1444,73 @@ func (s *ServerHandshakeState) ProcessClientFinishedWithRemote(datagram []byte, 
 	unexpectedFrames := frames.HasPing || frames.HasACK || frames.HasObservedAddr ||
 		frames.HasPeerTest || frames.HasClose ||
 		frames.HasPathChallenge || frames.HasPathResponse ||
+		frames.HasRouterInfoAck || frames.HasNewRICacheTicket ||
 		len(frames.I2NPSingles) > 0 || len(frames.I2NPChunks) > 0 || len(frames.Datagrams) > 0
-	if unexpectedFrames || len(frames.RouterInfos) != 1 ||
-		len(frames.RouterInfos[0]) == 0 || len(frames.RouterInfos[0]) > maxHandshakeRouterInfoBytes ||
-		len(frames.ClientAuthSig) == 0 {
+	hasFullRI := len(frames.RouterInfos) > 0
+	hasTicket := frames.HasRouterInfoTicket
+	if unexpectedFrames || hasFullRI == hasTicket || len(frames.ClientAuthSig) == 0 {
 		return nil, nil, veil.ErrClientAuth
 	}
-	clientRI := frames.RouterInfos[0]
 	clientSig := frames.ClientAuthSig
 	defer clear(clientSig)
 
-	authParams := veil.ClientAuthParams{
-		ExporterMaster:         s.exporterMaster,
-		ServerStaticPublic:     s.serverStaticPub,
-		ServerRouterHash:       s.localRouterHash,
-		ClientRouterInfoSHA256: sha256.Sum256(clientRI),
-		Transport:              veil.TransportVQUIC,
-		NetworkID:              s.networkID,
-	}
-	defer authParams.Wipe()
-	preimage, err := veil.BuildClientAuthPreimageFromParams(&authParams)
-	if err != nil {
-		return nil, nil, veil.ErrClientAuth
-	}
-	defer clear(preimage[:])
-	if err = verifyClientAuth(clientRI, preimage[:], clientSig); err != nil {
-		return nil, nil, veil.ErrClientAuth
+	var clientRI []byte
+	sendAck := false
+	if hasTicket {
+		if verifyClientTicket == nil || len(frames.RouterInfoTicket) != veil.RICacheFramePayloadSize {
+			return nil, nil, veil.ErrClientAuth
+		}
+		var expectedServerRIHash [32]byte
+		copy(expectedServerRIHash[:], frames.RouterInfoTicket[:32])
+		ticketBytes := frames.RouterInfoTicket[32:]
+		buildPreimage := func(clientRISHA256 [32]byte) ([veil.ClientAuthPreimageSize]byte, error) {
+			authParams := veil.ClientAuthParams{
+				ExporterMaster:         s.exporterMaster,
+				ServerStaticPublic:     s.serverStaticPub,
+				ServerRouterHash:       s.localRouterHash,
+				ClientRouterInfoSHA256: clientRISHA256,
+				Transport:              veil.TransportVQUIC,
+				NetworkID:              s.networkID,
+			}
+			defer authParams.Wipe()
+			return veil.BuildClientAuthPreimageFromParams(&authParams)
+		}
+		var verifyErr error
+		sendAck, verifyErr = verifyClientTicket(expectedServerRIHash, ticketBytes, clientSig, buildPreimage)
+		if verifyErr != nil {
+			return nil, nil, verifyErr
+		}
+	} else {
+		if verifyClientAuth == nil || len(frames.RouterInfos) != 1 ||
+			len(frames.RouterInfos[0]) == 0 || len(frames.RouterInfos[0]) > maxHandshakeRouterInfoBytes {
+			return nil, nil, veil.ErrClientAuth
+		}
+		clientRI = frames.RouterInfos[0]
+		authParams := veil.ClientAuthParams{
+			ExporterMaster:         s.exporterMaster,
+			ServerStaticPublic:     s.serverStaticPub,
+			ServerRouterHash:       s.localRouterHash,
+			ClientRouterInfoSHA256: sha256.Sum256(clientRI),
+			Transport:              veil.TransportVQUIC,
+			NetworkID:              s.networkID,
+		}
+		defer authParams.Wipe()
+		preimage, preErr := veil.BuildClientAuthPreimageFromParams(&authParams)
+		if preErr != nil {
+			return nil, nil, veil.ErrClientAuth
+		}
+		defer clear(preimage[:])
+		if err = verifyClientAuth(clientRI, preimage[:], clientSig); err != nil {
+			return nil, nil, veil.ErrClientAuth
+		}
 	}
 
 	replyPayload := AppendACKSingle(nil, pn, 0)
-	replyPayload = AppendRouterInfoFrame(replyPayload, s.localRouterInfo)
+	if sendAck {
+		replyPayload = AppendRouterInfoAckFrame(replyPayload)
+	} else {
+		replyPayload = AppendRouterInfoFrame(replyPayload, s.localRouterInfo)
+	}
 	if (s.ClientSupportsNATControl || s.ClientSupportsDatagram) && ValidObservedAddr(observedRemote) {
 		obsLen := ObservedAddrFrameLen(observedRemote)
 		if obsLen > 0 && len(replyPayload)+obsLen <= maxClientFinishedDatagramBytes-32 {
@@ -1424,10 +1530,20 @@ func (s *ServerHandshakeState) ProcessClientFinishedWithRemote(datagram []byte, 
 		replyWireLen := 1 + int(s.ClientSCIDLen) + defaultPNLenBytes + max(len(replyPayload), minPlain) + AEADTagLen
 		maxAmpWire := min(uint64(vquicHandshakePadWireCeiling), uint64(len(datagram))*2)
 		if maxAmpWire > uint64(replyWireLen) {
-			maxPad := min(vquicHandshakeMaxPad, vquicHandshakePadPlainCeiling-len(replyPayload), int(maxAmpWire-uint64(replyWireLen)))
+			padCap := vquicHandshakeMaxPad
+			if sendAck {
+				padCap = 160
+			}
+			maxPad := min(padCap, vquicHandshakePadPlainCeiling-len(replyPayload), int(maxAmpWire-uint64(replyWireLen)))
 			if maxPad > 0 {
 				rng := veil.NewSmallPadRNG()
-				if padLen := rng.NextSkewed(maxPad); padLen > 0 {
+				var padLen int
+				if sendAck && maxPad > 16 {
+					padLen = 16 + rng.NextSkewed(maxPad-16)
+				} else {
+					padLen = rng.NextSkewed(maxPad)
+				}
+				if padLen > 0 {
 					replyPayload = append(replyPayload, make([]byte, padLen)...)
 				}
 			}

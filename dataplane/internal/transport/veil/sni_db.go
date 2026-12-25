@@ -380,6 +380,94 @@ func AutoPinServerPolicy(seed [32]byte, kind TransportKind, deniedProviders SNIP
 	return pinCohortPolicy(chosen.class, chosen, binary.BigEndian.Uint64(digest[8:16]))
 }
 
+const minHighVolumeH2Providers = 3
+
+// AutoPinServerPolicyHighVolumeH2 deterministically pins an isolated Veil-only
+// high-volume partition relay to a cohort whose entries support HTTP/2 and
+// natural high-volume transfers (excluding ClassStandardsNet DoH hosts and
+// HTTP/1.1-only static download hosts). Falls back to AutoPinServerPolicy if
+// fewer than 3 distinct providers remain after deniedProviders filtering.
+func AutoPinServerPolicyHighVolumeH2(seed [32]byte, kind TransportKind, deniedProviders SNIProviderMask) SNIServerPolicy {
+	const allowedClasses = ClassAllDefault &^ ClassStandardsNet
+	tiers := [2]struct {
+		denied    SNIProviderMask
+		requirePQ bool
+	}{
+		{denied: deniedProviders, requirePQ: true},
+		{denied: deniedProviders, requirePQ: false},
+	}
+	var cohorts []sniCohortGroup
+	for _, tier := range tiers {
+		c := collectCohortsMatching(allowedClasses, kind, tier.denied, tier.requirePQ, func(entry SNIProfile) bool {
+			return entry.Flags&FlagHighVolumeNatural != 0 && slices.Contains(entry.ALPN, "h2")
+		})
+		if countDistinctCohortProviders(c) >= minHighVolumeH2Providers {
+			cohorts = c
+			break
+		}
+	}
+	if len(cohorts) == 0 {
+		return AutoPinServerPolicy(seed, kind, deniedProviders)
+	}
+
+	var input [len("ivnp-veil-autopin-hv-v1") + 32 + 1]byte
+	copy(input[:], "ivnp-veil-autopin-hv-v1")
+	copy(input[len("ivnp-veil-autopin-hv-v1"):], seed[:])
+	input[len(input)-1] = byte(kind)
+	digest := sha256.Sum256(input[:])
+
+	chosen := pickWeightedCohort(cohorts, binary.BigEndian.Uint64(digest[0:8]))
+	return pinCohortPolicy(chosen.class, chosen, binary.BigEndian.Uint64(digest[8:16]))
+}
+
+func countDistinctCohortProviders(cohorts []sniCohortGroup) int {
+	var seen SNIProviderMask
+	for _, c := range cohorts {
+		seen |= c.provider
+	}
+	return bits.OnesCount32(uint32(seen))
+}
+
+func collectCohortsMatching(
+	classes SNIClassMask,
+	kind TransportKind,
+	denied SNIProviderMask,
+	requirePQ bool,
+	match func(SNIProfile) bool,
+) []sniCohortGroup {
+	var groups []sniCohortGroup
+	indexByName := make(map[string]int, 16)
+	for _, entry := range defaultSNIDatabase {
+		if !entry.ActiveInVersion(SNIDBVersion) || !entry.MatchesTransport(kind) {
+			continue
+		}
+		if entry.Class&classes == 0 {
+			continue
+		}
+		if denied != 0 && entry.Provider&denied != 0 {
+			continue
+		}
+		if requirePQ && !entry.SupportsServerPQ() {
+			continue
+		}
+		if match != nil && !match(entry) {
+			continue
+		}
+		if idx, exists := indexByName[entry.Cohort]; exists {
+			groups[idx].entries = append(groups[idx].entries, entry)
+			continue
+		}
+		indexByName[entry.Cohort] = len(groups)
+		groups = append(groups, sniCohortGroup{
+			name:     entry.Cohort,
+			class:    entry.Class,
+			provider: entry.Provider,
+			entries:  []SNIProfile{entry},
+		})
+	}
+	return groups
+}
+
 // PinClassPolicy builds a coherent SNIServerPolicy restricted to the specified
 // class mask, selecting one cross-SNI-verified cohort (preferring FlagServerPQ)
 // and one deterministic fallback host from that cohort.

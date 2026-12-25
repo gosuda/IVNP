@@ -865,12 +865,21 @@ func (m *RatchetManager) HasActiveSession(peer foundation.Hash, now uint64) bool
 	return active
 }
 
+type tryEncryptMode uint8
+
+const (
+	tryEncryptStandard tryEncryptMode = iota
+	tryEncryptDisjoint
+	tryEncryptDisjointNoNextKey
+)
+
 // TryEncryptExisting encrypts payload on an established session for peer using
 // the automatic DH rotation and expiry-discard policy of Encrypt and
 // EncryptWithScratch. If no usable established session exists on this manager,
 // it returns ErrRatchetNoSession without starting a New Session.
 func (m *RatchetManager) TryEncryptExisting(dst, plain []byte, peer foundation.Hash, payload []byte, now uint64) ([]byte, error) {
-	return m.tryEncryptExisting(dst, plain, peer, payload, now, false)
+	out, _, err := m.tryEncryptExisting(dst, plain, peer, payload, now, tryEncryptStandard)
+	return out, err
 }
 
 // TryEncryptExistingDisjoint is TryEncryptExisting for callers that guarantee
@@ -878,40 +887,55 @@ func (m *RatchetManager) TryEncryptExisting(dst, plain []byte, peer foundation.H
 // payload without an intermediate plaintext copy when no extra blocks are
 // appended.
 func (m *RatchetManager) TryEncryptExistingDisjoint(dst, plain []byte, peer foundation.Hash, payload []byte, now uint64) ([]byte, error) {
-	return m.tryEncryptExisting(dst, plain, peer, payload, now, true)
+	out, _, err := m.tryEncryptExisting(dst, plain, peer, payload, now, tryEncryptDisjoint)
+	return out, err
 }
 
-func (m *RatchetManager) tryEncryptExisting(dst, plain []byte, peer foundation.Hash, payload []byte, now uint64, disjoint bool) ([]byte, error) {
+// TryEncryptExistingDisjointNoNextKey is TryEncryptExistingDisjoint for large
+// unreliable datagrams that must stay below a strict wire-MTU ceiling. It
+// still triggers automatic forward DH rotation when due, but omits both
+// forward and reverse NextKey blocks from the returned packet and reports
+// needsDHSync=true whenever either direction has a pending NextKey block that
+// the caller should flush via a separate small reliable packet.
+func (m *RatchetManager) TryEncryptExistingDisjointNoNextKey(dst, plain []byte, peer foundation.Hash, payload []byte, now uint64) ([]byte, bool, error) {
+	return m.tryEncryptExisting(dst, plain, peer, payload, now, tryEncryptDisjointNoNextKey)
+}
+
+func (m *RatchetManager) tryEncryptExisting(dst, plain []byte, peer foundation.Hash, payload []byte, now uint64, mode tryEncryptMode) ([]byte, bool, error) {
 	if m == nil {
-		return nil, ErrRatchetClosed
+		return nil, false, ErrRatchetClosed
 	}
+	disjoint := mode != tryEncryptStandard
+	omitNextKey := mode == tryEncryptDisjointNoNextKey
 	m.mu.Lock()
 	if err := m.checkLocked(now); err != nil {
 		m.mu.Unlock()
-		return nil, err
+		return nil, false, err
 	}
 	established := m.sessions[peer]
 	if established == nil || established.terminated || established.expires < now {
 		m.mu.Unlock()
-		return nil, ErrRatchetNoSession
+		return nil, false, ErrRatchetNoSession
 	}
 	options := RatchetOptions{}
 	if established.outbound != nil && established.outbound.next >= automaticDHRatchetMessages && !established.forwardDHSending() {
 		options.RequestDH = true
 	}
-	plan, err := m.prepareExistingEncryptLocked(len(dst), established, len(payload), options, now)
+	plan, err := m.prepareExistingEncryptLocked(len(dst), established, len(payload), options, now, omitNextKey)
 	if err == nil {
+		needsDHSync := omitNextKey && (established.forwardDHSending() || established.reverseDHSending())
 		m.flightState.Add(1)
 		m.mu.Unlock()
-		return m.sealExistingEncrypt(dst, plain, payload, options, &plan, disjoint)
+		out, sealErr := m.sealExistingEncrypt(dst, plain, payload, options, &plan, disjoint)
+		return out, needsDHSync, sealErr
 	}
 	if errors.Is(err, ErrRatchetTagExhausted) || errors.Is(err, ErrRatchetExpired) {
 		m.discardSessionLocked(peer, established)
 		m.mu.Unlock()
-		return nil, ErrRatchetNoSession
+		return nil, false, ErrRatchetNoSession
 	}
 	m.mu.Unlock()
-	return nil, err
+	return nil, false, err
 }
 
 func validNewSessionParams(remotePublic []byte, cryptoType uint16) bool {
@@ -946,7 +970,7 @@ func (m *RatchetManager) encrypt(dst, scratch []byte, peer foundation.Hash, remo
 		if established.outbound != nil && established.outbound.next >= automaticDHRatchetMessages && !established.forwardDHSending() {
 			options.RequestDH = true
 		}
-		plan, err := m.prepareExistingEncryptLocked(len(dst), established, len(payload), options, now)
+		plan, err := m.prepareExistingEncryptLocked(len(dst), established, len(payload), options, now, false)
 		if err == nil {
 			m.flightState.Add(1)
 			m.mu.Unlock()
@@ -1125,7 +1149,7 @@ func (m *RatchetManager) EncryptExistingWithScratch(dst, plain []byte, peer foun
 		m.mu.Unlock()
 		return nil, ErrRatchetNoSession
 	}
-	plan, err := m.prepareExistingEncryptLocked(len(dst), s, len(payload), options, now)
+	plan, err := m.prepareExistingEncryptLocked(len(dst), s, len(payload), options, now, false)
 	if err != nil {
 		m.mu.Unlock()
 		return nil, err
@@ -1136,13 +1160,13 @@ func (m *RatchetManager) EncryptExistingWithScratch(dst, plain []byte, peer foun
 }
 
 // +checklocks:m.mu
-func (m *RatchetManager) prepareExistingEncryptLocked(dstLen int, s *session, payloadLen int, options RatchetOptions, now uint64) (existingEncryptPlan, error) {
+func (m *RatchetManager) prepareExistingEncryptLocked(dstLen int, s *session, payloadLen int, options RatchetOptions, now uint64, omitNextKey bool) (existingEncryptPlan, error) {
 	if s.expires < now || s.outbound == nil || s.outbound.expires < now || s.inbound == nil || s.inbound.expires < now {
 		return existingEncryptPlan{}, ErrRatchetExpired
 	}
 	willBeginForward := options.RequestDH && !s.forwardDHSending()
-	hasForward := s.forwardDHSending() || willBeginForward
-	hasReverse := s.reverseDHSending()
+	hasForward := !omitNextKey && (s.forwardDHSending() || willBeginForward)
+	hasReverse := !omitNextKey && s.reverseDHSending()
 	blocksLen := payloadLen
 	if len(options.ACKs) != 0 {
 		blocksLen += 3 + 4*len(options.ACKs)
@@ -1153,13 +1177,15 @@ func (m *RatchetManager) prepareExistingEncryptLocked(dstLen int, s *session, pa
 	if options.Terminate {
 		blocksLen += 4
 	}
-	if s.forwardDHSending() {
-		blocksLen += s.dh.forward.pending.size()
-	} else if willBeginForward {
-		if s.outbound.id == 0 || s.outbound.id&1 != 0 {
-			blocksLen += ratchetNextKeyBlockLen
-		} else {
-			blocksLen += 6
+	if hasForward {
+		if s.forwardDHSending() {
+			blocksLen += s.dh.forward.pending.size()
+		} else if willBeginForward {
+			if s.outbound.id == 0 || s.outbound.id&1 != 0 {
+				blocksLen += ratchetNextKeyBlockLen
+			} else {
+				blocksLen += 6
+			}
 		}
 	}
 	if hasReverse {

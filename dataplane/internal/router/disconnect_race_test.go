@@ -126,7 +126,7 @@ func TestVTLSDisconnectPeerDropsDialWinningCancellationRace(t *testing.T) {
 	manager.dialing[peer] = &vtlsDialAttempt{
 		done: dialDone,
 		cancel: func(err error) {
-			raceInstalled = manager.installContext(context.Background(), peer, session, false, admissionGen)
+			raceInstalled, _ = manager.installContext(context.Background(), peer, session, false, admissionGen, manager.resetGen.Load(), nil)
 			cancelDial(err)
 			close(dialDone)
 		},

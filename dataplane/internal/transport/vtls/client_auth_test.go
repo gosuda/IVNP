@@ -389,8 +389,8 @@ func TestVTLSClientAuthPoPAttacksAndPreAuthDoS(t *testing.T) {
 				_ = writeAll(c1, rec)
 			}
 		}()
-		if _, _, rErr := readServerHandshakeRouterInfo(c2, recvCipher); !errors.Is(rErr, ErrHandshake) {
-			t.Fatalf("readServerHandshakeRouterInfo(empty record) err = %v, want ErrHandshake", rErr)
+		if _, _, rErr := readServerHandshakeReply(c2, recvCipher, false); !errors.Is(rErr, ErrHandshake) {
+			t.Fatalf("readServerHandshakeReply(empty record) err = %v, want ErrHandshake", rErr)
 		}
 
 		// Client rejects > maxHandshakeAppRecords (4) fragmented ApplicationData records.
@@ -427,8 +427,8 @@ func TestVTLSClientAuthPoPAttacksAndPreAuthDoS(t *testing.T) {
 				}
 			}
 		}()
-		if _, _, rErr := readServerHandshakeRouterInfo(c4, recvCipher2); !errors.Is(rErr, ErrHandshake) {
-			t.Fatalf("readServerHandshakeRouterInfo(5 records) err = %v, want ErrHandshake", rErr)
+		if _, _, rErr := readServerHandshakeReply(c4, recvCipher2, false); !errors.Is(rErr, ErrHandshake) {
+			t.Fatalf("readServerHandshakeReply(5 records) err = %v, want ErrHandshake", rErr)
 		}
 		_ = c4.Close()
 		<-writerDone

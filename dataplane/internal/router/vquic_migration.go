@@ -454,8 +454,9 @@ func (m *VQUICManager) detachOutboundTracker(
 	}
 	m.mu.Lock()
 	if zeroSCID {
-		if m.outboundByRemote[remoteAddr] == tracker {
-			delete(m.outboundByRemote, remoteAddr)
+		key := vquicZeroCIDKey{remote: remoteAddr, socketGen: tracker.socketGen}
+		if m.outboundByRemote[key] == tracker {
+			delete(m.outboundByRemote, key)
 		}
 	} else {
 		delete(m.outboundBySCID, localSCID)
@@ -493,8 +494,9 @@ func (m *VQUICManager) detachAndDrainOutboundTrackerLocked(
 		return
 	}
 	if zeroSCID {
-		if m.outboundByRemote[remoteAddr] == tracker {
-			delete(m.outboundByRemote, remoteAddr)
+		key := vquicZeroCIDKey{remote: remoteAddr, socketGen: tracker.socketGen}
+		if m.outboundByRemote[key] == tracker {
+			delete(m.outboundByRemote, key)
 		}
 	} else {
 		delete(m.outboundBySCID, localSCID)

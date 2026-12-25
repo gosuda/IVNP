@@ -333,7 +333,7 @@ func TestVQUICDynamicAdmissionTOCTOUAndDisconnectPeer(t *testing.T) {
 	mgr.started = true
 	mgr.ctx = ctx
 	mgr.mu.Unlock()
-	if installed, _ := mgr.installSessionDeferredTX(ctx, sess, staleGen); installed {
+	if installed, _, _ := mgr.installSessionDeferredTX(ctx, sess, staleGen, mgr.resetGen.Load()); installed {
 		t.Fatal("expected installSessionDeferredTX to reject stale admissionGen")
 	}
 
@@ -349,7 +349,7 @@ func TestVQUICDynamicAdmissionTOCTOUAndDisconnectPeer(t *testing.T) {
 	}
 	freshMgr.mu.Unlock()
 	curGen := freshMgr.admissionGen.Load()
-	if installed, _ := freshMgr.installSessionDeferredTX(ctx, freshSess, curGen); !installed {
+	if installed, _, _ := freshMgr.installSessionDeferredTX(ctx, freshSess, curGen, freshMgr.resetGen.Load()); !installed {
 		t.Fatal("expected installSessionDeferredTX with current admissionGen to succeed")
 	}
 	if !freshMgr.HasSession(peer) {

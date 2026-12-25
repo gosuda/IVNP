@@ -118,13 +118,17 @@ type Session struct {
 	// +checklocks:readMu
 	wipePending bool
 
-	recvRotations    atomic.Uint64
-	closed           atomic.Bool
-	writeClosed      atomic.Bool
-	pendingKeyUpdate atomic.Bool
-	negotiatedGroup  uint16
-	negotiatedSuite  uint16
-	closeOnce        sync.Once
+	recvRotations          atomic.Uint64
+	totalBytes             atomic.Uint64
+	lastRxRelNano          atomic.Int64
+	lastAppActivityRelNano atomic.Int64
+	closed                 atomic.Bool
+	writeClosed            atomic.Bool
+	pendingKeyUpdate       atomic.Bool
+	clientSupportsRICache  bool
+	negotiatedGroup        uint16
+	negotiatedSuite        uint16
+	closeOnce              sync.Once
 }
 
 func (s *Session) nextRecordPadLen(plainLen, maxExtra int, hasNonKeepalive bool) int {
@@ -151,9 +155,10 @@ func nextKeyUpdateTarget() uint64 {
 }
 
 type vtlsSessionOptions struct {
-	clock           func() time.Time
-	padSmallRecords bool
-	isServer        bool
+	clock                 func() time.Time
+	padSmallRecords       bool
+	isServer              bool
+	clientSupportsRICache bool
 }
 
 func newSession(conn net.Conn, suite uint16, negotiatedGroup uint16, sendSecret, recvSecret [32]byte) (*Session, error) {
@@ -195,16 +200,17 @@ func newSessionWithCiphers(conn net.Conn, negotiatedGroup uint16, sendCipher, re
 		shaper = veil.NewTrafficShaper(veil.TransportVTLS, opts.isServer)
 	}
 	s := &Session{
-		conn:            conn,
-		negotiatedGroup: negotiatedGroup,
-		negotiatedSuite: suite,
-		sendCipher:      sendCipher,
-		clock:           clock,
-		epoch:           clock(),
-		keyUpdateTarget: nextKeyUpdateTarget(),
-		shaper:          shaper,
-		padSmallRecords: opts.padSmallRecords,
-		isServer:        opts.isServer,
+		conn:                  conn,
+		negotiatedGroup:       negotiatedGroup,
+		negotiatedSuite:       suite,
+		sendCipher:            sendCipher,
+		clock:                 clock,
+		epoch:                 clock(),
+		keyUpdateTarget:       nextKeyUpdateTarget(),
+		shaper:                shaper,
+		padSmallRecords:       opts.padSmallRecords,
+		isServer:              opts.isServer,
+		clientSupportsRICache: opts.clientSupportsRICache,
 		writeQueue: vtlsWriteQueue{
 			notify: make(chan struct{}, 1),
 		},
@@ -239,6 +245,50 @@ func (s *Session) NegotiatedCipherSuite() uint16 {
 		return 0
 	}
 	return s.negotiatedSuite
+}
+
+// ClientSupportsRICache reports whether the authenticated client advertised
+// veil.AuthFlagRouterInfoCache during the TLS 1.3 handshake.
+func (s *Session) ClientSupportsRICache() bool {
+	if s == nil {
+		return false
+	}
+	return s.clientSupportsRICache
+}
+
+// TotalBytes returns cumulative encrypted RX + TX record bytes on this session
+// (never reset by RFC 8446 KeyUpdate).
+func (s *Session) TotalBytes() uint64 {
+	if s == nil {
+		return 0
+	}
+	return s.totalBytes.Load()
+}
+
+// LastRxTime returns the timestamp of the most recently authenticated inbound
+// TLS 1.3 record in the session clock domain.
+func (s *Session) LastRxTime() time.Time {
+	if s == nil {
+		return time.Time{}
+	}
+	return s.epoch.Add(time.Duration(s.lastRxRelNano.Load()))
+}
+
+// LastAppActivityTime returns the timestamp of the most recent application-data
+// activity (FrameI2NP TX or RX), excluding keepalives and control frames.
+func (s *Session) LastAppActivityTime() time.Time {
+	if s == nil {
+		return time.Time{}
+	}
+	return s.epoch.Add(time.Duration(s.lastAppActivityRelNano.Load()))
+}
+
+// RecordAppActivity records application-layer activity in the session clock domain.
+func (s *Session) RecordAppActivity() {
+	if s == nil {
+		return
+	}
+	s.lastAppActivityRelNano.Store(int64(s.clock().Sub(s.epoch)))
 }
 
 // RemoteAddr returns the remote TCP address.
@@ -339,6 +389,9 @@ func (s *Session) WriteFramePartsContext(ctx context.Context, frameType uint8, p
 	if err != nil {
 		return err
 	}
+	if frameType == FrameI2NP {
+		s.RecordAppActivity()
+	}
 	return s.enqueueWrite(ctx, req)
 }
 
@@ -357,6 +410,9 @@ func (s *Session) WriteFrameSync(ctx context.Context, frameType uint8, payload [
 	req, err := buildWriteReq(frameType, payload, nil, true)
 	if err != nil {
 		return err
+	}
+	if frameType == FrameI2NP {
+		s.RecordAppActivity()
 	}
 	if err := s.enqueueWrite(ctx, req); err != nil {
 		return err
@@ -685,6 +741,7 @@ func (w *vtlsWriterState) sealCurrentRecord() error {
 	w.recStart += len(rec)
 	w.markDirty(w.recStart)
 	w.s.sentSinceRotate += uint64(w.plainLen + padLen)
+	w.s.totalBytes.Add(uint64(len(rec)))
 	w.plainLen = 0
 	w.recordsInBatch++
 	return nil
@@ -1022,6 +1079,9 @@ func (s *Session) nextFrameViewLocked() (uint8, []byte, []byte, *pool.Lease, err
 					clear(scrubView)
 					continue
 				}
+				if ft == FrameI2NP {
+					s.RecordAppActivity()
+				}
 				if flen == 0 {
 					return ft, nil, scrubView, nil, nil
 				}
@@ -1044,6 +1104,9 @@ func (s *Session) nextFrameViewLocked() (uint8, []byte, []byte, *pool.Lease, err
 				lease.ReleaseSensitive()
 				continue
 			}
+			if ft == FrameI2NP {
+				s.RecordAppActivity()
+			}
 			return ft, dst[:flen:flen], nil, lease, nil
 		}
 
@@ -1058,6 +1121,9 @@ func (s *Session) nextFrameViewLocked() (uint8, []byte, []byte, *pool.Lease, err
 			if ft == FrameKeepalive {
 				continue
 			}
+			if ft == FrameI2NP {
+				s.RecordAppActivity()
+			}
 			return ft, nil, nil, nil, nil
 		}
 		lease, dst, ok := acquireAssembleLease(flen)
@@ -1071,6 +1137,9 @@ func (s *Session) nextFrameViewLocked() (uint8, []byte, []byte, *pool.Lease, err
 		if ft == FrameKeepalive {
 			lease.ReleaseSensitive()
 			continue
+		}
+		if ft == FrameI2NP {
+			s.RecordAppActivity()
 		}
 		return ft, dst[:flen:flen], nil, lease, nil
 	}
@@ -1123,6 +1192,8 @@ func (s *Session) readNextAppRecordLocked() error {
 		if openErr != nil {
 			return openErr
 		}
+		s.totalBytes.Add(uint64(tlsRecordHeaderLen + len(raw)))
+		s.lastRxRelNano.Store(int64(s.clock().Sub(s.epoch)))
 		switch innerType {
 		case veil.TLSRecordHandshake:
 			err := s.handleInboundHandshakeLocked(plain)

@@ -141,6 +141,40 @@ func TestResolveNodeVeilSNIPoliciesMatrix(t *testing.T) {
 			t.Fatalf("expected asymmetric camouflage warning, got %q", logs.String())
 		}
 	})
+
+	t.Run("isolated_veil_only_partition_uses_high_volume_h2_policy", func(t *testing.T) {
+		var partKey [32]byte
+		partKey[0] = 0x5a
+		partKey[31] = 0xa5
+
+		var cfg state.ConfigurationOperating
+		cfg.Network.PartitionKey = partKey
+		cfg.VTLS.Enabled = true
+		cfg.VQUIC.Enabled = true
+		vtlsPol, vquicPol, _, _ := resolveNodeVeilSNIPolicies(cfg, nodeSeed, false, emptySlots, emptySlots, nil)
+		want := dataplane.VeilAutoPinServerPolicyHighVolumeH2(nodeSeed, dataplane.VeilTransportVQUIC, 0)
+		if vtlsPol.Slots != want.Slots || vquicPol.Slots != want.Slots || vtlsPol.FallbackAddr != want.FallbackAddr || vquicPol.FallbackAddr != want.FallbackAddr {
+			t.Fatalf("isolated Veil-only PartitionKey dual-stack policy = (%+v, %+v), want %+v", vtlsPol, vquicPol, want)
+		}
+
+		// Single-transport VTLS-only isolated Veil partition also uses HighVolumeH2.
+		var vtlsOnly state.ConfigurationOperating
+		vtlsOnly.Network.PartitionKey = partKey
+		vtlsOnly.VTLS.Enabled = true
+		singleVTLS, _, _, _ := resolveNodeVeilSNIPolicies(vtlsOnly, nodeSeed, false, emptySlots, emptySlots, nil)
+		wantVTLS := dataplane.VeilAutoPinServerPolicyHighVolumeH2(nodeSeed, dataplane.VeilTransportVTLS, 0)
+		if singleVTLS.Slots != wantVTLS.Slots || singleVTLS.FallbackAddr != wantVTLS.FallbackAddr {
+			t.Fatalf("isolated VTLS-only PartitionKey policy = %+v, want %+v", singleVTLS, wantVTLS)
+		}
+
+		// Mixed NTCP2/SSU2 partition keeps standard AutoPinServerPolicy unchanged.
+		cfg.NTCP2.Enabled = true
+		mixedVTLS, mixedVQUIC, _, _ := resolveNodeVeilSNIPolicies(cfg, nodeSeed, false, emptySlots, emptySlots, nil)
+		wantStd := dataplane.VeilAutoPinServerPolicy(nodeSeed, dataplane.VeilTransportVQUIC, 0)
+		if mixedVTLS.Slots != wantStd.Slots || mixedVQUIC.Slots != wantStd.Slots {
+			t.Fatalf("mixed NTCP2+Veil PartitionKey unexpectedly switched to HighVolumeH2: got (%+v,%+v) want %+v", mixedVTLS, mixedVQUIC, wantStd)
+		}
+	})
 }
 
 func TestVeilNonStandardPortWarnerLogsOncePerTransport(t *testing.T) {

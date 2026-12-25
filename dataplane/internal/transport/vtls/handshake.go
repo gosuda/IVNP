@@ -21,22 +21,36 @@ import (
 	"gosuda.org/ivnp/dataplane/internal/transport/veil"
 )
 
+// ClientTicketVerifier authenticates a server-issued RICacheTicket and verifies
+// client Proof-of-Possession before checking freshness, admission generation,
+// or server RI cache membership. Returning sendAck=true tells the transport to
+// reply with FrameRouterInfoAck instead of full FrameRouterInfo.
+type ClientTicketVerifier func(
+	expectedServerRIHash [32]byte,
+	ticketBytes, clientSig []byte,
+	buildPreimage func(clientRISHA256 [32]byte) ([veil.ClientAuthPreimageSize]byte, error),
+) (sendAck bool, err error)
+
 // ClientConfig configures the initiator side of a VTLS handshake.
 type ClientConfig struct {
-	ServerStaticPublic []byte
-	SNI                string
-	ALPN               []string
-	LocalRouterInfo    []byte
-	SignClientAuth     veil.ClientAuthSigner
-	Clock              func() time.Time
-	ServerRouterHash   [32]byte
-	AuthDomain         [32]byte
-	ShortID            [veil.ShortIDSize]byte
-	NetworkID          uint8
-	HasAuthDomain      bool
-	DisableHybridPQ    bool
-	PreferChaCha20     bool
-	PadSmallRecords    bool
+	ServerStaticPublic   []byte
+	SNI                  string
+	ALPN                 []string
+	LocalRouterInfo      []byte
+	RICacheTicket        []byte
+	TicketClientRISHA256 [32]byte
+	ExpectedServerRIHash [32]byte
+	SignClientAuth       veil.ClientAuthSigner
+	Clock                func() time.Time
+	ServerRouterHash     [32]byte
+	AuthDomain           [32]byte
+	ShortID              [veil.ShortIDSize]byte
+	NetworkID            uint8
+	HasAuthDomain        bool
+	DisableHybridPQ      bool
+	PreferChaCha20       bool
+	PadSmallRecords      bool
+	SupportRICache       bool
 }
 
 // ServerConfig configures the responder side of a VTLS handshake, including
@@ -51,20 +65,21 @@ type ServerConfig struct {
 	FallbackLimiter *veil.FallbackLimiter
 	// OnFallback is invoked once just before splicing an unauthenticated probe
 	// to the fallback origin so callers can release handshake pending slots.
-	OnFallback       func()
-	WrapEstablished  func(net.Conn) net.Conn
-	VerifyClientAuth veil.ClientAuthVerifier
-	Replay           *veil.ReplayRing
-	OriginProfile    *veil.OriginProfileCache
-	Clock            func() time.Time
-	LocalRouterHash  [32]byte
-	AuthDomain       [32]byte
-	ShortID          [veil.ShortIDSize]byte
-	NetworkID        uint8
-	HasAuthDomain    bool
-	ForceServerPQ    bool
-	PreferChaCha20   bool
-	PadSmallRecords  bool
+	OnFallback         func()
+	WrapEstablished    func(net.Conn) net.Conn
+	VerifyClientAuth   veil.ClientAuthVerifier
+	VerifyClientTicket ClientTicketVerifier
+	Replay             *veil.ReplayRing
+	OriginProfile      *veil.OriginProfileCache
+	Clock              func() time.Time
+	LocalRouterHash    [32]byte
+	AuthDomain         [32]byte
+	ShortID            [veil.ShortIDSize]byte
+	NetworkID          uint8
+	HasAuthDomain      bool
+	ForceServerPQ      bool
+	PreferChaCha20     bool
+	PadSmallRecords    bool
 }
 
 var (
@@ -73,8 +88,15 @@ var (
 )
 
 func validClientHandshakeConfig(cfg ClientConfig) bool {
-	validRI := len(cfg.LocalRouterInfo) > 0 && len(cfg.LocalRouterInfo) <= maxHandshakeRouterInfoBytes
-	return len(cfg.ServerStaticPublic) == 32 && validRI && cfg.SignClientAuth != nil && cfg.ServerRouterHash != ([32]byte{})
+	if len(cfg.ServerStaticPublic) != 32 || cfg.SignClientAuth == nil || cfg.ServerRouterHash == ([32]byte{}) {
+		return false
+	}
+	if len(cfg.RICacheTicket) > 0 {
+		return len(cfg.RICacheTicket) == veil.RICacheTicketSize &&
+			cfg.TicketClientRISHA256 != ([32]byte{}) &&
+			cfg.ExpectedServerRIHash != ([32]byte{})
+	}
+	return len(cfg.LocalRouterInfo) > 0 && len(cfg.LocalRouterInfo) <= maxHandshakeRouterInfoBytes
 }
 
 func validServerHandshakeConfig(cfg ServerConfig) bool {
@@ -122,6 +144,9 @@ func ClientHandshake(ctx context.Context, conn net.Conn, cfg ClientConfig) (*Ses
 	}
 	if !veil.HasHardwareAES() || cfg.PreferChaCha20 {
 		authFlags |= veil.AuthFlagPreferChaCha20
+	}
+	if cfg.SupportRICache {
+		authFlags |= veil.AuthFlagRouterInfoCache
 	}
 
 	claims := veil.AuthClaims{
@@ -257,13 +282,18 @@ func ClientHandshake(ctx context.Context, conn net.Conn, cfg ClientConfig) (*Ses
 	defer clear(serverApp[:])
 	defer clear(exporterMaster[:])
 
+	usedTicket := len(cfg.RICacheTicket) == veil.RICacheTicketSize
+	clientRISHA256 := cfg.TicketClientRISHA256
+	if !usedTicket {
+		clientRISHA256 = sha256.Sum256(cfg.LocalRouterInfo)
+	}
 	var serverStaticPub [32]byte
 	copy(serverStaticPub[:], cfg.ServerStaticPublic)
 	authParams := veil.ClientAuthParams{
 		ExporterMaster:         exporterMaster,
 		ServerStaticPublic:     serverStaticPub,
 		ServerRouterHash:       cfg.ServerRouterHash,
-		ClientRouterInfoSHA256: sha256.Sum256(cfg.LocalRouterInfo),
+		ClientRouterInfoSHA256: clientRISHA256,
 		Transport:              veil.TransportVTLS,
 		NetworkID:              cfg.NetworkID,
 	}
@@ -309,9 +339,18 @@ func ClientHandshake(ctx context.Context, conn net.Conn, cfg ClientConfig) (*Ses
 		return nil, nil, err
 	}
 
-	appPlainLen := frameHeaderLen + len(cfg.LocalRouterInfo) + frameHeaderLen + len(clientSig)
-	appPlain := make([]byte, 0, appPlainLen)
-	appPlain = appendFramedPayload(appPlain, FrameRouterInfo, cfg.LocalRouterInfo)
+	var appPlain []byte
+	if usedTicket {
+		var ticketPayload [veil.RICacheFramePayloadSize]byte
+		copy(ticketPayload[:32], cfg.ExpectedServerRIHash[:])
+		copy(ticketPayload[32:], cfg.RICacheTicket)
+		appPlain = make([]byte, 0, frameHeaderLen+len(ticketPayload)+frameHeaderLen+len(clientSig))
+		appPlain = appendFramedPayload(appPlain, FrameRouterInfoTicket, ticketPayload[:])
+		clear(ticketPayload[:])
+	} else {
+		appPlain = make([]byte, 0, frameHeaderLen+len(cfg.LocalRouterInfo)+frameHeaderLen+len(clientSig))
+		appPlain = appendFramedPayload(appPlain, FrameRouterInfo, cfg.LocalRouterInfo)
+	}
 	appPlain = appendFramedPayload(appPlain, FrameClientAuth, clientSig)
 	defer clear(appPlain)
 	appPadLen := 0
@@ -331,7 +370,7 @@ func ClientHandshake(ctx context.Context, conn net.Conn, cfg ClientConfig) (*Ses
 		return nil, nil, err
 	}
 
-	peerInfo, leftoverRx, err := readServerHandshakeRouterInfo(conn, serverAppCipher)
+	peerInfo, leftoverRx, err := readServerHandshakeReply(conn, serverAppCipher, usedTicket)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -534,39 +573,75 @@ func ServerHandshake(ctx context.Context, conn net.Conn, cfg ServerConfig) (*Ses
 		}
 	}()
 
-	peerInfo, clientSig, leftoverRx, err := readClientHandshakeAuthFrames(conn, clientAppCipher)
+	peerInfo, ticketPayload, clientSig, leftoverRx, err := readClientHandshakeAuthFrames(conn, clientAppCipher)
 	if err != nil {
 		return nil, nil, err
 	}
+	defer clear(ticketPayload)
 	defer clear(clientSig)
 	defer clear(leftoverRx)
 
 	var serverStaticPub [32]byte
 	copy(serverStaticPub[:], serverStatic.PublicKey().Bytes())
-	authParams := veil.ClientAuthParams{
-		ExporterMaster:         exporterMaster,
-		ServerStaticPublic:     serverStaticPub,
-		ServerRouterHash:       cfg.LocalRouterHash,
-		ClientRouterInfoSHA256: sha256.Sum256(peerInfo),
-		Transport:              veil.TransportVTLS,
-		NetworkID:              cfg.NetworkID,
-	}
-	defer authParams.Wipe()
-	preimage, err := veil.BuildClientAuthPreimageFromParams(&authParams)
-	if err != nil {
-		return nil, nil, err
-	}
-	defer clear(preimage[:])
-	if err = cfg.VerifyClientAuth(peerInfo, preimage[:], clientSig); err != nil {
-		return nil, nil, veil.ErrClientAuth
+	sendAck := false
+	if len(ticketPayload) > 0 {
+		if cfg.VerifyClientTicket == nil || len(ticketPayload) != veil.RICacheFramePayloadSize {
+			return nil, nil, veil.ErrClientAuth
+		}
+		var expectedServerRIHash [32]byte
+		copy(expectedServerRIHash[:], ticketPayload[:32])
+		ticketBytes := ticketPayload[32:]
+		buildPreimage := func(clientRISHA256 [32]byte) ([veil.ClientAuthPreimageSize]byte, error) {
+			authParams := veil.ClientAuthParams{
+				ExporterMaster:         exporterMaster,
+				ServerStaticPublic:     serverStaticPub,
+				ServerRouterHash:       cfg.LocalRouterHash,
+				ClientRouterInfoSHA256: clientRISHA256,
+				Transport:              veil.TransportVTLS,
+				NetworkID:              cfg.NetworkID,
+			}
+			defer authParams.Wipe()
+			return veil.BuildClientAuthPreimageFromParams(&authParams)
+		}
+		var verifyErr error
+		sendAck, verifyErr = cfg.VerifyClientTicket(expectedServerRIHash, ticketBytes, clientSig, buildPreimage)
+		if verifyErr != nil {
+			return nil, nil, verifyErr
+		}
+	} else {
+		authParams := veil.ClientAuthParams{
+			ExporterMaster:         exporterMaster,
+			ServerStaticPublic:     serverStaticPub,
+			ServerRouterHash:       cfg.LocalRouterHash,
+			ClientRouterInfoSHA256: sha256.Sum256(peerInfo),
+			Transport:              veil.TransportVTLS,
+			NetworkID:              cfg.NetworkID,
+		}
+		defer authParams.Wipe()
+		preimage, preErr := veil.BuildClientAuthPreimageFromParams(&authParams)
+		if preErr != nil {
+			return nil, nil, preErr
+		}
+		defer clear(preimage[:])
+		if err = cfg.VerifyClientAuth(peerInfo, preimage[:], clientSig); err != nil {
+			return nil, nil, veil.ErrClientAuth
+		}
 	}
 
-	serverRIPlain := appendFramedPayload(make([]byte, 0, frameHeaderLen+len(cfg.LocalRouterInfo)), FrameRouterInfo, cfg.LocalRouterInfo)
-	defer clear(serverRIPlain)
+	var serverRIPlain []byte
 	serverRIPadLen := 0
-	if cfg.PadSmallRecords {
-		serverRIPadLen = handshakeAppPadLen(len(serverRIPlain))
+	if sendAck {
+		serverRIPlain = appendFramedPayload(make([]byte, 0, frameHeaderLen), FrameRouterInfoAck, nil)
+		if cfg.PadSmallRecords {
+			serverRIPadLen = handshakeAckPadLen(len(serverRIPlain))
+		}
+	} else {
+		serverRIPlain = appendFramedPayload(make([]byte, 0, frameHeaderLen+len(cfg.LocalRouterInfo)), FrameRouterInfo, cfg.LocalRouterInfo)
+		if cfg.PadSmallRecords {
+			serverRIPadLen = handshakeAppPadLen(len(serverRIPlain))
+		}
 	}
+	defer clear(serverRIPlain)
 	sealedServerRI, err := serverAppCipher.SealRecord(nil, veil.TLSRecordApplicationData, serverRIPlain, serverRIPadLen)
 	if err != nil {
 		return nil, nil, err
@@ -581,9 +656,10 @@ func ServerHandshake(ctx context.Context, conn net.Conn, cfg ServerConfig) (*Ses
 	}
 	handOffCiphers = true
 	session := newSessionWithCiphers(established, negotiatedGroup, serverAppCipher, clientAppCipher, leftoverRx, vtlsSessionOptions{
-		clock:           cfg.Clock,
-		padSmallRecords: cfg.PadSmallRecords,
-		isServer:        true,
+		clock:                 cfg.Clock,
+		padSmallRecords:       cfg.PadSmallRecords,
+		isServer:              true,
+		clientSupportsRICache: claims.Flags&veil.AuthFlagRouterInfoCache != 0,
 	})
 	return session, peerInfo, nil
 }
@@ -598,6 +674,18 @@ func handshakeAppPadLen(plainLen int) int {
 		return rng.NextSkewed(maxPad)
 	}
 	return 32 + rng.NextSkewed(maxPad-32)
+}
+
+func handshakeAckPadLen(plainLen int) int {
+	maxPad := min(160, maxAppRecordPayload-plainLen)
+	if maxPad <= 0 {
+		return 0
+	}
+	rng := veil.NewSmallPadRNG()
+	if maxPad <= 16 {
+		return rng.NextSkewed(maxPad)
+	}
+	return 16 + rng.NextSkewed(maxPad-16)
 }
 
 func appendFramedPayload(dst []byte, frameType uint8, payload []byte) []byte {
@@ -665,7 +753,7 @@ func fillHandshakeAppBuffer(
 	return nil
 }
 
-func readServerHandshakeRouterInfo(conn net.Conn, recvCipher *TrafficCipher) (peerInfo, leftover []byte, err error) {
+func readServerHandshakeReply(conn net.Conn, recvCipher *TrafficCipher, allowAck bool) (peerInfo, leftover []byte, err error) {
 	const maxTotalBuffered = frameHeaderLen + maxHandshakeRouterInfoBytes + maxAppRecordPayload
 	var buf []byte
 	defer func() {
@@ -675,25 +763,36 @@ func readServerHandshakeRouterInfo(conn net.Conn, recvCipher *TrafficCipher) (pe
 	if err := fillHandshakeAppBuffer(conn, recvCipher, &buf, &recordsRead, frameHeaderLen, maxTotalBuffered, ErrHandshake, false); err != nil {
 		return nil, nil, err
 	}
-	if buf[0] != FrameRouterInfo {
+	frameType := buf[0]
+	payloadLen := int(binary.BigEndian.Uint16(buf[1:frameHeaderLen]))
+	switch frameType {
+	case FrameRouterInfo:
+		if payloadLen == 0 || payloadLen > maxHandshakeRouterInfoBytes {
+			return nil, nil, ErrHandshake
+		}
+		need := frameHeaderLen + payloadLen
+		if err := fillHandshakeAppBuffer(conn, recvCipher, &buf, &recordsRead, need, maxTotalBuffered, ErrHandshake, false); err != nil {
+			return nil, nil, err
+		}
+		peerInfo = append([]byte(nil), buf[frameHeaderLen:need]...)
+		if need < len(buf) {
+			leftover = append([]byte(nil), buf[need:]...)
+		}
+		return peerInfo, leftover, nil
+	case FrameRouterInfoAck:
+		if !allowAck || payloadLen != 0 {
+			return nil, nil, ErrHandshake
+		}
+		if frameHeaderLen < len(buf) {
+			leftover = append([]byte(nil), buf[frameHeaderLen:]...)
+		}
+		return nil, leftover, nil
+	default:
 		return nil, nil, ErrHandshake
 	}
-	riLen := int(binary.BigEndian.Uint16(buf[1:frameHeaderLen]))
-	if riLen == 0 || riLen > maxHandshakeRouterInfoBytes {
-		return nil, nil, ErrHandshake
-	}
-	need := frameHeaderLen + riLen
-	if err := fillHandshakeAppBuffer(conn, recvCipher, &buf, &recordsRead, need, maxTotalBuffered, ErrHandshake, false); err != nil {
-		return nil, nil, err
-	}
-	peerInfo = append([]byte(nil), buf[frameHeaderLen:need]...)
-	if need < len(buf) {
-		leftover = append([]byte(nil), buf[need:]...)
-	}
-	return peerInfo, leftover, nil
 }
 
-func readClientHandshakeAuthFrames(conn net.Conn, recvCipher *TrafficCipher) (peerInfo, clientSig, leftover []byte, err error) {
+func readClientHandshakeAuthFrames(conn net.Conn, recvCipher *TrafficCipher) (peerInfo, ticketPayload, clientSig, leftover []byte, err error) {
 	const maxTotalBuffered = frameHeaderLen + maxHandshakeRouterInfoBytes + frameHeaderLen + veil.ClientAuthMaxSignatureBytes + maxAppRecordPayload
 	var buf []byte
 	defer func() {
@@ -701,42 +800,53 @@ func readClientHandshakeAuthFrames(conn net.Conn, recvCipher *TrafficCipher) (pe
 	}()
 	recordsRead := 0
 	if err := fillHandshakeAppBuffer(conn, recvCipher, &buf, &recordsRead, frameHeaderLen, maxTotalBuffered, veil.ErrClientAuth, false); err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
-	if buf[0] != FrameRouterInfo {
-		return nil, nil, nil, veil.ErrClientAuth
+	firstType := buf[0]
+	firstLen := int(binary.BigEndian.Uint16(buf[1:frameHeaderLen]))
+	switch firstType {
+	case FrameRouterInfo:
+		if firstLen == 0 || firstLen > maxHandshakeRouterInfoBytes {
+			return nil, nil, nil, nil, veil.ErrClientAuth
+		}
+	case FrameRouterInfoTicket:
+		if firstLen != veil.RICacheFramePayloadSize {
+			return nil, nil, nil, nil, veil.ErrClientAuth
+		}
+	default:
+		return nil, nil, nil, nil, veil.ErrClientAuth
 	}
-	riLen := int(binary.BigEndian.Uint16(buf[1:frameHeaderLen]))
-	if riLen == 0 || riLen > maxHandshakeRouterInfoBytes {
-		return nil, nil, nil, veil.ErrClientAuth
-	}
-	riEnd := frameHeaderLen + riLen
-	if err := fillHandshakeAppBuffer(conn, recvCipher, &buf, &recordsRead, riEnd, maxTotalBuffered, veil.ErrClientAuth, false); err != nil {
-		return nil, nil, nil, err
+	firstEnd := frameHeaderLen + firstLen
+	if err := fillHandshakeAppBuffer(conn, recvCipher, &buf, &recordsRead, firstEnd, maxTotalBuffered, veil.ErrClientAuth, false); err != nil {
+		return nil, nil, nil, nil, err
 	}
 
-	authHdrEnd := riEnd + frameHeaderLen
+	authHdrEnd := firstEnd + frameHeaderLen
 	if err := fillHandshakeAppBuffer(conn, recvCipher, &buf, &recordsRead, authHdrEnd, maxTotalBuffered, veil.ErrClientAuth, true); err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
-	if buf[riEnd] != FrameClientAuth {
-		return nil, nil, nil, veil.ErrClientAuth
+	if buf[firstEnd] != FrameClientAuth {
+		return nil, nil, nil, nil, veil.ErrClientAuth
 	}
-	sigLen := int(binary.BigEndian.Uint16(buf[riEnd+1 : authHdrEnd]))
+	sigLen := int(binary.BigEndian.Uint16(buf[firstEnd+1 : authHdrEnd]))
 	if sigLen == 0 || sigLen > veil.ClientAuthMaxSignatureBytes {
-		return nil, nil, nil, veil.ErrClientAuth
+		return nil, nil, nil, nil, veil.ErrClientAuth
 	}
 	authEnd := authHdrEnd + sigLen
 	if err := fillHandshakeAppBuffer(conn, recvCipher, &buf, &recordsRead, authEnd, maxTotalBuffered, veil.ErrClientAuth, true); err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 
-	peerInfo = append([]byte(nil), buf[frameHeaderLen:riEnd]...)
+	if firstType == FrameRouterInfo {
+		peerInfo = append([]byte(nil), buf[frameHeaderLen:firstEnd]...)
+	} else {
+		ticketPayload = append([]byte(nil), buf[frameHeaderLen:firstEnd]...)
+	}
 	clientSig = append([]byte(nil), buf[authHdrEnd:authEnd]...)
 	if authEnd < len(buf) {
 		leftover = append([]byte(nil), buf[authEnd:]...)
 	}
-	return peerInfo, clientSig, leftover, nil
+	return peerInfo, ticketPayload, clientSig, leftover, nil
 }
 
 func readInitialServerRecord(r io.Reader) (header [tlsRecordHeaderLen]byte, payload, raw []byte, isTLSRecord, hasBytes bool) {
