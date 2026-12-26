@@ -364,13 +364,10 @@ func (c *ClientRICache) Get(peer, serverStaticPub, curIdentityDigest [32]byte, n
 		delete(c.entries, peer)
 		return ClientRICacheEntry{}, false
 	}
-	if entry.ClientRIPublishedUnix > 0 {
-		ageSec := now.Unix() - entry.ClientRIPublishedUnix
-		if ageSec >= int64(RICacheRefreshMargin/time.Second) || -ageSec > int64(RICacheMaxFutureSkew/time.Second) {
-			clear(entry.Ticket[:])
-			delete(c.entries, peer)
-			return ClientRICacheEntry{}, false
-		}
+	if entry.ClientRIPublishedUnix != 0 && riCachePublishedExpired(now.Unix(), entry.ClientRIPublishedUnix) {
+		clear(entry.Ticket[:])
+		delete(c.entries, peer)
+		return ClientRICacheEntry{}, false
 	}
 	entry.lastUsedAtUnixNano = nowNano
 	c.entries[peer] = entry
@@ -588,6 +585,13 @@ func (s *ServerRICache) evictExpiredOrOldestLocked(nowNano int64) {
 		clear(entry.rawRI)
 	}
 	delete(s.entries, oldestKey)
+}
+
+func riCachePublishedExpired(nowSec, publishedSec int64) bool {
+	if publishedSec > nowSec {
+		return uint64(publishedSec)-uint64(nowSec) > uint64(RICacheMaxFutureSkew/time.Second)
+	}
+	return uint64(nowSec)-uint64(publishedSec) >= uint64(RICacheRefreshMargin/time.Second)
 }
 
 func riCacheEntryExpired(nowNano, storedNano int64, inclusive bool) bool {

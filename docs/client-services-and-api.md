@@ -67,7 +67,7 @@ Destination bandwidth defaults to unlimited on `dedicated`, `direct`, and `clien
 
 - Identity and crypto: `WithIdentity`, `WithReadyMode`, `WithDialOnly`, `WithNetworks`, `WithBandwidthLimit`, `WithCryptoTypes`, `WithEncryptedLeaseSetDH`, `WithEncryptedLeaseSetPSK`.
 - Tunnels and direct-first pathing: `WithHops` / `WithHopsOn`, `WithTunnels` / `WithTunnelsOn`, `WithPathPolicy`, `WithDirectFirst(delay...)` (auxiliary 0-hop circuit pair publishing `Lease[0] = local router` ahead of relayed gateways, racing direct vs. relayed after 250ms), and `WithDirectOutbound(delay...)` (relayed-only inbound `LeaseSet2`, racing direct outbound dials when peers advertise one). Any network disallowing 0-hop rejects both direct modes at `NewDestination`, and both require relayed inbound fallback.
-- Dial orchestration and roaming: `WithDialPolicy`, `WithDialSchedule(advance, legs...)`, `WithMigrationDomain(name, netA, netB, ...)`, `WithRoutePolicy`.
+- Dial orchestration and roaming: `WithDialPolicy`, `WithDialSchedule(advance, legs...)`, `WithMigrationDomain(name, netA, netB, ...)`, `WithRoutePolicy`, `WithOnPeerPathChanged`.
 
 A multi-network `Destination` keeps the same `.b32.i2p` address across every bound network. `dest.DialStream` and `dest.ListenStream` span all bound networks (generic strings `""`, `"tcp"`, `"tcp4"`, `"tcp6"`, `"stream"`, `"ivnp"`, `"ivnp-stream"` do the same). `dest.DialNetwork(ctx, netName, addr)` pins an outbound stream to one network so it never migrates; calling `ListenNetwork` on a single member of a `MigrationDomain` returns `ErrInvalidConfig` (use `ListenStream`).
 
@@ -84,6 +84,12 @@ Datagram sockets are split at compile time between signed and unsigned protocols
 | `ListenUnauthPacketContext` -> `*UnauthPacketConn` | No | `"raw"`, `"udp-raw"`, `"<net>-raw"` | `Raw` (proto 18, 0B header; per-packet unbound X25519) |
 
 Passing `"raw"` or `"datagram3"` to `ListenPacket` returns an error. `*PacketConn` also provides zero-alloc `ReadFromAddr` / `WriteToAddr`. `UnauthPacketConn.ReadPacket` returns `UnauthPacket{ClaimedSource, HasClaimedSource, FromPort}` so unverified sender hashes can't be passed where a verified `net.Addr` is expected.
+
+Callers using datagrams or VPN tunnels without a stream `net.Conn` can inspect active routes via `dest.PeerRouteInfo(network, remote)` and `dest.PeerRoutes(network)`. Each returned `PeerRouteInfo` reports the path mode, next-hop transport, unreliable datagram status, hop count, recommended payload size, RTT, and last activity. Passing an empty `network` to `PeerRouteInfo` checks each `MigrationDomain`'s active network first before scanning bound networks in preference order. Passing an empty `network` to `PeerRoutes` lists active routes across all bound networks.
+
+`RecommendedPayload` targets `ProtocolSessionDatagram` (241): 1074 bytes on shaped VQUIC links to stay inside the 1250-byte shaped UDP ceiling with ACK piggybacking, and 1280 bytes on unshaped VQUIC, stream transports, and relayed tunnels. Shaped VQUIC still accepts 1280-byte IPv6 payloads as single unreliable datagrams up to 1452 bytes. `Datagram3` (20) uses 34 bytes for its own header and retains ECIES `NextKey` blocks. On relayed routes, `SRTT` and `LastActivity` reflect per-route end-to-end telemetry rather than the shared first-hop relay session.
+
+`WithOnPeerPathChanged(fn)` runs `fn(PeerRouteInfo)` on a single destination-owned goroutine when route installation, direct promotion, failover re-preparation, a Veil transport session install for an active next hop, or a `MigrationDomain` switch changes a peer's route summary. Events coalesce per `(network, remote)` up to 256 pending peers, and callback panics are recovered. Avoid calling `Destination.Close` or `Router.Close` synchronously from inside `fn`, because closing waits for the dispatcher goroutine to exit.
 
 ## Node lifecycle and observability (`node`, `observability`)
 

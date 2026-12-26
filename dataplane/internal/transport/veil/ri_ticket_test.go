@@ -3,6 +3,7 @@ package veil
 import (
 	"bytes"
 	"errors"
+	"math"
 	"slices"
 	"testing"
 	"time"
@@ -311,5 +312,33 @@ func TestRICacheTicketIdleGapPreservesValidTicket(t *testing.T) {
 	}
 	if _, _, err := freshIssuer.Open(freshTicket[:], aad, t0.Add(136*time.Minute)); !errors.Is(err, ErrRICacheTicketKeyUnknown) {
 		t.Fatalf("fresh Open past 135m = %v, want ErrRICacheTicketKeyUnknown", err)
+	}
+}
+
+func TestRICachePublishedExpiredOverflowSafe(t *testing.T) {
+	const (
+		marginSec = int64(RICacheRefreshMargin / time.Second)
+		skewSec   = int64(RICacheMaxFutureSkew / time.Second)
+	)
+	cases := []struct {
+		name         string
+		nowSec       int64
+		publishedSec int64
+		wantExpired  bool
+	}{
+		{"fresh", 1_760_000_000, 1_760_000_000, false},
+		{"just_before_margin", 1_760_000_000 + marginSec - 1, 1_760_000_000, false},
+		{"at_margin", 1_760_000_000 + marginSec, 1_760_000_000, true},
+		{"within_future_skew", 1_760_000_000, 1_760_000_000 + skewSec, false},
+		{"past_future_skew", 1_760_000_000, 1_760_000_000 + skewSec + 1, true},
+		{"max_int64_published", 1_760_000_000, math.MaxInt64, true},
+		{"min_int64_now_pos_pub", math.MinInt64, 1_760_000_000, true},
+		{"max_int64_now_pos_pub", math.MaxInt64, 1, true},
+		{"min_int64_pub_pos_now", 1, math.MinInt64, true},
+	}
+	for _, tc := range cases {
+		if got := riCachePublishedExpired(tc.nowSec, tc.publishedSec); got != tc.wantExpired {
+			t.Errorf("%s: riCachePublishedExpired(%d, %d) = %t, want %t", tc.name, tc.nowSec, tc.publishedSec, got, tc.wantExpired)
+		}
 	}
 }

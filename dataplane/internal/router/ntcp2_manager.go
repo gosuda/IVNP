@@ -582,6 +582,31 @@ func (m *NTCP2Manager) SessionViable(peer foundation.Hash) bool {
 	return m.HasSession(peer)
 }
 
+// InspectPeerSession returns a read-only snapshot of the active NTCP2 session
+// for peer without exposing mutable session state.
+func (m *NTCP2Manager) InspectPeerSession(peer foundation.Hash) (PeerSessionSnapshot, bool) {
+	if m == nil || m.contextErr() != nil {
+		return PeerSessionSnapshot{}, false
+	}
+	session := m.session(peer)
+	if session == nil {
+		return PeerSessionSnapshot{}, false
+	}
+	var lastActivity time.Time
+	if tracked, ok := session.Conn().(*ntcp2IdleConn); ok {
+		elapsed := max(time.Since(tracked.lastActivity()), 0)
+		now := time.Now()
+		if bindings := m.currentBindings(); bindings.Clock != nil {
+			now = bindings.Clock.Now()
+		}
+		lastActivity = now.Add(-elapsed)
+	}
+	return PeerSessionSnapshot{
+		Transport:    TransportNTCP2,
+		LastActivity: lastActivity,
+	}, true
+}
+
 func (m *NTCP2Manager) PreparedViableSession(peer foundation.Hash) (SessionSender, bool, bool) {
 	if m == nil || m.contextErr() != nil {
 		return nil, false, false

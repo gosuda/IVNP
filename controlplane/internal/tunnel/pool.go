@@ -372,6 +372,26 @@ func (p *Pool) HasOutbound(token dataplane.TunnelCircuitToken, now uint64) (Entr
 	return Entry{}, false
 }
 
+// LookupOutboundByCircuit returns the unexpired outbound Entry for token,
+// including draining outbound tunnels still transmitting in-flight routes
+// outside the selectable active set.
+func (p *Pool) LookupOutboundByCircuit(token dataplane.TunnelCircuitToken, now uint64) (Entry, bool) {
+	if entry, ok := p.HasOutbound(token, now); ok {
+		return entry, true
+	}
+	if p == nil || token == (dataplane.TunnelCircuitToken{}) {
+		return Entry{}, false
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	for _, entry := range p.tunnels {
+		if entry.Direction == Outbound && entry.Circuit == token && entry.Expires > now {
+			return entry, true
+		}
+	}
+	return Entry{}, false
+}
+
 func selectBestExpiry(entries []Entry, now uint64) (Entry, bool) {
 	var best Entry
 	ok := false

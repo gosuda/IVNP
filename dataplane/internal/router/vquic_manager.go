@@ -625,6 +625,8 @@ type vquicSession struct {
 	localCID                   [dataplanevquic.ConnIDLen]byte
 	peerCID                    [dataplanevquic.ConnIDLen]byte
 	socketGen                  uint64 // immutable connected-UDP socket epoch (0 for listening sockets)
+	admitGen                   uint64
+	resetGen                   uint64
 	sentClientRISHA256         [32]byte
 	sentClientRIIdentityDigest [32]byte
 	sentClientRIPublishedUnix  int64
@@ -1334,6 +1336,8 @@ type VQUICManager struct {
 var _ TransportManager = (*VQUICManager)(nil)
 var _ SessionProvider = (*VQUICManager)(nil)
 var _ SessionLivenessRegistry = (*VQUICManager)(nil)
+var _ PeerSessionInspector = (*VQUICManager)(nil)
+var _ SessionRoamingResetter = (*VQUICManager)(nil)
 var _ NTCP2PeerInspector = (*VQUICManager)(nil)
 
 // NewVQUICManager constructs a VQUIC transport manager without opening sockets.
@@ -1742,6 +1746,12 @@ func (m *VQUICManager) Close() error {
 		clear(m.peerTest.rejectedBobs)
 		m.recomputeNextProbeWorkLocked()
 		m.resetNATStateLocked()
+		if m.serverRICache != nil {
+			m.serverRICache.Clear()
+		}
+		if m.clientTicketCache != nil {
+			m.clientTicketCache.Clear()
+		}
 		m.mu.Unlock()
 
 		m.wipeAndUnregisterProbes(pendingProbes)
@@ -1832,6 +1842,44 @@ func (m *VQUICManager) SessionViable(peer foundation.Hash) bool {
 	return m.HasSession(peer)
 }
 
+// InspectPeerSession returns a read-only snapshot of the active VQUIC session
+// for peer without exposing mutable session state.
+func (m *VQUICManager) InspectPeerSession(peer foundation.Hash) (PeerSessionSnapshot, bool) {
+	if m == nil || m.contextErr() != nil {
+		return PeerSessionSnapshot{}, false
+	}
+	sess := m.session(peer)
+	if sess == nil {
+		return PeerSessionSnapshot{}, false
+	}
+	sess.mu.Lock()
+	if sess.closed || sess.draining {
+		sess.mu.Unlock()
+		return PeerSessionSnapshot{}, false
+	}
+	datagramCapable := sess.datagramCapable
+	var srtt time.Duration
+	if sess.hasRTT {
+		srtt = sess.srtt
+	}
+	lastNano := max(sess.lastActivityNano, sess.lastAppActivityNano)
+	sess.mu.Unlock()
+	var lastActivity time.Time
+	if lastNano != 0 {
+		now := m.now()
+		nowNano := m.monoNano(now)
+		elapsed := max(nowNano-lastNano, 0)
+		lastActivity = now.Add(-time.Duration(elapsed))
+	}
+	return PeerSessionSnapshot{
+		Transport:       TransportVQUIC,
+		DatagramCapable: datagramCapable,
+		PadSmallPackets: m.padSmallPackets,
+		SRTT:            srtt,
+		LastActivity:    lastActivity,
+	}, true
+}
+
 func (m *VQUICManager) PreparedViableSession(peer foundation.Hash) (SessionSender, bool, bool) {
 	if m == nil || m.contextErr() != nil {
 		return nil, false, false
@@ -1873,6 +1921,12 @@ func (m *VQUICManager) SetPeerAdmission(fn PeerAdmissionFunc) {
 		m.admitPeer.Store(&cb)
 	}
 	m.admissionGen.Add(1)
+	if m.serverRICache != nil {
+		m.serverRICache.Clear()
+	}
+	if m.clientTicketCache != nil {
+		m.clientTicketCache.Clear()
+	}
 	m.mu.Unlock()
 }
 
@@ -1893,12 +1947,6 @@ func (m *VQUICManager) currentPeerAdmission() PeerAdmissionFunc {
 func (m *VQUICManager) DisconnectPeer(peer foundation.Hash) int {
 	if m == nil {
 		return 0
-	}
-	if m.serverRICache != nil {
-		m.serverRICache.DeletePeer(peer)
-	}
-	if m.clientTicketCache != nil {
-		m.clientTicketCache.Delete(peer)
 	}
 	dropped := 0
 	if m.DropSession(peer) {
@@ -1954,6 +2002,12 @@ func (m *VQUICManager) DisconnectPeer(peer foundation.Hash) int {
 	if pinholeEvicted {
 		m.recomputeNextProbeWorkLocked()
 	}
+	if m.serverRICache != nil {
+		m.serverRICache.DeletePeer(peer)
+	}
+	if m.clientTicketCache != nil {
+		m.clientTicketCache.Delete(peer)
+	}
 	m.mu.Unlock()
 	if cancelDial != nil {
 		cancelDial(ErrPeerDenied)
@@ -1963,6 +2017,14 @@ func (m *VQUICManager) DisconnectPeer(peer foundation.Hash) int {
 		if m.DropSession(peer) {
 			dropped++
 		}
+		m.mu.Lock()
+		if m.serverRICache != nil {
+			m.serverRICache.DeletePeer(peer)
+		}
+		if m.clientTicketCache != nil {
+			m.clientTicketCache.Delete(peer)
+		}
+		m.mu.Unlock()
 	}
 	if draining != nil {
 		m.sendCloseFrame(draining)
@@ -2016,21 +2078,35 @@ func (m *VQUICManager) DropSession(peer foundation.Hash) bool {
 }
 
 // ResetSessions drops established VQUIC sessions, cancels in-flight dials, and
-// clears outbound-only connected UDP peers without closing the listening socket.
+// clears outbound-only connected UDP peers and RI caches without closing the
+// listening socket.
 //
 // +checklocksexclude:m.mu
 func (m *VQUICManager) ResetSessions() int {
+	return m.resetSessions(true)
+}
+
+// ResetSessionsForNetworkChange tears down established VQUIC sessions, cancels
+// in-flight dials, clears server RI cache entries, and resets NAT state after
+// an OS network change. On dedicated non-public networks it preserves client
+// RI-cache tickets whose local RouterInfo identity digest still matches; on
+// public anonymity networks (netId=2) it clears client tickets as well.
+//
+// +checklocksexclude:m.mu
+func (m *VQUICManager) ResetSessionsForNetworkChange() int {
 	if m == nil {
 		return 0
 	}
-	m.resetGen.Add(1)
-	if m.serverRICache != nil {
-		m.serverRICache.Clear()
-	}
-	if m.clientTicketCache != nil {
-		m.clientTicketCache.Clear()
+	return m.resetSessions(m.networkID == vquicPublicNetworkID)
+}
+
+// +checklocksexclude:m.mu
+func (m *VQUICManager) resetSessions(clearClientTickets bool) int {
+	if m == nil {
+		return 0
 	}
 	m.mu.Lock()
+	m.resetGen.Add(1)
 	sessions := make([]*vquicSession, 0, len(m.sessionsByPeer)+len(m.drainingByPeer))
 	for peer, sess := range m.sessionsByPeer {
 		sessions = append(sessions, sess)
@@ -2043,6 +2119,12 @@ func (m *VQUICManager) ResetSessions() int {
 	clear(m.sessionsByCID)
 	clear(m.sessionsByRemote)
 	m.publishSessionMapsLocked()
+	if m.serverRICache != nil {
+		m.serverRICache.Clear()
+	}
+	if clearClientTickets && m.clientTicketCache != nil {
+		m.clientTicketCache.Clear()
+	}
 	cancels := make([]context.CancelCauseFunc, 0, len(m.dialing))
 	for peer, pending := range m.dialing {
 		if pending.cancel != nil {
@@ -3383,6 +3465,8 @@ func (m *VQUICManager) openOutboundAttempt(
 	sess.peerSupportsPeerTestHelper = !m.outboundOnly && hasObserved && observedFlags&dataplanevquic.ObservedAddrFlagPeerTestHelper != 0
 	sess.datagramCapable = m.networkID != vquicPublicNetworkID && hasObserved && observedFlags&dataplanevquic.ObservedAddrFlagDatagram != 0
 	sess.socketGen = socketGen
+	sess.admitGen = admitGen
+	sess.resetGen = expectedResetGen
 	if socketGen != 0 {
 		sess.socketRemote = normalizeVQUICRemote(remoteAddr)
 	}
@@ -4709,9 +4793,6 @@ func (m *VQUICManager) handleInboundFinished(serverSCID [dataplanevquic.ConnIDLe
 			m.unregisterCID(serverSCID)
 			return true
 		}
-		if m.serverRICache != nil && len(rawClientRI) > 0 {
-			m.serverRICache.Put(peerInfo.Hash(), sha256.Sum256(rawClientRI), rawClientRI, int64(peerInfo.Published/1000), now)
-		}
 	}
 
 	var natKeepalive time.Duration
@@ -4720,6 +4801,8 @@ func (m *VQUICManager) handleInboundFinished(serverSCID [dataplanevquic.ConnIDLe
 	}
 	sess := m.newSessionWithKeepalive(peerInfo.Hash(), true, state.ServerSCID, state.ClientSCID, remote, state.Server1RTT, state.Client1RTT, 1, 0, now, natKeepalive)
 	sess.negotiatedGroup = negotiatedGroup
+	sess.admitGen = admitGen
+	sess.resetGen = expectedResetGen
 	sess.peerSupportsNATControl = clientSupportsNAT
 	sess.peerSupportsPeerTestHelper = clientSupportsHelper
 	sess.datagramCapable = clientSupportsDatagram
@@ -4739,13 +4822,16 @@ func (m *VQUICManager) handleInboundFinished(serverSCID [dataplanevquic.ConnIDLe
 	inPeer := m.sessionsByPeer[peerInfo.Hash()] == sess
 	inDrain := m.drainingByPeer[peerInfo.Hash()] == sess
 	stillPresent := inPeer || inDrain
-	staleSession := m.closed || m.admissionGen.Load() != admitGen || !stillPresent
+	staleSession := m.closed || m.admissionGen.Load() != admitGen || m.resetGen.Load() != expectedResetGen || !stillPresent
 	if staleSession {
 		m.mu.Unlock()
 		if stillPresent {
 			m.removeSession(sess)
 		}
 		return true
+	}
+	if !usedTicket && m.serverRICache != nil && len(rawClientRI) > 0 {
+		m.serverRICache.Put(peerInfo.Hash(), sha256.Sum256(rawClientRI), rawClientRI, int64(peerInfo.Published/1000), now)
 	}
 	_, completedTotal, _ := m.inboundPendingCountsLocked(netip.Addr{})
 	if completedTotal >= m.maxPending {
@@ -5219,14 +5305,23 @@ func (m *VQUICManager) storeReceivedRICacheTicket(sess *vquicSession, rawTicket 
 	}
 	var ticket [veil.RICacheTicketSize]byte
 	copy(ticket[:], rawTicket)
-	m.clientTicketCache.Put(sess.peer, veil.ClientRICacheEntry{
-		Ticket:                 ticket,
-		ClientRISHA256:         sess.sentClientRISHA256,
-		ClientRIIdentityDigest: sess.sentClientRIIdentityDigest,
-		ClientRIPublishedUnix:  sess.sentClientRIPublishedUnix,
-		ServerStaticPublic:     sess.serverStaticPub,
-	}, m.now())
-	clear(ticket[:])
+	defer clear(ticket[:])
+	now := m.now()
+	m.mu.RLock()
+	valid := !m.closed &&
+		m.sessionsByPeer[sess.peer] == sess &&
+		m.admissionGen.Load() == sess.admitGen &&
+		m.resetGen.Load() == sess.resetGen
+	if valid {
+		m.clientTicketCache.Put(sess.peer, veil.ClientRICacheEntry{
+			Ticket:                 ticket,
+			ClientRISHA256:         sess.sentClientRISHA256,
+			ClientRIIdentityDigest: sess.sentClientRIIdentityDigest,
+			ClientRIPublishedUnix:  sess.sentClientRIPublishedUnix,
+			ServerStaticPublic:     sess.serverStaticPub,
+		}, now)
+	}
+	m.mu.RUnlock()
 }
 
 // +checklocks:sess.mu

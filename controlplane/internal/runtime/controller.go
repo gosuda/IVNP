@@ -357,9 +357,10 @@ type destinationRuntime struct {
 	rxBandwidth *dataplane.RouterDestinationBandwidthLimiter
 	session     *dataplane.RouterDestinationSession
 	// +checklocks:maintenanceMu
-	unregister []func()
-	onRelease  func(*destinationRuntime)
-	now        func() uint64
+	unregister          []func()
+	hasPeerRouteWatcher bool
+	onRelease           func(*destinationRuntime)
+	now                 func() uint64
 	// +checklocks:publishMu
 	publishTimer *time.Timer
 	// +checklocks:changeMu
@@ -669,6 +670,7 @@ type Controller struct {
 	destinationWake          chan *destinationRuntime
 	destinationTunnelWake    chan *destinationRuntime
 	destinationPublishWake   chan *destinationRuntime
+	peerTransportWake        chan foundation.Hash
 	tunnelWake               chan struct{}
 	netdbSaveWake            chan struct{}
 	netdbExpiryWake          chan struct{}
@@ -699,6 +701,7 @@ type Controller struct {
 	lockRetryInterval     time.Duration
 	publishDebounce       time.Duration
 	lastNetDBSaveMillis   atomic.Uint64
+	peerRouteWatchers     atomic.Int32
 	promoted              atomic.Bool
 	bootstrapPoolsStarted atomic.Bool
 	draining              atomic.Bool
@@ -1783,6 +1786,17 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 		if nativeMux != nil {
 			canDialDirect = nativeMux.CanSend
 		}
+		notifyTransportSessionEstablished := func(peer foundation.Hash, inbound bool) {
+			if punchCoord != nil {
+				punchCoord.NotifySessionEstablished(peer, inbound)
+			}
+			if d != nil && d.peerRouteWatchers.Load() > 0 && d.peerTransportWake != nil {
+				select {
+				case d.peerTransportWake <- peer:
+				default:
+				}
+			}
+		}
 		if vquicConcrete != nil {
 			punchCoord = router.NewDirectPunchCoordinator(router.DirectPunchCoordinatorConfig{
 				LocalRouter:   bundle.Router.Hash,
@@ -1796,10 +1810,10 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 				Metrics:       registry,
 				Logger:        logger,
 			})
-			vquicConcrete.SetOnSessionEstablished(punchCoord.NotifySessionEstablished)
-			if vtlsConcrete != nil {
-				vtlsConcrete.SetOnSessionEstablished(punchCoord.NotifySessionEstablished)
-			}
+			vquicConcrete.SetOnSessionEstablished(notifyTransportSessionEstablished)
+		}
+		if vtlsConcrete != nil {
+			vtlsConcrete.SetOnSessionEstablished(notifyTransportSessionEstablished)
 		}
 		destinationFactory = &destinationRuntimeFactory{
 			cfg: &cfg, database: database, service: service, tunnels: tunnels, destinations: destinations,
@@ -1839,7 +1853,7 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 				if encrypted, ok := bundle.EncryptedLeaseSetPolicies[name]; ok {
 					policy = &encrypted
 				}
-				clientRuntime, createErr := destinationFactory.create(name, destination, policy, bundle.DestinationAddressPolicies[name], nil, nil, nil, false, nil, nil, onRelease)
+				clientRuntime, createErr := destinationFactory.create(name, destination, policy, bundle.DestinationAddressPolicies[name], nil, nil, nil, false, nil, nil, nil, onRelease)
 				if createErr != nil {
 					return nil, createErr
 				}
@@ -2053,6 +2067,7 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 		destinationWake:          make(chan *destinationRuntime, max(1, cfg.State.MaxDestinations)),
 		destinationTunnelWake:    make(chan *destinationRuntime, max(1, cfg.State.MaxDestinations)),
 		destinationPublishWake:   make(chan *destinationRuntime, max(1, cfg.State.MaxDestinations)),
+		peerTransportWake:        make(chan foundation.Hash, 64),
 		publicationWake:          make(chan struct{}, 1),
 		explorationWake:          make(chan struct{}, 1),
 		tunnelWake:               make(chan struct{}, 1),
@@ -2775,6 +2790,19 @@ func (d *Controller) destinationMaintenanceLoop() {
 			if runtime != nil {
 				d.maintainDestinationPublication(runtime)
 			}
+		case peer := <-d.peerTransportWake:
+			d.notifyPeerTransportChanged(peer)
+		}
+	}
+}
+
+func (d *Controller) notifyPeerTransportChanged(peer foundation.Hash) {
+	if d.peerRouteWatchers.Load() == 0 {
+		return
+	}
+	for _, rt := range d.clientRuntimeSnapshot() {
+		if rt.active() && rt.sender != nil {
+			rt.sender.NotifyNextHopTransportChanged(peer)
 		}
 	}
 }
@@ -3761,7 +3789,9 @@ func (d *Controller) NotifyNetworkChange(ctx context.Context, resetConnections b
 		return net.ErrClosed
 	}
 	if resetConnections {
-		if resetter, ok := transport.(dataplane.RouterSessionResetter); ok {
+		if roamResetter, ok := transport.(dataplane.RouterSessionRoamingResetter); ok {
+			roamResetter.ResetSessionsForNetworkChange()
+		} else if resetter, ok := transport.(dataplane.RouterSessionResetter); ok {
 			resetter.ResetSessions()
 		}
 		if maintainer != nil {
@@ -4441,6 +4471,9 @@ func (d *Controller) removeClientRuntime(target *destinationRuntime) {
 			copy(d.clientRuntimes[index:], d.clientRuntimes[index+1:])
 			d.clientRuntimes[len(d.clientRuntimes)-1] = nil
 			d.clientRuntimes = d.clientRuntimes[:len(d.clientRuntimes)-1]
+			if target.hasPeerRouteWatcher {
+				d.peerRouteWatchers.Add(-1)
+			}
 			break
 		}
 	}

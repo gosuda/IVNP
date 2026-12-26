@@ -1,8 +1,10 @@
 package router
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"slices"
 	"sync"
 	"sync/atomic"
 
@@ -49,6 +51,7 @@ type PreparedRouteReceipt struct {
 	responseVersion uint64
 	TunnelID        uint32
 	Direct          bool
+	Legacy          bool
 	probe           bool
 	Remote          foundation.Hash
 	Gateway         foundation.Hash
@@ -225,6 +228,7 @@ func (s *PreparedRouteSender) receiptForEntry(entry *preparedRouteEntry, probe b
 		TunnelID:        route.TunnelID,
 		Expires:         s.effectiveExpires(entry),
 		Direct:          route.Direct,
+		Legacy:          route.Legacy,
 		owner:           s.owner,
 		installation:    entry.installation,
 		responseVersion: entry.responseVersion,
@@ -691,6 +695,49 @@ func (s *PreparedRouteSender) HasRoute(remote foundation.Hash, generation uint64
 	defer s.routesMu.RUnlock()
 	route := s.routes[remote]
 	return route != nil && route.route.Generation == generation && s.effectiveExpires(route) > s.now()
+}
+
+// AppendRouteReceipts appends active non-expired prepared route receipts at
+// the current generation to dst in arbitrary order without sorting, letting
+// callers pass a stack-backed slice for zero-allocation inspection.
+//
+// +checklocksexclude:s.lifecycleMu
+// +checklocksexclude:s.routesMu
+func (s *PreparedRouteSender) AppendRouteReceipts(dst []PreparedRouteReceipt) []PreparedRouteReceipt {
+	if s == nil {
+		return dst
+	}
+	s.lifecycleMu.RLock()
+	defer s.lifecycleMu.RUnlock()
+	if s.released {
+		return dst
+	}
+	now := s.now()
+	s.routesMu.RLock()
+	for _, entry := range s.routes {
+		if entry == nil || entry.route.Generation != s.generation || s.effectiveExpires(entry) <= now {
+			continue
+		}
+		dst = append(dst, s.receiptForEntry(entry, false))
+	}
+	s.routesMu.RUnlock()
+	return dst
+}
+
+// RouteReceipts returns a deterministic snapshot of all active non-expired
+// prepared routes at the current generation, sorted by Remote hash.
+//
+// +checklocksexclude:s.lifecycleMu
+// +checklocksexclude:s.routesMu
+func (s *PreparedRouteSender) RouteReceipts() []PreparedRouteReceipt {
+	receipts := s.AppendRouteReceipts(nil)
+	if len(receipts) == 0 {
+		return nil
+	}
+	slices.SortFunc(receipts, func(a, b PreparedRouteReceipt) int {
+		return bytes.Compare(a.Remote[:], b.Remote[:])
+	})
+	return receipts
 }
 
 // +checklocksexclude:s.lifecycleMu

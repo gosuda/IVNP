@@ -13,6 +13,7 @@ import (
 	"sync"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	controlplanenetdb "gosuda.org/ivnp/controlplane/internal/netdb"
 	controlplanetunnel "gosuda.org/ivnp/controlplane/internal/tunnel"
@@ -490,6 +491,18 @@ func TestDirectPunchPreparedRouteConfirmedAndPromoteAndResolve(t *testing.T) {
 	sender.hasSession = func(peer foundation.Hash) bool {
 		return peer == directGateway || peer == foundation.Hash{99}
 	}
+	sender.inspectPeerSession = func(peer foundation.Hash) (dataplane.RouterPeerSessionSnapshot, bool) {
+		if peer == directGateway {
+			return dataplane.RouterPeerSessionSnapshot{
+				Transport:       dataplane.RouterTransportVQUIC,
+				DatagramCapable: true,
+				PadSmallPackets: true,
+				SRTT:            12 * time.Millisecond,
+				LastActivity:    time.UnixMilli(1_000),
+			}, true
+		}
+		return dataplane.RouterPeerSessionSnapshot{}, false
+	}
 	sender.recordDirectFailure(remote.Hash())
 
 	var migratedMu sync.Mutex
@@ -501,6 +514,12 @@ func TestDirectPunchPreparedRouteConfirmedAndPromoteAndResolve(t *testing.T) {
 		migratedPath = p
 		migratedMu.Unlock()
 	})
+	var routeEvents []destination.PeerRouteSnapshot
+	sender.SetOnPeerRouteChanged(func(snap destination.PeerRouteSnapshot) {
+		migratedMu.Lock()
+		routeEvents = append(routeEvents, snap)
+		migratedMu.Unlock()
+	})
 
 	// Mismatched peerRouter not present in LS2 must be rejected.
 	if err := sender.PromoteDirectRoute(t.Context(), remote.Hash(), foundation.Hash{99}); !errors.Is(err, dataplane.RouterErrLeaseSetUnavailable) {
@@ -508,7 +527,8 @@ func TestDirectPunchPreparedRouteConfirmedAndPromoteAndResolve(t *testing.T) {
 	}
 
 	// Valid peerRouter matching Lease[0].Gateway installs a confirmed route,
-	// clears directFailed, and invokes OnPathMigrated(ConnectionPathDirect).
+	// clears directFailed, and invokes OnPathMigrated(ConnectionPathDirect)
+	// and OnPeerRouteChanged.
 	if err := sender.PromoteDirectRoute(t.Context(), remote.Hash(), directGateway); err != nil {
 		t.Fatalf("PromoteDirectRoute() err = %v", err)
 	}
@@ -521,8 +541,298 @@ func TestDirectPunchPreparedRouteConfirmedAndPromoteAndResolve(t *testing.T) {
 	}
 	migratedMu.Lock()
 	gotRemote, gotPath := migratedRemote, migratedPath
+	eventsCopy := append([]destination.PeerRouteSnapshot(nil), routeEvents...)
 	migratedMu.Unlock()
 	if gotRemote != remote.Hash() || gotPath != destination.ConnectionPathDirect {
 		t.Fatalf("OnPathMigrated = (%x, %v), want (%x, direct)", gotRemote, gotPath, remote.Hash())
+	}
+	if len(eventsCopy) != 1 {
+		t.Fatalf("OnPeerRouteChanged count = %d, want 1", len(eventsCopy))
+	}
+	ev := eventsCopy[0]
+	routeMatch := ev.Remote == remote.Hash() && ev.Path == destination.ConnectionPathDirect && ev.OutboundHops == 0
+	transportMatch := ev.Transport == string(dataplane.RouterTransportVQUIC) && ev.UnreliableDatagrams
+	telemetryMatch := ev.RecommendedPayload == 1074 && ev.SRTT == 12*time.Millisecond
+	if !routeMatch || !transportMatch || !telemetryMatch {
+		t.Fatalf("OnPeerRouteChanged snapshot = %+v", ev)
+	}
+	// Re-promoting identical path must not emit a duplicate notification.
+	if err := sender.PromoteDirectRoute(t.Context(), remote.Hash(), directGateway); err != nil {
+		t.Fatalf("second PromoteDirectRoute() err = %v", err)
+	}
+	migratedMu.Lock()
+	afterDup := len(routeEvents)
+	migratedMu.Unlock()
+	if afterDup != 1 {
+		t.Fatalf("duplicate PromoteDirectRoute emitted extra event: count = %d, want 1", afterDup)
+	}
+	snap, found := sender.PeerRouteSnapshot(remote.Hash())
+	if !found {
+		t.Fatal("PeerRouteSnapshot(remote) = false, want true")
+	}
+	evNoSeq := ev
+	evNoSeq.Sequence = 0
+	if ev.Sequence == 0 || snap != evNoSeq {
+		t.Fatalf("PeerRouteSnapshot = %+v, OnPeerRouteChanged = %+v (seq=%d)", snap, ev, ev.Sequence)
+	}
+	all := sender.PeerRouteSnapshots()
+	if len(all) != 1 || all[0] != snap {
+		t.Fatalf("PeerRouteSnapshots = %+v, want [%+v]", all, snap)
+	}
+	// EvictGateway clears route and deduplication state cleanly.
+	sender.EvictGateway(directGateway)
+	if _, found := sender.PeerRouteSnapshot(remote.Hash()); found {
+		t.Fatal("PeerRouteSnapshot still found after EvictGateway")
+	}
+
+	// Verify NotifyNextHopTransportChanged fires OnPeerRouteChanged when the
+	// underlying transport flips (e.g. VTLS -> VQUIC) without reinstalling the route.
+	currentTransport := dataplane.RouterTransportVTLS
+	currentDatagram := false
+	sender.inspectPeerSession = func(peer foundation.Hash) (dataplane.RouterPeerSessionSnapshot, bool) {
+		if peer == directGateway {
+			return dataplane.RouterPeerSessionSnapshot{
+				Transport:       currentTransport,
+				DatagramCapable: currentDatagram,
+				PadSmallPackets: true,
+			}, true
+		}
+		return dataplane.RouterPeerSessionSnapshot{}, false
+	}
+	if err := sender.PromoteDirectRoute(t.Context(), remote.Hash(), directGateway); err != nil {
+		t.Fatalf("PromoteDirectRoute(VTLS) err = %v", err)
+	}
+	currentTransport = dataplane.RouterTransportVQUIC
+	currentDatagram = true
+	sender.NotifyNextHopTransportChanged(directGateway)
+	migratedMu.Lock()
+	lastEv := routeEvents[len(routeEvents)-1]
+	migratedMu.Unlock()
+	if lastEv.Transport != string(dataplane.RouterTransportVQUIC) || !lastEv.UnreliableDatagrams || lastEv.RecommendedPayload != dataplane.RouterShapedVQUICRecommendedPayload {
+		t.Fatalf("NotifyNextHopTransportChanged event = %+v, want VQUIC/unreliable/1074", lastEv)
+	}
+}
+
+func TestPeerRouteSnapshotRelayedIsolationAndCooldown(t *testing.T) {
+	t.Parallel()
+
+	sender, _, _ := routeControlFixture(t, nil)
+	remote, err := foundation.GenerateLocalDestination()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer remote.ReleaseSensitive()
+
+	firstHop := foundation.Hash{41}
+	relayedGateway := foundation.Hash{42}
+	outToken, err := sender.tunnels.RegisterOutbound(dataplane.TunnelOutboundCircuit{
+		ID:           155,
+		Owner:        sender.owner,
+		FirstHop:     firstHop,
+		NextTunnelID: 156,
+		ExpiresAt:    100_000,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { sender.tunnels.RemoveCircuit(outToken) })
+	sender.pool = controlplanetunnel.NewOwnedPool(sender.owner, 2)
+	if err := sender.pool.Add(controlplanetunnel.Entry{
+		ID:        155,
+		Owner:     sender.owner,
+		Circuit:   outToken,
+		Direction: controlplanetunnel.Outbound,
+		HopCount:  1,
+		Hops:      [8]foundation.Hash{firstHop},
+		Expires:   100_000,
+	}, 1_000); err != nil {
+		t.Fatal(err)
+	}
+
+	relayLastActivity := time.UnixMilli(9_999)
+	sender.inspectPeerSession = func(peer foundation.Hash) (dataplane.RouterPeerSessionSnapshot, bool) {
+		if peer == firstHop {
+			return dataplane.RouterPeerSessionSnapshot{
+				Transport:       dataplane.RouterTransportVQUIC,
+				DatagramCapable: true,
+				PadSmallPackets: true,
+				SRTT:            3 * time.Millisecond, // shared first-hop relay RTT; must NOT leak!
+				LastActivity:    relayLastActivity,    // shared relay activity; must NOT leak!
+			}, true
+		}
+		return dataplane.RouterPeerSessionSnapshot{}, false
+	}
+
+	var keyData [32]byte
+	keyData[0] = 7
+	if err := sender.execution.InstallRoute(dataplane.RouterPreparedRoute{
+		Owner:      sender.owner,
+		Remote:     remote.Hash(),
+		Gateway:    relayedGateway,
+		TunnelID:   88,
+		Circuit:    outToken,
+		Generation: 1,
+		Expires:    100_000,
+		KeyType:    foundation.CryptoX25519,
+		KeyData:    keyData[:],
+		Direct:     false,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	sender.pathPolicy.Mode = destination.PathDirectFirst
+	sender.recordDirectFailure(remote.Hash())
+
+	snap, ok := sender.PeerRouteSnapshot(remote.Hash())
+	if !ok {
+		t.Fatal("PeerRouteSnapshot(relayed) = false, want true")
+	}
+	if snap.Path != destination.ConnectionPathRelayed || snap.OutboundHops != 1 ||
+		snap.Transport != string(dataplane.RouterTransportVQUIC) || snap.UnreliableDatagrams ||
+		snap.RecommendedPayload != 1280 {
+		t.Fatalf("relayed PeerRouteSnapshot = %+v", snap)
+	}
+	if snap.SRTT != 0 || !snap.LastActivity.IsZero() {
+		t.Fatalf("relayed PeerRouteSnapshot leaked shared first-hop timing: SRTT=%v LastActivity=%v", snap.SRTT, snap.LastActivity)
+	}
+	if snap.DirectCooldownUntil.IsZero() {
+		t.Fatal("expected DirectCooldownUntil to be populated while direct failure cooldown is active")
+	}
+
+	// Recording end-to-end streaming RTT populates SRTT and LastActivity on the relayed route.
+	sender.ObserveRouteRTT(remote.Hash(), "", 85*time.Millisecond)
+	snap2, ok := sender.PeerRouteSnapshot(remote.Hash())
+	if !ok || snap2.SRTT != 85*time.Millisecond || snap2.LastActivity.IsZero() {
+		t.Fatalf("relayed PeerRouteSnapshot after ObserveRouteRTT = (%+v, %t), want SRTT=85ms and non-zero LastActivity", snap2, ok)
+	}
+
+	// Draining outbound tunnel (removed from active selectable set via MarkRelayedForReplacement
+	// or still unexpired in pool) must still resolve OutboundHops=1 and firstHop (not receipt.Gateway).
+	sender.pool.MarkRelayedForReplacement(1_000)
+	snapDraining, ok := sender.PeerRouteSnapshot(remote.Hash())
+	if !ok || snapDraining.OutboundHops != 1 || snapDraining.Transport != string(dataplane.RouterTransportVQUIC) {
+		t.Fatalf("draining outbound PeerRouteSnapshot = (%+v, %t), want hops=1 transport=vquic", snapDraining, ok)
+	}
+
+	// If outbound tunnel is completely absent from pool, nextHop must be cleared
+	// so inspectPeerSession NEVER probes an unrelated session to receipt.Gateway!
+	probedGateway := false
+	sender.inspectPeerSession = func(peer foundation.Hash) (dataplane.RouterPeerSessionSnapshot, bool) {
+		if peer == relayedGateway {
+			probedGateway = true
+			return dataplane.RouterPeerSessionSnapshot{Transport: dataplane.RouterTransportVTLS}, true
+		}
+		return dataplane.RouterPeerSessionSnapshot{}, false
+	}
+	sender.pool = controlplanetunnel.NewOwnedPool(sender.owner, 2)
+	snapMissing, ok := sender.PeerRouteSnapshot(remote.Hash())
+	if !ok || probedGateway || snapMissing.Transport != "" || snapMissing.OutboundHops != 1 {
+		t.Fatalf("missing outbound PeerRouteSnapshot = (%+v, %t, probedGateway=%t), want empty transport and no IBGW probe", snapMissing, ok, probedGateway)
+	}
+
+	// Legacy route over 0-hop VQUIC must report UnreliableDatagrams=false and RecommendedPayload=1280.
+	legacyRemote := foundation.Hash{99, 88}
+	zeroToken, err := sender.tunnels.RegisterOutbound(dataplane.TunnelOutboundCircuit{
+		ID: 199, Owner: sender.owner, ZeroHop: true, ExpiresAt: 100_000,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { sender.tunnels.RemoveCircuit(zeroToken) })
+	sender.inspectPeerSession = func(peer foundation.Hash) (dataplane.RouterPeerSessionSnapshot, bool) {
+		return dataplane.RouterPeerSessionSnapshot{
+			Transport:       dataplane.RouterTransportVQUIC,
+			DatagramCapable: true,
+			PadSmallPackets: true,
+		}, true
+	}
+	if err := sender.execution.InstallRoute(dataplane.RouterPreparedRoute{
+		Owner:      sender.owner,
+		Remote:     legacyRemote,
+		Gateway:    relayedGateway,
+		TunnelID:   89,
+		Circuit:    zeroToken,
+		Generation: 1,
+		Expires:    100_000,
+		Legacy:     true,
+		Direct:     true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	snapLegacy, ok := sender.PeerRouteSnapshot(legacyRemote)
+	if !ok || snapLegacy.UnreliableDatagrams || snapLegacy.RecommendedPayload != dataplane.RouterStandardVPNRecommendedPayload {
+		t.Fatalf("legacy PeerRouteSnapshot = (%+v, %t), want UnreliableDatagrams=false payload=1280", snapLegacy, ok)
+	}
+}
+
+func TestStartPreparationReleaseSensitiveNoDeadlock(t *testing.T) {
+	t.Parallel()
+
+	sender, _, _ := routeControlFixture(t, nil)
+	remote, err := foundation.GenerateLocalDestination()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer remote.ReleaseSensitive()
+
+	ls2, err := controlplanenetdb.NewLocalLeaseSet2(remote)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ls2.ReplaceInboundLeases([]foundation.NetworkDatabaseLease{
+		{Gateway: foundation.Hash{55}, TunnelID: 91, EndDate: 100_000},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	raw := make([]byte, foundation.NetworkDatabaseMaxLeaseSetBytes)
+	n, err := ls2.MarshalTo(raw, 1_000, remote.Sign)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sender.database.AdmitPrivateLeaseSet(sender.owner, foundation.I2NPDatabaseStoreMessage{
+		Key: remote.Hash(), Type: foundation.I2NPStoreLeaseSet2, Data: raw[:n],
+	}, 1_000); err != nil {
+		t.Fatal(err)
+	}
+
+	callbackStarted := make(chan struct{})
+	releaseCallback := make(chan struct{})
+	sender.SetOnPeerRouteChanged(func(destination.PeerRouteSnapshot) {
+		close(callbackStarted)
+		<-releaseCallback
+	})
+
+	// Start route preparation while racing ReleaseSensitive(): even if
+	// ReleaseSensitive() calls lifecycleMu.Lock() while the callback is still
+	// running, pending.done is already closed so PrepareDestination releases
+	// lifecycleMu.RLock() and ReleaseSensitive() does not deadlock.
+	prepDone := make(chan error, 1)
+	go func() {
+		prepDone <- sender.PrepareDestination(t.Context(), remote.Hash())
+	}()
+	select {
+	case <-callbackStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for OnPeerRouteChanged from startPreparation")
+	}
+	relDone := make(chan struct{})
+	go func() {
+		sender.ReleaseSensitive()
+		close(relDone)
+	}()
+	// PrepareDestination must return immediately while callback is still paused!
+	select {
+	case err := <-prepDone:
+		if err != nil {
+			t.Fatalf("PrepareDestination err = %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		close(releaseCallback)
+		t.Fatal("PrepareDestination blocked behind OnPeerRouteChanged callback (P0 teardown deadlock hazard)")
+	}
+	close(releaseCallback)
+	select {
+	case <-relDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("ReleaseSensitive deadlocked")
 	}
 }

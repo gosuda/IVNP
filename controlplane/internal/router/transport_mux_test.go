@@ -1841,3 +1841,101 @@ func TestTransportMuxFallbackStaggerForPair(t *testing.T) {
 		t.Fatalf("public (VTLS, VQUIC) stagger = %v, want %v", got, transportPublicFallbackStagger)
 	}
 }
+
+type muxInspectRoamingTransport struct {
+	muxTestTransport
+	snaps          map[foundation.Hash]dataplane.RouterPeerSessionSnapshot
+	resetCalls     int
+	roamResetCalls int
+}
+
+func (m *muxInspectRoamingTransport) InspectPeerSession(peer foundation.Hash) (dataplane.RouterPeerSessionSnapshot, bool) {
+	s, ok := m.snaps[peer]
+	return s, ok
+}
+
+func (m *muxInspectRoamingTransport) ResetSessions() int {
+	m.resetCalls++
+	return 1
+}
+
+func (m *muxInspectRoamingTransport) ResetSessionsForNetworkChange() int {
+	m.roamResetCalls++
+	return 2
+}
+
+type muxInspectResetOnlyTransport struct {
+	muxTestTransport
+	snaps      map[foundation.Hash]dataplane.RouterPeerSessionSnapshot
+	resetCalls int
+}
+
+func (m *muxInspectResetOnlyTransport) InspectPeerSession(peer foundation.Hash) (dataplane.RouterPeerSessionSnapshot, bool) {
+	s, ok := m.snaps[peer]
+	return s, ok
+}
+
+func (m *muxInspectResetOnlyTransport) ResetSessions() int {
+	m.resetCalls++
+	return 1
+}
+
+func TestTransportMuxInspectPeerSessionAndRoamingReset(t *testing.T) {
+	peerA := foundation.Hash{1}
+	peerB := foundation.Hash{2}
+	vquic := &muxInspectRoamingTransport{
+		snaps: map[foundation.Hash]dataplane.RouterPeerSessionSnapshot{
+			peerA: {Transport: dataplane.RouterTransportVQUIC, DatagramCapable: true, PadSmallPackets: true},
+		},
+	}
+	vtls := &muxInspectRoamingTransport{
+		snaps: map[foundation.Hash]dataplane.RouterPeerSessionSnapshot{
+			peerA: {Transport: dataplane.RouterTransportVTLS},
+			peerB: {Transport: dataplane.RouterTransportVTLS},
+		},
+	}
+	ntcp2 := &muxInspectResetOnlyTransport{
+		snaps: map[foundation.Hash]dataplane.RouterPeerSessionSnapshot{
+			peerB: {Transport: dataplane.RouterTransportNTCP2},
+		},
+	}
+	mux, err := NewTransportMux(TransportMuxConfig{
+		Database: controlplanenetdb.NewDatabase(foundation.Hash{}, 8),
+		VQUIC:    vquic,
+		VTLS:     vtls,
+		NTCP2:    ntcp2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Priority order: VQUIC wins over VTLS for peerA; VTLS wins over NTCP2 for peerB.
+	snapA, ok := mux.InspectPeerSession(peerA)
+	if !ok || snapA.Transport != dataplane.RouterTransportVQUIC || !snapA.DatagramCapable {
+		t.Fatalf("InspectPeerSession(peerA) = (%+v, %t), want VQUIC datagramCapable", snapA, ok)
+	}
+	snapB, ok := mux.InspectPeerSession(peerB)
+	if !ok || snapB.Transport != dataplane.RouterTransportVTLS {
+		t.Fatalf("InspectPeerSession(peerB) = (%+v, %t), want VTLS", snapB, ok)
+	}
+	if _, ok := mux.InspectPeerSession(foundation.Hash{99}); ok {
+		t.Fatal("InspectPeerSession(unknown) = true, want false")
+	}
+
+	// ResetSessionsForNetworkChange uses roaming reset on VQUIC/VTLS and falls back to ResetSessions on NTCP2.
+	if got := mux.ResetSessionsForNetworkChange(); got != 5 {
+		t.Fatalf("ResetSessionsForNetworkChange() = %d, want 5", got)
+	}
+	if vquic.roamResetCalls != 1 || vquic.resetCalls != 0 || vtls.roamResetCalls != 1 || vtls.resetCalls != 0 || ntcp2.resetCalls != 1 {
+		t.Fatalf("roaming reset counts mismatch: vquic=(%d,%d) vtls=(%d,%d) ntcp2=%d",
+			vquic.roamResetCalls, vquic.resetCalls, vtls.roamResetCalls, vtls.resetCalls, ntcp2.resetCalls)
+	}
+	// Full ResetSessions invokes ResetSessions across all managers.
+	if got := mux.ResetSessions(); got != 3 {
+		t.Fatalf("ResetSessions() = %d, want 3", got)
+	}
+	if vquic.resetCalls != 1 || vtls.resetCalls != 1 || ntcp2.resetCalls != 2 {
+		t.Fatalf("full reset counts mismatch: vquic=%d vtls=%d ntcp2=%d",
+			vquic.resetCalls, vtls.resetCalls, ntcp2.resetCalls)
+	}
+}

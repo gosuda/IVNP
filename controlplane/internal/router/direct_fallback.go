@@ -83,13 +83,18 @@ func (f *probeHandshakeFeedback) Established() {
 		return
 	}
 	var notifyRelayed foundation.Hash
+	var notifyRoute foundation.Hash
 	if promoted, ok := s.execution.PromoteProbeRoute(f.receipt); ok {
 		s.clearPathEvidence(promoted.Remote, promoted.Gateway, promoted.TunnelID, promoted.Direct)
 		s.notifyPreparedRoute(promoted.Remote)
+		notifyRoute = promoted.Remote
 		if !promoted.Direct && s.pathPolicy.Mode == destination.PathDirectFirst {
 			notifyRelayed = promoted.Remote
 		}
 		s.lifecycleMu.RUnlock()
+		if notifyRoute != (foundation.Hash{}) {
+			s.maybeNotifyPeerRouteChanged(notifyRoute)
+		}
 		if notifyRelayed != (foundation.Hash{}) && s.onRelayedEstablished != nil {
 			s.onRelayedEstablished(notifyRelayed)
 		}
@@ -619,11 +624,15 @@ func (s *StreamingTunnelSender) prepareSingleHandshakeLocked(ctx context.Context
 // +checklocksexclude:s.lifecycleMu
 func (s *StreamingTunnelSender) installConnectedDirectReplyRoute(ctx context.Context, remote foundation.Hash) bool {
 	s.lifecycleMu.RLock()
-	defer s.lifecycleMu.RUnlock()
 	if s.released {
+		s.lifecycleMu.RUnlock()
 		return false
 	}
 	_, ok := s.tryPrepareConnectedDirectReplyReceipt(ctx, remote)
+	s.lifecycleMu.RUnlock()
+	if ok {
+		s.maybeNotifyPeerRouteChanged(remote)
+	}
 	return ok
 }
 
@@ -812,6 +821,7 @@ func (s *StreamingTunnelSender) PromoteDirectRoute(ctx context.Context, remote, 
 		retry, err := s.promoteDirectRouteOnce(prepCtx, remote, peerRouter)
 		if err == nil {
 			s.notifyPathMigrated(remote, destination.ConnectionPathDirect)
+			s.maybeNotifyPeerRouteChanged(remote)
 			return nil
 		}
 		if !retry {

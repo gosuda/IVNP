@@ -31,8 +31,10 @@ var (
 )
 
 var (
-	_ dataplane.RouterPeerAdmissionUpdater = (*TransportMux)(nil)
-	_ dataplane.RouterPeerDisconnector     = (*TransportMux)(nil)
+	_ dataplane.RouterPeerAdmissionUpdater   = (*TransportMux)(nil)
+	_ dataplane.RouterPeerDisconnector       = (*TransportMux)(nil)
+	_ dataplane.RouterPeerSessionInspector   = (*TransportMux)(nil)
+	_ dataplane.RouterSessionRoamingResetter = (*TransportMux)(nil)
 )
 
 type preferredSessionManager interface {
@@ -275,6 +277,18 @@ func (m *TransportMux) DisconnectPeer(peer foundation.Hash) int {
 // future setups) and invokes SessionResetter.ResetSessions on every configured
 // transport manager without closing listening sockets.
 func (m *TransportMux) ResetSessions() int {
+	return m.resetSessions(false)
+}
+
+// ResetSessionsForNetworkChange cancels in-flight setup attempts and tears down
+// established sessions across every configured transport manager after an OS
+// network transition, preferring SessionRoamingResetter so client RI-cache
+// tickets are preserved when the local RouterInfo identity digest is unchanged.
+func (m *TransportMux) ResetSessionsForNetworkChange() int {
+	return m.resetSessions(true)
+}
+
+func (m *TransportMux) resetSessions(roaming bool) int {
 	if m == nil {
 		return 0
 	}
@@ -291,6 +305,12 @@ func (m *TransportMux) ResetSessions() int {
 	}
 	total := 0
 	for _, manager := range m.configuredManagers() {
+		if roaming {
+			if roamResetter, ok := manager.(dataplane.RouterSessionRoamingResetter); ok {
+				total += roamResetter.ResetSessionsForNetworkChange()
+				continue
+			}
+		}
 		if resetter, ok := manager.(dataplane.RouterSessionResetter); ok {
 			total += resetter.ResetSessions()
 		}
@@ -1007,6 +1027,26 @@ func (m *TransportMux) SessionViable(peer foundation.Hash) bool {
 		}
 	}
 	return false
+}
+
+// InspectPeerSession returns a read-only transport snapshot for the highest-
+// priority viable session currently established to peer.
+func (m *TransportMux) InspectPeerSession(peer foundation.Hash) (dataplane.RouterPeerSessionSnapshot, bool) {
+	if m == nil {
+		return dataplane.RouterPeerSessionSnapshot{}, false
+	}
+	ordered := [4]dataplane.RouterTransportManager{m.vquic, m.vtls, m.ntcp2, m.ssu2}
+	for _, manager := range ordered {
+		if manager == nil {
+			continue
+		}
+		if inspector, ok := manager.(dataplane.RouterPeerSessionInspector); ok {
+			if snap, found := inspector.InspectPeerSession(peer); found {
+				return snap, true
+			}
+		}
+	}
+	return dataplane.RouterPeerSessionSnapshot{}, false
 }
 
 func (m *TransportMux) sessionManager(_ context.Context, peer foundation.Hash) (dataplane.RouterTransportManager, bool, error) {

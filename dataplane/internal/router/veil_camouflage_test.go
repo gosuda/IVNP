@@ -1216,6 +1216,7 @@ func TestVQUICPaddedDirectSealAndZeroPeerCIDACKPiggybacking(t *testing.T) {
 
 	remote := netip.MustParseAddrPort("127.0.0.1:4433")
 	sess := mgr.newSession(foundation.Hash{0x55}, true, [dataplanevquic.ConnIDLen]byte{1}, [dataplanevquic.ConnIDLen]byte{}, remote, sendCipher, recvCipher, 1, 0, clock.Now())
+	t.Cleanup(sess.close)
 	sess.configureZeroCID(false, true, remote)
 	sess.datagramCapable = true
 
@@ -1310,4 +1311,353 @@ func TestVQUICPaddedDirectSealAndZeroPeerCIDACKPiggybacking(t *testing.T) {
 		t.Fatalf("S->C piggybacked wire len = %d, want <= 1250", wireLen)
 	}
 	releaseVQUICEgressPackets(pkts2)
+
+	// Verify fastRetransmitLostLocked also re-applies PadSmallPackets padding
+	// on lost 1040 B cells and stays <= 1250 B wire length.
+	if err := mgr.sendI2NP(t.Context(), sess, cellMsg); err != nil {
+		t.Fatalf("sendI2NP(fastRetx cell): %v", err)
+	}
+	sess.mu.Lock()
+	pkts3 := mgr.flushSessionTXLocked(sess, nowNano, nil)
+	if len(pkts3) != 1 {
+		sess.mu.Unlock()
+		releaseVQUICEgressPackets(pkts3)
+		t.Fatalf("fastRetx initial flush produced %d packets, want 1", len(pkts3))
+	}
+	releaseVQUICEgressPackets(pkts3)
+	lostPN := sess.inFlight[(sess.inFlightHead+sess.inFlightLen-1)&(len(sess.inFlight)-1)].pn
+	// Trigger fast-retransmit by advancing largestAckedPN beyond fast-retransmit gap.
+	sess.hasAckedPN = true
+	sess.largestAckedPN = lostPN + vquicFastRetransmitGap + 1
+	fastPkts := mgr.fastRetransmitLostLocked(sess, nowNano+int64(time.Second), nil)
+	sess.mu.Unlock()
+	if len(fastPkts) == 0 {
+		t.Fatal("expected fastRetransmitLostLocked to emit at least one packet")
+	}
+	sawPaddedFast := false
+	for i, pkt := range fastPkts {
+		if pkt.n > 1250 {
+			releaseVQUICEgressPackets(fastPkts)
+			t.Fatalf("fastRetx pkt[%d] wire len = %d, want <= 1250", i, pkt.n)
+		}
+		if pkt.n > unpaddedWireLen {
+			sawPaddedFast = true
+		}
+	}
+	releaseVQUICEgressPackets(fastPkts)
+	if !sawPaddedFast {
+		t.Fatalf("expected fastRetransmitLostLocked of 1040B cell under PadSmallPackets to be padded (> %d B)", unpaddedWireLen)
+	}
+}
+
+func TestVQUICShapedUnreliableDatagramRecommendedAndEscapeHatch(t *testing.T) {
+	clock := newAtomicTestClock(time.Unix(1_760_000_000, 0).UTC())
+	key, err := veil.GenerateX25519Key()
+	if err != nil {
+		t.Fatal(err)
+	}
+	shortID, _ := veil.ParseShortID("1122334455667788")
+	mgr, err := NewVQUICManager(VQUICManagerConfig{
+		Peers:           newTransportTestPeers(),
+		StaticPrivate:   key.Bytes(),
+		ShortID:         shortID,
+		NetworkID:       105,
+		AllowedSNIs:     []string{"fonts.gstatic.com"},
+		PadSmallPackets: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var secret [32]byte
+	for i := range secret {
+		secret[i] = byte(i + 7)
+	}
+	sendCipher, err := dataplanevquic.NewPacketCipher(veil.CipherSuiteAES128GCM, secret, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(sendCipher.Wipe)
+	recvCipher, err := dataplanevquic.NewPacketCipher(veil.CipherSuiteAES128GCM, secret, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(recvCipher.Wipe)
+	remote := netip.MustParseAddrPort("127.0.0.1:4433")
+	sess := mgr.newSession(foundation.Hash{0x66}, false, [dataplanevquic.ConnIDLen]byte{1}, [dataplanevquic.ConnIDLen]byte{2}, remote, sendCipher, recvCipher, 1, 0, clock.Now())
+	t.Cleanup(sess.close)
+	sess.datagramCapable = true
+
+	nowNano := mgr.monoNano(clock.Now())
+	exp := uint64(clock.Now().Add(time.Minute).UnixMilli())
+
+	// 1. Recommended 1074 B ProtocolSessionDatagram -> 1205 B I2NP -> 1208 B FrameDatagramLen:
+	//    fits in 1 shaped packet <= 1250 B WITH piggybacked ACK on C->S (8 B DCID).
+	fitMsg := foundation.I2NPMessage{
+		Header:  foundation.I2NPHeader{Type: foundation.I2NPTunnelGateway, ID: 101, Expiration: exp},
+		Payload: bytes.Repeat([]byte{0x31}, 1205-foundation.I2NPTransportHeaderLen),
+	}
+	if err := mgr.sendI2NPUnreliable(t.Context(), sess, fitMsg); err != nil {
+		t.Fatalf("shaped sendI2NPUnreliable(1205B): %v", err)
+	}
+	sess.mu.Lock()
+	unrelQueued := len(sess.unreliableFrames) - sess.unreliableHead
+	sess.ackPending = true
+	sess.ackPendingSinceNano = nowNano
+	sess.ackRanges = []dataplanevquic.ACKRange{{Start: 1, End: 5}}
+	fitPkts := mgr.flushSessionTXLocked(sess, nowNano, nil)
+	ackStillPending := sess.ackPending
+	sess.mu.Unlock()
+	if unrelQueued != 1 {
+		releaseVQUICEgressPackets(fitPkts)
+		t.Fatalf("shaped 1205B I2NP queued %d unreliable frames, want 1", unrelQueued)
+	}
+	if len(fitPkts) != 1 || ackStillPending || fitPkts[0].n > 1250 {
+		n := 0
+		if len(fitPkts) > 0 {
+			n = fitPkts[0].n
+		}
+		releaseVQUICEgressPackets(fitPkts)
+		t.Fatalf("shaped 1205B + ACK produced (pkts=%d, ackPending=%t, wireLen=%d), want (1, false, <=1250)", len(fitPkts), ackStillPending, n)
+	}
+	releaseVQUICEgressPackets(fitPkts)
+
+	// 2. 1280 B IPv6 VPN escape hatch (1411 B I2NP <= vquicMaxUnreliableDatagram):
+	//    remains a single unreliable FrameDatagramLen <= 1452 B UDP without reliable fragmentation.
+	ipv6Msg := foundation.I2NPMessage{
+		Header:  foundation.I2NPHeader{Type: foundation.I2NPTunnelGateway, ID: 102, Expiration: exp},
+		Payload: bytes.Repeat([]byte{0x60}, 1411-foundation.I2NPTransportHeaderLen),
+	}
+	if err := mgr.sendI2NPUnreliable(t.Context(), sess, ipv6Msg); err != nil {
+		t.Fatalf("shaped sendI2NPUnreliable(1411B): %v", err)
+	}
+	sess.mu.Lock()
+	ipv6Queued := len(sess.unreliableFrames) - sess.unreliableHead
+	ipv6Pkts := mgr.flushSessionTXLocked(sess, nowNano+int64(time.Millisecond), nil)
+	sess.mu.Unlock()
+	if ipv6Queued != 1 || len(ipv6Pkts) != 1 || ipv6Pkts[0].n > 1452 {
+		n := 0
+		if len(ipv6Pkts) > 0 {
+			n = ipv6Pkts[0].n
+		}
+		releaseVQUICEgressPackets(ipv6Pkts)
+		t.Fatalf("1411B IPv6 escape hatch produced (queued=%d, pkts=%d, wireLen=%d), want (1, 1, <=1452)", ipv6Queued, len(ipv6Pkts), n)
+	}
+	releaseVQUICEgressPackets(ipv6Pkts)
+
+	// 3. Oversized (> vquicMaxUnreliableDatagram) falls back to shaped reliable fragments <= 1250 B each.
+	oversizedMsg := foundation.I2NPMessage{
+		Header:  foundation.I2NPHeader{Type: foundation.I2NPTunnelGateway, ID: 103, Expiration: exp},
+		Payload: bytes.Repeat([]byte{0x77}, vquicMaxUnreliableDatagram+100),
+	}
+	if err := mgr.sendI2NPUnreliable(t.Context(), sess, oversizedMsg); err != nil {
+		t.Fatalf("shaped sendI2NPUnreliable(oversized): %v", err)
+	}
+	sess.mu.Lock()
+	unrelOversized := len(sess.unreliableFrames) - sess.unreliableHead
+	fragPkts := mgr.flushSessionTXLocked(sess, nowNano+2*int64(time.Millisecond), nil)
+	sess.mu.Unlock()
+	if unrelOversized != 0 || len(fragPkts) < 2 {
+		releaseVQUICEgressPackets(fragPkts)
+		t.Fatalf("oversized fallback produced (unrel=%d, pkts=%d), want (0, >=2)", unrelOversized, len(fragPkts))
+	}
+	for i, pkt := range fragPkts {
+		if pkt.n > 1250 {
+			releaseVQUICEgressPackets(fragPkts)
+			t.Fatalf("oversized shaped fragment[%d] wire len = %d, want <= 1250", i, pkt.n)
+		}
+	}
+	releaseVQUICEgressPackets(fragPkts)
+}
+
+func TestVeilResetSessionsForNetworkChangePreservesClientTicketsAndInspect(t *testing.T) {
+	clock := newAtomicTestClock(time.Unix(1_760_000_000, 0).UTC())
+	keyA, err := veil.GenerateX25519Key()
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyB, err := veil.GenerateX25519Key()
+	if err != nil {
+		t.Fatal(err)
+	}
+	shortID, _ := veil.ParseShortID("1122334455667788")
+	var srvStatic [32]byte
+	copy(srvStatic[:], keyB.PublicKey().Bytes())
+	peerB := foundation.Hash{0xaa, 0xbb}
+	idDigest := [32]byte{0x11, 0x22, 0x33}
+	changedDigest := [32]byte{0x99, 0x88, 0x77}
+	now := clock.Now()
+	ticketEntry := veil.ClientRICacheEntry{
+		Ticket:                 [veil.RICacheTicketSize]byte{1, 2, 3, 4},
+		ServerStaticPublic:     srvStatic,
+		ClientRIIdentityDigest: idDigest,
+		ClientRIPublishedUnix:  now.Unix(),
+		StoredAtUnixNano:       now.UnixNano(),
+	}
+
+	// Verify VQUICManager roaming reset vs full reset vs DisconnectPeer + InspectPeerSession.
+	vquicMgr, err := NewVQUICManager(VQUICManagerConfig{
+		Peers:           newTransportTestPeers(),
+		StaticPrivate:   keyA.Bytes(),
+		ShortID:         shortID,
+		NetworkID:       105,
+		AllowedSNIs:     []string{"fonts.gstatic.com"},
+		PadSmallPackets: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	vquicMgr.clientTicketCache.Put(peerB, ticketEntry, now)
+	vquicMgr.serverRICache.Put(peerB, [32]byte{1}, []byte("cached-ri"), now.Unix(), now)
+
+	vquicMgr.ResetSessionsForNetworkChange()
+	if _, _, ok := vquicMgr.serverRICache.Get(peerB, [32]byte{1}, now); ok {
+		t.Fatal("VQUIC ResetSessionsForNetworkChange must clear serverRICache")
+	}
+	if _, ok := vquicMgr.clientTicketCache.Get(peerB, srvStatic, idDigest, now); !ok {
+		t.Fatal("VQUIC ResetSessionsForNetworkChange must preserve clientTicketCache for unchanged identity digest")
+	}
+	// Changed local RouterInfo identity digest must still invalidate & evict the ticket.
+	if _, ok := vquicMgr.clientTicketCache.Get(peerB, srvStatic, changedDigest, now); ok {
+		t.Fatal("VQUIC clientTicketCache must invalidate ticket on changed identity digest")
+	}
+	// Re-seed and confirm full ResetSessions clears clientTicketCache.
+	vquicMgr.clientTicketCache.Put(peerB, ticketEntry, now)
+	vquicMgr.ResetSessions()
+	if _, ok := vquicMgr.clientTicketCache.Get(peerB, srvStatic, idDigest, now); ok {
+		t.Fatal("VQUIC ResetSessions must clear clientTicketCache")
+	}
+	// Re-seed and confirm DisconnectPeer immediately deletes clientTicketCache.
+	vquicMgr.clientTicketCache.Put(peerB, ticketEntry, now)
+	vquicMgr.DisconnectPeer(peerB)
+	if _, ok := vquicMgr.clientTicketCache.Get(peerB, srvStatic, idDigest, now); ok {
+		t.Fatal("VQUIC DisconnectPeer must delete clientTicketCache for revoked peer")
+	}
+
+	// Verify VTLSManager roaming reset vs full reset vs DisconnectPeer.
+	vtlsMgr, err := NewVTLSManager(VTLSManagerConfig{
+		Peers:           newTransportTestPeers(),
+		StaticPrivate:   keyA.Bytes(),
+		ShortID:         shortID,
+		NetworkID:       105,
+		AllowedSNIs:     []string{"fonts.gstatic.com"},
+		PadSmallRecords: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	vtlsMgr.clientTicketCache.Put(peerB, ticketEntry, now)
+	vtlsMgr.serverRICache.Put(peerB, [32]byte{2}, []byte("cached-ri"), now.Unix(), now)
+
+	vtlsMgr.ResetSessionsForNetworkChange()
+	if _, _, ok := vtlsMgr.serverRICache.Get(peerB, [32]byte{2}, now); ok {
+		t.Fatal("VTLS ResetSessionsForNetworkChange must clear serverRICache")
+	}
+	if _, ok := vtlsMgr.clientTicketCache.Get(peerB, srvStatic, idDigest, now); !ok {
+		t.Fatal("VTLS ResetSessionsForNetworkChange must preserve clientTicketCache for unchanged identity digest")
+	}
+	vtlsMgr.ResetSessions()
+	if _, ok := vtlsMgr.clientTicketCache.Get(peerB, srvStatic, idDigest, now); ok {
+		t.Fatal("VTLS ResetSessions must clear clientTicketCache")
+	}
+	vtlsMgr.clientTicketCache.Put(peerB, ticketEntry, now)
+	vtlsMgr.DisconnectPeer(peerB)
+	if _, ok := vtlsMgr.clientTicketCache.Get(peerB, srvStatic, idDigest, now); ok {
+		t.Fatal("VTLS DisconnectPeer must delete clientTicketCache for revoked peer")
+	}
+	// SetPeerAdmission must clear both clientTicketCache and serverRICache.
+	vquicMgr.clientTicketCache.Put(peerB, ticketEntry, now)
+	vquicMgr.serverRICache.Put(peerB, [32]byte{3}, []byte("cached-ri"), now.Unix(), now)
+	vquicMgr.SetPeerAdmission(nil)
+	if _, ok := vquicMgr.clientTicketCache.Get(peerB, srvStatic, idDigest, now); ok {
+		t.Fatal("VQUIC SetPeerAdmission must clear clientTicketCache")
+	}
+	if _, _, ok := vquicMgr.serverRICache.Get(peerB, [32]byte{3}, now); ok {
+		t.Fatal("VQUIC SetPeerAdmission must clear serverRICache")
+	}
+
+	// On public anonymity network (networkID=2), ResetSessionsForNetworkChange
+	// MUST clear clientTicketCache to prevent cross-network roaming linkability.
+	pubVQUIC, err := NewVQUICManager(VQUICManagerConfig{
+		Peers:              newTransportTestPeers(),
+		StaticPrivate:      keyA.Bytes(),
+		ShortID:            shortID,
+		NetworkID:          vquicPublicNetworkID,
+		AllowPublicNetwork: true,
+		AllowedSNIs:        []string{"fonts.gstatic.com"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubVQUIC.clientTicketCache.Put(peerB, ticketEntry, now)
+	pubVQUIC.ResetSessionsForNetworkChange()
+	if _, ok := pubVQUIC.clientTicketCache.Get(peerB, srvStatic, idDigest, now); ok {
+		t.Fatal("public VQUIC ResetSessionsForNetworkChange must clear clientTicketCache")
+	}
+
+	pubVTLS, err := NewVTLSManager(VTLSManagerConfig{
+		Peers:              newTransportTestPeers(),
+		StaticPrivate:      keyA.Bytes(),
+		ShortID:            shortID,
+		NetworkID:          vtlsPublicNetworkID,
+		AllowPublicNetwork: true,
+		AllowedSNIs:        []string{"fonts.gstatic.com"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubVTLS.clientTicketCache.Put(peerB, ticketEntry, now)
+	pubVTLS.ResetSessionsForNetworkChange()
+	if _, ok := pubVTLS.clientTicketCache.Get(peerB, srvStatic, idDigest, now); ok {
+		t.Fatal("public VTLS ResetSessionsForNetworkChange must clear clientTicketCache")
+	}
+
+	// Verify VQUICManager.InspectPeerSession covers active, unreliable app activity,
+	// SRTT, PadSmallPackets, and draining/closed exclusion.
+	vquicMgr.mu.Lock()
+	vquicMgr.ctx = t.Context()
+	vquicMgr.bindings.Clock = clock
+	vquicMgr.mu.Unlock()
+	var secret [32]byte
+	secret[0] = 9
+	sendC, err := dataplanevquic.NewPacketCipher(veil.CipherSuiteAES128GCM, secret, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(sendC.Wipe)
+	recvC, err := dataplanevquic.NewPacketCipher(veil.CipherSuiteAES128GCM, secret, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(recvC.Wipe)
+	remoteAddr := netip.MustParseAddrPort("127.0.0.1:4444")
+	sess := vquicMgr.newSession(peerB, false, [dataplanevquic.ConnIDLen]byte{3}, [dataplanevquic.ConnIDLen]byte{4}, remoteAddr, sendC, recvC, 1, 0, now)
+	t.Cleanup(sess.close)
+	sess.datagramCapable = true
+	sess.mu.Lock()
+	sess.hasRTT = true
+	sess.srtt = 18 * time.Millisecond
+	clock.Advance(5 * time.Second)
+	sess.lastAppActivityNano = vquicMgr.monoNano(clock.Now())
+	sess.mu.Unlock()
+	vquicMgr.mu.Lock()
+	vquicMgr.sessionsByPeer[peerB] = sess
+	vquicMgr.publishSessionMapsLocked()
+	vquicMgr.mu.Unlock()
+
+	snap, ok := vquicMgr.InspectPeerSession(peerB)
+	if !ok {
+		t.Fatal("VQUIC InspectPeerSession(peerB) = false, want true")
+	}
+	if snap.Transport != TransportVQUIC || !snap.DatagramCapable || !snap.PadSmallPackets || snap.SRTT != 18*time.Millisecond {
+		t.Fatalf("VQUIC InspectPeerSession = %+v", snap)
+	}
+	if !snap.LastActivity.Equal(clock.Now()) {
+		t.Fatalf("VQUIC LastActivity = %v, want %v (must reflect lastAppActivityNano)", snap.LastActivity, clock.Now())
+	}
+	sess.mu.Lock()
+	sess.draining = true
+	sess.mu.Unlock()
+	if _, ok := vquicMgr.InspectPeerSession(peerB); ok {
+		t.Fatal("VQUIC InspectPeerSession(draining) = true, want false")
+	}
 }
