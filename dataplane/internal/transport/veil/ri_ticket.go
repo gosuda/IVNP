@@ -306,14 +306,15 @@ func (r *RICacheTicketIssuer) Wipe() {
 
 // ClientRICacheEntry stores one server-issued RICacheTicket bound to the exact
 // local RouterInfo snapshot and server static key negotiated when issued.
+// All fields are pointer-free scalars so ClientRICache maps remain GC noscan.
 type ClientRICacheEntry struct {
 	Ticket                 [RICacheTicketSize]byte
 	ClientRISHA256         [32]byte
 	ClientRIIdentityDigest [32]byte
-	ClientRIPublishedUnix  int64
 	ServerStaticPublic     [32]byte
-	StoredAt               time.Time
-	lastUsedAt             time.Time
+	ClientRIPublishedUnix  int64
+	StoredAtUnixNano       int64
+	lastUsedAtUnixNano     int64
 }
 
 // ClientRICache is a bounded RAM-only LRU cache of server-issued RICacheTickets.
@@ -346,6 +347,7 @@ func (c *ClientRICache) Get(peer, serverStaticPub, curIdentityDigest [32]byte, n
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
+	nowNano := now.UnixNano()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	entry, ok := c.entries[peer]
@@ -357,7 +359,7 @@ func (c *ClientRICache) Get(peer, serverStaticPub, curIdentityDigest [32]byte, n
 		delete(c.entries, peer)
 		return ClientRICacheEntry{}, false
 	}
-	if now.Sub(entry.StoredAt) >= RICacheTicketMaxAge || entry.StoredAt.Sub(now) > RICacheMaxFutureSkew {
+	if riCacheEntryExpired(nowNano, entry.StoredAtUnixNano, true) {
 		clear(entry.Ticket[:])
 		delete(c.entries, peer)
 		return ClientRICacheEntry{}, false
@@ -370,7 +372,7 @@ func (c *ClientRICache) Get(peer, serverStaticPub, curIdentityDigest [32]byte, n
 			return ClientRICacheEntry{}, false
 		}
 	}
-	entry.lastUsedAt = now
+	entry.lastUsedAtUnixNano = nowNano
 	c.entries[peer] = entry
 	return entry, true
 }
@@ -383,10 +385,11 @@ func (c *ClientRICache) Put(peer [32]byte, entry ClientRICacheEntry, now time.Ti
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
-	if entry.StoredAt.IsZero() {
-		entry.StoredAt = now
+	nowNano := now.UnixNano()
+	if entry.StoredAtUnixNano == 0 {
+		entry.StoredAtUnixNano = nowNano
 	}
-	entry.lastUsedAt = now
+	entry.lastUsedAtUnixNano = nowNano
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if _, exists := c.entries[peer]; !exists && len(c.entries) >= c.maxEntries {
@@ -424,14 +427,14 @@ func (c *ClientRICache) Clear() {
 // +checklocks:c.mu
 func (c *ClientRICache) evictOldestLocked() {
 	var oldestKey [32]byte
-	var oldestTime time.Time
+	var oldestNano int64
 	first := true
 	for k, entry := range c.entries {
-		earlier := entry.lastUsedAt.Before(oldestTime)
-		tieBreak := entry.lastUsedAt.Equal(oldestTime) && bytes.Compare(k[:], oldestKey[:]) < 0
+		earlier := entry.lastUsedAtUnixNano < oldestNano
+		tieBreak := entry.lastUsedAtUnixNano == oldestNano && bytes.Compare(k[:], oldestKey[:]) < 0
 		if first || earlier || tieBreak {
 			oldestKey = k
-			oldestTime = entry.lastUsedAt
+			oldestNano = entry.lastUsedAtUnixNano
 			first = false
 		}
 	}
@@ -450,10 +453,10 @@ type ServerRICacheKey struct {
 }
 
 type serverRICacheEntry struct {
-	rawRI         []byte
-	publishedUnix int64
-	storedAt      time.Time
-	lastUsedAt    time.Time
+	rawRI              []byte
+	publishedUnix      int64
+	storedAtUnixNano   int64
+	lastUsedAtUnixNano int64
 }
 
 // ServerRICache is a bounded RAM-only cache of verified client RouterInfo blobs
@@ -486,6 +489,7 @@ func (s *ServerRICache) Put(peer, riSHA256 [32]byte, rawRI []byte, publishedUnix
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
+	nowNano := now.UnixNano()
 	key := ServerRICacheKey{Peer: peer, RISHA256: riSHA256}
 	owned := append([]byte(nil), rawRI...)
 	s.mu.Lock()
@@ -493,13 +497,13 @@ func (s *ServerRICache) Put(peer, riSHA256 [32]byte, rawRI []byte, publishedUnix
 	if prev, exists := s.entries[key]; exists {
 		clear(prev.rawRI)
 	} else if len(s.entries) >= s.maxEntries {
-		s.evictExpiredOrOldestLocked(now)
+		s.evictExpiredOrOldestLocked(nowNano)
 	}
 	s.entries[key] = serverRICacheEntry{
-		rawRI:         owned,
-		publishedUnix: publishedUnix,
-		storedAt:      now,
-		lastUsedAt:    now,
+		rawRI:              owned,
+		publishedUnix:      publishedUnix,
+		storedAtUnixNano:   nowNano,
+		lastUsedAtUnixNano: nowNano,
 	}
 }
 
@@ -512,6 +516,7 @@ func (s *ServerRICache) Get(peer, riSHA256 [32]byte, now time.Time) ([]byte, int
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
+	nowNano := now.UnixNano()
 	key := ServerRICacheKey{Peer: peer, RISHA256: riSHA256}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -519,12 +524,12 @@ func (s *ServerRICache) Get(peer, riSHA256 [32]byte, now time.Time) ([]byte, int
 	if !ok {
 		return nil, 0, false
 	}
-	if now.Sub(entry.storedAt) > RICacheTicketMaxAge || entry.storedAt.Sub(now) > RICacheMaxFutureSkew {
+	if riCacheEntryExpired(nowNano, entry.storedAtUnixNano, false) {
 		clear(entry.rawRI)
 		delete(s.entries, key)
 		return nil, 0, false
 	}
-	entry.lastUsedAt = now
+	entry.lastUsedAtUnixNano = nowNano
 	s.entries[key] = entry
 	return append([]byte(nil), entry.rawRI...), entry.publishedUnix, true
 }
@@ -558,36 +563,42 @@ func (s *ServerRICache) Clear() {
 }
 
 // +checklocks:s.mu
-func (s *ServerRICache) evictExpiredOrOldestLocked(now time.Time) {
-	evicted := false
+func (s *ServerRICache) evictExpiredOrOldestLocked(nowNano int64) {
+	var oldestKey ServerRICacheKey
+	var oldestNano int64
+	hasOldest := false
 	for k, entry := range s.entries {
-		if now.Sub(entry.storedAt) > RICacheTicketMaxAge || entry.storedAt.Sub(now) > RICacheMaxFutureSkew {
+		if riCacheEntryExpired(nowNano, entry.storedAtUnixNano, false) {
 			clear(entry.rawRI)
 			delete(s.entries, k)
-			evicted = true
+			continue
+		}
+		earlier := entry.lastUsedAtUnixNano < oldestNano
+		tieBreak := entry.lastUsedAtUnixNano == oldestNano && serverRICacheKeyLess(k, oldestKey)
+		if !hasOldest || earlier || tieBreak {
+			oldestKey = k
+			oldestNano = entry.lastUsedAtUnixNano
+			hasOldest = true
 		}
 	}
-	if evicted && len(s.entries) < s.maxEntries {
+	if len(s.entries) < s.maxEntries || !hasOldest {
 		return
 	}
-	var oldestKey ServerRICacheKey
-	var oldestTime time.Time
-	first := true
-	for k, entry := range s.entries {
-		earlier := entry.lastUsedAt.Before(oldestTime)
-		tieBreak := entry.lastUsedAt.Equal(oldestTime) && serverRICacheKeyLess(k, oldestKey)
-		if first || earlier || tieBreak {
-			oldestKey = k
-			oldestTime = entry.lastUsedAt
-			first = false
-		}
+	if entry, ok := s.entries[oldestKey]; ok {
+		clear(entry.rawRI)
 	}
-	if !first {
-		if entry, ok := s.entries[oldestKey]; ok {
-			clear(entry.rawRI)
-		}
-		delete(s.entries, oldestKey)
+	delete(s.entries, oldestKey)
+}
+
+func riCacheEntryExpired(nowNano, storedNano int64, inclusive bool) bool {
+	if storedNano > nowNano {
+		return uint64(storedNano)-uint64(nowNano) > uint64(RICacheMaxFutureSkew)
 	}
+	age := uint64(nowNano) - uint64(storedNano)
+	if inclusive {
+		return age >= uint64(RICacheTicketMaxAge)
+	}
+	return age > uint64(RICacheTicketMaxAge)
 }
 
 func serverRICacheKeyLess(a, b ServerRICacheKey) bool {

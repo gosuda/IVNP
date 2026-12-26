@@ -161,6 +161,13 @@ type veilLocalRIHashTracker struct {
 
 func (t *veilLocalRIHashTracker) Observe(info foundation.NetworkDatabaseRouterInfo) [32]byte {
 	riHash := sha256.Sum256(info.Bytes())
+	t.mu.Lock()
+	if riHash == t.curRIHash {
+		t.mu.Unlock()
+		return riHash
+	}
+	t.mu.Unlock()
+
 	idDigest := localRIIdentityDigest(info)
 	published := info.Published
 	t.mu.Lock()

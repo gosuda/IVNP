@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"gosuda.org/ivnp/dataplane/internal/transport/veil"
+	"gosuda.org/ivnp/internal/parallelism"
 	"gosuda.org/ivnp/internal/pool"
 )
 
@@ -47,6 +48,7 @@ type vtlsWriteReq struct {
 	inline      [frameHeaderLen]byte
 	useInline   bool
 	isKeepalive bool
+	isAppFrame  bool
 	keyUpdate   bool
 	requestUpd  bool
 	flushSync   bool
@@ -77,27 +79,45 @@ type vtlsWriteQueue struct {
 // carrying a continuous 3-byte-framed byte stream across full 16 KiB TLS 1.3
 // ApplicationData records.
 type Session struct {
-	conn net.Conn
+	// Read-mostly immutable handles and lifecycle flags (isolated from hot
+	// TX/RX per-record counters so readers never bounce against writeLoop).
+	conn                  net.Conn
+	clock                 func() time.Time
+	epoch                 time.Time
+	closeCh               chan struct{}
+	writeStop             chan struct{}
+	writeDone             chan struct{}
+	closed                atomic.Bool
+	writeClosed           atomic.Bool
+	pendingKeyUpdate      atomic.Bool
+	manualAppRelNano      atomic.Int64
+	padSmallRecords       bool
+	isServer              bool
+	clientSupportsRICache bool
+	negotiatedGroup       uint16
+	negotiatedSuite       uint16
+	closeOnce             sync.Once
 
-	// Owned exclusively by writeLoop until writeDone closes.
-	sendCipher      *TrafficCipher
-	clock           func() time.Time
-	epoch           time.Time
-	sentSinceRotate uint64
-	keyUpdateTarget uint64
-	shaper          veil.TrafficShaper
-	padSmallRecords bool
-	isServer        bool
-	sendRotations   atomic.Uint64
+	// Owned exclusively by writeLoop until writeDone closes (isolated from
+	// read-mostly fields and RX state).
+	_                parallelism.CacheLinePad
+	sendCipher       *TrafficCipher
+	sentSinceRotate  uint64
+	keyUpdateTarget  uint64
+	txBytesTotal     uint64
+	shaper           veil.TrafficShaper
+	sendRotations    atomic.Uint64
+	txBytes          atomic.Uint64
+	lastTxAppRelNano atomic.Int64
 
+	_          parallelism.CacheLinePad
 	writeQueue vtlsWriteQueue
-	closeCh    chan struct{}
-	writeStop  chan struct{}
-	writeDone  chan struct{}
 	writeErrMu sync.Mutex
 	// +checklocks:writeErrMu
 	writeErr error
 
+	// Isolated RX single-writer state (written only under readMu).
+	_      parallelism.CacheLinePad
 	readMu sync.Mutex
 	// +checklocks:readMu
 	recvCipher *TrafficCipher
@@ -114,28 +134,23 @@ type Session struct {
 	// +checklocks:readMu
 	plainEnd int
 	// +checklocks:readMu
+	rxBytesTotal uint64
+	// +checklocks:readMu
+	recordRxRelNano int64
+	// +checklocks:readMu
+	recordAppMarked bool
+	// +checklocks:readMu
 	readFramesActive bool
 	// +checklocks:readMu
 	wipePending bool
 
-	recvRotations          atomic.Uint64
-	totalBytes             atomic.Uint64
-	lastRxRelNano          atomic.Int64
-	lastAppActivityRelNano atomic.Int64
-	closed                 atomic.Bool
-	writeClosed            atomic.Bool
-	pendingKeyUpdate       atomic.Bool
-	clientSupportsRICache  bool
-	negotiatedGroup        uint16
-	negotiatedSuite        uint16
-	closeOnce              sync.Once
+	recvRotations    atomic.Uint64
+	rxBytes          atomic.Uint64
+	lastRxRelNano    atomic.Int64
+	lastRxAppRelNano atomic.Int64
 }
 
-func (s *Session) nextRecordPadLen(plainLen, maxExtra int, hasNonKeepalive bool) int {
-	if !s.padSmallRecords || !hasNonKeepalive {
-		return 0
-	}
-	nowNano := int64(s.clock().Sub(s.epoch))
+func (s *Session) nextRecordPadLenAt(plainLen, maxExtra int, nowNano int64) int {
 	if maxExtra <= 0 {
 		s.shaper.RecordTX(nowNano)
 		return 0
@@ -262,7 +277,7 @@ func (s *Session) TotalBytes() uint64 {
 	if s == nil {
 		return 0
 	}
-	return s.totalBytes.Load()
+	return s.txBytes.Load() + s.rxBytes.Load()
 }
 
 // LastRxTime returns the timestamp of the most recently authenticated inbound
@@ -280,7 +295,8 @@ func (s *Session) LastAppActivityTime() time.Time {
 	if s == nil {
 		return time.Time{}
 	}
-	return s.epoch.Add(time.Duration(s.lastAppActivityRelNano.Load()))
+	rel := max(s.lastTxAppRelNano.Load(), s.lastRxAppRelNano.Load(), s.manualAppRelNano.Load())
+	return s.epoch.Add(time.Duration(rel))
 }
 
 // RecordAppActivity records application-layer activity in the session clock domain.
@@ -288,7 +304,13 @@ func (s *Session) RecordAppActivity() {
 	if s == nil {
 		return
 	}
-	s.lastAppActivityRelNano.Store(int64(s.clock().Sub(s.epoch)))
+	rel := int64(s.clock().Sub(s.epoch))
+	for {
+		cur := s.manualAppRelNano.Load()
+		if rel <= cur || s.manualAppRelNano.CompareAndSwap(cur, rel) {
+			return
+		}
+	}
 }
 
 // RemoteAddr returns the remote TCP address.
@@ -389,9 +411,6 @@ func (s *Session) WriteFramePartsContext(ctx context.Context, frameType uint8, p
 	if err != nil {
 		return err
 	}
-	if frameType == FrameI2NP {
-		s.RecordAppActivity()
-	}
 	return s.enqueueWrite(ctx, req)
 }
 
@@ -410,9 +429,6 @@ func (s *Session) WriteFrameSync(ctx context.Context, frameType uint8, payload [
 	req, err := buildWriteReq(frameType, payload, nil, true)
 	if err != nil {
 		return err
-	}
-	if frameType == FrameI2NP {
-		s.RecordAppActivity()
 	}
 	if err := s.enqueueWrite(ctx, req); err != nil {
 		return err
@@ -437,11 +453,13 @@ func buildWriteReq(frameType uint8, part1, part2 []byte, flushSync bool) (vtlsWr
 		done = make(chan error, 1)
 	}
 	isKeepalive := frameType == FrameKeepalive
+	isAppFrame := frameType == FrameI2NP
 	if totalLen == 0 {
 		return vtlsWriteReq{
 			inline:      [frameHeaderLen]byte{frameType, 0, 0},
 			useInline:   true,
 			isKeepalive: isKeepalive,
+			isAppFrame:  isAppFrame,
 			flushSync:   flushSync,
 			done:        done,
 		}, nil
@@ -464,6 +482,7 @@ func buildWriteReq(frameType uint8, part1, part2 []byte, flushSync bool) (vtlsWr
 		lease:       lease,
 		n:           wireLen,
 		isKeepalive: isKeepalive,
+		isAppFrame:  isAppFrame,
 		flushSync:   flushSync,
 		done:        done,
 	}, nil
@@ -716,6 +735,7 @@ type vtlsWriterState struct {
 	recordsInBatch  int
 	dirtyHighWater  int
 	hasNonKeepalive bool
+	hasAppFrame     bool
 }
 
 func (w *vtlsWriterState) markDirty(end int) {
@@ -727,12 +747,23 @@ func (w *vtlsWriterState) markDirty(end int) {
 func (w *vtlsWriterState) sealCurrentRecord() error {
 	if w.plainLen == 0 {
 		w.hasNonKeepalive = false
+		w.hasAppFrame = false
 		return nil
 	}
 	hasNonKeepalive := w.hasNonKeepalive
+	hasAppFrame := w.hasAppFrame
 	w.hasNonKeepalive = false
+	w.hasAppFrame = false
 	maxExtra := min(maxAppRecordPayload-w.plainLen, len(w.wireBuf)-w.recStart-tlsRecordHeaderLen-w.plainLen-1-aeadTagLen)
-	padLen := w.s.nextRecordPadLen(w.plainLen, maxExtra, hasNonKeepalive)
+	wantPad := w.s.padSmallRecords && hasNonKeepalive
+	var nowNano int64
+	if wantPad || hasAppFrame {
+		nowNano = int64(w.s.clock().Sub(w.s.epoch))
+	}
+	padLen := 0
+	if wantPad {
+		padLen = w.s.nextRecordPadLenAt(w.plainLen, maxExtra, nowNano)
+	}
 	w.markDirty(w.recStart + tlsRecordHeaderLen + w.plainLen + 1 + padLen + aeadTagLen)
 	rec, err := w.s.sendCipher.SealRecordInPlaceWithPadding(w.wireBuf[w.recStart:], w.plainLen, padLen, veil.TLSRecordApplicationData)
 	if err != nil {
@@ -741,7 +772,11 @@ func (w *vtlsWriterState) sealCurrentRecord() error {
 	w.recStart += len(rec)
 	w.markDirty(w.recStart)
 	w.s.sentSinceRotate += uint64(w.plainLen + padLen)
-	w.s.totalBytes.Add(uint64(len(rec)))
+	w.s.txBytesTotal += uint64(len(rec))
+	w.s.txBytes.Store(w.s.txBytesTotal)
+	if hasAppFrame {
+		w.s.lastTxAppRelNano.Store(nowNano)
+	}
 	w.plainLen = 0
 	w.recordsInBatch++
 	return nil
@@ -783,7 +818,7 @@ func (w *vtlsWriterState) sendKeyUpdate(requestPeerUpdate bool) error {
 	return nil
 }
 
-func (w *vtlsWriterState) appendStream(data []byte, isKeepalive bool) error {
+func (w *vtlsWriterState) appendStream(data []byte, isKeepalive, isAppFrame bool) error {
 	for len(data) > 0 {
 		if w.plainLen == 0 && w.recStart+maxTLSRecordWire > len(w.wireBuf) {
 			if err := w.flushWire(); err != nil {
@@ -798,6 +833,9 @@ func (w *vtlsWriterState) appendStream(data []byte, isKeepalive bool) error {
 		w.plainLen += n
 		if !isKeepalive {
 			w.hasNonKeepalive = true
+		}
+		if isAppFrame {
+			w.hasAppFrame = true
 		}
 		data = data[n:]
 		if n < space {
@@ -856,7 +894,7 @@ func (w *vtlsWriterState) processReq(req vtlsWriteReq) error {
 			return nil
 		}
 	}
-	err := w.appendStream(data, req.isKeepalive)
+	err := w.appendStream(data, req.isKeepalive, req.isAppFrame)
 	req.release()
 	if err != nil {
 		w.failLoop(err, req.done)
@@ -956,6 +994,7 @@ func (s *Session) writeLoop() {
 		w.recordsInBatch = 0
 		w.dirtyHighWater = 0
 		w.hasNonKeepalive = false
+		w.hasAppFrame = false
 
 		err := w.runBurst(first)
 		dirty := w.dirtyHighWater
@@ -1079,8 +1118,9 @@ func (s *Session) nextFrameViewLocked() (uint8, []byte, []byte, *pool.Lease, err
 					clear(scrubView)
 					continue
 				}
-				if ft == FrameI2NP {
-					s.RecordAppActivity()
+				if ft == FrameI2NP && !s.recordAppMarked {
+					s.recordAppMarked = true
+					s.lastRxAppRelNano.Store(s.recordRxRelNano)
 				}
 				if flen == 0 {
 					return ft, nil, scrubView, nil, nil
@@ -1104,8 +1144,9 @@ func (s *Session) nextFrameViewLocked() (uint8, []byte, []byte, *pool.Lease, err
 				lease.ReleaseSensitive()
 				continue
 			}
-			if ft == FrameI2NP {
-				s.RecordAppActivity()
+			if ft == FrameI2NP && !s.recordAppMarked {
+				s.recordAppMarked = true
+				s.lastRxAppRelNano.Store(s.recordRxRelNano)
 			}
 			return ft, dst[:flen:flen], nil, lease, nil
 		}
@@ -1121,8 +1162,9 @@ func (s *Session) nextFrameViewLocked() (uint8, []byte, []byte, *pool.Lease, err
 			if ft == FrameKeepalive {
 				continue
 			}
-			if ft == FrameI2NP {
-				s.RecordAppActivity()
+			if ft == FrameI2NP && !s.recordAppMarked {
+				s.recordAppMarked = true
+				s.lastRxAppRelNano.Store(s.recordRxRelNano)
 			}
 			return ft, nil, nil, nil, nil
 		}
@@ -1138,8 +1180,9 @@ func (s *Session) nextFrameViewLocked() (uint8, []byte, []byte, *pool.Lease, err
 			lease.ReleaseSensitive()
 			continue
 		}
-		if ft == FrameI2NP {
-			s.RecordAppActivity()
+		if ft == FrameI2NP && !s.recordAppMarked {
+			s.recordAppMarked = true
+			s.lastRxAppRelNano.Store(s.recordRxRelNano)
 		}
 		return ft, dst[:flen:flen], nil, lease, nil
 	}
@@ -1192,8 +1235,12 @@ func (s *Session) readNextAppRecordLocked() error {
 		if openErr != nil {
 			return openErr
 		}
-		s.totalBytes.Add(uint64(tlsRecordHeaderLen + len(raw)))
-		s.lastRxRelNano.Store(int64(s.clock().Sub(s.epoch)))
+		rxRelNano := int64(s.clock().Sub(s.epoch))
+		s.rxBytesTotal += uint64(tlsRecordHeaderLen + len(raw))
+		s.rxBytes.Store(s.rxBytesTotal)
+		s.lastRxRelNano.Store(rxRelNano)
+		s.recordRxRelNano = rxRelNano
+		s.recordAppMarked = false
 		switch innerType {
 		case veil.TLSRecordHandshake:
 			err := s.handleInboundHandshakeLocked(plain)

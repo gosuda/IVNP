@@ -144,7 +144,9 @@ type VTLSManager struct {
 	// +checklocks:mu
 	drainingByPeer map[foundation.Hash]*vtlsDrainingEntry
 	// +checklocks:mu
-	dialing              map[foundation.Hash]*vtlsDialAttempt
+	dialing map[foundation.Hash]*vtlsDialAttempt
+	// +checklocks:mu
+	drainRNG             veil.SmallPadRNG
 	replay               *veil.ReplayRing
 	ticketIssuer         *veil.RICacheTicketIssuer
 	serverRICache        *veil.ServerRICache
@@ -262,6 +264,7 @@ func NewVTLSManager(config VTLSManagerConfig) (*VTLSManager, error) {
 		drainingSessions:   make(map[*dataplanevtls.Session]foundation.Hash),
 		drainingByPeer:     make(map[foundation.Hash]*vtlsDrainingEntry),
 		dialing:            make(map[foundation.Hash]*vtlsDialAttempt),
+		drainRNG:           veil.NewSmallPadRNG(),
 		replay:             veil.NewReplayRing(),
 		ticketIssuer:       veil.NewRICacheTicketIssuer(),
 		serverRICache:      veil.NewServerRICache(veil.RICacheServerMaxEntries),
@@ -1458,8 +1461,7 @@ func (m *VTLSManager) installContext(
 				writesClosed:      true,
 			}
 		} else {
-			rng := veil.NewSmallPadRNG()
-			overlap := veilRandDurationRange(&rng, vtlsDrainOverlapMin, vtlsDrainOverlapMax)
+			overlap := veilRandDurationRange(&m.drainRNG, vtlsDrainOverlapMin, vtlsDrainOverlapMax)
 			closeAt := nowNano + int64(overlap)
 			m.drainingByPeer[peer] = &vtlsDrainingEntry{
 				sess:              displaced,
@@ -1578,9 +1580,11 @@ func (m *VTLSManager) maintenanceLoop(ctx context.Context) {
 
 func (m *VTLSManager) tickMaintenance(ctx context.Context, keepaliveSnap []*dataplanevtls.Session) []*dataplanevtls.Session {
 	bindings := m.currentBindings()
-	now := time.Now()
+	var now time.Time
 	if bindings.Clock != nil {
 		now = bindings.Clock.Now()
+	} else {
+		now = time.Now()
 	}
 	nowNano := now.UnixNano()
 
@@ -1847,6 +1851,9 @@ func (m *VTLSManager) handleVTLSI2NP(peer foundation.Hash, data []byte) bool {
 }
 
 func (m *VTLSManager) handleVTLSRouterInfo(peer foundation.Hash, data []byte) bool {
+	if len(data) == 0 || len(data) > foundation.NetworkDatabaseMaxRouterInfoBytes {
+		return false
+	}
 	// ReadFrames borrows data from the session receive buffer and wipes it on
 	// return, so copy before parsing a RouterInfo that peers may retain.
 	owned := append([]byte(nil), data...)

@@ -299,8 +299,17 @@ func TestRICacheTicketIdleGapPreservesValidTicket(t *testing.T) {
 	if opened.ClientRouterHash != claims.ClientRouterHash {
 		t.Fatal("opened claims mismatch")
 	}
-	// Once past curRotatedAt + 135m (45m rotate + 90m TTL), curKey is fully dropped.
-	if _, _, err := issuer.Open(ticket[:], aad, t0.Add(136*time.Minute)); !errors.Is(err, ErrRICacheTicketKeyUnknown) {
-		t.Fatalf("Open past 135m = %v, want ErrRICacheTicketKeyUnknown", err)
+	// Verify a fresh issuer with NO intermediate Open/Issue calls drops curKey
+	// directly once past curRotatedAt + 135m (45m rotate + 90m TTL).
+	freshIssuer := NewRICacheTicketIssuer()
+	if _, err := freshIssuer.Issue(claims, aad, t0); err != nil {
+		t.Fatalf("fresh seed Issue: %v", err)
+	}
+	freshTicket, err := freshIssuer.Issue(claims, aad, tIssue)
+	if err != nil {
+		t.Fatalf("fresh Issue at +44m: %v", err)
+	}
+	if _, _, err := freshIssuer.Open(freshTicket[:], aad, t0.Add(136*time.Minute)); !errors.Is(err, ErrRICacheTicketKeyUnknown) {
+		t.Fatalf("fresh Open past 135m = %v, want ErrRICacheTicketKeyUnknown", err)
 	}
 }
