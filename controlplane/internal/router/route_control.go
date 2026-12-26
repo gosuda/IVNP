@@ -1021,20 +1021,19 @@ func (s *StreamingTunnelSender) maybeNotifyPeerRouteChanged(remote foundation.Ha
 	}
 }
 
-// maybeNotifyPeerRouteChangedForReceipt evaluates route-change notification for
-// receipt without acquiring s.lifecycleMu.RLock. Callers must already be
-// tracked by s.preparing (joined by ReleaseSensitive before state teardown).
-func (s *StreamingTunnelSender) maybeNotifyPeerRouteChangedForReceipt(receipt dataplane.RouterPreparedRouteReceipt) {
+// preparePeerRouteNotificationForReceipt evaluates route-change notification
+// for receipt without acquiring s.lifecycleMu.RLock or invoking the callback.
+// Callers must already be tracked by s.preparing (joined by ReleaseSensitive
+// before state teardown) and must invoke the returned callback only after
+// unblocking any waiters holding s.lifecycleMu.RLock.
+func (s *StreamingTunnelSender) preparePeerRouteNotificationForReceipt(receipt dataplane.RouterPreparedRouteReceipt) (destination.PeerRouteSnapshot, func(destination.PeerRouteSnapshot), bool) {
 	if s == nil || receipt.Remote == (foundation.Hash{}) || s.releasedFlag.Load() {
-		return
+		return destination.PeerRouteSnapshot{}, nil, false
 	}
 	if cb := s.onPeerRouteChanged.Load(); cb == nil || *cb == nil {
-		return
+		return destination.PeerRouteSnapshot{}, nil, false
 	}
-	snap, cb, notify := s.preparePeerRouteNotification(receipt)
-	if notify && cb != nil {
-		cb(snap)
-	}
+	return s.preparePeerRouteNotification(receipt)
 }
 
 // NotifyNextHopTransportChanged re-evaluates route-change notifications for any
@@ -1823,14 +1822,22 @@ func (s *StreamingTunnelSender) startPreparation(remote foundation.Hash) (*route
 		pending.err = err
 		delete(s.pending, key)
 		s.remoteMu.Unlock()
-		close(pending.done)
-		doneClosed = true
+		var (
+			notifySnap destination.PeerRouteSnapshot
+			notifyCB   func(destination.PeerRouteSnapshot)
+			shouldFire bool
+		)
 		if err == nil {
 			if !encrypted && lsRev != 0 && s.database.LeaseSetRevisionFor(s.owner, remote) == lsRev {
 				s.putRouteFastCache(remote, receipt, remote, lsRev)
 			}
 			s.notifyPreparedRoute(remote)
-			s.maybeNotifyPeerRouteChangedForReceipt(receipt)
+			notifySnap, notifyCB, shouldFire = s.preparePeerRouteNotificationForReceipt(receipt)
+		}
+		close(pending.done)
+		doneClosed = true
+		if shouldFire && notifyCB != nil {
+			notifyCB(notifySnap)
 		}
 	}()
 	return pending, dataplane.RouterPreparedRouteReceipt{}, nil
