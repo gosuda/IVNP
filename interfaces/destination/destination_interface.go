@@ -352,6 +352,9 @@ type PeerRouteSnapshot struct {
 	LastActivity        time.Time
 	DirectCooldownUntil time.Time
 	RouteGeneration     uint64
+	// Sequence is an internal monotonic per-sender emission sequence used to
+	// prevent out-of-order overwrites in asynchronous notification dispatchers.
+	Sequence uint64
 }
 
 // PeerRouteInspectableEndpoint reports point-in-time snapshots of active

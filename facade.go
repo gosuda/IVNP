@@ -653,7 +653,12 @@ func (r *Router) NewDestination(ctx context.Context, cfg DestinationConfig, opts
 			return nil
 		}
 		return func(snap destination.PeerRouteSnapshot) {
-			pathNotifier.enqueue(peerRouteInfoFromSnapshot(netName, snap))
+			if dom := netDomain[netName]; dom != nil {
+				if activeNet, ok := dom.ActiveNetwork(snap.Remote); ok && activeNet != netName {
+					return
+				}
+			}
+			pathNotifier.enqueue(peerRouteInfoFromSnapshot(netName, snap), snap.Sequence)
 		}
 	}
 	cleanupCreated := func(err error) error {
@@ -713,6 +718,17 @@ func (r *Router) NewDestination(ctx context.Context, cfg DestinationConfig, opts
 			netDomain[netName] = domEp
 			endpoints[netName] = domEp.Member(netName)
 		}
+		if pathNotifier != nil {
+			domRef := domEp
+			domRef.SetOnActiveNetworkChanged(func(remote Hash, targetNet string) {
+				ep := domRef.Member(targetNet)
+				if insp, ok := ep.(destination.PeerRouteInspectableEndpoint); ok {
+					if snap, found := insp.PeerRouteSnapshot(remote); found {
+						pathNotifier.enqueue(peerRouteInfoFromSnapshot(targetNet, snap), 0)
+					}
+				}
+			})
+		}
 	}
 	for _, name := range nets {
 		if netDomain[name] != nil {
@@ -763,6 +779,7 @@ func (r *Router) NewDestination(ctx context.Context, cfg DestinationConfig, opts
 	}
 	r.children[d] = struct{}{}
 	r.mu.Unlock()
+	pathNotifier.activate()
 	return d, nil
 }
 

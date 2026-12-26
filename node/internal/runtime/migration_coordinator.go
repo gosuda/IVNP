@@ -259,6 +259,23 @@ func (d *DomainEndpoint) Coordinator() *MigrationCoordinator {
 	return d.coordinator
 }
 
+// ActiveNetwork returns the domain's currently active member network for remote.
+func (d *DomainEndpoint) ActiveNetwork(remote foundation.Hash) (string, bool) {
+	if d == nil || d.routeTable == nil {
+		return "", false
+	}
+	return d.routeTable.ActiveNetwork(remote)
+}
+
+// SetOnActiveNetworkChanged registers a callback fired whenever the domain's
+// coordinator switches remote to a different active member network.
+func (d *DomainEndpoint) SetOnActiveNetworkChanged(fn func(remote foundation.Hash, network string)) {
+	if d == nil || d.coordinator == nil {
+		return
+	}
+	d.coordinator.SetOnActiveNetworkChanged(fn)
+}
+
 func (d *DomainEndpoint) Hash() foundation.Hash {
 	if d == nil || d.local == nil {
 		return foundation.Hash{}
@@ -442,15 +459,29 @@ type MigrationCoordinator struct {
 	wg      sync.WaitGroup
 
 	// Worker-owned state (never accessed outside runWorker).
-	epoch                time.Time
-	remotes              []remoteTrack
-	extraNetTracks       []netTrack
-	remoteIdx            map[foundation.Hash]uint32
-	downUntilNano        [maxInlineDomainNets]int64
-	extraDownUntilNano   []int64
-	candidateScratch     []destination.PathCandidateSnapshot
-	memberSnapScratch    []netMemberSnapshot
-	lastRouteEvictionGen uint64
+	epoch                  time.Time
+	remotes                []remoteTrack
+	extraNetTracks         []netTrack
+	remoteIdx              map[foundation.Hash]uint32
+	downUntilNano          [maxInlineDomainNets]int64
+	extraDownUntilNano     []int64
+	candidateScratch       []destination.PathCandidateSnapshot
+	memberSnapScratch      []netMemberSnapshot
+	lastRouteEvictionGen   uint64
+	onActiveNetworkChanged atomic.Pointer[func(foundation.Hash, string)]
+}
+
+// SetOnActiveNetworkChanged registers a callback fired whenever switchRemote
+// moves remote onto a different active member network.
+func (c *MigrationCoordinator) SetOnActiveNetworkChanged(fn func(remote foundation.Hash, network string)) {
+	if c == nil {
+		return
+	}
+	if fn == nil {
+		c.onActiveNetworkChanged.Store(nil)
+		return
+	}
+	c.onActiveNetworkChanged.Store(&fn)
 }
 
 type prepareKey struct {
@@ -1951,6 +1982,9 @@ func (c *MigrationCoordinator) switchRemote(slot uint32, targetIdx uint8, isFail
 	path := memberDefaultConnectionPath(c.memberByIdx(targetIdx))
 	if c.stream != nil {
 		c.stream.NotifyPathMigrated(rt.hash, targetNet, path)
+	}
+	if cb := c.onActiveNetworkChanged.Load(); cb != nil && *cb != nil {
+		(*cb)(rt.hash, targetNet)
 	}
 	// Single-owner accounting: increment strictly on target network's registry.
 	if int(targetIdx) < len(c.registries) && c.registries[targetIdx] != nil {

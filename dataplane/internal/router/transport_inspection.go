@@ -55,6 +55,18 @@ type SessionRoamingResetter interface {
 	ResetSessionsForNetworkChange() int
 }
 
+const (
+	// ShapedVQUICRecommendedPayload is the largest ProtocolSessionDatagram (241)
+	// application payload that fits inside one <= 1250 B shaped VQUIC UDP packet
+	// alongside ECIES/I2NP framing (131 B), FrameDatagramLen framing (3 B), and a
+	// piggybacked single-range ACK frame (<= 13 B) in both directions.
+	ShapedVQUICRecommendedPayload = vquicShapedTargetPayload - 3 - 131 - 13
+	// StandardVPNRecommendedPayload is the IPv6 minimum MTU (1280 B), which fits
+	// inside a single unshaped RFC 9221 VQUIC FrameDatagram (1411 B I2NP,
+	// <= 1452 B UDP) and streams cleanly over VTLS, NTCP2, SSU2, and tunnels.
+	StandardVPNRecommendedPayload = 1280
+)
+
 // PeerSessionSnapshot summarizes an active direct transport session to a peer
 // router without exposing mutable session state.
 type PeerSessionSnapshot struct {

@@ -59,16 +59,6 @@ func monoTimeNano(t, epoch time.Time) int64 {
 	return int64(t.Sub(epoch)) + routerMonoOffset
 }
 
-func timeFromMonoNano(ns int64, epoch time.Time) time.Time {
-	if ns == 0 {
-		return time.Time{}
-	}
-	if epoch.IsZero() {
-		epoch = routerMonoEpoch
-	}
-	return epoch.Add(time.Duration(ns - routerMonoOffset))
-}
-
 var (
 	errSharedStreamProtocol = errors.New("router: invalid shared stream protocol")
 	errSharedStreamKey      = errors.New("router: shared stream route requires 32-byte static key")

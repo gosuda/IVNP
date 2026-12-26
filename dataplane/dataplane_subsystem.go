@@ -310,6 +310,8 @@ const (
 	RouterPeerTransportSSU2                 = router.PeerTransportSSU2
 	RouterPeerTransportVQUIC                = router.PeerTransportVQUIC
 	RouterPeerTransportVTLS                 = router.PeerTransportVTLS
+	RouterShapedVQUICRecommendedPayload     = router.ShapedVQUICRecommendedPayload
+	RouterStandardVPNRecommendedPayload     = router.StandardVPNRecommendedPayload
 	RouterStreamProtocolNTCP2               = router.StreamProtocolNTCP2
 	RouterStreamProtocolVTLS                = router.StreamProtocolVTLS
 	RouterTransportNTCP2                    = router.TransportNTCP2

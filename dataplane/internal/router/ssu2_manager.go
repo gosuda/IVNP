@@ -2119,10 +2119,16 @@ func (m *SSU2Manager) InspectPeerSession(peer foundation.Hash) (PeerSessionSnaps
 	if !viable {
 		return PeerSessionSnapshot{}, false
 	}
+	var lastActivity time.Time
+	if lastNano := session.lastActivityNano.Load(); lastNano != 0 {
+		now := m.now()
+		elapsed := max(ssu2MonoNano(now)-lastNano, 0)
+		lastActivity = now.Add(-time.Duration(elapsed))
+	}
 	return PeerSessionSnapshot{
 		Transport:    TransportSSU2,
 		SRTT:         srtt,
-		LastActivity: timeFromMonoNano(session.lastActivityNano.Load(), time.Time{}),
+		LastActivity: lastActivity,
 	}, true
 }
 

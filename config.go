@@ -209,9 +209,12 @@ type DestinationConfig struct {
 	// boundaries over disjoint subsets of Networks.
 	MigrationDomains []MigrationDomain
 	// OnPeerPathChanged optionally registers a callback invoked asynchronously
-	// on a single destination-owned goroutine whenever a remote peer's active
-	// route path, underlying next-hop transport, or unreliable datagram
-	// capability changes. Callbacks must not call Destination.Close
+	// on a single destination-owned goroutine on route installation, promotion,
+	// failover re-preparation, Veil transport-session establishment for an
+	// active next hop, or MigrationDomain active-network switches when the
+	// observed path, next-hop transport, unreliable datagram capability, or
+	// recommended payload changes. Silent route expiry does not emit
+	// notifications. Callbacks must not call Destination.Close or Router.Close
 	// synchronously.
 	OnPeerPathChanged func(PeerRouteInfo)
 }
@@ -625,11 +628,14 @@ func WithRoutePolicy(policy RoutePolicy) DestinationOption {
 	}
 }
 
-// WithOnPeerPathChanged registers an asynchronous callback fired whenever a
-// remote peer's active route path, next-hop transport, or unreliable datagram
-// capability changes on any bound network. Callbacks run sequentially on one
-// destination-owned goroutine with panic containment and bounded coalescing;
-// callbacks must not call Destination.Close synchronously.
+// WithOnPeerPathChanged registers an asynchronous callback fired on route
+// installation, promotion, failover re-preparation, Veil transport-session
+// establishment for an active next hop, or MigrationDomain active-network
+// switches when the observed path, next-hop transport, unreliable datagram
+// capability, or recommended payload changes. Silent route expiry does not emit
+// notifications. Callbacks run sequentially on one destination-owned goroutine
+// with panic containment and bounded lossy coalescing; callbacks must not call
+// Destination.Close or Router.Close synchronously.
 func WithOnPeerPathChanged(fn func(PeerRouteInfo)) DestinationOption {
 	return func(c *DestinationConfig) {
 		c.OnPeerPathChanged = fn

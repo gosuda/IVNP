@@ -594,7 +594,12 @@ func (m *NTCP2Manager) InspectPeerSession(peer foundation.Hash) (PeerSessionSnap
 	}
 	var lastActivity time.Time
 	if tracked, ok := session.Conn().(*ntcp2IdleConn); ok {
-		lastActivity = tracked.lastActivity()
+		elapsed := max(time.Since(tracked.lastActivity()), 0)
+		now := time.Now()
+		if bindings := m.currentBindings(); bindings.Clock != nil {
+			now = bindings.Clock.Now()
+		}
+		lastActivity = now.Add(-elapsed)
 	}
 	return PeerSessionSnapshot{
 		Transport:    TransportNTCP2,

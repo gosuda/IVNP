@@ -51,6 +51,7 @@ type PreparedRouteReceipt struct {
 	responseVersion uint64
 	TunnelID        uint32
 	Direct          bool
+	Legacy          bool
 	probe           bool
 	Remote          foundation.Hash
 	Gateway         foundation.Hash
@@ -227,6 +228,7 @@ func (s *PreparedRouteSender) receiptForEntry(entry *preparedRouteEntry, probe b
 		TunnelID:        route.TunnelID,
 		Expires:         s.effectiveExpires(entry),
 		Direct:          route.Direct,
+		Legacy:          route.Legacy,
 		owner:           s.owner,
 		installation:    entry.installation,
 		responseVersion: entry.responseVersion,

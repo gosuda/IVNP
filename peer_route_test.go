@@ -270,6 +270,8 @@ func TestPeerRouteInfoDirectVTLS(t *testing.T) {
 }
 
 func TestPeerPathNotifierCoalescingOverflowPanicAndClose(t *testing.T) {
+	// Verify coalescing, out-of-order sequence rejection, pre-activation gating,
+	// overflow bounding, panic containment, and clean close.
 	gate := make(chan struct{})
 	started := make(chan struct{})
 	deliveredCh := make(chan PeerRouteInfo, maxPendingPeerPathEvents+64)
@@ -284,16 +286,17 @@ func TestPeerPathNotifierCoalescingOverflowPanicAndClose(t *testing.T) {
 		deliveredCh <- info
 	})
 	defer notifier.close()
+	notifier.activate()
 
 	// Enqueue initial event to block worker on gate.
 	h0 := Hash{1}
-	notifier.enqueue(PeerRouteInfo{Network: "net", Remote: h0, Path: ConnectionPathRelayed})
+	notifier.enqueue(PeerRouteInfo{Network: "net", Remote: h0, Path: ConnectionPathRelayed}, 1)
 	<-started
 
 	// While worker is blocked, enqueue rapid state changes for h1 -> must coalesce to latest state.
 	h1 := Hash{2}
-	notifier.enqueue(PeerRouteInfo{Network: "net", Remote: h1, Path: ConnectionPathRelayed})
-	notifier.enqueue(PeerRouteInfo{Network: "net", Remote: h1, Path: ConnectionPathDirect, Transport: TransportVQUIC, UnreliableDatagrams: true, RecommendedPayload: 1074})
+	notifier.enqueue(PeerRouteInfo{Network: "net", Remote: h1, Path: ConnectionPathRelayed}, 2)
+	notifier.enqueue(PeerRouteInfo{Network: "net", Remote: h1, Path: ConnectionPathDirect, Transport: TransportVQUIC, UnreliableDatagrams: true, RecommendedPayload: 1074}, 3)
 
 	// Flood beyond maxPendingPeerPathEvents to verify bounded memory & oldest eviction.
 	for i := range maxPendingPeerPathEvents + 32 {
@@ -301,7 +304,7 @@ func TestPeerPathNotifierCoalescingOverflowPanicAndClose(t *testing.T) {
 		h[0] = byte(i >> 8)
 		h[1] = byte(i)
 		h[2] = 0xff
-		notifier.enqueue(PeerRouteInfo{Network: "flood", Remote: h, Path: ConnectionPathRelayed})
+		notifier.enqueue(PeerRouteInfo{Network: "flood", Remote: h, Path: ConnectionPathRelayed}, uint64(10+i))
 	}
 	notifier.mu.Lock()
 	pendingLen := len(notifier.pending)
@@ -319,7 +322,7 @@ func TestPeerPathNotifierCoalescingOverflowPanicAndClose(t *testing.T) {
 		t.Fatal("expected subsequent callbacks to be delivered after contained panic")
 	}
 
-	// Verify coalescing on a clean notifier where h1 is not evicted.
+	// Verify coalescing AND out-of-order sequence rejection on a clean notifier.
 	cDone := make(chan struct{})
 	var cMu sync.Mutex
 	var cGot []PeerRouteInfo
@@ -339,10 +342,12 @@ func TestPeerPathNotifierCoalescingOverflowPanicAndClose(t *testing.T) {
 			close(cDone)
 		}
 	})
-	n2.enqueue(PeerRouteInfo{Network: "net", Remote: Hash{10}, Path: ConnectionPathRelayed})
+	n2.activate()
+	n2.enqueue(PeerRouteInfo{Network: "net", Remote: Hash{10}, Path: ConnectionPathRelayed}, 1)
 	<-cStarted
-	n2.enqueue(PeerRouteInfo{Network: "net", Remote: Hash{11}, Path: ConnectionPathRelayed})
-	n2.enqueue(PeerRouteInfo{Network: "net", Remote: Hash{11}, Path: ConnectionPathDirect, Transport: TransportVQUIC})
+	// Enqueue newer seq=5 Direct, then stale seq=3 Relayed -> Direct must win!
+	n2.enqueue(PeerRouteInfo{Network: "net", Remote: Hash{11}, Path: ConnectionPathDirect, Transport: TransportVQUIC}, 5)
+	n2.enqueue(PeerRouteInfo{Network: "net", Remote: Hash{11}, Path: ConnectionPathRelayed, Transport: TransportVTLS}, 3)
 	close(cGate)
 	select {
 	case <-cDone:
@@ -354,5 +359,25 @@ func TestPeerPathNotifierCoalescingOverflowPanicAndClose(t *testing.T) {
 	defer cMu.Unlock()
 	if len(cGot) != 2 || cGot[1].Remote != (Hash{11}) || cGot[1].Path != ConnectionPathDirect || cGot[1].Transport != TransportVQUIC {
 		t.Fatalf("coalesced delivery = %+v, want 2 events with latest Direct/VQUIC for Hash{11}", cGot)
+	}
+
+	// Verify pre-activation gating: buffered events must NOT fire if closed before activate().
+	var preFired atomic.Bool
+	n3 := newPeerPathNotifier(func(PeerRouteInfo) {
+		preFired.Store(true)
+	})
+	n3.enqueue(PeerRouteInfo{Network: "net", Remote: Hash{12}, Path: ConnectionPathDirect}, 1)
+	n3.close()
+	if preFired.Load() {
+		t.Fatal("callback fired before peerPathNotifier.activate()")
+	}
+
+	// Verify nil Destination receiver and zero Hash return false/nil cleanly.
+	var nilDest *Destination
+	if _, ok := nilDest.PeerRouteInfo("", Hash{1}); ok {
+		t.Fatal("nil Destination.PeerRouteInfo = true, want false")
+	}
+	if routes := nilDest.PeerRoutes(""); routes != nil {
+		t.Fatalf("nil Destination.PeerRoutes = %+v, want nil", routes)
 	}
 }

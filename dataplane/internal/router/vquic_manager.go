@@ -1854,11 +1854,14 @@ func (m *VQUICManager) InspectPeerSession(peer foundation.Hash) (PeerSessionSnap
 	if sess.hasRTT {
 		srtt = sess.srtt
 	}
-	lastNano := sess.lastActivityNano
+	lastNano := max(sess.lastActivityNano, sess.lastAppActivityNano)
 	sess.mu.Unlock()
 	var lastActivity time.Time
 	if lastNano != 0 {
-		lastActivity = timeFromMonoNano(lastNano, m.epoch)
+		now := m.now()
+		nowNano := m.monoNano(now)
+		elapsed := max(nowNano-lastNano, 0)
+		lastActivity = now.Add(-time.Duration(elapsed))
 	}
 	return PeerSessionSnapshot{
 		Transport:       TransportVQUIC,
@@ -1911,6 +1914,12 @@ func (m *VQUICManager) SetPeerAdmission(fn PeerAdmissionFunc) {
 	}
 	m.admissionGen.Add(1)
 	m.mu.Unlock()
+	if m.serverRICache != nil {
+		m.serverRICache.Clear()
+	}
+	if m.clientTicketCache != nil {
+		m.clientTicketCache.Clear()
+	}
 }
 
 func (m *VQUICManager) currentPeerAdmission() PeerAdmissionFunc {
@@ -1930,12 +1939,6 @@ func (m *VQUICManager) currentPeerAdmission() PeerAdmissionFunc {
 func (m *VQUICManager) DisconnectPeer(peer foundation.Hash) int {
 	if m == nil {
 		return 0
-	}
-	if m.serverRICache != nil {
-		m.serverRICache.DeletePeer(peer)
-	}
-	if m.clientTicketCache != nil {
-		m.clientTicketCache.Delete(peer)
 	}
 	dropped := 0
 	if m.DropSession(peer) {
@@ -2010,6 +2013,12 @@ func (m *VQUICManager) DisconnectPeer(peer foundation.Hash) int {
 	for _, scid := range evictedSCIDs {
 		m.unregisterCID(scid)
 	}
+	if m.serverRICache != nil {
+		m.serverRICache.DeletePeer(peer)
+	}
+	if m.clientTicketCache != nil {
+		m.clientTicketCache.Delete(peer)
+	}
 	return dropped
 }
 
@@ -2063,12 +2072,16 @@ func (m *VQUICManager) ResetSessions() int {
 
 // ResetSessionsForNetworkChange tears down established VQUIC sessions, cancels
 // in-flight dials, clears server RI cache entries, and resets NAT state after
-// an OS network change while preserving client RI-cache tickets whose local
-// RouterInfo identity digest still matches.
+// an OS network change. On dedicated non-public networks it preserves client
+// RI-cache tickets whose local RouterInfo identity digest still matches; on
+// public anonymity networks (netId=2) it clears client tickets as well.
 //
 // +checklocksexclude:m.mu
 func (m *VQUICManager) ResetSessionsForNetworkChange() int {
-	return m.resetSessions(false)
+	if m == nil {
+		return 0
+	}
+	return m.resetSessions(m.networkID == vquicPublicNetworkID)
 }
 
 // +checklocksexclude:m.mu
@@ -4762,9 +4775,6 @@ func (m *VQUICManager) handleInboundFinished(serverSCID [dataplanevquic.ConnIDLe
 			m.unregisterCID(serverSCID)
 			return true
 		}
-		if m.serverRICache != nil && len(rawClientRI) > 0 {
-			m.serverRICache.Put(peerInfo.Hash(), sha256.Sum256(rawClientRI), rawClientRI, int64(peerInfo.Published/1000), now)
-		}
 	}
 
 	var natKeepalive time.Duration
@@ -4816,6 +4826,9 @@ func (m *VQUICManager) handleInboundFinished(serverSCID [dataplanevquic.ConnIDLe
 	}
 	m.inboundPendingCount.Store(int32(len(m.inboundBySCID)))
 	m.mu.Unlock()
+	if !usedTicket && m.serverRICache != nil && len(rawClientRI) > 0 {
+		m.serverRICache.Put(peerInfo.Hash(), sha256.Sum256(rawClientRI), rawClientRI, int64(peerInfo.Published/1000), now)
+	}
 	if needUnregister {
 		m.unregisterCID(evictedSCID)
 	}

@@ -1037,7 +1037,7 @@ func (m *TransportMux) InspectPeerSession(peer foundation.Hash) (dataplane.Route
 	}
 	ordered := [4]dataplane.RouterTransportManager{m.vquic, m.vtls, m.ntcp2, m.ssu2}
 	for _, manager := range ordered {
-		if manager == nil || !m.sessionViable(manager, peer) {
+		if manager == nil {
 			continue
 		}
 		if inspector, ok := manager.(dataplane.RouterPeerSessionInspector); ok {

@@ -364,7 +364,7 @@ func (c *ClientRICache) Get(peer, serverStaticPub, curIdentityDigest [32]byte, n
 		delete(c.entries, peer)
 		return ClientRICacheEntry{}, false
 	}
-	if entry.ClientRIPublishedUnix > 0 && riCachePublishedExpired(now.Unix(), entry.ClientRIPublishedUnix) {
+	if entry.ClientRIPublishedUnix != 0 && riCachePublishedExpired(now.Unix(), entry.ClientRIPublishedUnix) {
 		clear(entry.Ticket[:])
 		delete(c.entries, peer)
 		return ClientRICacheEntry{}, false

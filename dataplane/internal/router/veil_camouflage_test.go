@@ -1564,4 +1564,98 @@ func TestVeilResetSessionsForNetworkChangePreservesClientTicketsAndInspect(t *te
 	if _, ok := vtlsMgr.clientTicketCache.Get(peerB, srvStatic, idDigest, now); ok {
 		t.Fatal("VTLS DisconnectPeer must delete clientTicketCache for revoked peer")
 	}
+	// SetPeerAdmission must clear both clientTicketCache and serverRICache.
+	vquicMgr.clientTicketCache.Put(peerB, ticketEntry, now)
+	vquicMgr.serverRICache.Put(peerB, [32]byte{3}, []byte("cached-ri"), now.Unix(), now)
+	vquicMgr.SetPeerAdmission(nil)
+	if _, ok := vquicMgr.clientTicketCache.Get(peerB, srvStatic, idDigest, now); ok {
+		t.Fatal("VQUIC SetPeerAdmission must clear clientTicketCache")
+	}
+	if _, _, ok := vquicMgr.serverRICache.Get(peerB, [32]byte{3}, now); ok {
+		t.Fatal("VQUIC SetPeerAdmission must clear serverRICache")
+	}
+
+	// On public anonymity network (networkID=2), ResetSessionsForNetworkChange
+	// MUST clear clientTicketCache to prevent cross-network roaming linkability.
+	pubVQUIC, err := NewVQUICManager(VQUICManagerConfig{
+		Peers:              newTransportTestPeers(),
+		StaticPrivate:      keyA.Bytes(),
+		ShortID:            shortID,
+		NetworkID:          vquicPublicNetworkID,
+		AllowPublicNetwork: true,
+		AllowedSNIs:        []string{"fonts.gstatic.com"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubVQUIC.clientTicketCache.Put(peerB, ticketEntry, now)
+	pubVQUIC.ResetSessionsForNetworkChange()
+	if _, ok := pubVQUIC.clientTicketCache.Get(peerB, srvStatic, idDigest, now); ok {
+		t.Fatal("public VQUIC ResetSessionsForNetworkChange must clear clientTicketCache")
+	}
+
+	pubVTLS, err := NewVTLSManager(VTLSManagerConfig{
+		Peers:              newTransportTestPeers(),
+		StaticPrivate:      keyA.Bytes(),
+		ShortID:            shortID,
+		NetworkID:          vtlsPublicNetworkID,
+		AllowPublicNetwork: true,
+		AllowedSNIs:        []string{"fonts.gstatic.com"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubVTLS.clientTicketCache.Put(peerB, ticketEntry, now)
+	pubVTLS.ResetSessionsForNetworkChange()
+	if _, ok := pubVTLS.clientTicketCache.Get(peerB, srvStatic, idDigest, now); ok {
+		t.Fatal("public VTLS ResetSessionsForNetworkChange must clear clientTicketCache")
+	}
+
+	// Verify VQUICManager.InspectPeerSession covers active, unreliable app activity,
+	// SRTT, PadSmallPackets, and draining/closed exclusion.
+	vquicMgr.ctx = t.Context()
+	vquicMgr.bindings.Clock = clock
+	var secret [32]byte
+	secret[0] = 9
+	sendC, err := dataplanevquic.NewPacketCipher(veil.CipherSuiteAES128GCM, secret, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(sendC.Wipe)
+	recvC, err := dataplanevquic.NewPacketCipher(veil.CipherSuiteAES128GCM, secret, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(recvC.Wipe)
+	remoteAddr := netip.MustParseAddrPort("127.0.0.1:4444")
+	sess := vquicMgr.newSession(peerB, false, [dataplanevquic.ConnIDLen]byte{3}, [dataplanevquic.ConnIDLen]byte{4}, remoteAddr, sendC, recvC, 1, 0, now)
+	t.Cleanup(sess.close)
+	sess.datagramCapable = true
+	sess.mu.Lock()
+	sess.hasRTT = true
+	sess.srtt = 18 * time.Millisecond
+	clock.Advance(5 * time.Second)
+	sess.lastAppActivityNano = vquicMgr.monoNano(clock.Now())
+	sess.mu.Unlock()
+	vquicMgr.mu.Lock()
+	vquicMgr.sessionsByPeer[peerB] = sess
+	vquicMgr.publishSessionMapsLocked()
+	vquicMgr.mu.Unlock()
+
+	snap, ok := vquicMgr.InspectPeerSession(peerB)
+	if !ok {
+		t.Fatal("VQUIC InspectPeerSession(peerB) = false, want true")
+	}
+	if snap.Transport != TransportVQUIC || !snap.DatagramCapable || !snap.PadSmallPackets || snap.SRTT != 18*time.Millisecond {
+		t.Fatalf("VQUIC InspectPeerSession = %+v", snap)
+	}
+	if !snap.LastActivity.Equal(clock.Now()) {
+		t.Fatalf("VQUIC LastActivity = %v, want %v (must reflect lastAppActivityNano)", snap.LastActivity, clock.Now())
+	}
+	sess.mu.Lock()
+	sess.draining = true
+	sess.mu.Unlock()
+	if _, ok := vquicMgr.InspectPeerSession(peerB); ok {
+		t.Fatal("VQUIC InspectPeerSession(draining) = true, want false")
+	}
 }

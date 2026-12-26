@@ -1783,6 +1783,18 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 		if nativeMux != nil {
 			canDialDirect = nativeMux.CanSend
 		}
+		notifyTransportSessionEstablished := func(peer foundation.Hash, inbound bool) {
+			if punchCoord != nil {
+				punchCoord.NotifySessionEstablished(peer, inbound)
+			}
+			if d != nil {
+				for _, rt := range d.clientRuntimeSnapshot() {
+					if rt.active() && rt.sender != nil {
+						rt.sender.NotifyNextHopTransportChanged(peer)
+					}
+				}
+			}
+		}
 		if vquicConcrete != nil {
 			punchCoord = router.NewDirectPunchCoordinator(router.DirectPunchCoordinatorConfig{
 				LocalRouter:   bundle.Router.Hash,
@@ -1796,10 +1808,10 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 				Metrics:       registry,
 				Logger:        logger,
 			})
-			vquicConcrete.SetOnSessionEstablished(punchCoord.NotifySessionEstablished)
-			if vtlsConcrete != nil {
-				vtlsConcrete.SetOnSessionEstablished(punchCoord.NotifySessionEstablished)
-			}
+			vquicConcrete.SetOnSessionEstablished(notifyTransportSessionEstablished)
+		}
+		if vtlsConcrete != nil {
+			vtlsConcrete.SetOnSessionEstablished(notifyTransportSessionEstablished)
 		}
 		destinationFactory = &destinationRuntimeFactory{
 			cfg: &cfg, database: database, service: service, tunnels: tunnels, destinations: destinations,
