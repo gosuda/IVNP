@@ -1248,6 +1248,34 @@ func TestVQUICPaddedDirectSealAndZeroPeerCIDACKPiggybacking(t *testing.T) {
 	}
 	releaseVQUICEgressPackets(pkts)
 
+	// Verify PTO retransmissions of the unpadded retxLease re-apply PadSmallPackets
+	// padding on the wire (keeping wire len <= 1250 B and adding padding across retries).
+	unpaddedWireLen := 1 + 0 + 2 + 1040 + dataplanevquic.AEADTagLen
+	sawPaddedRetx := false
+	retxTime := nowNano
+	for range 4 {
+		retxTime += int64(2 * time.Second)
+		sess.mu.Lock()
+		retxPkts, expired := mgr.processPTORetransmitsLocked(sess, retxTime, nil)
+		sess.mu.Unlock()
+		if expired || len(retxPkts) != 1 {
+			releaseVQUICEgressPackets(retxPkts)
+			t.Fatalf("PTO retx produced (%d, expired=%t), want (1, false)", len(retxPkts), expired)
+		}
+		if retxPkts[0].n > 1250 {
+			n := retxPkts[0].n
+			releaseVQUICEgressPackets(retxPkts)
+			t.Fatalf("PTO retx wire len = %d, want <= 1250", n)
+		}
+		if retxPkts[0].n > unpaddedWireLen {
+			sawPaddedRetx = true
+		}
+		releaseVQUICEgressPackets(retxPkts)
+	}
+	if !sawPaddedRetx {
+		t.Fatalf("expected PTO retransmissions of 1040B cell under PadSmallPackets to be padded (> %d B)", unpaddedWireLen)
+	}
+
 	// Enqueue one 1215 B unreliable VPN datagram (1218 B FrameDatagramLen) with
 	// an ACK pending on a zeroPeerCID (S->C) session -> must piggyback into 1 packet <= 1250 B!
 	vpnMsg := foundation.I2NPMessage{

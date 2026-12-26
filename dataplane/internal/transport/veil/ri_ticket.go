@@ -359,8 +359,7 @@ func (c *ClientRICache) Get(peer, serverStaticPub, curIdentityDigest [32]byte, n
 		delete(c.entries, peer)
 		return ClientRICacheEntry{}, false
 	}
-	ageNano := nowNano - entry.StoredAtUnixNano
-	if ageNano >= int64(RICacheTicketMaxAge) || -ageNano > int64(RICacheMaxFutureSkew) {
+	if riCacheEntryExpired(nowNano, entry.StoredAtUnixNano, true) {
 		clear(entry.Ticket[:])
 		delete(c.entries, peer)
 		return ClientRICacheEntry{}, false
@@ -525,8 +524,7 @@ func (s *ServerRICache) Get(peer, riSHA256 [32]byte, now time.Time) ([]byte, int
 	if !ok {
 		return nil, 0, false
 	}
-	ageNano := nowNano - entry.storedAtUnixNano
-	if ageNano > int64(RICacheTicketMaxAge) || -ageNano > int64(RICacheMaxFutureSkew) {
+	if riCacheEntryExpired(nowNano, entry.storedAtUnixNano, false) {
 		clear(entry.rawRI)
 		delete(s.entries, key)
 		return nil, 0, false
@@ -570,8 +568,7 @@ func (s *ServerRICache) evictExpiredOrOldestLocked(nowNano int64) {
 	var oldestNano int64
 	hasOldest := false
 	for k, entry := range s.entries {
-		ageNano := nowNano - entry.storedAtUnixNano
-		if ageNano > int64(RICacheTicketMaxAge) || -ageNano > int64(RICacheMaxFutureSkew) {
+		if riCacheEntryExpired(nowNano, entry.storedAtUnixNano, false) {
 			clear(entry.rawRI)
 			delete(s.entries, k)
 			continue
@@ -591,6 +588,17 @@ func (s *ServerRICache) evictExpiredOrOldestLocked(nowNano int64) {
 		clear(entry.rawRI)
 	}
 	delete(s.entries, oldestKey)
+}
+
+func riCacheEntryExpired(nowNano, storedNano int64, inclusive bool) bool {
+	if storedNano > nowNano {
+		return uint64(storedNano)-uint64(nowNano) > uint64(RICacheMaxFutureSkew)
+	}
+	age := uint64(nowNano) - uint64(storedNano)
+	if inclusive {
+		return age >= uint64(RICacheTicketMaxAge)
+	}
+	return age > uint64(RICacheTicketMaxAge)
 }
 
 func serverRICacheKeyLess(a, b ServerRICacheKey) bool {

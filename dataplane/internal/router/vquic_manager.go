@@ -2564,10 +2564,10 @@ func writeVQUICSlice(dst, hdr, body []byte, offset int) {
 
 // +checklocks:sess.mu
 func (m *VQUICManager) sealStandaloneACKLocked(sess *vquicSession, ackPayload []byte, nowNano int64) (vquicEgressPacket, error) {
-	origLen := len(ackPayload)
 	defer func() {
-		clear(ackPayload[:origLen])
+		clear(ackPayload)
 	}()
+	origLen := len(ackPayload)
 	padLen := 0
 	if m.padSmallPackets {
 		pnLen := dataplanevquic.ChoosePNLen(sess.nextSendPN, sess.oldestUnackedPNLocked())
@@ -2886,15 +2886,6 @@ func (m *VQUICManager) sealShortHeaderPaddedLocked(sess *vquicSession, payload [
 	return m.sealShortHeaderWithModePaddedToLocked(sess, retxBuf, padLen, retxLease, vquicTrackReliable, sess.remote, nowNano)
 }
 
-// sealShortHeaderWithRetxLocked encrypts payload into a wire packet and, when
-// retxLease is non-nil, takes ownership of retxLease for reliable in-flight
-// tracking (releasing it sensitively on any error).
-//
-// +checklocks:sess.mu
-func (m *VQUICManager) sealShortHeaderWithRetxLocked(sess *vquicSession, payload []byte, retxLease *pool.Lease, nowNano int64) (vquicEgressPacket, error) {
-	return m.sealShortHeaderWithRetxToLocked(sess, payload, retxLease, sess.remote, nowNano)
-}
-
 // +checklocks:sess.mu
 func (m *VQUICManager) sealShortHeaderWithRetxToLocked(sess *vquicSession, payload []byte, retxLease *pool.Lease, dstRemote netip.AddrPort, nowNano int64) (vquicEgressPacket, error) {
 	mode := vquicTrackNone
@@ -2923,11 +2914,16 @@ func (m *VQUICManager) sealShortHeaderWithModePaddedToLocked(sess *vquicSession,
 	if padLen < 0 {
 		padLen = 0
 	}
+	if len(payload) > math.MaxUint16 || padLen > math.MaxUint16-len(payload) {
+		releaseRetx()
+		return vquicEgressPacket{}, ErrVQUICSession
+	}
 	peerCID := sess.peerCIDSlice()
 	pnLen := dataplanevquic.ChoosePNLen(sess.nextSendPN, sess.oldestUnackedPNLocked())
+	hdrOverhead := 1 + len(peerCID) + pnLen + dataplanevquic.AEADTagLen
 	paddedPlain := len(payload) + padLen
-	wireCap := 1 + len(peerCID) + pnLen + max(paddedPlain, 16) + dataplanevquic.AEADTagLen
-	if len(payload) > math.MaxUint16 || wireCap > math.MaxUint16 {
+	wireCap := hdrOverhead + max(paddedPlain, 16)
+	if wireCap > math.MaxUint16 {
 		releaseRetx()
 		return vquicEgressPacket{}, ErrVQUICSession
 	}
@@ -2966,7 +2962,9 @@ func (m *VQUICManager) sealShortHeaderWithModePaddedToLocked(sess *vquicSession,
 		releaseRetx()
 		return vquicEgressPacket{}, err
 	}
-	sess.sendBytesPhase += uint64(paddedPlain)
+	if len(wire) > hdrOverhead {
+		sess.sendBytesPhase += uint64(len(wire) - hdrOverhead)
+	}
 	sess.totalBytes += uint64(len(wire))
 	if mode != vquicTrackNone {
 		if mode == vquicTrackReliable {
@@ -5333,7 +5331,8 @@ func (m *VQUICManager) fastRetransmitLostLocked(sess *vquicSession, nowNano int6
 			entry.release()
 			continue
 		}
-		rebuilt, err := m.sealShortHeaderLocked(sess, payload, false, nowNano)
+		padLen := m.nextTXPadLenLocked(sess, len(payload), nowNano)
+		rebuilt, err := m.sealShortHeaderPaddedLocked(sess, payload, padLen, false, nowNano)
 		if err != nil {
 			entry.release()
 			continue
@@ -5753,7 +5752,8 @@ func (m *VQUICManager) processPTORetransmitsLocked(sess *vquicSession, nowNano i
 			entry.release()
 			continue
 		}
-		rebuilt, err := m.sealShortHeaderLocked(sess, payload, false, nowNano)
+		padLen := m.nextTXPadLenLocked(sess, len(payload), nowNano)
+		rebuilt, err := m.sealShortHeaderPaddedLocked(sess, payload, padLen, false, nowNano)
 		if err != nil {
 			for j := i; j < len(retx); j++ {
 				retx[j].release()

@@ -297,9 +297,6 @@ func BuildShortHeaderPacketTo(dst []byte, dcid [ConnIDLen]byte, pn uint64, pnLen
 // BuildShortHeaderPacketSliceTo encodes, encrypts, and header-protects one RFC
 // 9000 1-RTT Short Header packet with a variable-length (0..20 byte) DCID
 // directly into dst (zero heap allocations when dst has sufficient capacity).
-// BuildShortHeaderPacketSliceTo seals a 1-RTT Short Header packet with a
-// variable-length DCID (0 for Chrome-aligned clients, ConnIDLen for servers/legacy)
-// directly into dst with zero heap allocations when cap(dst) is sufficient.
 // dst and payload must not overlap.
 func BuildShortHeaderPacketSliceTo(dst, dcid []byte, pn uint64, pnLen int, spin bool, payload []byte, cipher *PacketCipher) ([]byte, error) {
 	return BuildShortHeaderPacketSlicePaddedTo(dst, dcid, pn, pnLen, spin, payload, 0, cipher)
@@ -321,6 +318,10 @@ func BuildShortHeaderPacketSlicePaddedTo(dst, dcid []byte, pn uint64, pnLen int,
 	}
 	if padLen < 0 {
 		padLen = 0
+	}
+	const maxShortHeaderPlain = 0xffff
+	if len(payload) > maxShortHeaderPlain || padLen > maxShortHeaderPlain-len(payload) {
+		return nil, ErrMalformedPacket
 	}
 	firstByte := byte(0x40 | (pnLen - 1)) // FixedBit = 1
 	if spin {

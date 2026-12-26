@@ -79,40 +79,39 @@ type vtlsWriteQueue struct {
 // carrying a continuous 3-byte-framed byte stream across full 16 KiB TLS 1.3
 // ApplicationData records.
 type Session struct {
-	conn net.Conn
-
-	// Owned exclusively by writeLoop until writeDone closes.
-	sendCipher      *TrafficCipher
-	clock           func() time.Time
-	epoch           time.Time
-	sentSinceRotate uint64
-	keyUpdateTarget uint64
-	txBytesTotal    uint64
-	shaper          veil.TrafficShaper
-	padSmallRecords bool
-	isServer        bool
-	sendRotations   atomic.Uint64
-
-	// Isolated TX single-writer counters (written only by writeLoop).
-	_                parallelism.CacheLinePad
-	txBytes          atomic.Uint64
-	lastTxAppRelNano atomic.Int64
-
-	// Isolated read-mostly lifecycle flags (checked on every frame enqueue/read).
-	_                     parallelism.CacheLinePad
+	// Read-mostly immutable handles and lifecycle flags (isolated from hot
+	// TX/RX per-record counters so readers never bounce against writeLoop).
+	conn                  net.Conn
+	clock                 func() time.Time
+	epoch                 time.Time
+	closeCh               chan struct{}
+	writeStop             chan struct{}
+	writeDone             chan struct{}
 	closed                atomic.Bool
 	writeClosed           atomic.Bool
 	pendingKeyUpdate      atomic.Bool
+	manualAppRelNano      atomic.Int64
+	padSmallRecords       bool
+	isServer              bool
 	clientSupportsRICache bool
 	negotiatedGroup       uint16
 	negotiatedSuite       uint16
 	closeOnce             sync.Once
 
+	// Owned exclusively by writeLoop until writeDone closes (isolated from
+	// read-mostly fields and RX state).
+	_                parallelism.CacheLinePad
+	sendCipher       *TrafficCipher
+	sentSinceRotate  uint64
+	keyUpdateTarget  uint64
+	txBytesTotal     uint64
+	shaper           veil.TrafficShaper
+	sendRotations    atomic.Uint64
+	txBytes          atomic.Uint64
+	lastTxAppRelNano atomic.Int64
+
 	_          parallelism.CacheLinePad
 	writeQueue vtlsWriteQueue
-	closeCh    chan struct{}
-	writeStop  chan struct{}
-	writeDone  chan struct{}
 	writeErrMu sync.Mutex
 	// +checklocks:writeErrMu
 	writeErr error
@@ -296,7 +295,8 @@ func (s *Session) LastAppActivityTime() time.Time {
 	if s == nil {
 		return time.Time{}
 	}
-	return s.epoch.Add(time.Duration(max(s.lastTxAppRelNano.Load(), s.lastRxAppRelNano.Load())))
+	rel := max(s.lastTxAppRelNano.Load(), s.lastRxAppRelNano.Load(), s.manualAppRelNano.Load())
+	return s.epoch.Add(time.Duration(rel))
 }
 
 // RecordAppActivity records application-layer activity in the session clock domain.
@@ -306,8 +306,8 @@ func (s *Session) RecordAppActivity() {
 	}
 	rel := int64(s.clock().Sub(s.epoch))
 	for {
-		cur := s.lastTxAppRelNano.Load()
-		if rel <= cur || s.lastTxAppRelNano.CompareAndSwap(cur, rel) {
+		cur := s.manualAppRelNano.Load()
+		if rel <= cur || s.manualAppRelNano.CompareAndSwap(cur, rel) {
 			return
 		}
 	}
@@ -994,6 +994,7 @@ func (s *Session) writeLoop() {
 		w.recordsInBatch = 0
 		w.dirtyHighWater = 0
 		w.hasNonKeepalive = false
+		w.hasAppFrame = false
 
 		err := w.runBurst(first)
 		dirty := w.dirtyHighWater

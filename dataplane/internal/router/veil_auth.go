@@ -172,7 +172,7 @@ func (t *veilLocalRIHashTracker) Observe(info foundation.NetworkDatabaseRouterIn
 	published := info.Published
 	t.mu.Lock()
 	if riHash != t.curRIHash {
-		if t.curRIHash == ([32]byte{}) || published >= t.curPublished {
+		if t.curRIHash == ([32]byte{}) || published >= t.curPublished || idDigest != t.curIdentityDigest {
 			if t.curRIHash != ([32]byte{}) && idDigest == t.curIdentityDigest {
 				t.prevRIHash = t.curRIHash
 				t.hasPrev = true

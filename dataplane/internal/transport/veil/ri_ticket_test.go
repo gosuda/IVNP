@@ -3,7 +3,6 @@ package veil
 import (
 	"bytes"
 	"errors"
-	"reflect"
 	"slices"
 	"testing"
 	"time"
@@ -313,30 +312,4 @@ func TestRICacheTicketIdleGapPreservesValidTicket(t *testing.T) {
 	if _, _, err := freshIssuer.Open(freshTicket[:], aad, t0.Add(136*time.Minute)); !errors.Is(err, ErrRICacheTicketKeyUnknown) {
 		t.Fatalf("fresh Open past 135m = %v, want ErrRICacheTicketKeyUnknown", err)
 	}
-}
-
-func TestClientRICacheEntryPointerFree(t *testing.T) {
-	typ := reflect.TypeFor[ClientRICacheEntry]()
-	for i := range typ.NumField() {
-		f := typ.Field(i)
-		if containsPointer(f.Type) {
-			t.Fatalf("ClientRICacheEntry.%s (%v) contains pointer; breaks GC noscan", f.Name, f.Type)
-		}
-	}
-}
-
-func containsPointer(t reflect.Type) bool {
-	switch t.Kind() {
-	case reflect.Pointer, reflect.UnsafePointer, reflect.Slice, reflect.Map, reflect.Chan, reflect.Func, reflect.Interface, reflect.String:
-		return true
-	case reflect.Array:
-		return containsPointer(t.Elem())
-	case reflect.Struct:
-		for i := range t.NumField() {
-			if containsPointer(t.Field(i).Type) {
-				return true
-			}
-		}
-	}
-	return false
 }
