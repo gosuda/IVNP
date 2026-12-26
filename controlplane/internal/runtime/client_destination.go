@@ -155,7 +155,7 @@ func (d *Controller) createClientDestination(ctx context.Context, spec destinati
 		defer releaseEncryptedLeaseSetPolicy(durable)
 	}
 
-	runtime, err := d.destinationFactory.create(name, local, durable, remotePolicies, spec.Policy.CryptoTypes, spec.Tunnels, spec.Bandwidth, spec.Policy.DialOnly, spec.RoutePolicy, attach, d.removeClientRuntime)
+	runtime, err := d.destinationFactory.create(name, local, durable, remotePolicies, spec.Policy.CryptoTypes, spec.Tunnels, spec.Bandwidth, spec.Policy.DialOnly, spec.RoutePolicy, spec.OnPeerRouteChanged, attach, d.removeClientRuntime)
 	if err != nil {
 		return nil, err
 	}
@@ -516,6 +516,20 @@ func (e *clientDestinationEndpoint) ObserveRoutePacketOutcome(remote foundation.
 	e.runtime.sender.ObserveRoutePacketOutcome(remote, "", sent, retransmitted)
 }
 
+func (e *clientDestinationEndpoint) PeerRouteSnapshot(remote foundation.Hash) (destination.PeerRouteSnapshot, bool) {
+	if e == nil || e.runtime == nil || !e.runtime.active() || e.runtime.sender == nil {
+		return destination.PeerRouteSnapshot{}, false
+	}
+	return e.runtime.sender.PeerRouteSnapshot(remote)
+}
+
+func (e *clientDestinationEndpoint) PeerRouteSnapshots() []destination.PeerRouteSnapshot {
+	if e == nil || e.runtime == nil || !e.runtime.active() || e.runtime.sender == nil {
+		return nil
+	}
+	return e.runtime.sender.PeerRouteSnapshots()
+}
+
 func (e *clientDestinationEndpoint) WaitReady(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -562,4 +576,5 @@ func (e *clientDestinationEndpoint) Close() error {
 var _ destination.DestinationController = clientDestinationController{}
 var _ destination.DestinationEndpoint = (*clientDestinationEndpoint)(nil)
 var _ destination.PreparingDestinationEndpoint = (*clientDestinationEndpoint)(nil)
+var _ destination.PeerRouteInspectableEndpoint = (*clientDestinationEndpoint)(nil)
 var _ AttachedDestination = (*clientDestinationEndpoint)(nil)

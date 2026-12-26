@@ -2102,6 +2102,30 @@ func (m *SSU2Manager) SessionViable(peer foundation.Hash) bool {
 	return session.degradedUntilNano == 0 || ssu2TimeNano(m.now()) >= session.degradedUntilNano
 }
 
+// InspectPeerSession returns a read-only snapshot of the active viable SSU2
+// session for peer without exposing mutable session state.
+func (m *SSU2Manager) InspectPeerSession(peer foundation.Hash) (PeerSessionSnapshot, bool) {
+	if m == nil {
+		return PeerSessionSnapshot{}, false
+	}
+	session := m.sessionForSend(peer)
+	if session == nil {
+		return PeerSessionSnapshot{}, false
+	}
+	session.sendMu.Lock()
+	viable := !session.closing && session.send != nil && (session.degradedUntilNano == 0 || ssu2TimeNano(m.now()) >= session.degradedUntilNano)
+	srtt := session.rtt
+	session.sendMu.Unlock()
+	if !viable {
+		return PeerSessionSnapshot{}, false
+	}
+	return PeerSessionSnapshot{
+		Transport:    TransportSSU2,
+		SRTT:         srtt,
+		LastActivity: timeFromMonoNano(session.lastActivityNano.Load(), time.Time{}),
+	}, true
+}
+
 func (m *SSU2Manager) ActiveSessionCount() int {
 	if m == nil {
 		return 0

@@ -208,6 +208,12 @@ type DestinationConfig struct {
 	// MigrationDomains declares Fail-Closed cross-network roaming trust
 	// boundaries over disjoint subsets of Networks.
 	MigrationDomains []MigrationDomain
+	// OnPeerPathChanged optionally registers a callback invoked asynchronously
+	// on a single destination-owned goroutine whenever a remote peer's active
+	// route path, underlying next-hop transport, or unreliable datagram
+	// capability changes. Callbacks must not call Destination.Close
+	// synchronously.
+	OnPeerPathChanged func(PeerRouteInfo)
 }
 
 type PacketQueueConfig struct {
@@ -616,6 +622,17 @@ func WithMigrationDomain(domain MigrationDomain) DestinationOption {
 func WithRoutePolicy(policy RoutePolicy) DestinationOption {
 	return func(c *DestinationConfig) {
 		c.RoutePolicy = policy
+	}
+}
+
+// WithOnPeerPathChanged registers an asynchronous callback fired whenever a
+// remote peer's active route path, next-hop transport, or unreliable datagram
+// capability changes on any bound network. Callbacks run sequentially on one
+// destination-owned goroutine with panic containment and bounded coalescing;
+// callbacks must not call Destination.Close synchronously.
+func WithOnPeerPathChanged(fn func(PeerRouteInfo)) DestinationOption {
+	return func(c *DestinationConfig) {
+		c.OnPeerPathChanged = fn
 	}
 }
 

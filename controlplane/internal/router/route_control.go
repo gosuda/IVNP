@@ -29,6 +29,16 @@ const (
 	routeReuseMargin            = 10_000
 	routeFastCacheCapacity      = 128
 	routeFastCacheTTL           = 5_000
+
+	// recommendedShapedVQUICDatagramPayload is the largest ProtocolSessionDatagram
+	// payload that fits inside one <= 1250 B shaped VQUIC UDP packet alongside
+	// ECIES/I2NP framing (131 B), FrameDatagramLen framing (3 B), and a
+	// piggybacked single-range ACK frame (<= 13 B) in both directions.
+	recommendedShapedVQUICDatagramPayload = 1074
+	// recommendedStandardVPNPayload is the IPv6 minimum MTU (1280 B), which
+	// fits inside a single unshaped RFC 9221 VQUIC FrameDatagram (1411 B I2NP,
+	// <= 1452 B UDP) and streams cleanly over VTLS, NTCP2, SSU2, and tunnels.
+	recommendedStandardVPNPayload = 1280
 )
 
 type StreamingTunnelSenderConfig struct {
@@ -53,9 +63,11 @@ type StreamingTunnelSenderConfig struct {
 	Logger                *slog.Logger
 	DirectOutbound        func(uint64) (controlplanetunnel.Entry, bool)
 	HasSession            func(foundation.Hash) bool
+	InspectPeerSession    func(foundation.Hash) (dataplane.RouterPeerSessionSnapshot, bool)
 	CanDialDirect         func(foundation.Hash) bool
 	OnRelayedEstablished  func(remote foundation.Hash)
 	OnPathMigrated        func(remote foundation.Hash, path destination.ConnectionPath)
+	OnPeerRouteChanged    func(destination.PeerRouteSnapshot)
 	NetworkName           string
 	Profiles              *controlplanetunnel.PeerProfiles
 	RoutePolicy           destination.RoutePolicy
@@ -105,9 +117,11 @@ type StreamingTunnelSender struct {
 	cancelPreparation     context.CancelFunc
 	directOutbound        func(uint64) (controlplanetunnel.Entry, bool)
 	hasSession            func(foundation.Hash) bool
+	inspectPeerSession    func(foundation.Hash) (dataplane.RouterPeerSessionSnapshot, bool)
 	canDialDirect         func(foundation.Hash) bool
 	onRelayedEstablished  func(remote foundation.Hash)
 	onPathMigrated        atomic.Pointer[func(foundation.Hash, destination.ConnectionPath)]
+	onPeerRouteChanged    atomic.Pointer[func(destination.PeerRouteSnapshot)]
 	networkName           string
 	profiles              *controlplanetunnel.PeerProfiles
 	routePolicy           destination.RoutePolicy
@@ -132,24 +146,27 @@ type StreamingTunnelSender struct {
 	pathTelemetry atomic.Pointer[map[failedLeasePath]*leaseTelemetry]
 	// +checklocks:routeCacheMu
 	routeCache map[foundation.Hash]routeFastCacheEntry
+	// +checklocks:peerRouteNotifyMu
+	lastPeerRouteState map[foundation.Hash]peerRouteNotifyState
 
 	owner       foundation.Hash
 	localRouter foundation.Hash
 	// +checklocks:remoteMu
-	localPublication foundation.Hash
-	pathPolicy       destination.PathPolicy
-	replies          sync.WaitGroup
-	preparing        sync.WaitGroup
-	lifecycleMu      sync.RWMutex
-	releaseOnce      sync.Once
-	remoteMu         sync.RWMutex
-	replyPolicyMu    sync.RWMutex
-	seedMu           sync.Mutex
-	telemetryMu      sync.Mutex
-	routeCacheMu     sync.RWMutex
-	replyGateCount   atomic.Int32
-	leaseNext        atomic.Uint64
-	localLSGen       atomic.Uint64
+	localPublication  foundation.Hash
+	pathPolicy        destination.PathPolicy
+	replies           sync.WaitGroup
+	preparing         sync.WaitGroup
+	lifecycleMu       sync.RWMutex
+	releaseOnce       sync.Once
+	remoteMu          sync.RWMutex
+	replyPolicyMu     sync.RWMutex
+	seedMu            sync.Mutex
+	telemetryMu       sync.Mutex
+	routeCacheMu      sync.RWMutex
+	peerRouteNotifyMu sync.Mutex
+	replyGateCount    atomic.Int32
+	leaseNext         atomic.Uint64
+	localLSGen        atomic.Uint64
 	// +checklocks:remoteMu
 	generation uint64
 	// +checklocks:replyPolicyMu
@@ -186,6 +203,14 @@ type leaseTelemetry struct {
 	sent          atomic.Uint64
 	retransmitted atomic.Uint64
 	lastUsed      atomic.Uint64
+}
+
+type peerRouteNotifyState struct {
+	path                destination.ConnectionPath
+	transport           string
+	unreliableDatagrams bool
+	recommendedPayload  int
+	gateway             foundation.Hash
 }
 
 type routeFastCacheEntry struct {
@@ -443,6 +468,7 @@ func (s *StreamingTunnelSender) PrepareHandshake(ctx context.Context, remote fou
 		s.lifecycleMu.RUnlock()
 		cancel()
 		if ok {
+			s.maybeNotifyPeerRouteChanged(remote)
 			return &streamingHandshakeFeedback{sender: s, receipt: directReceipt}, nil
 		}
 		if released {
@@ -498,6 +524,12 @@ func (f *streamingHandshakeFeedback) SendTunnel(ctx context.Context, delivery da
 		ctx = context.Background()
 	}
 	s := f.sender
+	notifyDirect := false
+	defer func() {
+		if notifyDirect {
+			s.maybeNotifyPeerRouteChanged(delivery.To)
+		}
+	}()
 	s.lifecycleMu.RLock()
 	defer s.lifecycleMu.RUnlock()
 	if s.released {
@@ -534,7 +566,9 @@ func (f *streamingHandshakeFeedback) SendTunnel(ctx context.Context, delivery da
 		// publication renewal); refresh the receipt onto the current route so
 		// terminal feedback still retires the installation actually used.
 		nextReceipt, ok := s.tryPrepareConnectedDirectReplyReceipt(prepCtx, delivery.To)
-		if !ok {
+		if ok {
+			notifyDirect = true
+		} else {
 			if s.preparationCtx != nil && s.preparationCtx.Err() != nil && ctx.Err() == nil {
 				return dataplane.RouterErrDataPlaneConfig
 			}
@@ -801,7 +835,7 @@ func NewStreamingTunnelSender(config StreamingTunnelSenderConfig) (*StreamingTun
 		replyGates:   make(map[foundation.Hash]*ratchetReplyGate), replyGateCapacity: config.RouteCapacity,
 		failedRoutes: make(map[failedRoutePath]uint64), failedLeases: make(map[failedLeasePath]failedLeaseEvidence),
 		directFailed: make(map[foundation.Hash]uint64), failedRouteCapacity: config.RouteCapacity,
-		pathPolicy: config.PathPolicy, directOutbound: config.DirectOutbound, hasSession: config.HasSession, canDialDirect: config.CanDialDirect,
+		pathPolicy: config.PathPolicy, directOutbound: config.DirectOutbound, hasSession: config.HasSession, inspectPeerSession: config.InspectPeerSession, canDialDirect: config.CanDialDirect,
 		onRelayedEstablished: config.OnRelayedEstablished, directByDefault: config.DirectByDefault,
 		networkName: config.NetworkName, profiles: config.Profiles, routePolicy: config.RoutePolicy, onPreparedRoute: config.OnPreparedRoute, onOutboundUnreachable: config.OnOutboundUnreachable,
 		outboundCryptoTypes: outboundCryptoTypes,
@@ -817,7 +851,211 @@ func NewStreamingTunnelSender(config StreamingTunnelSenderConfig) (*StreamingTun
 	if config.OnPathMigrated != nil {
 		sender.SetOnPathMigrated(config.OnPathMigrated)
 	}
+	if config.OnPeerRouteChanged != nil {
+		sender.SetOnPeerRouteChanged(config.OnPeerRouteChanged)
+	}
 	return sender, nil
+}
+
+// SetOnPeerRouteChanged registers a callback fired outside all locks whenever
+// a remote peer's effective route path, underlying transport, or unreliable
+// datagram capability changes.
+func (s *StreamingTunnelSender) SetOnPeerRouteChanged(fn func(destination.PeerRouteSnapshot)) {
+	if s == nil {
+		return
+	}
+	if fn == nil {
+		s.onPeerRouteChanged.Store(nil)
+		return
+	}
+	s.onPeerRouteChanged.Store(&fn)
+}
+
+// PeerRouteSnapshot returns a read-only point-in-time snapshot of the active
+// prepared route for remote, or false when no active non-expired route exists.
+func (s *StreamingTunnelSender) PeerRouteSnapshot(remote foundation.Hash) (destination.PeerRouteSnapshot, bool) {
+	if s == nil || remote == (foundation.Hash{}) {
+		return destination.PeerRouteSnapshot{}, false
+	}
+	s.lifecycleMu.RLock()
+	defer s.lifecycleMu.RUnlock()
+	if s.released {
+		return destination.PeerRouteSnapshot{}, false
+	}
+	receipt, ok := s.execution.RouteReceipt(remote)
+	if !ok {
+		return destination.PeerRouteSnapshot{}, false
+	}
+	return s.buildPeerRouteSnapshot(receipt), true
+}
+
+// PeerRouteSnapshots returns read-only point-in-time snapshots of all active
+// prepared routes on this destination, sorted deterministically by Remote hash.
+func (s *StreamingTunnelSender) PeerRouteSnapshots() []destination.PeerRouteSnapshot {
+	if s == nil {
+		return nil
+	}
+	s.lifecycleMu.RLock()
+	defer s.lifecycleMu.RUnlock()
+	if s.released {
+		return nil
+	}
+	receipts := s.execution.RouteReceipts()
+	if len(receipts) == 0 {
+		return nil
+	}
+	out := make([]destination.PeerRouteSnapshot, 0, len(receipts))
+	for _, receipt := range receipts {
+		out = append(out, s.buildPeerRouteSnapshot(receipt))
+	}
+	return out
+}
+
+// +checklocksread:s.lifecycleMu
+func (s *StreamingTunnelSender) buildPeerRouteSnapshot(receipt dataplane.RouterPreparedRouteReceipt) destination.PeerRouteSnapshot {
+	now := s.now()
+	path := destination.ConnectionPathRelayed
+	if receipt.Direct {
+		path = destination.ConnectionPathDirect
+	}
+	outboundHops := 0
+	nextHop := receipt.Gateway
+	if !receipt.Direct {
+		if entry, ok := s.pool.HasOutbound(receipt.Circuit, now); ok && entry.Owner == s.owner {
+			outboundHops = int(entry.HopCount)
+			if entry.HopCount > 0 {
+				nextHop = entry.Hops[0]
+			}
+		} else {
+			outboundHops = 1
+		}
+	}
+
+	var (
+		sessSnap dataplane.RouterPeerSessionSnapshot
+		hasSess  bool
+	)
+	if s.inspectPeerSession != nil && nextHop != (foundation.Hash{}) && nextHop != s.localRouter {
+		sessSnap, hasSess = s.inspectPeerSession(nextHop)
+	}
+
+	unreliable := outboundHops == 0 && hasSess && sessSnap.Transport == dataplane.RouterTransportVQUIC && sessSnap.DatagramCapable
+	recommendedPayload := recommendedStandardVPNPayload
+	if unreliable && sessSnap.PadSmallPackets {
+		recommendedPayload = recommendedShapedVQUICDatagramPayload
+	}
+
+	var srtt time.Duration
+	var lastActivity time.Time
+	if snap := s.pathTelemetry.Load(); snap != nil {
+		if entry := (*snap)[failedLeasePath{remote: receipt.Remote, gateway: receipt.Gateway, tunnelID: receipt.TunnelID}]; entry != nil {
+			if ewma := entry.ewmaMicros.Load(); ewma > 0 && entry.samples.Load() > 0 {
+				srtt = time.Duration(ewma) * time.Microsecond
+			}
+			if lastMs := entry.lastUsed.Load(); lastMs > 0 {
+				lastActivity = time.UnixMilli(int64(lastMs))
+			}
+		}
+	}
+	// On direct routes, transport-level SRTT and last activity belong solely to
+	// the peer link; on relayed routes, never mix shared first-hop relay timing
+	// into per-destination SRTT or activity.
+	if receipt.Direct && hasSess {
+		if sessSnap.SRTT > 0 {
+			srtt = sessSnap.SRTT
+		}
+		if sessSnap.LastActivity.After(lastActivity) {
+			lastActivity = sessSnap.LastActivity
+		}
+	}
+
+	var cooldownUntil time.Time
+	s.remoteMu.RLock()
+	if exp := s.directFailed[receipt.Remote]; exp > now {
+		cooldownUntil = time.UnixMilli(int64(exp))
+	}
+	s.remoteMu.RUnlock()
+
+	return destination.PeerRouteSnapshot{
+		Network:             s.networkName,
+		Remote:              receipt.Remote,
+		Path:                path,
+		Transport:           string(sessSnap.Transport),
+		UnreliableDatagrams: unreliable,
+		OutboundHops:        outboundHops,
+		RecommendedPayload:  recommendedPayload,
+		SRTT:                srtt,
+		LastActivity:        lastActivity,
+		DirectCooldownUntil: cooldownUntil,
+		RouteGeneration:     receipt.Generation,
+	}
+}
+
+// maybeNotifyPeerRouteChanged checks whether remote's effective route summary
+// changed since the previous notification and invokes the registered callback
+// strictly outside all sender locks.
+func (s *StreamingTunnelSender) maybeNotifyPeerRouteChanged(remote foundation.Hash) {
+	if s == nil || remote == (foundation.Hash{}) {
+		return
+	}
+	cb := s.onPeerRouteChanged.Load()
+	if cb == nil || *cb == nil {
+		return
+	}
+	s.lifecycleMu.RLock()
+	if s.released {
+		s.lifecycleMu.RUnlock()
+		return
+	}
+	receipt, ok := s.execution.RouteReceipt(remote)
+	if !ok {
+		s.lifecycleMu.RUnlock()
+		return
+	}
+	snap := s.buildPeerRouteSnapshot(receipt)
+	s.lifecycleMu.RUnlock()
+
+	state := peerRouteNotifyState{
+		path:                snap.Path,
+		transport:           snap.Transport,
+		unreliableDatagrams: snap.UnreliableDatagrams,
+		recommendedPayload:  snap.RecommendedPayload,
+		gateway:             receipt.Gateway,
+	}
+	notify := false
+	s.peerRouteNotifyMu.Lock()
+	if s.lastPeerRouteState == nil {
+		s.lastPeerRouteState = make(map[foundation.Hash]peerRouteNotifyState, 16)
+	}
+	prev, exists := s.lastPeerRouteState[remote]
+	changed := !exists ||
+		prev.path != state.path ||
+		prev.transport != state.transport ||
+		prev.unreliableDatagrams != state.unreliableDatagrams ||
+		prev.recommendedPayload != state.recommendedPayload
+	if changed {
+		if !exists && len(s.lastPeerRouteState) >= s.telemetryCap {
+			var evictKey foundation.Hash
+			first := true
+			for k := range s.lastPeerRouteState {
+				if first || bytes.Compare(k[:], evictKey[:]) < 0 {
+					evictKey = k
+					first = false
+				}
+			}
+			if !first {
+				delete(s.lastPeerRouteState, evictKey)
+			}
+		}
+		s.lastPeerRouteState[remote] = state
+		notify = true
+	} else if prev.gateway != state.gateway {
+		s.lastPeerRouteState[remote] = state
+	}
+	s.peerRouteNotifyMu.Unlock()
+	if notify {
+		(*cb)(snap)
+	}
 }
 
 // SetOnPathMigrated registers a callback fired outside locks whenever
@@ -985,6 +1223,13 @@ func (s *StreamingTunnelSender) EvictGateway(gateway foundation.Hash) {
 		}
 	}
 	s.remoteMu.Unlock()
+	s.peerRouteNotifyMu.Lock()
+	for remote, state := range s.lastPeerRouteState {
+		if state.gateway == gateway {
+			delete(s.lastPeerRouteState, remote)
+		}
+	}
+	s.peerRouteNotifyMu.Unlock()
 	s.clearRouteFastCache()
 	if s.execution == nil {
 		return
@@ -1010,6 +1255,9 @@ func (s *StreamingTunnelSender) ResetPreparedRoutes() {
 	s.generation++
 	generation := s.generation
 	s.remoteMu.Unlock()
+	s.peerRouteNotifyMu.Lock()
+	clear(s.lastPeerRouteState)
+	s.peerRouteNotifyMu.Unlock()
 	s.clearRouteFastCache()
 	s.execution.InvalidateRoutes(generation)
 }
@@ -1216,6 +1464,10 @@ func (s *StreamingTunnelSender) ReleaseSensitive() {
 		clear(s.seedCache[:])
 		clear(s.inflightSeeds)
 		s.seedMu.Unlock()
+		s.onPeerRouteChanged.Store(nil)
+		s.peerRouteNotifyMu.Lock()
+		clear(s.lastPeerRouteState)
+		s.peerRouteNotifyMu.Unlock()
 	})
 }
 
@@ -1441,6 +1693,7 @@ func (s *StreamingTunnelSender) startPreparation(remote foundation.Hash) (*route
 				s.putRouteFastCache(remote, receipt, remote, lsRev)
 			}
 			s.notifyPreparedRoute(remote)
+			s.maybeNotifyPeerRouteChanged(remote)
 		}
 	}()
 	return pending, dataplane.RouterPreparedRouteReceipt{}, nil

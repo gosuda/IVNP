@@ -647,7 +647,17 @@ func (r *Router) NewDestination(ctx context.Context, cfg DestinationConfig, opts
 	endpoints := make(map[string]destination.DestinationEndpoint, len(nets))
 	domains := make([]*node.DomainEndpoint, 0, len(cfg.MigrationDomains))
 	netDomain := make(map[string]*node.DomainEndpoint)
+	pathNotifier := newPeerPathNotifier(cfg.OnPeerPathChanged)
+	makeRouteCallback := func(netName string) func(destination.PeerRouteSnapshot) {
+		if pathNotifier == nil {
+			return nil
+		}
+		return func(snap destination.PeerRouteSnapshot) {
+			pathNotifier.enqueue(peerRouteInfoFromSnapshot(netName, snap))
+		}
+	}
 	cleanupCreated := func(err error) error {
+		pathNotifier.stop()
 		for _, domEp := range domains {
 			err = errors.Join(err, domEp.Close())
 		}
@@ -657,6 +667,7 @@ func (r *Router) NewDestination(ctx context.Context, cfg DestinationConfig, opts
 			}
 			err = errors.Join(err, created.Close())
 		}
+		pathNotifier.close()
 		return err
 	}
 	normalizeBindErr := func(bindErr error) error {
@@ -680,6 +691,7 @@ func (r *Router) NewDestination(ctx context.Context, cfg DestinationConfig, opts
 			netSpec := spec
 			pool := perNetPools[netName]
 			netSpec.Tunnels = &pool
+			netSpec.OnPeerRouteChanged = makeRouteCallback(netName)
 			perNetSpecs[netName] = netSpec
 		}
 		domPolicy := dom.Policy
@@ -709,6 +721,7 @@ func (r *Router) NewDestination(ctx context.Context, cfg DestinationConfig, opts
 		netSpec := spec
 		pool := perNetPools[name]
 		netSpec.Tunnels = &pool
+		netSpec.OnPeerRouteChanged = makeRouteCallback(name)
 		endpoint, bindErr := r.core.NewDestinationAsyncOn(setup, name, netSpec)
 		if bindErr == nil {
 			bindErr = setup.Err()
@@ -735,9 +748,10 @@ func (r *Router) NewDestination(ctx context.Context, cfg DestinationConfig, opts
 	clonedDialPolicy.Legs = append([]DialLeg(nil), cfg.DialPolicy.Legs...)
 	d := &Destination{
 		endpoints: endpoints, nets: append([]string(nil), nets...), owner: r,
-		domains:   domains,
-		netDomain: netDomain,
-		ctx:       lifetime, cancel: release,
+		domains:      domains,
+		netDomain:    netDomain,
+		pathNotifier: pathNotifier,
+		ctx:          lifetime, cancel: release,
 		hash: first.Hash(), b32: first.B32(), public: first.Destination(),
 		dialPolicy:  clonedDialPolicy,
 		packetQueue: packetQueue, resources: make(map[io.Closer]struct{}),
@@ -924,12 +938,13 @@ func (r *Router) Close() error {
 // one endpoint per bound network, all carrying the same identity. Public
 // identity snapshots remain available after Close. Do not copy a Destination.
 type Destination struct {
-	endpoints map[string]destination.DestinationEndpoint
-	nets      []string
-	domains   []*node.DomainEndpoint
-	netDomain map[string]*node.DomainEndpoint
-	owner     *Router
-	ctx       context.Context
+	endpoints    map[string]destination.DestinationEndpoint
+	nets         []string
+	domains      []*node.DomainEndpoint
+	netDomain    map[string]*node.DomainEndpoint
+	pathNotifier *peerPathNotifier
+	owner        *Router
+	ctx          context.Context
 	// +checklocks:mu
 	cancel      context.CancelFunc
 	hash        Hash
@@ -1095,6 +1110,7 @@ func (d *Destination) Close() error {
 			resources = append(resources, resource)
 		}
 		d.mu.Unlock()
+		d.pathNotifier.stop()
 		for _, resource := range resources {
 			d.closeErr = errors.Join(d.closeErr, resource.Close())
 		}
@@ -1107,6 +1123,7 @@ func (d *Destination) Close() error {
 			}
 			d.closeErr = errors.Join(d.closeErr, d.endpoints[name].Close())
 		}
+		d.pathNotifier.close()
 		d.operations.Wait()
 		d.owner.mu.Lock()
 		delete(d.owner.children, d)

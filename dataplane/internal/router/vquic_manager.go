@@ -1334,6 +1334,8 @@ type VQUICManager struct {
 var _ TransportManager = (*VQUICManager)(nil)
 var _ SessionProvider = (*VQUICManager)(nil)
 var _ SessionLivenessRegistry = (*VQUICManager)(nil)
+var _ PeerSessionInspector = (*VQUICManager)(nil)
+var _ SessionRoamingResetter = (*VQUICManager)(nil)
 var _ NTCP2PeerInspector = (*VQUICManager)(nil)
 
 // NewVQUICManager constructs a VQUIC transport manager without opening sockets.
@@ -1832,6 +1834,41 @@ func (m *VQUICManager) SessionViable(peer foundation.Hash) bool {
 	return m.HasSession(peer)
 }
 
+// InspectPeerSession returns a read-only snapshot of the active VQUIC session
+// for peer without exposing mutable session state.
+func (m *VQUICManager) InspectPeerSession(peer foundation.Hash) (PeerSessionSnapshot, bool) {
+	if m == nil || m.contextErr() != nil {
+		return PeerSessionSnapshot{}, false
+	}
+	sess := m.session(peer)
+	if sess == nil {
+		return PeerSessionSnapshot{}, false
+	}
+	sess.mu.Lock()
+	if sess.closed || sess.draining {
+		sess.mu.Unlock()
+		return PeerSessionSnapshot{}, false
+	}
+	datagramCapable := sess.datagramCapable
+	var srtt time.Duration
+	if sess.hasRTT {
+		srtt = sess.srtt
+	}
+	lastNano := sess.lastActivityNano
+	sess.mu.Unlock()
+	var lastActivity time.Time
+	if lastNano != 0 {
+		lastActivity = timeFromMonoNano(lastNano, m.epoch)
+	}
+	return PeerSessionSnapshot{
+		Transport:       TransportVQUIC,
+		DatagramCapable: datagramCapable,
+		PadSmallPackets: m.padSmallPackets,
+		SRTT:            srtt,
+		LastActivity:    lastActivity,
+	}, true
+}
+
 func (m *VQUICManager) PreparedViableSession(peer foundation.Hash) (SessionSender, bool, bool) {
 	if m == nil || m.contextErr() != nil {
 		return nil, false, false
@@ -2016,10 +2053,26 @@ func (m *VQUICManager) DropSession(peer foundation.Hash) bool {
 }
 
 // ResetSessions drops established VQUIC sessions, cancels in-flight dials, and
-// clears outbound-only connected UDP peers without closing the listening socket.
+// clears outbound-only connected UDP peers and RI caches without closing the
+// listening socket.
 //
 // +checklocksexclude:m.mu
 func (m *VQUICManager) ResetSessions() int {
+	return m.resetSessions(true)
+}
+
+// ResetSessionsForNetworkChange tears down established VQUIC sessions, cancels
+// in-flight dials, clears server RI cache entries, and resets NAT state after
+// an OS network change while preserving client RI-cache tickets whose local
+// RouterInfo identity digest still matches.
+//
+// +checklocksexclude:m.mu
+func (m *VQUICManager) ResetSessionsForNetworkChange() int {
+	return m.resetSessions(false)
+}
+
+// +checklocksexclude:m.mu
+func (m *VQUICManager) resetSessions(clearClientTickets bool) int {
 	if m == nil {
 		return 0
 	}
@@ -2027,7 +2080,7 @@ func (m *VQUICManager) ResetSessions() int {
 	if m.serverRICache != nil {
 		m.serverRICache.Clear()
 	}
-	if m.clientTicketCache != nil {
+	if clearClientTickets && m.clientTicketCache != nil {
 		m.clientTicketCache.Clear()
 	}
 	m.mu.Lock()

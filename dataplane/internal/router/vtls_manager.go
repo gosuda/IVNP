@@ -193,6 +193,8 @@ type VTLSManager struct {
 var _ TransportManager = (*VTLSManager)(nil)
 var _ SessionProvider = (*VTLSManager)(nil)
 var _ SessionLivenessRegistry = (*VTLSManager)(nil)
+var _ PeerSessionInspector = (*VTLSManager)(nil)
+var _ SessionRoamingResetter = (*VTLSManager)(nil)
 var _ NTCP2PeerInspector = (*VTLSManager)(nil)
 
 // NewVTLSManager constructs a VTLS manager without opening sockets.
@@ -590,6 +592,27 @@ func (m *VTLSManager) SessionViable(peer foundation.Hash) bool {
 	return m.HasSession(peer)
 }
 
+// InspectPeerSession returns a read-only snapshot of the active VTLS session
+// for peer without exposing mutable session state.
+func (m *VTLSManager) InspectPeerSession(peer foundation.Hash) (PeerSessionSnapshot, bool) {
+	if m == nil || m.contextErr() != nil {
+		return PeerSessionSnapshot{}, false
+	}
+	sess := m.session(peer)
+	if sess == nil {
+		return PeerSessionSnapshot{}, false
+	}
+	last := sess.LastRxTime()
+	if app := sess.LastAppActivityTime(); app.After(last) {
+		last = app
+	}
+	return PeerSessionSnapshot{
+		Transport:       TransportVTLS,
+		PadSmallPackets: m.padSmallRecords,
+		LastActivity:    last,
+	}, true
+}
+
 func (m *VTLSManager) PreparedViableSession(peer foundation.Hash) (SessionSender, bool, bool) {
 	if m == nil || m.contextErr() != nil {
 		return nil, false, false
@@ -638,11 +661,26 @@ func (m *VTLSManager) DropSession(peer foundation.Hash) bool {
 	return true
 }
 
-// ResetSessions closes established VTLS sessions and cancels in-flight dials
-// without closing the listening socket.
+// ResetSessions closes established VTLS sessions, cancels in-flight dials, and
+// clears RI caches without closing the listening socket.
 //
 // +checklocksexclude:m.mu
 func (m *VTLSManager) ResetSessions() int {
+	return m.resetSessions(true)
+}
+
+// ResetSessionsForNetworkChange closes established VTLS sessions, cancels
+// in-flight dials, and clears server RI cache entries after an OS network
+// change while preserving client RI-cache tickets whose local RouterInfo
+// identity digest still matches.
+//
+// +checklocksexclude:m.mu
+func (m *VTLSManager) ResetSessionsForNetworkChange() int {
+	return m.resetSessions(false)
+}
+
+// +checklocksexclude:m.mu
+func (m *VTLSManager) resetSessions(clearClientTickets bool) int {
 	if m == nil {
 		return 0
 	}
@@ -650,7 +688,7 @@ func (m *VTLSManager) ResetSessions() int {
 	if m.serverRICache != nil {
 		m.serverRICache.Clear()
 	}
-	if m.clientTicketCache != nil {
+	if clearClientTickets && m.clientTicketCache != nil {
 		m.clientTicketCache.Clear()
 	}
 	m.mu.Lock()

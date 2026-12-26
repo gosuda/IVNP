@@ -1839,7 +1839,7 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 				if encrypted, ok := bundle.EncryptedLeaseSetPolicies[name]; ok {
 					policy = &encrypted
 				}
-				clientRuntime, createErr := destinationFactory.create(name, destination, policy, bundle.DestinationAddressPolicies[name], nil, nil, nil, false, nil, nil, onRelease)
+				clientRuntime, createErr := destinationFactory.create(name, destination, policy, bundle.DestinationAddressPolicies[name], nil, nil, nil, false, nil, nil, nil, onRelease)
 				if createErr != nil {
 					return nil, createErr
 				}
@@ -3761,7 +3761,9 @@ func (d *Controller) NotifyNetworkChange(ctx context.Context, resetConnections b
 		return net.ErrClosed
 	}
 	if resetConnections {
-		if resetter, ok := transport.(dataplane.RouterSessionResetter); ok {
+		if roamResetter, ok := transport.(dataplane.RouterSessionRoamingResetter); ok {
+			roamResetter.ResetSessionsForNetworkChange()
+		} else if resetter, ok := transport.(dataplane.RouterSessionResetter); ok {
 			resetter.ResetSessions()
 		}
 		if maintainer != nil {

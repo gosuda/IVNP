@@ -606,7 +606,7 @@ func deriveOutboundCryptoTypes(configured []foundation.CryptoKeyType) []foundati
 	}
 }
 
-func (f *destinationRuntimeFactory) create(name string, local *foundation.LocalDestination, policy *state.SecureStateEncryptedLeaseSetPolicy, remotePolicies []state.SecureStateRemoteELSAuthorization, requestedCrypto []uint16, requestedTunnels *destination.TunnelPoolConfig, requestedBandwidth *destination.BandwidthLimit, dialOnly bool, routePolicy destination.RoutePolicy, attach *DestinationAttachment, onRelease func(*destinationRuntime)) (*destinationRuntime, error) {
+func (f *destinationRuntimeFactory) create(name string, local *foundation.LocalDestination, policy *state.SecureStateEncryptedLeaseSetPolicy, remotePolicies []state.SecureStateRemoteELSAuthorization, requestedCrypto []uint16, requestedTunnels *destination.TunnelPoolConfig, requestedBandwidth *destination.BandwidthLimit, dialOnly bool, routePolicy destination.RoutePolicy, onPeerRouteChanged func(destination.PeerRouteSnapshot), attach *DestinationAttachment, onRelease func(*destinationRuntime)) (*destinationRuntime, error) {
 	createSelected := f == nil || f.cfg == nil || local == nil || f.database == nil || f.service == nil || f.tunnels == nil || f.destinations == nil || f.replyKeys == nil || f.replySender == nil || f.transport == nil || f.profiles == nil || f.now == nil || f.clockNow == nil || f.garlicReceiver == nil || f.status == nil || f.buildReplies == nil || f.requests == nil
 	if !createSelected {
 		createSelected = f.publishers == nil
@@ -900,13 +900,18 @@ func (f *destinationRuntimeFactory) create(name string, local *foundation.LocalD
 		cryptoTypes[index] = foundation.CryptoKeyType(cryptoType)
 	}
 	outboundCryptoTypes := deriveOutboundCryptoTypes(cryptoTypes)
+	var inspectPeerSession func(foundation.Hash) (dataplane.RouterPeerSessionSnapshot, bool)
+	if inspector, ok := f.transport.(dataplane.RouterPeerSessionInspector); ok {
+		inspectPeerSession = inspector.InspectPeerSession
+	}
 	sender, err := router.NewStreamingTunnelSender(router.StreamingTunnelSenderConfig{
 		Owner: owner, LocalRouter: f.localRouter, PrepareTunnel: f.prepareTunnel, AwaitControl: f.awaitControl,
 		Database: f.database, Requests: requests, Ratchet: ratchet, RemoteELS: remoteELS,
 		Tunnels: f.tunnels, Pool: pool, Profiles: profiles, SeedRouterInfo: f.seedRouterInfo,
 		Now: f.now, NextID: randomMessageID, Limiter: txBandwidth, Metrics: f.metrics, Logger: f.logger,
-		PathPolicy: tunnelPolicy.Path, DirectOutbound: directOutbound, HasSession: f.connected, CanDialDirect: f.canDialDirect,
+		PathPolicy: tunnelPolicy.Path, DirectOutbound: directOutbound, HasSession: f.connected, InspectPeerSession: inspectPeerSession, CanDialDirect: f.canDialDirect,
 		OnRelayedEstablished: onRelayedEstablished,
+		OnPeerRouteChanged:   onPeerRouteChanged,
 		DirectByDefault:      tunnelPolicy.Inbound.ZeroHop && tunnelPolicy.Outbound.ZeroHop,
 		RoutePolicy:          routePolicy,
 		OutboundCryptoTypes:  outboundCryptoTypes,
@@ -1201,7 +1206,7 @@ func (d *Controller) CreateDestination(ctx context.Context, name string, policy 
 	d.mu.Unlock()
 	clear(encoded)
 
-	runtime, err := d.destinationFactory.create(name, destination, durable, nil, nil, nil, nil, false, nil, nil, d.removeClientRuntime)
+	runtime, err := d.destinationFactory.create(name, destination, durable, nil, nil, nil, nil, false, nil, nil, nil, d.removeClientRuntime)
 	if err != nil {
 		d.mu.Lock()
 		d.stateMu.Lock()

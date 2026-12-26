@@ -1,8 +1,10 @@
 package router
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"slices"
 	"sync"
 	"sync/atomic"
 
@@ -691,6 +693,40 @@ func (s *PreparedRouteSender) HasRoute(remote foundation.Hash, generation uint64
 	defer s.routesMu.RUnlock()
 	route := s.routes[remote]
 	return route != nil && route.route.Generation == generation && s.effectiveExpires(route) > s.now()
+}
+
+// RouteReceipts returns a deterministic snapshot of all active non-expired
+// prepared routes at the current generation, sorted by Remote hash.
+//
+// +checklocksexclude:s.lifecycleMu
+// +checklocksexclude:s.routesMu
+func (s *PreparedRouteSender) RouteReceipts() []PreparedRouteReceipt {
+	if s == nil {
+		return nil
+	}
+	s.lifecycleMu.RLock()
+	defer s.lifecycleMu.RUnlock()
+	if s.released {
+		return nil
+	}
+	now := s.now()
+	s.routesMu.RLock()
+	if len(s.routes) == 0 {
+		s.routesMu.RUnlock()
+		return nil
+	}
+	receipts := make([]PreparedRouteReceipt, 0, len(s.routes))
+	for _, entry := range s.routes {
+		if entry == nil || entry.route.Generation != s.generation || s.effectiveExpires(entry) <= now {
+			continue
+		}
+		receipts = append(receipts, s.receiptForEntry(entry, false))
+	}
+	s.routesMu.RUnlock()
+	slices.SortFunc(receipts, func(a, b PreparedRouteReceipt) int {
+		return bytes.Compare(a.Remote[:], b.Remote[:])
+	})
+	return receipts
 }
 
 // +checklocksexclude:s.lifecycleMu

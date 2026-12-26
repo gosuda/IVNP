@@ -48,6 +48,30 @@ type SessionResetter interface {
 	ResetSessions() int
 }
 
+// SessionRoamingResetter tears down established transport sessions and
+// in-flight dials after an OS network transition while preserving client
+// RouterInfo-cache tickets whose local RouterInfo identity digest still matches.
+type SessionRoamingResetter interface {
+	ResetSessionsForNetworkChange() int
+}
+
+// PeerSessionSnapshot summarizes an active direct transport session to a peer
+// router without exposing mutable session state.
+type PeerSessionSnapshot struct {
+	Transport       TransportKind
+	DatagramCapable bool
+	PadSmallPackets bool
+	SRTT            time.Duration
+	LastActivity    time.Time
+}
+
+// PeerSessionInspector reports read-only transport session telemetry for one
+// peer router. Implementations must be safe for concurrent calls and must not
+// perform network I/O.
+type PeerSessionInspector interface {
+	InspectPeerSession(foundation.Hash) (PeerSessionSnapshot, bool)
+}
+
 // PeerAdmissionUpdater atomically updates a transport's peer admission policy.
 type PeerAdmissionUpdater interface {
 	SetPeerAdmission(PeerAdmissionFunc)

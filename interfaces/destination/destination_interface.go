@@ -43,13 +43,14 @@ type DestinationSpec struct {
 	// Name labels the created destination runtime; empty derives an anonymous
 	// SAM-style name. The name "default" claims the router's default streaming
 	// session used by dials that do not address a specific destination.
-	Name         string
-	Local        *foundation.LocalDestination
-	Policy       LeaseSetPolicy
-	Tunnels      *TunnelPoolConfig
-	Bandwidth    *BandwidthLimit
-	RemoteAccess []RemoteLeaseSetAccess
-	RoutePolicy  RoutePolicy
+	Name               string
+	Local              *foundation.LocalDestination
+	Policy             LeaseSetPolicy
+	Tunnels            *TunnelPoolConfig
+	Bandwidth          *BandwidthLimit
+	RemoteAccess       []RemoteLeaseSetAccess
+	RoutePolicy        RoutePolicy
+	OnPeerRouteChanged func(PeerRouteSnapshot)
 }
 
 // PathMode selects how a destination combines direct (0-hop) and relayed
@@ -335,6 +336,29 @@ type BoundedDestinationEndpoint interface {
 // ReadyDestinationEndpoint blocks until the destination has active tunnels and published LeaseSets.
 type ReadyDestinationEndpoint interface {
 	WaitReady(context.Context) error
+}
+
+// PeerRouteSnapshot describes a point-in-time read-only snapshot of an active
+// prepared route to a remote destination on one network context.
+type PeerRouteSnapshot struct {
+	Network             string
+	Remote              foundation.Hash
+	Path                ConnectionPath
+	Transport           string
+	UnreliableDatagrams bool
+	OutboundHops        int
+	RecommendedPayload  int
+	SRTT                time.Duration
+	LastActivity        time.Time
+	DirectCooldownUntil time.Time
+	RouteGeneration     uint64
+}
+
+// PeerRouteInspectableEndpoint reports point-in-time snapshots of active
+// prepared routes for remote destinations on this endpoint.
+type PeerRouteInspectableEndpoint interface {
+	PeerRouteSnapshot(foundation.Hash) (PeerRouteSnapshot, bool)
+	PeerRouteSnapshots() []PeerRouteSnapshot
 }
 
 // PreparingDestinationEndpoint resolves a remote LeaseSet through this endpoint's

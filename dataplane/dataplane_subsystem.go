@@ -114,6 +114,8 @@ type (
 	RouterPeerAdmissionFunc          = router.PeerAdmissionFunc
 	RouterPeerAdmissionUpdater       = router.PeerAdmissionUpdater
 	RouterPeerDisconnector           = router.PeerDisconnector
+	RouterPeerSessionInspector       = router.PeerSessionInspector
+	RouterPeerSessionSnapshot        = router.PeerSessionSnapshot
 	RouterPeerTransport              = router.PeerTransport
 	RouterPeerTestOutcome            = router.PeerTestOutcome
 	RouterPeerTestResult             = router.PeerTestResult
@@ -141,6 +143,7 @@ type (
 	RouterSessionLivenessRegistry = router.SessionLivenessRegistry
 	RouterSessionProvider         = router.SessionProvider
 	RouterSessionResetter         = router.SessionResetter
+	RouterSessionRoamingResetter  = router.SessionRoamingResetter
 	// RouterSessionSender borrows one session and consumes Payload before returning.
 	// A write error may follow partial delivery; do not blindly replay the message.
 	RouterSessionSender           = router.SessionSender

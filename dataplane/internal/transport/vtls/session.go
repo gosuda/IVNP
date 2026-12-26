@@ -914,7 +914,7 @@ func (w *vtlsWriterState) processReq(req vtlsWriteReq) error {
 }
 
 func (w *vtlsWriterState) runBurst(first vtlsWriteReq) error {
-	if w.s.pendingKeyUpdate.Swap(false) {
+	if w.s.pendingKeyUpdate.Load() && w.s.pendingKeyUpdate.Swap(false) {
 		if err := w.sendKeyUpdate(false); err != nil {
 			first.release()
 			w.failLoop(err, first.done)
