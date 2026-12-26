@@ -297,8 +297,19 @@ func BuildShortHeaderPacketTo(dst []byte, dcid [ConnIDLen]byte, pn uint64, pnLen
 // BuildShortHeaderPacketSliceTo encodes, encrypts, and header-protects one RFC
 // 9000 1-RTT Short Header packet with a variable-length (0..20 byte) DCID
 // directly into dst (zero heap allocations when dst has sufficient capacity).
+// BuildShortHeaderPacketSliceTo seals a 1-RTT Short Header packet with a
+// variable-length DCID (0 for Chrome-aligned clients, ConnIDLen for servers/legacy)
+// directly into dst with zero heap allocations when cap(dst) is sufficient.
 // dst and payload must not overlap.
 func BuildShortHeaderPacketSliceTo(dst, dcid []byte, pn uint64, pnLen int, spin bool, payload []byte, cipher *PacketCipher) ([]byte, error) {
+	return BuildShortHeaderPacketSlicePaddedTo(dst, dcid, pn, pnLen, spin, payload, 0, cipher)
+}
+
+// BuildShortHeaderPacketSlicePaddedTo seals a 1-RTT Short Header packet into
+// dst while appending padLen zero-valued FramePadding bytes inline before AEAD
+// encryption, avoiding intermediate copy/clear passes for padded single frames.
+// dst and payload must not overlap.
+func BuildShortHeaderPacketSlicePaddedTo(dst, dcid []byte, pn uint64, pnLen int, spin bool, payload []byte, padLen int, cipher *PacketCipher) ([]byte, error) {
 	if cipher == nil || cipher.aead == nil {
 		return nil, ErrClosed
 	}
@@ -308,6 +319,9 @@ func BuildShortHeaderPacketSliceTo(dst, dcid []byte, pn uint64, pnLen int, spin 
 	if pnLen != 2 && pnLen != 4 {
 		pnLen = defaultPNLenBytes
 	}
+	if padLen < 0 {
+		padLen = 0
+	}
 	firstByte := byte(0x40 | (pnLen - 1)) // FixedBit = 1
 	if spin {
 		firstByte |= 0x20
@@ -316,7 +330,7 @@ func BuildShortHeaderPacketSliceTo(dst, dcid []byte, pn uint64, pnLen int, spin 
 		firstByte |= 0x04
 	}
 	minPayloadLen := max(4-pnLen+HeaderSampleBytes-AEADTagLen, 1)
-	plainLen := max(len(payload), minPayloadLen)
+	plainLen := max(len(payload)+padLen, minPayloadLen)
 	hdrLen := 1 + len(dcid) + pnLen
 	total := hdrLen + plainLen + AEADTagLen
 
@@ -905,6 +919,14 @@ func ParseFramesInto(payload []byte, out *ParsedFrames, copyData bool) error {
 		payload = payload[1:]
 		switch ft {
 		case FramePadding:
+			i := 0
+			for i+8 <= len(payload) && binary.LittleEndian.Uint64(payload[i:]) == 0 {
+				i += 8
+			}
+			for i < len(payload) && payload[i] == 0 {
+				i++
+			}
+			payload = payload[i:]
 			continue
 		case FramePing:
 			out.HasPing = true

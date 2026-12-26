@@ -1165,3 +1165,121 @@ func TestPreparedRouteSenderBulkDatagramRatchetSyncDecoupling(t *testing.T) {
 		t.Fatalf("recv Receive(reliable DH sync): %v", err)
 	}
 }
+
+func TestVQUICPaddedDirectSealAndZeroPeerCIDACKPiggybacking(t *testing.T) {
+	// 1. Verify ParseFramesInto handles long contiguous FramePadding zero runs
+	// before and after real frames without losing subsequent frames.
+	var paddedPayload []byte
+	paddedPayload = append(paddedPayload, make([]byte, 37)...)
+	paddedPayload = append(paddedPayload, dataplanevquic.FramePing)
+	paddedPayload = append(paddedPayload, make([]byte, 145)...)
+	var parsed dataplanevquic.ParsedFrames
+	if err := dataplanevquic.ParseFramesInto(paddedPayload, &parsed, false); err != nil {
+		t.Fatalf("ParseFramesInto with zero-run padding: %v", err)
+	}
+	if !parsed.HasPing {
+		t.Fatal("expected ParseFramesInto to decode FramePing after 37 leading zero bytes")
+	}
+
+	// 2. Verify a 1040 B TunnelData cell stays on direct-seal with unpadded
+	// retxLease (payloadLen == 1040) while emitting padded wire packets <= 1250 B,
+	// AND a zeroPeerCID (S->C) 1084 B VPN FrameDatagramLen (1218 B) piggybacks
+	// a pending ACK in a single <= 1250 B packet rather than forcing a standalone ACK.
+	clock := newAtomicTestClock(time.Unix(1_760_000_000, 0).UTC())
+	keyA, _ := veil.GenerateX25519Key()
+	shortID, _ := veil.ParseShortID("1122334455667788")
+	mgr, err := NewVQUICManager(VQUICManagerConfig{
+		Peers:           newTransportTestPeers(),
+		StaticPrivate:   keyA.Bytes(),
+		ShortID:         shortID,
+		NetworkID:       105,
+		AllowedSNIs:     []string{"fonts.gstatic.com"},
+		PadSmallPackets: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var secret [32]byte
+	for i := range secret {
+		secret[i] = byte(i + 1)
+	}
+	sendCipher, err := dataplanevquic.NewPacketCipher(veil.CipherSuiteAES128GCM, secret, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sendCipher.Wipe()
+	recvCipher, err := dataplanevquic.NewPacketCipher(veil.CipherSuiteAES128GCM, secret, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer recvCipher.Wipe()
+
+	remote := netip.MustParseAddrPort("127.0.0.1:4433")
+	sess := mgr.newSession(foundation.Hash{0x55}, true, [dataplanevquic.ConnIDLen]byte{1}, [dataplanevquic.ConnIDLen]byte{}, remote, sendCipher, recvCipher, 1, 0, clock.Now())
+	sess.configureZeroCID(false, true, remote)
+	sess.datagramCapable = true
+
+	// Enqueue one 1037 B I2NP TunnelData message -> 1040 B FrameI2NPSingle.
+	cellMsg := foundation.I2NPMessage{
+		Header: foundation.I2NPHeader{
+			Type:       foundation.I2NPTunnelData,
+			ID:         77,
+			Expiration: uint64(clock.Now().Add(time.Minute).UnixMilli()),
+		},
+		Payload: make([]byte, foundation.I2NPTunnelDataMessageLen),
+	}
+	if err := mgr.sendI2NP(t.Context(), sess, cellMsg); err != nil {
+		t.Fatalf("sendI2NP(1024B cell): %v", err)
+	}
+	nowNano := mgr.monoNano(clock.Now())
+	sess.mu.Lock()
+	pkts := mgr.flushSessionTXLocked(sess, nowNano, nil)
+	if len(pkts) != 1 {
+		sess.mu.Unlock()
+		t.Fatalf("1040B cell produced %d packets, want 1", len(pkts))
+	}
+	entry := sess.inFlight[sess.inFlightHead]
+	sess.mu.Unlock()
+	if entry.payloadLen != 1040 {
+		t.Fatalf("1040B cell retx payloadLen = %d, want unpadded 1040", entry.payloadLen)
+	}
+	if pkts[0].n > 1250 {
+		t.Fatalf("1040B padded wire len = %d, want <= 1250", pkts[0].n)
+	}
+	releaseVQUICEgressPackets(pkts)
+
+	// Enqueue one 1215 B unreliable VPN datagram (1218 B FrameDatagramLen) with
+	// an ACK pending on a zeroPeerCID (S->C) session -> must piggyback into 1 packet <= 1250 B!
+	vpnMsg := foundation.I2NPMessage{
+		Header: foundation.I2NPHeader{
+			Type:       foundation.I2NPGarlic,
+			ID:         78,
+			Expiration: uint64(clock.Now().Add(time.Minute).UnixMilli()),
+		},
+		Payload: make([]byte, 1206), // 9 B I2NP transport header + 1206 B = 1215 B -> 1218 B FrameDatagramLen
+	}
+	if err := mgr.sendI2NPUnreliable(t.Context(), sess, vpnMsg); err != nil {
+		t.Fatalf("sendI2NPUnreliable(1218B): %v", err)
+	}
+	sess.mu.Lock()
+	sess.ackPending = true
+	sess.ackPendingSinceNano = nowNano
+	sess.ackRanges = []dataplanevquic.ACKRange{{Start: 1, End: 10}}
+	pkts2 := mgr.flushSessionTXLocked(sess, nowNano, nil)
+	ackStillPending := sess.ackPending
+	sess.mu.Unlock()
+	if len(pkts2) != 1 {
+		releaseVQUICEgressPackets(pkts2)
+		t.Fatalf("S->C zeroPeerCID 1218B datagram + pending ACK produced %d packets, want 1 piggybacked packet", len(pkts2))
+	}
+	if ackStillPending {
+		releaseVQUICEgressPackets(pkts2)
+		t.Fatal("expected pending ACK to be piggybacked onto S->C 1218B datagram")
+	}
+	if pkts2[0].n > 1250 {
+		wireLen := pkts2[0].n
+		releaseVQUICEgressPackets(pkts2)
+		t.Fatalf("S->C piggybacked wire len = %d, want <= 1250", wireLen)
+	}
+	releaseVQUICEgressPackets(pkts2)
+}
