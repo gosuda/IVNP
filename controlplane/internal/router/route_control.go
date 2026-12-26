@@ -1038,7 +1038,7 @@ func (s *StreamingTunnelSender) maybeNotifyPeerRouteChangedForReceipt(receipt da
 }
 
 // NotifyNextHopTransportChanged re-evaluates route-change notifications for any
-// active prepared route whose next-hop router (or direct gateway) matches peer.
+// active prepared route whose next-hop router matches peer.
 // Callers may invoke this outside transport locks when a direct transport
 // session is established or torn down.
 func (s *StreamingTunnelSender) NotifyNextHopTransportChanged(peer foundation.Hash) {
@@ -1053,7 +1053,8 @@ func (s *StreamingTunnelSender) NotifyNextHopTransportChanged(peer foundation.Ha
 		s.lifecycleMu.RUnlock()
 		return
 	}
-	receipts := s.execution.RouteReceipts()
+	var stackBuf [16]dataplane.RouterPreparedRouteReceipt
+	receipts := s.execution.AppendRouteReceipts(stackBuf[:0])
 	type pendingNotify struct {
 		snap destination.PeerRouteSnapshot
 		cb   func(destination.PeerRouteSnapshot)
@@ -1082,7 +1083,7 @@ func (s *StreamingTunnelSender) preparePeerRouteNotificationIfNextHop(receipt da
 			nextHop = foundation.Hash{}
 		}
 	}
-	if nextHop != peer && receipt.Gateway != peer {
+	if nextHop == (foundation.Hash{}) || nextHop != peer {
 		return destination.PeerRouteSnapshot{}, nil, false
 	}
 	return s.preparePeerRouteNotification(receipt)
@@ -1093,18 +1094,7 @@ func (s *StreamingTunnelSender) preparePeerRouteNotification(receipt dataplane.R
 	if cbPtr == nil || *cbPtr == nil || s.releasedFlag.Load() {
 		return destination.PeerRouteSnapshot{}, nil, false
 	}
-	snap, nextHop := s.buildPeerRouteSnapshot(receipt)
 	inst := receipt.Installation()
-	state := peerRouteNotifyState{
-		path:                snap.Path,
-		transport:           snap.Transport,
-		unreliableDatagrams: snap.UnreliableDatagrams,
-		recommendedPayload:  snap.RecommendedPayload,
-		gateway:             receipt.Gateway,
-		nextHop:             nextHop,
-		generation:          receipt.Generation,
-		installation:        inst,
-	}
 	s.peerRouteNotifyMu.Lock()
 	defer s.peerRouteNotifyMu.Unlock()
 	if s.releasedFlag.Load() {
@@ -1114,10 +1104,25 @@ func (s *StreamingTunnelSender) preparePeerRouteNotification(receipt dataplane.R
 	if cbPtr == nil || *cbPtr == nil {
 		return destination.PeerRouteSnapshot{}, nil, false
 	}
+	cur, active := s.execution.RouteReceipt(receipt.Remote)
+	if !active || cur.Generation != receipt.Generation || cur.Installation() != inst {
+		return destination.PeerRouteSnapshot{}, nil, false
+	}
+	snap, nextHop := s.buildPeerRouteSnapshot(cur)
+	state := peerRouteNotifyState{
+		path:                snap.Path,
+		transport:           snap.Transport,
+		unreliableDatagrams: snap.UnreliableDatagrams,
+		recommendedPayload:  snap.RecommendedPayload,
+		gateway:             cur.Gateway,
+		nextHop:             nextHop,
+		generation:          cur.Generation,
+		installation:        inst,
+	}
 	if s.lastPeerRouteState == nil {
 		s.lastPeerRouteState = make(map[foundation.Hash]peerRouteNotifyState, 16)
 	}
-	prev, exists := s.lastPeerRouteState[receipt.Remote]
+	prev, exists := s.lastPeerRouteState[cur.Remote]
 	if exists {
 		staleOrder := state.generation < prev.generation ||
 			(state.generation == prev.generation && state.installation < prev.installation)
@@ -1133,13 +1138,13 @@ func (s *StreamingTunnelSender) preparePeerRouteNotification(receipt dataplane.R
 		prev.unreliableDatagrams != state.unreliableDatagrams ||
 		prev.recommendedPayload != state.recommendedPayload
 	if !changed {
-		s.lastPeerRouteState[receipt.Remote] = state
+		s.lastPeerRouteState[cur.Remote] = state
 		return destination.PeerRouteSnapshot{}, nil, false
 	}
 	if !exists && len(s.lastPeerRouteState) >= s.telemetryCap {
 		s.evictPeerRouteNotifyStateLocked()
 	}
-	s.lastPeerRouteState[receipt.Remote] = state
+	s.lastPeerRouteState[cur.Remote] = state
 	snap.Sequence = seq
 	return snap, *cbPtr, true
 }

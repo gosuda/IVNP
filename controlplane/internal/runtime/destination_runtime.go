@@ -1000,7 +1000,7 @@ func (f *destinationRuntimeFactory) create(name string, local *foundation.LocalD
 		},
 	}
 
-	runtime = &destinationRuntime{name: name, local: local, tunnelPolicy: tunnelPolicy, ctx: runtimeCtx, cancel: runtimeCancel, ratchet: ratchet, pool: pool, direct: directPair, profiles: profiles, build: build, maintainer: maintainer, health: health, requests: requests, publisher: published, database: f.database, replyKeys: f.replyKeys, tunnels: f.tunnels, sender: sender, bandwidth: txBandwidth, rxBandwidth: rxBandwidth, onRelease: onRelease, now: f.now}
+	runtime = &destinationRuntime{name: name, local: local, tunnelPolicy: tunnelPolicy, ctx: runtimeCtx, cancel: runtimeCancel, ratchet: ratchet, pool: pool, direct: directPair, profiles: profiles, build: build, maintainer: maintainer, health: health, requests: requests, publisher: published, database: f.database, replyKeys: f.replyKeys, tunnels: f.tunnels, sender: sender, bandwidth: txBandwidth, rxBandwidth: rxBandwidth, onRelease: onRelease, now: f.now, hasPeerRouteWatcher: onPeerRouteChanged != nil}
 	runtime.requestPath = requestPath
 	runtime.maintenanceMu.Lock()
 	runtime.unregister = append(runtime.unregister,

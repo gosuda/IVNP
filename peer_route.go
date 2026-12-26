@@ -6,10 +6,12 @@ import (
 	"time"
 
 	"gosuda.org/ivnp/interfaces/destination"
-	"gosuda.org/ivnp/node"
 )
 
-const maxPendingPeerPathEvents = 256
+const (
+	maxPendingPeerPathEvents = 256
+	maxPeerPathSeqWatermark  = maxPendingPeerPathEvents * 4
+)
 
 // PeerRouteInfo describes a point-in-time snapshot of the active prepared
 // route, underlying next-hop transport, and recommended datagram payload
@@ -94,19 +96,7 @@ func (d *Destination) inspectBoundNetworkRoute(network string, remote Hash) (Pee
 }
 
 func (d *Destination) inspectDomainActiveRoute(remote Hash) (PeerRouteInfo, bool) {
-	if len(d.domains) == 0 {
-		return PeerRouteInfo{}, false
-	}
-	checked := make(map[*node.DomainEndpoint]struct{}, len(d.domains))
-	for _, name := range d.nets {
-		dom := d.netDomain[name]
-		if dom == nil {
-			continue
-		}
-		if _, seen := checked[dom]; seen {
-			continue
-		}
-		checked[dom] = struct{}{}
+	for _, dom := range d.domains {
 		activeNet, ok := dom.ActiveNetwork(remote)
 		if !ok {
 			continue
@@ -218,6 +208,8 @@ type peerPathNotifier struct {
 	order []peerPathEventKey
 	// +checklocks:mu
 	pending map[peerPathEventKey]peerPathQueuedEvent
+	// +checklocks:mu
+	maxSeq map[peerPathEventKey]uint64
 }
 
 func newPeerPathNotifier(fn func(PeerRouteInfo)) *peerPathNotifier {
@@ -229,6 +221,7 @@ func newPeerPathNotifier(fn func(PeerRouteInfo)) *peerPathNotifier {
 		stopCh:  make(chan struct{}),
 		wakeCh:  make(chan struct{}, 1),
 		pending: make(map[peerPathEventKey]peerPathQueuedEvent, 16),
+		maxSeq:  make(map[peerPathEventKey]uint64, 16),
 	}
 	n.wg.Add(1)
 	go n.run()
@@ -265,8 +258,24 @@ func (n *peerPathNotifier) enqueue(info PeerRouteInfo, seq uint64) {
 		n.mu.Unlock()
 		return
 	}
-	if existing, exists := n.pending[key]; exists {
-		if seq != 0 && existing.seq != 0 && seq < existing.seq {
+	if seq != 0 {
+		if seq <= n.maxSeq[key] {
+			n.mu.Unlock()
+			return
+		}
+		if _, tracked := n.maxSeq[key]; !tracked && len(n.maxSeq) >= maxPeerPathSeqWatermark {
+			clear(n.maxSeq)
+			for k, ev := range n.pending {
+				if ev.seq != 0 {
+					n.maxSeq[k] = ev.seq
+				}
+			}
+		}
+		n.maxSeq[key] = seq
+	}
+	existing, exists := n.pending[key]
+	if exists {
+		if seq == 0 && existing.seq != 0 {
 			n.mu.Unlock()
 			return
 		}
@@ -280,7 +289,8 @@ func (n *peerPathNotifier) enqueue(info PeerRouteInfo, seq uint64) {
 		}
 		n.order = append(n.order, key)
 	}
-	n.pending[key] = peerPathQueuedEvent{info: info, seq: seq}
+	storedSeq := cmp.Or(seq, n.maxSeq[key])
+	n.pending[key] = peerPathQueuedEvent{info: info, seq: storedSeq}
 	active := n.active
 	n.mu.Unlock()
 	if active {
@@ -300,6 +310,7 @@ func (n *peerPathNotifier) stop() {
 		n.closed = true
 		n.active = false
 		clear(n.pending)
+		clear(n.maxSeq)
 		clear(n.order)
 		n.order = nil
 		close(n.stopCh)

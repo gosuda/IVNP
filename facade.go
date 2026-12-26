@@ -13,6 +13,7 @@ import (
 	"net"
 	"strconv"
 	"sync"
+	"sync/atomic"
 
 	"gosuda.org/ivnp/controlplane"
 	"gosuda.org/ivnp/dataplane"
@@ -648,15 +649,22 @@ func (r *Router) NewDestination(ctx context.Context, cfg DestinationConfig, opts
 	domains := make([]*node.DomainEndpoint, 0, len(cfg.MigrationDomains))
 	netDomain := make(map[string]*node.DomainEndpoint)
 	pathNotifier := newPeerPathNotifier(cfg.OnPeerPathChanged)
-	makeRouteCallback := func(netName string) func(destination.PeerRouteSnapshot) {
+	makeRouteCallback := func(netName string, domSlot *atomic.Pointer[node.DomainEndpoint]) func(destination.PeerRouteSnapshot) {
 		if pathNotifier == nil {
 			return nil
 		}
+		if domSlot == nil {
+			return func(snap destination.PeerRouteSnapshot) {
+				pathNotifier.enqueue(peerRouteInfoFromSnapshot(netName, snap), snap.Sequence)
+			}
+		}
 		return func(snap destination.PeerRouteSnapshot) {
-			if dom := netDomain[netName]; dom != nil {
-				if activeNet, ok := dom.ActiveNetwork(snap.Remote); ok && activeNet != netName {
-					return
-				}
+			dom := domSlot.Load()
+			if dom == nil {
+				return
+			}
+			if activeNet, ok := dom.ActiveNetwork(snap.Remote); ok && activeNet != netName {
+				return
 			}
 			pathNotifier.enqueue(peerRouteInfoFromSnapshot(netName, snap), snap.Sequence)
 		}
@@ -692,11 +700,15 @@ func (r *Router) NewDestination(ctx context.Context, cfg DestinationConfig, opts
 	}
 	for _, dom := range cfg.MigrationDomains {
 		perNetSpecs := make(map[string]destination.DestinationSpec, len(dom.Networks))
+		var domSlot *atomic.Pointer[node.DomainEndpoint]
+		if pathNotifier != nil {
+			domSlot = new(atomic.Pointer[node.DomainEndpoint])
+		}
 		for _, netName := range dom.Networks {
 			netSpec := spec
 			pool := perNetPools[netName]
 			netSpec.Tunnels = &pool
-			netSpec.OnPeerRouteChanged = makeRouteCallback(netName)
+			netSpec.OnPeerRouteChanged = makeRouteCallback(netName, domSlot)
 			perNetSpecs[netName] = netSpec
 		}
 		domPolicy := dom.Policy
@@ -712,6 +724,9 @@ func (r *Router) NewDestination(ctx context.Context, cfg DestinationConfig, opts
 				bindErr = errors.Join(bindErr, domEp.Close())
 			}
 			return nil, normalizeBindErr(cleanupCreated(bindErr))
+		}
+		if domSlot != nil {
+			domSlot.Store(domEp)
 		}
 		domains = append(domains, domEp)
 		for _, netName := range dom.Networks {
@@ -730,6 +745,19 @@ func (r *Router) NewDestination(ctx context.Context, cfg DestinationConfig, opts
 			})
 		}
 	}
+	if len(domains) > 1 {
+		orderedDomains := make([]*node.DomainEndpoint, 0, len(domains))
+		seenDom := make(map[*node.DomainEndpoint]struct{}, len(domains))
+		for _, name := range nets {
+			if dom := netDomain[name]; dom != nil {
+				if _, seen := seenDom[dom]; !seen {
+					seenDom[dom] = struct{}{}
+					orderedDomains = append(orderedDomains, dom)
+				}
+			}
+		}
+		domains = orderedDomains
+	}
 	for _, name := range nets {
 		if netDomain[name] != nil {
 			continue
@@ -737,7 +765,7 @@ func (r *Router) NewDestination(ctx context.Context, cfg DestinationConfig, opts
 		netSpec := spec
 		pool := perNetPools[name]
 		netSpec.Tunnels = &pool
-		netSpec.OnPeerRouteChanged = makeRouteCallback(name)
+		netSpec.OnPeerRouteChanged = makeRouteCallback(name, nil)
 		endpoint, bindErr := r.core.NewDestinationAsyncOn(setup, name, netSpec)
 		if bindErr == nil {
 			bindErr = setup.Err()

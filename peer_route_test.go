@@ -345,8 +345,9 @@ func TestPeerPathNotifierCoalescingOverflowPanicAndClose(t *testing.T) {
 	n2.activate()
 	n2.enqueue(PeerRouteInfo{Network: "net", Remote: Hash{10}, Path: ConnectionPathRelayed}, 1)
 	<-cStarted
-	// Enqueue newer seq=5 Direct, then stale seq=3 Relayed -> Direct must win!
+	// Enqueue newer seq=5 Direct, then unsequenced seq=0 domain switch, then stale seq=3 Relayed -> Direct must win!
 	n2.enqueue(PeerRouteInfo{Network: "net", Remote: Hash{11}, Path: ConnectionPathDirect, Transport: TransportVQUIC}, 5)
+	n2.enqueue(PeerRouteInfo{Network: "net", Remote: Hash{11}, Path: ConnectionPathRelayed, Transport: TransportVTLS}, 0)
 	n2.enqueue(PeerRouteInfo{Network: "net", Remote: Hash{11}, Path: ConnectionPathRelayed, Transport: TransportVTLS}, 3)
 	close(cGate)
 	select {
@@ -354,6 +355,8 @@ func TestPeerPathNotifierCoalescingOverflowPanicAndClose(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for coalesced callback delivery")
 	}
+	// After seq=5 was popped and delivered, a delayed stale seq=4 must STILL be rejected!
+	n2.enqueue(PeerRouteInfo{Network: "net", Remote: Hash{11}, Path: ConnectionPathRelayed, Transport: TransportVTLS}, 4)
 	n2.close()
 	cMu.Lock()
 	defer cMu.Unlock()

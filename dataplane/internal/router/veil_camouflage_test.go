@@ -1613,8 +1613,10 @@ func TestVeilResetSessionsForNetworkChangePreservesClientTicketsAndInspect(t *te
 
 	// Verify VQUICManager.InspectPeerSession covers active, unreliable app activity,
 	// SRTT, PadSmallPackets, and draining/closed exclusion.
+	vquicMgr.mu.Lock()
 	vquicMgr.ctx = t.Context()
 	vquicMgr.bindings.Clock = clock
+	vquicMgr.mu.Unlock()
 	var secret [32]byte
 	secret[0] = 9
 	sendC, err := dataplanevquic.NewPacketCipher(veil.CipherSuiteAES128GCM, secret, false)

@@ -97,6 +97,8 @@ type vtlsSessionMeta struct {
 	createdAt                  time.Time
 	thresholds                 veilRotationThresholds
 	nextRotateRetryNano        int64
+	admitGen                   uint64
+	resetGen                   uint64
 	sentClientRISHA256         [32]byte
 	sentClientRIIdentityDigest [32]byte
 	sentClientRIPublishedUnix  int64
@@ -359,13 +361,13 @@ func (m *VTLSManager) SetPeerAdmission(fn PeerAdmissionFunc) {
 		m.admitPeer.Store(&cb)
 	}
 	m.admissionGen.Add(1)
-	m.mu.Unlock()
 	if m.serverRICache != nil {
 		m.serverRICache.Clear()
 	}
 	if m.clientTicketCache != nil {
 		m.clientTicketCache.Clear()
 	}
+	m.mu.Unlock()
 }
 
 func (m *VTLSManager) currentPeerAdmission() PeerAdmissionFunc {
@@ -406,6 +408,12 @@ func (m *VTLSManager) DisconnectPeer(peer foundation.Hash) int {
 			draining = append(draining, session)
 		}
 	}
+	if m.serverRICache != nil {
+		m.serverRICache.DeletePeer(peer)
+	}
+	if m.clientTicketCache != nil {
+		m.clientTicketCache.Delete(peer)
+	}
 	m.mu.Unlock()
 	if cancelDial != nil {
 		cancelDial(ErrPeerDenied)
@@ -415,16 +423,18 @@ func (m *VTLSManager) DisconnectPeer(peer foundation.Hash) int {
 		if m.DropSession(peer) {
 			dropped++
 		}
+		m.mu.Lock()
+		if m.serverRICache != nil {
+			m.serverRICache.DeletePeer(peer)
+		}
+		if m.clientTicketCache != nil {
+			m.clientTicketCache.Delete(peer)
+		}
+		m.mu.Unlock()
 	}
 	for _, session := range draining {
 		_ = session.Close()
 		dropped++
-	}
-	if m.serverRICache != nil {
-		m.serverRICache.DeletePeer(peer)
-	}
-	if m.clientTicketCache != nil {
-		m.clientTicketCache.Delete(peer)
 	}
 	return dropped
 }
@@ -527,6 +537,12 @@ func (m *VTLSManager) Close() error {
 		if m.metrics != nil {
 			m.metrics.SetTransportVTLSSessions(0)
 		}
+		if m.serverRICache != nil {
+			m.serverRICache.Clear()
+		}
+		if m.clientTicketCache != nil {
+			m.clientTicketCache.Clear()
+		}
 		m.mu.Unlock()
 		if cancel != nil {
 			cancel()
@@ -609,8 +625,13 @@ func (m *VTLSManager) InspectPeerSession(peer foundation.Hash) (PeerSessionSnaps
 		return PeerSessionSnapshot{}, false
 	}
 	last := sess.LastAppActivityTime()
-	if last.IsZero() {
-		last = sess.LastRxTime()
+	if !last.IsZero() {
+		now := time.Now()
+		if bindings := m.currentBindings(); bindings.Clock != nil {
+			now = bindings.Clock.Now()
+		}
+		elapsed := max(now.Sub(last), 0)
+		last = now.Add(-elapsed)
 	}
 	return PeerSessionSnapshot{
 		Transport:       TransportVTLS,
@@ -694,14 +715,8 @@ func (m *VTLSManager) resetSessions(clearClientTickets bool) int {
 	if m == nil {
 		return 0
 	}
-	m.resetGen.Add(1)
-	if m.serverRICache != nil {
-		m.serverRICache.Clear()
-	}
-	if clearClientTickets && m.clientTicketCache != nil {
-		m.clientTicketCache.Clear()
-	}
 	m.mu.Lock()
+	m.resetGen.Add(1)
 	sessions := make([]*dataplanevtls.Session, 0, len(m.sessions)+len(m.drainingSessions))
 	for peer, session := range m.sessions {
 		sessions = append(sessions, session)
@@ -714,6 +729,12 @@ func (m *VTLSManager) resetSessions(clearClientTickets bool) int {
 	}
 	clear(m.drainingByPeer)
 	m.publishSessionsLocked()
+	if m.serverRICache != nil {
+		m.serverRICache.Clear()
+	}
+	if clearClientTickets && m.clientTicketCache != nil {
+		m.clientTicketCache.Clear()
+	}
 	cancels := make([]context.CancelCauseFunc, 0, len(m.dialing))
 	for peer, pending := range m.dialing {
 		if pending.cancel != nil {
@@ -1149,6 +1170,8 @@ func (m *VTLSManager) acceptOne(conn net.Conn, onFallback func()) {
 	meta := &vtlsSessionMeta{
 		createdAt:  now,
 		thresholds: m.sessionRotationThresholds(),
+		admitGen:   admitGen,
+		resetGen:   expectedResetGen,
 		inbound:    true,
 	}
 	keep = true
@@ -1157,7 +1180,15 @@ func (m *VTLSManager) acceptOne(conn net.Conn, onFallback func()) {
 		return
 	}
 	if !usedTicket && m.serverRICache != nil && len(rawClientRI) > 0 {
-		m.serverRICache.Put(peerInfo.Hash(), sha256.Sum256(rawClientRI), rawClientRI, int64(peerInfo.Published/1000), now)
+		m.mu.RLock()
+		stillValid := !m.closed &&
+			m.sessions[peerInfo.Hash()] == session &&
+			m.admissionGen.Load() == admitGen &&
+			m.resetGen.Load() == expectedResetGen
+		if stillValid {
+			m.serverRICache.Put(peerInfo.Hash(), sha256.Sum256(rawClientRI), rawClientRI, int64(peerInfo.Published/1000), now)
+		}
+		m.mu.RUnlock()
 	}
 	if usedTicket && ticketRes.matchedPrevSrvRI {
 		_ = session.WriteFrame(dataplanevtls.FrameRouterInfo, localRI)
@@ -1348,6 +1379,8 @@ func (m *VTLSManager) openOutbound(ctx context.Context, peer foundation.Hash) er
 	meta := &vtlsSessionMeta{
 		createdAt:       sessNow,
 		thresholds:      m.sessionRotationThresholds(),
+		admitGen:        admitGen,
+		resetGen:        expectedResetGen,
 		serverStaticPub: remote.static,
 		inbound:         false,
 	}
@@ -1845,7 +1878,16 @@ func (m *VTLSManager) readSession(peer foundation.Hash, session *dataplanevtls.S
 				if bindings.Clock != nil {
 					now = bindings.Clock.Now()
 				}
-				m.clientTicketCache.Put(peer, entry, now)
+				m.mu.RLock()
+				stillValid := !m.closed &&
+					m.sessions[peer] == session &&
+					m.admissionGen.Load() == meta.admitGen &&
+					m.resetGen.Load() == meta.resetGen
+				if stillValid {
+					m.clientTicketCache.Put(peer, entry, now)
+				}
+				m.mu.RUnlock()
+				clear(entry.Ticket[:])
 			}
 		case dataplanevtls.FrameKeepalive:
 			// No-op keepalive frame.

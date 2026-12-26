@@ -162,6 +162,9 @@ func (d *Controller) createClientDestination(ctx context.Context, spec destinati
 	d.clientRuntimesMu.Lock()
 	if runtime.active() {
 		d.clientRuntimes = append(d.clientRuntimes, runtime)
+		if runtime.hasPeerRouteWatcher {
+			d.peerRouteWatchers.Add(1)
+		}
 	}
 	d.clientRuntimesMu.Unlock()
 	d.requestDestinationMaintenance(runtime)
