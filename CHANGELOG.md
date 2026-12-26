@@ -2,6 +2,16 @@
 
 This file records the observable changes of each `IVNP` release. The release workflow [`.github/workflows/release.yml`](.github/workflows/release.yml) publishes curated notes from `docs/releases/<tag>.md` when present and otherwise extracts the matching section from this file. A tag containing a hyphen (such as `v0.8.1-rc.1`) publishes a pre-release.
 
+## [v0.20.1] - 2026-12-26
+
+This patch release eliminates the Veil dataplane hot-path regressions introduced in `v0.20.0` across VTLS, VQUIC, `PreparedRouteSender`, and the RouterInfo ticket caches (`gosuda/IVNP#171`, `0708b2f`).
+
+### VTLS, VQUIC, PreparedRouteSender & RI Cache Hot-Path Optimization (`gosuda/IVNP#171`, `0708b2f`)
+- Split `vtls.Session` byte and activity counters into cache-line-isolated single-writer TX and RX fields (`txBytes`, `rxBytes`, `lastTxAppRelNano`, `lastRxAppRelNano`, `manualAppRelNano`), moved TX activity stamping from per-frame `WriteFramePartsContext` into `writeLoop.sealCurrentRecord`, reused per-record RX timestamps in `nextFrameViewLocked`, removed redundant `time.Now()` calls in `VTLSManager.tickMaintenance`, and added upfront `RouterInfo` length bounds in `handleVTLSRouterInfo`.
+- Added inline zero-padding to `vquic.BuildShortHeaderPacketSlicePaddedTo` and `VQUICManager.sealShortHeaderWithModePaddedToLocked` so padded single frames under 1200 bytes (including 1024-byte TunnelData cells) stay on the direct-seal path with unpadded `retxLease` buffers while re-applying `PadSmallPackets` shaping on Fast Retransmit and PTO retries.
+- Raised S->C (`zeroPeerCID`) shaped VQUIC plaintext ceiling to 1229 bytes (staying within 1250 bytes outer UDP with 0-byte DCID), restoring ACK piggybacking on 1084-byte VPN datagrams; replaced per-RX-packet 154-byte ticket zero-init and 104-byte cold copies with conditional dispatch; switched `ParseFramesInto` `FramePadding` skipping to 8-byte word scans; moved `drainRNG` initialization out of `installSessionCore`/`installContext` locks; and grouped `vquicSession` pointer fields.
+- Deferred `plainLease` acquisition in `PreparedRouteSender.encryptAndFrameRatchetDelivery` when `omitNextKey` is active, switched `ClientRICache` and `ServerRICache` timestamps to overflow-free `int64` Unix nanoseconds (making `ClientRICacheEntry` pointer-free `noscan` with `TestClientRICacheEntryNoScanLayoutGuard`), collapsed `ServerRICache` eviction into a single pass, and short-circuited `veilLocalRIHashTracker.Observe` on unchanged local RI hashes.
+
 ## [v0.20.0] - 2026-12-26
 
 This minor release adds decentralized zero-trust VPN dataplane primitives (`gosuda/IVNP#166`, `cb02a2f`), turns Veil traffic shaping on by default with UDP anti-amplification guards (`gosuda/IVNP#167`, `32a6b29`), and introduces behavioral camouflage shaping, session lifecycle rotation, and RouterInfo cache tickets across VTLS and VQUIC (`gosuda/IVNP#168`, `953a4fc`).
