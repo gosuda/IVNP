@@ -60,7 +60,7 @@ func TestTryEncryptExistingDisjointNoNextKeyBidirectionalRatchet(t *testing.T) {
 		if rxErr != nil || !bytes.Equal(resA.Payload, bulkPayload) {
 			t.Fatalf("bob receive %d: err=%v payloadMatch=%t", i, rxErr, bytes.Equal(resA.Payload, bulkPayload))
 		}
-		if syncA {
+		if syncA > 0 {
 			sendSync(alice, bob, bobPeer)
 			aliceSyncCount++
 		}
@@ -76,16 +76,16 @@ func TestTryEncryptExistingDisjointNoNextKeyBidirectionalRatchet(t *testing.T) {
 		if rxErr != nil || !bytes.Equal(resB.Payload, bulkPayload) {
 			t.Fatalf("alice receive %d: err=%v payloadMatch=%t", i, rxErr, bytes.Equal(resB.Payload, bulkPayload))
 		}
-		if syncB {
+		if syncB > 0 {
 			sendSync(bob, alice, bobToAlicePeer)
 			bobSyncCount++
 		}
 	}
 
-	if aliceSyncCount < 4 {
-		t.Fatalf("aliceSyncCount = %d, want >= 4 DH ratchets across %d packets", aliceSyncCount, totalPackets)
+	if aliceSyncCount < 3 {
+		t.Fatalf("aliceSyncCount = %d, want >= 3 DH ratchets across %d packets", aliceSyncCount, totalPackets)
 	}
-	if bobSyncCount < 4 {
-		t.Fatalf("bobSyncCount = %d, want >= 4 DH ratchets (including reverse NextKey) across %d packets", bobSyncCount, totalPackets)
+	if bobSyncCount < 3 {
+		t.Fatalf("bobSyncCount = %d, want >= 3 DH ratchets (including reverse NextKey) across %d packets", bobSyncCount, totalPackets)
 	}
 }

@@ -664,6 +664,11 @@ func (f *destinationRuntimeFactory) create(name string, local *foundation.LocalD
 		// waves cannot overrun a 64-tag initial window before highWater grows.
 		ratchetCfg.InitialTagWindow = 256
 		ratchetCfg.TagLookahead = 1024
+		if f.cfg.Network.Profile != state.ConfigurationNetworkProfileClient && f.cfg.VQUIC.HighThroughput {
+			ratchetCfg.TagLookahead = 2048
+			ratchetCfg.DHRatchetMessages = 16384
+			ratchetCfg.MaxPreviousInboundSets = 4
+		}
 	}
 	ratchet, err := dataplane.GarlicNewRatchetManager(local, ratchetCfg)
 	if err != nil {

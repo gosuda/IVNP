@@ -217,4 +217,37 @@ func TestPacketConnZeroAllocGuard(t *testing.T) {
 			t.Fatalf("Session ReadFromAddr allocs/run = %.2f, want 0", allocs)
 		}
 	})
+
+	t.Run("SessionReadBatchAddr", func(t *testing.T) {
+		payload := make([]byte, 1280)
+		payload[0] = 0x60
+		sub := &benchPacketSub{
+			from:     Hash{7},
+			to:       Hash{9},
+			toPort:   8000,
+			protocol: 241,
+			template: payload,
+			buf:      make([]byte, len(payload)),
+		}
+		pc, _, _ := newAllocGuardPacketConn(t, "session", sub)
+		const batchN = 16
+		bufs := make([][]byte, batchN)
+		for i := range bufs {
+			bufs[i] = make([]byte, 1500)
+		}
+		sizes := make([]int, batchN)
+		addrs := make([]Addr, batchN)
+		if n, err := pc.ReadBatchAddr(bufs, sizes, addrs); err != nil || n != batchN {
+			t.Fatalf("warmup ReadBatchAddr = (%d, %v), want (%d, nil)", n, err, batchN)
+		}
+		allocs := testing.AllocsPerRun(100, func() {
+			n, err := pc.ReadBatchAddr(bufs, sizes, addrs)
+			if err != nil || n != batchN {
+				t.Fatalf("ReadBatchAddr = (%d, %v), want (%d, nil)", n, err, batchN)
+			}
+		})
+		if allocs != 0 {
+			t.Fatalf("Session ReadBatchAddr allocs/run = %.2f, want 0", allocs)
+		}
+	})
 }

@@ -1,6 +1,7 @@
 package garlic
 
 import (
+	"cmp"
 	"encoding/binary"
 	"errors"
 	"sync"
@@ -146,10 +147,14 @@ func NewRatchetManager(local *foundation.LocalDestination, config RatchetConfig)
 	if lookahead > 65536 || initialWindow > lookahead {
 		return nil, ErrRatchet
 	}
+	if config.MaxPreviousInboundSets < 0 || config.MaxPreviousInboundSets > 16 {
+		return nil, ErrRatchet
+	}
+	maxPrevInbound := cmp.Or(config.MaxPreviousInboundSets, 2)
 	maxTags := config.MaxInboundTags
 	if maxTags <= 0 {
 		// Every shard can then hold its share of MaxSessions at the initial window.
-		budget, err := dataplanegarlicecies.InboundTagBudget(maxSessions, lookahead, initialWindow)
+		budget, err := dataplanegarlicecies.InboundTagBudgetWithHistory(maxSessions, lookahead, initialWindow, maxPrevInbound)
 		if err != nil {
 			return nil, err
 		}
@@ -159,8 +164,10 @@ func NewRatchetManager(local *foundation.LocalDestination, config RatchetConfig)
 		return nil, ErrRatchet
 	}
 	config.TagLookahead, config.InitialTagWindow = lookahead, initialWindow
-	// Reserve future and history windows for an active set and its DH replacement.
-	shardCount := min(parallelism.Workers(maxSessions), max(1, maxTags/(4*lookahead)))
+	// Reserve future and history windows for an active set, its DH replacement,
+	// and all retained previous inbound sets.
+	shardReserve := (maxPrevInbound + 2) * lookahead
+	shardCount := min(parallelism.Workers(maxSessions), max(1, maxTags/shardReserve))
 	manager := &RatchetManager{
 		shards: make([]*dataplanegarlicecies.RatchetManager, 0, shardCount),
 	}
@@ -459,40 +466,40 @@ func (m *RatchetManager) TryEncryptExistingDisjoint(dst, plain []byte, peer foun
 	return out, err
 }
 
-func (m *RatchetManager) TryEncryptExistingDisjointNoNextKey(dst, plain []byte, peer foundation.Hash, payload []byte, now uint64) ([]byte, bool, error) {
+func (m *RatchetManager) TryEncryptExistingDisjointNoNextKey(dst, plain []byte, peer foundation.Hash, payload []byte, now uint64) ([]byte, uint64, error) {
 	return m.tryEncryptExisting(dst, plain, peer, payload, now, tryEncryptExistingDisjointNoNextKey)
 }
 
-func (m *RatchetManager) tryEncryptExisting(dst, plain []byte, peer foundation.Hash, payload []byte, now uint64, mode tryEncryptExistingMode) ([]byte, bool, error) {
+func (m *RatchetManager) tryEncryptExisting(dst, plain []byte, peer foundation.Hash, payload []byte, now uint64, mode tryEncryptExistingMode) ([]byte, uint64, error) {
 	if m == nil || m.closed.Load() || len(m.shards) == 0 {
-		return nil, false, ErrRatchetClosed
+		return nil, 0, ErrRatchetClosed
 	}
-	encrypt := func(shard *dataplanegarlicecies.RatchetManager) ([]byte, bool, error) {
+	encrypt := func(shard *dataplanegarlicecies.RatchetManager) ([]byte, uint64, error) {
 		switch mode {
 		case tryEncryptExistingDisjointNoNextKey:
 			return shard.TryEncryptExistingDisjointNoNextKey(dst, plain, peer, payload, now)
 		case tryEncryptExistingDisjoint:
 			out, err := shard.TryEncryptExistingDisjoint(dst, plain, peer, payload, now)
-			return out, false, err
+			return out, 0, err
 		default:
 			out, err := shard.TryEncryptExisting(dst, plain, peer, payload, now)
-			return out, false, err
+			return out, 0, err
 		}
 	}
 	primary := m.naturalShardIndex(peer)
-	packet, needsDHSync, err := encrypt(m.shards[primary])
+	packet, dhSyncGen, err := encrypt(m.shards[primary])
 	if !errors.Is(err, ErrRatchetNoSession) || len(m.shards) == 1 {
-		return packet, needsDHSync, err
+		return packet, dhSyncGen, err
 	}
 	m.routeMu.RLock()
 	defer m.routeMu.RUnlock()
 	if m.closed.Load() {
-		return nil, false, ErrRatchetClosed
+		return nil, 0, ErrRatchetClosed
 	}
 	if index, ok := m.locatePeerLocked(peer); ok {
 		return encrypt(m.shards[index])
 	}
-	return nil, false, err
+	return nil, 0, err
 }
 
 func (m *RatchetManager) EncryptExisting(dst []byte, peer foundation.Hash, payload []byte, options RatchetOptions, now uint64) ([]byte, error) {

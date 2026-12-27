@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
+	"io"
 	"math/bits"
 	"sync"
 	"sync/atomic"
@@ -70,7 +71,15 @@ type RatchetConfig struct {
 	// with the indices the peer uses, up to TagLookahead. Nonpositive selects
 	// DefaultInitialTagWindow, limited to TagLookahead.
 	InitialTagWindow int
-	SessionLifetime  uint64
+	// DHRatchetMessages sets the base message count before triggering an
+	// automatic outbound DH ratchet (sampled uniformly within +/-25% per
+	// outbound tag set). Nonpositive selects automaticDHRatchetMessages (4096).
+	DHRatchetMessages int
+	// MaxPreviousInboundSets bounds how many superseded inbound DH tag sets are
+	// retained simultaneously for late/reordered packets. Nonpositive selects
+	// maxPreviousInboundSets (2).
+	MaxPreviousInboundSets int
+	SessionLifetime        uint64
 	// ReplayLifetime is the minimum time a received New Session ephemeral key
 	// stays reserved. A reservation also lasts until the message's DateTime
 	// block stops passing validation (up to 421 s after receipt).
@@ -87,10 +96,22 @@ type RatchetConfig struct {
 // each holds an initial window and an equal reordering history, and one
 // session can grow to a full lookahead window while a DH replacement is live.
 func InboundTagBudget(maxSessions, lookahead, initialWindow int) (int, error) {
-	if maxSessions <= 0 || lookahead <= 0 || lookahead > 65536 || initialWindow <= 0 || initialWindow > lookahead {
+	return InboundTagBudgetWithHistory(maxSessions, lookahead, initialWindow, maxPreviousInboundSets)
+}
+
+// InboundTagBudgetWithHistory derives the receive tag budget for maxSessions
+// sessions with up to maxPrevInbound retained previous inbound DH tag sets.
+func InboundTagBudgetWithHistory(maxSessions, lookahead, initialWindow, maxPrevInbound int) (int, error) {
+	if maxPrevInbound <= 0 {
+		maxPrevInbound = maxPreviousInboundSets
+	}
+	badSessions := maxSessions <= 0 || maxPrevInbound > 16
+	badLookahead := lookahead <= 0 || lookahead > 65536
+	badInitial := initialWindow <= 0 || initialWindow > lookahead
+	if badSessions || badLookahead || badInitial {
 		return 0, ErrRatchet
 	}
-	reserve, perSession := 4*lookahead, 2*initialWindow
+	reserve, perSession := (maxPrevInbound+2)*lookahead, 2*initialWindow
 	if maxSessions > (int(^uint(0)>>1)-reserve)/perSession {
 		return 0, ErrRatchet
 	}
@@ -195,24 +216,25 @@ type tagEntry struct {
 }
 
 type tagSet struct {
-	receiveTags       []receiveTag
-	previous          *tagSet
-	owner             *session
-	expires           uint64
-	oldUntil          uint64
-	next              uint32
-	receivedHighWater uint32
-	receiveFloor      uint32
-	window            uint32
-	handleID          uint32
-	handleGen         uint32
-	id                uint16
-	glareDrain        bool
-	root              [32]byte
-	nextRoot          [32]byte
-	tagChain          [32]byte
-	tagConst          [32]byte
-	keyChain          [32]byte
+	receiveTags        []receiveTag
+	previous           *tagSet
+	owner              *session
+	expires            uint64
+	oldUntil           uint64
+	next               uint32
+	dhRatchetThreshold uint32
+	receivedHighWater  uint32
+	receiveFloor       uint32
+	window             uint32
+	handleID           uint32
+	handleGen          uint32
+	id                 uint16
+	glareDrain         bool
+	root               [32]byte
+	nextRoot           [32]byte
+	tagChain           [32]byte
+	tagConst           [32]byte
+	keyChain           [32]byte
 }
 
 type tagSetSlot struct {
@@ -234,6 +256,7 @@ type session struct {
 	expires    uint64
 	created    uint64
 	seq        uint64
+	dhSyncGen  uint64
 	initiator  bool
 	confirmed  bool
 	terminated bool
@@ -393,6 +416,8 @@ type RatchetManager struct {
 	// +checklocks:mu
 	sessionSeq uint64
 	// +checklocks:mu
+	dhSyncSeq uint64
+	// +checklocks:mu
 	nextExpiry uint64
 	// +checklocks:mu
 	cryptoCount int
@@ -463,8 +488,20 @@ func newRatchetManager(local *foundation.LocalDestination, config RatchetConfig,
 	if config.InitialTagWindow <= 0 {
 		config.InitialTagWindow = min(DefaultInitialTagWindow, config.TagLookahead)
 	}
+	if config.MaxPreviousInboundSets < 0 || config.MaxPreviousInboundSets > 16 {
+		return nil, ErrRatchet
+	}
+	if config.MaxPreviousInboundSets == 0 {
+		config.MaxPreviousInboundSets = maxPreviousInboundSets
+	}
+	if config.DHRatchetMessages < 0 || config.DHRatchetMessages > 32768 {
+		return nil, ErrRatchet
+	}
+	if config.DHRatchetMessages == 0 {
+		config.DHRatchetMessages = automaticDHRatchetMessages
+	}
 	if config.MaxInboundTags <= 0 {
-		budget, err := InboundTagBudget(config.MaxSessions, config.TagLookahead, config.InitialTagWindow)
+		budget, err := InboundTagBudgetWithHistory(config.MaxSessions, config.TagLookahead, config.InitialTagWindow, config.MaxPreviousInboundSets)
 		if err != nil {
 			return nil, err
 		}
@@ -891,51 +928,91 @@ func (m *RatchetManager) TryEncryptExistingDisjoint(dst, plain []byte, peer foun
 	return out, err
 }
 
+// +checklocks:m.mu
+func (m *RatchetManager) maxPreviousInboundSetsLocked() int {
+	if m.config.MaxPreviousInboundSets > 0 {
+		return m.config.MaxPreviousInboundSets
+	}
+	return maxPreviousInboundSets
+}
+
+// +checklocks:m.mu
+func (m *RatchetManager) outboundDHThresholdLocked(out *tagSet) (uint32, error) {
+	if out.dhRatchetThreshold != 0 {
+		return out.dhRatchetThreshold, nil
+	}
+	base := m.config.DHRatchetMessages
+	if base <= 0 {
+		base = automaticDHRatchetMessages
+	}
+	jitter := base / 4
+	minThr := max(base-jitter, 1)
+	maxThr := min(base+jitter, 65000)
+	span := uint32(maxThr - minThr + 1)
+	var raw [4]byte
+	if _, err := io.ReadFull(rand.Reader, raw[:]); err != nil {
+		return 0, err
+	}
+	thr := uint32(minThr) + (binary.LittleEndian.Uint32(raw[:]) % span)
+	out.dhRatchetThreshold = thr
+	return thr, nil
+}
+
 // TryEncryptExistingDisjointNoNextKey is TryEncryptExistingDisjoint for large
 // unreliable datagrams that must stay below a strict wire-MTU ceiling. It
 // still triggers automatic forward DH rotation when due, but omits both
-// forward and reverse NextKey blocks from the returned packet and reports
-// needsDHSync=true whenever either direction has a pending NextKey block that
-// the caller should flush via a separate small reliable packet.
-func (m *RatchetManager) TryEncryptExistingDisjointNoNextKey(dst, plain []byte, peer foundation.Hash, payload []byte, now uint64) ([]byte, bool, error) {
+// forward and reverse NextKey blocks from the returned packet and reports a
+// non-zero monotonic dhSyncGen whenever either direction has a pending NextKey
+// block that the caller should flush via a separate small reliable packet.
+func (m *RatchetManager) TryEncryptExistingDisjointNoNextKey(dst, plain []byte, peer foundation.Hash, payload []byte, now uint64) ([]byte, uint64, error) {
 	return m.tryEncryptExisting(dst, plain, peer, payload, now, tryEncryptDisjointNoNextKey)
 }
 
-func (m *RatchetManager) tryEncryptExisting(dst, plain []byte, peer foundation.Hash, payload []byte, now uint64, mode tryEncryptMode) ([]byte, bool, error) {
+func (m *RatchetManager) tryEncryptExisting(dst, plain []byte, peer foundation.Hash, payload []byte, now uint64, mode tryEncryptMode) ([]byte, uint64, error) {
 	if m == nil {
-		return nil, false, ErrRatchetClosed
+		return nil, 0, ErrRatchetClosed
 	}
 	disjoint := mode != tryEncryptStandard
 	omitNextKey := mode == tryEncryptDisjointNoNextKey
 	m.mu.Lock()
 	if err := m.checkLocked(now); err != nil {
 		m.mu.Unlock()
-		return nil, false, err
+		return nil, 0, err
 	}
 	established := m.sessions[peer]
 	if established == nil || established.terminated || established.expires < now {
 		m.mu.Unlock()
-		return nil, false, ErrRatchetNoSession
+		return nil, 0, ErrRatchetNoSession
 	}
 	options := RatchetOptions{}
-	if established.outbound != nil && established.outbound.next >= automaticDHRatchetMessages && !established.forwardDHSending() {
-		options.RequestDH = true
+	if established.outbound != nil && !established.forwardDHSending() {
+		threshold, thrErr := m.outboundDHThresholdLocked(established.outbound)
+		if thrErr != nil {
+			m.mu.Unlock()
+			return nil, 0, thrErr
+		}
+		if established.outbound.next >= threshold {
+			options.RequestDH = true
+		}
 	}
 	plan, err := m.prepareExistingEncryptLocked(len(dst), established, len(payload), options, now, omitNextKey)
 	if err == nil {
-		needsDHSync := omitNextKey && (established.forwardDHSending() || established.reverseDHSending())
+		var dhSyncGen uint64
+		if omitNextKey && (established.forwardDHSending() || established.reverseDHSending()) {
+			dhSyncGen = established.dhSyncGen
+		}
 		m.flightState.Add(1)
 		m.mu.Unlock()
 		out, sealErr := m.sealExistingEncrypt(dst, plain, payload, options, &plan, disjoint)
-		return out, needsDHSync, sealErr
+		return out, dhSyncGen, sealErr
 	}
 	if errors.Is(err, ErrRatchetTagExhausted) || errors.Is(err, ErrRatchetExpired) {
 		m.discardSessionLocked(peer, established)
 		m.mu.Unlock()
-		return nil, false, ErrRatchetNoSession
+		return nil, 0, ErrRatchetNoSession
 	}
 	m.mu.Unlock()
-	return nil, false, err
+	return nil, 0, err
 }
 
 func validNewSessionParams(remotePublic []byte, cryptoType uint16) bool {
@@ -967,8 +1044,15 @@ func (m *RatchetManager) encrypt(dst, scratch []byte, peer foundation.Hash, remo
 	}
 	if established := m.sessions[peer]; established != nil && !established.terminated && established.expires >= now {
 		options := RatchetOptions{}
-		if established.outbound != nil && established.outbound.next >= automaticDHRatchetMessages && !established.forwardDHSending() {
-			options.RequestDH = true
+		if established.outbound != nil && !established.forwardDHSending() {
+			threshold, thrErr := m.outboundDHThresholdLocked(established.outbound)
+			if thrErr != nil {
+				m.mu.Unlock()
+				return nil, false, thrErr
+			}
+			if established.outbound.next >= threshold {
+				options.RequestDH = true
+			}
 		}
 		plan, err := m.prepareExistingEncryptLocked(len(dst), established, len(payload), options, now, false)
 		if err == nil {
@@ -1204,6 +1288,8 @@ func (m *RatchetManager) prepareExistingEncryptLocked(dstLen int, s *session, pa
 			}
 			return existingEncryptPlan{}, err
 		}
+		m.dhSyncSeq++
+		s.dhSyncGen = m.dhSyncSeq
 	}
 	entry, err := s.outbound.deriveEntry()
 	if err != nil {
@@ -1800,23 +1886,6 @@ func (m *RatchetManager) finishReceiveExisting(dst, packet []byte, key *[32]byte
 		return RatchetResult{TagMatched: true}, err
 	}
 
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.closed {
-		clear(plain)
-		m.releaseInFlightLocked()
-		return RatchetResult{TagMatched: true}, ErrRatchetClosed
-	}
-	m.releaseInFlightLocked()
-	set := m.tagSetByHandleLocked(setID, gen)
-	if tagSetExpired(set, now) {
-		clear(plain)
-		return RatchetResult{TagMatched: true}, ErrRatchetExpired
-	}
-	if err := m.advanceInboundWindowLocked(set, uint32(n)); err != nil {
-		clear(plain)
-		return RatchetResult{TagMatched: true}, err
-	}
 	out := RatchetResult{
 		Payload:        plain,
 		ACKs:           parsed.acks,
@@ -1825,49 +1894,164 @@ func (m *RatchetManager) finishReceiveExisting(dst, packet []byte, key *[32]byte
 		ReplyRequested: parsed.replyRequested,
 		TagMatched:     true,
 	}
-	if set.glareDrain {
-		out.ACKs = nil
-		out.ACKRequests = nil
-		out.ReplyRequested = false
-		out.Terminated = false
-		if set.owner != nil {
-			out.Peer = set.owner.peer
+
+	hasNextKeys := parsed.inlineNextKeyCount > 0 || len(parsed.extraNextKeys) > 0
+	if !hasNextKeys {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		if m.closed {
+			clear(plain)
+			m.releaseInFlightLocked()
+			return RatchetResult{TagMatched: true}, ErrRatchetClosed
 		}
-	} else {
-		for i := range parsed.inlineNextKeyCount {
-			nk := parsed.inlineNextKeys[i]
-			if err := m.applyNextKeyLocked(set, nk, now); err != nil {
-				clear(plain)
-				return RatchetResult{TagMatched: true}, err
+		m.releaseInFlightLocked()
+		set := m.tagSetByHandleLocked(setID, gen)
+		if tagSetExpired(set, now) {
+			clear(plain)
+			return RatchetResult{TagMatched: true}, ErrRatchetExpired
+		}
+		if err := m.advanceInboundWindowLocked(set, uint32(n)); err != nil {
+			clear(plain)
+			return RatchetResult{TagMatched: true}, err
+		}
+		if set.glareDrain {
+			out.ACKs = nil
+			out.ACKRequests = nil
+			out.ReplyRequested = false
+			out.Terminated = false
+			if set.owner != nil {
+				out.Peer = set.owner.peer
 			}
-			out.DHStep = true
-			if nk.flags&2 == 0 && set.owner != nil && set.owner.reverseDHSending() {
-				out.ReplyRequested = true
+		} else {
+			if out.Terminated && set.owner != nil {
+				set.owner.terminated = true
+				m.hasTerminated = true
+			}
+			// Only authenticated traffic renews receive keys; old DH sets still obey oldUntil.
+			set.expires = max(set.expires, now+m.config.SessionLifetime)
+			if set.owner != nil {
+				set.owner.expires = max(set.owner.expires, set.expires)
+				set.owner.confirmed = true
+				if set == set.owner.inbound && set.owner.dh != nil {
+					set.owner.dh.reverse.send = false
+				}
+				out.Peer = set.owner.peer
 			}
 		}
-		for _, nk := range parsed.extraNextKeys {
-			if err := m.applyNextKeyLocked(set, nk, now); err != nil {
-				clear(plain)
-				return RatchetResult{TagMatched: true}, err
-			}
-			out.DHStep = true
-			if nk.flags&2 == 0 && set.owner != nil && set.owner.reverseDHSending() {
-				out.ReplyRequested = true
-			}
+		m.existingSessions++
+		if m.metrics != nil {
+			m.metrics.IncGarlicECIESExistingSessionReceived()
 		}
-		if out.Terminated && set.owner != nil {
-			set.owner.terminated = true
-			m.hasTerminated = true
+		return out, nil
+	}
+
+	// NextKey path: hold m.flightState across unlocked forward-DH HKDF tag
+	// derivation so ReleaseSensitive() waits until all local key material and
+	// decrypted plaintext are wiped on every exit path.
+	defer m.releaseInFlight()
+	glareHandled, err := m.beginNextKeyReceive(setID, gen, n, now, &out)
+	if err != nil {
+		clear(plain)
+		return RatchetResult{TagMatched: true}, err
+	}
+	if glareHandled {
+		return out, nil
+	}
+	supersededSkipExpires := false
+	processNK := func(nk nextKey) error {
+		replyReq, superseded, peer, nkErr := m.applyNextKey(setID, gen, nk, now)
+		if nkErr != nil {
+			return nkErr
 		}
-		// Only authenticated traffic renews receive keys; old DH sets still obey oldUntil.
+		out.DHStep = true
+		if peer != (foundation.Hash{}) {
+			out.Peer = peer
+		}
+		if replyReq {
+			out.ReplyRequested = true
+		}
+		if superseded {
+			supersededSkipExpires = true
+		}
+		return nil
+	}
+	for i := range parsed.inlineNextKeyCount {
+		if err := processNK(parsed.inlineNextKeys[i]); err != nil {
+			clear(plain)
+			return RatchetResult{TagMatched: true}, err
+		}
+	}
+	for _, nk := range parsed.extraNextKeys {
+		if err := processNK(nk); err != nil {
+			clear(plain)
+			return RatchetResult{TagMatched: true}, err
+		}
+	}
+	if err := m.finalizeNextKeyReceive(setID, gen, now, supersededSkipExpires, &out); err != nil {
+		clear(plain)
+		return RatchetResult{TagMatched: true}, err
+	}
+	return out, nil
+}
+
+func (m *RatchetManager) beginNextKeyReceive(setID, gen uint32, n uint16, now uint64, out *RatchetResult) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return false, ErrRatchetClosed
+	}
+	set := m.tagSetByHandleLocked(setID, gen)
+	if tagSetExpired(set, now) {
+		return false, ErrRatchetExpired
+	}
+	if err := m.advanceInboundWindowLocked(set, uint32(n)); err != nil {
+		return false, err
+	}
+	if !set.glareDrain {
+		return false, nil
+	}
+	out.ACKs = nil
+	out.ACKRequests = nil
+	out.ReplyRequested = false
+	out.Terminated = false
+	if set.owner != nil {
+		out.Peer = set.owner.peer
+	}
+	m.existingSessions++
+	if m.metrics != nil {
+		m.metrics.IncGarlicECIESExistingSessionReceived()
+	}
+	return true, nil
+}
+
+func (m *RatchetManager) finalizeNextKeyReceive(setID, gen uint32, now uint64, skipExpires bool, out *RatchetResult) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return ErrRatchetClosed
+	}
+	set := m.tagSetByHandleLocked(setID, gen)
+	var s *session
+	if set != nil {
+		s = set.owner
+	}
+	if s == nil && out.Peer != (foundation.Hash{}) {
+		s = m.sessions[out.Peer]
+	}
+	if s == nil || s.terminated || m.sessions[s.peer] != s {
+		return ErrRatchetExpired
+	}
+	out.Peer = s.peer
+	s.confirmed = true
+	if out.Terminated {
+		s.terminated = true
+		m.hasTerminated = true
+	}
+	if !skipExpires && set != nil && !tagSetExpired(set, now) {
 		set.expires = max(set.expires, now+m.config.SessionLifetime)
-		if set.owner != nil {
-			set.owner.expires = max(set.owner.expires, set.expires)
-			set.owner.confirmed = true
-			if set == set.owner.inbound && set.owner.dh != nil {
-				set.owner.dh.reverse.send = false
-			}
-			out.Peer = set.owner.peer
+		s.expires = max(s.expires, set.expires)
+		if set == s.inbound && s.dh != nil {
+			s.dh.reverse.send = false
 		}
 	}
 	m.existingSessions++
@@ -1877,7 +2061,258 @@ func (m *RatchetManager) finishReceiveExisting(dst, packet []byte, key *[32]byte
 			m.metrics.IncGarlicECIESDHStepsReceived()
 		}
 	}
-	return out, nil
+	return nil
+}
+
+type forwardDHSnapshot struct {
+	oldID          uint16
+	oldNextRoot    [32]byte
+	shared         [32]byte
+	targetWindow   int
+	expires        uint64
+	remote         *ecdh.PublicKey
+	newLocal       *cryptography.X25519PrivateKey
+	localID        int
+	reply          nextKey
+	skip           bool
+	replyRequested bool
+	peer           foundation.Hash
+}
+
+func (m *RatchetManager) applyNextKey(setID, gen uint32, key nextKey, now uint64) (replyRequested, superseded bool, peer foundation.Hash, err error) {
+	if key.flags&2 != 0 {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		if m.closed {
+			return false, false, foundation.Hash{}, ErrRatchetClosed
+		}
+		set := m.tagSetByHandleLocked(setID, gen)
+		if set == nil || tagSetExpired(set, now) || set.owner == nil || set.owner.terminated || m.sessions[set.owner.peer] != set.owner {
+			return false, false, foundation.Hash{}, ErrRatchetExpired
+		}
+		return false, false, set.owner.peer, m.receiveReverseKeyLocked(set.owner, key, now)
+	}
+
+	snap, err := m.prepareForwardDHSnapshot(setID, gen, key, now)
+	defer clear(snap.shared[:])
+	defer clear(snap.oldNextRoot[:])
+	if err != nil {
+		if snap.newLocal != nil {
+			snap.newLocal.ReleaseSensitive()
+		}
+		return false, false, foundation.Hash{}, err
+	}
+	if snap.skip {
+		return snap.replyRequested, false, snap.peer, nil
+	}
+
+	// Derive the inbound replacement tagSet and lookahead tags completely
+	// outside m.mu using only stack-copied value snapshots.
+	next, entries, deriveErr := deriveInboundTagSet(snap.oldID+1, snap.oldNextRoot, snap.shared[:], snap.targetWindow, snap.expires)
+	defer clear(entries)
+	if deriveErr != nil {
+		if snap.newLocal != nil {
+			snap.newLocal.ReleaseSensitive()
+		}
+		return false, false, foundation.Hash{}, deriveErr
+	}
+
+	return m.commitForwardDHSnapshot(setID, gen, key, now, &snap, next, entries)
+}
+
+func deriveInboundTagSet(nextID uint16, oldNextRoot [32]byte, shared []byte, window int, expires uint64) (*tagSet, []tagEntry, error) {
+	prk := hmacSHA256(shared, nil, nil, 0, false)
+	material := hmacSHA256(prk[:], nil, nil, 1, true, "XDHRatchetTagSet")
+	clear(prk[:])
+	defer clear(material[:])
+	next, err := newTagSet(nextID, oldNextRoot, material[:], expires)
+	if err != nil {
+		return nil, nil, err
+	}
+	next.window = uint32(window)
+	entries := make([]tagEntry, 0, window)
+	for range window {
+		entry, entryErr := next.deriveEntry()
+		if entryErr != nil {
+			clear(entries)
+			releaseTagSet(next)
+			return nil, nil, entryErr
+		}
+		entries = append(entries, entry)
+	}
+	return next, entries, nil
+}
+
+func (m *RatchetManager) prepareForwardDHSnapshot(setID, gen uint32, key nextKey, now uint64) (forwardDHSnapshot, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return forwardDHSnapshot{}, ErrRatchetClosed
+	}
+	current := m.tagSetByHandleLocked(setID, gen)
+	if current == nil || tagSetExpired(current, now) || current.owner == nil || current.owner.terminated || m.sessions[current.owner.peer] != current.owner {
+		return forwardDHSnapshot{}, ErrRatchetExpired
+	}
+	s := current.owner
+	dh := &s.ensureDH().reverse
+	// Old-tagset packets may arrive after the exchange has completed.
+	if key == dh.received || current != s.inbound {
+		return forwardDHSnapshot{skip: true, replyRequested: s.reverseDHSending(), peer: s.peer}, nil
+	}
+	if current.id == 65535 {
+		s.terminated = true
+		m.hasTerminated = true
+		return forwardDHSnapshot{}, ErrRatchetTagExhausted
+	}
+	remote, err := dh.resolveRemote(key)
+	if err != nil {
+		return forwardDHSnapshot{}, err
+	}
+	local, localID := dh.localKey, dh.localKeyID
+	var newLocal *cryptography.X25519PrivateKey
+	reply := nextKey{flags: 2}
+	if current.id&1 == 0 {
+		if localID == 32767 {
+			return forwardDHSnapshot{}, ErrRatchetTagExhausted
+		}
+		newLocal, err = cryptography.GenerateX25519PrivateKey(rand.Reader)
+		if err != nil {
+			return forwardDHSnapshot{}, err
+		}
+		local = newLocal
+		localID++
+		reply.flags |= 1
+		if err := newLocal.PublicKey(&reply.key); err != nil {
+			newLocal.ReleaseSensitive()
+			return forwardDHSnapshot{}, err
+		}
+	}
+	if local == nil || 1+localID+int(key.id) != int(current.id)+1 {
+		if newLocal != nil {
+			newLocal.ReleaseSensitive()
+		}
+		return forwardDHSnapshot{}, ErrRatchet
+	}
+	var shared [32]byte
+	if err := local.ECDH(&shared, remote.Bytes()); err != nil {
+		clear(shared[:])
+		if newLocal != nil {
+			newLocal.ReleaseSensitive()
+		}
+		return forwardDHSnapshot{}, ErrRatchet
+	}
+	reply.id = uint16(localID)
+	targetWindow := max(int(current.window), m.config.InitialTagWindow)
+	targetWindow = min(targetWindow, m.config.TagLookahead)
+	return forwardDHSnapshot{
+		oldID:        current.id,
+		oldNextRoot:  current.nextRoot,
+		shared:       shared,
+		targetWindow: targetWindow,
+		expires:      now + m.config.SessionLifetime,
+		remote:       remote,
+		newLocal:     newLocal,
+		localID:      localID,
+		reply:        reply,
+		peer:         s.peer,
+	}, nil
+}
+
+func (m *RatchetManager) commitForwardDHSnapshot(
+	setID, gen uint32,
+	key nextKey,
+	now uint64,
+	snap *forwardDHSnapshot,
+	next *tagSet,
+	entries []tagEntry,
+) (replyRequested, superseded bool, peer foundation.Hash, err error) {
+	abort := func() {
+		releaseTagSet(next)
+		if snap.newLocal != nil {
+			snap.newLocal.ReleaseSensitive()
+			snap.newLocal = nil
+		}
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		abort()
+		return false, false, foundation.Hash{}, ErrRatchetClosed
+	}
+	set := m.tagSetByHandleLocked(setID, gen)
+	if set == nil || tagSetExpired(set, now) || set.owner == nil || set.owner.terminated || m.sessions[set.owner.peer] != set.owner {
+		abort()
+		return false, false, foundation.Hash{}, ErrRatchetExpired
+	}
+	s := set.owner
+	if set != s.inbound || set.id != snap.oldID || s.dh == nil || key == s.dh.reverse.received {
+		abort()
+		return s.reverseDHSending(), true, s.peer, nil
+	}
+
+	maxPrev := m.maxPreviousInboundSetsLocked()
+	m.trimPreviousInboundSetsLocked(s, maxPrev-1)
+	for m.config.MaxInboundTags-m.inbound.len() < int(set.window) {
+		if !m.reclaimOldestPreviousTagSetLocked(s) {
+			break
+		}
+	}
+	actualWindow := min(int(set.window), max(m.config.InitialTagWindow, m.config.MaxInboundTags-m.inbound.len()))
+	if !m.reserveInboundTagsLocked(min(actualWindow, len(entries)), s) {
+		abort()
+		s.terminated = true
+		m.hasTerminated = true
+		return false, false, foundation.Hash{}, ErrRatchetTagExhausted
+	}
+	commitEntries := entries
+	if actualWindow < len(entries) {
+		// Never slice pre-derived entries partially: rebuild next from stack
+		// values so forward-only KDF state stays exact (next.next == actualWindow).
+		releaseTagSet(next)
+		var rebuildErr error
+		next, commitEntries, rebuildErr = deriveInboundTagSet(snap.oldID+1, snap.oldNextRoot, snap.shared[:], actualWindow, snap.expires)
+		if rebuildErr != nil {
+			if snap.newLocal != nil {
+				snap.newLocal.ReleaseSensitive()
+				snap.newLocal = nil
+			}
+			s.terminated = true
+			m.hasTerminated = true
+			return false, false, foundation.Hash{}, rebuildErr
+		}
+		defer clear(commitEntries)
+	} else if actualWindow > len(entries) {
+		next.window = uint32(len(entries))
+	}
+	for _, entry := range commitEntries {
+		if m.inbound.contains(tagToUint64(entry.tag)) {
+			abort()
+			s.terminated = true
+			m.hasTerminated = true
+			return false, false, foundation.Hash{}, ErrRatchet
+		}
+		if _, exists := m.pending[entry.tag]; exists {
+			abort()
+			s.terminated = true
+			m.hasTerminated = true
+			return false, false, foundation.Hash{}, ErrRatchet
+		}
+	}
+	next.owner = s
+	m.commitRatchetDirectionLocked(s, false, next, commitEntries, now)
+	dh := &s.dh.reverse
+	if snap.newLocal != nil {
+		dh.localKey.ReleaseSensitive()
+		dh.localKey = snap.newLocal
+		snap.newLocal = nil
+	}
+	dh.localKeyID = snap.localID
+	dh.remoteKey, dh.remoteKeyID, dh.received = snap.remote, int(key.id), key
+	dh.pending, dh.send = snap.reply, true
+	m.dhSyncSeq++
+	s.dhSyncGen = m.dhSyncSeq
+	return s.reverseDHSending(), false, s.peer, nil
 }
 
 func parseExistingBlocks(setWireID, n uint16, plain []byte, acksBuf, ackReqBuf []ACK) (parsedExisting, error) {
@@ -1967,18 +2402,6 @@ func parseNextKeyBlock(data []byte) (nextKey, error) {
 	return key, nil
 }
 
-// +checklocks:m.mu
-func (m *RatchetManager) applyNextKeyLocked(current *tagSet, key nextKey, now uint64) error {
-	s := current.owner
-	if s == nil {
-		return ErrRatchet
-	}
-	if key.flags&2 != 0 {
-		return m.receiveReverseKeyLocked(s, key, now)
-	}
-	return m.receiveForwardKeyLocked(s, current, key, now)
-}
-
 func (s *session) beginForwardDH() error {
 	if s.outbound.id == 65535 {
 		s.terminated = true
@@ -2044,7 +2467,7 @@ func (m *RatchetManager) receiveReverseKeyLocked(s *session, key nextKey, now ui
 		return ErrRatchet
 	}
 	defer clear(shared[:])
-	next, _, err := m.prepareRatchetDirectionLocked(s, true, shared[:], now)
+	next, err := m.prepareOutboundRatchetLocked(s, shared[:], now)
 	if err != nil {
 		s.terminated = true
 		m.hasTerminated = true
@@ -2056,74 +2479,10 @@ func (m *RatchetManager) receiveReverseKeyLocked(s *session, key nextKey, now ui
 }
 
 // +checklocks:m.mu
-func (m *RatchetManager) receiveForwardKeyLocked(s *session, current *tagSet, key nextKey, now uint64) error {
-	dh := &s.ensureDH().reverse
-	// Old-tagset packets may arrive after the exchange has completed.
-	if key == dh.received || current != s.inbound {
-		return nil
-	}
-	remote, err := dh.resolveRemote(key)
-	if err != nil {
-		return err
-	}
-	local, localID := dh.localKey, dh.localKeyID
-	reply := nextKey{flags: 2}
-	if current.id&1 == 0 {
-		if localID == 32767 {
-			return ErrRatchetTagExhausted
-		}
-		local, err = cryptography.GenerateX25519PrivateKey(rand.Reader)
-		if err != nil {
-			return err
-		}
-		defer func() {
-			if local != dh.localKey {
-				local.ReleaseSensitive()
-			}
-		}()
-		localID++
-		reply.flags |= 1
-		if err := local.PublicKey(&reply.key); err != nil {
-			return err
-		}
-	}
-	if local == nil || 1+localID+int(key.id) != int(current.id)+1 {
-		return ErrRatchet
-	}
-	var shared [32]byte
-	err = local.ECDH(&shared, remote.Bytes())
-	if err != nil {
-		return ErrRatchet
-	}
-	defer clear(shared[:])
-	next, entries, err := m.prepareRatchetDirectionLocked(s, false, shared[:], now)
-	if err != nil {
-		s.terminated = true
-		m.hasTerminated = true
-		return err
-	}
-	m.commitRatchetDirectionLocked(s, false, next, entries, now)
-	clear(entries)
-	reply.id = uint16(localID)
-	if local != dh.localKey {
-		dh.localKey.ReleaseSensitive()
-	}
-	dh.localKey, dh.localKeyID = local, localID
-	dh.remoteKey, dh.remoteKeyID, dh.received = remote, int(key.id), key
-	dh.pending, dh.send = reply, true
-	return nil
-}
-
-// Inbound lookahead and collision checks finish before the direction advances.
-//
-// +checklocks:m.mu
-func (m *RatchetManager) prepareRatchetDirectionLocked(s *session, outbound bool, shared []byte, now uint64) (*tagSet, []tagEntry, error) {
-	old := s.inbound
-	if outbound {
-		old = s.outbound
-	}
+func (m *RatchetManager) prepareOutboundRatchetLocked(s *session, shared []byte, now uint64) (*tagSet, error) {
+	old := s.outbound
 	if old == nil || old.id == 65535 {
-		return nil, nil, ErrRatchetTagExhausted
+		return nil, ErrRatchetTagExhausted
 	}
 	prk := hmacSHA256(shared, nil, nil, 0, false)
 	material := hmacSHA256(prk[:], nil, nil, 1, true, "XDHRatchetTagSet")
@@ -2131,56 +2490,10 @@ func (m *RatchetManager) prepareRatchetDirectionLocked(s *session, outbound bool
 	defer clear(material[:])
 	next, err := newTagSet(old.id+1, old.nextRoot, material[:], now+m.config.SessionLifetime)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	next.owner = s
-	if outbound {
-		return next, nil, nil
-	}
-	// Reclaim superseded previous tagsets on s before sizing the replacement
-	// window so rapid DH rotations never collapse next.window or evict sibling
-	// sessions.
-	m.trimPreviousInboundSetsLocked(s, maxPreviousInboundSets-1)
-	for m.config.MaxInboundTags-m.inbound.len() < int(old.window) {
-		if !m.reclaimOldestPreviousTagSetLocked(s) {
-			break
-		}
-	}
-	// The replacement keeps the grown window when the budget allows, and may
-	// evict other sessions only for its initial window.
-	window := min(int(old.window), max(m.config.InitialTagWindow, m.config.MaxInboundTags-m.inbound.len()))
-	if !m.reserveInboundTagsLocked(window, s) {
-		releaseTagSet(next)
-		return nil, nil, ErrRatchetTagExhausted
-	}
-	next.window = uint32(window)
-	entries, err := m.scratchEntriesLocked(window)
-	if err != nil {
-		releaseTagSet(next)
-		return nil, nil, err
-	}
-	for range window {
-		entry, entryErr := next.deriveEntry()
-		if entryErr != nil {
-			clear(entries)
-			releaseTagSet(next)
-			return nil, nil, entryErr
-		}
-		if m.inbound.contains(tagToUint64(entry.tag)) {
-			clear(entry.key[:])
-			clear(entries)
-			releaseTagSet(next)
-			return nil, nil, ErrRatchet
-		}
-		if _, exists := m.pending[entry.tag]; exists {
-			clear(entry.key[:])
-			clear(entries)
-			releaseTagSet(next)
-			return nil, nil, ErrRatchet
-		}
-		entries = append(entries, entry)
-	}
-	return next, entries, nil
+	return next, nil
 }
 
 // +checklocks:m.mu
@@ -2209,7 +2522,7 @@ func (m *RatchetManager) commitRatchetDirectionLocked(s *session, outbound bool,
 	}
 	next.previous = s.inbound
 	s.inbound = next
-	m.trimPreviousInboundSetsLocked(s, maxPreviousInboundSets)
+	m.trimPreviousInboundSetsLocked(s, m.maxPreviousInboundSetsLocked())
 	m.registerInboundTagSetLocked(next)
 	m.noteExpiryLocked(next.expires)
 	m.inbound.ensureAdditional(len(entries))
@@ -2275,7 +2588,7 @@ func (m *RatchetManager) adoptGlareInboundLocked(old, discarded *session, now ui
 				nonGlarePrev++
 			}
 		}
-		if nonGlarePrev >= maxPreviousInboundSets {
+		if nonGlarePrev >= m.maxPreviousInboundSetsLocked() {
 			return
 		}
 	}
@@ -2306,7 +2619,7 @@ func (m *RatchetManager) adoptGlareInboundLocked(old, discarded *session, now ui
 		}
 		entries = append(entries, entry)
 	}
-	m.trimPreviousInboundSetsLocked(old, maxPreviousInboundSets-1)
+	m.trimPreviousInboundSetsLocked(old, m.maxPreviousInboundSetsLocked()-1)
 	discarded.inbound = nil
 	drainSet.owner = old
 	drainSet.glareDrain = true

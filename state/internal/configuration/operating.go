@@ -255,6 +255,7 @@ type Transport struct {
 	FallbackAddr    string
 	ShortID         string
 	PadSmallRecords bool
+	HighThroughput  bool
 	SharePort       bool
 	ShareGroup      string
 }

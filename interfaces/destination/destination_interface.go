@@ -298,6 +298,9 @@ type DestinationEndpoint interface {
 	Destination() []byte
 	DialI2P(context.Context, string) (net.Conn, error)
 	ListenI2P(context.Context, string) (net.Listener, error)
+	// SendMessage transmits one delivery synchronously. Implementations MUST
+	// consume or copy delivery.Payload before returning and MUST NOT retain
+	// references to delivery.Payload after SendMessage returns.
 	SendMessage(context.Context, Delivery) error
 	MarshalDatagramV1To([]byte, []byte) (int, error)
 	Subscribe(DestinationRoute, int) (MessageSubscription, error)

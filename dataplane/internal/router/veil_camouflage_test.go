@@ -1110,17 +1110,18 @@ func TestPreparedRouteSenderBulkDatagramRatchetSyncDecoupling(t *testing.T) {
 	unreliablePkts = nil
 	blocksMu.Unlock()
 
-	// Drive > 4096 bulk >900B SessionDatagram packets across the DH ratchet boundary
-	// without advancing nowMs, verifying:
+	// Drive bulk >900B SessionDatagram packets across the jittered DH ratchet boundary
+	// ([3072, 5120]) without advancing nowMs, verifying:
 	// 1. Every bulk packet stays constant-size (no +38B/+76B inline NextKey spike),
-	// 2. Reliable DH sync fires once and is throttled by the 100ms CAS gate,
+	// 2. Reliable DH sync fires once and is throttled by the 100ms same-gen CAS gate,
 	// 3. Advancing nowMs by 100ms allows a subsequent reliable DH sync if still pending.
 	bulkPayload := make([]byte, 1084)
 	for i := range bulkPayload {
 		bulkPayload[i] = byte(i)
 	}
 	var firstLen int
-	for i := range 4120 {
+	triggeredAt := -1
+	for i := range 5200 {
 		if err := sender.SendTunnel(t.Context(), dataplanestreamingtunnel.Delivery{
 			From:     senderDest.Hash(),
 			To:       remote,
@@ -1140,6 +1141,15 @@ func TestPreparedRouteSenderBulkDatagramRatchetSyncDecoupling(t *testing.T) {
 		if _, err := recvRatchet.Receive(rxBuf, replyBuf, pkt, nowMs); err != nil {
 			t.Fatalf("recv Receive(bulk %d): %v", i, err)
 		}
+		if triggeredAt < 0 && reliableCalls.Load() > 0 {
+			triggeredAt = i
+		}
+		if triggeredAt >= 0 && i-triggeredAt >= 24 {
+			break
+		}
+	}
+	if triggeredAt < 0 {
+		t.Fatal("reliable DH sync never triggered within 5200 bulk packets")
 	}
 	if gotRel := reliableCalls.Load(); gotRel != 1 {
 		t.Fatalf("reliable DH sync count within 0ms = %d, want 1 (100ms CAS throttle)", gotRel)

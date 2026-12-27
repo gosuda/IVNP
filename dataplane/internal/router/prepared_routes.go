@@ -77,6 +77,7 @@ type preparedRouteEntry struct {
 	used            atomic.Uint64
 	lastSentLS2Gen  atomic.Uint64
 	lastSentLS2At   atomic.Uint64
+	lastDHSyncGen   atomic.Uint64
 	lastDHSyncAt    atomic.Uint64
 	installation    uint64
 	responseVersion uint64

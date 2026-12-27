@@ -2,6 +2,7 @@ package ivnp
 
 import (
 	"errors"
+	"io"
 	"math"
 	"net"
 	"os"
@@ -349,6 +350,108 @@ func (c *PacketConn) ReadFromAddr(p []byte) (int, Addr, error) {
 	return n, source, err
 }
 
+// ReadBatchAddr blocks for the first valid datagram and then non-blockingly
+// drains up to len(bufs) total datagrams into bufs/sizes/addrs, amortizing
+// operation tracking and deadline checks across the batch. If slot i truncates,
+// it records the truncated copy at i and returns (i+1, ErrMessageTruncated).
+func (c *PacketConn) ReadBatchAddr(bufs [][]byte, sizes []int, addrs []Addr) (int, error) {
+	return c.socket.readBatch(bufs, sizes, addrs)
+}
+
+func (s *packetSocket) readBatch(bufs [][]byte, sizes []int, addrs []Addr) (int, error) {
+	if len(bufs) == 0 {
+		return 0, nil
+	}
+	if len(sizes) < len(bufs) || len(addrs) < len(bufs) {
+		return 0, s.opError("read", nil, io.ErrShortBuffer)
+	}
+	if err := s.beginOp(); err != nil {
+		return 0, s.opError("read", nil, err)
+	}
+	defer s.endOp()
+	ctx := s.readCtx.Load()
+
+	// Wait for the first valid datagram.
+	count := 0
+	for count == 0 {
+		if err := s.checkContext(ctx, packetReadDeadline); err != nil {
+			return 0, s.opError("read", nil, err)
+		}
+		var (
+			message    *destination.ReceivedMessage
+			receiveErr error
+		)
+		if s.tryRecv != nil {
+			var ok bool
+			message, ok, receiveErr = s.tryRecv.TryReceive()
+			if !ok && receiveErr == nil {
+				message, receiveErr = s.subscription.Receive(ctx)
+			}
+		} else {
+			message, receiveErr = s.subscription.Receive(ctx)
+		}
+		if receiveErr != nil {
+			return 0, s.opError("read", nil, s.operationError(ctx, receiveErr))
+		}
+		if message == nil {
+			continue
+		}
+		payload, from, _, valid := s.decode(message.Delivery)
+		if !valid {
+			message.Release()
+			continue
+		}
+		if err := s.checkContext(ctx, packetReadDeadline); err != nil {
+			message.Release()
+			return 0, s.opError("read", nil, err)
+		}
+		n := copy(bufs[0], payload)
+		sizes[0] = n
+		addrs[0] = from
+		truncated := n < len(payload)
+		message.Release()
+		count = 1
+		if truncated {
+			return count, s.opError("read", nil, ErrMessageTruncated)
+		}
+	}
+
+	if s.tryRecv == nil {
+		return count, nil
+	}
+
+	// Non-blockingly drain remaining queued datagrams up to len(bufs).
+	for count < len(bufs) {
+		if s.checkContext(ctx, packetReadDeadline) != nil {
+			// Return already-copied packets so callers never lose received data;
+			// the next read observes cancellation or deadline expiry.
+			return count, nil
+		}
+		message, ok, receiveErr := s.tryRecv.TryReceive()
+		if receiveErr != nil || !ok {
+			return count, nil
+		}
+		if message == nil {
+			continue
+		}
+		payload, from, _, valid := s.decode(message.Delivery)
+		if !valid {
+			message.Release()
+			continue
+		}
+		n := copy(bufs[count], payload)
+		sizes[count] = n
+		addrs[count] = from
+		truncated := n < len(payload)
+		message.Release()
+		count++
+		if truncated {
+			return count, s.opError("read", nil, ErrMessageTruncated)
+		}
+	}
+	return count, nil
+}
+
 func (c *UnauthPacketConn) ReadPacket(p []byte) (int, UnauthPacket, error) {
 	n, _, meta, err := c.socket.read(p)
 	return n, meta, err
@@ -534,6 +637,23 @@ func (s *packetSocket) write(p []byte, target Addr) (n int, err error) {
 	if err = s.checkContext(ctx, packetWriteDeadline); err != nil {
 		return 0, err
 	}
+	if s.protocol == dataplane.DatagramProtocolSession {
+		// Protocol 241 carries no additional datagram framing header and
+		// DestinationEndpoint.SendMessage synchronously consumes/copies Payload
+		// before returning, so skip intermediate slab acquisition and copying.
+		err = s.endpoint.SendMessage(ctx, destination.Delivery{
+			From:     s.local.Hash,
+			To:       target.Hash,
+			FromPort: s.local.Port,
+			ToPort:   target.Port,
+			Protocol: s.protocol,
+			Payload:  p,
+		})
+		if err != nil {
+			return 0, s.operationError(ctx, err)
+		}
+		return len(p), nil
+	}
 	frameSize := len(p) + MaxSendDatagramSize - s.maxPayload
 	storage, ok := packet.Acquire(0, frameSize)
 	if !ok {
@@ -553,7 +673,7 @@ func (s *packetSocket) write(p []byte, target Addr) (n int, err error) {
 		encoded, err = s.modern.MarshalDatagramV2To(buffer[:], target.Hash, p)
 	case 20:
 		encoded, err = s.modern.MarshalDatagramV3To(buffer[:], p)
-	case 18, dataplane.DatagramProtocolSession:
+	case 18:
 		encoded = copy(buffer[:], p)
 	}
 	if err != nil {
