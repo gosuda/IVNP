@@ -609,11 +609,18 @@ func (s *StreamingTunnelSender) installRelayedProbe(
 // +checklocksread:s.lifecycleMu
 // +checklocksexclude:s.remoteMu
 func (s *StreamingTunnelSender) prepareSingleHandshakeLocked(ctx context.Context, remote foundation.Hash) (dataplane.StreamingTunnelHandshakeFeedback, error) {
+	feedback := &streamingHandshakeFeedback{sender: s}
+	s.beginRouteUse(remote, feedback)
+	defer s.endRouteUse(remote)
+	defer s.finishHandshake(remote, feedback)
 	receipt, err := s.prepareCurrentGeneration(ctx, remote)
 	if err != nil {
 		return nil, err
 	}
-	return &streamingHandshakeFeedback{sender: s, receipt: receipt}, nil
+	feedback.mu.Lock()
+	feedback.receipt = receipt
+	feedback.mu.Unlock()
+	return feedback, nil
 }
 
 // installConnectedDirectReplyRoute installs a 0-hop direct reply route when
