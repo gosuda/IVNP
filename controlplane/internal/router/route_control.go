@@ -128,6 +128,8 @@ type StreamingTunnelSender struct {
 	// +checklocks:remoteMu
 	pending map[routePreparationKey]*routePreparation
 	// +checklocks:remoteMu
+	routeUsers map[foundation.Hash]int
+	// +checklocks:remoteMu
 	evictionSeq uint64
 	// +checklocks:remoteMu
 	evictedGateways [gatewayEvictionHistory]foundation.Hash
@@ -292,10 +294,7 @@ func (e *failedLeaseEvidence) recordCircuit(circuit dataplane.TunnelCircuitToken
 // produce a silent handshake before the remote lease itself is excluded.
 const (
 	silentLeaseCircuitThreshold = 2
-	// maxHandshakeRouteReacquire bounds pre-delivery route re-acquisition when
-	// concurrent PrepareHandshake calls detach an unconfirmed route or policy
-	// generation advances before the receipt is pinned or used.
-	maxHandshakeRouteReacquire = 8
+	maxHandshakeRouteReacquire  = 8
 )
 
 type streamingHandshakeFeedback struct {
@@ -432,6 +431,28 @@ func (s *StreamingTunnelSender) tryPreparedRouteFastPath(remote foundation.Hash)
 	return true
 }
 
+// +checklocksexclude:s.remoteMu
+// +checklocksexclude:s.routeCacheMu
+func (s *StreamingTunnelSender) beginRouteUse(remote foundation.Hash, unconfirmed *dataplane.RouterPreparedRouteReceipt) {
+	s.remoteMu.Lock()
+	retired := unconfirmed != nil && s.routeUsers[remote] == 0 && s.execution.RetireUnresponsiveRoute(*unconfirmed)
+	s.routeUsers[remote]++
+	s.remoteMu.Unlock()
+	if retired {
+		s.invalidateRouteFastCache(remote)
+	}
+}
+
+// +checklocksexclude:s.remoteMu
+func (s *StreamingTunnelSender) endRouteUse(remote foundation.Hash) {
+	s.remoteMu.Lock()
+	s.routeUsers[remote]--
+	if s.routeUsers[remote] == 0 {
+		delete(s.routeUsers, remote)
+	}
+	s.remoteMu.Unlock()
+}
+
 func (s *StreamingTunnelSender) PrepareHandshake(ctx context.Context, remote foundation.Hash) (dataplane.StreamingTunnelHandshakeFeedback, error) {
 	if s == nil {
 		return nil, dataplane.RouterErrDataPlaneConfig
@@ -439,17 +460,16 @@ func (s *StreamingTunnelSender) PrepareHandshake(ctx context.Context, remote fou
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	var unconfirmed *dataplane.RouterPreparedRouteReceipt
 	if receipt, ok := s.execution.RouteReceipt(remote); ok {
 		if !s.routeStillUsable(receipt) {
 			s.retireUnresponsiveRoute(receipt, receipt.Expires, false)
 		} else if !receipt.Confirmed() {
-			// A fresh handshake must not pin an installation a previous
-			// attempt never confirmed, but an unconfirmed route is not a
-			// silent one: no response timeout has been observed, so detach
-			// it without penalizing the path.
-			s.execution.RetireUnresponsiveRoute(receipt)
+			unconfirmed = &receipt
 		}
 	}
+	s.beginRouteUse(remote, unconfirmed)
+	defer s.endRouteUse(remote)
 	if s.awaitControl != nil {
 		prepCtx, cancel := s.prepareContext(ctx)
 		err := s.awaitControl(prepCtx)
@@ -531,6 +551,8 @@ func (f *streamingHandshakeFeedback) SendTunnel(ctx context.Context, delivery da
 		ctx = context.Background()
 	}
 	s := f.sender
+	s.beginRouteUse(delivery.To, nil)
+	defer s.endRouteUse(delivery.To)
 	notifyDirect, err := f.sendTunnelLocked(ctx, delivery)
 	if notifyDirect {
 		s.maybeNotifyPeerRouteChanged(delivery.To)
@@ -572,10 +594,6 @@ func (f *streamingHandshakeFeedback) sendTunnelLocked(ctx context.Context, deliv
 		if attempt == maxHandshakeRouteReacquire-1 {
 			break
 		}
-		// The pinned installation may churn between preparation and SYN
-		// transmission (e.g., concurrent PrepareHandshake route retirement or
-		// publication renewal); refresh the receipt onto the current route so
-		// terminal feedback still retires the installation actually used.
 		nextReceipt, ok := s.tryPrepareConnectedDirectReplyReceipt(prepCtx, delivery.To)
 		if ok {
 			notifyDirect = true
@@ -855,6 +873,7 @@ func NewStreamingTunnelSender(config StreamingTunnelSenderConfig) (*StreamingTun
 		seedRouterInfo: config.SeedRouterInfo, now: config.Now, remoteELS: policies, generation: 1, policyGeneration: 1,
 		localPublication: publication, localPublicationType: publicationType,
 		pending: make(map[routePreparationKey]*routePreparation), pendingCapacity: config.PreparationCapacity,
+		routeUsers:     make(map[foundation.Hash]int),
 		waiterCapacity: config.WaiterCapacity, preparationTimeout: config.PreparationTimeout, preparationCtx: ctx, cancelPreparation: cancel,
 	}
 	emptyTelemetry := make(map[failedLeasePath]*leaseTelemetry, config.RouteCapacity)
@@ -1625,6 +1644,8 @@ func (s *StreamingTunnelSender) SendTunnel(ctx context.Context, delivery datapla
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	s.beginRouteUse(delivery.To, nil)
+	defer s.endRouteUse(delivery.To)
 	shouldNotifyPunch, err := s.sendTunnelLocked(ctx, delivery)
 	if err == nil && shouldNotifyPunch {
 		// Invoke outside lifecycleMu.RLock() to keep lock ordering acyclic.
@@ -1707,6 +1728,8 @@ func (s *StreamingTunnelSender) PrepareDestination(ctx context.Context, remote f
 	if s.released {
 		return dataplane.RouterErrDataPlaneConfig
 	}
+	s.beginRouteUse(remote, nil)
+	defer s.endRouteUse(remote)
 	if s.tryPreparedRouteFastPath(remote) {
 		return nil
 	}

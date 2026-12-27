@@ -2244,6 +2244,181 @@ func TestResolveRouteRespectsOutboundCryptoTypesPreferenceAndFailClosed(t *testi
 // RouterErrPreparedRouteMissing when one caller detaches an unconfirmed route
 // between PrepareDestination and RouteReceipt or before feedback.SendTunnel.
 func TestPrepareHandshakeSurvivesConcurrentUnconfirmedRouteRetirement(t *testing.T) {
+	assertFreshHandshake := func(t *testing.T, sender *StreamingTunnelSender, remote foundation.Hash) {
+		t.Helper()
+		old, ok := sender.execution.RouteReceipt(remote)
+		if !ok || old.Confirmed() {
+			t.Fatal("expected an abandoned unconfirmed route")
+		}
+		feedback, err := sender.PrepareHandshake(t.Context(), remote)
+		if err != nil {
+			t.Fatalf("independent handshake on the only path: %v", err)
+		}
+		fresh, ok := sender.execution.RouteReceipt(remote)
+		if !ok || fresh.Installation() == old.Installation() || fresh.Circuit != old.Circuit || fresh.Gateway != old.Gateway || fresh.TunnelID != old.TunnelID {
+			t.Fatalf("abandoned installation %d not replaced on the same path: %+v", old.Installation(), fresh)
+		}
+		sender.remoteMu.RLock()
+		penalized := len(sender.failedRoutes) != 0 || len(sender.failedLeases) != 0 || len(sender.directFailed) != 0
+		sender.remoteMu.RUnlock()
+		if penalized {
+			t.Fatal("abandonment recorded failure evidence")
+		}
+
+		feedback.Established()
+		if _, err := sender.PrepareHandshake(t.Context(), remote); err != nil {
+			t.Fatal(err)
+		}
+		current, ok := sender.execution.RouteReceipt(remote)
+		if !ok || !current.Confirmed() || current.Installation() != fresh.Installation() {
+			t.Fatal("independent handshake replaced a confirmed usable route")
+		}
+	}
+
+	t.Run("abandoned_unconfirmed_route_is_replaced_without_penalty", func(t *testing.T) {
+		sender, deliveries, _ := routeControlFixture(t, nil)
+		remote := deliveries[0].To
+		if _, err := sender.PrepareHandshake(t.Context(), remote); err != nil {
+			t.Fatal(err)
+		}
+		assertFreshHandshake(t, sender, remote)
+	})
+
+	t.Run("cancelled_prepare_releases_ownership", func(t *testing.T) {
+		sender, deliveries, _ := routeControlFixture(t, nil)
+		remote := deliveries[0].To
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		sender.awaitControl = func(waitCtx context.Context) error {
+			if err := sender.PrepareDestination(waitCtx, remote); err != nil {
+				return err
+			}
+			cancel()
+			return waitCtx.Err()
+		}
+		if _, err := sender.PrepareHandshake(ctx, remote); !errors.Is(err, context.Canceled) {
+			t.Fatalf("cancelled handshake = %v, want context.Canceled", err)
+		}
+		sender.awaitControl = nil
+		assertFreshHandshake(t, sender, remote)
+	})
+
+	for _, name := range []string{"feedback", "sender"} {
+		t.Run("cancelled_"+name+"_send_releases_ownership", func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				sender, deliveries, _ := routeControlFixture(t, nil)
+				remote := deliveries[0].To
+				feedback, err := sender.PrepareHandshake(t.Context(), remote)
+				if err != nil {
+					t.Fatal(err)
+				}
+				old, ok := sender.execution.RouteReceipt(remote)
+				if !ok || old.Confirmed() {
+					t.Fatal("missing initial unconfirmed route")
+				}
+				gate := &ratchetReplyGate{done: make(chan struct{})}
+				sender.remoteMu.Lock()
+				sender.setReplyGateLocked(remote, gate)
+				sender.remoteMu.Unlock()
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				send := feedback.SendTunnel
+				if name == "sender" {
+					send = sender.SendTunnel
+				}
+				result := make(chan error, 1)
+				go func() { result <- send(ctx, deliveries[0]) }()
+				synctest.Wait()
+				if _, err := sender.PrepareHandshake(t.Context(), remote); err != nil {
+					t.Fatal(err)
+				}
+				if current, ok := sender.execution.RouteReceipt(remote); !ok || current.Installation() != old.Installation() {
+					t.Fatal("overlapping handshake detached the send's unconfirmed route")
+				}
+				cancel()
+				if err := <-result; !errors.Is(err, context.Canceled) {
+					t.Fatalf("cancelled send = %v, want context.Canceled", err)
+				}
+				sender.remoteMu.Lock()
+				sender.deleteReplyGateLocked(remote)
+				sender.remoteMu.Unlock()
+				assertFreshHandshake(t, sender, remote)
+			})
+		})
+	}
+
+	t.Run("overlapping_prepare_cannot_starve_first_send", func(t *testing.T) {
+		local, err := foundation.GenerateLocalAddress()
+		if err != nil {
+			t.Fatal(err)
+		}
+		peer, err := foundation.GenerateLocalAddress()
+		if err != nil {
+			t.Fatal(err)
+		}
+		remote := peer.Hash
+		delivery := dataplane.StreamingTunnelDelivery{From: local.Hash, To: remote, Protocol: 6, Payload: []byte("bulk packet")}
+		database := controlplanenetdb.NewDatabase(local.Hash, controlplanenetdb.DefaultBucketCapacity)
+		admitLocalControlLegacyLeaseSet(t, database, local, foundation.NetworkDatabaseLease{Gateway: foundation.Hash{6}, TunnelID: 7, EndDate: 90000})
+		storeControlLegacyLeaseSetFor(t, database, local.Hash, peer, foundation.NetworkDatabaseLease{Gateway: foundation.Hash{4}, TunnelID: 5, EndDate: 100000})
+		limiter, err := dataplane.RouterNewDestinationBandwidthLimiter(dataplane.RouterDestinationBandwidthConfig{
+			RateBytesPerSecond: 1 << 20, BurstBytes: 1 << 20,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sender, wire := newRouteControlSender(t, StreamingTunnelSenderConfig{
+			Owner: local.Hash, Database: database, Limiter: limiter,
+			Garlic: dataplane.GarlicNewSessionManager(dataplane.GarlicSessionManagerConfig{}),
+		})
+		var preparingCompetitor, overlapped atomic.Bool
+		controlErr := errors.New("competing handshake lost its control connection")
+		sender.awaitControl = func(context.Context) error {
+			if preparingCompetitor.Load() {
+				return controlErr
+			}
+			return nil
+		}
+		sender.onPreparedRoute = func(r foundation.Hash, _ *dataplane.RouterPreparedRouteSender) {
+			if r != remote || !preparingCompetitor.CompareAndSwap(false, true) {
+				return
+			}
+			defer preparingCompetitor.Store(false)
+			if _, err := sender.PrepareHandshake(t.Context(), remote); !errors.Is(err, controlErr) {
+				t.Errorf("competing PrepareHandshake = %v, want %v", err, controlErr)
+				return
+			}
+			overlapped.Store(true)
+		}
+
+		feedback, err := sender.PrepareHandshake(t.Context(), remote)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !overlapped.Load() {
+			t.Fatal("no competing handshake during route installation")
+		}
+		// One logical delivery can span multiple tunnel frames.
+		before := sender.BandwidthSnapshot().AcceptedBytes
+		wire.mu.Lock()
+		first := len(wire.messages)
+		wire.mu.Unlock()
+		if err := feedback.SendTunnel(t.Context(), delivery); err != nil {
+			t.Fatalf("first send with overlapping handshakes: %v", err)
+		}
+		if got, want := sender.BandwidthSnapshot().AcceptedBytes-before, uint64(len(delivery.Payload)); got != want {
+			t.Fatalf("first send admitted %d bytes, want one payload of %d bytes", got, want)
+		}
+		wire.mu.Lock()
+		defer wire.mu.Unlock()
+		for _, message := range wire.messages[first:] {
+			if len(message.Payload) > 0 {
+				return
+			}
+		}
+		t.Fatal("first send produced no nonempty tunnel frame")
+	})
+
 	t.Run("deterministic_retirement_between_prepare_and_receipt", func(t *testing.T) {
 		sender, deliveries, _ := routeControlFixture(t, nil)
 		remote := deliveries[0].To
