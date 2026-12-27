@@ -685,6 +685,7 @@ func (s *StreamingTunnelSender) retireSilentRoute(receipt dataplane.RouterPrepar
 		}
 		s.recordFailedRouteLocked(receipt, receipt.Expires)
 		s.recordFailedLeaseLocked(receipt)
+		s.execution.RetireRatchetPeer(receipt.Remote)
 	}
 	s.remoteMu.Unlock()
 	if retired {

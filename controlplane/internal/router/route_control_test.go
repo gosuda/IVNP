@@ -708,7 +708,15 @@ func TestSilentRouteRecoverySelectsAlternatePreparedCircuit(t *testing.T) {
 		t.Fatalf("alternate route send = %v", err)
 	}
 	second.Established()
+	established, ok := sender.execution.RouteReceipt(deliveries[0].To)
+	if !ok {
+		t.Fatal("missing established route receipt")
+	}
 	first.NoResponse()
+	current, ok := sender.execution.RouteReceipt(deliveries[0].To)
+	if !ok || current.Circuit != established.Circuit || current.TunnelID != established.TunnelID || current.Generation != established.Generation {
+		t.Fatalf("stale timeout retired established replacement: established=%+v current=%+v ok=%t", established, current, ok)
+	}
 	if err := sender.SendTunnel(t.Context(), deliveries[0]); err != nil {
 		t.Fatalf("stale timeout retired connected replacement: %v", err)
 	}
