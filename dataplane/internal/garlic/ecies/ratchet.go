@@ -826,8 +826,8 @@ func (m *RatchetManager) Stats() RatchetStats {
 	}
 }
 
-// Encrypt starts a bound New Session when no established session exists for
-// peer, otherwise emits an Existing Session. remotePublic is the selected LS2
+// Encrypt starts a bound New Session when peer has no usable outbound session
+// or needs a refresh. Otherwise it emits an Existing Session. remotePublic is the selected LS2
 // encryption key and cryptoType must be 4, 6, or 7.
 func (m *RatchetManager) Encrypt(dst []byte, peer foundation.Hash, remotePublic []byte, cryptoType uint16, payload []byte, now uint64) ([]byte, error) {
 	packet, _, err := m.encrypt(dst, nil, peer, remotePublic, cryptoType, nil, payload, now)
@@ -1157,11 +1157,6 @@ func (m *RatchetManager) finishEncryptNew(dst, scratch []byte, peer foundation.H
 		return nil, ErrRatchet
 	}
 	m.addPendingTagLocked(tag, pendingInitiator{handshake: initiator, peer: peer, seq: seq, expires: now + replayLifetime})
-	// Only a successfully registered handshake begun after the request can
-	// consume it. A retained peer may still use the original session.
-	if s := m.sessions[peer]; s != nil && s.refreshAfter != 0 && seq > s.refreshAfter {
-		s.refreshAfter = 0
-	}
 	if m.metrics != nil {
 		m.metrics.IncGarlicECIESNewSessionSent()
 		m.metrics.IncGarlicECIESNewSessionSentByType(cryptoType)
@@ -1667,6 +1662,11 @@ func (m *RatchetManager) finishReceiveReply(dst, packet []byte, pending pendingI
 			return RatchetResult{Payload: payload, Peer: pending.peer, NewSession: true, TagMatched: true}, nil
 		}
 	}
+	// A reply to a handshake started before the latest refresh can still
+	// install in sequence order, but cannot satisfy that refresh.
+	if old := m.sessions[pending.peer]; old != nil && pending.seq <= old.refreshAfter {
+		s.refreshAfter = old.refreshAfter
+	}
 	s.seq = pending.seq
 	if err = m.installSessionLocked(s, now); err != nil {
 		clear(payload)
@@ -1947,6 +1947,7 @@ func (m *RatchetManager) finishReceiveExisting(dst, packet []byte, key *[32]byte
 			if set.owner != nil {
 				set.owner.expires = max(set.owner.expires, set.expires)
 				set.owner.confirmed = true
+				set.owner.refreshAfter = 0
 				if set == set.owner.inbound && set.owner.dh != nil {
 					set.owner.dh.reverse.send = false
 				}
@@ -2058,6 +2059,9 @@ func (m *RatchetManager) finalizeNextKeyReceive(setID, gen uint32, now uint64, s
 	}
 	out.Peer = s.peer
 	s.confirmed = true
+	if set != nil && set.owner == s {
+		s.refreshAfter = 0
+	}
 	if out.Terminated {
 		s.terminated = true
 		m.hasTerminated = true
@@ -2901,9 +2905,9 @@ func (m *RatchetManager) discardSessionLocked(peer foundation.Hash, s *session) 
 	m.releaseSessionLocked(s)
 }
 
-// RefreshOutbound makes the next send start a New Session without removing
-// authenticated receive tags. Installed sessions have a nonzero sequence;
-// remember the latest handshake already started, including in-flight sends.
+// RefreshOutbound keeps receive tags live but blocks existing-session sends
+// until the peer answers on that session or a fresh session takes over.
+// The sequence cutoff includes handshakes still being prepared.
 func (m *RatchetManager) RefreshOutbound(peer foundation.Hash) {
 	if m == nil {
 		return

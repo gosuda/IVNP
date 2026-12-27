@@ -206,10 +206,17 @@ func (h *Health) probeActive(ctx context.Context, pair CircuitPair, peer foundat
 		if !installed || inboundInfo.Owner != h.pool.Owner() || inboundInfo.ExpiresAt <= now {
 			return 0, ErrHealthConfig
 		}
-		inboundCircuit = inboundInfo.Token
-		if entry, pooled := h.pool.Get(pair.InboundLocalID, now); !pooled || entry.Direction != Inbound || entry.Owner != h.pool.Owner() || entry.Circuit != inboundInfo.Token || entry.Gateway != pair.ReplyRouter || entry.GatewayTunnelID != pair.InboundID {
+		entry, pooled := h.pool.Get(pair.InboundLocalID, now)
+		if !pooled {
 			return 0, ErrHealthConfig
 		}
+		if entry.Direction != Inbound || entry.Owner != h.pool.Owner() {
+			return 0, ErrHealthConfig
+		}
+		if entry.Circuit != inboundInfo.Token || entry.Gateway != pair.ReplyRouter || entry.GatewayTunnelID != pair.InboundID {
+			return 0, ErrHealthConfig
+		}
+		inboundCircuit = inboundInfo.Token
 	}
 	h.mu.Lock()
 	if len(h.pending) >= h.max {

@@ -35,6 +35,12 @@ Both sides initialize with `MixHash(nil)` and `MixHash(BobStaticPub)`.
 - When an inbound NS needs an NSR, `ReserveInboundReply` holds concurrent outbound packets for that peer for up to 5s until the NSR dispatches. That keeps `ExistingSession` tags from arriving ahead of the NSR that creates them.
 - When both destinations have no session and send `NewSession` at the same time, both commit responder sessions before either `NSR` arrives. Monotonic per-shard sequence numbers resolve the glare when `NSR` lands: an existing live responder session newer than the pending initiator stays active if it is already an initiator, already confirmed, or the local destination hash is lexicographically greater than the peer's. Otherwise the lower hash installs its initiator session and asks for confirmation. When the existing session wins, the discarded initiator's inbound tagset moves best-effort onto a 10s drain chain (`glareDrain`) so in-flight peer replies like a streaming `SYN-ACK` still decrypt and deliver without mutating DH or confirmation state.
 
+### Outbound recovery after route silence
+
+When the router retires a silent route, `RefreshOutbound` keeps the peer’s receive tags but stops using that session for sends. Each write on the replacement route starts a `NewSession` until the peer responds. Preparing a packet does not confirm delivery. If the local send fails or the packet is lost, the next write still takes the handshake path. Pending handshakes count against `MaxSessions` and expire after `ReplayLifetime`. At the limit, a write fails rather than falling back to the old session.
+
+If the peer kept its session, it can answer with an `ExistingSession` packet. Once the sender accepts that packet on the retained session, it can send on that session again. If the peer restarted, a `NewSessionReply` to a handshake started after the refresh installs the replacement. The reply need not be for the most recent write. A reply to a handshake started before the refresh does not end recovery.
+
 ### Tag windows and DH ratcheting
 
 Each tagset derives `(nextRoot, tagChain, tagConstant, keyChain)` via `"KDFDHRatchetStep"`, `"TagAndKeyGenKeys"`, and `"STInitialization"`, stepping `"SessionTagKeyGen"` for 8-byte tags and `"SymmetricRatchet"` for 32-byte keys.

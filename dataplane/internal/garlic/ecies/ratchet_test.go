@@ -288,6 +288,129 @@ func TestRatchetProductionEncryptAutomaticallyAdvancesDH(t *testing.T) {
 	}
 }
 
+type refreshPair struct {
+	sender, receiver *RatchetManager
+	to, from         foundation.Hash
+	now              uint64
+}
+
+const refreshPendingLimit = 3
+
+func newRefreshPair(t *testing.T) refreshPair {
+	t.Helper()
+	a, b, aPeer, bPeer, now := windowRatchetPair(t, RatchetConfig{MaxSessions: refreshPendingLimit, TagLookahead: 4}, nil)
+	from := establishRatchet(t, a, b, aPeer, bPeer, now)
+	a.RefreshOutbound(bPeer)
+	return refreshPair{sender: a, receiver: b, to: bPeer, from: from, now: now}
+}
+
+func (p refreshPair) prepare(t *testing.T, payload []byte) []byte {
+	t.Helper()
+	pub := ratchetPublic(t, p.receiver)
+	packet, fresh, err := p.sender.EncryptWithNewSessionPrefix(make([]byte, 2048), nil, p.to, pub, 4, nil, payload, p.now)
+	if err != nil || !fresh {
+		t.Fatalf("send %q before reply: new session = %t, err = %v", payload, fresh, err)
+	}
+	return packet
+}
+
+func (p refreshPair) deliver(t *testing.T, label string, want NewSessionCommit) []byte {
+	t.Helper()
+	payload := clove(label)
+	packet := p.prepare(t, payload)
+	got, err := p.receiver.Receive(make([]byte, 2048), make([]byte, 2048), packet, p.now)
+	if err != nil || !got.NewSession || got.Candidate == nil || !bytes.Equal(got.Payload, payload) {
+		t.Fatalf("receive %q: new session = %t, payload = %x, err = %v", label, got.NewSession, got.Payload, err)
+	}
+	if commit, err := p.receiver.CommitNewSession(got.Candidate, p.from, p.now); err != nil || commit != want {
+		t.Fatalf("commit %q = %v, %v; want %v", label, commit, err, want)
+	}
+	return got.Reply
+}
+
+func (p refreshPair) resume(t *testing.T, reply []byte) RatchetResult {
+	t.Helper()
+	if _, err := p.sender.TryEncryptExisting(make([]byte, 256), nil, p.to, nil, p.now); !errors.Is(err, ErrRatchetNoSession) {
+		t.Fatalf("existing send before reply: %v", err)
+	}
+	if _, err := p.sender.Encrypt(make([]byte, 2048), p.to, ratchetPublic(t, p.receiver), 4, nil, p.now); !errors.Is(err, ErrRatchet) {
+		t.Fatalf("send at pending limit: %v", err)
+	}
+	if stats := p.sender.Stats(); stats.Pending > refreshPendingLimit {
+		t.Fatalf("pending limit exceeded: %+v", stats)
+	}
+	got, matched, err := p.sender.TryReceiveTagged(make([]byte, 2048), reply, p.now)
+	if err != nil || !matched || got.Peer != p.to {
+		t.Fatalf("peer reply: matched = %t, peer = %v, err = %v", matched, got.Peer, err)
+	}
+	payload := clove("after reply")
+	packet, err := p.sender.TryEncryptExisting(make([]byte, 256), nil, p.to, payload, p.now)
+	if err != nil {
+		t.Fatalf("existing send after reply: %v", err)
+	}
+	delivered, err := p.receiver.Receive(make([]byte, 256), nil, packet, p.now)
+	if err != nil || !delivered.TagMatched || delivered.Peer != p.from || !bytes.Equal(delivered.Payload, payload) {
+		t.Fatalf("delivery after reply: payload = %x, err = %v", delivered.Payload, err)
+	}
+	return got
+}
+
+func TestRatchetRefreshRetriesFailedSendUntilNewSessionReply(t *testing.T) {
+	p := newRefreshPair(t)
+	p.receiver.RetirePeer(p.from)
+	// A local write fails after preparation. The ratchet gets no callback
+	// and the peer never receives the first packet.
+	p.prepare(t, clove("retry"))
+	reply := p.deliver(t, "retry", NewSessionInstalled)
+	p.deliver(t, "before reply", NewSessionRetained)
+	if got := p.resume(t, reply); !got.NewSession {
+		t.Fatal("retry reply did not establish a new session")
+	}
+}
+
+func TestRatchetDelayedReplyDoesNotCompleteLaterRefresh(t *testing.T) {
+	p := newRefreshPair(t)
+	p.receiver.RetirePeer(p.from)
+	delayed := p.deliver(t, "first route", NewSessionInstalled)
+	p.sender.RefreshOutbound(p.to)
+	got, err := p.sender.Receive(make([]byte, 2048), nil, delayed, p.now)
+	if err != nil || !got.NewSession || !got.TagMatched || got.Peer != p.to {
+		t.Fatalf("delayed reply: matched = %t, peer = %v, err = %v", got.TagMatched, got.Peer, err)
+	}
+	if _, err := p.sender.TryEncryptExisting(make([]byte, 256), nil, p.to, nil, p.now); !errors.Is(err, ErrRatchetNoSession) {
+		t.Fatalf("delayed reply ended later refresh: %v", err)
+	}
+
+	p.receiver.RetirePeer(p.from)
+	reply := p.deliver(t, "next route", NewSessionInstalled)
+	if _, err := p.sender.Receive(make([]byte, 2048), nil, reply, p.now); err != nil {
+		t.Fatal(err)
+	}
+	payload := clove("resumed")
+	packet, err := p.sender.TryEncryptExisting(make([]byte, 256), nil, p.to, payload, p.now)
+	if err != nil {
+		t.Fatalf("existing send after matching reply: %v", err)
+	}
+	delivered, err := p.receiver.Receive(make([]byte, 256), nil, packet, p.now)
+	if err != nil || !delivered.TagMatched || delivered.Peer != p.from || !bytes.Equal(delivered.Payload, payload) {
+		t.Fatalf("delivery after matching reply: payload = %x, err = %v", delivered.Payload, err)
+	}
+}
+
+func TestRatchetRefreshResumesOnRetainedSessionReply(t *testing.T) {
+	p := newRefreshPair(t)
+	p.prepare(t, clove("retry"))
+	p.deliver(t, "retry", NewSessionRetained)
+	p.deliver(t, "before reply", NewSessionRetained)
+	reply, err := p.receiver.EncryptExisting(make([]byte, 256), p.from, clove("retained"), RatchetOptions{}, p.now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := p.resume(t, reply); got.NewSession || !bytes.Equal(got.Payload, clove("retained")) {
+		t.Fatalf("retained reply: new session = %t, payload = %x", got.NewSession, got.Payload)
+	}
+}
+
 func TestRatchetProductionEncryptReplacesRestartableSession(t *testing.T) {
 	a, b, aPeer, bPeer, now := ratchetPair(t)
 	defer a.ReleaseSensitive()
