@@ -184,7 +184,7 @@ func TestRatchetDHStepMatchesJavaI2P2130Vector(t *testing.T) {
 	}
 	defer releaseTagSet(initial)
 	manager := &RatchetManager{config: RatchetConfig{SessionLifetime: defaultSessionLife}}
-	next, _, err := manager.prepareRatchetDirectionLocked(&session{outbound: initial}, true, shared[:], 0)
+	next, err := manager.prepareOutboundRatchetLocked(&session{outbound: initial}, shared[:], 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -252,35 +252,38 @@ func TestRatchetProductionEncryptAutomaticallyAdvancesDH(t *testing.T) {
 	bInboundPeer := establishRatchet(t, a, b, aPeer, bPeer, now)
 	public := ratchetPublic(t, b)
 	var encrypted, received [256]byte
-	for index := uint64(1); index <= automaticDHRatchetMessages; index++ {
-		packet, err := a.Encrypt(encrypted[:], bPeer, public, 4, nil, now+index)
+	minTrigger := uint64(automaticDHRatchetMessages - automaticDHRatchetMessages/4)
+	maxTrigger := uint64(automaticDHRatchetMessages + automaticDHRatchetMessages/4 + 1)
+	var triggerIdx uint64
+	for index := uint64(1); index <= maxTrigger; index++ {
+		packet, err := a.Encrypt(encrypted[:], bPeer, public, 4, clove("forward"), now+index)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err = b.Receive(received[:], nil, packet, now+index); err != nil {
+		result, err := b.Receive(received[:], nil, packet, now+index)
+		if err != nil {
 			t.Fatal(err)
 		}
+		if result.DHStep {
+			triggerIdx = index
+			break
+		}
 	}
-	forward, err := a.Encrypt(encrypted[:], bPeer, public, 4, clove("forward"), now+automaticDHRatchetMessages+1)
+	if triggerIdx < minTrigger || triggerIdx > maxTrigger {
+		t.Fatalf("automatic forward DH triggered at %d, want in [%d, %d]", triggerIdx, minTrigger, maxTrigger)
+	}
+	repeated, err := a.Encrypt(encrypted[:], bPeer, public, 4, clove("repeated"), now+triggerIdx+1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	result, err := b.Receive(received[:], nil, forward, now+automaticDHRatchetMessages+1)
-	if err != nil || !result.DHStep {
-		t.Fatalf("automatic forward DH = %#v, %v", result, err)
-	}
-	repeated, err := a.Encrypt(encrypted[:], bPeer, public, 4, clove("repeated"), now+automaticDHRatchetMessages+2)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if result, err = b.Receive(received[:], nil, repeated, now+automaticDHRatchetMessages+2); err != nil || !result.DHStep {
+	if result, err := b.Receive(received[:], nil, repeated, now+triggerIdx+1); err != nil || !result.DHStep {
 		t.Fatalf("idempotent pending DH = %#v, %v", result, err)
 	}
-	reverse, err := b.Encrypt(encrypted[:], bInboundPeer, ratchetPublic(t, a), 4, clove("reverse"), now+automaticDHRatchetMessages+3)
+	reverse, err := b.Encrypt(encrypted[:], bInboundPeer, ratchetPublic(t, a), 4, clove("reverse"), now+triggerIdx+2)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if result, err = a.Receive(received[:], nil, reverse, now+automaticDHRatchetMessages+3); err != nil || !result.DHStep {
+	if result, err := a.Receive(received[:], nil, reverse, now+triggerIdx+2); err != nil || !result.DHStep {
 		t.Fatalf("automatic reverse DH = %#v, %v", result, err)
 	}
 }

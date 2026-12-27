@@ -778,11 +778,12 @@ func TestECIESGoldenWireVectors(t *testing.T) {
 
 		// Verify Bob's plaintext decryption of Alice's forward NextKey block header (0x07, len=35, flags=0x05, id=0).
 		bobMgr.mu.Lock()
-		nextIn, nextEntries, prepErr := bobMgr.prepareRatchetDirectionLocked(bobSess, false, sharedDH[:], now+1)
+		nextIn, nextEntries, prepErr := deriveInboundTagSet(bobSess.inbound.id+1, bobSess.inbound.nextRoot, sharedDH[:], int(bobSess.inbound.window), now+1+bobMgr.config.SessionLifetime)
 		if prepErr != nil {
 			bobMgr.mu.Unlock()
-			t.Fatalf("prepareRatchetDirectionLocked(bob): %v", prepErr)
+			t.Fatalf("deriveInboundTagSet(bob): %v", prepErr)
 		}
+		nextIn.owner = bobSess
 		bobMgr.commitRatchetDirectionLocked(bobSess, false, nextIn, nextEntries, now+1)
 		revDH := &bobSess.ensureDH().reverse
 		revDH.localKey = &bobDHPriv

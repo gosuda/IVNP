@@ -625,6 +625,21 @@ func (s *benchPacketSub) Receive(ctx context.Context) (*destination.ReceivedMess
 	return &s.msg, nil
 }
 
+func (s *benchPacketSub) TryReceive() (*destination.ReceivedMessage, bool, error) {
+	copy(s.buf, s.template)
+	s.msg = destination.ReceivedMessage{
+		Delivery: destination.Delivery{
+			From:     s.from,
+			To:       s.to,
+			FromPort: 42,
+			ToPort:   s.toPort,
+			Protocol: s.protocol,
+			Payload:  s.buf[:len(s.template)],
+		},
+	}
+	return &s.msg, true, nil
+}
+
 func (s *benchPacketSub) Close() error { return nil }
 
 type benchPacketEndpoint struct {

@@ -102,6 +102,7 @@ type transportMetrics struct {
 	vquicDirectPunchAttempts, vquicDirectPunchSuccess, vquicDirectPunchFailures atomic.Uint64
 	vquicDirectPunchDurationSamples, vquicDirectPunchDurationMicrosEWMA         atomic.Uint64
 	vquicPeerTestOK, vquicPeerTestFirewalled, vquicPeerTestRejected             atomic.Uint64
+	vquicUnreliableDrops                                                        atomic.Uint64
 	raceAttempts, ssu2RaceWins, ntcp2RaceWins, sessionReuses, ssu2Promotions    atomic.Uint64
 	_                                                                           parallelism.CacheLinePad
 	receivedBytes                                                               atomic.Uint64
@@ -196,6 +197,7 @@ type TransportSnapshot struct {
 	VQUICDirectPunchAttempts, VQUICDirectPunchSuccess, VQUICDirectPunchFailures        uint64
 	VQUICDirectPunchDurationSamples, VQUICDirectPunchDurationMicrosEWMA                uint64
 	VQUICPeerTestOK, VQUICPeerTestFirewalled, VQUICPeerTestRejected                    uint64
+	VQUICUnreliableDrops                                                               uint64
 	RaceAttempts, SSU2RaceWins, NTCP2RaceWins, SessionReuses, SSU2Promotions           uint64
 }
 type NetDBSnapshot struct{ Lookups, LookupFailures, Stores, StoreFailures, Routers, Floodfills uint64 }
@@ -417,6 +419,7 @@ func (r *Registry) Snapshot() Snapshot {
 			VQUICPeerTestOK:                    s.transport.vquicPeerTestOK.Load(),
 			VQUICPeerTestFirewalled:            s.transport.vquicPeerTestFirewalled.Load(),
 			VQUICPeerTestRejected:              s.transport.vquicPeerTestRejected.Load(),
+			VQUICUnreliableDrops:               s.transport.vquicUnreliableDrops.Load(),
 			RaceAttempts:                       s.transport.raceAttempts.Load(), SSU2RaceWins: s.transport.ssu2RaceWins.Load(),
 			NTCP2RaceWins: s.transport.ntcp2RaceWins.Load(), SessionReuses: s.transport.sessionReuses.Load(),
 			SSU2Promotions: s.transport.ssu2Promotions.Load(),
@@ -636,6 +639,11 @@ func (r *Registry) IncTransportVQUICPeerTestFirewalled() {
 func (r *Registry) IncTransportVQUICPeerTestRejected() {
 	if s := r.metrics(); s != nil {
 		s.transport.vquicPeerTestRejected.Add(1)
+	}
+}
+func (r *Registry) IncTransportVQUICUnreliableDrops() {
+	if s := r.metrics(); s != nil {
+		s.transport.vquicUnreliableDrops.Add(1)
 	}
 }
 func (r *Registry) IncTransportRaceAttempts() {

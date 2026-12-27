@@ -606,6 +606,31 @@ func (s *destinationSubscription) release(size int) {
 	}
 }
 
+// TryReceive returns one queued message without blocking. When the
+// subscription has closed, it always reports net.ErrClosed ahead of any
+// buffered messages. When open and empty, it returns (nil, false, nil).
+func (s *destinationSubscription) TryReceive() (*destination.ReceivedMessage, bool, error) {
+	if s == nil {
+		return nil, false, net.ErrClosed
+	}
+	select {
+	case <-s.done:
+		return nil, false, net.ErrClosed
+	default:
+	}
+	select {
+	case <-s.done:
+		return nil, false, net.ErrClosed
+	case message := <-s.messages:
+		if message == nil {
+			return nil, false, net.ErrClosed
+		}
+		return message, true, nil
+	default:
+		return nil, false, nil
+	}
+}
+
 func (s *destinationSubscription) Receive(ctx context.Context) (*destination.ReceivedMessage, error) {
 	if s == nil {
 		return nil, net.ErrClosed

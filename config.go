@@ -118,6 +118,10 @@ type VeilTransportConfig struct {
 	// DisableRecordPadding disables default-on VTLS/VQUIC traffic shaping on
 	// non-public Veil networks.
 	DisableRecordPadding bool
+	// HighThroughput enables desktop/server VQUIC queue, CWND, in-flight, and
+	// ECIES ratchet throughput limits on non-public dedicated/direct networks.
+	// Only valid on enabled VQUIC transports where NetworkID != 2.
+	HighThroughput bool
 }
 
 type BootstrapConfig struct {
@@ -928,13 +932,13 @@ func validateTransport(field string, transport TransportConfig, allowPrivate boo
 	return nil
 }
 
-func validateVeilTransport(field string, transport VeilTransportConfig, allowPrivate, veilAllowed bool) error {
+func validateVeilTransport(field string, transport VeilTransportConfig, allowPrivate, veilAllowed, isVQUIC bool, netID uint32) error {
 	if !transport.Enabled {
 		hasFields := transport.TransportConfig != (TransportConfig{}) || len(transport.SNIs) != 0 ||
 			transport.SNIClasses != 0 || !transport.SNISlots.IsZero() || transport.DeniedProviders != 0 ||
 			transport.AllowMITMBypass || transport.DisableAutoPin ||
 			transport.FallbackAddr != "" || transport.ShortID != "" || transport.PadSmallRecords ||
-			transport.DisableRecordPadding
+			transport.DisableRecordPadding || transport.HighThroughput
 		if hasFields {
 			return invalidConfig(field)
 		}
@@ -942,6 +946,9 @@ func validateVeilTransport(field string, transport VeilTransportConfig, allowPri
 	}
 	if !veilAllowed {
 		return invalidConfig(field + ".Enabled")
+	}
+	if transport.HighThroughput && (!isVQUIC || netID == 2) {
+		return invalidConfig(field + ".HighThroughput")
 	}
 	if transport.PadSmallRecords && transport.DisableRecordPadding {
 		return invalidConfig(field + ".DisableRecordPadding")
@@ -997,6 +1004,7 @@ func runtimeVeilTransport(cfg VeilTransportConfig, defaultPad bool) state.Config
 	} else {
 		transport.PadSmallRecords = cfg.PadSmallRecords
 	}
+	transport.HighThroughput = cfg.HighThroughput
 	return transport
 }
 

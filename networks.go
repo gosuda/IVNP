@@ -1230,10 +1230,10 @@ func networkPlan(cfg RouterConfig) ([]NetworkConfig, string, error) {
 		if err := validateTransport(field+".SSU2", networks[i].SSU2, allowPrivate); err != nil {
 			return nil, "", err
 		}
-		if err := validateVeilTransport(field+".VTLS", networks[i].VTLS, allowPrivate, veilAllowed); err != nil {
+		if err := validateVeilTransport(field+".VTLS", networks[i].VTLS, allowPrivate, veilAllowed, false, networks[i].NetworkID); err != nil {
 			return nil, "", err
 		}
-		if err := validateVeilTransport(field+".VQUIC", networks[i].VQUIC, allowPrivate, veilAllowed); err != nil {
+		if err := validateVeilTransport(field+".VQUIC", networks[i].VQUIC, allowPrivate, veilAllowed, true, networks[i].NetworkID); err != nil {
 			return nil, "", err
 		}
 		if networks[i].PartitionKey != ([32]byte{}) {

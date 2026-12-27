@@ -253,10 +253,10 @@ func (s *PreparedRouteSender) sendTunnel(ctx context.Context, delivery dataplane
 		frameLease     *pool.Lease
 		sentLSGen      uint64
 		usedNewSession bool
-		needsDHSync    bool
+		dhSyncGen      uint64
 	)
 	if !route.Legacy {
-		encoded, frameLease, sentLSGen, usedNewSession, needsDHSync, err = s.encryptAndFrameRatchetDelivery(entry, route, delivery, lsRaw, lsIsLS2, lsGen, now, expires)
+		encoded, frameLease, sentLSGen, usedNewSession, dhSyncGen, err = s.encryptAndFrameRatchetDelivery(entry, route, delivery, lsRaw, lsIsLS2, lsGen, now, expires)
 	} else {
 		if delivery.Protocol == dataplanedatagram.ProtocolSessionDatagram {
 			s.releaseSendPermit(&permitHeld)
@@ -277,8 +277,8 @@ func (s *PreparedRouteSender) sendTunnel(ctx context.Context, delivery dataplane
 			advanceAtomicUint64(&entry.lastSentLS2Gen, sentLSGen)
 			advanceAtomicUint64(&entry.lastSentLS2At, now)
 		}
-		if needsDHSync {
-			s.maybeSendRatchetDHSync(ctx, entry, route, delivery.To, now, expires, routeExpires)
+		if dhSyncGen > 0 {
+			s.maybeSendRatchetDHSync(ctx, entry, route, delivery.To, dhSyncGen, now, expires, routeExpires)
 		}
 		if s.metrics != nil {
 			s.metrics.IncGarlicTunnelClovesForwarded()
@@ -301,9 +301,14 @@ const (
 	// VPN payloads stay under the 1250 B shaped VQUIC ceiling.
 	datagramOmitNextKeyPayloadThreshold = 900
 
-	// datagramDHSyncIntervalMs rate-limits reliable empty-payload DH-ratchet
-	// sync packets emitted when NextKey blocks are deferred from bulk datagrams.
+	// datagramDHSyncIntervalMs rate-limits retries for the same DH-ratchet
+	// generation when NextKey blocks are deferred from bulk datagrams.
 	datagramDHSyncIntervalMs = 100
+
+	// datagramDHSyncMinFloorMs enforces a global per-peer floor (<= 100/s)
+	// even across distinct DH-ratchet generations to prevent adversarial
+	// reverse-DH sync floods.
+	datagramDHSyncMinFloorMs = 10
 )
 
 func (s *PreparedRouteSender) maybeSendRatchetDHSync(
@@ -311,17 +316,23 @@ func (s *PreparedRouteSender) maybeSendRatchetDHSync(
 	entry *preparedRouteEntry,
 	route *PreparedRoute,
 	peer foundation.Hash,
-	now, expires, routeExpires uint64,
+	dhSyncGen, now, expires, routeExpires uint64,
 ) {
-	if s == nil || s.ratchet == nil {
+	if s == nil || s.ratchet == nil || dhSyncGen == 0 {
 		return
 	}
 	for {
-		prev := entry.lastDHSyncAt.Load()
-		if prev > 0 && now < prev+datagramDHSyncIntervalMs {
+		prevAt := entry.lastDHSyncAt.Load()
+		prevGen := entry.lastDHSyncGen.Load()
+		minGap := uint64(datagramDHSyncIntervalMs)
+		if dhSyncGen > prevGen {
+			minGap = datagramDHSyncMinFloorMs
+		}
+		if prevAt > 0 && now < prevAt+minGap {
 			return
 		}
-		if entry.lastDHSyncAt.CompareAndSwap(prev, now) {
+		if entry.lastDHSyncAt.CompareAndSwap(prevAt, now) {
+			advanceAtomicUint64(&entry.lastDHSyncGen, dhSyncGen)
 			break
 		}
 	}
@@ -353,9 +364,9 @@ func (s *PreparedRouteSender) encryptAndFrameRatchetDelivery(
 	lsRaw []byte,
 	lsIsLS2 bool,
 	lsGen, now, expires uint64,
-) ([]byte, *pool.Lease, uint64, bool, bool, error) {
+) ([]byte, *pool.Lease, uint64, bool, uint64, error) {
 	if s.ratchet == nil {
-		return nil, nil, 0, false, false, ErrUnsupportedEncryption
+		return nil, nil, 0, false, 0, ErrUnsupportedEncryption
 	}
 	repliable := destinationProtocolRepliable(delivery.Protocol)
 	hasLS2 := lsIsLS2 && len(lsRaw) != 0
@@ -390,7 +401,7 @@ func (s *PreparedRouteSender) encryptAndFrameRatchetDelivery(
 	)
 	if !repliable {
 		if payloadLen > foundation.I2NPI2PDMaxPayload {
-			return nil, nil, 0, false, false, foundation.I2NPErrPayloadTooLarge
+			return nil, nil, 0, false, 0, foundation.I2NPErrPayloadTooLarge
 		}
 		unboundKeyType := route.KeyType
 		unboundKeyData := route.KeyData
@@ -400,25 +411,25 @@ func (s *PreparedRouteSender) encryptAndFrameRatchetDelivery(
 		}
 		packetLen, _, err := dataplanegarlic.RatchetEncryptBufferSizes(payloadLen, uint16(unboundKeyType))
 		if err != nil {
-			return nil, nil, 0, false, false, err
+			return nil, nil, 0, false, 0, err
 		}
 		if packetLen > maxGarlicCiphertext {
-			return nil, nil, 0, false, false, foundation.I2NPErrPayloadTooLarge
+			return nil, nil, 0, false, 0, foundation.I2NPErrPayloadTooLarge
 		}
 		const dateTimeLen = 7
 		plainLease, plainBuf, ok := acquirePlainLease(dateTimeLen + payloadLen)
 		if !ok {
-			return nil, nil, 0, false, false, foundation.I2NPErrPayloadTooLarge
+			return nil, nil, 0, false, 0, foundation.I2NPErrPayloadTooLarge
 		}
 		defer plainLease.ReleaseSensitiveBytes(len(plainBuf))
 
 		ratchetPayload, writeErr := s.writeRatchetPayloadTo(plainBuf[dateTimeLen:], delivery, expires, bundleRaw)
 		if writeErr != nil {
-			return nil, nil, 0, false, false, writeErr
+			return nil, nil, 0, false, 0, writeErr
 		}
 		frameLease, frameBuf, ok := acquirePlainLease(headroom + packetLen)
 		if !ok {
-			return nil, nil, 0, false, false, foundation.I2NPErrPayloadTooLarge
+			return nil, nil, 0, false, 0, foundation.I2NPErrPayloadTooLarge
 		}
 		encrypted, encErr := s.ratchet.EncryptUnboundWithScratch(
 			frameBuf[headroom:headroom+packetLen], plainBuf,
@@ -426,20 +437,20 @@ func (s *PreparedRouteSender) encryptAndFrameRatchetDelivery(
 		)
 		if encErr != nil {
 			frameLease.ReleaseSensitive()
-			return nil, nil, 0, false, false, encErr
+			return nil, nil, 0, false, 0, encErr
 		}
 		encoded, frameErr := s.finalizeFramedGarlic(frameBuf, len(encrypted), expires)
 		if frameErr != nil {
 			frameLease.ReleaseSensitive()
-			return nil, nil, 0, false, false, frameErr
+			return nil, nil, 0, false, 0, frameErr
 		}
-		return encoded, frameLease, 0, true, false, nil
+		return encoded, frameLease, 0, true, 0, nil
 	}
 
 	// Any repliable payload whose plaintext alone cannot fit even an
 	// ExistingSession (8B tag + 16B AEAD overhead) can never fit I2NPI2PDMaxPayload-4.
 	if payloadLen > maxGarlicCiphertext-24 {
-		return nil, nil, 0, false, false, foundation.I2NPErrPayloadTooLarge
+		return nil, nil, 0, false, 0, foundation.I2NPErrPayloadTooLarge
 	}
 	// When a repliable delivery (including forceBundle SYN) cannot fit
 	// a NewSession with its mandatory LS2 clove under maxGarlicCiphertext,
@@ -451,35 +462,21 @@ func (s *PreparedRouteSender) encryptAndFrameRatchetDelivery(
 		newSessionTooLarge = szErr != nil || nsPacketLen > maxGarlicCiphertext
 	}
 	requireExistingSession := (hasLS2 && !bundleInPayload && !bundleInPrefix) || newSessionTooLarge
-	hasExisting := s.ratchet.HasActiveSession(delivery.To, now)
-	if requireExistingSession && !hasExisting {
-		return nil, nil, 0, false, false, foundation.I2NPErrPayloadTooLarge
-	}
-	var (
-		packetLen int
-		plainLen  int
-		err       error
-	)
-	usedTightSizing := hasExisting
-	if usedTightSizing {
-		packetLen, plainLen, err = dataplanegarlic.RatchetExistingBufferSizes(payloadLen)
-	} else {
-		packetLen, plainLen, err = dataplanegarlic.RatchetEncryptBufferSizes(prefixLen+payloadLen, uint16(route.KeyType))
-	}
+	packetLen, plainLen, err := dataplanegarlic.RatchetExistingBufferSizes(payloadLen)
 	if err != nil {
-		return nil, nil, 0, false, false, err
+		return nil, nil, 0, false, 0, err
 	}
 	dstLen := min(packetLen, maxGarlicCiphertext)
 
 	ratchetLease, ratchetBuf, ok := acquirePlainLease(payloadLen)
 	if !ok {
-		return nil, nil, 0, false, false, foundation.I2NPErrPayloadTooLarge
+		return nil, nil, 0, false, 0, foundation.I2NPErrPayloadTooLarge
 	}
 	defer ratchetLease.ReleaseSensitiveBytes(len(ratchetBuf))
 
 	ratchetPayload, err := s.writeRatchetPayloadTo(ratchetBuf, delivery, expires, bundleRaw)
 	if err != nil {
-		return nil, nil, 0, false, false, err
+		return nil, nil, 0, false, 0, err
 	}
 
 	omitNextKey := delivery.Protocol == dataplanedatagram.ProtocolSessionDatagram &&
@@ -491,7 +488,7 @@ func (s *PreparedRouteSender) encryptAndFrameRatchetDelivery(
 	if !omitNextKey {
 		plainLease, plainBuf, ok = acquirePlainLease(plainLen)
 		if !ok {
-			return nil, nil, 0, false, false, foundation.I2NPErrPayloadTooLarge
+			return nil, nil, 0, false, 0, foundation.I2NPErrPayloadTooLarge
 		}
 	}
 	defer func() {
@@ -502,9 +499,9 @@ func (s *PreparedRouteSender) encryptAndFrameRatchetDelivery(
 
 	frameLease, frameBuf, ok := acquirePlainLease(headroom + dstLen)
 	if !ok {
-		return nil, nil, 0, false, false, foundation.I2NPErrPayloadTooLarge
+		return nil, nil, 0, false, 0, foundation.I2NPErrPayloadTooLarge
 	}
-	tryEncryptExisting := func() ([]byte, bool, error) {
+	tryEncryptExisting := func() ([]byte, uint64, error) {
 		if omitNextKey {
 			return s.ratchet.TryEncryptExistingDisjointNoNextKey(
 				frameBuf[headroom:headroom+dstLen], nil,
@@ -515,40 +512,40 @@ func (s *PreparedRouteSender) encryptAndFrameRatchetDelivery(
 			frameBuf[headroom:headroom+dstLen], plainBuf,
 			delivery.To, ratchetPayload, now,
 		)
-		return out, false, encErr
+		return out, 0, encErr
 	}
 	var encrypted []byte
 	var usedNewSession bool
-	var needsDHSync bool
+	var dhSyncGen uint64
 	if requireExistingSession {
-		encrypted, needsDHSync, err = tryEncryptExisting()
+		encrypted, dhSyncGen, err = tryEncryptExisting()
 		if errors.Is(err, dataplanegarlic.ErrRatchetNoSession) {
 			frameLease.ReleaseSensitive()
-			return nil, nil, 0, false, false, foundation.I2NPErrPayloadTooLarge
+			return nil, nil, 0, false, 0, foundation.I2NPErrPayloadTooLarge
 		}
 	} else {
-		// Try ExistingSession first when only bundleInPrefix needs an LS2 clove
-		// so steady-state packets skip RandomMessageID + prefix lease work.
-		encrypted, needsDHSync, err = tryEncryptExisting()
+		// Try ExistingSession first so steady-state packets take only a single
+		// RatchetManager shard lock and skip RandomMessageID + prefix lease work.
+		encrypted, dhSyncGen, err = tryEncryptExisting()
 		if errors.Is(err, dataplanegarlic.ErrRatchetNoSession) {
 			plainLease, plainBuf, frameLease, frameBuf, dstLen, err = ensureRatchetNewSessionLeases(
-				usedTightSizing, plainLease, plainBuf, frameLease, frameBuf,
-				plainLen, dstLen, headroom, maxGarlicCiphertext, prefixLen+payloadLen, uint16(route.KeyType),
+				plainLease, plainBuf, frameLease,
+				headroom, maxGarlicCiphertext, prefixLen+payloadLen, uint16(route.KeyType),
 			)
 			if err != nil {
-				return nil, nil, 0, false, false, err
+				return nil, nil, 0, false, 0, err
 			}
 			var newSessionPrefix []byte
 			if bundleInPrefix {
 				storeID, idErr := s.id()
 				if idErr != nil {
 					frameLease.ReleaseSensitive()
-					return nil, nil, 0, false, false, idErr
+					return nil, nil, 0, false, 0, idErr
 				}
 				lsPrefixLease, lsPrefixBuf, ok := acquirePlainLease(lsCloveLen)
 				if !ok {
 					frameLease.ReleaseSensitive()
-					return nil, nil, 0, false, false, foundation.I2NPErrPayloadTooLarge
+					return nil, nil, 0, false, 0, foundation.I2NPErrPayloadTooLarge
 				}
 				defer lsPrefixLease.ReleaseSensitiveBytes(len(lsPrefixBuf))
 				newSessionPrefix, err = appendRatchetGarlicClove(lsPrefixBuf, dataplanegarlic.Delivery{Type: dataplanegarlic.DeliveryLocal}, foundation.I2NPMessage{
@@ -557,7 +554,7 @@ func (s *PreparedRouteSender) encryptAndFrameRatchetDelivery(
 				})
 				if err != nil {
 					frameLease.ReleaseSensitive()
-					return nil, nil, 0, false, false, err
+					return nil, nil, 0, false, 0, err
 				}
 			}
 			encrypted, usedNewSession, err = s.ratchet.EncryptWithNewSessionPrefix(
@@ -569,70 +566,52 @@ func (s *PreparedRouteSender) encryptAndFrameRatchetDelivery(
 	if err != nil {
 		frameLease.ReleaseSensitive()
 		if errors.Is(err, wire.ErrShortBuffer) || errors.Is(err, cryptography.ErrDestination) {
-			return nil, nil, 0, false, false, foundation.I2NPErrPayloadTooLarge
+			return nil, nil, 0, false, 0, foundation.I2NPErrPayloadTooLarge
 		}
-		return nil, nil, 0, false, false, err
+		return nil, nil, 0, false, 0, err
 	}
 	encoded, err := s.finalizeFramedGarlic(frameBuf, len(encrypted), expires)
 	if err != nil {
 		frameLease.ReleaseSensitive()
-		return nil, nil, 0, false, false, err
+		return nil, nil, 0, false, 0, err
 	}
 	bundledLS2 := bundleInPayload || (bundleInPrefix && usedNewSession)
 	if lsGen > 0 && bundledLS2 {
-		return encoded, frameLease, lsGen, usedNewSession, needsDHSync, nil
+		return encoded, frameLease, lsGen, usedNewSession, dhSyncGen, nil
 	}
-	return encoded, frameLease, 0, usedNewSession, needsDHSync, nil
+	return encoded, frameLease, 0, usedNewSession, dhSyncGen, nil
 }
 
 func ensureRatchetNewSessionLeases(
-	usedTightSizing bool,
 	plainLease *pool.Lease,
 	plainBuf []byte,
 	frameLease *pool.Lease,
-	frameBuf []byte,
-	plainLen, dstLen, headroom, maxGarlicCiphertext, totalPlainLen int,
+	headroom, maxGarlicCiphertext, totalPlainLen int,
 	keyType uint16,
 ) (*pool.Lease, []byte, *pool.Lease, []byte, int, error) {
-	if usedTightSizing {
-		// Session expired between HasActiveSession and TryEncryptExistingDisjoint:
-		// release tight leases and re-acquire full NewSession-sized leases.
-		if plainLease != nil {
-			plainLease.ReleaseSensitiveBytes(len(plainBuf))
-			plainLease = nil
-			plainBuf = nil
-		}
-		if frameLease != nil {
-			frameLease.ReleaseSensitive()
-			frameLease = nil
-			frameBuf = nil
-		}
-		nsPacketLen, nsPlainLen, szErr := dataplanegarlic.RatchetEncryptBufferSizes(totalPlainLen, keyType)
-		if szErr != nil {
-			return nil, nil, nil, nil, 0, szErr
-		}
-		dstLen = min(nsPacketLen, maxGarlicCiphertext)
-		var ok bool
-		plainLease, plainBuf, ok = acquirePlainLease(nsPlainLen)
-		if !ok {
-			return nil, nil, nil, nil, 0, foundation.I2NPErrPayloadTooLarge
-		}
-		frameLease, frameBuf, ok = acquirePlainLease(headroom + dstLen)
-		if !ok {
-			plainLease.ReleaseSensitiveBytes(len(plainBuf))
-			return nil, nil, nil, nil, 0, foundation.I2NPErrPayloadTooLarge
-		}
-		return plainLease, plainBuf, frameLease, frameBuf, dstLen, nil
+	// No active ExistingSession was present: release tight ExistingSession
+	// leases and re-acquire full NewSession-sized leases.
+	if plainLease != nil {
+		plainLease.ReleaseSensitiveBytes(len(plainBuf))
 	}
-	if plainLease == nil {
-		var ok bool
-		plainLease, plainBuf, ok = acquirePlainLease(plainLen)
-		if !ok {
-			if frameLease != nil {
-				frameLease.ReleaseSensitive()
-			}
-			return nil, nil, nil, nil, 0, foundation.I2NPErrPayloadTooLarge
-		}
+	if frameLease != nil {
+		frameLease.ReleaseSensitive()
+	}
+	nsPacketLen, nsPlainLen, szErr := dataplanegarlic.RatchetEncryptBufferSizes(totalPlainLen, keyType)
+	if szErr != nil {
+		return nil, nil, nil, nil, 0, szErr
+	}
+	dstLen := min(nsPacketLen, maxGarlicCiphertext)
+	var ok bool
+	plainLease, plainBuf, ok = acquirePlainLease(nsPlainLen)
+	if !ok {
+		return nil, nil, nil, nil, 0, foundation.I2NPErrPayloadTooLarge
+	}
+	var frameBuf []byte
+	frameLease, frameBuf, ok = acquirePlainLease(headroom + dstLen)
+	if !ok {
+		plainLease.ReleaseSensitiveBytes(len(plainBuf))
+		return nil, nil, nil, nil, 0, foundation.I2NPErrPayloadTooLarge
 	}
 	return plainLease, plainBuf, frameLease, frameBuf, dstLen, nil
 }

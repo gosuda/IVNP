@@ -1344,6 +1344,7 @@ func NewController(cfg state.ConfigurationOperating, options ControllerOptions) 
 			AuthDomain:            partitionAuthDomain,
 			HasAuthDomain:         hasPartitionKey,
 			PadSmallPackets:       cfg.VQUIC.PadSmallRecords,
+			HighThroughput:        cfg.VQUIC.HighThroughput,
 			NetworkID:             uint8(cfg.Network.ID),
 			AllowPublicNetwork:    cfg.Network.VeilAllowed(),
 			SNIPolicy:             vquicExplicitPolicy,
