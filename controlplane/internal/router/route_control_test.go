@@ -735,6 +735,176 @@ func TestSilentRouteRecoverySelectsAlternatePreparedCircuit(t *testing.T) {
 	}
 }
 
+// A late transport result must neither blacklist the only zero-hop path nor
+// install an obsolete route after disconnect. The next caller must prepare
+// through the current transport policy, even if the old worker is still busy.
+func TestEvictGatewayFencesInflightZeroHopPreparation(t *testing.T) {
+	for _, tc := range []gatewayEvictionCase{
+		{name: "late failure", oldErr: dataplane.RouterErrSessionUnavailable},
+		{name: "overlapping readmission", oldErr: dataplane.RouterErrSessionUnavailable, overlap: true},
+		{name: "late success while revoked", currentErr: dataplane.RouterErrSessionUnavailable, overlap: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) { synctest.Test(t, tc.run) })
+	}
+}
+
+type gatewayEvictionCase struct {
+	name       string
+	oldErr     error
+	currentErr error
+	overlap    bool
+}
+
+func (tc gatewayEvictionCase) run(t *testing.T) {
+	entered := make(chan foundation.Hash, 1)
+	release := make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	var first atomic.Bool
+	sender, deliveries, _ := routeControlFixture(t, func(_ context.Context, peer foundation.Hash) error {
+		if first.CompareAndSwap(false, true) {
+			entered <- peer
+			// Hold the completed transport result until after eviction.
+			<-release
+			return tc.oldErr
+		}
+		return tc.currentErr
+	})
+	token := useZeroHopOutbound(t, sender)
+	remote := deliveries[0].To
+	old := make(chan error, 1)
+	go func() { old <- sender.PrepareDestination(t.Context(), remote) }()
+	var gateway foundation.Hash
+	select {
+	case gateway = <-entered:
+	case err := <-old:
+		t.Fatalf("preparation ended before reaching transport: %v", err)
+	}
+	sender.EvictGateway(gateway)
+	fresh := make(chan error, 1)
+	if tc.overlap {
+		go func() { fresh <- sender.PrepareDestination(t.Context(), remote) }()
+		synctest.Wait()
+	}
+	unblock()
+	oldErr := <-old
+	if !tc.overlap {
+		fresh <- sender.PrepareDestination(t.Context(), remote)
+	}
+	err := <-fresh
+	if oldErr == nil {
+		t.Fatal("evicted preparation installed a route")
+	}
+	receipt, ok := sender.Execution().RouteReceipt(remote)
+	if tc.currentErr != nil {
+		if err == nil || ok {
+			t.Fatalf("revoked gateway admitted a route: (%+v, %t, %v)", receipt, ok, err)
+		}
+		return
+	}
+	if err != nil || !ok || receipt.Gateway != gateway || receipt.Circuit != token {
+		t.Fatalf("first preparation after readmission = (%+v, %t, %v), want the sole direct path", receipt, ok, err)
+	}
+}
+
+func useZeroHopOutbound(t *testing.T, sender *StreamingTunnelSender) dataplane.TunnelCircuitToken {
+	t.Helper()
+	token, err := sender.tunnels.RegisterOutbound(dataplane.TunnelOutboundCircuit{
+		ID: 77, Owner: sender.owner, ZeroHop: true, ExpiresAt: 100000,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { sender.tunnels.RemoveCircuit(token) })
+	sender.pool = controlplanetunnel.NewOwnedPool(sender.owner, 1)
+	if err := sender.pool.Add(controlplanetunnel.Entry{
+		ID: 77, Owner: sender.owner, Circuit: token, Direction: controlplanetunnel.Outbound, Expires: 100000,
+	}, 1000); err != nil {
+		t.Fatal(err)
+	}
+	sender.directByDefault = true
+	return token
+}
+
+// Eviction must also fence a gateway that the worker has not selected yet.
+// A waiter arriving after eviction must not inherit that worker's result.
+func TestEvictGatewayBeforeCandidateSelection(t *testing.T) {
+	for _, tc := range []gatewaySelectionCase{
+		{name: "before first lease", evict: foundation.Hash{4}},
+		{name: "before later lease", evict: foundation.Hash{4}, later: true},
+		{name: "unrelated gateway", evict: foundation.Hash{9}},
+	} {
+		t.Run(tc.name, func(t *testing.T) { synctest.Test(t, tc.run) })
+	}
+}
+
+type gatewaySelectionCase struct {
+	name  string
+	evict foundation.Hash
+	later bool
+}
+
+func (tc gatewaySelectionCase) run(t *testing.T) {
+	entered, release := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	gateway, other := foundation.Hash{4}, foundation.Hash{9}
+	sender, deliveries, _ := routeControlFixture(t, func(_ context.Context, peer foundation.Hash) error {
+		if peer != other {
+			return nil
+		}
+		close(entered)
+		<-release
+		return dataplane.RouterErrSessionUnavailable
+	})
+	token := useZeroHopOutbound(t, sender)
+	remote := deliveries[0].To
+	if tc.later {
+		address, err := foundation.GenerateLocalAddress()
+		if err != nil {
+			t.Fatal(err)
+		}
+		storeControlLegacyLeaseSetFor(t, sender.database, sender.owner, address,
+			foundation.NetworkDatabaseLease{Gateway: other, TunnelID: 10, EndDate: 100000},
+			foundation.NetworkDatabaseLease{Gateway: gateway, TunnelID: 5, EndDate: 100000})
+		remote = address.Hash
+	} else {
+		// Pause at the clock read after lookup, before lease selection.
+		now := sender.now
+		var paused atomic.Bool
+		sender.now = func() uint64 {
+			if paused.CompareAndSwap(false, true) {
+				close(entered)
+				<-release
+			}
+			return now()
+		}
+	}
+	old := make(chan error, 1)
+	go func() { old <- sender.PrepareDestination(t.Context(), remote) }()
+	select {
+	case <-entered:
+	case err := <-old:
+		t.Fatalf("preparation ended before eviction: %v", err)
+	}
+	sender.EvictGateway(tc.evict)
+	fresh := make(chan error, 1)
+	go func() { fresh <- sender.PrepareDestination(t.Context(), remote) }()
+	synctest.Wait()
+	unblock()
+	oldErr, freshErr := <-old, <-fresh
+	if tc.evict != gateway && oldErr != nil {
+		t.Fatalf("unrelated eviction interrupted preparation: %v", oldErr)
+	}
+	if tc.evict == gateway && oldErr == nil {
+		t.Fatal("pre-eviction worker installed a late candidate")
+	}
+	receipt, ok := sender.Execution().RouteReceipt(remote)
+	if freshErr != nil || !ok || receipt.Gateway != gateway || receipt.Circuit != token {
+		t.Fatalf("fresh preparation = (%+v, %t, %v), want the available direct path", receipt, ok, freshErr)
+	}
+}
+
 func TestSilentRouteDoesNotReuseOnlyFailedPath(t *testing.T) {
 	sender, deliveries, _ := routeControlFixture(t, nil)
 	feedback, err := sender.PrepareHandshake(t.Context(), deliveries[0].To)
@@ -1853,7 +2023,7 @@ func TestSelectRoutePassDoesNotFallbackToIncompatiblePairWhenExhausted(t *testin
 	sender.remoteMu.Unlock()
 
 	_, _, _, found, exhausted, _, _, _, err := sender.selectRoutePass(
-		t.Context(), remote, nil, nil, nil, lease, 1, 0, entries, now,
+		t.Context(), &routePreparation{remote: remote}, nil, nil, nil, lease, 1, 0, entries, now,
 	)
 	if err != nil {
 		t.Fatalf("selectRoutePass err = %v", err)
