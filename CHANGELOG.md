@@ -2,6 +2,20 @@
 
 This file records the observable changes of each `IVNP` release. The release workflow [`.github/workflows/release.yml`](.github/workflows/release.yml) publishes curated notes from `docs/releases/<tag>.md` when present and otherwise extracts the matching section from this file. A tag containing a hyphen (such as `v0.8.1-rc.1`) publishes a pre-release.
 
+## [v0.21.0] - 2026-12-27
+
+This minor release adds per-peer route inspection and roaming RouterInfo ticket retention (`gosuda/IVNP#172`, `b2f1d89`), along with batched packet I/O, opt-in high-throughput VQUIC congestion control and pacing, and out-of-lock ECIES Forward-DH derivation (`gosuda/IVNP#173`, `c33c969`). Wire formats remain compatible with `v0.20.x` peers.
+
+### Peer Route Inspection & Roaming Ticket Retention (`gosuda/IVNP#172`, `b2f1d89`)
+- Added `PeerRouteInfo`, `Destination.PeerRouteInfo(network, remote)`, `Destination.PeerRoutes(network)`, and `WithOnPeerPathChanged(func(PeerRouteInfo))`, backed by read-only `PeerSessionInspector` across `VQUICManager`, `VTLSManager`, `SSU2Manager`, `NTCP2Manager`, and `TransportMux`.
+- Reported per-route `RecommendedPayload` (`1074 B` on shaped VQUIC unreliable datagrams, `1280 B` on unshaped VQUIC, stream transports, and relayed tunnels) while keeping relayed telemetry isolated from shared first-hop relay SRTT and activity timestamps.
+- Added `ResetSessionsForNetworkChange()` across `TransportMux`, `VTLSManager`, and `VQUICManager` so `Controller.NotifyNetworkChange(ctx, true)` tears down stale sessions and NAT state while retaining valid `clientTicketCache` entries matched to local identity digest and server `admissionGen`.
+
+### Batched Packet I/O, VQUIC High-Throughput CUBIC/Pacing & ECIES DH Scaling (`gosuda/IVNP#173`, `c33c969`)
+- Added `PacketConn.ReadBatchAddr` and closed-first `DestinationSubscription.TryReceive`, and eliminated intermediate slab copies on Protocol 241 (`DatagramProtocolSession`) writes under a synchronous non-retention contract.
+- Added opt-in `VeilTransportConfig.HighThroughput` (restricted to enabled non-public VQUIC transports where `netId != 2`; rejected on public networks and VTLS), byte-scaled RFC 9438 CUBIC (`vquic_cubic.go`) with RFC 9002/9438 app-limited CWND guards, `egressLoop` WAN pacing timers with priority-frame preemption (`paceWakeNow`), uniform 1250-byte shaped bulk wire padding across 2B-to-4B PN transitions (preserving the 1229-byte standalone ACK ceiling), a 16-packet same-remote burst cap, and `VQUICUnreliableDrops` observability metrics.
+- Removed the double-lock `HasActiveSession` pre-check in `PreparedRouteSender`, decoupled bulk Protocol 241 datagram DH sync via monotonic `dhSyncGen` and CAS cooldowns, added fail-closed +/-25% CSPRNG jitter on ECIES DH thresholds (`[3072, 5120]` default, `[12288, 20480]` desktop), raised desktop `MaxPreviousInboundSets` to 4 with matching shard tag reserves, and moved inbound Forward-DH tag derivation out of `RatchetManager.mu` onto stack value snapshots while preserving `ReleaseSensitive()` drain guarantees.
+
 ## [v0.20.1] - 2026-12-26
 
 This patch release eliminates the Veil dataplane hot-path regressions introduced in `v0.20.0` across VTLS, VQUIC, `PreparedRouteSender`, and the RouterInfo ticket caches (`gosuda/IVNP#171`, `0708b2f`).
