@@ -247,20 +247,21 @@ type tagSetSlot struct {
 type sessionDH struct {
 	forward dhRatchet
 	reverse dhRatchet
+	syncGen uint64
 }
 
 type session struct {
-	outbound   *tagSet
-	inbound    *tagSet
-	dh         *sessionDH
-	expires    uint64
-	created    uint64
-	seq        uint64
-	dhSyncGen  uint64
-	initiator  bool
-	confirmed  bool
-	terminated bool
-	peer       foundation.Hash
+	outbound     *tagSet
+	inbound      *tagSet
+	dh           *sessionDH
+	expires      uint64
+	created      uint64
+	seq          uint64
+	refreshAfter uint64
+	initiator    bool
+	confirmed    bool
+	terminated   bool
+	peer         foundation.Hash
 }
 
 func (s *session) ensureDH() *sessionDH {
@@ -968,6 +969,15 @@ func (m *RatchetManager) TryEncryptExistingDisjointNoNextKey(dst, plain []byte, 
 	return m.tryEncryptExisting(dst, plain, peer, payload, now, tryEncryptDisjointNoNextKey)
 }
 
+// +checklocks:m.mu
+func (m *RatchetManager) outboundSessionLocked(peer foundation.Hash) *session {
+	s := m.sessions[peer]
+	if s == nil || s.terminated || s.refreshAfter != 0 {
+		return nil
+	}
+	return s
+}
+
 func (m *RatchetManager) tryEncryptExisting(dst, plain []byte, peer foundation.Hash, payload []byte, now uint64, mode tryEncryptMode) ([]byte, uint64, error) {
 	if m == nil {
 		return nil, 0, ErrRatchetClosed
@@ -979,8 +989,8 @@ func (m *RatchetManager) tryEncryptExisting(dst, plain []byte, peer foundation.H
 		m.mu.Unlock()
 		return nil, 0, err
 	}
-	established := m.sessions[peer]
-	if established == nil || established.terminated || established.expires < now {
+	established := m.outboundSessionLocked(peer)
+	if established == nil || established.expires < now {
 		m.mu.Unlock()
 		return nil, 0, ErrRatchetNoSession
 	}
@@ -999,7 +1009,7 @@ func (m *RatchetManager) tryEncryptExisting(dst, plain []byte, peer foundation.H
 	if err == nil {
 		var dhSyncGen uint64
 		if omitNextKey && (established.forwardDHSending() || established.reverseDHSending()) {
-			dhSyncGen = established.dhSyncGen
+			dhSyncGen = established.dh.syncGen
 		}
 		m.flightState.Add(1)
 		m.mu.Unlock()
@@ -1042,7 +1052,7 @@ func (m *RatchetManager) encrypt(dst, scratch []byte, peer foundation.Hash, remo
 		m.mu.Unlock()
 		return nil, false, err
 	}
-	if established := m.sessions[peer]; established != nil && !established.terminated && established.expires >= now {
+	if established := m.outboundSessionLocked(peer); established != nil && established.expires >= now {
 		options := RatchetOptions{}
 		if established.outbound != nil && !established.forwardDHSending() {
 			threshold, thrErr := m.outboundDHThresholdLocked(established.outbound)
@@ -1147,6 +1157,11 @@ func (m *RatchetManager) finishEncryptNew(dst, scratch []byte, peer foundation.H
 		return nil, ErrRatchet
 	}
 	m.addPendingTagLocked(tag, pendingInitiator{handshake: initiator, peer: peer, seq: seq, expires: now + replayLifetime})
+	// Only a successfully registered handshake begun after the request can
+	// consume it. A retained peer may still use the original session.
+	if s := m.sessions[peer]; s != nil && s.refreshAfter != 0 && seq > s.refreshAfter {
+		s.refreshAfter = 0
+	}
 	if m.metrics != nil {
 		m.metrics.IncGarlicECIESNewSessionSent()
 		m.metrics.IncGarlicECIESNewSessionSentByType(cryptoType)
@@ -1228,8 +1243,8 @@ func (m *RatchetManager) EncryptExistingWithScratch(dst, plain []byte, peer foun
 		m.mu.Unlock()
 		return nil, err
 	}
-	s := m.sessions[peer]
-	if s == nil || s.terminated {
+	s := m.outboundSessionLocked(peer)
+	if s == nil {
 		m.mu.Unlock()
 		return nil, ErrRatchetNoSession
 	}
@@ -1289,7 +1304,7 @@ func (m *RatchetManager) prepareExistingEncryptLocked(dstLen int, s *session, pa
 			return existingEncryptPlan{}, err
 		}
 		m.dhSyncSeq++
-		s.dhSyncGen = m.dhSyncSeq
+		s.dh.syncGen = m.dhSyncSeq
 	}
 	entry, err := s.outbound.deriveEntry()
 	if err != nil {
@@ -2311,7 +2326,7 @@ func (m *RatchetManager) commitForwardDHSnapshot(
 	dh.remoteKey, dh.remoteKeyID, dh.received = snap.remote, int(key.id), key
 	dh.pending, dh.send = snap.reply, true
 	m.dhSyncSeq++
-	s.dhSyncGen = m.dhSyncSeq
+	s.dh.syncGen = m.dhSyncSeq
 	return s.reverseDHSending(), false, s.peer, nil
 }
 
@@ -2884,6 +2899,20 @@ func (m *RatchetManager) discardSessionLocked(peer foundation.Hash, s *session) 
 	m.removeSessionTagsLocked(s)
 	delete(m.sessions, peer)
 	m.releaseSessionLocked(s)
+}
+
+// RefreshOutbound makes the next send start a New Session without removing
+// authenticated receive tags. Installed sessions have a nonzero sequence;
+// remember the latest handshake already started, including in-flight sends.
+func (m *RatchetManager) RefreshOutbound(peer foundation.Hash) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if s := m.sessions[peer]; s != nil && !s.terminated {
+		s.refreshAfter = m.sessionSeq
+	}
 }
 
 // RetirePeer removes an established session and its inbound tags. A subsequent

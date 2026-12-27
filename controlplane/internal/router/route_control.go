@@ -678,14 +678,13 @@ func (s *StreamingTunnelSender) retireUnresponsiveRoute(receipt dataplane.Router
 // +checklocksexclude:s.routeCacheMu
 func (s *StreamingTunnelSender) retireSilentRoute(receipt dataplane.RouterPreparedRouteReceipt) {
 	s.remoteMu.Lock()
-	retired := s.execution.RetireUnresponsiveRoute(receipt)
+	retired := s.execution.RetireSilentRoute(receipt)
 	if retired {
 		if receipt.Direct && s.pathPolicy.Mode != destination.PathRelayed {
 			s.recordDirectFailureLocked(receipt.Remote)
 		}
 		s.recordFailedRouteLocked(receipt, receipt.Expires)
 		s.recordFailedLeaseLocked(receipt)
-		s.execution.RetireRatchetPeer(receipt.Remote)
 	}
 	s.remoteMu.Unlock()
 	if retired {

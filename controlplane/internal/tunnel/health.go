@@ -200,6 +200,17 @@ func (h *Health) probeActive(ctx context.Context, pair CircuitPair, peer foundat
 	if !exists || info.Owner != h.pool.Owner() {
 		return 0, ErrHealthConfig
 	}
+	var inboundCircuit dataplane.TunnelCircuitToken
+	if pair.InboundLocalID != 0 {
+		inboundInfo, installed := h.runtime.InspectCircuit(pair.InboundLocalID)
+		if !installed || inboundInfo.Owner != h.pool.Owner() || inboundInfo.ExpiresAt <= now {
+			return 0, ErrHealthConfig
+		}
+		inboundCircuit = inboundInfo.Token
+		if entry, pooled := h.pool.Get(pair.InboundLocalID, now); !pooled || entry.Direction != Inbound || entry.Owner != h.pool.Owner() || entry.Circuit != inboundInfo.Token || entry.Gateway != pair.ReplyRouter || entry.GatewayTunnelID != pair.InboundID {
+			return 0, ErrHealthConfig
+		}
+	}
 	h.mu.Lock()
 	if len(h.pending) >= h.max {
 		h.mu.Unlock()
@@ -228,18 +239,13 @@ func (h *Health) probeActive(ctx context.Context, pair CircuitPair, peer foundat
 		}
 	}
 	id := h.nextPendingIDLocked()
-	probe := pendingProbe{outboundID: pair.OutboundID, circuit: info.Token, inboundLocalID: pair.InboundLocalID, sentAt: now, deadline: deadline}
+	probe := pendingProbe{outboundID: pair.OutboundID, circuit: info.Token, inboundCircuit: inboundCircuit, inboundLocalID: pair.InboundLocalID, sentAt: now, deadline: deadline}
 	if pair.PeerCount != 0 {
 		probe.peerCount = min(pair.PeerCount, uint8(len(probe.peers)))
 		copy(probe.peers[:], pair.Peers[:probe.peerCount])
 	} else {
 		probe.peerCount = 1
 		probe.peers[0] = peer
-	}
-	if pair.InboundLocalID != 0 {
-		if entry, ok := h.pool.Get(pair.InboundLocalID, now); ok {
-			probe.inboundCircuit = entry.Circuit
-		}
 	}
 	if h.minProbeInterval > 0 {
 		h.lastProbe[info.Token] = now

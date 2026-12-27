@@ -1,6 +1,7 @@
 package router
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"sync"
@@ -28,7 +29,6 @@ func routeControlFixture(t testing.TB, prepare func(context.Context, foundation.
 
 func routeControlFixtureForOwner(t testing.TB, local foundation.LocalAddress, prepare func(context.Context, foundation.Hash) error, localLeases ...foundation.NetworkDatabaseLease) (*StreamingTunnelSender, []dataplane.StreamingTunnelDelivery, *controlPlaneTunnelSender) {
 	t.Helper()
-	const now = uint64(1000)
 	owner := local.Hash
 	database := controlplanenetdb.NewDatabase(owner, controlplanenetdb.DefaultBucketCapacity)
 	if len(localLeases) == 0 {
@@ -44,6 +44,17 @@ func routeControlFixtureForOwner(t testing.TB, local foundation.LocalAddress, pr
 		storeControlLegacyLeaseSetFor(t, database, owner, remote, foundation.NetworkDatabaseLease{Gateway: foundation.Hash{4}, TunnelID: 5, EndDate: 100000})
 		deliveries[i] = dataplane.StreamingTunnelDelivery{From: owner, To: remote.Hash, Protocol: 6, Payload: []byte("bulk packet")}
 	}
+	sender, wire := newRouteControlSender(t, StreamingTunnelSenderConfig{
+		Owner: owner, Database: database, PrepareTunnel: prepare,
+		Garlic: dataplane.GarlicNewSessionManager(dataplane.GarlicSessionManagerConfig{}),
+	})
+	return sender, deliveries, wire
+}
+
+func newRouteControlSender(t testing.TB, config StreamingTunnelSenderConfig) (*StreamingTunnelSender, *controlPlaneTunnelSender) {
+	t.Helper()
+	const now = uint64(1000)
+	owner := config.Owner
 	wire := new(controlPlaneTunnelSender)
 	runtime := dataplane.TunnelNewRuntime(dataplane.TunnelRuntimeConfig{Sender: wire, Now: func() uint64 { return now }})
 	token, err := runtime.RegisterOutbound(dataplane.TunnelOutboundCircuit{ID: 1, Owner: owner, FirstHop: foundation.Hash{7}, NextTunnelID: 2, ExpiresAt: 100000})
@@ -55,7 +66,7 @@ func routeControlFixtureForOwner(t testing.TB, local foundation.LocalAddress, pr
 	if err := pool.Add(controlplanetunnel.Entry{ID: 1, Owner: owner, Circuit: token, Direction: controlplanetunnel.Outbound, Expires: 100000}, now); err != nil {
 		t.Fatal(err)
 	}
-	requests, err := controlplanenetdb.NewRequestManager(database, dataPlaneRequestSender{}, dataPlaneReplyRoute{}, controlplanenetdb.RequestManagerConfig{Owner: owner, Capacity: 4, TimeoutMillis: 60000, Now: func() uint64 { return now }})
+	requests, err := controlplanenetdb.NewRequestManager(config.Database, dataPlaneRequestSender{}, dataPlaneReplyRoute{}, controlplanenetdb.RequestManagerConfig{Owner: owner, Capacity: 4, TimeoutMillis: 60000, Now: func() uint64 { return now }})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -64,16 +75,15 @@ func routeControlFixtureForOwner(t testing.TB, local foundation.LocalAddress, pr
 			t.Error(err)
 		}
 	})
-	sender, err := NewStreamingTunnelSender(StreamingTunnelSenderConfig{
-		Owner: owner, Database: database, Requests: requests, Pool: pool, Tunnels: runtime,
-		Garlic: dataplane.GarlicNewSessionManager(dataplane.GarlicSessionManagerConfig{}), Now: func() uint64 { return now },
-		PreparationCapacity: 1, WaiterCapacity: 2, PrepareTunnel: prepare,
-	})
+	config.Requests, config.Pool, config.Tunnels = requests, pool, runtime
+	config.Now = func() uint64 { return now }
+	config.PreparationCapacity, config.WaiterCapacity = 1, 2
+	sender, err := NewStreamingTunnelSender(config)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(sender.ReleaseSensitive)
-	return sender, deliveries, wire
+	return sender, wire
 }
 
 func TestWarmSenderProgressesWhileMissesAreCoalescedAndBounded(t *testing.T) {
@@ -1180,8 +1190,29 @@ func TestRoutePreparationRotatesOutboundCircuitAcrossMultipleLeases(t *testing.T
 	}
 }
 
+func newRouteRatchetPeer(t *testing.T) (*foundation.LocalDestination, *dataplane.GarlicRatchetManager) {
+	t.Helper()
+	dest, err := foundation.GenerateLegacyLocalDestination()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(dest.ReleaseSensitive)
+	ratchet, err := dataplane.GarlicNewRatchetManager(dest, dataplane.GarlicRatchetConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(ratchet.ReleaseSensitive)
+	return dest, ratchet
+}
+
 func TestStreamingTunnelSenderReportRouteSilentRotatesConfirmedRoute(t *testing.T) {
-	sender, _, _ := routeControlFixture(t, nil)
+	now := uint64(1000)
+	owner, outbound := newRouteRatchetPeer(t)
+	remote, inbound := newRouteRatchetPeer(t)
+	sender, _ := newRouteControlSender(t, StreamingTunnelSenderConfig{
+		Owner: owner.Hash(), Ratchet: outbound,
+		Database: controlplanenetdb.NewDatabase(owner.Hash(), controlplanenetdb.DefaultBucketCapacity),
+	})
 	pool := controlplanetunnel.NewOwnedPool(sender.owner, 2)
 	for _, entry := range sender.pool.Snapshot(1000) {
 		if err := pool.Add(entry, 1000); err != nil {
@@ -1198,11 +1229,6 @@ func TestStreamingTunnelSenderReportRouteSilentRotatesConfirmedRoute(t *testing.
 	}
 	sender.pool = pool
 
-	remote, err := foundation.GenerateLegacyLocalDestination()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer remote.ReleaseSensitive()
 	local, err := controlplanenetdb.NewLocalLeaseSet2(remote)
 	if err != nil {
 		t.Fatal(err)
@@ -1231,7 +1257,51 @@ func TestStreamingTunnelSenderReportRouteSilentRotatesConfirmedRoute(t *testing.
 	if !ok {
 		t.Fatal("missing initial route receipt")
 	}
+	key, err := remote.CryptoPublic(foundation.CryptoX25519)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sendNew := func(payload []byte) dataplane.GarlicRatchetResult {
+		t.Helper()
+		packet, fresh, err := outbound.EncryptWithNewSessionPrefix(make([]byte, 2048), nil, remote.Hash(), key[:], uint16(foundation.CryptoX25519), nil, payload, now)
+		if err != nil || !fresh {
+			t.Fatalf("outbound handshake: new session = %t, err = %v", fresh, err)
+		}
+		got, err := inbound.Receive(make([]byte, 2048), make([]byte, 2048), packet, now)
+		if err != nil || got.Candidate == nil || !bytes.Equal(got.Payload, payload) {
+			t.Fatalf("receive handshake: payload = %x, err = %v", got.Payload, err)
+		}
+		t.Cleanup(got.Candidate.Discard)
+		return got
+	}
+	sendExisting := func(payload []byte) {
+		t.Helper()
+		packet, err := outbound.TryEncryptExistingDisjoint(make([]byte, 2048), nil, remote.Hash(), payload, now)
+		if err != nil {
+			t.Fatalf("send on established session: %v", err)
+		}
+		got, err := inbound.Receive(make([]byte, 2048), nil, packet, now)
+		if err != nil || !got.TagMatched || got.Peer != owner.Hash() || !bytes.Equal(got.Payload, payload) {
+			t.Fatalf("receive established packet: payload = %x, err = %v", got.Payload, err)
+		}
+	}
+
+	hello := sendNew(nil)
+	if commit, err := inbound.CommitNew(hello.Candidate, owner.Hash(), now); err != nil || commit != dataplane.GarlicNewSessionInstalled {
+		t.Fatalf("install initial session: commit = %v, err = %v", commit, err)
+	}
+	if _, err := outbound.Receive(make([]byte, 2048), nil, hello.Reply, now); err != nil {
+		t.Fatal(err)
+	}
+	sendExisting([]byte{11, 0, 1, 'a'})
 	feedback.Established()
+	feedback.NoResponse()
+	delayed, ok := sender.TryPreparedHandshake(remote.Hash())
+	if !ok {
+		t.Fatal("answered timeout detached the confirmed route")
+	}
+	sendExisting([]byte{11, 0, 1, 'b'})
+	now += 2_000
 
 	// Even after Established confirmed the route, ReportRouteSilent must retire
 	// the installation so the next preparation rotates away from the dead path.
@@ -1249,6 +1319,30 @@ func TestStreamingTunnelSenderReportRouteSilentRotatesConfirmedRoute(t *testing.
 	if next.Circuit == initial.Circuit && next.TunnelID == initial.TunnelID {
 		t.Fatalf("PrepareDestination after ReportRouteSilent reused silent route: initial=%+v next=%+v", initial, next)
 	}
+
+	if _, err := outbound.TryEncryptExistingDisjoint(make([]byte, 2048), nil, remote.Hash(), nil, now); !errors.Is(err, dataplane.GarlicErrRatchetNoSession) {
+		t.Fatalf("silent route still selected the old outbound session: %v", err)
+	}
+	retry := sendNew([]byte{11, 0, 1, 'c'})
+	if retained, err := inbound.RetainNew(retry.Candidate, owner.Hash(), now); err != nil || !retained {
+		t.Fatalf("remote retained confirmed session = %t, err = %v", retained, err)
+	}
+	reply := []byte{11, 0, 2, 'o', 'k'}
+	packet, err := inbound.EncryptExisting(make([]byte, 2048), owner.Hash(), reply, dataplane.GarlicRatchetOptions{}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := outbound.Receive(make([]byte, 2048), nil, packet, now)
+	if err != nil || !got.TagMatched || got.Peer != remote.Hash() || !bytes.Equal(got.Payload, reply) {
+		t.Fatalf("reply on retained session: payload = %x, err = %v", got.Payload, err)
+	}
+
+	sender.execution.MarkRouteResponsive(next)
+	delayed.NoResponse()
+	if _, ok := sender.TryPreparedHandshake(remote.Hash()); !ok {
+		t.Fatal("delayed timeout detached the replacement route")
+	}
+	sendExisting([]byte{11, 0, 1, 'd'})
 }
 
 func TestStreamingTunnelSenderReportRouteSilentRecordsDirectFailure(t *testing.T) {
