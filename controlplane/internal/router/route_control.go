@@ -773,6 +773,30 @@ func (f *streamingHandshakeFeedback) NoResponse() {
 	s.retireSilentRouteLocked(receipt)
 }
 
+func (f *streamingHandshakeFeedback) Cancel() {
+	s := f.sender
+	s.lifecycleMu.RLock()
+	defer s.lifecycleMu.RUnlock()
+	if s.released {
+		return
+	}
+	f.mu.Lock()
+	receipt := f.receipt
+	f.mu.Unlock()
+	s.remoteMu.Lock()
+	defer s.remoteMu.Unlock()
+	state := s.handshakes[receipt.Remote]
+	if state.installation != receipt.Installation() || state.owner != f.attempt {
+		return
+	}
+	state.owner = 0
+	if state.preparing == 0 {
+		delete(s.handshakes, receipt.Remote)
+		return
+	}
+	s.handshakes[receipt.Remote] = state
+}
+
 func (f *streamingHandshakeFeedback) RotateSilent() {
 	f.NoResponse()
 }

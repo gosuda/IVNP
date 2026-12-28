@@ -798,7 +798,7 @@ func TestEvictGatewayDrainsWithoutBlockingOtherPreparedSends(t *testing.T) {
 		if !sender.remoteMu.TryLock() {
 			t.Fatal("gateway A's drain holds the route registration lock")
 		}
-		sender.remoteMu.Unlock()
+		sender.remoteMu.Unlock() // +checklocksignore
 		waitCtx, stopWaiting := context.WithCancel(t.Context())
 		defer stopWaiting()
 		waiting := make(chan error, 1)
@@ -830,6 +830,94 @@ func TestEvictGatewayDrainsWithoutBlockingOtherPreparedSends(t *testing.T) {
 		cancel()
 		if err := <-sent; !errors.Is(err, context.Canceled) {
 			t.Fatalf("canceling A = %v, want context.Canceled", err)
+		}
+		<-drained
+	})
+}
+
+func TestDirectFallbackProbeDoesNotEscapeGatewayDrain(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		local, err := foundation.GenerateLocalAddress()
+		if err != nil {
+			t.Fatal(err)
+		}
+		db := controlplanenetdb.NewDatabase(local.Hash, controlplanenetdb.DefaultBucketCapacity)
+		admitLocalControlLegacyLeaseSet(t, db, local, foundation.NetworkDatabaseLease{Gateway: foundation.Hash{6}, TunnelID: 7, EndDate: 90000})
+		limiter, err := dataplane.RouterNewDestinationBandwidthLimiter(dataplane.RouterDestinationBandwidthConfig{
+			RateBytesPerSecond: 1, BurstBytes: 16,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sender, _ := newRouteControlSender(t, StreamingTunnelSenderConfig{
+			Owner: local.Hash, Database: db, Limiter: limiter,
+			Garlic: dataplane.GarlicNewSessionManager(dataplane.GarlicSessionManagerConfig{}),
+		})
+		gateway := foundation.Hash{4}
+		peer, err := foundation.GenerateLocalAddress()
+		if err != nil {
+			t.Fatal(err)
+		}
+		storeControlLegacyLeaseSetFor(t, db, local.Hash, peer, foundation.NetworkDatabaseLease{Gateway: gateway, TunnelID: 5, EndDate: 100000})
+		if err := sender.PrepareDestination(t.Context(), peer.Hash); err != nil {
+			t.Fatal(err)
+		}
+		delivery := dataplane.StreamingTunnelDelivery{From: local.Hash, To: peer.Hash, Protocol: 6, Payload: []byte("waiting for rate")}
+		if !limiter.TryAcquire(15) {
+			t.Fatal("failed to leave one byte for the admitted send")
+		}
+		sender.remoteMu.RLock()
+		generation := sender.generation
+		initialEvictionSeq := sender.evictionSeq
+		sender.remoteMu.RUnlock()
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		sent := make(chan error, 1)
+		go func() { sent <- sender.SendTunnel(ctx, delivery) }()
+		synctest.Wait()
+		if limiter.Snapshot().Waiters != 1 {
+			t.Fatal("admitted send did not reach the limiter")
+		}
+		drained := make(chan struct{})
+		go func() {
+			sender.EvictGateway(gateway)
+			close(drained)
+		}()
+		synctest.Wait()
+		select {
+		case <-drained:
+			t.Fatal("eviction returned before the admitted send drained")
+		default:
+		}
+		entries := sender.pool.SelectableOutbound(1000)
+		if len(entries) == 0 {
+			t.Fatal("missing relayed outbound entry")
+		}
+		circuit, ok := sender.tunnels.InspectCircuit(entries[0].ID)
+		if !ok {
+			t.Fatal("missing relayed outbound circuit")
+		}
+		snap := resolvedLeaseSet2Snapshot{
+			keyType:            foundation.CryptoX25519,
+			keyData:            make([]byte, 32),
+			expires:            50000,
+			pathExpires:        50000,
+			generation:         generation,
+			initialEvictionSeq: initialEvictionSeq,
+		}
+		feedback, retry, installErr := sender.installRelayedProbe(t.Context(), peer.Hash, snap, foundation.NetworkDatabaseLease{
+			Gateway: gateway, TunnelID: 5, EndDate: 100000,
+		}, entries[0], circuit)
+		if installErr == nil {
+			feedback.Cancel()
+			t.Fatal("direct fallback probe installed through a draining gateway")
+		}
+		if !retry || !errors.Is(installErr, dataplane.RouterErrRouteGeneration) {
+			t.Fatalf("draining probe install = retry:%t err:%v, want retryable route generation", retry, installErr)
+		}
+		cancel()
+		if err := <-sent; !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceling admitted send = %v, want context.Canceled", err)
 		}
 		<-drained
 	})
@@ -2419,7 +2507,7 @@ func TestPrepareHandshakeSurvivesConcurrentUnconfirmedRouteRetirement(t *testing
 				gate := &ratchetReplyGate{done: make(chan struct{})}
 				sender.remoteMu.Lock()
 				sender.setReplyGateLocked(remote, gate)
-				sender.remoteMu.Unlock()
+				sender.remoteMu.Unlock() // +checklocksignore
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
 				send := feedback.SendTunnel
@@ -2571,6 +2659,63 @@ func TestPrepareHandshakeSurvivesConcurrentUnconfirmedRouteRetirement(t *testing
 			})
 		})
 	}
+
+	t.Run("cancelled_newer_owner_releases_shared_silent_route", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			sender, deliveries, wire := routeControlFixture(t, nil)
+			delivery := deliveries[0]
+			older, err := sender.PrepareHandshake(t.Context(), delivery.To)
+			if err != nil {
+				t.Fatal(err)
+			}
+			initial, ok := sender.Execution().RouteReceipt(delivery.To)
+			if !ok || initial.Confirmed() {
+				t.Fatal("missing initial unconfirmed route")
+			}
+			entered, release := make(chan struct{}), make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(release) })
+			defer unblock()
+			var first atomic.Bool
+			wire.handle = func(context.Context, foundation.I2NPMessage) error {
+				if first.CompareAndSwap(false, true) {
+					close(entered)
+					<-release
+				}
+				return nil
+			}
+			sent := make(chan error, 1)
+			go func() { sent <- older.SendTunnel(t.Context(), delivery) }()
+			select {
+			case <-entered:
+			case err := <-sent:
+				t.Fatalf("older send ended before reaching the wire: %v", err)
+			}
+			newer, err := sender.PrepareHandshake(t.Context(), delivery.To)
+			if err != nil {
+				t.Fatal(err)
+			}
+			shared, ok := sender.Execution().RouteReceipt(delivery.To)
+			if !ok || shared.Installation() != initial.Installation() {
+				t.Fatal("concurrent dials did not share the unconfirmed route")
+			}
+			unblock()
+			if err := <-sent; err != nil {
+				t.Fatalf("admitted older send: %v", err)
+			}
+			cancelable, ok := newer.(dataplane.StreamingTunnelCancelableHandshakeFeedback)
+			if !ok {
+				t.Fatal("newer handshake owner is not cancelable")
+			}
+			cancelable.Cancel()
+			older.NoResponse()
+			if current, ok := sender.Execution().RouteReceipt(delivery.To); ok && current.Installation() == initial.Installation() {
+				t.Fatal("canceled newer owner kept the older dial from retiring the silent route")
+			}
+			if err := sender.PrepareDestination(t.Context(), delivery.To); !errors.Is(err, dataplane.TunnelErrCircuitNotFound) {
+				t.Fatalf("canceled newer owner lost the silent-path exclusion: %v", err)
+			}
+		})
+	})
 
 	t.Run("overlapping_prepare_cannot_starve_first_send", func(t *testing.T) {
 		local, err := foundation.GenerateLocalAddress()
