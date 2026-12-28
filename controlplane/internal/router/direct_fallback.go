@@ -349,6 +349,7 @@ func (s *StreamingTunnelSender) installAtSnapshotBoundary(
 	install func() error,
 ) error {
 	for {
+		s.evictionMu.Lock()
 		s.remoteMu.Lock()
 		stale := s.generation != snap.generation || s.evictionSeq-snap.initialEvictionSeq > gatewayEvictionHistory
 		if !stale {
@@ -361,15 +362,18 @@ func (s *StreamingTunnelSender) installAtSnapshotBoundary(
 		}
 		if stale {
 			s.remoteMu.Unlock()
+			s.evictionMu.Unlock()
 			return dataplane.RouterErrRouteGeneration
 		}
 		drain := s.drainingGateways[gateway]
 		if drain == nil {
-			err := install()
 			s.remoteMu.Unlock()
+			err := install()
+			s.evictionMu.Unlock()
 			return err
 		}
 		s.remoteMu.Unlock()
+		s.evictionMu.Unlock()
 		select {
 		case <-drain.done:
 		case <-ctx.Done():

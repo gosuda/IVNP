@@ -926,6 +926,84 @@ func TestDirectFallbackProbeDoesNotEscapeGatewayDrain(t *testing.T) {
 // A late transport result must neither blacklist the only zero-hop path nor
 // install an obsolete route after disconnect. The next caller must prepare
 // through the current transport policy, even if the old worker is still busy.
+func TestDirectUpgradeDrainDoesNotHoldRouteRegistrationLock(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sender, deliveries, wire := routeControlFixture(t, nil)
+		delivery := deliveries[0]
+		if err := sender.PrepareDestination(t.Context(), delivery.To); err != nil {
+			t.Fatal(err)
+		}
+		entries := sender.pool.SelectableOutbound(1000)
+		if len(entries) == 0 {
+			t.Fatal("missing outbound entry")
+		}
+		circuit, ok := sender.tunnels.InspectCircuit(entries[0].ID)
+		if !ok {
+			t.Fatal("missing outbound circuit")
+		}
+		entered, release := make(chan struct{}), make(chan struct{})
+		unblock := sync.OnceFunc(func() { close(release) })
+		defer unblock()
+		var first atomic.Bool
+		wire.handle = func(context.Context, foundation.I2NPMessage) error {
+			if first.CompareAndSwap(false, true) {
+				close(entered)
+				<-release
+			}
+			return nil
+		}
+		sent := make(chan error, 1)
+		go func() { sent <- sender.SendTunnel(t.Context(), delivery) }()
+		select {
+		case <-entered:
+		case err := <-sent:
+			t.Fatalf("send ended before reaching the wire: %v", err)
+		}
+		sender.remoteMu.RLock()
+		generation := sender.generation
+		initialEvictionSeq := sender.evictionSeq
+		sender.remoteMu.RUnlock()
+		snap := resolvedLeaseSet2Snapshot{
+			keyType:            foundation.CryptoX25519,
+			keyData:            make([]byte, 32),
+			expires:            50000,
+			pathExpires:        50000,
+			generation:         generation,
+			initialEvictionSeq: initialEvictionSeq,
+		}
+		lease := foundation.NetworkDatabaseLease{Gateway: foundation.Hash{10}, TunnelID: 11, EndDate: 100000}
+		route, err := sender.buildRouteFromSnapshot(delivery.To, snap, lease, entries[0], circuit, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		installed := make(chan error, 1)
+		go func() {
+			receipt, installErr := sender.installRouteWithReceiptAtSnapshotBoundary(t.Context(), route, snap)
+			if installErr == nil && (!receipt.Direct || receipt.Gateway != lease.Gateway) {
+				installErr = errors.New("installed receipt lost the direct upgrade target")
+			}
+			installed <- installErr
+		}()
+		synctest.Wait()
+		select {
+		case err := <-installed:
+			t.Fatalf("direct upgrade finished before the replaced send drained: %v", err)
+		default:
+		}
+		if !sender.remoteMu.TryLock() {
+			t.Fatal("direct upgrade drain holds the route registration lock")
+		}
+		sender.remoteMu.Unlock() // +checklocksignore
+		unblock()
+		if err := <-sent; err != nil {
+			t.Fatalf("admitted replaced send: %v", err)
+		}
+		if err := <-installed; err != nil {
+			t.Fatalf("direct upgrade install: %v", err)
+		}
+	})
+}
+
 func TestEvictGatewayFencesInflightZeroHopPreparation(t *testing.T) {
 	for _, tc := range []gatewayEvictionCase{
 		{name: "late failure", oldErr: dataplane.RouterErrSessionUnavailable},

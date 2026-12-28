@@ -92,7 +92,7 @@ type RemoteELSContext struct {
 // StreamingTunnelSender coordinates route resolution, reply reservations, and
 // failure exclusions for a destination's outbound tunnel sends.
 //
-// Lock order: lifecycleMu -> replyPolicyMu -> remoteMu -> seedMu.
+// Lock order: lifecycleMu -> replyPolicyMu -> evictionMu -> remoteMu -> seedMu.
 type StreamingTunnelSender struct {
 	execution             *dataplane.RouterPreparedRouteSender
 	database              *controlplanenetdb.Database
@@ -162,6 +162,7 @@ type StreamingTunnelSender struct {
 	preparing          sync.WaitGroup
 	lifecycleMu        sync.RWMutex
 	releaseOnce        sync.Once
+	evictionMu         sync.Mutex
 	remoteMu           sync.RWMutex
 	replyPolicyMu      sync.RWMutex
 	seedMu             sync.Mutex
@@ -1517,6 +1518,7 @@ func (s *StreamingTunnelSender) EvictGateway(gateway foundation.Hash) {
 	if s.released {
 		return
 	}
+	s.evictionMu.Lock()
 	s.remoteMu.Lock()
 	drain := s.drainingGateways[gateway]
 	if drain == nil {
@@ -1533,6 +1535,8 @@ func (s *StreamingTunnelSender) EvictGateway(gateway foundation.Hash) {
 		}
 	}
 	s.remoteMu.Unlock()
+
+	s.evictionMu.Unlock()
 
 	if s.execution != nil {
 		s.execution.EvictGateway(gateway)
