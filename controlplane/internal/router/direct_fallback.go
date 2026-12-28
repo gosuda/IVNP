@@ -188,6 +188,11 @@ func (s *StreamingTunnelSender) recordDirectFailureLocked(remote foundation.Hash
 func (s *StreamingTunnelSender) clearPathEvidence(remote, gateway foundation.Hash, tunnelID uint32, direct bool) {
 	s.remoteMu.Lock()
 	defer s.remoteMu.Unlock()
+	s.clearPathEvidenceLocked(remote, gateway, tunnelID, direct)
+}
+
+// +checklocks:s.remoteMu
+func (s *StreamingTunnelSender) clearPathEvidenceLocked(remote, gateway foundation.Hash, tunnelID uint32, direct bool) {
 	if direct {
 		delete(s.directFailed, remote)
 	}
@@ -198,6 +203,18 @@ func (s *StreamingTunnelSender) clearPathEvidence(remote, gateway foundation.Has
 			delete(s.failedRoutes, path)
 		}
 	}
+}
+
+// +checklocksexclude:s.remoteMu
+func (s *StreamingTunnelSender) clearPromotedPathEvidence(remote, gateway foundation.Hash, tunnelID uint32, receipt dataplane.RouterPreparedRouteReceipt) error {
+	s.remoteMu.Lock()
+	defer s.remoteMu.Unlock()
+	current, ok := s.execution.RouteReceipt(remote)
+	if !ok || !current.Confirmed() || !current.Direct || receipt.Installation() == 0 || current.Installation() != receipt.Installation() {
+		return dataplane.RouterErrPreparedRouteMissing
+	}
+	s.clearPathEvidenceLocked(remote, gateway, tunnelID, true)
+	return nil
 }
 
 type resolvedLeaseSet2Snapshot struct {
@@ -402,10 +419,14 @@ func (s *StreamingTunnelSender) installRouteWithReceiptAtSnapshotBoundary(ctx co
 	return receipt, err
 }
 
-func (s *StreamingTunnelSender) installConfirmedRouteAtSnapshotBoundary(ctx context.Context, route dataplane.RouterPreparedRoute, snap resolvedLeaseSet2Snapshot) error {
-	return s.installAtSnapshotBoundary(ctx, snap, route.Gateway, func() error {
-		return s.execution.InstallConfirmedRoute(route)
+func (s *StreamingTunnelSender) installConfirmedRouteAtSnapshotBoundary(ctx context.Context, route dataplane.RouterPreparedRoute, snap resolvedLeaseSet2Snapshot) (dataplane.RouterPreparedRouteReceipt, error) {
+	var receipt dataplane.RouterPreparedRouteReceipt
+	err := s.installAtSnapshotBoundary(ctx, snap, route.Gateway, func() error {
+		var installErr error
+		receipt, installErr = s.execution.InstallConfirmedRouteWithReceipt(route)
+		return installErr
 	})
+	return receipt, err
 }
 
 func (s *StreamingTunnelSender) buildRouteFromSnapshot(
@@ -959,12 +980,14 @@ func (s *StreamingTunnelSender) promoteDirectRouteOnce(ctx context.Context, remo
 		clear(route.UnboundKeyData[:])
 		return false, dataplane.RouterErrSessionUnavailable
 	}
-	installErr := s.installConfirmedRouteAtSnapshotBoundary(ctx, route, snap)
+	receipt, installErr := s.installConfirmedRouteAtSnapshotBoundary(ctx, route, snap)
 	clear(route.UnboundKeyData[:])
 	if installErr != nil {
 		return errors.Is(installErr, dataplane.RouterErrRouteGeneration), installErr
 	}
-	s.clearPathEvidence(remote, matchedLease.Gateway, matchedLease.TunnelID, true)
+	if err := s.clearPromotedPathEvidence(remote, matchedLease.Gateway, matchedLease.TunnelID, receipt); err != nil {
+		return false, err
+	}
 	s.notifyPreparedRoute(remote)
 	return false, nil
 }
