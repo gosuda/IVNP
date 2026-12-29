@@ -247,20 +247,22 @@ type tagSetSlot struct {
 type sessionDH struct {
 	forward dhRatchet
 	reverse dhRatchet
+	syncGen uint64
 }
 
 type session struct {
-	outbound   *tagSet
-	inbound    *tagSet
-	dh         *sessionDH
-	expires    uint64
-	created    uint64
-	seq        uint64
-	dhSyncGen  uint64
-	initiator  bool
-	confirmed  bool
-	terminated bool
-	peer       foundation.Hash
+	outbound         *tagSet
+	inbound          *tagSet
+	dh               *sessionDH
+	expires          uint64
+	created          uint64
+	seq              uint64
+	refreshAfter     uint64
+	refreshAttempted bool
+	initiator        bool
+	confirmed        bool
+	terminated       bool
+	peer             foundation.Hash
 }
 
 func (s *session) ensureDH() *sessionDH {
@@ -322,6 +324,22 @@ type pendingInitiator struct {
 	peer      foundation.Hash
 	seq       uint64
 	expires   uint64
+	recovery  bool
+}
+
+// existingDelivery captures the recovery cutoff when the packet arrives,
+// before authentication releases the lock and another write can start.
+type existingDelivery struct {
+	setID, gen   uint32
+	setWireID, n uint16
+	refreshAfter uint64
+}
+
+func (d existingDelivery) completeRefresh(s *session) {
+	if d.refreshAfter != 0 && d.refreshAfter == s.refreshAfter {
+		s.refreshAfter = 0
+		s.refreshAttempted = false
+	}
 }
 
 type existingEncryptPlan struct {
@@ -681,6 +699,39 @@ func (m *RatchetManager) clearAllInboundLocked() {
 	m.freeTagSets = nil
 }
 
+// Keep up to half the pending slots (rounded up) for delayed replies to
+// this peer. At capacity only this peer's own recovery can be replaced.
+//
+// +checklocks:m.mu
+func (m *RatchetManager) recoveryReplacementLocked(next pendingInitiator) (oldest [ratchetTagLen]byte, replace bool) {
+	if !next.recovery {
+		return oldest, false
+	}
+	var count int
+	var oldestSeq uint64
+	for tag, p := range m.pending {
+		if !p.recovery || p.peer != next.peer {
+			continue
+		}
+		if count == 0 || p.seq < oldestSeq {
+			oldest, oldestSeq = tag, p.seq
+		}
+		count++
+	}
+	capacity := m.config.MaxSessions
+	limit := capacity - capacity/2
+	return oldest, count >= limit || (count > 0 && len(m.pending) >= capacity)
+}
+
+// +checklocks:m.mu
+func (m *RatchetManager) existingDeliveryLocked(set *tagSet, setID, gen uint32, n uint16) existingDelivery {
+	d := existingDelivery{setID: setID, gen: gen, setWireID: set.id, n: n}
+	if s := set.owner; s != nil && s.refreshAttempted {
+		d.refreshAfter = s.refreshAfter
+	}
+	return d
+}
+
 // +checklocks:m.mu
 func (m *RatchetManager) addPendingTagLocked(tag [ratchetTagLen]byte, pending pendingInitiator) {
 	m.pending[tag] = pending
@@ -825,8 +876,8 @@ func (m *RatchetManager) Stats() RatchetStats {
 	}
 }
 
-// Encrypt starts a bound New Session when no established session exists for
-// peer, otherwise emits an Existing Session. remotePublic is the selected LS2
+// Encrypt starts a bound New Session when peer has no usable outbound session
+// or needs a refresh. Otherwise it emits an Existing Session. remotePublic is the selected LS2
 // encryption key and cryptoType must be 4, 6, or 7.
 func (m *RatchetManager) Encrypt(dst []byte, peer foundation.Hash, remotePublic []byte, cryptoType uint16, payload []byte, now uint64) ([]byte, error) {
 	packet, _, err := m.encrypt(dst, nil, peer, remotePublic, cryptoType, nil, payload, now)
@@ -968,6 +1019,15 @@ func (m *RatchetManager) TryEncryptExistingDisjointNoNextKey(dst, plain []byte, 
 	return m.tryEncryptExisting(dst, plain, peer, payload, now, tryEncryptDisjointNoNextKey)
 }
 
+// +checklocks:m.mu
+func (m *RatchetManager) outboundSessionLocked(peer foundation.Hash) *session {
+	s := m.sessions[peer]
+	if s == nil || s.terminated || s.refreshAfter != 0 {
+		return nil
+	}
+	return s
+}
+
 func (m *RatchetManager) tryEncryptExisting(dst, plain []byte, peer foundation.Hash, payload []byte, now uint64, mode tryEncryptMode) ([]byte, uint64, error) {
 	if m == nil {
 		return nil, 0, ErrRatchetClosed
@@ -979,8 +1039,8 @@ func (m *RatchetManager) tryEncryptExisting(dst, plain []byte, peer foundation.H
 		m.mu.Unlock()
 		return nil, 0, err
 	}
-	established := m.sessions[peer]
-	if established == nil || established.terminated || established.expires < now {
+	established := m.outboundSessionLocked(peer)
+	if established == nil || established.expires < now {
 		m.mu.Unlock()
 		return nil, 0, ErrRatchetNoSession
 	}
@@ -999,7 +1059,7 @@ func (m *RatchetManager) tryEncryptExisting(dst, plain []byte, peer foundation.H
 	if err == nil {
 		var dhSyncGen uint64
 		if omitNextKey && (established.forwardDHSending() || established.reverseDHSending()) {
-			dhSyncGen = established.dhSyncGen
+			dhSyncGen = established.dh.syncGen
 		}
 		m.flightState.Add(1)
 		m.mu.Unlock()
@@ -1033,16 +1093,13 @@ func (m *RatchetManager) encrypt(dst, scratch []byte, peer foundation.Hash, remo
 	if m == nil {
 		return nil, false, ErrRatchetClosed
 	}
-	var (
-		priv           [32]byte
-		replayLifetime uint64
-	)
+	var priv [32]byte
 	m.mu.Lock()
 	if err := m.checkLocked(now); err != nil {
 		m.mu.Unlock()
 		return nil, false, err
 	}
-	if established := m.sessions[peer]; established != nil && !established.terminated && established.expires >= now {
+	if established := m.outboundSessionLocked(peer); established != nil && established.expires >= now {
 		options := RatchetOptions{}
 		if established.outbound != nil && !established.forwardDHSending() {
 			threshold, thrErr := m.outboundDHThresholdLocked(established.outbound)
@@ -1073,23 +1130,30 @@ func (m *RatchetManager) encrypt(dst, scratch []byte, peer foundation.Hash, remo
 		m.mu.Unlock()
 		return nil, false, ErrRatchet
 	}
+	s := m.sessions[peer]
+	pending := pendingInitiator{
+		peer:     peer,
+		expires:  now + m.config.ReplayLifetime,
+		recovery: s != nil && s.refreshAfter != 0,
+	}
 	if len(m.pending) >= m.config.MaxSessions {
-		m.mu.Unlock()
-		return nil, false, ErrRatchet
+		if _, replace := m.recoveryReplacementLocked(pending); !replace {
+			m.mu.Unlock()
+			return nil, false, ErrRatchet
+		}
 	}
 	m.sessionSeq++
-	seq := m.sessionSeq
+	pending.seq = m.sessionSeq
 	priv = m.private
-	replayLifetime = m.config.ReplayLifetime
 	m.flightState.Add(1)
 	m.mu.Unlock()
 
-	packet, err := m.finishEncryptNew(dst, scratch, peer, &priv, remotePublic, cryptoType, newSessionPrefix, payload, seq, replayLifetime, now)
+	packet, err := m.finishEncryptNew(dst, scratch, pending, &priv, remotePublic, cryptoType, newSessionPrefix, payload, now)
 	clear(priv[:])
 	return packet, err == nil, err
 }
 
-func (m *RatchetManager) finishEncryptNew(dst, scratch []byte, peer foundation.Hash, priv *[32]byte, remotePublic []byte, cryptoType uint16, newSessionPrefix, payload []byte, seq, replayLifetime, now uint64) ([]byte, error) {
+func (m *RatchetManager) finishEncryptNew(dst, scratch []byte, pending pendingInitiator, priv *[32]byte, remotePublic []byte, cryptoType uint16, newSessionPrefix, payload []byte, now uint64) ([]byte, error) {
 	initiator, err := NewInitiator(priv[:], remotePublic, cryptoType, true)
 	clear(priv[:])
 	if err != nil {
@@ -1131,11 +1195,6 @@ func (m *RatchetManager) finishEncryptNew(dst, scratch []byte, peer foundation.H
 		clear(dst[:n])
 		return nil, ErrRatchetClosed
 	}
-	if len(m.pending) >= m.config.MaxSessions {
-		initiator.ReleaseSensitive()
-		clear(dst[:n])
-		return nil, ErrRatchet
-	}
 	if _, exists := m.pending[tag]; exists {
 		initiator.ReleaseSensitive()
 		clear(dst[:n])
@@ -1146,7 +1205,22 @@ func (m *RatchetManager) finishEncryptNew(dst, scratch []byte, peer foundation.H
 		clear(dst[:n])
 		return nil, ErrRatchet
 	}
-	m.addPendingTagLocked(tag, pendingInitiator{handshake: initiator, peer: peer, seq: seq, expires: now + replayLifetime})
+	// Recheck after unlocked preparation. Do not displace a usable reply
+	// until the new packet and its tag are both ready.
+	if oldest, replace := m.recoveryReplacementLocked(pending); replace {
+		m.pending[oldest].handshake.ReleaseSensitive()
+		m.removePendingTagLocked(oldest)
+	} else if len(m.pending) >= m.config.MaxSessions {
+		initiator.ReleaseSensitive()
+		clear(dst[:n])
+		return nil, ErrRatchet
+	}
+	pending.handshake = initiator
+	m.addPendingTagLocked(tag, pending)
+	// A retained-session response can outlive the pending reply tag.
+	if s := m.sessions[pending.peer]; s != nil && s.refreshAfter != 0 && pending.seq > s.refreshAfter {
+		s.refreshAttempted = true
+	}
 	if m.metrics != nil {
 		m.metrics.IncGarlicECIESNewSessionSent()
 		m.metrics.IncGarlicECIESNewSessionSentByType(cryptoType)
@@ -1228,8 +1302,8 @@ func (m *RatchetManager) EncryptExistingWithScratch(dst, plain []byte, peer foun
 		m.mu.Unlock()
 		return nil, err
 	}
-	s := m.sessions[peer]
-	if s == nil || s.terminated {
+	s := m.outboundSessionLocked(peer)
+	if s == nil {
 		m.mu.Unlock()
 		return nil, ErrRatchetNoSession
 	}
@@ -1289,7 +1363,7 @@ func (m *RatchetManager) prepareExistingEncryptLocked(dstLen int, s *session, pa
 			return existingEncryptPlan{}, err
 		}
 		m.dhSyncSeq++
-		s.dhSyncGen = m.dhSyncSeq
+		s.dh.syncGen = m.dhSyncSeq
 	}
 	entry, err := s.outbound.deriveEntry()
 	if err != nil {
@@ -1406,10 +1480,7 @@ func (m *RatchetManager) TryReceiveTagged(dst, packet []byte, now uint64) (Ratch
 	var (
 		dispatch        receiveDispatch
 		existingKey     [32]byte
-		existingSetID   uint32
-		existingGen     uint32
-		existingSetWire uint16
-		existingN       uint16
+		delivery        existingDelivery
 		pending         pendingInitiator
 		sessionLifetime uint64
 		initialWindow   int
@@ -1451,10 +1522,7 @@ func (m *RatchetManager) TryReceiveTagged(dst, packet []byte, now uint64) (Ratch
 		}
 		m.flightState.Add(1)
 		dispatch = receiveDispatchExisting
-		existingSetID = setID
-		existingGen = gen
-		existingSetWire = set.id
-		existingN = n
+		delivery = m.existingDeliveryLocked(set, setID, gen, n)
 		m.mu.Unlock()
 	} else if p, ok := m.pending[tag]; ok {
 		m.removePendingTagLocked(tag)
@@ -1471,7 +1539,7 @@ func (m *RatchetManager) TryReceiveTagged(dst, packet []byte, now uint64) (Ratch
 
 	switch dispatch {
 	case receiveDispatchExisting:
-		res, err := m.finishReceiveExisting(dst, packet, &existingKey, existingSetID, existingGen, existingSetWire, existingN, nil, nil, now)
+		res, err := m.finishReceiveExisting(dst, packet, &existingKey, delivery, nil, nil, now)
 		return res, true, err
 	case receiveDispatchReply:
 		res, err := m.finishReceiveReply(dst, packet, pending, sessionLifetime, initialWindow, now)
@@ -1521,10 +1589,7 @@ func (m *RatchetManager) receive(dst, replyDst, packet []byte, acksBuf, ackReqBu
 	var (
 		dispatch        receiveDispatch
 		existingKey     [32]byte
-		existingSetID   uint32
-		existingGen     uint32
-		existingSetWire uint16
-		existingN       uint16
+		delivery        existingDelivery
 		pending         pendingInitiator
 		priv            [32]byte
 		staticPub       [32]byte
@@ -1574,10 +1639,7 @@ func (m *RatchetManager) receive(dst, replyDst, packet []byte, acksBuf, ackReqBu
 		}
 		m.flightState.Add(1)
 		dispatch = receiveDispatchExisting
-		existingSetID = setID
-		existingGen = gen
-		existingSetWire = set.id
-		existingN = n
+		delivery = m.existingDeliveryLocked(set, setID, gen, n)
 		m.mu.Unlock()
 	} else if p, ok := m.pending[tag]; ok {
 		m.removePendingTagLocked(tag)
@@ -1606,7 +1668,7 @@ func (m *RatchetManager) receive(dst, replyDst, packet []byte, acksBuf, ackReqBu
 
 	switch dispatch {
 	case receiveDispatchExisting:
-		return m.finishReceiveExisting(dst, packet, &existingKey, existingSetID, existingGen, existingSetWire, existingN, acksBuf, ackReqBuf, now)
+		return m.finishReceiveExisting(dst, packet, &existingKey, delivery, acksBuf, ackReqBuf, now)
 	case receiveDispatchReply:
 		return m.finishReceiveReply(dst, packet, pending, sessionLifetime, initialWindow, now)
 	case receiveDispatchNew:
@@ -1651,6 +1713,12 @@ func (m *RatchetManager) finishReceiveReply(dst, packet []byte, pending pendingI
 			}
 			return RatchetResult{Payload: payload, Peer: pending.peer, NewSession: true, TagMatched: true}, nil
 		}
+	}
+	// A reply to a handshake started before the latest refresh can still
+	// install in sequence order, but cannot satisfy that refresh.
+	if old := m.sessions[pending.peer]; old != nil && pending.seq <= old.refreshAfter {
+		s.refreshAfter = old.refreshAfter
+		s.refreshAttempted = old.refreshAttempted
 	}
 	s.seq = pending.seq
 	if err = m.installSessionLocked(s, now); err != nil {
@@ -1863,7 +1931,8 @@ func parseAndReplyNewSession(priv, staticPub *[32]byte, cryptoTypes []uint16, ds
 	}, nil
 }
 
-func (m *RatchetManager) finishReceiveExisting(dst, packet []byte, key *[32]byte, setID, gen uint32, setWireID, n uint16, acksBuf, ackReqBuf []ACK, now uint64) (RatchetResult, error) {
+func (m *RatchetManager) finishReceiveExisting(dst, packet []byte, key *[32]byte, delivery existingDelivery, acksBuf, ackReqBuf []ACK, now uint64) (RatchetResult, error) {
+	setID, gen, setWireID, n := delivery.setID, delivery.gen, delivery.setWireID, delivery.n
 	var nonce [cryptography.ChaChaNonceSize]byte
 	binary.LittleEndian.PutUint64(nonce[4:], uint64(n))
 	plain, err := cryptography.OpenChaCha20Poly1305To(dst, key[:], nonce[:], packet[ratchetTagLen:], packet[:ratchetTagLen])
@@ -1932,6 +2001,7 @@ func (m *RatchetManager) finishReceiveExisting(dst, packet []byte, key *[32]byte
 			if set.owner != nil {
 				set.owner.expires = max(set.owner.expires, set.expires)
 				set.owner.confirmed = true
+				delivery.completeRefresh(set.owner)
 				if set == set.owner.inbound && set.owner.dh != nil {
 					set.owner.dh.reverse.send = false
 				}
@@ -1987,7 +2057,7 @@ func (m *RatchetManager) finishReceiveExisting(dst, packet []byte, key *[32]byte
 			return RatchetResult{TagMatched: true}, err
 		}
 	}
-	if err := m.finalizeNextKeyReceive(setID, gen, now, supersededSkipExpires, &out); err != nil {
+	if err := m.finalizeNextKeyReceive(delivery, now, supersededSkipExpires, &out); err != nil {
 		clear(plain)
 		return RatchetResult{TagMatched: true}, err
 	}
@@ -2024,13 +2094,13 @@ func (m *RatchetManager) beginNextKeyReceive(setID, gen uint32, n uint16, now ui
 	return true, nil
 }
 
-func (m *RatchetManager) finalizeNextKeyReceive(setID, gen uint32, now uint64, skipExpires bool, out *RatchetResult) error {
+func (m *RatchetManager) finalizeNextKeyReceive(delivery existingDelivery, now uint64, skipExpires bool, out *RatchetResult) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.closed {
 		return ErrRatchetClosed
 	}
-	set := m.tagSetByHandleLocked(setID, gen)
+	set := m.tagSetByHandleLocked(delivery.setID, delivery.gen)
 	var s *session
 	if set != nil {
 		s = set.owner
@@ -2043,6 +2113,9 @@ func (m *RatchetManager) finalizeNextKeyReceive(setID, gen uint32, now uint64, s
 	}
 	out.Peer = s.peer
 	s.confirmed = true
+	if set != nil && set.owner == s {
+		delivery.completeRefresh(s)
+	}
 	if out.Terminated {
 		s.terminated = true
 		m.hasTerminated = true
@@ -2311,7 +2384,7 @@ func (m *RatchetManager) commitForwardDHSnapshot(
 	dh.remoteKey, dh.remoteKeyID, dh.received = snap.remote, int(key.id), key
 	dh.pending, dh.send = snap.reply, true
 	m.dhSyncSeq++
-	s.dhSyncGen = m.dhSyncSeq
+	s.dh.syncGen = m.dhSyncSeq
 	return s.reverseDHSending(), false, s.peer, nil
 }
 
@@ -2884,6 +2957,22 @@ func (m *RatchetManager) discardSessionLocked(peer foundation.Hash, s *session) 
 	m.removeSessionTagsLocked(s)
 	delete(m.sessions, peer)
 	m.releaseSessionLocked(s)
+}
+
+// RefreshOutbound keeps receive tags live but blocks existing-session sends
+// until an existing delivery follows a recovery write or a fresh
+// session takes over.
+// The sequence cutoff includes handshakes still being prepared.
+func (m *RatchetManager) RefreshOutbound(peer foundation.Hash) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if s := m.sessions[peer]; s != nil && !s.terminated {
+		s.refreshAfter = m.sessionSeq
+		s.refreshAttempted = false
+	}
 }
 
 // RetirePeer removes an established session and its inbound tags. A subsequent

@@ -190,7 +190,7 @@ func TestHealthProbeCorrelatesStatusAndExpiresFailures(t *testing.T) {
 	}
 }
 
-func TestHealthExpiryPreservesCircuitWithBidirectionalTraffic(t *testing.T) {
+func TestHealthExpiryIgnoresUnrelatedBidirectionalTraffic(t *testing.T) {
 	now := uint64(1_000)
 	sender := new(buildCaptureSender)
 	runtime := dataplane.TunnelNewRuntime(dataplane.TunnelRuntimeConfig{Sender: sender, Now: func() uint64 { return now }})
@@ -212,6 +212,9 @@ func TestHealthExpiryPreservesCircuitWithBidirectionalTraffic(t *testing.T) {
 	if err := pool.Add(Entry{Circuit: buildCircuitToken(t, runtime, 1), ID: 1, Owner: owner, Direction: Outbound, Expires: now + 1_000}, now); err != nil {
 		t.Fatal(err)
 	}
+	if err := pool.Add(Entry{Circuit: buildCircuitToken(t, runtime, 3), ID: 3, Owner: owner, Direction: Inbound, Expires: now + 1_000, Gateway: foundation.Hash{8}, GatewayTunnelID: 700}, now); err != nil {
+		t.Fatal(err)
+	}
 	builder, err := NewBuildManager(BuildManagerConfig{
 		Runtime: runtime, Pool: pool, Sender: sender, ReplyKeys: newBuildReplyRegistry(), Now: func() uint64 { return now }, Random: new(buildCounterReader),
 		Schedule: func(time.Duration, func()) func() { return func() {} },
@@ -225,9 +228,10 @@ func TestHealthExpiryPreservesCircuitWithBidirectionalTraffic(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	profiles := NewPeerProfiles(PeerProfilesConfig{Window: 4})
 	health, err := NewHealth(HealthConfig{
-		Runtime: runtime, Pool: pool, Maintainer: rotator, Profiles: NewPeerProfiles(PeerProfilesConfig{Window: 4}),
-		Now: func() uint64 { return now }, Timeout: 10, MaxPending: 2,
+		Runtime: runtime, Pool: pool, Maintainer: rotator, Profiles: profiles,
+		Now: func() uint64 { return now }, Timeout: 10, MaxPending: 2, FailureThreshold: 1,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -264,17 +268,124 @@ func TestHealthExpiryPreservesCircuitWithBidirectionalTraffic(t *testing.T) {
 	}
 
 	now += 10
-	if expired, expireErr := health.Expire(context.Background()); expired != 1 || expireErr != nil {
+	if expired, expireErr := health.Expire(context.Background()); expired != 1 || !errors.Is(expireErr, errRotationSource) {
 		t.Fatalf("Expire() = %d, %v", expired, expireErr)
 	}
-	if _, ok := pool.Get(1, now); !ok {
-		t.Fatal("health timeout removed a circuit carrying bidirectional traffic")
+	if source.calls != 1 {
+		t.Fatalf("replacement builds = %d, want 1", source.calls)
 	}
-	if _, ok := runtime.CircuitOwner(1); !ok {
-		t.Fatal("health timeout removed the active runtime circuit")
+	if profile, ok := profiles.Snapshot(foundation.Hash{7}); !ok || profile.Failures != 1 {
+		t.Fatalf("failure profile = %#v, %t", profile, ok)
+	}
+}
+
+func TestHealthExpiryPreservesCircuitWithCorrelatedDelivery(t *testing.T) {
+	now := uint64(1_000)
+	sender := new(buildCaptureSender)
+	runtime := dataplane.TunnelNewRuntime(dataplane.TunnelRuntimeConfig{Sender: sender, Now: func() uint64 { return now }})
+	owner := foundation.Hash{1}
+	pool := NewOwnedPool(owner, 4)
+	if _, err := runtime.RegisterOutbound(dataplane.TunnelOutboundCircuit{ID: 1, Owner: owner, FirstHop: foundation.Hash{9}, NextTunnelID: 3, ExpiresAt: now + 1_000}); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.Add(Entry{Circuit: buildCircuitToken(t, runtime, 1), ID: 1, Owner: owner, Direction: Outbound, Expires: now + 1_000}, now); err != nil {
+		t.Fatal(err)
+	}
+	registerInbound := func(id uint32) {
+		t.Helper()
+		if _, err := runtime.RegisterInbound(dataplane.TunnelInboundCircuit{
+			ID: id, Owner: owner, Endpoint: dataplane.TunnelNewEndpoint(8, 4096), ExpiresAt: now + 1_000,
+			Local: func(foundation.I2NPMessage) error { return nil },
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	registerInbound(3)
+	inboundEntry := Entry{Circuit: buildCircuitToken(t, runtime, 3), ID: 3, Owner: owner, Direction: Inbound, Expires: now + 1_000, Gateway: foundation.Hash{8}, GatewayTunnelID: 700}
+	if err := pool.Add(inboundEntry, now); err != nil {
+		t.Fatal(err)
+	}
+	builder, err := NewBuildManager(BuildManagerConfig{
+		Runtime: runtime, Pool: pool, Sender: sender, ReplyKeys: newBuildReplyRegistry(), Now: func() uint64 { return now }, Random: new(buildCounterReader),
+		Schedule: func(time.Duration, func()) func() { return func() {} },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(builder.ReleaseSensitive)
+	source := &rotationSource{err: errRotationSource}
+	rotator, err := NewRotator(RotatorConfig{Pool: pool, Runtime: runtime, Builder: builder, Source: source, Now: func() uint64 { return now }, Target: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	profiles := NewPeerProfiles(PeerProfilesConfig{Window: 4})
+	health, err := NewHealth(HealthConfig{
+		Runtime: runtime, Pool: pool, Maintainer: rotator, Profiles: profiles,
+		Now: func() uint64 { return now }, Timeout: 10, MaxPending: 2, FailureThreshold: 1, ProbeBeforeActivity: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = health.Close() })
+
+	peer := foundation.Hash{7}
+	pair := CircuitPair{OutboundID: 1, InboundID: 700, InboundLocalID: 3, ReplyRouter: foundation.Hash{8}}
+	probeID, err := health.Probe(t.Context(), pair, peer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sent := sender.take(); len(sent) != 1 {
+		t.Fatalf("health probe messages = %d, want 1", len(sent))
+	}
+	if !health.HandleDeliveryStatus(foundation.I2NPDeliveryStatusMessage{MessageID: probeID, Timestamp: now}) {
+		t.Fatal("matching response was ignored")
+	}
+	now += 10
+	if expired, expireErr := health.Expire(context.Background()); expired != 0 || expireErr != nil {
+		t.Fatalf("Expire() = %d, %v", expired, expireErr)
 	}
 	if source.calls != 0 {
 		t.Fatalf("replacement builds = %d, want 0", source.calls)
+	}
+	if _, ok := pool.Get(1, now); !ok {
+		t.Fatal("correlated delivery did not preserve the outbound circuit")
+	}
+	if _, ok := pool.Get(3, now); !ok {
+		t.Fatal("correlated delivery did not preserve the inbound circuit")
+	}
+	if profile, ok := profiles.Snapshot(peer); !ok || profile.Successes != 1 || profile.Failures != 0 {
+		t.Fatalf("profile = %#v, %t", profile, ok)
+	}
+
+	if _, err = health.Probe(context.Background(), pair, peer); err != nil {
+		t.Fatal(err)
+	}
+	if sent := sender.take(); len(sent) != 1 {
+		t.Fatalf("health probe messages = %d, want 1", len(sent))
+	}
+	if health.HandleDeliveryStatus(foundation.I2NPDeliveryStatusMessage{MessageID: probeID, Timestamp: now - 10}) {
+		t.Fatal("repeated response was accepted")
+	}
+	if health.Pending() != 1 {
+		t.Fatalf("pending = %d, want 1", health.Pending())
+	}
+	registerInbound(4)
+	replacement := Entry{Circuit: buildCircuitToken(t, runtime, 4), ID: 3, Owner: owner, Direction: Inbound, Expires: now + 1_000, ProbeSuccesses: 7, Gateway: foundation.Hash{8}, GatewayTunnelID: 700}
+	if !pool.Remove(inboundEntry) {
+		t.Fatal("failed to detach replaced inbound entry")
+	}
+	if err := pool.Add(replacement, now); err != nil {
+		t.Fatal(err)
+	}
+	now += 10
+	if expired, expireErr := health.Expire(context.Background()); expired != 1 || !errors.Is(expireErr, errRotationSource) {
+		t.Fatalf("Expire() = %d, %v", expired, expireErr)
+	}
+	if source.calls != 1 {
+		t.Fatalf("replacement builds = %d, want 1", source.calls)
+	}
+	if entry, ok := pool.Get(3, now); !ok || entry.Circuit != replacement.Circuit {
+		t.Fatal("stale probe failure removed the renewed inbound entry")
 	}
 }
 
@@ -299,7 +410,7 @@ func TestHealthFailureIgnoresReplacedInboundCircuit(t *testing.T) {
 		}
 	}
 	registerInbound(3)
-	original := Entry{Circuit: buildCircuitToken(t, runtime, 3), ID: 3, Direction: Inbound, Expires: now + 1_000}
+	original := Entry{Circuit: buildCircuitToken(t, runtime, 3), ID: 3, Direction: Inbound, Expires: now + 1_000, Gateway: foundation.Hash{8}, GatewayTunnelID: 700}
 	if err := pool.Add(original, now); err != nil {
 		t.Fatal(err)
 	}
@@ -336,7 +447,7 @@ func TestHealthFailureIgnoresReplacedInboundCircuit(t *testing.T) {
 	// Renewal replaced the inbound entry under the same local ID while the
 	// probe was in flight; the stale failure must not retire the replacement.
 	registerInbound(4)
-	replacement := Entry{Circuit: buildCircuitToken(t, runtime, 4), ID: 3, Direction: Inbound, Expires: now + 1_000}
+	replacement := Entry{Circuit: buildCircuitToken(t, runtime, 4), ID: 3, Direction: Inbound, Expires: now + 1_000, Gateway: foundation.Hash{8}, GatewayTunnelID: 700}
 	if !pool.Remove(original) {
 		t.Fatal("failed to detach replaced inbound entry")
 	}
@@ -732,7 +843,7 @@ func TestHealthProbeSendFailurePenalizesOnlyOutboundCircuit(t *testing.T) {
 	if err := pool.Add(Entry{Circuit: buildCircuitToken(t, runtime, 1), ID: 1, Direction: Outbound, Expires: now + 10_000}, now); err != nil {
 		t.Fatal(err)
 	}
-	if err := pool.Add(Entry{Circuit: buildCircuitToken(t, runtime, 3), ID: 3, Direction: Inbound, Expires: now + 10_000}, now); err != nil {
+	if err := pool.Add(Entry{Circuit: buildCircuitToken(t, runtime, 3), ID: 3, Direction: Inbound, Expires: now + 10_000, Gateway: foundation.Hash{8}, GatewayTunnelID: 700}, now); err != nil {
 		t.Fatal(err)
 	}
 	builder, err := NewBuildManager(BuildManagerConfig{
@@ -789,6 +900,9 @@ func TestHealthPairActiveAllowsUnidirectionalActivity(t *testing.T) {
 	if err := pool.Add(Entry{Circuit: buildCircuitToken(t, runtime, 1), ID: 1, Owner: owner, Direction: Outbound, Expires: now + 10_000}, now); err != nil {
 		t.Fatal(err)
 	}
+	if err := pool.Add(Entry{Circuit: buildCircuitToken(t, runtime, 3), ID: 3, Owner: owner, Direction: Inbound, Expires: now + 10_000, Gateway: foundation.Hash{8}, GatewayTunnelID: 700}, now); err != nil {
+		t.Fatal(err)
+	}
 	builder, err := NewBuildManager(BuildManagerConfig{
 		Runtime: runtime, Pool: pool, Sender: sender, ReplyKeys: newBuildReplyRegistry(), Now: func() uint64 { return now }, Random: new(buildCounterReader),
 		Schedule: func(time.Duration, func()) func() { return func() {} },
@@ -823,5 +937,145 @@ func TestHealthPairActiveAllowsUnidirectionalActivity(t *testing.T) {
 	sender.take()
 	if _, err := health.Probe(t.Context(), pair, foundation.Hash{7}); err != nil {
 		t.Fatalf("Probe after unidirectional outbound activity = %v, want nil", err)
+	}
+}
+
+func TestHealthProbeBeforeActivityRejectsUnavailableReplyCircuit(t *testing.T) {
+	now := uint64(10_000)
+	sender := new(buildCaptureSender)
+	runtime := dataplane.TunnelNewRuntime(dataplane.TunnelRuntimeConfig{Sender: sender, Now: func() uint64 { return now }})
+	owner := foundation.Hash{1}
+	pool := NewOwnedPool(owner, 4)
+	if _, err := runtime.RegisterOutbound(dataplane.TunnelOutboundCircuit{ID: 1, Owner: owner, FirstHop: foundation.Hash{9}, NextTunnelID: 2, ExpiresAt: now + 100_000}); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.Add(Entry{Circuit: buildCircuitToken(t, runtime, 1), ID: 1, Owner: owner, Direction: Outbound, Expires: now + 100_000}, now); err != nil {
+		t.Fatal(err)
+	}
+	builder, err := NewBuildManager(BuildManagerConfig{
+		Runtime: runtime, Pool: pool, Sender: sender, ReplyKeys: newBuildReplyRegistry(), Now: func() uint64 { return now }, Random: new(buildCounterReader),
+		Schedule: func(time.Duration, func()) func() { return func() {} },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(builder.ReleaseSensitive)
+	source := &rotationSource{err: errRotationSource}
+	rotator, err := NewRotator(RotatorConfig{Pool: pool, Runtime: runtime, Builder: builder, Source: source, Now: func() uint64 { return now }, Target: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	profiles := NewPeerProfiles(PeerProfilesConfig{Window: 4})
+	health, err := NewHealth(HealthConfig{
+		Runtime: runtime, Pool: pool, Maintainer: rotator, Profiles: profiles,
+		Now: func() uint64 { return now }, Timeout: 10, MinProbeInterval: 60_000, MaxPending: 4, FailureThreshold: 1, ProbeBeforeActivity: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = health.Close() })
+	peer := foundation.Hash{7}
+	pair := CircuitPair{OutboundID: 1, InboundID: 700, InboundLocalID: 3, ReplyRouter: foundation.Hash{8}}
+	installInbound := func(runtimeExpires, poolExpires uint64) {
+		t.Helper()
+		if info, ok := runtime.InspectCircuit(3); ok && !runtime.RemoveCircuit(info.Token) {
+			t.Fatal("failed to retire previous inbound installation")
+		}
+		if entry, _ := pool.Get(3, now); entry.ID != 0 && !pool.Remove(entry) {
+			t.Fatal("failed to retire previous inbound pool entry")
+		}
+		token, err := runtime.RegisterInbound(dataplane.TunnelInboundCircuit{
+			ID: 3, Owner: owner, Endpoint: dataplane.TunnelNewEndpoint(8, 4096), ExpiresAt: runtimeExpires,
+			Local: func(foundation.I2NPMessage) error { return nil },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := pool.Add(Entry{Circuit: token, ID: 3, Owner: owner, Direction: Inbound, Expires: poolExpires, Gateway: foundation.Hash{8}, GatewayTunnelID: 700}, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reject := func(candidate CircuitPair, why string) {
+		t.Helper()
+		if _, err := health.Probe(t.Context(), candidate, peer); !errors.Is(err, ErrHealthConfig) {
+			t.Fatalf("%s: Probe() err = %v, want %v", why, err, ErrHealthConfig)
+		}
+		if health.Pending() != 0 {
+			t.Fatalf("%s: pending = %d, want 0", why, health.Pending())
+		}
+		if sent := sender.take(); len(sent) != 0 {
+			t.Fatalf("%s: sent %d probes, want 0", why, len(sent))
+		}
+		if _, ok := pool.Get(1, now); !ok {
+			t.Fatalf("%s: live outbound removed", why)
+		}
+	}
+	installInbound(now+100_000, now+100_000)
+	missing := pair
+	missing.InboundLocalID = 99
+	reject(missing, "missing reply circuit")
+	if info, ok := runtime.InspectCircuit(3); !ok || !runtime.RemoveCircuit(info.Token) {
+		t.Fatal("failed to retire inbound installation for replacement")
+	}
+	if _, err := runtime.RegisterInbound(dataplane.TunnelInboundCircuit{
+		ID: 3, Owner: owner, Endpoint: dataplane.TunnelNewEndpoint(8, 4096), ExpiresAt: now + 100_000,
+		Local: func(foundation.I2NPMessage) error { return nil },
+	}); err != nil {
+		t.Fatal(err)
+	}
+	reject(pair, "stale pool token after runtime replacement")
+	installInbound(10_500, now+100_000)
+	now = 10_500
+	reject(pair, "reply circuit at runtime expiry")
+	installInbound(now+100_000, now)
+	reject(pair, "reply circuit at pool expiry")
+	if _, ok := profiles.Snapshot(peer); ok {
+		t.Fatal("rejected probes recorded a peer observation")
+	}
+	installInbound(now+100_000, now+100_000)
+	mismatchGateway := pair
+	mismatchGateway.ReplyRouter = foundation.Hash{9}
+	reject(mismatchGateway, "reply gateway mismatch")
+	mismatchTunnel := pair
+	mismatchTunnel.InboundID = 701
+	reject(mismatchTunnel, "reply tunnel mismatch")
+	probeID, err := health.Probe(t.Context(), pair, peer)
+	if err != nil {
+		t.Fatalf("valid replacement probe = %v, want nil", err)
+	}
+	if sent := sender.take(); len(sent) != 1 {
+		t.Fatalf("valid replacement sent %d probes, want 1", len(sent))
+	}
+	if !health.HandleDeliveryStatus(foundation.I2NPDeliveryStatusMessage{MessageID: probeID, Timestamp: now}) {
+		t.Fatal("matching response to replacement probe rejected")
+	}
+	external := pair
+	external.InboundLocalID = 0
+	health.ResetCooldowns()
+	externalID, err := health.Probe(t.Context(), external, peer)
+	if err != nil {
+		t.Fatalf("external reply probe = %v, want nil", err)
+	}
+	if sent := sender.take(); len(sent) != 1 {
+		t.Fatalf("external reply sent %d probes, want 1", len(sent))
+	}
+	if !health.HandleDeliveryStatus(foundation.I2NPDeliveryStatusMessage{MessageID: externalID, Timestamp: now}) {
+		t.Fatal("matching external response rejected")
+	}
+	now += 11
+	if expired, err := health.Expire(t.Context()); expired != 0 || err != nil {
+		t.Fatalf("Expire() = %d, %v, want 0, nil", expired, err)
+	}
+	if source.calls != 0 {
+		t.Fatalf("replacement builds = %d, want 0", source.calls)
+	}
+	if _, ok := pool.Get(1, now); !ok {
+		t.Fatal("live outbound removed")
+	}
+	if _, ok := pool.Get(3, now); !ok {
+		t.Fatal("valid inbound removed")
+	}
+	if profile, ok := profiles.Snapshot(peer); !ok || profile.Successes != 2 || profile.Failures != 0 {
+		t.Fatalf("profile = %#v, %t, want 2 successes and 0 failures", profile, ok)
 	}
 }

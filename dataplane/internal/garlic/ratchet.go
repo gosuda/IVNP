@@ -582,6 +582,18 @@ func (m *RatchetManager) ReleaseSensitive() {
 	})
 }
 
+// RefreshOutbound requests a new handshake on the shard that owns peer.
+func (m *RatchetManager) RefreshOutbound(peer foundation.Hash) {
+	if m == nil || m.closed.Load() || len(m.shards) == 0 {
+		return
+	}
+	m.routeMu.RLock()
+	defer m.routeMu.RUnlock()
+	if index, ok := m.locatePeerLocked(peer); ok {
+		m.shards[index].RefreshOutbound(peer)
+	}
+}
+
 func (m *RatchetManager) RetirePeer(peer foundation.Hash) {
 	if m == nil {
 		return

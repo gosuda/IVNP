@@ -157,6 +157,30 @@ func (s *PreparedRouteSender) ReleaseSensitive() {
 // per sender.
 func (s *PreparedRouteSender) MaintainScratch() {}
 
+// RetireSilentRoute requests a fresh outbound handshake only if this receipt
+// retired the installation. Silence does not invalidate the peer's replies.
+//
+// +checklocksexclude:s.lifecycleMu
+// +checklocksexclude:s.routesMu
+func (s *PreparedRouteSender) RetireSilentRoute(receipt PreparedRouteReceipt) bool {
+	if !s.RetireUnresponsiveRoute(receipt) {
+		return false
+	}
+	if s.ratchet == nil || receipt.Legacy {
+		return true
+	}
+	// A replacement may have been installed since the detach. Do not change
+	// its peer state, and exclude installation while scheduling the refresh.
+	s.lifecycleMu.RLock()
+	defer s.lifecycleMu.RUnlock()
+	s.routesMu.RLock()
+	defer s.routesMu.RUnlock()
+	if !s.released && s.generation == receipt.Generation && s.routes[receipt.Remote] == nil {
+		s.ratchet.RefreshOutbound(receipt.Remote)
+	}
+	return true
+}
+
 func (s *PreparedRouteSender) RetireRatchetPeer(peer foundation.Hash) {
 	s.lifecycleMu.RLock()
 	defer s.lifecycleMu.RUnlock()

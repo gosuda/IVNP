@@ -188,6 +188,11 @@ func (s *StreamingTunnelSender) recordDirectFailureLocked(remote foundation.Hash
 func (s *StreamingTunnelSender) clearPathEvidence(remote, gateway foundation.Hash, tunnelID uint32, direct bool) {
 	s.remoteMu.Lock()
 	defer s.remoteMu.Unlock()
+	s.clearPathEvidenceLocked(remote, gateway, tunnelID, direct)
+}
+
+// +checklocks:s.remoteMu
+func (s *StreamingTunnelSender) clearPathEvidenceLocked(remote, gateway foundation.Hash, tunnelID uint32, direct bool) {
 	if direct {
 		delete(s.directFailed, remote)
 	}
@@ -200,17 +205,30 @@ func (s *StreamingTunnelSender) clearPathEvidence(remote, gateway foundation.Has
 	}
 }
 
+// +checklocksexclude:s.remoteMu
+func (s *StreamingTunnelSender) clearPromotedPathEvidence(remote, gateway foundation.Hash, tunnelID uint32, receipt dataplane.RouterPreparedRouteReceipt) error {
+	s.remoteMu.Lock()
+	defer s.remoteMu.Unlock()
+	current, ok := s.execution.RouteReceipt(remote)
+	if !ok || !current.Confirmed() || !current.Direct || receipt.Installation() == 0 || current.Installation() != receipt.Installation() {
+		return dataplane.RouterErrPreparedRouteMissing
+	}
+	s.clearPathEvidenceLocked(remote, gateway, tunnelID, true)
+	return nil
+}
+
 type resolvedLeaseSet2Snapshot struct {
-	keyType          foundation.CryptoKeyType
-	keyData          []byte
-	unboundKeyData   [32]byte
-	hasUnboundX25519 bool
-	expires          uint64
-	pathExpires      uint64
-	leases           []foundation.NetworkDatabaseLease
-	localLeaseSet    []byte
-	localLS2         bool
-	generation       uint64
+	keyType            foundation.CryptoKeyType
+	keyData            []byte
+	unboundKeyData     [32]byte
+	hasUnboundX25519   bool
+	expires            uint64
+	pathExpires        uint64
+	leases             []foundation.NetworkDatabaseLease
+	localLeaseSet      []byte
+	localLS2           bool
+	generation         uint64
+	initialEvictionSeq uint64
 }
 
 func (snap *resolvedLeaseSet2Snapshot) releaseSensitive() {
@@ -256,6 +274,7 @@ func collectUsableLeases2Into(dst []foundation.NetworkDatabaseLease, set foundat
 func (s *StreamingTunnelSender) resolveDirectFallbackSnapshot(ctx context.Context, remote foundation.Hash) (resolvedLeaseSet2Snapshot, bool, error) {
 	s.remoteMu.RLock()
 	generation := s.generation
+	initialEvictionSeq := s.evictionSeq
 	policy, encrypted := s.remoteELS[remote]
 	if encrypted {
 		policy.Secret = append([]byte(nil), policy.Secret...)
@@ -308,14 +327,15 @@ func (s *StreamingTunnelSender) resolveDirectFallbackSnapshot(ctx context.Contex
 		expires = min(expires, encryptedExpires)
 	}
 	snap := resolvedLeaseSet2Snapshot{
-		keyType:          key.Type,
-		keyData:          append([]byte(nil), key.Data...),
-		unboundKeyData:   unboundKeyData,
-		hasUnboundX25519: hasUnboundX25519,
-		expires:          expires,
-		pathExpires:      expires,
-		leases:           leases,
-		generation:       generation,
+		keyType:            key.Type,
+		keyData:            append([]byte(nil), key.Data...),
+		unboundKeyData:     unboundKeyData,
+		hasUnboundX25519:   hasUnboundX25519,
+		expires:            expires,
+		pathExpires:        expires,
+		leases:             leases,
+		generation:         generation,
+		initialEvictionSeq: initialEvictionSeq,
 	}
 	if storeType, stored, ok := s.database.StoredLocalLeaseSet(s.owner); ok && storeType == foundation.I2NPStoreLeaseSet2 {
 		localExpires, deadlineErr := localLeaseSetDeadline(storeType, stored, now)
@@ -336,6 +356,77 @@ func (s *StreamingTunnelSender) resolveDirectFallbackSnapshot(ctx context.Contex
 		return resolvedLeaseSet2Snapshot{}, false, dataplane.RouterErrLeaseSetExpired
 	}
 	return snap, true, nil
+}
+
+// +checklocksexclude:s.remoteMu
+func (s *StreamingTunnelSender) installAtSnapshotBoundary(
+	ctx context.Context,
+	snap resolvedLeaseSet2Snapshot,
+	gateway foundation.Hash,
+	install func() error,
+) error {
+	for {
+		s.evictionMu.Lock()
+		s.remoteMu.Lock()
+		stale := s.generation != snap.generation || s.evictionSeq-snap.initialEvictionSeq > gatewayEvictionHistory
+		if !stale {
+			for seq := snap.initialEvictionSeq; seq < s.evictionSeq; seq++ {
+				if s.evictedGateways[seq%gatewayEvictionHistory] == gateway {
+					stale = true
+					break
+				}
+			}
+		}
+		if stale {
+			s.remoteMu.Unlock()
+			s.evictionMu.Unlock()
+			return dataplane.RouterErrRouteGeneration
+		}
+		drain := s.drainingGateways[gateway]
+		if drain == nil {
+			s.remoteMu.Unlock()
+			err := install()
+			s.evictionMu.Unlock()
+			return err
+		}
+		s.remoteMu.Unlock()
+		s.evictionMu.Unlock()
+		select {
+		case <-drain.done:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
+func (s *StreamingTunnelSender) installProbeRouteAtSnapshotBoundary(ctx context.Context, route dataplane.RouterPreparedRoute, snap resolvedLeaseSet2Snapshot) (dataplane.RouterPreparedRouteReceipt, error) {
+	var receipt dataplane.RouterPreparedRouteReceipt
+	err := s.installAtSnapshotBoundary(ctx, snap, route.Gateway, func() error {
+		var installErr error
+		receipt, installErr = s.execution.InstallProbeRoute(route)
+		return installErr
+	})
+	return receipt, err
+}
+
+func (s *StreamingTunnelSender) installRouteWithReceiptAtSnapshotBoundary(ctx context.Context, route dataplane.RouterPreparedRoute, snap resolvedLeaseSet2Snapshot) (dataplane.RouterPreparedRouteReceipt, error) {
+	var receipt dataplane.RouterPreparedRouteReceipt
+	err := s.installAtSnapshotBoundary(ctx, snap, route.Gateway, func() error {
+		var installErr error
+		receipt, installErr = s.execution.InstallRouteWithReceipt(route)
+		return installErr
+	})
+	return receipt, err
+}
+
+func (s *StreamingTunnelSender) installConfirmedRouteAtSnapshotBoundary(ctx context.Context, route dataplane.RouterPreparedRoute, snap resolvedLeaseSet2Snapshot) (dataplane.RouterPreparedRouteReceipt, error) {
+	var receipt dataplane.RouterPreparedRouteReceipt
+	err := s.installAtSnapshotBoundary(ctx, snap, route.Gateway, func() error {
+		var installErr error
+		receipt, installErr = s.execution.InstallConfirmedRouteWithReceipt(route)
+		return installErr
+	})
+	return receipt, err
 }
 
 func (s *StreamingTunnelSender) buildRouteFromSnapshot(
@@ -494,7 +585,7 @@ func (s *StreamingTunnelSender) prepareDirectFallbackOnce(
 	if coolingDown {
 		relayedLease, outbound, circuit, found := s.selectRelayedProbeCandidate(remote, snap.leases, directLease.Gateway, entries, now)
 		if found {
-			feedback, retry, fbErr := s.installRelayedProbe(remote, snap, relayedLease, outbound, circuit)
+			feedback, retry, fbErr := s.installRelayedProbe(ctx, remote, snap, relayedLease, outbound, circuit)
 			if fbErr != nil {
 				return dataplane.StreamingTunnelDirectFallbackPlan{}, retry, fbErr
 			}
@@ -535,7 +626,7 @@ func (s *StreamingTunnelSender) prepareDirectFallbackOnce(
 			}
 			return dataplane.StreamingTunnelDirectFallbackPlan{Primary: feedback}, false, nil
 		}
-		feedback, retry, fbErr := s.installRelayedProbe(remote, snap, relayedLease, relayedOutbound, relayedCircuit)
+		feedback, retry, fbErr := s.installRelayedProbe(ctx, remote, snap, relayedLease, relayedOutbound, relayedCircuit)
 		if fbErr != nil {
 			return dataplane.StreamingTunnelDirectFallbackPlan{}, retry, fbErr
 		}
@@ -546,7 +637,7 @@ func (s *StreamingTunnelSender) prepareDirectFallbackOnce(
 	if err != nil {
 		return dataplane.StreamingTunnelDirectFallbackPlan{}, false, err
 	}
-	primaryReceipt, err := s.execution.InstallProbeRoute(primaryRoute)
+	primaryReceipt, err := s.installProbeRouteAtSnapshotBoundary(ctx, primaryRoute, snap)
 	clear(primaryRoute.UnboundKeyData[:])
 	if err != nil {
 		return dataplane.StreamingTunnelDirectFallbackPlan{}, errors.Is(err, dataplane.RouterErrRouteGeneration), err
@@ -565,7 +656,7 @@ func (s *StreamingTunnelSender) prepareDirectFallbackOnce(
 		return dataplane.StreamingTunnelDirectFallbackPlan{Primary: primaryFeedback}, false, nil
 	}
 
-	fallbackFeedback, retry, fbErr := s.installRelayedProbe(remote, snap, relayedLease, relayedOutbound, relayedCircuit)
+	fallbackFeedback, retry, fbErr := s.installRelayedProbe(ctx, remote, snap, relayedLease, relayedOutbound, relayedCircuit)
 	if fbErr != nil {
 		s.execution.RetireProbeRoute(primaryReceipt)
 		return dataplane.StreamingTunnelDirectFallbackPlan{}, retry, fbErr
@@ -578,6 +669,7 @@ func (s *StreamingTunnelSender) prepareDirectFallbackOnce(
 }
 
 func (s *StreamingTunnelSender) installRelayedProbe(
+	ctx context.Context,
 	remote foundation.Hash,
 	snap resolvedLeaseSet2Snapshot,
 	lease foundation.NetworkDatabaseLease,
@@ -588,7 +680,7 @@ func (s *StreamingTunnelSender) installRelayedProbe(
 	if err != nil {
 		return nil, false, err
 	}
-	receipt, err := s.execution.InstallProbeRoute(route)
+	receipt, err := s.installProbeRouteAtSnapshotBoundary(ctx, route, snap)
 	clear(route.UnboundKeyData[:])
 	if err != nil {
 		return nil, errors.Is(err, dataplane.RouterErrRouteGeneration), err
@@ -609,11 +701,18 @@ func (s *StreamingTunnelSender) installRelayedProbe(
 // +checklocksread:s.lifecycleMu
 // +checklocksexclude:s.remoteMu
 func (s *StreamingTunnelSender) prepareSingleHandshakeLocked(ctx context.Context, remote foundation.Hash) (dataplane.StreamingTunnelHandshakeFeedback, error) {
+	feedback := &streamingHandshakeFeedback{sender: s}
+	s.beginRouteUse(remote, feedback)
+	defer s.endRouteUse(remote)
+	defer s.finishHandshake(remote, feedback)
 	receipt, err := s.prepareCurrentGeneration(ctx, remote)
 	if err != nil {
 		return nil, err
 	}
-	return &streamingHandshakeFeedback{sender: s, receipt: receipt}, nil
+	feedback.mu.Lock()
+	feedback.receipt = receipt
+	feedback.mu.Unlock()
+	return feedback, nil
 }
 
 // installConnectedDirectReplyRoute installs a 0-hop direct reply route when
@@ -680,7 +779,7 @@ func (s *StreamingTunnelSender) tryPrepareConnectedDirectReplyReceipt(ctx contex
 	if err != nil {
 		return dataplane.RouterPreparedRouteReceipt{}, false
 	}
-	receipt, err := s.execution.InstallRouteWithReceipt(route)
+	receipt, err := s.installRouteWithReceiptAtSnapshotBoundary(ctx, route, snap)
 	clear(route.UnboundKeyData[:])
 	if err != nil {
 		return dataplane.RouterPreparedRouteReceipt{}, false
@@ -881,12 +980,14 @@ func (s *StreamingTunnelSender) promoteDirectRouteOnce(ctx context.Context, remo
 		clear(route.UnboundKeyData[:])
 		return false, dataplane.RouterErrSessionUnavailable
 	}
-	installErr := s.execution.InstallConfirmedRoute(route)
+	receipt, installErr := s.installConfirmedRouteAtSnapshotBoundary(ctx, route, snap)
 	clear(route.UnboundKeyData[:])
 	if installErr != nil {
 		return errors.Is(installErr, dataplane.RouterErrRouteGeneration), installErr
 	}
-	s.clearPathEvidence(remote, matchedLease.Gateway, matchedLease.TunnelID, true)
+	if err := s.clearPromotedPathEvidence(remote, matchedLease.Gateway, matchedLease.TunnelID, receipt); err != nil {
+		return false, err
+	}
 	s.notifyPreparedRoute(remote)
 	return false, nil
 }
@@ -930,7 +1031,7 @@ func (s *StreamingTunnelSender) SendRelayed(ctx context.Context, delivery datapl
 		s.lifecycleMu.RUnlock()
 		return s.SendTunnel(ctx, delivery)
 	}
-	fb, _, probeErr := s.installRelayedProbe(delivery.To, snap, relayedLease, relayedOutbound, relayedCircuit)
+	fb, _, probeErr := s.installRelayedProbe(prepCtx, delivery.To, snap, relayedLease, relayedOutbound, relayedCircuit)
 	snap.releaseSensitive()
 	s.lifecycleMu.RUnlock()
 	if probeErr != nil {

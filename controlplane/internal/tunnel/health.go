@@ -40,16 +40,14 @@ type CircuitPair struct {
 }
 
 type pendingProbe struct {
-	circuit          dataplane.TunnelCircuitToken
-	inboundCircuit   dataplane.TunnelCircuitToken
-	outboundActivity uint64
-	inboundActivity  uint64
-	sentAt           uint64
-	deadline         uint64
-	outboundID       uint32
-	inboundLocalID   uint32
-	peers            [2 * foundation.I2NPMaxVariableBuildRecords]foundation.Hash
-	peerCount        uint8
+	circuit        dataplane.TunnelCircuitToken
+	inboundCircuit dataplane.TunnelCircuitToken
+	sentAt         uint64
+	deadline       uint64
+	outboundID     uint32
+	inboundLocalID uint32
+	peers          [2 * foundation.I2NPMaxVariableBuildRecords]foundation.Hash
+	peerCount      uint8
 }
 type healthMaintainer interface {
 	Maintain(context.Context) (int, error)
@@ -202,6 +200,24 @@ func (h *Health) probeActive(ctx context.Context, pair CircuitPair, peer foundat
 	if !exists || info.Owner != h.pool.Owner() {
 		return 0, ErrHealthConfig
 	}
+	var inboundCircuit dataplane.TunnelCircuitToken
+	if pair.InboundLocalID != 0 {
+		inboundInfo, installed := h.runtime.InspectCircuit(pair.InboundLocalID)
+		if !installed || inboundInfo.Owner != h.pool.Owner() || inboundInfo.ExpiresAt <= now {
+			return 0, ErrHealthConfig
+		}
+		entry, pooled := h.pool.Get(pair.InboundLocalID, now)
+		if !pooled {
+			return 0, ErrHealthConfig
+		}
+		if entry.Direction != Inbound || entry.Owner != h.pool.Owner() {
+			return 0, ErrHealthConfig
+		}
+		if entry.Circuit != inboundInfo.Token || entry.Gateway != pair.ReplyRouter || entry.GatewayTunnelID != pair.InboundID {
+			return 0, ErrHealthConfig
+		}
+		inboundCircuit = inboundInfo.Token
+	}
 	h.mu.Lock()
 	if len(h.pending) >= h.max {
 		h.mu.Unlock()
@@ -230,29 +246,13 @@ func (h *Health) probeActive(ctx context.Context, pair CircuitPair, peer foundat
 		}
 	}
 	id := h.nextPendingIDLocked()
-	probe := pendingProbe{outboundID: pair.OutboundID, circuit: info.Token, inboundLocalID: pair.InboundLocalID, sentAt: now, deadline: deadline}
+	probe := pendingProbe{outboundID: pair.OutboundID, circuit: info.Token, inboundCircuit: inboundCircuit, inboundLocalID: pair.InboundLocalID, sentAt: now, deadline: deadline}
 	if pair.PeerCount != 0 {
 		probe.peerCount = min(pair.PeerCount, uint8(len(probe.peers)))
 		copy(probe.peers[:], pair.Peers[:probe.peerCount])
 	} else {
 		probe.peerCount = 1
 		probe.peers[0] = peer
-	}
-	if pair.InboundLocalID != 0 {
-		var ok bool
-		probe.outboundActivity, ok = h.runtime.OutboundActivity(pair.OutboundID)
-		if !ok {
-			h.mu.Unlock()
-			return 0, ErrHealthConfig
-		}
-		probe.inboundActivity, ok = h.runtime.InboundActivity(pair.InboundLocalID)
-		if !ok {
-			h.mu.Unlock()
-			return 0, ErrHealthConfig
-		}
-		if inEntry, inOK := h.pool.Get(pair.InboundLocalID, now); inOK {
-			probe.inboundCircuit = inEntry.Circuit
-		}
 	}
 	if h.minProbeInterval > 0 {
 		h.lastProbe[info.Token] = now
@@ -281,16 +281,6 @@ func (h *Health) probeActive(ctx context.Context, pair CircuitPair, peer foundat
 	}
 	if h.metrics != nil {
 		h.metrics.IncTunnelProbeSent()
-	}
-	if pair.InboundLocalID != 0 {
-		if activity, ok := h.runtime.OutboundActivity(pair.OutboundID); ok {
-			h.mu.Lock()
-			if current, exists := h.pending[id]; exists {
-				current.outboundActivity = activity
-				h.pending[id] = current
-			}
-			h.mu.Unlock()
-		}
 	}
 	return id, nil
 }
@@ -405,27 +395,11 @@ func (h *Health) expireActive(ctx context.Context) (expired int, err error) {
 	var result error
 	for index := range failed {
 		expired++
-		if h.passedTraffic(failed[index]) {
-			h.clearFailures(failed[index].circuit)
-			if failed[index].inboundCircuit != (dataplane.TunnelCircuitToken{}) {
-				h.clearFailures(failed[index].inboundCircuit)
-			}
-			continue
-		}
 		if failErr := h.fail(ctx, failed[index]); failErr != nil {
 			result = errors.Join(result, failErr)
 		}
 	}
 	return expired, result
-}
-
-func (h *Health) passedTraffic(probe pendingProbe) bool {
-	if probe.inboundLocalID == 0 {
-		return false
-	}
-	outbound, outboundOK := h.runtime.OutboundActivity(probe.outboundID)
-	inbound, inboundOK := h.runtime.InboundActivity(probe.inboundLocalID)
-	return outboundOK && inboundOK && outbound > probe.outboundActivity && inbound > probe.inboundActivity
 }
 
 func (h *Health) pairActive(pair CircuitPair) bool {

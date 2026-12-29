@@ -284,8 +284,17 @@ func (s *PreparedRouteSender) InstallRouteWithReceipt(route PreparedRoute) (Prep
 // +checklocksexclude:s.lifecycleMu
 // +checklocksexclude:s.routesMu
 func (s *PreparedRouteSender) InstallConfirmedRoute(route PreparedRoute) error {
-	_, err := s.installRoute(route, true)
+	_, err := s.InstallConfirmedRouteWithReceipt(route)
 	return err
+}
+
+// InstallConfirmedRouteWithReceipt atomically installs route with
+// responseVersion = 1 and returns the installation identity under routesMu.
+//
+// +checklocksexclude:s.lifecycleMu
+// +checklocksexclude:s.routesMu
+func (s *PreparedRouteSender) InstallConfirmedRouteWithReceipt(route PreparedRoute) (PreparedRouteReceipt, error) {
+	return s.installRoute(route, true)
 }
 
 // +checklocksexclude:s.lifecycleMu
