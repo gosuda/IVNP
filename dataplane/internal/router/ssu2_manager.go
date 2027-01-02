@@ -765,6 +765,11 @@ type ssu2TransportSession struct {
 	dedicatedFast   bool
 	// +checklocks:sendMu
 	closing bool
+	// consecutiveRTOs counts consecutive RTO timeouts with no intervening ACK
+	// (reset on any newly acknowledged packet; drives public persistent-congestion collapse).
+	//
+	// +checklocks:sendMu
+	consecutiveRTOs uint8
 	// +checklocks:receiveMu
 	received dataplanessu2.ACKTracker
 	peer     foundation.Hash
@@ -1253,6 +1258,7 @@ func (s *ssu2TransportSession) initReliabilityProfile(largeMTU int, dedicatedFas
 	}
 	s.sendWindowRemaining = s.sendWindowBytes
 	s.slowStartThreshold = s.maxSendWindow() / 2
+	s.consecutiveRTOs = 0
 	clear(s.inUseMask[:])
 	// Retransmission tracking starts small (the initial congestion window is
 	// a handful of packets) and grows on demand in retainPayload, up to the
@@ -6288,6 +6294,7 @@ func (s *ssu2TransportSession) acknowledge(ranges []dataplanessu2.ACKRange, now 
 		sendCapacityChanged, fastRetransmit = s.acknowledgeByScanLocked(ranges, &summary)
 	}
 	if summary.hasAcked {
+		s.consecutiveRTOs = 0
 		s.updateRTOFromAckSummaryLocked(summary, now)
 	}
 	if sendCapacityChanged {
@@ -6589,17 +6596,23 @@ func (s *ssu2TransportSession) updateRTOFromAckSummaryLocked(summary ssu2AckSumm
 func (s *ssu2TransportSession) creditAckedWindowLocked(sent *ssu2SentSlot) {
 	bytesACKed := int(sent.windowBytes)
 	if sent.attempts == 0 {
-		grow := s.sendWindowBytes <= s.slowStartThreshold
-		if !grow {
-			s.cwndIncreaseAccum += bytesACKed
-			if threshold := s.sendWindowBytes; threshold > 0 && s.cwndIncreaseAccum >= threshold {
-				s.cwndIncreaseAccum -= threshold
-				grow = true
+		// RFC 9002 section 7.3.2: packets sent before the latest congestion
+		// event belong to the pre-loss flight and must not grow cwnd during
+		// recovery; they still free their in-flight bytes below.
+		if s.lastCongestionNano == 0 || sent.firstSentAtNano > s.lastCongestionNano {
+			grow := s.sendWindowBytes < s.slowStartThreshold
+			if !grow {
+				s.cwndIncreaseAccum += bytesACKed
+				if threshold := s.sendWindowBytes; threshold > 0 && s.cwndIncreaseAccum >= threshold {
+					s.cwndIncreaseAccum -= threshold
+					grow = true
+				}
 			}
-		}
-		if grow {
-			s.sendWindowBytes = min(s.maxSendWindow(), s.sendWindowBytes+bytesACKed)
-			s.sendWindowRemaining += bytesACKed
+			if grow {
+				prevWindow := s.sendWindowBytes
+				s.sendWindowBytes = min(s.maxSendWindow(), s.sendWindowBytes+bytesACKed)
+				s.sendWindowRemaining += s.sendWindowBytes - prevWindow
+			}
 		}
 		s.adjustMTULocked(int(sent.packetSize), true)
 	}
@@ -6624,7 +6637,8 @@ func (s *ssu2TransportSession) recalculateRTOLocked(sample time.Duration) {
 
 // +checklocks:s.sendMu
 func (s *ssu2TransportSession) noteCongestionLocked(now time.Time, sent *ssu2SentSlot) {
-	mtu := int(s.mtu.Load())
+	s.adjustMTULocked(int(sent.packetSize), false)
+	mtu := max(int(s.mtu.Load()), ssu2MinimumNetworkMTU)
 	s.packetsRetransmitted++
 	s.cwndIncreaseAccum = 0
 	prevWindow := s.sendWindowBytes
@@ -6639,31 +6653,41 @@ func (s *ssu2TransportSession) noteCongestionLocked(now time.Time, sent *ssu2Sen
 		if s.lastCongestionNano == 0 || time.Duration(nowNano-s.lastCongestionNano) >= cooldown {
 			s.lastCongestionNano = nowNano
 			if s.dedicatedFast {
-				s.slowStartThreshold = max((s.sendWindowBytes*7)/10, 4*mtu)
-				s.sendWindowBytes = min(s.maxSendWindow(), s.slowStartThreshold)
+				s.slowStartThreshold = max((s.sendWindowBytes*7)/10, 8*mtu)
+				s.sendWindowBytes = min(prevWindow, min(s.maxSendWindow(), s.slowStartThreshold))
 			} else {
-				s.slowStartThreshold = max(s.sendWindowBytes/2, 2*mtu)
-				s.sendWindowBytes = min(s.maxSendWindow(), s.slowStartThreshold+3*mtu)
+				s.slowStartThreshold = max(s.sendWindowBytes/2, 3*mtu)
+				s.sendWindowBytes = min(prevWindow, min(s.maxSendWindow(), s.slowStartThreshold))
 			}
-			s.sendWindowRemaining = max(s.sendWindowBytes-inFlight, 0)
+			s.sendWindowRemaining = s.sendWindowBytes - inFlight
 		}
 	} else if s.lastCongestionNano == 0 || time.Duration(nowNano-s.lastCongestionNano) >= s.rto {
 		s.lastCongestionNano = nowNano
+		if s.consecutiveRTOs < 255 {
+			s.consecutiveRTOs++
+		}
 		if s.dedicatedFast {
 			s.slowStartThreshold = max((s.sendWindowBytes*7)/10, 8*mtu)
-			s.sendWindowBytes = max(s.sendWindowBytes/2, 8*mtu)
-			s.sendWindowRemaining = min(s.sendWindowRemaining, s.sendWindowBytes)
+			s.sendWindowBytes = min(prevWindow, min(s.maxSendWindow(), max(s.sendWindowBytes/2, 8*mtu)))
+			s.sendWindowRemaining = s.sendWindowBytes - inFlight
 			s.rto = min(ssu2MaximumRTO, max(ssu2DedicatedMinRTO, 2*s.rto))
 		} else {
-			s.slowStartThreshold = max(s.sendWindowBytes/2, 2*mtu)
-			s.sendWindowBytes = ssu2MaximumNetworkMTU
-			s.sendWindowRemaining = min(s.sendWindowRemaining, s.sendWindowBytes)
+			// RFC 9002 sections 7.2, 7.3.2, and 7.6.2: keep ssthresh and
+			// single-loss cwnd >= 3*MTU so a 3-cell TunnelData Garlic burst
+			// fits without stalling past the 500ms participating transit send
+			// timeout, and only collapse cwnd to the 2*MTU minimum window once
+			// consecutive RTOs expire with zero intervening ACKs (persistent
+			// congestion). Leaving ssthresh >= 3*MTU lets slow start recover
+			// from 2*MTU back to 3 cells on the first clean ACK.
+			s.slowStartThreshold = max(s.sendWindowBytes/2, 3*mtu)
+			if s.consecutiveRTOs <= 1 {
+				s.sendWindowBytes = min(prevWindow, min(s.maxSendWindow(), s.slowStartThreshold))
+			} else {
+				s.sendWindowBytes = min(prevWindow, 2*mtu)
+			}
+			s.sendWindowRemaining = s.sendWindowBytes - inFlight
 			s.rto = min(ssu2MaximumRTO, max(ssu2RetransmitInterval, 2*s.rto))
 		}
-	}
-	s.adjustMTULocked(int(sent.packetSize), false)
-	if s.sendWindowRemaining > remaining {
-		s.signalSendCapacityLocked()
 	}
 }
 

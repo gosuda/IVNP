@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"errors"
+	"math/bits"
 	"net"
 	"net/netip"
 	"runtime"
@@ -179,27 +180,267 @@ func TestSSU2AcknowledgementAccountsRetransmissionAliasesOnce(t *testing.T) {
 }
 
 func TestSSU2RetransmissionContractsWindowAndMTU(t *testing.T) {
-	session := new(ssu2TransportSession)
-	session.initReliability(ssu2MaximumNetworkMTU)
-	session.mtu.Store(ssu2MinimumNetworkMTU + ssu2MTUStep)
-	sent := &ssu2SentSlot{packetSize: ssu2MinimumNetworkMTU + ssu2MTUStep}
+	t.Run("first_timeout_halves_and_conserves_inflight", func(t *testing.T) {
+		session := new(ssu2TransportSession)
+		session.initReliability(ssu2MaximumNetworkMTU)
+		defer session.ReleaseSensitive()
+		initialMTU := ssu2MinimumNetworkMTU + ssu2MTUStep
+		session.mtu.Store(int32(initialMTU))
+		sent := &ssu2SentSlot{packetSize: uint16(initialMTU)}
 
-	session.sendMu.Lock()
-	session.sendWindowBytes = 4 * ssu2MinimumNetworkMTU
-	session.sendWindowRemaining = 1_000
-	session.packetsTransmitted.Store(10)
-	session.noteCongestionLocked(time.Unix(1, 0), sent)
-	windowBytes, windowRemaining, rto := session.sendWindowBytes, session.sendWindowRemaining, session.rto
-	session.sendMu.Unlock()
-	if windowBytes != ssu2MaximumNetworkMTU || windowRemaining != 1_000 {
-		t.Fatalf("congested window = %d/%d", windowRemaining, windowBytes)
-	}
-	if rto != 2*ssu2RetransmitInterval {
-		t.Fatalf("congested RTO = %s, want %s", rto, 2*ssu2RetransmitInterval)
-	}
-	if mtu := session.mtu.Load(); mtu != ssu2MinimumNetworkMTU {
-		t.Fatalf("congested MTU = %d, want %d", mtu, ssu2MinimumNetworkMTU)
-	}
+		// 8*minMTU window with 5*minMTU in flight (remaining = 3*minMTU).
+		// First RTO halves cwnd to 4*minMTU and preserves exact signed
+		// remaining = cwnd - inFlight = -1*minMTU (no over-admission).
+		session.sendMu.Lock()
+		session.sendWindowBytes = 8 * ssu2MinimumNetworkMTU
+		session.sendWindowRemaining = 3 * ssu2MinimumNetworkMTU
+		session.packetsTransmitted.Store(10)
+		t1 := time.Unix(1, 0)
+		session.noteCongestionLocked(t1, sent)
+		windowBytes, windowRemaining, ssthresh, rto, consec := session.sendWindowBytes, session.sendWindowRemaining, session.slowStartThreshold, session.rto, session.consecutiveRTOs
+		session.sendMu.Unlock()
+		if windowBytes != 4*ssu2MinimumNetworkMTU || ssthresh != 4*ssu2MinimumNetworkMTU || windowRemaining != -ssu2MinimumNetworkMTU {
+			t.Fatalf("first timeout window = %d/%d ssthresh=%d, want %d/%d", windowRemaining, windowBytes, ssthresh, -ssu2MinimumNetworkMTU, 4*ssu2MinimumNetworkMTU)
+		}
+		if rto != 2*ssu2RetransmitInterval || consec != 1 {
+			t.Fatalf("first timeout rto=%s consec=%d, want %s/1", rto, consec, 2*ssu2RetransmitInterval)
+		}
+		if mtu := session.mtu.Load(); mtu != ssu2MinimumNetworkMTU {
+			t.Fatalf("congested MTU = %d, want %d", mtu, ssu2MinimumNetworkMTU)
+		}
+
+		// While remaining < 0 (inFlight > cwnd), no new congestion-controlled
+		// packet may be admitted.
+		manager, liveSession := newSSU2SendTestHarness(t)
+		liveSession.sendMu.Lock()
+		liveSession.sendWindowBytes = 8 * ssu2MinimumNetworkMTU
+		liveSession.sendWindowRemaining = 3 * ssu2MinimumNetworkMTU // 5*minMTU in flight
+		liveSession.noteCongestionLocked(t1, sent)
+		liveSession.sendMu.Unlock()
+		if err := manager.sendSessionDataContext(t.Context(), liveSession, bytes.Repeat([]byte{'x'}, 100), ssu2SessionDataOptions{
+			reliable:             true,
+			congestionControlled: true,
+			nonBlocking:          true,
+		}); !errors.Is(err, ErrSSU2SendStalled) {
+			t.Fatalf("send while over cwnd after RTO = %v, want %v", err, ErrSSU2SendStalled)
+		}
+
+		// Cooldown suppression: another RTO before s.rto elapses must not
+		// contract cwnd, double rto, or advance consecutiveRTOs again.
+		session.sendMu.Lock()
+		session.noteCongestionLocked(t1.Add(time.Second), sent)
+		coolWin, coolRTO, coolConsec := session.sendWindowBytes, session.rto, session.consecutiveRTOs
+		session.sendMu.Unlock()
+		if coolWin != 4*ssu2MinimumNetworkMTU || coolRTO != 2*ssu2RetransmitInterval || coolConsec != 1 {
+			t.Fatalf("cooldown did not suppress RTO: win=%d rto=%s consec=%d", coolWin, coolRTO, coolConsec)
+		}
+
+		// Persistent congestion: a second consecutive RTO with zero intervening
+		// ACKs collapses cwnd to 2*MTU even when ssthresh (4*minMTU) is strictly higher.
+		session.sendMu.Lock()
+		session.sendWindowBytes = 8 * ssu2MinimumNetworkMTU
+		session.sendWindowRemaining = 5 * ssu2MinimumNetworkMTU // 3*minMTU in flight
+		session.noteCongestionLocked(t1.Add(rto), sent)
+		pWin, pRem, pSS, pRTO, pConsec := session.sendWindowBytes, session.sendWindowRemaining, session.slowStartThreshold, session.rto, session.consecutiveRTOs
+		session.sendMu.Unlock()
+		if pSS != 4*ssu2MinimumNetworkMTU {
+			t.Fatalf("persistent ssthresh = %d, want %d", pSS, 4*ssu2MinimumNetworkMTU)
+		}
+		if pWin != 2*ssu2MinimumNetworkMTU || pRem != -ssu2MinimumNetworkMTU {
+			t.Fatalf("persistent window = %d/%d, want %d/%d", pRem, pWin, -ssu2MinimumNetworkMTU, 2*ssu2MinimumNetworkMTU)
+		}
+		if pRTO != 4*ssu2RetransmitInterval || pConsec != 2 {
+			t.Fatalf("persistent rto=%s consec=%d, want %s/2", pRTO, pConsec, 4*ssu2RetransmitInterval)
+		}
+	})
+
+	t.Run("single_timeout_floors_at_three_mtu_using_post_contraction_mtu", func(t *testing.T) {
+		session := new(ssu2TransportSession)
+		session.initReliability(ssu2MaximumNetworkMTU)
+		defer session.ReleaseSensitive()
+		initialMTU := ssu2MinimumNetworkMTU + ssu2MTUStep
+		session.mtu.Store(int32(initialMTU))
+		sent := &ssu2SentSlot{packetSize: uint16(initialMTU)}
+
+		// Starting at 4*minMTU (5120) with mtu=1344, adjustMTULocked must drop
+		// mtu to 1280 BEFORE computing the 3*mtu floor (3840, not 3*1344=4032).
+		session.sendMu.Lock()
+		session.sendWindowBytes = 4 * ssu2MinimumNetworkMTU
+		session.sendWindowRemaining = session.sendWindowBytes - 1100
+		session.noteCongestionLocked(time.Unix(1, 0), sent)
+		win, rem, ssthresh := session.sendWindowBytes, session.sendWindowRemaining, session.slowStartThreshold
+		session.sendMu.Unlock()
+		if win != 3*ssu2MinimumNetworkMTU || ssthresh != 3*ssu2MinimumNetworkMTU || rem != 3*ssu2MinimumNetworkMTU-1100 {
+			t.Fatalf("single-timeout floor = %d/%d ssthresh=%d, want %d/%d",
+				rem, win, ssthresh, 3*ssu2MinimumNetworkMTU-1100, 3*ssu2MinimumNetworkMTU)
+		}
+		if mtu := session.mtu.Load(); mtu != ssu2MinimumNetworkMTU {
+			t.Fatalf("MTU after contraction = %d, want %d", mtu, ssu2MinimumNetworkMTU)
+		}
+
+		// Monotonic non-increasing cwnd: when cwnd is already at 2*minMTU
+		// after persistent congestion and mtu probes up without stepping back
+		// down on a small packet, congestion must never expand cwnd above prevWindow.
+		session.mtu.Store(int32(initialMTU))
+		session.sendMu.Lock()
+		session.sendWindowBytes = 2 * ssu2MinimumNetworkMTU
+		session.sendWindowRemaining = session.sendWindowBytes - 1100
+		session.lastCongestionNano = 0
+		session.consecutiveRTOs = 1
+		session.noteCongestionLocked(time.Unix(5, 0), &ssu2SentSlot{packetSize: 200})
+		monoWin, monoRem := session.sendWindowBytes, session.sendWindowRemaining
+		session.sendMu.Unlock()
+		if monoWin != 2*ssu2MinimumNetworkMTU || monoRem != 2*ssu2MinimumNetworkMTU-1100 {
+			t.Fatalf("monotonic cwnd violated: %d/%d, want %d/%d",
+				monoRem, monoWin, 2*ssu2MinimumNetworkMTU-1100, 2*ssu2MinimumNetworkMTU)
+		}
+	})
+
+	t.Run("fast_retransmit_halves_without_inflation_and_does_not_count_as_rto", func(t *testing.T) {
+		session := new(ssu2TransportSession)
+		session.initReliability(ssu2MaximumNetworkMTU)
+		defer session.ReleaseSensitive()
+		t1 := time.Unix(10, 0)
+
+		// Fast retransmit halves cwnd cleanly without +3*MTU permanent inflation
+		// and leaves consecutiveRTOs == 0.
+		session.sendMu.Lock()
+		session.sendWindowBytes = 8 * ssu2MinimumNetworkMTU
+		session.sendWindowRemaining = 6 * ssu2MinimumNetworkMTU // 2*minMTU in flight
+		session.noteCongestionLocked(t1, &ssu2SentSlot{packetSize: ssu2MinimumNetworkMTU, flags: ssu2SentFlagFast})
+		fastWin, fastRem, fastSS, fastConsec := session.sendWindowBytes, session.sendWindowRemaining, session.slowStartThreshold, session.consecutiveRTOs
+		session.sendMu.Unlock()
+		if fastWin != 4*ssu2MinimumNetworkMTU || fastSS != 4*ssu2MinimumNetworkMTU || fastRem != 2*ssu2MinimumNetworkMTU || fastConsec != 0 {
+			t.Fatalf("fast retransmit = %d/%d ssthresh=%d consec=%d, want %d/%d consec=0",
+				fastRem, fastWin, fastSS, fastConsec, 2*ssu2MinimumNetworkMTU, 4*ssu2MinimumNetworkMTU)
+		}
+
+		// A later first RTO on that fast-retransmitted slot (attempts == 1) must
+		// halve cwnd rather than falsely triggering persistent congestion.
+		session.sendMu.Lock()
+		session.sendWindowBytes = 8 * ssu2MinimumNetworkMTU
+		session.sendWindowRemaining = 6 * ssu2MinimumNetworkMTU
+		session.noteCongestionLocked(t1.Add(2*time.Second), &ssu2SentSlot{packetSize: ssu2MinimumNetworkMTU, attempts: 1})
+		rtoWin, rtoConsec := session.sendWindowBytes, session.consecutiveRTOs
+		session.sendMu.Unlock()
+		if rtoWin != 4*ssu2MinimumNetworkMTU || rtoConsec != 1 {
+			t.Fatalf("first RTO after fast retransmit = win=%d consec=%d, want %d/1", rtoWin, rtoConsec, 4*ssu2MinimumNetworkMTU)
+		}
+	})
+
+	t.Run("dedicated_fast_aligns_8mtu_floor_and_is_monotonic_across_fast_to_rto", func(t *testing.T) {
+		session := new(ssu2TransportSession)
+		session.initReliabilityProfile(ssu2MaximumNetworkMTU, true)
+		defer session.ReleaseSensitive()
+		t1 := time.Unix(15, 0)
+
+		// Fast retransmit on dedicatedFast applies 0.7 backoff floored at 8*MTU
+		// and conserves exact signed in-flight bytes.
+		session.sendMu.Lock()
+		session.sendWindowBytes = 10 * ssu2MinimumNetworkMTU
+		session.sendWindowRemaining = 0 // 10*minMTU in flight
+		session.noteCongestionLocked(t1, &ssu2SentSlot{packetSize: ssu2MinimumNetworkMTU, flags: ssu2SentFlagFast})
+		fastWin, fastRem, fastSS := session.sendWindowBytes, session.sendWindowRemaining, session.slowStartThreshold
+		session.sendMu.Unlock()
+		if fastWin != 8*ssu2MinimumNetworkMTU || fastSS != 8*ssu2MinimumNetworkMTU || fastRem != -2*ssu2MinimumNetworkMTU {
+			t.Fatalf("dedicatedFast fast-retx = %d/%d ssthresh=%d, want %d/%d",
+				fastRem, fastWin, fastSS, -2*ssu2MinimumNetworkMTU, 8*ssu2MinimumNetworkMTU)
+		}
+
+		// Subsequent RTO must not expand cwnd or inject credit above 8*MTU.
+		session.sendMu.Lock()
+		session.noteCongestionLocked(t1.Add(time.Second), &ssu2SentSlot{packetSize: ssu2MinimumNetworkMTU})
+		rtoWin, rtoRem, rtoVal := session.sendWindowBytes, session.sendWindowRemaining, session.rto
+		session.sendMu.Unlock()
+		if rtoWin != 8*ssu2MinimumNetworkMTU || rtoRem != -2*ssu2MinimumNetworkMTU {
+			t.Fatalf("dedicatedFast RTO after fast-retx = %d/%d, want %d/%d",
+				rtoRem, rtoWin, -2*ssu2MinimumNetworkMTU, 8*ssu2MinimumNetworkMTU)
+		}
+		if rtoVal != 800*time.Millisecond {
+			t.Fatalf("dedicatedFast RTO = %s, want 800ms", rtoVal)
+		}
+	})
+
+	t.Run("ack_resets_consecutive_rtos_gates_recovery_growth_and_caps_max_window_delta", func(t *testing.T) {
+		session := new(ssu2TransportSession)
+		session.initReliability(ssu2MaximumNetworkMTU)
+		defer session.ReleaseSensitive()
+		t0 := time.Unix(20, 0)
+		tLoss := t0.Add(time.Second)
+
+		// Pre-loss packet (firstSentAtNano <= lastCongestionNano) must drain
+		// in-flight bytes and reset consecutiveRTOs without growing cwnd, even
+		// when cwnd < ssthresh (e.g., after persistent collapse to 2*MTU).
+		session.sendMu.Lock()
+		session.sendWindowBytes = 2 * ssu2MinimumNetworkMTU
+		session.slowStartThreshold = 3 * ssu2MinimumNetworkMTU
+		session.sendWindowRemaining = -ssu2MinimumNetworkMTU // 3*minMTU in flight
+		session.lastCongestionNano = ssu2MonoNano(tLoss)
+		session.consecutiveRTOs = 2
+		preIdx := session.retainPayload([]byte("pre-loss-packet"), t0)
+		session.sentSlots[preIdx].windowBytes = ssu2MinimumNetworkMTU
+		session.sentSlots[preIdx].packetSize = ssu2MinimumNetworkMTU
+		session.recordSentPacketNumberLocked(preIdx, 1)
+		postIdx := session.retainPayload([]byte("post-loss-packet"), tLoss.Add(10*time.Millisecond))
+		session.sentSlots[postIdx].windowBytes = ssu2MinimumNetworkMTU
+		session.sentSlots[postIdx].packetSize = ssu2MinimumNetworkMTU
+		session.recordSentPacketNumberLocked(postIdx, 2)
+		session.sendMu.Unlock()
+
+		session.acknowledge([]dataplanessu2.ACKRange{{Start: 1, End: 1}}, tLoss.Add(20*time.Millisecond))
+		session.sendMu.Lock()
+		preConsec, preWin, preRem := session.consecutiveRTOs, session.sendWindowBytes, session.sendWindowRemaining
+		session.sendMu.Unlock()
+		if preConsec != 0 {
+			t.Fatalf("consecutiveRTOs after pre-loss ACK = %d, want 0", preConsec)
+		}
+		if preWin != 2*ssu2MinimumNetworkMTU || preRem != 0 {
+			t.Fatalf("pre-loss ACK grew cwnd during recovery: %d/%d, want 0/%d", preRem, preWin, 2*ssu2MinimumNetworkMTU)
+		}
+
+		// Post-recovery clean ACK (firstSentAtNano > lastCongestionNano) with
+		// cwnd (2*MTU) < ssthresh (3*MTU) takes one slow-start step back to 3*MTU.
+		session.acknowledge([]dataplanessu2.ACKRange{{Start: 2, End: 2}}, tLoss.Add(30*time.Millisecond))
+		session.sendMu.Lock()
+		postWin, postRem := session.sendWindowBytes, session.sendWindowRemaining
+		session.sendMu.Unlock()
+		if postWin != 3*ssu2MinimumNetworkMTU || postRem != 2*ssu2MinimumNetworkMTU {
+			t.Fatalf("post-recovery slow start = %d/%d, want %d/%d", postRem, postWin, 2*ssu2MinimumNetworkMTU, 3*ssu2MinimumNetworkMTU)
+		}
+
+		// At cwnd == ssthresh, RFC 9002 section 7.3.3 requires congestion
+		// avoidance (not slow start).
+		session.sendMu.Lock()
+		session.creditAckedWindowLocked(&ssu2SentSlot{
+			windowBytes:     ssu2MinimumNetworkMTU,
+			packetSize:      ssu2MinimumNetworkMTU,
+			firstSentAtNano: ssu2MonoNano(tLoss.Add(40 * time.Millisecond)),
+		})
+		caWin := session.sendWindowBytes
+		session.sendMu.Unlock()
+		if caWin != 3*ssu2MinimumNetworkMTU {
+			t.Fatalf("cwnd at cwnd==ssthresh grew in slow start: got %d, want %d", caWin, 3*ssu2MinimumNetworkMTU)
+		}
+
+		// Capping at maxSendWindow() must credit only the actual window delta,
+		// not phantom bytes beyond maxSendWindow().
+		session.sendMu.Lock()
+		maxWin := session.maxSendWindow()
+		session.sendWindowBytes = maxWin - 400
+		session.slowStartThreshold = maxWin
+		session.sendWindowRemaining = session.sendWindowBytes - 2000
+		session.creditAckedWindowLocked(&ssu2SentSlot{
+			windowBytes:     1000,
+			packetSize:      1000,
+			firstSentAtNano: ssu2MonoNano(tLoss.Add(50 * time.Millisecond)),
+		})
+		gotCapWin, gotCapRem := session.sendWindowBytes, session.sendWindowRemaining
+		session.sendMu.Unlock()
+		wantRem := maxWin - 1000
+		if gotCapWin != maxWin || gotCapRem != wantRem {
+			t.Fatalf("max-window cap = %d/%d, want %d/%d", gotCapRem, gotCapWin, wantRem, maxWin)
+		}
+	})
 }
 
 func TestSSU2SessionConfirmedFragmentsUseJavaAdvertisedMTU(t *testing.T) {
@@ -3077,7 +3318,7 @@ func TestSSU2RetransmitACKRecoversBackedOffRTO(t *testing.T) {
 
 		session.sendMu.Lock()
 		session.rto = 8 * time.Second
-		session.sendWindowBytes = ssu2MaximumNetworkMTU
+		session.sendWindowBytes = 2 * ssu2MinimumNetworkMTU
 		session.sendWindowRemaining = 0
 		idx := session.retainPayload([]byte("retransmitted-latest"), t0)
 		session.sentSlots[idx].windowBytes = ssu2MinimumNetworkMTU
@@ -3098,8 +3339,8 @@ func TestSSU2RetransmitACKRecoversBackedOffRTO(t *testing.T) {
 		if rtt != 20*time.Millisecond {
 			t.Fatalf("RTT after latest retransmit ACK = %s, want 20ms", rtt)
 		}
-		if win != ssu2MaximumNetworkMTU {
-			t.Fatalf("window grew on retransmitted ACK: %d, want %d", win, ssu2MaximumNetworkMTU)
+		if win != 2*ssu2MinimumNetworkMTU {
+			t.Fatalf("window grew on retransmitted ACK: %d, want %d", win, 2*ssu2MinimumNetworkMTU)
 		}
 	})
 
@@ -3421,5 +3662,212 @@ func TestSSU2LossyLinkSustainsTrafficWithoutRTOStall(t *testing.T) {
 		if finalClosing || finalRTO != ssu2RetransmitInterval {
 			t.Fatalf("final SSU2 RTO after lossy burst = %s (rtt=%s dev=%s closing=%t), want recovered %s", finalRTO, finalRTT, finalDev, finalClosing, ssu2RetransmitInterval)
 		}
+	})
+}
+
+// TestSSU2LossyMultiFragmentBurstsAvoidOneMTUCollapse exercises 3-cell
+// TunnelData bursts under a 500ms transit-like send timeout over a lossy UDP
+// link (20% forward / ~14% reverse deterministic loss, coprime with 3-dup-ACK
+// fast retransmit so RTO timeouts fire deterministically without random
+// 6-in-a-row evictions). Verifies that cwnd contracts on loss, never collapses
+// below 2*ssu2MinimumNetworkMTU, conserves exact in-flight bytes against
+// sendWindowBytes, and keeps delivering multi-fragment bursts.
+func TestSSU2LossyMultiFragmentBurstsAvoidOneMTUCollapse(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		net_ := newSSU2SimNetwork(t)
+		aliceConn := newSSU2SimConn(t, net_, "alice")
+		bobConn := newSSU2SimConn(t, net_, "bob")
+		aliceAddr := aliceConn.LocalAddr().(*net.UDPAddr).AddrPort().Addr()
+		bobAddr := bobConn.LocalAddr().(*net.UDPAddr).AddrPort().Addr()
+		alice, aliceStatic, aliceIntro := newSSU2TestLocal(t, aliceConn.LocalAddr().String())
+		bob, bobStatic, bobIntro := newSSU2TestLocal(t, bobConn.LocalAddr().String())
+		aliceDB := newTransportTestPeers()
+		bobDB := newTransportTestPeers()
+		now := uint64(time.Now().UnixMilli())
+		if err := aliceDB.AdmitRouterInfo(bob.Snapshot(), now); err != nil {
+			t.Fatal(err)
+		}
+		if err := bobDB.AdmitRouterInfo(alice.Snapshot(), now); err != nil {
+			t.Fatal(err)
+		}
+		aliceManager := newSSU2LiveManager(t, aliceDB, aliceStatic, aliceIntro, time.Minute, 5*time.Minute)
+		bobManager := newSSU2LiveManager(t, bobDB, bobStatic, bobIntro, time.Minute, 5*time.Minute)
+		var (
+			deliveredMu  sync.Mutex
+			deliveredIDs = make(map[uint32]struct{}, 64)
+		)
+		ctx := t.Context()
+		startSSU2SimManager(t, ctx, aliceManager, aliceConn, alice, nil)
+		startSSU2SimManager(t, ctx, bobManager, bobConn, bob, func(msg foundation.I2NPMessage, _ uint64, _ bool) error {
+			deliveredMu.Lock()
+			deliveredIDs[msg.Header.ID] = struct{}{}
+			deliveredMu.Unlock()
+			return nil
+		})
+		t.Cleanup(func() {
+			closeSSU2LiveManager(t, aliceManager)
+			closeSSU2LiveManager(t, bobManager)
+		})
+
+		if err := aliceManager.EnsureSession(ctx, bob.Hash()); err != nil {
+			t.Fatal(err)
+		}
+		net_.Advance(20 * time.Millisecond)
+
+		aliceManager.mu.RLock()
+		session := aliceManager.sessionsByPeer[bob.Hash()]
+		aliceManager.mu.RUnlock()
+		if session == nil {
+			t.Fatal("alice SSU2 session missing")
+		}
+
+		// Deterministic coprime UDP loss (20% forward, ~14% reverse) ensures
+		// repeated RTOs without scheduling-sensitive random 6-in-a-row drops.
+		net_.SetLink(aliceAddr, bobAddr, simnet.LinkConfig{
+			Latency:   2 * time.Millisecond,
+			Jitter:    time.Millisecond,
+			DropEvery: 5,
+			DropProto: simnet.ProtoUDP,
+		})
+		net_.SetLink(bobAddr, aliceAddr, simnet.LinkConfig{
+			Latency:   2 * time.Millisecond,
+			Jitter:    time.Millisecond,
+			DropEvery: 7,
+			DropProto: simnet.ProtoUDP,
+		})
+
+		const (
+			spacedBursts  = 8
+			pacedBursts   = 6
+			fragsPerBurst = 3
+			transitBudget = 500 * time.Millisecond
+		)
+		body := bytes.Repeat([]byte{'t'}, foundation.I2NPTunnelDataMessageLen)
+		completedBursts := 0
+		sentCells := 0
+		minObservedWindow := ssu2MaximumSendWindow
+		maxObservedWindow := 0
+		sawContraction := false
+		prevSampledWindow := 0
+		nextID := uint32(5000)
+
+		sampleAndCheckWindow := func() {
+			session.sendMu.Lock()
+			defer session.sendMu.Unlock()
+			win := session.sendWindowBytes
+			rem := session.sendWindowRemaining
+			trackedBytes := 0
+			for w := range session.inUseMask {
+				mask := session.inUseMask[w]
+				base := w * 64
+				for mask != 0 {
+					bit := bits.TrailingZeros64(mask)
+					mask &= mask - 1
+					trackedBytes += int(session.sentSlots[base+bit].windowBytes)
+				}
+			}
+			if win-rem != trackedBytes {
+				t.Fatalf("window accounting drift: win(%d) - rem(%d) = %d != trackedBytes(%d)", win, rem, win-rem, trackedBytes)
+			}
+			if rem > win {
+				t.Fatalf("sendWindowRemaining(%d) exceeded sendWindowBytes(%d)", rem, win)
+			}
+			if win < minObservedWindow {
+				minObservedWindow = win
+			}
+			if win > maxObservedWindow {
+				maxObservedWindow = win
+			}
+			if prevSampledWindow > 0 && win < prevSampledWindow {
+				sawContraction = true
+			}
+			prevSampledWindow = win
+		}
+
+		runBurst := func(pause time.Duration) {
+			burstOK := true
+			for range fragsPerBurst {
+				msg := foundation.I2NPMessage{
+					Header: foundation.I2NPHeader{
+						Type:       foundation.I2NPTunnelData,
+						ID:         nextID,
+						Expiration: uint64(time.Now().Add(5 * time.Minute).UnixMilli()),
+					},
+					Payload: body,
+				}
+				nextID++
+				sendCtx, cancel := context.WithTimeout(ctx, transitBudget)
+				sendErr := aliceManager.Send(sendCtx, bob.Hash(), msg)
+				cancel()
+				if sendErr != nil {
+					if !errors.Is(sendErr, context.DeadlineExceeded) && !errors.Is(sendErr, ErrSSU2SendStalled) {
+						t.Fatalf("unexpected lossy burst send error: %v", sendErr)
+					}
+					sampleAndCheckWindow()
+					burstOK = false
+					break
+				}
+				sentCells++
+				sampleAndCheckWindow()
+			}
+			if burstOK {
+				completedBursts++
+			}
+			net_.Advance(pause)
+			sampleAndCheckWindow()
+		}
+
+		// Phase 1: Spaced bursts (2s apart) force RTO timeouts between bursts.
+		for range spacedBursts {
+			runBurst(2 * time.Second)
+		}
+		// Phase 2: Tightly paced bursts (10ms apart) overlap in-flight cells
+		// across loss/contraction boundaries to verify in-flight conservation.
+		for range pacedBursts {
+			runBurst(10 * time.Millisecond)
+		}
+
+		for range 100 {
+			if session.sentCount() == 0 {
+				break
+			}
+			net_.Advance(200 * time.Millisecond)
+		}
+		if remaining := session.sentCount(); remaining != 0 {
+			t.Fatalf("alice still had %d unacked cells after draining trailing ACKs", remaining)
+		}
+		sampleAndCheckWindow()
+
+		if !aliceManager.HasSession(bob.Hash()) {
+			t.Fatal("alice SSU2 session vanished during lossy bursts")
+		}
+		if minObservedWindow < 2*ssu2MinimumNetworkMTU {
+			t.Fatalf("minimum observed SSU2 send window = %d, want >= %d (2*minMTU)", minObservedWindow, 2*ssu2MinimumNetworkMTU)
+		}
+		if !sawContraction {
+			t.Fatalf("expected congestion contraction under loss (min=%d max=%d)", minObservedWindow, maxObservedWindow)
+		}
+		const totalBursts = spacedBursts + pacedBursts
+		if completedBursts < totalBursts/2 {
+			t.Fatalf("only %d/%d 3-fragment TunnelData bursts completed within %s under loss (minWindow=%d)", completedBursts, totalBursts, transitBudget, minObservedWindow)
+		}
+		session.sendMu.Lock()
+		retransmitted := session.packetsRetransmitted
+		finalWin, finalRem := session.sendWindowBytes, session.sendWindowRemaining
+		session.sendMu.Unlock()
+		if retransmitted == 0 {
+			t.Fatal("loss model did not trigger any SSU2 retransmissions")
+		}
+		if finalRem != finalWin {
+			t.Fatalf("post-drain idle window mismatch: rem=%d win=%d", finalRem, finalWin)
+		}
+		deliveredMu.Lock()
+		uniqueDelivered := len(deliveredIDs)
+		deliveredMu.Unlock()
+		if uniqueDelivered != sentCells {
+			t.Fatalf("receiver delivered %d/%d distinct admitted TunnelData cells", uniqueDelivered, sentCells)
+		}
+		t.Logf("lossy 3-cell bursts: completed=%d/%d sent=%d uniqueDelivered=%d minWindow=%d maxWindow=%d retransmitted=%d",
+			completedBursts, totalBursts, sentCells, uniqueDelivered, minObservedWindow, maxObservedWindow, retransmitted)
 	})
 }
