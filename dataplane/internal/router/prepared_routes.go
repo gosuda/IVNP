@@ -277,6 +277,17 @@ func (s *PreparedRouteSender) InstallRouteWithReceipt(route PreparedRoute) (Prep
 	return s.installRoute(route, false)
 }
 
+// InstallRouteWithReceiptDeferred atomically installs route and returns a
+// non-nil retire function when a displaced route still has active in-flight
+// sends. Callers holding higher-level locks must invoke retire after releasing
+// those locks so they never wait for active sends under a mutex.
+//
+// +checklocksexclude:s.lifecycleMu
+// +checklocksexclude:s.routesMu
+func (s *PreparedRouteSender) InstallRouteWithReceiptDeferred(route PreparedRoute) (PreparedRouteReceipt, func(), error) {
+	return s.installRouteDeferred(route, false)
+}
+
 // InstallConfirmedRoute atomically installs route with responseVersion = 1 so
 // callers observe receipt.Confirmed() == true immediately and subsequent
 // PrepareHandshake or PrepareDirectFallback calls retain the direct route.
@@ -300,23 +311,33 @@ func (s *PreparedRouteSender) InstallConfirmedRouteWithReceipt(route PreparedRou
 // +checklocksexclude:s.lifecycleMu
 // +checklocksexclude:s.routesMu
 func (s *PreparedRouteSender) installRoute(route PreparedRoute, confirmed bool) (PreparedRouteReceipt, error) {
+	receipt, retire, err := s.installRouteDeferred(route, confirmed)
+	if retire != nil {
+		retire()
+	}
+	return receipt, err
+}
+
+// +checklocksexclude:s.lifecycleMu
+// +checklocksexclude:s.routesMu
+func (s *PreparedRouteSender) installRouteDeferred(route PreparedRoute, confirmed bool) (PreparedRouteReceipt, func(), error) {
 	if err := s.validateRoute(route); err != nil {
-		return PreparedRouteReceipt{}, err
+		return PreparedRouteReceipt{}, nil, err
 	}
 	s.lifecycleMu.RLock()
 	defer s.lifecycleMu.RUnlock()
 	if s.released {
-		return PreparedRouteReceipt{}, ErrDataPlaneConfig
+		return PreparedRouteReceipt{}, nil, ErrDataPlaneConfig
 	}
 	s.routesMu.Lock()
 	if route.Generation != s.generation {
 		s.routesMu.Unlock()
-		return PreparedRouteReceipt{}, ErrRouteGeneration
+		return PreparedRouteReceipt{}, nil, ErrRouteGeneration
 	}
 	// Detached snapshots retain keys until their admitted writes finish.
 	if len(s.routes)+len(s.retiring) >= 2*s.routeCapacity {
 		s.routesMu.Unlock()
-		return PreparedRouteReceipt{}, ErrRoutePreparationBusy
+		return PreparedRouteReceipt{}, nil, ErrRoutePreparationBusy
 	}
 	previous := s.evictForInstallLocked(route.Remote)
 	entry := s.newRouteEntry(route)
@@ -325,11 +346,17 @@ func (s *PreparedRouteSender) installRoute(route PreparedRoute, confirmed bool) 
 	}
 	s.routes[route.Remote] = entry
 	receipt := s.receiptForEntry(entry, false)
-	s.routesMu.Unlock()
+	var retire func()
 	if previous != nil {
-		s.retireRouteEntry(previous)
+		if previous.activeCount.Load() == 0 {
+			delete(s.retiring, previous)
+			previous.retire()
+		} else {
+			retire = func() { s.retireRouteEntry(previous) }
+		}
 	}
-	return receipt, nil
+	s.routesMu.Unlock()
+	return receipt, retire, nil
 }
 
 // InstallProbeRoute installs a transient route slot for a concurrent Happy

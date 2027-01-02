@@ -1151,6 +1151,11 @@ func (s *vquicSession) updateRTTLocked(sample time.Duration, ackDelay time.Durat
 	if sample <= 0 {
 		sample = time.Millisecond
 	}
+	if ackDelay < 0 {
+		ackDelay = 0
+	} else if ackDelay > vquicMaxAckDelay {
+		ackDelay = vquicMaxAckDelay
+	}
 	if !s.hasRTT {
 		s.minRTT = sample
 		s.srtt = sample
@@ -1162,7 +1167,7 @@ func (s *vquicSession) updateRTTLocked(sample time.Duration, ackDelay time.Durat
 		s.minRTT = sample
 	}
 	adjusted := sample
-	if sample > s.minRTT+ackDelay {
+	if sample > s.minRTT && sample-s.minRTT > ackDelay {
 		adjusted = sample - ackDelay
 	}
 	diff := s.srtt - adjusted
@@ -2264,6 +2269,18 @@ func (m *VQUICManager) resetSessions(clearClientTickets bool) int {
 			m.metrics.IncTransportDisconnections()
 		}
 	}
+	var expiredInboundCIDs [][dataplanevquic.ConnIDLen]byte
+	for scid, pending := range m.inboundBySCID {
+		pending.state.Wipe()
+		if len(pending.completedReply) == 0 || !pending.sessionInstalled {
+			if len(pending.completedReply) == 0 {
+				wipePendingHandshakeKeys(pending.state)
+			}
+			expiredInboundCIDs = append(expiredInboundCIDs, scid)
+		}
+		delete(m.inboundBySCID, scid)
+	}
+	m.inboundPendingCount.Store(0)
 	m.clearPendingPinholesLocked()
 	resetProbes := m.resetPeerTestStateLocked()
 	m.resetNATStateLocked()
@@ -2272,6 +2289,9 @@ func (m *VQUICManager) resetSessions(clearClientTickets bool) int {
 		retireFlags[i] = m.prepareRetireSessionGenLocked(sess)
 	}
 	m.mu.Unlock()
+	for _, scid := range expiredInboundCIDs {
+		m.unregisterCID(scid)
+	}
 	for _, cancelDial := range dialCancels {
 		cancelDial(context.Canceled)
 	}
@@ -3430,14 +3450,12 @@ func (m *VQUICManager) openOutboundWithMode(ctx context.Context, peer foundation
 	expectedServerRIHash := sha256.Sum256(info.Bytes())
 
 	var socketGen uint64
-	var openedRotationGen bool
 	if genSock, ok := m.currentConn().(connectedUDPGenSocket); ok {
 		if isRotation {
 			socketGen, err = genSock.OpenRotationPeer(remoteAddr)
 			if err != nil {
 				return err
 			}
-			openedRotationGen = true
 		} else {
 			socketGen, err = genSock.AcquirePeerGen(remoteAddr)
 			if err != nil {
@@ -3448,18 +3466,26 @@ func (m *VQUICManager) openOutboundWithMode(ctx context.Context, peer foundation
 			m.mu.RUnlock()
 			if genBusy {
 				rotGen, rotErr := genSock.OpenRotationPeer(remoteAddr)
-				if rotErr == nil {
-					socketGen = rotGen
-					openedRotationGen = true
+				if rotErr != nil {
+					return rotErr
 				}
+				socketGen = rotGen
 			}
 		}
 	}
 	installed := false
 	defer func() {
-		if !installed && openedRotationGen && socketGen != 0 {
-			if genSock, ok := m.currentConn().(connectedUDPGenSocket); ok {
-				genSock.RetirePeerGen(remoteAddr, socketGen)
+		if !installed && socketGen != 0 {
+			normRemote := normalizeVQUICRemote(remoteAddr)
+			m.mu.Lock()
+			retire := !m.socketGenInUseLocked(normRemote, socketGen)
+			if retire {
+				key := vquicZeroCIDKey{remote: normRemote, socketGen: socketGen}
+				m.retiringGen[key]++
+			}
+			m.mu.Unlock()
+			if retire {
+				m.finishRetireSessionGen(normRemote, socketGen)
 			}
 		}
 	}()
@@ -5887,7 +5913,8 @@ func (m *VQUICManager) processACKLocked(sess *vquicSession, parsed *dataplanevqu
 	ackedBytes, largestNewlyAckedPN, largestNewlyAckedSentAtNano, hasNewlyAcked := ackVQUICInFlightRangesLocked(sess, parsed.ACKRanges)
 	if hasNewlyAcked && largestNewlyAckedPN == parsed.ACKLargest {
 		sample := time.Duration(nowNano - largestNewlyAckedSentAtNano)
-		ackDelay := time.Duration(parsed.ACKDelayMicros) * time.Microsecond
+		maxDelayMicros := uint64(vquicMaxAckDelay / time.Microsecond)
+		ackDelay := time.Duration(min(parsed.ACKDelayMicros, maxDelayMicros)) * time.Microsecond
 		sess.updateRTTLocked(sample, ackDelay)
 	}
 	if ackedBytes > 0 {

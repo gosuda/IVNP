@@ -1443,8 +1443,15 @@ func (s *StreamingTunnelSender) RefreshLocalLeaseSet() error {
 	}
 	storeType, stored, ok := s.database.StoredLocalLeaseSet(s.owner)
 	if !ok {
-		generation, changed := s.advanceLocalPublication(foundation.Hash{}, 0, true)
+		s.remoteMu.Lock()
+		changed := s.localPublication != (foundation.Hash{}) || s.localPublicationType != 0
+		s.localPublication, s.localPublicationType = foundation.Hash{}, 0
+		if changed {
+			s.generation++
+		}
+		generation := s.generation
 		s.execution.UpdateLocalLeaseSet(0, nil, false, 0)
+		s.remoteMu.Unlock()
 		if changed {
 			s.clearRouteFastCache()
 			s.execution.InvalidateRoutes(generation)
@@ -1453,14 +1460,14 @@ func (s *StreamingTunnelSender) RefreshLocalLeaseSet() error {
 		return nil
 	}
 	pubHash := foundation.Sum(stored)
-	_, changed := s.advanceLocalPublication(pubHash, storeType, false)
-	if !changed {
-		return nil
-	}
 	localExpires, deadlineErr := localLeaseSetDeadline(storeType, stored, s.now())
 	if deadlineErr != nil {
-		generation, _ := s.advanceLocalPublication(foundation.Hash{}, 0, true)
+		s.remoteMu.Lock()
+		s.localPublication, s.localPublicationType = foundation.Hash{}, 0
+		s.generation++
+		generation := s.generation
 		s.execution.UpdateLocalLeaseSet(0, nil, false, 0)
+		s.remoteMu.Unlock()
 		s.clearRouteFastCache()
 		s.execution.InvalidateRoutes(generation)
 		s.clearPeerRouteNotifyState()
@@ -1470,23 +1477,16 @@ func (s *StreamingTunnelSender) RefreshLocalLeaseSet() error {
 	if err != nil {
 		return err
 	}
+	s.remoteMu.Lock()
+	if pubHash == s.localPublication && storeType == s.localPublicationType {
+		s.remoteMu.Unlock()
+		return nil
+	}
+	s.localPublication, s.localPublicationType = pubHash, storeType
 	lsGen := s.localLSGen.Add(1)
 	s.execution.UpdateLocalLeaseSet(lsGen, storeBytes, storeType == foundation.I2NPStoreLeaseSet2, localExpires)
+	s.remoteMu.Unlock()
 	return nil
-}
-
-// +checklocksexclude:s.remoteMu
-func (s *StreamingTunnelSender) advanceLocalPublication(publication foundation.Hash, kind foundation.I2NPStoreType, bumpGeneration bool) (uint64, bool) {
-	s.remoteMu.Lock()
-	defer s.remoteMu.Unlock()
-	if publication == s.localPublication && kind == s.localPublicationType {
-		return 0, false
-	}
-	s.localPublication, s.localPublicationType = publication, kind
-	if bumpGeneration {
-		s.generation++
-	}
-	return s.generation, true
 }
 
 // Execution returns the L4 PreparedRouteSender owned by this control-plane sender.
@@ -1780,6 +1780,7 @@ func (s *StreamingTunnelSender) ReleaseSensitive() {
 		if s.cancelPreparation != nil {
 			s.cancelPreparation()
 		}
+		s.execution.BeginRelease()
 		s.lifecycleMu.Lock()
 		s.released = true
 		s.lifecycleMu.Unlock()
@@ -2034,6 +2035,7 @@ func (s *StreamingTunnelSender) startPreparation(waitCtx context.Context, remote
 		defer cancel()
 		route, lsRev, err := s.resolveRouteWithRevision(ctx, pending, key.generation, policy, encrypted)
 		var receipt dataplane.RouterPreparedRouteReceipt
+		var retirePrevious func()
 		s.remoteMu.Lock()
 		if err == nil {
 			switch {
@@ -2042,7 +2044,7 @@ func (s *StreamingTunnelSender) startPreparation(waitCtx context.Context, remote
 			case s.generation != key.generation:
 				err = dataplane.RouterErrRouteGeneration
 			default:
-				receipt, err = s.execution.InstallRouteWithReceipt(route)
+				receipt, retirePrevious, err = s.execution.InstallRouteWithReceiptDeferred(route)
 			}
 		}
 		pending.receipt = receipt
@@ -2069,6 +2071,9 @@ func (s *StreamingTunnelSender) startPreparation(waitCtx context.Context, remote
 		doneClosed = true
 		if shouldFire && notifyCB != nil {
 			notifyCB(notifySnap)
+		}
+		if retirePrevious != nil {
+			retirePrevious()
 		}
 	}()
 	return pending, dataplane.RouterPreparedRouteReceipt{}, nil

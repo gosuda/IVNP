@@ -102,6 +102,28 @@ func NewPreparedRouteSender(config PreparedRouteSenderConfig) (*PreparedRouteSen
 	return s, nil
 }
 
+// BeginRelease signals closedCh and aborts active ratchet reply barriers
+// without taking lifecycleMu, unblocking in-flight sends before callers join
+// preparation workers and invoke ReleaseSensitive.
+func (s *PreparedRouteSender) BeginRelease() {
+	if s == nil {
+		return
+	}
+	s.closeOnce.Do(func() {
+		if s.closedCh != nil {
+			close(s.closedCh)
+		}
+	})
+	s.replyBarrierMu.Lock()
+	barriers := s.replyBarriers
+	s.replyBarriers = nil
+	s.replyBarrierCount.Store(0)
+	s.replyBarrierMu.Unlock()
+	for _, b := range barriers {
+		b.Complete(ErrDataPlaneConfig)
+	}
+}
+
 // +checklocksexclude:s.lifecycleMu
 // +checklocksexclude:s.routesMu
 func (s *PreparedRouteSender) ReleaseSensitive() {
@@ -111,25 +133,13 @@ func (s *PreparedRouteSender) ReleaseSensitive() {
 	// Close closedCh before acquiring lifecycleMu.Lock so any waiter blocked
 	// inside waitRatchetReply or acquireSendPermit unblocks immediately without
 	// deadlocking teardown.
-	s.closeOnce.Do(func() {
-		if s.closedCh != nil {
-			close(s.closedCh)
-		}
-	})
+	s.BeginRelease()
 	s.lifecycleMu.Lock()
 	defer s.lifecycleMu.Unlock()
 	if s.released {
 		return
 	}
 	s.released = true
-	s.replyBarrierMu.Lock()
-	barriers := s.replyBarriers
-	s.replyBarriers = nil
-	s.replyBarrierCount.Store(0)
-	s.replyBarrierMu.Unlock()
-	for _, b := range barriers {
-		b.Complete(ErrDataPlaneConfig)
-	}
 	if snap := s.localLS.Swap(nil); snap != nil {
 		clear(snap.raw)
 	}
