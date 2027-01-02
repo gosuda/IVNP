@@ -2,6 +2,20 @@
 
 This file records the observable changes of each `IVNP` release. The release workflow [`.github/workflows/release.yml`](.github/workflows/release.yml) publishes curated notes from `docs/releases/<tag>.md` when present and otherwise extracts the matching section from this file. A tag containing a hyphen (such as `v0.8.1-rc.1`) publishes a pre-release.
 
+## [v0.21.1] - 2027-01-02
+
+This patch release fixes silent route retirement and matched tunnel probe verification (`gosuda/IVNP#174`, `7825d73`), isolates reverse-connect cooldowns from direct-promotion misses (`gosuda/IVNP#170`, `62ad63f`), commits VQUIC outbound dials once `ClientFinished` is sent (`gosuda/IVNP#175`, `f8eae47`), and adds `Destination.WaitReadyNetwork`, NetDB `ErrLookupNotFound`, LeaseSet publication freshness hardening, and VQUIC dial-confirmation edge-case fixes (`gosuda/IVNP#177`, `8f7fe34`). Wire formats remain compatible with `v0.20.x` and `v0.21.0` peers.
+
+### Silent Route Retirement & Reverse-Connect Cooldown Isolation (`gosuda/IVNP#174`, `7825d73`; `gosuda/IVNP#170`, `62ad63f`)
+- Retired silent outbound routes by installation receipt without disrupting concurrent replacements (closing `gosuda/IVNP#169`), required matched probe delivery status so unrelated traffic cannot mask a missed probe after peer restarts, preserved return paths during one-way outbound recovery, fenced direct and relayed probe installation across gateway drains, and validated direct promotion before clearing failure counters.
+- Separated fast-path direct-promotion throttling into `directPromoteCooldowns` so local direct-promotion misses no longer suppress incoming reverse-connect offers on symmetric-NAT listeners.
+
+### VQUIC Dial Commit, Readiness Waits & NetDB `ErrLookupNotFound` (`gosuda/IVNP#175`, `f8eae47`; `gosuda/IVNP#177`, `8f7fe34`)
+- Committed VQUIC outbound dials right before sending `ClientFinished` via `confirmDial` so abandoning waiters (such as the losing leg of Happy Eyeballs) no longer leave the peer with a half-open session, cleared confirmation via `unconfirmDialForRetry` before full-`RouterInfo` retries after failed `RICacheTicket` attempts so waiterless foreground dials abandon while background rotation dials retry, moved all `pending.cancel` calls outside `m.mu`, and stopped stale sessions from masking dial failures or `ErrPeerDenied`.
+- Added `Destination.WaitReadyNetwork(ctx, network)` (closing `gosuda/IVNP#176`), normalized `nil` contexts across `Router.WaitReady*` and `Destination.WaitReady*`, guarded close cancellation without duplicating `net.ErrClosed`, and required fresh non-`forceRenew` inbound and outbound tunnels for router and destination readiness.
+- Added `ErrLookupNotFound` (`controlplane.NetworkDatabaseErrLookupNotFound`, matching `ErrRequestExpired` one-way under `errors.Is`) for clean negative `DatabaseSearchReply` exhaustion in `RouterInfoLookup` and `LeaseSetLookup`, preserved `alpha = 1` across unrelated stores and failed referral refreshes, preserved final-floodfill `ExplorationLookup` referrals, and stopped collecting search referrals past the 5-query limit.
+- Checked lease expiry in `LeaseSetPublisher.Confirmed()` and `HasLocalLeaseSet()`, ordered local sender refresh and local-ready wakeup before remote floodfill sends, replaced `confirmed` atomically under `LeaseSetPublisher.mu`, scoped post-roam confirmation invalidation to relayed inbound tunnel replacement (`MarkRelayedForReplacementByDirection` / `ForceReplaceRelayedByDirection`) with freshness and generation gating, and excluded partially padded CBC tail blocks in `TestGarlicDecryptExistingRejectsTamper`.
+
 ## [v0.21.0] - 2026-12-27
 
 This minor release adds per-peer route inspection and roaming RouterInfo ticket retention (`gosuda/IVNP#172`, `b2f1d89`), along with batched packet I/O, opt-in high-throughput VQUIC congestion control and pacing, and out-of-lock ECIES Forward-DH derivation (`gosuda/IVNP#173`, `c33c969`). Wire formats remain compatible with `v0.20.x` peers.
