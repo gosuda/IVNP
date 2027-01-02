@@ -481,3 +481,76 @@ func TestRetireUnresponsiveRouteWipesIdleEntrySynchronously(t *testing.T) {
 		}
 	}
 }
+
+func TestInstallRouteWithReceiptDeferredDoesNotBlockInstallOnActiveSend(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		entered, release := make(chan struct{}), make(chan struct{})
+		var once sync.Once
+		defer once.Do(func() { close(release) })
+		sender, route := preparedTestSender(t, func() uint64 { return 1000 }, 1, func(context.Context, dataplanetunnel.CircuitToken, dataplanetunnel.Block) error {
+			close(entered)
+			<-release
+			return nil
+		})
+		if err := sender.InstallRoute(route); err != nil {
+			t.Fatal(err)
+		}
+		sent := make(chan error, 1)
+		go func() { sent <- sender.SendRatchetReply(t.Context(), route.Remote, []byte{1}) }()
+		<-entered
+
+		replacement := route
+		replacement.TunnelID = 99
+		receipt, retire, err := sender.InstallRouteWithReceiptDeferred(replacement)
+		if err != nil {
+			t.Fatalf("InstallRouteWithReceiptDeferred = %v", err)
+		}
+		if receipt.TunnelID != 99 {
+			t.Fatalf("replacement receipt TunnelID = %d, want 99", receipt.TunnelID)
+		}
+		if retire == nil {
+			t.Fatal("expected non-nil deferred retire func while previous route has active send")
+		}
+		retireDone := make(chan struct{})
+		go func() {
+			retire()
+			close(retireDone)
+		}()
+		synctest.Wait()
+		select {
+		case <-retireDone:
+			t.Fatal("retire completed before active send finished")
+		default:
+		}
+		once.Do(func() { close(release) })
+		if err := <-sent; err != nil {
+			t.Fatal(err)
+		}
+		<-retireDone
+		sender.routesMu.RLock()
+		retiringLen := len(sender.retiring)
+		sender.routesMu.RUnlock()
+		if retiringLen != 0 {
+			t.Fatalf("retiring map not reclaimed after deferred retire: len=%d", retiringLen)
+		}
+	})
+}
+
+func TestPreparedRouteSenderBeginReleaseUnblocksRatchetReplyBarrier(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sender, route := preparedTestSender(t, func() uint64 { return 1000 }, 1, func(context.Context, dataplanetunnel.CircuitToken, dataplanetunnel.Block) error {
+			return nil
+		})
+		barrier := NewRatchetReplyBarrier()
+		sender.SetRatchetReplyBarrier(route.Remote, barrier)
+		waitErr := make(chan error, 1)
+		go func() {
+			waitErr <- sender.waitRatchetReply(t.Context(), route.Remote)
+		}()
+		synctest.Wait()
+		sender.BeginRelease()
+		if err := <-waitErr; !errors.Is(err, ErrDataPlaneConfig) {
+			t.Fatalf("waitRatchetReply after BeginRelease = %v, want ErrDataPlaneConfig", err)
+		}
+	})
+}

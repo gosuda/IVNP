@@ -4,12 +4,12 @@ Code map of Layer L5 (`controlplane`): `Controller`, per-destination `destinatio
 
 ## Top-level runtime (`controlplane/internal/runtime`)
 
-`runtime.Controller` (`controller.go`, exported as `controlplane.Controller`) owns one `netId` context:
+`noderuntime.Controller` (`controller.go`, exported as `controlplane.Controller`) owns one `netId` context:
 
-- Persistence and NetDB: `stateStore` (`router.state` + `.ivnp.lock`), `database` (`netdb.Database`), `routerStore` (`netdb.routers`), `responderStore` (`netdb.responders`).
-- Transport and control: `core` (`*router.Router` with transport managers, `ControlDispatcher`, `TransportMux`), `nat` (`*natMappingPublisher`), `routerPublisher`, `lookupResponder`, `storeFlooder`, `requests`, `explorer`.
-- Exploratory tunnels: `profiles` (`PeerProfiles`), `buildStats` (`BuildStatistics`), `creatorBudget`, `exploratoryPool`, `exploratoryBuild`, `exploratoryMaintainer`, `exploratoryHealth`.
-- Client destinations: `destinations map[string]*destinationRuntime`.
+- Persistence and NetDB: `store` + `stateLock` (`router.state` + `.ivnp.lock`), `database` (`netdb.Database`), `netdbStore` (`netdb.routers`), `responderStore` (`netdb.responders`).
+- Transport and control: `router` (`*router.Router` with transport managers, `ControlDispatcher`, `TransportMux`), `natPublisher` (`*natMappingPublisher`), `requests`, `explorer`, and constructor-wired NetDB floodfill/publication handlers.
+- Exploratory tunnels: `profiles` (`PeerProfiles`), `pool`, `buildManager`, `maintainer`, `tunnelHealth`.
+- Client destinations: `destinations` (`*dataplane.RouterDestinationManager`) and `clientRuntimes` (`[]*destinationRuntime`).
 
 Readiness checks live in `UnmetReadinessConditions` (`management_types.go`), shared by `dataPlaneReady` and the WebUI status API across 8 conditions (NetDB minimum routers, `RouterInfo` and `LeaseSet2` publication, exploratory/client pools, floodfill advertisement).
 
@@ -17,35 +17,18 @@ Readiness checks live in `UnmetReadinessConditions` (`management_types.go`), sha
 
 ### Per-destination `destinationRuntime` (`destination_runtime.go`, `client_destination.go`)
 
-Each client destination owns an isolated `destinationRuntime` with its own tunnels, lookup manager, ratchet table, and route sender. When attached to an L7 `MigrationDomain` via `NewDestinationAsyncAttached`, it wires its `PreparedRouteSender` and inbound delivery callback into the shared `MigrationCoordinator` / `DomainRouteTable` instead of creating its own `TunnelNetwork`.
-
-```go
-type destinationRuntime struct {
-	name       string
-	local      *foundation.LocalDestination
-	session    *dataplane.RouterDestinationSession
-	ratchet    *dataplane.GarlicRatchetManager
-	limiter    *dataplane.RouterDestinationBandwidthLimiter
-	pool       *tunnel.Pool
-	build      *tunnel.BuildManager
-	maintainer *tunnel.PairedPoolMaintainer
-	health     *tunnel.Health
-	requests   *netdb.RequestManager
-	publisher  *destinationPublisher
-	sender     *router.StreamingTunnelSender
-}
-```
+Each client destination owns an isolated `destinationRuntime` (holding its `LocalDestination`, `RouterDestinationSession`, `GarlicRatchetManager`, TX/RX `bandwidth` / `rxBandwidth` limiters, tunnel `pool`, `build`, `maintainer`, `health`, private `requests`, `publisher`, and `StreamingTunnelSender`). When attached to an L7 `MigrationDomain` via `NewDestinationAsyncAttached`, it wires its `PreparedRouteSender` and inbound delivery callback into the shared `MigrationCoordinator` / `DomainRouteTable` instead of creating its own `TunnelNetwork`.
 
 Destination lookups (`muxRequestSender{private: true}`) always ride the destination's own outbound tunnels with an inbound gateway reply path and a single-use 8-byte ECIES reply tag. Teardown (`destinationRuntime.release`) cancels the destination context, waits for `maintainer`, `health`, `requests`, `build`, and `publisher` to exit, unregisters reply handlers, and wipes `sender`, `pool`, owner circuits in `tunnels`, `ratchet`, and `local`.
 
 ## Route preparation, transit dialing, and OBEP seeding
 
-### `StreamingTunnelSender` (`controlplane/internal/router/route_control.go`, `reply_control.go`)
+### `StreamingTunnelSender` (`controlplane/internal/router/route_control.go`, `reply_control.go`, `direct_fallback.go`)
 
-- Fast path: `PrepareDestination` checks a 5s / 128-entry `routeCache` to confirm `DestinationSession.PreparedRoutes()` already holds an unexpired `PreparedRoute` with an active outbound `CircuitToken` and live next-hop session. `SendTunnel` invokes single-lookup `SendTunnelWithReceipt` straight on L4. `RefreshLocalLeaseSet` updates `PreparedRouteSender.UpdateLocalLeaseSet` in place.
-- Coalesced preparation (`prepareRoute`): capped at 16 concurrent preparations, 64 cached routes, 256 waiters, and a 30s timeout. It fetches the `LeaseSet` via the destination's private `RequestManager` (or decrypts daily `EncryptedLeaseSet` under `RemoteELSContext`), picks the highest-priority key matching `OutboundCryptoTypes`, and ranks `Lease2` entries by RTT EWMA and packet loss. It then checks OBEP-to-IBGW transport compatibility across `{NTCP2, SSU2, VTLS, VQUIC}`, checks `FirstHop` reachability (evicting unreachable outbound circuits via `OnOutboundUnreachable`), seeds the OBEP with the remote gateway's `RouterInfo`, and installs the snapshot atomically via `InstallRouteWithReceipt`.
+- Fast path: `PrepareDestination` checks a 5s / 128-entry `routeCache` and `execution.HasFreshPreparedRoute` to confirm the destination's `PreparedRouteSender` already holds an unexpired `PreparedRoute` with an active outbound `CircuitToken` and live next-hop session. `SendTunnel` invokes single-lookup `SendTunnelWithReceipt` straight on L4. `RefreshLocalLeaseSet` updates `PreparedRouteSender.UpdateLocalLeaseSet` in place for valid local LeaseSets, or clears the snapshot and invalidates active routes if the local LeaseSet is missing or expired.
+- Coalesced preparation (`startPreparation` / `resolveRouteWithRevision`): capped at 16 concurrent preparations, 64 cached routes, 256 waiters, and a 30s timeout. It fetches the `LeaseSet` via the destination's private `RequestManager` (or decrypts daily `EncryptedLeaseSet` under `RemoteELSContext`), picks the highest-priority key matching `OutboundCryptoTypes`, and ranks `Lease2` entries by RTT EWMA and packet loss. It then checks OBEP-to-IBGW transport compatibility across `{NTCP2, SSU2, VTLS, VQUIC}`, checks `FirstHop` reachability (evicting unreachable outbound circuits via `OnOutboundUnreachable`), seeds the OBEP with the remote gateway's `RouterInfo`, and installs the snapshot atomically via `InstallRouteWithReceiptDeferred` (draining any displaced active route after releasing `remoteMu`).
 - Handshake helpers: `TryPreparedHandshake` lets inbound `SYN` bursts for confirmed routes bypass the 2-per-peer async preparation cap inline. `RotateSilent` rotates routes and refreshes cached plaintext or blinded `EncryptedLeaseSet2` records mid-handshake when `SYN`s stall. If concurrent handshakes detach an unconfirmed installation before send, `streamingHandshakeFeedback.SendTunnel` reacquires a fresh receipt up to 8 times on `RouterErrPreparedRouteMissing`.
-- Silent lease exclusion (`ObserveSilentHandshake`): marks `(remote, outboundCircuit, leaseGateway, leaseTunnelID)` failed for 10s on unanswered `SYN` or `NewSession`. After 2 distinct outbound circuits fail against the same remote lease, that lease is excluded across all local circuits; if every compatible pair fails, `refreshRemoteLeaseSet` runs one forced fresh DHT lookup.
+- Silent lease exclusion (`NoResponse` / `retireSilentRouteLocked`): excludes `(remote, outboundCircuit, leaseGateway, leaseTunnelID)` for the route's remaining validity (`receipt.Expires`) on unanswered `SYN` or `NewSession`, while transport or circuit send errors (`retireFailedRoute`) apply a 10s failure mark. After 2 distinct outbound circuits fail against the same remote lease, that lease is excluded across all local circuits; if every compatible pair fails, `refreshRemoteLeaseSet` runs one forced fresh DHT lookup.
 
 ### `TransitSessionConnector` (`transit_connector.go`)
 
@@ -53,7 +36,7 @@ Handles `OnTransitSessionMissing` strictly on participating hops (OBEP, particip
 
 ### Session-scoped OBEP `RouterInfo` seeding (`runtime/router_info_seeder.go`)
 
-Before sending tunnel-replied lookups, stores, paired inbound builds, or initial streaming packets, callers invoke `replyRouterInfoSeeds.seed` so the OBEP knows the remote inbound gateway's `RouterInfo`. It caches up to 128 compressed `DatabaseStore(RouterInfo)` payloads and tracks `(endpointHash, routerInfoSnapshotHash, transportSessionID)` tuples for 5m (max 1024 entries), coalescing concurrent callers. A reconnect changes `transportSessionID` and triggers a fresh seed; pre-delivery `RouterErrSessionUnavailable` clears the stale entry and retries once on a distinct existing session via `BorrowExistingSession`.
+Before sending tunnel-replied lookups, stores, paired inbound builds, or initial streaming packets, callers invoke `replyRouterInfoSeeds.seed` so the OBEP knows the remote inbound gateway's `RouterInfo`. It caches up to 128 compressed `DatabaseStore(RouterInfo)` payloads and tracks `{session, endpoint, snapshotID}` keys for 5m (max 1024 entries), coalescing concurrent callers. A reconnect changes the underlying `session` and triggers a fresh seed; pre-delivery `RouterErrSessionUnavailable` clears the stale entry and retries once on a distinct existing session via `BorrowExistingSession`.
 
 ## NetDB and tunnel builder tables
 

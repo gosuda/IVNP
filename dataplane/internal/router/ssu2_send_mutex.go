@@ -66,3 +66,18 @@ func (m *ssu2SendMutex) Unlock() {
 	}
 	m.waitMu.Unlock()
 }
+
+// ssu2TryMutex wraps sync.Mutex for non-blocking try-lock paths without heap
+// allocations or pointer fields.
+type ssu2TryMutex struct {
+	mu sync.Mutex
+}
+
+// +checklocksignore
+func (m *ssu2TryMutex) Lock() { m.mu.Lock() }
+
+// +checklocksignore
+func (m *ssu2TryMutex) TryLock() bool { return m.mu.TryLock() }
+
+// +checklocksignore
+func (m *ssu2TryMutex) Unlock() { m.mu.Unlock() }

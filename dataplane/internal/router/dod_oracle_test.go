@@ -267,7 +267,6 @@ type oracleSSU2Slot struct {
 	gen         uint64
 	payload     []byte
 	pns         []uint32
-	nackThrough uint32
 	nacks       uint8
 	windowBytes uint16
 	fastFlag    bool
@@ -390,44 +389,64 @@ func (o *ssu2SentSlotOracle) stepAck(t testing.TB, step int) {
 	sort.Slice(allPNs, func(i, j int) bool { return allPNs[i] < allPNs[j] })
 	numRanges := 1 + o.rng.IntN(3)
 	ranges := make([]dataplanessu2.ACKRange, 0, numRanges)
-	var highest uint32
 	for range numRanges {
 		i := o.rng.IntN(len(allPNs))
 		j := min(len(allPNs)-1, i+o.rng.IntN(4))
 		r := dataplanessu2.ACKRange{Start: allPNs[i], End: allPNs[j]}
 		ranges = append(ranges, r)
-		highest = max(highest, r.End)
 	}
 
 	gotFast := o.sess.acknowledge(ranges, o.now)
-	wantFast := o.applyOracleAck(ranges, highest)
+	wantFast := o.applyOracleAck(ranges)
 	if gotFast != wantFast {
 		t.Fatalf("step %d: acknowledge fastRetransmit=%t, want %t", step, gotFast, wantFast)
 	}
 }
 
-func (o *ssu2SentSlotOracle) applyOracleAck(ranges []dataplanessu2.ACKRange, highest uint32) bool {
-	wantFast := false
+func (o *ssu2SentSlotOracle) applyOracleAck(ranges []dataplanessu2.ACKRange) bool {
+	var topPNs [3]uint32
+	var topCount uint8
 	for idx, slot := range o.oracle {
 		matched := false
-		for _, pn := range slot.pns {
-			if acknowledgedBy(ranges, pn) {
+		var ackedPN uint32
+		for i := len(slot.pns) - 1; i >= 0; i-- {
+			if acknowledgedBy(ranges, slot.pns[i]) {
 				matched = true
+				ackedPN = slot.pns[i]
 				break
 			}
 		}
 		if matched {
+			insertTopAckedPN(&topPNs, &topCount, ackedPN)
 			delete(o.oracle, idx)
+		}
+	}
+	if topCount == 0 {
+		return false
+	}
+	wantFast := false
+	for _, slot := range o.oracle {
+		if slot.fastFlag {
 			continue
 		}
 		latest := slot.latestPN()
-		if latest < highest && slot.nackThrough < highest {
-			slot.nackThrough = highest
-			slot.nacks++
-			if slot.nacks == 3 {
-				slot.fastFlag = true
-				wantFast = true
+		var delta uint8
+		for i := range int(topCount) {
+			if topPNs[i] > latest {
+				delta++
+			} else {
+				break
 			}
+		}
+		if delta == 0 {
+			continue
+		}
+		if slot.nacks+delta >= 3 {
+			slot.nacks = 3
+			slot.fastFlag = true
+			wantFast = true
+		} else {
+			slot.nacks += delta
 		}
 	}
 	return wantFast
@@ -500,8 +519,8 @@ func (o *ssu2SentSlotOracle) verifySlotLocked(t testing.TB, step, idx int, want 
 	if got.gen != want.gen || int(got.pnCount) != len(want.pns) {
 		t.Fatalf("step %d: slot %d meta mismatch gen=(%d,%d) pnCount=(%d,%d)", step, idx, got.gen, want.gen, got.pnCount, len(want.pns))
 	}
-	if got.nacks != want.nacks || got.nackThrough != want.nackThrough {
-		t.Fatalf("step %d: slot %d nack mismatch got=(%d,%d) want=(%d,%d)", step, idx, got.nacks, got.nackThrough, want.nacks, want.nackThrough)
+	if got.nacks != want.nacks {
+		t.Fatalf("step %d: slot %d nack mismatch got=%d want=%d", step, idx, got.nacks, want.nacks)
 	}
 	if (got.flags&ssu2SentFlagFast != 0) != want.fastFlag {
 		t.Fatalf("step %d: slot %d fastFlag mismatch", step, idx)
@@ -546,7 +565,7 @@ func TestSSU2SentSlotDifferentialOracle(t *testing.T) {
 	}
 	o.verify(t, totalSteps)
 
-	// Explicitly exercise full 256-slot capacity, rejection on 257th retain, and
+	// Explicitly exercise full 512-slot capacity, rejection on 513th retain, and
 	// shrink back down to ssu2InitialTrackedPackets after draining.
 	sat := newSSU2SentSlotOracle()
 	for step := range ssu2MaxTrackedPackets + 2 {
