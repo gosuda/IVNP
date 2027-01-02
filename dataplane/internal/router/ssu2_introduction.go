@@ -5,8 +5,10 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/binary"
+	"errors"
 	"net"
 	"net/netip"
+	"sort"
 	"strconv"
 	"time"
 
@@ -919,4 +921,557 @@ func randomRelayNonce() (uint32, error) {
 			return nonce, nil
 		}
 	}
+}
+
+type ssu2RelayRequest struct {
+	ready       chan struct{}
+	err         error
+	timer       *time.Timer
+	endpoint    netip.AddrPort
+	address     ssu2PeerAddress
+	expiresNano int64
+	target      foundation.Hash
+	introducer  foundation.Hash
+	started     bool
+	completed   bool
+}
+
+type ssu2RelayForward struct {
+	alice   *ssu2TransportSession
+	charlie *ssu2TransportSession
+	// source is Alice's ssu2InboundSourceKey when the request arrived.
+	source      netip.Prefix
+	expiresNano int64
+}
+
+type ssu2RelayTagLease struct {
+	expiresNano int64
+	peer        foundation.Hash
+	tag         uint32
+	renewing    bool
+}
+
+// ssu2RelayIntroClaim records a RelayIntro nonce this router acted on as
+// Charlie, for replay suppression and the per-introducer rate limit.
+type ssu2RelayIntroClaim struct {
+	seenNano int64
+	bob      foundation.Hash
+}
+
+type ssu2DeferredRelayIntro struct {
+	bob         *ssu2TransportSession
+	timer       *time.Timer
+	intro       dataplanessu2.RelayIntro
+	expiresNano int64
+	attempt     uint8
+}
+
+// ssu2RelayStoreJob transfers a validated relay forward to the bounded
+// control-plane queue. Dynamically sized workers keep RouterInfo compression
+// out of the UDP receive loop.
+type ssu2RelayStoreJob struct {
+	nonce     uint32
+	request   dataplanessu2.RelayRequest
+	alice     *ssu2TransportSession
+	charlie   *ssu2TransportSession
+	aliceInfo foundation.NetworkDatabaseRouterInfo
+	localHash foundation.Hash
+}
+
+// ssu2RouterInfoStoreSnapshot holds immutable RouterInfo-store bytes shared
+// through SSU2Manager.routerInfoStores. storedNano orders eviction once the cache
+// reaches the session limit.
+type ssu2RouterInfoStoreSnapshot struct {
+	raw        []byte
+	compressed []byte
+	storedNano int64
+	hash       foundation.Hash
+}
+
+func (m *SSU2Manager) introducersRequired(_ bool) bool {
+	if m.disableIntroducers {
+		return false
+	}
+	bindings := m.currentBindings()
+	if bindings.LocalInfo == nil {
+		return false
+	}
+	options := bindings.LocalInfo.Snapshot().Options.Iterator()
+	for {
+		name, value, ok, err := options.Next()
+		if err != nil || !ok {
+			return true
+		}
+		if bytes.Equal(name, []byte("caps")) {
+			return !bytes.ContainsRune(value, 'R')
+		}
+	}
+}
+
+func (m *SSU2Manager) introducerCount(ipv6 bool) int {
+	if m == nil {
+		return 0
+	}
+	m.mu.RLock()
+	count := 0
+	for peer := range m.advertisedRelays {
+		session := m.sessionsByPeer[peer]
+		if session == nil {
+			continue
+		}
+		endpoint, ok := addrPortKey(session.remoteAddr())
+		if ok && endpoint.Addr().Is6() == ipv6 {
+			count++
+		}
+	}
+	m.mu.RUnlock()
+	return count
+}
+
+// RegisterIntroducer registers this manager as Bob for relayTag. The selected
+// Charlie must have a live native SSU2 session when a Relay Request arrives.
+func (m *SSU2Manager) RegisterIntroducer(relayTag uint32, charlie foundation.Hash) error {
+	if relayTag == 0 {
+		return ErrSSU2Introduction
+	}
+	m.mu.Lock()
+	m.introducers[relayTag] = charlie
+	m.mu.Unlock()
+	return nil
+}
+
+func (m *SSU2Manager) handleRelayTagRequest(session *ssu2TransportSession) {
+	if m.disableRelayGrants {
+		return
+	}
+	now := m.now()
+	nowNano := ssu2TimeNano(now)
+	m.mu.Lock()
+	lease, exists := m.relayGrants[session.peer]
+	if exists && lease.expiresNano <= nowNano {
+		delete(m.relayGrants, session.peer)
+		if m.introducers[lease.tag] == session.peer {
+			delete(m.introducers, lease.tag)
+		}
+		exists = false
+	}
+	if !exists && len(m.relayGrants) >= m.maxPending {
+		m.mu.Unlock()
+		return
+	}
+	if !exists {
+		for lease.tag == 0 {
+			tag, err := randomPacketNumber()
+			if err != nil {
+				m.mu.Unlock()
+				return
+			}
+			if _, collision := m.introducers[tag]; !collision {
+				lease.tag = tag
+			}
+		}
+	}
+	lease.peer = session.peer
+	expiresAt := now.Add(m.tokenLifetime)
+	lease.expiresNano = ssu2TimeNano(expiresAt)
+	m.relayGrants[session.peer] = lease
+	m.introducers[lease.tag] = session.peer
+	m.mu.Unlock()
+
+	var storage [32]byte
+	block, err := dataplanessu2.MarshalRelayTagBlock(storage[:0], dataplanessu2.RelayTag{Tag: lease.tag, Expiration: uint32(expiresAt.Unix())})
+	if err == nil {
+		_ = m.sendSessionData(session, block, true)
+	}
+}
+
+func (m *SSU2Manager) handleRelayTag(session *ssu2TransportSession, tag dataplanessu2.RelayTag) {
+	expires := time.Unix(int64(tag.Expiration), 0)
+	now := m.now()
+	if tag.Tag == 0 || !expires.After(now) || expires.Sub(now) > m.tokenLifetime {
+		return
+	}
+	nowNano := ssu2TimeNano(now)
+	expiresNano := ssu2TimeNano(expires)
+	changed := false
+	m.mu.Lock()
+	existing, exists := m.advertisedRelays[session.peer]
+	pendingUntil, requested := m.relayTagPending[session.peer]
+	handleRelayTagSelected := m.runningLocked() && requested && pendingUntil > nowNano
+	if handleRelayTagSelected {
+		handleRelayTagSelected = (exists || len(m.advertisedRelays) < ssu2RelayTarget)
+	}
+	if handleRelayTagSelected {
+		delete(m.relayTagPending, session.peer)
+		m.advertisedRelays[session.peer] = ssu2RelayTagLease{peer: session.peer, tag: tag.Tag, expiresNano: expiresNano}
+		changed = !exists || existing.tag != tag.Tag || existing.expiresNano != expiresNano
+		if changed {
+			m.relayRevision++
+		}
+	}
+	m.mu.Unlock()
+	if changed {
+		m.syncRelayTagPublication()
+	}
+	m.maintainIntroducers()
+}
+
+// RequestRelayTag negotiates a renewable relay lease on a live SSU2 session.
+func (m *SSU2Manager) RequestRelayTag(ctx context.Context, peer foundation.Hash) error {
+	if ctx ==
+		nil {
+		ctx = context.Background()
+	}
+
+	session, err := m.establish(ctx, peer)
+	if err != nil {
+		return err
+	}
+	m.mu.Lock()
+	if !m.runningLocked() {
+		m.mu.Unlock()
+		return ErrSSU2Session
+	}
+	m.relayTagPending[peer] = ssu2TimeNano(m.nowLocked().Add(m.timeout))
+	m.mu.Unlock()
+	if err = m.requestRelayTagOnSession(session); err != nil {
+		m.mu.Lock()
+		delete(m.relayTagPending, peer)
+		m.mu.Unlock()
+	}
+	return err
+}
+
+func (m *SSU2Manager) requestRelayTagOnSession(session *ssu2TransportSession) error {
+	var storage [8]byte
+	block, err := dataplanessu2.MarshalRelayTagRequestBlock(storage[:0], dataplanessu2.RelayTagRequest{})
+	if err != nil {
+		return err
+	}
+	return m.sendSessionData(session, block, true)
+}
+
+// RemoveIntroducer stops accepting new Relay Requests for relayTag.
+func (m *SSU2Manager) RemoveIntroducer(relayTag uint32) {
+	m.mu.Lock()
+	peer, found := m.introducers[relayTag]
+	delete(m.introducers, relayTag)
+	if found {
+		if lease, ok := m.relayGrants[peer]; ok && lease.tag == relayTag {
+			delete(m.relayGrants, peer)
+		}
+	}
+	m.mu.Unlock()
+}
+
+// ssu2IntroducerPublisher is implemented by the sole local RouterInfo owner.
+type ssu2IntroducerPublisher interface {
+	UpdateSSU2Introducers(context.Context, []SSU2Introducer) error
+}
+
+func (m *SSU2Manager) syncRelayTagPublication() {
+	m.mu.RLock()
+	queue := m.relayPublish
+	m.mu.RUnlock()
+	if queue == nil {
+		return
+	}
+	select {
+	case queue <- struct{}{}:
+	default:
+	}
+}
+
+func (m *SSU2Manager) relayPublicationSnapshot() (ssu2IntroducerPublisher, uint64, []SSU2Introducer) {
+	m.mu.RLock()
+	publisher, _ := m.bindings.LocalInfo.(ssu2IntroducerPublisher)
+	revision := m.relayRevision
+	if publisher == nil {
+		m.mu.RUnlock()
+		return nil, revision, nil
+	}
+	nowNano := ssu2TimeNano(m.nowLocked())
+	leases := make([]SSU2Introducer, 0, ssu2RelayTarget)
+	for _, lease := range m.advertisedRelays {
+		if lease.expiresNano > nowNano {
+			leases = append(leases, SSU2Introducer{Peer: lease.peer, RelayTag: lease.tag, Expiration: time.Unix(0, lease.expiresNano)})
+		}
+	}
+	m.mu.RUnlock()
+	sort.Slice(leases, func(i, j int) bool {
+		if leases[i].Expiration.Equal(leases[j].Expiration) {
+			return leases[i].RelayTag < leases[j].RelayTag
+		}
+		return leases[i].Expiration.Before(leases[j].Expiration)
+	})
+	if len(leases) > ssu2RelayTarget {
+		leases = leases[:ssu2RelayTarget]
+	}
+	return publisher, revision, leases
+}
+
+// +checklocksexclude:m.relayPublishMu
+// +checklocksexclude:m.mu
+func (m *SSU2Manager) publishRelaySnapshot(ctx context.Context) (bool, error) {
+	m.relayPublishMu.Lock()
+	defer m.relayPublishMu.Unlock()
+	publisher, revision, leases := m.relayPublicationSnapshot()
+	if publisher == nil {
+		return true, nil
+	}
+	if err := publisher.UpdateSSU2Introducers(ctx, leases); err != nil {
+		return false, err
+	}
+	m.mu.Lock()
+	m.publishedRevision = revision
+	current := m.relayRevision
+	m.mu.Unlock()
+	return current == revision, nil
+}
+
+func (m *SSU2Manager) relayPublicationLoop() {
+	defer m.wg.Done()
+	ctx := m.currentContext()
+	if ctx == nil {
+		return
+	}
+	backoff := ssu2RelayPublishMin
+	for {
+		select {
+		case <-m.contextDone():
+			return
+		case <-m.relayPublish:
+		}
+		for {
+			attemptTimeout := min(m.timeout, 5*time.Second)
+			if attemptTimeout <= 0 {
+				attemptTimeout = 5 * time.Second
+			}
+			attemptCtx, cancelAttempt := context.WithTimeout(ctx, attemptTimeout)
+			converged, err := m.publishRelaySnapshot(attemptCtx)
+			cancelAttempt()
+			if err == nil {
+				backoff = ssu2RelayPublishMin
+				if converged {
+					break
+				}
+				continue
+			}
+			if m.logger != nil && !errors.Is(err, context.Canceled) {
+				m.logger.Warn("SSU2 introducer publication retry", "error", err, "backoff", backoff)
+			}
+			timer := time.NewTimer(backoff)
+			select {
+			case <-timer.C:
+			case <-m.contextDone():
+				if !timer.Stop() {
+					<-timer.C
+				}
+				return
+			}
+			backoff = min(backoff*2, ssu2RelayPublishMax)
+		}
+	}
+}
+
+func (m *SSU2Manager) maintainIntroducers() {
+	now := m.now()
+	solicit := !m.disableIntroducers && m.introducersRequired(false)
+	type candidate struct {
+		peer    foundation.Hash
+		session *ssu2TransportSession
+	}
+	var candidates []candidate
+	changed := false
+	nowNano := ssu2TimeNano(now)
+	m.mu.Lock()
+	for peer, lease := range m.advertisedRelays {
+		if m.disableIntroducers || lease.expiresNano <= nowNano {
+			delete(m.advertisedRelays, peer)
+			changed = true
+		}
+	}
+	for peer, until := range m.relayTagPending {
+		if m.disableIntroducers || until <= nowNano {
+			delete(m.relayTagPending, peer)
+			if lease, ok := m.advertisedRelays[peer]; ok && lease.renewing {
+				lease.renewing = false
+				m.advertisedRelays[peer] = lease
+			}
+		}
+	}
+	if changed {
+		m.relayRevision++
+	}
+	pendingNew := 0
+	for peer := range m.relayTagPending {
+		if _, advertised := m.advertisedRelays[peer]; !advertised {
+			pendingNew++
+		}
+	}
+	needed := 0
+	if solicit {
+		needed = ssu2RelayTarget - len(m.advertisedRelays) - pendingNew
+	}
+	if needed > 0 {
+		for peer, session := range m.sessionsByPeer {
+			if _, exists := m.advertisedRelays[peer]; exists {
+				continue
+			}
+			if _, pending := m.relayTagPending[peer]; pending {
+				continue
+			}
+			candidates = append(candidates, candidate{peer: peer, session: session})
+		}
+		sort.Slice(candidates, func(i, j int) bool {
+			return bytes.Compare(candidates[i].peer[:], candidates[j].peer[:]) < 0
+		})
+		if len(candidates) > needed {
+			candidates = candidates[:needed]
+		}
+		pendingUntilNano := ssu2TimeNano(now.Add(m.timeout))
+		for _, selected := range candidates {
+			m.relayTagPending[selected.peer] = pendingUntilNano
+		}
+	}
+	m.mu.Unlock()
+	if changed {
+		m.syncRelayTagPublication()
+	}
+	for _, selected := range candidates {
+		if err := m.requestRelayTagOnSession(selected.session); err != nil {
+			m.mu.Lock()
+			delete(m.relayTagPending, selected.peer)
+			m.mu.Unlock()
+		}
+	}
+}
+
+// Introduce establishes target through an existing or newly-created session
+// with introducer. endpoint is Alice's reachable UDP endpoint advertised in
+// the signed Relay Request. relayTag is the tag target delegated to introducer
+// in target's RouterInfo.
+func (m *SSU2Manager) Introduce(ctx context.Context, introducer, target foundation.Hash, relayTag uint32, endpoint netip.AddrPort) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if relayTag == 0 || !validSSU2Endpoint(endpoint) || m.peers == nil {
+		return ErrSSU2Introduction
+	}
+	address, err := m.ssu2KeysForPeer(target)
+	if err != nil {
+		return err
+	}
+	introducerSession, err := m.establish(ctx, introducer)
+	if err != nil {
+		return err
+	}
+	nonce, err := randomRelayNonce()
+	if err != nil {
+		return err
+	}
+	request := dataplanessu2.RelayRequest{
+		Nonce:     nonce,
+		RelayTag:  relayTag,
+		Timestamp: uint32(m.now().Unix()),
+		Endpoint:  endpoint,
+	}
+	unsigned, err := dataplanessu2.RelayRequestSignatureInput(nil, introducer[:], target[:], request)
+	if err != nil {
+		return err
+	}
+	request.Signature, err = m.signSSU2Control(unsigned)
+	clear(unsigned)
+	if err != nil || len(request.Signature) == 0 {
+		return ErrSSU2Introduction
+	}
+	payload, err := dataplanessu2.MarshalRelayRequestBlock(nil, request)
+	if err != nil {
+		return err
+	}
+	responseTimeout := min(m.timeout, ssu2RelayResponseTimeout)
+	relay := &ssu2RelayRequest{
+		target:      target,
+		introducer:  introducer,
+		address:     address,
+		endpoint:    endpoint,
+		ready:       make(chan struct{}),
+		expiresNano: ssu2TimeNano(m.now().Add(responseTimeout)),
+	}
+	m.mu.Lock()
+	if !m.runningLocked() || len(m.relayRequests) >= m.maxPending {
+		m.mu.Unlock()
+		return ErrSSU2Introduction
+	}
+	if m.relayRequests[nonce] != nil {
+		m.mu.Unlock()
+		return ErrSSU2Introduction
+	}
+	m.relayRequests[nonce] = relay
+	relay.timer = time.AfterFunc(responseTimeout, func() {
+		m.mu.Lock()
+		m.finishRelayRequestLocked(nonce, relay, ErrSSU2Introduction)
+		m.mu.Unlock()
+	})
+	m.mu.Unlock()
+	if err = m.sendSessionData(introducerSession, payload, false); err != nil {
+		m.mu.Lock()
+		m.finishRelayRequestLocked(nonce, relay, err)
+		m.mu.Unlock()
+		return err
+	}
+	retryDelay := ssu2EstablishRetransmitDelay
+	retry := time.NewTimer(retryDelay)
+	defer retry.Stop()
+	for {
+		select {
+		case <-relay.ready:
+			if relay.err != nil {
+				return relay.err
+			}
+			_, returnErr := m.establishWithClaim(ctx, target, true)
+			return returnErr
+		case <-retry.C:
+			if err = m.sendSessionData(introducerSession, payload, false); err != nil {
+				m.mu.Lock()
+				m.finishRelayRequestLocked(nonce, relay, err)
+				m.mu.Unlock()
+				return err
+			}
+			retryDelay = min(2*retryDelay, responseTimeout)
+			retry.Reset(retryDelay)
+		case <-ctx.Done():
+			m.mu.Lock()
+			m.finishRelayRequestLocked(nonce, relay, ctx.Err())
+			m.mu.Unlock()
+			return ctx.Err()
+		case <-m.contextDone():
+			return ErrSSU2Session
+		}
+	}
+}
+
+// +checklocks:m.mu
+func (m *SSU2Manager) clearPeerRelayStateLocked(peer foundation.Hash) {
+	if lease, ok := m.relayGrants[peer]; ok {
+		delete(m.relayGrants, peer)
+		if m.introducers[lease.tag] == peer {
+			delete(m.introducers, lease.tag)
+		}
+	}
+	if _, ok := m.advertisedRelays[peer]; ok {
+		delete(m.advertisedRelays, peer)
+		m.relayRevision++
+		if m.relayPublish != nil {
+			select {
+			case m.relayPublish <- struct{}{}:
+			default:
+			}
+		}
+	}
+	delete(m.relayTagPending, peer)
 }
