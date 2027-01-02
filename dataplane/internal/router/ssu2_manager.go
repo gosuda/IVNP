@@ -605,6 +605,7 @@ func (m *SSU2Manager) syncInboundPendingCountLocked() {
 }
 
 var (
+	_ TransportManager     = (*SSU2Manager)(nil)
 	_ PeerAdmissionUpdater = (*SSU2Manager)(nil)
 	_ PeerDisconnector     = (*SSU2Manager)(nil)
 )
@@ -1687,5 +1688,3 @@ func randomUint64() (uint64, error) {
 	}
 	return binary.BigEndian.Uint64(bytes[:]), nil
 }
-
-var _ TransportManager = (*SSU2Manager)(nil)

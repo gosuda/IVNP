@@ -687,6 +687,7 @@ func (m *SSU2Manager) handleDataFromFast(session *ssu2TransportSession, destID u
 	}
 	if outcome.candidateRemote != nil {
 		var buf [16]byte
+		defer clear(buf[:])
 		if outcome.candidateSendProbe {
 			if probe, err := dataplanessu2.MarshalPathChallengeBlock(buf[:0], dataplanessu2.PathChallenge{Data: outcome.candidateProbe}); err == nil {
 				if err = m.sendSessionDataTo(session, outcome.candidateRemote, probe); err != nil {
@@ -731,8 +732,9 @@ func (m *SSU2Manager) handleDataFromFast(session *ssu2TransportSession, destID u
 		case dataplanessu2.BlockPathChallenge:
 			var buf [16]byte
 			if response, err := dataplanessu2.MarshalPathResponseBlock(buf[:0], dataplanessu2.PathResponse{Data: ctrl.pathChallenge}); err == nil {
-				_ = m.sendSessionData(session, response, false)
+				_ = m.sendSessionDataNonBlocking(session, response, false)
 			}
+			clear(buf[:])
 		}
 	}
 	if outcome.ackEliciting {
@@ -1028,12 +1030,13 @@ func (m *SSU2Manager) handleCandidatePathLocked(session *ssu2TransportSession, p
 // +checklocksexclude:session.sendMu
 // +checklocksexclude:m.mu
 func (m *SSU2Manager) sendSessionDataTo(session *ssu2TransportSession, remote net.Addr, payload []byte) error {
-	session.packetMu.Lock()
-	defer session.packetMu.Unlock()
-
+	if !session.packetMu.TryLock() {
+		return ErrSSU2SendStalled
+	}
 	session.sendMu.Lock()
 	if session.closing || !m.sessionLive(session) || session.nextPacket == 0 || session.send == nil {
 		session.sendMu.Unlock()
+		session.packetMu.Unlock()
 		return ErrSSU2Session
 	}
 	packetNumber := session.nextPacket
@@ -1044,11 +1047,14 @@ func (m *SSU2Manager) sendSessionDataTo(session *ssu2TransportSession, remote ne
 	}, payload)
 	if err != nil {
 		session.sendMu.Unlock()
+		session.packetMu.Unlock()
 		return err
 	}
 	session.nextPacket++
 	session.sendMu.Unlock()
-	return m.writeTo(packet, remote)
+	_, _, err = m.submitEgress(context.Background(), packet, remote, ssu2EgressOptions{nonBlocking: true})
+	session.packetMu.Unlock()
+	return err
 }
 
 func (m *SSU2Manager) sendData(session *ssu2TransportSession, payload []byte) error {
@@ -1140,9 +1146,10 @@ func (m *SSU2Manager) ackLoop() {
 }
 
 func (m *SSU2Manager) sendACK(session *ssu2TransportSession) error {
-	session.ackMu.Lock()
-	defer session.ackMu.Unlock()
-	return m.sendACKWithBuf(session, session.ackPayload[:], false)
+	var buf [3 + 5 + 2*dataplanessu2.MaxACKRanges]byte
+	err := m.sendACKWithBuf(session, buf[:], false)
+	clear(buf[:])
+	return err
 }
 
 func (m *SSU2Manager) sendACKNonBlocking(session *ssu2TransportSession) error {
@@ -1196,6 +1203,13 @@ func (m *SSU2Manager) sendSessionData(session *ssu2TransportSession, payload []b
 func (m *SSU2Manager) sendSessionDataQueued(session *ssu2TransportSession, payload []byte, reliable bool) error {
 	return m.sendSessionDataContext(context.Background(), session, payload, ssu2SessionDataOptions{
 		reliable: reliable,
+	})
+}
+
+func (m *SSU2Manager) sendSessionDataNonBlocking(session *ssu2TransportSession, payload []byte, reliable bool) error {
+	return m.sendSessionDataContext(context.Background(), session, payload, ssu2SessionDataOptions{
+		reliable:    reliable,
+		nonBlocking: true,
 	})
 }
 

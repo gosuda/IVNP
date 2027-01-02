@@ -21,11 +21,6 @@ import (
 
 type vquicTrackMode uint8
 
-var (
-	_ PeerAdmissionUpdater = (*VQUICManager)(nil)
-	_ PeerDisconnector     = (*VQUICManager)(nil)
-)
-
 const (
 	vquicTrackNone vquicTrackMode = iota
 	vquicTrackReliable

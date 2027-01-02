@@ -332,11 +332,7 @@ func (m *VQUICManager) openOutboundWithMode(ctx context.Context, peer foundation
 		if !installed && socketGen != 0 {
 			normRemote := normalizeVQUICRemote(remoteAddr)
 			m.mu.Lock()
-			retire := !m.socketGenInUseLocked(normRemote, socketGen)
-			if retire {
-				key := vquicZeroCIDKey{remote: normRemote, socketGen: socketGen}
-				m.retiringGen[key]++
-			}
+			retire := m.prepareRetireGenLocked(normRemote, socketGen)
 			m.mu.Unlock()
 			if retire {
 				m.finishRetireSessionGen(normRemote, socketGen)
@@ -1751,10 +1747,16 @@ func (m *VQUICManager) sweepExpiredInbound(nowNano int64) {
 	var expiredCIDs [][dataplanevquic.ConnIDLen]byte
 	m.mu.Lock()
 	for scid, pending := range m.inboundBySCID {
+		if pending == nil {
+			delete(m.inboundBySCID, scid)
+			continue
+		}
 		if nowNano <= pending.expiresAtNano {
 			continue
 		}
-		pending.state.Wipe()
+		if pending.state != nil {
+			pending.state.Wipe()
+		}
 		if len(pending.completedReply) == 0 || !pending.sessionInstalled {
 			if len(pending.completedReply) == 0 {
 				wipePendingHandshakeKeys(pending.state)
@@ -1771,6 +1773,9 @@ func (m *VQUICManager) sweepExpiredInbound(nowNano int64) {
 }
 
 func wipePendingHandshakeKeys(state *dataplanevquic.ServerHandshakeState) {
+	if state == nil {
+		return
+	}
 	if state.Client1RTT != nil {
 		state.Client1RTT.Wipe()
 	}

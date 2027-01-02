@@ -69,17 +69,19 @@ type ssu2InboundPending struct {
 	// +checklocks:reassemblyMu
 	reassembly *dataplanessu2.ConfirmedReassembler
 	// +checklocks:reassemblyMu
-	created []byte
-	timer   *time.Timer
+	createdLease *pool.Lease
+	timer        *time.Timer
 	// +checklocks:reassemblyMu
 	staged []ssu2StagedPacket
 
 	sendID uint64
 	// sequence orders entries by admission for oldest-first eviction.
-	sequence           uint64
-	requestHash        [sha256.Size]byte
+	sequence      uint64
+	requestDigest [8]byte
+	reassemblyMu  sync.Mutex
+	// +checklocks:reassemblyMu
+	createdLen         uint16
 	createdRetransmits uint8
-	reassemblyMu       sync.Mutex
 }
 
 // +checklocks:p.reassemblyMu
@@ -92,9 +94,10 @@ func (p *ssu2InboundPending) releaseSensitiveHeld() {
 		p.reassembly.ReleaseSensitive()
 		p.reassembly = nil
 	}
-	if len(p.created) > 0 {
-		clear(p.created)
-		p.created = nil
+	if p.createdLease != nil {
+		p.createdLease.ReleaseSensitive()
+		p.createdLease = nil
+		p.createdLen = 0
 	}
 	for i := range p.staged {
 		p.staged[i].lease.ReleaseSensitive()
@@ -733,22 +736,35 @@ func (m *SSU2Manager) handleSessionRequest(packet []byte, remote net.Addr, heade
 		return
 	}
 	if pending := m.inbound[header.DestinationID]; pending != nil && pending.sendID == header.SourceID {
-		var retransmitPending *ssu2InboundPending
-		if sameUDPAddress(pending.remote, remote) && pending.createdRetransmits < 3 {
-			reqHash := sha256.Sum256(packet)
-			if pending.requestHash == reqHash {
-				pending.createdRetransmits++
-				retransmitPending = pending
-			}
-		}
+		canRetransmit := sameUDPAddress(pending.remote, remote) && pending.createdRetransmits < 3
+		expectedDigest := pending.requestDigest
 		m.mu.Unlock()
-		if retransmitPending != nil {
-			var copyBuf [dataplanessu2.MaxIPv4PacketLen]byte
-			retransmitPending.reassemblyMu.Lock()
-			n := copy(copyBuf[:], retransmitPending.created)
-			retransmitPending.reassemblyMu.Unlock()
-			if n > 0 {
-				_ = m.writeTo(copyBuf[:n], remote)
+		if canRetransmit {
+			reqSum := sha256.Sum256(packet)
+			if [8]byte(reqSum[:8]) == expectedDigest {
+				var retransmitPending *ssu2InboundPending
+				m.mu.Lock()
+				if current := m.inbound[header.DestinationID]; current == pending && current.sendID == header.SourceID &&
+					sameUDPAddress(current.remote, remote) && current.createdRetransmits < 3 {
+					current.createdRetransmits++
+					retransmitPending = current
+				}
+				m.mu.Unlock()
+				if retransmitPending != nil {
+					var copyBuf [dataplanessu2.MaxIPv4PacketLen]byte
+					var n int
+					retransmitPending.reassemblyMu.Lock()
+					if retransmitPending.createdLease != nil && retransmitPending.createdLen > 0 {
+						if src, ok := retransmitPending.createdLease.Bytes(int(retransmitPending.createdLen)); ok {
+							n = copy(copyBuf[:], src)
+						}
+					}
+					retransmitPending.reassemblyMu.Unlock()
+					if n > 0 {
+						_ = m.writeTo(copyBuf[:n], remote)
+						clear(copyBuf[:n])
+					}
+				}
 			}
 		}
 		return
@@ -778,7 +794,7 @@ func (m *SSU2Manager) handleSessionRequest(packet []byte, remote net.Addr, heade
 		return
 	}
 	m.mu.Unlock()
-	reqHash := sha256.Sum256(packet)
+	reqSum := sha256.Sum256(packet)
 	responder, requestHeader, payload, err := dataplanessu2.ParseSessionRequest(packet, m.staticPrivate, m.introKey, m.networkID)
 	if err != nil || requestHeader != header || !m.timestampValid(payload) {
 		return
@@ -801,14 +817,29 @@ func (m *SSU2Manager) handleSessionRequest(packet []byte, remote net.Addr, heade
 	if err != nil {
 		return
 	}
+	defer clear(created)
+	var createdLease *pool.Lease
+	var createdLen uint16
+	if len(created) > 0 && len(created) <= dataplanessu2.MaxIPv4PacketLen {
+		if lease, ok := pool.AcquireLease(len(created)); ok {
+			if dst, ok := lease.Bytes(len(created)); ok {
+				copy(dst, created)
+				createdLease = lease
+				createdLen = uint16(len(created))
+			} else {
+				lease.Release()
+			}
+		}
+	}
 	pending := &ssu2InboundPending{
-		remote:      cloneUDPAddress(remote),
-		source:      source,
-		sendID:      header.SourceID,
-		responder:   responder,
-		reassembly:  dataplanessu2.NewConfirmedReassembler(responder),
-		created:     created,
-		requestHash: reqHash,
+		remote:        cloneUDPAddress(remote),
+		source:        source,
+		sendID:        header.SourceID,
+		responder:     responder,
+		reassembly:    dataplanessu2.NewConfirmedReassembler(responder),
+		createdLease:  createdLease,
+		createdLen:    createdLen,
+		requestDigest: [8]byte(reqSum[:8]),
 	}
 	var stale, displaced *ssu2InboundPending
 	defer func() {
@@ -1104,20 +1135,9 @@ func (m *SSU2Manager) processSessionConfirmedLocked(packet []byte, pending *ssu2
 	if pending.timer != nil {
 		pending.timer.Stop()
 	}
-	if pending.responder != nil {
-		pending.responder.ReleaseSensitive()
-		pending.responder = nil
-	}
-	if pending.reassembly != nil {
-		pending.reassembly.ReleaseSensitive()
-		pending.reassembly = nil
-	}
-	if len(pending.created) > 0 {
-		clear(pending.created)
-		pending.created = nil
-	}
 	staged := pending.staged
 	pending.staged = nil
+	pending.releaseSensitiveHeld()
 	return ssu2ConfirmedPostInstall{
 		session:          session,
 		superseded:       superseded,
@@ -1531,6 +1551,8 @@ func (m *SSU2Manager) retryToken(remote net.Addr, destinationID, sourceID, bucke
 	return token, nil
 }
 
+const ssu2CrossedDrainTTL = 3 * time.Second
+
 // installSessionLocked installs a freshly authenticated session. Crossed
 // handshakes produce one session per direction; both peers must converge on
 // the same canonical winner or each keeps the session the other dropped. The
@@ -1539,8 +1561,7 @@ func (m *SSU2Manager) retryToken(remote net.Addr, destinationID, sourceID, bucke
 // can drain its congestion window before discarding it. A displaced session
 // is removed from sessionsByID and returned so callers can release it after
 // dropping m.mu.
-const ssu2CrossedDrainTTL = 3 * time.Second
-
+//
 // +checklocks:m.mu
 func (m *SSU2Manager) installSessionLocked(session *ssu2TransportSession) (displaced *ssu2TransportSession, ok bool) {
 	if !m.runningLocked() || m.sessionsByID[session.receiveID] != nil {

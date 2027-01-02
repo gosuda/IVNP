@@ -305,6 +305,11 @@ var _ SessionRoamingResetter = (*VQUICManager)(nil)
 
 var _ NTCP2PeerInspector = (*VQUICManager)(nil)
 
+var (
+	_ PeerAdmissionUpdater = (*VQUICManager)(nil)
+	_ PeerDisconnector     = (*VQUICManager)(nil)
+)
+
 // NewVQUICManager constructs a VQUIC transport manager without opening sockets.
 // It rejects NetworkID == 2 unless config.AllowPublicNetwork is true.
 func NewVQUICManager(config VQUICManagerConfig) (*VQUICManager, error) {
@@ -703,13 +708,11 @@ func (m *VQUICManager) Close() error {
 			m.metrics.SetTransportVQUICSessions(0)
 		}
 		for _, pending := range m.inboundBySCID {
+			if pending == nil || pending.state == nil {
+				continue
+			}
 			pending.state.Wipe()
-			if pending.state.Client1RTT != nil {
-				pending.state.Client1RTT.Wipe()
-			}
-			if pending.state.Server1RTT != nil {
-				pending.state.Server1RTT.Wipe()
-			}
+			wipePendingHandshakeKeys(pending.state)
 		}
 		clear(m.inboundBySCID)
 		m.inboundPendingCount.Store(0)
@@ -1090,7 +1093,8 @@ func (m *VQUICManager) resetSessions(clearClientTickets bool) int {
 	}
 	m.mu.Lock()
 	m.resetGen.Add(1)
-	sessions := make([]*vquicSession, 0, len(m.sessionsByPeer)+len(m.drainingByPeer))
+	activeCount := len(m.sessionsByPeer)
+	sessions := make([]*vquicSession, 0, activeCount+len(m.drainingByPeer))
 	for peer, sess := range m.sessionsByPeer {
 		sessions = append(sessions, sess)
 		delete(m.sessionsByPeer, peer)
@@ -1123,13 +1127,19 @@ func (m *VQUICManager) resetSessions(clearClientTickets bool) int {
 	m.drainingCount.Store(0)
 	if m.metrics != nil {
 		m.metrics.SetTransportVQUICSessions(0)
-		for range len(sessions) {
+		for range activeCount {
 			m.metrics.IncTransportDisconnections()
 		}
 	}
 	var expiredInboundCIDs [][dataplanevquic.ConnIDLen]byte
 	for scid, pending := range m.inboundBySCID {
-		pending.state.Wipe()
+		if pending == nil {
+			delete(m.inboundBySCID, scid)
+			continue
+		}
+		if pending.state != nil {
+			pending.state.Wipe()
+		}
 		if len(pending.completedReply) == 0 || !pending.sessionInstalled {
 			if len(pending.completedReply) == 0 {
 				wipePendingHandshakeKeys(pending.state)
@@ -1196,16 +1206,25 @@ func (m *VQUICManager) socketGenInUseLocked(remote netip.AddrPort, gen uint64) b
 }
 
 // +checklocks:m.mu
-func (m *VQUICManager) prepareRetireSessionGenLocked(sess *vquicSession) bool {
-	if sess == nil || sess.socketGen == 0 || !sess.socketRemote.IsValid() {
+func (m *VQUICManager) prepareRetireGenLocked(remote netip.AddrPort, gen uint64) bool {
+	if gen == 0 || !remote.IsValid() {
 		return false
 	}
-	if m.socketGenInUseLocked(sess.socketRemote, sess.socketGen) {
+	norm := normalizeVQUICRemote(remote)
+	if m.socketGenInUseLocked(norm, gen) {
 		return false
 	}
-	key := vquicZeroCIDKey{remote: sess.socketRemote, socketGen: sess.socketGen}
+	key := vquicZeroCIDKey{remote: norm, socketGen: gen}
 	m.retiringGen[key]++
 	return true
+}
+
+// +checklocks:m.mu
+func (m *VQUICManager) prepareRetireSessionGenLocked(sess *vquicSession) bool {
+	if sess == nil {
+		return false
+	}
+	return m.prepareRetireGenLocked(sess.socketRemote, sess.socketGen)
 }
 
 func (m *VQUICManager) finishRetireSessionGen(remote netip.AddrPort, gen uint64) {

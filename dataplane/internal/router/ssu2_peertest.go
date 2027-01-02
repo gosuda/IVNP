@@ -31,7 +31,13 @@ type PeerTestResult struct {
 	Diagnostic string
 }
 
-// ssu2PeerTestState records only authenticated observations. It is bounded by
+const (
+	ssu2PeerTestRoleAlice uint8 = iota + 1
+	ssu2PeerTestRoleBob
+	ssu2PeerTestRoleCharlie
+)
+
+// ssu2PeerTestState records only authenticated observations, bounded by m.maxPending.
 type ssu2PeerTestState struct {
 	message4         *dataplanessu2.PeerTestBlock
 	message5         *dataplanessu2.PeerTestBlock
@@ -44,6 +50,7 @@ type ssu2PeerTestState struct {
 	message7Source   netip.AddrPort
 	expiresNano      int64
 	nonce            uint32
+	role             uint8
 	message6Received bool
 	message6Sent     bool
 	message5Verified bool
@@ -51,6 +58,22 @@ type ssu2PeerTestState struct {
 	alice            foundation.Hash
 	charlie          foundation.Hash
 	message5Peer     foundation.Hash
+}
+
+func (s *ssu2PeerTestState) effectiveRole(local foundation.Hash) uint8 {
+	if s.role != 0 {
+		return s.role
+	}
+	if s.alice == local && s.bob != local && s.charlie != local {
+		return ssu2PeerTestRoleAlice
+	}
+	if s.bob == local && s.alice != local && s.charlie != local {
+		return ssu2PeerTestRoleBob
+	}
+	if s.charlie == local && s.alice != local && s.bob != local {
+		return ssu2PeerTestRoleCharlie
+	}
+	return 0
 }
 
 type ssu2PeerTestEvidence struct {
@@ -313,7 +336,7 @@ func (m *SSU2Manager) StartPeerTest(ctx context.Context, bob foundation.Hash) er
 		return err
 	}
 	state := &ssu2PeerTestState{
-		nonce: nonce, bob: bob, alice: bindings.LocalInfo.Hash(), endpoint: endpoint,
+		nonce: nonce, role: ssu2PeerTestRoleAlice, bob: bob, alice: bindings.LocalInfo.Hash(), endpoint: endpoint,
 		expiresNano: ssu2TimeNano(m.now().Add(m.timeout)),
 	}
 	m.mu.Lock()
@@ -400,7 +423,7 @@ func (m *SSU2Manager) handlePeerTestOne(alice *ssu2TransportSession, test datapl
 		return
 	}
 	state := &ssu2PeerTestState{
-		nonce: test.Nonce, bob: bindings.LocalInfo.Hash(), alice: alice.peer,
+		nonce: test.Nonce, role: ssu2PeerTestRoleBob, bob: bindings.LocalInfo.Hash(), alice: alice.peer,
 		charlie: charlie.peer, endpoint: test.Address, expiresNano: ssu2TimeNano(m.now().Add(m.timeout)),
 	}
 	m.mu.Lock()
@@ -424,11 +447,13 @@ func (m *SSU2Manager) handlePeerTestTwo(bob *ssu2TransportSession, test dataplan
 	if m.disablePeerTestHelper {
 		return
 	}
-	if !test.HasHash || !m.verifyPeerTest(test.Hash, bob.peer, foundation.Hash{}, test) {
-		return
-	}
 	bindings := m.currentBindings()
 	if bindings.LocalInfo == nil {
+		return
+	}
+	localHash := bindings.LocalInfo.Hash()
+	if !test.HasHash || test.Hash == localHash || test.Hash == bob.peer ||
+		!m.verifyPeerTest(test.Hash, bob.peer, foundation.Hash{}, test) {
 		return
 	}
 	response := dataplanessu2.PeerTestBlock{Message: 3, Nonce: test.Nonce, Timestamp: uint32(m.now().Unix()), Address: test.Address}
@@ -442,7 +467,7 @@ func (m *SSU2Manager) handlePeerTestTwo(bob *ssu2TransportSession, test dataplan
 		return
 	}
 	state := &ssu2PeerTestState{
-		nonce: test.Nonce, bob: bob.peer, alice: test.Hash, charlie: bindings.LocalInfo.Hash(),
+		nonce: test.Nonce, role: ssu2PeerTestRoleCharlie, bob: bob.peer, alice: test.Hash, charlie: localHash,
 		endpoint: test.Address, expiresNano: ssu2TimeNano(m.now().Add(m.timeout)),
 	}
 	m.mu.Lock()
@@ -473,8 +498,12 @@ func (m *SSU2Manager) handlePeerTestThree(charlie *ssu2TransportSession, test da
 	state := m.peerTests[test.Nonce]
 	bindings := m.bindings
 	m.mu.RUnlock()
-	if state == nil || bindings.LocalInfo == nil || state.charlie != charlie.peer ||
-		!m.verifyPeerTest(charlie.peer, bindings.LocalInfo.Hash(), state.alice, test) {
+	if state == nil || bindings.LocalInfo == nil {
+		return
+	}
+	localHash := bindings.LocalInfo.Hash()
+	if state.effectiveRole(localHash) != ssu2PeerTestRoleBob || state.charlie != charlie.peer ||
+		!m.verifyPeerTest(charlie.peer, localHash, state.alice, test) {
 		return
 	}
 	m.mu.RLock()
@@ -493,15 +522,27 @@ func (m *SSU2Manager) handlePeerTestThree(charlie *ssu2TransportSession, test da
 func (m *SSU2Manager) handlePeerTestFour(bob *ssu2TransportSession, test dataplanessu2.PeerTestBlock) {
 	m.mu.RLock()
 	state := m.peerTests[test.Nonce]
-	if state == nil || state.bob != bob.peer || !test.HasHash {
+	bindings := m.bindings
+	if state == nil || bindings.LocalInfo == nil || state.bob != bob.peer || !test.HasHash {
+		m.mu.RUnlock()
+		return
+	}
+	localHash := bindings.LocalInfo.Hash()
+	if state.effectiveRole(localHash) != ssu2PeerTestRoleAlice {
 		m.mu.RUnlock()
 		return
 	}
 	alice := state.alice
 	m.mu.RUnlock()
+	if test.Code == 0 && (test.Hash == localHash || test.Hash == bob.peer || test.Hash == (foundation.Hash{})) {
+		return
+	}
 	verifier := test.Hash
 	if test.Code != 0 && test.Code < 64 && verifier == (foundation.Hash{}) {
 		verifier = state.bob
+	}
+	if test.Code != 0 && test.Code >= 64 && (test.Hash == localHash || test.Hash == bob.peer || test.Hash == (foundation.Hash{})) {
+		return
 	}
 	if !m.verifyPeerTest(verifier, state.bob, alice, test) {
 		return
@@ -547,25 +588,26 @@ func (m *SSU2Manager) handleOutOfSessionPeerTest(test dataplanessu2.PeerTestBloc
 		return false
 	}
 	local := m.bindings.LocalInfo.Hash()
+	role := state.effectiveRole(local)
 	stateAlice := state.alice
 	stateBob := state.bob
 	var expected foundation.Hash
 	var expectedEndpoint netip.AddrPort
 	switch test.Message {
 	case 5:
-		if state.alice != local {
+		if role != ssu2PeerTestRoleAlice {
 			m.mu.RUnlock()
 			return false
 		}
 		expected = state.charlie
 	case 7:
-		if state.alice != local || state.charlie == (foundation.Hash{}) {
+		if role != ssu2PeerTestRoleAlice || state.charlie == (foundation.Hash{}) {
 			m.mu.RUnlock()
 			return false
 		}
 		expected = state.charlie
 	case 6:
-		if state.charlie != local || state.alice == (foundation.Hash{}) {
+		if role != ssu2PeerTestRoleCharlie || state.alice == (foundation.Hash{}) {
 			m.mu.RUnlock()
 			return false
 		}
@@ -669,7 +711,7 @@ func (m *SSU2Manager) sendPeerTestBlock(session *ssu2TransportSession, test data
 	if err != nil {
 		return err
 	}
-	return m.sendSessionData(session, payload, true)
+	return m.sendSessionDataNonBlocking(session, payload, true)
 }
 
 func (m *SSU2Manager) sendPeerTestReject(alice *ssu2TransportSession, request dataplanessu2.PeerTestBlock, code uint8) {
@@ -804,7 +846,7 @@ func (m *SSU2Manager) expirePeerTest(nonce uint32, state *ssu2PeerTestState) {
 		m.mu.Unlock()
 		return
 	}
-	isAlice := m.bindings.LocalInfo != nil && state.alice == m.bindings.LocalInfo.Hash()
+	isAlice := m.bindings.LocalInfo != nil && state.effectiveRole(m.bindings.LocalInfo.Hash()) == ssu2PeerTestRoleAlice
 	if !isAlice {
 		delete(m.peerTests, nonce)
 		if state.timer != nil {
@@ -877,7 +919,7 @@ func (m *SSU2Manager) peerTestResultLocked(state *ssu2PeerTestState, final bool)
 
 func (m *SSU2Manager) completePeerTest(state *ssu2PeerTestState, result PeerTestResult) {
 	m.mu.Lock()
-	if !m.runningLocked() || m.peerTests[state.nonce] != state {
+	if m.closed || m.peerTests[state.nonce] != state {
 		m.mu.Unlock()
 		return
 	}

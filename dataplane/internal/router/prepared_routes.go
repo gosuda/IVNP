@@ -308,6 +308,17 @@ func (s *PreparedRouteSender) InstallConfirmedRouteWithReceipt(route PreparedRou
 	return s.installRoute(route, true)
 }
 
+// InstallConfirmedRouteWithReceiptDeferred atomically installs a confirmed
+// route and returns a non-nil retire function when a displaced route still has
+// active in-flight sends. Callers holding higher-level locks must invoke retire
+// after releasing those locks.
+//
+// +checklocksexclude:s.lifecycleMu
+// +checklocksexclude:s.routesMu
+func (s *PreparedRouteSender) InstallConfirmedRouteWithReceiptDeferred(route PreparedRoute) (PreparedRouteReceipt, func(), error) {
+	return s.installRouteDeferred(route, true)
+}
+
 // +checklocksexclude:s.lifecycleMu
 // +checklocksexclude:s.routesMu
 func (s *PreparedRouteSender) installRoute(route PreparedRoute, confirmed bool) (PreparedRouteReceipt, error) {

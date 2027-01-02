@@ -411,21 +411,29 @@ func (s *StreamingTunnelSender) installProbeRouteAtSnapshotBoundary(ctx context.
 
 func (s *StreamingTunnelSender) installRouteWithReceiptAtSnapshotBoundary(ctx context.Context, route dataplane.RouterPreparedRoute, snap resolvedLeaseSet2Snapshot) (dataplane.RouterPreparedRouteReceipt, error) {
 	var receipt dataplane.RouterPreparedRouteReceipt
+	var retirePrevious func()
 	err := s.installAtSnapshotBoundary(ctx, snap, route.Gateway, func() error {
 		var installErr error
-		receipt, installErr = s.execution.InstallRouteWithReceipt(route)
+		receipt, retirePrevious, installErr = s.execution.InstallRouteWithReceiptDeferred(route)
 		return installErr
 	})
+	if retirePrevious != nil {
+		retirePrevious()
+	}
 	return receipt, err
 }
 
 func (s *StreamingTunnelSender) installConfirmedRouteAtSnapshotBoundary(ctx context.Context, route dataplane.RouterPreparedRoute, snap resolvedLeaseSet2Snapshot) (dataplane.RouterPreparedRouteReceipt, error) {
 	var receipt dataplane.RouterPreparedRouteReceipt
+	var retirePrevious func()
 	err := s.installAtSnapshotBoundary(ctx, snap, route.Gateway, func() error {
 		var installErr error
-		receipt, installErr = s.execution.InstallConfirmedRouteWithReceipt(route)
+		receipt, retirePrevious, installErr = s.execution.InstallConfirmedRouteWithReceiptDeferred(route)
 		return installErr
 	})
+	if retirePrevious != nil {
+		retirePrevious()
+	}
 	return receipt, err
 }
 

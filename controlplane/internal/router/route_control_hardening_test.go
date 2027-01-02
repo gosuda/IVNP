@@ -76,12 +76,15 @@ func TestStreamingTunnelSenderRefreshLocalLeaseSetInvalidatesOnExpiry(t *testing
 	}
 	t.Cleanup(sender.ReleaseSensitive)
 
-	// Prepare and verify route is active while local LeaseSet is valid.
 	if err := sender.PrepareDestination(t.Context(), remote.Hash); err != nil {
 		t.Fatalf("PrepareDestination: %v", err)
 	}
-	if _, ok := sender.execution.RouteReceipt(remote.Hash); !ok {
-		t.Fatal("prepared route missing before local LeaseSet expiry")
+	sender.remoteMu.RLock()
+	genBefore := sender.generation
+	pubBefore := sender.localPublication
+	sender.remoteMu.RUnlock()
+	if pubBefore == (foundation.Hash{}) {
+		t.Fatal("expected non-zero localPublication before expiry")
 	}
 
 	// Advance clock past local LeaseSet EndDate (5000) WITHOUT replacing the stored LeaseSet bytes.
@@ -89,8 +92,23 @@ func TestStreamingTunnelSenderRefreshLocalLeaseSetInvalidatesOnExpiry(t *testing
 	if err := sender.RefreshLocalLeaseSet(); err != nil {
 		t.Fatalf("RefreshLocalLeaseSet after expiry: %v", err)
 	}
-	if _, ok := sender.execution.RouteReceipt(remote.Hash); ok {
-		t.Fatal("RefreshLocalLeaseSet failed to invalidate route when existing local LeaseSet expired")
+	sender.remoteMu.RLock()
+	genAfter := sender.generation
+	pubAfter := sender.localPublication
+	sender.remoteMu.RUnlock()
+	if genAfter != genBefore+1 || pubAfter != (foundation.Hash{}) {
+		t.Fatalf("after expired RefreshLocalLeaseSet: gen=%d->%d pub=%x, want gen+1 and zero pub", genBefore, genAfter, pubAfter)
+	}
+
+	// Repeated call while still expired must be idempotent and not bump generation again.
+	if err := sender.RefreshLocalLeaseSet(); err != nil {
+		t.Fatalf("second RefreshLocalLeaseSet after expiry: %v", err)
+	}
+	sender.remoteMu.RLock()
+	genSecond := sender.generation
+	sender.remoteMu.RUnlock()
+	if genSecond != genAfter {
+		t.Fatalf("repeated expired RefreshLocalLeaseSet bumped generation %d -> %d", genAfter, genSecond)
 	}
 }
 
@@ -105,7 +123,11 @@ func TestStreamingTunnelSenderReleaseSensitiveNoDeadlockDuringRouteDrain(t *test
 		if err != nil {
 			t.Fatal(err)
 		}
-		remote, err := foundation.GenerateLocalAddress()
+		remote1, err := foundation.GenerateLocalAddress()
+		if err != nil {
+			t.Fatal(err)
+		}
+		remote2, err := foundation.GenerateLocalAddress()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -116,19 +138,29 @@ func TestStreamingTunnelSenderReleaseSensitiveNoDeadlockDuringRouteDrain(t *test
 			TunnelID: 7,
 			EndDate:  90000,
 		})
-		storeControlLegacyLeaseSetFor(t, database, owner, remote, foundation.NetworkDatabaseLease{
+		storeControlLegacyLeaseSetFor(t, database, owner, remote1, foundation.NetworkDatabaseLease{
 			Gateway:  foundation.Hash{4},
 			TunnelID: 5,
+			EndDate:  100000,
+		})
+		storeControlLegacyLeaseSetFor(t, database, owner, remote2, foundation.NetworkDatabaseLease{
+			Gateway:  foundation.Hash{8},
+			TunnelID: 9,
 			EndDate:  100000,
 		})
 
 		const now = uint64(1000)
 		wire := &blockingControlTunnelSender{
-			onSend: func() {
+			onSend: func(ctx context.Context) error {
 				if blockFirst.CompareAndSwap(true, false) {
 					close(entered)
-					<-release
+					select {
+					case <-release:
+					case <-ctx.Done():
+						return ctx.Err()
+					}
 				}
+				return nil
 			},
 		}
 		runtime := dataplane.TunnelNewRuntime(dataplane.TunnelRuntimeConfig{Sender: wire, Now: func() uint64 { return now }})
@@ -153,6 +185,7 @@ func TestStreamingTunnelSenderReleaseSensitiveNoDeadlockDuringRouteDrain(t *test
 		}
 		defer func() { _ = requests.Close() }()
 
+		// RouteCapacity = 1 forces installing remote2 to evict active remote1 via InstallRouteWithReceiptDeferred.
 		sender, err := NewStreamingTunnelSender(StreamingTunnelSenderConfig{
 			Owner:               owner,
 			Database:            database,
@@ -161,6 +194,7 @@ func TestStreamingTunnelSenderReleaseSensitiveNoDeadlockDuringRouteDrain(t *test
 			Tunnels:             runtime,
 			Garlic:              dataplane.GarlicNewSessionManager(dataplane.GarlicSessionManagerConfig{}),
 			Now:                 func() uint64 { return now },
+			RouteCapacity:       1,
 			PreparationCapacity: 2,
 			WaiterCapacity:      4,
 		})
@@ -168,55 +202,55 @@ func TestStreamingTunnelSenderReleaseSensitiveNoDeadlockDuringRouteDrain(t *test
 			t.Fatal(err)
 		}
 
-		// Install initial route and park an active send on it.
-		if err := sender.PrepareDestination(t.Context(), remote.Hash); err != nil {
+		if err := sender.PrepareDestination(t.Context(), remote1.Hash); err != nil {
 			t.Fatal(err)
 		}
 		blockFirst.Store(true)
 		sendDone := make(chan error, 1)
 		go func() {
 			sendDone <- sender.SendTunnel(t.Context(), dataplane.StreamingTunnelDelivery{
-				From: owner, To: remote.Hash, Protocol: 6, Payload: []byte("in-flight"),
+				From: owner, To: remote1.Hash, Protocol: 6, Payload: []byte("in-flight"),
 			})
 		}()
 		<-entered
 
-		// Trigger a concurrent replacement install (via fresh LeaseSet + PrepareDestination)
-		// while the old send is still active: remoteMu must NOT be held across active.Wait().
-		storeControlLegacyLeaseSetFor(t, database, owner, remote, foundation.NetworkDatabaseLease{
-			Gateway:  foundation.Hash{8},
-			TunnelID: 9,
-			EndDate:  100000,
-		})
+		// Prepare remote2: this evicts remote1 (which has an active send in flight).
+		// With InstallRouteWithReceiptDeferred, PrepareDestination must return immediately
+		// and remoteMu must NOT be held while the background worker drains remote1.
 		prepDone := make(chan error, 1)
 		go func() {
-			prepDone <- sender.PrepareDestination(t.Context(), remote.Hash)
+			prepDone <- sender.PrepareDestination(t.Context(), remote2.Hash)
 		}()
 		synctest.Wait()
-
-		// Acquire remoteMu to prove the replacement preparation did NOT hold remoteMu while draining previous.
+		if err := <-prepDone; err != nil {
+			t.Fatalf("PrepareDestination(remote2) while remote1 active: %v", err)
+		}
 		sender.remoteMu.Lock()
 		sender.remoteMu.Unlock()
 
-		// Release the parked send and verify ReleaseSensitive finishes cleanly.
-		once.Do(func() { close(release) })
-		if err := <-sendDone; err != nil {
-			t.Fatalf("parked SendTunnel: %v", err)
+		// Launch ReleaseSensitive concurrently while remote1's send and deferred
+		// retirement are still active. ReleaseSensitive cancels sendCtx and signals
+		// execution.BeginRelease(), unblocking the parked send, draining the
+		// deferred retirement, and returning without deadlocking.
+		releaseDone := make(chan struct{})
+		go func() {
+			sender.ReleaseSensitive()
+			close(releaseDone)
+		}()
+		<-releaseDone
+		if err := <-sendDone; err == nil {
+			t.Fatal("expected parked SendTunnel to abort when ReleaseSensitive canceled preparation")
 		}
-		if err := <-prepDone; err != nil {
-			t.Fatalf("replacement PrepareDestination: %v", err)
-		}
-		sender.ReleaseSensitive()
 	})
 }
 
 type blockingControlTunnelSender struct {
-	onSend func()
+	onSend func(context.Context) error
 }
 
-func (s *blockingControlTunnelSender) Send(_ context.Context, _ foundation.Hash, _ foundation.I2NPMessage) error {
+func (s *blockingControlTunnelSender) Send(ctx context.Context, _ foundation.Hash, _ foundation.I2NPMessage) error {
 	if s.onSend != nil {
-		s.onSend()
+		return s.onSend(ctx)
 	}
 	return nil
 }

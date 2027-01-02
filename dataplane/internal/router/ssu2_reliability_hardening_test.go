@@ -820,3 +820,197 @@ func TestSSU2RetryTokenAndSessionCreatedUnmapIPv4MappedIPv6(t *testing.T) {
 		t.Fatalf("IPv4-mapped IPv6 was not encoded as 6-byte IPv4 BlockAddress: %x", pMapped)
 	}
 }
+
+func TestSSU2PeerTestRoleGuardsBlockHelperToAliceSpoofingAndReflection(t *testing.T) {
+	now := time.Now()
+	var results atomic.Int32
+	charlieLocal, charlieStatic, charlieIntro := newSSU2TestLocal(t, "198.51.100.20:23456")
+	bobLocal, _, _ := newSSU2TestLocal(t, "198.51.100.21:23457")
+	peers := newTransportTestPeers()
+	if err := peers.AdmitRouterInfo(bobLocal.Snapshot(), uint64(now.UnixMilli())); err != nil {
+		t.Fatal(err)
+	}
+	if err := peers.AdmitRouterInfo(charlieLocal.Snapshot(), uint64(now.UnixMilli())); err != nil {
+		t.Fatal(err)
+	}
+	mgr, err := NewSSU2Manager(SSU2ManagerConfig{
+		NetworkID:        2,
+		Peers:            peers,
+		StaticPrivate:    charlieStatic,
+		IntroKey:         charlieIntro,
+		HandshakeTimeout: time.Second,
+		OnPeerTestResult: func(PeerTestResult) {
+			results.Add(1)
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr.mu.Lock()
+	mgr.started = true
+	mgr.ctx = t.Context()
+	mgr.bindings = TransportBindings{LocalInfo: charlieLocal, Clock: transportTestClock{now: now}}
+	// Install a Charlie-role helper entry for remote Alice A via Bob B.
+	aliceHash := foundation.Hash{0xaa}
+	helperState := &ssu2PeerTestState{
+		nonce:       9001,
+		role:        ssu2PeerTestRoleCharlie,
+		bob:         bobLocal.Hash(),
+		alice:       aliceHash,
+		charlie:     charlieLocal.Hash(),
+		expiresNano: ssu2TimeNano(now.Add(time.Minute)),
+	}
+	mgr.peerTests[helperState.nonce] = helperState
+	mgr.mu.Unlock()
+
+	bobHash := bobLocal.Hash()
+	charlieHash := charlieLocal.Hash()
+	bobSession := &ssu2TransportSession{peer: bobHash}
+	// Attack 1: Malicious Bob sends signed Message 4 (Code 64) on Charlie's helper entry.
+	forged4 := dataplanessu2.PeerTestBlock{
+		Message:   4,
+		Code:      64,
+		Nonce:     helperState.nonce,
+		Timestamp: uint32(now.Unix()),
+		Address:   netip.MustParseAddrPort("198.51.100.20:23456"),
+		HasHash:   true,
+		Hash:      bobHash,
+	}
+	input, err := dataplanessu2.PeerTestSignatureInput(nil, bobHash[:], aliceHash[:], forged4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	forged4.Signature = bobLocal.Sign(input)
+	mgr.handlePeerTestFour(bobSession, forged4)
+	if results.Load() != 0 {
+		t.Fatal("malicious Bob forged PeerTestFirewalled on Charlie helper state")
+	}
+
+	// Attack 2: Malicious Bob reflects Charlie's own Message 1 as Message 2 (Hash == localHash).
+	reflected2 := dataplanessu2.PeerTestBlock{
+		Message:   2,
+		Nonce:     9002,
+		Timestamp: uint32(now.Unix()),
+		Address:   netip.MustParseAddrPort("198.51.100.20:23456"),
+		HasHash:   true,
+		Hash:      charlieHash,
+	}
+	input2, err := dataplanessu2.PeerTestSignatureInput(nil, bobHash[:], nil, reflected2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reflected2.Signature = charlieLocal.Sign(input2)
+	mgr.handlePeerTestTwo(bobSession, reflected2)
+	mgr.mu.RLock()
+	_, reflectedInstalled := mgr.peerTests[9002]
+	mgr.mu.RUnlock()
+	if reflectedInstalled {
+		t.Fatal("handlePeerTestTwo accepted self-reflected Message 2")
+	}
+
+	// Attack 3: On a real Alice state, Bob claims to be Charlie (Hash == bob.peer, Code == 0).
+	aliceState := &ssu2PeerTestState{
+		nonce:       9003,
+		role:        ssu2PeerTestRoleAlice,
+		bob:         bobHash,
+		alice:       charlieHash,
+		expiresNano: ssu2TimeNano(now.Add(time.Minute)),
+	}
+	mgr.mu.Lock()
+	mgr.peerTests[9003] = aliceState
+	mgr.mu.Unlock()
+	selfCharlie4 := dataplanessu2.PeerTestBlock{
+		Message:   4,
+		Code:      0,
+		Nonce:     9003,
+		Timestamp: uint32(now.Unix()),
+		Address:   netip.MustParseAddrPort("198.51.100.20:23456"),
+		HasHash:   true,
+		Hash:      bobHash,
+	}
+	input3, err := dataplanessu2.PeerTestSignatureInput(nil, bobHash[:], charlieHash[:], selfCharlie4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	selfCharlie4.Signature = bobLocal.Sign(input3)
+	mgr.handlePeerTestFour(bobSession, selfCharlie4)
+	mgr.mu.RLock()
+	msg4 := aliceState.message4
+	mgr.mu.RUnlock()
+	if msg4 != nil {
+		t.Fatal("handlePeerTestFour accepted Bob claiming to be Charlie")
+	}
+}
+
+type hookUDPSocket struct {
+	ssu2CountingUDPSocket
+	onWrite func() error
+}
+
+func (s *hookUDPSocket) WriteToUDP(b []byte, addr *net.UDPAddr) (int, error) {
+	if s.onWrite != nil {
+		if err := s.onWrite(); err != nil {
+			return 0, err
+		}
+	}
+	return s.ssu2CountingUDPSocket.WriteToUDP(b, addr)
+}
+
+func TestSSU2RetransmitSessionRecordsPNBeforeEgressAndStampsRTOGateOnEarlyExit(t *testing.T) {
+	sender, receiver := newSSU2TestCipherPair(t)
+	defer receiver.ReleaseSensitive()
+	session := &ssu2TransportSession{
+		sendID:     0x5001,
+		receiveID:  0x6001,
+		send:       sender,
+		nextPacket: 10,
+	}
+	session.initReliability(ssu2MaximumNetworkMTU)
+	defer session.ReleaseSensitive()
+	session.setRemote(&net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 45001})
+
+	var calls int
+	var pnRecordedBeforeWrite bool
+	sock := &hookUDPSocket{
+		onWrite: func() error {
+			calls++
+			if calls == 1 {
+				pnRecordedBeforeWrite = session.hasSentPacket(10)
+				return nil
+			}
+			// Fail 2nd probe in the same pass to test rollback + early-exit RTO gate stamp.
+			return syscall.ENOBUFS
+		},
+	}
+	mgr := &SSU2Manager{
+		conn:    sock,
+		started: true,
+		ctx:     t.Context(),
+	}
+	t0 := time.Now()
+	session.sendMu.Lock()
+	for i := range 2 {
+		idx := session.retainPayload([]byte("retx-order"), t0)
+		session.sentSlots[idx].sentAtNano = ssu2MonoNano(t0)
+		session.sentSlots[idx].rtoMillis = encodeSlotRTOMillis(ssu2RetransmitInterval)
+		session.recordSentPacketNumberLocked(idx, uint32(i+1))
+	}
+	session.sendMu.Unlock()
+
+	expired, _, _ := mgr.retransmitSession(session, t0.Add(time.Second))
+	if expired {
+		t.Fatal("unexpected session expiry on transient write error")
+	}
+	if !pnRecordedBeforeWrite {
+		t.Fatal("packetNumber 10 was not recorded in pnTable before submitEgress")
+	}
+	if session.hasSentPacket(11) {
+		t.Fatal("rolled-back failed retransmit packetNumber 11 remained in pnTable")
+	}
+	session.sendMu.Lock()
+	gate := session.nextRTONano
+	session.sendMu.Unlock()
+	if gate == 0 {
+		t.Fatal("early exit after 1 RTO probe failed to stamp nextRTONano pacing gate")
+	}
+}

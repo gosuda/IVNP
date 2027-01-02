@@ -101,17 +101,40 @@ func TestVQUICResetSessionsWipesInboundPendingAndUnregistersSCIDs(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	var scid [dataplanevquic.ConnIDLen]byte
-	scid[0] = 0xab
+	var pendingSCID, installedSCID [dataplanevquic.ConnIDLen]byte
+	pendingSCID[0] = 0xab
+	installedSCID[0] = 0xcd
 	sock := &cidTrackingUDPSocket{}
+
+	var secret [32]byte
+	for i := range secret {
+		secret[i] = byte(i + 1)
+	}
+	clientCipher, err := dataplanevquic.NewPacketCipher(0x1301, secret, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverCipher, err := dataplanevquic.NewPacketCipher(0x1301, secret, false)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	mgr.mu.Lock()
 	mgr.conn = sock
-	mgr.inboundBySCID[scid] = &vquicInboundPending{
-		state:         &dataplanevquic.ServerHandshakeState{},
+	mgr.inboundBySCID[pendingSCID] = &vquicInboundPending{
+		state: &dataplanevquic.ServerHandshakeState{
+			Client1RTT: clientCipher,
+			Server1RTT: serverCipher,
+		},
 		expiresAtNano: math.MaxInt64,
 	}
-	mgr.inboundPendingCount.Store(1)
+	mgr.inboundBySCID[installedSCID] = &vquicInboundPending{
+		state:            &dataplanevquic.ServerHandshakeState{},
+		completedReply:   []byte{1, 2, 3},
+		sessionInstalled: true,
+		expiresAtNano:    math.MaxInt64,
+	}
+	mgr.inboundPendingCount.Store(2)
 	mgr.mu.Unlock()
 
 	mgr.ResetSessions()
@@ -125,8 +148,8 @@ func TestVQUICResetSessionsWipesInboundPendingAndUnregistersSCIDs(t *testing.T) 
 	sock.mu.Lock()
 	unregistered := append([][dataplanevquic.ConnIDLen]byte(nil), sock.unregistered...)
 	sock.mu.Unlock()
-	if len(unregistered) != 1 || unregistered[0] != scid {
-		t.Fatalf("ResetSessions unregistered CIDs = %v, want [%x]", unregistered, scid)
+	if len(unregistered) != 1 || unregistered[0] != pendingSCID {
+		t.Fatalf("ResetSessions unregistered CIDs = %v, want only pending [%x]", unregistered, pendingSCID)
 	}
 }
 

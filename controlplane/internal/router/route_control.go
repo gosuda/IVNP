@@ -163,6 +163,7 @@ type StreamingTunnelSender struct {
 	lifecycleMu        sync.RWMutex
 	releaseOnce        sync.Once
 	evictionMu         sync.Mutex
+	localRefreshMu     sync.Mutex
 	remoteMu           sync.RWMutex
 	replyPolicyMu      sync.RWMutex
 	seedMu             sync.Mutex
@@ -1441,6 +1442,8 @@ func (s *StreamingTunnelSender) RefreshLocalLeaseSet() error {
 	if s.released {
 		return dataplane.RouterErrDataPlaneConfig
 	}
+	s.localRefreshMu.Lock()
+	defer s.localRefreshMu.Unlock()
 	storeType, stored, ok := s.database.StoredLocalLeaseSet(s.owner)
 	if !ok {
 		s.remoteMu.Lock()
@@ -1463,14 +1466,19 @@ func (s *StreamingTunnelSender) RefreshLocalLeaseSet() error {
 	localExpires, deadlineErr := localLeaseSetDeadline(storeType, stored, s.now())
 	if deadlineErr != nil {
 		s.remoteMu.Lock()
+		changed := s.localPublication != (foundation.Hash{}) || s.localPublicationType != 0
 		s.localPublication, s.localPublicationType = foundation.Hash{}, 0
-		s.generation++
+		if changed {
+			s.generation++
+		}
 		generation := s.generation
 		s.execution.UpdateLocalLeaseSet(0, nil, false, 0)
 		s.remoteMu.Unlock()
-		s.clearRouteFastCache()
-		s.execution.InvalidateRoutes(generation)
-		s.clearPeerRouteNotifyState()
+		if changed {
+			s.clearRouteFastCache()
+			s.execution.InvalidateRoutes(generation)
+			s.clearPeerRouteNotifyState()
+		}
 		return nil
 	}
 	storeBytes, err := foundation.NetworkDatabaseMarshalDatabaseStore(s.owner, storeType, stored, 0, foundation.Hash{}, 0)

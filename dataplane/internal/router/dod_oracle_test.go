@@ -565,7 +565,7 @@ func TestSSU2SentSlotDifferentialOracle(t *testing.T) {
 	}
 	o.verify(t, totalSteps)
 
-	// Explicitly exercise full 256-slot capacity, rejection on 257th retain, and
+	// Explicitly exercise full 512-slot capacity, rejection on 513th retain, and
 	// shrink back down to ssu2InitialTrackedPackets after draining.
 	sat := newSSU2SentSlotOracle()
 	for step := range ssu2MaxTrackedPackets + 2 {

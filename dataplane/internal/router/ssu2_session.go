@@ -116,7 +116,6 @@ type ssu2TransportSession struct {
 	sendMu        sync.Mutex
 	receiveMu     sync.Mutex
 	fragmentMu    sync.Mutex
-	ackMu         sync.Mutex
 	pathMu        sync.Mutex
 	releaseOnce   sync.Once
 	// +checklocks:sendMu
@@ -145,8 +144,6 @@ type ssu2TransportSession struct {
 	peer     foundation.Hash
 	// +checklocks:sendMu
 	sendPacket [dataplanessu2.MaxIPv4PacketLen]byte
-	// +checklocks:ackMu
-	ackPayload [3 + 5 + 2*dataplanessu2.MaxACKRanges]byte
 }
 
 func (s *ssu2TransportSession) maxSendWindow() int {
@@ -186,9 +183,8 @@ func (s *ssu2TransportSession) ReleaseSensitive() {
 		// users additionally serialize on their directional locks.
 		s.lifetimeMu.Lock()
 		defer s.lifetimeMu.Unlock()
-		// Terminal release follows the nested user order: ACK,
+		// Terminal release follows the nested user order:
 		// receive, packet serialization, then send state.
-		s.ackMu.Lock()
 		s.receiveMu.Lock()
 		s.packetMu.Lock()
 		s.sendMu.Lock()
@@ -219,9 +215,7 @@ func (s *ssu2TransportSession) ReleaseSensitive() {
 		s.releaseRetransmitBytesLocked(s.retransmitAllocatedBytes)
 		s.sendMu.Unlock()
 		s.packetMu.Unlock()
-		clear(s.ackPayload[:])
 		s.receiveMu.Unlock()
-		s.ackMu.Unlock()
 		s.fragmentMu.Lock()
 		for _, fragment := range s.fragments {
 			clear(fragment.first)
@@ -819,6 +813,35 @@ func (m *SSU2Manager) retransmitLoop() {
 		dueTimer.Reset(max(time.Nanosecond, nextDue.Sub(now)))
 		dueC = dueTimer.C
 	}
+	runRetransmitPass := func() {
+		m.mu.RLock()
+		sessions = sessions[:0]
+		for _, session := range m.sessionsByID {
+			sessions = append(sessions, session)
+		}
+		m.mu.RUnlock()
+		var nextDue time.Time
+		anyMoreFast := false
+		for _, session := range sessions {
+			now := m.now()
+			expired, sessionDue, moreFast := m.retransmitSession(session, now)
+			if expired {
+				m.removeSession(session)
+				continue
+			}
+			if moreFast {
+				anyMoreFast = true
+			}
+			if !sessionDue.IsZero() && (nextDue.IsZero() || sessionDue.Before(nextDue)) {
+				nextDue = sessionDue
+			}
+		}
+		clear(sessions)
+		armDueTimer(m.now(), nextDue)
+		if anyMoreFast {
+			m.wakeRetransmit()
+		}
+	}
 	for {
 		select {
 		case <-m.contextDone():
@@ -868,61 +891,9 @@ func (m *SSU2Manager) retransmitLoop() {
 			}
 		case <-dueC:
 			dueC = nil
-			m.mu.RLock()
-			sessions = sessions[:0]
-			for _, session := range m.sessionsByID {
-				sessions = append(sessions, session)
-			}
-			m.mu.RUnlock()
-			var nextDue time.Time
-			anyMoreFast := false
-			for _, session := range sessions {
-				now := m.now()
-				expired, sessionDue, moreFast := m.retransmitSession(session, now)
-				if expired {
-					m.removeSession(session)
-					continue
-				}
-				if moreFast {
-					anyMoreFast = true
-				}
-				if !sessionDue.IsZero() && (nextDue.IsZero() || sessionDue.Before(nextDue)) {
-					nextDue = sessionDue
-				}
-			}
-			clear(sessions)
-			armDueTimer(m.now(), nextDue)
-			if anyMoreFast {
-				m.wakeRetransmit()
-			}
+			runRetransmitPass()
 		case <-m.retransmitWake:
-			m.mu.RLock()
-			sessions = sessions[:0]
-			for _, session := range m.sessionsByID {
-				sessions = append(sessions, session)
-			}
-			m.mu.RUnlock()
-			var nextDue time.Time
-			anyMoreFast := false
-			for _, session := range sessions {
-				now := m.now()
-				expired, sessionDue, moreFast := m.retransmitSession(session, now)
-				if expired {
-					m.removeSession(session)
-					continue
-				}
-				if moreFast {
-					anyMoreFast = true
-				}
-				if !sessionDue.IsZero() && (nextDue.IsZero() || sessionDue.Before(nextDue)) {
-					nextDue = sessionDue
-				}
-			}
-			clear(sessions)
-			armDueTimer(m.now(), nextDue)
-			if anyMoreFast {
-				m.wakeRetransmit()
-			}
+			runRetransmitPass()
 		}
 	}
 }
@@ -955,8 +926,19 @@ func (m *SSU2Manager) retransmitSession(session *ssu2TransportSession, now time.
 	fastSent := 0
 	rtoSent := 0
 	hasMoreFast := false
+	stampRTOGate := func() {
+		if rtoSent == 0 {
+			return
+		}
+		session.sendMu.Lock()
+		if gate := nowNano + int64(session.rto); gate > session.nextRTONano {
+			session.nextRTONano = gate
+		}
+		session.sendMu.Unlock()
+	}
 	for {
 		if !session.packetMu.TryLock() {
+			stampRTOGate()
 			return false, now.Add(5 * time.Millisecond), hasMoreFast
 		}
 		session.sendMu.Lock()
@@ -1069,21 +1051,64 @@ func (m *SSU2Manager) retransmitSession(session *ssu2TransportSession, now time.
 			return true, time.Time{}, false
 		}
 		targetGen := target.gen
+		prevSentAtNano := target.sentAtNano
+		prevRTOMillis := target.rtoMillis
+		prevAttempts := target.attempts
+		prevNacks := target.nacks
+		prevFlags := target.flags
+		prevPNCount := target.pnCount
+		prevLastPN := target.packetNumbers[len(target.packetNumbers)-1]
 		immediateACK := target.flags&ssu2SentFlagRequestImmediateACK != 0 || session.shouldRequestImmediateACKLocked()
 		payload := session.sentSlotPayloadLocked(targetIdx)
 		packet, err := session.send.SealDataToUnlocked(session.sendPacket[:], ssu2DataHeader(session.sendID, packetNumber, immediateACK), payload)
 		if err != nil {
+			if rtoSent > 0 {
+				if gate := nowNano + int64(session.rto); gate > session.nextRTONano {
+					session.nextRTONano = gate
+				}
+			}
 			session.sendMu.Unlock()
 			session.packetMu.Unlock()
 			return false, time.Time{}, hasMoreFast
 		}
 		session.nextPacket++
+		// Record packetNumber in pnTable before submitEgress so an instant
+		// loopback ACK can never miss a packet already on the wire.
+		target.sentAtNano = nowNano
+		target.rtoMillis = encodeSlotRTOMillis(session.rto)
+		target.attempts++
+		target.nacks = 0
+		target.flags &^= ssu2SentFlagFast
+		session.recordSentPacketNumberLocked(targetIdx, packetNumber)
 		remote := session.remoteAddr()
 		session.sendMu.Unlock()
 
 		_, _, submitErr := m.submitEgress(context.Background(), packet, remote, ssu2EgressOptions{nonBlocking: true})
 		session.packetMu.Unlock()
 		if submitErr != nil {
+			session.sendMu.Lock()
+			if session.isSentSlotInUseLocked(targetIdx) && session.sentSlots[targetIdx].gen == targetGen {
+				liveTarget := &session.sentSlots[targetIdx]
+				session.pnTableDeleteLocked(packetNumber, targetIdx)
+				if int(prevPNCount) < len(liveTarget.packetNumbers) {
+					liveTarget.pnCount = prevPNCount
+					liveTarget.packetNumbers[prevPNCount] = 0
+				} else {
+					liveTarget.packetNumbers[len(liveTarget.packetNumbers)-1] = prevLastPN
+					session.pnTableInsertLocked(prevLastPN, targetIdx)
+				}
+				liveTarget.sentAtNano = prevSentAtNano
+				liveTarget.rtoMillis = prevRTOMillis
+				liveTarget.attempts = prevAttempts
+				liveTarget.nacks = prevNacks
+				liveTarget.flags = prevFlags
+			}
+			if rtoSent > 0 {
+				if gate := nowNano + int64(session.rto); gate > session.nextRTONano {
+					session.nextRTONano = gate
+				}
+			}
+			session.sendMu.Unlock()
 			if errors.Is(submitErr, ErrSSU2Session) {
 				return false, time.Time{}, false
 			}
@@ -1093,17 +1118,17 @@ func (m *SSU2Manager) retransmitSession(session *ssu2TransportSession, now time.
 		session.sendMu.Lock()
 		if session.isSentSlotInUseLocked(targetIdx) && session.sentSlots[targetIdx].gen == targetGen {
 			liveTarget := &session.sentSlots[targetIdx]
-			session.noteCongestionLocked(now, liveTarget)
-			liveTarget.sentAtNano = nowNano
+			session.noteCongestionWithFastLocked(now, liveTarget, isFastTarget)
 			liveTarget.rtoMillis = encodeSlotRTOMillis(session.rto)
-			liveTarget.attempts++
-			liveTarget.nacks = 0
-			liveTarget.flags &^= ssu2SentFlagFast
-			session.recordSentPacketNumberLocked(targetIdx, packetNumber)
 			if isFastTarget {
 				fastSent++
 			} else {
 				rtoSent++
+				if rtoSent >= ssu2MaxRTORetransmitsPerPass {
+					if gate := nowNano + int64(session.rto); gate > session.nextRTONano {
+						session.nextRTONano = gate
+					}
+				}
 			}
 		}
 		session.sendMu.Unlock()
@@ -1347,7 +1372,7 @@ func (s *ssu2TransportSession) acknowledge(ranges []dataplanessu2.ACKRange, now 
 	const maxHashSpan = 4096
 	var totalSpan uint64
 	for _, acked := range ranges {
-		if acked.End < s.minInFlightPN || acked.Start > s.maxInFlightPN {
+		if acked.Start > acked.End || acked.End < s.minInFlightPN || acked.Start > s.maxInFlightPN {
 			continue
 		}
 		lo := max(acked.Start, s.minInFlightPN)
@@ -1440,7 +1465,7 @@ func recordSlotNACK(slot *ssu2SentSlot, summary *ssu2AckSummary) bool {
 
 // +checklocks:s.sendMu
 func (s *ssu2TransportSession) acknowledgeHashRangeLocked(r dataplanessu2.ACKRange, ranges []dataplanessu2.ACKRange, summary *ssu2AckSummary) bool {
-	if r.End < s.minInFlightPN || r.Start > s.maxInFlightPN {
+	if r.Start > r.End || r.End < s.minInFlightPN || r.Start > s.maxInFlightPN {
 		return false
 	}
 	lo := max(r.Start, s.minInFlightPN)
@@ -1735,6 +1760,11 @@ func (s *ssu2TransportSession) recalculateRTOLocked(sample time.Duration) {
 
 // +checklocks:s.sendMu
 func (s *ssu2TransportSession) noteCongestionLocked(now time.Time, sent *ssu2SentSlot) {
+	s.noteCongestionWithFastLocked(now, sent, sent.flags&ssu2SentFlagFast != 0)
+}
+
+// +checklocks:s.sendMu
+func (s *ssu2TransportSession) noteCongestionWithFastLocked(now time.Time, sent *ssu2SentSlot, fast bool) {
 	s.adjustMTULocked(int(sent.packetSize), false)
 	mtu := max(int(s.mtu.Load()), ssu2MinimumNetworkMTU)
 	s.packetsRetransmitted++
@@ -1743,7 +1773,7 @@ func (s *ssu2TransportSession) noteCongestionLocked(now time.Time, sent *ssu2Sen
 	remaining := s.sendWindowRemaining
 	inFlight := max(prevWindow-remaining, 0)
 	nowNano := ssu2MonoNano(now)
-	if sent.flags&ssu2SentFlagFast != 0 {
+	if fast {
 		cooldown := max(s.rtt, 25*time.Millisecond)
 		if !s.dedicatedFast {
 			cooldown = max(s.rtt, ssu2RetransmitInterval/4)
