@@ -940,6 +940,26 @@ func TestSSU2PeerTestRoleGuardsBlockHelperToAliceSpoofingAndReflection(t *testin
 	if msg4 != nil {
 		t.Fatal("handlePeerTestFour accepted Bob claiming to be Charlie")
 	}
+
+	// Attack 4: Bob sends Code=1 (< 64) with non-zero Hash=bobHash trying to forge PeerTestFirewalled.
+	forgedBobCode := dataplanessu2.PeerTestBlock{
+		Message:   4,
+		Code:      1,
+		Nonce:     9003,
+		Timestamp: uint32(now.Unix()),
+		Address:   netip.MustParseAddrPort("198.51.100.20:23456"),
+		HasHash:   true,
+		Hash:      bobHash,
+	}
+	input4, err := dataplanessu2.PeerTestSignatureInput(nil, bobHash[:], charlieHash[:], forgedBobCode)
+	if err != nil {
+		t.Fatal(err)
+	}
+	forgedBobCode.Signature = bobLocal.Sign(input4)
+	mgr.handlePeerTestFour(bobSession, forgedBobCode)
+	if results.Load() != 0 {
+		t.Fatal("handlePeerTestFour allowed Bob Code<64 with non-zero Hash to complete PeerTest")
+	}
 }
 
 type hookUDPSocket struct {

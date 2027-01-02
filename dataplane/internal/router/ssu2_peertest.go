@@ -537,19 +537,26 @@ func (m *SSU2Manager) handlePeerTestFour(bob *ssu2TransportSession, test datapla
 	if test.Code == 0 && (test.Hash == localHash || test.Hash == bob.peer || test.Hash == (foundation.Hash{})) {
 		return
 	}
-	verifier := test.Hash
-	if test.Code != 0 && test.Code < 64 && verifier == (foundation.Hash{}) {
+	var verifier foundation.Hash
+	if test.Code != 0 && test.Code < 64 {
+		// Bob-originated rejection codes (1..63) must carry a zero Charlie hash
+		// and be signed by Bob; a non-zero hash here cannot spoof Charlie.
+		if test.Hash != (foundation.Hash{}) {
+			return
+		}
 		verifier = state.bob
-	}
-	if test.Code != 0 && test.Code >= 64 && (test.Hash == localHash || test.Hash == bob.peer || test.Hash == (foundation.Hash{})) {
-		return
+	} else {
+		if test.Hash == localHash || test.Hash == bob.peer || test.Hash == (foundation.Hash{}) {
+			return
+		}
+		verifier = test.Hash
 	}
 	if !m.verifyPeerTest(verifier, state.bob, alice, test) {
 		return
 	}
 	if test.Code != 0 {
 		outcome := PeerTestFirewalled
-		if test.Code < 64 && test.Hash == (foundation.Hash{}) {
+		if test.Code < 64 {
 			outcome = PeerTestUnknown
 		}
 		m.completePeerTest(state, PeerTestResult{Nonce: test.Nonce, Outcome: outcome, Diagnostic: "peer test rejected"})
@@ -558,14 +565,17 @@ func (m *SSU2Manager) handlePeerTestFour(bob *ssu2TransportSession, test datapla
 	test.Signature = nil
 	copy := test
 	m.mu.Lock()
-	if m.peerTests[test.Nonce] == state {
-		state.charlie = test.Hash
-		state.message4 = &copy
-		if state.message5 != nil && state.message5Peer != test.Hash {
-			state.message5 = nil
-			state.message5Source = netip.AddrPort{}
-			state.message5Peer = foundation.Hash{}
-		}
+	if m.peerTests[test.Nonce] != state || state.message4 != nil {
+		m.mu.Unlock()
+		return
+	}
+	state.charlie = test.Hash
+	state.message4 = &copy
+	if state.message5 != nil && state.message5Peer != test.Hash {
+		state.message5 = nil
+		state.message5Source = netip.AddrPort{}
+		state.message5Peer = foundation.Hash{}
+		state.message5Verified = false
 	}
 	result, done := m.peerTestResultLocked(state, false)
 	m.mu.Unlock()

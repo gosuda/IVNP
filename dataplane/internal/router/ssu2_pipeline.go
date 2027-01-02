@@ -296,9 +296,11 @@ func (m *SSU2Manager) enqueueInboundLease(lease *pool.Lease, n int, remote netip
 	if m.metrics != nil {
 		m.metrics.AddSSU2ReceivedDatagrams(1)
 	}
-	m.ioStats.bytesReceived.Add(uint64(n))
-	if m.metrics != nil {
-		m.metrics.AddTransportReceivedBytes(uint64(n))
+	if n > 0 {
+		m.ioStats.bytesReceived.Add(uint64(n))
+		if m.metrics != nil {
+			m.metrics.AddTransportReceivedBytes(uint64(n))
+		}
 	}
 	data, ok := lease.Bytes(n)
 	if remote.IsValid() {

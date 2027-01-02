@@ -304,35 +304,54 @@ func (m *VQUICManager) openOutboundWithMode(ctx context.Context, peer foundation
 	expectedServerRIHash := sha256.Sum256(info.Bytes())
 
 	var socketGen uint64
+	var hasDialingGen bool
+	normRemote := normalizeVQUICRemote(remoteAddr)
 	if genSock, ok := m.currentConn().(connectedUDPGenSocket); ok {
 		if isRotation {
 			socketGen, err = genSock.OpenRotationPeer(remoteAddr)
 			if err != nil {
 				return err
 			}
+			m.mu.Lock()
+			m.dialingGen[vquicZeroCIDKey{remote: normRemote, socketGen: socketGen}]++
+			hasDialingGen = true
+			m.mu.Unlock()
 		} else {
 			socketGen, err = genSock.AcquirePeerGen(remoteAddr)
 			if err != nil {
 				return err
 			}
-			m.mu.RLock()
-			genBusy := m.socketGenInUseLocked(remoteAddr, socketGen)
-			m.mu.RUnlock()
+			m.mu.Lock()
+			genBusy := m.socketGenInUseLocked(normRemote, socketGen)
+			if !genBusy {
+				m.dialingGen[vquicZeroCIDKey{remote: normRemote, socketGen: socketGen}]++
+				hasDialingGen = true
+			}
+			m.mu.Unlock()
 			if genBusy {
 				rotGen, rotErr := genSock.OpenRotationPeer(remoteAddr)
 				if rotErr != nil {
 					return rotErr
 				}
 				socketGen = rotGen
+				m.mu.Lock()
+				m.dialingGen[vquicZeroCIDKey{remote: normRemote, socketGen: socketGen}]++
+				hasDialingGen = true
+				m.mu.Unlock()
 			}
 		}
 	}
 	installed := false
 	defer func() {
-		if !installed && socketGen != 0 {
-			normRemote := normalizeVQUICRemote(remoteAddr)
+		if hasDialingGen && socketGen != 0 {
+			key := vquicZeroCIDKey{remote: normRemote, socketGen: socketGen}
 			m.mu.Lock()
-			retire := m.prepareRetireGenLocked(normRemote, socketGen)
+			if n := m.dialingGen[key]; n <= 1 {
+				delete(m.dialingGen, key)
+			} else {
+				m.dialingGen[key] = n - 1
+			}
+			retire := !installed && m.prepareRetireGenLocked(normRemote, socketGen)
 			m.mu.Unlock()
 			if retire {
 				m.finishRetireSessionGen(normRemote, socketGen)

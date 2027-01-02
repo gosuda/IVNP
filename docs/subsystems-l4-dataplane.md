@@ -35,7 +35,7 @@ Each hosted destination runs as a `DestinationSession` with its `LocalDestinatio
 
 A `PreparedRoute` snapshots everything L4 needs to encrypt and transmit without consulting L5: destination hashes, policy generation, remote crypto key (or legacy ElGamal key), outbound gateway/tunnel/circuit, route expiry (`Expires` and `PathExpires`), an optional bundled `LocalLeaseSet`, and whether the path is `Direct`.
 
-When `SendTunnel`, `SendTunnelWithReceipt`, or `SendRatchetReply` runs, `PreparedRouteSender` first waits on any peer `RatchetReplyBarrier`. It then takes a brief read lock on the route table to bump route recency and active send count, encrypts the I2CP-gzipped `I2NPData` payload via `RatchetManager.EncryptWithNewSessionPrefix`, and passes the `I2NPGarlic` block to `tunnels.SendBlockPrepared`. On a `NewSession` message (or whenever the local `LeaseSet2` generation advances), it bundles the local `DatabaseStore(LeaseSet2)` clove automatically.
+When `SendTunnel`, `SendTunnelWithReceipt`, or `SendTunnelOnRoute` runs, `PreparedRouteSender` first waits on any peer `RatchetReplyBarrier` (whereas `SendRatchetReply` delivers the reply that completes the barrier and skips waiting). It then takes a brief read lock on the route table to bump route recency and active send count, encrypts the I2CP-gzipped `I2NPData` payload via `RatchetManager.EncryptWithNewSessionPrefix`, and passes the `I2NPGarlic` block to `tunnels.SendBlockPrepared`. On a `NewSession` message (or whenever the local `LeaseSet2` generation advances), it bundles the local `DatabaseStore(LeaseSet2)` clove automatically.
 
 Route installation and retirement avoid blocking unrelated destinations:
 
@@ -53,7 +53,7 @@ Destination subscriptions match exact `(Protocol, ToPort)` ahead of wildcard por
 `NTCP2Manager`, `SSU2Manager`, `VTLSManager`, and `VQUICManager` share a common set of operational invariants:
 
 - Hot-path dispatch reads lock-free copy-on-write session map snapshots.
-- Inbound pending handshakes have their own budget separate from outbound dials, capped at 4 pending per non-loopback IPv4 `/32` or IPv6 `/64`.
+- Inbound pending handshakes have their own budget separate from outbound dials, capped at 4 pending per IPv4 `/32` or IPv6 `/64` (loopback is exempt on NTCP2, VTLS, and VQUIC).
 - `ResetSessions()` drops stale peer connections and pending handshakes during OS network changes without closing listening sockets.
 - When a dial's last waiter cancels (for instance, the losing leg of Happy Eyeballs), the peer is not left holding an orphaned session. VTLS and NTCP2 close the TCP socket, SSU2 installs its session as it sends `SessionConfirmed`, and VQUIC commits at `ClientFinished` (`confirmDial` / `unconfirmDialForRetry` in `vquic_handshake.go`; see [VTLS and VQUIC Specification](vtls-vquic-spec.md#session-lifecycle-rotation-and-ricacheticket-elision) for `RICacheTicket` retry rules).
 - Within the 3s crossed-dial grace window, when the inbound side wins the hash tie-breaker, it cancels the losing outbound dial and drains the displaced session cleanly. VQUIC migrates complete queued/un-ACKed I2NP frames onto the winner and drains early 1-RTT packets; VTLS and NTCP2 half-close with `FrameClose`/`BlockTermination` while letting reads finish; SSU2 keeps one 3s drain slot in `sessionsByID` with keepalives off. Pinned `SessionSender` handles return `ErrSessionUnavailable` on displacement, while `EstablishedSender` and manager `Send()` re-borrow a live replacement once before delivery.
@@ -70,7 +70,7 @@ Destination subscriptions match exact `(Protocol, ToPort)` ahead of wildcard por
 | --- | --- | --- |
 | `readLoop` | `UDPBatchConn.ReadBatch` | Reads 8 batches of 32 datagrams and splits established data from setup traffic |
 | `setupLoop` | `setupQueue` | `TokenRequest`, `Retry`, `SessionRequest/Created/Confirmed`, `PeerTest`, `Relay*`, `HolePunch` |
-| `authLoop` | `authQueue` | In-place AEAD open, `ACKTracker` update, control blocks, per-peer `ssu2DispatchBatch` grouping |
+| `authLoop` | `authQueues` | Opens AEAD into a worker plaintext buffer (keeping raw packets immutable for fallback), updates `ACKTracker`, handles control blocks, and groups I2NP batches |
 | `dispatchLoop` | `dispatchQueues` | Delivers I2NP messages to `Service.HandleFrom` (4s stall guard) |
 | `ackLoop` | 1ms coalesce timer | Flushes pending ACK ranges into outbound `Data` packets |
 | `egressLoop` | `egressQueue` (128 slots, 112 bulk permits) | Shuffles independent relay/peer-test packets across bulk gaps and flushes via `WriteBatchPrefix` |

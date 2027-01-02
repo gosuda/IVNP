@@ -1151,6 +1151,15 @@ func (m *SSU2Manager) requestRelayTagOnSession(session *ssu2TransportSession) er
 	return m.sendSessionData(session, block, true)
 }
 
+func (m *SSU2Manager) requestRelayTagNonBlockingOnSession(session *ssu2TransportSession) error {
+	var storage [8]byte
+	block, err := dataplanessu2.MarshalRelayTagRequestBlock(storage[:0], dataplanessu2.RelayTagRequest{})
+	if err != nil {
+		return err
+	}
+	return m.sendSessionDataNonBlocking(session, block, true)
+}
+
 // RemoveIntroducer stops accepting new Relay Requests for relayTag.
 func (m *SSU2Manager) RemoveIntroducer(relayTag uint32) {
 	m.mu.Lock()
@@ -1339,7 +1348,7 @@ func (m *SSU2Manager) maintainIntroducers() {
 		m.syncRelayTagPublication()
 	}
 	for _, selected := range candidates {
-		if err := m.requestRelayTagOnSession(selected.session); err != nil {
+		if err := m.requestRelayTagNonBlockingOnSession(selected.session); err != nil {
 			m.mu.Lock()
 			delete(m.relayTagPending, selected.peer)
 			m.mu.Unlock()

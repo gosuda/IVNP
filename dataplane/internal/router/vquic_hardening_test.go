@@ -151,6 +151,12 @@ func TestVQUICResetSessionsWipesInboundPendingAndUnregistersSCIDs(t *testing.T) 
 	if len(unregistered) != 1 || unregistered[0] != pendingSCID {
 		t.Fatalf("ResetSessions unregistered CIDs = %v, want only pending [%x]", unregistered, pendingSCID)
 	}
+	if _, err := dataplanevquic.BuildShortHeaderPacket(pendingSCID, 1, false, []byte{0x01}, clientCipher); err == nil {
+		t.Fatal("clientCipher remained usable after ResetSessions wipe")
+	}
+	if _, err := dataplanevquic.BuildShortHeaderPacket(pendingSCID, 1, false, []byte{0x01}, serverCipher); err == nil {
+		t.Fatal("serverCipher remained usable after ResetSessions wipe")
+	}
 }
 
 type mockVQUICGenSocket struct {

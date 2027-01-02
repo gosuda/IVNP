@@ -220,6 +220,8 @@ type VQUICManager struct {
 	// +checklocks:mu
 	retiringGen map[vquicZeroCIDKey]int
 	// +checklocks:mu
+	dialingGen map[vquicZeroCIDKey]int
+	// +checklocks:mu
 	drainRNG veil.SmallPadRNG
 	// +checklocks:mu
 	inboundBySCID map[[dataplanevquic.ConnIDLen]byte]*vquicInboundPending
@@ -391,6 +393,7 @@ func NewVQUICManager(config VQUICManagerConfig) (*VQUICManager, error) {
 		outboundByRemote:      make(map[vquicZeroCIDKey]*vquicOutboundHandshake),
 		zeroCIDReserved:       make(map[vquicZeroCIDKey]struct{}),
 		retiringGen:           make(map[vquicZeroCIDKey]int),
+		dialingGen:            make(map[vquicZeroCIDKey]int),
 		drainRNG:              veil.NewSmallPadRNG(),
 		inboundBySCID:         make(map[[dataplanevquic.ConnIDLen]byte]*vquicInboundPending),
 		pendingPinholes:       make(map[netip.AddrPort]*vquicPendingPinhole),
@@ -1181,7 +1184,7 @@ func (m *VQUICManager) socketGenInUseLocked(remote netip.AddrPort, gen uint64) b
 	}
 	norm := normalizeVQUICRemote(remote)
 	key := vquicZeroCIDKey{remote: norm, socketGen: gen}
-	if m.retiringGen[key] > 0 {
+	if m.retiringGen[key] > 0 || m.dialingGen[key] > 0 {
 		return true
 	}
 	if m.outboundByRemote[key] != nil {

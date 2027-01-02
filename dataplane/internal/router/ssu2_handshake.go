@@ -1283,7 +1283,7 @@ func (m *SSU2Manager) sendNewToken(session *ssu2TransportSession) error {
 	if err != nil {
 		return err
 	}
-	return m.sendSessionData(session, payload, false)
+	return m.sendSessionDataNonBlocking(session, payload, false)
 }
 
 func (m *SSU2Manager) storeNewToken(session *ssu2TransportSession, token dataplanessu2.NewToken) {

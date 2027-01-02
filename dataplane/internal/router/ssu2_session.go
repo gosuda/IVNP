@@ -85,7 +85,9 @@ type ssu2TransportSession struct {
 	// +checklocks:sendMu
 	nextRTONano int64
 	// +checklocks:sendMu
-	earliestDueNano    int64
+	earliestDueNano int64
+	// +checklocks:sendMu
+	ackEpoch           uint64
 	packetsTransmitted atomic.Uint64
 	// +checklocks:sendMu
 	packetsRetransmitted uint64
@@ -918,6 +920,16 @@ func (m *SSU2Manager) retransmitAndNextDue(session *ssu2TransportSession, now ti
 	return expired, nextDue
 }
 
+// +checklocks:s.sendMu
+func (s *ssu2TransportSession) stampRTOGateLocked(nowNano int64, rtoSent int, startAckEpoch uint64) {
+	if rtoSent == 0 || s.ackEpoch != startAckEpoch {
+		return
+	}
+	if gate := nowNano + int64(s.rto); gate > s.nextRTONano {
+		s.nextRTONano = gate
+	}
+}
+
 // +checklocksexclude:session.packetMu
 // +checklocksexclude:session.sendMu
 // +checklocksexclude:session.remoteMu
@@ -925,20 +937,15 @@ func (m *SSU2Manager) retransmitSession(session *ssu2TransportSession, now time.
 	nowNano := ssu2MonoNano(now)
 	fastSent := 0
 	rtoSent := 0
+	var rtoStartAckEpoch uint64
 	hasMoreFast := false
-	stampRTOGate := func() {
-		if rtoSent == 0 {
-			return
-		}
-		session.sendMu.Lock()
-		if gate := nowNano + int64(session.rto); gate > session.nextRTONano {
-			session.nextRTONano = gate
-		}
-		session.sendMu.Unlock()
-	}
 	for {
 		if !session.packetMu.TryLock() {
-			stampRTOGate()
+			if rtoSent > 0 {
+				session.sendMu.Lock()
+				session.stampRTOGateLocked(nowNano, rtoSent, rtoStartAckEpoch)
+				session.sendMu.Unlock()
+			}
 			return false, now.Add(5 * time.Millisecond), hasMoreFast
 		}
 		session.sendMu.Lock()
@@ -1027,9 +1034,7 @@ func (m *SSU2Manager) retransmitSession(session *ssu2TransportSession, now time.
 		}
 		if targetIdx < 0 {
 			if rtoSent > 0 {
-				if gate := nowNano + int64(session.rto); gate > session.nextRTONano {
-					session.nextRTONano = gate
-				}
+				session.stampRTOGateLocked(nowNano, rtoSent, rtoStartAckEpoch)
 				if nextDueNano != 0 && session.nextRTONano > nextDueNano {
 					nextDueNano = session.nextRTONano
 				}
@@ -1062,11 +1067,7 @@ func (m *SSU2Manager) retransmitSession(session *ssu2TransportSession, now time.
 		payload := session.sentSlotPayloadLocked(targetIdx)
 		packet, err := session.send.SealDataToUnlocked(session.sendPacket[:], ssu2DataHeader(session.sendID, packetNumber, immediateACK), payload)
 		if err != nil {
-			if rtoSent > 0 {
-				if gate := nowNano + int64(session.rto); gate > session.nextRTONano {
-					session.nextRTONano = gate
-				}
-			}
+			session.stampRTOGateLocked(nowNano, rtoSent, rtoStartAckEpoch)
 			session.sendMu.Unlock()
 			session.packetMu.Unlock()
 			return false, time.Time{}, hasMoreFast
@@ -1103,11 +1104,7 @@ func (m *SSU2Manager) retransmitSession(session *ssu2TransportSession, now time.
 				liveTarget.nacks = prevNacks
 				liveTarget.flags = prevFlags
 			}
-			if rtoSent > 0 {
-				if gate := nowNano + int64(session.rto); gate > session.nextRTONano {
-					session.nextRTONano = gate
-				}
-			}
+			session.stampRTOGateLocked(nowNano, rtoSent, rtoStartAckEpoch)
 			session.sendMu.Unlock()
 			if errors.Is(submitErr, ErrSSU2Session) {
 				return false, time.Time{}, false
@@ -1123,11 +1120,12 @@ func (m *SSU2Manager) retransmitSession(session *ssu2TransportSession, now time.
 			if isFastTarget {
 				fastSent++
 			} else {
+				if rtoSent == 0 {
+					rtoStartAckEpoch = session.ackEpoch
+				}
 				rtoSent++
 				if rtoSent >= ssu2MaxRTORetransmitsPerPass {
-					if gate := nowNano + int64(session.rto); gate > session.nextRTONano {
-						session.nextRTONano = gate
-					}
+					session.stampRTOGateLocked(nowNano, rtoSent, rtoStartAckEpoch)
 				}
 			}
 		}
@@ -1399,6 +1397,7 @@ func (s *ssu2TransportSession) acknowledge(ranges []dataplanessu2.ACKRange, now 
 	}
 	wakeOnRTOClear := false
 	if summary.hasAcked {
+		s.ackEpoch++
 		s.consecutiveRTOs = 0
 		hadRTOGate := s.nextRTONano != 0
 		s.nextRTONano = 0
@@ -1904,7 +1903,7 @@ func (m *SSU2Manager) expireExtensions(now time.Time) {
 		m.syncRelayTagPublication()
 	}
 	for _, item := range renew {
-		if err := m.requestRelayTagOnSession(item.session); err != nil {
+		if err := m.requestRelayTagNonBlockingOnSession(item.session); err != nil {
 			m.mu.Lock()
 			delete(m.relayTagPending, item.peer)
 			if lease, ok := m.advertisedRelays[item.peer]; ok {
