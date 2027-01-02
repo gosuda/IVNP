@@ -163,27 +163,44 @@ type RouterLimits struct {
 }
 
 // DestinationReadyMode controls how Router.NewDestination waits for bound
-// network endpoints to reach tunnel and LeaseSet readiness.
+// network endpoints to reach readiness (an active inbound/outbound client
+// tunnel pair plus at least one floodfill LeaseSet confirmation while
+// background waves replicate up to LeaseSetFloodfillK, or local LeaseSet2
+// storage when DestinationConfig.DialOnly is set).
 type DestinationReadyMode uint8
 
 const (
-	// ReadyAnyNetwork waits until at least one bound network is ready before
-	// returning (matching blocking semantics for single-network destinations
-	// while letting multi-network hybrids return on the fastest network and
-	// converge remaining networks in the background). This is the zero value.
+	// ReadyAnyNetwork waits until at least one bound network reaches readiness
+	// before returning (matching blocking semantics for single-network
+	// destinations while letting multi-network hybrids return on the fastest
+	// network and converge remaining networks in the background). On background
+	// sibling networks that have not converged yet, outbound dials and packet
+	// sends wait locally for a client tunnel pair and local LeaseSet2, while
+	// listeners return immediately; call Destination.WaitReady or
+	// Destination.WaitReadyNetwork before expecting peers on those networks to
+	// resolve a listener. This is the zero value.
 	ReadyAnyNetwork DestinationReadyMode = iota
-	// ReadyBlocking waits until every bound network is ready before returning.
+	// ReadyBlocking waits until every bound network reaches readiness before
+	// returning.
 	ReadyBlocking
-	// ReadyAsync returns immediately after registering endpoints; subsequent
-	// dials wait for tunnel readiness within their own context deadline.
+	// ReadyAsync returns immediately after registering endpoints without
+	// waiting for client tunnels or LeaseSet publication. Outbound dials and
+	// packet sends wait for this destination's own local tunnel pair and local
+	// LeaseSet2 (without waiting for floodfill confirmation) within their call
+	// context or deadline; listeners return immediately, so call
+	// Destination.WaitReady or Destination.WaitReadyNetwork before expecting
+	// remote peers to resolve a listening destination.
 	ReadyAsync
 )
 
 type DestinationConfig struct {
 	Identity *Identity
 	Policy   DestinationPolicy
-	// DialOnly signs and stores the LeaseSet2 strictly in the local database
-	// without publishing to remote floodfills. Outbound ECIES NewSession/SYN
+	// DialOnly (valid only with DestinationPublicLS2, not encrypted LeaseSets)
+	// signs and stores the LeaseSet2 strictly in the local database without
+	// publishing to remote floodfills. Local storage satisfies ReadyAnyNetwork,
+	// ReadyBlocking, Destination.WaitReady, and Destination.WaitReadyNetwork
+	// once the client tunnel pair is active. Outbound ECIES NewSession/SYN
 	// cloves still bundle the local LeaseSet2 so peers can reply.
 	DialOnly  bool
 	ReadyMode DestinationReadyMode
@@ -199,8 +216,9 @@ type DestinationConfig struct {
 	RemoteAccess []RemoteLeaseSetAccess
 	// Networks names the RouterConfig.Networks entries this destination binds;
 	// each bound network gets its own endpoint over the same identity, so one
-	// destination address is reachable on every bound network. Empty binds the
-	// default network only. Unqualified dials race every bound network.
+	// destination address is reachable on every bound network. Empty binds
+	// every network configured on the Router (default network first).
+	// Unqualified dials race every bound network by default.
 	Networks []string
 	// DialPolicy configures how unqualified dials ("tcp", "stream", "ivnp")
 	// explore the bound networks. If omitted, DialHappyEyeballs is used across all
@@ -647,7 +665,8 @@ func WithOnPeerPathChanged(fn func(PeerRouteInfo)) DestinationOption {
 }
 
 // WithDialOnly keeps the signed LeaseSet2 strictly local without publishing it
-// to remote floodfills.
+// to remote floodfills (valid only with DestinationPublicLS2). See
+// DestinationConfig.DialOnly for readiness and inline reply-bundling semantics.
 func WithDialOnly() DestinationOption {
 	return func(c *DestinationConfig) {
 		c.DialOnly = true

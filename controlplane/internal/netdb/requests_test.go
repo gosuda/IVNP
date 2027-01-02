@@ -2007,3 +2007,683 @@ func TestRequestManagerHedgePausesDuringUnknownRefreshAndRearmsOnDeferredWakeup(
 		t.Fatalf("NextDeadlineMillis after deferred DSR wakeup = (%d, %t), want (2451, true)", next, ok)
 	}
 }
+
+func TestRequestManagerNegativeSearchReplyReturnsLookupNotFoundAndMatchesExpired(t *testing.T) {
+	if errors.Is(ErrRequestExpired, ErrLookupNotFound) {
+		t.Fatal("ErrRequestExpired must not match ErrLookupNotFound")
+	}
+	if !errors.Is(ErrLookupNotFound, ErrRequestExpired) {
+		t.Fatal("ErrLookupNotFound must match ErrRequestExpired for backward compatibility")
+	}
+
+	t.Run("sole_floodfill_negative_dsr", func(t *testing.T) {
+		local := requestTestHash(0xb0)
+		db := NewDatabase(local, DefaultBucketCapacity)
+		ff := requestTestHash(1)
+		key := requestTestHash(9)
+		addRequestTestFloodfill(db, ff)
+		sender := new(requestTestSender)
+		mgr, err := NewRequestManager(db, sender, requestTestRoute{gateway: local}, RequestManagerConfig{
+			Capacity: 4, MaxCandidates: 4, TimeoutMillis: 60_000, Now: func() uint64 { return 100 },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer mgr.Close()
+
+		waiter, err := mgr.LookupLeaseSet(t.Context(), key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mgr.active.Wait()
+
+		mgr.HandleDatabaseSearchReply(t.Context(), foundation.I2NPDatabaseSearchReplyMessage{Key: key, From: ff})
+		outcome := <-waiter
+		if !errors.Is(outcome.Err, ErrLookupNotFound) || !errors.Is(outcome.Err, ErrRequestExpired) {
+			t.Fatalf("sole negative DSR err = %v, want ErrLookupNotFound matching ErrRequestExpired", outcome.Err)
+		}
+	})
+
+	t.Run("iterative_search_limit_all_negative_dsr", func(t *testing.T) {
+		local := requestTestHash(0xb1)
+		db := NewDatabase(local, DefaultBucketCapacity)
+		for i := byte(1); i <= 7; i++ {
+			addRequestTestFloodfill(db, requestTestHash(i))
+		}
+		key := requestTestHash(99)
+		sender := new(requestTestSender)
+		mgr, err := NewRequestManager(db, sender, requestTestRoute{gateway: local}, RequestManagerConfig{
+			Capacity: 4, MaxCandidates: 8, TimeoutMillis: 60_000, Now: func() uint64 { return 100 },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer mgr.Close()
+
+		waiter, err := mgr.LookupLeaseSet(t.Context(), key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for range javaIterativeSearchLimit {
+			mgr.active.Wait()
+			peers := sender.peersSnapshot()
+			last := peers[len(peers)-1]
+			mgr.HandleDatabaseSearchReply(t.Context(), foundation.I2NPDatabaseSearchReplyMessage{Key: key, From: last})
+		}
+		outcome := <-waiter
+		if !errors.Is(outcome.Err, ErrLookupNotFound) || !errors.Is(outcome.Err, ErrRequestExpired) {
+			t.Fatalf("limit-exhausted negative DSR err = %v, want ErrLookupNotFound matching ErrRequestExpired", outcome.Err)
+		}
+	})
+
+	t.Run("cascaded_negative_child_refresh", func(t *testing.T) {
+		local := requestTestHash(0xb2)
+		db := NewDatabase(local, DefaultBucketCapacity)
+		ff := requestTestHash(1)
+		referred := requestTestHash(2)
+		key := requestTestHash(9)
+		addRequestTestFloodfill(db, ff)
+		sender := new(requestTestSender)
+		mgr, err := NewRequestManager(db, sender, requestTestRoute{gateway: local}, RequestManagerConfig{
+			Capacity: 4, MaxCandidates: 4, TimeoutMillis: 60_000, Now: func() uint64 { return 100 },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer mgr.Close()
+
+		waiter, err := mgr.LookupLeaseSet(t.Context(), key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mgr.active.Wait()
+		mgr.HandleDatabaseSearchReply(t.Context(), foundation.I2NPDatabaseSearchReplyMessage{Key: key, From: ff, Peers: referred[:]})
+		mgr.active.Wait()
+		mgr.HandleDatabaseSearchReply(t.Context(), foundation.I2NPDatabaseSearchReplyMessage{Key: referred, From: ff})
+
+		outcome := <-waiter
+		if !errors.Is(outcome.Err, ErrLookupNotFound) || !errors.Is(outcome.Err, ErrRequestExpired) {
+			t.Fatalf("cascaded negative refresh err = %v, want ErrLookupNotFound", outcome.Err)
+		}
+	})
+}
+
+func TestRequestManagerSilentTimeoutReturnsExpiredNotLookupNotFound(t *testing.T) {
+	t.Run("attempt_timeout_on_sole_floodfill", func(t *testing.T) {
+		local := requestTestHash(0xb3)
+		db := NewDatabase(local, DefaultBucketCapacity)
+		ff := requestTestHash(1)
+		key := requestTestHash(9)
+		addRequestTestFloodfill(db, ff)
+		sender := new(requestTestSender)
+		var now atomic.Uint64
+		now.Store(100)
+		mgr, err := NewRequestManager(db, sender, requestTestRoute{gateway: local}, RequestManagerConfig{
+			Capacity: 4, MaxCandidates: 4, TimeoutMillis: 60_000, Now: now.Load,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer mgr.Close()
+
+		waiter, err := mgr.LookupLeaseSet(t.Context(), key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mgr.active.Wait()
+
+		now.Store(100 + databaseLookupAttemptTimeout)
+		mgr.Expire(now.Load())
+		outcome := <-waiter
+		if !errors.Is(outcome.Err, ErrRequestExpired) {
+			t.Fatalf("silent attempt timeout err = %v, want ErrRequestExpired", outcome.Err)
+		}
+		if errors.Is(outcome.Err, ErrLookupNotFound) {
+			t.Fatalf("silent attempt timeout err = %v must not match ErrLookupNotFound", outcome.Err)
+		}
+	})
+
+	t.Run("mixed_negative_dsr_and_silent_timeout", func(t *testing.T) {
+		local := requestTestHash(0xb4)
+		db := NewDatabase(local, DefaultBucketCapacity)
+		ff1, ff2 := requestTestHash(1), requestTestHash(2)
+		key := requestTestHash(9)
+		addRequestTestFloodfill(db, ff1)
+		addRequestTestFloodfill(db, ff2)
+		sender := new(requestTestSender)
+		var now atomic.Uint64
+		now.Store(100)
+		mgr, err := NewRequestManager(db, sender, requestTestRoute{gateway: local}, RequestManagerConfig{
+			Capacity: 4, MaxCandidates: 4, TimeoutMillis: 60_000, Now: now.Load,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer mgr.Close()
+
+		waiter, err := mgr.LookupLeaseSet(t.Context(), key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mgr.active.Wait()
+		first := sender.peersSnapshot()[0]
+		mgr.HandleDatabaseSearchReply(t.Context(), foundation.I2NPDatabaseSearchReplyMessage{Key: key, From: first})
+		mgr.active.Wait()
+
+		now.Store(100 + databaseLookupAttemptTimeout)
+		mgr.Expire(now.Load())
+		outcome := <-waiter
+		if !errors.Is(outcome.Err, ErrRequestExpired) || errors.Is(outcome.Err, ErrLookupNotFound) {
+			t.Fatalf("mixed negative+timeout err = %v, want ErrRequestExpired (not ErrLookupNotFound)", outcome.Err)
+		}
+	})
+
+	t.Run("child_refresh_silent_timeout_keeps_expired", func(t *testing.T) {
+		local := requestTestHash(0xb5)
+		db := NewDatabase(local, DefaultBucketCapacity)
+		ff := requestTestHash(1)
+		referred := requestTestHash(2)
+		key := requestTestHash(9)
+		addRequestTestFloodfill(db, ff)
+		sender := new(requestTestSender)
+		var now atomic.Uint64
+		now.Store(100)
+		mgr, err := NewRequestManager(db, sender, requestTestRoute{gateway: local}, RequestManagerConfig{
+			Capacity: 4, MaxCandidates: 4, TimeoutMillis: 60_000, Now: now.Load,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer mgr.Close()
+
+		waiter, err := mgr.LookupLeaseSet(t.Context(), key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mgr.active.Wait()
+		mgr.HandleDatabaseSearchReply(t.Context(), foundation.I2NPDatabaseSearchReplyMessage{Key: key, From: ff, Peers: referred[:]})
+		mgr.active.Wait()
+
+		// Child RouterInfoLookup times out silently at attempt timeout.
+		now.Store(100 + databaseLookupAttemptTimeout)
+		mgr.Expire(now.Load())
+		outcome := <-waiter
+		if !errors.Is(outcome.Err, ErrRequestExpired) || errors.Is(outcome.Err, ErrLookupNotFound) {
+			t.Fatalf("cascaded silent child timeout err = %v, want ErrRequestExpired (not ErrLookupNotFound)", outcome.Err)
+		}
+	})
+
+	t.Run("late_negative_dsr_after_attempt_timeout_stays_expired", func(t *testing.T) {
+		local := requestTestHash(0xb6)
+		db := NewDatabase(local, DefaultBucketCapacity)
+		ff1, ff2 := requestTestHash(1), requestTestHash(2)
+		key := requestTestHash(9)
+		addRequestTestFloodfill(db, ff1)
+		addRequestTestFloodfill(db, ff2)
+		sender := new(requestTestSender)
+		var now atomic.Uint64
+		now.Store(100)
+		mgr, err := NewRequestManager(db, sender, requestTestRoute{gateway: local}, RequestManagerConfig{
+			Capacity: 4, MaxCandidates: 4, TimeoutMillis: 60_000, Now: now.Load,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer mgr.Close()
+
+		waiter, err := mgr.LookupLeaseSet(t.Context(), key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mgr.active.Wait()
+		first := sender.peersSnapshot()[0]
+
+		// First floodfill's attempt times out, dispatching the second floodfill.
+		now.Store(100 + databaseLookupAttemptTimeout)
+		mgr.Expire(now.Load())
+		mgr.active.Wait()
+		second := sender.peersSnapshot()[1]
+
+		// Even if first floodfill's slow negative DSR arrives later, an attempt
+		// timed out so exhaustion must report ErrRequestExpired (not ErrLookupNotFound).
+		mgr.HandleDatabaseSearchReply(t.Context(), foundation.I2NPDatabaseSearchReplyMessage{Key: key, From: first})
+		mgr.HandleDatabaseSearchReply(t.Context(), foundation.I2NPDatabaseSearchReplyMessage{Key: key, From: second})
+		outcome := <-waiter
+		if !errors.Is(outcome.Err, ErrRequestExpired) || errors.Is(outcome.Err, ErrLookupNotFound) {
+			t.Fatalf("late negative DSR after timeout err = %v, want ErrRequestExpired (not ErrLookupNotFound)", outcome.Err)
+		}
+	})
+
+	t.Run("truncated_referral_after_duplicate_peer_returns_expired", func(t *testing.T) {
+		local := requestTestHash(0xbc)
+		db := NewDatabase(local, DefaultBucketCapacity)
+		ff1, ff2, ff3 := requestTestHash(1), requestTestHash(2), requestTestHash(3)
+		key := requestTestHash(9)
+		addRequestTestFloodfill(db, ff1)
+		addRequestTestFloodfill(db, ff2)
+		addRequestTestFloodfill(db, ff3)
+		sender := new(requestTestSender)
+		mgr, err := NewRequestManager(db, sender, requestTestRoute{gateway: local}, RequestManagerConfig{
+			Capacity: 4, MaxCandidates: 2, TimeoutMillis: 60_000, Now: func() uint64 { return 100 },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer mgr.Close()
+
+		waiter, err := mgr.LookupLeaseSet(t.Context(), key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mgr.active.Wait()
+		first := sender.peersSnapshot()[0]
+		// Determine which floodfill is NOT in the 2-slot candidate list.
+		mgr.mu.Lock()
+		req := mgr.pending[requestKey{key: key}]
+		var unqueued foundation.Hash
+		for _, ff := range []foundation.Hash{ff1, ff2, ff3} {
+			if req.candidateIndex(ff) < 0 {
+				unqueued = ff
+				break
+			}
+		}
+		mgr.mu.Unlock()
+
+		// Referral lists an already-known candidate first, then an unqueued
+		// floodfill; maxCandidates=2 drops unqueued and must keep ErrRequestExpired.
+		peersPayload := append(append([]byte(nil), first[:]...), unqueued[:]...)
+		mgr.HandleDatabaseSearchReply(t.Context(), foundation.I2NPDatabaseSearchReplyMessage{
+			Key:   key,
+			From:  first,
+			Peers: peersPayload,
+		})
+		mgr.active.Wait()
+		second := sender.peersSnapshot()[1]
+		mgr.HandleDatabaseSearchReply(t.Context(), foundation.I2NPDatabaseSearchReplyMessage{Key: key, From: second})
+		outcome := <-waiter
+		if !errors.Is(outcome.Err, ErrRequestExpired) || errors.Is(outcome.Err, ErrLookupNotFound) {
+			t.Fatalf("truncated referral after duplicate err = %v, want ErrRequestExpired (not ErrLookupNotFound)", outcome.Err)
+		}
+	})
+
+	t.Run("unpromoted_eligible_fallback_at_max_candidates_returns_expired", func(t *testing.T) {
+		local := requestTestHash(0xbd)
+		db := NewDatabase(local, DefaultBucketCapacity)
+		for i := byte(1); i <= 6; i++ {
+			addRequestTestFloodfill(db, requestTestHash(i))
+		}
+		referred := requestTestHash(0x70)
+		key := requestTestHash(9)
+		sender := new(requestTestSender)
+		mgr, err := NewRequestManager(db, sender, requestTestRoute{gateway: local}, RequestManagerConfig{
+			Capacity: 4, MaxCandidates: 6, TimeoutMillis: 60_000, Now: func() uint64 { return 100 },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer mgr.Close()
+
+		waiter, err := mgr.LookupLeaseSet(t.Context(), key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mgr.active.Wait()
+		first := sender.peersSnapshot()[0]
+		// Demote the other 4 initial candidates to non-floodfill so only 1 query
+		// runs while the 6th eligible floodfill sits in req.fallbacks.
+		mgr.mu.Lock()
+		req := mgr.pending[requestKey{key: key}]
+		var otherCandidates []foundation.Hash
+		for _, c := range req.candidates {
+			if c.hash != first {
+				otherCandidates = append(otherCandidates, c.hash)
+			}
+		}
+		fallbackCount := len(req.fallbacks)
+		mgr.mu.Unlock()
+		if fallbackCount != 1 {
+			t.Fatalf("fallbackCount = %d, want 1", fallbackCount)
+		}
+		for _, peer := range otherCandidates {
+			db.Routers().putSyntheticForTest(peer, 100, false)
+		}
+
+		// Referral fills slot 6 (== MaxCandidates) as unknown, triggering refresh.
+		mgr.HandleDatabaseSearchReply(t.Context(), foundation.I2NPDatabaseSearchReplyMessage{
+			Key:   key,
+			From:  first,
+			Peers: referred[:],
+		})
+		mgr.active.Wait()
+		// Resolving referred as non-floodfill exhausts candidates at capacity 6
+		// while the 6th eligible floodfill remains stranded in req.fallbacks.
+		db.Routers().putSyntheticForTest(referred, 100, false)
+		mgr.HandleDatabaseStore(t.Context(), foundation.I2NPDatabaseStoreMessage{
+			Key:  referred,
+			Type: foundation.I2NPStoreRouterInfo,
+		})
+		outcome := <-waiter
+		if !errors.Is(outcome.Err, ErrRequestExpired) || errors.Is(outcome.Err, ErrLookupNotFound) {
+			t.Fatalf("unpromoted eligible fallback err = %v, want ErrRequestExpired (not ErrLookupNotFound)", outcome.Err)
+		}
+	})
+
+	t.Run("send_failure_then_negative_dsr_returns_expired_not_found", func(t *testing.T) {
+		local := requestTestHash(0xb7)
+		db := NewDatabase(local, DefaultBucketCapacity)
+		ff1, ff2 := requestTestHash(1), requestTestHash(2)
+		key := requestTestHash(9)
+		addRequestTestFloodfill(db, ff1)
+		addRequestTestFloodfill(db, ff2)
+		sender := &failFirstRequestSender{failures: 1}
+		mgr, err := NewRequestManager(db, sender, requestTestRoute{gateway: local}, RequestManagerConfig{
+			Capacity: 4, MaxCandidates: 4, TimeoutMillis: 60_000, Now: func() uint64 { return 100 },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer mgr.Close()
+
+		waiter, err := mgr.LookupLeaseSet(t.Context(), key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mgr.active.Wait()
+		// Find whichever floodfill actually succeeded (the one still marked sent).
+		mgr.mu.Lock()
+		req := mgr.pending[requestKey{key: key}]
+		var sentPeer foundation.Hash
+		for _, c := range req.candidates {
+			if c.sent {
+				sentPeer = c.hash
+				break
+			}
+		}
+		mgr.mu.Unlock()
+		mgr.HandleDatabaseSearchReply(t.Context(), foundation.I2NPDatabaseSearchReplyMessage{Key: key, From: sentPeer})
+		outcome := <-waiter
+		if !errors.Is(outcome.Err, ErrRequestExpired) || errors.Is(outcome.Err, ErrLookupNotFound) {
+			t.Fatalf("send failure + negative DSR err = %v, want ErrRequestExpired (not ErrLookupNotFound)", outcome.Err)
+		}
+	})
+
+	t.Run("clear_failed_refreshes_on_capacity_full_keeps_expired", func(t *testing.T) {
+		local := requestTestHash(0xb8)
+		db := NewDatabase(local, DefaultBucketCapacity)
+		ff := requestTestHash(1)
+		referred := requestTestHash(2)
+		key := requestTestHash(9)
+		addRequestTestFloodfill(db, ff)
+		sender := new(requestTestSender)
+		mgr, err := NewRequestManager(db, sender, requestTestRoute{gateway: local}, RequestManagerConfig{
+			Capacity: 1, MaxCandidates: 4, TimeoutMillis: 60_000, Now: func() uint64 { return 100 },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer mgr.Close()
+
+		waiter, err := mgr.LookupLeaseSet(t.Context(), key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mgr.active.Wait()
+		// Capacity=1 prevents child RouterInfoLookup(referred), triggering clearFailedRefreshes.
+		mgr.HandleDatabaseSearchReply(t.Context(), foundation.I2NPDatabaseSearchReplyMessage{Key: key, From: ff, Peers: referred[:]})
+		outcome := <-waiter
+		if !errors.Is(outcome.Err, ErrRequestExpired) || errors.Is(outcome.Err, ErrLookupNotFound) {
+			t.Fatalf("capacity-blocked refresh err = %v, want ErrRequestExpired (not ErrLookupNotFound)", outcome.Err)
+		}
+	})
+
+	t.Run("ineligible_referred_floodfill_returns_expired_not_found", func(t *testing.T) {
+		local := requestTestHash(0xb9)
+		db := NewDatabase(local, DefaultBucketCapacity)
+		ff := requestTestHash(1)
+		referred := requestTestHash(2)
+		key := requestTestHash(9)
+		db.Routers().putSyntheticForTest(ff, 100, true)
+		sender := new(refreshedRequestSender) // rejects Published == 0
+		mgr, err := NewRequestManager(db, sender, requestTestRoute{gateway: local}, RequestManagerConfig{
+			Capacity: 4, MaxCandidates: 4, TimeoutMillis: 60_000, Now: func() uint64 { return 100 },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer mgr.Close()
+
+		waiter, err := mgr.LookupLeaseSet(t.Context(), key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mgr.active.Wait()
+		mgr.HandleDatabaseSearchReply(t.Context(), foundation.I2NPDatabaseSearchReplyMessage{Key: key, From: ff, Peers: referred[:]})
+		mgr.active.Wait()
+
+		// Referred peer resolves as a floodfill, but Published=0 makes it ineligible for sender.
+		db.Routers().putSyntheticForTest(referred, 0, true)
+		mgr.HandleDatabaseStore(t.Context(), foundation.I2NPDatabaseStoreMessage{Key: referred, Type: foundation.I2NPStoreRouterInfo})
+		outcome := <-waiter
+		if !errors.Is(outcome.Err, ErrRequestExpired) || errors.Is(outcome.Err, ErrLookupNotFound) {
+			t.Fatalf("ineligible floodfill referral err = %v, want ErrRequestExpired (not ErrLookupNotFound)", outcome.Err)
+		}
+	})
+
+	t.Run("exploration_negative_dsr_returns_nil_and_unrelated_store_preserves_alpha1", func(t *testing.T) {
+		local := requestTestHash(0xba)
+		db := NewDatabase(local, DefaultBucketCapacity)
+		ff1, ff2 := requestTestHash(1), requestTestHash(2)
+		addRequestTestFloodfill(db, ff1)
+		addRequestTestFloodfill(db, ff2)
+		sender := new(requestTestSender)
+		mgr, err := NewRequestManager(db, sender, requestTestRoute{gateway: local}, RequestManagerConfig{
+			Capacity: 4, MaxCandidates: 4, TimeoutMillis: 60_000, Now: func() uint64 { return 100 },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer mgr.Close()
+
+		// 1. Unrelated RouterInfo store for a non-refreshing candidate must not violate alpha=1.
+		key := requestTestHash(9)
+		waiter, err := mgr.LookupLeaseSet(t.Context(), key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mgr.active.Wait()
+		if got := len(sender.snapshot()); got != 1 {
+			t.Fatalf("initial sends = %d, want 1", got)
+		}
+		mgr.HandleDatabaseStore(t.Context(), foundation.I2NPDatabaseStoreMessage{Key: ff2, Type: foundation.I2NPStoreRouterInfo})
+		mgr.active.Wait()
+		if got := len(sender.snapshot()); got != 1 {
+			t.Fatalf("unrelated store fired extra concurrent query in alpha=1 mode: sends=%d", got)
+		}
+		first := sender.peersSnapshot()[0]
+		mgr.HandleDatabaseSearchReply(t.Context(), foundation.I2NPDatabaseSearchReplyMessage{Key: key, From: first})
+		mgr.active.Wait()
+		second := sender.peersSnapshot()[1]
+		mgr.HandleDatabaseSearchReply(t.Context(), foundation.I2NPDatabaseSearchReplyMessage{Key: key, From: second})
+		if outcome := <-waiter; !errors.Is(outcome.Err, ErrLookupNotFound) {
+			t.Fatalf("alpha=1 negative completion err = %v, want ErrLookupNotFound", outcome.Err)
+		}
+
+		// 2. ExplorationLookup with all negative DSRs completes with nil.
+		expWaiter, err := mgr.Explore(t.Context(), requestTestHash(0xbb))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for range 2 {
+			mgr.active.Wait()
+			peers := sender.peersSnapshot()
+			mgr.HandleDatabaseSearchReply(t.Context(), foundation.I2NPDatabaseSearchReplyMessage{Key: requestTestHash(0xbb), From: peers[len(peers)-1]})
+		}
+		if outcome := <-expWaiter; outcome.Err != nil {
+			t.Fatalf("ExplorationLookup negative DSR err = %v, want nil", outcome.Err)
+		}
+	})
+
+	t.Run("exploration_final_floodfill_launches_unknown_referrals", func(t *testing.T) {
+		local := requestTestHash(0xbe)
+		db := NewDatabase(local, DefaultBucketCapacity)
+		ff := requestTestHash(1)
+		referred := requestTestHash(0x71)
+		addRequestTestFloodfill(db, ff)
+		sender := new(requestTestSender)
+		mgr, err := NewRequestManager(db, sender, requestTestRoute{gateway: local}, RequestManagerConfig{
+			Capacity: 4, MaxCandidates: 4, TimeoutMillis: 60_000, Now: func() uint64 { return 100 },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer mgr.Close()
+
+		expKey := requestTestHash(0xbf)
+		waiter, err := mgr.Explore(t.Context(), expKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mgr.active.Wait()
+		// Sole floodfill completes ExplorationLookup with nil AND must still
+		// dispatch a background RouterInfoLookup for the referred unknown peer.
+		mgr.HandleDatabaseSearchReply(t.Context(), foundation.I2NPDatabaseSearchReplyMessage{
+			Key:   expKey,
+			From:  ff,
+			Peers: referred[:],
+		})
+		mgr.active.Wait()
+		if outcome := <-waiter; outcome.Err != nil {
+			t.Fatalf("ExplorationLookup err = %v, want nil", outcome.Err)
+		}
+		if got := len(sender.snapshot()); got != 2 {
+			t.Fatalf("sends after 1-floodfill ExplorationLookup referral = %d, want 2 (exploration + referral RI refresh)", got)
+		}
+	})
+
+	t.Run("fifth_query_unseen_referral_at_max_candidates_keeps_not_found", func(t *testing.T) {
+		local := requestTestHash(0xc0)
+		db := NewDatabase(local, DefaultBucketCapacity)
+		for i := byte(1); i <= 5; i++ {
+			addRequestTestFloodfill(db, requestTestHash(i))
+		}
+		unseen := requestTestHash(0x72)
+		key := requestTestHash(9)
+		sender := new(requestTestSender)
+		mgr, err := NewRequestManager(db, sender, requestTestRoute{gateway: local}, RequestManagerConfig{
+			Capacity: 4, MaxCandidates: 5, TimeoutMillis: 60_000, Now: func() uint64 { return 100 },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer mgr.Close()
+
+		waiter, err := mgr.LookupLeaseSet(t.Context(), key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := range 5 {
+			mgr.active.Wait()
+			peers := sender.peersSnapshot()
+			var referral []byte
+			if i == 4 {
+				// 5th (final) floodfill refers an unseen peer after sentCount==5.
+				referral = unseen[:]
+			}
+			mgr.HandleDatabaseSearchReply(t.Context(), foundation.I2NPDatabaseSearchReplyMessage{
+				Key:   key,
+				From:  peers[len(peers)-1],
+				Peers: referral,
+			})
+		}
+		outcome := <-waiter
+		if !errors.Is(outcome.Err, ErrLookupNotFound) {
+			t.Fatalf("5/5 negative DSR with final referral err = %v, want ErrLookupNotFound", outcome.Err)
+		}
+	})
+
+	t.Run("known_ineligible_floodfill_child_not_found_returns_expired", func(t *testing.T) {
+		local := requestTestHash(0xc1)
+		db := NewDatabase(local, DefaultBucketCapacity)
+		ff := requestTestHash(1)
+		knownIneligible := requestTestHash(2)
+		key := requestTestHash(9)
+		db.Routers().putSyntheticForTest(ff, 100, true)
+		db.Routers().putSyntheticForTest(knownIneligible, 0, true) // known floodfill, fails refreshedRequestSender
+		sender := new(refreshedRequestSender)
+		mgr, err := NewRequestManager(db, sender, requestTestRoute{gateway: local}, RequestManagerConfig{
+			Capacity: 4, MaxCandidates: 4, TimeoutMillis: 60_000, Now: func() uint64 { return 100 },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer mgr.Close()
+
+		waiter, err := mgr.LookupLeaseSet(t.Context(), key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mgr.active.Wait()
+		mgr.HandleDatabaseSearchReply(t.Context(), foundation.I2NPDatabaseSearchReplyMessage{
+			Key:   key,
+			From:  ff,
+			Peers: knownIneligible[:],
+		})
+		mgr.active.Wait()
+		// Child RouterInfoLookup for knownIneligible fails with ErrLookupNotFound.
+		mgr.HandleDatabaseSearchReply(t.Context(), foundation.I2NPDatabaseSearchReplyMessage{
+			Key:  knownIneligible,
+			From: ff,
+		})
+		outcome := <-waiter
+		if !errors.Is(outcome.Err, ErrRequestExpired) || errors.Is(outcome.Err, ErrLookupNotFound) {
+			t.Fatalf("known ineligible floodfill refresh ErrLookupNotFound err = %v, want ErrRequestExpired (not ErrLookupNotFound)", outcome.Err)
+		}
+	})
+
+	t.Run("failed_referral_refresh_preserves_alpha1_while_next_query_unsettled", func(t *testing.T) {
+		local := requestTestHash(0xc2)
+		db := NewDatabase(local, DefaultBucketCapacity)
+		for i := byte(1); i <= 3; i++ {
+			addRequestTestFloodfill(db, requestTestHash(i))
+		}
+		unknownRef := requestTestHash(0x73)
+		key := requestTestHash(9)
+		sender := new(requestTestSender)
+		mgr, err := NewRequestManager(db, sender, requestTestRoute{gateway: local}, RequestManagerConfig{
+			Capacity: 1, MaxCandidates: 6, TimeoutMillis: 60_000, Now: func() uint64 { return 100 },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer mgr.Close()
+
+		waiter, err := mgr.LookupLeaseSet(t.Context(), key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mgr.active.Wait()
+		first := sender.peersSnapshot()[0]
+
+		// Capacity=1 makes the referral RouterInfoLookup(unknownRef) fail with
+		// ErrRequestManagerFull right after ff2 is dispatched. clearFailedRefreshes
+		// must NOT fire ff3 in parallel with ff2 in alpha=1 mode.
+		mgr.HandleDatabaseSearchReply(t.Context(), foundation.I2NPDatabaseSearchReplyMessage{
+			Key:   key,
+			From:  first,
+			Peers: unknownRef[:],
+		})
+		mgr.active.Wait()
+		if got := len(sender.snapshot()); got != 2 {
+			t.Fatalf("sends after failed referral refresh in alpha=1 = %d, want 2 (ff1 + ff2 only)", got)
+		}
+		second := sender.peersSnapshot()[1]
+		mgr.HandleDatabaseSearchReply(t.Context(), foundation.I2NPDatabaseSearchReplyMessage{Key: key, From: second})
+		mgr.active.Wait()
+		third := sender.peersSnapshot()[2]
+		mgr.HandleDatabaseSearchReply(t.Context(), foundation.I2NPDatabaseSearchReplyMessage{Key: key, From: third})
+		outcome := <-waiter
+		if !errors.Is(outcome.Err, ErrRequestExpired) || errors.Is(outcome.Err, ErrLookupNotFound) {
+			t.Fatalf("alpha=1 failed referral outcome = %v, want ErrRequestExpired (not ErrLookupNotFound)", outcome.Err)
+		}
+	})
+}

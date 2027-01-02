@@ -692,23 +692,34 @@ func (p *Pool) PromoteFasterBackup(now, minImproveMicros uint64, minImproveRatio
 // for immediate renewal without tearing them down prematurely, so maintenance
 // builds fresh replacements over a newly active network interface.
 func (p *Pool) MarkRelayedForReplacement(now uint64) int {
+	inbound, outbound := p.MarkRelayedForReplacementByDirection(now)
+	return inbound + outbound
+}
+
+// MarkRelayedForReplacementByDirection flags all unexpired relayed
+// (HopCount > 0) tunnels for immediate renewal and returns the number of newly
+// marked inbound and outbound tunnels separately.
+func (p *Pool) MarkRelayedForReplacementByDirection(now uint64) (inbound, outbound int) {
 	if p == nil {
-		return 0
+		return 0, 0
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	marked := 0
 	for id, entry := range p.tunnels {
 		if entry.Expires > now && entry.HopCount > 0 && !entry.forceRenew {
 			entry.forceRenew = true
 			p.tunnels[id] = entry
-			marked++
+			if entry.Direction == Inbound {
+				inbound++
+			} else {
+				outbound++
+			}
 		}
 	}
-	if marked != 0 {
+	if inbound+outbound != 0 {
 		p.rebuildViewLocked()
 	}
-	return marked
+	return inbound, outbound
 }
 
 // Snapshot returns a sorted slice of unexpired tunnel entries at now.

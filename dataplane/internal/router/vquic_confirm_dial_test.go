@@ -171,14 +171,15 @@ func TestVQUICDialAbandonedAfterClientFinished(t *testing.T) {
 }
 
 // TestVQUICDialEndedAfterClientFinished checks that a dial every waiter left
-// still ends, and installs nothing, when the peer is disconnected or the manager
-// stops.
+// still ends, and installs nothing, when the peer is disconnected, sessions
+// are reset, or the manager stops.
 func TestVQUICDialEndedAfterClientFinished(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		end  func(*VQUICManager, foundation.Hash)
 	}{
 		{"DisconnectPeer", func(m *VQUICManager, peer foundation.Hash) { m.DisconnectPeer(peer) }},
+		{"ResetSessions", func(m *VQUICManager, _ foundation.Hash) { m.ResetSessions() }},
 		{"Close", func(m *VQUICManager, _ foundation.Hash) { _ = m.Close(); _ = m.Wait() }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -212,5 +213,340 @@ func TestVQUICDialEndedAfterClientFinished(t *testing.T) {
 				t.Fatal("client installed a session")
 			}
 		})
+	}
+}
+
+// TestVQUICConfirmDialRejectsDisplacedAttempt verifies that confirmDial checks
+// map identity under m.mu so a dial evicted by DisconnectPeer, ResetSessions,
+// or crossed-dial displacement cannot proceed or mark a replacement dial
+// confirming before its cancel callback runs.
+func TestVQUICConfirmDialRejectsDisplacedAttempt(t *testing.T) {
+	key, err := veil.GenerateX25519Key()
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr, err := NewVQUICManager(VQUICManagerConfig{
+		Peers:         newTransportTestPeers(),
+		StaticPrivate: key.Bytes(),
+		NetworkID:     77,
+		AllowedSNIs:   []string{"fonts.gstatic.com"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer := foundation.Hash{0x42}
+	ctx := t.Context()
+
+	oldAttempt := &vquicDialAttempt{done: make(chan struct{}), waiters: 1}
+	newAttempt := &vquicDialAttempt{done: make(chan struct{}), waiters: 1}
+
+	// Case 1: oldAttempt was evicted from m.dialing[peer] and not replaced yet.
+	if err := mgr.confirmDial(ctx, peer, oldAttempt, 0, 0); !errors.Is(err, context.Canceled) {
+		t.Fatalf("confirmDial(evicted) = %v, want context.Canceled", err)
+	}
+
+	// Case 2: oldAttempt was replaced by newAttempt before oldAttempt's cancel ran.
+	mgr.mu.Lock()
+	mgr.dialing[peer] = newAttempt
+	mgr.mu.Unlock()
+	if err := mgr.confirmDial(ctx, peer, oldAttempt, 0, 0); !errors.Is(err, context.Canceled) {
+		t.Fatalf("confirmDial(replaced) = %v, want context.Canceled", err)
+	}
+	mgr.mu.Lock()
+	leakedConfirming := newAttempt.confirming
+	mgr.mu.Unlock()
+	if leakedConfirming {
+		t.Fatal("displaced confirmDial marked replacement dial as confirming")
+	}
+
+	// Case 3: admission or reset epoch mismatch rejects confirmation.
+	mgr.admissionGen.Store(2)
+	if err := mgr.confirmDial(ctx, peer, newAttempt, 1, 0); !errors.Is(err, ErrPeerDenied) {
+		t.Fatalf("confirmDial(stale admitGen) = %v, want ErrPeerDenied", err)
+	}
+	mgr.resetGen.Store(3)
+	if err := mgr.confirmDial(ctx, peer, newAttempt, 2, 1); !errors.Is(err, ErrVQUICSession) {
+		t.Fatalf("confirmDial(stale resetGen) = %v, want ErrVQUICSession", err)
+	}
+
+	// Case 4: closed manager rejects confirmation even before ctx cancellation.
+	mgr.mu.Lock()
+	mgr.closed = true
+	mgr.mu.Unlock()
+	if err := mgr.confirmDial(ctx, peer, newAttempt, 2, 3); !errors.Is(err, ErrVQUICSession) {
+		t.Fatalf("confirmDial(closed) = %v, want ErrVQUICSession", err)
+	}
+	mgr.mu.Lock()
+	mgr.closed = false
+	mgr.mu.Unlock()
+
+	// Case 5: matching current attempt and epochs is marked confirming cleanly.
+	if err := mgr.confirmDial(ctx, peer, newAttempt, 2, 3); err != nil {
+		t.Fatalf("confirmDial(current) = %v, want nil", err)
+	}
+	mgr.mu.Lock()
+	confirmed := newAttempt.confirming
+	mgr.mu.Unlock()
+	if !confirmed {
+		t.Fatal("confirmDial did not mark current attempt confirming")
+	}
+}
+
+// TestVQUICUnconfirmDialForRetryAbandonsWaiterlessForeground checks that after
+// a failed ticket-based handshake, a foreground dial with zero remaining
+// waiters is abandoned instead of starting a second handshake, while dials
+// with waiters or background rotations clear confirming and retry.
+func TestVQUICUnconfirmDialForRetryAbandonsWaiterlessForeground(t *testing.T) {
+	key, err := veil.GenerateX25519Key()
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr, err := NewVQUICManager(VQUICManagerConfig{
+		Peers:         newTransportTestPeers(),
+		StaticPrivate: key.Bytes(),
+		NetworkID:     77,
+		AllowedSNIs:   []string{"fonts.gstatic.com"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer := foundation.Hash{0x43}
+
+	t.Run("foreground_no_waiters_abandons", func(t *testing.T) {
+		dialCtx, cancel := context.WithCancelCause(t.Context())
+		defer cancel(nil)
+		attempt := &vquicDialAttempt{done: make(chan struct{}), waiters: 0, confirming: true, cancel: cancel}
+		mgr.mu.Lock()
+		mgr.dialing[peer] = attempt
+		mgr.mu.Unlock()
+
+		if err := mgr.unconfirmDialForRetry(dialCtx, peer, attempt, 0, 0); !errors.Is(err, context.Canceled) {
+			t.Fatalf("unconfirmDialForRetry = %v, want context.Canceled", err)
+		}
+		if !errors.Is(context.Cause(dialCtx), context.Canceled) {
+			t.Fatalf("dialCtx cause = %v, want context.Canceled", context.Cause(dialCtx))
+		}
+		mgr.mu.Lock()
+		remaining := mgr.dialing[peer]
+		mgr.mu.Unlock()
+		if remaining != nil {
+			t.Fatal("abandoned dial remained in m.dialing")
+		}
+	})
+
+	t.Run("foreground_with_waiter_clears_confirming", func(t *testing.T) {
+		dialCtx, cancel := context.WithCancelCause(t.Context())
+		defer cancel(nil)
+		attempt := &vquicDialAttempt{done: make(chan struct{}), waiters: 1, confirming: true, cancel: cancel}
+		mgr.mu.Lock()
+		mgr.dialing[peer] = attempt
+		mgr.mu.Unlock()
+		defer func() {
+			mgr.mu.Lock()
+			delete(mgr.dialing, peer)
+			mgr.mu.Unlock()
+		}()
+
+		if err := mgr.unconfirmDialForRetry(dialCtx, peer, attempt, 0, 0); err != nil {
+			t.Fatalf("unconfirmDialForRetry = %v, want nil", err)
+		}
+		mgr.mu.Lock()
+		stillConfirming := attempt.confirming
+		stillPresent := mgr.dialing[peer] == attempt
+		mgr.mu.Unlock()
+		if stillConfirming || !stillPresent {
+			t.Fatalf("state after retry unconfirm = (confirming=%t, present=%t), want (false, true)", stillConfirming, stillPresent)
+		}
+	})
+
+	t.Run("background_rotation_clears_confirming", func(t *testing.T) {
+		dialCtx, cancel := context.WithCancelCause(t.Context())
+		defer cancel(nil)
+		attempt := &vquicDialAttempt{done: make(chan struct{}), waiters: 0, background: true, confirming: true, cancel: cancel}
+		mgr.mu.Lock()
+		mgr.dialing[peer] = attempt
+		mgr.mu.Unlock()
+		defer func() {
+			mgr.mu.Lock()
+			delete(mgr.dialing, peer)
+			mgr.mu.Unlock()
+		}()
+
+		if err := mgr.unconfirmDialForRetry(dialCtx, peer, attempt, 0, 0); err != nil {
+			t.Fatalf("unconfirmDialForRetry(background) = %v, want nil", err)
+		}
+		mgr.mu.Lock()
+		stillConfirming := attempt.confirming
+		mgr.mu.Unlock()
+		if stillConfirming {
+			t.Fatal("background rotation attempt remained confirming after retry unconfirm")
+		}
+	})
+}
+
+// TestVQUICWaitForDialAttemptIgnoresStalePreviousSession verifies that
+// waitForDialAttempt (used by DialPunched when replacing an idle staleExisting
+// session) does not treat previous as a newly installed session on either dial
+// failure or caller cancellation, and never masks ErrPeerDenied.
+func TestVQUICWaitForDialAttemptIgnoresStalePreviousSession(t *testing.T) {
+	key, err := veil.GenerateX25519Key()
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr, err := NewVQUICManager(VQUICManagerConfig{
+		Peers:         newTransportTestPeers(),
+		StaticPrivate: key.Bytes(),
+		NetworkID:     77,
+		AllowedSNIs:   []string{"fonts.gstatic.com"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer := foundation.Hash{0x44}
+	stale := &vquicSession{peer: peer}
+	fresh := &vquicSession{peer: peer}
+
+	mgr.mu.Lock()
+	mgr.sessionsByPeer[peer] = stale
+	mgr.publishSessionMapsLocked()
+	mgr.mu.Unlock()
+
+	t.Run("failed_replacement_returns_error", func(t *testing.T) {
+		done := make(chan struct{})
+		close(done)
+		pending := &vquicDialAttempt{done: done, waiters: 1, err: ErrVQUICPeer}
+		if err := mgr.waitForDialAttempt(t.Context(), peer, pending, done, stale); !errors.Is(err, ErrVQUICPeer) {
+			t.Fatalf("waitForDialAttempt(stale, failed) = %v, want ErrVQUICPeer", err)
+		}
+	})
+
+	t.Run("canceled_before_confirm_cancels_dial_despite_stale_session", func(t *testing.T) {
+		dialCtx, cancel := context.WithCancelCause(t.Context())
+		defer cancel(nil)
+		done := make(chan struct{})
+		pending := &vquicDialAttempt{done: done, waiters: 1, cancel: cancel}
+		mgr.mu.Lock()
+		mgr.dialing[peer] = pending
+		mgr.mu.Unlock()
+
+		waitCtx, waitCancel := context.WithCancel(t.Context())
+		waitCancel()
+		if err := mgr.waitForDialAttempt(waitCtx, peer, pending, done, stale); !errors.Is(err, context.Canceled) {
+			t.Fatalf("waitForDialAttempt(stale, canceled) = %v, want context.Canceled", err)
+		}
+		if !errors.Is(context.Cause(dialCtx), context.Canceled) {
+			t.Fatalf("pending dial was not canceled when staleExisting present: cause=%v", context.Cause(dialCtx))
+		}
+		mgr.mu.Lock()
+		remaining := mgr.dialing[peer]
+		mgr.mu.Unlock()
+		if remaining != nil {
+			t.Fatal("canceled DialPunched attempt remained in m.dialing")
+		}
+	})
+
+	t.Run("peer_denied_not_masked_by_fresh_session", func(t *testing.T) {
+		mgr.mu.Lock()
+		mgr.sessionsByPeer[peer] = fresh
+		mgr.publishSessionMapsLocked()
+		mgr.mu.Unlock()
+
+		done := make(chan struct{})
+		close(done)
+		pending := &vquicDialAttempt{done: done, waiters: 1, err: ErrPeerDenied}
+		if err := mgr.waitForDialAttempt(t.Context(), peer, pending, done, stale); !errors.Is(err, ErrPeerDenied) {
+			t.Fatalf("waitForDialAttempt(ErrPeerDenied) = %v, want ErrPeerDenied", err)
+		}
+	})
+}
+
+// TestVQUICAbandonedStaleTicketHandshakeDoesNotLaunchSecondHandshake exercises
+// openOutboundWithMode end-to-end when the client holds a stale RICacheTicket
+// that the server rejects with FrameClose after the last foreground waiter
+// abandoned: the dial must stop cleanly without sending a second ClientInitial.
+func TestVQUICAbandonedStaleTicketHandshakeDoesNotLaunchSecondHandshake(t *testing.T) {
+	client, server, held := newConfirmDialPair(t)
+	peer := server.local.Hash()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	// 1. Seed a real RICacheTicket on client via an initial successful handshake.
+	held.held.Store(false)
+	if err := client.mgr.EnsureSession(ctx, peer); err != nil {
+		t.Fatalf("initial EnsureSession: %v", err)
+	}
+	// Wait until the server's ticket arrives in clientTicketCache.
+	localDigest := localRIIdentityDigest(client.local.Snapshot())
+	var serverStatic [32]byte
+	copy(serverStatic[:], server.mgr.staticPublic[:])
+	ticketTicker := time.NewTicker(5 * time.Millisecond)
+	defer ticketTicker.Stop()
+	ticketTimer := time.NewTimer(3 * time.Second)
+	defer ticketTimer.Stop()
+	for {
+		if client.mgr.clientTicketCache != nil {
+			if _, ok := client.mgr.clientTicketCache.Get(peer, serverStatic, localDigest, time.Now()); ok {
+				break
+			}
+		}
+		select {
+		case <-ticketTicker.C:
+		case <-ticketTimer.C:
+			t.Fatal("client never received RICacheTicket on initial session")
+		}
+	}
+
+	// 2. Drop sessions and clear the server's RI cache so the client's cached
+	// ticket will be rejected with FrameClose (errVQUICTicketClosed).
+	client.mgr.DropSession(peer)
+	server.mgr.DropSession(client.local.Hash())
+	if server.mgr.serverRICache != nil {
+		server.mgr.serverRICache.Clear()
+	}
+
+	// Hold the server's 1-RTT Close reply long enough to abandon the foreground
+	// waiter right after ClientFinished reaches the server.
+	held.held.Store(true)
+	select {
+	case <-held.replied:
+	default:
+	}
+
+	dialCtx, abandon := context.WithCancel(ctx)
+	defer abandon()
+	dialed := make(chan error, 1)
+	go func() { dialed <- client.mgr.EnsureSession(dialCtx, peer) }()
+
+	select {
+	case <-held.replied:
+	case err := <-dialed:
+		t.Fatalf("ticket dial ended before server processed ClientFinished: %v", err)
+	}
+
+	abandon()
+	if err := <-dialed; !errors.Is(err, context.Canceled) {
+		t.Fatalf("abandoned ticket dial = %v, want context.Canceled", err)
+	}
+	client.mgr.mu.Lock()
+	pending := client.mgr.dialing[peer]
+	client.mgr.mu.Unlock()
+	if pending == nil {
+		t.Fatal("confirmed ticket dial ended before server reply")
+	}
+
+	// Release server's 1-RTT FrameClose (client retransmits ClientFinished,
+	// receives FrameClose -> errVQUICTicketClosed -> unconfirmDialForRetry
+	// abandons instead of launching a second full handshake).
+	held.held.Store(false)
+	select {
+	case <-pending.done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("abandoned stale-ticket dial did not finish")
+	}
+	if client.mgr.session(peer) != nil {
+		t.Fatal("abandoned stale-ticket dial unexpectedly installed a session via second handshake")
+	}
+	if server.mgr.session(client.local.Hash()) != nil {
+		t.Fatal("abandoned stale-ticket dial unexpectedly established a server-side session")
 	}
 }

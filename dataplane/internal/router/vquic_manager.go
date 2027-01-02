@@ -1823,6 +1823,16 @@ func (m *VQUICManager) Close() error {
 		clear(m.sessionsByCID)
 		clear(m.sessionsByRemote)
 		clear(m.zeroCIDReserved)
+		var dialCancels []context.CancelCauseFunc
+		if len(m.dialing) > 0 {
+			dialCancels = make([]context.CancelCauseFunc, 0, len(m.dialing))
+			for peer, pending := range m.dialing {
+				if pending.cancel != nil {
+					dialCancels = append(dialCancels, pending.cancel)
+				}
+				delete(m.dialing, peer)
+			}
+		}
 		m.publishSessionMapsLocked()
 		m.activeSessions.Store(0)
 		m.drainingCount.Store(0)
@@ -1857,6 +1867,9 @@ func (m *VQUICManager) Close() error {
 		}
 		m.mu.Unlock()
 
+		for _, cancelDial := range dialCancels {
+			cancelDial(context.Canceled)
+		}
 		m.wipeAndUnregisterProbes(pendingProbes)
 
 		if directSock != nil {
@@ -2055,16 +2068,18 @@ func (m *VQUICManager) DisconnectPeer(peer foundation.Hash) int {
 	if m.DropSession(peer) {
 		dropped++
 	}
-	var cancelDial context.CancelCauseFunc
+	var evictedDial bool
 	var dialDone <-chan struct{}
+	var cancelDial context.CancelCauseFunc
 	var evictedSCIDs [][dataplanevquic.ConnIDLen]byte
 	var draining *vquicSession
 	var retireDrainingGen bool
 	m.mu.Lock()
 	if pending := m.dialing[peer]; pending != nil {
 		delete(m.dialing, peer)
-		cancelDial = pending.cancel
+		evictedDial = true
 		dialDone = pending.done
+		cancelDial = pending.cancel
 	}
 	if d := m.drainingByPeer[peer]; d != nil {
 		draining = d
@@ -2114,6 +2129,8 @@ func (m *VQUICManager) DisconnectPeer(peer foundation.Hash) int {
 	m.mu.Unlock()
 	if cancelDial != nil {
 		cancelDial(ErrPeerDenied)
+	}
+	if evictedDial {
 		if dialDone != nil {
 			<-dialDone
 		}
@@ -2228,12 +2245,15 @@ func (m *VQUICManager) resetSessions(clearClientTickets bool) int {
 	if clearClientTickets && m.clientTicketCache != nil {
 		m.clientTicketCache.Clear()
 	}
-	cancels := make([]context.CancelCauseFunc, 0, len(m.dialing))
-	for peer, pending := range m.dialing {
-		if pending.cancel != nil {
-			cancels = append(cancels, pending.cancel)
+	var dialCancels []context.CancelCauseFunc
+	if len(m.dialing) > 0 {
+		dialCancels = make([]context.CancelCauseFunc, 0, len(m.dialing))
+		for peer, pending := range m.dialing {
+			if pending.cancel != nil {
+				dialCancels = append(dialCancels, pending.cancel)
+			}
+			delete(m.dialing, peer)
 		}
-		delete(m.dialing, peer)
 	}
 	conn := m.conn
 	m.activeSessions.Store(0)
@@ -2252,10 +2272,10 @@ func (m *VQUICManager) resetSessions(clearClientTickets bool) int {
 		retireFlags[i] = m.prepareRetireSessionGenLocked(sess)
 	}
 	m.mu.Unlock()
-	m.wipeAndUnregisterProbes(resetProbes)
-	for _, cancel := range cancels {
-		cancel(context.Canceled)
+	for _, cancelDial := range dialCancels {
+		cancelDial(context.Canceled)
 	}
+	m.wipeAndUnregisterProbes(resetProbes)
 	for i, sess := range sessions {
 		sess.close()
 		m.releaseSessionRoute(sess, retireFlags[i])
@@ -2297,7 +2317,7 @@ func (m *VQUICManager) EnsureSession(ctx context.Context, peer foundation.Hash) 
 		pending.waiters++
 		done := pending.done
 		m.mu.Unlock()
-		return m.waitForDialAttempt(ctx, peer, pending, done)
+		return m.waitForDialAttempt(ctx, peer, pending, done, nil)
 	}
 	if len(m.sessionsByPeer)+len(m.dialing) >= m.maxSessions {
 		m.mu.Unlock()
@@ -2322,9 +2342,9 @@ func (m *VQUICManager) EnsureSession(ctx context.Context, peer foundation.Hash) 
 		defer cancel(nil)
 		dialTimeoutCtx, stopTimeout := context.WithTimeout(dialCtx, m.timeout)
 		defer stopTimeout()
-		err := m.openOutbound(dialTimeoutCtx, peer)
+		err := m.openOutbound(dialTimeoutCtx, peer, pending)
 		cause := context.Cause(dialCtx)
-		if errors.Is(cause, ErrPeerDenied) {
+		if errors.Is(cause, ErrPeerDenied) || errors.Is(err, ErrPeerDenied) {
 			err = ErrPeerDenied
 		} else if m.session(peer) != nil {
 			err = nil
@@ -2351,30 +2371,37 @@ func (m *VQUICManager) EnsureSession(ctx context.Context, peer foundation.Hash) 
 		m.mu.Unlock()
 	}()
 
-	return m.waitForDialAttempt(ctx, peer, pending, done)
+	return m.waitForDialAttempt(ctx, peer, pending, done, nil)
 }
 
 // +checklocksexclude:m.mu
-func (m *VQUICManager) waitForDialAttempt(ctx context.Context, peer foundation.Hash, pending *vquicDialAttempt, done <-chan struct{}) error {
+func (m *VQUICManager) waitForDialAttempt(ctx context.Context, peer foundation.Hash, pending *vquicDialAttempt, done <-chan struct{}, previous *vquicSession) error {
 	select {
 	case <-done:
 		m.mu.Lock()
 		pending.waiters--
 		m.mu.Unlock()
-		if m.session(peer) != nil {
-			return nil
+		if !errors.Is(pending.err, ErrPeerDenied) {
+			if cur := m.session(peer); cur != nil && cur != previous {
+				return nil
+			}
 		}
 		return pending.err
 	case <-ctx.Done():
 		m.mu.Lock()
 		pending.waiters--
-		installed := m.sessionsByPeer[peer] != nil
+		cur := m.sessionsByPeer[peer]
+		installed := cur != nil && cur != previous
 		abandonable := pending.waiters == 0 && !pending.background && !pending.confirming
+		var cancelDial context.CancelCauseFunc
 		if !installed && abandonable && m.dialing[peer] == pending && pending.cancel != nil {
 			delete(m.dialing, peer)
-			pending.cancel(ctx.Err())
+			cancelDial = pending.cancel
 		}
 		m.mu.Unlock()
+		if cancelDial != nil {
+			cancelDial(ctx.Err())
+		}
 		if installed {
 			return nil
 		}
@@ -2424,9 +2451,9 @@ func (m *VQUICManager) startRotationDial(peer foundation.Hash, oldSess *vquicSes
 		defer cancel(nil)
 		dialTimeoutCtx, stopTimeout := context.WithTimeout(dialCtx, m.timeout)
 		defer stopTimeout()
-		err := m.openOutboundWithMode(dialTimeoutCtx, peer, true)
+		err := m.openOutboundWithMode(dialTimeoutCtx, peer, true, pending)
 		cause := context.Cause(dialCtx)
-		if errors.Is(cause, ErrPeerDenied) {
+		if errors.Is(cause, ErrPeerDenied) || errors.Is(err, ErrPeerDenied) {
 			err = ErrPeerDenied
 		} else if cur := m.session(peer); cur != nil && cur != oldSess {
 			err = nil
@@ -3347,11 +3374,11 @@ func (m *VQUICManager) enqueuePriorityFrame(sess *vquicSession, frame []byte) {
 	}
 }
 
-func (m *VQUICManager) openOutbound(ctx context.Context, peer foundation.Hash) error {
-	return m.openOutboundWithMode(ctx, peer, false)
+func (m *VQUICManager) openOutbound(ctx context.Context, peer foundation.Hash, pending *vquicDialAttempt) error {
+	return m.openOutboundWithMode(ctx, peer, false, pending)
 }
 
-func (m *VQUICManager) openOutboundWithMode(ctx context.Context, peer foundation.Hash, isRotation bool) error {
+func (m *VQUICManager) openOutboundWithMode(ctx context.Context, peer foundation.Hash, isRotation bool, pending *vquicDialAttempt) error {
 	m.mu.RLock()
 	if !m.started || m.closed || m.ctx == nil || m.ctx.Err() != nil {
 		m.mu.RUnlock()
@@ -3452,7 +3479,7 @@ func (m *VQUICManager) openOutboundWithMode(ctx context.Context, peer foundation
 		useTicket := attempt == 0 && hasTicket
 		var ticketSent bool
 		ticketSent, err = m.openOutboundAttempt(
-			ctx, bindings, peer, info, remoteInfo, remoteAddr, socketGen,
+			ctx, bindings, peer, pending, info, remoteInfo, remoteAddr, socketGen,
 			localRI, localRISHA256, localIDDigest, localRIPubUnix, expectedServerRIHash,
 			clientSigner, picked, admitGen, dialResetGen, expectedResetGen,
 			useTicket, cachedTicket,
@@ -3465,6 +3492,9 @@ func (m *VQUICManager) openOutboundWithMode(ctx context.Context, peer foundation
 		if retryable {
 			m.clientTicketCache.Delete(peer)
 			hasTicket = false
+			if abandonErr := m.unconfirmDialForRetry(ctx, peer, pending, admitGen, expectedResetGen); abandonErr != nil {
+				return abandonErr
+			}
 			continue
 		}
 		return err
@@ -3476,6 +3506,7 @@ func (m *VQUICManager) openOutboundAttempt(
 	ctx context.Context,
 	bindings TransportBindings,
 	peer foundation.Hash,
+	pending *vquicDialAttempt,
 	info foundation.NetworkDatabaseRouterInfo,
 	remoteInfo veilAddress,
 	remoteAddr netip.AddrPort,
@@ -3584,12 +3615,12 @@ func (m *VQUICManager) openOutboundAttempt(
 		}
 	}()
 
-	if err := m.confirmDial(ctx, peer); err != nil {
+	if err := m.confirmDial(ctx, peer, pending, admitGen, expectedResetGen); err != nil {
 		return false, err
 	}
-	reply, err := m.awaitServerReplyGen(ctx, remoteAddr, socketGen, clientFin, tracker.replyCh, clientHS.LocalSCIDLen(), server1RTT, useTicket)
+	reply, finSent, err := m.awaitServerReplyGen(ctx, remoteAddr, socketGen, clientFin, tracker.replyCh, clientHS.LocalSCIDLen(), server1RTT, useTicket)
 	if err != nil {
-		return useTicket, err
+		return useTicket && finSent, err
 	}
 	replyPN, serverRIBytes, observedAddr, observedFlags, hasObserved := reply.pn, reply.routerInfo, reply.observedAddr, reply.observedFlags, reply.hasObserved
 	if len(serverRIBytes) > 0 {
@@ -3787,25 +3818,89 @@ type vquicServerReply struct {
 	hasRouterInfoAck bool
 }
 
-// confirmDial marks the dial to peer as past the point where its waiters may
-// abandon it, or returns the error of ctx if they already have. The server
-// installs its session when ClientFinished arrives and prefers VQUIC from then
-// on, so abandoning the dial after sending it would leave the server sending
-// into a session this side never installed. The dial timeout, DisconnectPeer,
-// and Close still end it.
+// confirmDial marks pending as past the point where its waiters may abandon
+// it, or returns an error if the manager is closed, ctx is canceled, admission
+// or reset epochs advanced, or pending was already displaced or disconnected.
+// The server installs its session when ClientFinished arrives and prefers VQUIC
+// from then on, so abandoning the dial after sending it would leave the server
+// sending into a session this side never installed. The dial timeout,
+// DisconnectPeer, ResetSessions, crossed-dial displacement, and Close still end
+// it.
 //
 // +checklocksexclude:m.mu
-func (m *VQUICManager) confirmDial(ctx context.Context, peer foundation.Hash) error {
-	// waitForDialAttempt cancels under m.mu, so a dial is either abandoned
-	// before this check or not at all.
+func (m *VQUICManager) confirmDial(ctx context.Context, peer foundation.Hash, pending *vquicDialAttempt, expectedAdmitGen, expectedResetGen uint64) error {
+	// waitForDialAttempt, DisconnectPeer, ResetSessions, Close, and
+	// takePreferredInboundDialCancelLocked remove m.dialing[peer] under m.mu
+	// before invoking pending.cancel outside m.mu. Checking manager state,
+	// epochs, ctx.Err, and map identity under m.mu prevents a displaced,
+	// disconnected, or closing dial from sending ClientFinished or marking a
+	// replacement dial as confirming.
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.closed {
+		return ErrVQUICSession
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if pending := m.dialing[peer]; pending != nil {
+	if m.admissionGen.Load() != expectedAdmitGen {
+		return ErrPeerDenied
+	}
+	if m.resetGen.Load() != expectedResetGen {
+		return ErrVQUICSession
+	}
+	if pending != nil {
+		if m.dialing[peer] != pending {
+			return context.Canceled
+		}
 		pending.confirming = true
 	}
+	return nil
+}
+
+// unconfirmDialForRetry clears confirming before launching a full-RouterInfo
+// retry after a failed ticket-based handshake attempt. When every waiter has
+// already left a foreground dial, it abandons the dial instead of starting a
+// second full handshake with zero waiters.
+//
+// +checklocksexclude:m.mu
+func (m *VQUICManager) unconfirmDialForRetry(ctx context.Context, peer foundation.Hash, pending *vquicDialAttempt, expectedAdmitGen, expectedResetGen uint64) error {
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return ErrVQUICSession
+	}
+	if err := ctx.Err(); err != nil {
+		m.mu.Unlock()
+		return err
+	}
+	if m.admissionGen.Load() != expectedAdmitGen {
+		m.mu.Unlock()
+		return ErrPeerDenied
+	}
+	if m.resetGen.Load() != expectedResetGen {
+		m.mu.Unlock()
+		return ErrVQUICSession
+	}
+	if pending == nil {
+		m.mu.Unlock()
+		return nil
+	}
+	if m.dialing[peer] != pending {
+		m.mu.Unlock()
+		return context.Canceled
+	}
+	pending.confirming = false
+	if !pending.background && pending.waiters == 0 {
+		cancelDial := pending.cancel
+		delete(m.dialing, peer)
+		m.mu.Unlock()
+		if cancelDial != nil {
+			cancelDial(context.Canceled)
+		}
+		return context.Canceled
+	}
+	m.mu.Unlock()
 	return nil
 }
 
@@ -3817,7 +3912,8 @@ func (m *VQUICManager) awaitServerReply(
 	dcidLen int,
 	server1RTT *dataplanevquic.PacketCipher,
 ) (vquicServerReply, error) {
-	return m.awaitServerReplyGen(ctx, remote, 0, clientFin, ch, dcidLen, server1RTT, false)
+	reply, _, err := m.awaitServerReplyGen(ctx, remote, 0, clientFin, ch, dcidLen, server1RTT, false)
+	return reply, err
 }
 
 func (m *VQUICManager) awaitServerReplyGen(
@@ -3829,7 +3925,7 @@ func (m *VQUICManager) awaitServerReplyGen(
 	dcidLen int,
 	server1RTT *dataplanevquic.PacketCipher,
 	allowAck bool,
-) (vquicServerReply, error) {
+) (vquicServerReply, bool, error) {
 	// Discard any Short Header packets queued before ClientFinished is sent
 	// (such as stale zero-CID 1-RTT retransmits from a previous session),
 	// bounded to cap(ch) so a continuous packet stream cannot starve send.
@@ -3842,7 +3938,7 @@ drain:
 		}
 	}
 	if err := m.writeUDPGen(remote, socketGen, clientFin); err != nil {
-		return vquicServerReply{}, err
+		return vquicServerReply{}, false, err
 	}
 	timer := time.NewTimer(jitteredNormalDuration(vquicHandshakeRetransmit))
 	defer timer.Stop()
@@ -3891,7 +3987,10 @@ drain:
 				if heapWork {
 					clear(work)
 				}
-				return vquicServerReply{}, errVQUICTicketClosed
+				if allowAck {
+					return vquicServerReply{}, true, errVQUICTicketClosed
+				}
+				return vquicServerReply{}, true, ErrVQUICSession
 			}
 			if len(frames.RouterInfos) == 0 && !(allowAck && frames.HasRouterInfoAck) {
 				if heapWork {
@@ -3920,21 +4019,21 @@ drain:
 				observedFlags:    frames.ObservedAddrFlags,
 				hasObserved:      frames.HasObservedAddr,
 				hasRouterInfoAck: frames.HasRouterInfoAck,
-			}, nil
+			}, true, nil
 		case <-ctx.Done():
-			return vquicServerReply{}, ctx.Err()
+			return vquicServerReply{}, true, ctx.Err()
 		case <-timer.C:
 			retransmits++
 			if retransmits >= vquicMaxServerFlightRetransmits {
-				return vquicServerReply{}, ErrVQUICPeer
+				return vquicServerReply{}, true, ErrVQUICPeer
 			}
 			if err := m.writeUDPGen(remote, socketGen, clientFin); err != nil {
-				return vquicServerReply{}, err
+				return vquicServerReply{}, true, err
 			}
 			timer.Reset(jitteredNormalDuration(vquicHandshakeRetransmit))
 		}
 	}
-	return vquicServerReply{}, ErrVQUICPeer
+	return vquicServerReply{}, true, ErrVQUICPeer
 }
 
 func (s *vquicSession) seedHandshakeRTT(sample time.Duration) {

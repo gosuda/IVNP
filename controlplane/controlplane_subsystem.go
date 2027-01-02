@@ -269,6 +269,7 @@ var (
 	NetworkDatabaseErrLeaseSetPublisherConfig                = netdb.ErrLeaseSetPublisherConfig
 	NetworkDatabaseErrLocalLeaseSet2                         = netdb.ErrLocalLeaseSet2
 	NetworkDatabaseErrLocalRouterIdentity                    = netdb.ErrLocalRouterIdentity
+	NetworkDatabaseErrLookupNotFound                         = netdb.ErrLookupNotFound
 	NetworkDatabaseErrLookupReplyEncryptionUnsupported       = netdb.ErrLookupReplyEncryptionUnsupported
 	NetworkDatabaseErrLookupResponderClosed                  = netdb.ErrLookupResponderClosed
 	NetworkDatabaseErrLookupResponderConfig                  = netdb.ErrLookupResponderConfig

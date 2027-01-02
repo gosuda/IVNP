@@ -971,6 +971,14 @@ func (f *destinationRuntimeFactory) create(name string, local *foundation.LocalD
 		FloodfillLimit:  cmp.Or(f.cfg.NetDB.LeaseSetFloodfillK, netdb.LeaseSetPublicationFloodfillK),
 		RepublishBefore: uint64(tunnelPolicy.RenewBefore.Milliseconds()), Registry: f.publicationTokens,
 		ReplyPath: daemonReplyRoute{maintainer: requestPath, now: f.now}, PreferredTargets: preferredPeers, LocalOnly: dialOnly, PublishToLocalFloodfill: shouldPublishToLocalFloodfill(f.cfg, dialOnly), Logger: f.logger,
+		BeforeLocalReady: func() {
+			_ = sender.RefreshLocalLeaseSet()
+		},
+		OnLocalStored: func() {
+			if runtime != nil {
+				runtime.notifyChanged()
+			}
+		},
 		OnConfirmed: func() {
 			if runtime != nil {
 				runtime.notifyChanged()

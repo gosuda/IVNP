@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"gosuda.org/ivnp/controlplane/internal/netdb"
+	"gosuda.org/ivnp/controlplane/internal/tunnel"
 	"gosuda.org/ivnp/dataplane"
 	"gosuda.org/ivnp/foundation"
 	"gosuda.org/ivnp/interfaces/destination"
@@ -89,6 +90,9 @@ func (d *Controller) Hash() foundation.Hash {
 
 // WaitReady waits for the router-owned exploratory pair, never a client pool.
 func (d *Controller) WaitReady(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -98,6 +102,9 @@ func (d *Controller) WaitReady(ctx context.Context) error {
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
 	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		d.mu.Lock()
 		closed, lifetime := d.closed, d.ctx
 		d.mu.Unlock()
@@ -106,7 +113,10 @@ func (d *Controller) WaitReady(ctx context.Context) error {
 		}
 		changed := d.exploratoryChanges()
 		if d.pool != nil && d.pool.Owner() == (foundation.Hash{}) && d.maintainer != nil {
-			if _, ready := d.maintainer.Pair(uint64(d.clock.Now().UnixMilli())); ready {
+			now := uint64(d.clock.Now().UnixMilli())
+			if _, ready := d.maintainer.PeekPair(now); ready &&
+				d.pool.Count(tunnel.Inbound, now) > 0 &&
+				d.pool.Count(tunnel.Outbound, now) > 0 {
 				return nil
 			}
 		}

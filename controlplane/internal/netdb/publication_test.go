@@ -2292,3 +2292,331 @@ func TestLeaseSetPublisherLockOrderFreedom(t *testing.T) {
 type replyPathFunc func() (foundation.Hash, uint32, bool)
 
 func (f replyPathFunc) NetDBReplyPath() (foundation.Hash, uint32, bool) { return f() }
+
+func TestLeaseSetPublisherConfirmedChecksExpiryInvalidateAndOnLocalStored(t *testing.T) {
+	db := NewDatabase(requestTestHash(1), DefaultBucketCapacity)
+	addRequestTestFloodfill(db, requestTestHash(2))
+	dest, err := foundation.GenerateLegacyLocalDestination()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dest.ReleaseSensitive()
+	local2, err := NewLocalLeaseSet2WithTypes(dest, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var now atomic.Uint64
+	now.Store(1_750_000_000_000)
+	leaseEnd := now.Load() + 60_000
+	leaseID := uint32(11)
+	var beforeReadyCalls atomic.Int32
+	var localStoredCalls atomic.Int32
+	var beforeReadySawLocal atomic.Bool
+	var localStoredSawLocal atomic.Bool
+	var beforeReadySawConfirmed atomic.Bool
+	var localStoredSawConfirmed atomic.Bool
+	var confirmedSawLocal atomic.Bool
+	var publisher *LeaseSetPublisher
+	var seq atomic.Uint32
+	seq.Store(16)
+
+	sender := new(publisherSender)
+	publisher, err = NewLeaseSetPublisher(LeaseSetPublisherConfig{
+		Local2: local2, Database: db, Sender: sender,
+		InboundLeases: InboundLeaseSourceFunc(func(uint64) []foundation.NetworkDatabaseLease {
+			return []foundation.NetworkDatabaseLease{{Gateway: requestTestHash(4), TunnelID: leaseID, EndDate: leaseEnd}}
+		}),
+		Sign:           dest.Sign,
+		ReplyPath:      publicationTestRoute{gateway: requestTestHash(9)},
+		Now:            now.Load,
+		Random:         func() uint32 { return seq.Add(1) },
+		FloodfillLimit: 1,
+		BeforeLocalReady: func() {
+			beforeReadyCalls.Add(1)
+			if publisher != nil {
+				beforeReadySawLocal.Store(publisher.HasLocalLeaseSet())
+				beforeReadySawConfirmed.Store(publisher.Confirmed())
+			}
+		},
+		OnLocalStored: func() {
+			localStoredCalls.Add(1)
+			if publisher != nil {
+				localStoredSawLocal.Store(publisher.HasLocalLeaseSet())
+				localStoredSawConfirmed.Store(publisher.Confirmed())
+			}
+		},
+		OnConfirmed: func() {
+			confirmedSawLocal.Store(localStoredCalls.Load() > 0)
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer publisher.Close()
+
+	if sent, err := publisher.Maintain(t.Context()); err != nil || sent != 1 {
+		t.Fatalf("Maintain() = (%d, %v), want (1, nil)", sent, err)
+	}
+	if beforeReadyCalls.Load() != 1 || localStoredCalls.Load() != 1 {
+		t.Fatalf("callbacks = (before=%d, stored=%d), want (1, 1)", beforeReadyCalls.Load(), localStoredCalls.Load())
+	}
+	if beforeReadySawLocal.Load() {
+		t.Fatal("BeforeLocalReady observed HasLocalLeaseSet() == true before local readiness was published")
+	}
+	if !localStoredSawLocal.Load() {
+		t.Fatal("OnLocalStored observed HasLocalLeaseSet() == false")
+	}
+	storeMsg, err := foundation.I2NPParseDatabaseStore(sender.published[0].message.Payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !publisher.HandleDeliveryStatus(foundation.I2NPDeliveryStatusMessage{MessageID: storeMsg.ReplyToken, Timestamp: now.Load()}) {
+		t.Fatal("HandleDeliveryStatus did not confirm publication")
+	}
+	if !confirmedSawLocal.Load() {
+		t.Fatal("OnConfirmed fired before OnLocalStored")
+	}
+	if !publisher.Confirmed() {
+		t.Fatal("Confirmed() = false immediately after confirmation")
+	}
+
+	// Advancing past lease expiry must report Confirmed() == false and
+	// HasLocalLeaseSet() == false, and storing a fresh LeaseSet must replace
+	// confirmed BEFORE advancing expiresAtAtomic so Confirmed() never flashes
+	// true before an ACK for the new generation arrives.
+	now.Store(leaseEnd + 1_000)
+	if publisher.Confirmed() {
+		t.Fatal("Confirmed() = true after LeaseSet expired")
+	}
+	if publisher.HasLocalLeaseSet() {
+		t.Fatal("HasLocalLeaseSet() = true after LeaseSet expired")
+	}
+	leaseID = 12
+	leaseEnd = now.Load() + 60_000
+	beforeReadySawConfirmed.Store(false)
+	localStoredSawConfirmed.Store(false)
+	if sent, err := publisher.Maintain(t.Context()); err != nil || sent != 1 {
+		t.Fatalf("post-expiry Maintain() = (%d, %v), want (1, nil)", sent, err)
+	}
+	if beforeReadySawConfirmed.Load() || localStoredSawConfirmed.Load() || publisher.Confirmed() {
+		t.Fatalf("Confirmed() flashed true before new generation ACK: before=%t stored=%t now=%t",
+			beforeReadySawConfirmed.Load(), localStoredSawConfirmed.Load(), publisher.Confirmed())
+	}
+	storeMsg2, err := foundation.I2NPParseDatabaseStore(sender.published[1].message.Payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// InvalidateConfirmation before ACK must advance generation and clear data:
+	// the stale pre-invalidation DeliveryStatus must be rejected, and Maintain
+	// on unchanged stale leases must not re-publish them.
+	publisher.InvalidateConfirmation()
+	if publisher.Confirmed() {
+		t.Fatal("Confirmed() = true after InvalidateConfirmation")
+	}
+	if !publisher.NeedsInitialConfirmation() {
+		t.Fatal("NeedsInitialConfirmation() = false after InvalidateConfirmation")
+	}
+	if publisher.HandleDeliveryStatus(foundation.I2NPDeliveryStatusMessage{MessageID: storeMsg2.ReplyToken, Timestamp: now.Load()}) {
+		t.Fatal("stale pre-invalidation DeliveryStatus unexpectedly confirmed")
+	}
+	if sent, err := publisher.Maintain(t.Context()); err != nil || sent != 0 {
+		t.Fatalf("Maintain() on unchanged stale leases after InvalidateConfirmation = (%d, %v), want (0, nil)", sent, err)
+	}
+	if len(sender.published) != 2 {
+		t.Fatalf("published count after stale Maintain = %d, want 2", len(sender.published))
+	}
+
+	// Once replacement inbound leases arrive, Maintain publishes and confirms.
+	leaseID = 13
+	leaseEnd = now.Load() + 120_000
+	if sent, err := publisher.Maintain(t.Context()); err != nil || sent != 1 {
+		t.Fatalf("replacement Maintain() = (%d, %v), want (1, nil)", sent, err)
+	}
+	storeMsg3, err := foundation.I2NPParseDatabaseStore(sender.published[2].message.Payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !publisher.HandleDeliveryStatus(foundation.I2NPDeliveryStatusMessage{MessageID: storeMsg3.ReplyToken, Timestamp: now.Load()}) {
+		t.Fatal("replacement DeliveryStatus did not confirm")
+	}
+	if !publisher.Confirmed() {
+		t.Fatal("Confirmed() = false after replacement confirmation")
+	}
+
+	// LocalOnly (DialOnly) InvalidateConfirmation must clear Confirmed() and
+	// re-arm NeedsInitialConfirmation() until leases actually change.
+	localOnlyDest, err := foundation.GenerateLegacyLocalDestination()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer localOnlyDest.ReleaseSensitive()
+	localOnlyLS2, err := NewLocalLeaseSet2WithTypes(localOnlyDest, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	localOnlyLeaseID := uint32(21)
+	localOnlyPub, err := NewLeaseSetPublisher(LeaseSetPublisherConfig{
+		Local2: localOnlyLS2, Database: db,
+		InboundLeases: InboundLeaseSourceFunc(func(uint64) []foundation.NetworkDatabaseLease {
+			return []foundation.NetworkDatabaseLease{{Gateway: requestTestHash(5), TunnelID: localOnlyLeaseID, EndDate: now.Load() + 60_000}}
+		}),
+		Sign:      localOnlyDest.Sign,
+		Now:       now.Load,
+		Random:    func() uint32 { return seq.Add(1) },
+		LocalOnly: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer localOnlyPub.Close()
+	if _, err := localOnlyPub.Maintain(t.Context()); err != nil {
+		t.Fatalf("LocalOnly Maintain: %v", err)
+	}
+	if !localOnlyPub.Confirmed() || localOnlyPub.NeedsInitialConfirmation() {
+		t.Fatalf("LocalOnly initial state = (confirmed=%t, needsInit=%t), want (true, false)", localOnlyPub.Confirmed(), localOnlyPub.NeedsInitialConfirmation())
+	}
+	localOnlyPub.InvalidateConfirmation()
+	if localOnlyPub.Confirmed() || !localOnlyPub.NeedsInitialConfirmation() {
+		t.Fatalf("LocalOnly invalidated state = (confirmed=%t, needsInit=%t), want (false, true)", localOnlyPub.Confirmed(), localOnlyPub.NeedsInitialConfirmation())
+	}
+	if _, err := localOnlyPub.Maintain(t.Context()); err != nil {
+		t.Fatalf("LocalOnly unchanged Maintain: %v", err)
+	}
+	if localOnlyPub.Confirmed() || !localOnlyPub.NeedsInitialConfirmation() {
+		t.Fatal("LocalOnly unchanged Maintain prematurely cleared invalidation")
+	}
+	localOnlyLeaseID = 22
+	if _, err := localOnlyPub.Maintain(t.Context()); err != nil {
+		t.Fatalf("LocalOnly replacement Maintain: %v", err)
+	}
+	if !localOnlyPub.Confirmed() || localOnlyPub.NeedsInitialConfirmation() {
+		t.Fatalf("LocalOnly post-replacement state = (confirmed=%t, needsInit=%t), want (true, false)", localOnlyPub.Confirmed(), localOnlyPub.NeedsInitialConfirmation())
+	}
+
+	// Freshness-aware source: after InvalidateConfirmation, a stale-subset
+	// lease change with HasFreshInboundLease==false must not clear invalidation
+	// or overwrite confirmed, and a concurrent InvalidateConfirmation during
+	// storeUpdatedLeaseSet (BeforeLocalReady) must win over the in-flight store.
+	roamDest, err := foundation.GenerateLegacyLocalDestination()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer roamDest.ReleaseSensitive()
+	roamLS2, err := NewLocalLeaseSet2WithTypes(roamDest, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	roamSource := &freshnessTestLeaseSource{
+		leases: []foundation.NetworkDatabaseLease{
+			{Gateway: requestTestHash(6), TunnelID: 31, EndDate: now.Load() + 60_000},
+			{Gateway: requestTestHash(7), TunnelID: 32, EndDate: now.Load() + 60_000},
+		},
+		fresh: true,
+	}
+	var triggerRace atomic.Bool
+	var roamPub *LeaseSetPublisher
+	roamSender := new(publisherSender)
+	roamPub, err = NewLeaseSetPublisher(LeaseSetPublisherConfig{
+		Local2: roamLS2, Database: db, Sender: roamSender,
+		InboundLeases:  roamSource,
+		Sign:           roamDest.Sign,
+		ReplyPath:      publicationTestRoute{gateway: requestTestHash(9)},
+		Now:            now.Load,
+		Random:         func() uint32 { return seq.Add(1) },
+		FloodfillLimit: 1,
+		BeforeLocalReady: func() {
+			if triggerRace.CompareAndSwap(true, false) {
+				roamPub.InvalidateConfirmation()
+			}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer roamPub.Close()
+	if sent, err := roamPub.Maintain(t.Context()); err != nil || sent != 1 {
+		t.Fatalf("roam initial Maintain = (%d, %v), want (1, nil)", sent, err)
+	}
+	roamStore1, err := foundation.I2NPParseDatabaseStore(roamSender.published[0].message.Payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !roamPub.HandleDeliveryStatus(foundation.I2NPDeliveryStatusMessage{MessageID: roamStore1.ReplyToken, Timestamp: now.Load()}) {
+		t.Fatal("roam initial DeliveryStatus did not confirm")
+	}
+
+	// Simulate roam: mark relayed inbound stale (fresh=false) and invalidate.
+	// Dropping one stale tunnel changes the lease subset, yet Maintain must not
+	// publish stale leases until a fresh inbound tunnel exists.
+	roamSource.fresh = false
+	roamPub.InvalidateConfirmation()
+	roamSource.leases = roamSource.leases[:1]
+	if sent, err := roamPub.Maintain(t.Context()); err != nil || sent != 0 {
+		t.Fatalf("stale-subset Maintain = (%d, %v), want (0, nil)", sent, err)
+	}
+	if roamPub.Confirmed() || !roamPub.NeedsInitialConfirmation() {
+		t.Fatal("stale-subset Maintain cleared invalidation")
+	}
+
+	// Now a fresh tunnel appears, but a second InvalidateConfirmation races inside
+	// BeforeLocalReady: storeUpdatedLeaseSet must abort without publishing.
+	roamSource.fresh = true
+	roamSource.leases = []foundation.NetworkDatabaseLease{
+		{Gateway: requestTestHash(8), TunnelID: 33, EndDate: now.Load() + 120_000},
+	}
+	triggerRace.Store(true)
+	if sent, err := roamPub.Maintain(t.Context()); err != nil || sent != 0 {
+		t.Fatalf("raced InvalidateConfirmation Maintain = (%d, %v), want (0, nil)", sent, err)
+	}
+	if roamPub.Confirmed() || !roamPub.NeedsInitialConfirmation() {
+		t.Fatal("raced storeUpdatedLeaseSet overwrote concurrent InvalidateConfirmation")
+	}
+	// Next Maintain with fresh lease and no concurrent invalidation publishes cleanly.
+	if sent, err := roamPub.Maintain(t.Context()); err != nil || sent != 1 {
+		t.Fatalf("post-race fresh Maintain = (%d, %v), want (1, nil)", sent, err)
+	}
+	roamStore2, err := foundation.I2NPParseDatabaseStore(roamSender.published[1].message.Payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !roamPub.HandleDeliveryStatus(foundation.I2NPDeliveryStatusMessage{MessageID: roamStore2.ReplyToken, Timestamp: now.Load()}) {
+		t.Fatal("post-race DeliveryStatus did not confirm")
+	}
+
+	// If a fresh inbound tunnel already published before InvalidateConfirmation
+	// runs (unlocked gap between ForceReplaceRelayedByDirection and
+	// InvalidateConfirmation), the next Maintain with HasFreshInboundLease==true
+	// must re-arm confirmation on the existing fresh payload rather than stalling.
+	roamPub.InvalidateConfirmation()
+	if roamPub.Confirmed() || !roamPub.NeedsInitialConfirmation() {
+		t.Fatal("InvalidateConfirmation on already-fresh lease did not clear confirmation")
+	}
+	if sent, err := roamPub.Maintain(t.Context()); err != nil || sent != 1 {
+		t.Fatalf("re-arm fresh Maintain with unchanged leases = (%d, %v), want (1, nil)", sent, err)
+	}
+	roamStore3, err := foundation.I2NPParseDatabaseStore(roamSender.published[2].message.Payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !roamPub.HandleDeliveryStatus(foundation.I2NPDeliveryStatusMessage{MessageID: roamStore3.ReplyToken, Timestamp: now.Load()}) {
+		t.Fatal("re-armed fresh DeliveryStatus did not confirm")
+	}
+	if !roamPub.Confirmed() {
+		t.Fatal("Confirmed() = false after re-armed fresh confirmation")
+	}
+}
+
+type freshnessTestLeaseSource struct {
+	leases []foundation.NetworkDatabaseLease
+	fresh  bool
+}
+
+func (s *freshnessTestLeaseSource) CurrentInboundLeases(uint64) []foundation.NetworkDatabaseLease {
+	return s.leases
+}
+
+func (s *freshnessTestLeaseSource) HasFreshInboundLease(uint64) bool {
+	return s.fresh
+}

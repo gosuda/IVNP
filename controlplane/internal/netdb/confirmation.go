@@ -624,3 +624,24 @@ func (p *confirmedPublication) setEverConfirmed(v bool) {
 	}
 	p.everConfirmed.Store(true)
 }
+
+func (p *confirmedPublication) invalidateConfirmation() {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	for token := range p.attempts {
+		p.registry.retire(token)
+	}
+	clear(p.attempts)
+	clear(p.confirmedTargets)
+	p.generation++
+	p.data = nil
+	p.confirmed = 0
+	p.targets = nil
+	p.nextTarget = 0
+	p.dispatched = 0
+	p.nextRetry = 0
+	p.everConfirmed.Store(false)
+	p.mu.Unlock()
+}

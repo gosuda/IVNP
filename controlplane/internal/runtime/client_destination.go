@@ -541,17 +541,25 @@ func (e *clientDestinationEndpoint) WaitReady(ctx context.Context) error {
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
 	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		session, err := e.session()
 		if err != nil {
 			return err
 		}
 		runtime := e.runtime
 		changed := runtime.changes()
+		if !runtime.active() {
+			return net.ErrClosed
+		}
 		now := runtime.now()
-		inbound := runtime.pool.Count(tunnel.Inbound, now) > 0
-		outbound := runtime.pool.Count(tunnel.Outbound, now) > 0
+		_, hasPair := runtime.requestPath.PeekPair(now)
+		hasFreshPair := hasPair && runtime.pool != nil &&
+			runtime.pool.Count(tunnel.Inbound, now) > 0 &&
+			runtime.pool.Count(tunnel.Outbound, now) > 0
 		published := runtime.publisher != nil && runtime.publisher.Confirmed()
-		if inbound && outbound && published && session.Hash() == runtime.pool.Owner() {
+		if hasFreshPair && published && session.Hash() == runtime.pool.Owner() {
 			return nil
 		}
 		if e.wake != nil {

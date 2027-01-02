@@ -398,9 +398,13 @@ func (m *VQUICManager) DialPunched(ctx context.Context, req VQUICPunchDialReques
 		pending.waiters++
 		done := pending.done
 		m.mu.Unlock()
-		return m.waitForDialAttempt(ctx, req.Peer, pending, done)
+		err := m.waitForDialAttempt(ctx, req.Peer, pending, done, staleExisting)
+		if err == nil {
+			m.EnableNATKeepalive(req.Peer)
+		}
+		return err
 	}
-	if staleExisting == nil && len(m.sessionsByPeer)+len(m.dialing) >= m.maxSessions {
+	if m.sessionsByPeer[req.Peer] == nil && len(m.sessionsByPeer)+len(m.dialing) >= m.maxSessions {
 		m.mu.Unlock()
 		return ErrVQUICSession
 	}
@@ -423,8 +427,8 @@ func (m *VQUICManager) DialPunched(ctx context.Context, req VQUICPunchDialReques
 		defer cancel(nil)
 		dialTimeoutCtx, stopTimeout := context.WithTimeout(dialCtx, vquicPunchDialTimeout)
 		defer stopTimeout()
-		dialErr := m.openPunchedOutbound(dialTimeoutCtx, req, remoteInfo)
-		if errors.Is(context.Cause(dialCtx), ErrPeerDenied) {
+		dialErr := m.openPunchedOutbound(dialTimeoutCtx, req, remoteInfo, pending)
+		if errors.Is(context.Cause(dialCtx), ErrPeerDenied) || errors.Is(dialErr, ErrPeerDenied) {
 			dialErr = ErrPeerDenied
 		} else if cur := m.session(req.Peer); cur != nil && cur != staleExisting {
 			m.EnableNATKeepalive(req.Peer)
@@ -443,10 +447,10 @@ func (m *VQUICManager) DialPunched(ctx context.Context, req VQUICPunchDialReques
 		m.mu.Unlock()
 	}()
 
-	return m.waitForDialAttempt(ctx, req.Peer, pending, done)
+	return m.waitForDialAttempt(ctx, req.Peer, pending, done, staleExisting)
 }
 
-func (m *VQUICManager) openPunchedOutbound(ctx context.Context, req VQUICPunchDialRequest, remoteInfo veilAddress) error {
+func (m *VQUICManager) openPunchedOutbound(ctx context.Context, req VQUICPunchDialRequest, remoteInfo veilAddress, pending *vquicDialAttempt) error {
 	bindings := m.currentBindings()
 	if bindings.LocalInfo == nil || bindings.Clock == nil {
 		return ErrVQUICSession
@@ -567,7 +571,7 @@ func (m *VQUICManager) openPunchedOutbound(ctx context.Context, req VQUICPunchDi
 		}
 	}()
 
-	if err := m.confirmDial(ctx, req.Peer); err != nil {
+	if err := m.confirmDial(ctx, req.Peer, pending, admitGen, expectedResetGen); err != nil {
 		return err
 	}
 	reply, err := m.awaitServerReply(ctx, remoteAddr, clientFin, tracker.replyCh, clientHS.LocalSCIDLen(), server1RTT)
@@ -596,6 +600,8 @@ func (m *VQUICManager) openPunchedOutbound(ctx context.Context, req VQUICPunchDi
 	sess.peerSupportsNATControl = !m.outboundOnly && reply.hasObserved
 	sess.peerSupportsPeerTestHelper = !m.outboundOnly && reply.hasObserved && reply.observedFlags&dataplanevquic.ObservedAddrFlagPeerTestHelper != 0
 	sess.datagramCapable = m.networkID != vquicPublicNetworkID && reply.hasObserved && reply.observedFlags&dataplanevquic.ObservedAddrFlagDatagram != 0
+	sess.admitGen = admitGen
+	sess.resetGen = expectedResetGen
 	sess.sentClientRISHA256 = localRISHA256
 	sess.sentClientRIIdentityDigest = localIDDigest
 	sess.sentClientRIPublishedUnix = localRIPubUnix

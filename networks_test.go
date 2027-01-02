@@ -928,6 +928,145 @@ func TestWaitDestinationReadinessModes(t *testing.T) {
 		}
 		<-corpCanceled
 	})
+
+	t.Run("DestinationWaitReadyNetworkPrimaryAndCloseSync", func(t *testing.T) {
+		enteredI2P := make(chan struct{})
+		releaseI2P := make(chan struct{})
+		ctxDest, cancelDest := context.WithCancel(t.Context())
+		dest := &Destination{
+			owner: &Router{defaultNetwork: "i2p"},
+			nets:  []string{"corp", "i2p"},
+			endpoints: map[string]destination.DestinationEndpoint{
+				"corp": &mockReadyEndpoint{waitFn: func(context.Context) error { return nil }},
+				"i2p": &mockReadyEndpoint{
+					waitFn: func(ctx context.Context) error {
+						close(enteredI2P)
+						select {
+						case <-releaseI2P:
+							return nil
+						case <-ctx.Done():
+							return ctx.Err()
+						}
+					},
+				},
+			},
+			ctx:    ctxDest,
+			cancel: cancelDest,
+		}
+
+		// Empty network selects owner's DefaultNetwork ("i2p") even when "corp" is first in nets.
+		done := make(chan error, 1)
+		go func() {
+			done <- dest.WaitReadyNetwork(t.Context(), "")
+		}()
+		<-enteredI2P
+
+		// Named network "corp" succeeds without waiting on "i2p".
+		if err := dest.WaitReadyNetwork(nil, "corp"); err != nil {
+			t.Fatalf("WaitReadyNetwork(nil, corp) = %v, want nil", err)
+		}
+
+		// Closing the destination unblocks WaitReadyNetwork with net.ErrClosed.
+		dest.mu.Lock()
+		dest.closed = true
+		dest.mu.Unlock()
+		cancelDest()
+		if err := <-done; !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("WaitReadyNetwork after destination cancel = %v, want net.ErrClosed", err)
+		}
+		close(releaseI2P)
+	})
+
+	t.Run("DestinationWaitReadyConcurrentAndEmptyNets", func(t *testing.T) {
+		ctxDest, cancelDest := context.WithCancel(t.Context())
+		defer cancelDest()
+		emptyDest := &Destination{owner: &Router{}, ctx: ctxDest, cancel: cancelDest}
+		if err := emptyDest.WaitReady(nil); !errors.Is(err, ErrUnsupportedNetwork) {
+			t.Fatalf("empty Destination.WaitReady = %v, want ErrUnsupportedNetwork", err)
+		}
+
+		wantErr := errors.New("i2p readiness failed")
+		corpCanceled := make(chan struct{})
+		dest := &Destination{
+			owner: &Router{defaultNetwork: "corp"},
+			nets:  []string{"corp", "i2p"},
+			endpoints: map[string]destination.DestinationEndpoint{
+				"corp": &mockReadyEndpoint{
+					waitFn: func(ctx context.Context) error {
+						<-ctx.Done()
+						close(corpCanceled)
+						return ctx.Err()
+					},
+				},
+				"i2p": &mockReadyEndpoint{
+					waitFn: func(context.Context) error { return wantErr },
+				},
+			},
+			ctx:    ctxDest,
+			cancel: cancelDest,
+		}
+		if err := dest.WaitReady(t.Context()); !errors.Is(err, wantErr) {
+			t.Fatalf("Destination.WaitReady concurrent error = %v, want %v", err, wantErr)
+		}
+		<-corpCanceled
+
+		// Closing a multi-network Destination during WaitReady returns net.ErrClosed
+		// without duplicating net.ErrClosed in the joined error string.
+		closeCtx, closeCancel := context.WithCancel(t.Context())
+		entered := make(chan struct{}, 2)
+		closingDest := &Destination{
+			owner: &Router{defaultNetwork: "corp"},
+			nets:  []string{"corp", "i2p"},
+			endpoints: map[string]destination.DestinationEndpoint{
+				"corp": &mockReadyEndpoint{waitFn: func(ctx context.Context) error {
+					entered <- struct{}{}
+					<-ctx.Done()
+					return ctx.Err()
+				}},
+				"i2p": &mockReadyEndpoint{waitFn: func(ctx context.Context) error {
+					entered <- struct{}{}
+					<-ctx.Done()
+					return ctx.Err()
+				}},
+			},
+			ctx:    closeCtx,
+			cancel: closeCancel,
+		}
+		waitErrCh := make(chan error, 1)
+		go func() {
+			waitErrCh <- closingDest.WaitReady(t.Context())
+		}()
+		<-entered
+		<-entered
+		closingDest.mu.Lock()
+		closingDest.closed = true
+		closingDest.mu.Unlock()
+		closeCancel()
+		closeErr := <-waitErrCh
+		if !errors.Is(closeErr, net.ErrClosed) {
+			t.Fatalf("Destination.WaitReady after close = %v, want net.ErrClosed", closeErr)
+		}
+		if count := strings.Count(closeErr.Error(), net.ErrClosed.Error()); count != 1 {
+			t.Fatalf("Destination.WaitReady after close duplicated net.ErrClosed (%d times): %q", count, closeErr.Error())
+		}
+
+		// Endpoint returning net.ErrClosed directly during Destination.Close must
+		// also preserve a single net.ErrClosed without duplicate joining.
+		directCloseCtx, directCloseCancel := context.WithCancel(t.Context())
+		directCloseCancel()
+		singleCloseDest := &Destination{
+			owner: &Router{defaultNetwork: "corp"},
+			nets:  []string{"corp"},
+			endpoints: map[string]destination.DestinationEndpoint{
+				"corp": &mockReadyEndpoint{waitFn: func(context.Context) error { return net.ErrClosed }},
+			},
+			ctx:    directCloseCtx,
+			cancel: directCloseCancel,
+		}
+		if err := singleCloseDest.waitReadyEndpoint(t.Context(), directCloseCtx, singleCloseDest.endpoints["corp"]); !errors.Is(err, net.ErrClosed) || strings.Count(err.Error(), net.ErrClosed.Error()) != 1 {
+			t.Fatalf("waitReadyEndpoint(net.ErrClosed) = %q, want single net.ErrClosed", err)
+		}
+	})
 }
 
 func TestBandwidthLimitConfigAndLowering(t *testing.T) {
