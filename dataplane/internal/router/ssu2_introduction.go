@@ -299,7 +299,7 @@ func (m *SSU2Manager) forwardRelayStore(job ssu2RelayStoreJob) {
 		var intro []byte
 		intro, err = dataplanessu2.MarshalRelayIntroBlock(nil, dataplanessu2.RelayIntro{AliceHash: [32]byte(job.alice.peer), Request: job.request})
 		if err == nil {
-			err = m.sendSessionData(job.charlie, intro, false)
+			err = m.sendSessionData(job.charlie, intro, true)
 		}
 
 	}
@@ -405,7 +405,7 @@ func (m *SSU2Manager) processRelayIntro(bob *ssu2TransportSession, intro datapla
 		return response, true
 	}
 	block, err := dataplanessu2.MarshalRelayResponseBlock(nil, response)
-	if err != nil || m.sendSessionData(bob, block, false) != nil {
+	if err != nil || m.sendSessionData(bob, block, true) != nil {
 		return response, true
 	}
 	m.sendHolePunch(aliceAddress, intro.Request.Endpoint, response)
@@ -475,7 +475,7 @@ func (m *SSU2Manager) forwardRelayResponse(from *ssu2TransportSession, response 
 	}
 	payload, err := dataplanessu2.MarshalBlock(nil, dataplanessu2.BlockRelayResponse, data)
 	if err == nil {
-		_ = m.sendSessionData(forward.alice, payload, false)
+		_ = m.sendSessionData(forward.alice, payload, true)
 	}
 }
 
@@ -563,7 +563,7 @@ func (m *SSU2Manager) sendRelayResponse(session *ssu2TransportSession, bobHash f
 	}
 	payload, err := dataplanessu2.MarshalRelayResponseBlock(nil, response)
 	if err == nil {
-		_ = m.sendSessionData(session, payload, false)
+		_ = m.sendSessionData(session, payload, true)
 	}
 }
 

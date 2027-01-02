@@ -3300,11 +3300,15 @@ func TestSSU2AcknowledgePNTableReverseAdvanceAndWrapSafety(t *testing.T) {
 	}
 	session.sendMu.Unlock()
 
-	// Two more higher ACKs trigger 3-dup-ACK fast retransmit on PN 13.
-	session.acknowledge([]dataplanessu2.ACKRange{{Start: 16, End: 16}}, now.Add(3*time.Millisecond))
-	fast = session.acknowledge([]dataplanessu2.ACKRange{{Start: 17, End: 17}}, now.Add(4*time.Millisecond))
+	// A third higher newly-acked packet (PN 16, after 14 and 15) triggers
+	// 3-packet fast retransmit on gap PN 13; a subsequent ACK (PN 17) does not
+	// re-trigger while the fast flag is already armed.
+	fast = session.acknowledge([]dataplanessu2.ACKRange{{Start: 16, End: 16}}, now.Add(3*time.Millisecond))
 	if !fast {
-		t.Fatal("3-dup-ACK failed to trigger fast retransmit on gap PN 13")
+		t.Fatal("3 higher newly-acked packets failed to trigger fast retransmit on gap PN 13")
+	}
+	if session.acknowledge([]dataplanessu2.ACKRange{{Start: 17, End: 17}}, now.Add(4*time.Millisecond)) {
+		t.Fatal("fast retransmit re-triggered while already armed on gap PN 13")
 	}
 }
 
