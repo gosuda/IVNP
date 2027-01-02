@@ -12,7 +12,7 @@ These packages only import the Go standard library and exist so higher layers do
 - `internal/netaddr`: IP normalization, public-unicast checks, and the SSRF floor (`IsDialableUnicast`).
 - `internal/relay`: Copies between two `net.Conn`s over pooled scratch buffers, bypassing `io.WriterTo`/`io.ReaderFrom` so stdlib internals don't hold onto plaintext, then wipes the buffers on exit.
 - `internal/parallelism`, `internal/ascii`, `internal/bounds`: Worker sizing and cache-line padding, strict ASCII case helpers, and bounded reads / overflow-safe math.
-- `internal/simnet` (`//go:build dst || synctest`): Discrete-event virtual network for deterministic simulation. Runs a link scheduler with latency, jitter, and burst loss alongside in-memory TCP, UDP, and virtual NATs.
+- `internal/simnet`: Discrete-event virtual network for deterministic simulation (usable inside `testing/synctest` bubbles or regular tests). Runs a link scheduler with latency, jitter, and burst loss alongside in-memory TCP, UDP, and virtual NATs.
 
 ## L1: `cryptography/`
 
@@ -50,7 +50,7 @@ Active transport I/O, tunnel forwarding, garlic sessions, streaming, and datagra
 - `dataplane/internal/garlic/` and `garlic/ecies/`: ECIES-X25519-AEAD-Ratchet and ML-KEM hybrids, single-use reply keys, router Noise-N garlic, and legacy ElGamal fallback.
 - `dataplane/internal/streaming/` and `streaming/tunnel/`: The I2P Streaming TCB, congestion control, selective NACK fast retransmit, and pacing over destination tunnels.
 - `dataplane/internal/datagram/`: Codecs for `Raw`, `V1`, `V2`, and `V3` datagrams.
-- `dataplane/internal/router/`: Top-level `DataPlane` coordinator, replay caches, `GarlicReceiver`, `PreparedRouteSender`, `SharedPortMux`, and the transport managers (`ntcp2_manager.go`, `vtls_manager.go`, `ssu2_*.go`, `vquic_*.go`).
+- `dataplane/internal/router/`: I2NP `Service` and replay caches, `GarlicReceiver`, `DestinationManager`, `PreparedRouteSender`, `SharedPortMux`, and the transport managers (`ntcp2_manager.go`, `vtls_manager.go`, `ssu2_*.go`, `vquic_*.go`).
 
 ## L5: `controlplane/`
 
@@ -85,5 +85,5 @@ The root package (`gosuda.org/ivnp`) exposes the public Go API: `Router` and `De
 - `architecture/`: Automated tests that enforce the L0-to-L9 import DAG.
 - `tests/e2e/` and `tests/integration/`: Multi-node loopback mesh tests (`//go:build e2e`), container-based `i2pd` interop (`//go:build i2pdinterop`), and live public I2P checks (`//go:build integration`).
 - `sim_*_test.go`: Deterministic multi-router simulation running inside `testing/synctest` bubbles.
-- `tools/`: `importformatter`, `dstoverlay` (generates the `GOROOT/src` overlay for deterministic `synctest` replay), and `snidb-sync` (audits live TLS 1.3 / QUIC v1 origins and updates `veil/sni_db_catalog.go`).
+- `tools/`: `importformatter`, `dstoverlay` (generates the `GOROOT/src` overlay for deterministic `synctest` replay), and `snidb-sync` (audits live TLS 1.3 / QUIC v1 origins and updates `dataplane/internal/transport/veil/sni_db_catalog.go`).
 - `scripts/` and `.github/workflows/release.yml`: Test runners, reproducible static builds (`repro-build.sh`), and the GitHub Actions release workflow.

@@ -341,7 +341,6 @@ func (m *VQUICManager) openOutboundWithMode(ctx context.Context, peer foundation
 			}
 		}
 	}
-	installed := false
 	defer func() {
 		if hasDialingGen && socketGen != 0 {
 			key := vquicZeroCIDKey{remote: normRemote, socketGen: socketGen}
@@ -351,7 +350,11 @@ func (m *VQUICManager) openOutboundWithMode(ctx context.Context, peer foundation
 			} else {
 				m.dialingGen[key] = n - 1
 			}
-			retire := !installed && m.prepareRetireGenLocked(normRemote, socketGen)
+			// Always check prepareRetireGenLocked after releasing dialingGen:
+			// if the session is still installed/draining, socketGenInUseLocked
+			// returns true and retirement is skipped; if the session was already
+			// removed while dialingGen was held, this retires the orphaned gen.
+			retire := m.prepareRetireGenLocked(normRemote, socketGen)
 			m.mu.Unlock()
 			if retire {
 				m.finishRetireSessionGen(normRemote, socketGen)
@@ -380,7 +383,6 @@ func (m *VQUICManager) openOutboundWithMode(ctx context.Context, peer foundation
 			useTicket, cachedTicket,
 		)
 		if err == nil {
-			installed = true
 			return nil
 		}
 		retryable := useTicket && ticketSent && (isTicketRetryableError(err, ctx.Err()) || (ctx.Err() == nil && errors.Is(err, ErrVQUICPeer)))

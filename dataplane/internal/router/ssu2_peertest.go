@@ -523,7 +523,7 @@ func (m *SSU2Manager) handlePeerTestFour(bob *ssu2TransportSession, test datapla
 	m.mu.RLock()
 	state := m.peerTests[test.Nonce]
 	bindings := m.bindings
-	if state == nil || bindings.LocalInfo == nil || state.bob != bob.peer || !test.HasHash {
+	if state == nil || bindings.LocalInfo == nil || state.bob != bob.peer || !test.HasHash || state.message4 != nil {
 		m.mu.RUnlock()
 		return
 	}
@@ -534,9 +534,6 @@ func (m *SSU2Manager) handlePeerTestFour(bob *ssu2TransportSession, test datapla
 	}
 	alice := state.alice
 	m.mu.RUnlock()
-	if test.Code == 0 && (test.Hash == localHash || test.Hash == bob.peer || test.Hash == (foundation.Hash{})) {
-		return
-	}
 	var verifier foundation.Hash
 	if test.Code != 0 && test.Code < 64 {
 		// Bob-originated rejection codes (1..63) must carry a zero Charlie hash
@@ -555,6 +552,12 @@ func (m *SSU2Manager) handlePeerTestFour(bob *ssu2TransportSession, test datapla
 		return
 	}
 	if test.Code != 0 {
+		m.mu.RLock()
+		stillEligible := m.peerTests[test.Nonce] == state && state.message4 == nil
+		m.mu.RUnlock()
+		if !stillEligible {
+			return
+		}
 		outcome := PeerTestFirewalled
 		if test.Code < 64 {
 			outcome = PeerTestUnknown

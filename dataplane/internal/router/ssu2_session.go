@@ -1120,9 +1120,7 @@ func (m *SSU2Manager) retransmitSession(session *ssu2TransportSession, now time.
 			if isFastTarget {
 				fastSent++
 			} else {
-				if rtoSent == 0 {
-					rtoStartAckEpoch = session.ackEpoch
-				}
+				rtoStartAckEpoch = session.ackEpoch
 				rtoSent++
 				if rtoSent >= ssu2MaxRTORetransmitsPerPass {
 					session.stampRTOGateLocked(nowNano, rtoSent, rtoStartAckEpoch)

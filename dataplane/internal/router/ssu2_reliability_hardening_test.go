@@ -941,7 +941,7 @@ func TestSSU2PeerTestRoleGuardsBlockHelperToAliceSpoofingAndReflection(t *testin
 		t.Fatal("handlePeerTestFour accepted Bob claiming to be Charlie")
 	}
 
-	// Attack 4: Bob sends Code=1 (< 64) with non-zero Hash=bobHash trying to forge PeerTestFirewalled.
+	// Attack 4: Bob sends Code=1 (< 64) with non-zero Hash=bobHash trying to spoof a rejection using Bob's own hash.
 	forgedBobCode := dataplanessu2.PeerTestBlock{
 		Message:   4,
 		Code:      1,
