@@ -169,6 +169,9 @@ type vquicDialAttempt struct {
 	cancel     context.CancelCauseFunc
 	waiters    int
 	background bool
+	// confirming is set once ClientFinished is about to be sent. The dial then
+	// runs to its end even if every waiter leaves; see confirmDial.
+	confirming bool
 }
 
 type vquicOutboundHandshake struct {
@@ -2366,7 +2369,8 @@ func (m *VQUICManager) waitForDialAttempt(ctx context.Context, peer foundation.H
 		m.mu.Lock()
 		pending.waiters--
 		installed := m.sessionsByPeer[peer] != nil
-		if !installed && !pending.background && pending.waiters == 0 && m.dialing[peer] == pending && pending.cancel != nil {
+		abandonable := pending.waiters == 0 && !pending.background && !pending.confirming
+		if !installed && abandonable && m.dialing[peer] == pending && pending.cancel != nil {
 			delete(m.dialing, peer)
 			pending.cancel(ctx.Err())
 		}
@@ -3580,6 +3584,9 @@ func (m *VQUICManager) openOutboundAttempt(
 		}
 	}()
 
+	if err := m.confirmDial(ctx, peer); err != nil {
+		return false, err
+	}
 	reply, err := m.awaitServerReplyGen(ctx, remoteAddr, socketGen, clientFin, tracker.replyCh, clientHS.LocalSCIDLen(), server1RTT, useTicket)
 	if err != nil {
 		return useTicket, err
@@ -3778,6 +3785,28 @@ type vquicServerReply struct {
 	observedFlags    uint8
 	hasObserved      bool
 	hasRouterInfoAck bool
+}
+
+// confirmDial marks the dial to peer as past the point where its waiters may
+// abandon it, or returns the error of ctx if they already have. The server
+// installs its session when ClientFinished arrives and prefers VQUIC from then
+// on, so abandoning the dial after sending it would leave the server sending
+// into a session this side never installed. The dial timeout, DisconnectPeer,
+// and Close still end it.
+//
+// +checklocksexclude:m.mu
+func (m *VQUICManager) confirmDial(ctx context.Context, peer foundation.Hash) error {
+	// waitForDialAttempt cancels under m.mu, so a dial is either abandoned
+	// before this check or not at all.
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if pending := m.dialing[peer]; pending != nil {
+		pending.confirming = true
+	}
+	return nil
 }
 
 func (m *VQUICManager) awaitServerReply(

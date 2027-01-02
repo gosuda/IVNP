@@ -567,6 +567,9 @@ func (m *VQUICManager) openPunchedOutbound(ctx context.Context, req VQUICPunchDi
 		}
 	}()
 
+	if err := m.confirmDial(ctx, req.Peer); err != nil {
+		return err
+	}
 	reply, err := m.awaitServerReply(ctx, remoteAddr, clientFin, tracker.replyCh, clientHS.LocalSCIDLen(), server1RTT)
 	if err != nil {
 		return err

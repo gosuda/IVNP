@@ -66,6 +66,7 @@ Inbound destination payloads (`parseDestinationData`) validate the 10-byte I2CP 
 - Read-heavy dispatch reads lock-free copy-on-write session map snapshots.
 - Inbound pending handshakes have their own budget isolated from outbound dials, capped at 4 inbound pending per non-loopback IPv4 `/32` or IPv6 `/64` (loopback exempt).
 - `ResetSessions()` drops stale peer connections without closing listening sockets during OS network changes.
+- A dial that its last waiter abandons, such as the losing side of Happy Eyeballs, never leaves the peer with a session this side lacks. VTLS and NTCP2 close the connection, and SSU2 installs its session as it sends `SessionConfirmed`. VQUIC marks the dial with `confirmDial` before it sends `ClientFinished`, and from then on the dial runs to its end without waiters; the dial timeout, `DisconnectPeer`, and `Close` still end it.
 - Within the 3s crossed-dial grace window, `preferInboundSession` cancels losing outbound dials and drains displaced sessions cleanly: VQUIC migrates complete un-ACKed/queued I2NP frames onto the winner and drains early 1-RTT packets (`vquic_migration.go`); VTLS and NTCP2 call `CloseWrites` to send `FrameClose`/`BlockTermination` while letting reads finish; SSU2 keeps the displaced session in `sessionsByID` as a single 3s drain slot with keepalives off. Pinned `SessionSender` handles fail with `ErrSessionUnavailable` on displaced sessions, while `EstablishedSender` and manager `Send()` re-borrow a live replacement once on pre-delivery displacement.
 
 ### Socket runtime, multiplexing, and Veil auth
