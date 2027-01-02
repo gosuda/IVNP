@@ -2,6 +2,7 @@ package garlic
 
 import (
 	"bytes"
+	"crypto/aes"
 	"encoding/binary"
 	"errors"
 	"testing"
@@ -334,9 +335,16 @@ func TestGarlicDecryptExistingRejectsTamper(t *testing.T) {
 		}
 		tampered := append([]byte(nil), pkt[32:]...)
 		// In legacy I2P ElGamal/AES CBC format, SHA-256 covers payload only
-		// (not deliveredTags or padding); test tampering the metadata/hash/payload tail.
+		// (not deliveredTags or trailing random padding). Exclude a partially
+		// padded final ciphertext block because CBC decryption scrambles only
+		// that block, leaving a 1-byte payload tail intact with 1/256 chance.
+		plainLen := sessionBodyFixedLen + len(delivered) + len(payload)
 		protectedStart := 2 + len(delivered)
-		idx := t.Draw("idx", gen.IntRange(protectedStart, len(tampered)-1))
+		protectedEnd := len(tampered) - 1
+		if plainLen < len(tampered) {
+			protectedEnd = len(tampered) - aes.BlockSize - 1
+		}
+		idx := t.Draw("idx", gen.IntRange(protectedStart, protectedEnd))
 		bit := t.Draw("bit", gen.IntRange(0, 7))
 		tampered[idx] ^= 1 << bit
 		if _, _, err := DecryptExisting(out, tag[:], key[:], tampered); err == nil {

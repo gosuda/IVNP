@@ -670,6 +670,25 @@ func TestReplaceCreatorIgnoresProbeTelemetryMutationAndForceRenew(t *testing.T) 
 	if got := forcePool.Count(Inbound, cutoff); got != 1 {
 		t.Fatalf("Count(Inbound, cutoff) after replacement = %d, want 1", got)
 	}
+
+	// MarkRelayedForReplacementByDirection separates inbound vs outbound relayed
+	// tunnels and ignores 0-hop tunnels.
+	dirPool := NewPool(4)
+	for _, entry := range []Entry{
+		{Circuit: regToken(41, 600_000), ID: 41, Direction: Inbound, Expires: 600_000, Gateway: foundation.Hash{3}, GatewayTunnelID: 3041, HopCount: 1},
+		{Circuit: regToken(42, 600_000), ID: 42, Direction: Outbound, Expires: 600_000, Gateway: foundation.Hash{5}, GatewayTunnelID: 3042, HopCount: 1},
+		{Circuit: regToken(43, 600_000), ID: 43, Direction: Inbound, Expires: 600_000, Gateway: foundation.Hash{6}, GatewayTunnelID: 3043, HopCount: 0},
+	} {
+		if err := dirPool.Add(entry, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if inMarked, outMarked := dirPool.MarkRelayedForReplacementByDirection(now); inMarked != 1 || outMarked != 1 {
+		t.Fatalf("MarkRelayedForReplacementByDirection = (%d, %d), want (1, 1)", inMarked, outMarked)
+	}
+	if got := dirPool.Count(Inbound, cutoff); got != 1 {
+		t.Fatalf("Count(Inbound, cutoff) = %d, want 1 (0-hop inbound still usable)", got)
+	}
 }
 
 func TestPairedMaintainerPairCoversAllCombinationsInSquarePool(t *testing.T) {

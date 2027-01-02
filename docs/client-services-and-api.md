@@ -1,6 +1,6 @@
 # Client Services and Public API
 
-Layers L6 through L9: the embedded Go library (`gosuda.org/ivnp`), node lifecycle (`node`), SAM v3.3 and local proxies (`client`), the Control API, and the `ivnpd` Web Console.
+Layers L6 through L9 (see [Architecture](architecture.md)): the embedded Go library (`gosuda.org/ivnp`), node lifecycle (`node`), SAM v3.3 and local proxies (`client`), the Control API, and the `ivnpd` Web Console.
 
 ## Embedded Go library (`gosuda.org/ivnp`)
 
@@ -10,9 +10,9 @@ The root package separates router infrastructure (`*ivnp.Router`) from applicati
 
 Build a router with `NewRouter(ctx, cfg, opts...)` using `NewRouterConfig(primary, extra...)` or the official presets `I2PRouterConfig(opts...)` and `IVNPRouterConfig(opts...)`. `RouterOption` modifiers (`WithAllNetworks`, `WithNetwork`, `WithPersistence`, `WithPersistenceConfig`, `WithLogger`, `WithLimits`, `WithResolver`, `WithDefaultNetwork`, `WithSharedPorts`) apply on the presets, on `(RouterConfig).With(...)`, or in `NewRouter`. When `DefaultNetwork` is unset, unqualified calls use `Networks[0]`.
 
-`NewRouter` starts transport sockets, NetDB, exploratory tunnel pools, and a shared packet memory budget (`Limits.PacketQueueBytes`, default 64 MiB). The returned `*Router` exposes readiness waits (`WaitReady`, `WaitReadyNetwork`, `WaitReadyAll`), `Drain`, `ListenAddrs`, `UpdateAdvertisedAddrs`, `NotifyNetworkChange`, `ExportLocalRouterInfo`, `ImportRouterInfo`, and `Metrics`.
+`NewRouter` starts transport sockets, NetDB, exploratory tunnel pools (router-owned tunnels used for NetDB queries and tunnel building; see [Control Plane and NetDB](controlplane-and-netdb.md)), and a shared packet memory budget (`Limits.PacketQueueBytes`, default 64 MiB). The returned `*Router` exposes `Drain`, `ListenAddrs`, `UpdateAdvertisedAddrs`, `NotifyNetworkChange`, `ExportLocalRouterInfo`, `ImportRouterInfo`, `Metrics`, and three exploratory-pool readiness waits: `WaitReady` checks the default network only, `WaitReadyNetwork` checks one named network (`""` selects `DefaultNetwork`), and `WaitReadyAll` checks every configured network. Router readiness checks only the router's inbound/outbound exploratory tunnel pair, never client `Destination` tunnels or `LeaseSet` publication. You don't need to call `Router.WaitReady` before `NewDestination` in any `ReadyMode` unless you specifically want router-level readiness first.
 
-Call `router.NewDestination(ctx, destCfg, opts...)` to create an application endpoint with its own private identity (`GenerateIdentity`, `GenerateEncryptedIdentity`, `GenerateP384Identity`, `GenerateIdentityWithSigningType`, `ImportIdentity`, `ExportIdentity`), client tunnel pools, private `RequestManager`, and `GarlicRatchetManager`. Identities are cloned on admission and wiped on `Close()`. ECDSA P-384 (`SigningECDSASHA384P384`) works for public `LeaseSet2` destinations (`DestinationPublicLS2`); `EncryptedLeaseSet2` blinding requires Ed25519 or Red25519 per Proposal 123.
+Call `router.NewDestination(ctx, destCfg, opts...)` to create an application endpoint with its own private identity (`GenerateIdentity`, `GenerateEncryptedIdentity`, `GenerateP384Identity`, `GenerateIdentityWithSigningType`, `ImportIdentity`, `ExportIdentity`), client tunnel pools, private lookup queue, and ECIES session ratchet. Identities are cloned on admission and wiped on `Close()`. ECDSA P-384 (`SigningECDSASHA384P384`) works for public `LeaseSet2` destinations (`DestinationPublicLS2`); `EncryptedLeaseSet2` blinding requires Ed25519 or Red25519 per Proposal 123 (see [Control Plane and NetDB](controlplane-and-netdb.md)).
 
 ```go
 router, err := ivnp.NewRouter(ctx, ivnp.IVNPRouterConfig())
@@ -30,11 +30,12 @@ defer dest.Close()
 conn, err := dest.DialStream(ctx, remoteB32+":8080")
 ```
 
-Three `DestinationConfig` defaults worth knowing up front:
+Four `DestinationConfig` defaults worth knowing up front:
 
 - Leaving `Networks` empty binds every network on the `Router` (`DefaultNetwork` first); pass `WithNetworks(...)` for a subset. Leaving `Tunnels` zero-valued (as `DefaultDestinationConfig()` does) inherits each bound network's profile tunnel defaults, with per-network overrides via `WithTunnelsOn`.
-- `ReadyMode` defaults to `ReadyAnyNetwork`, returning as soon as one bound network is ready while the rest finish in the background. Use `ReadyBlocking` to wait for all bound networks, or `ReadyAsync` to return right away and let the first dial wait within its own context.
-- Setting `DialOnly: true` signs and stores `LeaseSet2` in the local NetDB without uploading to floodfills; outbound `NewSession` / `SYN` cloves still bundle it so peers can reply.
+- `ReadyMode` defaults to `ReadyAnyNetwork`, returning once any bound network has an active inbound/outbound client tunnel pair and at least one floodfill `LeaseSet` confirmation while background waves keep replicating up to `LeaseSetFloodfillK`. Remaining networks converge in the background. Use `ReadyBlocking` to wait for every bound network, or `ReadyAsync` to return right away.
+- Whenever an outbound dial or packet send runs on a network whose local readiness has not converged yet (under `ReadyAsync`, or on a background sibling network under `ReadyAnyNetwork`), it waits within its call context or deadline for a local client tunnel pair and local `LeaseSet2`, without waiting for floodfill confirmation or remote peer publication. Listeners (`ListenStream`, `ListenPacket`) return immediately regardless of readiness. Call `dest.WaitReady(ctx)` to wait across every bound network concurrently, or `dest.WaitReadyNetwork(ctx, network)` for one bound network (`""` selects `DefaultNetwork` if bound, else `dest.Networks()[0]`), before expecting peers on an unconverged network to resolve a listener. Note that `dest.WaitReady` waits on all bound networks, whereas `router.WaitReady` checks only the default network.
+- Setting `DialOnly: true` (valid only with `DestinationPublicLS2`, not encrypted LeaseSets) keeps `LeaseSet2` in the local NetDB without uploading it to floodfills. Local storage satisfies `ReadyAnyNetwork`, `ReadyBlocking`, `dest.WaitReady`, and `dest.WaitReadyNetwork` once the client tunnel pair is active. Remote peers cannot look up or dial a `DialOnly` destination, while outbound handshakes still bundle the local `LeaseSet2` inline so peers can reply (see [Garlic, Streaming, and Datagrams](garlic-streaming-and-datagrams.md)).
 
 ### Multi-network contexts, participation modes, and presets
 

@@ -7,6 +7,7 @@
 package ivnp
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"io"
@@ -485,7 +486,17 @@ func (r *Router) Drain(ctx context.Context) error {
 	return r.core.Drain(ctx)
 }
 
+// WaitReady blocks until the default network's router-owned exploratory tunnel
+// pair is ready (which also waits for enough NetDB peers to build exploratory
+// tunnels). It does not wait for client Destination tunnels or LeaseSet
+// publication. Callers expecting remote peers to resolve a listening
+// destination on an unconverged network (under ReadyAsync, or on a background
+// sibling network under ReadyAnyNetwork) should call Destination.WaitReady or
+// Destination.WaitReadyNetwork.
 func (r *Router) WaitReady(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -495,15 +506,33 @@ func (r *Router) WaitReady(ctx context.Context) error {
 	r.mu.Lock()
 	closed := r.closed
 	r.mu.Unlock()
-	if closed {
+	if closed || r.ctx.Err() != nil {
 		return net.ErrClosed
 	}
-	return r.core.WaitReady(ctx)
+	waitCtx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(r.ctx, cancel)
+	defer func() { stop(); cancel() }()
+	err := r.core.WaitReady(waitCtx)
+	if r.ctx.Err() != nil {
+		if err == nil || errors.Is(err, net.ErrClosed) {
+			return cmp.Or(err, net.ErrClosed)
+		}
+		return errors.Join(net.ErrClosed, err)
+	}
+	if err != nil {
+		return err
+	}
+	return ctx.Err()
 }
 
-// WaitReadyNetwork blocks until the named network context is ready. An empty
-// name selects the default network.
+// WaitReadyNetwork blocks until the named network's router-owned exploratory
+// tunnel pair is ready. An empty name selects the default network. It does not
+// wait for client Destination tunnels or LeaseSet publication; see
+// Destination.WaitReadyNetwork.
 func (r *Router) WaitReadyNetwork(ctx context.Context, network string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -513,18 +542,35 @@ func (r *Router) WaitReadyNetwork(ctx context.Context, network string) error {
 	r.mu.Lock()
 	closed := r.closed
 	r.mu.Unlock()
-	if closed {
+	if closed || r.ctx.Err() != nil {
 		return net.ErrClosed
 	}
-	err := r.core.WaitReadyNetwork(ctx, network)
+	waitCtx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(r.ctx, cancel)
+	defer func() { stop(); cancel() }()
+	err := r.core.WaitReadyNetwork(waitCtx, network)
 	if errors.Is(err, node.ErrUnknownNetwork) {
 		return errors.Join(ErrUnsupportedNetwork, err)
 	}
-	return err
+	if r.ctx.Err() != nil {
+		if err == nil || errors.Is(err, net.ErrClosed) {
+			return cmp.Or(err, net.ErrClosed)
+		}
+		return errors.Join(net.ErrClosed, err)
+	}
+	if err != nil {
+		return err
+	}
+	return ctx.Err()
 }
 
-// WaitReadyAll blocks until every configured network context is ready.
+// WaitReadyAll blocks until every configured network's router-owned exploratory
+// tunnel pair is ready. It does not wait for client Destination tunnels or
+// LeaseSet publication; see Destination.WaitReady.
 func (r *Router) WaitReadyAll(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -534,18 +580,42 @@ func (r *Router) WaitReadyAll(ctx context.Context) error {
 	r.mu.Lock()
 	closed := r.closed
 	r.mu.Unlock()
-	if closed {
+	if closed || r.ctx.Err() != nil {
 		return net.ErrClosed
 	}
-	return r.core.WaitReadyAll(ctx)
+	waitCtx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(r.ctx, cancel)
+	defer func() { stop(); cancel() }()
+	err := r.core.WaitReadyAll(waitCtx)
+	if r.ctx.Err() != nil {
+		if err == nil || errors.Is(err, net.ErrClosed) {
+			return cmp.Or(err, net.ErrClosed)
+		}
+		return errors.Join(net.ErrClosed, err)
+	}
+	if err != nil {
+		return err
+	}
+	return ctx.Err()
 }
 
 // NewDestination owns its cloned keys until Close. Readiness waiting follows
-// cfg.ReadyMode: ReadyAnyNetwork (default) returns once any bound network has a
-// usable tunnel pair and confirmed publication (or local LeaseSet2 under
-// DialOnly), ReadyBlocking waits for every bound network, and ReadyAsync
-// returns immediately while tunnels converge in the background. Optional
-// DestinationOption modifiers are applied to a copy of cfg.
+// cfg.ReadyMode: ReadyAnyNetwork (default) returns once any bound network has
+// an active inbound/outbound client tunnel pair and at least one floodfill
+// LeaseSet confirmation (while background waves replicate up to
+// LeaseSetFloodfillK, or on local LeaseSet2 storage when cfg.DialOnly is set),
+// with remaining networks converging in the background; ReadyBlocking waits for
+// every bound network; and ReadyAsync returns immediately after registering
+// endpoints without waiting for tunnels or LeaseSet publication. Whenever an
+// outbound dial or packet send runs on a bound network whose local readiness
+// has not converged yet (under ReadyAsync, or on a background sibling network
+// under ReadyAnyNetwork), it waits within its call context or deadline for this
+// destination's own client tunnel pair and local LeaseSet2 (without waiting for
+// floodfill confirmation). Listeners (ListenStream, ListenPacket) return
+// immediately regardless of readiness; call Destination.WaitReady or
+// Destination.WaitReadyNetwork before expecting remote peers on an unconverged
+// network to resolve the listener. Optional DestinationOption modifiers are
+// applied to a copy of cfg.
 func (r *Router) NewDestination(ctx context.Context, cfg DestinationConfig, opts ...DestinationOption) (*Destination, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -685,6 +755,9 @@ func (r *Router) NewDestination(ctx context.Context, cfg DestinationConfig, opts
 	}
 	normalizeBindErr := func(bindErr error) error {
 		if r.ctx.Err() != nil {
+			if errors.Is(bindErr, net.ErrClosed) {
+				return bindErr
+			}
 			return errors.Join(net.ErrClosed, bindErr)
 		}
 		switch {
@@ -781,6 +854,9 @@ func (r *Router) NewDestination(ctx context.Context, cfg DestinationConfig, opts
 	if waitErr := r.waitDestinationReadiness(setup, nets, endpoints, cfg.ReadyMode); waitErr != nil {
 		waitErr = cleanupCreated(waitErr)
 		if r.ctx.Err() != nil {
+			if errors.Is(waitErr, net.ErrClosed) {
+				return nil, waitErr
+			}
 			return nil, errors.Join(net.ErrClosed, waitErr)
 		}
 		return nil, waitErr
@@ -1091,7 +1167,18 @@ func (d *Destination) unregisterResource(resource io.Closer) {
 	d.mu.Unlock()
 }
 
+// WaitReady blocks until every bound network has an active inbound/outbound
+// client tunnel pair and at least one floodfill LeaseSet confirmation (while
+// background waves replicate up to LeaseSetFloodfillK, or local LeaseSet2
+// storage when DestinationConfig.DialOnly is set). Unlike Router.WaitReady
+// (which checks only the default network's exploratory pair), WaitReady waits
+// on all bound networks concurrently. To wait on a single specific network in a
+// multi-network destination (such as "ivnp_net" without waiting on "i2p"), call
+// WaitReadyNetwork.
 func (d *Destination) WaitReady(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -1102,22 +1189,120 @@ func (d *Destination) WaitReady(ctx context.Context) error {
 		return err
 	}
 	defer d.endOperation()
+	if len(d.nets) == 0 {
+		return ErrUnsupportedNetwork
+	}
 	waitCtx, cancel := context.WithCancel(ctx)
 	stop := context.AfterFunc(d.ctx, cancel)
 	defer func() { stop(); cancel() }()
-	for _, name := range d.nets {
-		ready, ok := d.endpoints[name].(destination.ReadyDestinationEndpoint)
-		if !ok {
-			return ErrUnsupportedIdentity
-		}
-		if err := ready.WaitReady(waitCtx); err != nil {
-			if d.ctx.Err() != nil {
+	if len(d.nets) == 1 {
+		return d.waitReadyEndpoint(ctx, waitCtx, d.endpoints[d.nets[0]])
+	}
+	errs := make([]error, len(d.nets))
+	var wg sync.WaitGroup
+	wg.Add(len(d.nets))
+	for index, name := range d.nets {
+		ep := d.endpoints[name]
+		go func(idx int, endpoint destination.DestinationEndpoint) {
+			defer wg.Done()
+			err := d.waitReadyEndpoint(ctx, waitCtx, endpoint)
+			errs[idx] = err
+			if err != nil {
+				cancel()
+			}
+		}(index, ep)
+	}
+	wg.Wait()
+	if d.ctx.Err() != nil {
+		for _, err := range errs {
+			if err != nil {
+				if errors.Is(err, net.ErrClosed) {
+					return err
+				}
 				return errors.Join(net.ErrClosed, err)
 			}
-			return err
 		}
+		return net.ErrClosed
 	}
-	return nil
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	var canceledOnly error
+	for _, err := range errs {
+		if err == nil {
+			continue
+		}
+		if errors.Is(err, context.Canceled) {
+			if canceledOnly == nil {
+				canceledOnly = err
+			}
+			continue
+		}
+		return err
+	}
+	return canceledOnly
+}
+
+// WaitReadyNetwork blocks until the named bound network has an active
+// inbound/outbound client tunnel pair and at least one floodfill LeaseSet
+// confirmation (while background waves replicate up to LeaseSetFloodfillK, or
+// local LeaseSet2 storage when DestinationConfig.DialOnly is set). An empty
+// network name selects the destination's primary bound network: the router's
+// DefaultNetwork if bound by this destination, otherwise the first entry in
+// Networks(). Returning nil does not depend on sibling bound networks
+// converging.
+func (d *Destination) WaitReadyNetwork(ctx context.Context, network string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if d == nil {
+		return ErrDestinationRequired
+	}
+	if err := d.beginOperation(); err != nil {
+		return err
+	}
+	defer d.endOperation()
+	var ep destination.DestinationEndpoint
+	if network == "" {
+		if len(d.nets) > 0 {
+			ep = d.primaryEndpoint()
+		}
+	} else {
+		ep = d.endpoints[network]
+	}
+	if ep == nil {
+		return ErrUnsupportedNetwork
+	}
+	waitCtx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(d.ctx, cancel)
+	defer func() { stop(); cancel() }()
+	return d.waitReadyEndpoint(ctx, waitCtx, ep)
+}
+
+func (d *Destination) waitReadyEndpoint(callerCtx, waitCtx context.Context, ep destination.DestinationEndpoint) error {
+	if ep == nil {
+		return ErrUnsupportedNetwork
+	}
+	ready, ok := ep.(destination.ReadyDestinationEndpoint)
+	if !ok {
+		return ErrUnsupportedIdentity
+	}
+	if err := ready.WaitReady(waitCtx); err != nil {
+		if d.ctx.Err() != nil {
+			if errors.Is(err, net.ErrClosed) {
+				return err
+			}
+			return errors.Join(net.ErrClosed, err)
+		}
+		return err
+	}
+	if d.ctx.Err() != nil {
+		return net.ErrClosed
+	}
+	return callerCtx.Err()
 }
 
 func (d *Destination) ResolveAddr(ctx context.Context, address string) (Addr, error) {

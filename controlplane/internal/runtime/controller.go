@@ -589,7 +589,10 @@ func (r *destinationRuntime) forceReplaceRelayed() {
 	if r.released.Load() || r.maintainer == nil {
 		return
 	}
-	r.maintainer.ForceReplaceRelayed()
+	markedInbound, _ := r.maintainer.ForceReplaceRelayedByDirection()
+	if markedInbound > 0 && r.publisher != nil {
+		r.publisher.InvalidateConfirmation()
+	}
 }
 
 // Controller manages the lifecycle of an embedded IVNP router and its associated local services.
@@ -4873,6 +4876,10 @@ func (r daemonReplyRoute) NetDBReplyPath() (foundation.Hash, uint32, bool) {
 type inboundLeaseSource struct {
 	pool   *tunnel.Pool
 	direct *directCircuitPair
+}
+
+func (s inboundLeaseSource) HasFreshInboundLease(now uint64) bool {
+	return s.pool != nil && s.pool.Count(tunnel.Inbound, now) > 0
 }
 
 func (s inboundLeaseSource) CurrentInboundLeases(now uint64) []foundation.NetworkDatabaseLease {

@@ -10,8 +10,8 @@ Running a small cluster on `public` settings hits five walls:
 
 - Kademlia `/16` subnet quota (`BucketSubnetQuota = 2`): each K-bucket and SU3 reseed import admits at most 2 routers per IPv4 `/16` or IPv6 `/48`. On a home `192.168.1.0/24` LAN or a `10.20.0.0/16` VPC, the third node gets silently dropped from routing.
 - Tunnel hop IP diversity (`IPRestriction = 2`): no two hops in a tunnel can share a `/16` IPv4 (or `/32` IPv6) prefix or router hash. A 3-hop tunnel needs 3 remote routers on 3 different `/16` subnets, so a 2-node or single-subnet cluster builds zero tunnels.
-- Two-node 1-hop self-relay (`OBEP == IBGW`): in a 2-node mesh (A and B), A's 1-hop outbound tunnel ends at B while B's 1-hop inbound tunnel starts at A, and build replies from B to A's inbound gateway target B itself. Small-mesh presets enable coalesced local delivery (`AllowCoalescedReply`) so B doesn't try to dial its own router hash.
-- Readiness and floodfill quorums: `public` blocks `WaitReady` until 50 peers exist (`MinRouters = 50`) and requires 4 independent floodfill confirmations (`LeaseSetFloodfillK = 4`) before `NewDestination` finishes. A 2- or 3-node cluster times out every time.
+- Two-node 1-hop self-relay (`OBEP == IBGW`): in a 2-node mesh (A and B), A's 1-hop outbound tunnel ends at B (outbound endpoint, `OBEP`) while A's 1-hop inbound tunnel also starts at B (inbound gateway, `IBGW`). Build replies from B to A's inbound gateway therefore target B itself. Small-mesh presets enable coalesced local delivery (`AllowCoalescedReply`) so B doesn't try to dial its own router hash.
+- Readiness thresholds and floodfill roles: `public` requires 50 peers (`MinRouters = 50`) for daemon readiness (`/readyz` and Control API `ClientStatus.Ready` / `BootstrapStage >= 3`), defaults to `ParticipationWarm` with floodfill disabled, and replicates LeaseSets to 4 floodfills (`LeaseSetFloodfillK = 4`). On a 2- or 3-node cluster, `Router.WaitReady` stalls on 2-hop exploratory tunnels under `/16` diversity, and `NewDestination` / `Destination.WaitReady` stall waiting for an inbound/outbound client tunnel pair plus at least one floodfill confirmation.
 - Clearnet leakage: `public` polls `reseed.i2p-projekt.de` (hardcoded to `netId = 2`), `.i2p` addressbook feeds, and `exit.stormycloud.i2p`. On an air-gapped network that just produces constant failed requests.
 
 ## Picking a preset
@@ -20,7 +20,7 @@ Running a small cluster on `public` settings hits five walls:
 | --- | --- | --- | --- | --- |
 | Typical size | End-user apps behind 1+ relays | 2 to 30 nodes (often one LAN/VPC) | 3 to 200+ nodes across sites/regions | Global I2P (`netId = 2`) or large untrusted overlays |
 | Listening ports | None (`OutboundOnly` NTCP2 + Connected-UDP SSU2) | TCP + UDP | TCP + UDP | TCP + UDP |
-| Default tunnels | 0-hop out / 1-hop in (1+1) | 0-hop / 0-hop (1+1) | 1-hop / 1-hop (2+0) | 2-hop expl, 3-hop client (2+0; 0-hop blocked) |
+| Default tunnels | 0-hop out / 1-hop in (1+1 client) | 0-hop / 0-hop (1+1 client) | 1-hop / 1-hop (2+0 client) | 2-hop expl, 3-hop client (2+0 client; 0-hop blocked) |
 | Router role | `ParticipationClient` (no transit, no floodfill, no RI upload) | `ParticipationContributor` (floodfill + transit) | `ParticipationContributor` (floodfill + transit) | `ParticipationWarm` (transit only) |
 | Same-subnet (`/16`) peers | Unlimited (quota and IP restriction off) | Unlimited (quota and IP restriction off) | Up to 16 per `/16` in NetDB; distinct `/16` hops unless `WithIPRestriction(0)` | Max 2 per `/16` per bucket; distinct `/16` per hop |
 | Minimum cluster | 1 relay + 1+ clients (`MinRouters = 1`, `K = 1`) | 2 nodes (`MinRouters = 1`, `K = 1`) | 3 nodes (`MinRouters = 2`, `K = 2`) | 50+ nodes (`MinRouters = 50`, `K = 4..5`) |
@@ -65,7 +65,7 @@ Every preset fills in `DefaultOperatingForProfile` first and then applies explic
 | `Tunnel.Hops` / `ZeroHop` / `OutboundZeroHop` | `[tunnel] hops`, `outbound_zero_hop`, `allow_zero_hop` | `TunnelDirectionConfig`, `WithAllowZeroHop` / `WithDisallowZeroHop` | 3 INI / 2 Go expl (0-hop blocked) | 1 (0-hop allowed) | 0 (`ZeroHop`) | 1 in / 0 out | 0..7 |
 | `Tunnel.IPRestriction` | `[tunnel] ip_restriction` | `WithIPRestriction` | 2 | 2 | 0 | 0 | 0..4 |
 | `Tunnel.Exploratory*Target` / `Client*Target` | `[tunnel] exploratory_*_target`, `client_*_target` | `Exploratory`, `DestinationConfig.Tunnels` | 4 / 2 | 2 / 2 | 2 / 2 (1+1 Go) | 1 / 1 (1+1 Go) | 1..16 |
-| `Tunnel.Lifetime` / `RenewBefore` | `[tunnel] lifetime`, `renew_before` | `RenewBefore` | 10m / 210s | 10m / 180s | 10m / 180s | 10m / 180s | 10m / 1s..9m59s |
+| `Tunnel.Lifetime` / `RenewBefore` | `[tunnel] lifetime`, `renew_before` | `RenewBefore` | 10m / 210s | 10m / 210s (180s Go) | 10m / 210s (180s Go) | 10m / 210s (180s Go) | 10m / 1s..9m59s |
 | `Tunnel.MaintenanceInterval` | `[tunnel] maintenance_interval` | `WithTunnelTiming` | 60s | 5s | 3s | 5s | 1s..10m (100ms..10m Go) |
 | `Tunnel.ProbeTimeout` / `ProbeFailureThreshold` | `[tunnel] probe_timeout`, `probe_failure_threshold` | `WithTunnelTiming` | 60s / 2 | 10s / 2 | 5s / 2 | 10s / 2 | 500ms..2m / 1..16 (Go) |
 | `Tunnel.BandwidthRateBytesPerSecond` / `Burst` | `[tunnel] bandwidth_rate_bytes_per_second`, `bandwidth_burst_bytes` | `WithDefaultBandwidth` | 1 MiB/s / 2 MiB | Unlimited | Unlimited | Unlimited | 0 or 1 KiB..1 GiB |
@@ -492,7 +492,7 @@ advertise_port = 443
 share_port = true
 auto_pin_sni = true
 ; sni_classes = update-apple,update-ms
-; sni_slots = 0,1,2,3
+; sni_slots = 0f
 ; denied_providers = google
 ; allow_mitm_bypass = false
 short_id = 0102030405060708

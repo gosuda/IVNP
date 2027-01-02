@@ -126,10 +126,18 @@ func NewPairedPoolMaintainer(config PairedPoolMaintainerConfig) (*PairedPoolMain
 // ForceReplaceRelayed flags all active relayed (HopCount > 0) tunnels in the
 // pool for immediate replacement on the next Maintain pass.
 func (m *PairedPoolMaintainer) ForceReplaceRelayed() int {
+	inbound, outbound := m.ForceReplaceRelayedByDirection()
+	return inbound + outbound
+}
+
+// ForceReplaceRelayedByDirection flags all active relayed (HopCount > 0)
+// tunnels for immediate replacement and returns newly marked inbound and
+// outbound counts separately.
+func (m *PairedPoolMaintainer) ForceReplaceRelayedByDirection() (inbound, outbound int) {
 	if m == nil || m.pool == nil || m.now == nil {
-		return 0
+		return 0, 0
 	}
-	return m.pool.MarkRelayedForReplacement(m.now())
+	return m.pool.MarkRelayedForReplacementByDirection(m.now())
 }
 
 // Maintain performs one explicitly scheduled transition. Bootstrap preserves
