@@ -2,6 +2,14 @@
 
 This file records the observable changes of each `IVNP` release. The release workflow [`.github/workflows/release.yml`](.github/workflows/release.yml) publishes curated notes from `docs/releases/<tag>.md` when present and otherwise extracts the matching section from this file. A tag containing a hyphen (such as `v0.8.1-rc.1`) publishes a pre-release.
 
+## [v0.21.2] - 2027-01-02
+
+This patch release fixes an SSU2 RTO congestion collapse on lossy UDP links (`gosuda/IVNP#178`, `4dbdfb1`) and publishes the first GitHub Release and container images covering the `v0.21.1` fixes (the `v0.21.1` tag was held at the pre-release 50-seed DST gate after catching this SSU2 collapse on seed 2, and is preserved unmodified because it is registered in Go sumdb). Wire formats remain compatible with `v0.20.x` and `v0.21.0` peers.
+
+### SSU2 RTO Congestion Floors & In-Flight Conservation (`gosuda/IVNP#178`, `4dbdfb1`)
+- Tracked session-level consecutive RTO timeouts without an intervening ACK (`consecutiveRTOs`) so public SSU2 fast retransmit and an initial RTO halve `cwnd` down to a `3 * MTU` floor (`3840 B`, fitting one 3-cell `TunnelData` burst) instead of resetting to `1 * MTU` (`1500 B`), while persistent congestion (`consecutiveRTOs >= 2`) collapses `cwnd` to the RFC 9002 `2 * MTU` minimum window (`2560 B`) with `ssthresh >= 3 * MTU` for single-ACK slow-start recovery.
+- Conserved exact in-flight bytes via signed `sendWindowRemaining = sendWindowBytes - inFlight` across all congestion branches, enforced monotonic non-increasing `cwnd` on congestion, aligned `dedicatedFast` fast-retransmit and RTO floors at `8 * MTU`, removed permanent `+3 * MTU` fast-retransmit inflation, gated `creditAckedWindowLocked` growth on post-congestion packets with strict `<` slow-start checks, and credited only the actual window delta at `maxSendWindow()`.
+
 ## [v0.21.1] - 2027-01-02
 
 This patch release fixes silent route retirement and matched tunnel probe verification (`gosuda/IVNP#174`, `7825d73`), isolates reverse-connect cooldowns from direct-promotion misses (`gosuda/IVNP#170`, `62ad63f`), commits VQUIC outbound dials once `ClientFinished` is sent (`gosuda/IVNP#175`, `f8eae47`), and adds `Destination.WaitReadyNetwork`, NetDB `ErrLookupNotFound`, LeaseSet publication freshness hardening, and VQUIC dial-confirmation edge-case fixes (`gosuda/IVNP#177`, `8f7fe34`). Wire formats remain compatible with `v0.20.x` and `v0.21.0` peers.
