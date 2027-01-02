@@ -740,32 +740,7 @@ func (m *SSU2Manager) handleSessionRequest(packet []byte, remote net.Addr, heade
 		expectedDigest := pending.requestDigest
 		m.mu.Unlock()
 		if canRetransmit {
-			reqSum := sha256.Sum256(packet)
-			if [8]byte(reqSum[:8]) == expectedDigest {
-				var retransmitPending *ssu2InboundPending
-				m.mu.Lock()
-				if current := m.inbound[header.DestinationID]; current == pending && current.sendID == header.SourceID &&
-					sameUDPAddress(current.remote, remote) && current.createdRetransmits < 3 {
-					current.createdRetransmits++
-					retransmitPending = current
-				}
-				m.mu.Unlock()
-				if retransmitPending != nil {
-					var copyBuf [dataplanessu2.MaxIPv4PacketLen]byte
-					var n int
-					retransmitPending.reassemblyMu.Lock()
-					if retransmitPending.createdLease != nil && retransmitPending.createdLen > 0 {
-						if src, ok := retransmitPending.createdLease.Bytes(int(retransmitPending.createdLen)); ok {
-							n = copy(copyBuf[:], src)
-						}
-					}
-					retransmitPending.reassemblyMu.Unlock()
-					if n > 0 {
-						_ = m.writeTo(copyBuf[:n], remote)
-						clear(copyBuf[:n])
-					}
-				}
-			}
+			m.retransmitPendingSessionCreated(packet, remote, header, pending, expectedDigest)
 		}
 		return
 	}
@@ -818,19 +793,7 @@ func (m *SSU2Manager) handleSessionRequest(packet []byte, remote net.Addr, heade
 		return
 	}
 	defer clear(created)
-	var createdLease *pool.Lease
-	var createdLen uint16
-	if len(created) > 0 && len(created) <= dataplanessu2.MaxIPv4PacketLen {
-		if lease, ok := pool.AcquireLease(len(created)); ok {
-			if dst, ok := lease.Bytes(len(created)); ok {
-				copy(dst, created)
-				createdLease = lease
-				createdLen = uint16(len(created))
-			} else {
-				lease.Release()
-			}
-		}
-	}
+	createdLease, createdLen := cloneCreatedToLease(created)
 	pending := &ssu2InboundPending{
 		remote:        cloneUDPAddress(remote),
 		source:        source,
@@ -907,6 +870,55 @@ func (m *SSU2Manager) handleSessionRequest(packet []byte, remote net.Addr, heade
 	m.mu.Unlock()
 	if err = m.writeTo(created, remote); err != nil {
 		m.removeInbound(header.DestinationID, pending)
+	}
+}
+
+func cloneCreatedToLease(created []byte) (*pool.Lease, uint16) {
+	if len(created) == 0 || len(created) > dataplanessu2.MaxIPv4PacketLen {
+		return nil, 0
+	}
+	lease, ok := pool.AcquireLease(len(created))
+	if !ok {
+		return nil, 0
+	}
+	dst, ok := lease.Bytes(len(created))
+	if !ok {
+		lease.Release()
+		return nil, 0
+	}
+	copy(dst, created)
+	return lease, uint16(len(created))
+}
+
+func (m *SSU2Manager) retransmitPendingSessionCreated(packet []byte, remote net.Addr, header dataplanessu2.LongHeader, pending *ssu2InboundPending, expectedDigest [8]byte) {
+	reqSum := sha256.Sum256(packet)
+	if [8]byte(reqSum[:8]) != expectedDigest {
+		return
+	}
+	var retransmitPending *ssu2InboundPending
+	m.mu.Lock()
+	current := m.inbound[header.DestinationID]
+	sameEntry := current == pending && current.sendID == header.SourceID && sameUDPAddress(current.remote, remote)
+	if sameEntry && current.createdRetransmits < 3 {
+		current.createdRetransmits++
+		retransmitPending = current
+	}
+	m.mu.Unlock()
+	if retransmitPending == nil {
+		return
+	}
+	var copyBuf [dataplanessu2.MaxIPv4PacketLen]byte
+	var n int
+	retransmitPending.reassemblyMu.Lock()
+	if retransmitPending.createdLease != nil && retransmitPending.createdLen > 0 {
+		if src, ok := retransmitPending.createdLease.Bytes(int(retransmitPending.createdLen)); ok {
+			n = copy(copyBuf[:], src)
+		}
+	}
+	retransmitPending.reassemblyMu.Unlock()
+	if n > 0 {
+		_ = m.writeTo(copyBuf[:n], remote)
+		clear(copyBuf[:n])
 	}
 }
 
@@ -1642,6 +1654,16 @@ func (m *SSU2Manager) findNonCanonicalSessionLocked(peer foundation.Hash, exclud
 	return nil
 }
 
+func olderDrainingCandidate(candidate, oldest *ssu2TransportSession, drain, oldestDrain int64) bool {
+	if oldest == nil {
+		return true
+	}
+	if drain != oldestDrain {
+		return drain != 0 && (oldestDrain == 0 || drain < oldestDrain)
+	}
+	return candidate.createdAtNano < oldest.createdAtNano
+}
+
 // +checklocks:m.mu
 func (m *SSU2Manager) findAnyNonCanonicalSessionLocked(exclude *ssu2TransportSession) *ssu2TransportSession {
 	var oldest *ssu2TransportSession
@@ -1651,7 +1673,7 @@ func (m *SSU2Manager) findAnyNonCanonicalSessionLocked(exclude *ssu2TransportSes
 			continue
 		}
 		drain := candidate.drainUntilNano.Load()
-		if oldest == nil || (drain != 0 && (oldestDrain == 0 || drain < oldestDrain)) || (drain == oldestDrain && candidate.createdAtNano < oldest.createdAtNano) {
+		if olderDrainingCandidate(candidate, oldest, drain, oldestDrain) {
 			oldest = candidate
 			oldestDrain = drain
 		}

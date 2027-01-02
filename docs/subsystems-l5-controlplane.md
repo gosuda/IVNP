@@ -4,7 +4,7 @@ Code map of Layer L5 (`controlplane`): `Controller`, per-destination `destinatio
 
 ## Top-level runtime (`controlplane/internal/runtime`)
 
-`runtime.Controller` (`controller.go`, exported as `controlplane.Controller`) owns one `netId` context:
+`noderuntime.Controller` (`controller.go`, exported as `controlplane.Controller`) owns one `netId` context:
 
 - Persistence and NetDB: `store` + `stateLock` (`router.state` + `.ivnp.lock`), `database` (`netdb.Database`), `netdbStore` (`netdb.routers`), `responderStore` (`netdb.responders`).
 - Transport and control: `router` (`*router.Router` with transport managers, `ControlDispatcher`, `TransportMux`), `natPublisher` (`*natMappingPublisher`), `requests`, `explorer`, and constructor-wired NetDB floodfill/publication handlers.

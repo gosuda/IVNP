@@ -497,17 +497,19 @@ func (m *SSU2Manager) handlePeerTestThree(charlie *ssu2TransportSession, test da
 	m.mu.RLock()
 	state := m.peerTests[test.Nonce]
 	bindings := m.bindings
-	m.mu.RUnlock()
 	if state == nil || bindings.LocalInfo == nil {
+		m.mu.RUnlock()
 		return
 	}
 	localHash := bindings.LocalInfo.Hash()
-	if state.effectiveRole(localHash) != ssu2PeerTestRoleBob || state.charlie != charlie.peer ||
-		!m.verifyPeerTest(charlie.peer, localHash, state.alice, test) {
+	roleOK := state.effectiveRole(localHash) == ssu2PeerTestRoleBob && state.charlie == charlie.peer
+	aliceHash := state.alice
+	m.mu.RUnlock()
+	if !roleOK || !m.verifyPeerTest(charlie.peer, localHash, aliceHash, test) {
 		return
 	}
 	m.mu.RLock()
-	alice := m.sessionsByPeer[state.alice]
+	alice := m.sessionsByPeer[aliceHash]
 	m.mu.RUnlock()
 	if alice == nil {
 		return
@@ -552,17 +554,11 @@ func (m *SSU2Manager) handlePeerTestFour(bob *ssu2TransportSession, test datapla
 		return
 	}
 	if test.Code != 0 {
-		m.mu.RLock()
-		stillEligible := m.peerTests[test.Nonce] == state && state.message4 == nil
-		m.mu.RUnlock()
-		if !stillEligible {
-			return
-		}
 		outcome := PeerTestFirewalled
 		if test.Code < 64 {
 			outcome = PeerTestUnknown
 		}
-		m.completePeerTest(state, PeerTestResult{Nonce: test.Nonce, Outcome: outcome, Diagnostic: "peer test rejected"})
+		m.completePeerTestIfUnconfirmed(state, PeerTestResult{Nonce: test.Nonce, Outcome: outcome, Diagnostic: "peer test rejected"})
 		return
 	}
 	test.Signature = nil
@@ -931,8 +927,20 @@ func (m *SSU2Manager) peerTestResultLocked(state *ssu2PeerTestState, final bool)
 }
 
 func (m *SSU2Manager) completePeerTest(state *ssu2PeerTestState, result PeerTestResult) {
+	m.completePeerTestWithCheck(state, result, false)
+}
+
+func (m *SSU2Manager) completePeerTestIfUnconfirmed(state *ssu2PeerTestState, result PeerTestResult) {
+	m.completePeerTestWithCheck(state, result, true)
+}
+
+func (m *SSU2Manager) completePeerTestWithCheck(state *ssu2PeerTestState, result PeerTestResult, requireNoMessage4 bool) {
 	m.mu.Lock()
 	if m.closed || m.peerTests[state.nonce] != state {
+		m.mu.Unlock()
+		return
+	}
+	if requireNoMessage4 && state.message4 != nil {
 		m.mu.Unlock()
 		return
 	}

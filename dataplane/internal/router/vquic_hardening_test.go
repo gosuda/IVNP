@@ -188,16 +188,21 @@ func (s *mockVQUICGenSocket) RetirePeerGen(_ netip.AddrPort, gen uint64) {
 	s.mu.Unlock()
 }
 
+var (
+	errTestVQUICClosed     = errors.New("closed")
+	errTestVQUICSendFailed = errors.New("send failed")
+)
+
 func (s *mockVQUICGenSocket) ReadBatchGen(*dataplanessu2.Batch, []uint64) (int, error) {
-	return 0, errors.New("closed")
+	return 0, errTestVQUICClosed
 }
 
 func (s *mockVQUICGenSocket) WriteBatchPrefixGen(*dataplanessu2.Batch, []uint64, int) (int, error) {
-	return 0, errors.New("send failed")
+	return 0, errTestVQUICSendFailed
 }
 
 func (s *mockVQUICGenSocket) WriteToUDPAddrPortGen([]byte, netip.AddrPort, uint64) (int, error) {
-	return 0, errors.New("send failed")
+	return 0, errTestVQUICSendFailed
 }
 
 func TestVQUICFailedDialRetiresSocketGenAndPropagatesRotationError(t *testing.T) {

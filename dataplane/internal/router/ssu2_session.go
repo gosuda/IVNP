@@ -119,6 +119,7 @@ type ssu2TransportSession struct {
 	receiveMu     sync.Mutex
 	fragmentMu    sync.Mutex
 	pathMu        sync.Mutex
+	ackMu         ssu2TryMutex
 	releaseOnce   sync.Once
 	// +checklocks:sendMu
 	nextPacket uint32
@@ -146,6 +147,7 @@ type ssu2TransportSession struct {
 	peer     foundation.Hash
 	// +checklocks:sendMu
 	sendPacket [dataplanessu2.MaxIPv4PacketLen]byte
+	ackPayload [3 + 5 + 2*dataplanessu2.MaxACKRanges]byte
 }
 
 func (s *ssu2TransportSession) maxSendWindow() int {
@@ -218,6 +220,9 @@ func (s *ssu2TransportSession) ReleaseSensitive() {
 		s.sendMu.Unlock()
 		s.packetMu.Unlock()
 		s.receiveMu.Unlock()
+		s.ackMu.Lock()
+		clear(s.ackPayload[:])
+		s.ackMu.Unlock()
 		s.fragmentMu.Lock()
 		for _, fragment := range s.fragments {
 			clear(fragment.first)
@@ -930,6 +935,146 @@ func (s *ssu2TransportSession) stampRTOGateLocked(nowNano int64, rtoSent int, st
 	}
 }
 
+type ssu2RetransmitPick struct {
+	targetIdx   int
+	nextDueNano int64
+	isFast      bool
+	expired     bool
+	hasMoreFast bool
+}
+
+func betterRTOCandidate(slot *ssu2SentSlot, rtoIdx int, bestAttempts uint8, bestSentAt int64) bool {
+	if rtoIdx < 0 {
+		return true
+	}
+	if slot.attempts != bestAttempts {
+		return slot.attempts > bestAttempts
+	}
+	return slot.sentAtNano < bestSentAt
+}
+
+type ssu2RetransmitScanState struct {
+	fastIdx         int
+	rtoIdx          int
+	bestRTOAttempts uint8
+	bestRTOSentAt   int64
+	nextDueNano     int64
+	hasMoreFast     bool
+}
+
+func (st *ssu2RetransmitScanState) recordDue(dueNano int64) {
+	if st.nextDueNano == 0 || dueNano < st.nextDueNano {
+		st.nextDueNano = dueNano
+	}
+}
+
+// +checklocks:s.sendMu
+func (s *ssu2TransportSession) considerRetransmitSlotLocked(idx int, nowNano int64, fastSent int, rtoGateNano int64, canSendRTO bool, st *ssu2RetransmitScanState) bool {
+	slot := &s.sentSlots[idx]
+	if slot.pnCount == 0 {
+		return false
+	}
+	if slot.flags&ssu2SentFlagFast != 0 {
+		if slot.attempts >= ssu2MaxRetransmits {
+			return true
+		}
+		if fastSent >= ssu2MaxFastRetransmitsPerPass {
+			st.hasMoreFast = true
+			return false
+		}
+		if st.fastIdx < 0 {
+			st.fastIdx = idx
+		}
+		return false
+	}
+	rto := slotRTO(slot, s.rto)
+	if slot.sentAtNano != 0 && time.Duration(nowNano-slot.sentAtNano) < rto {
+		st.recordDue(max(slot.sentAtNano+int64(rto), rtoGateNano))
+		return false
+	}
+	if slot.attempts >= ssu2MaxRetransmits {
+		return true
+	}
+	if !canSendRTO {
+		st.recordDue(max(nowNano, rtoGateNano))
+		return false
+	}
+	if betterRTOCandidate(slot, st.rtoIdx, st.bestRTOAttempts, st.bestRTOSentAt) {
+		st.rtoIdx = idx
+		st.bestRTOAttempts = slot.attempts
+		st.bestRTOSentAt = slot.sentAtNano
+	}
+	return false
+}
+
+// +checklocks:s.sendMu
+func (s *ssu2TransportSession) selectNextRetransmitLocked(nowNano int64, fastSent, rtoSent int) ssu2RetransmitPick {
+	rtoGateNano := s.nextRTONano
+	if rtoSent >= ssu2MaxRTORetransmitsPerPass {
+		rtoGateNano = max(rtoGateNano, nowNano+int64(s.rto))
+	}
+	canSendRTO := rtoSent < ssu2MaxRTORetransmitsPerPass && (rtoGateNano == 0 || nowNano >= rtoGateNano)
+
+	st := ssu2RetransmitScanState{fastIdx: -1, rtoIdx: -1}
+	for w := range s.inUseMask {
+		mask := s.inUseMask[w]
+		base := w * 64
+		for mask != 0 {
+			bit := bits.TrailingZeros64(mask)
+			mask &= mask - 1
+			if s.considerRetransmitSlotLocked(base+bit, nowNano, fastSent, rtoGateNano, canSendRTO, &st) {
+				return ssu2RetransmitPick{targetIdx: -1, expired: true}
+			}
+		}
+	}
+	pick := ssu2RetransmitPick{
+		targetIdx:   -1,
+		nextDueNano: st.nextDueNano,
+		hasMoreFast: st.hasMoreFast,
+	}
+	if st.fastIdx >= 0 {
+		pick.targetIdx = st.fastIdx
+		pick.isFast = true
+	} else if st.rtoIdx >= 0 {
+		pick.targetIdx = st.rtoIdx
+	}
+	return pick
+}
+
+type ssu2RetransmitRollback struct {
+	gen        uint64
+	sentAtNano int64
+	rtoMillis  uint16
+	attempts   uint8
+	nacks      uint8
+	flags      uint8
+	pnCount    uint8
+	lastPN     uint32
+	packetNum  uint32
+	targetIdx  int
+}
+
+// +checklocks:s.sendMu
+func (s *ssu2TransportSession) rollbackRetransmitLocked(rb ssu2RetransmitRollback) {
+	if !s.isSentSlotInUseLocked(rb.targetIdx) || s.sentSlots[rb.targetIdx].gen != rb.gen {
+		return
+	}
+	liveTarget := &s.sentSlots[rb.targetIdx]
+	s.pnTableDeleteLocked(rb.packetNum, rb.targetIdx)
+	if int(rb.pnCount) < len(liveTarget.packetNumbers) {
+		liveTarget.pnCount = rb.pnCount
+		liveTarget.packetNumbers[rb.pnCount] = 0
+	} else {
+		liveTarget.packetNumbers[len(liveTarget.packetNumbers)-1] = rb.lastPN
+		s.pnTableInsertLocked(rb.lastPN, rb.targetIdx)
+	}
+	liveTarget.sentAtNano = rb.sentAtNano
+	liveTarget.rtoMillis = rb.rtoMillis
+	liveTarget.attempts = rb.attempts
+	liveTarget.nacks = rb.nacks
+	liveTarget.flags = rb.flags
+}
+
 // +checklocksexclude:session.packetMu
 // +checklocksexclude:session.sendMu
 // +checklocksexclude:session.remoteMu
@@ -954,85 +1099,17 @@ func (m *SSU2Manager) retransmitSession(session *ssu2TransportSession, now time.
 			session.packetMu.Unlock()
 			return false, time.Time{}, false
 		}
-		rtoGateNano := session.nextRTONano
-		if rtoSent >= ssu2MaxRTORetransmitsPerPass {
-			if gate := nowNano + int64(session.rto); gate > rtoGateNano {
-				rtoGateNano = gate
-			}
+		pick := session.selectNextRetransmitLocked(nowNano, fastSent, rtoSent)
+		if pick.hasMoreFast {
+			hasMoreFast = true
 		}
-		canSendRTO := rtoSent < ssu2MaxRTORetransmitsPerPass && (rtoGateNano == 0 || nowNano >= rtoGateNano)
-
-		fastIdx := -1
-		rtoIdx := -1
-		var bestRTOAttempts uint8
-		var bestRTOSentAt int64
-		var nextDueNano int64
-		for w := range session.inUseMask {
-			mask := session.inUseMask[w]
-			base := w * 64
-			for mask != 0 {
-				bit := bits.TrailingZeros64(mask)
-				mask &= mask - 1
-				idx := base + bit
-				slot := &session.sentSlots[idx]
-				if slot.pnCount == 0 {
-					continue
-				}
-				if slot.flags&ssu2SentFlagFast != 0 {
-					if slot.attempts >= ssu2MaxRetransmits {
-						session.sendMu.Unlock()
-						session.packetMu.Unlock()
-						return true, time.Time{}, false
-					}
-					if fastSent < ssu2MaxFastRetransmitsPerPass {
-						if fastIdx < 0 {
-							fastIdx = idx
-						}
-					} else {
-						hasMoreFast = true
-					}
-					continue
-				}
-				rto := slotRTO(slot, session.rto)
-				if slot.sentAtNano == 0 || time.Duration(nowNano-slot.sentAtNano) >= rto {
-					if slot.attempts >= ssu2MaxRetransmits {
-						session.sendMu.Unlock()
-						session.packetMu.Unlock()
-						return true, time.Time{}, false
-					}
-					if canSendRTO {
-						if rtoIdx < 0 || slot.attempts > bestRTOAttempts || (slot.attempts == bestRTOAttempts && slot.sentAtNano < bestRTOSentAt) {
-							rtoIdx = idx
-							bestRTOAttempts = slot.attempts
-							bestRTOSentAt = slot.sentAtNano
-						}
-					} else {
-						dueNano := max(nowNano, rtoGateNano)
-						if nextDueNano == 0 || dueNano < nextDueNano {
-							nextDueNano = dueNano
-						}
-					}
-					continue
-				}
-				dueNano := slot.sentAtNano + int64(rto)
-				if rtoGateNano > dueNano {
-					dueNano = rtoGateNano
-				}
-				if nextDueNano == 0 || dueNano < nextDueNano {
-					nextDueNano = dueNano
-				}
-			}
+		if pick.expired {
+			session.sendMu.Unlock()
+			session.packetMu.Unlock()
+			return true, time.Time{}, false
 		}
-
-		targetIdx := -1
-		isFastTarget := false
-		if fastIdx >= 0 {
-			targetIdx = fastIdx
-			isFastTarget = true
-		} else if rtoIdx >= 0 {
-			targetIdx = rtoIdx
-		}
-		if targetIdx < 0 {
+		if pick.targetIdx < 0 {
+			nextDueNano := pick.nextDueNano
 			if rtoSent > 0 {
 				session.stampRTOGateLocked(nowNano, rtoSent, rtoStartAckEpoch)
 				if nextDueNano != 0 && session.nextRTONano > nextDueNano {
@@ -1048,23 +1125,27 @@ func (m *SSU2Manager) retransmitSession(session *ssu2TransportSession, now time.
 			return false, now.Add(max(time.Nanosecond, time.Duration(nextDueNano-nowNano))), hasMoreFast
 		}
 
-		target := &session.sentSlots[targetIdx]
+		target := &session.sentSlots[pick.targetIdx]
 		packetNumber := session.nextPacket
 		if packetNumber == 0 {
 			session.sendMu.Unlock()
 			session.packetMu.Unlock()
 			return true, time.Time{}, false
 		}
-		targetGen := target.gen
-		prevSentAtNano := target.sentAtNano
-		prevRTOMillis := target.rtoMillis
-		prevAttempts := target.attempts
-		prevNacks := target.nacks
-		prevFlags := target.flags
-		prevPNCount := target.pnCount
-		prevLastPN := target.packetNumbers[len(target.packetNumbers)-1]
+		rb := ssu2RetransmitRollback{
+			gen:        target.gen,
+			sentAtNano: target.sentAtNano,
+			rtoMillis:  target.rtoMillis,
+			attempts:   target.attempts,
+			nacks:      target.nacks,
+			flags:      target.flags,
+			pnCount:    target.pnCount,
+			lastPN:     target.packetNumbers[len(target.packetNumbers)-1],
+			packetNum:  packetNumber,
+			targetIdx:  pick.targetIdx,
+		}
 		immediateACK := target.flags&ssu2SentFlagRequestImmediateACK != 0 || session.shouldRequestImmediateACKLocked()
-		payload := session.sentSlotPayloadLocked(targetIdx)
+		payload := session.sentSlotPayloadLocked(pick.targetIdx)
 		packet, err := session.send.SealDataToUnlocked(session.sendPacket[:], ssu2DataHeader(session.sendID, packetNumber, immediateACK), payload)
 		if err != nil {
 			session.stampRTOGateLocked(nowNano, rtoSent, rtoStartAckEpoch)
@@ -1080,7 +1161,7 @@ func (m *SSU2Manager) retransmitSession(session *ssu2TransportSession, now time.
 		target.attempts++
 		target.nacks = 0
 		target.flags &^= ssu2SentFlagFast
-		session.recordSentPacketNumberLocked(targetIdx, packetNumber)
+		session.recordSentPacketNumberLocked(pick.targetIdx, packetNumber)
 		remote := session.remoteAddr()
 		session.sendMu.Unlock()
 
@@ -1088,22 +1169,7 @@ func (m *SSU2Manager) retransmitSession(session *ssu2TransportSession, now time.
 		session.packetMu.Unlock()
 		if submitErr != nil {
 			session.sendMu.Lock()
-			if session.isSentSlotInUseLocked(targetIdx) && session.sentSlots[targetIdx].gen == targetGen {
-				liveTarget := &session.sentSlots[targetIdx]
-				session.pnTableDeleteLocked(packetNumber, targetIdx)
-				if int(prevPNCount) < len(liveTarget.packetNumbers) {
-					liveTarget.pnCount = prevPNCount
-					liveTarget.packetNumbers[prevPNCount] = 0
-				} else {
-					liveTarget.packetNumbers[len(liveTarget.packetNumbers)-1] = prevLastPN
-					session.pnTableInsertLocked(prevLastPN, targetIdx)
-				}
-				liveTarget.sentAtNano = prevSentAtNano
-				liveTarget.rtoMillis = prevRTOMillis
-				liveTarget.attempts = prevAttempts
-				liveTarget.nacks = prevNacks
-				liveTarget.flags = prevFlags
-			}
+			session.rollbackRetransmitLocked(rb)
 			session.stampRTOGateLocked(nowNano, rtoSent, rtoStartAckEpoch)
 			session.sendMu.Unlock()
 			if errors.Is(submitErr, ErrSSU2Session) {
@@ -1113,11 +1179,11 @@ func (m *SSU2Manager) retransmitSession(session *ssu2TransportSession, now time.
 		}
 
 		session.sendMu.Lock()
-		if session.isSentSlotInUseLocked(targetIdx) && session.sentSlots[targetIdx].gen == targetGen {
-			liveTarget := &session.sentSlots[targetIdx]
-			session.noteCongestionWithFastLocked(now, liveTarget, isFastTarget)
+		if session.isSentSlotInUseLocked(pick.targetIdx) && session.sentSlots[pick.targetIdx].gen == rb.gen {
+			liveTarget := &session.sentSlots[pick.targetIdx]
+			session.noteCongestionWithFastLocked(now, liveTarget, pick.isFast)
 			liveTarget.rtoMillis = encodeSlotRTOMillis(session.rto)
-			if isFastTarget {
+			if pick.isFast {
 				fastSent++
 			} else {
 				rtoStartAckEpoch = session.ackEpoch

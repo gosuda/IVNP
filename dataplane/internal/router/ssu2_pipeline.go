@@ -1148,17 +1148,18 @@ func (m *SSU2Manager) ackLoop() {
 }
 
 func (m *SSU2Manager) sendACK(session *ssu2TransportSession) error {
-	var buf [3 + 5 + 2*dataplanessu2.MaxACKRanges]byte
-	err := m.sendACKWithBuf(session, buf[:], false)
-	clear(buf[:])
-	return err
+	session.ackMu.Lock()
+	defer session.ackMu.Unlock()
+	return m.sendACKWithBuf(session, session.ackPayload[:], false)
 }
 
 func (m *SSU2Manager) sendACKNonBlocking(session *ssu2TransportSession) error {
-	var buf [3 + 5 + 2*dataplanessu2.MaxACKRanges]byte
-	err := m.sendACKWithBuf(session, buf[:], true)
-	clear(buf[:])
-	return err
+	if !session.ackMu.TryLock() {
+		session.ackNeeded.Store(true)
+		return ErrSSU2SendStalled
+	}
+	defer session.ackMu.Unlock()
+	return m.sendACKWithBuf(session, session.ackPayload[:], true)
 }
 
 func (m *SSU2Manager) sendACKWithBuf(session *ssu2TransportSession, payload []byte, nonBlocking bool) error {
@@ -2034,46 +2035,50 @@ func (m *SSU2Manager) egressLoop() {
 		}
 		remaining := slots[:count]
 		shuffleRelaySlots(remaining)
-		for len(remaining) > 0 {
-			for index, slot := range remaining {
-				packets[index] = dataplanessu2.Datagram{Data: slot.data[:], Len: slot.length, Addr: slot.addr, Zone: slot.zone}
-			}
-			written, writeErr := batchConn.WriteBatchPrefix(batch, len(remaining))
-			for index := range len(remaining) {
-				packets[index].Data = nil
-			}
-			if written < 0 {
-				written = 0
-			}
-			if written > len(remaining) {
-				written = len(remaining)
-			}
-			if writeErr == nil && written == len(remaining) {
-				m.recordEgressWrite(remaining, written)
-				m.completeEgressSlots(remaining, written, nil)
-				break
-			}
-			if errors.Is(writeErr, net.ErrClosed) || written == len(remaining) {
-				m.recordEgressWrite(remaining, written)
-				m.completeEgressSlots(remaining, written, writeErr)
-				if errors.Is(writeErr, net.ErrClosed) {
-					if m.contextErr() == nil {
-						m.recordSSU2Error(writeErr)
-						_ = m.Close()
-					}
-					return
-				}
-				break
-			}
-			if m.logger != nil {
-				m.logger.Debug("ssu2 egress batch write error", "written", written, "count", len(remaining), "error", writeErr)
-			}
-			handled := remaining[:written+1]
-			m.recordEgressWrite(handled, written)
-			m.completeEgressSlots(handled, written, writeErr)
-			remaining = remaining[written+1:]
+		if !m.flushEgressBatch(batchConn, batch, packets, remaining) {
+			return
 		}
 	}
+}
+
+func (m *SSU2Manager) flushEgressBatch(batchConn ssu2BatchConnection, batch *dataplanessu2.Batch, packets []dataplanessu2.Datagram, remaining []*ssu2EgressSlot) bool {
+	for len(remaining) > 0 {
+		for index, slot := range remaining {
+			packets[index] = dataplanessu2.Datagram{Data: slot.data[:], Len: slot.length, Addr: slot.addr, Zone: slot.zone}
+		}
+		written, writeErr := batchConn.WriteBatchPrefix(batch, len(remaining))
+		for index := range len(remaining) {
+			packets[index].Data = nil
+		}
+		written = min(max(written, 0), len(remaining))
+		if writeErr == nil && written == len(remaining) {
+			m.recordEgressWrite(remaining, written)
+			m.completeEgressSlots(remaining, written, nil)
+			return true
+		}
+		if errors.Is(writeErr, net.ErrClosed) {
+			m.recordEgressWrite(remaining, written)
+			m.completeEgressSlots(remaining, written, writeErr)
+			if m.contextErr() == nil {
+				m.recordSSU2Error(writeErr)
+				_ = m.Close()
+			}
+			return false
+		}
+		if written == len(remaining) {
+			m.recordEgressWrite(remaining, written)
+			m.completeEgressSlots(remaining, written, writeErr)
+			return true
+		}
+		if m.logger != nil {
+			m.logger.Debug("ssu2 egress batch write error", "written", written, "count", len(remaining), "error", writeErr)
+		}
+		handled := remaining[:written+1]
+		m.recordEgressWrite(handled, written)
+		m.completeEgressSlots(handled, written, writeErr)
+		remaining = remaining[written+1:]
+	}
+	return true
 }
 
 func (m *SSU2Manager) collectEgressBatch(slots *[ssu2EgressBatchSize]*ssu2EgressSlot) (int, bool) {
